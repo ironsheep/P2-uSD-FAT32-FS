@@ -56,16 +56,29 @@ CON
      ' a compaction by design, so it adds to the peak rather than reusing it.
      PEAK_BYTES      = 6 * FILL_WRITES * WRITE_SIZE
 
-' Enable defrag, debug, and the test hooks the fragmentation setup arms
-' (setTestMaxClusters)
+     FAT_CELL_BYTES       = 4                   ' bytes in one FAT cell
+     FAT_BAD_CLUSTER_MARK = $0FFF_FFF7          ' FAT32 bad-cluster mark: just below the end-of-chain marks
+     NAME83_LEN           = 11                  ' bytes in a directory entry's 8.3 name
+     SPAN_CLUSTERS        = 257                 ' clusters in the run that crosses FAT sector boundaries: more than two FAT sectors' worth of cells (2 x 128)
+     NIB_RUN_CELLS        = 3                   ' consecutive free cells given a high nibble: the clusters of the run
+     NIB_SCAN_SECTORS     = 64                  ' FAT sectors searched for them
+     NIB_RUN_FIRST        = $C000_0000          ' reserved high 4 bits planted on the first of the three free cells
+     NIB_RUN_SECOND       = $3000_0000          ' ... on the second
+     NIB_RUN_THIRD        = $9000_0000          ' ... on the third
+
+' Enable defrag, raw sector access (the bad-link case plants a FAT link and puts it back),
+' debug, and the test hooks the fragmentation setup arms (setTestMaxClusters)
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_DEFRAG
+#define SD_INCLUDE_RAW
 #define SD_INCLUDE_DEBUG
 #define SD_INCLUDE_TEST_HOOKS
 #define SD_INCLUDE_STACK_CHECK
 #elseifdef __FLEXSPIN__
 #define SD_INCLUDE_DEFRAG
 #pragma exportdef SD_INCLUDE_DEFRAG
+#define SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_RAW
 #define SD_INCLUDE_DEBUG
 #pragma exportdef SD_INCLUDE_DEBUG
 #define SD_INCLUDE_TEST_HOOKS
@@ -74,6 +87,7 @@ CON
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #else
 #pragma exportdef SD_INCLUDE_DEFRAG
+#pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_DEBUG
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
 #pragma exportdef SD_INCLUDE_STACK_CHECK
@@ -97,6 +111,21 @@ fileSeqB        BYTE    "SEQ_B.TXT", 0
 fileSeqC        BYTE    "SEQ_C.TXT", 0
 nonexistent     BYTE    "NOPE.TXT", 0
 fillPrefix      BYTE    "FILL", 0
+badLinkFile     BYTE    "BADLINK.TXT", 0               ' bad-link case: two-cluster file whose first link is planted
+badLink83       BYTE    "BADLINK TXT", 0               ' ... the same name as it sits in a directory entry
+spanFile        BYTE    "SPANRUN.TXT", 0               ' FAT-sector-spanning run
+span83          BYTE    "SPANRUN TXT", 0               ' ... the same name as it sits in a directory entry
+nibRunFile      BYTE    "NIBRUN.BIN", 0                ' three-cluster contiguous run over free cells that carry a planted high nibble
+nibRun83        BYTE    "NIBRUN  BIN", 0               ' ... the same name as it sits in a directory entry
+contig83        BYTE    "CONTIG  TXT", 0               ' CONTIG.TXT as it sits in a directory entry
+
+' Bad-link case: raw sector images (save* = as the card had them, plan* = patched copy, scratch = read-back)
+blScratch       BYTE    0[sd.SECTOR_SIZE]
+blPlan          BYTE    0[sd.SECTOR_SIZE]
+blSaveFat       BYTE    0[sd.SECTOR_SIZE]
+blSaveFat2      BYTE    0[sd.SECTOR_SIZE]
+blSaveDir       BYTE    0[sd.SECTOR_SIZE]
+badLinkEntrySector LONG 0                              ' sector of the fixture's directory entry, set by findEntryCluster()
 
 ' Buffers
 writeBuffer     BYTE    0[WRITE_SIZE]
@@ -596,15 +625,505 @@ PRI runTests() | status, handle, hndl2, frags, bytesWritten, bytesRead, idx, sec
     utils.showSubTestResults()
 
     ' =========================================================================
+    ' TEST GROUP 5b: a contiguous run that crosses FAT sector boundaries
+    ' =========================================================================
+    utils.startTestGroup(@"createFileContiguous() across FAT sectors")
+    fatSpanCase()
+
+    ' =========================================================================
+    ' TEST GROUP 6: a chain link the volume cannot have
+    ' =========================================================================
+    ' compactFile() walks the whole chain before it moves anything. A link of 0 or 1, the
+    ' bad-cluster mark or a number past the volume's last cluster is not a link, so the
+    ' compaction must refuse with E_BAD_CHAIN and leave both FATs exactly as they were: it
+    ' must not report a prefix of the chain as the whole file.
+    utils.startTestGroup(@"compactFile() refuses a chain link the volume cannot have")
+    compactBadLinkCase(@"compactFile() refuses a link of 0", 0)
+    compactBadLinkCase(@"compactFile() refuses a link of 1", 1)
+    compactBadLinkCase(@"compactFile() refuses the bad-cluster mark", FAT_BAD_CLUSTER_MARK)
+    compactBadLinkCase(@"compactFile() refuses a link past the volume's last cluster", sd.debugGetTotalClusters() + sd.ROOT_CLUSTER)
+
+    ' =========================================================================
+    ' TEST GROUP 7: the reserved high 4 bits of the cells a contiguous run takes
+    ' =========================================================================
+    utils.startTestGroup(@"createFileContiguous() keeps the reserved high 4 bits of the cells it takes")
+    contiguousNibbleCase()
+
+    ' =========================================================================
+    ' TEST GROUP 8: an empty file has no cluster
+    ' =========================================================================
+    utils.startTestGroup(@"A contiguous file with no data holds no cluster on the card")
+    emptyReservationCase()
+    keptTailCase()
+    unmountReleasesCase()
+
+    ' =========================================================================
     ' CLEANUP
     ' =========================================================================
     cleanupAllFiles()
 
 
+PRI contiguousNibbleCase() | secPerClus, runStart, handle, bPlanted, bOk, cellIdx, firstClus, fat1Lba, fat2Lba
+' fatgen103: the high 4 bits of a FAT32 entry "should ever be changed" only at format time. The
+' first three consecutive free cells of FAT1 (the run createFileContiguous() takes, as it scans
+' from cluster 2) are given a different high nibble each in both FATs; a run of three clusters
+' is made, and the cells are read back raw: each holds its nibble and the value the chain gives
+' it (the link to the next cluster, then the end-of-chain mark). The file is deleted, the cells
+' zeroed and the caches dropped.
+'
+' @local secPerClus - Sectors per cluster
+' @local runStart - First of the three planted cells
+' @local handle - The run's file handle
+' @local bPlanted - Every planted cell was written
+' @local bOk - A check held
+' @local cellIdx - Index of the cell within the run
+' @local firstClus - The run's first cluster, read from its directory entry
+' @local fat1Lba - First sector of FAT1
+' @local fat2Lba - First sector of FAT2
+
+    utils.startTest(@"createFileContiguous() links and ends its run keeping each cell's high nibble, in both FATs")
+    utils.setCheckCountPerTest(8)
+
+    secPerClus := sd.sectorsPerCluster()
+    fat1Lba := sd.debugGetFatSec()
+    fat2Lba := fat1Lba + sd.debugGetSecPerFat()
+    sd.deleteFile(@nibRunFile)
+    runStart := firstFreeRun(NIB_RUN_CELLS)
+    bPlanted := runStart > 0
+    repeat cellIdx from 0 to NIB_RUN_CELLS - 1
+        if bPlanted
+            bPlanted := putFatCell(fat1Lba, runStart + cellIdx, runNibble(cellIdx))
+        if bPlanted
+            bPlanted := putFatCell(fat2Lba, runStart + cellIdx, runNibble(cellIdx))
+    sd.setTestInvalidateCaches()                                                ' the driver must read the planted FAT sectors, and not write back copies without the nibbles
+    utils.evaluateSubBool(bPlanted, @"a high nibble on the first three free cells in both FATs planted (raw)", true)
+
+    handle := -1
+    if bPlanted
+        handle := sd.createFileContiguous(@nibRunFile, NIB_RUN_CELLS * secPerClus * sd.SECTOR_SIZE)
+    utils.evaluateSubBool(handle >= 0, @"the run is created", true)
+    if handle >= 0
+        sd.writeHandle(handle, @writeBuffer, 1)                                 ' a reservation left empty is freed at close; one byte keeps the run with the file
+        sd.closeFileHandle(handle)
+    firstClus := 0
+    if handle >= 0
+        firstClus := findEntryCluster(@nibRun83)
+    utils.evaluateSubValue(firstClus, @"the run starts at the first planted cell", runStart)
+    utils.evaluateSubValueHex(getFatCell(fat1Lba, runStart), @"FAT1 cell of the first cluster: its nibble and the link to the second", runNibble(0) | (runStart + 1))
+    utils.evaluateSubValueHex(getFatCell(fat1Lba, runStart + 1), @"FAT1 cell of the second cluster: its nibble and the link to the third", runNibble(1) | (runStart + 2))
+    utils.evaluateSubValueHex(getFatCell(fat1Lba, runStart + 2), @"FAT1 cell of the third cluster: its nibble and the end-of-chain mark", runNibble(2) | sd.FAT32_EOC_MARK)
+    bOk := getFatCell(fat2Lba, runStart) == (runNibble(0) | (runStart + 1))
+    bOk := bOk AND getFatCell(fat2Lba, runStart + 1) == (runNibble(1) | (runStart + 2))
+    bOk := bOk AND getFatCell(fat2Lba, runStart + 2) == (runNibble(2) | sd.FAT32_EOC_MARK)
+    utils.evaluateSubBool(bOk, @"the FAT2 cells hold the same three values", true)
+
+    ' Delete the run and zero the three cells, whatever the checks found
+    sd.deleteFile(@nibRunFile)
+    bOk := runStart > 0
+    repeat cellIdx from 0 to NIB_RUN_CELLS - 1
+        if runStart > 0
+            bOk := putFatCell(fat1Lba, runStart + cellIdx, 0) AND bOk
+            bOk := putFatCell(fat2Lba, runStart + cellIdx, 0) AND bOk
+    sd.setTestInvalidateCaches()
+    utils.evaluateSubBool(bOk, @"the file is deleted and the three cells zeroed again (raw)", true)
+    utils.showSubTestResults()
+
+PRI emptyReservationCase() | secPerClus, fat1Lba, fat2Lba, freeBefore, freeDuring, runStart, handle, status, firstClus
+' The FAT specification gives a file with no data first cluster 0 (DIR_FstClusHI/DIR_FstClusLO), so
+' the entry of a contiguous file never names a cluster while its size is 0 -- not at the create, not at
+' a sync -- and the cluster reserved for it is given back when it is closed still empty. One cluster is
+' reserved; the entry, FAT1, FAT2 and the free space are read from the card at each step.
+'
+' @local secPerClus - Sectors per cluster
+' @local fat1Lba - First sector of FAT1
+' @local fat2Lba - First sector of FAT2
+' @local freeBefore - Free sectors before the file exists
+' @local freeDuring - Free sectors while the reservation is held
+' @local runStart - The cluster the reservation takes (the first free cell)
+' @local handle - The file's handle
+' @local status - API status
+' @local firstClus - The first cluster in the file's directory entry
+
+    utils.startTest(@"A contiguous file synced and closed while empty has first cluster 0 in its entry, and the reservation is freed")
+    utils.setCheckCountPerTest(10)
+
+    secPerClus := sd.sectorsPerCluster()
+    fat1Lba := sd.debugGetFatSec()
+    fat2Lba := fat1Lba + sd.debugGetSecPerFat()
+    sd.deleteFile(@fileContig)
+    freeBefore := sd.freeSpace()
+    runStart := firstFreeRun(1)
+    handle := sd.createFileContiguous(@fileContig, secPerClus * sd.SECTOR_SIZE)
+    utils.evaluateSubBool(handle >= 0, @"the file is created with a one-cluster reservation", true)
+    freeDuring := sd.freeSpace()
+    utils.evaluateSubValue(freeBefore - freeDuring, @"free space fell by the reservation", secPerClus)
+    utils.evaluateSubValueHex(getFatCell(fat1Lba, runStart), @"FAT1 cell of the reserved cluster is an end-of-chain mark", sd.FAT32_EOC_MARK)
+    badLinkEntrySector := -1
+    firstClus := findEntryCluster(@contig83)
+    utils.evaluateSubBool(badLinkEntrySector <> -1 AND firstClus == 0, @"the entry written at the create has first cluster 0", true)
+    utils.evaluateSubValue(sd.syncHandle(handle), @"syncHandle() on the empty file", sd.SUCCESS)
+    badLinkEntrySector := -1
+    firstClus := findEntryCluster(@contig83)
+    utils.evaluateSubBool(badLinkEntrySector <> -1 AND firstClus == 0, @"the entry after the sync still has first cluster 0", true)
+    status := sd.closeFileHandle(handle)
+    utils.evaluateSubValue(status, @"closeFileHandle() returns SUCCESS", sd.SUCCESS)
+    utils.evaluateSubValue(sd.freeSpace(), @"free space is back where it was", freeBefore)
+    utils.evaluateSubBool(getFatCell(fat1Lba, runStart) == 0 AND getFatCell(fat2Lba, runStart) == 0, @"the reserved cluster's cell is free in FAT1 and FAT2", true)
+    badLinkEntrySector := -1
+    firstClus := findEntryCluster(@contig83)
+    handle := sd.openFileRead(@fileContig)
+    utils.evaluateSubBool(badLinkEntrySector <> -1 AND firstClus == 0 AND handle >= 0 AND sd.fileSizeHandle(handle) == 0, @"the file is an empty file with first cluster 0", true)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+    sd.deleteFile(@fileContig)
+    utils.showSubTestResults()
+
+PRI unmountReleasesCase() | secPerClus, freeBefore, handle, status, firstClus
+' A reservation still held by an open handle when the volume is unmounted is given back too: the
+' file stays an empty file with first cluster 0, and the free space is what it was.
+'
+' @local secPerClus - Sectors per cluster
+' @local freeBefore - Free sectors before the file exists
+' @local handle - The file's handle
+' @local status - mount() result
+' @local firstClus - The first cluster in the file's directory entry
+
+    utils.startTest(@"Unmounting with an empty contiguous file open frees its reservation and leaves an empty file")
+    utils.setCheckCountPerTest(4)
+
+    secPerClus := sd.sectorsPerCluster()
+    sd.deleteFile(@fileContig)
+    freeBefore := sd.freeSpace()
+    handle := sd.createFileContiguous(@fileContig, secPerClus * sd.SECTOR_SIZE)
+    utils.evaluateSubBool(handle >= 0, @"the file is created with a one-cluster reservation", true)
+    sd.unmount()
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(status, @"the volume mounts again", sd.SUCCESS)
+    utils.evaluateSubValue(sd.freeSpace(), @"free space is back where it was", freeBefore)
+    badLinkEntrySector := -1
+    firstClus := findEntryCluster(@contig83)
+    utils.evaluateSubBool(badLinkEntrySector <> -1 AND firstClus == 0, @"the file is in the directory with first cluster 0", true)
+    sd.deleteFile(@fileContig)
+    utils.showSubTestResults()
+
+PRI keptTailCase() | secPerClus, fat1Lba, freeBefore, runStart, handle, written, firstClus
+' A file that has data keeps the clusters reserved beyond its size: a chain may be longer than the
+' size needs. Two clusters are reserved and one byte is written. The sync names the first cluster
+' and the size together; the close frees nothing, and the second cluster is still the chain's end.
+'
+' @local secPerClus - Sectors per cluster
+' @local fat1Lba - First sector of FAT1
+' @local freeBefore - Free sectors before the file exists
+' @local runStart - The first cluster the reservation takes
+' @local handle - The file's handle
+' @local written - Bytes writeHandle() accepted
+' @local firstClus - The first cluster in the file's directory entry
+
+    utils.startTest(@"A contiguous file with one byte keeps its two reserved clusters, and its entry names the first at the sync")
+    utils.setCheckCountPerTest(7)
+
+    secPerClus := sd.sectorsPerCluster()
+    fat1Lba := sd.debugGetFatSec()
+    sd.deleteFile(@fileContig)
+    freeBefore := sd.freeSpace()
+    runStart := firstFreeRun(2)
+    handle := sd.createFileContiguous(@fileContig, 2 * secPerClus * sd.SECTOR_SIZE)
+    utils.evaluateSubBool(handle >= 0, @"the file is created with a two-cluster reservation", true)
+    bytefill(@writeBuffer, $5A, WRITE_SIZE)
+    written := sd.writeHandle(handle, @writeBuffer, 1)
+    utils.evaluateSubValue(written, @"one byte is written", 1)
+    utils.evaluateSubValue(sd.syncHandle(handle), @"syncHandle() with data", sd.SUCCESS)
+    firstClus := findEntryCluster(@contig83)
+    utils.evaluateSubValue(firstClus, @"the entry names the first reserved cluster", runStart)
+    utils.evaluateSubValue(sd.closeFileHandle(handle), @"closeFileHandle() returns SUCCESS", sd.SUCCESS)
+    utils.evaluateSubValue(freeBefore - sd.freeSpace(), @"free space is still down by both clusters", 2 * secPerClus)
+    utils.evaluateSubValueHex(getFatCell(fat1Lba, runStart + 1), @"the second cluster is still the end of the chain", sd.FAT32_EOC_MARK)
+    sd.deleteFile(@fileContig)
+    utils.showSubTestResults()
+
+PRI runNibble(index) : nibble
+' The reserved high 4 bits planted on one of the three cells of the run.
+'
+' @param index - 0 for the first cell, 1 for the second, 2 for the third
+' @returns nibble - The planted value, in bits 31..28
+
+    case index
+        0: nibble := NIB_RUN_FIRST
+        1: nibble := NIB_RUN_SECOND
+        other: nibble := NIB_RUN_THIRD
+
+PRI firstFreeRun(runCells) : firstCell | cell, lastCell, loaded, runLen
+' Find the first run of consecutive free cells in FAT1 among the volume's clusters, scanning from
+' cluster 2 as the driver does, in the first NIB_SCAN_SECTORS sectors. A cell is free when its low
+' 28 bits are zero.
+'
+' @param runCells - Cells wanted
+' @returns firstCell - The first cell's cluster number; 0 when there is no such run
+' @local cell - Cluster number being examined
+' @local lastCell - Last cluster number searched
+' @local loaded - Index of the FAT sector held in blScratch, -1 before the first read
+' @local runLen - Free cells in the run so far
+
+    firstCell := 0
+    runLen := 0
+    loaded := -1
+    lastCell := (sd.debugGetTotalClusters() + 1) <# (NIB_SCAN_SECTORS * sd.FAT_ENTRIES_PER_SECTOR - 1)
+    repeat cell from sd.ROOT_CLUSTER to lastCell
+        if cell / sd.FAT_ENTRIES_PER_SECTOR <> loaded
+            loaded := cell / sd.FAT_ENTRIES_PER_SECTOR
+            if sd.readSectorRaw(sd.debugGetFatSec() + loaded, @blScratch) <> sd.SUCCESS
+                return 0
+        if (utils.rd32(@blScratch, (cell // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES) & sd.FAT32_ENTRY_MASK) == 0
+            runLen++
+            if runLen == runCells
+                return cell - runCells + 1
+        else
+            runLen := 0
+
+PRI getFatCell(fatLba, cell) : cellValue
+' One FAT cell, all 32 bits, read from the card.
+'
+' @param fatLba - First sector of the FAT
+' @param cell - The cluster number
+' @returns cellValue - The cell; -1 when its sector could not be read
+
+    cellValue := -1
+    if sd.readSectorRaw(fatLba + cell / sd.FAT_ENTRIES_PER_SECTOR, @blScratch) == sd.SUCCESS
+        cellValue := utils.rd32(@blScratch, (cell // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES)
+
+PRI putFatCell(fatLba, cell, cellValue) : bWritten
+' Write one FAT cell, all 32 bits, into its sector and read it back.
+'
+' @param fatLba - First sector of the FAT
+' @param cell - The cluster number
+' @param cellValue - The 32-bit value
+' @returns bWritten - TRUE when the cell reads back as written
+
+    bWritten := false
+    if sd.readSectorRaw(fatLba + cell / sd.FAT_ENTRIES_PER_SECTOR, @blScratch) == sd.SUCCESS
+        utils.wr32(@blScratch, (cell // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES, cellValue)
+        if sd.writeSectorRaw(fatLba + cell / sd.FAT_ENTRIES_PER_SECTOR, @blScratch) == sd.SUCCESS
+            bWritten := getFatCell(fatLba, cell) == cellValue
+
+
+PRI fatSpanCase() | handle, secPerClus, freeBefore, freeAfter, firstClus, lastClus, bOk, bMirror, bChain, status
+' Create a contiguous run of SPAN_CLUSTERS clusters, enough cells to cross at least two FAT
+' sector boundaries, and prove from the card itself that both FATs describe it: the run's
+' cells are identical in FAT1 and FAT2 over every FAT sector it touches, link each cluster to
+' the next and end in an end-of-chain mark, and free space fell by exactly the run. Then delete
+' the file and check the free space is back.
+'
+' @local handle - The run's file handle
+' @local secPerClus - Sectors per cluster
+' @local freeBefore - Free sectors before the run exists
+' @local freeAfter - Free sectors with the run on the card, then after it is deleted
+' @local firstClus - The run's first cluster, read from its directory entry
+' @local lastClus - The run's last cluster
+' @local bOk - The first cluster is a cluster of the volume and the run lies inside it
+' @local bMirror - FAT1 and FAT2 agree over every sector the run touches
+' @local bChain - The cells form the contiguous chain ending in end-of-chain
+' @local status - deleteFile() result
+
+    utils.startTest(@"createFileContiguous() across FAT sectors writes both FATs and counts the run")
+    utils.setCheckCountPerTest(7)
+
+    secPerClus := sd.sectorsPerCluster()
+    sd.deleteFile(@spanFile)
+    freeBefore := sd.freeSpace()
+    handle := sd.createFileContiguous(@spanFile, SPAN_CLUSTERS * secPerClus * sd.SECTOR_SIZE)
+    utils.evaluateSubBool(handle >= 0, @"the run is created", true)
+    if handle >= 0
+        sd.writeHandle(handle, @writeBuffer, 1)                                 ' a reservation left empty is freed at close; one byte keeps the run with the file
+        sd.closeFileHandle(handle)
+    freeAfter := sd.freeSpace()
+    utils.evaluateSubValue(freeBefore - freeAfter, @"free space fell by exactly the run", SPAN_CLUSTERS * secPerClus)
+
+    firstClus := 0
+    if handle >= 0
+        firstClus := findEntryCluster(@span83)
+    lastClus := firstClus + SPAN_CLUSTERS - 1
+    bOk := (firstClus +>= sd.ROOT_CLUSTER) AND (lastClus +<= sd.debugGetTotalClusters() + 1)
+    utils.evaluateSubBool(bOk AND (lastClus / sd.FAT_ENTRIES_PER_SECTOR) - (firstClus / sd.FAT_ENTRIES_PER_SECTOR) >= 2, @"the run touches at least three FAT sectors", true)
+    bMirror := false
+    bChain := false
+    if bOk
+        bMirror, bChain := fatSpanCheck(firstClus, lastClus)
+    utils.evaluateSubBool(bMirror, @"FAT1 and FAT2 agree over every sector the run touches", true)
+    utils.evaluateSubBool(bChain, @"the cells link the run in order and end in end-of-chain", true)
+
+    status := sd.deleteFile(@spanFile)
+    utils.evaluateSubValue(status, @"the run is deleted", sd.SUCCESS)
+    freeAfter := sd.freeSpace()
+    utils.evaluateSubValue(freeAfter, @"free space is back where it was", freeBefore)
+    utils.showSubTestResults()
+
+PRI fatSpanCheck(firstClus, lastClus) : bMirror, bChain | clus, loaded, idx, cell
+' Read the FAT sectors a run of clusters lives in, straight from the card, and check them.
+'
+' @param firstClus - First cluster of the run
+' @param lastClus - Last cluster of the run
+' @returns bMirror - TRUE when FAT1 and FAT2 hold identical bytes in every sector the run touches
+' @returns bChain - TRUE when each cell but the last names the next cluster and the last is an
+'                   end-of-chain mark
+' @local clus - Cluster being checked
+' @local loaded - Index of the FAT sector held in the two buffers, -1 before the first read
+' @local idx - Byte index within a sector
+' @local cell - The cluster's cell, low 28 bits
+
+    bMirror := true
+    bChain := true
+    loaded := -1
+    repeat clus from firstClus to lastClus
+        if clus / sd.FAT_ENTRIES_PER_SECTOR <> loaded
+            loaded := clus / sd.FAT_ENTRIES_PER_SECTOR
+            if sd.readSectorRaw(sd.debugGetFatSec() + loaded, @blSaveFat) <> sd.SUCCESS
+                return false, false
+            if sd.readSectorRaw(sd.debugGetFatSec() + sd.debugGetSecPerFat() + loaded, @blSaveFat2) <> sd.SUCCESS
+                return false, false
+            repeat idx from 0 to sd.SECTOR_SIZE - 1
+                if blSaveFat[idx] <> blSaveFat2[idx]
+                    bMirror := false
+                    quit
+        cell := utils.rd32(@blSaveFat, (clus // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES) & sd.FAT32_ENTRY_MASK
+        if clus < lastClus
+            if cell <> clus + 1
+                bChain := false
+        elseif cell +< sd.FAT32_EOC_MIN
+            bChain := false
+
+PRI compactBadLinkCase(pTitle, plantValue) | status, handle, secIdx, secPerClus, firstClus, fatSector, fat2Sector, dirSector, cellOfs, bOk, bKept
+' One bad-link case: build a two-cluster file, plant plantValue as its first link in FAT1 with
+' a raw write, run compactFile(), check the refusal and that neither FAT changed, then put the
+' FAT sectors and the directory sector back, verify, and delete the file.
+'
+' @param pTitle - Test title
+' @param plantValue - Value written over the first cluster's FAT cell
+' @local status - Result of the most recent step
+' @local handle - Fixture file handle
+' @local secIdx - Sector index being written
+' @local secPerClus - Sectors per cluster
+' @local firstClus - The fixture's first cluster
+' @local fatSector - FAT1 sector holding that cluster's cell
+' @local fat2Sector - Its FAT2 mirror
+' @local dirSector - Sector of the fixture's directory entry
+' @local cellOfs - Byte offset of the cell in its sector
+' @local bOk - A step succeeded
+' @local bKept - The sectors read back as they must be
+
+    utils.startTest(pTitle)
+    utils.setCheckCountPerTest(4)                                               ' the four checks inside the setup gate; a failed gate scores one failing record
+
+    secPerClus := sd.sectorsPerCluster()
+    sd.deleteFile(@badLinkFile)
+    bOk := false
+    handle := sd.createFileNew(@badLinkFile)
+    if handle >= 0
+        bOk := true
+        utils.fillBufferWithValue(@writeBuffer, sd.SECTOR_SIZE, PATTERN_BYTE)
+        repeat secIdx from 0 to secPerClus                      ' one cluster and one more sector: two clusters
+            if sd.writeHandle(handle, @writeBuffer, sd.SECTOR_SIZE) <> sd.SECTOR_SIZE
+                bOk := false
+                quit
+        sd.closeFileHandle(handle)
+
+    firstClus := 0
+    dirSector := 0
+    if bOk
+        firstClus := findEntryCluster(@badLink83)
+        dirSector := badLinkEntrySector
+        bOk := (firstClus +>= sd.ROOT_CLUSTER AND firstClus +<= sd.debugGetTotalClusters() + 1)
+    fatSector := sd.debugGetFatSec() + firstClus / sd.FAT_ENTRIES_PER_SECTOR
+    fat2Sector := fatSector + sd.debugGetSecPerFat()
+    cellOfs := (firstClus // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES
+    if bOk
+        bOk := (sd.readSectorRaw(fatSector, @blSaveFat) == sd.SUCCESS) AND (sd.readSectorRaw(fat2Sector, @blSaveFat2) == sd.SUCCESS) AND (sd.readSectorRaw(dirSector, @blSaveDir) == sd.SUCCESS)
+    ifnot bOk
+        debug("  SETUP FAILED - two-cluster fixture not built or its sectors not captured")
+        utils.recordFail()
+
+    if bOk
+        bytemove(@blPlan, @blSaveFat, sd.SECTOR_SIZE)
+        utils.wr32(@blPlan, cellOfs, plantValue)
+        status := sd.writeSectorRaw(fatSector, @blPlan)
+        if status == sd.SUCCESS
+            status := sd.readSectorRaw(fatSector, @blScratch)
+        utils.evaluateSubBool(status == sd.SUCCESS AND utils.rd32(@blScratch, cellOfs) == plantValue, @"bad link planted in FAT1", true)
+
+        status := sd.compactFile(@badLinkFile)
+        utils.evaluateSubValue(status, @"compactFile() returns E_BAD_CHAIN", sd.E_BAD_CHAIN)
+
+        bKept := blSectorIs(fatSector, @blPlan) AND blSectorIs(fat2Sector, @blSaveFat2)
+        utils.evaluateSubBool(bKept, @"FAT1 holds the planted sector, FAT2 is untouched", true)
+
+        ' Put back every sector compaction could have changed, then prove it
+        status := sd.writeSectorRaw(fatSector, @blSaveFat)
+        if status == sd.SUCCESS
+            status := sd.writeSectorRaw(fat2Sector, @blSaveFat2)
+        if status == sd.SUCCESS
+            status := sd.writeSectorRaw(dirSector, @blSaveDir)
+        bKept := (status == sd.SUCCESS) AND blSectorIs(fatSector, @blSaveFat) AND blSectorIs(fat2Sector, @blSaveFat2) AND blSectorIs(dirSector, @blSaveDir)
+        status := sd.deleteFile(@badLinkFile)
+        utils.evaluateSubBool(bKept AND status == sd.SUCCESS, @"card restored and the fixture deleted", true)
+    else
+        sd.deleteFile(@badLinkFile)
+    utils.showSubTestResults()
+
+PRI findEntryCluster(pName83) : startClstr | secIdx, entIdx, entOfs, nameIdx, bMatch, bEnd, rootSec
+' Find a file in the root directory straight from the card and return its first cluster.
+' Records the entry's sector in badLinkEntrySector. Scans the root's first cluster and stops
+' at the directory's end marker.
+'
+' @param pName83 - Pointer to the file's 11-byte directory name (8 + 3, space padded)
+' @returns startClstr - First cluster, or 0 when no live entry has that name
+' @local secIdx - Sector index within the root cluster
+' @local entIdx - Entry index within the sector
+' @local entOfs - Byte offset of that entry
+' @local nameIdx - Index into the 11-byte name
+' @local bMatch - The entry's name equals the fixture's
+' @local bEnd - The scan is over
+' @local rootSec - First sector of the root directory
+
+    startClstr := 0
+    bEnd := false
+    rootSec := sd.debugGetRootSec()
+    repeat secIdx from 0 to sd.sectorsPerCluster() - 1
+        if sd.readSectorRaw(rootSec + secIdx, @blScratch) <> sd.SUCCESS
+            quit
+        repeat entIdx from 0 to sd.SECTOR_SIZE / sd.DIR_ENTRY_SIZE - 1
+            entOfs := entIdx * sd.DIR_ENTRY_SIZE
+            if blScratch[entOfs] == 0
+                bEnd := true
+                quit
+            if blScratch[entOfs] <> sd.DIR_ENTRY_DELETED
+                bMatch := true
+                repeat nameIdx from 0 to NAME83_LEN - 1
+                    if blScratch[entOfs + nameIdx] <> BYTE[pName83][nameIdx]
+                        bMatch := false
+                        quit
+                if bMatch
+                    startClstr := utils.rd16(@blScratch, entOfs + sd.DE_CLUS_HI_OFFSET) << 16 | utils.rd16(@blScratch, entOfs + sd.DE_CLUS_LO_OFFSET)
+                    badLinkEntrySector := rootSec + secIdx
+                    bEnd := true
+                    quit
+        if bEnd
+            quit
+
+PRI blSectorIs(sector, pExpected) : bSame
+' Read a sector raw and compare it with an image.
+'
+' @param sector - Absolute sector to read
+' @param pExpected - Pointer to the 512 bytes it must hold
+' @returns bSame - TRUE when the read succeeded and every byte matches
+
+    bSame := (sd.readSectorRaw(sector, @blScratch) == sd.SUCCESS)
+    if bSame
+        bSame := utils.bytesEqual(@blScratch, pExpected, sd.SECTOR_SIZE)
+
 PRI cleanupAllFiles()
 ' Delete all test files (ignore errors for files that don't exist).
 '
 
+    sd.deleteFile(@badLinkFile)
     sd.deleteFile(@fileA)
     sd.deleteFile(@spacerFile)
     sd.deleteFile(@bystander)

@@ -38,7 +38,7 @@ Pass 4              FAT1/FAT2 sync, free count
 summary             closing banner, totals and the status line
 ```
 
-If the MBR or VBR cannot be read, carries a bad signature, has a zero partition start, has a zero in a critical BPB field, or declares other than one or two FATs, `readGeometry()` reports an `ERROR:` or `FATAL: Cannot read filesystem geometry` line and the run ends there: nothing after the geometry can be located without it.
+If the MBR or VBR cannot be read, carries a bad signature, has a zero partition start, has a zero in a critical BPB field, declares other than one or two FATs, declares a sectors-per-FAT larger than any FAT32 table can have, or leaves no data region, `readGeometry()` reports an `ERROR:` or `FATAL: Cannot read filesystem geometry` line and the run ends there: nothing after the geometry can be located without it. A boot sector that describes more clusters than its FAT has cells for does not stop the run: `readGeometry()` reports it as an `ERROR:`, counts it, and measures the volume at the FAT's capacity so no pass reads past the table.
 
 ### Itemized MBR and VBR checks
 
@@ -54,30 +54,42 @@ These 23 checks run in both modes. They are checks, not repairs: the MBR and VBR
 | Partition start | > 0 at offset `$1C6` |
 | Partition size | > 0 at offset `$1CA` |
 
-**VBR (partition start sector) — 18 checks:**
+**VBR (partition start sector) — the itemized checks, each with one class:**
 
-| Test | Expected Value |
-|------|----------------|
-| Jump instruction | `$EB` or `$E9` at offset 0 |
-| Boot signature | `$AA55` at offset `$1FE` |
-| Bytes/sector | 512 |
-| Sectors/cluster | Power of 2, 1-128 |
-| Reserved sectors | 32 |
-| Number of FATs | 2 |
-| Root entry count | 0 (FAT32) |
-| Total sectors 16-bit | 0 (FAT32) |
-| Media type | `$F0` or `$F8` |
-| FAT size 16-bit | 0 (FAT32) |
-| Hidden sectors | 0 or the partition start |
-| Total sectors 32-bit | > 0 |
-| Sectors/FAT | > 0 |
-| Root cluster | 2 |
-| FSInfo sector | 1 |
-| Backup boot sector | 6 |
-| Extended boot signature | `$29` |
-| FS type string | `FAT32` |
+D = damage (a `[FAIL]`, counted as an error), U = legal but unsupported (`[UNSUPPORTED]`, no error, `STATUS: UNSUPPORTED`), A = advisory (a `[NOTE]` or a reported value, never a `[FAIL]`, no effect on the verdict). The specification lines are those of the Microsoft FAT Specification (2005), by field row.
 
-Several of these compare against the layout this driver's formatter writes (32 reserved sectors, root cluster 2, FSInfo at sector 1, backup boot sector at 6, two FATs). A `[FAIL]` on one of them means the volume differs from that layout, not necessarily that it is damaged.
+| Test | Expected value | Class and deciding rule |
+|------|----------------|-------------------------|
+| Jump instruction | `$EB` or `$E9` at offset 0 | D: BS_jmpBoot has two allowed forms |
+| Boot signature | `$AA55` at offset `$1FE` | D: Signature_word is `$55`,`$AA` |
+| Bytes/sector | 512 | U for 1024, 2048, 4096 (BPB_BytsPerSec allows exactly those four); D for any other value |
+| Sectors/cluster | Power of 2, 1-128 | D: BPB_SecPerClus "must be a power of 2 that is greater than 0" |
+| Reserved sectors | > 0; the count is reported | D for 0 ("must not be 0"); any other count is A, reported only, because BPB_RsvdSecCnt is how a formatter aligns the data area |
+| Number of FATs | 2 | U for 1 ("2 is recommended although 1 is acceptable"); D for 0 or more than 2 |
+| Root entry count | 0 (FAT32) | D: "must be set to 0" |
+| Total sectors 16-bit | 0 (FAT32) | D: "must be 0" |
+| Media type | `$F0` or `$F8` to `$FF` | D: BPB_Media's legal values; a legal value other than `$F8` also prints an A note |
+| FAT size 16-bit | 0 (FAT32) | D: "must be 0" |
+| Hidden sectors | any | A: BPB_HiddSec is the partitioning scheme's; a value other than 0 and the partition start is a `[NOTE]`, and it is never used to align the data area |
+| Total sectors 32-bit | > 0, and not beyond the partition | D |
+| Data clusters | at least 65,525 ("there is no such thing as a FAT32 volume that has less than 65,525 clusters") | D |
+| Sectors/FAT | > 0 | D |
+| Root cluster | A cluster of the volume (2 to total clusters + 1) whose FAT1 cell holds a link or an end-of-chain mark | D (a root outside the volume or marked bad is an error; a free cell is a pass 1 repair); a root cluster other than 2 is A, a `[NOTE]`: "usually 2 but not required to be 2" |
+| FSInfo sector | Inside the reserved area (the number is reported) | D outside it; the number is A |
+| Backup boot sector | Inside the reserved area, or 0 for none (the number is reported) | D outside it; 0 (none) is legal and A, pass 1 says there is nothing to compare |
+| FAT mirroring flags | reported | U when BPB_ExtFlags bit 7 is set |
+| Extended boot signature | `$29` | `$29`: pass. Not `$29` while BS_VolID, BS_VolLab and BS_FilSysType are all zero: A, a `[NOTE]` ("set to 0x29 if either of the following two fields are non-zero"). Not `$29` while any of the three is set: D |
+| FS type string | `FAT32` plus three spaces | A: "informational only and does not determine the FAT type"; another string is a `[NOTE]` |
+| Version (BPB_FSVer) | 0:0 | D (checked before the list, with the other refusals) |
+| OEM name | any | A by definition ("any desired value"); not checked |
+
+The reserved sector count, the FSInfo sector, the backup boot sector and the media byte are the boot sector's to choose: the FAT specification calls 32, 1 and 6 "usual" and allows media bytes `$F0` and `$F8` to `$FF`. They are reported, and only a value outside what the specification allows is a `[FAIL]`. A volume with a second FAT missing is not audited at all: `Number of FATs is N; only 2 are supported -- nothing is checked or repaired` ends the run before any pass (the engine takes the second FAT to be where, on such a volume, the data region is). With one FAT (legal) the run is `STATUS: UNSUPPORTED` and counts no error; with 0 or more than 2 it counts an error.
+
+A first partition whose type byte is neither `$0B` nor `$0C` is refused first, the way the driver's `mount()` refuses it (`do_mount()` finds the volume only through such a partition): the audit prints `ERROR: Partition 1 type is $N; only $0B or $0C (FAT32) is checked -- nothing is checked or repaired`, shows `Partition type FAT32 ($0B or $0C)` as a `[FAIL]` structural check, counts an error, and runs no pass. `SD_FAT32_fsck` refuses the same volume and writes nothing.
+
+A boot sector the driver's `mount()` would refuse is not audited further. Before the checks above, the audit applies the mount's own rules to the fields that say what kind of volume this is: bytes per sector other than 512, sectors per cluster 0 or not a power of 2, a reserved sector count of 0, a filesystem version other than 0:0, a nonzero root entry count, 16-bit total sector count or 16-bit FAT size, `BPB_ExtFlags` bit 7 set (FAT mirroring disabled), a total sector count beyond the MBR partition, and fewer data clusters than the 65,525 a FAT32 volume has (the cluster count alone decides the type, so other systems read such a volume as FAT16; damage, a `[FAIL]` structural check). The run ends with `nothing is checked or repaired` before any pass: the geometry derived from such a boot sector would name the wrong sectors, and no pass walks it. The same refusal applies to `SD_FAT32_fsck`, which writes nothing either. A value the specification forbids is damage: a `[FAIL]` structural check with an `ERROR:` line naming the value, counted as an error. A value the specification allows, which the driver does not support (1024, 2048 or 4096 bytes per sector, and mirroring disabled), is printed as `[UNSUPPORTED]`, counts no error, and ends the run with `STATUS: UNSUPPORTED`; `getUnsupportedCount()` reports how many.
+
+The root cluster is not one of them. The FAT32 specification makes the boot sector's root-cluster field "usually 2 but not required to be 2", and a utility that moves the root off a bad cluster 2 names another cluster, so the check is the one the driver applies at mount: the field names a cluster of this volume and that cluster's FAT cell is in use. A root cluster outside the volume, or a root cell holding the bad-cluster mark, is also counted as an error, because neither can be repaired. A root cell that reads free is a pass 1 repair, and a root cell that links outside the volume is judged by pass 2's chain check.
 
 ### Passes 1 to 4 in audit mode
 
@@ -85,19 +97,21 @@ The passes are the ones in [SD-FAT32-FSCK-THEORY.md](SD-FAT32-FSCK-THEORY.md). I
 
 | Pass | Finding reported as `needs repair` |
 |------|-------------------------------------|
-| 1 | Backup VBR (partition sector 6) differs from the primary |
-| 1 | FSInfo lead, structure or trailing signature wrong |
-| 1 | Backup FSInfo (partition sector 7) differs from the primary |
-| 1 | FAT[0] is not `$0FFFFF00` plus the BPB media byte; FAT[1] is not an end-of-chain marker; FAT[2] (root cluster) is marked free |
+| 1 | Backup VBR (the sector `BPB_BkBootSec` names; none when it is 0) differs from the primary |
+| 1 | FSInfo (the sector `BPB_FSInfo` names) lead, structure or trailing signature wrong |
+| 1 | FAT[0] is not `$0FFFFF00` plus the BPB media byte; FAT[1] has a bit other than its clean-shutdown and no-disk-error bits clear (those two bits are volume state, not damage); the root cluster's FAT cell (the cluster the boot sector names, usually 2) is marked free |
 | 2 | A chain with a free or reserved next reference, or one that leaves the volume |
+| 2 | A chain that reaches a cluster marked bad: the chain would be ended at the cluster before it (also an error; the bad cluster stays marked bad) |
 | 2 | An end-of-directory marker with live entries stranded beyond it |
 | 2/3 | Lost clusters: allocated in the FAT, referenced by no directory entry |
 | 4 | FAT2 sectors that differ from FAT1 |
 | 4 | FSInfo free count that differs from the count taken from FAT1 |
 
+When `BPB_ExtFlags` bit 7 is set the FAT is not mirrored: one FAT is live and the other is not a copy. The specification allows it, so the audit refuses the volume before pass 1 (see above) as unsupported, not as damaged: `BPB_ExtFlags $N -- FAT mirroring is disabled, which is legal; only a mirrored volume is checked`, with `[UNSUPPORTED]` and `STATUS: UNSUPPORTED`, and no error counted; no pass compares the FATs or reads the free count.
+
 FAT[0] is compared against the card's *actual* media byte from the BPB rather than a fixed `$F8`, because a volume formatted with media byte `$F0` carries `$0FFFFFF0` in FAT[0] legitimately.
 
-Other findings are errors or warnings, because neither engine repairs them: cross-linked clusters, a bad directory start cluster, a file with a size but no cluster, a chain longer than the safety limit, and a directory nested deeper than 16 levels (warning). A chain whose length does not match its file size is a warning. Fragmented files are counted and reported but are not a finding. The stranded-entry finding counts as both an error and a repair, so a run that reports it ends `ERRORS REMAIN`.
+Other findings are errors or warnings, because neither engine repairs them: cross-linked clusters, a bad directory start cluster, a directory entry other than `..` with no first cluster, a subdirectory whose `.` does not name its own first cluster or whose `..` does not name its parent's first cluster (0 when the parent is the root), a file with a size but no cluster, a file of size 0 with a first cluster, a chain too short for its file's size, a chain longer than the safety limit, and a directory nested deeper than 16 levels (warning). A chain longer than its file's size needs, with a size above 0, is legal (a chain may be longer than the size needs) and is a `[NOTE]`, neither an error nor a warning. Fragmented files are counted and reported but are not a finding. The stranded-entry finding counts as both an error and a repair, so a run that reports it ends `ERRORS REMAIN`.
 
 ### Unreadable sectors
 
@@ -119,15 +133,18 @@ STATUS: REPAIRS NEEDED
 
 A `Fragmented files:` line follows `Directories:` when any file is fragmented.
 
-followed by one of three statuses, computed from the error count and the repair count:
+followed by one of four statuses, computed from the error count and the repair count:
 
 | Status | Condition |
 |--------|-----------|
 | `STATUS: CLEAN` | No errors and no repairs needed |
 | `STATUS: REPAIRS NEEDED` | No errors, but at least one repair would be made. The text says nothing was repaired and points to `SD_FAT32_fsck` |
 | `STATUS: ERRORS REMAIN` | At least one error |
+| `STATUS: UNSUPPORTED` | The volume is legal but has a feature this driver does not support (one FAT, FAT mirroring disabled, other than 512 bytes per sector). Nothing was checked or changed. Printed in place of the summary, which a refused volume never reaches; no error is counted |
 
-`Repairs needed` counts what fsck would repair; in fsck mode the same line reads `Repairs`. The `Structural checks` tally of the itemized MBR and VBR checks is reported on its own line; it is not an input to the status.
+A run that cannot read or accept the boot record (the MBR or the VBR could not be read, or a boot signature is wrong) reports the error, counts it, checks nothing, and ends with `STATUS: ERRORS REMAIN`.
+
+`Repairs needed` counts what fsck would repair; in fsck mode the same line reads `Repairs`. The `Structural checks` tally of the itemized MBR and VBR checks is reported on its own line. Every failed damage check counts its own error, and the summary counts one more if a check failed and no error or repair was counted, so a failed structural check can never end in `CLEAN`. A `[NOTE]` is in no count.
 
 ## Which Inconsistencies Are Benign
 
@@ -138,13 +155,13 @@ of them.
 
 | Finding | Meaning | Risk in normal use | Risk in recovery |
 |---|---|---|---|
-| **Partition type `$0B` instead of `$0C`** | Both are FAT32; `$0B` is the CHS-addressing code and `$0C` the LBA one. The on-disk format is identical | None. The driver locates the volume from the partition's LBA start field and never reads the type byte for addressing; `mount()` accepts both | None |
-| **Backup FSInfo differs from the primary** | FSInfo holds only the free-cluster count and a next-free hint, both recalculable from the FAT. Operating systems routinely update the primary and not the backup | None. Nothing reads the backup in normal operation | Negligible: a stale backup would give stale hints, and recovery rescans the FAT anyway |
-| **Backup VBR differs from the primary** | The backup boot sector (partition sector 6) is a complete copy of the BPB | None. Nothing reads the backup in normal operation | **Low but real.** If the primary boot sector became unreadable, the BPB geometry (sectors per cluster, FAT size, root cluster) cannot be recalculated from other on-disk data, so a stale backup would mislead recovery |
+| **Partition type `$0B` instead of `$0C`** | Both are FAT32; `$0B` is the CHS-addressing code and `$0C` the LBA one. The on-disk format is identical | None. The driver locates the volume from the partition's LBA start field, not from the type byte; `mount()` and the audit accept `$0B` and `$0C` and refuse any other type | None |
+| **Backup FSInfo differs from the primary** | FSInfo holds only the free-cluster count and a next-free hint, both recalculable from the FAT. The specification keeps only the copy `BPB_FSInfo` names up to date, so the copy beside the backup boot record goes stale by design | None. Nothing reads the backup in normal operation, and neither the audit nor fsck compares or writes it | Negligible: a stale backup would give stale hints, and recovery rescans the FAT anyway |
+| **Backup VBR differs from the primary** | The backup boot sector (the sector `BPB_BkBootSec` names, usually 6) is a complete copy of the BPB | None. Nothing reads the backup in normal operation | **Low but real.** If the primary boot sector became unreadable, the BPB geometry (sectors per cluster, FAT size, root cluster) cannot be recalculated from other on-disk data, so a stale backup would mislead recovery |
 
 The audit's checks follow that ranking. It **accepts** `$0B` or `$0C`. It does not check
 the MBR's CHS fields, which many tools leave unmaintained and the driver ignores. A
-backup-VBR or backup-FSInfo mismatch is reported as a repair the fsck utility would make
+backup-VBR mismatch is reported as a repair the fsck utility would make
 ("needs repair: backup VBR out of sync with the primary") and finishes the run with
 `STATUS: REPAIRS NEEDED`, not as an error: the volume is usable, and the fix --
 copying the primary over the backup -- is exactly what the fsck utility does.

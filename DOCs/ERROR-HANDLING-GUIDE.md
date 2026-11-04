@@ -84,7 +84,7 @@ failure. Each has a designated second question:
 |---|---|---|
 | `readHandle()` | a positive count shorter than requested | `handleError(handle)` |
 | `writeHandle()` | a positive count shorter than requested | `handleError(handle)` |
-| `readDirectoryHandle()` | `0` — end of directory *or* a failed read | `ERROR()` |
+| `readDirectoryHandle()` | `0` — end of directory *or* a failed read (`E_FILE_NOT_FOUND` is the clean end and stays the answer on every later call; anything else is the read's own code or `E_BAD_CHAIN`) | `ERROR()` |
 | `readDirectory()` | `0` — no such entry *or* a failed read | `ERROR()` |
 | `readSectorsRaw()` | returns a **status**, not a count — see below | `lastRawSectorCount()` |
 | `writeSectorsRaw()` | returns a **status**, not a count — see below | `lastRawSectorCount()` |
@@ -208,7 +208,20 @@ Both stop at `MAX_FILE_SIZE` (`$FFFF_FF00`, 4 GB − 256):
 - `createFileContiguous()` with a size above the cap is refused with `E_FILE_TOO_LARGE`
   before anything is allocated.
 - `seekHandle()` refuses any position above the file's size with `E_END_OF_FILE`, as
-  before. No size is above the cap, so no position is either.
+  before. No size is above the cap, so no position is either. It also walks the file's
+  cluster chain, so a link the volume cannot have returns `E_BAD_CHAIN`, and a chain that
+  ends before the position returns `E_END_OF_FILE`.
+- `openFileRead()` and `openDirectory()` return `E_BAD_CHAIN` for an entry that names a first
+  cluster the volume does not have, and for a path through a directory whose chain is
+  cyclic. `openFileRead()` also returns it for a file with a size and no first cluster (an
+  empty file may carry cluster 0), and `changeDirectory()`, `openDirectory()` and a path
+  through a directory entry other than `..` with a first cluster of 0 return it too: only
+  `..` holds 0 (it means the root).
+- `openFileWrite()`, `compactFile()`, `rename()` and `moveFile()` of a file with the read-only
+  attribute return `E_FILE_PROTECTED`, and nothing is opened or changed (`rename()` also
+  refuses a read-only directory).
+- `deleteFile()`, `rename()` (the old name) and `moveFile()` return `E_INVALID_PARAM` for a
+  path whose last component is `.` or `..`, and change nothing.
 
 **Test a size or a position with `isHandleError()`, not with `< 0`.** `tellHandle()` and
 `fileSizeHandle()` return an unsigned value or an error code. A size of 2 GB or more is
@@ -343,7 +356,10 @@ leaves behind:
 | `freeSpace()` | returns 0 rather than a plausible-but-wrong count |
 | `deleteFile()` | the file is left **intact** rather than half-deleted |
 | `rename()` / `moveFile()` | the original is left in place; the file never exists in two directories |
-| `createFileNew()` | if the cluster chain could not be completed, no cluster is reported allocated |
+| `createFileNew()` | the entry names first cluster 0 until the first write allocates one; a first write that cannot allocate leaves it at 0 |
+| `deleteFile()` / `moveFile()` and long names | the long-name entries a PC left before the short entry are marked deleted after the short entry; if that fails the file is still deleted or moved, the call returns the failure, and the entries stay behind as orphans |
+| `rename()` and long names | the new short entry is written first, then the long-name entries are marked deleted. If the short-entry write fails the call returns the failure and the file keeps its old name and its long name. If marking the long-name entries fails, the file is renamed, the call returns the failure, and the long-name entries stay as orphans (their checksum is the old name's) |
+| `createFileContiguous()` | the entry is written with size 0 and first cluster 0 and the handle holds the reservation until the first sync with data; a close or `unmount()` with the file still empty frees the reservation. A card removed before that first sync leaves the reserved clusters allocated and reached by no entry (a lost chain for fsck) |
 
 The governing rule behind the last few: **a leak costs space, a cross-link costs data.** On
 any partial failure the driver would rather strand a cluster than hand the same cluster to
@@ -479,12 +495,12 @@ Codes are grouped in tiers so a range test tells you what kind of problem you ha
 | Code | Constant | Meaning |
 |---|---|---|
 | -20 | `E_NOT_MOUNTED` | Filesystem not mounted |
-| -49 | `E_DIR_FULL` | Directory has no free entry slot and its cluster chain has ended. **The path is valid** — there is simply nowhere to put the new entry. Distinct from `E_FILE_NOT_FOUND`, which means the path was not found. |
+| -49 | `E_DIR_FULL` | Directory has no free entry slot and its cluster chain has ended. **The path is valid** — there is simply nowhere to put the new entry. Distinct from `E_FILE_NOT_FOUND`, which means the path was not found. `setVolumeLabel()` returns it when the root has no label entry and no free slot to create one in. |
 | -21 | `E_INIT_FAILED` | **Reserved — never returned.** Was the generic init failure; `mount()` and `initCardOnly()` now return the specific cause instead (`E_NO_CARD`, `E_BAD_RESPONSE`, `E_TIMEOUT`). Testing for it will never match. |
-| -22 | `E_NOT_FAT32` | Card not formatted as FAT32 |
+| -22 | `E_NOT_FAT32` | Card not formatted as FAT32, or the volume's boot sector describes a geometry the driver cannot mount: a FAT count other than 2, a sectors-per-cluster that is not a nonzero power of 2, **a root directory cluster that is not a cluster of the volume, or whose FAT entry is free, marked bad or links outside the volume** (a root may start at any cluster of the volume, not only 2), a total sector count larger than the MBR partition the volume sits in, or one that leaves no data cluster or describes more clusters than the FAT has cells for, or a boot sector that breaks a FAT32 rule: a reserved sector count of 0, a boot signature other than $55,$AA at bytes 510/511, a filesystem version other than 0:0, a nonzero root entry count, 16-bit total sector count or 16-bit FAT size, or `BPB_ExtFlags` bit 7 set (FAT mirroring disabled, one FAT live) |
 | -23 | `E_BAD_SECTOR_SIZE` | Sector size not 512 bytes |
 | -24 | `E_BAD_FSINFO` | FSInfo signatures invalid; the free-space hint cannot be updated |
-| -25 | `E_BAD_CHAIN` | Cluster chain disagrees with the directory entry |
+| -25 | `E_BAD_CHAIN` | Cluster chain disagrees with the directory entry, a directory's cluster chain is cyclic, or a chain links to a cluster the volume cannot have (a link of 0 or 1, the bad-cluster mark, or a number past the volume's last cluster), a file with a size and no first cluster, or a directory entry other than `..` whose first cluster is 0 |
 | -26 | `E_STACK_OVERFLOW` | Worker cog wrote past its stack — nothing it reports can be trusted |
 | -27 | `E_METADATA_PROTECTED` | A raw write below the mounted volume's boot sector was refused |
 
@@ -513,13 +529,14 @@ was written.
 | -40 | `E_FILE_NOT_FOUND` | File doesn't exist |
 | -41 | `E_FILE_EXISTS` | File already exists |
 | -42 | `E_NOT_A_FILE` | Expected file, found directory |
-| -43 | `E_NOT_A_DIR` | Expected directory, found file. `changeDirectory()` reports this only for a name that exists and is not a directory; a missing name (including the volume label, invisible to file APIs) reports `E_FILE_NOT_FOUND` |
+| -43 | `E_NOT_A_DIR` | Expected directory, found file. `changeDirectory()`, and `moveFile()` for its destination folder, report this only for a name that exists and is not a directory; a missing name (including the volume label, invisible to file APIs) reports `E_FILE_NOT_FOUND` |
 | -44 | `E_DIR_NOT_EMPTY` | `deleteFile()` on a directory that still has entries — empty it first |
 | -45 | `E_FILE_NOT_OPEN` | **Reserved** — never produced; a closed handle reports `E_INVALID_HANDLE` |
 | -46 | `E_END_OF_FILE` | Read past end of file |
 | -47 | `E_FILE_OPEN` | `deleteFile()`, `rename()` or `moveFile()` on a file that still has an open handle (and `rename()` on a directory a directory handle has open) — close it first |
+| -48 | `E_FILE_PROTECTED` | The entry exists and the call is refused: `deleteFile()` of a read-only, hidden, system or volume-label entry; `openFileWrite()`, `compactFile()`, `rename()` and `moveFile()` of a read-only file. Not the same as `E_FILE_NOT_FOUND` |
 | -50 | `E_FILE_TOO_LARGE` | The file would pass `MAX_FILE_SIZE` (4 GB − 256). From `handleError()` after a short write: the write stopped at the cap. From `writeHandle()` itself: the position is already at the cap. From an open: the directory entry gives a size above the cap. From `createFileContiguous()`: the size asked for is above the cap |
-| -60 | `E_DISK_FULL` | No free clusters. A create that had to grow its directory reports this only for a genuinely full disk — a physical failure during the extend reports its own code (e.g. `E_IO_ERROR`) |
+| -60 | `E_DISK_FULL` | No free clusters. `newDirectory()`, which needs a cluster of its own, and the first `writeHandle()` of a new file report this on a genuinely full disk; `createFileNew()` itself takes no cluster. A directory that cannot grow because the disk is full still gives up its last slot (the next create into it returns `E_DIR_FULL`), and a physical failure during an extend reports its own code (e.g. `E_IO_ERROR`) |
 | -61 | `E_NO_CONTIGUOUS_SPACE` | No contiguous run of sufficient length |
 | -62 | `E_FILE_OPEN_FOR_COMPACT` | File is open; cannot compact |
 | -63 | `E_VERIFY_FAILED` | Read-back verification failed after compact |
@@ -534,7 +551,7 @@ was written.
 | -91 | `E_INVALID_HANDLE` | Not a live handle: out of range, never issued, or closed (even if its slot has since been reused) |
 | -92 | `E_FILE_ALREADY_OPEN` | File already open for writing (single-writer policy) |
 | -93 | `E_WRONG_HANDLE_KIND` | A live handle of the wrong kind for this operation: a directory handle given to a file method, a file handle given to a directory method, or `writeHandle()` on a handle opened for reading. The handle stays open. `E_NOT_A_DIR_HANDLE` is the former name, kept as an alias |
-| -94 | `E_INVALID_PARAM` | Parameter value out of range, including a negative `readHandle()` or `writeHandle()` count (nothing moves, and the position is unchanged) |
+| -94 | `E_INVALID_PARAM` | Parameter value out of range, including a negative `readHandle()` or `writeHandle()` count (nothing moves, and the position is unchanged), a create or rename name that is not a file name, and a `deleteFile()`, `rename()` or `moveFile()` source whose last component is `.` or `..` |
 | -95 | `E_ASYNC_BUSY` | An async operation is already in flight — from a second `start*()`, or from any blocking API call by the cog that owns it |
 | -96 | `E_NO_ASYNC_OP` | No async operation, or it belongs to another cog |
 

@@ -90,6 +90,12 @@ The driver uses a handle-based file API that supports **multiple files and direc
 
 The driver uses **8.3 short filenames** (up to 8 characters, a dot, and a 3-character extension). Names are case-insensitive — `"DATA.TXT"`, `"data.txt"`, and `"Data.Txt"` all refer to the same file. Long filenames (LFN) are not supported.
 
+A create or a rename never shortens a name to fit. `createFileNew()`, `newDirectory()`, `createFileContiguous()` and `rename()` return `E_INVALID_PARAM` (-94), and write nothing, for a name with more than 8 characters before the dot, more than 3 after it, a second dot, a character below `$20`, one of `"` `*` `+` `,` `/` `:` `;` `<` `=` `>` `?` `[` `\` `]` `|`, or a space or a dot as its first character. `datalogger01.csv` is refused; name the file `DATALOG1.CSV`. Looking up a name that is not an 8.3 name (`openFileRead()`, `openFileWrite()`, `changeDirectory()`, `deleteFile()`, `moveFile()`) returns `E_FILE_NOT_FOUND`, because no entry can carry it.
+
+A new file has no cluster: `createFileNew()` leaves its entry at first cluster 0 and size 0, and the first `writeHandle()` allocates the first cluster. A full volume therefore reports `E_DISK_FULL` from the write, not from the create.
+
+When a PC has written a long name for a file, its long-name entries sit before the short entry. `deleteFile()`, `rename()` and `moveFile()` mark them deleted with the short entry. The driver itself writes only short names, so a renamed file keeps only its new short name.
+
 ### Opening Files
 
 ```spin2
@@ -367,6 +373,8 @@ PUB closeDirectoryHandle(handle) : status
 ```
 
 Directory handles share the same pool as file handles (`MAX_OPEN_FILES` total). Pass `"."` or `""` to enumerate the calling cog's CWD, or any path to enumerate a specific directory.
+
+`openDirectory()` returns a negative code on failure: `E_FILE_NOT_FOUND`, `E_NOT_A_DIR`, `E_TOO_MANY_FILES`, `E_BAD_CHAIN` (the directory's entry or chain is not one the volume can have) or a card-level code. `readDirectoryHandle()` returns `0` at the end of the directory and on a failed read; `error()` tells them apart: `E_FILE_NOT_FOUND` is the clean end, and it stays the answer on every later call on that handle. Anything else is the read's own code or `E_BAD_CHAIN`.
 
 **Example - List a Specific Directory Without Changing CWD:**
 ```spin2
@@ -691,7 +699,7 @@ PUB seekHandle(handle, position) : result
 | `handle` | File handle |
 | `pos` | Byte offset from start of file |
 
-**Returns:** `SUCCESS` (0) on success, or a negative error code if position is beyond end of file
+**Returns:** `SUCCESS` (0) on success, or a negative error code: `E_END_OF_FILE` if the position is beyond the end of the file (or of its chain), `E_BAD_CHAIN` if the file's cluster chain links to a cluster the volume cannot have, or a card-level code if a sector could not be read
 
 ### Seeking Examples
 
@@ -770,6 +778,8 @@ free_sectors := sd.freeSpace()
 debug("Free space: ", udec(free_sectors >> 11), " MB")  ' sectors / 2048 = MB
 ```
 
+`freeSpace()` counts only the volume's own clusters. The spare cells that pad out the end of the FAT read as free on disk but are not clusters, and are not counted.
+
 ### Date and Time
 
 The driver maintains an auto-incrementing clock for file timestamps. Call `setDate()` once to seed the clock — the worker cog then advances it automatically using a CT1-based 2-second tick. Files created or modified after `setDate()` receive accurate timestamps without further calls.
@@ -796,7 +806,7 @@ PUB setDate(year, month, day, hour, minute, second) : result
 sd.setDate(2026, 3, 18, 14, 30, 0)
 
 ' All files created after this get accurate timestamps
-handle := sd.createFileNew(string("TIMESTAMPED.TXT"))
+handle := sd.createFileNew(string("TIMESTMP.TXT"))
 sd.closeFileHandle(handle)
 ```
 
@@ -859,6 +869,8 @@ Moves a file from the current directory into a different directory. The destinat
 ' Move LOG.TXT from current directory into the ARCHIVE directory
 sd.moveFile(@"LOG.TXT", @"ARCHIVE")
 ```
+
+Returns `SUCCESS` (0) or a negative error code: `E_FILE_NOT_FOUND` when the file or the destination folder is not there, `E_NOT_A_DIR` when the destination names something that is not a directory, `E_FILE_OPEN` when a handle has the file open, and `E_FILE_EXISTS` when the file is already in the destination folder (moving a file onto its own directory, `"/"` included, is refused this way and the file stays where it is) or the destination already holds that name. A directory that cannot be read while looking up the file or the destination reports that read's own code, for example `E_CRC_ERROR`.
 
 ---
 
@@ -1173,10 +1185,10 @@ Returns the error code from the most recent operation. Thread-safe (each cog has
 | -20 | `E_NOT_MOUNTED` | Filesystem not mounted |
 | -49 | `E_DIR_FULL` | Directory full — no free entry slot, chain ended. The path IS valid. |
 | -21 | `E_INIT_FAILED` | **Reserved — never returned.** Superseded by specific init causes (`E_NO_CARD`, `E_BAD_RESPONSE`, `E_TIMEOUT`). |
-| -22 | `E_NOT_FAT32` | Card not formatted as FAT32 |
+| -22 | `E_NOT_FAT32` | Card not formatted as FAT32, or its boot sector describes a volume the driver will not mount (for example a root directory cluster the volume does not have) |
 | -23 | `E_BAD_SECTOR_SIZE` | Sector size not 512 bytes |
 | -24 | `E_BAD_FSINFO` | FSInfo sector signatures invalid (free-space hint cannot be updated) |
-| -25 | `E_BAD_CHAIN` | Cluster chain disagrees with the directory entry (chain walk went wrong) |
+| -25 | `E_BAD_CHAIN` | Cluster chain disagrees with the directory entry, a directory's chain is cyclic, or a chain or directory entry names a cluster the volume cannot have |
 | -26 | `E_STACK_OVERFLOW` | Worker cog wrote past its stack -- nothing it reports can be trusted |
 | -27 | `E_METADATA_PROTECTED` | Raw write below the mounted volume's boot sector refused -- not a fault; use `initCardOnly()` or `unmount()` first |
 | -40 | `E_FILE_NOT_FOUND` | File doesn't exist |
@@ -1614,8 +1626,23 @@ For testing and enabling 50 MHz high-speed mode via CMD6.
 | Method | Description |
 |--------|-------------|
 | `attemptHighSpeed()` | Switch to 50 MHz with verification, falls back on failure |
+| `setHighSpeedNegotiation(mode)` | Choose `HS_AUTO`, `HS_ALWAYS` or `HS_NEVER` for the next mount (see below) |
+| `highSpeedNegotiation()` | Read the current setting |
 | `checkCMD6Support()` | Check if card supports CMD6 (SD 2.0+) |
 | `checkHighSpeedCapability()` | Query if card reports high-speed capability |
+
+`setHighSpeedNegotiation()` decides what the driver does about high speed when it mounts. Call it before `mount()`, because `unmount()` puts it back to `HS_AUTO`. It returns `SUCCESS`, or `E_INVALID_PARAM` for any other value and leaves the setting as it was.
+
+| Mode | What it does |
+|------|--------------|
+| `HS_AUTO` (default) | `mount()` attempts nothing; `attemptHighSpeed()` works when you call it |
+| `HS_ALWAYS` | `mount()` calls `attemptHighSpeed()`. A card that declines leaves the mount successful at the default clock; read `isHighSpeedActive()` to see whether it took |
+| `HS_NEVER` | `mount()` attempts nothing, and `attemptHighSpeed()` returns `FALSE` without asking the card, with `ERROR()` left at `SUCCESS` |
+
+```spin2
+sd.setHighSpeedNegotiation(sd.HS_ALWAYS)
+status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+```
 
 ### SD_INCLUDE_DEBUG - Diagnostic Methods
 
@@ -1634,6 +1661,7 @@ For driver development, debugging, and regression testing. Includes CRC diagnost
 | `getWriteCRCRetryCount()` | Count of single-block write re-sends after the card refused a block's CRC or the write command's own CRC (`SD_INCLUDE_HEALTH`) |
 | `setCRCValidation(enabled)` | Enable/disable CRC checking |
 | `debugGetRootSec()` | Root directory sector number |
+| `debugGetDataSec()` | First sector of the data region (cluster 2) |
 | `debugGetDirSec()` | Current directory sector for calling cog |
 | `debugGetVbrSec()` | VBR sector number |
 | `debugGetFatSec()` | FAT start sector number |
@@ -1667,6 +1695,7 @@ cache invalidation, same diagnostic counters.
 | `setTestForceReadError(count)` | Inject N forced CRC mismatches on reads of any sector |
 | `setTestForceWriteError(count)` | Corrupt the CRC of the next N single-block write attempts on any sector. On a card with CRC checking on, 1 is refused once and recovered by the driver's re-send; `MAX_WRITE_CRC_RETRIES` is refused every time |
 | `setTestMaxClusters(max)` | Artificial cluster limit, for disk-full testing |
+| `setTestMaxDirEntries(max)` | Artificial directory size limit, in entries, for testing the 65,536-entry limit |
 | `getTestErrorCount()` | Count of injected test errors triggered |
 | `clearTestErrors()` | Reset all injection state, leaving no residue for the next test |
 

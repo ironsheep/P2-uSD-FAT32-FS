@@ -28,6 +28,20 @@ behave alike, and high-speed mode can be left without stranding the card.
   values are kept for error codes, so a size or position never looks like one; the new
   `isHandleError()` tells them apart (see Breaking Changes).
 
+- **`mount()` refuses a card whose master boot record has no `$55`,`$AA` signature.** It read
+  the partition entry from sector 0 whatever the two bytes at 510 and 511 held, and went on to
+  the boot sector that entry named. It now checks the signature first and returns
+  `E_NOT_FAT32`, the same code it returns for a partition type it does not use. Cards the
+  driver's format path writes carry the signature and mount as before.
+
+- **`mount()` refuses a volume with fewer than 65,525 data clusters.** A card formatted FAT32
+  whose boot sector describes fewer clusters than that mounted, but other systems decide the
+  type from the cluster count alone and read such a volume as FAT16, so they misread what the
+  driver wrote. `mount()` now returns `E_NOT_FAT32` for it, and `SD_FAT32_fsck` and
+  `SD_FAT32_audit` report it as damage (`STATUS: ERRORS REMAIN`) before any pass and write
+  nothing. A card larger than 32.5 MB formatted by a tool that follows the specification's
+  cluster-size table is unaffected.
+
 - **Appending to a reopened file no longer overwrites its last 512 bytes.** When a file
   whose size was an exact multiple of 512 bytes was opened with `openFileWrite()` and
   written to, the new bytes were written over the file's last 512 bytes instead of after
@@ -87,6 +101,8 @@ behave alike, and high-speed mode can be left without stranding the card.
   reader that stops at the end of what a writer has published, while the writer goes back
   and rewrites, meets exactly this. A handle holding a block that another handle writes now
   takes the new bytes and keeps its place, so its next read continues from where it was.
+  When the other handle's write fails instead, the reader reloads that block from the card
+  and likewise keeps its place.
 
 - **fsck and audit now handle large files and large cards.** `SD_FAT32_fsck` and
   `SD_FAT32_audit` printed file sizes of 2 GB and over as negative numbers, and would have
@@ -98,6 +114,68 @@ behave alike, and high-speed mode can be left without stranding the card.
   checked correctly. A file whose directory entry names a start cluster outside the volume
   is now reported as an error, as a directory's already was, rather than passed over. The
   string formatter gains a `%u` (unsigned decimal) conversion for these numbers.
+
+- **fsck and audit no longer read past the FAT on a boot sector with corrupt sizes.**
+  A boot sector claiming more clusters than its FAT has cells for is now reported as an
+  error and measured at the FAT's size. A FAT size larger than any FAT32 table can have is
+  reported and ends the check at the boot sector.
+
+- **Directory entries beyond the first 4 GiB of a card are written to the right sector.**
+  An entry's position was kept as a byte address, which wraps at 4 GiB (sector 8,388,608).
+  On a card over 4 GB, a file or directory created in a directory located past that point
+  had its entry written to, and later looked up and deleted at, the wrong sector. An entry
+  is now kept as a sector and an offset. Cards of 4 GB or less were unaffected.
+
+- **Creating into the last free slot of a directory cluster no longer cuts off the clusters
+  after it.** After deletions, the first free slot can be the last one of a cluster that
+  is not the directory's last. The directory was extended from that cluster, so the
+  clusters after it, and every entry in them, dropped out of the directory. One test now
+  decides whether a directory must grow, for `createFileNew()`, `newDirectory()` and
+  `createFileContiguous()` alike. A directory extension whose new cluster cannot be zeroed
+  is undone, and the create returns the zeroing's error.
+
+- **A new directory's `..` names its parent's first cluster (0 for the root).** In a
+  parent that spans several clusters, a directory created beyond its first cluster got a
+  `..` naming the cluster it sat in, so `changeDirectory("..")` landed part-way through the
+  parent and showed only some of its entries.
+
+- **A volume whose root directory is not at cluster 2 is read from its own root.** FAT32
+  lets the boot sector name any cluster as the root's first, and a utility moving the root
+  off a bad cluster 2 does exactly that. The driver read cluster 2 as the root regardless,
+  so it listed, created and found files in the wrong place. The root is now taken from the
+  boot sector, and such a volume mounts and works like any other. Volumes with the root at
+  cluster 2, the usual layout, were unaffected.
+
+- **A directory that cannot be read now reports its own error.** Looking up a name,
+  `deleteFile()` checking that a directory is empty, and `moveFile()` returned
+  `E_IO_ERROR` or `E_FILE_NOT_FOUND` whatever failed. They now return the read's code,
+  such as `E_CRC_ERROR` or `E_TIMEOUT`, and `moveFile()` leaves the file where it was.
+
+- **A cluster link the volume cannot have is refused wherever a chain is followed.** A
+  FAT link of 0, 1, the bad-cluster mark, or past the volume's last cluster was followed
+  by reads, seeks, writes and deletes. On a corrupt FAT that could serve a FAT or foreign
+  sector as file data, or free another file's clusters. Every chain walk now returns
+  `E_BAD_CHAIN`. So do `openFileRead()`, `openFileWrite()`, `changeDirectory()` and
+  `openDirectory()` on an entry whose first cluster is invalid. A corrupt file entry can
+  still be deleted or renamed; a corrupt directory cannot, and is left for fsck.
+
+- **`freeSpace()` and the allocator stay inside the volume.** A FAT usually has more
+  cells than the volume has clusters. `freeSpace()` counted the spare cells as free, and
+  the allocator could hand one out, naming a sector beyond the volume's data. Mount now
+  works out the volume's real cluster count (`debugGetTotalClusters()` reports it), and
+  both stop at its last cluster.
+
+- **Sector numbers of 2^31 and above compare correctly.** The comparisons behind the sector
+  caches and their invalidation treated sector numbers as signed, so they went wrong on a
+  card of 1 TB or more. They are unsigned throughout. Fixed by inspection, not tested on
+  a card of 1 TB or more: no card we own reaches sector 2^31, and one test hook,
+  `testInvalidateCacheRange()` (`SD_INCLUDE_TEST_HOOKS`), covers the cache comparisons.
+
+- **The demo shell and the utilities print sizes of 2 GB and over correctly.** `dir`,
+  `type`, `hexdump`, `copy`, `stats`, `SD_format_card` and `SD_card_identify` printed
+  file sizes, byte counts and card sizes of 2 GB and over as negative or too small. The
+  shell's `dir` now totals file sizes in kilobytes, since a directory's files can add up
+  past 4 GB. The demo shell's formatter gains `%u`, as the string formatter did.
 
 - **A negative count no longer reads as end of file.** `readHandle()` with a negative count
   returned 0, the value a read loop stops on at end of file, and `writeHandle()` returned 0
@@ -164,6 +242,235 @@ behave alike, and high-speed mode can be left without stranding the card.
   that never acknowledged the command. These operations now return the specific code —
   `E_CRC_ERROR` for a failed data check, `E_TIMEOUT` for a card that went quiet — which
   is the difference between a card worth retrying and a card worth replacing.
+
+- **`rename()` and the create methods refuse a name that is not a file name.** A new
+  name of `.` or `..`, an empty name, a name ending in `/`, or a name starting with a dot
+  returns `E_INVALID_PARAM` (-94) from `rename()`, `createFileNew()`, `newDirectory()` and
+  `createFileContiguous()`, and changes nothing. Each was accepted and wrote a directory
+  entry with a blank or dot name that could not be found again. Ordinary names, and `..`
+  earlier in a path such as `../X`, were unaffected.
+
+- **A directory that fills its last slot on a full volume still accepts the entry.**
+  `moveFile()` into a directory whose only free slot was the last one of its last cluster,
+  on a volume with no free cluster, returned `E_DISK_FULL` although the slot was usable.
+  The entry now takes the slot, and the next create into that directory returns
+  `E_DIR_FULL`.
+
+- **`readDirectoryHandle()` keeps returning the end of the directory once it has returned
+  it.** A further call after the end read sectors that belong to other files and could
+  return their entries as the directory's. Every later call now returns 0 with
+  `E_FILE_NOT_FOUND` and reads nothing.
+
+- **A directory extend whose chain-link write fails is undone.** When the link reached
+  the first FAT but not its mirror, the directory was left chaining into a cluster that
+  was never zeroed, and the two FATs disagreed. The create returns the write's code and
+  both FATs end the chain where it was.
+
+- **A reader stopped on a sector boundary reads on past it when another handle's write of
+  that sector fails and the driver's re-read of it fails too.** It read the finished sector
+  a second time.
+
+- **`rename()` with a trailing `/` in the new name reads only the name.** It read past the
+  end of the string; a path in the new name is reduced to its last component.
+
+- **Deleting a file keeps the reserved high 4 bits of its FAT cells.** FAT32 cells are
+  28 bits wide and the top four belong to the formatter, but `deleteFile()` and
+  `compactFile()` zeroed the whole cell. A volume whose cells carry a nonzero nibble now
+  keeps it through a delete.
+
+- **`unmount()`, `sync()` and the idle flush write the FSInfo sector `BPB_FSInfo` names, and
+  no other.** They also wrote a second copy at partition sector 7, which on a volume whose
+  `BPB_BkBootSec` is 0 (no backup) or not 6 is an unrelated reserved sector. An FSInfo free
+  count above the volume's cluster count, or a trail signature other than `$AA550000`, is
+  now treated as an unknown count: the driver does not build on it and does not write that
+  sector.
+
+- **`setVolumeLabel()` finds a label entry whose attribute byte carries more than the label
+  bit, creates the root's label entry when the root has none, and updates the backup boot
+  sector's label.** An entry with the archive bit set (`$28`, as other systems write it) was
+  not found, so the call left it and `mount()` fell back to the boot-sector label. A root
+  with no room for a new label entry returns `E_DIR_FULL` with nothing written.
+
+- **`rename()` and writing to a file set the archive bit** in the file's directory entry, as
+  creating one already did. A renamed directory keeps its attribute byte.
+
+- **`SD_FAT32_fsck` and `SD_FAT32_audit` follow the boot sector's `BPB_FSInfo` and
+  `BPB_BkBootSec`.** They compared and wrote fixed sectors 1, 6 and 7, and wrote a backup
+  FSInfo copy that FAT32 does not keep up to date; they now check the FSInfo and backup
+  boot sector where the boot sector says, and write no backup FSInfo. A volume with one FAT
+  is refused before any pass and nothing is written (fsck used to run pass 4 over its root
+  directory), and so is a volume with FAT mirroring disabled (fsck used to free "lost"
+  clusters judged from FAT1 and write FAT1's sectors over the live FAT).
+  `SD_FAT32_audit` reports the reserved sector count, the FSInfo and
+  backup sector numbers and a media byte of `$F0` or `$F8`-`$FF` without failing them, and
+  neither tool calls a `FAT[1]` with its clean-shutdown or no-disk-error bit clear damage.
+
+- **`SD_FAT32_fsck` and `SD_FAT32_audit` refuse a boot sector the driver would not mount.**
+  Bytes per sector other than 512, a sectors-per-cluster of 0 or not a power of 2, a
+  reserved sector count of 0, a filesystem version other than 0:0, a nonzero root entry
+  count, 16-bit total sector count or 16-bit FAT size, and a total sector count beyond the
+  partition used to be itemized by the audit and then walked anyway, and fsck went on to
+  repair the volume from geometry that named the wrong sectors. Each is now reported as a
+  failed structural check and an error, and the run stops before any pass with nothing
+  written. A volume whose root entry count is nonzero (FAT12/FAT16) is no longer "repaired".
+
+- **`SD_FAT32_fsck` and `SD_FAT32_audit` check a chain that reaches a bad cluster, and each
+  subdirectory's `.` and `..`.** A chain whose cluster holds the bad-cluster mark was
+  followed no further without a word; it is now an error naming the file, and fsck ends the
+  chain at the cluster before it, leaving the bad cluster marked bad. The `.` and `..` entries
+  were skipped; now `.` must name the directory's own first cluster and `..` its parent's
+  first cluster (0 when the parent is the root), and a directory entry other than `..` with no
+  first cluster is an error. These are reported, not repaired.
+
+- **`SD_format_card` writes the whole FAT32 boot record and a normalized volume label.** The
+  boot record is three sectors with a copy at the backup boot sector; the formatter wrote the
+  boot sector and the FSInfo and their copies but not the third sector (sector 2) or its copy
+  (sector 8), so those held whatever the card had before. Both now carry zeros and the boot
+  signature. The label was written as given: it is now upper case, cut or padded to 11
+  characters, written to the root entry with a first byte of `$E5` as `$05`, and the same
+  11 bytes go to the root entry and both boot sectors. An empty label, or one of spaces
+  only, means the volume has no label: the root gets no label entry and both boot sectors
+  hold `NO NAME`, the value the specification gives a volume without one. A label with a
+  character a FAT name may not hold, or one that starts with a space and has other
+  characters after it, is refused with nothing written (`formatWithLabel()`
+  returns FALSE). The backup boot sector is now a copy of the boot sector, serial number
+  included. The cluster-size and cluster-count arithmetic is unsigned, for a card of 1 TB or
+  more (fixed by inspection, not tested on such a card).
+
+- **`setVolumeLabel()` holds a label to the rules the formatter does.** A label with a
+  character a FAT name may not hold (a value below a space, or `" * + , . / : ; < = > ? [ \ ] |`)
+  is refused with `E_INVALID_PARAM` and nothing is read or written; it used to be written
+  as given. So is a label that starts with a space and has other characters after it, which
+  a directory entry's name may not do. An empty label, or one of spaces only, removes the
+  label: the root's label entry is marked deleted (a root with none is left alone) and both
+  boot sectors get `NO NAME` (11 bytes, space padded), the value the specification gives a
+  volume with no label; it used to be written as 11 spaces. `volumeLabel()` returns
+  `NO NAME    ` for it, as it does for a volume that carries no label. A label longer
+  than 11 characters is still cut to 11, in the driver and in `formatWithLabel()` alike.
+
+- **`SD_FAT32_fsck` and `SD_FAT32_audit` refuse the partition types the driver's `mount()`
+  refuses.** `mount()` finds the volume only through a first partition of type `$0B` or `$0C`
+  and returns `E_NOT_FAT32` for any other; fsck and audit walked (and fsck repaired) a volume
+  under another type. They now stop before any pass, report the type, count an error and
+  write nothing.
+
+- **`isp_format_utility` gains `formatVolume()`.** It takes the volume's size in sectors (0 for
+  the whole card, as before); the partition holds that many sectors and the sectors after it
+  are not written. A size that leaves fewer than 65,541 clusters is refused with nothing
+  written: the specification advises keeping a volume's cluster count at least 16 clear of
+  the 65,525 that divides FAT16 from FAT32. `format()` and `formatWithLabel()` hold the same
+  limit.
+
+- **The formatter aligns the data area to the cluster size.** The reserved area was always 32
+  sectors, so the first data sector fell wherever the two FATs ended. `BPB_RsvdSecCnt` is how
+  the specification has a formatter align the data area, so it is now 32 plus the few sectors
+  that make the first data sector, counted from the start of the partition and as a card
+  sector, a multiple of the cluster size (the partition starts at sector 8192, which is a
+  multiple of every cluster size). Readers of the boot sector need no change; code that
+  assumed the FATs start at partition + 32 must read `BPB_RsvdSecCnt`.
+
+- **`createFileContiguous()` no longer leaves a file of size 0 with a cluster.** The
+  specification gives an empty file first cluster 0, but the entry written at the create
+  named the reserved cluster, and closing the file empty (or removing the card after a sync)
+  left that on the media. The entry is now written with first cluster 0 and the reservation
+  is held by the handle; the first sync that finds data writes the first cluster and the size
+  into the entry together. A file closed, or a volume unmounted, while the file is still empty
+  frees the whole reservation in both FATs. A file that has data keeps the clusters reserved
+  beyond its size (a chain may be longer than the size needs). Until the first sync with data,
+  a card removed leaves the reserved clusters allocated and reached by no entry, which fsck
+  reports as a lost chain.
+
+- **`rename()` and `moveFile()` refuse a read-only file with `E_FILE_PROTECTED`.** The
+  specification says a read-only file cannot be modified, and both rewrite its entry;
+  `openFileWrite()`, `compactFile()` and `deleteFile()` already refused. Nothing is changed.
+  Code that renamed or moved a file it had marked read-only must clear the attribute first.
+
+- **A renamed file no longer shows in lower case it did not have.** Windows shows a short
+  name's base name and extension in lower case when bits 3 and 4 of the entry's `DIR_NTRes`
+  byte say so. `rename()` kept the old name's bits for the new name; it now clears those two
+  bits and keeps the others. `moveFile()` keeps the whole byte, because a moved file keeps its
+  name.
+
+- **`rename()` writes the new short name before it removes the old long name.** It removed
+  the long-name entries first, so a failed write of the short name left the file with its old
+  name and no long name. The short entry is now written and verified first. If that write
+  fails, the file keeps both names. If the short entry lands and marking the long-name entries
+  then fails, the file is renamed and `rename()` returns the failing code; the long-name
+  entries stay, but their checksum is the old name's, so every reader ignores them.
+
+- **`SD_FAT32_fsck` and `SD_FAT32_audit` tell damage from a legal volume they do not
+  handle, and from a layout that only differs from the formatter's.** The verdict used to
+  read the error and repair counts alone, a failed itemized check could stand beside
+  `STATUS: CLEAN`, and some legal layouts were called errors. A check the specification
+  requires (signatures, the fields FAT32 sets to 0, `FAT[0]`, `FAT[1]`, chains, cross-links,
+  a file's chain against its size) is damage: `[FAIL]`, counted as an error, and no
+  failed check can end in `STATUS: CLEAN`. A legal feature the driver does not support (one
+  FAT, FAT mirroring disabled, 1024, 2048 or 4096 bytes per sector) is refused before any
+  pass as before, writes nothing, is shown as `[UNSUPPORTED]`, is not an error, and ends in
+  `STATUS: UNSUPPORTED`. A legal value that differs from the formatter's (root cluster other
+  than 2, hidden sectors other than 0 or the partition start, a media byte other than `$F8`,
+  an extended boot signature absent while the serial number, label and type are zero, a
+  type string other than `FAT32`) is a `[NOTE]` and changes nothing. An absent
+  extended boot signature while one of those fields is set is damage. `getResults()` is
+  unchanged; the new `getUnsupportedCount()` reports the refused features.
+
+- **fsck and audit count a chain shorter than its file as damage.** A chain too short for
+  the file's size, and a size of 0 with a first cluster, were a warning that never moved the
+  verdict (or nothing). Both are now errors. A chain longer than the size needs, with a size
+  above 0, is legal and is a note. Neither is repaired: the two can be made to agree only by
+  cutting the size or inventing clusters.
+
+- **`fileName()` returns the name as it is stored.** It stopped at the first space, so a
+  file stored as `MY FILE TXT` came back as `MY.TXT`, a directory with an extension lost
+  it, and a name with no extension came back with a dot and padding (`NAME.   `). Only the
+  padding at the end of the 8-character name and of the 3-character extension is dropped:
+  `MY FILE.TXT`, `SUB.EXT` for a directory, and `NAME` with no dot when the extension is
+  blank.
+
+- **`moveFile()` moves any name that is on the card, and checks the destination for exactly
+  that name.** It turned the source's name into text and back, so a name with a space
+  inside it was searched for in the destination under a different name (and moved next to
+  an entry that already had its name), and a name that an earlier driver stored with a
+  character a create now refuses (`A+B.TXT`) was refused with `E_INVALID_PARAM`. The
+  entry is now carried by its 11 stored bytes. The moved entry also has the archive bit
+  set, as after a `rename()`.
+
+- **`deleteFile()`, `rename()` and `moveFile()` refuse `.` and `..` with `E_INVALID_PARAM`.**
+  `deleteFile("..")` marked a directory's link to its parent deleted, and `rename("..", "X")`
+  turned it into an ordinary entry with no cluster. Nothing is changed now. `..` earlier in
+  a path (`../NAME.TXT`) is still ordinary navigation.
+
+- **`openFileWrite()` refuses a read-only file.** A file whose directory entry has the
+  read-only attribute returns `E_FILE_PROTECTED` and nothing is opened; the FAT
+  specification says writes to such a file should fail. `compactFile()` refuses it the
+  same way, since it moves the file's clusters and rewrites its entry. `openFileRead()`
+  still opens it.
+
+- **`openFileRead()` refuses an entry that has a size and no first cluster.** It read
+  sector 0, the partition table, as the file's data. It returns `E_BAD_CHAIN`, as the write
+  path already did. An empty file (size 0, cluster 0, what a PC writes) still opens.
+
+- **A directory entry other than `..` that names cluster 0 is no longer taken for the
+  root.** `changeDirectory()` put the caller in the root, `openDirectory()` listed the
+  root, and a path through such an entry created and found files in the root. They return
+  `E_BAD_CHAIN` now; only `..` holds 0 (it means the root), and the real root is
+  unaffected.
+
+- **A backup boot sector number that is not a reserved sector is no backup, and a boot
+  sector without `BS_BootSig` `$29` has no label field.** `BPB_BkBootSec` outside the
+  reserved area, equal to the boot sector or the FSInfo sector, is treated as 0 (none):
+  `setVolumeLabel()` would otherwise write a label into whatever sector it names. The
+  boot sector's label is read, and written by `setVolumeLabel()`, only when `BS_BootSig` is
+  `$29`; otherwise the volume label is `NO NAME` until the root names one.
+
+- **A refused `mount()` leaves no volume described.** `sectorsPerCluster()`,
+  `clusterBytes()`, the volume label and the debug geometry getters kept the values read
+  from the volume that was refused (a root cluster on a free FAT cell, for one); they read
+  0 and empty as before any mount.
+
+- **The clock stops at 2107-12-31 23:59:58.** The FAT timestamp holds the years 1980
+  to 2107; the live clock carried out of 2107 and wrapped to 1980. `setDate()` has always
+  refused years outside that range and still does.
 
 ### Changes
 
@@ -265,7 +572,40 @@ behave alike, and high-speed mode can be left without stranding the card.
 - **The worker cog's stack headroom was raised**, lowering the chance of a spurious
   `E_STACK_OVERFLOW` under legitimate deep call chains.
 
+- **A name that starts with the byte `$E5` is no longer lost.** It was stored with `$E5` in
+  its first byte, which marks a free entry, so the file dropped out of listings, could not be
+  opened, and kept its clusters allocated after a delete. The first byte is now stored as
+  `$05`, as FAT32 specifies, and `fileName()` returns `$E5` again. A volume label that
+  starts with `$E5` is stored the same way, and `volumeLabel()` returns it unchanged.
+
+- **A name that is not an 8.3 name finds nothing, instead of the entry it begins like.**
+  `openFileRead("datalogger01.csv")` opened `DATALOGG.ER0`, because the lookup cut the
+  name to 12 characters. `openFileRead()`, `openFileWrite()`, `changeDirectory()`,
+  `deleteFile()`, `rename()` and `moveFile()` now return `E_FILE_NOT_FOUND` for it. A file an
+  earlier release stored under a name with a character FAT32 forbids is still found by that
+  name.
+
+- **`deleteFile()`, `rename()` and `moveFile()` remove a file's long-name entries with its
+  short entry.** A file written by a PC has long-name entries immediately before its short
+  entry; marking only the short entry deleted left them behind as orphans, for a later file
+  to be matched with. Entries whose checksum or numbering do not belong to the file are left
+  alone. A directory that holds only orphaned long-name entries is empty, and
+  `deleteFile()` removes it where it returned `E_DIR_NOT_EMPTY`.
+
+- **A directory stops growing at 65,536 entries (2 MiB).** FAT32 allows no larger
+  directory. The create that would add the cluster past that takes the directory's last slot,
+  and the next create returns `E_DIR_FULL`. `setTestMaxDirEntries()` lowers the limit under
+  `SD_INCLUDE_TEST_HOOKS`.
+
 ### Breaking Changes
+
+- **`mount()` refuses more malformed boot sectors, with `E_NOT_FAT32`.** A reserved sector
+  count of 0, a boot signature other than `$55`,`$AA`, a filesystem version other than 0:0, a
+  nonzero root entry count, 16-bit total sector count or 16-bit FAT size, and `BPB_ExtFlags`
+  bit 7 set (FAT mirroring disabled, one FAT live) all fail the mount. Volumes written by
+  `formatCard()`, Windows, macOS and Linux carry none of these, so a program that mounts
+  such a card needs no change; one that mounted a damaged or non-standard volume now gets
+  the error code.
 
 - **`writeSectorsRaw()` and `readSectorsRaw()` now return a status, not a count.**
   `SUCCESS` (0) means every sector requested was transferred and validated; any other
@@ -335,12 +675,43 @@ behave alike, and high-speed mode can be left without stranding the card.
   `E_FILE_OPEN` (-47), as `deleteFile()` does, where they used to succeed. **A program that
   renames or moves a file it still has open must close the handle first.**
 
+- **`mount()` refuses a volume whose boot sector does not describe a mountable one.**
+  It returns `E_NOT_FAT32` where it used to mount: for a root directory cluster that is
+  not a cluster of the volume, or whose allocation-table entry is free, marked bad or links
+  outside the volume, a
+  total sector count larger than the MBR partition holding the volume, or sector counts
+  that leave no data cluster or more clusters than the FAT has cells for. Mounted, a free
+  root cluster would be handed to the next file written. **A program that mounted a volume
+  like that needs the volume repaired or reformatted; call sites need no change.**
+
+- **`moveFile()` returns `E_NOT_A_DIR` and `E_FILE_EXISTS` where it returned
+  `E_FILE_NOT_FOUND`.** `E_NOT_A_DIR` is for a destination that exists and is not a
+  directory; `E_FILE_EXISTS` is for a file that is already in the destination folder.
+  **A program that tested for `E_FILE_NOT_FOUND` to catch either case must test the new
+  codes.** A source or destination folder that is really absent still returns
+  `E_FILE_NOT_FOUND`.
+
 - **`isHighSpeedActive()` reports the card's mode, not a clock threshold.** It
   previously answered `TRUE` only at 50 MHz or above. The SPI clock is
   `sysclk / (2 x hp)` with integer `hp`, so most system clocks cannot produce
   exactly 50 MHz — at 350 MHz sysclk high-speed mode runs at 43.75 MHz, and the old
   test answered `FALSE` while the mode was genuinely active. Callers that used it
   as a proxy for "is the clock fast" should read `getSPIFrequency()` instead.
+
+- **A name longer than 8.3, or containing an illegal character, is now refused with
+  `E_INVALID_PARAM` instead of being shortened.** `createFileNew()`, `newDirectory()`,
+  `createFileContiguous()` and `rename()` stored `datalogger01.csv` as `DATALOGG.ER0` and
+  wrote forbidden characters as given. They now refuse a base name of more than 8
+  characters, an extension of more than 3, a second dot, a character below `$20` or one of
+  `" * + , / : ; < = > ? [ \ ] |`, and a name that starts with a space or a dot. Lower case
+  is accepted and stored upper case. **A program that creates files under 8.3 names needs
+  no change; one that relied on the cut must pass the 8.3 name it wants.**
+
+- **`createFileNew()` takes no cluster.** A new file's entry names first cluster 0 and
+  size 0 until the first write allocates a cluster, as FAT32 requires of a file with no
+  data. The create no longer fails on a full volume; the first `writeHandle()` returns
+  `E_DISK_FULL` instead. **A program that handled `E_DISK_FULL` from the create must handle
+  it from the write.**
 
 ### New Features
 
@@ -400,12 +771,28 @@ behave alike, and high-speed mode can be left without stranding the card.
   produced them as much as on the card, so a measurement or a log can now name
   the driver it came from.
 
+- **`setHighSpeedNegotiation(mode)` chooses whether `mount()` negotiates CMD6 high-speed
+  mode** (`SD_INCLUDE_SPEED`). `HS_AUTO`, the default, attempts nothing at mount.
+  `HS_ALWAYS` makes `mount()` call `attemptHighSpeed()`, and a card that declines still
+  mounts at the default clock. `HS_NEVER` also makes `attemptHighSpeed()` return `FALSE`
+  without asking the card. Call it before `mount()`; `unmount()` resets it to `HS_AUTO`.
+  Any other value returns `E_INVALID_PARAM` and changes nothing. `highSpeedNegotiation()`
+  returns the current mode.
+
+- **`debugGetTotalClusters()`** (`SD_INCLUDE_DEBUG`) returns the mounted volume's data
+  cluster count; valid cluster numbers run from 2 to that count plus 1.
+
 - **`debugSetOverspeedAllowed()`** and **`debugSetAlignFloorRuleEnabled()`**
   (`SD_INCLUDE_DEBUG`) lift the two production guards described above for
   characterization work. Documented in `DOCs/SPI-PHASE-MARGIN-API.md`. Production
   applications should not call either.
 
 ### Documentation
+
+- **`setSPISpeed()` rounds the frequency down, never to the nearest value.** The clock's
+  half-period is rounded up to whole system clocks, so SCK never runs above the frequency
+  asked for: 25 MHz at a 320 MHz system clock runs at 22.857 MHz. `attemptHighSpeed()`
+  likewise reaches the highest frequency at or below 50 MHz that the system clock allows.
 
 - **`SD-CARD-PERFORMANCE.md` section 7 stated that CMD6 High Speed mode "fails on
   all tested cards". That was wrong.** Of four modern cards retested, three

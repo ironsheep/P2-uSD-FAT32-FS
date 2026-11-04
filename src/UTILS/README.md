@@ -73,11 +73,21 @@ pnut-term-ts -r SD_format_card.bin
 - MBR with single FAT32 LBA partition (type $0C)
 - 4MB-aligned partition start (sector 8192)
 - VBR (Volume Boot Record) with standard BPB
-- Backup VBR at sector 6
+- The boot record's third sector (sector 2: zeros and the boot signature)
+- Backup of the three boot record sectors at sectors 6, 7 (FSInfo) and 8
 - FSInfo sector with free cluster tracking
-- Backup FSInfo at sector 7
 - Dual FAT tables (FAT1 and FAT2)
 - Root directory with volume label entry
+
+The volume label is stored as the driver's `setVolumeLabel()` stores one: upper case, cut or
+space-padded to 11 characters. A label that starts with `$E5` is written to the root entry as
+`$05`. A label holding a character a FAT name may not hold (anything below a space, or
+`" * + , . / : ; < = > ? [ \ ] |`), or one that starts with a space and has more after it, is
+refused with nothing written. The same 11 bytes go to the root entry and to both boot sectors.
+An empty label, or one of spaces only, means no label: the root gets no label entry and the boot
+sectors hold `NO NAME`. The reserved area is 32 sectors plus the few that start the data area on
+a cluster boundary, and a volume needs at least 65,541 clusters (16 more than the 65,525 that
+divides FAT16 from FAT32).
 
 **Cross-OS Compatibility:**
 - Windows, macOS, and Linux compatible
@@ -227,12 +237,11 @@ pnut-term-ts -r SD_FAT32_audit.bin
 | Structure | Validations |
 |-----------|-------------|
 | **MBR** | Boot signature, boot flag, partition type, partition boundaries |
-| **VBR** | Jump instruction, BPB fields, extended signature |
-| **Backup VBR** | Matches primary VBR (sector 6) |
-| **FSInfo** | All three signatures valid |
-| **Backup FSInfo** | Matches primary FSInfo (sector 7) |
-| **FAT Tables** | FAT[0], FAT[1] and FAT[2] valid; FAT1 and FAT2 match in every sector |
-| **Directories and chains** | Every cluster chain valid, no cross-links, no stranded entries |
+| **VBR** | Jump instruction, BPB fields, extended signature; a boot sector the driver's `mount()` would refuse stops the run before any pass, in audit and fsck alike. A value the specification forbids (a sectors-per-cluster that is not a power of 2, no reserved sectors, a filesystem version other than 0:0, a FAT12/16 size field, a total beyond the partition) is damage: a failed check and an error. A legal value the driver does not support (1024, 2048 or 4096 bytes per sector, one FAT, FAT mirroring disabled) is `[UNSUPPORTED]`, not an error, and the run ends `STATUS: UNSUPPORTED`. A legal value that differs from the formatter's layout (root cluster other than 2, other hidden sectors, an absent extended boot signature while the serial number, label and type are zero) is a `[NOTE]` and changes nothing |
+| **Backup VBR** | Matches primary VBR, at the sector the boot sector's `BPB_BkBootSec` names (none when it is 0) |
+| **FSInfo** | All three signatures valid, in the sector the boot sector's `BPB_FSInfo` names |
+| **FAT Tables** | FAT[0], FAT[1] (its clean-shutdown and no-disk-error bits may be clear) and the root cluster's cell valid; FAT1 and FAT2 match in every sector. A volume with one FAT, or with FAT mirroring disabled, is legal but not supported: it is refused before any pass, nothing is changed, and the run ends `STATUS: UNSUPPORTED` |
+| **Directories and chains** | Every cluster chain valid and free of bad clusters, no cross-links, no stranded entries; a chain too short for its file's size, and a size of 0 with a first cluster, are errors (not repaired), a chain longer than the size needs is a note; each subdirectory's `.` and `..` name the right clusters (reported, not repaired), and no directory but `..` lacks a first cluster |
 | **Lost clusters** | Allocated clusters that no file or directory references |
 | **Free count** | FSInfo free count matches the FAT |
 
@@ -281,7 +290,7 @@ pnut-term-ts -r SD_FAT32_fsck.bin
 |----------|---------|
 | **VBR** | Restore backup VBR from primary |
 | **FSInfo** | Fix lead/struct/trail signatures, restore backup |
-| **FAT entries** | Fix media type (FAT[0]), EOC marker (FAT[1]), root cluster (FAT[2]) |
+| **FAT entries** | Fix media type (FAT[0]), EOC marker (FAT[1]), the root cluster's cell (the cluster the boot sector names, usually FAT[2]) |
 | **Cluster chains** | Truncate chains with bad references |
 | **Cross-links** | Detect clusters referenced by multiple chains |
 | **Stranded entries** | Rewrite a spurious `$00` end-of-directory marker as `$E5` so live entries beyond it are reachable again |

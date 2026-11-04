@@ -1,0 +1,199 @@
+{
+  "comment": "Differences tools/fs_differential.py may accept between the transcript of the pre-change driver and that of the changed driver, for diagnostic-tests/SD_fs_differential.spin2. Every other difference fails the comparison. 'required' entries must appear; an entry with 'only_if_fired' explains a difference only when the entry it names explained one too. The changes the script exercises are: the free-space and allocator limit to real clusters, the '..' of a directory made in a parent's later cluster, the directory-extension test, and a create that takes no cluster (so every cluster number after the first empty file is one lower, and an empty file costs no space). Changes checked against the script and found not to alter a line of it: file sizes of 2 GB and over (no such file), the append fix (already in the pre-change driver), read-only refusal (no read-only file), '.'/'..' refusals (never passed), 8.3 name refusals (only 8.3 names), $E5 names (none), long-name entries (none), the cluster-0 directory refusal (no such entry), the open-read refusal of a sized file with no cluster (only the size-0 file D0.DAT is opened, and still opens), fileName() (every name in the script is an 8-character base or shorter with a full extension, or a directory with none, which the old and new text agree on), the archive bit on rename, move and write (every file is created with it already), moveFile() by stored bytes (an ordinary name), the FSInfo copy at sector 7 (not digested), the 65,536-entry directory limit (BIGDIR holds a few hundred), the clock limit and the mount refusals (a freshly formatted card), the read-only refusal of rename() and moveFile() (no read-only file), the DIR_NTRes bits cleared by rename() and moveFile() (every entry the driver writes has DIR_NTRes 0), the order of rename()'s two writes (no long-name entries), the label rules (setVolumeLabel() is not called), and the release of an unused createFileContiguous() reservation (not called). The formatter now pads BPB_RsvdSecCnt to align the data area, so both builds must be run on a card formatted by the same formatter: the geometry lines (root-sector-offset, fat-sector-offset, fat-sectors) and the FAT digests describe that format, not either driver.",
+  "entries": [
+    {
+      "id": "dotdot-parent-first-cluster",
+      "fix": "a new directory's '..' names its parent's first cluster (0 for the root), not the cluster holding the new entry",
+      "tag": "DIR",
+      "name": "LATESUB",
+      "fields": ["hex"],
+      "required": true,
+      "reason": "LATESUB is made while BIGDIR is two clusters long and every earlier slot is taken, so its entry sits in BIGDIR's second cluster. The pre-change driver wrote that cluster into '..'; the changed one writes BIGDIR's first. The digest of LATESUB's own cluster differs in that entry; it also differs in the '.' entry, because LATESUB's own cluster number is lower by the empty files made before it (see lazy-first-cluster-dir-bigdir). Nothing in the script follows that '..'."
+    },
+    {
+      "id": "lazy-first-cluster-dir-root",
+      "fix": "createFileNew() takes no cluster: the first write allocates one",
+      "tag": "DIR",
+      "name": "/",
+      "fields": ["hex"],
+      "required": true,
+      "reason": "The root directory holds D0.DAT, which is empty: the pre-change driver gave it a cluster at the create, the changed one leaves its first cluster 0. Every file and directory made after it also lands one cluster lower, so the first-cluster fields of the root's entries differ. The count of clusters in the root's chain is unchanged (a DIR line's value is not allowed to differ here)."
+    },
+    {
+      "id": "lazy-first-cluster-dir-sub1",
+      "fix": "createFileNew() takes no cluster: the first write allocates one",
+      "tag": "DIR",
+      "name": "SUB1",
+      "fields": ["hex"],
+      "required": true,
+      "reason": "SUB1 is made after D0.DAT, so its own cluster and the first clusters of IN1.TXT, SUB3 and the file moved into it are lower in the changed run: the '.' entry and those entries' first-cluster fields differ."
+    },
+    {
+      "id": "lazy-first-cluster-dir-sub3",
+      "fix": "createFileNew() takes no cluster: the first write allocates one",
+      "tag": "DIR",
+      "name": "SUB3",
+      "fields": ["hex"],
+      "required": true,
+      "reason": "SUB3 is empty apart from '.' and '..'. Its own cluster number, which '.' holds, is lower in the changed run; its '..' (SUB1's cluster) is lower too."
+    },
+    {
+      "id": "lazy-first-cluster-dir-bigdir",
+      "fix": "createFileNew() takes no cluster: the first write allocates one",
+      "tag": "DIR",
+      "name": "BIGDIR",
+      "fields": ["hex"],
+      "required": true,
+      "reason": "BIGDIR holds a few hundred empty files. The pre-change driver gave each a cluster, in the order they were made; the changed driver leaves each first cluster 0. BIGDIR's own cluster, '.', LATESUB's entry and REUSE-slot entries differ as well. The digest alone is allowed to differ here; a difference in the number of clusters in BIGDIR's chain is a different change, named by extend-misfire-bigdir below."
+    },
+    {
+      "id": "lazy-first-cluster-fat1",
+      "fix": "createFileNew() takes no cluster: the first write allocates one",
+      "tag": "FAT1",
+      "name": "all-sectors",
+      "fields": ["hex"],
+      "required": true,
+      "reason": "The pre-change driver allocated a cluster for every empty file the script made and the changed driver does not, so the chains that follow start in different cells. The number of clusters in use is held to exactly the number of empty files still alive by lazy-first-cluster-fat-used."
+    },
+    {
+      "id": "lazy-first-cluster-fat2",
+      "fix": "createFileNew() takes no cluster: the first write allocates one",
+      "tag": "FAT2",
+      "name": "all-sectors",
+      "fields": ["hex"],
+      "required": true,
+      "reason": "The mirror of lazy-first-cluster-fat1."
+    },
+    {
+      "id": "lazy-first-cluster-fat-used",
+      "fix": "createFileNew() takes no cluster: the first write allocates one",
+      "tag": "FATUSED",
+      "name": "FAT1",
+      "fields": ["value"],
+      "required": true,
+      "constrain": {"expect": "line_new", "tag": "INFO", "name": "empties-alive", "every_line": true, "sign": "positive"},
+      "reason": "FAT1 shows the clusters in use. Every file and directory that is not an empty file uses the same number of clusters in both runs, so the pre-change run has exactly one more per empty file still alive when the card is digested (a deleted empty file's cluster was freed again). The script counts those files itself (INFO empties-alive). A directory extension that the pre-change driver wrongly makes (extend-misfire-listing) would change this by a further cluster and fail this entry."
+    },
+    {
+      "id": "free-space-real-clusters",
+      "fix": "freeSpace() and the allocator count only the cells of real clusters (total_clusters), not every cell the FAT has",
+      "tag": "FREE",
+      "name": "start",
+      "fields": ["value"],
+      "required": true,
+      "constrain": {"expect": "line_new", "tag": "INFO", "name": "spare-fat-sectors", "every_line": true, "sign": "positive"},
+      "reason": "The formatter sizes the FAT from a cluster estimate made before the FAT itself is subtracted, so the FAT has spare cells past the last cluster. They read as free; the pre-change count included them. Before any file is made the two counts differ by exactly the spare cells the run reports times the sectors per cluster (INFO spare-fat-sectors, worked out from the boot sector). If they do not differ, the card's FAT has no spare cells and this run could not show the fix."
+    },
+    {
+      "id": "free-space-lazy-after-deletes",
+      "fix": "freeSpace() counts only the cells of real clusters, and createFileNew() takes no cluster",
+      "tag": "FREE",
+      "name": "after-deletes",
+      "fields": ["value"],
+      "required": true,
+      "constrain": {"expect": "line_new", "tag": "INFO", "name": "free-delta-sectors", "every_line": true},
+      "reason": "Two changes act on this count. The pre-change count includes the spare FAT cells (more free, by the spare cells times the sectors per cluster) and the pre-change driver has spent a cluster on each empty file still alive (less free, by the same number of clusters times the sectors per cluster). The script reports the net as INFO free-delta-sectors, from its own count of the empty files and the spare cells it worked out from the boot sector; the two counts must differ by exactly that, whatever its sign. If the spare cells equal the empty files alive the count does not differ and this entry reports the prediction absent: INFO free-delta-sectors is then 0 and the run shows neither change."
+    },
+    {
+      "id": "free-space-lazy-end",
+      "fix": "freeSpace() counts only the cells of real clusters, and createFileNew() takes no cluster",
+      "tag": "FREE",
+      "name": "end",
+      "fields": ["value"],
+      "required": true,
+      "constrain": {"expect": "line_new", "tag": "INFO", "name": "free-delta-sectors", "every_line": true},
+      "reason": "As free-space-lazy-after-deletes: no empty file is made or deleted between the two counts, and the file made in between (AFTER.DAT) holds data and costs the same in both runs."
+    },
+    {
+      "id": "fsinfo-free-count",
+      "fix": "freeSpace() counts only the cells of real clusters, and createFileNew() takes no cluster",
+      "tag": "FSI",
+      "name": "free-count",
+      "fields": ["value"],
+      "required": false,
+      "only_if_fired": "free-space-real-clusters",
+      "constrain": {"expect": "line_new", "tag": "INFO", "name": "free-delta-cells", "every_line": true},
+      "reason": "If the free count the driver keeps is written back to FSInfo, the stored count (in clusters) differs by exactly the spare cells minus the empty files still alive (INFO free-delta-cells, the script's own figure)."
+    },
+    {
+      "id": "fsinfo-next-free",
+      "fix": "createFileNew() takes no cluster: the first write allocates one",
+      "tag": "FSI",
+      "name": "next-free",
+      "fields": ["value"],
+      "required": true,
+      "constrain": {"expect": "line_new", "tag": "INFO", "name": "empties-created", "every_line": true, "sign": "positive"},
+      "reason": "The next-free hint moves to the cluster after each allocation and is not moved back when a file is deleted. The pre-change run made one allocation more than the changed one for every empty file the script made, deleted ones included, so its final hint is higher by exactly that count (INFO empties-created). Every allocation that both runs make is the next free cluster after the previous one."
+    },
+    {
+      "id": "fsinfo-sector-digest",
+      "fix": "freeSpace() counts only the cells of real clusters, and createFileNew() takes no cluster",
+      "tag": "FSINFO",
+      "name": "sector",
+      "fields": ["hex"],
+      "required": true,
+      "only_if_fired": "free-space-real-clusters",
+      "reason": "The FSInfo sector holds the free count and the next-free hint, both of which differ (fsinfo-next-free)."
+    },
+    {
+      "id": "extend-misfire-listing",
+      "fix": "a create grows a directory only when the free slot is the last of the chain's last cluster",
+      "tag": "LIST",
+      "name": "/BIGDIR",
+      "fields": ["value", "hex"],
+      "required": false,
+      "constrain": {"expect": "line_delta", "tag": "SECLIVE", "name": "BIGDIR", "every_line": true, "sign": "negative"},
+      "reason": "REUSE1.TXT takes the last slot of BIGDIR's first cluster, which has a successor. A driver that grows the directory on any last slot of a cluster links a new cluster after the first and cuts the second cluster, with every entry in it, out of the directory: the listing loses entries. The pre-change driver tests the last entry of the directory buffer, which after its existence scan holds the sector the scan ended in (BIGDIR's second cluster) and not the reused slot, so it may fire here; the run decides. This entry is the sign that it did; the entries below may then differ, and only then. The listing count must be lower by exactly the difference in the live entries the two runs find in BIGDIR's second cluster (SECLIVE BIGDIR, read from the card after the unmount)."
+    },
+    {
+      "id": "extend-misfire-seclive",
+      "fix": "a create grows a directory only when the free slot is the last of the chain's last cluster",
+      "tag": "SECLIVE",
+      "name": "BIGDIR",
+      "fields": ["value"],
+      "required": false,
+      "only_if_fired": "extend-misfire-listing",
+      "reason": "The live entries in BIGDIR's second cluster: the cluster the misfire cut out held the spilled files, the one it linked in holds only what was created afterwards. The listing entry above is bound to this difference."
+    },
+    {
+      "id": "extend-misfire-fat1",
+      "fix": "a create grows a directory only when the free slot is the last of the chain's last cluster",
+      "tag": "FAT1",
+      "name": "all-sectors",
+      "fields": ["hex"],
+      "required": false,
+      "only_if_fired": "extend-misfire-listing",
+      "reason": "The wrongly added cluster is allocated in the FAT."
+    },
+    {
+      "id": "extend-misfire-fat2",
+      "fix": "a create grows a directory only when the free slot is the last of the chain's last cluster",
+      "tag": "FAT2",
+      "name": "all-sectors",
+      "fields": ["hex"],
+      "required": false,
+      "only_if_fired": "extend-misfire-listing",
+      "reason": "The mirror of the FAT1 change."
+    },
+    {
+      "id": "extend-misfire-bigdir",
+      "fix": "a create grows a directory only when the free slot is the last of the chain's last cluster",
+      "tag": "DIR",
+      "name": "BIGDIR",
+      "fields": ["value", "hex"],
+      "required": false,
+      "only_if_fired": "extend-misfire-listing",
+      "reason": "BIGDIR's chain and its second cluster change."
+    },
+    {
+      "id": "extend-misfire-steps",
+      "fix": "a create grows a directory only when the free slot is the last of the chain's last cluster",
+      "tag": "STEP",
+      "name": "*",
+      "fields": ["value"],
+      "required": false,
+      "only_if_fired": "extend-misfire-listing",
+      "reason": "Steps after the cut that act on BIGDIR's entries in the second cluster (deleteFile, create, rename, moveFile) can return a different code."
+    }
+  ]
+}

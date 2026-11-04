@@ -5,7 +5,12 @@
 ''               Group A proves a cross-boundary in-place overwrite FOLLOWS the FAT chain
 ''               (does not truncate it, orphaning the tail).  Group B proves a mid-sector
 ''               append preserves the existing leading bytes (does not zero-fill them).
-''               The suite fails on a driver that mishandles either case.
+''               Group C proves a cluster link the volume cannot have (0, 1, the bad-cluster
+''               mark, a number past the last cluster) is refused with E_BAD_CHAIN and nothing
+''               is written, and so is a directory entry whose first cluster the volume does
+''               not have (1, a number past the last cluster, 2^31 and above).  Group D proves freeSpace() and the allocator stop at the
+''               volume's last cluster when the FAT has cells past it.
+''               The suite fails on a driver that mishandles any of these cases.
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
@@ -81,6 +86,36 @@ CON
      SS_OPEN      = 3                                   ' openFileWrite() refused the file
      SS_OVERWRITE = 4                                   ' an in-place overwrite write went short
 
+     ' Groups C and D read the volume's geometry straight from the card (MBR, VBR, FSInfo,
+     ' FAT) and plant faults by raw writes, so they need the byte positions of the fields they
+     ' read or patch. VBR offsets are from the start of the VBR sector; FSInfo offsets from the
+     ' start of the FSInfo sector.
+     BPB_SEC_PER_CLUS   = $0D                           ' sectors per cluster (byte)
+     BPB_RESERVED_SECS  = $0E                           ' reserved sectors before the first FAT (word)
+     BPB_TOTAL_SEC32    = $20                           ' total sectors of the volume (long)
+     BPB_SEC_PER_FAT32  = $24                           ' sectors per FAT (long)
+     BPB_ROOT_CLUS      = $2C                           ' first cluster of the root directory (long)
+     BPB_FSINFO_SEC     = $30                           ' FSInfo sector, relative to the VBR (word)
+     FSI_STRUCT_SIG_OFS = 484                           ' FSInfo struct signature (long)
+     FSI_FREE_COUNT_OFS = 488                           ' FSInfo free cluster count (long)
+     FSI_NEXT_FREE_OFS  = 492                           ' FSInfo next-free hint (long)
+     FSI_PLANTED_FREE   = 1_000                         ' any free count but $FFFF_FFFF ("unknown"), which the driver would ignore
+     FAT_CELL_BYTES     = 4                             ' bytes in one FAT cell
+     FAT_BAD_CLUSTER_MARK = $0FFF_FFF7                  ' FAT32 bad-cluster mark: just below the end-of-chain marks
+     NAME83_LEN         = 11                            ' bytes in a directory entry's 8.3 name
+     NIBBLE_FIRST       = $A000_0000                    ' reserved high 4 bits planted on the file's first cell
+     NIBBLE_SECOND      = $5000_0000                    ' ... and on its second
+     NIB_ALLOC_FIRST    = $C000_0000                    ' reserved high 4 bits planted on the free cells a file is about to take
+     NIB_ALLOC_SECOND   = $3000_0000
+     NIB_ALLOC_THIRD    = $9000_0000
+     NIB_RUN_CELLS      = 3                             ' consecutive free cells planted: the three clusters of the file
+     NIB_SCAN_SECTORS   = 64                            ' FAT sectors searched for them
+
+     ' The file operations hotPathCase() runs over a planted bad link
+     OP_READ            = 0                             ' read across the link
+     OP_SEEK            = 1                             ' seek to a position beyond the link
+     OP_WRITE           = 2                             ' overwrite in place across the link
+
 ' Raw sector access enables geometry helpers used by the precondition gate.
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_RAW
@@ -105,6 +140,17 @@ DAT
 ' Test filenames
 fcFileA         BYTE    "FCHAINA.BIN", 0                ' Group A: 3-cluster chain file
 fcFileB         BYTE    "FCHAINB.BIN", 0                ' Group B: mid-sector append file
+chainCName      BYTE    "CHAINC.BIN", 0                 ' Group C: two-cluster file whose link is planted bad
+chainC83        BYTE    "CHAINC  BIN", 0                ' ... the same name as it sits in a directory entry
+cntName         BYTE    "CNTFILE.BIN", 0                ' Group D: one-byte file allocated under a planted hint
+cnt83           BYTE    "CNTFILE BIN", 0                ' ... the same name as it sits in a directory entry
+chainDName      BYTE    "CHAIND", 0                     ' Group C: directory whose entry's first cluster is planted bad
+chainD83        BYTE    "CHAIND     ", 0                ' ... the same name as it sits in a directory entry
+rootPath        BYTE    "/", 0
+nibbleName      BYTE    "HNIBBLE.BIN", 0                ' Group E: two-cluster file whose cells carry a planted high nibble
+nibble83        BYTE    "HNIBBLE BIN", 0                ' ... the same name as it sits in a directory entry
+nibAllocName    BYTE    "NIBALLOC.BIN", 0               ' Group F: three-cluster file written over free cells that carry a planted high nibble
+nibAlloc83      BYTE    "NIBALLOC BIN", 0               ' ... the same name as it sits in a directory entry
 
 ' SETUP step names, selected by the SS_* codes above. DAT strings rather than debug()
 ' format literals, so naming the step costs nothing against the 16 KB DEBUG data cap.
@@ -117,6 +163,42 @@ ssNameOverwrite BYTE    "overwrite write", 0
 ' Buffers (one sector each is sufficient; we loop sector-by-sector)
 wBuf            BYTE    0[sd.SECTOR_SIZE]
 rBuf            BYTE    0[sd.SECTOR_SIZE]
+
+' Groups C and D: raw sector images. save* hold a sector exactly as the card had it, to
+' put back afterwards; plan* are the patched copies written for the test; scratch is the
+' read-back buffer.
+scratch         BYTE    0[sd.SECTOR_SIZE]
+planBuf         BYTE    0[sd.SECTOR_SIZE]
+planBuf2        BYTE    0[sd.SECTOR_SIZE]
+saveMbr         BYTE    0[sd.SECTOR_SIZE]
+saveFat0        BYTE    0[sd.SECTOR_SIZE]               ' FAT1's first sector (cells 0 and 1)
+saveFat20       BYTE    0[sd.SECTOR_SIZE]               ' FAT2's first sector
+saveFat         BYTE    0[sd.SECTOR_SIZE]               ' FAT1 sector holding the first cluster's link
+saveFat2        BYTE    0[sd.SECTOR_SIZE]               ' FAT2 sector holding the first cluster's link
+saveDir         BYTE    0[sd.SECTOR_SIZE]               ' directory sector holding the fixture file's entry
+savePad         BYTE    0[sd.SECTOR_SIZE]               ' FAT1 sector holding the first cell past the last cluster
+savePad2        BYTE    0[sd.SECTOR_SIZE]               ' FAT2 copy of that sector
+saveFsi         BYTE    0[sd.SECTOR_SIZE]               ' FSInfo sector
+saveWild        BYTE    0[sd.SECTOR_SIZE]               ' first sector of the cluster a planted link names, when the card has it
+saveDirD        BYTE    0[sd.SECTOR_SIZE]               ' directory sector holding the CHAIND entry
+
+' Volume geometry read from the card by loadGeometry(), never from the driver.
+geoValid        LONG    0                               ' 1 once loadGeometry() succeeded
+geoVbrSec       LONG    0
+geoSecPerClus   LONG    0
+geoReserved     LONG    0
+geoTotalSec     LONG    0
+geoSecPerFat    LONG    0
+geoFsiSec       LONG    0                               ' relative to the VBR
+geoFatSec       LONG    0
+geoFat2Sec      LONG    0
+geoDataSec      LONG    0                               ' first sector of the data region: cluster 2's first sector
+geoRootSec      LONG    0                               ' first sector of the root directory, at the cluster the VBR names
+geoTotalClus    LONG    0                               ' data clusters: numbered 2 .. geoTotalClus + 1
+geoFirstClus    LONG    0                               ' fixture file's first cluster
+geoSecondClus   LONG    0                               ' ... and the cluster its first link names
+geoEntrySec     LONG    0                               ' sector of the directory entry findStartCluster() last matched
+geoEntryOfs     LONG    0                               ' ... and the entry's byte offset in that sector
 
 CON { suite cog }
 
@@ -375,10 +457,982 @@ PRI runTests() | status, handle, secPerClus, clusterBytes, freeSec, freeClus, ne
 
         sd.deleteFile(@fcFileB)
 
+        ' ==============================================================
+        ' GROUPS C AND D - the chain rulebook and the volume's cluster count
+        ' ==============================================================
+        chainRulebookGroup()
+        totalClustersGroup()
+        freedCellsGroup()
+        allocatedCellsGroup()
+
     ' ------------------------------------------------------------------
     ' Teardown: runSuiteBody() unmounts and stops
     ' ------------------------------------------------------------------
     debug(" ")
+
+PRI chainRulebookGroup() | bOk, freeBefore, freeAfter, status
+' Group C: a cluster link the volume cannot have is refused, and the refusal writes nothing.
+'
+' Builds a two-cluster file, then for each value a corrupt FAT can hold in place of the
+' file's first link (0 = free, 1 = reserved, the bad-cluster mark, a number past the volume's
+' last cluster) plants it in FAT1 with a raw write and runs the two operations that walk a
+' file's chain without being on a read or write path: deleteFile() and openFileWrite() on a
+' file longer than a cluster. Each must return E_BAD_CHAIN with FAT1 still holding exactly
+' the planted sector, FAT2 untouched, FAT[0] and FAT[1] intact in both copies and the MBR
+' unchanged. A driver that follows a bad link frees or zeroes the wrong cells (a link of 0
+' reaches FAT[0]'s media descriptor) or hands back a handle positioned below the data
+' region. Every case puts the card's sectors back, whatever it found.
+'
+' @local bOk - A setup step succeeded
+' @local freeBefore - freeSpace() before the fixture exists
+' @local freeAfter - freeSpace() once it is gone again
+' @local status - Status of the closing delete
+
+    utils.startTestGroup(@"Chain rulebook: a link the volume cannot have is refused and nothing is written")
+
+    bOk := (loadGeometry() == sd.SUCCESS)
+    ifnot utils.requireSetup(bOk, @"SETUP: volume geometry read from the card")
+        return
+    debug("* Card geometry: VBR ", udec_(geoVbrSec), ", FAT1 ", udec_(geoFatSec), ", ", udec_(geoSecPerClus), " sectors/cluster, ", udec_(geoTotalClus), " clusters (numbered 2 to ", udec_(geoTotalClus + 1), ")")
+
+    freeBefore := sd.freeSpace()
+    bOk := buildChainFixture()
+    ifnot utils.requireSetup(bOk, @"SETUP: two-cluster file located, its link and the pristine sectors captured")
+        sd.deleteFile(@chainCName)
+        return
+    debug("* Fixture: first cluster ", udec_(geoFirstClus), " links to cluster ", udec_(geoSecondClus))
+
+    ' deleteFile() marks the entry deleted and then frees the chain, so the walk must refuse
+    ' each of these links before it zeroes the cell it is standing on: none of them names a
+    ' cluster of the volume.
+    refuseCase(@"deleteFile() refuses a link of 0", 0, false)
+    refuseCase(@"deleteFile() refuses a link of 1", 1, false)
+    refuseCase(@"deleteFile() refuses the bad-cluster mark", FAT_BAD_CLUSTER_MARK, false)
+    refuseCase(@"deleteFile() refuses a link past the volume's last cluster", geoTotalClus + 2, false)
+
+    ' openFileWrite() walks to the last cluster to position the append: size = one cluster
+    ' plus a sector means one hop, over the planted link.
+    refuseCase(@"openFileWrite() refuses a link of 0", 0, true)
+    refuseCase(@"openFileWrite() refuses a link of 1", 1, true)
+    refuseCase(@"openFileWrite() refuses the bad-cluster mark", FAT_BAD_CLUSTER_MARK, true)
+    refuseCase(@"openFileWrite() refuses a link past the volume's last cluster", geoTotalClus + 2, true)
+
+    ' The read, seek and write paths follow the link as they cross into the file's second
+    ' cluster. Each must stop with E_BAD_CHAIN, never read or write the cluster the link names.
+    hotPathCase(@"readHandle() stops at a link of 0", 0, OP_READ)
+    hotPathCase(@"readHandle() stops at a link of 1", 1, OP_READ)
+    hotPathCase(@"readHandle() stops at the bad-cluster mark", FAT_BAD_CLUSTER_MARK, OP_READ)
+    hotPathCase(@"readHandle() stops at a link past the volume's last cluster", geoTotalClus + 2, OP_READ)
+    hotPathCase(@"seekHandle() refuses a link of 0", 0, OP_SEEK)
+    hotPathCase(@"seekHandle() refuses a link of 1", 1, OP_SEEK)
+    hotPathCase(@"seekHandle() refuses the bad-cluster mark", FAT_BAD_CLUSTER_MARK, OP_SEEK)
+    hotPathCase(@"seekHandle() refuses a link past the volume's last cluster", geoTotalClus + 2, OP_SEEK)
+    hotPathCase(@"writeHandle() stops at a link of 0", 0, OP_WRITE)
+    hotPathCase(@"writeHandle() stops at a link of 1", 1, OP_WRITE)
+    hotPathCase(@"writeHandle() stops at the bad-cluster mark", FAT_BAD_CLUSTER_MARK, OP_WRITE)
+    hotPathCase(@"writeHandle() stops at a link past the volume's last cluster", geoTotalClus + 2, OP_WRITE)
+
+    ' The entry's own first cluster is judged before any sector is derived from it: 1 is
+    ' reserved, a number past the volume names no cluster, and a value of 2^31 and above is
+    ' negative as a signed long. The entry is planted over the fixture's directory entry.
+    entryClusterCase(@"openFileRead() refuses an entry whose first cluster is 1", 1, false)
+    entryClusterCase(@"openFileRead() refuses an entry whose first cluster is past the volume", geoTotalClus + 2, false)
+    entryClusterCase(@"openFileRead() refuses an entry whose first cluster is 2^31 and above", $8000_0002, false)
+    entryClusterCase(@"openFileWrite() refuses an entry whose first cluster is 1", 1, true)
+    entryClusterCase(@"openFileWrite() refuses an entry whose first cluster is past the volume", geoTotalClus + 2, true)
+    entryClusterCase(@"openFileWrite() refuses an entry whose first cluster is 2^31 and above", $8000_0002, true)
+    entryClusterDirCase()
+
+    utils.startTest(@"Chain rulebook leaves the volume as it found it")
+    utils.setCheckCountPerTest(2)
+    status := sd.deleteFile(@chainCName)
+    utils.evaluateSubValue(status, @"deleteFile() of the restored fixture", sd.SUCCESS)
+    freeAfter := sd.freeSpace()
+    utils.evaluateSubValue(freeAfter, @"free space equals the count before the group", freeBefore)
+    utils.showSubTestResults()
+
+PRI refuseCase(pTitle, plantValue, bOpenWrite) | status, handle, fatSector, fat2Sector, cellOfs, bKept
+' One Group C case: plant plantValue as the fixture's first link in FAT1, run one operation,
+' check the refusal and that nothing was written, then restore every sector the case could
+' have touched and verify the restore.
+'
+' @param pTitle - Test title
+' @param plantValue - Value written over the first cluster's FAT cell
+' @param bOpenWrite - TRUE runs openFileWrite(), FALSE runs deleteFile()
+' @local status - Status of the most recent step
+' @local handle - openFileWrite() result
+' @local fatSector - FAT1 sector holding the first cluster's cell
+' @local fat2Sector - Its FAT2 mirror
+' @local cellOfs - Byte offset of that cell in its sector
+' @local bKept - The sectors read back as they must be
+
+    utils.startTest(pTitle)
+    utils.setCheckCountPerTest(7)
+
+    fatSector := geoFatSec + geoFirstClus / sd.FAT_ENTRIES_PER_SECTOR
+    fat2Sector := geoFat2Sec + geoFirstClus / sd.FAT_ENTRIES_PER_SECTOR
+    cellOfs := (geoFirstClus // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES
+
+    bytemove(@planBuf, @saveFat, sd.SECTOR_SIZE)
+    utils.wr32(@planBuf, cellOfs, plantValue)
+    status := sd.writeSectorRaw(fatSector, @planBuf)
+    if status == sd.SUCCESS
+        status := sd.readSectorRaw(fatSector, @scratch)
+    utils.evaluateSubBool(status == sd.SUCCESS AND utils.rd32(@scratch, cellOfs) == plantValue, @"bad link planted in FAT1", true)
+
+    if bOpenWrite
+        handle := sd.openFileWrite(@chainCName)
+        status := handle
+        if handle >= 0
+            sd.closeFileHandle(handle)                  ' a driver that accepts the file hands back a handle; give it back
+    else
+        status := sd.deleteFile(@chainCName)
+    utils.evaluateSubValue(status, @"operation refuses with E_BAD_CHAIN", sd.E_BAD_CHAIN)
+
+    ' FAT1 still holds exactly the planted sector (the link was not followed, no cell zeroed,
+    ' no neighbouring chain touched) and the FAT2 mirror was never written
+    bKept := sectorIs(fatSector, @planBuf) AND sectorIs(fat2Sector, @saveFat2)
+    utils.evaluateSubBool(bKept, @"FAT1 holds the planted sector, FAT2 is untouched", true)
+
+    ' FAT[0] (media descriptor) and FAT[1] intact in both copies
+    bKept := sectorHeadIs(geoFatSec, @saveFat0) AND sectorHeadIs(geoFat2Sec, @saveFat20)
+    utils.evaluateSubBool(bKept, @"FAT[0] and FAT[1] intact in both FATs", true)
+
+    ' LBA 0 holds the MBR, never a FAT sector
+    utils.evaluateSubBool(sectorIs(0, @saveMbr), @"MBR (LBA 0) unchanged", true)
+
+    ' A refused delete must not leave the entry marked deleted: read it before it is restored
+    bKept := (sd.readSectorRaw(geoEntrySec, @scratch) == sd.SUCCESS) AND scratch[geoEntryOfs] <> sd.DIR_ENTRY_DELETED AND scratch[geoEntryOfs] == saveDir[geoEntryOfs]
+    utils.evaluateSubBool(bKept, @"the directory entry is still live after the refusal", true)
+
+    utils.evaluateSubBool(restoreChainImages(), @"card restored to the pristine fixture", true)
+    utils.showSubTestResults()
+
+PRI hotPathCase(pTitle, plantValue, fileOp) | status, handle, secIdx, count, bGood, bPlanted, bKept, bRestored, bWildReadable, wildSector, fatSector, fat2Sector, cellOfs
+' One Group C case on a read, seek or write path: plant plantValue as the fixture's first
+' link, drive the operation across it, and check the refusal, the bytes before the link and
+' that nothing was written (FAT1 still the planted sector, FAT2 untouched, and the first
+' sector of the cluster the link names unchanged when the card has that sector). Then restore
+' every sector the case could have touched, that named cluster's first sector included, and
+' verify the restore.
+'
+' The fixture's two clusters are filled with one value, so a read can check every sector
+' before the link without knowing which cluster it came from, and the write case rewrites
+' that same value in place: a write that does get through leaves the data as it was.
+'
+' @param pTitle - Test title
+' @param plantValue - Value written over the first cluster's FAT cell
+' @param fileOp - OP_READ, OP_SEEK or OP_WRITE
+' @local status - Result of the operation that must be refused
+' @local handle - Handle the operation runs on
+' @local secIdx - Sector index within the first cluster
+' @local count - Bytes a call reported
+' @local bGood - Every sector before the link was read or written correctly
+' @local bPlanted - The planted cell reads back as planted
+' @local bKept - The sectors read back as they must be
+' @local bRestored - Every sector put back reads back as it was
+' @local bWildReadable - The card has the sector the link names
+' @local wildSector - First sector of the cluster the planted link names
+' @local fatSector - FAT1 sector holding the first cluster's cell
+' @local fat2Sector - Its FAT2 mirror
+' @local cellOfs - Byte offset of that cell in its sector
+
+    utils.startTest(pTitle)
+    utils.setCheckCountPerTest(6)
+
+    fatSector := geoFatSec + geoFirstClus / sd.FAT_ENTRIES_PER_SECTOR
+    fat2Sector := geoFat2Sec + geoFirstClus / sd.FAT_ENTRIES_PER_SECTOR
+    cellOfs := (geoFirstClus // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES
+    wildSector := geoDataSec + (plantValue - sd.ROOT_CLUSTER) * geoSecPerClus
+    bWildReadable := (sd.readSectorRaw(wildSector, @saveWild) == sd.SUCCESS)
+    debug("  link names sector ", udec_(wildSector), "; the card has that sector: ", udec_(bWildReadable <> 0))
+
+    ' A write handle is opened (the open walks the chain) and parked at the start BEFORE the
+    ' link is corrupted
+    handle := -1
+    if fileOp == OP_WRITE
+        handle := sd.openFileWrite(@chainCName)
+        if handle >= 0
+            sd.seekHandle(handle, 0)
+
+    bytemove(@planBuf, @saveFat, sd.SECTOR_SIZE)
+    utils.wr32(@planBuf, cellOfs, plantValue)
+    status := sd.writeSectorRaw(fatSector, @planBuf)
+    if status == sd.SUCCESS
+        status := sd.readSectorRaw(fatSector, @scratch)
+    bPlanted := (status == sd.SUCCESS AND utils.rd32(@scratch, cellOfs) == plantValue)
+    utils.evaluateSubBool(bPlanted, @"bad link planted in FAT1", true)
+
+    bGood := true
+    status := sd.SUCCESS
+    case fileOp
+        OP_READ:
+            handle := sd.openFileRead(@chainCName)
+            if handle >= 0
+                repeat secIdx from 0 to geoSecPerClus - 1
+                    count := sd.readHandle(handle, @rBuf, sd.SECTOR_SIZE)
+                    if count <> sd.SECTOR_SIZE OR NOT utils.verifyBufferValue(@rBuf, sd.SECTOR_SIZE, A_ORIG_C0)
+                        bGood := false
+                        quit
+                status := sd.readHandle(handle, @rBuf, sd.SECTOR_SIZE)
+                sd.closeFileHandle(handle)
+            else
+                bGood := false
+        OP_SEEK:
+            handle := sd.openFileRead(@chainCName)
+            if handle >= 0
+                status := sd.seekHandle(handle, geoSecPerClus * sd.SECTOR_SIZE + 1)
+                sd.closeFileHandle(handle)
+            else
+                bGood := false
+        OP_WRITE:
+            if handle >= 0
+                utils.fillBufferWithValue(@wBuf, sd.SECTOR_SIZE, A_ORIG_C0)
+                repeat secIdx from 0 to geoSecPerClus - 1
+                    count := sd.writeHandle(handle, @wBuf, sd.SECTOR_SIZE)
+                    if count <> sd.SECTOR_SIZE
+                        bGood := false
+                        quit
+                status := sd.writeHandle(handle, @wBuf, sd.SECTOR_SIZE)
+                sd.closeFileHandle(handle)
+            else
+                bGood := false
+    utils.evaluateSubBool(bGood, @"every sector before the link was read or written", true)
+    utils.evaluateSubValue(status, @"the call that must cross the link returns E_BAD_CHAIN", sd.E_BAD_CHAIN)
+
+    bKept := sectorIs(fatSector, @planBuf) AND sectorIs(fat2Sector, @saveFat2)
+    utils.evaluateSubBool(bKept, @"FAT1 holds the planted sector, FAT2 is untouched", true)
+
+    ' The cluster the link names was neither read into the file nor written
+    bKept := true
+    if bWildReadable
+        bKept := sectorIs(wildSector, @saveWild)
+    utils.evaluateSubBool(bKept, @"the sector the link names is unchanged", true)
+
+    ' A driver that wrote through the link changed a sector outside the fixture: put it back
+    bRestored := true
+    if bWildReadable AND NOT sectorIs(wildSector, @saveWild)
+        bRestored := (sd.writeSectorRaw(wildSector, @saveWild) == sd.SUCCESS) AND sectorIs(wildSector, @saveWild)
+
+    bRestored := restoreChainImages() AND bRestored
+    utils.evaluateSubBool(bRestored, @"card restored to the pristine fixture", true)
+    utils.showSubTestResults()
+
+PRI plantEntryImage(pImage, plantValue, plantSize)
+' Patch the fixture's directory entry inside a copy of its sector: first cluster and size.
+'
+' @param pImage - Pointer to a sector image holding the entry at geoEntryOfs
+' @param plantValue - The 32-bit first cluster to store, high word and low word
+' @param plantSize - The file size to store
+
+    BYTE[pImage][geoEntryOfs + sd.DE_CLUS_LO_OFFSET] := plantValue
+    BYTE[pImage][geoEntryOfs + sd.DE_CLUS_LO_OFFSET + 1] := plantValue >> 8
+    BYTE[pImage][geoEntryOfs + sd.DE_CLUS_HI_OFFSET] := plantValue >> 16
+    BYTE[pImage][geoEntryOfs + sd.DE_CLUS_HI_OFFSET + 1] := plantValue >> 24
+    utils.wr32(pImage, geoEntryOfs + sd.DE_FILESIZE_OFFSET, plantSize)
+
+PRI entryClusterCase(pTitle, plantValue, bOpenWrite) | status, handle, fatSector, fat2Sector, wildSector, bWildReadable, bKept
+' One Group C case on a directory entry: plant plantValue as the fixture's first cluster
+' (with a size of one sector, so an open that trusted the entry would stand on the sector
+' that cluster names), open the file, and check the refusal and that nothing was written
+' (FAT1, FAT2, FAT[0] and FAT[1] as captured, and the first sector of the named cluster
+' unchanged when the card has it and it is not the directory sector itself). Then restore
+' the entry and verify the restore.
+'
+' @param pTitle - Test title
+' @param plantValue - The first cluster planted in the entry
+' @param bOpenWrite - TRUE runs openFileWrite(), FALSE runs openFileRead()
+' @local status - Result of the open that must be refused
+' @local handle - Handle the open returned
+' @local fatSector - FAT1 sector holding the fixture's first cell
+' @local fat2Sector - Its FAT2 mirror
+' @local wildSector - First sector of the cluster the planted entry names
+' @local bWildReadable - The card has that sector and it is not the entry's own sector
+' @local bKept - The sectors read back as they must be
+
+    utils.startTest(pTitle)
+    utils.setCheckCountPerTest(5)
+
+    fatSector := geoFatSec + geoFirstClus / sd.FAT_ENTRIES_PER_SECTOR
+    fat2Sector := geoFat2Sec + geoFirstClus / sd.FAT_ENTRIES_PER_SECTOR
+    wildSector := geoDataSec + (plantValue - sd.ROOT_CLUSTER) * geoSecPerClus
+    bWildReadable := (sd.readSectorRaw(wildSector, @saveWild) == sd.SUCCESS) AND wildSector <> geoEntrySec
+
+    bytemove(@planBuf, @saveDir, sd.SECTOR_SIZE)
+    plantEntryImage(@planBuf, plantValue, sd.SECTOR_SIZE)
+    status := sd.writeSectorRaw(geoEntrySec, @planBuf)
+    utils.evaluateSubBool(status == sd.SUCCESS AND sectorIs(geoEntrySec, @planBuf), @"entry planted", true)
+
+    if bOpenWrite
+        handle := sd.openFileWrite(@chainCName)
+    else
+        handle := sd.openFileRead(@chainCName)
+    status := handle
+    if handle >= 0
+        sd.closeFileHandle(handle)                      ' a driver that accepts the file hands back a handle; give it back
+    utils.evaluateSubValue(status, @"open refuses with E_BAD_CHAIN", sd.E_BAD_CHAIN)
+
+    bKept := sectorIs(fatSector, @saveFat) AND sectorIs(fat2Sector, @saveFat2) AND sectorHeadIs(geoFatSec, @saveFat0) AND sectorHeadIs(geoFat2Sec, @saveFat20)
+    utils.evaluateSubBool(bKept, @"FAT1 and FAT2 unchanged", true)
+
+    bKept := true
+    if bWildReadable
+        bKept := sectorIs(wildSector, @saveWild)
+    utils.evaluateSubBool(bKept, @"the sector the entry names is unchanged", true)
+
+    utils.evaluateSubBool(restoreChainImages(), @"card restored to the pristine fixture", true)
+    utils.showSubTestResults()
+
+PRI entryClusterDirCase() | status, startClstr, wildSector, bWildReadable, bKept, bPlanted, cdStatus, bOk
+' Group C: changeDirectory() into a directory whose entry names a cluster past the volume is
+' refused with E_BAD_CHAIN, leaves the caller's directory where it was, and writes nothing.
+' Makes the directory, plants the cluster in its entry, then puts the entry back and shows
+' the directory can be entered again.
+'
+' @local status - Result of the step in hand
+' @local startClstr - The directory's first cluster as the card holds it
+' @local wildSector - First sector of the cluster the planted entry names
+' @local bWildReadable - The card has that sector and it is not the entry's own sector
+' @local bKept - The sectors read back as they must be
+' @local bPlanted - The planted entry reads back as planted
+' @local cdStatus - Result of the changeDirectory() that must be refused
+' @local bOk - The directory was made, its cluster is the volume's and its entry was captured
+
+    utils.startTest(@"changeDirectory() refuses a directory whose entry names a cluster past the volume")
+    utils.setCheckCountPerTest(6)
+
+    sd.deleteFile(@chainDName)
+    status := sd.newDirectory(@chainDName)
+    startClstr := findStartCluster(@chainD83)
+    bOk := (status == sd.SUCCESS AND startClstr +>= sd.ROOT_CLUSTER AND startClstr +<= geoTotalClus + 1 AND sd.readSectorRaw(geoEntrySec, @saveDirD) == sd.SUCCESS)
+    ifnot bOk
+        ' The six checks below are scored as the failures they are: a gate that returned with none
+        ' executed would leave the test with no record at all
+        debug("  SETUP FAILED - the directory was not made, its first cluster is not one of the volume's, or its entry was not captured")
+        repeat 6
+            utils.evaluateSubBool(false, @"SETUP: directory made and its entry captured", true)
+        sd.deleteFile(@chainDName)
+        return
+
+    wildSector := geoDataSec + (geoTotalClus + 2 - sd.ROOT_CLUSTER) * geoSecPerClus
+    bWildReadable := (sd.readSectorRaw(wildSector, @saveWild) == sd.SUCCESS) AND wildSector <> geoEntrySec
+
+    bytemove(@planBuf, @saveDirD, sd.SECTOR_SIZE)
+    plantEntryImage(@planBuf, geoTotalClus + 2, 0)
+    status := sd.writeSectorRaw(geoEntrySec, @planBuf)
+    bPlanted := (status == sd.SUCCESS AND sectorIs(geoEntrySec, @planBuf))
+    utils.evaluateSubBool(bPlanted, @"entry planted", true)
+
+    cdStatus := sd.changeDirectory(@chainDName)
+    sd.changeDirectory(@rootPath)                       ' whatever the driver did, the caller is back at the root
+    utils.evaluateSubValue(cdStatus, @"changeDirectory() refuses with E_BAD_CHAIN", sd.E_BAD_CHAIN)
+
+    bKept := true
+    if bWildReadable
+        bKept := sectorIs(wildSector, @saveWild)
+    utils.evaluateSubBool(bKept, @"the sector the entry names is unchanged", true)
+
+    status := sd.writeSectorRaw(geoEntrySec, @saveDirD)
+    utils.evaluateSubBool(status == sd.SUCCESS AND sectorIs(geoEntrySec, @saveDirD), @"entry restored", true)
+
+    status := sd.changeDirectory(@chainDName)
+    sd.changeDirectory(@rootPath)
+    utils.evaluateSubValue(status, @"the restored directory can be entered again", sd.SUCCESS)
+    utils.evaluateSubValue(sd.deleteFile(@chainDName), @"delete the directory", sd.SUCCESS)
+    utils.showSubTestResults()
+
+PRI restoreChainImages() : bRestored | status, fatSector, fat2Sector
+' Put every sector a Group C case could have changed back as it was captured, then read
+' each back to prove it. The MBR is not written: while a volume is mounted a write below
+' its boot sector is refused, and the driver cannot alter it either.
+'
+' @returns bRestored - TRUE when every written sector reads back as captured
+' @local status - Status of the most recent raw write
+' @local fatSector - FAT1 sector holding the first cluster's cell
+' @local fat2Sector - Its FAT2 mirror
+
+    fatSector := geoFatSec + geoFirstClus / sd.FAT_ENTRIES_PER_SECTOR
+    fat2Sector := geoFat2Sec + geoFirstClus / sd.FAT_ENTRIES_PER_SECTOR
+
+    status := sd.writeSectorRaw(geoFatSec, @saveFat0)
+    if status == sd.SUCCESS
+        status := sd.writeSectorRaw(geoFat2Sec, @saveFat20)
+    if status == sd.SUCCESS
+        status := sd.writeSectorRaw(fatSector, @saveFat)
+    if status == sd.SUCCESS
+        status := sd.writeSectorRaw(fat2Sector, @saveFat2)
+    if status == sd.SUCCESS
+        status := sd.writeSectorRaw(geoEntrySec, @saveDir)
+
+    bRestored := (status == sd.SUCCESS)
+    if bRestored
+        bRestored := sectorIs(geoFatSec, @saveFat0) AND sectorIs(geoFat2Sec, @saveFat20) AND sectorIs(fatSector, @saveFat) AND sectorIs(fat2Sector, @saveFat2) AND sectorIs(geoEntrySec, @saveDir)
+
+PRI buildChainFixture() : bOk | handle, secIdx, written, status
+' Create the two-cluster fixture file (one cluster and one more sector of data), find its
+' first cluster in the root directory, read the cluster its first link names, and capture
+' the pristine sectors the cases restore.
+'
+' @returns bOk - TRUE when the file exists, its first link names a real cluster and every
+'                image was captured
+' @local handle - Fixture file handle
+' @local secIdx - Sector index being written
+' @local written - Bytes the write call reported
+' @local status - Status of the most recent raw read
+
+    bOk := false
+    sd.deleteFile(@chainCName)
+    handle := sd.createFileNew(@chainCName)
+    if handle >= 0
+        bOk := true
+        repeat secIdx from 0 to geoSecPerClus
+            utils.fillBufferWithValue(@wBuf, sd.SECTOR_SIZE, A_ORIG_C0)
+            written := sd.writeHandle(handle, @wBuf, sd.SECTOR_SIZE)
+            if written <> sd.SECTOR_SIZE
+                bOk := false
+                quit
+        sd.closeFileHandle(handle)
+
+    if bOk
+        geoFirstClus := findStartCluster(@chainC83)
+        bOk := geoFirstClus +>= sd.ROOT_CLUSTER AND geoFirstClus +<= geoTotalClus + 1
+    if bOk
+        status := sd.readSectorRaw(geoFatSec + geoFirstClus / sd.FAT_ENTRIES_PER_SECTOR, @scratch)
+        bOk := (status == sd.SUCCESS)
+    if bOk
+        geoSecondClus := utils.rd32(@scratch, (geoFirstClus // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES) & sd.FAT32_ENTRY_MASK
+        bOk := geoSecondClus +>= sd.ROOT_CLUSTER AND geoSecondClus +<= geoTotalClus + 1
+    if bOk
+        status := sd.readSectorRaw(0, @saveMbr)
+        if status == sd.SUCCESS
+            status := sd.readSectorRaw(geoFatSec, @saveFat0)
+        if status == sd.SUCCESS
+            status := sd.readSectorRaw(geoFat2Sec, @saveFat20)
+        if status == sd.SUCCESS
+            status := sd.readSectorRaw(geoFatSec + geoFirstClus / sd.FAT_ENTRIES_PER_SECTOR, @saveFat)
+        if status == sd.SUCCESS
+            status := sd.readSectorRaw(geoFat2Sec + geoFirstClus / sd.FAT_ENTRIES_PER_SECTOR, @saveFat2)
+        if status == sd.SUCCESS
+            status := sd.readSectorRaw(geoEntrySec, @saveDir)
+        bOk := (status == sd.SUCCESS)
+
+PRI totalClustersGroup() | status, padCell, spare, padOfs, padSector, pad2Sector, fsiSector, expectedCells, freeSecs, bOk, handle, startClstr
+' Group D: the volume's cluster count bounds freeSpace() and the allocator.
+'
+' A FAT is padded past its last real cluster, and the padding reads as free. The group
+' needs a card whose FAT has spare cells there (most formats leave some) and an FSInfo
+' sector, and says so with a failing "NOT RUN" record when the card has neither. It plants
+' a free cell right after the last cluster, then checks freeSpace() against a count of the
+' real clusters taken from the raw FAT, and plants a next-free hint naming that cell and
+' checks that the first cluster a new file is given lies inside the volume. All sectors it
+' patches are put back.
+'
+' @local status - Status of the most recent step
+' @local padCell - First cell past the last real cluster
+' @local spare - FAT cells there are past the last real cluster
+' @local padOfs - Byte offset of that cell in its sector
+' @local padSector - FAT1 sector holding it
+' @local pad2Sector - Its FAT2 mirror
+' @local fsiSector - Absolute sector of the FSInfo
+' @local expectedCells - Free cells among clusters 2 to total_clusters+1, from the raw FAT
+' @local freeSecs - freeSpace() result
+' @local bOk - A step succeeded
+' @local handle - Handle of the one-byte file
+' @local startClstr - First cluster of that file
+
+    utils.startTestGroup(@"total_clusters: freeSpace and the allocator stop at the volume's last cluster")
+
+    ifnot utils.requireSetup(geoValid <> 0, @"SETUP: volume geometry read from the card (total_clusters tests NOT RUN)")
+        return
+    padCell := geoTotalClus + sd.ROOT_CLUSTER
+    spare := geoSecPerFat * sd.FAT_ENTRIES_PER_SECTOR - padCell
+    debug("* FAT cells: ", udec_(geoSecPerFat * sd.FAT_ENTRIES_PER_SECTOR), ", clusters + 2: ", udec_(padCell), ", spare cells past the last cluster: ", sdec_(spare))
+    ifnot utils.requireSetup(spare > 0 AND geoFsiSec > 0 AND geoFsiSec < geoReserved, @"SETUP: FAT has cells past the last cluster and an FSInfo sector (total_clusters tests NOT RUN)")
+        return
+
+    padSector := geoFatSec + padCell / sd.FAT_ENTRIES_PER_SECTOR
+    pad2Sector := geoFat2Sec + padCell / sd.FAT_ENTRIES_PER_SECTOR
+    padOfs := (padCell // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES
+    fsiSector := geoVbrSec + geoFsiSec
+
+    utils.startTest(@"freeSpace() counts only the cells of real clusters")
+    utils.setCheckCountPerTest(4)
+    status := sd.readSectorRaw(padSector, @savePad)
+    if status == sd.SUCCESS
+        bytemove(@planBuf, @savePad, sd.SECTOR_SIZE)
+        utils.wr32(@planBuf, padOfs, 0)                       ' the first cell past the last cluster reads free
+        status := sd.writeSectorRaw(padSector, @planBuf)
+    if status == sd.SUCCESS
+        status := sd.readSectorRaw(padSector, @scratch)
+    utils.evaluateSubBool(status == sd.SUCCESS AND utils.rd32(@scratch, padOfs) == 0, @"cell past the last cluster planted free", true)
+    expectedCells := countFreeCells()
+    freeSecs := sd.freeSpace()
+    debug("  freeSpace() ", udec_(freeSecs), " sectors; free cells in 2 to total_clusters+1: ", sdec_(expectedCells), " x ", udec_(geoSecPerClus), " sectors/cluster")
+    utils.evaluateSubBool(expectedCells >= 0, @"free cells counted from the raw FAT", true)
+    utils.evaluateSubValue(freeSecs, @"freeSpace() equals the real free cells x sectors per cluster", expectedCells * geoSecPerClus)
+    status := sd.writeSectorRaw(padSector, @savePad)
+    utils.evaluateSubBool(status == sd.SUCCESS AND sectorIs(padSector, @savePad), @"padding sector restored", true)
+    utils.showSubTestResults()
+
+    ' The next-free hint is cached from FSInfo at mount and unmount writes the cached value
+    ' back over it, so the plant is made between an unmount and a mount.
+    utils.startTest(@"allocator ignores a next-free hint past the last cluster")
+    utils.setCheckCountPerTest(5)
+    bOk := (sd.unmount() == sd.SUCCESS)
+    if bOk
+        bOk := (sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS)
+    if bOk
+        bOk := (sd.readSectorRaw(fsiSector, @saveFsi) == sd.SUCCESS) AND (sd.readSectorRaw(padSector, @savePad) == sd.SUCCESS) AND (sd.readSectorRaw(pad2Sector, @savePad2) == sd.SUCCESS)
+    if bOk
+        bytemove(@planBuf, @saveFsi, sd.SECTOR_SIZE)
+        utils.wr32(@planBuf, 0, sd.FSINFO_LEAD_SIG)
+        utils.wr32(@planBuf, FSI_STRUCT_SIG_OFS, sd.FSINFO_STRUCT_SIG)
+        utils.wr32(@planBuf, FSI_FREE_COUNT_OFS, FSI_PLANTED_FREE)
+        utils.wr32(@planBuf, FSI_NEXT_FREE_OFS, padCell)      ' names the first cell past the last cluster
+        bytemove(@planBuf2, @savePad, sd.SECTOR_SIZE)
+        utils.wr32(@planBuf2, padOfs, 0)                      ' ... and that cell reads free
+        bOk := (sd.writeSectorRaw(fsiSector, @planBuf) == sd.SUCCESS) AND (sd.writeSectorRaw(padSector, @planBuf2) == sd.SUCCESS)
+    if bOk
+        bOk := sectorIs(fsiSector, @planBuf) AND sectorIs(padSector, @planBuf2)
+    utils.evaluateSubBool(bOk, @"hint past the last cluster and a free cell there planted", true)
+
+    startClstr := 0
+    if bOk
+        bOk := (sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS)
+    utils.evaluateSubBool(bOk, @"mount takes the planted FSInfo", true)
+    if bOk
+        handle := sd.createFileNew(@cntName)
+        if handle >= 0
+            sd.writeHandle(handle, @wBuf, 1)
+            sd.closeFileHandle(handle)
+        startClstr := findStartCluster(@cnt83)
+    debug("  first cluster allocated: ", udec_(startClstr), "; last real cluster: ", udec_(geoTotalClus + 1), "; hint planted: ", udec_(padCell))
+    utils.evaluateSubBool(startClstr +>= sd.ROOT_CLUSTER AND startClstr +<= geoTotalClus + 1, @"first cluster lies within 2 to total_clusters+1", true)
+
+    ' Put everything back whatever happened above, and end mounted as the suite expects.
+    status := sd.deleteFile(@cntName)
+    utils.evaluateSubValue(status, @"deleteFile() of the one-byte file", sd.SUCCESS)
+    sd.unmount()
+    bOk := (sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS)
+    if bOk
+        bOk := (sd.writeSectorRaw(fsiSector, @saveFsi) == sd.SUCCESS) AND (sd.writeSectorRaw(padSector, @savePad) == sd.SUCCESS) AND (sd.writeSectorRaw(pad2Sector, @savePad2) == sd.SUCCESS)
+    if bOk
+        bOk := sectorIs(fsiSector, @saveFsi) AND sectorIs(padSector, @savePad) AND sectorIs(pad2Sector, @savePad2)
+    bOk := bOk AND (sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS)
+    utils.evaluateSubBool(bOk, @"FSInfo and FAT sectors restored as found, volume remounted", true)
+    utils.showSubTestResults()
+
+PRI freedCellsGroup() | status, bOk, bBuilt, bPlanted, bDeleted, handle, secIdx, written, firstClus, secondClus, fat1Cell1, fat1Cell2, fat2Cell1, fat2Cell2
+' Group E: freeing a chain zeroes a cell's 28-bit cluster value and keeps its reserved high
+' 4 bits (fatgen103: the high 4 bits of a FAT32 entry "should ever be changed" only at format
+' time). Builds a two-cluster file, plants a different high nibble on each of its two cells in
+' both FATs while the driver is unmounted, deletes the file through the driver, and reads the
+' four cells back raw: the low 28 bits are zero and the planted nibbles are still there. The
+' four cells are then zeroed, which is what they held when the card was handed over, and the
+' volume is remounted.
+'
+' @local status - Status of the most recent step
+' @local bOk - A step succeeded
+' @local bBuilt - The two-cluster file exists and its chain was read
+' @local bPlanted - The planted cells read back as planted in both FATs
+' @local bDeleted - The driver deleted the file
+' @local handle - Fixture file handle
+' @local secIdx - Sector index being written
+' @local written - Bytes the write call reported
+' @local firstClus - The file's first cluster
+' @local secondClus - The file's second cluster
+' @local fat1Cell1 - Cell of the first cluster in FAT1, read back after the delete
+' @local fat1Cell2 - Cell of the second cluster in FAT1
+' @local fat2Cell1 - Cell of the first cluster in FAT2
+' @local fat2Cell2 - Cell of the second cluster in FAT2
+
+    utils.startTestGroup(@"Freeing a chain keeps the reserved high 4 bits of its FAT cells")
+
+    ifnot utils.requireSetup(geoValid <> 0, @"SETUP: volume geometry read from the card (freed-cell tests NOT RUN)")
+        return
+
+    utils.startTest(@"deleteFile() zeroes the low 28 bits of each cell and keeps its high nibble, in both FATs")
+    utils.setCheckCountPerTest(7)
+
+    bBuilt := false
+    bOk := false
+    firstClus := 0
+    secondClus := 0
+    sd.deleteFile(@nibbleName)
+    handle := sd.createFileNew(@nibbleName)
+    if handle >= 0
+        bOk := true
+        repeat secIdx from 0 to geoSecPerClus
+            utils.fillBufferWithValue(@wBuf, sd.SECTOR_SIZE, A_ORIG_C0)
+            written := sd.writeHandle(handle, @wBuf, sd.SECTOR_SIZE)
+            if written <> sd.SECTOR_SIZE
+                bOk := false
+                quit
+        if sd.closeFileHandle(handle) <> sd.SUCCESS
+            bOk := false
+        if bOk
+            firstClus := findStartCluster(@nibble83)
+            if firstClus +>= sd.ROOT_CLUSTER AND firstClus +<= geoTotalClus + 1
+                fat1Cell1, status := readFatCell(geoFatSec, firstClus)
+                secondClus := fat1Cell1 & sd.FAT32_ENTRY_MASK
+                bBuilt := status == sd.SUCCESS AND secondClus +>= sd.ROOT_CLUSTER AND secondClus +<= geoTotalClus + 1
+    utils.evaluateSubBool(bBuilt, @"a two-cluster file is built and its chain read", true)
+    if NOT bBuilt
+        sd.deleteFile(@nibbleName)                      ' nothing is planted, so the half-built file is simply removed
+
+    ' Plant the nibbles while nothing mounted holds the FAT in a cache.
+    bPlanted := false
+    if bBuilt
+        bOk := (sd.unmount() == sd.SUCCESS)
+        bOk := (sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS) AND bOk
+        if bOk
+            bOk := writeFatCell(geoFatSec, firstClus, NIBBLE_FIRST | secondClus)
+        if bOk
+            bOk := writeFatCell(geoFat2Sec, firstClus, NIBBLE_FIRST | secondClus)
+        if bOk
+            bOk := writeFatCell(geoFatSec, secondClus, NIBBLE_SECOND | sd.FAT32_EOC_MARK)
+        if bOk
+            bOk := writeFatCell(geoFat2Sec, secondClus, NIBBLE_SECOND | sd.FAT32_EOC_MARK)
+        bPlanted := bOk
+        bOk := (sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS)
+    utils.evaluateSubBool(bPlanted, @"a high nibble is planted on both cells in both FATs", true)
+
+    bDeleted := false
+    if bPlanted AND bOk
+        bDeleted := (sd.deleteFile(@nibbleName) == sd.SUCCESS)
+    utils.evaluateSubBool(bDeleted, @"deleteFile() returns SUCCESS", true)
+
+    ' Read the freed cells raw, then put them back as the card had them (free, all zero).
+    fat1Cell1 := -1
+    fat1Cell2 := -1
+    fat2Cell1 := -1
+    fat2Cell2 := -1
+    if bBuilt
+        sd.unmount()
+        if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+            fat1Cell1, status := readFatCell(geoFatSec, firstClus)
+            fat1Cell2, status := readFatCell(geoFatSec, secondClus)
+            fat2Cell1, status := readFatCell(geoFat2Sec, firstClus)
+            fat2Cell2, status := readFatCell(geoFat2Sec, secondClus)
+    utils.evaluateSubValue(fat1Cell1, @"FAT1 cell of the first cluster: low 28 bits zero, high nibble kept", NIBBLE_FIRST)
+    utils.evaluateSubValue(fat1Cell2, @"FAT1 cell of the second cluster: low 28 bits zero, high nibble kept", NIBBLE_SECOND)
+    utils.evaluateSubBool(fat2Cell1 == NIBBLE_FIRST AND fat2Cell2 == NIBBLE_SECOND, @"the FAT2 mirror cells hold the same", true)
+
+    bOk := true
+    if bBuilt
+        bOk := writeFatCell(geoFatSec, firstClus, 0)
+        bOk := writeFatCell(geoFat2Sec, firstClus, 0) AND bOk
+        bOk := writeFatCell(geoFatSec, secondClus, 0) AND bOk
+        bOk := writeFatCell(geoFat2Sec, secondClus, 0) AND bOk
+        bOk := (sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS) AND bOk
+    utils.evaluateSubBool(bOk, @"the four cells are zeroed again and the volume is remounted", true)
+    utils.showSubTestResults()
+
+PRI allocatedCellsGroup() | status, bOk, bPlanted, bMounted, handle, secIdx, cellIdx, written, runStart, startClus, fsiSector, cell1, cell2, cell3, bMirrored
+' Group F: allocating and extending a chain keeps a cell's reserved high 4 bits (fatgen103: the
+' high 4 bits of a FAT32 entry "should ever be changed" only at format time). Three consecutive
+' free cells are found in FAT1 and given a different high nibble each in both FATs while nothing
+' is mounted; the FSInfo next-free hint is planted at the first of them, so the allocator takes
+' exactly those cells. A file of three clusters is written through the driver: the first cell is
+' taken and ended, the second is taken and ended and the first linked to it, and the third is
+' taken and ended and the second linked to it. The six cells are read back raw: each holds its
+' planted nibble and the value the chain gives it. The file is then deleted, the cells zeroed
+' (what they held when the card was handed over) and the FSInfo put back.
+'
+' @local status - Status of the most recent step
+' @local bOk - A step succeeded
+' @local bPlanted - The planted cells and hint read back as planted
+' @local bMounted - The volume mounted over the plant
+' @local handle - Fixture file handle
+' @local secIdx - Sector index being written
+' @local written - Bytes the write call reported
+' @local runStart - First of the three planted cells
+' @local startClus - The file's first cluster
+' @local fsiSector - Absolute sector of the FSInfo
+' @local cell1 - FAT1 cell of the first cluster, read back after the file was closed
+' @local cell2 - FAT1 cell of the second cluster
+' @local cell3 - FAT1 cell of the third cluster
+' @local bMirrored - The FAT2 cells hold what the FAT1 cells hold
+
+    utils.startTestGroup(@"Allocating and extending a chain keeps the reserved high 4 bits of the cells it takes")
+
+    ifnot utils.requireSetup(geoValid <> 0, @"SETUP: volume geometry read from the card (allocated-cell test NOT RUN)")
+        return
+    runStart := findFreeRun(NIB_RUN_CELLS)
+    ifnot utils.requireSetup(runStart > 0 AND geoFsiSec > 0 AND geoFsiSec < geoReserved, @"SETUP: three consecutive free cells in one FAT sector and an FSInfo sector (allocated-cell test NOT RUN)")
+        return
+    fsiSector := geoVbrSec + geoFsiSec
+
+    utils.startTest(@"A file written across three clusters takes, links and ends its cells keeping each cell's high nibble, in both FATs")
+    utils.setCheckCountPerTest(7)
+
+    sd.deleteFile(@nibAllocName)                        ' standalone armor: no survivor of an earlier run
+    bPlanted := (sd.unmount() == sd.SUCCESS)
+    bPlanted := (sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS) AND bPlanted
+    if bPlanted
+        bPlanted := (sd.readSectorRaw(fsiSector, @saveFsi) == sd.SUCCESS)
+    if bPlanted
+        bytemove(@planBuf, @saveFsi, sd.SECTOR_SIZE)
+        utils.wr32(@planBuf, 0, sd.FSINFO_LEAD_SIG)
+        utils.wr32(@planBuf, FSI_STRUCT_SIG_OFS, sd.FSINFO_STRUCT_SIG)
+        utils.wr32(@planBuf, FSI_FREE_COUNT_OFS, FSI_PLANTED_FREE)
+        utils.wr32(@planBuf, FSI_NEXT_FREE_OFS, runStart)     ' the allocator starts its scan at the first planted cell
+        bPlanted := (sd.writeSectorRaw(fsiSector, @planBuf) == sd.SUCCESS) AND sectorIs(fsiSector, @planBuf)
+    repeat cellIdx from 0 to NIB_RUN_CELLS - 1
+        if bPlanted
+            bPlanted := writeFatCell(geoFatSec, runStart + cellIdx, allocNibble(cellIdx))
+        if bPlanted
+            bPlanted := writeFatCell(geoFat2Sec, runStart + cellIdx, allocNibble(cellIdx))
+    bMounted := false
+    if bPlanted
+        bMounted := (sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS)
+    utils.evaluateSubBool(bPlanted AND bMounted, @"a high nibble on three free cells in both FATs and a hint at the first planted, volume mounted over them", true)
+
+    ' 2 x clusters + 1 sectors of data: the third cluster is entered by the last sector
+    startClus := 0
+    if bMounted
+        handle := sd.createFileNew(@nibAllocName)
+        if handle >= 0
+            repeat secIdx from 0 to 2 * geoSecPerClus
+                utils.fillBufferWithValue(@wBuf, sd.SECTOR_SIZE, A_ORIG_C0)
+                written := sd.writeHandle(handle, @wBuf, sd.SECTOR_SIZE)
+                if written <> sd.SECTOR_SIZE
+                    quit
+            sd.closeFileHandle(handle)
+        startClus := findStartCluster(@nibAlloc83)
+    utils.evaluateSubValue(startClus, @"the file's first cluster is the first planted cell", runStart)
+
+    cell1 := -1
+    cell2 := -1
+    cell3 := -1
+    bMirrored := false
+    if bMounted
+        sd.unmount()
+        if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+            cell1, status := readFatCell(geoFatSec, runStart)
+            cell2, status := readFatCell(geoFatSec, runStart + 1)
+            cell3, status := readFatCell(geoFatSec, runStart + 2)
+            bMirrored := fat2Holds(runStart, cell1, cell2, cell3)
+    utils.evaluateSubValueHex(cell1, @"FAT1 cell of the first cluster: its nibble and the link to the second", allocNibble(0) | (runStart + 1))
+    utils.evaluateSubValueHex(cell2, @"FAT1 cell of the second cluster: its nibble and the link to the third", allocNibble(1) | (runStart + 2))
+    utils.evaluateSubValueHex(cell3, @"FAT1 cell of the third cluster: its nibble and the end-of-chain mark", allocNibble(2) | sd.FAT32_EOC_MARK)
+    utils.evaluateSubBool(bMirrored, @"the FAT2 cells hold the same three values", true)
+
+    ' Delete the file, zero the three cells and put the FSInfo back, whatever the checks found
+    bOk := (sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS)
+    if bOk
+        sd.deleteFile(@nibAllocName)
+        sd.unmount()
+    bOk := (sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS) AND bOk
+    repeat cellIdx from 0 to NIB_RUN_CELLS - 1
+        bOk := writeFatCell(geoFatSec, runStart + cellIdx, 0) AND bOk
+        bOk := writeFatCell(geoFat2Sec, runStart + cellIdx, 0) AND bOk
+    bOk := (sd.writeSectorRaw(fsiSector, @saveFsi) == sd.SUCCESS) AND sectorIs(fsiSector, @saveFsi) AND bOk
+    bOk := (sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS) AND bOk
+    utils.evaluateSubBool(bOk, @"the file is deleted, the three cells zeroed, the FSInfo restored and the volume remounted", true)
+    utils.showSubTestResults()
+
+PRI fat2Holds(firstCell, expect1, expect2, expect3) : bSame | cellValue, status
+' Whether three consecutive FAT2 cells hold the three values given, all 32 bits.
+'
+' @param firstCell - Cluster number of the first cell
+' @param expect1 - What it must hold
+' @param expect2 - What the next must hold
+' @param expect3 - What the one after must hold
+' @returns bSame - TRUE when all three read back as given
+' @local cellValue - A cell as read
+' @local status - Return code of the sector read
+
+    cellValue, status := readFatCell(geoFat2Sec, firstCell)
+    bSame := status == sd.SUCCESS AND cellValue == expect1
+    cellValue, status := readFatCell(geoFat2Sec, firstCell + 1)
+    bSame := bSame AND status == sd.SUCCESS AND cellValue == expect2
+    cellValue, status := readFatCell(geoFat2Sec, firstCell + 2)
+    bSame := bSame AND status == sd.SUCCESS AND cellValue == expect3
+
+PRI allocNibble(index) : nibble
+' The reserved high 4 bits planted on one of the three cells a file is about to take.
+'
+' @param index - 0 for the first cell, 1 for the second, 2 for the third
+' @returns nibble - The planted value, in bits 31..28
+
+    case index
+        0: nibble := NIB_ALLOC_FIRST
+        1: nibble := NIB_ALLOC_SECOND
+        other: nibble := NIB_ALLOC_THIRD
+
+PRI findFreeRun(runCells) : firstCell | secIdx, lastSec, cellIdx, cell, runLen
+' Find consecutive free cells of FAT1 that lie in one FAT sector, among the clusters of the
+' volume, in the first NIB_SCAN_SECTORS sectors of the FAT. A cell is free when its low 28 bits
+' are zero, the allocator's own test.
+'
+' @param runCells - Cells wanted
+' @returns firstCell - The first cell's cluster number; 0 when no such run was found
+' @local secIdx - FAT sector index
+' @local lastSec - Index of the FAT sector holding the last real cluster's cell
+' @local cellIdx - Cell index within the sector
+' @local cell - Cluster number of that cell
+' @local runLen - Free cells in the run so far
+
+    firstCell := 0
+    lastSec := ((geoTotalClus + 1) / sd.FAT_ENTRIES_PER_SECTOR) <# (NIB_SCAN_SECTORS - 1)
+    repeat secIdx from 0 to lastSec
+        if sd.readSectorRaw(geoFatSec + secIdx, @scratch) <> sd.SUCCESS
+            quit
+        runLen := 0
+        repeat cellIdx from 0 to sd.FAT_ENTRIES_PER_SECTOR - 1
+            cell := secIdx * sd.FAT_ENTRIES_PER_SECTOR + cellIdx
+            if cell < sd.ROOT_CLUSTER OR cell > geoTotalClus + 1
+                runLen := 0
+            elseif (utils.rd32(@scratch, cellIdx * FAT_CELL_BYTES) & sd.FAT32_ENTRY_MASK) == 0
+                runLen++
+                if runLen == runCells
+                    firstCell := cell - runCells + 1
+                    return
+            else
+                runLen := 0
+
+PRI readFatCell(fatSec, cell) : cellValue, status
+' Read one FAT cell raw, all 32 bits.
+'
+' @param fatSec - First sector of the FAT
+' @param cell - The cell (cluster number) to read
+' @returns cellValue - The cell's contents; -1 when the read failed
+' @returns status - The sector read's return code
+
+    cellValue := -1
+    status := sd.readSectorRaw(fatSec + cell / sd.FAT_ENTRIES_PER_SECTOR, @scratch)
+    if status == sd.SUCCESS
+        cellValue := utils.rd32(@scratch, (cell // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES)
+
+PRI writeFatCell(fatSec, cell, cellValue) : bWritten | readBack, status
+' Write one FAT cell raw, all 32 bits, and read it back.
+'
+' @param fatSec - First sector of the FAT
+' @param cell - The cell (cluster number) to write
+' @param cellValue - The 32-bit value to write
+' @returns bWritten - TRUE when the cell reads back as written
+' @local readBack - The cell as read back
+' @local status - Most recent raw-I/O return code
+
+    status := sd.readSectorRaw(fatSec + cell / sd.FAT_ENTRIES_PER_SECTOR, @scratch)
+    if status == sd.SUCCESS
+        utils.wr32(@scratch, (cell // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES, cellValue)
+        status := sd.writeSectorRaw(fatSec + cell / sd.FAT_ENTRIES_PER_SECTOR, @scratch)
+    readBack, status := readFatCell(fatSec, cell)
+    bWritten := status == sd.SUCCESS AND readBack == cellValue
+
+PRI loadGeometry() : status
+' Read the volume's geometry from the card itself (MBR partition entry, then the VBR), so
+' the tests state what the card holds rather than what the driver derived from it.
+'
+' @returns status - SUCCESS, or the failing raw read's code. geoValid is set only on SUCCESS
+
+    geoValid := 0
+    status := sd.readSectorRaw(0, @scratch)
+    if status == sd.SUCCESS
+        geoVbrSec := utils.rd32(@scratch, sd.MBR_PART_LBA_OFFSET)
+        status := sd.readSectorRaw(geoVbrSec, @scratch)
+    if status == sd.SUCCESS
+        geoSecPerClus := scratch[BPB_SEC_PER_CLUS]
+        geoReserved := utils.rd16(@scratch, BPB_RESERVED_SECS)
+        geoTotalSec := utils.rd32(@scratch, BPB_TOTAL_SEC32)
+        geoSecPerFat := utils.rd32(@scratch, BPB_SEC_PER_FAT32)
+        geoFsiSec := utils.rd16(@scratch, BPB_FSINFO_SEC)
+        geoFatSec := geoVbrSec + geoReserved
+        geoFat2Sec := geoFatSec + geoSecPerFat
+        geoDataSec := geoFat2Sec + geoSecPerFat
+        geoRootSec := geoDataSec + (utils.rd32(@scratch, BPB_ROOT_CLUS) - sd.ROOT_CLUSTER) * geoSecPerClus
+        geoTotalClus := (geoTotalSec - geoReserved - 2 * geoSecPerFat) +/ geoSecPerClus
+        geoValid := 1
+
+PRI findStartCluster(pName83) : startClstr | secIdx, entIdx, entOfs, nameIdx, bMatch, bEnd
+' Find a file in the root directory by its 8.3 name, straight from the card, and return its
+' first cluster. Records the entry's sector in geoEntrySec and its byte offset in
+' geoEntryOfs. Scans the root's first cluster,
+' which holds every entry these groups create, and stops at the directory's end marker.
+'
+' @param pName83 - Pointer to the 11-byte name as a directory entry holds it
+' @returns startClstr - First cluster, or 0 when no live entry has that name
+' @local secIdx - Sector index within the root cluster
+' @local entIdx - Entry index within the sector
+' @local entOfs - Byte offset of that entry
+' @local nameIdx - Index into the 11-byte name
+' @local bMatch - The entry's name equals pName83
+' @local bEnd - The scan is over
+
+    startClstr := 0
+    bEnd := false
+    repeat secIdx from 0 to geoSecPerClus - 1
+        if sd.readSectorRaw(geoRootSec + secIdx, @scratch) <> sd.SUCCESS
+            quit
+        repeat entIdx from 0 to sd.SECTOR_SIZE / sd.DIR_ENTRY_SIZE - 1
+            entOfs := entIdx * sd.DIR_ENTRY_SIZE
+            if scratch[entOfs] == 0
+                bEnd := true                            ' no entry follows
+                quit
+            if scratch[entOfs] <> sd.DIR_ENTRY_DELETED
+                bMatch := true
+                repeat nameIdx from 0 to NAME83_LEN - 1
+                    if scratch[entOfs + nameIdx] <> BYTE[pName83][nameIdx]
+                        bMatch := false
+                        quit
+                if bMatch
+                    startClstr := utils.rd16(@scratch, entOfs + sd.DE_CLUS_HI_OFFSET) << 16 | utils.rd16(@scratch, entOfs + sd.DE_CLUS_LO_OFFSET)
+                    geoEntrySec := geoRootSec + secIdx
+                    geoEntryOfs := entOfs
+                    bEnd := true
+                    quit
+        if bEnd
+            quit
+
+PRI countFreeCells() : cellCount | secIdx, lastSec, firstCell, lastCell, cell
+' Count the free cells among clusters 2 to total_clusters+1 in FAT1, from the raw sectors.
+'
+' @returns cellCount - Free cells, or -1 when a FAT sector could not be read
+' @local secIdx - FAT sector index
+' @local lastSec - Index of the FAT sector holding the last real cluster's cell
+' @local firstCell - First cell of the sector that belongs to a real cluster
+' @local lastCell - Last such cell
+' @local cell - Cell index within the sector
+
+    cellCount := 0
+    lastSec := (geoTotalClus + 1) / sd.FAT_ENTRIES_PER_SECTOR
+    repeat secIdx from 0 to lastSec
+        if sd.readSectorRaw(geoFatSec + secIdx, @scratch) <> sd.SUCCESS
+            cellCount := -1
+            quit
+        firstCell := 0
+        if secIdx == 0
+            firstCell := sd.ROOT_CLUSTER                ' cells 0 and 1 are reserved
+        lastCell := sd.FAT_ENTRIES_PER_SECTOR - 1
+        if secIdx == lastSec
+            lastCell := (geoTotalClus + 1) // sd.FAT_ENTRIES_PER_SECTOR
+        repeat cell from firstCell to lastCell
+            if (LONG[@scratch + cell * FAT_CELL_BYTES] & sd.FAT32_ENTRY_MASK) == 0
+                cellCount++
+
+PRI sectorIs(sector, pExpected) : bSame
+' Read a sector raw and compare it with an image.
+'
+' @param sector - Absolute sector to read
+' @param pExpected - Pointer to the 512 bytes it must hold
+' @returns bSame - TRUE when the read succeeded and every byte matches
+
+    bSame := (sd.readSectorRaw(sector, @scratch) == sd.SUCCESS)
+    if bSame
+        bSame := utils.bytesEqual(@scratch, pExpected, sd.SECTOR_SIZE)
+
+PRI sectorHeadIs(sector, pExpected) : bSame
+' Read a sector raw and compare its first two FAT cells (FAT[0] and FAT[1]) with an image.
+'
+' @param sector - Absolute sector to read
+' @param pExpected - Pointer to an image whose first two cells are the expected ones
+' @returns bSame - TRUE when the read succeeded and the first two cells match
+
+    bSame := (sd.readSectorRaw(sector, @scratch) == sd.SUCCESS)
+    if bSame
+        bSame := utils.bytesEqual(@scratch, pExpected, 2 * FAT_CELL_BYTES)
 
 PRI setupStepName(stepCode) : pName
 ' Name the SETUP step that recorded the first failure.

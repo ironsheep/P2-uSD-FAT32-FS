@@ -198,6 +198,18 @@ STACK_REPORT=false
 MEM_WATCH=false
 ATN_PROBE=false
 LAYER_SEL=""
+# Sectors per cluster for every reformat of the run; empty keeps the format utility's own
+# choice from the volume size. Set by --format-spc, which refuses anything but a power of 2
+# from 1 to 64.
+FORMAT_SPC=""
+FORMAT_SPC_FLAG=""
+# Whole number multiplying every per-suite timeout of the roster; 1 leaves them as listed.
+# Set by --timeout-scale, for an arm whose suites legitimately run longer (4 KB clusters on a
+# large card make every full-FAT scan 8 times longer than at 32 KB).
+TIMEOUT_SCALE=1
+# Comma list of suite short names (SD_RT_<name>_tests) to run instead of the roster; empty
+# runs the roster. Set by --only, which is checked against the roster after it is built.
+ONLY_SEL=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -240,12 +252,41 @@ while [[ $# -gt 0 ]]; do
             LAYER_SEL="$2"
             shift 2
             ;;
+        --only)
+            if [[ -z "$2" || "$2" == -* ]]; then
+                echo -e "${RED}Error: --only requires a comma list of suite names (e.g. seek,file_ops)${NC}"
+                exit 1
+            fi
+            ONLY_SEL="$2"
+            shift 2
+            ;;
+        --format-spc)
+            case "$2" in
+                1|2|4|8|16|32|64) FORMAT_SPC="$2"; FORMAT_SPC_FLAG="-D FORMAT_SPC_$2" ;;
+                *)
+                    echo -e "${RED}Error: --format-spc requires 1, 2, 4, 8, 16, 32 or 64 (sectors per cluster); got '$2'${NC}"
+                    exit 1
+                    ;;
+            esac
+            shift 2
+            ;;
+        --timeout-scale)
+            case "$2" in
+                ''|*[!0-9]*|0|0[0-9]*)
+                    echo -e "${RED}Error: --timeout-scale requires a whole number of 1 or more (no sign, no leading zero); got '$2'${NC}"
+                    exit 1
+                    ;;
+                *) TIMEOUT_SCALE="$2" ;;
+            esac
+            shift 2
+            ;;
         -h|--help)
             echo "Usage: $0 [--from <name>] [--include-format] [--compile-only] [--run-only]"
             echo "          [--external] [--no-reformat] [--reformat-only]"
             echo "          [--stop-on-failure] [--no-preflight] [--log <file>] [--stack-report]"
             echo "          [--mem-watch] [--diagnostic] [--layer L0|L1|L2|L3[,...]]"
-            echo "          [--no-clean-each]"
+            echo "          [--no-clean-each] [--format-spc 1|2|4|8|16|32|64] [--only <name>[,<name>...]]"
+            echo "          [--timeout-scale <n>]"
             echo ""
             echo "Options:"
             echo "  --from <name>      Resume from suite matching <name> (substring match)"
@@ -269,6 +310,19 @@ while [[ $# -gt 0 ]]; do
             echo "  --reformat-only    Reformat the card and exit (recovery after a failed run)"
             echo "  --stop-on-failure  Halt at the first failing suite, preserving on-card"
             echo "                     evidence. Default: record it and CONTINUE to the end."
+            echo "  --format-spc <n>   Format every reformat of the run with n sectors per cluster"
+            echo "                     (1, 2, 4, 8, 16, 32 or 64) instead of the size-based choice:"
+            echo "                     the format vehicle is built with -D FORMAT_SPC_<n>. Not the"
+            echo "                     default layout, so a run with it is an arm, not a certification."
+            echo "  --timeout-scale <n>  Multiply every per-suite timeout of the roster by n (a whole"
+            echo "                     number, 1 or more); printed in the run header. The reformat,"
+            echo "                     identify, audit and fsck vehicles keep their own timeouts."
+            echo "  --only <names>     Run only these suites, in roster order, with the usual reformat"
+            echo "                     and audit around each. Names are the suite names without SD_RT_"
+            echo "                     and _tests (seek,file_ops); an unknown name is refused with the"
+            echo "                     valid ones. format needs --include-format. Not combinable with"
+            echo "                     --layer (refused). Composes with --format-spc and --from. A"
+            echo "                     subset: it does not certify."
             echo "  --no-preflight     Skip card-identify + sweep-start fsck (audit + reclaim)"
             echo "  --log <file>       Tee output to <file> (pollable during a background run)"
             echo "  --stack-report     MEASUREMENT BUILD: compile every suite with"
@@ -395,9 +449,11 @@ REFORMAT_TIMEOUT=300
 IDENTIFY_VEHICLE_BASE="SD_card_identify"
 IDENTIFY_TIMEOUT=60
 AUDIT_VEHICLE_BASE="SD_FAT32_audit"
-AUDIT_TIMEOUT=300
 FSCK_VEHICLE_BASE="SD_FAT32_fsck"
-FSCK_TIMEOUT=300
+# The audit and fsck walk the whole FAT, whose size grows as the cluster size shrinks, so
+# --timeout-scale stretches them with the suites.
+AUDIT_TIMEOUT=$(( 300 * TIMEOUT_SCALE ))
+FSCK_TIMEOUT=$(( 300 * TIMEOUT_SCALE ))
 
 # Suites that need a freshly-formatted card going IN. fatchain is here for
 # FAT-LAYOUT DETERMINISM: its tests build and verify specific cluster-chain
@@ -434,12 +490,12 @@ _in_list() {   # _in_list <needle> <haystack...>
 # Reformat the card to a clean FAT32 baseline. Returns non-zero on failure.
 _reformat_card() {
     local why="$1"
-    local start end elapsed exit_code log clean ok
+    local start end elapsed exit_code log clean ok spc
 
     printf "  ${CYAN}[reformat]${NC} %-36s " "$why"
     start=$(date +%s)
     set +e
-    "$SCRIPT_DIR/run_test.sh" "$FORMAT_VEHICLE" -t "$REFORMAT_TIMEOUT" $EXTERNAL_FLAG > /dev/null 2>&1
+    "$SCRIPT_DIR/run_test.sh" "$FORMAT_VEHICLE" -t "$REFORMAT_TIMEOUT" $EXTERNAL_FLAG $FORMAT_SPC_FLAG > /dev/null 2>&1
     exit_code=$?
     set -e
     end=$(date +%s)
@@ -466,7 +522,22 @@ _reformat_card() {
     fi
 
     if [[ "$ok" == true ]]; then
-        printf "${GREEN}OK${NC} [%3ds]\n" "$elapsed"
+        # The layout the vehicle reports it wrote. With --format-spc it must be the one asked
+        # for: a vehicle built without the define would format the size-based default and the
+        # arm would run on the wrong clusters without saying so.
+        spc=$(_clean_log "$log" | sed -nE 's|.*Sectors/cluster: *([0-9]+).*|\1|p' | head -1) || true
+        printf "${GREEN}OK${NC} [%3ds] sectors/cluster: %s\n" "$elapsed" "${spc:-NOT REPORTED}"
+        if [[ -n "$FORMAT_SPC" && "$spc" != "$FORMAT_SPC" ]]; then
+            echo ""
+            echo -e "${RED}============================================================${NC}"
+            echo -e "${RED}  CARD REFORMAT WROTE THE WRONG LAYOUT — $why${NC}"
+            echo -e "${RED}============================================================${NC}"
+            echo -e "  --format-spc asked for ${FORMAT_SPC} sectors per cluster; the format log reports '${spc:-nothing}'."
+            echo -e "  ${CYAN}Log: $log${NC}"
+            echo -e "  The run would not be the arm it claims to be. Regression aborted."
+            echo ""
+            return 1
+        fi
         return 0
     fi
 
@@ -698,6 +769,9 @@ if [[ "$REFORMAT_ONLY" == true ]]; then
     mkdir -p "$LOG_DIR"
     echo ""
     echo -e "${BOLD}  Reformatting SD card (erases all data)${NC}"
+    if [[ -n "$FORMAT_SPC" ]]; then
+        echo "  Format:      ${FORMAT_SPC} sectors per cluster (-D FORMAT_SPC_${FORMAT_SPC}) -- not the default layout"
+    fi
     echo ""
     if _reformat_card "on request"; then
         echo ""
@@ -784,9 +858,12 @@ SUITES+=(
     "SD_RT_defrag_tests.spin2:120"
 )
 
-# Optional: Format (destructive!)
+# Optional: Format (destructive!). 210 s: about 117 s expected and 208 s with every full audit
+# or fsck pass at its 20 s limit (the arithmetic is in SD_RT_format_tests.spin2, beside
+# AUDIT_LIMIT_MS). The timeout is multiplied by --timeout-scale with the rest of the roster
+# (TIMEOUT=$(( ${entry##*:} * TIMEOUT_SCALE )) in the run loop).
 if [[ "$INCLUDE_FORMAT" == true ]]; then
-    SUITES+=("SD_RT_format_tests.spin2:300")
+    SUITES+=("SD_RT_format_tests.spin2:210")
 fi
 
 TOTAL_SUITES=${#SUITES[@]}
@@ -904,6 +981,45 @@ if [[ -n "$LAYER_SEL" ]]; then
         echo -e "${RED}Error: --layer ${LAYER_SEL} selects no suite${NC}"
         exit 1
     fi
+    SUITES=("${_SELECTED[@]}")
+    TOTAL_SUITES=${#SUITES[@]}
+fi
+
+# --- --only: run exactly the named suites ------------------------------------------
+# Filtering keeps the SUITES order. It is refused together with --layer, because two
+# selections have no single meaning (union or intersection), and it runs before --from,
+# which then resumes within the selection.
+if [[ -n "$ONLY_SEL" ]]; then
+    if [[ -n "$LAYER_SEL" ]]; then
+        echo -e "${RED}Error: --only and --layer cannot be combined; give one selection${NC}"
+        exit 1
+    fi
+    _VALID=()
+    for entry in "${SUITES[@]}"; do
+        _short="${entry%%:*}"
+        _short="${_short%.spin2}"
+        _short="${_short#SD_RT_}"
+        _short="${_short%_tests}"
+        _VALID+=("$_short")
+    done
+    for _n in ${ONLY_SEL//,/ }; do
+        _known=false
+        for _v in "${_VALID[@]}"; do
+            [[ "$_n" == "$_v" ]] && _known=true
+        done
+        if [[ "$_known" != true ]]; then
+            echo -e "${RED}Error: --only: unknown suite '${_n}'. Valid names: ${_VALID[*]}${NC}"
+            exit 1
+        fi
+    done
+    _SELECTED=()
+    for entry in "${SUITES[@]}"; do
+        _short="${entry%%:*}"
+        _short="${_short%.spin2}"
+        _short="${_short#SD_RT_}"
+        _short="${_short%_tests}"
+        [[ ",${ONLY_SEL}," == *",${_short},"* ]] && _SELECTED+=("$entry")
+    done
     SUITES=("${_SELECTED[@]}")
     TOTAL_SUITES=${#SUITES[@]}
 fi
@@ -1071,6 +1187,17 @@ fi
 if [[ "$ATN_PROBE" == true ]]; then
     echo "  Build:       ATN PROBE (-D ST_ARM_ATN_PROBE, the stress suite samples each caller cog's ATN flag)"
     echo "               --diagnostic: a diagnostic build, not the certified one -- attributes, never certifies"
+fi
+if [[ -n "$FORMAT_SPC" ]]; then
+    echo "  Format:      ${FORMAT_SPC} sectors per cluster on every reformat (-D FORMAT_SPC_${FORMAT_SPC}) -- not the default layout, NOT certifying"
+fi
+if [[ "$TIMEOUT_SCALE" -gt 1 ]]; then
+    echo "  Timeouts:    every per-suite timeout of the roster, and the audit and fsck, x ${TIMEOUT_SCALE} (--timeout-scale)"
+else
+    echo "  Timeouts:    per-suite timeouts as listed in the roster (x1)"
+fi
+if [[ -n "$ONLY_SEL" ]]; then
+    echo "  Suites:      ${ONLY_SEL} only (${TOTAL_SUITES} suites, roster order) -- a subset, NOT certifying"
 fi
 if [[ -n "$LAYER_SEL" ]]; then
     echo "  Layers:      ${LAYER_SEL} only (${TOTAL_SUITES} suites) -- a subset, NOT certifying"
@@ -1552,7 +1679,7 @@ for i in "${!SUITES[@]}"; do
 
     entry="${SUITES[$i]}"
     FILE="${entry%%:*}"
-    TIMEOUT="${entry##*:}"
+    TIMEOUT=$(( ${entry##*:} * TIMEOUT_SCALE ))
     BASENAME="${FILE%.spin2}"
     SUITES_RUN=$((SUITES_RUN + 1))
     SUITE_NUM=$((i + 1))

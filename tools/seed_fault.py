@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""
+seed_fault.py - build a copy of the tree with ONE plausible wrong edit in the driver or in a utility
+
+Usage:
+    python3 -I seed_fault.py --list
+    python3 -I seed_fault.py --check            every mutation's target occurs exactly once in
+                                                the driver and every named test title exists
+    python3 -I seed_fault.py NAME [NAME ...]    make tools/logs/seed/NAME/ for each name
+    python3 -I seed_fault.py --selftest
+
+Mutations live in seed_fault_expected.json beside this script. For each, the manifest names
+the regression suites and the test titles that must fail when the suite runs against the
+mutated driver; a suite that stays green against it has a gap. A mutation edits the driver
+unless it carries a "file" (a path from the repository root, such as a utility library), in
+which case the edit is made in that file of the copy.
+
+A tree is made by copying src/, tools/ and diagnostic-tests/ (without tools/logs, binaries
+or caches) into tools/logs/seed/NAME/, then applying the one edit to that copy's driver.
+The edit is refused, and no tree is made, unless its target text occurs EXACTLY ONCE in
+the driver. The driver is written by encoding the new text, writing it to a temporary file
+beside it, and replacing the driver with it: the file is never truncated in place.
+
+Compile only the suites a mutation names, inside its tree:
+    cd tools/logs/seed/NAME/tools && ./compile_one.sh src/regression-tests/<suite>.spin2
+
+Exit status: 0 done, 1 refused or a check failed, 2 usage or an unreadable manifest.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+MANIFEST = os.path.join(HERE, "seed_fault_expected.json")
+SEED_BASE = os.path.join("tools", "logs", "seed")
+COPIED = ("src", "tools", "diagnostic-tests")
+SKIPPED = ("logs", "archive", "__pycache__", ".pnut-cache", "*.bin", "*.binary", "*.map",
+           "*.lst", "*.obj", "*.flash")
+
+
+class Refused(Exception):
+    pass
+
+
+def load_manifest(path):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise SystemExit("manifest %s unusable: %s" % (path, exc))
+    names = [m["name"] for m in data["mutations"]]
+    if len(set(names)) != len(names):
+        raise SystemExit("manifest repeats a mutation name")
+    return data
+
+
+def read_text(path):
+    with open(path, "rb") as handle:
+        return handle.read().decode("utf-8")
+
+
+def title_helpers(suite_text):
+    """Names of the suite's methods that hand their first parameter to startTest()."""
+    helpers = []
+    pieces = re.split(r'(?m)^(?=(?:PUB|PRI)\s)', suite_text)
+    for piece in pieces:
+        head = re.match(r'(?:PUB|PRI)\s+(\w+)\s*\(\s*(\w+)', piece)
+        if head is None:
+            continue
+        name, first_param = head.group(1), head.group(2)
+        if re.search(r'startTest\s*\(\s*' + re.escape(first_param) + r'\s*\)', piece):
+            helpers.append(name)
+    return helpers
+
+
+def count_start_test(suite_text, title):
+    """Times the title is the argument of a startTest call, directly or through a helper
+    that passes its first parameter to startTest(); not merely text found in the file."""
+    quoted = '@"' + title + '"'
+    pattern = re.compile(r'startTest\s*\(\s*' + re.escape(quoted) + r'\s*\)')
+    total = len(pattern.findall(suite_text))
+    for helper in title_helpers(suite_text):
+        call = re.compile(r'(?<![\w.])' + re.escape(helper) + r'\s*\(\s*' + re.escape(quoted))
+        total += len(call.findall(suite_text))
+    return total
+
+
+def target_file(base, data, mutation):
+    """The file of the tree under base that the mutation edits: its own "file", else the driver."""
+    return os.path.join(base, mutation.get("file", data["driver"]))
+
+
+def count_target(driver_path, mutation):
+    text = read_text(driver_path)
+    return text.count(mutation["target"])
+
+
+def require_once(driver_path, mutation):
+    found = count_target(driver_path, mutation)
+    if found != 1:
+        raise Refused("mutation %s: its target occurs %d time(s) in %s, not exactly once"
+                      % (mutation["name"], found, driver_path))
+
+
+def apply_mutation(driver_path, mutation):
+    """Replace the one occurrence of the target; encode first, write a temp file, os.replace."""
+    require_once(driver_path, mutation)
+    text = read_text(driver_path)
+    changed = text.replace(mutation["target"], mutation["replacement"], 1)
+    if changed == text:
+        raise Refused("mutation %s: the replacement leaves the driver unchanged" % mutation["name"])
+    encoded = changed.encode("utf-8")
+    temp_path = driver_path + ".seed-tmp"
+    with open(temp_path, "wb") as handle:
+        handle.write(encoded)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temp_path, driver_path)
+
+
+def make_tree(root, data, name):
+    by_name = {m["name"]: m for m in data["mutations"]}
+    if name not in by_name:
+        raise Refused("no mutation named %s (see --list)" % name)
+    mutation = by_name[name]
+    source_driver = target_file(root, data, mutation)
+    require_once(source_driver, mutation)            # refuse before anything is copied
+    destination = os.path.join(root, SEED_BASE, name)
+    if os.path.exists(destination):
+        raise Refused("%s exists; remove it yourself to rebuild" % destination)
+    os.makedirs(destination)
+    ignore = shutil.ignore_patterns(*SKIPPED)
+    for sub in COPIED:
+        shutil.copytree(os.path.join(root, sub), os.path.join(destination, sub), ignore=ignore)
+    apply_mutation(target_file(destination, data, mutation), mutation)
+    return destination
+
+
+def check(root, data):
+    problems = 0
+    for mutation in data["mutations"]:
+        driver = target_file(root, data, mutation)
+        found = count_target(driver, mutation)
+        status = "ok" if found == 1 else "WRONG"
+        if found != 1:
+            problems += 1
+        print("%-34s target occurs %d time(s): %s" % (mutation["name"], found, status))
+        for suite, groups in mutation["suites"].items():
+            suite_path = os.path.join(root, "src", "regression-tests", suite + ".spin2")
+            if not os.path.exists(suite_path):
+                print("  %s: no such suite file" % suite)
+                problems += 1
+                continue
+            suite_text = read_text(suite_path)
+            for kind, titles in groups.items():
+                for title in titles:
+                    seen = count_start_test(suite_text, title)
+                    mark = "ok" if seen >= 1 else "MISSING"
+                    if seen < 1:
+                        problems += 1
+                    print("  %-34s %-14s %-7s %s" % (suite, kind, mark, title))
+    print("check: %s" % ("clean" if problems == 0 else "%d problem(s)" % problems))
+    return 0 if problems == 0 else 1
+
+
+def listing(data):
+    for mutation in data["mutations"]:
+        print("%-34s %s: %s" % (mutation["name"], mutation["helper"], mutation["edit"]))
+        print("%-34s suites: %s" % ("", ", ".join(sorted(mutation["suites"]))))
+    return 0
+
+
+def selftest():
+    base = os.path.join(ROOT, SEED_BASE)
+    os.makedirs(base, exist_ok=True)
+    work = tempfile.mkdtemp(prefix=".selftest-", dir=base)
+    failures = 0
+
+    def expect(title, condition):
+        nonlocal failures
+        if not condition:
+            failures += 1
+        print("selftest: %-60s %s" % (title, "ok" if condition else "WRONG"))
+
+    try:
+        mini = os.path.join(work, "mini")
+        for sub in COPIED:
+            os.makedirs(os.path.join(mini, sub))
+        driver_rel = os.path.join("src", "micro_sd_fat32_fs.spin2")
+        driver = os.path.join(mini, driver_rel)
+        original = "alpha\nbeta\nbeta\ngamma\nbox ─ comment\n"
+        with open(driver, "wb") as handle:
+            handle.write(original.encode("utf-8"))
+
+        util_rel = os.path.join("src", "UTILS", "lib.spin2")
+        os.makedirs(os.path.dirname(os.path.join(mini, util_rel)))
+        util_original = "one\ntwo\ngamma\n"
+        with open(os.path.join(mini, util_rel), "wb") as handle:
+            handle.write(util_original.encode("utf-8"))
+
+        def spec(name, target, replacement, file=None):
+            made = {"name": name, "target": target, "replacement": replacement,
+                    "helper": "h", "edit": "e", "suites": {}}
+            if file is not None:
+                made["file"] = file
+            return made
+
+        data = {"driver": driver_rel, "mutations": [
+            spec("absent", "delta", "x"),
+            spec("duplicated", "beta", "x"),
+            spec("once", "gamma", "GAMMA"),
+            spec("same", "alpha", "alpha"),
+            spec("in-utility", "two", "TWO", util_rel),
+            spec("utility-absent", "alpha", "x", util_rel),
+        ]}
+
+        def refused(name):
+            try:
+                make_tree(mini, data, name)
+            except Refused:
+                return True
+            return False
+
+        expect("a target that is absent is refused", refused("absent"))
+        expect("a target that occurs twice is refused", refused("duplicated"))
+        expect("a replacement that changes nothing is refused", refused("same"))
+        expect("a refusal makes no tree",
+               not os.path.exists(os.path.join(mini, SEED_BASE, "absent"))
+               and not os.path.exists(os.path.join(mini, SEED_BASE, "duplicated")))
+        expect("a refusal leaves the source driver as it was",
+               read_text(driver) == original)
+
+        tree = make_tree(mini, data, "once")
+        mutated = read_text(os.path.join(tree, driver_rel))
+        expect("a target that occurs once is replaced in the copy",
+               mutated == original.replace("gamma", "GAMMA"))
+        expect("the source driver is not touched by a good run", read_text(driver) == original)
+        expect("no temporary file is left beside the copy",
+               not os.path.exists(os.path.join(tree, driver_rel + ".seed-tmp")))
+        expect("an existing tree is not overwritten", refused("once"))
+
+        expect("a target absent from the mutation's own file is refused even if the driver has it",
+               refused("utility-absent"))
+        util_tree = make_tree(mini, data, "in-utility")
+        expect("a mutation with a file edits that file of the copy",
+               read_text(os.path.join(util_tree, util_rel)) == util_original.replace("two", "TWO"))
+        expect("and leaves the copy's driver and the source utility as they were",
+               read_text(os.path.join(util_tree, driver_rel)) == original
+               and read_text(os.path.join(mini, util_rel)) == util_original)
+
+        suite_text = 'utils.startTest(@"real title")\ndebug("  mentions @\\"only in text\\"")\n' \
+                     '    utils.requireSetup(ok, @"SETUP: named only here")\n' \
+                     '// @"comment title"\n' \
+                     'PRI caseHelper(pTitle, x)\n    utils.startTest(pTitle)\n' \
+                     'PRI runAll()\n    caseHelper(@"via helper", 1)\n    other(@"not a helper", 1)\n'
+        expect("a title that is a startTest argument is found",
+               count_start_test(suite_text, "real title") == 1)
+        expect("a title passed to a helper that starts a test is found",
+               count_start_test(suite_text, "via helper") == 1
+               and count_start_test(suite_text, "not a helper") == 0)
+        expect("a title that appears only elsewhere in the file is not found",
+               count_start_test(suite_text, "SETUP: named only here") == 0
+               and count_start_test(suite_text, "comment title") == 0)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    print("selftest: %s" % ("all cases behaved" if failures == 0 else "%d case(s) WRONG" % failures))
+    return 0 if failures == 0 else 1
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[1])
+    parser.add_argument("names", nargs="*")
+    parser.add_argument("--list", action="store_true")
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--selftest", action="store_true")
+    args = parser.parse_args(argv)
+    if args.selftest:
+        return selftest()
+    data = load_manifest(MANIFEST)
+    if args.list:
+        return listing(data)
+    if args.check:
+        return check(ROOT, data)
+    if not args.names:
+        parser.error("give a mutation name, or --list, --check or --selftest")
+    status = 0
+    for name in args.names:
+        try:
+            tree = make_tree(ROOT, data, name)
+            print("made %s" % tree)
+        except Refused as exc:
+            print("REFUSED: %s" % exc)
+            status = 1
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

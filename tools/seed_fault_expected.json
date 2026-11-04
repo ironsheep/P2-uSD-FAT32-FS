@@ -1,0 +1,2390 @@
+{
+  "comment": "One plausible wrong edit per new helper of the filesystem layer, for tools/seed_fault.py. 'target' must occur exactly once in the driver. 'suites' names, per regression suite, the test titles (the literal text of the startTest() argument) that must FAIL when the suite runs against the mutated driver. 'also_expected' are titles that follow from the same fault by reading but depend on the card (spare FAT cells, cluster size). A mutation with 'survivor_check' instead of 'must_fail' is one that no existing test is known to catch.",
+  "driver": "src/micro_sd_fat32_fs.spin2",
+  "mutations": [
+    {
+      "name": "chainnext-accepts-link-1",
+      "helper": "chainNext (its inline rulebook)",
+      "edit": "the lowest valid cluster number becomes 1, so the reserved link 1 is followed",
+      "target": "elseif link +< ROOT_CLUSTER OR link +> total_clusters + 1",
+      "replacement": "elseif link +< 1 OR link +> total_clusters + 1",
+      "suites": {
+        "SD_RT_fatchain_tests": {
+          "must_fail": [
+            "deleteFile() refuses a link of 1",
+            "openFileWrite() refuses a link of 1",
+            "readHandle() stops at a link of 1",
+            "writeHandle() stops at a link of 1"
+          ]
+        },
+        "SD_RT_dirhandle_tests": {
+          "must_fail": ["readDirectoryHandle() stops at a link of 1"]
+        },
+        "SD_RT_defrag_tests": {
+          "must_fail": ["compactFile() refuses a link of 1"]
+        }
+      }
+    },
+    {
+      "name": "chainnext-bad-mark-valid",
+      "helper": "chainNext (its inline rulebook)",
+      "edit": "the end-of-chain test starts one below the end marks, so the bad-cluster mark $0FFF_FFF7 reads as a valid end of chain",
+      "target": "if link +>= FAT32_EOC_MIN\n        link := END_OF_CHAIN",
+      "replacement": "if link +>= FAT32_EOC_MIN - 1\n        link := END_OF_CHAIN",
+      "suites": {
+        "SD_RT_fatchain_tests": {
+          "must_fail": [
+            "deleteFile() refuses the bad-cluster mark",
+            "openFileWrite() refuses the bad-cluster mark",
+            "readHandle() stops at the bad-cluster mark",
+            "writeHandle() stops at the bad-cluster mark"
+          ]
+        },
+        "SD_RT_dirhandle_tests": {
+          "must_fail": ["readDirectoryHandle() stops at the bad-cluster mark"]
+        },
+        "SD_RT_defrag_tests": {
+          "must_fail": ["compactFile() refuses the bad-cluster mark"]
+        }
+      }
+    },
+    {
+      "name": "seek-accepts-link-1",
+      "helper": "do_seek_h (its inline copy of the rulebook)",
+      "edit": "the seek walk's lowest valid cluster number becomes 1, so the reserved link 1 is followed",
+      "target": "if next_link +< ROOT_CLUSTER OR next_link +> last_clus",
+      "replacement": "if next_link +< 1 OR next_link +> last_clus",
+      "suites": {
+        "SD_RT_fatchain_tests": {
+          "must_fail": ["seekHandle() refuses a link of 1"]
+        }
+      }
+    },
+    {
+      "name": "seek-bad-mark-valid",
+      "helper": "do_seek_h (its inline copy of the rulebook)",
+      "edit": "the seek walk's end-of-chain test starts one below the end marks, so the bad-cluster mark reads as end of chain",
+      "target": "if next_link +>= FAT32_EOC_MIN",
+      "replacement": "if next_link +>= FAT32_EOC_MIN - 1",
+      "suites": {
+        "SD_RT_fatchain_tests": {
+          "must_fail": ["seekHandle() refuses the bad-cluster mark"]
+        }
+      }
+    },
+    {
+      "name": "entry-cluster-accepts-past-volume",
+      "helper": "checkEntryCluster",
+      "edit": "the upper bound on an entry's first cluster is dropped",
+      "target": "if clstr == 0 OR (clstr +>= ROOT_CLUSTER AND clstr +<= total_clusters + 1)",
+      "replacement": "if clstr == 0 OR clstr +>= ROOT_CLUSTER",
+      "suites": {
+        "SD_RT_fatchain_tests": {
+          "must_fail": [
+            "openFileRead() refuses an entry whose first cluster is past the volume",
+            "openFileWrite() refuses an entry whose first cluster is past the volume",
+            "openFileRead() refuses an entry whose first cluster is 2^31 and above",
+            "openFileWrite() refuses an entry whose first cluster is 2^31 and above",
+            "changeDirectory() refuses a directory whose entry names a cluster past the volume"
+          ]
+        }
+      }
+    },
+    {
+      "name": "prepare-extends-with-successor",
+      "helper": "prepareEntrySlot",
+      "edit": "the directory is grown on every last slot of a cluster, whether or not that cluster has a successor",
+      "target": "elseif (LONG[p_link] & FAT32_ENTRY_MASK) +>= FAT32_EOC_MIN",
+      "replacement": "elseif TRUE",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": [
+            "A create into the last slot of a cluster that is not the directory's last keeps the rest of the directory"
+          ]
+        }
+      }
+    },
+    {
+      "name": "volume-count-uses-fat-capacity",
+      "helper": "dataClusterCount",
+      "edit": "the cluster count is what the FAT has cells for, not what the data region holds",
+      "target": "clusterCnt := (totalSctrs - reservedSctrs - EXPECTED_FAT_COUNT * fatSctrs) +/ clstrSctrs",
+      "replacement": "clusterCnt := (fatSctrs << 7) - ROOT_CLUSTER",
+      "suites": {
+        "SD_RT_fatchain_tests": {
+          "must_fail": [
+            "freeSpace() counts only the cells of real clusters",
+            "allocator ignores a next-free hint past the last cluster"
+          ],
+          "also_expected": [
+            "deleteFile() refuses a link past the volume's last cluster",
+            "openFileWrite() refuses a link past the volume's last cluster",
+            "readHandle() stops at a link past the volume's last cluster",
+            "seekHandle() refuses a link past the volume's last cluster",
+            "writeHandle() stops at a link past the volume's last cluster"
+          ]
+        }
+      }
+    },
+    {
+      "name": "reload-drops-tag",
+      "helper": "reloadHandleBuffers",
+      "edit": "after a failed write a clean handle's buffer tag is dropped instead of reloaded from the card",
+      "target": "bytemove(getHandleBuffer(idx), @buf, SECTOR_SIZE)",
+      "replacement": "h_buf_sector[idx] := -1",
+      "suites": {
+        "SD_RT_multihandle_tests": {
+          "must_fail": [
+            "After another handle's write of the sector a reader has just finished fails, the reader reads the next sector"
+          ]
+        }
+      }
+    },
+    {
+      "name": "reload-skipped",
+      "helper": "reloadHandleBuffers",
+      "edit": "the reload is skipped: the handle keeps its tag and its buffer as they were",
+      "target": "AND NOT (h_flags[idx] & HF_DIRTY)   ' an empty tag holds nothing to reload\n      if readSector(tag, BUF_DATA) < 0",
+      "replacement": "AND NOT (h_flags[idx] & HF_DIRTY) AND FALSE\n      if readSector(tag, BUF_DATA) < 0",
+      "note": "The failed write in the sector-boundary reader group leaves the reader's buffer holding what the card still holds, so skipping the reload cannot be seen there. The erase group can: the erase changes the sector under a clean buffer, and the reload at the end of the erase is what brings the buffer back in line. The failing assertion is the sub-check \"the reader's bytes are the card's after the erase\" (and the one after the seek back).",
+      "suites": {
+        "SD_RT_multihandle_tests": {
+          "must_fail": [
+            "After an erase, a reader's next read inside the erased sector returns what the card holds"
+          ]
+        }
+      }
+    },
+    {
+      "name": "reload-failure-drops-boundary-tag",
+      "helper": "reloadHandleBuffers (its failure arm)",
+      "edit": "a failed re-read drops the tag of every handle again, including one that has consumed its whole tagged sector",
+      "target": "        if NOT ((h_position[idx] & SECTOR_OFFSET_MASK) == 0 AND h_position[idx] <> 0 AND tag == h_sector[idx])\n          h_buf_sector[idx] := -1",
+      "replacement": "        h_buf_sector[idx] := -1",
+      "suites": {
+        "SD_RT_multihandle_tests": {
+          "must_fail": [
+            "After another handle's write and the re-read of the sector a reader has just finished both fail, the reader reads the next sector"
+          ]
+        }
+      }
+    },
+    {
+      "name": "extend-undo-skipped",
+      "helper": "prepareEntrySlot (the undo after a failed allocation)",
+      "edit": "a directory extend whose allocator failed after linking is not undone",
+      "target": "            if chain_link >= ROOT_CLUSTER               ' a cluster number: the chain no longer ends here",
+      "replacement": "            if FALSE                                    ' a cluster number: the chain no longer ends here",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": [
+            "A create whose directory extend cannot mirror the chain link is refused, and the extend undone"
+          ]
+        }
+      }
+    },
+    {
+      "name": "full-volume-refuses-last-slot",
+      "helper": "prepareEntrySlot (the pre-emptive growth)",
+      "edit": "E_DISK_FULL from the pre-emptive extend is returned again instead of leaving the slot usable",
+      "target": "          if new_clstr == E_DISK_FULL\n            DEBUG[CH_DIR](\"  [prepareEntrySlot] Volume full, directory not grown: the last slot is still usable\")",
+      "replacement": "          if FALSE\n            DEBUG[CH_DIR](\"  [prepareEntrySlot] Volume full, directory not grown: the last slot is still usable\")",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": [
+            "moveFile() into the last slot of a directory on a full volume succeeds"
+          ]
+        }
+      }
+    },
+    {
+      "name": "dir-handle-end-not-sticky",
+      "helper": "do_read_dir_h (the ended-handle test)",
+      "edit": "a call on a directory handle that already returned the end is not answered from the handle's state",
+      "target": "  elseif h_position[handle] == DIR_ENUM_ENDED",
+      "replacement": "  elseif FALSE",
+      "suites": {
+        "SD_RT_dirhandle_tests": {
+          "must_fail": [
+            "readDirectoryHandle() after the end of the chain returns the end each time"
+          ]
+        }
+      }
+    },
+    {
+      "name": "dotdot-reverted",
+      "helper": "do_newdir",
+      "edit": "'..' names the cluster that holds the new entry again",
+      "target": "    if search_parent_sec == root_sec\n      parent_clus := 0\n    else\n      parent_clus := sec2clus(search_parent_sec)",
+      "replacement": "    parent_clus := sec2clus(entry_sector)\n    if parent_clus == ROOT_CLUSTER\n      parent_clus := 0",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": [
+            "A directory made in its parent's second cluster names the parent's first cluster in .."
+          ]
+        }
+      }
+    },
+    {
+      "name": "search-flattens-error",
+      "helper": "searchDirectory",
+      "edit": "a failed advance to the next directory sector is reported as E_IO_ERROR again",
+      "target": "search_io_status := adv",
+      "replacement": "search_io_status := E_IO_ERROR",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": [
+            "A directory read failing during a name search returns the read's own code",
+            "moveFile() returns the read's own code when a directory read fails"
+          ]
+        }
+      }
+    },
+    {
+      "name": "sec2clus-based-on-root",
+      "helper": "sec2clus",
+      "edit": "sector-to-cluster conversion is based on the root directory's first sector again instead of the data region's",
+      "target": "cluster := (sector - data_sec) +/ sec_per_clus + ROOT_CLUSTER",
+      "replacement": "cluster := (sector - root_sec) +/ sec_per_clus + ROOT_CLUSTER",
+      "note": "On a volume whose root is cluster 2 the two bases are the same sector, so only the root-move group can see this. openDirectory(\".\") with the root as the current directory converts the root's sector to a cluster through sec2clus and then back through clus2sec, so it enumerates cluster 2's zeroed first sector instead of the moved root. The failing sub-check is \"openDirectory(.) there lists the file made before the move\".",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "must_fail": [
+            "A root directory away from cluster 2 mounts and serves the root"
+          ]
+        }
+      }
+    },
+    {
+      "name": "invalidate-signed-compare",
+      "helper": "invalidateCacheRange",
+      "edit": "the directory-cache compare against the range is signed",
+      "target": "if dir_sec_in_buf +>= first_sector AND dir_sec_in_buf +<= last_sector",
+      "replacement": "if dir_sec_in_buf >= first_sector AND dir_sec_in_buf <= last_sector",
+      "suites": {
+        "SD_RT_multihandle_tests": {
+          "must_fail": [
+            "A range that crosses sector $8000_0000 clears a tag inside it in all three caches"
+          ]
+        }
+      }
+    },
+    {
+      "name": "commit-count-before-fat1",
+      "helper": "commitFatSector",
+      "edit": "the free count moves before the FAT1 write, so a FAT1 write that is refused or fails still changes the count",
+      "target": "  if (status := writeSector(fat_sec + fat_sector, BUF_FAT)) < 0\n    DEBUG[CH_SECTOR](\"  [commitFatSector] FAT1 write FAILED at sector \", udec_(fat_sector))\n    return\n  if fsi_free_count <> $FFFF_FFFF\n    fsi_free_count += free_delta\n",
+      "replacement": "  if fsi_free_count <> $FFFF_FFFF\n    fsi_free_count += free_delta\n  if (status := writeSector(fat_sec + fat_sector, BUF_FAT)) < 0\n    DEBUG[CH_SECTOR](\"  [commitFatSector] FAT1 write FAILED at sector \", udec_(fat_sector))\n    return\n",
+      "suites": {
+        "SD_RT_guard_limb_tests": {
+          "must_fail": [
+            "Refused delete leaves the free count where it was"
+          ]
+        }
+      }
+    },
+    {
+      "name": "commit-skips-fat2",
+      "helper": "commitFatSector",
+      "edit": "the FAT2 mirror write is not made",
+      "target": "if (status := writeSector(fat2_sec + fat_sector, BUF_FAT)) < 0",
+      "replacement": "if (status := SUCCESS) < 0",
+      "suites": {
+        "SD_RT_guard_limb_tests": {
+          "must_fail": [
+            "Lost cluster returned to the free pool in both FATs"
+          ]
+        },
+        "SD_RT_error_injection_tests": {
+          "must_fail": [
+            "Lost cluster returned to the free pool in both FATs",
+            "FAT1 and FAT2 are identical"
+          ]
+        },
+        "SD_RT_defrag_tests": {
+          "must_fail": [
+            "createFileContiguous() across FAT sectors writes both FATs and counts the run"
+          ]
+        }
+      }
+    },
+    {
+      "name": "link-counts-cluster",
+      "helper": "commitFatSector (the chain-link call in allocateCluster)",
+      "edit": "linking the previous cluster to the new one counts a second cluster in use",
+      "target": "commitFatSector(cluster >> 7, 0)",
+      "replacement": "commitFatSector(cluster >> 7, -1)",
+      "suites": {
+        "SD_RT_error_injection_tests": {
+          "must_fail": [
+            "Directory-extend fixture removed and the free count restored"
+          ]
+        }
+      }
+    },
+    {
+      "name": "rename-accepts-dot-names",
+      "helper": "do_rename (the new-name refusal)",
+      "edit": "the refusal of a new name that is not a file name is dropped",
+      "target": "    if NOT (bFits AND bLegal AND BYTE[@name_83] <> \".\")",
+      "replacement": "    if FALSE",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": [
+            "rename() to a name that is not a file name is refused"
+          ]
+        }
+      }
+    },
+    {
+      "name": "prepare-accepts-dot-names",
+      "helper": "prepareNewEntry (the file-name refusal)",
+      "edit": "the refusal of a last path component that is blank or starts with a dot is removed, so every create path accepts it",
+      "target": "  if NOT isFileNameComponent(finalComponent(name_ptr))",
+      "replacement": "  if FALSE",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": [
+            "A create with a name that is not a file name is refused and writes nothing"
+          ]
+        }
+      }
+    },
+    {
+      "name": "to83-converts-dotdot",
+      "helper": "to83",
+      "edit": "the \"..\" exemption is dropped, so a lookup of \"..\" is converted to a blank name",
+      "target": "  if len == 2 AND BYTE[p_src] == \".\" AND BYTE[p_src + 1] == \".\"",
+      "replacement": "  if FALSE",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": [
+            "changeDirectory() back to parent with ..",
+            "Navigate back to root using .."
+          ]
+        }
+      }
+    },
+    {
+      "name": "find-label-from-cluster-2",
+      "helper": "findVolumeLabel",
+      "edit": "the label scan starts at the first sector of the data region instead of the root directory's",
+      "target": "  if (status := readSector(n_sec, BUF_DIR)) < 0\n    return\n  status := E_FILE_NOT_FOUND",
+      "replacement": "  n_sec := data_sec\n  if (status := readSector(n_sec, BUF_DIR)) < 0\n    return\n  status := E_FILE_NOT_FOUND",
+      "note": "Visible only where the root is not cluster 2 and the moved root holds a label entry; on a card whose root has no label entry the relocated-root test expects the boot sector's label and stays green. The run says which case it was: the test prints '  label branch: the root's label entry found' (the mutant can fail) or '  label branch: the root holds no label entry' (the mutant survives by construction, so a green result there is not evidence).",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "must_fail": [
+            "A root directory away from cluster 2 mounts and serves the root"
+          ]
+        }
+      }
+    },
+    {
+      "name": "set-label-skips-root-entry-write",
+      "helper": "do_set_vol_label (its use of findVolumeLabel)",
+      "edit": "the root directory's label entry is found and edited in the buffer but never written",
+      "target": "    if (wr_status := writeSector(n_sec, BUF_DIR)) < 0\n      DEBUG[CH_MOUNT](\"  [do_set_vol_label] FAIL: write root dir entry\")",
+      "replacement": "    if (wr_status := SUCCESS) < 0\n      DEBUG[CH_MOUNT](\"  [do_set_vol_label] FAIL: write root dir entry\")",
+      "suites": {
+        "SD_RT_volume_tests": {
+          "must_fail": [
+            "setVolumeLabel() rewrote the root directory's label entry (raw witness)"
+          ]
+        }
+      }
+    },
+    {
+      "name": "fsinfo-backup-written-at-sector-7",
+      "helper": "updateFSInfo",
+      "edit": "the FSInfo is also written to VBR + 7, the hard-coded backup sector, whatever BPB_BkBootSec says",
+      "target": "      if (wr_status := writeSector(vbr_sec + fsinfo_sec, BUF_DATA)) < 0\n        DEBUG[CH_MOUNT](\"  [updateFSInfo] FSInfo write FAILED\")",
+      "replacement": "      writeSector(vbr_sec + 7, BUF_DATA)\n      if (wr_status := writeSector(vbr_sec + fsinfo_sec, BUF_DATA)) < 0\n        DEBUG[CH_MOUNT](\"  [updateFSInfo] FSInfo write FAILED\")",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "must_fail": [
+            "BPB_BkBootSec 0 (no backup): no sector is written as a backup FSInfo",
+            "BPB_BkBootSec 20: the sector after it is not written as a backup FSInfo"
+          ]
+        }
+      }
+    },
+    {
+      "name": "fsinfo-backup-written-after-bkbootsec",
+      "helper": "updateFSInfo",
+      "edit": "the FSInfo is also written to the sector after BPB_BkBootSec",
+      "target": "      if (wr_status := writeSector(vbr_sec + fsinfo_sec, BUF_DATA)) < 0\n        DEBUG[CH_MOUNT](\"  [updateFSInfo] FSInfo write FAILED\")",
+      "replacement": "      writeSector(vbr_sec + bkboot_sec + 1, BUF_DATA)\n      if (wr_status := writeSector(vbr_sec + fsinfo_sec, BUF_DATA)) < 0\n        DEBUG[CH_MOUNT](\"  [updateFSInfo] FSInfo write FAILED\")",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "must_fail": [
+            "BPB_BkBootSec 20: the sector after it is not written as a backup FSInfo"
+          ]
+        }
+      }
+    },
+    {
+      "name": "mount-ignores-extflags",
+      "helper": "bpbRefusals (BPB_ExtFlags)",
+      "edit": "BPB_ExtFlags is never consulted, so a volume with FAT mirroring disabled mounts and fsck walks it",
+      "target": "  if vbrExtFlags(p_vbr) & EXTFLAGS_ONE_FAT_ACTIVE",
+      "replacement": "  if 0 & EXTFLAGS_ONE_FAT_ACTIVE",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "must_fail": ["VBR ExtFlags $0081 (mirroring disabled) rejects with E_NOT_FAT32"]
+        },
+        "SD_RT_format_tests": {
+          "must_fail": ["fsck with FAT mirroring disabled is refused as unsupported before any pass and leaves both FATs as they are"]
+        }
+      }
+    },
+    {
+      "name": "mount-accepts-reserved-zero",
+      "helper": "bpbRefusals (BPB_RsvdSecCnt)",
+      "edit": "a reserved sector count of 0 is no longer refused, by mount or by fsck",
+      "target": "  if reservedSctrs == 0 ",
+      "replacement": "  if reservedSctrs == $FFFF_FFFF ",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "must_fail": ["VBR reserved sector count 0 rejects with E_NOT_FAT32"]
+        },
+        "SD_RT_format_tests": {
+          "must_fail": ["fsck refuses a boot sector the driver's mount refuses, before any pass, and writes nothing"]
+        }
+      }
+    },
+    {
+      "name": "mount-checks-one-signature-byte",
+      "helper": "bpbRefusals (boot signature)",
+      "edit": "only byte 510 of the boot signature is checked",
+      "target": "  if vbrBootSig(p_vbr) <> BOOT_SIGNATURE",
+      "replacement": "  if (vbrBootSig(p_vbr) & $FF) <> (BOOT_SIGNATURE & $FF)",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "must_fail": ["VBR signature byte 511 not $AA rejects with E_NOT_FAT32"]
+        }
+      }
+    },
+    {
+      "name": "mount-skips-mbr-signature",
+      "helper": "do_mount (MBR signature refusal)",
+      "edit": "the MBR boot signature is not checked, so a sector 0 without $55 $AA is trusted for its partition entry",
+      "target": "    elseif WORD[@buf + BOOT_SIG_OFFSET] <> BOOT_SIGNATURE",
+      "replacement": "    elseif FALSE",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "must_fail": ["MBR boot signature missing rejects with E_NOT_FAT32"]
+        }
+      }
+    },
+    {
+      "name": "mount-checks-minor-version-only",
+      "helper": "bpbRefusals (BPB_FSVer)",
+      "edit": "only the minor byte of BPB_FSVer is checked",
+      "target": "  if vbrFsVersion(p_vbr) <> 0",
+      "replacement": "  if (vbrFsVersion(p_vbr) & $FF) <> 0",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "must_fail": ["VBR filesystem version major 1 rejects with E_NOT_FAT32"]
+        }
+      }
+    },
+    {
+      "name": "mount-skips-fatsz16",
+      "helper": "bpbRefusals (BPB_FATSz16)",
+      "edit": "BPB_FATSz16 is left out of the three FAT12/FAT16 fields that must be zero, by mount and by fsck",
+      "target": "  if vbrSecPerFat16(p_vbr) <> 0",
+      "replacement": "  if FALSE",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "must_fail": ["VBR 16-bit sectors per FAT 1 rejects with E_NOT_FAT32"]
+        },
+        "SD_RT_format_tests": {
+          "must_fail": ["fsck refuses a boot sector the driver's mount refuses, before any pass, and writes nothing"]
+        }
+      }
+    },
+    {
+      "name": "fsinfo-count-not-range-checked",
+      "helper": "do_mount (FSInfo free count)",
+      "edit": "a free count above the volume's cluster count is adopted",
+      "target": "                  if fsi_free_count <> $FFFF_FFFF AND fsi_free_count +> total_clusters",
+      "replacement": "                  if fsi_free_count == $FFFF_FFFF AND fsi_free_count +> total_clusters",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "must_fail": ["FSInfo free count above the volume's clusters is treated as unknown"]
+        }
+      }
+    },
+    {
+      "name": "fsinfo-trail-signature-unchecked",
+      "helper": "do_mount (FSInfo signatures)",
+      "edit": "the FSInfo trail signature is not verified",
+      "target": " AND fsiTrailSig(pFSI) == FSINFO_TRAIL_SIG\n",
+      "replacement": "\n",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "must_fail": ["FSInfo with a bad trail signature is treated as unknown"]
+        }
+      }
+    },
+    {
+      "name": "free-chain-zeroes-whole-cell",
+      "helper": "freeClusterChain",
+      "edit": "a freed cell is zeroed whole, high 4 bits included",
+      "target": "a cell that is already free changes nothing\n      LONG[p_cell] &= FAT32_RESERVED_MASK",
+      "replacement": "a cell that is already free changes nothing\n      LONG[p_cell] := 0",
+      "suites": {
+        "SD_RT_fatchain_tests": {
+          "must_fail": ["deleteFile() zeroes the low 28 bits of each cell and keeps its high nibble, in both FATs"]
+        }
+      }
+    },
+    {
+      "name": "free-lost-cluster-zeroes-whole-cell",
+      "helper": "do_free_lost_cluster",
+      "edit": "the lost cluster's cell is zeroed whole, high 4 bits included",
+      "target": "  LONG[p_cell] &= FAT32_RESERVED_MASK                   '  the low 28 bits go to zero, the reserved high 4 stay as found",
+      "replacement": "  LONG[p_cell] := 0",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": ["A lost cluster freed by debugFreeLostCluster() keeps its cell's reserved high 4 bits"]
+        }
+      }
+    },
+    {
+      "name": "label-found-only-by-exact-attribute",
+      "helper": "findVolumeLabel",
+      "edit": "a label entry is recognised only when its whole attribute byte is $08",
+      "target": "AND (dirEntAttr(p_entry) & ATTR_LFN_MASK) <> ATTR_LFN AND (dirEntAttr(p_entry) & (ATTR_DIRECTORY | ATTR_VOLUME_ID)) == ATTR_VOLUME_ID",
+      "replacement": "AND dirEntAttr(p_entry) == ATTR_VOLUME_ID",
+      "suites": {
+        "SD_RT_volume_tests": {
+          "must_fail": ["A label entry with attribute $28 is found at mount and updated by setVolumeLabel()"]
+        }
+      }
+    },
+    {
+      "name": "set-label-does-not-create-entry",
+      "helper": "do_set_vol_label (a root with no label entry)",
+      "edit": "a root with no label entry succeeds without one being created",
+      "target": "    status, p_entry := findRootFreeSlot()\n    if status == SUCCESS",
+      "replacement": "    status := SUCCESS\n    if status <> SUCCESS",
+      "suites": {
+        "SD_RT_volume_tests": {
+          "must_fail": ["setVolumeLabel() creates the root label entry when the root has none"]
+        }
+      }
+    },
+    {
+      "name": "set-label-skips-backup-boot-sector",
+      "helper": "do_set_vol_label (the backup boot sector)",
+      "edit": "the backup boot sector's label field is never written",
+      "target": "    elseif vbrBootSig(@buf) == BOOT_SIGNATURE AND vbrExtBootSig(@buf) == EXT_BOOT_SIGNATURE\n",
+      "replacement": "    elseif vbrBootSig(@buf) <> vbrBootSig(@buf)\n",
+      "suites": {
+        "SD_RT_volume_tests": {
+          "must_fail": ["setVolumeLabel() keeps the backup boot sector's label in step"]
+        }
+      }
+    },
+    {
+      "name": "create-contiguous-names-cluster-in-empty-entry",
+      "helper": "do_create_contiguous (the entry written at the create)",
+      "edit": "the entry of a new contiguous file names the reserved cluster while its size is 0",
+      "target": "      dirEntSetStartClus(@entry_buffer, 0)                ' size 0 and first cluster 0 go together",
+      "replacement": "      dirEntSetStartClus(@entry_buffer, first_cluster)    ' size 0 and first cluster 0 go together",
+      "suites": {
+        "SD_RT_defrag_tests": {
+          "must_fail": ["A contiguous file synced and closed while empty has first cluster 0 in its entry, and the reservation is freed"]
+        }
+      }
+    },
+    {
+      "name": "sync-publishes-cluster-of-empty-file",
+      "helper": "do_sync_h (the start cluster of an empty file)",
+      "edit": "a sync writes the handle's start cluster into the entry even while the size is 0",
+      "target": "(h_size[handle] == 0) ? 0 : h_start_clus[handle]",
+      "replacement": "h_start_clus[handle]",
+      "suites": {
+        "SD_RT_defrag_tests": {
+          "must_fail": ["A contiguous file synced and closed while empty has first cluster 0 in its entry, and the reservation is freed"]
+        }
+      }
+    },
+    {
+      "name": "close-keeps-empty-reservation",
+      "helper": "do_close_h (the release of an unused reservation)",
+      "edit": "closing a file that never received a byte keeps the clusters reserved for it",
+      "target": "      release_status := releaseEmptyReservation(handle)",
+      "replacement": "      release_status := SUCCESS",
+      "suites": {
+        "SD_RT_defrag_tests": {
+          "must_fail": ["A contiguous file synced and closed while empty has first cluster 0 in its entry, and the reservation is freed"]
+        }
+      }
+    },
+    {
+      "name": "unmount-keeps-empty-reservation",
+      "helper": "do_unmount (the release of an unused reservation)",
+      "edit": "unmounting with an empty contiguous file still open keeps the clusters reserved for it",
+      "target": "    close_status := releaseEmptyReservation(idx)",
+      "replacement": "    close_status := SUCCESS",
+      "suites": {
+        "SD_RT_defrag_tests": {
+          "must_fail": ["Unmounting with an empty contiguous file open frees its reservation and leaves an empty file"]
+        }
+      }
+    },
+    {
+      "name": "release-frees-reservation-of-file-with-data",
+      "helper": "releaseEmptyReservation (the size test)",
+      "edit": "the chain of a file that has data is freed at close along with an empty file's",
+      "target": "AND h_size[handle] == 0 AND h_start_clus[handle] >= ROOT_CLUSTER",
+      "replacement": "AND h_start_clus[handle] >= ROOT_CLUSTER",
+      "suites": {
+        "SD_RT_defrag_tests": {
+          "must_fail": ["A contiguous file with one byte keeps its two reserved clusters, and its entry names the first at the sync"]
+        }
+      }
+    },
+    {
+      "name": "rename-accepts-read-only",
+      "helper": "do_rename (the read-only refusal)",
+      "edit": "rename() renames a read-only entry",
+      "target": "status := findEntryForModify(old_name, ATTR_READONLY, MODIFY_GUARD_DIR_HANDLE)",
+      "replacement": "status := findEntryForModify(old_name, 0, MODIFY_GUARD_DIR_HANDLE)",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": ["rename() and moveFile() refuse a read-only entry with E_FILE_PROTECTED and change nothing"]
+        }
+      }
+    },
+    {
+      "name": "move-accepts-read-only",
+      "helper": "do_movefile (the read-only refusal)",
+      "edit": "moveFile() moves a read-only file",
+      "target": "status := findEntryForModify(name_ptr, ATTR_READONLY, MODIFY_FILES_ONLY)",
+      "replacement": "status := findEntryForModify(name_ptr, 0, MODIFY_FILES_ONLY)",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": ["rename() and moveFile() refuse a read-only entry with E_FILE_PROTECTED and change nothing"]
+        }
+      }
+    },
+    {
+      "name": "rename-keeps-lower-case-display-bits",
+      "helper": "do_rename (DIR_NTRes of the renamed entry)",
+      "edit": "a renamed entry keeps the lower-case display bits of its old name",
+      "target": "        BYTE[p_buf + DE_NTRES_OFFSET] &= !NTRES_CASE_BITS",
+      "replacement": "        BYTE[p_buf + DE_NTRES_OFFSET] |= 0",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": ["rename() clears the lower-case display bits of DIR_NTRes and keeps its other bits"]
+        }
+      }
+    },
+    {
+      "name": "rename-clears-all-ntres-bits",
+      "helper": "do_rename (DIR_NTRes of the renamed entry)",
+      "edit": "a renamed entry loses every DIR_NTRes bit, not only the two display bits",
+      "target": "        BYTE[p_buf + DE_NTRES_OFFSET] &= !NTRES_CASE_BITS",
+      "replacement": "        BYTE[p_buf + DE_NTRES_OFFSET] := 0",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": ["rename() clears the lower-case display bits of DIR_NTRes and keeps its other bits"]
+        }
+      }
+    },
+    {
+      "name": "move-clears-lower-case-display-bits",
+      "helper": "do_movefile (DIR_NTRes of the moved entry)",
+      "edit": "a moved entry loses the lower-case display bits, although its name did not change",
+      "target": "          dirEntSetAttr(@entry_buffer, dirEntAttr(@entry_buffer) | ATTR_ARCHIVE)   ' A moved file is marked for backup utilities, as a renamed one is (fatgen103, the ATTR_ARCHIVE row)\n",
+      "replacement": "          dirEntSetAttr(@entry_buffer, dirEntAttr(@entry_buffer) | ATTR_ARCHIVE)   ' A moved file is marked for backup utilities, as a renamed one is (fatgen103, the ATTR_ARCHIVE row)\n          BYTE[@entry_buffer + DE_NTRES_OFFSET] &= !NTRES_CASE_BITS\n",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": ["moveFile() keeps DIR_NTRes whole, the lower-case display bits included"]
+        },
+        "SD_RT_file_ops_tests": {
+          "must_fail": ["A write, a rename and a move leave the reserved attribute bits, DIR_CrtTimeTenth, the creation stamp and DIR_LstAccDate as they were, and only the rename clears the lower-case display bits of DIR_NTRes"]
+        }
+      }
+    },
+    {
+      "name": "rename-marks-long-name-before-short-entry",
+      "helper": "do_rename (the order of the two writes)",
+      "edit": "rename() marks the old long-name entries deleted before it writes the new short entry, as it did before: a failed short-entry write loses the long name (the later marking then finds nothing and succeeds)",
+      "target": "      DEBUG[CH_DIR](\"  [do_rename] New name doesn't exist, proceeding\")",
+      "replacement": "      DEBUG[CH_DIR](\"  [do_rename] New name doesn't exist, proceeding\")\n      deleteLfnEntries(bookmark_sec, bookmark_off, @saved_entry)",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": ["A rename whose short-entry write fails leaves the file under its old name with its long name"]
+        }
+      }
+    },
+    {
+      "name": "rename-leaves-archive-bit",
+      "helper": "do_rename",
+      "edit": "a renamed file's entry keeps its archive bit as it was",
+      "target": "          BYTE[p_buf + DE_ATTR_OFFSET] |= ATTR_ARCHIVE",
+      "replacement": "          BYTE[p_buf + DE_ATTR_OFFSET] |= 0",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": ["The archive bit follows create, write and rename"]
+        }
+      }
+    },
+    {
+      "name": "sync-leaves-archive-bit",
+      "helper": "do_sync_h",
+      "edit": "the directory entry written after a write keeps its archive bit as it was",
+      "target": "BYTE[@dir_buf + h_dir_offset[handle] + DE_ATTR_OFFSET] |= ATTR_ARCHIVE",
+      "replacement": "BYTE[@dir_buf + h_dir_offset[handle] + DE_ATTR_OFFSET] |= 0",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": ["The archive bit follows create, write and rename"]
+        }
+      }
+    },
+    {
+      "name": "kanji-name-stored-as-e5",
+      "helper": "to83 (the first-byte rule)",
+      "edit": "a name that starts with $E5 is stored with $E5 in its first byte, which marks a free entry",
+      "target": "ch := DIR_ENTRY_KANJI",
+      "replacement": "ch := ch",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": ["A name starting with $E5 is stored as $05, listed, opened, renamed and deleted"]
+        }
+      }
+    },
+    {
+      "name": "filename-keeps-05",
+      "helper": "fileName",
+      "edit": "fileName() returns the $05 stored on the card instead of the $E5 it stands for",
+      "target": "  if name_len > 0 AND BYTE[p_name_83] == DIR_ENTRY_KANJI\n    BYTE[p_name_83] := DIR_ENTRY_DELETED",
+      "replacement": "  if FALSE\n    BYTE[p_name_83] := DIR_ENTRY_DELETED",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": ["A name starting with $E5 is stored as $05, listed, opened, renamed and deleted"]
+        }
+      }
+    },
+    {
+      "name": "label-stored-as-e5",
+      "helper": "do_set_vol_label (the label entry's first byte)",
+      "edit": "an existing root label entry takes a label that starts with $E5 as $E5, which marks a free entry",
+      "target": "      BYTE[p_entry] := DIR_ENTRY_KANJI\n    if (wr_status := writeSector(n_sec, BUF_DIR)) < 0\n      DEBUG[CH_MOUNT]",
+      "replacement": "      BYTE[p_entry] := BYTE[p_entry]\n    if (wr_status := writeSector(n_sec, BUF_DIR)) < 0\n      DEBUG[CH_MOUNT]",
+      "suites": {
+        "SD_RT_volume_tests": {
+          "must_fail": ["A label that starts with $E5 is stored as $05 in the root entry and returned as $E5"]
+        }
+      }
+    },
+    {
+      "name": "label-read-keeps-05",
+      "helper": "do_mount (the label read from the root entry)",
+      "edit": "mount reads the $05 of a root label entry as it stands instead of as the $E5 it stands for",
+      "target": "if vol_label[0] == DIR_ENTRY_KANJI",
+      "replacement": "if FALSE",
+      "suites": {
+        "SD_RT_volume_tests": {
+          "must_fail": ["A label that starts with $E5 is stored as $05 in the root entry and returned as $E5"]
+        }
+      }
+    },
+    {
+      "name": "to83-accepts-ninth-character",
+      "helper": "to83 (the base-name length)",
+      "edit": "a ninth character before the dot is no longer a name that does not fit: the name is cut to eight",
+      "target": "' a ninth character before any dot\n          bFits := false\n",
+      "replacement": "' a ninth character before any dot\n          bFits := bFits\n",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": [
+            "A name longer than 8.3 is refused whole by every create path and by rename",
+            "A lookup of a name longer than 8.3 finds nothing, not the entry it begins like"
+          ]
+        }
+      }
+    },
+    {
+      "name": "to83-allows-forbidden-characters",
+      "helper": "isForbiddenNameChar (the character rule)",
+      "edit": "only control bytes are forbidden: the characters the specification forbids are written as given, in names and in labels",
+      "target": "    $00..$1F, $22, $2A..$2C, $2F, $3A..$3F, $5B..$5D, $7C : bForbidden := TRUE",
+      "replacement": "    $00..$1F : bForbidden := TRUE",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": ["A name with a character the specification forbids is refused whole by every create path and by rename"]
+        },
+        "SD_RT_volume_tests": {
+          "must_fail": ["A label with a character a FAT name may not hold is refused with E_INVALID_PARAM and nothing is written"]
+        },
+        "SD_RT_format_tests": {
+          "must_fail": ["A label with a character a FAT name may not hold is refused and writes nothing"]
+        }
+      }
+    },
+    {
+      "name": "to83-allows-second-dot",
+      "helper": "to83 (the dot rule)",
+      "edit": "a second dot restarts the extension instead of making the name not fit",
+      "target": "if ext_len >= 0",
+      "replacement": "if FALSE",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": ["A name longer than 8.3 is refused whole by every create path and by rename"]
+        }
+      }
+    },
+    {
+      "name": "to83-allows-leading-space",
+      "helper": "to83 (the first-character rule)",
+      "edit": "a name that starts with a space is a name a create may use",
+      "target": "    elseif BYTE[p_dst] == \" \"\n      bLegal := false",
+      "replacement": "    elseif FALSE\n      bLegal := false",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": ["A control byte or a leading space is refused whole by every create path and by rename"]
+        }
+      }
+    },
+    {
+      "name": "name-component-ignores-legality",
+      "helper": "isFileNameComponent",
+      "edit": "the characters the specification forbids are not judged: every create path and rename accept them",
+      "target": "  bValid := bFits AND bLegal AND BYTE[@name_83] <> \".\"",
+      "replacement": "  bValid := bFits AND BYTE[@name_83] <> \".\"",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": [
+            "A name with a character the specification forbids is refused whole by every create path and by rename",
+            "A control byte or a leading space is refused whole by every create path and by rename"
+          ]
+        }
+      }
+    },
+    {
+      "name": "delete-leaves-long-name-entries",
+      "helper": "do_delete (the long-name entries)",
+      "edit": "deleteFile() marks the short entry deleted and leaves its long-name entries",
+      "target": "          lfn_status := deleteLfnEntries(entry_sector, entry_offset, @entry_buffer)",
+      "replacement": "          lfn_status := SUCCESS",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": [
+            "deleteFile() marks the long-name entries of the file deleted with it",
+            "deleteFile() marks a set of long-name entries that runs from one sector into the next",
+            "deleteFile() marks a set of long-name entries that runs from one cluster into the next"
+          ]
+        }
+      }
+    },
+    {
+      "name": "rename-leaves-long-name-entries",
+      "helper": "do_rename (the old long-name entries)",
+      "edit": "rename() writes the new short name and leaves the old long-name entries",
+      "target": "status := deleteLfnEntries(bookmark_sec, bookmark_off, @saved_entry)",
+      "replacement": "status := SUCCESS",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": ["rename() marks the old long-name entries deleted and the short entry takes the new name"]
+        }
+      }
+    },
+    {
+      "name": "move-leaves-long-name-entries",
+      "helper": "do_movefile (the source's long-name entries)",
+      "edit": "moveFile() deletes the source's short entry and leaves its long-name entries",
+      "target": "            lfn_status := deleteLfnEntries(bookmark_sec, bookmark_off, @entry_buffer)",
+      "replacement": "            lfn_status := SUCCESS",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": ["moveFile() deletes the source's long-name entries with its short entry"]
+        }
+      }
+    },
+    {
+      "name": "lfn-checksum-from-previous-entry",
+      "helper": "findLfnRun (the checksum)",
+      "edit": "the checksum a set must carry is the one in the entry before the short entry, not the one computed from the short name",
+      "target": "    sum := lfnChecksum(p_name)\n    repeat",
+      "replacement": "    sum := BYTE[@dir_buf + target_off - DIR_ENTRY_SIZE + LFN_CHKSUM_OFFSET]\n    repeat",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": ["deleteFile() leaves long-name entries whose checksum is another name's"]
+        }
+      }
+    },
+    {
+      "name": "lfn-checksum-not-cut-to-8-bits",
+      "helper": "lfnChecksum",
+      "edit": "the checksum is not cut to eight bits after each step",
+      "target": "    sum := (((sum & 1) << 7) + (sum >> 1) + BYTE[p_name + idx]) & $FF",
+      "replacement": "    sum := (((sum & 1) << 7) + (sum >> 1) + BYTE[p_name + idx])",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": ["deleteFile() marks the long-name entries of the file deleted with it"]
+        }
+      }
+    },
+    {
+      "name": "lfn-ordinals-not-checked",
+      "helper": "findLfnRun (the ordinals)",
+      "edit": "an entry after the first of a set need only carry a nonzero ordinal, not the next one down",
+      "target": "if ord <> ord_wanted OR ord_wanted == LFN_MAX_ENTRIES",
+      "replacement": "if ord == 0 OR ord_wanted == LFN_MAX_ENTRIES",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": ["deleteFile() leaves long-name entries whose ordinals are not 1 to n"]
+        }
+      }
+    },
+    {
+      "name": "lfn-set-forgotten-at-sector-boundary",
+      "helper": "findLfnRun (the walk across a sector boundary)",
+      "edit": "the count of entries read so far is dropped each time the scan steps back into the previous sector",
+      "target": "        sec := p_prev\n        off := SECTOR_SIZE\n",
+      "replacement": "        sec := p_prev\n        off := SECTOR_SIZE\n        ord_wanted := 1\n",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": [
+            "deleteFile() marks a set of long-name entries that runs from one sector into the next",
+            "deleteFile() marks a set of long-name entries that runs from one cluster into the next"
+          ]
+        }
+      }
+    },
+    {
+      "name": "dir-empty-counts-long-name-entries",
+      "helper": "checkDirectoryEmpty",
+      "edit": "a long-name entry counts as a live child of a directory again",
+      "target": "    if ch <> DIR_ENTRY_DELETED AND ch <> \".\" AND NOT isLfnEntry(@dir_buf + (idx & SECTOR_OFFSET_MASK))",
+      "replacement": "    if ch <> DIR_ENTRY_DELETED AND ch <> \".\"",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": ["A directory that holds only orphan long-name entries is empty and can be deleted"]
+        }
+      }
+    },
+    {
+      "name": "create-allocates-first-cluster",
+      "helper": "do_create",
+      "edit": "a new file is given a cluster when it is created, not when it is first written",
+      "target": "    first_cluster := 0\n",
+      "replacement": "    first_cluster := allocateCluster(0)\n",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": ["createFileNew() and close with no write leave first cluster 0, size 0 and the free space; the first write allocates"]
+        }
+      }
+    },
+    {
+      "name": "dir-grows-past-size-limit",
+      "helper": "checkDirGrowth",
+      "edit": "a directory may gain a cluster whatever its size",
+      "target": "  if status == SUCCESS AND (count + 1) * sec_per_clus * DIR_ENTRIES_PER_SECTOR +> limit_entries",
+      "replacement": "  if FALSE",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": ["A create into the last slot of a directory at its limit leaves the chain alone; the next create returns E_DIR_FULL"]
+        }
+      }
+    },
+    {
+      "name": "dir-limit-refuses-last-slot",
+      "helper": "prepareEntrySlot (the size-limit refusal)",
+      "edit": "a directory at its size limit refuses the create that takes its last slot with E_DIR_FULL",
+      "target": "      if limit_status == E_DIR_FULL\n        DEBUG[CH_DIR](\"  [prepareEntrySlot] Directory at its size limit",
+      "replacement": "      if FALSE\n        DEBUG[CH_DIR](\"  [prepareEntrySlot] Directory at its size limit",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": ["A create into the last slot of a directory at its limit leaves the chain alone; the next create returns E_DIR_FULL"]
+        }
+      }
+    },
+    {
+      "name": "filename-stops-at-first-space",
+      "helper": "fileName",
+      "edit": "the name part ends at its first space, so a space inside a stored name cuts it off",
+      "target": "repeat while name_len > 0 AND BYTE[@entry_buffer + name_len - 1] == \" \"\n    name_len--",
+      "replacement": "name_len := 0\n  repeat while name_len < SFN_NAME_LEN AND BYTE[@entry_buffer + name_len] <> \" \"\n    name_len++",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": ["fileName() keeps a space inside a name, shows a directory's extension and has no dot without one"]
+        }
+      }
+    },
+    {
+      "name": "filename-drops-directory-extension",
+      "helper": "fileName",
+      "edit": "a directory's name is returned without its extension",
+      "target": "if ext_len > 0\n    BYTE[p_name_83 + name_len++] := \".\"",
+      "replacement": "if ext_len > 0 AND NOT (attributes() & ATTR_DIRECTORY)\n    BYTE[p_name_83 + name_len++] := \".\"",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": ["fileName() keeps a space inside a name, shows a directory's extension and has no dot without one"]
+        }
+      }
+    },
+    {
+      "name": "move-clears-archive-bit",
+      "helper": "do_movefile",
+      "edit": "the moved entry keeps its attribute byte as it was, without the archive bit",
+      "target": "dirEntSetAttr(@entry_buffer, dirEntAttr(@entry_buffer) | ATTR_ARCHIVE)   ' A moved file",
+      "replacement": "dirEntSetAttr(@entry_buffer, dirEntAttr(@entry_buffer))   ' A moved file",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": ["moveFile() moves a file stored under a name a create refuses, byte for byte, with the archive bit added"]
+        }
+      }
+    },
+    {
+      "name": "move-claims-destination-by-cut-name",
+      "helper": "do_movefile",
+      "edit": "the destination is searched and claimed by the name cut to two characters, as a name turned to text and back loses what follows a space",
+      "target": "bytemove(@src_name, @entry_buffer, SFN_TOTAL_LEN)",
+      "replacement": "bytemove(@src_name, @entry_buffer, SFN_TOTAL_LEN)\n    bytefill(@src_name + 2, \" \", SFN_NAME_LEN - 2)",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": [
+            "moveFile() refuses a destination that already holds the same stored name, a space inside it included",
+            "moveFile() moves a file stored under a name a create refuses, byte for byte, with the archive bit added"
+          ]
+        }
+      }
+    },
+    {
+      "name": "modify-accepts-dot-entry",
+      "helper": "findEntryForModify (the dot-entry refusal that deleteFile(), rename() and moveFile() share)",
+      "edit": "deleteFile(), rename() and moveFile() no longer refuse a source whose last component is . or ..",
+      "target": "  if endsInDotEntry(p_path)",
+      "replacement": "  if FALSE",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": ["deleteFile(), rename() and moveFile() of . and .. return E_INVALID_PARAM and leave both entries as they were"]
+        }
+      }
+    },
+    {
+      "name": "open-write-ignores-read-only",
+      "helper": "do_open_write",
+      "edit": "openFileWrite() opens a file whose entry is read-only",
+      "target": "elseif attributes() & ATTR_READONLY\n    ' ATTR_READ_ONLY:",
+      "replacement": "elseif FALSE\n    ' ATTR_READ_ONLY:",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": ["openFileWrite() and compactFile() of a read-only file return E_FILE_PROTECTED and change nothing"]
+        }
+      }
+    },
+    {
+      "name": "compact-ignores-read-only",
+      "helper": "do_compact_file",
+      "edit": "compactFile() moves a file whose entry is read-only",
+      "target": "elseif attributes() & ATTR_READONLY\n    ' Compaction rewrites",
+      "replacement": "elseif FALSE\n    ' Compaction rewrites",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": ["openFileWrite() and compactFile() of a read-only file return E_FILE_PROTECTED and change nothing"]
+        }
+      }
+    },
+    {
+      "name": "open-read-accepts-sized-file-without-cluster",
+      "helper": "do_open_read",
+      "edit": "an entry with a size and no first cluster opens for reading, and its data is read from sector 0",
+      "target": "elseif fileSize() <> 0 AND firstCluster() +< ROOT_CLUSTER",
+      "replacement": "elseif FALSE",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": ["openFileRead() of a 600-byte entry with cluster 0 returns E_BAD_CHAIN; an empty cluster-0 file opens"]
+        }
+      }
+    },
+    {
+      "name": "search-takes-cluster-0-directory-for-root",
+      "helper": "searchDirectoryFor",
+      "edit": "a directory entry other than .. that names cluster 0 is followed into the root",
+      "target": "firstCluster() == 0 AND NOT bParentLink AND",
+      "replacement": "firstCluster() == 0 AND FALSE AND",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": ["A directory entry with cluster 0 is refused with E_BAD_CHAIN by chdir, openDirectory and a path through it, and the root is not touched"]
+        }
+      }
+    },
+    {
+      "name": "mount-backup-boot-may-be-fsinfo-sector",
+      "helper": "do_mount (the BPB_BkBootSec range check)",
+      "edit": "a BPB_BkBootSec equal to BPB_FSInfo is kept as the backup boot sector",
+      "target": "if bkboot_sec == 0 OR bkboot_sec +>= reserved OR bkboot_sec == fsinfo_sec",
+      "replacement": "if bkboot_sec == 0 OR bkboot_sec +>= reserved",
+      "suites": {
+        "SD_RT_volume_tests": {
+          "must_fail": ["A BPB_BkBootSec that names the FSInfo sector is no backup: setVolumeLabel() leaves that sector alone"]
+        }
+      }
+    },
+    {
+      "name": "mount-reads-label-without-boot-signature",
+      "helper": "do_mount (the boot sector label)",
+      "edit": "the boot sector's label field is read whatever BS_BootSig holds",
+      "target": "if vbrExtBootSig(pVBR) == EXT_BOOT_SIGNATURE\n            bytemove(@vol_label, vbrVolLabelAddr(pVBR), SFN_TOTAL_LEN)",
+      "replacement": "if TRUE\n            bytemove(@vol_label, vbrVolLabelAddr(pVBR), SFN_TOTAL_LEN)",
+      "suites": {
+        "SD_RT_volume_tests": {
+          "must_fail": ["A boot record whose BS_BootSig is not $29 has no label: the volume reports NO NAME and setVolumeLabel() writes none into it"]
+        }
+      }
+    },
+    {
+      "name": "set-label-writes-boot-sector-without-signature",
+      "helper": "do_set_vol_label (the boot sector)",
+      "edit": "the label is written into the boot sector whatever BS_BootSig holds",
+      "target": "pVBR := @buf\n      if vbrExtBootSig(pVBR) == EXT_BOOT_SIGNATURE",
+      "replacement": "pVBR := @buf\n      if TRUE",
+      "suites": {
+        "SD_RT_volume_tests": {
+          "must_fail": ["A boot record whose BS_BootSig is not $29 has no label: the volume reports NO NAME and setVolumeLabel() writes none into it"]
+        }
+      }
+    },
+    {
+      "name": "set-label-writes-backup-without-signature",
+      "helper": "do_set_vol_label (the backup boot sector)",
+      "edit": "the label is written into the backup boot sector whatever its BS_BootSig holds",
+      "target": "elseif vbrBootSig(@buf) == BOOT_SIGNATURE AND vbrExtBootSig(@buf) == EXT_BOOT_SIGNATURE",
+      "replacement": "elseif vbrBootSig(@buf) == BOOT_SIGNATURE",
+      "suites": {
+        "SD_RT_volume_tests": {
+          "must_fail": ["A boot record whose BS_BootSig is not $29 has no label: the volume reports NO NAME and setVolumeLabel() writes none into it"]
+        }
+      }
+    },
+    {
+      "name": "refused-mount-keeps-geometry",
+      "helper": "do_mount (the refusal exit)",
+      "edit": "a refused mount leaves the geometry it read in place",
+      "target": "clearVolumeGeometry()\n    bytefill(@vol_label, 0, SFN_TOTAL_LEN + 1)",
+      "replacement": "bytefill(@vol_label, 0, SFN_TOTAL_LEN + 1)",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "must_fail": ["A mount refused after the geometry was read leaves no volume described"]
+        }
+      }
+    },
+    {
+      "name": "clock-wraps-past-2107",
+      "helper": "tick_clock",
+      "edit": "the clock's stop at 2107-12-31 23:59:58 never matches, so it carries out of the last year",
+      "target": "FIELD[fld_min][0] == 59 AND FIELD[fld_sec][0] == 29",
+      "replacement": "FIELD[fld_min][0] == 59 AND FIELD[fld_sec][0] == 31",
+      "suites": {
+        "SD_RT_timestamp_tests": {
+          "must_fail": ["The clock stops at 2107-12-31 23:59:58 and does not wrap to 1980"]
+        }
+      }
+    },
+    {
+      "name": "fsck-accepts-other-sector-size",
+      "helper": "bpbRefusals (BPB_BytsPerSec)",
+      "edit": "a boot sector with a bytes-per-sector value the specification does not allow (not 512, 1024, 2048 or 4096) is walked",
+      "target": "  elseif bytsPerSec <> SECTOR_SIZE",
+      "replacement": "  elseif FALSE",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": [
+            "fsck refuses a boot sector the driver's mount refuses, before any pass, and writes nothing"
+          ]
+        }
+      }
+    },
+    {
+      "name": "fsck-judges-legal-sector-size-as-damage",
+      "helper": "bpbRefusals (BPB_BytsPerSec)",
+      "edit": "1024, 2048 and 4096 bytes per sector, legal values this driver does not support, are judged damage: a failed check and an error, and the verdict is ERRORS REMAIN",
+      "target": "  if bytsPerSec == 1024 OR bytsPerSec == 2048 OR bytsPerSec == 4096",
+      "replacement": "  if FALSE",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": [
+            "The audit reports 1024 bytes per sector as legal but unsupported, not as damage, and walks no geometry"
+          ]
+        }
+      }
+    },
+    {
+      "name": "fsck-counts-unsupported-as-error",
+      "file": "src/UTILS/isp_fsck_utility.spin2",
+      "helper": "noteUnsupported",
+      "edit": "a legal feature this driver refuses is counted as an error as well",
+      "target": "    fifo.putFmt1(@\"  [UNSUPPORTED] %s\", pText)\n    v_unsupportedCount++",
+      "replacement": "    fifo.putFmt1(@\"  [UNSUPPORTED] %s\", pText)\n    v_unsupportedCount++\n    v_errorCount++",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": [
+            "A volume with one FAT is refused by fsck as unsupported, not damaged, before any pass, and nothing is written",
+            "fsck with FAT mirroring disabled is refused as unsupported before any pass and leaves both FATs as they are",
+            "The audit reports 1024 bytes per sector as legal but unsupported, not as damage, and walks no geometry"
+          ]
+        }
+      }
+    },
+    {
+      "name": "fsck-clean-verdict-over-failed-check",
+      "file": "src/UTILS/isp_fsck_utility.spin2",
+      "helper": "auditDamageTest",
+      "edit": "a failed damage check is shown as [FAIL] but not counted as an error, so only the summary's backstop stands between it and STATUS: CLEAN",
+      "target": "    auditRunTest(pTestName, passed)\n    if not passed\n        v_errorCount++",
+      "replacement": "    auditRunTest(pTestName, passed)",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": [
+            "fsck reports a wrong dot entry, a wrong dotdot entry, a directory with no first cluster and a boot signature missing over set fields, and nothing else"
+          ]
+        }
+      }
+    },
+    {
+      "name": "fsck-fails-absent-boot-signature-over-zero-fields",
+      "file": "src/UTILS/isp_fsck_utility.spin2",
+      "helper": "auditVBR (BS_BootSig)",
+      "edit": "an absent extended boot signature is judged damage even when BS_VolID, BS_VolLab and BS_FilSysType are zero",
+      "target": "    elseif bootExtFieldsAllZero()",
+      "replacement": "    elseif FALSE",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": [
+            "The audit passes a legal media byte, an FSInfo in sector 2, FAT[1] state bits clear, other hidden sectors and no extended boot signature"
+          ]
+        }
+      }
+    },
+    {
+      "name": "fsck-fails-hidden-sectors-other-than-partition-start",
+      "file": "src/UTILS/isp_fsck_utility.spin2",
+      "helper": "auditVBR (BPB_HiddSec)",
+      "edit": "hidden sectors other than 0 and the partition start are a failed check again",
+      "target": "        fifo.putFmt1(@\"  [NOTE] Hidden sectors is %u, neither 0 nor the partition start; it is informational\", vbrField)",
+      "replacement": "        auditDamageTest(@\"Hidden sectors valid (0 or partition start)\", false)",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": [
+            "The audit passes a legal media byte, an FSInfo in sector 2, FAT[1] state bits clear, other hidden sectors and no extended boot signature"
+          ]
+        }
+      }
+    },
+    {
+      "name": "fsck-passes-chain-shorter-than-size",
+      "file": "src/UTILS/isp_fsck_utility.spin2",
+      "helper": "fsckValidateChain (a chain shorter than the size)",
+      "edit": "a chain too short for its file's size is not counted as an error",
+      "target": "                    if v_errorCount == errorsAtStart\n                        fifo.putFmt3(@\"  ERROR: Chain of %s is %u clusters but its size needs %u (chain too short)\", @entryName, chainLen, expectedLen)\n                        v_errorCount++",
+      "replacement": "                    if v_errorCount == errorsAtStart\n                        fifo.putFmt3(@\"  ERROR: Chain of %s is %u clusters but its size needs %u (chain too short)\", @entryName, chainLen, expectedLen)",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": [
+            "fsck ends a chain whose next link is 0, 1 or past the last cluster, and reports a cycle and a cross-link as errors"
+          ]
+        }
+      }
+    },
+    {
+      "name": "fsck-passes-empty-file-with-cluster",
+      "file": "src/UTILS/isp_fsck_utility.spin2",
+      "helper": "fsckValidateChain (size 0 with a first cluster)",
+      "edit": "a file of size 0 with a first cluster is not counted as an error",
+      "target": "(an empty file has first cluster 0)\", @entryName, startClus)\n                v_errorCount++",
+      "replacement": "(an empty file has first cluster 0)\", @entryName, startClus)",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": [
+            "fsck ends a chain whose next link is 0, 1 or past the last cluster, and reports a cycle and a cross-link as errors"
+          ]
+        }
+      }
+    },
+    {
+      "name": "fsck-counts-longer-chain-as-error",
+      "file": "src/UTILS/isp_fsck_utility.spin2",
+      "helper": "fsckValidateChain (a chain longer than the size needs)",
+      "edit": "a chain longer than its size needs, which the specification allows, is counted as an error",
+      "target": "more than its size needs (%u); legal\", @entryName, chainLen, expectedLen)",
+      "replacement": "more than its size needs (%u); legal\", @entryName, chainLen, expectedLen)\n                    v_errorCount++",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": [
+            "fsck ends a chain whose next link is 0, 1 or past the last cluster, and reports a cycle and a cross-link as errors"
+          ]
+        }
+      }
+    },
+    {
+      "name": "fsck-accepts-filesystem-version",
+      "helper": "bpbRefusals (BPB_FSVer)",
+      "edit": "a filesystem version other than 0:0 is walked",
+      "target": "  if vbrFsVersion(p_vbr) <> 0",
+      "replacement": "  if FALSE",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["fsck refuses a boot sector the driver's mount refuses, before any pass, and writes nothing"]
+        }
+      }
+    },
+    {
+      "name": "fsck-accepts-root-entry-count",
+      "helper": "bpbRefusals (BPB_RootEntCnt)",
+      "edit": "a nonzero root entry count is walked",
+      "target": "  if vbrRootEntCnt(p_vbr) <> 0",
+      "replacement": "  if FALSE",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["fsck refuses a boot sector the driver's mount refuses, before any pass, and writes nothing"]
+        }
+      }
+    },
+    {
+      "name": "fsck-accepts-total-sectors-16",
+      "helper": "bpbRefusals (BPB_TotSec16)",
+      "edit": "a nonzero 16-bit total sector count is walked",
+      "target": "  if vbrTotalSec16(p_vbr) <> 0",
+      "replacement": "  if FALSE",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["fsck refuses a boot sector the driver's mount refuses, before any pass, and writes nothing"]
+        }
+      }
+    },
+    {
+      "name": "fsck-accepts-total-sectors-beyond-partition",
+      "helper": "bpbRefusals (BPB_TotSec32)",
+      "edit": "a total sector count beyond the partition is walked",
+      "target": "  if totalSctrs +> partSctrs",
+      "replacement": "  if FALSE",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["fsck refuses a boot sector the driver's mount refuses, before any pass, and writes nothing"]
+        }
+      }
+    },
+    {
+      "name": "fsck-passes-over-bad-cluster-in-chain",
+      "file": "src/UTILS/isp_fsck_utility.spin2",
+      "helper": "fsckValidateChain (the bad-cluster mark)",
+      "edit": "a chain that reaches a bad cluster ends there without a word",
+      "target": "if nextClus == FAT_BAD\n            if currentWindow == 0",
+      "replacement": "if nextClus == FAT_BAD\n            if FALSE",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": [
+            "fsck ends a chain before a bad cluster, names the file, and leaves the bad cluster marked bad",
+            "fsck reports a wrong dot entry, a wrong dotdot entry, a directory with no first cluster and a boot signature missing over set fields, and nothing else"
+          ]
+        }
+      }
+    },
+    {
+      "name": "fsck-overwrites-bad-cluster-cell",
+      "file": "src/UTILS/isp_fsck_utility.spin2",
+      "helper": "fsckValidateChain (the bad-cluster mark)",
+      "edit": "the chain is ended by writing end-of-chain over the bad cluster's own cell, handing the bad cluster to the file",
+      "target": "writeFAT(prevClus, sd.FAT32_EOC_MARK)",
+      "replacement": "writeFAT(clus, sd.FAT32_EOC_MARK)",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["fsck ends a chain before a bad cluster, names the file, and leaves the bad cluster marked bad"]
+        }
+      }
+    },
+    {
+      "name": "fsck-skips-dot-entry-checks",
+      "file": "src/UTILS/isp_fsck_utility.spin2",
+      "helper": "fsckScanDir (the first two entries of a subdirectory)",
+      "edit": "the . and .. entries of a subdirectory are skipped unchecked",
+      "target": "if not bIsRoot and currentWindow == 0 and dirCluster == firstClus and entSector == 0 and entIdx < 2",
+      "replacement": "if FALSE",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["fsck reports a wrong dot entry, a wrong dotdot entry, a directory with no first cluster and a boot signature missing over set fields, and nothing else"]
+        }
+      }
+    },
+    {
+      "name": "fsck-dotdot-expects-root-always",
+      "file": "src/UTILS/isp_fsck_utility.spin2",
+      "helper": "fsckScanDir (what a subdirectory's .. must name)",
+      "edit": "every .. is expected to name 0, whatever the parent's first cluster",
+      "target": "        childDotDot := firstClus",
+      "replacement": "        childDotDot := 0",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["fsck reports a wrong dot entry, a wrong dotdot entry, a directory with no first cluster and a boot signature missing over set fields, and nothing else"]
+        }
+      }
+    },
+    {
+      "name": "fsck-passes-over-clusterless-directory",
+      "file": "src/UTILS/isp_fsck_utility.spin2",
+      "helper": "fsckScanDir (a directory entry with first cluster 0)",
+      "edit": "a directory entry with first cluster 0 falls through unreported",
+      "target": "elseif currentWindow == 0\n                        ' Cluster 0 is held only by",
+      "replacement": "elseif startClus <> 0 and currentWindow == 0\n                        ' Cluster 0 is held only by",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["fsck reports a wrong dot entry, a wrong dotdot entry, a directory with no first cluster and a boot signature missing over set fields, and nothing else"]
+        }
+      }
+    },
+    {
+      "name": "format-skips-boot-record-third-sector",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "writeBackupBoot (boot record sector 2)",
+      "edit": "the boot record's third sector is not written",
+      "target": "if sd.writeSectorRaw(partitionStart + BOOT_EXTRA_SECTOR_OFFSET, @buf) == sd.SUCCESS",
+      "replacement": "if TRUE",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["Boot record third sector (partition start + 2) is zeros and the boot signature"]
+        }
+      }
+    },
+    {
+      "name": "format-skips-backup-boot-record-third-sector",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "writeBackupBoot (boot record sector 8)",
+      "edit": "the backup of the boot record's third sector is not written",
+      "target": "if sd.writeSectorRaw(partitionStart + BACKUP_VBR_OFFSET + BOOT_EXTRA_SECTOR_OFFSET, @buf) == sd.SUCCESS",
+      "replacement": "if TRUE",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["Backup boot record third sector (partition start + 8) is zeros and the boot signature"]
+        }
+      }
+    },
+    {
+      "name": "format-label-not-upper-cased",
+      "helper": "normalizeVolumeLabel (the case rule)",
+      "edit": "a lower-case label is stored as given, by setVolumeLabel() and by the formatter",
+      "target": "    if ch >= \"a\" AND ch <= \"z\"\n      ch -= ASCII_CASE_OFFSET\n    if badChar == 0",
+      "replacement": "    if ch >= \"a\" AND ch <= \"z\"\n      ch -= 0\n    if badChar == 0",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["The label is upper case, 11 bytes, $E5 in the boot sectors and $05 in the root entry"]
+        }
+      }
+    },
+    {
+      "name": "format-root-label-keeps-e5",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "initRootDirectory (the label entry)",
+      "edit": "a label that starts with $E5 is written to the root entry with $E5, which reads as a free entry",
+      "target": "if buf[0] == sd.DIR_ENTRY_DELETED",
+      "replacement": "if FALSE",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["The label is upper case, 11 bytes, $E5 in the boot sectors and $05 in the root entry"]
+        }
+      }
+    },
+    {
+      "name": "format-sector-count-compare-signed",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "calculateParameters (the cluster size thresholds)",
+      "edit": "the 8 GB threshold is compared signed, wrong for a partition of 2^31 sectors (1 TiB) or more",
+      "target": "if dataSectors +<= 16_777_216       ' <= 8GB",
+      "replacement": "if dataSectors <= 16_777_216       ' <= 8GB",
+      "note": "No card we own reaches 2^31 sectors, so no test can fail on this edit; it is listed as a survivor by construction.",
+      "suites": {
+        "SD_RT_format_tests": {
+          "survivor_check": []
+        }
+      }
+    },
+    {
+      "name": "set-label-allows-dot",
+      "helper": "normalizeVolumeLabel (the forbidden character test)",
+      "edit": "the dot is left out of the refused characters (the 8.3 name conversion handles it separately, so it is the easy one to forget)",
+      "target": "badChar == 0 AND (ch == \".\" OR isForbiddenNameChar(ch))",
+      "replacement": "badChar == 0 AND isForbiddenNameChar(ch)",
+      "suites": {
+        "SD_RT_volume_tests": {
+          "must_fail": ["A label with a character a FAT name may not hold is refused with E_INVALID_PARAM and nothing is written"]
+        }
+      }
+    },
+    {
+      "name": "set-label-refuses-space",
+      "helper": "normalizeVolumeLabel (the forbidden character test)",
+      "edit": "the space is refused with the forbidden characters, so a label with a space in it fails",
+      "target": "badChar == 0 AND (ch == \".\" OR isForbiddenNameChar(ch))",
+      "replacement": "badChar == 0 AND (ch == \".\" OR ch == \" \" OR isForbiddenNameChar(ch))",
+      "suites": {
+        "SD_RT_volume_tests": {
+          "must_fail": ["A lower-case label longer than 11 is stored upper case and cut to 11, and punctuation a name may hold is accepted"]
+        }
+      }
+    },
+    {
+      "name": "set-label-empty-is-spaces",
+      "helper": "normalizeVolumeLabel (the empty label)",
+      "edit": "an empty label is written to the boot sectors as 11 spaces, not NO NAME, by setVolumeLabel() and by the formatter",
+      "target": "  elseif bNoLabel\n    bytemove(p_dst, string(\"NO NAME    \"), SFN_TOTAL_LEN)",
+      "replacement": "  elseif FALSE\n    bytemove(p_dst, string(\"NO NAME    \"), SFN_TOTAL_LEN)",
+      "suites": {
+        "SD_RT_volume_tests": {
+          "must_fail": ["An empty label removes the label: the root keeps no label entry and both boot sectors hold NO NAME"]
+        },
+        "SD_RT_format_tests": {
+          "must_fail": [
+            "An empty label leaves the root without a label entry and writes NO NAME in both boot sectors",
+            "A label of spaces only is no label either"
+          ]
+        }
+      }
+    },
+    {
+      "name": "set-label-empty-keeps-root-entry",
+      "helper": "do_set_vol_label (the root label entry of an empty label)",
+      "edit": "an empty label leaves the root's label entry in place instead of marking it deleted",
+      "target": "    if status == SUCCESS\n      BYTE[p_entry] := DIR_ENTRY_DELETED\n      if (wr_status := writeSector(n_sec, BUF_DIR)) < 0",
+      "replacement": "    if status == SUCCESS\n      if (wr_status := writeSector(n_sec, BUF_DIR)) < 0",
+      "suites": {
+        "SD_RT_volume_tests": {
+          "must_fail": [
+            "An empty label removes the label: the root keeps no label entry and both boot sectors hold NO NAME",
+            "A label of spaces only removes the label too, and one that starts with a space is refused with E_INVALID_PARAM and nothing is written"
+          ]
+        }
+      }
+    },
+    {
+      "name": "set-label-accepts-leading-space",
+      "helper": "normalizeVolumeLabel (the leading space)",
+      "edit": "a label that starts with a space and has other characters is stored, by setVolumeLabel() and by the formatter",
+      "target": "  elseif BYTE[p_dst] == \" \"\n    status := E_INVALID_PARAM",
+      "replacement": "  elseif FALSE\n    status := E_INVALID_PARAM",
+      "suites": {
+        "SD_RT_volume_tests": {
+          "must_fail": ["A label of spaces only removes the label too, and one that starts with a space is refused with E_INVALID_PARAM and nothing is written"]
+        },
+        "SD_RT_format_tests": {
+          "must_fail": ["A label that starts with a space is refused and writes nothing"]
+        }
+      }
+    },
+    {
+      "name": "set-label-spaces-only-is-a-label",
+      "helper": "normalizeVolumeLabel (the all-space label)",
+      "edit": "a label of spaces only is written as a label of spaces, not as no label",
+      "target": "    if ch <> \" \"\n      bNoLabel := FALSE",
+      "replacement": "    bNoLabel := FALSE",
+      "suites": {
+        "SD_RT_volume_tests": {
+          "must_fail": ["A label of spaces only removes the label too, and one that starts with a space is refused with E_INVALID_PARAM and nothing is written"]
+        }
+      }
+    },
+    {
+      "name": "set-label-cuts-at-ten",
+      "helper": "normalizeVolumeLabel (the length cut)",
+      "edit": "a label longer than 10 characters is cut to 10",
+      "target": "  repeat while idx < SFN_TOTAL_LEN\n    ch := BYTE[p_label + idx]",
+      "replacement": "  repeat while idx < SFN_TOTAL_LEN - 1\n    ch := BYTE[p_label + idx]",
+      "suites": {
+        "SD_RT_volume_tests": {
+          "must_fail": ["A lower-case label longer than 11 is stored upper case and cut to 11, and punctuation a name may hold is accepted"]
+        }
+      }
+    },
+    {
+      "name": "fsck-accepts-other-partition-type",
+      "file": "src/UTILS/isp_fsck_utility.spin2",
+      "helper": "readGeometry (the partition type)",
+      "edit": "a first partition of any type is walked",
+      "target": "elseif buf[sd.MBR_PART_TYPE_OFFSET] <> sd.PART_TYPE_FAT32_LBA AND buf[sd.MBR_PART_TYPE_OFFSET] <> sd.PART_TYPE_FAT32_LBA28",
+      "replacement": "elseif FALSE",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["fsck refuses a partition type the driver's mount refuses, before any pass, and writes nothing"]
+        }
+      }
+    },
+    {
+      "name": "fsck-refuses-partition-type-0b",
+      "file": "src/UTILS/isp_fsck_utility.spin2",
+      "helper": "readGeometry (the partition type)",
+      "edit": "only type $0C is accepted; the type $0B that mount accepts is refused",
+      "target": "elseif buf[sd.MBR_PART_TYPE_OFFSET] <> sd.PART_TYPE_FAT32_LBA AND buf[sd.MBR_PART_TYPE_OFFSET] <> sd.PART_TYPE_FAT32_LBA28",
+      "replacement": "elseif buf[sd.MBR_PART_TYPE_OFFSET] <> sd.PART_TYPE_FAT32_LBA",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["The audit walks a volume under the other FAT32 partition type, $0B, to its summary"]
+        }
+      }
+    },
+    {
+      "name": "format-volume-size-ignored",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "calculateParameters (the volume size limit)",
+      "edit": "the requested volume size is ignored and the whole card is formatted",
+      "target": "if volumeSectorsWanted <> 0 and volumeSectorsWanted +< totalSectors - partitionStart",
+      "replacement": "if FALSE",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["A volume of 1,048,576 sectors is made with that partition size and a FAT32 cluster count"]
+        }
+      }
+    },
+    {
+      "name": "format-accepts-volume-below-fat32-minimum",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "calculateParameters (the cluster minimum)",
+      "edit": "a volume with fewer than 65,541 clusters is formatted",
+      "target": "if totalClusters +>= sd.FAT32_MIN_CLUSTERS + FAT_TYPE_MARGIN and totalClusters +<= sd.FAT32_MAX_CLUSTERS - FAT_TYPE_MARGIN",
+      "replacement": "if TRUE",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["A volume below the FAT32 minimum is refused and writes nothing"]
+        }
+      }
+    },
+    {
+      "name": "mount-accepts-non-power-of-two-cluster",
+      "helper": "bpbRefusals (the sectors-per-cluster test)",
+      "edit": "only a sectors-per-cluster of 0 is refused; 3 is mounted and walked",
+      "target": "  if secPerClus == 0 OR (secPerClus & (secPerClus - 1))",
+      "replacement": "  if secPerClus == 0",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "must_fail": ["VBR secPerClus=3 (not a power of two) rejects with E_NOT_FAT32"]
+        },
+        "SD_RT_format_tests": {
+          "must_fail": ["fsck refuses a boot sector the driver's mount refuses, before any pass, and writes nothing"]
+        }
+      }
+    },
+    {
+      "name": "mount-cluster-ceiling-ignored",
+      "helper": "fatClusterCapacity (the FAT32 cluster ceiling)",
+      "edit": "only the FAT's capacity bounds the cluster count; the $0FFFFFF5 ceiling is not applied",
+      "target": "  if capacity +> FAT32_MAX_CLUSTERS\n",
+      "replacement": "  if FALSE\n",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "must_fail": ["VBR cluster count one past $0FFFFFF5 rejects with E_NOT_FAT32"]
+        }
+      }
+    },
+    {
+      "name": "mount-cluster-ceiling-inclusive",
+      "helper": "bpbRefusals (the FAT32 cluster ceiling)",
+      "edit": "the ceiling is applied one cluster early, so a volume of exactly $0FFFFFF5 clusters is refused",
+      "target": "    if clusterCnt +> fatClusterCapacity(fatSctrs)\n",
+      "replacement": "    if clusterCnt +> fatClusterCapacity(fatSctrs) OR clusterCnt == FAT32_MAX_CLUSTERS\n",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "must_fail": ["VBR cluster count of exactly $0FFFFFF5 mounts"]
+        }
+      }
+    },
+    {
+      "name": "mount-cluster-floor-ignored",
+      "helper": "bpbRefusals (the FAT32 cluster floor)",
+      "edit": "a volume of fewer than 65,525 data clusters is not refused for its count",
+      "target": "      if clusterCnt +< FAT32_MIN_CLUSTERS\n",
+      "replacement": "      if FALSE\n",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "must_fail": ["VBR cluster count of 65,524 rejects with E_NOT_FAT32"]
+        },
+        "SD_RT_format_tests": {
+          "must_fail": ["fsck refuses a boot sector of 65,524 data clusters as damage, with the verdict ERRORS REMAIN, before any pass, and writes nothing"]
+        }
+      }
+    },
+    {
+      "name": "mount-cluster-floor-inclusive",
+      "helper": "bpbRefusals (the FAT32 cluster floor)",
+      "edit": "the floor is applied one cluster late, so a volume of exactly 65,525 data clusters is refused",
+      "target": "      if clusterCnt +< FAT32_MIN_CLUSTERS\n",
+      "replacement": "      if clusterCnt +<= FAT32_MIN_CLUSTERS\n",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "must_fail": ["VBR cluster count of exactly 65,525 mounts"]
+        }
+      }
+    },
+    {
+      "name": "allocate-ends-chain-without-nibble",
+      "helper": "allocateCluster (the end-of-chain mark of the cell taken)",
+      "edit": "a cell taken by the allocator is written end-of-chain with its reserved high 4 bits cleared",
+      "target": "LONG[@fat_buf + buf_idx] := high_bits | FAT32_EOC_MARK                   '  mark as end-of-chain, preserve high bits",
+      "replacement": "LONG[@fat_buf + buf_idx] := FAT32_EOC_MARK                   '  mark as end-of-chain, preserve high bits",
+      "suites": {
+        "SD_RT_fatchain_tests": {
+          "must_fail": ["A file written across three clusters takes, links and ends its cells keeping each cell's high nibble, in both FATs"]
+        }
+      }
+    },
+    {
+      "name": "allocate-links-without-nibble",
+      "helper": "allocateCluster (the link from the previous cluster)",
+      "edit": "the link written into the previous cluster's cell drops that cell's reserved high 4 bits",
+      "target": "LONG[@fat_buf + buf_idx] := high_bits | (clstrNum & FAT32_ENTRY_MASK)  '  link to new cluster, preserve high bits",
+      "replacement": "LONG[@fat_buf + buf_idx] := (clstrNum & FAT32_ENTRY_MASK)  '  link to new cluster, preserve high bits",
+      "suites": {
+        "SD_RT_fatchain_tests": {
+          "must_fail": ["A file written across three clusters takes, links and ends its cells keeping each cell's high nibble, in both FATs"]
+        }
+      }
+    },
+    {
+      "name": "contiguous-link-drops-nibble",
+      "helper": "allocateContiguousChain (the link to the next cluster)",
+      "edit": "the link written into a run's cell drops that cell's reserved high 4 bits",
+      "target": "LONG[@fat_buf + buf_idx] := high_bits | ((clus + 1) & FAT32_ENTRY_MASK)   '  link to next cluster",
+      "replacement": "LONG[@fat_buf + buf_idx] := ((clus + 1) & FAT32_ENTRY_MASK)   '  link to next cluster",
+      "suites": {
+        "SD_RT_defrag_tests": {
+          "must_fail": ["createFileContiguous() links and ends its run keeping each cell's high nibble, in both FATs"]
+        }
+      }
+    },
+    {
+      "name": "contiguous-end-drops-nibble",
+      "helper": "allocateContiguousChain (the end-of-chain mark)",
+      "edit": "the end-of-chain mark written into a run's last cell drops that cell's reserved high 4 bits",
+      "target": "LONG[@fat_buf + buf_idx] := high_bits | FAT32_EOC_MARK                    '  end of chain",
+      "replacement": "LONG[@fat_buf + buf_idx] := FAT32_EOC_MARK                    '  end of chain",
+      "suites": {
+        "SD_RT_defrag_tests": {
+          "must_fail": ["createFileContiguous() links and ends its run keeping each cell's high nibble, in both FATs"]
+        }
+      }
+    },
+    {
+      "name": "create-sets-reserved-attribute-bits",
+      "helper": "do_create (the attribute byte of a new entry)",
+      "edit": "a created entry carries the top two attribute bits",
+      "target": "dirEntSetAttr(@entry_buffer, ATTR_ARCHIVE)          ' Archive attribute",
+      "replacement": "dirEntSetAttr(@entry_buffer, ATTR_ARCHIVE | $C0)          ' Archive attribute",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": ["A create writes zero in the reserved attribute bits, DIR_NTRes, DIR_CrtTimeTenth and DIR_LstAccDate, and the creation and write stamps from the clock"]
+        }
+      }
+    },
+    {
+      "name": "create-entry-image-not-cleared",
+      "helper": "searchDirectoryFor (the entry image a create starts from)",
+      "edit": "the staged entry starts from $A5 bytes instead of zeros, so the bytes a create does not set (NTRes, CrtTimeTenth, LstAccDate) are not zero",
+      "target": "    bytefill(@entry_buffer, 0, DIR_ENTRY_SIZE)\n    idx := 0",
+      "replacement": "    bytefill(@entry_buffer, $A5, DIR_ENTRY_SIZE)\n    idx := 0",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": ["A create writes zero in the reserved attribute bits, DIR_NTRes, DIR_CrtTimeTenth and DIR_LstAccDate, and the creation and write stamps from the clock"]
+        }
+      }
+    },
+    {
+      "name": "sync-replaces-attribute-byte",
+      "helper": "do_sync_h (the attribute byte of a written file's entry)",
+      "edit": "a sync writes the attribute byte as the archive bit alone, dropping the bits another system set",
+      "target": "BYTE[@dir_buf + h_dir_offset[handle] + DE_ATTR_OFFSET] |= ATTR_ARCHIVE",
+      "replacement": "BYTE[@dir_buf + h_dir_offset[handle] + DE_ATTR_OFFSET] := ATTR_ARCHIVE",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": ["A write, a rename and a move leave the reserved attribute bits, DIR_CrtTimeTenth, the creation stamp and DIR_LstAccDate as they were, and only the rename clears the lower-case display bits of DIR_NTRes"]
+        }
+      }
+    },
+    {
+      "name": "rename-replaces-attribute-byte",
+      "helper": "do_rename (the attribute byte of the renamed entry)",
+      "edit": "a rename writes the attribute byte as the archive bit alone",
+      "target": "BYTE[p_buf + DE_ATTR_OFFSET] |= ATTR_ARCHIVE",
+      "replacement": "BYTE[p_buf + DE_ATTR_OFFSET] := ATTR_ARCHIVE",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": ["A write, a rename and a move leave the reserved attribute bits, DIR_CrtTimeTenth, the creation stamp and DIR_LstAccDate as they were, and only the rename clears the lower-case display bits of DIR_NTRes"]
+        }
+      }
+    },
+    {
+      "name": "move-replaces-attribute-byte",
+      "helper": "do_movefile (the attribute byte of the moved entry)",
+      "edit": "a move gives the moved entry the archive bit alone",
+      "target": "dirEntSetAttr(@entry_buffer, dirEntAttr(@entry_buffer) | ATTR_ARCHIVE)",
+      "replacement": "dirEntSetAttr(@entry_buffer, ATTR_ARCHIVE)",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": ["A write, a rename and a move leave the reserved attribute bits, DIR_CrtTimeTenth, the creation stamp and DIR_LstAccDate as they were, and only the rename clears the lower-case display bits of DIR_NTRes"]
+        }
+      }
+    },
+    {
+      "name": "readdir-lists-hidden-entries",
+      "helper": "do_readdir (the entries readDirectory() skips)",
+      "edit": "readDirectory() no longer skips hidden entries",
+      "target": "if attrib & (ATTR_HIDDEN | ATTR_SYSTEM | ATTR_VOLUME_ID) == 0",
+      "replacement": "if attrib & (ATTR_SYSTEM | ATTR_VOLUME_ID) == 0",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": ["readDirectory() and readDirectoryHandle() list a visible file and skip a hidden one, and list it again once the bit is cleared"]
+        }
+      }
+    },
+    {
+      "name": "readdir-handle-lists-hidden-entries",
+      "helper": "do_read_dir_h (the entries readDirectoryHandle() skips)",
+      "edit": "readDirectoryHandle() no longer skips hidden entries",
+      "target": "if attrib & (ATTR_HIDDEN | ATTR_SYSTEM | ATTR_VOLUME_ID) <> 0",
+      "replacement": "if attrib & (ATTR_SYSTEM | ATTR_VOLUME_ID) <> 0",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": ["readDirectory() and readDirectoryHandle() list a visible file and skip a hidden one, and list it again once the bit is cleared"]
+        }
+      }
+    },
+    {
+      "name": "readdir-lists-every-entry",
+      "helper": "do_readdir (the entries readDirectory() skips)",
+      "edit": "readDirectory() lists every live entry, long-name entries and hidden ones included",
+      "target": "if attrib & (ATTR_HIDDEN | ATTR_SYSTEM | ATTR_VOLUME_ID) == 0",
+      "replacement": "if TRUE",
+      "suites": {
+        "SD_RT_file_ops_tests": {
+          "must_fail": ["readDirectory() and readDirectoryHandle() list a visible file and skip a hidden one, and list it again once the bit is cleared"]
+        },
+        "SD_RT_directory_tests": {
+          "must_fail": ["A create beside orphan long-name entries takes its own short name, lists under it, and leaves the long-name entry as it was"]
+        }
+      }
+    },
+    {
+      "name": "search-runs-past-end-marker",
+      "helper": "searchDirectoryFor (the end of the directory)",
+      "edit": "a lookup does not stop at a $00 entry",
+      "target": "if BYTE[p_name_83] == $00",
+      "replacement": "if BYTE[p_name_83] == $01",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": ["An entry planted after a $00 entry is not found, not listed, and not a child of the directory"]
+        }
+      }
+    },
+    {
+      "name": "readdir-runs-past-end-marker",
+      "helper": "do_readdir (the end of the directory)",
+      "edit": "readDirectory() does not stop at a $00 entry",
+      "target": "      if char == $00\n        quit                                            ' E_FILE_NOT_FOUND (default)",
+      "replacement": "      if char == $01\n        quit                                            ' E_FILE_NOT_FOUND (default)",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": ["An entry planted after a $00 entry is not found, not listed, and not a child of the directory"]
+        }
+      }
+    },
+    {
+      "name": "readdir-handle-runs-past-end-marker",
+      "helper": "do_read_dir_h (the end of the directory)",
+      "edit": "readDirectoryHandle() does not stop at a $00 entry",
+      "target": "      if char == $00\n        h_position[handle] := DIR_ENUM_ENDED",
+      "replacement": "      if char == $01\n        h_position[handle] := DIR_ENUM_ENDED",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": ["An entry planted after a $00 entry is not found, not listed, and not a child of the directory"]
+        }
+      }
+    },
+    {
+      "name": "empty-check-runs-past-end-marker",
+      "helper": "checkDirectoryEmpty (the end of the directory)",
+      "edit": "the emptiness check does not stop at a $00 entry, so an entry past it keeps the directory from being deleted",
+      "target": "    if ch == $00\n      quit                                              ' Terminator: nothing further exists",
+      "replacement": "    if ch == $01\n      quit                                              ' Terminator: nothing further exists",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": ["An entry planted after a $00 entry is not found, not listed, and not a child of the directory"]
+        }
+      }
+    },
+    {
+      "name": "create-skips-deleted-slots",
+      "helper": "searchDirectoryFor (the free slot a create takes)",
+      "edit": "only a $00 slot counts as free, so a create passes over a deleted entry",
+      "target": "(BYTE[p_name_83] == DIR_ENTRY_DELETED OR BYTE[p_name_83] == $00)",
+      "replacement": "(BYTE[p_name_83] == $00)",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": ["A create beside orphan long-name entries takes its own short name, lists under it, and leaves the long-name entry as it was"]
+        }
+      }
+    },
+    {
+      "name": "write-not-cut-at-cap",
+      "helper": "do_write_h (the cut at MAX_FILE_SIZE)",
+      "edit": "a write that would pass MAX_FILE_SIZE is not cut to the bytes that fit",
+      "target": "bCapped := count +> MAX_FILE_SIZE - h_position[handle]",
+      "replacement": "bCapped := FALSE",
+      "suites": {
+        "SD_RT_multihandle_tests": {
+          "must_fail": [
+            "A write that would pass MAX_FILE_SIZE is cut to the bytes that fit with E_FILE_TOO_LARGE, and a write at the cap accepts nothing",
+            "After the write at the cap only the bytes that fit changed on the media, and the entry holds MAX_FILE_SIZE"
+          ]
+        }
+      }
+    },
+    {
+      "name": "write-at-cap-not-refused",
+      "helper": "do_write_h (the refusal at MAX_FILE_SIZE)",
+      "edit": "a write with the position exactly at MAX_FILE_SIZE is not refused with E_FILE_TOO_LARGE (the comparison is exclusive)",
+      "target": "elseif h_position[handle] +>= MAX_FILE_SIZE",
+      "replacement": "elseif h_position[handle] +> MAX_FILE_SIZE",
+      "suites": {
+        "SD_RT_multihandle_tests": {
+          "must_fail": ["A write that would pass MAX_FILE_SIZE is cut to the bytes that fit with E_FILE_TOO_LARGE, and a write at the cap accepts nothing"]
+        }
+      }
+    },
+    {
+      "name": "format-jump-byte-wrong",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "writeVBR (BS_jmpBoot)",
+      "edit": "the second jump byte is $59, not $58",
+      "target": "buf[$01] := $58",
+      "replacement": "buf[$01] := $59",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["The boot sector starts EB 58 90 and names its formatter P2FMTER"]
+        }
+      }
+    },
+    {
+      "name": "format-oem-name-wrong",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "writeVBR (BS_OEMName)",
+      "edit": "the OEM name is not padded with a space",
+      "target": "bytemove(@buf + BPB_OEM_NAME, @\"P2FMTER \", 8)",
+      "replacement": "bytemove(@buf + BPB_OEM_NAME, @\"P2FMTERS\", 8)",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["The boot sector starts EB 58 90 and names its formatter P2FMTER"]
+        }
+      }
+    },
+    {
+      "name": "format-sectors-per-track-wrong",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "writeVBR (BPB_SecPerTrk)",
+      "edit": "62 sectors per track, not 63",
+      "target": "WORD[@buf + BPB_SEC_PER_TRACK] := 63",
+      "replacement": "WORD[@buf + BPB_SEC_PER_TRACK] := 62",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["The boot sector's geometry hints, hidden sectors, drive number, reserved bytes and file system type hold the formatter's values"]
+        }
+      }
+    },
+    {
+      "name": "format-heads-wrong",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "writeVBR (BPB_NumHeads)",
+      "edit": "254 heads, not 255",
+      "target": "WORD[@buf + BPB_NUM_HEADS] := 255",
+      "replacement": "WORD[@buf + BPB_NUM_HEADS] := 254",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["The boot sector's geometry hints, hidden sectors, drive number, reserved bytes and file system type hold the formatter's values"]
+        }
+      }
+    },
+    {
+      "name": "format-hidden-sectors-zero",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "writeVBR (BPB_HiddSec)",
+      "edit": "the hidden sector count is 0, not the partition's start sector",
+      "target": "LONG[@buf + BPB_HIDDEN_SECS] := partitionStart",
+      "replacement": "LONG[@buf + BPB_HIDDEN_SECS] := 0",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": [
+            "Hidden sectors match partition start",
+            "The boot sector's geometry hints, hidden sectors, drive number, reserved bytes and file system type hold the formatter's values"
+          ]
+        }
+      }
+    },
+    {
+      "name": "format-drive-number-wrong",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "writeVBR (BS_DrvNum)",
+      "edit": "the drive number is $00, not $80",
+      "target": "buf[BPB_DRIVE_NUM] := DRIVE_NUM_HDD",
+      "replacement": "buf[BPB_DRIVE_NUM] := 0",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["The boot sector's geometry hints, hidden sectors, drive number, reserved bytes and file system type hold the formatter's values"]
+        }
+      }
+    },
+    {
+      "name": "format-reserved1-set",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "writeVBR (BS_Reserved1)",
+      "edit": "BS_Reserved1 is 1, not 0",
+      "target": "buf[BPB_DRIVE_NUM + 1] := 0",
+      "replacement": "buf[BPB_DRIVE_NUM + 1] := 1",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["The boot sector's geometry hints, hidden sectors, drive number, reserved bytes and file system type hold the formatter's values"]
+        }
+      }
+    },
+    {
+      "name": "format-fs-type-wrong",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "writeVBR (BS_FilSysType)",
+      "edit": "the file system type string is cut short and padded wrongly after FAT32",
+      "target": "bytemove(@buf + BPB_FS_TYPE, @\"FAT32   \", 8)",
+      "replacement": "bytemove(@buf + BPB_FS_TYPE, @\"FAT32 X \", 8)",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["The boot sector's geometry hints, hidden sectors, drive number, reserved bytes and file system type hold the formatter's values"]
+        }
+      }
+    },
+    {
+      "name": "format-boot-reserved-not-zero",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "writeVBR (BPB_Reserved)",
+      "edit": "the boot sector buffer starts as $FF bytes, so the 12 reserved bytes it never sets are not zero",
+      "target": "    ' Clear buffer\n    bytefill(@buf, 0, sd.SECTOR_SIZE)\n\n    ' Jump instruction",
+      "replacement": "    ' Clear buffer\n    bytefill(@buf, $FF, sd.SECTOR_SIZE)\n\n    ' Jump instruction",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["The boot sector's geometry hints, hidden sectors, drive number, reserved bytes and file system type hold the formatter's values"]
+        }
+      }
+    },
+    {
+      "name": "format-fsinfo-reserved-not-zero",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "writeFSInfo (FSI_Reserved1, FSI_Reserved2)",
+      "edit": "the FSInfo buffer starts as $FF bytes, so its reserved areas are not zero",
+      "target": "    ' Clear buffer\n    bytefill(@buf, 0, sd.SECTOR_SIZE)\n\n    ' FSInfo signatures",
+      "replacement": "    ' Clear buffer\n    bytefill(@buf, $FF, sd.SECTOR_SIZE)\n\n    ' FSInfo signatures",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["FSInfo holds the cluster count less the root's cluster, a next-free hint of 3 and zero in its reserved areas"]
+        }
+      }
+    },
+    {
+      "name": "format-fsinfo-free-count-wrong",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "writeFSInfo (FSI_Free_Count)",
+      "edit": "the free count includes the root's cluster",
+      "target": "LONG[@buf + FSINFO_FREE_COUNT_OFF] := totalClusters - 1",
+      "replacement": "LONG[@buf + FSINFO_FREE_COUNT_OFF] := totalClusters",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["FSInfo holds the cluster count less the root's cluster, a next-free hint of 3 and zero in its reserved areas"]
+        }
+      }
+    },
+    {
+      "name": "format-fsinfo-hint-wrong",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "writeFSInfo (FSI_Nxt_Free)",
+      "edit": "the next-free hint names cluster 4, not 3",
+      "target": "LONG[@buf + FSINFO_NEXT_FREE_OFF] := 3",
+      "replacement": "LONG[@buf + FSINFO_NEXT_FREE_OFF] := 4",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["FSInfo holds the cluster count less the root's cluster, a next-free hint of 3 and zero in its reserved areas"]
+        }
+      }
+    },
+    {
+      "name": "format-backup-volume-id-differs",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "writeVBR (BS_VolID)",
+      "edit": "each boot sector takes a volume ID of its own, so the backup differs from the primary",
+      "target": "LONG[@buf + BPB_VOLUME_SERIAL] := volumeSerial",
+      "replacement": "LONG[@buf + BPB_VOLUME_SERIAL] := getct()",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["Backup VBR matches primary"]
+        }
+      }
+    },
+    {
+      "name": "format-fat0-media-byte-wrong",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "FAT32_MEDIA_TYPE (FAT[0])",
+      "edit": "FAT[0] carries media byte $F0, not the $F8 of the boot sector",
+      "target": "FAT32_MEDIA_TYPE    = $0FFFFFF8",
+      "replacement": "FAT32_MEDIA_TYPE    = $0FFFFFF0",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["FAT[0] media type entry"]
+        }
+      }
+    },
+    {
+      "name": "format-bpb-media-byte-wrong",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "MEDIA_TYPE_FIXED (BPB_Media)",
+      "edit": "the boot sector carries media byte $F0",
+      "target": "MEDIA_TYPE_FIXED    = $F8",
+      "replacement": "MEDIA_TYPE_FIXED    = $F0",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["Media type"]
+        }
+      }
+    },
+    {
+      "name": "format-cluster-size-table-wrong",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "calculateParameters (the cluster size of a volume up to 8 GB)",
+      "edit": "a volume up to 8 GB gets 16 sectors per cluster",
+      "target": "    if dataSectors +<= 16_777_216       ' <= 8GB\n        sectorsPerCluster := 8",
+      "replacement": "    if dataSectors +<= 16_777_216       ' <= 8GB\n        sectorsPerCluster := 16",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["A volume of 1,048,576 sectors uses 8 sectors per cluster, and its FAT has a cell for every cluster"]
+        }
+      }
+    },
+    {
+      "name": "format-fat-cells-two-bytes",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "calculateParameters (the FAT size)",
+      "edit": "the FAT is sized for 2-byte cells, so it has cells for half the clusters",
+      "target": "sectorsPerFat := (totalClusters * 4 + sd.SECTOR_SIZE - 1) +/ sd.SECTOR_SIZE",
+      "replacement": "sectorsPerFat := (totalClusters * 2 + sd.SECTOR_SIZE - 1) +/ sd.SECTOR_SIZE",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": [
+            "The whole-card volume's sectors per cluster follow the formatter's table, and its FAT has a cell for every cluster",
+            "A volume of 1,048,576 sectors uses 8 sectors per cluster, and its FAT has a cell for every cluster"
+          ]
+        }
+      }
+    },
+    {
+      "name": "format-cluster-minimum-exclusive",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "calculateParameters (the cluster minimum)",
+      "edit": "a volume of exactly 65,541 clusters is refused",
+      "target": "if totalClusters +>= sd.FAT32_MIN_CLUSTERS + FAT_TYPE_MARGIN and totalClusters +<= sd.FAT32_MAX_CLUSTERS - FAT_TYPE_MARGIN",
+      "replacement": "if totalClusters +> sd.FAT32_MIN_CLUSTERS + FAT_TYPE_MARGIN and totalClusters +<= sd.FAT32_MAX_CLUSTERS - FAT_TYPE_MARGIN",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["A volume of 65,540 clusters is refused and writes nothing, and one of 65,541 clusters is made with an aligned data area"]
+        }
+      }
+    },
+    {
+      "name": "format-cluster-minimum-one-low",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "calculateParameters (the cluster minimum)",
+      "edit": "a volume of 65,540 clusters is formatted",
+      "target": "if totalClusters +>= sd.FAT32_MIN_CLUSTERS + FAT_TYPE_MARGIN and totalClusters +<= sd.FAT32_MAX_CLUSTERS - FAT_TYPE_MARGIN",
+      "replacement": "if totalClusters +>= sd.FAT32_MIN_CLUSTERS + FAT_TYPE_MARGIN - 1 and totalClusters +<= sd.FAT32_MAX_CLUSTERS - FAT_TYPE_MARGIN",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["A volume of 65,540 clusters is refused and writes nothing, and one of 65,541 clusters is made with an aligned data area"]
+        }
+      }
+    },
+    {
+      "name": "format-cluster-margin-dropped",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "calculateParameters (the margin from the FAT16/FAT32 boundary)",
+      "edit": "the 16-cluster margin is dropped: a volume of 65,525 clusters or more is formatted, as the boundary value alone would allow",
+      "target": "if totalClusters +>= sd.FAT32_MIN_CLUSTERS + FAT_TYPE_MARGIN and totalClusters +<= sd.FAT32_MAX_CLUSTERS - FAT_TYPE_MARGIN",
+      "replacement": "if totalClusters +>= sd.FAT32_MIN_CLUSTERS and totalClusters +<= sd.FAT32_MAX_CLUSTERS - FAT_TYPE_MARGIN",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["A volume of 65,540 clusters is refused and writes nothing, and one of 65,541 clusters is made with an aligned data area"]
+        }
+      }
+    },
+    {
+      "name": "format-data-area-not-aligned",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "calculateParameters (the reserved sector count)",
+      "edit": "the reserved area is left at 32 sectors, so the data area starts wherever the FATs end",
+      "target": "    reservedSectors := RESERVED_SECTORS + ((sectorsPerCluster - ((RESERVED_SECTORS + 2 * sectorsPerFat) +// sectorsPerCluster)) +// sectorsPerCluster)",
+      "replacement": "    reservedSectors := RESERVED_SECTORS",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["A volume of 65,540 clusters is refused and writes nothing, and one of 65,541 clusters is made with an aligned data area"],
+          "also_expected": ["Reserved sectors are at least 32 and align the data area to the cluster size"]
+        }
+      }
+    },
+    {
+      "name": "format-writes-root-label-entry-for-no-label",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "initRootDirectory (the label entry)",
+      "edit": "the root directory gets a label entry even when the volume has no label",
+      "target": "    if not bNoLabel\n        ' Filename (11 bytes) = volume label",
+      "replacement": "    if TRUE\n        ' Filename (11 bytes) = volume label",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": [
+            "An empty label leaves the root without a label entry and writes NO NAME in both boot sectors",
+            "A label of spaces only is no label either"
+          ]
+        }
+      }
+    },
+    {
+      "name": "format-ignores-label-refusal",
+      "file": "src/UTILS/isp_format_utility.spin2",
+      "helper": "doFormat (the label check)",
+      "edit": "a label the driver refuses is formatted anyway: the formatter does not act on the label verdict",
+      "target": "    ok := (labelStatus == sd.SUCCESS)\n    if not ok\n        if labelBad <> 0\n            debug(",
+      "replacement": "    ok := TRUE\n    if not ok\n        if labelBad <> 0\n            debug(",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": [
+            "A label with a character a FAT name may not hold is refused and writes nothing",
+            "A label that starts with a space is refused and writes nothing"
+          ]
+        }
+      }
+    },
+    {
+      "name": "fsck-passes-over-size-without-cluster",
+      "file": "src/UTILS/isp_fsck_utility.spin2",
+      "helper": "fsckScanDir (a file with a size and no first cluster)",
+      "edit": "a file entry with a size and first cluster 0 is not reported",
+      "target": "                    if startClus == 0\n                        if fSize <> 0",
+      "replacement": "                    if startClus == 0\n                        if FALSE",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["fsck reports an entry with a size and no first cluster as an error and leaves the entry as it is"]
+        }
+      }
+    },
+    {
+      "name": "fsck-leaves-link-below-two",
+      "file": "src/UTILS/isp_fsck_utility.spin2",
+      "helper": "fsckValidateChain (a link of 0 or 1)",
+      "edit": "a chain whose next link is below 2 is reported but not ended",
+      "target": "writeFAT(clus, sd.FAT32_EOC_MARK)\n                fifo.putFmt3(@\"  %s: chain unterminated",
+      "replacement": "clus := clus\n                fifo.putFmt3(@\"  %s: chain unterminated",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["fsck ends a chain whose next link is 0, 1 or past the last cluster, and reports a cycle and a cross-link as errors"]
+        }
+      }
+    },
+    {
+      "name": "fsck-leaves-link-past-volume",
+      "file": "src/UTILS/isp_fsck_utility.spin2",
+      "helper": "fsckValidateChain (a link past the last cluster)",
+      "edit": "a chain that leaves the volume is reported but not ended",
+      "target": "writeFAT(clus, sd.FAT32_EOC_MARK)\n                    fifo.putFmt3(@\"  %s: chain leaves the volume",
+      "replacement": "clus := clus\n                    fifo.putFmt3(@\"  %s: chain leaves the volume",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["fsck ends a chain whose next link is 0, 1 or past the last cluster, and reports a cycle and a cross-link as errors"]
+        }
+      }
+    },
+    {
+      "name": "fsck-passes-over-cross-link",
+      "file": "src/UTILS/isp_fsck_utility.spin2",
+      "helper": "fsckValidateChain (a cluster two chains reach)",
+      "edit": "a cluster already marked by another chain, or by this one, is not reported",
+      "target": "        if testBit(clus)\n            if currentWindow == 0\n                fifo.putFmt1(@\"  ERROR: Cross-linked cluster %u\", clus)",
+      "replacement": "        if FALSE\n            if currentWindow == 0\n                fifo.putFmt1(@\"  ERROR: Cross-linked cluster %u\", clus)",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["fsck ends a chain whose next link is 0, 1 or past the last cluster, and reports a cycle and a cross-link as errors"]
+        }
+      }
+    },
+    {
+      "name": "fsck-frees-bad-cluster",
+      "file": "src/UTILS/isp_fsck_utility.spin2",
+      "helper": "fsckPass3Window (the bad-cluster mark)",
+      "edit": "the lost-cluster pass frees an unreferenced cluster that is marked bad",
+      "target": "if fatVal <> FAT_BAD",
+      "replacement": "if TRUE",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["fsck frees a lost cluster in both FATs and leaves an unreferenced bad-cluster mark"]
+        }
+      }
+    },
+    {
+      "name": "fsck-keeps-lost-cluster",
+      "file": "src/UTILS/isp_fsck_utility.spin2",
+      "helper": "fsckPass3Window (freeing a lost cluster)",
+      "edit": "a lost cluster is counted but not freed",
+      "target": "writeFAT(clus, FAT_FREE)\n                    v_lostCount++",
+      "replacement": "clus := clus\n                    v_lostCount++",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["fsck frees a lost cluster in both FATs and leaves an unreferenced bad-cluster mark"]
+        }
+      }
+    },
+    {
+      "name": "fsck-geometry-failure-no-verdict",
+      "file": "src/UTILS/isp_fsck_utility.spin2",
+      "helper": "runFsck (the verdict of a run whose geometry cannot be read)",
+      "edit": "a run that cannot read the boot record ends without its STATUS line, as it did before the verdict was added",
+      "target": "fifo.put(@\"The volume could not be checked -- see the errors above.\")\n            fifo.put(@\"STATUS: ERRORS REMAIN\")",
+      "replacement": "fifo.put(@\"The volume could not be checked -- see the errors above.\")",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": [
+            "The audit refuses an MBR whose boot signature is cleared with the verdict ERRORS REMAIN, before any pass, and writes nothing",
+            "The audit ends a run whose MBR cannot be read with the verdict ERRORS REMAIN, and writes nothing",
+            "The audit ends a run whose VBR cannot be read with the verdict ERRORS REMAIN, and writes nothing"
+          ]
+        }
+      }
+    },
+    {
+      "name": "fsck-mbr-read-error-not-counted",
+      "file": "src/UTILS/isp_fsck_utility.spin2",
+      "helper": "readGeometry (the MBR read failure)",
+      "edit": "a failed read of the MBR is reported but not counted as an error, so the run can read as clean on its own count",
+      "target": "fifo.putFmt1(@\"  ERROR: MBR (sector 0) read failed, status %d\", rdStatus)\n        v_errorCount++",
+      "replacement": "fifo.putFmt1(@\"  ERROR: MBR (sector 0) read failed, status %d\", rdStatus)",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["The audit ends a run whose MBR cannot be read with the verdict ERRORS REMAIN, and writes nothing"]
+        }
+      }
+    },
+    {
+      "name": "fsck-vbr-read-error-not-counted",
+      "file": "src/UTILS/isp_fsck_utility.spin2",
+      "helper": "readGeometry (the VBR read failure)",
+      "edit": "a failed read of the VBR is reported but not counted as an error, so the run can read as clean on its own count",
+      "target": "fifo.putFmt1(@\"  ERROR: VBR read failed, status %d\", rdStatus)\n            v_errorCount++",
+      "replacement": "fifo.putFmt1(@\"  ERROR: VBR read failed, status %d\", rdStatus)",
+      "suites": {
+        "SD_RT_format_tests": {
+          "must_fail": ["The audit ends a run whose VBR cannot be read with the verdict ERRORS REMAIN, and writes nothing"]
+        }
+      }
+    }
+  ]
+}

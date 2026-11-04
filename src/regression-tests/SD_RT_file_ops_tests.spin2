@@ -51,6 +51,30 @@ CON
      ' FAT32 on-disk offsets for the raw FSInfo reads (FAT32 specification).
      BPB_FSINFO_OFFSET     = 48             ' boot sector: FSInfo's sector, relative to the boot sector
      FSI_FREE_COUNT_OFFSET = 488            ' FSInfo: free cluster count
+     LOST_NIBBLE           = $B000_0000     ' reserved high 4 bits planted on a lost cluster's FAT cell
+
+     ' Entry-field group: directory entry byte offsets (FAT32 specification) and the values planted
+     ' in the bytes a file operation does not own
+     DE_NTRES              = 12             ' DIR_NTRes
+     DE_CRT_TENTH          = 13             ' DIR_CrtTimeTenth
+     DE_CRT_TIME           = 14             ' DIR_CrtTime
+     DE_CRT_DATE           = 16             ' DIR_CrtDate
+     DE_ACC_DATE           = 18             ' DIR_LstAccDate
+     DE_WRT_DATE           = 24             ' DIR_WrtDate
+     DE_FILESIZE           = 28             ' DIR_FileSize
+     DE_STAMP_BYTES        = 9              ' bytes 11 to 19: attribute through last access date
+     ATTR_RESERVED_BITS    = $C0            ' the top two bits of DIR_Attr, reserved
+     EF_NTRES              = $19            ' planted DIR_NTRes: the two lower-case display bits ($18) and bit 0
+     EF_NTRES_RENAMED      = $01            ' what a rename leaves of it: the display bits cleared, bit 0 kept
+     DE_AFTER_NTRES_BYTES  = 7              ' bytes 13 to 19: CrtTimeTenth through last access date
+     EF_CRT_TENTH          = $7B            ' planted DIR_CrtTimeTenth
+     EF_CRT_TIME           = $6C21          ' planted DIR_CrtTime
+     EF_CRT_DATE           = $4A8F          ' planted DIR_CrtDate
+     EF_ACC_DATE           = $5C70          ' planted DIR_LstAccDate
+     EF_APPEND_BYTES       = 600            ' bytes written to the planted file
+     EF_CREATE_DATE        = $5C6F          ' FAT date of 2026-03-15: (2026 - 1980) << 9 | 3 << 5 | 15
+     EF_CREATE_TIME        = $73C0          ' FAT time of 14:30:00: 14 << 11 | 30 << 5
+     EF_WRITE_DATE         = $5C82          ' FAT date of 2026-04-02
 
 ' Enable raw sector access and debug methods for diagnostic tests
 ' TEST_HOOKS powers the cluster-0 fixture (setTestInvalidateCaches,
@@ -92,7 +116,11 @@ testfile2       BYTE    "RTFILE2.BIN", 0
 testfile3       BYTE    "RTFILE3.DAT", 0
 renamedFile     BYTE    "RENAMED.TXT", 0
 twelveCharFile  BYTE    "DATALOG1.TXT", 0
-testContent1    BYTE    "Hello, SD Card!", 0
+pathFile1       BYTE    "RTPATH1.TXT", 0                ' rename() to a path: the last component names the entry
+pathFile2       BYTE    "RTPATH2.TXT", 0
+emptyName       BYTE    0                               ' the empty path
+sfnTestfile1    BYTE    "RTFILE1 TXT"                   ' testfile1 as it sits in a directory entry
+testContent1   BYTE    "Hello, SD Card!", 0
 testContent2    BYTE    "This is test content for file operations.", 0
 testdir1        BYTE    "RTDIR1", 0
 nonexistent     BYTE    "NOEXIST.TXT", 0
@@ -120,8 +148,141 @@ czOfs           LONG    0
 czOrigHi        WORD    0
 czOrigLo        WORD    0
 
+' Archive-bit group: fixture names, their on-disk forms for the raw scan, and where the
+' entry last found by findRootEntryRaw() sits.
+arcFile         BYTE    "RTARC1.TXT", 0
+arcRenamed      BYTE    "RTARC2.TXT", 0
+arcDir          BYTE    "RTARCD1", 0
+arcDirRenamed   BYTE    "RTARCD2", 0
+sfnArcFile      BYTE    "RTARC1  TXT"
+sfnArcRenamed   BYTE    "RTARC2  TXT"
+sfnArcDirRenamed BYTE   "RTARCD2    "
+arcSec          LONG    -1
+arcOfs          LONG    0
+
 ' Raw FAT and FSInfo reads by the lost-cluster helpers.
 fatScratch      BYTE    0[sd.SECTOR_SIZE]
+
+' Name-rule group: names a create or rename must refuse whole. Each is NUL ended; a byte that
+' cannot be typed in a string is written as a number.
+nrLongBase      BYTE    "123456789.TXT", 0              ' nine characters before the dot
+nrLongExt       BYTE    "ABC.TEXT", 0                   ' four after it
+nrTwoDots       BYTE    "A.B.C", 0
+nrTrailDots     BYTE    "NAME..", 0
+nrAdjacentDots  BYTE    "A..B", 0
+nrDatalogger    BYTE    "datalogger01.csv", 0           ' the old driver stored this as DATALOGG.ER0
+nrNineNoDot     BYTE    "ABCDEFGHI", 0
+nrQuote         BYTE    "A", $22, "B.TXT", 0
+nrStar          BYTE    "A*B.TXT", 0
+nrPlus          BYTE    "A+B.TXT", 0
+nrComma         BYTE    "A,B.TXT", 0
+nrColon         BYTE    "A:B.TXT", 0
+nrSemicolon     BYTE    "A;B.TXT", 0
+nrLess          BYTE    "A<B.TXT", 0
+nrEqual         BYTE    "A=B.TXT", 0
+nrGreater       BYTE    "A>B.TXT", 0
+nrQuery         BYTE    "A?B.TXT", 0
+nrLBracket      BYTE    "A[B.TXT", 0
+nrBackslash     BYTE    "A\B.TXT", 0
+nrRBracket      BYTE    "A]B.TXT", 0
+nrBar           BYTE    "A|B.TXT", 0
+nrExtStar       BYTE    "AB.T*T", 0                     ' a forbidden character in the extension
+nrCtl01         BYTE    "A", $01, "B.TXT", 0
+nrCtl1F         BYTE    "A", $1F, "B.TXT", 0
+nrLeadSpace     BYTE    " AB.TXT", 0
+
+' Names an entry may carry, and the 11 bytes each is stored as
+nrOkMax         BYTE    "ABCDEFGH.XYZ", 0
+sfnOkMax        BYTE    "ABCDEFGHXYZ"
+nrOkLower       BYTE    "a.b", 0
+sfnOkLower      BYTE    "A       B  "
+nrOkTrailDot    BYTE    "foo.", 0                       ' fatgen103: "foo." -> "FOO        "
+sfnOkTrailDot   BYTE    "FOO        "
+nrOkSpace       BYTE    "A B.TXT", 0                    ' a space inside the name is legal, only the first may not be
+sfnOkSpace      BYTE    "A B     TXT"
+nrOkPunct       BYTE    "$#@!%&().~^-", 0
+sfnOkPunct      BYTE    "$#@!%&()~^-"
+nrOkHigh        BYTE    "X", $7F, $82, ".TXT", 0        ' bytes above $7E are not in the forbidden list
+sfnOkHigh       BYTE    "X", $7F, $82, "     TXT"
+nrDirLower      BYTE    "lowdir", 0
+sfnDirLower     BYTE    "LOWDIR     "
+nrRenameTo      BYTE    "newname.ext", 0
+sfnRenameTo     BYTE    "NEWNAME EXT"
+nrDots          LONG    0                               ' countVisibleEntries() reports its dot-named entries here
+
+' A file whose stored name carries a character an earlier driver let through, and that must
+' still be found by that name
+nrAxb           BYTE    "AXB.TXT", 0
+sfnAxb          BYTE    "AXB     TXT"
+nrAplusB        BYTE    "A+B.TXT", 0
+
+' Long name looked up, and the 8.3 entry it used to be cut to
+nrCutName       BYTE    "DATALOGG.ER0", 0
+nrEightNoDot    BYTE    "ABCDEFGH", 0
+nrOkText        BYTE    "ok!!", 0
+
+' $E5 group: the name starts with the byte $E5 (stored on the card as $05); the 10 bytes after it
+kanjiName       BYTE    $E5, "ANJI.TXT", 0
+kanjiTail       BYTE    "ANJI   TXT"
+kanjiPlain      BYTE    "PLAIN.TXT", 0
+kanjiText       BYTE    "kanji content!!", 0
+
+' Name-shape group: a file whose stored name has a space inside it, a directory with an
+' extension, and a file with no extension
+fnTmpName       BYTE    "RTFNM1.TXT", 0
+sfnFnTmp        BYTE    "RTFNM1  TXT"
+sfnFnSpace      BYTE    "MY FILE TXT"                   ' the name field "MY FILE " (padded to 8) and the extension "TXT"
+fnSpaceName     BYTE    "MY FILE.TXT", 0                ' what fileName() must return for it
+fnDirName       BYTE    "RTFND1", 0
+sfnFnDir        BYTE    "RTFND1     "
+sfnFnDirExt     BYTE    "RTFND1  EXT"                   ' the directory as stored once its blank extension field is given a value
+fnDirExtName    BYTE    "RTFND1.EXT", 0
+fnPlainName     BYTE    "RTFNP1", 0
+
+' Move-by-stored-name group: the destination, a source named with a space inside and the same
+' name already in the destination, and a source stored under a name with a character a create
+' refuses
+mvDirName       BYTE    "RTMVD", 0
+sfnMvDir        BYTE    "RTMVD      "
+mvSrcA          BYTE    "RTMVA.TXT", 0
+sfnMvA          BYTE    "RTMVA   TXT"
+mvDupPath       BYTE    "RTMVD/RTMVA.TXT", 0
+mvDupSpacePath  BYTE    "RTMVD/MY FILE.TXT", 0
+mvSrcB          BYTE    "RTMVB.TXT", 0
+sfnMvB          BYTE    "RTMVB   TXT"
+sfnLegacy       BYTE    "A+B     TXT"                   ' a name an earlier driver let through: '+' is forbidden in a new name
+legacyName      BYTE    "A+B.TXT", 0
+legacyMovedPath BYTE    "RTMVD/A+B.TXT", 0
+mvEntryBefore   BYTE    0[sd.DIR_ENTRY_SIZE]            ' the source entry as planted
+mvDupBefore     BYTE    0[sd.DIR_ENTRY_SIZE]            ' the destination's entry as planted
+
+' Read-only group and no-cluster group
+roName          BYTE    "RTRO.TXT", 0
+sfnRo           BYTE    "RTRO    TXT"
+roEntryBefore   BYTE    0[sd.DIR_ENTRY_SIZE]
+ncName          BYTE    "RTNC.TXT", 0
+sfnNc           BYTE    "RTNC    TXT"
+neName          BYTE    "RTNE.TXT", 0
+ncEntryBefore   BYTE    0[sd.DIR_ENTRY_SIZE]
+
+' Entry-field group: a file whose entry carries bytes the driver does not own, the name it is
+' renamed to, and the hidden/visible pair for the listing test
+efName          BYTE    "RTEFLD.TXT", 0
+sfnEf           BYTE    "RTEFLD  TXT"
+efRenamed       BYTE    "RTEFLD2.TXT", 0
+sfnEfRenamed    BYTE    "RTEFLD2 TXT"
+efMovedPath     BYTE    "RTMVD/RTEFLD2.TXT", 0
+efShownName     BYTE    "RTHSHOW.TXT", 0
+sfnEfShown      BYTE    "RTHSHOW TXT"
+efHiddenName    BYTE    "RTHHID.TXT", 0
+sfnEfHidden     BYTE    "RTHHID  TXT"
+efEntryBefore   BYTE    0[sd.DIR_ENTRY_SIZE]            ' the planted entry before the write, rename and move
+
+' Empty-create group
+emName          BYTE    "EMPTY.DAT", 0
+sfnEmpty        BYTE    "EMPTY   DAT"
+emBuf           BYTE    0[600]
+emBuf_guard     BYTE    0[16]
 
 CON { suite cog }
 
@@ -173,7 +334,7 @@ PRI runSuiteBody()
     utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
     suite_done := 1
 
-PRI runTests() | result, handle, hndl1, hndl2, hndl3, fileSize, bytesWritten, bytesRead, root_sec, idx, d_sec, d_buftype, d_token, d_b0, d_b1, d_b2, d_b3, d_pbuf, d_bef0, d_bef1, d_bef2, d_bef3, d_spi, freeAtCzero, hiddenCluster
+PRI runTests() | bNibble, result, handle, hndl1, hndl2, hndl3, fileSize, bytesWritten, bytesRead, root_sec, idx, d_sec, d_buftype, d_token, d_b0, d_b1, d_b2, d_b3, d_pbuf, d_bef0, d_bef1, d_bef2, d_bef3, d_spi, freeAtCzero, hiddenCluster, entriesBefore, entriesAfter, dotsBefore, dotsAfter
 '' Main entry point for file operations regression tests
 ''
 '' Tests file create, open, close, delete, rename
@@ -509,6 +670,125 @@ PRI runTests() | result, handle, hndl1, hndl2, hndl3, fileSize, bytesWritten, by
         utils.evaluateSubValue(-1, @"size preserved (file unreadable)", strsize(@testContent1))
     sd.deleteFile(@twelveCharFile)
 
+    ' A new name that converts to a blank first character, or to the dot entries' own
+    ' names, is not a file name. The root has no ".." entry to collide with, so before the
+    ' refusal each of these was accepted and wrote a directory entry nothing could find.
+    utils.startTest(@"rename() to a name that is not a file name is refused")
+    utils.setCheckCountPerTest(5)
+    sd.deleteFile(@testfile1)                           ' standalone armor: no survivor of an earlier group
+    handle := sd.createFileNew(@testfile1)
+    if handle >= 0
+        sd.writeHandle(handle, @testContent1, strsize(@testContent1))
+        sd.closeFileHandle(handle)
+    result := sd.rename(@testfile1, @"..")
+    restoreIfRenamed(result)                            ' an accepted rename is put back so the next case starts from the file
+    utils.evaluateSubValue(result, @"rename() to ..", sd.E_INVALID_PARAM)
+    result := sd.rename(@testfile1, @".")
+    restoreIfRenamed(result)
+    utils.evaluateSubValue(result, @"rename() to .", sd.E_INVALID_PARAM)
+    result := sd.rename(@testfile1, @".HID")
+    restoreIfRenamed(result)
+    utils.evaluateSubValue(result, @"rename() to a leading-dot name", sd.E_INVALID_PARAM)
+    result := sd.rename(@testfile1, @"ABC/")
+    restoreIfRenamed(result)
+    utils.evaluateSubValue(result, @"rename() to an empty last component", sd.E_INVALID_PARAM)
+    handle := sd.openFileRead(@testfile1)               ' every refusal leaves the file under its own name
+    utils.evaluateSubBool(handle >= 0, @"file still opens under its old name", true)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+    sd.deleteFile(@testfile1)
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+
+    ' A rename keeps the entry in its own directory, so a path in the new name is reduced to
+    ' its last component, and that component alone is judged. A doubled "/" leaves the
+    ' component after it intact, and a bare "/" has an empty last component.
+    utils.startTest(@"rename() judges only the last component of a path in the new name")
+    utils.setCheckCountPerTest(7)
+    sd.deleteFile(@testfile1)                           ' standalone armor: no survivor of an earlier group
+    sd.deleteFile(@pathFile1)
+    sd.deleteFile(@pathFile2)
+    handle := sd.createFileNew(@testfile1)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+    result := sd.rename(@testfile1, @"/NODIR/RTPATH1.TXT")
+    utils.evaluateSubValue(result, @"rename() to /NODIR/RTPATH1.TXT", sd.SUCCESS)
+    handle := sd.openFileRead(@pathFile1)               ' the file stayed in this directory under the last component
+    utils.evaluateSubBool(handle >= 0, @"the file opens as RTPATH1.TXT here", true)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+    result := sd.rename(@pathFile1, @"SUB//RTPATH2.TXT")
+    utils.evaluateSubValue(result, @"rename() to SUB//RTPATH2.TXT", sd.SUCCESS)
+    handle := sd.openFileRead(@pathFile2)
+    utils.evaluateSubBool(handle >= 0, @"the file opens as RTPATH2.TXT here", true)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+    utils.evaluateSubValue(sd.openFileRead(@pathFile1), @"the previous name is gone", sd.E_FILE_NOT_FOUND)
+    result := sd.rename(@pathFile2, @"/")
+    utils.evaluateSubValue(result, @"rename() to / has an empty last component", sd.E_INVALID_PARAM)
+    handle := sd.openFileRead(@pathFile2)               ' the refusal leaves the file under its own name
+    utils.evaluateSubBool(handle >= 0, @"the file still opens as RTPATH2.TXT", true)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+    sd.deleteFile(@pathFile2)
+    sd.deleteFile(@pathFile1)
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+
+    ' The same names are refused on every create path, before anything is searched for or
+    ' written. openFileWrite() opens an existing file and never creates, so it only has to
+    ' fail and leave the directory alone. The root has no ".." entry, so a create that went
+    ' through used to add one.
+    utils.startTest(@"A create with a name that is not a file name is refused and writes nothing")
+    utils.setCheckCountPerTest(14)
+    entriesBefore := countVisibleEntries(@dotsBefore)
+    utils.evaluateSubValue(createNameRefused(@".."), @"create paths refuse ..", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(createNameRefused(@"."), @"create paths refuse .", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(createNameRefused(@".HID"), @"create paths refuse a leading-dot name", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(createNameRefused(@"ABC/"), @"create paths refuse an empty last component", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(createNameRefused(@emptyName), @"create paths refuse the empty name", sd.E_INVALID_PARAM)
+    handle := sd.createFileNew(@"/..")
+    if handle >= 0
+        sd.closeFileHandle(handle)                      ' an accepted create hands back a handle; give it back
+    utils.evaluateSubValue(handle, @"createFileNew() refuses /..", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(sd.newDirectory(@"/ABC/"), @"newDirectory() refuses /ABC/", sd.E_INVALID_PARAM)
+    handle := sd.openFileWrite(@"..")
+    if handle >= 0
+        sd.closeFileHandle(handle)
+    utils.evaluateSubBool(handle < 0, @"openFileWrite() of .. fails", true)
+    handle := sd.openFileWrite(@".")
+    if handle >= 0
+        sd.closeFileHandle(handle)
+    utils.evaluateSubBool(handle < 0, @"openFileWrite() of . fails", true)
+    handle := sd.openFileWrite(@".HID")
+    if handle >= 0
+        sd.closeFileHandle(handle)
+    utils.evaluateSubBool(handle < 0, @"openFileWrite() of .HID fails", true)
+    entriesAfter := countVisibleEntries(@dotsAfter)
+    utils.evaluateSubValue(entriesAfter, @"the directory lists the same entries", entriesBefore)
+    utils.evaluateSubValue(dotsAfter, @"no dot-named entry appeared", dotsBefore)
+    utils.evaluateSubValue(sd.changeDirectory(@".."), @"the root still has no .. to enter", sd.E_FILE_NOT_FOUND)
+    undoBadNameEntries(0)                               ' a driver that accepted any of these names leaves the root as it was found
+    sd.deleteFile(@testfile1)
+    handle := sd.createFileNew(@testfile1)              ' a normal create beside them still works
+    utils.evaluateSubBool(handle >= 0, @"a normal create in the same directory succeeds", true)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+    sd.deleteFile(@testfile1)
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+
+    archiveBitGroup()
+    nameRulesGroup()
+    kanjiNameGroup()
+    emptyCreateGroup()
+    fileNameShapeGroup()
+    moveByStoredNameGroup()
+    readOnlyGroup()
+    noClusterReadGroup()
+    entryFieldsGroup()
+    hiddenListingGroup()
+
     ' ----------------------------------
     ' TEST GROUP: Multiple file creation
     ' ----------------------------------
@@ -584,26 +864,26 @@ PRI runTests() | result, handle, hndl1, hndl2, hndl3, fileSize, bytesWritten, by
     utils.startTest(@"Read from all 3 and verify correct data")
     utils.setCheckCountPerTest(3)
 
+    bytefill(@readBuffer, 0, 128)                                               ' a handle that failed to open leaves the buffer empty, and its check still scores
     if hndl1 >= 0
-        bytefill(@readBuffer, 0, 128)
         utils.initGuard(@readBuffer_guard)
         bytesRead := sd.readHandle(hndl1, @readBuffer, 14)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSubBool(strcomp(@readBuffer, @"File 1 content"), @"file1 content", true)
+    utils.evaluateSubBool(strcomp(@readBuffer, @"File 1 content"), @"file1 content", true)
 
+    bytefill(@readBuffer, 0, 128)
     if hndl2 >= 0
-        bytefill(@readBuffer, 0, 128)
         utils.initGuard(@readBuffer_guard)
         bytesRead := sd.readHandle(hndl2, @readBuffer, 14)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSubBool(strcomp(@readBuffer, @"File 2 content"), @"file2 content", true)
+    utils.evaluateSubBool(strcomp(@readBuffer, @"File 2 content"), @"file2 content", true)
 
+    bytefill(@readBuffer, 0, 128)
     if hndl3 >= 0
-        bytefill(@readBuffer, 0, 128)
         utils.initGuard(@readBuffer_guard)
         bytesRead := sd.readHandle(hndl3, @readBuffer, 14)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSubBool(strcomp(@readBuffer, @"File 3 content"), @"file3 content", true)
+    utils.evaluateSubBool(strcomp(@readBuffer, @"File 3 content"), @"file3 content", true)
 
     ' Close all handles
     if hndl1 >= 0
@@ -656,13 +936,14 @@ PRI runTests() | result, handle, hndl1, hndl2, hndl3, fileSize, bytesWritten, by
         sd.writeHandle(handle, @"1234567890", 10)
         sd.closeFileHandle(handle)
     handle := sd.openFileRead(@"A")
+    bytesRead := -1                                                             ' an open that failed reads nothing, and still scores the check
     if handle >= 0
         bytefill(@readBuffer, 0, 128)
         utils.initGuard(@readBuffer_guard)
         bytesRead := sd.readHandle(handle, @readBuffer, 10)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSubValue(bytesRead, @"read 10 bytes", 10)
         sd.closeFileHandle(handle)
+    utils.evaluateSubValue(bytesRead, @"read 10 bytes", 10)
     result := sd.deleteFile(@"A")
     utils.evaluateSubValue(result, @"delete 'A'", sd.SUCCESS)
     utils.showSubTestResults()
@@ -678,13 +959,14 @@ PRI runTests() | result, handle, hndl1, hndl2, hndl3, fileSize, bytesWritten, by
         sd.writeHandle(handle, @"1234567890", 10)
         sd.closeFileHandle(handle)
     handle := sd.openFileRead(@"12345678.123")
+    bytesRead := -1                                                             ' an open that failed reads nothing, and still scores the check
     if handle >= 0
         bytefill(@readBuffer, 0, 128)
         utils.initGuard(@readBuffer_guard)
         bytesRead := sd.readHandle(handle, @readBuffer, 10)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSubValue(bytesRead, @"read 10 bytes", 10)
         sd.closeFileHandle(handle)
+    utils.evaluateSubValue(bytesRead, @"read 10 bytes", 10)
     result := sd.deleteFile(@"12345678.123")
     utils.evaluateSubValue(result, @"delete max name", sd.SUCCESS)
     utils.showSubTestResults()
@@ -720,13 +1002,14 @@ PRI runTests() | result, handle, hndl1, hndl2, hndl3, fileSize, bytesWritten, by
         sd.writeHandle(handle, @"1234567890", 10)
         sd.closeFileHandle(handle)
     handle := sd.openFileRead(@"NOEXT")
+    bytesRead := -1                                                             ' an open that failed reads nothing, and still scores the check
     if handle >= 0
         bytefill(@readBuffer, 0, 128)
         utils.initGuard(@readBuffer_guard)
         bytesRead := sd.readHandle(handle, @readBuffer, 10)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSubValue(bytesRead, @"read 10 bytes", 10)
         sd.closeFileHandle(handle)
+    utils.evaluateSubValue(bytesRead, @"read 10 bytes", 10)
     result := sd.deleteFile(@"NOEXT")
     utils.evaluateSubValue(result, @"delete NOEXT", sd.SUCCESS)
     utils.showSubTestResults()
@@ -741,8 +1024,9 @@ PRI runTests() | result, handle, hndl1, hndl2, hndl3, fileSize, bytesWritten, by
     ' (idiom established by SD_RT_directory_tests' makeClusterZeroFile); the
     ' append must lazily allocate a real first cluster, publish it to the
     ' on-disk entry, and the data must read back.
-    ' THE HIDDEN CLUSTER: fabrication hides the cluster createFileNew() gave the
-    ' file, and a SUCCESSFUL lazy append gives the entry a NEW cluster, so the
+    ' THE HIDDEN CLUSTER: fabrication hides the cluster the fixture's first byte gave the
+    ' file (createFileNew() itself leaves the entry at cluster 0), and a SUCCESSFUL lazy
+    ' append gives the entry a NEW cluster, so the
     ' delete frees the new one and nothing reaches the hidden one. Its number is
     ' the one the patch saved; after the delete the group asserts by raw FAT read
     ' that exactly it is still allocated, returns it with debugFreeLostCluster(),
@@ -804,7 +1088,9 @@ PRI runTests() | result, handle, hndl1, hndl2, hndl3, fileSize, bytesWritten, by
     czSec := -1                                                                 ' happy path never restores (see the hidden-cluster note above)
 
     if result
+        bNibble := plantFatNibble(hiddenCluster, LOST_NIBBLE)                  ' a reserved high nibble on the lost cluster's cell, in both FATs
         reclaimLostCluster(@"Fabrication left exactly the hidden cluster allocated", hiddenCluster, sd.FAT32_EOC_MARK)
+        lostClusterKeepsNibble(hiddenCluster, bNibble)
 
     utils.startTest(@"Disk-full during lazy allocation fails closed")
     utils.setCheckCountPerTest(4)
@@ -876,12 +1162,249 @@ PRI runTests() | result, handle, hndl1, hndl2, hndl3, fileSize, bytesWritten, by
     debug(" ")
     debug("* File Operations Tests Complete")
 
+PRI countVisibleEntries(pDotted) : count | pEntry
+' Count the entries readDirectory() lists in the current directory, and report in LONG[pDotted]
+' how many of them carry a name starting with a dot.
+'
+' @param pDotted - Address of a long that receives the count of dot-named entries
+' @returns count - Entries listed
+
+    count := 0
+    LONG[pDotted] := 0
+    repeat
+        pEntry := sd.readDirectory(count)
+        if pEntry == 0
+            quit
+        if BYTE[pEntry] == "."
+            LONG[pDotted]++
+        count++
+
+PRI createNameRefused(pName) : status | handle
+' Try every create path on one name and report the first status that is not the refusal.
+' Each must return E_INVALID_PARAM; a path that created something returns that result instead.
+'
+' @param pName - The name to try
+' @returns status - E_INVALID_PARAM when createFileNew(), newDirectory() and createFileContiguous()
+'                   all refused; otherwise the first other value returned
+' @local handle - createFileNew() / createFileContiguous() result
+
+    status := sd.E_INVALID_PARAM
+    handle := sd.createFileNew(pName)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+        return 0
+    elseif handle <> sd.E_INVALID_PARAM
+        return handle
+    handle := sd.newDirectory(pName)
+    if handle <> sd.E_INVALID_PARAM
+        return handle
+    handle := sd.createFileContiguous(pName, 4096)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+        return 0
+    elseif handle <> sd.E_INVALID_PARAM
+        return handle
+
+PRI undoBadNameEntries(pRestoreSfn) : changed | rootSec, secIdx, entryOfs, pEntry, bDone, bDirty, cluster, cell, hops
+' Undo what a refused name left behind when the driver accepted it. A name that is not a
+' file name converts to a short name starting with a blank or a dot, which no real root
+' entry has, so the root's first cluster is scanned raw for live entries that start so.
+' With a restore name each such entry gets that name back, so the file it belongs to is
+' reachable again; without one each is marked deleted and its cluster chain is freed in
+' both FATs. The driver's caches are invalidated when anything changed.
+'
+' @param pRestoreSfn - Pointer to the 11-byte short name to put back, or 0 to delete the entries
+' @returns changed - Number of entries restored or deleted
+' @local rootSec - First sector of the root directory
+' @local secIdx - Sector index within the root's first cluster
+' @local entryOfs - Byte offset of the entry within its sector
+' @local pEntry - Pointer to the entry under inspection in sectorBuffer
+' @local bDone - TRUE once the end-of-directory terminator was seen
+' @local bDirty - The sector in sectorBuffer was altered
+' @local cluster - Cluster of the chain being freed
+' @local cell - That cluster's FAT1 cell
+' @local hops - Clusters freed from one chain
+
+    changed := 0
+    bDone := false
+    rootSec := sd.debugGetRootSec()
+    repeat secIdx from 0 to sd.sectorsPerCluster() - 1
+        if sd.readSectorRaw(rootSec + secIdx, @sectorBuffer) <> sd.SUCCESS
+            quit
+        bDirty := false
+        repeat entryOfs from 0 to sd.LAST_DIR_ENTRY_OFFSET step sd.DIR_ENTRY_SIZE
+            pEntry := @sectorBuffer + entryOfs
+            if BYTE[pEntry] == 0
+                bDone := true
+                quit
+            if BYTE[pEntry] <> sd.DIR_ENTRY_DELETED AND (BYTE[pEntry] == " " OR BYTE[pEntry] == ".") AND BYTE[pEntry + sd.DE_ATTR_OFFSET] <> sd.ATTR_LFN
+                cluster := (WORD[pEntry + sd.DE_CLUS_HI_OFFSET] << 16) | WORD[pEntry + sd.DE_CLUS_LO_OFFSET]
+                if pRestoreSfn
+                    bytemove(pEntry, pRestoreSfn, sd.SFN_TOTAL_LEN)
+                else
+                    BYTE[pEntry] := sd.DIR_ENTRY_DELETED
+                bDirty := true
+                changed++
+                if pRestoreSfn == 0
+                    ' The entry is written first, so a chain that cannot be freed is lost, not shared
+                    if sd.writeSectorRaw(rootSec + secIdx, @sectorBuffer) == sd.SUCCESS
+                        bDirty := false
+                        hops := 0
+                        repeat while cluster +>= sd.ROOT_CLUSTER AND hops < 64
+                            cell := fatCell(1, cluster)
+                            if cell <= 0
+                                quit
+                            sd.debugFreeLostCluster(cluster)
+                            hops++
+                            if cell +>= sd.FAT32_EOC_MIN
+                                quit
+                            cluster := cell
+        if bDirty
+            sd.writeSectorRaw(rootSec + secIdx, @sectorBuffer)
+        if bDone
+            quit
+    if changed
+        sd.setTestInvalidateCaches()
+
+PRI restoreIfRenamed(status)
+' A rename() that was refused changes nothing. If one reported success the entry now holds a
+' name that is not a file name, so it gets RTFILE1.TXT back and the case can go on.
+'
+' @param status - The rename()'s result
+
+    if status == sd.SUCCESS
+        undoBadNameEntries(@sfnTestfile1)
+
+PRI archiveBitGroup() | handle, bOk, bClear, bSet
+' ATTR_ARCHIVE is set by the driver "when a file is created, renamed, or written to"
+' (fatgen103, the ATTR_ARCHIVE row). The bit is cleared RAW on a file's directory entry and
+' the file is then written, and again then renamed, each time reading the entry's attribute
+' byte back raw. A renamed directory is not a file: its attribute byte stays ATTR_DIRECTORY.
+' The fixtures are removed through the driver.
+'
+' @local handle - Fixture handle
+' @local bOk - A step succeeded
+' @local bClear - The raw clear landed
+' @local bSet - The entry reads back with the bit set
+
+    utils.startTestGroup(@"ATTR_ARCHIVE is set when a file is created, written or renamed")
+
+    utils.startTest(@"The archive bit follows create, write and rename")
+    utils.setCheckCountPerTest(6)
+
+    sd.deleteFile(@arcFile)
+    sd.deleteFile(@arcRenamed)
+    sd.deleteFile(@arcDir)
+    sd.deleteFile(@arcDirRenamed)
+
+    bOk := false
+    handle := sd.createFileNew(@arcFile)
+    if handle >= 0
+        bOk := sd.writeHandle(handle, @testContent1, strsize(@testContent1)) == strsize(@testContent1)
+        if sd.closeFileHandle(handle) <> sd.SUCCESS
+            bOk := false
+    bSet := bOk AND findRootEntryRaw(@sfnArcFile) AND (arcEntryAttr() & sd.ATTR_ARCHIVE) <> 0
+    utils.evaluateSubBool(bSet, @"a created file's entry has the archive bit", true)
+
+    ' Written to: clear the bit behind the driver's back, write, close.
+    bClear := bSet AND setArcBitRaw(false)
+    utils.evaluateSubBool(bClear, @"the archive bit is cleared raw (precondition)", true)
+    handle := -1
+    if bClear
+        handle := sd.openFileWrite(@arcFile)
+    if handle >= 0
+        sd.writeHandle(handle, @testContent1, strsize(@testContent1))
+        sd.closeFileHandle(handle)
+    bSet := bClear AND handle >= 0 AND findRootEntryRaw(@sfnArcFile) AND (arcEntryAttr() & sd.ATTR_ARCHIVE) <> 0
+    utils.evaluateSubBool(bSet, @"a file written to has the archive bit again", true)
+
+    ' Renamed: clear it again, rename, read the renamed entry.
+    bClear := bSet AND setArcBitRaw(false)
+    utils.evaluateSubBool(bClear, @"the archive bit is cleared raw again (precondition)", true)
+    bSet := false
+    if bClear
+        if sd.rename(@arcFile, @arcRenamed) == sd.SUCCESS
+            bSet := findRootEntryRaw(@sfnArcRenamed) AND (arcEntryAttr() & sd.ATTR_ARCHIVE) <> 0
+    utils.evaluateSubBool(bSet, @"a renamed file has the archive bit", true)
+
+    ' A renamed directory keeps exactly ATTR_DIRECTORY.
+    bOk := false
+    if sd.newDirectory(@arcDir) == sd.SUCCESS
+        if sd.rename(@arcDir, @arcDirRenamed) == sd.SUCCESS
+            bOk := findRootEntryRaw(@sfnArcDirRenamed) AND arcEntryAttr() == sd.ATTR_DIRECTORY
+    utils.evaluateSubBool(bOk, @"a renamed directory's attribute is still ATTR_DIRECTORY", true)
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+
+    sd.deleteFile(@arcFile)
+    sd.deleteFile(@arcRenamed)
+    sd.deleteFile(@arcDir)
+    sd.deleteFile(@arcDirRenamed)
+
+PRI findRootEntryRaw(pSfn) : bFound | rootSec, secIdx, entryOfs, pEntry, bDone
+' Find a live entry in the root directory's first cluster by its 11-byte name, straight from
+' the card. On TRUE the entry's sector is in sectorBuffer and arcSec / arcOfs say where it is.
+'
+' @param pSfn - The name as a directory entry holds it (11 bytes, space padded)
+' @returns bFound - TRUE when an entry carries the name
+' @local rootSec - First sector of the root directory
+' @local secIdx - Sector index within the first cluster
+' @local entryOfs - Byte offset of the entry within its sector
+' @local pEntry - Pointer to the entry under inspection in sectorBuffer
+' @local bDone - The directory's end marker was reached
+
+    bFound := false
+    bDone := false
+    arcSec := -1
+    rootSec := sd.debugGetRootSec()
+    repeat secIdx from 0 to sd.sectorsPerCluster() - 1
+        if sd.readSectorRaw(rootSec + secIdx, @sectorBuffer) < 0
+            quit
+        repeat entryOfs from 0 to sd.LAST_DIR_ENTRY_OFFSET step sd.DIR_ENTRY_SIZE
+            pEntry := @sectorBuffer + entryOfs
+            if BYTE[pEntry] == 0
+                bDone := true
+                quit
+            if BYTE[pEntry] <> sd.DIR_ENTRY_DELETED AND sfnMatches(pEntry, pSfn)
+                bFound := true
+                arcSec := rootSec + secIdx
+                arcOfs := entryOfs
+                quit
+        if bFound OR bDone
+            quit
+
+PRI arcEntryAttr() : attr
+' The attribute byte of the entry findRootEntryRaw() last found, from sectorBuffer.
+'
+' @returns attr - The entry's attribute byte
+
+    attr := BYTE[@sectorBuffer + arcOfs + sd.DE_ATTR_OFFSET]
+
+PRI setArcBitRaw(bSet) : bLanded
+' Set or clear ATTR_ARCHIVE in the entry findRootEntryRaw() last found, raw, make the driver
+' re-read the directory from the card, and prove the bit reads back as asked.
+'
+' @param bSet - TRUE to set the bit, FALSE to clear it
+' @returns bLanded - TRUE when the entry reads back with the bit as asked
+
+    bLanded := false
+    if arcSec >= 0 AND sd.readSectorRaw(arcSec, @sectorBuffer) == sd.SUCCESS
+        if bSet
+            BYTE[@sectorBuffer + arcOfs + sd.DE_ATTR_OFFSET] |= sd.ATTR_ARCHIVE
+        else
+            BYTE[@sectorBuffer + arcOfs + sd.DE_ATTR_OFFSET] &= !sd.ATTR_ARCHIVE
+        if sd.writeSectorRaw(arcSec, @sectorBuffer) == sd.SUCCESS
+            sd.setTestInvalidateCaches()
+            if sd.readSectorRaw(arcSec, @sectorBuffer) == sd.SUCCESS
+                bLanded := ((arcEntryAttr() & sd.ATTR_ARCHIVE) <> 0) == bSet
+
 PRI makeClusterZeroFile(pName, pSfn) : bOk | rootSec, secIdx, entryOfs, pEntry, bDone
-' Fabricate what a PC writes for an empty file: a directory entry whose
-' first-cluster words are 0. createFileNew() allocates a real cluster, so the
-' entry is patched RAW -- readSectorRaw, zero DE_CLUS_HI/LO, writeSectorRaw --
-' behind the filesystem's back, then setTestInvalidateCaches() forces the driver
-' to re-read the patched entry from the card. The original cluster words are
+' Fabricate what a PC writes for an empty file that once had data: a directory entry whose
+' first-cluster words are 0 while its cluster is still allocated. createFileNew() leaves the
+' entry at cluster 0, so one byte is written first to give the file a real cluster; the
+' entry is then patched RAW -- readSectorRaw, zero DE_CLUS_HI/LO and the size,
+' writeSectorRaw -- behind the filesystem's back, and setTestInvalidateCaches() forces the
+' driver to re-read the patched entry from the card. The original cluster words are
 ' saved so restoreClusterZeroFile() can undo the patch BEFORE the delete.
 '
 ' Copy of the reference implementation in SD_RT_directory_tests, parameterized
@@ -903,6 +1426,7 @@ PRI makeClusterZeroFile(pName, pSfn) : bOk | rootSec, secIdx, entryOfs, pEntry, 
     secIdx := sd.createFileNew(pName)
     if secIdx < 0
         return
+    sd.writeHandle(secIdx, @czBuf, 1)                                           ' the first write allocates the cluster the patch hides
     sd.closeFileHandle(secIdx)
 
     ' Scan covers the root's FIRST cluster only -- on a root grown past one
@@ -930,6 +1454,7 @@ PRI makeClusterZeroFile(pName, pSfn) : bOk | rootSec, secIdx, entryOfs, pEntry, 
     czOrigLo := WORD[@sectorBuffer + czOfs + sd.DE_CLUS_LO_OFFSET]
     WORD[@sectorBuffer + czOfs + sd.DE_CLUS_HI_OFFSET] := 0
     WORD[@sectorBuffer + czOfs + sd.DE_CLUS_LO_OFFSET] := 0
+    LONG[@sectorBuffer + czOfs + sd.DE_FILESIZE_OFFSET] := 0                    ' an empty file, as a PC leaves one
     if sd.writeSectorRaw(czSec, @sectorBuffer) < 0
         czSec := -1                                                             ' patch never landed -- nothing to restore
         return
@@ -1015,6 +1540,69 @@ PRI reclaimLostCluster(pWhat, cluster, expectedCell)
     utils.evaluateSubValueHex(fatCell(2, cluster), @"FAT2 cell", 0)
     utils.showSubTestResults()
 
+PRI plantFatNibble(cluster, nibble) : bPlanted | copyIdx, fatLba, cellOfs
+' Put a reserved high nibble on a lost cluster's FAT cell in both FAT copies, raw, keeping
+' the 28-bit value the cell holds. The sector is read from the card, so a driver cache that
+' holds nothing newer is not contradicted.
+'
+' @param cluster - The lost cluster
+' @param nibble - The high 4 bits to set (in bits 31..28)
+' @returns bPlanted - TRUE when both copies were written
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+' @local fatLba - First sector of that FAT
+' @local cellOfs - Byte offset of the cell in its sector
+
+    bPlanted := true
+    cellOfs := (cluster & 127) << 2
+    repeat copyIdx from 0 to 1
+        fatLba := sd.debugGetFatSec() + copyIdx * sd.debugGetSecPerFat()
+        if sd.readSectorRaw(fatLba + (cluster >> 7), @fatScratch) <> sd.SUCCESS
+            bPlanted := false
+        else
+            LONG[@fatScratch + cellOfs] := (LONG[@fatScratch + cellOfs] & sd.FAT32_ENTRY_MASK) | nibble
+            if sd.writeSectorRaw(fatLba + (cluster >> 7), @fatScratch) <> sd.SUCCESS
+                bPlanted := false
+
+PRI lostClusterKeepsNibble(cluster, bPlanted) | copyIdx, cellOfs, fatLba, fat1Cell, fat2Cell, bRestored
+' After debugFreeLostCluster() has freed a lost cluster whose cell carries a reserved high
+' nibble, both FAT copies hold the cell with its 28-bit value zero and the nibble as it was
+' (fatgen103: the high 4 bits of a FAT32 entry are not the driver's to change). The cell is
+' then put back to all zero, which is what it held when the card was handed over.
+'
+' @param cluster - The lost cluster that was freed
+' @param bPlanted - The nibble was planted before the free
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+' @local cellOfs - Byte offset of the cell in its sector
+' @local fatLba - First sector of that FAT
+' @local fat1Cell - The whole 32-bit cell in FAT1
+' @local fat2Cell - The whole 32-bit cell in FAT2
+' @local bRestored - Both copies were written back to zero
+
+    utils.startTest(@"A lost cluster freed by debugFreeLostCluster() keeps its cell's reserved high 4 bits")
+    utils.setCheckCountPerTest(4)
+    utils.evaluateSubBool(bPlanted, @"a high nibble was planted on the cell in both FATs (precondition)", true)
+    cellOfs := (cluster & 127) << 2
+    fat1Cell := -1
+    fat2Cell := -1
+    bRestored := true
+    repeat copyIdx from 0 to 1
+        fatLba := sd.debugGetFatSec() + copyIdx * sd.debugGetSecPerFat()
+        if sd.readSectorRaw(fatLba + (cluster >> 7), @fatScratch) == sd.SUCCESS
+            if copyIdx == 0
+                fat1Cell := LONG[@fatScratch + cellOfs]
+            else
+                fat2Cell := LONG[@fatScratch + cellOfs]
+            LONG[@fatScratch + cellOfs] := 0
+            if sd.writeSectorRaw(fatLba + (cluster >> 7), @fatScratch) <> sd.SUCCESS
+                bRestored := false
+        else
+            bRestored := false
+    utils.evaluateSubValueHex(fat1Cell, @"FAT1 cell: low 28 bits zero, high nibble kept", LOST_NIBBLE)
+    utils.evaluateSubValueHex(fat2Cell, @"FAT2 cell: low 28 bits zero, high nibble kept", LOST_NIBBLE)
+    utils.evaluateSubBool(bRestored, @"the cell is written back to zero in both FATs", true)
+    sd.setTestInvalidateCaches()
+    utils.showSubTestResults()
+
 PRI fatCell(fatCopy, cluster) : value
 ' One cluster's cell in FAT1 or FAT2, read from the card past every driver cache.
 '
@@ -1039,6 +1627,1047 @@ PRI fsInfoLong(offset) : value | vbrSec
     if sd.readSectorRaw(vbrSec + WORD[@fatScratch + BPB_FSINFO_OFFSET], @fatScratch) <> sd.SUCCESS
         return -1
     value := LONG[@fatScratch + offset]
+
+PRI nameRulesGroup() | handle, status, bPatched, bRead
+' fatgen103 "DIR_Name": a short name is 1 to 8 characters, an optional "." and up to 3 more,
+' with no character below $20, none of $22 $2A $2B $2C $2E $2F $3A-$3F $5B-$5D $7C and no
+' space first. A create or rename that is given anything else returns E_INVALID_PARAM and
+' writes nothing: the name is never cut to fit. A name that is legal is stored upper case.
+' A LOOKUP of a name that is not an 8.3 name finds nothing, and in particular not the entry the
+' name used to be cut to; a lookup does not judge characters, so a file an earlier driver stored
+' under a name with one is still found.
+'
+' @local handle - Fixture handle
+' @local status - API status
+' @local bPatched - The fixture's stored name was changed raw
+' @local bRead - A file read back as written
+
+    utils.startTestGroup(@"Names are refused whole or accepted whole")
+
+    sd.changeDirectory(@"/")
+    sd.deleteFile(@testfile1)                           ' standalone armor: no survivor of an earlier group
+    handle := sd.createFileNew(@testfile1)
+    if handle >= 0
+        sd.writeHandle(handle, @testContent1, strsize(@testContent1))
+        sd.closeFileHandle(handle)
+
+    utils.startTest(@"A name longer than 8.3 is refused whole by every create path and by rename")
+    utils.setCheckCountPerTest(21)
+    refusedName(@nrLongBase, @"create paths refuse a nine-character name")
+    refusedName(@nrLongExt, @"create paths refuse a four-character extension")
+    refusedName(@nrTwoDots, @"create paths refuse a name with two dots")
+    refusedName(@nrTrailDots, @"create paths refuse a name ending in two dots")
+    refusedName(@nrAdjacentDots, @"create paths refuse two dots side by side")
+    refusedName(@nrDatalogger, @"create paths refuse datalogger01.csv")
+    refusedName(@nrNineNoDot, @"create paths refuse nine characters and no dot")
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+
+    utils.startTest(@"A name with a character the specification forbids is refused whole by every create path and by rename")
+    utils.setCheckCountPerTest(45)
+    refusedName(@nrQuote, @"create paths refuse a quote ($22)")
+    refusedName(@nrStar, @"create paths refuse * ($2A)")
+    refusedName(@nrPlus, @"create paths refuse + ($2B)")
+    refusedName(@nrComma, @"create paths refuse , ($2C)")
+    refusedName(@nrColon, @"create paths refuse : ($3A)")
+    refusedName(@nrSemicolon, @"create paths refuse ; ($3B)")
+    refusedName(@nrLess, @"create paths refuse < ($3C)")
+    refusedName(@nrEqual, @"create paths refuse = ($3D)")
+    refusedName(@nrGreater, @"create paths refuse > ($3E)")
+    refusedName(@nrQuery, @"create paths refuse ? ($3F)")
+    refusedName(@nrLBracket, @"create paths refuse [ ($5B)")
+    refusedName(@nrBackslash, @"create paths refuse a backslash ($5C)")
+    refusedName(@nrRBracket, @"create paths refuse ] ($5D)")
+    refusedName(@nrBar, @"create paths refuse | ($7C)")
+    refusedName(@nrExtStar, @"create paths refuse a forbidden character in the extension")
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+
+    utils.startTest(@"A control byte or a leading space is refused whole by every create path and by rename")
+    utils.setCheckCountPerTest(9)
+    refusedName(@nrCtl01, @"create paths refuse a $01 byte")
+    refusedName(@nrCtl1F, @"create paths refuse a $1F byte")
+    refusedName(@nrLeadSpace, @"create paths refuse a leading space")
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+
+    utils.startTest(@"A legal name is stored upper case in its 11 bytes, opens and deletes")
+    utils.setCheckCountPerTest(24)
+    acceptedName(@nrOkMax, @sfnOkMax, @"8.3 at its longest")
+    acceptedName(@nrOkLower, @sfnOkLower, @"lower case, one-character parts")
+    acceptedName(@nrOkTrailDot, @sfnOkTrailDot, @"trailing dot, no extension")
+    acceptedName(@nrOkSpace, @sfnOkSpace, @"a space inside the name")
+    acceptedName(@nrOkPunct, @sfnOkPunct, @"punctuation the specification allows")
+    acceptedName(@nrOkHigh, @sfnOkHigh, @"bytes $7F and $82")
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+
+    utils.startTest(@"rename() and newDirectory() store a legal name upper case")
+    utils.setCheckCountPerTest(6)
+    utils.evaluateSubValue(sd.rename(@testfile1, @nrRenameTo), @"rename() to a lower-case name", sd.SUCCESS)
+    utils.evaluateSubBool(findRootEntryRaw(@sfnRenameTo), @"the entry holds NEWNAME EXT", true)
+    utils.evaluateSubValue(sd.rename(@nrRenameTo, @testfile1), @"rename() back", sd.SUCCESS)
+    utils.evaluateSubValue(sd.newDirectory(@nrDirLower), @"newDirectory() with a lower-case name", sd.SUCCESS)
+    utils.evaluateSubBool(findRootEntryRaw(@sfnDirLower) AND arcEntryAttr() == sd.ATTR_DIRECTORY, @"the entry holds LOWDIR as a directory", true)
+    utils.evaluateSubValue(sd.deleteFile(@nrDirLower), @"deleteFile() of the directory", sd.SUCCESS)
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+
+    ' DATALOGG.ER0 is what the old driver made of datalogger01.csv, and a lookup of that long
+    ' name used to find it. Every lookup now answers E_FILE_NOT_FOUND and touches nothing.
+    utils.startTest(@"A lookup of a name longer than 8.3 finds nothing, not the entry it begins like")
+    utils.setCheckCountPerTest(9)
+    sd.deleteFile(@nrCutName)
+    sd.deleteFile(@nrEightNoDot)
+    handle := sd.createFileNew(@nrCutName)
+    bRead := false
+    if handle >= 0
+        bRead := sd.writeHandle(handle, @nrOkText, strsize(@nrOkText)) == strsize(@nrOkText)
+        sd.closeFileHandle(handle)
+    utils.evaluateSubBool(bRead, @"DATALOGG.ER0 created", true)
+    handle := sd.createFileNew(@nrEightNoDot)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+    utils.evaluateSubBool(handle >= 0, @"ABCDEFGH created", true)
+    handle := sd.openFileRead(@nrNineNoDot)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+    utils.evaluateSubValue(handle, @"openFileRead() of ABCDEFGHI, which is ABCDEFGH and one more", sd.E_FILE_NOT_FOUND)
+    handle := sd.openFileRead(@nrDatalogger)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+    utils.evaluateSubValue(handle, @"openFileRead() of datalogger01.csv", sd.E_FILE_NOT_FOUND)
+    handle := sd.openFileWrite(@nrDatalogger)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+    utils.evaluateSubValue(handle, @"openFileWrite() of datalogger01.csv", sd.E_FILE_NOT_FOUND)
+    status := sd.changeDirectory(@nrDatalogger)
+    sd.changeDirectory(@"/")
+    utils.evaluateSubValue(status, @"changeDirectory() of datalogger01.csv", sd.E_FILE_NOT_FOUND)
+    status := sd.rename(@nrDatalogger, @"OTHER.TXT")
+    if status == sd.SUCCESS
+        sd.rename(@"OTHER.TXT", @nrCutName)
+    utils.evaluateSubValue(status, @"rename() of datalogger01.csv", sd.E_FILE_NOT_FOUND)
+    status := sd.deleteFile(@nrDatalogger)
+    utils.evaluateSubValue(status, @"deleteFile() of datalogger01.csv", sd.E_FILE_NOT_FOUND)
+    bRead := false
+    handle := sd.openFileRead(@nrCutName)
+    if handle >= 0
+        bRead := sd.readHandle(handle, @readBuffer, strsize(@nrOkText)) == strsize(@nrOkText)
+        sd.closeFileHandle(handle)
+    utils.evaluateSubBool(bRead, @"DATALOGG.ER0 is untouched and still reads", true)
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+    sd.deleteFile(@nrCutName)
+    sd.deleteFile(@nrEightNoDot)
+
+    ' A file an earlier driver stored under a name with a character the specification forbids
+    ' (the driver wrote any character it was given) must still be found by that name. The name
+    ' is planted raw: the create paths refuse it now.
+    utils.startTest(@"A file stored under a name with a forbidden character is still found by that name")
+    utils.setCheckCountPerTest(3)
+    sd.deleteFile(@nrAxb)
+    bPatched := false
+    handle := sd.createFileNew(@nrAxb)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+        if findRootEntryRaw(@sfnAxb)
+            BYTE[@sectorBuffer + arcOfs + 1] := "+"
+            if sd.writeSectorRaw(arcSec, @sectorBuffer) == sd.SUCCESS
+                sd.setTestInvalidateCaches()
+                bPatched := true
+    utils.evaluateSubBool(bPatched, @"AXB.TXT stored as A+B.TXT (raw)", true)
+    handle := sd.openFileRead(@nrAplusB)
+    bRead := handle >= 0
+    if handle >= 0
+        sd.closeFileHandle(handle)
+    utils.evaluateSubBool(bRead, @"openFileRead() of A+B.TXT", true)
+    utils.evaluateSubValue(sd.deleteFile(@nrAplusB), @"deleteFile() of A+B.TXT", sd.SUCCESS)
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+    sd.deleteFile(@nrAxb)                               ' a patch that never landed leaves AXB.TXT behind
+
+    sd.deleteFile(@testfile1)
+
+PRI refusedName(pName, pLabel) | status, countBefore, countAfter
+' One name that no create or rename may accept. Three sub-checks: every create path returns
+' E_INVALID_PARAM (createNameRefused()), rename() of a file to the name returns it too, and the
+' directory lists the same number of entries afterwards. A driver that accepted the name has
+' made something under it; that is removed by name so the card is left as found.
+'
+' @param pName - The name
+' @param pLabel - What the first sub-check says
+' @local status - API status
+' @local countBefore - Entries listed before
+' @local countAfter - Entries listed after
+
+    countBefore := countVisibleEntries(@nrDots)
+    status := createNameRefused(pName)
+    utils.evaluateSubValue(status, pLabel, sd.E_INVALID_PARAM)
+    if status <> sd.E_INVALID_PARAM
+        sd.deleteFile(pName)
+    status := sd.rename(@testfile1, pName)
+    if status == sd.SUCCESS
+        sd.rename(pName, @testfile1)
+    utils.evaluateSubValue(status, @"rename() refuses the same name", sd.E_INVALID_PARAM)
+    countAfter := countVisibleEntries(@nrDots)
+    utils.evaluateSubValue(countAfter, @"the directory lists the same entries", countBefore)
+
+PRI acceptedName(pName, pSfn, pLabel) | handle, bMade, bRead
+' One name an entry may carry. Four sub-checks: createFileNew() makes the file and writes four
+' bytes, the root entry holds exactly the 11 bytes pSfn, the file opens by the name and reads
+' the bytes back, and deleteFile() removes it. The file is gone afterwards.
+'
+' @param pName - The name
+' @param pSfn - The 11 bytes the entry must hold
+' @param pLabel - What the first sub-check says
+' @local handle - File handle
+' @local bMade - The file was created, written and closed
+' @local bRead - The file read back as written
+
+    bMade := false
+    handle := sd.createFileNew(pName)
+    if handle >= 0
+        bMade := sd.writeHandle(handle, @nrOkText, strsize(@nrOkText)) == strsize(@nrOkText)
+        if sd.closeFileHandle(handle) <> sd.SUCCESS
+            bMade := false
+    utils.evaluateSubBool(bMade, pLabel, true)
+    utils.evaluateSubBool(findRootEntryRaw(pSfn), @"the entry holds the upper-case 11-byte form", true)
+    bRead := false
+    handle := sd.openFileRead(pName)
+    if handle >= 0
+        bytefill(@readBuffer, 0, 8)
+        bRead := sd.readHandle(handle, @readBuffer, strsize(@nrOkText)) == strsize(@nrOkText) AND strcomp(@readBuffer, @nrOkText)
+        sd.closeFileHandle(handle)
+    utils.evaluateSubBool(bRead, @"the file opens by the name and reads back", true)
+    utils.evaluateSubValue(sd.deleteFile(pName), @"deleteFile() by the name", sd.SUCCESS)
+
+PRI rawRootByte0(pTail) : byte0 | rootSec, secIdx, entryOfs, pEntry, bDone, idx, bSame
+' The first byte of a root entry found by the 10 bytes after it, live or deleted, straight
+' from the card: a name that starts with $E5 is $05 while it is live and $E5 once deleted, and
+' only the first byte tells which. Long-name entries are not looked at. The scan covers the root's
+' first cluster and stops at the end marker.
+'
+' @param pTail - The entry's bytes 1 to 10
+' @returns byte0 - The entry's first byte, or -1 when no entry carries the tail
+' @local rootSec - First sector of the root directory
+' @local secIdx - Sector index within the first cluster
+' @local entryOfs - Byte offset of the entry within its sector
+' @local pEntry - Pointer to the entry under inspection in sectorBuffer
+' @local bDone - The directory's end marker was reached
+' @local idx - Byte index within the tail
+' @local bSame - The tail matches
+
+    byte0 := -1
+    bDone := false
+    rootSec := sd.debugGetRootSec()
+    repeat secIdx from 0 to sd.sectorsPerCluster() - 1
+        if sd.readSectorRaw(rootSec + secIdx, @sectorBuffer) < 0
+            quit
+        repeat entryOfs from 0 to sd.LAST_DIR_ENTRY_OFFSET step sd.DIR_ENTRY_SIZE
+            pEntry := @sectorBuffer + entryOfs
+            if BYTE[pEntry] == 0
+                bDone := true
+                quit
+            if (BYTE[pEntry + sd.DE_ATTR_OFFSET] & sd.ATTR_LFN_MASK) <> sd.ATTR_LFN
+                bSame := true
+                repeat idx from 0 to 9
+                    if BYTE[pEntry + 1 + idx] <> BYTE[pTail + idx]
+                        bSame := false
+                        quit
+                if bSame
+                    byte0 := BYTE[pEntry]
+                    quit
+        if byte0 >= 0 OR bDone
+            quit
+
+PRI kanjiNameGroup() | handle, bMade, bRead, bListed, idx, pEntry, freeBefore, bytesRead
+' fatgen103: "If DIR_Name[0] == 0x05, then the actual file name character for this byte is
+' 0xE5 ... The special 0x05 value is used so that this special file name case ... not cause FAT
+' file system code to think that the entry is free." A name whose first byte is $E5 is stored
+' with $05 in its first byte, and the driver reads $05 back as $E5 everywhere a name is matched
+' or returned. Stored as $E5 the entry would read as deleted: not listed, not found, its chain
+' leaked.
+'
+' @local handle - File handle
+' @local bMade - The file was created, written and closed
+' @local bRead - The file read back as written
+' @local bListed - A listing returned an entry named with the $E5 byte
+' @local idx - Directory entry index
+' @local pEntry - Entry pointer from readDirectory()
+' @local freeBefore - Free sectors before the file was made
+' @local bytesRead - readHandle() count
+
+    utils.startTestGroup(@"A name that starts with $E5 is stored as $05")
+
+    utils.startTest(@"A name starting with $E5 is stored as $05, listed, opened, renamed and deleted")
+    utils.setCheckCountPerTest(12)
+    sd.changeDirectory(@"/")
+    sd.deleteFile(@kanjiName)
+    sd.deleteFile(@kanjiPlain)
+    freeBefore := sd.freeSpace()
+
+    bMade := false
+    handle := sd.createFileNew(@kanjiName)
+    if handle >= 0
+        bMade := sd.writeHandle(handle, @kanjiText, strsize(@kanjiText)) == strsize(@kanjiText)
+        if sd.closeFileHandle(handle) <> sd.SUCCESS
+            bMade := false
+    utils.evaluateSubBool(bMade, @"the file is created and written", true)
+    utils.evaluateSubValue(rawRootByte0(@kanjiTail), @"DIR_Name[0] on the card is $05", $05)
+
+    bListed := false
+    idx := 0
+    repeat
+        pEntry := sd.readDirectory(idx++)
+        if pEntry == 0
+            quit
+        if BYTE[sd.fileName()] == $E5
+            bListed := true
+            quit
+    utils.evaluateSubBool(bListed, @"the directory lists an entry whose name starts with $E5", true)
+
+    handle := sd.openFileRead(@kanjiName)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() by the name", true)
+    bytesRead := -1
+    bRead := false
+    if handle >= 0
+        bytefill(@readBuffer, 0, 32)
+        bytesRead := sd.readHandle(handle, @readBuffer, strsize(@kanjiText))
+        bRead := strcomp(@readBuffer, @kanjiText)
+        sd.closeFileHandle(handle)
+    utils.evaluateSubValue(bytesRead, @"the bytes read", strsize(@kanjiText))
+    utils.evaluateSubBool(bRead, @"the bytes are the ones written", true)
+
+    utils.evaluateSubValue(sd.rename(@kanjiName, @kanjiPlain), @"rename() away from the $E5 name", sd.SUCCESS)
+    utils.evaluateSubValue(sd.rename(@kanjiPlain, @kanjiName), @"rename() back to the $E5 name", sd.SUCCESS)
+    utils.evaluateSubValue(rawRootByte0(@kanjiTail), @"DIR_Name[0] is $05 again after the rename", $05)
+
+    utils.evaluateSubValue(sd.deleteFile(@kanjiName), @"deleteFile() by the name", sd.SUCCESS)
+    utils.evaluateSubValue(rawRootByte0(@kanjiTail), @"the deleted entry's first byte is $E5", $E5)
+    utils.evaluateSubValue(sd.freeSpace(), @"the chain was freed", freeBefore)
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+    sd.deleteFile(@kanjiName)
+    sd.deleteFile(@kanjiPlain)
+
+PRI entryClusterRaw() : cluster
+' The start cluster of the entry findRootEntryRaw() last found, from sectorBuffer.
+'
+' @returns cluster - The entry's first cluster
+
+    cluster := (WORD[@sectorBuffer + arcOfs + sd.DE_CLUS_HI_OFFSET] << 16) | WORD[@sectorBuffer + arcOfs + sd.DE_CLUS_LO_OFFSET]
+
+PRI chainLength(first) : count | cluster, cell
+' Clusters in the chain that starts at first, counted from FAT1 read raw. 0 for a first cluster
+' below ROOT_CLUSTER.
+'
+' @param first - The first cluster
+' @returns count - Clusters in the chain, or -1 when a cell cannot be read or the chain runs past 4096
+' @local cluster - The cluster being counted
+' @local cell - Its FAT1 cell
+
+    count := 0
+    cluster := first
+    repeat while cluster +>= sd.ROOT_CLUSTER
+        cell := fatCell(1, cluster)
+        if cell < 0 OR ++count > 4096
+            return -1
+        if cell +>= sd.FAT32_EOC_MIN
+            quit
+        cluster := cell
+
+PRI emptyCreateGroup() | handle, bMade, freeBefore, written, bFound, clusters, clusBytes, bRead
+' fatgen103: "a zero-length file -- a file that has no data allocated to it -- has a first
+' cluster number of 0". A file made with createFileNew() and closed with nothing written has
+' first cluster 0 and size 0 and takes no space from the volume; its first write allocates the
+' first cluster, and the chain that results is as long as the data needs.
+'
+' @local handle - File handle
+' @local bMade - A step succeeded
+' @local freeBefore - Free sectors before the file was made
+' @local written - writeHandle() count
+' @local bFound - The root entry was found
+' @local clusters - Clusters in the file's chain
+' @local clusBytes - Bytes per cluster
+' @local bRead - The file read back as written
+
+    utils.startTestGroup(@"A new file has no cluster until it is written")
+
+    utils.startTest(@"createFileNew() and close with no write leave first cluster 0, size 0 and the free space; the first write allocates")
+    utils.setCheckCountPerTest(13)
+    sd.changeDirectory(@"/")
+    sd.deleteFile(@emName)
+    clusBytes := sd.clusterBytes()
+    freeBefore := sd.freeSpace()
+
+    bMade := false
+    handle := sd.createFileNew(@emName)
+    if handle >= 0
+        bMade := sd.closeFileHandle(handle) == sd.SUCCESS
+    utils.evaluateSubBool(bMade, @"created and closed with nothing written", true)
+    bFound := findRootEntryRaw(@sfnEmpty)
+    utils.evaluateSubBool(bFound, @"the root holds the entry", true)
+    utils.evaluateSubValue(entryClusterRaw(), @"first cluster is 0", 0)
+    utils.evaluateSubValue(LONG[@sectorBuffer + arcOfs + sd.DE_FILESIZE_OFFSET], @"size is 0", 0)
+    utils.evaluateSubValue(sd.freeSpace(), @"free space is what it was", freeBefore)
+
+    utils.fillBufferWithPattern(@emBuf, 600, $3C)
+    utils.initGuard(@emBuf_guard)
+    written := -1
+    handle := sd.openFileWrite(@emName)
+    if handle >= 0
+        written := sd.writeHandle(handle, @emBuf, 600)
+        if sd.closeFileHandle(handle) <> sd.SUCCESS
+            written := -1
+    utils.evaluateSubValue(written, @"600 bytes written to the empty file", 600)
+    bFound := findRootEntryRaw(@sfnEmpty)
+    utils.evaluateSubBool(bFound AND entryClusterRaw() +>= sd.ROOT_CLUSTER, @"first cluster is a cluster of the volume", true)
+    utils.evaluateSubValue(LONG[@sectorBuffer + arcOfs + sd.DE_FILESIZE_OFFSET], @"size is 600", 600)
+    clusters := chainLength(entryClusterRaw())
+    utils.evaluateSubValue(clusters, @"the chain is as long as 600 bytes need", (600 + clusBytes - 1) / clusBytes)
+    utils.evaluateSubValue(sd.freeSpace(), @"free space fell by exactly that chain", freeBefore - clusters * sd.sectorsPerCluster())
+
+    bRead := false
+    handle := sd.openFileRead(@emName)
+    if handle >= 0
+        bytefill(@emBuf, 0, 600)
+        bRead := sd.readHandle(handle, @emBuf, 600) == 600 AND utils.verifyBufferPattern(@emBuf, 600, $3C)
+        sd.closeFileHandle(handle)
+    utils.checkGuard(@emBuf_guard, @"emBuf guard")
+    utils.evaluateSubBool(bRead, @"the 600 bytes read back as written", true)
+    utils.evaluateSubValue(sd.deleteFile(@emName), @"deleteFile()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.freeSpace(), @"free space is back to what it was", freeBefore)
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+    sd.deleteFile(@emName)
+
+PRI findEntryRawIn(firstSec, pSfn) : bFound | secIdx, entryOfs, pEntry, bDone
+' Find a live entry by its 11-byte name in the first cluster of any directory, straight from the
+' card. On TRUE the entry's sector is in sectorBuffer and arcSec / arcOfs say where it is.
+'
+' @param firstSec - The directory's first sector
+' @param pSfn - The name as a directory entry holds it (11 bytes, space padded)
+' @returns bFound - TRUE when an entry carries the name
+' @local secIdx - Sector index within the first cluster
+' @local entryOfs - Byte offset of the entry within its sector
+' @local pEntry - Pointer to the entry under inspection in sectorBuffer
+' @local bDone - The directory's end marker was reached
+
+    bFound := false
+    bDone := false
+    arcSec := -1
+    repeat secIdx from 0 to sd.sectorsPerCluster() - 1
+        if sd.readSectorRaw(firstSec + secIdx, @sectorBuffer) < 0
+            quit
+        repeat entryOfs from 0 to sd.LAST_DIR_ENTRY_OFFSET step sd.DIR_ENTRY_SIZE
+            pEntry := @sectorBuffer + entryOfs
+            if BYTE[pEntry] == 0
+                bDone := true
+                quit
+            if BYTE[pEntry] <> sd.DIR_ENTRY_DELETED AND sfnMatches(pEntry, pSfn)
+                bFound := true
+                arcSec := firstSec + secIdx
+                arcOfs := entryOfs
+                quit
+        if bFound OR bDone
+            quit
+
+PRI countEntriesRawIn(firstSec, pSfn) : count | secIdx, entryOfs, pEntry, bDone
+' Count the live entries that carry one 11-byte name in the first cluster of a directory, raw.
+'
+' @param firstSec - The directory's first sector
+' @param pSfn - The name as a directory entry holds it (11 bytes, space padded)
+' @returns count - Live entries with that name
+' @local secIdx - Sector index within the first cluster
+' @local entryOfs - Byte offset of the entry within its sector
+' @local pEntry - Pointer to the entry under inspection in sectorBuffer
+' @local bDone - The directory's end marker was reached
+
+    count := 0
+    bDone := false
+    repeat secIdx from 0 to sd.sectorsPerCluster() - 1
+        if sd.readSectorRaw(firstSec + secIdx, @sectorBuffer) < 0
+            quit
+        repeat entryOfs from 0 to sd.LAST_DIR_ENTRY_OFFSET step sd.DIR_ENTRY_SIZE
+            pEntry := @sectorBuffer + entryOfs
+            if BYTE[pEntry] == 0
+                bDone := true
+                quit
+            if BYTE[pEntry] <> sd.DIR_ENTRY_DELETED AND sfnMatches(pEntry, pSfn)
+                count++
+        if bDone
+            quit
+
+PRI renameRaw(firstSec, pOldSfn, pNewSfn) : bLanded
+' Overwrite the 11 name bytes of the entry that carries pOldSfn in the directory at firstSec,
+' behind the driver's back, make the driver re-read, and prove the entry reads back under the
+' new name. Leaves the entry's sector in sectorBuffer.
+'
+' @param firstSec - The directory's first sector
+' @param pOldSfn - The 11-byte name the entry carries now
+' @param pNewSfn - The 11-byte name to give it
+' @returns bLanded - TRUE when the entry reads back under the new name
+
+    bLanded := false
+    if findEntryRawIn(firstSec, pOldSfn)
+        bytemove(@sectorBuffer + arcOfs, pNewSfn, sd.SFN_TOTAL_LEN)
+        if sd.writeSectorRaw(arcSec, @sectorBuffer) == sd.SUCCESS
+            sd.setTestInvalidateCaches()                                        ' the patched entry must be re-read from the card
+            bLanded := findEntryRawIn(firstSec, pNewSfn)
+
+PRI setEntryAttrRaw(firstSec, pSfn, setMask, clearMask) : bLanded
+' Set and clear attribute bits of an entry, raw, make the driver re-read, and prove the entry
+' reads back with the bits as asked. Leaves the entry's sector in sectorBuffer.
+'
+' @param firstSec - The directory's first sector
+' @param pSfn - The 11-byte name of the entry
+' @param setMask - Attribute bits to set
+' @param clearMask - Attribute bits to clear
+' @returns bLanded - TRUE when the entry reads back with the set bits set and the cleared bits clear
+
+    bLanded := false
+    if findEntryRawIn(firstSec, pSfn)
+        BYTE[@sectorBuffer + arcOfs + sd.DE_ATTR_OFFSET] := (BYTE[@sectorBuffer + arcOfs + sd.DE_ATTR_OFFSET] | setMask) & !clearMask
+        if sd.writeSectorRaw(arcSec, @sectorBuffer) == sd.SUCCESS
+            sd.setTestInvalidateCaches()
+            if findEntryRawIn(firstSec, pSfn)
+                bLanded := (arcEntryAttr() & (setMask | clearMask)) == setMask
+
+PRI captureEntry(pDest)
+' Copy the entry findEntryRawIn() last found out of sectorBuffer.
+'
+' @param pDest - Receives the 32 entry bytes
+
+    bytemove(pDest, @sectorBuffer + arcOfs, sd.DIR_ENTRY_SIZE)
+
+PRI entryIsMoveOf(pBefore, pAfter) : bOk | idx
+' Whether an entry is the other one carried to a new directory: every byte the same except the
+' attribute byte, which gains the archive bit.
+'
+' @param pBefore - The entry as it was in the source directory
+' @param pAfter - The entry as found in the destination
+' @returns bOk - TRUE when pAfter is pBefore with ATTR_ARCHIVE added
+' @local idx - Byte index
+
+    bOk := true
+    repeat idx from 0 to sd.DIR_ENTRY_SIZE - 1
+        if idx <> sd.DE_ATTR_OFFSET AND BYTE[pBefore + idx] <> BYTE[pAfter + idx]
+            bOk := false
+            quit
+    if bOk
+        bOk := BYTE[pAfter + sd.DE_ATTR_OFFSET] == (BYTE[pBefore + sd.DE_ATTR_OFFSET] | sd.ATTR_ARCHIVE)
+
+PRI listsName(pName) : bFound | handle
+' Enumerate the root through the driver and look for one name, as fileName() returns it.
+'
+' @param pName - The name to look for
+' @returns bFound - TRUE when the enumeration returned the name
+' @local handle - The directory handle
+
+    bFound := false
+    handle := sd.openDirectory(@"/")
+    if handle >= 0
+        repeat while sd.readDirectoryHandle(handle) <> 0
+            if strcomp(sd.fileName(), pName)
+                bFound := true
+                quit
+        sd.closeDirectoryHandle(handle)
+
+PRI writePattern(pPath) : bOk | handle
+' Create a file holding the 600-byte test pattern.
+'
+' @param pPath - The new file's path
+' @returns bOk - TRUE when the file was created, written in full and closed
+' @local handle - The file's handle
+
+    bOk := false
+    handle := sd.createFileNew(pPath)
+    if handle >= 0
+        utils.fillBufferWithPattern(@emBuf, 600, $3C)
+        bOk := sd.writeHandle(handle, @emBuf, 600) == 600
+        if sd.closeFileHandle(handle) <> sd.SUCCESS
+            bOk := false
+
+PRI readsPattern(pPath) : bRead | handle
+' Open a file and check it holds the 600-byte test pattern.
+'
+' @param pPath - The file's path
+' @returns bRead - TRUE when 600 bytes were read and they are the pattern
+' @local handle - The file's handle
+
+    bRead := false
+    handle := sd.openFileRead(pPath)
+    if handle >= 0
+        bytefill(@emBuf, 0, 600)
+        bRead := sd.readHandle(handle, @emBuf, 600) == 600 AND utils.verifyBufferPattern(@emBuf, 600, $3C)
+        sd.closeFileHandle(handle)
+
+PRI fileNameShapeGroup() | handle, bPatched, bOk
+' fileName() returns the stored name as it was written: the name and extension fields are each
+' space padded, only that padding is dropped, so a space inside a name stays ("MY FILE TXT" is
+' "MY FILE.TXT"), a directory shows its extension like a file, and a blank extension leaves no dot.
+' The old routine stopped at the first space: "MY FILE TXT" came back as "MY.TXT", a directory's
+' extension was cut off, and a name without an extension came back as "NAME.   ". A file and a
+' directory are given those stored names raw, and read back through the driver.
+'
+' @local handle - File handle
+' @local bPatched - The raw names landed
+' @local bOk - A check passed
+
+    utils.startTestGroup(@"fileName() returns the stored name as written")
+
+    utils.startTest(@"fileName() keeps a space inside a name, shows a directory's extension and has no dot without one")
+    utils.setCheckCountPerTest(5)
+    sd.changeDirectory(@"/")
+    sd.deleteFile(@fnSpaceName)
+    sd.deleteFile(@fnTmpName)
+    sd.deleteFile(@fnDirExtName)
+    sd.deleteFile(@fnDirName)
+    sd.deleteFile(@fnPlainName)
+    bPatched := false
+    handle := sd.createFileNew(@fnTmpName)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+        bPatched := renameRaw(sd.debugGetRootSec(), @sfnFnTmp, @sfnFnSpace)
+    if bPatched
+        bPatched := sd.newDirectory(@fnDirName) == sd.SUCCESS
+    if bPatched
+        bPatched := renameRaw(sd.debugGetRootSec(), @sfnFnDir, @sfnFnDirExt)
+    utils.evaluateSubBool(bPatched, @"RTFNM1.TXT stored as MY FILE TXT and RTFND1 stored as RTFND1  EXT (raw)", true)
+
+    bOk := false
+    handle := sd.openFileRead(@fnSpaceName)
+    if handle >= 0
+        bOk := strcomp(sd.fileName(), @fnSpaceName)
+        sd.closeFileHandle(handle)
+    utils.evaluateSubBool(bOk, @"the stored name MY FILE TXT is returned as MY FILE.TXT, not MY.TXT", true)
+    utils.evaluateSubBool(listsName(@fnDirExtName), @"a directory stored with extension EXT is listed as RTFND1.EXT", true)
+    utils.evaluateSubBool(NOT listsName(@fnDirName), @"and is not listed as RTFND1", true)
+
+    bOk := false
+    handle := sd.createFileNew(@fnPlainName)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+        handle := sd.openFileRead(@fnPlainName)
+        if handle >= 0
+            bOk := strcomp(sd.fileName(), @fnPlainName)
+            sd.closeFileHandle(handle)
+    utils.evaluateSubBool(bOk, @"a name with a blank extension has no dot: RTFNP1", true)
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+
+    sd.deleteFile(@fnSpaceName)
+    sd.deleteFile(@fnTmpName)
+    sd.deleteFile(@fnDirExtName)
+    sd.deleteFile(@fnDirName)
+    sd.deleteFile(@fnPlainName)
+
+PRI moveByStoredNameGroup() | handle, bOk, rootSec, destSec, cluster, cell1Before, cell2Before, freeBefore, status
+' moveFile() carries an entry to another directory by its 11 stored name bytes, never by text made
+' from them. Two fixtures show it. A file stored as "MY FILE TXT" moved into a directory that
+' already holds an entry of that stored name must be refused with E_FILE_EXISTS: the old routine
+' searched the destination for "MY.TXT", missed the duplicate and moved the file next to it. A file
+' stored under a name with a '+' (an earlier driver let it through, a create refuses it now) must
+' move: the old routine ran the name through the create-name check and returned E_INVALID_PARAM.
+' The moved entry must be the source entry byte for byte with the archive bit added (the old
+' routine left it as it was), its cluster's FAT cells in both FATs and the free space unchanged.
+'
+' @local handle - File handle
+' @local bOk - A step or check passed
+' @local rootSec - The root's first sector
+' @local destSec - RTMVD's first sector
+' @local cluster - The legacy-named file's first cluster
+' @local cell1Before - Its FAT1 cell before the move
+' @local cell2Before - Its FAT2 cell before the move
+' @local freeBefore - Free sectors before the move
+' @local status - moveFile()'s result
+
+    utils.startTestGroup(@"moveFile() moves and checks an entry by its stored name bytes")
+    rootSec := sd.debugGetRootSec()
+    sd.changeDirectory(@"/")
+    sd.deleteFile(@mvDupSpacePath)
+    sd.deleteFile(@legacyMovedPath)
+    sd.deleteFile(@mvDupPath)
+    sd.deleteFile(@fnSpaceName)
+    sd.deleteFile(@legacyName)
+    sd.deleteFile(@mvSrcA)
+    sd.deleteFile(@mvSrcB)
+    sd.deleteFile(@mvDirName)
+    destSec := 0
+    if sd.newDirectory(@mvDirName) == sd.SUCCESS
+        if findEntryRawIn(rootSec, @sfnMvDir)
+            destSec := sd.debugGetDataSec() + (entryClusterRaw() - sd.ROOT_CLUSTER) * sd.sectorsPerCluster()
+
+    utils.startTest(@"moveFile() refuses a destination that already holds the same stored name, a space inside it included")
+    utils.setCheckCountPerTest(5)
+    bOk := false
+    if destSec > 0
+        handle := sd.createFileNew(@mvSrcA)
+        if handle >= 0
+            sd.closeFileHandle(handle)
+            handle := sd.createFileNew(@mvDupPath)
+            if handle >= 0
+                sd.closeFileHandle(handle)
+                bOk := renameRaw(rootSec, @sfnMvA, @sfnFnSpace)
+                if bOk
+                    bOk := renameRaw(destSec, @sfnMvA, @sfnFnSpace)
+    if bOk
+        bOk := findEntryRawIn(rootSec, @sfnFnSpace)
+        if bOk
+            captureEntry(@mvEntryBefore)
+            bOk := findEntryRawIn(destSec, @sfnFnSpace)
+            if bOk
+                captureEntry(@mvDupBefore)
+    utils.evaluateSubBool(bOk, @"MY FILE TXT planted in the root and in RTMVD (raw)", true)
+    utils.evaluateSubValue(sd.moveFile(@fnSpaceName, @mvDirName), @"moveFile(MY FILE.TXT, RTMVD) is refused", sd.E_FILE_EXISTS)
+    bOk := findEntryRawIn(rootSec, @sfnFnSpace)
+    if bOk
+        bOk := utils.bytesEqual(@sectorBuffer + arcOfs, @mvEntryBefore, sd.DIR_ENTRY_SIZE) AND countEntriesRawIn(rootSec, @sfnFnSpace) == 1
+    utils.evaluateSubBool(bOk, @"the root still holds the source, byte for byte (raw)", true)
+    bOk := findEntryRawIn(destSec, @sfnFnSpace)
+    if bOk
+        bOk := utils.bytesEqual(@sectorBuffer + arcOfs, @mvDupBefore, sd.DIR_ENTRY_SIZE) AND countEntriesRawIn(destSec, @sfnFnSpace) == 1
+    utils.evaluateSubBool(bOk, @"RTMVD holds only its own entry of that name, byte for byte (raw)", true)
+    utils.evaluateSubValue(sd.debugGetDirSec(), @"the working directory is still the root", rootSec)
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+
+    sd.deleteFile(@mvDupSpacePath)
+    sd.deleteFile(@fnSpaceName)
+
+    utils.startTest(@"moveFile() moves a file stored under a name a create refuses, byte for byte, with the archive bit added")
+    utils.setCheckCountPerTest(7)
+    cluster := 0
+    bOk := false
+    if destSec > 0 AND writePattern(@mvSrcB)
+        bOk := renameRaw(rootSec, @sfnMvB, @sfnLegacy)
+        if bOk
+            bOk := setEntryAttrRaw(rootSec, @sfnLegacy, 0, sd.ATTR_ARCHIVE)             ' so the bit the move sets is the move's own
+        if bOk
+            captureEntry(@mvEntryBefore)
+            cluster := entryClusterRaw()
+            cell1Before := fatCell(1, cluster)
+            cell2Before := fatCell(2, cluster)
+            freeBefore := sd.freeSpace()
+    utils.evaluateSubBool(bOk AND cluster +>= sd.ROOT_CLUSTER, @"A+B     TXT planted with 600 bytes and the archive bit clear (raw)", true)
+    status := sd.moveFile(@legacyName, @mvDirName)
+    utils.evaluateSubValue(status, @"moveFile(A+B.TXT, RTMVD) succeeds", sd.SUCCESS)
+    utils.evaluateSubValue(countEntriesRawIn(rootSec, @sfnLegacy), @"the root holds no entry of that name (raw)", 0)
+    bOk := findEntryRawIn(destSec, @sfnLegacy)
+    if bOk
+        bOk := entryIsMoveOf(@mvEntryBefore, @sectorBuffer + arcOfs) AND countEntriesRawIn(destSec, @sfnLegacy) == 1
+    utils.evaluateSubBool(bOk, @"RTMVD holds the source entry byte for byte, archive bit added (raw)", true)
+    utils.evaluateSubBool(fatCell(1, cluster) == cell1Before AND fatCell(2, cluster) == cell2Before, @"its cluster's cells in FAT1 and FAT2 are as they were", true)
+    utils.evaluateSubValue(sd.freeSpace(), @"free space is as it was", freeBefore)
+    utils.evaluateSubBool(readsPattern(@legacyMovedPath), @"RTMVD/A+B.TXT reads back the 600 bytes", true)
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+
+    sd.deleteFile(@legacyMovedPath)
+    sd.deleteFile(@legacyName)
+    sd.deleteFile(@mvSrcB)
+    sd.deleteFile(@mvDirName)
+
+PRI entryFieldsGroup() | handle, bOk, rootSec, destSec, crtTime
+' fatgen103 gives some directory entry bytes to the file system that creates the entry and to no
+' one else: the top two bits of DIR_Attr are reserved and "must be set to 0" when an entry is
+' created, as are DIR_NTRes and DIR_CrtTimeTenth here, and DIR_LstAccDate is optional, which this
+' driver does not keep, so it is written 0. A later write, rename or move owns the size, the
+' write stamp, the first cluster, the name and the archive bit, and leaves every other byte of an
+' entry as it found it, whatever another system put there -- except that a rename clears the two
+' DIR_NTRes bits that make Windows show the old name in lower case.
+'
+' Case 1: a created entry, read back raw. Case 2: those bytes are planted raw with other values on
+' an entry; the file is then written, renamed and moved to another directory, and its entry is
+' read raw after each. The fixtures are removed through the driver.
+'
+' @local handle - Fixture handle
+' @local bOk - A step or check passed
+' @local rootSec - The root's first sector
+' @local destSec - RTMVD's first sector
+' @local crtTime - The created entry's DIR_CrtTime
+
+    utils.startTestGroup(@"A file operation writes only the directory entry fields it owns")
+    rootSec := sd.debugGetRootSec()
+    sd.changeDirectory(@"/")
+    sd.deleteFile(@efName)
+    sd.deleteFile(@efRenamed)
+    sd.deleteFile(@efMovedPath)
+    sd.deleteFile(@mvDirName)
+
+    utils.startTest(@"A create writes zero in the reserved attribute bits, DIR_NTRes, DIR_CrtTimeTenth and DIR_LstAccDate, and the creation and write stamps from the clock")
+    utils.setCheckCountPerTest(8)
+    sd.setDate(2026, 3, 15, 14, 30, 0)
+    handle := sd.createFileNew(@efName)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+    utils.evaluateSubBool(findRootEntryRaw(@sfnEf), @"the entry was created", true)
+    utils.evaluateSubValueHex(arcEntryAttr(), @"DIR_Attr: only the archive bit, so both reserved bits are 0", sd.ATTR_ARCHIVE)
+    utils.evaluateSubValueHex(entryByteAt(DE_NTRES), @"DIR_NTRes", 0)
+    utils.evaluateSubValueHex(entryByteAt(DE_CRT_TENTH), @"DIR_CrtTimeTenth", 0)
+    utils.evaluateSubValueHex(entryWordAt(DE_ACC_DATE), @"DIR_LstAccDate", 0)
+    utils.evaluateSubValueHex(entryWordAt(DE_CRT_DATE), @"DIR_CrtDate is the date set", EF_CREATE_DATE)
+    crtTime := entryWordAt(DE_CRT_TIME)
+    utils.evaluateSubBool(crtTime >= EF_CREATE_TIME AND crtTime <= EF_CREATE_TIME + 2, @"DIR_CrtTime is the time set (2-second units, within 4 s)", true)
+    utils.evaluateSubBool(entryWordAt(sd.DE_WRT_TIME_OFFSET) == crtTime AND entryWordAt(DE_WRT_DATE) == EF_CREATE_DATE, @"the write time and date are the creation's", true)
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+
+    utils.startTest(@"A write, a rename and a move leave the reserved attribute bits, DIR_CrtTimeTenth, the creation stamp and DIR_LstAccDate as they were, and only the rename clears the lower-case display bits of DIR_NTRes")
+    utils.setCheckCountPerTest(7)
+    destSec := 0
+    if sd.newDirectory(@mvDirName) == sd.SUCCESS
+        if findEntryRawIn(rootSec, @sfnMvDir)
+            destSec := sd.debugGetDataSec() + (entryClusterRaw() - sd.ROOT_CLUSTER) * sd.sectorsPerCluster()
+
+    ' Plant values in the bytes the operations below do not own, then read the entry back
+    bOk := destSec > 0 AND findRootEntryRaw(@sfnEf)
+    if bOk
+        BYTE[@sectorBuffer + arcOfs + sd.DE_ATTR_OFFSET] |= ATTR_RESERVED_BITS
+        BYTE[@sectorBuffer + arcOfs + DE_NTRES] := EF_NTRES
+        BYTE[@sectorBuffer + arcOfs + DE_CRT_TENTH] := EF_CRT_TENTH
+        WORD[@sectorBuffer + arcOfs + DE_CRT_TIME] := EF_CRT_TIME
+        WORD[@sectorBuffer + arcOfs + DE_CRT_DATE] := EF_CRT_DATE
+        WORD[@sectorBuffer + arcOfs + DE_ACC_DATE] := EF_ACC_DATE
+        bOk := sd.writeSectorRaw(arcSec, @sectorBuffer) == sd.SUCCESS
+    if bOk
+        sd.setTestInvalidateCaches()
+        bOk := findRootEntryRaw(@sfnEf)
+    if bOk
+        captureEntry(@efEntryBefore)
+        bOk := (arcEntryAttr() & ATTR_RESERVED_BITS) == ATTR_RESERVED_BITS AND entryByteAt(DE_NTRES) == EF_NTRES AND entryByteAt(DE_CRT_TENTH) == EF_CRT_TENTH
+        bOk := bOk AND entryWordAt(DE_CRT_TIME) == EF_CRT_TIME AND entryWordAt(DE_CRT_DATE) == EF_CRT_DATE AND entryWordAt(DE_ACC_DATE) == EF_ACC_DATE
+    utils.evaluateSubBool(bOk, @"the reserved attribute bits, NTRes, CrtTimeTenth, CrtTime, CrtDate and LstAccDate planted (raw)", true)
+
+    ' Written and closed, on another day
+    sd.setDate(2026, 4, 2, 9, 0, 0)
+    bOk := false
+    handle := sd.openFileWrite(@efName)
+    if handle >= 0
+        utils.fillBufferWithPattern(@emBuf, EF_APPEND_BYTES, $3C)
+        bOk := sd.writeHandle(handle, @emBuf, EF_APPEND_BYTES) == EF_APPEND_BYTES
+        if sd.closeFileHandle(handle) <> sd.SUCCESS
+            bOk := false
+    utils.evaluateSubBool(bOk AND findRootEntryRaw(@sfnEf), @"the file was written and closed", true)
+    utils.evaluateSubValue(entryLongAt(DE_FILESIZE), @"DIR_FileSize is the bytes written", EF_APPEND_BYTES)
+    utils.evaluateSubValueHex(entryWordAt(DE_WRT_DATE), @"DIR_WrtDate is the date set before the write", EF_WRITE_DATE)
+    utils.evaluateSubBool(utils.bytesEqual(@sectorBuffer + arcOfs + sd.DE_ATTR_OFFSET, @efEntryBefore + sd.DE_ATTR_OFFSET, DE_STAMP_BYTES), @"the write left DIR_Attr, NTRes, CrtTimeTenth, CrtTime, CrtDate and LstAccDate as planted", true)
+
+    ' Renamed, in place: the lower-case display bits of DIR_NTRes described the old name and are
+    ' cleared; every other byte is as planted
+    bOk := sd.rename(@efName, @efRenamed) == sd.SUCCESS AND findRootEntryRaw(@sfnEfRenamed)
+    bOk := bOk AND entryByteAt(sd.DE_ATTR_OFFSET) == BYTE[@efEntryBefore + sd.DE_ATTR_OFFSET] AND entryByteAt(DE_NTRES) == EF_NTRES_RENAMED
+    utils.evaluateSubBool(bOk AND utils.bytesEqual(@sectorBuffer + arcOfs + DE_CRT_TENTH, @efEntryBefore + DE_CRT_TENTH, DE_AFTER_NTRES_BYTES), @"the rename cleared only the lower-case display bits of DIR_NTRes and left the rest as planted", true)
+
+    ' Moved to another directory: the name is unchanged, so DIR_NTRes is as the rename left it
+    bOk := destSec > 0 AND sd.moveFile(@efRenamed, @mvDirName) == sd.SUCCESS AND findEntryRawIn(destSec, @sfnEfRenamed)
+    bOk := bOk AND entryByteAt(sd.DE_ATTR_OFFSET) == BYTE[@efEntryBefore + sd.DE_ATTR_OFFSET] AND entryByteAt(DE_NTRES) == EF_NTRES_RENAMED
+    utils.evaluateSubBool(bOk AND utils.bytesEqual(@sectorBuffer + arcOfs + DE_CRT_TENTH, @efEntryBefore + DE_CRT_TENTH, DE_AFTER_NTRES_BYTES), @"the move left them as the rename did", true)
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+
+    sd.deleteFile(@efMovedPath)
+    sd.deleteFile(@efRenamed)
+    sd.deleteFile(@efName)
+    sd.deleteFile(@mvDirName)
+
+PRI entryByteAt(offset) : value
+' A byte of the entry findRootEntryRaw() or findEntryRawIn() last found, from sectorBuffer.
+'
+' @param offset - Byte offset within the entry
+' @returns value - The byte
+
+    value := BYTE[@sectorBuffer + arcOfs + offset]
+
+PRI entryWordAt(offset) : value
+' A little-endian word of the entry last found, from sectorBuffer.
+'
+' @param offset - Byte offset within the entry
+' @returns value - The word
+
+    value := WORD[@sectorBuffer + arcOfs + offset]
+
+PRI entryLongAt(offset) : value
+' A little-endian long of the entry last found, from sectorBuffer.
+'
+' @param offset - Byte offset within the entry
+' @returns value - The long
+
+    value := LONG[@sectorBuffer + arcOfs + offset]
+
+PRI hiddenListingGroup() | bOk, rootSec
+' ATTR_HIDDEN "should not show in dir listing" (fatgen103, the ATTR_HIDDEN row), and the two
+' listing calls, readDirectory() by index and readDirectoryHandle() by handle, skip hidden entries.
+' Two files are made; the first is marked hidden raw. Both calls list the second and not the
+' first; with the bit cleared raw both list the first again. The fixtures are removed.
+'
+' @local bOk - A step succeeded
+' @local rootSec - The root's first sector
+
+    utils.startTestGroup(@"Hidden entries are not listed")
+    rootSec := sd.debugGetRootSec()
+    sd.changeDirectory(@"/")
+    sd.deleteFile(@efShownName)
+    sd.deleteFile(@efHiddenName)
+
+    utils.startTest(@"readDirectory() and readDirectoryHandle() list a visible file and skip a hidden one, and list it again once the bit is cleared")
+    utils.setCheckCountPerTest(7)
+    bOk := writePattern(@efShownName)
+    bOk := writePattern(@efHiddenName) AND bOk
+    bOk := bOk AND setEntryAttrRaw(rootSec, @sfnEfHidden, sd.ATTR_HIDDEN, 0)
+    utils.evaluateSubBool(bOk, @"two files made and the hidden bit set on the second (raw)", true)
+    utils.evaluateSubBool(listedByIndex(@efShownName), @"readDirectory() lists the visible file", true)
+    utils.evaluateSubBool(listedByIndex(@efHiddenName), @"readDirectory() does not list the hidden file", false)
+    utils.evaluateSubBool(listsName(@efShownName), @"readDirectoryHandle() lists the visible file", true)
+    utils.evaluateSubBool(listsName(@efHiddenName), @"readDirectoryHandle() does not list the hidden file", false)
+    bOk := setEntryAttrRaw(rootSec, @sfnEfHidden, 0, sd.ATTR_HIDDEN)
+    utils.evaluateSubBool(bOk AND listedByIndex(@efHiddenName), @"with the bit cleared (raw) readDirectory() lists it", true)
+    utils.evaluateSubBool(bOk AND listsName(@efHiddenName), @"and readDirectoryHandle() lists it", true)
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+
+    sd.deleteFile(@efShownName)
+    sd.deleteFile(@efHiddenName)
+
+PRI listedByIndex(pName) : bFound | idx, pEntry
+' Enumerate the working directory by index and look for one name, as fileName() returns it.
+'
+' @param pName - The name to look for
+' @returns bFound - TRUE when readDirectory() returned the name
+' @local idx - Entry index
+' @local pEntry - Entry pointer from readDirectory()
+
+    bFound := false
+    idx := 0
+    repeat
+        pEntry := sd.readDirectory(idx++)
+        if pEntry == 0
+            quit
+        if strcomp(sd.fileName(), pName)
+            bFound := true
+            quit
+
+PRI readOnlyGroup() | bOk, bPlanted, cluster, cell1, cell2, freeBefore, status, rootSec
+' ATTR_READ_ONLY: "writes to the file should fail" (fatgen103). A file marked read-only raw is
+' refused by openFileWrite() and by compactFile() (which moves its clusters and rewrites its
+' entry) with E_FILE_PROTECTED, still reads, and nothing is changed: its entry, the FAT cells of
+' its cluster in both FATs and the free space are as they were. The old driver opened it for
+' writing and compacted it. deleteFile() refused it already, and still does.
+'
+' @local bOk - A check passed
+' @local bPlanted - The file was written and marked read-only
+' @local cluster - The file's first cluster
+' @local cell1 - Its FAT1 cell before
+' @local cell2 - Its FAT2 cell before
+' @local freeBefore - Free sectors before
+' @local status - Most recent driver return code
+' @local rootSec - The root's first sector
+
+    utils.startTestGroup(@"A read-only file is not opened for writing")
+
+    utils.startTest(@"openFileWrite() and compactFile() of a read-only file return E_FILE_PROTECTED and change nothing")
+    utils.setCheckCountPerTest(9)
+    rootSec := sd.debugGetRootSec()
+    sd.changeDirectory(@"/")
+    setEntryAttrRaw(rootSec, @sfnRo, 0, sd.ATTR_READONLY)                       ' a fixture an aborted run left read-only could not be deleted
+    sd.deleteFile(@roName)
+    cluster := 0
+    bPlanted := writePattern(@roName)
+    if bPlanted
+        bPlanted := setEntryAttrRaw(rootSec, @sfnRo, sd.ATTR_READONLY, 0)
+    if bPlanted
+        captureEntry(@roEntryBefore)
+        cluster := entryClusterRaw()
+        cell1 := fatCell(1, cluster)
+        cell2 := fatCell(2, cluster)
+        freeBefore := sd.freeSpace()
+    utils.evaluateSubBool(bPlanted AND cluster +>= sd.ROOT_CLUSTER, @"RTRO.TXT written with 600 bytes and marked read-only (raw)", true)
+    status := sd.openFileWrite(@roName)
+    if status >= 0
+        sd.closeFileHandle(status)
+    utils.evaluateSubValue(status, @"openFileWrite() is refused", sd.E_FILE_PROTECTED)
+    utils.evaluateSubValue(sd.compactFile(@roName), @"compactFile() is refused", sd.E_FILE_PROTECTED)
+    utils.evaluateSubBool(readsPattern(@roName), @"openFileRead() still reads the 600 bytes", true)
+    bOk := findEntryRawIn(rootSec, @sfnRo)
+    if bOk
+        bOk := utils.bytesEqual(@sectorBuffer + arcOfs, @roEntryBefore, sd.DIR_ENTRY_SIZE)
+    utils.evaluateSubBool(bOk, @"the entry is byte for byte as it was (raw)", true)
+    utils.evaluateSubBool(fatCell(1, cluster) == cell1 AND fatCell(2, cluster) == cell2, @"the FAT1 and FAT2 cells of its cluster are as they were", true)
+    utils.evaluateSubValue(sd.freeSpace(), @"free space is as it was", freeBefore)
+    utils.evaluateSubValue(sd.deleteFile(@roName), @"deleteFile() still refuses a read-only file", sd.E_FILE_PROTECTED)
+    bOk := setEntryAttrRaw(rootSec, @sfnRo, 0, sd.ATTR_READONLY)
+    if bOk
+        bOk := sd.deleteFile(@roName) == sd.SUCCESS
+    utils.evaluateSubBool(bOk, @"with the attribute cleared again the file is deleted", true)
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+
+PRI noClusterReadGroup() | handle, bOk, bPlanted, status, rootSec, savedHi, savedLo
+' An entry with data and no first cluster names nothing to read, and the old driver read sector 0
+' (the MBR) as the file's data. The entry of a 600-byte file is patched raw to first cluster 0:
+' openFileRead() must return E_BAD_CHAIN and leave the entry as patched. An empty file with cluster
+' 0 (what a PC writes) still opens. With the cluster words restored the file reads back whole.
+'
+' @local handle - File handle
+' @local bOk - A check passed
+' @local bPlanted - The entry was patched and reads back with cluster 0 and size 600
+' @local status - Most recent driver return code
+' @local rootSec - The root's first sector
+' @local savedHi - The entry's first-cluster high word as found
+' @local savedLo - The entry's first-cluster low word as found
+
+    utils.startTestGroup(@"A file with data and no first cluster is not opened for reading")
+
+    utils.startTest(@"openFileRead() of a 600-byte entry with cluster 0 returns E_BAD_CHAIN; an empty cluster-0 file opens")
+    utils.setCheckCountPerTest(6)
+    rootSec := sd.debugGetRootSec()
+    sd.changeDirectory(@"/")
+    sd.deleteFile(@ncName)
+    sd.deleteFile(@neName)
+    bPlanted := false
+    if writePattern(@ncName)
+        if findEntryRawIn(rootSec, @sfnNc)
+            savedHi := WORD[@sectorBuffer + arcOfs + sd.DE_CLUS_HI_OFFSET]
+            savedLo := WORD[@sectorBuffer + arcOfs + sd.DE_CLUS_LO_OFFSET]
+            WORD[@sectorBuffer + arcOfs + sd.DE_CLUS_HI_OFFSET] := 0
+            WORD[@sectorBuffer + arcOfs + sd.DE_CLUS_LO_OFFSET] := 0
+            if sd.writeSectorRaw(arcSec, @sectorBuffer) == sd.SUCCESS
+                sd.setTestInvalidateCaches()
+                if findEntryRawIn(rootSec, @sfnNc)
+                    captureEntry(@ncEntryBefore)
+                    bPlanted := entryClusterRaw() == 0 AND LONG[@sectorBuffer + arcOfs + sd.DE_FILESIZE_OFFSET] == 600
+    utils.evaluateSubBool(bPlanted, @"RTNC.TXT has size 600 and first cluster 0 (raw patch, read back)", true)
+    status := sd.openFileRead(@ncName)
+    if status >= 0
+        sd.closeFileHandle(status)
+    utils.evaluateSubValue(status, @"openFileRead() is refused", sd.E_BAD_CHAIN)
+    bOk := findEntryRawIn(rootSec, @sfnNc)
+    if bOk
+        bOk := utils.bytesEqual(@sectorBuffer + arcOfs, @ncEntryBefore, sd.DIR_ENTRY_SIZE)
+    utils.evaluateSubBool(bOk, @"the entry is byte for byte as patched (raw)", true)
+
+    bOk := false
+    handle := sd.createFileNew(@neName)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+        handle := sd.openFileRead(@neName)
+        if handle >= 0
+            bOk := sd.fileSizeHandle(handle) == 0
+            sd.closeFileHandle(handle)
+    utils.evaluateSubBool(bOk, @"an empty file, which carries cluster 0, opens for reading", true)
+
+    bOk := false
+    if bPlanted AND findEntryRawIn(rootSec, @sfnNc)
+        WORD[@sectorBuffer + arcOfs + sd.DE_CLUS_HI_OFFSET] := savedHi
+        WORD[@sectorBuffer + arcOfs + sd.DE_CLUS_LO_OFFSET] := savedLo
+        if sd.writeSectorRaw(arcSec, @sectorBuffer) == sd.SUCCESS
+            sd.setTestInvalidateCaches()
+            bOk := readsPattern(@ncName)
+    utils.evaluateSubBool(bOk, @"with the cluster words restored the file reads back its 600 bytes", true)
+    utils.evaluateSubBool(sd.deleteFile(@ncName) == sd.SUCCESS AND sd.deleteFile(@neName) == sd.SUCCESS, @"both fixtures deleted", true)
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
 
 con { license }
 

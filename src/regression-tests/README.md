@@ -10,7 +10,7 @@ Automated regression test suite for the P2 SD Card Driver. All tests execute on 
 
 | Test Suite | Description | Tests |
 |------------|-------------|-------|
-| **Mount Tests** | Card initialization, mounting, unmounting, pre/post-mount errors, double-mount, structural corruption (raw-patched MBR/VBR/FSInfo), RAW-mode gate, driver identity | 45 |
+| **Mount Tests** | Card initialization, mounting, unmounting, pre/post-mount errors, double-mount, structural corruption (raw-patched MBR/VBR/FSInfo), a root directory moved off cluster 2, RAW-mode gate, driver identity | 45 |
 | **File Operations** | Create, open, close, delete, rename, filename edge cases, cluster-0 lazy-allocation fixtures (V3 handle API) | 35 |
 | **Read/Write Tests** | Data integrity, sector/cluster boundaries, constant patterns, tellHandle/EOF, multi-cluster, large files | 49 |
 | **Directory Tests** | Directory listing, navigation, deep nesting, boundaries, many-file stress, stale cluster, cluster-0 chdir rejection | 33 |
@@ -200,7 +200,7 @@ cd tools/
 ./run_test.sh ../src/regression-tests/SD_RT_defrag_tests.spin2 -t 120
 
 # Format test (WARNING: erases card!)
-./run_test.sh ../src/regression-tests/SD_RT_format_tests.spin2 -t 300
+./run_test.sh ../src/regression-tests/SD_RT_format_tests.spin2 -t 210
 ```
 
 **Note:** Format tests will **erase all data** on the card. The `-t` flag sets timeout in seconds (default 60).

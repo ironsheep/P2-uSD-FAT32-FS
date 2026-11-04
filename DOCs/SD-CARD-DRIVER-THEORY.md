@@ -70,7 +70,18 @@ Filesystem commands are rejected with `E_NOT_MOUNTED` when not in `MODE_FILESYST
 
 ### Mount Validation
 
-`mount()` validates the volume's structure before accepting it, first failure wins: the MBR partition-type byte must name a FAT32 partition (`E_NOT_FAT32`), the VBR's bytes-per-sector must be 512 (`E_BAD_SECTOR_SIZE`), the FAT count must be 2 (`E_NOT_FAT32`), and sectors-per-cluster must be a power of two and **nonzero** (`E_NOT_FAT32` -- zero is rejected rather than dividing by zero in the worker). A structurally corrupt card therefore fails the mount with a specific code instead of hanging. A bad FSInfo sector is deliberately **tolerated** at mount -- the free-count hint is rebuilt lazily -- and surfaces as `E_BAD_FSINFO` only if a later update to it fails at sync/unmount time.
+`mount()` validates the volume's structure before accepting it, first failure wins: the MBR partition-type byte must name a FAT32 partition (`E_NOT_FAT32`), the VBR's bytes-per-sector must be 512 (`E_BAD_SECTOR_SIZE`), sectors-per-cluster must be a power of two and **nonzero** (`E_NOT_FAT32` -- zero is rejected rather than dividing by zero in the worker), the FAT count must be 2 (`E_NOT_FAT32`), the volume's total sector count must fit inside its MBR partition (`E_NOT_FAT32`), the sector counts must describe a real data region (`E_NOT_FAT32`), and the root directory's first cluster must be a cluster of the volume whose FAT entry holds a link or an end-of-chain mark (`E_NOT_FAT32`). The data-region check is where the volume's **cluster count** is worked out: the sectors left after the reserved area and both FATs, divided into whole clusters, refused when there is no data region, when the FAT is larger than a 28-bit cell number can fill, or when the count is more than the FAT has cells for or more than FAT32 can number. The allocator, `freeSpace()` and every chain walk stay inside that count. A structurally corrupt card therefore fails the mount with a specific code instead of hanging. A bad FSInfo sector is deliberately **tolerated** at mount -- the free-count hint is rebuilt lazily -- and surfaces as `E_BAD_FSINFO` only if a later update to it fails at sync/unmount time.
+
+### Where the Root Directory Is
+
+The FAT32 specification makes the boot sector's root-cluster field (`BPB_RootClus`) "usually 2 but not required to be 2", and a utility that moves the root off a bad cluster 2 sets it to another cluster. So mount keeps two things apart:
+
+| Value | What it is | Used for |
+|-------|-----------|----------|
+| Data region start | The first sector after both FATs, which is cluster 2's first sector | Every cluster-to-sector conversion, and the floor below which no file data is ever written |
+| Root cluster and sector | The cluster the boot sector names, and its first sector | Opening `/`, the volume-label scan, and resolving a `..` entry |
+
+The two are the same sector only when the root is cluster 2. A first-level directory's `..` entry holds cluster 0 for the root on FAT32 as on the older FATs, so `changeDirectory("..")` from such a directory goes to the root's first sector, wherever it is. The root's own FAT entry must be a link or an end-of-chain mark: a root cluster the FAT called free would be handed to the next file written, over the root's entries, so such a volume is refused at mount instead.
 
 ## Card Presence Detection
 
@@ -1164,7 +1175,7 @@ The driver uses a next-fit allocator rather than first-fit. After each allocatio
    - If starting a new chain: use the `fsi_nxt_free` hint from FSInfo
    - Fallback: cluster 2 (first data cluster)
 2. Scan forward through the FAT looking for a zero (free) entry
-3. If the scan reaches the end of the FAT without finding a free cluster, wrap to cluster 2 and continue
+3. If the scan reaches the volume's last cluster without finding a free one, wrap to cluster 2 and continue. The FAT is padded out to whole sectors, and formatters often give it more room than the volume has clusters; those spare cells read as free but are not clusters, so the scan never takes one
 4. If the scan returns to the starting position after wrapping, the disk is full (`E_DISK_FULL`)
 5. When a free cluster is found: mark it as EOC (`$0FFFFFFF`), link the previous cluster if extending, write both FAT copies, update `fsi_nxt_free` and `fsi_free_count`
 
@@ -1196,6 +1207,12 @@ if (h_position & !SECTOR_OFFSET_MASK) < h_size    ' sector-aligned base position
 ```
 
 Appending at a position that is mid-sector (for example, a 100-byte file reopened and extended) leaves `h_position == h_size`, both inside the same sector. Testing `h_position < h_size` directly (the historical Bug B) reports "past end of file" and zero-fills the buffer, wiping the file's existing leading bytes. Sector-aligning the position first makes the test ask the correct question, so the existing bytes are loaded and preserved.
+
+### Which cluster links the driver follows
+
+Every walk of a cluster chain -- reading, seeking, writing, scanning a directory, freeing a chain, the contiguous and compaction operations -- judges each link by the same rule. A link is followed only when it names a cluster of the volume: clusters 2 through the volume's last. An end-of-chain mark ends the walk. Anything else is refused with `E_BAD_CHAIN`: a link of 0 (a free cell), 1 (reserved), the bad-cluster mark `$0FFF_FFF7`, or a number past the volume's last cluster. Following such a link would serve a FAT, reserved or foreign sector as file data, or free another file's clusters.
+
+The same rule covers the first cluster a directory entry names. A file whose entry names an invalid first cluster is refused at `openFileRead()` and `openFileWrite()` with `E_BAD_CHAIN`, and a directory whose entry does is refused by every call that looks it up, including `changeDirectory()`, `openDirectory()`, `deleteFile()` and `rename()`, because the search would otherwise go on into a sector computed from the bad number. A corrupt *file* entry can still be deleted or renamed. Deleting it removes the entry; when its first cluster is past the volume's last, `deleteFile()` also reports `E_BAD_CHAIN` for the chain it could not free.
 
 ### Metadata-region guard
 
@@ -1362,10 +1379,10 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `E_NOT_MOUNTED` | -20 | Filesystem not mounted |
 | `E_DIR_FULL` | -49 | Directory full — no free entry slot, chain ended. The path IS valid. |
 | `E_INIT_FAILED` | -21 | **Reserved — never returned.** Superseded by specific init causes (`E_NO_CARD`, `E_BAD_RESPONSE`, `E_TIMEOUT`). |
-| `E_NOT_FAT32` | -22 | Card not formatted as FAT32 |
+| `E_NOT_FAT32` | -22 | Card not formatted as FAT32, or its boot sector describes a volume the driver will not mount (see Mount Validation) |
 | `E_BAD_SECTOR_SIZE` | -23 | Sector size not 512 bytes |
 | `E_BAD_FSINFO` | -24 | FSInfo sector signatures invalid (free-space hint cannot be updated) |
-| `E_BAD_CHAIN` | -25 | Cluster chain disagrees with the directory entry (chain walk went wrong) |
+| `E_BAD_CHAIN` | -25 | Cluster chain disagrees with the directory entry, a directory's chain is cyclic, or a chain or directory entry names a cluster the volume cannot have (see Which cluster links the driver follows) |
 | `E_STACK_OVERFLOW` | -26 | Worker cog wrote past its stack -- nothing it reports can be trusted |
 | `E_METADATA_PROTECTED` | -27 | Raw write below the mounted volume's boot sector refused -- the mount holds geometry derived from that region |
 | `E_FILE_NOT_FOUND` | -40 | File doesn't exist |
@@ -1543,6 +1560,7 @@ diagnosing the wrong thing.
 | `getCommandCRCProbe() : code` | `CRCP_*` -- what the init probe established about command-CRC checking on this card, including `CRCP_NO_ENFORCE` |
 | `getWriteDiag() : result_code, r1_resp, data_resp, sector_num` | Last write diagnostic data |
 | `debugGetRootSec() : sector` | Root directory sector |
+| `debugGetDataSec() : sector` | First sector of the data region (cluster 2) |
 | `debugGetDirSec() : sector` | Calling cog's directory sector |
 | `debugGetVbrSec() : sector` | VBR sector |
 | `debugGetFatSec() : sector` | FAT start sector |
@@ -1571,6 +1589,7 @@ genuine one: same error code, same cache invalidation, same diagnostic counters.
 | `setTestForceWriteError(count)` | Corrupt the CRC of the next N single-block write attempts on any sector (a re-send is an attempt). With the card's CRC checking on, 1 is refused once and recovered; `MAX_WRITE_CRC_RETRIES` is refused every time |
 | `setTestForceCmdCrcR1(r1)` | Substitute the R1 the command-CRC probe sees from its deliberately-wrong frame, so every arm of the verdict is reachable from any card. Arm before `mount()` |
 | `setTestMaxClusters(max)` | Set artificial cluster limit (disk-full testing) |
+| `setTestMaxDirEntries(max)` | Set artificial directory size limit in entries (directory-limit testing) |
 | `getTestErrorCount() : count` | Count of injected test errors triggered |
 | `clearTestErrors()` | Reset all injection state, leaving no residue |
 

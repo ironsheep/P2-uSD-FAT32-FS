@@ -15,6 +15,7 @@
    USAGE:
      fmt.format(cs, mosi, miso, sck)                    ' Format with default label "P2-XFER"
      fmt.formatWithLabel(cs, mosi, miso, sck, @"MYCARD")  ' Format with custom label (max 11 chars)
+     fmt.formatVolume(cs, mosi, miso, sck, @"MYCARD", 1_048_576)  ' Format a volume of that many sectors
 
    WARNING: This will ERASE ALL DATA on the card!
 }
@@ -24,9 +25,8 @@ CON
     DEBUG_DISABLE = 0   ' Enable debug output
 
     ' FAT32 formatting parameters (values NOT exported by driver)
-    RESERVED_SECTORS    = 32              ' Standard for FAT32
+    RESERVED_SECTORS    = 32              ' The least reserved area the formatter writes; the volume pads it so the data area starts on a cluster boundary
     FAT32_MEDIA_TYPE    = $0FFFFFF8       ' Media descriptor in FAT[0]
-    FSINFO_TRAIL_SIG    = $AA550000       ' FSInfo trailing signature
 
     ' Multi-sector write batch size for initFAT/initRootDirectory
     MULTI_BATCH_SIZE    = 64              ' Sectors per CMD25 batch (32 KB)
@@ -68,24 +68,18 @@ CON
     VBR_JUMP_BYTE2      = $90
     MEDIA_TYPE_FIXED    = $F8
     DRIVE_NUM_HDD       = $80
-    EXT_BOOT_SIG_VAL    = $29
 
     ' FSInfo field offsets
     FSINFO_SIG2_OFF        = $1E4
     FSINFO_FREE_COUNT_OFF  = $1E8
     FSINFO_NEXT_FREE_OFF   = $1EC
 
-    ' MBR partition sub-offsets
-    MBR_PART_TYPE_OFF   = $1C2
-    MBR_PART_LBA_START  = $1C6
-    MBR_PART_LBA_SIZE   = $1CA
-
     ' Geometry constants
-    VOLUME_LABEL_LEN        = 11
     PARTITION_ALIGN_SECTOR  = 8192
     BACKUP_VBR_OFFSET       = 6
     FSINFO_SECTOR_OFFSET    = 1
-    MIN_FAT32_CLUSTERS      = 65525
+    BOOT_EXTRA_SECTOR_OFFSET = 2          ' the boot record's third sector (boot signature only)
+    FAT_TYPE_MARGIN         = 16          ' clusters kept clear of a FAT-type boundary value
 
     ' Volume label (11 chars, space padded) - "P2-XFER    "
     DEFAULT_LABEL_0     = $58_2D_32_50    ' "P2-X" (little endian: P, 2, -, X)
@@ -127,9 +121,11 @@ VAR
     BYTE    zeroBuf[MULTI_BATCH_SIZE * sd.SECTOR_SIZE]  ' 32 KB zero buffer for CMD25 batches
 
     ' Card geometry
-    LONG    totalSectors
+    LONG    totalSectors        ' the card's sectors, or the end of the volume when volumeSectorsWanted limits it
+    LONG    volumeSectorsWanted ' size of the volume to make, in sectors; 0 = the whole card after the partition start
     LONG    sectorsPerCluster
     LONG    sectorsPerFat
+    LONG    reservedSectors     ' BPB_RsvdSecCnt: RESERVED_SECTORS plus the padding that aligns the data area to the cluster size
     LONG    dataSectors
     LONG    totalClusters
     LONG    partitionStart      ' LBA of partition start (VBR)
@@ -139,6 +135,10 @@ VAR
 
     ' Volume label (12 bytes: 11 chars + null)
     BYTE    volumeLabel[12]
+    LONG    volumeSerial        ' BS_VolID written to the boot sector and to its backup
+    LONG    labelStatus         ' sd.SUCCESS, or sd.E_INVALID_PARAM when the requested label is refused (see setLabel())
+    LONG    labelBad            ' with labelStatus refused: the first character of the label a FAT name may not hold, 0 when the refusal is a leading space
+    LONG    bNoLabel            ' TRUE when the label was empty or all spaces: no root label entry, BS_VolLab "NO NAME"
 
 DAT { singleton cog state for async format }
 
@@ -175,10 +175,20 @@ PUB format(cs, mosi, miso, sck) : bSuccess
     pinMISO := miso
     pinSCK := sck
     setDefaultLabel()
+    volumeSectorsWanted := 0
     bSuccess := doFormat()
 
-PUB formatWithLabel(cs, mosi, miso, sck, pLabel) : bSuccess | idx, ch
+PUB formatWithLabel(cs, mosi, miso, sck, pLabel) : bSuccess
 '' Format the SD card with a custom volume label.
+''
+'' The label is stored as the driver's setVolumeLabel() stores one: lower case becomes upper
+'' case, it is cut or space-padded to 11 characters, and a first character of $E5 is written
+'' to the root directory entry as $05. An empty or all-space label means no label: the root
+'' directory gets no label entry and the boot sectors hold "NO NAME    " (the value the FAT
+'' specification gives a volume without one). A label with a character a FAT name may not hold
+'' (anything below a space, and " * + , . / : ; < = > ? [ \ ] |), or one that starts with a
+'' space and has other characters after it, is refused: nothing is written to the card and
+'' FALSE is returned.
 ''
 '' @param cs - Chip Select pin number
 '' @param mosi - Master Out Slave In pin number
@@ -191,21 +201,39 @@ PUB formatWithLabel(cs, mosi, miso, sck, pLabel) : bSuccess | idx, ch
     pinMOSI := mosi
     pinMISO := miso
     pinSCK := sck
+    setLabel(pLabel)
+    volumeSectorsWanted := 0
 
-    ' Copy and pad label to 11 characters
-    bytefill(@volumeLabel, " ", 11)
-    volumeLabel[11] := 0
+    bSuccess := doFormat()
 
-    idx := 0
-    repeat while idx < 11
-        ch := BYTE[pLabel][idx]
-        if ch == 0
-            quit
-        ' Convert to uppercase for FAT compatibility
-        if ch >= "a" and ch <= "z"
-            ch -= 32
-        volumeLabel[idx] := ch
-        idx++
+PUB formatVolume(cs, mosi, miso, sck, pLabel, volumeSectors) : bSuccess
+'' Format the SD card with a custom volume label and a volume of a chosen size.
+''
+'' The partition starts where formatWithLabel() starts it and holds volumeSectors sectors; the
+'' sectors after it are not written. The label is normalized and refused as formatWithLabel()
+'' describes. A volumeSectors of 0, or one larger than the card holds after the partition
+'' start, makes the volume as large as the card allows, as formatWithLabel() does. The volume
+'' must still be a FAT32 one, and the specification asks that its cluster count be at least 16
+'' clear of the FAT16 boundary of 65,525: with fewer than 65,541 clusters the format is refused
+'' (FALSE) and nothing is written. At the cluster size the formatter picks for a volume of up
+'' to 8 GB (8 sectors), 1,048,576 sectors (512 MB) give about 130,800 clusters. The reserved
+'' area is padded (never below 32 sectors) so that the first data sector is a multiple of the
+'' cluster size, counted from the partition start and as a card sector.
+''
+'' @param cs - Chip Select pin number
+'' @param mosi - Master Out Slave In pin number
+'' @param miso - Master In Slave Out pin number
+'' @param sck - Serial Clock pin number
+'' @param pLabel - Pointer to null-terminated string (max 11 chars)
+'' @param volumeSectors - Size of the volume in sectors (unsigned), or 0 for the whole card
+'' @returns bSuccess - TRUE if every format step succeeded, FALSE otherwise
+
+    pinCS := cs
+    pinMOSI := mosi
+    pinMISO := miso
+    pinSCK := sck
+    setLabel(pLabel)
+    volumeSectorsWanted := volumeSectors
 
     bSuccess := doFormat()
 
@@ -234,11 +262,16 @@ PUB startFormat(cs, mosi, miso, sck) : bStarted
     pinMISO := miso
     pinSCK := sck
     setDefaultLabel()
+    volumeSectorsWanted := 0
     bStarted := doStartCog()
 
 
-PUB startFormatWithLabel(cs, mosi, miso, sck, pLabel) : bStarted | idx, ch
+PUB startFormatWithLabel(cs, mosi, miso, sck, pLabel) : bStarted
 '' Launch format with custom label in a new cog
+''
+'' The label is normalized as formatWithLabel() describes. A label with a character a FAT name
+'' may not hold still launches the cog, which reports the refusal through the output FIFO,
+'' writes nothing to the card and finishes with getResult() FALSE.
 ''
 '' @param cs - Chip Select pin number
 '' @param mosi - Master Out Slave In pin number
@@ -251,21 +284,8 @@ PUB startFormatWithLabel(cs, mosi, miso, sck, pLabel) : bStarted | idx, ch
     pinMOSI := mosi
     pinMISO := miso
     pinSCK := sck
-
-    ' Copy and pad label to 11 characters
-    bytefill(@volumeLabel, " ", 11)
-    volumeLabel[11] := 0
-
-    idx := 0
-    repeat while idx < 11
-        ch := BYTE[pLabel][idx]
-        if ch == 0
-            quit
-        if ch >= "a"
-            if ch <= "z"
-                ch -= 32
-        volumeLabel[idx] := ch
-        idx++
+    setLabel(pLabel)
+    volumeSectorsWanted := 0
 
     bStarted := doStartCog()
 
@@ -355,11 +375,20 @@ PRI doFormatCog() : bSuccess | ok
     fifo.putFmt1(@"Volume Label: %s", @volumeLabel)
     fifo.put(@" ")
 
-    ' Initialize card
-    fifo.put(@"Initializing SD card...")
-    ok := (sd.initCardOnly(pinCS, pinMOSI, pinMISO, pinSCK) >= 0)
+    ' A label with a character a FAT name may not hold is refused before the card is touched
+    ok := (labelStatus == sd.SUCCESS)
     if not ok
-        fifo.put(@"ERROR: Could not initialize SD card!")
+        if labelBad <> 0
+            fifo.putFmt1(@"ERROR: Volume label holds $%x, which a FAT name may not contain -- nothing was written", labelBad)
+        else
+            fifo.put(@"ERROR: Volume label starts with a space, which a FAT name may not -- nothing was written")
+
+    ' Initialize card
+    if ok
+        fifo.put(@"Initializing SD card...")
+        ok := (sd.initCardOnly(pinCS, pinMOSI, pinMISO, pinSCK) >= 0)
+        if not ok
+            fifo.put(@"ERROR: Could not initialize SD card!")
 
     ' Get card size
     if ok
@@ -369,7 +398,8 @@ PRI doFormatCog() : bSuccess | ok
             fifo.put(@"ERROR: Could not read card size!")
 
     if ok
-        fifo.putFmt2(@"Card: %d sectors (%d MB)", totalSectors, totalSectors / 2048)
+        ' Unsigned: a card of 1 TB or more has 2^31 sectors or more, negative as a signed long
+        fifo.putFmt2(@"Card: %u sectors (%u MB)", totalSectors, totalSectors +/ 2048)
 
         ' Calculate filesystem parameters
         ok := calculateParameters()
@@ -432,7 +462,7 @@ PRI doFormatCog() : bSuccess | ok
         fifo.put(@" ")
         fifo.put(@"=== FORMAT COMPLETE ===")
         fifo.putFmt1(@"Volume: %s", @volumeLabel)
-        fifo.putFmt2(@"Size: %d MB, Clusters: %d", totalSectors / 2048, totalClusters)
+        fifo.putFmt2(@"Size: %u MB, Clusters: %u", totalSectors +/ 2048, totalClusters)
         bSuccess := true
 
 
@@ -446,6 +476,24 @@ PRI setDefaultLabel()
     BYTE[@volumeLabel][9] := " "
     BYTE[@volumeLabel][10] := " "
     volumeLabel[11] := 0
+    labelStatus := sd.SUCCESS
+    labelBad := 0
+    bNoLabel := false
+
+PRI setLabel(pLabel)
+' Normalize a requested volume label into volumeLabel with the driver's own rule, the one
+' setVolumeLabel() stores a label by (sd.normalizeVolumeLabel()): a-z become A-Z, the text is
+' cut at 11 characters or padded to 11 with spaces, and a first character of $E5 stays $E5 here
+' (the root directory entry holds it as $05, see initRootDirectory()). An empty or all-space
+' label means no label: bNoLabel is set, the root directory gets no label entry, and
+' volumeLabel becomes "NO NAME", the value fatgen103 gives BS_VolLab for a volume with no
+' label. A label the driver refuses (a character a FAT name may not hold, or a leading space
+' with other characters after it) leaves labelStatus at sd.E_INVALID_PARAM and the first such
+' character in labelBad, and stops the format before anything is written to the card.
+'
+' @param pLabel - Pointer to the null-terminated label text
+
+    labelStatus, bNoLabel, labelBad := sd.normalizeVolumeLabel(pLabel, @volumeLabel)
 
 PRI doFormat() : bSuccess | ok, rdStatus
 ' Execute the format operation: MBR, VBR, FSInfo, FAT tables, root directory.
@@ -460,11 +508,20 @@ PRI doFormat() : bSuccess | ok, rdStatus
     debug("==============================================")
     debug(" ")
 
-    ' Initialize card (low-level, no filesystem mount)
-    debug("* Initializing SD card...")
-    ok := (sd.initCardOnly(pinCS, pinMOSI, pinMISO, pinSCK) >= 0)
+    ' A label with a character a FAT name may not hold is refused before the card is touched
+    ok := (labelStatus == sd.SUCCESS)
     if not ok
-        debug("ERROR: Could not initialize SD card!")
+        if labelBad <> 0
+            debug("ERROR: Volume label holds ", uhex_byte_(labelBad), ", which a FAT name may not contain -- nothing was written")
+        else
+            debug("ERROR: Volume label starts with a space, which a FAT name may not -- nothing was written")
+
+    ' Initialize card (low-level, no filesystem mount)
+    if ok
+        debug("* Initializing SD card...")
+        ok := (sd.initCardOnly(pinCS, pinMOSI, pinMISO, pinSCK) >= 0)
+        if not ok
+            debug("ERROR: Could not initialize SD card!")
 
     ' Get card size
     if ok
@@ -476,7 +533,7 @@ PRI doFormat() : bSuccess | ok, rdStatus
 
     if ok
         debug("  Total sectors: ", udec_(totalSectors))
-        debug("  Card size: ", udec_(totalSectors / 2048), " MB")
+        debug("  Card size: ", udec_(totalSectors +/ 2048), " MB")
 
         ' Calculate filesystem parameters
         debug("* Calculating filesystem parameters...")
@@ -506,12 +563,12 @@ PRI doFormat() : bSuccess | ok, rdStatus
         rdStatus := sd.readSectorRaw(0, @verifyBuf)
         debug("  MBR read status: ", sdec_(rdStatus))
 #ifdef __FLEXSPIN__
-        debug("  MBR readback: sig=", uhex_word_(WORD[@verifyBuf + sd.BOOT_SIG_OFFSET]), " type=", uhex_byte_(verifyBuf[MBR_PART_TYPE_OFF]), " start=", udec_(LONG[@verifyBuf + MBR_PART_LBA_START]))
+        debug("  MBR readback: sig=", uhex_word_(WORD[@verifyBuf + sd.BOOT_SIG_OFFSET]), " type=", uhex_byte_(verifyBuf[sd.MBR_PART_TYPE_OFFSET]), " start=", udec_(LONG[@verifyBuf + sd.MBR_PART_LBA_OFFSET]))
         debug("  MBR read[0..7]: ", uhex_byte_(verifyBuf[0]), " ", uhex_byte_(verifyBuf[1]), " ", uhex_byte_(verifyBuf[2]), " ", uhex_byte_(verifyBuf[3]), " ", uhex_byte_(verifyBuf[4]), " ", uhex_byte_(verifyBuf[5]), " ", uhex_byte_(verifyBuf[6]), " ", uhex_byte_(verifyBuf[7]))
 #else
         debug("  MBR readback: sig=", uhex_word_(WORD[@verifyBuf + sd.BOOT_SIG_OFFSET]), ...
-          " type=", uhex_byte_(verifyBuf[MBR_PART_TYPE_OFF]), ...
-          " start=", udec_(LONG[@verifyBuf + MBR_PART_LBA_START]))
+          " type=", uhex_byte_(verifyBuf[sd.MBR_PART_TYPE_OFFSET]), ...
+          " start=", udec_(LONG[@verifyBuf + sd.MBR_PART_LBA_OFFSET]))
         debug("  MBR read[0..7]: ", uhex_byte_(verifyBuf[0]), " ", uhex_byte_(verifyBuf[1]), ...
           " ", uhex_byte_(verifyBuf[2]), " ", uhex_byte_(verifyBuf[3]), ...
           " ", uhex_byte_(verifyBuf[4]), " ", uhex_byte_(verifyBuf[5]), ...
@@ -582,7 +639,7 @@ PRI doFormat() : bSuccess | ok, rdStatus
         debug("==============================================")
         debug("  FORMAT COMPLETE")
         debug("  Volume: [", zstr_(@volumeLabel), "]")
-        debug("  Size: ", udec_(totalSectors / 2048), " MB")
+        debug("  Size: ", udec_(totalSectors +/ 2048), " MB")
         debug("  Clusters: ", udec_(totalClusters))
         debug("==============================================")
         bSuccess := true
@@ -596,8 +653,21 @@ PRI calculateParameters() : bFitsFat32
 
     ' Partition starts at sector 8192 (4MB aligned for modern cards)
     partitionStart := PARTITION_ALIGN_SECTOR
+    if totalSectors +<= partitionStart + RESERVED_SECTORS
+        return                                                  ' the card ends inside the reserved area: nothing to lay out
 
-    ' Calculate data sectors available
+    ' A volume of a chosen size ends volumeSectorsWanted sectors after the partition start. The
+    ' comparison is made on the difference so the sum cannot wrap; a request the card cannot
+    ' hold leaves the volume as large as the card allows. From here totalSectors is the end of
+    ' the volume, and the partition, the BPB's total sector count and the cluster count follow it.
+    if volumeSectorsWanted <> 0 and volumeSectorsWanted +< totalSectors - partitionStart
+        totalSectors := partitionStart + volumeSectorsWanted
+
+    ' The BS_VolID the boot sector and its backup will both carry
+    volumeSerial := getct()
+
+    ' Calculate data sectors available. Every sector and cluster quantity here is unsigned: a
+    ' partition of 1 TB or more has 2^31 sectors or more, negative as a signed long.
     dataSectors := totalSectors - partitionStart
 
     ' Determine sectors per cluster based on volume size
@@ -607,32 +677,68 @@ PRI calculateParameters() : bFitsFat32
     '   <= 32GB: 32 sectors (16KB clusters)
     '   > 32GB:  64 sectors (32KB clusters)
 
-    if dataSectors <= 16_777_216        ' <= 8GB
+    if dataSectors +<= 16_777_216       ' <= 8GB
         sectorsPerCluster := 8
-    elseif dataSectors <= 33_554_432    ' <= 16GB
+    elseif dataSectors +<= 33_554_432   ' <= 16GB
         sectorsPerCluster := 16
-    elseif dataSectors <= 67_108_864    ' <= 32GB
+    elseif dataSectors +<= 67_108_864   ' <= 32GB
         sectorsPerCluster := 32
     else
         sectorsPerCluster := 64
 
-    ' Calculate sectors per FAT
-    ' Formula: sectorsPerFat = (dataSectors - RESERVED) / (clusterSize * 2 / 4 + sd.EXPECTED_FAT_COUNT)
-    ' Simplified approximation that works well:
-    totalClusters := (dataSectors - RESERVED_SECTORS) / sectorsPerCluster
-    sectorsPerFat := (totalClusters * 4 + sd.SECTOR_SIZE - 1) / sd.SECTOR_SIZE
+    ' A build symbol FORMAT_SPC_<n> (n = 1, 2, 4, 8, 16, 32 or 64) replaces the size-based
+    ' choice with a fixed cluster size, for formatting a card with a chosen layout.
+#ifdef FORMAT_SPC_1
+    sectorsPerCluster := 1
+#elseifdef FORMAT_SPC_2
+    sectorsPerCluster := 2
+#elseifdef FORMAT_SPC_4
+    sectorsPerCluster := 4
+#elseifdef FORMAT_SPC_8
+    sectorsPerCluster := 8
+#elseifdef FORMAT_SPC_16
+    sectorsPerCluster := 16
+#elseifdef FORMAT_SPC_32
+    sectorsPerCluster := 32
+#elseifdef FORMAT_SPC_64
+    sectorsPerCluster := 64
+#endif
+
+    ' Calculate sectors per FAT. The FAT is sized for the clusters that would fit after the
+    ' smallest reserved area, which is more than the layout below holds, so a cell exists for
+    ' every cluster whatever the reserved area grows to.
+    totalClusters := (dataSectors - RESERVED_SECTORS) +/ sectorsPerCluster
+    sectorsPerFat := (totalClusters * 4 + sd.SECTOR_SIZE - 1) +/ sd.SECTOR_SIZE
+
+    ' The reserved area is the one place the volume can be padded so that the data area
+    ' starts on a cluster boundary (BPB_RsvdSecCnt, in the FAT specification, is how a
+    ' formatter aligns the data area to the cluster size; BPB_HiddSec is not for that).
+    ' The first data sector, counted from the partition start, must be a multiple of the
+    ' cluster size in sectors. The partition start is a multiple of every cluster size, so
+    ' the sector's absolute address is then a multiple of it too. The padding is below one
+    ' cluster, and the FAT size above does not depend on it, so a single pass settles both.
+    reservedSectors := RESERVED_SECTORS + ((sectorsPerCluster - ((RESERVED_SECTORS + 2 * sectorsPerFat) +// sectorsPerCluster)) +// sectorsPerCluster)
 
     ' Recalculate actual data area
-    fat1Start := partitionStart + RESERVED_SECTORS
+    fat1Start := partitionStart + reservedSectors
     fat2Start := fat1Start + sectorsPerFat
     dataStart := fat2Start + sectorsPerFat
 
-    ' Recalculate total clusters with actual layout
-    dataSectors := totalSectors - dataStart
-    totalClusters := dataSectors / sectorsPerCluster
+    ' Recalculate total clusters with actual layout. The unsigned difference wraps when the card
+    ' ends before the data region starts, so that case is a card too small, never a huge volume.
+    if totalSectors +<= dataStart
+        totalClusters := 0
+    else
+        dataSectors := totalSectors - dataStart
+        totalClusters := dataSectors +/ sectorsPerCluster
 
-    ' FAT32 requires at least 65525 clusters
-    if totalClusters >= MIN_FAT32_CLUSTERS
+    ' The FAT type is decided by the cluster count alone, and an implementation that decides
+    ' it by a different arithmetic must still agree, so a volume is kept at least 16 clusters
+    ' clear of the FAT16/FAT32 boundary value of 65,525 clusters (the specification advises
+    ' this to avoid boundary computation errors): at least 65,525 + 16 clusters. At the other end
+    ' the count stays 16 below the largest cluster number FAT32 can address (the driver's
+    ' limit is $0FFFFFF5).
+    if totalClusters +>= sd.FAT32_MIN_CLUSTERS + FAT_TYPE_MARGIN and totalClusters +<= sd.FAT32_MAX_CLUSTERS - FAT_TYPE_MARGIN
         bFitsFat32 := true
 
 PRI writeMBR() : bWritten | partitionSectors
@@ -650,28 +756,28 @@ PRI writeMBR() : bWritten | partitionSectors
     buf[sd.MBR_PARTITION_OFFSET + 1] := $00                ' Starting head (CHS - ignored for LBA)
     buf[sd.MBR_PARTITION_OFFSET + 2] := $00                ' Starting sector (CHS)
     buf[sd.MBR_PARTITION_OFFSET + 3] := $00                ' Starting cylinder (CHS)
-    buf[MBR_PART_TYPE_OFF] := sd.PART_TYPE_FAT32_LBA       ' Partition type
-    buf[MBR_PART_TYPE_OFF + 1] := $FE                      ' Ending head (CHS)
-    buf[MBR_PART_TYPE_OFF + 2] := $FF                      ' Ending sector (CHS)
-    buf[MBR_PART_TYPE_OFF + 3] := $FF                      ' Ending cylinder (CHS)
+    buf[sd.MBR_PART_TYPE_OFFSET] := sd.PART_TYPE_FAT32_LBA       ' Partition type
+    buf[sd.MBR_PART_TYPE_OFFSET + 1] := $FE                      ' Ending head (CHS)
+    buf[sd.MBR_PART_TYPE_OFFSET + 2] := $FF                      ' Ending sector (CHS)
+    buf[sd.MBR_PART_TYPE_OFFSET + 3] := $FF                      ' Ending cylinder (CHS)
 
     ' Partition start LBA (little endian)
-    LONG[@buf + MBR_PART_LBA_START] := partitionStart
+    LONG[@buf + sd.MBR_PART_LBA_OFFSET] := partitionStart
 
     ' Partition size in sectors (little endian)
-    LONG[@buf + MBR_PART_LBA_SIZE] := partitionSectors
+    LONG[@buf + sd.MBR_PART_SIZE_OFFSET] := partitionSectors
 
     ' MBR signature
     WORD[@buf + sd.BOOT_SIG_OFFSET] := sd.BOOT_SIGNATURE
 
     ' Diagnostic: dump write buffer before writing
 #ifdef __FLEXSPIN__
-    debug("  MBR write buf: sig=", uhex_word_(WORD[@buf + sd.BOOT_SIG_OFFSET]), " type=", uhex_byte_(buf[MBR_PART_TYPE_OFF]), " start=", udec_(LONG[@buf + MBR_PART_LBA_START]))
+    debug("  MBR write buf: sig=", uhex_word_(WORD[@buf + sd.BOOT_SIG_OFFSET]), " type=", uhex_byte_(buf[sd.MBR_PART_TYPE_OFFSET]), " start=", udec_(LONG[@buf + sd.MBR_PART_LBA_OFFSET]))
     debug("  MBR buf[0..7]: ", uhex_byte_(buf[0]), " ", uhex_byte_(buf[1]), " ", uhex_byte_(buf[2]), " ", uhex_byte_(buf[3]), " ", uhex_byte_(buf[4]), " ", uhex_byte_(buf[5]), " ", uhex_byte_(buf[6]), " ", uhex_byte_(buf[7]))
 #else
     debug("  MBR write buf: sig=", uhex_word_(WORD[@buf + sd.BOOT_SIG_OFFSET]), ...
-      " type=", uhex_byte_(buf[MBR_PART_TYPE_OFF]), ...
-      " start=", udec_(LONG[@buf + MBR_PART_LBA_START]))
+      " type=", uhex_byte_(buf[sd.MBR_PART_TYPE_OFFSET]), ...
+      " start=", udec_(LONG[@buf + sd.MBR_PART_LBA_OFFSET]))
     debug("  MBR buf[0..7]: ", uhex_byte_(buf[0]), " ", uhex_byte_(buf[1]), ...
       " ", uhex_byte_(buf[2]), " ", uhex_byte_(buf[3]), ...
       " ", uhex_byte_(buf[4]), " ", uhex_byte_(buf[5]), ...
@@ -701,7 +807,7 @@ PRI writeVBR() : bWritten
     ' BPB (BIOS Parameter Block)
     WORD[@buf + BPB_BYTES_PER_SEC] := sd.SECTOR_SIZE       ' Bytes per sector
     buf[BPB_SEC_PER_CLUS] := sectorsPerCluster             ' Sectors per cluster
-    WORD[@buf + BPB_RESERVED_SECS] := RESERVED_SECTORS     ' Reserved sectors
+    WORD[@buf + BPB_RESERVED_SECS] := reservedSectors      ' Reserved sectors
     buf[BPB_NUM_FATS] := sd.EXPECTED_FAT_COUNT             ' Number of FATs
     WORD[@buf + BPB_ROOT_ENTRY_CT] := 0                    ' Root entries (0 for FAT32)
     WORD[@buf + BPB_TOTAL_SEC_16] := 0                     ' Total sectors 16-bit (0 for FAT32)
@@ -723,11 +829,11 @@ PRI writeVBR() : bWritten
 
     buf[BPB_DRIVE_NUM] := DRIVE_NUM_HDD                    ' Drive number
     buf[BPB_DRIVE_NUM + 1] := 0                            ' Reserved
-    buf[BPB_EXT_BOOT_SIG] := EXT_BOOT_SIG_VAL             ' Extended boot signature
-    LONG[@buf + BPB_VOLUME_SERIAL] := getct()              ' Volume serial number (random)
+    buf[BPB_EXT_BOOT_SIG] := sd.EXT_BOOT_SIGNATURE            ' Extended boot signature
+    LONG[@buf + BPB_VOLUME_SERIAL] := volumeSerial         ' Volume serial number (chosen once per format, so the backup boot sector is a copy)
 
     ' Volume label (11 bytes)
-    bytemove(@buf + BPB_VOLUME_LABEL, @volumeLabel, VOLUME_LABEL_LEN)
+    bytemove(@buf + BPB_VOLUME_LABEL, @volumeLabel, sd.SFN_TOTAL_LEN)
 
     ' File system type (8 bytes)
     bytemove(@buf + BPB_FS_TYPE, @"FAT32   ", 8)
@@ -751,26 +857,37 @@ PRI writeFSInfo() : bWritten
     LONG[@buf + FSINFO_SIG2_OFF] := sd.FSINFO_STRUCT_SIG  ' Structure signature
     LONG[@buf + FSINFO_FREE_COUNT_OFF] := totalClusters - 1  ' Free cluster count
     LONG[@buf + FSINFO_NEXT_FREE_OFF] := 3             ' Next free cluster hint
-    LONG[@buf + $1FC] := FSINFO_TRAIL_SIG              ' Trail signature (includes $AA55)
+    LONG[@buf + $1FC] := sd.FSINFO_TRAIL_SIG             ' Trail signature (includes $AA55)
 
     ' Write FSInfo to sector 1 of partition
     bWritten := (sd.writeSectorRaw(partitionStart + FSINFO_SECTOR_OFFSET, @buf) == sd.SUCCESS)
 
 PRI writeBackupBoot() : bWritten
-' Write backup VBR and FSInfo to sectors 6 and 7 of partition.
+' Write the boot record's third sector, and the backup of the whole boot record.
+'
+' The FAT32 boot record is three sectors: the boot sector, the FSInfo and a third sector that
+' holds only the boot signature (fatgen103, the BPB_BkBootSec paragraph). writeVBR() and
+' writeFSInfo() have written the first two; this writes the third at sector 2 of the
+' partition, and a copy of all three at BACKUP_VBR_OFFSET, +1 and +2 (sectors 6, 7 and 8).
 '
 ' @returns bWritten - TRUE if every sector this method writes was written, FALSE otherwise
 
     bWritten := false
 
-    ' Re-create VBR in buffer
-    writeVBR()
+    ' The third sector of the boot record: zeros and the boot signature
+    bytefill(@buf, 0, sd.SECTOR_SIZE)
+    WORD[@buf + sd.BOOT_SIG_OFFSET] := sd.BOOT_SIGNATURE
+    if sd.writeSectorRaw(partitionStart + BOOT_EXTRA_SECTOR_OFFSET, @buf) == sd.SUCCESS
+        ' Its backup, then the backup boot sector and the backup FSInfo
+        if sd.writeSectorRaw(partitionStart + BACKUP_VBR_OFFSET + BOOT_EXTRA_SECTOR_OFFSET, @buf) == sd.SUCCESS
+            ' Re-create VBR in buffer
+            writeVBR()
 
-    ' Write to backup VBR location
-    if sd.writeSectorRaw(partitionStart + BACKUP_VBR_OFFSET, @buf) >= 0
-        ' Write backup FSInfo
-        writeFSInfo()
-        bWritten := (sd.writeSectorRaw(partitionStart + BACKUP_VBR_OFFSET + FSINFO_SECTOR_OFFSET, @buf) == sd.SUCCESS)
+            ' Write to backup VBR location
+            if sd.writeSectorRaw(partitionStart + BACKUP_VBR_OFFSET, @buf) >= 0
+                ' Write backup FSInfo
+                writeFSInfo()
+                bWritten := (sd.writeSectorRaw(partitionStart + BACKUP_VBR_OFFSET + FSINFO_SECTOR_OFFSET, @buf) == sd.SUCCESS)
 
 PRI initFAT(fatStart) : bWritten | ok, sector, remaining, batch, writeStatus, batchCt
 ' Initialize a FAT table with media type and root cluster.
@@ -818,29 +935,33 @@ PRI initFAT(fatStart) : bWritten | ok, sector, remaining, batch, writeStatus, ba
         bWritten := ok
 
 PRI initRootDirectory() : bWritten | writeStatus
-' Initialize the root directory cluster with volume label entry.
+' Initialize the root directory cluster with its volume label entry (none when the volume has no label).
 '
 ' @returns bWritten - TRUE if every sector this method writes was written, FALSE otherwise
 
     ' Clear buffer
     bytefill(@buf, 0, sd.SECTOR_SIZE)
 
-    ' Create volume label directory entry at offset 0
-    ' Filename (11 bytes) = volume label
-    bytemove(@buf, @volumeLabel, VOLUME_LABEL_LEN)
+    ' The volume label is a directory entry at offset 0, unless the volume has no label: then
+    ' the root starts empty and BS_VolLab alone says "NO NAME".
+    if not bNoLabel
+        ' Filename (11 bytes) = volume label
+        bytemove(@buf, @volumeLabel, sd.SFN_TOTAL_LEN)
+        if buf[0] == sd.DIR_ENTRY_DELETED                   ' a name starting with $E5 is stored as $05 in a directory entry, or the entry reads as free
+            buf[0] := sd.DIR_ENTRY_KANJI
 
-    ' Attributes = volume label
-    buf[sd.DE_ATTR_OFFSET] := sd.ATTR_VOLUME_ID
+        ' Attributes = volume label
+        buf[sd.DE_ATTR_OFFSET] := sd.ATTR_VOLUME_ID
 
-    ' Creation time/date (use some default)
-    WORD[@buf + sd.DE_CRT_TIME_OFFSET] := $0000   ' Creation time
-    WORD[@buf + sd.DE_CRT_TIME_OFFSET + 2] := $0021  ' Creation date (1980-01-01)
-    WORD[@buf + sd.DE_CRT_TIME_OFFSET + 4] := $0021  ' Access date
-    WORD[@buf + sd.DE_CLUS_HI_OFFSET] := $0000    ' High word of cluster (0)
-    WORD[@buf + sd.DE_WRT_TIME_OFFSET] := $0000    ' Modification time
-    WORD[@buf + sd.DE_WRT_TIME_OFFSET + 2] := $0021  ' Modification date
-    WORD[@buf + sd.DE_CLUS_LO_OFFSET] := $0000    ' Low word of cluster (0)
-    LONG[@buf + sd.DE_FILESIZE_OFFSET] := 0        ' File size (0 for volume label)
+        ' Creation time/date (use some default)
+        WORD[@buf + sd.DE_CRT_TIME_OFFSET] := $0000   ' Creation time
+        WORD[@buf + sd.DE_CRT_TIME_OFFSET + 2] := $0021  ' Creation date (1980-01-01)
+        WORD[@buf + sd.DE_CRT_TIME_OFFSET + 4] := $0021  ' Access date
+        WORD[@buf + sd.DE_CLUS_HI_OFFSET] := $0000    ' High word of cluster (0)
+        WORD[@buf + sd.DE_WRT_TIME_OFFSET] := $0000    ' Modification time
+        WORD[@buf + sd.DE_WRT_TIME_OFFSET + 2] := $0021  ' Modification date
+        WORD[@buf + sd.DE_CLUS_LO_OFFSET] := $0000    ' Low word of cluster (0)
+        LONG[@buf + sd.DE_FILESIZE_OFFSET] := 0        ' File size (0 for volume label)
 
     ' Write first sector of root directory
     bWritten := false

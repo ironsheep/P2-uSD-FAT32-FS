@@ -5,7 +5,7 @@
 ''   Author..... Stephen M Moraco
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... 21 FEB 2026
-''   Updated.... 2 NOV 2026
+''   Updated.... 3 NOV 2026
 ''
 '' =========================================================================================
 
@@ -45,11 +45,8 @@ CON { operation modes }
 
 CON { FAT32 structure constants }
 
-  ' Signatures (NOT in driver)
-  FSINFO_TRAIL_SIG            = $AA550000      ' FSInfo trailing signature
-  EXT_BOOT_SIG                = $29            ' Extended boot signature
-
   ' FAT entry constants (NOT in driver)
+  FAT1_STATE_BITS = $0C000000     ' FAT[1] bit 27 (clean shutdown) and bit 26 (no disk error): state, not damage
   FAT_FREE        = $00000000     ' Free cluster
   FAT_BAD         = $0FFFFFF7     ' Bad cluster marker
 
@@ -65,16 +62,14 @@ CON { FAT32 structure constants }
   BPB_HIDDEN_SECS     = $1C
   BPB_TOTAL_SEC_32    = $20
   BPB_FAT_SIZE_32     = $24
+  BPB_EXT_FLAGS       = $28
+  BPB_FS_VERSION      = $2A
   BPB_ROOT_CLUSTER    = $2C
   BPB_FSINFO_SEC      = $30
   BPB_BACKUP_BOOT_SEC = $32
   BPB_EXT_BOOT_SIG    = $42
+  BPB_VOLUME_SERIAL   = $43
   BPB_FS_TYPE         = $52
-
-  ' MBR partition sub-offsets (NOT in driver)
-  MBR_PART_TYPE_OFF   = $1C2
-  MBR_PART_LBA_START  = $1C6
-  MBR_PART_LBA_SIZE   = $1CA
 
   ' FSInfo field offsets (NOT in driver)
   FSINFO_SIG2_OFFSET          = 484
@@ -82,13 +77,10 @@ CON { FAT32 structure constants }
   FSINFO_NEXT_FREE_OFFSET     = 492
 
   ' Directory processing constants
-  ENTRIES_PER_SECTOR  = 16
   DIR_END_MARKER      = $00
-  ATTR_LFN_MASK       = $3F
 
   ' FAT geometry constants
-  FAT_ENTRIES_PER_SECTOR = 128
-  CLUSTER_SHIFT          = 7
+  CLUSTER_SHIFT         = 7
   CLUSTER_OFFSET_MASK    = $7F
   BIT_INDEX_MASK         = $1F
 
@@ -168,7 +160,9 @@ VAR
   LONG    fat2Start
   LONG    dataStart
   LONG    rootCluster
-  LONG    mediaType             ' BPB media descriptor byte ($F0 removable / $F8 fixed)
+  LONG    mediaType             ' BPB media descriptor byte (a legal value is $F0 or $F8-$FF)
+  LONG    fsInfoSector          ' BPB_FSInfo: the FSInfo sector, relative to the partition (0 = none)
+  LONG    backupBootSector      ' BPB_BkBootSec: the backup boot record, relative to the partition (0 = none)
   LONG    dryRun                ' TRUE in MODE_AUDIT -- all repair writes suppressed
 
   ' Statistics / results
@@ -177,6 +171,7 @@ VAR
   LONG    v_failNames[MAX_FAIL_NAMES]   ' pointers to failed test name strings
   LONG    v_repairCount
   LONG    v_errorCount
+  LONG    v_unsupportedCount    ' legal volume features this driver and tool refuse (not damage, not counted in v_errorCount)
   LONG    v_warningCount
   LONG    v_dirCount
   LONG    v_fileCount
@@ -230,6 +225,8 @@ entryName   BYTE    0[16]
 tagRepair   BYTE    "repaired", 0
 tagWould    BYTE    "needs repair", 0
 nameRoot    BYTE    "(root)", 0          ' entryName while the root chain is validated
+fat32TypeText BYTE  "FAT32   ", 0        ' BS_FilSysType as the specification gives it
+nameRootTest BYTE   "Root cluster is a cluster of the volume with a link or end-of-chain", 0   ' auditRootCluster()'s structural check
 
 
 '' =========================================================================
@@ -310,6 +307,16 @@ PUB getResults(pPass, pFail, pRepairs, pErrors, pWarnings, pDirs, pFiles)
     LONG[pWarnings] := v_warningCount
     LONG[pDirs] := v_dirCount
     LONG[pFiles] := v_fileCount
+
+
+PUB getUnsupportedCount() : count
+'' Call after isDone() returns TRUE
+''
+'' @returns count - How many legal volume features the run refused (bytes per sector other
+''                  than 512, one FAT, FAT mirroring disabled). They are not errors: the run
+''                  ends with STATUS: UNSUPPORTED instead of a verdict on the volume.
+
+    count := v_unsupportedCount
 
 
 PUB stop()
@@ -396,6 +403,7 @@ PRI runFsck(cardSectors)
 
     v_repairCount := 0
     v_errorCount := 0
+    v_unsupportedCount := 0
     v_warningCount := 0
     v_dirCount := 0
     v_fileCount := 0
@@ -422,6 +430,16 @@ PRI runFsck(cardSectors)
     ' Read filesystem geometry
     if not readGeometry()
         fifo.put(@"FATAL: Cannot read filesystem geometry")
+        if v_unsupportedCount > 0 and v_errorCount == 0
+            ' Legal, but not a volume this driver mounts or this tool walks: nothing was
+            ' checked or changed, and the volume is not called damaged.
+            fifo.put(@"This volume is legal but not supported by this driver -- nothing was checked or changed.")
+            fifo.put(@"STATUS: UNSUPPORTED")
+        else
+            ' Damage, or a boot record that could not be read: either way the volume was not
+            ' checked, and the run still ends with a verdict a log consumer can key on.
+            fifo.put(@"The volume could not be checked -- see the errors above.")
+            fifo.put(@"STATUS: ERRORS REMAIN")
     else
         fifo.put(@" ")
 
@@ -441,6 +459,13 @@ PRI runFsck(cardSectors)
         ' Summary. The completion marker names the operation the caller asked
         ' for -- audit (read-only) or fsck (repair) -- so a log identifies its
         ' own vehicle. Log consumers key on these two markers.
+        '
+        ' A failed structural check is damage. Each damage check counts its own error (or
+        ' a repair), so this is the backstop that makes the verdict structural: no failed
+        ' check can stand beside a verdict of CLEAN or REPAIRED.
+        if v_failCount > 0 and v_errorCount == 0 and v_repairCount == 0
+            fifo.put(@"  ERROR: a structural check failed and nothing else counted it")
+            v_errorCount++
         fifo.put(@" ")
         if dryRun
             fifo.put(@"=== AUDIT COMPLETE ===")
@@ -476,36 +501,65 @@ PRI runFsck(cardSectors)
 ' Shared geometry reader
 ' =========================================================================
 
-PRI readGeometry() : bGeometryOk | numFats, rdStatus
+PRI readGeometry() : bGeometryOk | numFats, rdStatus, fatCapacity, partSectors, bpbBad
 ' Read MBR and VBR to extract filesystem geometry.
 ' Populates all geometry variables needed by subsequent passes.
 '
+' A first partition whose type is not $0B or $0C is refused here first, as the driver's mount
+' refuses it (do_mount() finds the volume only through such a partition).
+' A boot sector that does not describe a volume the driver mounts is refused here, in audit
+' and in repair alike, before any pass runs and with nothing written (see refuseBpbFields()).
+' The reasons come from the driver's own judgement of the boot sector, sd.bpbRefusals().
+' A FAT size no FAT32 table can have is refused too: every pass walks the FAT by its size,
+' and the data-region arithmetic below would wrap on it. The cluster count the VBR implies
+' is clamped to what the FAT has cells for and counted as an error, so no pass reads a FAT
+' cell past the table.
+'
 ' @returns bGeometryOk - TRUE if geometry read successfully
+' @local numFats - BPB_NumFATs
+' @local rdStatus - Status of the sector read
+' @local fatCapacity - Most data clusters the FAT has cells for (cells 0 and 1 are reserved)
+' @local partSectors - Size of the MBR's first partition, in sectors (unsigned)
+' @local bpbBad - The sd.BPB_ reason bits the driver gives the boot sector
 
     ' Read MBR to get partition start
     bGeometryOk := false
     rdStatus := sd.readSectorRaw(0, @buf)
     if rdStatus < 0
         fifo.putFmt1(@"  ERROR: MBR (sector 0) read failed, status %d", rdStatus)
+        v_errorCount++                                                          '  the volume cannot be checked, and the run must not read as clean
 #ifdef SD_AUDIT_READ_DIAG
         reportReadDiag()
 #endif
     elseif WORD[@buf + sd.BOOT_SIG_OFFSET] <> sd.BOOT_SIGNATURE
         fifo.putFmt1(@"  ERROR: Invalid MBR signature (got $%x, expected $AA55)", WORD[@buf + sd.BOOT_SIG_OFFSET])
-    elseif LONG[@buf + MBR_PART_LBA_START] == 0
+        v_errorCount++                                                          '  DAMAGE: the run ends here and must not read as clean
+    elseif buf[sd.MBR_PART_TYPE_OFFSET] <> sd.PART_TYPE_FAT32_LBA AND buf[sd.MBR_PART_TYPE_OFFSET] <> sd.PART_TYPE_FAT32_LBA28
+        ' The driver's mount finds the volume only through a partition 1 of type $0B or $0C
+        ' and refuses any other type, a card with no MBR included (its sector 0 is then a boot
+        ' record, whose byte at this offset is not a FAT32 type). The same rule is applied here,
+        ' before the VBR is read, so no pass runs and nothing is written.
+        fifo.putFmt1(@"  ERROR: Partition 1 type is $%x; only $0B or $0C (FAT32) is checked -- nothing is checked or repaired", buf[sd.MBR_PART_TYPE_OFFSET])
+        auditRunTest(@"Partition type FAT32 ($0B or $0C)", false)
+        v_errorCount++
+    elseif LONG[@buf + sd.MBR_PART_LBA_OFFSET] == 0
         fifo.put(@"  ERROR: Partition start is 0")
+        v_errorCount++
     else
-        partitionStart := LONG[@buf + MBR_PART_LBA_START]
+        partitionStart := LONG[@buf + sd.MBR_PART_LBA_OFFSET]
+        partSectors := LONG[@buf + sd.MBR_PART_SIZE_OFFSET]
 
         ' Read VBR (Volume Boot Record)
         rdStatus := sd.readSectorRaw(partitionStart, @buf)
         if rdStatus < 0
             fifo.putFmt1(@"  ERROR: VBR read failed, status %d", rdStatus)
+            v_errorCount++                                                      '  the volume cannot be checked, and the run must not read as clean
 #ifdef SD_AUDIT_READ_DIAG
             reportReadDiag()
 #endif
         elseif WORD[@buf + sd.BOOT_SIG_OFFSET] <> sd.BOOT_SIGNATURE
             fifo.putFmt1(@"  ERROR: Invalid VBR signature (got $%x)", WORD[@buf + sd.BOOT_SIG_OFFSET])
+            v_errorCount++
         else
             ' Extract geometry fields
             sectorsPerCluster := buf[BPB_SEC_PER_CLUS]
@@ -515,16 +569,39 @@ PRI readGeometry() : bGeometryOk | numFats, rdStatus
             totalSectors := LONG[@buf + BPB_TOTAL_SEC_32]
             rootCluster := LONG[@buf + BPB_ROOT_CLUSTER]
             mediaType := buf[BPB_MEDIA_TYPE]
+            fsInfoSector := WORD[@buf + BPB_FSINFO_SEC]
+            backupBootSector := WORD[@buf + BPB_BACKUP_BOOT_SEC]
 
             ' Validate critical fields
-            if sectorsPerCluster == 0 or sectorsPerFat == 0 or totalSectors == 0
+            bpbBad := sd.bpbRefusals(@buf, partSectors)
+            if refuseBpbFields(bpbBad, partSectors)
+                fifo.put(@"  The boot sector does not describe a FAT32 volume the driver mounts -- nothing is checked or repaired")
+            elseif bpbBad & sd.BPB_BAD_ZERO_GEOMETRY
                 fifo.put(@"  ERROR: Zero in critical VBR field")
-            elseif numFats < 1 or numFats > 2
-                fifo.putFmt1(@"  ERROR: Invalid number of FATs: %d", numFats)
-            elseif totalSectors +<= reservedSectors + (numFats * sectorsPerFat)
-                ' No data region: the cluster count below would be computed from a
-                ' difference that wrapped, and every pass would walk a volume that is not there
-                fifo.put(@"  ERROR: VBR geometry leaves no data region (reserved + FAT sectors >= total sectors)")
+                v_errorCount++
+            elseif bpbBad & (sd.BPB_BAD_NUM_FATS_ONE | sd.BPB_BAD_NUM_FATS)
+                ' Only a volume with two FATs is checked. With one, the region that follows the
+                ' first FAT is the data region, and every pass here takes the second FAT to be
+                ' where it is not: pass 4 would write the first FAT over the root directory.
+                ' The volume is refused before any pass runs, so nothing is written.
+                ' One FAT is legal ("a value of 2 is recommended although a value of 1 is
+                ' acceptable", BPB_NumFATs row): UNSUPPORTED. 0 and more than 2 are damage.
+                if bpbBad & sd.BPB_BAD_NUM_FATS_ONE
+                    fifo.put(@"  Number of FATs is 1, which is legal; only 2 are supported -- nothing is checked or repaired")
+                    noteUnsupported(@"Number of FATs = 1")
+                else
+                    fifo.putFmt1(@"  ERROR: Number of FATs is %d; only 2 are supported -- nothing is checked or repaired", numFats)
+                    v_errorCount++
+            elseif bpbBad & sd.BPB_BAD_FAT_SZ32_HUGE
+                ' Larger than a 28-bit cell number can fill: the sums below would wrap on it
+                fifo.putFmt1(@"  ERROR: VBR sectors per FAT (%u) is larger than any FAT32 table", sectorsPerFat)
+                v_errorCount++
+            elseif bpbBad & sd.BPB_NO_DATA_CLUSTER
+                ' Not one whole data cluster after the reserved area and both FATs: the cluster
+                ' count below would be computed from a difference that wrapped, and every pass
+                ' would walk a volume that is not there
+                fifo.put(@"  ERROR: VBR geometry leaves no data cluster (reserved + FAT sectors + one cluster > total sectors)")
+                v_errorCount++
             else
                 bGeometryOk := true
 
@@ -535,7 +612,16 @@ PRI readGeometry() : bGeometryOk | numFats, rdStatus
         fat1Start := partitionStart + reservedSectors
         fat2Start := fat1Start + sectorsPerFat
         dataStart := fat1Start + (numFats * sectorsPerFat)
-        totalClusters := (totalSectors - reservedSectors - (numFats * sectorsPerFat)) +/ sectorsPerCluster
+        totalClusters := sd.dataClusterCount(totalSectors, reservedSectors, sectorsPerFat, sectorsPerCluster)
+
+        ' The FAT has cells for clusters 2 .. (sectorsPerFat * 128) - 1, and a FAT32 volume
+        ' numbers at most FAT32_MAX_CLUSTERS (sd.fatClusterCapacity()). A VBR describing more
+        ' clusters than that is corrupt, and walking its count would read cells past the table.
+        fatCapacity := sd.fatClusterCapacity(sectorsPerFat)
+        if totalClusters +> fatCapacity
+            fifo.putFmt2(@"  ERROR: VBR describes %u clusters but its FAT has cells for only %u -- using the FAT's count", totalClusters, fatCapacity)
+            v_errorCount++
+            totalClusters := fatCapacity
 
         fifo.put(@"  Geometry:")
         fifo.putFmt1(@"    Partition start:  %u", partitionStart)
@@ -545,6 +631,105 @@ PRI readGeometry() : bGeometryOk | numFats, rdStatus
         fifo.putFmt1(@"    Root cluster:     %u", rootCluster)
         fifo.putFmt1(@"    Data start:       %u", dataStart)
         fifo.put(@" ")
+
+
+PRI refuseBpbFields(bpbBad, partSectors) : nRefused | bpbValue
+' Report, from the reasons the driver's sd.bpbRefusals() gave the boot sector in buf, every
+' field that says what kind of volume this is and that the driver's mount would refuse.
+'
+' The driver owns the rules; this method only words them. The fields are those of the driver's
+' mount: bytes per sector other than 512, sectors per cluster 0 or not a power of 2, reserved
+' sector count 0, filesystem version other than 0:0, a nonzero root entry count, 16-bit total
+' sectors or 16-bit FAT size (the FAT12 and FAT16 fields), BPB_ExtFlags bit 7 set (FAT
+' mirroring disabled: one FAT is live and the other is not a copy of it), 32-bit total
+' sectors beyond the partition, and fewer data clusters than a FAT32 volume has
+' (sd.FAT32_MIN_CLUSTERS). A volume any of them describes is not walked: the geometry
+' derived from it would name the wrong sectors, and a repair would write them. None is
+' repaired. The caller refuses the volume when the count is not 0, in audit and in repair
+' alike.
+'
+' TWO CLASSES. A field the specification forbids is DAMAGE: a failed structural check, counted
+' as an error. A field the specification allows and this driver refuses is UNSUPPORTED:
+' bytes per sector of 1024, 2048 or 4096, and mirroring disabled. It is reported as
+' [UNSUPPORTED], counted apart from errors, and the run ends with STATUS: UNSUPPORTED, so a
+' legal volume is never called damaged.
+'
+' @param bpbBad - The sd.BPB_ reason bits sd.bpbRefusals() gave the boot sector
+' @param partSectors - Size of the MBR's first partition, in sectors (unsigned)
+' @returns nRefused - How many fields were refused; 0 when none was
+' @local bpbValue - The field being worded
+
+    nRefused := 0
+
+    bpbValue := WORD[@buf + BPB_BYTES_PER_SEC]
+    if bpbBad & sd.BPB_BAD_SECTOR_SIZE_LEGAL
+        ' UNSUPPORTED: the specification allows 512, 1024, 2048 and 4096 (BPB_BytsPerSec row)
+        fifo.putFmt1(@"  Bytes per sector is %u; it is a legal value, but only 512 is supported", bpbValue)
+        noteUnsupported(@"Bytes/sector other than 512")
+        nRefused++
+    elseif bpbBad & sd.BPB_BAD_SECTOR_SIZE
+        fifo.putFmt1(@"  ERROR: Bytes per sector is %u; the specification allows only 512, 1024, 2048 or 4096", bpbValue)
+        noteBpbRefusal(@"Bytes/sector = 512")
+        nRefused++
+
+    if bpbBad & sd.BPB_BAD_SEC_PER_CLUS
+        fifo.putFmt1(@"  ERROR: Sectors per cluster is %u; it must be a power of 2", buf[BPB_SEC_PER_CLUS])
+        noteBpbRefusal(@"Sectors/cluster power of 2")
+        nRefused++
+
+    if bpbBad & sd.BPB_BAD_RESERVED
+        fifo.put(@"  ERROR: Reserved sector count is 0; the boot record is in the reserved area")
+        noteBpbRefusal(@"Reserved sectors > 0")
+        nRefused++
+
+    if bpbBad & sd.BPB_BAD_FS_VERSION
+        fifo.putFmt1(@"  ERROR: Filesystem version is $%x; only 0:0 is defined", WORD[@buf + BPB_FS_VERSION])
+        noteBpbRefusal(@"Filesystem version = 0:0")
+        nRefused++
+
+    if bpbBad & sd.BPB_BAD_ROOT_ENT_CNT
+        fifo.putFmt1(@"  ERROR: Root entry count is %u; FAT32 requires 0", WORD[@buf + BPB_ROOT_ENTRY_CT])
+        noteBpbRefusal(@"Root entry count = 0 (FAT32)")
+        nRefused++
+
+    if bpbBad & sd.BPB_BAD_TOT_SEC16
+        fifo.putFmt1(@"  ERROR: 16-bit total sectors is %u; FAT32 requires 0", WORD[@buf + BPB_TOTAL_SEC_16])
+        noteBpbRefusal(@"Total sectors 16-bit = 0")
+        nRefused++
+
+    if bpbBad & sd.BPB_BAD_FAT_SZ16
+        fifo.putFmt1(@"  ERROR: 16-bit FAT size is %u; FAT32 requires 0", WORD[@buf + BPB_FAT_SIZE_16])
+        noteBpbRefusal(@"FAT size 16-bit = 0")
+        nRefused++
+
+    if bpbBad & sd.BPB_BAD_EXT_FLAGS
+        ' UNSUPPORTED: disabling mirroring is legal (BPB_ExtFlags row); this driver reads FAT1 and keeps
+        ' both identical, so it does not mount such a volume
+        fifo.putFmt1(@"  BPB_ExtFlags $%x -- FAT mirroring is disabled (one FAT is active), which is legal; only a mirrored volume is checked", WORD[@buf + BPB_EXT_FLAGS])
+        noteUnsupported(@"FAT mirroring disabled (BPB_ExtFlags bit 7 set)")
+        nRefused++
+
+    if bpbBad & sd.BPB_BAD_TOT_SEC32_PART
+        fifo.putFmt2(@"  ERROR: VBR total sectors %u exceed the partition's %u", LONG[@buf + BPB_TOTAL_SEC_32], partSectors)
+        noteBpbRefusal(@"Total sectors inside the partition")
+        nRefused++
+
+    if bpbBad & sd.BPB_TOO_FEW_CLUSTERS
+        ' DAMAGE: the specification decides the type by the cluster count alone, so a boot sector
+        ' with FAT32 fields and fewer data clusters than FAT32_MIN_CLUSTERS is FAT16 to a PC.
+        ' The driver sets the bit only when the count is derived from usable fields.
+        fifo.putFmt2(@"  ERROR: VBR describes %u data clusters; a FAT32 volume has at least %u, below that other systems read it as FAT16", sd.dataClusterCount(LONG[@buf + BPB_TOTAL_SEC_32], WORD[@buf + BPB_RESERVED_SECS], LONG[@buf + BPB_FAT_SIZE_32], buf[BPB_SEC_PER_CLUS]), sd.FAT32_MIN_CLUSTERS)
+        noteBpbRefusal(@"Data clusters at least 65525 (FAT32)")
+        nRefused++
+
+
+PRI noteBpbRefusal(pTestName)
+' Record a boot sector field the driver refuses as a failed structural check and as an error.
+'
+' @param pTestName - Pointer to the check's name
+
+    auditRunTest(pTestName, false)
+    v_errorCount++
 
 
 PRI readOrFail(sector, pBuf) : bRead | rdStatus
@@ -641,6 +826,39 @@ PRI auditRunTest(pTestName, passed)
         fifo.putFmt1(@"  [FAIL] %s", pTestName)
 
 
+PRI auditDamageTest(pTestName, passed)
+' Record a structural check whose failure is DAMAGE: a "must" of the FAT specification is broken,
+' or two structures disagree. A failure is shown as [FAIL] and counted as an error, so it
+' drives the verdict.
+'
+' @param pTestName - pointer to test name string
+' @param passed - TRUE if test passed
+
+    auditRunTest(pTestName, passed)
+    if not passed
+        v_errorCount++
+
+
+PRI auditNote(pText)
+' Print an ADVISORY finding: a value the specification allows that differs from the layout
+' this formatter writes, or an informational field. It is a note, never a [FAIL], and it does
+' not touch any count or the verdict.
+'
+' @param pText - pointer to the note text
+
+    fifo.putFmt1(@"  [NOTE] %s", pText)
+
+
+PRI noteUnsupported(pText)
+' Record a LEGAL volume feature this driver and tool refuse (not damage). It is shown as
+' [UNSUPPORTED], counted apart from errors, and makes the verdict STATUS: UNSUPPORTED.
+'
+' @param pText - pointer to the feature's description
+
+    fifo.putFmt1(@"  [UNSUPPORTED] %s", pText)
+    v_unsupportedCount++
+
+
 PRI auditMBR() | mbrField
 ' Read-only itemized validation of the MBR (sector 0). Reports each field;
 ' the MBR itself is never rewritten (too risky), so these are checks, not repairs.
@@ -651,22 +869,25 @@ PRI auditMBR() | mbrField
         fifo.put(@"  MBR checks SKIPPED -- nothing can be concluded from an unread sector")
         return
 
-    auditRunTest(@"MBR boot signature ($AA55)", WORD[@buf + sd.BOOT_SIG_OFFSET] == sd.BOOT_SIGNATURE)
+    ' Every MBR check is DAMAGE: the signature, the boot flag, a partition that holds a FAT32
+    ' volume and one that has a place and a size are what a partition table is made of (the
+    ' MBR is outside the FAT specification, whose boot sector the driver finds through it).
+    auditDamageTest(@"MBR boot signature ($AA55)", WORD[@buf + sd.BOOT_SIG_OFFSET] == sd.BOOT_SIGNATURE)
 
     mbrField := buf[sd.MBR_PARTITION_OFFSET]
-    auditRunTest(@"Partition 1 boot flag ($00/$80)", mbrField == $00 OR mbrField == $80)
+    auditDamageTest(@"Partition 1 boot flag ($00/$80)", mbrField == $00 OR mbrField == $80)
 
-    mbrField := buf[MBR_PART_TYPE_OFF]
-    auditRunTest(@"Partition type FAT32 ($0B or $0C)", mbrField == sd.PART_TYPE_FAT32_LBA OR mbrField == sd.PART_TYPE_FAT32_LBA28)
+    mbrField := buf[sd.MBR_PART_TYPE_OFFSET]
+    auditDamageTest(@"Partition type FAT32 ($0B or $0C)", mbrField == sd.PART_TYPE_FAT32_LBA OR mbrField == sd.PART_TYPE_FAT32_LBA28)
 
     ' Both LBA fields are unsigned: a partition of 1 TB or more has a size of 2^31 sectors or
     ' more, negative as a signed long, so the tests are <> 0
-    mbrField := LONG[@buf + MBR_PART_LBA_START]
-    auditRunTest(@"Partition start > 0", mbrField <> 0)
+    mbrField := LONG[@buf + sd.MBR_PART_LBA_OFFSET]
+    auditDamageTest(@"Partition start > 0", mbrField <> 0)
     fifo.putFmt1(@"    Partition start: sector %u", mbrField)
 
-    mbrField := LONG[@buf + MBR_PART_LBA_SIZE]
-    auditRunTest(@"Partition size > 0", mbrField <> 0)
+    mbrField := LONG[@buf + sd.MBR_PART_SIZE_OFFSET]
+    auditDamageTest(@"Partition size > 0", mbrField <> 0)
     fifo.putFmt1(@"    Partition size: %u sectors", mbrField)
     fifo.put(@" ")
 
@@ -680,149 +901,263 @@ PRI auditVBR() | vbrField
         fifo.put(@"  VBR checks SKIPPED -- nothing can be concluded from an unread sector")
         return
 
+    ' EVERY CHECK BELOW HAS ONE CLASS, decided by what the Microsoft FAT specification
+    ' (2005) says of the field:
+    '   DAMAGE      -- a "must" is broken or structures disagree: [FAIL], counted as an error
+    '   UNSUPPORTED -- legal, but this driver refuses it: refuseBpbFields() and readGeometry(),
+    '                  before any pass (byte count other than 512, one FAT, no mirroring)
+    '   ADVISORY    -- legal, differs from this formatter's layout, or informational: a [NOTE]
+    '                  or a reported value, never a [FAIL], no effect on the verdict
+    ' By the time this runs those refusals have passed, so the per-field checks of the
+    ' refusals are repeated here only as the itemized list.
+
+    ' DAMAGE: BS_jmpBoot has two allowed forms, 0xEB ?? 0x90 and 0xE9 ?? ?? (BS_jmpBoot row)
     vbrField := buf[0]
-    auditRunTest(@"VBR jump ($EB or $E9)", vbrField == $EB OR vbrField == $E9)
+    auditDamageTest(@"VBR jump ($EB or $E9)", vbrField == $EB OR vbrField == $E9)
 
-    auditRunTest(@"VBR boot signature ($AA55)", WORD[@buf + sd.BOOT_SIG_OFFSET] == sd.BOOT_SIGNATURE)
+    ' DAMAGE: Signature_word is 0x55 0xAA (Signature_word row)
+    auditDamageTest(@"VBR boot signature ($AA55)", WORD[@buf + sd.BOOT_SIG_OFFSET] == sd.BOOT_SIGNATURE)
 
+    ' DAMAGE/UNSUPPORTED: only 512, 1024, 2048, 4096 are legal (BPB_BytsPerSec row); 512 is the
+    ' one supported, and the others never get here (refuseBpbFields())
     vbrField := WORD[@buf + BPB_BYTES_PER_SEC]
-    auditRunTest(@"Bytes/sector = 512", vbrField == sd.SECTOR_SIZE)
+    auditDamageTest(@"Bytes/sector = 512", vbrField == sd.SECTOR_SIZE)
 
+    ' DAMAGE: a power of 2 from 1 to 128 (BPB_SecPerClus row)
     vbrField := buf[BPB_SEC_PER_CLUS]
-    auditRunTest(@"Sectors/cluster power of 2", vbrField >= 1 AND vbrField <= 128 AND (vbrField & (vbrField - 1)) == 0)
+    auditDamageTest(@"Sectors/cluster power of 2", vbrField >= 1 AND vbrField <= 128 AND (vbrField & (vbrField - 1)) == 0)
     fifo.putFmt1(@"    Sectors/cluster: %u", vbrField)
 
+    ' DAMAGE for 0 (the field "must not be 0"); any other count is legal, ADVISORY, and only
+    ' reported -- the field is how a formatter aligns the data area, so no value is the
+    ' right one (BPB_RsvdSecCnt row)
     vbrField := WORD[@buf + BPB_RESERVED_SECS]
-    auditRunTest(@"Reserved sectors = 32", vbrField == 32)
+    auditDamageTest(@"Reserved sectors > 0", vbrField <> 0)
+    fifo.putFmt1(@"    Reserved sectors: %u", vbrField)
 
+    ' DAMAGE for 0 or more than 2; 2 is recommended and 1 is acceptable but UNSUPPORTED here
+    ' (BPB_NumFATs row)
     vbrField := buf[BPB_NUM_FATS]
-    auditRunTest(@"Number of FATs = 2", vbrField == sd.EXPECTED_FAT_COUNT)
+    auditDamageTest(@"Number of FATs = 2", vbrField == sd.EXPECTED_FAT_COUNT)
 
+    ' DAMAGE: "must be set to 0" for FAT32 (BPB_RootEntCnt, BPB_TotSec16 and BPB_FATSz16 rows)
     vbrField := WORD[@buf + BPB_ROOT_ENTRY_CT]
-    auditRunTest(@"Root entry count = 0 (FAT32)", vbrField == 0)
+    auditDamageTest(@"Root entry count = 0 (FAT32)", vbrField == 0)
 
     vbrField := WORD[@buf + BPB_TOTAL_SEC_16]
-    auditRunTest(@"Total sectors 16-bit = 0", vbrField == 0)
+    auditDamageTest(@"Total sectors 16-bit = 0", vbrField == 0)
 
+    ' DAMAGE: the legal values are $F0 and $F8 through $FF (BPB_Media row). Any of them but the
+    ' $F8 of fixed media is ADVISORY: a note, and pass 1 holds FAT[0]'s low byte to whichever
+    ' value this is.
     vbrField := buf[BPB_MEDIA_TYPE]
-    ' $F0 (removable) and $F8 (fixed) are both spec-legal -- macOS writes $F0 for SD
-    auditRunTest(@"Media type valid ($F0/$F8)", vbrField == $F0 OR vbrField == $F8)
+    auditDamageTest(@"Media type legal ($F0, $F8-$FF)", vbrField == $F0 OR vbrField >= $F8)
     fifo.putFmt1(@"    Media type: $%x", vbrField)
+    if (vbrField == $F0 OR vbrField > $F8)
+        fifo.putFmt1(@"  [NOTE] Media byte $%x is legal; $F8 is the standard value for fixed media", vbrField)
 
     vbrField := WORD[@buf + BPB_FAT_SIZE_16]
-    auditRunTest(@"FAT size 16-bit = 0", vbrField == 0)
+    auditDamageTest(@"FAT size 16-bit = 0", vbrField == 0)
 
+    ' ADVISORY: what BPB_HiddSec holds is the partitioning scheme's business ("generally only
+    ' relevant for media visible on interrupt 0x13"); a value other than 0 and the partition
+    ' start is noted, not judged. It is never used to align the data area (BPB_HiddSec row).
     vbrField := LONG[@buf + BPB_HIDDEN_SECS]
-    ' Informational BPB field -- macOS writes 0, others write the partition LBA; both OK
-    auditRunTest(@"Hidden sectors valid (0 or partition start)", vbrField == partitionStart OR vbrField == 0)
+    if vbrField == partitionStart OR vbrField == 0
+        auditRunTest(@"Hidden sectors valid (0 or partition start)", true)
+    else
+        fifo.putFmt1(@"  [NOTE] Hidden sectors is %u, neither 0 nor the partition start; it is informational", vbrField)
     fifo.putFmt1(@"    Hidden sectors: %u", vbrField)
 
-    ' Unsigned, as in auditMBR: a volume of 1 TB or more has 2^31 sectors or more
-    auditRunTest(@"Total sectors 32-bit > 0", totalSectors <> 0)
+    ' Unsigned, as in auditMBR: a volume of 1 TB or more has 2^31 sectors or more.
+    ' DAMAGE: a FAT32 volume has total sectors (BPB_TotSec32 row) and a FAT size (BPB_FATSz32 row)
+    auditDamageTest(@"Total sectors 32-bit > 0", totalSectors <> 0)
     fifo.putFmt1(@"    Total sectors: %u", totalSectors)
 
-    auditRunTest(@"Sectors per FAT > 0", sectorsPerFat <> 0)
+    auditDamageTest(@"Sectors per FAT > 0", sectorsPerFat <> 0)
     fifo.putFmt1(@"    Sectors/FAT: %u", sectorsPerFat)
 
-    vbrField := LONG[@buf + BPB_ROOT_CLUSTER]
-    auditRunTest(@"Root cluster = 2", vbrField == sd.ROOT_CLUSTER)
+    ' DAMAGE for a root cluster outside the volume or marked bad; a root cluster other than 2
+    ' is legal ("usually 2 but not required to be 2", BPB_RootClus row) and ADVISORY
+    auditRootCluster()
+    if rootCluster <> sd.ROOT_CLUSTER
+        fifo.putFmt1(@"  [NOTE] Root cluster is %u; 2 is usual but not required", rootCluster)
 
+    ' Where the FSInfo and the backup boot record sit is the BPB's to say ("usually 1" and
+    ' "usually 6"; fatgen103, the BPB_FSInfo and BPB_BkBootSec rows), so they are reported and
+    ' only required to be inside the reserved area (DAMAGE otherwise). 0 for the backup means
+    ' there is none, which is legal and ADVISORY (pass 1 says so).
     vbrField := WORD[@buf + BPB_FSINFO_SEC]
-    auditRunTest(@"FSInfo at sector 1", vbrField == 1)
+    auditDamageTest(@"FSInfo sector inside the reserved area", vbrField +< reservedSectors)
+    fifo.putFmt1(@"    FSInfo sector: %u", vbrField)
 
     vbrField := WORD[@buf + BPB_BACKUP_BOOT_SEC]
-    auditRunTest(@"Backup boot at sector 6", vbrField == 6)
+    auditDamageTest(@"Backup boot sector inside the reserved area (0 = none)", vbrField +< reservedSectors)
+    fifo.putFmt1(@"    Backup boot sector: %u", vbrField)
 
+    ' BPB_ExtFlags: mirroring disabled is legal and UNSUPPORTED (refuseBpbFields()); only
+    ' reported here
+    vbrField := WORD[@buf + BPB_EXT_FLAGS]
+    fifo.putFmt1(@"    FAT mirroring flags: $%x", vbrField)
+
+    ' BS_BootSig is 0x29 "if either of the following two fields are non-zero" (BS_BootSig row).
+    ' With 0x29 the three fields after it (BS_VolID, BS_VolLab, BS_FilSysType) are present. Any
+    ' other value with all three zero is a legal volume that has none of them: ADVISORY.
+    ' Another value while one of them is non-zero is DAMAGE: the fields are there and are
+    ' not marked as present.
     vbrField := buf[BPB_EXT_BOOT_SIG]
-    auditRunTest(@"Extended boot sig = $29", vbrField == EXT_BOOT_SIG)
-
-    vbrField := true
-    if buf[BPB_FS_TYPE] <> "F"
-        vbrField := false
-    if buf[BPB_FS_TYPE + 1] <> "A"
-        vbrField := false
-    if buf[BPB_FS_TYPE + 2] <> "T"
-        vbrField := false
-    if buf[BPB_FS_TYPE + 3] <> "3"
-        vbrField := false
-    if buf[BPB_FS_TYPE + 4] <> "2"
-        vbrField := false
-    auditRunTest(@"FS type = FAT32", vbrField)
+    if vbrField == sd.EXT_BOOT_SIGNATURE
+        auditRunTest(@"Extended boot sig = $29", true)
+        ' ADVISORY: BS_FilSysType is "informational only and does not determine the FAT type"
+        ' (BS_FilSysType row), so a string other than "FAT32   " is a note
+        if not isFat32TypeString()
+            auditNote(@"File system type string is not FAT32 with three trailing spaces; it is informational only")
+    elseif bootExtFieldsAllZero()
+        auditNote(@"Extended boot signature is absent and BS_VolID, BS_VolLab and BS_FilSysType are zero; legal")
+    else
+        auditDamageTest(@"Extended boot sig = $29 while BS_VolID, BS_VolLab or BS_FilSysType is set", false)
     fifo.put(@" ")
 
 
-PRI fsckPass1() | idx, mismatch, fsinfoDirty, startRepairs
+PRI isFat32TypeString() : bFat32 | idx
+' Whether BS_FilSysType in buf reads "FAT32" (the specification gives "FAT32   " with three
+' trailing spaces).
+'
+' @returns bFat32 - TRUE when the first 5 characters are FAT32 and the rest are spaces
+' @local idx - Byte index within the field
+
+    bFat32 := true
+    repeat idx from 0 to 7
+        if buf[BPB_FS_TYPE + idx] <> fat32TypeText[idx]
+            bFat32 := false
+            quit
+
+
+PRI bootExtFieldsAllZero() : bZero | idx
+' Whether BS_VolID, BS_VolLab and BS_FilSysType in buf are all zero: the 4, 11 and 8 bytes that
+' BS_BootSig announces.
+'
+' @returns bZero - TRUE when every one of those 23 bytes is 0
+' @local idx - Byte index from BS_VolID
+
+    bZero := true
+    repeat idx from 0 to 22
+        if buf[BPB_VOLUME_SERIAL + idx] <> 0
+            bZero := false
+            quit
+
+
+PRI auditRootCluster() | rootCell
+' Read-only check of the root directory's first cluster, judged as the driver mounts it.
+' BPB_RootClus is "usually 2 but not required to be 2" (FAT32 specification), so the check
+' is that it names a cluster of this volume (2 .. totalClusters + 1) whose FAT1 cell holds a
+' link or an end-of-chain mark -- not that it is 2.
+'
+' A root cluster outside the volume leaves the passes no root to walk, and a root cell
+' marked bad puts the root in a cluster that cannot hold data. Neither can be repaired here,
+' so each is also counted as an error. A cell that reads free is repaired by pass 1, and a
+' link that names no cluster of the volume by pass 2's chain check, so those fail this check
+' without being counted as errors twice.
+'
+' The cell's FAT sector is read into buf2, never through the FAT cache: pass 1 rewrites FAT
+' sector 0 from buf, and a cached copy taken here would later be flushed back over that
+' repair. buf, which still holds the VBR for auditVBR(), is left untouched.
+'
+' @local rootCell - The root cluster's FAT1 cell, reserved bits masked off
+
+    if rootCluster +< sd.ROOT_CLUSTER or rootCluster +>= totalClusters + 2
+        auditRunTest(@nameRootTest, false)
+        fifo.putFmt1(@"  ERROR: root cluster %u is not a cluster of this volume", rootCluster)
+        v_errorCount++
+    elseif not readOrFail(fat1Start + (rootCluster >> CLUSTER_SHIFT), @buf2)
+        auditRunTest(@nameRootTest, false)                                      '  readOrFail has counted the error
+    else
+        rootCell := LONG[@buf2 + (rootCluster & CLUSTER_OFFSET_MASK) * 4] & sd.FAT32_ENTRY_MASK
+        auditRunTest(@nameRootTest, rootCell +>= sd.FAT32_EOC_MIN or (rootCell +>= sd.ROOT_CLUSTER and rootCell +< totalClusters + 2))
+        if rootCell == FAT_BAD
+            fifo.putFmt1(@"  ERROR: root cluster %u is marked bad in the FAT", rootCluster)
+            v_errorCount++
+    fifo.putFmt1(@"    Root cluster: %u", rootCluster)
+
+
+PRI fsckPass1() | idx, mismatch, fsinfoDirty, startRepairs, rootSector, bRootRead, pRootCell, rootCell
 ' Check and repair structural elements.
-' Verifies VBR backup, FSInfo signatures and backup, FAT[0], FAT[1], FAT[2].
+' Verifies the backup boot record (where BPB_BkBootSec says), the FSInfo signatures (the
+' sector BPB_FSInfo names), FAT[0], FAT[1], and the FAT cell of the root directory's first
+' cluster (BPB_RootClus, which is not always 2).
+'
+' @local idx - Byte index for the sector comparisons
+' @local mismatch - TRUE when a backup sector differs from its primary
+' @local fsinfoDirty - TRUE when an FSInfo signature was repaired
+' @local startRepairs - Repair count at the start of the pass
+' @local rootSector - FAT1 sector holding the root cluster's cell
+' @local bRootRead - TRUE when buf holds that sector
+' @local pRootCell - Address of the root cluster's cell in buf
+' @local rootCell - The root cluster's cell, reserved bits masked off
 
     fifo.put(@"--- Pass 1: Structural Integrity ---")
     startRepairs := v_repairCount
 
-    ' === VBR backup (sector 6) ===
+    ' === VBR backup (the sector BPB_BkBootSec names) ===
+    ' BPB_BkBootSec is 0 when the volume has no backup boot record, and is otherwise the
+    ' sector number of one (fatgen103, the BPB_BkBootSec row). A number outside the reserved
+    ' area, or the FSInfo's own sector, is not somewhere a boot record can be copied to, so
+    ' nothing is compared or written there.
     if not readOrFail(partitionStart, @buf)
         return                                                                  '  a mismatch reported from stale bytes would be a lie
-    if not readOrFail(partitionStart + 6, @buf2)
-        return
+    if backupBootSector == 0
+        fifo.put(@"  [--] No backup boot sector (BPB_BkBootSec is 0) -- nothing to compare")
+    elseif backupBootSector +>= reservedSectors or backupBootSector == fsInfoSector
+        fifo.putFmt1(@"  [--] BPB_BkBootSec %u is not a usable backup location -- backup not checked", backupBootSector)
+    else
+        if not readOrFail(partitionStart + backupBootSector, @buf2)
+            return
 
-    mismatch := false
-    repeat idx from 0 to sd.SECTOR_SIZE - 1
-        if buf[idx] <> buf2[idx]
-            mismatch := true
-            quit
+        mismatch := false
+        repeat idx from 0 to sd.SECTOR_SIZE - 1
+            if buf[idx] <> buf2[idx]
+                mismatch := true
+                quit
 
-    if mismatch
-        fifo.putFmt1(@"  %s: backup VBR out of sync with the primary", repairTag())
-        if doRepairWrite(partitionStart + 6, @buf)
+        if mismatch
+            fifo.putFmt1(@"  %s: backup VBR out of sync with the primary", repairTag())
+            if doRepairWrite(partitionStart + backupBootSector, @buf)
+                v_repairCount++
+        else
+            fifo.put(@"  [OK] Backup VBR matches")
+
+    ' === FSInfo signatures (the sector BPB_FSInfo names) ===
+    ' Only the copy BPB_FSInfo points at is kept up to date; a copy beside the backup boot
+    ' record is not compared and not written (fatgen103, the BPB_FSInfo row).
+    if fsInfoSector == 0 or fsInfoSector +>= reservedSectors
+        fifo.put(@"  [--] No FSInfo sector in the reserved area (BPB_FSInfo) -- FSInfo not checked")
+    else
+        if not readOrFail(partitionStart + fsInfoSector, @buf)
+            return
+        fsinfoDirty := false
+
+        if LONG[@buf] <> sd.FSINFO_LEAD_SIG
+            fifo.putFmt1(@"  %s: FSInfo lead signature wrong", repairTag())
+            LONG[@buf] := sd.FSINFO_LEAD_SIG
+            fsinfoDirty := true
             v_repairCount++
-    else
-        fifo.put(@"  [OK] Backup VBR matches")
 
-    ' === FSInfo signatures (sector 1) ===
-    if not readOrFail(partitionStart + 1, @buf)
-        return
-    fsinfoDirty := false
-
-    if LONG[@buf] <> sd.FSINFO_LEAD_SIG
-        fifo.putFmt1(@"  %s: FSInfo lead signature wrong", repairTag())
-        LONG[@buf] := sd.FSINFO_LEAD_SIG
-        fsinfoDirty := true
-        v_repairCount++
-
-    if LONG[@buf + FSINFO_SIG2_OFFSET] <> sd.FSINFO_STRUCT_SIG
-        fifo.putFmt1(@"  %s: FSInfo structure signature wrong", repairTag())
-        LONG[@buf + FSINFO_SIG2_OFFSET] := sd.FSINFO_STRUCT_SIG
-        fsinfoDirty := true
-        v_repairCount++
-
-    if LONG[@buf + $1FC] <> FSINFO_TRAIL_SIG
-        fifo.putFmt1(@"  %s: FSInfo trailing signature wrong", repairTag())
-        LONG[@buf + $1FC] := FSINFO_TRAIL_SIG
-        fsinfoDirty := true
-        v_repairCount++
-
-    if fsinfoDirty
-        doRepairWrite(partitionStart + 1, @buf)
-    else
-        fifo.put(@"  [OK] FSInfo signatures")
-
-    ' === FSInfo backup (sector 7) ===
-    if not readOrFail(partitionStart + 1, @buf)
-        return
-    if not readOrFail(partitionStart + 7, @buf2)
-        return
-
-    mismatch := false
-    repeat idx from 0 to sd.SECTOR_SIZE - 1
-        if buf[idx] <> buf2[idx]
-            mismatch := true
-            quit
-
-    if mismatch
-        fifo.putFmt1(@"  %s: backup FSInfo out of sync with the primary", repairTag())
-        if doRepairWrite(partitionStart + 7, @buf)
+        if LONG[@buf + FSINFO_SIG2_OFFSET] <> sd.FSINFO_STRUCT_SIG
+            fifo.putFmt1(@"  %s: FSInfo structure signature wrong", repairTag())
+            LONG[@buf + FSINFO_SIG2_OFFSET] := sd.FSINFO_STRUCT_SIG
+            fsinfoDirty := true
             v_repairCount++
-    else
-        fifo.put(@"  [OK] Backup FSInfo matches")
+
+        if LONG[@buf + $1FC] <> sd.FSINFO_TRAIL_SIG
+            fifo.putFmt1(@"  %s: FSInfo trailing signature wrong", repairTag())
+            LONG[@buf + $1FC] := sd.FSINFO_TRAIL_SIG
+            fsinfoDirty := true
+            v_repairCount++
+
+        if fsinfoDirty
+            doRepairWrite(partitionStart + fsInfoSector, @buf)
+        else
+            fifo.put(@"  [OK] FSInfo signatures")
 
     ' === FAT[0] media type ===
     ' FAT[0]'s low byte mirrors the BPB media byte ($F0 removable / $F8 fixed).
@@ -840,22 +1175,47 @@ PRI fsckPass1() | idx, mismatch, fsinfoDirty, startRepairs
         fifo.put(@"  [OK] FAT[0] media type")
 
     ' === FAT[1] EOC marker ===
-    if (LONG[@buf + 4] & sd.FAT32_ENTRY_MASK) <> sd.FAT32_EOC_MARK
+    ' FAT[1] is set to the end-of-chain mark by format, and a FAT32 driver may clear two of
+    ' its bits: bit 27 (clean shutdown) and bit 26 (no disk error), "all other bits are
+    ' always left set to 1" (fatgen103, the FAT[1] paragraph). So those two bits are state,
+    ' not damage: the cell is wrong only when a bit other than they is 0. The reserved high
+    ' 4 bits are left as found, here and in the repair.
+    if ((LONG[@buf + 4] | FAT1_STATE_BITS) & sd.FAT32_ENTRY_MASK) <> sd.FAT32_EOC_MARK
         fifo.putFmt1(@"  %s: FAT[1] end-of-chain marker wrong", repairTag())
-        LONG[@buf + 4] := sd.FAT32_EOC_MARK | (LONG[@buf + 4] & $F0000000)
+        LONG[@buf + 4] := LONG[@buf + 4] | (sd.FAT32_EOC_MARK & !FAT1_STATE_BITS)
         if doRepairWrite(fat1Start, @buf)
             v_repairCount++
     else
         fifo.put(@"  [OK] FAT[1] EOC marker")
 
-    ' === FAT[2] root cluster ===
-    if (LONG[@buf + 8] & sd.FAT32_ENTRY_MASK) == FAT_FREE
-        fifo.putFmt1(@"  %s: root cluster marked free", repairTag())
-        LONG[@buf + 8] := sd.FAT32_EOC_MARK | (LONG[@buf + 8] & $F0000000)
-        if doRepairWrite(fat1Start, @buf)
-            v_repairCount++
+    ' === The root directory's own FAT cell ===
+    ' The root is the cluster BPB_RootClus names, not cluster 2 (see auditRootCluster(),
+    ' which has already reported a root cluster outside the volume and a bad-marked cell).
+    ' Its cell lies in FAT sector 0, which buf holds with the repairs above, or in a later
+    ' one, read now. Only a free cell is repaired here: it becomes end-of-chain, the shape of
+    ' a one-cluster directory, so the root is not handed out as free space. A link that names
+    ' no cluster of the volume is left to pass 2's chain check, which repairs it there.
+    rootSector := fat1Start + (rootCluster >> CLUSTER_SHIFT)
+    if rootCluster +< sd.ROOT_CLUSTER or rootCluster +>= totalClusters + 2
+        fifo.put(@"  [--] Root cluster FAT cell not checked -- the root cluster is not a cluster of this volume")
     else
-        fifo.put(@"  [OK] FAT[2] root cluster")
+        bRootRead := true
+        if rootSector <> fat1Start
+            bRootRead := readOrFail(rootSector, @buf)                           '  a failed read has been reported and counted
+        if bRootRead
+            pRootCell := @buf + (rootCluster & CLUSTER_OFFSET_MASK) * 4
+            rootCell := LONG[pRootCell] & sd.FAT32_ENTRY_MASK
+            if rootCell == FAT_FREE
+                fifo.putFmt2(@"  %s: root cluster %u marked free", repairTag(), rootCluster)
+                LONG[pRootCell] := sd.FAT32_EOC_MARK | (LONG[pRootCell] & $F0000000)
+                if doRepairWrite(rootSector, @buf)
+                    v_repairCount++
+            elseif rootCell == FAT_BAD
+                fifo.putFmt1(@"  [--] Root cluster %u FAT cell is the bad-cluster mark (an error, reported above)", rootCluster)
+            elseif rootCell +>= sd.FAT32_EOC_MIN or (rootCell +>= sd.ROOT_CLUSTER and rootCell +< totalClusters + 2)
+                fifo.putFmt1(@"  [OK] Root cluster FAT cell (cluster %u)", rootCluster)
+            else
+                fifo.putFmt1(@"  [--] Root cluster %u FAT cell names no cluster of this volume -- the chain check in pass 2 judges it", rootCluster)
 
     fifo.putFmt1(@"  Pass 1: %d repairs", v_repairCount - startRepairs)
     fifo.put(@" ")
@@ -904,7 +1264,7 @@ PRI fsckPass2() | startRepairs
 
         ' Scan directory tree
         scanDepth := 0
-        fsckScanDir(rootCluster)
+        fsckScanDir(rootCluster, 0)
 
         ' Run pass 3 (lost cluster recovery) for this window immediately
         fsckPass3Window()
@@ -919,19 +1279,34 @@ PRI fsckPass2() | startRepairs
     fifo.put(@" ")
 
 
-PRI fsckScanDir(dirCluster) | dirDone, sector, entSector, entIdx, pEntry, attr, startClus, fSize, name0, nextClus, hops
+PRI fsckScanDir(dirCluster, dotDotCluster) | dirDone, sector, entSector, entIdx, pEntry, attr, startClus, fSize, name0, nextClus, hops, firstClus, bIsRoot, childDotDot
 ' Recursively scan directory, validating all entries and chains.
 ' Re-reads parent sector after returning from subdirectory recursion.
 ' On windows >0, suppresses counting and error messages (bitmap marking only).
 ' The directory's own cluster chain is followed for at most MAX_DIR_CHAIN_HOPS
 ' clusters, so a cycle in it is reported instead of scanned forever.
 '
+' A directory other than the root keeps "." and ".." as its first two entries (fatgen103, the
+' dot and dotdot description): "." names the directory's own first cluster and ".." the first
+' cluster of its parent, 0 when the parent is the root. They are checked, not repaired, and
+' are otherwise skipped like any entry that is not a file or a directory of its own.
+'
 ' @param dirCluster - First cluster of the directory to scan
+' @param dotDotCluster - What ".." of this directory must name: its parent's first cluster, 0 for the root's children (unused for the root)
+' @local firstClus - This directory's first cluster
+' @local bIsRoot - TRUE for the root directory, which has no "." or ".." entries
+' @local childDotDot - What ".." of a subdirectory of this one must name
 
     if currentWindow == 0
         v_dirCount++
     scanDepth++
     dirDone := false
+    firstClus := dirCluster
+    bIsRoot := (scanDepth == 1)
+    if bIsRoot
+        childDotDot := 0
+    else
+        childDotDot := firstClus
 
     if scanDepth > MAX_DIR_DEPTH
         if currentWindow == 0
@@ -954,11 +1329,15 @@ PRI fsckScanDir(dirCluster) | dirDone, sector, entSector, entIdx, pEntry, attr, 
                 quit
 
             ' Process directory entries per sector
-            repeat entIdx from 0 to ENTRIES_PER_SECTOR - 1
+            repeat entIdx from 0 to sd.DIR_ENTRIES_PER_SECTOR - 1
                 if dirDone
                     quit
                 pEntry := @buf + (entIdx * sd.DIR_ENTRY_SIZE)
                 name0 := BYTE[pEntry]
+
+                ' The first two entries of a directory other than the root, whatever they hold
+                if not bIsRoot and currentWindow == 0 and dirCluster == firstClus and entSector == 0 and entIdx < 2
+                    checkDotEntry(pEntry, entIdx, firstClus, dotDotCluster)
 
                 ' End of directory
                 if name0 == DIR_END_MARKER
@@ -989,7 +1368,7 @@ PRI fsckScanDir(dirCluster) | dirDone, sector, entSector, entIdx, pEntry, attr, 
                 attr := BYTE[pEntry + sd.DE_ATTR_OFFSET]
 
                 ' Long filename entry, skip
-                if (attr & ATTR_LFN_MASK) == sd.ATTR_LFN
+                if (attr & sd.ATTR_LFN_MASK) == sd.ATTR_LFN
                     next
 
                 ' Volume label, skip
@@ -1011,7 +1390,7 @@ PRI fsckScanDir(dirCluster) | dirDone, sector, entSector, entIdx, pEntry, attr, 
                     if startClus >= 2
                         if startClus < (totalClusters + 2)
                             fsckValidateChain(startClus, 0, true)
-                            fsckScanDir(startClus)
+                            fsckScanDir(startClus, childDotDot)
                             ' Re-read our sector after recursion
                             if not readOrFail(sector + entSector, @buf)
                                 dirDone := true                                 '  buf no longer holds this directory -- do not keep walking it
@@ -1019,10 +1398,15 @@ PRI fsckScanDir(dirCluster) | dirDone, sector, entSector, entIdx, pEntry, attr, 
                         elseif currentWindow == 0
                             fifo.putFmt1(@"  ERROR: Bad dir start cluster %u", startClus)
                             v_errorCount++
-                    elseif startClus <> 0
-                        if currentWindow == 0
+                    elseif currentWindow == 0
+                        ' Cluster 0 is held only by ".." (for a parent that is the root), and the
+                        ' two dot entries never reach here. Any other directory without a first
+                        ' cluster has nowhere for its entries to be, and the driver refuses it too.
+                        if startClus == 0
+                            fifo.putFmt1(@"  ERROR: Directory %s has no first cluster", @entryName)
+                        else
                             fifo.putFmt1(@"  ERROR: Bad dir start cluster %u", startClus)
-                            v_errorCount++
+                        v_errorCount++
                 else
                     ' --- Regular file ---
                     ' The start cluster is unsigned (two 16-bit halves), so the range test
@@ -1068,7 +1452,7 @@ PRI fsckScanDir(dirCluster) | dirDone, sector, entSector, entIdx, pEntry, attr, 
     scanDepth--
 
 
-PRI fsckValidateChain(startClus, fSize, isDir) | clus, nextClus, chainLen, expectedLen, fragCount
+PRI fsckValidateChain(startClus, fSize, isDir) | clus, nextClus, chainLen, expectedLen, fragCount, prevClus, errorsAtStart
 ' Follow a cluster chain and validate integrity.
 ' Marks each visited cluster in the bitmap to detect cross-links.
 ' On window 0: repairs bad refs and reports errors.
@@ -1077,9 +1461,13 @@ PRI fsckValidateChain(startClus, fSize, isDir) | clus, nextClus, chainLen, expec
 ' @param startClus - First cluster of the chain
 ' @param fSize - Expected file size (0 for directories)
 ' @param isDir - TRUE if this chain belongs to a directory
+' @local prevClus - The cluster before clus in the chain; 0 while clus is the first
+' @local errorsAtStart - Error count when the walk began, to tell whether the walk counted one
 
+    errorsAtStart := v_errorCount
     chainLen := 0
     fragCount := 1
+    prevClus := 0
     clus := startClus
 
     repeat while clus >= 2
@@ -1154,14 +1542,28 @@ PRI fsckValidateChain(startClus, fSize, isDir) | clus, nextClus, chainLen, expec
                     v_repairCount++
                 quit
 
-        ' Bad cluster marker - stop following
+        ' A cluster whose FAT cell holds the bad-cluster mark is a bad cluster, and a bad
+        ' cluster is never part of a valid chain (fatgen103, the FAT cell values). The file or
+        ' directory is named and the loss counted as an error, which no repair undoes. The chain
+        ' is ended at the cluster before the bad one, as a link past the volume is; the bad
+        ' cluster's own cell is NOT written, so it stays marked bad and is never handed out
+        ' (pass 3 leaves a bad-marked cluster alone). A chain whose first cluster is the bad one
+        ' has no cluster before it, and its directory entry is not rewritten here.
         if nextClus == FAT_BAD
+            if currentWindow == 0
+                fifo.putFmt2(@"  ERROR: chain of %s reaches cluster %u, which is marked bad", @entryName, clus)
+                v_errorCount++
+                if prevClus <> 0
+                    writeFAT(prevClus, sd.FAT32_EOC_MARK)
+                    fifo.putFmt2(@"  %s: chain ended at cluster %u, before the bad cluster; the bad cluster stays marked bad", repairTag(), prevClus)
+                    v_repairCount++
             quit
 
         ' Detect fragment transitions (non-contiguous cluster)
         if nextClus <> clus + 1
             fragCount++
 
+        prevClus := clus
         clus := nextClus
 
     ' Track fragmentation statistics (window 0 only, files only)
@@ -1171,16 +1573,34 @@ PRI fsckValidateChain(startClus, fSize, isDir) | clus, nextClus, chainLen, expec
                 v_fragmentedFileCount++
                 v_totalFragments += fragCount
 
-    ' For files, check chain length vs expected. The size is unsigned and runs to 4 GB - 1,
+    ' For files, check the chain against the size. The size is unsigned and runs to 4 GB - 1,
     ' so the test is <> 0 and the divide is +/ -- and the round-up is taken from size - 1,
     ' because size + cluster bytes - 1 would wrap for a size near 4 GB.
+    '   - a chain too short to hold the size is DAMAGE (the entry promises bytes with no
+    '     cluster to hold them). It is reported, not repaired: making the two agree means
+    '     choosing between cutting the size and inventing clusters, and fsck does neither
+    '     (the same stance it takes for an entry with a size and no cluster). When the walk
+    '     already counted an error for this chain, that error is the damage and is not counted
+    '     a second time.
+    '   - a size of 0 with a first cluster is DAMAGE: a file with no data has first cluster 0
+    '     (the specification's DIR_FstClusHI/DIR_FstClusLO rule). Reported, not repaired; the
+    '     chain stays referenced so pass 3 does not free it.
+    '   - a chain LONGER than the size needs, with a size above 0, is legal ("a chain may be
+    '     longer than the size needs", the specification's note on DIR_FileSize) and is only
+    '     a note: it counts as neither error nor warning.
     if currentWindow == 0
         if not isDir
-            if fSize <> 0
+            if fSize == 0
+                fifo.putFmt2(@"  ERROR: File %s has size 0 but first cluster %u (an empty file has first cluster 0)", @entryName, startClus)
+                v_errorCount++
+            else
                 expectedLen := (fSize - 1) +/ (sectorsPerCluster * sd.SECTOR_SIZE) + 1
-                if chainLen <> expectedLen
-                    fifo.putFmt2(@"  WARNING: Chain %u clusters, expected %u", chainLen, expectedLen)
-                    v_warningCount++
+                if chainLen +< expectedLen
+                    if v_errorCount == errorsAtStart
+                        fifo.putFmt3(@"  ERROR: Chain of %s is %u clusters but its size needs %u (chain too short)", @entryName, chainLen, expectedLen)
+                        v_errorCount++
+                elseif chainLen +> expectedLen
+                    fifo.putFmt3(@"  [NOTE] Chain of %s is %u clusters, more than its size needs (%u); legal", @entryName, chainLen, expectedLen)
 
 
 PRI liveEntriesPastMarker(dirCluster, fromEntSector, fromEntIdx) : bLive | clus, sector, entSector, entIdx, firstIdx, nameByte, hops
@@ -1227,7 +1647,7 @@ PRI liveEntriesPastMarker(dirCluster, fromEntSector, fromEntIdx) : bLive | clus,
             firstIdx := 0
             if clus == dirCluster and entSector == fromEntSector
                 firstIdx := fromEntIdx + 1
-            repeat entIdx from firstIdx to ENTRIES_PER_SECTOR - 1
+            repeat entIdx from firstIdx to sd.DIR_ENTRIES_PER_SECTOR - 1
                 nameByte := BYTE[@buf2 + (entIdx * sd.DIR_ENTRY_SIZE)]
                 ' Anything that is neither a terminator nor a tombstone is a live entry.
                 if nameByte <> DIR_END_MARKER and nameByte <> sd.DIR_ENTRY_DELETED
@@ -1278,7 +1698,7 @@ PRI fsckPass3Window() | clus, fatVal, startClus
 ' FSCK Pass 4: FAT sync + free count
 ' =========================================================================
 
-PRI fsckPass4() | fatSector, entIdx, clus, fatVal, freeCount, syncCount, mismatch, idx, startRepairs, scanComplete, primaryOk, backupOk
+PRI fsckPass4() | fatSector, entIdx, clus, fatVal, freeCount, syncCount, mismatch, idx, startRepairs, scanComplete
 ' Synchronize FAT1 -> FAT2 and correct the free cluster count.
 ' Reads each FAT1 sector, counts free entries, compares with FAT2, syncs if different.
 '
@@ -1288,13 +1708,16 @@ PRI fsckPass4() | fatSector, entIdx, clus, fatVal, freeCount, syncCount, mismatc
 ' the loop. A quit that reaches only the loop leaves syncCount at 0, which falls into
 ' the else branch and prints "[OK] FAT1 and FAT2 in sync", so an aborted scan and a completed
 ' clean scan would produce the identical line. The free count would be printed from a partial
-' tally, indistinguishable from a genuinely full volume -- and then WRITTEN into both FSInfo
-' copies while calling itself "actually %u". On a card with a localized read failure and
+' tally, indistinguishable from a genuinely full volume -- and then WRITTEN into the FSInfo
+' sector while calling itself "actually %u". On a card with a localized read failure and
 ' working writes, that overwrites correct metadata with a count derived from a FAT never
 ' finished. So scanComplete gates all three: never repair from a failed read.
 
     fifo.put(@"--- Pass 4: FAT Sync & Free Count ---")
     startRepairs := v_repairCount
+
+    ' A volume with FAT mirroring disabled never gets here: readGeometry() refuses it, so FAT2
+    ' is always a copy of FAT1 and the sync below cannot overwrite a live FAT with a stale one.
 
     ' Ensure all prior FAT writes are flushed
     flushFAT()
@@ -1304,6 +1727,8 @@ PRI fsckPass4() | fatSector, entIdx, clus, fatVal, freeCount, syncCount, mismatc
     clus := 0
     scanComplete := true
 
+    ' readGeometry refused any FAT size above FAT32_MAX_FAT_SECTORS, so this bound is a
+    ' positive count that fits the volume
     repeat fatSector from 0 to sectorsPerFat - 1
         ' Read FAT1 sector
         if not readOrFail(fat1Start + fatSector, @buf)
@@ -1311,7 +1736,7 @@ PRI fsckPass4() | fatSector, entIdx, clus, fatVal, freeCount, syncCount, mismatc
             quit                                                                '  a FAT mismatch reported from stale bytes would be a lie
 
         ' Count free clusters in this sector
-        repeat entIdx from 0 to FAT_ENTRIES_PER_SECTOR - 1
+        repeat entIdx from 0 to sd.FAT_ENTRIES_PER_SECTOR - 1
             if clus >= 2
                 if clus < (totalClusters + 2)
                     fatVal := LONG[@buf + (entIdx * 4)] & sd.FAT32_ENTRY_MASK
@@ -1355,21 +1780,21 @@ PRI fsckPass4() | fatSector, entIdx, clus, fatVal, freeCount, syncCount, mismatc
 
     fifo.putFmt1(@"  Free clusters: %u", freeCount)
 
-    ' Update FSInfo free cluster count
-    if not readOrFail(partitionStart + 1, @buf)
-        return
-
-    if LONG[@buf + FSINFO_FREE_COUNT_OFFSET] <> freeCount
-        fifo.putFmt3(@"  %s: FSInfo free count wrong (says %u, actually %u)", repairTag(), LONG[@buf + FSINFO_FREE_COUNT_OFFSET], freeCount)
-        LONG[@buf + FSINFO_FREE_COUNT_OFFSET] := freeCount
-        ' One repair, two copies, counted once. The primary's return used to be discarded
-        ' while only the backup's was checked, so a primary-only success scored zero repairs.
-        primaryOk := doRepairWrite(partitionStart + 1, @buf)
-        backupOk := doRepairWrite(partitionStart + 7, @buf)
-        if primaryOk or backupOk
-            v_repairCount++
+    ' Update FSInfo free cluster count: the sector BPB_FSInfo names, and only that one --
+    ' it is the copy that is kept up to date (fatgen103, the BPB_FSInfo row).
+    if fsInfoSector == 0 or fsInfoSector +>= reservedSectors
+        fifo.put(@"  [--] No FSInfo sector in the reserved area (BPB_FSInfo) -- free count not written")
     else
-        fifo.put(@"  [OK] FSInfo free count correct")
+        if not readOrFail(partitionStart + fsInfoSector, @buf)
+            return
+
+        if LONG[@buf + FSINFO_FREE_COUNT_OFFSET] <> freeCount
+            fifo.putFmt3(@"  %s: FSInfo free count wrong (says %u, actually %u)", repairTag(), LONG[@buf + FSINFO_FREE_COUNT_OFFSET], freeCount)
+            LONG[@buf + FSINFO_FREE_COUNT_OFFSET] := freeCount
+            if doRepairWrite(partitionStart + fsInfoSector, @buf)
+                v_repairCount++
+        else
+            fifo.put(@"  [OK] FSInfo free count correct")
 
     fifo.putFmt1(@"  Pass 4: %d repairs", v_repairCount - startRepairs)
     fifo.put(@" ")
@@ -1412,7 +1837,7 @@ PRI readFAT(cluster) : fatEntry | sector, offset
         flushFAT()
         fatBufUnknown := false
         if not readOrFail(sector, @fatBuf)
-            longfill(@fatBuf, FAT_FREE, FAT_ENTRIES_PER_SECTOR)                 '  never hand back the previous sector's links
+            longfill(@fatBuf, FAT_FREE, sd.FAT_ENTRIES_PER_SECTOR)                 '  never hand back the previous sector's links
             fatBufUnknown := true                                               '  and never let a caller REPAIR from the substitute
         fatBufSector := sector
 
@@ -1511,6 +1936,55 @@ PRI isDot(pEntry) : bIsDot
             bIsDot := true
         if BYTE[pEntry + 1] == "."
             bIsDot := true
+
+
+PRI checkDotEntry(pEntry, entryNum, selfClus, parentClus) | idx, expected0, expected1, bNameOk, gotClus, wantClus
+' Check one of the first two entries of a directory other than the root: entry 0 must be "."
+' naming the directory's own first cluster, entry 1 must be ".." naming the first cluster of
+' its parent (0 when the parent is the root) (fatgen103, the dot and dotdot description). Each
+' mismatch is reported as an error against the directory, whose name is in entryName; nothing
+' is repaired, because which of the entry and the directory it describes is wrong cannot be
+' told from the entry alone.
+'
+' @param pEntry - Pointer to the 32-byte directory entry
+' @param entryNum - 0 for the first entry (".") or 1 for the second ("..")
+' @param selfClus - The directory's own first cluster
+' @param parentClus - What ".." must name
+' @local idx - Name byte index
+' @local expected0 - What name byte 1 must be: a space for ".", a dot for ".."
+' @local expected1 - What name bytes 2 to 10 must be
+' @local bNameOk - TRUE when the 11-byte name and the directory attribute are right
+' @local gotClus - First cluster the entry names
+' @local wantClus - First cluster it must name
+
+    bNameOk := (BYTE[pEntry] == ".") and (BYTE[pEntry + sd.DE_ATTR_OFFSET] & sd.ATTR_DIRECTORY) <> 0
+    if entryNum == 0
+        expected0 := " "
+        wantClus := selfClus
+    else
+        expected0 := "."
+        wantClus := parentClus
+    expected1 := " "
+    if BYTE[pEntry + 1] <> expected0
+        bNameOk := false
+    repeat idx from 2 to sd.SFN_TOTAL_LEN - 1
+        if BYTE[pEntry + idx] <> expected1
+            bNameOk := false
+
+    if not bNameOk
+        if entryNum == 0
+            fifo.putFmt1(@"  ERROR: Directory %s: its first entry is not a directory entry named '.'", @entryName)
+        else
+            fifo.putFmt1(@"  ERROR: Directory %s: its second entry is not a directory entry named '..'", @entryName)
+        v_errorCount++
+    else
+        gotClus := WORD[pEntry + sd.DE_CLUS_LO_OFFSET] | (WORD[pEntry + sd.DE_CLUS_HI_OFFSET] << 16)
+        if gotClus <> wantClus
+            if entryNum == 0
+                fifo.putFmt3(@"  ERROR: Directory %s: '.' names cluster %u, but the directory starts at cluster %u", @entryName, gotClus, wantClus)
+            else
+                fifo.putFmt3(@"  ERROR: Directory %s: '..' names cluster %u, but its parent starts at cluster %u (0 is the root)", @entryName, gotClus, wantClus)
+            v_errorCount++
 
 
 PRI captureEntryName(pEntry) | idx, outIdx

@@ -1,0 +1,1001 @@
+'' =========================================================================================
+''
+''   File....... SD_fs_differential.spin2
+''   Purpose.... Runs one fixed filesystem script and prints a tagged transcript, so two
+''               driver builds can be compared step by step and region by region
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... NOV 2026
+''   Updated.... 03 NOV 2026
+''
+'' =========================================================================================
+
+{ What it does, and what it prints.
+
+  The script mounts a freshly formatted card, creates files of 0, 1, 511, 512, 513 bytes,
+  one cluster, one cluster plus one byte and several clusters, appends to some of them after
+  a reopen at sector and cluster boundaries, seeks and reads across cluster boundaries, makes
+  nested directories, fills a directory past one cluster so that it grows, deletes and
+  creates again into the freed slots (the last slot of a cluster that is not the directory's
+  last among them), renames, moves a file between directories, deletes files and a
+  directory, and unmounts. It uses only public calls that every build of the driver has.
+
+  Every output line has the form
+      DIFF|<tag>|<name>|<signed decimal>|<$hex long>|;
+  and nothing else carries the DIFF| prefix. A STEP line is one call's name and its return
+  code. The region lines are digests, taken from the card with raw reads after the unmount:
+  FAT1 and FAT2 (every sector), FSINFO (the whole sector), DIR (every cluster of each
+  directory reachable from the root, found by walking the directory entries and the FAT),
+  and FILE (each file's data, read back through the file API before the unmount). The
+  last line, END, carries the number of steps. A transcript with no END line is incomplete.
+
+  Two more kinds of line let a comparison hold the differences it finds to numbers. FATUSED
+  is the number of clusters FAT1 shows in use (cells of the volume's clusters that hold
+  anything but 0). The INFO lines empties-created, empties-alive, free-delta-cells and
+  free-delta-sectors come from the script's own count of the empty files it makes and deletes
+  (a driver that gives a new file its cluster at the create spends one cluster on each; one
+  that allocates at the first write spends none), so both builds print the same numbers.
+
+  A digest is a chain of the Propeller's GETCRC with the polynomial $EDB8_8320: each block's
+  CRC is folded with the running value by taking the CRC of the pair. Blocks are fixed
+  (a chunk of data, a sector, or a group of sectors), so a digest does not depend on how a
+  driver splits its reads.
+
+  The directory digests are deterministic by masking, not by pinning the clock: setDate()
+  fixes the starting time, but the driver's clock keeps ticking, so the creation time and
+  date, the last-access date and the write time and date of every short entry are zeroed
+  in the copy that is digested. Names, attributes, first clusters and sizes are digested
+  as found.
+
+  Run it on a card just formatted, with the same format, once per driver build.
+}
+
+CON
+
+     _CLKFREQ        = 350_000_000
+
+     ' Per-cog debug-INTERRUPT enable, one bit per cog. This program's printing cogs are the
+     ' observer (cog 0) and the script (cog 1); the driver's worker (cog 2) is never in it.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin moves off P63, which is the bus monitor's SCK lane. P44
+     ' must be free on the board.
+     DEBUG_PIN_RX    = 44
+
+     ' SD card pin assignments
+     ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
+     ' to use the external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+#else
+     SD_CS   = 60
+     SD_MOSI = 59
+     SD_MISO = 58
+     SD_SCK  = 61
+#endif
+
+     ' Script dimensions
+     CHUNK_BYTES        = 4096              ' file data moves in blocks of this size
+     GULP_SECTORS       = 16                ' raw reads of the FATs take this many sectors at a time
+     GULP_BYTES         = GULP_SECTORS * sd.SECTOR_SIZE
+     FILE_COUNT         = 9                 ' files in the root: the eight sized files and the one made after the deletes
+     DIR_MAX            = 16                ' directories the raw walk can hold
+     NAME_BYTES         = 16                ' a directory name, trimmed, and its terminator
+     DOT_ENTRIES        = 2                 ' the "." and ".." entries that start every subdirectory
+     BIG_EXTRA          = 6                 ' files made past the first cluster of the big directory
+     SEVERAL_CLUSTERS   = 3                 ' the multi-cluster file is this many clusters plus a tail
+     MULTI_TAIL_BYTES   = 700
+     SEEK_BACK_BYTES    = 10                ' how far before a cluster boundary a seek lands
+     SEEK_SPAN_BYTES    = 20                ' a read that straddles a boundary
+     SEEK_LONG_BYTES    = 600
+     MAX_CHAIN_CLUSTERS = 8192              ' a directory chain this long is a loop, not a directory
+
+     ' Digest and data generator
+     CRC_POLY           = $EDB8_8320
+     DIGEST_START       = $FFFF_FFFF
+     FOLD_BYTES         = 8
+     HASH_MULT          = $9E37_79B1
+     HASH_SHIFT         = 24
+     BYTE_MASK          = $FF
+     MATCH_OK           = 1
+
+     ' Names are built from these
+     NAME_PREFIX_LEN    = 4                 ' "FILE"
+     NAME_DIGITS        = 4
+     NAME_SUFFIX_POS    = NAME_PREFIX_LEN + NAME_DIGITS
+     SUFFIX_BYTES       = 5                 ' ".TXT" and its terminator
+     DECIMAL_BASE       = 10
+
+     ' Card layout facts read from the card
+     BPB_FSINFO_OFFSET  = $30               ' WORD in the boot sector: the FSInfo sector, relative to it
+     BPB_ROOT_CLUS_OFFSET = $2C             ' LONG in the boot sector: the root directory's first cluster
+     BPB_TOTAL_SECTORS_OFFSET = $20         ' LONG in the boot sector: the volume's sector count
+     FSI_FREE_OFFSET    = 488               ' LONG in the FSInfo sector: free cluster count
+     FSI_NEXT_OFFSET    = 492               ' LONG in the FSInfo sector: next-free hint
+     ENTRIES_PER_SECTOR = sd.SECTOR_SIZE / sd.DIR_ENTRY_SIZE
+     MASK_CRT_BYTES     = 7                 ' creation tenths, creation time and date, last-access date
+     MASK_WRT_BYTES     = 4                 ' write time and date
+     CLUSTER_HI_SHIFT   = 16
+
+     ' The date the driver is given before the first file is made
+     SCRIPT_YEAR        = 2026
+     SCRIPT_MONTH       = 1
+     SCRIPT_DAY         = 2
+     SCRIPT_HOUR        = 3
+     SCRIPT_MINUTE      = 4
+     SCRIPT_SECOND      = 6
+
+     ' Stack for the launched script cog
+     SUITE_STACK_LONGS  = 1024
+
+#pragma exportdef SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+
+DAT
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** The stack check writes its
+' sentinel one long past the end of the stack; anything between them is overwritten by it.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+    bScriptDone     LONG    0
+
+    dataBuf         BYTE    0[CHUNK_BYTES]
+    readBuf         BYTE    0[CHUNK_BYTES]
+    secBuf          BYTE    0[sd.SECTOR_SIZE]
+    fatSecBuf       BYTE    0[sd.SECTOR_SIZE]
+    maskBuf         BYTE    0[sd.SECTOR_SIZE]
+    gulpBuf         BYTE    0[GULP_BYTES]
+    foldBuf         LONG    0[2]
+    nameBuf         BYTE    0[NAME_BYTES + NAME_BYTES]
+
+    fileSizes       LONG    0[FILE_COUNT]
+    fileAlive       LONG    0[FILE_COUNT]
+
+    dirCluster      LONG    0[DIR_MAX]
+    dirName         BYTE    0[DIR_MAX * NAME_BYTES]
+    dirCount        LONG    0
+
+    fatSecCached    LONG    -1
+    lastReadCode    LONG    0
+    stepCount       LONG    0
+    regionCount     LONG    0
+
+    geoVbrSec       LONG    0
+    geoFatSec       LONG    0
+    geoSecPerFat    LONG    0
+    geoDataSec      LONG    0               ' first sector of the data region (cluster 2)
+    geoRootClus     LONG    0               ' the root directory's first cluster, from the boot sector
+    geoRootSec      LONG    0               ' the root directory's first sector
+    geoSecPerClus   LONG    0
+    geoClusterBytes LONG    0
+    geoTotalClusters LONG   0               ' data clusters the volume holds, from the boot sector
+    geoSpareCells   LONG    0               ' FAT cells past the last cluster, cells 0 and 1 aside
+
+    emptiesCreated  LONG    0               ' empty files the script made (a create that returned a handle, then closed with no write)
+    emptiesAlive    LONG    0               ' of those, the ones not deleted since
+
+PUB go() | suiteCog
+'' Entry point. Cog 0 launches the script on cog 1, watches it, reports, and emits
+'' END_SESSION. It touches no SD hardware.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody()
+' Runs on the launched cog. The done flag is set here so that an early end of the script
+' still tells the observer the program finished.
+
+    runTests()
+    sd.unmount()
+    utils.startTest(@"stop() returns SUCCESS")
+    utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
+    suite_done := 1
+
+PRI runTests() | status
+' Mounts the card, runs the script and scores that it reached its last line.
+
+    debug(" ")
+    debug("==============================================")
+    debug("  SD Card Driver - Filesystem Differential")
+    debug("==============================================")
+
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount SD card")
+        utils.startTest(@"Driver worker runs on its mapped cog")
+        utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+        utils.startTest(@"The script ran to its END line")
+        runScript()
+        utils.evaluateBool(bScriptDone, @"END line printed", TRUE)
+
+PRI runScript()
+' The script, phase by phase. Each phase prints its own steps.
+
+    emit(@"START", @"script", 0, 0)
+    stepOn(@"setDate", @"-", sd.setDate(SCRIPT_YEAR, SCRIPT_MONTH, SCRIPT_DAY, SCRIPT_HOUR, SCRIPT_MINUTE, SCRIPT_SECOND))
+    readGeometry()
+    phaseFiles()
+    phaseAppendAndSeek()
+    phaseTree()
+    phaseBigDirectory()
+    phaseDeletes()
+    phaseListings()
+    phaseVerify()
+    phaseFinish()
+    emit(@"END", @"script", stepCount, regionCount)
+    bScriptDone := TRUE
+
+PRI emit(pTag, pName, value, digest)
+' Print one transcript line.
+'
+' @param pTag - Line tag
+' @param pName - What the line is about
+' @param value - A return code, a count or a size
+' @param digest - A digest, or 0
+
+    debug("DIFF|", zstr_(pTag), "|", zstr_(pName), "|", sdec_(value), "|", uhex_long_(digest), "|;")
+
+PRI stepOn(pCall, pName, retCode)
+' Print one call's name and return code.
+'
+' @param pCall - The call
+' @param pName - What it was called on
+' @param retCode - Its return code
+
+    stepCount++
+    debug("DIFF|STEP|", zstr_(pCall), " ", zstr_(pName), "|", sdec_(retCode), "|", uhex_long_(0), "|;")
+
+PRI region(pTag, pName, value, digest)
+' Print one digest line.
+'
+' @param pTag - Region kind
+' @param pName - Which one
+' @param value - Sectors, clusters or bytes it covers
+' @param digest - Its digest
+
+    regionCount++
+    emit(pTag, pName, value, digest)
+
+PRI handleCode(handle) : retCode
+' A handle's sign as a return code: the handle itself is not compared, its failure is.
+'
+' @param handle - A handle or an error code
+' @returns retCode - SUCCESS for a handle, the error code otherwise
+
+    retCode := (handle < 0) ? handle : sd.SUCCESS
+
+PRI readGeometry() | status, totalSectors
+' Note the volume's layout, which the raw digests need. The data region and the root
+' directory are worked out here from the boot sector, read raw, rather than asked of the
+' driver: the root directory starts at the cluster the boot sector names, which is not
+' always 2, and the same program runs against drivers that do not report either value.
+' The FAT's spare cells -- cells past the last cluster the data region holds -- are worked
+' out the same way and reported, in cells and in sectors: a driver that counts every free
+' cell of the FAT counts them as free space, one that counts real clusters does not.
+'
+' @local status - Result of the boot sector's raw read
+' @local totalSectors - The volume's sector count, from the boot sector
+
+    geoSecPerClus := sd.sectorsPerCluster()
+    geoClusterBytes := sd.clusterBytes()
+    geoVbrSec := sd.debugGetVbrSec()
+    geoFatSec := sd.debugGetFatSec()
+    geoSecPerFat := sd.debugGetSecPerFat()
+    geoDataSec := geoFatSec + sd.EXPECTED_FAT_COUNT * geoSecPerFat
+    geoRootClus := sd.ROOT_CLUSTER
+    totalSectors := 0
+    status := sd.readSectorRaw(geoVbrSec, @secBuf)
+    if status == sd.SUCCESS
+        geoRootClus := LONG[@secBuf + BPB_ROOT_CLUS_OFFSET]
+        totalSectors := LONG[@secBuf + BPB_TOTAL_SECTORS_OFFSET]
+    else
+        emit(@"RAWFAIL", @"VBR", status, 0)
+    geoTotalClusters := (totalSectors - (geoDataSec - geoVbrSec)) +/ geoSecPerClus
+    geoSpareCells := geoSecPerFat * sd.FAT_ENTRIES_PER_SECTOR - sd.ROOT_CLUSTER - geoTotalClusters
+    geoRootSec := clusterSector(geoRootClus)
+    emit(@"INFO", @"sectors-per-cluster", geoSecPerClus, 0)
+    emit(@"INFO", @"fat-sectors", geoSecPerFat, 0)
+    emit(@"INFO", @"root-sector-offset", geoRootSec - geoVbrSec, 0)
+    emit(@"INFO", @"fat-sector-offset", geoFatSec - geoVbrSec, 0)
+    emit(@"INFO", @"spare-fat-cells", geoSpareCells, 0)
+    emit(@"INFO", @"spare-fat-sectors", geoSpareCells * geoSecPerClus, 0)
+
+PRI fileNamePtr(idx) : pName
+' The name of a root file.
+'
+' @param idx - File number
+' @returns pName - Its name
+
+    pName := @"D0.DAT"
+    case idx
+        0 : pName := @"D0.DAT"
+        1 : pName := @"D1.DAT"
+        2 : pName := @"D511.DAT"
+        3 : pName := @"D512.DAT"
+        4 : pName := @"D513.DAT"
+        5 : pName := @"DCLUS.DAT"
+        6 : pName := @"DCLUS1.DAT"
+        7 : pName := @"DMULTI.DAT"
+        8 : pName := @"AFTER.DAT"
+
+PRI initialSize(idx) : size
+' The size a root file is first made with.
+'
+' @param idx - File number
+' @returns size - Bytes
+
+    size := 0
+    case idx
+        0 : size := 0
+        1 : size := 1
+        2 : size := sd.SECTOR_SIZE - 1
+        3 : size := sd.SECTOR_SIZE
+        4 : size := sd.SECTOR_SIZE + 1
+        5 : size := geoClusterBytes
+        6 : size := geoClusterBytes + 1
+        7 : size := SEVERAL_CLUSTERS * geoClusterBytes + MULTI_TAIL_BYTES
+        8 : size := geoClusterBytes + 5
+
+PRI fillPattern(pBuf, count, startOffset, seed) | idx
+' Fill a buffer with the bytes a file holds from startOffset on. The bytes do not repeat
+' with any period that divides a sector or a cluster, so a block in the wrong place shows.
+'
+' @param pBuf - Destination
+' @param count - Bytes to generate
+' @param startOffset - Offset in the file of the first byte
+' @param seed - Distinguishes one file's bytes from another's
+' @local idx - Byte index
+
+    repeat idx from 0 to count - 1
+        BYTE[pBuf][idx] := (((startOffset + idx + seed) * HASH_MULT) >> HASH_SHIFT) & BYTE_MASK
+
+PRI foldDigest(accum, blockCrc) : folded
+' Fold one block's CRC into a running digest.
+'
+' @param accum - Running digest
+' @param blockCrc - CRC of the next block
+' @returns folded - The new running digest
+
+    foldBuf[0] := accum
+    foldBuf[1] := blockCrc
+    folded := getcrc(@foldBuf, CRC_POLY, FOLD_BYTES)
+
+PRI writeRange(handle, pName, startOffset, count, seed) : wroteTotal | chunk, written, failCode
+' Write count bytes of a file's pattern from startOffset, one chunk at a time, and print the
+' total written and, if it was short, the call's return.
+'
+' @param handle - A write handle
+' @param pName - The file's name
+' @param startOffset - Offset in the file where the bytes begin
+' @param count - Bytes to write
+' @param seed - The file's pattern seed
+' @returns wroteTotal - Bytes the driver accepted
+' @local chunk - Bytes in this write
+' @local written - What writeHandle() returned
+' @local failCode - The return of the first call that was short
+
+    wroteTotal := 0
+    failCode := sd.SUCCESS
+    repeat while wroteTotal < count AND handle >= 0
+        chunk := (count - wroteTotal) <# CHUNK_BYTES
+        fillPattern(@dataBuf, chunk, startOffset + wroteTotal, seed)
+        written := sd.writeHandle(handle, @dataBuf, chunk)
+        if written > 0
+            wroteTotal += written
+        if written <> chunk
+            failCode := written
+            quit
+    stepOn(@"write", pName, wroteTotal)
+    if failCode <> sd.SUCCESS
+        stepOn(@"write-short", pName, failCode)
+
+PRI makeFile(idx, size)
+' Create a root file of a given size and print the steps.
+'
+' @param idx - File number
+' @param size - Bytes to write
+
+    makeFileNamed(fileNamePtr(idx), size, idx + 1)
+    fileSizes[idx] := size
+    fileAlive[idx] := TRUE
+
+PRI makeFileNamed(pName, size, seed) | handle
+' Create a file in the working directory, write its pattern, close it.
+'
+' @param pName - Its name
+' @param size - Bytes to write
+' @param seed - Pattern seed
+' @local handle - Write handle
+
+    handle := sd.createFileNew(pName)
+    stepOn(@"createFileNew", pName, handleCode(handle))
+    if handle >= 0 AND size == 0
+        noteEmptyMade()
+    writeRange(handle, pName, 0, size, seed)
+    stepOn(@"close", pName, sd.closeFileHandle(handle))
+
+PRI appendFile(idx, extra) | handle, wrote, pName
+' Reopen a root file, append the next bytes of its pattern and close it.
+'
+' @param idx - File number
+' @param extra - Bytes to append
+' @local handle - Write handle
+' @local wrote - Bytes written
+' @local pName - The file's name
+
+    pName := fileNamePtr(idx)
+    handle := sd.openFileWrite(pName)
+    stepOn(@"openFileWrite", pName, handleCode(handle))
+    emit(@"INFO", pName, sd.fileSizeHandle(handle), 0)
+    wrote := writeRange(handle, pName, fileSizes[idx], extra, idx + 1)
+    stepOn(@"close", pName, sd.closeFileHandle(handle))
+    fileSizes[idx] += wrote
+
+PRI phaseFiles() | idx
+' Make the eight sized files in the root.
+'
+' @local idx - File number
+
+    stepOn(@"changeDirectory", @"/", sd.changeDirectory(@"/"))
+    emit(@"FREE", @"start", sd.freeSpace(), 0)
+    repeat idx from 0 to FILE_COUNT - 2
+        makeFile(idx, initialSize(idx))
+
+PRI phaseAppendAndSeek() | handle, size
+' Append at sector and cluster boundaries, then seek and read across cluster boundaries.
+'
+' @local handle - Read handle
+' @local size - The multi-cluster file's size
+
+    appendFile(2, 1)                                    ' 511 + 1: ends exactly on a sector boundary
+    appendFile(3, 300)                                  ' starts exactly on a sector boundary
+    appendFile(4, 600)                                  ' crosses a sector boundary
+    appendFile(5, 77)                                   ' starts exactly on a cluster boundary
+    appendFile(6, geoClusterBytes)                      ' crosses into a further cluster
+
+    size := fileSizes[7]
+    handle := sd.openFileRead(fileNamePtr(7))
+    stepOn(@"openFileRead", fileNamePtr(7), handleCode(handle))
+    emit(@"INFO", @"multi-size", sd.fileSizeHandle(handle), 0)
+    seekRead(handle, geoClusterBytes - SEEK_BACK_BYTES, SEEK_SPAN_BYTES)
+    seekRead(handle, 2 * geoClusterBytes - SEEK_BACK_BYTES, SEEK_LONG_BYTES)
+    seekRead(handle, 0, 1)
+    seekRead(handle, size, 1)
+    emit(@"EOF", @"at-size", sd.eofHandle(handle), 0)
+    stepOn(@"seek-past-size", fileNamePtr(7), sd.seekHandle(handle, size + 1))
+    stepOn(@"close", fileNamePtr(7), sd.closeFileHandle(handle))
+
+    handle := sd.openFileRead(fileNamePtr(5))
+    stepOn(@"openFileRead", fileNamePtr(5), handleCode(handle))
+    seekRead(handle, geoClusterBytes - 1, SEEK_BACK_BYTES)
+    stepOn(@"close", fileNamePtr(5), sd.closeFileHandle(handle))
+
+PRI seekRead(handle, position, count) | got, crc
+' Seek, read count bytes and print where the handle stands.
+'
+' @param handle - A read handle
+' @param position - Where to seek
+' @param count - Bytes to read
+' @local got - Bytes read
+' @local crc - CRC of the bytes read
+
+    stepOn(@"seekHandle", @"-", sd.seekHandle(handle, position))
+    got := sd.readHandle(handle, @readBuf, count)
+    crc := 0
+    if got > 0
+        crc := getcrc(@readBuf, CRC_POLY, got)
+    emit(@"READ", @"-", got, crc)
+    emit(@"TELL", @"-", sd.tellHandle(handle), 0)
+
+PRI cd(pPath)
+' Change directory and print the step.
+'
+' @param pPath - Where to go
+
+    stepOn(@"changeDirectory", pPath, sd.changeDirectory(pPath))
+
+PRI phaseTree() | handle
+' Nested directories with a file in each.
+'
+' @local handle - Read handle of the file opened by its full path
+
+    stepOn(@"newDirectory", @"SUB1", sd.newDirectory(@"SUB1"))
+    cd(@"SUB1")
+    makeFileNamed(@"IN1.TXT", 100, 20)
+    stepOn(@"newDirectory", @"SUB2", sd.newDirectory(@"SUB2"))
+    stepOn(@"newDirectory", @"SUB3", sd.newDirectory(@"SUB3"))
+    cd(@"SUB2")
+    makeFileNamed(@"IN2.TXT", sd.SECTOR_SIZE + 188, 21)
+    cd(@"..")
+    cd(@"/")
+    handle := sd.openFileRead(@"/SUB1/SUB2/IN2.TXT")
+    stepOn(@"openFileRead", @"/SUB1/SUB2/IN2.TXT", handleCode(handle))
+    emit(@"INFO", @"IN2-size", sd.fileSizeHandle(handle), 0)
+    stepOn(@"close", @"/SUB1/SUB2/IN2.TXT", sd.closeFileHandle(handle))
+
+PRI bigName(index)
+' Build FILEnnnn.TXT in nameBuf.
+'
+' @param index - The file's number, 1 to 9999
+
+    bytemove(@nameBuf, @"FILE", NAME_PREFIX_LEN)
+    bytemove(@nameBuf + NAME_SUFFIX_POS, @".TXT", SUFFIX_BYTES)
+    setDigits(index)
+
+PRI setDigits(index) | pos
+' Write the number into the four digit positions of nameBuf.
+'
+' @param index - The number
+' @local pos - Digit position counted from the right
+
+    repeat pos from 0 to NAME_DIGITS - 1
+        nameBuf[NAME_SUFFIX_POS - 1 - pos] := "0" + (index // DECIMAL_BASE)
+        index /= DECIMAL_BASE
+
+PRI makeEmpty(pName) : retCode | handle
+' Create an empty file in the working directory.
+'
+' @param pName - Its name
+' @returns retCode - SUCCESS, or the create's or the close's error
+' @local handle - Write handle
+
+    handle := sd.createFileNew(pName)
+    retCode := handleCode(handle)
+    if handle >= 0
+        noteEmptyMade()
+        retCode := sd.closeFileHandle(handle)
+
+PRI noteEmptyMade()
+' Count a file made with no data written. A driver that gives a new file its cluster at the
+' create spends one cluster on each; one that allocates at the first write spends none. The
+' count is the script's own bookkeeping, so the two builds print the same numbers and the
+' comparison can tie the differences it finds to them.
+
+    emptiesCreated++
+    emptiesAlive++
+
+PRI deleteEmpty(pName) : retCode
+' Delete a file that holds no data and print the step. A file the delete removed is no longer
+' counted among the empties that are alive.
+'
+' @param pName - Its name
+' @returns retCode - The delete's return
+
+    retCode := sd.deleteFile(pName)
+    stepOn(@"deleteFile", pName, retCode)
+    if retCode == sd.SUCCESS
+        emptiesAlive--
+
+PRI phaseBigDirectory() | entriesPerCluster, fillCount, idx, createCode, made
+' Fill a directory past one cluster, then delete and create into its freed slots.
+'
+' @local entriesPerCluster - Directory entries in one cluster
+' @local fillCount - Files made in the directory
+' @local idx - File number
+' @local createCode - Result of the last create
+' @local made - Files made
+
+    cd(@"/")
+    stepOn(@"newDirectory", @"BIGDIR", sd.newDirectory(@"BIGDIR"))
+    cd(@"BIGDIR")
+    entriesPerCluster := geoClusterBytes / sd.DIR_ENTRY_SIZE
+    fillCount := entriesPerCluster - DOT_ENTRIES + BIG_EXTRA
+    emit(@"INFO", @"bigdir-files", fillCount, 0)
+
+    made := 0
+    createCode := sd.SUCCESS
+    repeat idx from 1 to fillCount
+        bigName(idx)
+        createCode := makeEmpty(@nameBuf)
+        if createCode <> sd.SUCCESS
+            quit
+        made++
+    stepOn(@"fill", @"BIGDIR", made)
+    if createCode <> sd.SUCCESS
+        stepOn(@"fill-stopped", @"BIGDIR", createCode)
+
+    ' Every earlier slot is taken, so this directory's entry lands in the second cluster
+    stepOn(@"newDirectory", @"LATESUB", sd.newDirectory(@"LATESUB"))
+
+    ' The last slot of the first cluster, which is not the directory's last cluster
+    bigName(entriesPerCluster - DOT_ENTRIES)
+    deleteEmpty(@nameBuf)
+    stepOn(@"create", @"REUSE1.TXT", makeEmpty(@"REUSE1.TXT"))
+
+    ' A slot in the second cluster
+    bigName(entriesPerCluster + 1)
+    deleteEmpty(@nameBuf)
+    stepOn(@"create", @"REUSE2.TXT", makeEmpty(@"REUSE2.TXT"))
+    stepOn(@"create", @"LATE1.TXT", makeEmpty(@"LATE1.TXT"))
+
+    bigName(3)
+    stepOn(@"rename", @nameBuf, sd.rename(@nameBuf, @"RENAMED.TXT"))
+    stepOn(@"moveFile", @"RENAMED.TXT", sd.moveFile(@"RENAMED.TXT", @"/SUB1"))
+    cd(@"/")
+
+PRI phaseDeletes()
+' Delete files and a directory, refuse a non-empty one, and allocate again into the freed
+' clusters.
+
+    cd(@"/SUB1/SUB2")
+    stepOn(@"deleteFile", @"IN2.TXT", sd.deleteFile(@"IN2.TXT"))
+    cd(@"..")
+    stepOn(@"deleteFile", @"SUB2", sd.deleteFile(@"SUB2"))
+    cd(@"/")
+    stepOn(@"deleteFile-nonempty", @"SUB1", sd.deleteFile(@"SUB1"))
+    stepOn(@"deleteFile", fileNamePtr(1), sd.deleteFile(fileNamePtr(1)))
+    fileAlive[1] := FALSE
+    stepOn(@"deleteFile", fileNamePtr(6), sd.deleteFile(fileNamePtr(6)))
+    fileAlive[6] := FALSE
+    emitEmptyBookkeeping()
+    emit(@"FREE", @"after-deletes", sd.freeSpace(), 0)
+    makeFile(8, initialSize(8))
+
+PRI emitEmptyBookkeeping()
+' Print what the empty files the script made do to the numbers a comparison looks at. A driver
+' that allocates a file's first cluster at the create has spent one cluster on each empty file
+' that is still alive, and moved its next-free hint past one cluster for every empty file ever
+' made; one that allocates at the first write has done neither. After the last empty file is
+' made or deleted, and before the free space is counted again, these lines are the numbers the
+' comparison holds the differences to:
+'   empties-created      empty files made, deleted ones included
+'   empties-alive        empty files not deleted
+'   free-delta-cells     spare FAT cells minus empties-alive: the free clusters a driver that
+'                        counts every FAT cell and spends a cluster per empty file reports
+'                        over one that does neither
+'   free-delta-sectors   the same, in sectors
+
+    emit(@"INFO", @"empties-created", emptiesCreated, 0)
+    emit(@"INFO", @"empties-alive", emptiesAlive, 0)
+    emit(@"INFO", @"free-delta-cells", geoSpareCells - emptiesAlive, 0)
+    emit(@"INFO", @"free-delta-sectors", (geoSpareCells - emptiesAlive) * geoSecPerClus, 0)
+
+PRI listDirectory(pPath) | handle, pEntry, count, accum, pName
+' Enumerate a directory through the API: the number of entries and a digest of their names.
+'
+' @param pPath - The directory
+' @local handle - Directory handle
+' @local pEntry - Entry pointer
+' @local count - Entries seen
+' @local accum - Running digest of the names
+' @local pName - An entry's name
+
+    handle := sd.openDirectory(pPath)
+    stepOn(@"openDirectory", pPath, handleCode(handle))
+    count := 0
+    accum := DIGEST_START
+    if handle >= 0
+        repeat
+            pEntry := sd.readDirectoryHandle(handle)
+            if pEntry == 0
+                quit
+            pName := sd.fileName()
+            accum := foldDigest(accum, getcrc(pName, CRC_POLY, strsize(pName)))
+            count++
+        stepOn(@"closeDirectoryHandle", pPath, sd.closeDirectoryHandle(handle))
+    emit(@"LIST", pPath, count, accum)
+
+PRI phaseListings()
+' Enumerate the directories that exist now.
+
+    listDirectory(@"/")
+    listDirectory(@"/SUB1")
+    listDirectory(@"/BIGDIR")
+
+PRI readFully(handle, chunk) : got | n
+' Read chunk bytes into readBuf, calling readHandle() again after a short count, until the
+' chunk is full or a call returns nothing.
+'
+' @param handle - A read handle
+' @param chunk - Bytes wanted
+' @returns got - Bytes in readBuf
+' @local n - What readHandle() returned
+
+    got := 0
+    lastReadCode := sd.SUCCESS
+    repeat while got < chunk
+        n := sd.readHandle(handle, @readBuf + got, chunk - got)
+        if n <= 0
+            lastReadCode := n
+            quit
+        got += n
+
+PRI readDigest(handle, size) : digest, readTotal | chunk, got
+' Read a file through the API and digest it chunk by chunk.
+'
+' @param handle - A read handle
+' @param size - The size the file should have
+' @returns digest - The data digest
+' @returns readTotal - Bytes read
+' @local chunk - Bytes wanted in this block
+' @local got - Bytes read in this block
+
+    digest := DIGEST_START
+    readTotal := 0
+    repeat while readTotal < size
+        chunk := (size - readTotal) <# CHUNK_BYTES
+        got := readFully(handle, chunk)
+        if got > 0
+            digest := foldDigest(digest, getcrc(@readBuf, CRC_POLY, got))
+            readTotal += got
+        if got <> chunk
+            stepOn(@"read-short", @"-", lastReadCode)
+            quit
+
+PRI expectedDigest(size, seed) : digest | offset, chunk
+' The digest a file of this size and seed must have.
+'
+' @param size - Bytes
+' @param seed - The file's pattern seed
+' @returns digest - The data digest
+' @local offset - Bytes digested so far
+' @local chunk - Bytes in this block
+
+    digest := DIGEST_START
+    offset := 0
+    repeat while offset < size
+        chunk := (size - offset) <# CHUNK_BYTES
+        fillPattern(@dataBuf, chunk, offset, seed)
+        digest := foldDigest(digest, getcrc(@dataBuf, CRC_POLY, chunk))
+        offset += chunk
+
+PRI verifyFile(idx) | handle, size, digest, readTotal, pName
+' Read a root file back and digest it, and compare with the digest of the bytes written.
+'
+' @param idx - File number
+' @local handle - Read handle
+' @local size - The size the directory entry gives
+' @local digest - Digest of the bytes read
+' @local readTotal - Bytes read
+' @local pName - The file's name
+
+    pName := fileNamePtr(idx)
+    handle := sd.openFileRead(pName)
+    stepOn(@"openFileRead", pName, handleCode(handle))
+    size := sd.fileSizeHandle(handle)
+    digest, readTotal := readDigest(handle, size)
+    stepOn(@"close", pName, sd.closeFileHandle(handle))
+    region(@"FILE", pName, size, digest)
+    emit(@"VERIFY", pName, (digest == expectedDigest(fileSizes[idx], idx + 1) AND size == fileSizes[idx] AND readTotal == size) ? MATCH_OK : 0, 0)
+
+PRI phaseVerify() | idx
+' Digest every root file that still exists.
+'
+' @local idx - File number
+
+    cd(@"/")
+    repeat idx from 0 to FILE_COUNT - 1
+        if fileAlive[idx]
+            verifyFile(idx)
+
+PRI phaseFinish() | status
+' Flush, count free space, unmount, and digest the card's structures with raw reads.
+'
+' @local status - Result of the raw start
+
+    stepOn(@"sync", @"-", sd.sync())
+    emit(@"FREE", @"end", sd.freeSpace(), 0)
+    stepOn(@"unmount", @"-", sd.unmount())
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    stepOn(@"initCardOnly", @"-", status)
+    if status == sd.SUCCESS
+        digestFat(@"FAT1", geoFatSec, TRUE)
+        digestFat(@"FAT2", geoFatSec + geoSecPerFat, FALSE)
+        digestFsInfo()
+        digestDirectories()
+
+PRI digestFat(pLabel, fatStart, bCountUsed) | sectorIdx, count, accum, status, usedCells, cellIdx, clstr
+' Digest one FAT copy, a group of sectors at a time. When asked, also count the cells of the
+' volume's clusters (cluster 2 to the last) that hold anything but 0, and print the count: it
+' is the number of clusters the volume has in use, whichever clusters those are.
+'
+' @param pLabel - FAT1 or FAT2
+' @param fatStart - First sector of the copy
+' @param bCountUsed - TRUE to count and print the clusters in use
+' @local sectorIdx - Sectors digested so far
+' @local count - Sectors in this read
+' @local accum - Running digest
+' @local status - Result of the raw read
+' @local usedCells - Clusters in use counted so far
+' @local cellIdx - Cell index within the gulp
+' @local clstr - Cluster number of that cell
+
+    accum := DIGEST_START
+    sectorIdx := 0
+    usedCells := 0
+    status := sd.SUCCESS
+    repeat while sectorIdx < geoSecPerFat
+        count := (geoSecPerFat - sectorIdx) <# GULP_SECTORS
+        status := sd.readSectorsRaw(fatStart + sectorIdx, count, @gulpBuf)
+        if status <> sd.SUCCESS
+            quit
+        accum := foldDigest(accum, getcrc(@gulpBuf, CRC_POLY, count * sd.SECTOR_SIZE))
+        if bCountUsed
+            repeat cellIdx from 0 to count * sd.FAT_ENTRIES_PER_SECTOR - 1
+                clstr := sectorIdx * sd.FAT_ENTRIES_PER_SECTOR + cellIdx
+                if clstr +>= sd.ROOT_CLUSTER AND clstr +< geoTotalClusters + sd.ROOT_CLUSTER AND (LONG[@gulpBuf + cellIdx * 4] & sd.FAT32_ENTRY_MASK) <> 0
+                    usedCells++
+        sectorIdx += count
+    if status == sd.SUCCESS
+        region(pLabel, @"all-sectors", geoSecPerFat, accum)
+        if bCountUsed
+            emit(@"FATUSED", pLabel, usedCells, 0)
+    else
+        emit(@"RAWFAIL", pLabel, status, sectorIdx)
+
+PRI digestFsInfo() | status, fsiSec
+' Digest the FSInfo sector and print its free count and next-free hint.
+'
+' @local status - Result of the raw read
+' @local fsiSec - Absolute sector of the FSInfo
+
+    status := sd.readSectorRaw(geoVbrSec, @secBuf)
+    fsiSec := geoVbrSec + WORD[@secBuf + BPB_FSINFO_OFFSET]
+    if status == sd.SUCCESS
+        status := sd.readSectorRaw(fsiSec, @secBuf)
+    if status == sd.SUCCESS
+        region(@"FSINFO", @"sector", fsiSec - geoVbrSec, getcrc(@secBuf, CRC_POLY, sd.SECTOR_SIZE))
+        emit(@"FSI", @"free-count", LONG[@secBuf + FSI_FREE_OFFSET], 0)
+        emit(@"FSI", @"next-free", LONG[@secBuf + FSI_NEXT_OFFSET], 0)
+    else
+        emit(@"RAWFAIL", @"FSINFO", status, 0)
+
+PRI clusterSector(clstr) : sector
+' The first sector of a data cluster. Cluster 2 starts at the data region's first sector,
+' whichever cluster the root directory occupies.
+'
+' @param clstr - Cluster number
+' @returns sector - Its first sector
+
+    sector := geoDataSec + (clstr - sd.ROOT_CLUSTER) * geoSecPerClus
+
+PRI fatLink(clstr) : link | sector
+' A cluster's FAT1 cell, read raw and masked to its 28 bits.
+'
+' @param clstr - Cluster number
+' @returns link - The next cluster or an end mark; 0 when the FAT sector cannot be read
+' @local sector - The FAT sector holding the cell
+
+    link := 0
+    sector := geoFatSec + clstr / sd.FAT_ENTRIES_PER_SECTOR
+    if sector <> fatSecCached
+        if sd.readSectorRaw(sector, @fatSecBuf) == sd.SUCCESS
+            fatSecCached := sector
+        else
+            fatSecCached := -1
+    if fatSecCached == sector
+        link := LONG[@fatSecBuf + (clstr // sd.FAT_ENTRIES_PER_SECTOR) * 4] & sd.FAT32_ENTRY_MASK
+
+PRI noteEntry(pEntry) | firstByte, attr, nameIdx, pSlot
+' Look at one short directory entry in the masked copy of a sector: record a live
+' subdirectory for the walk, then zero the entry's time and date fields before the sector is
+' digested. Every short entry is masked, deleted ones included: a delete rewrites only the
+' first name byte, so a deleted entry keeps the times it was made with. A long-name entry
+' holds name characters where the times would be, so it is left as it is.
+'
+' @param pEntry - The entry
+' @local firstByte - The entry's first name byte
+' @local attr - Its attribute byte
+' @local nameIdx - Name character index
+' @local pSlot - Where the subdirectory's name is kept
+
+    firstByte := BYTE[pEntry]
+    attr := BYTE[pEntry + sd.DE_ATTR_OFFSET]
+    if firstByte <> 0 AND attr <> sd.ATTR_LFN
+        if firstByte <> sd.DIR_ENTRY_DELETED AND (attr & sd.ATTR_DIRECTORY) AND firstByte <> "." AND dirCount < DIR_MAX
+            dirCluster[dirCount] := (WORD[pEntry + sd.DE_CLUS_HI_OFFSET] << CLUSTER_HI_SHIFT) | WORD[pEntry + sd.DE_CLUS_LO_OFFSET]
+            pSlot := @dirName + dirCount * NAME_BYTES
+            bytefill(pSlot, 0, NAME_BYTES)
+            repeat nameIdx from 0 to NAME_BYTES - 2
+                if BYTE[pEntry + nameIdx] == " "
+                    quit
+                BYTE[pSlot + nameIdx] := BYTE[pEntry + nameIdx]
+            dirCount++
+        bytefill(pEntry + sd.DE_CRT_TIME_OFFSET - 1, 0, MASK_CRT_BYTES)
+        bytefill(pEntry + sd.DE_WRT_TIME_OFFSET, 0, MASK_WRT_BYTES)
+
+PRI digestOneDirectory(dirIdx) | clstr, sctrIdx, entryIdx, accum, clusterCnt, status, secondLive, pEntry
+' Digest every cluster of one directory, found by following its FAT chain. A directory of
+' two clusters or more also reports how many live entries its second cluster holds, so that
+' a comparison of two builds can tie a change in a listing's count to the entries that were
+' cut out of the chain.
+'
+' @param dirIdx - Which recorded directory
+' @local clstr - Cluster being digested
+' @local sctrIdx - Sector within the cluster
+' @local entryIdx - Entry within the sector
+' @local accum - Running digest
+' @local clusterCnt - Clusters digested
+' @local status - Result of the raw read
+' @local secondLive - Live entries seen in the chain's second cluster
+' @local pEntry - The entry under inspection in the masked copy
+
+    accum := DIGEST_START
+    clstr := dirCluster[dirIdx]
+    clusterCnt := 0
+    secondLive := 0
+    status := sd.SUCCESS
+    repeat
+        repeat sctrIdx from 0 to geoSecPerClus - 1
+            status := sd.readSectorRaw(clusterSector(clstr) + sctrIdx, @secBuf)
+            if status <> sd.SUCCESS
+                quit
+            bytemove(@maskBuf, @secBuf, sd.SECTOR_SIZE)
+            repeat entryIdx from 0 to ENTRIES_PER_SECTOR - 1
+                pEntry := @maskBuf + entryIdx * sd.DIR_ENTRY_SIZE
+                noteEntry(pEntry)
+                if clusterCnt == 1 AND BYTE[pEntry] <> 0 AND BYTE[pEntry] <> sd.DIR_ENTRY_DELETED AND BYTE[pEntry + sd.DE_ATTR_OFFSET] <> sd.ATTR_LFN AND (BYTE[pEntry + sd.DE_ATTR_OFFSET] & sd.ATTR_VOLUME_ID) == 0
+                    secondLive++
+            accum := foldDigest(accum, getcrc(@maskBuf, CRC_POLY, sd.SECTOR_SIZE))
+        if status <> sd.SUCCESS
+            quit
+        clusterCnt++
+        clstr := fatLink(clstr)
+        if clstr < sd.ROOT_CLUSTER OR clstr +>= sd.FAT32_EOC_MIN OR clusterCnt >= MAX_CHAIN_CLUSTERS
+            quit
+    if status == sd.SUCCESS
+        region(@"DIR", @dirName + dirIdx * NAME_BYTES, clusterCnt, accum)
+        if clusterCnt >= 2
+            emit(@"SECLIVE", @dirName + dirIdx * NAME_BYTES, secondLive, 0)
+    else
+        emit(@"RAWFAIL", @"DIR", status, dirIdx)
+
+PRI digestDirectories() | dirIdx
+' Digest the root and every directory reachable from it. Subdirectories are added to the
+' list as the walk meets them.
+'
+' @local dirIdx - Which directory
+
+    dirCount := 1
+    dirCluster[0] := geoRootClus
+    bytefill(@dirName, 0, NAME_BYTES)
+    dirName[0] := "/"
+    dirIdx := 0
+    repeat while dirIdx < dirCount
+        digestOneDirectory(dirIdx)
+        dirIdx++
+
+CON ' ---- License ----
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

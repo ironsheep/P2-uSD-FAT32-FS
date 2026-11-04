@@ -22,7 +22,10 @@
 ''   - Delete, rename and move of a file that has an open handle
 ''   - A reader and a writer open on one file
 ''   - A reader that stopped on a sector boundary reads on past it after another handle
-''     rewrites the sector that ends there
+''     rewrites the sector that ends there, after another handle's write of that
+''     sector fails, and after the driver's re-read of that sector fails as well
+''   - The range invalidation of the sector caches treats sector numbers as unsigned: a
+''     range that crosses sector $8000_0000 clears a tag inside it and no other
 ''   - Data that must reach the card: close, sync, append after reopen, seek to the
 ''     exact size, a close whose flush fails, unmount with handles open. Each is
 ''     proved by unmounting, mounting again and reading back through a fresh handle.
@@ -77,11 +80,16 @@ CON
 ' setTestInvalidateCaches() so its read-back comes from the card. The failed-cluster-step
 ' groups refuse every cluster allocation with setTestMaxClusters() and fail one card read
 ' with setTestFailReadAfter(). The 2 GB group and the short-chain group set a closed file's
-' directory-entry size with setTestEntrySize().
+' directory-entry size with setTestEntrySize(). The failed-write reader group fails the
+' write of one sector with setTestFailWriteAfter(), and the cache-range group plants sector
+' cache tags with testInvalidateCacheRange().
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
 ' The 2 GB group reserves its file's cluster chain with createFileContiguous(): FAT writes
 ' only, where writing 2 GB of data would take most of an hour.
 #pragma exportdef SD_INCLUDE_DEFRAG
+' The erase group reads and writes sectors raw (the volume's layout, the FSInfo hint) and
+' erases one erase block with debugEraseBlock().
+#pragma exportdef SD_INCLUDE_RAW
 
 CON { fixtures }
 
@@ -114,6 +122,29 @@ CON { fixtures }
   BIG_SPAN_LEN       = 512                      ' ...and ends 256 bytes above it
   BIG_TAIL_LEN       = BIG_SIZE - BIG_SPAN_POS - BIG_SPAN_LEN  ' bytes between the end of that write and the size: 256
   BIG_FREE_MARGIN    = 1024                     ' clusters left free beyond the 2 GB chain, for the files the suite holds
+  SIGN_RANGE_FIRST   = $7FFF_FFFE               ' cache invalidation range: starts two sectors below sector 2^31 ...
+  SIGN_RANGE_LAST    = $8000_0001               ' ... and ends one sector above it, so the last sector is negative as a signed long
+  SIGN_TAG_INSIDE    = $8000_0000               ' a cache tag inside that range: sector 2^31 itself
+  SIGN_TAG_BELOW     = $7FFF_FFFD               ' a tag one sector below the range
+  SIGN_TAG_ABOVE     = $8000_0002               ' a tag one sector above the range
+  CACHES_ALL         = %111                     ' testInvalidateCacheRange() result: the directory, FAT and data tags were all cleared
+  CACHES_NONE        = %000                     ' ...and none of them was
+  ERASE_FILE_BYTES   = 1024                     ' erase test: a two-sector pattern file
+  ERASE_SECTOR_INDEX = 1                        ' ...whose second sector is the one the erase covers
+  ERASE_SEED_OFFSET  = $21                      ' odd, so the erase file's pattern never repeats any sector's (even) seed
+  ERASE_MARGIN_BLOCKS = 2                       ' the erased block starts this many erase blocks past the one holding the root directory
+  ERASE_SEEK_BACK    = 10                       ' the second read starts this far before the first, in the same sector
+  MBR_PARTITION_LBA_OFFSET = $1C6               ' LONG in the MBR: the first partition's first sector
+  BPB_RESERVED_OFFSET = $0E                     ' WORD in the boot sector: reserved sectors before FAT1
+  BPB_FAT_SECTORS_OFFSET = $24                  ' LONG in the boot sector: sectors in one FAT
+  BPB_TOTSEC32_OFFSET = $20                     ' LONG in the boot sector: total sectors of the volume
+  BPB_FSINFO_OFFSET  = $30                      ' WORD in the boot sector: the FSInfo sector, relative to it
+  FSI_NEXT_FREE_OFFSET = 492                    ' LONG in the FSInfo sector: the next-free hint
+  BPB_ROOT_CLUSTER_OFFSET = $2C                 ' LONG in the boot sector: the root directory's first cluster
+  FAT_CELL_BYTES     = 4                        ' bytes in one FAT cell
+  CAP_ROOM_BYTES     = 100                      ' write-at-the-cap test: the file's size is this far below MAX_FILE_SIZE
+  CAP_WRITE_BYTES    = 200                      ' ...and the write is this long, so only CAP_ROOM_BYTES of it fit
+  CAP_SEED_OFFSET    = $23                      ' odd, so the pattern written at the cap never repeats any sector's (even) seed
 
 OBJ
     sd    : "micro_sd_fat32_fs"
@@ -144,6 +175,9 @@ moveDir         BYTE    "MHDIR", 0            ' destination of the refused move
 moveDest        BYTE    "MHDIR/MHGUARD.TXT", 0 ' where a move that should have been refused puts guardFile
 rwFile          BYTE    "MHRW.BIN", 0         ' a reader and a writer on one file
 warmFile        BYTE    "MHWARM.BIN", 0       ' readers on a sector boundary while another handle rewrites the sector before it
+warmFailFile    BYTE    "MHWARMF.BIN", 0      ' ...and while another handle's write of that sector fails
+warmReloadFile  BYTE    "MHWARMR.BIN", 0      ' ...and while the write fails and the re-read of that sector fails with it
+sfnWarmReload   BYTE    "MHWARMR BIN"         ' that file's name as a directory entry holds it
 staleFile       BYTE    "MHSTALE.BIN", 0      ' the file whose handle takes over a stale handle's slot
 persistFile     BYTE    "MHPERS.TXT", 0       ' write, close, read back from the card
 syncFile        BYTE    "MHSYNC.TXT", 0       ' sync while open, read back from the card
@@ -167,6 +201,8 @@ unmountLatchFile BYTE   "MHUMLTCH.BIN", 0     ' a write handle with an earlier f
 cohFile         BYTE    "MHCOHER.TXT", 0      ' cross-handle cache coherence
 bigFile         BYTE    "MHBIG.BIN", 0        ' 2 GB + 1 cluster chain, entry size set to 2 GB and over
 bigNoFile       BYTE    "MHBIGNO.BIN", 0      ' createFileContiguous() above the cap: must never exist
+eraseFile       BYTE    "MHERASE.BIN", 0      ' a two-sector file inside an erase block that holds nothing else
+capFile         BYTE    "MHCAP.BIN", 0        ' a one-cluster file whose chain is a loop and whose size is just under MAX_FILE_SIZE
 
 persistText     BYTE    "Persistence Test Data", 0
 syncFirstText   BYTE    "Sync Test", 0
@@ -183,6 +219,30 @@ ioBuffer_guard  BYTE    0[16]
 
 ' Cross-handle cache-coherence test: full-sector source buffer
 cohBuffer       BYTE    0[512]
+
+' Erase test: the FSInfo sector as found, a scratch sector, and the erased sector as the card holds it
+eraseFsiBuf     BYTE    0[sd.SECTOR_SIZE]
+eraseWorkBuf    BYTE    0[sd.SECTOR_SIZE]
+eraseCardBuf    BYTE    0[sd.SECTOR_SIZE]
+eraseReadBuf    BYTE    0[NEAR_LEN]
+
+' Write-at-the-cap test: where the file's one cluster, its two FAT cells and the sector the write
+' lands in are, and the sectors as found. capFat1Saved / capFat2Saved are the FAT sectors before
+' the cell was made to link to itself; capFat1Planted / capFat2Planted after.
+capStartClus    LONG    0
+capFat1Lba      LONG    0
+capFat2Lba      LONG    0
+capCellOfs      LONG    0                     ' byte offset of the cluster's cell in its FAT sector
+capDataLba      LONG    0                     ' the sector of the cluster that holds the file's last byte
+capFirstLba     LONG    0                     ' the cluster's first sector
+capSaved        LONG    0                     ' TRUE once the sectors below were read as found, so restoreCapFixture() has something to write back
+capFat1Saved    BYTE    0[sd.SECTOR_SIZE]
+capFat2Saved    BYTE    0[sd.SECTOR_SIZE]
+capFat1Planted  BYTE    0[sd.SECTOR_SIZE]
+capFat2Planted  BYTE    0[sd.SECTOR_SIZE]
+capDataSaved    BYTE    0[sd.SECTOR_SIZE]
+capFirstSaved   BYTE    0[sd.SECTOR_SIZE]
+capReadBuf      BYTE    0[sd.SECTOR_SIZE]
 
 CON { suite cog }
 
@@ -377,9 +437,12 @@ PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown
     testUseAfterClose()
     testEofDetection()
     testCacheCoherence()
+    testCacheRangeSignBit()
     testOpenFileRefusals()
     testReaderAndWriter()
     testReaderOnBoundary()
+    testBoundaryReaderFailedWrite()
+    testBoundaryReaderFailedReload()
     testStaleHandles()
     ifnot testWritePersistence()
         return
@@ -399,6 +462,9 @@ PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown
         return
     ifnot testUnmountReportsFailures()
         return
+    ifnot testReaderBufferAfterErase()
+        return
+    testWriteAtCap()
     ifnot testLargeFiles(freeAtStart, bFreeKnown)
         return
 
@@ -987,6 +1053,31 @@ PRI testCacheCoherence() | nonce, writer, reader, overwriter, written, bytesRead
     utils.evaluateSubValue(sd.deleteFile(@cohFile), @"delete the file", sd.SUCCESS)
     utils.showSubTestResults()
 
+PRI testCacheRangeSignBit() | cleared
+' The range invalidation of the sector caches compares sector numbers as unsigned. A card
+' of 1 TB or more has sectors at and above $8000_0000, which are negative as signed longs;
+' no card at hand has them, so testInvalidateCacheRange() plants a tag at those numbers
+' and runs the invalidation over a range that crosses the sign bit. The tag inside the
+' range must be cleared in all three caches. A tag one sector below it and one above it
+' must be left alone. Against a driver that compares signed, the range reads as empty
+' (its last sector is negative and so below its first) and the inside tag is not cleared.
+'
+' @local cleared - testInvalidateCacheRange() result: a bit per cache that was cleared
+
+    utils.startTestGroup(@"Cache Range Invalidation Across Sector 2^31")
+
+    utils.startTest(@"A range that crosses sector $8000_0000 clears a tag inside it in all three caches")
+    cleared := sd.testInvalidateCacheRange(SIGN_TAG_INSIDE, SIGN_RANGE_FIRST, SIGN_RANGE_LAST)
+    utils.evaluateSingleValue(cleared, @"caches cleared (directory | FAT | data)", CACHES_ALL)
+
+    utils.startTest(@"The same range leaves a tag one sector below it alone")
+    cleared := sd.testInvalidateCacheRange(SIGN_TAG_BELOW, SIGN_RANGE_FIRST, SIGN_RANGE_LAST)
+    utils.evaluateSingleValue(cleared, @"caches cleared", CACHES_NONE)
+
+    utils.startTest(@"The same range leaves a tag one sector above it alone")
+    cleared := sd.testInvalidateCacheRange(SIGN_TAG_ABOVE, SIGN_RANGE_FIRST, SIGN_RANGE_LAST)
+    utils.evaluateSingleValue(cleared, @"caches cleared", CACHES_NONE)
+
 PRI testOpenFileRefusals() | reader, writer, second, status, mkdirStatus
 ' A file that has an open handle cannot be deleted, renamed or moved: each would leave the
 ' handle describing a directory entry that no longer holds the file.
@@ -1178,6 +1269,239 @@ PRI testReaderOnBoundary() | seed, bSeeded, reader, seekReader, firstRead, secon
     utils.evaluateSubValue(closeIfOpen(seekReader), @"close the seeking reader", sd.SUCCESS)
     utils.evaluateSubValue(sd.deleteFile(@warmFile), @"delete the file", sd.SUCCESS)
     utils.showSubTestResults()
+
+PRI testBoundaryReaderFailedWrite() | seed, bSeeded, reader, seekReader, firstRead, secondRead, writer, seekStatus, written, syncStatus, injected, count
+' Another handle's write of the sector a reader has just finished fails. The card keeps the
+' old bytes, so the reader must not be moved: its next read returns the following sector's
+' bytes, not the finished sector a second time. A second reader parked at the same boundary
+' then seeks back into that sector and reads the bytes the card holds, which are the old
+' ones. The writer keeps its bytes pending; a second sync lands them, and both readers then
+' read the new bytes.
+'
+' setTestFailWriteAfter(1) fails the next sector write, which is the sync's flush of the
+' writer's dirty buffer. The write, the arming and the sync run back to back, so no idle
+' flush can take the injected failure in the sync's place. Against a driver that drops a
+' reader's cache tag when a write fails, the first reader's next read serves sector 0
+' again, and the "not sector 0's again" check of the first test fails.
+'
+' @local seed - pattern seed of the file's first sector
+' @local bSeeded - TRUE when the two-sector file was written
+' @local reader - read handle that reads on from the boundary
+' @local seekReader - read handle that seeks back into the sector
+' @local firstRead - bytes reader read to reach the boundary
+' @local secondRead - bytes seekReader read to reach the boundary
+' @local writer - handle whose write of the file's first sector fails
+' @local seekStatus - status of the writer's seek to 0
+' @local written - bytes the writer wrote
+' @local syncStatus - status of the sync whose flush fails
+' @local injected - injected-failure count after that sync
+' @local count - readHandle() count
+
+    utils.startTestGroup(@"Reader on a Sector Boundary, Write Fails")
+
+    seed := utils.perRunNonce() + $67
+    bSeeded := writePatternFile(@warmFailFile, WARM_FILE_BYTES, seed)
+    reader := sd.openFileRead(@warmFailFile)
+    seekReader := sd.openFileRead(@warmFailFile)
+    firstRead := readAndDiscard(reader, sd.SECTOR_SIZE)
+    secondRead := readAndDiscard(seekReader, sd.SECTOR_SIZE)
+    ifnot utils.requireSetup(bSeeded and reader >= 0 and seekReader >= 0 and firstRead == sd.SECTOR_SIZE and secondRead == sd.SECTOR_SIZE, @"SETUP: two readers that have read exactly the first sector of a two-sector file")
+        closeIfOpen(reader)
+        closeIfOpen(seekReader)
+        sd.deleteFile(@warmFailFile)
+        return
+
+    writer := sd.openFileWrite(@warmFailFile)
+    seekStatus := sd.seekHandle(writer, 0)
+    utils.fillBufferWithPattern(@ioBuffer, sd.SECTOR_SIZE, seed + WARM_NEW_SEED_OFFSET)
+    written := sd.writeHandle(writer, @ioBuffer, sd.SECTOR_SIZE)
+    sd.clearTestErrors()
+    sd.setTestFailWriteAfter(1)
+    syncStatus := sd.syncHandle(writer)
+    injected := sd.getTestErrorCount()
+    sd.clearTestErrors()                                ' disarmed whatever the sync did; also zeroes the write count
+
+    utils.startTest(@"After another handle's write of the sector a reader has just finished fails, the reader reads the next sector")
+    utils.setCheckCountPerTest(8)
+    utils.evaluateSubBool(writer >= 0 and seekStatus == sd.SUCCESS and written == sd.SECTOR_SIZE, @"the writer opened, seeked to 0 and wrote a new sector 0", true)
+    utils.evaluateSubValue(syncStatus, @"sync with the flush failing", sd.E_WRITE_REJECTED)
+    utils.evaluateSubValue(injected, @"injected failures", 1)
+    utils.evaluateSubValue(sd.tellHandle(reader), @"reader's position is still the boundary", sd.SECTOR_SIZE)
+    bytefill(@ioBuffer, 0, sd.SECTOR_SIZE)
+    utils.initGuard(@ioBuffer_guard)
+    count := sd.readHandle(reader, @ioBuffer, NEAR_LEN)
+    utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
+    utils.evaluateSubValue(count, @"bytes read from the boundary", NEAR_LEN)
+    utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, NEAR_LEN, seed + SEED_STEP), @"the bytes are sector 1's, not sector 0's again", true)
+    utils.evaluateSubValue(sd.fileSizeHandle(reader), @"reader's size is unchanged", WARM_FILE_BYTES)
+    utils.evaluateSubValue(sd.tellHandle(reader), @"reader's position moved on by the bytes it read", sd.SECTOR_SIZE + NEAR_LEN)
+    utils.showSubTestResults()
+
+    utils.startTest(@"A reader on the same boundary that seeks back into the sector reads the bytes the card holds")
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubValue(sd.seekHandle(seekReader, WARM_SEEK_POS), @"seek back into sector 0", sd.SUCCESS)
+    bytefill(@ioBuffer, 0, sd.SECTOR_SIZE)
+    utils.initGuard(@ioBuffer_guard)
+    count := sd.readHandle(seekReader, @ioBuffer, NEAR_LEN)
+    utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
+    utils.evaluateSubValue(count, @"bytes read after the seek", NEAR_LEN)
+    utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, NEAR_LEN, seed + WARM_SEEK_POS), @"the bytes are the card's, which the failed write left unchanged", true)
+    utils.showSubTestResults()
+
+    utils.startTest(@"After the sync is retried and succeeds, both readers read the new bytes")
+    utils.setCheckCountPerTest(10)
+    utils.evaluateSubValue(sd.syncHandle(writer), @"retried sync", sd.SUCCESS)
+    utils.evaluateSubValue(sd.seekHandle(reader, WARM_SEEK_POS), @"seek the first reader back into sector 0", sd.SUCCESS)
+    bytefill(@ioBuffer, 0, sd.SECTOR_SIZE)
+    utils.initGuard(@ioBuffer_guard)
+    count := sd.readHandle(reader, @ioBuffer, NEAR_LEN)
+    utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
+    utils.evaluateSubValue(count, @"bytes the first reader read", NEAR_LEN)
+    utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, NEAR_LEN, seed + WARM_NEW_SEED_OFFSET + WARM_SEEK_POS), @"the first reader's bytes are the new ones", true)
+    utils.evaluateSubValue(sd.seekHandle(seekReader, WARM_SEEK_POS), @"seek the second reader back to the same position", sd.SUCCESS)
+    bytefill(@ioBuffer, 0, sd.SECTOR_SIZE)
+    utils.initGuard(@ioBuffer_guard)
+    count := sd.readHandle(seekReader, @ioBuffer, NEAR_LEN)
+    utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
+    utils.evaluateSubValue(count, @"bytes the second reader read", NEAR_LEN)
+    utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, NEAR_LEN, seed + WARM_NEW_SEED_OFFSET + WARM_SEEK_POS), @"the second reader's bytes are the new ones", true)
+    utils.evaluateSubValue(closeIfOpen(writer), @"close the writer", sd.SUCCESS)
+    utils.evaluateSubValue(closeIfOpen(reader), @"close the first reader", sd.SUCCESS)
+    utils.evaluateSubValue(closeIfOpen(seekReader), @"close the second reader", sd.SUCCESS)
+    utils.showSubTestResults()
+    sd.deleteFile(@warmFailFile)
+
+PRI testBoundaryReaderFailedReload() | seed, bSeeded, reader, seekReader, firstRead, secondRead, fileSec, writer, seekStatus, written, syncStatus, count
+' Another handle's write of the sector a reader has just finished fails, and so does the
+' re-read the driver makes of that sector for the readers holding it. The reader must not be
+' moved: its next read returns the following sector's bytes, not the finished sector a
+' second time. A second reader parked at the same boundary seeks back into the sector and
+' reads the bytes the card holds, which are the old ones. Once the writer's sync is retried
+' and lands, a seek back reads the new bytes.
+'
+' setTestFailWriteAfter(1) fails the sync's flush, and a sticky read fault on the sector's
+' LBA fails both readers' re-reads; the fault is cleared before either reader reads again.
+' Against a driver that drops a reader's cache tag when the re-read fails, the first
+' reader's next read serves sector 0 again, and the "not sector 0's again" check fails.
+'
+' @local seed - pattern seed of the file's first sector
+' @local bSeeded - TRUE when the two-sector file was written
+' @local reader - read handle that reads on from the boundary
+' @local seekReader - read handle that seeks back into the sector
+' @local firstRead - bytes reader read to reach the boundary
+' @local secondRead - bytes seekReader read to reach the boundary
+' @local fileSec - the file's first sector on the card
+' @local writer - handle whose write of the file's first sector fails
+' @local seekStatus - status of the writer's seek to 0
+' @local written - bytes the writer wrote
+' @local syncStatus - status of the sync whose flush fails
+' @local count - readHandle() count
+
+    utils.startTestGroup(@"Reader on a Sector Boundary, Write And Reload Fail")
+
+    seed := utils.perRunNonce() + $68
+    bSeeded := writePatternFile(@warmReloadFile, WARM_FILE_BYTES, seed)
+    reader := sd.openFileRead(@warmReloadFile)
+    seekReader := sd.openFileRead(@warmReloadFile)
+    firstRead := readAndDiscard(reader, sd.SECTOR_SIZE)
+    secondRead := readAndDiscard(seekReader, sd.SECTOR_SIZE)
+    fileSec := rootFileFirstSector(@sfnWarmReload)
+    ifnot utils.requireSetup(bSeeded and reader >= 0 and seekReader >= 0 and firstRead == sd.SECTOR_SIZE and secondRead == sd.SECTOR_SIZE and fileSec > 0, @"SETUP: two readers that have read exactly the first sector of a two-sector file whose sector is known")
+        closeIfOpen(reader)
+        closeIfOpen(seekReader)
+        sd.deleteFile(@warmReloadFile)
+        return
+
+    writer := sd.openFileWrite(@warmReloadFile)
+    seekStatus := sd.seekHandle(writer, 0)
+    utils.fillBufferWithPattern(@ioBuffer, sd.SECTOR_SIZE, seed + WARM_NEW_SEED_OFFSET)
+    written := sd.writeHandle(writer, @ioBuffer, sd.SECTOR_SIZE)
+    sd.clearTestErrors()
+    sd.setTestFailWriteAfter(1)
+    sd.setTestFailSector(fileSec, sd.TF_READ | sd.TF_STICKY)
+    syncStatus := sd.syncHandle(writer)
+    sd.clearTestErrors()                                ' both faults gone before either reader reads again
+
+    utils.startTest(@"After another handle's write and the re-read of the sector a reader has just finished both fail, the reader reads the next sector")
+    utils.setCheckCountPerTest(7)
+    utils.evaluateSubBool(writer >= 0 and seekStatus == sd.SUCCESS and written == sd.SECTOR_SIZE, @"the writer opened, seeked to 0 and wrote a new sector 0", true)
+    utils.evaluateSubValue(syncStatus, @"sync with the flush failing", sd.E_WRITE_REJECTED)
+    utils.evaluateSubValue(sd.tellHandle(reader), @"reader's position is still the boundary", sd.SECTOR_SIZE)
+    bytefill(@ioBuffer, 0, sd.SECTOR_SIZE)
+    utils.initGuard(@ioBuffer_guard)
+    count := sd.readHandle(reader, @ioBuffer, NEAR_LEN)
+    utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
+    utils.evaluateSubValue(count, @"bytes read from the boundary", NEAR_LEN)
+    utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, NEAR_LEN, seed + SEED_STEP), @"the bytes are sector 1's, not sector 0's again", true)
+    utils.evaluateSubValue(sd.fileSizeHandle(reader), @"reader's size is unchanged", WARM_FILE_BYTES)
+    utils.evaluateSubValue(sd.tellHandle(reader), @"reader's position moved on by the bytes it read", sd.SECTOR_SIZE + NEAR_LEN)
+    utils.showSubTestResults()
+
+    utils.startTest(@"A reader on the same boundary that seeks back into the sector reads the bytes the card holds")
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubValue(sd.seekHandle(seekReader, WARM_SEEK_POS), @"seek back into sector 0", sd.SUCCESS)
+    bytefill(@ioBuffer, 0, sd.SECTOR_SIZE)
+    utils.initGuard(@ioBuffer_guard)
+    count := sd.readHandle(seekReader, @ioBuffer, NEAR_LEN)
+    utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
+    utils.evaluateSubValue(count, @"bytes read after the seek", NEAR_LEN)
+    utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, NEAR_LEN, seed + WARM_SEEK_POS), @"the bytes are the card's, which the failed write left unchanged", true)
+    utils.showSubTestResults()
+
+    utils.startTest(@"After the sync is retried and succeeds, a seek back reads the new bytes")
+    utils.setCheckCountPerTest(7)
+    utils.evaluateSubValue(sd.syncHandle(writer), @"retried sync", sd.SUCCESS)
+    utils.evaluateSubValue(sd.seekHandle(reader, WARM_SEEK_POS), @"seek the first reader back into sector 0", sd.SUCCESS)
+    bytefill(@ioBuffer, 0, sd.SECTOR_SIZE)
+    utils.initGuard(@ioBuffer_guard)
+    count := sd.readHandle(reader, @ioBuffer, NEAR_LEN)
+    utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
+    utils.evaluateSubValue(count, @"bytes the first reader read", NEAR_LEN)
+    utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, NEAR_LEN, seed + WARM_NEW_SEED_OFFSET + WARM_SEEK_POS), @"the first reader's bytes are the new ones", true)
+    utils.evaluateSubValue(closeIfOpen(writer), @"close the writer", sd.SUCCESS)
+    utils.evaluateSubValue(closeIfOpen(reader), @"close the first reader", sd.SUCCESS)
+    utils.evaluateSubValue(closeIfOpen(seekReader), @"close the second reader", sd.SUCCESS)
+    utils.showSubTestResults()
+    sd.deleteFile(@warmReloadFile)
+
+PRI rootFileFirstSector(pSfn) : sector | vbrSec, dataSec, rootClus, secPerClus, secIdx, slotOfs, clstr, bDone
+' First data sector of a file in the root directory, from the volume's raw boot sector and the
+' file's directory entry. The root's first cluster is scanned, up to its first unused entry.
+' The file must be an ordinary one with a first cluster.
+'
+' @param pSfn - Pointer to the 11-byte space-padded name as a directory entry holds it
+' @returns sector - The file's first sector, or -1 when it cannot be found
+' @local vbrSec - The volume's boot sector
+' @local dataSec - First sector of the data region (cluster 2)
+' @local rootClus - The root directory's first cluster
+' @local secPerClus - Sectors per cluster
+' @local secIdx - Sector index within the root's first cluster
+' @local slotOfs - Byte offset of the entry under inspection
+' @local clstr - The file's first cluster
+' @local bDone - TRUE when the scan has ended
+
+    sector := -1
+    bDone := false
+    secPerClus := sd.sectorsPerCluster()
+    if sd.readSectorRaw(0, @eraseWorkBuf) == sd.SUCCESS
+        vbrSec := LONG[@eraseWorkBuf + MBR_PARTITION_LBA_OFFSET]
+        if sd.readSectorRaw(vbrSec, @eraseWorkBuf) == sd.SUCCESS
+            dataSec := vbrSec + WORD[@eraseWorkBuf + BPB_RESERVED_OFFSET] + sd.EXPECTED_FAT_COUNT * LONG[@eraseWorkBuf + BPB_FAT_SECTORS_OFFSET]
+            rootClus := LONG[@eraseWorkBuf + BPB_ROOT_CLUSTER_OFFSET]
+            repeat secIdx from 0 to secPerClus - 1
+                if sd.readSectorRaw(dataSec + (rootClus - sd.ROOT_CLUSTER) * secPerClus + secIdx, @eraseWorkBuf) <> sd.SUCCESS
+                    quit
+                repeat slotOfs from 0 to sd.LAST_DIR_ENTRY_OFFSET step sd.DIR_ENTRY_SIZE
+                    if BYTE[@eraseWorkBuf + slotOfs] == 0
+                        bDone := true
+                        quit
+                    if BYTE[@eraseWorkBuf + slotOfs] <> sd.DIR_ENTRY_DELETED AND strncmp(@eraseWorkBuf + slotOfs, pSfn, sd.SFN_TOTAL_LEN)
+                        clstr := (WORD[@eraseWorkBuf + slotOfs + sd.DE_CLUS_HI_OFFSET] << 16) | WORD[@eraseWorkBuf + slotOfs + sd.DE_CLUS_LO_OFFSET]
+                        sector := dataSec + (clstr - sd.ROOT_CLUSTER) * secPerClus
+                        bDone := true
+                        quit
+                if bDone
+                    quit
 
 PRI testStaleHandles() | seed, bSeeded, staleHandle, staleClose, reissued, seekStatus
 ' A handle that was closed stays refused after its slot is handed to another open. The
@@ -1537,8 +1861,8 @@ PRI testFailedClusterStep() : bMounted | clusBytes, seedA, seedB, seedTail, writ
 ' A handle left on the sector after the cluster's end names a sector that belongs to
 ' whatever is stored there, and the retry reads or writes it.
 '
-' Each fixture holds two files, A and B, whose clusters are made adjacent by creating them in
-' turn: a create allocates the next free cluster. B's cluster follows A's, so the sector after
+' Each fixture holds two files, A and B, whose clusters are made adjacent by writing them in
+' turn: a file's first write allocates the next free cluster. B's cluster follows A's, so the sector after
 ' A's last sector is B's first, and a handle that steps to it by mistake meets B. When the
 ' clusters are not adjacent the write test still fails, for A's readback; only its check of
 ' B passes without cause.
@@ -1580,9 +1904,10 @@ PRI testFailedClusterStep() : bMounted | clusBytes, seedA, seedB, seedTail, writ
     writerB := sd.createFileNew(@stepWriteB)
     bFixtureW := utils.requireSetup(clusBytes > 0 and writerA >= 0 and writerB >= 0, @"SETUP: create the two files of the refused cluster step")
     if bFixtureW
-        bFixtureW := writePatternRun(writerB, 0, sd.SECTOR_SIZE, seedB)
+        ' A's cluster is taken by its first write, and B's by the next: B follows A
+        bFixtureW := writePatternRun(writerA, 0, clusBytes, seedA)
+        bFixtureW := writePatternRun(writerB, 0, sd.SECTOR_SIZE, seedB) and bFixtureW
         bFixtureW := (sd.closeFileHandle(writerB) == sd.SUCCESS) and bFixtureW
-        bFixtureW := writePatternRun(writerA, 0, clusBytes, seedA) and bFixtureW
         bFixtureW := utils.requireSetup(bFixtureW, @"SETUP: write B's sector and fill A's cluster")
         ifnot bFixtureW
             closeIfOpen(writerA)
@@ -2034,6 +2359,303 @@ PRI testUnmountReportsFailures() : bMounted | seed, oldBytes, writer, written, s
     utils.evaluateSubValue(closeIfOpen(writer), @"close the read handle", sd.SUCCESS)
     utils.showSubTestResults()
 
+PRI testReaderBufferAfterErase() : bMounted | eraseSectors, secPerClus, dataSec, vbrSec, fatSec, volEnd, fsiSec, blockStart, hintCl, fileSec, firstCl, lastCl, clstr, loadedFatSec, seed, bOk, bSaved, bSeeded, reader, count, eraseStatus, bChanged, status, deleteStatus, bRestored
+' A reader's clean sector buffer is brought back in line with the card when an erase has
+' just changed the sector it holds. The reader reads into the middle of the file's second
+' sector, so its buffer holds that sector, clean. The erase block that holds the sector is
+' then erased; what the card returns for erased data is the card's choice (the SCR's
+' DATA_STAT_AFTER_ERASE bit says which), so the test learns it by reading the sector raw
+' after the erase and requires only that the sector no longer holds the pattern. The
+' reader's next read inside the sector must return the bytes the card holds now. A driver
+' that leaves the buffer as it was returns the old pattern.
+'
+' The erase block must hold nothing else, so the file is placed in it: the FSInfo next-free
+' hint is planted between an unmount and a mount (the driver writes its own hint back at
+' unmount) so that the file's first cluster lies in an erase block two blocks past the one
+' holding the root directory, every cell of which is free. If no such block lies inside the
+' volume the group says so with a failing record and erases nothing. The test deletes the
+' file and puts the FSInfo sector back as found.
+'
+' @returns bMounted - TRUE when the card is mounted again
+' @local eraseSectors - Sectors in one erase block
+' @local secPerClus - Sectors per cluster
+' @local dataSec - First sector of the data region (cluster 2), from the raw VBR
+' @local vbrSec - The volume's boot sector
+' @local fatSec - First sector of FAT1
+' @local volEnd - One past the volume's last sector
+' @local fsiSec - The FSInfo sector
+' @local blockStart - First sector of the erase block to erase
+' @local hintCl - The cluster planted as the next-free hint: the first whose sectors start inside the block
+' @local fileSec - The file's first sector
+' @local firstCl - The cluster holding the block's first sector
+' @local lastCl - The cluster holding the block's last sector
+' @local clstr - Cluster whose FAT cell is being checked
+' @local loadedFatSec - The FAT sector in eraseWorkBuf
+' @local seed - Pattern seed of the file's first sector
+' @local bOk - A step succeeded
+' @local bSaved - TRUE when the FSInfo sector as found is in eraseFsiBuf
+' @local bSeeded - TRUE when the file is written and its second sector is where the test expects it
+' @local reader - Read handle
+' @local count - readHandle() count
+' @local eraseStatus - debugEraseBlock() status
+' @local bChanged - TRUE when the erased sector no longer holds the pattern
+' @local status - A raw read's status
+' @local deleteStatus - deleteFile() status
+' @local bRestored - TRUE when the FSInfo sector is back as found
+
+    bMounted := true
+    utils.startTestGroup(@"Reader Buffer After An Erase")
+
+    eraseSectors := sd.eraseBlockSectors()
+    secPerClus := sd.sectorsPerCluster()
+    bOk := (eraseSectors > 0 and secPerClus > 0)
+    if bOk
+        bOk := (sd.readSectorRaw(0, @eraseWorkBuf) == sd.SUCCESS)
+    if bOk
+        vbrSec := LONG[@eraseWorkBuf + MBR_PARTITION_LBA_OFFSET]
+        bOk := (sd.readSectorRaw(vbrSec, @eraseWorkBuf) == sd.SUCCESS)
+    if bOk
+        fatSec := vbrSec + WORD[@eraseWorkBuf + BPB_RESERVED_OFFSET]
+        dataSec := fatSec + sd.EXPECTED_FAT_COUNT * LONG[@eraseWorkBuf + BPB_FAT_SECTORS_OFFSET]
+        volEnd := vbrSec + LONG[@eraseWorkBuf + BPB_TOTSEC32_OFFSET]
+        fsiSec := vbrSec + WORD[@eraseWorkBuf + BPB_FSINFO_OFFSET]
+        blockStart := (dataSec / eraseSectors + ERASE_MARGIN_BLOCKS) * eraseSectors
+        hintCl := (blockStart - dataSec + secPerClus - 1) / secPerClus + sd.ROOT_CLUSTER
+        fileSec := (hintCl - sd.ROOT_CLUSTER) * secPerClus + dataSec
+        bOk := (fileSec + ERASE_FILE_BYTES / sd.SECTOR_SIZE <= blockStart + eraseSectors) and (blockStart + eraseSectors <= volEnd)
+    if bOk
+        firstCl := (blockStart - dataSec) / secPerClus + sd.ROOT_CLUSTER
+        lastCl := (blockStart + eraseSectors - 1 - dataSec) / secPerClus + sd.ROOT_CLUSTER
+        loadedFatSec := -1
+        repeat clstr from firstCl to lastCl
+            if fatSec + clstr / sd.FAT_ENTRIES_PER_SECTOR <> loadedFatSec
+                loadedFatSec := fatSec + clstr / sd.FAT_ENTRIES_PER_SECTOR
+                if sd.readSectorRaw(loadedFatSec, @eraseWorkBuf) <> sd.SUCCESS
+                    bOk := false
+                    quit
+            if (LONG[@eraseWorkBuf + (clstr // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES] & sd.FAT32_ENTRY_MASK) <> 0
+                bOk := false
+                quit
+    ifnot utils.requireSetup(bOk, @"SETUP: a free erase block inside the volume, past the root directory's, holds the two-sector file (erase test NOT RUN)")
+        return
+
+    ' Plant the hint: unmount first, because unmount writes the driver's own hint to FSInfo
+    seed := utils.perRunNonce() + ERASE_SEED_OFFSET
+    bSaved := false
+    bOk := false
+    if sd.unmount() == sd.SUCCESS
+        if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+            bSaved := (sd.readSectorRaw(fsiSec, @eraseFsiBuf) == sd.SUCCESS)
+    if bSaved
+        bytemove(@eraseWorkBuf, @eraseFsiBuf, sd.SECTOR_SIZE)
+        LONG[@eraseWorkBuf + FSI_NEXT_FREE_OFFSET] := hintCl
+        bOk := (sd.writeSectorRaw(fsiSec, @eraseWorkBuf) == sd.SUCCESS)
+    bMounted := (sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS)
+    bOk := bOk and bMounted
+    utils.requireSetup(bOk, @"SETUP: next-free hint planted in the erase block and the card remounted")
+
+    bSeeded := false
+    if bOk
+        bSeeded := writePatternFile(@eraseFile, ERASE_FILE_BYTES, seed)
+    if bSeeded
+        status := sd.readSectorRaw(fileSec + ERASE_SECTOR_INDEX, @eraseCardBuf)
+        bSeeded := (status == sd.SUCCESS) and utils.verifyBufferPattern(@eraseCardBuf, sd.SECTOR_SIZE, seed + ERASE_SECTOR_INDEX * SEED_STEP)
+    utils.requireSetup(bSeeded, @"SETUP: the file's second sector lies where the erase will reach it")
+
+    if bSeeded
+        utils.startTest(@"After an erase, a reader's next read inside the erased sector returns what the card holds")
+        utils.setCheckCountPerTest(6)
+        reader := sd.openFileRead(@eraseFile)
+        readAndDiscard(reader, NEAR_POS)                ' the reader's buffer now holds the second sector, clean
+        eraseStatus := sd.debugEraseBlock(blockStart)
+        status := sd.readSectorRaw(fileSec + ERASE_SECTOR_INDEX, @eraseCardBuf)
+        bChanged := (status == sd.SUCCESS) and not utils.verifyBufferPattern(@eraseCardBuf, sd.SECTOR_SIZE, seed + ERASE_SECTOR_INDEX * SEED_STEP)
+        debug("  the card returns ", uhex_byte_(eraseCardBuf[0]), " for the erased sector")
+        utils.evaluateSubValue(eraseStatus, @"debugEraseBlock()", sd.SUCCESS)
+        utils.evaluateSubBool(bChanged, @"the erase changed the sector on the card", true)
+        bytefill(@eraseReadBuf, 0, NEAR_LEN)
+        count := sd.readHandle(reader, @eraseReadBuf, NEAR_LEN)
+        utils.evaluateSubValue(count, @"bytes read inside the erased sector", NEAR_LEN)
+        utils.evaluateSubBool(utils.bytesEqual(@eraseReadBuf, @eraseCardBuf + NEAR_POS_OFFSET, NEAR_LEN), @"the reader's bytes are the card's after the erase", true)
+        sd.seekHandle(reader, NEAR_POS - ERASE_SEEK_BACK)
+        bytefill(@eraseReadBuf, 0, NEAR_LEN)
+        count := sd.readHandle(reader, @eraseReadBuf, NEAR_LEN)
+        utils.evaluateSubValue(count, @"bytes read after a seek back inside the sector", NEAR_LEN)
+        utils.evaluateSubBool(utils.bytesEqual(@eraseReadBuf, @eraseCardBuf + NEAR_POS_OFFSET - ERASE_SEEK_BACK, NEAR_LEN), @"those bytes are the card's after the erase too", true)
+        utils.showSubTestResults()
+        closeIfOpen(reader)
+
+    ' Put everything back: the file goes, FSInfo is written as found, the card is mounted
+    deleteStatus := sd.SUCCESS
+    if bMounted
+        deleteStatus := sd.deleteFile(@eraseFile)
+    bRestored := false
+    if bSaved
+        if sd.unmount() == sd.SUCCESS
+            if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+                if sd.writeSectorRaw(fsiSec, @eraseFsiBuf) == sd.SUCCESS
+                    status := sd.readSectorRaw(fsiSec, @eraseWorkBuf)
+                    bRestored := (status == sd.SUCCESS) and utils.bytesEqual(@eraseWorkBuf, @eraseFsiBuf, sd.SECTOR_SIZE)
+    bMounted := (sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS)
+    utils.startTest(@"The erase test leaves the card as it found it")
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubValue(deleteStatus, @"deleteFile() of the erase file", sd.SUCCESS)
+    utils.evaluateSubBool(bRestored, @"FSInfo sector written back as found", true)
+    utils.evaluateSubBool(bMounted, @"card mounted again", true)
+    utils.showSubTestResults()
+
+PRI testWriteAtCap() | handle, written, bPlanted, freeBefore, freeFile, seed, capSize, offsetInSector, bSame
+' A file stops at MAX_FILE_SIZE (4 GB - 256): a write that would pass it is cut to the bytes that
+' fit and reports E_FILE_TOO_LARGE, and a write with the position already at the cap accepts
+' nothing and reports it. Reaching the cap by writing takes a 4 GB chain, so the file is built
+' from metadata instead: a one-cluster file whose FAT cell, in both FATs, is made to link to
+' itself, and whose entry's size is set to CAP_ROOM_BYTES below the cap. The chain walk of the
+' open then ends on that cluster whatever the size, the position is that size, and the sector the
+' write lands in is the cluster's last. The walk takes about a million steps at 4 KB clusters.
+'
+' The write asks for CAP_WRITE_BYTES; the first CAP_ROOM_BYTES fit. A second write of one byte
+' follows on the same handle. The sector the bytes land in is read raw before and after: the
+' bytes before the position and after the cap are as they were, the ones between hold the pattern.
+' The cluster's first sector, both FAT cells, the entry's size and the free space are checked.
+' The FAT cells and the entry are put back and the file deleted.
+'
+' @local handle - The file's write handle
+' @local written - A writeHandle() result
+' @local bPlanted - The fixture was built
+' @local freeBefore - Free sectors before the file was made
+' @local freeFile - Free sectors with the one-cluster file made
+' @local seed - Pattern seed of the bytes written
+' @local capSize - The size the entry is given
+' @local offsetInSector - Where the position at that size falls in its sector
+' @local bSame - A raw comparison held
+
+    utils.startTestGroup(@"A Write At The File-Size Cap")
+    sd.changeDirectory(@"/")
+    sd.deleteFile(@capFile)
+    freeBefore := sd.freeSpace()
+    capSize := sd.MAX_FILE_SIZE - CAP_ROOM_BYTES
+    offsetInSector := capSize & (sd.SECTOR_SIZE - 1)
+    bPlanted := makeCapFixture(capSize)
+    freeFile := sd.freeSpace()
+    ifnot utils.requireSetup(bPlanted, @"SETUP: a one-cluster file whose chain loops on itself and whose size is 100 bytes below MAX_FILE_SIZE")
+        restoreCapFixture()
+        sd.deleteFile(@capFile)
+        return
+
+    seed := utils.perRunNonce() + CAP_SEED_OFFSET
+    utils.startTest(@"A write that would pass MAX_FILE_SIZE is cut to the bytes that fit with E_FILE_TOO_LARGE, and a write at the cap accepts nothing")
+    utils.setCheckCountPerTest(8)
+    handle := sd.openFileWrite(@capFile)
+    utils.evaluateSubBool(handle >= 0, @"openFileWrite() opens the file", true)
+    utils.evaluateSubValueHex(sd.tellHandle(handle), @"position after the open is the size", capSize)
+    utils.fillBufferWithPattern(@ioBuffer, CAP_WRITE_BYTES, seed)
+    written := sd.writeHandle(handle, @ioBuffer, CAP_WRITE_BYTES)
+    utils.evaluateSubValue(written, @"bytes accepted of the 200 asked for", CAP_ROOM_BYTES)
+    utils.evaluateSubValue(sd.handleError(handle), @"handleError after the cut write", sd.E_FILE_TOO_LARGE)
+    utils.evaluateSubValueHex(sd.tellHandle(handle), @"position after the write is MAX_FILE_SIZE", sd.MAX_FILE_SIZE)
+    written := sd.writeHandle(handle, @ioBuffer, 1)
+    utils.evaluateSubValue(written, @"a write of one byte at MAX_FILE_SIZE", sd.E_FILE_TOO_LARGE)
+    utils.evaluateSubValueHex(sd.tellHandle(handle), @"position after it is still MAX_FILE_SIZE", sd.MAX_FILE_SIZE)
+    utils.evaluateSubValue(closeIfOpen(handle), @"close", sd.SUCCESS)
+    utils.showSubTestResults()
+
+    utils.startTest(@"After the write at the cap only the bytes that fit changed on the media, and the entry holds MAX_FILE_SIZE")
+    utils.setCheckCountPerTest(6)
+    bSame := sd.readSectorRaw(capDataLba, @capReadBuf) == sd.SUCCESS
+    utils.evaluateSubBool(bSame AND utils.bytesEqual(@capReadBuf, @capDataSaved, offsetInSector), @"the bytes of that sector before the position are as they were", true)
+    utils.evaluateSubBool(bSame AND utils.verifyBufferPattern(@capReadBuf + offsetInSector, CAP_ROOM_BYTES, seed), @"the 100 bytes that fit hold the pattern", true)
+    utils.evaluateSubBool(bSame AND utils.bytesEqual(@capReadBuf + offsetInSector + CAP_ROOM_BYTES, @capDataSaved + offsetInSector + CAP_ROOM_BYTES, sd.SECTOR_SIZE - offsetInSector - CAP_ROOM_BYTES), @"the bytes after the cap are as they were", true)
+    bSame := capFirstLba == capDataLba OR (sd.readSectorRaw(capFirstLba, @capReadBuf) == sd.SUCCESS AND utils.bytesEqual(@capReadBuf, @capFirstSaved, sd.SECTOR_SIZE))
+    utils.evaluateSubBool(bSame, @"the cluster's first sector is as it was", true)
+    bSame := sd.readSectorRaw(capFat1Lba, @capReadBuf) == sd.SUCCESS AND utils.bytesEqual(@capReadBuf, @capFat1Planted, sd.SECTOR_SIZE)
+    bSame := bSame AND sd.readSectorRaw(capFat2Lba, @capReadBuf) == sd.SUCCESS AND utils.bytesEqual(@capReadBuf, @capFat2Planted, sd.SECTOR_SIZE)
+    utils.evaluateSubBool(bSame, @"both FAT sectors are as planted: no cluster was taken", true)
+    utils.evaluateSubValue(sd.freeSpace(), @"free space is as it was before the write", freeFile)
+    utils.showSubTestResults()
+
+    utils.startTest(@"The cap fixture is removed and the free space is what it was")
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubBool(restoreCapFixture(), @"both FAT cells and the entry's size put back", true)
+    utils.evaluateSubValue(sd.deleteFile(@capFile), @"deleteFile()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.freeSpace(), @"free space", freeBefore)
+    utils.showSubTestResults()
+
+PRI makeCapFixture(capSize) : bOk | handle, idx, pEntry, vbrSec, fatSec, secPerFat
+' Build the file of testWriteAtCap(): a one-cluster file of 512 bytes, its FAT cell made to link
+' to itself in both FATs, and its entry's size set to capSize. Records where everything is and
+' the sectors as found.
+'
+' @param capSize - The size to give the entry
+' @returns bOk - TRUE when the file was made and every raw write landed
+' @local handle - The new file's handle
+' @local idx - Directory index
+' @local pEntry - Entry pointer from readDirectory()
+' @local vbrSec - The volume's boot sector
+' @local fatSec - FAT1's first sector
+' @local secPerFat - Sectors in one FAT
+
+    bOk := false
+    capSaved := false
+    handle := sd.createFileNew(@capFile)
+    if handle >= 0
+        utils.fillBufferWithPattern(@ioBuffer, sd.SECTOR_SIZE, utils.perRunNonce())
+        bOk := sd.writeHandle(handle, @ioBuffer, sd.SECTOR_SIZE) == sd.SECTOR_SIZE
+        if sd.closeFileHandle(handle) <> sd.SUCCESS
+            bOk := false
+    capStartClus := 0
+    idx := 0
+    repeat
+        pEntry := sd.readDirectory(idx++)
+        if pEntry == 0
+            quit
+        if strcomp(sd.fileName(), @capFile)
+            capStartClus := (WORD[pEntry + sd.DE_CLUS_HI_OFFSET] << 16) | WORD[pEntry + sd.DE_CLUS_LO_OFFSET]
+            quit
+    bOk := bOk AND capStartClus +>= sd.ROOT_CLUSTER
+    if bOk
+        bOk := sd.readSectorRaw(0, @capReadBuf) == sd.SUCCESS
+    if bOk
+        vbrSec := LONG[@capReadBuf + MBR_PARTITION_LBA_OFFSET]
+        bOk := sd.readSectorRaw(vbrSec, @capReadBuf) == sd.SUCCESS
+    if bOk
+        fatSec := vbrSec + WORD[@capReadBuf + BPB_RESERVED_OFFSET]
+        secPerFat := LONG[@capReadBuf + BPB_FAT_SECTORS_OFFSET]
+        capFat1Lba := fatSec + capStartClus / sd.FAT_ENTRIES_PER_SECTOR
+        capFat2Lba := capFat1Lba + secPerFat
+        capCellOfs := (capStartClus // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES
+        capFirstLba := fatSec + sd.EXPECTED_FAT_COUNT * secPerFat + (capStartClus - sd.ROOT_CLUSTER) * sd.sectorsPerCluster()
+        capDataLba := capFirstLba + sd.sectorsPerCluster() - 1
+        bOk := sd.readSectorRaw(capFat1Lba, @capFat1Saved) == sd.SUCCESS
+        bOk := bOk AND sd.readSectorRaw(capFat2Lba, @capFat2Saved) == sd.SUCCESS
+        bOk := bOk AND sd.readSectorRaw(capDataLba, @capDataSaved) == sd.SUCCESS
+        bOk := bOk AND sd.readSectorRaw(capFirstLba, @capFirstSaved) == sd.SUCCESS
+        capSaved := bOk
+    if bOk
+        bytemove(@capFat1Planted, @capFat1Saved, sd.SECTOR_SIZE)
+        bytemove(@capFat2Planted, @capFat2Saved, sd.SECTOR_SIZE)
+        LONG[@capFat1Planted + capCellOfs] := (LONG[@capFat1Saved + capCellOfs] & sd.FAT32_RESERVED_MASK) | capStartClus
+        LONG[@capFat2Planted + capCellOfs] := (LONG[@capFat2Saved + capCellOfs] & sd.FAT32_RESERVED_MASK) | capStartClus
+        bOk := sd.writeSectorRaw(capFat1Lba, @capFat1Planted) == sd.SUCCESS
+        bOk := bOk AND sd.writeSectorRaw(capFat2Lba, @capFat2Planted) == sd.SUCCESS
+        sd.setTestInvalidateCaches()
+    if bOk
+        bOk := sd.setTestEntrySize(@capFile, capSize) == sd.SUCCESS
+
+PRI restoreCapFixture() : bOk
+' Put back what makeCapFixture() changed: both FAT sectors as found, so the cell ends the chain
+' again, and the entry's size, set to the one sector the file holds. Each is read back.
+'
+' @returns bOk - TRUE when both FAT sectors read back as found and the size was set; FALSE, with nothing written, when they were never read
+
+    if NOT capSaved
+        return false
+    bOk := sd.writeSectorRaw(capFat1Lba, @capFat1Saved) == sd.SUCCESS
+    bOk := bOk AND sd.writeSectorRaw(capFat2Lba, @capFat2Saved) == sd.SUCCESS
+    sd.setTestInvalidateCaches()
+    bOk := bOk AND sd.readSectorRaw(capFat1Lba, @capReadBuf) == sd.SUCCESS AND utils.bytesEqual(@capReadBuf, @capFat1Saved, sd.SECTOR_SIZE)
+    bOk := bOk AND sd.readSectorRaw(capFat2Lba, @capReadBuf) == sd.SUCCESS AND utils.bytesEqual(@capReadBuf, @capFat2Saved, sd.SECTOR_SIZE)
+    bOk := bOk AND sd.setTestEntrySize(@capFile, sd.SECTOR_SIZE) == sd.SUCCESS
+
 PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainClusters, startMs, seed, handle, writer, size, position, seekStatus, written, count, refusedRead, refusedWrite
 ' Files of 2 GB and over, and the MAX_FILE_SIZE cap. A size or position of 2 GB or more is
 ' negative as a signed long, so each test here fails while any signed comparison, division
@@ -2107,6 +2729,13 @@ PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainCluster
     ifnot utils.requireSetup(handle >= 0, @"SETUP: createFileContiguous() reserves a chain of 2 GB and one cluster")
         return
     debug("  ", udec_(chainClusters), " clusters reserved in ", udec_(getms() - startMs), " ms")
+    ' A reservation that is still unused when its file is closed is freed, so one byte is written
+    ' to keep the chain with the file: the entry then names its first cluster and the rest of the
+    ' reservation stays behind it (a chain may be longer than the size needs)
+    ifnot utils.requireSetup(sd.writeHandle(handle, @ioBuffer, 1) == 1, @"SETUP: write one byte so the reserved chain stays with the file")
+        sd.closeFileHandle(handle)
+        sd.deleteFile(@bigFile)
+        return
     ifnot utils.requireSetup(sd.closeFileHandle(handle) == sd.SUCCESS, @"SETUP: close the new 2 GB file")
         sd.deleteFile(@bigFile)
         return
@@ -2499,6 +3128,7 @@ PRI cleanupTestFiles()
 ' that does not exist returns E_FILE_NOT_FOUND, which is ignored here.
 
     sd.clearTestErrors()
+    sd.deleteFile(@capFile)
     sd.deleteFile(@testfile1)
     sd.deleteFile(@testfile2)
     sd.deleteFile(@testfile3)
@@ -2513,6 +3143,8 @@ PRI cleanupTestFiles()
     sd.deleteFile(@moveDir)
     sd.deleteFile(@rwFile)
     sd.deleteFile(@warmFile)
+    sd.deleteFile(@warmFailFile)
+    sd.deleteFile(@warmReloadFile)
     sd.deleteFile(@staleFile)
     sd.deleteFile(@persistFile)
     sd.deleteFile(@syncFile)
@@ -2536,6 +3168,7 @@ PRI cleanupTestFiles()
     sd.deleteFile(@cohFile)
     sd.deleteFile(@bigFile)
     sd.deleteFile(@bigNoFile)
+    sd.deleteFile(@eraseFile)
 
 PRI createTestFiles() : bOk
 ' Create the four test files with known content

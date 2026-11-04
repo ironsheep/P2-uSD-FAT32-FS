@@ -6,7 +6,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JAN 2026
-''   Updated.... 28 OCT 2026
+''   Updated.... 03 NOV 2026
 ''
 '' =================================================================================================
 
@@ -37,6 +37,34 @@ CON
      ' write-back this test depends on is never attempted.
      PLANTED_FREE_COUNT = 1_000
      PLANTED_NEXT_FREE  = 2
+
+     ' BPB field offsets within the VBR that the structural-corruption cases patch
+     BPB_SEC_PER_CLUS_OFFSET  = $0D                     ' sectors per cluster (byte)
+     BPB_RESERVED_OFFSET      = $0E                     ' reserved sectors before the first FAT (16-bit)
+     BPB_SEC_PER_FAT32_OFFSET = $24                     ' sectors per FAT (32-bit)
+     BPB_TOTAL_SEC32_OFFSET   = $20                     ' total sectors of the volume (32-bit)
+     BPB_ROOT_CLUSTER_OFFSET  = $2C                     ' first cluster of the root directory (32-bit)
+     BPB_BACKUP_BOOT_OFFSET   = $32                     ' backup boot sector, relative to the VBR (16-bit; 0 = none)
+     BS_VOL_LABEL_OFFSET      = $47                     ' the boot sector's own copy of the volume label (11 bytes)
+     BPB_ROOT_ENT_CNT_OFFSET  = $11                     ' root entry count (16-bit; 0 on FAT32)
+     BPB_TOT_SEC16_OFFSET     = $13                     ' 16-bit total sector count (0 on FAT32)
+     BPB_FAT_SZ16_OFFSET      = $16                     ' 16-bit sectors per FAT (0 on FAT32)
+     BPB_EXT_FLAGS_OFFSET     = $28                     ' FAT mirroring flags (16-bit; bit 7 set = mirroring disabled)
+     BPB_FS_VERSION_OFFSET    = $2A                     ' filesystem version (16-bit; only 0:0 is defined)
+     BPB_FSINFO_OFFSET        = $30                     ' FSInfo sector, relative to the VBR (16-bit)
+     FSI_FREE_COUNT_OFFSET    = 488                     ' FSInfo: last known free cluster count
+     FSI_TRAIL_SIG_OFFSET     = 508                     ' FSInfo: trail signature offset
+     FSI_CLUSTERS_PAST_VOLUME = 5                       ' how far above the volume's cluster count the planted FSInfo free count sits
+     BK_BOOT_MIDDLE           = 20                      ' a BPB_BkBootSec that is neither 0 nor the usual 6, and whose next sector is SENTINEL_FAR_LBA
+     SENTINEL_BYTE            = $5A                     ' fill planted in sectors the driver must leave alone
+     SENTINEL_NEAR_LBA        = 7                       ' where the driver once wrote a backup FSInfo, relative to the VBR
+     SENTINEL_FAR_LBA         = 21                      ' a reserved sector another BPB_BkBootSec value points just before
+
+     ' Root-move group: FAT values and limits
+     FAT_BAD_CLUSTER_MARK     = $0FFF_FFF7              ' FAT32 bad-cluster mark: just below the end-of-chain marks
+     FAT_CELL_BYTES           = 4                       ' bytes per FAT32 cell
+     RELOC_SCAN_CELLS         = 8_192                   ' FAT cells searched for a free cluster (the first 64 FAT sectors)
+     RELOC_CLUSTERS_TAKEN     = 3                       ' clusters in use after the move that were free before it: the moved root, a new file, a new directory
 
      ' SD card pin assignments
      ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
@@ -89,6 +117,41 @@ sectorBuffer    BYTE    0[512]
 sectorBuffer_guard BYTE 0[16]
 saveBuffer      BYTE    0[512]                          ' corruption group: pristine copy for restore
 saveBuffer_guard BYTE   0[16]
+bkSaveBuffer    BYTE    0[512]                          ' root-move group: the backup boot sector as found
+bkSaveBuffer_guard BYTE 0[16]
+rootSaveBuffer  BYTE    0[512]                          ' root-move group: the root directory's first sector as found
+rootSaveBuffer_guard BYTE 0[16]
+mbrPlanted      BYTE    0[512]                          ' signature-less sector 0 planted by the MBR signature case
+mbrVbrSnapshot  BYTE    0[512]                          ' boot sector as found before that case's mount
+mbrFsiSnapshot  BYTE    0[512]                          ' the sector after the boot sector as found before that case's mount
+ceilingMbrSaved BYTE    0[512]                          ' cluster-ceiling cases: sector 0 as found
+ceilingVbrSaved BYTE    0[512]                          ' cluster-ceiling cases: the boot sector as found
+
+relocMarkFile   BYTE    "ROOTMRK.TXT", 0                ' made in the root before the move; must be found after it
+relocMarkText   BYTE    "made before the root moved", 0
+relocNewFile    BYTE    "RELOCF.TXT", 0                 ' made in the root after the move
+relocNewName83  BYTE    "RELOCF  TXT"                   ' the same name as its directory entry holds it
+relocNewText    BYTE    "made in a root away from cluster 2", 0
+relocNewDir     BYTE    "RELOCD", 0                     ' a directory made in the root after the move
+vbrOnlyLabel    BYTE    "VBRONLYLABL"                   ' written to the boot sector's label field only, so a label read from there is told apart from the root's
+
+' Root-move group: where the volume's structures are, what the cells the move changes held
+' before it, and where the root went. Read in RAW mode before anything is written.
+relocVbrLba     LONG    0
+relocBkLba      LONG    0                               ' 0 when the volume has no backup boot sector
+relocFat1Lba    LONG    0
+relocFat2Lba    LONG    0
+relocDataLba    LONG    0                               ' cluster 2's first sector
+relocClusSectors LONG   0
+relocNewRoot    LONG    0                               ' the free cluster the root is moved to
+relocCell2Fat1  LONG    0                               ' cluster 2's cell in FAT1, as found
+relocCell2Fat2  LONG    0                               ' cluster 2's cell in FAT2, as found
+relocNewFat1    LONG    0                               ' the new root's cell in FAT1, as found
+relocNewFat2    LONG    0                               ' the new root's cell in FAT2, as found
+relocFreeBefore LONG    0                               ' freeSpace() with the marker made, before the move
+
+fsiCycleFile    BYTE    "FSICYC.TXT", 0                 ' FSInfo groups: a file made so the cached free count moves
+fsiCycleText    BYTE    "FSInfo group file", 0
 
 CON { suite cog }
 
@@ -578,9 +641,10 @@ PRI runTests() | result, pLabel, freeSpace, handle, bytesRead, vbrSec, fsiSec, v
     ' $1C6-$1C9, little-endian)
     vbrSec := 0
     if sd.readSectorRaw(0, @sectorBuffer) == 0
-        vbrSec := rd32(@sectorBuffer, $1C6)
+        vbrSec := utils.rd32(@sectorBuffer, $1C6)
 
     corruptCase(@"MBR partition type rejects with E_NOT_FAT32", 0, $1C2, $00, sd.E_NOT_FAT32)
+    mbrSignatureCase(vbrSec)
     corruptCase(@"VBR bytes/sector rejects with E_BAD_SECTOR_SIZE", vbrSec, $0C, $04, sd.E_BAD_SECTOR_SIZE)
     corruptCase(@"VBR FAT count rejects with E_NOT_FAT32", vbrSec, $10, $01, sd.E_NOT_FAT32)
     ' secPerClus=0 slid through the power-of-two test (0 & -1 == 0) and
@@ -588,6 +652,45 @@ PRI runTests() | result, pLabel, freeSpace, handle, bytesRead, vbrSec, fsiSec, v
     ' reject like any other structural fault. A regression here times the
     ' suite out rather than scoring -- that red is the finding.
     corruptCase(@"VBR secPerClus=0 rejects with E_NOT_FAT32 (not a hang)", vbrSec, $0D, $00, sd.E_NOT_FAT32)
+    ' A cluster is a power-of-two number of sectors (fatgen103, the BPB_SecPerClus row): 3 is no
+    ' such number, and a driver that only refused 0 would divide the volume into clusters of it
+    corruptCase(@"VBR secPerClus=3 (not a power of two) rejects with E_NOT_FAT32", vbrSec, $0D, $03, sd.E_NOT_FAT32)
+
+    ' The BPB's root cluster may be any cluster of the volume (the root-move group below
+    ' mounts one that is not cluster 2), but it must be one the volume holds in use.
+    rootClusterRefusalCases(vbrSec)
+
+    ' The volume's cluster count is derived from the BPB total sector count. A count that
+    ' leaves no room for a data cluster, and a count that describes more clusters than the FAT
+    ' has cells for, both describe a volume the FAT cannot represent. A driver that does not
+    ' read the field mounts both.
+    corruptLongCase(@"VBR total sectors 0 rejects with E_NOT_FAT32", vbrSec, BPB_TOTAL_SEC32_OFFSET, 0, sd.E_NOT_FAT32)
+    corruptLongCase(@"VBR total sectors beyond the FAT rejects with E_NOT_FAT32", vbrSec, BPB_TOTAL_SEC32_OFFSET, $FFFF_FFFF, sd.E_NOT_FAT32)
+
+    ' A volume cannot be larger than the MBR partition it sits in.
+    partitionBoundCase(vbrSec)
+
+    ' A FAT32 volume numbers at most $0FFFFFF5 data clusters: the refusal is on the count the
+    ' BPB describes, and the count at the limit is not refused.
+    clusterCeilingCases(vbrSec)
+
+    ' A FAT32 volume has at least 65,525 data clusters: below that other systems read the volume
+    ' as FAT16, so a BPB that describes fewer is refused, and one at the limit is not.
+    clusterFloorCases(vbrSec)
+
+    ' The boot sector's own fields that FAT32 fixes (fatgen103): a volume that breaks one is
+    ' not a FAT32 volume this driver can read, and the FAT-mirroring flag that says the second
+    ' FAT is not a copy.
+    bpbConformanceCases(vbrSec)
+
+    ' The FSInfo sector is a hint: a count the volume cannot hold and a sector whose trail
+    ' signature fails are not trusted, and nothing is written over them.
+    fsInfoTrustCases(vbrSec)
+
+    ' The backup boot record is where BPB_BkBootSec says, or absent when it is 0; the driver
+    ' keeps only the FSInfo copy that BPB_FSInfo names up to date.
+    fsInfoBackupCase(@"BPB_BkBootSec 0 (no backup): no sector is written as a backup FSInfo", vbrSec, 0)
+    fsInfoBackupCase(@"BPB_BkBootSec 20: the sector after it is not written as a backup FSInfo", vbrSec, BK_BOOT_MIDDLE)
 
     ' FSInfo tolerance contract: bad FSInfo is TOLERATED at mount (free-count
     ' hint marked unknown); it surfaces as E_BAD_FSINFO only when a free-count
@@ -598,7 +701,7 @@ PRI runTests() | result, pLabel, freeSpace, handle, bytesRead, vbrSec, fsiSec, v
     ' FSInfo LBA parsed from the VBR (WORD at $30, relative to the VBR)
     fsiSec := 0
     if vbrSec > 0 AND sd.readSectorRaw(vbrSec, @sectorBuffer) == 0
-        fsiSec := vbrSec + rd16(@sectorBuffer, $30)
+        fsiSec := vbrSec + utils.rd16(@sectorBuffer, $30)
     utils.evaluateSubBool(fsiSec > vbrSec, @"FSInfo sector located", true)
 
     ' PRECONDITION -- PLANTED, NOT ASSUMED.
@@ -619,14 +722,14 @@ PRI runTests() | result, pLabel, freeSpace, handle, bytesRead, vbrSec, fsiSec, v
         result := sd.readSectorRaw(fsiSec, @sectorBuffer)
     if result == 0
         bytemove(@saveBuffer, @sectorBuffer, 512)        ' the card's ORIGINAL -- restored below
-        wr32(@sectorBuffer, 0, sd.FSINFO_LEAD_SIG)       ' lead signature 'RRaA'
-        wr32(@sectorBuffer, 484, sd.FSINFO_STRUCT_SIG)   ' struct signature 'rrAa'
-        wr32(@sectorBuffer, 488, PLANTED_FREE_COUNT)     ' anything but $FFFF_FFFF ("unknown")
-        wr32(@sectorBuffer, 492, PLANTED_NEXT_FREE)      ' next-free hint, sane and unused here
+        utils.wr32(@sectorBuffer, 0, sd.FSINFO_LEAD_SIG)       ' lead signature 'RRaA'
+        utils.wr32(@sectorBuffer, 484, sd.FSINFO_STRUCT_SIG)   ' struct signature 'rrAa'
+        utils.wr32(@sectorBuffer, 488, PLANTED_FREE_COUNT)     ' anything but $FFFF_FFFF ("unknown")
+        utils.wr32(@sectorBuffer, 492, PLANTED_NEXT_FREE)      ' next-free hint, sane and unused here
         result := sd.writeSectorRaw(fsiSec, @sectorBuffer)
     if result == 0
         result := sd.readSectorRaw(fsiSec, @sectorBuffer)  ' prove the plant landed
-    utils.evaluateSubBool(result == 0 AND rd32(@sectorBuffer, 0) == sd.FSINFO_LEAD_SIG AND rd32(@sectorBuffer, 484) == sd.FSINFO_STRUCT_SIG AND rd32(@sectorBuffer, 488) <> $FFFF_FFFF, @"valid FSInfo planted (precondition)", true)
+    utils.evaluateSubBool(result == 0 AND utils.rd32(@sectorBuffer, 0) == sd.FSINFO_LEAD_SIG AND utils.rd32(@sectorBuffer, 484) == sd.FSINFO_STRUCT_SIG AND utils.rd32(@sectorBuffer, 488) <> $FFFF_FFFF, @"valid FSInfo planted (precondition)", true)
 
     result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)  ' clean mount caches the PLANTED free count
     if fsiSec <= vbrSec
@@ -677,6 +780,11 @@ PRI runTests() | result, pLabel, freeSpace, handle, bytesRead, vbrSec, fsiSec, v
 
     utils.checkGuard(@sectorBuffer_guard, @"sectorBuffer guard")
     utils.checkGuard(@saveBuffer_guard, @"saveBuffer guard")
+
+    ' ----------------------------------
+    ' TEST GROUP: Root Directory Away From Cluster 2
+    ' ----------------------------------
+    relocatedRootCase(vbrSec)
 
     ' ----------------------------------
     ' TEST GROUP: RAW Mode Gates Filesystem Commands (G-4)
@@ -769,6 +877,1065 @@ PRI corruptCase(pTitle, lba, offset, newValue, expectedCode) | status
     utils.evaluateSubBool(status == 0 AND sectorBuffer[offset] == saveBuffer[offset], @"restore verified", true)
     utils.showSubTestResults()
 
+PRI mbrSignatureCase(vbrLba) | status, mountStatus, bLanded, bSector0, bVbrSame, bFsiSame
+' A card whose sector 0 lacks the $55,$AA signature is refused before its partition entry is
+' trusted. Byte 510 of sector 0 is cleared and the mount must return E_NOT_FAT32. A refused
+' mount writes nothing: sector 0 reads back exactly as planted, and the boot sector and the
+' sector after it are unchanged. Sector 0 is then restored and the volume mounts again.
+' Entered in RAW mode; left in RAW mode.
+'
+' @param vbrLba - The volume boot record's LBA, from the MBR partition entry
+' @local status - Most recent raw-I/O return code
+' @local mountStatus - The code mount() returned
+' @local bLanded - The planted sector 0 reads back as planted
+' @local bSector0 - Sector 0 after the refused mount is exactly as planted
+' @local bVbrSame - The boot sector after the refused mount is as it was found
+' @local bFsiSame - The sector after the boot sector after the refused mount is as it was found
+
+    utils.startTest(@"MBR boot signature missing rejects with E_NOT_FAT32")
+    utils.setCheckCountPerTest(7)
+
+    status := sd.readSectorRaw(0, @saveBuffer)
+    if status == sd.SUCCESS
+        status := sd.readSectorRaw(vbrLba, @mbrVbrSnapshot)
+    if status == sd.SUCCESS
+        status := sd.readSectorRaw(vbrLba + 1, @mbrFsiSnapshot)
+    if status == sd.SUCCESS
+        bytemove(@mbrPlanted, @saveBuffer, sd.SECTOR_SIZE)
+        mbrPlanted[sd.BOOT_SIG_OFFSET] := $00
+        status := sd.writeSectorRaw(0, @mbrPlanted)
+    if status == sd.SUCCESS
+        status := sd.readSectorRaw(0, @sectorBuffer)   ' prove the plant landed BEFORE judging the mount
+    bLanded := status == sd.SUCCESS AND utils.bytesEqual(@sectorBuffer, @mbrPlanted, sd.SECTOR_SIZE)
+    utils.evaluateSubBool(bLanded, @"signature-less sector 0 planted (precondition)", true)
+
+    mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(mountStatus, @"mount returns E_NOT_FAT32", sd.E_NOT_FAT32)
+    if mountStatus == sd.SUCCESS
+        ' Regression path: the mount accepted a card with no MBR signature. Get back to
+        ' RAW mode so the checks and the restore below still run.
+        sd.unmount()
+        sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+
+    bSector0 := sd.readSectorRaw(0, @sectorBuffer) == sd.SUCCESS AND utils.bytesEqual(@sectorBuffer, @mbrPlanted, sd.SECTOR_SIZE)
+    utils.evaluateSubBool(bSector0, @"sector 0 is exactly as planted after the refusal", true)
+
+    bVbrSame := sd.readSectorRaw(vbrLba, @sectorBuffer) == sd.SUCCESS AND utils.bytesEqual(@sectorBuffer, @mbrVbrSnapshot, sd.SECTOR_SIZE)
+    utils.evaluateSubBool(bVbrSame, @"boot sector is unchanged by the refused mount", true)
+
+    bFsiSame := sd.readSectorRaw(vbrLba + 1, @sectorBuffer) == sd.SUCCESS AND utils.bytesEqual(@sectorBuffer, @mbrFsiSnapshot, sd.SECTOR_SIZE)
+    utils.evaluateSubBool(bFsiSame, @"the sector after the boot sector is unchanged by the refused mount", true)
+
+    status := sd.writeSectorRaw(0, @saveBuffer)
+    if status == sd.SUCCESS
+        status := sd.readSectorRaw(0, @sectorBuffer)
+    utils.evaluateSubBool(status == sd.SUCCESS AND utils.bytesEqual(@sectorBuffer, @saveBuffer, sd.SECTOR_SIZE), @"sector 0 restored and read back", true)
+
+    mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(mountStatus, @"mount() after the restore", sd.SUCCESS)
+    sd.unmount()
+    sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.showSubTestResults()
+
+PRI partitionBoundCase(vbrLba) | partSectors, newTotal, reserved, fatSectors, clusterSectors, clusters, bFits
+' Raise the VBR's total sector count one past the MBR partition's sector count, and require
+' the mount to refuse it. The new count must stay within what the FAT can describe, or the
+' FAT-capacity rule would refuse it for a different reason and the case would prove nothing
+' about the partition bound; a card with no such room records a failing NOT RUN instead.
+' Entered in RAW mode, like corruptCase().
+'
+' @param vbrLba - The VBR's LBA
+' @local partSectors - Sector count in the MBR partition entry
+' @local newTotal - partSectors + 1, the count patched into the VBR
+' @local reserved - Reserved sectors from the VBR
+' @local fatSectors - Sectors per FAT from the VBR
+' @local clusterSectors - Sectors per cluster from the VBR
+' @local clusters - Data clusters newTotal would describe
+' @local bFits - The patched volume is within the FAT's capacity
+
+    bFits := false
+    newTotal := 0
+    if sd.readSectorRaw(0, @sectorBuffer) == sd.SUCCESS
+        partSectors := utils.rd32(@sectorBuffer, sd.MBR_PART_SIZE_OFFSET)
+        newTotal := partSectors + 1
+        if sd.readSectorRaw(vbrLba, @sectorBuffer) == sd.SUCCESS AND partSectors +< $FFFF_FFFF
+            reserved := utils.rd16(@sectorBuffer, BPB_RESERVED_OFFSET)
+            fatSectors := utils.rd32(@sectorBuffer, BPB_SEC_PER_FAT32_OFFSET)
+            clusterSectors := sectorBuffer[BPB_SEC_PER_CLUS_OFFSET]
+            if clusterSectors > 0 AND newTotal +> reserved + 2 * fatSectors
+                clusters := (newTotal - reserved - 2 * fatSectors) +/ clusterSectors
+                bFits := clusters +<= fatSectors * sd.FAT_ENTRIES_PER_SECTOR - sd.ROOT_CLUSTER
+    debug("  partition holds ", udec_(partSectors), " sectors; patched total ", udec_(newTotal))
+    if utils.requireSetup(bFits, @"NOT RUN: the FAT has no room for one sector more than the partition")
+        corruptLongCase(@"VBR total sectors past the partition rejects with E_NOT_FAT32", vbrLba, BPB_TOTAL_SEC32_OFFSET, newTotal, sd.E_NOT_FAT32)
+
+PRI clusterCeilingCases(vbrLba)
+' The most data clusters a FAT32 volume can number is $0FFFFFF5 (cluster $0FFFFFF6 is the last
+' below the bad-cluster mark). A BPB that describes one cluster more is refused with
+' E_NOT_FAT32; one that describes exactly the limit is not refused for its size. Entered in RAW
+' mode, like corruptCase().
+'
+' @param vbrLba - The VBR's LBA
+
+    clusterCeilingCase(@"VBR cluster count one past $0FFFFFF5 rejects with E_NOT_FAT32", vbrLba, 1, sd.E_NOT_FAT32, 0)
+    clusterCeilingCase(@"VBR cluster count of exactly $0FFFFFF5 mounts", vbrLba, 0, sd.SUCCESS, sd.FAT32_MAX_CLUSTERS)
+
+PRI clusterCeilingCase(pTitle, vbrLba, clustersPastCeiling, expectedCode, expectedClusters) | status, reserved, ceilingTotal, dataLba, bCardHolds, bPlanted, bRestored
+' One cluster-ceiling case. The cluster count a BPB describes is its total sectors less the
+' reserved sectors and both FATs, over the sectors per cluster. The largest FAT the driver
+' accepts holds 2^28 cells, so a count past $0FFFFFF5 is described only by a FAT of
+' $200000 sectors, one sector per cluster, and a total that makes the count the ceiling plus
+' clustersPastCeiling. The MBR's partition size and the boot sector are patched to describe that
+' volume. The mount reads the boot sector, the root cluster's cell in the first FAT sector and,
+' if it goes on, the root directory's first sector. That sector lies beyond the first $200000 +
+' reserved sectors of the volume, so a card smaller than that cannot hold it, and the case is a
+' named setup failure there. Both patched sectors are written back and read back.
+'
+' @param pTitle - Test title
+' @param vbrLba - The VBR's LBA
+' @param clustersPastCeiling - Clusters the BPB describes beyond $0FFFFFF5
+' @param expectedCode - The mount() return required
+' @param expectedClusters - The cluster count the driver must report once the mount returns: the ceiling when the volume mounts, 0 when it is refused
+' @local status - Most recent raw-I/O or mount return code
+' @local reserved - Reserved sectors from the VBR
+' @local ceilingTotal - The total sector count patched into the MBR partition entry and the VBR
+' @local dataLba - First sector of the patched volume's data region
+' @local bCardHolds - The card is large enough for the case
+' @local bPlanted - Both patched sectors read back as patched
+' @local bRestored - Both sectors read back as found
+
+    status := sd.readSectorRaw(0, @ceilingMbrSaved)
+    if status == sd.SUCCESS
+        status := sd.readSectorRaw(vbrLba, @ceilingVbrSaved)
+    reserved := utils.rd16(@ceilingVbrSaved, BPB_RESERVED_OFFSET)
+    ceilingTotal := reserved + sd.EXPECTED_FAT_COUNT * sd.FAT32_MAX_FAT_SECTORS + sd.FAT32_MAX_CLUSTERS + clustersPastCeiling
+    dataLba := vbrLba + reserved + sd.EXPECTED_FAT_COUNT * sd.FAT32_MAX_FAT_SECTORS
+    bCardHolds := (expectedCode <> sd.SUCCESS) OR (sd.cardSizeSectors() +> dataLba)
+    ifnot utils.requireSetup(status == sd.SUCCESS AND bCardHolds, @"NOT RUN: the card is read and holds the first data sector of a volume with the most clusters FAT32 numbers")
+        return
+
+    utils.startTest(pTitle)
+    utils.setCheckCountPerTest(4)
+
+    bPlanted := false
+    bytemove(@sectorBuffer, @ceilingMbrSaved, sd.SECTOR_SIZE)
+    utils.wr32(@sectorBuffer, sd.MBR_PART_SIZE_OFFSET, ceilingTotal)
+    status := sd.writeSectorRaw(0, @sectorBuffer)
+    if status == sd.SUCCESS
+        bytemove(@sectorBuffer, @ceilingVbrSaved, sd.SECTOR_SIZE)
+        sectorBuffer[BPB_SEC_PER_CLUS_OFFSET] := 1
+        utils.wr32(@sectorBuffer, BPB_SEC_PER_FAT32_OFFSET, sd.FAT32_MAX_FAT_SECTORS)
+        utils.wr32(@sectorBuffer, BPB_TOTAL_SEC32_OFFSET, ceilingTotal)
+        status := sd.writeSectorRaw(vbrLba, @sectorBuffer)
+    if status == sd.SUCCESS
+        status := sd.readSectorRaw(vbrLba, @sectorBuffer)
+    if status == sd.SUCCESS
+        bPlanted := utils.rd32(@sectorBuffer, BPB_TOTAL_SEC32_OFFSET) == ceilingTotal AND utils.rd32(@sectorBuffer, BPB_SEC_PER_FAT32_OFFSET) == sd.FAT32_MAX_FAT_SECTORS AND sectorBuffer[BPB_SEC_PER_CLUS_OFFSET] == 1
+        bPlanted := bPlanted AND sd.readSectorRaw(0, @sectorBuffer) == sd.SUCCESS AND utils.rd32(@sectorBuffer, sd.MBR_PART_SIZE_OFFSET) == ceilingTotal
+    utils.evaluateSubBool(bPlanted, @"a volume of the ceiling's cluster count planted in the partition entry and the boot sector", true)
+
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(status, @"mount returns the specific code", expectedCode)
+    utils.evaluateSubValue(sd.debugGetTotalClusters(), @"the driver reports the cluster count of the volume it mounted, or none", expectedClusters)
+    if status == sd.SUCCESS
+        sd.unmount()                                    ' back to RAW mode so the restore below runs; a refused mount is already there
+        sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+
+    bRestored := false
+    status := sd.writeSectorRaw(0, @ceilingMbrSaved)
+    if status == sd.SUCCESS
+        status := sd.writeSectorRaw(vbrLba, @ceilingVbrSaved)
+    if status == sd.SUCCESS
+        bRestored := sd.readSectorRaw(0, @sectorBuffer) == sd.SUCCESS AND utils.bytesEqual(@sectorBuffer, @ceilingMbrSaved, sd.SECTOR_SIZE)
+        bRestored := bRestored AND sd.readSectorRaw(vbrLba, @sectorBuffer) == sd.SUCCESS AND utils.bytesEqual(@sectorBuffer, @ceilingVbrSaved, sd.SECTOR_SIZE)
+    utils.evaluateSubBool(bRestored, @"sector 0 and the boot sector restored and read back", true)
+    utils.showSubTestResults()
+
+PRI clusterFloorCases(vbrLba)
+' The fewest data clusters a FAT32 volume can have is 65,525. A BPB that describes one cluster
+' fewer is refused with E_NOT_FAT32; one that describes exactly 65,525 is not refused for its
+' size. Entered in RAW mode, like corruptCase().
+'
+' @param vbrLba - The VBR's LBA
+
+    clusterFloorCase(@"VBR cluster count of 65,524 rejects with E_NOT_FAT32", vbrLba, sd.FAT32_MIN_CLUSTERS - 1, sd.E_NOT_FAT32, 0)
+    clusterFloorCase(@"VBR cluster count of exactly 65,525 mounts", vbrLba, sd.FAT32_MIN_CLUSTERS, sd.SUCCESS, sd.FAT32_MIN_CLUSTERS)
+
+PRI clusterFloorCase(pTitle, vbrLba, wantClusters, expectedCode, expectedClusters) | status, reserved, fatSectors, clusterSectors, floorTotal, bFits, bPlanted, bRestored
+' One cluster-floor case. The cluster count a BPB describes is its total sectors less the reserved
+' sectors and both FATs, over the sectors per cluster, so a total of reserved + 2 * sectors per
+' FAT + wantClusters * sectors per cluster describes exactly wantClusters clusters. For 65,524
+' that is 65,524 * sectors per cluster sectors past the end of the FATs; the FAT must have cells for
+' the count (sectors per FAT * 128 - 2 of them, so at least 512 sectors for 65,524 clusters), which
+' any volume of more than 65,524 clusters has. The total only shrinks the volume, so it stays inside
+' the partition and the boot sector is the only sector patched: the reserved area, the FATs, the
+' root directory and the root cluster stay where they were. The patched boot sector is written
+' back and read back.
+'
+' @param pTitle - Test title
+' @param vbrLba - The VBR's LBA
+' @param wantClusters - Data clusters the patched BPB describes
+' @param expectedCode - The mount() return required
+' @param expectedClusters - The cluster count the driver must report once the mount returns: wantClusters when the volume mounts, 0 when it is refused
+' @local status - Most recent raw-I/O or mount return code
+' @local reserved - Reserved sectors from the VBR
+' @local fatSectors - Sectors per FAT from the VBR
+' @local clusterSectors - Sectors per cluster from the VBR
+' @local floorTotal - The total sector count patched into the VBR
+' @local bFits - The patched volume is smaller than the card's volume and its FAT has cells for every cluster it describes
+' @local bPlanted - The patched boot sector reads back as patched
+' @local bRestored - The boot sector reads back as found
+
+    status := sd.readSectorRaw(vbrLba, @ceilingVbrSaved)
+    reserved := utils.rd16(@ceilingVbrSaved, BPB_RESERVED_OFFSET)
+    fatSectors := utils.rd32(@ceilingVbrSaved, BPB_SEC_PER_FAT32_OFFSET)
+    clusterSectors := ceilingVbrSaved[BPB_SEC_PER_CLUS_OFFSET]
+    floorTotal := reserved + sd.EXPECTED_FAT_COUNT * fatSectors + wantClusters * clusterSectors
+    bFits := status == sd.SUCCESS AND clusterSectors > 0 AND fatSectors > 0 AND wantClusters +<= fatSectors * sd.FAT_ENTRIES_PER_SECTOR - sd.ROOT_CLUSTER AND floorTotal +<= utils.rd32(@ceilingVbrSaved, BPB_TOTAL_SEC32_OFFSET)
+    ifnot utils.requireSetup(bFits, @"NOT RUN: the boot sector is read and its volume holds the cluster count of the floor case")
+        return
+
+    utils.startTest(pTitle)
+    utils.setCheckCountPerTest(4)
+
+    bytemove(@sectorBuffer, @ceilingVbrSaved, sd.SECTOR_SIZE)
+    utils.wr32(@sectorBuffer, BPB_TOTAL_SEC32_OFFSET, floorTotal)
+    status := sd.writeSectorRaw(vbrLba, @sectorBuffer)
+    bPlanted := false
+    if status == sd.SUCCESS
+        status := sd.readSectorRaw(vbrLba, @sectorBuffer)
+    if status == sd.SUCCESS
+        bPlanted := utils.rd32(@sectorBuffer, BPB_TOTAL_SEC32_OFFSET) == floorTotal
+    utils.evaluateSubBool(bPlanted, @"a boot sector describing the floor's cluster count planted", true)
+
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(status, @"mount returns the specific code", expectedCode)
+    utils.evaluateSubValue(sd.debugGetTotalClusters(), @"the driver reports the cluster count of the volume it mounted, or none", expectedClusters)
+    if status == sd.SUCCESS
+        sd.unmount()                                    ' back to RAW mode so the restore below runs; a refused mount is already there
+        sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+
+    bRestored := false
+    status := sd.writeSectorRaw(vbrLba, @ceilingVbrSaved)
+    if status == sd.SUCCESS
+        bRestored := sd.readSectorRaw(vbrLba, @sectorBuffer) == sd.SUCCESS AND utils.bytesEqual(@sectorBuffer, @ceilingVbrSaved, sd.SECTOR_SIZE)
+    utils.evaluateSubBool(bRestored, @"the boot sector restored and read back", true)
+    utils.showSubTestResults()
+
+PRI corruptLongCase(pTitle, lba, offset, newValue, expectedCode) | status
+' corruptCase() for a 32-bit field: capture the sector raw, patch the whole long, PROVE
+' the patch landed, assert the specific mount code, restore, verify. The restore runs
+' whatever the mount returned, and a mount that wrongly succeeded is unmounted first so the
+' card is back in RAW mode to take it.
+'
+' @param pTitle - Test title
+' @param lba - Sector to corrupt (the VBR's LBA)
+' @param offset - Byte offset of the long within the sector
+' @param newValue - Corrupting 32-bit value
+' @param expectedCode - The specific error mount() must return
+' @local status - Most recent raw-I/O or mount return code
+
+    utils.startTest(pTitle)
+    utils.setCheckCountPerTest(3)
+
+    status := sd.readSectorRaw(lba, @sectorBuffer)
+    if status == 0
+        bytemove(@saveBuffer, @sectorBuffer, 512)
+        utils.wr32(@sectorBuffer, offset, newValue)
+        status := sd.writeSectorRaw(lba, @sectorBuffer)
+    if status == 0
+        status := sd.readSectorRaw(lba, @sectorBuffer)   ' prove the patch landed BEFORE judging the mount
+    utils.evaluateSubBool(status == 0 AND utils.rd32(@sectorBuffer, offset) == newValue, @"corruption landed on card", true)
+
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(status, @"mount returns the specific code", expectedCode)
+    if status == 0
+        ' Regression path: the mount accepted a corrupt volume. Get back to
+        ' RAW mode so the restore below and the following cases still run.
+        sd.unmount()
+        sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+
+    status := sd.writeSectorRaw(lba, @saveBuffer)
+    if status == 0
+        status := sd.readSectorRaw(lba, @sectorBuffer)
+    utils.evaluateSubBool(status == 0 AND utils.rd32(@sectorBuffer, offset) == utils.rd32(@saveBuffer, offset), @"restore verified", true)
+    utils.showSubTestResults()
+
+PRI corruptWordCase(pTitle, lba, offset, newValue, expectedCode) | status
+' corruptCase() for a 16-bit field: capture the sector raw, patch the whole word, PROVE the
+' patch landed, assert the specific mount code, restore, verify. The restore runs whatever
+' the mount returned, and a mount that succeeded is unmounted first so the card is back in
+' RAW mode to take it (an expected SUCCESS lands there too).
+'
+' @param pTitle - Test title
+' @param lba - Sector to corrupt (the VBR's LBA)
+' @param offset - Byte offset of the word within the sector
+' @param newValue - Corrupting 16-bit value
+' @param expectedCode - The mount() return required: a refusal code, or SUCCESS for a value the driver must accept
+' @local status - Most recent raw-I/O or mount return code
+
+    utils.startTest(pTitle)
+    utils.setCheckCountPerTest(3)
+
+    status := sd.readSectorRaw(lba, @sectorBuffer)
+    if status == 0
+        bytemove(@saveBuffer, @sectorBuffer, 512)
+        utils.wr16(@sectorBuffer, offset, newValue)
+        status := sd.writeSectorRaw(lba, @sectorBuffer)
+    if status == 0
+        status := sd.readSectorRaw(lba, @sectorBuffer)   ' prove the patch landed BEFORE judging the mount
+    utils.evaluateSubBool(status == 0 AND utils.rd16(@sectorBuffer, offset) == newValue, @"corruption landed on card", true)
+
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(status, @"mount returns the specific code", expectedCode)
+    if status == 0
+        sd.unmount()
+        sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+
+    status := sd.writeSectorRaw(lba, @saveBuffer)
+    if status == 0
+        status := sd.readSectorRaw(lba, @sectorBuffer)
+    utils.evaluateSubBool(status == 0 AND utils.rd16(@sectorBuffer, offset) == utils.rd16(@saveBuffer, offset), @"restore verified", true)
+    utils.showSubTestResults()
+
+PRI bpbConformanceCases(vbrLba)
+' Boot sector fields FAT32 fixes (fatgen103), one case each, plus the FAT-mirroring flag
+' (BPB_ExtFlags). Entered in RAW mode, like corruptCase().
+'
+' @param vbrLba - The VBR's LBA
+
+    corruptWordCase(@"VBR reserved sector count 0 rejects with E_NOT_FAT32", vbrLba, BPB_RESERVED_OFFSET, 0, sd.E_NOT_FAT32)
+    corruptCase(@"VBR signature byte 510 not $55 rejects with E_NOT_FAT32", vbrLba, sd.BOOT_SIG_OFFSET, $54, sd.E_NOT_FAT32)
+    corruptCase(@"VBR signature byte 511 not $AA rejects with E_NOT_FAT32", vbrLba, sd.BOOT_SIG_OFFSET + 1, $AB, sd.E_NOT_FAT32)
+    corruptCase(@"VBR filesystem version minor 1 rejects with E_NOT_FAT32", vbrLba, BPB_FS_VERSION_OFFSET, $01, sd.E_NOT_FAT32)
+    corruptCase(@"VBR filesystem version major 1 rejects with E_NOT_FAT32", vbrLba, BPB_FS_VERSION_OFFSET + 1, $01, sd.E_NOT_FAT32)
+    corruptWordCase(@"VBR root entry count 512 rejects with E_NOT_FAT32", vbrLba, BPB_ROOT_ENT_CNT_OFFSET, 512, sd.E_NOT_FAT32)
+    corruptWordCase(@"VBR 16-bit total sectors 1 rejects with E_NOT_FAT32", vbrLba, BPB_TOT_SEC16_OFFSET, 1, sd.E_NOT_FAT32)
+    corruptWordCase(@"VBR 16-bit sectors per FAT 1 rejects with E_NOT_FAT32", vbrLba, BPB_FAT_SZ16_OFFSET, 1, sd.E_NOT_FAT32)
+
+    ' Bit 7 set: only one FAT is live and the other is not a copy. Bit 7 clear: the FAT is
+    ' mirrored, whatever bits 0-3 hold (they are meaningful only when mirroring is disabled).
+    corruptWordCase(@"VBR ExtFlags $0081 (mirroring disabled) rejects with E_NOT_FAT32", vbrLba, BPB_EXT_FLAGS_OFFSET, $0081, sd.E_NOT_FAT32)
+    corruptWordCase(@"VBR ExtFlags $0000 (mirrored) mounts", vbrLba, BPB_EXT_FLAGS_OFFSET, $0000, sd.SUCCESS)
+    corruptWordCase(@"VBR ExtFlags $0001 (mirrored, bit 0 unused) mounts", vbrLba, BPB_EXT_FLAGS_OFFSET, $0001, sd.SUCCESS)
+
+PRI sectorFilledWith(lba, fillValue) : bFilled | idx
+' Whether a sector reads back with every byte equal to one value.
+'
+' @param lba - The sector to read
+' @param fillValue - The byte value every byte must hold
+' @returns bFilled - TRUE when the read succeeded and every byte matched
+' @local idx - Byte index
+
+    bFilled := sd.readSectorRaw(lba, @sectorBuffer) == sd.SUCCESS
+    if bFilled
+        repeat idx from 0 to sd.SECTOR_SIZE - 1
+            if sectorBuffer[idx] <> fillValue
+                bFilled := false
+                quit
+
+PRI fsInfoTrustCases(vbrLba) | status, clusters
+' The two FSInfo conditions the driver must treat as "count unknown". Mounts once to learn
+' the volume's cluster count, then runs both cases. Entered in RAW mode, left in RAW mode.
+'
+' @param vbrLba - The VBR's LBA
+' @local status - Most recent mount return code
+' @local clusters - Data clusters of the volume
+
+    clusters := 0
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if status == 0
+        clusters := sd.debugGetTotalClusters()
+        sd.unmount()
+        sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if utils.requireSetup(clusters > 0, @"SETUP: the volume mounts and reports its cluster count")
+        fsInfoUnknownCase(@"FSInfo free count above the volume's clusters is treated as unknown", vbrLba, clusters + FSI_CLUSTERS_PAST_VOLUME, sd.FSINFO_TRAIL_SIG)
+        fsInfoUnknownCase(@"FSInfo with a bad trail signature is treated as unknown", vbrLba, PLANTED_FREE_COUNT, 0)
+
+PRI fsInfoUnknownCase(pTitle, vbrLba, plantedCount, plantedTrail) | status, uStatus, fsiLba, bPlanted, bSaved, bFile, bMade, handle
+' Plant an FSInfo sector with valid lead and struct signatures, one count and one trail
+' signature; mount; make a file with data so the cached count would move if it were trusted;
+' unmount. The driver's design for an unknown count is to leave the sector alone, so the
+' count on the card must be exactly the one planted. A driver that adopts the count writes it
+' back one lower. A second mount deletes the file; the sector is then restored. The card is
+' restored on every path that touched it.
+'
+' @param pTitle - Test title
+' @param vbrLba - The VBR's LBA
+' @param plantedCount - FSI_Free_Count to plant
+' @param plantedTrail - FSI_TrailSig to plant
+' @local status - Most recent raw-I/O or driver return code
+' @local uStatus - The unmount's return code
+' @local fsiLba - The FSInfo sector's LBA
+' @local bPlanted - The planted sector reads back as planted
+' @local bSaved - The FSInfo sector as found was captured (so a restore is owed)
+' @local bFile - The file was made, written and closed
+' @local bMade - The file exists (its delete is owed)
+' @local handle - The file's handle
+
+    utils.startTest(pTitle)
+    utils.setCheckCountPerTest(7)
+
+    bSaved := false
+    bPlanted := false
+    fsiLba := 0
+    status := sd.readSectorRaw(vbrLba, @sectorBuffer)
+    if status == 0
+        fsiLba := vbrLba + utils.rd16(@sectorBuffer, BPB_FSINFO_OFFSET)
+        if fsiLba > vbrLba
+            status := sd.readSectorRaw(fsiLba, @saveBuffer)
+            bSaved := status == 0
+    if bSaved
+        bytemove(@sectorBuffer, @saveBuffer, sd.SECTOR_SIZE)
+        utils.wr32(@sectorBuffer, 0, sd.FSINFO_LEAD_SIG)
+        utils.wr32(@sectorBuffer, 484, sd.FSINFO_STRUCT_SIG)
+        utils.wr32(@sectorBuffer, FSI_FREE_COUNT_OFFSET, plantedCount)
+        utils.wr32(@sectorBuffer, FSI_TRAIL_SIG_OFFSET, plantedTrail)
+        status := sd.writeSectorRaw(fsiLba, @sectorBuffer)
+        if status == 0
+            status := sd.readSectorRaw(fsiLba, @sectorBuffer)
+        bPlanted := status == 0 AND utils.rd32(@sectorBuffer, FSI_FREE_COUNT_OFFSET) == plantedCount AND utils.rd32(@sectorBuffer, FSI_TRAIL_SIG_OFFSET) == plantedTrail
+    utils.evaluateSubBool(bPlanted, @"FSInfo planted (precondition)", true)
+
+    bFile := false
+    bMade := false
+    status := -1
+    if bPlanted
+        status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(status, @"mount over the planted FSInfo returns SUCCESS", sd.SUCCESS)
+    if status == 0
+        handle := sd.createFileNew(@fsiCycleFile)
+        if handle >= 0
+            bMade := true
+            bFile := sd.writeHandle(handle, @fsiCycleText, strsize(@fsiCycleText)) == strsize(@fsiCycleText)
+            if sd.closeFileHandle(handle) <> sd.SUCCESS
+                bFile := false
+    utils.evaluateSubBool(bFile, @"a file with data is made (the cached count would move)", true)
+
+    status := -1
+    if bPlanted
+        uStatus := sd.unmount()
+        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        if uStatus <> sd.SUCCESS
+            status := uStatus
+    utils.evaluateSubValue(status, @"unmount returns SUCCESS and the card is reachable raw", sd.SUCCESS)
+
+    status := -1
+    if bPlanted
+        status := sd.readSectorRaw(fsiLba, @sectorBuffer)
+    utils.evaluateSubBool(status == 0 AND utils.rd32(@sectorBuffer, FSI_FREE_COUNT_OFFSET) == plantedCount, @"the FSInfo count on the card is still the planted one", true)
+
+    ' Remove the file: a second mount reads the same unknown count, so this also writes nothing.
+    status := -1
+    if bMade
+        if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+            status := sd.deleteFile(@fsiCycleFile)
+            if sd.unmount() <> sd.SUCCESS
+                status := -1
+            sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    elseif bPlanted
+        status := sd.SUCCESS                             ' nothing was made, so nothing to delete
+    utils.evaluateSubValue(status, @"the file is deleted by a second mount", sd.SUCCESS)
+
+    status := sd.SUCCESS
+    if bSaved
+        status := (restoreSector(fsiLba, @saveBuffer)) ? sd.SUCCESS : -1
+    utils.evaluateSubValue(status, @"FSInfo restored", sd.SUCCESS)
+    utils.showSubTestResults()
+
+PRI fsInfoBackupCase(pTitle, vbrLba, bkValue) | status, reserved, fsiRel, bSetup, bVbrSaved, bNearSaved, bFarSaved, bCycle, handle, bNear, bFar
+' Set BPB_BkBootSec, plant sentinels in the sector the driver once wrote a backup FSInfo to
+' (VBR + 7) and in the sector just after bkValue (VBR + 21 when bkValue is 20), mount, make
+' and delete a file so the cached count moves, unmount, and require both sentinels to be
+' untouched: only the FSInfo that BPB_FSInfo names is kept up to date, and BPB_BkBootSec 0
+' means no backup exists. The VBR and both sectors are restored on every path.
+'
+' @param pTitle - Test title
+' @param vbrLba - The VBR's LBA
+' @param bkValue - BPB_BkBootSec to set
+' @local status - Most recent raw-I/O or driver return code
+' @local reserved - Reserved sector count
+' @local fsiRel - BPB_FSInfo
+' @local bSetup - Precondition holds: geometry fits, saves read, plants landed
+' @local bVbrSaved - The VBR as found was captured
+' @local bNearSaved - VBR + 7 as found was captured
+' @local bFarSaved - VBR + 21 as found was captured
+' @local bCycle - The create/write/close/delete cycle succeeded
+' @local handle - The file's handle
+' @local bNear - VBR + 7 still holds the sentinel
+' @local bFar - VBR + 21 still holds the sentinel
+
+    utils.startTest(pTitle)
+    utils.setCheckCountPerTest(6)
+
+    bSetup := false
+    bVbrSaved := false
+    bNearSaved := false
+    bFarSaved := false
+    status := sd.readSectorRaw(vbrLba, @saveBuffer)
+    if status == 0
+        bVbrSaved := true
+        reserved := utils.rd16(@saveBuffer, BPB_RESERVED_OFFSET)
+        fsiRel := utils.rd16(@saveBuffer, BPB_FSINFO_OFFSET)
+        bSetup := reserved > SENTINEL_FAR_LBA AND fsiRel <> 0 AND fsiRel <> SENTINEL_NEAR_LBA AND fsiRel <> SENTINEL_FAR_LBA
+    if bSetup
+        bNearSaved := sd.readSectorRaw(vbrLba + SENTINEL_NEAR_LBA, @bkSaveBuffer) == sd.SUCCESS
+        bFarSaved := sd.readSectorRaw(vbrLba + SENTINEL_FAR_LBA, @rootSaveBuffer) == sd.SUCCESS
+        bSetup := bNearSaved AND bFarSaved
+    if bSetup
+        bytefill(@sectorBuffer, SENTINEL_BYTE, sd.SECTOR_SIZE)
+        bSetup := sd.writeSectorRaw(vbrLba + SENTINEL_NEAR_LBA, @sectorBuffer) == sd.SUCCESS
+        if bSetup
+            bSetup := sd.writeSectorRaw(vbrLba + SENTINEL_FAR_LBA, @sectorBuffer) == sd.SUCCESS
+    if bSetup
+        bytemove(@sectorBuffer, @saveBuffer, sd.SECTOR_SIZE)
+        utils.wr16(@sectorBuffer, BPB_BACKUP_BOOT_OFFSET, bkValue)
+        bSetup := sd.writeSectorRaw(vbrLba, @sectorBuffer) == sd.SUCCESS
+    if bSetup
+        bSetup := sd.readSectorRaw(vbrLba, @sectorBuffer) == sd.SUCCESS AND utils.rd16(@sectorBuffer, BPB_BACKUP_BOOT_OFFSET) == bkValue
+    if bSetup
+        bSetup := sectorFilledWith(vbrLba + SENTINEL_NEAR_LBA, SENTINEL_BYTE)
+    if bSetup
+        bSetup := sectorFilledWith(vbrLba + SENTINEL_FAR_LBA, SENTINEL_BYTE)
+    utils.evaluateSubBool(bSetup, @"BkBootSec set and both sentinels planted (precondition)", true)
+
+    status := -1
+    if bSetup
+        status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(status, @"mount returns SUCCESS", sd.SUCCESS)
+
+    bCycle := false
+    if status == 0
+        handle := sd.createFileNew(@fsiCycleFile)
+        if handle >= 0
+            bCycle := sd.writeHandle(handle, @fsiCycleText, strsize(@fsiCycleText)) == strsize(@fsiCycleText)
+            if sd.closeFileHandle(handle) <> sd.SUCCESS
+                bCycle := false
+            if sd.deleteFile(@fsiCycleFile) <> sd.SUCCESS
+                bCycle := false
+        if sd.unmount() <> sd.SUCCESS
+            bCycle := false
+        sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubBool(bCycle, @"file made and deleted, unmount returns SUCCESS", true)
+
+    bNear := false
+    bFar := false
+    if bSetup
+        bNear := sectorFilledWith(vbrLba + SENTINEL_NEAR_LBA, SENTINEL_BYTE)
+        bFar := sectorFilledWith(vbrLba + SENTINEL_FAR_LBA, SENTINEL_BYTE)
+    utils.evaluateSubBool(bNear, @"the sector at VBR + 7 is untouched", true)
+    utils.evaluateSubBool(bFar, @"the sector at VBR + 21 is untouched", true)
+
+    ' Restore every sector that was captured, whatever happened above.
+    status := sd.SUCCESS
+    if bNearSaved
+        if NOT restoreSector(vbrLba + SENTINEL_NEAR_LBA, @bkSaveBuffer)
+            status := -1
+    if bFarSaved
+        if NOT restoreSector(vbrLba + SENTINEL_FAR_LBA, @rootSaveBuffer)
+            status := -1
+    if bVbrSaved
+        if NOT restoreSector(vbrLba, @saveBuffer)
+            status := -1
+    utils.evaluateSubValue(status, @"the VBR and both sectors are restored", sd.SUCCESS)
+    utils.showSubTestResults()
+
+PRI rootClusterRefusalCases(vbrLba) | reserved, fatSectors, clusterSectors, totalSectors, clusters, freeClstr
+' The BPB's root cluster must name a cluster of the volume that the FAT holds in use. Two
+' values the mount must refuse with E_NOT_FAT32: one past the volume's last cluster, and a
+' cluster whose FAT cell reads free -- mounted, the allocator would hand the root's cluster
+' to the next file written. A driver that does not read the field mounts both. Entered in
+' RAW mode, like corruptCase(); a card whose geometry cannot be read, or with no free cell
+' in the FAT sectors searched, records a failing NOT RUN instead.
+'
+' @param vbrLba - The VBR's LBA
+' @local reserved - Reserved sectors from the VBR
+' @local fatSectors - Sectors per FAT from the VBR
+' @local clusterSectors - Sectors per cluster from the VBR
+' @local totalSectors - Total sectors of the volume from the VBR
+' @local clusters - Data clusters of the volume; 0 when the geometry could not be read
+' @local freeClstr - A cluster whose FAT1 cell reads free; 0 when none was found
+
+    clusters := 0
+    freeClstr := 0
+    if sd.readSectorRaw(vbrLba, @sectorBuffer) == sd.SUCCESS
+        reserved := utils.rd16(@sectorBuffer, BPB_RESERVED_OFFSET)
+        fatSectors := utils.rd32(@sectorBuffer, BPB_SEC_PER_FAT32_OFFSET)
+        clusterSectors := sectorBuffer[BPB_SEC_PER_CLUS_OFFSET]
+        totalSectors := utils.rd32(@sectorBuffer, BPB_TOTAL_SEC32_OFFSET)
+        if clusterSectors > 0 AND totalSectors +> reserved + sd.EXPECTED_FAT_COUNT * fatSectors
+            clusters := (totalSectors - reserved - sd.EXPECTED_FAT_COUNT * fatSectors) +/ clusterSectors
+            freeClstr := findFreeCluster(vbrLba + reserved, clusters)
+    if utils.requireSetup(clusters > 0, @"NOT RUN: the VBR's geometry could not be read for the root-cluster cases")
+        ' The last cluster is clusters + 1, so clusters + 2 is the first number past the volume
+        corruptLongCase(@"VBR root cluster past the volume rejects with E_NOT_FAT32", vbrLba, BPB_ROOT_CLUSTER_OFFSET, clusters + 2, sd.E_NOT_FAT32)
+    if utils.requireSetup(freeClstr > 0, @"NOT RUN: no free cluster found for the root-on-a-free-cell case")
+        corruptLongCase(@"VBR root cluster on a free FAT cell rejects with E_NOT_FAT32", vbrLba, BPB_ROOT_CLUSTER_OFFSET, freeClstr, sd.E_NOT_FAT32)
+        refusedMountLeavesNoVolume(vbrLba, freeClstr)
+
+PRI refusedMountLeavesNoVolume(vbrLba, freeClstr) | status
+' A root cluster on a free FAT cell is refused only after the driver has read the BPB, laid out
+' the volume and looked at the root's FAT cell, so the volume's geometry and label are already
+' assigned when the refusal comes. The refused mount must leave none of it behind: the getters that
+' read that state report a volume that was never mounted. Entered in RAW mode, like corruptCase().
+'
+' @param vbrLba - The VBR's LBA
+' @param freeClstr - A cluster whose FAT1 cell reads free, patched in as the root cluster
+' @local status - Most recent raw-I/O or mount return code
+
+    utils.startTest(@"A mount refused after the geometry was read leaves no volume described")
+    utils.setCheckCountPerTest(10)
+
+    status := sd.readSectorRaw(vbrLba, @sectorBuffer)
+    if status == sd.SUCCESS
+        bytemove(@saveBuffer, @sectorBuffer, sd.SECTOR_SIZE)
+        utils.wr32(@sectorBuffer, BPB_ROOT_CLUSTER_OFFSET, freeClstr)
+        status := sd.writeSectorRaw(vbrLba, @sectorBuffer)
+    if status == sd.SUCCESS
+        status := sd.readSectorRaw(vbrLba, @sectorBuffer)
+    utils.evaluateSubBool(status == sd.SUCCESS AND utils.rd32(@sectorBuffer, BPB_ROOT_CLUSTER_OFFSET) == freeClstr, @"root cluster patched onto a free cell (precondition)", true)
+
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(status, @"mount refuses the volume", sd.E_NOT_FAT32)
+    if status == sd.SUCCESS
+        sd.unmount()                                    ' regression path: back to RAW mode so the restore below runs
+        sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+
+    utils.evaluateSubValue(sd.sectorsPerCluster(), @"sectorsPerCluster() reads 0", 0)
+    utils.evaluateSubValue(sd.clusterBytes(), @"clusterBytes() reads 0", 0)
+    utils.evaluateSubValue(sd.debugGetTotalClusters(), @"the cluster count reads 0", 0)
+    utils.evaluateSubValue(sd.debugGetDataSec(), @"the data region's first sector reads 0", 0)
+    utils.evaluateSubValue(sd.debugGetRootSec(), @"the root's first sector reads 0", 0)
+    utils.evaluateSubValue(sd.debugGetFatSec(), @"the FAT's first sector reads 0", 0)
+    utils.evaluateSubValue(BYTE[sd.volumeLabel()], @"the volume label is empty", 0)
+
+    status := sd.writeSectorRaw(vbrLba, @saveBuffer)
+    if status == sd.SUCCESS
+        status := sd.readSectorRaw(vbrLba, @sectorBuffer)
+    utils.evaluateSubBool(status == sd.SUCCESS AND utils.bytesEqual(@sectorBuffer, @saveBuffer, sd.SECTOR_SIZE), @"the boot sector is restored", true)
+    utils.showSubTestResults()
+
+PRI relocatedRootCase(vbrLba) | status, handle, written, reserved, fatSectors, totalSectors, clusters, bSaved
+' Move the root directory off cluster 2 on the real card, mount it there, use it, and put
+' everything back. FAT32 lets BPB_RootClus name any cluster ("usually 2 but not required to
+' be 2"), and a utility that moves the root away from a bad cluster 2 produces exactly this
+' layout. A driver that took the root to be cluster 2 would read the old place instead.
+'
+' The move, in RAW mode: a marker file is made in the root first; the root's first cluster
+' is copied to the first free cluster R; the old root's first sector is zeroed, so reading
+' cluster 2 as the root finds an empty one; FAT1 and FAT2 give R the link cluster 2 held
+' (end-of-chain for a one-cluster root) and give cluster 2 the bad-cluster mark, so nothing
+' allocates it; the VBR and its backup name R as the root, and their own label field is
+' changed so a label read from the boot sector is told apart from the root's.
+'
+' Everything a restore needs is read before anything is written. Once anything has been
+' written the restore runs, whatever the checks found.
+'
+' @param vbrLba - The VBR's LBA
+' @local status - Most recent raw-I/O or driver return code
+' @local handle - The marker file's handle
+' @local written - Bytes written to the marker file
+' @local reserved - Reserved sectors from the VBR
+' @local fatSectors - Sectors per FAT from the VBR
+' @local totalSectors - Total sectors of the volume from the VBR
+' @local clusters - Data clusters of the volume; 0 when the geometry could not be read
+' @local bSaved - Every value the restore needs was read, and the card can take the move
+
+    utils.startTestGroup(@"Root Directory Away From Cluster 2")
+    utils.initGuard(@sectorBuffer_guard)
+    utils.initGuard(@saveBuffer_guard)
+    utils.initGuard(@bkSaveBuffer_guard)
+    utils.initGuard(@rootSaveBuffer_guard)
+
+    ' The marker file and the free space, on the card as found. Names an aborted earlier run
+    ' may have left are deleted first, so the count is taken without them.
+    relocVbrLba := vbrLba
+    relocFreeBefore := 0
+    if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+        sd.deleteFile(@relocNewFile)
+        sd.deleteFile(@relocNewDir)
+        sd.deleteFile(@relocMarkFile)
+        handle := sd.createFileNew(@relocMarkFile)
+        if handle >= 0
+            written := sd.writeHandle(handle, @relocMarkText, strsize(@relocMarkText))
+            if sd.closeFileHandle(handle) == sd.SUCCESS AND written == strsize(@relocMarkText)
+                relocFreeBefore := sd.freeSpace()
+    sd.unmount()
+
+    if utils.requireSetup(relocFreeBefore > 0, @"SETUP: a marker file made in the root as found")
+        relocNewRoot := 0
+        relocBkLba := 0
+        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        if status == sd.SUCCESS
+            status := sd.readSectorRaw(vbrLba, @saveBuffer)
+        if status == sd.SUCCESS
+            reserved := utils.rd16(@saveBuffer, BPB_RESERVED_OFFSET)
+            fatSectors := utils.rd32(@saveBuffer, BPB_SEC_PER_FAT32_OFFSET)
+            relocClusSectors := saveBuffer[BPB_SEC_PER_CLUS_OFFSET]
+            totalSectors := utils.rd32(@saveBuffer, BPB_TOTAL_SEC32_OFFSET)
+            relocBkLba := utils.rd16(@saveBuffer, BPB_BACKUP_BOOT_OFFSET)
+            if relocBkLba <> 0
+                relocBkLba += vbrLba
+            relocFat1Lba := vbrLba + reserved
+            relocFat2Lba := relocFat1Lba + fatSectors
+            relocDataLba := relocFat2Lba + fatSectors
+            clusters := 0
+            if relocClusSectors > 0 AND totalSectors +> reserved + sd.EXPECTED_FAT_COUNT * fatSectors
+                clusters := (totalSectors - reserved - sd.EXPECTED_FAT_COUNT * fatSectors) +/ relocClusSectors
+            relocNewRoot := findFreeCluster(relocFat1Lba, clusters)
+            if relocBkLba <> 0
+                status := sd.readSectorRaw(relocBkLba, @bkSaveBuffer)
+        if status == sd.SUCCESS
+            status := sd.readSectorRaw(relocDataLba, @rootSaveBuffer)
+        if status == sd.SUCCESS
+            relocCell2Fat1, status := readFatCell(relocFat1Lba, sd.ROOT_CLUSTER)
+        if status == sd.SUCCESS
+            relocCell2Fat2, status := readFatCell(relocFat2Lba, sd.ROOT_CLUSTER)
+        if status == sd.SUCCESS AND relocNewRoot > 0
+            relocNewFat1, status := readFatCell(relocFat1Lba, relocNewRoot)
+        if status == sd.SUCCESS AND relocNewRoot > 0
+            relocNewFat2, status := readFatCell(relocFat2Lba, relocNewRoot)
+        bSaved := status == sd.SUCCESS AND relocNewRoot > 0 AND utils.rd32(@saveBuffer, BPB_ROOT_CLUSTER_OFFSET) == sd.ROOT_CLUSTER
+        debug("  root move: data region at ", udec_(relocDataLba), ", root moves from cluster 2 to cluster ", udec_(relocNewRoot), ", backup boot sector at ", udec_(relocBkLba))
+
+        if utils.requireSetup(bSaved, @"SETUP: the root is cluster 2, a free cluster exists, and every sector to restore was read")
+            if utils.requireSetup(relocateRoot(), @"SETUP: the root moved to a free cluster on the card (raw)")
+                relocatedRootChecks()
+            restoreRelocatedRoot()
+        else
+            ' Nothing was written: take the marker back off the card
+            if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+                sd.deleteFile(@relocMarkFile)
+            sd.unmount()
+
+    utils.checkGuard(@sectorBuffer_guard, @"sectorBuffer guard")
+    utils.checkGuard(@saveBuffer_guard, @"saveBuffer guard")
+    utils.checkGuard(@bkSaveBuffer_guard, @"bkSaveBuffer guard")
+    utils.checkGuard(@rootSaveBuffer_guard, @"rootSaveBuffer guard")
+
+PRI relocateRoot() : bLanded | idx, status, rootLba
+' Make the move relocatedRootCase() describes, in RAW mode, and prove each step landed.
+' Stops at the first step that does not land; the restore puts back every step either way.
+'
+' @returns bLanded - TRUE when every step was written and read back as written
+' @local idx - Sector index within the cluster being copied
+' @local status - Most recent raw-I/O return code
+' @local rootLba - First sector of the cluster the root moves to
+
+    rootLba := relocDataLba + (relocNewRoot - sd.ROOT_CLUSTER) * relocClusSectors
+    bLanded := true
+    repeat idx from 0 to relocClusSectors - 1
+        status := sd.readSectorRaw(relocDataLba + idx, @sectorBuffer)
+        if status == sd.SUCCESS
+            status := sd.writeSectorRaw(rootLba + idx, @sectorBuffer)
+        if status <> sd.SUCCESS
+            bLanded := false
+            quit
+    if bLanded
+        bLanded := sd.readSectorRaw(rootLba, @sectorBuffer) == sd.SUCCESS
+    if bLanded
+        bLanded := utils.bytesEqual(@sectorBuffer, @rootSaveBuffer, sd.SECTOR_SIZE)
+    if bLanded
+        bytefill(@sectorBuffer, 0, sd.SECTOR_SIZE)
+        bLanded := sd.writeSectorRaw(relocDataLba, @sectorBuffer) == sd.SUCCESS
+    if bLanded
+        bLanded := writeFatCell(relocFat1Lba, relocNewRoot, (relocNewFat1 & sd.FAT32_RESERVED_MASK) | (relocCell2Fat1 & sd.FAT32_ENTRY_MASK))
+    if bLanded
+        bLanded := writeFatCell(relocFat2Lba, relocNewRoot, (relocNewFat2 & sd.FAT32_RESERVED_MASK) | (relocCell2Fat1 & sd.FAT32_ENTRY_MASK))
+    if bLanded
+        bLanded := writeFatCell(relocFat1Lba, sd.ROOT_CLUSTER, (relocCell2Fat1 & sd.FAT32_RESERVED_MASK) | FAT_BAD_CLUSTER_MARK)
+    if bLanded
+        bLanded := writeFatCell(relocFat2Lba, sd.ROOT_CLUSTER, (relocCell2Fat2 & sd.FAT32_RESERVED_MASK) | FAT_BAD_CLUSTER_MARK)
+    if bLanded
+        bLanded := patchBootSector(relocVbrLba, @saveBuffer)
+    if bLanded AND relocBkLba <> 0
+        bLanded := patchBootSector(relocBkLba, @bkSaveBuffer)
+
+PRI relocatedRootChecks() | status, handle, written, rootLba, dirSec, dotdot, pLabel, bOk
+' Mount the moved root and use it. Every check is scored whatever the mount returned, so a
+' refused mount reads as failed checks rather than a short record. Ends unmounted, with the
+' file and directory it made deleted.
+'
+' @local status - Most recent driver return code
+' @local handle - The new file's handle
+' @local written - Bytes written to the new file
+' @local rootLba - First sector of the moved root
+' @local dirSec - The calling cog's directory sector, as the driver reports it
+' @local dotdot - The first cluster the new directory's '..' entry holds, -1 when unread
+' @local pLabel - The label the mount should report
+' @local bOk - A check's combined result
+
+    rootLba := relocDataLba + (relocNewRoot - sd.ROOT_CLUSTER) * relocClusSectors
+    utils.startTest(@"A root directory away from cluster 2 mounts and serves the root")
+    utils.setCheckCountPerTest(14)
+
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(status, @"mount() of a volume whose BPB names another root cluster", sd.SUCCESS)
+
+    ' The boot sector's label field was changed by the move, so the label must come from the
+    ' moved root's label entry. A root without one leaves the boot sector's.
+    pLabel := labelEntryIn(@rootSaveBuffer)
+    if pLabel == 0
+        pLabel := @vbrOnlyLabel
+        debug("  label branch: the root holds no label entry, the boot sector's label is expected")
+    else
+        debug("  label branch: the root's label entry found, it is the label expected")
+    utils.evaluateSubBool(utils.bytesEqual(sd.volumeLabel(), pLabel, sd.SFN_TOTAL_LEN), @"volumeLabel() is the moved root's label entry", true)
+    utils.evaluateSubValue(sd.debugGetRootSec(), @"the root's first sector is the moved cluster's", rootLba)
+    utils.evaluateSubBool(dirListsName(@"/", @relocMarkFile), @"openDirectory(/) lists the file made before the move", true)
+    utils.evaluateSubBool(fileHolds(@relocMarkFile, @relocMarkText), @"the file made before the move reads back", true)
+
+    written := -1
+    handle := sd.createFileNew(@relocNewFile)
+    if handle >= 0
+        written := sd.writeHandle(handle, @relocNewText, strsize(@relocNewText))
+        sd.closeFileHandle(handle)
+    bOk := written == strsize(@relocNewText)
+    if bOk
+        bOk := fileHolds(@relocNewFile, @relocNewText)
+    utils.evaluateSubBool(bOk, @"a file made in the moved root reads back", true)
+    utils.evaluateSubBool(clusterHoldsEntry(rootLba, relocClusSectors, @relocNewName83), @"the new file's entry is in the moved root's cluster (raw)", true)
+
+    status := sd.newDirectory(@relocNewDir)
+    utils.evaluateSubValue(status, @"newDirectory() in the moved root", sd.SUCCESS)
+
+    ' A first-level directory's '..' holds cluster 0 for the root "even for FAT32 volumes"
+    ' (fatgen103), wherever the root's own cluster is
+    dotdot := -1
+    dirSec := 0
+    if sd.changeDirectory(@relocNewDir) == sd.SUCCESS
+        dirSec := sd.debugGetDirSec()
+    if dirSec <> 0
+        if sd.readSectorRaw(dirSec, @sectorBuffer) == sd.SUCCESS
+            if sectorBuffer[sd.DIR_ENTRY_SIZE] == "." AND sectorBuffer[sd.DIR_ENTRY_SIZE + 1] == "."
+                dotdot := utils.rd16(@sectorBuffer, sd.DIR_ENTRY_SIZE + sd.DE_CLUS_HI_OFFSET) << 16 | utils.rd16(@sectorBuffer, sd.DIR_ENTRY_SIZE + sd.DE_CLUS_LO_OFFSET)
+    utils.evaluateSubValue(dotdot, @"the new directory's .. holds cluster 0 (raw)", 0)
+
+    dirSec := 0
+    if sd.changeDirectory(@"..") == sd.SUCCESS
+        dirSec := sd.debugGetDirSec()
+    utils.evaluateSubValue(dirSec, @"changeDirectory(..) from it returns to the moved root", rootLba)
+    utils.evaluateSubBool(dirListsName(@".", @relocMarkFile), @"openDirectory(.) there lists the file made before the move", true)
+    utils.evaluateSubValue(sd.freeSpace(), @"freeSpace() counts the moved root, the new file and the new directory in use", relocFreeBefore - RELOC_CLUSTERS_TAKEN * relocClusSectors)
+
+    status := sd.unmount()
+    if status == sd.SUCCESS
+        status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(status, @"unmount() and mount() again", sd.SUCCESS)
+    utils.evaluateSubBool(fileHolds(@relocNewFile, @relocNewText), @"after the remount the new file reads back", true)
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+
+    sd.deleteFile(@relocNewFile)
+    sd.changeDirectory(@"/")
+    sd.deleteFile(@relocNewDir)
+    sd.unmount()
+
+PRI restoreRelocatedRoot() | status, rootSec, bOk
+' Put back everything relocateRoot() changed, prove it, and take the marker file off the
+' card. Runs whether or not the move or the checks succeeded: every write puts back a value
+' read before the move began. The copy left in the moved-to cluster is not restored; that
+' cluster is free again once its FAT cells are.
+'
+' @local status - Most recent driver return code
+' @local rootSec - The restored volume's root sector, as the driver reports it
+' @local bOk - A check's combined result
+
+    utils.startTest(@"The card is restored after the root-move case")
+    utils.setCheckCountPerTest(6)
+
+    bOk := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    if bOk
+        bOk := restoreSector(relocVbrLba, @saveBuffer)
+    utils.evaluateSubBool(bOk, @"boot sector restored", true)
+
+    bOk := true
+    if relocBkLba <> 0
+        bOk := restoreSector(relocBkLba, @bkSaveBuffer)
+    utils.evaluateSubBool(bOk, @"backup boot sector restored", true)
+
+    ' Every cell is written back even when an earlier one failed: the call is the left operand
+    bOk := writeFatCell(relocFat1Lba, sd.ROOT_CLUSTER, relocCell2Fat1)
+    bOk := writeFatCell(relocFat2Lba, sd.ROOT_CLUSTER, relocCell2Fat2) AND bOk
+    bOk := writeFatCell(relocFat1Lba, relocNewRoot, relocNewFat1) AND bOk
+    bOk := writeFatCell(relocFat2Lba, relocNewRoot, relocNewFat2) AND bOk
+    utils.evaluateSubBool(bOk, @"the FAT cells of cluster 2 and the moved-to cluster restored in both FATs", true)
+    utils.evaluateSubBool(restoreSector(relocDataLba, @rootSaveBuffer), @"the root's first sector restored", true)
+
+    rootSec := 0
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if status == sd.SUCCESS
+        rootSec := sd.debugGetRootSec()
+    utils.evaluateSubValue(rootSec, @"the restored volume mounts with its root at cluster 2", relocDataLba)
+    bOk := fileHolds(@relocMarkFile, @relocMarkText)
+    if bOk
+        bOk := sd.freeSpace() == relocFreeBefore
+    utils.evaluateSubBool(bOk, @"the marker reads back and freeSpace() is as before the move", true)
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+
+    sd.deleteFile(@relocMarkFile)
+    sd.unmount()
+
+PRI findFreeCluster(fatLba, clusters) : freeClstr | cell, lastCell, loadedSector
+' The first cluster after cluster 2 whose FAT cell reads free, searching no further than
+' RELOC_SCAN_CELLS cells or the volume's last cluster.
+'
+' @param fatLba - First sector of the FAT to search
+' @param clusters - Data clusters of the volume
+' @returns freeClstr - The free cluster, or 0 when none was found or a FAT read failed
+' @local cell - The cell being examined
+' @local lastCell - The last cell searched
+' @local loadedSector - The FAT sector (relative to fatLba) in sectorBuffer; -1 for none
+
+    freeClstr := 0
+    loadedSector := -1
+    lastCell := (clusters + 1) <# (RELOC_SCAN_CELLS - 1)
+    if lastCell > sd.ROOT_CLUSTER
+        repeat cell from sd.ROOT_CLUSTER + 1 to lastCell
+            if cell / sd.FAT_ENTRIES_PER_SECTOR <> loadedSector
+                if sd.readSectorRaw(fatLba + cell / sd.FAT_ENTRIES_PER_SECTOR, @sectorBuffer) <> sd.SUCCESS
+                    quit
+                loadedSector := cell / sd.FAT_ENTRIES_PER_SECTOR
+            if (utils.rd32(@sectorBuffer, (cell // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES) & sd.FAT32_ENTRY_MASK) == 0
+                freeClstr := cell
+                quit
+
+PRI readFatCell(fatLba, cell) : cellValue, status
+' Read one FAT cell raw, all 32 bits.
+'
+' @param fatLba - First sector of the FAT
+' @param cell - The cell (cluster number) to read
+' @returns cellValue - The cell's contents; 0 when the read failed
+' @returns status - The sector read's return code
+
+    cellValue := 0
+    status := sd.readSectorRaw(fatLba + cell / sd.FAT_ENTRIES_PER_SECTOR, @sectorBuffer)
+    if status == sd.SUCCESS
+        cellValue := utils.rd32(@sectorBuffer, (cell // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES)
+
+PRI writeFatCell(fatLba, cell, cellValue) : bWritten | readBack, status
+' Write one FAT cell raw, all 32 bits, and read it back.
+'
+' @param fatLba - First sector of the FAT
+' @param cell - The cell (cluster number) to write
+' @param cellValue - The 32-bit value to write
+' @returns bWritten - TRUE when the cell reads back as written
+' @local readBack - The cell as read back
+' @local status - Most recent raw-I/O return code
+
+    status := sd.readSectorRaw(fatLba + cell / sd.FAT_ENTRIES_PER_SECTOR, @sectorBuffer)
+    if status == sd.SUCCESS
+        utils.wr32(@sectorBuffer, (cell // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES, cellValue)
+        status := sd.writeSectorRaw(fatLba + cell / sd.FAT_ENTRIES_PER_SECTOR, @sectorBuffer)
+    readBack := 0
+    if status == sd.SUCCESS
+        readBack, status := readFatCell(fatLba, cell)
+    bWritten := status == sd.SUCCESS AND readBack == cellValue
+
+PRI patchBootSector(lba, pOriginal) : bWritten
+' Write a boot sector that names the moved root: the original with BPB_RootClus set to the
+' moved-to cluster and its label field set to vbrOnlyLabel. Read back to prove it landed.
+'
+' @param lba - The boot sector's LBA (the VBR or its backup)
+' @param pOriginal - The sector as found
+' @returns bWritten - TRUE when the patched sector reads back naming the moved root
+
+    bytemove(@sectorBuffer, pOriginal, sd.SECTOR_SIZE)
+    utils.wr32(@sectorBuffer, BPB_ROOT_CLUSTER_OFFSET, relocNewRoot)
+    bytemove(@sectorBuffer + BS_VOL_LABEL_OFFSET, @vbrOnlyLabel, sd.SFN_TOTAL_LEN)
+    bWritten := sd.writeSectorRaw(lba, @sectorBuffer) == sd.SUCCESS
+    if bWritten
+        bWritten := sd.readSectorRaw(lba, @sectorBuffer) == sd.SUCCESS
+    if bWritten
+        bWritten := utils.rd32(@sectorBuffer, BPB_ROOT_CLUSTER_OFFSET) == relocNewRoot
+
+PRI restoreSector(lba, pOriginal) : bRestored
+' Write a sector back as it was found, and prove it by reading it back.
+'
+' @param lba - The sector's LBA
+' @param pOriginal - The sector as found
+' @returns bRestored - TRUE when the sector reads back byte for byte as found
+
+    bRestored := sd.writeSectorRaw(lba, pOriginal) == sd.SUCCESS
+    if bRestored
+        bRestored := sd.readSectorRaw(lba, @sectorBuffer) == sd.SUCCESS
+    if bRestored
+        bRestored := utils.bytesEqual(@sectorBuffer, pOriginal, sd.SECTOR_SIZE)
+
+PRI labelEntryIn(pSector) : pLabel | idx, pEntry
+' Find a live volume-label entry in one directory sector, as the driver's mount scan does.
+'
+' @param pSector - The directory sector
+' @returns pLabel - The label entry (its first 11 bytes are the label), or 0 when there is none
+' @local idx - Entry index within the sector
+' @local pEntry - The entry being examined
+
+    pLabel := 0
+    repeat idx from 0 to sd.DIR_ENTRIES_PER_SECTOR - 1
+        pEntry := pSector + idx * sd.DIR_ENTRY_SIZE
+        if BYTE[pEntry] == 0
+            quit
+        if BYTE[pEntry] <> sd.DIR_ENTRY_DELETED AND BYTE[pEntry + sd.DE_ATTR_OFFSET] == sd.ATTR_VOLUME_ID
+            pLabel := pEntry
+            quit
+
+PRI dirListsName(pPath, pName) : bFound | handle
+' Enumerate a directory through the driver and look for one name.
+'
+' @param pPath - The directory to open ("/" for the root, "." for the current directory)
+' @param pName - The 8.3 name to look for, as fileName() returns it
+' @returns bFound - TRUE when the enumeration returned the name
+' @local handle - The directory handle
+
+    bFound := false
+    handle := sd.openDirectory(pPath)
+    if handle >= 0
+        repeat while sd.readDirectoryHandle(handle) <> 0
+            if strcomp(sd.fileName(), pName)
+                bFound := true
+                quit
+        sd.closeDirectoryHandle(handle)
+
+PRI fileHolds(pName, pText) : bHolds | handle, textLen
+' Open a file through the driver and compare its whole content with a string.
+'
+' @param pName - The file's path
+' @param pText - The content it should hold (the string, without its terminator)
+' @returns bHolds - TRUE when the file holds exactly that text
+' @local handle - The file's handle
+' @local textLen - Length of the expected text
+
+    bHolds := false
+    textLen := strsize(pText)
+    handle := sd.openFileRead(pName)
+    if handle >= 0
+        bytefill(@sectorBuffer, 0, sd.SECTOR_SIZE)
+        if sd.readHandle(handle, @sectorBuffer, sd.SECTOR_SIZE) == textLen
+            bHolds := utils.bytesEqual(@sectorBuffer, pText, textLen)
+        sd.closeFileHandle(handle)
+
+PRI clusterHoldsEntry(firstLba, sectorCount, pName83) : bFound | sector, idx
+' Look for a live directory entry by its 11-byte name in a run of sectors, raw.
+'
+' @param firstLba - First sector to search
+' @param sectorCount - Sectors to search
+' @param pName83 - The name as a directory entry holds it (11 bytes, space padded)
+' @returns bFound - TRUE when an entry carries the name
+' @local sector - The sector being searched
+' @local idx - Entry index within it
+
+    bFound := false
+    repeat sector from firstLba to firstLba + sectorCount - 1
+        if sd.readSectorRaw(sector, @sectorBuffer) <> sd.SUCCESS
+            quit
+        repeat idx from 0 to sd.DIR_ENTRIES_PER_SECTOR - 1
+            if utils.bytesEqual(@sectorBuffer + idx * sd.DIR_ENTRY_SIZE, pName83, sd.SFN_TOTAL_LEN)
+                bFound := true
+                quit
+        if bFound
+            quit
+
 #ifdef COGMAP_NEG
 PRI cogMapNegative() | started
 ' The cog-map guard's refusal, shown once on silicon. Cog NEG_PROBE_COG is occupied through
@@ -829,36 +1996,6 @@ PRI stackOverflowNegative() | pEndMark
     LONG[pEndMark] := !LONG[pEndMark]                   ' the end mark, and only that long
     utils.evaluateSingleValue(sd.sync(), @"sync() after the end mark is broken", sd.SUCCESS)
 #endif
-
-PRI rd32(pBuf, offset) : longValue
-' Little-endian 32-bit read, byte-assembled (no alignment assumption).
-'
-' @param pBuf - Pointer to the sector buffer holding the field
-' @param offset - Byte offset of the field within that buffer
-' @returns longValue - The four bytes at offset, assembled little-endian
-
-    longValue := BYTE[pBuf][offset] | BYTE[pBuf][offset+1] << 8 | BYTE[pBuf][offset+2] << 16 | BYTE[pBuf][offset+3] << 24
-
-PRI wr32(pBuf, offset, longValue)
-' Little-endian 32-bit write, byte-assembled (no alignment assumption).
-'
-' @param pBuf - Pointer to the sector buffer holding the field
-' @param offset - Byte offset of the field within that buffer
-' @param longValue - The 32-bit value to store little-endian at offset
-
-    BYTE[pBuf][offset]   := longValue
-    BYTE[pBuf][offset+1] := longValue >> 8
-    BYTE[pBuf][offset+2] := longValue >> 16
-    BYTE[pBuf][offset+3] := longValue >> 24
-
-PRI rd16(pBuf, offset) : wordValue
-' Little-endian 16-bit read, byte-assembled (no alignment assumption).
-'
-' @param pBuf - Pointer to the sector buffer holding the field
-' @param offset - Byte offset of the field within that buffer
-' @returns wordValue - The two bytes at offset, assembled little-endian
-
-    wordValue := BYTE[pBuf][offset] | BYTE[pBuf][offset+1] << 8
 
 con { license }
 

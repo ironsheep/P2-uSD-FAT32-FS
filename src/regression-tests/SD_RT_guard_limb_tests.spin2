@@ -36,7 +36,7 @@
 ''               because they name WHICH guard fired regardless of what any caller does
 ''               with the code.
 ''
-''               GUARD 1b -- do_write_h()'s twin (h_sector[handle] < root_sec). Reached
+''               GUARD 1b -- do_write_h()'s twin (h_sector[handle] < data_sec). Reached
 ''               by fabricating a PC-written cluster-0 empty file (established idiom,
 ''               see SD_RT_file_ops_tests' makeClusterZeroFile) and substituting the
 ''               freshly-allocated first cluster's sector, right where the real
@@ -417,7 +417,7 @@ PRI guard1fsGroup() | handle, status, refusedBefore, orphan, freeBefore, bLeaked
 
 
 '' -------------------------------------------------------------------------------------
-'' Guard 1b -- do_write_h()'s twin (h_sector[handle] < root_sec), reached by
+'' Guard 1b -- do_write_h()'s twin (h_sector[handle] < data_sec), reached by
 '' substituting the freshly-allocated first cluster's sector on a fabricated
 '' PC-written cluster-zero file, right where the allocator's real answer is assigned
 '' -------------------------------------------------------------------------------------
@@ -472,7 +472,7 @@ PRI guard1bGroup() | handle, bytesWritten, result, status, lazyOrphan, hiddenB, 
     utils.evaluateBool(result, @"fixture fabricated", true)
 
     if result
-        ' The fabrication hides the cluster createFileNew() gave this file, and the patch is
+        ' The fabrication hides the cluster the fixture's first byte gave this file, and the patch is
         ' never restored here: the append gives the entry a new cluster, and the delete
         ' below frees that one. The hidden cluster is reached by no entry, so it is
         ' asserted and returned at the end of the group. Its number is the one the patch
@@ -627,10 +627,12 @@ PRI guard3Group() | handle, status, orphan, freeBefore, bLeaked
 '' deliberately holds no sd reference).
 '' -------------------------------------------------------------------------------------
 PRI makeClusterZeroFile(pName, pSfn) : bOk | rootSec, secIdx, entryOfs, pEntry, bDone
-' Fabricate what a PC writes for an empty file: a directory entry whose first-cluster
-' words are 0. createFileNew() allocates a real cluster, so the entry is patched RAW --
-' readSectorRaw, zero DE_CLUS_HI/LO, writeSectorRaw -- behind the filesystem's back, then
-' setTestInvalidateCaches() forces the driver to re-read the patched entry from the card.
+' Fabricate what a PC writes for an empty file that once had data: a directory entry whose
+' first-cluster words are 0 while its cluster is still allocated. createFileNew() leaves the
+' entry at cluster 0, so one byte is written first to give the file a real cluster; the
+' entry is then patched RAW -- readSectorRaw, zero DE_CLUS_HI/LO and the size,
+' writeSectorRaw -- behind the filesystem's back, then setTestInvalidateCaches() forces the
+' driver to re-read the patched entry from the card.
 
     bOk := false
     czSec := -1
@@ -638,6 +640,7 @@ PRI makeClusterZeroFile(pName, pSfn) : bOk | rootSec, secIdx, entryOfs, pEntry, 
     secIdx := sd.createFileNew(pName)
     if secIdx < 0
         return
+    sd.writeHandle(secIdx, @wrBuf, 1)                                           ' the first write allocates the cluster the patch hides
     sd.closeFileHandle(secIdx)
 
     rootSec := sd.debugGetRootSec()
@@ -662,6 +665,7 @@ PRI makeClusterZeroFile(pName, pSfn) : bOk | rootSec, secIdx, entryOfs, pEntry, 
     czOrigLo := WORD[@sectorBuffer + czOfs + sd.DE_CLUS_LO_OFFSET]
     WORD[@sectorBuffer + czOfs + sd.DE_CLUS_HI_OFFSET] := 0
     WORD[@sectorBuffer + czOfs + sd.DE_CLUS_LO_OFFSET] := 0
+    LONG[@sectorBuffer + czOfs + sd.DE_FILESIZE_OFFSET] := 0                    ' an empty file, as a PC leaves one
     if sd.writeSectorRaw(czSec, @sectorBuffer) < 0
         czSec := -1
         return
@@ -756,10 +760,10 @@ PRI nextFreeCluster(fromCluster) : cluster | limit
 ' The first cluster at or after fromCluster whose FAT1 cell reads free on the card.
 '
 ' @param fromCluster - Where the search starts
-' @returns cluster - That cluster, or -1 when none lies before the end of the FAT or a
+' @returns cluster - That cluster, or -1 when none lies before the end of the volume or a
 '                    FAT sector cannot be read
 
-    limit := sd.debugGetSecPerFat() << 7
+    limit := sd.debugGetTotalClusters() + sd.ROOT_CLUSTER                       ' one past the volume's last cluster
     cluster := fromCluster
     repeat while cluster < limit
         if sd.readSectorRaw(sd.debugGetFatSec() + (cluster >> 7), @fatScratch) <> sd.SUCCESS
@@ -780,7 +784,7 @@ PRI nextAllocation() : cluster | hint
 ' @returns cluster - The predicted cluster, or -1 when the FAT or FSInfo cannot be read
 
     hint := fsInfoLong(FSI_NEXT_FREE_OFFSET)
-    if hint < 2 OR hint +>= sd.debugGetSecPerFat() << 7                         ' the allocator's own sanity test on the hint
+    if hint < 2 OR hint +>= sd.debugGetTotalClusters() + sd.ROOT_CLUSTER        ' the allocator's own sanity test on the hint
         hint := 2
     cluster := nextFreeCluster(hint)
     if cluster < 0

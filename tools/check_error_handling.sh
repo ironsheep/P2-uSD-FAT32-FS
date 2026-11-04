@@ -116,7 +116,7 @@ WATCHED='writeSector|readSector|allocateCluster|searchDirectory'
 # match `writeSectors(`, so a multi-block path can lack a guard
 # the single-block path carries. Where an API has a batched sibling,
 # both belong in every list that names either.
-PROPAGATE='writeSector|writeSectors|readSector|readSectors|allocateCluster|freeClusterChain|clearCluster|flushHandleBuffer|readNextSector'
+PROPAGATE='writeSector|writeSectors|readSector|readSectors|allocateCluster|freeClusterChain|clearCluster|flushHandleBuffer|readNextSector|prepareNewEntry|prepareEntrySlot|dropAddedCluster|chainNext|checkEntryCluster|commitFatSector|findVolumeLabel|findRootFreeSlot|checkDirGrowth|findLfnRun|markLfnRun|deleteLfnEntries'
 
 # ---------------------------------------------------------------------------
 # ALLOWLIST — legitimate predicates, exempt from rule 4.
@@ -373,13 +373,14 @@ echo ""
 if [[ "$total" -eq 0 ]]; then
     echo -e "  ${GREEN}Every fallible call site consumes its status, and no method mixes a boolean with a status code.${NC}"
 else
-    for rule in R1 R2 R3 R4 R5; do
+    for rule in R1 R2 R3 R4 R5 R6; do
         case "$rule" in
             R1) hdr="Discarded status" ;;
             R2) hdr="Unchecked allocateCluster() result" ;;
             R3) hdr="searchDirectory() failure signal not consulted" ;;
             R4) hdr="Boolean and status code in one return" ;;
             R5) hdr="Fallible call tested as a boolean -- real error code discarded" ;;
+            R6) hdr="Literal code substituted for a captured status" ;;
         esac
         n=$(grep -c $'\t'"$rule"$'\t' "$TMP/findings.txt" || true)
         [[ "$n" -eq 0 ]] && continue

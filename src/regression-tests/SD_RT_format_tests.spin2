@@ -6,7 +6,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JAN 2026
-''   Updated.... 12 AUG 2026
+''   Updated.... 03 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -62,15 +62,164 @@ CON
     ' rather than left to the file header as an unchecked instruction.
     MIN_CARD_SECTORS    = 131_072    ' 64 MB
 
-' Enable full driver features for format testing
+    ' The volume the fsck and audit groups run on. A full pass reads both FATs and walks the
+    ' directory tree, so its time follows the volume's size, not the test's purpose: about
+    ' 69.6 s over the 8 GB card's 1,897,594 clusters. These groups therefore reformat the
+    ' card as a volume of 1,048,576 sectors (512 MB). At 8 sectors per cluster that is 130,812
+    ' clusters (FATs of 1,024 sectors each, data region at partition start + 2,080), above the
+    ' 65,541 that the formatter requires of a FAT32 volume, and a full pass over it is about 4.8 s
+    ' (69.6 s x 130,812 / 1,897,594), whatever the card. Every sector the groups plant is
+    ' addressed from the boot sector they read back, so none depends on the volume's size.
+    ' A volume of TOO_SMALL_VOLUME_SECTORS holds 49,898 clusters, too few for FAT32.
+    SMALL_VOLUME_SECTORS     = 1_048_576
+    TOO_SMALL_VOLUME_SECTORS = 400_000
+
+    ' fsck geometry group: the VBR fields it corrupts (FAT32 specification offsets), the
+    ' sectors-per-FAT it plants (twice it wraps to 0 in 32 bits), and the longest an audit or
+    ' fsck run may take before the group gives up on it: 20 s, over four times the 4.8 s a
+    ' full pass takes. Six runs walk the whole volume (the geometry group's second case, the
+    ' moved root, the spec-valid volume, the planted tree, the partition-type control and the
+    ' chain-walk case); the other runs refuse the volume at its boot records and take a card
+    ' initialisation each, about 1.5 s.
+    ' The suite's time, in seconds (estimates from the 8 GB card's measured 69.6 s whole-card
+    ' audit and 14 s format):
+    '   two whole-card formats              2 x 14   = 28
+    '   small-volume formats, made          6 x 1.5  =  9   (the 512 MB volume, the 65,541-
+    '                                                         cluster one, the two label ones,
+    '                                                         and the refused-size pair)
+    '   six full passes                     6 x 4.8  = 29
+    '   twenty refusing runs                20 x 1.5 = 30
+    '   the rest of the suite                         about 21
+    '   expected                                      about 117
+    ' With every full pass at its 20 s limit the six passes cost 120 instead of 29, so the worst
+    ' case is about 208, inside the 210 s tools/run_regression.sh gives the suite. A pass at its
+    ' limit is itself a failure the suite reports, so the worst case is a failing run, not a
+    ' passing one.
+    BPB_TOTAL_SECTORS_OFFSET = $20
+    BPB_FAT_SIZE_OFFSET      = $24
+    CORRUPT_FAT_SECTORS      = $8000_0000
+    AUDIT_LIMIT_MS           = 20_000
+    AUDIT_LINE_MAX           = 160                       ' longest audit line printed whole
+
+    ' fsck moved-root group: the boot-sector fields it reads or patches, the FAT values it
+    ' writes, and the cluster the root moves to (a fresh format leaves cluster 3 free)
+    BPB_SEC_PER_CLUS_OFFSET  = $0D
+    BPB_RESERVED_OFFSET      = $0E
+    BPB_ROOT_CLUSTER_OFFSET  = $2C
+    BPB_BACKUP_BOOT_OFFSET   = $32
+    FAT_BAD_CLUSTER_MARK     = $0FFF_FFF7                ' FAT32 bad-cluster mark: just below the end-of-chain marks
+    FAT_CELL_BYTES           = 4
+    MOVED_ROOT_CLUSTER       = 3
+
+    ' fsck conformance group: more boot-sector fields, the sector an FSInfo copy is moved to,
+    ' the FAT[0] / FAT[1] values a spec-valid volume carries, and a FAT cell planted in FAT2
+    BPB_NUM_FATS_OFFSET      = $10
+    BPB_MEDIA_OFFSET         = $15
+    BPB_EXT_FLAGS_OFFSET     = $28
+    BPB_FSINFO_OFFSET        = $30
+    ALT_FSINFO_SECTOR        = 2                         ' a reserved sector a fresh format leaves empty
+    LEGAL_MEDIA_BYTE         = $F9                       ' legal ($F0 and $F8-$FF), neither of the two values the formatter writes
+    FAT0_FOR_MEDIA           = $0FFF_FFF9                ' FAT[0] for that media byte
+    FAT1_STATE_CLEAR         = $03FF_FFFF                ' FAT[1] with the clean-shutdown and no-disk-error bits both 0
+    EXT_FLAGS_ONE_FAT        = $0081                     ' mirroring disabled, FAT 1 active
+    PLANTED_FAT2_CELL        = 100                       ' a FAT2 cell planted to differ from FAT1
+
+    ' fsck conformance group: the boot-sector fields planted one at a time (the driver's mount
+    ' refuses each), and the attribute byte of a planted file
+    BPB_BYTES_PER_SEC_OFFSET = $0B
+    BPB_ROOT_ENTRIES_OFFSET  = $11
+    BPB_TOTAL_SEC_16_OFFSET  = $13
+    BPB_FAT_SIZE_16_OFFSET   = $16
+    BPB_FS_VERSION_OFFSET    = $2A
+    ATTR_ARCHIVE_BIT         = $20
+    BPB_LABEL_OFFSET         = $47                       ' BS_VolLab, 11 bytes, in both boot sectors
+    BPB_EXT_BOOT_SIG_OFFSET  = $42                       ' BS_BootSig
+    BPB_VOLUME_SERIAL_OFFSET = $43                       ' BS_VolID, then BS_VolLab and BS_FilSysType: 4 + 11 + 8 bytes
+    BPB_BOOT_FIELDS_BYTES    = 23
+    ADVISORY_HIDDEN_SECTORS  = 12345                     ' neither 0 nor the partition start
+
+    ' Boot sector group: the fields the formatter writes that no other group reads, the values it
+    ' writes in them, and the FSInfo areas it leaves zero
+    BPB_OEM_OFFSET           = $03                       ' BS_OEMName, 8 bytes
+    BPB_SEC_PER_TRACK_OFFSET = $18
+    BPB_NUM_HEADS_OFFSET     = $1A
+    BPB_HIDDEN_OFFSET        = $1C
+    BPB_RESERVED12_OFFSET    = $34                       ' BPB_Reserved, 12 bytes
+    BPB_RESERVED12_BYTES     = 12
+    BPB_DRIVE_NUM_OFFSET     = $40
+    BPB_RESERVED1_OFFSET     = $41
+    BPB_FS_TYPE_OFFSET       = $52                       ' BS_FilSysType, 8 bytes
+    BOOT_SEC_PER_TRACK       = 63
+    BOOT_NUM_HEADS           = 255
+    BOOT_DRIVE_NUM           = $80
+    BOOT_JUMP_BYTES          = $0090_58EB                ' EB 58 90, first byte lowest
+    FSI_RESERVED1_OFFSET     = 4                         ' FSI_Reserved1, 480 bytes
+    FSI_RESERVED1_BYTES      = 480
+    FSI_FREE_COUNT_OFFSET    = 488
+    FSI_NEXT_FREE_OFFSET     = 492
+    FSI_RESERVED2_OFFSET     = 496                       ' FSI_Reserved2, 12 bytes
+    FSI_RESERVED2_BYTES      = 12
+    FSI_NEXT_FREE_WRITTEN    = 3                         ' the hint the formatter writes: the cluster after the root's
+
+    ' Cluster-size table of the formatter, by the volume's sector count
+    SPC_UP_TO_8GB            = 16_777_216                ' sectors; volumes up to this use 8 sectors per cluster
+    SPC_UP_TO_16GB           = 33_554_432                ' ... up to this 16
+    SPC_UP_TO_32GB           = 67_108_864                ' ... up to this 32, above it 64
+
+    ' The smallest FAT32 volume the formatter makes. It keeps the cluster count 16 clear of the
+    ' 65,525 boundary, so at least 65,541 clusters; at 8 sectors per cluster the FATs are 514
+    ' sectors each (the FAT is sized from (sectors - 32) / 8 = 65,670 cells), the reserved area
+    ' is 36 sectors (32 plus 4 so that 36 + 2 x 514 = 1,064 is a multiple of 8), and the volume
+    ' is 1,064 + 65,541 x 8 = 525,392 sectors. One sector short of it holds 65,540 clusters.
+    MIN_CLUSTER_VOLUME_SECTORS   = 525_392
+    BELOW_CLUSTER_VOLUME_SECTORS = 525_391
+    MIN_FAT32_CLUSTER_COUNT      = 65_541
+    MIN_CLUSTER_RESERVED         = 36                        ' the reserved sectors that volume gets
+
+    ' fsck chain-walk case: the root entries and FAT cells it plants, in the first FAT sector
+    CHAIN_LINK_ONE_CLUSTER   = 10                        ' its cell holds 1, a reserved value
+    CHAIN_LINK_ZERO_CLUSTER  = 11                        ' its cell holds 0, a free cell
+    CHAIN_PAST_CLUSTER       = 12                        ' its cell names a cluster beyond the volume
+    CHAIN_CYCLE_CLUSTER      = 13                        ' 13 -> 14 -> 13
+    CHAIN_CYCLE_NEXT         = 14
+    CHAIN_SHARE_CLUSTER      = 15                        ' 15 -> 16 -> end
+    CHAIN_SHARED_CLUSTER     = 16                        ' the cluster two files reach
+    CHAIN_SHARE_B_CLUSTER    = 17                        ' 17 -> 16
+    CHAIN_LOST_CLUSTER       = 19                        ' allocated and reached by no entry
+    CHAIN_BAD_CLUSTER        = 20                        ' marked bad and reached by no entry
+    CHAIN_PAST_BEYOND        = 8                         ' how far past the last cluster the planted link points
+    CHAIN_SIZE_NO_CLUSTER    = 100                       ' size of the entry that has no first cluster
+    CHAIN_FLAG_SIZE_NO_CLUS  = %000001                   ' auditChainFlags: the lines the case looks for
+    CHAIN_FLAG_UNTERM_ONE    = %000010
+    CHAIN_FLAG_UNTERM_ZERO   = %000100
+    CHAIN_FLAG_LEAVES        = %001000
+    CHAIN_FLAG_XLINK_CYCLE   = %010000
+    CHAIN_FLAG_XLINK_SHARED  = %100000
+    CHAIN_FLAG_SHORT_CHAIN   = %1000000
+    CHAIN_FLAG_ZERO_SIZE     = %10000000
+    CHAIN_FLAG_LONG_CHAIN    = %100000000
+    CHAIN_ALL_FLAGS          = %111111111
+    CHAIN_SHORT_CLUSTER      = 22                        ' size 5000 (two 4 KB clusters needed), a chain of one cluster
+    CHAIN_SHORT_SIZE         = 5000
+    CHAIN_ZERO_CLUSTER       = 23                        ' size 0 and a first cluster
+    CHAIN_LONG_CLUSTER       = 24                        ' size 1 (one cluster needed), a chain of two: 24 -> 25 -> end
+    CHAIN_LONG_NEXT          = 25
+
+' Enable full driver features for format testing. The read-fault hooks the audit cases use
+' (setTestFailReadAfter, clearTestErrors) live behind SD_INCLUDE_TEST_HOOKS, which SD_INCLUDE_ALL
+' does not enable.
 ' Uncomment SD_INCLUDE_STACK_CHECK to measure worker cog stack depth
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_ALL
+#define SD_INCLUDE_TEST_HOOKS
 #elseifdef __FLEXSPIN__
 #define SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_ALL
+#define SD_INCLUDE_TEST_HOOKS
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
 #else
 #pragma exportdef SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
 #define SD_INCLUDE_STACK_CHECK
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #endif
@@ -79,6 +228,7 @@ OBJ
 
     utils : "isp_rt_utilities"
     fmt   : "isp_format_utility"
+    fsck  : "isp_fsck_utility"                  ' read-only audit of a corrupt boot sector
     sd    : "micro_sd_fat32_fs"
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
 
@@ -91,6 +241,97 @@ VAR
     LONG    sectorsPerFat
     LONG    totalSectors
     LONG    partitionStart
+    LONG    auditSawFatTooBig                   ' the audit printed its sectors-per-FAT refusal
+    LONG    auditSawClamp                       ' the audit printed its cluster-count-beyond-the-FAT error
+    LONG    auditSawComplete                    ' the audit printed its summary marker
+    LONG    auditSawRootPass                    ' the audit passed its root-cluster check
+    LONG    auditSawRootFail                    ' the audit failed its root-cluster check
+    LONG    auditSawRootCellOk                  ' pass 1 found the root cluster's FAT cell in use
+    LONG    auditSawOnlyTwo                     ' the engine refused a volume without two FATs
+    LONG    auditSawMirror                      ' pass 4 refused a volume with FAT mirroring disabled
+    LONG    auditSawMediaPass                   ' the media type check passed
+    LONG    auditSawMediaFail                   ' the media type check failed
+    LONG    auditSawFsiFail                     ' the FSInfo sector check failed
+    LONG    auditSawFsiOk                       ' pass 1 found the FSInfo signatures right
+    LONG    auditSawFat1Wrong                   ' pass 1 called FAT[1] wrong
+    LONG    auditSawFat1Ok                      ' pass 1 found FAT[1] right
+    LONG    auditSawRefused                     ' the engine refused the volume: "nothing is checked or repaired"
+    LONG    auditSawBytesUnsupported            ' the bytes-per-sector value was reported as legal but unsupported
+    LONG    auditSawStatusClean                 ' the verdict line STATUS: CLEAN
+    LONG    auditSawStatusUnsupported           ' the verdict line STATUS: UNSUPPORTED
+    LONG    auditSawStatusErrors                ' the verdict line STATUS: ERRORS REMAIN
+    LONG    auditSawNoteHidden                  ' a [NOTE] about the hidden sectors value
+    LONG    auditSawNoteBootSig                 ' a [NOTE] that the extended boot signature is absent
+    LONG    auditSawFailBootSig                 ' the extended-boot-signature check failed
+    LONG    auditSawInvalidMbr                  ' the engine reported an invalid MBR boot signature
+    LONG    auditSawMbrReadFailed               ' the engine reported that sector 0 could not be read
+    LONG    auditSawVbrReadFailed               ' the engine reported that the VBR could not be read
+    LONG    auditSawPass1                       ' the engine began pass 1
+    LONG    auditSawBadChain                    ' a chain was reported as reaching a bad cluster
+    LONG    auditSawDotWrong                    ' a directory's "." was reported wrong
+    LONG    auditSawDotDotWrong                 ' a directory's ".." was reported wrong
+    LONG    auditSawNoClus                      ' a directory with no first cluster was reported
+    LONG    auditSawFewClusters                 ' the engine refused a boot sector that describes fewer data clusters than a FAT32 volume has
+    LONG    auditChainFlags                     ' chain-walk case: which of the CHAIN_FLAG_ lines the engine printed
+    BYTE    rootPlanted[sd.SECTOR_SIZE]         ' chain-walk case: the root's first sector as planted
+    BYTE    customLabel[16]                     ' label group: the label handed to the formatter
+    BYTE    expectedLabel[12]                   ' label group: the 11 bytes the boot sectors must then hold
+    BYTE    fsiSave[sd.SECTOR_SIZE]             ' conformance group: the FSInfo sector as found
+    BYTE    rootSave[sd.SECTOR_SIZE]            ' conformance group: the root directory's first sector as found
+    BYTE    altSave[sd.SECTOR_SIZE]             ' conformance group: the sector the FSInfo copy is moved to, as found
+    BYTE    bkVbrSave[sd.SECTOR_SIZE]           ' moved-root group: the backup boot sector as found
+    BYTE    fat1Save[sd.SECTOR_SIZE]            ' moved-root group: FAT1 sector 0 as found
+    BYTE    fat2Save[sd.SECTOR_SIZE]            ' moved-root group: FAT2 sector 0 as found
+    BYTE    fat1Moved[sd.SECTOR_SIZE]           ' moved-root group: FAT1 sector 0 as the move wrote it
+    BYTE    fat2Moved[sd.SECTOR_SIZE]           ' moved-root group: FAT2 sector 0 as the move wrote it
+    BYTE    mbrSave[sd.SECTOR_SIZE]             ' partition-type and small-volume cases: the MBR as found
+    BYTE    mbrPlanted[sd.SECTOR_SIZE]          ' partition-type case: the MBR as planted
+    BYTE    bootPlanted[sd.SECTOR_SIZE]         ' cluster-floor case: the boot sector as planted
+
+DAT { audit output lines the geometry group looks for }
+
+needleFatTooBig BYTE    "larger than any FAT32 table", 0
+needleClamp     BYTE    "has cells for only", 0
+needleComplete  BYTE    "AUDIT COMPLETE", 0
+needleRootPass  BYTE    "[PASS] Root cluster", 0
+needleRootFail  BYTE    "[FAIL] Root cluster", 0
+needleRootCell  BYTE    "[OK] Root cluster FAT cell", 0
+needleOnlyTwo   BYTE    "only 2 are supported", 0
+needleMirror    BYTE    "FAT mirroring is disabled", 0
+needleMediaPass BYTE    "[PASS] Media type", 0
+needleMediaFail BYTE    "[FAIL] Media type", 0
+needleFsiFail   BYTE    "[FAIL] FSInfo", 0
+needleFsiOk     BYTE    "[OK] FSInfo signatures", 0
+needleFat1Wrong BYTE    "FAT[1] end-of-chain marker wrong", 0
+needleFat1Ok    BYTE    "[OK] FAT[1] EOC marker", 0
+needleRefused   BYTE    "nothing is checked or repaired", 0
+noNameText      BYTE    "NO NAME    ", 0                ' BS_VolLab of a volume with no label
+needleBytesUnsupported BYTE "[UNSUPPORTED] Bytes/sector", 0
+needleStatusClean BYTE  "STATUS: CLEAN", 0
+needleStatusUnsupported BYTE "STATUS: UNSUPPORTED", 0
+needleStatusErrors BYTE "STATUS: ERRORS REMAIN", 0
+needleNoteHidden BYTE   "[NOTE] Hidden sectors is", 0
+needleNoteBootSig BYTE  "[NOTE] Extended boot signature is absent", 0
+needleFailBootSig BYTE  "[FAIL] Extended boot sig", 0
+needleInvalidMbr BYTE   "Invalid MBR signature", 0
+needleMbrReadFailed BYTE "MBR (sector 0) read failed", 0
+needleVbrReadFailed BYTE "VBR read failed", 0
+needleShortChain BYTE   "chain too short", 0
+needleZeroSize  BYTE    "has size 0 but first cluster", 0
+needleLongChain BYTE    "[NOTE] Chain of LONGCHN.BIN", 0
+needlePass1     BYTE    "Pass 1: Structural", 0
+needleBadChain  BYTE    "which is marked bad", 0
+needleDotWrong  BYTE    "'.' names cluster", 0
+needleDotDotWrong BYTE  "'..' names cluster", 0
+needleNoClus    BYTE    "has no first cluster", 0
+needleFewClusters BYTE  "a FAT32 volume has at least 65525", 0
+needleSizeNoClus BYTE   "File has size 100 but no cluster", 0
+needleUntermOne BYTE    "unterminated at cluster 10 -- next ref 1 is", 0
+needleUntermZero BYTE   "unterminated at cluster 11 -- next ref 0 is", 0
+needleLeaves    BYTE    "chain leaves the volume at cluster 12", 0
+needleXlinkCycle BYTE   "Cross-linked cluster 13", 0
+needleXlinkShared BYTE  "Cross-linked cluster 16", 0
+auditCopy       BYTE    0[AUDIT_LINE_MAX]                   ' the audit line as printed, with the runner's failure words in lower case
 
 CON { suite cog }
 
@@ -142,7 +383,7 @@ PRI runSuiteBody()
     utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
     suite_done := 1
 
-PRI runTests() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSectors
+PRI runTests() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSectors, reservedSectors
 '' Main entry point for FAT32 format regression tests
 ''
 '' WARNING: This test ERASES ALL DATA on the card!
@@ -180,6 +421,17 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSec
     utils.evaluateBool(cardSectors >= MIN_CARD_SECTORS, @"card >= 64MB", true)
     if cardSectors < MIN_CARD_SECTORS
         debug("  *** SETUP NOT MET: card has ", udec_(cardSectors), " sectors, FAT32 needs >= ", udec_(MIN_CARD_SECTORS), " -- NOTHING WAS ERASED, format checks NOT run ***")
+        sd.stop()
+        return
+
+    ' The card is about to be formatted anyway. Empty the sectors the formatter must write for the
+    ' boot record's third sector and its backup, so a copy left by an earlier format cannot pass
+    ' for this one's work.
+    bytefill(@buf, 0, sd.SECTOR_SIZE)
+    result := sd.writeSectorRaw(PARTITION_START + 2, @buf)
+    result |= sd.writeSectorRaw(PARTITION_START + 8, @buf)
+    ifnot utils.requireSetup(result == 0, @"SETUP: boot record third-sector locations emptied before the format")
+        debug("ERROR: Cannot empty the boot record's third sectors!")
         sd.stop()
         return
 
@@ -278,9 +530,15 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSec
     utils.evaluateBool(result >= 1 AND result <= 128 AND (result & (result - 1)) == 0, @"Power of 2", true)
     debug("  Sectors per cluster: ", udec(result))
 
-    utils.startTest(@"Reserved sectors")
-    result := WORD[@buf + $0E]
-    utils.evaluateBool(result == 32, @"32 reserved sectors", true)
+    utils.startTest(@"Reserved sectors are at least 32 and align the data area to the cluster size")
+    reservedSectors := WORD[@buf + $0E]
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubBool(reservedSectors >= 32, @"at least 32 reserved sectors", true)
+    result := buf[$0D]                                  ' sectors per cluster
+    dataStart := partitionStart + reservedSectors + 2 * LONG[@buf + $24]
+    utils.evaluateSubBool(result > 0 AND ((dataStart - partitionStart) +// result) == 0, @"first data sector, counted from the partition start, is a multiple of the cluster size", true)
+    utils.evaluateSubBool(result > 0 AND (dataStart +// result) == 0, @"first data sector, as a card sector, is a multiple of the cluster size", true)
+    utils.showSubTestResults()
 
     utils.startTest(@"Number of FATs")
     result := buf[$10]
@@ -319,7 +577,7 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSec
     ' fat2Start and dataStart are both computed from this. A wild value sends the
     ' FAT-mirror and root-directory reads off to arbitrary sectors -- same cascade
     ' as a bad partitionStart, same treatment.
-    ifnot utils.requireSetup(sectorsPerFat > 0 and (partitionStart + 32 + 2 * sectorsPerFat) < cardSectors, @"SETUP: sectors-per-FAT yields usable FAT/data LBAs")
+    ifnot utils.requireSetup(sectorsPerFat > 0 and (partitionStart + reservedSectors + 2 * sectorsPerFat) < cardSectors, @"SETUP: sectors-per-FAT yields usable FAT/data LBAs")
         debug("  *** sectorsPerFat = ", udec_(sectorsPerFat), " puts the data region off the end of the card")
         debug("  *** FAT-table and root-directory checks SKIPPED (both derive from it)")
         sd.stop()
@@ -367,6 +625,14 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSec
             debug("  Mismatch at offset ", udec(idx), ": ", uhex_(buf[idx]), " vs ", uhex_(buf2[idx]))
             quit
     utils.evaluateBool(mismatch == false, @"Primary and backup match", true)
+
+    ' The FAT32 boot record is three sectors (the boot sector, the FSInfo and a third that holds
+    ' only the boot signature), with a copy of all three at the backup boot sector
+    utils.startTest(@"Boot record third sector (partition start + 2) is zeros and the boot signature")
+    utils.evaluateBool(bootTailSector(partitionStart + 2), @"zeros, then $55 $AA at offsets 510-511", true)
+
+    utils.startTest(@"Backup boot record third sector (partition start + 8) is zeros and the boot signature")
+    utils.evaluateBool(bootTailSector(partitionStart + 8), @"zeros, then $55 $AA at offsets 510-511", true)
 
     ' ========================================
     ' FSINFO VERIFICATION
@@ -416,7 +682,7 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSec
     ' ========================================
     utils.startTestGroup(@"FAT Table Verification")
 
-    fat1Start := partitionStart + 32
+    fat1Start := partitionStart + reservedSectors
     fat2Start := fat1Start + sectorsPerFat
 
     ' Read FAT1 first sector for multiple tests
@@ -478,7 +744,7 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSec
     ' ========================================
     utils.startTestGroup(@"Root Directory Verification")
 
-    dataStart := partitionStart + 32 + 2 * sectorsPerFat
+    dataStart := partitionStart + reservedSectors + 2 * sectorsPerFat
     debug("  Data region starts at sector ", udec(dataStart))
 
     utils.startTest(@"Read root directory first sector")
@@ -495,6 +761,9 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSec
     result := buf[0]
     utils.evaluateBool(result >= $20 AND result <= $7E, @"Valid label chars", true)
 
+    utils.startTest(@"Default volume label is the same 11 bytes in the root entry and in both boot sectors")
+    utils.evaluateBool(labelIsStored(@"P2-XFER    ", "P"), @"P2-XFER, space-padded to 11, in all three places", true)
+
     utils.startTest(@"Second entry is end marker or empty")
     result := buf[$20]
     ' Should be $00 (end) or another valid entry
@@ -507,6 +776,42 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSec
             mismatch := true
             quit
     utils.evaluateBool(mismatch == false, @"Remaining bytes zero", true)
+
+    ' ========================================
+    ' THE BOOT SECTOR AND FSINFO FIELDS NO GROUP ABOVE READS
+    ' ========================================
+    runBootFieldsGroup()
+
+    ' ========================================
+    ' A VOLUME OF A CHOSEN SIZE: the volume the fsck groups run on
+    ' ========================================
+    runSmallVolumeGroup()
+
+    ' ========================================
+    ' FSCK GEOMETRY CHECKS (corrupts the VBR, then restores it)
+    ' ========================================
+    runFsckGeometryGroup()
+
+    ' ========================================
+    ' FSCK ON A ROOT DIRECTORY AWAY FROM CLUSTER 2 (moves the root, then restores it)
+    ' ========================================
+    runFsckMovedRootGroup()
+
+    ' ========================================
+    ' FSCK ON A VOLUME THE FAT SPECIFICATION ALLOWS BUT THE FORMATTER NEVER WRITES, AND ON
+    ' ONE IT REFUSES (changes boot sectors and FAT sectors, then restores them)
+    ' ========================================
+    runFsckConformanceGroup()
+
+    ' ========================================
+    ' FORMAT WITH A LABEL THAT NEEDS NORMALIZING, AND WITH ONE THAT IS REFUSED
+    ' ========================================
+    runLabelGroup()
+
+    ' ========================================
+    ' THE WHOLE CARD IS FORMATTED AGAIN, so the card is left as this suite found it
+    ' ========================================
+    runWholeCardRestoreGroup(cardSectors)
 
     ' ========================================
     ' MOUNT AND USABILITY TEST
@@ -559,6 +864,1838 @@ PRI readVerifySector(lba, pBuf, pGuard) : bOk
     utils.initGuard(pGuard)
     bOk := (sd.readSectorRaw(lba, pBuf) == sd.SUCCESS)
     utils.checkGuard(pGuard, @"sector buffer guard")
+
+PRI runBootFieldsGroup() | clusters, reserved, bRead
+' One test group over the whole-card format: the boot sector and FSInfo fields the formatter
+' writes that the groups above do not read, each compared with the value the formatter's own
+' code writes. The boot sector is read into buf and the FSInfo into buf2.
+'
+' @local clusters - Data clusters the boot sector implies
+' @local reserved - Reserved sectors from the boot sector
+' @local bRead - TRUE when both sectors were read
+
+    utils.startTestGroup(@"Boot Sector And FSInfo Fields The Formatter Writes")
+
+    bRead := readVerifySector(partitionStart, @buf, @buf_guard)
+    bRead := readVerifySector(partitionStart + 1, @buf2, @buf2_guard) AND bRead
+    ifnot utils.requireSetup(bRead, @"SETUP: the boot sector and the FSInfo sector were read")
+        return
+
+    utils.startTest(@"The boot sector starts EB 58 90 and names its formatter P2FMTER")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValueHex(buf[0] | (buf[1] << 8) | (buf[2] << 16), @"BS_jmpBoot", BOOT_JUMP_BYTES)
+    utils.evaluateSubBool(utils.bytesEqual(@buf + BPB_OEM_OFFSET, @"P2FMTER ", 8), @"BS_OEMName is P2FMTER and a space", true)
+    utils.showSubTestResults()
+
+    utils.startTest(@"The boot sector's geometry hints, hidden sectors, drive number, reserved bytes and file system type hold the formatter's values")
+    utils.setCheckCountPerTest(7)
+    utils.evaluateSubValue(WORD[@buf + BPB_SEC_PER_TRACK_OFFSET], @"BPB_SecPerTrk", BOOT_SEC_PER_TRACK)
+    utils.evaluateSubValue(WORD[@buf + BPB_NUM_HEADS_OFFSET], @"BPB_NumHeads", BOOT_NUM_HEADS)
+    utils.evaluateSubValue(LONG[@buf + BPB_HIDDEN_OFFSET], @"BPB_HiddSec is the partition's start sector", partitionStart)
+    utils.evaluateSubBool(utils.bytesAreZero(@buf + BPB_RESERVED12_OFFSET, BPB_RESERVED12_BYTES), @"BPB_Reserved is 12 zero bytes", true)
+    utils.evaluateSubValueHex(buf[BPB_DRIVE_NUM_OFFSET], @"BS_DrvNum", BOOT_DRIVE_NUM)
+    utils.evaluateSubValueHex(buf[BPB_RESERVED1_OFFSET], @"BS_Reserved1", 0)
+    utils.evaluateSubBool(utils.bytesEqual(@buf + BPB_FS_TYPE_OFFSET, @"FAT32   ", 8), @"BS_FilSysType is FAT32 and three spaces", true)
+    utils.showSubTestResults()
+
+    ' The free count is every cluster but the root directory's; the clusters are counted from the
+    ' boot sector the way a reader derives them
+    reserved := WORD[@buf + BPB_RESERVED_OFFSET]
+    clusters := 0
+    if buf[BPB_SEC_PER_CLUS_OFFSET] > 0
+        clusters := (totalSectors - reserved - 2 * sectorsPerFat) +/ buf[BPB_SEC_PER_CLUS_OFFSET]
+    utils.startTest(@"FSInfo holds the cluster count less the root's cluster, a next-free hint of 3 and zero in its reserved areas")
+    utils.setCheckCountPerTest(4)
+    utils.evaluateSubValue(LONG[@buf2 + FSI_FREE_COUNT_OFFSET], @"FSI_Free_Count", clusters - 1)
+    utils.evaluateSubValue(LONG[@buf2 + FSI_NEXT_FREE_OFFSET], @"FSI_Nxt_Free", FSI_NEXT_FREE_WRITTEN)
+    utils.evaluateSubBool(utils.bytesAreZero(@buf2 + FSI_RESERVED1_OFFSET, FSI_RESERVED1_BYTES), @"FSI_Reserved1 is 480 zero bytes", true)
+    utils.evaluateSubBool(utils.bytesAreZero(@buf2 + FSI_RESERVED2_OFFSET, FSI_RESERVED2_BYTES), @"FSI_Reserved2 is 12 zero bytes", true)
+    utils.showSubTestResults()
+
+    geometryTest(@"The whole-card volume's sectors per cluster follow the formatter's table, and its FAT has a cell for every cluster", tableSecPerClus(totalSectors))
+
+PRI geometryTest(pTitle, expectedSecPerClus) | bRead, secPerClus, fatSectors, reserved, total, clusters
+' One test: the volume's cluster size is the one expected, and its FATs are large enough to hold
+' a cell for every cluster and for the two reserved cells in front of them.
+'
+' @param pTitle - The test's title
+' @param expectedSecPerClus - Sectors per cluster the volume must have
+' @local bRead - TRUE when the boot sector was read
+' @local secPerClus - Sectors per cluster in the boot sector
+' @local fatSectors - Sectors per FAT in the boot sector
+' @local reserved - Reserved sectors in the boot sector
+' @local total - Total sectors in the boot sector
+' @local clusters - Data clusters the boot sector implies
+
+    utils.startTest(pTitle)
+    utils.setCheckCountPerTest(3)
+    bRead := readVerifySector(partitionStart, @buf, @buf_guard)
+    utils.evaluateSubBool(bRead, @"boot sector read", true)
+    secPerClus := buf[BPB_SEC_PER_CLUS_OFFSET]
+    fatSectors := LONG[@buf + BPB_FAT_SIZE_OFFSET]
+    reserved := WORD[@buf + BPB_RESERVED_OFFSET]
+    total := LONG[@buf + BPB_TOTAL_SECTORS_OFFSET]
+    clusters := 0
+    if secPerClus > 0
+        clusters := (total - reserved - 2 * fatSectors) +/ secPerClus
+    utils.evaluateSubValue(secPerClus, @"sectors per cluster", expectedSecPerClus)
+    utils.evaluateSubBool(fatSectors * sd.FAT_ENTRIES_PER_SECTOR +>= clusters + 2, @"cells in one FAT are at least clusters + 2", true)
+    utils.showSubTestResults()
+
+PRI tableSecPerClus(volumeSectors) : sectors
+' The sectors per cluster the formatter gives a volume of this many sectors.
+'
+' @param volumeSectors - The volume's sector count, unsigned
+' @returns sectors - 8, 16, 32 or 64
+
+    if volumeSectors +<= SPC_UP_TO_8GB
+        sectors := 8
+    elseif volumeSectors +<= SPC_UP_TO_16GB
+        sectors := 16
+    elseif volumeSectors +<= SPC_UP_TO_32GB
+        sectors := 32
+    else
+        sectors := 64
+
+PRI runSmallVolumeGroup() | bSaved, dataLba, bSame, result, reserved, sectorsPerClus, clusters
+' One test group: the formatter makes a volume of a chosen size, and refuses one below the
+' FAT32 minimum without writing anything. The volume it leaves, SMALL_VOLUME_SECTORS sectors,
+' is the one the fsck, audit and label groups run on; sectorsPerFat and totalSectors are
+' refreshed from its boot sector for them.
+'
+' Case 1: a volume of TOO_SMALL_VOLUME_SECTORS holds too few clusters for FAT32. formatVolume()
+' returns FALSE, and the MBR, boot sector and root first sector read back byte for byte as they
+' were.
+'
+' Case 2: a volume of SMALL_VOLUME_SECTORS. The MBR's partition size and the boot sector's total
+' sector count are that number, and the clusters the boot sector implies are at least 65,541.
+'
+' @local bSaved - TRUE when the sectors case 1 compares were read
+' @local dataLba - First sector of the root directory before the format
+' @local bSame - TRUE when the sectors a refused format must not touch read back unchanged
+' @local result - Return value of a call
+' @local reserved - Reserved sectors from the new boot sector
+' @local sectorsPerClus - Sectors per cluster from the new boot sector
+' @local clusters - Data clusters the new boot sector implies
+
+    utils.startTestGroup(@"Format A Volume Of A Chosen Size")
+
+    bSaved := readVerifySector(partitionStart, @buf2, @buf2_guard)
+    dataLba := partitionStart + WORD[@buf2 + BPB_RESERVED_OFFSET] + 2 * sectorsPerFat
+    bSaved := readVerifySector(0, @buf, @buf_guard) AND bSaved
+    bytemove(@mbrSave, @buf, sd.SECTOR_SIZE)
+    bSaved := readVerifySector(dataLba, @rootSave, @buf_guard) AND bSaved
+    utils.requireSetup(bSaved, @"SETUP: the MBR, boot sector and root first sector were read before the formats")
+
+    sd.stop()
+    utils.startTest(@"A volume below the FAT32 minimum is refused and writes nothing")
+    utils.setCheckCountPerTest(2)
+    result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @"P2-XFER", TOO_SMALL_VOLUME_SECTORS)
+    utils.evaluateSubBool(result, @"formatVolume() returns false", false)
+    fmt.stop()
+    restoreInitCard()
+    bSame := onCardEquals(0, @mbrSave)
+    bSame := onCardEquals(partitionStart, @buf2) AND bSame
+    bSame := onCardEquals(dataLba, @rootSave) AND bSame
+    utils.evaluateSubBool(bSame, @"MBR, boot sector and root first sector unchanged", true)
+    utils.showSubTestResults()
+
+    ' Case 1b: the boundary. A volume of 525,392 sectors holds 65,541 clusters, the fewest the
+    ' formatter makes (16 more than the 65,525 FAT16/FAT32 boundary value), and the formatter
+    ' makes it; one sector fewer holds 65,540 and is refused. The refused format is made first,
+    ' so the card still holds what case 1 compared; the made one is replaced by the format below.
+    ' The made volume's data area is aligned to the cluster size by its 36 reserved sectors.
+    sd.stop()
+    utils.startTest(@"A volume of 65,540 clusters is refused and writes nothing, and one of 65,541 clusters is made with an aligned data area")
+    utils.setCheckCountPerTest(5)
+    result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @"P2-XFER", BELOW_CLUSTER_VOLUME_SECTORS)
+    utils.evaluateSubBool(result, @"formatVolume() returns false for 65,540 clusters", false)
+    fmt.stop()
+    restoreInitCard()
+    bSame := onCardEquals(0, @mbrSave)
+    bSame := onCardEquals(partitionStart, @buf2) AND bSame
+    bSame := onCardEquals(dataLba, @rootSave) AND bSame
+    utils.evaluateSubBool(bSame, @"MBR, boot sector and root first sector unchanged", true)
+    sd.stop()
+    result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @"P2-XFER", MIN_CLUSTER_VOLUME_SECTORS)
+    utils.evaluateSubBool(result, @"formatVolume() returns true for 65,541 clusters", true)
+    fmt.stop()
+    restoreInitCard()
+    clusters := 0
+    reserved := 0
+    if readVerifySector(partitionStart, @buf, @buf_guard) AND buf[BPB_SEC_PER_CLUS_OFFSET] > 0
+        reserved := WORD[@buf + BPB_RESERVED_OFFSET]
+        clusters := (LONG[@buf + BPB_TOTAL_SECTORS_OFFSET] - reserved - 2 * LONG[@buf + BPB_FAT_SIZE_OFFSET]) +/ buf[BPB_SEC_PER_CLUS_OFFSET]
+    utils.evaluateSubValue(clusters, @"clusters the boot sector implies", MIN_FAT32_CLUSTER_COUNT)
+    utils.evaluateSubValue(reserved, @"reserved sectors: 32 plus the padding that aligns the data area", MIN_CLUSTER_RESERVED)
+    utils.showSubTestResults()
+
+    sd.stop()
+    utils.startTest(@"A volume of 1,048,576 sectors is made with that partition size and a FAT32 cluster count")
+    utils.setCheckCountPerTest(5)
+    result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @"P2-XFER", SMALL_VOLUME_SECTORS)
+    utils.evaluateSubBool(result, @"formatVolume() returns true", true)
+    fmt.stop()
+    restoreInitCard()
+    result := -1
+    if readVerifySector(0, @buf, @buf_guard)
+        result := LONG[@buf + sd.MBR_PART_SIZE_OFFSET]
+    utils.evaluateSubValue(result, @"MBR partition size", SMALL_VOLUME_SECTORS)
+    totalSectors := -1
+    sectorsPerFat := 0
+    clusters := 0
+    if readVerifySector(partitionStart, @buf, @buf_guard)
+        totalSectors := LONG[@buf + BPB_TOTAL_SECTORS_OFFSET]
+        sectorsPerFat := LONG[@buf + BPB_FAT_SIZE_OFFSET]
+        reserved := WORD[@buf + BPB_RESERVED_OFFSET]
+        sectorsPerClus := buf[BPB_SEC_PER_CLUS_OFFSET]
+        if sectorsPerClus > 0
+            clusters := (totalSectors - reserved - 2 * sectorsPerFat) +/ sectorsPerClus
+    utils.evaluateSubValue(totalSectors, @"boot sector total sectors", SMALL_VOLUME_SECTORS)
+    utils.evaluateSubBool(clusters +>= MIN_FAT32_CLUSTER_COUNT, @"clusters the boot sector implies are at least 65,541", true)
+    utils.evaluateSubBool(sectorsPerFat > 0, @"sectors per FAT > 0", true)
+    utils.showSubTestResults()
+
+    ' 1,048,576 sectors is under the 8 GB the table gives 8 sectors per cluster
+    geometryTest(@"A volume of 1,048,576 sectors uses 8 sectors per cluster, and its FAT has a cell for every cluster", 8)
+
+PRI runWholeCardRestoreGroup(cardSectors) | result
+' One test group: the whole card is formatted again after the groups that ran on a smaller
+' volume, so the card is left as the first format made it, and the partition spans the card.
+'
+' @param cardSectors - The card's sector count measured before the first format
+' @local result - Return value of a call
+
+    utils.startTestGroup(@"Whole-Card Format Restored")
+
+    sd.stop()
+    utils.startTest(@"Format the whole card again with the default label")
+    result := fmt.format(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateBool(result, @"format() returns true", true)
+    fmt.stop()
+    restoreInitCard()
+
+    utils.startTest(@"The partition spans the card again")
+    result := -1
+    if readVerifySector(0, @buf, @buf_guard)
+        result := LONG[@buf + sd.MBR_PART_SIZE_OFFSET]
+    utils.evaluateSingleValue(result, @"MBR partition size", cardSectors - PARTITION_START)
+
+PRI runFsckGeometryGroup() | bSaved, bMbrSaved, bCorrupted, bFinished, bRestored, idx, mismatch, passCnt, failCnt, repairCnt, errorCnt, warnCnt, dirCnt, fileCnt
+' One test group: the audit engine is run, read-only, over a boot sector whose sizes are
+' corrupt. Only the VBR is changed, and it is written back afterwards.
+'
+' Case 1 sets sectors-per-FAT to $8000_0000, where twice it wraps to 0 in 32 bits. The
+' engine must name the size as larger than any FAT32 table and stop at the boot sector
+' (no summary), instead of walking a FAT that size.
+'
+' Case 2 doubles the total sector count, so the VBR describes twice the clusters its FAT
+' has cells for. The engine must report that as an error, measure the volume at the FAT's
+' size, and still run to its summary.
+'
+' @local bSaved - TRUE when the formatted VBR was read and kept
+' @local bMbrSaved - TRUE when the formatted MBR was read and kept (in bkVbrSave)
+' @local bCorrupted - TRUE when the corrupted VBR was written
+' @local bFinished - TRUE when the audit finished inside its time limit
+' @local bRestored - TRUE when the saved VBR was written back and read back equal
+' @local idx - Byte index for the VBR comparison
+' @local mismatch - TRUE when the restored VBR differs from the saved one
+' @local passCnt - Audit result: structural checks passed
+' @local failCnt - Audit result: structural checks failed
+' @local repairCnt - Audit result: repairs needed
+' @local errorCnt - Audit result: errors counted
+' @local warnCnt - Audit result: warnings
+' @local dirCnt - Audit result: directories
+' @local fileCnt - Audit result: files
+
+    utils.startTestGroup(@"fsck Geometry Checks On A Corrupt Boot Sector")
+
+    bSaved := readVerifySector(partitionStart, @buf2, @buf2_guard)
+    if utils.requireSetup(bSaved, @"SETUP: formatted VBR read and kept")
+
+        utils.startTest(@"Sectors-per-FAT larger than any FAT32 table is refused and the audit stops")
+        utils.setCheckCountPerTest(4)
+        bytemove(@buf, @buf2, sd.SECTOR_SIZE)
+        LONG[@buf + BPB_FAT_SIZE_OFFSET] := CORRUPT_FAT_SECTORS
+        bCorrupted := (sd.writeSectorRaw(partitionStart, @buf) == sd.SUCCESS)
+        utils.evaluateSubBool(bCorrupted, @"corrupted VBR written", true)
+        bFinished := false
+        if bCorrupted
+            bFinished := runAudit()
+        utils.evaluateSubBool(bFinished, @"audit finished inside its time limit", true)
+        utils.evaluateSubBool(auditSawFatTooBig, @"audit names the sectors-per-FAT size", true)
+        utils.evaluateSubBool(auditSawComplete, @"audit reached a summary", false)
+        utils.showSubTestResults()
+        restoreInitCard()
+
+        ' The partition grows with the volume: a total sector count beyond the partition is a
+        ' boot sector the audit refuses before any pass, and this case is about the cluster count
+        utils.startTest(@"More clusters than the FAT has cells for is an error, and the audit still completes")
+        utils.setCheckCountPerTest(5)
+        bMbrSaved := readVerifySector(0, @bkVbrSave, @buf_guard)
+        bytemove(@buf, @buf2, sd.SECTOR_SIZE)
+        LONG[@buf + BPB_TOTAL_SECTORS_OFFSET] := totalSectors << 1
+        bCorrupted := bMbrSaved AND (sd.writeSectorRaw(partitionStart, @buf) == sd.SUCCESS)
+        if bCorrupted
+            bytemove(@buf, @bkVbrSave, sd.SECTOR_SIZE)
+            LONG[@buf + sd.MBR_PART_SIZE_OFFSET] := LONG[@bkVbrSave + sd.MBR_PART_SIZE_OFFSET] << 1
+            bCorrupted := (sd.writeSectorRaw(0, @buf) == sd.SUCCESS)
+        utils.evaluateSubBool(bCorrupted, @"corrupted VBR and partition size written", true)
+        bFinished := false
+        errorCnt := 0
+        if bCorrupted
+            bFinished := runAudit()
+            fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
+        utils.evaluateSubBool(bFinished, @"audit finished inside its time limit", true)
+        utils.evaluateSubBool(auditSawClamp, @"audit reports the cluster count beyond the FAT", true)
+        utils.evaluateSubBool(auditSawComplete, @"audit reached a summary", true)
+        utils.evaluateSubBool(errorCnt > 0, @"the clamp is counted as an error", true)
+        utils.showSubTestResults()
+        restoreInitCard()
+
+        utils.startTest(@"The formatted VBR and MBR are written back")
+        utils.setCheckCountPerTest(3)
+        bRestored := (sd.writeSectorRaw(partitionStart, @buf2) == sd.SUCCESS)
+        utils.evaluateSubBool(bRestored, @"formatted VBR written back", true)
+        utils.evaluateSubBool(restoreSector(0, @bkVbrSave), @"formatted MBR written back and read back equal", true)
+        mismatch := true
+        if readVerifySector(partitionStart, @buf, @buf_guard)
+            mismatch := false
+            repeat idx from 0 to sd.SECTOR_SIZE - 1
+                if buf[idx] <> buf2[idx]
+                    mismatch := true
+                    quit
+        utils.evaluateSubBool(mismatch, @"VBR read back differs from the formatted one", false)
+        utils.showSubTestResults()
+
+PRI runFsckMovedRootGroup() | bSaved, bMoved, bFinished, bOk, reserved, clusterSectors, bkLba, fat1Lba, fat2Lba, dataLba, idx, passCnt, failCnt, repairCnt, errorCnt, warnCnt, dirCnt, fileCnt
+' One test group: the read-only audit is run over the freshly formatted volume with its root
+' directory moved from cluster 2 to cluster 3, the layout a utility leaves when it moves the
+' root off a bad cluster 2. FAT32 lets the boot sector's root-cluster field name any cluster
+' of the volume, so the audit must accept the volume and judge cluster 3's FAT cell as the
+' root's. Everything is put back afterwards.
+'
+' The move, raw: the root's cluster is copied to cluster 3; in FAT1 and FAT2, cluster 3
+' takes cluster 2's cell (end-of-chain on a fresh format) and cluster 2 takes the
+' bad-cluster mark, so nothing allocates it; the VBR and its backup name cluster 3. Every
+' sector the restore needs is read before anything is written.
+'
+' @local bSaved - TRUE when every sector the restore needs was read, and the layout is the one moved from
+' @local bMoved - TRUE when every write of the move landed
+' @local bFinished - TRUE when the audit finished inside its time limit
+' @local bOk - A check's combined result
+' @local reserved - Reserved sectors from the VBR
+' @local clusterSectors - Sectors per cluster from the VBR
+' @local bkLba - The backup boot sector, relative to the VBR and then absolute
+' @local fat1Lba - First sector of FAT1
+' @local fat2Lba - First sector of FAT2
+' @local dataLba - First sector of the data region (cluster 2)
+' @local idx - Sector index within the cluster being copied
+' @local passCnt - Audit result: structural checks passed
+' @local failCnt - Audit result: structural checks failed
+' @local repairCnt - Audit result: repairs needed
+' @local errorCnt - Audit result: errors counted
+' @local warnCnt - Audit result: warnings
+' @local dirCnt - Audit result: directories
+' @local fileCnt - Audit result: files
+
+    utils.startTestGroup(@"fsck On A Root Directory Away From Cluster 2")
+
+    reserved := 0
+    clusterSectors := 0
+    bkLba := 0
+    bSaved := readVerifySector(partitionStart, @buf2, @buf2_guard)
+    if bSaved
+        reserved := WORD[@buf2 + BPB_RESERVED_OFFSET]
+        clusterSectors := buf2[BPB_SEC_PER_CLUS_OFFSET]
+        bkLba := WORD[@buf2 + BPB_BACKUP_BOOT_OFFSET]
+        bSaved := LONG[@buf2 + BPB_ROOT_CLUSTER_OFFSET] == sd.ROOT_CLUSTER AND bkLba <> 0 AND clusterSectors > 0
+    bkLba += partitionStart
+    fat1Lba := partitionStart + reserved
+    fat2Lba := fat1Lba + sectorsPerFat
+    dataLba := fat2Lba + sectorsPerFat
+    if bSaved
+        bSaved := sd.readSectorRaw(bkLba, @bkVbrSave) == sd.SUCCESS
+    if bSaved
+        bSaved := sd.readSectorRaw(fat1Lba, @fat1Save) == sd.SUCCESS
+    if bSaved
+        bSaved := sd.readSectorRaw(fat2Lba, @fat2Save) == sd.SUCCESS
+    if bSaved
+        bSaved := LONG[@fat1Save + MOVED_ROOT_CLUSTER * FAT_CELL_BYTES] == 0 AND LONG[@fat2Save + MOVED_ROOT_CLUSTER * FAT_CELL_BYTES] == 0
+
+    if utils.requireSetup(bSaved, @"SETUP: the formatted root is cluster 2, cluster 3 is free, and every sector to restore was read")
+        utils.startTest(@"The audit accepts a root directory away from cluster 2 and leaves FAT[2] alone")
+        utils.setCheckCountPerTest(8)
+
+        bMoved := true
+        repeat idx from 0 to clusterSectors - 1
+            if bMoved
+                bMoved := sd.readSectorRaw(dataLba + idx, @buf) == sd.SUCCESS
+            if bMoved
+                bMoved := sd.writeSectorRaw(dataLba + (MOVED_ROOT_CLUSTER - sd.ROOT_CLUSTER) * clusterSectors + idx, @buf) == sd.SUCCESS
+        bytemove(@fat1Moved, @fat1Save, sd.SECTOR_SIZE)
+        LONG[@fat1Moved + MOVED_ROOT_CLUSTER * FAT_CELL_BYTES] := LONG[@fat1Save + sd.ROOT_CLUSTER * FAT_CELL_BYTES]
+        LONG[@fat1Moved + sd.ROOT_CLUSTER * FAT_CELL_BYTES] := (LONG[@fat1Save + sd.ROOT_CLUSTER * FAT_CELL_BYTES] & sd.FAT32_RESERVED_MASK) | FAT_BAD_CLUSTER_MARK
+        bytemove(@fat2Moved, @fat2Save, sd.SECTOR_SIZE)
+        LONG[@fat2Moved + MOVED_ROOT_CLUSTER * FAT_CELL_BYTES] := LONG[@fat2Save + sd.ROOT_CLUSTER * FAT_CELL_BYTES]
+        LONG[@fat2Moved + sd.ROOT_CLUSTER * FAT_CELL_BYTES] := (LONG[@fat2Save + sd.ROOT_CLUSTER * FAT_CELL_BYTES] & sd.FAT32_RESERVED_MASK) | FAT_BAD_CLUSTER_MARK
+        if bMoved
+            bMoved := sd.writeSectorRaw(fat1Lba, @fat1Moved) == sd.SUCCESS
+        if bMoved
+            bMoved := sd.writeSectorRaw(fat2Lba, @fat2Moved) == sd.SUCCESS
+        if bMoved
+            bytemove(@buf, @buf2, sd.SECTOR_SIZE)
+            LONG[@buf + BPB_ROOT_CLUSTER_OFFSET] := MOVED_ROOT_CLUSTER
+            bMoved := sd.writeSectorRaw(partitionStart, @buf) == sd.SUCCESS
+        if bMoved
+            bytemove(@buf, @bkVbrSave, sd.SECTOR_SIZE)
+            LONG[@buf + BPB_ROOT_CLUSTER_OFFSET] := MOVED_ROOT_CLUSTER
+            bMoved := sd.writeSectorRaw(bkLba, @buf) == sd.SUCCESS
+        utils.evaluateSubBool(bMoved, @"root moved to cluster 3 (raw)", true)
+
+        bFinished := false
+        errorCnt := -1
+        auditSawRootPass := false
+        auditSawRootFail := false
+        auditSawRootCellOk := false
+        if bMoved
+            bFinished := runAudit()
+            fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
+            restoreInitCard()
+        utils.evaluateSubBool(bFinished, @"audit finished inside its time limit", true)
+        utils.evaluateSubBool(auditSawRootPass, @"audit passes the root-cluster check", true)
+        utils.evaluateSubBool(auditSawRootFail, @"audit fails the root-cluster check", false)
+        utils.evaluateSubBool(auditSawRootCellOk, @"pass 1 finds the moved root's FAT cell in use", true)
+        utils.evaluateSubValue(errorCnt, @"audit errors", 0)
+
+        ' The audit writes nothing, so both FATs' first sectors -- cells 2 and 3 among them --
+        ' are still exactly what the move wrote
+        bOk := readVerifySector(fat1Lba, @buf, @buf_guard)
+        if bOk
+            bOk := utils.bytesEqual(@buf, @fat1Moved, sd.SECTOR_SIZE)
+        utils.evaluateSubBool(bOk, @"FAT1 sector 0 byte-identical after the audit", true)
+        bOk := readVerifySector(fat2Lba, @buf, @buf_guard)
+        if bOk
+            bOk := utils.bytesEqual(@buf, @fat2Moved, sd.SECTOR_SIZE)
+        utils.evaluateSubBool(bOk, @"FAT2 sector 0 byte-identical after the audit", true)
+        utils.showSubTestResults()
+
+        ' Put the formatted layout back, whatever the checks found. Cluster 3 keeps the copy of
+        ' the root; it is free again once its FAT cells are.
+        utils.startTest(@"The formatted root cluster, FATs and boot sectors are written back")
+        utils.setCheckCountPerTest(4)
+        utils.evaluateSubBool(restoreSector(partitionStart, @buf2), @"VBR restored", true)
+        utils.evaluateSubBool(restoreSector(bkLba, @bkVbrSave), @"backup VBR restored", true)
+        utils.evaluateSubBool(restoreSector(fat1Lba, @fat1Save), @"FAT1 sector 0 restored", true)
+        utils.evaluateSubBool(restoreSector(fat2Lba, @fat2Save), @"FAT2 sector 0 restored", true)
+        utils.showSubTestResults()
+
+PRI runFsckConformanceGroup() | bSaved, reserved, bkRel, bkLba, fat1Lba, fat2Lba, dataLba, altLba
+' One test group over the freshly formatted volume, each case run from a boot sector or FAT
+' that is changed raw and put back afterwards. Every sector a case changes is read before
+' anything is written.
+'
+' Case 1: a volume with ONE FAT. The engine, run as fsck (repair), must refuse it before
+' any pass, and write nothing: the backup boot sector, the FSInfo, the first sectors of both
+' FATs and the first sector of the root all read back as they were. (With one FAT the data
+' region follows the first FAT, where the passes look for the second.)
+'
+' Case 2: boot sector fields the driver's mount refuses, one at a time. Run as fsck, each
+' must be refused before any pass with the same sectors left unchanged.
+'
+' Case 3: the read-only audit over one such field names it as a failed structural check and
+' stops before pass 1.
+'
+' Case 4: BPB_ExtFlags with bit 7 set (FAT mirroring disabled), with a cell planted in FAT1
+' that is unreferenced (a lost cluster, by FAT1's account) and one in FAT2. Run as fsck, the
+' volume is refused before any pass: neither FAT is written.
+'
+' Case 5: values the specification allows and the formatter does not write -- media byte
+' $F9 (with FAT[0] to match), the FSInfo in sector 2 (named by BPB_FSInfo in both boot
+' sectors), and FAT[1] with the clean-shutdown and no-disk-error bits clear. The read-only
+' audit must pass them as it passes the formatter's own values and report no error.
+'
+' Case 6: a small directory tree planted raw, run as fsck: the dot entries of its
+' subdirectories, a directory with no first cluster, and a chain that reaches a bad cluster.
+'
+' Case 7: the MBR's partition type planted as a value the driver's mount refuses. Run as fsck,
+' each is refused before any pass with every other sector unchanged; type $0B, which mount
+' accepts, is walked by the audit to its summary.
+'
+' Case 8: root entries and FAT cells planted raw, run as fsck: an entry with a size and no first
+' cluster, chains whose next link is 0, 1 or past the last cluster, a cycle, a cross-link, a lost
+' cluster and an unreferenced bad cluster.
+'
+' Case 9: the MBR's boot signature cleared, run as the read-only audit: the audit refuses the card
+' at the MBR, with the verdict STATUS: ERRORS REMAIN and one error counted, and writes nothing.
+'
+' Case 10 and Case 11: a card read of the MBR, and then of the VBR, fails once, with no retry, while
+' the read-only audit runs: the run ends with the verdict STATUS: ERRORS REMAIN and one error counted,
+' and writes nothing.
+'
+' Case 12: a boot sector whose total sector count describes 65,524 data clusters, one fewer than a
+' FAT32 volume has. Run as fsck, it is refused as damage before any pass, naming the count, with the
+' verdict STATUS: ERRORS REMAIN and one error counted, and writes nothing.
+'
+' @local bSaved - TRUE when every sector the cases change was read and the layout is the formatted one
+' @local reserved - Reserved sectors from the VBR
+' @local bkRel - BPB_BkBootSec
+' @local bkLba - The backup boot sector, absolute
+' @local fat1Lba - First sector of FAT1
+' @local fat2Lba - First sector of FAT2
+' @local dataLba - First sector of the data region (cluster 2, the root)
+' @local altLba - The third sector of the boot record, which Case 5 borrows for the FSInfo
+
+    utils.startTestGroup(@"fsck On Volumes The Specification Allows Or Refuses")
+
+    reserved := 0
+    bkRel := 0
+    bSaved := readVerifySector(partitionStart, @buf2, @buf2_guard)
+    if bSaved
+        reserved := WORD[@buf2 + BPB_RESERVED_OFFSET]
+        bkRel := WORD[@buf2 + BPB_BACKUP_BOOT_OFFSET]
+        bSaved := bkRel <> 0 AND WORD[@buf2 + BPB_FSINFO_OFFSET] == 1 AND reserved > ALT_FSINFO_SECTOR
+    bkLba := partitionStart + bkRel
+    fat1Lba := partitionStart + reserved
+    fat2Lba := fat1Lba + sectorsPerFat
+    dataLba := fat2Lba + sectorsPerFat
+    altLba := partitionStart + ALT_FSINFO_SECTOR
+    if bSaved
+        bSaved := sd.readSectorRaw(bkLba, @bkVbrSave) == sd.SUCCESS
+    if bSaved
+        bSaved := sd.readSectorRaw(partitionStart + 1, @fsiSave) == sd.SUCCESS
+    if bSaved
+        bSaved := sd.readSectorRaw(fat1Lba, @fat1Save) == sd.SUCCESS
+    if bSaved
+        bSaved := sd.readSectorRaw(fat2Lba, @fat2Save) == sd.SUCCESS
+    if bSaved
+        bSaved := sd.readSectorRaw(dataLba, @rootSave) == sd.SUCCESS
+    if bSaved
+        bSaved := sd.readSectorRaw(altLba, @altSave) == sd.SUCCESS
+
+    if utils.requireSetup(bSaved, @"SETUP: the formatted FSInfo is sector 1, a backup boot sector exists, and every sector to restore was read")
+        fsckOneFatCase(bkLba, fat1Lba, fat2Lba, dataLba)
+        fsckBpbFieldCases(bkLba, fat1Lba, fat2Lba, dataLba)
+        fsckAuditRefusalCase()
+        fsckMirrorCase(bkLba, fat1Lba, fat2Lba)
+        fsckSpecValidCase(bkLba, altLba, fat1Lba, fat2Lba)
+        fsckPartitionTypeCases(bkLba, fat1Lba, fat2Lba, dataLba)
+        fsckPlantedTreeCase(fat1Lba, fat2Lba, dataLba)
+        fsckChainWalkCase(fat1Lba, fat2Lba, dataLba)
+        fsckMbrSignatureCase()
+        fsckMbrReadFailureCase()
+        fsckVbrReadFailureCase()
+        fsckFewClustersCase(bkLba, fat1Lba, fat2Lba, dataLba)
+
+PRI fsckPartitionTypeCases(bkLba, fat1Lba, fat2Lba, dataLba) | bSaved, bPlanted, bFinished, errorCnt, passCnt, failCnt, repairCnt, warnCnt, dirCnt, fileCnt
+' Case 7 of runFsckConformanceGroup(): the type byte of the MBR's first partition. The driver's
+' mount finds the volume only through a partition of type $0B or $0C and refuses any other, so
+' fsck, run as repair, must refuse a volume under any other type before a pass, and write
+' nothing. The type $0B, which mount accepts and the formatter does not write, is run through
+' the read-only audit as the control: it must be walked to the summary with no error.
+' The MBR is read before it is changed and written back, and read back, afterwards.
+'
+' @param bkLba - The backup boot sector
+' @param fat1Lba - First sector of FAT1
+' @param fat2Lba - First sector of FAT2
+' @param dataLba - First sector of the root
+' @local bSaved - TRUE when the formatted MBR was read and kept
+' @local bPlanted - TRUE when the control's type byte was written
+' @local bFinished - TRUE when the engine finished inside its time limit
+' @local errorCnt - Engine result: errors counted
+' @local passCnt - Engine result: structural checks passed
+' @local failCnt - Engine result: structural checks failed
+' @local repairCnt - Engine result: repairs needed
+' @local warnCnt - Engine result: warnings
+' @local dirCnt - Engine result: directories
+' @local fileCnt - Engine result: files
+
+    bSaved := sd.readSectorRaw(0, @mbrSave) == sd.SUCCESS
+    if utils.requireSetup(bSaved, @"SETUP: the formatted MBR was read and kept")
+        utils.startTest(@"fsck refuses a partition type the driver's mount refuses, before any pass, and writes nothing")
+        utils.setCheckCountPerTest(4)
+        utils.evaluateSubBool(partTypeRefused($00, bkLba, fat1Lba, fat2Lba, dataLba), @"partition type $00 (empty)", true)
+        utils.evaluateSubBool(partTypeRefused($06, bkLba, fat1Lba, fat2Lba, dataLba), @"partition type $06 (FAT16)", true)
+        utils.evaluateSubBool(partTypeRefused($07, bkLba, fat1Lba, fat2Lba, dataLba), @"partition type $07 (NTFS or exFAT)", true)
+        utils.evaluateSubBool(partTypeRefused($0E, bkLba, fat1Lba, fat2Lba, dataLba), @"partition type $0E (FAT16 LBA)", true)
+        utils.showSubTestResults()
+
+        utils.startTest(@"The audit walks a volume under the other FAT32 partition type, $0B, to its summary")
+        utils.setCheckCountPerTest(4)
+        bytemove(@buf, @mbrSave, sd.SECTOR_SIZE)
+        buf[sd.MBR_PART_TYPE_OFFSET] := sd.PART_TYPE_FAT32_LBA28
+        bPlanted := (sd.writeSectorRaw(0, @buf) == sd.SUCCESS)
+        utils.evaluateSubBool(bPlanted, @"MBR with partition type $0B written", true)
+        bFinished := false
+        errorCnt := -1
+        if bPlanted
+            bFinished := runEngine(false)
+            fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
+            restoreInitCard()
+        utils.evaluateSubBool(bFinished AND auditSawComplete AND NOT auditSawRefused, @"the audit finished, reached its summary and refused nothing", true)
+        utils.evaluateSubValue(errorCnt, @"audit errors", 0)
+        utils.evaluateSubBool(restoreSector(0, @mbrSave), @"formatted MBR written back and read back equal", true)
+        utils.showSubTestResults()
+
+PRI partTypeRefused(typeByte, bkLba, fat1Lba, fat2Lba, dataLba) : bOk | bPlanted, bFinished, bSame, bRestored
+' Plant one partition type in the MBR, run the engine as fsck, and say whether the volume was
+' refused before any pass with nothing written. The MBR is put back.
+'
+' @param typeByte - The partition type to plant
+' @param bkLba - The backup boot sector
+' @param fat1Lba - First sector of FAT1
+' @param fat2Lba - First sector of FAT2
+' @param dataLba - First sector of the root
+' @returns bOk - TRUE when the type was written, the engine refused the volume, reached no pass and no summary, the MBR still held the planted type and the boot sector, backup boot sector, FSInfo, FAT1, FAT2 and root first sectors read back unchanged, and the formatted MBR was written back
+' @local bPlanted - TRUE when the changed MBR was written
+' @local bFinished - TRUE when the engine finished inside its time limit
+' @local bSame - TRUE when every sector that must not change still holds what it held
+' @local bRestored - TRUE when the formatted MBR was written back and read back equal
+
+    bytemove(@mbrPlanted, @mbrSave, sd.SECTOR_SIZE)
+    mbrPlanted[sd.MBR_PART_TYPE_OFFSET] := typeByte
+    bPlanted := (sd.writeSectorRaw(0, @mbrPlanted) == sd.SUCCESS)
+    bFinished := false
+    if bPlanted
+        bFinished := runEngine(true)
+        restoreInitCard()
+    bSame := onCardEquals(0, @mbrPlanted)
+    bSame := onCardEquals(partitionStart, @buf2) AND bSame
+    bSame := onCardEquals(bkLba, @bkVbrSave) AND bSame
+    bSame := onCardEquals(partitionStart + 1, @fsiSave) AND bSame
+    bSame := onCardEquals(fat1Lba, @fat1Save) AND bSame
+    bSame := onCardEquals(fat2Lba, @fat2Save) AND bSame
+    bSame := onCardEquals(dataLba, @rootSave) AND bSame
+    bRestored := restoreSector(0, @mbrSave)
+    bOk := bPlanted AND bFinished AND auditSawRefused AND NOT auditSawPass1 AND NOT auditSawComplete AND bSame AND bRestored
+
+PRI fsckMbrSignatureCase() | bSaved, bPlanted, bFinished, errorCnt, passCnt, failCnt, repairCnt, warnCnt, dirCnt, fileCnt
+' Case 9 of runFsckConformanceGroup(): byte 510 of the MBR cleared, and the read-only audit run. The
+' MBR is refused before its partition entry is trusted, so the boot record is never read and no pass
+' runs. The verdict is STATUS: ERRORS REMAIN (never CLEAN, never UNSUPPORTED) and one error is counted.
+' The MBR reads back as planted before it is put back, and the boot sector as formatted.
+'
+' @local bSaved - TRUE when the formatted MBR was read and kept
+' @local bPlanted - TRUE when the changed MBR was written
+' @local bFinished - TRUE when the audit finished inside its time limit
+' @local errorCnt - Engine result: errors counted
+' @local passCnt - Engine result: structural checks passed
+' @local failCnt - Engine result: structural checks failed
+' @local repairCnt - Engine result: repairs needed
+' @local warnCnt - Engine result: warnings
+' @local dirCnt - Engine result: directories
+' @local fileCnt - Engine result: files
+
+    bSaved := sd.readSectorRaw(0, @mbrSave) == sd.SUCCESS
+    if utils.requireSetup(bSaved, @"SETUP: the formatted MBR was read and kept")
+        utils.startTest(@"The audit refuses an MBR whose boot signature is cleared with the verdict ERRORS REMAIN, before any pass, and writes nothing")
+        utils.setCheckCountPerTest(9)
+        bytemove(@mbrPlanted, @mbrSave, sd.SECTOR_SIZE)
+        mbrPlanted[sd.BOOT_SIG_OFFSET] := 0
+        bPlanted := (sd.writeSectorRaw(0, @mbrPlanted) == sd.SUCCESS)
+        bFinished := false
+        errorCnt := -1
+        if bPlanted
+            bFinished := runEngine(false)
+            fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
+            restoreInitCard()
+        utils.evaluateSubBool(bPlanted, @"MBR with byte 510 cleared written", true)
+        utils.evaluateSubBool(bFinished, @"audit finished inside its time limit", true)
+        utils.evaluateSubBool(auditSawInvalidMbr, @"the audit reports the invalid MBR signature", true)
+        utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean AND NOT auditSawStatusUnsupported, @"the verdict is STATUS: ERRORS REMAIN, neither CLEAN nor UNSUPPORTED", true)
+        utils.evaluateSubValue(errorCnt, @"errors counted: the signature", 1)
+        utils.evaluateSubBool(auditSawPass1 OR auditSawComplete, @"the audit reached no pass and no summary", false)
+        utils.evaluateSubBool(onCardEquals(0, @mbrPlanted), @"sector 0 unchanged: the MBR as planted", true)
+        utils.evaluateSubBool(onCardEquals(partitionStart, @buf2), @"boot sector unchanged", true)
+        utils.evaluateSubBool(restoreSector(0, @mbrSave), @"formatted MBR written back and read back equal", true)
+        utils.showSubTestResults()
+
+PRI fsckMbrReadFailureCase() | bSaved, bFinished, errorCnt, passCnt, failCnt, repairCnt, warnCnt, dirCnt, fileCnt
+' Case 10 of runFsckConformanceGroup(): the first card read of the read-only audit, which is the
+' MBR, fails with no retry. The run must say so, end with the verdict STATUS: ERRORS REMAIN (never
+' CLEAN, never UNSUPPORTED), count one error, reach no pass and write nothing.
+'
+' @local bSaved - TRUE when the formatted MBR was read and kept
+' @local bFinished - TRUE when the audit finished inside its time limit
+' @local errorCnt - Engine result: errors counted
+' @local passCnt - Engine result: structural checks passed
+' @local failCnt - Engine result: structural checks failed
+' @local repairCnt - Engine result: repairs needed
+' @local warnCnt - Engine result: warnings
+' @local dirCnt - Engine result: directories
+' @local fileCnt - Engine result: files
+
+    bSaved := sd.readSectorRaw(0, @mbrSave) == sd.SUCCESS
+    if utils.requireSetup(bSaved, @"SETUP: the formatted MBR was read and kept")
+        utils.startTest(@"The audit ends a run whose MBR cannot be read with the verdict ERRORS REMAIN, and writes nothing")
+        utils.setCheckCountPerTest(8)
+        bFinished := runAuditWithReadFault(1)
+        fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
+        restoreInitCard()
+        utils.evaluateSubBool(bFinished, @"audit finished inside its time limit", true)
+        utils.evaluateSubBool(auditSawMbrReadFailed, @"the audit reports that the MBR (sector 0) read failed", true)
+        utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean AND NOT auditSawStatusUnsupported, @"the verdict is STATUS: ERRORS REMAIN, neither CLEAN nor UNSUPPORTED", true)
+        utils.evaluateSubValue(errorCnt, @"errors counted: the failed read", 1)
+        utils.evaluateSubBool(auditSawPass1 OR auditSawComplete, @"the audit reached no pass and no summary", false)
+        utils.evaluateSubValue(sd.getTestErrorCount(), @"injected read failures fired: one", 1)
+        utils.evaluateSubBool(onCardEquals(0, @mbrSave), @"sector 0 unchanged: the formatted MBR", true)
+        utils.evaluateSubBool(onCardEquals(partitionStart, @buf2), @"boot sector unchanged", true)
+        utils.showSubTestResults()
+
+PRI fsckVbrReadFailureCase() | bSaved, bFinished, errorCnt, passCnt, failCnt, repairCnt, warnCnt, dirCnt, fileCnt
+' Case 11 of runFsckConformanceGroup(): the second card read of the read-only audit, which is the
+' VBR, fails with no retry. The expectations are those of Case 10, with the VBR named.
+'
+' @local bSaved - TRUE when the formatted MBR was read and kept
+' @local bFinished - TRUE when the audit finished inside its time limit
+' @local errorCnt - Engine result: errors counted
+' @local passCnt - Engine result: structural checks passed
+' @local failCnt - Engine result: structural checks failed
+' @local repairCnt - Engine result: repairs needed
+' @local warnCnt - Engine result: warnings
+' @local dirCnt - Engine result: directories
+' @local fileCnt - Engine result: files
+
+    bSaved := sd.readSectorRaw(0, @mbrSave) == sd.SUCCESS
+    if utils.requireSetup(bSaved, @"SETUP: the formatted MBR was read and kept")
+        utils.startTest(@"The audit ends a run whose VBR cannot be read with the verdict ERRORS REMAIN, and writes nothing")
+        utils.setCheckCountPerTest(8)
+        bFinished := runAuditWithReadFault(2)
+        fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
+        restoreInitCard()
+        utils.evaluateSubBool(bFinished, @"audit finished inside its time limit", true)
+        utils.evaluateSubBool(auditSawVbrReadFailed, @"the audit reports that the VBR read failed", true)
+        utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean AND NOT auditSawStatusUnsupported, @"the verdict is STATUS: ERRORS REMAIN, neither CLEAN nor UNSUPPORTED", true)
+        utils.evaluateSubValue(errorCnt, @"errors counted: the failed read", 1)
+        utils.evaluateSubBool(auditSawPass1 OR auditSawComplete, @"the audit reached no pass and no summary", false)
+        utils.evaluateSubValue(sd.getTestErrorCount(), @"injected read failures fired: one", 1)
+        utils.evaluateSubBool(onCardEquals(0, @mbrSave), @"sector 0 unchanged: the formatted MBR", true)
+        utils.evaluateSubBool(onCardEquals(partitionStart, @buf2), @"boot sector unchanged", true)
+        utils.showSubTestResults()
+
+PRI runAuditWithReadFault(readIndex) : bFinished
+' Run the read-only audit with one of its card reads set to fail with no retry, and disarm the hook
+' afterwards whether or not it fired. The injection counters are cleared first, so the count that
+' the caller reads afterwards is what this run injected. The hooks are plain driver variables, so
+' they are set and cleared with the driver stopped, as the audit leaves it.
+'
+' @param readIndex - Which card read of the audit fails, counting from its first (1 = the first)
+' @returns bFinished - TRUE when the audit finished inside its time limit
+
+    sd.clearTestErrors()
+    sd.setTestFailReadAfter(readIndex)
+    bFinished := runEngine(false)
+    sd.setTestFailReadAfter(0)
+
+PRI fsckFewClustersCase(bkLba, fat1Lba, fat2Lba, dataLba) | reserved, clusterSectors, fatSectors, floorTotal, bFits, bPlanted, bFinished, bSame, errorCnt, passCnt, failCnt, repairCnt, warnCnt, dirCnt, fileCnt
+' Case 12 of runFsckConformanceGroup(): the boot sector's total sector count lowered to describe
+' 65,524 data clusters, run as fsck. The count a BPB describes is its total sectors less the
+' reserved sectors and both FATs, over the sectors per cluster, so a total of reserved + 2 * sectors
+' per FAT + 65,524 * sectors per cluster describes exactly that many; on the formatted volume
+' (32 + 2 * 1,024 + 65,524 * 8) that is 526,272 sectors, inside the partition, and its FAT has cells
+' for 1,024 * 128 - 2 = 131,070 clusters. Only the boot sector changes. The volume is refused as
+' damage before any pass, the message names the count and the 65,525 a FAT32 volume has, the verdict
+' is STATUS: ERRORS REMAIN (never CLEAN, never UNSUPPORTED), one error is counted, and the backup
+' boot sector, FSInfo, FAT1, FAT2 and root first sectors, and the boot sector as planted, read back
+' unchanged. The formatted boot sector is then put back.
+'
+' @param bkLba - The backup boot sector
+' @param fat1Lba - First sector of FAT1
+' @param fat2Lba - First sector of FAT2
+' @param dataLba - First sector of the root
+' @local reserved - Reserved sectors from the formatted boot sector
+' @local clusterSectors - Sectors per cluster from the formatted boot sector
+' @local fatSectors - Sectors per FAT from the formatted boot sector
+' @local floorTotal - The total sector count planted
+' @local bFits - TRUE when the planted volume is inside the formatted one and its FAT has cells for every cluster it describes
+' @local bPlanted - TRUE when the changed boot sector was written
+' @local bFinished - TRUE when the engine finished inside its time limit
+' @local bSame - TRUE when every sector that must not change still holds what it held
+' @local errorCnt - Engine result: errors counted
+' @local passCnt - Engine result: structural checks passed
+' @local failCnt - Engine result: structural checks failed
+' @local repairCnt - Engine result: repairs needed
+' @local warnCnt - Engine result: warnings
+' @local dirCnt - Engine result: directories
+' @local fileCnt - Engine result: files
+
+    reserved := WORD[@buf2 + BPB_RESERVED_OFFSET]
+    clusterSectors := buf2[BPB_SEC_PER_CLUS_OFFSET]
+    fatSectors := LONG[@buf2 + BPB_FAT_SIZE_OFFSET]
+    floorTotal := reserved + 2 * fatSectors + (sd.FAT32_MIN_CLUSTERS - 1) * clusterSectors
+    bFits := clusterSectors > 0 AND floorTotal +< LONG[@buf2 + BPB_TOTAL_SECTORS_OFFSET] AND (sd.FAT32_MIN_CLUSTERS - 1) +<= fatSectors * sd.FAT_ENTRIES_PER_SECTOR - sd.ROOT_CLUSTER
+    if utils.requireSetup(bFits, @"SETUP: the formatted volume holds 65,524 clusters and its FAT has a cell for each")
+        utils.startTest(@"fsck refuses a boot sector of 65,524 data clusters as damage, with the verdict ERRORS REMAIN, before any pass, and writes nothing")
+        utils.setCheckCountPerTest(9)
+        bytemove(@bootPlanted, @buf2, sd.SECTOR_SIZE)
+        LONG[@bootPlanted + BPB_TOTAL_SECTORS_OFFSET] := floorTotal
+        bPlanted := (sd.writeSectorRaw(partitionStart, @bootPlanted) == sd.SUCCESS)
+        bFinished := false
+        errorCnt := -1
+        if bPlanted
+            bFinished := runEngine(true)
+            fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
+            restoreInitCard()
+        bSame := onCardEquals(bkLba, @bkVbrSave)
+        bSame := onCardEquals(partitionStart + 1, @fsiSave) AND bSame
+        bSame := onCardEquals(fat1Lba, @fat1Save) AND bSame
+        bSame := onCardEquals(fat2Lba, @fat2Save) AND bSame
+        bSame := onCardEquals(dataLba, @rootSave) AND bSame
+        utils.evaluateSubBool(bPlanted, @"boot sector describing 65,524 data clusters written", true)
+        utils.evaluateSubBool(bFinished, @"fsck finished inside its time limit", true)
+        utils.evaluateSubBool(auditSawFewClusters, @"fsck names the cluster count and the 65,525 a FAT32 volume has", true)
+        utils.evaluateSubBool(auditSawRefused AND NOT auditSawPass1 AND NOT auditSawComplete, @"the volume is refused before any pass", true)
+        utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean AND NOT auditSawStatusUnsupported, @"the verdict is STATUS: ERRORS REMAIN, neither CLEAN nor UNSUPPORTED", true)
+        utils.evaluateSubValue(errorCnt, @"errors counted: the cluster count", 1)
+        utils.evaluateSubBool(bSame, @"backup boot sector, FSInfo, FAT1, FAT2 and root first sectors unchanged", true)
+        utils.evaluateSubBool(onCardEquals(partitionStart, @bootPlanted), @"boot sector unchanged: as planted", true)
+        utils.evaluateSubBool(restoreSector(partitionStart, @buf2), @"formatted boot sector written back and read back equal", true)
+        utils.showSubTestResults()
+
+PRI fsckOneFatCase(bkLba, fat1Lba, fat2Lba, dataLba) | bCorrupted, bFinished, bSame, errorCnt, passCnt, failCnt, repairCnt, warnCnt, dirCnt, fileCnt
+' Case 1 of runFsckConformanceGroup(): NumFATs = 1, run as fsck. One FAT is legal (the
+' specification recommends 2 and accepts 1), so the volume is refused as UNSUPPORTED, never as
+' damaged: no error is counted and the verdict is STATUS: UNSUPPORTED.
+'
+' @param bkLba - The backup boot sector
+' @param fat1Lba - First sector of FAT1
+' @param fat2Lba - First sector of FAT2
+' @param dataLba - First sector of the root
+' @local bCorrupted - TRUE when the changed boot sector was written
+' @local bFinished - TRUE when the engine finished inside its time limit
+' @local bSame - TRUE when every sector that must not change still holds what it held
+' @local errorCnt - Engine result: errors counted
+' @local passCnt - Engine result: structural checks passed
+' @local failCnt - Engine result: structural checks failed
+' @local repairCnt - Engine result: repairs
+' @local warnCnt - Engine result: warnings
+' @local dirCnt - Engine result: directories
+' @local fileCnt - Engine result: files
+
+    utils.startTest(@"A volume with one FAT is refused by fsck as unsupported, not damaged, before any pass, and nothing is written")
+    utils.setCheckCountPerTest(9)
+    bytemove(@buf, @buf2, sd.SECTOR_SIZE)
+    buf[BPB_NUM_FATS_OFFSET] := 1
+    bCorrupted := (sd.writeSectorRaw(partitionStart, @buf) == sd.SUCCESS)
+    utils.evaluateSubBool(bCorrupted, @"boot sector with NumFATs = 1 written", true)
+    bFinished := false
+    errorCnt := -1
+    if bCorrupted
+        bFinished := runEngine(true)
+        fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
+        restoreInitCard()
+    utils.evaluateSubBool(bFinished, @"fsck finished inside its time limit", true)
+    utils.evaluateSubBool(auditSawOnlyTwo, @"fsck says only 2 FATs are supported", true)
+    utils.evaluateSubValue(errorCnt, @"errors counted: none, the volume is legal", 0)
+    utils.evaluateSubBool(auditSawStatusUnsupported AND NOT auditSawStatusErrors AND NOT auditSawStatusClean, @"the verdict is STATUS: UNSUPPORTED, neither ERRORS REMAIN nor CLEAN", true)
+    utils.evaluateSubValue(fsck.getUnsupportedCount(), @"unsupported features counted", 1)
+    utils.evaluateSubBool(auditSawComplete, @"fsck reached a summary", false)
+    bSame := onCardEquals(bkLba, @bkVbrSave)
+    bSame := onCardEquals(partitionStart + 1, @fsiSave) AND bSame
+    bSame := onCardEquals(fat1Lba, @fat1Save) AND bSame
+    bSame := onCardEquals(fat2Lba, @fat2Save) AND bSame
+    bSame := onCardEquals(dataLba, @rootSave) AND bSame
+    utils.evaluateSubBool(bSame, @"backup boot sector, FSInfo, FAT1, FAT2 and root first sectors unchanged", true)
+    utils.evaluateSubBool(restoreSector(partitionStart, @buf2), @"boot sector restored", true)
+    utils.showSubTestResults()
+
+PRI fsckBpbFieldCases(bkLba, fat1Lba, fat2Lba, dataLba)
+' Case 2 of runFsckConformanceGroup(): each boot sector field the driver's mount refuses,
+' planted alone in the primary boot sector, and the engine run as fsck.
+'
+' @param bkLba - The backup boot sector
+' @param fat1Lba - First sector of FAT1
+' @param fat2Lba - First sector of FAT2
+' @param dataLba - First sector of the root
+
+    utils.startTest(@"fsck refuses a boot sector the driver's mount refuses, before any pass, and writes nothing")
+    utils.setCheckCountPerTest(9)
+    utils.evaluateSubBool(bpbFieldRefused(BPB_BYTES_PER_SEC_OFFSET, 2, 1024, bkLba, fat1Lba, fat2Lba, dataLba), @"bytes per sector 1024", true)
+    utils.evaluateSubBool(bpbFieldRefused(BPB_BYTES_PER_SEC_OFFSET, 2, 1000, bkLba, fat1Lba, fat2Lba, dataLba), @"bytes per sector 1000 (not a value the specification allows)", true)
+    utils.evaluateSubBool(bpbFieldRefused(BPB_SEC_PER_CLUS_OFFSET, 1, 3, bkLba, fat1Lba, fat2Lba, dataLba), @"sectors per cluster 3", true)
+    utils.evaluateSubBool(bpbFieldRefused(BPB_RESERVED_OFFSET, 2, 0, bkLba, fat1Lba, fat2Lba, dataLba), @"reserved sectors 0", true)
+    utils.evaluateSubBool(bpbFieldRefused(BPB_FS_VERSION_OFFSET, 2, $0100, bkLba, fat1Lba, fat2Lba, dataLba), @"filesystem version 1:0", true)
+    utils.evaluateSubBool(bpbFieldRefused(BPB_ROOT_ENTRIES_OFFSET, 2, 512, bkLba, fat1Lba, fat2Lba, dataLba), @"root entry count 512", true)
+    utils.evaluateSubBool(bpbFieldRefused(BPB_TOTAL_SEC_16_OFFSET, 2, 100, bkLba, fat1Lba, fat2Lba, dataLba), @"16-bit total sectors 100", true)
+    utils.evaluateSubBool(bpbFieldRefused(BPB_FAT_SIZE_16_OFFSET, 2, 100, bkLba, fat1Lba, fat2Lba, dataLba), @"16-bit FAT size 100", true)
+    utils.evaluateSubBool(bpbFieldRefused(BPB_TOTAL_SECTORS_OFFSET, 4, totalSectors + 1, bkLba, fat1Lba, fat2Lba, dataLba), @"total sectors one past the partition", true)
+    utils.showSubTestResults()
+
+PRI bpbFieldRefused(fieldOffset, fieldBytes, value, bkLba, fat1Lba, fat2Lba, dataLba) : bOk | bCorrupted, bFinished, bSame, bRestored
+' Plant one value in the primary boot sector, run the engine as fsck, and say whether the
+' volume was refused before any pass with nothing written. The boot sector is put back.
+'
+' @param fieldOffset - Byte offset of the field in the boot sector
+' @param fieldBytes - Width of the field: 1, 2 or 4
+' @param value - What to plant
+' @param bkLba - The backup boot sector
+' @param fat1Lba - First sector of FAT1
+' @param fat2Lba - First sector of FAT2
+' @param dataLba - First sector of the root
+' @returns bOk - TRUE when the planted value was written, the engine refused the volume, reached no pass and no summary, and the backup boot sector, FSInfo, FAT1, FAT2 and root first sectors read back unchanged
+' @local bCorrupted - TRUE when the changed boot sector was written
+' @local bFinished - TRUE when the engine finished inside its time limit
+' @local bSame - TRUE when every sector that must not change still holds what it held
+' @local bRestored - TRUE when the formatted boot sector was written back
+
+    bytemove(@buf, @buf2, sd.SECTOR_SIZE)
+    case fieldBytes
+        1: buf[fieldOffset] := value
+        2: WORD[@buf + fieldOffset] := value
+        4: LONG[@buf + fieldOffset] := value
+    bCorrupted := (sd.writeSectorRaw(partitionStart, @buf) == sd.SUCCESS)
+    bFinished := false
+    if bCorrupted
+        bFinished := runEngine(true)
+        restoreInitCard()
+    bSame := onCardEquals(bkLba, @bkVbrSave)
+    bSame := onCardEquals(partitionStart + 1, @fsiSave) AND bSame
+    bSame := onCardEquals(fat1Lba, @fat1Save) AND bSame
+    bSame := onCardEquals(fat2Lba, @fat2Save) AND bSame
+    bSame := onCardEquals(dataLba, @rootSave) AND bSame
+    bRestored := restoreSector(partitionStart, @buf2)
+    bOk := bCorrupted AND bFinished AND auditSawRefused AND NOT auditSawPass1 AND NOT auditSawComplete AND bSame AND bRestored
+
+PRI fsckAuditRefusalCase() | bCorrupted, bFinished, errorCnt, failCnt, passCnt, repairCnt, warnCnt, dirCnt, fileCnt
+' Case 3 of runFsckConformanceGroup(): bytes per sector 1024, run as the read-only audit. 1024 is
+' a value the specification allows, so the field is reported as unsupported (no failed check, no
+' error, the verdict STATUS: UNSUPPORTED), and no pass walks geometry derived from it.
+'
+' @local bCorrupted - TRUE when the changed boot sector was written
+' @local bFinished - TRUE when the engine finished inside its time limit
+' @local errorCnt - Engine result: errors counted
+' @local failCnt - Engine result: structural checks failed
+' @local passCnt - Engine result: structural checks passed
+' @local repairCnt - Engine result: repairs needed
+' @local warnCnt - Engine result: warnings
+' @local dirCnt - Engine result: directories
+' @local fileCnt - Engine result: files
+
+    utils.startTest(@"The audit reports 1024 bytes per sector as legal but unsupported, not as damage, and walks no geometry")
+    utils.setCheckCountPerTest(8)
+    bytemove(@buf, @buf2, sd.SECTOR_SIZE)
+    WORD[@buf + BPB_BYTES_PER_SEC_OFFSET] := 1024
+    bCorrupted := (sd.writeSectorRaw(partitionStart, @buf) == sd.SUCCESS)
+    utils.evaluateSubBool(bCorrupted, @"boot sector with 1024 bytes per sector written", true)
+    bFinished := false
+    errorCnt := -1
+    failCnt := -1
+    if bCorrupted
+        bFinished := runEngine(false)
+        fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
+        restoreInitCard()
+    utils.evaluateSubBool(bFinished, @"audit finished inside its time limit", true)
+    utils.evaluateSubBool(auditSawBytesUnsupported, @"the bytes-per-sector value is reported as unsupported", true)
+    utils.evaluateSubValue(failCnt, @"failed structural checks: none", 0)
+    utils.evaluateSubValue(errorCnt, @"errors counted: none", 0)
+    utils.evaluateSubBool(auditSawStatusUnsupported AND NOT auditSawStatusErrors AND NOT auditSawStatusClean, @"the verdict is STATUS: UNSUPPORTED", true)
+    utils.evaluateSubBool(auditSawPass1 OR auditSawComplete, @"the audit reached a pass or a summary", false)
+    utils.evaluateSubBool(restoreSector(partitionStart, @buf2), @"boot sector restored", true)
+    utils.showSubTestResults()
+
+PRI fsckMirrorCase(bkLba, fat1Lba, fat2Lba) | bPlanted, bFinished, bSame, errorCnt, passCnt, failCnt, repairCnt, warnCnt, dirCnt, fileCnt
+' Case 4 of runFsckConformanceGroup(): ExtFlags bit 7 set, run as fsck. FAT1 carries a
+' cluster that no directory entry reaches (pass 3 would free it, in FAT1 and in FAT2), and
+' FAT2 carries a cell of its own that FAT1 does not (pass 4 would overwrite it from FAT1). The
+' volume must be refused before any pass, so neither FAT's first sector changes.
+'
+' @param bkLba - The backup boot sector
+' @param fat1Lba - First sector of FAT1
+' @param fat2Lba - First sector of FAT2
+' @local bPlanted - TRUE when both boot sectors and both FAT cells were written
+' @local bFinished - TRUE when the engine finished inside its time limit
+' @local bSame - TRUE when a check on the card held
+' @local errorCnt - Engine result: errors counted
+' @local passCnt - Engine result: structural checks passed
+' @local failCnt - Engine result: structural checks failed
+' @local repairCnt - Engine result: repairs
+' @local warnCnt - Engine result: warnings
+' @local dirCnt - Engine result: directories
+' @local fileCnt - Engine result: files
+
+    utils.startTest(@"fsck with FAT mirroring disabled is refused as unsupported before any pass and leaves both FATs as they are")
+    utils.setCheckCountPerTest(9)
+    bytemove(@buf, @buf2, sd.SECTOR_SIZE)
+    WORD[@buf + BPB_EXT_FLAGS_OFFSET] := EXT_FLAGS_ONE_FAT
+    bPlanted := (sd.writeSectorRaw(partitionStart, @buf) == sd.SUCCESS)
+    if bPlanted
+        bytemove(@buf, @bkVbrSave, sd.SECTOR_SIZE)
+        WORD[@buf + BPB_EXT_FLAGS_OFFSET] := EXT_FLAGS_ONE_FAT
+        bPlanted := (sd.writeSectorRaw(bkLba, @buf) == sd.SUCCESS)
+    if bPlanted
+        bytemove(@fat1Moved, @fat1Save, sd.SECTOR_SIZE)
+        LONG[@fat1Moved + (PLANTED_FAT2_CELL + 1) * FAT_CELL_BYTES] := sd.FAT32_EOC_MARK
+        bPlanted := (sd.writeSectorRaw(fat1Lba, @fat1Moved) == sd.SUCCESS)
+    if bPlanted
+        bytemove(@fat2Moved, @fat2Save, sd.SECTOR_SIZE)
+        LONG[@fat2Moved + PLANTED_FAT2_CELL * FAT_CELL_BYTES] := sd.FAT32_EOC_MARK
+        bPlanted := (sd.writeSectorRaw(fat2Lba, @fat2Moved) == sd.SUCCESS)
+    utils.evaluateSubBool(bPlanted, @"ExtFlags $0081 in both boot sectors, a lost cluster in FAT1 and a cell in FAT2 planted", true)
+    bFinished := false
+    errorCnt := 0
+    if bPlanted
+        bFinished := runEngine(true)
+        fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
+        restoreInitCard()
+    utils.evaluateSubBool(bFinished, @"fsck finished inside its time limit", true)
+    utils.evaluateSubBool(auditSawMirror, @"fsck says FAT mirroring is disabled", true)
+    utils.evaluateSubValue(errorCnt, @"the refusal is counted as no error: disabling mirroring is legal", 0)
+    utils.evaluateSubBool(auditSawStatusUnsupported AND NOT auditSawStatusErrors, @"the verdict is STATUS: UNSUPPORTED", true)
+    utils.evaluateSubBool(auditSawComplete, @"fsck reached a summary", false)
+    bSame := onCardEquals(fat1Lba, @fat1Moved)
+    utils.evaluateSubBool(bSame, @"FAT1 first sector still holds the planted lost cluster", true)
+    bSame := onCardEquals(fat2Lba, @fat2Moved)
+    utils.evaluateSubBool(bSame, @"FAT2 first sector still holds the planted cell", true)
+    bSame := restoreSector(partitionStart, @buf2)
+    bSame := restoreSector(bkLba, @bkVbrSave) AND bSame
+    bSame := restoreSector(fat1Lba, @fat1Save) AND bSame
+    bSame := restoreSector(fat2Lba, @fat2Save) AND bSame
+    utils.evaluateSubBool(bSame, @"boot sectors and both FAT first sectors restored", true)
+    utils.showSubTestResults()
+
+PRI fsckSpecValidCase(bkLba, altLba, fat1Lba, fat2Lba) | bPlanted, bFinished, bSame, errorCnt, passCnt, failCnt, repairCnt, warnCnt, dirCnt, fileCnt
+' Case 5 of runFsckConformanceGroup(): spec-valid media byte, FSInfo sector and FAT[1] state
+' bits, hidden sectors other than 0 and the partition start, and an absent extended boot
+' signature with zero BS_VolID, BS_VolLab and BS_FilSysType, run as the read-only audit. The
+' last two are advisory: noted, never failed.
+'
+' @param bkLba - The backup boot sector
+' @param altLba - The sector the FSInfo is copied to
+' @param fat1Lba - First sector of FAT1
+' @param fat2Lba - First sector of FAT2
+' @local bPlanted - TRUE when every changed sector was written
+' @local bFinished - TRUE when the engine finished inside its time limit
+' @local bSame - TRUE when the restore of every changed sector held
+' @local errorCnt - Engine result: errors counted
+' @local passCnt - Engine result: structural checks passed
+' @local failCnt - Engine result: structural checks failed
+' @local repairCnt - Engine result: repairs needed
+' @local warnCnt - Engine result: warnings
+' @local dirCnt - Engine result: directories
+' @local fileCnt - Engine result: files
+
+    utils.startTest(@"The audit passes a legal media byte, an FSInfo in sector 2, FAT[1] state bits clear, other hidden sectors and no extended boot signature")
+    utils.setCheckCountPerTest(10)
+
+    ' The FSInfo moves to sector 2: its content is copied there and both boot sectors name it
+    bytemove(@buf, @fsiSave, sd.SECTOR_SIZE)
+    bPlanted := (sd.writeSectorRaw(altLba, @buf) == sd.SUCCESS)
+    if bPlanted
+        bytemove(@buf, @buf2, sd.SECTOR_SIZE)
+        buf[BPB_MEDIA_OFFSET] := LEGAL_MEDIA_BYTE
+        WORD[@buf + BPB_FSINFO_OFFSET] := ALT_FSINFO_SECTOR
+        plantAdvisoryFields(@buf)
+        bPlanted := (sd.writeSectorRaw(partitionStart, @buf) == sd.SUCCESS)
+    if bPlanted
+        bytemove(@buf, @bkVbrSave, sd.SECTOR_SIZE)
+        buf[BPB_MEDIA_OFFSET] := LEGAL_MEDIA_BYTE
+        WORD[@buf + BPB_FSINFO_OFFSET] := ALT_FSINFO_SECTOR
+        plantAdvisoryFields(@buf)
+        bPlanted := (sd.writeSectorRaw(bkLba, @buf) == sd.SUCCESS)
+
+    ' Both FATs carry FAT[0] for that media byte and FAT[1] with both state bits clear
+    if bPlanted
+        bytemove(@fat1Moved, @fat1Save, sd.SECTOR_SIZE)
+        LONG[@fat1Moved] := FAT0_FOR_MEDIA
+        LONG[@fat1Moved + FAT_CELL_BYTES] := FAT1_STATE_CLEAR
+        bPlanted := (sd.writeSectorRaw(fat1Lba, @fat1Moved) == sd.SUCCESS)
+    if bPlanted
+        bytemove(@fat2Moved, @fat2Save, sd.SECTOR_SIZE)
+        LONG[@fat2Moved] := FAT0_FOR_MEDIA
+        LONG[@fat2Moved + FAT_CELL_BYTES] := FAT1_STATE_CLEAR
+        bPlanted := (sd.writeSectorRaw(fat2Lba, @fat2Moved) == sd.SUCCESS)
+    utils.evaluateSubBool(bPlanted, @"media $F9, FSInfo in sector 2 and FAT[1] state bits clear written", true)
+
+    bFinished := false
+    errorCnt := -1
+    if bPlanted
+        bFinished := runEngine(false)
+        fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
+        restoreInitCard()
+    utils.evaluateSubBool(bFinished, @"audit finished inside its time limit", true)
+    utils.evaluateSubBool(auditSawMediaPass AND NOT auditSawMediaFail, @"media type $F9 passes", true)
+    utils.evaluateSubBool(auditSawFsiOk AND NOT auditSawFsiFail, @"the FSInfo named by BPB_FSInfo is found and checked", true)
+    utils.evaluateSubBool(auditSawFat1Ok AND NOT auditSawFat1Wrong, @"FAT[1] with its state bits clear is not damage", true)
+    utils.evaluateSubValue(errorCnt, @"audit errors", 0)
+    utils.evaluateSubValue(failCnt, @"failed structural checks: legal values that differ from the formatter's are notes, not failures", 0)
+    utils.evaluateSubBool(auditSawNoteHidden AND auditSawNoteBootSig, @"hidden sectors that are not the partition start, and an absent extended boot signature with zero fields, are noted", true)
+    utils.evaluateSubBool(NOT auditSawStatusErrors, @"the verdict is not ERRORS REMAIN", true)
+
+    ' Put every changed sector back, whatever the checks found
+    bSame := restoreSector(altLba, @altSave)
+    bSame := restoreSector(partitionStart, @buf2) AND bSame
+    bSame := restoreSector(bkLba, @bkVbrSave) AND bSame
+    bSame := restoreSector(fat1Lba, @fat1Save) AND bSame
+    bSame := restoreSector(fat2Lba, @fat2Save) AND bSame
+    utils.evaluateSubBool(bSame, @"sector 2, both boot sectors and both FAT first sectors restored", true)
+    utils.showSubTestResults()
+
+PRI plantAdvisoryFields(pBootSector)
+' Change a boot sector's fields to legal values the formatter does not write: hidden sectors
+' that are neither 0 nor the partition start, and no extended boot signature with BS_VolID,
+' BS_VolLab and BS_FilSysType all zero (the specification asks for the signature only when one
+' of them is non-zero).
+'
+' @param pBootSector - Pointer to the 512-byte boot sector to change
+
+    LONG[pBootSector + BPB_HIDDEN_OFFSET] := ADVISORY_HIDDEN_SECTORS
+    BYTE[pBootSector + BPB_EXT_BOOT_SIG_OFFSET] := 0
+    bytefill(pBootSector + BPB_VOLUME_SERIAL_OFFSET, 0, BPB_BOOT_FIELDS_BYTES)
+
+PRI runLabelGroup() | result, bUntouched, dataLba
+' One test group: the formatter's volume label is stored as the driver's setVolumeLabel() stores
+' one, and a label the formatter refuses leaves the card as it was. Formats the volume of
+' SMALL_VOLUME_SECTORS sectors the fsck groups ran on (formatVolume() takes the same label as
+' formatWithLabel()), again, so the sectors it reads stay where they were.
+'
+' Case 1: a label of $E5 followed by "bc-test" in lower case. Stored upper case, space-padded to
+' 11, the first byte $E5 in both boot sectors and $05 in the root directory entry.
+'
+' Case 2: a label holding a colon, which a FAT name may not hold. formatWithLabel() returns
+' FALSE and the boot sector, backup boot sector and root first sector are exactly as the
+' first case left them.
+'
+' Case 3: an empty label, and a label of spaces only. Each is no label: the root's first entry is
+' the end marker, and both boot sectors hold "NO NAME    ".
+'
+' Case 4: a label that starts with a space and has other characters. formatVolume() returns FALSE
+' and the boot sector, backup boot sector and root first sector are as case 3 left them.
+'
+' @local result - Return value of a call
+' @local bUntouched - TRUE when the sectors a refused format must not touch read back unchanged
+' @local dataLba - First sector of the root, from the boot sector's reserved sector count
+
+    utils.startTestGroup(@"Format Volume Label Normalization")
+
+    bytefill(@customLabel, 0, 16)
+    customLabel[0] := sd.DIR_ENTRY_DELETED
+    bytemove(@customLabel + 1, @"bc-test", 7)
+    bytefill(@expectedLabel, " ", sd.SFN_TOTAL_LEN)
+    expectedLabel[0] := sd.DIR_ENTRY_DELETED
+    bytemove(@expectedLabel + 1, @"BC-TEST", 7)
+
+    sd.stop()
+    utils.startTest(@"Format with a lower-case label starting with $E5")
+    result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @customLabel, SMALL_VOLUME_SECTORS)
+    utils.evaluateBool(result, @"formatVolume() returns true", true)
+    fmt.stop()
+    restoreInitCard()
+
+    utils.startTest(@"The label is upper case, 11 bytes, $E5 in the boot sectors and $05 in the root entry")
+    utils.evaluateBool(labelIsStored(@expectedLabel, sd.DIR_ENTRY_KANJI), @"same 11 bytes in the root entry (first byte $05) and in both boot sectors", true)
+
+    ' Case 2: sectors a refused format must not touch, as the first case left them
+    bUntouched := readVerifySector(partitionStart, @buf2, @buf2_guard)
+    bUntouched := readVerifySector(partitionStart + 6, @bkVbrSave, @buf_guard) AND bUntouched
+    dataLba := partitionStart + WORD[@buf2 + BPB_RESERVED_OFFSET] + 2 * sectorsPerFat
+    bUntouched := readVerifySector(dataLba, @rootSave, @buf_guard) AND bUntouched
+    utils.requireSetup(bUntouched, @"SETUP: the second format's boot sectors and root were read")
+
+    bytefill(@customLabel, 0, 16)
+    bytemove(@customLabel, @"A:B", 3)
+    sd.stop()
+    utils.startTest(@"A label with a character a FAT name may not hold is refused and writes nothing")
+    utils.setCheckCountPerTest(2)
+    result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @customLabel, SMALL_VOLUME_SECTORS)
+    utils.evaluateSubBool(result, @"formatVolume() returns false", false)
+    fmt.stop()
+    restoreInitCard()
+    bUntouched := onCardEquals(partitionStart, @buf2)
+    bUntouched := onCardEquals(partitionStart + 6, @bkVbrSave) AND bUntouched
+    bUntouched := onCardEquals(dataLba, @rootSave) AND bUntouched
+    utils.evaluateSubBool(bUntouched, @"boot sector, backup boot sector and root first sector unchanged", true)
+    utils.showSubTestResults()
+
+    ' Case 3: an empty label, and one of spaces only, mean no label. The root directory gets no
+    ' label entry (its first entry is the end marker) and both boot sectors hold "NO NAME    ".
+    bytefill(@customLabel, 0, 16)
+    sd.stop()
+    utils.startTest(@"Format with an empty label")
+    result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @customLabel, SMALL_VOLUME_SECTORS)
+    utils.evaluateBool(result, @"formatVolume() returns true", true)
+    fmt.stop()
+    restoreInitCard()
+    utils.startTest(@"An empty label leaves the root without a label entry and writes NO NAME in both boot sectors")
+    utils.evaluateBool(noLabelIsStored(), @"first root entry is the end marker; BS_VolLab is NO NAME, in both boot sectors", true)
+
+    bytefill(@customLabel, " ", 5)
+    sd.stop()
+    utils.startTest(@"Format with a label of spaces only")
+    result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @customLabel, SMALL_VOLUME_SECTORS)
+    utils.evaluateBool(result, @"formatVolume() returns true", true)
+    fmt.stop()
+    restoreInitCard()
+    utils.startTest(@"A label of spaces only is no label either")
+    utils.evaluateBool(noLabelIsStored(), @"first root entry is the end marker; BS_VolLab is NO NAME, in both boot sectors", true)
+
+    ' Case 4: a label that starts with a space is refused with nothing written; the sectors are
+    ' those case 3 left
+    bUntouched := readVerifySector(partitionStart, @buf2, @buf2_guard)
+    bUntouched := readVerifySector(partitionStart + 6, @bkVbrSave, @buf_guard) AND bUntouched
+    dataLba := partitionStart + WORD[@buf2 + BPB_RESERVED_OFFSET] + 2 * sectorsPerFat
+    bUntouched := readVerifySector(dataLba, @rootSave, @buf_guard) AND bUntouched
+    utils.requireSetup(bUntouched, @"SETUP: the no-label volume's boot sectors and root were read")
+    bytefill(@customLabel, 0, 16)
+    bytemove(@customLabel, @" AB", 3)
+    sd.stop()
+    utils.startTest(@"A label that starts with a space is refused and writes nothing")
+    utils.setCheckCountPerTest(2)
+    result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @customLabel, SMALL_VOLUME_SECTORS)
+    utils.evaluateSubBool(result, @"formatVolume() returns false", false)
+    fmt.stop()
+    restoreInitCard()
+    bUntouched := onCardEquals(partitionStart, @buf2)
+    bUntouched := onCardEquals(partitionStart + 6, @bkVbrSave) AND bUntouched
+    bUntouched := onCardEquals(dataLba, @rootSave) AND bUntouched
+    utils.evaluateSubBool(bUntouched, @"boot sector, backup boot sector and root first sector unchanged", true)
+    utils.showSubTestResults()
+
+PRI noLabelIsStored() : bOk | idx, dataLba
+' Whether the volume carries no label: both boot sectors hold "NO NAME    " as BS_VolLab with
+' BS_BootSig $29, and the root's first entry is all zero (the end marker, so no label entry).
+'
+' @returns bOk - TRUE when the boot sector, the backup boot sector and the root's first sector were read and hold exactly that
+' @local idx - Byte index
+' @local dataLba - First sector of the root
+
+    bOk := readVerifySector(partitionStart + 6, @bkVbrSave, @buf_guard)
+    bOk := readVerifySector(partitionStart, @buf2, @buf2_guard) AND bOk
+    dataLba := partitionStart + WORD[@buf2 + BPB_RESERVED_OFFSET] + 2 * sectorsPerFat
+    bOk := readVerifySector(dataLba, @buf, @buf_guard) AND bOk
+    if bOk
+        repeat idx from 0 to sd.SFN_TOTAL_LEN - 1
+            if buf2[BPB_LABEL_OFFSET + idx] <> noNameText[idx] or bkVbrSave[BPB_LABEL_OFFSET + idx] <> noNameText[idx]
+                bOk := false
+        if buf2[BPB_EXT_BOOT_SIG_OFFSET] <> EXT_BOOT_SIG or bkVbrSave[BPB_EXT_BOOT_SIG_OFFSET] <> EXT_BOOT_SIG
+            bOk := false
+        repeat idx from 0 to sd.DIR_ENTRY_SIZE - 1
+            if buf[idx] <> 0
+                bOk := false
+
+PRI bootTailSector(lba) : bOk | idx
+' Whether a sector is the third sector of a FAT32 boot record: zeros, then the boot signature.
+'
+' @param lba - The sector
+' @returns bOk - TRUE when it was read, bytes 0 to 509 are 0 and bytes 510-511 are $55 $AA
+' @local idx - Byte index
+
+    bOk := readVerifySector(lba, @buf, @buf_guard)
+    if bOk
+        repeat idx from 0 to sd.BOOT_SIG_OFFSET - 1
+            if buf[idx] <> 0
+                bOk := false
+                quit
+    if bOk
+        bOk := WORD[@buf + sd.BOOT_SIG_OFFSET] == sd.BOOT_SIGNATURE
+
+PRI labelIsStored(pExpected, rootFirstByte) : bOk | idx, dataLba
+' Whether the volume label reads back as expected from the root directory's label entry, the
+' boot sector and the backup boot sector. The root's first sector is left in buf.
+'
+' @param pExpected - Pointer to the 11 bytes of the label as the boot sectors hold it
+' @param rootFirstByte - What the root directory entry holds as its first byte ($05 stands for $E5)
+' @returns bOk - TRUE when all three were read, the boot sectors hold the 11 bytes at BS_VolLab, and the root's first entry is a volume label holding rootFirstByte then bytes 1 to 10 of the 11
+' @local idx - Byte index
+' @local dataLba - First sector of the root
+
+    bOk := readVerifySector(partitionStart + 6, @bkVbrSave, @buf_guard)
+    bOk := readVerifySector(partitionStart, @buf2, @buf2_guard) AND bOk
+    dataLba := partitionStart + WORD[@buf2 + BPB_RESERVED_OFFSET] + 2 * sectorsPerFat
+    bOk := readVerifySector(dataLba, @buf, @buf_guard) AND bOk
+    if bOk
+        repeat idx from 0 to sd.SFN_TOTAL_LEN - 1
+            if buf2[BPB_LABEL_OFFSET + idx] <> BYTE[pExpected][idx] or bkVbrSave[BPB_LABEL_OFFSET + idx] <> BYTE[pExpected][idx]
+                bOk := false
+            if idx > 0 and buf[idx] <> BYTE[pExpected][idx]
+                bOk := false
+        if buf[0] <> rootFirstByte
+            bOk := false
+        if buf[sd.DE_ATTR_OFFSET] <> sd.ATTR_VOLUME_ID
+            bOk := false
+
+PRI fsckPlantedTreeCase(fat1Lba, fat2Lba, dataLba) | bkLba, clusterSectors, bPlanted, bFinished, bSame, errorCnt, passCnt, failCnt, repairCnt, warnCnt, dirCnt, fileCnt
+' Case 6 of runFsckConformanceGroup(): a directory tree planted raw, the engine run as fsck.
+'
+' The root gets five entries. SUBA (cluster 3) keeps a "." that names cluster 5 and a correct
+' "..". SUBB (cluster 4) keeps a correct "." and a ".." that names cluster 7 (the root's
+' children name 0). SUBC (cluster 6) is correct throughout and holds SUBD (cluster 7), whose
+' ".." must name SUBC's first cluster, 6. NOCLUS is a directory with first cluster 0. BADFILE.BIN
+' starts at cluster 8, whose cell links to cluster 9, whose cell holds the bad-cluster mark.
+' Both boot sectors also lose BS_BootSig while BS_VolID and BS_VolLab are set. Five errors are
+' expected: SUBA's ".", SUBB's "..", NOCLUS, the chain that reaches the bad cluster and the
+' missing signature. The chain is ended at cluster 8 and cluster 9 stays bad.
+'
+' Every cluster of a planted directory is written, so no leftover bytes in its later sectors
+' can read as live entries past the end of the directory.
+'
+' @param fat1Lba - First sector of FAT1
+' @param fat2Lba - First sector of FAT2
+' @param dataLba - First sector of the root
+' @local bkLba - The backup boot sector, absolute
+' @local clusterSectors - Sectors per cluster
+' @local bPlanted - TRUE when every planted sector was written
+' @local bFinished - TRUE when the engine finished inside its time limit
+' @local bSame - TRUE when a check on the card held
+' @local errorCnt - Engine result: errors counted
+' @local passCnt - Engine result: structural checks passed
+' @local failCnt - Engine result: structural checks failed
+' @local repairCnt - Engine result: repairs
+' @local warnCnt - Engine result: warnings
+' @local dirCnt - Engine result: directories
+' @local fileCnt - Engine result: files
+
+    clusterSectors := buf2[BPB_SEC_PER_CLUS_OFFSET]
+    bPlanted := clusterSectors > 0
+
+    ' The four directory clusters: cluster 3 SUBA, 4 SUBB, 6 SUBC, 7 SUBD
+    if bPlanted
+        bPlanted := plantDirCluster(dataLba + (3 - sd.ROOT_CLUSTER) * clusterSectors, clusterSectors, 5, 0, 0, 0)
+    if bPlanted
+        bPlanted := plantDirCluster(dataLba + (4 - sd.ROOT_CLUSTER) * clusterSectors, clusterSectors, 4, 7, 0, 0)
+    if bPlanted
+        bPlanted := plantDirCluster(dataLba + (6 - sd.ROOT_CLUSTER) * clusterSectors, clusterSectors, 6, 0, @"SUBD       ", 7)
+    if bPlanted
+        bPlanted := plantDirCluster(dataLba + (7 - sd.ROOT_CLUSTER) * clusterSectors, clusterSectors, 7, 6, 0, 0)
+
+    ' The root's entries
+    if bPlanted
+        bytemove(@buf, @rootSave, sd.SECTOR_SIZE)
+        putEntry(@buf + 1 * sd.DIR_ENTRY_SIZE, @"SUBA       ", sd.ATTR_DIRECTORY, 3, 0)
+        putEntry(@buf + 2 * sd.DIR_ENTRY_SIZE, @"SUBB       ", sd.ATTR_DIRECTORY, 4, 0)
+        putEntry(@buf + 3 * sd.DIR_ENTRY_SIZE, @"SUBC       ", sd.ATTR_DIRECTORY, 6, 0)
+        putEntry(@buf + 4 * sd.DIR_ENTRY_SIZE, @"NOCLUS     ", sd.ATTR_DIRECTORY, 0, 0)
+        putEntry(@buf + 5 * sd.DIR_ENTRY_SIZE, @"BADFILE BIN", ATTR_ARCHIVE_BIT, 8, 1)
+        bPlanted := (sd.writeSectorRaw(dataLba, @buf) == sd.SUCCESS)
+
+    ' Both FATs: clusters 3, 4, 6, 7 end a chain; 8 links to 9; 9 is bad
+    if bPlanted
+        bytemove(@fat1Moved, @fat1Save, sd.SECTOR_SIZE)
+        plantTreeCells(@fat1Moved)
+        bPlanted := (sd.writeSectorRaw(fat1Lba, @fat1Moved) == sd.SUCCESS)
+    if bPlanted
+        bytemove(@fat2Moved, @fat2Save, sd.SECTOR_SIZE)
+        plantTreeCells(@fat2Moved)
+        bPlanted := (sd.writeSectorRaw(fat2Lba, @fat2Moved) == sd.SUCCESS)
+
+    ' Both boot sectors lose BS_BootSig while BS_VolID and BS_VolLab are set: the fields are there
+    ' and are not marked as present, which is damage (they are equal, so pass 1 sees no mismatch)
+    bkLba := partitionStart + WORD[@buf2 + BPB_BACKUP_BOOT_OFFSET]
+    if bPlanted
+        bytemove(@buf, @buf2, sd.SECTOR_SIZE)
+        buf[BPB_EXT_BOOT_SIG_OFFSET] := 0
+        bPlanted := (sd.writeSectorRaw(partitionStart, @buf) == sd.SUCCESS)
+    if bPlanted
+        bytemove(@buf, @bkVbrSave, sd.SECTOR_SIZE)
+        buf[BPB_EXT_BOOT_SIG_OFFSET] := 0
+        bPlanted := (sd.writeSectorRaw(bkLba, @buf) == sd.SUCCESS)
+
+    utils.startTest(@"fsck reports a wrong dot entry, a wrong dotdot entry, a directory with no first cluster and a boot signature missing over set fields, and nothing else")
+    utils.setCheckCountPerTest(8)
+    utils.evaluateSubBool(bPlanted, @"four directories, a file chain, the root and FAT entries that reach them, and boot sectors without BS_BootSig planted", true)
+    bFinished := false
+    errorCnt := 0
+    if bPlanted
+        bFinished := runEngine(true)
+        fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
+        restoreInitCard()
+    utils.evaluateSubBool(bFinished, @"fsck finished inside its time limit", true)
+    utils.evaluateSubBool(auditSawDotWrong, @"SUBA's '.' naming cluster 5 is reported", true)
+    utils.evaluateSubBool(auditSawDotDotWrong, @"SUBB's '..' naming cluster 7 is reported", true)
+    utils.evaluateSubBool(auditSawNoClus, @"the directory with no first cluster is reported", true)
+    utils.evaluateSubValue(errorCnt, @"errors: those three, the bad-cluster chain and the boot signature", 5)
+    utils.evaluateSubBool(auditSawFailBootSig, @"the missing extended boot signature is a failed structural check", true)
+    utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean, @"the verdict is STATUS: ERRORS REMAIN, never CLEAN", true)
+    utils.showSubTestResults()
+
+    utils.startTest(@"fsck ends a chain before a bad cluster, names the file, and leaves the bad cluster marked bad")
+    utils.setCheckCountPerTest(6)
+    utils.evaluateSubBool(auditSawBadChain, @"the chain of BADFILE.BIN reaching the bad cluster is reported", true)
+    bSame := readVerifySector(fat1Lba, @buf, @buf_guard)
+    utils.evaluateSubBool(bSame AND (LONG[@buf + 8 * FAT_CELL_BYTES] & sd.FAT32_ENTRY_MASK) == sd.FAT32_EOC_MARK, @"FAT1: cluster 8, before the bad cluster, now ends the chain", true)
+    utils.evaluateSubBool(bSame AND (LONG[@buf + 9 * FAT_CELL_BYTES] & sd.FAT32_ENTRY_MASK) == FAT_BAD_CLUSTER_MARK, @"FAT1: cluster 9 is still marked bad", true)
+    bSame := readVerifySector(fat2Lba, @buf, @buf_guard)
+    utils.evaluateSubBool(bSame AND (LONG[@buf + 8 * FAT_CELL_BYTES] & sd.FAT32_ENTRY_MASK) == sd.FAT32_EOC_MARK AND (LONG[@buf + 9 * FAT_CELL_BYTES] & sd.FAT32_ENTRY_MASK) == FAT_BAD_CLUSTER_MARK, @"FAT2 holds the same two cells", true)
+
+    ' Put the root, both FATs and the FSInfo (whose free count the run repaired) back. The
+    ' planted directory clusters stay zero-filled, which is what a free cluster may hold.
+    bSame := restoreSector(dataLba, @rootSave)
+    bSame := restoreSector(fat1Lba, @fat1Save) AND bSame
+    bSame := restoreSector(fat2Lba, @fat2Save) AND bSame
+    bSame := restoreSector(partitionStart + 1, @fsiSave) AND bSame
+    bSame := restoreSector(partitionStart, @buf2) AND bSame
+    bSame := restoreSector(bkLba, @bkVbrSave) AND bSame
+    utils.evaluateSubBool(bSame, @"root, FAT first sectors, FSInfo and both boot sectors restored", true)
+    utils.evaluateSubBool(auditSawComplete, @"fsck reached its summary", true)
+    utils.showSubTestResults()
+
+PRI fsckChainWalkCase(fat1Lba, fat2Lba, dataLba) | clusters, reserved, bPlanted, bFinished, bSame, errorCnt, passCnt, failCnt, repairCnt, warnCnt, dirCnt, fileCnt
+' Case 8 of runFsckConformanceGroup(): root entries and FAT cells planted raw, the engine run as
+' fsck. Seven root entries follow the volume label:
+' NOCLUSF.BIN has a size and first cluster 0; LINKONE.BIN starts at cluster 10 whose cell holds
+' 1; LINKZERO.BIN at cluster 11 whose cell holds 0; PASTLAST.BIN at cluster 12 whose cell names
+' a cluster beyond the volume; CYCLE.BIN at cluster 13 which links to 14 and back; SHAREA.BIN at
+' 15, linked to 16, which ends the chain; SHAREB.BIN at 17, linked to the same cluster 16.
+' Cluster 19 is allocated and reached by no entry (a lost cluster) and cluster 20 carries the
+' bad-cluster mark and is reached by no entry. Three more entries follow: SHORTCH.BIN has a size
+' of 5000 and a chain of the one cluster 22 (two 4 KB clusters are needed); ZEROSIZE.BIN has
+' size 0 and first cluster 23; LONGCHN.BIN has size 1 and the chain 24, 25. Five errors are
+' expected: the entry with no cluster, the cycle, the cross-link, the chain too short and the
+' empty file with a cluster; the longer chain is a note and no error. Chains 10, 11 and 12 are
+' ended, and nothing is written to the cycle, the cross-link or the chains of the three new
+' entries. The lost cluster is freed in both FATs; the bad one stays bad.
+'
+' @param fat1Lba - First sector of FAT1
+' @param fat2Lba - First sector of FAT2
+' @param dataLba - First sector of the root
+' @local clusters - Data clusters of the volume, from the boot sector
+' @local reserved - Reserved sectors from the boot sector
+' @local bPlanted - TRUE when every planted sector was written
+' @local bFinished - TRUE when the engine finished inside its time limit
+' @local bSame - TRUE when a check on the card held
+' @local errorCnt - Engine result: errors counted
+' @local passCnt - Engine result: structural checks passed
+' @local failCnt - Engine result: structural checks failed
+' @local repairCnt - Engine result: repairs
+' @local warnCnt - Engine result: warnings
+' @local dirCnt - Engine result: directories
+' @local fileCnt - Engine result: files
+
+    reserved := WORD[@buf2 + BPB_RESERVED_OFFSET]
+    clusters := 0
+    if buf2[BPB_SEC_PER_CLUS_OFFSET] > 0
+        clusters := (totalSectors - reserved - 2 * sectorsPerFat) +/ buf2[BPB_SEC_PER_CLUS_OFFSET]
+    bPlanted := clusters > 0
+
+    if bPlanted
+        bytemove(@rootPlanted, @rootSave, sd.SECTOR_SIZE)
+        putEntry(@rootPlanted + 1 * sd.DIR_ENTRY_SIZE, @"NOCLUSF BIN", ATTR_ARCHIVE_BIT, 0, CHAIN_SIZE_NO_CLUSTER)
+        putEntry(@rootPlanted + 2 * sd.DIR_ENTRY_SIZE, @"LINKONE BIN", ATTR_ARCHIVE_BIT, CHAIN_LINK_ONE_CLUSTER, 1)
+        putEntry(@rootPlanted + 3 * sd.DIR_ENTRY_SIZE, @"LINKZEROBIN", ATTR_ARCHIVE_BIT, CHAIN_LINK_ZERO_CLUSTER, 1)
+        putEntry(@rootPlanted + 4 * sd.DIR_ENTRY_SIZE, @"PASTLASTBIN", ATTR_ARCHIVE_BIT, CHAIN_PAST_CLUSTER, 1)
+        putEntry(@rootPlanted + 5 * sd.DIR_ENTRY_SIZE, @"CYCLE   BIN", ATTR_ARCHIVE_BIT, CHAIN_CYCLE_CLUSTER, 1)
+        putEntry(@rootPlanted + 6 * sd.DIR_ENTRY_SIZE, @"SHAREA  BIN", ATTR_ARCHIVE_BIT, CHAIN_SHARE_CLUSTER, 1)
+        putEntry(@rootPlanted + 7 * sd.DIR_ENTRY_SIZE, @"SHAREB  BIN", ATTR_ARCHIVE_BIT, CHAIN_SHARE_B_CLUSTER, 1)
+        putEntry(@rootPlanted + 8 * sd.DIR_ENTRY_SIZE, @"SHORTCH BIN", ATTR_ARCHIVE_BIT, CHAIN_SHORT_CLUSTER, CHAIN_SHORT_SIZE)
+        putEntry(@rootPlanted + 9 * sd.DIR_ENTRY_SIZE, @"ZEROSIZEBIN", ATTR_ARCHIVE_BIT, CHAIN_ZERO_CLUSTER, 0)
+        putEntry(@rootPlanted + 10 * sd.DIR_ENTRY_SIZE, @"LONGCHN BIN", ATTR_ARCHIVE_BIT, CHAIN_LONG_CLUSTER, 1)
+        bPlanted := (sd.writeSectorRaw(dataLba, @rootPlanted) == sd.SUCCESS)
+    if bPlanted
+        bytemove(@fat1Moved, @fat1Save, sd.SECTOR_SIZE)
+        plantChainCells(@fat1Moved, clusters)
+        bPlanted := (sd.writeSectorRaw(fat1Lba, @fat1Moved) == sd.SUCCESS)
+    if bPlanted
+        bytemove(@fat2Moved, @fat2Save, sd.SECTOR_SIZE)
+        plantChainCells(@fat2Moved, clusters)
+        bPlanted := (sd.writeSectorRaw(fat2Lba, @fat2Moved) == sd.SUCCESS)
+
+    utils.startTest(@"fsck reports an entry with a size and no first cluster as an error and leaves the entry as it is")
+    utils.setCheckCountPerTest(4)
+    utils.evaluateSubBool(bPlanted, @"seven files, a lost cluster and a bad cluster planted in the root and both FATs", true)
+    bFinished := false
+    errorCnt := -1
+    if bPlanted
+        bFinished := runEngine(true)
+        fsck.getResults(@passCnt, @failCnt, @repairCnt, @errorCnt, @warnCnt, @dirCnt, @fileCnt)
+        restoreInitCard()
+    utils.evaluateSubBool(bFinished, @"fsck finished inside its time limit", true)
+    utils.evaluateSubBool((auditChainFlags & CHAIN_FLAG_SIZE_NO_CLUS) <> 0, @"the size of 100 with no first cluster is reported", true)
+    utils.evaluateSubBool(onCardEquals(dataLba, @rootPlanted), @"the root's first sector reads back as planted, that entry included", true)
+    utils.showSubTestResults()
+
+    utils.startTest(@"fsck counts a chain shorter than its size, and an empty file with a cluster, as errors, and notes a longer chain without counting it")
+    utils.setCheckCountPerTest(6)
+    utils.evaluateSubBool((auditChainFlags & CHAIN_FLAG_SHORT_CHAIN) <> 0, @"a size of 5000 on a chain of one 4 KB cluster is reported as too short", true)
+    utils.evaluateSubBool((auditChainFlags & CHAIN_FLAG_ZERO_SIZE) <> 0, @"a size of 0 with a first cluster is reported", true)
+    utils.evaluateSubBool((auditChainFlags & CHAIN_FLAG_LONG_CHAIN) <> 0, @"a size of 1 on a chain of two clusters is only a note", true)
+    utils.evaluateSubBool(onCardEquals(dataLba, @rootPlanted), @"the root's first sector still holds those three entries as planted", true)
+    utils.evaluateSubValueHex(fatCellAt(fat1Lba, CHAIN_SHORT_CLUSTER), @"FAT1 cell 22 is still the end of its one-cluster chain", sd.FAT32_EOC_MARK)
+    utils.evaluateSubValue(fatCellAt(fat1Lba, CHAIN_ZERO_CLUSTER), @"FAT1 cell 23, the empty file's cluster, is left allocated", sd.FAT32_EOC_MARK)
+    utils.showSubTestResults()
+
+    utils.startTest(@"fsck ends a chain whose next link is 0, 1 or past the last cluster, and reports a cycle and a cross-link as errors")
+    utils.setCheckCountPerTest(11)
+    utils.evaluateSubBool((auditChainFlags & CHAIN_FLAG_UNTERM_ONE) <> 0, @"cluster 10 linking to 1 is reported", true)
+    utils.evaluateSubBool((auditChainFlags & CHAIN_FLAG_UNTERM_ZERO) <> 0, @"cluster 11 linking to 0 is reported", true)
+    utils.evaluateSubBool((auditChainFlags & CHAIN_FLAG_LEAVES) <> 0, @"cluster 12 linking past the last cluster is reported", true)
+    utils.evaluateSubBool((auditChainFlags & CHAIN_FLAG_XLINK_CYCLE) <> 0, @"the cycle 13, 14, 13 is reported at cluster 13", true)
+    utils.evaluateSubBool((auditChainFlags & CHAIN_FLAG_XLINK_SHARED) <> 0, @"the cluster 16 two files reach is reported", true)
+    utils.evaluateSubValue(errorCnt, @"errors: the entry with no cluster, the cycle, the cross-link, the chain too short and the empty file with a cluster", 5)
+    utils.evaluateSubValueHex(fatCellAt(fat1Lba, CHAIN_LINK_ONE_CLUSTER), @"FAT1 cell 10 now ends the chain", sd.FAT32_EOC_MARK)
+    utils.evaluateSubValueHex(fatCellAt(fat1Lba, CHAIN_LINK_ZERO_CLUSTER), @"FAT1 cell 11 now ends the chain", sd.FAT32_EOC_MARK)
+    utils.evaluateSubValueHex(fatCellAt(fat1Lba, CHAIN_PAST_CLUSTER), @"FAT1 cell 12 now ends the chain", sd.FAT32_EOC_MARK)
+    utils.evaluateSubBool(fatCellAt(fat1Lba, CHAIN_CYCLE_CLUSTER) == CHAIN_CYCLE_NEXT AND fatCellAt(fat1Lba, CHAIN_CYCLE_NEXT) == CHAIN_CYCLE_CLUSTER, @"the cycle is left as planted, 13 -> 14 -> 13", true)
+    utils.evaluateSubValue(fatCellAt(fat1Lba, CHAIN_SHARE_B_CLUSTER), @"FAT1 cell 17 still links to the shared cluster", CHAIN_SHARED_CLUSTER)
+    utils.showSubTestResults()
+
+    utils.startTest(@"fsck frees a lost cluster in both FATs and leaves an unreferenced bad-cluster mark")
+    utils.setCheckCountPerTest(6)
+    utils.evaluateSubBool(auditSawComplete, @"fsck reached its summary", true)
+    utils.evaluateSubValueHex(fatCellAt(fat1Lba, CHAIN_LOST_CLUSTER), @"FAT1 cell 19, the lost cluster, is free", 0)
+    utils.evaluateSubValueHex(fatCellAt(fat2Lba, CHAIN_LOST_CLUSTER), @"FAT2 cell 19 is free", 0)
+    utils.evaluateSubValueHex(fatCellAt(fat1Lba, CHAIN_BAD_CLUSTER), @"FAT1 cell 20 is still marked bad", FAT_BAD_CLUSTER_MARK)
+    utils.evaluateSubValueHex(fatCellAt(fat2Lba, CHAIN_BAD_CLUSTER), @"FAT2 cell 20 is still marked bad", FAT_BAD_CLUSTER_MARK)
+
+    ' Put the root, both FATs and the FSInfo (whose free count the run repaired) back
+    bSame := restoreSector(dataLba, @rootSave)
+    bSame := restoreSector(fat1Lba, @fat1Save) AND bSame
+    bSame := restoreSector(fat2Lba, @fat2Save) AND bSame
+    bSame := restoreSector(partitionStart + 1, @fsiSave) AND bSame
+    utils.evaluateSubBool(bSame, @"root, FAT first sectors and FSInfo restored", true)
+    utils.showSubTestResults()
+
+PRI plantChainCells(pFatSector, clusters)
+' Set the FAT cells of the chain-walk case in a FAT first sector.
+'
+' @param pFatSector - Pointer to the 512-byte FAT sector
+' @param clusters - Data clusters of the volume; the link of CHAIN_PAST_CLUSTER names one beyond them
+
+    LONG[pFatSector + CHAIN_LINK_ONE_CLUSTER * FAT_CELL_BYTES] := 1
+    LONG[pFatSector + CHAIN_LINK_ZERO_CLUSTER * FAT_CELL_BYTES] := 0
+    LONG[pFatSector + CHAIN_PAST_CLUSTER * FAT_CELL_BYTES] := clusters + sd.ROOT_CLUSTER + CHAIN_PAST_BEYOND
+    LONG[pFatSector + CHAIN_CYCLE_CLUSTER * FAT_CELL_BYTES] := CHAIN_CYCLE_NEXT
+    LONG[pFatSector + CHAIN_CYCLE_NEXT * FAT_CELL_BYTES] := CHAIN_CYCLE_CLUSTER
+    LONG[pFatSector + CHAIN_SHARE_CLUSTER * FAT_CELL_BYTES] := CHAIN_SHARED_CLUSTER
+    LONG[pFatSector + CHAIN_SHARED_CLUSTER * FAT_CELL_BYTES] := sd.FAT32_EOC_MARK
+    LONG[pFatSector + CHAIN_SHARE_B_CLUSTER * FAT_CELL_BYTES] := CHAIN_SHARED_CLUSTER
+    LONG[pFatSector + CHAIN_LOST_CLUSTER * FAT_CELL_BYTES] := sd.FAT32_EOC_MARK
+    LONG[pFatSector + CHAIN_BAD_CLUSTER * FAT_CELL_BYTES] := FAT_BAD_CLUSTER_MARK
+    LONG[pFatSector + CHAIN_SHORT_CLUSTER * FAT_CELL_BYTES] := sd.FAT32_EOC_MARK
+    LONG[pFatSector + CHAIN_ZERO_CLUSTER * FAT_CELL_BYTES] := sd.FAT32_EOC_MARK
+    LONG[pFatSector + CHAIN_LONG_CLUSTER * FAT_CELL_BYTES] := CHAIN_LONG_NEXT
+    LONG[pFatSector + CHAIN_LONG_NEXT * FAT_CELL_BYTES] := sd.FAT32_EOC_MARK
+
+PRI fatCellAt(fatLba, cell) : cellValue
+' One cell of a FAT's first sector, read from the card, without its reserved high 4 bits.
+'
+' @param fatLba - First sector of the FAT
+' @param cell - The cell, which must lie in the first sector
+' @returns cellValue - The cell's low 28 bits; -1 when the sector could not be read
+
+    cellValue := -1
+    if readVerifySector(fatLba, @buf, @buf_guard)
+        cellValue := LONG[@buf + cell * FAT_CELL_BYTES] & sd.FAT32_ENTRY_MASK
+
+PRI plantTreeCells(pFatSector) | cell
+' Set the FAT cells of the planted tree in a FAT first sector: clusters 3, 4, 6 and 7 end a
+' chain, cluster 8 links to 9, and cluster 9 is marked bad.
+'
+' @param pFatSector - Pointer to the 512-byte FAT sector
+' @local cell - Cluster whose cell is set
+
+    repeat cell from 3 to 7
+        if cell <> 5
+            LONG[pFatSector + cell * FAT_CELL_BYTES] := sd.FAT32_EOC_MARK
+    LONG[pFatSector + 8 * FAT_CELL_BYTES] := 9
+    LONG[pFatSector + 9 * FAT_CELL_BYTES] := FAT_BAD_CLUSTER_MARK
+
+PRI plantDirCluster(clusLba, clusterSectors, dotClus, dotDotClus, pChildName, childClus) : bOk | idx
+' Write one directory cluster: its first sector holds "." and ".." and, when childClus is not
+' 0, one subdirectory entry; every other sector of the cluster is zero.
+'
+' @param clusLba - First sector of the cluster
+' @param clusterSectors - Sectors per cluster
+' @param dotClus - First cluster the "." entry names
+' @param dotDotClus - First cluster the ".." entry names
+' @param pChildName - Pointer to the 11-byte name of the subdirectory entry (ignored when childClus is 0)
+' @param childClus - First cluster of that subdirectory, 0 for none
+' @returns bOk - TRUE when every sector of the cluster was written
+' @local idx - Sector index within the cluster
+
+    bytefill(@buf, 0, sd.SECTOR_SIZE)
+    putEntry(@buf, @".          ", sd.ATTR_DIRECTORY, dotClus, 0)
+    putEntry(@buf + sd.DIR_ENTRY_SIZE, @"..         ", sd.ATTR_DIRECTORY, dotDotClus, 0)
+    if childClus
+        putEntry(@buf + 2 * sd.DIR_ENTRY_SIZE, pChildName, sd.ATTR_DIRECTORY, childClus, 0)
+    bOk := (sd.writeSectorRaw(clusLba, @buf) == sd.SUCCESS)
+    bytefill(@buf, 0, sd.SECTOR_SIZE)
+    repeat idx from 1 to clusterSectors - 1
+        if bOk
+            bOk := (sd.writeSectorRaw(clusLba + idx, @buf) == sd.SUCCESS)
+
+PRI putEntry(pEntry, pName, attr, firstClus, size)
+' Fill one 32-byte directory entry.
+'
+' @param pEntry - Pointer to the entry
+' @param pName - Pointer to its 11-byte name
+' @param attr - Attribute byte
+' @param firstClus - First cluster
+' @param size - File size
+
+    bytefill(pEntry, 0, sd.DIR_ENTRY_SIZE)
+    bytemove(pEntry, pName, sd.SFN_TOTAL_LEN)
+    BYTE[pEntry + sd.DE_ATTR_OFFSET] := attr
+    WORD[pEntry + sd.DE_CLUS_HI_OFFSET] := firstClus >> 16
+    WORD[pEntry + sd.DE_CLUS_LO_OFFSET] := firstClus & $FFFF
+    LONG[pEntry + sd.DE_FILESIZE_OFFSET] := size
+
+PRI onCardEquals(lba, pExpected) : bSame
+' Whether a sector on the card reads back byte for byte as expected.
+'
+' @param lba - The sector's LBA
+' @param pExpected - What it should hold
+' @returns bSame - TRUE when the read succeeded and every byte matched
+
+    bSame := readVerifySector(lba, @buf, @buf_guard)
+    if bSame
+        bSame := utils.bytesEqual(@buf, pExpected, sd.SECTOR_SIZE)
+
+PRI restoreSector(lba, pOriginal) : bRestored
+' Write a sector back as it was found and prove it by reading it back.
+'
+' @param lba - The sector's LBA
+' @param pOriginal - The sector as found
+' @returns bRestored - TRUE when the sector reads back byte for byte as found
+
+    bRestored := sd.writeSectorRaw(lba, pOriginal) == sd.SUCCESS
+    if bRestored
+        bRestored := readVerifySector(lba, @buf, @buf_guard)
+    if bRestored
+        bRestored := utils.bytesEqual(@buf, pOriginal, sd.SECTOR_SIZE)
+
+PRI restoreInitCard()
+' Bring the suite's own raw-access driver back after an audit, which stopped it.
+
+    utils.requireSetup(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: re-initialize SD card after the audit")
+
+PRI runAudit() : bFinished
+' Run the read-only audit in its own cog, collect its output, and note which of the lines
+' the group looks for it printed. See runEngine().
+'
+' @returns bFinished - TRUE when the audit's cog reported done inside AUDIT_LIMIT_MS; on a
+'                      timeout the audit is stopped and FALSE is returned
+
+    bFinished := runEngine(false)
+
+PRI runEngine(bRepair) : bFinished | startMs, pLine, bStarted
+' Run the audit (read-only) or fsck (repair) engine in its own cog, collect its output, and
+' note which of the lines the groups look for it printed. The suite's driver is stopped for
+' the run, because the engine starts its own.
+'
+' @param bRepair - TRUE to run fsck, which writes repairs; FALSE for the read-only audit
+' @returns bFinished - TRUE when the engine's cog reported done inside AUDIT_LIMIT_MS; on a
+'                      timeout it is stopped and FALSE is returned
+' @local startMs - Time the engine started, in milliseconds
+' @local pLine - Pointer to one output line
+' @local bStarted - The engine's cog launched
+
+    auditSawFatTooBig := false
+    auditSawClamp := false
+    auditSawComplete := false
+    auditSawRootPass := false
+    auditSawRootFail := false
+    auditSawRootCellOk := false
+    auditSawOnlyTwo := false
+    auditSawMirror := false
+    auditSawMediaPass := false
+    auditSawMediaFail := false
+    auditSawFsiFail := false
+    auditSawFsiOk := false
+    auditSawFat1Wrong := false
+    auditSawFat1Ok := false
+    auditSawRefused := false
+    auditSawBytesUnsupported := false
+    auditSawStatusClean := false
+    auditSawStatusUnsupported := false
+    auditSawStatusErrors := false
+    auditSawNoteHidden := false
+    auditSawNoteBootSig := false
+    auditSawFailBootSig := false
+    auditSawInvalidMbr := false
+    auditSawMbrReadFailed := false
+    auditSawVbrReadFailed := false
+    auditSawPass1 := false
+    auditSawBadChain := false
+    auditSawDotWrong := false
+    auditSawDotDotWrong := false
+    auditSawNoClus := false
+    auditSawFewClusters := false
+    auditChainFlags := 0
+    bFinished := false
+    sd.stop()
+    if bRepair
+        bStarted := fsck.startFsck(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    else
+        bStarted := fsck.startAudit(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if bStarted
+        startMs := getms()
+        repeat
+            pLine := fsck.getOutput()
+            if pLine
+                noteAuditLine(pLine)
+            elseif fsck.isDone()
+                repeat while (pLine := fsck.getOutput())
+                    noteAuditLine(pLine)
+                bFinished := true
+                quit
+            if getms() - startMs > AUDIT_LIMIT_MS
+                quit
+        fsck.stop()
+        ifnot bFinished
+            restoreFormattedVbr()
+
+PRI restoreFormattedVbr() | bBack
+' Put the formatted boot sector back at once when an audit ran out of time, so a suite that
+' goes on to hang or be stopped does not leave the card with the corrupted one. The saved
+' sector is the formatted VBR both fsck groups read into buf2 before changing anything.
+' The driver is left stopped, as runAudit() leaves it, for restoreInitCard() to start again.
+'
+' @local bBack - TRUE when the formatted VBR was written back
+
+    bBack := false
+    if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+        bBack := (sd.writeSectorRaw(partitionStart, @buf2) == sd.SUCCESS)
+        sd.stop()
+    debug("  audit timed out; formatted VBR written back: ", udec_(bBack <> 0))
+
+PRI noteAuditLine(pLine)
+' Print one audit line and note whether it carries a line the group looks for.
+'
+' @param pLine - Pointer to the null-terminated audit output line
+
+    debug("    audit: ", zstr_(printableAuditLine(pLine)))
+    if lineHas(pLine, @needleFatTooBig)
+        auditSawFatTooBig := true
+    if lineHas(pLine, @needleClamp)
+        auditSawClamp := true
+    if lineHas(pLine, @needleComplete)
+        auditSawComplete := true
+    if lineHas(pLine, @needleRootPass)
+        auditSawRootPass := true
+    if lineHas(pLine, @needleRootFail)
+        auditSawRootFail := true
+    if lineHas(pLine, @needleRootCell)
+        auditSawRootCellOk := true
+    if lineHas(pLine, @needleOnlyTwo)
+        auditSawOnlyTwo := true
+    if lineHas(pLine, @needleMirror)
+        auditSawMirror := true
+    if lineHas(pLine, @needleMediaPass)
+        auditSawMediaPass := true
+    if lineHas(pLine, @needleMediaFail)
+        auditSawMediaFail := true
+    if lineHas(pLine, @needleFsiFail)
+        auditSawFsiFail := true
+    if lineHas(pLine, @needleFsiOk)
+        auditSawFsiOk := true
+    if lineHas(pLine, @needleFat1Wrong)
+        auditSawFat1Wrong := true
+    if lineHas(pLine, @needleFat1Ok)
+        auditSawFat1Ok := true
+    if lineHas(pLine, @needleRefused)
+        auditSawRefused := true
+    if lineHas(pLine, @needleBytesUnsupported)
+        auditSawBytesUnsupported := true
+    if lineHas(pLine, @needleStatusClean)
+        auditSawStatusClean := true
+    if lineHas(pLine, @needleStatusUnsupported)
+        auditSawStatusUnsupported := true
+    if lineHas(pLine, @needleStatusErrors)
+        auditSawStatusErrors := true
+    if lineHas(pLine, @needleNoteHidden)
+        auditSawNoteHidden := true
+    if lineHas(pLine, @needleNoteBootSig)
+        auditSawNoteBootSig := true
+    if lineHas(pLine, @needleFailBootSig)
+        auditSawFailBootSig := true
+    if lineHas(pLine, @needleInvalidMbr)
+        auditSawInvalidMbr := true
+    if lineHas(pLine, @needleMbrReadFailed)
+        auditSawMbrReadFailed := true
+    if lineHas(pLine, @needleVbrReadFailed)
+        auditSawVbrReadFailed := true
+    if lineHas(pLine, @needleShortChain)
+        auditChainFlags |= CHAIN_FLAG_SHORT_CHAIN
+    if lineHas(pLine, @needleZeroSize)
+        auditChainFlags |= CHAIN_FLAG_ZERO_SIZE
+    if lineHas(pLine, @needleLongChain)
+        auditChainFlags |= CHAIN_FLAG_LONG_CHAIN
+    if lineHas(pLine, @needlePass1)
+        auditSawPass1 := true
+    if lineHas(pLine, @needleBadChain)
+        auditSawBadChain := true
+    if lineHas(pLine, @needleDotWrong)
+        auditSawDotWrong := true
+    if lineHas(pLine, @needleDotDotWrong)
+        auditSawDotDotWrong := true
+    if lineHas(pLine, @needleNoClus)
+        auditSawNoClus := true
+    if lineHas(pLine, @needleFewClusters)
+        auditSawFewClusters := true
+    if lineHas(pLine, @needleSizeNoClus)
+        auditChainFlags |= CHAIN_FLAG_SIZE_NO_CLUS
+    if lineHas(pLine, @needleUntermOne)
+        auditChainFlags |= CHAIN_FLAG_UNTERM_ONE
+    if lineHas(pLine, @needleUntermZero)
+        auditChainFlags |= CHAIN_FLAG_UNTERM_ZERO
+    if lineHas(pLine, @needleLeaves)
+        auditChainFlags |= CHAIN_FLAG_LEAVES
+    if lineHas(pLine, @needleXlinkCycle)
+        auditChainFlags |= CHAIN_FLAG_XLINK_CYCLE
+    if lineHas(pLine, @needleXlinkShared)
+        auditChainFlags |= CHAIN_FLAG_XLINK_SHARED
+
+PRI printableAuditLine(pLine) : pCopy
+' A copy of an audit line with the words the test runner treats as a failure written in lower
+' case. The corrupt boot sectors of this suite make the audit report errors on purpose, and
+' this suite scores them itself; echoing them verbatim would mark a passing run as having
+' errors. Only the copy is changed: the checks read the original line.
+'
+' @param pLine - Pointer to the null-terminated audit output line
+' @returns pCopy - Pointer to the copy, valid until the next call
+
+    bytefill(@auditCopy, 0, AUDIT_LINE_MAX)
+    bytemove(@auditCopy, pLine, strsize(pLine) <# (AUDIT_LINE_MAX - 1))
+    lowerWord(@"ERROR:")
+    lowerWord(@"FATAL")
+    lowerWord(@"MISMATCH")
+    lowerWord(@"FAIL")
+    pCopy := @auditCopy
+
+PRI lowerWord(pWord) | wordLen, idx, jdx, kdx
+' Write every occurrence of an upper-case word in the audit line copy in lower case.
+'
+' @param pWord - Pointer to the word, upper case
+' @local wordLen - Length of the word
+' @local idx - Offset in the copy where the comparison starts
+' @local jdx - Count of bytes matched at that offset
+' @local kdx - Index of the letter being lowered
+
+    wordLen := strsize(pWord)
+    idx := 0
+    repeat while auditCopy[idx] <> 0
+        jdx := 0
+        repeat while jdx < wordLen and auditCopy[idx + jdx] == BYTE[pWord + jdx]
+            jdx++
+        if jdx == wordLen
+            repeat kdx from 0 to wordLen - 1
+                if BYTE[pWord + kdx] >= "A" AND BYTE[pWord + kdx] <= "Z"
+                    auditCopy[idx + kdx] |= $20
+            idx += wordLen
+        else
+            idx++
+
+PRI lineHas(pLine, pNeedle) : bFound | needleLen, lineLen, idx, jdx
+' Find a string inside another.
+'
+' @param pLine - Pointer to the string searched
+' @param pNeedle - Pointer to the string looked for
+' @returns bFound - TRUE when pNeedle occurs inside pLine
+' @local needleLen - Length of the string looked for
+' @local lineLen - Length of the string searched
+' @local idx - Offset in pLine where the comparison starts
+' @local jdx - Count of bytes matched at that offset
+
+    bFound := false
+    needleLen := strsize(pNeedle)
+    lineLen := strsize(pLine)
+    if lineLen >= needleLen
+        repeat idx from 0 to lineLen - needleLen
+            jdx := 0
+            repeat while jdx < needleLen and BYTE[pLine + idx + jdx] == BYTE[pNeedle + jdx]
+                jdx++
+            if jdx == needleLen
+                bFound := true
+                quit
 
 con { license }
 

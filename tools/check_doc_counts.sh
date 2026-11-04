@@ -64,10 +64,13 @@ README_TOTAL=$(grep -oE '\*\*Grand Total \([0-9]+ suites\)\*\* \| \*\*[0-9]+\*\*
 README_SUITES=$(grep -oE '\*\*Grand Total \([0-9]+ suites\)\*\*' \
     src/regression-tests/README.md 2>/dev/null | grep -oE '[0-9]+')
 
-# Structural checks the audit/fsck engine actually runs. Match call sites only —
-# `auditRunTest(@"...")` — so the `PRI auditRunTest(...)` definition is not counted
-# as a 24th check.
-AUDIT_CHECKS=$(grep -c 'auditRunTest(@' src/UTILS/isp_fsck_utility.spin2 2>/dev/null)
+# Structural checks the audit/fsck engine has. Each is a call site of auditRunTest() or of
+# auditDamageTest() (a check whose failure is damage; it records through auditRunTest()), and
+# each prints [PASS] or [FAIL] and counts toward "Structural checks: N pass". Match call sites
+# only -- `auditRunTest(@"...")`, `auditDamageTest(@"...")` -- so the PRI definitions and the
+# call inside auditDamageTest() are not counted. A check reached only on a refused volume is
+# counted too, so a clean card's transcript may show fewer.
+AUDIT_CHECKS=$(grep -cE '(auditRunTest|auditDamageTest)\(@' src/UTILS/isp_fsck_utility.spin2 2>/dev/null)
 
 # Suites enumerated in the release workflow.
 WORKFLOW_SUITES=$(grep -c 'regression-tests/SD_RT_' .github/workflows/release.yml 2>/dev/null)

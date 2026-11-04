@@ -1382,7 +1382,7 @@ cd /path/to/P2-uSD-FAT32-FS/tools
 ./run_test.sh ../src/regression-tests/SD_RT_defrag_tests.spin2 -t 120
 
 # Format test (WARNING: erases card!)
-./run_test.sh ../src/regression-tests/SD_RT_format_tests.spin2 -t 300
+./run_test.sh ../src/regression-tests/SD_RT_format_tests.spin2 -t 210
 
 # Diagnostic tests (in diagnostic-tests/, not part of regression suite)
 ./run_test.sh ../diagnostic-tests/SD_card_info_tests.spin2

@@ -1267,7 +1267,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' ghost check below finds INJMVD/INJMVSRC.TXT.
     '
     ' Arming: setTestFailReadAfter(3) counts CARD reads (cache misses) from here --
-    ' (1) do_open's root-sector search read (the create/close invalidated the dir
+    ' (1) the source's root-sector search read (the create/close invalidated the dir
     ' cache), (2) do_newfile's read of the empty destination directory (do_chdir's
     ' root search is a cache hit), (3) moveFile's re-read of the source sector: the
     ' read under test. Layout assumption (holds on the sweep's reformatted card):
@@ -1394,12 +1394,13 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
 
             ' Genuine disk-full: cap the FAT at 3 clusters (only root's
             ' cluster 2 lies below the cap, and it is in use) -- the extend
-            ' finds no free cluster and reports E_DISK_FULL, touching nothing
+            ' finds no free cluster and reports E_DISK_FULL, touching nothing. A new
+            ' directory is the create that takes a cluster of its own, so it is the one
+            ' that meets the full volume after the extension is refused (a new file
+            ' takes none until its first write)
             sd.setTestMaxClusters(3)
-            status := sd.createFileNew(@extWitName)
+            status := sd.newDirectory(@extWitName)
             utils.evaluateSubValue(status, @"genuine disk-full extend reports E_DISK_FULL", sd.E_DISK_FULL)
-            if status >= 0
-                sd.closeFileHandle(status)
             sd.clearTestErrors()
 
             ' Armed one-shot: the FAT1 write of the cluster the extension is
@@ -1909,7 +1910,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     bytefill(@compareBuffer, 0, BUFFER_SIZE)
     status := sd.readSectorRaw(testSector, @compareBuffer)
     utils.evaluateSubValue(status, @"read-back succeeds", sd.SUCCESS)
-    utils.evaluateSubBool(bytesMatch(@compareBuffer, @sectorBuffer, BUFFER_SIZE), @"content matches the baseline captured at the start", true)
+    utils.evaluateSubBool(utils.bytesEqual(@compareBuffer, @sectorBuffer, BUFFER_SIZE), @"content matches the baseline captured at the start", true)
     utils.showSubTestResults()
 
     ' Every FAT write the driver makes goes to both copies, so after a flush the two
@@ -1993,10 +1994,10 @@ PRI nextFreeCluster(fromCluster) : cluster | limit
 ' The first cluster at or after fromCluster whose FAT1 cell reads free on the card.
 '
 ' @param fromCluster - Where the search starts
-' @returns cluster - That cluster, or -1 when none lies before the end of the FAT or a
+' @returns cluster - That cluster, or -1 when none lies before the end of the volume or a
 '                    FAT sector cannot be read
 
-  limit := geoFatSectors << 7
+  limit := sd.debugGetTotalClusters() + sd.ROOT_CLUSTER                       ' one past the volume's last cluster
   cluster := fromCluster
   repeat while cluster < limit
     if sd.readSectorRaw(geoFat1Sector + (cluster >> 7), @fatScratch) <> sd.SUCCESS
@@ -2017,7 +2018,7 @@ PRI nextAllocation() : cluster | hint
 ' @returns cluster - The predicted cluster, or -1 when the FAT or FSInfo cannot be read
 
   hint := fsInfoLong(FSI_NEXT_FREE_OFFSET)
-  if hint < 2 or hint +>= geoFatSectors << 7                                  ' the allocator's own sanity test on the hint
+  if hint < 2 or hint +>= sd.debugGetTotalClusters() + sd.ROOT_CLUSTER        ' the allocator's own sanity test on the hint
     hint := 2
   cluster := nextFreeCluster(hint)
   if cluster < 0
@@ -2086,16 +2087,6 @@ PRI fatCopiesFirstDiff() : firstDiff | sectorIdx, count, longIdx, startMs
           quit
     sectorIdx += count
   debug("  [fatCopiesFirstDiff] compared ", udec_(sectorIdx), " sectors per copy in ", udec_(getms() - startMs), " ms")
-
-PRI bytesMatch(pActual, pExpected, length) : bMatch | idx
-' Compare two buffers without scoring.
-'
-' @returns bMatch - TRUE when every byte is equal
-
-  repeat idx from 0 to length - 1
-    if byte[pActual][idx] <> byte[pExpected][idx]
-      return false
-  return true
 
 PRI fillSlot(pEntry)
 ' Stamp one synthetic occupied directory entry: an empty 8.3 file

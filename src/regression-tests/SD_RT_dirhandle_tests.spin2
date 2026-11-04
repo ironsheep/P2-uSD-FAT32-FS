@@ -50,6 +50,13 @@ CON
      SD_MISO = 58
      SD_SCK  = 61
 #endif
+
+CON ' ---- chain-link group ----
+
+     FAT_CELL_BYTES       = 4                   ' bytes in one FAT cell
+     FAT_BAD_CLUSTER_MARK = $0FFF_FFF7          ' FAT32 bad-cluster mark: just below the end-of-chain marks
+     NAME83_LEN           = 11                  ' bytes in a directory entry's 8.3 name
+
 ' NOTE: the handle-pool test asserts sd.MAX_OPEN_FILES directly rather than
 ' mirroring it in a local CON. The old MAX_TEST_HANDLES constant was never
 ' referenced, so it could drift from the driver without anything noticing --
@@ -59,6 +66,11 @@ CON
 ' so a suite that does not name it reports -2 ("this build cannot answer") rather
 ' than a watermark. Every suite that drives the worker names it.
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+
+' Raw sector access and the geometry getters: the chain-link group plants a FAT link and a
+' directory cluster's contents by raw writes, and puts them back
+#pragma exportdef SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_DEBUG
 
 OBJ
     sd    : "micro_sd_fat32_fs"
@@ -77,6 +89,19 @@ dhSubFile       BYTE    "DHSUB.TXT", 0
 dhEmptyDir      BYTE    "DHTEMPTY", 0
 dhNonExist      BYTE    "NXDIR999", 0
 dhEmpty         BYTE    0
+dhEmptyDir83    BYTE    "DHTEMPTY   ", 0                ' DHTEMPTY as it sits in a directory entry
+
+' Chain-link group: raw sector images (save* = as the card had them, plan = patched copy,
+' scratch = read-back, fill = a sector of deleted directory entries)
+dhScratch       BYTE    0[sd.SECTOR_SIZE]
+dhPlan          BYTE    0[sd.SECTOR_SIZE]
+dhFill          BYTE    0[sd.SECTOR_SIZE]
+dhSaveFat       BYTE    0[sd.SECTOR_SIZE]
+dhSaveFat2      BYTE    0[sd.SECTOR_SIZE]
+dhSaveDir0      BYTE    0[sd.SECTOR_SIZE]
+dhSaveForeign   BYTE    0[sd.SECTOR_SIZE]               ' end-of-directory group: the sector past the directory's cluster, as the card had it
+dhForeignName   BYTE    "FOREIGN TXT", 0                ' the entry planted in that sector
+dhEntrySector   LONG    0                               ' root sector of the entry findDirCluster() last matched
 
 ' Absolute path for tests
 dhAbsPath       BYTE    "/DHTDIR1", 0
@@ -581,11 +606,308 @@ PRI runTests() | status, hndl1, hndl2, hndl3, hndl4, hndl5, hDir, hDir2, pEntry,
         sd.closeDirectoryHandle(hndl1)
 
     ' ======================================================================
+    ' TEST GROUP: a directory chain link the volume cannot have
+    ' ======================================================================
+    ' A directory is enumerated cluster by cluster. The first cluster of DHTEMPTY is made to
+    ' end in deleted entries only, so the enumeration reaches the end of the cluster and has to
+    ' follow the FAT link out of it; that link is planted as a value no volume can have. The
+    ' enumeration must serve the entries before the link, then stop with E_BAD_CHAIN rather
+    ' than read the cluster the link names.
+    utils.startTestGroup(@"Directory handle stops at a chain link the volume cannot have")
+    dirChainCase(@"readDirectoryHandle() stops at a link of 0", 0)
+    dirChainCase(@"readDirectoryHandle() stops at a link of 1", 1)
+    dirChainCase(@"readDirectoryHandle() stops at the bad-cluster mark", FAT_BAD_CLUSTER_MARK)
+    dirChainCase(@"readDirectoryHandle() stops at a link past the volume's last cluster", sd.debugGetTotalClusters() + sd.ROOT_CLUSTER)
+
+    ' ======================================================================
+    ' TEST GROUP: the end of a directory stays the end
+    ' ======================================================================
+    utils.startTestGroup(@"Directory handle stays at the end of the directory")
+    dirEndCase(@"readDirectoryHandle() after the end of the chain returns the end each time")
+
+    ' ======================================================================
     ' Cleanup and Summary
     ' ======================================================================
     cleanupTestItems()
 
     debug(" ")
+
+PRI dirChainCase(pTitle, plantValue) | status, hDir, pEntry, entryCount, secIdx, entIdx, secPerClus, firstClus, dirSector, fatSector, fat2Sector, cellOfs, bOk, bKept
+' One chain-link case on a directory handle: make DHTEMPTY's first cluster end in deleted
+' entries, plant plantValue as its FAT link, enumerate it, check the entries served and the
+' error, check that neither FAT changed, then put every sector back and verify.
+'
+' The cluster was zeroed when the directory was made, apart from its first sector, which
+' holds "." and "..". Every other sector is read first and must still be zero, so putting
+' zeros back restores it exactly.
+'
+' @param pTitle - Test title
+' @param plantValue - Value written over the first cluster's FAT cell
+' @local status - Result of the most recent step
+' @local hDir - Directory handle
+' @local pEntry - Entry pointer from readDirectoryHandle()
+' @local entryCount - Entries served before the enumeration stopped
+' @local secIdx - Sector index within the directory cluster
+' @local entIdx - Entry index within a sector
+' @local secPerClus - Sectors per cluster
+' @local firstClus - The directory's first cluster
+' @local dirSector - First sector of that cluster
+' @local fatSector - FAT1 sector holding that cluster's cell
+' @local fat2Sector - Its FAT2 mirror
+' @local cellOfs - Byte offset of the cell in its sector
+' @local bOk - A step succeeded
+' @local bKept - The sectors read back as they must be
+
+    utils.startTest(pTitle)
+    utils.setCheckCountPerTest(5)                                               ' the five checks inside the setup gate; a failed gate scores one failing record
+
+    sd.changeDirectory(@"/")
+    secPerClus := sd.sectorsPerCluster()
+    firstClus := findDirCluster()
+    dirSector := sd.debugGetDataSec() + (firstClus - sd.ROOT_CLUSTER) * secPerClus
+    fatSector := sd.debugGetFatSec() + firstClus / sd.FAT_ENTRIES_PER_SECTOR
+    fat2Sector := fatSector + sd.debugGetSecPerFat()
+    cellOfs := (firstClus // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES
+
+    bOk := (firstClus +>= sd.ROOT_CLUSTER AND firstClus +<= sd.debugGetTotalClusters() + 1)
+    if bOk
+        bOk := (sd.readSectorRaw(fatSector, @dhSaveFat) == sd.SUCCESS) AND (sd.readSectorRaw(fat2Sector, @dhSaveFat2) == sd.SUCCESS) AND (sd.readSectorRaw(dirSector, @dhSaveDir0) == sd.SUCCESS)
+    if bOk
+        repeat secIdx from 1 to secPerClus - 1
+            if NOT dhSectorIsZero(dirSector + secIdx)
+                bOk := false
+                quit
+    ifnot bOk
+        debug("  SETUP FAILED - DHTEMPTY not located, its sectors not captured, or the rest of its cluster not zero")
+        utils.recordFail()
+
+    if bOk
+        ' Sector 0 keeps "." and ".."; every later entry in the cluster is a deleted one
+        bytemove(@dhPlan, @dhSaveDir0, sd.SECTOR_SIZE)
+        repeat entIdx from 2 to sd.SECTOR_SIZE / sd.DIR_ENTRY_SIZE - 1
+            dhPlan[entIdx * sd.DIR_ENTRY_SIZE] := sd.DIR_ENTRY_DELETED
+        bytefill(@dhFill, sd.DIR_ENTRY_DELETED, sd.SECTOR_SIZE)
+        status := sd.writeSectorRaw(dirSector, @dhPlan)
+        repeat secIdx from 1 to secPerClus - 1
+            if status == sd.SUCCESS
+                status := sd.writeSectorRaw(dirSector + secIdx, @dhFill)
+
+        bytemove(@dhPlan, @dhSaveFat, sd.SECTOR_SIZE)
+        utils.wr32(@dhPlan, cellOfs, plantValue)
+        if status == sd.SUCCESS
+            status := sd.writeSectorRaw(fatSector, @dhPlan)
+        if status == sd.SUCCESS
+            status := sd.readSectorRaw(fatSector, @dhScratch)
+        utils.evaluateSubBool(status == sd.SUCCESS AND utils.rd32(@dhScratch, cellOfs) == plantValue, @"deleted entries and the bad link planted", true)
+
+        entryCount := 0
+        hDir := sd.openDirectory(@dhEmptyDir)
+        if hDir >= 0
+            repeat
+                pEntry := sd.readDirectoryHandle(hDir)
+                if pEntry == 0
+                    quit
+                entryCount++
+            status := sd.error()
+            sd.closeDirectoryHandle(hDir)
+        else
+            status := hDir
+        utils.evaluateSubValue(entryCount, @"the two entries before the link are served", 2)
+        utils.evaluateSubValue(status, @"the enumeration ends with E_BAD_CHAIN", sd.E_BAD_CHAIN)
+
+        bKept := dhSectorIs(fatSector, @dhPlan) AND dhSectorIs(fat2Sector, @dhSaveFat2)
+        utils.evaluateSubBool(bKept, @"FAT1 holds the planted sector, FAT2 is untouched", true)
+
+        ' Put everything back: the FAT sectors, the first directory sector, and zeros after it
+        status := sd.writeSectorRaw(fatSector, @dhSaveFat)
+        if status == sd.SUCCESS
+            status := sd.writeSectorRaw(fat2Sector, @dhSaveFat2)
+        if status == sd.SUCCESS
+            status := sd.writeSectorRaw(dirSector, @dhSaveDir0)
+        bytefill(@dhFill, 0, sd.SECTOR_SIZE)
+        repeat secIdx from 1 to secPerClus - 1
+            if status == sd.SUCCESS
+                status := sd.writeSectorRaw(dirSector + secIdx, @dhFill)
+        bKept := (status == sd.SUCCESS) AND dhSectorIs(fatSector, @dhSaveFat) AND dhSectorIs(fat2Sector, @dhSaveFat2) AND dhSectorIs(dirSector, @dhSaveDir0)
+        repeat secIdx from 1 to secPerClus - 1
+            if NOT dhSectorIsZero(dirSector + secIdx)
+                bKept := false
+                quit
+        utils.evaluateSubBool(bKept, @"card restored to the pristine directory", true)
+    utils.showSubTestResults()
+
+PRI dirEndCase(pTitle) | status, hDir, pEntry, entryCount, secIdx, secPerClus, firstClus, dirSector, fatSector, cellOfs, nextFatSector, nextCellOfs, foreignSector, repeatIdx, badCalls, bOk, bKept
+' One end-of-directory case on a directory handle: make DHTEMPTY's one cluster end in
+' deleted entries only, so the enumeration reaches the end of its chain with no $00 entry
+' to stop it. A live entry is planted in the second sector past that cluster, which is where
+' a handle that steps on past the chain's end reads next. That sector belongs to the next
+' cluster, which must be free in FAT1, so the plant lands on no file's data. The enumeration
+' must serve the two entries before the end and then report the end, and three further calls
+' must each report the end again and serve nothing. The planted sector and the directory's
+' sectors are put back and verified.
+'
+' @param pTitle - Test title
+' @local status - Result of the most recent step
+' @local hDir - Directory handle
+' @local pEntry - Entry pointer from readDirectoryHandle()
+' @local entryCount - Entries served before the end
+' @local secIdx - Sector index within the directory cluster
+' @local secPerClus - Sectors per cluster
+' @local firstClus - The directory's first cluster
+' @local dirSector - First sector of that cluster
+' @local fatSector - FAT1 sector holding that cluster's cell
+' @local cellOfs - Byte offset of the cell in its sector
+' @local nextFatSector - FAT1 sector holding the next cluster's cell
+' @local nextCellOfs - Byte offset of that cell in its sector
+' @local foreignSector - The sector the planted entry is in
+' @local repeatIdx - Index of the call after the end
+' @local badCalls - Calls after the end that served an entry or reported anything but the end
+' @local bOk - A step succeeded
+' @local bKept - The sectors read back as they must be
+
+    utils.startTest(pTitle)
+    utils.setCheckCountPerTest(5)                                               ' the five checks inside the setup gate; a failed gate scores one failing record
+
+    sd.changeDirectory(@"/")
+    secPerClus := sd.sectorsPerCluster()
+    firstClus := findDirCluster()
+    dirSector := sd.debugGetDataSec() + (firstClus - sd.ROOT_CLUSTER) * secPerClus
+    fatSector := sd.debugGetFatSec() + firstClus / sd.FAT_ENTRIES_PER_SECTOR
+    cellOfs := (firstClus // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES
+    nextFatSector := sd.debugGetFatSec() + (firstClus + 1) / sd.FAT_ENTRIES_PER_SECTOR
+    nextCellOfs := ((firstClus + 1) // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES
+    foreignSector := dirSector + secPerClus + 1
+
+    ' The directory must be one cluster long and the cluster after it must lie inside the volume
+    bOk := (secPerClus >= 2 AND firstClus +>= sd.ROOT_CLUSTER AND firstClus + 1 +<= sd.debugGetTotalClusters() + 1)
+    if bOk
+        bOk := (sd.readSectorRaw(fatSector, @dhScratch) == sd.SUCCESS) AND (sd.readSectorRaw(dirSector, @dhSaveDir0) == sd.SUCCESS) AND (sd.readSectorRaw(foreignSector, @dhSaveForeign) == sd.SUCCESS)
+    if bOk
+        bOk := (utils.rd32(@dhScratch, cellOfs) & sd.FAT32_ENTRY_MASK) +>= sd.FAT32_EOC_MIN
+    if bOk
+        ' The next cluster's cell must read free in FAT1: the plant overwrites a sector of it
+        bOk := (sd.readSectorRaw(nextFatSector, @dhFill) == sd.SUCCESS) AND ((utils.rd32(@dhFill, nextCellOfs) & sd.FAT32_ENTRY_MASK) == 0)
+    if bOk
+        repeat secIdx from 1 to secPerClus - 1
+            if NOT dhSectorIsZero(dirSector + secIdx)
+                bOk := false
+                quit
+    ifnot bOk
+        debug("  SETUP FAILED - DHTEMPTY not located, not one cluster long, the cluster after it not free, or its sectors not captured")
+        utils.recordFail()
+
+    if bOk
+        ' Sector 0 keeps "." and ".."; every later entry in the cluster is a deleted one
+        bytemove(@dhPlan, @dhSaveDir0, sd.SECTOR_SIZE)
+        repeat secIdx from 2 to sd.SECTOR_SIZE / sd.DIR_ENTRY_SIZE - 1
+            dhPlan[secIdx * sd.DIR_ENTRY_SIZE] := sd.DIR_ENTRY_DELETED
+        bytefill(@dhFill, sd.DIR_ENTRY_DELETED, sd.SECTOR_SIZE)
+        status := sd.writeSectorRaw(dirSector, @dhPlan)
+        repeat secIdx from 1 to secPerClus - 1
+            if status == sd.SUCCESS
+                status := sd.writeSectorRaw(dirSector + secIdx, @dhFill)
+        bytefill(@dhPlan, 0, sd.SECTOR_SIZE)
+        bytemove(@dhPlan, @dhForeignName, sd.SFN_TOTAL_LEN)
+        dhPlan[sd.DE_ATTR_OFFSET] := sd.ATTR_ARCHIVE
+        if status == sd.SUCCESS
+            status := sd.writeSectorRaw(foreignSector, @dhPlan)
+        utils.evaluateSubBool(status == sd.SUCCESS, @"deleted entries planted, and a live entry past the cluster", true)
+
+        entryCount := 0
+        badCalls := 0
+        hDir := sd.openDirectory(@dhEmptyDir)
+        if hDir >= 0
+            repeat
+                pEntry := sd.readDirectoryHandle(hDir)
+                if pEntry == 0
+                    quit
+                entryCount++
+            status := sd.error()
+            repeat repeatIdx from 1 to 3
+                pEntry := sd.readDirectoryHandle(hDir)
+                if pEntry <> 0 OR sd.error() <> sd.E_FILE_NOT_FOUND
+                    badCalls++
+            sd.closeDirectoryHandle(hDir)
+        else
+            status := hDir
+            badCalls := -1
+        utils.evaluateSubValue(entryCount, @"the two entries before the end are served", 2)
+        utils.evaluateSubValue(status, @"the enumeration ends with E_FILE_NOT_FOUND", sd.E_FILE_NOT_FOUND)
+        utils.evaluateSubValue(badCalls, @"three more calls each report the end and serve nothing", 0)
+
+        ' Put everything back: the first directory sector, zeros after it, the sector past it
+        status := sd.writeSectorRaw(dirSector, @dhSaveDir0)
+        bytefill(@dhFill, 0, sd.SECTOR_SIZE)
+        repeat secIdx from 1 to secPerClus - 1
+            if status == sd.SUCCESS
+                status := sd.writeSectorRaw(dirSector + secIdx, @dhFill)
+        if status == sd.SUCCESS
+            status := sd.writeSectorRaw(foreignSector, @dhSaveForeign)
+        bKept := (status == sd.SUCCESS) AND dhSectorIs(dirSector, @dhSaveDir0) AND dhSectorIs(foreignSector, @dhSaveForeign)
+        repeat secIdx from 1 to secPerClus - 1
+            if NOT dhSectorIsZero(dirSector + secIdx)
+                bKept := false
+                quit
+        utils.evaluateSubBool(bKept, @"card restored to the pristine directory", true)
+    utils.showSubTestResults()
+
+PRI findDirCluster() : startClstr |secIdx, entIdx, entOfs, nameIdx, bMatch, bEnd, rootSec
+' Find DHTEMPTY in the root directory straight from the card and return its first cluster.
+' Scans the root's first cluster and stops at the directory's end marker.
+'
+' @returns startClstr - First cluster, or 0 when no live entry has that name
+' @local secIdx - Sector index within the root cluster
+' @local entIdx - Entry index within the sector
+' @local entOfs - Byte offset of that entry
+' @local nameIdx - Index into the 11-byte name
+' @local bMatch - The entry's name equals DHTEMPTY's
+' @local bEnd - The scan is over
+' @local rootSec - First sector of the root directory
+
+    startClstr := 0
+    bEnd := false
+    rootSec := sd.debugGetRootSec()
+    repeat secIdx from 0 to sd.sectorsPerCluster() - 1
+        if sd.readSectorRaw(rootSec + secIdx, @dhScratch) <> sd.SUCCESS
+            quit
+        repeat entIdx from 0 to sd.SECTOR_SIZE / sd.DIR_ENTRY_SIZE - 1
+            entOfs := entIdx * sd.DIR_ENTRY_SIZE
+            if dhScratch[entOfs] == 0
+                bEnd := true
+                quit
+            if dhScratch[entOfs] <> sd.DIR_ENTRY_DELETED
+                bMatch := true
+                repeat nameIdx from 0 to NAME83_LEN - 1
+                    if dhScratch[entOfs + nameIdx] <> dhEmptyDir83[nameIdx]
+                        bMatch := false
+                        quit
+                if bMatch
+                    startClstr := utils.rd16(@dhScratch, entOfs + sd.DE_CLUS_HI_OFFSET) << 16 | utils.rd16(@dhScratch, entOfs + sd.DE_CLUS_LO_OFFSET)
+                    bEnd := true
+                    quit
+        if bEnd
+            quit
+
+PRI dhSectorIs(sector, pExpected) : bSame
+' Read a sector raw and compare it with an image.
+'
+' @param sector - Absolute sector to read
+' @param pExpected - Pointer to the 512 bytes it must hold
+' @returns bSame - TRUE when the read succeeded and every byte matches
+
+    bSame := (sd.readSectorRaw(sector, @dhScratch) == sd.SUCCESS)
+    if bSame
+        bSame := utils.bytesEqual(@dhScratch, pExpected, sd.SECTOR_SIZE)
+
+PRI dhSectorIsZero(sector) : bZero
+' Read a sector raw and report whether every byte is zero.
+'
+' @param sector - Absolute sector to read
+' @returns bZero - TRUE when the read succeeded and the sector is all zeros
+
+    bZero := (sd.readSectorRaw(sector, @dhScratch) == sd.SUCCESS)
+    if bZero
+        bZero := utils.bytesAreZero(@dhScratch, sd.SECTOR_SIZE)
 
 PRI createTestStructure() : bOk
 ' Create test directory structure:

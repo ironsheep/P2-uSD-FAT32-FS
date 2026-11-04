@@ -405,6 +405,13 @@ Multi-sector operations carry 40% combined weight to reflect real embedded workl
   this and an automatic mode is a product decision about read/write asymmetry,
   not a safety one.
 
+  `setHighSpeedNegotiation()` chooses how the driver treats high speed for a mount:
+  `HS_AUTO` (the default) attempts nothing at mount, `HS_ALWAYS` makes `mount()`
+  attempt high speed and carry on at the default clock if the card declines, and
+  `HS_NEVER` also makes `attemptHighSpeed()` return `FALSE` without asking the card.
+  Call it before `mount()`; `unmount()` puts it back to `HS_AUTO`.
+  `highSpeedNegotiation()` reads the setting.
+
   Use `isHighSpeedActive()` to ask whether the card is in high-speed mode and
   `getSPIFrequency()` for the clock — they answer different questions, and on
   most sysclk values the frequency is not 50 MHz even when the mode is active.

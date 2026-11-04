@@ -451,27 +451,29 @@ PUB do_stats() | total_sectors, total_mb, free_sectors, free_mb, free_err
   ' error already printed by check_mount()
   ELSE
     total_sectors := sd.cardSizeSectors()
-    total_mb := total_sectors / SECTORS_PER_MB
+    ' Sector counts are unsigned: a card of 1 TB or more has 2^31 sectors or more
+    total_mb := total_sectors +/ SECTORS_PER_MB
     free_sectors := sd.freeSpace()
     free_err := sd.ERROR()
-    free_mb := free_sectors / SECTORS_PER_MB
+    free_mb := free_sectors +/ SECTORS_PER_MB
 
-    serial.fstr2(@"Total:  %d sectors (%d MB)\r\n", total_sectors, total_mb)
+    serial.fstr2(@"Total:  %u sectors (%u MB)\r\n", total_sectors, total_mb)
     ' freeSpace() returning 0 is ambiguous: a genuinely full card and a failed
     ' query look identical. Printing "Free: 0 sectors" as fact reported a query
     ' failure as a disk-full condition. ERROR() is what separates them.
     if (free_sectors == 0 and free_err <> 0)
       serial.fstr1(@"Free:   unknown (query failed, error %d)\r\n", free_err)
     ELSE
-      serial.fstr2(@"Free:   %d sectors (%d MB)\r\n", free_sectors, free_mb)
+      serial.fstr2(@"Free:   %u sectors (%u MB)\r\n", free_sectors, free_mb)
     serial.fstr1(@"Label:  %s\r\n", sd.volumeLabel())
 
-PUB do_dir() | dh, entryCnt, total_size, attrib, size, p_name, p_path, p_entry, wrt_date, wrt_time, yr, mo, dy, hr, mn
+PUB do_dir() | dh, entryCnt, total_kb, total_rem, attrib, size, p_name, p_path, p_entry, wrt_date, wrt_time, yr, mo, dy, hr, mn
 '' List directory contents with attributes, timestamps, sizes, and summary.
 ''
 ' @local dh - Directory handle
 ' @local entryCnt - Number of entries listed
-' @local total_size - Cumulative file size in bytes
+' @local total_kb - Cumulative file size in whole kilobytes (the bytes left over are in total_rem)
+' @local total_rem - Cumulative file size bytes not yet counted in total_kb, under 1024
 ' @local attrib - FAT attribute byte for current entry
 ' @local size - File size of current entry
 ' @local p_name - Pointer to current entry name string
@@ -508,7 +510,8 @@ PUB do_dir() | dh, entryCnt, total_size, attrib, size, p_name, p_path, p_entry, 
       serial.fstr1(@"  Error opening directory: %d\r\n", dh)
     ELSE
       entryCnt := 0
-      total_size := 0
+      total_kb := 0
+      total_rem := 0
 
       repeat
         p_entry := sd.readDirectoryHandle(dh)
@@ -553,15 +556,21 @@ PUB do_dir() | dh, entryCnt, total_size, attrib, size, p_name, p_path, p_entry, 
         if (attrib & sd.ATTR_DIRECTORY)                                         ' directory
           serial.fstr1(@"    <DIR>  %s\r\n", p_name)
         ELSE
-          serial.fstr2(@"  %8d  %s\r\n", size, p_name)
-          total_size += size
+          serial.fstr2(@"  %8u  %s\r\n", size, p_name)
+          ' Files add up past 4 GB, so the total is kept in kilobytes
+          total_kb += size +/ 1024
+          total_rem += size +// 1024
+          if (total_rem >= 1024)
+            total_kb++
+            total_rem -= 1024
 
         entryCnt++
 
       sd.closeDirectoryHandle(dh)
 
       serial.fstr0(@"\r\n")
-      serial.fstr2(@"  %d file(s), %d bytes\r\n", entryCnt, total_size)
+      ' Kilobytes, rounded up: a directory of small files never reads as 0 KB
+      serial.fstr2(@"  %d file(s), %u KB\r\n", entryCnt, total_kb + (total_rem > 0 ? 1 : 0))
 
 PUB do_cd() | p_path
 '' Change the current working directory. Supports "/", "..", and named subdirectories.
@@ -679,9 +688,9 @@ PUB do_type() | p_path, p_leaf, has_path, handle, bytes_read, total, ch, idx
         ' Reporting only the byte count made a file truncated by a dying card look
         ' like a complete one.
         if (bytes_read < 0)
-          serial.fstr2(@"\r\n\r\n[%d bytes, then READ FAILED: %d]\r\n", total, bytes_read)
+          serial.fstr2(@"\r\n\r\n[%u bytes, then READ FAILED: %d]\r\n", total, bytes_read)
         ELSE
-          serial.fstr1(@"\r\n\r\n[%d bytes]\r\n", total)
+          serial.fstr1(@"\r\n\r\n[%u bytes]\r\n", total)
 
       if has_path
         nav_back(p_path)
@@ -758,7 +767,9 @@ PUB do_hexdump() | p_path, p_leaf, has_path, handle, bytes_read, offset, idx, ch
         if (bytes_read < 0)
           serial.fstr1(@"\r\n[READ FAILED: %d]\r\n", bytes_read)
         ELSE
-          serial.fstr1(@"\r\n[%d bytes total]\r\n", fileSize > 0 ? fileSize : offset)
+          ' The size is unsigned (2 GB and over is negative as a signed long); a value past
+          ' MAX_FILE_SIZE is an error code, so the count read so far stands in for it
+          serial.fstr1(@"\r\n[%u bytes total]\r\n", fileSize +<= sd.MAX_FILE_SIZE ? fileSize : offset)
 
       if has_path
         nav_back(p_path)
@@ -955,13 +966,13 @@ PUB do_copy() | p_src, p_dst, p_src_leaf, p_dst_leaf, src_has_path, dst_has_path
 
     if (ok)
       if (bytes_read < 0)
-        serial.fstr2(@"Copy INCOMPLETE: read failed after %d bytes (error %d)\r\n", total, bytes_read)
+        serial.fstr2(@"Copy INCOMPLETE: read failed after %u bytes (error %d)\r\n", total, bytes_read)
       elseif (bytes_written < 0)
-        serial.fstr2(@"Copy INCOMPLETE: write failed after %d bytes (error %d)\r\n", total, bytes_written)
+        serial.fstr2(@"Copy INCOMPLETE: write failed after %u bytes (error %d)\r\n", total, bytes_written)
       elseif (bytes_written <> 0 and bytes_written <> bytes_read)
-        serial.fstr1(@"Copy INCOMPLETE: short write, only %d bytes landed\r\n", total)
+        serial.fstr1(@"Copy INCOMPLETE: short write, only %u bytes landed\r\n", total)
       ELSE
-        serial.fstr2(@"Copied %d bytes to %s\r\n", total, p_dst_leaf)
+        serial.fstr2(@"Copied %u bytes to %s\r\n", total, p_dst_leaf)
 
 PUB do_delete() | p_path, p_leaf, has_path, status
 '' Delete a file. Supports paths like "work/test.txt".
@@ -1104,7 +1115,7 @@ PUB do_card_info() | wasMounted, card_ok,               ...
       sd.readCIDRaw(@cid)
       sd.readSCRRaw(@scr)
       ocr := sd.getOCR()
-      sizeMB := sd.cardSizeSectors() / SECTORS_PER_MB
+      sizeMB := sd.cardSizeSectors() +/ SECTORS_PER_MB                          ' unsigned: 1 TB and over is 2^31 sectors and over
       spiHz := sd.getSPIFrequency()
 
       ' Parse CID: product name (5 bytes, null-terminated)
@@ -1276,7 +1287,7 @@ PUB do_bench() | wasMounted, card_ok, tStart, tElapsed, sector, rate, readResult
 
     if (card_ok)
       serial.fstr0(@"\r\n=== Read-Only Throughput Benchmark ===\r\n")
-      serial.fstr2(@"Card: %d MB, SPI: %d Hz\r\n", sd.cardSizeSectors() / SECTORS_PER_MB, sd.getSPIFrequency())
+      serial.fstr2(@"Card: %d MB, SPI: %d Hz\r\n", sd.cardSizeSectors() +/ SECTORS_PER_MB, sd.getSPIFrequency())
       serial.fstr1(@"Test area: sectors %d+\r\n\r\n", BENCH_SECTOR_BASE)
 
       msPerTick := clkfreq / 1000
@@ -1686,7 +1697,7 @@ PRI show_card_summary() | total_mb, size_gb, op_hz, op_mhz_int, op_mhz_tenths, c
 ' @local warnings - Driver warning flags bitmask (CW_*)
 ' @local capabilities - Driver capability flags bitmask (CC_*)
 
-  total_mb := sd.cardSizeSectors() / SECTORS_PER_MB
+  total_mb := sd.cardSizeSectors() +/ SECTORS_PER_MB    ' unsigned: 1 TB and over is 2^31 sectors and over
   size_gb := (total_mb + 953) / 954                     ' decimal GB (marketed card size)
 
   op_hz := sd.getSPIFrequency()
