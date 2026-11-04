@@ -441,7 +441,10 @@ fi
 
 FORMAT_VEHICLE_BASE="SD_format_card"
 FORMAT_VEHICLE="$PROJECT_ROOT/src/UTILS/${FORMAT_VEHICLE_BASE}.spin2"
-REFORMAT_TIMEOUT=300
+# The formatter writes both FATs, whose size grows as the cluster size shrinks (a 64 GB card
+# at 4 KB clusters carries eight times the FAT it carries at 32 KB), so --timeout-scale
+# stretches it with the audit and fsck below.
+REFORMAT_TIMEOUT=$(( 300 * TIMEOUT_SCALE ))
 
 # Preflight / closing vehicles (all live in src/UTILS). Identify and the
 # closing audit are read-only; the sweep-start fsck REPAIRS (reclaims lost
