@@ -106,7 +106,8 @@ CON
      NAME83_LEN         = 11                            ' bytes in a directory entry's 8.3 name
      NIBBLE_FIRST       = $A000_0000                    ' reserved high 4 bits planted on the file's first cell
      NIBBLE_SECOND      = $5000_0000                    ' ... and on its second
-     NIB_ALLOC_FIRST    = $C000_0000                    ' reserved high 4 bits planted on the free cells a file is about to take
+     NIBBLE_MASK        = $F000_0000                    ' a FAT cell's reserved high 4 bits
+     NIB_ALLOC_FIRST    =$C000_0000                    ' reserved high 4 bits planted on the free cells a file is about to take
      NIB_ALLOC_SECOND   = $3000_0000
      NIB_ALLOC_THIRD    = $9000_0000
      NIB_RUN_CELLS      = 3                             ' consecutive free cells planted: the three clusters of the file
@@ -184,6 +185,21 @@ saveWild        BYTE    0[sd.SECTOR_SIZE]               ' first sector of the cl
 saveDirD        BYTE    0[sd.SECTOR_SIZE]               ' directory sector holding the CHAIND entry
 saveFatD        BYTE    0[sd.SECTOR_SIZE]               ' FAT1 sector holding CHAIND's first cell
 saveFatD2       BYTE    0[sd.SECTOR_SIZE]               ' ... and its FAT2 mirror
+fat1Buffer      BYTE    0[sd.SECTOR_SIZE]               ' saveFat1()/restoreFat1() read-modify-write buffer; nothing else uses it
+
+' FAT[1] as the suite found it, in both FATs, and where those FATs start. The groups that plant
+' a link the volume cannot have make the driver latch the volume as corrupt, and it then
+' leaves FAT[1]'s clean-shutdown bit clear at every later unmount; the suite writes the found
+' value back after its last unmount, so the card is handed on as it was handed in.
+                ALIGNL
+fat1Found       LONG    0[2]
+fatSecFound     LONG    0
+secPerFatFound  LONG    0
+bFat1Found      LONG    FALSE
+
+' Groups E and F: each planted cell's full 32-bit value as the card held it, per FAT
+nibOrigFat1     LONG    0[NIB_RUN_CELLS]
+nibOrigFat2     LONG    0[NIB_RUN_CELLS]
 
 ' Volume geometry read from the card by loadGeometry(), never from the driver.
 geoValid        LONG    0                               ' 1 once loadGeometry() succeeded
@@ -249,6 +265,7 @@ PRI runSuiteBody()
 
     runTests()
     sd.unmount()                                        ' ends any session runTests() left mounted, early return included
+    restoreFat1()
     utils.startTest(@"stop() returns SUCCESS")
     utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
     suite_done := 1
@@ -273,6 +290,7 @@ PRI runTests() | status, handle, secPerClus, clusterBytes, freeSec, freeClus, ne
 
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+    saveFat1()
 
     ' ------------------------------------------------------------------
     ' Precondition gate -- geometry + free space.  Local-first idiom:
@@ -551,7 +569,7 @@ PRI chainRulebookGroup() | bOk, freeBefore, freeAfter, status
     ' A directory's own chain is walked before it is deleted, as a file's is
     dirRefuseCase()
 
-    utils.startTest(@"Chain rulebook leaves the volume as it found it")
+    utils.startTest(@"The chain rulebook's fixture deletes cleanly and the free count is back")
     utils.setCheckCountPerTest(2)
     status := sd.deleteFile(@chainCName)
     utils.evaluateSubValue(status, @"deleteFile() of the restored fixture", sd.SUCCESS)
@@ -616,9 +634,9 @@ PRI refuseCase(pTitle, plantValue, bOpenWrite) | status, handle, fatSector, fat2
     ' LBA 0 holds the MBR, never a FAT sector
     utils.evaluateSubBool(sectorIs(0, @saveMbr), @"MBR (LBA 0) unchanged", true)
 
-    ' A refused delete must not leave the entry marked deleted: read it before it is restored
-    bKept := (sd.readSectorRaw(geoEntrySec, @scratch) == sd.SUCCESS) AND scratch[geoEntryOfs] <> sd.DIR_ENTRY_DELETED AND scratch[geoEntryOfs] == saveDir[geoEntryOfs]
-    utils.evaluateSubBool(bKept, @"the directory entry is still live after the refusal", true)
+    ' A refused operation must leave the entry's whole sector as captured, so the entry is
+    ' still live: compared before it is restored
+    utils.evaluateSubBool(sectorIs(geoEntrySec, @saveDir), @"the directory entry sector is byte for byte as it was: the entry is still live", true)
 
     utils.evaluateSubBool(restoreChainImages(), @"card restored to the pristine fixture", true)
     utils.showSubTestResults()
@@ -826,6 +844,7 @@ PRI entryClusterDirCase() | status, startClstr, wildSector, bWildReadable, bKept
         debug("  SETUP FAILED - the directory was not made, its first cluster is not one of the volume's, or its entry was not captured")
         repeat 6
             utils.evaluateSubBool(false, @"SETUP: directory made and its entry captured", true)
+        utils.showSubTestResults()
         sd.deleteFile(@chainDName)
         return
 
@@ -918,6 +937,44 @@ PRI dirRefuseCase() | status, startClstr, fatSector, fat2Sector, cellOfs, freeBe
     utils.evaluateSubValue(status, @"the link put back, the same delete succeeds", sd.SUCCESS)
     utils.showSubTestResults()
 
+PRI saveFat1() | copyIdx
+' Keep FAT[1] from both FATs, read raw while the volume is mounted, and where the FATs start,
+' for restoreFat1(). The FAT position comes from the card's own geometry. Leaves bFat1Found
+' FALSE if the geometry or either read fails, and nothing is restored.
+'
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+
+    bFat1Found := (loadGeometry() == sd.SUCCESS)
+    if bFat1Found
+        fatSecFound := geoFatSec
+        secPerFatFound := geoSecPerFat
+        repeat copyIdx from 0 to 1
+            if sd.readSectorRaw(fatSecFound + copyIdx * secPerFatFound, @fat1Buffer) == sd.SUCCESS
+                fat1Found[copyIdx] := LONG[@fat1Buffer + sd.FAT1_CELL_OFFSET]
+            else
+                bFat1Found := FALSE
+
+PRI restoreFat1() | copyIdx
+' Write FAT[1] back in both FATs as saveFat1() found it, by raw read-modify-write of each
+' FAT's first sector. Runs after the last unmount, in raw mode, so no later driver write of
+' FAT[1] follows it. Best effort, as cleanup is: a failure is reported, not scored.
+'
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+
+    ifnot bFat1Found
+        return
+    if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) <> sd.SUCCESS
+        debug("  restoreFat1: the card did not start in raw mode; FAT[1] left as the last unmount wrote it")
+        return
+    repeat copyIdx from 0 to 1
+        if sd.readSectorRaw(fatSecFound + copyIdx * secPerFatFound, @fat1Buffer) == sd.SUCCESS
+            if LONG[@fat1Buffer + sd.FAT1_CELL_OFFSET] <> fat1Found[copyIdx]
+                LONG[@fat1Buffer + sd.FAT1_CELL_OFFSET] := fat1Found[copyIdx]
+                if sd.writeSectorRaw(fatSecFound + copyIdx * secPerFatFound, @fat1Buffer) <> sd.SUCCESS
+                    debug("  restoreFat1: write of FAT", udec_(copyIdx + 1), "'s first sector failed")
+        else
+            debug("  restoreFat1: read of FAT", udec_(copyIdx + 1), "'s first sector failed")
+
 PRI restoreChainImages() : bRestored | status, fatSector, fat2Sector
 ' Put every sector a Group C case could have changed back as it was captured, then read
 ' each back to prove it. The MBR is not written: while a volume is mounted a write below
@@ -993,7 +1050,7 @@ PRI buildChainFixture() : bOk | handle, secIdx, written, status
             status := sd.readSectorRaw(geoEntrySec, @saveDir)
         bOk := (status == sd.SUCCESS)
 
-PRI totalClustersGroup() | status, padCell, spare, padOfs, padSector, pad2Sector, fsiSector, expectedCells, freeSecs, bOk, handle, startClstr
+PRI totalClustersGroup() | status, padCell, spare, padOfs, padSector, pad2Sector, fsiSector, expectedCells, freeSecs, bOk, handle, startClstr, bCaptured
 ' Group D: the volume's cluster count bounds freeSpace() and the allocator.
 '
 ' A FAT is padded past its last real cluster, and the padding reads as free. The group
@@ -1055,11 +1112,13 @@ PRI totalClustersGroup() | status, padCell, spare, padOfs, padSector, pad2Sector
     ' back over it, so the plant is made between an unmount and a mount.
     utils.startTest(@"allocator ignores a next-free hint past the last cluster")
     utils.setCheckCountPerTest(5)
+    bCaptured := false
     bOk := (sd.unmount() == sd.SUCCESS)
     if bOk
         bOk := (sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS)
     if bOk
         bOk := (sd.readSectorRaw(fsiSector, @saveFsi) == sd.SUCCESS) AND (sd.readSectorRaw(padSector, @savePad) == sd.SUCCESS) AND (sd.readSectorRaw(pad2Sector, @savePad2) == sd.SUCCESS)
+        bCaptured := bOk
     if bOk
         bytemove(@planBuf, @saveFsi, sd.SECTOR_SIZE)
         utils.wr32(@planBuf, 0, sd.FSINFO_LEAD_SIG)
@@ -1078,6 +1137,7 @@ PRI totalClustersGroup() | status, padCell, spare, padOfs, padSector, pad2Sector
         bOk := (sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS)
     utils.evaluateSubBool(bOk, @"mount takes the planted FSInfo", true)
     if bOk
+        sd.deleteFile(@cntName)                         ' no survivor of an earlier run
         handle := sd.createFileNew(@cntName)
         if handle >= 0
             sd.writeHandle(handle, @wBuf, 1)
@@ -1091,24 +1151,26 @@ PRI totalClustersGroup() | status, padCell, spare, padOfs, padSector, pad2Sector
     utils.evaluateSubValue(status, @"deleteFile() of the one-byte file", sd.SUCCESS)
     sd.unmount()
     bOk := (sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS)
-    if bOk
+    if bOk AND bCaptured                                ' the saved images exist only when the capture succeeded
         bOk := (sd.writeSectorRaw(fsiSector, @saveFsi) == sd.SUCCESS) AND (sd.writeSectorRaw(padSector, @savePad) == sd.SUCCESS) AND (sd.writeSectorRaw(pad2Sector, @savePad2) == sd.SUCCESS)
-    if bOk
+    if bOk AND bCaptured
         bOk := sectorIs(fsiSector, @saveFsi) AND sectorIs(padSector, @savePad) AND sectorIs(pad2Sector, @savePad2)
-    bOk := bOk AND (sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS)
+    bOk := bOk AND bCaptured AND (sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS)
     utils.evaluateSubBool(bOk, @"FSInfo and FAT sectors restored as found, volume remounted", true)
     utils.showSubTestResults()
 
-PRI freedCellsGroup() | status, bOk, bBuilt, bPlanted, bDeleted, handle, secIdx, written, firstClus, secondClus, fat1Cell1, fat1Cell2, fat2Cell1, fat2Cell2
+PRI freedCellsGroup() | status, cellValue, bCaptured, bOk, bBuilt,bPlanted, bDeleted, handle, secIdx, written, firstClus, secondClus, fat1Cell1, fat1Cell2, fat2Cell1, fat2Cell2
 ' Group E: freeing a chain zeroes a cell's 28-bit cluster value and keeps its reserved high
 ' 4 bits (fatgen103: the high 4 bits of a FAT32 entry "should ever be changed" only at format
 ' time). Builds a two-cluster file, plants a different high nibble on each of its two cells in
 ' both FATs while the driver is unmounted, deletes the file through the driver, and reads the
 ' four cells back raw: the low 28 bits are zero and the planted nibbles are still there. The
-' four cells are then zeroed, which is what they held when the card was handed over, and the
-' volume is remounted.
+' four cells are then put back with the reserved high bits each carried before the plant
+' (read in full from both FATs, low 28 bits zero once freed), and the volume is remounted.
 '
 ' @local status - Status of the most recent step
+' @local cellValue - A cell as read
+' @local bCaptured - The four cells' original high bits were read
 ' @local bOk - A step succeeded
 ' @local bBuilt - The two-cluster file exists and its chain was read
 ' @local bPlanted - The planted cells read back as planted in both FATs
@@ -1158,10 +1220,28 @@ PRI freedCellsGroup() | status, bOk, bBuilt, bPlanted, bDeleted, handle, secIdx,
         sd.deleteFile(@nibbleName)                      ' nothing is planted, so the half-built file is simply removed
 
     ' Plant the nibbles while nothing mounted holds the FAT in a cache.
+    ' The reserved high bits each cell carried when the driver gave it to the file are kept
+    ' in full, for both FATs, before anything is planted: that is what the cell holds once
+    ' freed, and what is put back.
     bPlanted := false
+    bCaptured := false
     if bBuilt
         bOk := (sd.unmount() == sd.SUCCESS)
         bOk := (sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS) AND bOk
+        if bOk
+            cellValue, status := readFatCell(geoFatSec, firstClus)
+            nibOrigFat1[0] := cellValue & NIBBLE_MASK
+            bOk := (status == sd.SUCCESS)
+            cellValue, status := readFatCell(geoFatSec, secondClus)
+            nibOrigFat1[1] := cellValue & NIBBLE_MASK
+            bOk := (status == sd.SUCCESS) AND bOk
+            cellValue, status := readFatCell(geoFat2Sec, firstClus)
+            nibOrigFat2[0] := cellValue & NIBBLE_MASK
+            bOk := (status == sd.SUCCESS) AND bOk
+            cellValue, status := readFatCell(geoFat2Sec, secondClus)
+            nibOrigFat2[1] := cellValue & NIBBLE_MASK
+            bOk := (status == sd.SUCCESS) AND bOk
+            bCaptured := bOk
         if bOk
             bOk := writeFatCell(geoFatSec, firstClus, NIBBLE_FIRST | secondClus)
         if bOk
@@ -1197,15 +1277,17 @@ PRI freedCellsGroup() | status, bOk, bBuilt, bPlanted, bDeleted, handle, secIdx,
 
     bOk := true
     if bBuilt
-        bOk := writeFatCell(geoFatSec, firstClus, 0)
-        bOk := writeFatCell(geoFat2Sec, firstClus, 0) AND bOk
-        bOk := writeFatCell(geoFatSec, secondClus, 0) AND bOk
-        bOk := writeFatCell(geoFat2Sec, secondClus, 0) AND bOk
+        bOk := bCaptured
+        if bCaptured
+            bOk := writeFatCell(geoFatSec, firstClus, nibOrigFat1[0])
+            bOk := writeFatCell(geoFat2Sec, firstClus, nibOrigFat2[0]) AND bOk
+            bOk := writeFatCell(geoFatSec, secondClus, nibOrigFat1[1]) AND bOk
+            bOk := writeFatCell(geoFat2Sec, secondClus, nibOrigFat2[1]) AND bOk
         bOk := (sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS) AND bOk
-    utils.evaluateSubBool(bOk, @"the four cells are zeroed again and the volume is remounted", true)
+    utils.evaluateSubBool(bOk, @"the four cells are put back with their original high nibbles and the volume is remounted", true)
     utils.showSubTestResults()
 
-PRI allocatedCellsGroup() | status, bOk, bPlanted, bMounted, handle, secIdx, cellIdx, written, runStart, startClus, fsiSector, cell1, cell2, cell3, bMirrored
+PRI allocatedCellsGroup() | status, bOk, bPlanted, bMounted, handle, secIdx, cellIdx, written, runStart, startClus, fsiSector, cell1, cell2, cell3, bMirrored, cellValue, bFsiCaptured, bCellsCaptured
 ' Group F: allocating and extending a chain keeps a cell's reserved high 4 bits (fatgen103: the
 ' high 4 bits of a FAT32 entry "should ever be changed" only at format time). Three consecutive
 ' free cells are found in FAT1 and given a different high nibble each in both FATs while nothing
@@ -1213,8 +1295,8 @@ PRI allocatedCellsGroup() | status, bOk, bPlanted, bMounted, handle, secIdx, cel
 ' exactly those cells. A file of three clusters is written through the driver: the first cell is
 ' taken and ended, the second is taken and ended and the first linked to it, and the third is
 ' taken and ended and the second linked to it. The six cells are read back raw: each holds its
-' planted nibble and the value the chain gives it. The file is then deleted, the cells zeroed
-' (what they held when the card was handed over) and the FSInfo put back.
+' planted nibble and the value the chain gives it. The file is then deleted, the cells put back
+' to the full values they held before the plant and the FSInfo put back.
 '
 ' @local status - Status of the most recent step
 ' @local bOk - A step succeeded
@@ -1230,6 +1312,9 @@ PRI allocatedCellsGroup() | status, bOk, bPlanted, bMounted, handle, secIdx, cel
 ' @local cell2 - FAT1 cell of the second cluster
 ' @local cell3 - FAT1 cell of the third cluster
 ' @local bMirrored - The FAT2 cells hold what the FAT1 cells hold
+' @local cellValue - A cell as read
+' @local bFsiCaptured - The FSInfo sector was read before the plant
+' @local bCellsCaptured - The three cells' original values were read in both FATs
 
     utils.startTestGroup(@"Allocating and extending a chain keeps the reserved high 4 bits of the cells it takes")
 
@@ -1246,8 +1331,22 @@ PRI allocatedCellsGroup() | status, bOk, bPlanted, bMounted, handle, secIdx, cel
     sd.deleteFile(@nibAllocName)                        ' standalone armor: no survivor of an earlier run
     bPlanted := (sd.unmount() == sd.SUCCESS)
     bPlanted := (sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS) AND bPlanted
+    bFsiCaptured := false
+    bCellsCaptured := false
     if bPlanted
         bPlanted := (sd.readSectorRaw(fsiSector, @saveFsi) == sd.SUCCESS)
+        bFsiCaptured := bPlanted
+    ' Each cell's full 32-bit value, both FATs, before anything is planted: a free cell is only
+    ' known to have zero low 28 bits, so its reserved high bits are whatever the card held
+    if bPlanted
+        repeat cellIdx from 0 to NIB_RUN_CELLS - 1
+            cellValue, status := readFatCell(geoFatSec, runStart + cellIdx)
+            nibOrigFat1[cellIdx] := cellValue
+            bPlanted := (status == sd.SUCCESS) AND bPlanted
+            cellValue, status := readFatCell(geoFat2Sec, runStart + cellIdx)
+            nibOrigFat2[cellIdx] := cellValue
+            bPlanted := (status == sd.SUCCESS) AND bPlanted
+        bCellsCaptured := bPlanted
     if bPlanted
         bytemove(@planBuf, @saveFsi, sd.SECTOR_SIZE)
         utils.wr32(@planBuf, 0, sd.FSINFO_LEAD_SIG)
@@ -1301,12 +1400,14 @@ PRI allocatedCellsGroup() | status, bOk, bPlanted, bMounted, handle, secIdx, cel
         sd.deleteFile(@nibAllocName)
         sd.unmount()
     bOk := (sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS) AND bOk
-    repeat cellIdx from 0 to NIB_RUN_CELLS - 1
-        bOk := writeFatCell(geoFatSec, runStart + cellIdx, 0) AND bOk
-        bOk := writeFatCell(geoFat2Sec, runStart + cellIdx, 0) AND bOk
-    bOk := (sd.writeSectorRaw(fsiSector, @saveFsi) == sd.SUCCESS) AND sectorIs(fsiSector, @saveFsi) AND bOk
-    bOk := (sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS) AND bOk
-    utils.evaluateSubBool(bOk, @"the file is deleted, the three cells zeroed, the FSInfo restored and the volume remounted", true)
+    if bCellsCaptured
+        repeat cellIdx from 0 to NIB_RUN_CELLS - 1
+            bOk := writeFatCell(geoFatSec, runStart + cellIdx, nibOrigFat1[cellIdx]) AND bOk
+            bOk := writeFatCell(geoFat2Sec, runStart + cellIdx, nibOrigFat2[cellIdx]) AND bOk
+    if bFsiCaptured
+        bOk := (sd.writeSectorRaw(fsiSector, @saveFsi) == sd.SUCCESS) AND sectorIs(fsiSector, @saveFsi) AND bOk
+    bOk := (sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS) AND bCellsCaptured AND bFsiCaptured AND bOk
+    utils.evaluateSubBool(bOk, @"the file is deleted, the three cells put back as found, the FSInfo restored and the volume remounted", true)
     utils.showSubTestResults()
 
 PRI fat2Holds(firstCell, expect1, expect2, expect3) : bSame | cellValue, status
