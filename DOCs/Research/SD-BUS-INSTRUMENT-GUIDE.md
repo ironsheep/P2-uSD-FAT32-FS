@@ -599,8 +599,11 @@ If you take one thing from this: **a measurement that returns a clean zero from 
 else owns is not a measurement.** Check what else is configured on the pin before you believe it.
 
 > ⚠⚠ **THE NEAREST-NEIGHBOUR FORM MUST BE RE-CERTIFIED BEFORE USE.**
-> The instrument has two legitimate capture forms: **landed pads** (the wiring in use today) and
-> **nearest neighbour** (a smart pin whose A-input is routed from a bus pin within ±3). Nearest neighbour
+> The instrument has had two capture forms: **landed pads** and **nearest neighbour** (a smart pin whose
+> A-input is routed from a bus pin within ±3). ⭐ **Nearest neighbour is the form going forward** (Stephen,
+> 2026-11-04): the landed pads gave signal trouble, and their wires are removed (`.claude/rig-state`,
+> verified open at crossing 79). The landed-pad sections of this guide describe a retired rig; a pad layout
+> can be re-landed on other pins if it is ever needed again. Nearest neighbour
 > was blocked by an accidental pin setting that is understood and preventable, and is believed to
 > work. In that form the P2's debug **receive** line, **P63**, is unused and
 > may be the capture cog's observer for the connector's high-order pin (P61, SCK) — the only legal
