@@ -1208,6 +1208,44 @@ if [[ "$TIMEOUT_SCALE" -gt 1 ]]; then
 else
     echo "  Timeouts:    per-suite timeouts as listed in the roster (x1)"
 fi
+# The ceiling: the sum of every time limit this sweep can wait out on its first attempts, counted
+# the way the run loop below decides. A reformat before a suite is counted even where a fresh card
+# would skip it, and the reformat after a failing suite is counted for every suite that has one.
+# Compile and download time, and the retry an exit 2 gets, are outside it.
+if [[ "$COMPILE_ONLY" != true ]]; then
+    CEIL_SECS=0
+    CEIL_PARTS=""
+    if [[ "$PREFLIGHT" == true ]]; then
+        CEIL_SECS=$(( CEIL_SECS + IDENTIFY_TIMEOUT + AUDIT_TIMEOUT ))
+        CEIL_PARTS="identify, closing audit"
+        if [[ "$REFORMAT" == true ]]; then
+            CEIL_SECS=$(( CEIL_SECS + FSCK_TIMEOUT + AUDIT_TIMEOUT ))
+            CEIL_PARTS="$CEIL_PARTS, sweep-start fsck and audit"
+        fi
+    fi
+    CEIL_SUITES=0
+    CEIL_REFORMATS=0
+    [[ "$REFORMAT" == true ]] && CEIL_REFORMATS=1      # the baseline reformat ahead of the first suite
+    CEIL_AUDITS=0
+    for i in "${!SUITES[@]}"; do
+        [[ $i -lt $START_INDEX ]] && continue
+        ceil_entry="${SUITES[$i]}"
+        ceil_base="${ceil_entry%%:*}"
+        ceil_base="${ceil_base%.spin2}"
+        CEIL_SECS=$(( CEIL_SECS + ${ceil_entry##*:} * TIMEOUT_SCALE ))
+        CEIL_SUITES=$(( CEIL_SUITES + 1 ))
+        if [[ "$REFORMAT" == true ]]; then
+            if [[ "$CLEAN_EACH" == true ]] || _in_list "$ceil_base" "${REFORMAT_BEFORE[@]}"; then
+                CEIL_REFORMATS=$(( CEIL_REFORMATS + 1 ))
+            fi
+            _in_list "$ceil_base" "${REFORMAT_AFTER[@]}" && CEIL_REFORMATS=$(( CEIL_REFORMATS + 1 ))
+        fi
+        [[ "$AUDIT_EACH" == true ]] && CEIL_AUDITS=$(( CEIL_AUDITS + 1 ))
+    done
+    CEIL_SECS=$(( CEIL_SECS + CEIL_REFORMATS * REFORMAT_TIMEOUT + CEIL_AUDITS * AUDIT_TIMEOUT ))
+    echo "  Ceiling:     $(( CEIL_SECS / 3600 )) h $(( CEIL_SECS % 3600 / 60 )) min (${CEIL_SECS} s): ${CEIL_SUITES} suite(s) at their timeouts, ${CEIL_REFORMATS} reformat(s) and ${CEIL_AUDITS} audit(s) around them${CEIL_PARTS:+, plus $CEIL_PARTS}"
+    echo "               every limit waited out; compile, download and retries are not in it"
+fi
 if [[ -n "$ONLY_SEL" ]]; then
     echo "  Suites:      ${ONLY_SEL} only (${TOTAL_SUITES} suites, roster order) -- a subset, NOT certifying"
 fi

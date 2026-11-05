@@ -703,6 +703,19 @@ echo "seed campaign: build $(git -C "$ROOT" log --oneline -1 -- src/ diagnostic-
 echo "seed campaign: driver md5 $(_md5 "$ROOT/src/micro_sd_fat32_fs.spin2")  manifest md5 $(_md5 "$MANIFEST")"
 echo "seed campaign: plan $NPAIRS pair(s) from $NMUT mutation(s); $NSKIP pair(s) not run by design${ONLY:+; --only $ONLY}${FROM:+; --from $FROM}"
 printf '%s\n' "$PLAN" | awk 'BEGIN { FS = "\t" } $1 == "S" { print "seed campaign: not run by design: " $2 " / " $3 ": " $4 }'
+# The ceiling: the sum of every time limit the campaign can wait out. The control and each pair
+# are one reformat and one suite, and the closing reformat is one more. A suite's limit is its
+# roster timeout. A reformat's is run_regression.sh's REFORMAT_TIMEOUT at scale 1, which is how
+# --reformat-only is called here. Compile and download time, and the one retry an exit 2 gets,
+# are outside it.
+REFORMAT_SECS="$(sed -n 's/^REFORMAT_TIMEOUT=\$(( *\([0-9][0-9]*\) *\* *TIMEOUT_SCALE *))$/\1/p' "$ROSTER" | head -1)"
+if [[ -z "$REFORMAT_SECS" ]]; then
+    echo "seed_campaign.sh: cannot read REFORMAT_TIMEOUT from $ROSTER" >&2
+    exit 2
+fi
+SUITE_SECS="$(printf '%s\n' "$PLAN" | awk 'BEGIN { FS = "\t"; s = 0; c = 0 } $1 == "P" { s += $5; if (c == 0) c = $5 } END { print s + c }')"
+CEILING_SECS=$(( SUITE_SECS + (NPAIRS + 2) * REFORMAT_SECS ))
+echo "seed campaign: ceiling $(( CEILING_SECS / 3600 )) h $(( CEILING_SECS % 3600 / 60 )) min (${CEILING_SECS} s): $(( NPAIRS + 1 )) suite run(s) at their roster timeouts, the control included, and $(( NPAIRS + 2 )) reformat(s) at ${REFORMAT_SECS} s; compile, download and retries are not in it"
 if [[ -n "${BATON_FILE:-}" ]]; then
     if [[ -f "$BATON_FILE" ]]; then
         echo "seed campaign: baton $BATON_FILE found; beats as ${BATON_HOLDER:-bench}"
