@@ -166,7 +166,7 @@ PRI runSuiteBody()
     utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
     suite_done := 1
 
-PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead2, crcBaseline, dummyCRC, stallSckIn, stallSckZ, stallMisoZ, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last, cmdR1, cmdR1Op
+PRI runTests() | result, handle, writer, handle0, handle1, handle2, bytesRead, bytesRead2, crcBaseline, dummyCRC, stallSckIn, stallSckZ, stallMisoZ, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last, cmdR1, cmdR1Op
 '' Main entry point for recovery scenario regression tests
 
     debug(" ")
@@ -335,12 +335,13 @@ PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead
     ' driver re-sends the block and the append lands anyway. The counted hook
     ' rejects before CMD24 and outside that retry, deterministically, on any card. The 5-byte
     ' append stays in the handle buffer, so the next writeSector() is the
-    ' close's flush -- exactly the write that must fail.
-    handle := sd.openFileWrite(@recWriteFile)
-    if handle >= 0
+    ' close's flush -- exactly the write that must fail. A close whose flush fails keeps
+    ' its handle open for a retry, so the writer is kept for Test 4.
+    writer := sd.openFileWrite(@recWriteFile)
+    if writer >= 0
         sd.setTestFailWriteAfter(1)
-        sd.writeHandle(handle, @afterContent, strsize(@afterContent))
-        sd.closeFileHandle(handle)
+        sd.writeHandle(writer, @afterContent, strsize(@afterContent))
+        sd.closeFileHandle(writer)
 
     ' Read back and verify the ORIGINAL content survived.
     ' This checked only the LENGTH ("at least 6 bytes"), which a corrupted file
@@ -362,9 +363,17 @@ PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead
     utils.showSubTestResults()
 
     ' Test 4: Retry write after rejection succeeds
+    ' The retry is first the refused close itself: with the injection cleared, the same
+    ' close lands the append and releases the handle. Then the file is replaced and written
+    ' again. Until that close succeeds the file is open, and deleteFile() refuses it.
     utils.startTest(@"Retry write after rejection succeeds")
     sd.clearTestErrors()
-    sd.deleteFile(@recWriteFile)
+    utils.setCheckCountPerTest(4)
+    if writer >= 0
+        utils.evaluateSubValue(sd.closeFileHandle(writer), @"the refused close, retried, succeeds", sd.SUCCESS)
+    else
+        utils.evaluateSubValue(writer, @"Test 3's openFileWrite", sd.SUCCESS)
+    utils.evaluateSubValue(sd.deleteFile(@recWriteFile), @"deleteFile once the writer is closed", sd.SUCCESS)
     handle := sd.createFileNew(@recWriteFile)
     if handle >= 0
         sd.writeHandle(handle, @afterContent, strsize(@afterContent))
@@ -372,7 +381,6 @@ PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead
 
     ' Verify "AFTER" was written -- content, not just byte count. A 5-byte file of
     ' the wrong bytes would pass a byte-count check.
-    utils.setCheckCountPerTest(2)
     bytesRead := 0
     handle := sd.openFileRead(@recWriteFile)
     if handle >= 0

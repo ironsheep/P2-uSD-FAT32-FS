@@ -133,7 +133,8 @@ CON { fixtures }
   ERASE_FILE_BYTES   = 1024                     ' erase test: a two-sector pattern file
   ERASE_SECTOR_INDEX = 1                        ' ...whose second sector is the one the erase covers
   ERASE_SEED_OFFSET  = $21                      ' odd, so the erase file's pattern never repeats any sector's (even) seed
-  ERASE_MARGIN_BLOCKS = 2                       ' the erased block starts this many erase blocks past the one holding the root directory
+  ERASE_MARGIN_BLOCKS = 2                       ' the search for the erased block starts this many erase blocks past the one holding the root directory
+  ERASE_SEARCH_BLOCKS = 256                     ' ...and looks at most this many blocks forward for one whose every FAT cell is free
   ERASE_SEEK_BACK    = 10                       ' the second read starts this far before the first, in the same sector
   MBR_PARTITION_LBA_OFFSET = $1C6               ' LONG in the MBR: the first partition's first sector
   BPB_RESERVED_OFFSET = $0E                     ' WORD in the boot sector: reserved sectors before FAT1
@@ -1934,12 +1935,12 @@ PRI testFailedClusterStep() : bMounted | clusBytes, seedA, seedB, seedTail, writ
         utils.evaluateSubValue(sd.fileSizeHandle(writerA), @"size", clusBytes)
         utils.showSubTestResults()
 
-        utils.startTest(@"The same write made again once allocation is allowed is accepted in full, and the file closes")
+        utils.startTest(@"The same write made again once allocation is allowed is accepted in full, and the close reports the latched E_DISK_FULL")
         utils.setCheckCountPerTest(3)
         written := sd.writeHandle(writerA, @ioBuffer, STEP_LEN)
         utils.evaluateSubValue(written, @"writeHandle after the refusal", STEP_LEN)
         utils.evaluateSubValue(sd.fileSizeHandle(writerA), @"size", clusBytes + STEP_LEN)
-        utils.evaluateSubValue(closeIfOpen(writerA), @"close", sd.SUCCESS)
+        utils.evaluateSubValue(closeIfOpen(writerA), @"close: the refused write's error is latched", sd.E_DISK_FULL)
         utils.showSubTestResults()
 
     bMounted := remountCard()
@@ -2008,7 +2009,7 @@ PRI testFailedClusterStep() : bMounted | clusBytes, seedA, seedB, seedTail, writ
         utils.evaluateSubValue(count, @"readHandle after the failure", STEP_LEN)
         utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, STEP_LEN, seedA + (clusBytes / sd.SECTOR_SIZE) * SEED_STEP), @"the bytes are A's bytes at the end of its first cluster", true)
         utils.evaluateSubValue(sd.tellHandle(reader), @"position", clusBytes + STEP_LEN)
-        utils.evaluateSubValue(closeIfOpen(reader), @"close", sd.SUCCESS)
+        utils.evaluateSubValue(closeIfOpen(reader), @"close: the failed read's error is latched", sd.E_CRC_ERROR)
         utils.showSubTestResults()
 
 PRI testChainShorterThanSize() : bMounted | clusBytes, seed, freeBefore, bSeeded, handle, probe
@@ -2364,7 +2365,7 @@ PRI testUnmountReportsFailures() : bMounted | seed, oldBytes, writer, written, s
     utils.evaluateSubValue(closeIfOpen(writer), @"close the read handle", sd.SUCCESS)
     utils.showSubTestResults()
 
-PRI testReaderBufferAfterErase() : bMounted | eraseSectors, secPerClus, dataSec, vbrSec, fatSec, volEnd, fsiSec, blockStart, hintCl, fileSec, firstCl, lastCl, clstr, loadedFatSec, seed, bOk, bSaved, bSeeded, reader, count, eraseStatus, bChanged, status, deleteStatus, bRestored
+PRI testReaderBufferAfterErase() : bMounted | eraseSectors, secPerClus, dataSec, vbrSec, fatSec, volEnd, fsiSec, blockStart, hintCl, fileSec, firstCl, lastCl, clstr, loadedFatSec, bFree, bFatRead, seed, bOk, bSaved, bSeeded, reader, count, eraseStatus, bChanged, status, deleteStatus, bRestored
 ' A reader's clean sector buffer is brought back in line with the card when an erase has
 ' just changed the sector it holds. The reader reads into the middle of the file's second
 ' sector, so its buffer holds that sector, clean. The erase block that holds the sector is
@@ -2376,9 +2377,10 @@ PRI testReaderBufferAfterErase() : bMounted | eraseSectors, secPerClus, dataSec,
 '
 ' The erase block must hold nothing else, so the file is placed in it: the FSInfo next-free
 ' hint is planted between an unmount and a mount (the driver writes its own hint back at
-' unmount) so that the file's first cluster lies in an erase block two blocks past the one
-' holding the root directory, every cell of which is free. If no such block lies inside the
-' volume the group says so with a failing record and erases nothing. The test deletes the
+' unmount) so that the file's first cluster lies in an erase block every cell of which is
+' free: the first such block at least two blocks past the one holding the root directory,
+' searched forward, because the suite's earlier groups leave files there. If no such block
+' is found the group prints why and says so with a failing record, and erases nothing. The test deletes the
 ' file and puts the FSInfo sector back as found.
 '
 ' @returns bMounted - TRUE when the card is mounted again
@@ -2396,6 +2398,8 @@ PRI testReaderBufferAfterErase() : bMounted | eraseSectors, secPerClus, dataSec,
 ' @local lastCl - The cluster holding the block's last sector
 ' @local clstr - Cluster whose FAT cell is being checked
 ' @local loadedFatSec - The FAT sector in eraseWorkBuf
+' @local bFree - TRUE when every FAT cell of the candidate block reads free
+' @local bFatRead - FALSE when a FAT sector of the search could not be read
 ' @local seed - Pattern seed of the file's first sector
 ' @local bOk - A step succeeded
 ' @local bSaved - TRUE when the FSInfo sector as found is in eraseFsiBuf
@@ -2424,23 +2428,45 @@ PRI testReaderBufferAfterErase() : bMounted | eraseSectors, secPerClus, dataSec,
         dataSec := fatSec + sd.EXPECTED_FAT_COUNT * LONG[@eraseWorkBuf + BPB_FAT_SECTORS_OFFSET]
         volEnd := vbrSec + LONG[@eraseWorkBuf + BPB_TOTSEC32_OFFSET]
         fsiSec := vbrSec + WORD[@eraseWorkBuf + BPB_FSINFO_OFFSET]
-        blockStart := (dataSec / eraseSectors + ERASE_MARGIN_BLOCKS) * eraseSectors
-        hintCl := (blockStart - dataSec + secPerClus - 1) / secPerClus + sd.ROOT_CLUSTER
-        fileSec := (hintCl - sd.ROOT_CLUSTER) * secPerClus + dataSec
-        bOk := (fileSec + ERASE_FILE_BYTES / sd.SECTOR_SIZE <= blockStart + eraseSectors) and (blockStart + eraseSectors <= volEnd)
+    else
+        debug("  [testReaderBufferAfterErase] SETUP: the geometry or the MBR/VBR could not be read")
     if bOk
-        firstCl := (blockStart - dataSec) / secPerClus + sd.ROOT_CLUSTER
-        lastCl := (blockStart + eraseSectors - 1 - dataSec) / secPerClus + sd.ROOT_CLUSTER
-        loadedFatSec := -1
-        repeat clstr from firstCl to lastCl
-            if fatSec + clstr / sd.FAT_ENTRIES_PER_SECTOR <> loadedFatSec
-                loadedFatSec := fatSec + clstr / sd.FAT_ENTRIES_PER_SECTOR
-                if sd.readSectorRaw(loadedFatSec, @eraseWorkBuf) <> sd.SUCCESS
-                    bOk := false
-                    quit
-            if (LONG[@eraseWorkBuf + (clstr // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES] & sd.FAT32_ENTRY_MASK) <> 0
-                bOk := false
+        ' The suite's earlier groups leave files near the start of the data region, so the
+        ' first block past the margin may hold one. Walk forward to the first block whose
+        ' every FAT cell reads free and which holds the whole file.
+        blockStart := (dataSec / eraseSectors + ERASE_MARGIN_BLOCKS) * eraseSectors
+        bFree := false
+        bFatRead := true
+        repeat ERASE_SEARCH_BLOCKS
+            if blockStart + eraseSectors > volEnd
                 quit
+            hintCl := (blockStart - dataSec + secPerClus - 1) / secPerClus + sd.ROOT_CLUSTER
+            fileSec := (hintCl - sd.ROOT_CLUSTER) * secPerClus + dataSec
+            if fileSec + ERASE_FILE_BYTES / sd.SECTOR_SIZE <= blockStart + eraseSectors
+                firstCl := (blockStart - dataSec) / secPerClus + sd.ROOT_CLUSTER
+                lastCl := (blockStart + eraseSectors - 1 - dataSec) / secPerClus + sd.ROOT_CLUSTER
+                bFree := true
+                loadedFatSec := -1
+                repeat clstr from firstCl to lastCl
+                    if fatSec + clstr / sd.FAT_ENTRIES_PER_SECTOR <> loadedFatSec
+                        loadedFatSec := fatSec + clstr / sd.FAT_ENTRIES_PER_SECTOR
+                        if sd.readSectorRaw(loadedFatSec, @eraseWorkBuf) <> sd.SUCCESS
+                            bFatRead := false
+                            bFree := false
+                            quit
+                    if (LONG[@eraseWorkBuf + (clstr // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES] & sd.FAT32_ENTRY_MASK) <> 0
+                        bFree := false
+                        quit
+            if bFree or not bFatRead
+                quit
+            blockStart += eraseSectors
+        bOk := bFree
+        if not bFatRead
+            debug("  [testReaderBufferAfterErase] SETUP: FAT sector ", udec_(loadedFatSec), " could not be read")
+        elseif not bFree
+            debug("  [testReaderBufferAfterErase] SETUP: no free erase block of ", udec_(eraseSectors), " sectors in the ", udec_(ERASE_SEARCH_BLOCKS), " past the margin, or none before the volume's end")
+        else
+            debug("  [testReaderBufferAfterErase] SETUP: erase block at sector ", udec_(blockStart), ", clusters ", udec_(firstCl), " to ", udec_(lastCl))
     ifnot utils.requireSetup(bOk, @"SETUP: a free erase block inside the volume, past the root directory's, holds the two-sector file (erase test NOT RUN)")
         return
 

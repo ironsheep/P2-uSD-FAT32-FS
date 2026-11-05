@@ -823,8 +823,8 @@ SUITES+=(
     # every suite below would then be testing against a surface that does not hold.
     "SD_RT_v180_contract_tests.spin2:120"
     "SD_RT_error_handling_tests.spin2:120"
-    # Test 36 (dir-extend true-code witness) creates+deletes ~1 cluster of
-    # directory entries (~250 file ops at 8 sec/clus) -- budget raised from 120
+    # 4 freeSpace() scans, a full two-FAT compare and ~25 remounts: 64-81 s measured on the
+    # 8 GB and 64 GB cards
     "SD_RT_error_injection_tests.spin2:180"
     "SD_RT_crc_validation_tests.spin2:120"
     "SD_RT_recovery_tests.spin2:120"
@@ -842,20 +842,20 @@ SUITES+=(
     "SD_RT_file_ops_tests.spin2:480"            # ~11 freeSpace() scans, each ~10 s (64 GB, 1.9M clusters) to ~14 s (the slowest card read): ~115 s measured on the 64 GB card, ~160 s estimated on the slowest, ~3x that
     "SD_RT_read_write_tests.spin2:180"
     "SD_RT_write_integrity_tests.spin2:180"
-    "SD_RT_fatchain_tests.spin2:120"
-    "SD_RT_multihandle_tests.spin2:300"         # a 2 GB file built from metadata: at 4 KB clusters its reserve, seeks and delete walk ~4_096 FAT sectors each
+    "SD_RT_fatchain_tests.spin2:240"            # 4 freeSpace() scans plus a raw read of every FAT sector: 60-80 s measured on the 8 GB and 64 GB cards
+    "SD_RT_multihandle_tests.spin2:480"         # a 2 GB file built from metadata: at 4 KB clusters its reserve, seeks and delete walk ~4_096 FAT sectors each; ~101 s measured on the 64 GB card, ~250 s on the 8 GB
 )
 
 # Layer 6: File operations
 SUITES+=(
     "SD_RT_seek_tests.spin2:120"
-    "SD_RT_volume_tests.spin2:120"
+    "SD_RT_volume_tests.spin2:180"              # 4 freeSpace() scans: 49-65 s measured on the 8 GB and 64 GB cards
     "SD_RT_subdir_ops_tests.spin2:120"
 )
 
 # Layer 7: Directory operations
 SUITES+=(
-    "SD_RT_directory_tests.spin2:120"
+    "SD_RT_directory_tests.spin2:240"           # 4 freeSpace() scans, ~25 raw cluster fills and ~60 create/delete cycles: 60-69 s measured on the 8 GB and 64 GB cards
     "SD_RT_dirhandle_tests.spin2:120"
 )
 
