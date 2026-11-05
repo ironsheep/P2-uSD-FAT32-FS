@@ -286,7 +286,8 @@ VAR
     BYTE    fsiSave[sd.SECTOR_SIZE]             ' conformance group: the FSInfo sector as found
     BYTE    rootSave[sd.SECTOR_SIZE]            ' conformance group: the root directory's first sector as found
     BYTE    altSave[sd.SECTOR_SIZE]             ' conformance group: the sector the FSInfo copy is moved to, as found
-    BYTE    bkVbrSave[sd.SECTOR_SIZE]           ' moved-root group: the backup boot sector as found
+    BYTE    bkVbrSave[sd.SECTOR_SIZE]           ' moved-root group: the backup boot sector as found; geometry group: the MBR as found
+    LONG    geoMbrOnCard                        ' TRUE while the geometry group's MBR plant is on the card, for restoreFormattedVbr()
     BYTE    fat1Save[sd.SECTOR_SIZE]            ' moved-root group: FAT1 sector 0 as found
     BYTE    fat2Save[sd.SECTOR_SIZE]            ' moved-root group: FAT2 sector 0 as found
     BYTE    fat1Moved[sd.SECTOR_SIZE]           ' moved-root group: FAT1 sector 0 as the move wrote it
@@ -300,6 +301,7 @@ DAT { audit output lines the geometry group looks for }
 needleFatTooBig BYTE    "larger than any FAT32 table", 0
 needleClamp     BYTE    "has cells for only", 0
 needleComplete  BYTE    "AUDIT COMPLETE", 0
+needleFsckDone  BYTE    "FSCK COMPLETE", 0                  ' the same summary, from a repair run
 needleRootPass  BYTE    "[PASS] Root cluster", 0
 needleRootFail  BYTE    "[FAIL] Root cluster", 0
 needleRootCell  BYTE    "[OK] Root cluster FAT cell", 0
@@ -506,8 +508,8 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSec
 
     utils.startTest(@"Partition 1 size")
     result := LONG[@buf + sd.MBR_PART_SIZE_OFFSET]
-    ' Partition size should be card size minus partition start
-    utils.evaluateBool(result > 0, @"Size > 0", true)
+    ' The whole-card format's partition runs from its start to the card's last sector
+    utils.evaluateSingleValue(result, @"Size is the card's sectors past the partition start", cardSectors - PARTITION_START)
     debug("  Partition size: ", udec(result), " sectors")
 
     ' ========================================
@@ -579,7 +581,8 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSec
 
     utils.startTest(@"Total sectors 32-bit")
     totalSectors := LONG[@buf + $20]
-    utils.evaluateBool(totalSectors > 0, @"Total sectors > 0", true)
+    ' The volume fills its partition
+    utils.evaluateSingleValue(totalSectors, @"Total sectors equal the partition's size", cardSectors - PARTITION_START)
     debug("  Total sectors: ", udec(totalSectors))
 
     utils.startTest(@"FAT32 sectors per FAT")
@@ -779,8 +782,8 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSec
 
     utils.startTest(@"Second entry is end marker or empty")
     result := buf[$20]
-    ' Should be $00 (end) or another valid entry
-    utils.evaluateBool(result == $00 OR result == sd.DIR_ENTRY_DELETED OR (result >= $20 AND result <= $7E), @"Valid second entry", true)
+    ' A fresh root holds only the label, so the slot after it is the end marker or free
+    utils.evaluateBool(result == $00 OR result == sd.DIR_ENTRY_DELETED, @"second entry is $00 or $E5", true)
 
     utils.startTest(@"Rest of root cluster is zeroed")
     mismatch := false
@@ -1148,10 +1151,15 @@ PRI runFsckGeometryGroup() | bSaved, bMbrSaved, bCorrupted, bFinished, bRestored
         bMbrSaved := readVerifySector(0, @bkVbrSave, @buf_guard)
         bytemove(@buf, @buf2, sd.SECTOR_SIZE)
         LONG[@buf + BPB_TOTAL_SECTORS_OFFSET] := totalSectors << 1
-        bCorrupted := bMbrSaved AND (sd.writeSectorRaw(partitionStart, @buf) == sd.SUCCESS)
+        ' Nothing is planted unless the MBR it pairs with was kept, so the write-back below
+        ' never writes a sector it did not read
+        bCorrupted := false
+        if bMbrSaved
+            bCorrupted := (sd.writeSectorRaw(partitionStart, @buf) == sd.SUCCESS)
         if bCorrupted
             bytemove(@buf, @bkVbrSave, sd.SECTOR_SIZE)
             LONG[@buf + sd.MBR_PART_SIZE_OFFSET] := LONG[@bkVbrSave + sd.MBR_PART_SIZE_OFFSET] << 1
+            geoMbrOnCard := true                                                ' set before the write: a write that failed part-way may still have landed
             bCorrupted := (sd.writeSectorRaw(0, @buf) == sd.SUCCESS)
         utils.evaluateSubBool(bCorrupted, @"corrupted VBR and partition size written", true)
         bFinished := false
@@ -1170,7 +1178,12 @@ PRI runFsckGeometryGroup() | bSaved, bMbrSaved, bCorrupted, bFinished, bRestored
         utils.setCheckCountPerTest(3)
         bRestored := (sd.writeSectorRaw(partitionStart, @buf2) == sd.SUCCESS)
         utils.evaluateSubBool(bRestored, @"formatted VBR written back", true)
-        utils.evaluateSubBool(restoreSector(0, @bkVbrSave), @"formatted MBR written back and read back equal", true)
+        bRestored := false
+        if bMbrSaved                                                            ' the MBR in bkVbrSave is the one read from the card, never the read's fill
+            bRestored := restoreSector(0, @bkVbrSave)
+        if bRestored
+            geoMbrOnCard := false
+        utils.evaluateSubBool(bRestored, @"formatted MBR written back and read back equal", true)
         mismatch := true
         if readVerifySector(partitionStart, @buf, @buf_guard)
             mismatch := false
@@ -2295,7 +2308,9 @@ PRI fsckPlantedTreeCase(fat1Lba, fat2Lba, dataLba) | bkLba, clusterSectors, bPla
     utils.evaluateSubBool(bSame AND (LONG[@buf + 8 * FAT_CELL_BYTES] & sd.FAT32_ENTRY_MASK) == sd.FAT32_EOC_MARK AND (LONG[@buf + 9 * FAT_CELL_BYTES] & sd.FAT32_ENTRY_MASK) == FAT_BAD_CLUSTER_MARK, @"FAT2 holds the same two cells", true)
 
     ' Put the root, both FATs and the FSInfo (whose free count the run repaired) back. The
-    ' planted directory clusters stay zero-filled, which is what a free cluster may hold.
+    ' planted directory clusters keep the "." and ".." entries written into their first
+    ' sectors; once their cells are free again, that is data in free clusters, which a
+    ' volume may hold.
     bSame := restoreSector(dataLba, @rootSave)
     bSame := restoreSector(fat1Lba, @fat1Save) AND bSame
     bSame := restoreSector(fat2Lba, @fat2Save) AND bSame
@@ -2498,8 +2513,8 @@ PRI plantDirCluster(clusLba, clusterSectors, dotClus, dotDotClus, pChildName, ch
         putEntry(@buf + 2 * sd.DIR_ENTRY_SIZE, pChildName, sd.ATTR_DIRECTORY, childClus, 0)
     bOk := (sd.writeSectorRaw(clusLba, @buf) == sd.SUCCESS)
     bytefill(@buf, 0, sd.SECTOR_SIZE)
-    repeat idx from 1 to clusterSectors - 1
-        if bOk
+    repeat idx from 1 to clusterSectors - 1 #> 1                                 ' Spin2 counts DOWN when the bound is below the start, so one-sector clusters write nothing here
+        if bOk AND clusterSectors > 1
             bOk := (sd.writeSectorRaw(clusLba + idx, @buf) == sd.SUCCESS)
 
 PRI putEntry(pEntry, pName, attr, firstClus, size)
@@ -2633,13 +2648,19 @@ PRI restoreFormattedVbr() | bBack
 ' Put the formatted boot sector back at once when an audit ran out of time, so a suite that
 ' goes on to hang or be stopped does not leave the card with the corrupted one. The saved
 ' sector is the formatted VBR both fsck groups read into buf2 before changing anything.
+' When the geometry group's MBR plant is on the card, the MBR it read first is put back too.
 ' The driver is left stopped, as runAudit() leaves it, for restoreInitCard() to start again.
 '
-' @local bBack - TRUE when the formatted VBR was written back
+' @local bBack - TRUE when the formatted VBR (and the MBR, when it was planted) was written back
 
     bBack := false
     if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
         bBack := (sd.writeSectorRaw(partitionStart, @buf2) == sd.SUCCESS)
+        if geoMbrOnCard
+            if sd.writeSectorRaw(0, @bkVbrSave) == sd.SUCCESS
+                geoMbrOnCard := false
+            else
+                bBack := false
         sd.stop()
     debug("  audit timed out; formatted VBR written back: ", udec_(bBack <> 0))
 
@@ -2653,7 +2674,7 @@ PRI noteAuditLine(pLine)
         auditSawFatTooBig := true
     if lineHas(pLine, @needleClamp)
         auditSawClamp := true
-    if lineHas(pLine, @needleComplete)
+    if lineHas(pLine, @needleComplete) OR lineHas(pLine, @needleFsckDone)
         auditSawComplete := true
     if lineHas(pLine, @needleRootPass)
         auditSawRootPass := true
