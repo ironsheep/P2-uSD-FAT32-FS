@@ -50,8 +50,11 @@ CON { operation modes }
 
 CON { FAT32 structure constants }
 
+  ' FAT[1]'s two state bits, from the driver's own masks: bit 27 (clean shutdown) and bit 26
+  ' (no disk error) are state, not damage
+  FAT1_STATE_BITS = sd.FAT1_CLEAN_SHUTDOWN | sd.FAT1_NO_DISK_ERROR
+
   ' FAT entry constants (NOT in driver)
-  FAT1_STATE_BITS = $0C000000     ' FAT[1] bit 27 (clean shutdown) and bit 26 (no disk error): state, not damage
   FAT_FREE        = $00000000     ' Free cluster
   FAT_BAD         = $0FFFFFF7     ' Bad cluster marker
 
@@ -484,19 +487,20 @@ PRI runFsck(cardSectors)
         fifo.putFmt1(@"  [probeFsck] run %d pass4 returned", probeRun)
 #endif
 
-        ' A repair run that leaves the volume consistent marks it clean in FAT[1]
+        ' A failed structural check is damage. Each damage check counts its own error (or
+        ' a repair), so this is the backstop that makes the verdict structural: a run with a
+        ' failed check and nothing counted cannot end CLEAN. It runs before the volume is
+        ' marked clean, so the error it counts also leaves FAT[1]'s state bits as found.
+        if v_failCount > 0 and v_errorCount == 0 and v_repairCount == 0
+            fifo.put(@"  ERROR: a structural check failed and nothing else counted it")
+            v_errorCount++
+
+        ' A repair run that leaves no error standing marks the volume clean in FAT[1]
         fsckVolumeFlags()
 
         ' Summary. The completion marker names the operation the caller asked
         ' for -- audit (read-only) or fsck (repair) -- so a log identifies its
         ' own vehicle. Log consumers key on these two markers.
-        '
-        ' A failed structural check is damage. Each damage check counts its own error (or
-        ' a repair), so this is the backstop that makes the verdict structural: no failed
-        ' check can stand beside a verdict of CLEAN or REPAIRED.
-        if v_failCount > 0 and v_errorCount == 0 and v_repairCount == 0
-            fifo.put(@"  ERROR: a structural check failed and nothing else counted it")
-            v_errorCount++
         fifo.put(@" ")
         if dryRun
             fifo.put(@"=== AUDIT COMPLETE ===")
@@ -1889,6 +1893,8 @@ PRI fsckVolumeFlags()
 '
 ' A read-only audit writes nothing (pass 1 has reported the bits), and a run with errors left
 ' leaves the bits as they are: a volume that is not consistent must go on asking for repair.
+' The errors include the one runFsck() counts, before calling this, for a failed structural
+' check that nothing else counted.
 ' Setting them is not counted as a repair -- the bits are state, not damage, and the audit
 ' over the same volume counts nothing for them.
 
