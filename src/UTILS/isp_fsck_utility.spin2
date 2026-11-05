@@ -5,7 +5,7 @@
 ''   Author..... Stephen M Moraco
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... 21 FEB 2026
-''   Updated.... 3 NOV 2026
+''   Updated.... 5 NOV 2026
 ''
 '' =========================================================================================
 
@@ -19,6 +19,11 @@
      MODE_AUDIT - full scan, read-only: reports every issue (incl. clusters
                   orphaned by a faulty write path), writes nothing
      MODE_FSCK  - the same full scan, plus repairs (writes to card)
+
+   Both report FAT[1]'s clean-shutdown and hard-error bits; neither counts them, since
+   they are the last session's account of itself rather than damage. A repair run that
+   ends with no error standing sets both, in both FATs, so the next mount finds the
+   volume marked clean.
 
    Usage:
      caller: sd.stop()
@@ -478,6 +483,9 @@ PRI runFsck(cardSectors)
 #ifdef RT_PROBE_FSCK_PHASE
         fifo.putFmt1(@"  [probeFsck] run %d pass4 returned", probeRun)
 #endif
+
+        ' A repair run that leaves the volume consistent marks it clean in FAT[1]
+        fsckVolumeFlags()
 
         ' Summary. The completion marker names the operation the caller asked
         ' for -- audit (read-only) or fsck (repair) -- so a log identifies its
@@ -1211,6 +1219,12 @@ PRI fsckPass1() | idx, mismatch, fsinfoDirty, startRepairs, rootSector, bRootRea
     else
         fifo.put(@"  [OK] FAT[1] EOC marker")
 
+    ' === FAT[1] volume state ===
+    ' What the two state bits say, reported and never counted: they are the last session's
+    ' account of itself, not damage. A repair run that leaves the volume consistent sets both
+    ' at its end (fsckVolumeFlags()); the audit only reports them.
+    reportVolumeFlags(LONG[@buf + 4])
+
     ' === The root directory's own FAT cell ===
     ' The root is the cluster BPB_RootClus names, not cluster 2 (see auditRootCluster(),
     ' which has already reported a root cluster outside the volume and a bad-marked cell).
@@ -1842,6 +1856,58 @@ PRI fsckPass4() | fatSector, entIdx, clus, fatVal, freeCount, syncCount, mismatc
 
     fifo.putFmt1(@"  Pass 4: %d repairs", v_repairCount - startRepairs)
     fifo.put(@" ")
+
+
+' =========================================================================
+' FAT[1] volume state
+' =========================================================================
+
+PRI reportVolumeFlags(fat1Cell)
+' Report FAT[1]'s two state bits (fatgen103): bit 27, ClnShutBitMask, 1 when the volume was
+' unmounted cleanly; bit 26, HrdErrBitMask, 1 when no disk I/O error was met. Lines only,
+' never counted: a 0 is the last session's account of itself -- power lost while it was in
+' use, damage a driver found, a sector it could not read or write -- and the passes are what
+' say whether the volume is damaged now.
+'
+' @param fat1Cell - FAT[1] as read from FAT1's first sector
+
+    if fat1Cell & sd.FAT1_CLEAN_SHUTDOWN
+        fifo.put(@"  [OK] FAT[1] clean-shutdown bit set: the volume was unmounted cleanly")
+    else
+        fifo.put(@"  [--] FAT[1] clean-shutdown bit clear: the volume was not unmounted cleanly, or a driver marked it for repair")
+    if fat1Cell & sd.FAT1_NO_DISK_ERROR
+        fifo.put(@"  [OK] FAT[1] hard-error bit set: no disk I/O error recorded")
+    else
+        fifo.put(@"  [--] FAT[1] hard-error bit clear: a read or write of this volume failed in an earlier session")
+
+
+PRI fsckVolumeFlags()
+' At the end of a repair run, mark the volume clean: set FAT[1]'s clean-shutdown and
+' hard-error bits, in FAT1 and in FAT2, when the run leaves no error standing. Every other bit
+' of the cell and every other cell of the sector is left as pass 4 left it, and FAT2's first
+' sector is written with FAT1's, which pass 4 has just made them agree on.
+'
+' A read-only audit writes nothing (pass 1 has reported the bits), and a run with errors left
+' leaves the bits as they are: a volume that is not consistent must go on asking for repair.
+' Setting them is not counted as a repair -- the bits are state, not damage, and the audit
+' over the same volume counts nothing for them.
+
+    if dryRun
+        return
+    if v_errorCount <> 0
+        fifo.put(@"  [--] FAT[1] state bits left as found: errors remain, so the volume is not marked clean")
+        return
+    if not readOrFail(fat1Start, @buf)
+        return
+    if (LONG[@buf + 4] & FAT1_STATE_BITS) == FAT1_STATE_BITS
+        fifo.put(@"  [OK] FAT[1] already marks the volume clean")
+        return
+    LONG[@buf + 4] := LONG[@buf + 4] | FAT1_STATE_BITS
+    if fatBufSector == fat1Start
+        fatBufSector := -1                                                      '  the cached copy of that sector is now stale
+    if doRepairWrite(fat1Start, @buf)
+        if doRepairWrite(fat2Start, @buf)
+            fifo.put(@"  Volume marked clean: FAT[1] clean-shutdown and hard-error bits set in both FATs")
 
 
 ' =========================================================================

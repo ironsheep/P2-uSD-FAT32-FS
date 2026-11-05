@@ -870,12 +870,12 @@ SUITES+=(
     "SD_RT_defrag_tests.spin2:600"              # ~13 freeSpace() scans at ~10 s (64 GB, 1.9M clusters) to ~14 s: reached test 24 at 120 s with the last case and the stop still to run, so ~145 s to ~200 s needed, ~3x that
 )
 
-# Optional: Format (destructive!). 210 s: about 117 s expected and 208 s with every full audit
+# Optional: Format (destructive!). 230 s: about 122 s expected and 228 s with every full audit
 # or fsck pass at its 20 s limit (the arithmetic is in SD_RT_format_tests.spin2, beside
 # AUDIT_LIMIT_MS). The timeout is multiplied by --timeout-scale with the rest of the roster
 # (TIMEOUT=$(( ${entry##*:} * TIMEOUT_SCALE )) in the run loop).
 if [[ "$INCLUDE_FORMAT" == true ]]; then
-    SUITES+=("SD_RT_format_tests.spin2:210")
+    SUITES+=("SD_RT_format_tests.spin2:230")
 fi
 
 TOTAL_SUITES=${#SUITES[@]}

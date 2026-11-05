@@ -6,7 +6,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... FEB 2026
-''   Updated.... 12 AUG 2026
+''   Updated.... 5 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -16,6 +16,7 @@
 ''   - sync() (legacy)
 ''   - setDate() with timestamp verification
 ''   - VBR access via readVBRRaw() and readSectorRaw()
+''   - FAT[1]'s clean-shutdown and hard-error bits, and volumeFlagsAtMount()
 ''
 '' =================================================================================================
 
@@ -63,8 +64,9 @@ CON
     BS_BOOT_SIG        = $42    ' boot sector: BS_BootSig, $29 when the volume ID, label and file system type fields are present
     EXT_BOOT_SIG       = $29    ' the BS_BootSig value that says the label field is there
 
-' Enable register access, raw sector access, debug, and the test hooks the
-' disk-full checks arm (setTestMaxClusters)
+' Enable register access, raw sector access, debug (which brings the health getters,
+' volumeFlagsAtMount() among them), and the test hooks the disk-full checks arm
+' (setTestMaxClusters) and the volume-flags group arms (setTestFailReadAfter)
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_REGISTERS
 #define SD_INCLUDE_RAW
@@ -167,6 +169,20 @@ chkBuf          BYTE    0[sd.SECTOR_SIZE]               ' scratch for read-backs
 
 ' Saved original label
 origLabel       BYTE    0[12]
+
+' FAT[1] volume-flags group: the fixture file, FAT1's and FAT2's first sectors as the group
+' found them, the copies it plants, and where the fixture's directory entry sits
+vfFile          BYTE    "VFLAGS.BIN", 0
+vfFile83        BYTE    "VFLAGS  BIN"
+vfFat1Found     BYTE    0[sd.SECTOR_SIZE]
+vfFat2Found     BYTE    0[sd.SECTOR_SIZE]
+vfPlan1         BYTE    0[sd.SECTOR_SIZE]
+vfPlan2         BYTE    0[sd.SECTOR_SIZE]
+vfFatLba        LONG    0
+vfFat2Lba       LONG    0
+vfRootSec       LONG    0
+vfEntrySec      LONG    -1
+vfEntryOfs      LONG    0
 
 CON { suite cog }
 
@@ -922,7 +938,300 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
     ' label "12345678901" for every later run and every human who inserted it.
     sd.setVolumeLabel(@origLabel)
 
+    ' ======================================================================
+    ' TEST GROUP: FAT[1] Volume Flags
+    ' ======================================================================
+    volumeFlagsGroup()
+
     debug(" ")
+
+PRI volumeFlagsGroup() | bOk, cleanCell, dirtyCell, errorCell, status, handle, written, cell1, cell2, clusLo, clusHi
+' FAT[1]'s clean-shutdown and hard-error bits (fatgen103), as the driver keeps them. Each case
+' plants FAT[1] in both FATs with the card in raw mode -- so no mounted session writes over
+' the plant -- mounts, runs a session, and reads FAT[1] back raw from both FATs: while mounted
+' where the case says when a write lands, and in raw mode again after the unmount. The cells
+' planted are FAT[1] as the group found it with the two state bits set (clean) or the
+' clean-shutdown bit cleared (dirty); every other bit stays as found. Both sectors are put back
+' as the group found them at the end, and the volume is mounted again.
+'
+' @local bOk - A setup step succeeded
+' @local cleanCell - FAT[1] as found, both state bits set
+' @local dirtyCell - cleanCell with the clean-shutdown bit cleared
+' @local errorCell - cleanCell with the hard-error bit cleared
+' @local status - Result of the step in hand
+' @local handle - The fixture file's handle
+' @local written - Bytes a write reported
+' @local cell1 - FAT[1] read raw from FAT1
+' @local cell2 - FAT[1] read raw from FAT2
+' @local clusLo - The fixture entry's first-cluster low word, as written by the driver
+' @local clusHi - Its high word
+
+    utils.startTestGroup(@"FAT[1] Volume Flags")
+
+    vfFatLba := sd.debugGetFatSec()
+    vfFat2Lba := vfFatLba + sd.debugGetSecPerFat()
+    vfRootSec := sd.debugGetRootSec()
+    sd.deleteFile(@vfFile)                                                      ' no survivor of an earlier run
+
+    ' Raw mode for the plants: nothing mounted writes FAT[1] over them
+    bOk := vfFatLba > 0 AND vfRootSec > 0
+    if bOk
+        sd.unmount()
+        bOk := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    if bOk
+        bOk := sd.readSectorRaw(vfFatLba, @vfFat1Found) == sd.SUCCESS
+    if bOk
+        bOk := sd.readSectorRaw(vfFat2Lba, @vfFat2Found) == sd.SUCCESS
+    cleanCell := LONG[@vfFat1Found + sd.FAT1_CELL_OFFSET] | sd.FAT1_CLEAN_SHUTDOWN | sd.FAT1_NO_DISK_ERROR
+    dirtyCell := cleanCell & !sd.FAT1_CLEAN_SHUTDOWN
+    errorCell := cleanCell & !sd.FAT1_NO_DISK_ERROR
+    debug("  FAT[1] as found: FAT1 ", uhex_long_(LONG[@vfFat1Found + sd.FAT1_CELL_OFFSET]), ", FAT2 ", uhex_long_(LONG[@vfFat2Found + sd.FAT1_CELL_OFFSET]))
+    if bOk
+        bOk := vfPlant(cleanCell)
+    ifnot utils.requireSetup(bOk, @"SETUP: FAT[1] read in raw mode and planted clean in both FATs")
+        sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)                               ' the suite ends mounted, as it expects
+        return
+
+    utils.startTest(@"A volume whose FAT[1] says clean mounts with no volume flags")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"mount()", sd.SUCCESS)
+    utils.evaluateSubValueHex(sd.volumeFlagsAtMount(), @"volumeFlagsAtMount()", sd.VF_NONE)
+    utils.showSubTestResults()
+
+    ' Reads only: a free-space scan, a directory listing, an open of a file that is not there
+    utils.startTest(@"A session that only reads leaves FAT[1]'s sector untouched in both FATs, through the unmount")
+    utils.setCheckCountPerTest(5)
+    sd.freeSpace()
+    handle := sd.openDirectory(@"/")
+    if handle >= 0
+        repeat
+            if sd.readDirectoryHandle(handle) == 0
+                quit
+        sd.closeDirectoryHandle(handle)
+    status := sd.openFileRead(@vfFile)
+    if status >= 0
+        sd.closeFileHandle(status)
+    utils.evaluateSubValue(status, @"an open of a file that is not there", sd.E_FILE_NOT_FOUND)
+    utils.evaluateSubBool(vfSectorIs(vfFatLba, @vfPlan1) AND vfSectorIs(vfFat2Lba, @vfPlan2), @"while mounted: both FAT first sectors byte for byte as planted", true)
+    utils.evaluateSubValue(sd.unmount(), @"unmount()", sd.SUCCESS)
+    bOk := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    utils.evaluateSubBool(bOk AND vfSectorIs(vfFatLba, @vfPlan1), @"after the unmount: FAT1's first sector byte for byte as planted", true)
+    utils.evaluateSubBool(bOk AND vfSectorIs(vfFat2Lba, @vfPlan2), @"after the unmount: FAT2's first sector byte for byte as planted", true)
+    utils.showSubTestResults()
+
+    utils.startTest(@"The session's first write clears the clean-shutdown bit in both FATs, and nothing else in FAT[1]")
+    utils.setCheckCountPerTest(5)
+    utils.evaluateSubValue(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"mount()", sd.SUCCESS)
+    written := vfWriteFile()
+    utils.evaluateSubValue(written, @"the fixture file is created and one byte written", 1)
+    cell1, cell2 := vfCells()
+    utils.evaluateSubValueHex(cell1, @"while mounted: FAT1's FAT[1]", dirtyCell)
+    utils.evaluateSubValueHex(cell2, @"while mounted: FAT2's FAT[1]", dirtyCell)
+    utils.evaluateSubValueHex(sd.volumeFlagsAtMount(), @"volumeFlagsAtMount() still reports the volume as the mount found it", sd.VF_NONE)
+    utils.showSubTestResults()
+
+    utils.startTest(@"A clean unmount sets the clean-shutdown bit again in both FATs")
+    utils.setCheckCountPerTest(4)
+    utils.evaluateSubValue(sd.deleteFile(@vfFile), @"deleteFile()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.unmount(), @"unmount()", sd.SUCCESS)
+    cell1 := -1
+    cell2 := -1
+    if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+        cell1, cell2 := vfCells()
+    utils.evaluateSubValueHex(cell1, @"FAT1's FAT[1]", cleanCell)
+    utils.evaluateSubValueHex(cell2, @"FAT2's FAT[1]", cleanCell)
+    utils.showSubTestResults()
+
+    ' A clean-shutdown bit found clear at mount is a repair request, and stays until fsck
+    utils.startTest(@"A volume FAT[1] marks not clean reports VF_NOT_CLEAN at mount and stays marked through a clean unmount")
+    utils.setCheckCountPerTest(6)
+    utils.evaluateSubBool(vfPlant(dirtyCell), @"FAT[1] planted with the clean-shutdown bit clear in both FATs", true)
+    utils.evaluateSubValue(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"mount()", sd.SUCCESS)
+    utils.evaluateSubValueHex(sd.volumeFlagsAtMount(), @"volumeFlagsAtMount()", sd.VF_NOT_CLEAN)
+    written := vfWriteFile()
+    status := sd.deleteFile(@vfFile)
+    utils.evaluateSubBool(written == 1 AND status == sd.SUCCESS, @"a session that writes and deletes a file", true)
+    utils.evaluateSubValue(sd.unmount(), @"unmount()", sd.SUCCESS)
+    cell1 := -1
+    cell2 := -1
+    if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+        cell1, cell2 := vfCells()
+    utils.evaluateSubBool(cell1 == dirtyCell AND cell2 == dirtyCell, @"after the unmount: FAT[1] still not clean in both FATs", true)
+    utils.showSubTestResults()
+
+    ' Damage found mid-session: an entry whose first cluster is 1, a cluster no volume has
+    utils.startTest(@"A session that finds the volume damaged leaves the clean-shutdown bit clear at the unmount, in both FATs")
+    utils.setCheckCountPerTest(7)
+    bOk := vfPlant(cleanCell)
+    if bOk
+        bOk := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    utils.evaluateSubBool(bOk AND sd.volumeFlagsAtMount() == sd.VF_NONE, @"FAT[1] planted clean, the volume mounted, no flags", true)
+    if bOk
+        bOk := vfWriteFile() == 1
+    if bOk
+        bOk := vfFindEntry(@vfFile83)
+    if bOk
+        clusLo := WORD[@chkBuf + vfEntryOfs + sd.DE_CLUS_LO_OFFSET]
+        clusHi := WORD[@chkBuf + vfEntryOfs + sd.DE_CLUS_HI_OFFSET]
+        WORD[@chkBuf + vfEntryOfs + sd.DE_CLUS_LO_OFFSET] := 1
+        WORD[@chkBuf + vfEntryOfs + sd.DE_CLUS_HI_OFFSET] := 0
+        bOk := sd.writeSectorRaw(vfEntrySec, @chkBuf) == sd.SUCCESS
+        sd.setTestInvalidateCaches()                                            ' the driver reads the planted entry from the card
+    utils.evaluateSubBool(bOk, @"the fixture's entry planted with first cluster 1", true)
+    status := sd.openFileRead(@vfFile)
+    if status >= 0
+        sd.closeFileHandle(status)
+    utils.evaluateSubValue(status, @"openFileRead() refuses with E_BAD_CHAIN", sd.E_BAD_CHAIN)
+    if bOk
+        bOk := sd.readSectorRaw(vfEntrySec, @chkBuf) == sd.SUCCESS
+    if bOk
+        WORD[@chkBuf + vfEntryOfs + sd.DE_CLUS_LO_OFFSET] := clusLo
+        WORD[@chkBuf + vfEntryOfs + sd.DE_CLUS_HI_OFFSET] := clusHi
+        bOk := sd.writeSectorRaw(vfEntrySec, @chkBuf) == sd.SUCCESS
+        sd.setTestInvalidateCaches()
+    if bOk
+        bOk := sd.deleteFile(@vfFile) == sd.SUCCESS
+    utils.evaluateSubBool(bOk, @"the entry put back and the file deleted", true)
+    utils.evaluateSubValue(sd.unmount(), @"unmount()", sd.SUCCESS)
+    cell1 := -1
+    cell2 := -1
+    if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+        cell1, cell2 := vfCells()
+    utils.evaluateSubValueHex(cell1, @"FAT1's FAT[1]: clean-shutdown bit clear", dirtyCell)
+    utils.evaluateSubValueHex(cell2, @"FAT2's FAT[1]: clean-shutdown bit clear", dirtyCell)
+    utils.showSubTestResults()
+
+    ' A read of a sector of the volume that fails after its retries: the injected failure
+    ' stands for an exhausted retry, as it does for the caller
+    utils.startTest(@"An injected read failure clears the hard-error bit at the unmount and not before, in both FATs")
+    utils.setCheckCountPerTest(6)
+    bOk := vfPlant(cleanCell)
+    if bOk
+        bOk := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    utils.evaluateSubBool(bOk, @"FAT[1] planted clean and the volume mounted", true)
+    sd.clearTestErrors()
+    sd.setTestFailReadAfter(1)
+    status := sd.readSectorRaw(vfRootSec, @chkBuf)
+    sd.clearTestErrors()
+    utils.evaluateSubValue(status, @"a read of the root's first sector fails", sd.E_CRC_ERROR)
+    cell1, cell2 := vfCells()
+    utils.evaluateSubBool(cell1 == cleanCell AND cell2 == cleanCell, @"while mounted: FAT[1] unchanged in both FATs -- the failure is latched, not written", true)
+    utils.evaluateSubValue(sd.unmount(), @"unmount()", sd.SUCCESS)
+    cell1 := -1
+    cell2 := -1
+    if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+        cell1, cell2 := vfCells()
+    utils.evaluateSubValueHex(cell1, @"FAT1's FAT[1]: hard-error bit clear, clean-shutdown bit set", errorCell)
+    utils.evaluateSubValueHex(cell2, @"FAT2's FAT[1]: hard-error bit clear, clean-shutdown bit set", errorCell)
+    utils.showSubTestResults()
+
+    utils.startTest(@"volumeFlagsAtMount() reports the recorded disk error at the next mount, and E_NOT_MOUNTED with no volume mounted")
+    utils.setCheckCountPerTest(4)
+    utils.evaluateSubValue(sd.volumeFlagsAtMount(), @"in raw mode", sd.E_NOT_MOUNTED)
+    utils.evaluateSubValue(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"mount()", sd.SUCCESS)
+    utils.evaluateSubValueHex(sd.volumeFlagsAtMount(), @"volumeFlagsAtMount()", sd.VF_DISK_ERROR)
+    utils.evaluateSubValue(sd.unmount(), @"unmount()", sd.SUCCESS)
+    utils.showSubTestResults()
+
+    ' Put both sectors back as the group found them, and end mounted as the suite expects
+    utils.startTest(@"FAT[1]'s sector put back in both FATs as the group found it, and the volume mounted")
+    utils.setCheckCountPerTest(2)
+    bOk := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    if bOk
+        bOk := sd.writeSectorRaw(vfFatLba, @vfFat1Found) == sd.SUCCESS
+    if bOk
+        bOk := sd.writeSectorRaw(vfFat2Lba, @vfFat2Found) == sd.SUCCESS
+    if bOk
+        bOk := vfSectorIs(vfFatLba, @vfFat1Found)
+    if bOk
+        bOk := vfSectorIs(vfFat2Lba, @vfFat2Found)
+    utils.evaluateSubBool(bOk, @"both FAT first sectors byte for byte as found", true)
+    utils.evaluateSubValue(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"mount()", sd.SUCCESS)
+    utils.showSubTestResults()
+
+PRI vfPlant(cell) : bOk
+' Write FAT[1] as cell into the first sector of both FATs, each copy read, changed in that one
+' long and written back, and read both back. vfPlan1 and vfPlan2 keep the sectors as planted.
+' Call with the card in raw mode.
+'
+' @param cell - The 32-bit FAT[1] to plant
+' @returns bOk - TRUE when both sectors read back as planted
+
+    bOk := sd.readSectorRaw(vfFatLba, @vfPlan1) == sd.SUCCESS
+    if bOk
+        LONG[@vfPlan1 + sd.FAT1_CELL_OFFSET] := cell
+        bOk := sd.writeSectorRaw(vfFatLba, @vfPlan1) == sd.SUCCESS
+    if bOk
+        bOk := sd.readSectorRaw(vfFat2Lba, @vfPlan2) == sd.SUCCESS
+    if bOk
+        LONG[@vfPlan2 + sd.FAT1_CELL_OFFSET] := cell
+        bOk := sd.writeSectorRaw(vfFat2Lba, @vfPlan2) == sd.SUCCESS
+    if bOk
+        bOk := vfSectorIs(vfFatLba, @vfPlan1) AND vfSectorIs(vfFat2Lba, @vfPlan2)
+
+PRI vfCells() : cell1, cell2
+' FAT[1] read raw from the first sector of FAT1 and of FAT2, all 32 bits.
+'
+' @returns cell1 - FAT1's FAT[1], -1 when the sector could not be read
+' @returns cell2 - FAT2's FAT[1], -1 when the sector could not be read
+
+    cell1 := -1
+    cell2 := -1
+    if sd.readSectorRaw(vfFatLba, @chkBuf) == sd.SUCCESS
+        cell1 := LONG[@chkBuf + sd.FAT1_CELL_OFFSET]
+    if sd.readSectorRaw(vfFat2Lba, @chkBuf) == sd.SUCCESS
+        cell2 := LONG[@chkBuf + sd.FAT1_CELL_OFFSET]
+
+PRI vfSectorIs(sector, pExpected) : bSame
+' Whether a sector reads back raw byte for byte as expected.
+'
+' @param sector - The sector's LBA
+' @param pExpected - What it must hold
+' @returns bSame - TRUE when the read succeeded and every byte matched
+
+    bSame := sd.readSectorRaw(sector, @chkBuf) == sd.SUCCESS
+    if bSame
+        bSame := strncmp(@chkBuf, pExpected, sd.SECTOR_SIZE)
+
+PRI vfWriteFile() : written | handle
+' Create the fixture file and write one byte to it -- a session's write -- and close it.
+'
+' @returns written - Bytes written (1), or the create's or the write's negative code
+' @local handle - The fixture's handle
+
+    handle := sd.createFileNew(@vfFile)
+    written := handle
+    if handle >= 0
+        written := sd.writeHandle(handle, @"V", 1)
+        sd.closeFileHandle(handle)
+
+PRI vfFindEntry(pName83) : bFound | secIdx, ofs, bEnd
+' Find a live entry by its 11 stored name bytes in the root directory's first cluster, raw.
+' On TRUE, vfEntrySec and vfEntryOfs name it and chkBuf holds its sector.
+'
+' @param pName83 - Pointer to the 11 name bytes as a directory entry stores them
+' @returns bFound - TRUE when the entry was found
+' @local secIdx - Sector index within the root's first cluster
+' @local ofs - Byte offset of the entry under inspection
+' @local bEnd - The directory's end marker was met
+
+    bFound := false
+    bEnd := false
+    vfEntrySec := -1
+    repeat secIdx from 0 to sd.sectorsPerCluster() - 1
+        if sd.readSectorRaw(vfRootSec + secIdx, @chkBuf) <> sd.SUCCESS
+            quit
+        repeat ofs from 0 to sd.LAST_DIR_ENTRY_OFFSET step sd.DIR_ENTRY_SIZE
+            if chkBuf[ofs] == 0
+                bEnd := true
+                quit
+            if chkBuf[ofs] <> sd.DIR_ENTRY_DELETED AND strncmp(@chkBuf + ofs, pName83, sd.SFN_TOTAL_LEN)
+                vfEntrySec := vfRootSec + secIdx
+                vfEntryOfs := ofs
+                bFound := true
+                quit
+        if bFound OR bEnd
+            quit
 
 PRI scanRootLabel(pBuf) : bFound | idx, ofs, bEnd, attr
 ' Raw scan of the root directory's first cluster for a volume label entry by the FAT
@@ -1345,6 +1654,7 @@ PRI cleanupTestFiles() | idx
         sd.deleteFile(@dfNameBuf)
     sd.deleteFile(@dfTestFile)
     sd.deleteFile(@dfVerifyFile)
+    sd.deleteFile(@vfFile)
 
 PRI strncmp(pStr1, pStr2, maxLen) : bMatch | idx
 ' Compare first maxLen bytes of two strings

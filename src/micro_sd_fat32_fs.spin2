@@ -24,7 +24,7 @@
 '   #pragma exportdef SD_INCLUDE_RAW        ' Raw sector access
 '   #pragma exportdef SD_INCLUDE_REGISTERS  ' Card register access (CID/CSD/SCR)
 '   #pragma exportdef SD_INCLUDE_SPEED      ' High-speed mode control (requires SD_INCLUDE_REGISTERS)
-'   #pragma exportdef SD_INCLUDE_HEALTH     ' Card/link health counters and failure forensics (OBSERVE, non-perturbing)
+'   #pragma exportdef SD_INCLUDE_HEALTH     ' Card/link health counters, the volume's FAT[1] flags at mount, and failure forensics (OBSERVE, non-perturbing)
 '
 '   Diagnostic features:
 '   #pragma exportdef SD_INCLUDE_DEBUG      ' Debug/diagnostic methods & CRC getters (OBSERVE)
@@ -706,6 +706,15 @@ CON ' card CAPABILITY flags -- things this card CAN do
   CW_WARNING_MASK      = CW_CMD13_UNRELIABLE | CW_NO_DATA_CRC | CW_NO_CMD_CRC
   CC_CAPABILITY_MASK   = CC_CMD23_SUPPORTED | CC_CRC_SUPPORTED
 
+CON ' volume flags -- what FAT[1] said about the volume when it was mounted
+  {Spin2_Doc_CON}
+  ' Read with volumeFlagsAtMount() [SD_INCLUDE_HEALTH]. A set bit is bad news about the
+  ' VOLUME, not the card: the previous user of this volume left it in a state that fsck
+  ' should look at.
+  VF_NONE              = $00                                                  ' FAT[1] said the volume was unmounted cleanly and no disk error was recorded
+  VF_NOT_CLEAN         = $01                                                  ' FAT[1]'s clean-shutdown bit was 0: the volume was not unmounted cleanly, or a driver found it damaged and asked for a repair
+  VF_DISK_ERROR        = $02                                                  ' FAT[1]'s hard-error bit was 0: a read or write of the volume failed in an earlier session
+
 CON ' command-CRC probe outcomes -- WHAT probeCommandCrc() ACTUALLY ESTABLISHED
   {Spin2_Doc_CON}
   ' Read with getCommandCRCProbe() [SD_INCLUDE_HEALTH]. cardCapabilities() answers the
@@ -763,6 +772,9 @@ CON ' targeted fault-injection modes [SD_INCLUDE_TEST_HOOKS]
   TF_WRITE             = %010                                                 ' Fail writeSector() at the named LBA
   TF_BOTH              = %011                                                 ' Fail both directions at the named LBA
   TF_STICKY            = %100                                                 ' Modifier: keep failing until cleared (default is one-shot)
+
+CON ' test-hook bookkeeping [SD_INCLUDE_TEST_HOOKS]
+  TEST_QUIET_LONGS     = 14                                                   ' Longs quietTestHooks() sets aside while the driver reads or writes FAT[1] for itself
 #endif
 
 CON ' Multi-file handle configuration
@@ -881,7 +893,10 @@ CON ' FAT32 cluster chain markers (FAT32 File System Spec)
   FAT32_EOC_MARK       = $0FFF_FFFF                                           ' End-of-chain marker for new allocations
   FAT32_ENTRY_MASK     = $0FFF_FFFF                                           ' Low 28 bits: cluster number
   FAT32_RESERVED_MASK  = $F000_0000                                           ' High 4 bits: reserved (preserve on write)
-  ROOT_CLUSTER         = 2                                                    ' Lowest data cluster number (cells 0,1 reserved), where a formatter places the root; a mounted volume's root is wherever its BPB names
+  FAT1_CELL_OFFSET     = 4                                                    ' Byte offset of FAT[1] in the first sector of each FAT
+  FAT1_CLEAN_SHUTDOWN  = $0800_0000                                           ' FAT[1] ClnShutBitMask (fatgen103): 1 = the volume was unmounted cleanly, 0 = it was in use, or a repair was asked for
+  FAT1_NO_DISK_ERROR   = $0400_0000                                           ' FAT[1] HrdErrBitMask (fatgen103): 1 = no disk I/O error, 0 = a read or write of the volume failed
+  ROOT_CLUSTER         = 2                                                   ' Lowest data cluster number (cells 0,1 reserved), where a formatter places the root; a mounted volume's root is wherever its BPB names
   EXPECTED_FAT_COUNT   = 2                                                    ' Standard FAT32 has 2 FATs
   FAT32_MIN_CLUSTERS   = 65_525                                               ' Fewest data clusters a FAT32 volume can have: a volume with fewer is FAT16 to every system that decides the type by the count (fatgen103, FAT Type Determination)
   FAT32_MAX_CLUSTERS   = $0FFF_FFF5                                        ' Most data clusters a FAT32 volume can number: cluster $0FFF_FFF6 is the last below the bad-cluster mark
@@ -1262,6 +1277,16 @@ DAT  ' ---- Singleton Control ----
         ' the second is E_FILE_NOT_FOUND -- in the first the path was found perfectly well.
         search_dir_full                         LONG    0                        ' Companion to searchDirectory(): TRUE when entry_sector == 0 because the directory is FULL, not because the path is bad
         search_parent_sec                       LONG    0                        ' Companion to searchDirectory(): first sector of the directory the final component was scanned in
+
+        ' VOLUME FLAGS -- FAT[1]'s clean-shutdown and hard-error bits (fatgen103). See
+        ' markVolumeDirty() for when the driver writes them, and do_unmount() for the verdict
+        ' a session leaves. The two latches are set where the finding is made and written
+        ' only with the next FAT[1] write, never in the middle of the operation that found it.
+        vol_flags_mount                         LONG    0                        ' VF_* bits as FAT[1] held them when the volume was mounted
+        vol_mark_pending                        LONG    0                        ' TRUE while mounted and no write of this session has reached the card yet
+        vol_session_dirty                       LONG    0                        ' TRUE once this session's first write cleared the clean-shutdown bit
+        vol_corrupt                             LONG    0                        ' Latch: this session found the volume damaged (E_BAD_CHAIN), so the unmount leaves the clean-shutdown bit 0
+        vol_io_failed                           LONG    0                        ' Latch: a read or write of a sector of the volume failed after its retries, so FAT[1]'s hard-error bit goes to 0
 
         ' CMD13 STATUS STAGING - Preserved for diagnostic inspection
         last_cmd13_r1                           BYTE    0                        ' Last R1 byte from CMD13
@@ -1763,6 +1788,10 @@ DAT  ' ---- Singleton Control ----
         ' delivers every transition. Touches nothing in the timeout path itself, so a bound
         ' that is inverted, dead, or never read still fails the test. One-shot.
         test_force_streamer_stall               LONG    0                        ' Flag: stall the next burst's streamer NCO, read or write (0 = disarmed)
+        ' The transfer-level arming above, set aside while the driver reads or writes FAT[1]
+        ' for itself (quietTestHooks()), so an armed fault lands on the transfer it was armed
+        ' for and the call counters count only the operation's own transfers.
+        test_quiet_save                         LONG    0[TEST_QUIET_LONGS]
 #endif
 
         ' BUFFERS (must be in DAT for worker cog access)
@@ -2093,6 +2122,11 @@ PUB mount(_cs, _mosi, _miso, _sck) : status
 '' label field is read only when BS_BootSig is $29; without it the volume label is
 '' "NO NAME" until the root directory names one.
 ''
+'' The mount reads FAT[1]'s clean-shutdown and hard-error bits and writes nothing; a volume
+'' left marked by its last session still mounts, and says so through volumeFlagsAtMount()
+'' [SD_INCLUDE_HEALTH]. A FAT first sector that cannot be read fails the mount with the
+'' read's own code.
+''
 '' A REFUSED MOUNT DESCRIBES NO VOLUME: sectorsPerCluster(), clusterBytes() and the other
 '' geometry getters read 0 after it, as they do before any mount.
 ''
@@ -2196,6 +2230,13 @@ PUB unmount() : status
 '' instead the first failure latched on an open handle -- a short write the caller may have
 '' walked past, as closeFileHandle() would have reported. Only that one is returned, so close
 '' each handle yourself first if you want every handle's own report.
+''
+'' THE LAST THING THE UNMOUNT WRITES IS THE VOLUME'S OWN STATE, in FAT[1] of both FATs: a
+'' clean shutdown, unless the volume was already marked for repair when it was mounted, the
+'' session found it damaged, or a step above failed; and a disk error when a read or write of
+'' the volume failed during the session. A session that only read and found nothing writes
+'' nothing there. A failure of that write is one of the steps' failures. See
+'' volumeFlagsAtMount() [SD_INCLUDE_HEALTH] for reading the state back at the next mount.
 ''
 '' @returns status - SUCCESS (0) on success, negative error code of the first step that
 ''                   failed, or else of the first earlier failure on an open handle.
@@ -2740,14 +2781,23 @@ PUB deleteFile(name_ptr) : status
 ''                   E_BAD_CHAIN, or a card-level code such as E_CRC_ERROR or E_IO_ERROR
 ''                   when a sector could not be read or written)
 ''
-'' *** E_BAD_CHAIN (-25) MEANS THE CARD IS FINE AND YOUR VOLUME IS NOT. *** It comes from
-'' one of two places. A directory whose cluster chain is cyclic -- met while looking up the
-'' name, or while checking that a directory is empty -- refuses the delete before anything
-'' is written. A file's chain fault is found later: the entry is marked deleted BEFORE the
-'' cluster chain is walked, so a fault discovered during the walk leaves the entry gone
-'' and its clusters unfreed -- an orphaned chain. Either way, do not retry and do not
-'' replace the card: run fsck. Retrying cannot help, and the condition is in the on-disk
-'' structure rather than the media.
+'' *** E_BAD_CHAIN (-25) MEANS THE CARD IS FINE AND YOUR VOLUME IS NOT. *** The whole
+'' cluster chain of the file or directory is walked, reading only, BEFORE anything is
+'' written: a first cluster the volume does not have, a link that is not a cluster of the
+'' volume (a free cell, the reserved value 1, the bad-cluster mark, a number past the last
+'' cluster), or a chain longer than the volume has clusters (a cycle) refuses the delete
+'' with E_BAD_CHAIN, and the entry, its long-name entries, the FAT and the free count are
+'' left exactly as they were. So is a directory whose chain is cyclic, met while looking
+'' up the name or while checking that a directory is empty. A FAT sector that cannot be
+'' read during that walk refuses the delete the same way, with the read's own code. Do not
+'' retry and do not replace the card: run fsck. Retrying cannot help, and the condition is
+'' in the on-disk structure rather than the media. The volume is left marked for repair
+'' when it is unmounted (see volumeFlagsAtMount()).
+''
+'' Only a write that fails after the walk -- the card refusing the entry's or a FAT
+'' sector's write -- can stop a delete part-way. The entry is marked deleted before its
+'' chain is freed, so such a failure leaves clusters that no entry reaches (fsck reports
+'' them as lost), never a live entry over freed clusters.
 
   status := send_command(CMD_DELETE, name_ptr, 0, 0, 0)
 
@@ -3667,6 +3717,41 @@ PUB cardCapabilities() : capability_flags
 
   capability_flags := card_warning_flags & CC_CAPABILITY_MASK
 
+#ifdef SD_INCLUDE_HEALTH
+PUB volumeFlagsAtMount() : volFlags
+'' Get what the volume's own state flags said when it was mounted -- the answer to "should
+'' my application run fsck on this card?". Check after mount().
+''
+''   VF_NOT_CLEAN  ($01) - the volume was not unmounted cleanly last time: power was lost or
+''                         the card was pulled while it was in use, or a driver found it
+''                         damaged and left it marked for repair
+''   VF_DISK_ERROR ($02) - a read or write of the volume failed after its retries in an
+''                         earlier session; some sectors may be bad
+''
+'' Either bit means the same thing to an application: run fsck (SD_FAT32_fsck, or the
+'' isp_fsck_utility library) before trusting the volume. A repair run that leaves the
+'' volume consistent clears both.
+''
+'' The flags live in FAT[1], in both FATs (fatgen103). This driver keeps them the way the
+'' specification describes: the first write of a mounted session clears the clean-shutdown
+'' bit in both FATs before that write reaches the card, so a session cut short leaves the
+'' volume marked; unmount() sets it again unless the volume was already marked when it was
+'' mounted, the session found it damaged (a chain that came back E_BAD_CHAIN), or the
+'' unmount's own steps failed. A read or write of the volume that failed after its retries
+'' clears the hard-error bit at the unmount. A session that only reads, and finds nothing
+'' wrong, never writes FAT[1].
+''
+'' The value is read once, by the mount, and does not change while the volume is mounted.
+'' This is a pure accessor: it issues no command and does not disturb ERROR().
+''
+'' @returns volFlags - Bitmask of VF_* constants (VF_NONE for a volume left clean), or
+''                     E_NOT_MOUNTED when no volume is mounted
+
+  if driver_mode <> MODE_FILESYSTEM
+    return E_NOT_MOUNTED
+  volFlags := vol_flags_mount
+#endif
+
 PUB setCommandCRCChecking(enabled) : status | crc_arg
 '' Turn the CARD's own CRC checking on or off -- of the CRC-7 this driver sends with every
 '' command frame AND of the CRC-16 it sends after every block of WRITE data.
@@ -4089,6 +4174,12 @@ PUB writeSectorRaw(sector, p_buffer) : status
 '' writable. unmount() lifts the restriction the same way. The refusal exists only while
 '' the driver is holding geometry it cannot re-derive on its own.
 ''
+'' WHILE A FILESYSTEM IS MOUNTED, A RAW WRITE IS A WRITE OF THE SESSION: it can change any
+'' sector of the volume behind the filesystem's back, so the first one marks the volume in
+'' use in FAT[1] as the filesystem's own first write does (see volumeFlagsAtMount()). A raw
+'' write that rewrites a FAT's first sector itself writes FAT[1] as the caller gives it; the
+'' unmount writes the session's verdict over it.
+''
 '' @param sector - Absolute LBA sector number
 '' @param p_buffer - Pointer to 512 bytes of data to write
 '' @returns status - SUCCESS (0) on success, negative error code on failure;
@@ -4160,7 +4251,8 @@ PUB writeSectorsRaw(start_sector, count, p_buffer) : status | written
 '' filesystem is mounted and start_sector is below its boot sector, the whole transfer is
 '' refused before the card is addressed: nothing is written, the return is the negative
 '' E_METADATA_PROTECTED, and lastRawSectorCount() reads 0. Use initCardOnly() instead of
-'' mount() to write there.
+'' mount() to write there. And as with writeSectorRaw(), a raw write while mounted is a
+'' write of the session: the first one marks the volume in use in FAT[1].
 ''
 '' @param start_sector - First sector to write (absolute LBA)
 '' @param count - Number of sectors to write
@@ -6199,6 +6291,13 @@ PUB setTestForceBadFatLink(clusterValue)
 '' exclusive with setTestForceCyclicChain() -- the cyclic flag is checked first,
 '' so disarm it (0) before arming this one if both were ever set.
 ''
+'' Only freeClusterChain() is substituted. deleteFile() walks the chain first with
+'' validateChain(), which reads the real links, so a delete armed with this passes that walk
+'' on a healthy chain, marks the entry deleted, and then meets the substituted link: what
+'' it reaches is freeClusterChain()'s own refusal, after the entry write, leaving the chain
+'' as lost clusters. A real corrupt link is refused by validateChain() before anything is
+'' written.
+''
 '' One-shot: consumed by the next cluster freeClusterChain() visits.
 ''
 '' @param clusterValue - Cluster value to substitute (-1 disarms; typically 0)
@@ -6220,6 +6319,9 @@ PUB setTestForceCyclicChain(enabled)
 '' substitution corrupts exactly one link and then the walk resumes following
 '' real links, which never builds a cycle at all. The caller must disarm it
 '' (enabled = 0) once the guard has fired -- clearTestErrors() also clears it.
+''
+'' As with setTestForceBadFatLink(), only freeClusterChain() is substituted: deleteFile()'s
+'' read-only walk (validateChain()) sees the real chain and lets the delete through to it.
 ''
 '' The cycle stays entirely in the cached FAT sector: the substituted cluster
 '' never changes, so the sector-boundary write inside the loop never triggers
@@ -6911,6 +7013,8 @@ PRI fs_worker() | cur_cmd, wr_status, slot
         pb_status := cmd18FailStatus()
         if pb_status == SUCCESS AND pb_data0 <> pb_param1
           pb_status := E_IO_ERROR                                               ' short count with no recorded path -- still a failure
+        if pb_status < 0
+          noteIoFailure(pb_param0 + pb_data0)                                   ' the first sector that did not validate
 
       CMD_WRITE_SECTORS:
         ' *** THIS ARM MUST NOT HARDCODE SUCCESS FOR A MULTI-BLOCK WRITE. *** send_command
@@ -6925,6 +7029,7 @@ PRI fs_worker() | cur_cmd, wr_status, slot
           pb_status := SUCCESS
         else
           pb_status := cmd25FailStatus()
+          noteIoFailure(pb_param0 + pb_data0)                                   ' the first sector not written; a refusal below the volume is not one of its sectors
 
       CMD_WRITE_SECTOR_RAW:
         bytemove(@buf, pb_param1, SECTOR_SIZE)
@@ -7116,6 +7221,15 @@ PRI fs_worker() | cur_cmd, wr_status, slot
       other:
         DEBUG[CH_API]("  [fs_worker] Unknown command: ", udec_(cur_cmd))
         pb_status := E_BAD_RESPONSE
+
+    ' E_BAD_CHAIN is the driver's one code for a volume found damaged -- a chain or a first
+    ' cluster the volume cannot have, a chain longer than the volume, a chain that ends
+    ' before its entry's size, a directory chain that cycles -- whichever command met it.
+    ' Latched here, where every command's outcome passes, so the unmount leaves the
+    ' clean-shutdown bit 0 and the volume asks for fsck. A finding behind a partial count
+    ' is latched by setHandleError(), and one the unmount itself meets by do_unmount().
+    if pb_status == E_BAD_CHAIN
+      vol_corrupt := TRUE
 
     ' Signal completion and reset idle timer. The flush arms only while a
     ' filesystem is mounted: unmounted (the caller was told the card is
@@ -7377,12 +7491,20 @@ PRI setHandleError(handle, code)
 ' because there is nowhere else to record. The one exception is a refusal, which goes
 ' through setHandleRefusal() below.
 '
+' E_BAD_CHAIN here is damage met part-way through a read or write -- a link the volume
+' cannot have, or a chain that ends before the size its entry gives -- and it is latched for
+' the volume flags as the dispatcher latches a command's own E_BAD_CHAIN, because a partial
+' count does not carry it out to the dispatcher.
+'
 ' @param handle - Slot of an open handle; caller has already validated it
 ' @param code - The reason: SUCCESS, or a negative error code
 
   h_error[handle] := code
-  if code < 0 AND h_first_error[handle] == SUCCESS
-    h_first_error[handle] := code                       ' First one wins -- a later failure does not displace it
+  if code < 0
+    if h_first_error[handle] == SUCCESS
+      h_first_error[handle] := code                     ' First one wins -- a later failure does not displace it
+    if code == E_BAD_CHAIN
+      vol_corrupt := TRUE                               ' The volume is damaged: the unmount leaves it marked for repair
 
 PRI setHandleRefusal(handle, code)
 ' Record a call that was refused before it was attempted: a handle of the wrong kind, or a
@@ -7834,6 +7956,13 @@ PRI do_mount() : status | reserved, pPart, pVBR, pFSI, p_entry, next_cluster, rd
 ' cluster cannot hold data at all; a link outside the volume cannot be followed. A failed
 ' read of that FAT sector fails the mount with the read's own code.
 '
+' FAT[1]'S STATE BITS ARE READ HERE AND NOT WRITTEN. The clean-shutdown and hard-error bits
+' the volume carries (fatgen103) are kept for volumeFlagsAtMount() and for the unmount's
+' verdict; the mount writes nothing. They are in FAT1's first sector, which the root cell's
+' check has normally just read (the root is in the first 128 clusters), so on such a volume
+' this costs no transfer. A failed read of that sector fails the mount with the read's own
+' code. The session's first write clears the clean-shutdown bit (markVolumeDirty()).
+'
 ' @returns status - SUCCESS on success, error code on failure
 ' @local reserved - Reserved sector count from VBR
 ' @local pPart - Pointer to MBR partition entry
@@ -7850,6 +7979,13 @@ PRI do_mount() : status | reserved, pPart, pVBR, pFSI, p_entry, next_cluster, rd
 
   ' Initialize handle table to clean state
   initHandleTable()
+
+  ' A new session: nothing found yet, nothing written yet
+  vol_flags_mount := VF_NONE
+  vol_mark_pending := FALSE
+  vol_session_dirty := FALSE
+  vol_corrupt := FALSE
+  vol_io_failed := FALSE
 
   ' Skip card init if already in RAW mode (card already initialized)
   ' This avoids reinitializing smart pins which would corrupt pin states
@@ -7973,7 +8109,16 @@ PRI do_mount() : status | reserved, pPart, pVBR, pFSI, p_entry, next_cluster, rd
           elseif next_cluster < 0
             DEBUG[CH_MOUNT]("  [do_mount] FAIL: FAT read error for root cluster ", udec(root_clus))
             status := next_cluster
+          elseif (rd_status := readSector(fat_sec, BUF_FAT)) < 0                                ' FAT[1]: usually still here from the root cell's read
+            DEBUG[CH_MOUNT]("  [do_mount] FAIL: FAT[1] read error")
+            status := rd_status
           else
+            ' FAT[1]'s two state bits, as the previous session left them (see the header)
+            if (LONG[@fat_buf + FAT1_CELL_OFFSET] & FAT1_CLEAN_SHUTDOWN) == 0
+              vol_flags_mount |= VF_NOT_CLEAN
+            if (LONG[@fat_buf + FAT1_CELL_OFFSET] & FAT1_NO_DISK_ERROR) == 0
+              vol_flags_mount |= VF_DISK_ERROR
+            DEBUG[CH_MOUNT]("  [do_mount] FAT[1] = ", uhex_long_(LONG[@fat_buf + FAT1_CELL_OFFSET]), ", volume flags ", uhex_byte_(vol_flags_mount))
             longfill(@cog_dir_sec, root_sec, 8)                                                  ' All cogs start at root
             idle_flush_clocks := clkfreq / 1000 * IDLE_FLUSH_MS                                  ' Auto-flush threshold
             ct_tick_clocks := clkfreq * 2                                                        ' 2-second clock tick interval
@@ -7997,6 +8142,8 @@ PRI do_mount() : status | reserved, pPart, pVBR, pFSI, p_entry, next_cluster, rd
               DEBUG[CH_MOUNT]("  [do_mount] Root dir volume label: ", zstr(@vol_label))
             elseif rd_status <> E_FILE_NOT_FOUND
               DEBUG[CH_MOUNT]("  [do_mount] Root dir scan failed, using VBR label")
+              if rd_status == E_BAD_CHAIN
+                vol_corrupt := TRUE                                                              ' a root chain the volume cannot have is damage, whatever the label
 
             ' Read FSInfo sector for free cluster count and next-free hint
             if fsinfo_sec > 0 AND fsinfo_sec < reserved
@@ -8031,6 +8178,7 @@ PRI do_mount() : status | reserved, pPart, pVBR, pFSI, p_entry, next_cluster, rd
             if date_stamp == 0
               setdate(2009,01,27,07,00,00)
             flags |= F_MOUNTED
+            vol_mark_pending := TRUE                                                             ' the first write of the session marks the volume in use (markVolumeDirty())
 
             driver_mode := MODE_FILESYSTEM
             DEBUG[CH_MOUNT]("  [do_mount] SUCCESS, mode=FILESYSTEM")
@@ -8068,18 +8216,28 @@ PRI clearVolumeGeometry()
   longfill(@cog_dir_sec, 0, 8)
 
 PRI do_unmount() : status | sync_status, close_status, idx
-' Internal unmount operation - syncs all handles, updates FSInfo, then releases every
-' handle and clears every cache and the volume geometry.
+' Internal unmount operation - syncs all handles, updates FSInfo, records the session's
+' verdict in FAT[1], then releases every handle and clears every cache and the volume
+' geometry.
 '
 ' Continues through the full unmount sequence even when an earlier step fails,
 ' so as much state as possible reaches disk; the first error encountered is
 ' the value returned.
 '
+' THE VOLUME FLAGS ARE WRITTEN LAST, after every other write of the unmount, so a session
+' cut short anywhere before them leaves the volume marked in use. FAT[1] is written, in
+' both FATs, when the session wrote anything or latched a finding; a session that only read
+' and found nothing leaves it untouched. The clean-shutdown bit is set again only when it
+' was set at mount, the session found no damage, and every step above succeeded; otherwise
+' it stays 0 and the volume asks for fsck. The hard-error bit goes to 0 when a read or
+' write of the volume failed during the session, and is otherwise left as found -- only a
+' repair sets it back. See finishVolumeFlags().
+'
 ' @returns status - SUCCESS on clean unmount; first non-SUCCESS encountered
-'                   among (do_sync_all, do_close, updateFSInfo) otherwise.
-'                   An FSInfo failure reports its own reason (a card-level code or
-'                   E_BAD_FSINFO); a card with no FSInfo is not a failure. When all of
-'                   those succeed, the first failure latched on an open handle
+'                   among (do_sync_all, do_close, updateFSInfo, the FAT[1] write)
+'                   otherwise. An FSInfo failure reports its own reason (a card-level
+'                   code or E_BAD_FSINFO); a card with no FSInfo is not a failure. When
+'                   all of those succeed, the first failure latched on an open handle
 '                   (h_first_error) is returned instead of SUCCESS.
 ' @local idx - Handle slot index for the latch scan
 
@@ -8099,6 +8257,8 @@ PRI do_unmount() : status | sync_status, close_status, idx
   ' back before the free count is written (see releaseEmptyReservation()).
   repeat idx from 0 to MAX_OPEN_FILES - 1
     close_status := releaseEmptyReservation(idx)
+    if close_status == E_BAD_CHAIN
+      vol_corrupt := TRUE                                                       ' found here, after the dispatcher's own check could see it
     if close_status < 0 AND status == SUCCESS
       status := close_status
 
@@ -8108,6 +8268,11 @@ PRI do_unmount() : status | sync_status, close_status, idx
   updateFSInfo()
   if fsinfo_error < 0 AND status == SUCCESS
     status := fsinfo_error
+
+  ' The session's verdict in FAT[1], after every other write (see the header)
+  close_status := finishVolumeFlags(status == SUCCESS)
+  if close_status < 0 AND status == SUCCESS
+    status := close_status
 
 #ifdef SD_INCLUDE_SPEED
   ' Leave the card in the mode we found it in. The CMD6 high-speed switch is
@@ -9716,12 +9881,22 @@ PRI entryMatches(p_actual, p_expected) : bMatch | idx
 PRI do_delete(name_ptr) : status | wr_status, rd_status, lfn_status
 ' Internal delete operation - deletes a file and frees its clusters.
 '
+' THE WHOLE CHAIN IS WALKED FIRST, READING ONLY (validateChain()). A chain freeClusterChain()
+' would refuse part-way -- a first cluster the volume does not have, a link that is not a
+' cluster of the volume, more clusters than the volume has, a FAT sector that cannot be
+' read -- refuses the delete before the entry or any FAT cell is touched, so the card is
+' left exactly as it was and the caller is told why. Without the walk the entry would be
+' gone and the chain only partly freed by the time the fault was met. A directory's chain
+' is walked the same way. Nothing changes the FAT between the walk and the freeing (one
+' worker cog runs both), so the free that follows meets the chain the walk accepted.
+'
 ' ORDER MATTERS. The entry must be marked deleted on the card BEFORE the chain is
 ' freed, and the chain must not be freed at all if that write did not land. The
 ' failure this prevents: entry still live, clusters free -- the file still appears
 ' in the directory, its clusters get handed to the next allocation, and reading it
 ' returns another file's data. Leaving an undeleted file behind is recoverable;
-' freeing a chain out from under a live entry is not.
+' freeing a chain out from under a live entry is not. After the walk, only a write the
+' card refuses can stop the free part-way, and what that leaves is lost clusters.
 '
 ' TWO REFUSALS:
 ' - E_FILE_OPEN: any open file handle still references the entry. Deleting under
@@ -9751,10 +9926,12 @@ PRI do_delete(name_ptr) : status | wr_status, rd_status, lfn_status
 '                   E_DIR_NOT_EMPTY if a directory still has entries, the read's own code
 '                   (a card-level code, or E_BAD_CHAIN for a cyclic directory chain) if
 '                   the name search or the emptiness check could not read a directory,
-'                   a card-level code if the entry could not be marked deleted, or
-'                   freeClusterChain()'s code once it was; failing that, the code of the
-'                   read or write that stopped the long-name entries being marked (the file
-'                   is deleted and its chain freed all the same)
+'                   validateChain()'s code (E_BAD_CHAIN, or the FAT read's own code) when
+'                   the chain was refused with nothing written, a card-level code if the
+'                   entry could not be marked deleted, or freeClusterChain()'s code once it
+'                   was; failing that, the code of the read or write that stopped the
+'                   long-name entries being marked (the file is deleted and its chain freed
+'                   all the same)
 ' @local lfn_status - Status of finding and marking the file's long-name entries
 
   do_close()
@@ -9765,6 +9942,8 @@ PRI do_delete(name_ptr) : status | wr_status, rd_status, lfn_status
   if status == SUCCESS
     if attributes() & ATTR_DIRECTORY
       status := checkDirectoryEmpty()                                           ' Clobbers n_sec and dir_buf
+    if status == SUCCESS
+      status := validateChain(firstCluster())                                   ' Reads only: a chain the free would refuse part-way is refused here, before any write
     if status == SUCCESS
       ' Re-read the entry's sector: the emptiness walk above (or any interim
       ' caching) may have replaced dir_buf since searchDirectory loaded it.
@@ -11861,6 +12040,199 @@ PRI commitFatSector(fat_sector, free_delta) : status
   if (status := writeSector(fat2_sec + fat_sector, BUF_FAT)) < 0
     DEBUG[CH_SECTOR]("  [commitFatSector] FAT2 write FAILED at sector ", udec_(fat_sector))
 
+PRI markVolumeDirty(payload_type, payload_sector)
+' The first write of a mounted session: clear FAT[1]'s clean-shutdown bit in both FATs
+' before the write that called this reaches the card, so a session cut short -- power lost,
+' card pulled -- leaves the volume saying it was in use (fatgen103, ClnShutBitMask).
+' Called by writeSector() and writeSectors() while vol_mark_pending is set, after their
+' metadata floor, so a refused write does not count.
+'
+' WHAT COUNTS AS A WRITE OF THE SESSION: every write that reaches writeSector() or
+' writeSectors() while a volume is mounted -- the filesystem's own, and a raw write
+' (writeSectorRaw(), writeSectorsRaw()), which can change any sector of the volume behind
+' the filesystem's back. Not counted: the FSInfo rewrite, which before the first FAT write
+' writes back what the mount read (see updateFSInfo()), and these FAT[1] writes themselves.
+'
+' ONCE PER SESSION, AND NO RECURSION. vol_mark_pending is cleared before the FAT[1] writes,
+' which come back through writeSector(), so they cannot call this again; a FAT[1] write that
+' fails is not retried by the next write (its failure is latched for the unmount instead).
+'
+' THE WRITE IN FLIGHT IS NOT DISTURBED. Its buffer is the one buf_type names and is left
+' alone: FAT[1] is read into fat_buf, or into buf when the write in flight is a FAT sector,
+' and whatever that buffer held is read back after (writeVolumeFlags()). When the write in
+' flight is a FAT's first sector itself, it was built from a copy read before the mark, so
+' it is given the bits just written; written as it was, it would set them back.
+'
+' @param payload_type - buf_type of the write in flight (BUF_DATA for a raw multi-block write)
+' @param payload_sector - The sector that write is about to write
+
+  vol_mark_pending := FALSE
+  vol_session_dirty := TRUE
+  writeVolumeFlags(FALSE, (payload_type == BUF_FAT) ? BUF_DATA : BUF_FAT)       ' status flattened: a failure is latched by the transfer itself, and the unmount writes FAT[1] again
+  if payload_type == BUF_FAT AND (payload_sector == fat_sec OR payload_sector == fat2_sec)
+    LONG[@fat_buf + FAT1_CELL_OFFSET] := volumeFlagCell(LONG[@fat_buf + FAT1_CELL_OFFSET], FALSE)
+
+PRI finishVolumeFlags(bStepsOk) : status
+' The unmount's FAT[1] write: the session's verdict on the volume, in both FATs. Written when
+' the session wrote anything or latched a finding; a session that only read and found
+' nothing leaves FAT[1] as it found it.
+'
+' The clean-shutdown bit is set again only when all three hold: it was set when the volume
+' was mounted (one found clear is a repair request this driver keeps until fsck answers it),
+' the session found no damage (vol_corrupt), and every write of the unmount before this one
+' succeeded (bStepsOk). The hard-error bit goes to 0 when vol_io_failed is set, and is
+' otherwise left as found: only a repair sets it back.
+'
+' @param bStepsOk - TRUE when the unmount's syncs, closes, releases and FSInfo update succeeded
+' @returns status - SUCCESS, or the code of the FAT[1] read or write that failed
+
+  status := SUCCESS
+  vol_mark_pending := FALSE
+  if (flags & F_MOUNTED) AND (vol_session_dirty OR vol_corrupt OR vol_io_failed)
+    status := writeVolumeFlags((vol_flags_mount & VF_NOT_CLEAN) == 0 AND NOT vol_corrupt AND bStepsOk, BUF_FAT)
+  vol_session_dirty := FALSE
+
+PRI writeVolumeFlags(bClean, scratch_type) : status | p_buf, p_tag, saved_tag
+' Write FAT[1]'s state bits to both FATs: read FAT1's first sector into the scratch buffer,
+' set or clear the clean-shutdown bit, clear the hard-error bit if vol_io_failed is set,
+' leave every other bit of the cell and every other cell of the sector as found, and write
+' the sector to FAT1 and then to FAT2 -- the copies hold the same sector afterwards, as
+' commitFatSector() leaves them. Called between the transfers of an operation or at the
+' unmount, never inside a timed window.
+'
+' THE SCRATCH BUFFER IS GIVEN BACK. Whatever sector it held for its caller is read back
+' into it afterwards, so an operation this interrupts finds its cache as it left it, and
+' finds the same sectors cached that it would have found without this call. When it held
+' FAT1's first sector -- the copy the mount leaves cached -- it is left holding that sector
+' as the card now does; when it held nothing it is left holding nothing.
+'
+' The transfers here run with the test hooks' transfer arming set aside (quietTestHooks()),
+' so an armed fault lands on the operation's own transfer, and the hooks' call counters do
+' not count these.
+'
+' @param bClean - TRUE to set the clean-shutdown bit, FALSE to clear it
+' @param scratch_type - BUF_FAT or BUF_DATA: the buffer FAT1's first sector is read into
+' @returns status - SUCCESS when both FATs were written, else the failing transfer's own code
+' @local p_buf - The scratch buffer
+' @local p_tag - Its cache tag
+' @local saved_tag - The sector the scratch buffer held before (-1 for none)
+
+  if scratch_type == BUF_FAT
+    p_buf := @fat_buf
+    p_tag := @fat_sec_in_buf
+  else
+    p_buf := @buf
+    p_tag := @sec_in_buf
+  saved_tag := LONG[p_tag]
+#ifdef SD_INCLUDE_TEST_HOOKS
+  quietTestHooks()
+#endif
+  if (status := readSector(fat_sec, scratch_type)) == SUCCESS
+    LONG[p_buf + FAT1_CELL_OFFSET] := volumeFlagCell(LONG[p_buf + FAT1_CELL_OFFSET], bClean)
+    DEBUG[CH_MOUNT]("  [writeVolumeFlags] FAT[1] := ", uhex_long_(LONG[p_buf + FAT1_CELL_OFFSET]))
+    if (status := writeSector(fat_sec, scratch_type)) == SUCCESS
+      status := writeSector(fat2_sec, scratch_type)
+  ' The writes left the tag cleared. Put back what the caller had: FAT1's first sector, now
+  ' as the card holds it; another sector, read again; or nothing.
+  if saved_tag == fat_sec
+    if status == SUCCESS
+      LONG[p_tag] := fat_sec
+  elseif saved_tag <> -1
+    readSector(saved_tag, scratch_type)                                         ' status flattened: a failure leaves the tag cleared, and the caller's next access reads the card
+#ifdef SD_INCLUDE_TEST_HOOKS
+  wakeTestHooks()
+#endif
+
+PRI volumeFlagCell(cell, bClean) : new_cell
+' FAT[1] with its state bits as this session leaves them: the clean-shutdown bit set or
+' cleared, the hard-error bit cleared when vol_io_failed is set, every other bit as found.
+'
+' @param cell - FAT[1] as read from the card
+' @param bClean - TRUE to set the clean-shutdown bit, FALSE to clear it
+' @returns new_cell - The cell to write
+
+  if bClean
+    new_cell := cell | FAT1_CLEAN_SHUTDOWN
+  else
+    new_cell := cell & !FAT1_CLEAN_SHUTDOWN
+  if vol_io_failed
+    new_cell &= !FAT1_NO_DISK_ERROR
+
+PRI noteIoFailure(sector)
+' Latch a failed read or write of a sector of the mounted volume, made after the transfer's
+' own retries, for FAT[1]'s hard-error bit (fatgen103, HrdErrBitMask). Called on the failure
+' path of every transfer, outside its timed window.
+'
+' LATCHED, NOT WRITTEN. The bit reaches the card with the next FAT[1] write -- the session's
+' first write, or the unmount -- and never from here: the card has just failed a transfer,
+' the operation that met the failure is still deciding what to do about it (undo, stop,
+' retry the next sector), and a FAT write in the middle of that would be another transfer
+' to the failing card, and another place for the operation to be interrupted.
+'
+' A sector outside the volume -- below its boot sector, past its last cluster, or any sector
+' when no volume is mounted -- is not the volume's, and is not latched.
+'
+' @param sector - The sector whose transfer failed
+
+  if total_clusters <> 0 AND sector +>= vbr_sec AND sector +< data_sec + total_clusters * sec_per_clus
+    vol_io_failed := TRUE
+
+#ifdef SD_INCLUDE_TEST_HOOKS
+PRI quietTestHooks()
+' Set aside the test hooks' transfer-level arming while the driver reads or writes FAT[1]
+' for itself (writeVolumeFlags()), and disarm it. wakeTestHooks() puts it back. The
+' failure counters (fail the nth read or write) and their call counts, the targeted sector,
+' the forced CRC errors, short clocks, streamer stalls, forced R1s, data responses and
+' CMD13 responses all act on "the next transfer", and a FAT[1] write the session's first
+' write makes in passing must not be that transfer.
+
+  test_quiet_save[0] := test_fail_sector
+  test_quiet_save[1] := test_fail_mode
+  test_quiet_save[2] := test_fail_write_after
+  test_quiet_save[3] := test_write_call_count
+  test_quiet_save[4] := test_fail_read_after
+  test_quiet_save[5] := test_read_call_count
+  test_quiet_save[6] := test_force_read_crc_error
+  test_quiet_save[7] := test_force_write_crc_error
+  test_quiet_save[8] := test_force_short_clock
+  test_quiet_save[9] := test_force_streamer_stall
+  test_quiet_save[10] := test_force_r1_count
+  test_quiet_save[11] := test_force_dresp
+  test_quiet_save[12] := test_force_dresp_skip
+  test_quiet_save[13] := test_force_cmd13_count
+  test_fail_sector := -1
+  test_fail_mode := TF_OFF
+  test_fail_write_after := 0
+  test_fail_read_after := 0
+  test_force_read_crc_error := 0
+  test_force_write_crc_error := 0
+  test_force_short_clock := 0
+  test_force_streamer_stall := 0
+  test_force_r1_count := 0
+  test_force_dresp := -1
+  test_force_dresp_skip := 0
+  test_force_cmd13_count := 0
+
+PRI wakeTestHooks()
+' Put back the arming quietTestHooks() set aside, call counts included, so the FAT[1]
+' transfers in between are neither failed nor counted.
+
+  test_fail_sector := test_quiet_save[0]
+  test_fail_mode := test_quiet_save[1]
+  test_fail_write_after := test_quiet_save[2]
+  test_write_call_count := test_quiet_save[3]
+  test_fail_read_after := test_quiet_save[4]
+  test_read_call_count := test_quiet_save[5]
+  test_force_read_crc_error := test_quiet_save[6]
+  test_force_write_crc_error := test_quiet_save[7]
+  test_force_short_clock := test_quiet_save[8]
+  test_force_streamer_stall := test_quiet_save[9]
+  test_force_r1_count := test_quiet_save[10]
+  test_force_dresp := test_quiet_save[11]
+  test_force_dresp_skip := test_quiet_save[12]
+  test_force_cmd13_count := test_quiet_save[13]
+#endif
+
 PRI clearCluster(cluster) : status | wr_status
 ' Initialize entire contents of cluster to 0 - used for new directories.
 '
@@ -11957,7 +12329,7 @@ PRI readNextSector(buf_type) : status | cluster, contents, rd_status
       DEBUG[CH_SECTOR]("  [readNextSector] Sector read FAILED for sector ", udec_(n_sec))
       status := rd_status
 
-PRI updateFSInfo() : bSuccess | pFSI, wr_status, rd_status
+PRI updateFSInfo() : bSuccess | pFSI, wr_status, rd_status, mark_was_pending
 ' Update FSInfo sector with current free cluster count.
 ' Uses cached fsi_free_count (tracked incrementally during alloc/delete).
 ' Called by unmount() to ensure other OSes see correct free space.
@@ -11993,18 +12365,69 @@ PRI updateFSInfo() : bSuccess | pFSI, wr_status, rd_status
       ' up to date (fatgen103, the BPB_FSInfo row), and the sector after BPB_BkBootSec is
       ' not the driver's to write -- BPB_BkBootSec may be 0, meaning no backup, or any
       ' sector number.
+      '
+      ' NOT A WRITE THAT MARKS THE VOLUME IN USE. The count and the hint change only with a
+      ' FAT write, and the first of those has already cleared the clean-shutdown bit
+      ' (markVolumeDirty()); before it, this rewrites the values the mount read. So a
+      ' session that only reads, whose idle flush and unmount still come through here, is
+      ' not marked by it.
+      mark_was_pending := vol_mark_pending
+      vol_mark_pending := FALSE
       if (wr_status := writeSector(vbr_sec + fsinfo_sec, BUF_DATA)) < 0
         DEBUG[CH_MOUNT]("  [updateFSInfo] FSInfo write FAILED")
         fsinfo_error := wr_status
       else
         DEBUG[CH_MOUNT]("  [updateFSInfo] Updated FSInfo: free_count=", udec(fsi_free_count))
         bSuccess := true
+      vol_mark_pending := mark_was_pending
+
+PRI validateChain(first_cluster) : status | clus, next_clus, visited
+' Walk a chain the way freeClusterChain() will, reading only, and say whether that walk
+' would reach the chain's end. Used by do_delete() so that a chain the free would refuse
+' part-way is refused before anything is written.
+'
+' The same rules as freeClusterChain(): the first cluster is judged as a directory entry's
+' (checkEntryCluster(): 0 is an empty file with nothing to walk), every link goes through
+' chainNext(), and the bound is the same count of clusters visited, maxChainClusters().
+' A valid chain visits each cluster once, so a walk past that count is a cycle.
+'
+' Leaves the last FAT sector it read in fat_buf, tagged; changes nothing.
+'
+' @param first_cluster - The entry's first cluster, all 32 bits as found on the card
+' @returns status - SUCCESS when the walk reaches an end-of-chain mark (or there is no
+'                   chain), E_BAD_CHAIN for a first cluster or link that is not a cluster
+'                   of the volume or a chain longer than the volume, or the FAT read's own
+'                   code when a FAT sector could not be read
+' @local clus - Cluster whose link is being read
+' @local next_clus - chainNext() result: the next cluster, END_OF_CHAIN, or an error code
+' @local visited - Clusters visited so far
+
+  status := checkEntryCluster(first_cluster)
+  if status == SUCCESS AND first_cluster <> 0
+    clus := first_cluster
+    visited := 0
+    repeat
+      next_clus := chainNext(clus)
+      if next_clus < 0
+        DEBUG[CH_FILE]("  [validateChain] REFUSING chain step at cluster ", udec_(clus), ": ", sdec_(next_clus))
+        status := next_clus                                                     '  E_BAD_CHAIN, or the FAT read's own code
+        quit
+      if ++visited +> maxChainClusters()
+        DEBUG[CH_FILE]("  [validateChain] chain visits more clusters than the volume has, at cluster ", udec_(clus))
+        status := E_BAD_CHAIN
+        quit
+      clus := next_clus
+    until next_clus == END_OF_CHAIN
 
 PRI freeClusterChain(first_cluster) : status | clus, next_clus, fat_sector, loop_count, wr_status, p_cell, unwritten
 ' Walk a FAT chain and mark every cluster as free (zero entry).
 ' Writes both FAT1 and FAT2 (mirror) once for each FAT sector the chain touches: when the
 ' walk leaves a FAT sector and at the chain's last cell.
-' Used by do_delete() and compactFile().
+' Used by do_delete(), compactFile() and releaseEmptyReservation(). do_delete() walks the
+' chain with validateChain() first and compactFile() counts it before it copies, both
+' reading only, so on those paths the link and loop-cap refusals below are reached only
+' by a chain changed between the two walks -- which nothing in the driver does -- or by
+' the test hooks that substitute a link here.
 '
 ' *** THE FREE COUNT MOVES WITH THE CARD, NOT WITH THE CACHE. *** Cells are zeroed in
 ' fat_buf and reach the card one FAT sector at a time, so at any moment the buffer can
@@ -12350,7 +12773,12 @@ PRI do_compact_file(p_path) : status | dir_sec, dir_off, start_cluster, file_siz
               status := wr_status
 
         ' Step 10: Free old clusters. Propagate failure so caller knows the
-        ' FAT may be in an inconsistent state (clusters leaked).
+        ' FAT may be in an inconsistent state (clusters leaked). The chain was walked,
+        ' reading only, by the count phase before anything was written -- the refusal
+        ' before change that do_delete() gets from validateChain() -- and again by the copy
+        ' and verify phases; the only FAT cells written since are the new run's, which
+        ' findContiguousRun() took from free cells, so this free meets the chain those walks
+        ' accepted and can stop part-way only on a write the card refuses.
         if status >= 0
           status := freeClusterChain(start_cluster)
 
@@ -13933,6 +14361,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
     if test_fail_read_after > 0 AND test_read_call_count == test_fail_read_after
       test_fail_read_after := 0                                                 '  one-shot
       test_error_count++
+      noteIoFailure(sector)                                                     '  an exhausted-retries read, for FAT[1] as for the caller
       return E_CRC_ERROR
 #endif
 
@@ -14305,6 +14734,8 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
     ' valid tag on a buffer the card never filled.
     if status == 0
       LONG[p_cache] := sector
+    else
+      noteIoFailure(sector)                                                     ' after the retries: FAT[1]'s hard-error bit goes to 0 at the next FAT[1] write
   ' else: cache hit - status stays 0 (success)
 
 PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_buf, stream_mode, clk_count, xfrq, init_phase, align_delay, xfi_wait, xfi_late, resp, inject_fail, bUseCmd23
@@ -14851,6 +15282,12 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
       return E_METADATA_PROTECTED
     return E_BAD_CHAIN
 
+  ' The first write of a mounted session marks the volume in use in FAT[1], in both FATs,
+  ' before this write reaches the card. Once per session; a write refused above writes
+  ' nothing and does not count. See markVolumeDirty().
+  if vol_mark_pending
+    markVolumeDirty(buf_type, sector)
+
   _sck := sck
   _mosi := mosi
   ' p_buf already set above based on buf_type
@@ -14899,6 +15336,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
     diag_write_result := 3                                                      '  3 = CRC reject, same as a genuine rejection
 #endif
     reloadHandleBuffers(sector, sector)                                         '  as the failure arm at the end of the method
+    noteIoFailure(sector)                                                       '  the rejection the retries could not recover, for FAT[1] as for the caller
     return E_WRITE_REJECTED
 #endif
 
@@ -15410,6 +15848,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
     refreshHandleBuffers(sector, sector, p_buf)
   else
     reloadHandleBuffers(sector, sector)
+    noteIoFailure(sector)                                                       ' after the retries: FAT[1]'s hard-error bit goes to 0 at the next FAT[1] write
 
 PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, tx_pad, xfi_wait, xfi_late, resp, failure_path, failure_msg_ptr, postloop_msg_ptr
 ' Write multiple consecutive sectors using CMD25 (WRITE_MULTIPLE_BLOCK).
@@ -15507,6 +15946,11 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
     ' dispatch status anyway.
     last_cmd25_fail := WS_FAIL_METADATA_FLOOR
     return 0                                                                    ' nothing transferred, so zero is the true count
+
+  ' A raw write while mounted is a write of the session, as in writeSector(). The blocks
+  ' come from the caller's buffer, so none of the driver's buffers is in flight.
+  if count > 0 AND vol_mark_pending
+    markVolumeDirty(BUF_DATA, start_sector)
 
   if count > 0
     ' Every shared cache tag inside the written range -- all three DAT tiers -- is

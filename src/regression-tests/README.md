@@ -200,7 +200,7 @@ cd tools/
 ./run_test.sh ../src/regression-tests/SD_RT_defrag_tests.spin2 -t 120
 
 # Format test (WARNING: erases card!)
-./run_test.sh ../src/regression-tests/SD_RT_format_tests.spin2 -t 210
+./run_test.sh ../src/regression-tests/SD_RT_format_tests.spin2 -t 230
 ```
 
 **Note:** Format tests will **erase all data** on the card. The `-t` flag sets timeout in seconds (default 60).

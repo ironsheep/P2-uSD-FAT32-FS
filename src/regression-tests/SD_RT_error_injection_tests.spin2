@@ -6,7 +6,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JUL 2026
-''   Updated.... 23 SEP 2026
+''   Updated.... 5 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -53,12 +53,12 @@
 ''
 '' THE CARD IS LEFT AS THE SUITE FOUND IT. Some injected failures stop an operation
 '' after it has committed something, and the safe outcome the driver leaves is a LOST
-'' cluster: allocated, with no directory entry reaching it. Test 13's aborted delete
-'' leaves the test file's two-cluster chain (the entry is already marked deleted), and
-'' test 18's failed ./.. write leaves the new directory's cluster. Each of those tests
-'' learns the clusters before its injection, asserts by raw FAT read that exactly they
-'' are still allocated in both FAT copies, returns them with debugFreeLostCluster(), and
-'' checks that the free count is back where it was. The directory-extend group arms its
+'' cluster: allocated, with no directory entry reaching it. Test 18's failed ./.. write
+'' leaves the new directory's cluster: the test learns it before its injection, asserts
+'' by raw FAT read that exactly it is still allocated in both FAT copies, returns it with
+'' debugFreeLostCluster(), and checks that the free count is back where it was. Test 13's
+'' failed FAT read refuses the delete before anything is written, so it leaves nothing
+'' lost: it asserts the chain as the file left it and deletes the file. The directory-extend group arms its
 '' failure on the first write the extension makes, so nothing lands, and it removes the
 '' directory it filled with synthetic slots. The suite ends by asserting that the free
 '' count is the one it started with.
@@ -523,25 +523,30 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     '
     ' Two arming details make these tests fire reliably:
     '   - Read injection fires only on a cache MISS, so each test unmounts and
-    '     remounts first; mount invalidates the FAT buffer.
+    '     remounts first, and drops the driver's caches after arming
+    '     (setTestInvalidateCaches()): the mount leaves the FAT's first sector cached,
+    '     and a scan leaves its last one.
     '   - A one-shot read injection is recovered by the driver's own retry, so
     '     these must be TF_STICKY to reach the caller as a failure.
     '
-    ' The armed LBA is the first FAT sector, which holds the entries for the low
-    ' cluster numbers a freshly written test file receives. The "injection fired"
-    ' sub-check is what keeps a miss from reading as a pass.
+    ' The armed LBA is the FAT1 sector holding the cell of the cluster the operation
+    ' actually reads -- FAT1 start + cluster >> 7 -- learned from the next-free hint
+    ' before the file is written, so the test does not depend on where the hint is. The
+    ' "injection fired" sub-check is what keeps a miss from reading as a pass.
 
-    ' Test 13: A failed FAT read during delete must abort the chain walk. Walking a
-    ' stale link frees clusters belonging to OTHER files while reporting success --
-    ' the single most destructive outcome the audit found.
+    ' Test 13: A failed FAT read during delete must refuse the delete. Walking a stale
+    ' link frees clusters belonging to OTHER files while reporting success -- the single
+    ' most destructive outcome the audit found. deleteFile() walks the whole chain,
+    ' reading only, before it writes anything, so the failed read leaves the file exactly
+    ' as it was: the entry live, the chain allocated, the free count unmoved.
     utils.startTest(@"Failed FAT read aborts delete instead of freeing a stale chain")
-    utils.setCheckCountPerTest(4)
+    utils.setCheckCountPerTest(5)
     sd.clearTestErrors()
     sd.deleteFile(@injFile)
-    ' The aborted delete leaves this file's chain lost, and the suite returns it after the
-    ' test, so the chain is learned first. sync() publishes the driver's next-free hint,
-    ' which names the cluster createFileNew() is about to take, and the free count the
-    ' card must carry again once the chain is returned.
+    ' The chain is learned first, so the armed sector is the one its walk reads and the
+    ' chain can be asserted after. sync() publishes the driver's next-free hint, which
+    ' names the cluster createFileNew() is about to take, and the free count the card must
+    ' carry again once the file is deleted.
     sd.sync()
     freeAtChain := fsInfoLong(FSI_FREE_COUNT_OFFSET)
     chainHead := nextAllocation()
@@ -560,28 +565,39 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     chainTail := fatCell(1, chainHead)                  ' read raw, so the FAT cache stays cold for the injection
     debug("  test file's chain: ", udec_(chainHead), " -> ", udec_(chainTail))
     freeBefore := sd.freeSpace()
-    sd.setTestFailSector(sd.debugGetFatSec(), sd.TF_READ | sd.TF_STICKY)
+    sd.setTestFailSector(sd.debugGetFatSec() + (chainHead >> 7), sd.TF_READ | sd.TF_STICKY)
+    sd.setTestInvalidateCaches()                        ' the scan above left a FAT sector cached; the walk must read the card
     status := sd.deleteFile(@injFile)
     errCount := sd.getTestErrorCount()
     sd.clearTestErrors()
     freeAfter := sd.freeSpace()
 
     utils.evaluateSubBool(errCount > 0, @"FAT read injection actually fired", true)
-    utils.evaluateSubBool(status < 0, @"deleteFile reports the I/O error", true)
+    utils.evaluateSubValue(status, @"deleteFile reports the read's own code", sd.E_CRC_ERROR)
     ' The walk aborts before zeroing anything, so not one cluster is handed back.
     utils.evaluateSubValue(freeAfter, @"no clusters freed from a stale chain", freeBefore)
+    ' Refused before the entry was written: the file is still there to open
+    handle := sd.openFileRead(@injFile)
+    utils.evaluateSubBool(handle >= 0, @"the entry is still live: the file opens", true)
+    if handle >= 0
+        sd.closeFileHandle(handle)
     utils.showSubTestResults()
 
-    ' The entry was marked deleted before the walk failed, and its clusters are still
-    ' allocated: the correct on-disk outcome (an undeleted file is recoverable; a chain
-    ' freed under a live entry is not). No deleteFile() can reach that chain now, so it
-    ' is lost. The remount drops every cache the injection touched; then the chain is
-    ' asserted cell by cell, exactly as the file left it, in both FAT copies, and returned.
+    ' Nothing was written, so the chain is exactly as the file left it, in both FAT copies,
+    ' and the entry still reaches it: the same delete with nothing armed frees it. The
+    ' remount drops every cache the injection touched before the chain is read raw.
     sd.unmount()
     sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    reclaimLostCluster(@"Aborted delete left the chain's first cluster exactly as it was", chainHead, chainTail)
-    reclaimLostCluster(@"Aborted delete left the chain's second cluster exactly as it was", chainTail, sd.FAT32_EOC_MARK)
-    checkFreeCount(@"Returning the chain brings the free count back", freeAtChain)
+    utils.startTest(@"Refused delete left the file's chain exactly as it was, in both FATs")
+    utils.setCheckCountPerTest(4)
+    utils.evaluateSubValueHex(fatCell(1, chainHead), @"FAT1 first cell", chainTail)
+    utils.evaluateSubValueHex(fatCell(2, chainHead), @"FAT2 first cell", chainTail)
+    utils.evaluateSubValueHex(fatCell(1, chainTail), @"FAT1 second cell", sd.FAT32_EOC_MARK)
+    utils.evaluateSubValueHex(fatCell(2, chainTail), @"FAT2 second cell", sd.FAT32_EOC_MARK)
+    utils.showSubTestResults()
+    utils.startTest(@"The same delete with nothing armed succeeds")
+    utils.evaluateSingleValue(sd.deleteFile(@injFile), @"deleteFile()", sd.SUCCESS)
+    checkFreeCount(@"Deleting the file brings the free count back", freeAtChain)
 
     ' Test 14: the same failure reached through a different caller. A fragment count
     ' derived from a garbage chain is a number with no meaning, so it must not be
@@ -589,6 +605,8 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.startTest(@"Failed FAT read is reported by fileFragments, not counted")
     utils.setCheckCountPerTest(3)
     sd.clearTestErrors()
+    sd.sync()
+    chainHead := nextAllocation()                       ' the file's first cluster: its FAT sector is the one armed below
     utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $40)
     handle := sd.createFileNew(@injFile)
     if handle >= 0
@@ -603,7 +621,8 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
 
     sd.unmount()
     sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    sd.setTestFailSector(sd.debugGetFatSec(), sd.TF_READ | sd.TF_STICKY)
+    sd.setTestFailSector(sd.debugGetFatSec() + (chainHead >> 7), sd.TF_READ | sd.TF_STICKY)
+    sd.setTestInvalidateCaches()                        ' the mount leaves the FAT's first sector cached
     status := sd.fileFragments(@injFile)
     errCount := sd.getTestErrorCount()
     sd.clearTestErrors()
@@ -639,10 +658,12 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
                                                         ' createFileNew bails E_FILE_EXISTS and the write below hits a stale file
     sd.sync()
     ' createFileNew takes no cluster: the first writeHandle does, and that is the FAT write
-    ' under test. Create first (no injection armed), then arm and write.
+    ' under test -- the FAT1 sector holding the cell of the cluster it takes, which the
+    ' published next-free hint names. Create first (no injection armed), then arm and write.
+    chainHead := nextAllocation()
     handle := sd.createFileNew(@injFile)
     utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $40)
-    sd.setTestFailSector(sd.debugGetFatSec(), sd.TF_WRITE)
+    sd.setTestFailSector(sd.debugGetFatSec() + (chainHead >> 7), sd.TF_WRITE)
     status := 0                                         ' stays 0 (fails the assertion) if the create itself did not return a handle
     if handle >= 0
         status := sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
@@ -1262,7 +1283,11 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
 
     sd.unmount()
     sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    sd.setTestFailSector(sd.debugGetFatSec(), sd.TF_READ | sd.TF_STICKY)
+    ' The scan reads every FAT sector, so the one armed is the sector holding the volume's
+    ' last cluster: the scan reaches it last, with almost every cluster already counted,
+    ' and must still report the error rather than the number.
+    sd.setTestFailSector(sd.debugGetFatSec() + ((sd.debugGetTotalClusters() + 1) >> 7), sd.TF_READ | sd.TF_STICKY)
+    sd.setTestInvalidateCaches()                        ' the mount leaves the FAT's first sector cached
     freeAfter := sd.freeSpace()
     status := sd.ERROR()
     errCount := sd.getTestErrorCount()

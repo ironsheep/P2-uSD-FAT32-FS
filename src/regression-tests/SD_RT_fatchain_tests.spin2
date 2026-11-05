@@ -182,6 +182,8 @@ savePad2        BYTE    0[sd.SECTOR_SIZE]               ' FAT2 copy of that sect
 saveFsi         BYTE    0[sd.SECTOR_SIZE]               ' FSInfo sector
 saveWild        BYTE    0[sd.SECTOR_SIZE]               ' first sector of the cluster a planted link names, when the card has it
 saveDirD        BYTE    0[sd.SECTOR_SIZE]               ' directory sector holding the CHAIND entry
+saveFatD        BYTE    0[sd.SECTOR_SIZE]               ' FAT1 sector holding CHAIND's first cell
+saveFatD2       BYTE    0[sd.SECTOR_SIZE]               ' ... and its FAT2 mirror
 
 ' Volume geometry read from the card by loadGeometry(), never from the driver.
 geoValid        LONG    0                               ' 1 once loadGeometry() succeeded
@@ -482,7 +484,9 @@ PRI chainRulebookGroup() | bOk, freeBefore, freeAfter, status
 ' the planted sector, FAT2 untouched, FAT[0] and FAT[1] intact in both copies and the MBR
 ' unchanged. A driver that follows a bad link frees or zeroes the wrong cells (a link of 0
 ' reaches FAT[0]'s media descriptor) or hands back a handle positioned below the data
-' region. Every case puts the card's sectors back, whatever it found.
+' region. A delete must also leave the entry live and the driver's free count where it was,
+' and an empty directory whose first link is planted 0 is refused the same way. Every case
+' puts the card's sectors back, whatever it found.
 '
 ' @local bOk - A setup step succeeded
 ' @local freeBefore - freeSpace() before the fixture exists
@@ -503,9 +507,9 @@ PRI chainRulebookGroup() | bOk, freeBefore, freeAfter, status
         return
     debug("* Fixture: first cluster ", udec_(geoFirstClus), " links to cluster ", udec_(geoSecondClus))
 
-    ' deleteFile() marks the entry deleted and then frees the chain, so the walk must refuse
-    ' each of these links before it zeroes the cell it is standing on: none of them names a
-    ' cluster of the volume.
+    ' deleteFile() walks the whole chain, reading only, before it writes anything, so each of
+    ' these links -- none of them names a cluster of the volume -- is refused with the entry
+    ' still live, no FAT cell zeroed and the free count where it was.
     refuseCase(@"deleteFile() refuses a link of 0", 0, false)
     refuseCase(@"deleteFile() refuses a link of 1", 1, false)
     refuseCase(@"deleteFile() refuses the bad-cluster mark", FAT_BAD_CLUSTER_MARK, false)
@@ -544,6 +548,9 @@ PRI chainRulebookGroup() | bOk, freeBefore, freeAfter, status
     entryClusterCase(@"openFileWrite() refuses an entry whose first cluster is 2^31 and above", $8000_0002, true)
     entryClusterDirCase()
 
+    ' A directory's own chain is walked before it is deleted, as a file's is
+    dirRefuseCase()
+
     utils.startTest(@"Chain rulebook leaves the volume as it found it")
     utils.setCheckCountPerTest(2)
     status := sd.deleteFile(@chainCName)
@@ -552,10 +559,11 @@ PRI chainRulebookGroup() | bOk, freeBefore, freeAfter, status
     utils.evaluateSubValue(freeAfter, @"free space equals the count before the group", freeBefore)
     utils.showSubTestResults()
 
-PRI refuseCase(pTitle, plantValue, bOpenWrite) | status, handle, fatSector, fat2Sector, cellOfs, bKept
+PRI refuseCase(pTitle, plantValue, bOpenWrite) | status, handle, fatSector, fat2Sector, cellOfs, bKept, freeBefore
 ' One Group C case: plant plantValue as the fixture's first link in FAT1, run one operation,
-' check the refusal and that nothing was written, then restore every sector the case could
-' have touched and verify the restore.
+' check the refusal and that nothing was written -- the FAT sectors, the entry and the
+' driver's free count -- then restore every sector the case could have touched and verify
+' the restore.
 '
 ' @param pTitle - Test title
 ' @param plantValue - Value written over the first cluster's FAT cell
@@ -566,9 +574,10 @@ PRI refuseCase(pTitle, plantValue, bOpenWrite) | status, handle, fatSector, fat2
 ' @local fat2Sector - Its FAT2 mirror
 ' @local cellOfs - Byte offset of that cell in its sector
 ' @local bKept - The sectors read back as they must be
+' @local freeBefore - The free count the driver published before the operation
 
     utils.startTest(pTitle)
-    utils.setCheckCountPerTest(7)
+    utils.setCheckCountPerTest(8)
 
     fatSector := geoFatSec + geoFirstClus / sd.FAT_ENTRIES_PER_SECTOR
     fat2Sector := geoFat2Sec + geoFirstClus / sd.FAT_ENTRIES_PER_SECTOR
@@ -581,6 +590,7 @@ PRI refuseCase(pTitle, plantValue, bOpenWrite) | status, handle, fatSector, fat2
         status := sd.readSectorRaw(fatSector, @scratch)
     utils.evaluateSubBool(status == sd.SUCCESS AND utils.rd32(@scratch, cellOfs) == plantValue, @"bad link planted in FAT1", true)
 
+    freeBefore := publishedFreeCount()
     if bOpenWrite
         handle := sd.openFileWrite(@chainCName)
         status := handle
@@ -589,6 +599,10 @@ PRI refuseCase(pTitle, plantValue, bOpenWrite) | status, handle, fatSector, fat2
     else
         status := sd.deleteFile(@chainCName)
     utils.evaluateSubValue(status, @"operation refuses with E_BAD_CHAIN", sd.E_BAD_CHAIN)
+
+    ' The driver's own free count, published to FSInfo before and after: a walk that freed
+    ' cells before it met the link would have moved it
+    utils.evaluateSubValue(publishedFreeCount(), @"the driver's free count did not move", freeBefore)
 
     ' FAT1 still holds exactly the planted sector (the link was not followed, no cell zeroed,
     ' no neighbouring chain touched) and the FAT2 mirror was never written
@@ -840,6 +854,68 @@ PRI entryClusterDirCase() | status, startClstr, wildSector, bWildReadable, bKept
     sd.changeDirectory(@rootPath)
     utils.evaluateSubValue(status, @"the restored directory can be entered again", sd.SUCCESS)
     utils.evaluateSubValue(sd.deleteFile(@chainDName), @"delete the directory", sd.SUCCESS)
+    utils.showSubTestResults()
+
+PRI dirRefuseCase() | status, startClstr, fatSector, fat2Sector, cellOfs, freeBefore, bOk, bKept
+' Group C: deleteFile() of an empty directory whose first cluster's FAT link is planted as 0
+' (a free cell) is refused with E_BAD_CHAIN and writes nothing -- the directory's entry still
+' live, FAT1 still the planted sector, FAT2 untouched and the driver's free count unmoved. The
+' emptiness check stops at the directory's end marker in its first sector and never follows
+' the link, so the refusal is the chain walk's. Then the link is put back and the same delete
+' succeeds.
+'
+' @local status - Result of the step in hand
+' @local startClstr - The directory's first cluster as the card holds it
+' @local fatSector - FAT1 sector holding that cluster's cell
+' @local fat2Sector - Its FAT2 mirror
+' @local cellOfs - Byte offset of the cell in its sector
+' @local freeBefore - The free count the driver published before the delete
+' @local bOk - The directory was made and its sectors captured
+' @local bKept - The sectors read back as they must be
+
+    utils.startTest(@"deleteFile() refuses an empty directory whose first link is 0, and writes nothing")
+    utils.setCheckCountPerTest(7)
+
+    sd.deleteFile(@chainDName)
+    status := sd.newDirectory(@chainDName)
+    startClstr := findStartCluster(@chainD83)
+    bOk := (status == sd.SUCCESS AND startClstr +>= sd.ROOT_CLUSTER AND startClstr +<= geoTotalClus + 1)
+    fatSector := geoFatSec + startClstr / sd.FAT_ENTRIES_PER_SECTOR
+    fat2Sector := geoFat2Sec + startClstr / sd.FAT_ENTRIES_PER_SECTOR
+    cellOfs := (startClstr // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES
+    if bOk
+        bOk := sd.readSectorRaw(geoEntrySec, @saveDirD) == sd.SUCCESS
+    if bOk
+        bOk := sd.readSectorRaw(fatSector, @saveFatD) == sd.SUCCESS
+    if bOk
+        bOk := sd.readSectorRaw(fat2Sector, @saveFatD2) == sd.SUCCESS
+    utils.evaluateSubBool(bOk, @"SETUP: the directory is made, its entry and both FAT sectors captured", true)
+    ifnot bOk
+        repeat 6
+            utils.evaluateSubBool(false, @"SETUP: the directory is made, its entry and both FAT sectors captured", true)
+        utils.showSubTestResults()
+        sd.deleteFile(@chainDName)
+        return
+
+    bytemove(@planBuf, @saveFatD, sd.SECTOR_SIZE)
+    utils.wr32(@planBuf, cellOfs, 0)
+    status := sd.writeSectorRaw(fatSector, @planBuf)
+    utils.evaluateSubBool(status == sd.SUCCESS AND sectorIs(fatSector, @planBuf), @"link 0 planted in FAT1", true)
+
+    freeBefore := publishedFreeCount()
+    status := sd.deleteFile(@chainDName)
+    utils.evaluateSubValue(status, @"deleteFile() refuses with E_BAD_CHAIN", sd.E_BAD_CHAIN)
+    utils.evaluateSubValue(publishedFreeCount(), @"the driver's free count did not move", freeBefore)
+
+    bKept := sectorIs(fatSector, @planBuf) AND sectorIs(fat2Sector, @saveFatD2)
+    utils.evaluateSubBool(bKept, @"FAT1 holds the planted sector, FAT2 is untouched", true)
+    utils.evaluateSubBool(sectorIs(geoEntrySec, @saveDirD), @"the directory's entry sector is byte for byte as it was: the entry is still live", true)
+
+    ' The companion: the link put back, the same delete succeeds
+    status := sd.writeSectorRaw(fatSector, @saveFatD)
+    if status == sd.SUCCESS
+        status := sd.deleteFile(@chainDName)
+    utils.evaluateSubValue(status, @"the link put back, the same delete succeeds", sd.SUCCESS)
     utils.showSubTestResults()
 
 PRI restoreChainImages() : bRestored | status, fatSector, fat2Sector
@@ -1322,6 +1398,18 @@ PRI writeFatCell(fatSec, cell, cellValue) : bWritten | readBack, status
         status := sd.writeSectorRaw(fatSec + cell / sd.FAT_ENTRIES_PER_SECTOR, @scratch)
     readBack, status := readFatCell(fatSec, cell)
     bWritten := status == sd.SUCCESS AND readBack == cellValue
+
+PRI publishedFreeCount() : freeCount
+' The free cluster count the driver keeps, published: sync() writes it to the FSInfo sector,
+' which is then read raw. -1 when there is no FSInfo sector or it cannot be read.
+'
+' @returns freeCount - FSI_Free_Count as the card holds it after the sync
+
+    freeCount := -1
+    sd.sync()
+    if geoFsiSec > 0
+        if sd.readSectorRaw(geoVbrSec + geoFsiSec, @scratch) == sd.SUCCESS
+            freeCount := utils.rd32(@scratch, FSI_FREE_COUNT_OFS)
 
 PRI loadGeometry() : status
 ' Read the volume's geometry from the card itself (MBR partition entry, then the VBR), so
