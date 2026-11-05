@@ -1555,7 +1555,7 @@ DAT  ' ---- Singleton Control ----
         fld_sec                                 LONG    0                        ' ^@date_stamp.[4..0]    Second/2 (5 bits)
         days_table                              BYTE    31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
         n_sec                                   LONG    0                        ' Current sector number
-        n_chain_hops                            LONG    0                        ' Cluster hops taken by readNextSector() since the current walk was started. Every walk that uses n_sec must zero this where it seeds n_sec -- readNextSector() refuses the hop that would exceed the volume's own cluster count, which is what stops a CYCLIC directory chain from spinning forever
+        n_chain_hops                            LONG    0                        ' Cluster hops taken by readNextSector() since the current walk was started. Every walk that uses n_sec must zero this where it seeds n_sec -- readNextSector() refuses the hop that would take this count past maxDirClusters(), the most clusters a directory may hold, which is what stops a CYCLIC directory chain from spinning forever
         flags                                   LONG    0                        ' State flags (F_MOUNTED, F_NEWDIR)
         ' The three sector tags below, and h_buf_sector, hold -1 ($FFFF_FFFF) for "no sector". The tag
         ' compares are unsigned, so the real sector $FFFF_FFFF cannot be told from "none". A card can
@@ -2271,7 +2271,9 @@ PUB openFileRead(p_path) : handle
 '' it, a second dot) is not on the card: it returns E_FILE_NOT_FOUND. It is never shortened to
 '' the entry it begins like, as releases before v1.8.0 did. The same holds for every call
 '' that takes a name to look up (openFileWrite(), changeDirectory(), deleteFile(),
-'' rename()'s old name, moveFile()).
+'' rename()'s old name, moveFile()). In every such path a "." component names the directory
+'' the path has reached ("./LOG.TXT" is LOG.TXT in the working directory), so "." itself
+'' names a directory and returns E_NOT_A_FILE here.
 ''
 '' @param p_path - Pointer to null-terminated path string
 '' @returns handle - Non-negative file handle on success, negative error code on failure
@@ -2306,7 +2308,9 @@ PUB openFileWrite(p_path) : handle
 '' Opening a file whose size is a multiple of 512 bytes reads its last sector, so the open
 '' can fail with that read's error. A file whose cluster chain is shorter than its size, or
 '' whose chain links to a cluster the volume cannot have (0, 1, the bad-cluster mark, a
-'' number past the last cluster), is refused with E_BAD_CHAIN.
+'' number past the last cluster), is refused with E_BAD_CHAIN. So is a file whose directory
+'' entry names a first cluster the volume does not have, or gives a size and no first cluster
+'' (cluster 0 with size above 0), as in openFileRead().
 ''
 '' A file whose directory entry has the read-only attribute is refused with E_FILE_PROTECTED
 '' (-48), and nothing is opened or changed: the FAT specification says writes to such a
@@ -2740,6 +2744,10 @@ PUB changeDirectory(name_ptr) : status
 '' the working directory unchanged: only ".." holds 0 (it means the root), and following any
 '' other would land in the root.
 ''
+'' "." names the directory a path has reached, in the root as in any subdirectory: "."
+'' alone returns SUCCESS and leaves the working directory where it is, and "./SUB" is SUB.
+'' ".." names the parent; the root has none, so ".." there returns E_FILE_NOT_FOUND.
+''
 '' @param name_ptr - Pointer to null-terminated directory name string
 '' @returns status - SUCCESS (0) on success, negative error code on failure
 ''                   (E_FILE_NOT_FOUND, E_NOT_A_DIR, E_BAD_CHAIN, or a card-level code)
@@ -2772,8 +2780,9 @@ PUB deleteFile(name_ptr) : status
 '' that holds only long-name entries without a short entry is empty and can be deleted.
 ''
 '' A last component of "." or ".." returns E_INVALID_PARAM and changes nothing: those are the
-'' entries a directory keeps for itself and its parent. ".." earlier in a path ("../X") is
-'' ordinary navigation.
+'' entries a directory keeps for itself and its parent. A path ending in "./" or "../" changes
+'' nothing either: E_INVALID_PARAM, or E_FILE_NOT_FOUND for "../" in the root, which has no
+'' "..". "." and ".." earlier in a path ("../X", "./X") are ordinary navigation.
 ''
 '' @param name_ptr - Pointer to null-terminated filename string
 '' @returns status - SUCCESS (0) on success, negative error code on failure
@@ -2832,7 +2841,8 @@ PUB rename(old_name, new_name) : status
 '' of its new name.
 ''
 '' An old_name whose last component is "." or ".." also returns E_INVALID_PARAM and changes
-'' nothing: those are the entries a directory keeps for itself and its parent.
+'' nothing: those are the entries a directory keeps for itself and its parent. An old_name
+'' ending in "./" or "../" is refused as deleteFile() refuses it.
 ''
 '' @param old_name - Pointer to current filename string
 '' @param new_name - Pointer to new filename string (only its last component is used)
@@ -8455,7 +8465,9 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, next_link, 
 ' A cluster chain that ends before the size does, or that links to a cluster the volume
 ' cannot have, is refused with E_BAD_CHAIN, as do_read_h refuses an entry and a chain that
 ' disagree. So is an entry whose first cluster is not one the volume has (see
-' checkEntryCluster()).
+' checkEntryCluster()), and, as do_open_read refuses it, an entry that has a size and no
+' first cluster (cluster 0 with size above 0); only an empty file carries cluster 0. Each
+' is refused before any sector is read or written.
 '
 ' A file whose entry carries ATTR_READONLY is refused with E_FILE_PROTECTED before anything
 ' is read or written.
@@ -8463,8 +8475,9 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, next_link, 
 ' @param p_path - Pointer to null-terminated path string
 ' @returns handle - Slot (0 to MAX_OPEN_FILES-1) on success, which the dispatcher turns
 '                  into the caller's token; negative error code on failure (E_BAD_CHAIN
-'                  for a chain shorter than the size or with an invalid link, or the
-'                  FAT read's or the last sector's read status)
+'                  for a chain shorter than the size or with an invalid link, for a first
+'                  cluster the volume does not have, or for a size with no first cluster,
+'                  or the FAT read's or the last sector's read status)
 ' @local start_cluster - Starting cluster of the file
 ' @local current_cluster - Current cluster during FAT chain walk
 ' @local next_link - chainNext() result: the next cluster, END_OF_CHAIN, or an error code
@@ -8503,6 +8516,12 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, next_link, 
     DEBUG[CH_FILE]("  [do_open_write] First cluster is not a cluster of this volume: ", udec_(firstCluster()))
     freeHandle(handle)
     handle := clus_status
+  elseif fileSize() <> 0 AND firstCluster() +< ROOT_CLUSTER
+    ' Refused as do_open_read refuses it: an entry with data and no first cluster names no
+    ' sector to append after, and the sector computed from cluster 0 lies below the data region
+    DEBUG[CH_FILE]("  [do_open_write] Size but no first cluster")
+    freeHandle(handle)
+    handle := E_BAD_CHAIN
   elseif isFileOpenForWrite(entry_sector, entry_offset)
     ' Check single-writer policy
     DEBUG[CH_FILE]("  [do_open_write] File already open for write")
@@ -8543,9 +8562,10 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, next_link, 
       h_cluster[handle] := current_cluster
       h_sector[handle] := clus2sec(current_cluster) + ((file_size - 1) >> SECTOR_SHIFT) & (sec_per_clus - 1)
       ' A size on a sector boundary: hold the last sector, as a write that ended there does.
-      ' A cluster below ROOT_CLUSTER here is a corrupt entry (start cluster 0 or 1 with a
-      ' size); its sector lies below the data region and stays untagged, so the write
-      ' loop's metadata floor refuses the first write.
+      ' current_cluster is a cluster of the volume here: an entry with a size and a first
+      ' cluster of 0 or 1 is refused above, and chainNext() returns no other link. The test
+      ' against ROOT_CLUSTER is a backstop that keeps a sector below the data region from
+      ' being read and tagged.
       if (file_size & SECTOR_OFFSET_MASK) == 0 AND current_cluster >= ROOT_CLUSTER
         if (rd_status := readSector(h_sector[handle], BUF_DATA)) < 0
           DEBUG[CH_FILE]("  [do_open_write] Last sector read FAILED for sector ", udec_(h_sector[handle]))
@@ -9653,7 +9673,7 @@ PRI do_read_dir_h(handle) : status | p_hbuf, offset, char, attrib, cluster, next
     ' offers none of the three. The clusters are then re-served forever from a cached FAT
     ' sector, so the walk stops touching the card and spins in pure Spin2: no pb_status,
     ' no COGATN, and a caller asleep in WAITATN for good. Count the hops and refuse the
-    ' one that exceeds what the volume can hold -- see maxChainClusters().
+    ' one that exceeds what a directory can hold -- see maxDirClusters().
     hops := 0
 
     repeat
@@ -9674,7 +9694,7 @@ PRI do_read_dir_h(handle) : status | p_hbuf, offset, char, attrib, cluster, next
             status := next_cluster                                                    ' The FAT read's own code, or E_BAD_CHAIN for a link the volume cannot have
             h_sector[handle]--                                                        ' Back on the last sector of the cluster, so a retry steps again
             quit
-          if ++hops +> maxChainClusters()
+          if ++hops +> maxDirClusters()
             DEBUG[CH_DIR]("  [do_read_dir_h] chain hop cap at cluster ", udec_(cluster))
             status := E_BAD_CHAIN                                                     ' A cycle, not a long directory -- and it must not read as a clean end of directory
             h_sector[handle]--                                                        ' Back on the last sector of the cluster, so a retry steps again
@@ -9993,6 +10013,22 @@ PRI isLfnEntry(p_entry) : bLfn
 
   bLfn := (BYTE[p_entry + DE_ATTR_OFFSET] & ATTR_LFN_MASK) == ATTR_LFN AND BYTE[p_entry] <> DIR_ENTRY_DELETED AND BYTE[p_entry] <> $00
 
+PRI isDotEntryName(p_entry) : bDot | idx
+' Whether a directory entry's 11-byte name is exactly that of the "." or ".." entry a
+' subdirectory keeps for itself and its parent: one or two dots, then spaces to the end of
+' DIR_Name. Another name that begins with a dot is not one of them.
+'
+' @param p_entry - Pointer to the 32-byte entry
+' @returns bDot - TRUE when DIR_Name is ".          " or "..         "
+' @local idx - Byte index within DIR_Name
+
+  bDot := BYTE[p_entry] == "." AND (BYTE[p_entry + 1] == "." OR BYTE[p_entry + 1] == " ")
+  if bDot
+    repeat idx from 2 to SFN_TOTAL_LEN - 1
+      if BYTE[p_entry + idx] <> " "
+        bDot := false
+        quit
+
 PRI deleteLfnEntries(target_sec, target_off, p_name) : status | run_sec, run_off, run_len
 ' Mark deleted ($E5) the long-name entries that belong to the short entry at
 ' target_sec/target_off whose name field is the 11 bytes at p_name: findLfnRun() finds them,
@@ -10026,10 +10062,13 @@ PRI findLfnRun(target_sec, target_off, p_name) : status, run_sec, run_off, run_l
 ' left alone: a set whose checksum is another name's was kept for a file this name replaced
 ' (the specification's "rename on a down-level system" case), and is not this file's.
 '
-' A set holds at most LFN_MAX_ENTRIES entries (640 bytes), so it starts in the short entry's
-' sector or in the sector before it. The entries are read backwards from the short entry, in
-' its own sector first; a set that reaches the sector's first entry still incomplete goes on
-' in the sector before (previousDirSector()). Each entry must carry the checksum and the
+' A set holds at most LFN_MAX_ENTRIES entries (640 bytes, more than one 512-byte sector), so
+' it starts in the short entry's sector, in the sector before it, or -- when the short entry
+' is one of the first four of its sector (index 0 to 3) and the set is longer than 16
+' entries plus that index -- two sectors before. The entries are read backwards from the
+' short entry, in its own sector first; a set that reaches a sector's first entry still
+' incomplete goes on in the sector before that one (previousDirSector()), as many times as it
+' needs. Each entry must carry the checksum and the
 ' ordinal that follows the one after it, counting 1 upwards, until the entry with the
 ' LAST_LONG_ENTRY flag whose count is the number of entries read. The scan ends at the first
 ' entry that does not fit, so the usual short entry with no long name costs the one read of
@@ -10091,7 +10130,9 @@ PRI previousDirSector(sector) : status, p_sec | clus, target_clus, link, hops
 ' The sector before a directory sector in its directory. Inside a cluster that is the sector
 ' before; at a cluster's first sector it is the last sector of the cluster that links to this
 ' one, which the FAT only gives going forward, so the chain is followed from the directory's
-' first cluster (search_parent_sec: the directory the last searchDirectory() scanned).
+' first cluster (search_parent_sec: the directory the last searchDirectory() scanned). That
+' walk is refused with E_BAD_CHAIN once it has followed more links than a directory may have
+' clusters (maxDirClusters()).
 '
 ' @param sector - A sector of the directory
 ' @returns status - SUCCESS, or the code that stopped the chain walk (a card-level code, or
@@ -10123,7 +10164,7 @@ PRI previousDirSector(sector) : status, p_sec | clus, target_clus, link, hops
           p_sec := clus2sec(clus) + sec_per_clus - 1
           quit
         clus := link
-        if ++hops +> maxChainClusters()                                         ' a cycle that never reaches the sector
+        if ++hops +> maxDirClusters()                                           ' a cycle that never reaches the sector
           status := E_BAD_CHAIN
           quit
 
@@ -10171,9 +10212,10 @@ PRI markLfnRun(run_sec, run_off, run_len) : status | remaining, off, adv, wr_sta
 
 PRI checkDirectoryEmpty() : status | idx, ch, adv, rd_status
 ' Walk the directory whose entry sits in entry_buffer and report whether it
-' holds any live child. '.', '..' (both start with '.'), and deleted ($E5)
-' entries do not count. Neither does a long-name entry: it is not an entry of its own
-' (fatgen103: long entries found "without being paired with a valid short entry ... are
+' holds any live child. The '.' and '..' entries (11-byte names exactly "." and "..", space
+' padded: see isDotEntryName()) and deleted ($E5) entries do not count; any other entry
+' whose name starts with a dot does. A long-name entry does not count either: it is not an
+' entry of its own (fatgen103: long entries found "without being paired with a valid short entry ... are
 ' termed orphans"). A set that is paired is no reason to keep the directory either way,
 ' because the short entry that ends it is a live entry and counts. The walk cannot prove
 ' emptiness if a read fails, and "unknown" must not delete a directory -- it fails closed
@@ -10199,7 +10241,7 @@ PRI checkDirectoryEmpty() : status | idx, ch, adv, rd_status
     ch := dir_buf[idx & SECTOR_OFFSET_MASK]
     if ch == $00
       quit                                              ' Terminator: nothing further exists
-    if ch <> DIR_ENTRY_DELETED AND ch <> "." AND NOT isLfnEntry(@dir_buf + (idx & SECTOR_OFFSET_MASK))
+    if ch <> DIR_ENTRY_DELETED AND NOT isDotEntryName(@dir_buf + (idx & SECTOR_OFFSET_MASK)) AND NOT isLfnEntry(@dir_buf + (idx & SECTOR_OFFSET_MASK))
       status := E_DIR_NOT_EMPTY                         ' A live child (a long-name entry is not one)
       quit
     idx += DIR_ENTRY_SIZE
@@ -10483,8 +10525,10 @@ PRI findVolumeLabel() : status, p_entry | idx, adv
 ' p_entry points at the entry inside dir_buf. Any other call that uses dir_buf, or any
 ' call to readSector() for another directory sector, invalidates p_entry.
 '
-' The walk is bounded by readNextSector(), which stops a cyclic root chain at
-' maxChainClusters() hops. The label is the entry the FAT specification's own test calls a
+' The walk is bounded by readNextSector(), which stops a cyclic root chain once it has taken
+' more than maxDirClusters() hops: it reads no more than one cluster past the 2 MiB of the
+' largest legal directory, whatever the volume's size, so a mount on such a volume does not
+' hang here. The label is the entry the FAT specification's own test calls a
 ' volume label: not a long-name entry (attribute & $3F is not $0F), and
 ' (attr & (ATTR_DIRECTORY | ATTR_VOLUME_ID)) == ATTR_VOLUME_ID (fatgen103, the numbered
 ' rules on short-entry type), so a label whose attribute also carries the archive, read-only,
@@ -11171,9 +11215,11 @@ PRI to83(p_src, len, p_dst) : bFits, bLegal | idx, ch, name_len, ext_len
 ' and no space as the first character ("DIR_Name[0] may not equal 0x20"). A space inside the
 ' name is legal and is kept.
 '
-' The component ".." is the one exemption: it keeps its two dots, which is how the parent
-' entry of a subdirectory is named, so a lookup of ".." finds it. It fits and is legal here;
-' a caller that creates an entry must refuse it (see isFileNameComponent()).
+' The components "." and ".." are the two exemptions: each keeps its dots, which is how the
+' entries a subdirectory keeps for itself and its parent are named. A lookup of ".." finds
+' the parent entry; a lookup of "." is answered by searchDirectoryFor() without a scan (see
+' there). Both fit and are legal here; a caller that creates an entry must refuse them (see
+' isFileNameComponent()).
 '
 ' @param p_src - First character of the component
 ' @param len - Characters in the component (up to its "/" or NUL)
@@ -11191,6 +11237,8 @@ PRI to83(p_src, len, p_dst) : bFits, bLegal | idx, ch, name_len, ext_len
   bLegal := true
   if len == 2 AND BYTE[p_src] == "." AND BYTE[p_src + 1] == "."                   ' ".." keeps its dots
     bytemove(p_dst, p_src, 2)
+  elseif len == 1 AND BYTE[p_src] == "."                                          ' "." keeps its dot
+    BYTE[p_dst] := "."
   else
     name_len := 0
     ext_len := -1
@@ -11237,7 +11285,7 @@ PRI searchDirectory(name_ptr) : bFound
 
   bFound := searchDirectoryFor(name_ptr, 0)
 
-PRI searchDirectoryFor(name_ptr, p_stored) : bFound | p_name_83, p_entry, idx, search_sec, jdx, adv, rd_status, clus_status, bFits, bLegal, bParentLink
+PRI searchDirectoryFor(name_ptr, p_stored) : bFound | p_name_83, p_entry, idx, search_sec, jdx, adv, rd_status, clus_status, bFits, bLegal, bParentLink, bSelf
 ' Search directory for a file/directory by name.
 '
 ' A NAME THAT IS ALREADY ON THE CARD CAN BE LOOKED UP BY ITS STORED FORM. When p_stored is
@@ -11266,7 +11314,16 @@ PRI searchDirectoryFor(name_ptr, p_stored) : bFound | p_name_83, p_entry, idx, s
 '
 ' On FALSE with search_io_status == SUCCESS, entry_sector/entry_offset name the first
 ' free slot of the directory the path resolves to, or entry_sector is 0 when there is
-' none (see search_dir_full). On TRUE they name the matched entry.
+' none (see search_dir_full). On TRUE they name the matched entry, except after a final
+' "." component, which matches no entry and leaves both 0 (below).
+'
+' THE COMPONENT "." NAMES THE DIRECTORY THE PATH HAS REACHED, and is resolved without
+' reading it: the search stays on that directory (n_sec is unchanged), and as the final
+' component it is found, with entry_buffer holding a directory entry named "." whose first
+' cluster is that directory's own. The rule is the same in the root, which keeps no "."
+' entry on the card, and in a subdirectory, whose "." entry is not consulted, so a damaged
+' one cannot send the search elsewhere. ".." is looked up on the card like any name: it is
+' the only link to a parent. The root has no ".." entry, so ".." there is not found.
 '
 ' The signal is a companion field rather than a status return because SUCCESS is 0
 ' and 0 is FALSE in Spin2, so converting this to a status return would silently
@@ -11293,7 +11350,8 @@ PRI searchDirectoryFor(name_ptr, p_stored) : bFound | p_name_83, p_entry, idx, s
 ' stay as defense-in-depth on top of this central filter.
 '
 ' A COMPONENT THAT IS NOT AN 8.3 NAME IS NOT FOUND: more than 8 characters before the dot,
-' more than 3 after it, a second dot or no name at all (see to83()). The search ends there
+' more than 3 after it, a second dot, or no name before the dot or at all (".HID", an empty
+' component; "." and ".." are the two exceptions, above and in to83()). The search ends there
 ' with FALSE and search_io_status SUCCESS, without reading the directory, and
 ' entry_sector is 0. Such a name is never shortened to the entry it begins like. A name
 ' that starts with $E5 is matched against the entry that holds $05 in its first byte.
@@ -11304,6 +11362,12 @@ PRI searchDirectoryFor(name_ptr, p_stored) : bFound | p_name_83, p_entry, idx, s
 ' with a first cluster below 2 -- or any component with more path after it -- is refused
 ' with E_BAD_CHAIN in search_io_status, the code a first cluster the volume does not have
 ' gets, instead of being taken for the root.
+'
+' A COMPONENT WITH MORE PATH AFTER IT MUST BE A DIRECTORY. A file that names a cluster of the
+' volume is not gone into: its data would be read as directory entries, a create would mint
+' a slot in it, and "FILE.TXT/." would make a file's cluster a working directory. The search
+' ends there with FALSE, search_io_status SUCCESS and entry_sector 0, as for a component that
+' is not an 8.3 name.
 '
 ' @param name_ptr - Pointer to null-terminated path string
 ' @param p_stored - 0, or the 11 stored name bytes the last component is looked up by
@@ -11321,6 +11385,7 @@ PRI searchDirectoryFor(name_ptr, p_stored) : bFound | p_name_83, p_entry, idx, s
 ' @local bLegal - to83()'s other verdict, which a lookup does not use: a name an earlier driver
 '                wrote with a forbidden character is still found
 ' @local bParentLink - TRUE when the matched entry is "..", the one directory entry that holds cluster 0
+' @local bSelf - TRUE when the current component is "."
 
   search_io_status := SUCCESS
   search_dir_full  := false
@@ -11338,6 +11403,7 @@ PRI searchDirectoryFor(name_ptr, p_stored) : bFound | p_name_83, p_entry, idx, s
     repeat until BYTE[name_ptr + idx] == "/" OR BYTE[name_ptr + idx] == $00                       '  advance idx up to "/" or null
       idx++
     bFits, bLegal := to83(name_ptr, idx, @entry_buffer)                                           '  convert the component into its 8.3 key in entry_buffer (do_rename converts through the same routine)
+    bSelf := bFits AND BYTE[@entry_buffer] == "." AND BYTE[@entry_buffer + 1] == " "              '  the component "." (to83() keeps its dot; no other key starts ". ")
     name_ptr += idx                                                                               '  advance ptr to "/" or null
     if BYTE[name_ptr] == "/"                                                                      '  if "/"
       name_ptr++                                                                                  '   advance ptr to byte following "/"
@@ -11349,6 +11415,7 @@ PRI searchDirectoryFor(name_ptr, p_stored) : bFound | p_name_83, p_entry, idx, s
         case BYTE[@entry_buffer + jdx]
           "a".."z" : BYTE[@entry_buffer + jdx] -= ASCII_CASE_OFFSET
       bFits := true
+      bSelf := false                                                                              '  stored bytes name an entry on the card, never the directory itself
 
     if NOT bFits                                                                                '  a component that is no 8.3 name: nothing on the card carries it, and no slot is minted for it
       DEBUG[CH_DIR]("  [searchDir] Component is not an 8.3 name")
@@ -11356,6 +11423,15 @@ PRI searchDirectoryFor(name_ptr, p_stored) : bFound | p_name_83, p_entry, idx, s
       entry_sector := 0
       entry_offset := 0
       quit
+
+    if bSelf                                                                                      '  "." names the directory it would be scanned in: nothing is read, and n_sec stays on it
+      search_parent_sec := n_sec
+      dirEntSetAttr(@entry_buffer, ATTR_DIRECTORY)                                                '   the entry image a match leaves: a directory, starting at that directory's first cluster
+      dirEntSetStartClus(@entry_buffer, sec2clus(n_sec))
+      entry_sector := 0                                                                           '   no entry on the card is matched
+      entry_offset := 0
+      bFound := true
+      next
 
     idx := 0
     n_chain_hops := 0                                                                             '  each path component is its own walk -- readNextSector() bounds it against a cyclic chain
@@ -11393,7 +11469,12 @@ PRI searchDirectoryFor(name_ptr, p_stored) : bFound | p_name_83, p_entry, idx, s
           search_io_status := clus_status
           bFound := false
           quit
-        if firstCluster() == 0                                                                    '  a first-level '..' holds 0 for the root, wherever the root's cluster is
+        if BYTE[name_ptr] <> $00 AND (attributes() & ATTR_DIRECTORY) == 0                         '  a file is no directory to go on into: the path names nothing, and no slot is minted
+          bFound := false
+          entry_sector := 0
+          entry_offset := 0
+          quit
+        if firstCluster() == 0                                                                   '  a first-level '..' holds 0 for the root, wherever the root's cluster is
           n_sec := root_sec
         elseif clus_status == SUCCESS
           n_sec := clus2sec(firstCluster())                                                       '   set n_sec to 1st sector of 1st cluster of file
@@ -11463,7 +11544,9 @@ PRI findEntryForModify(p_path, protect_mask, options) : status | bFound
 ' be changed. The checks run in this order and the first that applies decides: the last
 ' component is "." or ".." (E_INVALID_PARAM; those entries belong to the directory itself,
 ' and nothing is searched for), the entry is not there (E_FILE_NOT_FOUND, or the search's own
-' code when the directory could not be read), it carries an attribute in protect_mask
+' code when the directory could not be read), the path ends on "." or ".." followed by "/"
+' ("./", "SUB/../"), so that what it resolves to is a directory with no entry on the card or
+' a ".." entry (E_INVALID_PARAM, as for "." and ".."), it carries an attribute in protect_mask
 ' (E_FILE_PROTECTED), a handle has it open (E_FILE_OPEN). On SUCCESS the entry is in
 ' entry_buffer, entry_sector/entry_offset name it and search_parent_sec names its directory.
 '
@@ -11489,6 +11572,8 @@ PRI findEntryForModify(p_path, protect_mask, options) : status | bFound
     if NOT bFound OR ((options & MODIFY_FILES_ONLY) AND (attributes() & (ATTR_HIDDEN | ATTR_SYSTEM | ATTR_VOLUME_ID | ATTR_DIRECTORY)) <> 0)
       DEBUG[CH_DIR]("  [findEntryForModify] Entry not found: ", zstr_(p_path))
       status := (search_io_status < 0) ? search_io_status : E_FILE_NOT_FOUND
+    elseif entry_sector == 0 OR isDotEntryName(@entry_buffer)
+      status := E_INVALID_PARAM                                                 ' "./" or "../": a dot component before a trailing "/" names no entry that may change
     elseif attributes() & protect_mask
       DEBUG[CH_DIR]("  [findEntryForModify] Refused: the entry is protected")
       status := E_FILE_PROTECTED
@@ -11687,8 +11772,9 @@ PRI checkDirGrowth() : status | clus, next_clus, count, limit_entries
 ' not once that would make it larger than 65,536 entries (fatgen103: "a FAT file system
 ' driver must not allow a directory ... to be larger than 65,536 * 32 (2,097,152) bytes").
 ' The directory is the one whose first sector is search_parent_sec, and its size is its
-' chain's length in clusters, counted from the first cluster; a chain that visits more
-' clusters than the volume has is cyclic and is refused.
+' chain's length in clusters, counted from the first cluster; a chain that reaches more
+' clusters than a directory may hold (maxDirClusters()) is cyclic, or larger than any
+' directory the specification allows, and is refused.
 '
 ' The limit is on the directory's SIZE, so a directory that already holds exactly the limit
 ' may still be filled: this refuses only the cluster that would take it past. The caller
@@ -11696,7 +11782,7 @@ PRI checkDirGrowth() : status | clus, next_clus, count, limit_entries
 ' (E_DIR_FULL).
 '
 ' @returns status - SUCCESS when a cluster may be added, E_DIR_FULL when it may not, the
-'                   FAT read's own code, or E_BAD_CHAIN for a cyclic chain
+'                   FAT read's own code, or E_BAD_CHAIN for a cyclic or over-long chain
 ' @local clus - Cluster whose link is being read
 ' @local next_clus - chainNext() result: the next cluster, END_OF_CHAIN, or an error code
 ' @local count - Clusters in the chain so far
@@ -11717,7 +11803,7 @@ PRI checkDirGrowth() : status | clus, next_clus, count, limit_entries
       quit
     if next_clus == END_OF_CHAIN
       quit
-    if ++count +> maxChainClusters()
+    if ++count +> maxDirClusters()
       status := E_BAD_CHAIN
       quit
     clus := next_clus
@@ -11805,9 +11891,43 @@ PRI maxChainClusters() : limit
 ' Falls back to MAX_ROOT_CHAIN_CLUS when total_clusters is not yet known (no mount), so a
 ' caller can never be handed a zero ceiling that refuses its very first hop.
 '
+' A directory's chain has a far tighter bound, maxDirClusters(), which the directory walks use.
+'
 ' @returns limit - Maximum legitimate cluster count for one chain on the mounted volume
 
   limit := (total_clusters > 0) ? total_clusters : MAX_ROOT_CHAIN_CLUS
+
+PRI maxDirClusters() : limit | per_clus
+' Ceiling on how many clusters a DIRECTORY's chain may hold: the clusters MAX_DIR_ENTRIES
+' entries fill (fatgen103: no directory is larger than 65,536 * 32 = 2,097,152 bytes),
+' rounded up to a whole cluster, and never more than maxChainClusters(). That is 4,096
+' clusters of one sector, 512 of 8 sectors and 32 of 128 sectors: 2 MiB of directory
+' sectors at most, whatever the cluster size.
+'
+' *** A DIRECTORY WALK BOUNDED BY THE VOLUME IS TOO LONG. *** On a cyclic directory chain a
+' walk capped at maxChainClusters() reads every sector of every cluster it laps until it has
+' visited as many clusters as the volume has: a two-cluster cycle in the root of a large
+' volume keeps findVolumeLabel(), and with it mount(), reading for hours. A directory chain
+' longer than this one is not a directory the specification allows and not one this driver
+' writes (checkDirGrowth() refuses the cluster that would take a directory past
+' MAX_DIR_ENTRIES), so every directory walker stops there instead, with E_BAD_CHAIN, and
+' file chains keep the volume's bound. Each walker counts the links it follows (or, in
+' checkDirGrowth(), the clusters it has reached) and refuses only once that count is above
+' this limit; a legal directory holds at most limit clusters and so at most limit - 1 links,
+' and is walked whole.
+'
+' Falls back to maxChainClusters() while sec_per_clus is not known (no mount). The result is
+' at least 1, since MAX_DIR_ENTRIES entries fill at least one cluster and maxChainClusters()
+' is never 0.
+'
+' @returns limit - Most clusters one directory's chain may hold on the mounted volume
+' @local per_clus - Directory entries one cluster holds
+
+  limit := maxChainClusters()
+  per_clus := sec_per_clus * DIR_ENTRIES_PER_SECTOR
+  if per_clus > 0
+    if (MAX_DIR_ENTRIES + per_clus - 1) / per_clus < limit
+      limit := (MAX_DIR_ENTRIES + per_clus - 1) / per_clus
 
 #ifdef SD_INCLUDE_TEST_HOOKS
 PRI classifyChainLink(link) : verdict
@@ -12033,6 +12153,14 @@ PRI commitFatSector(fat_sector, free_delta) : status
 ' changed whether or not the FAT2 write that follows lands. A FAT1 failure returns before
 ' the count is touched. A count of $FFFF_FFFF means no count is tracked and is left alone.
 '
+' *** A COUNT THE CHANGE WOULD TAKE OUT OF RANGE BECOMES UNKNOWN. *** The count started from
+' the FSInfo sector, which is only the last count the previous driver knew (fatgen103: "not
+' necessarily correct"). If it was low or high, applying free_delta can take it below 0 or
+' above total_clusters, and FSI_Free_Count may hold neither: it is at most the volume's
+' cluster count, or $FFFF_FFFF for unknown. So such a count is set to $FFFF_FFFF, exactly
+' as the mount treats an out-of-range FSInfo count: no later change moves it, and
+' updateFSInfo() does not write the FSInfo sector again, which keeps the count it held last.
+'
 ' @param fat_sector - The sector's index within a FAT copy (cluster >> 7 for a cluster's cell)
 ' @param free_delta - Change to the free cluster count once FAT1 holds the sector: negative
 '                    for clusters now in use, positive for clusters now free, 0 for a link
@@ -12044,6 +12172,8 @@ PRI commitFatSector(fat_sector, free_delta) : status
     return
   if fsi_free_count <> $FFFF_FFFF
     fsi_free_count += free_delta
+    if fsi_free_count < 0 OR fsi_free_count > total_clusters
+      fsi_free_count := $FFFF_FFFF
   if (status := writeSector(fat2_sec + fat_sector, BUF_FAT)) < 0
     DEBUG[CH_SECTOR]("  [commitFatSector] FAT2 write FAILED at sector ", udec_(fat_sector))
 
@@ -12286,21 +12416,25 @@ PRI readNextSector(buf_type) : status | cluster, contents, rd_status
 ' hold -- stale content from the previous sector, or the zeros written on the
 ' end-of-chain path -- as real directory entries.
 '
-' *** THE HOP CAP HERE IS THE BOUND FOR FOUR CALLER LOOPS AT ONCE. *** searchDirectory(),
-' checkDirectoryEmpty(), do_readdir() and findVolumeLabel() each scan a directory with an
-' unbounded `repeat` whose only content-based exit is a $00 terminator entry. Past a real
-' end of chain that exit always arrives, because the block below serves ZEROS. On a CYCLIC
+' *** THE HOP CAP HERE IS THE BOUND FOR EVERY CALLER'S LOOP. *** Every caller walks a
+' directory. searchDirectory(), checkDirectoryEmpty(), do_readdir() and findVolumeLabel()
+' each scan one with an unbounded `repeat` whose only content-based exit is a $00 terminator
+' entry, and findRootFreeSlot() one whose only content-based exit is a free slot. Past a real end of
+' chain that exit always arrives, because the block below serves ZEROS. On a CYCLIC
 ' directory chain it never arrives: the same clusters are re-served forever, and once their
 ' FAT sector is cached the walk stops touching the card and spins in pure Spin2, so the
 ' worker never publishes pb_status and the caller sleeps in WAITATN permanently. Bounding
-' the hop -- the one thing all four share -- fixes all four, and E_BAD_CHAIN is negative so
-' every one of them already has a path that stops on it. Every caller that seeds n_sec must
+' the hop -- the one thing they all share -- stops every one of them, and E_BAD_CHAIN is
+' negative so every one already has a path that stops on it (markLfnRun(), which walks a
+' bounded number of entries, stops on it too). The bound is a directory's, maxDirClusters(),
+' not the volume's: a cyclic chain is then given up within one cluster past the 2 MiB of the
+' largest legal directory, not after as many clusters as the volume has. Every caller that seeds n_sec must
 ' zero n_chain_hops at the same place; the counter is per-walk, exactly as n_sec is.
 '
 ' @param buf_type - Buffer type: BUF_DIR, BUF_FAT, or BUF_DATA
 ' @returns status - SUCCESS on success, E_BAD_CHAIN when the walk has already hopped
-'                   through more clusters than the volume HAS (a cycle, not a long
-'                   directory -- see maxChainClusters()) or when the cluster's FAT link is not
+'                   through more clusters than a directory may hold (a cycle, or a chain
+'                   no directory may have -- see maxDirClusters()) or when the cluster's FAT link is not
 '                   a cluster of the volume, END_OF_CHAIN (positive, so `< 0` error
 '                   checks are unaffected) when the chain ended and zeros were
 '                   served, the read's own card-level code if a FAT or data read failed
@@ -12335,9 +12469,9 @@ PRI readNextSector(buf_type) : status | cluster, contents, rd_status
             bytefill(@buf, 0, SECTOR_SIZE)
             sec_in_buf := -1
         status := END_OF_CHAIN
-      elseif ++n_chain_hops +> maxChainClusters()
-        ' A CYCLE, NOT A LONG DIRECTORY. The chain has now visited more clusters than
-        ' the volume has, which a chain that links each cluster once cannot do.
+      elseif ++n_chain_hops +> maxDirClusters()
+        ' A CYCLE, OR A CHAIN NO DIRECTORY MAY HAVE. The walk has now followed more links
+        ' than the largest directory the specification allows has clusters (see maxDirClusters()).
         ' Refuse the hop and report it: n_sec is left on the last real sector, nothing is
         ' served, and the caller's loop exits on the negative status it already tests.
         DEBUG[CH_SECTOR]("  [readNextSector] chain hop cap at cluster ", udec_(cluster))
@@ -15313,9 +15447,11 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
   '    re-derives it. That is E_METADATA_PROTECTED, and unmounting lifts it.
   '  - FILESYSTEM TIER: nobody named this sector, it was COMPUTED -- so arriving here means
   '    a chain walk produced an address it cannot have produced legitimately. That is
-  '    E_BAD_CHAIN, unchanged. (Whether that code survives to the caller is a separate question,
-  '    not settled here -- every filesystem-tier call site still
-  '    flattens it to E_IO_ERROR today.)
+  '    E_BAD_CHAIN. The filesystem-tier callers hand writeSector()'s status on as it is,
+  '    none substitutes E_IO_ERROR for it: flushHandleBuffer() returns it and latches it in
+  '    the handle's sticky error, do_write_h() records it with setHandleError() and returns
+  '    it when nothing was written, and do_write_h()'s own data-region guard refuses a
+  '    target below data_sec with the same E_BAD_CHAIN before writeSector() is reached.
   '
   ' *** THE TIER IS NOT INFERABLE FROM buf_type: filesystem-tier writes use BUF_DATA too
   ' (flushHandleBuffer, updateFSInfo, copyClusterData). *** The raw dispatch marks itself.
