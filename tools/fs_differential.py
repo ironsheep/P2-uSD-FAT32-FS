@@ -51,7 +51,9 @@ import os
 import re
 import sys
 
-LINE_RE = re.compile(r"DIFF\|([A-Z0-9-]+)\|([^|]*)\|(-?\d+)\|\$([0-9A-Fa-f_]+)\|;")
+# The debugger's sdec_() groups a value of 1_000 or more in threes with underscores, so the
+# decimal field takes that form as well as plain digits.
+LINE_RE = re.compile(r"DIFF\|([A-Z0-9-]+)\|([^|]*)\|(-?\d+(?:_\d{3})*)\|\$([0-9A-Fa-f_]+)\|;")
 MARK_RE = re.compile(r"DIFF\|")
 EXIT_OK = 0
 EXIT_DIFF = 1
@@ -80,7 +82,7 @@ def parse(text, label):
         key0 = (tag, name)
         occurrence = seen.get(key0, 0)
         seen[key0] = occurrence + 1
-        records[(tag, name, occurrence)] = (int(value), digest.replace("_", "").upper())
+        records[(tag, name, occurrence)] = (int(value.replace("_", "")), digest.replace("_", "").upper())
         if tag == "START":
             starts += 1
         if tag == "END":
@@ -338,6 +340,10 @@ def selftest():
          synthetic(variant({("FREE", "end"): (990, 0), ("FAT1", "all-sectors"): (64, 0x99990000)})),
          [entry("cause", "FREE", "*", ["value"], required=True),
           entry("effect", "FAT1", "*", ["hex"], gate="cause")], EXIT_OK),
+        ("a value grouped by the debugger equals the same value ungrouped", equal,
+         equal.replace("|1000|", "|1_000|", 1), [], EXIT_OK),
+        ("a grouped value that differs must fail", equal,
+         equal.replace("|1000|", "|1_001|", 1), [], EXIT_DIFF),
         ("truncated line is unusable input", equal,
          equal.replace("|$0000_0000|;", "|$0000", 1), [], EXIT_BAD_INPUT),
         ("missing END line is unusable input", equal,
