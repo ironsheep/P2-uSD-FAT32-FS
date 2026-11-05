@@ -8,6 +8,7 @@
       "name": "LATESUB",
       "fields": ["hex"],
       "required": true,
+      "required_unless": "latesub-cut-out-by-misfire",
       "reason": "LATESUB is made while BIGDIR is two clusters long and every earlier slot is taken, so its entry sits in BIGDIR's second cluster. The pre-change driver wrote that cluster into '..'; the changed one writes BIGDIR's first. The digest of LATESUB's own cluster differs in that entry; it also differs in the '.' entry, because LATESUB's own cluster number is lower by the empty files made before it (see lazy-first-cluster-dir-bigdir). Nothing in the script follows that '..'."
     },
     {
@@ -71,8 +72,9 @@
       "name": "FAT1",
       "fields": ["value"],
       "required": true,
-      "constrain": {"expect": "line_new", "tag": "INFO", "name": "empties-alive", "every_line": true, "sign": "positive"},
-      "reason": "FAT1 shows the clusters in use. Every file and directory that is not an empty file uses the same number of clusters in both runs, so the pre-change run has exactly one more per empty file still alive when the card is digested (a deleted empty file's cluster was freed again). The script counts those files itself (INFO empties-alive). A directory extension that the pre-change driver wrongly makes (extend-misfire-listing) would change this by a further cluster and fail this entry."
+      "constrain": {"expect": "line_old", "tag": "INFO", "name": "empties-alive", "every_line": true, "sign": "positive",
+                    "plus": [{"fired": "extend-misfire-listing", "clusters": 1}]},
+      "reason": "FAT1 shows the clusters in use. Every file and directory that is not an empty file uses the same number of clusters in both runs, so the pre-change run has exactly one more per empty file still alive when the card is digested (a deleted empty file's cluster was freed again). The script counts those files itself; the count that matters is the pre-change run's own (INFO empties-alive in the OLD transcript), because it is that run that spent a cluster on each. A directory extension that the pre-change driver wrongly makes (extend-misfire-listing) allocates exactly one more cluster (prepareEntrySlot grows by one allocateCluster), so that one cluster is added to the demand when, and only when, that entry fired."
     },
     {
       "id": "free-space-real-clusters",
@@ -91,8 +93,9 @@
       "name": "after-deletes",
       "fields": ["value"],
       "required": true,
-      "constrain": {"expect": "line_new", "tag": "INFO", "name": "free-delta-sectors", "every_line": true},
-      "reason": "Two changes act on this count. The pre-change count includes the spare FAT cells (more free, by the spare cells times the sectors per cluster) and the pre-change driver has spent a cluster on each empty file still alive (less free, by the same number of clusters times the sectors per cluster). The script reports the net as INFO free-delta-sectors, from its own count of the empty files and the spare cells it worked out from the boot sector; the two counts must differ by exactly that, whatever its sign. If the spare cells equal the empty files alive the count does not differ and this entry reports the prediction absent: INFO free-delta-sectors is then 0 and the run shows neither change."
+      "constrain": {"expect": "line_old", "tag": "INFO", "name": "free-delta-sectors", "every_line": true,
+                    "plus": [{"fired": "extend-misfire-listing", "clusters": -1}], "unit": "sectors"},
+      "reason": "Two changes act on this count. The pre-change count includes the spare FAT cells (more free, by the spare cells times the sectors per cluster) and the pre-change driver has spent a cluster on each empty file still alive (less free, by the same number of clusters times the sectors per cluster). The pre-change run reports the net as INFO free-delta-sectors, from its own count of the empty files and the spare cells it worked out from the boot sector, so the demand is read from the OLD transcript, whatever its sign. A directory extension the pre-change driver wrongly makes (extend-misfire-listing) spends one more cluster (prepareEntrySlot grows by one allocateCluster) that the script's count does not know: when, and only when, that entry fired, one cluster times the sectors per cluster is subtracted from the demand. If the spare cells equal the empty files alive and nothing else acts, the count does not differ and this entry reports the prediction absent."
     },
     {
       "id": "free-space-lazy-end",
@@ -101,7 +104,8 @@
       "name": "end",
       "fields": ["value"],
       "required": true,
-      "constrain": {"expect": "line_new", "tag": "INFO", "name": "free-delta-sectors", "every_line": true},
+      "constrain": {"expect": "line_old", "tag": "INFO", "name": "free-delta-sectors", "every_line": true,
+                    "plus": [{"fired": "extend-misfire-listing", "clusters": -1}], "unit": "sectors"},
       "reason": "As free-space-lazy-after-deletes: no empty file is made or deleted between the two counts, and the file made in between (AFTER.DAT) holds data and costs the same in both runs."
     },
     {
@@ -112,8 +116,9 @@
       "fields": ["value"],
       "required": false,
       "only_if_fired": "free-space-real-clusters",
-      "constrain": {"expect": "line_new", "tag": "INFO", "name": "free-delta-cells", "every_line": true},
-      "reason": "If the free count the driver keeps is written back to FSInfo, the stored count (in clusters) differs by exactly the spare cells minus the empty files still alive (INFO free-delta-cells, the script's own figure)."
+      "constrain": {"expect": "line_old", "tag": "INFO", "name": "empties-alive", "every_line": true, "scale": -1,
+                    "plus": [{"fired": "extend-misfire-listing", "clusters": -1}]},
+      "reason": "FSInfo's free count is kept only by allocations and frees; freeSpace() reads the FAT and never writes it, so the spare FAT cells play no part here. The pre-change driver allocated one cluster for each empty file still alive when the card is digested, which the changed one does not, so the pre-change count is lower by that many clusters (INFO empties-alive in the OLD transcript, the run that spent them). A directory extension the pre-change driver wrongly makes (extend-misfire-listing) allocates one more cluster: when, and only when, that entry fired, one is subtracted again."
     },
     {
       "id": "fsinfo-next-free",
@@ -184,6 +189,75 @@
       "required": false,
       "only_if_fired": "extend-misfire-listing",
       "reason": "BIGDIR's chain and its second cluster change."
+    },
+    {
+      "id": "extend-misfire-delete-steps",
+      "fix": "a create grows a directory only when the free slot is the last of the chain's last cluster",
+      "tag": "STEP",
+      "name": "deleteFile FILE*.TXT",
+      "fields": ["value"],
+      "required": false,
+      "only_if_fired": "extend-misfire-listing",
+      "reason": "The empty files of BIGDIR are named FILEnnnn.TXT. One whose entry the misfire cut out of the directory cannot be found by the pre-change run's deleteFile, which returns a different code than the changed run's. The script decrements its empties-alive count only on a successful delete, so each such step moves INFO empties-alive (extend-misfire-empties-alive). This entry sits before the catch-all extend-misfire-steps so that these steps are counted here."
+    },
+    {
+      "id": "extend-misfire-empties-alive",
+      "fix": "a create grows a directory only when the free slot is the last of the chain's last cluster",
+      "tag": "INFO",
+      "name": "empties-alive",
+      "fields": ["value"],
+      "required": false,
+      "required_if_fired": "extend-misfire-delete-steps",
+      "only_if_fired": "extend-misfire-delete-steps",
+      "constrain": {"expect": "fired_count", "of": "extend-misfire-delete-steps"},
+      "reason": "The script counts a delete only when it succeeded, so the pre-change run, whose delete of an empty file failed, still counts that file alive. The count is higher by exactly the number of delete steps that differ (extend-misfire-delete-steps); if such a step differs the count must differ, and with no such step it may not."
+    },
+    {
+      "id": "extend-misfire-free-delta-cells",
+      "fix": "a create grows a directory only when the free slot is the last of the chain's last cluster",
+      "tag": "INFO",
+      "name": "free-delta-cells",
+      "fields": ["value"],
+      "required": false,
+      "required_if_fired": "extend-misfire-delete-steps",
+      "only_if_fired": "extend-misfire-delete-steps",
+      "constrain": {"expect": "fired_count", "of": "extend-misfire-delete-steps", "scale": -1},
+      "reason": "The line is the spare FAT cells minus empties-alive, and the spare cells are the same in both runs, so it is lower in the pre-change run by exactly the extra empty files it counts alive: the number of differing delete steps."
+    },
+    {
+      "id": "extend-misfire-free-delta-sectors",
+      "fix": "a create grows a directory only when the free slot is the last of the chain's last cluster",
+      "tag": "INFO",
+      "name": "free-delta-sectors",
+      "fields": ["value"],
+      "required": false,
+      "required_if_fired": "extend-misfire-delete-steps",
+      "only_if_fired": "extend-misfire-delete-steps",
+      "constrain": {"expect": "fired_count", "of": "extend-misfire-delete-steps", "scale": -1, "unit": "sectors"},
+      "reason": "The same figure as free-delta-cells, in sectors: lower by the number of differing delete steps times the sectors per cluster."
+    },
+    {
+      "id": "latesub-cut-out-by-misfire",
+      "fix": "a create grows a directory only when the free slot is the last of the chain's last cluster",
+      "tag": "DIR",
+      "name": "LATESUB",
+      "fields": ["presence"],
+      "presence": "new_only",
+      "required": false,
+      "only_if_fired": "extend-misfire-listing",
+      "reason": "LATESUB's entry sits in BIGDIR's second cluster. The pre-change run cut that cluster out of the chain (extend-misfire-listing), so the program's directory walk never reaches LATESUB and prints no line for it; the changed run prints one. Only a line missing from the OLD run is named here: a line that vanishes from the changed run is not."
+    },
+    {
+      "id": "extend-misfire-region-count",
+      "fix": "a create grows a directory only when the free slot is the last of the chain's last cluster",
+      "tag": "END",
+      "name": "script",
+      "fields": ["hex"],
+      "required": false,
+      "required_if_fired": "latesub-cut-out-by-misfire",
+      "only_if_fired": "latesub-cut-out-by-misfire",
+      "constrain": {"expect": "fired_count", "of": "latesub-cut-out-by-misfire", "scale": -1, "field": "hex"},
+      "reason": "The END line's hex field is the number of region lines the program printed (regionCount). Each region line only the changed run printed (latesub-cut-out-by-misfire) makes the pre-change run's count lower by one."
     },
     {
       "id": "extend-misfire-steps",

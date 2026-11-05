@@ -20,16 +20,33 @@ Each difference must then be named by an entry of the expected-differences manif
     tag           line tag the entry covers
     name          glob over the line name (default "*")
     fields        what may differ: "value", "hex", "presence" (a line only one run has)
+    presence      optional, with "presence" in fields: "new_only" (the line is absent in OLD
+                  and present in NEW; a line that vanishes from NEW is not explained) or
+                  "old_only"
     required      true: the difference MUST appear, or the entry's prediction failed
+    required_unless  id of another entry; the entry is not required when that one fired
+                  (the line it predicts does not exist in the run that cut it out)
+    required_if_fired  id of another entry; the entry is required when that one fired
     only_if_fired id of another entry; this one explains a difference only when that one
                   explained at least one (a consequence that is allowed only with its cause)
     constrain     optional: the size of the difference, not only its existence. An object
                   with
                     expect   "line_new": old minus new must equal the value of the INFO-style
                                          line (tag, name) in the NEW transcript, or
+                             "line_old": ... in the OLD transcript, or
                              "line_delta": old minus new must equal old minus new of the
-                                         line (tag, name) in the two transcripts
-                    tag, name   the reference line
+                                         line (tag, name) in the two transcripts, or
+                             "fired_count": the number of differences entry `of` explained
+                    tag, name   the reference line (not for fired_count)
+                    scale       optional integer the base amount is multiplied by (default 1)
+                    plus        optional list of {"fired": id, "clusters": n}: n clusters are
+                                added to the demand, but only when entry id fired. The
+                                clusters of plus and of fired_count are counts of clusters
+                    unit        "cells" (default) or "sectors": with "sectors" the cluster
+                                counts (plus terms, fired_count) are multiplied by INFO
+                                sectors-per-cluster. A line base is already in its own unit
+                    field       "value" (default) or "hex": which field of the line is held
+                                to the demand
                     every_line  true: EVERY line of the entry's tag and name pattern present
                                 in both transcripts must differ by exactly that amount (so a
                                 line that does not differ fails when the others do)
@@ -117,9 +134,27 @@ def differences(old, new):
 
 def explains(entry, diff):
     tag, name, _occurrence = diff["key"]
-    return (entry["tag"] == tag
+    if not (entry["tag"] == tag
             and fnmatch.fnmatchcase(name, entry.get("name", "*"))
-            and diff["fields"] <= set(entry["fields"]))
+            and diff["fields"] <= set(entry["fields"])):
+        return False
+    if "presence" in diff["fields"]:
+        direction = entry.get("presence")
+        if direction == "new_only" and diff["old"] is not None:
+            return False
+        if direction == "old_only" and diff["new"] is not None:
+            return False
+    return True
+
+
+def is_required(entry, fired):
+    """An entry's prediction must appear when it is required, unless the entry named by
+    required_unless fired, or when the entry named by required_if_fired fired."""
+    if entry.get("required"):
+        waiver = entry.get("required_unless")
+        return not (waiver is not None and fired.get(waiver, 0) > 0)
+    cause = entry.get("required_if_fired")
+    return cause is not None and fired.get(cause, 0) > 0
 
 
 def attribute(manifest, diffs):
@@ -150,15 +185,41 @@ def show(value):
     return "%d $%s" % value
 
 
-def expected_delta(constrain, old, new):
-    """The old-minus-new value a constrained entry demands, or None when its reference line
-    is missing from a transcript it needs."""
-    ref = (constrain["tag"], constrain["name"], 0)
-    if constrain["expect"] == "line_new":
-        return new[ref][0] if ref in new else None
-    if constrain["expect"] == "line_delta":
-        return old[ref][0] - new[ref][0] if ref in old and ref in new else None
-    return None
+def expected_delta(constrain, old, new, fired):
+    """The old-minus-new amount a constrained entry demands, or None when a line it needs is
+    missing from a transcript. The plus terms count only for entries that fired."""
+    kind = constrain["expect"]
+    scale = constrain.get("scale", 1)
+    clusters = 0
+    if kind == "fired_count":
+        base = 0
+        clusters = fired.get(constrain["of"], 0) * scale
+    else:
+        ref = (constrain["tag"], constrain["name"], 0)
+        if kind == "line_new":
+            base = new[ref][0] * scale if ref in new else None
+        elif kind == "line_old":
+            base = old[ref][0] * scale if ref in old else None
+        elif kind == "line_delta":
+            base = (old[ref][0] - new[ref][0]) * scale if ref in old and ref in new else None
+        else:
+            base = None
+        if base is None:
+            return None
+    for term in constrain.get("plus", []):
+        if fired.get(term["fired"], 0) > 0:
+            clusters += term["clusters"]
+    if constrain.get("unit") == "sectors" and clusters != 0:
+        ref = ("INFO", "sectors-per-cluster", 0)
+        if ref not in old or ref not in new or old[ref][0] != new[ref][0]:
+            return None
+        clusters *= old[ref][0]
+    return base + clusters
+
+
+def field_of(record, field):
+    """The value, or the hex digest read as a number, of a (value, hex) record."""
+    return record[0] if field == "value" else int(record[1], 16)
 
 
 def check_constraints(manifest, diffs, assigned, fired, old, new, out):
@@ -173,14 +234,16 @@ def check_constraints(manifest, diffs, assigned, fired, old, new, out):
         constrain = entry.get("constrain")
         if constrain is None:
             continue
-        if fired.get(entry["id"], 0) == 0 and not entry.get("required"):
+        if fired.get(entry["id"], 0) == 0 and not is_required(entry, fired):
             continue
-        want = expected_delta(constrain, old, new)
+        want = expected_delta(constrain, old, new, fired)
         if want is None:
             violations += 1
-            out.write("  CONSTRAINT UNCHECKABLE  %s: the reference line %s|%s is missing from a transcript\n"
-                      % (entry["id"], constrain["tag"], constrain["name"]))
+            out.write("  CONSTRAINT UNCHECKABLE  %s: a reference line (%s|%s, or INFO|sectors-per-cluster) "
+                      "is missing from a transcript or differs between them\n"
+                      % (entry["id"], constrain.get("tag", "-"), constrain.get("name", "-")))
             continue
+        field = constrain.get("field", "value")
         sign = constrain.get("sign")
         if sign == "negative" and want >= 0 or sign == "positive" and want <= 0:
             violations += 1
@@ -188,14 +251,14 @@ def check_constraints(manifest, diffs, assigned, fired, old, new, out):
                       % (entry["id"], want, sign))
         checked = []
         for diff in by_index.get(entry["id"], []):
-            if "value" in diff["fields"]:
-                checked.append((diff["key"], diff["old"][0] - diff["new"][0]))
+            if field in diff["fields"]:
+                checked.append((diff["key"], field_of(diff["old"], field) - field_of(diff["new"], field)))
         if constrain.get("every_line"):
             checked = []
             for key in old:
                 if (key[0] == entry["tag"] and fnmatch.fnmatchcase(key[1], entry.get("name", "*"))
                         and key in new):
-                    checked.append((key, old[key][0] - new[key][0]))
+                    checked.append((key, field_of(old[key], field) - field_of(new[key], field)))
         for key, delta in checked:
             if delta != want:
                 violations += 1
@@ -231,7 +294,7 @@ def run(old_text, new_text, manifest, out):
     missing = 0
     for entry in manifest:
         count = fired.get(entry["id"], 0)
-        if entry.get("required") and count == 0:
+        if is_required(entry, fired) and count == 0:
             missing += 1
             out.write("  PREDICTED DIFFERENCE ABSENT  %s (%s): %s\n"
                       % (entry["id"], entry["fix"], entry["reason"]))
@@ -267,24 +330,37 @@ def load_manifest(path):
         ids.add(entry["id"])
         constrain = entry.get("constrain")
         if constrain is not None:
-            if (constrain.get("expect") not in ("line_new", "line_delta")
-                    or "tag" not in constrain or "name" not in constrain
-                    or constrain.get("sign") not in (None, "negative", "positive")):
+            kind = constrain.get("expect")
+            if (kind not in ("line_new", "line_old", "line_delta", "fired_count")
+                    or (kind == "fired_count" and constrain.get("of") is None)
+                    or (kind != "fired_count" and ("tag" not in constrain or "name" not in constrain))
+                    or constrain.get("sign") not in (None, "negative", "positive")
+                    or constrain.get("unit") not in (None, "cells", "sectors")
+                    or constrain.get("field") not in (None, "value", "hex")
+                    or not isinstance(constrain.get("scale", 1), int)):
                 raise BadInput("manifest entry %s has a malformed constrain" % entry["id"])
+        if entry.get("presence") not in (None, "new_only", "old_only"):
+            raise BadInput("manifest entry %s has a malformed presence" % entry["id"])
     for entry in entries:
-        gate = entry.get("only_if_fired")
-        if gate is not None and gate not in ids:
-            raise BadInput("entry %s gates on unknown id %s" % (entry["id"], gate))
+        links = [entry.get("only_if_fired"), entry.get("required_unless"),
+                 entry.get("required_if_fired"), (entry.get("constrain") or {}).get("of")]
+        links += [term.get("fired") for term in (entry.get("constrain") or {}).get("plus", [])]
+        for link in links:
+            if link is not None and link not in ids:
+                raise BadInput("entry %s names unknown id %s" % (entry["id"], link))
     return entries
 
 
 # ---------------------------------------------------------------- self test
 
-def synthetic(lines):
+def synthetic(lines, end=None):
+    """A transcript of (tag, name, value, digest) lines. end, when given, is the END line's
+    (value, digest); by default it is the line count and 0."""
     body = ["DIFF|START|script|0|$0000_0000|;"]
     for tag, name, value, digest in lines:
         body.append("DIFF|%s|%s|%d|$%08X|;" % (tag, name, value, digest))
-    body.append("DIFF|END|script|%d|$0000_0000|;" % len(lines))
+    end_value, end_digest = end if end is not None else (len(lines), 0)
+    body.append("DIFF|END|script|%d|$%08X|;" % (end_value, end_digest))
     return "[2026-11-03T00:00:00.000] Cog1  " + "\n[2026-11-03T00:00:00.001] Cog1  ".join(body) + "\n"
 
 
@@ -305,6 +381,109 @@ def variant(change):
         value, digest = change.get((tag, name), (value, digest))
         lines.append((tag, name, value, digest))
     return lines
+
+
+DEFAULT_MANIFEST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fs_differential_expected.json")
+
+# The shipped manifest's entries that act on a run in which the pre-change driver wrongly
+# extends a directory; the cases below run against these, not against copies of them
+MISFIRE_IDS = ("lazy-first-cluster-fat-used", "free-space-real-clusters",
+               "free-space-lazy-after-deletes", "free-space-lazy-end", "fsinfo-free-count",
+               "extend-misfire-listing", "extend-misfire-seclive", "extend-misfire-delete-steps",
+               "extend-misfire-empties-alive", "extend-misfire-free-delta-cells",
+               "extend-misfire-free-delta-sectors", "latesub-cut-out-by-misfire",
+               "extend-misfire-region-count", "dotdot-parent-first-cluster")
+
+
+def scenario(fire=True, latesub="cut", spc=8, spare=100, new_alive=10, **over):
+    """An (old, new) pair of transcripts for a run of the script.
+
+    fire     the pre-change driver extended BIGDIR wrongly: one empty file's delete failed
+             there (so it counts one more alive), its listing lost 6 entries, one extra
+             cluster was allocated
+    latesub  "cut": no LATESUB line in OLD; "both": a line in both, the digest differing;
+             "dropped": a line in OLD, none in NEW
+    over     replaces the old-minus-new amount of one line: fatused, free (both FREE lines),
+             fsi, cells, sectors, alive; or end_plus (NEW's END hex minus OLD's)
+    """
+    old_alive = new_alive + (1 if fire else 0)
+    extra = 1 if fire else 0
+    delta = {"fatused": old_alive + extra,
+             "free": (spare - old_alive - extra) * spc,
+             "fsi": -(old_alive + extra),
+             "cells": -(old_alive - new_alive),
+             "sectors": -(old_alive - new_alive) * spc,
+             "alive": old_alive - new_alive}
+    delta.update({k: v for k, v in over.items() if k in delta})
+    end_plus = over.get("end_plus", {"cut": 1, "both": 0, "dropped": -1}[latesub])
+    delstep = (-40, 0) if fire else (0, 0)
+    seclive = (2, 8) if fire else (8, 8)
+    listing = (20, 26) if fire else (26, 26)
+
+    def pair(tag, name, new_value, key):
+        return ((tag, name, new_value + delta[key], 0), (tag, name, new_value, 0))
+
+    rows = [pair("FATUSED", "FAT1", 18, "fatused"),
+            pair("FREE", "after-deletes", 100000, "free"),
+            pair("FREE", "end", 99000, "free"),
+            pair("FSI", "free-count", 5000, "fsi"),
+            pair("INFO", "free-delta-cells", spare - new_alive, "cells"),
+            pair("INFO", "free-delta-sectors", (spare - new_alive) * spc, "sectors"),
+            pair("INFO", "empties-alive", new_alive, "alive")]
+    old = [("INFO", "sectors-per-cluster", spc, 0), ("INFO", "spare-fat-sectors", spare * spc, 0),
+           ("FREE", "start", 5000000 + spare * spc, 0),
+           ("STEP", "deleteFile FILE0001.TXT", delstep[0], 0),
+           ("LIST", "/BIGDIR", listing[0], 0), ("SECLIVE", "BIGDIR", seclive[0], 0)]
+    new = [("INFO", "sectors-per-cluster", spc, 0), ("INFO", "spare-fat-sectors", spare * spc, 0),
+           ("FREE", "start", 5000000, 0),
+           ("STEP", "deleteFile FILE0001.TXT", delstep[1], 0),
+           ("LIST", "/BIGDIR", listing[1], 0), ("SECLIVE", "BIGDIR", seclive[1], 0)]
+    for old_row, new_row in rows:
+        old.append(old_row)
+        new.append(new_row)
+    if latesub in ("both", "dropped"):
+        old.append(("DIR", "LATESUB", 1, 0xA))
+    if latesub in ("both", "cut"):
+        new.append(("DIR", "LATESUB", 1, 0xB))
+    return (synthetic(old, end=(114, 14)), synthetic(new, end=(114, 14 + end_plus)))
+
+
+def misfire_cases():
+    shipped = {entry["id"]: entry for entry in load_manifest(DEFAULT_MANIFEST)}
+    manifest = [entry for ident, entry in shipped.items() if ident in MISFIRE_IDS]
+    cases = []
+
+    def add(title, pair, expected):
+        cases.append((title, pair[0], pair[1], manifest, expected))
+
+    add("misfire: every cluster counted, LATESUB cut out", scenario(), EXIT_OK)
+    add("no misfire: no extra cluster, LATESUB in both", scenario(fire=False, latesub="both"), EXIT_OK)
+    add("misfire, LATESUB present in both runs", scenario(latesub="both"), EXIT_OK)
+    add("misfire: FATUSED one cluster too high", scenario(fatused=10 + 1 + 1 + 1), EXIT_DIFF)
+    add("misfire: FATUSED one cluster too low (no extra)", scenario(fatused=10 + 1 + 1 - 1), EXIT_DIFF)
+    add("no misfire: FATUSED with a misfire cluster", scenario(fire=False, latesub="both", fatused=10 + 1),
+        EXIT_DIFF)
+    add("no misfire: FATUSED one low", scenario(fire=False, latesub="both", fatused=10 - 1), EXIT_DIFF)
+    add("misfire: FREE one cluster short (no extra)", scenario(free=(100 - 11) * 8), EXIT_DIFF)
+    add("misfire: FREE one cluster over", scenario(free=(100 - 13) * 8), EXIT_DIFF)
+    add("no misfire: FREE carrying an extra cluster", scenario(fire=False, latesub="both", free=(100 - 10 - 1) * 8),
+        EXIT_DIFF)
+    add("misfire: FSI with the spare term (old demand)", scenario(fsi=100 - 10), EXIT_DIFF)
+    add("misfire: FSI positive by the old count", scenario(fsi=11 + 1), EXIT_DIFF)
+    add("misfire: FSI without the extra cluster", scenario(fsi=-11), EXIT_DIFF)
+    add("no misfire: FSI with an extra cluster", scenario(fire=False, latesub="both", fsi=-11), EXIT_DIFF)
+    add("empties-alive differing with no delete step",
+        scenario(fire=False, latesub="both", alive=1, cells=-1, sectors=-8), EXIT_DIFF)
+    add("delete step differs but empties-alive does not", scenario(alive=0, cells=0, sectors=0), EXIT_DIFF)
+    add("empties-alive differing by two for one step", scenario(alive=2), EXIT_DIFF)
+    add("free-delta-cells off by one", scenario(cells=-2), EXIT_DIFF)
+    add("free-delta-sectors off by a cluster", scenario(sectors=-16), EXIT_DIFF)
+    add("LATESUB missing from OLD with no misfire", scenario(fire=False, latesub="cut"), EXIT_DIFF)
+    add("LATESUB present in OLD, gone from NEW", scenario(latesub="dropped"), EXIT_DIFF)
+    add("END hex differing by two", scenario(end_plus=2), EXIT_DIFF)
+    add("END hex differing with LATESUB in both", scenario(latesub="both", end_plus=1), EXIT_DIFF)
+    add("END hex equal though LATESUB was cut out", scenario(end_plus=0), EXIT_DIFF)
+    return cases
 
 
 def selftest():
@@ -389,6 +568,7 @@ def selftest():
         ("a listing that differs while the live count does not must fail",
          *list_run(10, 16, 8, 8), [list_entry, live_entry], EXIT_DIFF),
     ])
+    cases.extend(misfire_cases())
     failures = 0
     sink = open(os.devnull, "w")
     try:
