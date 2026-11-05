@@ -634,16 +634,24 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     sd.clearTestErrors()
     sd.deleteFile(@crossA)
     sd.deleteFile(@crossB)
-    sd.deleteFile(@injFile)                             ' Test 14 leaves INJECT1.BIN; without this the armed
-                                                        ' createFileNew bails E_FILE_EXISTS BEFORE the FAT write
+    sd.deleteFile(@injFile)                             ' Test 14 leaves INJECT1.BIN; without this
+                                                        ' createFileNew bails E_FILE_EXISTS and the write below hits a stale file
     sd.sync()
+    ' createFileNew takes no cluster: the first writeHandle does, and that is the FAT write
+    ' under test. Create first (no injection armed), then arm and write.
+    handle := sd.createFileNew(@injFile)
+    utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $40)
     sd.setTestFailSector(sd.debugGetFatSec(), sd.TF_WRITE)
-    status := sd.createFileNew(@injFile)
+    status := 0                                         ' stays 0 (fails the assertion) if the create itself did not return a handle
+    if handle >= 0
+        status := sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
     errCount := sd.getTestErrorCount()
     sd.clearTestErrors()
+    if handle >= 0
+        sd.closeFileHandle(handle)                      ' always closed, so a failure here cannot cascade into later tests
     sd.deleteFile(@injFile)
     utils.evaluateSubBool(errCount > 0, @"FAT write injection actually fired", true)
-    utils.evaluateSubBool(status < 0, @"createFileNew reports the I/O error", true)
+    utils.evaluateSubBool(status < 0, @"first writeHandle (which allocates the cluster) reports the I/O error", true)
 
     ' Now allocate twice for real. If the failed allocation had been reported as
     ' successful, one of these two files would be reading the other's data.
@@ -1056,6 +1064,12 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     sd.deleteFile(@injFile)
     utils.fillBufferWithPattern(@spanBuffer, BUFFER_SIZE * 2, $6C)
     handle := sd.createFileNew(@injFile)
+    ' A new file owns no cluster: the first writeHandle allocates one, and that FAT write
+    ' would be the "first write" the injection counts. Prime the file (allocate, then flush
+    ' the sector so the buffer is clean and parked on the sector boundary) BEFORE arming.
+    sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
+    sd.syncHandle(handle)
+    sd.clearTestErrors()
     sd.setTestFailWriteAfter(1)                         ' Fail the first sector's flush, after its bytes are counted
     bytesWritten := sd.writeHandle(handle, @spanBuffer, BUFFER_SIZE * 2)
     status := sd.handleError(handle)

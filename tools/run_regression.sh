@@ -317,6 +317,8 @@ while [[ $# -gt 0 ]]; do
             echo "  --timeout-scale <n>  Multiply every per-suite timeout of the roster by n (a whole"
             echo "                     number, 1 or more); printed in the run header. The reformat,"
             echo "                     identify, audit and fsck vehicles keep their own timeouts."
+            echo "                     Above 1 the suites are built with -D RT_SUITE_TIMEOUT_SCALED, which"
+            echo "                     lifts the suite cog's own 600 s observer budget to 24 hours."
             echo "  --only <names>     Run only these suites, in roster order, with the usual reformat"
             echo "                     and audit around each. Names are the suite names without SD_RT_"
             echo "                     and _tests (seek,file_ops); an unknown name is refused with the"
@@ -427,6 +429,13 @@ fi
 if [[ "$MEM_WATCH" == "true" ]]; then
     STACK_FLAG="$STACK_FLAG -D RT_MEM_WATCH"
     STACK_DEFINE_FLAG="$STACK_DEFINE_FLAG -D RT_MEM_WATCH"
+fi
+# --timeout-scale above 1 stretches the harness timeouts, so the suite cog's own 600 s observer
+# budget (isp_rt_utilities SUITE_TIMEOUT_MS) must not end a healthy suite first: the symbol lifts
+# it to 24 hours and leaves the scaled harness timeout as the guard. Suites only, as above.
+if [[ "$TIMEOUT_SCALE" -gt 1 ]]; then
+    STACK_FLAG="$STACK_FLAG -D RT_SUITE_TIMEOUT_SCALED"
+    STACK_DEFINE_FLAG="$STACK_DEFINE_FLAG -D RT_SUITE_TIMEOUT_SCALED"
 fi
 # --diagnostic adds the stress suite's ATN probe arm the same way. The symbol is defined for
 # every suite because the flag is per sweep, not per suite; only SD_RT_stress_tests reads it.
@@ -830,7 +839,7 @@ SUITES+=(
 
 # Layer 5: Basic file I/O
 SUITES+=(
-    "SD_RT_file_ops_tests.spin2:120"
+    "SD_RT_file_ops_tests.spin2:480"            # ~11 freeSpace() scans, each ~10 s (64 GB, 1.9M clusters) to ~14 s (the slowest card read): ~115 s measured on the 64 GB card, ~160 s estimated on the slowest, ~3x that
     "SD_RT_read_write_tests.spin2:180"
     "SD_RT_write_integrity_tests.spin2:180"
     "SD_RT_fatchain_tests.spin2:120"
@@ -858,7 +867,7 @@ SUITES+=(
     "SD_RT_timestamp_tests.spin2:120"
     "SD_RT_stress_tests.spin2:120"
     "SD_RT_async_tests.spin2:120"
-    "SD_RT_defrag_tests.spin2:120"
+    "SD_RT_defrag_tests.spin2:600"              # ~13 freeSpace() scans at ~10 s (64 GB, 1.9M clusters) to ~14 s: reached test 24 at 120 s with the last case and the stop still to run, so ~145 s to ~200 s needed, ~3x that
 )
 
 # Optional: Format (destructive!). 210 s: about 117 s expected and 208 s with every full audit

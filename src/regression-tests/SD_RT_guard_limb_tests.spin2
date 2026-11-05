@@ -433,7 +433,7 @@ PRI guard1bGroup() | handle, bytesWritten, result, status, lazyOrphan, hiddenB, 
 
     if result
         ' The lazy allocation below runs before the forced sector refuses the write, so
-        ' it leaves one cluster lost. sync() publishes the driver's next-free hint, which
+        ' it reserves one cluster that close then returns. sync() publishes the driver's next-free hint, which
         ' names the cluster that allocation is about to take.
         sd.sync()
         lazyOrphan := nextAllocation()
@@ -452,18 +452,26 @@ PRI guard1bGroup() | handle, bytesWritten, result, status, lazyOrphan, hiddenB, 
             utils.startTest(@"handleError() reports E_BAD_CHAIN")
             utils.evaluateSingleValue(sd.handleError(handle), @"handle error", sd.E_BAD_CHAIN)
 
-            sd.closeFileHandle(handle)                                          ' release the slot; see the lost-cluster note below
+            sd.closeFileHandle(handle)                                          ' release the slot; see the note below
 
         ' The refused write still took a real cluster from the FAT: the allocator ran
         ' before the forced sector reached the write loop's floor. Restoring the raw patch
         ' puts the fixture's own cluster back in its entry, so deleting through the front
-        ' door frees that one. The lazily allocated cluster is reached by no entry, and is
-        ' asserted and returned below.
+        ' door frees that one. The lazily allocated cluster was released by the close
+        ' (the file was empty), and is asserted free below.
         utils.startTest(@"Fixture cleanup (restore + delete)")
         utils.evaluateBool(restoreClusterZeroFile(@czFileA), @"restore+delete", true)
 
+        ' The file was still empty at close, so close returned the cluster the refused write
+        ' had reserved (releaseEmptyReservation): nothing is left lost, and there is nothing
+        ' for debugFreeLostCluster() to return (it refuses a cell that already reads free).
         if bLazyLeaked
-            reclaimLostCluster(@"Refused lazy write left exactly the cluster it allocated", lazyOrphan, sd.FAT32_EOC_MARK)
+            utils.startTest(@"Refused lazy write on an empty file: close returns its cluster to free")
+            utils.setCheckCountPerTest(2)
+            debug("  lazily allocated cluster ", udec_(lazyOrphan))
+            utils.evaluateSubValueHex(fatCell(1, lazyOrphan), @"FAT1 cell free", 0)
+            utils.evaluateSubValueHex(fatCell(2, lazyOrphan), @"FAT2 cell free", 0)
+            utils.showSubTestResults()
 
     ' Paired control: identical fixture, injection left disarmed (setTestForceWriteSector
     ' is one-shot and was already consumed above), must succeed.
