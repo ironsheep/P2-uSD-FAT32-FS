@@ -130,6 +130,17 @@ mbBuffer_guard  BYTE    0[utils.GUARD_SIZE]
 vecBuffer       BYTE    0[BUFFER_SIZE]
 cidBuffer       BYTE    0[16]
 
+' FAT[1] as the suite found it, in both FATs, where those FATs start, and a sector buffer used
+' only to read and write them. The tests that exhaust a read's retries make the driver record a
+' disk error in FAT[1] at the unmount; the suite writes the found value back after its last
+' unmount, so the card is handed on as it was handed in.
+fat1Buffer      BYTE    0[BUFFER_SIZE]
+                ALIGNL
+fat1Found       LONG    0[2]
+fatSecFound     LONG    0
+secPerFatFound  LONG    0
+bFat1Found      LONG    FALSE
+
 CON { suite cog }
 
   ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
@@ -176,9 +187,46 @@ PRI runSuiteBody()
 
     runTests()
     sd.unmount()                                        ' ends any session runTests() left mounted, early return included
+    restoreFat1()
     utils.startTest(@"stop() returns SUCCESS")
     utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
     suite_done := 1
+
+PRI saveFat1() | copyIdx
+' Keep FAT[1] from both FATs, read raw while the volume is mounted, and where the FATs start,
+' for restoreFat1(). Leaves bFat1Found FALSE if either read fails, and nothing is restored.
+'
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+
+    fatSecFound := sd.debugGetFatSec()
+    secPerFatFound := sd.debugGetSecPerFat()
+    bFat1Found := TRUE
+    repeat copyIdx from 0 to 1
+        if sd.readSectorRaw(fatSecFound + copyIdx * secPerFatFound, @fat1Buffer) == sd.SUCCESS
+            fat1Found[copyIdx] := LONG[@fat1Buffer + sd.FAT1_CELL_OFFSET]
+        else
+            bFat1Found := FALSE
+
+PRI restoreFat1() | copyIdx
+' Write FAT[1] back in both FATs as saveFat1() found it, by raw read-modify-write of each
+' FAT's first sector. Runs after the last unmount, in raw mode, so no later driver write of
+' FAT[1] follows it. Best effort, as cleanup is: a failure is reported, not scored.
+'
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+
+    ifnot bFat1Found
+        return
+    if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) <> sd.SUCCESS
+        debug("  restoreFat1: the card did not start in raw mode; FAT[1] left as the last unmount wrote it")
+        return
+    repeat copyIdx from 0 to 1
+        if sd.readSectorRaw(fatSecFound + copyIdx * secPerFatFound, @fat1Buffer) == sd.SUCCESS
+            if LONG[@fat1Buffer + sd.FAT1_CELL_OFFSET] <> fat1Found[copyIdx]
+                LONG[@fat1Buffer + sd.FAT1_CELL_OFFSET] := fat1Found[copyIdx]
+                if sd.writeSectorRaw(fatSecFound + copyIdx * secPerFatFound, @fat1Buffer) <> sd.SUCCESS
+                    debug("  restoreFat1: write of FAT", udec_(copyIdx + 1), "'s first sector failed")
+        else
+            debug("  restoreFat1: read of FAT", udec_(copyIdx + 1), "'s first sector failed")
 
 PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, retryAfter, mismatchBefore, mismatchAfter, errCount, bDummyCrcCard, bPatternOk, readStatus, failPath, probeCode, probeCodeUnforced, bNoCmdCrcCard, cardSectors, bCmd23Before, rootSec, bCrcDefaultOn, bExpectCrcOn, writeStatus, retryDelta, diagToken, matchesNew, matchesSeed
 '' Main entry point for CRC validation regression tests
@@ -196,6 +244,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
 
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+    saveFat1()
 
     ' Detect dummy-CRC cards. On these cards (CW_NO_DATA_CRC), the driver
     ' permanently skips read-side CRC validation (the card's CRC is meaningless),

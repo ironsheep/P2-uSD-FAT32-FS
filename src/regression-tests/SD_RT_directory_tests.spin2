@@ -270,6 +270,16 @@ zcNewPath       BYTE    "ZCDIR/ZCNEW.TXT", 0
 dirSectorBuf    BYTE    0[sd.SECTOR_SIZE]
 dirSectorBuf_guard BYTE 0[utils.GUARD_SIZE]
 
+' FAT[1] as the suite found it, in both FATs, and where those FATs start. The groups that fail
+' a transfer on purpose make the driver record a disk error in FAT[1] at the unmount; the
+' suite writes the found value back after its last unmount, so the card is handed on as it
+' was handed in.
+                ALIGNL
+fat1Found       LONG    0[2]
+fatSecFound     LONG    0
+secPerFatFound  LONG    0
+bFat1Found      LONG    FALSE
+
 ' Long-name entry group (LFN): the fixture directories, the files whose long-name entries are
 ' planted raw, and the 11-byte short names those entries belong to
 lfDirName       BYTE    "LFNDIR", 0
@@ -387,11 +397,12 @@ PRI runSuiteBody()
 
     runTests()
     sd.unmount()                                        ' ends any session runTests() left mounted, early return included
+    restoreFat1()
     utils.startTest(@"stop() returns SUCCESS")
     utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
     suite_done := 1
 
-PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, secPerClus, clstrBytes, freeSec, freeClus, needClus, bCwdOk, bAllCreated, bFixtureOk, deleteFails, staleSec
+PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, secPerClus, clstrBytes, freeSec, freeClus, needClus, bCwdOk, bAllCreated, bFixtureOk, deleteFails, staleSec, bSeenA, bSeenB
 '' Main entry point for directory regression tests
 ''
 '' Tests directory creation, navigation, listing, and nested directories
@@ -409,6 +420,7 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytes
 
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+    saveFat1()
 
     ' Show card info
     debug(" ")
@@ -612,12 +624,14 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytes
     utils.startTest(@"Open file with path: /RTDIR1/FILE1.TXT")
     handle := sd.openFileRead(@"/RTDIR1/FILE1.TXT")
     utils.evaluateBool(handle >= 0, @"openFileRead() with path", true)
-    sd.closeFileHandle(handle)
+    if handle >= 0
+        sd.closeFileHandle(handle)
 
     utils.startTest(@"Open nested file: /RTDIR1/SUBDIR1/FILE2.TXT")
     handle := sd.openFileRead(@"/RTDIR1/SUBDIR1/FILE2.TXT")
     utils.evaluateBool(handle >= 0, @"openFileRead() nested path", true)
-    sd.closeFileHandle(handle)
+    if handle >= 0
+        sd.closeFileHandle(handle)
 
     utils.startTest(@"Ensure back at root after path operations")
     status := sd.changeDirectory(@"/")
@@ -628,8 +642,12 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytes
     ' ----------------------------------
     utils.startTestGroup(@"Directory Listing")
 
+    ' Root's other contents depend on what earlier groups left, so the listing is held
+    ' to the two directories this suite made there, by name.
     utils.startTest(@"readDirectory() enumerates entries")
-    fileCount := 0
+    utils.setCheckCountPerTest(2)
+    bSeenA := false
+    bSeenB := false
     idx := 0
     repeat
         pEntry := sd.readDirectory(idx)
@@ -638,17 +656,26 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytes
         pFilename := sd.fileName()
         attrs := sd.attributes()
         debug("  Entry ", udec_(idx), ": [", zstr_(pFilename), "] attr=", uhex_(attrs))
-        fileCount++
+        if strcomp(pFilename, @testDir1)
+            bSeenA := true
+        elseif strcomp(pFilename, @testDir2)
+            bSeenB := true
         idx++
-    utils.evaluateRange(fileCount, @"directory entries found", 2, 100)  ' At least our 2 test dirs
+    utils.evaluateSubBool(bSeenA, @"RTDIR1 listed in root", true)
+    utils.evaluateSubBool(bSeenB, @"RTDIR2 listed in root", true)
+    utils.showSubTestResults()
 
     ' The cd was unasserted: a failure listed ROOT and the >= 2 range passed on
     ' root's own entries, so "subdir entries" was measuring the wrong directory.
+    ' RTDIR1 holds exactly '.', '..', FILE1.TXT and SUBDIR1 here: the cluster-zero group's
+    ' witness file was deleted from it, and that delete is asserted above.
     utils.startTest(@"List subdirectory contents")
-    utils.setCheckCountPerTest(2)
+    utils.setCheckCountPerTest(4)
     status := sd.changeDirectory(@testDir1)
     utils.evaluateSubValue(status, @"cd to the subdirectory being listed", sd.SUCCESS)
     fileCount := 0
+    bSeenA := false
+    bSeenB := false
     idx := 0
     repeat
         pEntry := sd.readDirectory(idx)
@@ -657,10 +684,15 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytes
         pFilename := sd.fileName()
         attrs := sd.attributes()
         debug("  Entry ", udec_(idx), ": [", zstr_(pFilename), "] attr=", uhex_(attrs))
+        if strcomp(pFilename, @testFile1)
+            bSeenA := true
+        elseif strcomp(pFilename, @subDir1)
+            bSeenB := true
         fileCount++
         idx++
-    ' Should have FILE1.TXT and SUBDIR1
-    utils.evaluateSubBool(fileCount >= 2 and fileCount <= 10, @"subdir entries", true)
+    utils.evaluateSubBool(bSeenA, @"FILE1.TXT listed", true)
+    utils.evaluateSubBool(bSeenB, @"SUBDIR1 listed", true)
+    utils.evaluateSubValue(fileCount, @"entries: . .. FILE1.TXT SUBDIR1", 4)
     utils.showSubTestResults()
     sd.changeDirectory(@"/")
 
@@ -706,38 +738,47 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytes
     utils.startTestGroup(@"Directory Boundary Conditions")
 
     ' Test: Deep nesting (5 levels)
+    ' Every cd is asserted: a failed one would create the next level beside the last
+    ' instead of inside it, and that create would still pass.
     utils.startTest(@"Deep nesting - create 5-level directory structure")
+    utils.setCheckCountPerTest(9)
     sd.changeDirectory(@"/")
     status := sd.newDirectory(@deepDir1)
     utils.evaluateSubValue(status, @"create DEEP1", sd.SUCCESS)
-    sd.changeDirectory(@deepDir1)
+    utils.evaluateSubValue(sd.changeDirectory(@deepDir1), @"cd DEEP1", sd.SUCCESS)
     status := sd.newDirectory(@deepDir2)
     utils.evaluateSubValue(status, @"create DEEP2", sd.SUCCESS)
-    sd.changeDirectory(@deepDir2)
+    utils.evaluateSubValue(sd.changeDirectory(@deepDir2), @"cd DEEP2", sd.SUCCESS)
     status := sd.newDirectory(@deepDir3)
     utils.evaluateSubValue(status, @"create DEEP3", sd.SUCCESS)
-    sd.changeDirectory(@deepDir3)
+    utils.evaluateSubValue(sd.changeDirectory(@deepDir3), @"cd DEEP3", sd.SUCCESS)
     status := sd.newDirectory(@deepDir4)
     utils.evaluateSubValue(status, @"create DEEP4", sd.SUCCESS)
-    sd.changeDirectory(@deepDir4)
+    utils.evaluateSubValue(sd.changeDirectory(@deepDir4), @"cd DEEP4", sd.SUCCESS)
     status := sd.newDirectory(@deepDir5)
     utils.evaluateSubValue(status, @"create DEEP5", sd.SUCCESS)
 
     utils.startTest(@"Navigate to deepest level and create file")
-    sd.changeDirectory(@deepDir5)
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(sd.changeDirectory(@deepDir5), @"cd DEEP5", sd.SUCCESS)
     handle := sd.createFileNew(@"DEEP.TXT")
     utils.evaluateSubBool(handle >= 0, @"create file at depth 5", true)
-    sd.writeHandle(handle, @"Deep file", 9)
-    sd.closeFileHandle(handle)
+    if handle >= 0
+        sd.writeHandle(handle, @"Deep file", 9)
+        sd.closeFileHandle(handle)
 
+    ' Each '..' is asserted; the closing cd / succeeds from anywhere, so it proves nothing
+    ' about the climb on its own.
     utils.startTest(@"Navigate back to root using ..")
-    sd.changeDirectory(@"..")  ' DEEP4
-    sd.changeDirectory(@"..")  ' DEEP3
-    sd.changeDirectory(@"..")  ' DEEP2
-    sd.changeDirectory(@"..")  ' DEEP1
-    sd.changeDirectory(@"..")  ' root
-    status := sd.changeDirectory(@"/")
-    utils.evaluateSingleValue(status, @"back at root", sd.SUCCESS)
+    utils.setCheckCountPerTest(6)
+    utils.evaluateSubValue(sd.changeDirectory(@".."), @".. to DEEP4", sd.SUCCESS)
+    utils.evaluateSubValue(sd.changeDirectory(@".."), @".. to DEEP3", sd.SUCCESS)
+    utils.evaluateSubValue(sd.changeDirectory(@".."), @".. to DEEP2", sd.SUCCESS)
+    utils.evaluateSubValue(sd.changeDirectory(@".."), @".. to DEEP1", sd.SUCCESS)
+    utils.evaluateSubValue(sd.changeDirectory(@".."), @".. to root", sd.SUCCESS)
+    ' At root, DEEP1 is a child: a climb that stopped short would not find it
+    utils.evaluateSubValue(sd.changeDirectory(@deepDir1), @"DEEP1 found from where the climb ended", sd.SUCCESS)
+    sd.changeDirectory(@"/")
 
     ' Test: Empty directory listing
     utils.startTest(@"Empty directory listing")
@@ -758,16 +799,19 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytes
 
     ' Test: Max filename length (8.3 format)
     utils.startTest(@"Max filename length (8.3)")
+    utils.setCheckCountPerTest(2)
     sd.changeDirectory(@manyFilesDir)
     handle := sd.createFileNew(@maxNameFile)
     utils.evaluateSubBool(handle >= 0, @"create 12345678.123", true)
-    sd.writeHandle(handle, @"Max name file content", 21)
-    sd.closeFileHandle(handle)
+    if handle >= 0
+        sd.writeHandle(handle, @"Max name file content", 21)
+        sd.closeFileHandle(handle)
 
     ' Verify can open and read it
     handle := sd.openFileRead(@maxNameFile)
     utils.evaluateSubBool(handle >= 0, @"open 12345678.123", true)
-    sd.closeFileHandle(handle)
+    if handle >= 0
+        sd.closeFileHandle(handle)
     sd.changeDirectory(@"/")
 
     ' Clean up boundary test items
@@ -825,7 +869,8 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytes
         bytesRead := sd.readHandle(handle, @readBuf, 32)
         utils.checkGuard(@readBuf_guard, @"readBuf guard")
         sd.closeFileHandle(handle)
-        utils.evaluateSubBool(bytesRead > 0, @"FILE10.TXT readable", true)
+        ' Each file holds its own name, written with strsize: FILE10.TXT reads back as itself
+        utils.evaluateSubBool(bytesRead == strsize(@genFileName) AND utils.bytesEqual(@readBuf, @genFileName, strsize(@genFileName)), @"FILE10.TXT reads back what was written", true)
     else
         utils.evaluateSubBool(false, @"FILE10.TXT readable", true)
 
@@ -837,7 +882,7 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytes
     sd.deleteFile(@manyFilesDir)
     ' Verify directory was removed
     status := sd.changeDirectory(@manyFilesDir)
-    utils.evaluateSubBool(status < 0, @"RTMANY removed", true)
+    utils.evaluateSubValue(status, @"RTMANY removed (no such name)", sd.E_FILE_NOT_FOUND)
     sd.changeDirectory(@"/")
 
     utils.showSubTestResults()
@@ -1215,7 +1260,11 @@ PRI runExtendChainGroup() | secPerClus, dirSec, dirClstr, lastSec, linkAfterGrow
         utils.evaluateSubBool(slotHolds(lastSec, sd.LAST_DIR_ENTRY_OFFSET, @sfnXcLast), @"its entry is the first cluster's last slot (raw)", true)
         linkAfterGrow := fatCellOf(1, dirClstr)
         debug("  XCHAIN cluster ", udec_(dirClstr), " links to ", uhex_long_(linkAfterGrow))
-        utils.evaluateSubBool(linkAfterGrow >= sd.ROOT_CLUSTER AND linkAfterGrow +< sd.FAT32_EOC_MIN, @"the first cluster now links to a second (FAT1, raw)", true)
+        ' "By a cluster": the first cluster links to a data cluster, and that cluster ends the chain
+        status := -1
+        if linkAfterGrow >= sd.ROOT_CLUSTER AND linkAfterGrow +< sd.FAT32_EOC_MIN
+            status := fatCellOf(1, linkAfterGrow)
+        utils.evaluateSubBool(status +>= sd.FAT32_EOC_MIN AND status +<= sd.FAT32_ENTRY_MASK, @"the first cluster links to a second, which ends the chain (FAT1, raw)", true)
         utils.showSubTestResults()
 
         ' After the delete below, the first free slot is the first cluster's last slot and
@@ -1490,7 +1539,10 @@ PRI runExtendFullVolumeGroup() | secPerClus, dirSec, dirClstr, lastSec, cell, ha
             sd.closeFileHandle(handle)
             bMovedRead := (bytesRead == strsize(@xuMoveText)) AND strcomp(@readBuf, @xuMoveText)
         utils.evaluateSubBool(bMovedRead, @"XFULL/XUMOVE.TXT reads back", true)
-        utils.evaluateSubValue(sd.openFileRead(@xuMoveName), @"the root no longer holds XUMOVE.TXT", sd.E_FILE_NOT_FOUND)
+        handle := sd.openFileRead(@xuMoveName)
+        if handle >= 0                                                          ' must fail; if it opens, do not leak the slot
+            sd.closeFileHandle(handle)
+        utils.evaluateSubValue(handle, @"the root no longer holds XUMOVE.TXT", sd.E_FILE_NOT_FOUND)
         sd.changeDirectory(@xuDirName)
         ' Expected error: the directory's chain is full, so the next create is refused
         handle := sd.createFileNew(@xuNextName)
@@ -2255,9 +2307,13 @@ PRI fatCellOf(fatCopy, clstr) : cell | fatStart
 '
 ' @param fatCopy - 1 for FAT1, 2 for the FAT2 mirror
 ' @param clstr - Cluster number
-' @returns cell - The 28-bit cell (0 = free), or -1 when the FAT sector cannot be read
+' @returns cell - The 28-bit cell (0 = free), or -1 when the FAT sector cannot be read or
+'                 clstr is negative (a "not found" from nextFreeCluster())
 ' @local fatStart - First sector of the FAT copy
 
+    cell := -1
+    if clstr < 0
+        return
     fatStart := sd.debugGetFatSec()
     if fatCopy == 2
         fatStart += sd.debugGetSecPerFat()
@@ -2438,8 +2494,14 @@ PRI rawWipeFirstCluster(dirSec, secPerClus) | sctrIdx
 '
 ' @param dirSec - First sector of the directory
 ' @param secPerClus - Sectors per cluster
+' Refuses the root: every caller passes the working directory's sector, and a cd that failed
+' would leave that sector the root's.
+'
 ' @local sctrIdx - Sector index within the cluster
 
+    if dirSec == sd.debugGetRootSec()
+        debug("  rawWipeFirstCluster: refused, the sector given is the root's")
+        return
     if sd.readSectorRaw(dirSec, @dirSectorBuf) == sd.SUCCESS
         bytefill(@dirSectorBuf + DOT_ENTRIES_BYTES, 0, sd.SECTOR_SIZE - DOT_ENTRIES_BYTES)
         sd.writeSectorRaw(dirSec, @dirSectorBuf)
@@ -2447,6 +2509,42 @@ PRI rawWipeFirstCluster(dirSec, secPerClus) | sctrIdx
         bytefill(@dirSectorBuf, 0, sd.SECTOR_SIZE)
         repeat sctrIdx from 1 to secPerClus - 1
             sd.writeSectorRaw(dirSec + sctrIdx, @dirSectorBuf)
+
+PRI saveFat1() | copyIdx
+' Keep FAT[1] from both FATs, read raw while the volume is mounted, and where the FATs start,
+' for restoreFat1(). Leaves bFat1Found FALSE if either read fails, and nothing is restored.
+'
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+
+    fatSecFound := sd.debugGetFatSec()
+    secPerFatFound := sd.debugGetSecPerFat()
+    bFat1Found := TRUE
+    repeat copyIdx from 0 to 1
+        if sd.readSectorRaw(fatSecFound + copyIdx * secPerFatFound, @dirSectorBuf) == sd.SUCCESS
+            fat1Found[copyIdx] := LONG[@dirSectorBuf + sd.FAT1_CELL_OFFSET]
+        else
+            bFat1Found := FALSE
+
+PRI restoreFat1() | copyIdx
+' Write FAT[1] back in both FATs as saveFat1() found it, by raw read-modify-write of each
+' FAT's first sector. Runs after the last unmount, in raw mode, so no later driver write of
+' FAT[1] follows it. Best effort, as cleanup is: a failure is reported, not scored.
+'
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+
+    ifnot bFat1Found
+        return
+    if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) <> sd.SUCCESS
+        debug("  restoreFat1: the card did not start in raw mode; FAT[1] left as the last unmount wrote it")
+        return
+    repeat copyIdx from 0 to 1
+        if sd.readSectorRaw(fatSecFound + copyIdx * secPerFatFound, @dirSectorBuf) == sd.SUCCESS
+            if LONG[@dirSectorBuf + sd.FAT1_CELL_OFFSET] <> fat1Found[copyIdx]
+                LONG[@dirSectorBuf + sd.FAT1_CELL_OFFSET] := fat1Found[copyIdx]
+                if sd.writeSectorRaw(fatSecFound + copyIdx * secPerFatFound, @dirSectorBuf) <> sd.SUCCESS
+                    debug("  restoreFat1: write of FAT", udec_(copyIdx + 1), "'s first sector failed")
+        else
+            debug("  restoreFat1: read of FAT", udec_(copyIdx + 1), "'s first sector failed")
 
 PRI rawFillRootToLastSlot(rootSec, secPerClus) : bOk | sctrIdx, slotOfs, slotIdx, lastIdx
 ' Occupy every FREE slot of the root's first cluster except its last, by raw sector
@@ -2876,10 +2974,12 @@ PRI runDirLimitGroup() | secPerClus, dirSec, dirClstr, lastSec, handle, status, 
 
     sd.changeDirectory(@"/")
     if bMade
-        sd.changeDirectory(@limDirName)
-        sd.deleteFile(@limLastName)
-        sd.deleteFile(@limNextName)
-        rawWipeFirstCluster(sd.debugGetDirSec(), secPerClus)
+        ' The wipe is keyed off the working directory, so it runs only once LIMDIR is entered:
+        ' after a failed cd it would zero the root's own entries.
+        if sd.changeDirectory(@limDirName) == sd.SUCCESS
+            sd.deleteFile(@limLastName)
+            sd.deleteFile(@limNextName)
+            rawWipeFirstCluster(sd.debugGetDirSec(), secPerClus)
         sd.changeDirectory(@"/")
         utils.startTest(@"LIMDIR fixture removed")
         utils.setCheckCountPerTest(2)

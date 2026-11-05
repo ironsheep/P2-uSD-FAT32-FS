@@ -63,6 +63,14 @@
 '' directory it filled with synthetic slots. The suite ends by asserting that the free
 '' count is the one it started with.
 ''
+'' FAT[1] is put back as well. The driver latches an injected failure on any sector of the
+'' volume, and the unmount that ends each session then clears FAT[1]'s hard-error bit in both
+'' FAT copies, which only a repair sets back. The suite therefore reads FAT[1] from both
+'' copies before it injects anything. At the end it unmounts, writes both values back by raw
+'' access (no mounted session is left to write FAT[1] over them), asserts both copies against
+'' what it found, and remounts for the free-count check. That last session latches no
+'' failure, so its unmount leaves the hard-error bit as it finds it.
+''
 '' =================================================================================================
 
 CON
@@ -181,6 +189,10 @@ sectorBuffer    BYTE    0[BUFFER_SIZE]
 sectorBuffer_guard BYTE 0[utils.GUARD_SIZE]
 compareBuffer   BYTE    0[BUFFER_SIZE]
 
+' Scratch for the raw directory fill and wipe, apart from sectorBuffer so that one keeps
+' only the scratch sector's baseline.
+extDirScratch   BYTE    0[BUFFER_SIZE]
+
 ' A request spanning two sectors, so one sector can succeed and the next fail
 ' inside a SINGLE readHandle()/writeHandle() call - which is what produces a
 ' partial count rather than a clean zero.
@@ -201,6 +213,12 @@ geoFsInfoSector LONG    0                       ' the FSInfo sector
 
 ' Raw FAT and FSInfo reads by the lost-cluster helpers.
 fatScratch      BYTE    0[BUFFER_SIZE]
+
+' FAT[1] (the long at sd.FAT1_CELL_OFFSET of each FAT copy's first sector) as the card held it
+' before the first injection, and the status of the latest raw read of it.
+fatFlagsAtStart1 LONG   0
+fatFlagsAtStart2 LONG   0
+fatFlagsStatus  LONG    0
 
 ' The two FAT copies, compared FAT_CMP_SECTORS sectors at a time.
 fatCmpCopy1     BYTE    0[BUFFER_SIZE * FAT_CMP_SECTORS]
@@ -289,6 +307,15 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
         return
     ifnot utils.requireSetup(fatCell(1, clusterOfSector(testSector)) == 0, @"SETUP: scratch sector lies in a free cluster")
         return
+
+    ' FAT[1] as the card holds it, read raw before anything is written or injected: the end of
+    ' the suite puts both copies back to exactly this.
+    fatFlagsAtStart1 := fatFlagsCell(1)
+    status := fatFlagsStatus
+    fatFlagsAtStart2 := fatFlagsCell(2)
+    ifnot utils.requireSetup(status == sd.SUCCESS AND fatFlagsStatus == sd.SUCCESS, @"SETUP: FAT[1] read from both FAT copies")
+        return
+    debug("   FAT[1] at start: FAT1=", uhex_long_(fatFlagsAtStart1), " FAT2=", uhex_long_(fatFlagsAtStart2))
 
     ' Start from a known-disarmed state, with no fixture residue from an
     ' aborted prior run (an interrupted suite never reaches its teardown).
@@ -517,9 +544,11 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' ======================================================================
     utils.startTestGroup(@"Primitive Failure Reporting")
 
-    ' The internal FAT-chain reader hands back a dereferenceable pointer even when
-    ' the read failed, so the contents are whatever the previous read left in the
-    ' buffer. Every caller now consults the companion status before trusting it.
+    ' The internal FAT-chain reader returns the next cluster, END_OF_CHAIN, or a negative
+    ' code: E_BAD_CHAIN when the link is not a cluster of the volume, and the FAT read's own
+    ' code when the sector could not be read. A walker that does not test the sign would
+    ' follow a link taken from whatever the previous read left in the buffer, so each of
+    ' these tests asserts that the failed read reaches its caller as that code.
     '
     ' Two arming details make these tests fire reliably:
     '   - Read injection fires only on a cache MISS, so each test unmounts and
@@ -627,7 +656,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     errCount := sd.getTestErrorCount()
     sd.clearTestErrors()
     utils.evaluateSubBool(errCount > 0, @"FAT read injection actually fired", true)
-    utils.evaluateSubBool(status < 0, @"fileFragments reports the error", true)
+    utils.evaluateSubValue(status, @"fileFragments reports the FAT read's own code", sd.E_CRC_ERROR)
     utils.showSubTestResults()
 
     sd.unmount()
@@ -673,7 +702,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
         sd.closeFileHandle(handle)                      ' always closed, so a failure here cannot cascade into later tests
     sd.deleteFile(@injFile)
     utils.evaluateSubBool(errCount > 0, @"FAT write injection actually fired", true)
-    utils.evaluateSubBool(status < 0, @"first writeHandle (which allocates the cluster) reports the I/O error", true)
+    utils.evaluateSubValue(status, @"first writeHandle (which allocates the cluster) reports the rejected FAT write", sd.E_WRITE_REJECTED)
 
     ' Now allocate twice for real. If the failed allocation had been reported as
     ' successful, one of these two files would be reading the other's data.
@@ -709,14 +738,16 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' that negative reached clus2sec() and the driver issued sec_per_clus sector
     ' writes at a wild address derived from it.
     utils.startTest(@"Disk-full directory creation fails without a wild write")
-    utils.setCheckCountPerTest(3)
-    sd.clearTestErrors()
-    sd.sync()
+    utils.setCheckCountPerTest(4)
+    sd.sync()                                           ' Flush first so no pending write is counted
+    sd.clearTestErrors()                                ' Zeroes the write counter
     sd.setTestMaxClusters(3)                            ' Far too few clusters to satisfy the request
     status := sd.newDirectory(@dirFull)
+    writeCalls := sd.getTestWriteCallCount()            ' Sampled before the clear below
     sd.clearTestErrors()
     utils.evaluateSubBool(status < 0, @"newDirectory reports failure", true)
     utils.evaluateSubValue(status, @"reports E_DISK_FULL specifically", sd.E_DISK_FULL)
+    utils.evaluateSubValue(writeCalls, @"the refused allocation made no card write at all", 0)
     ' The card must still be sound: a full create/read cycle works afterward.
     utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $73)
     handle := sd.createFileNew(@injFile)
@@ -750,7 +781,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     errCount := sd.getTestErrorCount()
     sd.clearTestErrors()
     utils.evaluateSubBool(errCount > 0, @"entry-write injection actually fired", true)
-    utils.evaluateSubBool(status < 0, @"deleteFile reports the I/O error", true)
+    utils.evaluateSubValue(status, @"deleteFile reports the rejected entry write", sd.E_WRITE_REJECTED)
     bytefill(@readBuffer, 0, BUFFER_SIZE)
     bytesRead := 0
     handle := sd.openFileRead(@injFile)
@@ -767,7 +798,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' Self-calibrating: measure a healthy newDirectory, then fail its ./.. write,
     ' which is the second-to-last write of the operation.
     utils.startTest(@"Failed ./.. write leaves no parent entry for the directory")
-    utils.setCheckCountPerTest(3)
+    utils.setCheckCountPerTest(4)
     ' TIER1GD/TIER1BD are fresh names here: cleanupTestItems() at suite start
     ' removed any prior run's residue (a leftover TIER1GD would make this
     ' newDirectory return E_FILE_EXISTS with ZERO writes -- 3 sub-fails).
@@ -787,10 +818,14 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     sd.setTestFailWriteAfter(writeCalls - 1)            ' The ./.. write, not the parent entry
     status := sd.newDirectory(@dirBad)
     errCount := sd.getTestErrorCount()
+    diagResult, diagR1, diagResp, diagSector := sd.getWriteDiag()
     sd.clearTestErrors()
     utils.evaluateSubBool(errCount > 0 AND status < 0, @"injection fired and error reported", true)
+    ' The write that failed was the ./.. write: the first sector of the orphan cluster, the
+    ' sector the failing write recorded before the injection answered it.
+    utils.evaluateSubValue(diagSector, @"the failed write was the new directory's ./.. sector", geoDataSector + (dirOrphan - sd.ROOT_CLUSTER) * geoSecPerClus)
     ' The decisive assertion: nothing in the parent refers to that cluster.
-    utils.evaluateSubBool(sd.changeDirectory(@dirBad) < 0, @"parent has no entry for it", true)
+    utils.evaluateSubValue(sd.changeDirectory(@dirBad), @"parent has no entry for it", sd.E_FILE_NOT_FOUND)
     utils.showSubTestResults()
     sd.changeDirectory(@rootPath)
 
@@ -815,7 +850,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     errCount := sd.getTestErrorCount()
     sd.clearTestErrors()
     utils.evaluateSubBool(errCount > 0, @"rename-entry injection actually fired", true)
-    utils.evaluateSubBool(status < 0, @"rename reports the I/O error", true)
+    utils.evaluateSubValue(status, @"rename reports the rejected entry write", sd.E_WRITE_REJECTED)
     handle := sd.openFileRead(@renFile)
     if handle >= 0
         sd.closeFileHandle(handle)
@@ -845,7 +880,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     errCount := sd.getTestErrorCount()
     sd.clearTestErrors()
     utils.evaluateSubBool(errCount > 0, @"source-delete injection actually fired", true)
-    utils.evaluateSubBool(status < 0, @"moveFile reports the I/O error", true)
+    utils.evaluateSubValue(status, @"moveFile reports the rejected source-entry write", sd.E_WRITE_REJECTED)
     ' Exactly one directory may hold it. The source is where it must still be.
     sd.changeDirectory(@rootPath)
     handle := sd.openFileRead(@mvSrcFile)
@@ -898,7 +933,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     errCount := sd.getTestErrorCount()
     sd.clearTestErrors()
     utils.evaluateSubBool(errCount > 0, @"directory read injection actually fired", true)
-    utils.evaluateSubBool(status < 0, @"createFileNew reports an error", true)
+    utils.evaluateSubValue(status, @"createFileNew reports the directory read's own code", sd.E_CRC_ERROR)
     ' It must NOT be E_FILE_EXISTS either -- the check never completed, so the driver
     ' cannot claim to know the name was taken.
     utils.evaluateSubBool(status <> sd.E_FILE_EXISTS, @"error is the I/O failure, not FILE_EXISTS", true)
@@ -1155,7 +1190,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' Test 29: the control. A healthy idle flush must leave the report clean, or an
     ' error seen in test 30 proves nothing.
     utils.startTest(@"A clean background flush reports no error")
-    utils.setCheckCountPerTest(3)
+    utils.setCheckCountPerTest(4)
     sd.clearTestErrors()
     sd.clearFlushError()
     sd.changeDirectory(@rootPath)
@@ -1165,10 +1200,12 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.evaluateSubBool(handle >= 0, @"handle open for the flush to find", true)
     ' A partial sector leaves the handle dirty with nothing yet on the card.
     sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE / 2)
+    sd.clearTestErrors()                                ' Zeroes the write counter; a plain variable write, not a command, so the idle timer is untouched
     waitms(IDLE_FLUSH_WAIT_MS)                          ' No commands -- let the worker flush on its own
 
     utils.evaluateSubValue(sd.lastFlushError(), @"healthy flush leaves the report clean", 0)
     utils.evaluateSubValue(sd.getTestErrorCount(), @"nothing was injected", 0)
+    utils.evaluateSubBool(sd.getTestWriteCallCount() > 0, @"the idle flush did write to the card", true)
     utils.showSubTestResults()
     sd.closeFileHandle(handle)
 
@@ -1263,7 +1300,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     sd.clearTestErrors()
 
     utils.evaluateSubBool(errCount > 0, @"sync injection actually fired", true)
-    utils.evaluateSubBool(status < 0, @"syncHandle reports the failure", true)
+    utils.evaluateSubValue(status, @"syncHandle reports the rejected data write", sd.E_WRITE_REJECTED)
     ' HF_DIRTY survives the failed flush, so an unimpeded retry lands the data.
     status := sd.syncHandle(handle)
     utils.evaluateSubValue(status, @"retry syncHandle succeeds -- the data was retained", 0)
@@ -1295,7 +1332,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
 
     utils.evaluateSubBool(errCount > 0, @"FAT read injection actually fired", true)
     ' Zero-with-an-error cannot be mistaken for "the volume is nearly full".
-    utils.evaluateSubBool(freeAfter == 0 AND status < 0, @"failed scan returns 0 AND reports why", true)
+    utils.evaluateSubBool(freeAfter == 0 AND status == sd.E_CRC_ERROR, @"failed scan returns 0 AND reports the FAT read's own code", true)
     utils.showSubTestResults()
 
     ' Test 34: an aborted move must STAY aborted. moveFile stages the
@@ -1335,7 +1372,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     errCount := sd.getTestErrorCount()
     sd.clearTestErrors()                                ' also disarms/zeroes the read hook
     utils.evaluateSubBool(errCount > 0, @"read injection actually fired", true)
-    utils.evaluateSubBool(status < 0, @"moveFile reports the failure", true)
+    utils.evaluateSubValue(status, @"moveFile reports the failed source re-read's own code", sd.E_CRC_ERROR)
 
     ' Provoke the ghost: do_delete runs do_close() first, which is exactly the call
     ' that would write a leaked pending entry.
@@ -1392,8 +1429,9 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' question rather than silently losing the witness.
     if utils.requireSetup(entriesPerClstr > 2 AND secPerClus <= 128, @"SETUP: dir-extend boundary buildable at this geometry")
 
-        ' Test 36: genuine disk-full via setTestMaxClusters -> E_DISK_FULL;
-        ' armed FAT write -> E_IO_ERROR; disarmed retry -> success
+        ' Test 36: disk-full via setTestMaxClusters -> E_DISK_FULL from newDirectory's own
+        ' allocation; armed FAT write -> the allocator's E_WRITE_REJECTED from the extension;
+        ' disarmed retry -> success
         utils.startTest(@"Directory extend reports the allocator's true code")
         utils.setCheckCountPerTest(5)
 
@@ -1419,10 +1457,10 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
         utils.evaluateSubValue(status, @"EXTDIR created and entered", 0)
         if status == 0
             ' The subdirectory's cluster, derived at runtime: first sector from the
-            ' CWD getter, cluster from the root-relative offset. (Assumes root at
-            ' cluster 2 -- true for this driver's format.)
+            ' CWD getter, cluster from the data region's geometry as the boot sector
+            ' records it (the root's own cluster is not assumed).
             dataSector := sd.debugGetDirSec()                                   ' subdir's first sector (reused for the raw fill)
-            extCluster := (dataSector - sd.debugGetRootSec()) / secPerClus + 2  ' subdir's cluster number
+            extCluster := clusterOfSector(dataSector)                           ' subdir's cluster number
 
             ' Occupy every slot except the cluster's LAST ('.' and '..' hold
             ' 0-1): exactly one slot remains, so the NEXT create triggers the
@@ -1432,15 +1470,15 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
             ' retry cases.
             utils.evaluateSubBool(rawFillExtDir(dataSector, secPerClus), @"filled to last-slot boundary", true)
 
-            ' Genuine disk-full: cap the FAT at 3 clusters (only root's
-            ' cluster 2 lies below the cap, and it is in use) -- the extend
-            ' finds no free cluster and reports E_DISK_FULL, touching nothing. A new
-            ' directory is the create that takes a cluster of its own, so it is the one
-            ' that meets the full volume after the extension is refused (a new file
-            ' takes none until its first write)
+            ' Disk-full: cap the FAT at 3 clusters (only root's cluster 2 lies below the
+            ' cap, and it is in use). The extension finds no free cluster and is refused
+            ' silently -- the create goes on with the slot still free and touches nothing.
+            ' A new directory is the create that takes a cluster of its own, so it is the
+            ' one that then meets the full volume, and the E_DISK_FULL reported is its own
+            ' allocation's (a new file takes none until its first write)
             sd.setTestMaxClusters(3)
             status := sd.newDirectory(@extWitName)
-            utils.evaluateSubValue(status, @"genuine disk-full extend reports E_DISK_FULL", sd.E_DISK_FULL)
+            utils.evaluateSubValue(status, @"newDirectory's own cluster allocation reports E_DISK_FULL beside the refused extension", sd.E_DISK_FULL)
             sd.clearTestErrors()
 
             ' Armed one-shot: the FAT1 write of the cluster the extension is
@@ -1470,7 +1508,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
                 sd.closeFileHandle(status)
         else
             utils.evaluateSubBool(false, @"filled to last-slot boundary", true)
-            utils.evaluateSubBool(false, @"genuine disk-full extend reports E_DISK_FULL", true)
+            utils.evaluateSubBool(false, @"newDirectory's own cluster allocation reports E_DISK_FULL beside the refused extension", true)
             utils.evaluateSubBool(false, @"armed extend returns the allocator's true code", true)
             utils.evaluateSubBool(false, @"disarmed retry succeeds", true)
         utils.showSubTestResults()
@@ -1619,6 +1657,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.startTest(@"CMD18 streamer stall: CMD12 gets a clean R1, and the bus still works after")
     utils.setCheckCountPerTest(6)
     sd.clearTestErrors()
+    utils.initGuard(@spanBuffer_guard)                  ' Checked once, after the last misaligned group, in its test
 
     ' LIMB 1 -- the disarmed control: a genuine 2-sector multi-block read succeeds, or the
     ' armed limbs below say nothing. readSectorsRaw() returns a STATUS (v1.8.0).
@@ -1867,7 +1906,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.startTestGroup(@"Multi-Block Misaligned Write Stops With The $FD Token")
 
     utils.startTest(@"CMD25 misaligned block: $FD stop is sent, and the bus still works after")
-    utils.setCheckCountPerTest(6)
+    utils.setCheckCountPerTest(7)
     sd.clearTestErrors()
 
     ' LIMB 1 -- the disarmed control: a genuine 2-sector multi-block write succeeds,
@@ -1928,6 +1967,9 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
         if status <> sd.SUCCESS
             debug("  [misaligned-write] WARNING: setCommandCRCChecking(true) returned ", sdec_(status), " -- the rest of this suite runs with CRC checking OFF")
 
+    ' Every stall and misaligned transfer of the groups above landed in spanBuffer, so its
+    ' guard is the one place an overrun by any of them shows.
+    utils.evaluateSubBool(utils.checkGuard(@spanBuffer_guard, @"spanBuffer guard"), @"spanBuffer guard intact after the stall and misaligned groups", true)
     utils.showSubTestResults()
 
     ' ======================================================================
@@ -1956,10 +1998,25 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' Every FAT write the driver makes goes to both copies, so after a flush the two
     ' copies are identical byte for byte. A raw write that lands on one copy, or a
     ' mirror write that fails silently, shows up here.
-    utils.startTest(@"FAT1 and FAT2 are identical")
-    utils.setCheckCountPerTest(2)
+    '
+    ' FAT[1] is put back here too. Every session of this suite that met an injected failure
+    ' ended by clearing FAT[1]'s hard-error bit in both copies, and nothing but a repair sets
+    ' it back. The unmount comes first, so that no mounted session is left whose own unmount
+    ' would write FAT[1] again over what is restored: with no volume mounted the raw writes
+    ' are not writes of a session, and nothing marks the volume in use. The remount that
+    ' follows (for the free-count check below, and the suite's closing unmount) starts a
+    ' session with no failure latched; it writes FAT[1] only to give the clean-shutdown bit
+    ' back as the restored value carries it, and leaves every other bit as it finds it.
+    utils.startTest(@"FAT1 and FAT2 are identical, and FAT[1] holds the state it was found with")
+    utils.setCheckCountPerTest(7)
     utils.evaluateSubValue(sd.sync(), @"sync() flushes everything pending", sd.SUCCESS)
     utils.evaluateSubValue(fatCopiesFirstDiff(), @"first FAT sector where the copies differ (-1 = none)", -1)
+    sd.unmount()
+    utils.evaluateSubValue(restoreFatFlags(1, fatFlagsAtStart1), @"FAT1's FAT[1] written back raw", sd.SUCCESS)
+    utils.evaluateSubValue(restoreFatFlags(2, fatFlagsAtStart2), @"FAT2's FAT[1] written back raw", sd.SUCCESS)
+    utils.evaluateSubValueHex(fatFlagsCell(1), @"FAT1's FAT[1] is what the suite found", fatFlagsAtStart1)
+    utils.evaluateSubValueHex(fatFlagsCell(2), @"FAT2's FAT[1] is what the suite found", fatFlagsAtStart2)
+    utils.evaluateSubValue(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"driver remounts for the free-count check", sd.SUCCESS)
     utils.showSubTestResults()
 
     ' Every cluster a test allocated has been freed again, by a delete or by returning
@@ -2018,6 +2075,31 @@ PRI fatCell(fatCopy, cluster) : value
   if sd.readSectorRaw((fatCopy == 1 ? geoFat1Sector : geoFat2Sector) + (cluster >> 7), @fatScratch) <> sd.SUCCESS
     return -1
   value := long[@fatScratch + ((cluster & 127) << 2)] & sd.FAT32_ENTRY_MASK
+
+PRI fatFlagsCell(fatCopy) : value
+' FAT[1], the whole long, from the first sector of FAT1 or FAT2 on the card, past every
+' driver cache. The state bits live in it, so unlike fatCell() nothing is masked off. The
+' read's status is left in fatFlagsStatus, because every long is a legal value.
+'
+' @param fatCopy - 1 for FAT1, 2 for FAT2
+' @returns value - FAT[1]; meaningful only when fatFlagsStatus is SUCCESS
+
+  fatFlagsStatus := sd.readSectorRaw((fatCopy == 1 ? geoFat1Sector : geoFat2Sector), @fatScratch)
+  value := long[@fatScratch + sd.FAT1_CELL_OFFSET]
+
+PRI restoreFatFlags(fatCopy, value) : status | sector
+' Write FAT[1] of one FAT copy back by raw access, leaving the rest of its first sector as
+' the card holds it.
+'
+' @param fatCopy - 1 for FAT1, 2 for FAT2
+' @param value - The long to store as FAT[1]
+' @returns status - SUCCESS, or the code of the raw read or write that failed
+
+  sector := (fatCopy == 1 ? geoFat1Sector : geoFat2Sector)
+  status := sd.readSectorRaw(sector, @fatScratch)
+  if status == sd.SUCCESS
+    long[@fatScratch + sd.FAT1_CELL_OFFSET] := value
+    status := sd.writeSectorRaw(sector, @fatScratch)
 
 PRI fsInfoLong(offset) : value
 ' Read one long of the FSInfo sector from the card. Call sync() first: FSInfo holds the
@@ -2154,20 +2236,20 @@ PRI rawFillExtDir(dirSec, secPerClus) : bOk | sctrIdx, entryIdx
 ' @param secPerClus - Sectors per cluster
 ' @returns bOk - TRUE only if every raw read/write succeeded
 
-    if sd.readSectorRaw(dirSec, @sectorBuffer) < 0
+    if sd.readSectorRaw(dirSec, @extDirScratch) < 0
         return false
     repeat entryIdx from 2 to 15
         if secPerClus > 1 OR entryIdx < 15
-            fillSlot(@sectorBuffer + (entryIdx << 5))
-    if sd.writeSectorRaw(dirSec, @sectorBuffer) < 0
+            fillSlot(@extDirScratch + (entryIdx << 5))
+    if sd.writeSectorRaw(dirSec, @extDirScratch) < 0
         return false
     if secPerClus > 1
         repeat sctrIdx from 1 to secPerClus - 1
-            bytefill(@sectorBuffer, 0, BUFFER_SIZE)
+            bytefill(@extDirScratch, 0, BUFFER_SIZE)
             repeat entryIdx from 0 to 15
                 if sctrIdx < secPerClus - 1 OR entryIdx < 15
-                    fillSlot(@sectorBuffer + (entryIdx << 5))
-            if sd.writeSectorRaw(dirSec + sctrIdx, @sectorBuffer) < 0
+                    fillSlot(@extDirScratch + (entryIdx << 5))
+            if sd.writeSectorRaw(dirSec + sctrIdx, @extDirScratch) < 0
                 return false
     bOk := true
 
@@ -2178,13 +2260,13 @@ PRI rawWipeExtDir(dirSec, secPerClus) | sctrIdx
 ' fill entries left by pre-redesign suite versions. Failures are tolerated
 ' -- cleanup is best-effort by convention.
 
-    if sd.readSectorRaw(dirSec, @sectorBuffer) == 0
-        bytefill(@sectorBuffer + 64, 0, BUFFER_SIZE - 64)
-        sd.writeSectorRaw(dirSec, @sectorBuffer)
+    if sd.readSectorRaw(dirSec, @extDirScratch) == 0
+        bytefill(@extDirScratch + 64, 0, BUFFER_SIZE - 64)
+        sd.writeSectorRaw(dirSec, @extDirScratch)
     if secPerClus > 1
-        bytefill(@sectorBuffer, 0, BUFFER_SIZE)
+        bytefill(@extDirScratch, 0, BUFFER_SIZE)
         repeat sctrIdx from 1 to secPerClus - 1
-            sd.writeSectorRaw(dirSec + sctrIdx, @sectorBuffer)
+            sd.writeSectorRaw(dirSec + sctrIdx, @extDirScratch)
 
 PRI cleanupTestItems()
 ' Delete every fixture this suite creates -- or could leak on a regressed driver.
