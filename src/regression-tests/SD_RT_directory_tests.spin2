@@ -391,7 +391,7 @@ PRI runSuiteBody()
     utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
     suite_done := 1
 
-PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, secPerClus, clstrBytes, freeSec, freeClus, needClus, bCwdOk, bAllCreated, bFixtureOk, deleteFails
+PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, secPerClus, clstrBytes, freeSec, freeClus, needClus, bCwdOk, bAllCreated, bFixtureOk, deleteFails, staleSec
 '' Main entry point for directory regression tests
 ''
 '' Tests directory creation, navigation, listing, and nested directories
@@ -942,9 +942,12 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytes
             debug("  deleteFile failed at STR", udec_(idx), ": ", sdec_(status))
             deleteFails++
     utils.evaluateSubValue(deleteFails, @"20 files deleted (failures)", 0)
+    staleSec := sd.debugGetDirSec()                     ' STALE's first sector, while it is this cog's directory
     sd.changeDirectory(@"/")
     status := sd.deleteFile(@staleDir)
     utils.evaluateSubValue(status, @"STALE removed (status)", sd.SUCCESS)
+    if status <> sd.SUCCESS
+        showStaleLeftovers(staleSec)
 
     utils.showSubTestResults()
 
@@ -1002,6 +1005,46 @@ PRI buildFileName(fileNum) | tensDigit, onesDigit
   bytemove(@genFileName + 6, @".TXT", 4)
   BYTE[@genFileName + 10] := 0
 
+
+PRI showStaleLeftovers(staleSec) | sctrIdx, slotOfs, firstByte, pEntry, idx
+' Name what is still in STALE when its removal is refused, two ways, so a failing run says
+' whether the card holds a live entry the driver failed to mark or the driver reads one that
+' the card does not hold. First STALE's first two sectors, read raw: every slot up to the
+' end marker, with its first byte, attribute and 8.3 name. Then the driver's own listing of
+' the directory. Diagnostic only: it scores nothing.
+'
+' @param staleSec - STALE's first sector, from debugGetDirSec() while STALE was this cog's directory
+' @local sctrIdx - Sector index within STALE's first cluster
+' @local slotOfs - Byte offset of the slot within the sector
+' @local firstByte - The slot's first byte ($00 end, $E5 deleted, else live)
+' @local pEntry - readDirectory()'s entry pointer
+' @local idx - Entry index of the driver's listing
+
+    debug("  STALE leftovers, raw from sector ", udec_(staleSec), ":")
+    repeat sctrIdx from 0 to 1
+        if sd.readSectorRaw(staleSec + sctrIdx, @staleBuf) <> sd.SUCCESS
+            debug("    sector +", udec_(sctrIdx), ": raw read failed")
+            quit
+        repeat slotOfs from 0 to sd.LAST_DIR_ENTRY_OFFSET step sd.DIR_ENTRY_SIZE
+            firstByte := BYTE[@staleBuf + slotOfs]
+            if firstByte == 0
+                debug("    sector +", udec_(sctrIdx), " slot ", udec_(slotOfs / sd.DIR_ENTRY_SIZE), ": end marker")
+                quit
+            debug("    sector +", udec_(sctrIdx), " slot ", udec_(slotOfs / sd.DIR_ENTRY_SIZE), ": first ", uhex_byte_(firstByte), " attr ", uhex_byte_(BYTE[@staleBuf + slotOfs + sd.DE_ATTR_OFFSET]), " [", lstr_(@staleBuf + slotOfs, 11), "]")
+        if firstByte == 0
+            quit
+    debug("  STALE leftovers, as the driver lists them:")
+    if sd.changeDirectory(@staleDir) == sd.SUCCESS
+        idx := 0
+        repeat
+            pEntry := sd.readDirectory(idx)
+            if pEntry == 0
+                quit
+            debug("    entry ", udec_(idx), ": [", zstr_(sd.fileName()), "]")
+            idx++
+        sd.changeDirectory(@"/")
+    else
+        debug("    changeDirectory(STALE) refused")
 
 PRI buildStaleFileName(fileNum) | tensDigit, onesDigit
 ' Build filename "STRnn.TXT" in staleGenName buffer

@@ -391,17 +391,17 @@ MISFIRE_IDS = ("lazy-first-cluster-fat-used", "free-space-real-clusters",
                "free-space-lazy-after-deletes", "free-space-lazy-end", "fsinfo-free-count",
                "extend-misfire-listing", "extend-misfire-seclive", "extend-misfire-delete-steps",
                "extend-misfire-empties-alive", "extend-misfire-free-delta-cells",
-               "extend-misfire-free-delta-sectors", "latesub-cut-out-by-misfire",
-               "extend-misfire-region-count", "dotdot-parent-first-cluster")
+               "extend-misfire-free-delta-sectors", "dotdot-parent-first-cluster")
 
 
-def scenario(fire=True, latesub="cut", spc=8, spare=100, new_alive=10, **over):
+def scenario(fire=True, latesub="both", spc=8, spare=100, new_alive=10, **over):
     """An (old, new) pair of transcripts for a run of the script.
 
     fire     the pre-change driver extended BIGDIR wrongly: one empty file's delete failed
              there (so it counts one more alive), its listing lost 6 entries, one extra
              cluster was allocated
-    latesub  "cut": no LATESUB line in OLD; "both": a line in both, the digest differing;
+    latesub  "both": a line in both, the digest differing (the '..' difference);
+             "same": a line in both with the same digest; "cut": no LATESUB line in OLD;
              "dropped": a line in OLD, none in NEW
     over     replaces the old-minus-new amount of one line: fatused, free (both FREE lines),
              fsi, cells, sectors, alive; or end_plus (NEW's END hex minus OLD's)
@@ -415,7 +415,7 @@ def scenario(fire=True, latesub="cut", spc=8, spare=100, new_alive=10, **over):
              "sectors": -(old_alive - new_alive) * spc,
              "alive": old_alive - new_alive}
     delta.update({k: v for k, v in over.items() if k in delta})
-    end_plus = over.get("end_plus", {"cut": 1, "both": 0, "dropped": -1}[latesub])
+    end_plus = over.get("end_plus", {"cut": 1, "both": 0, "same": 0, "dropped": -1}[latesub])
     delstep = (-40, 0) if fire else (0, 0)
     seclive = (2, 8) if fire else (8, 8)
     listing = (20, 26) if fire else (26, 26)
@@ -441,9 +441,9 @@ def scenario(fire=True, latesub="cut", spc=8, spare=100, new_alive=10, **over):
     for old_row, new_row in rows:
         old.append(old_row)
         new.append(new_row)
-    if latesub in ("both", "dropped"):
-        old.append(("DIR", "LATESUB", 1, 0xA))
-    if latesub in ("both", "cut"):
+    if latesub in ("both", "same", "dropped"):
+        old.append(("DIR", "LATESUB", 1, 0xB if latesub == "same" else 0xA))
+    if latesub in ("both", "same", "cut"):
         new.append(("DIR", "LATESUB", 1, 0xB))
     return (synthetic(old, end=(114, 14)), synthetic(new, end=(114, 14 + end_plus)))
 
@@ -456,9 +456,13 @@ def misfire_cases():
     def add(title, pair, expected):
         cases.append((title, pair[0], pair[1], manifest, expected))
 
-    add("misfire: every cluster counted, LATESUB cut out", scenario(), EXIT_OK)
-    add("no misfire: no extra cluster, LATESUB in both", scenario(fire=False, latesub="both"), EXIT_OK)
-    add("misfire, LATESUB present in both runs", scenario(latesub="both"), EXIT_OK)
+    add("misfire: every cluster counted, LATESUB in both with '..' difference", scenario(), EXIT_OK)
+    add("no misfire: no extra cluster, LATESUB in both with '..' difference",
+        scenario(fire=False, latesub="both"), EXIT_OK)
+    add("misfire: LATESUB missing from OLD must fail", scenario(latesub="cut"), EXIT_DIFF)
+    add("misfire: LATESUB in both with no digest difference must fail", scenario(latesub="same"), EXIT_DIFF)
+    add("no misfire: LATESUB in both with no digest difference must fail",
+        scenario(fire=False, latesub="same"), EXIT_DIFF)
     add("misfire: FATUSED one cluster too high", scenario(fatused=10 + 1 + 1 + 1), EXIT_DIFF)
     add("misfire: FATUSED one cluster too low (no extra)", scenario(fatused=10 + 1 + 1 - 1), EXIT_DIFF)
     add("no misfire: FATUSED with a misfire cluster", scenario(fire=False, latesub="both", fatused=10 + 1),
@@ -482,7 +486,7 @@ def misfire_cases():
     add("LATESUB present in OLD, gone from NEW", scenario(latesub="dropped"), EXIT_DIFF)
     add("END hex differing by two", scenario(end_plus=2), EXIT_DIFF)
     add("END hex differing with LATESUB in both", scenario(latesub="both", end_plus=1), EXIT_DIFF)
-    add("END hex equal though LATESUB was cut out", scenario(end_plus=0), EXIT_DIFF)
+    add("END hex equal though LATESUB was cut out", scenario(latesub="cut", end_plus=0), EXIT_DIFF)
     return cases
 
 

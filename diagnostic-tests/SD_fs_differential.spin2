@@ -26,7 +26,9 @@
   and nothing else carries the DIFF| prefix. A STEP line is one call's name and its return
   code. The region lines are digests, taken from the card with raw reads after the unmount:
   FAT1 and FAT2 (every sector), FSINFO (the whole sector), DIR (every cluster of each
-  directory reachable from the root, found by walking the directory entries and the FAT),
+  directory reachable from the root, found by walking the directory entries and the FAT,
+  and LATESUB, whose cluster the script finds by a raw scan when it makes it, so that a
+  driver that cuts the cluster holding its entry out of the chain does not hide it),
   and FILE (each file's data, read back through the file API before the unmount). The
   last line, END, carries the number of steps. A transcript with no END line is incomplete.
 
@@ -93,6 +95,7 @@ CON
      SEEK_SPAN_BYTES    = 20                ' a read that straddles a boundary
      SEEK_LONG_BYTES    = 600
      MAX_CHAIN_CLUSTERS = 8192              ' a directory chain this long is a loop, not a directory
+     SFN_NAME_BYTES     = 11                ' a short entry's name field: 8 base characters and 3 of extension
 
      ' Digest and data generator
      CRC_POLY           = $EDB8_8320
@@ -183,6 +186,7 @@ DAT
 
     emptiesCreated  LONG    0               ' empty files the script made (a create that returned a handle, then closed with no write)
     emptiesAlive    LONG    0               ' of those, the ones not deleted since
+    latesubCluster  LONG    0               ' first cluster of LATESUB, found by a raw scan when it was made; 0 when not found
 
 PUB go() | suiteCog
 '' Entry point. Cog 0 launches the script on cog 1, watches it, reports, and emits
@@ -582,14 +586,20 @@ PRI deleteEmpty(pName) : retCode
     if retCode == sd.SUCCESS
         emptiesAlive--
 
-PRI phaseBigDirectory() | entriesPerCluster, fillCount, idx, createCode, made
-' Fill a directory past one cluster, then delete and create into its freed slots.
+PRI phaseBigDirectory() | entriesPerCluster, fillCount, idx, createCode, made, bigdirFirst, bigdirSecond
+' Fill a directory past one cluster, then delete and create into its freed slots. The
+' directory's second cluster is read from the FAT before the subdirectory LATESUB is made
+' into it, while the chain is whole, and LATESUB's entry is then found by a raw scan of that
+' one cluster, without following the FAT. A driver that later cuts the second cluster out of
+' the chain therefore does not hide LATESUB from the digests.
 '
 ' @local entriesPerCluster - Directory entries in one cluster
 ' @local fillCount - Files made in the directory
 ' @local idx - File number
 ' @local createCode - Result of the last create
 ' @local made - Files made
+' @local bigdirFirst - The big directory's first cluster, from its entry in the root
+' @local bigdirSecond - The big directory's second cluster; 0 when it cannot be found
 
     cd(@"/")
     stepOn(@"newDirectory", @"BIGDIR", sd.newDirectory(@"BIGDIR"))
@@ -610,8 +620,20 @@ PRI phaseBigDirectory() | entriesPerCluster, fillCount, idx, createCode, made
     if createCode <> sd.SUCCESS
         stepOn(@"fill-stopped", @"BIGDIR", createCode)
 
+    ' The chain is whole here: the directory has grown once, and only at the last slot of its
+    ' last cluster. The root is not touched by anything that follows, so it is read with the FAT.
+    bigdirSecond := 0
+    bigdirFirst := findEntryCluster(geoRootClus, @"BIGDIR     ", TRUE)
+    if bigdirFirst >= sd.ROOT_CLUSTER
+        bigdirSecond := fatLink(bigdirFirst)
+        if bigdirSecond < sd.ROOT_CLUSTER OR bigdirSecond +>= sd.FAT32_EOC_MIN
+            bigdirSecond := 0
+
     ' Every earlier slot is taken, so this directory's entry lands in the second cluster
     stepOn(@"newDirectory", @"LATESUB", sd.newDirectory(@"LATESUB"))
+    latesubCluster := 0
+    if bigdirSecond <> 0
+        latesubCluster := findEntryCluster(bigdirSecond, @"LATESUB    ", FALSE)
 
     ' The last slot of the first cluster, which is not the directory's last cluster
     bigName(entriesPerCluster - DOT_ENTRIES)
@@ -956,9 +978,73 @@ PRI digestOneDirectory(dirIdx) | clstr, sctrIdx, entryIdx, accum, clusterCnt, st
     else
         emit(@"RAWFAIL", @"DIR", status, dirIdx)
 
+PRI entryNamed(pEntry, pName) : bMatch | nameIdx
+' Whether a directory entry is a live short entry with a given name.
+'
+' @param pEntry - The entry
+' @param pName - The 11-byte name field it must hold, padded with spaces
+' @returns bMatch - TRUE when it is live, not a long-name entry, and the name matches
+' @local nameIdx - Name character index
+
+    bMatch := BYTE[pEntry] <> 0 AND BYTE[pEntry] <> sd.DIR_ENTRY_DELETED AND BYTE[pEntry + sd.DE_ATTR_OFFSET] <> sd.ATTR_LFN
+    if bMatch
+        repeat nameIdx from 0 to SFN_NAME_BYTES - 1
+            if BYTE[pEntry + nameIdx] <> BYTE[pName + nameIdx]
+                bMatch := FALSE
+                quit
+
+PRI findEntryCluster(startClus, pName, bFollow) : found | clstr, sctrIdx, entryIdx, chainCnt, pEntry
+' Find a live entry by name with raw reads, and return its first cluster. The driver's own
+' search is not used. The scan covers the sectors of one cluster, or of the whole chain when
+' asked to follow the FAT.
+'
+' @param startClus - The directory cluster to start in
+' @param pName - The 11-byte name field to find, padded with spaces
+' @param bFollow - TRUE to follow the FAT chain, FALSE to scan only the start cluster
+' @returns found - The entry's first cluster; 0 when there is no such entry or a read failed
+' @local clstr - Cluster being scanned
+' @local sctrIdx - Sector within the cluster
+' @local entryIdx - Entry within the sector
+' @local chainCnt - Clusters scanned
+' @local pEntry - The entry under inspection
+
+    found := 0
+    fatSecCached := -1
+    clstr := startClus
+    chainCnt := 0
+    repeat
+        repeat sctrIdx from 0 to geoSecPerClus - 1
+            if sd.readSectorRaw(clusterSector(clstr) + sctrIdx, @secBuf) <> sd.SUCCESS
+                return 0
+            repeat entryIdx from 0 to ENTRIES_PER_SECTOR - 1
+                pEntry := @secBuf + entryIdx * sd.DIR_ENTRY_SIZE
+                if entryNamed(pEntry, pName)
+                    return (WORD[pEntry + sd.DE_CLUS_HI_OFFSET] << CLUSTER_HI_SHIFT) | WORD[pEntry + sd.DE_CLUS_LO_OFFSET]
+        chainCnt++
+        if NOT bFollow
+            return 0
+        clstr := fatLink(clstr)
+        if clstr < sd.ROOT_CLUSTER OR clstr +>= sd.FAT32_EOC_MIN OR chainCnt >= MAX_CHAIN_CLUSTERS
+            return 0
+
+PRI dirListed(pName) : bFound | listIdx
+' Whether the list of directories met by the walk holds a name.
+'
+' @param pName - The directory name, trimmed
+' @returns bFound - TRUE when the list holds it
+' @local listIdx - Which directory
+
+    bFound := FALSE
+    repeat listIdx from 0 to dirCount - 1
+        if strcomp(@dirName + listIdx * NAME_BYTES, pName)
+            bFound := TRUE
+            quit
+
 PRI digestDirectories() | dirIdx
 ' Digest the root and every directory reachable from it. Subdirectories are added to the
-' list as the walk meets them.
+' list as the walk meets them. LATESUB, whose first cluster was found by a raw scan when it
+' was made, is added to the list when the walk did not meet it, so that its line is printed
+' in every transcript and counted in regionCount the same way.
 '
 ' @local dirIdx - Which directory
 
@@ -967,9 +1053,16 @@ PRI digestDirectories() | dirIdx
     bytefill(@dirName, 0, NAME_BYTES)
     dirName[0] := "/"
     dirIdx := 0
-    repeat while dirIdx < dirCount
-        digestOneDirectory(dirIdx)
-        dirIdx++
+    repeat
+        repeat while dirIdx < dirCount
+            digestOneDirectory(dirIdx)
+            dirIdx++
+        if latesubCluster == 0 OR dirListed(@"LATESUB") OR dirCount >= DIR_MAX
+            quit
+        dirCluster[dirCount] := latesubCluster
+        bytefill(@dirName + dirCount * NAME_BYTES, 0, NAME_BYTES)
+        bytemove(@dirName + dirCount * NAME_BYTES, @"LATESUB", 8)
+        dirCount++
 
 CON ' ---- License ----
 
