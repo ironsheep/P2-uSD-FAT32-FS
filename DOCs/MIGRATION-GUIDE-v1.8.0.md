@@ -305,6 +305,20 @@ An FSInfo free count above the volume's cluster count, or a trail signature othe
 write that sector at `unmount()` or `sync()`. A sector the driver wrote only to keep a
 second copy is no longer written; only the FSInfo `BPB_FSInfo` names is updated.
 
+**A free count the session can no longer trust is written as unknown.** The FSInfo count is
+only the last count the previous system knew. When a session's allocations and frees take it
+below 0 or above the volume's cluster count, the driver stops tracking it, and `unmount()` or
+`sync()` writes `$FFFF_FFFF` to FSInfo, so the next mount does not trust the wrong count.
+
+**An empty file's entry that names a cluster is opened without it.** A file of size 0 has
+first cluster 0 (fatgen103). `openFileWrite()` on an empty entry that names a cluster, which
+is damage, starts the file with no cluster: the first write allocates a new one, and the
+cluster the entry named is neither written nor freed, since it may be another file's.
+
+**`fileFragments()` and `compactFile()` refuse a cyclic chain with `E_BAD_CHAIN`.** A chain
+that links back to a cluster it has already visited has no fragment count, so none is
+returned.
+
 **A root directory away from cluster 2 now works.** FAT32 lets the boot sector name any
 cluster as the root's first (usually 2, but a utility that moves the root off a bad
 cluster 2 names another). v1.7.x read cluster 2 as the root whatever the boot sector said;

@@ -15,8 +15,12 @@ tools/logs/f4-neg-shim/ as
   * a copy of tools/logs/f4-old/ (the driver at commit 07ad25d; never modified),
   * with every WORKING-TREE regression suite and isp_rt_utilities copied over src/regression-tests/,
   * the OLD src/UTILS/isp_fsck_utility.spin2 copied in for the format suite's arm,
+  * the old formatter and fsck each given ONE method the format suite calls (UTILITY_SHIMS):
+    formatVolume() formats the whole card with the label (the old formatter cannot size a
+    volume), and getUnsupportedCount() returns 0 (the old fsck refuses nothing as unsupported).
+    Each is inserted ahead of the file's `PUB stop()`; removing it restores the old md5,
   * and the old driver patched by INSERTING, inside its existing `#ifdef SD_INCLUDE_DEBUG` region,
-    ahead of debugGetDirSec(), two DEBUG-tier getters and one test-hook stub:
+    ahead of debugGetDirSec(), two DEBUG-tier getters and two stubs:
         debugGetDataSec()        root_sec. In the old driver do_mount sets
                                  root_sec := fat_sec + 2 * sec_per_fat, which is the first
                                  sector of the data region (cluster 2); the root directory is
@@ -25,6 +29,8 @@ tools/logs/f4-neg-shim/ as
         setTestMaxDirEntries()   a stub that changes nothing: the old driver has no directory size
                                  limit, so the directory-limit test runs against a driver that
                                  ignores the limit, which is what it is there to show.
+        volumeFlagsAtMount()     returns $FF, none of the VF_ codes: the old driver keeps no
+                                 volume flags, so every flag check fails, as it must.
     and by INSERTING a CON block of the driver constants the working-tree suites use that the old
     driver lacks (SHIM_CONSTANTS), ahead of its `CON ' 8.3 Short Filename (SFN) constants` block.
     The patch adds methods and constants only. No existing line of the driver changes. A constant
@@ -84,7 +90,55 @@ CONST_ANCHOR = "CON ' 8.3 Short Filename (SFN) constants\n"
 SHIM_CONSTANTS = (
     ("FSINFO_TRAIL_SIG", "$AA55_0000", "FSInfo trail signature"),
     ("ATTR_LFN_MASK", "$3F", "attribute bits compared against ATTR_LFN to recognise a long filename entry"),
+    ("FAT1_CELL_OFFSET", "4", "byte offset of FAT[1] in the first sector of each FAT"),
+    ("FAT1_CLEAN_SHUTDOWN", "$0800_0000", "FAT[1] ClnShutBitMask (fatgen103)"),
+    ("FAT1_NO_DISK_ERROR", "$0400_0000", "FAT[1] HrdErrBitMask (fatgen103)"),
+    ("VF_NONE", "$00", "volumeFlagsAtMount(): clean and no disk error"),
+    ("VF_NOT_CLEAN", "$01", "volumeFlagsAtMount(): clean-shutdown bit was 0"),
+    ("VF_DISK_ERROR", "$02", "volumeFlagsAtMount(): hard-error bit was 0"),
+    ("FAT32_MAX_CLUSTERS", "$0FFF_FFF5", "most data clusters a FAT32 volume can number"),
+    ("FAT32_MAX_FAT_SECTORS", "$0020_0000", "sectors in the largest FAT a 28-bit cell can fill"),
+    ("FAT32_MIN_CLUSTERS", "65_525", "fewest data clusters a FAT32 volume can have (fatgen103)"),
+    ("DIR_ENTRY_KANJI", "$05", "DIR_Name[0] that stands in for $E5"),
 )
+
+# Utility methods the working-tree format suite calls that the old utilities lack:
+# (path from the tree root, the old file's md5, the anchor the method goes ahead of, the method).
+# Each is added and nothing else changes; build() verifies that removing it restores the md5.
+UTILITY_SHIMS = (
+    (os.path.join("src", "UTILS", "isp_format_utility.spin2"), "528a5a4071dda81d9592ec2949c49b53",
+     "PUB stop()\n",
+     """PUB formatVolume(cs, mosi, miso, sck, pLabel, volumeSectors) : bSuccess
+'' NEGATIVE-ARM SHIM: this formatter cannot size a volume, so the size is ignored and the
+'' whole card is formatted with the label, which is what this formatter does.
+''
+'' @returns bSuccess - formatWithLabel()'s result
+
+    volumeSectors := volumeSectors
+    bSuccess := formatWithLabel(cs, mosi, miso, sck, pLabel)
+
+"""),
+    (os.path.join("src", "UTILS", "isp_fsck_utility.spin2"), "b1a20acf143974e5de1bc5854fe5fff8",
+     "PUB stop()\n",
+     """PUB getUnsupportedCount() : count
+'' NEGATIVE-ARM SHIM: this utility refuses no volume feature as unsupported.
+''
+'' @returns count - Always 0
+
+    count := 0
+
+"""),
+)
+
+VOLUME_FLAGS_STUB = """PUB volumeFlagsAtMount() : volFlags
+'' DEBUG (negative-arm shim): This driver keeps no volume flags. $FF is none of the VF_ codes,
+'' so every check of the flags fails here, as it must on a driver without them.
+''
+'' @returns volFlags - Always $FF
+
+  volFlags := $FF
+
+"""
 
 DATA_SEC_GETTER = """PUB debugGetDataSec() : sector
 '' DEBUG (negative-arm shim): Return the first sector of the data region, cluster 2's first
@@ -170,7 +224,28 @@ def inserted_block(total_source):
     if total_source not in TOTAL_CLUSTERS_GETTERS:
         raise Refused("--total-clusters-from %s builds nothing: the old driver keeps no BPB total "
                       "sector count (see the module docstring)" % total_source)
-    return DATA_SEC_GETTER + TOTAL_CLUSTERS_GETTERS[total_source] + MAX_DIR_ENTRIES_STUB
+    return DATA_SEC_GETTER + TOTAL_CLUSTERS_GETTERS[total_source] + MAX_DIR_ENTRIES_STUB + VOLUME_FLAGS_STUB
+
+
+def patch_utilities(dest):
+    """Add each UTILITY_SHIMS method to the old tree's utility, refused unless the file is the
+    declared old one and its anchor occurs exactly once; then verify that removing the method
+    restores the old md5."""
+    for rel, old_md5, anchor, block in UTILITY_SHIMS:
+        path = os.path.join(dest, rel)
+        raw = read_bytes(path)
+        if md5_of(raw) != old_md5:
+            raise Refused("%s hashes to %s, not the old utility's %s" % (path, md5_of(raw), old_md5))
+        write_atomic(path, insert_block(raw.decode("utf-8"), block, anchor))
+        if not verify_utility(path, old_md5, anchor, block):
+            raise Refused("%s does not reduce to the old utility once the method is removed" % path)
+
+
+def verify_utility(path, old_md5, anchor, block):
+    text = read_bytes(path).decode("utf-8")
+    if text.count(block + anchor) != 1:
+        return False
+    return md5_of(text.replace(block + anchor, anchor, 1).encode("utf-8")) == old_md5
 
 
 def refuse_defined_constants(driver_text):
@@ -262,6 +337,9 @@ def build(root, total_source, old_rel=OLD_REL, dest_rel=DEST_REL, old_md5=OLD_DR
     copy_file_atomic(os.path.join(old, FSCK_REL), os.path.join(dest, FSCK_REL))
     out("copied %d working-tree .spin2 file(s) into %s" % (copied, SUITES_REL))
     out("old isp_fsck_utility.spin2 copied in for the format suite")
+    patch_utilities(dest)
+    out("patched utilities: %s; each verified to reduce to the old file"
+        % ", ".join(os.path.basename(s[0]) + " +" + s[3].split("(")[0].split()[-1] for s in UTILITY_SHIMS))
 
     multihandle = os.path.join(suites_dst, "SD_RT_multihandle_tests.spin2")
     new_text, titles = strip_sign_bit_tests(read_bytes(multihandle).decode("utf-8"))
@@ -269,7 +347,7 @@ def build(root, total_source, old_rel=OLD_REL, dest_rel=DEST_REL, old_md5=OLD_DR
     for title in titles:
         out("ARGUED BY READING (not built, needs testInvalidateCacheRange): %s" % title)
     out("patched driver: debugGetDataSec() = root_sec; debugGetTotalClusters() from %s%s; "
-        "setTestMaxDirEntries() a stub; constants %s"
+        "setTestMaxDirEntries() and volumeFlagsAtMount() stubs; constants %s"
         % (total_source, " (PROVISIONAL: not the new driver's count)" if total_source == "fat-capacity" else "",
            ", ".join(c[0] for c in SHIM_CONSTANTS)))
     if not verify_driver(os.path.join(dest, DRIVER_REL), total_source, old_md5):
@@ -366,6 +444,19 @@ def selftest():
                    md5_of(read_bytes(copy)) != OLD_DRIVER_MD5)
         else:
             print("selftest: %s is absent; the real-driver cases were NOT run" % old_driver)
+
+        for rel, old_md5, anchor, block in UTILITY_SHIMS:
+            old_util = os.path.join(ROOT, OLD_REL, rel)
+            name = os.path.basename(rel)
+            if not os.path.exists(old_util):
+                print("selftest: %s is absent; its shim case was NOT run" % old_util)
+                continue
+            copy = os.path.join(work, name)
+            shutil.copyfile(old_util, copy)
+            text = read_bytes(copy).decode("utf-8")
+            write_atomic(copy, insert_block(text, block, anchor))
+            expect("%s: the shim method added, then removed, restores the old md5" % name,
+                   verify_utility(copy, old_md5, anchor, block))
 
         suite = ("PUB x()\n\nPRI testCacheRangeSignBit() | cleared\n' doc\n\n"
                  '    utils.startTestGroup(@"Cache Range Invalidation Across Sector 2^31")\n\n'

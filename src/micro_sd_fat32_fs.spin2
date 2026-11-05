@@ -1575,6 +1575,7 @@ DAT  ' ---- Singleton Control ----
         bkboot_sec                              LONG    0                        ' Backup boot record sector (BPB_BkBootSec), 0 = none
         fsi_free_count                         LONG    0                        ' Cached free cluster count
         fsi_nxt_free                            LONG    0                        ' Cached next free cluster hint
+        fsi_count_dropped                       LONG    0                        ' TRUE when this session's FAT changes took a known free count out of range, so FSInfo on the card must be told "unknown"
         vbr_sec                                 LONG    0                        ' Volume Boot Record sector
         cmd_resp_r1_only                        BYTE    0                        ' Set when a CMD8/CMD58 reply COLLAPSED to R1 with no 32-bit tail (spec 7.3.2). Without it, filler is parsed as an answer
         ocr_value                               LONG    0                        ' Cached OCR register (from CMD58)
@@ -2897,7 +2898,12 @@ PUB freeSpace() : sectorCount
 '' would be told there is no room -- or, reasoning the other way, would trust space that
 '' was never verified. Zero-with-an-error cannot be mistaken for either.
 ''
-'' @returns sectorCount - Number of free sectors on the card, or 0 if the scan failed
+'' *** THE COUNT IS UNSIGNED. *** A FAT32 volume has fewer than 2^32 sectors, so the count
+'' always fits in 32 bits, but with 1 TB or more free it is 2^31 or more, which is negative as
+'' a signed long. Divide it with +/ and compare it with +< and +>, as cardSizeSectors()'s
+'' result is handled. A failure is never a negative value: it is 0, with the reason in ERROR().
+''
+'' @returns sectorCount - Number of free sectors on the card (unsigned), or 0 if the scan failed
 
   if send_command(CMD_FREESPACE, 0, 0, 0, 0) == SUCCESS
     sectorCount := pb_data0
@@ -2986,10 +2992,13 @@ CON ' ---- Defragmentation API ----
 
 PUB fileFragments(p_path) : fragment_count
 '' Count the number of non-contiguous fragments in a file's cluster chain.
-'' A contiguous file returns 1. An empty file returns 0.
+'' A contiguous file returns 1. An empty file returns 0. A chain that links to a cluster the
+'' volume does not have, or back to a cluster it has already visited (a cycle), has no
+'' fragment count and returns E_BAD_CHAIN.
 ''
 '' @param p_path - Pointer to null-terminated path string
 '' @returns fragment_count - Fragment count (1 = contiguous), 0 if empty, or negative error code
+''                           (E_BAD_CHAIN for a damaged chain, as above)
 
   fragment_count := send_command(CMD_FILE_FRAGMENTS, p_path, 0, 0, 0)
   if fragment_count == SUCCESS
@@ -3561,7 +3570,11 @@ PUB fatClusterCapacity(fatSctrs) : capacity
 PUB syncDirCache()
 '' Force directory cache invalidation - invalidates the directory sector cache.
 '' The next read will re-fetch from card.
-'' Use after file operations to ensure consistency when multiple files are accessed.
+''
+'' NOT NEEDED AFTER FILE OPERATIONS. Every sector the driver writes drops every cache that
+'' holds that sector, so a lookup after a create, rename, delete or close always sees the
+'' card's current contents. This call only makes the next directory read a cache miss, which
+'' a test uses to aim an injected fault at that read.
 '' This is safe to call from any cog (just sets a DAT variable to -1).
 
   dir_sec_in_buf := -1
@@ -8161,6 +8174,7 @@ PRI do_mount() : status | reserved, pPart, pVBR, pFSI, p_entry, next_cluster, rd
                 vol_corrupt := TRUE                                                              ' a root chain the volume cannot have is damage, whatever the label
 
             ' Read FSInfo sector for free cluster count and next-free hint
+            fsi_count_dropped := FALSE
             if fsinfo_sec > 0 AND fsinfo_sec < reserved
               if readSector(vbr_sec + fsinfo_sec, BUF_DATA) < 0                        ' status intentionally flattened: FSInfo is optional; an unreadable one degrades to no cached free count, it does not fail the mount
                 DEBUG[CH_MOUNT]("  [do_mount] FSInfo read failed, continuing without free count")
@@ -8228,6 +8242,7 @@ PRI clearVolumeGeometry()
   bkboot_sec := 0
   fsi_free_count := 0
   fsi_nxt_free := 0
+  fsi_count_dropped := FALSE
   longfill(@cog_dir_sec, 0, 8)
 
 PRI do_unmount() : status | sync_status, close_status, idx
@@ -8531,6 +8546,14 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, next_link, 
     ' Populate handle state from directory entry
     start_cluster := firstCluster()
     file_size := fileSize()
+    if file_size == 0
+      ' AN EMPTY FILE OWNS NO CLUSTER (fatgen103: a zero-length file "has a first cluster
+      ' number of 0"). An entry of size 0 that names one is damage, and the chain it names may
+      ' belong to another file. Adopting it would make the first write land in that chain, and
+      ' the close of a file still empty free it. So the handle starts with no cluster, the
+      ' first write allocates a fresh one, and the chain the entry named is left on the card
+      ' untouched, as lost clusters for a check to find.
+      start_cluster := 0
     h_start_clus[handle] := start_cluster
     h_size[handle] := file_size
     h_attr[handle] := attributes()
@@ -8574,8 +8597,8 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, next_link, 
         bytemove(getHandleBuffer(handle), @buf, SECTOR_SIZE)
         h_buf_sector[handle] := h_sector[handle]        ' Tagged and clean: HF_DIRTY is not set
     else
-      ' Empty file (size 0) - position at start. A PC-written empty file
-      ' carries start cluster 0; clus2sec(0) lands BELOW data_sec and
+      ' Empty file (size 0) - position at start, with start cluster 0 (set
+      ' above, whatever the entry named); clus2sec(0) lands BELOW data_sec and
       ' would trip the write path's metadata backstop, making the
       ' file permanently unappendable. Sector 0 is a safe sentinel: nothing
       ' reads it before the first write (flush is gated on HF_DIRTY, seek
@@ -8729,6 +8752,11 @@ PRI releaseEmptyReservation(handle) : status
 ' with first cluster 0 for any handle of size 0 -- so the entry never names a cluster this
 ' frees. A chain kept for a file that has data, including clusters reserved beyond its size,
 ' is left alone: a chain may be longer than the size needs.
+'
+' THE CHAIN FREED IS ALWAYS ONE THIS HANDLE ALLOCATED. A handle of size 0 gets its start
+' cluster only from its own first write or, under DEFRAG, its own reservation:
+' do_open_write() never adopts the cluster an empty entry on the card names (see there). So
+' a damaged entry's chain, which may be another file's, is never freed here.
 '
 ' @param handle - Slot of a write handle that has just been synced
 ' @returns status - SUCCESS (also when there was nothing to release), or freeClusterChain()'s
@@ -12158,8 +12186,10 @@ PRI commitFatSector(fat_sector, free_delta) : status
 ' necessarily correct"). If it was low or high, applying free_delta can take it below 0 or
 ' above total_clusters, and FSI_Free_Count may hold neither: it is at most the volume's
 ' cluster count, or $FFFF_FFFF for unknown. So such a count is set to $FFFF_FFFF, exactly
-' as the mount treats an out-of-range FSInfo count: no later change moves it, and
-' updateFSInfo() does not write the FSInfo sector again, which keeps the count it held last.
+' as the mount treats an out-of-range FSInfo count, and no later change moves it. The card's
+' FSInfo still holds the in-range count the mount read, which these changes have made wrong,
+' and the next mount would accept it. So fsi_count_dropped is set, and updateFSInfo() writes
+' $FFFF_FFFF to the card, which tells the next mount to count the FAT itself.
 '
 ' @param fat_sector - The sector's index within a FAT copy (cluster >> 7 for a cluster's cell)
 ' @param free_delta - Change to the free cluster count once FAT1 holds the sector: negative
@@ -12174,6 +12204,7 @@ PRI commitFatSector(fat_sector, free_delta) : status
     fsi_free_count += free_delta
     if fsi_free_count < 0 OR fsi_free_count > total_clusters
       fsi_free_count := $FFFF_FFFF
+      fsi_count_dropped := TRUE
   if (status := writeSector(fat2_sec + fat_sector, BUF_FAT)) < 0
     DEBUG[CH_SECTOR]("  [commitFatSector] FAT2 write FAILED at sector ", udec_(fat_sector))
 
@@ -12496,11 +12527,18 @@ PRI updateFSInfo() : bSuccess | pFSI, wr_status, rd_status, mark_was_pending
 ' separates them: it stays SUCCESS when there was simply nothing to do, and
 ' carries the error code when an update was attempted and did not land.
 '
+' AN UNKNOWN COUNT IS WRITTEN ONLY WHEN THIS SESSION MADE IT UNKNOWN. A count that was
+' already unknown at mount ($FFFF_FFFF, out of range, or no valid FSInfo) leaves the sector
+' as the mount found it. A count this session's FAT changes took out of range
+' (fsi_count_dropped, see commitFatSector()) is written as $FFFF_FFFF, because the in-range
+' count on the card is no longer right (fatgen103, the FSI_Free_Count row: $FFFF_FFFF means
+' the count is not known). That can only happen after a valid FSInfo was read at mount.
+'
 ' @returns bSuccess - TRUE when the FSInfo sector was updated, FALSE otherwise
 ' @local pFSI - Pointer overlaid on buf for fsinfo_t struct access
 
   fsinfo_error := SUCCESS
-  if fsinfo_sec == 0 OR fsi_free_count == $FFFF_FFFF
+  if fsinfo_sec == 0 OR (fsi_free_count == $FFFF_FFFF AND NOT fsi_count_dropped)
     DEBUG[CH_MOUNT]("  [updateFSInfo] No valid FSInfo to update")  '  not a failure -- fsinfo_error stays SUCCESS
   elseif (rd_status := readSector(vbr_sec + fsinfo_sec, BUF_DATA)) < 0
     DEBUG[CH_MOUNT]("  [updateFSInfo] FSInfo read FAILED")
@@ -12535,6 +12573,7 @@ PRI updateFSInfo() : bSuccess | pFSI, wr_status, rd_status, mark_was_pending
         fsinfo_error := wr_status
       else
         DEBUG[CH_MOUNT]("  [updateFSInfo] Updated FSInfo: free_count=", udec(fsi_free_count))
+        fsi_count_dropped := FALSE                      '  the card now says unknown, if that is what it must say
         bSuccess := true
       vol_mark_pending := mark_was_pending
 
@@ -12993,12 +13032,22 @@ PRI countFileFragments(first_cluster) : count | clus, next_clus, loop_count
 ' Count the number of non-contiguous fragments in a file's cluster chain.
 ' A contiguous file has fragment count 1; each gap increments the count.
 '
+' A CHAIN THAT IS NOT A CHAIN HAS NO FRAGMENT COUNT. The chain is first walked by
+' validateChain(), which refuses a link that is not a cluster of the volume and a chain that
+' links back to a cluster it has already visited, as soon as the walk comes back round. A
+' cyclic chain is therefore E_BAD_CHAIN, not a count, and it is refused in about as many links
+' as the cycle has rather than after the volume's cluster count. compactFile() counts
+' fragments first, so the same refusal stops it before it reads or writes anything else.
+'
 ' @param first_cluster - First cluster of the file's chain
 ' @returns count - Fragment count (1 = contiguous), 0 if empty chain, E_BAD_CHAIN when a link
-'                 is not a cluster of the volume, a card-level code on FAT read failure
+'                 is not a cluster of the volume or the chain links back on itself, a card-level
+'                 code on FAT read failure
 
   if first_cluster < ROOT_CLUSTER
     count := 0                                          '  empty or invalid chain
+  elseif (count := validateChain(first_cluster)) <> SUCCESS
+    DEBUG[CH_FILE]("  [countFileFragments] chain refused: ", sdec_(count))
   else
     count := 1
     clus := first_cluster
@@ -13014,14 +13063,11 @@ PRI countFileFragments(first_cluster) : count | clus, next_clus, loop_count
         count++
       clus := next_clus
       loop_count++
-      ' Volume-derived, not a round constant -- see maxChainClusters(). The old 100000
-      ' truncated a legitimate large file's fragment count SILENTLY and returned it as a
-      ' plausible number; this bound cannot be reached by any chain a correct FAT can
-      ' express. *** The silent-truncation contract is unchanged: a
-      ' count-typed return cannot carry a status, so saying WHY it stopped needs a
-      ' companion field, on the do_freespace/freespace_error model.
-      if loop_count +> maxChainClusters()               '  safety limit
-        quit
+      ' A backstop only: validateChain() above has already walked this chain to its end
+      ' within the same bound, so a walk this long means the FAT changed between the two
+      ' walks, and the count would be meaningless.
+      if loop_count +> maxChainClusters()
+        return E_BAD_CHAIN
 
 PRI findContiguousRun(cluster_count) : first_cluster | fat_idx, entry, run_start, run_length, rd_status
 ' Scan FAT for a contiguous run of N free clusters.

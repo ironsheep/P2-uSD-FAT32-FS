@@ -263,6 +263,10 @@ roEntryBefore   BYTE    0[sd.DIR_ENTRY_SIZE]
 ncName          BYTE    "RTNC.TXT", 0
 sfnNc           BYTE    "RTNC    TXT"
 neName          BYTE    "RTNE.TXT", 0
+xlaName         BYTE    "RTXLA.TXT", 0
+sfnXla          BYTE    "RTXLA   TXT"
+xleName         BYTE    "RTXLE.TXT", 0
+sfnXle          BYTE    "RTXLE   TXT"
 ncEntryBefore   BYTE    0[sd.DIR_ENTRY_SIZE]
 
 ' Entry-field group: a file whose entry carries bytes the driver does not own, the name it is
@@ -455,9 +459,6 @@ PRI runTests() | bNibble, result, handle, hndl1, hndl2, hndl3, fileSize, bytesWr
     else
         debug("  SKIP: handle invalid, skipping write/close")
 
-    ' Invalidate the directory-sector cache tag, so the next directory read comes from the card
-    sd.syncDirCache()
-
     ' DIAGNOSTIC: Print buffer addresses
     debug("  DIAG: @sectorBuffer = ", uhex_long_(@sectorBuffer))
     debug("  DIAG: Testing basic sector read (MBR)...")
@@ -643,9 +644,6 @@ PRI runTests() | bNibble, result, handle, hndl1, hndl2, hndl3, fileSize, bytesWr
     ' ----------------------------------
     utils.startTestGroup(@"File Rename")
 
-    ' Invalidate the directory-sector cache tag before the rename operations
-    sd.syncDirCache()
-
     utils.startTest(@"rename() changes filename")
     result := sd.rename(@testfile1, @renamedFile)
     utils.evaluateSingleValue(result, @"rename()", sd.SUCCESS)
@@ -805,6 +803,7 @@ PRI runTests() | bNibble, result, handle, hndl1, hndl2, hndl3, fileSize, bytesWr
     moveByStoredNameGroup()
     readOnlyGroup()
     noClusterReadGroup()
+    emptyEntryClusterGroup()
     entryFieldsGroup()
     hiddenListingGroup()
 
@@ -812,9 +811,6 @@ PRI runTests() | bNibble, result, handle, hndl1, hndl2, hndl3, fileSize, bytesWr
     ' TEST GROUP: Multiple file creation
     ' ----------------------------------
     utils.startTestGroup(@"Multiple File Creation")
-
-    ' Invalidate the directory-sector cache tag before the multiple file operations
-    sd.syncDirCache()
 
     ' Break the inheritance from the earlier groups. testfile1 survives the
     ' creation group and testfile2/3 may survive the deletion and rename groups
@@ -2763,6 +2759,124 @@ PRI noClusterReadGroup() | handle, bOk, bPlanted, bPatchWrote, status, rootSec, 
                 bOk := readsPattern(@ncName)
     utils.evaluateSubBool(bOk, @"with the cluster words restored the file reads back its 600 bytes", true)
     utils.evaluateSubBool(sd.deleteFile(@ncName) == sd.SUCCESS AND sd.deleteFile(@neName) == sd.SUCCESS, @"both fixtures deleted", true)
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+
+PRI setEntryClusterRaw(firstSec, pSfn, cluster) : bLanded
+' Write the first-cluster words of the entry that carries pSfn in the directory at firstSec,
+' behind the driver's back, make the driver re-read, and prove the entry reads back with that
+' cluster. Leaves the entry's sector in sectorBuffer.
+'
+' @param firstSec - The directory's first sector
+' @param pSfn - The entry's 11-byte name
+' @param cluster - The first cluster to give it
+' @returns bLanded - TRUE when the entry reads back with that first cluster
+
+    bLanded := false
+    if findEntryRawIn(firstSec, pSfn)
+        WORD[@sectorBuffer + arcOfs + sd.DE_CLUS_HI_OFFSET] := cluster >> 16
+        WORD[@sectorBuffer + arcOfs + sd.DE_CLUS_LO_OFFSET] := cluster & $FFFF
+        if sd.writeSectorRaw(arcSec, @sectorBuffer) == sd.SUCCESS
+            sd.setTestInvalidateCaches()
+            if findEntryRawIn(firstSec, pSfn)
+                bLanded := entryClusterRaw() == cluster
+
+PRI removeCrossLinkFixtures(rootSec, ownerClus)
+' Delete both fixtures of emptyEntryClusterGroup(). An empty-file entry that still names the
+' owner's cluster (or any cluster, when the owner's is not known) has its cluster words zeroed
+' first, so its delete cannot free a chain that belongs to the owner.
+'
+' @param rootSec - The root's first sector
+' @param ownerClus - The owner file's first cluster, or 0 when not known
+
+    if findEntryRawIn(rootSec, @sfnXle)
+        if ownerClus == 0 OR entryClusterRaw() == ownerClus
+            setEntryClusterRaw(rootSec, @sfnXle, 0)
+    sd.deleteFile(@xleName)
+    sd.deleteFile(@xlaName)
+
+PRI emptyEntryClusterGroup() | handle, bOk, bPlanted, status, rootSec, ownerClus, cell1Before, cell2Before, written
+' fatgen103: a zero-length file "has a first cluster number of 0". An empty entry that names a
+' cluster is damage, and the cluster may be another file's. The entry of an empty file is patched
+' raw to name the first cluster of a 600-byte file. Opened for writing and closed with nothing
+' written, it must not free that cluster. Opened for writing and written, its data must go to a
+' cluster of its own, and the other file must read back unchanged.
+'
+' @local handle - File handle
+' @local bOk - A check passed
+' @local bPlanted - The empty entry was patched to name the owner's cluster and reads back so
+' @local status - Most recent driver return code
+' @local rootSec - The root's first sector
+' @local ownerClus - The 600-byte file's first cluster
+' @local cell1Before - FAT1's cell for that cluster before the empty file was opened
+' @local cell2Before - FAT2's cell for that cluster before the empty file was opened
+' @local written - writeHandle() count
+
+    utils.startTestGroup(@"An empty file that names another file's cluster")
+
+    utils.startTest(@"openFileWrite() of an empty entry naming a cluster neither frees that cluster nor writes into it")
+    utils.setCheckCountPerTest(8)
+    rootSec := sd.debugGetRootSec()
+    sd.changeDirectory(@"/")
+    removeCrossLinkFixtures(rootSec, 0)
+
+    bPlanted := false
+    ownerClus := 0
+    cell1Before := -1
+    cell2Before := -1
+    if writePattern(@xlaName)
+        if findEntryRawIn(rootSec, @sfnXla)
+            ownerClus := entryClusterRaw()
+    if ownerClus +>= sd.ROOT_CLUSTER
+        cell1Before := fatCell(1, ownerClus)
+        cell2Before := fatCell(2, ownerClus)
+        handle := sd.createFileNew(@xleName)
+        if handle >= 0
+            if sd.closeFileHandle(handle) == sd.SUCCESS
+                if setEntryClusterRaw(rootSec, @sfnXle, ownerClus)
+                    bPlanted := LONG[@sectorBuffer + arcOfs + sd.DE_FILESIZE_OFFSET] == 0 AND cell1Before >= 0 AND cell2Before >= 0
+    utils.evaluateSubBool(bPlanted, @"RTXLE.TXT has size 0 and names RTXLA.TXT's first cluster (raw patch, read back)", true)
+
+    status := -1
+    if bPlanted
+        handle := sd.openFileWrite(@xleName)
+        status := handle
+        if handle >= 0
+            status := sd.closeFileHandle(handle)
+    utils.evaluateSubValue(status, @"opened for writing and closed with nothing written", sd.SUCCESS)
+    bOk := false
+    if bPlanted
+        bOk := fatCell(1, ownerClus) == cell1Before AND fatCell(2, ownerClus) == cell2Before
+    utils.evaluateSubBool(bOk, @"the owner's cluster cell is unchanged in both FATs (raw)", true)
+    bOk := false
+    if bPlanted
+        bOk := readsPattern(@xlaName)
+    utils.evaluateSubBool(bOk, @"RTXLA.TXT reads back its 600 bytes", true)
+
+    written := -1
+    if bPlanted                                                                 ' nested, not AND: Spin2 evaluates both sides, and the patch must not run unplanted
+        if setEntryClusterRaw(rootSec, @sfnXle, ownerClus)
+            handle := sd.openFileWrite(@xleName)
+            if handle >= 0
+                bytefill(@emBuf, $A5, 600)
+                written := sd.writeHandle(handle, @emBuf, 600)
+                if sd.closeFileHandle(handle) <> sd.SUCCESS
+                    written := -1
+    utils.evaluateSubValue(written, @"600 bytes written to the re-patched empty file and closed", 600)
+    bOk := findEntryRawIn(rootSec, @sfnXle)
+    if bOk
+        bOk := entryClusterRaw() +>= sd.ROOT_CLUSTER AND entryClusterRaw() <> ownerClus
+    utils.evaluateSubBool(bOk, @"RTXLE.TXT now names a cluster of its own (raw)", true)
+    bOk := false
+    if bPlanted
+        bOk := readsPattern(@xlaName)
+        if bOk
+            bOk := fatCell(1, ownerClus) == cell1Before AND fatCell(2, ownerClus) == cell2Before
+    utils.evaluateSubBool(bOk, @"RTXLA.TXT reads back its 600 bytes and its cluster cell is unchanged", true)
+
+    removeCrossLinkFixtures(rootSec, ownerClus)
+    bOk := NOT findEntryRawIn(rootSec, @sfnXla) AND NOT findEntryRawIn(rootSec, @sfnXle)
+    utils.evaluateSubBool(bOk, @"both fixtures deleted", true)
     utils.showSubTestResults()
     utils.setCheckCountPerTest(1)
 

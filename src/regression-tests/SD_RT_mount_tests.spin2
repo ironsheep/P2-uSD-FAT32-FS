@@ -1336,6 +1336,7 @@ PRI fsInfoTrustCases(vbrLba) | status, clusters
     if utils.requireSetup(clusters > 0, @"SETUP: the volume mounts and reports its cluster count")
         fsInfoUnknownCase(@"FSInfo free count above the volume's clusters is treated as unknown", vbrLba, clusters + FSI_CLUSTERS_PAST_VOLUME, sd.FSINFO_TRAIL_SIG)
         fsInfoUnknownCase(@"FSInfo with a bad trail signature is treated as unknown", vbrLba, PLANTED_FREE_COUNT, 0)
+        fsInfoDroppedCase(vbrLba, clusters)
 
 PRI removeFsiCycleFile()
 ' Delete the FSInfo groups' file if an aborted earlier run left it, so the case that follows
@@ -1433,6 +1434,97 @@ PRI fsInfoUnknownCase(pTitle, vbrLba, plantedCount, plantedTrail) | status, uSta
         status := sd.SUCCESS                             ' nothing was made, so nothing to delete
     utils.evaluateSubValue(status, @"the file is deleted by a second mount", sd.SUCCESS)
 
+    status := sd.SUCCESS
+    if bSaved
+        status := (restoreSector(fsiLba, @saveBuffer)) ? sd.SUCCESS : -1
+    utils.evaluateSubValue(status, @"FSInfo restored", sd.SUCCESS)
+    utils.showSubTestResults()
+
+PRI fsInfoDroppedCase(vbrLba, clusters) | status, uStatus, fsiLba, bPlanted, bSaved, bMade, handle
+' Make a file with data, then plant an FSInfo count equal to the volume's cluster count: in
+' range, so the mount trusts it, but too high for a volume holding that file. Mount and delete
+' the file. The delete frees the file's clusters, which takes the count past the volume's
+' clusters, so it becomes unknown. The card's FSInfo must then say unknown ($FFFF_FFFF) after
+' the unmount: the planted count is wrong, and the next mount would trust it. The sector is
+' restored on every path that changed it.
+'
+' @param vbrLba - The VBR's LBA
+' @param clusters - Data clusters of the volume
+' @local status - Most recent raw-I/O or driver return code
+' @local uStatus - The unmount's return code
+' @local fsiLba - The FSInfo sector's LBA
+' @local bPlanted - The planted sector reads back as planted
+' @local bSaved - The FSInfo sector as found was captured (so a restore is owed)
+' @local bMade - The file exists (its delete is owed)
+' @local handle - The file's handle
+
+    utils.startTest(@"A free count the session takes out of range is written to FSInfo as unknown")
+    utils.setCheckCountPerTest(7)
+
+    removeFsiCycleFile()
+    bMade := false
+    status := -1
+    if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+        handle := sd.createFileNew(@fsiCycleFile)
+        if handle >= 0
+            bMade := true
+            if sd.writeHandle(handle, @fsiCycleText, strsize(@fsiCycleText)) == strsize(@fsiCycleText)
+                status := sd.closeFileHandle(handle)
+            else
+                sd.closeFileHandle(handle)
+        if sd.unmount() <> sd.SUCCESS
+            status := -1
+    sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(status, @"a file with data is made and the volume unmounted", sd.SUCCESS)
+
+    bSaved := false
+    bPlanted := false
+    fsiLba := 0
+    if status == sd.SUCCESS
+        status := sd.readSectorRaw(vbrLba, @sectorBuffer)
+        if status == 0
+            fsiLba := vbrLba + utils.rd16(@sectorBuffer, BPB_FSINFO_OFFSET)
+            if fsiLba > vbrLba
+                status := sd.readSectorRaw(fsiLba, @saveBuffer)
+                bSaved := status == 0
+    if bSaved
+        bytemove(@sectorBuffer, @saveBuffer, sd.SECTOR_SIZE)
+        utils.wr32(@sectorBuffer, 0, sd.FSINFO_LEAD_SIG)
+        utils.wr32(@sectorBuffer, 484, sd.FSINFO_STRUCT_SIG)
+        utils.wr32(@sectorBuffer, FSI_FREE_COUNT_OFFSET, clusters)
+        utils.wr32(@sectorBuffer, FSI_TRAIL_SIG_OFFSET, sd.FSINFO_TRAIL_SIG)
+        status := sd.writeSectorRaw(fsiLba, @sectorBuffer)
+        if status == 0
+            status := sd.readSectorRaw(fsiLba, @sectorBuffer)
+        bPlanted := status == 0 AND utils.rd32(@sectorBuffer, FSI_FREE_COUNT_OFFSET) == clusters AND utils.rd32(@sectorBuffer, FSI_TRAIL_SIG_OFFSET) == sd.FSINFO_TRAIL_SIG
+    utils.evaluateSubBool(bPlanted, @"FSInfo count planted as the volume's cluster count (precondition)", true)
+
+    status := -1
+    if bPlanted
+        status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(status, @"mount over the planted count returns SUCCESS", sd.SUCCESS)
+
+    if status == sd.SUCCESS
+        status := sd.deleteFile(@fsiCycleFile)
+        if status == sd.SUCCESS
+            bMade := false
+    utils.evaluateSubValue(status, @"deleting the file returns SUCCESS", sd.SUCCESS)
+
+    status := -1
+    if bPlanted
+        uStatus := sd.unmount()
+        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        if uStatus <> sd.SUCCESS
+            status := uStatus
+    utils.evaluateSubValue(status, @"unmount returns SUCCESS and the card is reachable raw", sd.SUCCESS)
+
+    status := -1
+    if bPlanted
+        status := sd.readSectorRaw(fsiLba, @sectorBuffer)
+    utils.evaluateSubBool(status == 0 AND utils.rd32(@sectorBuffer, FSI_FREE_COUNT_OFFSET) == $FFFF_FFFF, @"the FSInfo count on the card is $FFFF_FFFF (unknown)", true)
+
+    if bMade
+        removeFsiCycleFile()
     status := sd.SUCCESS
     if bSaved
         status := (restoreSector(fsiLba, @saveBuffer)) ? sd.SUCCESS : -1

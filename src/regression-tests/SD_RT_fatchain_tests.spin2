@@ -118,17 +118,22 @@ CON
      OP_SEEK            = 1                             ' seek to a position beyond the link
      OP_WRITE           = 2                             ' overwrite in place across the link
 
-' Raw sector access enables geometry helpers used by the precondition gate.
+' Raw sector access enables geometry helpers used by the precondition gate. DEFRAG brings in
+' fileFragments() and compactFile(), the two chain walkers the cycle cases run.
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_RAW
+#define SD_INCLUDE_DEFRAG
 #define SD_INCLUDE_STACK_CHECK
 #elseifdef __FLEXSPIN__
 #define SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_RAW
+#define SD_INCLUDE_DEFRAG
+#pragma exportdef SD_INCLUDE_DEFRAG
 #define SD_INCLUDE_STACK_CHECK
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #else
 #pragma exportdef SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_DEFRAG
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #endif
 
@@ -540,6 +545,11 @@ PRI chainRulebookGroup() | bOk, freeBefore, freeAfter, status
     refuseCase(@"openFileWrite() refuses the bad-cluster mark", FAT_BAD_CLUSTER_MARK, true)
     refuseCase(@"openFileWrite() refuses a link past the volume's last cluster", geoTotalClus + 2, true)
 
+    ' fileFragments() and compactFile() walk the chain reading only. A chain that links back
+    ' on itself has no fragment count and cannot be compacted: both refuse it.
+    cycleCase(@"fileFragments() refuses a chain that links back to itself", false)
+    cycleCase(@"compactFile() refuses a chain that links back to itself", true)
+
     ' The read, seek and write paths follow the link as they cross into the file's second
     ' cluster. Each must stop with E_BAD_CHAIN, never read or write the cluster the link names.
     hotPathCase(@"readHandle() stops at a link of 0", 0, OP_READ)
@@ -637,6 +647,50 @@ PRI refuseCase(pTitle, plantValue, bOpenWrite) | status, handle, fatSector, fat2
     ' A refused operation must leave the entry's whole sector as captured, so the entry is
     ' still live: compared before it is restored
     utils.evaluateSubBool(sectorIs(geoEntrySec, @saveDir), @"the directory entry sector is byte for byte as it was: the entry is still live", true)
+
+    utils.evaluateSubBool(restoreChainImages(), @"card restored to the pristine fixture", true)
+    utils.showSubTestResults()
+
+PRI cycleCase(pTitle, bCompact) | status, fatSector, fat2Sector, cellOfs, bKept
+' Plant the fixture's first cluster as its own link in FAT1 (a cycle of one cluster), then run
+' fileFragments() or compactFile() on the fixture. Each must return E_BAD_CHAIN: a fragment
+' count off a cycle is meaningless, and a compaction would size its copy from it. Neither may
+' write: FAT1 holds exactly the planted sector, FAT2, FAT[0], FAT[1] and the entry's sector are
+' as captured. The card is restored and the restore verified.
+'
+' @param pTitle - Test title
+' @param bCompact - TRUE runs compactFile(), FALSE runs fileFragments()
+' @local status - Status of the most recent step
+' @local fatSector - FAT1 sector holding the first cluster's cell
+' @local fat2Sector - Its FAT2 mirror
+' @local cellOfs - Byte offset of that cell in its sector
+' @local bKept - The sectors read back as they must be
+
+    utils.startTest(pTitle)
+    utils.setCheckCountPerTest(6)
+
+    fatSector := geoFatSec + geoFirstClus / sd.FAT_ENTRIES_PER_SECTOR
+    fat2Sector := geoFat2Sec + geoFirstClus / sd.FAT_ENTRIES_PER_SECTOR
+    cellOfs := (geoFirstClus // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES
+
+    bytemove(@planBuf, @saveFat, sd.SECTOR_SIZE)
+    utils.wr32(@planBuf, cellOfs, geoFirstClus)
+    status := sd.writeSectorRaw(fatSector, @planBuf)
+    if status == sd.SUCCESS
+        status := sd.readSectorRaw(fatSector, @scratch)
+    utils.evaluateSubBool(status == sd.SUCCESS AND utils.rd32(@scratch, cellOfs) == geoFirstClus, @"the first cluster planted as its own link in FAT1", true)
+
+    if bCompact
+        status := sd.compactFile(@chainCName)
+    else
+        status := sd.fileFragments(@chainCName)
+    utils.evaluateSubValue(status, @"operation refuses with E_BAD_CHAIN", sd.E_BAD_CHAIN)
+
+    bKept := sectorIs(fatSector, @planBuf) AND sectorIs(fat2Sector, @saveFat2)
+    utils.evaluateSubBool(bKept, @"FAT1 holds the planted sector, FAT2 is untouched", true)
+    bKept := sectorHeadIs(geoFatSec, @saveFat0) AND sectorHeadIs(geoFat2Sec, @saveFat20)
+    utils.evaluateSubBool(bKept, @"FAT[0] and FAT[1] intact in both FATs", true)
+    utils.evaluateSubBool(sectorIs(geoEntrySec, @saveDir), @"the directory entry sector is byte for byte as it was", true)
 
     utils.evaluateSubBool(restoreChainImages(), @"card restored to the pristine fixture", true)
     utils.showSubTestResults()

@@ -1264,7 +1264,7 @@ FAT32 allocates clusters on demand, so files written over time may end up with c
 
 ### Fragment Counting
 
-`fileFragments(path)` walks a file's FAT chain and counts transitions where `next_cluster != current_cluster + 1`. A contiguous file has fragment count 1. An empty file returns 0.
+`fileFragments(path)` walks a file's FAT chain and counts transitions where `next_cluster != current_cluster + 1`. A contiguous file has fragment count 1. An empty file returns 0. The chain is first checked the way `deleteFile()` checks it: a link to a cluster the volume does not have, or back to a cluster already visited (a cycle), returns `E_BAD_CHAIN` instead of a count, and `compactFile()`, which counts fragments first, refuses the same chain.
 
 ### Compacting an Existing File (compactFile)
 
