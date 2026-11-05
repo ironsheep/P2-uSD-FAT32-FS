@@ -6,7 +6,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... FEB 2026
-''   Updated.... 12 AUG 2026
+''   Updated.... 05 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -18,6 +18,11 @@
 ''   - Error conditions (non-existent dir, file as dir, invalid handle)
 ''   - Handle pool interaction (dir handles share file handle pool)
 ''   - Path handling (root, absolute, relative, CWD independence)
+''   - Chain link: an enumeration stops with E_BAD_CHAIN at a FAT link the volume cannot have
+''   - End of directory: the end stays the end on every call after it
+''
+'' The chain-link group provokes E_BAD_CHAIN, which clears FAT[1]'s clean bit; FAT[1] is
+'' recorded after the first mount and written back after the last unmount.
 ''
 '' =================================================================================================
 
@@ -102,10 +107,24 @@ dhSaveFat2      BYTE    0[sd.SECTOR_SIZE]
 dhSaveDir0      BYTE    0[sd.SECTOR_SIZE]
 dhSaveForeign   BYTE    0[sd.SECTOR_SIZE]               ' end-of-directory group: the sector past the directory's cluster, as the card had it
 dhForeignName   BYTE    "FOREIGN TXT", 0                ' the entry planted in that sector
-dhEntrySector   LONG    0                               ' root sector of the entry findDirCluster() last matched
+
+' FAT[1] as the card had it before this suite wrote anything: one cell per FAT, where the FATs
+' start, and whether both cells were read. restoreFat1() writes the cells back after the last
+' unmount. The 512-byte buffer is used by saveFat1() and restoreFat1() alone.
+                ALIGNL
+dhFat1Found     LONG    0[2]
+dhFatSecFound   LONG    0
+dhSecPerFatFound LONG   0
+dhFat1Recorded  LONG    FALSE
+dhFat1Buf       BYTE    0[sd.SECTOR_SIZE]
 
 ' Absolute path for tests
 dhAbsPath       BYTE    "/DHTDIR1", 0
+
+' Directory handles held open while the pool is filled: one more than the pool, for the open
+' that must not succeed
+                ALIGNL
+dhPoolHandles   LONG    0[sd.MAX_OPEN_FILES + 1]
 
 ' File content
 dhContent       BYTE    "Directory handle test content", 0
@@ -160,11 +179,12 @@ PRI runSuiteBody()
 
     runTests()
     sd.unmount()                                        ' ends any session runTests() left mounted, early return included
+    restoreFat1()                                       ' after the last unmount, so no driver write of FAT[1] follows it
     utils.startTest(@"stop() returns SUCCESS")
     utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
     suite_done := 1
 
-PRI runTests() | status, hndl1, hndl2, hndl3, hndl4, hndl5, hDir, hDir2, pEntry, pName, attrs, entryCount, foundFiles, foundDirs, bytesRead, bFoundSub
+PRI runTests() | poolIdx, poolCount, status, hndl1, hndl2, hndl3, hndl4, hndl5, hDir, hDir2, pEntry, pName, attrs, entryCount, foundFiles, foundDirs, bytesRead, bFoundSub
 '' Main entry point for directory handle regression tests
 ''
 '' Tests directory handle enumeration API
@@ -182,6 +202,8 @@ PRI runTests() | status, hndl1, hndl2, hndl3, hndl4, hndl5, hDir, hDir2, pEntry,
 
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+    saveFat1()                                          ' before any write, so it is the card as it came
 
     ' Show card info
     debug(" ")
@@ -247,21 +269,42 @@ PRI runTests() | status, hndl1, hndl2, hndl3, hndl4, hndl5, hDir, hDir2, pEntry,
             debug("  Entry: [", zstr_(pName), "]")
             entryCount++
         ' DHTDIR1 holds . .. DH1.TXT DH2.TXT DH3.TXT DHSUB1 -- readDirectoryHandle()
-        ' returns the dot entries too, so the enumeration is 6. The assertion is a
-        ' floor on the TOTAL, not on the four non-dot entries.
-        utils.evaluateSubBool(entryCount >= 4, @"DHTDIR1 has >= 4 entries", true)
+        ' returns the dot entries too, so the enumeration is exactly 6.
+        utils.evaluateSubValue(entryCount, @"DHTDIR1 has exactly 6 entries", 6)
         sd.closeDirectoryHandle(hDir)
 
-    ' Test: closeDirectoryHandle releases slot
+    ' Test: closeDirectoryHandle releases slot. With the pool full, one close must make room
+    ' for exactly one more open; a reopen against a pool that was never full proves nothing.
+    ' Every path scores the same four checks: the pool size, the pool filling, the open that
+    ' fails while it is full, and the open that succeeds after one close.
     utils.startTest(@"closeDirectoryHandle releases handle slot")
+    utils.setCheckCountPerTest(4)
+    utils.evaluateSubValue(sd.MAX_OPEN_FILES, @"handle pool is the size this test assumes", 6)
+    poolCount := 0
+    repeat poolIdx from 1 to sd.MAX_OPEN_FILES
+        hDir := sd.openDirectory(@".")
+        if hDir >= 0
+            dhPoolHandles[poolCount] := hDir
+            poolCount++
+    utils.evaluateSubValue(poolCount, @"directory handles open until the pool is full", sd.MAX_OPEN_FILES)
+    status := sd.openDirectory(@".")
+    if status >= 0                                      ' Must fail while the pool is full; if it opens, the slot is closed below
+        dhPoolHandles[poolCount] := status
+        poolCount++
+    utils.evaluateSubValue(status, @"open with the pool full fails", sd.E_TOO_MANY_FILES)
+    if poolCount > 0
+        poolCount--
+        sd.closeDirectoryHandle(dhPoolHandles[poolCount])
     hDir := sd.openDirectory(@".")
-    utils.evaluateSubBool(hDir >= 0, @"first open succeeds", true)
-    sd.closeDirectoryHandle(hDir)
-    ' Open again - should get a valid handle (slot was released)
-    hDir := sd.openDirectory(@".")
-    utils.evaluateSubBool(hDir >= 0, @"reopen after close succeeds", true)
+    utils.evaluateSubBool(hDir >= 0, @"open after one close succeeds", true)
     if hDir >= 0
-        sd.closeDirectoryHandle(hDir)
+        dhPoolHandles[poolCount] := hDir
+        poolCount++
+    repeat while poolCount > 0
+        poolCount--
+        sd.closeDirectoryHandle(dhPoolHandles[poolCount])
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
 
     ' Test: Enumerate returns all expected files
     utils.startTest(@"Enumerate DHTDIR1 finds all 3 files and subdirectory")
@@ -280,12 +323,13 @@ PRI runTests() | status, hndl1, hndl2, hndl3, hndl4, hndl5, hDir, hDir2, pEntry,
                 foundDirs++
             else
                 foundFiles++
-        utils.evaluateSubBool(foundFiles >= 3, @"found >= 3 files", true)
-        utils.evaluateSubBool(foundDirs >= 1, @"found >= 1 subdir", true)
+        ' The directory entries are ".", ".." and DHSUB1
+        utils.evaluateSubValue(foundFiles, @"found exactly 3 files", 3)
+        utils.evaluateSubValue(foundDirs, @"found exactly 3 directory entries (., .. and the subdir)", 3)
         sd.closeDirectoryHandle(hDir)
     else
-        utils.evaluateSubBool(false, @"found >= 3 files", true)
-        utils.evaluateSubBool(false, @"found >= 1 subdir", true)
+        utils.evaluateSubBool(false, @"found exactly 3 files", true)
+        utils.evaluateSubBool(false, @"found exactly 3 directory entries (., .. and the subdir)", true)
     utils.setCheckCountPerTest(1)
 
     ' ======================================================================
@@ -325,8 +369,9 @@ PRI runTests() | status, hndl1, hndl2, hndl3, hndl4, hndl5, hDir, hDir2, pEntry,
                 foundDirs++
             else
                 foundFiles++
-        utils.evaluateSubBool(foundFiles > 0, @"has file entries", true)
-        utils.evaluateSubBool(foundDirs > 0, @"has dir entries", true)
+        ' The directory entries are ".", ".." and DHSUB1
+        utils.evaluateSubValue(foundFiles, @"exactly 3 file entries", 3)
+        utils.evaluateSubValue(foundDirs, @"exactly 3 directory entries (., .. and the subdir)", 3)
         sd.closeDirectoryHandle(hDir)
     else
         utils.evaluateBool(false, @"file/dir attributes (directory would not open)", true)
@@ -359,7 +404,7 @@ PRI runTests() | status, hndl1, hndl2, hndl3, hndl4, hndl5, hDir, hDir2, pEntry,
             attrs := sd.attributes()
             if (attrs & sd.ATTR_DIRECTORY) == 0  ' not a directory
                 foundFiles++
-        utils.evaluateSubBool(foundFiles >= 1, @"subdir has file", true)
+        utils.evaluateSubValue(foundFiles, @"subdir has exactly 1 file", 1)
         sd.closeDirectoryHandle(hDir)
     else
         utils.evaluateSubBool(false, @"subdir has file", true)
@@ -398,11 +443,9 @@ PRI runTests() | status, hndl1, hndl2, hndl3, hndl4, hndl5, hDir, hDir2, pEntry,
         utils.evaluateBool(false, @"readDirHandle(fileHandle) (file would not open)", true)
     sd.changeDirectory(@"/")
 
-    ' Test: closeDirectoryHandle on file handle (should be harmless or error)
+    ' Test: closeDirectoryHandle on a handle that was never issued returns E_INVALID_HANDLE
     utils.startTest(@"closeDirectoryHandle on invalid handle")
-    ' Close an already-closed handle - should not crash
-    sd.closeDirectoryHandle(-1)
-    utils.recordPass()  ' If we get here without crash, pass
+    utils.evaluateSingleValue(sd.closeDirectoryHandle(-1), @"closeDirectoryHandle(-1)", sd.E_INVALID_HANDLE)
 
     ' Test: readHandle on dir handle returns E_NOT_A_DIR_HANDLE
     utils.startTest(@"readHandle on dir handle returns E_NOT_A_DIR_HANDLE")
@@ -431,6 +474,8 @@ PRI runTests() | status, hndl1, hndl2, hndl3, hndl4, hndl5, hDir, hDir2, pEntry,
         status := sd.seekHandle(hDir, 0)
         utils.evaluateSingleValue(status, @"seekHandle(dirH)", sd.E_NOT_A_DIR_HANDLE)
         sd.closeDirectoryHandle(hDir)
+    else
+        utils.evaluateBool(false, @"seekHandle(dirH) (directory would not open)", true)
 
     ' ======================================================================
     ' TEST GROUP: Handle Pool Interaction
@@ -461,8 +506,8 @@ PRI runTests() | status, hndl1, hndl2, hndl3, hndl4, hndl5, hDir, hDir2, pEntry,
     ' 7th should fail
     status := sd.openDirectory(@dhTestDir)
     utils.evaluateSubValue(status, @"7th handle fails", sd.E_TOO_MANY_FILES)
-    if status >= 0                                      ' Must fail. If it ever opens, the slot leaks
-        sd.closeDirectoryHandle(status)                 '  and poisons the pool-recycling test later
+    if status >= 0                                      ' Must fail. If it ever opens, close it so the slot does not leak
+        sd.closeDirectoryHandle(status)
     ' Clean up
     sd.closeFileHandle(hndl1)
     sd.closeFileHandle(hndl2)
@@ -497,7 +542,7 @@ PRI runTests() | status, hndl1, hndl2, hndl3, hndl4, hndl5, hDir, hDir2, pEntry,
         utils.initGuard(@readBuffer_guard)
         bytesRead := sd.readHandle(hndl1, @readBuffer, 10)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSubBool(bytesRead > 0, @"file read works", true)
+        utils.evaluateSubValue(bytesRead, @"file read returns the 10 bytes asked for", 10)
         sd.closeFileHandle(hndl1)
     ' Read from dir handle
     if hDir >= 0
@@ -507,6 +552,7 @@ PRI runTests() | status, hndl1, hndl2, hndl3, hndl4, hndl5, hDir, hDir2, pEntry,
 
     ' Test: Restart enumeration requires close + reopen
     utils.startTest(@"Restart enumeration requires close and reopen")
+    utils.setCheckCountPerTest(2)                                               ' partial read + restart at the first entry, on every path
     hDir := sd.openDirectory(@dhTestDir)
     if hDir >= 0
         ' Read some entries
@@ -519,10 +565,21 @@ PRI runTests() | status, hndl1, hndl2, hndl3, hndl4, hndl5, hDir, hDir2, pEntry,
         ' Close and reopen to restart
         sd.closeDirectoryHandle(hDir)
         hDir := sd.openDirectory(@dhTestDir)
-        ' Should start from beginning again
-        pEntry := sd.readDirectoryHandle(hDir)
-        utils.evaluateSubBool(pEntry <> 0, @"restart has entries", true)
-        sd.closeDirectoryHandle(hDir)
+        ' Should start from the beginning again: the first entry is "."
+        if hDir >= 0
+            bFoundSub := false
+            pEntry := sd.readDirectoryHandle(hDir)
+            if pEntry <> 0
+                bFoundSub := strcomp(sd.fileName(), @".")
+            utils.evaluateSubBool(bFoundSub, @"restart begins at the first entry (.)", true)
+            sd.closeDirectoryHandle(hDir)
+        else
+            utils.evaluateSubBool(false, @"restart begins at the first entry (.)", true)
+    else
+        utils.evaluateSubBool(false, @"partial read OK", true)
+        utils.evaluateSubBool(false, @"restart begins at the first entry (.)", true)
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
 
     ' ======================================================================
     ' TEST GROUP: Path Handling
@@ -554,7 +611,7 @@ PRI runTests() | status, hndl1, hndl2, hndl3, hndl4, hndl5, hDir, hDir2, pEntry,
             if pEntry == 0
                 quit
             entryCount++
-        utils.evaluateSubBool(entryCount >= 4, @"abs path has entries", true)
+        utils.evaluateSubValue(entryCount, @"abs path enumerates exactly 6 entries", 6)
         sd.closeDirectoryHandle(hDir)
 
     ' Test: After changeDirectory, "." reflects new CWD
@@ -605,6 +662,8 @@ PRI runTests() | status, hndl1, hndl2, hndl3, hndl4, hndl5, hDir, hDir2, pEntry,
                 entryCount++  ' Found DHTDIR1 in root listing
         utils.evaluateSubBool(entryCount > 0, @"CWD still at root", true)
         sd.closeDirectoryHandle(hndl1)
+    else
+        utils.evaluateSubBool(false, @"CWD still at root (directory would not open)", true)
 
     ' ======================================================================
     ' TEST GROUP: a directory chain link the volume cannot have
@@ -670,7 +729,8 @@ PRI dirChainCase(pTitle, plantValue) | status, hDir, pEntry, entryCount, secIdx,
     fat2Sector := fatSector + sd.debugGetSecPerFat()
     cellOfs := (firstClus // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES
 
-    bOk := (firstClus +>= sd.ROOT_CLUSTER AND firstClus +<= sd.debugGetTotalClusters() + 1)
+    ' The cluster must hold at least two sectors: the sector loops below walk sectors 1 on
+    bOk := (secPerClus >= 2 AND firstClus +>= sd.ROOT_CLUSTER AND firstClus +<= sd.debugGetTotalClusters() + 1)
     if bOk
         bOk := (sd.readSectorRaw(fatSector, @dhSaveFat) == sd.SUCCESS) AND (sd.readSectorRaw(fat2Sector, @dhSaveFat2) == sd.SUCCESS) AND (sd.readSectorRaw(dirSector, @dhSaveDir0) == sd.SUCCESS)
     if bOk
@@ -679,7 +739,7 @@ PRI dirChainCase(pTitle, plantValue) | status, hDir, pEntry, entryCount, secIdx,
                 bOk := false
                 quit
     ifnot bOk
-        debug("  SETUP FAILED - DHTEMPTY not located, its sectors not captured, or the rest of its cluster not zero")
+        debug("  SETUP FAILED - DHTEMPTY not located, its cluster under two sectors, its sectors not captured, or the rest of its cluster not zero")
         utils.recordFail()
 
     if bOk
@@ -851,6 +911,46 @@ PRI dirEndCase(pTitle) | status, hDir, pEntry, entryCount, secIdx, secPerClus, f
                 quit
         utils.evaluateSubBool(bKept, @"card restored to the pristine directory", true)
     utils.showSubTestResults()
+
+PRI saveFat1() | copyIdx
+' Keep FAT[1] from both FATs, read raw while the volume is mounted, and where the FATs start,
+' for restoreFat1(). Records nothing if either FAT's start is unknown or either read fails.
+'
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+
+    dhFat1Recorded := FALSE
+    dhFatSecFound := sd.debugGetFatSec()
+    dhSecPerFatFound := sd.debugGetSecPerFat()
+    if dhFatSecFound == 0 OR dhSecPerFatFound == 0
+        debug("  saveFat1: the FAT geometry is unknown; FAT[1] will not be restored")
+        return
+    dhFat1Recorded := TRUE
+    repeat copyIdx from 0 to 1
+        if sd.readSectorRaw(dhFatSecFound + copyIdx * dhSecPerFatFound, @dhFat1Buf) == sd.SUCCESS
+            dhFat1Found[copyIdx] := LONG[@dhFat1Buf + sd.FAT1_CELL_OFFSET]
+        else
+            dhFat1Recorded := FALSE
+
+PRI restoreFat1() | copyIdx
+' Write FAT[1] back in both FATs as saveFat1() found it, by raw read-modify-write of each
+' FAT's first sector. Runs after the last unmount, in raw mode, so no later driver write of
+' FAT[1] follows it. Best effort, as cleanup is: a failure is reported, not scored.
+'
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+
+    ifnot dhFat1Recorded
+        return
+    if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) <> sd.SUCCESS
+        debug("  restoreFat1: the card did not start in raw mode; FAT[1] left as the last unmount wrote it")
+        return
+    repeat copyIdx from 0 to 1
+        if sd.readSectorRaw(dhFatSecFound + copyIdx * dhSecPerFatFound, @dhFat1Buf) == sd.SUCCESS
+            if LONG[@dhFat1Buf + sd.FAT1_CELL_OFFSET] <> dhFat1Found[copyIdx]
+                LONG[@dhFat1Buf + sd.FAT1_CELL_OFFSET] := dhFat1Found[copyIdx]
+                if sd.writeSectorRaw(dhFatSecFound + copyIdx * dhSecPerFatFound, @dhFat1Buf) <> sd.SUCCESS
+                    debug("  restoreFat1: write of FAT", udec_(copyIdx + 1), "'s first sector failed")
+        else
+            debug("  restoreFat1: read of FAT", udec_(copyIdx + 1), "'s first sector failed")
 
 PRI findDirCluster() : startClstr |secIdx, entIdx, entOfs, nameIdx, bMatch, bEnd, rootSec
 ' Find DHTEMPTY in the root directory straight from the card and return its first cluster.

@@ -1,13 +1,14 @@
 '' =================================================================================================
 ''
 ''   File....... SD_RT_timestamp_tests.spin2
-''   Purpose.... This object tests date/time timestamps: setDate, getDate, live clock,
-''               creation stamps, and modification stamps on close/sync
+''   Purpose.... This object tests date/time timestamps: setDate, getDate, the live clock and
+''               its saturation, setDate validation, and the write (modification) date and
+''               time stamped into a file's directory entry
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... MAR 2026
-''   Updated.... 12 AUG 2026
+''   Updated.... 05 NOV 2026
 ''
 '' =================================================================================================
 
@@ -42,8 +43,6 @@ CON
      SD_SCK  = 61
 #endif
      ' FAT32 directory entry offsets
-     DE_CRT_TIME  = 14    ' Creation time (WORD)
-     DE_CRT_DATE  = 16    ' Creation date (WORD)
      DE_WRT_TIME  = 22    ' Modification time (WORD)
      DE_WRT_DATE  = 24    ' Modification date (WORD)
 
@@ -61,11 +60,6 @@ DAT
 tsTestFile1     BYTE    "TSTEST1.TXT", 0
 tsTestFile2     BYTE    "TSTEST2.TXT", 0
 tsContent       BYTE    "Timestamp test data", 0
-rootPath        BYTE    "/", 0
-
-' Buffer for reading directory entries
-read_buf        BYTE    0[64]
-
 
 CON { suite cog }
 
@@ -217,30 +211,33 @@ PRI runTest1_SetDateCreation() | handle, pEntry, hDir, wrtTime, wrtDate, expTime
     utils.showSubTestResults()
 
 
-PRI runTest2_ModTimestampOnClose() | handle, pEntry, hDir, wrtTime, wrtDate, found
-' Verify modification timestamp is updated on file close.
+PRI runTest2_ModTimestampOnClose() | handle, pEntry, hDir, wrtTime, wrtDate, expTime, expDate, found
+' Verify the modification timestamp is taken when the file is closed. The clock is set to one
+' time before the file is created and to a later one before it is closed; the entry's write
+' date and time must hold the later one.
 '
 
     utils.startTest(@"Mod timestamp updated on close")
     utils.setCheckCountPerTest(3)                                               ' found + wrtDate + wrtTime
 
-    sd.setDate(2026, 3, 15, 16, 45, 0)
+    sd.setDate(2026, 3, 15, 10, 0, 0)                                           ' the clock at create
 
     sd.deleteFile(@tsTestFile1)
     handle := sd.createFileNew(@tsTestFile1)
     if handle >= 0
         sd.writeHandle(handle, @tsContent, strsize(@tsContent))
+        sd.setDate(2026, 3, 15, 16, 45, 0)                                      ' the clock at close
         sd.closeFileHandle(handle)
 
-    ' wrtDate/wrtTime MUST be zeroed here. They are Spin2 locals, so before the scan
-    ' writes them they hold whatever was on the stack -- and the two checks below only
-    ' ask whether they are non-zero. Stack garbage is almost always non-zero, so this
-    ' test passed when the create failed, when the scan found nothing, and when there
-    ' was no file on the card at all. Zeroed, "non-zero" means the scan really wrote them.
+    expDate := (2026 - 1980) << 9 | 3 << 5 | 15
+    expTime := 16 << 11 | 45 << 5 | 0
+
+    ' wrtDate/wrtTime are zeroed so a scan that finds nothing leaves values that cannot
+    ' match: they are locals and would otherwise hold whatever was on the stack.
     wrtDate := 0
     wrtTime := 0
 
-    ' Verify WrtTime and WrtDate are non-zero
+    ' Read the entry's write date and time
     found := false
     hDir := sd.openDirectory(@".")
     if hDir >= 0
@@ -256,8 +253,8 @@ PRI runTest2_ModTimestampOnClose() | handle, pEntry, hDir, wrtTime, wrtDate, fou
         sd.closeDirectoryHandle(hDir)
 
     utils.evaluateSubBool(found, @"entry found on card", true)
-    utils.evaluateSubBool(wrtDate > 0, @"wrtDate non-zero", true)
-    utils.evaluateSubBool(wrtTime > 0, @"wrtTime non-zero", true)
+    utils.evaluateSubValueHex(wrtDate, @"wrtDate is the date at close", expDate)
+    utils.evaluateSubBool(wrtTime >= expTime and wrtTime <= expTime + 1, @"wrtTime is the time at close (2-second FAT granularity)", true)
     utils.showSubTestResults()
 
 
@@ -382,7 +379,7 @@ PRI runTest6_GetDateAdvances() | year, month, day, hour, minute, second, sec1, s
 ' Verify getDate reports advancing time after a multi-second wait.
 '
 
-    utils.startTest(@"getDate advances after 4 seconds")
+    utils.startTest(@"getDate advances after 5 seconds")
     utils.setCheckCountPerTest(2)
 
     sd.setDate(2026, 3, 15, 14, 30, 0)
