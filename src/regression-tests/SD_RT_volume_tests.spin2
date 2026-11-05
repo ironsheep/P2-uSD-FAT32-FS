@@ -183,6 +183,16 @@ vfFat2Lba       LONG    0
 vfRootSec       LONG    0
 vfEntrySec      LONG    -1
 vfEntryOfs      LONG    0
+vfCell1Ok       LONG    FALSE                           ' vfCells(): FAT1's first sector was read
+vfCell2Ok       LONG    FALSE                           ' vfCells(): FAT2's first sector was read
+
+' FAT[1] of each FAT as the suite found it at its first mount, and where the FATs start,
+' for restoreFat1(); fat1Buf is the one buffer those two methods use
+fat1Buf         BYTE    0[sd.SECTOR_SIZE]
+fat1Found       LONG    0[2]
+fatSecFound     LONG    0
+secPerFatFound  LONG    0
+bFat1Found      LONG    FALSE
 
 CON { suite cog }
 
@@ -230,6 +240,7 @@ PRI runSuiteBody()
 
     runTests()
     sd.unmount()                                        ' ends any session runTests() left mounted, early return included
+    restoreFat1()
     utils.startTest(@"stop() returns SUCCESS")
     utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
     suite_done := 1
@@ -250,6 +261,7 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
 
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+    saveFat1()
 
     ' Show card info
     debug(" ")
@@ -290,6 +302,7 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
 
     ' Test: Label persists through unmount/remount
     utils.startTest(@"Label persists through unmount/remount")
+    utils.setCheckCountPerTest(2)
     sd.unmount()
     result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.evaluateSubValue(result, @"remount succeeds", sd.SUCCESS)
@@ -302,6 +315,7 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
     debug("   Label after remount: [", zstr_(pLabel), "]")
     result := strncmp(pLabel, @"12345678901", 11)
     utils.evaluateSubBool(result, @"label persisted", true)
+    utils.showSubTestResults()
 
     ' ======================================================================
     ' TEST GROUP: Volume Label Isolation (S1 witness)
@@ -418,6 +432,7 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
 
     ' Test: syncAllHandles flushes single write handle
     utils.startTest(@"syncAllHandles() flushes single write handle")
+    utils.setCheckCountPerTest(3)
     sd.deleteFile(@vlSyncFile)
     hndl1 := sd.createFileNew(@vlSyncFile)
     utils.evaluateSubBool(hndl1 >= 0, @"create file", true)
@@ -429,6 +444,10 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
         bytesWritten := sd.writeHandle(hndl1, @syncContent, strsize(@syncContent))
         utils.evaluateSubBool(bytesWritten > 0, @"write after sync", true)
         sd.closeFileHandle(hndl1)
+    else
+        utils.evaluateSubBool(false, @"syncAllHandles()", true)
+        utils.evaluateSubBool(false, @"write after sync", true)
+    utils.showSubTestResults()
 
     ' Test: syncAllHandles flushes multiple write handles
     utils.startTest(@"syncAllHandles() flushes multiple write handles")
@@ -491,6 +510,7 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
 
     ' Test: sync flushes handle write
     utils.startTest(@"sync() flushes handle write")
+    utils.setCheckCountPerTest(2)
     sd.deleteFile(@vlLegacyFile)
     hndl1 := sd.createFileNew(@vlLegacyFile)
     utils.evaluateSubBool(hndl1 >= 0, @"createFileNew()", true)
@@ -498,6 +518,7 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
     result := sd.sync()
     utils.evaluateSubValue(result, @"sync()", sd.SUCCESS)
     sd.closeFileHandle(hndl1)
+    utils.showSubTestResults()
 
     ' Test: sync with no file open
     utils.startTest(@"sync() with no file open")
@@ -579,6 +600,7 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
 
     ' Test: Timestamp on new file
     utils.startTest(@"setDate() sets timestamp on new file")
+    utils.setCheckCountPerTest(4)
     sd.setDate(2026, 2, 18, 14, 30, 0)
     sd.deleteFile(@vlDateFile)
     hndl1 := sd.createFileNew(@vlDateFile)
@@ -610,9 +632,11 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
     ' Verify year field (bits 15-9) = 46 (2026-1980)
     result := (wrtDate >> 9) & $7F
     utils.evaluateSubValue(result, @"year field (2026-1980)", 46)
+    utils.showSubTestResults()
 
     ' Test: Midnight Jan 1, 2000
     utils.startTest(@"setDate() midnight Jan 1 2000")
+    utils.setCheckCountPerTest(3)
     sd.setDate(2000, 1, 1, 0, 0, 0)
     sd.deleteFile(@vlDateFile2)
     hndl1 := sd.createFileNew(@vlDateFile2)
@@ -639,9 +663,11 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
     utils.evaluateSubValue(result, @"year field (2000-1980)", 20)
     ' Time at midnight should be 0
     utils.evaluateSubValue(wrtTime, @"midnight time", 0)
+    utils.showSubTestResults()
 
     ' Test: End-of-day Dec 31
     utils.startTest(@"setDate() end-of-day Dec 31")
+    utils.setCheckCountPerTest(4)
     sd.setDate(2025, 12, 31, 23, 59, 58)
     sd.deleteFile(@vlDateFile2)
     hndl1 := sd.createFileNew(@vlDateFile2)
@@ -672,9 +698,11 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
     ' Hour=23, minute=59, second/2=29
     result := (wrtTime >> 11) & $1F
     utils.evaluateSubValue(result, @"hour field (23)", 23)
+    utils.showSubTestResults()
 
     ' Test: setDate via createFileNew
     utils.startTest(@"setDate() timestamp on createFileNew")
+    utils.setCheckCountPerTest(3)
     sd.setDate(2026, 6, 15, 10, 0, 0)
     sd.deleteFile(@vlDateFile)
     hndl1 := sd.createFileNew(@vlDateFile)
@@ -700,9 +728,11 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
     utils.evaluateSubValue(result, @"year field", 46)
     result := (wrtDate >> 5) & $0F
     utils.evaluateSubValue(result, @"month field", 6)
+    utils.showSubTestResults()
 
     ' Test: setDate on new directory
     utils.startTest(@"setDate() timestamp on new directory")
+    utils.setCheckCountPerTest(3)
     sd.setDate(2026, 3, 1, 8, 0, 0)
     sd.newDirectory(@vlDateDir)
     found := false
@@ -724,6 +754,7 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
     utils.evaluateSubValue(result, @"dir year field", 46)
     result := (wrtDate >> 5) & $0F
     utils.evaluateSubValue(result, @"dir month field", 3)
+    utils.showSubTestResults()
 
     ' ======================================================================
     ' TEST GROUP: VBR Access
@@ -739,11 +770,14 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
     utils.evaluateSingleValue(result, @"readSectorRaw(0)", sd.SUCCESS)
 
     ' Get VBR sector from partition table (offset $1C6 = 454, 4-byte LE)
+    ' The first partition's start is the boot sector of the volume this suite mounted
     utils.startTest(@"MBR partition table has valid VBR sector")
+    utils.setCheckCountPerTest(2)
     vbrSector := LONG[@vbrBuf + $1C6]
     debug("   VBR sector: ", udec_(vbrSector))
     utils.evaluateSubBool(vbrSector > 0, @"VBR sector > 0", true)
-    utils.evaluateSubBool(vbrSector < 100_000, @"VBR sector reasonable", true)
+    utils.evaluateSubValue(vbrSector, @"VBR sector is the mounted volume's boot sector", sd.debugGetVbrSec())
+    utils.showSubTestResults()
 
     ' Read VBR sector
     utils.startTest(@"VBR has boot signature $AA55")
@@ -945,7 +979,7 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
 
     debug(" ")
 
-PRI volumeFlagsGroup() | bOk, cleanCell, dirtyCell, errorCell, status, handle, written, cell1, cell2, clusLo, clusHi
+PRI volumeFlagsGroup() | bOk, bHave, bWrote, cleanCell, dirtyCell, errorCell, status, handle, written, cell1, cell2
 ' FAT[1]'s clean-shutdown and hard-error bits (fatgen103), as the driver keeps them. Each case
 ' plants FAT[1] in both FATs with the card in raw mode -- so no mounted session writes over
 ' the plant -- mounts, runs a session, and reads FAT[1] back raw from both FATs: while mounted
@@ -955,6 +989,7 @@ PRI volumeFlagsGroup() | bOk, cleanCell, dirtyCell, errorCell, status, handle, w
 ' as the group found them at the end, and the volume is mounted again.
 '
 ' @local bOk - A setup step succeeded
+' @local bHave - Both FAT first sectors were read as found
 ' @local cleanCell - FAT[1] as found, both state bits set
 ' @local dirtyCell - cleanCell with the clean-shutdown bit cleared
 ' @local errorCell - cleanCell with the hard-error bit cleared
@@ -963,8 +998,7 @@ PRI volumeFlagsGroup() | bOk, cleanCell, dirtyCell, errorCell, status, handle, w
 ' @local written - Bytes a write reported
 ' @local cell1 - FAT[1] read raw from FAT1
 ' @local cell2 - FAT[1] read raw from FAT2
-' @local clusLo - The fixture entry's first-cluster low word, as written by the driver
-' @local clusHi - Its high word
+' @local bWrote - The write of the planted entry sector was attempted
 
     utils.startTestGroup(@"FAT[1] Volume Flags")
 
@@ -982,6 +1016,7 @@ PRI volumeFlagsGroup() | bOk, cleanCell, dirtyCell, errorCell, status, handle, w
         bOk := sd.readSectorRaw(vfFatLba, @vfFat1Found) == sd.SUCCESS
     if bOk
         bOk := sd.readSectorRaw(vfFat2Lba, @vfFat2Found) == sd.SUCCESS
+    bHave := bOk
     cleanCell := LONG[@vfFat1Found + sd.FAT1_CELL_OFFSET] | sd.FAT1_CLEAN_SHUTDOWN | sd.FAT1_NO_DISK_ERROR
     dirtyCell := cleanCell & !sd.FAT1_CLEAN_SHUTDOWN
     errorCell := cleanCell & !sd.FAT1_NO_DISK_ERROR
@@ -989,7 +1024,14 @@ PRI volumeFlagsGroup() | bOk, cleanCell, dirtyCell, errorCell, status, handle, w
     if bOk
         bOk := vfPlant(cleanCell)
     ifnot utils.requireSetup(bOk, @"SETUP: FAT[1] read in raw mode and planted clean in both FATs")
-        sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)                               ' the suite ends mounted, as it expects
+        if bHave                                                                ' both sectors captured: a partial plant is put back
+            if sd.writeSectorRaw(vfFatLba, @vfFat1Found) <> sd.SUCCESS
+                debug("  volumeFlagsGroup: write of FAT1's first sector back failed")
+            if sd.writeSectorRaw(vfFat2Lba, @vfFat2Found) <> sd.SUCCESS
+                debug("  volumeFlagsGroup: write of FAT2's first sector back failed")
+        status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)                     ' the suite ends mounted, as it expects
+        if status <> sd.SUCCESS
+            debug("  volumeFlagsGroup: remount failed, status ", sdec_(status))
         return
 
     utils.startTest(@"A volume whose FAT[1] says clean mounts with no volume flags")
@@ -1036,10 +1078,12 @@ PRI volumeFlagsGroup() | bOk, cleanCell, dirtyCell, errorCell, status, handle, w
     utils.evaluateSubValue(sd.unmount(), @"unmount()", sd.SUCCESS)
     cell1 := -1
     cell2 := -1
+    vfCell1Ok := false
+    vfCell2Ok := false
     if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
         cell1, cell2 := vfCells()
-    utils.evaluateSubValueHex(cell1, @"FAT1's FAT[1]", cleanCell)
-    utils.evaluateSubValueHex(cell2, @"FAT2's FAT[1]", cleanCell)
+    utils.evaluateSubBool(vfCell1Ok AND cell1 == cleanCell, @"FAT1's FAT[1] read and as found, both state bits set", true)
+    utils.evaluateSubBool(vfCell2Ok AND cell2 == cleanCell, @"FAT2's FAT[1] read and as found, both state bits set", true)
     utils.showSubTestResults()
 
     ' A clean-shutdown bit found clear at mount is a repair request, and stays until fsck
@@ -1070,11 +1114,12 @@ PRI volumeFlagsGroup() | bOk, cleanCell, dirtyCell, errorCell, status, handle, w
         bOk := vfWriteFile() == 1
     if bOk
         bOk := vfFindEntry(@vfFile83)
+    bWrote := false
     if bOk
-        clusLo := WORD[@chkBuf + vfEntryOfs + sd.DE_CLUS_LO_OFFSET]
-        clusHi := WORD[@chkBuf + vfEntryOfs + sd.DE_CLUS_HI_OFFSET]
+        bytemove(@vbrBuf2, @chkBuf, sd.SECTOR_SIZE)                             ' the entry's sector as found, for the put-back
         WORD[@chkBuf + vfEntryOfs + sd.DE_CLUS_LO_OFFSET] := 1
         WORD[@chkBuf + vfEntryOfs + sd.DE_CLUS_HI_OFFSET] := 0
+        bWrote := true
         bOk := sd.writeSectorRaw(vfEntrySec, @chkBuf) == sd.SUCCESS
         sd.setTestInvalidateCaches()                                            ' the driver reads the planted entry from the card
     utils.evaluateSubBool(bOk, @"the fixture's entry planted with first cluster 1", true)
@@ -1082,15 +1127,11 @@ PRI volumeFlagsGroup() | bOk, cleanCell, dirtyCell, errorCell, status, handle, w
     if status >= 0
         sd.closeFileHandle(status)
     utils.evaluateSubValue(status, @"openFileRead() refuses with E_BAD_CHAIN", sd.E_BAD_CHAIN)
-    if bOk
-        bOk := sd.readSectorRaw(vfEntrySec, @chkBuf) == sd.SUCCESS
-    if bOk
-        WORD[@chkBuf + vfEntryOfs + sd.DE_CLUS_LO_OFFSET] := clusLo
-        WORD[@chkBuf + vfEntryOfs + sd.DE_CLUS_HI_OFFSET] := clusHi
-        bOk := sd.writeSectorRaw(vfEntrySec, @chkBuf) == sd.SUCCESS
+    if bWrote                                                                   ' the plant was attempted: the sector goes back whatever else failed
+        bOk := sd.writeSectorRaw(vfEntrySec, @vbrBuf2) == sd.SUCCESS
         sd.setTestInvalidateCaches()
-    if bOk
-        bOk := sd.deleteFile(@vfFile) == sd.SUCCESS
+        if bOk
+            bOk := sd.deleteFile(@vfFile) == sd.SUCCESS
     utils.evaluateSubBool(bOk, @"the entry put back and the file deleted", true)
     utils.evaluateSubValue(sd.unmount(), @"unmount()", sd.SUCCESS)
     cell1 := -1
@@ -1115,7 +1156,7 @@ PRI volumeFlagsGroup() | bOk, cleanCell, dirtyCell, errorCell, status, handle, w
     sd.clearTestErrors()
     utils.evaluateSubValue(status, @"a read of the root's first sector fails", sd.E_CRC_ERROR)
     cell1, cell2 := vfCells()
-    utils.evaluateSubBool(cell1 == cleanCell AND cell2 == cleanCell, @"while mounted: FAT[1] unchanged in both FATs -- the failure is latched, not written", true)
+    utils.evaluateSubBool(vfCell1Ok AND vfCell2Ok AND cell1 == cleanCell AND cell2 == cleanCell, @"while mounted: FAT[1] unchanged in both FATs -- the failure is latched, not written", true)
     utils.evaluateSubValue(sd.unmount(), @"unmount()", sd.SUCCESS)
     cell1 := -1
     cell2 := -1
@@ -1149,6 +1190,42 @@ PRI volumeFlagsGroup() | bOk, cleanCell, dirtyCell, errorCell, status, handle, w
     utils.evaluateSubValue(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"mount()", sd.SUCCESS)
     utils.showSubTestResults()
 
+PRI saveFat1() | copyIdx
+' Keep FAT[1] from both FATs, read raw while the volume is mounted, and where the FATs start,
+' for restoreFat1(). Leaves bFat1Found FALSE if either read fails, and nothing is restored.
+'
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+
+    fatSecFound := sd.debugGetFatSec()
+    secPerFatFound := sd.debugGetSecPerFat()
+    bFat1Found := TRUE
+    repeat copyIdx from 0 to 1
+        if sd.readSectorRaw(fatSecFound + copyIdx * secPerFatFound, @fat1Buf) == sd.SUCCESS
+            fat1Found[copyIdx] := LONG[@fat1Buf + sd.FAT1_CELL_OFFSET]
+        else
+            bFat1Found := FALSE
+
+PRI restoreFat1() | copyIdx
+' Write FAT[1] back in both FATs as saveFat1() found it, by raw read-modify-write of each
+' FAT's first sector. Runs after the last unmount, in raw mode, so no later driver write of
+' FAT[1] follows it. Best effort, as cleanup is: a failure is reported, not scored.
+'
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+
+    ifnot bFat1Found
+        return
+    if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) <> sd.SUCCESS
+        debug("  restoreFat1: the card did not start in raw mode; FAT[1] left as the last unmount wrote it")
+        return
+    repeat copyIdx from 0 to 1
+        if sd.readSectorRaw(fatSecFound + copyIdx * secPerFatFound, @fat1Buf) == sd.SUCCESS
+            if LONG[@fat1Buf + sd.FAT1_CELL_OFFSET] <> fat1Found[copyIdx]
+                LONG[@fat1Buf + sd.FAT1_CELL_OFFSET] := fat1Found[copyIdx]
+                if sd.writeSectorRaw(fatSecFound + copyIdx * secPerFatFound, @fat1Buf) <> sd.SUCCESS
+                    debug("  restoreFat1: write of FAT", udec_(copyIdx + 1), "'s first sector failed")
+        else
+            debug("  restoreFat1: read of FAT", udec_(copyIdx + 1), "'s first sector failed")
+
 PRI vfPlant(cell) : bOk
 ' Write FAT[1] as cell into the first sector of both FATs, each copy read, changed in that one
 ' long and written back, and read both back. vfPlan1 and vfPlan2 keep the sectors as planted.
@@ -1172,15 +1249,21 @@ PRI vfPlant(cell) : bOk
 PRI vfCells() : cell1, cell2
 ' FAT[1] read raw from the first sector of FAT1 and of FAT2, all 32 bits.
 '
+' vfCell1Ok and vfCell2Ok say which reads succeeded: -1 is also a value FAT[1] can hold.
+'
 ' @returns cell1 - FAT1's FAT[1], -1 when the sector could not be read
 ' @returns cell2 - FAT2's FAT[1], -1 when the sector could not be read
 
     cell1 := -1
     cell2 := -1
+    vfCell1Ok := false
+    vfCell2Ok := false
     if sd.readSectorRaw(vfFatLba, @chkBuf) == sd.SUCCESS
         cell1 := LONG[@chkBuf + sd.FAT1_CELL_OFFSET]
+        vfCell1Ok := true
     if sd.readSectorRaw(vfFat2Lba, @chkBuf) == sd.SUCCESS
         cell2 := LONG[@chkBuf + sd.FAT1_CELL_OFFSET]
+        vfCell2Ok := true
 
 PRI vfSectorIs(sector, pExpected) : bSame
 ' Whether a sector reads back raw byte for byte as expected.
@@ -1451,7 +1534,7 @@ PRI badBackupBootChecks(vbrLba) | status, fsiRel, bPatched, bSaved
     utils.evaluateSubBool(bSaved AND status == sd.SUCCESS AND sd.readSectorRaw(vbrLba, @chkBuf) == sd.SUCCESS AND strncmp(@chkBuf, @bootSaved, sd.SECTOR_SIZE), @"the boot sector is back as found and the volume mounts", true)
     utils.showSubTestResults()
 
-PRI noExtSigChecks(vbrLba, bkLba, bHaveBk) | status, bPlanted, lblSec
+PRI noExtSigChecks(vbrLba, bkLba, bHaveBk) | status, bPlanted, bHaveBoot, lblSec
 ' fatgen103: BS_VolID, BS_VolLab and BS_FilSysType are present only when BS_BootSig is $29. A boot
 ' sector without it has boot code where the label field would be, so the volume has no label there:
 ' with no label entry in the root either, the volume reports "NO NAME", and setVolumeLabel() writes
@@ -1465,12 +1548,14 @@ PRI noExtSigChecks(vbrLba, bkLba, bHaveBk) | status, bPlanted, lblSec
 ' @param bHaveBk - The backup boot sector was read and carries the boot signature
 ' @local status - Most recent driver return code
 ' @local bPlanted - Every sector was planted and read back as planted
+' @local bHaveBoot - The boot sector as found was read into bootSaved
 ' @local lblSec - The root sector that held the label entry
 
     utils.startTest(@"A boot record whose BS_BootSig is not $29 has no label: the volume reports NO NAME and setVolumeLabel() writes none into it")
     utils.setCheckCountPerTest(8)
 
-    bPlanted := sd.readSectorRaw(vbrLba, @bootSaved) == sd.SUCCESS
+    bHaveBoot := sd.readSectorRaw(vbrLba, @bootSaved) == sd.SUCCESS
+    bPlanted := bHaveBoot
     if bPlanted
         bytemove(@bootWork, @bootSaved, sd.SECTOR_SIZE)
         BYTE[@bootWork + BS_BOOT_SIG] := 0
@@ -1509,8 +1594,11 @@ PRI noExtSigChecks(vbrLba, bkLba, bHaveBk) | status, bPlanted, lblSec
 
     ' Put the three sectors back as found, then remount so no cache describes the planted state
     ' Each sector is written back only if it was captured: the boot sector first (captured whenever
-    ' the plant began), then the root sector (lblSec is -1 until the label entry was found)
-    bPlanted := sd.writeSectorRaw(vbrLba, @bootSaved) == sd.SUCCESS
+    ' the boot sector read succeeded), then the root sector (lblSec is -1 until the label entry
+    ' was found); a sector that was not captured makes the restore count as failed
+    bPlanted := false
+    if bHaveBoot
+        bPlanted := sd.writeSectorRaw(vbrLba, @bootSaved) == sd.SUCCESS
     if lblSec >= 0
         if sd.writeSectorRaw(lblSec, @sideSaved) <> sd.SUCCESS
             bPlanted := false
