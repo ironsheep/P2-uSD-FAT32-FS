@@ -160,11 +160,15 @@ of them.
 | **Backup VBR differs from the primary** | The backup boot sector (the sector `BPB_BkBootSec` names, usually 6) is a complete copy of the BPB | None. Nothing reads the backup in normal operation | **Low but real.** If the primary boot sector became unreadable, the BPB geometry (sectors per cluster, FAT size, root cluster) cannot be recalculated from other on-disk data, so a stale backup would mislead recovery |
 
 The audit's checks follow that ranking. It **accepts** `$0B` or `$0C`. It does not check
-the MBR's CHS fields, which many tools leave unmaintained and the driver ignores. A
-backup-VBR mismatch is reported as a repair the fsck utility would make
-("needs repair: backup VBR out of sync with the primary") and finishes the run with
-`STATUS: REPAIRS NEEDED`, not as an error: the volume is usable, and the fix --
-copying the primary over the backup -- is exactly what the fsck utility does.
+the MBR's CHS fields, which many tools leave unmaintained and the driver ignores.
+
+A backup-VBR mismatch is judged by WHAT differs:
+- **A geometry field differs** (bytes per sector, sectors per cluster, reserved sectors, number of FATs, sectors per
+  FAT, total sectors, root cluster, FSInfo sector, backup-boot sector, or hidden sectors). That is an error. Nothing
+  shows which copy is right, so fsck withholds every repair that run and writes nothing.
+- **Only a non-geometry field differs.** That is a repair the fsck utility makes ("needs repair: backup VBR out of
+  sync with the primary"), and the run finishes with `STATUS: REPAIRS NEEDED`. The fix copies the primary over the
+  backup, and it is made only when the primary passed every boot-sector check.
 
 ## Relationship to FSCK
 
@@ -172,7 +176,7 @@ The audit and FSCK are two front-ends over one engine. Everything the audit repo
 
 | Feature | Audit | FSCK |
 |---------|-------|------|
-| Modifies card | No | Yes |
+| Modifies card | No | Yes, except a run that withholds its repairs: a boot sector that failed a check or disagrees with its backup in geometry, a cluster count the FAT cannot hold, or (for lost clusters only) a directory walk that could not finish |
 | Itemized MBR and VBR checks | Yes | Yes |
 | Passes 1 to 4 | Detect and report | Detect and repair |
 | FAT consistency | FAT1 against FAT2, every sector | FAT1 against FAT2, every sector; FAT2 rewritten from FAT1 |

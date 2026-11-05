@@ -1344,6 +1344,8 @@ PRI runFsckConformanceGroup() | bSaved, reserved, bkRel, bkLba, fat1Lba, fat2Lba
 '
 ' Case 6: a small directory tree planted raw, run as fsck: the dot entries of its
 ' subdirectories, a directory with no first cluster, and a chain that reaches a bad cluster.
+' Both boot sectors also carry a damaged BS_BootSig, so fsck withholds its repairs and writes
+' nothing.
 '
 ' Case 7: the MBR's partition type planted as a value the driver's mount refuses. Run as fsck,
 ' each is refused before any pass with every other sector unchanged; type $0B, which mount
@@ -2214,7 +2216,9 @@ PRI fsckPlantedTreeCase(fat1Lba, fat2Lba, dataLba) | bkLba, clusterSectors, bPla
 ' starts at cluster 8, whose cell links to cluster 9, whose cell holds the bad-cluster mark.
 ' Both boot sectors also lose BS_BootSig while BS_VolID and BS_VolLab are set. Five errors are
 ' expected: SUBA's ".", SUBB's "..", NOCLUS, the chain that reaches the bad cluster and the
-' missing signature. The chain is ended at cluster 8 and cluster 9 stays bad.
+' missing signature. The missing signature is a damage check the primary boot sector fails, so
+' fsck withholds every repair of the run: the chain is reported and left as planted, 8 -> 9 with
+' cluster 9 still bad, and both FATs' first sectors and the FSInfo read back as they were.
 '
 ' Every cluster of a planted directory is written, so no leftover bytes in its later sectors
 ' can read as live entries past the end of the directory.
@@ -2298,19 +2302,21 @@ PRI fsckPlantedTreeCase(fat1Lba, fat2Lba, dataLba) | bkLba, clusterSectors, bPla
     utils.evaluateSubBool(auditSawStatusErrors AND NOT auditSawStatusClean, @"the verdict is STATUS: ERRORS REMAIN, never CLEAN", true)
     utils.showSubTestResults()
 
-    utils.startTest(@"fsck ends a chain before a bad cluster, names the file, and leaves the bad cluster marked bad")
+    utils.startTest(@"fsck reports a chain that reaches a bad cluster and names the file, and over a damaged boot sector writes nothing")
     utils.setCheckCountPerTest(6)
     utils.evaluateSubBool(auditSawBadChain, @"the chain of BADFILE.BIN reaching the bad cluster is reported", true)
     bSame := readVerifySector(fat1Lba, @buf, @buf_guard)
-    utils.evaluateSubBool(bSame AND (LONG[@buf + 8 * FAT_CELL_BYTES] & sd.FAT32_ENTRY_MASK) == sd.FAT32_EOC_MARK, @"FAT1: cluster 8, before the bad cluster, now ends the chain", true)
+    utils.evaluateSubBool(bSame AND (LONG[@buf + 8 * FAT_CELL_BYTES] & sd.FAT32_ENTRY_MASK) == 9, @"FAT1: cluster 8 still links to the bad cluster: the repair was withheld", true)
     utils.evaluateSubBool(bSame AND (LONG[@buf + 9 * FAT_CELL_BYTES] & sd.FAT32_ENTRY_MASK) == FAT_BAD_CLUSTER_MARK, @"FAT1: cluster 9 is still marked bad", true)
-    bSame := readVerifySector(fat2Lba, @buf, @buf_guard)
-    utils.evaluateSubBool(bSame AND (LONG[@buf + 8 * FAT_CELL_BYTES] & sd.FAT32_ENTRY_MASK) == sd.FAT32_EOC_MARK AND (LONG[@buf + 9 * FAT_CELL_BYTES] & sd.FAT32_ENTRY_MASK) == FAT_BAD_CLUSTER_MARK, @"FAT2 holds the same two cells", true)
+    bSame := onCardEquals(fat1Lba, @fat1Moved)
+    bSame := onCardEquals(fat2Lba, @fat2Moved) AND bSame
+    bSame := onCardEquals(partitionStart + 1, @fsiSave) AND bSame
+    utils.evaluateSubBool(bSame, @"both FAT first sectors read back as planted and the FSInfo as found: fsck wrote none of them", true)
 
-    ' Put the root, both FATs and the FSInfo (whose free count the run repaired) back. The
-    ' planted directory clusters keep the "." and ".." entries written into their first
-    ' sectors; once their cells are free again, that is data in free clusters, which a
-    ' volume may hold.
+    ' Put the root, both FATs and the FSInfo back. The run wrote none of them: this undoes the
+    ' plant, and rewrites the FSInfo as found. The planted directory clusters keep the "." and
+    ' ".." entries written into their first sectors; once their cells are free again, that is
+    ' data in free clusters, which a volume may hold.
     bSame := restoreSector(dataLba, @rootSave)
     bSame := restoreSector(fat1Lba, @fat1Save) AND bSame
     bSame := restoreSector(fat2Lba, @fat2Save) AND bSame

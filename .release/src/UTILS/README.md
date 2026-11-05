@@ -270,11 +270,19 @@ pnut-term-ts -r SD_FAT32_fsck.bin
 
 **WARNING:** This tool **modifies the card** to repair detected problems. Run the audit tool first if you want a read-only check.
 
+fsck writes nothing when it cannot be sure a repair is right. These cases are reported, and the run ends `ERRORS REMAIN`:
+- the boot sector fails a check, or disagrees with its backup in a geometry field;
+- the boot sector describes more clusters than the FAT holds;
+- the FSInfo sector the boot sector names is not one an FSInfo may be in.
+
+When the directory walk cannot finish, the lost clusters are counted but not freed. See *When fsck Writes Nothing* in
+[`DOCs/SD-CARD-UTILITIES.md`](../../DOCs/SD-CARD-UTILITIES.md).
+
 **Four-Pass Architecture:**
 
 | Pass | Name | Purpose |
 |------|------|---------|
-| **Pass 1** | Structural Integrity | Repair VBR backup, FSInfo signatures/backup, FAT[0]/[1]/[2] entries |
+| **Pass 1** | Structural Integrity | Repair VBR backup, FSInfo signatures, FAT[0]/[1]/[2] entries |
 | **Pass 2** | Directory & Chain Validation | Walk directory tree, validate cluster chains, detect cross-links |
 | **Pass 3** | Lost Cluster Recovery | Free allocated clusters not referenced by any file or directory |
 | **Pass 4** | FAT Sync & Free Count | Synchronize FAT1 -> FAT2, correct FSInfo free cluster count |
@@ -283,12 +291,12 @@ pnut-term-ts -r SD_FAT32_fsck.bin
 
 | Category | Repairs |
 |----------|---------|
-| **VBR** | Restore backup VBR from primary |
-| **FSInfo** | Fix lead/struct/trail signatures, restore backup |
+| **VBR** | Restore backup VBR from primary, when the primary passes its checks and only non-geometry fields differ |
+| **FSInfo** | Fix lead/struct/trail signatures (the copy beside the backup boot sector is neither compared nor written) |
 | **FAT entries** | Fix media type (FAT[0]), EOC marker (FAT[1]), the root cluster's cell (the cluster the boot sector names, usually FAT[2]) |
 | **Cluster chains** | Truncate chains with bad references |
 | **Cross-links** | Detect clusters referenced by multiple chains |
-| **Lost clusters** | Free allocated but unreferenced clusters |
+| **Lost clusters** | Free allocated but unreferenced clusters, when the directory walk completed |
 | **FAT sync** | Copy FAT1 to FAT2 where sectors differ |
 | **Free count** | Recalculate and update FSInfo free cluster count |
 

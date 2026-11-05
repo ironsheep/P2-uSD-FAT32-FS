@@ -326,16 +326,19 @@ pnut-term-ts -r SD_FAT32_audit.bin
 | Structure | Validations |
 |-----------|-------------|
 | **MBR** | Boot signature, boot flag, partition type, partition boundaries |
-| **VBR** | Jump instruction, BPB fields, extended signature; a boot sector the driver's `mount()` would refuse stops the run before any pass, in audit and fsck alike. A value the specification forbids (a sectors-per-cluster that is not a power of 2, no reserved sectors, a filesystem version other than 0:0, a FAT12/16 size field, a total beyond the partition) is damage: a failed check and an error. A legal value the driver does not support (1024, 2048 or 4096 bytes per sector, one FAT, FAT mirroring disabled) is `[UNSUPPORTED]`, not an error, and the run ends `STATUS: UNSUPPORTED`. A legal value that differs from the formatter's layout (root cluster other than 2, other hidden sectors, an absent extended boot signature while the serial number, label and type are zero) is a `[NOTE]` and changes nothing; a sectors-per-FAT no FAT32 table can have stops the run, and a cluster count larger than the FAT holds is reported as an error |
-| **Backup VBR** | Matches primary VBR, at the sector the boot sector's `BPB_BkBootSec` names (none when it is 0) |
-| **FSInfo** | All three signatures valid, in the sector the boot sector's `BPB_FSInfo` names; the copy beside the backup boot record is not kept up to date by the FAT specification, so it is not compared |
-| **FAT Tables** | FAT[0], FAT[1] (its clean-shutdown and no-disk-error bits may be clear) and the root cluster's cell valid; FAT1 and FAT2 match in every sector. A volume with one FAT, or with FAT mirroring disabled, is legal but not supported: it is refused before any pass, nothing is changed, and the run ends `STATUS: UNSUPPORTED` |
-| **Directories and chains** | Every cluster chain valid and free of bad clusters, no cross-links, no stranded entries; a chain too short for its file's size, and a size of 0 with a first cluster, are errors (not repaired), a chain longer than the size needs is a note; each subdirectory's `.` and `..` name the right clusters (reported, not repaired), and no directory but `..` lacks a first cluster |
-| **Lost clusters** | Allocated clusters that no file or directory references |
+| **VBR** | Jump instruction, BPB fields, extended signature; a boot sector the driver's `mount()` would refuse stops the run before any pass, in audit and fsck alike. A value the specification forbids (a sectors-per-cluster that is not a power of 2, no reserved sectors, a filesystem version other than 0:0, a FAT12/16 size field, a total beyond the partition) is damage: a failed check and an error. A legal value the driver does not support (1024, 2048 or 4096 bytes per sector, one FAT, FAT mirroring disabled) is `[UNSUPPORTED]`, not an error, and the run ends `STATUS: UNSUPPORTED`. A legal value that differs from the formatter's layout (root cluster other than 2, other hidden sectors, an absent extended boot signature while the serial number, label and type are zero) is a `[NOTE]` and changes nothing; a sectors-per-FAT no FAT32 table can have stops the run, and a cluster count larger than the FAT holds is reported as an error (and fsck then writes nothing, see [When fsck Writes Nothing](#when-fsck-writes-nothing)) |
+| **Backup VBR** | Matches primary VBR, at the sector the boot sector's `BPB_BkBootSec` names (none when it is 0). A difference in a field that locates the volume's structures -- bytes per sector, sectors per cluster, reserved sectors, number of FATs, sectors per FAT, total sectors, root cluster, FSInfo sector, backup boot sector, hidden sectors -- is an error and is never repaired; any other difference is a repair (the primary is copied over the backup), unless the primary itself failed a check |
+| **FSInfo** | All three signatures valid, in the sector the boot sector's `BPB_FSInfo` names. That sector must be inside the reserved area and must be neither sector 0 (the boot sector) nor one of the backup boot record's three sectors; otherwise it is a failed check and an error, and nothing is read or written there. The copy beside the backup boot record is not kept up to date by the FAT specification, so it is not compared |
+| **FAT Tables** | FAT[0] (not judged when the media byte is not a legal value), FAT[1] (its clean-shutdown and no-disk-error bits may be clear) and the root cluster's cell valid; FAT1 and FAT2 match in every sector. A volume with one FAT, or with FAT mirroring disabled, is legal but not supported: it is refused before any pass, nothing is changed, and the run ends `STATUS: UNSUPPORTED` |
+| **Directories and chains** | Every cluster chain valid and free of bad clusters, no cross-links, no stranded entries; a chain too short for its file's size, and a size of 0 with a first cluster, are errors (not repaired), a chain longer than the size needs is a note; each subdirectory's `.` and `..` name the right clusters (reported, not repaired), and no directory but `..` lacks a first cluster. A subdirectory whose first cluster is already in use is an error and is not entered |
+| **Lost clusters** | Allocated clusters that no file or directory references. They are counted as lost only when the directory walk read the whole tree; otherwise they are a warning, and none is freed |
 | **Free count** | FSInfo free count matches the FAT |
 
-**Sample Output** — captured on Card 1 (SharedOEM SDHC 7 GB), v1.6.1, 2026-07-26.
-Abridged: the MBR and VBR check lines are elided by count.
+**Sample Output** — what a healthy card prints, assembled from the utility's own output
+lines for a card of 15,218,688 sectors (Card 1, the SharedOEM SDHC 7 GB) freshly formatted
+by `SD_format_card`; the numbers are the ones the current formatter lays out on that card.
+It is not a capture. The `Checking MBR` and `Checking VBR` blocks, which an audit prints
+between the geometry and pass 1, are left out here; the fsck sample below shows them in full.
 
 ```
 ==============================================
@@ -352,23 +355,17 @@ Card: 15218688 sectors (7431 MB)
     Sectors/FAT:      14854
     Total clusters:   1897594
     Root cluster:     2
-    Data start:       37932
+    Data start:       37936
 
-Checking MBR (sector 0)...
-  [PASS] MBR boot signature ($AA55)
-  ... 4 more MBR checks ...
-
-Checking VBR (boot sector)...
-  [PASS] VBR jump ($EB or $E9)
-  ... 17 more VBR checks ...
 
 --- Pass 1: Structural Integrity ---
   [OK] Backup VBR matches
   [OK] FSInfo signatures
-  [OK] Backup FSInfo matches
   [OK] FAT[0] media type
   [OK] FAT[1] EOC marker
-  [OK] FAT[2] root cluster
+  [OK] FAT[1] clean-shutdown bit set: the volume was unmounted cleanly
+  [OK] FAT[1] hard-error bit set: no disk I/O error recorded
+  [OK] Root cluster FAT cell (cluster 2)
   Pass 1: 0 repairs
 
 --- Pass 2: Directory & Chain Validation ---
@@ -386,7 +383,7 @@ Checking VBR (boot sector)...
 === AUDIT COMPLETE ===
 Errors: 0  Repairs needed: 0
 Warnings: 0
-Structural checks: 23 pass, 0 fail
+Structural checks: 22 pass, 0 fail
 Directories: 1  Files: 0
 This filesystem is healthy.
 STATUS: CLEAN
@@ -396,7 +393,8 @@ END_SESSION
 
 An audit reports what it *would* fix — `Repairs needed:`, and `needs repair:` on each
 finding — because it writes nothing. `SD_FAT32_fsck` reports the same findings as
-`repaired:` and closes `=== FSCK COMPLETE ===` / `STATUS: REPAIRED`. Lost-cluster
+`repaired:` and closes `=== FSCK COMPLETE ===` / `STATUS: REPAIRED`, unless it withholds
+its repairs (see [When fsck Writes Nothing](#when-fsck-writes-nothing)). Lost-cluster
 recovery has no banner of its own: it runs inside pass 2 per bitmap window, so its
 counts appear as `Pass 2/3`.
 
@@ -418,29 +416,83 @@ pnut-ts -d -I .. SD_FAT32_fsck.spin2
 pnut-term-ts -r SD_FAT32_fsck.bin
 ```
 
-**WARNING:** This tool **modifies the card** to repair detected problems. Run the audit tool first if you want a read-only check.
+**WARNING:** This tool **modifies the card** to repair detected problems. Run the audit tool first if you want a read-only check. When it cannot be sure a repair is right, it writes nothing and says so (see [When fsck Writes Nothing](#when-fsck-writes-nothing)).
 
 **Four-Pass Architecture:**
 
 | Pass | Name | Purpose |
 |------|------|---------|
-| **Pass 1** | Structural Integrity | Repair VBR backup, FSInfo signatures/backup, FAT[0]/[1]/[2] entries |
+| **Pass 1** | Structural Integrity | Decide whether the run may write at all (see [When fsck Writes Nothing](#when-fsck-writes-nothing)), then repair the backup VBR from the primary, the FSInfo signatures, FAT[0], FAT[1] and the root cluster's FAT cell |
 | **Pass 2** | Directory & Chain Validation | Walk directory tree, validate cluster chains, detect cross-links, recover entries stranded past a spurious end-of-directory marker (windowed) |
-| **Pass 3** | Lost Cluster Recovery | Free allocated clusters not referenced by any file or directory (per window, interleaved with Pass 2) |
+| **Pass 3** | Lost Cluster Recovery | Free allocated clusters not referenced by any file or directory (per window, interleaved with Pass 2); nothing is freed once the walk has left part of the tree unread |
 | **Pass 4** | FAT Sync & Free Count | Synchronize FAT1 -> FAT2, correct FSInfo free cluster count |
 
 **Repairs Performed:**
 
 | Category | Repairs |
 |----------|---------|
-| **VBR** | Restore backup VBR from primary |
-| **FSInfo** | Fix lead/struct/trail signatures, restore backup |
-| **FAT entries** | Fix media type (FAT[0]), EOC marker (FAT[1]), the root cluster's cell (the cluster the boot sector names, usually FAT[2]) |
+| **VBR** | Rewrite the backup VBR from the primary, when the primary passed every check and the two agree on the geometry |
+| **FSInfo** | Fix lead/struct/trail signatures, in the sector `BPB_FSInfo` names (the copy beside the backup boot record is neither compared nor written) |
+| **FAT entries** | Fix media type (FAT[0], when the media byte is a legal value), EOC marker (FAT[1]), the root cluster's cell (the cluster the boot sector names, usually 2) |
 | **Cluster chains** | Truncate chains with bad references |
 | **Cross-links** | Detect clusters referenced by multiple chains |
 | **Stranded entries** | Rewrite a spurious `$00` end-of-directory marker as `$E5` |
-| **Lost clusters** | Free allocated but unreferenced clusters |
+| **Lost clusters** | Free allocated but unreferenced clusters, when the directory walk read the whole tree |
 | **FAT sync** | Copy FAT1 to FAT2 where sectors differ |
+| **Free count** | Recalculate and update FSInfo free cluster count |
+
+### When fsck Writes Nothing
+
+A repair is only as right as the geometry it is computed from, and a cluster is only lost
+if the whole directory tree was read. When `SD_FAT32_fsck` cannot be sure, it reports and
+writes nothing.
+
+- **The boot sector is in doubt.** When the primary boot sector fails a check that counts
+  as an error (any `[FAIL]` of the VBR block, or a VBR block that could not be read), or
+  when it and its backup disagree on bytes per sector, sectors per cluster, reserved
+  sectors, the number of FATs, sectors per FAT, total sectors, the root cluster, the
+  FSInfo sector, the backup boot sector or hidden sectors, pass 1 prints, before anything
+  is written:
+
+  `REPAIRS WITHHELD: the boot sector failed a check or disagrees with its backup -- this run writes nothing`
+
+  A disagreement on the geometry is itself an error:
+  `ERROR: the backup boot sector disagrees with the primary on the geometry -- neither is rewritten`.
+  The backup is rewritten from the primary only when the primary passed and the two differ
+  in some other field; a backup that differs from a damaged primary is left as it is
+  (`[--] Backup VBR differs from the damaged primary -- not rewritten from it`).
+- **The boot sector describes more clusters than its FAT has cells for.** The count is cut
+  to the FAT's (`ERROR: VBR describes ... -- using the FAT's count`), and fsck prints
+  `REPAIRS WITHHELD: the boot sector describes more clusters than its FAT has cells for -- this run writes nothing`.
+- **`BPB_FSInfo` names a sector an FSInfo may not be in** — sector 0, a sector outside the
+  reserved area, or one of the backup boot record's three sectors (`BPB_BkBootSec` to
+  `BPB_BkBootSec + 2`). Writing an FSInfo there would overwrite the boot sector or its
+  backup. The check `FSInfo sector in the reserved area, not the boot sector or the backup
+  boot record` fails, which withholds the run's repairs as above, and passes 1 and 4 never
+  touch that sector in any case:
+  `[--] BPB_FSInfo N names no sector an FSInfo may be in -- FSInfo not checked` and
+  `... -- free count not written`.
+- **The directory walk did not read the whole tree** — a directory or FAT sector could not be
+  read, a directory's chain names no cluster of the volume or runs past 4,096 clusters, a
+  directory lies more than 16 deep, the root counted as the first (`WARNING: Max dir depth
+  exceeded`), the root cluster is not a cluster of the volume, or
+  a subdirectory starts in a cluster that another chain already holds
+  (`ERROR: Cross-linked cluster N -- directory NAME starts in another chain; not entered`).
+  Every cluster below the unread point looks lost, so pass 3 frees none of them:
+  `WARNING: N clusters look lost, but the directory walk was incomplete, so none is freed`.
+  The other repairs of the run still happen.
+
+When repairs are withheld (the first three cases) the rest of the run is the audit's: every
+finding reads `needs repair:`, the summary reads `Repairs needed:`, and the run closes with
+`Nothing was written -- the repairs were withheld (see REPAIRS WITHHELD above).` and
+`STATUS: ERRORS REMAIN`. None of these runs ends `STATUS: CLEAN` or `STATUS: REPAIRED`;
+when an incomplete walk is the only thing wrong (a tree nested too deep, which is legal),
+the run adds `ERROR: the directory walk did not finish, so the volume cannot be called clean`.
+
+A subdirectory entry that names a directory it is inside, its own directory or one above
+it, is reported (`ERROR: Cross-linked cluster N -- directory NAME names a directory it is inside; not entered`)
+and not entered again. It does not make the walk incomplete: that directory is being read
+already.
 
 ### A Checker That Cannot Read the Media Never Reports CLEAN
 
@@ -455,12 +507,16 @@ bytes as directory entries or FAT data. The tool would either invent corruption 
 not on the card, or certify a sector it never actually saw. Callers therefore treat a
 failed read as "contents unknown" and skip whatever they were about to conclude:
 
-- MBR and VBR checks are skipped rather than run against stale bytes.
-- The VBR-backup, FSInfo-backup and FAT1/FAT2 comparisons abort rather than report a
-  mismatch that may not exist.
-- A directory walk stops rather than parse stale bytes as entries.
+- MBR and VBR checks are skipped rather than run against stale bytes. A VBR that could not
+  be read withholds every repair of an fsck run (see
+  [When fsck Writes Nothing](#when-fsck-writes-nothing)).
+- The VBR-backup and FAT1/FAT2 comparisons abort rather than report a mismatch that may
+  not exist.
+- A directory walk stops rather than parse stale bytes as entries, and the walk is then
+  incomplete, so pass 3 frees no cluster as lost.
 - The stranded-entry look-ahead reports nothing, because repairing a directory terminator
-  on the strength of bytes that could not be read would be the worse mistake.
+  on the strength of bytes that could not be read would be the worse mistake. The walk is
+  then incomplete too: live entries may lie in what could not be read.
 - `writeFAT()` abandons its repair. It is a read-modify-write over a whole FAT sector, so
   flushing a cache that was never filled would overwrite 127 live entries and turn an
   unreadable sector into a destroyed one.
@@ -486,16 +542,20 @@ marked live before Pass 3 looks at them, so they are never freed.
 
 The look-ahead only fires when it actually finds a live entry past the marker, so the
 trailing `$00` of a healthy directory is left untouched.
-| **Free count** | Recalculate and update FSInfo free cluster count |
 
 **Memory Requirements:**
 
 The cluster bitmap uses 256 KB of P2 hub RAM (LONG[65536]), covering up to 2,097,152 clusters per window. For cards exceeding 2 million clusters (approximately 64 GB), the utility uses windowed bitmap scanning -- processing the cluster space in 2M-cluster passes. The directory tree is re-walked for each window, and lost cluster recovery runs after each window. This extends full 4-pass validation to cards of any size.
 
-**Sample Output** — captured on Card 1 (SharedOEM SDHC 7 GB), v1.6.1, 2026-07-27.
-Complete: every structural check line is shown as the utility prints it.
+**Sample Output** — what the same healthy card prints under fsck, assembled from the
+utility's own output lines as the audit sample above is (not a capture). Complete: every
+structural check line is shown as the utility prints it.
 
 ```
+==============================================
+  FAT32 FSCK (via isp_fsck_utility)
+==============================================
+
 === FAT32 Filesystem Check & Repair ===
 Card: 15218688 sectors (7431 MB)
 
@@ -505,7 +565,7 @@ Card: 15218688 sectors (7431 MB)
     Sectors/FAT:      14854
     Total clusters:   1897594
     Root cluster:     2
-    Data start:       37932
+    Data start:       37936
 
 
 Checking MBR (sector 0)...
@@ -523,11 +583,12 @@ Checking VBR (boot sector)...
   [PASS] Bytes/sector = 512
   [PASS] Sectors/cluster power of 2
     Sectors/cluster: 8
-  [PASS] Reserved sectors = 32
+  [PASS] Reserved sectors > 0
+    Reserved sectors: 36
   [PASS] Number of FATs = 2
   [PASS] Root entry count = 0 (FAT32)
   [PASS] Total sectors 16-bit = 0
-  [PASS] Media type valid ($F0/$F8)
+  [PASS] Media type legal ($F0, $F8-$FF)
     Media type: $F8
   [PASS] FAT size 16-bit = 0
   [PASS] Hidden sectors valid (0 or partition start)
@@ -536,19 +597,23 @@ Checking VBR (boot sector)...
     Total sectors: 15210496
   [PASS] Sectors per FAT > 0
     Sectors/FAT: 14854
-  [PASS] Root cluster = 2
-  [PASS] FSInfo at sector 1
-  [PASS] Backup boot at sector 6
+  [PASS] Root cluster is a cluster of the volume with a link or end-of-chain
+    Root cluster: 2
+  [PASS] FSInfo sector in the reserved area, not the boot sector or the backup boot record
+    FSInfo sector: 1
+  [PASS] Backup boot sector inside the reserved area (0 = none)
+    Backup boot sector: 6
+    FAT mirroring flags: $0
   [PASS] Extended boot sig = $29
-  [PASS] FS type = FAT32
 
 --- Pass 1: Structural Integrity ---
   [OK] Backup VBR matches
   [OK] FSInfo signatures
-  [OK] Backup FSInfo matches
   [OK] FAT[0] media type
   [OK] FAT[1] EOC marker
-  [OK] FAT[2] root cluster
+  [OK] FAT[1] clean-shutdown bit set: the volume was unmounted cleanly
+  [OK] FAT[1] hard-error bit set: no disk I/O error recorded
+  [OK] Root cluster FAT cell (cluster 2)
   Pass 1: 0 repairs
 
 --- Pass 2: Directory & Chain Validation ---
@@ -562,11 +627,12 @@ Checking VBR (boot sector)...
   [OK] FSInfo free count correct
   Pass 4: 0 repairs
 
+  [OK] FAT[1] already marks the volume clean
 
 === FSCK COMPLETE ===
 Errors: 0  Repairs: 0
 Warnings: 0
-Structural checks: 23 pass, 0 fail
+Structural checks: 22 pass, 0 fail
 Directories: 1  Files: 0
 This filesystem is healthy.
 STATUS: CLEAN
@@ -578,12 +644,16 @@ Lost-cluster recovery has no pass banner of its own: it runs inside pass 2 per
 bitmap window, so the counts report as `Pass 2/3`. A read-only `SD_FAT32_audit`
 run prints the same passes but closes with `=== AUDIT COMPLETE ===`,
 `Repairs needed:` in place of `Repairs:`, and — when there is anything to fix —
-`STATUS: REPAIRS NEEDED` with a pointer to `SD_FAT32_fsck`.
+`STATUS: REPAIRS NEEDED` with a pointer to `SD_FAT32_fsck`. It does not print the
+`FAT[1] already marks the volume clean` line, which is fsck's: an audit never sets the
+FAT[1] bits.
 
 **Status Messages:**
-- **CLEAN** - No errors or repairs needed
-- **REPAIRED** - Errors found and successfully repaired
-- **ERRORS REMAIN** - Some errors could not be automatically repaired
+- **CLEAN** - No errors, and nothing needed repair
+- **REPAIRED** - (fsck) No error remains, and everything found was repaired
+- **REPAIRS NEEDED** - (audit) No error, but the repairs listed are needed; run `SD_FAT32_fsck` to make them
+- **ERRORS REMAIN** - At least one error stands. Every fsck run that withheld its repairs ends here, as does a run whose directory walk did not read the whole tree, and a run that could not read or does not accept the boot records
+- **UNSUPPORTED** - The volume is legal but uses a feature this driver does not support (bytes per sector other than 512, one FAT, FAT mirroring disabled); nothing was checked or changed
 
 **Use Cases:**
 - Repair filesystem after unexpected power loss or reset
