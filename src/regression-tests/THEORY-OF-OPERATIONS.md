@@ -60,7 +60,7 @@ run_test.sh (from tools/ directory)
                   └─ Log saved to tools/logs/
 ```
 
-- All output is via `debug()` statements (P2 debug channel; transmit on pin 62). Every suite sets `DEBUG_PIN_RX = 44`, because the debugger's default receive pin, P63, is the bus monitor's clock lane. P44 must be free on the board
+- All output is via `debug()` statements (P2 debug channel; transmit on pin 62). Every suite sets `DEBUG_PIN_RX = 54`, because the debugger's default receive pin, P63, is the bus monitor's clock lane. P54 must be free on the board
 - Tests signal completion with `debug("END_SESSION")`, emitted by cog 0 and never by the suite body
 - The test runner captures output until END_SESSION or timeout
 - Each test file is self-contained and has the one shape given in the "The suite template" section of `README.md` in this directory (link to it; it is not repeated here)

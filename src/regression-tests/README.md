@@ -461,7 +461,7 @@ The default configuration uses base pin 56 (P2 Edge Module). Modify the `CON` se
 
 ### Board requirements
 
-Every suite sets `DEBUG_PIN_RX = 44`. The debugger's receive pin defaults to P63, which is the bus monitor's SCK lane, so the suites move it to P44. The debugger also holds the clock frequency on its receive pin between debug interrupts. **P44 must be free (unconnected) on your board.** Nothing in the suites configures or drives P44.
+Every suite sets `DEBUG_PIN_RX = 54`. The debugger's receive pin defaults to P63, which is the bus monitor's SCK lane, so the suites move it to P54. P55 to P63 can observe the SD bus (P58 to P61) through smart-pin input selectors, so P54 is the highest pin outside that reach, and P0 to P53 stay contiguous for users. The debugger also holds the clock frequency on its receive pin between debug interrupts. **P54 must be free (unconnected) on your board.** Nothing in the suites configures or drives P54.
 
 ---
 
