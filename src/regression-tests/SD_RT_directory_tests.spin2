@@ -986,7 +986,7 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytes
         if status <> sd.SUCCESS
             debug("  deleteFile failed at STR", udec_(idx), ": ", sdec_(status))
             deleteFails++
-            showStaleMiss()
+            showStaleMiss(idx)
     utils.evaluateSubValue(deleteFails, @"20 files deleted (failures)", 0)
     staleSec := sd.debugGetDirSec()                     ' STALE's first sector, while it is this cog's directory
     sd.changeDirectory(@"/")
@@ -1052,12 +1052,15 @@ PRI buildFileName(fileNum) | tensDigit, onesDigit
   BYTE[@genFileName + 10] := 0
 
 
-PRI showStaleMiss() | sector, bufType, token, b0, b1, b2, b3, pBuf, status
-' Name the driver's state when a delete reports a file it should have found as missing: the
-' directory this cog is in, the last sector the driver read and the bytes it read, and the CRC
-' counts. Then ask for the same delete again and name the same things, so a failing run says
-' whether the miss outlasts the search that saw it. The caller has already counted the failure.
+PRI showStaleMiss(fileNum) | sector, bufType, token, b0, b1, b2, b3, pBuf, status
+' Name the driver's state when a delete reports a file it should have found as missing: the name
+' it was asked for, the directory this cog is in, the last sector the driver read and the bytes
+' it read, and the CRC counts. Then ask for the same delete again and name the same things, so a
+' failing run says whether the miss outlasts the search that saw it. If it does, build the name
+' afresh and ask once more, so a failing run says whether the name was at fault. The caller has
+' already counted the failure.
 '
+' @param fileNum - The number the name was built from
 ' @local sector - Last sector the driver read
 ' @local bufType - Buffer that read went into
 ' @local token - Data token of that read
@@ -1066,14 +1069,19 @@ PRI showStaleMiss() | sector, bufType, token, b0, b1, b2, b3, pBuf, status
 ' @local b2 - Third byte the read delivered
 ' @local b3 - Fourth byte the read delivered
 ' @local pBuf - Hub address of that buffer
-' @local status - The second delete's return code
+' @local status - The last delete's return code
 
+    debug("  miss: name asked for [", zstr_(@staleGenName), "]")
     sd.debugGetReadSectorDiag(@sector, @bufType, @token, @b0, @b1, @b2, @b3, @pBuf)
     debug("  miss: cog directory sector ", udec_(sd.debugGetDirSec()), ", last read sector ", udec_(sector), " type ", udec_(bufType), " token ", uhex_(token), " bytes ", uhex_(b0), " ", uhex_(b1), " ", uhex_(b2), " ", uhex_(b3))
     debug("  miss: CRC matches ", udec_(sd.getCRCMatchCount()), ", mismatches ", udec_(sd.getCRCMismatchCount()))
     status := sd.deleteFile(@staleGenName)
     sd.debugGetReadSectorDiag(@sector, @bufType, @token, @b0, @b1, @b2, @b3, @pBuf)
     debug("  miss: delete again returned ", sdec_(status), ", last read sector ", udec_(sector), " type ", udec_(bufType), " token ", uhex_(token), " bytes ", uhex_(b0), " ", uhex_(b1), " ", uhex_(b2), " ", uhex_(b3))
+    if status <> sd.SUCCESS
+        buildStaleFileName(fileNum)
+        status := sd.deleteFile(@staleGenName)
+        debug("  miss: name rebuilt as [", zstr_(@staleGenName), "], delete returned ", sdec_(status))
 
 PRI showStaleLeftovers(staleSec) | sctrIdx, slotOfs, firstByte, pEntry, idx
 ' Name what is still in STALE when its removal is refused, two ways, so a failing run says
@@ -2317,14 +2325,22 @@ PRI clusterFirstSector(clstr, dataSec, secPerClus) : sctr
 
     sctr := (clstr - sd.ROOT_CLUSTER) * secPerClus + dataSec
 
-PRI clusterOfDirSector(dirSec, secPerClus) : clstr
-' The cluster a directory's first sector belongs to (the inverse of clusterFirstSector).
+PRI clusterOfDirSector(dirSec, secPerClus) : clstr | dataSec, dataSecAgain
+' The cluster a directory's first sector belongs to (the inverse of clusterFirstSector). A data
+' area at sector 0 is impossible on a mounted volume, so a 0 from the getter is named, with a
+' second call beside it: the cluster worked out from it, and any check on that cluster, is wrong.
 '
 ' @param dirSec - First sector of the directory
 ' @param secPerClus - Sectors per cluster
 ' @returns clstr - The cluster number
+' @local dataSec - First sector of the data area, as the getter returned it
+' @local dataSecAgain - The same getter, called again when the first call returned 0
 
-    clstr := (dirSec - sd.debugGetDataSec()) / secPerClus + sd.ROOT_CLUSTER
+    dataSec := sd.debugGetDataSec()
+    if dataSec == 0
+        dataSecAgain := sd.debugGetDataSec()
+        debug("  zero-read: debugGetDataSec() returned 0, then ", udec_(dataSecAgain), ", dirSec ", udec_(dirSec))
+    clstr := (dirSec - dataSec) / secPerClus + sd.ROOT_CLUSTER
 
 PRI fatCellOf(fatCopy, clstr) : cell | fatStart
 ' One cluster's cell in FAT1 or FAT2, read from the card past every driver cache.
