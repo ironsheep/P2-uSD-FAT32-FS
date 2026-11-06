@@ -14,8 +14,8 @@ tools/logs/f4-neg-shim/ as
 
   * a copy of tools/logs/f4-old/ (the driver at commit 07ad25d; never modified),
   * with every WORKING-TREE regression suite and isp_rt_utilities copied over src/regression-tests/,
-  * the OLD src/UTILS/isp_fsck_utility.spin2 copied in for the format suite's arm,
-  * the old formatter and fsck each given ONE method the format suite calls (UTILITY_SHIMS):
+  * the OLD src/UTILS/isp_fsck_utility.spin2 copied in for the format and fsck suites' arm,
+  * the old formatter and fsck each given ONE method the format and fsck suites call (UTILITY_SHIMS):
     formatVolume() formats the whole card with the label (the old formatter cannot size a
     volume), and getUnsupportedCount() returns 0 (the old fsck refuses nothing as unsupported).
     Each is inserted ahead of the file's `PUB stop()`; removing it restores the old md5,
@@ -102,7 +102,7 @@ SHIM_CONSTANTS = (
     ("DIR_ENTRY_KANJI", "$05", "DIR_Name[0] that stands in for $E5"),
 )
 
-# Utility methods the working-tree format suite calls that the old utilities lack:
+# Utility methods the working-tree format and fsck suites call that the old utilities lack:
 # (path from the tree root, the old file's md5, the anchor the method goes ahead of, the method).
 # Each is added and nothing else changes; build() verifies that removing it restores the md5.
 UTILITY_SHIMS = (
@@ -336,7 +336,7 @@ def build(root, total_source, old_rel=OLD_REL, dest_rel=DEST_REL, old_md5=OLD_DR
             copied += 1
     copy_file_atomic(os.path.join(old, FSCK_REL), os.path.join(dest, FSCK_REL))
     out("copied %d working-tree .spin2 file(s) into %s" % (copied, SUITES_REL))
-    out("old isp_fsck_utility.spin2 copied in for the format suite")
+    out("old isp_fsck_utility.spin2 copied in for the format and fsck suites")
     patch_utilities(dest)
     out("patched utilities: %s; each verified to reduce to the old file"
         % ", ".join(os.path.basename(s[0]) + " +" + s[3].split("(")[0].split()[-1] for s in UTILITY_SHIMS))

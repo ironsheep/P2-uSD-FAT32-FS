@@ -59,6 +59,8 @@ Automated regression test suite for the P2 SD Card Driver. All tests execute on 
 > the check that found this. **Update it, and the four copies the checker lists, from the next
 > run's `ShowTestEndCounts()`.**
 
+**Fsck Tests** (`SD_RT_fsck_tests`, layer L4, runs only with `--include-format` because it erases the card): the read-only audit and fsck engine run over a 512 MB volume the suite formats for itself, and over copies of it whose boot sectors, FATs and directories are changed raw and put back: corrupt geometry, a root directory away from cluster 2, volumes the FAT specification allows or refuses, planted directory trees and chains, injected read faults. The suite formats the whole card again at its end. It has no row in the tables above yet: its count moves into them at closeout with every other count.
+
 **How a test is counted.** One test is one *executed* `utils.startTest()` call — the same
 unit the framework prints as `* Test #N`. Every suite, including `SD_RT_multiblock_tests`
 and `SD_RT_raw_sector_tests` (converted to the framework in v1.7.0), scores through
@@ -142,7 +144,7 @@ What it does for you:
   a read-only FAT32 audit of the card's incoming state, so the transcript records
   which card produced the results.
 - **Card as scratch** — establishes a clean FAT32 baseline before the first suite
-  and reformats around the destructive suites (`fatchain`, `format`). Authorizing
+  and reformats around the destructive suites (`fatchain`, `format`, `fsck`). Authorizing
   a regression run authorizes formatting the card.
 - **Runs to the end** — a failing suite is recorded and the sweep *continues*, so
   one pass gives you every suite's result. Use `--stop-on-failure` for forensic
@@ -199,11 +201,12 @@ cd tools/
 # Defrag tests
 ./run_test.sh ../src/regression-tests/SD_RT_defrag_tests.spin2 -t 120
 
-# Format test (WARNING: erases card!)
-./run_test.sh ../src/regression-tests/SD_RT_format_tests.spin2 -t 230
+# Format and fsck tests (WARNING: erase the card!)
+./run_test.sh ../src/regression-tests/SD_RT_format_tests.spin2 -t 150
+./run_test.sh ../src/regression-tests/SD_RT_fsck_tests.spin2 -t 200
 ```
 
-**Note:** Format tests will **erase all data** on the card. The `-t` flag sets timeout in seconds (default 60).
+**Note:** Format and fsck tests will **erase all data** on the card. The `-t` flag sets timeout in seconds (default 60).
 
 ---
 

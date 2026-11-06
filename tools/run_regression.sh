@@ -11,7 +11,7 @@
 # Options:
 #   --from <name>      Resume from a specific suite (substring match on basename).
 #                      Compiles only that suite and remaining, then runs from there.
-#   --include-format   Include format test (WARNING: erases SD card!)
+#   --include-format   Include the format and fsck tests (WARNING: erases SD card!)
 #   --compile-only     Only compile all tests, do not run on hardware
 #   --no-reformat      Do NOT reformat the card during the run (see below)
 #   --no-audit-each    Skip the read-only audit after each suite (on by default)
@@ -19,7 +19,7 @@
 #   --stop-on-failure  Halt at the first failing suite (forensic runs — see below)
 #   --no-preflight     Skip the card-identify / sweep-start-fsck preflight
 #   --log <file>       Tee all output to <file> (poll it while a background run works)
-#   --layer <L>        Run only the suites in layer L0..L3 of the ladder (comma list allowed)
+#   --layer <L>        Run only the suites in layer L0..L4 of the ladder (comma list allowed)
 #   --diagnostic       Diagnostic build: memory watch + the stress suite's ATN probe arm
 #
 # HANG SIGNATURES
@@ -70,7 +70,7 @@
 #   2. After a failing suite that is listed in REFORMAT_AFTER, the card is returned
 #      to a clean FAT32 baseline before the next suite.
 #
-#      THAT LIST HOLDS ONLY fatchain AND format, AND IT IS NO LONGER THE WHOLE STORY.
+#      THAT LIST HOLDS ONLY fatchain, format AND fsck, AND IT IS NO LONGER THE WHOLE STORY.
 #      --clean-each is ON BY DEFAULT, so every suite starts from a clean
 #      card and the list above only matters under --no-clean-each. Under that flag every
 #      OTHER suite starts on whatever the previous one left, cascade IS possible, and
@@ -246,7 +246,7 @@ while [[ $# -gt 0 ]]; do
         --diagnostic)      MEM_WATCH=true; ATN_PROBE=true; shift ;;
         --layer)
             if [[ -z "$2" || "$2" == -* ]]; then
-                echo -e "${RED}Error: --layer requires L0, L1, L2 or L3 (comma list allowed, e.g. L0,L1)${NC}"
+                echo -e "${RED}Error: --layer requires L0, L1, L2, L3 or L4 (comma list allowed, e.g. L0,L1)${NC}"
                 exit 1
             fi
             LAYER_SEL="$2"
@@ -284,13 +284,13 @@ while [[ $# -gt 0 ]]; do
             echo "Usage: $0 [--from <name>] [--include-format] [--compile-only] [--run-only]"
             echo "          [--external] [--no-reformat] [--reformat-only]"
             echo "          [--stop-on-failure] [--no-preflight] [--log <file>] [--stack-report]"
-            echo "          [--mem-watch] [--diagnostic] [--layer L0|L1|L2|L3[,...]]"
+            echo "          [--mem-watch] [--diagnostic] [--layer L0|L1|L2|L3|L4[,...]]"
             echo "          [--no-clean-each] [--format-spc 1|2|4|8|16|32|64] [--only <name>[,<name>...]]"
             echo "          [--timeout-scale <n>]"
             echo ""
             echo "Options:"
             echo "  --from <name>      Resume from suite matching <name> (substring match)"
-            echo "  --include-format   Include format test (WARNING: erases SD card!)"
+            echo "  --include-format   Include the format and fsck tests (WARNING: erases SD card!)"
             echo "  --compile-only     Only compile, do not run on hardware"
             echo "  --run-only         Only recompile stale .bin files (source or driver newer)"
             echo "  --external         Compile with -D SD_PINS_EXTERNAL (use external SD header)"
@@ -322,7 +322,7 @@ while [[ $# -gt 0 ]]; do
             echo "  --only <names>     Run only these suites, in roster order, with the usual reformat"
             echo "                     and audit around each. Names are the suite names without SD_RT_"
             echo "                     and _tests (seek,file_ops); an unknown name is refused with the"
-            echo "                     valid ones. format needs --include-format. Not combinable with"
+            echo "                     valid ones. format and fsck need --include-format. Not combinable with"
             echo "                     --layer (refused). Composes with --format-spc and --from. A"
             echo "                     subset: it does not certify."
             echo "  --no-preflight     Skip card-identify + sweep-start fsck (audit + reclaim)"
@@ -353,6 +353,8 @@ while [[ $# -gt 0 ]]; do
             echo "                       L2  multi-handle, faults and recovery: multihandle"
             echo "                           recovery error_injection guard_limb defrag v180_contract"
             echo "                       L3  multi-cog: multicog cogcwd async stress"
+            echo "                       L4  whole-volume utilities: fsck (only with --include-format,"
+            echo "                           because it erases the card)"
             echo "                     fifo is outside the ladder and runs only without --layer."
             echo "                     A layer run is a subset: it does not certify."
             echo ""
@@ -479,12 +481,15 @@ REFORMAT_BEFORE=(
 # Suites that can leave the card unusable/altered on the way OUT.
 #   fatchain — on an unfixed driver its writes damage the FAT/VBR (Bug A)
 #   format   — leaves whatever label/geometry the format suite chose
+#   fsck     — formats a 512 MB volume and plants damage on it, and a failing run can leave
+#              either on the card
 # Applied ONLY when the suite did not end ok: a green
 # run of these suites leaves a healthy card — the closing audit proves it — so
 # the redundant format is skipped.
 REFORMAT_AFTER=(
     "SD_RT_fatchain_tests"
     "SD_RT_format_tests"
+    "SD_RT_fsck_tests"
 )
 
 REFORMAT_COUNT=0
@@ -870,12 +875,16 @@ SUITES+=(
     "SD_RT_defrag_tests.spin2:600"              # ~13 freeSpace() scans at ~10 s (64 GB, 1.9M clusters) to ~14 s: reached test 24 at 120 s with the last case and the stop still to run, so ~145 s to ~200 s needed, ~3x that
 )
 
-# Optional: Format (destructive!). 230 s: about 122 s expected and 228 s with every full audit
-# or fsck pass at its 20 s limit (the arithmetic is in SD_RT_format_tests.spin2, beside
-# AUDIT_LIMIT_MS). The timeout is multiplied by --timeout-scale with the rest of the roster
-# (TIMEOUT=$(( ${entry##*:} * TIMEOUT_SCALE )) in the run loop).
+# Optional: Format and fsck (destructive!). Both erase the card, so both sit behind
+# --include-format. Format: 150 s, about 60 s expected (the arithmetic is in
+# SD_RT_format_tests.spin2, beside SMALL_VOLUME_SECTORS). fsck: 200 s, about 86 s expected and
+# 192 s with every full audit or fsck pass at its 20 s limit (the arithmetic is in
+# SD_RT_fsck_tests.spin2, beside AUDIT_LIMIT_MS). The timeouts are multiplied by
+# --timeout-scale with the rest of the roster (TIMEOUT=$(( ${entry##*:} * TIMEOUT_SCALE )) in
+# the run loop).
 if [[ "$INCLUDE_FORMAT" == true ]]; then
-    SUITES+=("SD_RT_format_tests.spin2:230")
+    SUITES+=("SD_RT_format_tests.spin2:150")
+    SUITES+=("SD_RT_fsck_tests.spin2:200")
 fi
 
 TOTAL_SUITES=${#SUITES[@]}
@@ -904,14 +913,15 @@ TOTAL_SUITES=${#SUITES[@]}
 # end would run last regardless of what it actually tests. The script cannot make that
 # call; the person adding the suite can.
 #
-# format_tests is exempt from the RUN roster (it is destructive and opt-in via
-# --include-format) but NOT from the existence check -- it must still be accounted for.
+# format_tests and fsck_tests are exempt from the RUN roster (they are destructive and opt-in
+# via --include-format) but NOT from the existence check -- they must still be accounted for.
 ROSTER_MISSING=()
 for suite_path in "$REGTEST_DIR"/SD_RT_*_tests.spin2; do
     [[ -e "$suite_path" ]] || continue
     suite_file="$(basename "$suite_path")"
-    # format_tests is legitimately absent from the array unless --include-format
+    # format_tests and fsck_tests are legitimately absent from the array unless --include-format
     [[ "$suite_file" == "SD_RT_format_tests.spin2" ]] && continue
+    [[ "$suite_file" == "SD_RT_fsck_tests.spin2" ]] && continue
     found=false
     for entry in "${SUITES[@]}"; do
         [[ "${entry%%:*}" == "$suite_file" ]] && { found=true; break; }
@@ -940,12 +950,13 @@ fi
 # --- --layer: run one or more layers of the ladder -----------------------------
 #
 # The ladder groups suites by what they exercise, lowest first: L0 card and raw I/O, L1 the
-# single-file filesystem, L2 multi-handle, faults and recovery, L3 multi-cog. Filtering
-# keeps the SUITES order, so a layer still runs foundational-first. It runs AFTER the
-# roster check above, which must always see the whole roster, and BEFORE --from, which then
-# resumes within the selected layers. format stays behind --include-format: it is in L0
-# only when that flag put it in SUITES. fifo is outside the ladder.
-_suite_layer() {   # _suite_layer <suite basename> -> L0..L3, or empty when outside the ladder
+# single-file filesystem, L2 multi-handle, faults and recovery, L3 multi-cog, L4 whole-volume
+# utilities. Filtering keeps the SUITES order, so a layer still runs foundational-first. It
+# runs AFTER the roster check above, which must always see the whole roster, and BEFORE
+# --from, which then resumes within the selected layers. format and fsck stay behind
+# --include-format: format is in L0 and fsck in L4 only when that flag put them in SUITES.
+# fifo is outside the ladder.
+_suite_layer() {   # _suite_layer <suite basename> -> L0..L4, or empty when outside the ladder
     case "$1" in
         SD_RT_mount_tests|SD_RT_raw_sector_tests|SD_RT_multiblock_tests|SD_RT_crc_validation_tests|\
         SD_RT_crc_diag_tests|SD_RT_register_tests|SD_RT_speed_tests|SD_RT_format_tests)
@@ -959,6 +970,8 @@ _suite_layer() {   # _suite_layer <suite basename> -> L0..L3, or empty when outs
             echo "L2" ;;
         SD_RT_multicog_tests|SD_RT_cogcwd_tests|SD_RT_async_tests|SD_RT_stress_tests)
             echo "L3" ;;
+        SD_RT_fsck_tests)
+            echo "L4" ;;
         *)  echo "" ;;
     esac
 }
@@ -966,8 +979,8 @@ _suite_layer() {   # _suite_layer <suite basename> -> L0..L3, or empty when outs
 if [[ -n "$LAYER_SEL" ]]; then
     for _l in ${LAYER_SEL//,/ }; do
         case "$_l" in
-            L0|L1|L2|L3) ;;
-            *) echo -e "${RED}Error: --layer takes L0, L1, L2 or L3 (comma list allowed); got '$_l'${NC}"; exit 1 ;;
+            L0|L1|L2|L3|L4) ;;
+            *) echo -e "${RED}Error: --layer takes L0, L1, L2, L3 or L4 (comma list allowed); got '$_l'${NC}"; exit 1 ;;
         esac
     done
     _SELECTED=()
@@ -1167,7 +1180,7 @@ elif [[ "$GIT_STAMP" == *-dirty ]]; then
     echo "               ^^ dirty stamp is DOCUMENTATION ONLY -- source is clean at"
     echo "                  ${GIT_SRC_SHA}, so this result IS reproducible. Not a stop."
 fi
-echo "  Format test: $([[ "$INCLUDE_FORMAT" == true ]] && echo "INCLUDED (destructive!)" || echo "excluded")"
+echo "  Format+fsck: $([[ "$INCLUDE_FORMAT" == true ]] && echo "INCLUDED (destructive!)" || echo "excluded")"
 echo "  SD pins:     $([[ "$EXTERNAL_PINS" == true ]] && echo "EXTERNAL header (base pin 16)" || echo "P2 Edge onboard slot")"
 if [[ "$COMPILE_ONLY" == true ]]; then
     echo "  Card:        untouched (compile only)"
