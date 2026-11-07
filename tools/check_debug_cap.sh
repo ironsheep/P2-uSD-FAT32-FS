@@ -31,6 +31,8 @@
 # Usage:
 #   ./check_debug_cap.sh                       # every vehicle in the built-in roster
 #   ./check_debug_cap.sh <file.spin2> [arm...] # one file, optionally specific -D arms
+#   ./check_debug_cap.sh --suites              # every regression suite, found by name
+#   ./check_debug_cap.sh --all                 # every buildable program (slow)
 #
 # Exit 0 = every arm under the cap.  Exit 1 = at least one arm over.
 
@@ -64,10 +66,12 @@ trap cleanup_pre EXIT INT TERM
 # (13_332, 15_347] and a gate set at 16_384 PASSES BUILDS THAT CANNOT RUN -- which is the
 # exact failure this script exists to prevent, in the opposite direction.
 #
-# Set to the highest value MEASURED to work. ⚠ That is a known-good point, not a proven
-# ceiling: the true limit is un-bisected and could be lower on a different arm. Raising this
-# without a hardware run that completes is how the last false green happened.
-CAP=13332
+# 13_332 is the highest value MEASURED to work, on one vehicle. It is a known-good point, not a
+# proven ceiling: the true limit is un-bisected and could be lower on a different arm. So the
+# gate sits BELOW it, about 10%: a build close to the limit fails in ways that do not look like
+# the limit, and that wastes more time than the margin costs. Raising this without a hardware
+# run that completes is how the last false green happened.
+CAP=12000
 # ⛔ macOS has no `timeout`(1). Calling it unconditionally made EVERY compile score
 # COMPILE_FAIL on macOS, so this gate failed 100% of the time and reported nothing
 # about the cap -- a gate that always fails teaches people to ignore it, which is the
@@ -136,7 +140,7 @@ check_file() {                     # check_file <file> [arms...]
             printf "   %-34s COMPILE FAILED\n" "$label"; fail=1; broke=1; continue
         fi
         if [ "$dbg" -gt "$CAP" ]; then
-            printf "   %-34s %6s  OVER CAP by %s -- THIS BUILD WILL PRINT NOTHING\n" "$label" "$dbg" "$((dbg-CAP))"
+            printf "   %-34s %6s  OVER THE GATE by %s -- past the limit a build fails silently on the board\n" "$label" "$dbg" "$((dbg-CAP))"
             fail=1
         elif [ $((CAP-dbg)) -lt "$WARN_MARGIN" ]; then
             printf "   %-34s %6s  ok but THIN -- only %s bytes of headroom\n" "$label" "$dbg" "$((CAP-dbg))"
@@ -189,8 +193,17 @@ if [ "${1:-}" = "--all" ]; then
         esac
         check_file "${f#$ROOT/}" ""
     done
+elif [ "${1:-}" = "--suites" ]; then
+    for f in src/regression-tests/SD_RT_*_tests.spin2; do
+        [ -f "$f" ] || continue
+        check_file "$f" ""
+    done
 elif [ $# -ge 1 ]; then
     f="$1"; shift
+    # rel_inc walks a path up to ".", which an absolute path never reaches.
+    case "$f" in
+        /*) echo "check_debug_cap.sh: give a repo-relative path, not $f" >&2; exit 2;;
+    esac
     check_file "$f" "$@"
 else
     # roster: the vehicles whose arms have actually bitten us, with every arm they carry

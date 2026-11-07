@@ -54,11 +54,10 @@ CON
      ' '.' and '..' occupy the first two 32-byte slots of a directory's first sector
      DOT_ENTRIES_BYTES     = 64
 
-     ' Rename-rules group: DIR_NTRes is byte 12 of an entry; bits 3 and 4 ($18) are the
-     ' lower-case display bits, and bit 0 stands for "some other bit"
+     ' Rename-rules group: DIR_NTRes is byte 12 of an entry; $19 sets bits 3 and 4 ($18, the
+     ' lower-case display bits Windows reads) and bit 0, which stands for "some other bit"
      NTRES_OFFSET          = 12
      NTRES_CASE_AND_OTHER  = $19
-     NTRES_OTHER_ONLY      = $01
 
      ' '..' group: the most slots one cluster can hold (128 sectors of 16 slots), the
      ' size of the save area for the root's first cluster
@@ -89,6 +88,24 @@ CON
      BPB_FSINFO_OFFSET     = 48             ' boot sector: FSInfo's sector, relative to the boot sector
      FSI_NEXT_FREE_OFFSET  = 492            ' FSInfo: next-free hint
      LINK_FAT2_WRITE       = 4              ' a directory extend's writes, in order: the new cluster's FAT1 cell, its FAT2 mirror, the chain link's FAT1 cell, its FAT2 mirror
+
+     ' Boot-sector fields the suite's own copy of the volume geometry is read from (FAT32 specification)
+     BPB_BYTES_PER_SEC_OFFSET = 11          ' boot sector: bytes per sector
+     BPB_SEC_PER_CLUS_OFFSET  = 13          ' boot sector: sectors per cluster
+     BPB_RESERVED_OFFSET      = 14          ' boot sector: reserved sectors before the first FAT
+     BPB_NUM_FATS_OFFSET      = 16          ' boot sector: number of FATs
+     BPB_FAT_SZ32_OFFSET      = 36          ' boot sector: sectors in one FAT
+     BPB_ROOT_CLUS_OFFSET     = 44          ' boot sector: the root directory's first cluster
+     FSI_STRUCT_SIG_OFFSET    = 484         ' FSInfo: the second signature
+
+     ' A step the group did not run because an earlier step failed, so its check fails by name
+     ' and nothing is created in a directory the group is not in
+     STEP_NOT_RUN            = -999
+
+     ' What slotHolds() reports about one directory slot
+     SLOT_NAMED              = 1            ' the slot holds a live entry with the name
+     SLOT_NOT_NAMED          = 0            ' the slot was read and holds something else
+     SLOT_UNREAD             = -2           ' the sector could not be read
 
 ' SD_INCLUDE_STACK_CHECK (pnut-ts branch only) lights up the worker-cog stack
 ' depth report at the end of the run; the flexspin/spintools branches leave it off
@@ -132,6 +149,17 @@ testFile1       BYTE    "FILE1.TXT", 0
 testFile2       BYTE    "FILE2.TXT", 0
 testContent     BYTE    "Test file content", 0
 
+' The 11-byte on-disk forms of those names, and of the dot entries, for the raw checks
+sfnTestDir1     BYTE    "RTDIR1     "
+sfnTestDir2     BYTE    "RTDIR2     "
+sfnSubDir1      BYTE    "SUBDIR1    "
+sfnFile1        BYTE    "FILE1   TXT"
+sfnFile2        BYTE    "FILE2   TXT"
+sfnMoveMe       BYTE    "MOVEME  TXT"
+sfnDeepFile     BYTE    "DEEP    TXT"
+sfnMaxName      BYTE    "12345678123"
+sfnDot          BYTE    ".          "
+
 ' Deep nesting directory names
 deepDir1        BYTE    "DEEP1", 0
 deepDir2        BYTE    "DEEP2", 0
@@ -158,6 +186,7 @@ stalePolluter   BYTE    "STPOLL.TXT", 0
 staleBuf        BYTE    0[sd.SECTOR_SIZE]
 staleBuf_guard  BYTE    0[utils.GUARD_SIZE]
 staleGenName    BYTE    0[16]
+staleSfn        BYTE    "STR00   TXT"                   ' the 11-byte form of staleGenName, digits set by buildStaleSfn()
 
 ' Cluster-zero fixture (S2 witness): names, the on-disk SFN form for the raw
 ' scan, and the raw-patch bookkeeping the restore helper needs. staleBuf above
@@ -180,6 +209,7 @@ xcInBName       BYTE    "XCINB.TXT", 0
 xcNewName       BYTE    "XCNEW.TXT", 0
 sfnXcLast       BYTE    "XCLAST  TXT"
 sfnXcNew        BYTE    "XCNEW   TXT"
+sfnXcInB        BYTE    "XCINB   TXT"
 sfnXcFill       BYTE    "XCFILL  TMP"
 xcInBText       BYTE    "entry in the second cluster", 0
 
@@ -207,6 +237,7 @@ mvSubName       BYTE    "MVSUB.TXT", 0
 mvSelfName       BYTE    "MVSELF.TXT", 0
 mvSelfPath      BYTE    "/RTDIR2", 0
 mvFileText      BYTE    "File to be moved", 0
+sfnMvSub        BYTE    "MVSUB   TXT"
 
 ' '..' group: a parent of two clusters (DOTPAR) with a file in its first cluster, the
 ' directory made in its second (DOTSUB), and the same in the root (ROOTA.TXT, DOTROOT)
@@ -218,6 +249,8 @@ rootAName       BYTE    "ROOTA.TXT", 0
 sfnRootA        BYTE    "ROOTA   TXT"
 dotRootName     BYTE    "DOTROOT", 0
 sfnDotDot       BYTE    "..         "
+sfnDotSub       BYTE    "DOTSUB     "
+sfnDotRoot      BYTE    "DOTROOT    "
 
 ' The root's first cluster before the '..' group filled it: the first byte of every slot,
 ' and the slot index of its first $00 terminator (ROOT_SLOT_SAVE_MAX when there is none)
@@ -238,7 +271,6 @@ sfnXlLast       BYTE    "XLLAST  TXT"
 ' Directory-extend on a full volume group (XFULL)
 xuDirName       BYTE    "XFULL", 0
 xuLastName      BYTE    "XULAST.TXT", 0
-sfnXuLast       BYTE    "XULAST  TXT"
 xuNextName      BYTE    "XUNEXT.TXT", 0
 xuMoveName      BYTE    "XUMOVE.TXT", 0
 sfnXuMove       BYTE    "XUMOVE  TXT"
@@ -280,6 +312,22 @@ fatSecFound     LONG    0
 secPerFatFound  LONG    0
 bFat1Found      LONG    FALSE
 
+' The volume's geometry as the card's own sectors give it, read once by readBpb() before any
+' write. Every sector the suite writes raw is checked against it, and every value a check
+' expects comes from it. The driver's geometry getters are called beside it and a
+' disagreement is printed, so a getter that returned a wrong value is seen rather than used.
+bpbVbrSec       LONG    0                               ' the volume's boot sector
+bpbSecPerClus   LONG    0
+bpbFatSec       LONG    0                               ' FAT1's first sector
+bpbSecPerFat    LONG    0
+bpbDataSec      LONG    0                               ' the first sector of cluster 2
+bpbRootClus     LONG    0
+bpbRootSec      LONG    0                               ' the root directory's first sector
+bpbVolEnd       LONG    0                               ' the first sector past the volume
+bpbFsiSec       LONG    0
+bpbTotClus      LONG    0                               ' data clusters in the volume
+bpbReady        LONG    FALSE
+
 ' Long-name entry group (LFN): the fixture directories, the files whose long-name entries are
 ' planted raw, and the 11-byte short names those entries belong to
 lfDirName       BYTE    "LFNDIR", 0
@@ -312,7 +360,6 @@ lfVecA          BYTE    "A", 0[10]                      ' ChkSum() of this name 
 lfVecB          BYTE    $01, $FF, 0[9]                  ' and of this one $BF (the sum is cut to 8 bits)
 lfEntryBuf      BYTE    0[32]
 rnDirName       BYTE    "RNRDIR", 0
-rnDirPath       BYTE    "/RNRDIR", 0
 rnDstName       BYTE    "RNRDST", 0
 rnDstPath       BYTE    "/RNRDST", 0
 rnRoName        BYTE    "RONLY.TXT", 0
@@ -327,7 +374,6 @@ sfnRnMv         BYTE    "MVCASE  TXT"
 rnLfaName       BYTE    "RNLFA.TXT", 0
 sfnRnLfa        BYTE    "RNLFA   TXT"
 rnLfaNewName    BYTE    "RNLFAB.TXT", 0
-sfnRnLfaNew     BYTE    "RNLFAB  TXT"
 rnLfbName       BYTE    "RNLFM.TXT", 0
 sfnRnLfb        BYTE    "RNLFM   TXT"
 rnLfbNewName    BYTE    "RNLFMB.TXT", 0
@@ -370,6 +416,118 @@ DAT { suite cog }
     suite_guard     LONG    0
     suite_done      LONG    0
 
+DAT { report text held outside debug() }
+
+' The text of report lines. A debug() prints these with zstr_() instead of carrying them in its
+' format string, because every format string of a program counts against one 16 KB table on the
+' chip. Where a value follows a text, a literal of at least one character sits between them in the
+' debug() call: two values or strings side by side get a ", " printed between them, and a literal
+' beside a string gets nothing. The characters held here and the literals around them make up the
+' text each line prints.
+    rNoDriver           BYTE    "   no driver session to end: the worker is not running", 0
+    rBannerRule         BYTE    "==============================================", 0
+    rBannerTitle        BYTE    "  SD Card Driver - Directory Tests", 0
+    rMountFail          BYTE    "ERROR: Could not mount SD card!", 0
+    rGeomFail           BYTE    "ERROR: Could not read the volume geometry!", 0
+    rCardInfo           BYTE    "* SD Card Information:", 0
+    rVolLabel           BYTE    "   Volume Label:", 0
+    rSetupNeed          BYTE    "  *** SETUP NOT MET: need", 0
+    rFreeClusHave       BYTE    "free clusters, have", 0
+    rDirNotRun          BYTE    "-- directory tests NOT run ***", 0
+    rCwdSub             BYTE    "  CWD is not the test subdirectory -- refusing to create in the wrong place", 0
+    rCwdFirst           BYTE    "  CWD is not the first directory -- refusing to nest in the wrong place", 0
+    rCwdNested          BYTE    "  CWD is not the nested subdirectory -- refusing to create in the wrong place", 0
+    rCwdDeep5           BYTE    "  CWD is not DEEP5 -- refusing to create in the wrong place", 0
+    rCwdLimdir          BYTE    "  CWD is not LIMDIR -- refusing to create in the wrong place", 0
+    rFixtureMissing     BYTE    "  Fixture missing -- refusing to probe absence and score it as rejection", 0
+    rCleaning           BYTE    "* Cleaning up test items...", 0
+    rComplete           BYTE    "* Directory Tests Complete", 0
+    rWorkerStack        BYTE    "* Worker cog stack:", 0
+    rMoveMeSlot         BYTE    "  MOVEME.TXT's slot in the root before the move:", 0
+    rLevelAbove         BYTE    " the level above is cluster", 0
+    rDeep4Cluster       BYTE    " DEEP4 is cluster", 0
+    rEmptyDirEntries    BYTE    "  empty directory entries:", 0
+    rCreateFailedFil    BYTE    "  createFileNew failed at FIL", 0
+    rDirEntryCount      BYTE    "  Directory entry count:", 0
+    rOpenFile10Failed   BYTE    "  openFileRead of FILE10.TXT failed:", 0
+    rStaleRawDot        BYTE    "  STALE: raw . names cluster", 0
+    rTheStaleClusterIs  BYTE    " the stale cluster is", 0
+    rCogDirSector       BYTE    " cog directory sector", 0
+    rCreateFailedST     BYTE    "  createFileNew failed at ST", 0
+    rStaleEntryCount    BYTE    "  Stale dir entry count:", 0
+    rOpenStr15Failed    BYTE    "  openFileRead of STR15.TXT failed:", 0
+    rDeleteFailedST     BYTE    "  deleteFile failed at ST", 0
+    rStaleDirSectorWas  BYTE    "  STALE's directory sector was", 0
+    rWhenEnteredAndIs   BYTE    "when it was entered and is", 0
+    rStaleFixtureHint   BYTE    "  stale fixture: FSInfo hint", 0
+    rPatternWritten     BYTE    " pattern written", 0
+    rMissNameAsked      BYTE    "  miss: name asked for ", 0
+    rMissCogDirSector   BYTE    "  miss: cog directory sector", 0
+    rLastReadSector     BYTE    " last read sector", 0
+    rMissCrcMatches     BYTE    "  miss: CRC matches", 0
+    rMissFirstSector    BYTE    "  miss: first sector when STALE was entered", 0
+    rMissDeleteAgain    BYTE    "  miss: delete again returned", 0
+    rMissNameRebuilt    BYTE    "  miss: name rebuilt as ", 0
+    rDeleteReturned     BYTE    " delete returned", 0
+    rMissRawReadOf      BYTE    "  miss: raw read of sector ", 0
+    rMissRawSector      BYTE    "  miss: raw sector ", 0
+    rLeftoversRaw       BYTE    "  STALE leftovers, raw from sector", 0
+    rRawReadFailed      BYTE    " raw read failed", 0
+    rLeftoversAsListed  BYTE    "  STALE leftovers, as the driver lists them:", 0
+    rChdirStaleRefused  BYTE    "    changeDirectory(STALE) refused", 0
+    rPatchReadBackHi    BYTE    "  cluster-0 patch read back as hi", 0
+    rPatchNotReadBack   BYTE    "  cluster-0 patch could not be read back from sector", 0
+    rGrowthWasToTake    BYTE    " the growth was to take", 0
+    rExtendWillTake     BYTE    " the extend will take cluster", 0
+    rXumoveSlot         BYTE    "  XUMOVE.TXT's slot in the root before the move:", 0
+    rLinksToCluster     BYTE    "links to cluster", 0
+    rRootFirstLinksTo   BYTE    "  the root's first cluster links to", 0
+    rDotRootPast        BYTE    " DOTROOT past the first cluster:", 0
+    rRtscanFirstSector  BYTE    "  RTSCAN first sector", 0
+    rTheArmedSectorIs   BYTE    " the armed sector is", 0
+    rCreateFailedSCA    BYTE    "  createFileNew failed at SCA", 0
+    rMvsubSlot          BYTE    "  MVSUB.TXT's slot in RTDIR2 (first sector", 0
+    rBeforeTheMove      BYTE    " before the move:", 0
+    rRootDigestBefore   BYTE    "  root first cluster digest before the refused calls", 0
+    rVolumeEndsAt       BYTE    "  volume ends at sector", 0
+    rNextFreeHint       BYTE    " next-free hint", 0
+    rSectorsPerCluster  BYTE    "sectors/cluster", 0
+    rDirClusterToPlant  BYTE    "  directory cluster to plant", 0
+    rMovedUpFromCluster BYTE    " moved up from cluster", 0
+    rHighdirFirstSector BYTE    "  HIGHDIR first sector", 0
+    rZeroRead           BYTE    "  zero-read: debugGetDataSec() returned 0, then", 0
+    rCellOfCluster      BYTE    "cell of cluster", 0
+    rUnreadFatStarts    BYTE    "unread: FAT starts at sector", 0
+    rTheCellsSectorIs   BYTE    " the cell's sector is", 0
+    rTrimTailCluster    BYTE    "  trimRootTo: tail cluster", 0
+    rChainHadGained     BYTE    " the chain had gained", 0
+    rClustersFat1Holds  BYTE    "cluster(s); FAT1 now holds", 0
+    rTheSectorNotRead   BYTE    " the sector could not be read", 0
+    rFindEntrySector    BYTE    "  findEntryOffset: sector", 0
+    rCouldNotBeRead     BYTE    "could not be read", 0
+    rRawScanFrom        BYTE    "  raw scan from sector", 0
+    rWorkingDirDriver   BYTE    "  working directory: the driver's sector is", 0
+    rItsRawDotNames     BYTE    " its raw . names cluster", 0
+    rBytesReturned      BYTE    "bytes returned", 0
+    rCloseReturned      BYTE    " close returned", 0
+    rBytesFirstByte     BYTE    "bytes, first byte", 0
+    rNotFsInfoLead      BYTE    "  not an FSInfo sector: lead", 0
+    rNotStartDots       BYTE    "does not start with . and .. entries", 0
+    rGeomFromBoot       BYTE    "  geometry from the boot sector: boot sector", 0
+    rSecClusFat1        BYTE    "sectors/cluster, FAT1", 0
+    rSecFatData         BYTE    "sectors/FAT, data", 0
+    rVolumeEnds         BYTE    " volume ends", 0
+    rGetterMismatch     BYTE    "  getter-mismatch:", 0
+    rRawWriteRefused    BYTE    "  raw write refused: sector", 0
+    rWipeRefusedRoot    BYTE    "  rawWipeFirstCluster: refused, the sector given is the root's", 0
+    rWipeRefusedSector  BYTE    "  rawWipeFirstCluster: refused, sector", 0
+    rNotDirFirstSector  BYTE    "is not a directory's first sector", 0
+    rRestoreNotRaw      BYTE    "  restoreFat1: the card did not start in raw mode; FAT[1] left as the last unmount wrote it", 0
+    rRestoreWriteOfFA   BYTE    "  restoreFat1: write of FA", 0
+    rRestoreReadOfFA    BYTE    "  restoreFat1: read of FA", 0
+    rSFirstSectorFailed BYTE    "s first sector failed", 0
+    rLfndirNotReentered BYTE    "  LFNDIR was not re-entered after the destination check:", 0
+
 PUB go() | suiteCog
 '' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
 ''
@@ -390,42 +548,56 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody()
+PRI runSuiteBody() | status
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
 
     runTests()
-    sd.unmount()                                        ' ends any session runTests() left mounted, early return included
+    status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     restoreFat1()
-    utils.startTest(@"stop() returns SUCCESS")
-    utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    if status == sd.E_NOT_MOUNTED
+        debug(zstr_(@rNoDriver))
+        status := sd.SUCCESS
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
     suite_done := 1
 
-PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, secPerClus, clstrBytes, freeSec, freeClus, needClus, bCwdOk, bAllCreated, bFixtureOk, deleteFails, staleSec, bSeenA, bSeenB
+PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, secPerClus, clstrBytes, freeSec, freeClus, needClus, bCwdOk, bFixtureOk, bSeenA, bSeenB
 '' Main entry point for directory regression tests
 ''
 '' Tests directory creation, navigation, listing, and nested directories
 
     debug(" ")
-    debug("==============================================")
-    debug("  SD Card Driver - Directory Tests")
-    debug("==============================================")
+    debug(zstr_(@rBannerRule))
+    debug(zstr_(@rBannerTitle))
+    debug(zstr_(@rBannerRule))
 
     ' Mount the card first
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
-        debug("ERROR: Could not mount SD card!")
+        debug(zstr_(@rMountFail))
         return
 
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
     saveFat1()
 
+    ' The geometry is read from the card's own sectors before anything is written. Without it
+    ' no raw write can be checked, so the suite does not go on.
+    ifnot utils.requireSetup(readBpb(), @"SETUP: the volume's geometry read from the card's boot sector")
+        debug(zstr_(@rGeomFail))
+        return
+    agreed(@"debugGetFatSec (FAT[1] save)", fatSecFound, bpbFatSec)
+    agreed(@"debugGetSecPerFat (FAT[1] save)", secPerFatFound, bpbSecPerFat)
+
     ' Show card info
     debug(" ")
-    debug("* SD Card Information:")
-    debug("   Volume Label: ", zstr_(sd.volumeLabel()))
+    debug(zstr_(@rCardInfo))
+    debug(zstr_(@rVolLabel), " ", zstr_(sd.volumeLabel()))
     debug("   Free Space: ", udec(sd.freeSpace()), " sectors")
 
     ' Clean up any existing test directories/files
@@ -436,7 +608,7 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytes
     ' each driver query into its own local BEFORE combining, so two worker-routed
     ' calls are never chained in one Spin2 expression.
     ' ------------------------------------------------------------------
-    secPerClus := sd.sectorsPerCluster()
+    secPerClus := geomSecPerClus()
     clstrBytes     := sd.clusterBytes()
     freeSec    := sd.freeSpace()
     freeClus   := 0
@@ -452,7 +624,7 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytes
     ' read as green. requireSetup records one named failing test so a declined run
     ' is unmistakably RED.
     ifnot utils.requireSetup(clstrBytes <> 0 and utils.assertFreeSpace(freeClus, needClus), @"SETUP: free clusters for directory fixtures")
-        debug("  *** SETUP NOT MET: need ", udec_(needClus), " free clusters, have ", udec_(freeClus), " (clstrBytes=", udec_(clstrBytes), ") -- directory tests NOT run ***")
+        debug(zstr_(@rSetupNeed), " ", udec_(needClus), " ", zstr_(@rFreeClusHave), " ", udec_(freeClus), " (clstrBytes=", udec_(clstrBytes), ") ", zstr_(@rDirNotRun))
         sd.unmount()
         return
 
@@ -461,17 +633,25 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytes
     ' ----------------------------------
     utils.startTestGroup(@"Directory Creation")
 
+    ' The entry's attribute is read raw from the root's first cluster: the driver's own return
+    ' says a directory was made, the card says whether it holds one.
     utils.startTest(@"newDirectory() creates a directory")
+    utils.setCheckCountPerTest(2)
     status := sd.newDirectory(@testDir1)
-    utils.evaluateSingleValue(status, @"newDirectory()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"newDirectory()", sd.SUCCESS)
+    utils.evaluateSubValueHex(rawEntryAttr(bpbRootSec, @sfnTestDir1), @"RTDIR1's entry in the root (raw): attribute", sd.ATTR_DIRECTORY)
+    utils.showSubTestResults()
 
     utils.startTest(@"newDirectory() fails if directory exists")
     status := sd.newDirectory(@testDir1)
     utils.evaluateSingleValue(status, @"newDirectory() existing", sd.E_FILE_EXISTS)
 
     utils.startTest(@"Create second directory")
+    utils.setCheckCountPerTest(2)
     status := sd.newDirectory(@testDir2)
-    utils.evaluateSingleValue(status, @"newDirectory() second", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"newDirectory() second", sd.SUCCESS)
+    utils.evaluateSubValueHex(rawEntryAttr(bpbRootSec, @sfnTestDir2), @"RTDIR2's entry in the root (raw): attribute", sd.ATTR_DIRECTORY)
+    utils.showSubTestResults()
 
     ' ----------------------------------
     ' TEST GROUP: Change directory
@@ -479,31 +659,51 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytes
     utils.startTestGroup(@"Change Directory")
 
     utils.startTest(@"changeDirectory() to new directory")
+    utils.setCheckCountPerTest(2)
     status := sd.changeDirectory(@testDir1)
     bCwdOk := (status == sd.SUCCESS)
-    utils.evaluateSingleValue(status, @"changeDirectory()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"changeDirectory()", sd.SUCCESS)
+    utils.evaluateSubBool(cwdMatchesDot(), @"the working directory is the cluster RTDIR1's raw . entry names", true)
+    utils.showSubTestResults()
 
     ' Gated on the cd above. Un-gated, a failed cd created FILE1.TXT in ROOT while
     ' the test name claimed the subdirectory -- and the debris outlived the run,
     ' because the teardown only ever looked inside RTDIR1.
     utils.startTest(@"Create file in subdirectory")
+    utils.setCheckCountPerTest(3)
     if bCwdOk
         handle := sd.createFileNew(@testFile1)
-        utils.evaluateBool(handle >= 0, @"createFileNew() in subdir", true)
+        utils.evaluateSubBool(handleOk(handle, @"createFileNew() in subdir"), @"createFileNew() in subdir", true)
         if handle >= 0
-            sd.writeHandle(handle, @testContent, strsize(@testContent))
-            sd.closeFileHandle(handle)
+            utils.evaluateSubBool(writeAndClose(handle, @testContent, strsize(@testContent)), @"the content written and the handle closed", true)
+        else
+            utils.evaluateSubBool(false, @"the content written and the handle closed", true)
+        utils.evaluateSubBool(rawHas(sd.debugGetDirSec(), @sfnFile1), @"FILE1.TXT's entry is in RTDIR1 (raw)", true)
     else
-        debug("  CWD is not the test subdirectory -- refusing to create in the wrong place")
-        utils.evaluateBool(false, @"createFileNew() in subdir", true)
+        debug(zstr_(@rCwdSub))
+        utils.evaluateSubBool(false, @"createFileNew() in subdir", true)
+        utils.evaluateSubBool(false, @"the content written and the handle closed", true)
+        utils.evaluateSubBool(false, @"FILE1.TXT's entry is in RTDIR1 (raw)", true)
+    utils.showSubTestResults()
 
     utils.startTest(@"changeDirectory() back to parent with ..")
+    utils.setCheckCountPerTest(2)
     status := sd.changeDirectory(@"..")
-    utils.evaluateSingleValue(status, @"changeDirectory(..) ", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"changeDirectory(..) ", sd.SUCCESS)
+    utils.evaluateSubBool(cwdIsRoot(), @"the working directory is the root", true)
+    utils.showSubTestResults()
 
+    ' From the root "/" succeeds whatever it does, so the test first goes into RTDIR1 and
+    ' proves it is there
     utils.startTest(@"changeDirectory() to root with /")
+    utils.setCheckCountPerTest(4)
+    status := sd.changeDirectory(@testDir1)
+    utils.evaluateSubValue(status, @"changeDirectory(RTDIR1) leaves the root", sd.SUCCESS)
+    utils.evaluateSubBool(cwdMatchesDot(), @"the working directory is RTDIR1, not the root", true)
     status := sd.changeDirectory(@"/")
-    utils.evaluateSingleValue(status, @"changeDirectory(/)", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"changeDirectory(/)", sd.SUCCESS)
+    utils.evaluateSubBool(cwdIsRoot(), @"the working directory is the root", true)
+    utils.showSubTestResults()
 
     utils.startTest(@"changeDirectory() fails for non-existent")
     status := sd.changeDirectory(@"NOEXIST")
@@ -565,7 +765,7 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytes
         sd.changeDirectory(@"/")
         sd.deleteFile(@czWitness)                                               ' regression-branch residue: witness landed in root
     else
-        debug("  Fixture missing -- refusing to probe absence and score it as rejection")
+        debug(zstr_(@rFixtureMissing))
         utils.evaluateSubBool(false, @"chdir returns E_NOT_A_DIR", true)
         utils.evaluateSubBool(false, @"witness file created in CWD", true)
         utils.evaluateSubBool(false, @"witness found under RTDIR1", true)
@@ -581,40 +781,60 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytes
     utils.startTestGroup(@"Nested Directories")
 
     utils.startTest(@"Change to first directory")
+    utils.setCheckCountPerTest(2)
     status := sd.changeDirectory(@testDir1)
     bCwdOk := (status == sd.SUCCESS)
-    utils.evaluateSingleValue(status, @"changeDirectory()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"changeDirectory()", sd.SUCCESS)
+    utils.evaluateSubBool(cwdMatchesDot(), @"the working directory is the cluster RTDIR1's raw . entry names", true)
+    utils.showSubTestResults()
 
     ' Gated: an un-gated nested mkdir after a failed cd creates SUBDIR1 in ROOT.
     utils.startTest(@"Create subdirectory")
+    utils.setCheckCountPerTest(2)
     if bCwdOk
         status := sd.newDirectory(@subDir1)
-        utils.evaluateSingleValue(status, @"newDirectory() nested", sd.SUCCESS)
+        utils.evaluateSubValue(status, @"newDirectory() nested", sd.SUCCESS)
+        utils.evaluateSubValueHex(rawEntryAttr(sd.debugGetDirSec(), @sfnSubDir1), @"SUBDIR1's entry in RTDIR1 (raw): attribute", sd.ATTR_DIRECTORY)
     else
-        debug("  CWD is not the first directory -- refusing to nest in the wrong place")
-        utils.evaluateBool(false, @"newDirectory() nested", true)
+        debug(zstr_(@rCwdFirst))
+        utils.evaluateSubBool(false, @"newDirectory() nested", true)
+        utils.evaluateSubBool(false, @"SUBDIR1's entry in RTDIR1 (raw)", true)
+    utils.showSubTestResults()
 
     utils.startTest(@"Change to nested subdirectory")
+    utils.setCheckCountPerTest(2)
     status := sd.changeDirectory(@subDir1)
     bCwdOk := (status == sd.SUCCESS)
-    utils.evaluateSingleValue(status, @"changeDirectory() nested", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"changeDirectory() nested", sd.SUCCESS)
+    utils.evaluateSubBool(cwdMatchesDot(), @"the working directory is the cluster SUBDIR1's raw . entry names", true)
+    utils.showSubTestResults()
 
     ' Gated for the same reason: FILE2.TXT belongs in SUBDIR1, nowhere else.
     utils.startTest(@"Create file in nested directory")
+    utils.setCheckCountPerTest(3)
     if bCwdOk
         handle := sd.createFileNew(@testFile2)
-        utils.evaluateBool(handle >= 0, @"createFileNew() nested", true)
+        utils.evaluateSubBool(handleOk(handle, @"createFileNew() nested"), @"createFileNew() nested", true)
         if handle >= 0
-            sd.writeHandle(handle, @"Nested file content", 19)
-            sd.closeFileHandle(handle)
+            utils.evaluateSubBool(writeAndClose(handle, @"Nested file content", 19), @"the content written and the handle closed", true)
+        else
+            utils.evaluateSubBool(false, @"the content written and the handle closed", true)
+        utils.evaluateSubBool(rawHas(sd.debugGetDirSec(), @sfnFile2), @"FILE2.TXT's entry is in SUBDIR1 (raw)", true)
     else
-        debug("  CWD is not the nested subdirectory -- refusing to create in the wrong place")
-        utils.evaluateBool(false, @"createFileNew() nested", true)
+        debug(zstr_(@rCwdNested))
+        utils.evaluateSubBool(false, @"createFileNew() nested", true)
+        utils.evaluateSubBool(false, @"the content written and the handle closed", true)
+        utils.evaluateSubBool(false, @"FILE2.TXT's entry is in SUBDIR1 (raw)", true)
+    utils.showSubTestResults()
 
     utils.startTest(@"Navigate back to root")
-    sd.changeDirectory(@"/")
+    utils.setCheckCountPerTest(3)
+    status := sd.changeDirectory(@"/")
+    utils.evaluateSubValue(status, @"changeDirectory(/) from the nested directory", sd.SUCCESS)
     status := sd.changeDirectory(@"/")  ' Should succeed
-    utils.evaluateSingleValue(status, @"changeDirectory(/)", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"changeDirectory(/) from the root", sd.SUCCESS)
+    utils.evaluateSubBool(cwdIsRoot(), @"the working directory is the root", true)
+    utils.showSubTestResults()
 
     ' ----------------------------------
     ' TEST GROUP: Path navigation
@@ -623,19 +843,24 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytes
 
     utils.startTest(@"Open file with path: /RTDIR1/FILE1.TXT")
     handle := sd.openFileRead(@"/RTDIR1/FILE1.TXT")
-    utils.evaluateBool(handle >= 0, @"openFileRead() with path", true)
+    utils.evaluateBool(handleOk(handle, @"openFileRead() with path"), @"openFileRead() with path", true)
     if handle >= 0
         sd.closeFileHandle(handle)
 
     utils.startTest(@"Open nested file: /RTDIR1/SUBDIR1/FILE2.TXT")
     handle := sd.openFileRead(@"/RTDIR1/SUBDIR1/FILE2.TXT")
-    utils.evaluateBool(handle >= 0, @"openFileRead() nested path", true)
+    utils.evaluateBool(handleOk(handle, @"openFileRead() nested path"), @"openFileRead() nested path", true)
     if handle >= 0
         sd.closeFileHandle(handle)
 
+    ' A path open does not move the working directory, so it is still the root; the cd / below
+    ' would succeed from anywhere, so the check comes first
     utils.startTest(@"Ensure back at root after path operations")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubBool(cwdIsRoot(), @"the working directory is the root before any cd", true)
     status := sd.changeDirectory(@"/")
-    utils.evaluateSingleValue(status, @"changeDirectory(/)", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"changeDirectory(/)", sd.SUCCESS)
+    utils.showSubTestResults()
 
     ' ----------------------------------
     ' TEST GROUP: Directory listing
@@ -696,76 +921,204 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytes
     utils.showSubTestResults()
     sd.changeDirectory(@"/")
 
+    runMoveFileGroup()
+    runBoundaryGroup()
+    runManyFilesGroup()
+
+    runStaleClusterGroup()
+    runExtendChainGroup()
+    runExtendUndoGroup()
+    runExtendLinkFaultGroup()
+    runExtendFullVolumeGroup()
+    runDotDotGroup()
+    runScanErrorGroup()
+    runMoveSameDirGroup()
+    runDotEntryGroup()
+    runZeroClusterDirGroup()
+    runLfnGroup()
+    runRenameRulesGroup()
+    runEndMarkerGroup()
+    runDirLimitGroup()
+
+    ' Last, because it unmounts and remounts the card: every cog's working directory is
+    ' the root again afterwards.
+    runPast4GiBGroup()
+
     ' ----------------------------------
-    ' TEST GROUP: Move file between directories
+    ' Cleanup
     ' ----------------------------------
+    debug(" ")
+    debug(zstr_(@rCleaning))
+    cleanupTestItems()
+
+    ' Report stack depth while worker cog is still running
+#ifdef SD_INCLUDE_STACK_CHECK
+    debug(" ")
+    debug(zstr_(@rWorkerStack), " ", udec_(sd.reportStackDepth()), " of ", udec_(sd.STACK_SIZE), " longs used")
+#endif
+
+    ' ----------------------------------
+    ' Summary
+    ' ----------------------------------
+
+    debug(" ")
+    debug(zstr_(@rComplete))
+
+
+PRI runMoveFileGroup() | handle, status, slotIdx, srcByte, bDestFound, bContent
+' One test group: a file made in the root moves into RTDIR2. The move is read back from the card
+' as well as through the driver: the root slot the file held reads deleted, RTDIR2's first
+' cluster holds the entry, and the file reads back the bytes it was written with.
+'
+' @local handle - File handle
+' @local status - API status
+' @local slotIdx - Slot of MOVEME.TXT's entry in the root's first cluster before the move; -1 absent, -2 unreadable
+' @local srcByte - First byte of that slot after the move, -1 when there was no slot to read
+' @local bDestFound - TRUE when RTDIR2's first cluster holds the entry
+' @local bContent - TRUE when the moved file read back its bytes
+
     utils.startTestGroup(@"Move File")
 
     ' Create a file in root to move
     utils.startTest(@"Create file in root to move")
+    utils.setCheckCountPerTest(2)
     handle := sd.createFileNew(@"MOVEME.TXT")
-    utils.evaluateBool(handle >= 0, @"createFileNew()", true)
+    utils.evaluateSubBool(handleOk(handle, @"createFileNew() MOVEME.TXT"), @"createFileNew()", true)
     if handle >= 0
-        sd.writeHandle(handle, @"File to be moved", 16)
-        sd.closeFileHandle(handle)
+        utils.evaluateSubBool(writeAndClose(handle, @mvFileText, MOVE_FILE_BYTES), @"the 16 bytes written and the handle closed", true)
+    else
+        utils.evaluateSubBool(false, @"the 16 bytes written and the handle closed", true)
+    utils.showSubTestResults()
 
     utils.startTest(@"moveFile() to subdirectory")
+    utils.setCheckCountPerTest(3)
+    slotIdx := rawEntrySlot(bpbRootSec, bpbSecPerClus, @sfnMoveMe)
+    debug(zstr_(@rMoveMeSlot), " ", sdec_(slotIdx))
     status := sd.moveFile(@"MOVEME.TXT", @testDir2)
-    utils.evaluateSingleValue(status, @"moveFile()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"moveFile()", sd.SUCCESS)
+    srcByte := -1
+    if slotIdx >= 0
+        srcByte := slotByte0(bpbRootSec, slotIdx)
+    utils.evaluateSubValueHex(srcByte, @"the root slot MOVEME.TXT held is marked deleted (raw)", sd.DIR_ENTRY_DELETED)
+    bDestFound := false
+    if sd.changeDirectory(@testDir2) == sd.SUCCESS
+        bDestFound := cwdMatchesDot()
+        if bDestFound
+            bDestFound := rawHas(sd.debugGetDirSec(), @sfnMoveMe)
+    sd.changeDirectory(@"/")
+    utils.evaluateSubBool(bDestFound, @"MOVEME.TXT's entry is in RTDIR2 (raw)", true)
+    utils.showSubTestResults()
 
     utils.startTest(@"File no longer in root")
     handle := sd.openFileRead(@"MOVEME.TXT")
-    utils.evaluateBool(handle >= 0, @"openFileRead() old location", false)
+    utils.evaluateSingleValue(handle, @"openFileRead() old location", sd.E_FILE_NOT_FOUND)
     if handle >= 0                                                              ' Must fail; if the move left it behind, do not leak the slot
         sd.closeFileHandle(handle)
 
     ' The cd was unasserted, so a failed cd looked in ROOT for MOVEME.TXT -- which
     ' is where it started. The test could report "moved" without a move happening.
     utils.startTest(@"File exists in new location")
-    utils.setCheckCountPerTest(2)
+    utils.setCheckCountPerTest(3)
     status := sd.changeDirectory(@testDir2)
     utils.evaluateSubValue(status, @"cd to the move destination", sd.SUCCESS)
     handle := sd.openFileRead(@"MOVEME.TXT")
-    utils.evaluateSubBool(handle >= 0, @"openFileRead() new location", true)
+    utils.evaluateSubBool(handleOk(handle, @"openFileRead() new location"), @"openFileRead() new location", true)
+    bContent := false
     if handle >= 0
-        sd.closeFileHandle(handle)
+        bContent := readBack(handle, @mvFileText, MOVE_FILE_BYTES)
+    utils.evaluateSubBool(bContent, @"the moved file reads back the 16 bytes it was written with", true)
     utils.showSubTestResults()
     sd.changeDirectory(@"/")
 
-    ' ----------------------------------
-    ' TEST GROUP: Directory Boundary Conditions
-    ' ----------------------------------
+PRI runBoundaryGroup() | handle, status, level, pName, dirSec, dotClstr, ddClstr, parentClstr, bChain, bFound, bContent, bListed, fileCount, bSeenDot, bSeenDotDot, idx, pEntry
+' One test group: the directory structure's limits. Five directories nested, each one's ".."
+' entry read raw to name the level above; the climb back out; a directory with nothing in it; a
+' file whose name uses every character an 8.3 name has.
+'
+' @local handle - File handle
+' @local status - API status
+' @local level - Nesting level 1..4 being made
+' @local pName - Pointer to that level's directory name
+' @local dirSec - First sector of the directory just entered
+' @local dotClstr - The cluster that directory's raw "." entry names
+' @local ddClstr - The cluster its raw ".." entry names
+' @local parentClstr - The cluster the level above holds, which ".." must name (0 for the root)
+' @local bChain - TRUE while every step so far worked, so the next one runs in the directory it expects
+' @local bFound - TRUE when the raw entry is in the directory
+' @local bContent - TRUE when the file read back its bytes
+' @local bListed - TRUE when the listing returned the name
+' @local fileCount - Entries a listing returned
+' @local bSeenDot - TRUE when the listing returned "."
+' @local bSeenDotDot - TRUE when the listing returned ".."
+' @local idx - Entry index of a listing
+' @local pEntry - readDirectory()'s entry pointer
+
     utils.startTestGroup(@"Directory Boundary Conditions")
 
     ' Test: Deep nesting (5 levels)
-    ' Every cd is asserted: a failed one would create the next level beside the last
-    ' instead of inside it, and that create would still pass.
+    ' Every create and every cd is asserted and runs only if the step before it worked: a failed cd
+    ' would create the next level beside the last instead of inside it, and that create would still
+    ' pass. Each level's ".." is read raw and must name the level above.
     utils.startTest(@"Deep nesting - create 5-level directory structure")
-    utils.setCheckCountPerTest(9)
+    utils.setCheckCountPerTest(13)
     sd.changeDirectory(@"/")
-    status := sd.newDirectory(@deepDir1)
-    utils.evaluateSubValue(status, @"create DEEP1", sd.SUCCESS)
-    utils.evaluateSubValue(sd.changeDirectory(@deepDir1), @"cd DEEP1", sd.SUCCESS)
-    status := sd.newDirectory(@deepDir2)
-    utils.evaluateSubValue(status, @"create DEEP2", sd.SUCCESS)
-    utils.evaluateSubValue(sd.changeDirectory(@deepDir2), @"cd DEEP2", sd.SUCCESS)
-    status := sd.newDirectory(@deepDir3)
-    utils.evaluateSubValue(status, @"create DEEP3", sd.SUCCESS)
-    utils.evaluateSubValue(sd.changeDirectory(@deepDir3), @"cd DEEP3", sd.SUCCESS)
-    status := sd.newDirectory(@deepDir4)
-    utils.evaluateSubValue(status, @"create DEEP4", sd.SUCCESS)
-    utils.evaluateSubValue(sd.changeDirectory(@deepDir4), @"cd DEEP4", sd.SUCCESS)
-    status := sd.newDirectory(@deepDir5)
+    bChain := true
+    parentClstr := 0                                                            ' the root, which a ".." entry names 0
+    repeat level from 1 to 4
+        pName := deepName(level)
+        debug("  deep level ", udec_(level), ": ", zstr_(pName))
+        status := STEP_NOT_RUN
+        if bChain
+            status := sd.newDirectory(pName)
+        utils.evaluateSubValue(status, @"create the next level", sd.SUCCESS)
+        bChain := (status == sd.SUCCESS)
+        status := STEP_NOT_RUN
+        if bChain
+            status := sd.changeDirectory(pName)
+        utils.evaluateSubValue(status, @"cd into it", sd.SUCCESS)
+        bChain := (status == sd.SUCCESS)
+        dotClstr := -1
+        ddClstr := -1
+        if bChain
+            dirSec := sd.debugGetDirSec()
+            dotClstr := dotCluster(dirSec)
+            ddClstr := dotDotCluster(dirSec)
+        debug("    .. names ", sdec_(ddClstr), ",", zstr_(@rLevelAbove), " ", sdec_(parentClstr))
+        utils.evaluateSubBool(bChain AND ddClstr >= 0 AND ddClstr == parentClstr, @"its .. entry names the level above (raw)", true)
+        parentClstr := dotClstr
+    status := STEP_NOT_RUN
+    if bChain
+        status := sd.newDirectory(@deepDir5)
     utils.evaluateSubValue(status, @"create DEEP5", sd.SUCCESS)
+    bChain := (status == sd.SUCCESS)
+    utils.showSubTestResults()
 
     utils.startTest(@"Navigate to deepest level and create file")
-    utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(sd.changeDirectory(@deepDir5), @"cd DEEP5", sd.SUCCESS)
-    handle := sd.createFileNew(@"DEEP.TXT")
-    utils.evaluateSubBool(handle >= 0, @"create file at depth 5", true)
-    if handle >= 0
-        sd.writeHandle(handle, @"Deep file", 9)
-        sd.closeFileHandle(handle)
+    utils.setCheckCountPerTest(5)
+    status := STEP_NOT_RUN
+    if bChain
+        status := sd.changeDirectory(@deepDir5)
+    utils.evaluateSubValue(status, @"cd DEEP5", sd.SUCCESS)
+    bChain := (status == sd.SUCCESS)
+    ddClstr := -1
+    if bChain
+        ddClstr := dotDotCluster(sd.debugGetDirSec())
+    debug("    .. names ", sdec_(ddClstr), ",", zstr_(@rDeep4Cluster), " ", sdec_(parentClstr))
+    utils.evaluateSubBool(bChain AND ddClstr >= 0 AND ddClstr == parentClstr, @"DEEP5's .. entry names DEEP4 (raw)", true)
+    if bChain
+        handle := sd.createFileNew(@"DEEP.TXT")
+        utils.evaluateSubBool(handleOk(handle, @"create file at depth 5"), @"create file at depth 5", true)
+        if handle >= 0
+            utils.evaluateSubBool(writeAndClose(handle, @"Deep file", 9), @"the content written and the handle closed", true)
+        else
+            utils.evaluateSubBool(false, @"the content written and the handle closed", true)
+        utils.evaluateSubBool(rawHas(sd.debugGetDirSec(), @sfnDeepFile), @"DEEP.TXT's entry is in DEEP5 (raw)", true)
+    else
+        debug(zstr_(@rCwdDeep5))
+        utils.evaluateSubBool(false, @"create file at depth 5", true)
+        utils.evaluateSubBool(false, @"the content written and the handle closed", true)
+        utils.evaluateSubBool(false, @"DEEP.TXT's entry is in DEEP5 (raw)", true)
+    utils.showSubTestResults()
 
     ' Each '..' is asserted; the closing cd / succeeds from anywhere, so it proves nothing
     ' about the climb on its own.
@@ -779,39 +1132,84 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytes
     ' At root, DEEP1 is a child: a climb that stopped short would not find it
     utils.evaluateSubValue(sd.changeDirectory(@deepDir1), @"DEEP1 found from where the climb ended", sd.SUCCESS)
     sd.changeDirectory(@"/")
+    utils.showSubTestResults()
 
     ' Test: Empty directory listing
+    ' The directory is made and entered under assertion, and its listing is the two dot
+    ' entries, by name.
     utils.startTest(@"Empty directory listing")
+    utils.setCheckCountPerTest(3)
     sd.changeDirectory(@"/")
     status := sd.newDirectory(@manyFilesDir)
-    sd.changeDirectory(@manyFilesDir)
+    utils.evaluateSubValue(status, @"newDirectory(RTMANY)", sd.SUCCESS)
+    bChain := (status == sd.SUCCESS)
+    status := STEP_NOT_RUN
+    if bChain
+        status := sd.changeDirectory(@manyFilesDir)
+    utils.evaluateSubValue(status, @"changeDirectory(RTMANY)", sd.SUCCESS)
+    bChain := (status == sd.SUCCESS)
     fileCount := 0
-    idx := 0
-    repeat
-        pEntry := sd.readDirectory(idx)
-        if pEntry == 0
-            quit
-        fileCount++
-        idx++
+    bSeenDot := false
+    bSeenDotDot := false
+    if bChain
+        idx := 0
+        repeat
+            pEntry := sd.readDirectory(idx)
+            if pEntry == 0
+                quit
+            if strcomp(sd.fileName(), @".")
+                bSeenDot := true
+            elseif strcomp(sd.fileName(), @"..")
+                bSeenDotDot := true
+            fileCount++
+            idx++
     ' FAT32 empty directories contain . and .. entries (2 entries)
-    utils.evaluateSingleValue(fileCount, @"empty dir entries (. and ..)", 2)
+    debug(zstr_(@rEmptyDirEntries), " ", udec_(fileCount), ", . listed ", udec_(bSeenDot <> 0), ", .. listed ", udec_(bSeenDotDot <> 0))
+    utils.evaluateSubBool(fileCount == 2 AND bSeenDot AND bSeenDotDot, @"the empty directory lists exactly . and ..", true)
+    utils.showSubTestResults()
     sd.changeDirectory(@"/")
 
     ' Test: Max filename length (8.3 format)
+    ' The name is stored as 12345678 and 123 with no dot. It is read back from the card in that
+    ' form and listed in the form fileName() gives, so a name cut short the same way on the way
+    ' in and on the way out cannot pass.
     utils.startTest(@"Max filename length (8.3)")
-    utils.setCheckCountPerTest(2)
-    sd.changeDirectory(@manyFilesDir)
-    handle := sd.createFileNew(@maxNameFile)
-    utils.evaluateSubBool(handle >= 0, @"create 12345678.123", true)
+    utils.setCheckCountPerTest(7)
+    status := sd.changeDirectory(@manyFilesDir)
+    utils.evaluateSubValue(status, @"changeDirectory(RTMANY)", sd.SUCCESS)
+    bChain := (status == sd.SUCCESS)
+    handle := STEP_NOT_RUN
+    if bChain
+        handle := sd.createFileNew(@maxNameFile)
+    utils.evaluateSubBool(handleOk(handle, @"create 12345678.123"), @"create 12345678.123", true)
     if handle >= 0
-        sd.writeHandle(handle, @"Max name file content", 21)
-        sd.closeFileHandle(handle)
+        utils.evaluateSubBool(writeAndClose(handle, @"Max name file content", 21), @"the content written and the handle closed", true)
+    else
+        utils.evaluateSubBool(false, @"the content written and the handle closed", true)
+    bFound := false
+    if bChain
+        bFound := rawHas(sd.debugGetDirSec(), @sfnMaxName)
+    utils.evaluateSubBool(bFound, @"the entry is stored as 12345678123 (raw)", true)
 
-    ' Verify can open and read it
+    ' Verify can open and read it back
     handle := sd.openFileRead(@maxNameFile)
-    utils.evaluateSubBool(handle >= 0, @"open 12345678.123", true)
+    utils.evaluateSubBool(handleOk(handle, @"open 12345678.123"), @"open 12345678.123", true)
+    bContent := false
     if handle >= 0
-        sd.closeFileHandle(handle)
+        bContent := readBack(handle, @"Max name file content", 21)
+    utils.evaluateSubBool(bContent, @"it reads back the 21 bytes it was written with", true)
+    bListed := false
+    if bChain
+        idx := 0
+        repeat
+            pEntry := sd.readDirectory(idx)
+            if pEntry == 0
+                quit
+            if strcomp(sd.fileName(), @maxNameFile)
+                bListed := true
+            idx++
+    utils.evaluateSubBool(bListed, @"the directory lists it as 12345678.123", true)
+    utils.showSubTestResults()
     sd.changeDirectory(@"/")
 
     ' Clean up boundary test items
@@ -820,59 +1218,78 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytes
     sd.changeDirectory(@"/")
     sd.deleteFile(@manyFilesDir)
 
-    ' ----------------------------------
-    ' TEST GROUP: Many Files Stress Test
-    ' ----------------------------------
+PRI runManyFilesGroup() | handle, status, idx, pEntry, fileCount, bAllCreated, bNamesOk, bContent
+' One test group: twenty files in one directory. The directory is entered under assertion, the
+' listing names each file in the slot it was made in, and a file read back holds its own name.
+' The deep directories the boundary group made are removed at its end.
+'
+' @local handle - File handle
+' @local status - API status
+' @local idx - File number, then entry index of the listing
+' @local pEntry - readDirectory()'s entry pointer
+' @local fileCount - Entries the listing returned
+' @local bAllCreated - TRUE when RTMANY was entered and every file was created
+' @local bNamesOk - TRUE when every listed file name is the one made in that slot
+' @local bContent - TRUE when FILE10.TXT read back its name
+
     utils.startTestGroup(@"Many Files Stress Test")
 
     utils.startTest(@"Create and list 20 files in one directory")
-    utils.setCheckCountPerTest(5)
+    utils.setCheckCountPerTest(7)
 
     ' (a) Create RTMANY directory
     sd.changeDirectory(@"/")
     status := sd.newDirectory(@manyFilesDir)
     utils.evaluateSubValue(status, @"create RTMANY dir", sd.SUCCESS)
 
-    ' (b) Create 20 files FILE01.TXT through FILE20.TXT
-    sd.changeDirectory(@manyFilesDir)
-    bAllCreated := true
-    repeat idx from 1 to 20
-        buildFileName(idx)
-        handle := sd.createFileNew(@genFileName)
-        if handle >= 0
-            sd.writeHandle(handle, @genFileName, strsize(@genFileName))
-            sd.closeFileHandle(handle)
-        else
-            debug("  createFileNew failed at FILE", udec_(idx))
-            bAllCreated := false
-            quit
+    ' (b) Enter it, then create 20 files FILE01.TXT through FILE20.TXT. A failed cd would
+    ' put them in the root, where nothing removes them.
+    status := sd.changeDirectory(@manyFilesDir)
+    utils.evaluateSubValue(status, @"changeDirectory(RTMANY)", sd.SUCCESS)
+    bAllCreated := (status == sd.SUCCESS)
+    if bAllCreated
+        repeat idx from 1 to 20
+            buildFileName(idx)
+            handle := sd.createFileNew(@genFileName)
+            if handle >= 0
+                sd.writeHandle(handle, @genFileName, strsize(@genFileName))
+                sd.closeFileHandle(handle)
+            else
+                debug(zstr_(@rCreateFailedFil), "E", udec_(idx))
+                bAllCreated := false
+                quit
     utils.evaluateSubBool(bAllCreated, @"create 20 files", true)
 
-    ' (c) Count entries via readDirectory - expect 22 (20 files + . + ..)
+    ' (c) Count entries via readDirectory - expect 22 (20 files + . + ..) - and compare each
+    ' listed file with the name it was made under: entries 2 to 21 are FILE01 to FILE20
     fileCount := 0
+    bNamesOk := true
     idx := 0
     repeat
         pEntry := sd.readDirectory(idx)
         if pEntry == 0
             quit
+        if idx >= 2
+            buildFileName(idx - 1)
+            if NOT strcomp(sd.fileName(), @genFileName)
+                bNamesOk := false
+                debug("  entry ", udec_(idx), " is [", zstr_(sd.fileName()), "], made as [", zstr_(@genFileName), "]")
         fileCount++
         idx++
-    debug("  Directory entry count: ", udec_(fileCount))
+    debug(zstr_(@rDirEntryCount), " ", udec_(fileCount))
     utils.evaluateSubValue(fileCount, @"count == 22 (20+.+..)", 22)
+    utils.evaluateSubBool(bNamesOk, @"entries 2 to 21 are FILE01.TXT to FILE20.TXT in the order they were made", true)
 
     ' (d) Verify sample file is readable (FILE10.TXT)
     buildFileName(10)
     handle := sd.openFileRead(@genFileName)
+    bContent := false
     if handle >= 0
-        bytefill(@readBuf, 0, 32)
-        utils.initGuard(@readBuf_guard)
-        bytesRead := sd.readHandle(handle, @readBuf, 32)
-        utils.checkGuard(@readBuf_guard, @"readBuf guard")
-        sd.closeFileHandle(handle)
-        ' Each file holds its own name, written with strsize: FILE10.TXT reads back as itself
-        utils.evaluateSubBool(bytesRead == strsize(@genFileName) AND utils.bytesEqual(@readBuf, @genFileName, strsize(@genFileName)), @"FILE10.TXT reads back what was written", true)
+        bContent := readBack(handle, @genFileName, strsize(@genFileName))
     else
-        utils.evaluateSubBool(false, @"FILE10.TXT readable", true)
+        debug(zstr_(@rOpenFile10Failed), " ", sdec_(handle))
+    ' Each file holds its own name, written with strsize: FILE10.TXT reads back as itself
+    utils.evaluateSubBool(bContent, @"FILE10.TXT reads back what was written", true)
 
     ' (e) Clean up: delete all 20 files and remove directory
     repeat idx from 1 to 20
@@ -905,23 +1322,41 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytes
     sd.changeDirectory(@"/")
     sd.deleteFile(@deepDir1)
 
-    ' ----------------------------------
-    ' TEST GROUP: Stale Cluster Directory Test
-    ' ----------------------------------
-    ' Regression test for stale directory cluster bug: do_newdir() must
-    ' clearCluster() the new directory's data cluster so that stale data
-    ' from a previously-used cluster does not masquerade as directory entries.
+PRI runStaleClusterGroup() | handle, status, idx, pEntry, fileCount, secPerClus, recycledClstr, staleSec, staleSecEnd, dotClstr, deleteFails, bEntered, bAllCreated, bZero, bContent
+' One test group, the regression for the stale directory cluster bug: newDirectory() must zero
+' the new directory's data cluster, so that bytes left in it by a file that was deleted do not
+' read as directory entries. The group makes sure the directory is given a cluster that holds
+' such bytes, then checks, raw, that it was given it and that the cluster's second sector is
+' zero before any file is made in the directory.
+'
+' @local handle - File handle
+' @local status - API status
+' @local idx - File number 1..20, then entry index of the listing
+' @local pEntry - readDirectory()'s entry pointer
+' @local fileCount - Entries the listing returned
+' @local secPerClus - Sectors per cluster
+' @local recycledClstr - The cluster the directory takes, which holds the stale pattern; -1 when the fixture failed
+' @local staleSec - STALE's first sector as the driver held it when STALE was entered
+' @local staleSecEnd - The same after the files were deleted
+' @local dotClstr - The cluster STALE's raw "." entry names
+' @local deleteFails - Count of STALE's files whose delete failed
+' @local bEntered - TRUE when STALE was entered
+' @local bAllCreated - TRUE when every file was created in STALE
+' @local bZero - TRUE when the cluster's second sector reads all zero
+' @local bContent - TRUE when STR15.TXT read back its name
+
     utils.startTestGroup(@"Stale Cluster Directory Test")
 
     utils.startTest(@"Create dir in recycled cluster, files span sectors")
-    utils.setCheckCountPerTest(8)
+    utils.setCheckCountPerTest(11)
+    secPerClus := geomSecPerClus()
 
     ' (a) Create polluter file and fill with $AA (non-zero, non-$E5)
     sd.changeDirectory(@"/")
     utils.fillBufferWithValue(@staleBuf, sd.SECTOR_SIZE, $AA)
     utils.initGuard(@staleBuf_guard)
     handle := sd.createFileNew(@stalePolluter)
-    utils.evaluateSubBool(handle >= 0, @"create polluter", true)
+    utils.evaluateSubBool(handleOk(handle, @"create polluter"), @"create polluter", true)
     if handle >= 0
         ' Write 32 KB of $AA fill (covers cluster sizes up to 64 sectors)
         repeat 64
@@ -933,26 +1368,48 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytes
     status := sd.deleteFile(@stalePolluter)
     utils.evaluateSubBool(status == sd.SUCCESS, @"delete polluter", true)
 
-    ' (c) Create STALE directory (should get recycled cluster)
+    ' (c) Give the directory a cluster that holds the stale pattern. The allocator takes the
+    ' first free cluster at or after its next-free hint and the delete does not lower the hint,
+    ' so the directory would not reuse the polluter's clusters. The cluster it will take is
+    ' worked out from the hint and given the pattern raw.
+    recycledClstr := dirtyRecycledCluster(secPerClus)
+
+    ' (d) Create STALE directory (takes that cluster)
     status := sd.newDirectory(@staleDir)
     utils.evaluateSubBool(status == sd.SUCCESS, @"create STALE dir", true)
 
-    ' (d) Create 20 files in STALE (forces entries past first sector)
-    sd.changeDirectory(@staleDir)
-    bAllCreated := true
-    repeat idx from 1 to 20
-        buildStaleFileName(idx)
-        handle := sd.createFileNew(@staleGenName)
-        if handle >= 0
-            sd.writeHandle(handle, @staleGenName, strsize(@staleGenName))
-            sd.closeFileHandle(handle)
-        else
-            debug("  createFileNew failed at STR", udec_(idx))
-            bAllCreated := false
-            quit
+    ' (e) Enter it. Its "." must name the cluster that held the pattern, and the cluster's second
+    ' sector, which held the pattern, must be zero before any file is made.
+    status := sd.changeDirectory(@staleDir)
+    utils.evaluateSubValue(status, @"changeDirectory(STALE)", sd.SUCCESS)
+    bEntered := (status == sd.SUCCESS)
+    staleSec := sd.debugGetDirSec()                     ' STALE's first sector, taken as STALE is entered
+    dotClstr := -1
+    if bEntered
+        dotClstr := dotCluster(staleSec)
+    debug(zstr_(@rStaleRawDot), " ", sdec_(dotClstr), ",", zstr_(@rTheStaleClusterIs), " ", sdec_(recycledClstr), ",", zstr_(@rCogDirSector), " ", udec_(staleSec))
+    utils.evaluateSubBool(bEntered AND recycledClstr >= sd.ROOT_CLUSTER AND dotClstr == recycledClstr, @"STALE's raw . entry names the cluster that held the stale pattern", true)
+    bZero := false
+    if bEntered AND recycledClstr >= sd.ROOT_CLUSTER
+        bZero := sectorAllEquals(clusterFirstSector(recycledClstr, bpbDataSec, secPerClus) + (1 <# (secPerClus - 1)), 0)
+    utils.evaluateSubBool(bZero, @"the stale cluster's second sector (its only sector on a one-sector cluster) reads all zero before any file is made (raw)", true)
+
+    ' (f) Create 20 files in STALE (forces entries past first sector)
+    bAllCreated := bEntered
+    if bEntered
+        repeat idx from 1 to 20
+            buildStaleFileName(idx)
+            handle := sd.createFileNew(@staleGenName)
+            if handle >= 0
+                sd.writeHandle(handle, @staleGenName, strsize(@staleGenName))
+                sd.closeFileHandle(handle)
+            else
+                debug(zstr_(@rCreateFailedST), "R", udec_(idx))
+                bAllCreated := false
+                quit
     utils.evaluateSubBool(bAllCreated, @"create 20 files", true)
 
-    ' (e) Enumerate directory - expect 22 (20 files + . + ..)
+    ' (g) Enumerate directory - expect 22 (20 files + . + ..)
     fileCount := 0
     idx := 0
     repeat
@@ -961,80 +1418,98 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytes
             quit
         fileCount++
         idx++
-    debug("  Stale dir entry count: ", udec_(fileCount))
+    debug(zstr_(@rStaleEntryCount), " ", udec_(fileCount))
     utils.evaluateSubValue(fileCount, @"count == 22 (20+.+..)", 22)
 
-    ' (f) Verify STR15.TXT is openable and readable (overflow region file)
+    ' (h) Verify STR15.TXT is openable and holds its own name (overflow region file)
     buildStaleFileName(15)
     handle := sd.openFileRead(@staleGenName)
+    bContent := false
     if handle >= 0
-        bytefill(@readBuf, 0, 32)
-        utils.initGuard(@readBuf_guard)
-        bytesRead := sd.readHandle(handle, @readBuf, 32)
-        utils.checkGuard(@readBuf_guard, @"readBuf guard")
-        sd.closeFileHandle(handle)
-        utils.evaluateSubBool(bytesRead > 0, @"STR15.TXT readable", true)
+        bContent := readBack(handle, @staleGenName, strsize(@staleGenName))
     else
-        utils.evaluateSubBool(false, @"STR15.TXT readable", true)
+        debug(zstr_(@rOpenStr15Failed), " ", sdec_(handle))
+    utils.evaluateSubBool(bContent, @"STR15.TXT reads back its own name", true)
 
-    ' (g) Clean up: delete files, remove directory. Each delete that fails is named with its
+    ' (i) Clean up: delete files, remove directory. Each delete that fails is named with its
     ' status, so a failed directory removal can be traced to the file still inside it.
     deleteFails := 0
     repeat idx from 1 to 20
         buildStaleFileName(idx)
         status := sd.deleteFile(@staleGenName)
         if status <> sd.SUCCESS
-            debug("  deleteFile failed at STR", udec_(idx), ": ", sdec_(status))
+            debug(zstr_(@rDeleteFailedST), "R", udec_(idx), ": ", sdec_(status))
             deleteFails++
-            showStaleMiss(idx)
+            showStaleMiss(idx, staleSec)
     utils.evaluateSubValue(deleteFails, @"20 files deleted (failures)", 0)
-    staleSec := sd.debugGetDirSec()                     ' STALE's first sector, while it is this cog's directory
+    staleSecEnd := sd.debugGetDirSec()                  ' STALE's first sector, while it is this cog's directory
+    if staleSecEnd <> staleSec
+        debug(zstr_(@rStaleDirSectorWas), " ", udec_(staleSec), " ", zstr_(@rWhenEnteredAndIs), " ", udec_(staleSecEnd), " now")
     sd.changeDirectory(@"/")
     status := sd.deleteFile(@staleDir)
     utils.evaluateSubValue(status, @"STALE removed (status)", sd.SUCCESS)
     if status <> sd.SUCCESS
-        showStaleLeftovers(staleSec)
+        showStaleLeftovers(staleSecEnd)
 
     utils.showSubTestResults()
 
-    runExtendChainGroup()
-    runExtendUndoGroup()
-    runExtendLinkFaultGroup()
-    runExtendFullVolumeGroup()
-    runDotDotGroup()
-    runScanErrorGroup()
-    runMoveSameDirGroup()
-    runDotEntryGroup()
-    runZeroClusterDirGroup()
-    runLfnGroup()
-    runRenameRulesGroup()
-    runEndMarkerGroup()
-    runDirLimitGroup()
+PRI dirtyRecycledCluster(secPerClus) : recycledClstr | hintRaw, fromClstr, recycledSec, sctrIdx, dirtied, lastDirtied
+' The cluster the next new directory will be given, with the stale pattern written into its
+' first two sectors raw. The allocator gives a new chain the first free cluster at or after
+' the next-free hint (or cluster 2 when the hint names no cluster of the volume), and the
+' hint FSInfo holds is the driver's own once sync() has written it. The cluster must read
+' free in FAT1 before it is written, and the pattern must read back.
+'
+' @param secPerClus - Sectors per cluster
+' @returns recycledClstr - The cluster, or -1 when it could not be worked out, was not free, or the pattern did not land
+' @local hintRaw - The next-free hint, read raw from FSInfo; -1 when FSInfo could not be read
+' @local fromClstr - Where the allocator starts looking
+' @local recycledSec - The cluster's first sector
+' @local sctrIdx - Sector index within the cluster
+' @local dirtied - TRUE while the pattern is written as far as it has been tried
+' @local lastDirtied - The last sector index the pattern is written to
 
-    ' Last, because it unmounts and remounts the card: every cog's working directory is
-    ' the root again afterwards.
-    runPast4GiBGroup()
+    sd.sync()                                                                   ' FSInfo now holds the driver's own next-free hint
+    hintRaw := -1
+    if sd.readSectorRaw(bpbFsiSec, @dirSectorBuf) == sd.SUCCESS
+        hintRaw := LONG[@dirSectorBuf + FSI_NEXT_FREE_OFFSET]
+    fromClstr := sd.ROOT_CLUSTER
+    if hintRaw +>= sd.ROOT_CLUSTER AND hintRaw +<= bpbTotClus + 1               ' the allocator's own test of a usable hint
+        fromClstr := hintRaw
+    recycledClstr := nextFreeCluster(fromClstr)
+    dirtied := (recycledClstr >= sd.ROOT_CLUSTER)
+    if dirtied
+        dirtied := (fatCellOf(1, recycledClstr) == 0)
+    if dirtied
+        recycledSec := clusterFirstSector(recycledClstr, bpbDataSec, secPerClus)
+        lastDirtied := (2 <# secPerClus) - 1                                    ' the first two sectors, or the only one
+        utils.fillBufferWithValue(@staleBuf, sd.SECTOR_SIZE, $AA)
+        repeat sctrIdx from 0 to lastDirtied
+            if dirtied
+                dirtied := (writeDataSector(recycledSec + sctrIdx, @staleBuf) == sd.SUCCESS)
+        if dirtied
+            dirtied := sectorAllEquals(recycledSec + lastDirtied, $AA)
+    debug(zstr_(@rStaleFixtureHint), " ", uhex_long_(hintRaw), ", cluster ", sdec_(recycledClstr), ",", zstr_(@rPatternWritten), " ", udec_(dirtied <> 0))
+    ifnot dirtied
+        recycledClstr := -1
 
-    ' ----------------------------------
-    ' Cleanup
-    ' ----------------------------------
-    debug(" ")
-    debug("* Cleaning up test items...")
-    cleanupTestItems()
+PRI deepName(level) : pName
+' The name of one of the nested directories.
+'
+' @param level - Nesting level 1..5
+' @returns pName - Pointer to DEEP1 to DEEP5; DEEP5 for any other level
 
-    ' Report stack depth while worker cog is still running
-#ifdef SD_INCLUDE_STACK_CHECK
-    debug(" ")
-    debug("* Worker cog stack: ", udec_(sd.reportStackDepth()), " of ", udec_(sd.STACK_SIZE), " longs used")
-#endif
-
-    ' ----------------------------------
-    ' Summary
-    ' ----------------------------------
-
-    debug(" ")
-    debug("* Directory Tests Complete")
-
+    case level
+        1:
+            pName := @deepDir1
+        2:
+            pName := @deepDir2
+        3:
+            pName := @deepDir3
+        4:
+            pName := @deepDir4
+        other:
+            pName := @deepDir5
 
 PRI buildFileName(fileNum) | tensDigit, onesDigit
 ' Build filename "FILEnn.TXT" in genFileName buffer
@@ -1052,15 +1527,17 @@ PRI buildFileName(fileNum) | tensDigit, onesDigit
   BYTE[@genFileName + 10] := 0
 
 
-PRI showStaleMiss(fileNum) | sector, bufType, token, b0, b1, b2, b3, pBuf, status
+PRI showStaleMiss(fileNum, staleSec) | sector, bufType, token, b0, b1, b2, b3, pBuf, status
 ' Name the driver's state when a delete reports a file it should have found as missing: the name
-' it was asked for, the directory this cog is in, the last sector the driver read and the bytes
-' it read, and the CRC counts. Then ask for the same delete again and name the same things, so a
-' failing run says whether the miss outlasts the search that saw it. If it does, build the name
-' afresh and ask once more, so a failing run says whether the name was at fault. The caller has
-' already counted the failure.
+' it was asked for, the directory this cog is in beside the first sector it had when STALE was
+' entered, the last sector the driver read and the bytes it read, the CRC counts, and what the
+' card itself holds for that name in STALE's first two sectors. Then ask for the same delete again
+' and name the same things, so a failing run says whether the miss outlasts the search that saw
+' it. If it does, build the name afresh and ask once more, so a failing run says whether the name
+' was at fault. The caller has already counted the failure.
 '
 ' @param fileNum - The number the name was built from
+' @param staleSec - STALE's first sector, taken from the driver when STALE was entered
 ' @local sector - Last sector the driver read
 ' @local bufType - Buffer that read went into
 ' @local token - Data token of that read
@@ -1071,17 +1548,55 @@ PRI showStaleMiss(fileNum) | sector, bufType, token, b0, b1, b2, b3, pBuf, statu
 ' @local pBuf - Hub address of that buffer
 ' @local status - The last delete's return code
 
-    debug("  miss: name asked for [", zstr_(@staleGenName), "]")
+    debug(zstr_(@rMissNameAsked), "[", zstr_(@staleGenName), "]")
     sd.debugGetReadSectorDiag(@sector, @bufType, @token, @b0, @b1, @b2, @b3, @pBuf)
-    debug("  miss: cog directory sector ", udec_(sd.debugGetDirSec()), ", last read sector ", udec_(sector), " type ", udec_(bufType), " token ", uhex_(token), " bytes ", uhex_(b0), " ", uhex_(b1), " ", uhex_(b2), " ", uhex_(b3))
-    debug("  miss: CRC matches ", udec_(sd.getCRCMatchCount()), ", mismatches ", udec_(sd.getCRCMismatchCount()))
+    debug(zstr_(@rMissCogDirSector), " ", udec_(sd.debugGetDirSec()), ",", zstr_(@rLastReadSector), " ", udec_(sector), " type ", udec_(bufType), " token ", uhex_(token), " bytes ", uhex_(b0), " ", uhex_(b1), " ", uhex_(b2), " ", uhex_(b3))
+    debug(zstr_(@rMissCrcMatches), " ", udec_(sd.getCRCMatchCount()), ", mismatches ", udec_(sd.getCRCMismatchCount()))
+    debug(zstr_(@rMissFirstSector), " ", udec_(staleSec))
+    showStaleRawEntry(fileNum, staleSec)
     status := sd.deleteFile(@staleGenName)
     sd.debugGetReadSectorDiag(@sector, @bufType, @token, @b0, @b1, @b2, @b3, @pBuf)
-    debug("  miss: delete again returned ", sdec_(status), ", last read sector ", udec_(sector), " type ", udec_(bufType), " token ", uhex_(token), " bytes ", uhex_(b0), " ", uhex_(b1), " ", uhex_(b2), " ", uhex_(b3))
+    debug(zstr_(@rMissDeleteAgain), " ", sdec_(status), ",", zstr_(@rLastReadSector), " ", udec_(sector), " type ", udec_(bufType), " token ", uhex_(token), " bytes ", uhex_(b0), " ", uhex_(b1), " ", uhex_(b2), " ", uhex_(b3))
     if status <> sd.SUCCESS
         buildStaleFileName(fileNum)
         status := sd.deleteFile(@staleGenName)
-        debug("  miss: name rebuilt as [", zstr_(@staleGenName), "], delete returned ", sdec_(status))
+        debug(zstr_(@rMissNameRebuilt), "[", zstr_(@staleGenName), "],", zstr_(@rDeleteReturned), " ", sdec_(status))
+
+PRI buildStaleSfn(fileNum)
+' Set the digits of staleSfn, the 11-byte form of "STRnn.TXT".
+'
+' @param fileNum - File number 1..99
+
+    BYTE[@staleSfn + 3] := "0" + fileNum / 10
+    BYTE[@staleSfn + 4] := "0" + fileNum // 10
+
+PRI showStaleRawEntry(fileNum, staleSec) | sctrIdx, slotOfs, slotName, firstByte
+' Name what the card holds for one of STALE's files, read raw from STALE's first two sectors:
+' every slot whose name is the file's, live or deleted, with its slot, first byte and attribute.
+' It reads before the delete is asked for again, so it shows the card as the missed delete saw it.
+' Diagnostic only: it scores nothing.
+'
+' @param fileNum - The number the name was built from
+' @param staleSec - STALE's first sector
+' @local sctrIdx - Sector index within STALE's first cluster
+' @local slotOfs - Byte offset of the slot within the sector
+' @local slotName - TRUE when the slot's name is the file's, a deleted first byte aside
+' @local firstByte - The slot's first byte
+
+    buildStaleSfn(fileNum)
+    repeat sctrIdx from 0 to 1
+        if sd.readSectorRaw(staleSec + sctrIdx, @dirSectorBuf) <> sd.SUCCESS
+            debug(zstr_(@rMissRawReadOf), "+", udec_(sctrIdx), " failed")
+            quit
+        repeat slotOfs from 0 to sd.LAST_DIR_ENTRY_OFFSET step sd.DIR_ENTRY_SIZE
+            firstByte := BYTE[@dirSectorBuf + slotOfs]
+            slotName := utils.bytesEqual(@dirSectorBuf + slotOfs + 1, @staleSfn + 1, sd.SFN_TOTAL_LEN - 1) AND (firstByte == BYTE[@staleSfn] OR firstByte == sd.DIR_ENTRY_DELETED)
+            if slotName
+                debug(zstr_(@rMissRawSector), "+", udec_(sctrIdx), " slot ", udec_(slotOfs / sd.DIR_ENTRY_SIZE), ": first ", uhex_byte_(firstByte), " attr ", uhex_byte_(BYTE[@dirSectorBuf + slotOfs + sd.DE_ATTR_OFFSET]))
+            if firstByte == 0
+                quit
+        if firstByte == 0
+            quit
 
 PRI showStaleLeftovers(staleSec) | sctrIdx, slotOfs, firstByte, pEntry, idx
 ' Name what is still in STALE when its removal is refused, two ways, so a failing run says
@@ -1097,10 +1612,10 @@ PRI showStaleLeftovers(staleSec) | sctrIdx, slotOfs, firstByte, pEntry, idx
 ' @local pEntry - readDirectory()'s entry pointer
 ' @local idx - Entry index of the driver's listing
 
-    debug("  STALE leftovers, raw from sector ", udec_(staleSec), ":")
+    debug(zstr_(@rLeftoversRaw), " ", udec_(staleSec), ":")
     repeat sctrIdx from 0 to 1
         if sd.readSectorRaw(staleSec + sctrIdx, @staleBuf) <> sd.SUCCESS
-            debug("    sector +", udec_(sctrIdx), ": raw read failed")
+            debug("    sector +", udec_(sctrIdx), ":", zstr_(@rRawReadFailed))
             quit
         repeat slotOfs from 0 to sd.LAST_DIR_ENTRY_OFFSET step sd.DIR_ENTRY_SIZE
             firstByte := BYTE[@staleBuf + slotOfs]
@@ -1110,7 +1625,7 @@ PRI showStaleLeftovers(staleSec) | sctrIdx, slotOfs, firstByte, pEntry, idx
             debug("    sector +", udec_(sctrIdx), " slot ", udec_(slotOfs / sd.DIR_ENTRY_SIZE), ": first ", uhex_byte_(firstByte), " attr ", uhex_byte_(BYTE[@staleBuf + slotOfs + sd.DE_ATTR_OFFSET]), " [", lstr_(@staleBuf + slotOfs, 11), "]")
         if firstByte == 0
             quit
-    debug("  STALE leftovers, as the driver lists them:")
+    debug(zstr_(@rLeftoversAsListed))
     if sd.changeDirectory(@staleDir) == sd.SUCCESS
         idx := 0
         repeat
@@ -1121,7 +1636,7 @@ PRI showStaleLeftovers(staleSec) | sctrIdx, slotOfs, firstByte, pEntry, idx
             idx++
         sd.changeDirectory(@"/")
     else
-        debug("    changeDirectory(STALE) refused")
+        debug(zstr_(@rChdirStaleRefused))
 
 PRI buildStaleFileName(fileNum) | tensDigit, onesDigit
 ' Build filename "STRnn.TXT" in staleGenName buffer
@@ -1155,7 +1670,7 @@ PRI makeClusterZeroFile(pName) : bOk | rootSec, secIdx, entryOfs, pEntry, bDone,
 ' rather than re-deriving it.
 '
 ' @param pName - Pointer to filename to create in the CURRENT directory (root expected)
-' @returns bOk - TRUE when the file exists on disk with cluster words 0
+' @returns bOk - TRUE when the file exists on disk and the entry, read back raw, holds cluster words 0
 ' @local rootSec - First sector of the root directory
 ' @local secIdx - Root-sector scan index
 ' @local entryOfs - Byte offset of the entry within its sector
@@ -1174,8 +1689,8 @@ PRI makeClusterZeroFile(pName) : bOk | rootSec, secIdx, entryOfs, pEntry, bDone,
     ' Scan covers the root's FIRST cluster only -- on a root grown past one
     ' cluster the fresh entry can land further out and the fixture fails
     ' VISIBLY (never silently probing the wrong thing)
-    rootSec := sd.debugGetRootSec()
-    repeat secIdx from 0 to sd.sectorsPerCluster() - 1
+    rootSec := geomRootSec()
+    repeat secIdx from 0 to geomSecPerClus() - 1
         if sd.readSectorRaw(rootSec + secIdx, @staleBuf) < 0
             quit
         repeat entryOfs from 0 to sd.LAST_DIR_ENTRY_OFFSET step sd.DIR_ENTRY_SIZE
@@ -1196,11 +1711,16 @@ PRI makeClusterZeroFile(pName) : bOk | rootSec, secIdx, entryOfs, pEntry, bDone,
     czOrigLo := WORD[@staleBuf + czOfs + sd.DE_CLUS_LO_OFFSET]
     WORD[@staleBuf + czOfs + sd.DE_CLUS_HI_OFFSET] := 0
     WORD[@staleBuf + czOfs + sd.DE_CLUS_LO_OFFSET] := 0
-    if sd.writeSectorRaw(czSec, @staleBuf) < 0
+    if rawWriteGuarded(czSec, @staleBuf, bpbRootSec, bpbRootSec + bpbSecPerClus) < 0
         czSec := -1                                                             ' patch never landed -- nothing to restore
         return
     sd.setTestInvalidateCaches()                                                  ' the patched entry must be re-read from the card
-    bOk := true
+    if sd.readSectorRaw(czSec, @staleBuf) == sd.SUCCESS                         ' the words are proven on the card, not assumed from the write
+        bOk := (WORD[@staleBuf + czOfs + sd.DE_CLUS_HI_OFFSET] == 0 AND WORD[@staleBuf + czOfs + sd.DE_CLUS_LO_OFFSET] == 0)
+        ifnot bOk
+            debug(zstr_(@rPatchReadBackHi), " ", uhex_word_(WORD[@staleBuf + czOfs + sd.DE_CLUS_HI_OFFSET]), " lo ", uhex_word_(WORD[@staleBuf + czOfs + sd.DE_CLUS_LO_OFFSET]))
+    else
+        debug(zstr_(@rPatchNotReadBack), " ", udec_(czSec))
 
 PRI restoreClusterZeroFile(pName) : bOk | status
 ' Undo the raw cluster-0 patch, then delete the fixture through the normal
@@ -1217,7 +1737,7 @@ PRI restoreClusterZeroFile(pName) : bOk | status
         if sd.readSectorRaw(czSec, @staleBuf) == sd.SUCCESS
             WORD[@staleBuf + czOfs + sd.DE_CLUS_HI_OFFSET] := czOrigHi
             WORD[@staleBuf + czOfs + sd.DE_CLUS_LO_OFFSET] := czOrigLo
-            if sd.writeSectorRaw(czSec, @staleBuf) < 0
+            if rawWriteGuarded(czSec, @staleBuf, bpbRootSec, bpbRootSec + bpbSecPerClus) < 0
                 bOk := false
             sd.setTestInvalidateCaches()
         else
@@ -1241,7 +1761,7 @@ PRI sfnMatches(pEntry, pName) : bMatch | idx
             bMatch := false
             quit
 
-PRI runExtendChainGroup() | secPerClus, dirSec, dirClstr, lastSec, linkAfterGrow, handle, status, bytesRead, bMade, bLastMade, bInBMade, bNewMade, bInBRead
+PRI runExtendChainGroup() | secPerClus, dirSec, dirClstr, lastSec, linkAfterGrow, expectClstr, fat2Link, secondSec, handle, status, bMade, bLastMade, bInBMade, bNewMade, bInBRead, bZeroed
 ' One test group: when a create grows a directory. A directory gains a cluster when a
 ' create takes its LAST free slot. The slot a create takes is the FIRST free one, and
 ' that can be a deleted entry in an earlier cluster than the one the directory ends in.
@@ -1259,18 +1779,21 @@ PRI runExtendChainGroup() | secPerClus, dirSec, dirClstr, lastSec, linkAfterGrow
 ' @local dirClstr - XCHAIN's first cluster (A)
 ' @local lastSec - The last sector of A
 ' @local linkAfterGrow - A's FAT1 cell once the directory has grown: B
+' @local expectClstr - The cluster the growth takes, worked out from FAT1 before the create
+' @local fat2Link - A's FAT2 cell
+' @local secondSec - B's first sector; 0 when A does not link to a data cluster
 ' @local handle - File handle
 ' @local status - API status
-' @local bytesRead - Bytes read back from XCINB.TXT
 ' @local bMade - TRUE when XCHAIN was created
 ' @local bLastMade - TRUE when XCLAST.TXT was created
 ' @local bInBMade - TRUE when XCINB.TXT was created
 ' @local bNewMade - TRUE when XCNEW.TXT was created
 ' @local bInBRead - TRUE when XCINB.TXT opened and read back its text
+' @local bZeroed - TRUE when B's first sector reads all zero
 
     utils.startTestGroup(@"Directory Extend Keeps The Chain")
     sd.changeDirectory(@"/")
-    secPerClus := sd.sectorsPerCluster()
+    secPerClus := geomSecPerClus()
     status := sd.newDirectory(@xcDirName)
     bMade := (status == sd.SUCCESS)
     if bMade
@@ -1281,29 +1804,45 @@ PRI runExtendChainGroup() | secPerClus, dirSec, dirClstr, lastSec, linkAfterGrow
         lastSec := dirSec + secPerClus - 1
 
         utils.startTest(@"A create into the directory's last free slot grows it by a cluster")
-        utils.setCheckCountPerTest(4)
+        utils.setCheckCountPerTest(8)
         utils.initGuard(@dirSectorBuf_guard)
         utils.evaluateSubBool(rawFillToLastSlot(dirSec, secPerClus), @"first cluster filled up to its last slot (raw)", true)
+        ' The fill changes no FAT cell, so the cluster the growth takes is the first free one after the first cluster
+        expectClstr := nextFreeCluster(dirClstr + 1)
         handle := sd.createFileNew(@xcLastName)
         bLastMade := (handle >= 0)
         if bLastMade
             sd.closeFileHandle(handle)
         utils.evaluateSubBool(bLastMade, @"XCLAST.TXT created", true)
-        utils.evaluateSubBool(slotHolds(lastSec, sd.LAST_DIR_ENTRY_OFFSET, @sfnXcLast), @"its entry is the first cluster's last slot (raw)", true)
+        utils.evaluateSubValue(slotHolds(lastSec, sd.LAST_DIR_ENTRY_OFFSET, @sfnXcLast), @"its entry is the first cluster's last slot (raw)", SLOT_NAMED)
         linkAfterGrow := fatCellOf(1, dirClstr)
-        debug("  XCHAIN cluster ", udec_(dirClstr), " links to ", uhex_long_(linkAfterGrow))
-        ' "By a cluster": the first cluster links to a data cluster, and that cluster ends the chain
+        fat2Link := fatCellOf(2, dirClstr)
+        debug("  XCHAIN cluster ", udec_(dirClstr), " links to ", uhex_long_(linkAfterGrow), " in FAT1 and ", uhex_long_(fat2Link), " in FAT2;", zstr_(@rGrowthWasToTake), " ", sdec_(expectClstr))
+        ' "By a cluster": the first cluster links to the data cluster the allocator takes, and that cluster ends the chain
+        utils.evaluateSubBool(expectClstr >= sd.ROOT_CLUSTER AND linkAfterGrow == expectClstr, @"FAT1: the first cluster links to the cluster the allocator takes (raw)", true)
         status := -1
         if linkAfterGrow >= sd.ROOT_CLUSTER AND linkAfterGrow +< sd.FAT32_EOC_MIN
             status := fatCellOf(1, linkAfterGrow)
-        utils.evaluateSubBool(status +>= sd.FAT32_EOC_MIN AND status +<= sd.FAT32_ENTRY_MASK, @"the first cluster links to a second, which ends the chain (FAT1, raw)", true)
+        utils.evaluateSubBool(status +>= sd.FAT32_EOC_MIN AND status +<= sd.FAT32_ENTRY_MASK, @"FAT1: the second cluster ends the chain (raw)", true)
+        utils.evaluateSubBool(expectClstr >= sd.ROOT_CLUSTER AND fat2Link == expectClstr, @"FAT2: the first cluster links to the same second cluster (raw)", true)
+        status := -1
+        if linkAfterGrow >= sd.ROOT_CLUSTER AND linkAfterGrow +< sd.FAT32_EOC_MIN
+            status := fatCellOf(2, linkAfterGrow)
+        utils.evaluateSubBool(status +>= sd.FAT32_EOC_MIN AND status +<= sd.FAT32_ENTRY_MASK, @"FAT2: the second cluster ends the chain (raw)", true)
+        secondSec := 0                                  ' sector 0 stands for "unknown": it is never a directory sector
+        if linkAfterGrow >= sd.ROOT_CLUSTER AND linkAfterGrow +< sd.FAT32_EOC_MIN
+            secondSec := clusterFirstSector(linkAfterGrow, bpbDataSec, secPerClus)
+        bZeroed := false
+        if secondSec > 0
+            bZeroed := sectorAllEquals(secondSec, 0)
+        utils.evaluateSubBool(bZeroed, @"the second cluster's first sector reads all zero (raw)", true)
         utils.showSubTestResults()
 
         ' After the delete below, the first free slot is the first cluster's last slot and
         ' the directory goes on into the second cluster. That slot is not the directory's
         ' last free slot, so the create must take it and change no link.
         utils.startTest(@"A create into the last slot of a cluster that is not the directory's last keeps the rest of the directory")
-        utils.setCheckCountPerTest(6)
+        utils.setCheckCountPerTest(8)
         handle := sd.createFileNew(@xcInBName)
         bInBMade := (handle >= 0)
         if bInBMade
@@ -1316,17 +1855,14 @@ PRI runExtendChainGroup() | secPerClus, dirSec, dirClstr, lastSec, linkAfterGrow
         if bNewMade
             sd.closeFileHandle(handle)
         utils.evaluateSubBool(bNewMade, @"XCNEW.TXT created", true)
-        utils.evaluateSubBool(slotHolds(lastSec, sd.LAST_DIR_ENTRY_OFFSET, @sfnXcNew), @"XCNEW.TXT took the freed last slot (raw)", true)
+        utils.evaluateSubValue(slotHolds(lastSec, sd.LAST_DIR_ENTRY_OFFSET, @sfnXcNew), @"XCNEW.TXT took the freed last slot (raw)", SLOT_NAMED)
         utils.evaluateSubValueHex(fatCellOf(1, dirClstr), @"the first cluster still links to the second (FAT1, raw)", linkAfterGrow)
+        utils.evaluateSubValueHex(fatCellOf(2, dirClstr), @"the first cluster still links to the second (FAT2, raw)", linkAfterGrow)
+        utils.evaluateSubValue(slotHolds(secondSec, 0, @sfnXcInB), @"XCINB.TXT's entry is the second cluster's first slot (raw)", SLOT_NAMED)
         bInBRead := false
         handle := sd.openFileRead(@xcInBName)
         if handle >= 0
-            bytefill(@readBuf, 0, 32)
-            utils.initGuard(@readBuf_guard)
-            bytesRead := sd.readHandle(handle, @readBuf, strsize(@xcInBText))
-            utils.checkGuard(@readBuf_guard, @"readBuf guard")
-            sd.closeFileHandle(handle)
-            bInBRead := (bytesRead == strsize(@xcInBText)) AND strcomp(@readBuf, @xcInBText)
+            bInBRead := readBack(handle, @xcInBText, strsize(@xcInBText))
         utils.evaluateSubBool(bInBRead, @"XCINB.TXT, in the second cluster, still opens and reads back", true)
         utils.checkGuard(@dirSectorBuf_guard, @"dirSectorBuf guard")
         utils.showSubTestResults()
@@ -1370,7 +1906,7 @@ PRI runExtendUndoGroup() | secPerClus, dirSec, dirClstr, lastSec, nextClstr, cel
 
     utils.startTestGroup(@"A Directory Extend That Cannot Zero Its Cluster Is Undone")
     sd.changeDirectory(@"/")
-    secPerClus := sd.sectorsPerCluster()
+    secPerClus := geomSecPerClus()
     status := sd.newDirectory(@xfDirName)
     bMade := (status == sd.SUCCESS)
     if bMade
@@ -1381,16 +1917,16 @@ PRI runExtendUndoGroup() | secPerClus, dirSec, dirClstr, lastSec, nextClstr, cel
         lastSec := dirSec + secPerClus - 1
 
         utils.startTest(@"A create whose directory extend cannot zero the new cluster is refused, and the extend undone")
-        utils.setCheckCountPerTest(7)
+        utils.setCheckCountPerTest(8)
         utils.initGuard(@dirSectorBuf_guard)
         utils.evaluateSubBool(rawFillToLastSlot(dirSec, secPerClus), @"XFAIL's first cluster filled up to its last slot (raw)", true)
         nextClstr := nextFreeCluster(dirClstr + 1)
-        debug("  XFAIL cluster ", udec_(dirClstr), ", the extend will take cluster ", sdec_(nextClstr))
+        debug("  XFAIL cluster ", udec_(dirClstr), ",", zstr_(@rExtendWillTake), " ", sdec_(nextClstr))
         utils.evaluateSubBool(nextClstr > 0, @"the cluster the extend takes is known (FAT1, raw)", true)
         ' Expected error: the first write of zeros into the added cluster is rejected, so
         ' the create is refused with E_WRITE_REJECTED
         if nextClstr > 0
-            sd.setTestFailSector(clusterFirstSector(nextClstr, sd.debugGetDataSec(), secPerClus), sd.TF_WRITE)
+            sd.setTestFailSector(clusterFirstSector(nextClstr, geomDataSec(), secPerClus), sd.TF_WRITE)
         handle := sd.createFileNew(@xfLastName)
         sd.setTestFailSector(-1, sd.TF_OFF)
         utils.evaluateSubValue(handle, @"createFileNew() refused with the zeroing write's code", sd.E_WRITE_REJECTED)
@@ -1402,19 +1938,21 @@ PRI runExtendUndoGroup() | secPerClus, dirSec, dirClstr, lastSec, nextClstr, cel
         utils.evaluateSubBool(cell +>= sd.FAT32_EOC_MIN AND cell +<= sd.FAT32_ENTRY_MASK, @"FAT2: XFAIL's first cluster is end-of-chain again (raw)", true)
         utils.evaluateSubValueHex(fatCellOf(1, nextClstr), @"FAT1: the added cluster is free again (raw)", 0)
         utils.evaluateSubValueHex(fatCellOf(2, nextClstr), @"FAT2: the added cluster is free again (raw)", 0)
+        utils.evaluateSubValueHex(entryByte0(lastSec, sd.LAST_DIR_ENTRY_OFFSET), @"the first cluster's last slot is still unused (raw)", 0)
         utils.checkGuard(@dirSectorBuf_guard, @"dirSectorBuf guard")
         utils.showSubTestResults()
 
         utils.startTest(@"After the extend undone for a refused cluster zeroing, the same create succeeds and grows the directory")
-        utils.setCheckCountPerTest(3)
+        utils.setCheckCountPerTest(4)
         handle := sd.createFileNew(@xfLastName)
         bLastMade := (handle >= 0)
         if bLastMade
             sd.closeFileHandle(handle)
         utils.evaluateSubBool(bLastMade, @"XFLAST.TXT created", true)
-        utils.evaluateSubBool(slotHolds(lastSec, sd.LAST_DIR_ENTRY_OFFSET, @sfnXfLast), @"its entry is the first cluster's last slot (raw)", true)
-        cell := fatCellOf(1, dirClstr)
-        utils.evaluateSubBool(cell >= sd.ROOT_CLUSTER AND cell +< sd.FAT32_EOC_MIN, @"XFAIL's first cluster now links to a second (FAT1, raw)", true)
+        utils.evaluateSubValue(slotHolds(lastSec, sd.LAST_DIR_ENTRY_OFFSET, @sfnXfLast), @"its entry is the first cluster's last slot (raw)", SLOT_NAMED)
+        ' The undone extend freed the cluster, and the allocator takes the first free one after the first cluster again
+        utils.evaluateSubValueHex(fatCellOf(1, dirClstr), @"XFAIL's first cluster now links to the cluster the first try took (FAT1, raw)", nextClstr)
+        utils.evaluateSubValueHex(fatCellOf(2, dirClstr), @"XFAIL's first cluster links to the same cluster (FAT2, raw)", nextClstr)
         utils.showSubTestResults()
 
     ' Teardown on every path that made the directory, as for XCHAIN
@@ -1452,7 +1990,7 @@ PRI runExtendLinkFaultGroup() | secPerClus, dirSec, dirClstr, lastSec, nextClstr
 
     utils.startTestGroup(@"A Directory Extend Whose Chain Link Is Not Mirrored Is Undone")
     sd.changeDirectory(@"/")
-    secPerClus := sd.sectorsPerCluster()
+    secPerClus := geomSecPerClus()
     status := sd.newDirectory(@xlDirName)
     bMade := (status == sd.SUCCESS)
     if bMade
@@ -1463,11 +2001,11 @@ PRI runExtendLinkFaultGroup() | secPerClus, dirSec, dirClstr, lastSec, nextClstr
         lastSec := dirSec + secPerClus - 1
 
         utils.startTest(@"A create whose directory extend cannot mirror the chain link is refused, and the extend undone")
-        utils.setCheckCountPerTest(7)
+        utils.setCheckCountPerTest(8)
         utils.initGuard(@dirSectorBuf_guard)
         utils.evaluateSubBool(rawFillToLastSlot(dirSec, secPerClus), @"XLINK's first cluster filled up to its last slot (raw)", true)
         nextClstr := nextFreeCluster(dirClstr + 1)
-        debug("  XLINK cluster ", udec_(dirClstr), ", the extend will take cluster ", sdec_(nextClstr))
+        debug("  XLINK cluster ", udec_(dirClstr), ",", zstr_(@rExtendWillTake), " ", sdec_(nextClstr))
         utils.evaluateSubBool(nextClstr > 0, @"the cluster the extend takes is known (FAT1, raw)", true)
         ' Expected error: the write of the chain link's FAT2 mirror is rejected after the
         ' link reached FAT1, so the create is refused with E_WRITE_REJECTED
@@ -1484,19 +2022,21 @@ PRI runExtendLinkFaultGroup() | secPerClus, dirSec, dirClstr, lastSec, nextClstr
         utils.evaluateSubBool(cell +>= sd.FAT32_EOC_MIN AND cell +<= sd.FAT32_ENTRY_MASK, @"FAT2: XLINK's first cluster is end-of-chain again (raw)", true)
         utils.evaluateSubValueHex(fatCellOf(1, nextClstr), @"FAT1: the added cluster is free again (raw)", 0)
         utils.evaluateSubValueHex(fatCellOf(2, nextClstr), @"FAT2: the added cluster is free again (raw)", 0)
+        utils.evaluateSubValueHex(entryByte0(lastSec, sd.LAST_DIR_ENTRY_OFFSET), @"the first cluster's last slot is still unused (raw)", 0)
         utils.checkGuard(@dirSectorBuf_guard, @"dirSectorBuf guard")
         utils.showSubTestResults()
 
         utils.startTest(@"After the extend undone for a rejected link mirror, the same create succeeds and grows the directory")
-        utils.setCheckCountPerTest(3)
+        utils.setCheckCountPerTest(4)
         handle := sd.createFileNew(@xlLastName)
         bLastMade := (handle >= 0)
         if bLastMade
             sd.closeFileHandle(handle)
         utils.evaluateSubBool(bLastMade, @"XLLAST.TXT created", true)
-        utils.evaluateSubBool(slotHolds(lastSec, sd.LAST_DIR_ENTRY_OFFSET, @sfnXlLast), @"its entry is the first cluster's last slot (raw)", true)
-        cell := fatCellOf(1, dirClstr)
-        utils.evaluateSubBool(cell >= sd.ROOT_CLUSTER AND cell +< sd.FAT32_EOC_MIN, @"XLINK's first cluster now links to a second (FAT1, raw)", true)
+        utils.evaluateSubValue(slotHolds(lastSec, sd.LAST_DIR_ENTRY_OFFSET, @sfnXlLast), @"its entry is the first cluster's last slot (raw)", SLOT_NAMED)
+        ' The undone extend freed the cluster, and the allocator takes the first free one after the first cluster again
+        utils.evaluateSubValueHex(fatCellOf(1, dirClstr), @"XLINK's first cluster now links to the cluster the first try took (FAT1, raw)", nextClstr)
+        utils.evaluateSubValueHex(fatCellOf(2, dirClstr), @"XLINK's first cluster links to the same cluster (FAT2, raw)", nextClstr)
         utils.showSubTestResults()
 
     ' Teardown on every path that made the directory, as for XFAIL
@@ -1513,7 +2053,7 @@ PRI runExtendLinkFaultGroup() | secPerClus, dirSec, dirClstr, lastSec, nextClstr
         utils.showSubTestResults()
     sd.changeDirectory(@"/")
 
-PRI runExtendFullVolumeGroup() | secPerClus, dirSec, dirClstr, lastSec, cell, handle, status, bMade, bMade2, bMovedRead, bytesRead
+PRI runExtendFullVolumeGroup() | secPerClus, dirSec, dirClstr, lastSec, cell, handle, status, slotIdx, srcByte, bMade, bMade2, bMovedRead
 ' One test group: on a volume with no free cluster, a move into a directory whose only free
 ' slot is the last slot of its last cluster still succeeds. The directory cannot grow, but
 ' the slot is usable, and a directory whose chain is full is a legal directory. The fixture
@@ -1529,14 +2069,15 @@ PRI runExtendFullVolumeGroup() | secPerClus, dirSec, dirClstr, lastSec, cell, ha
 ' @local cell - A FAT cell read raw
 ' @local handle - File handle
 ' @local status - API status
+' @local slotIdx - Slot of XUMOVE.TXT's entry in the root's first cluster before the move; -1 absent, -2 unreadable
+' @local srcByte - First byte of that slot after the move, -1 when there was no slot to read
 ' @local bMade - TRUE when XFULL was created
 ' @local bMade2 - TRUE when the file to move was created
 ' @local bMovedRead - TRUE when the moved file reads back
-' @local bytesRead - readHandle() count
 
     utils.startTestGroup(@"A Full Volume Does Not Refuse The Last Slot Of A Directory")
     sd.changeDirectory(@"/")
-    secPerClus := sd.sectorsPerCluster()
+    secPerClus := geomSecPerClus()
     status := sd.newDirectory(@xuDirName)
     bMade := (status == sd.SUCCESS)
     if bMade
@@ -1547,7 +2088,7 @@ PRI runExtendFullVolumeGroup() | secPerClus, dirSec, dirClstr, lastSec, cell, ha
         lastSec := dirSec + secPerClus - 1
 
         utils.startTest(@"moveFile() into the last slot of a directory on a full volume succeeds")
-        utils.setCheckCountPerTest(7)
+        utils.setCheckCountPerTest(8)
         utils.initGuard(@dirSectorBuf_guard)
         utils.evaluateSubBool(rawFillToLastSlot(dirSec, secPerClus), @"XFULL's first cluster filled up to its last slot (raw)", true)
         sd.changeDirectory(@"/")
@@ -1557,19 +2098,22 @@ PRI runExtendFullVolumeGroup() | secPerClus, dirSec, dirClstr, lastSec, cell, ha
             sd.writeHandle(handle, @xuMoveText, strsize(@xuMoveText))
             sd.closeFileHandle(handle)
         utils.evaluateSubBool(bMade2, @"XUMOVE.TXT created in the root, with content", true)
+        slotIdx := rawEntrySlot(bpbRootSec, secPerClus, @sfnXuMove)
+        debug(zstr_(@rXumoveSlot), " ", sdec_(slotIdx))
         ' The allocator is left no cluster: every allocation reports E_DISK_FULL
         sd.setTestMaxClusters(sd.ROOT_CLUSTER)
         status := sd.moveFile(@xuMoveName, @xuDirName)
         sd.setTestMaxClusters(0)
         utils.evaluateSubValue(status, @"moveFile() into XFULL", sd.SUCCESS)
-        utils.evaluateSubBool(slotHolds(lastSec, sd.LAST_DIR_ENTRY_OFFSET, @sfnXuMove), @"its entry is XFULL's first cluster's last slot (raw)", true)
+        utils.evaluateSubValue(slotHolds(lastSec, sd.LAST_DIR_ENTRY_OFFSET, @sfnXuMove), @"its entry is XFULL's first cluster's last slot (raw)", SLOT_NAMED)
+        srcByte := -1
+        if slotIdx >= 0
+            srcByte := slotByte0(bpbRootSec, slotIdx)
+        utils.evaluateSubValueHex(srcByte, @"the root slot XUMOVE.TXT held is marked deleted (raw)", sd.DIR_ENTRY_DELETED)
         bMovedRead := false
         handle := sd.openFileRead(@xuMovedPath)
         if handle >= 0
-            bytefill(@readBuf, 0, 32)
-            bytesRead := sd.readHandle(handle, @readBuf, strsize(@xuMoveText))
-            sd.closeFileHandle(handle)
-            bMovedRead := (bytesRead == strsize(@xuMoveText)) AND strcomp(@readBuf, @xuMoveText)
+            bMovedRead := readBack(handle, @xuMoveText, strsize(@xuMoveText))
         utils.evaluateSubBool(bMovedRead, @"XFULL/XUMOVE.TXT reads back", true)
         handle := sd.openFileRead(@xuMoveName)
         if handle >= 0                                                          ' must fail; if it opens, do not leak the slot
@@ -1594,7 +2138,8 @@ PRI runExtendFullVolumeGroup() | secPerClus, dirSec, dirClstr, lastSec, cell, ha
         status := sd.newDirectory(@xuLastName)
         sd.setTestMaxClusters(0)
         utils.evaluateSubValue(status, @"newDirectory() returns E_DISK_FULL", sd.E_DISK_FULL)
-        utils.evaluateSubBool(slotHolds(lastSec, sd.LAST_DIR_ENTRY_OFFSET, @sfnXuLast), @"the last slot holds no XULAST.TXT (raw)", false)
+        ' The slot held XUMOVE.TXT until the delete above marked it deleted, and a refused create leaves it so
+        utils.evaluateSubValueHex(entryByte0(lastSec, sd.LAST_DIR_ENTRY_OFFSET), @"the last slot is still the deleted XUMOVE.TXT entry (raw)", sd.DIR_ENTRY_DELETED)
         cell := fatCellOf(1, dirClstr)
         utils.evaluateSubBool(cell +>= sd.FAT32_EOC_MIN AND cell +<= sd.FAT32_ENTRY_MASK, @"XFULL's chain still ends at its first cluster (FAT1, raw)", true)
         utils.showSubTestResults()
@@ -1616,7 +2161,7 @@ PRI runExtendFullVolumeGroup() | secPerClus, dirSec, dirClstr, lastSec, cell, ha
         utils.showSubTestResults()
     sd.changeDirectory(@"/")
 
-PRI runDotDotGroup() | secPerClus, rootSec, parSec, parClstr, lastSec, handle, status, bMade, bAMade, bAFound, bRootAMade, rootTail, rootTailCell
+PRI runDotDotGroup() | secPerClus, parSec, parClstr, linkClstr, secondSec, lastSec, handle, status, bMade, bAMade, bAFound
 ' One test group: a new directory's '..' entry names its parent's FIRST cluster, and 0
 ' when the parent is the root, even when the new directory's own entry lies in a later
 ' cluster of the parent. changeDirectory("..") starts the parent's scan at the cluster
@@ -1630,35 +2175,36 @@ PRI runDotDotGroup() | secPerClus, rootSec, parSec, parClstr, lastSec, handle, s
 ' bytes are saved and written back afterward. A root that grew a cluster here is cut back
 ' to the chain it had, in both FATs, and the cluster it grew is freed.
 '
+' The root as the parent is runDotDotRootGroup().
+'
 ' @local secPerClus - Sectors per cluster
-' @local rootSec - The root directory's first sector
 ' @local parSec - DOTPAR's first sector
-' @local parClstr - DOTPAR's first cluster
+' @local parClstr - DOTPAR's first cluster, from DOTPAR's own raw "." entry
+' @local linkClstr - DOTPAR's second cluster, from FAT1
+' @local secondSec - That cluster's first sector; 0 when DOTPAR does not link to a data cluster
 ' @local lastSec - The last sector of DOTPAR's first cluster
 ' @local handle - File handle
 ' @local status - API status
 ' @local bMade - TRUE when DOTPAR was created
 ' @local bAMade - TRUE when DOTA.TXT was created
 ' @local bAFound - TRUE when DOTA.TXT opened after changeDirectory("..")
-' @local bRootAMade - TRUE when ROOTA.TXT was created
-' @local rootTail - The last cluster of the root's chain before the root fixture grew it
-' @local rootTailCell - That cluster's FAT cell before the root grew (its end-of-chain mark)
 
     utils.startTestGroup(@"A New Directory's .. Names Its Parent's First Cluster")
     sd.changeDirectory(@"/")
-    secPerClus := sd.sectorsPerCluster()
-    rootSec := sd.debugGetRootSec()
+    secPerClus := geomSecPerClus()
     status := sd.newDirectory(@dotParName)
     bMade := (status == sd.SUCCESS)
     if bMade
         status := sd.changeDirectory(@dotParName)
     if utils.requireSetup(status == sd.SUCCESS AND secPerClus > 0, @"SETUP: DOTPAR created and entered")
         parSec := sd.debugGetDirSec()
-        parClstr := clusterOfDirSector(parSec, secPerClus)
+        parClstr := dotCluster(parSec)
+        if parClstr < 0
+            parClstr := STEP_NOT_RUN                    ' a cluster the checks below cannot match, whatever they read back
         lastSec := parSec + secPerClus - 1
 
         utils.startTest(@"A directory made in its parent's second cluster names the parent's first cluster in ..")
-        utils.setCheckCountPerTest(9)
+        utils.setCheckCountPerTest(10)
         utils.initGuard(@dirSectorBuf_guard)
         utils.evaluateSubBool(rawFillToLastSlot(parSec, secPerClus), @"DOTPAR's first cluster filled up to its last slot (raw)", true)
         handle := sd.createFileNew(@dotAName)
@@ -1666,8 +2212,14 @@ PRI runDotDotGroup() | secPerClus, rootSec, parSec, parClstr, lastSec, handle, s
         if bAMade
             sd.closeFileHandle(handle)
         utils.evaluateSubBool(bAMade, @"DOTA.TXT created", true)
-        utils.evaluateSubBool(slotHolds(lastSec, sd.LAST_DIR_ENTRY_OFFSET, @sfnDotA), @"DOTA.TXT took the first cluster's last slot (raw)", true)
+        utils.evaluateSubValue(slotHolds(lastSec, sd.LAST_DIR_ENTRY_OFFSET, @sfnDotA), @"DOTA.TXT took the first cluster's last slot (raw)", SLOT_NAMED)
         utils.evaluateSubValue(sd.newDirectory(@dotSubName), @"DOTSUB created (its entry in DOTPAR's second cluster)", sd.SUCCESS)
+        linkClstr := fatCellOf(1, parClstr)
+        secondSec := 0                                  ' sector 0 stands for "unknown": it is never a directory sector
+        if linkClstr >= sd.ROOT_CLUSTER AND linkClstr +< sd.FAT32_EOC_MIN
+            secondSec := clusterFirstSector(linkClstr, bpbDataSec, secPerClus)
+        debug("  DOTPAR cluster ", sdec_(parClstr), " ", zstr_(@rLinksToCluster), " ", sdec_(linkClstr), ", sector ", udec_(secondSec))
+        utils.evaluateSubValue(slotHolds(secondSec, 0, @sfnDotSub), @"DOTSUB's entry is the first slot of DOTPAR's second cluster (raw)", SLOT_NAMED)
         utils.evaluateSubValue(sd.changeDirectory(@dotSubName), @"DOTSUB entered", sd.SUCCESS)
         utils.evaluateSubValue(dotDotCluster(sd.debugGetDirSec()), @"DOTSUB's .. names DOTPAR's first cluster (raw)", parClstr)
         utils.evaluateSubValue(sd.changeDirectory(@".."), @"changeDirectory(..)", sd.SUCCESS)
@@ -1694,12 +2246,35 @@ PRI runDotDotGroup() | secPerClus, rootSec, parSec, parClstr, lastSec, handle, s
         utils.showSubTestResults()
     sd.changeDirectory(@"/")
 
-    ' The root as the parent
+    runDotDotRootGroup(secPerClus)
+
+PRI runDotDotRootGroup(secPerClus) | rootSec, handle, rootTail, rootTailCell, rootSecond, dirStatus, fileStatus, bRootAMade, bPast, bRestored, bTrimmed
+' The root as the parent of a new directory, for runDotDotGroup(). The root's free slots in its
+' first cluster are filled raw, ROOTA.TXT takes the last, and DOTROOT's entry lands past the first
+' cluster, where its ".." must still name the root (0). The root may have been a single cluster
+' and grew one here: the entries are removed through the driver, the filled slots written back,
+' and the chain cut back to what it was, but only when both removals succeeded, so that a removal
+' that failed cannot leave the trim cutting a cluster that still holds DOTROOT.
+'
+' @param secPerClus - Sectors per cluster
+' @local rootSec - The root directory's first sector
+' @local handle - File handle
+' @local rootTail - The last cluster of the root's chain before the root fixture grew it
+' @local rootTailCell - That cluster's FAT cell before the root grew (its end-of-chain mark); -1 when it could not be read
+' @local rootSecond - The cluster the root's first cluster links to now
+' @local bRootAMade - TRUE when ROOTA.TXT was created
+' @local bPast - TRUE when DOTROOT is not in the root's first cluster and is in the next
+' @local dirStatus - deleteFile()'s code for DOTROOT
+' @local fileStatus - deleteFile()'s code for ROOTA.TXT
+' @local bRestored - TRUE when the filled slots were written back and read back as saved
+' @local bTrimmed - TRUE when the chain was cut back and both FATs read as they did
+
+    rootSec := geomRootSec()
     if utils.requireSetup(secPerClus > 0 AND secPerClus * sd.DIR_ENTRIES_PER_SECTOR <= ROOT_SLOT_SAVE_MAX, @"SETUP: the root's first cluster fits the slot save area")
-        rootTail := chainTail(clusterOfDirSector(rootSec, secPerClus))         ' the root's chain as found, to cut back to
+        rootTail := chainTail(bpbRootClus)                                      ' the root's chain as found, to cut back to
         rootTailCell := fatCellOf(1, rootTail)
         utils.startTest(@"A directory made in the root's second cluster names the root, 0, in ..")
-        utils.setCheckCountPerTest(8)
+        utils.setCheckCountPerTest(9)
         utils.initGuard(@dirSectorBuf_guard)
         utils.evaluateSubBool(rawFillRootToLastSlot(rootSec, secPerClus), @"the root's free slots in its first cluster filled up to its last slot (raw)", true)
         handle := sd.createFileNew(@rootAName)
@@ -1707,12 +2282,21 @@ PRI runDotDotGroup() | secPerClus, rootSec, parSec, parClstr, lastSec, handle, s
         if bRootAMade
             sd.closeFileHandle(handle)
         utils.evaluateSubBool(bRootAMade, @"ROOTA.TXT created", true)
-        utils.evaluateSubBool(slotHolds(rootSec + secPerClus - 1, sd.LAST_DIR_ENTRY_OFFSET, @sfnRootA), @"ROOTA.TXT took the root's first-cluster last slot (raw)", true)
+        utils.evaluateSubValue(slotHolds(rootSec + secPerClus - 1, sd.LAST_DIR_ENTRY_OFFSET, @sfnRootA), @"ROOTA.TXT took the root's first-cluster last slot (raw)", SLOT_NAMED)
         utils.evaluateSubValue(sd.newDirectory(@dotRootName), @"DOTROOT created (its entry past the root's first cluster)", sd.SUCCESS)
         utils.evaluateSubValue(sd.changeDirectory(@dotRootName), @"DOTROOT entered", sd.SUCCESS)
         utils.evaluateSubValue(dotDotCluster(sd.debugGetDirSec()), @"DOTROOT's .. is 0, the root (raw)", 0)
         utils.evaluateSubValue(sd.changeDirectory(@".."), @"changeDirectory(..)", sd.SUCCESS)
         utils.evaluateSubValue(sd.debugGetDirSec(), @"the working directory is the root's first sector", rootSec)
+        ' DOTROOT's entry is not in the root's first cluster and is in the one it links to
+        rootSecond := fatCellOf(1, bpbRootClus)
+        bPast := false
+        if rootSecond >= sd.ROOT_CLUSTER AND rootSecond +< sd.FAT32_EOC_MIN
+            bPast := (rawEntrySlot(rootSec, secPerClus, @sfnDotRoot) == -1)
+            if bPast
+                bPast := (rawEntrySlot(clusterFirstSector(rootSecond, bpbDataSec, secPerClus), secPerClus, @sfnDotRoot) >= 0)
+        debug(zstr_(@rRootFirstLinksTo), " ", sdec_(rootSecond), ";", zstr_(@rDotRootPast), " ", udec_(bPast <> 0))
+        utils.evaluateSubBool(bPast, @"DOTROOT's entry is in the root's second cluster, not its first (raw)", true)
         utils.checkGuard(@dirSectorBuf_guard, @"dirSectorBuf guard")
         utils.showSubTestResults()
 
@@ -1722,15 +2306,26 @@ PRI runDotDotGroup() | secPerClus, rootSec, parSec, parClstr, lastSec, handle, s
         if rootSaved
             utils.startTest(@"The root's first cluster restored")
             utils.setCheckCountPerTest(4)
-            utils.evaluateSubValue(sd.deleteFile(@dotRootName), @"deleteFile(DOTROOT)", sd.SUCCESS)
-            utils.evaluateSubValue(sd.deleteFile(@rootAName), @"deleteFile(ROOTA.TXT)", sd.SUCCESS)
-            utils.evaluateSubBool(restoreRootSlots(rootSec, secPerClus), @"the root's filled slots written back (raw)", true)
-            utils.evaluateSubBool(trimRootTo(rootTail, rootTailCell), @"the root's chain cut back to its original length, both FATs, the added clusters free (raw)", true)
+            dirStatus := sd.deleteFile(@dotRootName)
+            utils.evaluateSubValue(dirStatus, @"deleteFile(DOTROOT)", sd.SUCCESS)
+            fileStatus := sd.deleteFile(@rootAName)
+            utils.evaluateSubValue(fileStatus, @"deleteFile(ROOTA.TXT)", sd.SUCCESS)
+            bRestored := false
+            bTrimmed := false
+            if dirStatus == sd.SUCCESS AND fileStatus == sd.SUCCESS
+                bRestored := restoreRootSlots(rootSec, secPerClus)
+                if bRestored
+                    bRestored := rootSlotsAsSaved(rootSec, secPerClus)
+                if rootTailCell <> -1
+                    bTrimmed := trimRootTo(rootTail, rootTailCell)
+            utils.evaluateSubBool(bRestored, @"the root's filled slots written back and read back as saved (raw)", true)
+            utils.evaluateSubBool(bTrimmed, @"the root's chain cut back to its original length, both FATs, the added clusters free (raw)", true)
             utils.showSubTestResults()
         else
             sd.deleteFile(@dotRootName)
             sd.deleteFile(@rootAName)
-            trimRootTo(rootTail, rootTailCell)
+            if rootTailCell <> -1
+                trimRootTo(rootTail, rootTailCell)
 
 PRI runScanErrorGroup() | secPerClus, dirSec, idx, handle, status, deleteFails, bFilesMade, bSrcKept
 ' One test group: a directory read that fails part-way through a scan is reported with
@@ -1752,12 +2347,15 @@ PRI runScanErrorGroup() | secPerClus, dirSec, idx, handle, status, deleteFails, 
 
     utils.startTestGroup(@"Directory Scan Failures Report The Read's Own Code")
     sd.changeDirectory(@"/")
-    secPerClus := sd.sectorsPerCluster()
+    secPerClus := geomSecPerClus()
     status := sd.newDirectory(@scanDirName)
     if status == sd.SUCCESS
         status := sd.changeDirectory(@scanDirName)
     if utils.requireSetup(status == sd.SUCCESS AND secPerClus >= SCAN_MIN_SEC_PER_CLUS, @"SETUP: RTSCAN created and entered, 2+ sectors per cluster")
         dirSec := sd.debugGetDirSec()
+        ' The armed sector is dirSec + 1: a wrong dirSec arms a sector the scan never reads, and the
+        ' search then reports the name absent, which would read as a driver fault
+        debug(zstr_(@rRtscanFirstSector), " ", udec_(dirSec), ",", zstr_(@rTheArmedSectorIs), " ", udec_(dirSec + 1))
         bFilesMade := true
         repeat idx from 1 to SCAN_FILE_COUNT
             buildScanFileName(idx)
@@ -1765,7 +2363,7 @@ PRI runScanErrorGroup() | secPerClus, dirSec, idx, handle, status, deleteFails, 
             if handle >= 0
                 sd.closeFileHandle(handle)
             else
-                debug("  createFileNew failed at SCAN", udec_(idx), ": ", sdec_(handle))
+                debug(zstr_(@rCreateFailedSCA), "N", udec_(idx), ": ", sdec_(handle))
                 bFilesMade := false
                 quit
 
@@ -1859,7 +2457,7 @@ PRI runScanErrorGroup() | secPerClus, dirSec, idx, handle, status, deleteFails, 
         sd.changeDirectory(@"/")
         sd.deleteFile(@scanDirName)
 
-PRI runMoveSameDirGroup() | handle, status, moveSize, bMade, bFixtureOk
+PRI runMoveSameDirGroup() | handle, status, moveSize, subSec, slotIdx, srcByte, bMade, bFixtureOk
 ' One test group: moveFile() decides "the file is already in the destination folder" by
 ' comparing the first sector of the directory the file was found in with the first sector
 ' of the destination folder, including when the destination is "/". A file moved onto its
@@ -1869,6 +2467,9 @@ PRI runMoveSameDirGroup() | handle, status, moveSize, bMade, bFixtureOk
 ' @local handle - File handle
 ' @local status - API status
 ' @local moveSize - Size of a file after a move, or the error code of opening it
+' @local subSec - RTDIR2's first sector, as the driver held it with RTDIR2 entered
+' @local slotIdx - Slot of MVSUB.TXT's entry in RTDIR2's first cluster before the move; -1 absent, -2 unreadable
+' @local srcByte - First byte of that slot after the move, -1 when there was no slot to read
 ' @local bMade - TRUE when the file the check moves was created
 ' @local bFixtureOk - TRUE when RTDIR2 could be entered
 
@@ -1901,6 +2502,7 @@ PRI runMoveSameDirGroup() | handle, status, moveSize, bMade, bFixtureOk
         sd.deleteFile(@mvRootName)
 
         sd.changeDirectory(@testDir2)
+        subSec := sd.debugGetDirSec()
         handle := sd.createFileNew(@mvSubName)
         bMade := (handle >= 0)
         if bMade
@@ -1908,10 +2510,17 @@ PRI runMoveSameDirGroup() | handle, status, moveSize, bMade, bFixtureOk
             sd.closeFileHandle(handle)
 
         utils.startTest(@"moveFile() of an RTDIR2 file to / moves it into the root")
-        utils.setCheckCountPerTest(5)
+        utils.setCheckCountPerTest(7)
         utils.evaluateSubBool(bMade, @"MVSUB.TXT created in RTDIR2", true)
+        slotIdx := rawEntrySlot(subSec, bpbSecPerClus, @sfnMvSub)
+        debug(zstr_(@rMvsubSlot), " ", udec_(subSec), ")", zstr_(@rBeforeTheMove), " ", sdec_(slotIdx))
         status := sd.moveFile(@mvSubName, @"/")
         utils.evaluateSubValue(status, @"moveFile(MVSUB.TXT, /)", sd.SUCCESS)
+        srcByte := -1
+        if slotIdx >= 0
+            srcByte := slotByte0(subSec, slotIdx)
+        utils.evaluateSubValueHex(srcByte, @"the RTDIR2 slot MVSUB.TXT held is marked deleted (raw)", sd.DIR_ENTRY_DELETED)
+        utils.evaluateSubBool(rawHas(bpbRootSec, @sfnMvSub), @"MVSUB.TXT's entry is in the root (raw)", true)
         ' Expected error: the move left RTDIR2, and the caller is still in RTDIR2
         handle := sd.openFileRead(@mvSubName)
         utils.evaluateSubValue(handle, @"openFileRead(MVSUB.TXT) in RTDIR2 after the move", sd.E_FILE_NOT_FOUND)
@@ -2021,7 +2630,7 @@ PRI runDotEntryGroup() | handle, status, bDirMade, bFileMade, dirSec, bSaved, bO
     sd.deleteFile(@deFileName)
     sd.deleteFile(@deName)
 
-PRI runZeroClusterDirGroup() | handle, status, bRootMade, bParMade, bDirMade, parSec, dirOfs, savedHi, savedLo, bPatched, bOk
+PRI runZeroClusterDirGroup() | handle, status, bRootMade, bParMade, bDirMade, parSec, dirOfs, savedHi, savedLo, bWritten, bPatched, digestBefore, digestAfter, bOk
 ' One test group: only a ".." entry holds cluster 0 (it means the root). A directory entry of any
 ' other name that names cluster 0 is not the root, and the old driver walked into the root through
 ' it: changeDirectory() put the caller in the root, openDirectory() listed the root, and a path
@@ -2029,7 +2638,9 @@ PRI runZeroClusterDirGroup() | handle, status, bRootMade, bParMade, bDirMade, pa
 ' first-level directory ZCPAR, is patched raw to name cluster 0; changeDirectory(), openDirectory()
 ' and a path through it must return E_BAD_CHAIN, change no working directory and create nothing in
 ' the root. The real root is unaffected, and ".." from ZCPAR still reaches it. The patch is undone
-' raw before ZCDIR is deleted, so its cluster is freed.
+' raw before ZCDIR is deleted, so its cluster is freed. "Nothing is created in the root" is held
+' two ways: by name through the driver, and by a digest of the root's first cluster read raw
+' before and after the refused calls.
 '
 ' @local handle - File handle
 ' @local status - Most recent driver return code
@@ -2040,7 +2651,10 @@ PRI runZeroClusterDirGroup() | handle, status, bRootMade, bParMade, bDirMade, pa
 ' @local dirOfs - Byte offset of ZCDIR's entry in ZCPAR's first sector
 ' @local savedHi - ZCDIR's first-cluster high word as found
 ' @local savedLo - ZCDIR's first-cluster low word as found
+' @local bWritten - The patched sector was written, whether or not it read back as patched
 ' @local bPatched - The entry was patched and reads back with cluster 0
+' @local digestBefore - Digest of the root's first cluster before the refused calls; -1 when unreadable
+' @local digestAfter - The same digest after them
 ' @local bOk - A step succeeded
 
     utils.startTestGroup(@"A directory entry that names cluster 0 is not the root")
@@ -2066,8 +2680,9 @@ PRI runZeroClusterDirGroup() | handle, status, bRootMade, bParMade, bDirMade, pa
     if utils.requireSetup(bDirMade, @"SETUP: ZCROOT.TXT in the root, ZCDIR made inside ZCPAR")
         parSec := sd.debugGetDirSec()
         utils.startTest(@"A directory entry with cluster 0 is refused with E_BAD_CHAIN by chdir, openDirectory and a path through it, and the root is not touched")
-        utils.setCheckCountPerTest(10)
+        utils.setCheckCountPerTest(11)
         utils.initGuard(@dirSectorBuf_guard)
+        bWritten := false
         bPatched := false
         dirOfs := findEntryOffset(parSec, @sfnZcDir)
         if dirOfs >= 0
@@ -2075,11 +2690,13 @@ PRI runZeroClusterDirGroup() | handle, status, bRootMade, bParMade, bDirMade, pa
             savedLo := WORD[@dirSectorBuf + dirOfs + sd.DE_CLUS_LO_OFFSET]
             WORD[@dirSectorBuf + dirOfs + sd.DE_CLUS_HI_OFFSET] := 0
             WORD[@dirSectorBuf + dirOfs + sd.DE_CLUS_LO_OFFSET] := 0
-            if sd.writeSectorRaw(parSec, @dirSectorBuf) == sd.SUCCESS
+            if writeDataSector(parSec, @dirSectorBuf) == sd.SUCCESS
+                bWritten := true                                ' the undo below runs on this, not on the read-back
                 sd.setTestInvalidateCaches()                    ' the patched entry must be re-read from the card
                 if findEntryOffset(parSec, @sfnZcDir) == dirOfs
                     bPatched := WORD[@dirSectorBuf + dirOfs + sd.DE_CLUS_HI_OFFSET] == 0 AND WORD[@dirSectorBuf + dirOfs + sd.DE_CLUS_LO_OFFSET] == 0
         utils.evaluateSubBool(bPatched, @"ZCDIR's entry names cluster 0 (raw patch, read back)", true)
+        digestBefore := clusterDigest(bpbRootSec, bpbSecPerClus)
 
         ' Each of these walked into the root before
         utils.evaluateSubValue(sd.changeDirectory(@zcDirName), @"changeDirectory(ZCDIR) is refused", sd.E_BAD_CHAIN)
@@ -2111,16 +2728,20 @@ PRI runZeroClusterDirGroup() | handle, status, bRootMade, bParMade, bDirMade, pa
         bOk := sd.changeDirectory(@zcParName) == sd.SUCCESS
         if bOk
             bOk := sd.changeDirectory(@"..") == sd.SUCCESS
-        utils.evaluateSubBool(bOk AND sd.debugGetDirSec() == sd.debugGetRootSec(), @"changeDirectory(..) from ZCPAR still reaches the root", true)
+        utils.evaluateSubBool(bOk AND cwdIsRoot(), @"changeDirectory(..) from ZCPAR still reaches the root", true)
+        digestAfter := clusterDigest(bpbRootSec, bpbSecPerClus)
+        debug(zstr_(@rRootDigestBefore), " ", uhex_long_(digestBefore), ", after ", uhex_long_(digestAfter))
+        utils.evaluateSubBool(digestBefore <> -1 AND digestAfter == digestBefore, @"the root's first cluster is byte for byte as before the refused calls (raw)", true)
 
-        ' Undo the patch raw, then delete through the driver so ZCDIR's cluster is freed
+        ' Undo the patch raw, then delete through the driver so ZCDIR's cluster is freed. The undo
+        ' runs whenever the patched sector was written, even if it did not read back as patched.
         bOk := false
-        if bPatched AND sd.changeDirectory(@zcParName) == sd.SUCCESS
+        if bWritten AND sd.changeDirectory(@zcParName) == sd.SUCCESS
             dirOfs := findEntryOffset(parSec, @sfnZcDir)
             if dirOfs >= 0
                 WORD[@dirSectorBuf + dirOfs + sd.DE_CLUS_HI_OFFSET] := savedHi
                 WORD[@dirSectorBuf + dirOfs + sd.DE_CLUS_LO_OFFSET] := savedLo
-                if sd.writeSectorRaw(parSec, @dirSectorBuf) == sd.SUCCESS
+                if writeDataSector(parSec, @dirSectorBuf) == sd.SUCCESS
                     sd.setTestInvalidateCaches()
                     bOk := sd.deleteFile(@zcDirName) == sd.SUCCESS
         utils.evaluateSubBool(bOk, @"the entry restored raw, ZCDIR deleted through the driver", true)
@@ -2193,21 +2814,19 @@ PRI runPast4GiBGroup() | secPerClus, dataSec, vbrSec, fsiSec, volEndSec, fatClst
     utils.startTestGroup(@"Directory Entry Past 4 GiB")
     sd.changeDirectory(@"/")
     sd.sync()                                                                   ' FSInfo now holds the driver's own next-free hint
-    secPerClus := sd.sectorsPerCluster()
-    dataSec := sd.debugGetDataSec()
-    vbrSec := sd.debugGetVbrSec()
-    fatClstrs := sd.debugGetTotalClusters() + sd.ROOT_CLUSTER                   ' one past the volume's last cluster
-    fsiSec := 0
-    volEndSec := 0
+    secPerClus := geomSecPerClus()
+    dataSec := geomDataSec()
+    vbrSec := agreed(@"debugGetVbrSec", sd.debugGetVbrSec(), bpbVbrSec)
+    fatClstrs := geomTotalClusters() + sd.ROOT_CLUSTER                          ' one past the volume's last cluster
+    fsiSec := bpbFsiSec                                                         ' the boot sector's own FSInfo address and volume size
+    volEndSec := bpbVolEnd
     origHint := -1
     utils.initGuard(@dirSectorBuf_guard)
-    if sd.readSectorRaw(vbrSec, @dirSectorBuf) == sd.SUCCESS
-        fsiSec := vbrSec + WORD[@dirSectorBuf + BPB_FSINFO_OFFSET]
-        volEndSec := vbrSec + LONG[@dirSectorBuf + BPB_TOT_SEC32_OFFSET]
     if fsiSec > vbrSec
         if sd.readSectorRaw(fsiSec, @dirSectorBuf) == sd.SUCCESS
-            origHint := LONG[@dirSectorBuf + FSI_NEXT_FREE_OFFSET]
-    debug("  volume ends at sector ", udec_(volEndSec), ", next-free hint ", uhex_long_(origHint), ", ", udec_(secPerClus), " sectors/cluster")
+            if fsInfoSignaturesHold()
+                origHint := LONG[@dirSectorBuf + FSI_NEXT_FREE_OFFSET]
+    debug(zstr_(@rVolumeEndsAt), " ", udec_(volEndSec), ",", zstr_(@rNextFreeHint), " ", uhex_long_(origHint), ", ", udec_(secPerClus), " ", zstr_(@rSectorsPerCluster))
 
     if utils.requireSetup(secPerClus > 0 AND volEndSec +> LBA_PAST_4GIB, @"NOT RUN: the volume ends before LBA 8_388_608")
         ' highClstr is the next-free cluster moved up by LBA_PAST_4GIB sectors' worth of
@@ -2219,7 +2838,7 @@ PRI runPast4GiBGroup() | secPerClus, dataSec, vbrSec, fsiSec, volEndSec, fatClst
             if clusterFirstSector(origHint, dataSec, secPerClus) +< LBA_PAST_4GIB AND highClstr + 1 +< fatClstrs
                 if clusterFirstSector(highClstr + 2, dataSec, secPerClus) +<= volEndSec
                     bFixtureOk := fatCellOf(1, origHint) == 0 AND fatCellOf(1, highClstr) == 0 AND fatCellOf(1, highClstr + 1) == 0
-        debug("  directory cluster to plant ", udec_(highClstr), ", moved up from cluster ", udec_(origHint))
+        debug(zstr_(@rDirClusterToPlant), " ", udec_(highClstr), ",", zstr_(@rMovedUpFromCluster), " ", udec_(origHint))
 
         if utils.requireSetup(bFixtureOk, @"SETUP: next-free cluster below LBA 8_388_608, and it and both planted clusters free")
             nonce := utils.perRunNonce()
@@ -2242,8 +2861,10 @@ PRI runPast4GiBGroup() | secPerClus, dataSec, vbrSec, fsiSec, volEndSec, fatClst
                     status := sd.changeDirectory(@highDirName)
                 utils.evaluateSubValue(status, @"HIGHDIR created and entered", sd.SUCCESS)
                 highDirSec := sd.debugGetDirSec()
-                debug("  HIGHDIR first sector ", udec_(highDirSec))
-                utils.evaluateSubBool(highDirSec +>= LBA_PAST_4GIB, @"HIGHDIR's first sector is past LBA 8_388_608", true)
+                debug(zstr_(@rHighdirFirstSector), " ", udec_(highDirSec))
+                ' The planted hint names highClstr and the allocator takes the first free cluster at or
+                ' after it, which the fixture proved is highClstr itself, so the sector is known exactly
+                utils.evaluateSubValue(highDirSec, @"HIGHDIR's first sector is the planted cluster's, past LBA 8_388_608", clusterFirstSector(highClstr, dataSec, secPerClus))
                 bytesWritten := 0
                 handle := sd.createFileNew(@highFileName)
                 status := handle
@@ -2285,12 +2906,17 @@ PRI runPast4GiBGroup() | secPerClus, dataSec, vbrSec, fsiSec, volEndSec, fatClst
             ' directory, which frees both clusters, then the original hint written back
             ' the same way it was planted
             utils.startTest(@"HIGHDIR removed and the original next-free hint restored")
-            utils.setCheckCountPerTest(4)
+            utils.setCheckCountPerTest(8)
             sd.changeDirectory(@"/")
             if sd.changeDirectory(@highDirName) == sd.SUCCESS
                 sd.deleteFile(@highFileName)
                 sd.changeDirectory(@"/")
             utils.evaluateSubValue(sd.deleteFile(@highDirName), @"deleteFile(HIGHDIR)", sd.SUCCESS)
+            ' Both clusters the group took read free again, in both FATs, before the card is unmounted
+            utils.evaluateSubValueHex(fatCellOf(1, highClstr), @"FAT1: HIGHDIR's cluster is free again (raw)", 0)
+            utils.evaluateSubValueHex(fatCellOf(2, highClstr), @"FAT2: HIGHDIR's cluster is free again (raw)", 0)
+            utils.evaluateSubValueHex(fatCellOf(1, highClstr + 1), @"FAT1: HIGH.TXT's cluster is free again (raw)", 0)
+            utils.evaluateSubValueHex(fatCellOf(2, highClstr + 1), @"FAT2: HIGH.TXT's cluster is free again (raw)", 0)
             utils.evaluateSubValue(sd.unmount(), @"unmount", sd.SUCCESS)
             utils.evaluateSubBool(plantNextFreeHint(fsiSec, origHint), @"original hint written back raw and read back", true)
             utils.evaluateSubValue(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"remount", sd.SUCCESS)
@@ -2300,7 +2926,8 @@ PRI plantNextFreeHint(fsiSec, hint) : bOk
 ' Write the FSInfo next-free hint raw while no filesystem is mounted, and read it back.
 ' Call it after unmount(): unmount writes the driver's own hint to FSInfo, so a hint
 ' written while mounted would be overwritten. It leaves the driver in raw mode, from
-' which mount() picks the hint up.
+' which mount() picks the hint up. Nothing is written unless the sector read carries the
+' FSInfo signatures and is the sector the boot sector names as FSInfo.
 '
 ' @param fsiSec - The FSInfo sector
 ' @param hint - The cluster to store as the next-free hint
@@ -2309,17 +2936,18 @@ PRI plantNextFreeHint(fsiSec, hint) : bOk
     bOk := false
     if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
         if sd.readSectorRaw(fsiSec, @dirSectorBuf) == sd.SUCCESS
-            LONG[@dirSectorBuf + FSI_NEXT_FREE_OFFSET] := hint
-            if sd.writeSectorRaw(fsiSec, @dirSectorBuf) == sd.SUCCESS
-                if sd.readSectorRaw(fsiSec, @dirSectorBuf) == sd.SUCCESS
-                    bOk := (LONG[@dirSectorBuf + FSI_NEXT_FREE_OFFSET] == hint)
+            if fsInfoSignaturesHold()                                           ' only an FSInfo sector is written
+                LONG[@dirSectorBuf + FSI_NEXT_FREE_OFFSET] := hint
+                if rawWriteGuarded(fsiSec, @dirSectorBuf, bpbFsiSec, bpbFsiSec + 1) == sd.SUCCESS
+                    if sd.readSectorRaw(fsiSec, @dirSectorBuf) == sd.SUCCESS
+                        bOk := (LONG[@dirSectorBuf + FSI_NEXT_FREE_OFFSET] == hint)
 
 PRI clusterFirstSector(clstr, dataSec, secPerClus) : sctr
 ' The first sector of a cluster. Cluster 2 starts at the data region's first sector,
 ' whichever cluster the root directory occupies.
 '
 ' @param clstr - Cluster number
-' @param dataSec - First sector of the data region (sd.debugGetDataSec())
+' @param dataSec - First sector of the data region (bpbDataSec)
 ' @param secPerClus - Sectors per cluster
 ' @returns sctr - The cluster's first sector
 
@@ -2329,6 +2957,8 @@ PRI clusterOfDirSector(dirSec, secPerClus) : clstr | dataSec, dataSecAgain
 ' The cluster a directory's first sector belongs to (the inverse of clusterFirstSector). A data
 ' area at sector 0 is impossible on a mounted volume, so a 0 from the getter is named, with a
 ' second call beside it: the cluster worked out from it, and any check on that cluster, is wrong.
+' The cluster is worked out from the data area the boot sector gives; the getter's value is
+' compared with it and a disagreement is printed.
 '
 ' @param dirSec - First sector of the directory
 ' @param secPerClus - Sectors per cluster
@@ -2339,11 +2969,12 @@ PRI clusterOfDirSector(dirSec, secPerClus) : clstr | dataSec, dataSecAgain
     dataSec := sd.debugGetDataSec()
     if dataSec == 0
         dataSecAgain := sd.debugGetDataSec()
-        debug("  zero-read: debugGetDataSec() returned 0, then ", udec_(dataSecAgain), ", dirSec ", udec_(dirSec))
-    clstr := (dirSec - dataSec) / secPerClus + sd.ROOT_CLUSTER
+        debug(zstr_(@rZeroRead), " ", udec_(dataSecAgain), ", dirSec ", udec_(dirSec))
+    clstr := (dirSec - agreed(@"debugGetDataSec", dataSec, bpbDataSec)) / secPerClus + sd.ROOT_CLUSTER
 
 PRI fatCellOf(fatCopy, clstr) : cell | fatStart
-' One cluster's cell in FAT1 or FAT2, read from the card past every driver cache.
+' One cluster's cell in FAT1 or FAT2, read from the card past every driver cache, from the FAT
+' start the boot sector gives. A cell that cannot be read is named with the sector it was in.
 '
 ' @param fatCopy - 1 for FAT1, 2 for the FAT2 mirror
 ' @param clstr - Cluster number
@@ -2354,12 +2985,14 @@ PRI fatCellOf(fatCopy, clstr) : cell | fatStart
     cell := -1
     if clstr < 0
         return
-    fatStart := sd.debugGetFatSec()
+    fatStart := geomFatSec()
     if fatCopy == 2
-        fatStart += sd.debugGetSecPerFat()
+        fatStart += geomSecPerFat()
     cell := -1
     if sd.readSectorRaw(fatStart + clstr / sd.FAT_ENTRIES_PER_SECTOR, @dirSectorBuf) == sd.SUCCESS
         cell := LONG[@dirSectorBuf + (clstr // sd.FAT_ENTRIES_PER_SECTOR) * 4] & sd.FAT32_ENTRY_MASK
+    else
+        debug("  FAT", udec_(fatCopy), " ", zstr_(@rCellOfCluster), " ", udec_(clstr), " ", zstr_(@rUnreadFatStarts), " ", udec_(fatStart), ",", zstr_(@rTheCellsSectorIs), " ", udec_(fatStart + clstr / sd.FAT_ENTRIES_PER_SECTOR))
 
 PRI chainTail(startClstr) : tail | cell, hops
 ' The last cluster of a chain, followed in FAT1 on the card.
@@ -2377,7 +3010,7 @@ PRI chainTail(startClstr) : tail | cell, hops
             quit
         tail := cell
 
-PRI trimRootTo(origTail, origCell) : bOk | grown, idx, copyIdx, fatSec, ofs, count, freed[CHAIN_TRIM_MAX]
+PRI trimRootTo(origTail, origCell) : bOk | grown, idx, copyIdx, fatSec, secPerFat, ofs, count, freed[CHAIN_TRIM_MAX]
 ' Cut the root's chain back to end at origTail again: origTail's cell takes its original value
 ' in both FATs, and every cluster the chain gained after it is freed. Each cell is read back
 ' to prove it. A chain that did not grow is only checked.
@@ -2388,7 +3021,8 @@ PRI trimRootTo(origTail, origCell) : bOk | grown, idx, copyIdx, fatSec, ofs, cou
 ' @local grown - The cluster under inspection in the added part of the chain
 ' @local idx - Index into the added clusters
 ' @local copyIdx - FAT copy being written, 1 or 2
-' @local fatSec - FAT sector holding origTail's cell in that copy
+' @local fatSec - FAT1's sector holding origTail's cell
+' @local secPerFat - Sectors in one FAT, read once so both copies are addressed from the same value
 ' @local ofs - Byte offset of that cell in its sector
 ' @local count - Clusters the chain gained
 ' @local freed - The clusters the chain gained
@@ -2402,12 +3036,13 @@ PRI trimRootTo(origTail, origCell) : bOk | grown, idx, copyIdx, fatSec, ofs, cou
         count++
         grown := fatCellOf(1, grown)
     if count > 0
-        fatSec := sd.debugGetFatSec() + origTail / sd.FAT_ENTRIES_PER_SECTOR
+        fatSec := geomFatSec() + origTail / sd.FAT_ENTRIES_PER_SECTOR
+        secPerFat := geomSecPerFat()
         ofs := (origTail // sd.FAT_ENTRIES_PER_SECTOR) * 4
         repeat copyIdx from 1 to 2
-            if sd.readSectorRaw(fatSec + (copyIdx - 1) * sd.debugGetSecPerFat(), @dirSectorBuf) == sd.SUCCESS
+            if sd.readSectorRaw(fatSec + (copyIdx - 1) * secPerFat, @dirSectorBuf) == sd.SUCCESS
                 LONG[@dirSectorBuf + ofs] := (LONG[@dirSectorBuf + ofs] & sd.FAT32_RESERVED_MASK) | origCell
-                if sd.writeSectorRaw(fatSec + (copyIdx - 1) * sd.debugGetSecPerFat(), @dirSectorBuf) <> sd.SUCCESS
+                if writeFatSector(fatSec + (copyIdx - 1) * secPerFat, @dirSectorBuf) <> sd.SUCCESS
                     bOk := false
             else
                 bOk := false
@@ -2421,8 +3056,10 @@ PRI trimRootTo(origTail, origCell) : bOk | grown, idx, copyIdx, fatSec, ofs, cou
         repeat idx from 0 to count - 1
             if fatCellOf(1, freed[idx]) <> 0 OR fatCellOf(2, freed[idx]) <> 0
                 bOk := false
+    ifnot bOk
+        debug(zstr_(@rTrimTailCluster), " ", udec_(origTail), " should hold ", uhex_long_(origCell), ";", zstr_(@rChainHadGained), " ", udec_(count), " ", zstr_(@rClustersFat1Holds), " ", uhex_long_(fatCellOf(1, origTail)), ", FAT2 ", uhex_long_(fatCellOf(2, origTail)))
 
-PRI nextFreeCluster(fromClstr) : clstr | limit, candidate
+PRI nextFreeCluster(fromClstr) : clstr | limit, fatStart, candidate
 ' The first cluster at or after fromClstr whose FAT1 cell reads free on the card: the
 ' cluster allocateCluster() takes when it extends a chain whose last cluster is
 ' fromClstr - 1 and no wrap is needed.
@@ -2431,13 +3068,15 @@ PRI nextFreeCluster(fromClstr) : clstr | limit, candidate
 ' @returns clstr - That cluster, or -1 when none lies before the end of the volume or a FAT
 '                  sector cannot be read
 ' @local limit - One past the volume's last cluster
+' @local fatStart - FAT1's first sector
 ' @local candidate - Cluster under inspection
 
     clstr := -1
-    limit := sd.debugGetTotalClusters() + sd.ROOT_CLUSTER                       ' one past the volume's last cluster
+    limit := geomTotalClusters() + sd.ROOT_CLUSTER                              ' one past the volume's last cluster
+    fatStart := geomFatSec()
     candidate := fromClstr
     repeat while candidate +< limit
-        if sd.readSectorRaw(sd.debugGetFatSec() + candidate / sd.FAT_ENTRIES_PER_SECTOR, @dirSectorBuf) <> sd.SUCCESS
+        if sd.readSectorRaw(fatStart + candidate / sd.FAT_ENTRIES_PER_SECTOR, @dirSectorBuf) <> sd.SUCCESS
             quit
         repeat
             if (LONG[@dirSectorBuf + (candidate // sd.FAT_ENTRIES_PER_SECTOR) * 4] & sd.FAT32_ENTRY_MASK) == 0
@@ -2460,17 +3099,26 @@ PRI dotDotCluster(dirSec) : clstr
         if sfnMatches(@dirSectorBuf + sd.DIR_ENTRY_SIZE, @sfnDotDot)
             clstr := (WORD[@dirSectorBuf + sd.DIR_ENTRY_SIZE + sd.DE_CLUS_HI_OFFSET] << 16) | WORD[@dirSectorBuf + sd.DIR_ENTRY_SIZE + sd.DE_CLUS_LO_OFFSET]
 
-PRI slotHolds(sctr, entryOfs, pSfn) : bMatch
-' Whether one directory slot, read raw from the card, holds a live entry with this name.
+PRI slotHolds(sctr, entryOfs, pSfn) : slotState
+' What one directory slot, read raw from the card, holds. The three answers are different
+' things and a caller compares against the one it wants: a slot that was read and holds
+' something else is not a sector that could not be read.
 '
 ' @param sctr - The directory sector
 ' @param entryOfs - Byte offset of the slot within the sector
 ' @param pSfn - Pointer to the expected 11-byte space-padded SFN
-' @returns bMatch - TRUE when the slot holds a live entry with that name
+' @returns slotState - SLOT_NAMED for a live entry with that name, SLOT_NOT_NAMED for any other slot
+'                      that was read, SLOT_UNREAD when the sector could not be read
 
-    bMatch := false
+    slotState := SLOT_UNREAD
     if sd.readSectorRaw(sctr, @dirSectorBuf) == sd.SUCCESS
-        bMatch := (BYTE[@dirSectorBuf + entryOfs] <> sd.DIR_ENTRY_DELETED) AND sfnMatches(@dirSectorBuf + entryOfs, pSfn)
+        if (BYTE[@dirSectorBuf + entryOfs] <> sd.DIR_ENTRY_DELETED) AND sfnMatches(@dirSectorBuf + entryOfs, pSfn)
+            slotState := SLOT_NAMED
+        else
+            slotState := SLOT_NOT_NAMED
+            debug("  slot at sector ", udec_(sctr), " offset ", udec_(entryOfs), ": first byte ", uhex_byte_(BYTE[@dirSectorBuf + entryOfs]), ", name [", lstr_(@dirSectorBuf + entryOfs, sd.SFN_TOTAL_LEN), "], wanted [", lstr_(pSfn, sd.SFN_TOTAL_LEN), "]")
+    else
+        debug("  slot at sector ", udec_(sctr), " offset ", udec_(entryOfs), ":", zstr_(@rTheSectorNotRead))
 
 PRI findEntryOffset(sctr, pSfn) : entryOfs | slotOfs
 ' Find a live entry by name in one directory sector, read raw from the card. The sector
@@ -2478,7 +3126,8 @@ PRI findEntryOffset(sctr, pSfn) : entryOfs | slotOfs
 '
 ' @param sctr - The directory sector
 ' @param pSfn - Pointer to the expected 11-byte space-padded SFN
-' @returns entryOfs - Byte offset of the entry within the sector, -1 when it is not there
+' @returns entryOfs - Byte offset of the entry within the sector, -1 when it is not there, -2 when
+'                     the sector could not be read: a failed read is not an absent entry
 ' @local slotOfs - Byte offset of the slot under inspection
 
     entryOfs := -1
@@ -2489,6 +3138,394 @@ PRI findEntryOffset(sctr, pSfn) : entryOfs | slotOfs
             if BYTE[@dirSectorBuf + slotOfs] <> sd.DIR_ENTRY_DELETED AND sfnMatches(@dirSectorBuf + slotOfs, pSfn)
                 entryOfs := slotOfs
                 quit
+    else
+        entryOfs := -2
+        debug(zstr_(@rFindEntrySector), " ", udec_(sctr), " ", zstr_(@rCouldNotBeRead))
+
+PRI rawEntrySlot(firstSec, secCount, pSfn) : slotIdx | sctrIdx, slotOfs, firstByte
+' Find a live entry by name in the first secCount sectors of a directory, read raw from the
+' card, stopping at the first end marker as a directory search does. The sector holding the
+' entry stays in dirSectorBuf.
+'
+' @param firstSec - The directory's first sector
+' @param secCount - Sectors to search
+' @param pSfn - Pointer to the expected 11-byte space-padded SFN
+' @returns slotIdx - Slot index counted from the first sector (16 to a sector), -1 when the name is
+'                    not there, -2 when a sector could not be read
+' @local sctrIdx - Sector index within the search
+' @local slotOfs - Byte offset of the slot under inspection
+' @local firstByte - That slot's first byte
+
+    slotIdx := -1
+    firstByte := 1
+    repeat sctrIdx from 0 to secCount - 1
+        if sd.readSectorRaw(firstSec + sctrIdx, @dirSectorBuf) <> sd.SUCCESS
+            slotIdx := -2
+            debug("  raw scan: sector ", udec_(firstSec + sctrIdx), " ", zstr_(@rCouldNotBeRead))
+            quit
+        repeat slotOfs from 0 to sd.LAST_DIR_ENTRY_OFFSET step sd.DIR_ENTRY_SIZE
+            firstByte := BYTE[@dirSectorBuf + slotOfs]
+            if firstByte == 0
+                quit
+            if firstByte <> sd.DIR_ENTRY_DELETED AND sfnMatches(@dirSectorBuf + slotOfs, pSfn)
+                slotIdx := sctrIdx * sd.DIR_ENTRIES_PER_SECTOR + slotOfs / sd.DIR_ENTRY_SIZE
+                quit
+        if slotIdx <> -1 OR firstByte == 0
+            quit
+
+PRI rawHas(firstSec, pSfn) : bFound | slotIdx
+' Whether a live entry with this name is in the first cluster of a directory, read raw from
+' the card. A name that is not there, and a sector that could not be read, are told apart in
+' the line printed when it is not found.
+'
+' @param firstSec - The directory's first sector
+' @param pSfn - Pointer to the expected 11-byte space-padded SFN
+' @returns bFound - TRUE when the entry is there
+' @local slotIdx - The slot rawEntrySlot() found, or why it did not
+
+    slotIdx := rawEntrySlot(firstSec, bpbSecPerClus, pSfn)
+    bFound := (slotIdx >= 0)
+    ifnot bFound
+        debug(zstr_(@rRawScanFrom), " ", udec_(firstSec), " for [", lstr_(pSfn, sd.SFN_TOTAL_LEN), "]: ", sdec_(slotIdx))
+
+PRI rawEntryAttr(firstSec, pSfn) : attrByte | slotIdx
+' The attribute byte of a live entry in the first cluster of a directory, read raw from the card.
+'
+' @param firstSec - The directory's first sector
+' @param pSfn - Pointer to the expected 11-byte space-padded SFN
+' @returns attrByte - The attribute byte, -1 when the name is not there, -2 when a sector could not be read
+' @local slotIdx - The slot rawEntrySlot() found, or why it did not
+
+    slotIdx := rawEntrySlot(firstSec, bpbSecPerClus, pSfn)
+    attrByte := slotIdx
+    if slotIdx >= 0
+        attrByte := BYTE[@dirSectorBuf + (slotIdx // sd.DIR_ENTRIES_PER_SECTOR) * sd.DIR_ENTRY_SIZE + sd.DE_ATTR_OFFSET]
+    else
+        debug(zstr_(@rRawScanFrom), " ", udec_(firstSec), " for [", lstr_(pSfn, sd.SFN_TOTAL_LEN), "]: ", sdec_(slotIdx))
+
+PRI dotCluster(dirSec) : clstr
+' The cluster a directory's '.' entry names, read raw from the directory's first sector.
+'
+' @param dirSec - First sector of the directory
+' @returns clstr - The cluster the '.' entry names, or -1 when the sector cannot be read or its
+'                  first slot is not '.'
+
+    clstr := -1
+    if sd.readSectorRaw(dirSec, @dirSectorBuf) == sd.SUCCESS
+        if sfnMatches(@dirSectorBuf, @sfnDot)
+            clstr := (WORD[@dirSectorBuf + sd.DE_CLUS_HI_OFFSET] << 16) | WORD[@dirSectorBuf + sd.DE_CLUS_LO_OFFSET]
+
+PRI cwdMatchesDot() : bOk | dirSec, dotClstr, expectSec
+' Whether the working directory's first sector, as the driver holds it, is the first sector of
+' the cluster that directory's own '.' entry names. The '.' is read raw from the card and the
+' sector is worked out from the boot sector's geometry, so neither side is the driver's.
+'
+' @returns bOk - TRUE when the two agree
+' @local dirSec - The driver's working-directory sector
+' @local dotClstr - The cluster the raw '.' entry names, -1 when there is none
+' @local expectSec - That cluster's first sector
+
+    dirSec := sd.debugGetDirSec()
+    dotClstr := dotCluster(dirSec)
+    expectSec := clusterFirstSector(dotClstr, bpbDataSec, bpbSecPerClus)
+    bOk := (dotClstr >= sd.ROOT_CLUSTER AND dirSec == expectSec)
+    ifnot bOk
+        debug(zstr_(@rWorkingDirDriver), " ", udec_(dirSec), ",", zstr_(@rItsRawDotNames), " ", sdec_(dotClstr), " = sector ", udec_(expectSec))
+
+PRI cwdIsRoot() : bOk | dirSec, rootSec
+' Whether the working directory is the root: the driver's working-directory sector against the
+' root's first sector from the boot sector. The driver's own root getter is read beside it and a
+' disagreement is printed.
+'
+' @returns bOk - TRUE when the working directory is the root
+' @local dirSec - The driver's working-directory sector
+' @local rootSec - The root's first sector
+
+    dirSec := sd.debugGetDirSec()
+    rootSec := geomRootSec()
+    bOk := (dirSec == rootSec)
+    ifnot bOk
+        debug(zstr_(@rWorkingDirDriver), " ", udec_(dirSec), ", the root's is ", udec_(rootSec))
+
+PRI handleOk(handle, pLabel) : bOk
+' Whether a file call returned a handle. A negative return is an error code, and the bare
+' comparison with zero would lose which one.
+'
+' @param handle - What a create or open call returned
+' @param pLabel - Pointer to the call's name, for the line printed on failure
+' @returns bOk - TRUE when handle is a handle
+
+    bOk := (handle >= 0)
+    ifnot bOk
+        debug("  ", zstr_(pLabel), " returned ", sdec_(handle))
+
+PRI writeAndClose(handle, pText, byteCount) : bOk | bytesWritten, closeStatus
+' Write byteCount bytes through a handle and close it. The count written and the close status
+' are both kept: a short write and a failed close are different faults.
+'
+' @param handle - An open write handle
+' @param pText - Pointer to the bytes
+' @param byteCount - Bytes to write
+' @returns bOk - TRUE when every byte was written and the close succeeded
+' @local bytesWritten - What writeHandle() returned
+' @local closeStatus - What closeFileHandle() returned
+
+    bytesWritten := sd.writeHandle(handle, pText, byteCount)
+    closeStatus := sd.closeFileHandle(handle)
+    bOk := (bytesWritten == byteCount AND closeStatus == sd.SUCCESS)
+    ifnot bOk
+        debug("  write of ", udec_(byteCount), " ", zstr_(@rBytesReturned), " ", sdec_(bytesWritten), ",", zstr_(@rCloseReturned), " ", sdec_(closeStatus))
+
+PRI readBack(handle, pExpected, byteCount) : bOk | bytesRead
+' Read byteCount bytes through a handle into readBuf and close it. A short read and wrong bytes
+' are both printed with the count that came back.
+'
+' @param handle - An open read handle
+' @param pExpected - Pointer to the bytes the file should hold
+' @param byteCount - Bytes to read, at most the size of readBuf
+' @returns bOk - TRUE when exactly byteCount bytes came back and they equal pExpected
+' @local bytesRead - What readHandle() returned
+
+    bytefill(@readBuf, 0, 32)
+    utils.initGuard(@readBuf_guard)
+    bytesRead := sd.readHandle(handle, @readBuf, byteCount)
+    utils.checkGuard(@readBuf_guard, @"readBuf guard")
+    sd.closeFileHandle(handle)
+    bOk := (bytesRead == byteCount AND utils.bytesEqual(@readBuf, pExpected, byteCount))
+    ifnot bOk
+        debug("  read back ", sdec_(bytesRead), " of ", udec_(byteCount), " ", zstr_(@rBytesFirstByte), " ", uhex_byte_(BYTE[@readBuf]), " (expected ", uhex_byte_(BYTE[pExpected]), ")")
+
+PRI sectorAllEquals(sctr, expectByte) : bAll | idx
+' Whether every byte of one sector, read raw from the card, is the same value.
+'
+' @param sctr - The sector
+' @param expectByte - The value every byte should hold
+' @returns bAll - TRUE when the sector was read and every byte equals expectByte
+' @local idx - Byte index
+
+    bAll := false
+    if sd.readSectorRaw(sctr, @dirSectorBuf) == sd.SUCCESS
+        bAll := true
+        repeat idx from 0 to sd.SECTOR_SIZE - 1
+            if BYTE[@dirSectorBuf + idx] <> expectByte
+                bAll := false
+                debug("  sector ", udec_(sctr), " byte ", udec_(idx), " is ", uhex_byte_(BYTE[@dirSectorBuf + idx]), ", expected ", uhex_byte_(expectByte))
+                quit
+    else
+        debug("  sector ", udec_(sctr), " ", zstr_(@rCouldNotBeRead))
+
+PRI clusterDigest(firstSec, secCount) : digest | sctrIdx, byteIdx
+' A digest of secCount sectors read raw from the card, to tell whether any byte of them changed.
+'
+' @param firstSec - The first sector
+' @param secCount - Sectors to read
+' @returns digest - A 31-bit digest, -1 when a sector could not be read
+' @local sctrIdx - Sector index
+' @local byteIdx - Byte index
+
+    digest := 0
+    repeat sctrIdx from 0 to secCount - 1
+        if sd.readSectorRaw(firstSec + sctrIdx, @dirSectorBuf) <> sd.SUCCESS
+            digest := -1
+            quit
+        repeat byteIdx from 0 to sd.SECTOR_SIZE - 1
+            digest := (digest << 5) + (digest >> 27) + BYTE[@dirSectorBuf + byteIdx] + 1
+    if digest <> -1
+        digest &= $7FFF_FFFF
+
+PRI rootSlotsAsSaved(rootSec, secPerClus) : bOk | sctrIdx, slotOfs, slotIdx, expectByte
+' Whether the first byte of every slot of the root's first cluster, read raw from the card, is
+' what rawFillRootToLastSlot() saved: the saved byte before the first end marker, $00 from the
+' marker on, where restoreRootSlots() puts it back. The first slot that differs is printed.
+'
+' @param rootSec - The root directory's first sector
+' @param secPerClus - Sectors per cluster
+' @returns bOk - TRUE when every slot reads as saved
+' @local sctrIdx - Sector index within the cluster
+' @local slotOfs - Byte offset of the slot within the sector
+' @local slotIdx - Slot index within the cluster
+' @local expectByte - The first byte the slot should hold
+
+    bOk := true
+    repeat sctrIdx from 0 to secPerClus - 1
+        if sd.readSectorRaw(rootSec + sctrIdx, @dirSectorBuf) <> sd.SUCCESS
+            bOk := false
+            debug("  root sector ", udec_(rootSec + sctrIdx), " ", zstr_(@rCouldNotBeRead))
+            quit
+        repeat slotOfs from 0 to sd.LAST_DIR_ENTRY_OFFSET step sd.DIR_ENTRY_SIZE
+            slotIdx := sctrIdx * sd.DIR_ENTRIES_PER_SECTOR + slotOfs / sd.DIR_ENTRY_SIZE
+            expectByte := 0
+            if slotIdx < rootFirstZero
+                expectByte := rootSlotSave[slotIdx]
+            if BYTE[@dirSectorBuf + slotOfs] <> expectByte
+                bOk := false
+                debug("  root slot ", udec_(slotIdx), " first byte is ", uhex_byte_(BYTE[@dirSectorBuf + slotOfs]), ", saved ", uhex_byte_(expectByte))
+                quit
+        ifnot bOk
+            quit
+
+PRI fsInfoSignaturesHold() : bOk
+' Whether the sector now in dirSectorBuf carries the FSInfo lead and structure signatures.
+'
+' @returns bOk - TRUE when both are there
+
+    bOk := (LONG[@dirSectorBuf] == sd.FSINFO_LEAD_SIG AND LONG[@dirSectorBuf + FSI_STRUCT_SIG_OFFSET] == sd.FSINFO_STRUCT_SIG)
+    ifnot bOk
+        debug(zstr_(@rNotFsInfoLead), " ", uhex_long_(LONG[@dirSectorBuf]), ", structure ", uhex_long_(LONG[@dirSectorBuf + FSI_STRUCT_SIG_OFFSET]))
+
+PRI dotsPresent(dirSec) : bOk
+' Whether a sector holds a directory's '.' and '..' entries as its first two slots, read raw
+' from the card.
+'
+' @param dirSec - The sector
+' @returns bOk - TRUE when the sector was read and both slots are there
+
+    bOk := false
+    if sd.readSectorRaw(dirSec, @dirSectorBuf) == sd.SUCCESS
+        bOk := (sfnMatches(@dirSectorBuf, @sfnDot) AND sfnMatches(@dirSectorBuf + sd.DIR_ENTRY_SIZE, @sfnDotDot))
+    ifnot bOk
+        debug("  sector ", udec_(dirSec), " ", zstr_(@rNotStartDots))
+
+PRI readBpb() : bOk | partLba, spcByte, reservedCnt, fatCnt, fatSzCnt, totalSecs, rootClstr, fsiOfs
+' Read the volume's geometry from the card's own sectors, past every driver cache, writing
+' nothing: the first partition's first sector from the partition table in sector 0, then that
+' boot sector's fields. The results are the bpb values every raw write is checked against and
+' every expectation is taken from. Both sectors must carry the boot signature and every field
+' must be one a FAT32 volume has. A card with no partition table is not read, and the suite
+' stops with a named setup failure.
+'
+' @returns bOk - TRUE when the geometry was read and is usable
+' @local partLba - The boot sector's address
+' @local spcByte - Sectors per cluster
+' @local reservedCnt - Reserved sectors before the first FAT
+' @local fatCnt - Number of FATs
+' @local fatSzCnt - Sectors in one FAT
+' @local totalSecs - Sectors in the volume
+' @local rootClstr - The root directory's first cluster
+' @local fsiOfs - FSInfo's sector, counted from the boot sector
+
+    bOk := false
+    bpbReady := FALSE
+    utils.initGuard(@dirSectorBuf_guard)
+    if sd.readSectorRaw(0, @dirSectorBuf) == sd.SUCCESS
+        if WORD[@dirSectorBuf + sd.BOOT_SIG_OFFSET] == sd.BOOT_SIGNATURE
+            partLba := LONG[@dirSectorBuf + sd.MBR_PART_LBA_OFFSET]
+            if partLba +> 0 AND sd.readSectorRaw(partLba, @dirSectorBuf) == sd.SUCCESS
+                if WORD[@dirSectorBuf + sd.BOOT_SIG_OFFSET] == sd.BOOT_SIGNATURE AND WORD[@dirSectorBuf + BPB_BYTES_PER_SEC_OFFSET] == sd.SECTOR_SIZE
+                    spcByte := BYTE[@dirSectorBuf + BPB_SEC_PER_CLUS_OFFSET]
+                    reservedCnt := WORD[@dirSectorBuf + BPB_RESERVED_OFFSET]
+                    fatCnt := BYTE[@dirSectorBuf + BPB_NUM_FATS_OFFSET]
+                    fatSzCnt := LONG[@dirSectorBuf + BPB_FAT_SZ32_OFFSET]
+                    totalSecs := LONG[@dirSectorBuf + BPB_TOT_SEC32_OFFSET]
+                    rootClstr := LONG[@dirSectorBuf + BPB_ROOT_CLUS_OFFSET]
+                    fsiOfs := WORD[@dirSectorBuf + BPB_FSINFO_OFFSET]
+                    bOk := (spcByte > 0 AND reservedCnt > 0 AND fatCnt > 0 AND fatSzCnt > 0 AND totalSecs +> 0 AND rootClstr +>= sd.ROOT_CLUSTER)
+                    if bOk
+                        bpbVbrSec := partLba
+                        bpbSecPerClus := spcByte
+                        bpbFatSec := partLba + reservedCnt
+                        bpbSecPerFat := fatSzCnt
+                        bpbDataSec := bpbFatSec + fatCnt * fatSzCnt
+                        bpbRootClus := rootClstr
+                        bpbRootSec := bpbDataSec + (rootClstr - sd.ROOT_CLUSTER) * spcByte
+                        bpbVolEnd := partLba + totalSecs
+                        bpbFsiSec := partLba + fsiOfs
+                        bpbTotClus := (totalSecs - reservedCnt - fatCnt * fatSzCnt) / spcByte
+                        bpbReady := TRUE
+    debug(zstr_(@rGeomFromBoot), " ", udec_(bpbVbrSec), ", ", udec_(bpbSecPerClus), " ", zstr_(@rSecClusFat1), " ", udec_(bpbFatSec), ", ", udec_(bpbSecPerFat), " ", zstr_(@rSecFatData), " ", udec_(bpbDataSec), ", root ", udec_(bpbRootSec), ",", zstr_(@rVolumeEnds), " ", udec_(bpbVolEnd), ", ", udec_(bpbTotClus), " clusters")
+    utils.checkGuard(@dirSectorBuf_guard, @"dirSectorBuf guard")
+
+PRI agreed(pName, getterValue, bpbValue) : agreedValue
+' Compare a driver getter's value with the one the boot sector gives, and print a line when they
+' differ. The boot sector's value is returned, so a getter that read wrong is seen and never used
+' as an address or an expectation, and the disagreement itself decides nothing.
+'
+' @param pName - Pointer to the getter's name
+' @param getterValue - What the getter returned
+' @param bpbValue - What the boot sector gives
+' @returns agreedValue - bpbValue
+
+    agreedValue := bpbValue
+    if getterValue <> bpbValue
+        debug(zstr_(@rGetterMismatch), " ", zstr_(pName), " got ", udec_(getterValue), " bpb ", udec_(bpbValue))
+
+PRI geomSecPerClus() : secPerClus
+' Sectors per cluster from the boot sector; the driver's getter is compared with it.
+'
+' @returns secPerClus - Sectors per cluster
+
+    secPerClus := agreed(@"sectorsPerCluster", sd.sectorsPerCluster(), bpbSecPerClus)
+
+PRI geomDataSec() : dataSec
+' The first sector of cluster 2 from the boot sector; the driver's getter is compared with it.
+'
+' @returns dataSec - The data area's first sector
+
+    dataSec := agreed(@"debugGetDataSec", sd.debugGetDataSec(), bpbDataSec)
+
+PRI geomRootSec() : rootSec
+' The root directory's first sector from the boot sector; the driver's getter is compared with it.
+'
+' @returns rootSec - The root's first sector
+
+    rootSec := agreed(@"debugGetRootSec", sd.debugGetRootSec(), bpbRootSec)
+
+PRI geomFatSec() : fatSec
+' FAT1's first sector from the boot sector; the driver's getter is compared with it.
+'
+' @returns fatSec - FAT1's first sector
+
+    fatSec := agreed(@"debugGetFatSec", sd.debugGetFatSec(), bpbFatSec)
+
+PRI geomSecPerFat() : secPerFat
+' Sectors in one FAT from the boot sector; the driver's getter is compared with it.
+'
+' @returns secPerFat - Sectors in one FAT
+
+    secPerFat := agreed(@"debugGetSecPerFat", sd.debugGetSecPerFat(), bpbSecPerFat)
+
+PRI geomTotalClusters() : totalClstrs
+' The volume's data clusters from the boot sector; the driver's getter is compared with it.
+'
+' @returns totalClstrs - Data clusters in the volume
+
+    totalClstrs := agreed(@"debugGetTotalClusters", sd.debugGetTotalClusters(), bpbTotClus)
+
+PRI rawWriteGuarded(sctr, pBuf, firstSec, endSec) : status
+' The one place this suite writes a sector raw. The sector must lie in the range the caller
+' expects it in, [firstSec, endSec), a range taken from the boot sector's geometry; outside it,
+' or before the geometry was read, nothing is written and the sector and the range are printed.
+' The caller scores a refusal as a failure.
+'
+' @param sctr - The sector to write
+' @param pBuf - Pointer to its 512 bytes
+' @param firstSec - First sector the write may address
+' @param endSec - One past the last sector the write may address
+' @returns status - The write's own code, or E_INVALID_PARAM when it was refused
+
+    status := sd.E_INVALID_PARAM
+    if bpbReady AND sctr +>= firstSec AND sctr +< endSec
+        status := sd.writeSectorRaw(sctr, pBuf)
+    else
+        debug(zstr_(@rRawWriteRefused), " ", udec_(sctr), " is outside ", udec_(firstSec), " to ", udec_(endSec - 1))
+
+PRI writeDataSector(sctr, pBuf) : status
+' Write a directory or file sector raw: it must lie in the volume's data area.
+'
+' @param sctr - The sector to write
+' @param pBuf - Pointer to its 512 bytes
+' @returns status - rawWriteGuarded()'s code
+
+    status := rawWriteGuarded(sctr, pBuf, bpbDataSec, bpbVolEnd)
+
+PRI writeFatSector(sctr, pBuf) : status
+' Write a FAT sector raw: it must lie in the two FATs, between the reserved area and the data area.
+'
+' @param sctr - The sector to write
+' @param pBuf - Pointer to its 512 bytes
+' @returns status - rawWriteGuarded()'s code
+
+    status := rawWriteGuarded(sctr, pBuf, bpbFatSec, bpbDataSec)
 
 PRI stampFillEntry(pEntry)
 ' Stamp one synthetic occupied directory entry: an empty file XCFILL.TMP (attribute
@@ -2506,25 +3543,29 @@ PRI rawFillToLastSlot(dirSec, secPerClus) : bOk | sctrIdx, slotOfs
 ' slot. Raw writes go through the driver's writeSector, which drops every cache tier
 ' holding these sectors.
 '
+' Nothing is written unless the first sector holds '.' and '..' as read raw, so a working
+' directory that is not the directory the caller meant cannot be filled.
+'
 ' @param dirSec - First sector of the directory
 ' @param secPerClus - Sectors per cluster
-' @returns bOk - TRUE only if every raw read and write succeeded
+' @returns bOk - TRUE only if the sector held '.' and '..' and every raw read and write succeeded
 ' @local sctrIdx - Sector index within the cluster
 ' @local slotOfs - Byte offset of the slot within the sector
 
-    bOk := true
-    repeat sctrIdx from 0 to secPerClus - 1
-        if sctrIdx == 0
-            bOk := (sd.readSectorRaw(dirSec, @dirSectorBuf) == sd.SUCCESS)
-        else
-            bytefill(@dirSectorBuf, 0, sd.SECTOR_SIZE)
-        if bOk
-            repeat slotOfs from 0 to sd.LAST_DIR_ENTRY_OFFSET step sd.DIR_ENTRY_SIZE
-                if (sctrIdx > 0 OR slotOfs >= DOT_ENTRIES_BYTES) AND (sctrIdx < secPerClus - 1 OR slotOfs < sd.LAST_DIR_ENTRY_OFFSET)
-                    stampFillEntry(@dirSectorBuf + slotOfs)
-            bOk := (sd.writeSectorRaw(dirSec + sctrIdx, @dirSectorBuf) == sd.SUCCESS)
-        if NOT bOk
-            quit
+    bOk := dotsPresent(dirSec)
+    if bOk
+        repeat sctrIdx from 0 to secPerClus - 1
+            if sctrIdx == 0
+                bOk := (sd.readSectorRaw(dirSec, @dirSectorBuf) == sd.SUCCESS)
+            else
+                bytefill(@dirSectorBuf, 0, sd.SECTOR_SIZE)
+            if bOk
+                repeat slotOfs from 0 to sd.LAST_DIR_ENTRY_OFFSET step sd.DIR_ENTRY_SIZE
+                    if (sctrIdx > 0 OR slotOfs >= DOT_ENTRIES_BYTES) AND (sctrIdx < secPerClus - 1 OR slotOfs < sd.LAST_DIR_ENTRY_OFFSET)
+                        stampFillEntry(@dirSectorBuf + slotOfs)
+                bOk := (writeDataSector(dirSec + sctrIdx, @dirSectorBuf) == sd.SUCCESS)
+            if NOT bOk
+                quit
 
 PRI rawWipeFirstCluster(dirSec, secPerClus) | sctrIdx
 ' Zero every slot of a directory's first cluster after '.' and '..', by raw sector writes,
@@ -2535,20 +3576,23 @@ PRI rawWipeFirstCluster(dirSec, secPerClus) | sctrIdx
 ' @param dirSec - First sector of the directory
 ' @param secPerClus - Sectors per cluster
 ' Refuses the root: every caller passes the working directory's sector, and a cd that failed
-' would leave that sector the root's.
+' would leave that sector the root's. It also refuses any sector that does not start with '.'
+' and '..' as read raw, and a sector outside the data area.
 '
 ' @local sctrIdx - Sector index within the cluster
 
-    if dirSec == sd.debugGetRootSec()
-        debug("  rawWipeFirstCluster: refused, the sector given is the root's")
-        return
-    if sd.readSectorRaw(dirSec, @dirSectorBuf) == sd.SUCCESS
-        bytefill(@dirSectorBuf + DOT_ENTRIES_BYTES, 0, sd.SECTOR_SIZE - DOT_ENTRIES_BYTES)
-        sd.writeSectorRaw(dirSec, @dirSectorBuf)
-    if secPerClus > 1
-        bytefill(@dirSectorBuf, 0, sd.SECTOR_SIZE)
-        repeat sctrIdx from 1 to secPerClus - 1
-            sd.writeSectorRaw(dirSec + sctrIdx, @dirSectorBuf)
+    if dirSec == geomRootSec()
+        debug(zstr_(@rWipeRefusedRoot))
+    elseif dotsPresent(dirSec)
+        if sd.readSectorRaw(dirSec, @dirSectorBuf) == sd.SUCCESS
+            bytefill(@dirSectorBuf + DOT_ENTRIES_BYTES, 0, sd.SECTOR_SIZE - DOT_ENTRIES_BYTES)
+            writeDataSector(dirSec, @dirSectorBuf)
+        if secPerClus > 1
+            bytefill(@dirSectorBuf, 0, sd.SECTOR_SIZE)
+            repeat sctrIdx from 1 to secPerClus - 1
+                writeDataSector(dirSec + sctrIdx, @dirSectorBuf)
+    else
+        debug(zstr_(@rWipeRefusedSector), " ", udec_(dirSec), " ", zstr_(@rNotDirFirstSector))
 
 PRI saveFat1() | copyIdx
 ' Keep FAT[1] from both FATs, read raw while the volume is mounted, and where the FATs start,
@@ -2575,16 +3619,16 @@ PRI restoreFat1() | copyIdx
     ifnot bFat1Found
         return
     if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) <> sd.SUCCESS
-        debug("  restoreFat1: the card did not start in raw mode; FAT[1] left as the last unmount wrote it")
+        debug(zstr_(@rRestoreNotRaw))
         return
     repeat copyIdx from 0 to 1
         if sd.readSectorRaw(fatSecFound + copyIdx * secPerFatFound, @dirSectorBuf) == sd.SUCCESS
             if LONG[@dirSectorBuf + sd.FAT1_CELL_OFFSET] <> fat1Found[copyIdx]
                 LONG[@dirSectorBuf + sd.FAT1_CELL_OFFSET] := fat1Found[copyIdx]
-                if sd.writeSectorRaw(fatSecFound + copyIdx * secPerFatFound, @dirSectorBuf) <> sd.SUCCESS
-                    debug("  restoreFat1: write of FAT", udec_(copyIdx + 1), "'s first sector failed")
+                if rawWriteGuarded(fatSecFound + copyIdx * secPerFatFound, @dirSectorBuf, bpbFatSec, bpbDataSec) <> sd.SUCCESS
+                    debug(zstr_(@rRestoreWriteOfFA), "T", udec_(copyIdx + 1), "'", zstr_(@rSFirstSectorFailed))
         else
-            debug("  restoreFat1: read of FAT", udec_(copyIdx + 1), "'s first sector failed")
+            debug(zstr_(@rRestoreReadOfFA), "T", udec_(copyIdx + 1), "'", zstr_(@rSFirstSectorFailed))
 
 PRI rawFillRootToLastSlot(rootSec, secPerClus) : bOk | sctrIdx, slotOfs, slotIdx, lastIdx
 ' Occupy every FREE slot of the root's first cluster except its last, by raw sector
@@ -2629,7 +3673,7 @@ PRI rawFillRootToLastSlot(rootSec, secPerClus) : bOk | sctrIdx, slotOfs, slotIdx
                 slotIdx := sctrIdx * sd.DIR_ENTRIES_PER_SECTOR + slotOfs / sd.DIR_ENTRY_SIZE
                 if slotIdx < lastIdx AND (slotIdx >= rootFirstZero OR rootSlotSave[slotIdx] == sd.DIR_ENTRY_DELETED)
                     stampFillEntry(@dirSectorBuf + slotOfs)
-            if sd.writeSectorRaw(rootSec + sctrIdx, @dirSectorBuf) <> sd.SUCCESS
+            if rawWriteGuarded(rootSec + sctrIdx, @dirSectorBuf, bpbRootSec, bpbRootSec + bpbSecPerClus) <> sd.SUCCESS
                 bOk := false
                 quit
 
@@ -2657,7 +3701,7 @@ PRI restoreRootSlots(rootSec, secPerClus) : bOk | sctrIdx, slotOfs, slotIdx
                 bytefill(@dirSectorBuf + slotOfs, 0, sd.DIR_ENTRY_SIZE)
             elseif rootSlotSave[slotIdx] == sd.DIR_ENTRY_DELETED
                 BYTE[@dirSectorBuf + slotOfs] := sd.DIR_ENTRY_DELETED
-        if sd.writeSectorRaw(rootSec + sctrIdx, @dirSectorBuf) <> sd.SUCCESS
+        if rawWriteGuarded(rootSec + sctrIdx, @dirSectorBuf, bpbRootSec, bpbRootSec + bpbSecPerClus) <> sd.SUCCESS
             bOk := false
             quit
     rootSaved := false
@@ -2682,9 +3726,9 @@ PRI rawDeleteRootFakes(rootSec, secPerClus) | sctrIdx, slotOfs, bChanged
                     BYTE[@dirSectorBuf + slotOfs] := sd.DIR_ENTRY_DELETED
                     bChanged := true
             if bChanged
-                sd.writeSectorRaw(rootSec + sctrIdx, @dirSectorBuf)
+                rawWriteGuarded(rootSec + sctrIdx, @dirSectorBuf, bpbRootSec, bpbRootSec + bpbSecPerClus)
 
-PRI runLfnGroup() | secPerClus, dirSec, freeBefore, status, bMade, bPlanted, handle, bRemoved
+PRI runLfnGroup() | secPerClus, dirSec, freeBefore, status, bMade, bPlanted, bDstHolds, handle, bRemoved
 ' One test group: the long-name (LFN) entries a PC leaves before a file's short entry.
 ' fatgen103 pairs them with the short entry they immediately precede, by ordinal (the last
 ' entry of a set carries $40 or'd with the count, the others count down to 1) and by a checksum
@@ -2700,6 +3744,7 @@ PRI runLfnGroup() | secPerClus, dirSec, freeBefore, status, bMade, bPlanted, han
 ' @local status - API status
 ' @local bMade - A fixture was made
 ' @local bPlanted - A set was planted
+' @local bDstHolds - LFNDST's first cluster holds the moved file's entry
 ' @local handle - File handle
 ' @local bRemoved - The cluster test's directory was removed
 
@@ -2707,7 +3752,7 @@ PRI runLfnGroup() | secPerClus, dirSec, freeBefore, status, bMade, bPlanted, han
 
     sd.changeDirectory(@"/")
     cleanupLfnItems()
-    secPerClus := sd.sectorsPerCluster()
+    secPerClus := geomSecPerClus()
     freeBefore := sd.freeSpace()
 
     utils.startTest(@"The checksum routine gives the values worked by hand from the specification's ChkSum()")
@@ -2748,14 +3793,14 @@ PRI runLfnGroup() | secPerClus, dirSec, freeBefore, status, bMade, bPlanted, han
     utils.evaluateSubValue(sd.rename(@lfTwoName, @lfNewName), @"rename() of the file", sd.SUCCESS)
     utils.evaluateSubValueHex(slotByte0(dirSec, 5), @"first long-name entry's first byte", sd.DIR_ENTRY_DELETED)
     utils.evaluateSubValueHex(slotByte0(dirSec, 6), @"second long-name entry's first byte", sd.DIR_ENTRY_DELETED)
-    utils.evaluateSubBool(slotHolds(dirSec, 7 * sd.DIR_ENTRY_SIZE, @sfnLfNew), @"the short entry holds the new name", true)
+    utils.evaluateSubValue(slotHolds(dirSec, 7 * sd.DIR_ENTRY_SIZE, @sfnLfNew), @"the short entry holds the new name", SLOT_NAMED)
     utils.showSubTestResults()
     utils.setCheckCountPerTest(1)
     sd.deleteFile(@lfNewName)
 
     ' ---- moveFile() ----
     utils.startTest(@"moveFile() deletes the source's long-name entries with its short entry")
-    utils.setCheckCountPerTest(6)
+    utils.setCheckCountPerTest(7)
     bPlanted := plantSet(dirSec, 8, $42, $01, 0, @sfnLfThr, true)
     utils.evaluateSubBool(bPlanted, @"two long-name entries and their short entry planted", true)
     utils.evaluateSubValue(sd.moveFile(@lfThrName, @lfDstPath), @"moveFile() of the file", sd.SUCCESS)
@@ -2763,9 +3808,18 @@ PRI runLfnGroup() | secPerClus, dirSec, freeBefore, status, bMade, bPlanted, han
     utils.evaluateSubValueHex(slotByte0(dirSec, 9), @"second long-name entry's first byte", sd.DIR_ENTRY_DELETED)
     utils.evaluateSubValueHex(slotByte0(dirSec, 10), @"source short entry's first byte", sd.DIR_ENTRY_DELETED)
     handle := sd.openFileRead(@lfThrDstPath)
-    utils.evaluateSubBool(handle >= 0, @"the file opens in the destination", true)
+    utils.evaluateSubBool(handleOk(handle, @"openFileRead() of the moved file"), @"the file opens in the destination", true)
     if handle >= 0
         sd.closeFileHandle(handle)
+    ' The destination's own first cluster, read raw, holds the short entry; the working directory
+    ' is put back to LFNDIR, whose first sector is dirSec, before the later checks use it
+    bDstHolds := false
+    if sd.changeDirectory(@lfDstPath) == sd.SUCCESS
+        bDstHolds := rawHas(sd.debugGetDirSec(), @sfnLfThr)
+    status := sd.changeDirectory(@lfDirPath)
+    if status <> sd.SUCCESS OR sd.debugGetDirSec() <> dirSec
+        debug(zstr_(@rLfndirNotReentered), " ", sdec_(status))
+    utils.evaluateSubBool(bDstHolds, @"LFNTHR.TXT's entry is in LFNDST (raw)", true)
     utils.showSubTestResults()
     utils.setCheckCountPerTest(1)
     sd.deleteFile(@lfThrDstPath)
@@ -2794,25 +3848,26 @@ PRI runLfnGroup() | secPerClus, dirSec, freeBefore, status, bMade, bPlanted, han
     utils.setCheckCountPerTest(1)
 
     ' ---- a set that runs from one sector into the next ----
-    utils.startTest(@"deleteFile() marks a set of long-name entries that runs from one sector into the next")
-    utils.setCheckCountPerTest(6)
-    bPlanted := false
-    if secPerClus >= 2                                  ' slots 15 to 17 are the last of sector 0 and the first two of sector 1
-        ' Slot 14 still holds the zero byte of a fresh directory, which ends it: nothing
-        ' behind it would be listed. A deleted entry there keeps the sets planted so far and
-        ' the one below in one unbroken run of used slots.
+    ' A cluster of one sector has no second sector to run into: that is a named setup failure,
+    ' not a check of the delete
+    if utils.requireSetup(secPerClus >= 2, @"SETUP: the cluster has a second sector")
+        utils.startTest(@"deleteFile() marks a set of long-name entries that runs from one sector into the next")
+        utils.setCheckCountPerTest(5)
+        ' Slots 15 to 17 are the last of sector 0 and the first two of sector 1. Slot 14 still holds
+        ' the zero byte of a fresh directory, which ends it: nothing behind it would be listed. A
+        ' deleted entry there keeps the sets planted so far and the one below in one unbroken run
+        ' of used slots.
         buildShort(@sfnLfSec)
         BYTE[@lfEntryBuf] := sd.DIR_ENTRY_DELETED
         bPlanted := plantEntry(dirSec, 14 * sd.DIR_ENTRY_SIZE, @lfEntryBuf)
         bPlanted := plantSet(dirSec, 15, $42, $01, 0, @sfnLfSec, true) AND bPlanted
-    utils.evaluateSubBool(bPlanted, @"the set planted across the sector boundary", true)
-    utils.evaluateSubValue(sd.deleteFile(@lfSecName), @"deleteFile() of the file", sd.SUCCESS)
-    utils.evaluateSubValueHex(slotByte0(dirSec, 15), @"first long-name entry (end of sector 0)", sd.DIR_ENTRY_DELETED)
-    utils.evaluateSubValueHex(slotByte0(dirSec, 16), @"second long-name entry (start of sector 1)", sd.DIR_ENTRY_DELETED)
-    utils.evaluateSubValueHex(slotByte0(dirSec, 17), @"short entry", sd.DIR_ENTRY_DELETED)
-    utils.evaluateSubBool(secPerClus >= 2, @"the cluster has a second sector", true)
-    utils.showSubTestResults()
-    utils.setCheckCountPerTest(1)
+        utils.evaluateSubBool(bPlanted, @"the set planted across the sector boundary", true)
+        utils.evaluateSubValue(sd.deleteFile(@lfSecName), @"deleteFile() of the file", sd.SUCCESS)
+        utils.evaluateSubValueHex(slotByte0(dirSec, 15), @"first long-name entry (end of sector 0)", sd.DIR_ENTRY_DELETED)
+        utils.evaluateSubValueHex(slotByte0(dirSec, 16), @"second long-name entry (start of sector 1)", sd.DIR_ENTRY_DELETED)
+        utils.evaluateSubValueHex(slotByte0(dirSec, 17), @"short entry", sd.DIR_ENTRY_DELETED)
+        utils.showSubTestResults()
+        utils.setCheckCountPerTest(1)
 
     sd.changeDirectory(@"/")
     bRemoved := lfnClusterTest(secPerClus)
@@ -2863,7 +3918,7 @@ PRI runLfnGroup() | secPerClus, dirSec, freeBefore, status, bMade, bPlanted, han
     utils.setCheckCountPerTest(1)
     cleanupLfnItems()
 
-PRI lfnClusterTest(secPerClus) : bRemoved | dirSec, dirClstr, clusterB, secB, lastSec, chk, bMade, bFilled, bGrown, bPlanted, handle, status
+PRI lfnClusterTest(secPerClus) : bRemoved | dirSec, dirClstr, clusterB, secB, lastSec, chk, bCreated, bEntered, bFilled, bGrown, bPlanted, handle, status
 ' A long-name set that runs from the last slot of one directory cluster into the next. The
 ' FAT only links forward, so the delete finds the set by walking the directory from its start.
 ' The directory's first cluster is filled raw to its last slot and a create takes that slot, which
@@ -2879,7 +3934,8 @@ PRI lfnClusterTest(secPerClus) : bRemoved | dirSec, dirClstr, clusterB, secB, la
 ' @local secB - That cluster's first sector
 ' @local lastSec - The last sector of the first cluster
 ' @local chk - The short name's checksum
-' @local bMade - The directory was made and entered
+' @local bCreated - The directory was made
+' @local bEntered - The directory was made and entered
 ' @local bFilled - The first cluster was filled raw
 ' @local bGrown - The create grew the directory
 ' @local bPlanted - The set was planted
@@ -2897,10 +3953,11 @@ PRI lfnClusterTest(secPerClus) : bRemoved | dirSec, dirClstr, clusterB, secB, la
     bFilled := false
     bGrown := false
     bPlanted := false
-    bMade := (sd.newDirectory(@lfXcName) == sd.SUCCESS)
-    if bMade
-        bMade := (sd.changeDirectory(@lfXcName) == sd.SUCCESS)
-    if bMade
+    bCreated := (sd.newDirectory(@lfXcName) == sd.SUCCESS)
+    bEntered := false
+    if bCreated
+        bEntered := (sd.changeDirectory(@lfXcName) == sd.SUCCESS)
+    if bEntered
         dirSec := sd.debugGetDirSec()
         dirClstr := clusterOfDirSector(dirSec, secPerClus)
         lastSec := dirSec + secPerClus - 1
@@ -2916,7 +3973,7 @@ PRI lfnClusterTest(secPerClus) : bRemoved | dirSec, dirClstr, clusterB, secB, la
     utils.evaluateSubBool(bGrown, @"a create into the last slot grew the directory by a cluster", true)
 
     if bGrown
-        secB := clusterFirstSector(clusterB, sd.debugGetDataSec(), secPerClus)
+        secB := clusterFirstSector(clusterB, geomDataSec(), secPerClus)
         chk := lfnSum(@sfnLfXcl)
         buildLfn($42, chk)
         bPlanted := plantEntry(lastSec, sd.LAST_DIR_ENTRY_OFFSET, @lfEntryBuf)
@@ -2939,11 +3996,11 @@ PRI lfnClusterTest(secPerClus) : bRemoved | dirSec, dirClstr, clusterB, secB, la
 
     sd.changeDirectory(@"/")
     bRemoved := false
-    if bMade
+    if bCreated                                         ' made, entered or not: wipeDirectory() wipes only a directory it enters
         wipeDirectory(@lfXcName)
         bRemoved := (sd.deleteFile(@lfXcName) == sd.SUCCESS)
 
-PRI runDirLimitGroup() | secPerClus, dirSec, dirClstr, lastSec, handle, status, bMade, bFilled, bTook, bCell
+PRI runDirLimitGroup() | secPerClus, dirSec, dirClstr, lastSec, handle, status, bCreated, bEntered, bFilled, bTook, bCell
 ' One test group: a directory may not be larger than 65,536 entries (2 MiB, fatgen103). A
 ' directory is larger only when it gains a cluster, and a create gains one only when it takes
 ' the last slot of the last cluster, so the limit is met there: the directory stays as it is,
@@ -2958,7 +4015,8 @@ PRI runDirLimitGroup() | secPerClus, dirSec, dirClstr, lastSec, handle, status, 
 ' @local lastSec - The last sector of that cluster
 ' @local handle - File handle
 ' @local status - API status
-' @local bMade - The directory was made and entered
+' @local bCreated - The directory was made
+' @local bEntered - The directory was made and entered
 ' @local bFilled - The cluster was filled raw
 ' @local bTook - The create into the last slot succeeded
 ' @local bCell - The directory's chain still ends at its first cluster
@@ -2967,7 +4025,9 @@ PRI runDirLimitGroup() | secPerClus, dirSec, dirClstr, lastSec, handle, status, 
 
     sd.changeDirectory(@"/")
     cleanupLfnItems()
-    secPerClus := sd.sectorsPerCluster()
+    secPerClus := geomSecPerClus()
+    ifnot utils.requireSetup(secPerClus > 0, @"SETUP: the volume's sectors per cluster are known")
+        return
 
     utils.startTest(@"A create into the last slot of a directory at its limit leaves the chain alone; the next create returns E_DIR_FULL")
     utils.setCheckCountPerTest(6)
@@ -2977,10 +4037,11 @@ PRI runDirLimitGroup() | secPerClus, dirSec, dirClstr, lastSec, handle, status, 
     bFilled := false
     bTook := false
     bCell := false
-    bMade := (sd.newDirectory(@limDirName) == sd.SUCCESS)
-    if bMade
-        bMade := (sd.changeDirectory(@limDirName) == sd.SUCCESS)
-    if bMade
+    bCreated := (sd.newDirectory(@limDirName) == sd.SUCCESS)
+    bEntered := false
+    if bCreated
+        bEntered := (sd.changeDirectory(@limDirName) == sd.SUCCESS)
+    if bEntered
         dirSec := sd.debugGetDirSec()
         dirClstr := clusterOfDirSector(dirSec, secPerClus)
         lastSec := dirSec + secPerClus - 1
@@ -2998,22 +4059,29 @@ PRI runDirLimitGroup() | secPerClus, dirSec, dirClstr, lastSec, handle, status, 
     status := fatCellOf(1, dirClstr)
     bCell := bFilled AND status +>= sd.FAT32_EOC_MIN AND status +<= sd.FAT32_ENTRY_MASK
     utils.evaluateSubBool(bCell, @"the directory's chain still ends at its first cluster (FAT1, raw)", true)
-    utils.evaluateSubBool(slotHolds(lastSec, sd.LAST_DIR_ENTRY_OFFSET, @sfnLimLast), @"the last slot holds LIMLAST.TXT (raw)", true)
+    utils.evaluateSubValue(slotHolds(lastSec, sd.LAST_DIR_ENTRY_OFFSET, @sfnLimLast), @"the last slot holds LIMLAST.TXT (raw)", SLOT_NAMED)
 
-    handle := sd.createFileNew(@limNextName)
-    if handle >= 0
-        sd.closeFileHandle(handle)
-    utils.evaluateSubValue(handle, @"the next create returns E_DIR_FULL", sd.E_DIR_FULL)
-    status := sd.openFileRead(@limNextName)
-    if status >= 0
-        sd.closeFileHandle(status)
-    utils.evaluateSubValue(status, @"nothing was written for it", sd.E_FILE_NOT_FOUND)
+    ' Gated on LIMDIR being entered: after a failed cd this create would land in the root, where
+    ' the cleanup below does not look for it
+    if bEntered
+        handle := sd.createFileNew(@limNextName)
+        if handle >= 0
+            sd.closeFileHandle(handle)
+        utils.evaluateSubValue(handle, @"the next create returns E_DIR_FULL", sd.E_DIR_FULL)
+        status := sd.openFileRead(@limNextName)
+        if status >= 0
+            sd.closeFileHandle(status)
+        utils.evaluateSubValue(status, @"nothing was written for it", sd.E_FILE_NOT_FOUND)
+    else
+        debug(zstr_(@rCwdLimdir))
+        utils.evaluateSubBool(false, @"the next create returns E_DIR_FULL", true)
+        utils.evaluateSubBool(false, @"nothing was written for it", true)
     sd.setTestMaxDirEntries(0)
     utils.showSubTestResults()
     utils.setCheckCountPerTest(1)
 
     sd.changeDirectory(@"/")
-    if bMade
+    if bCreated
         ' The wipe is keyed off the working directory, so it runs only once LIMDIR is entered:
         ' after a failed cd it would zero the root's own entries.
         if sd.changeDirectory(@limDirName) == sd.SUCCESS
@@ -3125,13 +4193,19 @@ PRI runEndMarkerGroup() | dirSec, bMade, bPlanted, handle, pEntry, listed, bList
     utils.evaluateSubBool(handle >= 0, @"createFileNew() succeeds", true)
     if handle >= 0
         sd.closeFileHandle(handle)
-    utils.evaluateSubBool(slotHolds(dirSec, 3 * sd.DIR_ENTRY_SIZE, @sfnResNew), @"the new short entry took the deleted slot, right after the long-name entry, under its own name", true)
+    utils.evaluateSubValue(slotHolds(dirSec, 3 * sd.DIR_ENTRY_SIZE, @sfnResNew), @"the new short entry took the deleted slot, right after the long-name entry, under its own name", SLOT_NAMED)
     bSame := false
     if sd.readSectorRaw(dirSec, @dirSectorBuf) == sd.SUCCESS
         bSame := utils.bytesEqual(@dirSectorBuf + 2 * sd.DIR_ENTRY_SIZE, @resLfnBefore, sd.DIR_ENTRY_SIZE)
     utils.evaluateSubBool(bSame, @"the long-name entry is byte for byte as planted", true)
+    ' One call at a time: fileName() names the entry readDirectory() last returned, so the name
+    ' is read before the next call, and no two driver calls share an expression
     pEntry := sd.readDirectory(2)
-    bListed := pEntry <> 0 AND strcomp(sd.fileName(), @resNewName) AND sd.readDirectory(3) == 0
+    bListed := (pEntry <> 0)
+    if bListed
+        bListed := strcomp(sd.fileName(), @resNewName)
+    pEntry := sd.readDirectory(3)
+    bListed := bListed AND (pEntry == 0)
     utils.evaluateSubBool(bListed, @"readDirectory() returns RESNEW.TXT as its third entry and no fourth", true)
     listed := 0
     bListed := false
@@ -3156,9 +4230,9 @@ PRI runRenameRulesGroup() | secPerClus, dirSec, dstSec, status, bMade, bPlanted,
 '
 ' - A read-only entry cannot be modified (the FAT specification's ATTR_READ_ONLY row), so
 '   rename() and moveFile() return E_FILE_PROTECTED and the entry is byte for byte as it was.
-' - DIR_NTRes bits 3 and 4 make Windows show a short name's base and extension in lower case; a
-'   renamed entry has them cleared and keeps its other DIR_NTRes bits, and a moved entry, whose
-'   name does not change, keeps all of DIR_NTRes.
+' - DIR_NTRes bits 3 and 4 make Windows show a short name's base and extension in lower case;
+'   fatgen103 says the byte is set to 0 when a file is created and never modified or looked at
+'   after that, so a renamed entry and a moved entry both keep all of DIR_NTRes as it was.
 ' - A rename writes the new short entry before it marks the old long-name entries deleted: when the
 '   short-entry write fails the file keeps its name and its long name; when the marking fails the
 '   file is renamed and the long-name entries stay, orphaned by the checksum of the old name.
@@ -3171,12 +4245,12 @@ PRI runRenameRulesGroup() | secPerClus, dirSec, dstSec, status, bMade, bPlanted,
 ' @local bPlanted - Every entry of a test was planted
 ' @local ofs - Byte offset of an entry within its directory sector
 
-    utils.startTestGroup(@"rename() and moveFile() keep read-only entries, rename() clears the lower-case display bits, and a rename writes the short entry first")
+    utils.startTestGroup(@"rename() and moveFile() keep read-only entries and DIR_NTRes, and a rename writes the short entry first")
 
     sd.changeDirectory(@"/")
     wipeAndDelete(@rnDirName)
     wipeAndDelete(@rnDstName)
-    secPerClus := sd.sectorsPerCluster()
+    secPerClus := geomSecPerClus()
     bMade := (sd.newDirectory(@rnDstName) == sd.SUCCESS)
     if bMade
         bMade := (sd.newDirectory(@rnDirName) == sd.SUCCESS)
@@ -3187,7 +4261,7 @@ PRI runRenameRulesGroup() | secPerClus, dirSec, dstSec, status, bMade, bPlanted,
         bMade := (sd.changeDirectory(@"/") == sd.SUCCESS)
     if bMade
         bMade := (sd.changeDirectory(@rnDirName) == sd.SUCCESS)
-    ifnot utils.requireSetup(bMade AND secPerClus >= 2, @"SETUP: RNRDST and RNRDIR created, RNRDIR entered")
+    ifnot utils.requireSetup(bMade AND secPerClus >= 2, @"SETUP: RNRDST and RNRDIR created, RNRDIR entered, 2+ sectors per cluster")
         sd.changeDirectory(@"/")
         wipeAndDelete(@rnDirName)
         wipeAndDelete(@rnDstName)
@@ -3207,14 +4281,16 @@ PRI runRenameRulesGroup() | secPerClus, dirSec, dstSec, status, bMade, bPlanted,
     utils.showSubTestResults()
     utils.setCheckCountPerTest(1)
 
-    utils.startTest(@"rename() clears the lower-case display bits of DIR_NTRes and keeps its other bits")
+    ' fatgen103: DIR_NTRes is set to 0 when a file is created and never modified or looked at
+    ' after that. A rename leaves the byte exactly as it was, display bits included.
+    utils.startTest(@"rename() leaves DIR_NTRes as it was")
     utils.setCheckCountPerTest(4)
     bPlanted := plantFile(dirSec, 3, @sfnRnLow, sd.ATTR_ARCHIVE, NTRES_CASE_AND_OTHER)
     utils.evaluateSubBool(bPlanted, @"an empty file with DIR_NTRes $19 (both display bits and bit 0) planted", true)
     utils.evaluateSubValue(sd.rename(@rnLowName, @rnLowNewName), @"rename() of the file", sd.SUCCESS)
     ofs := findEntryOffset(dirSec, @sfnRnLowNew)
     utils.evaluateSubBool(ofs >= 0, @"the renamed entry is in the directory", true)
-    utils.evaluateSubValueHex((ofs >= 0) ? BYTE[@dirSectorBuf + ofs + NTRES_OFFSET] : -1, @"its DIR_NTRes", NTRES_OTHER_ONLY)
+    utils.evaluateSubValueHex((ofs >= 0) ? BYTE[@dirSectorBuf + ofs + NTRES_OFFSET] : -1, @"its DIR_NTRes", NTRES_CASE_AND_OTHER)
     utils.showSubTestResults()
     utils.setCheckCountPerTest(1)
 
@@ -3243,7 +4319,7 @@ PRI runRenameRulesGroup() | secPerClus, dirSec, dstSec, status, bMade, bPlanted,
     utils.evaluateSubValue(status, @"rename() reports the failed write", sd.E_WRITE_REJECTED)
     utils.evaluateSubValueHex(slotByte0(dirSec, 14), @"first long-name entry is as planted", $42)
     utils.evaluateSubValueHex(slotByte0(dirSec, 15), @"second long-name entry is as planted", $01)
-    utils.evaluateSubBool(slotHolds(dirSec + 1, 0, @sfnRnLfa), @"the short entry still holds the old name", true)
+    utils.evaluateSubValue(slotHolds(dirSec + 1, 0, @sfnRnLfa), @"the short entry still holds the old name", SLOT_NAMED)
     utils.evaluateSubValue(sd.deleteFile(@rnLfaName), @"the file is still reachable under its old name", sd.SUCCESS)
     utils.showSubTestResults()
     utils.setCheckCountPerTest(1)
@@ -3256,7 +4332,7 @@ PRI runRenameRulesGroup() | secPerClus, dirSec, dstSec, status, bMade, bPlanted,
     status := sd.rename(@rnLfbName, @rnLfbNewName)
     sd.setTestFailSector(-1, sd.TF_OFF)
     utils.evaluateSubValue(status, @"rename() reports the failed marking", sd.E_WRITE_REJECTED)
-    utils.evaluateSubBool(slotHolds(dirSec + 1, 0, @sfnRnLfbNew), @"the short entry holds the new name", true)
+    utils.evaluateSubValue(slotHolds(dirSec + 1, 0, @sfnRnLfbNew), @"the short entry holds the new name", SLOT_NAMED)
     utils.evaluateSubValueHex(slotByte0(dirSec, 14), @"first long-name entry is left as planted", $42)
     utils.evaluateSubValueHex(slotByte0(dirSec, 15), @"second long-name entry is left as planted", $01)
     utils.evaluateSubValue(sd.deleteFile(@rnLfbNewName), @"the file is reachable under its new name", sd.SUCCESS)
@@ -3376,7 +4452,7 @@ PRI plantEntry(sector, ofs, pEntry) : bOk
     bOk := false
     if sd.readSectorRaw(sector, @dirSectorBuf) == sd.SUCCESS
         bytemove(@dirSectorBuf + ofs, pEntry, sd.DIR_ENTRY_SIZE)
-        bOk := (sd.writeSectorRaw(sector, @dirSectorBuf) == sd.SUCCESS)
+        bOk := (writeDataSector(sector, @dirSectorBuf) == sd.SUCCESS)
 
 PRI plantSet(dirSec, slot, ordA, ordB, chkAdj, pSfn, bShort) : bOk | chk
 ' Plant a two-entry long-name set at slot and slot + 1 of a directory (slot counts from the
@@ -3432,7 +4508,7 @@ PRI wipeDirectory(pName)
 
     sd.changeDirectory(@"/")
     if sd.changeDirectory(pName) == sd.SUCCESS
-        rawWipeFirstCluster(sd.debugGetDirSec(), sd.sectorsPerCluster())
+        rawWipeFirstCluster(sd.debugGetDirSec(), geomSecPerClus())
         sd.changeDirectory(@"/")
 
 PRI wipeAndDelete(pName)
@@ -3458,17 +4534,17 @@ PRI cleanupLfnItems()
         sd.deleteFile(@lfForName)
         sd.deleteFile(@lfDmgName)
         sd.deleteFile(@lfSecName)
-        rawWipeFirstCluster(sd.debugGetDirSec(), sd.sectorsPerCluster())
+        rawWipeFirstCluster(sd.debugGetDirSec(), geomSecPerClus())
         sd.changeDirectory(@"/")
     sd.deleteFile(@lfThrDstPath)
     if sd.changeDirectory(@lfXcName) == sd.SUCCESS
         sd.deleteFile(@lfXclName)
-        rawWipeFirstCluster(sd.debugGetDirSec(), sd.sectorsPerCluster())
+        rawWipeFirstCluster(sd.debugGetDirSec(), geomSecPerClus())
         sd.changeDirectory(@"/")
     if sd.changeDirectory(@limDirName) == sd.SUCCESS
         sd.deleteFile(@limLastName)
         sd.deleteFile(@limNextName)
-        rawWipeFirstCluster(sd.debugGetDirSec(), sd.sectorsPerCluster())
+        rawWipeFirstCluster(sd.debugGetDirSec(), geomSecPerClus())
         sd.changeDirectory(@"/")
     wipeAndDelete(@rnDirName)
     wipeAndDelete(@rnDstName)
@@ -3530,11 +4606,10 @@ PRI cleanupTestItems() | idx
 
     ' Cluster-0 fixture residue: deleting a cluster-0 entry is safe --
     ' freeClusterChain() refuses clusters below ROOT_CLUSTER, so the entry is
-    ' removed and no FAT write happens. If the aborted run left the file with
-    ' its real cluster intact, this frees it normally. KNOWN BOUNDED LEAK: a
-    ' run that aborted between patch and restore hid the create-allocated
-    ' cluster behind the zeroed entry words -- that one cluster stays marked
-    ' used until an fsck/format reclaims it (the regression card gets both).
+    ' removed and no FAT write happens. createFileNew() allocates no cluster, so
+    ' the fixture's entry names cluster 0 before the patch as well as after it:
+    ' a run that aborted between patch and restore leaves no cluster behind the
+    ' zeroed entry words.
     sd.deleteFile(@czFile)
     sd.deleteFile(@czWitness)                           ' regression-branch residue lands in root (see probe test)
 
@@ -3604,19 +4679,19 @@ PRI cleanupTestItems() | idx
         sd.deleteFile(@xcNewName)
         sd.deleteFile(@xcInBName)
         sd.deleteFile(@xcLastName)
-        rawWipeFirstCluster(sd.debugGetDirSec(), sd.sectorsPerCluster())
+        rawWipeFirstCluster(sd.debugGetDirSec(), geomSecPerClus())
         sd.changeDirectory(@"/")
 
     ' Directory-extend undo fixture
     if sd.changeDirectory(@xfDirName) == sd.SUCCESS
         sd.deleteFile(@xfLastName)
-        rawWipeFirstCluster(sd.debugGetDirSec(), sd.sectorsPerCluster())
+        rawWipeFirstCluster(sd.debugGetDirSec(), geomSecPerClus())
         sd.changeDirectory(@"/")
 
     ' Directory-extend chain-link fault fixture
     if sd.changeDirectory(@xlDirName) == sd.SUCCESS
         sd.deleteFile(@xlLastName)
-        rawWipeFirstCluster(sd.debugGetDirSec(), sd.sectorsPerCluster())
+        rawWipeFirstCluster(sd.debugGetDirSec(), geomSecPerClus())
         sd.changeDirectory(@"/")
 
     ' Directory-extend full-volume fixture
@@ -3625,7 +4700,7 @@ PRI cleanupTestItems() | idx
     if sd.changeDirectory(@xuDirName) == sd.SUCCESS
         sd.deleteFile(@xuLastName)
         sd.deleteFile(@xuMoveName)
-        rawWipeFirstCluster(sd.debugGetDirSec(), sd.sectorsPerCluster())
+        rawWipeFirstCluster(sd.debugGetDirSec(), geomSecPerClus())
         sd.changeDirectory(@"/")
 
     ' '..' fixtures: DOTPAR's contents, then the root's: its two real entries, and any
@@ -3633,11 +4708,11 @@ PRI cleanupTestItems() | idx
     if sd.changeDirectory(@dotParName) == sd.SUCCESS
         sd.deleteFile(@dotSubName)
         sd.deleteFile(@dotAName)
-        rawWipeFirstCluster(sd.debugGetDirSec(), sd.sectorsPerCluster())
+        rawWipeFirstCluster(sd.debugGetDirSec(), geomSecPerClus())
         sd.changeDirectory(@"/")
     sd.deleteFile(@dotRootName)
     sd.deleteFile(@rootAName)
-    rawDeleteRootFakes(sd.debugGetRootSec(), sd.sectorsPerCluster())
+    rawDeleteRootFakes(geomRootSec(), geomSecPerClus())
 
     ' Directory-scan fixture, and the moveFile() check's source in the root
     if sd.changeDirectory(@scanDirName) == sd.SUCCESS

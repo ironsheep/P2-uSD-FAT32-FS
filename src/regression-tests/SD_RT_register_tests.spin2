@@ -52,6 +52,22 @@ CON
      SD_MISO = 58
      SD_SCK  = 61
 #endif
+
+     ' TRAN_SPEED in default speed mode (Physical Layer 5.3.2, Table 5-6): 25 MHz, "always" $32
+     TRAN_SPEED_DEFAULT      = $32
+
+     ' Read timeout the driver applies: SDHC/SDXC (CSD structure 1) a fixed 100 ms; SDSC
+     ' (CSD structure 0) derived from TAAC and clamped to this range
+     READ_TIMEOUT_SDHC_MS    = 100
+     READ_TIMEOUT_SDSC_MIN_MS = 100
+     READ_TIMEOUT_SDSC_MAX_MS = 5_000
+
+     ' CSD fixed erase block of an SDHC/SDXC card (SECTOR_SIZE field $7F): 64 KB
+     ERASE_SECTORS_SDHC      = 128
+
+     ' SD_SPEC value from which a card must support CMD6 (Physical Layer 1.10)
+     SD_SPEC_CMD6_MIN        = 1
+
 ' Enable register and raw access
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_REGISTERS
@@ -132,18 +148,24 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody()
+PRI runSuiteBody() | status
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
 
     runTests()
-    sd.unmount()                                        ' ends any session runTests() left mounted, early return included
-    utils.startTest(@"stop() returns SUCCESS")
-    utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
+    status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    if status == sd.E_NOT_MOUNTED
+        debug("   no driver session to end: the worker is not running")
+        status := sd.SUCCESS
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
     suite_done := 1
 
-PRI runTests() | result, csdVer, tranSpeed, capacity, cardSectors, readTimeout, writeTimeout, maxSpeed, bCsdOk, bCidOk, mid, ocr, idx, bOk, serial, mdtYear, mdtMon, eraseSectors, cmd6
+PRI runTests() | result, csdVer, rawCsdVer, tranSpeed, capacity, cardSectors, readTimeout, writeTimeout, maxSpeed, bCsdOk, bCidOk, mid, ocr, idx, bOk, serial, mdtYear, mdtMon, eraseSectors, eraseExpected, cmd6
 '' Main entry point for register access regression tests
 
     debug(" ")
@@ -195,13 +217,13 @@ PRI runTests() | result, csdVer, tranSpeed, capacity, cardSectors, readTimeout, 
     else
         utils.evaluateBool(false, @"CSD_STRUCTURE (CSD was never read)", true)
 
-    ' Test: TRAN_SPEED is valid (byte 3 of CSD)
-    utils.startTest(@"TRAN_SPEED is valid ($32-$5A)")
+    ' Test: TRAN_SPEED is $32 (byte 3 of CSD). The card is in default speed mode here, where
+    ' the field "shall be always" $32 = 25 MHz; $5A is the high-speed mode value.
+    utils.startTest(@"TRAN_SPEED is $32 in default speed mode")
     if bCsdOk
         tranSpeed := csdBuf[3]
         debug("   TRAN_SPEED: ", uhex_(tranSpeed))
-        ' $32 = 25 MHz, $5A = 50 MHz - standard values for SD cards
-        utils.evaluateRange(tranSpeed, @"TRAN_SPEED byte", $32, $5A)
+        utils.evaluateSingleValueHex(tranSpeed, @"TRAN_SPEED byte", TRAN_SPEED_DEFAULT)
     else
         utils.evaluateBool(false, @"TRAN_SPEED byte (CSD was never read)", true)
 
@@ -216,21 +238,18 @@ PRI runTests() | result, csdVer, tranSpeed, capacity, cardSectors, readTimeout, 
     ' CSD_STRUCTURE 1 is "CSD Version 2.0" (SDHC/SDXC) per Physical Layer 5.3.1 --
     ' csdVer here is the raw field value, not the spec's version number. For that
     ' layout, capacity = (C_SIZE + 1) * 1024 sectors.
+    ' For CSD structure 0 (SDSC) the capacity is (C_SIZE + 1) << (C_SIZE_MULT + 2 + READ_BL_LEN - 9)
+    ' sectors; csdSectors() computes either layout from the CSD bytes.
     ifnot bCsdOk
         utils.evaluateBool(false, @"CSD vs cardSizeSectors (CSD was never read)", true)
-    elseif csdVer == 1
-        ' C_SIZE is in CSD bytes 7-9 (bits 69:48)
-        capacity := ((csdBuf[7] & $3F) << 16) | (csdBuf[8] << 8) | csdBuf[9]
-        capacity := (capacity + 1) * 1024
-        debug("   CSD computed sectors: ", udec(capacity))
-        ' Should match within rounding
-        utils.evaluateSingleValue(capacity, @"CSD vs cardSizeSectors", cardSectors)
     else
-        ' SDSC: more complex calculation, just verify non-zero
-        utils.evaluateSubBool(cardSectors > 0, @"SDSC capacity > 0", true)
+        capacity := csdSectors(@csdBuf)
+        debug("   CSD computed sectors: ", udec(capacity), "  cardSizeSectors(): ", udec(cardSectors))
+        utils.evaluateSingleValue(capacity, @"CSD vs cardSizeSectors", cardSectors)
 
     ' Test: readCSDRaw works via initCardOnly path (unmounted)
     utils.startTest(@"readCSDRaw() works after initCardOnly")
+    utils.setCheckCountPerTest(4)
     sd.unmount()
     result := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.evaluateSubValue(result, @"initCardOnly()", sd.SUCCESS)
@@ -239,10 +258,14 @@ PRI runTests() | result, csdVer, tranSpeed, capacity, cardSectors, readTimeout, 
     result := sd.readCSDRaw(@csdBuf)
     utils.checkGuard(@csdBuf_guard, @"csdBuf guard")
     utils.evaluateSubValue(result, @"readCSDRaw() unmounted", sd.SUCCESS)
-    ' Verify same version
-    result := (csdBuf[0] >> 6) & $03
-    utils.evaluateSubValue(result, @"CSD version matches", csdVer)
-    sd.stop()
+    ' Verify same version. csdVer is only a reading when the mounted read worked; otherwise
+    ' there is nothing to compare against and the check fails by name.
+    rawCsdVer := (csdBuf[0] >> 6) & $03
+    if bCsdOk
+        utils.evaluateSubValue(rawCsdVer, @"CSD version matches", csdVer)
+    else
+        utils.evaluateSubBool(false, @"CSD version matches (the mounted CSD read never succeeded)", true)
+    utils.evaluateSubValue(sd.stop(), @"stop() after the RAW-mode read", sd.SUCCESS)
 
     ' Remount for timeout tests. Scored: without the named failure, an abort
     ' here would print all-green partial totals and read as a passing run.
@@ -257,41 +280,52 @@ PRI runTests() | result, csdVer, tranSpeed, capacity, cardSectors, readTimeout, 
     utils.startTestGroup(@"Timeout Values")
 
     ' Test: getReadTimeout() reports the driver's read-busy ceiling.
-    ' SDHC/SDXC: fixed 100 ms. SDSC: derived from the CSD TAAC/NSAC fields and clamped
-    ' by parseTimeouts() to 100..5000 ms. The range asserted below is deliberately
-    ' looser than either, so it survives a retune; the exact value is decided in the
-    ' driver, not here.
-    utils.startTest(@"getReadTimeout() in reasonable range")
+    ' SDHC/SDXC (CSD structure 1): fixed 100 ms. SDSC (CSD structure 0): derived from the CSD
+    ' TAAC field and clamped by parseTimeouts() to 100..5000 ms, so only the clamp is the contract.
+    utils.startTest(@"getReadTimeout() is the value for the card's class")
     readTimeout := sd.getReadTimeout()
-    debug("   Read timeout: ", udec(readTimeout), " ms")
-    utils.evaluateRange(readTimeout, @"read timeout ms", 1, 30000)
+    debug("   Read timeout: ", udec(readTimeout), " ms, CSD structure ", udec(csdVer))
+    ifnot bCsdOk
+        utils.evaluateBool(false, @"read timeout (CSD was never read)", true)
+    elseif csdVer == 1
+        utils.evaluateSingleValue(readTimeout, @"SDHC/SDXC read timeout ms", READ_TIMEOUT_SDHC_MS)
+    else
+        utils.evaluateRange(readTimeout, @"SDSC read timeout ms", READ_TIMEOUT_SDSC_MIN_MS, READ_TIMEOUT_SDSC_MAX_MS)
 
     ' Test: getWriteTimeout() reports the driver's write-busy ceiling.
     ' EVERY CARD CLASS: 1000 ms (WRITE_TIMEOUT_MS), one number rather than two.
     ' The spec fixes 250 for SDHC; the driver does not use it -- it uses 1000 -- and
-    ' the SDSC R2W_FACTOR path, which could reach 30 s, is retired. The range check below is deliberately loose so it survives that
-    ' kind of change; the exact value is asserted where it is decided, not here.
-    utils.startTest(@"getWriteTimeout() in reasonable range")
+    ' the SDSC R2W_FACTOR path, which could reach 30 s, is retired.
+    utils.startTest(@"getWriteTimeout() is the one fixed ceiling")
     writeTimeout := sd.getWriteTimeout()
     debug("   Write timeout: ", udec(writeTimeout), " ms")
-    utils.evaluateRange(writeTimeout, @"write timeout ms", 1, 30000)
+    utils.evaluateSingleValue(writeTimeout, @"write timeout ms", sd.WRITE_TIMEOUT_MS)
 
-    ' Test: Write timeout >= read timeout
-    utils.startTest(@"Write timeout >= read timeout")
-    utils.evaluateSubBool(writeTimeout >= readTimeout, @"write >= read", true)
+    ' Test: the two timeouts together are each the driver's value. No contract orders one
+    ' above the other: an SDSC card with a long TAAC reads for longer than the write ceiling.
+    utils.startTest(@"Read and write timeouts are the driver's values")
+    utils.setCheckCountPerTest(2)
+    debug("   Read timeout: ", udec(readTimeout), " ms, write timeout: ", udec(writeTimeout), " ms")
+    ifnot bCsdOk
+        utils.evaluateSubBool(false, @"read timeout (CSD was never read)", true)
+    elseif csdVer == 1
+        utils.evaluateSubValue(readTimeout, @"SDHC/SDXC read timeout ms", READ_TIMEOUT_SDHC_MS)
+    else
+        utils.evaluateSubBool(readTimeout >= READ_TIMEOUT_SDSC_MIN_MS AND readTimeout <= READ_TIMEOUT_SDSC_MAX_MS, @"SDSC read timeout within the 100..5000 ms clamp", true)
+    utils.evaluateSubValue(writeTimeout, @"write timeout ms", sd.WRITE_TIMEOUT_MS)
+    utils.showSubTestResults()
 
-    ' Test: TRAN_SPEED matches getCardMaxSpeed()
+    ' Test: TRAN_SPEED matches getCardMaxSpeed(). TRAN_SPEED is $32 (25 MHz) in default speed mode;
+    ' any other reading has no defined card maximum and fails here by name.
     utils.startTest(@"TRAN_SPEED consistent with getCardMaxSpeed()")
     maxSpeed := sd.getCardMaxSpeed()
-    debug("   Card max speed: ", udec(maxSpeed), " Hz")
-    ' 25 MHz = $32 TRAN_SPEED, 50 MHz = $5A TRAN_SPEED
-    if tranSpeed == $32
+    debug("   Card max speed: ", udec(maxSpeed), " Hz, TRAN_SPEED: ", uhex_(tranSpeed))
+    ifnot bCsdOk
+        utils.evaluateBool(false, @"max speed (CSD was never read)", true)
+    elseif tranSpeed == TRAN_SPEED_DEFAULT
         utils.evaluateSingleValue(maxSpeed, @"25 MHz from $32", 25_000_000)
-    elseif tranSpeed == $5A
-        utils.evaluateSingleValue(maxSpeed, @"50 MHz from $5A", 50_000_000)
     else
-        ' Other TRAN_SPEED values - just check range
-        utils.evaluateRange(maxSpeed, @"max speed Hz", 25_000_000, 50_000_000)
+        utils.evaluateBool(false, @"TRAN_SPEED is $32, so the card maximum is 25 MHz", true)
 
     ' ======================================================================
     ' TEST GROUP: CID / SCR / SD Status / OCR (G-2)
@@ -311,10 +345,11 @@ PRI runTests() | result, csdVer, tranSpeed, capacity, cardSectors, readTimeout, 
     bCidOk := (result == sd.SUCCESS)
     utils.evaluateSubValue(result, @"readCIDRaw() status", sd.SUCCESS)
     mid := sd.getManufacturerID()
-    utils.evaluateSubBool(bCidOk AND cidBuf[0] == mid, @"CID MID == getManufacturerID()", true)
     ' MDT: bytes 13-14 hold reserved(4) year-since-2000(8) month(4)
     mdtYear := ((cidBuf[13] & $0F) << 4) | (cidBuf[14] >> 4)
     mdtMon := cidBuf[14] & $0F
+    debug("   CID MID byte: ", uhex_byte_(cidBuf[0]), "  getManufacturerID(): ", uhex_byte_(mid), "  MDT bytes: ", uhex_byte_(cidBuf[13]), " ", uhex_byte_(cidBuf[14]), " -> year-2000=", udec_(mdtYear), " month=", udec_(mdtMon))
+    utils.evaluateSubBool(bCidOk AND cidBuf[0] == mid, @"CID MID == getManufacturerID()", true)
     utils.evaluateSubBool(bCidOk AND mdtMon >= 1 AND mdtMon <= 12 AND mdtYear >= 1 AND mdtYear <= 45, @"MDT plausible (2001-2045)", true)
     ' PNM (bytes 3-7): the SD spec calls for printable ASCII, but OEM cards ship
     ' non-printable product names in the field (observed: Gigastone OEM ASTC).
@@ -325,7 +360,7 @@ PRI runTests() | result, csdVer, tranSpeed, capacity, cardSectors, readTimeout, 
     repeat idx from 3 to 7
         if cidBuf[idx] < $20 OR cidBuf[idx] > $7E
             bOk := false
-    debug("   CID PNM bytes 3-7: ", uhex_byte_array_(@cidBuf[3], 5), bOk ? @" (printable ASCII)" : @" (NOT printable ASCII - card quirk, informational)")
+    debug("   CID PNM bytes 3-7: ", uhex_byte_array_(@cidBuf[3], 5), " ", zstr_(bOk ? @"(printable ASCII)" : @"(NOT printable ASCII - card quirk, informational)"))
     ' CRC7 stop bit (byte 15, bit 0): the spec fixes it at 1, and it is INFORMATIONAL,
     ' not scored. It is card conformance, not driver transport, and it therefore belongs
     ' with PNM printability above rather than with the structural checks. The Lerdisk
@@ -339,7 +374,7 @@ PRI runTests() | result, csdVer, tranSpeed, capacity, cardSectors, readTimeout, 
     ' getManufacturerID(), and the MDT must decode to a plausible date. Both held on
     ' the Lerdisk, which is how we know its transport was sound and its silicon is
     ' simply out of spec.
-    debug("   CID CRC7 byte 15: ", uhex_byte_(cidBuf[15]), (cidBuf[15] & 1) == 1 ? @" (stop bit set, per spec)" : @" (stop bit CLEAR - card quirk, informational)")
+    debug("   CID CRC7 byte 15: ", uhex_byte_(cidBuf[15]), " ", zstr_((cidBuf[15] & 1) == 1 ? @"(stop bit set, per spec)" : @"(stop bit CLEAR - card quirk, informational)"))
     utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
     ' Transcript record for cross-checking against DOCs/cards/
     serial := (cidBuf[9] << 24) | (cidBuf[10] << 16) | (cidBuf[11] << 8) | cidBuf[12]
@@ -353,10 +388,12 @@ PRI runTests() | result, csdVer, tranSpeed, capacity, cardSectors, readTimeout, 
     result := sd.readSCRRaw(@scrBuf)
     utils.evaluateSubValue(result, @"readSCRRaw() status", sd.SUCCESS)
     utils.evaluateSubBool((scrBuf[0] >> 4) == 0, @"SCR_STRUCTURE == 0", true)
-    ' checkCMD6Support() is literally SD_SPEC >= 2 read from a fresh SCR --
-    ' the two sources must agree
+    ' CMD6 is mandatory from Physical Layer 1.10, which is SD_SPEC 1 (spec 4.3.10), so
+    ' checkCMD6Support() must say TRUE exactly when the SCR just read says SD_SPEC >= 1
     cmd6 := sd.checkCMD6Support()
-    utils.evaluateSubBool(((scrBuf[0] & $0F) >= 2) == (cmd6 <> 0), @"SD_SPEC >= 2 iff checkCMD6Support", true)
+    bOk := (scrBuf[0] & $0F) >= SD_SPEC_CMD6_MIN
+    debug("   SCR byte 0: ", uhex_byte_(scrBuf[0]), " -> SD_SPEC=", udec_(scrBuf[0] & $0F), " (CMD6 expected: ", sdec_(bOk), ")  checkCMD6Support()=", sdec_(cmd6))
+    utils.evaluateSubValue(cmd6 <> 0, @"checkCMD6Support() agrees with SD_SPEC >= 1", bOk)
     utils.evaluateSubBool((scrBuf[1] & $01) == 1, @"1-bit bus width supported (mandatory)", true)
     utils.checkGuard(@scrBuf_guard, @"scrBuf guard")
     utils.showSubTestResults()
@@ -370,7 +407,7 @@ PRI runTests() | result, csdVer, tranSpeed, capacity, cardSectors, readTimeout, 
     utils.evaluateSubBool((sdsBuf[0] >> 6) == 0, @"DAT_BUS_WIDTH is 1-bit (SPI mode)", true)
     utils.evaluateSubBool(sdsBuf[8] <= 4, @"SPEED_CLASS in range (0-4)", true)
     utils.checkGuard(@sdsBuf_guard, @"sdsBuf guard")
-    debug("   SD Status: SPEED_CLASS=", udec_(sdsBuf[8]))
+    debug("   SD Status: byte 0=", uhex_byte_(sdsBuf[0]), " (DAT_BUS_WIDTH=", udec_(sdsBuf[0] >> 6), ") SPEED_CLASS=", udec_(sdsBuf[8]))
     utils.showSubTestResults()
 
     utils.startTest(@"getOCR() cached value is coherent")
@@ -386,20 +423,33 @@ PRI runTests() | result, csdVer, tranSpeed, capacity, cardSectors, readTimeout, 
         utils.evaluateSubBool(((ocr >> 30) & 1) == csdVer, @"CCS agrees with CSD version", true)
     utils.showSubTestResults()
 
-    utils.startTest(@"getManufacturerID() is nonzero")
-    utils.evaluateNotZero(mid, @"manufacturer ID")
-
-    utils.startTest(@"eraseBlockSectors() power-of-two, CSD-consistent")
+    ' The spec fixes no value for a manufacturer ID, so the cached ID is compared with the
+    ' MID byte of a CID read now.
+    utils.startTest(@"getManufacturerID() equals the CID's MID byte")
     utils.setCheckCountPerTest(2)
+    bytefill(@cidBuf, 0, 16)
+    utils.initGuard(@cidBuf_guard)
+    result := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    debug("   CID MID byte: ", uhex_byte_(cidBuf[0]), "  getManufacturerID(): ", uhex_byte_(sd.getManufacturerID()))
+    utils.evaluateSubValue(result, @"readCIDRaw() status", sd.SUCCESS)
+    utils.evaluateSubValue(sd.getManufacturerID(), @"getManufacturerID() vs the CID's MID byte", cidBuf[0])
+    utils.showSubTestResults()
+
+    ' SECTOR_SIZE (CSD bits 45:39) is the erase block in sectors, less one, in both CSD layouts;
+    ' an SDHC/SDXC card fixes it at 64 KB.
+    utils.startTest(@"eraseBlockSectors() equals the CSD's SECTOR_SIZE field plus one")
     eraseSectors := sd.eraseBlockSectors()
-    debug("   Erase block: ", udec_(eraseSectors), " sectors")
-    utils.evaluateSubBool(eraseSectors > 0 AND (eraseSectors & (eraseSectors - 1)) == 0, @"power of two", true)
+    debug("   Erase block: ", udec_(eraseSectors), " sectors, CSD bytes 10-11: ", uhex_byte_(csdBuf[10]), " ", uhex_byte_(csdBuf[11]))
     ifnot bCsdOk
+        utils.setCheckCountPerTest(1)
         utils.evaluateSubBool(false, @"erase block vs CSD (CSD never read)", true)
-    elseif csdVer == 1
-        utils.evaluateSubValue(eraseSectors, @"CSD v2 fixed 64KB erase block", 128)
     else
-        utils.evaluateSubBool(eraseSectors >= 1 AND eraseSectors <= 128, @"CSD v1 erase block range", true)
+        eraseExpected := (((csdBuf[10] & $3F) << 1) | (csdBuf[11] >> 7)) + 1
+        utils.setCheckCountPerTest((csdVer == 1) ? 2 : 1)
+        utils.evaluateSubValue(eraseSectors, @"erase block vs CSD SECTOR_SIZE + 1", eraseExpected)
+        if csdVer == 1
+            utils.evaluateSubValue(eraseSectors, @"CSD v2 fixed 64KB erase block", ERASE_SECTORS_SDHC)
     utils.showSubTestResults()
 
     ' ======================================================================
@@ -432,13 +482,36 @@ PRI runTests() | result, csdVer, tranSpeed, capacity, cardSectors, readTimeout, 
     utils.checkGuard(@sdsBuf_guard, @"sdsBuf guard (RAW)")
     utils.evaluateSubValue(result, @"readSDStatusRaw() in RAW", sd.SUCCESS)
     utils.showSubTestResults()
-    sd.stop()
 
     ' ======================================================================
     ' Cleanup and Summary
     ' ======================================================================
-    ' (the driver was stopped by the RAW-mode group)
+    ' (the driver is still running in RAW mode; runSuiteBody() unmounts and stops it)
     debug(" ")
+
+PRI csdSectors(pCsd) : sectorCount | readBlLen, cSize, cSizeMult
+' Compute the card capacity in 512-byte sectors from the CSD register bytes (Physical Layer 5.3)
+'
+' @param pCsd - Pointer to the 16 CSD bytes, byte 0 holding bits 127:120
+' @returns sectorCount - CSD structure 0 (SDSC): (C_SIZE + 1) << (C_SIZE_MULT + 2 + READ_BL_LEN - 9);
+'                        any other structure (SDHC/SDXC): (C_SIZE + 1) * 1024
+' @local readBlLen - READ_BL_LEN, bits 83:80
+' @local cSize - C_SIZE: bits 73:62 in structure 0, bits 69:48 in structure 1
+' @local cSizeMult - C_SIZE_MULT, bits 49:47 (structure 0 only)
+
+    if ((BYTE[pCsd] >> 6) & $03) == 0
+        readBlLen := BYTE[pCsd + 5] & $0F
+        cSize := (BYTE[pCsd + 6] & $03) << 10
+        cSize |= BYTE[pCsd + 7] << 2
+        cSize |= BYTE[pCsd + 8] >> 6
+        cSizeMult := (BYTE[pCsd + 9] & $03) << 1
+        cSizeMult |= BYTE[pCsd + 10] >> 7
+        sectorCount := (cSize + 1) << (cSizeMult + 2 + readBlLen - 9)
+    else
+        cSize := (BYTE[pCsd + 7] & $3F) << 16
+        cSize |= BYTE[pCsd + 8] << 8
+        cSize |= BYTE[pCsd + 9]
+        sectorCount := (cSize + 1) * 1024
 
 con { license }
 

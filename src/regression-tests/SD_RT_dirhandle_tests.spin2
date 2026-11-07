@@ -63,6 +63,18 @@ CON ' ---- chain-link group ----
      FAT_BAD_CLUSTER_MARK = $0FFF_FFF7          ' FAT32 bad-cluster mark: just below the end-of-chain marks
      NAME83_LEN           = 11                  ' bytes in a directory entry's 8.3 name
 
+     ' The group reads the volume's geometry from the card's own BPB, never from the driver's
+     ' getters, and aims every raw write with it. VBR offsets are from the start of the VBR sector.
+     BPB_SEC_PER_CLUS     = $0D                 ' sectors per cluster (byte)
+     BPB_RESERVED_SECS    = $0E                 ' reserved sectors before the first FAT (word)
+     BPB_TOTAL_SEC32      = $20                 ' total sectors of the volume (long)
+     BPB_SEC_PER_FAT32    = $24                 ' sectors per FAT (long)
+     BPB_ROOT_CLUS        = $2C                 ' first cluster of the root directory (long)
+
+     ' DHTDIR1 holds six names: ".", "..", its three files and its subdirectory, one bit each
+     DIR_NAME_COUNT       = 6
+     DIR_NAME_SEEN_ALL    = %11_1111
+
 ' NOTE: the handle-pool test asserts sd.MAX_OPEN_FILES directly rather than
 ' mirroring it in a local CON. The old MAX_TEST_HANDLES constant was never
 ' referenced, so it could drift from the driver without anything noticing --
@@ -118,6 +130,22 @@ dhSecPerFatFound LONG   0
 dhFat1Recorded  LONG    FALSE
 dhFat1Buf       BYTE    0[sd.SECTOR_SIZE]
 
+' Volume geometry read from the card's BPB by loadGeometry(): every raw address comes from it.
+' Raw writes are refused outside the volume, sectors geoVbrSec to geoVbrSec + geoTotalSec - 1.
+                ALIGNL
+geoValid        LONG    0                            ' 1 once loadGeometry() succeeded
+geoVbrSec       LONG    0
+geoSecPerClus   LONG    0
+geoTotalSec     LONG    0
+geoSecPerFat    LONG    0
+geoFatSec       LONG    0
+geoFat2Sec      LONG    0
+geoDataSec      LONG    0                               ' cluster 2's first sector
+geoRootSec      LONG    0                               ' first sector of the root directory
+geoTotalClus    LONG    0                               ' data clusters: numbered 2 .. geoTotalClus + 1
+
+guardText       BYTE    "  GUARD: raw write refused, nothing written, sector", 0
+
 ' Absolute path for tests
 dhAbsPath       BYTE    "/DHTDIR1", 0
 
@@ -172,19 +200,25 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody()
+PRI runSuiteBody() | status
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
 
     runTests()
-    sd.unmount()                                        ' ends any session runTests() left mounted, early return included
+    status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     restoreFat1()                                       ' after the last unmount, so no driver write of FAT[1] follows it
-    utils.startTest(@"stop() returns SUCCESS")
-    utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    if status == sd.E_NOT_MOUNTED
+        debug("   no driver session to end: the worker is not running")
+        status := sd.SUCCESS
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
     suite_done := 1
 
-PRI runTests() | poolIdx, poolCount, status, hndl1, hndl2, hndl3, hndl4, hndl5, hDir, hDir2, pEntry, pName, attrs, entryCount, foundFiles, foundDirs, bytesRead, bFoundSub
+PRI runTests() | poolIdx, poolCount, status, hndl1, hndl2, hndl3, hndl4, hndl5, hDir, hDir2, pEntry, pName, attrs, entryCount, foundFiles, foundDirs, bytesRead, bFoundSub, nameSeen, nameSlot
 '' Main entry point for directory handle regression tests
 ''
 '' Tests directory handle enumeration API
@@ -232,13 +266,8 @@ PRI runTests() | poolIdx, poolCount, status, hndl1, hndl2, hndl3, hndl4, hndl5, 
     hDir := sd.openDirectory(@".")
     utils.evaluateSubBool(hDir >= 0, @"openDirectory(.) succeeds", true)
     if hDir >= 0
-        entryCount := 0
-        repeat
-            pEntry := sd.readDirectoryHandle(hDir)
-            if pEntry == 0
-                quit
-            entryCount++
-        utils.evaluateSubBool(entryCount > 0, @"root has entries", true)
+        ' The current directory is the root here, which holds both fixture directories
+        utils.evaluateSubBool(listsFixtureDirs(hDir), @"root lists DHTDIR1 and DHTEMPTY", true)
         sd.closeDirectoryHandle(hDir)
 
     ' Test: openDirectory with "" enumerates current directory
@@ -246,13 +275,7 @@ PRI runTests() | poolIdx, poolCount, status, hndl1, hndl2, hndl3, hndl4, hndl5, 
     hDir := sd.openDirectory(@dhEmpty)
     utils.evaluateSubBool(hDir >= 0, @"openDirectory('') succeeds", true)
     if hDir >= 0
-        entryCount := 0
-        repeat
-            pEntry := sd.readDirectoryHandle(hDir)
-            if pEntry == 0
-                quit
-            entryCount++
-        utils.evaluateSubBool(entryCount > 0, @"entries found", true)
+        utils.evaluateSubBool(listsFixtureDirs(hDir), @"root lists DHTDIR1 and DHTEMPTY", true)
         sd.closeDirectoryHandle(hDir)
 
     ' Test: openDirectory with named directory
@@ -330,6 +353,7 @@ PRI runTests() | poolIdx, poolCount, status, hndl1, hndl2, hndl3, hndl4, hndl5, 
     else
         utils.evaluateSubBool(false, @"found exactly 3 files", true)
         utils.evaluateSubBool(false, @"found exactly 3 directory entries (., .. and the subdir)", true)
+    utils.showSubTestResults()                                                  ' score the two checks against the declared 2, before the count is reset
     utils.setCheckCountPerTest(1)
 
     ' ======================================================================
@@ -339,18 +363,24 @@ PRI runTests() | poolIdx, poolCount, status, hndl1, hndl2, hndl3, hndl4, hndl5, 
 
     ' Test: fileName() returns correct name for each entry
     utils.startTest(@"fileName() returns valid names during enumeration")
+    utils.setCheckCountPerTest(2)
     hDir := sd.openDirectory(@dhTestDir)
     if hDir >= 0
         entryCount := 0
+        nameSeen := 0
         repeat
             pEntry := sd.readDirectoryHandle(hDir)
             if pEntry == 0
                 quit
-            pName := sd.fileName()
-            ' Every filename should be non-empty
-            utils.evaluateSubBool(strsize(pName) > 0, @"filename non-empty", true)
+            ' Every name must be one DHTDIR1 holds; each of the six is noted once seen
+            nameSlot := dirNameSlot(sd.fileName())
+            if nameSlot >= 0
+                nameSeen |= 1 << nameSlot
             entryCount++
+        utils.evaluateSubValueHex(nameSeen, @"names seen: ., .., DH1.TXT, DH2.TXT, DH3.TXT, DHSUB1 (one bit each)", DIR_NAME_SEEN_ALL)
+        utils.evaluateSubValue(entryCount, @"entries enumerated", DIR_NAME_COUNT)
         sd.closeDirectoryHandle(hDir)
+        utils.showSubTestResults()
     else
         utils.evaluateBool(false, @"filename non-empty (directory would not open)", true)
 
@@ -428,17 +458,27 @@ PRI runTests() | poolIdx, poolCount, status, hndl1, hndl2, hndl3, hndl4, hndl5, 
 
     ' Test: Invalid handle to readDirectoryHandle returns 0
     utils.startTest(@"readDirectoryHandle(-1) returns 0")
+    utils.setCheckCountPerTest(2)
     pEntry := sd.readDirectoryHandle(-1)
-    utils.evaluateSingleValue(pEntry, @"readDirectoryHandle(-1)", 0)
+    status := sd.error()
+    utils.evaluateSubValue(pEntry, @"readDirectoryHandle(-1)", 0)
+    ' A handle that was never issued is refused as invalid, not as the wrong kind of handle
+    utils.evaluateSubValue(status, @"error() after readDirectoryHandle(-1)", sd.E_INVALID_HANDLE)
+    utils.showSubTestResults()
 
     ' Test: File handle used with readDirectoryHandle
     utils.startTest(@"readDirectoryHandle on file handle returns 0")
+    utils.setCheckCountPerTest(2)
     sd.changeDirectory(@dhTestDir)
     hndl1 := sd.openFileRead(@dhFile1)
     if hndl1 >= 0
         pEntry := sd.readDirectoryHandle(hndl1)
-        utils.evaluateSingleValue(pEntry, @"readDirHandle(fileHandle)", 0)
+        status := sd.error()
+        utils.evaluateSubValue(pEntry, @"readDirHandle(fileHandle)", 0)
+        ' A live handle of the wrong kind is refused as that, not as an invalid handle
+        utils.evaluateSubValue(status, @"error() after readDirHandle(fileHandle)", sd.E_WRONG_HANDLE_KIND)
         sd.closeFileHandle(hndl1)
+        utils.showSubTestResults()
     else
         utils.evaluateBool(false, @"readDirHandle(fileHandle) (file would not open)", true)
     sd.changeDirectory(@"/")
@@ -515,6 +555,7 @@ PRI runTests() | poolIdx, poolCount, status, hndl1, hndl2, hndl3, hndl4, hndl5, 
     sd.closeFileHandle(hndl4)
     sd.closeFileHandle(hndl5)
     sd.closeDirectoryHandle(hDir)
+    utils.showSubTestResults()                                                  ' score the four checks against the declared 4, before the count is reset
     utils.setCheckCountPerTest(1)
 
     ' Test: Multiple dir handles simultaneously
@@ -561,7 +602,7 @@ PRI runTests() | poolIdx, poolCount, status, hndl1, hndl2, hndl3, hndl4, hndl5, 
             pEntry := sd.readDirectoryHandle(hDir)
             if pEntry <> 0
                 entryCount++
-        utils.evaluateSubBool(entryCount > 0, @"partial read OK", true)
+        utils.evaluateSubValue(entryCount, @"the two entries asked for were read", 2)
         ' Close and reopen to restart
         sd.closeDirectoryHandle(hDir)
         hDir := sd.openDirectory(@dhTestDir)
@@ -591,13 +632,7 @@ PRI runTests() | poolIdx, poolCount, status, hndl1, hndl2, hndl3, hndl4, hndl5, 
     hDir := sd.openDirectory(@"/")
     utils.evaluateSubBool(hDir >= 0, @"openDirectory(/) succeeds", true)
     if hDir >= 0
-        entryCount := 0
-        repeat
-            pEntry := sd.readDirectoryHandle(hDir)
-            if pEntry == 0
-                quit
-            entryCount++
-        utils.evaluateSubBool(entryCount > 0, @"root has entries", true)
+        utils.evaluateSubBool(listsFixtureDirs(hDir), @"root lists DHTDIR1 and DHTEMPTY", true)
         sd.closeDirectoryHandle(hDir)
 
     ' Test: Absolute path works
@@ -635,21 +670,25 @@ PRI runTests() | poolIdx, poolCount, status, hndl1, hndl2, hndl3, hndl4, hndl5, 
             if strcomp(sd.fileName(), @dhSubDir)
                 bFoundSub := true
             entryCount++
-        ' DHSUB1 exists ONLY inside DHTDIR1 -- root cannot satisfy this.
-        utils.evaluateSubBool(entryCount >= 4 and bFoundSub, @"CWD is the subdir (DHSUB1 present)", true)
+        ' DHSUB1 exists ONLY inside DHTDIR1 -- root cannot satisfy this. DHTDIR1 holds exactly 6.
+        ifnot entryCount == DIR_NAME_COUNT AND bFoundSub
+            debug("  entries ", udec_(entryCount), " of ", udec_(DIR_NAME_COUNT), ", DHSUB1 seen ", udec_(bFoundSub <> 0))
+        utils.evaluateSubBool(entryCount == DIR_NAME_COUNT AND bFoundSub, @"CWD is the subdir (6 entries, DHSUB1 present)", true)
         sd.closeDirectoryHandle(hDir)
     else
-        utils.evaluateSubBool(false, @"CWD is the subdir (DHSUB1 present)", true)
+        utils.evaluateSubBool(false, @"CWD is the subdir (6 entries, DHSUB1 present)", true)
     utils.showSubTestResults()
     sd.changeDirectory(@"/")
 
     ' Test: openDirectory does NOT change CWD
     utils.startTest(@"openDirectory does not change CWD")
+    utils.setCheckCountPerTest(2)                                               ' the open of DHTDIR1 and the root listing, on every path
     ' We are at root. Open DHTDIR1 for enumeration
     hDir := sd.openDirectory(@dhTestDir)
+    utils.evaluateSubBool(hDir >= 0, @"openDirectory(DHTDIR1) succeeds", true)
     if hDir >= 0
         sd.closeDirectoryHandle(hDir)
-    ' CWD should still be root - verify by creating file in root
+    ' CWD should still be root: a listing of "." still holds DHTDIR1
     hndl1 := sd.openDirectory(@".")
     if hndl1 >= 0
         entryCount := 0
@@ -664,6 +703,7 @@ PRI runTests() | poolIdx, poolCount, status, hndl1, hndl2, hndl3, hndl4, hndl5, 
         sd.closeDirectoryHandle(hndl1)
     else
         utils.evaluateSubBool(false, @"CWD still at root (directory would not open)", true)
+    utils.showSubTestResults()
 
     ' ======================================================================
     ' TEST GROUP: a directory chain link the volume cannot have
@@ -677,7 +717,7 @@ PRI runTests() | poolIdx, poolCount, status, hndl1, hndl2, hndl3, hndl4, hndl5, 
     dirChainCase(@"readDirectoryHandle() stops at a link of 0", 0)
     dirChainCase(@"readDirectoryHandle() stops at a link of 1", 1)
     dirChainCase(@"readDirectoryHandle() stops at the bad-cluster mark", FAT_BAD_CLUSTER_MARK)
-    dirChainCase(@"readDirectoryHandle() stops at a link past the volume's last cluster", sd.debugGetTotalClusters() + sd.ROOT_CLUSTER)
+    dirChainCase(@"readDirectoryHandle() stops at a link past the volume's last cluster", geoTotalClus + sd.ROOT_CLUSTER)
 
     ' ======================================================================
     ' TEST GROUP: the end of a directory stays the end
@@ -722,24 +762,28 @@ PRI dirChainCase(pTitle, plantValue) | status, hDir, pEntry, entryCount, secIdx,
     utils.setCheckCountPerTest(5)                                               ' the five checks inside the setup gate; a failed gate scores one failing record
 
     sd.changeDirectory(@"/")
-    secPerClus := sd.sectorsPerCluster()
+    secPerClus := geoSecPerClus
     firstClus := findDirCluster()
-    dirSector := sd.debugGetDataSec() + (firstClus - sd.ROOT_CLUSTER) * secPerClus
-    fatSector := sd.debugGetFatSec() + firstClus / sd.FAT_ENTRIES_PER_SECTOR
-    fat2Sector := fatSector + sd.debugGetSecPerFat()
+    dirSector := geoDataSec + (firstClus - sd.ROOT_CLUSTER) * secPerClus
+    fatSector := geoFatSec + firstClus / sd.FAT_ENTRIES_PER_SECTOR
+    fat2Sector := geoFat2Sec + firstClus / sd.FAT_ENTRIES_PER_SECTOR
     cellOfs := (firstClus // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES
 
     ' The cluster must hold at least two sectors: the sector loops below walk sectors 1 on
-    bOk := (secPerClus >= 2 AND firstClus +>= sd.ROOT_CLUSTER AND firstClus +<= sd.debugGetTotalClusters() + 1)
+    bOk := (geoValid <> 0 AND secPerClus >= 2 AND firstClus +>= sd.ROOT_CLUSTER AND firstClus +<= geoTotalClus + 1)
     if bOk
         bOk := (sd.readSectorRaw(fatSector, @dhSaveFat) == sd.SUCCESS) AND (sd.readSectorRaw(fat2Sector, @dhSaveFat2) == sd.SUCCESS) AND (sd.readSectorRaw(dirSector, @dhSaveDir0) == sd.SUCCESS)
+    if bOk
+        ' The directory's cell must be the end of its chain: only then is the cell the plant overwrites
+        ' the directory's own, and the value put back the one it held
+        bOk := (utils.rd32(@dhSaveFat, cellOfs) & sd.FAT32_ENTRY_MASK) +>= sd.FAT32_EOC_MIN
     if bOk
         repeat secIdx from 1 to secPerClus - 1
             if NOT dhSectorIsZero(dirSector + secIdx)
                 bOk := false
                 quit
     ifnot bOk
-        debug("  SETUP FAILED - DHTEMPTY not located, its cluster under two sectors, its sectors not captured, or the rest of its cluster not zero")
+        debug("  SETUP FAILED - DHTEMPTY not located, its cluster under two sectors, its FAT cell not an end of chain, its sectors not captured, or the rest of its cluster not zero")
         utils.recordFail()
 
     if bOk
@@ -748,15 +792,16 @@ PRI dirChainCase(pTitle, plantValue) | status, hDir, pEntry, entryCount, secIdx,
         repeat entIdx from 2 to sd.SECTOR_SIZE / sd.DIR_ENTRY_SIZE - 1
             dhPlan[entIdx * sd.DIR_ENTRY_SIZE] := sd.DIR_ENTRY_DELETED
         bytefill(@dhFill, sd.DIR_ENTRY_DELETED, sd.SECTOR_SIZE)
-        status := sd.writeSectorRaw(dirSector, @dhPlan)
+        status := writeGuarded(dirSector, @dhPlan)
         repeat secIdx from 1 to secPerClus - 1
             if status == sd.SUCCESS
-                status := sd.writeSectorRaw(dirSector + secIdx, @dhFill)
+                status := writeGuarded(dirSector + secIdx, @dhFill)
 
         bytemove(@dhPlan, @dhSaveFat, sd.SECTOR_SIZE)
         utils.wr32(@dhPlan, cellOfs, plantValue)
+        debug("  plant ", uhex_(plantValue), " in FAT sector ", udec_(fatSector), " at offset ", udec_(cellOfs), ", over ", uhex_(utils.rd32(@dhSaveFat, cellOfs)))
         if status == sd.SUCCESS
-            status := sd.writeSectorRaw(fatSector, @dhPlan)
+            status := writeGuarded(fatSector, @dhPlan)
         if status == sd.SUCCESS
             status := sd.readSectorRaw(fatSector, @dhScratch)
         utils.evaluateSubBool(status == sd.SUCCESS AND utils.rd32(@dhScratch, cellOfs) == plantValue, @"deleted entries and the bad link planted", true)
@@ -780,15 +825,15 @@ PRI dirChainCase(pTitle, plantValue) | status, hDir, pEntry, entryCount, secIdx,
         utils.evaluateSubBool(bKept, @"FAT1 holds the planted sector, FAT2 is untouched", true)
 
         ' Put everything back: the FAT sectors, the first directory sector, and zeros after it
-        status := sd.writeSectorRaw(fatSector, @dhSaveFat)
+        status := writeGuarded(fatSector, @dhSaveFat)
         if status == sd.SUCCESS
-            status := sd.writeSectorRaw(fat2Sector, @dhSaveFat2)
+            status := writeGuarded(fat2Sector, @dhSaveFat2)
         if status == sd.SUCCESS
-            status := sd.writeSectorRaw(dirSector, @dhSaveDir0)
+            status := writeGuarded(dirSector, @dhSaveDir0)
         bytefill(@dhFill, 0, sd.SECTOR_SIZE)
         repeat secIdx from 1 to secPerClus - 1
             if status == sd.SUCCESS
-                status := sd.writeSectorRaw(dirSector + secIdx, @dhFill)
+                status := writeGuarded(dirSector + secIdx, @dhFill)
         bKept := (status == sd.SUCCESS) AND dhSectorIs(fatSector, @dhSaveFat) AND dhSectorIs(fat2Sector, @dhSaveFat2) AND dhSectorIs(dirSector, @dhSaveDir0)
         repeat secIdx from 1 to secPerClus - 1
             if NOT dhSectorIsZero(dirSector + secIdx)
@@ -830,17 +875,17 @@ PRI dirEndCase(pTitle) | status, hDir, pEntry, entryCount, secIdx, secPerClus, f
     utils.setCheckCountPerTest(5)                                               ' the five checks inside the setup gate; a failed gate scores one failing record
 
     sd.changeDirectory(@"/")
-    secPerClus := sd.sectorsPerCluster()
+    secPerClus := geoSecPerClus
     firstClus := findDirCluster()
-    dirSector := sd.debugGetDataSec() + (firstClus - sd.ROOT_CLUSTER) * secPerClus
-    fatSector := sd.debugGetFatSec() + firstClus / sd.FAT_ENTRIES_PER_SECTOR
+    dirSector := geoDataSec + (firstClus - sd.ROOT_CLUSTER) * secPerClus
+    fatSector := geoFatSec + firstClus / sd.FAT_ENTRIES_PER_SECTOR
     cellOfs := (firstClus // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES
-    nextFatSector := sd.debugGetFatSec() + (firstClus + 1) / sd.FAT_ENTRIES_PER_SECTOR
+    nextFatSector := geoFatSec + (firstClus + 1) / sd.FAT_ENTRIES_PER_SECTOR
     nextCellOfs := ((firstClus + 1) // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES
     foreignSector := dirSector + secPerClus + 1
 
     ' The directory must be one cluster long and the cluster after it must lie inside the volume
-    bOk := (secPerClus >= 2 AND firstClus +>= sd.ROOT_CLUSTER AND firstClus + 1 +<= sd.debugGetTotalClusters() + 1)
+    bOk := (geoValid <> 0 AND secPerClus >= 2 AND firstClus +>= sd.ROOT_CLUSTER AND firstClus + 1 +<= geoTotalClus + 1)
     if bOk
         bOk := (sd.readSectorRaw(fatSector, @dhScratch) == sd.SUCCESS) AND (sd.readSectorRaw(dirSector, @dhSaveDir0) == sd.SUCCESS) AND (sd.readSectorRaw(foreignSector, @dhSaveForeign) == sd.SUCCESS)
     if bOk
@@ -863,15 +908,15 @@ PRI dirEndCase(pTitle) | status, hDir, pEntry, entryCount, secIdx, secPerClus, f
         repeat secIdx from 2 to sd.SECTOR_SIZE / sd.DIR_ENTRY_SIZE - 1
             dhPlan[secIdx * sd.DIR_ENTRY_SIZE] := sd.DIR_ENTRY_DELETED
         bytefill(@dhFill, sd.DIR_ENTRY_DELETED, sd.SECTOR_SIZE)
-        status := sd.writeSectorRaw(dirSector, @dhPlan)
+        status := writeGuarded(dirSector, @dhPlan)
         repeat secIdx from 1 to secPerClus - 1
             if status == sd.SUCCESS
-                status := sd.writeSectorRaw(dirSector + secIdx, @dhFill)
+                status := writeGuarded(dirSector + secIdx, @dhFill)
         bytefill(@dhPlan, 0, sd.SECTOR_SIZE)
         bytemove(@dhPlan, @dhForeignName, sd.SFN_TOTAL_LEN)
         dhPlan[sd.DE_ATTR_OFFSET] := sd.ATTR_ARCHIVE
         if status == sd.SUCCESS
-            status := sd.writeSectorRaw(foreignSector, @dhPlan)
+            status := writeGuarded(foreignSector, @dhPlan)
         utils.evaluateSubBool(status == sd.SUCCESS, @"deleted entries planted, and a live entry past the cluster", true)
 
         entryCount := 0
@@ -897,13 +942,13 @@ PRI dirEndCase(pTitle) | status, hDir, pEntry, entryCount, secIdx, secPerClus, f
         utils.evaluateSubValue(badCalls, @"three more calls each report the end and serve nothing", 0)
 
         ' Put everything back: the first directory sector, zeros after it, the sector past it
-        status := sd.writeSectorRaw(dirSector, @dhSaveDir0)
+        status := writeGuarded(dirSector, @dhSaveDir0)
         bytefill(@dhFill, 0, sd.SECTOR_SIZE)
         repeat secIdx from 1 to secPerClus - 1
             if status == sd.SUCCESS
-                status := sd.writeSectorRaw(dirSector + secIdx, @dhFill)
+                status := writeGuarded(dirSector + secIdx, @dhFill)
         if status == sd.SUCCESS
-            status := sd.writeSectorRaw(foreignSector, @dhSaveForeign)
+            status := writeGuarded(foreignSector, @dhSaveForeign)
         bKept := (status == sd.SUCCESS) AND dhSectorIs(dirSector, @dhSaveDir0) AND dhSectorIs(foreignSector, @dhSaveForeign)
         repeat secIdx from 1 to secPerClus - 1
             if NOT dhSectorIsZero(dirSector + secIdx)
@@ -914,16 +959,19 @@ PRI dirEndCase(pTitle) | status, hDir, pEntry, entryCount, secIdx, secPerClus, f
 
 PRI saveFat1() | copyIdx
 ' Keep FAT[1] from both FATs, read raw while the volume is mounted, and where the FATs start,
-' for restoreFat1(). Records nothing if either FAT's start is unknown or either read fails.
+' for restoreFat1(). The geometry is read from the card's BPB here, the one read every raw
+' address in the suite comes from. Records nothing if the geometry cannot be read or either
+' FAT read fails.
 '
 ' @local copyIdx - 0 for FAT1, 1 for FAT2
 
     dhFat1Recorded := FALSE
-    dhFatSecFound := sd.debugGetFatSec()
-    dhSecPerFatFound := sd.debugGetSecPerFat()
-    if dhFatSecFound == 0 OR dhSecPerFatFound == 0
-        debug("  saveFat1: the FAT geometry is unknown; FAT[1] will not be restored")
+    if loadGeometry() <> sd.SUCCESS
+        debug("  saveFat1: the FAT geometry could not be read from the card; FAT[1] will not be restored")
         return
+    compareGeometry()
+    dhFatSecFound := geoFatSec
+    dhSecPerFatFound := geoSecPerFat
     dhFat1Recorded := TRUE
     repeat copyIdx from 0 to 1
         if sd.readSectorRaw(dhFatSecFound + copyIdx * dhSecPerFatFound, @dhFat1Buf) == sd.SUCCESS
@@ -947,7 +995,7 @@ PRI restoreFat1() | copyIdx
         if sd.readSectorRaw(dhFatSecFound + copyIdx * dhSecPerFatFound, @dhFat1Buf) == sd.SUCCESS
             if LONG[@dhFat1Buf + sd.FAT1_CELL_OFFSET] <> dhFat1Found[copyIdx]
                 LONG[@dhFat1Buf + sd.FAT1_CELL_OFFSET] := dhFat1Found[copyIdx]
-                if sd.writeSectorRaw(dhFatSecFound + copyIdx * dhSecPerFatFound, @dhFat1Buf) <> sd.SUCCESS
+                if writeGuarded(dhFatSecFound + copyIdx * dhSecPerFatFound, @dhFat1Buf) <> sd.SUCCESS
                     debug("  restoreFat1: write of FAT", udec_(copyIdx + 1), "'s first sector failed")
         else
             debug("  restoreFat1: read of FAT", udec_(copyIdx + 1), "'s first sector failed")
@@ -966,9 +1014,11 @@ PRI findDirCluster() : startClstr |secIdx, entIdx, entOfs, nameIdx, bMatch, bEnd
 ' @local rootSec - First sector of the root directory
 
     startClstr := 0
-    bEnd := false
-    rootSec := sd.debugGetRootSec()
-    repeat secIdx from 0 to sd.sectorsPerCluster() - 1
+    bEnd := (geoValid == 0)
+    rootSec := geoRootSec
+    repeat secIdx from 0 to geoSecPerClus - 1
+        if bEnd                                         ' no geometry: nothing is read
+            quit
         if sd.readSectorRaw(rootSec + secIdx, @dhScratch) <> sd.SUCCESS
             quit
         repeat entIdx from 0 to sd.SECTOR_SIZE / sd.DIR_ENTRY_SIZE - 1
@@ -988,6 +1038,111 @@ PRI findDirCluster() : startClstr |secIdx, entIdx, entOfs, nameIdx, bMatch, bEnd
                     quit
         if bEnd
             quit
+
+PRI loadGeometry() : status | reservedSecs
+' Read the volume's geometry from the card itself (MBR partition entry, then the VBR), so
+' every raw address is the card's own and not something the driver derived.
+'
+' @returns status - SUCCESS, or the failing raw read's code. geoValid is set only on SUCCESS
+' @local reservedSecs - Reserved sectors before the first FAT
+
+    geoValid := 0
+    status := sd.readSectorRaw(0, @dhScratch)
+    if status == sd.SUCCESS
+        geoVbrSec := utils.rd32(@dhScratch, sd.MBR_PART_LBA_OFFSET)
+        status := sd.readSectorRaw(geoVbrSec, @dhScratch)
+    if status == sd.SUCCESS
+        geoSecPerClus := dhScratch[BPB_SEC_PER_CLUS]
+        reservedSecs := utils.rd16(@dhScratch, BPB_RESERVED_SECS)
+        geoTotalSec := utils.rd32(@dhScratch, BPB_TOTAL_SEC32)
+        geoSecPerFat := utils.rd32(@dhScratch, BPB_SEC_PER_FAT32)
+        geoFatSec := geoVbrSec + reservedSecs
+        geoFat2Sec := geoFatSec + geoSecPerFat
+        geoDataSec := geoFat2Sec + geoSecPerFat
+        geoRootSec := geoDataSec + (utils.rd32(@dhScratch, BPB_ROOT_CLUS) - sd.ROOT_CLUSTER) * geoSecPerClus
+        geoTotalClus := (geoTotalSec - reservedSecs - 2 * geoSecPerFat) +/ geoSecPerClus
+        geoValid := 1
+
+PRI compareGeometry()
+' Set the driver's geometry getters beside what the BPB gave. A disagreement is printed and
+' changes no test decision: every address in the suite comes from the BPB, so the event stays
+' visible without the suite acting on the getter.
+
+    noteDisagreement(@"sectors per cluster", geoSecPerClus, sd.sectorsPerCluster())
+    noteDisagreement(@"VBR sector", geoVbrSec, sd.debugGetVbrSec())
+    noteDisagreement(@"FAT1 sector", geoFatSec, sd.debugGetFatSec())
+    noteDisagreement(@"sectors per FAT", geoSecPerFat, sd.debugGetSecPerFat())
+    noteDisagreement(@"data sector", geoDataSec, sd.debugGetDataSec())
+    noteDisagreement(@"root sector", geoRootSec, sd.debugGetRootSec())
+    noteDisagreement(@"data clusters", geoTotalClus, sd.debugGetTotalClusters())
+
+PRI noteDisagreement(pName, cardValue, driverValue)
+' Print one geometry value when the card and the driver differ.
+'
+' @param pName - Pointer to the name of the value
+' @param cardValue - The value as the BPB gives it
+' @param driverValue - The value as the driver's getter reports it
+
+    if cardValue <> driverValue
+        debug("  geometry ", zstr_(pName), ": card ", udec_(cardValue), ", driver ", udec_(driverValue))
+
+PRI writeGuarded(sector, pImage) : status
+' Raw sector write that refuses any sector outside the volume the BPB describes (geoVbrSec to
+' geoVbrSec + geoTotalSec - 1), prints the sector and that range, and writes nothing.
+'
+' @param sector - Absolute sector to write
+' @param pImage - Pointer to the 512 bytes to write
+' @returns status - The write's status, or E_INVALID_PARAM when the sector was refused
+
+    if geoValid <> 0 AND sector +>= geoVbrSec AND sector +< geoVbrSec + geoTotalSec
+        status := sd.writeSectorRaw(sector, pImage)
+    else
+        status := sd.E_INVALID_PARAM
+        debug(zstr_(@guardText), " ", udec_(sector), ", range ", udec_(geoVbrSec), " to ", udec_(geoVbrSec + geoTotalSec - 1))
+
+PRI listsFixtureDirs(hDir) : bBoth | pEntry, bFoundDir, bFoundEmpty
+' Read a directory handle to its end and report whether it lists both fixture directories,
+' DHTDIR1 and DHTEMPTY.
+'
+' @param hDir - Open directory handle, positioned at its start
+' @returns bBoth - TRUE when both names were listed
+' @local pEntry - Entry pointer from readDirectoryHandle()
+' @local bFoundDir - DHTDIR1 was listed
+' @local bFoundEmpty - DHTEMPTY was listed
+
+    bFoundDir := false
+    bFoundEmpty := false
+    repeat
+        pEntry := sd.readDirectoryHandle(hDir)
+        if pEntry == 0
+            quit
+        if strcomp(sd.fileName(), @dhTestDir)
+            bFoundDir := true
+        elseif strcomp(sd.fileName(), @dhEmptyDir)
+            bFoundEmpty := true
+    bBoth := bFoundDir AND bFoundEmpty
+    ifnot bBoth
+        debug("  DHTDIR1 listed ", udec_(bFoundDir <> 0), ", DHTEMPTY listed ", udec_(bFoundEmpty <> 0))
+
+PRI dirNameSlot(pName) : slot
+' Which of DHTDIR1's six names this is: ".", "..", its three files, its subdirectory.
+'
+' @param pName - Pointer to the name as fileName() gave it
+' @returns slot - 0 to 5 in the order above, or -1 for any other name
+
+    slot := -1
+    if strcomp(pName, @".")
+        slot := 0
+    elseif strcomp(pName, @"..")
+        slot := 1
+    elseif strcomp(pName, @dhFile1)
+        slot := 2
+    elseif strcomp(pName, @dhFile2)
+        slot := 3
+    elseif strcomp(pName, @dhFile3)
+        slot := 4
+    elseif strcomp(pName, @dhSubDir)
+        slot := 5
 
 PRI dhSectorIs(sector, pExpected) : bSame
 ' Read a sector raw and compare it with an image.

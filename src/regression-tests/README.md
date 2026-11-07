@@ -356,11 +356,17 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")                    ' REQUIRED, and never from the suite body
 
-PRI runSuiteBody()
+PRI runSuiteBody() | status
     runTests()
-    sd.unmount()                            ' ends any session runTests() left mounted, early return included
-    utils.startTest(@"stop() returns SUCCESS")
-    utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
+    status := sd.unmount()                  ' ends any session runTests() left mounted, early return included
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    if status == sd.E_NOT_MOUNTED
+        debug("   no driver session to end: the worker is not running")
+        status := sd.SUCCESS
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
     suite_done := 1                         ' set here so an early return from runTests() still reaches it
 
 PRI runTests() | status, pLabel
@@ -401,7 +407,7 @@ halts the worker cog, releases the API lock and returns the final unmount's stat
 the last chance buffered data has to reach the card. A suite that never calls it leaves the
 worker running and the lock held. A suite that stops the driver mid-run for its own purposes (the
 register, error-injection and format suites) still ends through `runSuiteBody()`: `unmount()` on
-a stopped driver changes nothing, and `stop()` on one returns SUCCESS.
+a stopped driver returns E_NOT_MOUNTED, which the template scores as SUCCESS, and `stop()` on one returns SUCCESS.
 
 **Key Functions:**
 | Function | Purpose |

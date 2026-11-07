@@ -423,10 +423,7 @@ and works.
 must clear the attribute first (or handle `E_FILE_PROTECTED`). A program that deleted, renamed or moved `.` or
 `..` was damaging its directory; it now gets the error.
 
-**Also changed in these methods.** `rename()` clears bits 3 and 4 of the entry's `DIR_NTRes`
-byte (the flags that make Windows show a short name in lower case), so a renamed file shows in
-the case of its new name. `moveFile()` keeps the byte whole: the name does not change, so it
-shows as it did. `rename()` writes the new short entry before it marks the
+**Also changed in these methods.** `rename()` writes the new short entry before it marks the
 old long-name entries deleted; if the marking then fails the file is renamed all the same and
 `rename()` returns the failing code. `createFileContiguous()` writes the entry with size 0 and
 first cluster 0, as the specification requires of an empty file, and keeps the reservation in the

@@ -2,7 +2,7 @@
 ''
 ''   File....... SD_RT_write_integrity_tests.spin2
 ''   Purpose.... Gate suite for write-path CONTENT integrity: prove that what the caller
-''               handed the driver is what the card actually holds, across every boundary
+''               handed the driver is what the file layer reads back from the card, across every boundary
 ''               where a write-path fault could hide, and say WHICH KIND of corruption it
 ''               is when it is not.
 ''
@@ -44,7 +44,9 @@
 ''               geometry-agnostic; multiple files written interleaved so the per-handle
 ''               buffers and the three cache tiers are all in play; and a raw-sector
 ''               round-trip that bypasses the file layer entirely, so a fault in the
-''               streamer path cannot hide behind the file API.
+''               streamer path cannot hide behind the file API; and a raw multi-block
+''               rewrite of a directory sector, which the file layer must see on its
+''               next open rather than serve from a cached copy.
 ''
 ''   Author..... Iron Sheep Productions, LLC
 ''   Updated.... 23 SEP 2026
@@ -75,9 +77,27 @@ CON
 
     MISMATCH_SHOW_BYTES = 8                     ' reportMismatch() prints at most this many actual bytes from the first bad offset
 
-    ' Sanctioned scratch LBAs -- same as SD_RT_raw_sector_tests
+    ' Scratch LBAs for the raw round-trip -- the same as SD_RT_raw_sector_tests. Before the
+    ' write, scratchRangeUsable() reads the boot records and requires both sectors to lie in the
+    ' data area, inside the volume, in clusters whose FAT cells read free.
     RAW_LBA    = 100_000
     RAW_COUNT  = 2
+
+    ' Boot-record fields read through readSectorRaw (FAT32 BPB, little-endian)
+    BPB_SEC_PER_CLUS_OFFSET = $0D       ' BYTE in the boot sector: sectors per cluster
+    BPB_RESERVED_OFFSET     = $0E       ' WORD in the boot sector: reserved sectors before FAT1
+    BPB_TOTSEC32_OFFSET     = $20       ' LONG in the boot sector: total sectors of the volume
+    BPB_FAT_SECTORS_OFFSET  = $24       ' LONG in the boot sector: sectors in one FAT
+    FAT_CELL_BYTES          = 4         ' bytes in one FAT cell
+    CLUSTER_BYTES_MAX       = 65_536    ' 128 sectors, the largest FAT32 cluster
+
+    ' patByte() adds one step per 64 KB of file offset, so offsets 64 KB apart differ
+    PAT_BLOCK_SHIFT = 16
+    PAT_BLOCK_MUL   = 101
+
+    ' Directory-sector rewrite group: the new entry is looked for in this many sectors from the
+    ' start of the root directory (8 covers a 4 KB cluster, the smallest the certification pairing uses)
+    ROOT_SCAN_SECTORS = 8
 
     ' Verdict codes. 0..3 are classify()'s content verdicts, the same encoding as
     ' SD_tx_phase_shmoo / SD_buffer_alignment_sweep. 4..6 are this suite's own: the three
@@ -104,12 +124,21 @@ DAT
     fileB       BYTE    "WINTEGB.BIN", 0
     fileC       BYTE    "WINTEGC.BIN", 0
 
+    ' Directory-sector rewrite group: two file names, their 11-byte on-disk forms, and the probe text
+    cohFileA    BYTE    "WICOHA.TXT", 0
+    cohFileB    BYTE    "WICOHB.TXT", 0
+    sfnCohA     BYTE    "WICOHA  TXT"
+    sfnCohB     BYTE    "WICOHB  TXT"
+    cohProbe    BYTE    "coherence probe", 0
+
 VAR
     BYTE    wrBuf[CHUNK]
     BYTE    rdBuf[CHUNK]
     BYTE    rdGuard[GUARD_SIZE]
     BYTE    rawWr[RAW_COUNT * 512]
     BYTE    rawRd[RAW_COUNT * 512]
+    BYTE    cohSector[CHUNK]                    ' the directory sector the coherence group reads, renames in, and writes back
+    BYTE    bootSector[CHUNK]                   ' work buffer for the raw boot-record reads (scratch-range gate, cluster geometry)
     ' Declared LAST so nothing can land between rdBuf and rdGuard, whose adjacency is the guard.
     LONG    reportedSize                        ' fileSizeHandle() at verifyFile()'s open; openFileRead()'s code if the open failed
 
@@ -152,21 +181,28 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody()
+PRI runSuiteBody() | status
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
 
     runTests()
-    sd.unmount()                                        ' ends any session runTests() left mounted, early return included
-    utils.startTest(@"stop() returns SUCCESS")
-    utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
+    status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    if status == sd.E_NOT_MOUNTED
+        debug("   no driver session to end: the worker is not running")
+        status := sd.SUCCESS
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
     suite_done := 1
 
-PRI runTests() | cBytes
+PRI runTests() | cBytes, mountStatus
 
-    if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) < 0
-        debug("MOUNT FAILED: ", sdec_(sd.error()))
+    mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(mountStatus == sd.SUCCESS, @"SETUP: mount SD card")
+        debug("MOUNT FAILED: ", sdec_(mountStatus))
         return
 
     utils.startTest(@"Driver worker runs on its mapped cog")
@@ -178,6 +214,7 @@ PRI runTests() | cBytes
     clusterBoundaryGroup(cBytes)
     multiFileGroup()
     rawRoundTripGroup()
+    cacheCoherenceGroup()
 
     cleanup()
 
@@ -206,18 +243,27 @@ PRI sectorBoundaryGroup() | sizes[7], idx, len
 '' -------------------------------------------------------------------------------------
 '' Group 2 -- cluster boundaries, geometry-agnostic
 '' -------------------------------------------------------------------------------------
-PRI clusterBoundaryGroup(cBytes) | sizes[4], idx
+PRI clusterBoundaryGroup(cBytes) | sizes[4], idx, bootSecPerClus, bGeometry
 
     utils.startTestGroup(@"Content integrity across cluster boundaries")
 
-    sizes[0] := cBytes - 1
-    sizes[1] := cBytes
-    sizes[2] := cBytes + 1
-    sizes[3] := (cBytes * 2) + 1
+    ' The sizes below come from clusterBytes(), so a getter that is wrong would place every
+    ' size away from the boundary it names. The getter is checked against the boot record on
+    ' the card, and both values are printed when they differ.
+    bootSecPerClus := bootSectorsPerCluster()
+    bGeometry := cBytes >= sd.SECTOR_SIZE and cBytes <= CLUSTER_BYTES_MAX and (cBytes & (cBytes - 1)) == 0 and cBytes == bootSecPerClus * sd.SECTOR_SIZE
+    ifnot bGeometry
+        debug("    clusterBytes()=", udec_(cBytes), " but the boot record says ", sdec_(bootSecPerClus), " sectors per cluster x ", udec_(sd.SECTOR_SIZE), " bytes")
 
-    repeat idx from 0 to 3
-        utils.startTest(@"Write/verify at cluster boundary")
-        roundTripOne(@fileA, sizes[idx], 0)
+    if utils.requireSetup(bGeometry, @"SETUP: clusterBytes() is a power of 2 from 512 to 65536 and equals the boot record's sectors per cluster x 512")
+        sizes[0] := cBytes - 1
+        sizes[1] := cBytes
+        sizes[2] := cBytes + 1
+        sizes[3] := (cBytes * 2) + 1
+
+        repeat idx from 0 to 3
+            utils.startTest(@"Write/verify at cluster boundary")
+            roundTripOne(@fileA, sizes[idx], 0)
 
 
 '' -------------------------------------------------------------------------------------
@@ -227,14 +273,14 @@ PRI clusterBoundaryGroup(cBytes) | sizes[4], idx
 '' written to the wrong file, a cache tier serving another file's sector) shows as
 '' content corruption rather than passing silently.
 '' -------------------------------------------------------------------------------------
-PRI multiFileGroup() | hndlA, hndlB, hndlC, len, off, verdict
+PRI multiFileGroup() | hndlA, hndlB, hndlC, len, off, bAllOpen, acceptedA, acceptedB, acceptedC, closeA, closeB, closeC, verdict
 
     utils.startTestGroup(@"Interleaved multi-file content integrity")
 
     len := 2048
 
     utils.startTest(@"Three files written interleaved")
-    utils.setCheckCountPerTest(3)
+    utils.setCheckCountPerTest(12)
 
     ' ESTABLISH THE PRECONDITION. The boundary groups above write through fileA and leave
     ' it on the card, so createFileNew() here returns E_FILE_EXISTS and every check below
@@ -249,32 +295,47 @@ PRI multiFileGroup() | hndlA, hndlB, hndlC, len, off, verdict
     hndlB := sd.createFileNew(@fileB)
     hndlC := sd.createFileNew(@fileC)
 
-    if hndlA < 0 or hndlB < 0 or hndlC < 0
+    bAllOpen := hndlA >= 0 and hndlB >= 0 and hndlC >= 0
+    acceptedA := 0
+    acceptedB := 0
+    acceptedC := 0
+
+    if bAllOpen
+        ' The bytes each file accepted are summed, as roundTripOne does, and asserted below
+        off := 0
+        repeat while off < len
+            acceptedA += writeChunk(hndlA, off, len, 0) #> 0
+            acceptedB += writeChunk(hndlB, off, len, 1) #> 0
+            acceptedC += writeChunk(hndlC, off, len, 2) #> 0
+            off += CHUNK
+    else
         ' Report the handle values, not a bare false: a precondition failure and a write
         ' failure look identical in the score line otherwise.
         debug("    handles: A=", sdec_(hndlA), " B=", sdec_(hndlB), " C=", sdec_(hndlC))
-        utils.evaluateSubValue(hndlA, @"handle A opened (>=0)", 0)
-        utils.evaluateSubValue(hndlB, @"handle B opened (>=0)", 0)
-        utils.evaluateSubValue(hndlC, @"handle C opened (>=0)", 0)
-        utils.showSubTestResults()
-        return
 
-    off := 0
-    repeat while off < len
-        writeChunk(hndlA, off, len, 0)
-        writeChunk(hndlB, off, len, 1)
-        writeChunk(hndlC, off, len, 2)
-        off += CHUNK
+    ' A handle that did open is closed even when another did not, so no slot leaks out of the test
+    closeA := closeIfOpen(hndlA)
+    closeB := closeIfOpen(hndlB)
+    closeC := closeIfOpen(hndlC)
 
-    sd.closeFileHandle(hndlA)
-    sd.closeFileHandle(hndlB)
-    sd.closeFileHandle(hndlC)
+    utils.evaluateSubBool(hndlA >= 0, @"file A created", true)
+    utils.evaluateSubBool(hndlB >= 0, @"file B created", true)
+    utils.evaluateSubBool(hndlC >= 0, @"file C created", true)
+    utils.evaluateSubValue(acceptedA, @"file A bytes accepted by writeHandle()", len)
+    utils.evaluateSubValue(acceptedB, @"file B bytes accepted by writeHandle()", len)
+    utils.evaluateSubValue(acceptedC, @"file C bytes accepted by writeHandle()", len)
+    utils.evaluateSubValue(closeA, @"file A closed", sd.SUCCESS)
+    utils.evaluateSubValue(closeB, @"file B closed", sd.SUCCESS)
+    utils.evaluateSubValue(closeC, @"file C closed", sd.SUCCESS)
 
     verdict := verifyFile(@fileA, len, 0)
+    reportVerdict(verdict)
     utils.evaluateSubValue(verdict, @"file A content", V_CORRECT)
     verdict := verifyFile(@fileB, len, 1)
+    reportVerdict(verdict)
     utils.evaluateSubValue(verdict, @"file B content", V_CORRECT)
     verdict := verifyFile(@fileC, len, 2)
+    reportVerdict(verdict)
     utils.evaluateSubValue(verdict, @"file C content", V_CORRECT)
     utils.showSubTestResults()
 
@@ -290,23 +351,103 @@ PRI rawRoundTripGroup() | idx, writeStatus, readStatus, verdict
 
     utils.startTestGroup(@"Raw multi-block round-trip (bypasses the file layer)")
 
-    utils.startTest(@"Raw sectors store exactly what was written")
-    utils.setCheckCountPerTest(3)
+    ' A sector number is not a free sector. The gate reads only: it requires both scratch
+    ' LBAs to lie in the data area, inside the volume, on clusters the FAT calls free, so
+    ' the write below cannot land in a FAT or on a live file. Nothing is written otherwise.
+    if utils.requireSetup(scratchRangeUsable(RAW_LBA, RAW_LBA + RAW_COUNT - 1), @"SETUP: scratch sectors lie in the data area on free clusters")
+        utils.startTest(@"Raw sectors store exactly what was written")
+        utils.setCheckCountPerTest(3)
 
-    repeat idx from 0 to (RAW_COUNT * 512) - 1
-        rawWr[idx] := patByte(idx, 0)
+        repeat idx from 0 to (RAW_COUNT * 512) - 1
+            rawWr[idx] := patByte(idx, 0)
 
-    writeStatus := sd.writeSectorsRaw(RAW_LBA, RAW_COUNT, @rawWr)                     ' status, not count (v1.8.0) -- SUCCESS (0) or negative
-    utils.evaluateSubValue(writeStatus, @"write status (SUCCESS)", sd.SUCCESS)
+        writeStatus := sd.writeSectorsRaw(RAW_LBA, RAW_COUNT, @rawWr)                     ' status, not count (v1.8.0) -- SUCCESS (0) or negative
+        utils.evaluateSubValue(writeStatus, @"write status (SUCCESS)", sd.SUCCESS)
 
-    bytefill(@rawRd, $5A, RAW_COUNT * 512)
-    readStatus := sd.readSectorsRaw(RAW_LBA, RAW_COUNT, @rawRd)                     ' status, not count (v1.8.0) -- SUCCESS (0) or negative
-    utils.evaluateSubValue(readStatus, @"read status (SUCCESS)", sd.SUCCESS)
+        bytefill(@rawRd, $5A, RAW_COUNT * 512)
+        readStatus := sd.readSectorsRaw(RAW_LBA, RAW_COUNT, @rawRd)                     ' status, not count (v1.8.0) -- SUCCESS (0) or negative
+        utils.evaluateSubValue(readStatus, @"read status (SUCCESS)", sd.SUCCESS)
 
-    verdict := classify(@rawRd, RAW_COUNT * 512, 0, 0)
-    reportVerdict(verdict)
-    utils.evaluateSubValue(verdict, @"raw content verdict", V_CORRECT)
-    utils.showSubTestResults()
+        verdict := classify(@rawRd, RAW_COUNT * 512, 0, 0)
+        reportVerdict(verdict)
+        utils.evaluateSubValue(verdict, @"raw content verdict", V_CORRECT)
+        utils.showSubTestResults()
+
+
+'' -------------------------------------------------------------------------------------
+'' Group 5 -- a raw multi-block write of a directory sector
+''
+'' Creates a file, locates its directory entry on disk, primes the directory cache with
+'' that sector, then REWRITES the sector via CMD25 with the entry renamed -- a raw
+'' multi-block write behind the file layer's back. Opening the new name must succeed and
+'' the old name must be gone. Against a driver whose multi-block write invalidates no cache
+'' tier, the directory cache serves the stale pre-rename sector: the new name is not found
+'' and the old name still opens.
+'' -------------------------------------------------------------------------------------
+PRI cacheCoherenceGroup() | rootSec, secIdx, scanSectors, entryOfs, entrySec, writeStatus, hProbe, hPrime, hNew, hStale, written, closeStatus, bFixture
+
+    utils.startTestGroup(@"Raw multi-block write of a directory sector is seen by the file layer")
+
+    sd.deleteFile(@cohFileA)                                ' self-establishing preconditions
+    sd.deleteFile(@cohFileB)
+
+    ' Setup, before the test is opened: a fixture that fails scores as one named setup failure
+    written := 0
+    closeStatus := sd.E_INVALID_HANDLE
+    hProbe := sd.createFileNew(@cohFileA)
+    if hProbe >= 0
+        written := sd.writeHandle(hProbe, @cohProbe, strsize(@cohProbe))
+        closeStatus := sd.closeFileHandle(hProbe)
+    bFixture := utils.requireSetup(hProbe >= 0 AND written == strsize(@cohProbe) AND closeStatus == sd.SUCCESS, @"SETUP: the coherence probe file is created, written and closed")
+
+    ' Locate the on-disk sector holding the new entry, in the first root sectors. The scan
+    ' stops at the end of the root's first cluster: a sector past it is not the root.
+    entrySec := -1
+    if bFixture
+        rootSec := sd.debugGetRootSec()
+        scanSectors := ROOT_SCAN_SECTORS <# sd.sectorsPerCluster()
+        repeat secIdx from 0 to scanSectors - 1
+            if sd.readSectorRaw(rootSec + secIdx, @cohSector) <> sd.SUCCESS
+                quit
+            repeat entryOfs from 0 to sd.SECTOR_SIZE - sd.DIR_ENTRY_SIZE step sd.DIR_ENTRY_SIZE
+                if sfnMatches(@cohSector + entryOfs, @sfnCohA)
+                    entrySec := rootSec + secIdx
+                    quit
+            if entrySec >= 0
+                quit
+        bFixture := utils.requireSetup(entrySec >= 0, @"SETUP: the new entry is in the first root sectors")
+
+    if bFixture
+        utils.startTest(@"CMD25 rewrite of a directory entry's sector: the new name opens and the old name is gone")
+        utils.setCheckCountPerTest(4)
+
+        ' Prime the directory cache with the entry's sector (the open's search
+        ' walks the root directory and leaves that sector cached)
+        hPrime := sd.openFileRead(@cohFileA)
+        if hPrime >= 0
+            sd.closeFileHandle(hPrime)
+        utils.evaluateSubBool(hPrime >= 0, @"the priming open found the file", true)
+
+        ' Rename the entry ON DISK via CMD25, behind the file layer's back
+        bytemove(@cohSector + entryOfs, @sfnCohB, sd.SFN_TOTAL_LEN)
+        writeStatus := sd.writeSectorsRaw(entrySec, 1, @cohSector)                    ' status, not count (v1.8.0)
+        utils.evaluateSubValue(writeStatus, @"writeSectorsRaw() of the renamed entry's sector", sd.SUCCESS)
+
+        ' The file layer must see the post-CMD25 directory contents. The old name is no longer
+        ' in the directory, so it is not found.
+        hNew := sd.openFileRead(@cohFileB)
+        hStale := sd.openFileRead(@cohFileA)
+        if hStale >= 0
+            sd.closeFileHandle(hStale)
+        if hNew >= 0
+            sd.closeFileHandle(hNew)
+        debug("  [cache coherence] priming open=", sdec_(hPrime), " new name open=", sdec_(hNew), " old name open=", sdec_(hStale))
+        utils.evaluateSubBool(hNew >= 0, @"the new name opens (cache re-read after CMD25)", true)
+        utils.evaluateSubValue(hStale, @"the old name is gone", sd.E_FILE_NOT_FOUND)
+        utils.showSubTestResults()
+
+    removeFixture(@cohFileB)                                ' the entry's on-disk name is B after the rewrite
+    removeFixture(@cohFileA)                                ' not there when renamed; covers early-failure residue
 
 
 '' -------------------------------------------------------------------------------------
@@ -448,54 +589,72 @@ PRI reportMismatch(pBuf, len, baseOff, seed) | idx, firstIdx, lastIdx, nBad, nSh
 
 '' The whole point of the suite: compare against an INDEPENDENTLY GENERATED expectation,
 '' never against the buffer that was written. Then say which kind of wrong it is.
-PRI classify(pBuf, len, baseOff, seed) : verdict | idx, corr, prev, nxt, late, early, nCorr, nLate, nEarly, nCheck
+PRI classify(pBuf, len, baseOff, seed) : verdict | idx, corr, prev, nxt, late, early, nLate, nEarly, nCheck, bAllMatch
 
-    ' SHORT BUFFERS FIRST -- AND THIS GUARD IS LOAD-BEARING.
-    ' The shift classifier needs a neighbour on each side, so it can only judge interior
-    ' bytes. Spin2's repeat-from-to AUTO-DETECTS DIRECTION (p2kbSpin2Repeat), so
-    ' `repeat idx from 1 to len - 2` with len=1 does NOT execute zero times -- it counts
-    ' DOWN through 1, 0, -1, reading out of bounds at both ends and returning a spurious
-    ' verdict. The 1-byte case in the sector-boundary group hits exactly that.
-    if len < 3
-        repeat idx from 0 to len - 1
-            if BYTE[pBuf][idx] <> patByte(baseOff + idx, seed)
-                return V_OTHER
-        return V_CORRECT
+    ' EVERY BYTE IS COMPARED FIRST, with exact equality, and only a chunk in which all of them
+    ' match is V_CORRECT. The shift classification below runs only on a chunk that already
+    ' differs, to say what kind of difference it is. It judges interior bytes alone (it needs a
+    ' neighbour on each side), so it must never be what decides that a chunk is correct: the
+    ' first and last byte of a chunk are the boundary bytes this suite exists to check.
+    ' len is at least 1: verifyFile() never judges an empty chunk, and Spin2's repeat-from-to
+    ' AUTO-DETECTS DIRECTION (p2kbSpin2Repeat), so a zero length would count DOWN.
+    bAllMatch := true
+    repeat idx from 0 to len - 1
+        if BYTE[pBuf][idx] <> patByte(baseOff + idx, seed)
+            bAllMatch := false
+            quit
 
-    nCorr := 0
-    nLate := 0
-    nEarly := 0
-    nCheck := 0
+    verdict := V_OTHER
+    if bAllMatch
+        verdict := V_CORRECT
+    elseif len >= 3
+        ' The interior needs len >= 3: `repeat idx from 1 to len - 2` with len=1 would count
+        ' DOWN through 1, 0, -1 and read out of bounds at both ends.
+        nLate := 0
+        nEarly := 0
+        nCheck := 0
 
-    repeat idx from 1 to len - 2
-        corr  := patByte(baseOff + idx, seed)
-        prev  := patByte(baseOff + idx - 1, seed)
-        nxt   := patByte(baseOff + idx + 1, seed)
-        late  := ((corr >> 1) | ((prev & 1) << 7)) & $FF
-        early := ((corr << 1) | ((nxt >> 7) & 1)) & $FF
-        nCheck++
-        if BYTE[pBuf][idx] == corr
-            nCorr++
-        elseif BYTE[pBuf][idx] == late
-            nLate++
-        elseif BYTE[pBuf][idx] == early
-            nEarly++
+        repeat idx from 1 to len - 2
+            corr  := patByte(baseOff + idx, seed)
+            prev  := patByte(baseOff + idx - 1, seed)
+            nxt   := patByte(baseOff + idx + 1, seed)
+            late  := ((corr >> 1) | ((prev & 1) << 7)) & $FF
+            early := ((corr << 1) | ((nxt >> 7) & 1)) & $FF
+            nCheck++
+            if BYTE[pBuf][idx] <> corr
+                if BYTE[pBuf][idx] == late
+                    nLate++
+                elseif BYTE[pBuf][idx] == early
+                    nEarly++
 
-    if nCorr == nCheck
-        return V_CORRECT
-    if (nLate * 100 / nCheck) >= 98
-        return V_LATE
-    if (nEarly * 100 / nCheck) >= 98
-        return V_EARLY
-    return V_OTHER
+        if (nLate * 100 / nCheck) >= 98
+            verdict := V_LATE
+        elseif (nEarly * 100 / nCheck) >= 98
+            verdict := V_EARLY
+
+
+PRI sfnMatches(pEntry, pSfn) : bMatch | idx
+' Compare a directory entry's 11-byte on-disk SFN field against an expected name
+'
+' @param pEntry - Pointer to the 32-byte directory entry (SFN at offset 0)
+' @param pSfn - Pointer to the expected 11-byte space-padded SFN
+' @returns bMatch - TRUE when all 11 bytes match
+' @local idx - Byte index
+
+    bMatch := true
+    repeat idx from 0 to sd.SFN_TOTAL_LEN - 1
+        if BYTE[pEntry + idx] <> BYTE[pSfn + idx]
+            bMatch := false
+            quit
 
 
 '' Pattern is a pure function of ABSOLUTE offset, so any chunk verifies independently.
 '' The seed separates files; the multiply-and-xor keeps neighbouring bytes unrelated so a
-'' one-bit shift cannot alias onto a correct value.
+'' one-bit shift cannot alias onto a correct value. The (absOff >> 16) term makes offsets
+'' 64 KB apart differ, so a 64 KB cluster cannot read as the cluster before it.
 PRI patByte(absOff, seed) : patternByte
 
-    patternByte := ((absOff * 7) + (seed * 89) + (absOff >> 8)) & $FF
+    patternByte := ((absOff * 7) + (seed * 89) + (absOff >> 8) + ((absOff >> PAT_BLOCK_SHIFT) * PAT_BLOCK_MUL)) & $FF
     patternByte ^= $5A
 
 
@@ -514,6 +673,88 @@ PRI reportVerdict(verdict)
 
 PRI cleanup()
 
-    sd.deleteFile(@fileA)
-    sd.deleteFile(@fileB)
-    sd.deleteFile(@fileC)
+    removeFixture(@fileA)
+    removeFixture(@fileB)
+    removeFixture(@fileC)
+
+
+' Delete a fixture. "Not there" is fine; any other failure is a failed setup, scored by name.
+PRI removeFixture(pName) | status
+
+    status := sd.deleteFile(pName)
+    if status <> sd.SUCCESS and status <> sd.E_FILE_NOT_FOUND
+        debug("    fixture ", zstr_(pName), " could not be deleted: ", sdec_(status))
+    utils.requireSetup(status == sd.SUCCESS or status == sd.E_FILE_NOT_FOUND, @"SETUP: a fixture file is removable")
+
+
+' Close a handle that opened; a handle that did not has nothing to close.
+PRI closeIfOpen(handle) : status
+
+    status := sd.E_INVALID_HANDLE
+    if handle >= 0
+        status := sd.closeFileHandle(handle)
+
+
+' Sectors per cluster as the boot record on the card states it, read through readSectorRaw:
+' the byte, or the negative status of the read that failed.
+PRI bootSectorsPerCluster() : secPerClus | status, vbrSec
+
+    status := sd.readSectorRaw(0, @bootSector)
+    secPerClus := status
+    if status == sd.SUCCESS
+        vbrSec := utils.rd32(@bootSector, sd.MBR_PART_LBA_OFFSET)
+        status := sd.readSectorRaw(vbrSec, @bootSector)
+        secPerClus := status
+        if status == sd.SUCCESS
+            secPerClus := BYTE[@bootSector + BPB_SEC_PER_CLUS_OFFSET]
+
+
+PRI scratchRangeUsable(firstLba, lastLba) : bUsable | vbrSec, fatSec, dataSec, volEnd, secPerClus, firstClus, lastClus, clstr, loadedFatSec, cellValue
+' Report whether every sector from firstLba to lastLba lies in the data area of the volume
+' on the card, in clusters whose FAT cells all read free. Reads only; bootSector is the work buffer.
+'
+' @param firstLba - First scratch sector the suite will write
+' @param lastLba - Last scratch sector the suite will write
+' @returns bUsable - TRUE when the whole range is in the data area, inside the volume, on free clusters
+' @local vbrSec - First sector of the volume, from the MBR's first partition entry
+' @local fatSec - First sector of FAT1
+' @local dataSec - First sector of the data area (cluster 2)
+' @local volEnd - First sector past the volume
+' @local secPerClus - Sectors per cluster
+' @local firstClus - Cluster holding firstLba
+' @local lastClus - Cluster holding lastLba
+' @local clstr - Cluster whose FAT cell is being read
+' @local loadedFatSec - FAT sector currently in bootSector
+' @local cellValue - The cell's 28-bit value; 0 means free
+
+    bUsable := false
+    if sd.readSectorRaw(0, @bootSector) <> sd.SUCCESS
+        debug("  scratch gate: the MBR could not be read")
+    else
+        vbrSec := utils.rd32(@bootSector, sd.MBR_PART_LBA_OFFSET)
+        if sd.readSectorRaw(vbrSec, @bootSector) <> sd.SUCCESS
+            debug("  scratch gate: the boot sector at ", udec_(vbrSec), " could not be read")
+        else
+            secPerClus := BYTE[@bootSector + BPB_SEC_PER_CLUS_OFFSET]
+            fatSec := vbrSec + utils.rd16(@bootSector, BPB_RESERVED_OFFSET)
+            dataSec := fatSec + sd.EXPECTED_FAT_COUNT * utils.rd32(@bootSector, BPB_FAT_SECTORS_OFFSET)
+            volEnd := vbrSec + utils.rd32(@bootSector, BPB_TOTSEC32_OFFSET)
+            if secPerClus == 0 or firstLba < dataSec or lastLba >= volEnd
+                debug("  scratch gate: LBA ", udec_(firstLba), "..", udec_(lastLba), " is not inside the data area: first data sector ", udec_(dataSec), ", volume ends at ", udec_(volEnd), ", sectors per cluster ", udec_(secPerClus))
+            else
+                firstClus := (firstLba - dataSec) / secPerClus + sd.ROOT_CLUSTER
+                lastClus := (lastLba - dataSec) / secPerClus + sd.ROOT_CLUSTER
+                bUsable := true
+                loadedFatSec := -1
+                repeat clstr from firstClus to lastClus
+                    if fatSec + clstr / sd.FAT_ENTRIES_PER_SECTOR <> loadedFatSec
+                        loadedFatSec := fatSec + clstr / sd.FAT_ENTRIES_PER_SECTOR
+                        if sd.readSectorRaw(loadedFatSec, @bootSector) <> sd.SUCCESS
+                            debug("  scratch gate: FAT sector ", udec_(loadedFatSec), " could not be read")
+                            bUsable := false
+                            quit
+                    cellValue := utils.rd32(@bootSector, (clstr // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES) & sd.FAT32_ENTRY_MASK
+                    if cellValue <> 0
+                        debug("  scratch gate: cluster ", udec_(clstr), " holds scratch LBAs but its FAT cell reads ", uhex_long_(cellValue), " (not free); first data sector ", udec_(dataSec))
+                        bUsable := false
+                        quit

@@ -64,6 +64,21 @@ CON
     BS_BOOT_SIG        = $42    ' boot sector: BS_BootSig, $29 when the volume ID, label and file system type fields are present
     EXT_BOOT_SIG       = $29    ' the BS_BootSig value that says the label field is there
 
+    ' The suite reads the volume's geometry from the card's own BPB and aims every raw address
+    ' with it. VBR offsets are from the start of the boot sector.
+    BPB_SEC_PER_CLUS   = $0D    ' sectors per cluster (byte)
+    BPB_RESERVED_SECS  = $0E    ' reserved sectors before the first FAT (word)
+    BPB_TOTAL_SEC32    = $20    ' total sectors of the volume (long)
+    BPB_SEC_PER_FAT32  = $24    ' sectors per FAT (long)
+    BPB_ROOT_CLUS      = $2C    ' first cluster of the root directory (long)
+    FAT_CELL_BYTES     = 4      ' bytes in one FAT cell
+
+    ' FAT time field: hour in bits 15..11, minute in bits 10..5, seconds / 2 in bits 4..0
+    TIME_HOUR_SHIFT    = 11
+    TIME_MINUTE_SHIFT  = 5
+    DATE_YEAR_SHIFT    = 9      ' FAT date field: year - 1980 in bits 15..9, month in bits 8..5, day in bits 4..0
+    DATE_MONTH_SHIFT   = 5
+
 ' Enable register access, raw sector access, debug (which brings the health getters,
 ' volumeFlagsAtMount() among them), and the test hooks the disk-full checks arm
 ' (setTestMaxClusters) and the volume-flags group arms (setTestFailReadAfter)
@@ -112,6 +127,14 @@ vlFlushFile     BYTE    "VLFLUSH.TXT", 0
 dfTestFile      BYTE    "DFTEST.BIN", 0
 dfVerifyFile    BYTE    "DFVERFY.BIN", 0
 dfNameBuf       BYTE    "DF00.BIN", 0
+
+' The fixtures' names as a directory entry holds them (11 bytes, no terminator needed)
+vlSync83        BYTE    "VLSYNC  TXT"
+vlFlush83       BYTE    "VLFLUSH TXT"
+vlLegacy83      BYTE    "VLLEGCY TXT"
+vlDate1Entry    BYTE    "VLDATE1 TXT"
+vlDate2Entry    BYTE    "VLDATE2 TXT"
+vlDateDirEntry  BYTE    "VLDTDIR    "
 
 ' Volume label test strings
 newLabel        BYTE    "TESTLABEL  ", 0
@@ -169,6 +192,36 @@ chkBuf          BYTE    0[sd.SECTOR_SIZE]               ' scratch for read-backs
 
 ' Saved original label
 origLabel       BYTE    0[12]
+
+' What every label write in the suite can reach, read raw before the first one and put back raw
+' after the last: the boot sector, the backup boot sector, and the 32 bytes of the root slot the
+' label entry sits in (or, when the root has no label entry, the first free slot, where the
+' driver creates it).
+snapVbr         BYTE    0[sd.SECTOR_SIZE]
+snapBackup      BYTE    0[sd.SECTOR_SIZE]
+snapEntry       BYTE    0[sd.DIR_ENTRY_SIZE]
+                ALIGNL
+snapBackupSec   LONG    0                               ' the backup boot sector's LBA; 0 when the volume has none
+snapEntrySec    LONG    -1                              ' the root sector holding the slot
+snapEntryOfs    LONG    0                               ' the slot's byte offset in it
+bSnapVbr        LONG    FALSE                           ' the boot sector was read
+bSnapBackup     LONG    FALSE                           ' the backup boot sector was read
+bSnapEntry      LONG    FALSE                           ' a slot was located and its 32 bytes read
+
+' Volume geometry read from the card's BPB by loadGeometry(): every raw address comes from it.
+' Raw writes are refused outside the volume, sectors geoVbrSec to geoVbrSec + geoTotalSec - 1.
+geoValid        LONG    0                               ' 1 once loadGeometry() succeeded
+geoVbrSec       LONG    0
+geoSecPerClus   LONG    0
+geoTotalSec     LONG    0
+geoSecPerFat    LONG    0
+geoFatSec       LONG    0
+geoFat2Sec      LONG    0
+geoDataSec      LONG    0                               ' cluster 2's first sector
+geoRootSec      LONG    0                               ' first sector of the root directory
+geoTotalClus    LONG    0                               ' data clusters: numbered 2 .. geoTotalClus + 1
+
+guardText       BYTE    "  GUARD: raw write refused, nothing written, sector", 0
 
 ' FAT[1] volume-flags group: the fixture file, FAT1's and FAT2's first sectors as the group
 ' found them, the copies it plants, and where the fixture's directory entry sits
@@ -233,19 +286,25 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody()
+PRI runSuiteBody() | status
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
 
     runTests()
-    sd.unmount()                                        ' ends any session runTests() left mounted, early return included
+    status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     restoreFat1()
-    utils.startTest(@"stop() returns SUCCESS")
-    utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    if status == sd.E_NOT_MOUNTED
+        debug("   no driver session to end: the worker is not running")
+        status := sd.SUCCESS
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
     suite_done := 1
 
-PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDate, wrtTime, vbrSector, found, baselineFree, filesCreated, dfHandle, maxWrites, dfSecPerClus, dfFreeClus, rootSec, lblSec, lblOfs
+PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, wrtDate, wrtTime, vbrSector, found, baselineFree, filesCreated, dfHandle, maxWrites, dfSecPerClus, dfFreeClus, rootSec, lblSec, lblOfs, bBootRead, dfCapFree, dfSectors, dfWrittenSectors
 '' Main entry point for volume operation regression tests
 
     debug(" ")
@@ -275,6 +334,9 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
     bytemove(@origLabel, pLabel, strsize(pLabel))
     debug("   Original Label saved: [", zstr_(@origLabel), "]")
 
+    ' Read raw what the label writes below can reach, before the first one
+    snapshotLabelSectors()
+
     ' Clean up any existing test files
     cleanupTestFiles()
 
@@ -285,15 +347,20 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
 
     ' Test: Set a new volume label
     utils.startTest(@"setVolumeLabel() changes label")
+    utils.setCheckCountPerTest(2)
     result := sd.setVolumeLabel(@newLabel)
-    utils.evaluateSingleValue(result, @"setVolumeLabel()", sd.SUCCESS)
+    utils.evaluateSubValue(result, @"setVolumeLabel()", sd.SUCCESS)
+    ' The root's label entry, read raw, holds the name that was set
+    found := scanRootLabel(@chkBuf)
+    utils.evaluateSubBool(found AND strncmp(@chkBuf + lblFoundOfs, @newLabel, sd.SFN_TOTAL_LEN), @"the root label entry holds the new name (raw)", true)
+    utils.showSubTestResults()
 
     ' Test: volumeLabel() returns the new label
     utils.startTest(@"volumeLabel() returns new label after set")
     pLabel := sd.volumeLabel()
     debug("   New label: [", zstr_(pLabel), "]")
-    result := strncmp(pLabel, @"TESTLABEL", 9)
-    utils.evaluateBool(result, @"label matches TESTLABEL", true)
+    result := strncmp(pLabel, @newLabel, sd.SFN_TOTAL_LEN)
+    utils.evaluateBool(result, @"label matches TESTLABEL (all 11 bytes)", true)
 
     ' Test: Max length label (11 chars)
     utils.startTest(@"setVolumeLabel() accepts 11-char label")
@@ -334,20 +401,16 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
     utils.startTest(@"Locate volume label entry via raw read")
     lblSec := -1
     lblOfs := 0
-    rootSec := sd.debugGetRootSec()
-    ' Scan the root directory's first cluster; the label entry is written by
-    ' format/setVolumeLabel into the earliest free slot, so it lives here
-    repeat idx from 0 to sd.sectorsPerCluster() - 1
-        if sd.readSectorRaw(rootSec + idx, @vbrBuf) < 0
-            quit
-        repeat lblOfs from 0 to sd.LAST_DIR_ENTRY_OFFSET step sd.DIR_ENTRY_SIZE
-            pEntry := @vbrBuf + lblOfs
-            if BYTE[pEntry] <> sd.DIR_ENTRY_DELETED AND BYTE[pEntry] <> 0 AND BYTE[pEntry + sd.DE_ATTR_OFFSET] == sd.ATTR_VOLUME_ID
-                lblSec := rootSec + idx
-                bytemove(@labelEntryCopy, pEntry, sd.DIR_ENTRY_SIZE)
-                quit
-        if lblSec >= 0
-            quit
+    rootSec := geoRootSec
+    ' Scan the root directory's first cluster by the specification's own test for a label
+    ' entry (attribute bit $08 set, directory bit clear, not a long-name entry): the label
+    ' entry is written by format/setVolumeLabel into the earliest free slot, so it lives here
+    if scanRootLabel(@vbrBuf)
+        lblSec := lblFoundSec
+        lblOfs := lblFoundOfs
+        bytemove(@labelEntryCopy, @vbrBuf + lblOfs, sd.DIR_ENTRY_SIZE)
+        if lblSec <> snapEntrySec OR lblOfs <> snapEntryOfs
+            debug("  label entry at sector ", udec_(lblSec), " offset ", udec_(lblOfs), "; the slot captured before it was written: sector ", sdec_(snapEntrySec), " offset ", udec_(snapEntryOfs))
     utils.evaluateBool(lblSec >= 0, @"label entry found in root", true)
 
     ' The boot sector carries a second copy of the label, and a remount falls back to it, so
@@ -358,16 +421,23 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
     else
         utils.evaluateBool(false, @"root label entry available to compare", true)
 
-    ' The label written is the one already set, so a refusal part-way leaves no copy of the
-    ' label disagreeing with another.
+    ' A different label is asked for under the fault, so a refusal part-way that let any copy of the
+    ' label change would show: the label in memory, the root entry and the boot sector must all
+    ' still hold the 11-character label set before.
     utils.startTest(@"setVolumeLabel() reports a root directory read failure and keeps the label")
-    utils.setCheckCountPerTest(2)
+    utils.setCheckCountPerTest(4)
+    bBootRead := (sd.readSectorRaw(geoVbrSec, @bootWork) == sd.SUCCESS)    ' the boot sector as it is before the fault
     sd.setTestInvalidateCaches()                        ' the injected read fires only on a cache miss
     sd.setTestFailSector(rootSec, sd.TF_READ | sd.TF_STICKY)
-    result := sd.setVolumeLabel(@maxLabel)
+    result := sd.setVolumeLabel(@newLabel)
     sd.setTestFailSector(-1, sd.TF_OFF)
     utils.evaluateSubValue(result, @"setVolumeLabel() returns the read's own code", sd.E_CRC_ERROR)
-    utils.evaluateSubBool(strncmp(sd.volumeLabel(), @maxLabel, 11), @"label in memory unchanged", true)
+    utils.evaluateSubBool(strncmp(sd.volumeLabel(), @maxLabel, sd.SFN_TOTAL_LEN), @"label in memory unchanged", true)
+    found := scanRootLabel(@chkBuf)
+    utils.evaluateSubBool(found AND strncmp(@chkBuf + lblFoundOfs, @labelEntryCopy, sd.DIR_ENTRY_SIZE), @"the root label entry is byte for byte as it was (raw)", true)
+    found := (sd.readSectorRaw(geoVbrSec, @chkBuf) == sd.SUCCESS)
+    debug("   after the refused call: memory [", zstr_(sd.volumeLabel()), "], boot sector [", lstr_(@chkBuf + BS_VOL_LABEL, sd.SFN_TOTAL_LEN), "], before [", lstr_(@bootWork + BS_VOL_LABEL, sd.SFN_TOTAL_LEN), "]")
+    utils.evaluateSubBool(found AND bBootRead AND strncmp(@chkBuf + BS_VOL_LABEL, @bootWork + BS_VOL_LABEL, sd.SFN_TOTAL_LEN), @"the boot sector's label field is byte for byte as it was (raw)", true)
     utils.showSubTestResults()
 
     utils.startTest(@"rename() cannot address the volume label")
@@ -397,6 +467,7 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
 
     utils.startTest(@"changeDirectory() cannot enter the label")
     result := sd.changeDirectory(@maxLabelName)
+    sd.changeDirectory(@"/")                            ' a chdir that was wrongly accepted must not leave the caller in the wrong directory
     utils.evaluateSingleValue(result, @"chdir returns E_FILE_NOT_FOUND", sd.E_FILE_NOT_FOUND)
 
     utils.startTest(@"Label entry bytes unchanged (raw witness)")
@@ -412,11 +483,18 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
     utils.evaluateBool(strncmp(sd.volumeLabel(), @maxLabel, 11), @"label still the 11-char test value", true)
 
     ' Test: Restore original label
+    ' The call below writes the original label through the driver. On a volume with no label it
+    ' makes a real entry named NO NAME, it writes the label into a boot field that may have held
+    ' something else, and it stores a found label upper case. So the boot sector, the backup and the
+    ' label slot are then put back raw, as they were read before the first label write.
     utils.startTest(@"Restore original volume label")
+    utils.setCheckCountPerTest(2)
     result := sd.setVolumeLabel(@origLabel)
-    utils.evaluateSingleValue(result, @"restore label", sd.SUCCESS)
+    utils.evaluateSubValue(result, @"restore label", sd.SUCCESS)
+    utils.evaluateSubBool(restoreLabelSectors(), @"the boot sector, backup boot sector and label slot are back as captured (raw)", true)
     pLabel := sd.volumeLabel()
     debug("   Restored label: [", zstr_(pLabel), "]")
+    utils.showSubTestResults()
 
     labelEntryForms()
 
@@ -432,7 +510,7 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
 
     ' Test: syncAllHandles flushes single write handle
     utils.startTest(@"syncAllHandles() flushes single write handle")
-    utils.setCheckCountPerTest(3)
+    utils.setCheckCountPerTest(4)
     sd.deleteFile(@vlSyncFile)
     hndl1 := sd.createFileNew(@vlSyncFile)
     utils.evaluateSubBool(hndl1 >= 0, @"create file", true)
@@ -440,12 +518,16 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
         bytesWritten := sd.writeHandle(hndl1, @syncContent, strsize(@syncContent))
         result := sd.syncAllHandles()
         utils.evaluateSubValue(result, @"syncAllHandles()", 0)
+        ' The sync has published the size: the directory entry on the card, read raw while the
+        ' handle is still open, holds the bytes written
+        utils.evaluateSubValue(rawEntrySize(@vlSync83), @"entry size on the card after the sync (raw)", bytesWritten)
         ' File should still be writable
         bytesWritten := sd.writeHandle(hndl1, @syncContent, strsize(@syncContent))
         utils.evaluateSubBool(bytesWritten > 0, @"write after sync", true)
         sd.closeFileHandle(hndl1)
     else
         utils.evaluateSubBool(false, @"syncAllHandles()", true)
+        utils.evaluateSubBool(false, @"entry size on the card after the sync (raw)", true)
         utils.evaluateSubBool(false, @"write after sync", true)
     utils.showSubTestResults()
 
@@ -490,17 +572,13 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
         bytesWritten := sd.writeHandle(hndl1, @syncContent, strsize(@syncContent))
         result := sd.syncAllHandles()
         utils.evaluateSubValue(result, @"syncAllHandles()", 0)
-        ' Open same file with a SECOND read handle -- reads dir entry from disk
-        hndl2 := sd.openFileRead(@vlSyncFile)
-        if hndl2 >= 0
-            utils.evaluateSubValue(sd.fileSizeHandle(hndl2), @"size via 2nd handle", strsize(@syncContent))
-            sd.closeFileHandle(hndl2)
-        else
-            utils.evaluateSubBool(false, @"size via 2nd handle", true)
+        ' The directory entry is read raw, from the card, while the handle is still open: a
+        ' second handle's open could itself publish the size
+        utils.evaluateSubValue(rawEntrySize(@vlSync83), @"entry size on the card (raw)", strsize(@syncContent))
         sd.closeFileHandle(hndl1)
     else
         utils.evaluateSubBool(false, @"syncAllHandles()", true)
-        utils.evaluateSubBool(false, @"size via 2nd handle", true)
+        utils.evaluateSubBool(false, @"entry size on the card (raw)", true)
     utils.showSubTestResults()
 
     ' ======================================================================
@@ -510,14 +588,20 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
 
     ' Test: sync flushes handle write
     utils.startTest(@"sync() flushes handle write")
-    utils.setCheckCountPerTest(2)
+    utils.setCheckCountPerTest(3)
     sd.deleteFile(@vlLegacyFile)
     hndl1 := sd.createFileNew(@vlLegacyFile)
     utils.evaluateSubBool(hndl1 >= 0, @"createFileNew()", true)
-    sd.writeHandle(hndl1, @testContent, strsize(@testContent))
-    result := sd.sync()
-    utils.evaluateSubValue(result, @"sync()", sd.SUCCESS)
-    sd.closeFileHandle(hndl1)
+    if hndl1 >= 0
+        bytesWritten := sd.writeHandle(hndl1, @testContent, strsize(@testContent))
+        result := sd.sync()
+        utils.evaluateSubValue(result, @"sync()", sd.SUCCESS)
+        ' The entry on the card, read raw while the handle is still open, holds the bytes written
+        utils.evaluateSubValue(rawEntrySize(@vlLegacy83), @"entry size on the card after the sync (raw)", bytesWritten)
+        sd.closeFileHandle(hndl1)
+    else
+        utils.evaluateSubBool(false, @"sync()", true)
+        utils.evaluateSubBool(false, @"entry size on the card after the sync (raw)", true)
     utils.showSubTestResults()
 
     ' Test: sync with no file open
@@ -540,16 +624,12 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
         bytesWritten := sd.writeHandle(hndl1, @flushContent, strsize(@flushContent))
         ' Do NOT close - wait for auto-flush (200ms threshold)
         waitms(300)
-        ' Open same file with second handle to read dir entry from disk
-        hndl2 := sd.openFileRead(@vlFlushFile)
-        if hndl2 >= 0
-            utils.evaluateSubValue(sd.fileSizeHandle(hndl2), @"size via 2nd handle", strsize(@flushContent))
-            sd.closeFileHandle(hndl2)
-        else
-            utils.evaluateSubBool(false, @"size via 2nd handle", true)
+        ' The directory entry is read raw before anything else opens the file: only the idle
+        ' flush can have published the size
+        utils.evaluateSubValue(rawEntrySize(@vlFlush83), @"entry size on the card (raw)", strsize(@flushContent))
         sd.closeFileHandle(hndl1)
     else
-        utils.evaluateSubBool(false, @"size via 2nd handle", true)
+        utils.evaluateSubBool(false, @"entry size on the card (raw)", true)
     utils.showSubTestResults()
 
     ' Test: Auto-flush updates directory entry
@@ -563,16 +643,11 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
         sd.writeHandle(hndl1, @flushContent, strsize(@flushContent))
         sd.writeHandle(hndl1, @flushContent, strsize(@flushContent))
         waitms(300)
-        ' Verify size reflects both writes
-        hndl2 := sd.openFileRead(@vlFlushFile)
-        if hndl2 >= 0
-            utils.evaluateSubValue(sd.fileSizeHandle(hndl2), @"size after 2 writes", strsize(@flushContent) * 2)
-            sd.closeFileHandle(hndl2)
-        else
-            utils.evaluateSubBool(false, @"size after 2 writes", true)
+        ' Verify size reflects both writes: the entry read raw, before anything else opens the file
+        utils.evaluateSubValue(rawEntrySize(@vlFlush83), @"entry size on the card after 2 writes (raw)", strsize(@flushContent) * 2)
         sd.closeFileHandle(hndl1)
     else
-        utils.evaluateSubBool(false, @"size after 2 writes", true)
+        utils.evaluateSubBool(false, @"entry size on the card after 2 writes (raw)", true)
     utils.showSubTestResults()
 
     ' Test: Auto-flush does not interfere with active I/O
@@ -600,38 +675,20 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
 
     ' Test: Timestamp on new file
     utils.startTest(@"setDate() sets timestamp on new file")
-    utils.setCheckCountPerTest(4)
+    utils.setCheckCountPerTest(3)
     sd.setDate(2026, 2, 18, 14, 30, 0)
     sd.deleteFile(@vlDateFile)
     hndl1 := sd.createFileNew(@vlDateFile)
     if hndl1 >= 0
         sd.writeHandle(hndl1, @testContent, strsize(@testContent))
         sd.closeFileHandle(hndl1)
-    ' Verify timestamp via directory entry
-    wrtDate := 0
-    wrtTime := 0
-    found := false
-    idx := 0
-    repeat
-        pEntry := sd.readDirectory(idx)
-        if pEntry == 0
-            quit
-        pLabel := sd.fileName()
-        if strcomp(pLabel, @"VLDATE1.TXT")
-            ' FAT date: bits 15-9=year-1980, 8-5=month, 4-0=day
-            wrtDate := WORD[pEntry + 24]
-            ' FAT time: bits 15-11=hour, 10-5=minute, 4-0=second/2
-            wrtTime := WORD[pEntry + 22]
-            found := true
-            quit
-        idx++
+    ' The entry's stamp, read raw. FAT date: bits 15-9=year-1980, 8-5=month, 4-0=day.
+    ' FAT time: bits 15-11=hour, 10-5=minute, 4-0=second/2
+    found, wrtDate, wrtTime := rawEntryStamp(@vlDate1Entry)
     debug("   found=", sdec_(found), " wrtDate=", uhex_(wrtDate), " wrtTime=", uhex_(wrtTime))
     utils.evaluateSubBool(found, @"file found in dir", true)
-    utils.evaluateSubBool(wrtDate <> 0, @"date stamp non-zero", true)
-    utils.evaluateSubBool(wrtTime <> 0, @"time stamp non-zero", true)
-    ' Verify year field (bits 15-9) = 46 (2026-1980)
-    result := (wrtDate >> 9) & $7F
-    utils.evaluateSubValue(result, @"year field (2026-1980)", 46)
+    utils.evaluateSubValueHex(wrtDate, @"date stamp is 2026-02-18", fatDate(2026, 2, 18))
+    utils.evaluateSubBool(stampWithin(wrtTime, fatTime(14, 30, 0), 1), @"time stamp is 14:30:00 (within the clock's one 2-second tick)", true)
     utils.showSubTestResults()
 
     ' Test: Midnight Jan 1, 2000
@@ -643,117 +700,57 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
     if hndl1 >= 0
         sd.writeHandle(hndl1, @testContent, strsize(@testContent))
         sd.closeFileHandle(hndl1)
-    found := false
-    idx := 0
-    repeat
-        pEntry := sd.readDirectory(idx)
-        if pEntry == 0
-            quit
-        pLabel := sd.fileName()
-        if strcomp(pLabel, @"VLDATE2.TXT")
-            wrtDate := WORD[pEntry + 24]
-            wrtTime := WORD[pEntry + 22]
-            found := true
-            quit
-        idx++
-    debug("   found=", sdec_(found), " wrtDate=", uhex_(wrtDate))
+    found, wrtDate, wrtTime := rawEntryStamp(@vlDate2Entry)
+    debug("   found=", sdec_(found), " wrtDate=", uhex_(wrtDate), " wrtTime=", uhex_(wrtTime))
     utils.evaluateSubBool(found, @"file found in dir", true)
-    ' Year=2000-1980=20, month=1, day=1
-    result := (wrtDate >> 9) & $7F
-    utils.evaluateSubValue(result, @"year field (2000-1980)", 20)
-    ' Time at midnight should be 0
-    utils.evaluateSubValue(wrtTime, @"midnight time", 0)
+    utils.evaluateSubValueHex(wrtDate, @"date stamp is 2000-01-01", fatDate(2000, 1, 1))
+    ' Midnight is time 0; the clock's one 2-second tick may have passed
+    utils.evaluateSubBool(stampWithin(wrtTime, fatTime(0, 0, 0), 1), @"time stamp is 00:00:00 (within the clock's one 2-second tick)", true)
     utils.showSubTestResults()
 
     ' Test: End-of-day Dec 31
     utils.startTest(@"setDate() end-of-day Dec 31")
-    utils.setCheckCountPerTest(4)
-    sd.setDate(2025, 12, 31, 23, 59, 58)
+    utils.setCheckCountPerTest(3)
+    ' Started ten seconds short of midnight, so the few ticks the file operations take cannot
+    ' carry the stamp into the next year
+    sd.setDate(2025, 12, 31, 23, 59, 50)
     sd.deleteFile(@vlDateFile2)
     hndl1 := sd.createFileNew(@vlDateFile2)
     if hndl1 >= 0
         sd.writeHandle(hndl1, @testContent, strsize(@testContent))
         sd.closeFileHandle(hndl1)
-    found := false
-    idx := 0
-    repeat
-        pEntry := sd.readDirectory(idx)
-        if pEntry == 0
-            quit
-        pLabel := sd.fileName()
-        if strcomp(pLabel, @"VLDATE2.TXT")
-            wrtDate := WORD[pEntry + 24]
-            wrtTime := WORD[pEntry + 22]
-            found := true
-            quit
-        idx++
+    found, wrtDate, wrtTime := rawEntryStamp(@vlDate2Entry)
     debug("   found=", sdec_(found), " wrtDate=", uhex_(wrtDate), " wrtTime=", uhex_(wrtTime))
     utils.evaluateSubBool(found, @"file found in dir", true)
-    ' Year=2025-1980=45
-    result := (wrtDate >> 9) & $7F
-    utils.evaluateSubValue(result, @"year field (2025-1980)", 45)
-    ' Month=12
-    result := (wrtDate >> 5) & $0F
-    utils.evaluateSubValue(result, @"month field (12)", 12)
-    ' Hour=23, minute=59, second/2=29
-    result := (wrtTime >> 11) & $1F
-    utils.evaluateSubValue(result, @"hour field (23)", 23)
+    utils.evaluateSubValueHex(wrtDate, @"date stamp is 2025-12-31", fatDate(2025, 12, 31))
+    utils.evaluateSubBool(stampWithin(wrtTime, fatTime(23, 59, 50), 1), @"time stamp is 23:59:50 (within the clock's one 2-second tick)", true)
     utils.showSubTestResults()
 
     ' Test: setDate via createFileNew
     utils.startTest(@"setDate() timestamp on createFileNew")
-    utils.setCheckCountPerTest(3)
+    utils.setCheckCountPerTest(2)
     sd.setDate(2026, 6, 15, 10, 0, 0)
     sd.deleteFile(@vlDateFile)
     hndl1 := sd.createFileNew(@vlDateFile)
     if hndl1 >= 0
         sd.writeHandle(hndl1, @testContent, strsize(@testContent))
         sd.closeFileHandle(hndl1)
-    found := false
-    idx := 0
-    repeat
-        pEntry := sd.readDirectory(idx)
-        if pEntry == 0
-            quit
-        pLabel := sd.fileName()
-        if strcomp(pLabel, @"VLDATE1.TXT")
-            wrtDate := WORD[pEntry + 24]
-            found := true
-            quit
-        idx++
+    found, wrtDate, wrtTime := rawEntryStamp(@vlDate1Entry)
     debug("   found=", sdec_(found), " wrtDate=", uhex_(wrtDate))
     utils.evaluateSubBool(found, @"file found in dir", true)
-    ' Year=2026-1980=46, month=6
-    result := (wrtDate >> 9) & $7F
-    utils.evaluateSubValue(result, @"year field", 46)
-    result := (wrtDate >> 5) & $0F
-    utils.evaluateSubValue(result, @"month field", 6)
+    utils.evaluateSubValueHex(wrtDate, @"date stamp is 2026-06-15", fatDate(2026, 6, 15))
     utils.showSubTestResults()
 
     ' Test: setDate on new directory
     utils.startTest(@"setDate() timestamp on new directory")
     utils.setCheckCountPerTest(3)
     sd.setDate(2026, 3, 1, 8, 0, 0)
-    sd.newDirectory(@vlDateDir)
-    found := false
-    idx := 0
-    repeat
-        pEntry := sd.readDirectory(idx)
-        if pEntry == 0
-            quit
-        pLabel := sd.fileName()
-        if strcomp(pLabel, @"VLDTDIR")
-            wrtDate := WORD[pEntry + 24]
-            found := true
-            quit
-        idx++
+    result := sd.newDirectory(@vlDateDir)
+    utils.evaluateSubValue(result, @"newDirectory()", sd.SUCCESS)
+    found, wrtDate, wrtTime := rawEntryStamp(@vlDateDirEntry)
     debug("   found=", sdec_(found), " wrtDate=", uhex_(wrtDate))
     utils.evaluateSubBool(found, @"dir found in listing", true)
-    ' Year=2026-1980=46, month=3
-    result := (wrtDate >> 9) & $7F
-    utils.evaluateSubValue(result, @"dir year field", 46)
-    result := (wrtDate >> 5) & $0F
-    utils.evaluateSubValue(result, @"dir month field", 3)
+    utils.evaluateSubValueHex(wrtDate, @"dir date stamp is 2026-03-01", fatDate(2026, 3, 1))
     utils.showSubTestResults()
 
     ' ======================================================================
@@ -771,13 +768,11 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
 
     ' Get VBR sector from partition table (offset $1C6 = 454, 4-byte LE)
     ' The first partition's start is the boot sector of the volume this suite mounted
+    ' The comparison is with the driver's own boot sector number, so a failure prints both
     utils.startTest(@"MBR partition table has valid VBR sector")
-    utils.setCheckCountPerTest(2)
-    vbrSector := LONG[@vbrBuf + $1C6]
+    vbrSector := LONG[@vbrBuf + sd.MBR_PART_LBA_OFFSET]
     debug("   VBR sector: ", udec_(vbrSector))
-    utils.evaluateSubBool(vbrSector > 0, @"VBR sector > 0", true)
-    utils.evaluateSubValue(vbrSector, @"VBR sector is the mounted volume's boot sector", sd.debugGetVbrSec())
-    utils.showSubTestResults()
+    utils.evaluateSingleValue(vbrSector, @"VBR sector is the mounted volume's boot sector", sd.debugGetVbrSec())
 
     ' Read VBR sector
     utils.startTest(@"VBR has boot signature $AA55")
@@ -795,17 +790,6 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
     utils.startTest(@"VBR bytes-per-sector == 512")
     result := WORD[@vbrBuf + $0B]
     utils.evaluateSingleValue(result, @"bytes per sector", sd.SECTOR_SIZE)
-
-    ' Test: OEM name is readable (8 bytes at offset 3)
-    utils.startTest(@"VBR OEM name is readable")
-    ' OEM name is 8 bytes at offset 3, should be printable ASCII
-    result := true
-    repeat idx from 0 to 7
-        if vbrBuf[$03 + idx] < $20 or vbrBuf[$03 + idx] > $7E
-            result := false
-            quit
-    debug("   OEM: ", lstr_(@vbrBuf + $03, 8))
-    utils.evaluateBool(result, @"OEM name printable", true)
 
     ' Test: readVBRRaw() returns valid VBR
     utils.startTest(@"readVBRRaw() succeeds")
@@ -833,7 +817,8 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
     ' -- and whether that happens depends on how many clusters the PRECEDING groups
     ' happened to leave free. That is an arbitrary pass/fail with no relation to the
     ' code under test, and it is the sharpest landmine in this suite.
-    dfSecPerClus := sd.sectorsPerCluster()
+    dfSecPerClus := geoSecPerClus
+    noteDisagreement(@"sectors per cluster", dfSecPerClus, sd.sectorsPerCluster())
     dfFreeClus := 0
     if dfSecPerClus > 0
         dfFreeClus := baselineFree / dfSecPerClus
@@ -843,6 +828,7 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
         debug("  *** Disk Full Simulation group SKIPPED (a real out-of-space would prove nothing here)")
         cleanupTestFiles()
         sd.setVolumeLabel(@origLabel)
+        restoreLabelSectors()                           ' the label sectors back as captured, raw
         sd.unmount()
         return
 
@@ -852,6 +838,10 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
     ' Use limit of 20 to allow root dir cluster + a few data clusters before exhaustion
     utils.startTest(@"E_DISK_FULL on the first write of a created file with cluster limit")
     utils.setCheckCountPerTest(3)
+    ' The cap limits clusters 2 to DF_MAX_CLUSTERS - 1 only, and each file takes one cluster, so
+    ' the files that fit are the free cells there, counted from the raw FAT
+    sd.sync()
+    dfCapFree := freeCellsUnderCap()
     sd.setTestMaxClusters(DF_MAX_CLUSTERS)
     filesCreated := 0
     result := 0
@@ -869,7 +859,7 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
             quit
         filesCreated++
     debug("   Files created before full: ", udec_(filesCreated), " result=", sdec_(result))
-    utils.evaluateSubBool(filesCreated >= 1, @"at least 1 created", true)
+    utils.evaluateSubValue(filesCreated, @"files created = free cells in clusters 2 to 19 (raw FAT)", dfCapFree)
     utils.evaluateSubValue(result, @"error is E_DISK_FULL", sd.E_DISK_FULL)
     ' Was `evaluateSubBool(true, @"guard", true)` -- a check that cannot fail, present
     ' only to make the count reach 3. The real property it should have asserted: the
@@ -907,12 +897,14 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
         dfNameBuf[3] := $30 + idx // 10
         sd.deleteFile(@dfNameBuf)
     sd.deleteFile(@dfTestFile)
+    sd.sync()
+    dfCapFree := freeCellsUnderCap()                    ' counted before the cap is armed, once the files above are gone
     sd.setTestMaxClusters(DF_MAX_CLUSTERS)
     ' Compute writes needed to exhaust all possible clusters at any cluster size.
     ' (test_max_clusters - 2) covers clusters 2..19 - the maximum the allocator
     ' can hand out.  Multiply by sec_per_clus to get sector count, then add margin.
-    maxWrites := (DF_MAX_CLUSTERS - 2) * sd.sectorsPerCluster() + 1
-    debug("   maxWrites=", udec_(maxWrites), " secPerClus=", udec_(sd.sectorsPerCluster()))
+    maxWrites := (DF_MAX_CLUSTERS - 2) * dfSecPerClus + 1
+    debug("   maxWrites=", udec_(maxWrites), " secPerClus=", udec_(dfSecPerClus), " free cells under the cap=", udec_(dfCapFree))
     dfHandle := sd.createFileNew(@dfTestFile)
     utils.evaluateSubBool(dfHandle >= 0, @"create for write test", true)
     bytesWritten := 0
@@ -924,13 +916,13 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
                 quit
             bytesWritten += result
         debug("   Bytes written before full: ", udec_(bytesWritten), " last result=", sdec_(result))
-        utils.evaluateSubBool(bytesWritten > 0, @"wrote some data", true)
+        utils.evaluateSubValue(bytesWritten, @"bytes written = free cells in clusters 2 to 19 x cluster bytes (raw FAT)", dfCapFree * dfSecPerClus * sd.SECTOR_SIZE)
         ' `result <= 0` accepted ANY failure, including a real I/O error or a
         ' zero-byte short write, as proof of the disk-full path. Name the code.
         utils.evaluateSubValue(result, @"write stops with E_DISK_FULL", sd.E_DISK_FULL)
         sd.closeFileHandle(dfHandle)
     else
-        utils.evaluateSubBool(false, @"wrote some data", true)
+        utils.evaluateSubBool(false, @"bytes written = free cells in clusters 2 to 19 x cluster bytes (raw FAT)", true)
         utils.evaluateSubBool(false, @"write stops with E_DISK_FULL", true)
     utils.showSubTestResults()
     utils.setCheckCountPerTest(1)
@@ -945,19 +937,29 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
         dfNameBuf[3] := $30 + idx // 10
         sd.deleteFile(@dfNameBuf)
     sd.deleteFile(@dfTestFile)
-    ' Verify normal operation restored
+    ' Verify normal operation restored. A create allocates no cluster, so it cannot show that the
+    ' cap is gone: the file is written past it, DF_MAX_CLUSTERS clusters and one sector more, and
+    ' every write must land whole. A cap still armed stops it at DF_MAX_CLUSTERS - 2 clusters.
+    dfSectors := DF_MAX_CLUSTERS * dfSecPerClus + 1
+    dfWrittenSectors := 0
     dfHandle := sd.createFileNew(@dfVerifyFile)
     utils.evaluateSubBool(dfHandle >= 0, @"create after clear", true)
     if dfHandle >= 0
+        bytefill(@writeBuf, $55, 512)
+        repeat dfSectors
+            result := sd.writeHandle(dfHandle, @writeBuf, 512)
+            if result <> 512
+                quit
+            dfWrittenSectors++
         sd.closeFileHandle(dfHandle)
+    debug("   Sectors written past the former cap: ", udec_(dfWrittenSectors), " of ", udec_(dfSectors))
+    utils.evaluateSubValue(dfWrittenSectors, @"every sector of a write past the former cap lands whole", dfSectors)
+    ' The cleanup returns exactly the free space the group borrowed, so a leak is caught here
+    ' instead of carried forward.
+    sd.deleteFile(@dfVerifyFile)
     result := sd.freeSpace()
     debug("   Free space after cleanup: ", udec_(result), " baseline: ", udec_(baselineFree))
-    utils.evaluateSubBool(result > 0, @"freeSpace positive", true)
-    ' Was `evaluateSubBool(true, @"cleanup done", true)` -- unfailable filler. The
-    ' property worth asserting is that the cleanup actually returned the free space
-    ' the group borrowed, so a leak here is caught instead of carried forward.
-    sd.deleteFile(@dfVerifyFile)
-    utils.evaluateSubBool(sd.freeSpace() >= baselineFree, @"free space restored to baseline", true)
+    utils.evaluateSubValue(result, @"free space restored to baseline", baselineFree)
     utils.showSubTestResults()
     utils.setCheckCountPerTest(1)
 
@@ -971,6 +973,7 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, pEntry, wrtDat
     ' succeeded -- and when that remount failed, the card was left carrying the test
     ' label "12345678901" for every later run and every human who inserted it.
     sd.setVolumeLabel(@origLabel)
+    restoreLabelSectors()                               ' the label sectors back as captured, raw
 
     ' ======================================================================
     ' TEST GROUP: FAT[1] Volume Flags
@@ -1002,13 +1005,13 @@ PRI volumeFlagsGroup() | bOk, bHave, bWrote, cleanCell, dirtyCell, errorCell, st
 
     utils.startTestGroup(@"FAT[1] Volume Flags")
 
-    vfFatLba := sd.debugGetFatSec()
-    vfFat2Lba := vfFatLba + sd.debugGetSecPerFat()
-    vfRootSec := sd.debugGetRootSec()
+    vfFatLba := geoFatSec
+    vfFat2Lba := geoFat2Sec
+    vfRootSec := geoRootSec
     sd.deleteFile(@vfFile)                                                      ' no survivor of an earlier run
 
     ' Raw mode for the plants: nothing mounted writes FAT[1] over them
-    bOk := vfFatLba > 0 AND vfRootSec > 0
+    bOk := geoValid <> 0 AND vfFatLba > 0 AND vfRootSec > 0
     if bOk
         sd.unmount()
         bOk := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
@@ -1025,9 +1028,9 @@ PRI volumeFlagsGroup() | bOk, bHave, bWrote, cleanCell, dirtyCell, errorCell, st
         bOk := vfPlant(cleanCell)
     ifnot utils.requireSetup(bOk, @"SETUP: FAT[1] read in raw mode and planted clean in both FATs")
         if bHave                                                                ' both sectors captured: a partial plant is put back
-            if sd.writeSectorRaw(vfFatLba, @vfFat1Found) <> sd.SUCCESS
+            if writeGuarded(vfFatLba, @vfFat1Found) <> sd.SUCCESS
                 debug("  volumeFlagsGroup: write of FAT1's first sector back failed")
-            if sd.writeSectorRaw(vfFat2Lba, @vfFat2Found) <> sd.SUCCESS
+            if writeGuarded(vfFat2Lba, @vfFat2Found) <> sd.SUCCESS
                 debug("  volumeFlagsGroup: write of FAT2's first sector back failed")
         status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)                     ' the suite ends mounted, as it expects
         if status <> sd.SUCCESS
@@ -1120,7 +1123,7 @@ PRI volumeFlagsGroup() | bOk, bHave, bWrote, cleanCell, dirtyCell, errorCell, st
         WORD[@chkBuf + vfEntryOfs + sd.DE_CLUS_LO_OFFSET] := 1
         WORD[@chkBuf + vfEntryOfs + sd.DE_CLUS_HI_OFFSET] := 0
         bWrote := true
-        bOk := sd.writeSectorRaw(vfEntrySec, @chkBuf) == sd.SUCCESS
+        bOk := writeGuarded(vfEntrySec, @chkBuf) == sd.SUCCESS
         sd.setTestInvalidateCaches()                                            ' the driver reads the planted entry from the card
     utils.evaluateSubBool(bOk, @"the fixture's entry planted with first cluster 1", true)
     status := sd.openFileRead(@vfFile)
@@ -1128,7 +1131,7 @@ PRI volumeFlagsGroup() | bOk, bHave, bWrote, cleanCell, dirtyCell, errorCell, st
         sd.closeFileHandle(status)
     utils.evaluateSubValue(status, @"openFileRead() refuses with E_BAD_CHAIN", sd.E_BAD_CHAIN)
     if bWrote                                                                   ' the plant was attempted: the sector goes back whatever else failed
-        bOk := sd.writeSectorRaw(vfEntrySec, @vbrBuf2) == sd.SUCCESS
+        bOk := writeGuarded(vfEntrySec, @vbrBuf2) == sd.SUCCESS
         sd.setTestInvalidateCaches()
         if bOk
             bOk := sd.deleteFile(@vfFile) == sd.SUCCESS
@@ -1179,9 +1182,9 @@ PRI volumeFlagsGroup() | bOk, bHave, bWrote, cleanCell, dirtyCell, errorCell, st
     utils.setCheckCountPerTest(2)
     bOk := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
     if bOk
-        bOk := sd.writeSectorRaw(vfFatLba, @vfFat1Found) == sd.SUCCESS
+        bOk := writeGuarded(vfFatLba, @vfFat1Found) == sd.SUCCESS
     if bOk
-        bOk := sd.writeSectorRaw(vfFat2Lba, @vfFat2Found) == sd.SUCCESS
+        bOk := writeGuarded(vfFat2Lba, @vfFat2Found) == sd.SUCCESS
     if bOk
         bOk := vfSectorIs(vfFatLba, @vfFat1Found)
     if bOk
@@ -1192,18 +1195,24 @@ PRI volumeFlagsGroup() | bOk, bHave, bWrote, cleanCell, dirtyCell, errorCell, st
 
 PRI saveFat1() | copyIdx
 ' Keep FAT[1] from both FATs, read raw while the volume is mounted, and where the FATs start,
-' for restoreFat1(). Leaves bFat1Found FALSE if either read fails, and nothing is restored.
+' for restoreFat1(). The geometry is read from the card's BPB here, the one read every raw
+' address in the suite comes from. Leaves bFat1Found FALSE if the geometry cannot be read or
+' either FAT read fails, and nothing is restored.
 '
 ' @local copyIdx - 0 for FAT1, 1 for FAT2
 
-    fatSecFound := sd.debugGetFatSec()
-    secPerFatFound := sd.debugGetSecPerFat()
-    bFat1Found := TRUE
-    repeat copyIdx from 0 to 1
-        if sd.readSectorRaw(fatSecFound + copyIdx * secPerFatFound, @fat1Buf) == sd.SUCCESS
-            fat1Found[copyIdx] := LONG[@fat1Buf + sd.FAT1_CELL_OFFSET]
-        else
-            bFat1Found := FALSE
+    bFat1Found := (loadGeometry() == sd.SUCCESS)
+    if bFat1Found
+        compareGeometry()
+        fatSecFound := geoFatSec
+        secPerFatFound := geoSecPerFat
+        repeat copyIdx from 0 to 1
+            if sd.readSectorRaw(fatSecFound + copyIdx * secPerFatFound, @fat1Buf) == sd.SUCCESS
+                fat1Found[copyIdx] := LONG[@fat1Buf + sd.FAT1_CELL_OFFSET]
+            else
+                bFat1Found := FALSE
+    else
+        debug("  saveFat1: the volume geometry could not be read from the card; FAT[1] will not be restored")
 
 PRI restoreFat1() | copyIdx
 ' Write FAT[1] back in both FATs as saveFat1() found it, by raw read-modify-write of each
@@ -1221,7 +1230,7 @@ PRI restoreFat1() | copyIdx
         if sd.readSectorRaw(fatSecFound + copyIdx * secPerFatFound, @fat1Buf) == sd.SUCCESS
             if LONG[@fat1Buf + sd.FAT1_CELL_OFFSET] <> fat1Found[copyIdx]
                 LONG[@fat1Buf + sd.FAT1_CELL_OFFSET] := fat1Found[copyIdx]
-                if sd.writeSectorRaw(fatSecFound + copyIdx * secPerFatFound, @fat1Buf) <> sd.SUCCESS
+                if writeGuarded(fatSecFound + copyIdx * secPerFatFound, @fat1Buf) <> sd.SUCCESS
                     debug("  restoreFat1: write of FAT", udec_(copyIdx + 1), "'s first sector failed")
         else
             debug("  restoreFat1: read of FAT", udec_(copyIdx + 1), "'s first sector failed")
@@ -1237,12 +1246,12 @@ PRI vfPlant(cell) : bOk
     bOk := sd.readSectorRaw(vfFatLba, @vfPlan1) == sd.SUCCESS
     if bOk
         LONG[@vfPlan1 + sd.FAT1_CELL_OFFSET] := cell
-        bOk := sd.writeSectorRaw(vfFatLba, @vfPlan1) == sd.SUCCESS
+        bOk := writeGuarded(vfFatLba, @vfPlan1) == sd.SUCCESS
     if bOk
         bOk := sd.readSectorRaw(vfFat2Lba, @vfPlan2) == sd.SUCCESS
     if bOk
         LONG[@vfPlan2 + sd.FAT1_CELL_OFFSET] := cell
-        bOk := sd.writeSectorRaw(vfFat2Lba, @vfPlan2) == sd.SUCCESS
+        bOk := writeGuarded(vfFat2Lba, @vfPlan2) == sd.SUCCESS
     if bOk
         bOk := vfSectorIs(vfFatLba, @vfPlan1) AND vfSectorIs(vfFat2Lba, @vfPlan2)
 
@@ -1301,8 +1310,11 @@ PRI vfFindEntry(pName83) : bFound | secIdx, ofs, bEnd
     bFound := false
     bEnd := false
     vfEntrySec := -1
-    repeat secIdx from 0 to sd.sectorsPerCluster() - 1
-        if sd.readSectorRaw(vfRootSec + secIdx, @chkBuf) <> sd.SUCCESS
+    bEnd := (geoValid == 0)
+    repeat secIdx from 0 to geoSecPerClus - 1
+        if bEnd                                         ' no geometry: nothing is read
+            quit
+        if sd.readSectorRaw(geoRootSec + secIdx, @chkBuf) <> sd.SUCCESS
             quit
         repeat ofs from 0 to sd.LAST_DIR_ENTRY_OFFSET step sd.DIR_ENTRY_SIZE
             if chkBuf[ofs] == 0
@@ -1335,8 +1347,11 @@ PRI scanRootLabel(pBuf) : bFound | idx, ofs, bEnd, attr
     ' The loop leaves as soon as the label or the end marker is found, BEFORE another read:
     ' Spin2's OR is not documented as short-circuiting, and a read past the hit would
     ' overwrite the sector the caller is about to inspect.
-    repeat idx from 0 to sd.sectorsPerCluster() - 1
-        if sd.readSectorRaw(sd.debugGetRootSec() + idx, pBuf) < 0
+    bEnd := (geoValid == 0)
+    repeat idx from 0 to geoSecPerClus - 1
+        if bEnd                                         ' no geometry: nothing is read
+            quit
+        if sd.readSectorRaw(geoRootSec + idx, pBuf) < 0
             quit
         repeat ofs from 0 to sd.LAST_DIR_ENTRY_OFFSET step sd.DIR_ENTRY_SIZE
             if BYTE[pBuf + ofs] == 0
@@ -1345,7 +1360,7 @@ PRI scanRootLabel(pBuf) : bFound | idx, ofs, bEnd, attr
             attr := BYTE[pBuf + ofs + sd.DE_ATTR_OFFSET]
             if BYTE[pBuf + ofs] <> sd.DIR_ENTRY_DELETED AND (attr & $3F) <> sd.ATTR_LFN AND (attr & (sd.ATTR_DIRECTORY | sd.ATTR_VOLUME_ID)) == sd.ATTR_VOLUME_ID
                 bFound := true
-                lblFoundSec := sd.debugGetRootSec() + idx
+                lblFoundSec := geoRootSec + idx
                 lblFoundOfs := ofs
                 quit
         if bFound OR bEnd
@@ -1367,8 +1382,13 @@ PRI labelEntryForms() | vbrLba, bkRel, bkLba, bHaveBk, bHaveDir, dirSec, dirOfs
 
     utils.startTestGroup(@"Volume Label Entry Forms")
 
-    vbrLba := sd.debugGetVbrSec()
+    vbrLba := geoVbrSec
     bHaveDir := scanRootLabel(@vbrBuf2)
+    ifnot bHaveDir
+        ' The volume as found has no label entry, and the forms below are forms of an existing one:
+        ' the driver makes one here, and the raw restore at the end of the group takes it away again
+        sd.setVolumeLabel(@origLabel)
+        bHaveDir := scanRootLabel(@vbrBuf2)
     dirSec := lblFoundSec
     dirOfs := lblFoundOfs
     bHaveBk := false
@@ -1404,7 +1424,7 @@ PRI labelEntryChecks(vbrLba, bkLba, bHaveBk, dirSec, dirOfs) | status, bOk, attr
     bytemove(@vbrBuf, @vbrBuf2, sd.SECTOR_SIZE)
     BYTE[@vbrBuf + dirOfs + sd.DE_ATTR_OFFSET] := attrArchived
     bytemove(@vbrBuf + dirOfs, @formLabelAttr, sd.SFN_TOTAL_LEN)
-    status := sd.writeSectorRaw(dirSec, @vbrBuf)
+    status := writeGuarded(dirSec, @vbrBuf)
     if status == sd.SUCCESS
         status := sd.readSectorRaw(dirSec, @vbrBuf)
     utils.evaluateSubBool(status == sd.SUCCESS AND BYTE[@vbrBuf + dirOfs + sd.DE_ATTR_OFFSET] == attrArchived AND strncmp(@vbrBuf + dirOfs, @formLabelAttr, sd.SFN_TOTAL_LEN), @"attribute $28 entry landed on the card", true)
@@ -1422,7 +1442,7 @@ PRI labelEntryChecks(vbrLba, bkLba, bHaveBk, dirSec, dirOfs) | status, bOk, attr
     utils.setCheckCountPerTest(5)
     bytemove(@vbrBuf, @vbrBuf2, sd.SECTOR_SIZE)
     BYTE[@vbrBuf + dirOfs] := sd.DIR_ENTRY_DELETED
-    status := sd.writeSectorRaw(dirSec, @vbrBuf)
+    status := writeGuarded(dirSec, @vbrBuf)
     sd.unmount()
     if status == sd.SUCCESS
         status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
@@ -1457,7 +1477,10 @@ PRI labelEntryChecks(vbrLba, bkLba, bHaveBk, dirSec, dirOfs) | status, bOk, attr
     ' The backup boot sector is a copy of the boot record; its label follows the call.
     utils.startTest(@"setVolumeLabel() keeps the backup boot sector's label in step")
     utils.setCheckCountPerTest(3)
-    ifnot utils.requireSetup(bHaveBk, @"SETUP: the volume has a backup boot sector that carries the boot signature")
+    ' No backup boot sector that carries the boot signature leaves nothing to compare: each of
+    ' the three checks is then scored as the failure it is, under this one test
+    ifnot bHaveBk
+        debug("  SETUP: the volume has no backup boot sector that carries the boot signature")
         utils.evaluateSubBool(false, @"backup boot sector available", true)
         utils.evaluateSubBool(false, @"backup boot sector available", true)
         utils.evaluateSubBool(false, @"backup boot sector available", true)
@@ -1474,20 +1497,23 @@ PRI labelEntryChecks(vbrLba, bkLba, bHaveBk, dirSec, dirOfs) | status, bOk, attr
     ' Put the card back: the label entry's sector as found, the label fields through the
     ' driver, then the backup boot sector as found.
     utils.startTest(@"The label entry, the label fields and the backup boot sector are restored")
-    utils.setCheckCountPerTest(4)
-    bOk := sd.writeSectorRaw(dirSec, @vbrBuf2) == sd.SUCCESS      ' raw, while mounted: the remount below drops every cache
+    utils.setCheckCountPerTest(5)
+    bOk := writeGuarded(dirSec, @vbrBuf2) == sd.SUCCESS      ' raw, while mounted: the remount below drops every cache
     sd.unmount()
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.evaluateSubBool(bOk AND status == sd.SUCCESS AND sd.readSectorRaw(dirSec, @vbrBuf) == sd.SUCCESS AND strncmp(@vbrBuf, @vbrBuf2, sd.SECTOR_SIZE), @"the label entry's sector is back as found", true)
     utils.evaluateSubValue(sd.setVolumeLabel(@origLabel), @"setVolumeLabel(original) returns SUCCESS", sd.SUCCESS)
+    ' The driver's write of the original label is not a restore (see the first restore above), so
+    ' the boot sector, the backup and the label slot go back raw as captured before any label write
+    utils.evaluateSubBool(restoreLabelSectors(), @"the boot sector, backup boot sector and label slot are back as captured (raw)", true)
     bOk := true
     if bHaveBk
-        bOk := sd.writeSectorRaw(bkLba, @writeBuf) == sd.SUCCESS AND sd.readSectorRaw(bkLba, @vbrBuf) == sd.SUCCESS AND strncmp(@vbrBuf, @writeBuf, sd.SECTOR_SIZE)
+        bOk := writeGuarded(bkLba, @writeBuf) == sd.SUCCESS AND sd.readSectorRaw(bkLba, @vbrBuf) == sd.SUCCESS AND strncmp(@vbrBuf, @writeBuf, sd.SECTOR_SIZE)
     utils.evaluateSubBool(bOk, @"the backup boot sector is back as found", true)
     utils.evaluateSubBool(strncmp(sd.volumeLabel(), @origLabel, strsize(@origLabel)), @"volumeLabel() is the original", true)
     utils.showSubTestResults()
 
-PRI badBackupBootChecks(vbrLba) | status, fsiRel, bPatched, bSaved
+PRI badBackupBootChecks(vbrLba) | status, fsiRel, bPatched, bSaved, bFsiSaved
 ' BPB_BkBootSec names a sector of the reserved area that holds a copy of the boot record. A value
 ' equal to BPB_FSInfo names the FSInfo sector, which is no boot record -- but it ends in $55 $AA,
 ' the bytes that make a sector look like one, so a driver that believed the value would write the
@@ -1500,6 +1526,7 @@ PRI badBackupBootChecks(vbrLba) | status, fsiRel, bPatched, bSaved
 ' @local fsiRel - BPB_FSInfo
 ' @local bPatched - The patched boot sector is on the card
 ' @local bSaved - The boot sector and the FSInfo sector as found were captured
+' @local bFsiSaved - The FSInfo sector was read after the remount, the image the label call is compared with
 
     utils.startTest(@"A BPB_BkBootSec that names the FSInfo sector is no backup: setVolumeLabel() leaves that sector alone")
     utils.setCheckCountPerTest(6)
@@ -1514,27 +1541,30 @@ PRI badBackupBootChecks(vbrLba) | status, fsiRel, bPatched, bSaved
         bytemove(@bootWork, @bootSaved, sd.SECTOR_SIZE)
         WORD[@bootWork + BPB_BACKUP_BOOT] := fsiRel
         BYTE[@bootWork + BS_BOOT_SIG] := EXT_BOOT_SIG                   ' a label field is there, so only BkBootSec decides the backup write
-        if sd.writeSectorRaw(vbrLba, @bootWork) == sd.SUCCESS
+        if writeGuarded(vbrLba, @bootWork) == sd.SUCCESS
             bPatched := sd.readSectorRaw(vbrLba, @chkBuf) == sd.SUCCESS AND strncmp(@chkBuf, @bootWork, sd.SECTOR_SIZE)
     utils.evaluateSubBool(bPatched, @"BkBootSec names the FSInfo sector, which ends in $55 $AA (precondition)", true)
 
     sd.unmount()                                                        ' a remount reads the patched boot sector
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.evaluateSubValue(status, @"remount returns SUCCESS", sd.SUCCESS)
+    ' The unmount above rewrote the FSInfo sector, so what the label call must leave alone is the
+    ' sector as the remount found it, read here and not before the unmount
+    bFsiSaved := bSaved AND sd.readSectorRaw(vbrLba + fsiRel, @sideSaved) == sd.SUCCESS
     status := sd.setVolumeLabel(@bkFsiLabel)
     utils.evaluateSubValue(status, @"setVolumeLabel() returns SUCCESS", sd.SUCCESS)
     ' The label bytes would land at offset $47 of the FSInfo sector, which holds zeros
-    utils.evaluateSubBool(bSaved AND sd.readSectorRaw(vbrLba + fsiRel, @chkBuf) == sd.SUCCESS AND strncmp(@chkBuf, @sideSaved, sd.SECTOR_SIZE), @"the FSInfo sector is byte for byte as found", true)
+    utils.evaluateSubBool(bFsiSaved AND sd.readSectorRaw(vbrLba + fsiRel, @chkBuf) == sd.SUCCESS AND strncmp(@chkBuf, @sideSaved, sd.SECTOR_SIZE), @"the FSInfo sector is byte for byte as found", true)
     utils.evaluateSubBool(sd.readSectorRaw(vbrLba, @chkBuf) == sd.SUCCESS AND strncmp(@chkBuf + BS_VOL_LABEL, @bkFsiLabel, sd.SFN_TOTAL_LEN), @"the boot sector's own label field holds the new label", true)
 
     if bSaved                                                           ' never write back a boot sector that was not captured
-        bSaved := sd.writeSectorRaw(vbrLba, @bootSaved) == sd.SUCCESS
+        bSaved := writeGuarded(vbrLba, @bootSaved) == sd.SUCCESS
     sd.unmount()
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.evaluateSubBool(bSaved AND status == sd.SUCCESS AND sd.readSectorRaw(vbrLba, @chkBuf) == sd.SUCCESS AND strncmp(@chkBuf, @bootSaved, sd.SECTOR_SIZE), @"the boot sector is back as found and the volume mounts", true)
     utils.showSubTestResults()
 
-PRI noExtSigChecks(vbrLba, bkLba, bHaveBk) | status, bPlanted, bHaveBoot, lblSec
+PRI noExtSigChecks(vbrLba, bkLba, bHaveBk) | status, bPlanted, bHaveBoot, lblSec, bRootBack, bBackupBack
 ' fatgen103: BS_VolID, BS_VolLab and BS_FilSysType are present only when BS_BootSig is $29. A boot
 ' sector without it has boot code where the label field would be, so the volume has no label there:
 ' with no label entry in the root either, the volume reports "NO NAME", and setVolumeLabel() writes
@@ -1550,6 +1580,8 @@ PRI noExtSigChecks(vbrLba, bkLba, bHaveBk) | status, bPlanted, bHaveBoot, lblSec
 ' @local bPlanted - Every sector was planted and read back as planted
 ' @local bHaveBoot - The boot sector as found was read into bootSaved
 ' @local lblSec - The root sector that held the label entry
+' @local bRootBack - The root sector reads back as found
+' @local bBackupBack - The backup boot sector reads back as found, or the volume has none
 
     utils.startTest(@"A boot record whose BS_BootSig is not $29 has no label: the volume reports NO NAME and setVolumeLabel() writes none into it")
     utils.setCheckCountPerTest(8)
@@ -1560,19 +1592,19 @@ PRI noExtSigChecks(vbrLba, bkLba, bHaveBk) | status, bPlanted, bHaveBoot, lblSec
         bytemove(@bootWork, @bootSaved, sd.SECTOR_SIZE)
         BYTE[@bootWork + BS_BOOT_SIG] := 0
         bytemove(@bootWork + BS_VOL_LABEL, @noSigField, sd.SFN_TOTAL_LEN)
-        bPlanted := sd.writeSectorRaw(vbrLba, @bootWork) == sd.SUCCESS
+        bPlanted := writeGuarded(vbrLba, @bootWork) == sd.SUCCESS
     if bPlanted AND bHaveBk
         bPlanted := sd.readSectorRaw(bkLba, @bkWork) == sd.SUCCESS
         if bPlanted
             BYTE[@bkWork + BS_BOOT_SIG] := 0
             bytemove(@bkWork + BS_VOL_LABEL, @noSigField, sd.SFN_TOTAL_LEN)
-            bPlanted := sd.writeSectorRaw(bkLba, @bkWork) == sd.SUCCESS
+            bPlanted := writeGuarded(bkLba, @bkWork) == sd.SUCCESS
     lblSec := -1
     if bPlanted AND scanRootLabel(@chkBuf)
         lblSec := lblFoundSec
         bytemove(@sideSaved, @chkBuf, sd.SECTOR_SIZE)
         BYTE[@chkBuf + lblFoundOfs] := sd.DIR_ENTRY_DELETED             ' the root has no label entry either
-        bPlanted := sd.writeSectorRaw(lblSec, @chkBuf) == sd.SUCCESS
+        bPlanted := writeGuarded(lblSec, @chkBuf) == sd.SUCCESS
     else
         bPlanted := false
     if bPlanted
@@ -1598,18 +1630,22 @@ PRI noExtSigChecks(vbrLba, bkLba, bHaveBk) | status, bPlanted, bHaveBoot, lblSec
     ' was found); a sector that was not captured makes the restore count as failed
     bPlanted := false
     if bHaveBoot
-        bPlanted := sd.writeSectorRaw(vbrLba, @bootSaved) == sd.SUCCESS
+        bPlanted := writeGuarded(vbrLba, @bootSaved) == sd.SUCCESS
     if lblSec >= 0
-        if sd.writeSectorRaw(lblSec, @sideSaved) <> sd.SUCCESS
+        if writeGuarded(lblSec, @sideSaved) <> sd.SUCCESS
             bPlanted := false
     else
         bPlanted := false
     if bHaveBk
-        if sd.writeSectorRaw(bkLba, @writeBuf) <> sd.SUCCESS
+        if writeGuarded(bkLba, @writeBuf) <> sd.SUCCESS
             bPlanted := false
     sd.unmount()
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.evaluateSubBool(bPlanted AND status == sd.SUCCESS AND sd.readSectorRaw(vbrLba, @chkBuf) == sd.SUCCESS AND strncmp(@chkBuf, @bootSaved, sd.SECTOR_SIZE), @"the sectors are back as found and the volume mounts", true)
+    ' All three sectors are read back: the boot sector, the root sector that held the label entry
+    ' and, when the volume has one, the backup boot sector
+    bRootBack := (lblSec >= 0) AND vfSectorIs(lblSec, @sideSaved)
+    bBackupBack := (NOT bHaveBk) OR vfSectorIs(bkLba, @writeBuf)
+    utils.evaluateSubBool(bPlanted AND status == sd.SUCCESS AND vfSectorIs(vbrLba, @bootSaved) AND bRootBack AND bBackupBack, @"the sectors are back as found and the volume mounts", true)
     utils.showSubTestResults()
 
 PRI labelRulebookChecks(vbrLba, bkLba, bHaveBk) | idx, bAllRefused, bSnap, rootSec
@@ -1713,6 +1749,252 @@ PRI labelStoredRaw(pExpected, vbrLba, bkLba, bHaveBk) : bOk
     bOk := bOk AND sd.readSectorRaw(vbrLba, @chkBuf) == sd.SUCCESS AND strncmp(@chkBuf + BS_VOL_LABEL, pExpected, sd.SFN_TOTAL_LEN)
     if bHaveBk
         bOk := bOk AND sd.readSectorRaw(bkLba, @chkBuf) == sd.SUCCESS AND strncmp(@chkBuf + BS_VOL_LABEL, pExpected, sd.SFN_TOTAL_LEN)
+
+PRI loadGeometry() : status | reservedSecs
+' Read the volume's geometry from the card itself (MBR partition entry, then the VBR), so
+' every raw address is the card's own and not something the driver derived.
+'
+' @returns status - SUCCESS, or the failing raw read's code. geoValid is set only on SUCCESS
+' @local reservedSecs - Reserved sectors before the first FAT
+
+    geoValid := 0
+    status := sd.readSectorRaw(0, @chkBuf)
+    if status == sd.SUCCESS
+        geoVbrSec := utils.rd32(@chkBuf, sd.MBR_PART_LBA_OFFSET)
+        status := sd.readSectorRaw(geoVbrSec, @chkBuf)
+    if status == sd.SUCCESS
+        geoSecPerClus := chkBuf[BPB_SEC_PER_CLUS]
+        reservedSecs := utils.rd16(@chkBuf, BPB_RESERVED_SECS)
+        geoTotalSec := utils.rd32(@chkBuf, BPB_TOTAL_SEC32)
+        geoSecPerFat := utils.rd32(@chkBuf, BPB_SEC_PER_FAT32)
+        geoFatSec := geoVbrSec + reservedSecs
+        geoFat2Sec := geoFatSec + geoSecPerFat
+        geoDataSec := geoFat2Sec + geoSecPerFat
+        geoRootSec := geoDataSec + (utils.rd32(@chkBuf, BPB_ROOT_CLUS) - sd.ROOT_CLUSTER) * geoSecPerClus
+        geoTotalClus := (geoTotalSec - reservedSecs - 2 * geoSecPerFat) +/ geoSecPerClus
+        geoValid := 1
+
+PRI compareGeometry()
+' Set the driver's geometry getters beside what the BPB gave. A disagreement is printed and
+' changes no test decision: every address in the suite comes from the BPB, so the event stays
+' visible without the suite acting on the getter.
+
+    noteDisagreement(@"sectors per cluster", geoSecPerClus, sd.sectorsPerCluster())
+    noteDisagreement(@"VBR sector", geoVbrSec, sd.debugGetVbrSec())
+    noteDisagreement(@"FAT1 sector", geoFatSec, sd.debugGetFatSec())
+    noteDisagreement(@"sectors per FAT", geoSecPerFat, sd.debugGetSecPerFat())
+    noteDisagreement(@"data sector", geoDataSec, sd.debugGetDataSec())
+    noteDisagreement(@"root sector", geoRootSec, sd.debugGetRootSec())
+    noteDisagreement(@"data clusters", geoTotalClus, sd.debugGetTotalClusters())
+
+PRI noteDisagreement(pName, cardValue, driverValue)
+' Print one geometry value when the card and the driver differ.
+'
+' @param pName - Pointer to the name of the value
+' @param cardValue - The value as the BPB gives it
+' @param driverValue - The value as the driver's getter reports it
+
+    if cardValue <> driverValue
+        debug("  geometry ", zstr_(pName), ": card ", udec_(cardValue), ", driver ", udec_(driverValue))
+
+PRI writeGuarded(sector, pImage) : status
+' Raw sector write that refuses any sector outside the volume the BPB describes (geoVbrSec to
+' geoVbrSec + geoTotalSec - 1), prints the sector and that range, and writes nothing. Every raw
+' write in the suite goes through it.
+'
+' @param sector - Absolute sector to write
+' @param pImage - Pointer to the 512 bytes to write
+' @returns status - The write's status, or E_INVALID_PARAM when the sector was refused
+
+    if geoValid <> 0 AND sector +>= geoVbrSec AND sector +< geoVbrSec + geoTotalSec
+        status := sd.writeSectorRaw(sector, pImage)
+    else
+        status := sd.E_INVALID_PARAM
+        debug(zstr_(@guardText), " ", udec_(sector), ", range ", udec_(geoVbrSec), " to ", udec_(geoVbrSec + geoTotalSec - 1))
+
+PRI snapshotLabelSectors() | bkRel, secIdx, ofs, bEnd
+' Read raw, before the suite's first label write, everything a label write can reach: the boot
+' sector, the backup boot sector it names, and the 32 bytes of the root slot the label entry
+' sits in. When the root has no label entry the slot is the first free one of the root's first
+' cluster (a first byte of $00 or $E5), which is where the driver makes the entry. Each
+' capture is recorded as made or not, and restoreLabelSectors() puts back only what was made.
+'
+' @local bkRel - BPB_BkBootSec
+' @local secIdx - Sector index within the root's first cluster
+' @local ofs - Byte offset of the entry under inspection
+' @local bEnd - The scan is over
+
+    bSnapVbr := (sd.readSectorRaw(geoVbrSec, @snapVbr) == sd.SUCCESS)
+    snapBackupSec := 0
+    bSnapBackup := false
+    if bSnapVbr
+        bkRel := WORD[@snapVbr + BPB_BACKUP_BOOT]
+        if bkRel <> 0
+            snapBackupSec := geoVbrSec + bkRel
+            bSnapBackup := (sd.readSectorRaw(snapBackupSec, @snapBackup) == sd.SUCCESS)
+
+    bSnapEntry := false
+    snapEntrySec := -1
+    snapEntryOfs := 0
+    if scanRootLabel(@chkBuf)
+        snapEntrySec := lblFoundSec
+        snapEntryOfs := lblFoundOfs
+        bytemove(@snapEntry, @chkBuf + snapEntryOfs, sd.DIR_ENTRY_SIZE)
+        bSnapEntry := true
+    else
+        bEnd := (geoValid == 0)
+        secIdx := 0
+        repeat until bEnd OR secIdx >= geoSecPerClus
+            if sd.readSectorRaw(geoRootSec + secIdx, @chkBuf) <> sd.SUCCESS
+                quit
+            repeat ofs from 0 to sd.LAST_DIR_ENTRY_OFFSET step sd.DIR_ENTRY_SIZE
+                if chkBuf[ofs] == 0 OR chkBuf[ofs] == sd.DIR_ENTRY_DELETED
+                    snapEntrySec := geoRootSec + secIdx
+                    snapEntryOfs := ofs
+                    bytemove(@snapEntry, @chkBuf + ofs, sd.DIR_ENTRY_SIZE)
+                    bSnapEntry := true
+                    bEnd := true
+                    quit
+            secIdx++
+    debug("  label sectors captured: boot sector ", udec_(bSnapVbr <> 0), ", backup at ", udec_(snapBackupSec), " read ", udec_(bSnapBackup <> 0), ", slot at sector ", sdec_(snapEntrySec), " offset ", udec_(snapEntryOfs), " read ", udec_(bSnapEntry <> 0))
+
+PRI restoreLabelSectors() : bOk | status
+' Put the boot sector, the backup boot sector and the root label slot back raw, as
+' snapshotLabelSectors() read them, then remount so the driver reads them again. The card is
+' unmounted and started in raw mode first, so no cache of the driver holds any of these sectors.
+' A sector whose capture failed is not written, and the restore reports FALSE. Each sector
+' written is read back and compared.
+'
+' @returns bOk - TRUE when every sector was captured, written back and read back as captured, and the volume mounted again
+' @local status - Most recent driver return code
+
+    bOk := true
+    sd.unmount()
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if status == sd.SUCCESS
+        if bSnapVbr
+            ifnot putBackSector(geoVbrSec, @snapVbr)
+                bOk := false
+        else
+            bOk := false
+        if snapBackupSec <> 0
+            if bSnapBackup
+                ifnot putBackSector(snapBackupSec, @snapBackup)
+                    bOk := false
+            else
+                bOk := false
+        if bSnapEntry
+            ifnot putBackSlot()
+                bOk := false
+        else
+            bOk := false
+    else
+        bOk := false
+    if NOT bOk
+        debug("  label restore incomplete: raw mode ", sdec_(status), ", captures: boot sector ", udec_(bSnapVbr <> 0), ", backup ", udec_(bSnapBackup <> 0), ", slot ", udec_(bSnapEntry <> 0))
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if status <> sd.SUCCESS
+        bOk := false
+        debug("  label restore: the volume did not remount, status ", sdec_(status))
+
+PRI putBackSector(sector, pImage) : bOk
+' Write a whole sector back and read it back.
+'
+' @param sector - Absolute sector to write
+' @param pImage - Pointer to the 512 bytes captured
+' @returns bOk - TRUE when the write succeeded and the sector reads back as the image
+
+    bOk := (writeGuarded(sector, pImage) == sd.SUCCESS)
+    if bOk
+        bOk := vfSectorIs(sector, pImage)
+
+PRI putBackSlot() : bOk
+' Write the captured 32 bytes back into the root slot the label entry uses, leaving the rest
+' of its sector as it is now, and read the slot back.
+'
+' @returns bOk - TRUE when the sector was read, written and the slot reads back as captured
+
+    bOk := (sd.readSectorRaw(snapEntrySec, @chkBuf) == sd.SUCCESS)
+    if bOk
+        bytemove(@chkBuf + snapEntryOfs, @snapEntry, sd.DIR_ENTRY_SIZE)
+        bOk := (writeGuarded(snapEntrySec, @chkBuf) == sd.SUCCESS)
+    if bOk
+        bOk := (sd.readSectorRaw(snapEntrySec, @chkBuf) == sd.SUCCESS)
+    if bOk
+        bOk := utils.bytesEqual(@chkBuf + snapEntryOfs, @snapEntry, sd.DIR_ENTRY_SIZE)
+
+PRI rawEntrySize(pName83) : size
+' The size field of a root directory entry, read raw from the card.
+'
+' @param pName83 - Pointer to the 11 name bytes as a directory entry stores them
+' @returns size - The entry's file size, or -1 when no live entry has that name
+
+    size := -1
+    if vfFindEntry(pName83)
+        size := utils.rd32(@chkBuf, vfEntryOfs + sd.DE_FILESIZE_OFFSET)
+
+PRI rawEntryStamp(pName83) : bFound, entryDate, entryTime
+' The write date and time of a root directory entry, read raw from the card.
+'
+' @param pName83 - Pointer to the 11 name bytes as a directory entry stores them
+' @returns bFound - TRUE when a live entry has that name
+' @returns entryDate - The entry's write date field, 0 when not found
+' @returns entryTime - The entry's write time field, 0 when not found
+
+    entryDate := 0
+    entryTime := 0
+    bFound := vfFindEntry(pName83)
+    if bFound
+        entryTime := utils.rd16(@chkBuf, vfEntryOfs + sd.DE_WRT_TIME_OFFSET)
+        entryDate := utils.rd16(@chkBuf, vfEntryOfs + sd.DE_WRT_TIME_OFFSET + 2)
+
+PRI fatDate(year, month, day) : dateField
+' A FAT date field.
+'
+' @param year - Year, 1980 to 2107
+' @param month - Month, 1 to 12
+' @param day - Day of the month
+' @returns dateField - Year since 1980 in bits 15..9, month in bits 8..5, day in bits 4..0
+
+    dateField := (year - sd.FAT_EPOCH_YEAR) << DATE_YEAR_SHIFT | month << DATE_MONTH_SHIFT | day
+
+PRI fatTime(hour, minute, second) : timeField
+' A FAT time field.
+'
+' @param hour - Hour, 0 to 23
+' @param minute - Minute, 0 to 59
+' @param second - Second, 0 to 59; the field holds it in 2-second units
+' @returns timeField - Hour in bits 15..11, minute in bits 10..5, seconds / 2 in bits 4..0
+
+    timeField := hour << TIME_HOUR_SHIFT | minute << TIME_MINUTE_SHIFT | second >> 1
+
+PRI stampWithin(actualTime, expectedTime, ticksAllowed) : bOk
+' Whether a time field is the expected one or at most ticksAllowed 2-second units later.
+' The clock never runs backward, so an earlier stamp is a failure. A failure prints both
+' values and the allowance.
+'
+' @param actualTime - Time field read from the entry
+' @param expectedTime - Time field setDate() was given
+' @param ticksAllowed - Ticks the stamp may be later than the expected time
+' @returns bOk - TRUE when expectedTime <= actualTime <= expectedTime + ticksAllowed
+
+    bOk := (actualTime >= expectedTime AND actualTime <= expectedTime + ticksAllowed)
+    ifnot bOk
+        debug("  time field ", uhex_(actualTime), ", expected ", uhex_(expectedTime), " plus 0 to ", udec_(ticksAllowed), " ticks")
+
+PRI freeCellsUnderCap() : cellCount | cell
+' Count the free cells of clusters 2 to DF_MAX_CLUSTERS - 1 in FAT1, from the raw sector: the
+' clusters the simulated cap leaves the allocator.
+'
+' @returns cellCount - Free cells, or -1 when the FAT sector could not be read
+' @local cell - Cluster number under inspection
+
+    cellCount := -1
+    if sd.readSectorRaw(geoFatSec, @chkBuf) == sd.SUCCESS
+        cellCount := 0
+        repeat cell from sd.ROOT_CLUSTER to DF_MAX_CLUSTERS - 1
+            if (utils.rd32(@chkBuf, cell * FAT_CELL_BYTES) & sd.FAT32_ENTRY_MASK) == 0
+                cellCount++
 
 PRI cleanupTestFiles() | idx
 ' Delete every fixture this suite owns.

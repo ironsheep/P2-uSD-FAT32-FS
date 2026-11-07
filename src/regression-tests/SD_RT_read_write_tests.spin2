@@ -11,9 +11,10 @@
 '' =================================================================================================
 ''
 '' Handle-based API:
-''   - Uses createFileNew() / openFileRead() / openFileWrite()
+''   - Uses createFileNew() / openFileRead()
 ''   - Uses writeHandle() / readHandle() for all I/O
 ''   - Uses fileSizeHandle() / syncHandle() / closeFileHandle()
+''   - Uses readSectorRaw() to read the boot record and a directory entry from the card
 ''
 '' =================================================================================================
 
@@ -60,7 +61,43 @@ CON
      ' so its size is carried here purely as headroom for the precondition gate.
      LARGE_PEAK_BYTES  = 458_752    ' 448 KB = 384 KB peak + 64 KB headroom
 
-' Enable raw sector access for cluster boundary tests (VBR read)
+     ' Fixture sizes of the large-file groups
+     FILE_64K_BYTES    = 65_536
+     FILE_128K_BYTES   = 131_072
+     FILE_256K_BYTES   = 262_144
+     CHUNKS_64K        = FILE_64K_BYTES / LARGE_BUFFER_SIZE
+     CHUNKS_128K       = FILE_128K_BYTES / LARGE_BUFFER_SIZE
+
+     ' Content of the read-back fixtures
+     TEN_BYTES         = 10
+     CRLF_LEN          = 2
+     CONST_FIRST_LEN   = 512      ' first write of a constant-pattern file: one sector
+     CONST_SECOND_LEN  = 1024     ' second write of a constant-pattern file: two sectors
+     STRADDLE_BYTES    = 8        ' bytes read across the cluster boundary
+     STALE_BYTE        = $5A      ' fills a buffer before a read, so a read that never happened cannot match
+
+     ' Stamped fixtures: the byte at absolute file offset OFF is
+     '   (OFF + (OFF >> 9) * 37 + (OFF >> 16) * 101 + seed) & $FF
+     ' so a sector, a 64 KB block and a whole file each read differently from any other, and
+     ' the same function writes the file and states what a read must return.
+     STAMP_SECTOR_SHIFT = 9
+     STAMP_SECTOR_MUL   = 37
+     STAMP_BLOCK_SHIFT  = 16
+     STAMP_BLOCK_MUL    = 101
+     SEED_MULTI         = $13
+     SEED_64K           = $29
+     SEED_128K          = $3B
+     SEED_256K          = $4D
+     SEED_CLUSTER       = $57
+
+     ' Boot-record fields read through readSectorRaw (FAT32 BPB, little-endian)
+     BPB_SEC_PER_CLUS_OFFSET = $0D       ' BYTE: sectors per cluster
+     BPB_RESERVED_OFFSET     = $0E       ' WORD: reserved sectors before FAT1
+     BPB_FAT_SECTORS_OFFSET  = $24       ' LONG: sectors in one FAT
+     BPB_ROOT_CLUSTER_OFFSET = $2C       ' LONG: first cluster of the root directory
+     SECTORS_PER_CLUSTER_MAX = 128       ' FAT32 allows 1, 2, 4 ... 128
+
+' Enable raw sector access for the geometry and directory-entry checks
 ' Uncomment SD_INCLUDE_STACK_CHECK to measure worker cog stack depth
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_RAW
@@ -93,6 +130,9 @@ testZeros       BYTE    "RTZEROS.BIN", 0
 testOnes        BYTE    "RTONES.BIN", 0
 testCluster     BYTE    "RTCLUST.BIN", 0
 
+' The 11-byte on-disk form of testPattern's name, as a directory entry stores it
+sfnPattern      BYTE    "RTPATTRNBIN"
+
 ' Buffers
 writeBuffer     BYTE    0[sd.SECTOR_SIZE]
 readBuffer      BYTE    0[sd.SECTOR_SIZE]
@@ -100,11 +140,13 @@ readBuffer_guard BYTE   0[16]
 largeWriteBuf   BYTE    0[LARGE_BUFFER_SIZE]
 largeReadBuf    BYTE    0[LARGE_BUFFER_SIZE]
 largeReadBuf_guard BYTE 0[16]
+rawSector       BYTE    0[sd.SECTOR_SIZE]
 
 ' Test strings
 testStr1        BYTE    "Hello, World!", 0
 testStr2        BYTE    "The quick brown fox jumps over the lazy dog.", 0
 testStr3        BYTE    "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", 0
+crlfText        BYTE    13, 10
 
 ' Temp byte for single-byte writes
 tempByte        BYTE    0
@@ -148,18 +190,24 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody()
+PRI runSuiteBody() | status
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
 
     runTests()
-    sd.unmount()                                        ' ends any session runTests() left mounted, early return included
-    utils.startTest(@"stop() returns SUCCESS")
-    utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
+    status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    if status == sd.E_NOT_MOUNTED
+        debug("   no driver session to end: the worker is not running")
+        status := sd.SUCCESS
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
     suite_done := 1
 
-PRI runTests() | result, handle, bytesRead, bytesWritten, idx, fileSize, secPerClus, clusterBytes, writeLen, chunkIdx, seekPos, freeSec, freeClus, needClus, largeOk
+PRI runTests() | mountStatus, secPerClus, clusterBytes, freeSec, freeClus, needClus, largeOk
 '' Main entry point for read/write regression tests
 ''
 '' Tests various data patterns and file sizes
@@ -171,8 +219,8 @@ PRI runTests() | result, handle, bytesRead, bytesWritten, idx, fileSize, secPerC
     debug("==============================================")
 
     ' Mount the card first
-    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    ifnot utils.requireSetup(result == 0, @"SETUP: mount SD card")
+    mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(mountStatus == sd.SUCCESS, @"SETUP: mount SD card")
         debug("ERROR: Could not mount SD card!")
         return
 
@@ -193,828 +241,35 @@ PRI runTests() | result, handle, bytesRead, bytesWritten, idx, fileSize, secPerC
     ' resolve each driver query into its own local BEFORE combining, so two
     ' worker-routed calls are never chained in one Spin2 expression.
     ' The small-file groups below always run; only the multi-hundred-KB groups
-    ' are gated, and an unmet gate says so loudly rather than reporting green.
+    ' are gated, and an unmet gate is scored as a failed setup so those groups
+    ' cannot vanish from the totals while the run reports green.
+    ' The free count is unsigned, so it is divided with +/.
     ' ------------------------------------------------------------------
     secPerClus   := sd.sectorsPerCluster()
     clusterBytes := sd.clusterBytes()
     freeSec      := sd.freeSpace()
     freeClus     := 0
     if secPerClus > 0
-        freeClus := freeSec / secPerClus
+        freeClus := freeSec +/ secPerClus
     needClus := utils.clustersForBytes(LARGE_PEAK_BYTES, clusterBytes) + 1
-    largeOk  := (clusterBytes <> 0) and utils.assertFreeSpace(freeClus, needClus)
 
-    debug("* Geometry: ", udec(secPerClus), " sec/clus, ", udec(clusterBytes), " bytes/clus, ", udec(freeClus), " free clusters")
-    if not largeOk
+    debug("* Geometry: ", udec_(secPerClus), " sec/clus, ", udec_(clusterBytes), " bytes/clus, ", udec_(freeClus), " free clusters")
+    largeOk := utils.requireSetup(clusterBytes <> 0 and utils.assertFreeSpace(freeClus, needClus), @"SETUP: free space for the 64KB, 128KB and 256KB groups")
+    ifnot largeOk
         debug("  *** SETUP NOT MET: large-file groups need ", udec_(needClus), " free clusters, have ", udec_(freeClus), " (cBytes=", udec_(clusterBytes), ") -- 64KB/128KB/256KB groups NOT run ***")
 
-    ' ----------------------------------
-    ' TEST GROUP: Byte-level writes
-    ' ----------------------------------
-    utils.startTestGroup(@"Byte-level write/read")
-
-    utils.startTest(@"writeHandle() - write 10 bytes")
-    handle := sd.createFileNew(@testBytes)
-    if handle >= 0
-        repeat idx from 1 to 10
-            tempByte := idx
-            sd.writeHandle(handle, @tempByte, 1)
-        sd.closeFileHandle(handle)
-        debug("  Wrote 10 bytes (1-10)")
-    utils.evaluateSubBool(handle >= 0, @"createFileNew + writeHandle", true)
-
-    utils.startTest(@"readHandle() - read back 10 bytes")
-    handle := sd.openFileRead(@testBytes)
-    utils.evaluateSubBool(handle >= 0, @"openFileRead()", true)
-
-    utils.startTest(@"Verify byte values")
-    utils.setCheckCountPerTest(10)
-    if handle >= 0
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, 10)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        repeat idx from 0 to 9
-            utils.evaluateSubValue(readBuffer[idx], @"byte value", idx + 1)
-    else
-        utils.evaluateBool(false, @"byte values (file would not open)", true)
-
-    utils.startTest(@"Verify file size")
-    if handle >= 0
-        fileSize := sd.fileSizeHandle(handle)
-        utils.evaluateSingleValue(fileSize, @"fileSizeHandle()", 10)
-        sd.closeFileHandle(handle)
-    else
-        utils.evaluateBool(false, @"fileSizeHandle() (file would not open)", true)
-
-    ' ----------------------------------
-    ' TEST GROUP: String writes (as raw bytes)
-    ' ----------------------------------
-    utils.startTestGroup(@"String write/read")
-
-    utils.startTest(@"writeHandle() - write test strings")
-    handle := sd.createFileNew(@testString)
-    utils.evaluateSubBool(handle >= 0, @"createFileNew()", true)
-
-    if handle >= 0
-        ' Write all strings to file with CRLF between them
-        sd.writeHandle(handle, @testStr1, strsize(@testStr1))
-        tempByte := 13
-        sd.writeHandle(handle, @tempByte, 1)
-        tempByte := 10
-        sd.writeHandle(handle, @tempByte, 1)
-        debug("  Wrote: ", zstr_(@testStr1))
-
-        sd.writeHandle(handle, @testStr2, strsize(@testStr2))
-        tempByte := 13
-        sd.writeHandle(handle, @tempByte, 1)
-        tempByte := 10
-        sd.writeHandle(handle, @tempByte, 1)
-        debug("  Wrote: ", zstr_(@testStr2))
-
-        sd.writeHandle(handle, @testStr3, strsize(@testStr3))
-        sd.closeFileHandle(handle)
-        debug("  Wrote: ", zstr_(@testStr3))
-
-    utils.startTest(@"Read back and verify content accessible")
-    handle := sd.openFileRead(@testString)
-    utils.evaluateSubBool(handle >= 0, @"openFileRead()", true)
-
-    ' Calculate expected size
-    fileSize := strsize(@testStr1) + 2 + strsize(@testStr2) + 2 + strsize(@testStr3)
-
-    utils.startTest(@"Verify total file size")
-    if handle >= 0
-        utils.evaluateSingleValue(sd.fileSizeHandle(handle), @"fileSizeHandle()", fileSize)
-        sd.closeFileHandle(handle)
-    else
-        utils.evaluateBool(false, @"fileSizeHandle() (file would not open)", true)
-
-    ' ----------------------------------
-    ' TEST GROUP: Buffer writes
-    ' ----------------------------------
-    utils.startTestGroup(@"Buffer write/read")
-
-    ' Fill buffer with pattern
-    utils.fillBufferWithPattern(@writeBuffer, 256, $A0)
-
-    utils.startTest(@"writeHandle() - write 256 byte buffer")
-    handle := sd.createFileNew(@testPattern)
-    utils.evaluateSubBool(handle >= 0, @"createFileNew()", true)
-
-    if handle >= 0
-        bytesWritten := sd.writeHandle(handle, @writeBuffer, 256)
-        sd.closeFileHandle(handle)
-        debug("  Wrote ", udec_(bytesWritten), " bytes")
-
-    utils.startTest(@"Read back buffer")
-    handle := sd.openFileRead(@testPattern)
-    utils.evaluateSubBool(handle >= 0, @"openFileRead()", true)
-
-    utils.startTest(@"Verify bytes read count")
-    if handle >= 0
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, 256)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSingleValue(bytesRead, @"bytes read", 256)
-    else
-        utils.evaluateBool(false, @"bytes read (file would not open)", true)
-
-    utils.startTest(@"Verify buffer content")
-    result := utils.verifyBufferPattern(@readBuffer, 256, $A0)
-    utils.evaluateBool(result, @"pattern match", true)
-    if handle >= 0
-        sd.closeFileHandle(handle)
-
-    ' ----------------------------------
-    ' TEST GROUP: Large file writes (multi-sector)
-    ' ----------------------------------
-    utils.startTestGroup(@"Multi-sector write/read")
-
-    ' Fill large buffer with pattern
-    utils.fillBufferWithPattern(@largeWriteBuf, LARGE_BUFFER_SIZE, $00)
-
-    utils.startTest(@"Write 2KB file (4 sectors)")
-    handle := sd.createFileNew(@testLarge)
-    utils.evaluateSubBool(handle >= 0, @"createFileNew()", true)
-
-    if handle >= 0
-        bytesWritten := sd.writeHandle(handle, @largeWriteBuf, LARGE_BUFFER_SIZE)
-        sd.closeFileHandle(handle)
-        debug("  Wrote ", udec_(bytesWritten), " bytes")
-
-    utils.startTest(@"Read back 2KB file")
-    handle := sd.openFileRead(@testLarge)
-    utils.evaluateSubBool(handle >= 0, @"openFileRead()", true)
-
-    utils.startTest(@"Verify file size is 2048")
-    if handle >= 0
-        fileSize := sd.fileSizeHandle(handle)
-        utils.evaluateSingleValue(fileSize, @"fileSizeHandle()", LARGE_BUFFER_SIZE)
-
-    utils.startTest(@"Read and verify content")
-    if handle >= 0
-        utils.initGuard(@largeReadBuf_guard)
-        bytesRead := sd.readHandle(handle, @largeReadBuf, LARGE_BUFFER_SIZE)
-        utils.checkGuard(@largeReadBuf_guard, @"largeReadBuf guard")
-        utils.evaluateSingleValue(bytesRead, @"bytes read", LARGE_BUFFER_SIZE)
-
-    utils.startTest(@"Verify large buffer pattern")
-    result := utils.verifyBufferPattern(@largeReadBuf, LARGE_BUFFER_SIZE, $00)
-    utils.evaluateBool(result, @"pattern match", true)
-    if handle >= 0
-        sd.closeFileHandle(handle)
-
-    ' ----------------------------------
-    ' TEST GROUP: Write and append (using openFileWrite)
-    ' ----------------------------------
-    utils.startTestGroup(@"Write and append")
-
-    utils.startTest(@"Create file with first write")
-    handle := sd.createFileNew(@testMulti)
-    utils.evaluateSubBool(handle >= 0, @"createFileNew()", true)
-
-    if handle >= 0
-        utils.fillBufferWithValue(@writeBuffer, 100, $AA)
-        sd.writeHandle(handle, @writeBuffer, 100)
-        sd.closeFileHandle(handle)
-        debug("  Wrote 100 bytes of $AA")
-
-    utils.startTest(@"Reopen and verify file size")
-    handle := sd.openFileRead(@testMulti)
-    utils.evaluateSubBool(handle >= 0, @"openFileRead()", true)
-
-    utils.startTest(@"Verify file size after first write")
-    if handle >= 0
-        fileSize := sd.fileSizeHandle(handle)
-        utils.evaluateSingleValue(fileSize, @"fileSizeHandle()", 100)
-        sd.closeFileHandle(handle)
-
-    ' ----------------------------------
-    ' TEST GROUP: Write with syncHandle
-    ' ----------------------------------
-    utils.startTestGroup(@"Write with syncHandle()")
-
-    utils.startTest(@"Create file and write data")
-    sd.deleteFile(@testPattern)
-    handle := sd.createFileNew(@testPattern)
-    utils.evaluateSubBool(handle >= 0, @"createFileNew()", true)
-
-    if handle >= 0
-        utils.fillBufferWithValue(@writeBuffer, 100, $11)
-        sd.writeHandle(handle, @writeBuffer, 100)
-        debug("  Wrote 100 bytes of $11")
-
-    ' The startTest below must not sit INSIDE the guard above. That is worse than a
-    ' vanishing test: an unopened file would mean startTest never ran, so the syncHandle
-    ' test was not even COUNTED -- it disappeared from the total with nothing to
-    ' reconcile against. Un-nested, it is always counted and always scored.
-    utils.startTest(@"Call syncHandle() to flush without close")
-    if handle >= 0
-        result := sd.syncHandle(handle)
-        utils.evaluateSingleValue(result, @"syncHandle()", 0)
-    else
-        utils.evaluateBool(false, @"syncHandle() (file would not open)", true)
-
-    if handle >= 0
-        utils.fillBufferWithValue(@writeBuffer, 100, $22)
-        sd.writeHandle(handle, @writeBuffer, 100)
-        debug("  Wrote 100 bytes of $22")
-
-        sd.closeFileHandle(handle)
-        debug("  closeFileHandle(): completed")
-
-    utils.startTest(@"Verify total file size")
-    handle := sd.openFileRead(@testPattern)
-    if handle >= 0
-        fileSize := sd.fileSizeHandle(handle)
-        utils.evaluateSingleValue(fileSize, @"fileSizeHandle()", 200)
-        sd.closeFileHandle(handle)
-    else
-        utils.evaluateBool(false, @"fileSizeHandle() (file would not open)", true)
-
-    ' ----------------------------------
-    ' TEST GROUP: Edge cases
-    ' ----------------------------------
-    utils.startTestGroup(@"Edge cases")
-
-    utils.startTest(@"Read 0 bytes returns 0")
-    handle := sd.openFileRead(@testPattern)
-    if handle >= 0
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, 0)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSingleValue(bytesRead, @"readHandle(0)", 0)
-        sd.closeFileHandle(handle)
-    else
-        utils.evaluateBool(false, @"readHandle(0) (file would not open)", true)
-
-    utils.startTest(@"Read more than file size")
-    handle := sd.openFileRead(@testBytes)  ' 10 byte file
-    if handle >= 0
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, 100)  ' Request 100
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSingleValue(bytesRead, @"readHandle() at EOF", 10)  ' Should get 10
-        sd.closeFileHandle(handle)
-    else
-        utils.evaluateBool(false, @"readHandle() at EOF (file would not open)", true)
-
-    utils.startTest(@"tellHandle() tracks write position")
-    utils.setCheckCountPerTest(3)
-    sd.deleteFile(@testBoundary)
-    handle := sd.createFileNew(@testBoundary)
-    if handle >= 0
-        result := sd.tellHandle(handle)
-        utils.evaluateSubValue(result, @"tell after create", 0)
-        utils.fillBufferWithPattern(@writeBuffer, 256, $E0)
-        sd.writeHandle(handle, @writeBuffer, 256)
-        result := sd.tellHandle(handle)
-        utils.evaluateSubValue(result, @"tell after write 256", 256)
-        sd.writeHandle(handle, @writeBuffer, 256)
-        result := sd.tellHandle(handle)
-        utils.evaluateSubValue(result, @"tell after write 512", sd.SECTOR_SIZE)
-        sd.closeFileHandle(handle)
-    else
-        utils.evaluateBool(false, @"tellHandle write position (file would not open)", true)
-    utils.showSubTestResults()
-    utils.setCheckCountPerTest(1)
-
-    utils.startTest(@"tellHandle() tracks read position")
-    utils.setCheckCountPerTest(2)
-    handle := sd.openFileRead(@testBoundary)
-    if handle >= 0
-        result := sd.tellHandle(handle)
-        utils.evaluateSubValue(result, @"tell at start", 0)
-        sd.readHandle(handle, @readBuffer, 100)
-        result := sd.tellHandle(handle)
-        utils.evaluateSubValue(result, @"tell after read 100", 100)
-        sd.closeFileHandle(handle)
-    else
-        utils.evaluateBool(false, @"tellHandle read position (file would not open)", true)
-    utils.showSubTestResults()
-    utils.setCheckCountPerTest(1)
-
-    utils.startTest(@"Read at exact EOF returns 0 bytes")
-    utils.setCheckCountPerTest(3)
-    handle := sd.openFileRead(@testBoundary)  ' 512-byte file from tellHandle test
-    if handle >= 0
-        bytesRead := sd.readHandle(handle, @readBuffer, sd.SECTOR_SIZE)
-        utils.evaluateSubValue(bytesRead, @"read all 512", sd.SECTOR_SIZE)
-        result := sd.eofHandle(handle)
-        utils.evaluateSubBool(result <> 0, @"eofHandle at EOF", true)
-        bytesRead := sd.readHandle(handle, @readBuffer, 1)
-        utils.evaluateSubValue(bytesRead, @"read past EOF", 0)
-        sd.closeFileHandle(handle)
-    else
-        utils.evaluateBool(false, @"read at exact EOF (file would not open)", true)
-    utils.showSubTestResults()
-    utils.setCheckCountPerTest(1)
-
-    utils.startTest(@"eofHandle FALSE before EOF")
-    handle := sd.openFileRead(@testBoundary)
-    if handle >= 0
-        result := sd.eofHandle(handle)
-        utils.evaluateBool(result == 0, @"eofHandle before read", true)
-        sd.closeFileHandle(handle)
-    else
-        utils.evaluateBool(false, @"eofHandle before read (file would not open)", true)
-
-    utils.startTest(@"Partial read returns remaining bytes")
-    handle := sd.openFileRead(@testBoundary)
-    if handle >= 0
-        sd.readHandle(handle, @readBuffer, 500)  ' Read most of file
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, 100)  ' Request 100, only 12 remain
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSingleValue(bytesRead, @"partial read", 12)
-        sd.closeFileHandle(handle)
-    else
-        utils.evaluateBool(false, @"partial read (file would not open)", true)
-    sd.deleteFile(@testBoundary)
-
-    ' ----------------------------------
-    ' TEST GROUP: File Size Boundary Conditions
-    ' ----------------------------------
-    utils.startTestGroup(@"File Size Boundary Conditions")
-
-    ' Test: Empty file (0 bytes)
-    utils.startTest(@"Empty file - create 0-byte file")
-    sd.deleteFile(@testBoundary)
-    handle := sd.createFileNew(@testBoundary)
-    if handle >= 0
-        sd.closeFileHandle(handle)  ' Close immediately without writing
-    handle := sd.openFileRead(@testBoundary)
-    if handle >= 0
-        fileSize := sd.fileSizeHandle(handle)
-        utils.evaluateSubValue(fileSize, @"fileSize of empty file", 0)
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, 10)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSubValue(bytesRead, @"read from empty file", 0)
-        result := sd.eofHandle(handle)
-        utils.evaluateSubBool(result <> 0, @"EOF true immediately", true)
-        sd.closeFileHandle(handle)
-
-    ' Test: Single byte file (1 byte)
-    utils.startTest(@"Single byte file - create 1-byte file")
-    sd.deleteFile(@testBoundary)
-    handle := sd.createFileNew(@testBoundary)
-    if handle >= 0
-        tempByte := $42
-        sd.writeHandle(handle, @tempByte, 1)
-        fileSize := sd.fileSizeHandle(handle)
-        utils.evaluateSubValue(fileSize, @"fileSize after write 1", 1)
-        sd.closeFileHandle(handle)
-    handle := sd.openFileRead(@testBoundary)
-    if handle >= 0
-        fileSize := sd.fileSizeHandle(handle)
-        utils.evaluateSubValue(fileSize, @"fileSize of 1-byte file", 1)
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, 1)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSubValue(bytesRead, @"read 1 byte", 1)
-        utils.evaluateSubValue(readBuffer[0], @"byte value", $42)
-        sd.closeFileHandle(handle)
-
-    ' Test: Sector - 1 (511 bytes - just under sector boundary)
-    utils.startTest(@"Sector - 1 boundary - 511 bytes")
-    sd.deleteFile(@testBoundary)
-    handle := sd.createFileNew(@testBoundary)
-    if handle >= 0
-        utils.fillBufferWithPattern(@writeBuffer, 511, $A0)
-        sd.writeHandle(handle, @writeBuffer, 511)
-        sd.closeFileHandle(handle)
-    handle := sd.openFileRead(@testBoundary)
-    if handle >= 0
-        fileSize := sd.fileSizeHandle(handle)
-        utils.evaluateSubValue(fileSize, @"fileSize 511 bytes", 511)
-        bytefill(@readBuffer, 0, sd.SECTOR_SIZE)
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, 511)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSubValue(bytesRead, @"read 511 bytes", 511)
-        result := utils.verifyBufferPattern(@readBuffer, 511, $A0)
-        utils.evaluateSubBool(result, @"511-byte pattern match", true)
-        sd.closeFileHandle(handle)
-
-    ' Test: Exact sector boundary (512 bytes)
-    utils.startTest(@"Exact sector boundary - 512 bytes")
-    sd.deleteFile(@testBoundary)
-    handle := sd.createFileNew(@testBoundary)
-    if handle >= 0
-        utils.fillBufferWithPattern(@writeBuffer, sd.SECTOR_SIZE, $B0)
-        sd.writeHandle(handle, @writeBuffer, sd.SECTOR_SIZE)
-        fileSize := sd.fileSizeHandle(handle)
-        utils.evaluateSubValue(fileSize, @"fileSize after write 512", sd.SECTOR_SIZE)
-        sd.closeFileHandle(handle)
-    handle := sd.openFileRead(@testBoundary)
-    if handle >= 0
-        fileSize := sd.fileSizeHandle(handle)
-        utils.evaluateSubValue(fileSize, @"fileSize 512 bytes", sd.SECTOR_SIZE)
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, sd.SECTOR_SIZE)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSubValue(bytesRead, @"read 512 bytes", sd.SECTOR_SIZE)
-        result := utils.verifyBufferPattern(@readBuffer, sd.SECTOR_SIZE, $B0)
-        utils.evaluateSubBool(result, @"512-byte pattern match", true)
-        sd.closeFileHandle(handle)
-
-    ' Test: Sector + 1 (513 bytes - spans 2 sectors)
-    utils.startTest(@"Sector + 1 boundary - 513 bytes")
-    sd.deleteFile(@testBoundary)
-    handle := sd.createFileNew(@testBoundary)
-    if handle >= 0
-        utils.fillBufferWithPattern(@writeBuffer, sd.SECTOR_SIZE, $C0)
-        sd.writeHandle(handle, @writeBuffer, sd.SECTOR_SIZE)
-        tempByte := $C1  ' Extra byte in second sector
-        sd.writeHandle(handle, @tempByte, 1)
-        fileSize := sd.fileSizeHandle(handle)
-        utils.evaluateSubValue(fileSize, @"fileSize after write 513", 513)
-        sd.closeFileHandle(handle)
-    handle := sd.openFileRead(@testBoundary)
-    if handle >= 0
-        fileSize := sd.fileSizeHandle(handle)
-        utils.evaluateSubValue(fileSize, @"fileSize 513 bytes", 513)
-        bytefill(@readBuffer, 0, sd.SECTOR_SIZE)
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, sd.SECTOR_SIZE)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSubValue(bytesRead, @"read first 512", sd.SECTOR_SIZE)
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, 1)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSubValue(bytesRead, @"read 513th byte", 1)
-        utils.evaluateSubValue(readBuffer[0], @"513th byte value", $C1)
-        sd.closeFileHandle(handle)
-
-    ' Test: Large file (64KB = 128 sectors) - tests cluster chain
+    byteLevelGroup()
+    stringGroup()
+    bufferGroup()
+    multiSectorGroup()
+    reopenGroup()
+    syncGroup()
+    edgeCaseGroup()
+    boundaryGroup(largeOk)
     if largeOk
-        utils.startTest(@"Large file - 64KB (128 sectors)")
-        sd.deleteFile(@testBoundary)
-        handle := sd.createFileNew(@testBoundary)
-        if handle >= 0
-            ' Write 64KB in 2KB chunks (32 chunks)
-            utils.fillBufferWithPattern(@largeWriteBuf, LARGE_BUFFER_SIZE, $D0)
-            repeat idx from 0 to 31
-                sd.writeHandle(handle, @largeWriteBuf, LARGE_BUFFER_SIZE)
-            sd.closeFileHandle(handle)
-            debug("  Wrote 64KB (32 x 2KB chunks)")
-        handle := sd.openFileRead(@testBoundary)
-        if handle >= 0
-            fileSize := sd.fileSizeHandle(handle)
-            utils.evaluateSubValue(fileSize, @"fileSize 65536 bytes", 65536)
-            ' Read back and verify first chunk
-            utils.initGuard(@largeReadBuf_guard)
-            bytesRead := sd.readHandle(handle, @largeReadBuf, LARGE_BUFFER_SIZE)
-            utils.checkGuard(@largeReadBuf_guard, @"largeReadBuf guard")
-            utils.evaluateSubValue(bytesRead, @"read first 2KB", LARGE_BUFFER_SIZE)
-            result := utils.verifyBufferPattern(@largeReadBuf, LARGE_BUFFER_SIZE, $D0)
-            utils.evaluateSubBool(result, @"first chunk pattern", true)
-            sd.closeFileHandle(handle)
-
-    ' Clean up boundary test file
-    sd.deleteFile(@testBoundary)
-
-    ' ----------------------------------
-    ' TEST GROUP: Large File Multi-Cluster Verification
-    ' ----------------------------------
-    if largeOk
-        utils.startTestGroup(@"Large File Multi-Cluster Verification")
-
-        ' Test 1: Create 128KB file (256 sectors, spans 16 clusters at 16 sec/cluster)
-        utils.startTest(@"Create 128KB file (256 sectors)")
-        sd.deleteFile(@testLarge128)
-        handle := sd.createFileNew(@testLarge128)
-        utils.evaluateSubBool(handle >= 0, @"createFileNew()", true)
-        if handle >= 0
-            ' Write 64 chunks of 2KB, each with unique pattern
-            repeat idx from 0 to 63
-                utils.fillBufferWithPattern(@largeWriteBuf, LARGE_BUFFER_SIZE, (idx * 8) & $FF)
-                sd.writeHandle(handle, @largeWriteBuf, LARGE_BUFFER_SIZE)
-            sd.closeFileHandle(handle)
-            debug("  Wrote 128KB (64 x 2KB chunks)")
-        handle := sd.openFileRead(@testLarge128)
-        if handle >= 0
-            fileSize := sd.fileSizeHandle(handle)
-            utils.evaluateSubValue(fileSize, @"file size 131072", 131072)
-            sd.closeFileHandle(handle)
-
-        ' Test 2: Verify first chunk (pattern starts at 0)
-        utils.startTest(@"Verify first 2KB chunk of 128KB file")
-        handle := sd.openFileRead(@testLarge128)
-        if handle >= 0
-            utils.initGuard(@largeReadBuf_guard)
-            bytesRead := sd.readHandle(handle, @largeReadBuf, LARGE_BUFFER_SIZE)
-            utils.checkGuard(@largeReadBuf_guard, @"largeReadBuf guard")
-            utils.evaluateSubValue(bytesRead, @"read 2KB", LARGE_BUFFER_SIZE)
-            result := utils.verifyBufferPattern(@largeReadBuf, LARGE_BUFFER_SIZE, 0)
-            utils.evaluateSubBool(result, @"first chunk pattern(0)", true)
-            sd.closeFileHandle(handle)
-
-        ' Test 3: Verify middle chunk (chunk 32, pattern starts at 32*8=256)
-        utils.startTest(@"Verify middle chunk (seek to 65536)")
-        handle := sd.openFileRead(@testLarge128)
-        if handle >= 0
-            result := sd.seekHandle(handle, 65536)
-            utils.evaluateSubValue(result, @"seek to 65536", 0)
-            utils.initGuard(@largeReadBuf_guard)
-            bytesRead := sd.readHandle(handle, @largeReadBuf, LARGE_BUFFER_SIZE)
-            utils.checkGuard(@largeReadBuf_guard, @"largeReadBuf guard")
-            utils.evaluateSubValue(bytesRead, @"read middle 2KB", LARGE_BUFFER_SIZE)
-            result := utils.verifyBufferPattern(@largeReadBuf, LARGE_BUFFER_SIZE, 256)
-            utils.evaluateSubBool(result, @"middle chunk pattern", true)
-            sd.closeFileHandle(handle)
-
-        ' Test 4: Verify last chunk (chunk 63, pattern starts at 63*8=504)
-        utils.startTest(@"Verify last chunk (seek to 129024)")
-        handle := sd.openFileRead(@testLarge128)
-        if handle >= 0
-            result := sd.seekHandle(handle, 129024)
-            utils.evaluateSubValue(result, @"seek to 129024", 0)
-            utils.initGuard(@largeReadBuf_guard)
-            bytesRead := sd.readHandle(handle, @largeReadBuf, LARGE_BUFFER_SIZE)
-            utils.checkGuard(@largeReadBuf_guard, @"largeReadBuf guard")
-            utils.evaluateSubValue(bytesRead, @"read last 2KB", LARGE_BUFFER_SIZE)
-            ' Pattern start: chunk 63 * 8 = 504, but masked to 8 bits = $F8
-            result := utils.verifyBufferPattern(@largeReadBuf, LARGE_BUFFER_SIZE, (63 * 8) & $FF)
-            utils.evaluateSubBool(result, @"last chunk pattern", true)
-            sd.closeFileHandle(handle)
-
-        ' Test 5: Sequential read all 128KB
-        utils.startTest(@"Sequential read all 128KB verifies all chunks")
-        utils.setCheckCountPerTest(64)
-        handle := sd.openFileRead(@testLarge128)
-        if handle >= 0
-            utils.initGuard(@largeReadBuf_guard)
-            repeat idx from 0 to 63
-                bytesRead := sd.readHandle(handle, @largeReadBuf, LARGE_BUFFER_SIZE)
-                utils.initAndCheckGuard(@largeReadBuf_guard, @"largeReadBuf guard")
-                result := utils.verifyBufferPattern(@largeReadBuf, LARGE_BUFFER_SIZE, (idx * 8) & $FF)
-                utils.evaluateSubBool(result, @"chunk pattern match", true)
-            sd.closeFileHandle(handle)
-        utils.setCheckCountPerTest(1)
-
-        ' Test 6: Create 256KB file (512 sectors, spans 32 clusters)
-        utils.startTest(@"Create 256KB file (512 sectors)")
-        sd.deleteFile(@testLarge256)
-        handle := sd.createFileNew(@testLarge256)
-        utils.evaluateSubBool(handle >= 0, @"createFileNew()", true)
-        if handle >= 0
-            repeat idx from 0 to 127
-                utils.fillBufferWithPattern(@largeWriteBuf, LARGE_BUFFER_SIZE, (idx * 8) & $FF)
-                sd.writeHandle(handle, @largeWriteBuf, LARGE_BUFFER_SIZE)
-            sd.closeFileHandle(handle)
-            debug("  Wrote 256KB (128 x 2KB chunks)")
-        handle := sd.openFileRead(@testLarge256)
-        if handle >= 0
-            fileSize := sd.fileSizeHandle(handle)
-            utils.evaluateSubValue(fileSize, @"file size 262144", 262144)
-            sd.closeFileHandle(handle)
-
-        ' Test 7: Random access across cluster boundaries
-        utils.startTest(@"Random access across cluster boundaries in 256KB file")
-        utils.setCheckCountPerTest(4)
-        handle := sd.openFileRead(@testLarge256)
-        if handle >= 0
-            ' Position 0 (cluster 0)
-            sd.seekHandle(handle, 0)
-            utils.initGuard(@largeReadBuf_guard)
-            bytesRead := sd.readHandle(handle, @largeReadBuf, LARGE_BUFFER_SIZE)
-            utils.checkGuard(@largeReadBuf_guard, @"largeReadBuf guard")
-            result := utils.verifyBufferPattern(@largeReadBuf, LARGE_BUFFER_SIZE, 0)
-            utils.evaluateSubBool(result, @"pos 0 pattern", true)
-
-            ' Position 32768 (cluster boundary area)
-            sd.seekHandle(handle, 32768)
-            utils.initGuard(@largeReadBuf_guard)
-            bytesRead := sd.readHandle(handle, @largeReadBuf, LARGE_BUFFER_SIZE)
-            utils.checkGuard(@largeReadBuf_guard, @"largeReadBuf guard")
-            result := utils.verifyBufferPattern(@largeReadBuf, LARGE_BUFFER_SIZE, (16 * 8) & $FF)
-            utils.evaluateSubBool(result, @"pos 32768 pattern", true)
-
-            ' Position 131072 (halfway, cluster 16)
-            sd.seekHandle(handle, 131072)
-            utils.initGuard(@largeReadBuf_guard)
-            bytesRead := sd.readHandle(handle, @largeReadBuf, LARGE_BUFFER_SIZE)
-            utils.checkGuard(@largeReadBuf_guard, @"largeReadBuf guard")
-            result := utils.verifyBufferPattern(@largeReadBuf, LARGE_BUFFER_SIZE, (64 * 8) & $FF)
-            utils.evaluateSubBool(result, @"pos 131072 pattern", true)
-
-            ' Position 260096 (near end, last 2KB chunk)
-            sd.seekHandle(handle, 260096)
-            utils.initGuard(@largeReadBuf_guard)
-            bytesRead := sd.readHandle(handle, @largeReadBuf, LARGE_BUFFER_SIZE)
-            utils.checkGuard(@largeReadBuf_guard, @"largeReadBuf guard")
-            result := utils.verifyBufferPattern(@largeReadBuf, LARGE_BUFFER_SIZE, (127 * 8) & $FF)
-            utils.evaluateSubBool(result, @"pos 260096 pattern", true)
-
-            sd.closeFileHandle(handle)
-        utils.setCheckCountPerTest(1)
-
-        ' Test 8: Backward seek in large file
-        utils.startTest(@"Backward seek in 256KB file")
-        handle := sd.openFileRead(@testLarge256)
-        if handle >= 0
-            ' Read near end first
-            sd.seekHandle(handle, 260096)
-            utils.initGuard(@largeReadBuf_guard)
-            bytesRead := sd.readHandle(handle, @largeReadBuf, LARGE_BUFFER_SIZE)
-            utils.checkGuard(@largeReadBuf_guard, @"largeReadBuf guard")
-            result := utils.verifyBufferPattern(@largeReadBuf, LARGE_BUFFER_SIZE, (127 * 8) & $FF)
-            utils.evaluateSubBool(result, @"near-end read OK", true)
-
-            ' Seek backward to beginning
-            sd.seekHandle(handle, 0)
-            utils.initGuard(@largeReadBuf_guard)
-            bytesRead := sd.readHandle(handle, @largeReadBuf, LARGE_BUFFER_SIZE)
-            utils.checkGuard(@largeReadBuf_guard, @"largeReadBuf guard")
-            result := utils.verifyBufferPattern(@largeReadBuf, LARGE_BUFFER_SIZE, 0)
-            utils.evaluateSubBool(result, @"backward seek read OK", true)
-
-            sd.closeFileHandle(handle)
-
-        ' Test 9: Delete reclaims space
-        utils.startTest(@"Delete 256KB file reclaims space")
-        result := sd.freeSpace()
-        debug("   Free space before: ", udec(result), " sectors")
-        sd.deleteFile(@testLarge256)
-        fileSize := sd.freeSpace()
-        debug("   Free space after: ", udec(fileSize), " sectors")
-        ' 256KB = 512 sectors, free space should increase by approximately that
-        debug("   sectors reclaimed: ", udec(fileSize - result))
-        utils.evaluateRange(fileSize - result, @"sectors reclaimed", 400, 530)
-
-        ' Clean up remaining large file
-        sd.deleteFile(@testLarge128)
-
-    ' ----------------------------------
-    ' TEST GROUP: Constant Data Pattern Verification (O-14)
-    ' ----------------------------------
-    utils.startTestGroup(@"Constant Data Pattern Verification")
-
-    ' Test A: All-$00 write/read round-trip
-    utils.startTest(@"All-$00 write/read round-trip (512 + 1024 bytes)")
-    utils.setCheckCountPerTest(4)
-    sd.deleteFile(@testZeros)
-    handle := sd.createFileNew(@testZeros)
-    utils.evaluateSubBool(handle >= 0, @"create zeros file", true)
-    if handle >= 0
-        utils.fillBufferWithValue(@writeBuffer, sd.SECTOR_SIZE, $00)
-        sd.writeHandle(handle, @writeBuffer, sd.SECTOR_SIZE)
-        utils.fillBufferWithValue(@largeWriteBuf, 1024, $00)
-        sd.writeHandle(handle, @largeWriteBuf, 1024)
-        sd.closeFileHandle(handle)
-    handle := sd.openFileRead(@testZeros)
-    utils.evaluateSubBool(handle >= 0, @"reopen zeros file", true)
-    if handle >= 0
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, sd.SECTOR_SIZE)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        result := utils.verifyBufferValue(@readBuffer, sd.SECTOR_SIZE, $00)
-        utils.evaluateSubBool(result, @"512-byte zeros match", true)
-        utils.initGuard(@largeReadBuf_guard)
-        bytesRead := sd.readHandle(handle, @largeReadBuf, 1024)
-        utils.checkGuard(@largeReadBuf_guard, @"largeReadBuf guard")
-        result := utils.verifyBufferValue(@largeReadBuf, 1024, $00)
-        utils.evaluateSubBool(result, @"1024-byte zeros match", true)
-        sd.closeFileHandle(handle)
-    else
-        ' A failed reopen skips both content checks -- record them as the
-        ' failures they are so every path executes the declared count
-        utils.evaluateSubBool(false, @"512-byte zeros match", true)
-        utils.evaluateSubBool(false, @"1024-byte zeros match", true)
-    utils.showSubTestResults()
-    utils.setCheckCountPerTest(1)
-
-    ' Test B: All-$FF write/read round-trip
-    utils.startTest(@"All-$FF write/read round-trip (512 + 1024 bytes)")
-    utils.setCheckCountPerTest(4)
-    sd.deleteFile(@testOnes)
-    handle := sd.createFileNew(@testOnes)
-    utils.evaluateSubBool(handle >= 0, @"create ones file", true)
-    if handle >= 0
-        utils.fillBufferWithValue(@writeBuffer, sd.SECTOR_SIZE, $FF)
-        sd.writeHandle(handle, @writeBuffer, sd.SECTOR_SIZE)
-        utils.fillBufferWithValue(@largeWriteBuf, 1024, $FF)
-        sd.writeHandle(handle, @largeWriteBuf, 1024)
-        sd.closeFileHandle(handle)
-    handle := sd.openFileRead(@testOnes)
-    utils.evaluateSubBool(handle >= 0, @"reopen ones file", true)
-    if handle >= 0
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, sd.SECTOR_SIZE)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        result := utils.verifyBufferValue(@readBuffer, sd.SECTOR_SIZE, $FF)
-        utils.evaluateSubBool(result, @"512-byte $FF match", true)
-        utils.initGuard(@largeReadBuf_guard)
-        bytesRead := sd.readHandle(handle, @largeReadBuf, 1024)
-        utils.checkGuard(@largeReadBuf_guard, @"largeReadBuf guard")
-        result := utils.verifyBufferValue(@largeReadBuf, 1024, $FF)
-        utils.evaluateSubBool(result, @"1024-byte $FF match", true)
-        sd.closeFileHandle(handle)
-    else
-        ' A failed reopen skips both content checks -- record them as the
-        ' failures they are so every path executes the declared count
-        utils.evaluateSubBool(false, @"512-byte $FF match", true)
-        utils.evaluateSubBool(false, @"1024-byte $FF match", true)
-    utils.showSubTestResults()
-    utils.setCheckCountPerTest(1)
-
-    sd.deleteFile(@testZeros)
-    sd.deleteFile(@testOnes)
-
-    ' ----------------------------------
-    ' TEST GROUP: Cluster Boundary Verification (O-12)
-    ' ----------------------------------
-    utils.startTestGroup(@"Cluster Boundary Verification")
-
-    ' Determine cluster size from the driver's own geometry accessors rather than
-    ' hand-parsing the VBR: readVBRRaw()'s result was previously discarded, so a
-    ' failed read left secPerClus holding whatever was in the buffer and writeLen
-    ' could become an absurd size. Local-first idiom -- one driver query per local.
-    secPerClus   := sd.sectorsPerCluster()
-    clusterBytes := sd.clusterBytes()
-    writeLen     := clusterBytes + sd.SECTOR_SIZE
-    debug("   sec_per_clus=", udec_(secPerClus), " cluster_bytes=", udec_(clusterBytes), " writeLen=", udec_(writeLen))
-
-    utils.startTest(@"Cluster geometry is valid")
-    utils.evaluateBool(secPerClus > 0 and clusterBytes > 0, @"geometry sane", true)
-
-    ' Test A: Write and verify bytes straddling cluster boundary
-    utils.startTest(@"Write file spanning cluster boundary")
-    utils.setCheckCountPerTest(5)
-    sd.deleteFile(@testCluster)
-    handle := sd.createFileNew(@testCluster)
-    utils.evaluateSubBool(handle >= 0, @"create cluster file", true)
-    if handle >= 0
-        ' Write in sector-sized chunks with incrementing pattern starting at $37
-        chunkIdx := 0
-        repeat while chunkIdx * sd.SECTOR_SIZE < writeLen
-            utils.fillBufferWithPattern(@writeBuffer, sd.SECTOR_SIZE, ($37 + chunkIdx * sd.SECTOR_SIZE) & $FF)
-            sd.writeHandle(handle, @writeBuffer, sd.SECTOR_SIZE)
-            chunkIdx++
-        sd.closeFileHandle(handle)
-    handle := sd.openFileRead(@testCluster)
-    utils.evaluateSubBool(handle >= 0, @"reopen cluster file", true)
-    if handle >= 0
-        fileSize := sd.fileSizeHandle(handle)
-        utils.evaluateSubValue(fileSize, @"file size", writeLen)
-        ' Read and verify last sector of cluster 1
-        sd.seekHandle(handle, clusterBytes - sd.SECTOR_SIZE)
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, sd.SECTOR_SIZE)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        result := utils.verifyBufferPattern(@readBuffer, sd.SECTOR_SIZE, ($37 + clusterBytes - sd.SECTOR_SIZE) & $FF)
-        utils.evaluateSubBool(result, @"last sector cluster 1", true)
-        ' Read and verify first sector of cluster 2
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, sd.SECTOR_SIZE)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        result := utils.verifyBufferPattern(@readBuffer, sd.SECTOR_SIZE, ($37 + clusterBytes) & $FF)
-        utils.evaluateSubBool(result, @"first sector cluster 2", true)
-        sd.closeFileHandle(handle)
-    else
-        ' A failed reopen skips the three read-phase checks -- record them as
-        ' the failures they are so every path executes the declared count
-        utils.evaluateSubBool(false, @"file size", true)
-        utils.evaluateSubBool(false, @"last sector cluster 1", true)
-        utils.evaluateSubBool(false, @"first sector cluster 2", true)
-    utils.showSubTestResults()
-    utils.setCheckCountPerTest(1)
-
-    ' Test B: Seek across cluster boundary and verify data continuity
-    utils.startTest(@"Seek across cluster boundary verifies continuity")
-    utils.setCheckCountPerTest(3)
-    handle := sd.openFileRead(@testCluster)
-    if handle >= 0
-        seekPos := clusterBytes - 4
-        result := sd.seekHandle(handle, seekPos)
-        utils.evaluateSubValue(result, @"seek near boundary", sd.SUCCESS)
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, 8)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        ' A short read stopping AT the boundary is exactly the failure this
-        ' test exists to catch -- the count must be asserted, not discarded
-        utils.evaluateSubValue(bytesRead, @"read 8 bytes across boundary", 8)
-        ' Verify 8 straddling bytes match expected pattern
-        result := true
-        repeat idx from 0 to 7
-            if readBuffer[idx] <> (($37 + seekPos + idx) & $FF)
-                result := false
-                debug("  MISMATCH at idx=", udec_(idx), ": got=", uhex_byte_(readBuffer[idx]), " exp=", uhex_byte_(($37 + seekPos + idx) & $FF))
-                quit
-        utils.evaluateSubBool(result, @"8 straddling bytes", true)
-        sd.closeFileHandle(handle)
-    else
-        ' A failed open skips every check -- record all three as failures so
-        ' every path executes the declared count
-        utils.evaluateSubBool(false, @"seek near boundary", true)
-        utils.evaluateSubBool(false, @"read 8 bytes across boundary", true)
-        utils.evaluateSubBool(false, @"8 straddling bytes", true)
-    utils.showSubTestResults()
-    utils.setCheckCountPerTest(1)
-
-    sd.deleteFile(@testCluster)
+        multiClusterGroup(clusterBytes)
+    constantPatternGroup()
+    clusterGroup()
 
     ' ----------------------------------
     ' Cleanup
@@ -1036,26 +291,1104 @@ PRI runTests() | result, handle, bytesRead, bytesWritten, idx, fileSize, secPerC
     debug(" ")
     debug("* Read/Write Tests Complete")
 
+
+' ----------------------------------
+' TEST GROUP: Byte-level writes
+' ----------------------------------
+PRI byteLevelGroup() | handle, idx, written, closeStatus, bytesRead, fileSize
+
+    utils.startTestGroup(@"Byte-level write/read")
+
+    utils.startTest(@"writeHandle() - write 10 bytes")
+    utils.setCheckCountPerTest(3)
+    handle := sd.createFileNew(@testBytes)
+    written := 0
+    closeStatus := sd.E_INVALID_HANDLE
+    if handle >= 0
+        repeat idx from 1 to TEN_BYTES
+            tempByte := idx
+            written += sd.writeHandle(handle, @tempByte, 1) #> 0
+        closeStatus := sd.closeFileHandle(handle)
+    subHandle(handle, @"createFileNew()")
+    utils.evaluateSubValue(written, @"bytes accepted by writeHandle()", TEN_BYTES)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+
+    utils.startTest(@"openFileRead() opens the 10-byte file")
+    utils.setCheckCountPerTest(2)
+    handle := sd.openFileRead(@testBytes)
+    subHandle(handle, @"openFileRead()")
+    closeScored(handle)
+
+    utils.startTest(@"Verify byte values")
+    utils.setCheckCountPerTest(13)
+    handle := sd.openFileRead(@testBytes)
+    bytefill(@readBuffer, STALE_BYTE, TEN_BYTES)
+    bytesRead := readSmall(handle, TEN_BYTES)
+    subHandle(handle, @"openFileRead()")
+    utils.evaluateSubValue(bytesRead, @"bytes read", TEN_BYTES)
+    repeat idx from 0 to TEN_BYTES - 1
+        utils.evaluateSubValue(readBuffer[idx], @"byte value", idx + 1)
+    closeScored(handle)
+
+    utils.startTest(@"Verify file size")
+    utils.setCheckCountPerTest(3)
+    handle := sd.openFileRead(@testBytes)
+    fileSize := sizeReported(handle)
+    subHandle(handle, @"openFileRead()")
+    utils.evaluateSubValue(fileSize, @"fileSizeHandle()", TEN_BYTES)
+    closeScored(handle)
+
+
+' ----------------------------------
+' TEST GROUP: String writes (as raw bytes)
+' ----------------------------------
+PRI stringGroup() | handle, written, closeStatus, bytesRead, fileSize, textLen
+
+    utils.startTestGroup(@"String write/read")
+    textLen := textLength()
+
+    utils.startTest(@"writeHandle() - write test strings")
+    utils.setCheckCountPerTest(3)
+    handle := sd.createFileNew(@testString)
+    written := 0
+    closeStatus := sd.E_INVALID_HANDLE
+    if handle >= 0
+        ' Write all strings to file with CRLF between them
+        written += writeText(handle, @testStr1)
+        written += writeCrLf(handle)
+        written += writeText(handle, @testStr2)
+        written += writeCrLf(handle)
+        written += writeText(handle, @testStr3)
+        closeStatus := sd.closeFileHandle(handle)
+    subHandle(handle, @"createFileNew()")
+    utils.evaluateSubValue(written, @"bytes accepted by writeHandle()", textLen)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+
+    utils.startTest(@"Read back and verify content")
+    utils.setCheckCountPerTest(4)
+    handle := sd.openFileRead(@testString)
+    bytefill(@readBuffer, STALE_BYTE, sd.SECTOR_SIZE)
+    bytesRead := readSmall(handle, textLen)
+    subHandle(handle, @"openFileRead()")
+    utils.evaluateSubValue(bytesRead, @"bytes read", textLen)
+    utils.evaluateSubBool(readBackTextMatches(), @"content is string 1, CRLF, string 2, CRLF, string 3", true)
+    closeScored(handle)
+
+    utils.startTest(@"Verify total file size")
+    utils.setCheckCountPerTest(3)
+    handle := sd.openFileRead(@testString)
+    fileSize := sizeReported(handle)
+    subHandle(handle, @"openFileRead()")
+    utils.evaluateSubValue(fileSize, @"fileSizeHandle()", textLen)
+    closeScored(handle)
+
+
+' ----------------------------------
+' TEST GROUP: Buffer writes
+' ----------------------------------
+PRI bufferGroup() | handle, bytesRead, bPattern
+
+    utils.startTestGroup(@"Buffer write/read")
+
+    ' Fill buffer with pattern
+    utils.fillBufferWithPattern(@writeBuffer, 256, $A0)
+
+    utils.startTest(@"writeHandle() - write 256 byte buffer")
+    utils.evaluateSubBool(writeFixture(@testPattern, @writeBuffer, 256), @"file created, 256 bytes accepted, closed", true)
+
+    utils.startTest(@"openFileRead() opens the 256-byte file")
+    utils.setCheckCountPerTest(2)
+    handle := sd.openFileRead(@testPattern)
+    subHandle(handle, @"openFileRead()")
+    closeScored(handle)
+
+    utils.startTest(@"Verify bytes read count")
+    utils.setCheckCountPerTest(3)
+    handle := sd.openFileRead(@testPattern)
+    bytesRead := readSmall(handle, 256)
+    subHandle(handle, @"openFileRead()")
+    utils.evaluateSubValue(bytesRead, @"bytes read", 256)
+    closeScored(handle)
+
+    utils.startTest(@"Verify buffer content")
+    utils.setCheckCountPerTest(4)
+    handle := sd.openFileRead(@testPattern)
+    bytefill(@readBuffer, STALE_BYTE, 256)
+    bytesRead := readSmall(handle, 256)
+    bPattern := utils.verifyBufferPattern(@readBuffer, 256, $A0)
+    subHandle(handle, @"openFileRead()")
+    utils.evaluateSubValue(bytesRead, @"bytes read", 256)
+    utils.evaluateSubBool(bPattern, @"pattern match", true)
+    closeScored(handle)
+
+
+' ----------------------------------
+' TEST GROUP: Large file writes (multi-sector)
+' ----------------------------------
+PRI multiSectorGroup() | handle, bytesRead, fileSize, bPattern
+
+    utils.startTestGroup(@"Multi-sector write/read")
+
+    ' Stamp the 2 KB fixture with each byte's file offset, so a repeated or swapped sector fails
+    fillStamped(@largeWriteBuf, 0, LARGE_BUFFER_SIZE, SEED_MULTI)
+
+    utils.startTest(@"Write 2KB file (4 sectors)")
+    utils.evaluateSubBool(writeFixture(@testLarge, @largeWriteBuf, LARGE_BUFFER_SIZE), @"file created, 2048 bytes accepted, closed", true)
+
+    utils.startTest(@"Read back 2KB file")
+    utils.setCheckCountPerTest(2)
+    handle := sd.openFileRead(@testLarge)
+    subHandle(handle, @"openFileRead()")
+    closeScored(handle)
+
+    utils.startTest(@"Verify file size is 2048")
+    utils.setCheckCountPerTest(3)
+    handle := sd.openFileRead(@testLarge)
+    fileSize := sizeReported(handle)
+    subHandle(handle, @"openFileRead()")
+    utils.evaluateSubValue(fileSize, @"fileSizeHandle()", LARGE_BUFFER_SIZE)
+    closeScored(handle)
+
+    utils.startTest(@"Read and verify content")
+    utils.setCheckCountPerTest(3)
+    handle := sd.openFileRead(@testLarge)
+    bytefill(@largeReadBuf, STALE_BYTE, LARGE_BUFFER_SIZE)
+    bytesRead := readLarge(handle, LARGE_BUFFER_SIZE)
+    subHandle(handle, @"openFileRead()")
+    utils.evaluateSubValue(bytesRead, @"bytes read", LARGE_BUFFER_SIZE)
+    closeScored(handle)
+
+    utils.startTest(@"Verify large buffer pattern")
+    utils.setCheckCountPerTest(4)
+    handle := sd.openFileRead(@testLarge)
+    bytefill(@largeReadBuf, STALE_BYTE, LARGE_BUFFER_SIZE)
+    bytesRead := readLarge(handle, LARGE_BUFFER_SIZE)
+    bPattern := stampedMatches(@largeReadBuf, 0, LARGE_BUFFER_SIZE, SEED_MULTI)
+    subHandle(handle, @"openFileRead()")
+    utils.evaluateSubValue(bytesRead, @"bytes read", LARGE_BUFFER_SIZE)
+    utils.evaluateSubBool(bPattern, @"stamped pattern match", true)
+    closeScored(handle)
+
+
+' ----------------------------------
+' TEST GROUP: Create, write and reopen
+' ----------------------------------
+PRI reopenGroup() | handle, fileSize
+
+    utils.startTestGroup(@"Create, write and reopen")
+
+    utils.startTest(@"Create file with first write")
+    utils.fillBufferWithValue(@writeBuffer, 100, $AA)
+    utils.evaluateSubBool(writeFixture(@testMulti, @writeBuffer, 100), @"file created, 100 bytes accepted, closed", true)
+
+    utils.startTest(@"openFileRead() reopens the file")
+    utils.setCheckCountPerTest(2)
+    handle := sd.openFileRead(@testMulti)
+    subHandle(handle, @"openFileRead()")
+    closeScored(handle)
+
+    utils.startTest(@"Verify file size after first write")
+    utils.setCheckCountPerTest(3)
+    handle := sd.openFileRead(@testMulti)
+    fileSize := sizeReported(handle)
+    subHandle(handle, @"openFileRead()")
+    utils.evaluateSubValue(fileSize, @"fileSizeHandle()", 100)
+    closeScored(handle)
+
+
+' ----------------------------------
+' TEST GROUP: Write with syncHandle
+' ----------------------------------
+PRI syncGroup() | handle, written, syncStatus, closeStatus, entrySize, fileSize
+
+    utils.startTestGroup(@"Write with syncHandle()")
+
+    utils.startTest(@"Create file and write data")
+    utils.setCheckCountPerTest(2)
+    sd.deleteFile(@testPattern)
+    handle := sd.createFileNew(@testPattern)
+    utils.fillBufferWithValue(@writeBuffer, 100, $11)
+    written := writeWhole(handle, @writeBuffer, 100)
+    subHandle(handle, @"createFileNew()")
+    utils.evaluateSubValue(written, @"bytes accepted by writeHandle()", 100)
+
+    ' The sync is judged by what the card holds: the directory entry on the card is read
+    ' back through readSectorRaw and must carry the 100 bytes written so far, which a
+    ' create alone leaves at 0.
+    utils.startTest(@"Call syncHandle() to flush without close")
+    utils.setCheckCountPerTest(2)
+    syncStatus := sd.E_INVALID_HANDLE
+    if handle >= 0
+        syncStatus := sd.syncHandle(handle)
+    entrySize := rootEntrySize(@sfnPattern)
+    utils.evaluateSubValue(syncStatus, @"syncHandle()", sd.SUCCESS)
+    utils.evaluateSubValue(entrySize, @"size in the card's directory entry after the sync", 100)
+
+    if handle >= 0
+        utils.fillBufferWithValue(@writeBuffer, 100, $22)
+        written := writeWhole(handle, @writeBuffer, 100)
+        if written <> 100
+            debug("  second write accepted ", sdec_(written), " of 100")
+        closeStatus := sd.closeFileHandle(handle)
+        if closeStatus <> sd.SUCCESS
+            debug("  closeFileHandle() returned ", sdec_(closeStatus))
+
+    utils.startTest(@"Verify total file size")
+    utils.setCheckCountPerTest(3)
+    handle := sd.openFileRead(@testPattern)
+    fileSize := sizeReported(handle)
+    subHandle(handle, @"openFileRead()")
+    utils.evaluateSubValue(fileSize, @"fileSizeHandle()", 200)
+    closeScored(handle)
+
+
+' ----------------------------------
+' TEST GROUP: Edge cases
+' ----------------------------------
+PRI edgeCaseGroup() | handle, bytesRead, position, bTenBytes, bSector, bEof, eofError
+
+    utils.startTestGroup(@"Edge cases")
+
+    ' Fixtures this group reads, built here rather than inherited from an earlier group
+    utils.fillBufferWithPattern(@writeBuffer, TEN_BYTES, 1)
+    bTenBytes := utils.requireSetup(writeFixture(@testBytes, @writeBuffer, TEN_BYTES), @"SETUP: the 10-byte read fixture is written")
+    utils.fillBufferWithPattern(@writeBuffer, sd.SECTOR_SIZE, $E0)
+    bSector := utils.requireSetup(writeFixture(@testBoundary, @writeBuffer, sd.SECTOR_SIZE), @"SETUP: the 512-byte read fixture is written")
+
+    if bTenBytes
+        utils.startTest(@"Read 0 bytes returns 0")
+        utils.setCheckCountPerTest(3)
+        handle := sd.openFileRead(@testBytes)
+        bytesRead := readSmall(handle, 0)
+        subHandle(handle, @"openFileRead()")
+        utils.evaluateSubValue(bytesRead, @"readHandle(0)", 0)
+        closeScored(handle)
+
+        utils.startTest(@"Read more than file size")
+        utils.setCheckCountPerTest(3)
+        handle := sd.openFileRead(@testBytes)                ' 10 byte file
+        bytesRead := readSmall(handle, 100)                  ' Request 100
+        subHandle(handle, @"openFileRead()")
+        utils.evaluateSubValue(bytesRead, @"readHandle() at EOF", TEN_BYTES)
+        closeScored(handle)
+
+    utils.startTest(@"tellHandle() tracks write position")
+    utils.setCheckCountPerTest(3)
+    sd.deleteFile(@testPattern)
+    handle := sd.createFileNew(@testPattern)
+    if handle >= 0
+        position := sd.tellHandle(handle)
+        utils.evaluateSubValue(position, @"tell after create", 0)
+        utils.fillBufferWithPattern(@writeBuffer, 256, $E0)
+        sd.writeHandle(handle, @writeBuffer, 256)
+        position := sd.tellHandle(handle)
+        utils.evaluateSubValue(position, @"tell after write 256", 256)
+        sd.writeHandle(handle, @writeBuffer, 256)
+        position := sd.tellHandle(handle)
+        utils.evaluateSubValue(position, @"tell after write 512", sd.SECTOR_SIZE)
+        sd.closeFileHandle(handle)
+    else
+        utils.evaluateBool(false, @"tellHandle write position (file would not open)", true)
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+
+    if bSector
+        utils.startTest(@"tellHandle() tracks read position")
+        utils.setCheckCountPerTest(2)
+        handle := sd.openFileRead(@testBoundary)
+        if handle >= 0
+            position := sd.tellHandle(handle)
+            utils.evaluateSubValue(position, @"tell at start", 0)
+            sd.readHandle(handle, @readBuffer, 100)
+            position := sd.tellHandle(handle)
+            utils.evaluateSubValue(position, @"tell after read 100", 100)
+            sd.closeFileHandle(handle)
+        else
+            utils.evaluateBool(false, @"tellHandle read position (file would not open)", true)
+        utils.showSubTestResults()
+        utils.setCheckCountPerTest(1)
+
+        ' eofHandle() reports TRUE for a failed query too, so a TRUE answer counts only
+        ' when ERROR() says the query succeeded
+        utils.startTest(@"Read at exact EOF returns 0 bytes")
+        utils.setCheckCountPerTest(4)
+        handle := sd.openFileRead(@testBoundary)  ' 512-byte fixture
+        if handle >= 0
+            bytesRead := sd.readHandle(handle, @readBuffer, sd.SECTOR_SIZE)
+            utils.evaluateSubValue(bytesRead, @"read all 512", sd.SECTOR_SIZE)
+            bEof := sd.eofHandle(handle)
+            eofError := sd.ERROR()
+            utils.evaluateSubBool(bEof, @"eofHandle at EOF", true)
+            utils.evaluateSubValue(eofError, @"ERROR() after eofHandle()", sd.SUCCESS)
+            bytesRead := sd.readHandle(handle, @readBuffer, 1)
+            utils.evaluateSubValue(bytesRead, @"read past EOF", 0)
+            sd.closeFileHandle(handle)
+        else
+            utils.evaluateBool(false, @"read at exact EOF (file would not open)", true)
+        utils.showSubTestResults()
+        utils.setCheckCountPerTest(1)
+
+        utils.startTest(@"eofHandle FALSE before EOF")
+        handle := sd.openFileRead(@testBoundary)
+        if handle >= 0
+            bEof := sd.eofHandle(handle)
+            utils.evaluateBool(bEof == 0, @"eofHandle before read", true)
+            sd.closeFileHandle(handle)
+        else
+            utils.evaluateBool(false, @"eofHandle before read (file would not open)", true)
+
+        utils.startTest(@"Partial read returns remaining bytes")
+        utils.setCheckCountPerTest(2)
+        handle := sd.openFileRead(@testBoundary)
+        if handle >= 0
+            bytesRead := sd.readHandle(handle, @readBuffer, 500)  ' Read most of file
+            utils.evaluateSubValue(bytesRead, @"read most of the file", 500)
+            utils.initGuard(@readBuffer_guard)
+            bytesRead := sd.readHandle(handle, @readBuffer, 100)  ' Request 100, only 12 remain
+            utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+            utils.evaluateSubValue(bytesRead, @"partial read", sd.SECTOR_SIZE - 500)
+            sd.closeFileHandle(handle)
+        else
+            utils.evaluateBool(false, @"partial read (file would not open)", true)
+        utils.showSubTestResults()
+        utils.setCheckCountPerTest(1)
+
+    removeFixture(@testBoundary)
+
+
+' ----------------------------------
+' TEST GROUP: File Size Boundary Conditions
+' ----------------------------------
+PRI boundaryGroup(bLarge) | handle, bytesRead, written, fileSize, sizeAfterWrite, bEof, eofError, bPattern, nGood
+
+    utils.startTestGroup(@"File Size Boundary Conditions")
+
+    ' Test: Empty file (0 bytes)
+    utils.startTest(@"Empty file - create 0-byte file")
+    utils.setCheckCountPerTest(7)
+    utils.evaluateSubBool(writeFixture(@testBoundary, @writeBuffer, 0), @"file created and closed without a write", true)
+    handle := sd.openFileRead(@testBoundary)
+    fileSize := sizeReported(handle)
+    bytesRead := readSmall(handle, 10)
+    bEof := false
+    if handle >= 0
+        bEof := sd.eofHandle(handle)
+    eofError := sd.ERROR()
+    subHandle(handle, @"openFileRead()")
+    utils.evaluateSubValue(fileSize, @"fileSize of empty file", 0)
+    utils.evaluateSubValue(bytesRead, @"read from empty file", 0)
+    utils.evaluateSubBool(bEof, @"EOF true immediately", true)
+    utils.evaluateSubValue(eofError, @"ERROR() after eofHandle()", sd.SUCCESS)
+    closeScored(handle)
+
+    ' Test: Single byte file (1 byte)
+    utils.startTest(@"Single byte file - create 1-byte file")
+    utils.setCheckCountPerTest(9)
+    sd.deleteFile(@testBoundary)
+    handle := sd.createFileNew(@testBoundary)
+    tempByte := $42
+    written := writeWhole(handle, @tempByte, 1)
+    sizeAfterWrite := sizeReported(handle)
+    subHandle(handle, @"createFileNew()")
+    utils.evaluateSubValue(written, @"bytes accepted by writeHandle()", 1)
+    utils.evaluateSubValue(sizeAfterWrite, @"fileSize after write 1", 1)
+    closeScored(handle)
+    handle := sd.openFileRead(@testBoundary)
+    bytefill(@readBuffer, STALE_BYTE, 1)
+    bytesRead := readSmall(handle, 1)
+    fileSize := sizeReported(handle)
+    subHandle(handle, @"reopen with openFileRead()")
+    utils.evaluateSubValue(fileSize, @"fileSize of 1-byte file", 1)
+    utils.evaluateSubValue(bytesRead, @"read 1 byte", 1)
+    utils.evaluateSubValue(readBuffer[0], @"byte value", $42)
+    closeScored(handle)
+
+    ' Test: Sector - 1 (511 bytes - just under sector boundary)
+    utils.startTest(@"Sector - 1 boundary - 511 bytes")
+    utils.setCheckCountPerTest(6)
+    utils.fillBufferWithPattern(@writeBuffer, 511, $A0)
+    utils.evaluateSubBool(writeFixture(@testBoundary, @writeBuffer, 511), @"file created, 511 bytes accepted, closed", true)
+    handle := sd.openFileRead(@testBoundary)
+    fileSize := sizeReported(handle)
+    bytefill(@readBuffer, 0, sd.SECTOR_SIZE)
+    bytesRead := readSmall(handle, 511)
+    bPattern := utils.verifyBufferPattern(@readBuffer, 511, $A0)
+    subHandle(handle, @"reopen with openFileRead()")
+    utils.evaluateSubValue(fileSize, @"fileSize 511 bytes", 511)
+    utils.evaluateSubValue(bytesRead, @"read 511 bytes", 511)
+    utils.evaluateSubBool(bPattern, @"511-byte pattern match", true)
+    closeScored(handle)
+
+    ' Test: Exact sector boundary (512 bytes)
+    utils.startTest(@"Exact sector boundary - 512 bytes")
+    utils.setCheckCountPerTest(9)
+    sd.deleteFile(@testBoundary)
+    handle := sd.createFileNew(@testBoundary)
+    utils.fillBufferWithPattern(@writeBuffer, sd.SECTOR_SIZE, $B0)
+    written := writeWhole(handle, @writeBuffer, sd.SECTOR_SIZE)
+    sizeAfterWrite := sizeReported(handle)
+    subHandle(handle, @"createFileNew()")
+    utils.evaluateSubValue(written, @"bytes accepted by writeHandle()", sd.SECTOR_SIZE)
+    utils.evaluateSubValue(sizeAfterWrite, @"fileSize after write 512", sd.SECTOR_SIZE)
+    closeScored(handle)
+    handle := sd.openFileRead(@testBoundary)
+    fileSize := sizeReported(handle)
+    bytefill(@readBuffer, STALE_BYTE, sd.SECTOR_SIZE)
+    bytesRead := readSmall(handle, sd.SECTOR_SIZE)
+    bPattern := utils.verifyBufferPattern(@readBuffer, sd.SECTOR_SIZE, $B0)
+    subHandle(handle, @"reopen with openFileRead()")
+    utils.evaluateSubValue(fileSize, @"fileSize 512 bytes", sd.SECTOR_SIZE)
+    utils.evaluateSubValue(bytesRead, @"read 512 bytes", sd.SECTOR_SIZE)
+    utils.evaluateSubBool(bPattern, @"512-byte pattern match", true)
+    closeScored(handle)
+
+    ' Test: Sector + 1 (513 bytes - spans 2 sectors)
+    utils.startTest(@"Sector + 1 boundary - 513 bytes")
+    utils.setCheckCountPerTest(12)
+    sd.deleteFile(@testBoundary)
+    handle := sd.createFileNew(@testBoundary)
+    utils.fillBufferWithPattern(@writeBuffer, sd.SECTOR_SIZE, $C0)
+    written := writeWhole(handle, @writeBuffer, sd.SECTOR_SIZE)
+    subHandle(handle, @"createFileNew()")
+    utils.evaluateSubValue(written, @"bytes accepted for the first sector", sd.SECTOR_SIZE)
+    tempByte := $C1  ' Extra byte in second sector
+    written := writeWhole(handle, @tempByte, 1)
+    sizeAfterWrite := sizeReported(handle)
+    utils.evaluateSubValue(written, @"bytes accepted for the extra byte", 1)
+    utils.evaluateSubValue(sizeAfterWrite, @"fileSize after write 513", 513)
+    closeScored(handle)
+    handle := sd.openFileRead(@testBoundary)
+    fileSize := sizeReported(handle)
+    bytefill(@readBuffer, 0, sd.SECTOR_SIZE)
+    bytesRead := readSmall(handle, sd.SECTOR_SIZE)
+    bPattern := utils.verifyBufferPattern(@readBuffer, sd.SECTOR_SIZE, $C0)
+    subHandle(handle, @"reopen with openFileRead()")
+    utils.evaluateSubValue(fileSize, @"fileSize 513 bytes", 513)
+    utils.evaluateSubValue(bytesRead, @"read first 512", sd.SECTOR_SIZE)
+    utils.evaluateSubBool(bPattern, @"first 512 bytes pattern match", true)
+    bytefill(@readBuffer, STALE_BYTE, 1)
+    bytesRead := readSmall(handle, 1)
+    utils.evaluateSubValue(bytesRead, @"read 513th byte", 1)
+    utils.evaluateSubValue(readBuffer[0], @"513th byte value", $C1)
+    closeScored(handle)
+
+    ' Test: Large file (64KB = 128 sectors) - tests cluster chain
+    if bLarge
+        utils.startTest(@"Large file - 64KB (128 sectors)")
+        utils.setCheckCountPerTest(5)
+        utils.evaluateSubBool(writeStampedFile(@testBoundary, FILE_64K_BYTES, SEED_64K, LARGE_BUFFER_SIZE), @"64KB file created, fully accepted, closed", true)
+        handle := sd.openFileRead(@testBoundary)
+        fileSize := sizeReported(handle)
+        nGood := 0
+        if handle >= 0
+            nGood := readStampedChunks(handle, 0, CHUNKS_64K, SEED_64K)
+        subHandle(handle, @"reopen with openFileRead()")
+        utils.evaluateSubValue(fileSize, @"fileSize 65536 bytes", FILE_64K_BYTES)
+        utils.evaluateSubValue(nGood, @"2KB chunks read back whole and matching", CHUNKS_64K)
+        closeScored(handle)
+
+    ' Clean up boundary test file
+    removeFixture(@testBoundary)
+
+
+' ----------------------------------
+' TEST GROUP: Large File Multi-Cluster Verification
+' ----------------------------------
+PRI multiClusterGroup(clusterBytes) | handle, fileSize, nGood, freeBefore, freeAfter, deleteStatus, posOne, posTwo, posLast
+
+    utils.startTestGroup(@"Large File Multi-Cluster Verification")
+
+    ' Test 1: Create 128KB file (256 sectors, spans 16 clusters at 16 sec/cluster)
+    utils.startTest(@"Create 128KB file (256 sectors)")
+    utils.setCheckCountPerTest(4)
+    utils.evaluateSubBool(writeStampedFile(@testLarge128, FILE_128K_BYTES, SEED_128K, LARGE_BUFFER_SIZE), @"128KB file created, fully accepted, closed", true)
+    handle := sd.openFileRead(@testLarge128)
+    fileSize := sizeReported(handle)
+    subHandle(handle, @"reopen with openFileRead()")
+    utils.evaluateSubValue(fileSize, @"file size 131072", FILE_128K_BYTES)
+    closeScored(handle)
+
+    ' Test 2: Verify first chunk (stamped from offset 0)
+    utils.startTest(@"Verify first 2KB chunk of 128KB file")
+    utils.setCheckCountPerTest(3)
+    handle := sd.openFileRead(@testLarge128)
+    nGood := 0
+    if handle >= 0
+        nGood := readStampedChunks(handle, 0, 1, SEED_128K)
+    subHandle(handle, @"openFileRead()")
+    utils.evaluateSubValue(nGood, @"first 2KB chunk read back whole and matching", 1)
+    closeScored(handle)
+
+    ' Test 3: Verify middle chunk (stamped from offset 65536)
+    utils.startTest(@"Verify middle chunk (seek to 65536)")
+    utils.setCheckCountPerTest(4)
+    handle := sd.openFileRead(@testLarge128)
+    subHandle(handle, @"openFileRead()")
+    subSeekStamped(handle, FILE_64K_BYTES, SEED_128K, @"seek to 65536", @"middle chunk pattern")
+    closeScored(handle)
+
+    ' Test 4: Verify last chunk (stamped from offset 129024)
+    utils.startTest(@"Verify last chunk (seek to 129024)")
+    utils.setCheckCountPerTest(4)
+    handle := sd.openFileRead(@testLarge128)
+    subHandle(handle, @"openFileRead()")
+    subSeekStamped(handle, FILE_128K_BYTES - LARGE_BUFFER_SIZE, SEED_128K, @"seek to 129024", @"last chunk pattern")
+    closeScored(handle)
+
+    ' Test 5: Sequential read all 128KB, every chunk counted
+    utils.startTest(@"Sequential read all 128KB verifies all chunks")
+    utils.setCheckCountPerTest(3)
+    handle := sd.openFileRead(@testLarge128)
+    nGood := 0
+    if handle >= 0
+        nGood := readStampedChunks(handle, 0, CHUNKS_128K, SEED_128K)
+    subHandle(handle, @"openFileRead()")
+    utils.evaluateSubValue(nGood, @"2KB chunks read back whole and matching", CHUNKS_128K)
+    closeScored(handle)
+
+    ' Test 6: Create 256KB file (512 sectors, spans 32 clusters)
+    utils.startTest(@"Create 256KB file (512 sectors)")
+    utils.setCheckCountPerTest(4)
+    utils.evaluateSubBool(writeStampedFile(@testLarge256, FILE_256K_BYTES, SEED_256K, LARGE_BUFFER_SIZE), @"256KB file created, fully accepted, closed", true)
+    handle := sd.openFileRead(@testLarge256)
+    fileSize := sizeReported(handle)
+    subHandle(handle, @"reopen with openFileRead()")
+    utils.evaluateSubValue(fileSize, @"file size 262144", FILE_256K_BYTES)
+    closeScored(handle)
+
+    ' Test 7: Random access across cluster boundaries. The positions come from the cluster
+    ' size: one 2 KB read starts half a sector before the end of cluster 0 (so it runs into
+    ' cluster 1), another half a sector before the end of cluster 2.
+    posOne := clusterBytes - sd.SECTOR_SIZE / 2
+    posTwo := 3 * clusterBytes - sd.SECTOR_SIZE / 2
+    posLast := FILE_256K_BYTES - LARGE_BUFFER_SIZE
+    utils.startTest(@"Random access across cluster boundaries in 256KB file")
+    utils.setCheckCountPerTest(10)
+    handle := sd.openFileRead(@testLarge256)
+    subHandle(handle, @"openFileRead()")
+    subSeekStamped(handle, 0, SEED_256K, @"seek to the start", @"start of file pattern")
+    subSeekStamped(handle, posOne, SEED_256K, @"seek into cluster 0", @"cluster 0 to 1 crossing pattern")
+    subSeekStamped(handle, posTwo, SEED_256K, @"seek into cluster 2", @"cluster 2 to 3 crossing pattern")
+    subSeekStamped(handle, posLast, SEED_256K, @"seek to the last 2KB", @"last chunk pattern")
+    closeScored(handle)
+
+    ' Test 8: Backward seek in large file
+    utils.startTest(@"Backward seek in 256KB file")
+    utils.setCheckCountPerTest(6)
+    handle := sd.openFileRead(@testLarge256)
+    subHandle(handle, @"openFileRead()")
+    subSeekStamped(handle, posLast, SEED_256K, @"seek to the last 2KB", @"near-end read")
+    subSeekStamped(handle, 0, SEED_256K, @"seek backward to the start", @"backward seek read")
+    closeScored(handle)
+
+    ' Test 9: Delete reclaims space. 256KB is 512 sectors for every legal cluster size
+    ' (up to 128 sectors): the write allocates a cluster only when more bytes follow the
+    ' end of the last one, so the file holds exactly FILE_256K_BYTES / cluster size clusters.
+    utils.startTest(@"Delete 256KB file reclaims space")
+    utils.setCheckCountPerTest(3)
+    freeBefore := sd.freeSpace()
+    deleteStatus := sd.deleteFile(@testLarge256)
+    freeAfter := sd.freeSpace()
+    debug("   Free space before: ", udec_(freeBefore), " after: ", udec_(freeAfter), " sectors")
+    utils.evaluateSubValue(deleteStatus, @"deleteFile()", sd.SUCCESS)
+    utils.evaluateSubBool(freeBefore <> 0 and freeAfter <> 0, @"freeSpace() answered both times", true)
+    utils.evaluateSubValue(freeAfter - freeBefore, @"sectors reclaimed", FILE_256K_BYTES / sd.SECTOR_SIZE)
+
+    ' Clean up remaining large file
+    removeFixture(@testLarge128)
+
+
+' ----------------------------------
+' TEST GROUP: Constant Data Pattern Verification
+' ----------------------------------
+PRI constantPatternGroup()
+
+    utils.startTestGroup(@"Constant Data Pattern Verification")
+
+    ' Test A: All-$00 write/read round-trip
+    utils.startTest(@"All-$00 write/read round-trip (512 + 1024 bytes)")
+    utils.setCheckCountPerTest(11)
+    constantRoundTrip(@testZeros, $00)
+
+    ' Test B: All-$FF write/read round-trip
+    utils.startTest(@"All-$FF write/read round-trip (512 + 1024 bytes)")
+    utils.setCheckCountPerTest(11)
+    constantRoundTrip(@testOnes, $FF)
+
+    removeFixture(@testZeros)
+    removeFixture(@testOnes)
+
+
+' ----------------------------------
+' TEST GROUP: Cluster Boundary Verification
+' ----------------------------------
+PRI clusterGroup() | handle, secPerClus, clusterBytes, writeLen, fileSize, seekStatus, seekPos, vbrSecPerClus, bWritten, bLast, bFirst, bFixture, bytesRead, bMatch, idx, expected
+
+    utils.startTestGroup(@"Cluster Boundary Verification")
+
+    ' Determine cluster size from the driver's own geometry accessors, which the first test
+    ' checks against the boot record on the card. Local-first idiom -- one driver query per local.
+    secPerClus   := sd.sectorsPerCluster()
+    clusterBytes := sd.clusterBytes()
+    writeLen     := clusterBytes + sd.SECTOR_SIZE
+    debug("   sec_per_clus=", udec_(secPerClus), " cluster_bytes=", udec_(clusterBytes), " writeLen=", udec_(writeLen))
+
+    utils.startTest(@"Cluster geometry is valid")
+    utils.setCheckCountPerTest(3)
+    vbrSecPerClus := vbrSectorsPerCluster()
+    utils.evaluateSubBool(secPerClus >= 1 and secPerClus <= SECTORS_PER_CLUSTER_MAX and (secPerClus & (secPerClus - 1)) == 0, @"sectorsPerCluster() is a power of 2 from 1 to 128", true)
+    utils.evaluateSubValue(clusterBytes, @"clusterBytes() equals sectorsPerCluster() * 512", secPerClus * sd.SECTOR_SIZE)
+    utils.evaluateSubValue(secPerClus, @"sectorsPerCluster() equals the boot record's byte", vbrSecPerClus)
+
+    ' Test A: Write and verify bytes straddling cluster boundary. One sector per write, so
+    ' every write ends on a sector boundary and the cluster boundary falls between two writes.
+    utils.startTest(@"Write file spanning cluster boundary")
+    utils.setCheckCountPerTest(7)
+    bWritten := writeStampedFile(@testCluster, writeLen, SEED_CLUSTER, sd.SECTOR_SIZE)
+    handle := sd.openFileRead(@testCluster)
+    fileSize := sizeReported(handle)
+    seekStatus := sd.E_INVALID_HANDLE
+    bLast := false
+    bFirst := false
+    if handle >= 0
+        ' Read and verify last sector of cluster 1
+        seekStatus := sd.seekHandle(handle, clusterBytes - sd.SECTOR_SIZE)
+        bLast := readStamped(handle, clusterBytes - sd.SECTOR_SIZE, sd.SECTOR_SIZE, SEED_CLUSTER)
+        ' Read and verify first sector of cluster 2
+        bFirst := readStamped(handle, clusterBytes, sd.SECTOR_SIZE, SEED_CLUSTER)
+    utils.evaluateSubBool(bWritten, @"cluster file created, fully accepted, closed", true)
+    subHandle(handle, @"reopen with openFileRead()")
+    utils.evaluateSubValue(fileSize, @"file size", writeLen)
+    utils.evaluateSubValue(seekStatus, @"seek to the last sector of cluster 1", sd.SUCCESS)
+    utils.evaluateSubBool(bLast, @"last sector cluster 1", true)
+    utils.evaluateSubBool(bFirst, @"first sector cluster 2", true)
+    closeScored(handle)
+
+    ' Test B: Seek across cluster boundary and verify data continuity. It reads its own
+    ' copy of the file, written and closed behind a setup check.
+    bFixture := utils.requireSetup(writeStampedFile(@testBoundary, writeLen, SEED_CLUSTER, sd.SECTOR_SIZE), @"SETUP: the file for the boundary-straddling read is written")
+    if bFixture
+        utils.startTest(@"Seek across cluster boundary verifies continuity")
+        utils.setCheckCountPerTest(5)
+        handle := sd.openFileRead(@testBoundary)
+        seekPos := clusterBytes - 4
+        seekStatus := sd.E_INVALID_HANDLE
+        if handle >= 0
+            seekStatus := sd.seekHandle(handle, seekPos)
+        bytefill(@readBuffer, STALE_BYTE, STRADDLE_BYTES)
+        bytesRead := readSmall(handle, STRADDLE_BYTES)
+        ' Verify 8 straddling bytes match the stamped pattern
+        bMatch := true
+        repeat idx from 0 to STRADDLE_BYTES - 1
+            expected := posByte(seekPos + idx, SEED_CLUSTER)
+            if readBuffer[idx] <> expected
+                bMatch := false
+                debug("  MISMATCH at idx=", udec_(idx), " file offset ", udec_(seekPos + idx), ": got=", uhex_byte_(readBuffer[idx]), " exp=", uhex_byte_(expected))
+                quit
+        subHandle(handle, @"openFileRead()")
+        utils.evaluateSubValue(seekStatus, @"seek near boundary", sd.SUCCESS)
+        ' A short read stopping AT the boundary is exactly the failure this
+        ' test exists to catch -- the count must be asserted, not discarded
+        utils.evaluateSubValue(bytesRead, @"read 8 bytes across boundary", STRADDLE_BYTES)
+        utils.evaluateSubBool(bMatch, @"8 straddling bytes", true)
+        closeScored(handle)
+
+    removeFixture(@testCluster)
+    removeFixture(@testBoundary)
+
+
+' ----------------------------------
+' Helpers
+' ----------------------------------
+PRI posByte(absOff, seed) : stamped
+' The byte a stamped fixture holds at an absolute file offset
+'
+' @param absOff - Byte offset from the start of the file
+' @param seed - Per-file value that separates one fixture from another
+' @returns stamped - The byte the fixture holds there
+
+    stamped := (absOff + ((absOff >> STAMP_SECTOR_SHIFT) * STAMP_SECTOR_MUL) + ((absOff >> STAMP_BLOCK_SHIFT) * STAMP_BLOCK_MUL) + seed) & $FF
+
+
+PRI fillStamped(pBuf, startOff, length, seed) | idx
+' Fill a buffer with the stamped bytes of the file range that starts at startOff
+'
+' @param pBuf - Buffer to fill
+' @param startOff - File offset of the buffer's first byte
+' @param length - Bytes to fill, at least 1
+' @param seed - The fixture's seed
+
+    repeat idx from 0 to length - 1
+        BYTE[pBuf][idx] := posByte(startOff + idx, seed)
+
+
+PRI stampedMatches(pBuf, startOff, length, seed) : bMatch | idx, expected
+' Judge a buffer against the stamped bytes of the file range that starts at startOff,
+' printing the first difference
+'
+' @param pBuf - Buffer holding what was read
+' @param startOff - File offset of the buffer's first byte
+' @param length - Bytes to judge, at least 1
+' @param seed - The fixture's seed
+' @returns bMatch - TRUE when every byte matches
+
+    bMatch := true
+    repeat idx from 0 to length - 1
+        expected := posByte(startOff + idx, seed)
+        if BYTE[pBuf][idx] <> expected
+            bMatch := false
+            debug("  Stamped mismatch at file offset ", udec_(startOff + idx), ": got ", uhex_byte_(BYTE[pBuf][idx]), " expected ", uhex_byte_(expected), " (range starts at ", udec_(startOff), ", seed ", uhex_byte_(seed), ")")
+            quit
+
+
+PRI readSmall(handle, count) : got
+' Read count bytes (at most one sector) into readBuffer behind its guard
+'
+' @param handle - File handle, or a negative code from a failed open
+' @param count - Bytes to ask for
+' @returns got - readHandle()'s return, or E_INVALID_HANDLE when there is no handle
+
+    got := sd.E_INVALID_HANDLE
+    if handle >= 0
+        utils.initGuard(@readBuffer_guard)
+        got := sd.readHandle(handle, @readBuffer, count)
+        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+
+
+PRI readLarge(handle, count) : got
+' Read count bytes (at most LARGE_BUFFER_SIZE) into largeReadBuf behind its guard
+'
+' @param handle - File handle, or a negative code from a failed open
+' @param count - Bytes to ask for
+' @returns got - readHandle()'s return, or E_INVALID_HANDLE when there is no handle
+
+    got := sd.E_INVALID_HANDLE
+    if handle >= 0
+        utils.initGuard(@largeReadBuf_guard)
+        got := sd.readHandle(handle, @largeReadBuf, count)
+        utils.checkGuard(@largeReadBuf_guard, @"largeReadBuf guard")
+
+
+PRI readStamped(handle, startOff, length, seed) : bGood | got
+' Read length bytes from the handle's position and judge count and content against the
+' stamped fixture, printing what failed
+'
+' @param handle - File handle
+' @param startOff - File offset the read starts at
+' @param length - Bytes to read, at most LARGE_BUFFER_SIZE
+' @param seed - The fixture's seed
+' @returns bGood - TRUE when the whole length came back and every byte matches
+
+    bGood := false
+    bytefill(@largeReadBuf, STALE_BYTE, length)
+    got := readLarge(handle, length)
+    if got <> length
+        debug("  stamped read at file offset ", udec_(startOff), ": asked ", udec_(length), " got ", sdec_(got))
+    else
+        bGood := stampedMatches(@largeReadBuf, startOff, length, seed)
+
+
+PRI readStampedChunks(handle, firstChunk, chunkCount, seed) : nGood | chunkIdx
+' Read chunkCount consecutive 2 KB chunks and count those that came back whole and matching
+'
+' @param handle - File handle, positioned at the first chunk
+' @param firstChunk - Index of the first chunk (file offset = index * 2048)
+' @param chunkCount - Chunks to read
+' @param seed - The fixture's seed
+' @returns nGood - Chunks that were whole and matched
+
+    nGood := 0
+    repeat chunkIdx from firstChunk to firstChunk + chunkCount - 1
+        if readStamped(handle, chunkIdx * LARGE_BUFFER_SIZE, LARGE_BUFFER_SIZE, seed)
+            nGood++
+
+
+PRI subSeekStamped(handle, position, seed, pSeekMsg, pDataMsg) | seekStatus, bGood
+' Seek, then read one 2 KB chunk there and judge it: scores two sub-checks
+'
+' @param handle - File handle, or a negative code from a failed open
+' @param position - File offset to seek to and read from
+' @param seed - The fixture's seed
+' @param pSeekMsg - Label of the seek check
+' @param pDataMsg - Label of the content check
+
+    seekStatus := sd.E_INVALID_HANDLE
+    bGood := false
+    if handle >= 0
+        seekStatus := sd.seekHandle(handle, position)
+        bGood := readStamped(handle, position, LARGE_BUFFER_SIZE, seed)
+    if not bGood
+        debug("  seek+read at file offset ", udec_(position), ": seek returned ", sdec_(seekStatus))
+    utils.evaluateSubValue(seekStatus, pSeekMsg, sd.SUCCESS)
+    utils.evaluateSubBool(bGood, pDataMsg, true)
+
+
+PRI subHandle(handle, pMsg)
+' Score one sub-check: a handle came back, not an error code (printed when it is one)
+'
+' @param handle - Value returned by an open or create
+' @param pMsg - Label of the check
+
+    if handle < 0
+        debug("  ", zstr_(pMsg), " returned ", sdec_(handle))
+    utils.evaluateSubBool(handle >= 0, pMsg, true)
+
+
+PRI closeScored(handle) : status
+' Close a handle and score the close as one sub-check
+'
+' @param handle - File handle, or a negative code from a failed open
+' @returns status - closeFileHandle()'s return, or E_INVALID_HANDLE when there is no handle
+
+    status := sd.E_INVALID_HANDLE
+    if handle >= 0
+        status := sd.closeFileHandle(handle)
+    utils.evaluateSubValue(status, @"closeFileHandle()", sd.SUCCESS)
+
+
+PRI sizeReported(handle) : size
+' The size fileSizeHandle() reports, or E_INVALID_HANDLE when there is no handle
+'
+' @param handle - File handle, or a negative code from a failed open
+' @returns size - The size, or E_INVALID_HANDLE
+
+    size := sd.E_INVALID_HANDLE
+    if handle >= 0
+        size := sd.fileSizeHandle(handle)
+
+
+PRI writeWhole(handle, pBuf, count) : written
+' writeHandle()'s return, or E_INVALID_HANDLE when there is no handle
+'
+' @param handle - File handle, or a negative code from a failed create
+' @param pBuf - Bytes to write
+' @param count - How many
+' @returns written - The accepted count, or a negative code
+
+    written := sd.E_INVALID_HANDLE
+    if handle >= 0
+        written := sd.writeHandle(handle, pBuf, count)
+
+
+PRI writeText(handle, pText) : accepted
+' Write a string's characters (not its terminator)
+'
+' @param handle - Write handle
+' @param pText - Zero-terminated string
+' @returns accepted - Bytes accepted, 0 when the write failed
+
+    accepted := sd.writeHandle(handle, pText, strsize(pText)) #> 0
+
+
+PRI writeCrLf(handle) : accepted
+' Write a carriage return and a line feed
+'
+' @param handle - Write handle
+' @returns accepted - Bytes accepted, 0 when the write failed
+
+    accepted := sd.writeHandle(handle, @crlfText, CRLF_LEN) #> 0
+
+
+PRI textLength() : length
+' Bytes of the string file: string 1, CRLF, string 2, CRLF, string 3
+'
+' @returns length - The file's expected size
+
+    length := strsize(@testStr1) + CRLF_LEN + strsize(@testStr2) + CRLF_LEN + strsize(@testStr3)
+
+
+PRI readBackTextMatches() : bMatch | pos
+' Judge readBuffer against the string file's expected content, piece by piece
+'
+' @returns bMatch - TRUE when all five pieces match
+
+    bMatch := true
+    pos := 0
+    bMatch := bMatch and textPieceMatches(pos, @testStr1, strsize(@testStr1))
+    pos += strsize(@testStr1)
+    bMatch := bMatch and textPieceMatches(pos, @crlfText, CRLF_LEN)
+    pos += CRLF_LEN
+    bMatch := bMatch and textPieceMatches(pos, @testStr2, strsize(@testStr2))
+    pos += strsize(@testStr2)
+    bMatch := bMatch and textPieceMatches(pos, @crlfText, CRLF_LEN)
+    pos += CRLF_LEN
+    bMatch := bMatch and textPieceMatches(pos, @testStr3, strsize(@testStr3))
+
+
+PRI textPieceMatches(offset, pExpected, length) : bSame
+' Compare length bytes of readBuffer at offset with the expected piece, printing a difference
+'
+' @param offset - Where the piece starts in the read-back
+' @param pExpected - The expected bytes
+' @param length - How many
+' @returns bSame - TRUE when they are identical
+
+    bSame := utils.bytesEqual(@readBuffer + offset, pExpected, length)
+    ifnot bSame
+        debug("  text piece at offset ", udec_(offset), " (", udec_(length), " bytes) differs from what was written")
+
+
+PRI writeFixture(pName, pBuf, length) : bOk | handle, written, closeStatus
+' Delete, create, write length bytes in one call and close; print every value when any step falls short
+'
+' @param pName - File name
+' @param pBuf - Bytes to write
+' @param length - How many (0 writes nothing)
+' @returns bOk - TRUE when the create succeeded, the whole length was accepted and the close succeeded
+
+    sd.deleteFile(pName)
+    written := 0
+    closeStatus := sd.E_INVALID_HANDLE
+    handle := sd.createFileNew(pName)
+    if handle >= 0
+        if length > 0
+            written := sd.writeHandle(handle, pBuf, length)
+        closeStatus := sd.closeFileHandle(handle)
+    bOk := handle >= 0 and written == length and closeStatus == sd.SUCCESS
+    ifnot bOk
+        debug("  file ", zstr_(pName), ": createFileNew=", sdec_(handle), " writeHandle=", sdec_(written), " of ", udec_(length), " closeFileHandle=", sdec_(closeStatus))
+
+
+PRI writeStampedFile(pName, length, seed, chunkSize) : bOk | handle, off, thisLen, accepted, written, closeStatus
+' Delete, create, write a stamped file in chunks and close; print every value when any step falls short
+'
+' @param pName - File name
+' @param length - File size to write
+' @param seed - The fixture's seed
+' @param chunkSize - Bytes per writeHandle() call, at most LARGE_BUFFER_SIZE
+' @returns bOk - TRUE when the create succeeded, every byte was accepted and the close succeeded
+
+    sd.deleteFile(pName)
+    written := 0
+    closeStatus := sd.E_INVALID_HANDLE
+    handle := sd.createFileNew(pName)
+    if handle >= 0
+        off := 0
+        repeat while off < length
+            thisLen := (length - off) <# chunkSize
+            fillStamped(@largeWriteBuf, off, thisLen, seed)
+            accepted := sd.writeHandle(handle, @largeWriteBuf, thisLen)
+            written += accepted #> 0
+            if accepted <> thisLen
+                debug("  short write at file offset ", udec_(off), ": asked ", udec_(thisLen), " accepted ", sdec_(accepted))
+                quit
+            off += thisLen
+        closeStatus := sd.closeFileHandle(handle)
+    bOk := handle >= 0 and written == length and closeStatus == sd.SUCCESS
+    ifnot bOk
+        debug("  file ", zstr_(pName), ": createFileNew=", sdec_(handle), " accepted ", udec_(written), " of ", udec_(length), " closeFileHandle=", sdec_(closeStatus))
+
+
+PRI constantRoundTrip(pName, fillByte) | handle, written, secondWritten, fileSize, bytesRead, bytesReadLarge, bFirst, bSecond
+' Write a sector then two sectors of one byte value, read both back, and score 11 sub-checks
+'
+' @param pName - File name
+' @param fillByte - The constant every byte holds
+
+    sd.deleteFile(pName)
+    handle := sd.createFileNew(pName)
+    utils.fillBufferWithValue(@writeBuffer, CONST_FIRST_LEN, fillByte)
+    written := writeWhole(handle, @writeBuffer, CONST_FIRST_LEN)
+    utils.fillBufferWithValue(@largeWriteBuf, CONST_SECOND_LEN, fillByte)
+    secondWritten := writeWhole(handle, @largeWriteBuf, CONST_SECOND_LEN)
+    utils.evaluateSubBool(handle >= 0, @"create file", true)
+    utils.evaluateSubValue(written, @"bytes accepted for the first write", CONST_FIRST_LEN)
+    utils.evaluateSubValue(secondWritten, @"bytes accepted for the second write", CONST_SECOND_LEN)
+    closeScored(handle)
+
+    handle := sd.openFileRead(pName)
+    fileSize := sizeReported(handle)
+    bytefill(@readBuffer, STALE_BYTE, CONST_FIRST_LEN)
+    bytesRead := readSmall(handle, CONST_FIRST_LEN)
+    bFirst := utils.verifyBufferValue(@readBuffer, CONST_FIRST_LEN, fillByte)
+    bytefill(@largeReadBuf, STALE_BYTE, CONST_SECOND_LEN)
+    bytesReadLarge := readLarge(handle, CONST_SECOND_LEN)
+    bSecond := utils.verifyBufferValue(@largeReadBuf, CONST_SECOND_LEN, fillByte)
+    utils.evaluateSubBool(handle >= 0, @"reopen file", true)
+    utils.evaluateSubValue(fileSize, @"file size", CONST_FIRST_LEN + CONST_SECOND_LEN)
+    utils.evaluateSubValue(bytesRead, @"bytes read for the first 512", CONST_FIRST_LEN)
+    utils.evaluateSubBool(bFirst, @"512-byte constant match", true)
+    utils.evaluateSubValue(bytesReadLarge, @"bytes read for the next 1024", CONST_SECOND_LEN)
+    utils.evaluateSubBool(bSecond, @"1024-byte constant match", true)
+    closeScored(handle)
+
+
+PRI vbrSectorsPerCluster() : secPerClus | status, vbrSec
+' Sectors per cluster as the boot record on the card states it, read through readSectorRaw
+'
+' @returns secPerClus - The boot record's byte, or the negative status of the read that failed
+
+    status := sd.readSectorRaw(0, @rawSector)
+    secPerClus := status
+    if status == sd.SUCCESS
+        vbrSec := utils.rd32(@rawSector, sd.MBR_PART_LBA_OFFSET)
+        status := sd.readSectorRaw(vbrSec, @rawSector)
+        secPerClus := status
+        if status == sd.SUCCESS
+            secPerClus := BYTE[@rawSector + BPB_SEC_PER_CLUS_OFFSET]
+
+
+PRI rootEntrySize(pSfn) : size | status, vbrSec, rootSec, secPerClus, secIdx, entryOfs, bFound
+' The file size the card's root directory holds for a name, read through readSectorRaw
+' from the root cluster the boot record names
+'
+' @param pSfn - The name's 11-byte on-disk form
+' @returns size - The size in the entry, or -1 when no entry was found
+
+    size := -1
+    status := sd.readSectorRaw(0, @rawSector)
+    if status == sd.SUCCESS
+        vbrSec := utils.rd32(@rawSector, sd.MBR_PART_LBA_OFFSET)
+        status := sd.readSectorRaw(vbrSec, @rawSector)
+    if status == sd.SUCCESS
+        secPerClus := BYTE[@rawSector + BPB_SEC_PER_CLUS_OFFSET]
+        rootSec := vbrSec + utils.rd16(@rawSector, BPB_RESERVED_OFFSET) + sd.EXPECTED_FAT_COUNT * utils.rd32(@rawSector, BPB_FAT_SECTORS_OFFSET)
+        rootSec += (utils.rd32(@rawSector, BPB_ROOT_CLUSTER_OFFSET) - sd.ROOT_CLUSTER) * secPerClus
+        bFound := false
+        if secPerClus > 0
+            repeat secIdx from 0 to secPerClus - 1
+                if sd.readSectorRaw(rootSec + secIdx, @rawSector) <> sd.SUCCESS
+                    quit
+                repeat entryOfs from 0 to sd.SECTOR_SIZE - sd.DIR_ENTRY_SIZE step sd.DIR_ENTRY_SIZE
+                    if utils.bytesEqual(@rawSector + entryOfs, pSfn, sd.SFN_TOTAL_LEN)
+                        size := utils.rd32(@rawSector, entryOfs + sd.DE_FILESIZE_OFFSET)
+                        bFound := true
+                        quit
+                if bFound
+                    quit
+
+
+PRI removeFixture(pName) | status
+' Delete a fixture; a delete that fails for any reason other than "not there" is a failed setup
+'
+' @param pName - File name
+
+    status := sd.deleteFile(pName)
+    if status <> sd.SUCCESS and status <> sd.E_FILE_NOT_FOUND
+        debug("  fixture ", zstr_(pName), " could not be deleted: ", sdec_(status))
+    utils.requireSetup(status == sd.SUCCESS or status == sd.E_FILE_NOT_FOUND, @"SETUP: a fixture file is removable")
+
+
 PRI cleanupTestFiles()
 ' Delete every fixture this suite owns.
 '
 ' Called both BEFORE the body and as teardown. It must cover the large-file
 ' fixtures too: their inline deletes sit INSIDE the largeOk gate, so on a card
 ' that fails the capacity gate they never run -- and residue from an earlier,
-' ungated run would then survive indefinitely. deleteFile() on a missing file
-' just returns an error we ignore.
+' ungated run would then survive indefinitely. A fixture that is not there is
+' fine; one that is there and will not go is a failed setup.
 
-    sd.deleteFile(@testBytes)
-    sd.deleteFile(@testString)
-    sd.deleteFile(@testLarge)
-    sd.deleteFile(@testMulti)
-    sd.deleteFile(@testPattern)
-    sd.deleteFile(@testBoundary)
-    sd.deleteFile(@testLarge128)
-    sd.deleteFile(@testLarge256)
-    sd.deleteFile(@testZeros)
-    sd.deleteFile(@testOnes)
-    sd.deleteFile(@testCluster)
+    removeFixture(@testBytes)
+    removeFixture(@testString)
+    removeFixture(@testLarge)
+    removeFixture(@testMulti)
+    removeFixture(@testPattern)
+    removeFixture(@testBoundary)
+    removeFixture(@testLarge128)
+    removeFixture(@testLarge256)
+    removeFixture(@testZeros)
+    removeFixture(@testOnes)
+    removeFixture(@testCluster)
 
 con { license }
 

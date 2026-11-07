@@ -1628,7 +1628,7 @@ For testing and enabling 50 MHz high-speed mode via CMD6.
 | `attemptHighSpeed()` | Switch to 50 MHz with verification, falls back on failure |
 | `setHighSpeedNegotiation(mode)` | Choose `HS_AUTO`, `HS_ALWAYS` or `HS_NEVER` for the next mount (see below) |
 | `highSpeedNegotiation()` | Read the current setting |
-| `checkCMD6Support()` | Check if card supports CMD6 (SD 2.0+) |
+| `checkCMD6Support()` | Check if card supports CMD6 (SD version 1.10 and later) |
 | `checkHighSpeedCapability()` | Query if card reports high-speed capability |
 
 `setHighSpeedNegotiation()` decides what the driver does about high speed when it mounts. Call it before `mount()`, because `unmount()` puts it back to `HS_AUTO`. It returns `SUCCESS`, or `E_INVALID_PARAM` for any other value and leaves the setting as it was.

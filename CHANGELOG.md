@@ -385,12 +385,6 @@ behave alike, and high-speed mode can be left without stranding the card.
   `openFileWrite()`, `compactFile()` and `deleteFile()` already refused. Nothing is changed.
   Code that renamed or moved a file it had marked read-only must clear the attribute first.
 
-- **A renamed file no longer shows in lower case it did not have.** Windows shows a short
-  name's base name and extension in lower case when bits 3 and 4 of the entry's `DIR_NTRes`
-  byte say so. `rename()` kept the old name's bits for the new name; it now clears those two
-  bits and keeps the others. `moveFile()` keeps the whole byte, because a moved file keeps its
-  name.
-
 - **`rename()` writes the new short name before it removes the old long name.** It removed
   the long-name entries first, so a failed write of the short name left the file with its old
   name and no long name. The short entry is now written and verified first. If that write

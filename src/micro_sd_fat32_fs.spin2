@@ -970,8 +970,6 @@ CON ' Directory/FAT iteration counts
 CON ' Directory entry field byte offsets
   {Spin2_Doc_CON}
   DE_ATTR_OFFSET      = 11                                                    ' Attributes byte
-  DE_NTRES_OFFSET     = 12                                                    ' DIR_NTRes: reserved for Windows NT
-  NTRES_CASE_BITS     = $18                                                   ' DIR_NTRes bits 3 and 4: the base name and the extension of a short name display in lower case
 
   ' findEntryForModify() options, ORed together
   MODIFY_ANY_ENTRY       = 0                                                  ' find any entry the search finds
@@ -2837,9 +2835,9 @@ PUB rename(old_name, new_name) : status
 '' are orphans that every reader ignores.
 ''
 '' A read-only file or directory is refused with E_FILE_PROTECTED (-48) and left as it was:
-'' the specification says such an entry cannot be modified. A renamed entry has the
-'' lower-case display bits of its DIR_NTRes (bits 3 and 4) cleared, so it shows in the case
-'' of its new name.
+'' the specification says such an entry cannot be modified. A renamed entry keeps its DIR_NTRes
+'' byte as it was, as the specification requires, so a file another system marked for lower-case
+'' display on Windows (bits 3 and 4) shows its new name in lower case too.
 ''
 '' An old_name whose last component is "." or ".." also returns E_INVALID_PARAM and changes
 '' nothing: those are the entries a directory keeps for itself and its parent. An old_name
@@ -4486,9 +4484,9 @@ PUB attemptHighSpeed() : bHsActive
 
 PUB checkCMD6Support() : bSupported | scr[2], sd_spec
 '' Check if card supports CMD6 command - reads SCR for SD spec version.
-'' CMD6 supported by SD 2.0 and later cards (SD_SPEC >= 2).
+'' CMD6 is mandatory from Physical Layer version 1.10 on (SD_SPEC >= 1).
 ''
-'' RETURNS AN HONEST BOOLEAN. FALSE means the card is SD 1.x, or that the SCR could not be
+'' RETURNS AN HONEST BOOLEAN. FALSE means the card is SD 1.0x, or that the SCR could not be
 '' read at all; ERROR() says which. See attemptHighSpeed() for why the two must not be the
 '' same answer.
 ''
@@ -4501,7 +4499,7 @@ PUB checkCMD6Support() : bSupported | scr[2], sd_spec
   else
     sd_spec := scr.BYTE[0] & $0F                        '  SD_SPEC in bits [3:0]
     DEBUG[CH_HSPEED]("  [checkCMD6Support] SCR: ", uhex_byte_(scr.BYTE[0]), " ", uhex_byte_(scr.BYTE[1]), " SD_SPEC=", udec_(sd_spec))
-    bSupported := sd_spec >= 2                           '  CMD6 supported in SD 2.0+
+    bSupported := sd_spec >= 1                           '  CMD6 is mandatory from version 1.10 on
 
 PUB checkHighSpeedCapability() : bCapable
 '' Check if card reports high-speed capability - queries function group 1.
@@ -4747,7 +4745,9 @@ PUB getStreamerMidBlockCount() : count
 '' bits the card still owes), deselects, and counts one here: the card may be left
 '' mid-block, and the next command can meet leftover data.
 ''
-'' @returns count - Such expiries since the driver image loaded (never reset)
+'' Counts one card's session, and clears as getCRCMatchCount() describes.
+''
+'' @returns count - Such expiries since the card was started
 
   count := diag_xfi_mid_block
 
@@ -5127,6 +5127,9 @@ PUB getLastSentCRC() : crc
 #ifdef SD_INCLUDE_HEALTH
 PUB getCRCMatchCount() : count
 '' Get count of CRC matches - returns number of sector reads where CRC matched.
+'' Counts one card's session: it clears when the card is started, by mount() or initCardOnly(),
+'' but not when mount() follows initCardOnly(). unmount() does not clear it, so it stays
+'' readable after unmount() until the next card start.
 ''
 '' @returns count - Number of sector reads where calculated CRC matched received CRC
 
@@ -5135,6 +5138,9 @@ PUB getCRCMatchCount() : count
 PUB getCRCMismatchCount() : count
 '' Get count of CRC mismatches - returns number of sector reads where CRC did NOT match.
 '' Non-zero indicates data corruption occurred during transfer.
+'' Counts one card's session: it clears when the card is started, by mount() or initCardOnly(),
+'' but not when mount() follows initCardOnly(). unmount() does not clear it, so it stays
+'' readable after unmount() until the next card start.
 ''
 '' @returns count - Number of sector reads where CRC did not match
 
@@ -5145,6 +5151,9 @@ PUB getCRCRetryCount() : count
 '' triggered by a CRC event: either a data-CRC mismatch on the received sector, or the
 '' card refusing the command frame's CRC-7 and never executing it.
 '' Non-zero indicates transient bus errors were recovered.
+'' Counts one card's session: it clears when the card is started, by mount() or initCardOnly(),
+'' but not when mount() follows initCardOnly(). unmount() does not clear it, so it stays
+'' readable after unmount() until the next card start.
 ''
 '' @returns count - Total CRC retry attempts across all sector reads
 
@@ -5170,7 +5179,9 @@ PUB getWriteCRCRetryCount() : count
 '' and are not counted here: a mid-stream $0B there ends the transfer with E_CRC_ERROR
 '' and an exact count of the blocks that landed.
 ''
-'' @returns count - Write re-sends since the driver image loaded (never reset)
+'' Counts one card's session, and clears as getCRCMatchCount() describes.
+''
+'' @returns count - Write re-sends since the card was started
 
   count := diag_write_crc_retries
 
@@ -8310,10 +8321,13 @@ PRI do_unmount() : status | sync_status, close_status, idx
   ' sticky at the CARD -- it does not follow our host clock down and it does not
   ' end when we let go -- so a card unmounted in high-speed mode is handed to
   ' whoever comes next in a mode they never asked for. This is the last moment
-  ' we still own it. (Guarded: applyDefaultSpeedMode is [SD_INCLUDE_SPEED] code,
-  ' and hs_mode_active can only be TRUE in such a build.)
+  ' we still own it. The host clock comes down with it, because a card in default mode
+  ' must not be clocked at the high-speed rate by a register read after the unmount.
+  ' (Guarded: applyDefaultSpeedMode is [SD_INCLUDE_SPEED] code, and hs_mode_active can
+  ' only be TRUE in such a build.)
   if hs_mode_active
     applyDefaultSpeedMode()
+    applySPISpeed(25_000_000)
 
   ' The negotiation setting is per-MOUNT, not per-session: the next card to arrive is
   ' a different card and must not inherit a policy chosen for this one. Reset here, in
@@ -10432,10 +10446,9 @@ PRI do_rename(old_name, new_name) : status | bookmark_sec, bookmark_off, temp_se
 '   The call returns the code of the read or write that stopped the marking.
 ' The reverse order would lose the long name for good when the short-entry write then failed.
 '
-' A renamed file (not a directory) has ATTR_ARCHIVE set in its entry. Bits 3 and 4 of
-' DIR_NTRes, which tell Windows to show the base name and the extension of a short name in
-' lower case, are cleared: they described the old name, not the new one. The other DIR_NTRes
-' bits are left as they were.
+' A renamed file (not a directory) has ATTR_ARCHIVE set in its entry. DIR_NTRes is left as it
+' was: "Set value to 0 when a file is created and never modify or look at it after that"
+' (fatgen103, the DIR_NTRes row).
 '
 ' A READ-ONLY ENTRY IS REFUSED: E_FILE_PROTECTED, before anything is written. The
 ' specification says a read-only file "cannot be modified", and a rename modifies its entry.
@@ -10516,7 +10529,6 @@ PRI do_rename(old_name, new_name) : status | bookmark_sec, bookmark_off, temp_se
         bytemove(p_buf, @name_83, SFN_TOTAL_LEN)                                ' 11 bytes only -- the name conversion does not touch DE_ATTR
         if (BYTE[p_buf + DE_ATTR_OFFSET] & ATTR_DIRECTORY) == 0
           BYTE[p_buf + DE_ATTR_OFFSET] |= ATTR_ARCHIVE                          ' A renamed file is marked for backup utilities: ATTR_ARCHIVE is set "when a file is created, renamed, or written to" (fatgen103, the ATTR_ARCHIVE row)
-        BYTE[p_buf + DE_NTRES_OFFSET] &= !NTRES_CASE_BITS                       ' The old name's lower-case display bits do not describe the new name
         ' The rewritten entry IS the entire product of a rename. If this write does
         ' not land the file simply keeps its old name, so reporting success would be
         ' telling the caller the rename happened when nothing changed on the card.
@@ -13797,12 +13809,19 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
   diag_rx_calls := 0
   diag_rx_stall_seq := 0
   diag_rx_stall_ops := 0
+  diag_xfi_mid_block := 0
 #endif
   ' HEALTH tier, not DEBUG. getRxTimeoutCount() reads this counter at HEALTH, so a
   ' DEBUG-gated reset would leave a HEALTH-only build reporting a boot-cumulative
   ' total instead of the per-init count the getter documents.
 #ifdef SD_INCLUDE_HEALTH
   diag_rx_timeouts := 0
+  ' Counts of THIS card's transfers. They clear here and never at unmount, so a program can
+  ' still read how the session went after the unmount, and the next card starts from zero.
+  diag_crc_matches := 0
+  diag_crc_mismatches := 0
+  diag_crc_retries := 0
+  diag_write_crc_retries := 0
   ' -1 / 0 per init, so a failure before CMD12 or CMD0 reads as "never reached" rather than
   ' as the previous init's replies.
   diag_init_cmd12_r1 := -1
@@ -14989,6 +15008,7 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
 ' @local resp - Command response
 ' @local inject_fail - Targeted fault injection armed for this sector (test hooks only)
 
+  last_cmd18_fail := 0                                                          ' Clear failure path, so a count of 0 cannot report the last transfer's failure
   if count > 0
     ' Setup variables for streamer
     _sck := sck
@@ -15012,7 +15032,6 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
     align_delay := effectiveAlignDelay()                                        ' Tunable streamer phase (hp=4 rule inside)
 
     ' Send CMD23 (SET_BLOCK_COUNT) if card supports it (verified at init by probeCmd23)
-    last_cmd18_fail := 0                                                        ' Clear failure path
     last_cmd23_used := FALSE
     last_cmd23_r1 := $FF                                                        ' Default: not sent
     last_cmd23_verify := $FF                                                    ' Default: idle
@@ -17899,7 +17918,7 @@ PRI parseMfrId(p_cid) : mfr_id
   mfr_id := BYTE[p_cid]
   DEBUG[CH_IDENT]("  [parseMfrId] Manufacturer ID=", uhex_byte_(mfr_id))
 
-PRI parseTimeouts(p_csd) | csd_ver, taac, nsac, r2w_factor, read_timeout_ns, time_val, time_unit, sector_size_field
+PRI parseTimeouts(p_csd) | csd_ver, taac, nsac, r2w_factor, read_timeout_ms, time_val, time_unit, sector_size_field
 ' Extract timeout values from CSD register - sets card_read_timeout_ms and card_write_timeout_ms.
 ' READ:  SDHC/SDXC fixed at 100 ms; SDSC derived from TAAC/NSAC, clamped to [100 ms, 5 s].
 ' WRITE: WRITE_TIMEOUT_MS for EVERY card class. The R2W_FACTOR-derived write path was
@@ -17913,7 +17932,7 @@ PRI parseTimeouts(p_csd) | csd_ver, taac, nsac, r2w_factor, read_timeout_ns, tim
 ' @local taac - Data read access time-1
 ' @local nsac - Data read access time-2 in CLK cycles
 ' @local r2w_factor - Read to write factor
-' @local read_timeout_ns - Read timeout in nanoseconds
+' @local read_timeout_ms - 100 times TAAC, in milliseconds, before the clamp
 ' @local time_val - Time value multiplier
 ' @local time_unit - Time unit in nanoseconds
 ' @local sector_size_field - Raw SECTOR_SIZE field from CSD (encoded as N-1)
@@ -17950,7 +17969,7 @@ PRI parseTimeouts(p_csd) | csd_ver, taac, nsac, r2w_factor, read_timeout_ns, tim
     nsac := BYTE[p_csd + 2]                                                       ' Data read access time-2 (NSAC) in CLK cycles
     r2w_factor := (BYTE[p_csd + 12] >> 2) & $07                                   ' R2W_FACTOR bits [4:2] of byte 12
 
-    ' Parse TAAC: time value in bits [6:3], time unit in bits [2:0]
+    ' Parse TAAC: time value in bits [6:3], in tenths (10 means 1.0); time unit in bits [2:0]
     case (taac >> 3) & $0F                                                        ' Time value multiplier
       0:  time_val := 0                                                           ' Reserved
       1:  time_val := 10
@@ -17979,10 +17998,10 @@ PRI parseTimeouts(p_csd) | csd_ver, taac, nsac, r2w_factor, read_timeout_ns, tim
       6:  time_unit := 1_000_000                                                  ' 1 ms
       7:  time_unit := 10_000_000                                                 ' 10 ms
 
-    ' Read timeout = TAAC + NSAC * 100 (NSAC is in clock cycles / 100)
-    ' For safety, multiply by 100 to get worst-case timeout
-    read_timeout_ns := (time_val * time_unit) * 100                               ' Apply 100x safety factor
-    card_read_timeout_ms := (read_timeout_ns / 1_000_000) #> 100 <# 5_000         ' Min 100ms, max 5s
+    ' Read timeout = 100 * TAAC (NSAC is not included). time_val * time_unit is TAAC in tenths of
+    ' a nanosecond, at most 8e8 so it fits a long, so 100 * TAAC in ms divides that by 100_000.
+    read_timeout_ms := (time_val * time_unit) / 100_000
+    card_read_timeout_ms := read_timeout_ms #> 100 <# 5_000                       ' Min 100ms, max 5s
 
     ' *** THE SDSC R2W_FACTOR-DERIVED WRITE TIMEOUT IS NOT USED. *** The spec's formula
     ' (read timeout * 2^R2W_FACTOR, TAAC * 2^R2W up to ~24s on slow cards) can yield up to
@@ -18169,18 +18188,18 @@ PRI probeHighSpeed() : status | scr[2], cmd6_status[16], sd_spec
   DEBUG[CH_HSPEED]("  [probeHighSpeed] Checking card capabilities...")
   hs_supported := false
 
-  ' First check SCR for CMD6 support (SD 2.0+ cards support CMD6)
+  ' First check SCR for CMD6 support (mandatory from version 1.10 on, SD_SPEC >= 1)
   status := fetchSCR(@scr)
   if status <> SUCCESS
     DEBUG[CH_HSPEED]("  [probeHighSpeed] Failed to read SCR: ", sdec_(status))
   else
     sd_spec := scr.BYTE[0] & $0F                        '  SD_SPEC in bits [3:0]
     DEBUG[CH_HSPEED]("  [probeHighSpeed] SD_SPEC=", udec_(sd_spec))
-    if sd_spec < 2
+    if sd_spec < 1
       ' A definite, correctly-obtained answer of "no" -- the query succeeded.
-      DEBUG[CH_HSPEED]("  [probeHighSpeed] Card is SD 1.x - CMD6 not supported")
+      DEBUG[CH_HSPEED]("  [probeHighSpeed] Card is SD 1.0x - CMD6 not supported")
     else
-      DEBUG[CH_HSPEED]("  [probeHighSpeed] Card is SD 2.0+ - CMD6 supported")
+      DEBUG[CH_HSPEED]("  [probeHighSpeed] Card is SD 1.10 or later - CMD6 supported")
 
       ' Query function group 1 using CMD6 mode 0 (check)
       ' Argument: 0x00FFFFF1 = check mode, access function group 1, query high-speed

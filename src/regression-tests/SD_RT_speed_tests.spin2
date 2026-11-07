@@ -23,7 +23,10 @@
 ''   - debugSetTxPadRuleEnabled() / debugSetOverspeedAllowed()   [SD_INCLUDE_INSTRUMENT]
 ''
 '' Note: Tests verify API correctness and self-consistency regardless of card
-'' capability. Uses ranges, not exact values, since cards vary.
+'' capability. A clock is asserted at the value the divider's rounding rule gives, the
+'' timeouts at the driver's documented values, and the card's mode through its CSD; a range
+'' is used only where a card varies the answer (a probed-down clock, an SDSC read timeout).
+'' The integrity tests read and write one raw scratch sector.
 ''
 '' =================================================================================================
 
@@ -59,8 +62,45 @@ CON
 #endif
      BUFFER_SIZE = 512
 
+     ' The raw scratch sector the integrity tests write and read. Before the first write,
+     ' scratchSectorUsable() requires it to lie in the data area, in a cluster whose FAT
+     ' cell reads free; a card where it does not fails setup by name, with the LBA and the
+     ' first data sector printed, and nothing is written.
+     SPEED_SCRATCH_SECTOR = 300_000
+
+     ' Patterns the integrity tests write to the scratch sector (incrementing from these)
+     PATTERN_20MHZ       = $50
+     PATTERN_POST_HS     = $70
+     PATTERN_RESTORE     = $A5
+
+     ' Speeds the tests ask for
+     SPEED_STANDARD      = 25_000_000       ' the SD SPI-mode default-speed ceiling
+     SPEED_20MHZ         = 20_000_000
+     SPEED_INIT          = 400_000          ' the card-initialization clock
+     CLIFF_RUNG_HZ       = 35_000_000       ' 350 MHz / 70 = hp 5, the rung the phase-cliff rule moves
+
+     ' TRAN_SPEED (CSD byte 3), Physical Layer 5.3.2: $32 = 25 MHz in default speed mode, $5A = 50 MHz in high-speed mode
+     TRAN_SPEED_DEFAULT  = $32
+     TRAN_SPEED_HIGH     = $5A
+
+     ' Read timeout the driver applies: SDHC/SDXC (CSD structure 1) a fixed 100 ms; SDSC
+     ' (CSD structure 0) derived from TAAC and clamped to this range
+     READ_TIMEOUT_SDHC_MS    = 100
+     READ_TIMEOUT_SDSC_MIN_MS = 100
+     READ_TIMEOUT_SDSC_MAX_MS = 5_000
+
+     ' SD_SPEC value from which a card must support CMD6 (Physical Layer 1.10)
+     SD_SPEC_CMD6_MIN    = 1
+
+     ' Boot-record fields scratchSectorUsable() reads (FAT32 BPB, little-endian)
+     BPB_SEC_PER_CLUS_OFFSET = $0D          ' BYTE in the boot sector: sectors per cluster
+     BPB_RESERVED_OFFSET     = $0E          ' WORD in the boot sector: reserved sectors before FAT1
+     BPB_TOTSEC32_OFFSET     = $20          ' LONG in the boot sector: total sectors of the volume
+     BPB_FAT_SECTORS_OFFSET  = $24          ' LONG in the boot sector: sectors in one FAT
+     FAT_CELL_BYTES          = 4            ' bytes in one FAT cell
+
 ' Enable speed and register features, plus DEBUG getters + RAW reads for the
-' failure-path survey coordinates (printSurveyCoords)
+' scratch sector and the failure-path survey coordinates (printSurveyCoords)
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_SPEED
 #define SD_INCLUDE_REGISTERS
@@ -103,10 +143,17 @@ DAT
 ' LONG-aligned deliberately: it is indexed as LONG[@hpProbeHz][n].
 hpProbeHz       LONG    25_000_000, 29_166_667, 35_000_000, 43_750_000, 12_500_000
 
-' Test filenames
-spTestFile      BYTE    "SPTEST1.BIN", 0
-spTestFile2     BYTE    "SPTEST2.BIN", 0
+' The half-period each rung must produce at 350 MHz: ceil(350 MHz / (2 * rate))
+hpProbeExpected LONG    7, 6, 5, 4, 14
+
+' Test filename: the one file the high-speed-unmount test writes through the file layer
 spTestFile3     BYTE    "SPTEST3.BIN", 0
+
+' CSD register buffer (16 bytes) and SCR register buffer (8 bytes)
+csdBuf          BYTE    0[16]
+csdBuf_guard    BYTE    0[16]
+scrBuf          BYTE    0[8]
+scrBuf_guard    BYTE    0[16]
 
 ' Buffers
 writeBuffer     BYTE    0[BUFFER_SIZE]
@@ -153,18 +200,24 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody()
+PRI runSuiteBody() | status
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
 
     runTests()
-    sd.unmount()                                        ' ends any session runTests() left mounted, early return included
-    utils.startTest(@"stop() returns SUCCESS")
-    utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
+    status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    if status == sd.E_NOT_MOUNTED
+        debug("   no driver session to end: the worker is not running")
+        status := sd.SUCCESS
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
     suite_done := 1
 
-PRI runTests() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hsResult, bytesRead, bytesWritten, readTimeout, writeTimeout, computedSpeed, errCode, padIdx, hpNow, padEff, cliff, padDist
+PRI runTests() | result, handle, spiFreq, expectedHz, returnedHz, maxSpeed, bCsdOk, csdVer, tranSpeed, hsActive, cmd6Sup, hsCap, hsResult, scrStatus, sdSpec, writeStatus, readStatus, bMatch, readTimeout, writeTimeout, computedSpeed, errCode, padIdx, hpNow, padEff, cliff, padDist
 '' Main entry point for speed API regression tests
 
     debug(" ")
@@ -195,9 +248,7 @@ PRI runTests() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hs
     debug("   Volume Label: ", zstr_(sd.volumeLabel()))
     debug("   Free Space: ", udec(sd.freeSpace()), " sectors")
 
-    ' Clean up any existing test files
-    sd.deleteFile(@spTestFile)
-    sd.deleteFile(@spTestFile2)
+    ' Clean up a file left by an earlier run
     sd.deleteFile(@spTestFile3)
 
     ' ======================================================================
@@ -205,18 +256,35 @@ PRI runTests() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hs
     ' ======================================================================
     utils.startTestGroup(@"Always-Available Speed Info")
 
-    ' Test: getSPIFrequency() returns ~25 MHz after mount
-    utils.startTest(@"getSPIFrequency() ~25 MHz after mount")
+    ' Test: getSPIFrequency() is the standard 25 MHz after mount, as the clock divider yields it.
+    ' setSPISpeed() documents the rule: the half-period is rounded UP to whole system clocks, so the
+    ' frequency is rounded DOWN (achievableHz()). A card flagged CW_NO_DATA_CRC is the one the driver's
+    ' SCK probe may have backed off, so there the contract is only that the clock is no faster than that.
+    utils.startTest(@"getSPIFrequency() is the standard 25 MHz after mount")
     spiFreq := sd.getSPIFrequency()
-    debug("   SPI frequency: ", udec(spiFreq), " Hz")
-    ' Allow range: 20-30 MHz (exact depends on clock divider rounding)
-    utils.evaluateRange(spiFreq, @"SPI freq Hz", 20_000_000, 30_000_000)
+    expectedHz := achievableHz(SPEED_STANDARD)
+    debug("   SPI frequency: ", udec(spiFreq), " Hz, standard speed at this sysclk: ", udec(expectedHz), " Hz")
+    if (sd.cardWarnings() & sd.CW_NO_DATA_CRC) <> 0
+        utils.evaluateRange(spiFreq, @"SPI freq Hz (dummy-CRC card: may be probed down)", 1, expectedHz)
+    else
+        utils.evaluateSingleValue(spiFreq, @"SPI freq Hz", expectedHz)
 
-    ' Test: getCardMaxSpeed() in valid range
-    utils.startTest(@"getCardMaxSpeed() in range 25M-50M")
+    ' Test: getCardMaxSpeed() is the rate the CSD's TRAN_SPEED byte encodes, decoded here from the
+    ' register read, not from the driver's own copy.
+    utils.startTest(@"getCardMaxSpeed() equals the rate in the CSD's TRAN_SPEED")
+    utils.setCheckCountPerTest(2)
+    bytefill(@csdBuf, 0, 16)
+    utils.initGuard(@csdBuf_guard)
+    result := sd.readCSDRaw(@csdBuf)
+    utils.checkGuard(@csdBuf_guard, @"csdBuf guard")
+    bCsdOk := (result == sd.SUCCESS)
+    csdVer := (csdBuf[0] >> 6) & $03
+    tranSpeed := csdBuf[3]
     maxSpeed := sd.getCardMaxSpeed()
-    debug("   Card max speed: ", udec(maxSpeed), " Hz")
-    utils.evaluateRange(maxSpeed, @"card max speed", 25_000_000, 50_000_000)
+    expectedHz := decodeTranSpeed(tranSpeed)
+    debug("   Card max speed: ", udec(maxSpeed), " Hz, TRAN_SPEED ", uhex_byte_(tranSpeed), " decodes to ", udec(expectedHz), " Hz")
+    utils.evaluateSubValue(result, @"readCSDRaw() status", sd.SUCCESS)
+    utils.evaluateSubValue(maxSpeed, @"card max speed Hz", expectedHz)
 
     ' Test: isHighSpeedActive() false at standard 25 MHz
     utils.startTest(@"isHighSpeedActive() false at 25 MHz")
@@ -224,33 +292,38 @@ PRI runTests() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hs
     debug("   High-speed active: ", sdec_(hsActive))
     utils.evaluateBool(hsActive, @"HS active at 25 MHz", false)
 
-    ' Test: setSPISpeed() changes frequency
+    ' Test: setSPISpeed() changes frequency. 20 MHz is not a rate this clock divides into evenly,
+    ' so the half-period rounds up and the clock is the next one down; that value differs from the
+    ' standard speed the card started at, so a setter that did nothing cannot produce it.
     utils.startTest(@"setSPISpeed() changes frequency")
-    sd.setSPISpeed(20_000_000)
+    utils.setCheckCountPerTest(2)
+    expectedHz := achievableHz(SPEED_20MHZ)
+    returnedHz := sd.setSPISpeed(SPEED_20MHZ)
     spiFreq := sd.getSPIFrequency()
-    debug("   After setSPISpeed(20M): ", udec(spiFreq), " Hz")
-    ' Should be approximately 20 MHz (allow 15-25 MHz range for divider rounding)
-    utils.evaluateRange(spiFreq, @"freq after setSPISpeed(20M)", 15_000_000, 25_000_000)
+    debug("   After setSPISpeed(20M): returned ", udec(returnedHz), " Hz, reads back ", udec(spiFreq), " Hz, expected ", udec(expectedHz), " Hz")
+    utils.evaluateSubValue(returnedHz, @"setSPISpeed(20M) return value Hz", expectedHz)
+    utils.evaluateSubValue(spiFreq, @"freq after setSPISpeed(20M) Hz", expectedHz)
     ' Restore to driver-chosen standard speed (honors per-card SCK ceiling)
     sd.setSPISpeed(computedSpeed)
 
+    ' The integrity tests read and write ONE raw scratch sector, so a file or directory
+    ' operation cannot stand in for the transfer at the speed under test. Nothing is written
+    ' until the sector is shown to lie in the data area, on a cluster the FAT calls free.
+    ifnot utils.requireSetup(scratchSectorUsable(), @"SETUP: the speed scratch sector lies in the data area on a free cluster")
+        debug("  *** SETUP NOT MET: scratch LBA ", udec_(SPEED_SCRATCH_SECTOR), " is not usable on this card -- speed integrity tests NOT run, nothing written ***")
+        return
+
     ' Test: Data integrity at 20 MHz
     utils.startTest(@"Read/write integrity at 20 MHz")
-    sd.setSPISpeed(20_000_000)
-    utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $50)
-    sd.deleteFile(@spTestFile)
-    handle := sd.createFileNew(@spTestFile)
-    if handle >= 0
-        bytesWritten := sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
-        sd.closeFileHandle(handle)
-    handle := sd.openFileRead(@spTestFile)
-    if handle >= 0
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        sd.closeFileHandle(handle)
-    result := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $50)
-    utils.evaluateBool(result, @"data integrity at 20 MHz", true)
+    utils.setCheckCountPerTest(4)
+    sd.setSPISpeed(SPEED_20MHZ)
+    spiFreq := sd.getSPIFrequency()
+    writeStatus, readStatus, bMatch := rawRoundTrip(PATTERN_20MHZ)
+    debug("   at ", udec(spiFreq), " Hz: write status ", sdec(writeStatus), ", read status ", sdec(readStatus))
+    utils.evaluateSubValue(spiFreq, @"the round trip ran at the 20 MHz clock (Hz)", achievableHz(SPEED_20MHZ))
+    utils.evaluateSubValue(writeStatus, @"raw write status at 20 MHz", sd.SUCCESS)
+    utils.evaluateSubValue(readStatus, @"raw read status at 20 MHz", sd.SUCCESS)
+    utils.evaluateSubBool(bMatch, @"data integrity at 20 MHz", true)
     sd.setSPISpeed(computedSpeed)
 
     ' ======================================================================
@@ -261,7 +334,7 @@ PRI runTests() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hs
     ' Test: checkCMD6Support() answer pairs with ERROR()
     ' Asserting only "result is TRUE or FALSE" cannot fail and so
     ' proves nothing. The real contract (driver checkCMD6Support): FALSE means EITHER
-    ' "card is SD 1.x" OR "the SCR could not be read", and ERROR() is the only thing
+    ' "card is SD 1.0x" OR "the SCR could not be read", and ERROR() is the only thing
     ' that tells them apart. So the answer is checked against the error slot.
     utils.startTest(@"checkCMD6Support() answer pairs with ERROR()")
     utils.setCheckCountPerTest(2)
@@ -275,13 +348,27 @@ PRI runTests() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hs
     ' Test: checkHighSpeedCapability() answer pairs with ERROR()
     ' Same contract, same reason the shape-only check was replaced: FALSE means EITHER
     ' "no high-speed function offered" OR "the question could not be put to the card".
+    ' The method's own precondition is CMD6 support, which is mandatory from SD_SPEC 1 (Physical
+    ' Layer 1.10), so the question is only put to a card whose SCR says so: a card without CMD6 has
+    ' no defined answer to a CMD6 query. The gate reads the SCR itself rather than the driver's
+    ' answer, so it does not depend on the thing the neighbouring test checks.
     utils.startTest(@"checkHighSpeedCapability() answer pairs with ERROR()")
-    utils.setCheckCountPerTest(2)
-    hsCap := sd.checkHighSpeedCapability()
-    errCode := sd.ERROR()
-    debug("   HS capability: ", sdec_(hsCap), "  ERROR(): ", sdec_(errCode))
-    utils.evaluateSubBool(hsCap == true or hsCap == false, @"clean boolean, not an error code", true)
-    utils.evaluateSubValue(errCode, @"card answered (CMD6 query completed)", sd.SUCCESS)
+    hsCap := false
+    utils.initGuard(@scrBuf_guard)
+    scrStatus := sd.readSCRRaw(@scrBuf)
+    utils.checkGuard(@scrBuf_guard, @"scrBuf guard")
+    sdSpec := scrBuf[0] & $0F
+    if scrStatus == sd.SUCCESS AND sdSpec >= SD_SPEC_CMD6_MIN
+        utils.setCheckCountPerTest(2)
+        hsCap := sd.checkHighSpeedCapability()
+        errCode := sd.ERROR()
+        debug("   SD_SPEC ", udec_(sdSpec), "  HS capability: ", sdec_(hsCap), "  ERROR(): ", sdec_(errCode))
+        utils.evaluateSubBool(hsCap == true or hsCap == false, @"clean boolean, not an error code", true)
+        utils.evaluateSubValue(errCode, @"card answered (CMD6 query completed)", sd.SUCCESS)
+    else
+        utils.setCheckCountPerTest(1)
+        debug("   SCR read status ", sdec_(scrStatus), ", SD_SPEC ", udec_(sdSpec), ": below ", udec_(SD_SPEC_CMD6_MIN), " the card has no CMD6, so the capability query is not put to it")
+        utils.evaluateSubValue(scrStatus, @"SCR read (its SD_SPEC gates the capability query)", sd.SUCCESS)
     utils.showSubTestResults()
 
     ' Test: attemptHighSpeed() consistency with isHighSpeedActive()
@@ -316,16 +403,13 @@ PRI runTests() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hs
       ' card that said it cannot is a clean decline and must not.
       '
       ' "SAID IT CAN" IS BOTH ANSWERS, NOT JUST THE SECOND.
-      ' Using hsCap alone fails on the Lerdisk counterfeit,
-      ' where the two capability queries DISAGREE: checkCMD6Support() reads the SCR
-      ' spec version and says SD 1.x (FALSE), while checkHighSpeedCapability() puts
-      ' the CMD6 inquiry to the card and gets an affirmative (TRUE). The driver is
-      ' not confused by that and neither should this test be -- probeHighSpeed()
-      ' gates on the SCR FIRST and only asks function group 1 for SD 2.0+ cards, so
-      ' an SD 1.x card is a definite, correctly-obtained "no" and the clean-decline
-      ' path with ERROR() == SUCCESS is exactly right. checkHighSpeedCapability()'s
-      ' own docstring states the precondition -- "Requires CMD6 support - call
-      ' checkCMD6Support() first" -- and the test must honour it.
+      ' checkCMD6Support() reads the SCR spec version (CMD6 is mandatory from SD_SPEC 1),
+      ' while checkHighSpeedCapability() puts the CMD6 inquiry to the card. probeHighSpeed()
+      ' gates on the SCR FIRST and only asks function group 1 of a card at SD_SPEC 1 or
+      ' above, so a card below that is a definite, correctly-obtained "no" and the
+      ' clean-decline path with ERROR() == SUCCESS is exactly right.
+      ' checkHighSpeedCapability()'s own docstring states the precondition -- "Requires
+      ' CMD6 support - call checkCMD6Support() first" -- and the test must honour it.
       ' Mirror the driver's gate: capable means BOTH answers, which is what makes a
       ' later refusal a genuine failure rather than a card that was never eligible.
       utils.setCheckCountPerTest(2)
@@ -341,46 +425,29 @@ PRI runTests() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hs
 
     ' Test: Read/write integrity after high-speed attempt
     utils.startTest(@"Data integrity after HS attempt")
+    utils.setCheckCountPerTest(3)
     ' Restore driver-chosen standard speed after HS attempt (card may be in uncertain state)
     sd.setSPISpeed(computedSpeed)
-    bytefill(@readBuffer, 0, BUFFER_SIZE)  ' Clear stale data
-    utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $70)
-    sd.deleteFile(@spTestFile2)
-    handle := sd.createFileNew(@spTestFile2)
-    if handle >= 0
-        bytesWritten := sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
-        sd.closeFileHandle(handle)
-        handle := sd.openFileRead(@spTestFile2)
-        if handle >= 0
-            utils.initGuard(@readBuffer_guard)
-            bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
-            utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-            sd.closeFileHandle(handle)
-        result := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $70)
-        ifnot result
-            printSurveyCoords()                         ' failure only -- green transcript unchanged
-        utils.evaluateBool(result, @"data integrity post-HS", true)
-    else
-        ' NOT card-specific, and not skippable. Scoring this branch as a PASS would
-        ' hide the sticky-CMD6 defect behind a green mark: leaving high-speed mode by
-        ' hand-setting the clock strands the card on high-speed output timing, and every
-        ' operation after it returns E_IO_ERROR. A failure to create the file here IS the
-        ' failure this test exists to catch.
-        debug("  createFileNew failed after HS: ", sdec_(handle))
-        printSurveyCoords()
-        utils.evaluateBool(false, @"data integrity post-HS", true)
+    ' NOT card-specific, and not skippable. Leaving high-speed mode by hand-setting the clock
+    ' strands the card on high-speed output timing, and every operation after it returns
+    ' E_IO_ERROR: a failed raw write or read here IS the failure this test exists to catch.
+    writeStatus, readStatus, bMatch := rawRoundTrip(PATTERN_POST_HS)
+    debug("   post-HS round trip: write status ", sdec(writeStatus), ", read status ", sdec(readStatus))
+    utils.evaluateSubValue(writeStatus, @"raw write status post-HS", sd.SUCCESS)
+    utils.evaluateSubValue(readStatus, @"raw read status post-HS", sd.SUCCESS)
+    utils.evaluateSubBool(bMatch, @"data integrity post-HS", true)
 
-    ' Test: getSPIFrequency() reflects HS state
-    utils.startTest(@"getSPIFrequency() reflects HS state")
+    ' Test: after the attempt and the restore above, the card is back at the standard clock
+    ' and high speed is not active. (The high-speed limb of the clock is covered by the
+    ' attemptHighSpeed() test, which checks the clock rose; by here the restore has left HS.)
+    utils.startTest(@"After the HS attempt and the restore, HS is inactive at the standard clock")
+    utils.setCheckCountPerTest(2)
     spiFreq := sd.getSPIFrequency()
     hsActive := sd.isHighSpeedActive()
-    debug("   SPI freq: ", udec(spiFreq), " Hz, HS active: ", sdec_(hsActive))
-    if hsActive
-        ' If HS active, frequency should be > 25 MHz
-        utils.evaluateSubBool(spiFreq > 25_000_000, @"HS freq > 25 MHz", true)
-    else
-        ' If not HS, should be <= 25 MHz
-        utils.evaluateSubBool(spiFreq <= 30_000_000, @"std freq <= 30 MHz", true)
+    expectedHz := achievableHz(computedSpeed)
+    debug("   SPI freq: ", udec(spiFreq), " Hz, expected ", udec(expectedHz), " Hz, HS active: ", sdec_(hsActive))
+    utils.evaluateSubBool(hsActive == false, @"HS inactive after setSPISpeed()", true)
+    utils.evaluateSubValue(spiFreq, @"restored clock Hz", expectedHz)
 
     ' ======================================================================
     ' TEST GROUP: Speed Boundaries
@@ -395,71 +462,62 @@ PRI runTests() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hs
     ' not expected to work at this speed (streamer/timeout tuned for 25+ MHz).
     ' We verify the speed was applied and then restore to standard speed.
     utils.startTest(@"setSPISpeed(400_000) init speed")
-    sd.setSPISpeed(400_000)
+    expectedHz := achievableHz(SPEED_INIT)
+    sd.setSPISpeed(SPEED_INIT)
     spiFreq := sd.getSPIFrequency()
-    debug("   Init speed: ", udec(spiFreq), " Hz")
-    utils.evaluateRange(spiFreq, @"init speed Hz", 300_000, 500_000)
+    debug("   Init speed: ", udec(spiFreq), " Hz, expected ", udec(expectedHz), " Hz")
+    utils.evaluateSingleValue(spiFreq, @"init speed Hz", expectedHz)
     sd.setSPISpeed(computedSpeed)                                               ' Restore driver-chosen safe speed before filesystem ops
 
-    ' Verify data works after the speed restore. This test writes and reads its OWN
-    ' file. Re-reading a file written several tests and a high-speed excursion
-    ' earlier would make a failure here an echo of the 20 MHz integrity test
-    ' rather than independent evidence about the restore. Self-contained, a failure
-    ' here means the restore itself is broken.
+    ' Verify data works after the speed restore. This test writes and reads the raw scratch
+    ' sector with its OWN pattern. Re-reading what an earlier test wrote, a high-speed
+    ' excursion ago, would make a failure here an echo of that write rather than independent
+    ' evidence about the restore. Self-contained, a failure here means the restore itself is broken.
     utils.startTest(@"Data integrity after speed restore")
     utils.setCheckCountPerTest(4)
-    bytefill(@readBuffer, 0, BUFFER_SIZE)                                       ' Stale bytes must not be able to satisfy the verify
-    utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $A5)
-    sd.deleteFile(@spTestFile3)
-    handle := sd.createFileNew(@spTestFile3)
-    utils.evaluateSubBool(handle >= 0, @"createFileNew() after restore", true)
-    bytesWritten := 0
-    if handle >= 0
-        bytesWritten := sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
-        sd.closeFileHandle(handle)
-    utils.evaluateSubValue(bytesWritten, @"writeHandle() byte count", BUFFER_SIZE)
-    bytesRead := 0
-    handle := sd.openFileRead(@spTestFile3)
-    if handle >= 0
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        sd.closeFileHandle(handle)
-    else
-        debug("   openFileRead after restore failed: ", sdec_(handle))
-    utils.evaluateSubValue(bytesRead, @"readHandle() byte count", BUFFER_SIZE)
-    result := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $A5)
-    utils.evaluateSubBool(result, @"content matches after restore", true)
-    ifnot (result AND bytesWritten == BUFFER_SIZE AND bytesRead == BUFFER_SIZE)
-        printSurveyCoords()                             ' failure only -- green transcript unchanged
+    spiFreq := sd.getSPIFrequency()
+    expectedHz := achievableHz(computedSpeed)
+    writeStatus, readStatus, bMatch := rawRoundTrip(PATTERN_RESTORE)
+    debug("   restored clock ", udec(spiFreq), " Hz, expected ", udec(expectedHz), " Hz; write status ", sdec(writeStatus), ", read status ", sdec(readStatus))
+    utils.evaluateSubValue(spiFreq, @"restored clock Hz", expectedHz)
+    utils.evaluateSubValue(writeStatus, @"raw write status after restore", sd.SUCCESS)
+    utils.evaluateSubValue(readStatus, @"raw read status after restore", sd.SUCCESS)
+    utils.evaluateSubBool(bMatch, @"content matches after restore", true)
     utils.showSubTestResults()
 
-    ' Test: setSPISpeed(25_000_000) standard speed
+    ' Test: setSPISpeed(25_000_000) standard speed. The clock is first moved to a different rate,
+    ' so the 25 MHz request has to change it: a setter that did nothing would leave the 20 MHz value.
     utils.startTest(@"setSPISpeed(25_000_000) standard speed")
-    sd.setSPISpeed(25_000_000)
+    utils.setCheckCountPerTest(2)
+    sd.setSPISpeed(SPEED_20MHZ)
+    utils.evaluateSubValue(sd.getSPIFrequency(), @"the clock left the standard speed (20 MHz value, Hz)", achievableHz(SPEED_20MHZ))
+    sd.setSPISpeed(SPEED_STANDARD)
     spiFreq := sd.getSPIFrequency()
-    debug("   Standard speed: ", udec(spiFreq), " Hz")
-    utils.evaluateRange(spiFreq, @"standard speed Hz", 20_000_000, 30_000_000)
+    expectedHz := achievableHz(SPEED_STANDARD)
+    debug("   Standard speed: ", udec(spiFreq), " Hz, expected ", udec(expectedHz), " Hz")
+    utils.evaluateSubValue(spiFreq, @"standard speed Hz", expectedHz)
 
     ' Test: getReadTimeout() reports the driver's read-busy ceiling.
-    ' SDHC/SDXC: fixed 100 ms. SDSC: derived from the CSD TAAC/NSAC fields and clamped
-    ' by parseTimeouts() to 100..5000 ms. The range asserted below is deliberately
-    ' looser than either, so it survives a retune; the exact value is decided in the
-    ' driver, not here.
-    utils.startTest(@"getReadTimeout() reasonable value")
+    ' SDHC/SDXC (CSD structure 1): fixed 100 ms. SDSC (CSD structure 0): derived from the CSD
+    ' TAAC field and clamped by parseTimeouts() to 100..5000 ms, so only the clamp is the contract.
+    utils.startTest(@"getReadTimeout() is the value for the card's class")
     readTimeout := sd.getReadTimeout()
-    debug("   Read timeout: ", udec(readTimeout), " ms")
-    utils.evaluateRange(readTimeout, @"read timeout", 1, 30000)
+    debug("   Read timeout: ", udec(readTimeout), " ms, CSD structure ", udec(csdVer))
+    ifnot bCsdOk
+        utils.evaluateBool(false, @"read timeout (CSD was never read)", true)
+    elseif csdVer == 1
+        utils.evaluateSingleValue(readTimeout, @"SDHC/SDXC read timeout ms", READ_TIMEOUT_SDHC_MS)
+    else
+        utils.evaluateRange(readTimeout, @"SDSC read timeout ms", READ_TIMEOUT_SDSC_MIN_MS, READ_TIMEOUT_SDSC_MAX_MS)
 
     ' Test: getWriteTimeout() reports the driver's write-busy ceiling.
     ' EVERY CARD CLASS: 1000 ms (WRITE_TIMEOUT_MS), one number rather than two. The
     ' spec fixes 250 for SDHC; the driver does not use it -- it uses 1000 -- and the
-    ' SDSC R2W_FACTOR path, which could reach 30 s, is retired. The range asserted below is deliberately loose so it survives that kind
-    ' of change; the exact value is asserted where it is decided, not here.
-    utils.startTest(@"getWriteTimeout() reasonable value")
+    ' SDSC R2W_FACTOR path, which could reach 30 s, is retired.
+    utils.startTest(@"getWriteTimeout() is the one fixed ceiling")
     writeTimeout := sd.getWriteTimeout()
     debug("   Write timeout: ", udec(writeTimeout), " ms")
-    utils.evaluateRange(writeTimeout, @"write timeout", 1, 30000)
+    utils.evaluateSingleValue(writeTimeout, @"write timeout ms", sd.WRITE_TIMEOUT_MS)
 
     ' ======================================================================
     ' TEST GROUP: High-Speed Mode Exits
@@ -472,16 +530,18 @@ PRI runTests() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hs
     utils.startTestGroup(@"High-Speed Mode Exits")
 
     ' Test: setSPISpeed() exits high-speed mode
-    ' Asserts the MODE changed, not merely that operations still work. Test #9
-    ' proves the absence of an E_IO_ERROR, which a card tolerant of the mismatch
-    ' would also produce -- this proves the driver actually left the mode.
+    ' Asserts the MODE changed on the CARD, not merely that the driver's own flag cleared (the
+    ' driver clears that flag unconditionally): the CSD's TRAN_SPEED reads $5A while the card
+    ' is in high-speed mode and $32 once it is back in default mode (spec 5.3.2).
     utils.startTest(@"setSPISpeed() exits high-speed mode")
     hsResult := sd.attemptHighSpeed()
     if hsResult
-        utils.setCheckCountPerTest(2)
+        utils.setCheckCountPerTest(4)
         utils.evaluateSubBool(sd.isHighSpeedActive(), @"HS active before exit", true)
+        utils.evaluateSubValueHex(readTranSpeed(), @"CSD TRAN_SPEED while HS is active", TRAN_SPEED_HIGH)
         sd.setSPISpeed(computedSpeed)
         utils.evaluateSubBool(sd.isHighSpeedActive(), @"HS cleared by setSPISpeed", false)
+        utils.evaluateSubValueHex(readTranSpeed(), @"CSD TRAN_SPEED after setSPISpeed()", TRAN_SPEED_DEFAULT)
     else
         ' Card declined high speed -- the exit cannot be exercised on this card.
         ' Recorded as a skip with its reason visible, never as a silent pass.
@@ -489,25 +549,39 @@ PRI runTests() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hs
         utils.evaluateBool(sd.isHighSpeedActive() == false, @"HS inactive when declined", true)
 
     ' Test: unmount() exits high-speed mode, and the card is usable after remount
-    ' The card cannot be interrogated for its own mode, so the proof is indirect
-    ' and deliberately end-to-end: if unmount left the card in high-speed timing,
-    ' the remount below re-inits at default timing against a high-speed card and
-    ' the file operation fails.
+    ' The proof is the card's own register: between the unmount and the mount, no CMD0 has run,
+    ' so the card is in whatever mode unmount left it, and the CSD's TRAN_SPEED says which ($32
+    ' default, $5A high speed; CMD6 back to default restores $32, spec 5.3.2). The mount that
+    ' follows re-inits the card with CMD0, which would reset the mode whatever unmount did, so
+    ' the remount alone proves nothing. A card that declined high speed was never switched, so
+    ' for it only the remount is checked and the exit is not claimed.
     utils.startTest(@"unmount() leaves the card in default speed mode")
     hsResult := sd.attemptHighSpeed()
+    errCode := sd.ERROR()                                                       ' Capture before the unmount can move the slot
     sd.unmount()
+    tranSpeed := -1
+    if hsResult
+        spiFreq := sd.getSPIFrequency()                                         ' unmount brings the host clock down with the card
+        tranSpeed := readTranSpeed()
     if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) < 0
         debug("   remount FAILED after HS unmount: ", sdec_(sd.ERROR()))
         utils.evaluateBool(false, @"card usable after HS unmount", true)
     else
-        utils.setCheckCountPerTest(2)
+        if hsResult
+            utils.setCheckCountPerTest(4)
+            utils.evaluateSubValueHex(tranSpeed, @"CSD TRAN_SPEED between unmount and mount", TRAN_SPEED_DEFAULT)
+            utils.evaluateSubValue(spiFreq, @"host clock between unmount and mount", achievableHz(25_000_000))
+        else
+            utils.setCheckCountPerTest(2)
+            debug("   card declined HS (ERROR(): ", sdec_(errCode), ") -- it was never switched, so the unmount exit is NOT claimed; only the remount is checked")
         utils.evaluateSubBool(sd.isHighSpeedActive(), @"HS clear after remount", false)
-        sd.deleteFile(@spTestFile3)                                             ' Test #12 left this file behind; createFileNew would return E_FILE_EXISTS
+        sd.deleteFile(@spTestFile3)                                             ' An earlier run may have left this file; createFileNew would return E_FILE_EXISTS
         handle := sd.createFileNew(@spTestFile3)
         if handle >= 0
             sd.closeFileHandle(handle)
         else
             debug("   createFileNew after HS unmount failed: ", sdec_(handle))
+            printSurveyCoords()                                                 ' failure only -- green transcript unchanged
         utils.evaluateSubBool(handle >= 0, @"file op works after HS unmount", true)
 
     ' ======================================================================
@@ -528,13 +602,16 @@ PRI runTests() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hs
     sd.debugSetOverspeedAllowed(true)
 
     ' Test: the effective pad is never ON the cliff, at any reachable hp.
-    ' This is the property that matters; the exact value is an implementation detail.
+    ' This is the property that matters; the exact value is an implementation detail. Each rung
+    ' is also checked to have produced the half-period it is named for: a setter that clamped
+    ' every request to one rung would visit one hp five times and pass the pad check alone.
     utils.startTest(@"effective TX pad clears the cliff at every reachable hp")
-    utils.setCheckCountPerTest(5)
+    utils.setCheckCountPerTest(10)
     repeat padIdx from 0 to 4
         sd.setSPISpeed(LONG[@hpProbeHz][padIdx])
         hpNow   := sd.debugGetCurrentHp()
         padEff  := sd.debugGetEffectiveTxAlignDelay()
+        utils.evaluateSubValue(hpNow, @"half-period of this rung", LONG[@hpProbeExpected][padIdx])
         cliff   := (hpNow - (6 // hpNow)) // hpNow                              ' losing residue = -6 (mod hp)
         padDist := (padEff // hpNow) - cliff
         if padDist < 0
@@ -548,7 +625,7 @@ PRI runTests() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hs
     ' Test: hp=5 is the rung the defect lives on, and the rule MOVES the pad there.
     ' Guards the specific regression: if this ever reports 4 again, the cliff is back.
     utils.startTest(@"hp=5 moves the pad off the configured default")
-    sd.setSPISpeed(35_000_000)                                                  ' 350 MHz / 70 = hp 5
+    sd.setSPISpeed(CLIFF_RUNG_HZ)                                               ' 350 MHz / 70 = hp 5
     utils.setCheckCountPerTest(3)
     utils.evaluateSubValue(sd.debugGetCurrentHp(), @"hp is 5 at 35 MHz", 5)
     utils.evaluateSubValue(sd.debugGetTxAlignDelay(), @"configured pad still 4", 4)
@@ -560,6 +637,7 @@ PRI runTests() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hs
     ' the correction. A one-sided check would pass with the setter wired backwards.
     utils.startTest(@"debugSetTxPadRuleEnabled defeats and restores the rule")
     utils.setCheckCountPerTest(2)
+    sd.setSPISpeed(CLIFF_RUNG_HZ)                                               ' hp 5, set here so the checks do not rest on the test above
     sd.debugSetTxPadRuleEnabled(false)
     utils.evaluateSubValue(sd.debugGetEffectiveTxAlignDelay(), @"rule off: raw pad 4", 4)
     sd.debugSetTxPadRuleEnabled(true)
@@ -570,7 +648,7 @@ PRI runTests() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hs
     ' without it, a rule that moved the pad at every hp would pass everything above
     ' while silently decertifying every configuration already qualified.
     utils.startTest(@"shipped hp=7 configuration is untouched by the rule")
-    sd.setSPISpeed(25_000_000)                                                  ' 350 MHz / 50 = hp 7
+    sd.setSPISpeed(SPEED_STANDARD)                                              ' 350 MHz / 50 = hp 7
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(sd.debugGetCurrentHp(), @"hp is 7 at 25 MHz", 7)
     utils.evaluateSubValue(sd.debugGetEffectiveTxAlignDelay(), @"effective pad still 4", 4)
@@ -585,11 +663,129 @@ PRI runTests() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hs
     ' Restore driver-chosen standard speed before cleanup
     sd.setSPISpeed(computedSpeed)
 
-    sd.deleteFile(@spTestFile)
-    sd.deleteFile(@spTestFile2)
-    sd.deleteFile(@spTestFile3)
+    ' The file the high-speed-unmount test made is removed, and a delete that fails is scored
+    ' rather than left on the card unseen.
+    ifnot utils.requireSetup(sd.deleteFile(@spTestFile3) == sd.SUCCESS, @"CLEANUP: the high-speed-unmount test file is deleted")
+        debug("  *** the file SPTEST3.BIN was left on the card ***")
 
     debug(" ")
+
+PRI scratchSectorUsable() : bUsable | vbrSec, fatSec, dataSec, volEnd, secPerClus, clstr, fatLba, cellValue
+' Report whether SPEED_SCRATCH_SECTOR lies in the data area of the volume on the card, in a
+' cluster whose FAT cell reads free. Reads only; readBuffer is the work buffer.
+'
+' @returns bUsable - TRUE when the sector is in the data area, inside the volume, on a free cluster
+' @local vbrSec - First sector of the volume, from the MBR's first partition entry
+' @local fatSec - First sector of FAT1
+' @local dataSec - First sector of the data area (cluster 2)
+' @local volEnd - First sector past the volume
+' @local secPerClus - Sectors per cluster
+' @local clstr - Cluster holding the scratch sector
+' @local fatLba - Sector of FAT1 holding that cluster's cell
+' @local cellValue - The cell's 28-bit value; 0 means free
+
+    bUsable := false
+    if sd.readSectorRaw(0, @readBuffer) <> sd.SUCCESS
+        debug("  scratch gate: the MBR could not be read")
+    else
+        vbrSec := utils.rd32(@readBuffer, sd.MBR_PART_LBA_OFFSET)
+        if sd.readSectorRaw(vbrSec, @readBuffer) <> sd.SUCCESS
+            debug("  scratch gate: the boot sector at ", udec_(vbrSec), " could not be read")
+        else
+            secPerClus := BYTE[@readBuffer + BPB_SEC_PER_CLUS_OFFSET]
+            fatSec := vbrSec + utils.rd16(@readBuffer, BPB_RESERVED_OFFSET)
+            dataSec := fatSec + sd.EXPECTED_FAT_COUNT * utils.rd32(@readBuffer, BPB_FAT_SECTORS_OFFSET)
+            volEnd := vbrSec + utils.rd32(@readBuffer, BPB_TOTSEC32_OFFSET)
+            if secPerClus == 0 or SPEED_SCRATCH_SECTOR < dataSec or SPEED_SCRATCH_SECTOR >= volEnd
+                debug("  scratch gate: LBA ", udec_(SPEED_SCRATCH_SECTOR), " is not inside the data area: first data sector ", udec_(dataSec), ", volume ends at ", udec_(volEnd), ", sectors per cluster ", udec_(secPerClus))
+            else
+                clstr := (SPEED_SCRATCH_SECTOR - dataSec) / secPerClus + sd.ROOT_CLUSTER
+                fatLba := fatSec + clstr / sd.FAT_ENTRIES_PER_SECTOR
+                if sd.readSectorRaw(fatLba, @readBuffer) <> sd.SUCCESS
+                    debug("  scratch gate: FAT sector ", udec_(fatLba), " could not be read")
+                else
+                    cellValue := utils.rd32(@readBuffer, (clstr // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES) & sd.FAT32_ENTRY_MASK
+                    bUsable := (cellValue == 0)
+                    ifnot bUsable
+                        debug("  scratch gate: cluster ", udec_(clstr), " holds LBA ", udec_(SPEED_SCRATCH_SECTOR), " but its FAT cell reads ", uhex_long_(cellValue), " (not free); first data sector ", udec_(dataSec))
+
+PRI rawRoundTrip(startValue) : writeStatus, readStatus, bMatch
+' Write the scratch sector with an incrementing pattern, read it back raw, and compare
+'
+' @param startValue - First byte of the incrementing pattern
+' @returns writeStatus - writeSectorRaw() status
+' @returns readStatus - readSectorRaw() status
+' @returns bMatch - TRUE when the bytes read back are the pattern written (FALSE if either transfer failed)
+
+    utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, startValue)
+    writeStatus := sd.writeSectorRaw(SPEED_SCRATCH_SECTOR, @writeBuffer)
+    bytefill(@readBuffer, 0, BUFFER_SIZE)                                       ' Stale bytes must not be able to satisfy the verify
+    utils.initGuard(@readBuffer_guard)
+    readStatus := sd.readSectorRaw(SPEED_SCRATCH_SECTOR, @readBuffer)
+    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+    bMatch := (writeStatus == sd.SUCCESS) AND (readStatus == sd.SUCCESS) AND utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, startValue)
+
+PRI readTranSpeed() : tranSpeed | status
+' Read the CSD register and return its TRAN_SPEED byte (byte 3)
+'
+' @returns tranSpeed - The TRAN_SPEED byte, or -1 when the CSD could not be read
+' @local status - readCSDRaw() status
+
+    bytefill(@csdBuf, 0, 16)
+    utils.initGuard(@csdBuf_guard)
+    status := sd.readCSDRaw(@csdBuf)
+    utils.checkGuard(@csdBuf_guard, @"csdBuf guard")
+    tranSpeed := -1
+    if status == sd.SUCCESS
+        tranSpeed := csdBuf[3]
+    else
+        debug("   readCSDRaw() returned ", sdec_(status))
+
+PRI achievableHz(targetHz) : hz | halfPeriod
+' The SCK frequency setSPISpeed() lands on for a target: the half-period is rounded UP to whole
+' system clocks (never fewer than 4), so the frequency is rounded DOWN
+'
+' @param targetHz - Requested SPI frequency in Hz
+' @returns hz - The frequency the clock divider yields at this system clock
+' @local halfPeriod - System clocks in half an SCK period
+
+    halfPeriod := (clkfreq + (targetHz * 2) - 1) / (targetHz * 2)
+    halfPeriod #>= 4
+    hz := clkfreq / (halfPeriod * 2)
+
+PRI decodeTranSpeed(tranSpeedByte) : hz | timeTenths, unitHz
+' Decode a CSD TRAN_SPEED byte (Physical Layer 5.3.2, Table 5-6) to a rate in Hz.
+' Bits 6:3 are the time value, bits 2:0 the rate unit.
+'
+' @param tranSpeedByte - The TRAN_SPEED byte
+' @returns hz - The rate in Hz, 0 for a reserved value
+' @local timeTenths - The time value times ten
+' @local unitHz - The rate unit in Hz
+
+    case (tranSpeedByte >> 3) & $0F
+        1:  timeTenths := 10
+        2:  timeTenths := 12
+        3:  timeTenths := 13
+        4:  timeTenths := 15
+        5:  timeTenths := 20
+        6:  timeTenths := 25
+        7:  timeTenths := 30
+        8:  timeTenths := 35
+        9:  timeTenths := 40
+        10: timeTenths := 45
+        11: timeTenths := 50
+        12: timeTenths := 55
+        13: timeTenths := 60
+        14: timeTenths := 70
+        15: timeTenths := 80
+        other: timeTenths := 0                                                  ' 0 is reserved
+    case tranSpeedByte & $07
+        0:  unitHz := 100_000
+        1:  unitHz := 1_000_000
+        2:  unitHz := 10_000_000
+        3:  unitHz := 100_000_000
+        other: unitHz := 0                                                      ' reserved
+    hz := timeTenths * (unitHz / 10)
 
 PRI printSurveyCoords() | dirSec, rootSec, spc, idx, pEntry, clus, dataLba
 ' FAILURE-PATH ONLY: print the raw-survey coordinates a failure investigation

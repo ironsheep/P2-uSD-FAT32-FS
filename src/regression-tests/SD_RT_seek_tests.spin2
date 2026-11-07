@@ -42,6 +42,15 @@ CON
 #endif
      TEST_FILE_SIZE = 2048    ' 4 sectors worth
 
+     ' The fixture byte at file offset POS is (POS + (POS >> 8) * 41) & $FF. The step per 256
+     ' bytes keeps offsets 256 apart, and so every sector, from reading the same, which a plain
+     ' POS & $FF would not.
+     STAMP_BLOCK_SHIFT = 8
+     STAMP_BLOCK_MUL   = 41
+     STALE_BYTE        = $5A    ' fills a buffer before a read, so a read that never happened cannot match
+     SEQUENCE_BYTES    = 10     ' bytes of the sequential and re-read checks
+     PRIOR_READ_BYTES  = 50     ' read that moves a handle forward before a seek back to 0
+
 ' Worker-cog stack measurement. SD_INCLUDE_ALL deliberately does NOT imply this,
 ' so a suite that does not name it reports -2 ("this build cannot answer") rather
 ' than a watermark. Every suite that drives the worker names it.
@@ -103,18 +112,24 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody()
+PRI runSuiteBody() | status
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
 
     runTests()
-    sd.unmount()                                        ' ends any session runTests() left mounted, early return included
-    utils.startTest(@"stop() returns SUCCESS")
-    utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
+    status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    if status == sd.E_NOT_MOUNTED
+        debug("   no driver session to end: the worker is not running")
+        status := sd.SUCCESS
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
     suite_done := 1
 
-PRI runTests() | status, bytesRead, bytesWritten, idx, fileSize, actualByte, handle, nonce
+PRI runTests() | status, bytesRead, bytesWritten, closeStatus, idx, fileSize, handle, nonce
 '' Main entry point for seek operation regression tests
 ''
 '' Tests seek operations and random access reading
@@ -147,26 +162,28 @@ PRI runTests() | status, bytesRead, bytesWritten, idx, fileSize, actualByte, han
     ' ----------------------------------
     utils.startTestGroup(@"Create Test File")
 
-    ' Fill buffer with pattern: each byte = position & $FF (setup)
+    ' Fill buffer with the position-stamped pattern: each byte is stampedByte(its offset)
     repeat idx from 0 to TEST_FILE_SIZE - 1
-        writeBuffer[idx] := idx & $FF
-    debug("  Buffer filled with position pattern (0-255 repeating)")
+        writeBuffer[idx] := stampedByte(idx)
+    debug("  Buffer filled with the position-stamped pattern")
 
     ' The write is the fixture EVERY seek test below reads back. It was unchecked:
     ' a short or failed write produced a file whose contents no longer match the
     ' position pattern, and the seek tests then reported wrong-byte failures that
     ' looked like seek defects. Scored here, a bad fixture is named as a bad fixture.
     utils.startTest(@"Create test file with 2048 bytes")
-    utils.setCheckCountPerTest(2)
+    utils.setCheckCountPerTest(3)
     handle := sd.createFileNew(@testSeek)
-    utils.evaluateSubBool(handle >= 0, @"createFileNew()", true)
+    subHandle(handle, @"createFileNew()")
 
     ' Write test data and close (setup)
     bytesWritten := 0
+    closeStatus := sd.E_INVALID_HANDLE
     if handle >= 0
         bytesWritten := sd.writeHandle(handle, @writeBuffer, TEST_FILE_SIZE)
-        sd.closeFileHandle(handle)
+        closeStatus := sd.closeFileHandle(handle)
     utils.evaluateSubValue(bytesWritten, @"writeHandle() wrote the whole fixture", TEST_FILE_SIZE)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
     utils.showSubTestResults()
     debug("  Wrote ", udec_(bytesWritten), " bytes")
 
@@ -184,47 +201,35 @@ PRI runTests() | status, bytesRead, bytesWritten, idx, fileSize, actualByte, han
 
     utils.startTest(@"Open file for seek tests")
     handle := sd.openFileRead(@testSeek)
-    utils.evaluateBool(handle >= 0, @"openFileRead()", true)
+    scoreHandle(handle, @"openFileRead()")
 
     utils.startTest(@"seek(0) - beginning of file")
     status := sd.seekHandle(handle, 0)
     utils.evaluateSingleValue(status, @"seekHandle(0)", sd.SUCCESS)
 
     utils.startTest(@"Read byte at position 0")
-    utils.initGuard(@readBuffer_guard)
-    bytesRead := sd.readHandle(handle, @readBuffer, 1)
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    utils.evaluateSingleValue(readBuffer[0], @"byte at 0", 0)
+    readByteTest(handle, 0, @"byte at 0")
 
     utils.startTest(@"seek(100) - position 100")
     status := sd.seekHandle(handle, 100)
     utils.evaluateSingleValue(status, @"seekHandle(100)", sd.SUCCESS)
 
     utils.startTest(@"Read byte at position 100")
-    utils.initGuard(@readBuffer_guard)
-    bytesRead := sd.readHandle(handle, @readBuffer, 1)
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    utils.evaluateSingleValue(readBuffer[0], @"byte at 100", 100)
+    readByteTest(handle, 100, @"byte at 100")
 
     utils.startTest(@"seek(255) - position 255")
     status := sd.seekHandle(handle, 255)
     utils.evaluateSingleValue(status, @"seekHandle(255)", sd.SUCCESS)
 
     utils.startTest(@"Read byte at position 255")
-    utils.initGuard(@readBuffer_guard)
-    bytesRead := sd.readHandle(handle, @readBuffer, 1)
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    utils.evaluateSingleValue(readBuffer[0], @"byte at 255", 255)
+    readByteTest(handle, 255, @"byte at 255")
 
-    utils.startTest(@"seek(256) - position 256 (wraps to 0 in pattern)")
+    utils.startTest(@"seek(256) - position 256")
     status := sd.seekHandle(handle, 256)
     utils.evaluateSingleValue(status, @"seekHandle(256)", sd.SUCCESS)
 
     utils.startTest(@"Read byte at position 256")
-    utils.initGuard(@readBuffer_guard)
-    bytesRead := sd.readHandle(handle, @readBuffer, 1)
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    utils.evaluateSingleValue(readBuffer[0], @"byte at 256", 0)  ' 256 & $FF = 0
+    readByteTest(handle, 256, @"byte at 256")
 
     sd.closeFileHandle(handle)
 
@@ -235,7 +240,7 @@ PRI runTests() | status, bytesRead, bytesWritten, idx, fileSize, actualByte, han
 
     utils.startTest(@"Open file")
     handle := sd.openFileRead(@testSeek)
-    utils.evaluateBool(handle >= 0, @"openFileRead()", true)
+    scoreHandle(handle, @"openFileRead()")
 
     ' Sector boundary is at 512 bytes
     utils.startTest(@"seek(511) - last byte of first sector")
@@ -243,40 +248,28 @@ PRI runTests() | status, bytesRead, bytesWritten, idx, fileSize, actualByte, han
     utils.evaluateSingleValue(status, @"seekHandle(511)", sd.SUCCESS)
 
     utils.startTest(@"Read byte at 511")
-    utils.initGuard(@readBuffer_guard)
-    bytesRead := sd.readHandle(handle, @readBuffer, 1)
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    utils.evaluateSingleValue(readBuffer[0], @"byte at 511", 511 & $FF)
+    readByteTest(handle, 511, @"byte at 511")
 
     utils.startTest(@"seek(512) - first byte of second sector")
     status := sd.seekHandle(handle, 512)
     utils.evaluateSingleValue(status, @"seekHandle(512)", sd.SUCCESS)
 
     utils.startTest(@"Read byte at 512")
-    utils.initGuard(@readBuffer_guard)
-    bytesRead := sd.readHandle(handle, @readBuffer, 1)
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    utils.evaluateSingleValue(readBuffer[0], @"byte at 512", 512 & $FF)
+    readByteTest(handle, 512, @"byte at 512")
 
     utils.startTest(@"seek(1023) - last byte of second sector")
     status := sd.seekHandle(handle, 1023)
     utils.evaluateSingleValue(status, @"seekHandle(1023)", sd.SUCCESS)
 
     utils.startTest(@"Read byte at 1023")
-    utils.initGuard(@readBuffer_guard)
-    bytesRead := sd.readHandle(handle, @readBuffer, 1)
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    utils.evaluateSingleValue(readBuffer[0], @"byte at 1023", 1023 & $FF)
+    readByteTest(handle, 1023, @"byte at 1023")
 
     utils.startTest(@"seek(1024) - first byte of third sector")
     status := sd.seekHandle(handle, 1024)
     utils.evaluateSingleValue(status, @"seekHandle(1024)", sd.SUCCESS)
 
     utils.startTest(@"Read byte at 1024")
-    utils.initGuard(@readBuffer_guard)
-    bytesRead := sd.readHandle(handle, @readBuffer, 1)
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    utils.evaluateSingleValue(readBuffer[0], @"byte at 1024", 1024 & $FF)
+    readByteTest(handle, 1024, @"byte at 1024")
 
     sd.closeFileHandle(handle)
 
@@ -287,10 +280,10 @@ PRI runTests() | status, bytesRead, bytesWritten, idx, fileSize, actualByte, han
 
     utils.startTest(@"Open file")
     handle := sd.openFileRead(@testSeek)
-    utils.evaluateBool(handle >= 0, @"openFileRead()", true)
+    scoreHandle(handle, @"openFileRead()")
 
     utils.startTest(@"Random seeks and reads")
-    utils.setCheckCountPerTest(2)
+    utils.setCheckCountPerTest(24)               ' eight positions, three checks each
 
     ' Test several random positions
     testSeekPosition(handle, 1500)
@@ -311,31 +304,19 @@ PRI runTests() | status, bytesRead, bytesWritten, idx, fileSize, actualByte, han
 
     utils.startTest(@"Open file")
     handle := sd.openFileRead(@testSeek)
-    utils.evaluateBool(handle >= 0, @"openFileRead()", true)
+    scoreHandle(handle, @"openFileRead()")
 
-    utils.startTest(@"readByte(0)")
-    sd.seekHandle(handle, 0)
-    sd.readHandle(handle, @readBuffer, 1)
-    actualByte := readBuffer[0]
-    utils.evaluateSingleValue(actualByte, @"readByte(0)", 0)
+    utils.startTest(@"seekHandle() then readHandle() - byte at 0")
+    seekReadByteTest(handle, 0, @"byte at 0")
 
-    utils.startTest(@"readByte(100)")
-    sd.seekHandle(handle, 100)
-    sd.readHandle(handle, @readBuffer, 1)
-    actualByte := readBuffer[0]
-    utils.evaluateSingleValue(actualByte, @"readByte(100)", 100)
+    utils.startTest(@"seekHandle() then readHandle() - byte at 100")
+    seekReadByteTest(handle, 100, @"byte at 100")
 
-    utils.startTest(@"readByte(512)")
-    sd.seekHandle(handle, 512)
-    sd.readHandle(handle, @readBuffer, 1)
-    actualByte := readBuffer[0]
-    utils.evaluateSingleValue(actualByte, @"readByte(512)", 512 & $FF)
+    utils.startTest(@"seekHandle() then readHandle() - byte at 512")
+    seekReadByteTest(handle, 512, @"byte at 512")
 
-    utils.startTest(@"readByte(1000)")
-    sd.seekHandle(handle, 1000)
-    sd.readHandle(handle, @readBuffer, 1)
-    actualByte := readBuffer[0]
-    utils.evaluateSingleValue(actualByte, @"readByte(1000)", 1000 & $FF)
+    utils.startTest(@"seekHandle() then readHandle() - byte at 1000")
+    seekReadByteTest(handle, 1000, @"byte at 1000")
 
     sd.closeFileHandle(handle)
 
@@ -346,7 +327,7 @@ PRI runTests() | status, bytesRead, bytesWritten, idx, fileSize, actualByte, han
 
     utils.startTest(@"Open file")
     handle := sd.openFileRead(@testSeek)
-    utils.evaluateBool(handle >= 0, @"openFileRead()", true)
+    scoreHandle(handle, @"openFileRead()")
 
     ' An expected-failure test on a handle nobody validated is not a test: if the
     ' open above failed, seekHandle returns E_INVALID_HANDLE, which is negative, and
@@ -354,23 +335,21 @@ PRI runTests() | status, bytesRead, bytesWritten, idx, fileSize, actualByte, han
     utils.startTest(@"seek() beyond EOF should fail")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubBool(handle >= 0, @"seeking on a real open handle", true)
-    ' EXPECTED ERROR: seek beyond EOF must fail because the position would be past the file's data
+    ' EXPECTED ERROR: seek beyond EOF must fail with E_END_OF_FILE because the position
+    ' would be past the file's data
     status := sd.seekHandle(handle, TEST_FILE_SIZE + 100)
-    utils.evaluateSubBool(status < 0, @"seekHandle(beyond EOF) returns error", true)
+    utils.evaluateSubValue(status, @"seekHandle(beyond EOF)", sd.E_END_OF_FILE)
     utils.showSubTestResults()
 
-    utils.startTest(@"seek() to exact EOF should succeed")
+    utils.startTest(@"seek() to the last byte (EOF-1) should succeed")
     ' EXPECTED SUCCESS: seeking to the LAST BYTE (EOF-1) is inside the file, so it must
     ' succeed. This is not the end-of-file boundary itself -- seeking to exactly
     ' TEST_FILE_SIZE is covered by "Seek to exact EOF position" in the boundary group.
     status := sd.seekHandle(handle, TEST_FILE_SIZE - 1)
     utils.evaluateSingleValue(status, @"seekHandle(EOF-1)", sd.SUCCESS)
 
-    utils.startTest(@"Read at EOF position")
-    utils.initGuard(@readBuffer_guard)
-    bytesRead := sd.readHandle(handle, @readBuffer, 1)
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    utils.evaluateSingleValue(readBuffer[0], @"byte at EOF-1", (TEST_FILE_SIZE - 1) & $FF)
+    utils.startTest(@"Read the last byte (EOF-1)")
+    readByteTest(handle, TEST_FILE_SIZE - 1, @"byte at EOF-1")
 
     sd.closeFileHandle(handle)
 
@@ -381,24 +360,31 @@ PRI runTests() | status, bytesRead, bytesWritten, idx, fileSize, actualByte, han
 
     utils.startTest(@"Open file")
     handle := sd.openFileRead(@testSeek)
-    utils.evaluateBool(handle >= 0, @"openFileRead()", true)
+    scoreHandle(handle, @"openFileRead()")
 
     utils.startTest(@"Sequential read first 10 bytes")
-    utils.setCheckCountPerTest(10)
+    utils.setCheckCountPerTest(11)
+    bytefill(@readBuffer, STALE_BYTE, SEQUENCE_BYTES)
     utils.initGuard(@readBuffer_guard)
-    bytesRead := sd.readHandle(handle, @readBuffer, 10)
+    bytesRead := sd.readHandle(handle, @readBuffer, SEQUENCE_BYTES)
     utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    repeat idx from 0 to 9
-        utils.evaluateSubValue(readBuffer[idx], @"sequential byte", idx)
+    utils.evaluateSubValue(bytesRead, @"bytes read", SEQUENCE_BYTES)
+    repeat idx from 0 to SEQUENCE_BYTES - 1
+        utils.evaluateSubValue(readBuffer[idx], @"sequential byte", stampedByte(idx))
 
+    ' The buffer is refilled with a byte no fixture position holds, so neither a seek that did
+    ' nothing nor a read that failed can leave the answer from the read above behind
     utils.startTest(@"Seek back and re-read")
-    sd.seekHandle(handle, 0)
-    utils.setCheckCountPerTest(10)
+    utils.setCheckCountPerTest(12)
+    status := sd.seekHandle(handle, 0)
+    bytefill(@readBuffer, STALE_BYTE, SEQUENCE_BYTES)
     utils.initGuard(@readBuffer_guard)
-    bytesRead := sd.readHandle(handle, @readBuffer, 10)
+    bytesRead := sd.readHandle(handle, @readBuffer, SEQUENCE_BYTES)
     utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    repeat idx from 0 to 9
-        utils.evaluateSubValue(readBuffer[idx], @"re-read byte", idx)
+    utils.evaluateSubValue(status, @"seekHandle(0)", sd.SUCCESS)
+    utils.evaluateSubValue(bytesRead, @"bytes read", SEQUENCE_BYTES)
+    repeat idx from 0 to SEQUENCE_BYTES - 1
+        utils.evaluateSubValue(readBuffer[idx], @"re-read byte", stampedByte(idx))
 
     sd.closeFileHandle(handle)
 
@@ -411,16 +397,20 @@ PRI runTests() | status, bytesRead, bytesWritten, idx, fileSize, actualByte, han
     utils.startTest(@"Seek to position 0 returns to absolute start")
     handle := sd.openFileRead(@testSeek)
     if handle >= 0
+        utils.setCheckCountPerTest(4)
         ' First read to move position forward
-        sd.readHandle(handle, @readBuffer, 50)
+        bytesRead := sd.readHandle(handle, @readBuffer, PRIOR_READ_BYTES)
+        utils.evaluateSubValue(bytesRead, @"read that moves the position forward", PRIOR_READ_BYTES)
         ' Now seek back to 0
         status := sd.seekHandle(handle, 0)
-        utils.evaluateSubBool(status == sd.SUCCESS, @"seekHandle(0)", true)
+        utils.evaluateSubValue(status, @"seekHandle(0)", sd.SUCCESS)
         ' Read first byte - verifies we're at position 0
+        bytefill(@readBuffer, STALE_BYTE, 1)
         utils.initGuard(@readBuffer_guard)
         bytesRead := sd.readHandle(handle, @readBuffer, 1)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSubValue(readBuffer[0], @"first byte", 0)
+        utils.evaluateSubValue(bytesRead, @"bytes read", 1)
+        utils.evaluateSubValue(readBuffer[0], @"first byte", stampedByte(0))
         sd.closeFileHandle(handle)
     else
         utils.evaluateBool(false, @"seek-to-0 (file would not open)", true)
@@ -449,40 +439,46 @@ PRI runTests() | status, bytesRead, bytesWritten, idx, fileSize, actualByte, han
         utils.evaluateBool(false, @"seek-to-EOF (file would not open)", true)
 
     ' Test: Seek in empty file
-    utils.startTest(@"Seek in empty file behavior")
+    utils.startTest(@"Seek in empty file: seek(0) succeeds, read returns 0, seek(1) is refused")
+    utils.setCheckCountPerTest(7)
     sd.deleteFile(@testEmpty)
     handle := sd.createFileNew(@testEmpty)
-    if handle >= 0
-        sd.closeFileHandle(handle)  ' Create 0-byte file
+    subHandle(handle, @"createFileNew()")
+    closeScored(handle)                                         ' Create 0-byte file
     handle := sd.openFileRead(@testEmpty)
+    subHandle(handle, @"openFileRead()")
+    ' Try seek(0) in empty file - should succeed
+    status := sd.E_INVALID_HANDLE
+    bytesRead := sd.E_INVALID_HANDLE
     if handle >= 0
-        ' Try seek(0) in empty file - should succeed
         status := sd.seekHandle(handle, 0)
-        utils.evaluateSubBool(status == sd.SUCCESS, @"seekHandle(0) in empty", true)
-        ' Try to read - should get 0 bytes
+    utils.evaluateSubValue(status, @"seekHandle(0) in empty", sd.SUCCESS)
+    ' Try to read - should get 0 bytes
+    if handle >= 0
         utils.initGuard(@readBuffer_guard)
         bytesRead := sd.readHandle(handle, @readBuffer, 1)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSubValue(bytesRead, @"read from empty", 0)
-        ' Try seek(1) in empty file - should fail (beyond EOF)
+    utils.evaluateSubValue(bytesRead, @"read from empty", 0)
+    ' EXPECTED ERROR: seek(1) in an empty file is past the end of the file
+    status := sd.E_INVALID_HANDLE
+    if handle >= 0
         status := sd.seekHandle(handle, 1)
-        utils.evaluateSubBool(status < 0, @"seekHandle(1) in empty fails", true)
-        sd.closeFileHandle(handle)
-    else
-        utils.evaluateBool(false, @"seek-in-empty (file would not open)", true)
-    sd.deleteFile(@testEmpty)
+    utils.evaluateSubValue(status, @"seekHandle(1) in empty", sd.E_END_OF_FILE)
+    closeScored(handle)
+    removeFixture(@testEmpty)
 
     ' ----------------------------------
     ' TEST GROUP: Dirty-buffer seek integrity
     ' ----------------------------------
     ' A cross-sector seek on a write handle with unflushed data must land that
-    ' data on the card before the buffer identity changes. The defective driver
-    ' discarded the dirty buffer at the seek -- the bytes past the last sector
-    ' boundary vanished, and the handle was left flushing to sector $FFFF_FFFF.
+    ' data on the card before the buffer identity changes. A driver that discarded
+    ' the dirty buffer at the seek would lose the bytes past the last sector
+    ' boundary. The check reads the data back through the file layer, which reads
+    ' the card: the write path clears its sector cache tag, so the read is a card read.
     utils.startTestGroup(@"Dirty-Buffer Seek Integrity")
 
     utils.startTest(@"Unsynced write survives cross-sector seek")
-    utils.setCheckCountPerTest(6)
+    utils.setCheckCountPerTest(7)
     sd.deleteFile(@testDirty)
     nonce := utils.perRunNonce()
     handle := sd.createFileNew(@testDirty)
@@ -497,14 +493,16 @@ PRI runTests() | status, bytesRead, bytesWritten, idx, fileSize, actualByte, han
         bytesRead := sd.readHandle(handle, @writeBuffer, 600)
         utils.evaluateSubValue(bytesRead, @"read-back 600 bytes", 600)
         utils.evaluateSubBool(utils.verifyBufferPattern(@writeBuffer, 600, nonce), @"data intact after dirty seek", true)
-        sd.closeFileHandle(handle)                       ' the success path owns the close (see below)
+        closeStatus := sd.closeFileHandle(handle)        ' the success path owns the close (see below)
+        utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
     else
-        ' Without this the 5 gated checks short the record and the failure reads as
+        ' Without this the 6 gated checks short the record and the failure reads as
         ' "SUB-CHECK SHORTFALL" rather than naming the create that actually failed.
         utils.evaluateSubValue(-1, @"write 600 bytes", 600)
         utils.evaluateSubValue(-1, @"seek to 0 with dirty buffer", sd.SUCCESS)
         utils.evaluateSubValue(-1, @"read-back 600 bytes", 600)
         utils.evaluateSubBool(false, @"data intact after dirty seek", true)
+        utils.evaluateSubValue(-1, @"closeFileHandle()", sd.SUCCESS)
         utils.evaluateSubValue(-1, @"cleanup deleteFile()", sd.SUCCESS)
 
     ' The close must not sit in the ELSE branch, where the handle is invalid by
@@ -519,7 +517,7 @@ PRI runTests() | status, bytesRead, bytesWritten, idx, fileSize, actualByte, han
     ' ----------------------------------
     debug(" ")
     debug("* Cleaning up test file...")
-    sd.deleteFile(@testSeek)
+    removeFixture(@testSeek)
 
     ' ----------------------------------
     ' Summary
@@ -529,18 +527,110 @@ PRI runTests() | status, bytesRead, bytesWritten, idx, fileSize, actualByte, han
     debug("* Seek Tests Complete")
 
 
+PRI stampedByte(position) : stamped
+' The fixture byte at a file offset
+'
+' @param position - Byte offset from the start of the fixture file
+' @returns stamped - The byte the fixture holds there
+
+    stamped := (position + ((position >> STAMP_BLOCK_SHIFT) * STAMP_BLOCK_MUL)) & $FF
+
+
+PRI subHandle(handle, pMsg)
+' Score one sub-check: a handle came back, not an error code (printed when it is one)
+'
+' @param handle - Value returned by an open or create
+' @param pMsg - Label of the check
+
+    if handle < 0
+        debug("  ", zstr_(pMsg), " returned ", sdec_(handle))
+    utils.evaluateSubBool(handle >= 0, pMsg, true)
+
+
+PRI scoreHandle(handle, pMsg)
+' Score a whole test: a handle came back, not an error code (printed when it is one)
+'
+' @param handle - Value returned by an open or create
+' @param pMsg - Label of the check
+
+    if handle < 0
+        debug("  ", zstr_(pMsg), " returned ", sdec_(handle))
+    utils.evaluateBool(handle >= 0, pMsg, true)
+
+
+PRI closeScored(handle) : status
+' Close a handle and score the close as one sub-check
+'
+' @param handle - File handle, or a negative code from a failed open
+' @returns status - closeFileHandle()'s return, or E_INVALID_HANDLE when there is no handle
+
+    status := sd.E_INVALID_HANDLE
+    if handle >= 0
+        status := sd.closeFileHandle(handle)
+    utils.evaluateSubValue(status, @"closeFileHandle()", sd.SUCCESS)
+
+
+PRI removeFixture(pName) | status
+' Delete a fixture; a delete that fails for any reason other than "not there" is a failed setup
+'
+' @param pName - File name
+
+    status := sd.deleteFile(pName)
+    if status <> sd.SUCCESS and status <> sd.E_FILE_NOT_FOUND
+        debug("  fixture ", zstr_(pName), " could not be deleted: ", sdec_(status))
+    utils.requireSetup(status == sd.SUCCESS or status == sd.E_FILE_NOT_FOUND, @"SETUP: a fixture file is removable")
+
+
+PRI readByteTest(handle, position, pMsg) | bytesRead
+' Score one test that reads one byte at the handle's position: the count and the byte.
+' Call it straight after startTest().
+'
+' @param handle - File handle, already seeked to position
+' @param position - The offset the byte is read from
+' @param pMsg - Label of the byte check
+
+    utils.setCheckCountPerTest(2)
+    bytefill(@readBuffer, STALE_BYTE, 1)
+    utils.initGuard(@readBuffer_guard)
+    bytesRead := sd.readHandle(handle, @readBuffer, 1)
+    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+    utils.evaluateSubValue(bytesRead, @"bytes read", 1)
+    utils.evaluateSubValue(readBuffer[0], pMsg, stampedByte(position))
+
+
+PRI seekReadByteTest(handle, position, pMsg) | status, bytesRead
+' Score one test that seeks and reads one byte there: the seek, the count and the byte.
+' Call it straight after startTest().
+'
+' @param handle - File handle
+' @param position - The offset to seek to and read
+' @param pMsg - Label of the byte check
+
+    utils.setCheckCountPerTest(3)
+    bytefill(@readBuffer, STALE_BYTE, 1)
+    status := sd.seekHandle(handle, position)
+    utils.initGuard(@readBuffer_guard)
+    bytesRead := sd.readHandle(handle, @readBuffer, 1)
+    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+    utils.evaluateSubValue(status, @"seekHandle()", sd.SUCCESS)
+    utils.evaluateSubValue(bytesRead, @"bytes read", 1)
+    utils.evaluateSubValue(readBuffer[0], pMsg, stampedByte(position))
+
+
 PRI testSeekPosition(handle, position) | status, bytesRead, expectedByte
-' Helper to test seek to a position and verify content
+' Helper to test seek to a position and verify content: scores three sub-checks
 '
 ' @param handle - file handle to seek/read on
 ' @param position - file position to seek to and verify
 
     status := sd.seekHandle(handle, position)
-    expectedByte := position & $FF
+    expectedByte := stampedByte(position)
+    bytefill(@readBuffer, STALE_BYTE, 1)
     utils.initGuard(@readBuffer_guard)
     bytesRead := sd.readHandle(handle, @readBuffer, 1)
     utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
     utils.evaluateSubValue(status, @"seekHandle()", sd.SUCCESS)
+    utils.evaluateSubValue(bytesRead, @"bytes read", 1)
     utils.evaluateSubValue(readBuffer[0], @"byte value", expectedByte)
     debug("  Position ", udec_(position), ": expected ", uhex_(expectedByte), " got ", uhex_(readBuffer[0]))
 

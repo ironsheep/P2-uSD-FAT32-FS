@@ -46,6 +46,22 @@ CON
      DE_WRT_TIME  = 22    ' Modification time (WORD)
      DE_WRT_DATE  = 24    ' Modification date (WORD)
 
+     ' Volume fields the suite reads from the card itself to find the root directory.
+     ' BPB offsets are from the start of the VBR sector.
+     BPB_SEC_PER_CLUS   = $0D                   ' sectors per cluster (byte)
+     BPB_RESERVED_SECS  = $0E                   ' reserved sectors before the first FAT (word)
+     BPB_SEC_PER_FAT32  = $24                   ' sectors per FAT (long)
+     BPB_ROOT_CLUS      = $2C                   ' first cluster of the root directory (long)
+     NAME83_LEN         = 11                    ' bytes in a directory entry's 8.3 name
+
+     ' FAT time field: hour in bits 15..11, minute in bits 10..5, seconds / 2 in bits 4..0
+     TIME_HOUR_SHIFT    = 11
+     TIME_MINUTE_SHIFT  = 5
+     TIME_MINUTE_MASK   = $3F
+     TIME_SECOND_MASK   = $1F
+     UNITS_PER_MINUTE   = 30                    ' 2-second units in a minute
+     UNITS_PER_HOUR     = 1800                  ' 2-second units in an hour
+
 ' Enable all features for testing
 #pragma exportdef SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_STACK_CHECK
@@ -60,6 +76,14 @@ DAT
 tsTestFile1     BYTE    "TSTEST1.TXT", 0
 tsTestFile2     BYTE    "TSTEST2.TXT", 0
 tsContent       BYTE    "Timestamp test data", 0
+tsName1Entry    BYTE    "TSTEST1 TXT"                   ' the same names as a directory entry holds them
+tsName2Entry    BYTE    "TSTEST2 TXT"
+
+' Where the root directory is, read from the card's own MBR and VBR
+rawSector       BYTE    0[sd.SECTOR_SIZE]
+                ALIGNL
+rootSector      LONG    0                               ' first sector of the root directory; 0 when it could not be read
+rootSecPerClus  LONG    0                               ' sectors in the root's first cluster
 
 CON { suite cog }
 
@@ -100,15 +124,21 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody()
+PRI runSuiteBody() | status
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
 
     runTests()
-    sd.unmount()                                        ' ends any session runTests() left mounted, early return included
-    utils.startTest(@"stop() returns SUCCESS")
-    utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
+    status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    if status == sd.E_NOT_MOUNTED
+        debug("   no driver session to end: the worker is not running")
+        status := sd.SUCCESS
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
     suite_done := 1
 
 PRI runTests() | status
@@ -128,6 +158,10 @@ PRI runTests() | status
 
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+    status := loadRootGeometry()
+    if status <> sd.SUCCESS
+        debug("  root directory not located on the card, raw read returned ", sdec_(status))
 
     ' Clean up any leftovers
     sd.deleteFile(@tsTestFile1)
@@ -158,13 +192,12 @@ PRI runTests() | status
 ' TEST METHODS
 ' ═══════════════════════════════════════════════════════════════════════════
 
-PRI runTest1_SetDateCreation() | handle, pEntry, hDir, wrtTime, wrtDate, expTime, expDate, found
+PRI runTest1_SetDateCreation() | handle, wrtTime, wrtDate, expTime, expDate, found
 ' Verify setDate produces the correct WRITE (modification) date and time in the
-' directory entry. It reads DE_WRT_DATE/DE_WRT_TIME -- there is no separate creation
-' timestamp checked here, despite this method's name.
+' directory entry. The entry is read straight from the card, so what is checked is what
+' the card holds. Only the write date and time are checked here.
 '
 
-    ' The test is named for the fields it actually reads (see the note above).
     utils.startTest(@"setDate sets the correct write date and time")
     utils.setCheckCountPerTest(4)
 
@@ -183,35 +216,21 @@ PRI runTest1_SetDateCreation() | handle, pEntry, hDir, wrtTime, wrtDate, expTime
     expDate := (2026 - 1980) << 9 | 3 << 5 | 15
     expTime := 14 << 11 | 30 << 5 | 0
 
-    found := false
-    hDir := sd.openDirectory(@".")
-    if hDir >= 0
-        repeat
-            pEntry := sd.readDirectoryHandle(hDir)
-            if pEntry == 0
-                quit
-            if strcomp(sd.fileName(), @tsTestFile1)
-                wrtDate := WORD[pEntry + DE_WRT_DATE]
-                wrtTime := WORD[pEntry + DE_WRT_TIME]
-                found := true
-                quit
-        sd.closeDirectoryHandle(hDir)
+    found, wrtDate, wrtTime := readEntryStamp(@tsName1Entry)
 
     utils.evaluateSubBool(found, @"entry found", true)
     if found
         utils.evaluateSubValueHex(wrtDate, @"wrtDate", expDate)
-        ' expTime was computed and then never used, so half the timestamp went
-        ' unchecked. FAT stores seconds in 2-second units, so a stamp taken a moment
-        ' after setDate() can legitimately land one unit later -- hence the tolerance
-        ' rather than an exact compare.
-        utils.evaluateSubBool(wrtTime >= expTime and wrtTime <= expTime + 1, @"wrtTime (2-second FAT granularity)", true)
+        ' FAT stores seconds in 2-second units, so a stamp taken a moment after setDate()
+        ' can legitimately land one unit later: that one tick is the whole tolerance.
+        utils.evaluateSubBool(stampWithin(wrtTime, expTime, 1), @"wrtTime (2-second FAT granularity)", true)
     else
         utils.evaluateSubBool(false, @"wrtDate", true)
         utils.evaluateSubBool(false, @"wrtTime (2-second FAT granularity)", true)
     utils.showSubTestResults()
 
 
-PRI runTest2_ModTimestampOnClose() | handle, pEntry, hDir, wrtTime, wrtDate, expTime, expDate, found
+PRI runTest2_ModTimestampOnClose() | handle, wrtTime, wrtDate, expTime, expDate, found
 ' Verify the modification timestamp is taken when the file is closed. The clock is set to one
 ' time before the file is created and to a later one before it is closed; the entry's write
 ' date and time must hold the later one.
@@ -232,38 +251,27 @@ PRI runTest2_ModTimestampOnClose() | handle, pEntry, hDir, wrtTime, wrtDate, exp
     expDate := (2026 - 1980) << 9 | 3 << 5 | 15
     expTime := 16 << 11 | 45 << 5 | 0
 
-    ' wrtDate/wrtTime are zeroed so a scan that finds nothing leaves values that cannot
-    ' match: they are locals and would otherwise hold whatever was on the stack.
-    wrtDate := 0
-    wrtTime := 0
-
-    ' Read the entry's write date and time
-    found := false
-    hDir := sd.openDirectory(@".")
-    if hDir >= 0
-        repeat
-            pEntry := sd.readDirectoryHandle(hDir)
-            if pEntry == 0
-                quit
-            if strcomp(sd.fileName(), @tsTestFile1)
-                wrtDate := WORD[pEntry + DE_WRT_DATE]
-                wrtTime := WORD[pEntry + DE_WRT_TIME]
-                found := true
-                quit
-        sd.closeDirectoryHandle(hDir)
+    ' Read the entry's write date and time from the card. A scan that finds nothing leaves
+    ' both at zero, which cannot match.
+    found, wrtDate, wrtTime := readEntryStamp(@tsName1Entry)
 
     utils.evaluateSubBool(found, @"entry found on card", true)
     utils.evaluateSubValueHex(wrtDate, @"wrtDate is the date at close", expDate)
-    utils.evaluateSubBool(wrtTime >= expTime and wrtTime <= expTime + 1, @"wrtTime is the time at close (2-second FAT granularity)", true)
+    utils.evaluateSubBool(stampWithin(wrtTime, expTime, 1), @"wrtTime is the time at close (2-second FAT granularity)", true)
     utils.showSubTestResults()
 
 
-PRI runTest3_TimestampsAdvance() | handle, pEntry, hDir, stampA, stampB
-' Verify timestamps advance over time by comparing two files created seconds apart.
+PRI runTest3_TimestampsAdvance() | handle, foundA, foundB, dateA, dateB, timeA, timeB, expDate, expTime, ticksApart
+' Verify timestamps advance over time by comparing two files created seconds apart. The
+' first file carries the stamp setDate() set; the second is five seconds later, which is
+' two or three 2-second ticks and, with the time the file operations take, never more than four.
 '
 
     utils.startTest(@"Timestamps advance over time")
     utils.setCheckCountPerTest(2)
+
+    expDate := (2026 - 1980) << 9 | 3 << 5 | 15
+    expTime := 10 << TIME_HOUR_SHIFT
 
     sd.setDate(2026, 3, 15, 10, 0, 0)
 
@@ -284,31 +292,23 @@ PRI runTest3_TimestampsAdvance() | handle, pEntry, hDir, stampA, stampB
         sd.writeHandle(handle, @tsContent, strsize(@tsContent))
         sd.closeFileHandle(handle)
 
-    ' Read both directory entries
-    stampA := 0
-    stampB := 0
-    hDir := sd.openDirectory(@".")
-    if hDir >= 0
-        repeat
-            pEntry := sd.readDirectoryHandle(hDir)
-            if pEntry == 0
-                quit
-            if strcomp(sd.fileName(), @tsTestFile1)
-                stampA := WORD[pEntry + DE_WRT_DATE] << 16 | WORD[pEntry + DE_WRT_TIME]
-            elseif strcomp(sd.fileName(), @tsTestFile2)
-                stampB := WORD[pEntry + DE_WRT_DATE] << 16 | WORD[pEntry + DE_WRT_TIME]
-        sd.closeDirectoryHandle(hDir)
+    ' Read both directory entries from the card
+    foundA, dateA, timeA := readEntryStamp(@tsName1Entry)
+    foundB, dateB, timeB := readEntryStamp(@tsName2Entry)
+    ticksApart := timeUnits(timeB) - timeUnits(timeA)
 
-    utils.evaluateSubBool(stampA > 0, @"file A has timestamp", true)
-    utils.evaluateSubBool(stampB > stampA, @"file B later than A", true)
+    utils.evaluateSubBool(foundA AND dateA == expDate AND timeA >= expTime AND timeA <= expTime + 1, @"file A holds the stamp setDate() set", true)
+    utils.evaluateSubBool(foundB AND dateB == expDate AND ticksApart >= 2 AND ticksApart <= 4, @"file B is 2 to 4 ticks after A", true)
     utils.showSubTestResults()
 
-    debug("  stampA=", uhex_(stampA), " stampB=", uhex_(stampB))
+    debug("  A date ", uhex_(dateA), " time ", uhex_(timeA), "; B date ", uhex_(dateB), " time ", uhex_(timeB), "; ticks apart ", sdec_(ticksApart), "; expected date ", uhex_(expDate), " time ", uhex_(expTime))
 
 
-PRI runTest4_DefaultTimestamp() | pEntry, hDir, wrtDate, month, day, year, found, handle
-' Verify timestamp date fields (year, month, day) are in valid FAT32 ranges.
+PRI runTest4_DefaultTimestamp() | wrtDate, wrtTime, month, day, year, found, handle
+' Verify the timestamp date fields (year, month, day) in the directory entry are the ones
+' setDate() set, which is also what places them in their valid FAT32 ranges.
 '
+' @local wrtTime - time field of the entry, printed with the date
 ' @local handle - write handle for this test's OWN fixture (see below)
 
     utils.startTest(@"Timestamp fields are valid ranges")
@@ -326,28 +326,17 @@ PRI runTest4_DefaultTimestamp() | pEntry, hDir, wrtDate, month, day, year, found
         sd.writeHandle(handle, @tsContent, strsize(@tsContent))
         sd.closeFileHandle(handle)
 
-    ' Read the timestamp back and verify fields are in range
-    wrtDate := 0
-    found := false
-    hDir := sd.openDirectory(@".")
-    if hDir >= 0
-        repeat
-            pEntry := sd.readDirectoryHandle(hDir)
-            if pEntry == 0
-                quit
-            if strcomp(sd.fileName(), @tsTestFile1)
-                wrtDate := WORD[pEntry + DE_WRT_DATE]
-                found := true
-                quit
-        sd.closeDirectoryHandle(hDir)
+    ' Read the timestamp from the card and compare each field with what was set
+    found, wrtDate, wrtTime := readEntryStamp(@tsName1Entry)
+    debug("  entry date ", uhex_(wrtDate), " time ", uhex_(wrtTime))
 
     if found
         year := (wrtDate >> 9) + 1980
         month := (wrtDate >> 5) & $0F
         day := wrtDate & $1F
-        utils.evaluateSubBool(year >= 1980 and year <= 2107, @"year valid", true)
-        utils.evaluateSubBool(month >= 1 and month <= 12, @"month valid", true)
-        utils.evaluateSubBool(day >= 1 and day <= 31, @"day valid", true)
+        utils.evaluateSubValue(year, @"year", 2026)
+        utils.evaluateSubValue(month, @"month", 3)
+        utils.evaluateSubValue(day, @"day", 15)
     else
         utils.evaluateSubBool(false, @"year valid", true)
         utils.evaluateSubBool(false, @"month valid", true)
@@ -391,9 +380,10 @@ PRI runTest6_GetDateAdvances() | year, month, day, hour, minute, second, sec1, s
     year, month, day, hour, minute, second := sd.getDate()
     sec2 := hour * 3600 + minute * 60 + second
 
-    ' Should have advanced by at least 2 seconds (one tick)
+    ' The clock moves in 2-second ticks, so five seconds is two ticks (4 s) and a third (6 s)
+    ' only when the wait ran long
     utils.evaluateSubBool(sec2 > sec1, @"time advanced", true)
-    utils.evaluateSubBool(sec2 - sec1 >= 2, @"advanced >= 2s", true)
+    utils.evaluateSubBool(sec2 - sec1 >= 4 AND sec2 - sec1 <= 6, @"advanced 4 to 6 s", true)
     utils.showSubTestResults()
 
     debug("  sec1=", udec_(sec1), " sec2=", udec_(sec2), " delta=", udec_(sec2 - sec1))
@@ -452,6 +442,87 @@ PRI runTest8_ClockSaturates() | status, year, month, day, hour, minute, second
     utils.evaluateSubBool(hour == 23 AND minute == 59 AND second == 58, @"held at 23:59:58", true)
     utils.showSubTestResults()
     status := sd.setDate(2026, 3, 15, 14, 30, 0)        ' restore a mid-range date for anything after us
+
+PRI loadRootGeometry() : status | vbrSec, reservedSecs, secPerFat, rootClus
+' Find the root directory from the card itself: the MBR names the VBR, and the VBR's BPB
+' gives the FAT size and the root's first cluster. Leaves rootSector 0 unless every read
+' succeeded, so no later raw read is aimed at a sector this did not derive.
+'
+' @returns status - SUCCESS, or the failing raw read's code
+' @local vbrSec - First sector of the volume
+' @local reservedSecs - Reserved sectors before the first FAT
+' @local secPerFat - Sectors in one FAT
+' @local rootClus - First cluster of the root directory
+
+    rootSector := 0
+    rootSecPerClus := 0
+    status := sd.readSectorRaw(0, @rawSector)
+    if status == sd.SUCCESS
+        vbrSec := utils.rd32(@rawSector, sd.MBR_PART_LBA_OFFSET)
+        status := sd.readSectorRaw(vbrSec, @rawSector)
+    if status == sd.SUCCESS
+        rootSecPerClus := rawSector[BPB_SEC_PER_CLUS]
+        reservedSecs := utils.rd16(@rawSector, BPB_RESERVED_SECS)
+        secPerFat := utils.rd32(@rawSector, BPB_SEC_PER_FAT32)
+        rootClus := utils.rd32(@rawSector, BPB_ROOT_CLUS)
+        rootSector := vbrSec + reservedSecs + 2 * secPerFat + (rootClus - sd.ROOT_CLUSTER) * rootSecPerClus
+
+PRI readEntryStamp(pName83) : bFound, entryDate, entryTime | secIdx, entIdx, entOfs, bEnd
+' Read a file's write date and time from its directory entry, straight from the card. Scans
+' the first cluster of the root directory, which holds every entry this suite creates, and
+' stops at the directory's end marker.
+'
+' @param pName83 - Pointer to the 11-byte name as a directory entry holds it
+' @returns bFound - TRUE when a live entry has that name
+' @returns entryDate - The entry's write date field, 0 when not found
+' @returns entryTime - The entry's write time field, 0 when not found
+' @local secIdx - Sector index within the root cluster
+' @local entIdx - Entry index within the sector
+' @local entOfs - Byte offset of that entry
+' @local bEnd - The scan is over
+
+    bFound := false
+    entryDate := 0
+    entryTime := 0
+    bEnd := (rootSector == 0)
+    secIdx := 0
+    repeat until bEnd OR secIdx >= rootSecPerClus
+        if sd.readSectorRaw(rootSector + secIdx, @rawSector) <> sd.SUCCESS
+            quit
+        repeat entIdx from 0 to sd.DIR_ENTRIES_PER_SECTOR - 1
+            entOfs := entIdx * sd.DIR_ENTRY_SIZE
+            if rawSector[entOfs] == 0
+                bEnd := true                            ' no entry follows
+                quit
+            if rawSector[entOfs] <> sd.DIR_ENTRY_DELETED AND utils.bytesEqual(@rawSector + entOfs, pName83, NAME83_LEN)
+                bFound := true
+                entryDate := utils.rd16(@rawSector, entOfs + DE_WRT_DATE)
+                entryTime := utils.rd16(@rawSector, entOfs + DE_WRT_TIME)
+                bEnd := true
+                quit
+        secIdx++
+
+PRI timeUnits(fatTime) : units
+' A FAT time field as a count of 2-second units since midnight.
+'
+' @param fatTime - FAT time field: hour, minute and seconds / 2
+' @returns units - 2-second units since midnight
+
+    units := (fatTime >> TIME_HOUR_SHIFT) * UNITS_PER_HOUR + ((fatTime >> TIME_MINUTE_SHIFT) & TIME_MINUTE_MASK) * UNITS_PER_MINUTE + (fatTime & TIME_SECOND_MASK)
+
+PRI stampWithin(actualTime, expectedTime, ticksAllowed) : bOk
+' Whether a time field is the expected one or at most ticksAllowed 2-second units later.
+' The clock never runs backward, so an earlier stamp is a failure. A failure prints both
+' values and the allowance.
+'
+' @param actualTime - Time field read from the entry
+' @param expectedTime - Time field setDate() was given
+' @param ticksAllowed - Ticks the stamp may be later than the expected time
+' @returns bOk - TRUE when expectedTime <= actualTime <= expectedTime + ticksAllowed
+
+    bOk := (actualTime >= expectedTime AND actualTime <= expectedTime + ticksAllowed)
+    ifnot bOk
+        debug("  time field ", uhex_(actualTime), ", expected ", uhex_(expectedTime), " plus 0 to ", udec_(ticksAllowed), " ticks")
 
 con { license }
 

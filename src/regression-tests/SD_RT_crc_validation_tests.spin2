@@ -73,11 +73,22 @@ CON
      MB_COUNT    = 4
      MB_FAIL_OFF = 2                                                            ' Which sector of the run is made to fail
 
-     ' Scratch LBA for the command-rejection group, which must prove a REFUSED
-     ' write left the card untouched and therefore has to write somewhere real.
-     ' Same scratch region SD_RT_raw_sector_tests uses (100_000..100_004), clear
-     ' of it, and guarded by a capacity check rather than assumed.
+     ' Scratch LBA for every group that writes a sector: the write-CRC tests and the
+     ' command-rejection groups must prove a REFUSED write left the card untouched, and
+     ' therefore have to write somewhere real. Same scratch region SD_RT_raw_sector_tests
+     ' uses (100_000..100_004), clear of it. Before the first write scratchSectorUsable()
+     ' reads the card's boot records and requires this sector to lie in the data area,
+     ' inside the volume, on a cluster whose FAT cell reads free. A free cluster's content
+     ' carries no meaning, so nothing is captured or restored; a card where the gate fails
+     ' skips every writer by name and writes nothing.
      CRC_SCRATCH_SEC = 100_010
+
+     ' Boot-record fields scratchSectorUsable() reads (FAT32 BPB, little-endian)
+     BPB_SEC_PER_CLUS_OFFSET = $0D                                              ' BYTE: sectors per cluster
+     BPB_RESERVED_OFFSET     = $0E                                              ' WORD: reserved sectors before FAT1
+     BPB_TOTSEC32_OFFSET     = $20                                              ' LONG: total sectors of the volume
+     BPB_FAT_SECTORS_OFFSET  = $24                                              ' LONG: sectors in one FAT
+     FAT_CELL_BYTES          = 4                                                ' bytes in one FAT cell
 
      ' Test 4's patterns (fillBufferWithPattern start values). Each SEED/BAD pair differs
      ' at EVERY byte offset ($A5 vs $5A differ by $4B, $C3 vs $3C by $87, never 0 mod 256),
@@ -117,14 +128,11 @@ OBJ
 
 DAT
 
-' Test filenames
-crcFile1        BYTE    "CRCVAL1.BIN", 0
-crcFile2        BYTE    "CRCVAL2.BIN", 0
-
 ' Buffers
 writeBuffer     BYTE    0[BUFFER_SIZE]
 readBuffer      BYTE    0[BUFFER_SIZE]
 readBuffer_guard BYTE   0[utils.GUARD_SIZE]
+sector0Buffer   BYTE    0[BUFFER_SIZE]                                          ' sector 0 as read before any injection, the reference for the read-CRC group
 mbBuffer        BYTE    0[MB_COUNT * BUFFER_SIZE]
 mbBuffer_guard  BYTE    0[utils.GUARD_SIZE]
 vecBuffer       BYTE    0[BUFFER_SIZE]
@@ -140,6 +148,9 @@ fat1Found       LONG    0[2]
 fatSecFound     LONG    0
 secPerFatFound  LONG    0
 bFat1Found      LONG    FALSE
+
+' First data sector as scratchSectorUsable() read it from the boot record, for the NOT RUN lines
+scratchFirstData LONG   0
 
 CON { suite cog }
 
@@ -159,6 +170,61 @@ DAT { suite cog }
     suite_stack     LONG    0[SUITE_STACK_LONGS]
     suite_guard     LONG    0
     suite_done      LONG    0
+
+DAT { report text held outside debug() }
+
+' The text of report lines. A debug() prints these with zstr_() instead of carrying them in its
+' format string, because every format string of a program counts against one 16 KB table on the
+' chip. Where a value follows a text, a literal of at least one character sits between them in the
+' debug() call: two values or strings side by side get a ", " printed between them, and a literal
+' beside a string gets nothing. The characters held here and the literals around them make up the
+' text each line prints.
+    cNoDriver           BYTE    "   no driver session to end: the worker is not running", 0
+    cRestoreNotRaw      BYTE    "  restoreFat1: the card did not start in raw mode; FAT[1] left as the last unmount wrote it", 0
+    cRestoreWriteOfFA   BYTE    "  restoreFat1: write of FA", 0
+    cRestoreReadOfFA    BYTE    "  restoreFat1: read of FA", 0
+    cSFirstSectorFailed BYTE    "s first sector failed", 0
+    cBannerRule         BYTE    "==============================================", 0
+    cBannerTitle        BYTE    "  SD Card Driver - CRC Validation Tests", 0
+    cMountFail          BYTE    "ERROR: Could not mount SD card!", 0
+    cCardInfo           BYTE    "* SD Card Information:", 0
+    cVolLabel           BYTE    "   Volume Label:", 0
+    cWcCardProbe        BYTE    "  [write-crc] card: command-CRC probe", 0
+    cCrcCheckingAfterMount BYTE "CRC checking after mount", 0
+    cOnScratchSector    BYTE    "(-1 = on) scratch sector", 0
+    cWarnFalseReturned  BYTE    "  [write-crc] WARNING: setCommandCRCChecking(false) returned", 0
+    cOffLimbMayNot      BYTE    "-- the OFF limb may not be OFF", 0
+    cDummyCrcCard       BYTE    "  [write-crc] dummy-CRC card: the CRC slot carried $FFFF filler, so the OFF limb does not read the card's CRC check", 0
+    cWarnTrueReturned   BYTE    "  [write-crc] WARNING: setCommandCRCChecking(true) returned", 0
+    cOnLimbsUnknown     BYTE    "-- the ON limbs below run with checking in an unknown state", 0
+    cCmd59OnNotRun      BYTE    "  [write-crc CMD59 ON] NOT RUN: the mount left CRC checking OFF on this card (CC_CRC_SUPPORTED not earned, or CW_NO_CMD_CRC / CW_NO_DATA_CRC set) -- the ON readings are UNKNOWN, not a pass", 0
+    cSkipWriteCrc       BYTE    "  [skip] the write-CRC test needs scratch sector", 0
+    cSkipNormalWrite    BYTE    "  [skip] the normal-write test needs scratch sector", 0
+    cSkipWriteHalf      BYTE    "  [skip] the write half needs scratch sector", 0
+    cSkipCmd24          BYTE    "  [skip] the CMD24-refusal test needs scratch sector", 0
+    cSkipDataResp       BYTE    "  [skip] the data-response rejection test needs scratch sector", 0
+    cInDataArea         BYTE    "in the data area (first data sector", 0
+    cNeedsTailNotPass   BYTE    ", inside the volume, on a free cluster -- NOT RUN, which is UNKNOWN and not a pass", 0
+    cNeedsTailRatherThan BYTE   ", inside the volume, on a free cluster -- NOT RUN, and that is UNKNOWN rather than a pass", 0
+    cForcedWriteHook    BYTE    "  forced write: hook fired", 0
+    cLastRawSectorCount BYTE    "lastRawSectorCount", 0
+    cReferenceReadStatus BYTE   "reference read status", 0
+    cCardProbe          BYTE    "  [card] command-CRC probe", 0
+    cCmd24EveryAttempt  BYTE    "  [cmd24-refused every attempt] status", 0
+    cCmd24Once          BYTE    "  [cmd24-refused once] status", 0
+    cNewBlockStored     BYTE    "new block stored", 0
+    cBadCrcWriteStatus  BYTE    "| bad-CRC write: status", 0
+    cReadBackStatus     BYTE    "| read-back status", 0
+    cBytesAsWritten     BYTE    "bytes as written,", 0
+    cGateMbr            BYTE    "  scratch gate: the MBR could not be read", 0
+    cGateBootAt         BYTE    "  scratch gate: the boot sector at", 0
+    cCouldNotBeRead     BYTE    "could not be read", 0
+    cNotInsideData      BYTE    "is not inside the data area: first data sector", 0
+    cVolumeEndsAt       BYTE    " volume ends at", 0
+    cSectorsPerCluster  BYTE    " sectors per cluster", 0
+    cGateFatSector      BYTE    "  scratch gate: FAT sector", 0
+    cButItsFatCell      BYTE    "but its FAT cell reads", 0
+    cNotFreeFirstData   BYTE    "(not free); first data sector", 0
 
 PUB go() | suiteCog
 '' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
@@ -180,16 +246,22 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody()
+PRI runSuiteBody() | status
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
 
     runTests()
-    sd.unmount()                                        ' ends any session runTests() left mounted, early return included
+    status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     restoreFat1()
-    utils.startTest(@"stop() returns SUCCESS")
-    utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    if status == sd.E_NOT_MOUNTED
+        debug(zstr_(@cNoDriver))
+        status := sd.SUCCESS
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
     suite_done := 1
 
 PRI saveFat1() | copyIdx
@@ -217,29 +289,29 @@ PRI restoreFat1() | copyIdx
     ifnot bFat1Found
         return
     if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) <> sd.SUCCESS
-        debug("  restoreFat1: the card did not start in raw mode; FAT[1] left as the last unmount wrote it")
+        debug(zstr_(@cRestoreNotRaw))
         return
     repeat copyIdx from 0 to 1
         if sd.readSectorRaw(fatSecFound + copyIdx * secPerFatFound, @fat1Buffer) == sd.SUCCESS
             if LONG[@fat1Buffer + sd.FAT1_CELL_OFFSET] <> fat1Found[copyIdx]
                 LONG[@fat1Buffer + sd.FAT1_CELL_OFFSET] := fat1Found[copyIdx]
                 if sd.writeSectorRaw(fatSecFound + copyIdx * secPerFatFound, @fat1Buffer) <> sd.SUCCESS
-                    debug("  restoreFat1: write of FAT", udec_(copyIdx + 1), "'s first sector failed")
+                    debug(zstr_(@cRestoreWriteOfFA), "T", udec_(copyIdx + 1), "'", zstr_(@cSFirstSectorFailed))
         else
-            debug("  restoreFat1: read of FAT", udec_(copyIdx + 1), "'s first sector failed")
+            debug(zstr_(@cRestoreReadOfFA), "T", udec_(copyIdx + 1), "'", zstr_(@cSFirstSectorFailed))
 
-PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, retryAfter, mismatchBefore, mismatchAfter, errCount, bDummyCrcCard, bPatternOk, readStatus, failPath, probeCode, probeCodeUnforced, bNoCmdCrcCard, cardSectors, bCmd23Before, rootSec, bCrcDefaultOn, bExpectCrcOn, writeStatus, retryDelta, diagToken, matchesNew, matchesSeed
+PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, mismatchAfter, errCount, bDummyCrcCard, bPatternOk, readStatus, failPath, probeCode, probeCodeUnforced, bNoCmdCrcCard, bCmd23Before, bCrcDefaultOn, bExpectCrcOn, writeStatus, retryDelta, diagToken, matchesNew, matchesSeed, bScratchOk, bSector0Ok, captureStatus, mbCaptureStatus, regCaptureStatus
 '' Main entry point for CRC validation regression tests
 
     debug(" ")
-    debug("==============================================")
-    debug("  SD Card Driver - CRC Validation Tests")
-    debug("==============================================")
+    debug(zstr_(@cBannerRule))
+    debug(zstr_(@cBannerTitle))
+    debug(zstr_(@cBannerRule))
 
     ' Mount the card first
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
-        debug("ERROR: Could not mount SD card!")
+        debug(zstr_(@cMountFail))
         return
 
     utils.startTest(@"Driver worker runs on its mapped cog")
@@ -255,31 +327,8 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
 
     ' Show card info
     debug(" ")
-    debug("* SD Card Information:")
-    debug("   Volume Label: ", zstr_(sd.volumeLabel()))
-
-    ' Clean up any existing test files
-    sd.deleteFile(@crcFile1)
-    sd.deleteFile(@crcFile2)
-
-    ' Create test file with known pattern. GATED: every test below reads this file,
-    ' so an unchecked seed failure meant every one of them measured nothing while
-    ' reporting its own individual failure. Seeded at 1024 bytes -- two sectors of
-    ' the same $42 pattern -- so test #2 can aim its injection at the SECOND
-    ' sector, which nothing else reads: an armed read that lands on a cached
-    ' sector never reaches the injection site.
-    utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $42)
-    handle := sd.createFileNew(@crcFile1)
-    bSeedOk := false
-    if handle >= 0
-        bSeedOk := (sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE) == BUFFER_SIZE)
-        if bSeedOk
-            bSeedOk := (sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE) == BUFFER_SIZE)
-        sd.closeFileHandle(handle)
-    ifnot utils.requireSetup(bSeedOk, @"SETUP: create CRC validation test file")
-        sd.deleteFile(@crcFile1)
-        sd.unmount()
-        return
+    debug(zstr_(@cCardInfo))
+    debug(zstr_(@cVolLabel), " ", zstr_(sd.volumeLabel()))
 
     ' Ensure test hooks are clean
     sd.clearTestErrors()
@@ -289,88 +338,82 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     ' ======================================================================
     utils.startTestGroup(@"Forced Read CRC Errors")
 
-    ' Test 1: Single forced CRC error triggers retry but read succeeds
-    ' NOTE: Hook must be armed AFTER openFileRead to avoid consuming count on directory reads
-    utils.startTest(@"Single forced CRC error triggers retry, read succeeds")
-    utils.setCheckCountPerTest(3)
-    retryBefore := sd.getCRCRetryCount()
-    bytesRead := 0                                                              ' Never evaluate an uninitialized local on the skip path
-    handle := sd.openFileRead(@crcFile1)
-    if handle >= 0
+    ' Every test in this group reads sector 0 through readSectorRaw(): one CMD17 whose status
+    ' is the card's and the driver's own answer, and which forces a re-read from the card (the
+    ' data-cache tag is invalidated first), so an armed injection always reaches the read it
+    ' targets and no handle, directory walk or FAT walk can consume it. Sector 0 as read
+    ' before anything is armed is the reference for the data each armed read must deliver.
+    captureStatus := sd.readSectorRaw(0, @sector0Buffer)
+    bSector0Ok := utils.requireSetup(captureStatus == sd.SUCCESS, @"SETUP: read sector 0 as the reference for the read-CRC group")
+    if bSector0Ok
+
+        ' Test 1: Single forced CRC error triggers retry but read succeeds
+        utils.startTest(@"Single forced CRC error triggers retry, read succeeds")
+        utils.setCheckCountPerTest(4)
+        sd.clearTestErrors()
+        retryBefore := sd.getCRCRetryCount()
+        bytefill(@readBuffer, 0, BUFFER_SIZE)
         sd.setTestForceReadError(1)
         utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
+        readStatus := sd.readSectorRaw(0, @readBuffer)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        sd.closeFileHandle(handle)
-    retryAfter := sd.getCRCRetryCount()
-    errCount := sd.getTestErrorCount()
-    debug("  bytesRead=", sdec_(bytesRead), " retries before=", udec_(retryBefore), " after=", udec_(retryAfter), " errCount=", udec_(errCount))
-    utils.evaluateSubValue(bytesRead, @"read returns 512 bytes", BUFFER_SIZE)
-    if bDummyCrcCard
-        ' Dummy-CRC card: read-side validation is permanently skipped, so the
-        ' injection hook never fires and no retry is triggered. Read returns
-        ' 512 bytes normally - no error path exercised.
-        utils.evaluateSubValue(retryAfter, @"retry count unchanged (validation skipped)", retryBefore)
-        utils.evaluateSubValue(errCount, @"error count == 0 (hook bypassed)", 0)
-    else
-        utils.evaluateSubBool(retryAfter > retryBefore, @"retry count increased", true)
-        utils.evaluateSubValue(errCount, @"error count == 1", 1)
-    utils.showSubTestResults()
+        retryAfter := sd.getCRCRetryCount()
+        errCount := sd.getTestErrorCount()
+        sd.clearTestErrors()                                                    ' disarm, in case the read never reached the hook
+        debug("  readStatus=", sdec_(readStatus), " retries before=", udec_(retryBefore), " after=", udec_(retryAfter), " errCount=", udec_(errCount))
+        utils.evaluateSubValue(readStatus, @"read succeeds on the retry (status SUCCESS)", sd.SUCCESS)
+        utils.evaluateSubValue(firstDifference(@readBuffer, @sector0Buffer, BUFFER_SIZE), @"the retry delivered sector 0 (first differing offset, -1 = none)", -1)
+        if bDummyCrcCard
+            ' Dummy-CRC card: read-side validation is permanently skipped, so the
+            ' injection hook never fires and no retry is triggered. The read returns
+            ' sector 0 normally - no error path exercised.
+            utils.evaluateSubValue(retryAfter - retryBefore, @"retry count unchanged (validation skipped)", 0)
+            utils.evaluateSubValue(errCount, @"error count == 0 (hook bypassed)", 0)
+        else
+            ' One corrupted attempt is one retry: the loop counts attempts less one.
+            utils.evaluateSubValue(retryAfter - retryBefore, @"exactly one retry counted", 1)
+            utils.evaluateSubValue(errCount, @"error count == 1", 1)
+        utils.showSubTestResults()
 
-    ' Test 2: Exhaustive forced CRC error (count=3) causes read failure
-    ' NOTE: Hook must be armed AFTER openFileRead and AFTER the seek, so neither
-    ' directory reads nor a seek-time FAT walk can consume the injection count.
-    ' The armed read targets the file's SECOND sector: test #1 left the first
-    ' sector in the data cache (readSector commits the tag on success as of
-    ' v1.7.0), and an injection hook fires only on a cache miss. Nothing reads
-    ' the second sector before this, so the miss -- and the injection -- are
-    ' guaranteed.
-    utils.startTest(@"Exhaustive forced CRC error causes read failure")
-    utils.setCheckCountPerTest(3)
-    sd.clearTestErrors()
-    mismatchBefore := sd.getCRCMismatchCount()
-    bytesRead := 0                                                              ' Zeroed: the checks below run on the skip path too
-    status := -1                                                                ' Preset to fail: the seek check below runs on the skip path too
-    handle := sd.openFileRead(@crcFile1)
-    if handle >= 0
-        status := sd.seekHandle(handle, BUFFER_SIZE)
+        ' Test 2: Exhaustive forced CRC error (count=3) causes read failure
+        utils.startTest(@"Exhaustive forced CRC error causes read failure")
+        utils.setCheckCountPerTest(2)
+        sd.clearTestErrors()
+        mismatchBefore := sd.getCRCMismatchCount()
+        bytefill(@readBuffer, 0, BUFFER_SIZE)
         sd.setTestForceReadError(sd.MAX_READ_CRC_RETRIES)
         utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
+        readStatus := sd.readSectorRaw(0, @readBuffer)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        sd.closeFileHandle(handle)
-    mismatchAfter := sd.getCRCMismatchCount()
-    debug("  bytesRead=", sdec_(bytesRead), " mismatches before=", udec_(mismatchBefore), " after=", udec_(mismatchAfter))
-    utils.evaluateSubValue(status, @"seek to second sector", 0)
-    if bDummyCrcCard
-        ' Dummy-CRC card: read-side validation is permanently skipped, so even
-        ' exhaustive injection cannot cause failure. Read returns 512 bytes and
-        ' mismatch count stays unchanged.
-        utils.evaluateSubValue(bytesRead, @"read returns 512 (validation skipped)", BUFFER_SIZE)
-        utils.evaluateSubValue(mismatchAfter, @"mismatch count unchanged (validation skipped)", mismatchBefore)
-    else
-        ' Exhausting MAX_READ_CRC_RETRIES makes readSector return E_CRC_ERROR,
-        ' and the filesystem call sites propagate it
-        ' instead of substituting E_IO_ERROR. A CRC failure reported as a generic
-        ' I/O error is precisely what this suite exists to catch.
-        utils.evaluateSubValue(bytesRead, @"read returns E_CRC_ERROR (nothing transferred, so never a zero)", sd.E_CRC_ERROR)
-        utils.evaluateSubBool(mismatchAfter > mismatchBefore, @"mismatch count increased", true)
-    utils.showSubTestResults()
+        mismatchAfter := sd.getCRCMismatchCount()
+        sd.clearTestErrors()
+        debug("  readStatus=", sdec_(readStatus), " mismatches before=", udec_(mismatchBefore), " after=", udec_(mismatchAfter), " attempts armed=", udec_(sd.MAX_READ_CRC_RETRIES))
+        if bDummyCrcCard
+            ' Dummy-CRC card: read-side validation is permanently skipped, so even
+            ' exhaustive injection cannot cause failure. The read succeeds and the
+            ' mismatch count stays unchanged.
+            utils.evaluateSubValue(readStatus, @"read succeeds (validation skipped)", sd.SUCCESS)
+            utils.evaluateSubValue(mismatchAfter - mismatchBefore, @"mismatch count unchanged (validation skipped)", 0)
+        else
+            ' Exhausting MAX_READ_CRC_RETRIES makes readSector return E_CRC_ERROR, which
+            ' readSectorRaw passes through unchanged. A CRC failure reported as a generic
+            ' I/O error is precisely what this suite exists to catch. Every attempt is
+            ' counted as one mismatch.
+            utils.evaluateSubValue(readStatus, @"read reports E_CRC_ERROR", sd.E_CRC_ERROR)
+            utils.evaluateSubValue(mismatchAfter - mismatchBefore, @"one mismatch counted per attempt (MAX_READ_CRC_RETRIES)", sd.MAX_READ_CRC_RETRIES)
+        utils.showSubTestResults()
 
-    ' Test 3: Normal read after forced error succeeds
-    utils.startTest(@"Normal read after forced error succeeds")
-    sd.clearTestErrors()
-    bytesRead := 0                                                              ' Zeroed: the checks below run on the skip path too
-    handle := sd.openFileRead(@crcFile1)
-    if handle >= 0
+        ' Test 3: Normal read after forced error succeeds
+        utils.startTest(@"Normal read after forced error succeeds")
+        utils.setCheckCountPerTest(2)
+        sd.clearTestErrors()
         bytefill(@readBuffer, 0, BUFFER_SIZE)
         utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
+        readStatus := sd.readSectorRaw(0, @readBuffer)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        sd.closeFileHandle(handle)
-    bPatternOk := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $42)
-    utils.evaluateSubBool(bytesRead == BUFFER_SIZE, @"read returns 512", true)
-    utils.evaluateSubBool(bPatternOk, @"data matches pattern", true)
+        utils.evaluateSubValue(readStatus, @"read succeeds (status SUCCESS)", sd.SUCCESS)
+        utils.evaluateSubValue(firstDifference(@readBuffer, @sector0Buffer, BUFFER_SIZE), @"data is sector 0 (first differing offset, -1 = none)", -1)
+        utils.showSubTestResults()
 
     ' ======================================================================
     ' TEST GROUP: Forced Write CRC Errors
@@ -448,33 +491,37 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     ' OFF answer -- the card does, and the driver does not run an enforcing card that way.
     ' Any OFF reading other than the one above is a reading to copy verbatim. The hook count
     ' is the one OFF value our code determines, and it is scored.
-    cardSectors := sd.cardSizeSectors()
-    rootSec := sd.debugGetRootSec()                                             ' first data sector: everything below is reserved + FATs
-    if cardSectors > CRC_SCRATCH_SEC AND CRC_SCRATCH_SEC >= rootSec
-        utils.startTest(@"Forced write CRC error: stored with card CRC checking off, refused and re-sent with it on")
+    '
+    ' THE GATE IS DECIDED ONCE, HERE, FOR EVERY WRITER IN THE SUITE. The scratch sector must lie
+    ' in the data area, inside the volume, on a cluster whose FAT cell reads free; the seed
+    ' content of a free cluster means nothing, so no capture is taken and none is restored. Every
+    ' later test that writes the scratch sector reads this verdict and does not ask again.
+    bScratchOk := scratchSectorUsable(@readBuffer, CRC_SCRATCH_SEC)
+    if bScratchOk
+        utils.startTest(@"A forced write CRC error is counted with card CRC checking off, and refused and re-sent with it on")
         bCrcDefaultOn := sd.commandCRCChecking()                                ' what the MOUNT chose for this card
-        debug("  [write-crc] card: command-CRC probe=", udec_(sd.getCommandCRCProbe()), " capabilities=", uhex_byte_(sd.cardCapabilities()), " warnings=", uhex_byte_(sd.cardWarnings()), " CRC checking after mount=", sdec_(bCrcDefaultOn), " (-1 = on) scratch sector=", udec_(CRC_SCRATCH_SEC), " first data sector=", udec_(rootSec))
+        debug(zstr_(@cWcCardProbe), "=", udec_(sd.getCommandCRCProbe()), " capabilities=", uhex_byte_(sd.cardCapabilities()), " warnings=", uhex_byte_(sd.cardWarnings()), " ", zstr_(@cCrcCheckingAfterMount), "=", sdec_(bCrcDefaultOn), " ", zstr_(@cOnScratchSector), "=", udec_(CRC_SCRATCH_SEC), " first data sector=", udec_(scratchFirstData))
         utils.setCheckCountPerTest(bCrcDefaultOn ? 10 : 1)
 
         ' Limb 1: CMD59 OFF -- turned off by hand, because on an enforcing card it is no
         ' longer how the mount leaves it.
         status := sd.setCommandCRCChecking(false)
         if status <> sd.SUCCESS
-            debug("  [write-crc] WARNING: setCommandCRCChecking(false) returned ", sdec_(status), " -- the OFF limb may not be OFF")
+            debug(zstr_(@cWarnFalseReturned), " ", sdec_(status), " ", zstr_(@cOffLimbMayNot))
         errCount, writeStatus, retryDelta, diagToken, matchesNew, matchesSeed := measureWriteCrcLimb(@"CMD59 OFF", WCRC_OFF_SEED, WCRC_OFF_BAD, 1)
         ' Exactly one, never "> 0", which a hook firing on the wrong write would also satisfy.
         ' This holds on a dummy-CRC card too: writeSector counts the injection BEFORE it
         ' overwrites the CRC slot with $FFFF filler for CW_NO_DATA_CRC cards.
         utils.evaluateSubValue(errCount, @"OFF: the hook corrupted exactly one attempt", 1)
         if bDummyCrcCard
-            debug("  [write-crc] dummy-CRC card: the CRC slot carried $FFFF filler, so the OFF limb does not read the card's CRC check")
+            debug(zstr_(@cDummyCrcCard))
 
         if bCrcDefaultOn
             ' Back to the mount's choice before the ON limbs -- and it is the shipping state,
             ' so everything after this test runs in it too.
             status := sd.setCommandCRCChecking(true)
             if status <> sd.SUCCESS
-                debug("  [write-crc] WARNING: setCommandCRCChecking(true) returned ", sdec_(status), " -- the ON limbs below run with checking in an unknown state")
+                debug(zstr_(@cWarnTrueReturned), " ", sdec_(status), " ", zstr_(@cOnLimbsUnknown))
 
             ' Limb 2: CMD59 ON, ONE corrupted attempt -- the wire error the retry exists for
             errCount, writeStatus, retryDelta, diagToken, matchesNew, matchesSeed := measureWriteCrcLimb(@"CMD59 ON, 1 bad attempt", WCRC_ON_SEED, WCRC_ON_BAD, 1)
@@ -491,62 +538,70 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
             utils.evaluateSubValue(retryDelta, @"ON, every attempt bad: MAX_WRITE_CRC_RETRIES - 1 re-sends counted", sd.MAX_WRITE_CRC_RETRIES - 1)
             utils.evaluateSubValue(matchesSeed, @"ON, every attempt bad: the card discarded them all -- the sector kept its seed", BUFFER_SIZE)
         else
-            debug("  [write-crc CMD59 ON] NOT RUN: the mount left CRC checking OFF on this card (CC_CRC_SUPPORTED not earned, or CW_NO_CMD_CRC / CW_NO_DATA_CRC set) -- the ON readings are UNKNOWN, not a pass")
+            debug(zstr_(@cCmd59OnNotRun))
         utils.showSubTestResults()
     else
-        debug("  [skip] the write-CRC test needs a scratch sector inside the card (", udec_(cardSectors), " sectors) and past the FATs (first data sector ", udec_(rootSec), "); scratch is ", udec_(CRC_SCRATCH_SEC), " -- NOT RUN, which is UNKNOWN and not a pass")
+        debug(zstr_(@cSkipWriteCrc), " ", udec_(CRC_SCRATCH_SEC), " ", zstr_(@cInDataArea), " ", udec_(scratchFirstData), ")", zstr_(@cNeedsTailNotPass))
 
-    ' Test 5: Normal write after forced error succeeds
-    utils.startTest(@"Normal write after forced error succeeds")
-    sd.clearTestErrors()
-    sd.deleteFile(@crcFile2)
-    bytesRead := 0                                                              ' Zeroed: the checks below run on the skip path too
-    bytesWritten := 0                                                           ' Zeroed: the checks below run on the skip path too
-    handle := sd.createFileNew(@crcFile2)
-    if handle >= 0
+    ' Test 5: Normal write after forced error succeeds. The forced error is armed and consumed by
+    ' one raw write, the hook is cleared, and the next raw write must land: its status, the hook
+    ' state and the sector's content are all read back. The first write's own status is not
+    ' scored: whether a corrupted CRC is refused is the card's property (test 4 prints it).
+    if bScratchOk
+        utils.startTest(@"Normal write after forced error succeeds")
+        utils.setCheckCountPerTest(5)
+        sd.clearTestErrors()
+        utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $11)
+        sd.setTestForceWriteError(1)
+        sd.writeSectorRaw(CRC_SCRATCH_SEC, @writeBuffer)
+        errCount := sd.getTestErrorCount()
+        debug(zstr_(@cForcedWriteHook), " ", udec_(errCount), " time(s)")
+        utils.evaluateSubValue(errCount, @"the forced error happened: the hook corrupted exactly one attempt", 1)
+        sd.clearTestErrors()
         utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $77)
-        bytesWritten := sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
-        sd.closeFileHandle(handle)
-    debug("  bytesWritten=", sdec_(bytesWritten))
-    ' Verify data was written correctly by reading back
-    bytesRead := 0                                                              ' Zeroed: the checks below run on the skip path too
-    handle := sd.openFileRead(@crcFile2)
-    if handle >= 0
+        writeStatus := sd.writeSectorRaw(CRC_SCRATCH_SEC, @writeBuffer)
+        errCount := sd.getTestErrorCount()
         bytefill(@readBuffer, 0, BUFFER_SIZE)
         utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
+        readStatus := sd.readSectorRaw(CRC_SCRATCH_SEC, @readBuffer)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        sd.closeFileHandle(handle)
-    bPatternOk := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $77)
-    utils.evaluateBool(bPatternOk, @"write data verified", true)
+        bPatternOk := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $77)
+        debug("  normal write status=", sdec_(writeStatus), " hook count=", udec_(errCount), " read-back status=", sdec_(readStatus), " pattern intact=", sdec_(bPatternOk), " (-1 = yes)")
+        utils.evaluateSubValue(writeStatus, @"the normal write succeeds (status SUCCESS)", sd.SUCCESS)
+        utils.evaluateSubValue(errCount, @"the normal write was not corrupted: hook count 0", 0)
+        utils.evaluateSubValue(readStatus, @"read-back succeeds (status SUCCESS)", sd.SUCCESS)
+        utils.evaluateSubBool(bPatternOk, @"write data verified (all 512 bytes carry the $77 pattern)", true)
+        utils.showSubTestResults()
+    else
+        debug(zstr_(@cSkipNormalWrite), " ", udec_(CRC_SCRATCH_SEC), " ", zstr_(@cInDataArea), " ", udec_(scratchFirstData), ")", zstr_(@cNeedsTailNotPass))
 
     ' ======================================================================
     ' TEST GROUP: Test Hook State Management
     ' ======================================================================
     utils.startTestGroup(@"Test Hook State Management")
 
-    ' Test 6: clearTestErrors resets all injection state
+    ' Test 6: clearTestErrors resets all injection state. Both hooks are armed, then cleared; a
+    ' raw read and a raw write then run the paths the hooks sit on, and only afterwards is the
+    ' injection count read: a clear that failed would have corrupted one of them and counted it.
     utils.startTest(@"clearTestErrors resets all injection state")
-    utils.setCheckCountPerTest(3)
-    ' Arm both hooks
+    utils.setCheckCountPerTest(bScratchOk ? 3 : 2)
     sd.setTestForceReadError(5)
     sd.setTestForceWriteError(1)
-    ' Now clear
     sd.clearTestErrors()
+    utils.initGuard(@readBuffer_guard)
+    readStatus := sd.readSectorRaw(0, @readBuffer)
+    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+    utils.evaluateSubValue(readStatus, @"read after clear succeeds (status SUCCESS)", sd.SUCCESS)
+    writeStatus := sd.SUCCESS                                                   ' stays SUCCESS on the skip path
+    if bScratchOk
+        utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $22)
+        writeStatus := sd.writeSectorRaw(CRC_SCRATCH_SEC, @writeBuffer)
+        utils.evaluateSubValue(writeStatus, @"write after clear succeeds (status SUCCESS)", sd.SUCCESS)
+    else
+        debug(zstr_(@cSkipWriteHalf), " ", udec_(CRC_SCRATCH_SEC), " ", zstr_(@cInDataArea), " ", udec_(scratchFirstData), ")", zstr_(@cNeedsTailNotPass))
     errCount := sd.getTestErrorCount()
-    utils.evaluateSubValue(errCount, @"error count == 0", 0)
-    ' Verify read works normally
-    bytesRead := 0                                                              ' Zeroed: the checks below run on the skip path too
-    handle := sd.openFileRead(@crcFile1)
-    if handle >= 0
-        bytefill(@readBuffer, 0, BUFFER_SIZE)
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        sd.closeFileHandle(handle)
-    utils.evaluateSubValue(bytesRead, @"read returns 512", BUFFER_SIZE)
-    bPatternOk := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $42)
-    utils.evaluateSubBool(bPatternOk, @"data correct after clear", true)
+    debug("  read status=", sdec_(readStatus), " write status=", sdec_(writeStatus), " injections counted=", udec_(errCount))
+    utils.evaluateSubValue(errCount, @"no injection fired after the clear: error count 0", 0)
     utils.showSubTestResults()
 
     ' ======================================================================
@@ -576,7 +631,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     utils.checkGuard(@mbBuffer_guard, @"mbBuffer guard")
     errCount := sd.getTestErrorCount()
     failPath := sd.getLastCMD18FailPath()
-    debug("  readStatus=", sdec_(readStatus), " lastRawSectorCount=", udec_(sd.lastRawSectorCount()), " errCount=", udec_(errCount), " failPath=", udec_(failPath))
+    debug("  readStatus=", sdec_(readStatus), " ", zstr_(@cLastRawSectorCount), "=", udec_(sd.lastRawSectorCount()), " errCount=", udec_(errCount), " failPath=", udec_(failPath))
     utils.evaluateSubValue(errCount, @"injection fired inside the CMD18 stream", 1)
     utils.evaluateSubValue(readStatus, @"reports the failure status (E_CRC_ERROR)", sd.E_CRC_ERROR)
     utils.evaluateSubValue(failPath, @"CMD18 fail path 7 (data CRC mismatch)", 7)
@@ -592,13 +647,22 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
 
     ' Test 8: the stream recovers -- the same range reads clean once disarmed
     utils.startTest(@"Multi-block read recovers after an injected mismatch")
+    utils.setCheckCountPerTest(4)
     sd.clearTestErrors()
     bytefill(@mbBuffer, $00, MB_COUNT * BUFFER_SIZE)
     utils.initGuard(@mbBuffer_guard)
     readStatus := sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer)
     utils.checkGuard(@mbBuffer_guard, @"mbBuffer guard")
-    debug("  readStatus=", sdec_(readStatus))
-    utils.evaluateSingleValue(readStatus, @"read succeeds after disarming (status SUCCESS)", sd.SUCCESS)
+    ' The sector the previous test made fail, read on its own through the single-block path
+    ' as the reference for what the stream must now have delivered at that position.
+    bytefill(@readBuffer, 0, BUFFER_SIZE)
+    mbCaptureStatus := sd.readSectorRaw(MB_START + MB_FAIL_OFF, @readBuffer)
+    debug("  readStatus=", sdec_(readStatus), " ", zstr_(@cLastRawSectorCount), "=", udec_(sd.lastRawSectorCount()), " (expected ", udec_(MB_COUNT), ") ", zstr_(@cReferenceReadStatus), "=", sdec_(mbCaptureStatus))
+    utils.evaluateSubValue(readStatus, @"read succeeds after disarming (status SUCCESS)", sd.SUCCESS)
+    utils.evaluateSubValue(sd.lastRawSectorCount(), @"every requested sector validated", MB_COUNT)
+    utils.evaluateSubValue(mbCaptureStatus, @"the reference read of the sector that failed before succeeds", sd.SUCCESS)
+    utils.evaluateSubValue(firstDifference(@mbBuffer + MB_FAIL_OFF * BUFFER_SIZE, @readBuffer, BUFFER_SIZE), @"the stream delivered that sector's content (first differing offset, -1 = none)", -1)
+    utils.showSubTestResults()
 
     ' ======================================================================
     ' TEST GROUP: Register CRC
@@ -620,15 +684,21 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
 
     ' Test 10: one corrupt register CRC is recovered by the retry
     utils.startTest(@"Register read recovers from a single CRC mismatch")
-    utils.setCheckCountPerTest(2)
+    utils.setCheckCountPerTest(4)
     sd.clearTestErrors()
+    ' The card's CID read clean, as the reference: a retry that returned SUCCESS without the
+    ' register's bytes would otherwise pass.
+    bytefill(@vecBuffer, $00, 16)
+    regCaptureStatus := sd.readCIDRaw(@vecBuffer)
     bytefill(@cidBuffer, $00, 16)
     sd.setTestForceRegisterCrcError(1)
     status := sd.readCIDRaw(@cidBuffer)
     errCount := sd.getTestErrorCount()
-    debug("  status=", sdec_(status), " errCount=", udec_(errCount))
+    debug("  reference status=", sdec_(regCaptureStatus), " status=", sdec_(status), " errCount=", udec_(errCount))
+    utils.evaluateSubValue(regCaptureStatus, @"the clean reference read succeeds", sd.SUCCESS)
     utils.evaluateSubValue(status, @"read succeeds on the retry", sd.SUCCESS)
     utils.evaluateSubValue(errCount, @"exactly one attempt was corrupted", 1)
+    utils.evaluateSubValue(firstDifference(@cidBuffer, @vecBuffer, 16), @"the retry delivered the same 16 CID bytes (first differing offset, -1 = none)", -1)
     utils.showSubTestResults()
 
     ' Test 11: every attempt corrupt -- the caller is told, rather than handed
@@ -664,13 +734,17 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     ' and it holds on both card classes.
     utils.startTest(@"Probe CRC mismatch does not leave sector 0 cached")
     if bDummyCrcCard
-        utils.setCheckCountPerTest(1)
-    else
         utils.setCheckCountPerTest(2)
+    else
+        utils.setCheckCountPerTest(3)
     sd.unmount()
+    sd.clearTestErrors()
     sd.setTestForceProbeCrcMismatch(true)
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    debug("  remount status=", sdec_(status))
+    errCount := sd.getTestErrorCount()
+    debug("  remount status=", sdec_(status), " forced probe mismatches counted=", udec_(errCount))
+    ' The arm ran: a probe that found no start token skips itself and passes everything below.
+    utils.evaluateSubValue(errCount, @"the probe's mismatch arm was forced exactly once", 1)
     utils.evaluateSubBool(status <> sd.E_NOT_FAT32, @"the probe's zeroed buffer was not served as the MBR", true)
     ifnot bDummyCrcCard
         ' On a CW_NO_DATA_CRC card the forced non-placeholder mismatch also
@@ -740,7 +814,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     probeCode := sd.getCommandCRCProbe()
     probeCodeUnforced := probeCode                                              ' what THIS card does, for the one-shot check in test 20
-    debug("  [card] command-CRC probe=", udec_(probeCode), " capabilities=", uhex_byte_(sd.cardCapabilities()), " warnings=", uhex_byte_(sd.cardWarnings()))
+    debug(zstr_(@cCardProbe), "=", udec_(probeCode), " capabilities=", uhex_byte_(sd.cardCapabilities()), " warnings=", uhex_byte_(sd.cardWarnings()))
     utils.startTest(@"Probe reaches a verdict and leaves a usable card")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubBool(probeCode <> sd.CRCP_NOT_RUN, @"probe ran during init", true)
@@ -993,8 +1067,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     ' passes there, because the card ignores the orphaned block; the sector is safe either
     ' way, which is the point of suppressing. A driver that does not re-send fails the
     ' one-refusal limb: it reads -5, 0 re-sends and $A5.
-    cardSectors := sd.cardSizeSectors()
-    if cardSectors > CRC_SCRATCH_SEC
+    if bScratchOk
         utils.startTest(@"A CMD24 refused on its CRC is re-sent, and refused every time leaves the sector unchanged")
         utils.setCheckCountPerTest(7)
         sd.clearTestErrors()
@@ -1013,7 +1086,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
         bytefill(@readBuffer, 0, BUFFER_SIZE)
         sd.readSectorRaw(CRC_SCRATCH_SEC, @readBuffer)
         bPatternOk := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $A5)
-        debug("  [cmd24-refused every attempt] status=", sdec_(status), " re-sends=", udec_(retryAfter - retryBefore), " seed kept=", sdec_(bPatternOk))
+        debug(zstr_(@cCmd24EveryAttempt), "=", sdec_(status), " re-sends=", udec_(retryAfter - retryBefore), " seed kept=", sdec_(bPatternOk))
         utils.evaluateSubValue(status, @"refused every attempt: write refused, not reported as done", sd.E_WRITE_REJECTED)
         utils.evaluateSubValue(retryAfter - retryBefore, @"refused every attempt: MAX_WRITE_CRC_RETRIES - 1 re-sends counted", sd.MAX_WRITE_CRC_RETRIES - 1)
         utils.evaluateSubBool(bPatternOk, @"refused every attempt: the card still holds the seed pattern", true)
@@ -1028,13 +1101,13 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
         bytefill(@readBuffer, 0, BUFFER_SIZE)
         sd.readSectorRaw(CRC_SCRATCH_SEC, @readBuffer)                          ' a raw read re-reads the card -- the tag is invalidated first
         bPatternOk := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $5A)
-        debug("  [cmd24-refused once] status=", sdec_(status), " re-sends=", udec_(retryAfter - retryBefore), " new block stored=", sdec_(bPatternOk))
+        debug(zstr_(@cCmd24Once), "=", sdec_(status), " re-sends=", udec_(retryAfter - retryBefore), " ", zstr_(@cNewBlockStored), "=", sdec_(bPatternOk))
         utils.evaluateSubValue(status, @"refused once: the re-send landed -- status 0", sd.SUCCESS)
         utils.evaluateSubValue(retryAfter - retryBefore, @"refused once: exactly one re-send counted", 1)
         utils.evaluateSubBool(bPatternOk, @"refused once: the card holds the block as written", true)
         utils.showSubTestResults()
     else
-        debug("  [skip] card has ", udec_(cardSectors), " sectors; the CMD24-refusal test needs > ", udec_(CRC_SCRATCH_SEC), " -- NOT RUN, and that is UNKNOWN rather than a pass")
+        debug(zstr_(@cSkipCmd24), " ", udec_(CRC_SCRATCH_SEC), " ", zstr_(@cInDataArea), " ", udec_(scratchFirstData), ")", zstr_(@cNeedsTailRatherThan))
 
     ' Test 24: the same discarded-R1 defect, wider than CRC. readSector sent
     ' CMD17 and looked only at whether an R1 arrived, never at what it said, so
@@ -1101,10 +1174,16 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     ' EXPECT THIS ONE TO BE SLOW: the forced rejection walks the half-period
     ' ladder to 32 and leaves the driver at the bottom of it until the remount.
     utils.startTest(@"An exhausted SPI-ceiling probe leaves no rejected bytes cached")
-    utils.setCheckCountPerTest(2)
+    utils.setCheckCountPerTest(3)
     sd.unmount()
+    sd.clearTestErrors()                                                        ' also disarms the one-shot flags, so it comes before the arming
     sd.setTestForceSpiCeilingFail(true)
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    errCount := sd.getTestErrorCount()
+    ' The number of rejected samples depends on how far up the half-period ladder the probe
+    ' walked (it counts one per sample), so the card-independent fact is that it rejected some.
+    debug("  mount status=", sdec_(status), " rejected samples counted=", udec_(errCount))
+    utils.evaluateSubBool(errCount > 0, @"the probe ran and rejected samples (count above 0)", true)
     utils.evaluateSubValue(status, @"mount succeeds -- sector 0 was re-read from the card", 0)
     sd.unmount()
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
@@ -1164,11 +1243,11 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     utils.setCheckCountPerTest(4)
     sd.clearTestErrors()
     sd.setCmd23SupportOverride(1)
-    bCmd23Before := sd.getCmd23Supported()                                      ' what the probe decided, before the abort
+    bCmd23Before := sd.getCmd23Supported()                                      ' the override's value, before the abort
     bytefill(@mbBuffer, $00, MB_COUNT * BUFFER_SIZE)
     sd.setTestFailSector(MB_START + MB_FAIL_OFF, sd.TF_READ)
     readStatus := sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer)                   ' status, not count (v1.8.0)
-    utils.evaluateSubBool(readStatus <> sd.SUCCESS, @"the abort happened -- failure status returned", true)
+    utils.evaluateSubValue(readStatus, @"the abort happened -- the injected CRC mismatch is reported as E_CRC_ERROR", sd.E_CRC_ERROR)
     utils.evaluateSubValue(sd.getCmd23Supported(), @"CMD23 support unchanged by our own abort", bCmd23Before)
     utils.evaluateSubBool(((sd.cardCapabilities() & sd.CC_CMD23_SUPPORTED) <> 0) == ((sd.getCmd23Supported()) <> 0), @"published capability agrees with the flag", true)
     ' *** DISARM BEFORE THE RE-READ. *** This last check asks whether the BUS
@@ -1208,7 +1287,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     ' not retried (TD-011) -- so $0D is the token that still reaches the caller. What it
     ' cannot prove is what that arm does to a card genuinely left programming by a real
     ' $0D -- the case the busy wait exists for. That remains untested by anything we own.
-    if cardSectors > CRC_SCRATCH_SEC
+    if bScratchOk
         utils.startTest(@"A rejected data response leaves the card usable")
         utils.setCheckCountPerTest(3)
         sd.clearTestErrors()
@@ -1221,14 +1300,12 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
         utils.evaluateSubValue(sd.writeSectorRaw(CRC_SCRATCH_SEC, @writeBuffer), @"and a normal write succeeds afterwards", 0)
         utils.showSubTestResults()
     else
-        debug("  [skip] the data-response rejection test needs > ", udec_(CRC_SCRATCH_SEC), " sectors -- NOT RUN, which is UNKNOWN and not a pass")
+        debug(zstr_(@cSkipDataResp), " ", udec_(CRC_SCRATCH_SEC), " ", zstr_(@cInDataArea), " ", udec_(scratchFirstData), ")", zstr_(@cNeedsTailNotPass))
 
     ' ======================================================================
     ' Cleanup and Summary
     ' ======================================================================
     sd.clearTestErrors()
-    sd.deleteFile(@crcFile1)
-    sd.deleteFile(@crcFile2)
 
     debug(" ")
 
@@ -1297,7 +1374,67 @@ PRI measureWriteCrcLimb(pLimbLabel, seedStart, badStart, badAttempts) : hookFire
     else
         pVerdict := @"the sector holds NEITHER pattern -- copy this line verbatim"
 
-    debug("  [write-crc ", zstr_(pLimbLabel), "] seed write=", sdec_(seedStatus), " | bad-CRC write: status=", sdec_(writeStatus), " last token=", uhex_byte_(diagToken), " diag=", udec_(diagCode), " R1=", uhex_byte_(diagR1), " sector=", udec_(diagSector), " hook fired=", udec_(hookFired), " re-sends=", udec_(retryDelta), " | read-back status=", sdec_(readStatus), ": ", udec_(matchesBad), " bytes as written, ", udec_(matchesSeed), " as seeded -> ", zstr_(pVerdict))
+    debug("  [write-crc ", zstr_(pLimbLabel), "] seed write=", sdec_(seedStatus), " ", zstr_(@cBadCrcWriteStatus), "=", sdec_(writeStatus), " last token=", uhex_byte_(diagToken), " diag=", udec_(diagCode), " R1=", uhex_byte_(diagR1), " sector=", udec_(diagSector), " hook fired=", udec_(hookFired), " re-sends=", udec_(retryDelta), " ", zstr_(@cReadBackStatus), "=", sdec_(readStatus), ": ", udec_(matchesBad), " ", zstr_(@cBytesAsWritten), " ", udec_(matchesSeed), " as seeded -> ", zstr_(pVerdict))
+
+PRI scratchSectorUsable(pWorkBuffer, scratchLba) : bUsable | vbrSec, fatSec, dataSec, volEnd, secPerClus, clstr, cellSec, cellValue
+' Report whether one sector lies in the data area of the volume on the card, inside the volume,
+' on a cluster whose FAT cell reads free. Reads only, raw, from the card's own boot records;
+' sets scratchFirstData to the first data sector it found, and prints the reason on a refusal.
+'
+' @param pWorkBuffer - pointer to a 512-byte buffer the reads may overwrite
+' @param scratchLba - the sector the suite will write
+' @returns bUsable - TRUE when the sector is in the data area, inside the volume, on a free cluster
+' @local vbrSec - First sector of the volume, from the MBR's first partition entry
+' @local fatSec - First sector of FAT1
+' @local dataSec - First sector of the data area (cluster 2)
+' @local volEnd - First sector past the volume
+' @local secPerClus - Sectors per cluster
+' @local clstr - Cluster holding scratchLba
+' @local cellSec - FAT1 sector holding that cluster's cell
+' @local cellValue - The cell's 28-bit value; 0 means free
+
+    bUsable := false
+    scratchFirstData := 0
+    if sd.readSectorRaw(0, pWorkBuffer) <> sd.SUCCESS
+        debug(zstr_(@cGateMbr))
+    else
+        vbrSec := utils.rd32(pWorkBuffer, sd.MBR_PART_LBA_OFFSET)
+        if sd.readSectorRaw(vbrSec, pWorkBuffer) <> sd.SUCCESS
+            debug(zstr_(@cGateBootAt), " ", udec_(vbrSec), " ", zstr_(@cCouldNotBeRead))
+        else
+            secPerClus := BYTE[pWorkBuffer + BPB_SEC_PER_CLUS_OFFSET]
+            fatSec := vbrSec + utils.rd16(pWorkBuffer, BPB_RESERVED_OFFSET)
+            dataSec := fatSec + sd.EXPECTED_FAT_COUNT * utils.rd32(pWorkBuffer, BPB_FAT_SECTORS_OFFSET)
+            volEnd := vbrSec + utils.rd32(pWorkBuffer, BPB_TOTSEC32_OFFSET)
+            scratchFirstData := dataSec
+            if secPerClus == 0 or scratchLba +< dataSec or scratchLba +>= volEnd
+                debug("  scratch gate: LBA ", udec_(scratchLba), " ", zstr_(@cNotInsideData), " ", udec_(dataSec), ",", zstr_(@cVolumeEndsAt), " ", udec_(volEnd), ",", zstr_(@cSectorsPerCluster), " ", udec_(secPerClus))
+            else
+                clstr := (scratchLba - dataSec) / secPerClus + sd.ROOT_CLUSTER
+                cellSec := fatSec + clstr / sd.FAT_ENTRIES_PER_SECTOR
+                if sd.readSectorRaw(cellSec, pWorkBuffer) <> sd.SUCCESS
+                    debug(zstr_(@cGateFatSector), " ", udec_(cellSec), " ", zstr_(@cCouldNotBeRead))
+                else
+                    cellValue := utils.rd32(pWorkBuffer, (clstr // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES) & sd.FAT32_ENTRY_MASK
+                    if cellValue <> 0
+                        debug("  scratch gate: cluster ", udec_(clstr), " holds LBA ", udec_(scratchLba), " ", zstr_(@cButItsFatCell), " ", uhex_long_(cellValue), " ", zstr_(@cNotFreeFirstData), " ", udec_(dataSec))
+                    else
+                        bUsable := true
+
+PRI firstDifference(pFirst, pSecond, length) : offset | byteIdx
+' Find where two byte ranges first differ, without printing or scoring.
+'
+' @param pFirst - pointer to the first range
+' @param pSecond - pointer to the second range
+' @param length - number of bytes to compare
+' @returns offset - byte offset of the first difference, -1 when the ranges are identical
+' @local byteIdx - Byte offset being compared
+
+    offset := -1
+    repeat byteIdx from 0 to length - 1
+        if BYTE[pFirst][byteIdx] <> BYTE[pSecond][byteIdx]
+            offset := byteIdx
+            quit
 
 con { license }
 
