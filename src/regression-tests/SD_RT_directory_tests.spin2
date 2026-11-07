@@ -1322,7 +1322,7 @@ PRI runManyFilesGroup() | handle, status, idx, pEntry, fileCount, bAllCreated, b
     sd.changeDirectory(@"/")
     sd.deleteFile(@deepDir1)
 
-PRI runStaleClusterGroup() | handle, status, idx, pEntry, fileCount, secPerClus, recycledClstr, staleSec, staleSecEnd, dotClstr, deleteFails, bEntered, bAllCreated, bZero, bContent
+PRI runStaleClusterGroup() | handle, writeStatus, closeStatus, status, idx, pEntry, fileCount, secPerClus, recycledClstr, staleSec, staleSecEnd, dotClstr, deleteFails, bEntered, bAllCreated, bZero, bContent
 ' One test group, the regression for the stale directory cluster bug: newDirectory() must zero
 ' the new directory's data cluster, so that bytes left in it by a file that was deleted do not
 ' read as directory entries. The group makes sure the directory is given a cluster that holds
@@ -1401,10 +1401,14 @@ PRI runStaleClusterGroup() | handle, status, idx, pEntry, fileCount, secPerClus,
             buildStaleFileName(idx)
             handle := sd.createFileNew(@staleGenName)
             if handle >= 0
-                sd.writeHandle(handle, @staleGenName, strsize(@staleGenName))
-                sd.closeFileHandle(handle)
+                writeStatus := sd.writeHandle(handle, @staleGenName, strsize(@staleGenName))
+                if writeStatus <> strsize(@staleGenName)
+                    debug("  STALE file ", udec_(idx), ": writeHandle() returned ", sdec_(writeStatus))
+                closeStatus := sd.closeFileHandle(handle)
+                if closeStatus <> sd.SUCCESS
+                    debug("  STALE file ", udec_(idx), ": closeFileHandle() returned ", sdec_(closeStatus))
             else
-                debug(zstr_(@rCreateFailedST), "R", udec_(idx))
+                debug(zstr_(@rCreateFailedST), "R", udec_(idx), ": createFileNew() returned ", sdec_(handle))
                 bAllCreated := false
                 quit
     utils.evaluateSubBool(bAllCreated, @"create 20 files", true)
@@ -4441,18 +4445,26 @@ PRI buildShort(pSfn)
     bytemove(@lfEntryBuf, pSfn, sd.SFN_TOTAL_LEN)
     BYTE[@lfEntryBuf + sd.DE_ATTR_OFFSET] := sd.ATTR_ARCHIVE
 
-PRI plantEntry(sector, ofs, pEntry) : bOk
-' Write one 32-byte entry into a directory sector, raw.
+PRI plantEntry(sector, ofs, pEntry) : bOk | status
+' Write one 32-byte entry into a directory sector, raw. A step that does not succeed prints
+' the sector and its status.
 '
 ' @param sector - The directory sector
 ' @param ofs - Byte offset of the slot within the sector
 ' @param pEntry - The 32 bytes
 ' @returns bOk - TRUE when the sector was read and written
+' @local status - Status of the read, then of the write
 
     bOk := false
-    if sd.readSectorRaw(sector, @dirSectorBuf) == sd.SUCCESS
+    status := sd.readSectorRaw(sector, @dirSectorBuf)
+    if status == sd.SUCCESS
         bytemove(@dirSectorBuf + ofs, pEntry, sd.DIR_ENTRY_SIZE)
-        bOk := (writeDataSector(sector, @dirSectorBuf) == sd.SUCCESS)
+        status := writeDataSector(sector, @dirSectorBuf)
+        bOk := (status == sd.SUCCESS)
+        ifnot bOk
+            debug("  plantEntry: sector ", udec_(sector), " write status ", sdec_(status))
+    else
+        debug("  plantEntry: sector ", udec_(sector), " read status ", sdec_(status))
 
 PRI plantSet(dirSec, slot, ordA, ordB, chkAdj, pSfn, bShort) : bOk | chk
 ' Plant a two-entry long-name set at slot and slot + 1 of a directory (slot counts from the

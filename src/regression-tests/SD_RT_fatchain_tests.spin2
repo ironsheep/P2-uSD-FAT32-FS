@@ -518,11 +518,17 @@ PRI runTests() | status, handle, secPerClus, clusterBytes, freeSec, freeClus, ne
         ' The file's first sector straight from the card: the 100 bytes written first and the 50 appended after
         startClus := findStartCluster(@fcFileB83)
         if startClus +>= sd.ROOT_CLUSTER AND startClus +<= geoTotalClus + 1
-            if sd.readSectorRaw(geoDataSec + (startClus - sd.ROOT_CLUSTER) * geoSecPerClus, @rBuf) == sd.SUCCESS
+            status := sd.readSectorRaw(geoDataSec + (startClus - sd.ROOT_CLUSTER) * geoSecPerClus, @rBuf)
+            if status == sd.SUCCESS
                 rawFirstOk := utils.verifyBufferValue(@rBuf, B_LEAD_BYTES, B_LEAD) and utils.verifyBufferValue(@rBuf + B_LEAD_BYTES, B_APPEND_BYTES, B_APPEND)
 
         ifnot rawFirstOk
-            debug("  first sector on the card, cluster ", udec_(startClus), ": byte 0 ", uhex_byte_(rBuf[0]), " (expected ", uhex_byte_(B_LEAD), "), byte ", udec_(B_LEAD_BYTES), " ", uhex_byte_(rBuf[B_LEAD_BYTES]), " (expected ", uhex_byte_(B_APPEND), ")")
+            ifnot (startClus +>= sd.ROOT_CLUSTER AND startClus +<= geoTotalClus + 1)
+                debug("  first sector on the card: start cluster ", udec_(startClus), " is outside the volume, no read made")
+            elseif status <> sd.SUCCESS
+                debug("  first sector on the card, cluster ", udec_(startClus), ": raw read status ", sdec_(status))
+            else
+                debug("  first sector on the card, cluster ", udec_(startClus), ": byte 0 ", uhex_byte_(rBuf[0]), " (expected ", uhex_byte_(B_LEAD), "), byte ", udec_(B_LEAD_BYTES), " ", uhex_byte_(rBuf[B_LEAD_BYTES]), " (expected ", uhex_byte_(B_APPEND), ")")
         utils.evaluateSubBool(setupOk, @"SETUP: lead-plus-append fixture written", true)
         utils.evaluateSubBool(leadingOk, @"leading 100 bytes intact (not zero-filled)", true)
         utils.evaluateSubBool(appendOk, @"appended 50 bytes correct", true)
@@ -1106,18 +1112,23 @@ PRI restoreChainImages() : bRestored | status, fatSector, fat2Sector
     fat2Sector := geoFat2Sec + geoFirstClus / sd.FAT_ENTRIES_PER_SECTOR
 
     status := writeGuarded(geoFatSec, @saveFat0)
+    noteWrite(@"restore write FAT1 head", geoFatSec, status)
     if status == sd.SUCCESS
         status := writeGuarded(geoFat2Sec, @saveFat20)
+        noteWrite(@"restore write FAT2 head", geoFat2Sec, status)
     if status == sd.SUCCESS
         status := writeGuarded(fatSector, @saveFat)
+        noteWrite(@"restore write FAT1 cell sector", fatSector, status)
     if status == sd.SUCCESS
         status := writeGuarded(fat2Sector, @saveFat2)
+        noteWrite(@"restore write FAT2 cell sector", fat2Sector, status)
     if status == sd.SUCCESS
         status := writeGuarded(geoEntrySec, @saveDir)
+        noteWrite(@"restore write directory", geoEntrySec, status)
 
     bRestored := (status == sd.SUCCESS)
     if bRestored
-        bRestored := sectorIs(geoFatSec, @saveFat0) AND sectorIs(geoFat2Sec, @saveFat20) AND sectorIs(fatSector, @saveFat) AND sectorIs(fat2Sector, @saveFat2) AND sectorIs(geoEntrySec, @saveDir)
+        bRestored := sectorIsNoted(@"read-back FAT1 head", geoFatSec, @saveFat0) AND sectorIsNoted(@"read-back FAT2 head", geoFat2Sec, @saveFat20) AND sectorIsNoted(@"read-back FAT1 cell sector", fatSector, @saveFat) AND sectorIsNoted(@"read-back FAT2 cell sector", fat2Sector, @saveFat2) AND sectorIsNoted(@"read-back directory", geoEntrySec, @saveDir)
 
 PRI buildChainFixture() : bOk | handle, secIdx, written, status
 ' Create the two-cluster fixture file (one cluster and one more sector of data), find its
@@ -1237,11 +1248,20 @@ PRI totalClustersGroup() | status, padCell, spare, padOfs, padSector, pad2Sector
     utils.startTest(@"allocator ignores a next-free hint past the last cluster")
     utils.setCheckCountPerTest(5)
     bCaptured := false
-    bOk := (sd.unmount() == sd.SUCCESS)
+    status := sd.unmount()
+    bOk := noteStep(@"hint plant: unmount", status)
     if bOk
-        bOk := (sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS)
+        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        bOk := noteStep(@"hint plant: initCardOnly", status)
     if bOk
-        bOk := (sd.readSectorRaw(fsiSector, @saveFsi) == sd.SUCCESS) AND (sd.readSectorRaw(padSector, @savePad) == sd.SUCCESS) AND (sd.readSectorRaw(pad2Sector, @savePad2) == sd.SUCCESS)
+        status := sd.readSectorRaw(fsiSector, @saveFsi)
+        bOk := noteStep(@"hint plant: read FSInfo", status)
+    if bOk
+        status := sd.readSectorRaw(padSector, @savePad)
+        bOk := noteStep(@"hint plant: read padding sector", status)
+    if bOk
+        status := sd.readSectorRaw(pad2Sector, @savePad2)
+        bOk := noteStep(@"hint plant: read second padding sector", status)
         bCaptured := bOk
     if bOk
         bytemove(@planBuf, @saveFsi, sd.SECTOR_SIZE)
@@ -1251,9 +1271,13 @@ PRI totalClustersGroup() | status, padCell, spare, padOfs, padSector, pad2Sector
         utils.wr32(@planBuf, FSI_NEXT_FREE_OFS, padCell)      ' names the first cell past the last cluster
         bytemove(@planBuf2, @savePad, sd.SECTOR_SIZE)
         utils.wr32(@planBuf2, padOfs, 0)                      ' ... and that cell reads free
-        bOk := (writeGuarded(fsiSector, @planBuf) == sd.SUCCESS) AND (writeGuarded(padSector, @planBuf2) == sd.SUCCESS)
+        status := writeGuarded(fsiSector, @planBuf)
+        bOk := noteStep(@"hint plant: write FSInfo", status)
     if bOk
-        bOk := sectorIs(fsiSector, @planBuf) AND sectorIs(padSector, @planBuf2)
+        status := writeGuarded(padSector, @planBuf2)
+        bOk := noteStep(@"hint plant: write padding sector", status)
+    if bOk
+        bOk := sectorIsNoted(@"hint plant: read-back FSInfo", fsiSector, @planBuf) AND sectorIsNoted(@"hint plant: read-back padding sector", padSector, @planBuf2)
     utils.evaluateSubBool(bOk, @"hint past the last cluster and a free cell there planted", true)
 
     startClstr := 0
@@ -1854,6 +1878,51 @@ PRI sectorIs(sector, pExpected) : bSame
     bSame := (sd.readSectorRaw(sector, @scratch) == sd.SUCCESS)
     if bSame
         bSame := utils.bytesEqual(@scratch, pExpected, sd.SECTOR_SIZE)
+
+PRI sectorIsNoted(pStep, sector, pExpected) : bSame | status, ofs
+' Read a sector raw and compare it with an image, as sectorIs() does; on a failure print the
+' step, the sector and what failed: the read's status, or the first differing byte.
+'
+' @param pStep - Pointer to the name of the step
+' @param sector - Absolute sector to read
+' @param pExpected - Pointer to the 512 bytes it must hold
+' @returns bSame - TRUE when the read succeeded and every byte matches
+' @local status - Status of the raw read
+' @local ofs - Offset of the first differing byte
+
+    status := sd.readSectorRaw(sector, @scratch)
+    if status <> sd.SUCCESS
+        debug("  ", zstr_(pStep), ": sector ", udec_(sector), " read status ", sdec_(status))
+        return false
+    bSame := utils.bytesEqual(@scratch, pExpected, sd.SECTOR_SIZE)
+    ifnot bSame
+        repeat ofs from 0 to sd.SECTOR_SIZE - 1
+            if BYTE[@scratch + ofs] <> BYTE[pExpected + ofs]
+                quit
+        debug("  ", zstr_(pStep), ": sector ", udec_(sector), " differs at offset ", udec_(ofs), ": expected ", uhex_byte_(BYTE[pExpected + ofs]), ", got ", uhex_byte_(BYTE[@scratch + ofs]))
+
+PRI noteStep(pStep, status) : bOk
+' Print a step's name and status when it did not succeed.
+'
+' @param pStep - Pointer to the name of the step
+' @param status - The step's status
+' @returns bOk - TRUE when the step succeeded
+
+    bOk := (status == sd.SUCCESS)
+    ifnot bOk
+        debug("  ", zstr_(pStep), ": status ", sdec_(status))
+
+PRI noteWrite(pStep, sector, status) : bOk
+' Print a raw write's step, sector and status when it did not succeed.
+'
+' @param pStep - Pointer to the name of the step
+' @param sector - Absolute sector written
+' @param status - The write's status
+' @returns bOk - TRUE when the write succeeded
+
+    bOk := (status == sd.SUCCESS)
+    ifnot bOk
+        debug("  ", zstr_(pStep), ": sector ", udec_(sector), " write status ", sdec_(status))
 
 PRI sectorHeadIs(sector, pExpected) : bSame
 ' Read a sector raw and compare its first two FAT cells (FAT[0] and FAT[1]) with an image.

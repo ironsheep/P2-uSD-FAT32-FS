@@ -97,6 +97,8 @@ CON
      BPB_ROOT_CLUSTER_OFFSET = $2C       ' LONG: first cluster of the root directory
      SECTORS_PER_CLUSTER_MAX = 128       ' FAT32 allows 1, 2, 4 ... 128
 
+     RAW_VIEW_LIMIT    = 4       ' mismatches per run that also print the card's own byte
+
 ' Enable raw sector access for the geometry and directory-entry checks
 ' Uncomment SD_INCLUDE_STACK_CHECK to measure worker cog stack depth
 #ifdef __SPINTOOLS__
@@ -113,6 +115,7 @@ CON
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
+    map   : "isp_rt_filemap"                    ' offset-to-sector lookup by raw reads
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
 
 DAT
@@ -132,6 +135,17 @@ testCluster     BYTE    "RTCLUST.BIN", 0
 
 ' The 11-byte on-disk form of testPattern's name, as a directory entry stores it
 sfnPattern      BYTE    "RTPATTRNBIN"
+
+' The same form for the stamped fixtures, which the raw view of a mismatch looks up by name
+sfnLarge        BYTE    "RTLARGE BIN", 0
+sfnBoundary     BYTE    "RTBOUND BIN", 0
+sfnLarge128     BYTE    "RTLG128 BIN", 0
+sfnLarge256     BYTE    "RTLG256 BIN", 0
+sfnCluster      BYTE    "RTCLUST BIN", 0
+
+' Mismatches whose sector has been read raw and printed so far in this run
+                ALIGNL
+rawViewCount    LONG    0
 
 ' Buffers
 writeBuffer     BYTE    0[sd.SECTOR_SIZE]
@@ -463,7 +477,7 @@ PRI multiSectorGroup() | handle, bytesRead, fileSize, bPattern
     handle := sd.openFileRead(@testLarge)
     bytefill(@largeReadBuf, STALE_BYTE, LARGE_BUFFER_SIZE)
     bytesRead := readLarge(handle, LARGE_BUFFER_SIZE)
-    bPattern := stampedMatches(@largeReadBuf, 0, LARGE_BUFFER_SIZE, SEED_MULTI)
+    bPattern := stampedMatches(@largeReadBuf, 0, LARGE_BUFFER_SIZE, SEED_MULTI, @sfnLarge)
     subHandle(handle, @"openFileRead()")
     utils.evaluateSubValue(bytesRead, @"bytes read", LARGE_BUFFER_SIZE)
     utils.evaluateSubBool(bPattern, @"stamped pattern match", true)
@@ -781,7 +795,7 @@ PRI boundaryGroup(bLarge) | handle, bytesRead, written, fileSize, sizeAfterWrite
         fileSize := sizeReported(handle)
         nGood := 0
         if handle >= 0
-            nGood := readStampedChunks(handle, 0, CHUNKS_64K, SEED_64K)
+            nGood := readStampedChunks(handle, 0, CHUNKS_64K, SEED_64K, @sfnBoundary)
         subHandle(handle, @"reopen with openFileRead()")
         utils.evaluateSubValue(fileSize, @"fileSize 65536 bytes", FILE_64K_BYTES)
         utils.evaluateSubValue(nGood, @"2KB chunks read back whole and matching", CHUNKS_64K)
@@ -814,7 +828,7 @@ PRI multiClusterGroup(clusterBytes) | handle, fileSize, nGood, freeBefore, freeA
     handle := sd.openFileRead(@testLarge128)
     nGood := 0
     if handle >= 0
-        nGood := readStampedChunks(handle, 0, 1, SEED_128K)
+        nGood := readStampedChunks(handle, 0, 1, SEED_128K, @sfnLarge128)
     subHandle(handle, @"openFileRead()")
     utils.evaluateSubValue(nGood, @"first 2KB chunk read back whole and matching", 1)
     closeScored(handle)
@@ -824,7 +838,7 @@ PRI multiClusterGroup(clusterBytes) | handle, fileSize, nGood, freeBefore, freeA
     utils.setCheckCountPerTest(4)
     handle := sd.openFileRead(@testLarge128)
     subHandle(handle, @"openFileRead()")
-    subSeekStamped(handle, FILE_64K_BYTES, SEED_128K, @"seek to 65536", @"middle chunk pattern")
+    subSeekStamped(handle, FILE_64K_BYTES, SEED_128K, @sfnLarge128, @"seek to 65536", @"middle chunk pattern")
     closeScored(handle)
 
     ' Test 4: Verify last chunk (stamped from offset 129024)
@@ -832,7 +846,7 @@ PRI multiClusterGroup(clusterBytes) | handle, fileSize, nGood, freeBefore, freeA
     utils.setCheckCountPerTest(4)
     handle := sd.openFileRead(@testLarge128)
     subHandle(handle, @"openFileRead()")
-    subSeekStamped(handle, FILE_128K_BYTES - LARGE_BUFFER_SIZE, SEED_128K, @"seek to 129024", @"last chunk pattern")
+    subSeekStamped(handle, FILE_128K_BYTES - LARGE_BUFFER_SIZE, SEED_128K, @sfnLarge128, @"seek to 129024", @"last chunk pattern")
     closeScored(handle)
 
     ' Test 5: Sequential read all 128KB, every chunk counted
@@ -841,7 +855,7 @@ PRI multiClusterGroup(clusterBytes) | handle, fileSize, nGood, freeBefore, freeA
     handle := sd.openFileRead(@testLarge128)
     nGood := 0
     if handle >= 0
-        nGood := readStampedChunks(handle, 0, CHUNKS_128K, SEED_128K)
+        nGood := readStampedChunks(handle, 0, CHUNKS_128K, SEED_128K, @sfnLarge128)
     subHandle(handle, @"openFileRead()")
     utils.evaluateSubValue(nGood, @"2KB chunks read back whole and matching", CHUNKS_128K)
     closeScored(handle)
@@ -866,10 +880,10 @@ PRI multiClusterGroup(clusterBytes) | handle, fileSize, nGood, freeBefore, freeA
     utils.setCheckCountPerTest(10)
     handle := sd.openFileRead(@testLarge256)
     subHandle(handle, @"openFileRead()")
-    subSeekStamped(handle, 0, SEED_256K, @"seek to the start", @"start of file pattern")
-    subSeekStamped(handle, posOne, SEED_256K, @"seek into cluster 0", @"cluster 0 to 1 crossing pattern")
-    subSeekStamped(handle, posTwo, SEED_256K, @"seek into cluster 2", @"cluster 2 to 3 crossing pattern")
-    subSeekStamped(handle, posLast, SEED_256K, @"seek to the last 2KB", @"last chunk pattern")
+    subSeekStamped(handle, 0, SEED_256K, @sfnLarge256, @"seek to the start", @"start of file pattern")
+    subSeekStamped(handle, posOne, SEED_256K, @sfnLarge256, @"seek into cluster 0", @"cluster 0 to 1 crossing pattern")
+    subSeekStamped(handle, posTwo, SEED_256K, @sfnLarge256, @"seek into cluster 2", @"cluster 2 to 3 crossing pattern")
+    subSeekStamped(handle, posLast, SEED_256K, @sfnLarge256, @"seek to the last 2KB", @"last chunk pattern")
     closeScored(handle)
 
     ' Test 8: Backward seek in large file
@@ -877,8 +891,8 @@ PRI multiClusterGroup(clusterBytes) | handle, fileSize, nGood, freeBefore, freeA
     utils.setCheckCountPerTest(6)
     handle := sd.openFileRead(@testLarge256)
     subHandle(handle, @"openFileRead()")
-    subSeekStamped(handle, posLast, SEED_256K, @"seek to the last 2KB", @"near-end read")
-    subSeekStamped(handle, 0, SEED_256K, @"seek backward to the start", @"backward seek read")
+    subSeekStamped(handle, posLast, SEED_256K, @sfnLarge256, @"seek to the last 2KB", @"near-end read")
+    subSeekStamped(handle, 0, SEED_256K, @sfnLarge256, @"seek backward to the start", @"backward seek read")
     closeScored(handle)
 
     ' Test 9: Delete reclaims space. 256KB is 512 sectors for every legal cluster size
@@ -953,9 +967,9 @@ PRI clusterGroup() | handle, secPerClus, clusterBytes, writeLen, fileSize, seekS
     if handle >= 0
         ' Read and verify last sector of cluster 1
         seekStatus := sd.seekHandle(handle, clusterBytes - sd.SECTOR_SIZE)
-        bLast := readStamped(handle, clusterBytes - sd.SECTOR_SIZE, sd.SECTOR_SIZE, SEED_CLUSTER)
+        bLast := readStamped(handle, clusterBytes - sd.SECTOR_SIZE, sd.SECTOR_SIZE, SEED_CLUSTER, @sfnCluster)
         ' Read and verify first sector of cluster 2
-        bFirst := readStamped(handle, clusterBytes, sd.SECTOR_SIZE, SEED_CLUSTER)
+        bFirst := readStamped(handle, clusterBytes, sd.SECTOR_SIZE, SEED_CLUSTER, @sfnCluster)
     utils.evaluateSubBool(bWritten, @"cluster file created, fully accepted, closed", true)
     subHandle(handle, @"reopen with openFileRead()")
     utils.evaluateSubValue(fileSize, @"file size", writeLen)
@@ -1022,14 +1036,16 @@ PRI fillStamped(pBuf, startOff, length, seed) | idx
         BYTE[pBuf][idx] := posByte(startOff + idx, seed)
 
 
-PRI stampedMatches(pBuf, startOff, length, seed) : bMatch | idx, expected
+PRI stampedMatches(pBuf, startOff, length, seed, pName83) : bMatch | idx, expected
 ' Judge a buffer against the stamped bytes of the file range that starts at startOff,
-' printing the first difference
+' printing the first difference and, for the first RAW_VIEW_LIMIT differences of a run, the
+' byte the card itself holds there
 '
 ' @param pBuf - Buffer holding what was read
 ' @param startOff - File offset of the buffer's first byte
 ' @param length - Bytes to judge, at least 1
 ' @param seed - The fixture's seed
+' @param pName83 - Pointer to the file's 11-byte directory-entry name
 ' @returns bMatch - TRUE when every byte matches
 
     bMatch := true
@@ -1038,7 +1054,31 @@ PRI stampedMatches(pBuf, startOff, length, seed) : bMatch | idx, expected
         if BYTE[pBuf][idx] <> expected
             bMatch := false
             debug("  Stamped mismatch at file offset ", udec_(startOff + idx), ": got ", uhex_byte_(BYTE[pBuf][idx]), " expected ", uhex_byte_(expected), " (range starts at ", udec_(startOff), ", seed ", uhex_byte_(seed), ")")
+            if rawViewCount < RAW_VIEW_LIMIT
+                rawViewCount++
+                showCardByte(pName83, startOff + idx)
             quit
+
+
+PRI showCardByte(pName83, fileOff) | sector, status, readStatus
+' Print the byte the card holds at a file offset, read raw from the sector the file's chain
+' places it in; on a failure print the status of the step that failed instead
+'
+' @param pName83 - Pointer to the file's 11-byte directory-entry name
+' @param fileOff - Byte offset from the start of the file
+' @local sector - Absolute sector holding that offset
+' @local status - The lookup's status
+' @local readStatus - The raw read's status
+
+    sector, status := map.sectorOfOffset(pName83, fileOff)
+    if status <> sd.SUCCESS
+        debug("  card view of offset ", udec_(fileOff), ": sector lookup status ", sdec_(status))
+    else
+        readStatus := sd.readSectorRaw(sector, @rawSector)
+        if readStatus <> sd.SUCCESS
+            debug("  card view of offset ", udec_(fileOff), ": sector ", udec_(sector), " read status ", sdec_(readStatus))
+        else
+            debug("  card view of offset ", udec_(fileOff), ": sector ", udec_(sector), " byte ", udec_(fileOff // sd.SECTOR_SIZE), " holds ", uhex_byte_(rawSector[fileOff // sd.SECTOR_SIZE]))
 
 
 PRI readSmall(handle, count) : got
@@ -1069,7 +1109,7 @@ PRI readLarge(handle, count) : got
         utils.checkGuard(@largeReadBuf_guard, @"largeReadBuf guard")
 
 
-PRI readStamped(handle, startOff, length, seed) : bGood | got
+PRI readStamped(handle, startOff, length, seed, pName83) : bGood | got
 ' Read length bytes from the handle's position and judge count and content against the
 ' stamped fixture, printing what failed
 '
@@ -1077,6 +1117,7 @@ PRI readStamped(handle, startOff, length, seed) : bGood | got
 ' @param startOff - File offset the read starts at
 ' @param length - Bytes to read, at most LARGE_BUFFER_SIZE
 ' @param seed - The fixture's seed
+' @param pName83 - Pointer to the file's 11-byte directory-entry name
 ' @returns bGood - TRUE when the whole length came back and every byte matches
 
     bGood := false
@@ -1085,30 +1126,32 @@ PRI readStamped(handle, startOff, length, seed) : bGood | got
     if got <> length
         debug("  stamped read at file offset ", udec_(startOff), ": asked ", udec_(length), " got ", sdec_(got))
     else
-        bGood := stampedMatches(@largeReadBuf, startOff, length, seed)
+        bGood := stampedMatches(@largeReadBuf, startOff, length, seed, pName83)
 
 
-PRI readStampedChunks(handle, firstChunk, chunkCount, seed) : nGood | chunkIdx
+PRI readStampedChunks(handle, firstChunk, chunkCount, seed, pName83) : nGood | chunkIdx
 ' Read chunkCount consecutive 2 KB chunks and count those that came back whole and matching
 '
 ' @param handle - File handle, positioned at the first chunk
 ' @param firstChunk - Index of the first chunk (file offset = index * 2048)
 ' @param chunkCount - Chunks to read
 ' @param seed - The fixture's seed
+' @param pName83 - Pointer to the file's 11-byte directory-entry name
 ' @returns nGood - Chunks that were whole and matched
 
     nGood := 0
     repeat chunkIdx from firstChunk to firstChunk + chunkCount - 1
-        if readStamped(handle, chunkIdx * LARGE_BUFFER_SIZE, LARGE_BUFFER_SIZE, seed)
+        if readStamped(handle, chunkIdx * LARGE_BUFFER_SIZE, LARGE_BUFFER_SIZE, seed, pName83)
             nGood++
 
 
-PRI subSeekStamped(handle, position, seed, pSeekMsg, pDataMsg) | seekStatus, bGood
+PRI subSeekStamped(handle, position, seed, pName83, pSeekMsg, pDataMsg) | seekStatus, bGood
 ' Seek, then read one 2 KB chunk there and judge it: scores two sub-checks
 '
 ' @param handle - File handle, or a negative code from a failed open
 ' @param position - File offset to seek to and read from
 ' @param seed - The fixture's seed
+' @param pName83 - Pointer to the file's 11-byte directory-entry name
 ' @param pSeekMsg - Label of the seek check
 ' @param pDataMsg - Label of the content check
 
@@ -1116,7 +1159,7 @@ PRI subSeekStamped(handle, position, seed, pSeekMsg, pDataMsg) | seekStatus, bGo
     bGood := false
     if handle >= 0
         seekStatus := sd.seekHandle(handle, position)
-        bGood := readStamped(handle, position, LARGE_BUFFER_SIZE, seed)
+        bGood := readStamped(handle, position, LARGE_BUFFER_SIZE, seed, pName83)
     if not bGood
         debug("  seek+read at file offset ", udec_(position), ": seek returned ", sdec_(seekStatus))
     utils.evaluateSubValue(seekStatus, pSeekMsg, sd.SUCCESS)

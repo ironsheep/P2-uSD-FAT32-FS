@@ -1,0 +1,206 @@
+'' =================================================================================================
+''
+''   File....... isp_rt_filemap.spin2
+''   Purpose.... Maps a byte offset in a root-directory file to the card sector that holds it,
+''               by raw reads alone: the MBR and boot record give the geometry, the directory
+''               entry gives the first cluster, and the FAT is walked from there. Nothing is taken
+''               from the driver's own bookkeeping, so the answer states where the card keeps the
+''               byte and can be compared with what the driver returned.
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... NOV 2026
+''
+'' =================================================================================================
+''
+'' Use:
+''   OBJ
+''       map : "isp_rt_filemap"
+''
+''   sector, status := map.sectorOfOffset(@"RTLG128 BIN", offset)
+''
+'' The suite that declares this object declares the driver the same way (no overrides) and
+'' defines SD_INCLUDE_RAW as the driver's raw-access tier needs, so both declarations resolve to
+'' one driver image. The driver must be mounted, or started with initCardOnly().
+''
+'' The object reads sectors into its own buffer and holds no test state. It prints nothing: the
+'' caller decides what a status means.
+''
+'' =================================================================================================
+
+CON
+
+  ' Boot-record fields read through readSectorRaw (FAT32 BPB, little-endian)
+  BPB_SEC_PER_CLUS   = $0D                           ' BYTE: sectors per cluster
+  BPB_RESERVED_SECS  = $0E                           ' WORD: reserved sectors before the first FAT
+  BPB_TOTAL_SEC32    = $20                           ' LONG: total sectors of the volume
+  BPB_SEC_PER_FAT32  = $24                           ' LONG: sectors in one FAT
+  BPB_ROOT_CLUS      = $2C                           ' LONG: first cluster of the root directory
+
+  NAME83_LEN         = 11                            ' bytes in a directory entry's 8.3 name
+  FAT_CELL_BYTES     = 4                             ' bytes in one FAT cell
+  FAT_COPIES         = 2                             ' FAT32 volumes this suite family formats carry two FATs
+
+' Enable raw sector access, as the suites that declare this object do
+#ifdef __SPINTOOLS__
+#define SD_INCLUDE_RAW
+#elseifdef __FLEXSPIN__
+#define SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_RAW
+#else
+#pragma exportdef SD_INCLUDE_RAW
+#endif
+
+OBJ
+
+  sd    : "micro_sd_fat32_fs"
+  utils : "isp_rt_utilities"
+
+VAR
+
+  LONG    geoVbrSec                                ' absolute sector of the boot record
+  LONG    geoSecPerClus                            ' sectors in one cluster
+  LONG    geoFatSec                                ' first sector of the first FAT
+  LONG    geoDataSec                               ' first sector of the data region: cluster 2's first sector
+  LONG    geoRootSec                               ' first sector of the root directory
+  LONG    geoTotalClus                             ' data clusters: numbered 2 .. geoTotalClus + 1
+  BYTE    secBuf[sd.SECTOR_SIZE]                   ' the sector last read
+
+PUB sectorOfOffset(pName83, byteOffset) : sector, status | clusBytes, clus, link
+'' The absolute sector that holds a byte of a root-directory file, found by raw reads.
+'' Scans the root directory's first cluster for the name, then follows the FAT chain from the
+'' entry's first cluster to the cluster that holds the offset.
+''
+'' @param pName83 - Pointer to the 11-byte name as a directory entry holds it (name padded to 8, then extension padded to 3, no dot)
+'' @param byteOffset - Byte offset from the start of the file, zero or more
+'' @returns sector - Absolute sector holding that offset; meaningless unless status is SUCCESS. The byte sits at byteOffset // SECTOR_SIZE within it
+'' @returns status - SUCCESS; a raw read's own code; E_FILE_NOT_FOUND when the root has no live entry of that name; E_INVALID_PARAM when the offset is negative or the boot record gives no geometry; E_BAD_CHAIN when the chain ends or leaves the volume before the offset
+'' @local clusBytes - Bytes in one cluster
+'' @local clus - The cluster the walk has reached
+'' @local link - The cluster the current one links to
+
+    sector := 0
+    status := sd.SUCCESS
+    if byteOffset < 0
+        status := sd.E_INVALID_PARAM
+    if status == sd.SUCCESS
+        status := loadGeometry()
+    if status == sd.SUCCESS
+        clus, status := findFirstCluster(pName83)
+    if status == sd.SUCCESS
+        clusBytes := geoSecPerClus * sd.SECTOR_SIZE
+        repeat byteOffset / clusBytes
+            if clus +< sd.ROOT_CLUSTER OR clus +> geoTotalClus + 1
+                quit
+            link, status := nextCluster(clus)
+            if status <> sd.SUCCESS
+                quit
+            clus := link
+        if status == sd.SUCCESS
+            if clus +< sd.ROOT_CLUSTER OR clus +> geoTotalClus + 1
+                status := sd.E_BAD_CHAIN
+            else
+                sector := geoDataSec + (clus - sd.ROOT_CLUSTER) * geoSecPerClus + (byteOffset // clusBytes) / sd.SECTOR_SIZE
+
+PRI loadGeometry() : status | reserved, secPerFat, totalSec
+' Read the volume's geometry from the card itself (MBR partition entry, then the boot record).
+'
+' @returns status - SUCCESS, a failing raw read's code, or E_INVALID_PARAM when the boot record names no cluster size
+' @local reserved - Reserved sectors before the first FAT
+' @local secPerFat - Sectors in one FAT
+' @local totalSec - Sectors in the volume
+
+    status := sd.readSectorRaw(0, @secBuf)
+    if status == sd.SUCCESS
+        geoVbrSec := utils.rd32(@secBuf, sd.MBR_PART_LBA_OFFSET)
+        status := sd.readSectorRaw(geoVbrSec, @secBuf)
+    if status == sd.SUCCESS
+        geoSecPerClus := secBuf[BPB_SEC_PER_CLUS]
+        if geoSecPerClus == 0
+            status := sd.E_INVALID_PARAM
+    if status == sd.SUCCESS
+        reserved := utils.rd16(@secBuf, BPB_RESERVED_SECS)
+        totalSec := utils.rd32(@secBuf, BPB_TOTAL_SEC32)
+        secPerFat := utils.rd32(@secBuf, BPB_SEC_PER_FAT32)
+        geoFatSec := geoVbrSec + reserved
+        geoDataSec := geoFatSec + FAT_COPIES * secPerFat
+        geoRootSec := geoDataSec + (utils.rd32(@secBuf, BPB_ROOT_CLUS) - sd.ROOT_CLUSTER) * geoSecPerClus
+        geoTotalClus := (totalSec - reserved - FAT_COPIES * secPerFat) +/ geoSecPerClus
+
+PRI findFirstCluster(pName83) : firstClus, status | secIdx, entIdx, entOfs, nameIdx, bMatch, bEnd
+' Find a live entry in the root directory's first cluster by its 8.3 name and return its first
+' cluster. The scan stops at the directory's end marker.
+'
+' @param pName83 - Pointer to the 11-byte name as a directory entry holds it
+' @returns firstClus - The entry's first cluster; meaningless unless status is SUCCESS
+' @returns status - SUCCESS, a failing raw read's code, or E_FILE_NOT_FOUND when no live entry has that name
+' @local secIdx - Sector index within the root cluster
+' @local entIdx - Entry index within the sector
+' @local entOfs - Byte offset of that entry
+' @local nameIdx - Index into the 11-byte name
+' @local bMatch - The entry's name equals pName83
+' @local bEnd - The scan is over
+
+    firstClus := 0
+    status := sd.E_FILE_NOT_FOUND
+    bEnd := false
+    repeat secIdx from 0 to geoSecPerClus - 1
+        status := sd.readSectorRaw(geoRootSec + secIdx, @secBuf)
+        if status <> sd.SUCCESS
+            quit
+        status := sd.E_FILE_NOT_FOUND
+        repeat entIdx from 0 to sd.SECTOR_SIZE / sd.DIR_ENTRY_SIZE - 1
+            entOfs := entIdx * sd.DIR_ENTRY_SIZE
+            if secBuf[entOfs] == 0
+                bEnd := true                            ' no entry follows
+                quit
+            if secBuf[entOfs] <> sd.DIR_ENTRY_DELETED
+                bMatch := true
+                repeat nameIdx from 0 to NAME83_LEN - 1
+                    if secBuf[entOfs + nameIdx] <> BYTE[pName83][nameIdx]
+                        bMatch := false
+                        quit
+                if bMatch
+                    firstClus := utils.rd16(@secBuf, entOfs + sd.DE_CLUS_HI_OFFSET) << 16 | utils.rd16(@secBuf, entOfs + sd.DE_CLUS_LO_OFFSET)
+                    status := sd.SUCCESS
+                    bEnd := true
+                    quit
+        if bEnd
+            quit
+
+PRI nextCluster(clus) : link, status
+' Read one cell of the first FAT: the cluster a cluster links to.
+'
+' @param clus - The cluster whose cell is read
+' @returns link - The cell's low 28 bits (an end-of-chain mark is returned as it stands); meaningless unless status is SUCCESS
+' @returns status - SUCCESS, or the sector read's code
+
+    link := 0
+    status := sd.readSectorRaw(geoFatSec + clus / sd.FAT_ENTRIES_PER_SECTOR, @secBuf)
+    if status == sd.SUCCESS
+        link := utils.rd32(@secBuf, (clus // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES) & sd.FAT32_ENTRY_MASK
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+  associated documentation files (the "Software"), to deal in the Software without restriction,
+  including without limitation the rights to use, copy, modify, merge, publish, distribute,
+  sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or
+  substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+  NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+  DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}
