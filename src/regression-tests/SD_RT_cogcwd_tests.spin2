@@ -108,6 +108,11 @@ worker_status   LONG    0[NUM_WORKER_COGS]
 worker_result   LONG    0[NUM_WORKER_COGS]
 worker_errors   LONG    0[NUM_WORKER_COGS]
 
+' First failure a worker recorded: the operation's name (a string address) and what it returned.
+' Worker cogs print nothing; the main cog prints these when a worker's error count is not zero.
+worker_fail_op      LONG    0[NUM_WORKER_COGS]
+worker_fail_status  LONG    0[NUM_WORKER_COGS]
+
 ' Synchronization
 sync_barrier    LONG    0             ' Barrier for synchronized start
 sync_barrier2   LONG    0             ' Second barrier for multi-phase sync
@@ -260,7 +265,7 @@ PRI runTest1_TwoCogsDifferentDirs() | handle, bytesRead
     utils.initGuard(@worker_buf_guard)
     utils.initGuard(@main_buf_guard)
 
-    ' Both cogs start at root
+    ' The main cog starts at root; the worker's first step puts its own working directory at root
     sd.changeDirectory(@rootPath)
 
     ' Launch worker -- it will wait for barrier, then cd to CWDTEST2 and read FILE_B.TXT
@@ -281,7 +286,7 @@ PRI runTest1_TwoCogsDifferentDirs() | handle, bytesRead
 
     ' Main cog: open and read FILE_A.TXT
     handle := sd.openFileRead(@fileNameA)
-    utils.evaluateSubValue(handle >= 0 ? 1 : 0, @"main open FILE_A", 1)
+    utils.evaluateSubValue(handle < 0 ? handle : 0, @"main open FILE_A (openFileRead status, 0 = opened)", 0)
 
     if handle >= 0
         bytefill(@main_buf, 0, 64)
@@ -299,6 +304,7 @@ PRI runTest1_TwoCogsDifferentDirs() | handle, bytesRead
     ' Check worker results
     utils.evaluateSubValue(worker_result[0] < 0 ? worker_result[0] : 0, @"worker open FILE_B (openFileRead status, 0 = opened)", 0)
     utils.evaluateSubBool(bytecomp(@worker_buf, @contentB, 4), @"worker read BBBB", true)
+    showWorkerFailure()
 
     utils.showSubTestResults()
     stopWorkerCogs()
@@ -331,6 +337,7 @@ PRI runTest2_CdNoAffectOtherCog() | handle
         sd.closeFileHandle(handle)
 
     utils.evaluateSubValue(worker_status[0], @"worker cd completed (worker status, 2 = STATUS_PASS)", STATUS_PASS)
+    showWorkerFailure()
 
     utils.showSubTestResults()
     stopWorkerCogs()
@@ -342,7 +349,7 @@ PRI runTest3_BothCogsCreateFiles() | handle, bytesRead
     utils.startTest(@"Both cogs create files in their own CWD")
     utils.setCheckCountPerTest(8)
 
-    ' Start both cogs at root
+    ' The main cog starts at root; the worker's first step puts its own working directory at root
     sd.changeDirectory(@rootPath)
 
     ' Launch worker -- will cd to CWDTEST2 and create COG1.TXT
@@ -386,8 +393,9 @@ PRI runTest3_BothCogsCreateFiles() | handle, bytesRead
     else
         utils.evaluateSubBool(false, @"COG0 content", true)
 
+    ' COG1.TXT was created by the worker in CWDTEST2, so this directory has no such entry
     handle := sd.openFileRead(@cogFile1)
-    utils.evaluateSubBool(handle < 0, @"COG1 NOT in CWDTEST1", true)
+    utils.evaluateSubValue(handle, @"COG1 NOT in CWDTEST1 (openFileRead status, E_FILE_NOT_FOUND expected)", sd.E_FILE_NOT_FOUND)
     if handle >= 0
         sd.closeFileHandle(handle)
 
@@ -405,8 +413,9 @@ PRI runTest3_BothCogsCreateFiles() | handle, bytesRead
     else
         utils.evaluateSubBool(false, @"COG1 content", true)
 
+    ' COG0.TXT was created by the main cog in CWDTEST1, so this directory has no such entry
     handle := sd.openFileRead(@cogFile0)
-    utils.evaluateSubBool(handle < 0, @"COG0 NOT in CWDTEST2", true)
+    utils.evaluateSubValue(handle, @"COG0 NOT in CWDTEST2 (openFileRead status, E_FILE_NOT_FOUND expected)", sd.E_FILE_NOT_FOUND)
     if handle >= 0
         sd.closeFileHandle(handle)
 
@@ -414,6 +423,7 @@ PRI runTest3_BothCogsCreateFiles() | handle, bytesRead
     ' guards against a future worker path that fails without setting status
     utils.evaluateSubValue(worker_status[0], @"worker created COG1 in its CWD (worker status, 2 = STATUS_PASS)", STATUS_PASS)
     utils.evaluateSubValue(worker_errors[0], @"worker error count", 0)
+    showWorkerFailure()
 
     utils.showSubTestResults()
 
@@ -425,10 +435,11 @@ PRI runTest3_BothCogsCreateFiles() | handle, bytesRead
     sd.changeDirectory(@rootPath)
 
 
-PRI runTest4_CwdSurvivesRepeatOps() | handle, iter
+PRI runTest4_CwdSurvivesRepeatOps() | handle, iter, mainErrors
     ' Test 4: CWD survives repeated file operations
     utils.startTest(@"CWD survives repeated file operations")
-    utils.setCheckCountPerTest(2)
+    utils.setCheckCountPerTest(4)
+    mainErrors := 0
 
     sd.changeDirectory(@rootPath)
 
@@ -449,35 +460,42 @@ PRI runTest4_CwdSurvivesRepeatOps() | handle, iter
     waitBarrier2()
 
     ' Main cog: 10 iterations of create/write/close/delete
+    ' Every create, write, close and delete is counted: a loop in which each operation
+    ' fails would otherwise score the same as one in which each succeeds.
     repeat iter from 0 to 9
         handle := sd.createFileNew(@"TMPM.TXT")
+        mainErrors += noteMainFailure(@"createFileNew TMPM.TXT", handle < 0 ? handle : sd.SUCCESS, sd.SUCCESS)
         if handle >= 0
-            sd.writeHandle(handle, @verifyContent, 2)
-            sd.closeFileHandle(handle)
-            sd.deleteFile(@"TMPM.TXT")
+            mainErrors += noteMainFailure(@"writeHandle TMPM.TXT", sd.writeHandle(handle, @verifyContent, strsize(@verifyContent)), strsize(@verifyContent))
+            mainErrors += noteMainFailure(@"closeFileHandle TMPM.TXT", sd.closeFileHandle(handle), sd.SUCCESS)
+            mainErrors += noteMainFailure(@"deleteFile TMPM.TXT", sd.deleteFile(@"TMPM.TXT"), sd.SUCCESS)
 
     ' Verify main cog is still in CWDTEST1
     handle := sd.createFileNew(@verifyFile)
+    mainErrors += noteMainFailure(@"createFileNew VERIFY.TXT", handle < 0 ? handle : sd.SUCCESS, sd.SUCCESS)
     if handle >= 0
-        sd.writeHandle(handle, @verifyContent, 2)
-        sd.closeFileHandle(handle)
+        mainErrors += noteMainFailure(@"writeHandle VERIFY.TXT", sd.writeHandle(handle, @verifyContent, strsize(@verifyContent)), strsize(@verifyContent))
+        mainErrors += noteMainFailure(@"closeFileHandle VERIFY.TXT", sd.closeFileHandle(handle), sd.SUCCESS)
 
     ' Check that VERIFY.TXT is in CWDTEST1
-    sd.changeDirectory(@rootPath)
-    sd.changeDirectory(@dirName1)
+    mainErrors += noteMainFailure(@"changeDirectory root", sd.changeDirectory(@rootPath), sd.SUCCESS)
+    mainErrors += noteMainFailure(@"changeDirectory CWDTEST1", sd.changeDirectory(@dirName1), sd.SUCCESS)
     handle := sd.openFileRead(@verifyFile)
     ' Assert the VALUE, not a property of it: a valid handle
     ' collapses to 0, a failed open keeps its error code, so the log names WHICH error.
     utils.evaluateSubValue(handle < 0 ? handle : 0, @"main CWD intact (openFileRead status, 0 = opened)", 0)
     if handle >= 0
-        sd.closeFileHandle(handle)
-    sd.deleteFile(@verifyFile)
+        mainErrors += noteMainFailure(@"closeFileHandle VERIFY.TXT (read)", sd.closeFileHandle(handle), sd.SUCCESS)
+    mainErrors += noteMainFailure(@"deleteFile VERIFY.TXT", sd.deleteFile(@verifyFile), sd.SUCCESS)
 
     ' Wait for worker to complete
     waitForWorkers()
     utils.evaluateSubValue(worker_status[0], @"worker CWD intact (worker status, 2 = STATUS_PASS)", STATUS_PASS)
     if worker_status[0] <> STATUS_PASS
         debug("  worker: openFileRead(VERIFY.TXT) in CWDTEST2 returned ", sdec_(worker_result[0]))
+    showWorkerFailure()
+    utils.evaluateSubValue(mainErrors, @"main cog failed operations", 0)
+    utils.evaluateSubValue(worker_errors[0], @"worker cog failed operations", 0)
     utils.showSubTestResults()
     stopWorkerCogs()
     sd.changeDirectory(@rootPath)
@@ -516,6 +534,7 @@ PRI runTest5_CwdIsolationOnReset() | handle
         sd.closeFileHandle(handle)
 
     utils.evaluateSubValue(worker_status[0], @"worker completed (worker status, 2 = STATUS_PASS)", STATUS_PASS)
+    showWorkerFailure()
     utils.showSubTestResults()
     stopWorkerCogs()
     sd.changeDirectory(@rootPath)
@@ -525,100 +544,157 @@ PRI runTest5_CwdIsolationOnReset() | handle
 ' WORKER COG METHODS
 ' ═══════════════════════════════════════════════════════════════════════════
 
-PRI workerTestDispatch(workerIdx)
+PRI workerTestDispatch(workerIdx) | rootStatus
     ' Worker cog dispatcher -- routes to correct test based on test_phase
     '
+    ' The driver keeps one working-directory slot per cog id (cog_dir_sec[pb_caller]) and does
+    ' not clear it when a cog is stopped and started again. A cog started again on this id
+    ' therefore begins in the directory its previous launch left it in, and a relative
+    ' changeDirectory() to a directory name would look for that name inside that directory.
+    ' Every worker starts by changing to the root, so each launch begins in the same place.
+    '
     ' @param workerIdx - Worker identifier (always 0 for this suite)
+    ' @local rootStatus - changeDirectory() status of the change to the root
+
+    rootStatus := sd.changeDirectory(@rootPath)
 
     ' Wait for barrier
     repeat until sync_barrier <> 0
 
-    case test_phase
-        1: workerTest1(workerIdx)
-        2: workerTest2(workerIdx)
-        3: workerTest3(workerIdx)
-        4: workerTest4(workerIdx)
-        5: workerTest5(workerIdx)
+    if rootStatus == sd.SUCCESS
+        case test_phase
+            1: workerTest1(workerIdx)
+            2: workerTest2(workerIdx)
+            3: workerTest3(workerIdx)
+            4: workerTest4(workerIdx)
+            5: workerTest5(workerIdx)
+    else
+        ' No test can start from an unknown directory: fail the worker, publish the status the
+        ' main cog reads for this phase, and release the main cog's mid-test wait.
+        worker_result[workerIdx] := rootStatus
+        workerNoteFailure(workerIdx, @"changeDirectory root", rootStatus, sd.SUCCESS)
+        worker_status[workerIdx] := STATUS_FAIL
+        sync_barrier2 := 1
 
 
-PRI workerTest1(workerIdx) | handle, bytesRead
+PRI workerTest1(workerIdx) | handle, bytesRead, cdStatus
     ' Worker for Test 1: cd to CWDTEST2, read FILE_B.TXT
-    sd.changeDirectory(@dirName2)
+    cdStatus := sd.changeDirectory(@dirName2)
     sync_barrier2 := 1    ' Signal cd complete
 
-    handle := sd.openFileRead(@fileNameB)
-    worker_result[workerIdx] := handle
-
-    if handle >= 0
-        bytefill(@worker_buf, 0, 64)
-        bytesRead := sd.readHandle(handle, @worker_buf, 4)
-        sd.closeFileHandle(handle)
-        worker_status[workerIdx] := STATUS_PASS
-    else
+    if cdStatus <> sd.SUCCESS
+        worker_result[workerIdx] := cdStatus
+        workerNoteFailure(workerIdx, @"changeDirectory CWDTEST2", cdStatus, sd.SUCCESS)
         worker_status[workerIdx] := STATUS_FAIL
-
-
-PRI workerTest2(workerIdx)
-    ' Worker for Test 2: just cd to CWDTEST2 and report success
-    sd.changeDirectory(@dirName2)
-    worker_status[workerIdx] := STATUS_PASS
-
-
-PRI workerTest3(workerIdx) | handle
-    ' Worker for Test 3: cd to CWDTEST2, create COG1.TXT
-    sd.changeDirectory(@dirName2)
-    sync_barrier2 := 1    ' Signal cd complete
-
-    handle := sd.createFileNew(@cogFile1)
-    if handle >= 0
-        sd.writeHandle(handle, @contentCog1, strsize(@contentCog1))
-        sd.closeFileHandle(handle)
-        worker_status[workerIdx] := STATUS_PASS
     else
-        worker_errors[workerIdx]++
-        worker_status[workerIdx] := STATUS_FAIL
+        handle := sd.openFileRead(@fileNameB)
+        worker_result[workerIdx] := handle
 
-
-PRI workerTest4(workerIdx) | handle, iter
-    ' Worker for Test 4: cd to CWDTEST2, do 10 create/delete cycles, verify CWD
-    sd.changeDirectory(@dirName2)
-    sync_barrier2 := 1    ' Signal cd complete
-
-    repeat iter from 0 to 9
-        handle := sd.createFileNew(@"TMPW.TXT")
         if handle >= 0
-            sd.writeHandle(handle, @verifyContent, 2)
+            bytefill(@worker_buf, 0, 64)
+            bytesRead := sd.readHandle(handle, @worker_buf, 4)
             sd.closeFileHandle(handle)
-            sd.deleteFile(@"TMPW.TXT")
+            worker_status[workerIdx] := STATUS_PASS
+        else
+            worker_status[workerIdx] := STATUS_FAIL
 
-    ' Verify still in CWDTEST2 by creating a file and checking
-    handle := sd.createFileNew(@verifyFile)
-    if handle >= 0
-        sd.writeHandle(handle, @verifyContent, 2)
-        sd.closeFileHandle(handle)
 
-    ' Check that file is in CWDTEST2
-    handle := sd.openFileRead(@verifyFile)
-    worker_result[workerIdx] := handle                  ' the caller prints this when the status is not PASS
-    if handle >= 0
-        sd.closeFileHandle(handle)
-        sd.deleteFile(@verifyFile)
+PRI workerTest2(workerIdx) | cdStatus
+    ' Worker for Test 2: just cd to CWDTEST2 and report success
+    cdStatus := sd.changeDirectory(@dirName2)
+    if cdStatus == sd.SUCCESS
         worker_status[workerIdx] := STATUS_PASS
     else
+        workerNoteFailure(workerIdx, @"changeDirectory CWDTEST2", cdStatus, sd.SUCCESS)
         worker_status[workerIdx] := STATUS_FAIL
 
 
-PRI workerTest5(workerIdx)
+PRI workerTest3(workerIdx) | handle, cdStatus
+    ' Worker for Test 3: cd to CWDTEST2, create COG1.TXT
+    cdStatus := sd.changeDirectory(@dirName2)
+    sync_barrier2 := 1    ' Signal cd complete
+
+    if cdStatus <> sd.SUCCESS
+        workerNoteFailure(workerIdx, @"changeDirectory CWDTEST2", cdStatus, sd.SUCCESS)
+        worker_status[workerIdx] := STATUS_FAIL
+    else
+        handle := sd.createFileNew(@cogFile1)
+        if handle >= 0
+            sd.writeHandle(handle, @contentCog1, strsize(@contentCog1))
+            sd.closeFileHandle(handle)
+            worker_status[workerIdx] := STATUS_PASS
+        else
+            workerNoteFailure(workerIdx, @"createFileNew COG1.TXT", handle, sd.SUCCESS)
+            worker_status[workerIdx] := STATUS_FAIL
+
+
+PRI workerTest4(workerIdx) | handle, iter, opStatus
+    ' Worker for Test 4: cd to CWDTEST2, do 10 create/delete cycles, verify CWD
+    '
+    ' Every create, write, close, delete and change of directory is counted in
+    ' worker_errors; the first failure's operation and status are kept for the main cog.
+    opStatus := sd.changeDirectory(@dirName2)
+    sync_barrier2 := 1    ' Signal cd complete
+
+    if opStatus <> sd.SUCCESS
+        workerNoteFailure(workerIdx, @"changeDirectory CWDTEST2", opStatus, sd.SUCCESS)
+        worker_status[workerIdx] := STATUS_FAIL
+    else
+        repeat iter from 0 to 9
+            handle := sd.createFileNew(@"TMPW.TXT")
+            workerNoteFailure(workerIdx, @"createFileNew TMPW.TXT", handle < 0 ? handle : sd.SUCCESS, sd.SUCCESS)
+            if handle >= 0
+                opStatus := sd.writeHandle(handle, @verifyContent, strsize(@verifyContent))
+                workerNoteFailure(workerIdx, @"writeHandle TMPW.TXT", opStatus, strsize(@verifyContent))
+                opStatus := sd.closeFileHandle(handle)
+                workerNoteFailure(workerIdx, @"closeFileHandle TMPW.TXT", opStatus, sd.SUCCESS)
+                opStatus := sd.deleteFile(@"TMPW.TXT")
+                workerNoteFailure(workerIdx, @"deleteFile TMPW.TXT", opStatus, sd.SUCCESS)
+
+        ' Verify still in CWDTEST2 by creating a file and checking
+        handle := sd.createFileNew(@verifyFile)
+        workerNoteFailure(workerIdx, @"createFileNew VERIFY.TXT", handle < 0 ? handle : sd.SUCCESS, sd.SUCCESS)
+        if handle >= 0
+            opStatus := sd.writeHandle(handle, @verifyContent, strsize(@verifyContent))
+            workerNoteFailure(workerIdx, @"writeHandle VERIFY.TXT", opStatus, strsize(@verifyContent))
+            opStatus := sd.closeFileHandle(handle)
+            workerNoteFailure(workerIdx, @"closeFileHandle VERIFY.TXT", opStatus, sd.SUCCESS)
+
+        ' Check that file is in CWDTEST2: walk to it from the root, so the open does not
+        ' depend on the working directory this worker is meant to still be in
+        opStatus := sd.changeDirectory(@rootPath)
+        workerNoteFailure(workerIdx, @"changeDirectory root", opStatus, sd.SUCCESS)
+        opStatus := sd.changeDirectory(@dirName2)
+        workerNoteFailure(workerIdx, @"changeDirectory CWDTEST2 (verify)", opStatus, sd.SUCCESS)
+        handle := sd.openFileRead(@verifyFile)
+        worker_result[workerIdx] := handle                  ' the caller prints this when the status is not PASS
+        if handle >= 0
+            opStatus := sd.closeFileHandle(handle)
+            workerNoteFailure(workerIdx, @"closeFileHandle VERIFY.TXT (read)", opStatus, sd.SUCCESS)
+            opStatus := sd.deleteFile(@verifyFile)
+            workerNoteFailure(workerIdx, @"deleteFile VERIFY.TXT", opStatus, sd.SUCCESS)
+        if handle >= 0 and worker_errors[workerIdx] == 0
+            worker_status[workerIdx] := STATUS_PASS
+        else
+            worker_status[workerIdx] := STATUS_FAIL
+
+
+PRI workerTest5(workerIdx) | cdStatus
     ' Worker for Test 5: cd to CWDTEST2, wait, then cd to root
-    sd.changeDirectory(@dirName2)
+    cdStatus := sd.changeDirectory(@dirName2)
+    workerNoteFailure(workerIdx, @"changeDirectory CWDTEST2", cdStatus, sd.SUCCESS)
     sync_barrier2 := 1    ' Signal cd complete
 
     ' Wait for main to release second barrier
     repeat until sync_barrier == 2
 
     ' Reset to root
-    sd.changeDirectory(@rootPath)
-    worker_status[workerIdx] := STATUS_PASS
+    cdStatus := sd.changeDirectory(@rootPath)
+    workerNoteFailure(workerIdx, @"changeDirectory root", cdStatus, sd.SUCCESS)
+    if worker_errors[workerIdx] == 0
+        worker_status[workerIdx] := STATUS_PASS
+    else
+        worker_status[workerIdx] := STATUS_FAIL
 
 
 ' ═══════════════════════════════════════════════════════════════════════════
@@ -645,6 +721,43 @@ PRI resetWorker()
     worker_status[0] := STATUS_RUNNING
     worker_result[0] := 0
     worker_errors[0] := 0
+    worker_fail_op[0] := 0
+    worker_fail_status[0] := 0
+
+PRI workerNoteFailure(workerIdx, pOpName, gotValue, expectedValue)
+    ' Worker-side check of one operation: when it did not return the expected value, count
+    ' a failure and keep the first one for the main cog to print. Writes shared memory only
+    ' and prints nothing, so it adds no depth below the driver calls the worker makes.
+    '
+    ' @param workerIdx - Worker identifier
+    ' @param pOpName - Pointer to the name of the operation checked
+    ' @param gotValue - What the operation returned
+    ' @param expectedValue - What it should have returned
+
+    if gotValue <> expectedValue
+        if worker_errors[workerIdx] == 0
+            worker_fail_op[workerIdx] := pOpName
+            worker_fail_status[workerIdx] := gotValue
+        worker_errors[workerIdx]++
+
+PRI noteMainFailure(pOpName, gotValue, expectedValue) : failed
+    ' Main-cog check of one operation: print it when it did not return the expected value.
+    '
+    ' @param pOpName - Pointer to the name of the operation checked
+    ' @param gotValue - What the operation returned
+    ' @param expectedValue - What it should have returned
+    ' @returns failed - 1 when the operation failed, else 0
+
+    failed := 0
+    if gotValue <> expectedValue
+        failed := 1
+        debug("  main cog: ", zstr_(pOpName), " returned ", sdec_(gotValue), ", expected ", sdec_(expectedValue))
+
+PRI showWorkerFailure()
+    ' Print the first operation the worker recorded as failed, when it recorded any.
+
+    if worker_errors[0] <> 0
+        debug("  worker cog: ", udec_(worker_errors[0]), " failed operation(s), the first was ", zstr_(worker_fail_op[0]), " returning ", sdec_(worker_fail_status[0]))
 
 
 PRI launchWorker0()

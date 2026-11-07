@@ -280,7 +280,9 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
 
     ' Release workers
     sync_barrier := 1
-    utils.recordPass()  ' Workers launched successfully
+    ' Each launched_cogs[idx] holds the cog cogspin() started on its mapped helper cog, or -1
+    ' when the launch was refused
+    utils.evaluateSingleValue(launchedWorkerCount(), @"workers launched", NUM_WORKER_COGS)
 
     ' Wait for all workers to complete
     waitForWorkers()
@@ -331,20 +333,16 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
 
     ' Release workers
     sync_barrier := 1
-    utils.recordPass()  ' Workers launched successfully
+    utils.evaluateSingleValue(launchedWorkerCount(), @"workers launched", NUM_WORKER_COGS)
 
     ' Wait for all workers to complete
     waitForWorkers()
     utils.checkGuard(@worker_buffers_guard, @"worker_buffers guard")
 
-    ' What this check asserts: every worker's open/read/close sequence COMPLETES
-    ' (no deadlock, no crash) and at least one worker gets through cleanly, which
-    ' is what demonstrates the API lock serialized the worker cog's dispatch.
-    ' The bound is deliberately loose -- it permits up to NUM_WORKER_COGS-1
-    ' failures rather than requiring all of them to pass. That tolerance predates
-    ' the handle-based API: the driver now carries MAX_OPEN_FILES independent
-    ' handles with per-handle sector buffers, so simultaneous opens are the
-    ' supported case, not a limitation being worked around.
+    ' What this check asserts: every worker's open/read/close sequence completes (no
+    ' deadlock, no crash) and every worker reads the whole file back with the content
+    ' that was written. Simultaneous opens of one file are the supported case, so a
+    ' failed or hung worker is a failure, never tolerated.
     utils.startTest(@"Concurrent operations completed (lock mechanism works)")
     totalErrors := 0
     repeat idx from 0 to NUM_WORKER_COGS - 1
@@ -356,8 +354,7 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
             ' reads as an error code, non-negative as bytes -- one field, unambiguous by sign.
             debug("  Worker ", udec_(idx), ": STATUS_FAIL (this is -1 the TEST constant, NOT E_TIMEOUT -- they collide), worker_result=", sdec_(worker_result[idx]), " (negative = driver error, else bytes read)")
             totalErrors++
-    ' At least one worker should succeed to prove lock serialization works
-    utils.evaluateRange(totalErrors, @"Failed workers (0-2 acceptable)", 0, NUM_WORKER_COGS - 1)
+    utils.evaluateSingleValue(totalErrors, @"Failed workers", 0)
 
     ' Stop worker cogs
     stopWorkerCogs()
@@ -387,16 +384,15 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
 
     ' Release workers
     sync_barrier := 1
-    utils.recordPass()  ' Workers launched successfully
+    utils.evaluateSingleValue(launchedWorkerCount(), @"workers launched", NUM_WORKER_COGS)
 
     ' Wait for all workers to complete
     waitForWorkers()
     utils.checkGuard(@worker_buffers_guard, @"worker_buffers guard")
 
-    ' What this check asserts: under load every worker completes all ITERATIONS
-    ' cycles, and each worker lands at least one clean iteration. Failures are
-    ' bounded per worker rather than forbidden -- the same legacy tolerance noted
-    ' in the concurrent-read group above, not a driver restriction.
+    ' What this check asserts: under load every worker completes all ITERATIONS cycles
+    ' and every open, read and content compare in them succeeds. Simultaneous opens of
+    ' one file are the supported case, so a failed iteration is a failure.
     utils.startTest(@"Stress test completed (no crashes, lock works under load)")
     utils.setCheckCountPerTest(1 + NUM_WORKER_COGS)
     totalErrors := 0
@@ -404,13 +400,11 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
         debug("  Worker ", udec_(idx), ": ", udec_(worker_result[idx]), " iterations, ", udec_(worker_errors[idx]), " errors")
         if worker_result[idx] < ITERATIONS
             totalErrors++   ' Worker didn't complete all iterations
-    ' All workers should complete all iterations (even if some ops fail)
     utils.evaluateSubValue(totalErrors, @"Workers that didn't complete", 0)
-    ' ... but "completed" alone is vacuous: a worker whose every open/read
-    ' failed still finishes its loop on time. Bound the failures per worker so
-    ' total operational failure cannot score as a pass.
+    ' "Completed" alone is vacuous: a worker whose every open/read failed still finishes its
+    ' loop on time. Each worker's failed-operation count must therefore be zero as well.
     repeat idx from 0 to NUM_WORKER_COGS - 1
-        utils.evaluateSubBool(worker_errors[idx] < ITERATIONS, @"worker had at least one clean iteration", true)
+        utils.evaluateSubValue(worker_errors[idx], @"worker error count", 0)
     utils.showSubTestResults()
 
     ' Stop worker cogs
@@ -422,10 +416,10 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
     utils.startTestGroup(@"Per-Cog Error Storage")
 
     utils.startTest(@"error() returns value for calling cog")
-    ' This tests that error() uses COGID() correctly
-    result := sd.error()  ' Should return 0 (SUCCESS) or last error
-    debug("  Main cog error(): ", sdec_(result))
-    utils.recordPass()
+    ' This tests that error() uses COGID() correctly: the last driver call this cog made
+    ' was the successful close of the fixture read-back, so its own slot holds SUCCESS
+    result := sd.error()
+    utils.evaluateSingleValue(result, @"suite cog error()", sd.SUCCESS)
 
     ' Two cogs must not observe each other's error slots. This matters more under
     ' write-on-exit than it did before: every operation now WRITES the slot on
@@ -511,7 +505,7 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
     else
         worker_status[NUM_WORKER_COGS - 1] := STATUS_FAIL
     sync_barrier := 1
-    utils.recordPass()
+    utils.evaluateSingleValue(launched_cogs[NUM_WORKER_COGS - 1], @"overrun worker launched on its mapped cog", utils.COG_HELPER_BASE + NUM_WORKER_COGS - 1)
 
     waitForWorkers()
     utils.checkGuard(@worker_buffers_guard, @"worker_buffers guard (unaffected by stack-overrun arm)")
@@ -654,12 +648,18 @@ PRI worker_stress_test(worker_id) | iter, handle, bytesRead, expectedLen
                 reportBusHealth(@"stress worker")
             worker_errors[worker_id]++
         else
-            ' Read into worker's dedicated buffer (NOT stack!)
+            ' Read into worker's dedicated buffer (NOT stack!), cleared first so a read that
+            ' returns nothing cannot leave an earlier iteration's bytes to compare
+            bytefill(@worker_buffers[worker_id * 64], 0, 64)
             bytesRead := sd.readHandle(handle, @worker_buffers[worker_id * 64], expectedLen)
             if bytesRead <> expectedLen
                 if worker_errors[worker_id] == 0
                     debug("  Stress worker ", udec_(worker_id), " iter ", udec_(iter), ": readHandle returned ", sdec_(bytesRead), " of ", udec_(expectedLen), " error=", sdec_(sd.error()))
                     reportBusHealth(@"stress worker")
+                worker_errors[worker_id]++
+            elseifnot strcomp(@worker_buffers[worker_id * 64], @testContent)
+                if worker_errors[worker_id] == 0
+                    debug("  Stress worker ", udec_(worker_id), " iter ", udec_(iter), ": bytes read differ from the content written")
                 worker_errors[worker_id]++
 
             ' Close file
@@ -738,7 +738,7 @@ PRI waitForWorkers() | idx, allDone
     ' therefore never fed to cogstop -- it is left to finish on its own, which it always
     ' does, because every wait under the worker is bounded.
     ' This suite simply stops waiting for it and reports what it left behind.
-    debug("  ROSTER AT TIMEOUT: ", udec_(launched_cogs[0]), " ", udec_(launched_cogs[1]), " ", udec_(launched_cogs[2]), " (-1 = already reaped; status ", udec_(worker_status[0]), " ", udec_(worker_status[1]), " ", udec_(worker_status[2]), ")")
+    debug("  ROSTER AT TIMEOUT: ", sdec_(launched_cogs[0]), " ", sdec_(launched_cogs[1]), " ", sdec_(launched_cogs[2]), " (-1 = already reaped; status ", sdec_(worker_status[0]), " ", sdec_(worker_status[1]), " ", sdec_(worker_status[2]), ")")
 
     repeat idx from 0 to NUM_WORKER_COGS - 1
         if worker_status[idx] == STATUS_RUNNING
@@ -750,6 +750,19 @@ PRI waitForWorkers() | idx, allDone
             ' Clear the roster entry, not the cog: this is what keeps stopWorkerCogs()
             ' below from ever reaching a cogstop() on it too.
             launched_cogs[idx] := -1
+
+
+PRI launchedWorkerCount() : launchedCount | idx
+    ' Count the workers whose launch started a cog on their mapped helper cog.
+    '
+    ' @returns launchedCount - Workers 0 to NUM_WORKER_COGS-1 whose launched_cogs entry is
+    '                          COG_HELPER_BASE + idx; a refused launch leaves -1
+    ' @local idx - Worker index
+
+    launchedCount := 0
+    repeat idx from 0 to NUM_WORKER_COGS - 1
+        if launched_cogs[idx] == utils.COG_HELPER_BASE + idx
+            launchedCount++
 
 
 PRI stopWorkerCogs() | idx
@@ -772,16 +785,24 @@ PRI readFileToBuffer(worker_id, handle) : bytesRead | fileSize, toRead
     ' @param handle - Open file handle to read from
     ' @returns bytesRead - Number of bytes actually read into buffer
     ' @local fileSize - Total file size reported by fileSizeHandle()
-    ' @local toRead - Clamped byte count (min of fileSize, 64)
+    ' @local toRead - Length of the fixture content written to the file (fits the 64-byte worker buffer)
 
+    toRead := strsize(@testContent)
     fileSize := sd.fileSizeHandle(handle)
-    toRead := fileSize <# 64  ' Limit to 64 bytes to fit in worker buffer
+    if fileSize <> toRead
+        debug("  Worker ", udec_(worker_id), ": fileSizeHandle returned ", sdec_(fileSize), ", expected ", udec_(toRead))
+        worker_errors[worker_id]++
 
+    ' Clear the slice first: a read that returns nothing must not leave an earlier read's bytes to compare
+    bytefill(@worker_buffers[worker_id * 64], 0, 64)
     bytesRead := sd.readHandle(handle, @worker_buffers[worker_id * 64], toRead)
 
     if bytesRead <> toRead
         debug("  Worker ", udec_(worker_id), ": readHandle returned ", sdec_(bytesRead), " of ", udec_(toRead), " error=", sdec_(sd.error()))
         reportBusHealth(@"read worker")
+        worker_errors[worker_id]++
+    elseifnot strcomp(@worker_buffers[worker_id * 64], @testContent)
+        debug("  Worker ", udec_(worker_id), ": bytes read differ from the content written")
         worker_errors[worker_id]++
 
 
@@ -851,6 +872,9 @@ PRI reportBusHealth(pWho) | result_code, r1_resp, data_resp, sector_num, lastR1,
     ' unfinished. Callable from any cog: every getter is a DAT read.
     '
     ' @param pWho - Which caller is reporting, for the reader of the log
+    '
+    ' The counters and the last R1 are the bus's own, not this caller's: another cog's
+    ' command may have run since the failing call, so they are the most recent on the bus.
 
     result_code, r1_resp, data_resp, sector_num := sd.getWriteDiag()
     ' The R1 the last command acted on. A -3 (E_BAD_RESPONSE) is a refused R1, and no counter
@@ -858,8 +882,8 @@ PRI reportBusHealth(pWho) | result_code, r1_resp, data_resp, sector_num, lastR1,
     ' A $0F / $F0 here is a clean $00 read four bits out of step -- the misframed-bus signature
     ' the short-clock test produces on purpose.
     lastR1, lastOp := sd.getCmdLastR1()
-    debug("    LAST R1 (", zstr_(pWho), "): CMD", udec_(lastOp), " R1=", sdec_(lastR1), " (", uhex_byte_(lastR1), ")")
-    debug("    BUS HEALTH (", zstr_(pWho), "): rxTimeouts=", udec_(sd.getRxTimeoutCount()), " crcMismatch=", udec_(sd.getCRCMismatchCount()), " crcRetry=", udec_(sd.getCRCRetryCount()), " lastWrite=", sdec_(result_code), " r1=", uhex_byte_(r1_resp), " dataResp=", uhex_byte_(data_resp), " sector=", udec_(sector_num), " writeRefused=", udec_(sd.debugGetWriteRefusedCount()), " busyTimedOut=", udec_(sd.debugGetLastBusyTimedOut()))
+    debug("    MOST RECENT R1 ON BUS (", zstr_(pWho), "): CMD", udec_(lastOp), " R1=", sdec_(lastR1), " (", uhex_byte_(lastR1), ")")
+    debug("    BUS HEALTH, MOST RECENT ON BUS (", zstr_(pWho), "): rxTimeouts=", udec_(sd.getRxTimeoutCount()), " crcMismatch=", udec_(sd.getCRCMismatchCount()), " crcRetry=", udec_(sd.getCRCRetryCount()), " lastWrite=", sdec_(result_code), " r1=", uhex_byte_(r1_resp), " dataResp=", uhex_byte_(data_resp), " sector=", udec_(sector_num), " writeRefused=", udec_(sd.debugGetWriteRefusedCount()), " busyTimedOut=", udec_(sd.debugGetLastBusyTimedOut()))
 
 
 PRI cleanupTestFiles()
