@@ -1907,10 +1907,11 @@ for i in "${!SUITES[@]}"; do
     SUITE_REASON=""
     if [[ $RUN_EXIT -eq 4 ]]; then
         # run_test.sh exit 4: pnut-term-ts exited non-zero, but this run's log carries
-        # END_SESSION and a totals line, so the suite RAN. Score it on its result -- the
+        # END_SESSION, so the suite RAN. run_test.sh does not require a totals line for that,
+        # because a diagnostic prints none; a suite must. Score it on its result -- the
         # anomaly is in the terminal, not the subject. Falls through to the normal
         # summary/count checks below, exactly like exit 0, and is only marked `fail` if
-        # the suite itself actually failed.
+        # the suite itself actually failed or printed no totals.
         SUITE_REASON="terminal exit anomaly (pnut-term-ts non-zero on a completed run)"
         TERMINAL_ANOMALIES+=("$BASENAME")
     fi
@@ -1930,7 +1931,7 @@ for i in "${!SUITES[@]}"; do
         if [[ "$SUMMARY_FOUND" == true ]]; then
             SUITE_REASON="CONTRADICTION: exit 2 (never downloaded) but this run's log shows ${SUITE_PASS} pass / ${SUITE_FAIL} fail"
         fi
-    elif [[ "$SUMMARY_FOUND" == false && $RUN_EXIT -eq 0 ]]; then
+    elif [[ "$SUMMARY_FOUND" == false && ( $RUN_EXIT -eq 0 || $RUN_EXIT -eq 4 ) ]]; then
         SUITE_STATE="fail"
         SUITE_REASON="no-summary"
     elif [[ "$BAD_COUNTS" == true ]]; then
