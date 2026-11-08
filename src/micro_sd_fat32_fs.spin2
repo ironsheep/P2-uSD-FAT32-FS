@@ -1947,7 +1947,13 @@ PUB driverVersionString() : p_version
 
 PUB start(_cs, _mosi, _miso, _sck) : workerCogId
 '' Start worker cog (singleton) - initialize SD card driver and launch dedicated worker cog.
-'' This method is idempotent - calling multiple times is safe.
+''
+'' ON A DRIVER ALREADY RUNNING, start() STARTS NOTHING AND IGNORES THE PINS PASSED. It returns
+'' the running worker's cog and sets ERROR() to SUCCESS. The pins are neither checked nor
+'' used: the worker keeps the pins it was started with, even when the call names a different
+'' set, or a set this method would refuse on a stopped driver. To move to other pins, call
+'' stop() first. (mount() and initCardOnly() do refuse a different pin set while the worker
+'' runs; start() does not.)
 ''
 '' @param _cs - Chip select pin number
 '' @param _mosi - Master Out Slave In pin number
@@ -1955,7 +1961,8 @@ PUB start(_cs, _mosi, _miso, _sck) : workerCogId
 '' @param _sck - Serial clock pin number
 '' @returns workerCogId - Cog ID (0-7) on success, or a negative error code:
 ''   E_BAD_PIN_CONFIG (-9) for a pin above 63 or SPI pins too far apart,
-''   E_NO_LOCK (-64) when no hardware lock is free, E_NO_COG (-65) when no cog is free
+''   E_NO_LOCK (-64) when no hardware lock is free, E_NO_COG (-65) when no cog is free.
+''   On a driver already running, always the running worker's cog
 
 ' Check if already started (singleton pattern)
 
@@ -2108,7 +2115,16 @@ PUB mount(_cs, _mosi, _miso, _sck) : status
 '' the MBR partition it sits in; the driver counts the volume's clusters from
 '' that field, once, at mount, and never allocates a cluster past the last one.
 '' E_NOT_FAT32 also refuses a card whose sector 0 (the MBR) has no $55,$AA signature at
-'' bytes 510/511, before its partition entry is trusted.
+'' bytes 510/511, before its partition entry is trusted, and a card whose first partition
+'' entry has a type other than $0B or $0C -- including 0, an empty entry -- before its boot
+'' sector is read. It also refuses a boot sector whose BPB_NumFATs is not 2: 0, above 2, or
+'' 1, which the specification allows but this driver, which keeps two identical FATs, does
+'' not support.
+''
+'' A MOUNT WHILE ALREADY MOUNTED IS NOT AN ERROR. mount() on the pins of the volume already
+'' mounted returns SUCCESS and does nothing else: the card is not read again and the open
+'' handles stay open. A valid pin set that differs from the one the running worker drives is
+'' refused with E_BAD_PIN_CONFIG, whether or not a volume is mounted.
 '' E_NOT_FAT32 also refuses a boot sector that is not a FAT32 one by the specification's
 '' own fields: a reserved sector count of 0, a signature other than $55,$AA at bytes
 '' 510/511, a filesystem version other than 0:0, a nonzero BPB_RootEntCnt, BPB_TotSec16
@@ -2143,8 +2159,9 @@ PUB mount(_cs, _mosi, _miso, _sck) : status
 '' @param _mosi - Master Out Slave In pin number
 '' @param _miso - Master In Slave Out pin number
 '' @param _sck - Serial clock pin number
-'' @returns status - SUCCESS (0) on success, negative error code on failure
-''                   (E_NO_CARD, E_NOT_FAT32, E_BAD_SECTOR_SIZE, ...)
+'' @returns status - SUCCESS (0) on success, and when a volume is already mounted on these
+''                   pins; negative error code on failure (E_NO_CARD, E_NOT_FAT32,
+''                   E_BAD_SECTOR_SIZE, E_BAD_PIN_CONFIG, ...)
 
 ' Check if already mounted
 
@@ -2239,9 +2256,18 @@ PUB unmount() : status
 '' nothing there. A failure of that write is one of the steps' failures. See
 '' volumeFlagsAtMount() [SD_INCLUDE_HEALTH] for reading the state back at the next mount.
 ''
+'' With no worker running -- before the first mount() or initCardOnly(), or after stop() --
+'' there is no session to end: unmount() returns E_NOT_MOUNTED and sends nothing to the card.
+''
+'' IN RAW MODE (after initCardOnly(), with no volume mounted) unmount() ENDS THE RAW SESSION.
+'' There is no volume and no handle, so it writes no sector; it returns SUCCESS and resets the
+'' driver to no mode (MODE_NONE). The worker keeps running on its pins, and the next mount()
+'' or initCardOnly() initializes the card again.
+''
 '' @returns status - SUCCESS (0) on success, negative error code of the first step that
 ''                   failed, or else of the first earlier failure on an open handle.
-''                   The unmount always completes
+''                   The unmount always completes. E_NOT_MOUNTED (-20) when the worker is
+''                   not running. SUCCESS in RAW mode
 
   status := send_command(CMD_UNMOUNT, 0, 0, 0, 0)
   DEBUG[CH_API]("  [unmount] Card unmounted")
@@ -2276,12 +2302,15 @@ PUB openFileRead(p_path) : handle
 '' the path has reached ("./LOG.TXT" is LOG.TXT in the working directory), so "." itself
 '' names a directory and returns E_NOT_A_FILE here.
 ''
+'' With no volume mounted -- no worker running, after unmount(), or in the raw mode
+'' initCardOnly() leaves -- the call returns E_NOT_MOUNTED and opens nothing.
+''
 '' @param p_path - Pointer to null-terminated path string
 '' @returns handle - Non-negative file handle on success, negative error code on failure
-''                   (E_FILE_NOT_FOUND, E_NOT_A_FILE for a directory, E_FILE_TOO_LARGE,
-''                   E_TOO_MANY_FILES, E_BAD_CHAIN, or a card-level code when a directory
-''                   sector could not be read). Treat the value as opaque: only its sign is
-''                   meaningful
+''                   (E_NOT_MOUNTED, E_FILE_NOT_FOUND, E_NOT_A_FILE for a directory,
+''                   E_FILE_TOO_LARGE, E_TOO_MANY_FILES, E_BAD_CHAIN, or a card-level code
+''                   when a directory sector could not be read). Treat the value as opaque:
+''                   only its sign is meaningful
 
   handle := send_command(CMD_OPEN_READ, p_path, 0, 0, 0)
   if handle == SUCCESS
@@ -2350,9 +2379,13 @@ PUB createFileNew(p_path) : handle
 '' the first write allocates one, so a create takes no space from the volume and a full volume
 '' reports E_DISK_FULL from the first write.
 ''
+'' With no volume mounted -- no worker running, after unmount(), or in the raw mode
+'' initCardOnly() leaves -- the call returns E_NOT_MOUNTED and creates nothing.
+''
 '' @param p_path - Pointer to null-terminated path string
-'' @returns handle - Non-negative file handle on success, negative error code on failure.
-''                   Treat the value as opaque: only its sign is meaningful
+'' @returns handle - Non-negative file handle on success, negative error code on failure
+''                   (E_NOT_MOUNTED, E_INVALID_PARAM, ...). Treat the value as opaque: only
+''                   its sign is meaningful
 
   handle := send_command(CMD_CREATE, p_path, 0, 0, 0)
   if handle == SUCCESS
@@ -2749,9 +2782,13 @@ PUB changeDirectory(name_ptr) : status
 '' alone returns SUCCESS and leaves the working directory where it is, and "./SUB" is SUB.
 '' ".." names the parent; the root has none, so ".." there returns E_FILE_NOT_FOUND.
 ''
+'' With no volume mounted -- no worker running, after unmount(), or in the raw mode
+'' initCardOnly() leaves -- the call returns E_NOT_MOUNTED and changes nothing.
+''
 '' @param name_ptr - Pointer to null-terminated directory name string
 '' @returns status - SUCCESS (0) on success, negative error code on failure
-''                   (E_FILE_NOT_FOUND, E_NOT_A_DIR, E_BAD_CHAIN, or a card-level code)
+''                   (E_NOT_MOUNTED, E_FILE_NOT_FOUND, E_NOT_A_DIR, E_BAD_CHAIN, or a
+''                   card-level code)
 
   status := send_command(CMD_CHDIR, name_ptr, 0, 0, 0)
 
@@ -2903,7 +2940,12 @@ PUB freeSpace() : sectorCount
 '' a signed long. Divide it with +/ and compare it with +< and +>, as cardSizeSectors()'s
 '' result is handled. A failure is never a negative value: it is 0, with the reason in ERROR().
 ''
+'' With no volume mounted -- no worker running, after unmount(), after a refused mount(), or in
+'' the raw mode initCardOnly() leaves -- there is nothing to count: it returns 0 and ERROR()
+'' reads E_NOT_MOUNTED.
+''
 '' @returns sectorCount - Number of free sectors on the card (unsigned), or 0 if the scan failed
+''                        or no volume is mounted (the reason in ERROR())
 
   if send_command(CMD_FREESPACE, 0, 0, 0, 0) == SUCCESS
     sectorCount := pb_data0
@@ -3715,6 +3757,10 @@ PUB cardWarnings() : warning_flags
 '' and the constant is now CC_CMD23_SUPPORTED. Code testing for CMD23 must call the other
 '' method; nothing else changes.
 ''
+'' A pure accessor: it issues no command and leaves ERROR() as it was. The flags are kept from
+'' the last mount() or initCardOnly(), so they still answer after stop(). No bit outside
+'' CW_WARNING_MASK is ever set.
+''
 '' @returns warning_flags - Bitmask of CW_* constants (CW_NONE if the card is clean)
 
   warning_flags := card_warning_flags & CW_WARNING_MASK
@@ -3736,6 +3782,10 @@ PUB cardCapabilities() : capability_flags
 ''                              Unless cardWarnings() also reports CW_NO_CMD_CRC or
 ''                              CW_NO_DATA_CRC, mount() leaves the card's CRC checking ON
 ''                              for this card -- see setCommandCRCChecking()
+''
+'' A pure accessor: it issues no command and leaves ERROR() as it was. The flags are kept from
+'' the last mount() or initCardOnly(), so they still answer after stop(). No bit outside
+'' CC_CAPABILITY_MASK is ever set.
 ''
 '' @returns capability_flags - Bitmask of CC_* constants (CC_NONE if none detected)
 
@@ -4029,6 +4079,14 @@ PUB initCardOnly(_cs, _mosi, _miso, _sck) : status
 '' Starts worker cog and initializes card for raw sector access (MODE_RAW).
 '' Refused with E_NOT_MOUNTED while a filesystem is mounted -- unmount first.
 ''
+'' WHILE THE WORKER RUNS, THE PINS MUST BE ITS PINS. A valid pin set that differs from the one
+'' the running worker drives, in any of the four pins, is refused with E_BAD_PIN_CONFIG and
+'' nothing is sent to the card; stop() first to move to other pins.
+''
+'' A REPEAT IN RAW MODE DOES NOT RE-INITIALIZE. Called on the same pins while the driver is
+'' already in RAW mode, initCardOnly() returns SUCCESS and sends nothing to the card: the card
+'' keeps the state the first call left it in.
+''
 '' *** KNOWN LIMITATION: a card that is PRESENT but has stopped answering reports
 '' E_NO_CARD (-8), the same as an empty socket. *** The two are not currently
 '' distinguishable. A card that goes busy mid-write and wedges walks
@@ -4046,8 +4104,10 @@ PUB initCardOnly(_cs, _mosi, _miso, _sck) : status
 ''                   E_BAD_RESPONSE (-3) and E_TIMEOUT (-1) -- initCard() records the
 ''                   specific cause in last_init_error and this returns that. Before
 ''                   the card is touched it can also return E_BAD_PIN_CONFIG (-9) for
-''                   a pin set start() would refuse, E_NOT_MOUNTED (-20) while a
+''                   a pin set start() would refuse or, while the worker runs, for a
+''                   pin set other than its own, E_NOT_MOUNTED (-20) while a
 ''                   filesystem is mounted, and start()'s E_NO_LOCK (-64) or E_NO_COG (-65).
+''                   SUCCESS without touching the card when already in RAW mode.
 ''                   *** E_INIT_FAILED (-21) IS NEVER RETURNED. *** It is the generic
 ''                   code that the specific causes replace; nothing produces it, so
 ''                   testing for it will never match. See the constant's own note.
@@ -4174,6 +4234,11 @@ PUB readSectorRaw(sector, p_buffer) : status
 '' Read a sector at absolute LBA address - low-level for verification.
 '' Bypasses filesystem. Requires initCardOnly() or mount() first.
 ''
+'' A sector past the card's last one (cardSizeSectors() or above) is refused by the card, in
+'' one of the two ways the SD spec allows, and the card chooses which: an R1 with its parameter
+'' or address error bit returns E_IO_ERROR, and a data error token with its out-of-range bit
+'' returns E_BAD_RESPONSE. A read that does not return SUCCESS leaves p_buffer as it was given.
+''
 '' @param sector - Absolute LBA sector number
 '' @param p_buffer - Pointer to 512-byte buffer to receive data
 '' @returns status - SUCCESS (0) on success, negative error code on failure
@@ -4243,6 +4308,11 @@ PUB readSectorsRaw(start_sector, count, p_buffer) : status | validated
 '' validate sitting in your buffer; lastRawSectorCount() names how many. Call it after
 '' this method returns non-zero if you need to know what survived.
 ''
+'' A COUNT OF 0 returns SUCCESS and reads nothing: p_buffer is not written, and
+'' lastRawSectorCount() reads 0. A NEGATIVE COUNT is refused before any command is sent:
+'' it returns E_INVALID_PARAM, which ERROR() also reports, p_buffer is not written,
+'' lastRawSectorCount() reads 0, and nothing is recorded against a mounted volume.
+''
 '' @param start_sector - First sector to read (absolute LBA)
 '' @param count - Number of sectors to read
 '' @param p_buffer - Pointer to buffer (must be count * 512 bytes)
@@ -4250,14 +4320,17 @@ PUB readSectorsRaw(start_sector, count, p_buffer) : status | validated
 ''                   negative error code -- see lastRawSectorCount() for how many validated
 '' @local validated - Sectors validated per the worker, staged into last_raw_sector_count
 
-  status := send_command(CMD_READ_SECTORS, start_sector, count, p_buffer, 0)
-  if status == SUCCESS
-    validated := pb_data0
+  if count < 0                                                                  ' the caller's argument, not a disk event: refused before any command
+    status := set_error(E_INVALID_PARAM)                                        ' validated stays 0
   else
-    ' FLOOR AT ZERO ON PURPOSE -- see writeSectorsRaw(): send_command's pre-worker exits
-    ' leave their own error code in pb_data0, which read as a count would be negative.
-    validated := pb_data0 #> 0                                                  ' the sectors that validated, not a blanket 0
-    set_error(status)                                                           ' ERROR() carries the reason -- E_CRC_ERROR for a data CRC mismatch
+    status := send_command(CMD_READ_SECTORS, start_sector, count, p_buffer, 0)
+    if status == SUCCESS
+      validated := pb_data0
+    else
+      ' FLOOR AT ZERO ON PURPOSE -- see writeSectorsRaw(): send_command's pre-worker exits
+      ' leave their own error code in pb_data0, which read as a count would be negative.
+      validated := pb_data0 #> 0                                                ' the sectors that validated, not a blanket 0
+      set_error(status)                                                         ' ERROR() carries the reason -- E_CRC_ERROR for a data CRC mismatch
   last_raw_sector_count := validated                                            ' written here, AFTER send_command -- never in the worker's timed path
 
 PUB writeSectorsRaw(start_sector, count, p_buffer) : status | written
@@ -4284,6 +4357,11 @@ PUB writeSectorsRaw(start_sector, count, p_buffer) : status | written
 '' write of the session: while no mark of the session has succeeded, it marks the volume in
 '' use in FAT[1].
 ''
+'' A COUNT OF 0 returns SUCCESS and writes nothing: no sector is addressed, and
+'' lastRawSectorCount() reads 0. A NEGATIVE COUNT is refused before any command is sent:
+'' it returns E_INVALID_PARAM, which ERROR() also reports, lastRawSectorCount() reads 0, and
+'' nothing is recorded against a mounted volume.
+''
 '' @param start_sector - First sector to write (absolute LBA)
 '' @param count - Number of sectors to write
 '' @param p_buffer - Pointer to buffer with data (must be count * 512 bytes)
@@ -4291,15 +4369,18 @@ PUB writeSectorsRaw(start_sector, count, p_buffer) : status | written
 ''                   code -- see lastRawSectorCount() for how many were actually programmed
 '' @local written - Sectors the card acknowledged, staged into last_raw_sector_count
 
-  status := send_command(CMD_WRITE_SECTORS, start_sector, count, p_buffer, 0)
-  if status == SUCCESS
-    written := pb_data0
+  if count < 0                                                                  ' the caller's argument, not a disk event: refused before any command
+    status := set_error(E_INVALID_PARAM)                                        ' written stays 0
   else
-    ' FLOOR AT ZERO ON PURPOSE. send_command has exits that never reach the worker
-    ' (E_NOT_MOUNTED, E_ASYNC_BUSY), and the E_NOT_MOUNTED one leaves its own code in
-    ' pb_data0 -- reading that as a count would return a NEGATIVE number of sectors.
-    written := pb_data0 #> 0                                                    ' partial count when the worker ran; 0 when it never did
-    set_error(status)                                                           ' explicit, mirroring readSectorsRaw; send_command's write-on-exit already recorded it
+    status := send_command(CMD_WRITE_SECTORS, start_sector, count, p_buffer, 0)
+    if status == SUCCESS
+      written := pb_data0
+    else
+      ' FLOOR AT ZERO ON PURPOSE. send_command has exits that never reach the worker
+      ' (E_NOT_MOUNTED, E_ASYNC_BUSY), and the E_NOT_MOUNTED one leaves its own code in
+      ' pb_data0 -- reading that as a count would return a NEGATIVE number of sectors.
+      written := pb_data0 #> 0                                                  ' partial count when the worker ran; 0 when it never did
+      set_error(status)                                                         ' explicit, mirroring readSectorsRaw; send_command's write-on-exit already recorded it
   last_raw_sector_count := written                                              ' written here, AFTER send_command -- never in the worker's timed path
 
 PUB lastRawSectorCount() : sectorCount
@@ -4344,8 +4425,16 @@ PUB readCIDRaw(p_buf) : status
 '' Contains manufacturer ID, product name, serial number, and manufacturing date.
 '' Routes through worker cog which owns the SPI pins.
 ''
+'' The CRC-16 the card sends after the register is checked, and a read whose CRC is wrong is
+'' made again, up to MAX_REG_CRC_ATTEMPTS attempts in all. The check is skipped on a card whose
+'' cardWarnings() carries CW_NO_DATA_CRC, and a $0000 or $FFFF placeholder CRC is accepted.
+'' The status is also left in ERROR().
+''
 '' @param p_buf - Pointer to 16-byte buffer to receive CID data
-'' @returns status - SUCCESS (0) on success, negative error code on failure
+'' @returns status - SUCCESS (0); E_NOT_MOUNTED (-20) when the worker cog is not running;
+''                   E_CRC_ERROR when the CRC was wrong on every attempt; E_BAD_RESPONSE when
+''                   the card answered the command with an error R1; E_TIMEOUT when no R1 or
+''                   no data token arrived
 
   status := send_command(CMD_READ_CID, p_buf, 0, 0, 0)
   if status == SUCCESS
@@ -4358,8 +4447,14 @@ PUB readCSDRaw(p_buf) : status
 '' Contains card capacity, speed, and features.
 '' Routes through worker cog which owns the SPI pins.
 ''
+'' The register's CRC-16 is checked and the read retried as readCIDRaw() describes, and the
+'' status is also left in ERROR().
+''
 '' @param p_buf - Pointer to 16-byte buffer to receive CSD data
-'' @returns status - SUCCESS (0) on success, negative error code on failure
+'' @returns status - SUCCESS (0); E_NOT_MOUNTED (-20) when the worker cog is not running;
+''                   E_CRC_ERROR when the CRC was wrong on every one of MAX_REG_CRC_ATTEMPTS
+''                   attempts; E_BAD_RESPONSE when the card answered the command with an error
+''                   R1; E_TIMEOUT when no R1 or no data token arrived
 
   status := send_command(CMD_READ_CSD, p_buf, 0, 0, 0)
   if status == SUCCESS
@@ -4372,8 +4467,15 @@ PUB readSCRRaw(p_buf) : status
 '' Contains SD spec version and bus widths.
 '' Routes through worker cog which owns the SPI pins.
 ''
+'' ACMD51 is an application command, sent after a CMD55 prefix. The register's CRC-16 is
+'' checked and the read retried as readCIDRaw() describes, and the status is also left in
+'' ERROR().
+''
 '' @param p_buf - Pointer to 8-byte buffer to receive SCR data
-'' @returns status - SUCCESS (0) on success, negative error code on failure
+'' @returns status - SUCCESS (0); E_NOT_MOUNTED (-20) when the worker cog is not running;
+''                   E_BAD_RESPONSE when the card refused the CMD55 prefix or answered ACMD51
+''                   with an error R1; E_CRC_ERROR when the CRC was wrong on every one of
+''                   MAX_REG_CRC_ATTEMPTS attempts; E_TIMEOUT when no R1 or no data token arrived
 
   status := send_command(CMD_READ_SCR, p_buf, 0, 0, 0)
   if status == SUCCESS
@@ -4385,8 +4487,15 @@ PUB readSDStatusRaw(p_buf) : status
 '' Read SD Status register (ACMD13) - returns 64 bytes of card status.
 '' Contains Speed Class, UHS Speed Grade, Video Speed Class, and more.
 ''
+'' ACMD13 is an application command, sent after a CMD55 prefix. The register's CRC-16 is
+'' checked and the read retried as readCIDRaw() describes, and the status is also left in
+'' ERROR().
+''
 '' @param p_buf - Pointer to 64-byte buffer to receive SD Status data
-'' @returns status - SUCCESS (0) on success, negative error code on failure
+'' @returns status - SUCCESS (0); E_NOT_MOUNTED (-20) when the worker cog is not running;
+''                   E_BAD_RESPONSE when the card refused the CMD55 prefix or answered ACMD13
+''                   with an error R1; E_CRC_ERROR when the CRC was wrong on every one of
+''                   MAX_REG_CRC_ATTEMPTS attempts; E_TIMEOUT when no R1 or no data token arrived
 
   status := send_command(CMD_READ_SD_STATUS, p_buf, 0, 0, 0)
   if status == SUCCESS
@@ -4397,6 +4506,9 @@ PUB readSDStatusRaw(p_buf) : status
 PUB getOCR() : ocr
 '' Get cached OCR register value - Operating Conditions Register from card init.
 '' Contains card capacity status (CCS) and voltage range.
+''
+'' A pure accessor: it issues no command and leaves ERROR() as it was. The value is kept from
+'' the last mount() or initCardOnly(), so it still answers after stop().
 ''
 '' @returns ocr - 32-bit OCR value, or 0 if card not initialized
 
@@ -4430,6 +4542,9 @@ PUB setHighSpeedNegotiation(mode) : status
 '' at mount today; an application that must stay on the default clock whatever HS_AUTO
 '' comes to mean sets HS_NEVER, and needs no code edit beyond that one call.
 ''
+'' An accepted mode does not write ERROR(): the code the last command left there stays. A
+'' refused mode stores E_INVALID_PARAM in ERROR().
+''
 '' @param mode - HS_AUTO, HS_ALWAYS or HS_NEVER
 '' @returns status - SUCCESS (0), or E_INVALID_PARAM (-94) if mode is not one of the three
 ''                   (the current setting is then left unchanged)
@@ -4445,7 +4560,8 @@ PUB highSpeedNegotiation() : mode
 '' Read the current high-speed negotiation setting.
 ''
 '' Bare-noun name, matching freeSpace() and cardWarnings(): this reports a property of
-'' the driver, not a register read or a diagnostic.
+'' the driver, not a register read or a diagnostic. A pure accessor: it issues no command and
+'' leaves ERROR() as it was. Before any setting it reads HS_AUTO.
 ''
 '' @returns mode - HS_AUTO, HS_ALWAYS or HS_NEVER
 
@@ -4469,6 +4585,17 @@ PUB attemptHighSpeed() : bHsActive
 '' On success the SPI clock is raised toward 50 MHz; the frequency actually reached
 '' is the highest achievable one at or below 50 MHz for the current sysclk (43_750_000 Hz at 350 MHz),
 '' so read getSPIFrequency() for the clock and isHighSpeedActive() for the mode.
+''
+'' THE FALSE OUTCOMES, BY WHAT ERROR() HOLDS AFTERWARDS:
+''   SUCCESS       - the card answered that it does not offer high speed, or HS_NEVER is set
+''                   (then the card is not asked at all: no command is sent). The clock is
+''                   left where it was.
+''   E_IO_ERROR    - the card could not be asked (its SCR or CMD6 query failed, the CMD55
+''                   prefix included), the switch failed, or the 50 MHz verify read back
+''                   different data. A failed query leaves the clock where it was; after a
+''                   failed switch or verify the card is put back in default speed mode.
+''   another code  - the read that captures or verifies the baseline sector failed: its code
+''   E_NOT_MOUNTED - no worker cog is running, so nothing could be asked
 ''
 '' @returns bHsActive - TRUE if high-speed mode is active, FALSE if not (see ERROR() for
 ''                  whether the card declined or could not be asked)
@@ -4515,6 +4642,9 @@ PUB checkHighSpeedCapability() : bCapable
 '' RETURNS AN HONEST BOOLEAN. FALSE means the card reported no high-speed function, or the
 '' question could not be put to it; ERROR() says which. See attemptHighSpeed().
 ''
+'' With no worker cog running it returns FALSE and stores E_NOT_MOUNTED in ERROR(). When the
+'' card answered, ERROR() is SUCCESS whatever the answer.
+''
 '' @returns bCapable - TRUE if high-speed function is supported, FALSE if not or unknown
 ''                    (see ERROR())
 
@@ -4539,6 +4669,10 @@ PUB setSPISpeed(freq) : actual_hz
 '' clamped truth. Diagnostic tools may lift the bound via
 '' debugSetOverspeedAllowed() [SD_INCLUDE_DEBUG].
 ''
+'' Setting a speed while the card is in high-speed mode takes the card out of it
+'' (isHighSpeedActive() then reads FALSE). With no worker cog running nothing is set: the call
+'' returns 0 and stores E_NOT_MOUNTED in ERROR().
+''
 '' @param freq - Target SPI frequency in Hz
 '' @returns actual_hz - Actual frequency achieved (at or below freq: rounded down to
 ''                      a whole half-period, or lowered to the production ceiling), or 0 if the speed
@@ -4556,12 +4690,19 @@ PUB setSPISpeed(freq) : actual_hz
 PUB getSPIFrequency() : hz
 '' Get current SPI clock frequency in Hz.
 ''
-'' @returns hz - Current SPI clock frequency in Hz
+'' The bus runs at clkfreq / (2 * half-period), which is rarely a whole number of Hz. This
+'' reports it rounded UP to the next whole Hz, so it exceeds the true rate by less than 1 Hz,
+'' and setSPISpeed(getSPIFrequency()) always selects the rate already in use.
+''
+'' @returns hz - Current SPI clock frequency in Hz, rounded up to a whole Hz
 
   hz := spi_freq
 
 PUB getCardMaxSpeed() : hz
 '' Get card's reported maximum speed from CSD TRAN_SPEED field.
+''
+'' A pure accessor: it issues no command and leaves ERROR() as it was. The value is kept from
+'' the last mount() or initCardOnly(), so it still answers after stop().
 ''
 '' @returns hz - Card's maximum speed in Hz
 
@@ -4571,13 +4712,20 @@ PUB getManufacturerID() : mid
 '' Get card manufacturer ID (MID) from CID register.
 '' Common IDs: $03=SanDisk, $1B=Samsung, $1D=ADATA, $27=Phison, $28=Lexar.
 ''
+'' A pure accessor: it issues no command and leaves ERROR() as it was. The value is kept from
+'' the last mount() or initCardOnly(), so it still answers after stop().
+''
 '' @returns mid - Manufacturer ID byte
 
   mid := card_mfr_id
 
 PUB getReadTimeout() : ms
 '' Get read timeout from CSD register in milliseconds.
-'' SDHC/SDXC: Fixed 100ms per spec. SDSC: Calculated from TAAC/NSAC.
+'' SDHC/SDXC (CSD structure 1): a fixed 100 ms. SDSC (CSD structure 0): 100 times the CSD's
+'' TAAC, clamped to 100..5000 ms; NSAC is not used.
+''
+'' A pure accessor: it issues no command and leaves ERROR() as it was. The value is kept from
+'' the last mount() or initCardOnly(), so it still answers after stop().
 ''
 '' @returns ms - Read timeout in milliseconds
 
@@ -4597,6 +4745,9 @@ PUB getWriteTimeout() : ms
 '' at worst tens of ms. It bites only on failing writes, where the caller stalls twice as
 '' long as it would at 500.
 ''
+'' A pure accessor: it issues no command, leaves ERROR() as it was, and answers with the
+'' worker stopped.
+''
 '' @returns ms - Write timeout in milliseconds, as applied
 
 #ifdef SD_INCLUDE_INSTRUMENT
@@ -4613,6 +4764,9 @@ PUB eraseBlockSectors() : sectors
 '' Typical values:
 ''   SDSC (CSD v1.0):           32 sectors (16 KB block)
 ''   SDHC/SDXC (CSD v2.0):     128 sectors (64 KB block)
+''
+'' A pure accessor: it issues no command and leaves ERROR() as it was. The value is kept from
+'' the last mount() or initCardOnly(), so it still answers after stop().
 ''
 '' @returns sectors - Number of 512-byte sectors per erase block.
 ''                    Returns the default (128) if CSD has not been parsed.
@@ -6842,7 +6996,7 @@ PRI recompute_clock_state() | half_period
   if half_period < 4
     half_period := 4
   spi_period := half_period
-  spi_freq := clkfreq / (half_period * 2)
+  spi_freq := (clkfreq + (half_period * 2) - 1) / (half_period * 2)        ' rounded up, as applySPISpeed() reports it
 
   ' Recompute miso_wxpin against the new hp
 #ifdef SD_INCLUDE_INSTRUMENT
@@ -7089,8 +7243,7 @@ PRI fs_worker() | cur_cmd, wr_status, slot
         pb_status := do_init_card_only()
 
       CMD_GET_CARD_SIZE:
-        pb_data0 := do_get_card_size()
-        pb_status := SUCCESS
+        pb_data0, pb_status := do_get_card_size()                              ' a failed CSD read reports its own error, as cardSizeSectors() documents
 
       CMD_TEST_CMD13:
         pb_data0 := do_test_cmd13()
@@ -10973,11 +11126,12 @@ PRI do_init_card_only() : status
     driver_mode := MODE_NONE
     status := last_init_error
 
-PRI do_get_card_size() : sectorCount | csd[4], c_size, read_bl_len, c_size_mult
+PRI do_get_card_size() : sectorCount, status | csd[4], c_size, read_bl_len, c_size_mult
 ' Internal get card size operation - returns total number of 512-byte sectors.
 ' Runs on worker cog where smart pins are configured.
 '
-' @returns sectorCount - Total number of 512-byte sectors on the card
+' @returns sectorCount - Total number of 512-byte sectors on the card, 0 when the CSD read failed
+' @returns status - SUCCESS, or the CSD read's own error code
 ' @local csd - CSD register data (4 longs = 16 bytes)
 ' @local c_size - Capacity size field from CSD
 ' @local read_bl_len - Read block length from CSD
@@ -10985,7 +11139,8 @@ PRI do_get_card_size() : sectorCount | csd[4], c_size, read_bl_len, c_size_mult
 
 ' Read CSD using CMD9
 
-  if fetchCSD(@csd) <> SUCCESS
+  status := fetchCSD(@csd)
+  if status <> SUCCESS
     DEBUG[CH_IDENT]("  [do_get_card_size] Failed to read CSD")
     sectorCount := 0
   else
@@ -11031,7 +11186,7 @@ PRI do_read_scr(p_buf) : status
 ' Runs on worker cog where smart pins are configured.
 '
 ' @param p_buf - Pointer to 8-byte buffer to receive SCR data
-' @returns status - SUCCESS on success, E_IO_ERROR on failure
+' @returns status - SUCCESS, or the register read's own code (E_CRC_ERROR, E_TIMEOUT, E_BAD_RESPONSE)
 
   status := fetchSCR(p_buf)
   if status == SUCCESS
@@ -11044,7 +11199,7 @@ PRI do_read_cid(p_buf) : status
 ' Runs on worker cog where smart pins are configured.
 '
 ' @param p_buf - Pointer to 16-byte buffer to receive CID data
-' @returns status - SUCCESS on success, E_IO_ERROR on failure
+' @returns status - SUCCESS, or the register read's own code (E_CRC_ERROR, E_TIMEOUT, E_BAD_RESPONSE)
 
   status := fetchCID(p_buf)
   if status == SUCCESS
@@ -11057,7 +11212,7 @@ PRI do_read_csd(p_buf) : status
 ' Runs on worker cog where smart pins are configured.
 '
 ' @param p_buf - Pointer to 16-byte buffer to receive CSD data
-' @returns status - SUCCESS on success, E_IO_ERROR on failure
+' @returns status - SUCCESS, or the register read's own code (E_CRC_ERROR, E_TIMEOUT, E_BAD_RESPONSE)
 
   status := fetchCSD(p_buf)
   if status == SUCCESS
@@ -13401,8 +13556,11 @@ PRI applySPISpeed(freq) | half_period, actual_freq
     half_period := 4
     DEBUG[CH_INIT]("    [applySPISpeed] WARNING: Half-period clamped to minimum (4)")
 
-  ' Calculate actual achieved frequency for debugging
-  actual_freq := clkfreq / (half_period * 2)
+  ' The achieved frequency, in whole Hz rounded UP. clkfreq / (2 * hp) is rarely a whole
+  ' number, and rounding it down would report a rate that, passed back to this method, needs
+  ' one half-period more: setSPISpeed(getSPIFrequency()) would slow the bus a step. Rounded up,
+  ' the ceiling division above maps it back to the same hp. The bus rate itself is unchanged.
+  actual_freq := (clkfreq + (half_period * 2) - 1) / (half_period * 2)
 
   ' Store in DAT variables for debugging/monitoring
   spi_period := half_period

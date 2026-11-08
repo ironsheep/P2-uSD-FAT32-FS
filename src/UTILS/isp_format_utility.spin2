@@ -164,6 +164,50 @@ fmt_cog_guard LONG    0[FMT_GUARD_LONGS]
 PUB format(cs, mosi, miso, sck) : bSuccess
 '' Format the SD card with default volume label "P2-XFER".
 ''
+'' THE LAYOUT EVERY FORMAT METHOD WRITES (formatWithLabel() and formatVolume() write the same
+'' one; only the label, and for formatVolume() the volume's size, differ):
+''
+''   MBR (sector 0). One partition entry, at $1BE: boot indicator $00 (not bootable), CHS start
+''     $00 $00 $00 and CHS end $FE $FF $FF (the LBA fields are the ones that count), type $0C
+''     (FAT32, LBA), start sector 8192, size the volume's sectors. The other three entries and
+''     every other byte are 0, and bytes 510-511 are $55 $AA.
+''   PARTITION START: sector 8192 (4 MB), a multiple of every cluster size below, so a data area
+''     aligned to the cluster within the partition is aligned on the card too. The volume runs
+''     from there to the card's last sector (format(), formatWithLabel()).
+''   CLUSTER SIZE, by the volume's sector count V: V up to 16,777,216 (8 GB) gives 8 sectors per
+''     cluster, up to 33,554,432 (16 GB) 16, up to 67,108,864 (32 GB) 32, and above that 64. A
+''     build symbol FORMAT_SPC_<n> (n = 1, 2, 4, 8, 16, 32 or 64) replaces the table with n.
+''   FAT SIZE: one cell of 4 bytes for each cluster that fits after the least reserved area,
+''     rounded up to whole sectors: ((V - 32) / spc * 4 + 511) / 512 sectors, in unsigned integer
+''     arithmetic, spc being the sectors per cluster. That is at least one cell for every cluster
+''     of the volume and the two reserved cells in front of them. Two FATs.
+''   RESERVED SECTORS: 32, plus the padding (0 to spc - 1 sectors) that makes 32 + padding +
+''     2 x FAT size a multiple of spc, so the first data sector is a multiple of the cluster size
+''     counted from the partition start.
+''   CLUSTER COUNT: the data area's whole clusters. A volume with fewer than 65,541 (16 above the
+''     FAT32 minimum of 65,525) or more than $0FFFFFE5 (16 below the driver's limit of $0FFFFFF5)
+''     is refused, and nothing is written.
+''   BOOT SECTOR (partition start + 0): jump EB 58 90; OEM name "P2FMTER "; 512 bytes per
+''     sector; the cluster size, reserved count and FAT size above; 2 FATs; root entry count,
+''     16-bit total and 16-bit FAT size 0; media $F8; 63 sectors per track and 255 heads (CHS
+''     geometry hints only); hidden sectors 8192; 32-bit total the volume's sectors; ExtFlags 0
+''     (FATs mirrored); version 0:0; root cluster 2; FSInfo at sector 1; backup boot record at
+''     sector 6; the 12 reserved bytes 0; drive number $80; BS_Reserved1 0; BS_BootSig $29; a
+''     volume serial taken from the system counter; the label (11 bytes); "FAT32   "; $55 $AA.
+''   FSINFO (partition start + 1): signatures $41615252, $61417272 and $AA550000; free count
+''     the clusters less the root's one; next-free hint 3; both reserved areas 0.
+''   BOOT RECORD THIRD SECTOR (partition start + 2): zeros, then $55 $AA at bytes 510-511.
+''   BACKUP BOOT RECORD: a copy of all three sectors at partition start + 6, + 7 and + 8.
+''   FATS: in each, FAT[0] = $0FFFFFF8, FAT[1] = $0FFFFFFF (clean, no disk error), FAT[2] =
+''     $0FFFFFFF (the root's one cluster, end of chain), every other cell 0.
+''   ROOT DIRECTORY: cluster 2, one cluster, all zero but the label entry at its start: the
+''     11-byte label (a first byte of $E5 stored as $05), attribute $08, creation, access and
+''     write date 1980-01-01 ($0021), both times 0, first cluster 0, size 0. A volume with no
+''     label has no entry, and its boot sectors hold "NO NAME    ".
+''
+'' The format writes the MBR, the boot record and its backup, both whole FATs and the root's
+'' first cluster; no other sector of the card.
+''
 '' @param cs - Chip Select pin number
 '' @param mosi - Master Out Slave In pin number
 '' @param miso - Master In Slave Out pin number
@@ -189,6 +233,8 @@ PUB formatWithLabel(cs, mosi, miso, sck, pLabel) : bSuccess
 '' (anything below a space, and " * + , . / : ; < = > ? [ \ ] |), or one that starts with a
 '' space and has other characters after it, is refused: nothing is written to the card and
 '' FALSE is returned.
+''
+'' The volume is laid out as format() describes.
 ''
 '' @param cs - Chip Select pin number
 '' @param mosi - Master Out Slave In pin number
@@ -218,7 +264,8 @@ PUB formatVolume(cs, mosi, miso, sck, pLabel, volumeSectors) : bSuccess
 '' (FALSE) and nothing is written. At the cluster size the formatter picks for a volume of up
 '' to 8 GB (8 sectors), 1,048,576 sectors (512 MB) give about 130,800 clusters. The reserved
 '' area is padded (never below 32 sectors) so that the first data sector is a multiple of the
-'' cluster size, counted from the partition start and as a card sector.
+'' cluster size, counted from the partition start and as a card sector. Everything else is laid
+'' out as format() describes, with V the volumeSectors the volume is given.
 ''
 '' @param cs - Chip Select pin number
 '' @param mosi - Master Out Slave In pin number
