@@ -2256,8 +2256,8 @@ PRI rawVolumeLabel(pDest) : pSource | vbrSec, rootLba, pEntry
 
 PRI mountWithNoLock() | held, status, errCode
 ' One test: with every free hardware lock held by this cog, mount() is refused with start()'s
-' E_NO_LOCK, ERROR() says the same, and no worker is launched. The locks are given back
-' before anything is scored.
+' E_NO_LOCK, ERROR() says the same, and no worker is launched. A mount that was not refused
+' has its worker stopped, and the locks are given back, before anything is scored.
 '
 ' @local held - Locks this cog took
 ' @local status - mount()'s return
@@ -2268,6 +2268,8 @@ PRI mountWithNoLock() | held, status, errCode
     held := holdAllLocks()
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     errCode := sd.ERROR()
+    if status >= 0                                      ' a mount that was not refused: stop its worker so the next test starts clean
+        sd.stop()
     releaseLocks(held)
     debug("   locks held for the call: ", udec_(held), "; mount() ", sdec_(status), ", ERROR() ", sdec_(errCode))
     utils.evaluateSubBool(held > 0, @"at least one lock was free to hold, and every free one is held (precondition)", true)
@@ -2279,8 +2281,8 @@ PRI mountWithNoLock() | held, status, errCode
 PRI mountWithNoCog() | occupied, freeBefore, freeAfter, status, errCode, bAllBusy, cogNum
 ' One test: with every cog the suite does not run on occupied, mount() is refused with start()'s
 ' E_NO_COG, ERROR() says the same, and the lock start() took for the worker is given back: as
-' many locks are free after the refusal as before it. The occupiers are stopped before anything
-' is scored.
+' many locks are free after the refusal as before it. A mount that was not refused has its
+' worker stopped, and the occupiers are stopped, before anything is scored.
 '
 ' @local occupied - Bit mask of the cogs this method launched
 ' @local freeBefore - Free locks before the call
@@ -2301,6 +2303,8 @@ PRI mountWithNoCog() | occupied, freeBefore, freeAfter, status, errCode, bAllBus
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     errCode := sd.ERROR()
     freeAfter := countFreeLocks()
+    if status >= 0                                      ' a mount that was not refused: stop its worker so the next test starts clean
+        sd.stop()
     releaseCogs(occupied)
     debug("   occupied cogs mask ", uhex_byte_(occupied), "; mount() ", sdec_(status), ", ERROR() ", sdec_(errCode), "; free locks before ", udec_(freeBefore), ", after ", udec_(freeAfter))
     utils.evaluateSubBool(bAllBusy, @"every cog was running at the call (precondition)", true)
@@ -2328,6 +2332,8 @@ PRI releaseLocks(held) | idx
 ' @param held - How many holdAllLocks() took
 ' @local idx - Entry index
 
+    if held <= 0                                        ' repeat from 0 to -1 would count down and give back entries never taken
+        return
     repeat idx from 0 to held - 1
         lockret(heldLocks[idx])
 
@@ -2348,9 +2354,23 @@ PRI occupyFreeCogs() : occupied | cogNum
 
     occupied := 0
     repeat cogNum from OCCUPIER_FIRST_COG to OCCUPIER_LAST_COG
+        if frameworkRoleRuns(cogNum)                    ' occupied already; offering it to the guard would score a cog-map failure
+            next
         if utils.cogFreeForLaunch(cogNum, @"start() refusal occupier")
             cogspin(cogNum, parkOccupier(), @occupyStacks[(cogNum - OCCUPIER_FIRST_COG) * OCCUPIER_STACK_LONGS])
             occupied |= 1 << cogNum
+
+PRI frameworkRoleRuns(cogNum) : bRuns
+' Is cog cogNum running a framework role? Only the memory watch's cog-0 witness runs on one of
+' the cogs occupyFreeCogs() covers, and only in a build with RT_MEM_WATCH.
+'
+' @param cogNum - The cog id
+' @returns bRuns - TRUE when a framework role is running on it
+
+    bRuns := false
+#ifdef RT_MEM_WATCH
+    bRuns := cogNum == utils.COG_WITNESS AND cogchk(cogNum) <> 0
+#endif
 
 PRI releaseCogs(occupied) | cogNum
 ' Stop every cog occupyFreeCogs() launched; a cog it did not launch is never stopped.

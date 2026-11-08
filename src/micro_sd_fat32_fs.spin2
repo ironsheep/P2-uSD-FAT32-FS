@@ -1945,7 +1945,7 @@ PUB driverVersionString() : p_version
 
   p_version := @str_driver_version
 
-PUB start(_cs, _mosi, _miso, _sck) : workerCogId
+PUB start(_cs, _mosi, _miso, _sck) : workerCogId | gotLock, gotCog
 '' Start worker cog (singleton) - initialize SD card driver and launch dedicated worker cog.
 ''
 '' ON A DRIVER ALREADY RUNNING, start() STARTS NOTHING AND IGNORES THE PINS PASSED. It returns
@@ -1963,6 +1963,8 @@ PUB start(_cs, _mosi, _miso, _sck) : workerCogId
 ''   E_BAD_PIN_CONFIG (-9) for a pin above 63 or SPI pins too far apart,
 ''   E_NO_LOCK (-64) when no hardware lock is free, E_NO_COG (-65) when no cog is free.
 ''   On a driver already running, always the running worker's cog
+'' @local gotLock - LOCKNEW()'s result, stored in api_lock only when it is a lock
+'' @local gotCog - COGSPIN()'s result, stored in cog_id only when it is a cog
 
 ' Check if already started (singleton pattern)
 
@@ -1984,12 +1986,17 @@ PUB start(_cs, _mosi, _miso, _sck) : workerCogId
     ' Store pin configuration
     longmove(@cs, @_cs, 4)
 
-    ' Allocate hardware lock for API serialization
-    api_lock := LOCKNEW()
-    if api_lock == -1
+    ' Allocate hardware lock for API serialization. A refused LOCKNEW() returns a lock number
+    ' with bit 31 set, not -1, and its low four bits name a lock someone else owns (in a DEBUG
+    ' build, the debugger's lock 15). So the test is the sign, made on a local: api_lock never
+    ' holds the failure value, even briefly, and stays -1, which stop() and debugLockState()
+    ' read as "no lock".
+    gotLock := LOCKNEW()
+    if gotLock < 0
       DEBUG[CH_API]("  [start] FAIL: Could not allocate lock")
       workerCogId := set_error(E_NO_LOCK)
     else
+      api_lock := gotLock
       ' Initialize parameter block
       pb_cmd := CMD_NONE
       pb_status := SUCCESS
@@ -2008,14 +2015,17 @@ PUB start(_cs, _mosi, _miso, _sck) : workerCogId
       stack_prepped := 1
 #endif
 
-      ' Launch worker cog
-      cog_id := cogspin(NEWCOG, fs_worker(), @cog_stack)
-      if cog_id == -1
+      ' Launch worker cog. A refused COGSPIN(NEWCOG, ...) also returns a value with bit 31
+      ' set rather than -1, so the test is the sign, made on a local: cog_id never holds the
+      ' failure value and stays -1, which every other method reads as "not started".
+      gotCog := cogspin(NEWCOG, fs_worker(), @cog_stack)
+      if gotCog < 0
         LOCKRET(api_lock)
         api_lock := -1
         DEBUG[CH_API]("  [start] FAIL: Could not start worker cog")
         workerCogId := set_error(E_NO_COG)              ' The lock was fine -- there was no cog free. Different condition, different remedy.
       else
+        cog_id := gotCog
         DEBUG[CH_API]("  [start] Worker cog ", udec_(cog_id), " started, lock ", udec_(api_lock))
         workerCogId := cog_id
         set_error(SUCCESS)                              ' write-on-exit: start() never reaches send_command()
@@ -2161,7 +2171,8 @@ PUB mount(_cs, _mosi, _miso, _sck) : status
 '' @param _sck - Serial clock pin number
 '' @returns status - SUCCESS (0) on success, and when a volume is already mounted on these
 ''                   pins; negative error code on failure (E_NO_CARD, E_NOT_FAT32,
-''                   E_BAD_SECTOR_SIZE, E_BAD_PIN_CONFIG, ...)
+''                   E_BAD_SECTOR_SIZE, E_BAD_PIN_CONFIG, ...), including start()'s
+''                   E_NO_LOCK (-64) and E_NO_COG (-65) when the worker is not running
 
 ' Check if already mounted
 
@@ -6634,9 +6645,10 @@ PUB debugLockState() : state
 '' probe can read the owner without perturbing what it is measuring. That is the whole
 '' reason this can exist as an observe-only getter rather than a test hook.
 ''
-'' @returns state - Bit 31 set = captured; bits 3:0 = owning cog id. Negative means held.
-''                  Bits 3:0 are MEANINGLESS unless bit 31 is set -- see the note above.
-''                  E_NOT_MOUNTED if no lock is allocated (start() has not run).
+'' @returns state - Bit 31 set = captured; bits 3:0 = owning cog id. Negative means held,
+''                  except E_NOT_MOUNTED (-20), returned when the driver holds no lock: start()
+''                  has not run or was refused, or stop() has run. Bits 3:0 are MEANINGLESS
+''                  unless bit 31 is set -- see the note above.
 
   if api_lock == -1
     return E_NOT_MOUNTED
@@ -7527,7 +7539,8 @@ PRI send_command(op_cmd, p0, p1, p2, p3) : status
 ' *** AND THE LOCK NUMBER IS NOT FREED -- ONLY THE LOCK IS. *** Lock STATE and lock
 ' ALLOCATION are different things. lock_e moves only on LOCKNEW and LOCKRET, so stopping
 ' a cog LEAKS the allocation: nobody can be ISSUED that lock again, though anybody can
-' now take it. Sixteen leaks and LOCKNEW returns -1 forever.
+' now take it. Sixteen leaks and every LOCKNEW fails for the rest of the run (returning a
+' value with bit 31 set, never -1).
 '
 ' *** THEREFORE THE LOCKRET IN stop() IS LOAD-BEARING AND IS NOT REDUNDANT WITH THE
 ' COGSTOP ABOVE IT. *** Do not delete it as dead code on the strength of this

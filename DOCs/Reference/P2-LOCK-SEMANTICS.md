@@ -64,11 +64,21 @@ this?" reading therefore returns a plausible cog id for a lock nobody holds. Thi
 
 ⚠ **Consequence B — a leaked allocation that fails far from its cause.** The leak is silent and
 cumulative. It does not fail at the leaking call; it fails at the **seventeenth** `LOCKNEW`,
-arbitrarily later, in unrelated code, as a `-1` return.
+arbitrarily later, in unrelated code, as a failed `LOCKNEW`.
 
-⛔ **And a `-1` from `LOCKNEW` is easy to degrade into silence.** The idiom
+⛔ **A failed `LOCKNEW` does not return `-1`. It returns a value with bit 31 set.** The Spin2
+interpreter runs `locknew x wc` and then `bitc x,#31` (`Spin2_interpreter.spin2`, the `pushv`
+group), so the result is negative and its bits 3:0 name some lock, which another owner holds:
+in a `-d` build, the debugger's lock 15. COGINIT and COGSPIN report failure the same way
+(`coginit x,y wc`, then `bitc x,#31`). **Test the sign (`< 0`), never `== -1`.** A `== -1` test
+misses every failure and goes on to LOCKTRY, LOCKREL and LOCKRET a lock it does not own. This
+driver's `start()` did exactly that until 2026-11-08, and its `stop()` then returned the
+debugger's lock 15 to the pool, which hung every later `debug()` on every cog.
+
+⛔ **And a failed `LOCKNEW` is easy to degrade into silence.** The idiom
 `if lock <> -1 : locktry(lock)` turns lock exhaustion into **serialization quietly switched
-off** rather than an error. That is a data-correctness failure wearing a null check.
+off** rather than an error, once the failure has been mapped to `-1`. That is a
+data-correctness failure wearing a null check.
 
 ---
 
@@ -107,7 +117,8 @@ per §2 it is the *only* thing that reclaims the number.
 2. **Never allocate in a method that can be called twice** without guarding on the existing
    handle — `if lock == -1 : lock := locknew()`. A second allocation overwrites the handle and
    leaks the first number irrecoverably.
-3. ⛔ **Treat `LOCKNEW` returning `-1` as a hard error**, never as a reason to skip locking.
+3. ⛔ **Treat a failed `LOCKNEW` (a negative result, never only `-1`) as a hard error**, never
+   as a reason to skip locking.
 4. **Do not trust `LOCKCHK`'s owner field on a free lock.** It is stale by construction.
 
 ---

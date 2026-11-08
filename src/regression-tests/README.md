@@ -294,7 +294,7 @@ before the totals:
 * Test #12: The card refuses a command with a bad CRC-7
    -> NOT RUN: card not in the card table (unknown CID)
 ...
-* NOT RUN: 2 (test #12, 15)
+* NOT RUN: 2 (test #12 15)
 * 40 Tests - Pass: 37, Fail: 1
 ```
 

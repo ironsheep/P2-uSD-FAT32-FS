@@ -160,8 +160,10 @@ rv_scan_markers() {
 # never changes an exit code or a row's state -- and it is never silent: run_test.sh prints the
 # count and the tests, the sweep's row carries "<n> not run", and the sweep's verdict lists every
 # one by suite. ShowTestEndCounts() prints one line for them before the totals:
-#     * NOT RUN: <n> (test #<a>, <b>, ...)      the first eight test numbers
-#     * NOT RUN: <n> (test #<a>, ... and more)  more than it lists
+#     * NOT RUN: <n> (test #<a> <b> ...)        the first eight test numbers
+#     * NOT RUN: <n> (test #<a> ... and more)   more than it lists
+# The numbers are a debugger long array (udec_long_array_), so they are separated by spaces;
+# the pattern also takes commas. The runners' own phrase, below, separates them with ", ".
 #     * NOT RUN: <n>                            none of them numbered inside the identity map
 # Each marked test also prints "-> NOT RUN: <reason>" under its own header. Neither line is a
 # failure marker: the framework pattern above matches no "NOT RUN" text.

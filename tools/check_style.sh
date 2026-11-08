@@ -57,15 +57,25 @@ GREEN=$'\033[0;32m'; RED=$'\033[0;31m'; YELLOW=$'\033[1;33m'; CYAN=$'\033[0;36m'
 # reported as non-gating DEBT; that tier no longer exists.
 # --strict is kept as an accepted no-op because it is now the only behaviour, and older notes,
 # transcripts and checklists still name it.
+#
+# --changed audits only the files that differ from HEAD (staged, unstaged or untracked): the
+# .spin2 files in pass 1, and the user-facing Markdown in pass 2. It is the gate for an edit in
+# progress. Each rule judges one file at a time, with one exception: pass 2's rule 2.4 reads an
+# object's CON names, so a changed constant can newly flag an UNCHANGED document's example.
+# The full run, with no option, therefore stays the gate before a flip and at a release.
+CHANGED_ONLY=false
 case "${1:-}" in
     "")         ;;
     --strict)   ;;   # no-op: strict IS the behaviour now. Retained so old invocations work.
+    --changed)  CHANGED_ONLY=true ;;
     -h|--help)
-        echo "Usage: $0 [--strict]"
+        echo "Usage: $0 [--strict | --changed]"
         echo ""
         echo "  Tier 1 style audit over every tracked .spin2 file."
         echo "  EVERY finding gates, wherever the file lives."
         echo ""
+        echo "  --changed  Audit only files that differ from HEAD (staged, unstaged, untracked)."
+        echo "             The full run stays the gate before a flip and at a release."
         echo "  --strict   Accepted and ignored. The grace period it opted out of was"
         echo "             retired at v1.8.0; strict is now the only behaviour."
         echo ""
@@ -73,13 +83,27 @@ case "${1:-}" in
         exit 0 ;;
     *)
         echo "Unknown option: $1" >&2
-        echo "Usage: $0 [--strict]   (try --help)" >&2
+        echo "Usage: $0 [--strict | --changed]   (try --help)" >&2
         exit 2 ;;
 esac
 
-FILES=(); while IFS= read -r __l; do FILES+=("$__l"); done < <(git -C "$ROOT" ls-files --full-name '*.spin2' 2>/dev/null | sort)
+# changed_paths <pathspec> -- the paths matching <pathspec> that differ from HEAD or are
+# untracked, sorted, one per line. Deleted files are left out: there is nothing to audit.
+changed_paths() {
+    { git -C "$ROOT" diff --name-only --diff-filter=d HEAD -- "$1"
+      git -C "$ROOT" ls-files --others --exclude-standard --full-name -- "$1"; } 2>/dev/null | sort -u
+}
 
-if [[ ${#FILES[@]} -eq 0 ]]; then
+if $CHANGED_ONLY; then
+    FILES=(); while IFS= read -r __l; do FILES+=("$__l"); done < <(changed_paths '*.spin2')
+    if [[ ${#FILES[@]} -eq 0 ]]; then
+        echo "check_style --changed: no .spin2 file differs from HEAD; pass 1 has nothing to audit."
+    fi
+else
+    FILES=(); while IFS= read -r __l; do FILES+=("$__l"); done < <(git -C "$ROOT" ls-files --full-name '*.spin2' 2>/dev/null | sort)
+fi
+
+if [[ ${#FILES[@]} -eq 0 ]] && ! $CHANGED_ONLY; then
     echo -e "${RED}No tracked .spin2 files found -- aborting.${NC}"
         echo "  A gate that discovers nothing has not passed -- it has not run. Exiting NON-ZERO" >&2
     echo "  so a discovery failure can never be mistaken for a clean result." >&2
@@ -219,7 +243,7 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 DOCS=(); while IFS= read -r __l; do DOCS+=("$__l"); done < <(
-    git -C "$ROOT" ls-files --full-name '*.md' 2>/dev/null \
+    if $CHANGED_ONLY; then changed_paths '*.md'; else git -C "$ROOT" ls-files --full-name '*.md' 2>/dev/null; fi \
     | grep -vE '^(DOCs/Plans/|DOCs/Agent-Reports/|DOCs/Analysis/|DOCs/procedures/|\.claude/|diagnostic-tests/)' \
     | sort
 )
