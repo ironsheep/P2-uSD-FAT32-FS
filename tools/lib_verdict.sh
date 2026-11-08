@@ -86,6 +86,13 @@ _latest_log() {  # _latest_log <basename> -> path of newest matching log in $LOG
 #   "* BAD TEST COUNTS"           tests counted and never scored, or scored twice
 #   "* <n> Tests - ... Fail: <k>" a totals line whose failure count is not zero
 #   "* HANG SIGNATURE: "          the observer (C) or the suite cog (D) named a hang
+#   "STACK GUARD VIOLATION"       the driver's checkStackGuard() found a byte of the worker's
+#                                 stack guard changed (micro_sd_fat32_fs.spin2, checkStackGuard()).
+#                                 It is the driver's line, not the framework's, but it prints only
+#                                 on a broken guard, from the calling cog, so it is anchored the
+#                                 same way. A suite that scores every test PASS can still carry
+#                                 it: the guard is checked after each command, and only the
+#                                 command's status says so, which a test may not read
 # The words a suite prints about the subject -- "ERROR:", "MISMATCH", "FATAL" -- are NOT
 # matched in this mode. The format suite drives the formatter's refusal paths on purpose, and
 # each refusal prints "ERROR: ..." while the test that provoked it passes. A scan that read
@@ -108,8 +115,8 @@ _latest_log() {  # _latest_log <basename> -> path of newest matching log in $LOG
 # arithmetic on exactly the clean runs). A log that cannot be read is "not scanned", its own
 # outcome, never "scanned, clean".
 RV_TOTALS_TEXT='Tests - Pass:'
-RV_FRAMEWORK_PATTERN='(^|[]] )Cog[0-7] +(-> ([A-Z]+ )*FAIL|-> Sub-FAIL|SETUP FAILED|\* +BAD TEST COUNTS|\* [0-9_]+ Tests - Pass: [0-9_]+, Fail: [1-9]|\* HANG SIGNATURE: )'
-RV_PROSE_PATTERN='-> ([A-Z]+ )*FAIL|Sub-FAIL|SETUP FAILED|WRITE_ERR|CONFIRMED WRITE CORRUPTION|FATAL|ERROR:|MISMATCH|Cannot initialize|BAD TEST COUNTS|Cog[0-7] +\* HANG SIGNATURE: '
+RV_FRAMEWORK_PATTERN='(^|[]] )Cog[0-7] +(-> ([A-Z]+ )*FAIL|-> Sub-FAIL|SETUP FAILED|\* +BAD TEST COUNTS|\* [0-9_]+ Tests - Pass: [0-9_]+, Fail: [1-9]|\* HANG SIGNATURE: |STACK GUARD VIOLATION)'
+RV_PROSE_PATTERN='-> ([A-Z]+ )*FAIL|Sub-FAIL|SETUP FAILED|WRITE_ERR|CONFIRMED WRITE CORRUPTION|FATAL|ERROR:|MISMATCH|Cannot initialize|BAD TEST COUNTS|STACK GUARD VIOLATION|Cog[0-7] +\* HANG SIGNATURE: '
 RV_TEST_START_PATTERN='(^|[]] )Cog[0-7] +\* Test #[0-9_]+: '
 
 # rv_scan_markers <log>

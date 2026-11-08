@@ -859,7 +859,9 @@ SUITES=(
 
 # Tier 1, first silo: mount and volume (format joins it under --include-format)
 SUITES+=(
-    "SD_RT_mount_tests.spin2:240"
+    # 450 s: 124 s measured on the 8 GB card before the tier reshape, plus two added whole-volume
+    # raw free counts (about 14 s each), times 3
+    "SD_RT_mount_tests.spin2:450"
 )
 
 # Layer 4: Error handling and recovery
@@ -916,14 +918,15 @@ SUITES+=(
 )
 
 # Optional: Format and fsck (destructive!). Both erase the card, so both sit behind
-# --include-format. Format: 150 s, about 60 s expected (the arithmetic is in
-# SD_RT_format_tests.spin2, beside SMALL_VOLUME_SECTORS). fsck: 200 s, about 86 s expected and
+# --include-format. Format: 240 s, from 44 s measured on the 8 GB card before the tier reshape plus
+# the added whole-card format, poison pass and FAT read-back (about 80 s), times 3; the suite's
+# own estimate is in SD_RT_format_tests.spin2. fsck: 200 s, about 86 s expected and
 # 192 s with every full audit or fsck pass at its 20 s limit (the arithmetic is in
 # SD_RT_fsck_tests.spin2, beside AUDIT_LIMIT_MS). The timeouts are multiplied by
 # --timeout-scale with the rest of the roster (TIMEOUT=$(( ${entry##*:} * TIMEOUT_SCALE )) in
 # the run loop).
 if [[ "$INCLUDE_FORMAT" == true ]]; then
-    SUITES+=("SD_RT_format_tests.spin2:150")
+    SUITES+=("SD_RT_format_tests.spin2:240")
     SUITES+=("SD_RT_fsck_tests.spin2:200")
 fi
 
