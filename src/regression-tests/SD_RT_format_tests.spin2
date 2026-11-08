@@ -6,7 +6,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JAN 2026
-''   Updated.... 06 NOV 2026
+''   Updated.... 08 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -27,9 +27,13 @@ CON
 
     ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
     ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
-    ' cogs are the observer (cog 0) and the suite (cog 1); it starts no helper cog (the format
-    ' is the synchronous fmt.format()), cog 6 is unassigned, and the driver's worker (cog 2)
-    ' is never in the mask. Cog map: isp_rt_utilities COG_*.
+    ' cogs are the observer (cog 0) and the suite (cog 1); it starts no helper cog itself, cog 6
+    ' is unassigned, and the driver's worker (cog 2) is never in the mask. Cog map:
+    ' isp_rt_utilities COG_*. The asynchronous format (fmt.startFormat()) is the one place a
+    ' cog is launched for the suite: the utility starts it with NEWCOG while the suite's worker
+    ' is stopped, so it takes cog 2 and its own worker cog 3; both have stopped by the time
+    ' isDone() reads TRUE, and neither prints (its progress lines come through the utility's
+    ' FIFO and the suite cog prints them).
     DEBUG_COGS      = %0000_0011
 
     ' The debugger's receive pin, and the pin it holds the clock frequency on between debug
@@ -52,11 +56,62 @@ CON
     SD_MISO = 58
     SD_SCK  = 61
 #endif
-    ' Expected FAT32 constants
-    FSINFO_TRAIL_SIG    = $AA550000  ' Trail signature (stored little-endian)
-    FAT32_MEDIA_TYPE    = $F8        ' Fixed disk
-    EXT_BOOT_SIG        = $29        ' Extended boot signature
-    PARTITION_START     = 8192       ' 4MB alignment
+
+    ' FAT32 values the specification fixes (fatgen103), held here so no expectation is the
+    ' driver's own constant
+    SECTOR_BYTES        = 512
+    SECTOR_LONGS        = 128
+    BOOT_SIG_AT         = $1FE                          ' $55 at byte 510, $AA at byte 511
+    BOOT_SIG_WORD       = $AA55
+    FSI_LEAD_SIG        = $4161_5252                    ' "RRaA" at byte 0
+    FSI_STRUCT_SIG      = $6141_7272                    ' "rrAa" at byte 484
+    FSI_STRUCT_OFFSET   = 484
+    FSINFO_TRAIL_SIG    = $AA55_0000                    ' at byte 508
+    FSI_TRAIL_OFFSET    = $1FC
+    FAT32_MEDIA_TYPE    = $F8                           ' fixed disk
+    FAT0_VALUE          = $0FFF_FFF8                    ' FAT[0]: the media byte in the low 8 bits, the rest set
+    FAT_EOC_VALUE       = $0FFF_FFFF                    ' end of chain; as FAT[1], clean and no disk error
+    FAT_CELLS_PER_SECTOR = 128
+    EXT_BOOT_SIG        = $29                           ' BS_BootSig: the label and serial fields are present
+    FAT32_MIN_CLUSTERS  = 65_525                        ' fewer clusters make a FAT16 volume
+    DIR_ENTRY_BYTES     = 32
+    NAME_BYTES          = 11
+    DIR_ATTR_OFFSET     = 11
+    DIR_ATTR_VOLUME_ID  = $08
+    NAME_FIRST_E5       = $E5                           ' a name's first byte of $E5 ...
+    NAME_FIRST_05       = $05                           ' ... is stored as $05 in a directory entry
+    DIR_CLUS_HI_OFFSET  = 20
+    DIR_CLUS_LO_OFFSET  = 26
+    DIR_SIZE_OFFSET     = 28
+    DIR_TAIL_OFFSET     = 12                            ' the entry's bytes after the name and the attribute
+    DIR_TAIL_BYTES      = 20
+
+    ' The MBR's first partition entry and the three after it
+    MBR_BOOT_FLAG       = $1BE
+    MBR_CHS_START       = $1BF                          ' 3 bytes
+    MBR_PART_TYPE       = $1C2
+    MBR_CHS_END         = $1C3                          ' 3 bytes
+    MBR_START_LBA       = $1C6
+    MBR_PART_SIZE       = $1CA
+    MBR_OTHER_ENTRIES   = $1CE                          ' partition entries 2-4, 48 bytes
+    MBR_OTHER_BYTES     = 48
+    PART_TYPE_FAT32_LBA = $0C
+    ' Bytes 0 to MBR_BOOT_FLAG - 1 (0-445) come before the partition table: the formatter writes
+    ' no boot code, so they are zero
+
+    ' FAT1's first sector past the four cells the formatter sets (FAT[0] to FAT[3])
+    FIRST_ZERO_CELL     = 4
+
+    ' The formatter's documented layout (isp_format_utility format()): values it chooses where
+    ' the specification allows several
+    PARTITION_START     = 8192                          ' 4 MB
+    CHS_START_WRITTEN   = $00_0000                      ' 00 00 00
+    CHS_END_WRITTEN     = $FF_FFFE                      ' FE FF FF, first byte lowest
+    NUM_FATS            = 2
+    ROOT_CLUSTER_NUM    = 2
+    FSINFO_SECTOR_REL   = 1
+    BACKUP_BOOT_REL     = 6
+    BOOT_TAIL_REL       = 2                             ' the boot record's third sector
 
     ' FAT32 requires a 64 MB minimum, and the partition starts 4 MB in, so the
     ' card must be comfortably larger than PARTITION_START. Asserted at run time
@@ -69,32 +124,64 @@ CON
     ' FAT32 volume. Every sector the groups read is addressed from the boot sector they read
     ' back, so none depends on the volume's size. A volume of TOO_SMALL_VOLUME_SECTORS holds
     ' 49,898 clusters, too few for FAT32.
-    ' The suite's time, in seconds (estimates from the 8 GB card's measured 14 s format):
-    '   two whole-card formats              2 x 14   = 28
+    ' The suite's time, in seconds (estimates from the 8 GB card's measured 14 s format, whose
+    ' FATs are about 30,000 sectors):
+    '   poisoning, before the first format, every sector it writes      about 14
+    '   reading back every FAT sector after it                           about 8
+    '   three whole-card formats (format(), formatWithLabel() and
+    '   the asynchronous startFormat())                                  3 x 14   = 42
     '   small-volume formats, made          9 x 1.5  = 14   (the made and refused formats of the
     '                                                         small-volume and label groups)
-    '   the rest of the suite                         about 18
-    '   expected                                      about 60
-    ' tools/run_regression.sh gives the suite 150 s, 2.5 times that, for a card whose format
-    ' runs slower than the 8 GB card's.
+    '   the rest of the suite, mounts included                           about 22
+    '   expected                                                         about 100
+    ' tools/run_regression.sh gives the suite 150 s.
     SMALL_VOLUME_SECTORS     = 1_048_576
     TOO_SMALL_VOLUME_SECTORS = 400_000
     SMALL_VOLUME_CLUSTERS    = 130_812                   ' (1,048,576 - 2,080) / 8
     SMALL_VOLUME_FAT_SECTORS = 1_024                     ' 131,068 cells of 4 bytes, over 512 bytes a sector, rounded up
+    SMALL_VOLUME_RESERVED    = 32                        ' 32 + 2 x 1,024 = 2,080 is already a multiple of 8
 
     ' The formatter's own arithmetic for the FAT's size, held here as the test's copy of the rule:
     ' the FAT is sized from the clusters that fit after the least reserved area, 4 bytes a cluster
     MIN_RESERVED_SECTORS     = 32                        ' the least reserved area the formatter writes
     FAT_CELL_BYTES           = 4                         ' bytes in one FAT cell
 
-    ' "A refused format writes nothing" compares these sectors of the card before and after
-    SNAPSHOT_SECTORS         = 10                        ' the MBR, partition +0 +1 +2 +6 +7 +8, the first sector of each FAT, the root's first sector
+    ' "A refused format writes nothing" compares these sectors of the card before and after: the
+    ' MBR; partition +0 +1 +2 +6 +7 +8; the first and the last sector of each FAT; the root's
+    ' first sector; the first sector of cluster 3; the sector halfway from the data area's start
+    ' to the card's end; and the card's last two sectors
+    SNAPSHOT_SECTORS         = 16
 
-    ' The boot-sector fields the groups read, and the sectors-per-FAT and total-sector fields
-    BPB_TOTAL_SECTORS_OFFSET = $20
-    BPB_FAT_SIZE_OFFSET      = $24
+    ' The identity gate before the first write
+    CID_BYTES                = 16
+
+    ' The asynchronous format: how long the suite polls isDone() before it gives up
+    ASYNC_FORMAT_TIMEOUT_MS  = 120_000
+
+    ' Sub-checks of the formatWithLabel() layout test: partition size, total sectors, sectors per
+    ' cluster, sectors per FAT and reserved sectors, then labelChecks()
+    WITH_LABEL_LAYOUT_CHECKS = 5
+
+    ' Pre-flight poison and the whole-FAT read-back: the batch they move, and the fill. A sector
+    ' the format did not write still reads as this.
+    BATCH_SECTORS            = 64
+    POISON_BYTE              = $A5
+    POISON_LONG              = $A5A5_A5A5
+
+    ' The boot-sector fields the groups read
+    BPB_BYTES_PER_SEC_OFFSET = $0B
     BPB_SEC_PER_CLUS_OFFSET  = $0D
     BPB_RESERVED_OFFSET      = $0E
+    BPB_NUM_FATS_OFFSET      = $10
+    BPB_ROOT_ENT_OFFSET      = $11
+    BPB_TOT_SEC16_OFFSET     = $13
+    BPB_MEDIA_OFFSET         = $15
+    BPB_FAT_SZ16_OFFSET      = $16
+    BPB_TOTAL_SECTORS_OFFSET = $20
+    BPB_FAT_SIZE_OFFSET      = $24
+    BPB_ROOT_CLUS_OFFSET     = $2C
+    BPB_FSINFO_OFFSET        = $30
+    BPB_BKBOOT_OFFSET        = $32
     BPB_LABEL_OFFSET         = $47                       ' BS_VolLab, 11 bytes, in both boot sectors
     BPB_EXT_BOOT_SIG_OFFSET  = $42                       ' BS_BootSig
 
@@ -135,6 +222,12 @@ CON
     BELOW_CLUSTER_VOLUME_SECTORS = 525_391
     MIN_FAT32_CLUSTER_COUNT      = 65_541
     MIN_CLUSTER_RESERVED         = 36                        ' the reserved sectors that volume gets
+    SMALL_SEC_PER_CLUS           = 8                         ' both small volumes are under 8 GB
+
+    ' Sub-checks of labelChecks(), noLabelChecks() and mountChecks()
+    LABEL_CHECKS             = 10
+    NO_LABEL_CHECKS          = 6
+    MOUNT_CHECKS             = 4
 
 ' Enable full driver features for format testing.
 ' Uncomment SD_INCLUDE_STACK_CHECK to measure worker cog stack depth
@@ -152,30 +245,48 @@ CON
 OBJ
 
     utils : "isp_rt_utilities"
+    cards : "isp_rt_cards"                      ' the identity gate: a card the table marks never-format is refused
     fmt   : "isp_format_utility"
     sd    : "micro_sd_fat32_fs"
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
 
 VAR
 
-    BYTE    buf[sd.SECTOR_SIZE]
+    BYTE    buf[SECTOR_BYTES]
     BYTE    buf_guard[16]
-    BYTE    buf2[sd.SECTOR_SIZE]
+    BYTE    buf2[SECTOR_BYTES]
     BYTE    buf2_guard[16]
     LONG    sectorsPerFat
     LONG    totalSectors
     LONG    partitionStart
+    LONG    expSpc                              ' the whole-card volume's layout by the formatter's documented rules
+    LONG    expFatSectors
+    LONG    expReserved
     BYTE    customLabel[16]                     ' label group: the label handed to the formatter
     BYTE    expectedLabel[12]                   ' label group: the 11 bytes the boot sectors must then hold
-    BYTE    bkVbrSave[sd.SECTOR_SIZE]           ' label group: the backup boot sector as read
+    BYTE    textCopy[12]                        ' a field of up to 11 bytes, terminated, for a report line
+    BYTE    bkVbrSave[SECTOR_BYTES]             ' label group: the backup boot sector as read
     BYTE    bkVbrSave_guard[16]
-    BYTE    snapshot[SNAPSHOT_SECTORS * sd.SECTOR_SIZE]   ' small-volume and label groups: the sectors a refused format must not touch, as found
+    BYTE    snapshot[SNAPSHOT_SECTORS * SECTOR_BYTES]   ' small-volume and label groups: the sectors a refused format must not touch, as found
     LONG    snapshotLba[SNAPSHOT_SECTORS]       ' where each snapshot slot was read from
     LONG    bSnapshotTaken                      ' every snapshot slot was read
+    LONG    bigBuf[BATCH_SECTORS * SECTOR_LONGS]    ' pre-flight poison and the whole-FAT read-back, 64 sectors at a time
+    BYTE    bigBuf_guard[16]
+    BYTE    cidBuf[CID_BYTES]                   ' the card's CID, read raw before anything is written
+    BYTE    cidBuf_guard[16]
 
 DAT { text the label group compares against }
 
 noNameText      BYTE    "NO NAME    ", 0                ' BS_VolLab of a volume with no label
+defaultLabel    BYTE    "P2-XFER    ", 0                ' the default label, space-padded to 11
+wholeCardLabelIn BYTE   "wholecard", 0                  ' the label formatWithLabel() is given
+wholeCardLabel  BYTE    "WHOLECARD  ", 0                ' ... as the boot sectors and the root entry must hold it
+
+' A label entry's bytes 12-31 as the formatter writes them: DIR_NTRes, DIR_CrtTimeTenth and
+' DIR_CrtTime 0; DIR_CrtDate, DIR_LstAccDate 1980-01-01 ($0021); DIR_FstClusHI 0; DIR_WrtTime 0;
+' DIR_WrtDate $0021; DIR_FstClusLO 0; DIR_FileSize 0
+labelEntryTail  BYTE    $00, $00, $00, $00, $21, $00, $21, $00, $00, $00
+                BYTE    $00, $00, $21, $00, $00, $00, $00, $00, $00, $00
 
 CON { suite cog }
 
@@ -204,13 +315,12 @@ DAT { report text held outside debug() }
 ' debug() call: two values or strings side by side get a ", " printed between them, and a literal
 ' beside a string gets nothing. The characters held here and the literals around them make up the
 ' text each line prints.
-    fNoDriver           BYTE    "   no driver session to end: the worker is not running", 0
     fBannerRule         BYTE    "==============================================", 0
     fBannerTitle        BYTE    "  SD_RT_format_tests - FAT32 Format Tests", 0
     fBannerSub          BYTE    "  (Cross-OS Compatibility Verification)", 0
     fWarnErase          BYTE    "WARNING: This test will ERASE ALL DATA on the card!", 0
     fCannotInitNothing  BYTE    "ERROR: Cannot initialize card! Nothing was erased.", 0
-    fCannotEmpty        BYTE    "ERROR: Cannot empty the boot record's third sectors!", 0
+    fCannotPoison       BYTE    "ERROR: Cannot poison the sectors the format writes!", 0
     fCannotInitVerify   BYTE    "ERROR: Cannot initialize card for verification!", 0
     fSetupCardHas       BYTE    "  *** SETUP NOT MET: card has", 0
     fSectorsFat32Needs  BYTE    "sectors, FAT32 needs >=", 0
@@ -218,28 +328,15 @@ DAT { report text held outside debug() }
     fPartStartEq        BYTE    "  *** partitionStart =", 0
     fNotSectorOnCard    BYTE    "is not a sector on this card", 0
     fVbrChecksSkipped   BYTE    "  *** VBR / FSInfo / FAT / root-directory checks SKIPPED (all derive from it)", 0
-    fOnePastReturned    BYTE    "(one past cardSizeSectors()) returned", 0
-    fExpectedP2fmter    BYTE    "expected [P2FMTER ]", 0
-    fSecPerClusterLbl   BYTE    "  Sectors per cluster:", 0
-    fTheTableGives      BYTE    "(the table gives", 0
-    fForAVolumeOf       BYTE    "for a volume of", 0
     fFromAVolumeOf      BYTE    "from a volume of", 0
     fSecPerFatEq        BYTE    "  *** sectorsPerFat =", 0
     fPutsDataOffEnd     BYTE    "puts the data region off the end of the card", 0
     fFatChecksSkipped   BYTE    "  *** FAT-table and root-directory checks SKIPPED (both derive from it)", 0
-    fExpectedFat32      BYTE    "expected [FAT32   ]", 0
     fTotalSectorsLess   BYTE    "total sectors less", 0
     fReservedAnd2x      BYTE    "reserved and 2 x", 0
-    fFatSectorsOver     BYTE    "FAT sectors, over", 0
-    fPerClusterEq       BYTE    "per cluster =", 0
-    fClustersLessRoot   BYTE    "clusters, less the root's)", 0
     fDataRegionStarts   BYTE    "  Data region starts at sector", 0
-    fExpectedLabel      BYTE    "expected [P2-XFER    ]", 0
-    fByteAfterLabel     BYTE    "  a byte after the label entry in the root's first sector is not zero", 0
-    fRootClusterSector  BYTE    "  root cluster sector", 0
     fCouldNotBeRead     BYTE    " could not be read", 0
     fCouldNotBeRead2    BYTE    "could not be read", 0
-    fIsNotZero          BYTE    " is not zero", 0
     fExpectedFreeSectors BYTE   "  Expected free sectors", 0
     fFatSectorsEq       BYTE    "FAT sectors =", 0
     fSectorsLessRoot    BYTE    "sectors, less the root's", 0
@@ -247,6 +344,17 @@ DAT { report text held outside debug() }
     fWorkerStack        BYTE    "* Worker cog stack:", 0
     fSnapshotSlot       BYTE    "(snapshot slot", 0
     fNoSnapshot         BYTE    "  no snapshot was taken, so nothing can be compared", 0
+    fExpectedLayout     BYTE    "  the formatter's documented layout for this card: sectors per cluster", 0
+    fPoisoned           BYTE    "  poisoned before the format: the MBR, both boot records, and the run from the first FAT through the root cluster, sectors", 0
+    fFieldReads         BYTE    "  read", 0
+    fFatCells           BYTE    "  cells in one FAT", 0
+    fClustersPlus2      BYTE    ", clusters + 2", 0
+    fCidUnread          BYTE    "ERROR: the card's CID could not be read, so its identity is unknown. Nothing was erased.", 0
+    fNeverFormat        BYTE    "ERROR: the card table marks this card never-format. Nothing was erased.", 0
+    fCardIs             BYTE    "  card:", 0
+    fAsyncLine          BYTE    "  [format cog]", 0
+    fAsyncWaited        BYTE    "  asynchronous format: isDone() read TRUE after (ms)", 0
+    fAsyncTimedOut      BYTE    "  asynchronous format: isDone() still FALSE after (ms)", 0
 
 PUB go() | suiteCog
 '' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
@@ -277,15 +385,12 @@ PRI runSuiteBody() | status
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     utils.startTest(@"unmount() and stop() return SUCCESS")
     utils.setCheckCountPerTest(2)
-    if status == sd.E_NOT_MOUNTED
-        debug(zstr_(@fNoDriver))
-        status := sd.SUCCESS
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)   ' E_NOT_MOUNTED here is a failure: the worker was already stopped
     utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
-PRI runTests() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSectors, reservedSectors, clusterSectors, volumeSectors, clusters, expectedValue, bReadOk
+PRI runTests() | result, dataStart, fat1Start, fat2Start, cardSectors, reservedSectors, clusterSectors, volumeSectors, clusters, expectedValue, bReadOk
 '' Main entry point for FAT32 format regression tests
 ''
 '' WARNING: This test ERASES ALL DATA on the card!
@@ -313,29 +418,42 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSec
         debug(zstr_(@fCannotInitNothing))
         return
 
-    utils.startTest(@"Driver worker runs on its mapped cog")
-    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+    ' IDENTITY GATE. The card is named by its own CID, read raw, before anything is written, and
+    ' a card the card table marks never-format is refused here. A CID that could not be read
+    ' names no card, so the gate refuses that too rather than ask the table about bytes the card
+    ' did not send. Either refusal leaves the worker in RAW mode with nothing written, for the
+    ' session end in runSuiteBody().
+    bytefill(@cidBuf, 0, CID_BYTES)
+    utils.initGuard(@cidBuf_guard)
+    result := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(result == sd.SUCCESS, @"SETUP: read the card's CID raw before anything is written")
+        debug(zstr_(@fCidUnread), " readCIDRaw() ", sdec_(result))
+        return
+    debug(zstr_(@fCardIs), " ", zstr_(cards.cardName(cards.findCard(@cidBuf))))
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: card must never be formatted")
+        debug(zstr_(@fNeverFormat))
+        return
 
     cardSectors := sd.cardSizeSectors()
     debug("  Card size: ", udec(cardSectors), " sectors (", udec(cardSectors +/ 2048), " MB)")
 
     ' The card size is unsigned: a card of 1 TB or more has 2^31 sectors or more
-    utils.startTest(@"Card meets FAT32 64MB minimum")
-    utils.evaluateBool(cardSectors +>= MIN_CARD_SECTORS, @"card >= 64MB", true)
-    if cardSectors +< MIN_CARD_SECTORS
+    ifnot utils.requireSetup(cardSectors +>= MIN_CARD_SECTORS, @"SETUP: the card meets the FAT32 64MB minimum")
         debug(zstr_(@fSetupCardHas), " ", udec_(cardSectors), " ", zstr_(@fSectorsFat32Needs), " ", udec_(MIN_CARD_SECTORS), " ", zstr_(@fNothingErased))
         sd.stop()
         return
 
     ' *** THE FIRST WRITE OF THE RUN IS HERE; nothing above this line writes. ***
-    ' The card is about to be formatted anyway. Empty the sectors the formatter must write for the
-    ' boot record's third sector and its backup, so a copy left by an earlier format cannot pass
-    ' for this one's work.
-    bytefill(@buf, 0, sd.SECTOR_SIZE)
-    result := sd.writeSectorRaw(PARTITION_START + 2, @buf)
-    result |= sd.writeSectorRaw(PARTITION_START + 8, @buf)
-    ifnot utils.requireSetup(result == 0, @"SETUP: boot record third-sector locations emptied before the format")
-        debug(zstr_(@fCannotEmpty))
+    ' The card is about to be formatted anyway. Every sector the format must write, at the places
+    ' the formatter's documented layout puts them for this card, is filled with POISON_BYTE first,
+    ' so a sector the format left alone cannot pass for one it wrote: an earlier format's copy of
+    ' the same volume is gone.
+    volumeSectors := cardSectors - PARTITION_START
+    expSpc, expFatSectors, expReserved := expectedLayout(volumeSectors)
+    debug(zstr_(@fExpectedLayout), " ", udec_(expSpc), ", sectors per FAT ", udec_(expFatSectors), ", reserved ", udec_(expReserved))
+    ifnot utils.requireSetup(poisonFormatSectors(), @"SETUP: every sector the format writes poisoned before the format")
+        debug(zstr_(@fCannotPoison))
         sd.stop()
         return
 
@@ -365,239 +483,178 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSec
     ' ========================================
     utils.startTestGroup(@"MBR Verification")
 
-    utils.startTest(@"Read MBR (sector 0)")
-    utils.evaluateBool(readVerifySector(0, @buf, @buf_guard), @"readSectorRaw(MBR)", true)
+    ' Every check below reads the MBR this read leaves in buf
+    ifnot utils.requireSetup(readVerifySector(0, @buf, @buf_guard), @"SETUP: read the MBR (sector 0)")
+        sd.stop()
+        return
 
     utils.startTest(@"MBR boot signature")
-    result := WORD[@buf + sd.BOOT_SIG_OFFSET]
-    utils.evaluateBool(result == sd.BOOT_SIGNATURE, @"$AA55 at offset $1FE", true)
+    utils.evaluateSingleValueHex(WORD[@buf + BOOT_SIG_AT], @"bytes 510-511 ($55 $AA)", BOOT_SIG_WORD)
 
     ' The formatter writes a boot indicator of $00: the partition is not marked bootable
     utils.startTest(@"Partition 1 bootable flag")
-    result := buf[sd.MBR_PARTITION_OFFSET]
-    utils.evaluateSingleValueHex(result, @"boot indicator (not bootable)", $00)
+    utils.evaluateSingleValueHex(buf[MBR_BOOT_FLAG], @"boot indicator (not bootable)", $00)
+
+    ' The CHS fields are the formatter's LBA-only values, and the table holds one partition
+    utils.startTest(@"Partition 1's CHS fields hold 00 00 00 and FE FF FF, and partition entries 2-4 are zero")
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubValueHex(buf[MBR_CHS_START] | (buf[MBR_CHS_START + 1] << 8) | (buf[MBR_CHS_START + 2] << 16), @"CHS start, first byte lowest", CHS_START_WRITTEN)
+    utils.evaluateSubValueHex(buf[MBR_CHS_END] | (buf[MBR_CHS_END + 1] << 8) | (buf[MBR_CHS_END + 2] << 16), @"CHS end, first byte lowest", CHS_END_WRITTEN)
+    utils.evaluateSubValue(firstNonZeroByte(@buf + MBR_OTHER_ENTRIES, MBR_OTHER_BYTES), @"entries 2-4: first byte that is not zero (-1 = none)", -1)
+    utils.showSubTestResults()
+
+    ' The formatter writes no boot code: every byte before the partition table is zero. The
+    ' pre-flight left POISON_BYTE there, so an MBR the format did not write in full fails at 0.
+    utils.startTest(@"MBR bytes 0-445, before the partition table, are zero")
+    utils.evaluateSingleValue(firstNonZeroByte(@buf, MBR_BOOT_FLAG), @"first of bytes 0-445 that is not zero (-1 = none)", -1)
 
     utils.startTest(@"Partition 1 type")
-    result := buf[sd.MBR_PART_TYPE_OFFSET]
-    utils.evaluateBool(result == sd.PART_TYPE_FAT32_LBA, @"$0C (FAT32 LBA)", true)
+    utils.evaluateSingleValueHex(buf[MBR_PART_TYPE], @"partition type ($0C, FAT32 LBA)", PART_TYPE_FAT32_LBA)
 
     utils.startTest(@"Partition 1 start sector")
-    partitionStart := LONG[@buf + sd.MBR_PART_LBA_OFFSET]
-    utils.evaluateBool(partitionStart == PARTITION_START, @"8192 (4MB aligned)", true)
+    partitionStart := LONG[@buf + MBR_START_LBA]
+    utils.evaluateSingleValue(partitionStart, @"start sector (8192, 4 MB aligned)", PARTITION_START)
 
     ' Everything downstream -- the VBR, both FSInfo copies, both FAT copies and the
     ' root directory -- is addressed relative to partitionStart. A garbage value here
     ' does not produce one failure, it produces a dozen reads of unrelated sectors
     ' whose content checks all fail for reasons that have nothing to do with the
     ' format. Stop at the one real failure and say what is being skipped.
-    ifnot utils.requireSetup(partitionStart > 0 and partitionStart < cardSectors, @"SETUP: partition start LBA is usable")
+    ifnot utils.requireSetup(partitionStart <> 0 and partitionStart +< cardSectors, @"SETUP: partition start LBA is usable")
         debug(zstr_(@fPartStartEq), " ", udec_(partitionStart), " ", zstr_(@fNotSectorOnCard))
         debug(zstr_(@fVbrChecksSkipped))
         sd.stop()
         return
 
+    ' The whole-card format's partition runs from its start to the card's last sector. Where
+    ' the card itself ends (its last sector reads, the one after it is refused) is a raw-read
+    ' clause of tier 0, asserted by the raw-sector suite.
     utils.startTest(@"Partition 1 size")
-    utils.setCheckCountPerTest(3)
-    result := LONG[@buf + sd.MBR_PART_SIZE_OFFSET]
-    ' The whole-card format's partition runs from its start to the card's last sector
-    utils.evaluateSubValue(result, @"Size is the card's sectors past the partition start", cardSectors - PARTITION_START)
-    debug("  Partition size: ", udec(result), " sectors")
-    ' The expected size comes from cardSizeSectors(), the getter the formatter sizes the partition
-    ' from, so a wrong getter would pass the comparison above. The card itself says where it ends:
-    ' its last sector reads, and the sector after it is refused.
-    result := sd.readSectorRaw(cardSectors - 1, @buf2)
-    utils.evaluateSubValue(result, @"the card's last sector (cardSizeSectors() - 1) reads", sd.SUCCESS)
-    result := sd.readSectorRaw(cardSectors, @buf2)
-    debug("  read of sector ", udec_(cardSectors), " ", zstr_(@fOnePastReturned), " ", sdec_(result))
-    utils.evaluateSubBool(result < 0, @"the sector past the card's end (cardSizeSectors()) is refused", true)
-    utils.showSubTestResults()
+    utils.evaluateSingleValue(LONG[@buf + MBR_PART_SIZE], @"Size is the card's sectors past the partition start", cardSectors - PARTITION_START)
 
     ' ========================================
     ' VBR VERIFICATION (Primary Boot Sector)
     ' ========================================
     utils.startTestGroup(@"VBR Verification")
 
-    utils.startTest(@"Read VBR (partition start)")
-    utils.evaluateBool(readVerifySector(partitionStart, @buf, @buf_guard), @"readSectorRaw(VBR)", true)
+    ' Every check below, and the addressing of every later group, reads the boot sector this
+    ' read leaves in buf
+    ifnot utils.requireSetup(readVerifySector(partitionStart, @buf, @buf_guard), @"SETUP: read the VBR (partition start)")
+        sd.stop()
+        return
 
-    utils.startTest(@"VBR jump instruction")
-    ' EXPECTED VALUE: the formatter writes JMP SHORT ($EB) first, followed by $58 $90
-    result := buf[0]
-    utils.evaluateSingleValueHex(result, @"Jump (JMP SHORT)", $EB)
-
+    ' The jump bytes and the OEM name are checked together by the boot-sector-fields group below
     utils.startTest(@"VBR boot signature")
-    result := WORD[@buf + sd.BOOT_SIG_OFFSET]
-    utils.evaluateBool(result == sd.BOOT_SIGNATURE, @"$AA55 at offset $1FE", true)
-
-    utils.startTest(@"OEM name present")
-    ' OEM name at offset $03: the formatter names itself, "P2FMTER" and a space
-    debug("  OEM name: [", lstr_(@buf + $03, 8), "] ", zstr_(@fExpectedP2fmter))
-    utils.evaluateBool(utils.bytesEqual(@buf + BPB_OEM_OFFSET, @"P2FMTER ", 8), @"OEM name is P2FMTER and a space", true)
+    utils.evaluateSingleValueHex(WORD[@buf + BOOT_SIG_AT], @"bytes 510-511 ($55 $AA)", BOOT_SIG_WORD)
 
     utils.startTest(@"Bytes per sector")
-    result := WORD[@buf + $0B]
-    utils.evaluateBool(result == sd.SECTOR_SIZE, @"512 bytes/sector", true)
+    utils.evaluateSingleValue(WORD[@buf + BPB_BYTES_PER_SEC_OFFSET], @"BPB_BytsPerSec", SECTOR_BYTES)
 
-    utils.startTest(@"Sectors per cluster")
-    clusterSectors := buf[$0D]
-    ' The formatter's table gives the volume's size (the card past the partition start) its
-    ' cluster size
-    volumeSectors := cardSectors - PARTITION_START
-    result := tableSecPerClus(volumeSectors)
-    debug(zstr_(@fSecPerClusterLbl), " ", udec_(clusterSectors), " ", zstr_(@fTheTableGives), " ", udec_(result), " ", zstr_(@fForAVolumeOf), " ", udec_(volumeSectors), " sectors)")
-    utils.evaluateSingleValue(clusterSectors, @"Sectors per cluster", result)
+    ' The cluster size is checked against the formatter's table by the geometry test below;
+    ' it is kept here for the checks that address the data area
+    clusterSectors := buf[BPB_SEC_PER_CLUS_OFFSET]
 
-    utils.startTest(@"Reserved sectors are at least 32 and align the data area to the cluster size")
-    reservedSectors := WORD[@buf + $0E]
+    ' The reserved count is the formatter's documented rule: 32, padded so the data area starts on
+    ' a cluster boundary counted from the partition start; the partition start is a multiple of
+    ' the cluster size, so the data area is aligned on the card too
+    utils.startTest(@"Reserved sectors are 32 plus the padding that aligns the data area to the cluster size")
+    reservedSectors := WORD[@buf + BPB_RESERVED_OFFSET]
     utils.setCheckCountPerTest(3)
-    utils.evaluateSubBool(reservedSectors >= 32, @"at least 32 reserved sectors", true)
-    result := buf[$0D]                                  ' sectors per cluster
-    dataStart := partitionStart + reservedSectors + 2 * LONG[@buf + $24]
-    utils.evaluateSubBool(result > 0 AND ((dataStart - partitionStart) +// result) == 0, @"first data sector, counted from the partition start, is a multiple of the cluster size", true)
-    utils.evaluateSubBool(result > 0 AND (dataStart +// result) == 0, @"first data sector, as a card sector, is a multiple of the cluster size", true)
+    utils.evaluateSubValue(reservedSectors, @"BPB_RsvdSecCnt by the formatter's rule", expReserved)
+    dataStart := partitionStart + reservedSectors + NUM_FATS * LONG[@buf + BPB_FAT_SIZE_OFFSET]
+    utils.evaluateSubValue((clusterSectors <> 0) ? (dataStart - partitionStart) +// clusterSectors : -1, @"first data sector, counted from the partition start, modulo the cluster size", 0)
+    utils.evaluateSubValue((clusterSectors <> 0) ? dataStart +// clusterSectors : -1, @"first data sector, as a card sector, modulo the cluster size", 0)
     utils.showSubTestResults()
 
     utils.startTest(@"Number of FATs")
-    result := buf[$10]
-    utils.evaluateBool(result == 2, @"2 FATs", true)
+    utils.evaluateSingleValue(buf[BPB_NUM_FATS_OFFSET], @"BPB_NumFATs", NUM_FATS)
 
     utils.startTest(@"Root entry count (must be 0 for FAT32)")
-    result := WORD[@buf + $11]
-    utils.evaluateBool(result == 0, @"0 (FAT32 requirement)", true)
+    utils.evaluateSingleValue(WORD[@buf + BPB_ROOT_ENT_OFFSET], @"BPB_RootEntCnt", 0)
 
     utils.startTest(@"Total sectors 16-bit (must be 0 for FAT32)")
-    result := WORD[@buf + $13]
-    utils.evaluateBool(result == 0, @"0 (FAT32 uses 32-bit)", true)
+    utils.evaluateSingleValue(WORD[@buf + BPB_TOT_SEC16_OFFSET], @"BPB_TotSec16", 0)
 
     utils.startTest(@"Media type")
-    result := buf[$15]
-    utils.evaluateBool(result == FAT32_MEDIA_TYPE, @"$F8 (fixed disk)", true)
+    utils.evaluateSingleValueHex(buf[BPB_MEDIA_OFFSET], @"BPB_Media ($F8, fixed disk)", FAT32_MEDIA_TYPE)
 
     utils.startTest(@"FAT size 16-bit (must be 0 for FAT32)")
-    result := WORD[@buf + $16]
-    utils.evaluateBool(result == 0, @"0 (FAT32 uses 32-bit)", true)
+    utils.evaluateSingleValue(WORD[@buf + BPB_FAT_SZ16_OFFSET], @"BPB_FATSz16", 0)
 
-    utils.startTest(@"Hidden sectors match partition start")
-    result := LONG[@buf + $1C]
-    utils.evaluateBool(result == partitionStart, @"Matches partition start", true)
-
+    ' BPB_HiddSec is checked by the boot-sector-fields group below
     utils.startTest(@"Total sectors 32-bit")
-    totalSectors := LONG[@buf + $20]
+    totalSectors := LONG[@buf + BPB_TOTAL_SECTORS_OFFSET]
     ' The volume fills its partition
     utils.evaluateSingleValue(totalSectors, @"Total sectors equal the partition's size", cardSectors - PARTITION_START)
-    debug("  Total sectors: ", udec(totalSectors))
 
     utils.startTest(@"FAT32 sectors per FAT")
-    sectorsPerFat := LONG[@buf + $24]
+    sectorsPerFat := LONG[@buf + BPB_FAT_SIZE_OFFSET]
     ' The FAT is sized for the clusters that fit after the least reserved area: a cell of 4 bytes
     ' for each of (volume - 32) / sectors per cluster, rounded up to whole sectors
-    expectedValue := (((volumeSectors - MIN_RESERVED_SECTORS) +/ tableSecPerClus(volumeSectors)) * FAT_CELL_BYTES + sd.SECTOR_SIZE - 1) +/ sd.SECTOR_SIZE
-    debug("  Sectors per FAT: ", udec(sectorsPerFat), " (expected ", udec_(expectedValue), " ", zstr_(@fFromAVolumeOf), " ", udec_(volumeSectors), " sectors, ", udec_(tableSecPerClus(volumeSectors)), " per cluster, ", udec_(MIN_RESERVED_SECTORS), " reserved)")
-    utils.evaluateSingleValue(sectorsPerFat, @"Sectors per FAT", expectedValue)
+    debug("  Sectors per FAT: ", udec(sectorsPerFat), " (expected ", udec_(expFatSectors), " ", zstr_(@fFromAVolumeOf), " ", udec_(volumeSectors), " sectors, ", udec_(expSpc), " per cluster, ", udec_(MIN_RESERVED_SECTORS), " reserved)")
+    utils.evaluateSingleValue(sectorsPerFat, @"Sectors per FAT", expFatSectors)
 
     ' fat2Start and dataStart are both computed from this. A wild value sends the
     ' FAT-mirror and root-directory reads off to arbitrary sectors -- same cascade
     ' as a bad partitionStart, same treatment.
-    ifnot utils.requireSetup(sectorsPerFat > 0 and (partitionStart + reservedSectors + 2 * sectorsPerFat) < cardSectors, @"SETUP: sectors-per-FAT yields usable FAT/data LBAs")
+    ifnot utils.requireSetup(sectorsPerFat <> 0 and (partitionStart + reservedSectors + NUM_FATS * sectorsPerFat) +< cardSectors, @"SETUP: sectors-per-FAT yields usable FAT/data LBAs")
         debug(zstr_(@fSecPerFatEq), " ", udec_(sectorsPerFat), " ", zstr_(@fPutsDataOffEnd))
         debug(zstr_(@fFatChecksSkipped))
         sd.stop()
         return
 
     utils.startTest(@"Root cluster number")
-    result := LONG[@buf + $2C]
-    utils.evaluateBool(result == 2, @"Root cluster = 2", true)
+    utils.evaluateSingleValue(LONG[@buf + BPB_ROOT_CLUS_OFFSET], @"BPB_RootClus", ROOT_CLUSTER_NUM)
 
     utils.startTest(@"FSInfo sector location")
-    result := WORD[@buf + $30]
-    utils.evaluateBool(result == 1, @"FSInfo at sector 1", true)
+    utils.evaluateSingleValue(WORD[@buf + BPB_FSINFO_OFFSET], @"BPB_FSInfo", FSINFO_SECTOR_REL)
 
     utils.startTest(@"Backup boot sector location")
-    result := WORD[@buf + $32]
-    utils.evaluateBool(result == 6, @"Backup at sector 6", true)
+    utils.evaluateSingleValue(WORD[@buf + BPB_BKBOOT_OFFSET], @"BPB_BkBootSec", BACKUP_BOOT_REL)
 
     utils.startTest(@"Extended boot signature")
-    result := buf[$42]
-    utils.evaluateBool(result == EXT_BOOT_SIG, @"$29", true)
+    utils.evaluateSingleValueHex(buf[BPB_EXT_BOOT_SIG_OFFSET], @"BS_BootSig", EXT_BOOT_SIG)
 
-    utils.startTest(@"File system type string")
-    ' At offset $52, "FAT32" and three spaces (8 bytes)
-    debug("  FS Type: [", lstr_(@buf + $52, 8), "] ", zstr_(@fExpectedFat32))
-    utils.evaluateBool(utils.bytesEqual(@buf + BPB_FS_TYPE_OFFSET, @"FAT32   ", 8), @"FAT32 string and three spaces at $52", true)
+    ' BS_FilSysType is checked by the boot-sector-fields group below
 
     ' ========================================
     ' BACKUP VBR VERIFICATION
     ' ========================================
     utils.startTestGroup(@"Backup VBR Verification")
 
-    ' Read backup boot sector at partition + 6
-    utils.startTest(@"Read backup VBR (partition start + 6)")
-    utils.evaluateBool(readVerifySector(partitionStart + 6, @buf2, @buf2_guard), @"readSectorRaw(backup VBR)", true)
-
-    ' Compare the two boot sectors
-    utils.startTest(@"Backup VBR matches primary")
-    mismatch := false
-    repeat idx from 0 to 511
-        if buf[idx] <> buf2[idx]
-            mismatch := true
-            debug("  Mismatch at offset ", udec(idx), ": ", uhex_(buf[idx]), " vs ", uhex_(buf2[idx]))
-            quit
-    utils.evaluateBool(mismatch == false, @"Primary and backup match", true)
+    ' Compare the two boot sectors: the backup at partition + 6 is read into buf2
+    if utils.requireSetup(readVerifySector(partitionStart + BACKUP_BOOT_REL, @buf2, @buf2_guard), @"SETUP: read the backup VBR (partition start + 6)")
+        utils.startTest(@"Backup VBR matches primary")
+        utils.evaluateSingleValue(firstDifference(@buf, @buf2, SECTOR_BYTES), @"first byte where the backup differs from the boot sector (-1 = none)", -1)
 
     ' The FAT32 boot record is three sectors (the boot sector, the FSInfo and a third that holds
     ' only the boot signature), with a copy of all three at the backup boot sector
     utils.startTest(@"Boot record third sector (partition start + 2) is zeros and the boot signature")
-    utils.evaluateBool(bootTailSector(partitionStart + 2), @"zeros, then $55 $AA at offsets 510-511", true)
+    utils.evaluateSingleValue(bootTailSector(partitionStart + BOOT_TAIL_REL), @"first byte not zero or not the signature (-1 = none, -2 = unread)", -1)
 
     utils.startTest(@"Backup boot record third sector (partition start + 8) is zeros and the boot signature")
-    utils.evaluateBool(bootTailSector(partitionStart + 8), @"zeros, then $55 $AA at offsets 510-511", true)
+    utils.evaluateSingleValue(bootTailSector(partitionStart + BACKUP_BOOT_REL + BOOT_TAIL_REL), @"first byte not zero or not the signature (-1 = none, -2 = unread)", -1)
 
     ' ========================================
     ' FSINFO VERIFICATION
     ' ========================================
     utils.startTestGroup(@"FSInfo Verification")
 
-    utils.startTest(@"Read FSInfo (partition start + 1)")
-    utils.evaluateBool(readVerifySector(partitionStart + 1, @buf, @buf_guard), @"readSectorRaw(FSInfo)", true)
+    ' The FSInfo is read into buf for the signature checks; the free count and the next-free
+    ' hint are checked by the boot-sector-fields group below
+    if utils.requireSetup(readVerifySector(partitionStart + FSINFO_SECTOR_REL, @buf, @buf_guard), @"SETUP: read the FSInfo (partition start + 1)")
+        utils.startTest(@"FSInfo lead signature")
+        utils.evaluateSingleValueHex(LONG[@buf], @"FSI_LeadSig (RRaA)", FSI_LEAD_SIG)
 
-    utils.startTest(@"FSInfo lead signature")
-    result := LONG[@buf + 0]
-    utils.evaluateBool(result == sd.FSINFO_LEAD_SIG, @"$41615252 (RRaA)", true)
+        utils.startTest(@"FSInfo structure signature")
+        utils.evaluateSingleValueHex(LONG[@buf + FSI_STRUCT_OFFSET], @"FSI_StrucSig (rrAa)", FSI_STRUCT_SIG)
 
-    utils.startTest(@"FSInfo structure signature")
-    result := LONG[@buf + 484]
-    utils.evaluateBool(result == sd.FSINFO_STRUCT_SIG, @"$61417272 (rrAa)", true)
+        utils.startTest(@"FSInfo trail signature")
+        utils.evaluateSingleValueHex(LONG[@buf + FSI_TRAIL_OFFSET], @"FSI_TrailSig at $1FC", FSINFO_TRAIL_SIG)
 
-    utils.startTest(@"FSInfo trail signature")
-    result := LONG[@buf + $1FC]
-    utils.evaluateBool(result == FSINFO_TRAIL_SIG, @"$AA550000 at $1FC", true)
-
-    utils.startTest(@"FSInfo free cluster count")
-    result := LONG[@buf + 488]
-    ' A fresh volume has every cluster free but the root's, and the clusters are counted from the
-    ' boot sector the way a reader derives them
-    clusters := 0
-    if clusterSectors > 0
-        clusters := (totalSectors - reservedSectors - 2 * sectorsPerFat) +/ clusterSectors
-    debug("  Free clusters: ", udec_(result), " (expected ", udec_(clusters - 1), ": ", udec_(totalSectors), " ", zstr_(@fTotalSectorsLess), " ", udec_(reservedSectors), " ", zstr_(@fReservedAnd2x), " ", udec_(sectorsPerFat), " ", zstr_(@fFatSectorsOver), " ", udec_(clusterSectors), " ", zstr_(@fPerClusterEq), " ", udec_(clusters), " ", zstr_(@fClustersLessRoot))
-    utils.evaluateSingleValue(result, @"Free count is the volume's clusters less the root's", clusters - 1)
-
-    utils.startTest(@"FSInfo next free cluster hint")
-    result := LONG[@buf + 492]
-    ' The cluster after the root's
-    utils.evaluateSingleValue(result, @"Next free hint", FSI_NEXT_FREE_WRITTEN)
-    debug("  Next free hint: ", udec(result))
-
-    utils.startTest(@"Read backup FSInfo (partition start + 7)")
-    utils.evaluateBool(readVerifySector(partitionStart + 7, @buf2, @buf2_guard), @"readSectorRaw(backup FSInfo)", true)
-
-    utils.startTest(@"Backup FSInfo matches primary")
-    mismatch := false
-    repeat idx from 0 to 511
-        if buf[idx] <> buf2[idx]
-            mismatch := true
-            quit
-    utils.evaluateBool(mismatch == false, @"Primary and backup FSInfo match", true)
+        if utils.requireSetup(readVerifySector(partitionStart + BACKUP_BOOT_REL + FSINFO_SECTOR_REL, @buf2, @buf2_guard), @"SETUP: read the backup FSInfo (partition start + 7)")
+            utils.startTest(@"Backup FSInfo matches primary")
+            utils.evaluateSingleValue(firstDifference(@buf, @buf2, SECTOR_BYTES), @"first byte where the backup FSInfo differs (-1 = none)", -1)
 
     ' ========================================
     ' FAT TABLE VERIFICATION
@@ -607,106 +664,67 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSec
     fat1Start := partitionStart + reservedSectors
     fat2Start := fat1Start + sectorsPerFat
 
-    ' Read FAT1 first sector for multiple tests
-    utils.startTest(@"Read FAT1 first sector")
-    utils.evaluateBool(readVerifySector(fat1Start, @buf, @buf_guard), @"readSectorRaw(FAT1)", true)
+    ' FAT1's first sector, read into buf, serves the cell checks and the mirror check
+    if utils.requireSetup(readVerifySector(fat1Start, @buf, @buf_guard), @"SETUP: read FAT1's first sector")
+        utils.startTest(@"FAT[0] media type entry")
+        utils.evaluateSingleValueHex(LONG[@buf], @"FAT[0]", FAT0_VALUE)
 
-    utils.startTest(@"FAT[0] media type entry")
-    result := LONG[@buf + 0]
-    utils.evaluateBool(result == $0FFFFFF8, @"FAT[0] = $0FFFFFF8", true)
+        utils.startTest(@"FAT[1] end of chain marker")
+        utils.evaluateSingleValueHex(LONG[@buf + 4], @"FAT[1] (end of chain, clean, no disk error)", FAT_EOC_VALUE)
 
-    utils.startTest(@"FAT[1] end of chain marker")
-    result := LONG[@buf + 4]
-    utils.evaluateBool(result == $0FFFFFFF, @"FAT[1] = $0FFFFFFF (EOC)", true)
+        utils.startTest(@"FAT[2] root directory EOC")
+        utils.evaluateSingleValueHex(LONG[@buf + 8], @"FAT[2] (the root's one cluster)", FAT_EOC_VALUE)
 
-    utils.startTest(@"FAT[2] root directory EOC")
-    result := LONG[@buf + 8]
-    utils.evaluateBool(result == $0FFFFFFF, @"FAT[2] = $0FFFFFFF (root EOC)", true)
+        utils.startTest(@"FAT[3] first free cluster")
+        utils.evaluateSingleValueHex(LONG[@buf + 12], @"FAT[3] (free)", 0)
 
-    utils.startTest(@"FAT[3] first free cluster")
-    result := LONG[@buf + 12]
-    utils.evaluateBool(result == 0, @"FAT[3] = 0 (free)", true)
+        ' Every other cell of the sector is free. The pre-flight left POISON_BYTE there, so a
+        ' format that wrote only the first cells fails at byte 0 of FAT[4].
+        utils.startTest(@"FAT[4] to FAT[127], the rest of FAT1's first sector, are zero")
+        utils.evaluateSingleValue(firstNonZeroByte(@buf + FIRST_ZERO_CELL * FAT_CELL_BYTES, SECTOR_BYTES - FIRST_ZERO_CELL * FAT_CELL_BYTES), @"first byte that is not zero, counted from FAT[4]'s first byte (-1 = none)", -1)
 
-    utils.startTest(@"Read FAT2 first sector")
-    utils.evaluateBool(readVerifySector(fat2Start, @buf2, @buf2_guard), @"readSectorRaw(FAT2)", true)
+        if utils.requireSetup(readVerifySector(fat2Start, @buf2, @buf2_guard), @"SETUP: read FAT2's first sector")
+            utils.startTest(@"FAT2 mirrors FAT1 (first sector)")
+            utils.evaluateSingleValue(firstDifference(@buf, @buf2, SECTOR_BYTES), @"first byte where FAT2's first sector differs from FAT1's (-1 = none)", -1)
 
-    utils.startTest(@"FAT2 mirrors FAT1 (first sector)")
-    mismatch := false
-    repeat idx from 0 to 511
-        if buf[idx] <> buf2[idx]
-            mismatch := true
-            debug("  FAT mismatch at offset ", udec(idx))
-            quit
-    utils.evaluateBool(mismatch == false, @"FAT1 and FAT2 identical", true)
-
-    utils.startTest(@"Read FAT1 second sector")
-    utils.evaluateBool(readVerifySector(fat1Start + 1, @buf, @buf_guard), @"readSectorRaw(FAT1 sector 2)", true)
-
-    utils.startTest(@"FAT1 second sector is zeroed")
-    mismatch := false
-    repeat idx from 0 to 511
-        if buf[idx] <> 0
-            mismatch := true
-            quit
-    utils.evaluateBool(mismatch == false, @"All zeros", true)
-
-    utils.startTest(@"Read FAT2 second sector")
-    utils.evaluateBool(readVerifySector(fat2Start + 1, @buf, @buf_guard), @"readSectorRaw(FAT2 sector 2)", true)
-
-    utils.startTest(@"FAT2 second sector is zeroed")
-    mismatch := false
-    repeat idx from 0 to 511
-        if buf[idx] <> 0
-            mismatch := true
-            quit
-    utils.evaluateBool(mismatch == false, @"All zeros", true)
+    ' The poison the pre-flight left reads back from any FAT sector the format did not write,
+    ' so every sector of both FATs after the first is read, not a sample of them
+    utils.startTest(@"Every sector of both FATs after the first is zero")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(firstNonZeroSector(fat1Start + 1, sectorsPerFat - 1), @"FAT1: the first sector after its first that is not zero, counted from it (-1 = none, -2 = a read failed)", -1)
+    utils.evaluateSubValue(firstNonZeroSector(fat2Start + 1, sectorsPerFat - 1), @"FAT2: the first sector after its first that is not zero, counted from it (-1 = none, -2 = a read failed)", -1)
+    utils.showSubTestResults()
 
     ' ========================================
     ' ROOT DIRECTORY VERIFICATION
     ' ========================================
     utils.startTestGroup(@"Root Directory Verification")
 
-    dataStart := partitionStart + reservedSectors + 2 * sectorsPerFat
+    dataStart := partitionStart + reservedSectors + NUM_FATS * sectorsPerFat
     debug(zstr_(@fDataRegionStarts), " ", udec_(dataStart))
 
-    utils.startTest(@"Read root directory first sector")
-    utils.evaluateBool(readVerifySector(dataStart, @buf, @buf_guard), @"readSectorRaw(root dir)", true)
-
-    utils.startTest(@"Volume label entry present")
-    ' First entry should be volume label
-    result := buf[$0B]
-    utils.evaluateBool(result == $08, @"Attr = $08 (volume label)", true)
-
-    utils.startTest(@"Volume label name")
-    debug("  Volume label: [", lstr_(@buf, 11), "] ", zstr_(@fExpectedLabel))
-    utils.evaluateBool(utils.bytesEqual(@buf, @"P2-XFER    ", sd.SFN_TOTAL_LEN), @"The entry holds the default label, space-padded to 11 bytes", true)
-
-    utils.startTest(@"Default volume label is the same 11 bytes in the root entry and in both boot sectors")
-    utils.evaluateBool(labelIsStored(@"P2-XFER    ", "P"), @"P2-XFER, space-padded to 11, in all three places", true)
+    ' The label entry's bytes, its other fields and both boot sectors' copies are checked by
+    ' labelChecks(), which leaves the root's first sector in buf for the checks after it
+    utils.startTest(@"Default volume label is the same 11 bytes in the root entry and in both boot sectors, in an entry the formatter's way")
+    utils.setCheckCountPerTest(LABEL_CHECKS)
+    labelChecks(@defaultLabel, "P")
+    utils.showSubTestResults()
 
     utils.startTest(@"Second entry is the end marker")
-    result := buf[$20]
     ' A fresh root holds only the label, and the formatter zeroes the sector, so the slot after
     ' it is the end marker
-    utils.evaluateSingleValueHex(result, @"second entry's first byte (end marker)", $00)
+    utils.evaluateSingleValueHex(buf[DIR_ENTRY_BYTES], @"second entry's first byte (end marker)", $00)
 
     ' The rest of the root's first cluster is zero: the first sector from the second entry on,
     ' and every other sector of the cluster, read from the data region's start
     utils.startTest(@"Rest of root cluster is zeroed")
-    mismatch := NOT utils.bytesAreZero(@buf + sd.DIR_ENTRY_SIZE, sd.SECTOR_SIZE - sd.DIR_ENTRY_SIZE)
-    if mismatch
-        debug(zstr_(@fByteAfterLabel))
-    elseif clusterSectors > 1
-        repeat idx from 1 to clusterSectors - 1
-            if NOT readVerifySector(dataStart + idx, @buf2, @buf2_guard)
-                mismatch := true
-                debug(zstr_(@fRootClusterSector), " ", udec_(idx), " (sector ", udec_(dataStart + idx), ")", zstr_(@fCouldNotBeRead))
-                quit
-            if NOT utils.bytesAreZero(@buf2, sd.SECTOR_SIZE)
-                mismatch := true
-                debug(zstr_(@fRootClusterSector), " ", udec_(idx), " (sector ", udec_(dataStart + idx), ")", zstr_(@fIsNotZero))
-                quit
-    utils.evaluateBool(mismatch == false, @"Every byte of the root cluster after the label entry is zero", true)
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(firstNonZeroByte(@buf + DIR_ENTRY_BYTES, SECTOR_BYTES - DIR_ENTRY_BYTES), @"root's first sector after the label entry: first byte not zero, counted from it (-1 = none)", -1)
+    expectedValue := -1
+    if clusterSectors > 1
+        expectedValue := firstNonZeroSector(dataStart + 1, clusterSectors - 1)
+    utils.evaluateSubValue(expectedValue, @"root cluster's other sectors: the first not zero, counted from the second (-1 = none, -2 = a read failed)", -1)
+    utils.showSubTestResults()
 
     ' ========================================
     ' THE BOOT SECTOR AND FSINFO FIELDS NO GROUP ABOVE READS
@@ -724,7 +742,14 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSec
     runLabelGroup()
 
     ' ========================================
-    ' THE WHOLE CARD IS FORMATTED AGAIN, so the card is left as this suite found it
+    ' THE WHOLE CARD THROUGH formatWithLabel()
+    ' ========================================
+    runWithLabelGroup(cardSectors)
+
+    ' ========================================
+    ' THE WHOLE CARD IS FORMATTED AGAIN THROUGH THE ASYNCHRONOUS API, with the default label, so
+    ' the card is left holding the volume the first format made: the card's contents as the suite
+    ' found them are gone from its first format on
     ' ========================================
     runWholeCardRestoreGroup(cardSectors)
 
@@ -740,7 +765,7 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSec
     ' The last format was the default label, "P2-XFER" space-padded to 11 bytes
     utils.startTest(@"Read volume label")
     debug("  Mounted volume: ", zstr_(sd.volumeLabel()))
-    utils.evaluateStringMatch(sd.volumeLabel(), @"volumeLabel()", @"P2-XFER    ")
+    utils.evaluateStringMatch(sd.volumeLabel(), @"volumeLabel()", @defaultLabel)
 
     ' A fresh volume has every cluster free but the root's. The clusters come from the boot
     ' sector the last format wrote, read raw: the groups before it left their own volume's
@@ -749,14 +774,13 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSec
     result := sd.freeSpace()
     bReadOk := readVerifySector(partitionStart, @buf, @buf_guard)
     expectedValue := -1
-    if bReadOk AND buf[BPB_SEC_PER_CLUS_OFFSET] > 0
-        clusters := (LONG[@buf + BPB_TOTAL_SECTORS_OFFSET] - WORD[@buf + BPB_RESERVED_OFFSET] - 2 * LONG[@buf + BPB_FAT_SIZE_OFFSET]) +/ buf[BPB_SEC_PER_CLUS_OFFSET]
+    if bReadOk AND buf[BPB_SEC_PER_CLUS_OFFSET] <> 0
+        clusters := (LONG[@buf + BPB_TOTAL_SECTORS_OFFSET] - WORD[@buf + BPB_RESERVED_OFFSET] - NUM_FATS * LONG[@buf + BPB_FAT_SIZE_OFFSET]) +/ buf[BPB_SEC_PER_CLUS_OFFSET]
         expectedValue := (clusters - 1) * buf[BPB_SEC_PER_CLUS_OFFSET]
         debug(zstr_(@fExpectedFreeSectors), " ", udec_(expectedValue), ": ", udec_(LONG[@buf + BPB_TOTAL_SECTORS_OFFSET]), " ", zstr_(@fTotalSectorsLess), " ", udec_(WORD[@buf + BPB_RESERVED_OFFSET]), " ", zstr_(@fReservedAnd2x), " ", udec_(LONG[@buf + BPB_FAT_SIZE_OFFSET]), " ", zstr_(@fFatSectorsEq), " ", udec_(clusters), " clusters of ", udec_(buf[BPB_SEC_PER_CLUS_OFFSET]), " ", zstr_(@fSectorsLessRoot))
     else
         debug(zstr_(@fBootSectorUnread))
     utils.evaluateSingleValue(result, @"freeSpace() is the volume's clusters less the root's, times the cluster size", expectedValue)
-    debug("  Free space: ", udec(result), " sectors")
 
     ' Report stack depth while worker cog is still running
 #ifdef SD_INCLUDE_STACK_CHECK
@@ -770,6 +794,117 @@ PRI runTests() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSec
 
     debug(" ")
 
+PRI expectedLayout(volumeSectors) : spc, fatSectors, reserved
+' The layout the formatter documents for a volume of this many sectors (isp_format_utility
+' format()): the cluster size from its table, the FAT sized for the clusters that fit after 32
+' reserved sectors at 4 bytes a cell, and 32 reserved sectors padded so the data area starts
+' on a cluster boundary. All arithmetic unsigned.
+'
+' @param volumeSectors - The volume's sector count
+' @returns spc - Sectors per cluster
+' @returns fatSectors - Sectors per FAT
+' @returns reserved - Reserved sectors
+
+    spc := tableSecPerClus(volumeSectors)
+    fatSectors := (((volumeSectors - MIN_RESERVED_SECTORS) +/ spc) * FAT_CELL_BYTES + SECTOR_BYTES - 1) +/ SECTOR_BYTES
+    reserved := MIN_RESERVED_SECTORS + ((spc - ((MIN_RESERVED_SECTORS + NUM_FATS * fatSectors) +// spc)) +// spc)
+
+PRI poisonFormatSectors() : bPoisoned | idx, lba, runSectors, batch
+' Fill every sector the whole-card format writes with POISON_BYTE, at the places expectedLayout()
+' gives for this card: the MBR, the boot record and its backup (partition start + 0, 1, 2 and
+' + 6, 7, 8), and the one run from the first FAT through the end of the root's cluster. The
+' writes are raw, in RAW mode. Uses buf and bigBuf.
+'
+' @returns bPoisoned - TRUE when every write returned SUCCESS
+' @local idx - Sector of the boot record
+' @local lba - Next sector of the run to write
+' @local runSectors - Sectors of the run still to write
+' @local batch - Sectors in the current multi-sector write
+
+    bytefill(@buf, POISON_BYTE, SECTOR_BYTES)
+    bPoisoned := sd.writeSectorRaw(0, @buf) == sd.SUCCESS
+    repeat idx from 0 to BOOT_TAIL_REL
+        bPoisoned := sd.writeSectorRaw(PARTITION_START + idx, @buf) == sd.SUCCESS AND bPoisoned
+        bPoisoned := sd.writeSectorRaw(PARTITION_START + BACKUP_BOOT_REL + idx, @buf) == sd.SUCCESS AND bPoisoned
+    utils.initGuard(@bigBuf_guard)
+    longfill(@bigBuf, POISON_LONG, BATCH_SECTORS * SECTOR_LONGS)
+    lba := PARTITION_START + expReserved
+    runSectors := NUM_FATS * expFatSectors + expSpc
+    debug(zstr_(@fPoisoned), " ", udec_(lba), " to ", udec_(lba + runSectors - 1))
+    repeat while runSectors > 0 AND bPoisoned
+        batch := runSectors <# BATCH_SECTORS
+        bPoisoned := sd.writeSectorsRaw(lba, batch, @bigBuf) == sd.SUCCESS
+        lba += batch
+        runSectors -= batch
+    utils.checkGuard(@bigBuf_guard, @"bigBuf guard")
+
+PRI firstNonZeroSector(lba, count) : badIdx | done, batch, idx
+' The first of count sectors from lba that holds a byte other than zero, read raw 64 at a time.
+'
+' @param lba - The first sector
+' @param count - Sectors to read
+' @returns badIdx - That sector's index counted from lba; -1 when every sector is zero; -2 when a read failed
+' @local done - Sectors read and found zero so far
+' @local batch - Sectors in the current read
+' @local idx - Long of bigBuf being examined
+
+    badIdx := -1
+    done := 0
+    utils.initGuard(@bigBuf_guard)
+    repeat while done +< count
+        batch := (count - done) <# BATCH_SECTORS
+        longfill(@bigBuf, POISON_LONG, batch * SECTOR_LONGS)    ' what a read that delivered nothing leaves
+        if sd.readSectorsRaw(lba + done, batch, @bigBuf) <> sd.SUCCESS
+            badIdx := -2
+            quit
+        repeat idx from 0 to batch * SECTOR_LONGS - 1
+            if bigBuf[idx] <> 0
+                badIdx := done + idx / SECTOR_LONGS
+                quit
+        if badIdx <> -1
+            quit
+        done += batch
+    utils.checkGuard(@bigBuf_guard, @"bigBuf guard")
+
+PRI firstNonZeroByte(pBytes, length) : offset | idx
+' The first byte of a range that is not zero.
+'
+' @param pBytes - The range
+' @param length - Its length in bytes
+' @returns offset - That byte's offset, -1 when every byte is zero
+' @local idx - Byte index
+
+    offset := -1
+    repeat idx from 0 to length - 1
+        if BYTE[pBytes][idx] <> 0
+            offset := idx
+            quit
+
+PRI firstDifference(pFirst, pSecond, length) : offset | idx
+' Where two byte ranges first differ.
+'
+' @param pFirst - The first range
+' @param pSecond - The second range
+' @param length - Bytes to compare
+' @returns offset - Offset of the first difference, -1 when the ranges are identical
+' @local idx - Byte index
+
+    offset := -1
+    repeat idx from 0 to length - 1
+        if BYTE[pFirst][idx] <> BYTE[pSecond][idx]
+            offset := idx
+            quit
+
+PRI showField(pField, length)
+' Print a field of up to 11 bytes as text, so a check on it shows what the card holds.
+'
+' @param pField - The field's first byte
+' @param length - Its length, 11 at most
+
+    bytemove(@textCopy, pField, length)
+    textCopy[length] := 0
+    debug(zstr_(@fFieldReads), " [", zstr_(@textCopy), "]")
+
 PRI readVerifySector(lba, pBuf, pGuard) : bOk
 ' Read one sector for structural verification, poisoning the buffer first.
 '
@@ -780,21 +915,20 @@ PRI readVerifySector(lba, pBuf, pGuard) : bOk
 '
 ' The poison fill is the point. These checks run back to back through the same two
 ' buffers, so a FAILED read would leave the PREVIOUS sector's contents in place
-' and let the next content check pass on them. The concrete case: "FAT2 second
-' sector is zeroed" read into the buffer the "FAT1 second sector is zeroed" check
-' had just filled with zeros, so a FAT2 read that never happened passed. $A5 is
+' and let the next content check pass on them: a read of a sector that should be zero,
+' into a buffer the check before had just found zero, would pass without reading. $A5 is
 ' chosen because it matches nothing this suite looks for -- not zero, not $AA55,
 ' not $0FFFFFF8.
 
-    bytefill(pBuf, $A5, sd.SECTOR_SIZE)
+    bytefill(pBuf, POISON_BYTE, SECTOR_BYTES)
     utils.initGuard(pGuard)
     bOk := (sd.readSectorRaw(lba, pBuf) == sd.SUCCESS)
     utils.checkGuard(pGuard, @"sector buffer guard")
 
 PRI runBootFieldsGroup() | clusters, reserved, bRead
 ' One test group over the whole-card format: the boot sector and FSInfo fields the formatter
-' writes that the groups above do not read, each compared with the value the formatter's own
-' code writes. The boot sector is read into buf and the FSInfo into buf2.
+' writes that the groups above do not read, each compared with the value the formatter's
+' documented layout gives. The boot sector is read into buf and the FSInfo into buf2.
 '
 ' @local clusters - Data clusters the boot sector implies
 ' @local reserved - Reserved sectors from the boot sector
@@ -803,14 +937,15 @@ PRI runBootFieldsGroup() | clusters, reserved, bRead
     utils.startTestGroup(@"Boot Sector And FSInfo Fields The Formatter Writes")
 
     bRead := readVerifySector(partitionStart, @buf, @buf_guard)
-    bRead := readVerifySector(partitionStart + 1, @buf2, @buf2_guard) AND bRead
+    bRead := readVerifySector(partitionStart + FSINFO_SECTOR_REL, @buf2, @buf2_guard) AND bRead
     ifnot utils.requireSetup(bRead, @"SETUP: the boot sector and the FSInfo sector were read")
         return
 
     utils.startTest(@"The boot sector starts EB 58 90 and names its formatter P2FMTER")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValueHex(buf[0] | (buf[1] << 8) | (buf[2] << 16), @"BS_jmpBoot", BOOT_JUMP_BYTES)
-    utils.evaluateSubBool(utils.bytesEqual(@buf + BPB_OEM_OFFSET, @"P2FMTER ", 8), @"BS_OEMName is P2FMTER and a space", true)
+    showField(@buf + BPB_OEM_OFFSET, 8)
+    utils.evaluateSubValue(firstDifference(@buf + BPB_OEM_OFFSET, @"P2FMTER ", 8), @"BS_OEMName: first byte differing from P2FMTER and a space (-1 = none)", -1)
     utils.showSubTestResults()
 
     utils.startTest(@"The boot sector's geometry hints, hidden sectors, drive number, reserved bytes and file system type hold the formatter's values")
@@ -818,31 +953,33 @@ PRI runBootFieldsGroup() | clusters, reserved, bRead
     utils.evaluateSubValue(WORD[@buf + BPB_SEC_PER_TRACK_OFFSET], @"BPB_SecPerTrk", BOOT_SEC_PER_TRACK)
     utils.evaluateSubValue(WORD[@buf + BPB_NUM_HEADS_OFFSET], @"BPB_NumHeads", BOOT_NUM_HEADS)
     utils.evaluateSubValue(LONG[@buf + BPB_HIDDEN_OFFSET], @"BPB_HiddSec is the partition's start sector", partitionStart)
-    utils.evaluateSubBool(utils.bytesAreZero(@buf + BPB_RESERVED12_OFFSET, BPB_RESERVED12_BYTES), @"BPB_Reserved is 12 zero bytes", true)
+    utils.evaluateSubValue(firstNonZeroByte(@buf + BPB_RESERVED12_OFFSET, BPB_RESERVED12_BYTES), @"BPB_Reserved: first of its 12 bytes that is not zero (-1 = none)", -1)
     utils.evaluateSubValueHex(buf[BPB_DRIVE_NUM_OFFSET], @"BS_DrvNum", BOOT_DRIVE_NUM)
     utils.evaluateSubValueHex(buf[BPB_RESERVED1_OFFSET], @"BS_Reserved1", 0)
-    utils.evaluateSubBool(utils.bytesEqual(@buf + BPB_FS_TYPE_OFFSET, @"FAT32   ", 8), @"BS_FilSysType is FAT32 and three spaces", true)
+    showField(@buf + BPB_FS_TYPE_OFFSET, 8)
+    utils.evaluateSubValue(firstDifference(@buf + BPB_FS_TYPE_OFFSET, @"FAT32   ", 8), @"BS_FilSysType: first byte differing from FAT32 and three spaces (-1 = none)", -1)
     utils.showSubTestResults()
 
     ' The free count is every cluster but the root directory's; the clusters are counted from the
     ' boot sector the way a reader derives them
     reserved := WORD[@buf + BPB_RESERVED_OFFSET]
     clusters := 0
-    if buf[BPB_SEC_PER_CLUS_OFFSET] > 0
-        clusters := (totalSectors - reserved - 2 * sectorsPerFat) +/ buf[BPB_SEC_PER_CLUS_OFFSET]
+    if buf[BPB_SEC_PER_CLUS_OFFSET] <> 0
+        clusters := (totalSectors - reserved - NUM_FATS * sectorsPerFat) +/ buf[BPB_SEC_PER_CLUS_OFFSET]
     utils.startTest(@"FSInfo holds the cluster count less the root's cluster, a next-free hint of 3 and zero in its reserved areas")
     utils.setCheckCountPerTest(4)
     utils.evaluateSubValue(LONG[@buf2 + FSI_FREE_COUNT_OFFSET], @"FSI_Free_Count", clusters - 1)
     utils.evaluateSubValue(LONG[@buf2 + FSI_NEXT_FREE_OFFSET], @"FSI_Nxt_Free", FSI_NEXT_FREE_WRITTEN)
-    utils.evaluateSubBool(utils.bytesAreZero(@buf2 + FSI_RESERVED1_OFFSET, FSI_RESERVED1_BYTES), @"FSI_Reserved1 is 480 zero bytes", true)
-    utils.evaluateSubBool(utils.bytesAreZero(@buf2 + FSI_RESERVED2_OFFSET, FSI_RESERVED2_BYTES), @"FSI_Reserved2 is 12 zero bytes", true)
+    utils.evaluateSubValue(firstNonZeroByte(@buf2 + FSI_RESERVED1_OFFSET, FSI_RESERVED1_BYTES), @"FSI_Reserved1: first of its 480 bytes that is not zero (-1 = none)", -1)
+    utils.evaluateSubValue(firstNonZeroByte(@buf2 + FSI_RESERVED2_OFFSET, FSI_RESERVED2_BYTES), @"FSI_Reserved2: first of its 12 bytes that is not zero (-1 = none)", -1)
     utils.showSubTestResults()
 
     geometryTest(@"The whole-card volume's sectors per cluster follow the formatter's table, and its FAT has a cell for every cluster", tableSecPerClus(totalSectors))
 
 PRI geometryTest(pTitle, expectedSecPerClus) | bRead, secPerClus, fatSectors, reserved, total, clusters
-' One test: the volume's cluster size is the one expected, and its FATs are large enough to hold
-' a cell for every cluster and for the two reserved cells in front of them.
+' One test: the volume's cluster size is the one expected, its FATs are large enough to hold a
+' cell for every cluster and for the two reserved cells in front of them (fatgen103), and it has
+' at least the 65,525 clusters a FAT32 volume has.
 '
 ' @param pTitle - The test's title
 ' @param expectedSecPerClus - Sectors per cluster the volume must have
@@ -854,7 +991,7 @@ PRI geometryTest(pTitle, expectedSecPerClus) | bRead, secPerClus, fatSectors, re
 ' @local clusters - Data clusters the boot sector implies
 
     utils.startTest(pTitle)
-    utils.setCheckCountPerTest(3)
+    utils.setCheckCountPerTest(4)
     bRead := readVerifySector(partitionStart, @buf, @buf_guard)
     utils.evaluateSubBool(bRead, @"boot sector read", true)
     secPerClus := buf[BPB_SEC_PER_CLUS_OFFSET]
@@ -862,10 +999,12 @@ PRI geometryTest(pTitle, expectedSecPerClus) | bRead, secPerClus, fatSectors, re
     reserved := WORD[@buf + BPB_RESERVED_OFFSET]
     total := LONG[@buf + BPB_TOTAL_SECTORS_OFFSET]
     clusters := 0
-    if secPerClus > 0
-        clusters := (total - reserved - 2 * fatSectors) +/ secPerClus
+    if secPerClus <> 0
+        clusters := (total - reserved - NUM_FATS * fatSectors) +/ secPerClus
     utils.evaluateSubValue(secPerClus, @"sectors per cluster", expectedSecPerClus)
-    utils.evaluateSubBool(fatSectors * sd.FAT_ENTRIES_PER_SECTOR +>= clusters + 2, @"cells in one FAT are at least clusters + 2", true)
+    debug(zstr_(@fFatCells), " ", udec_(fatSectors * FAT_CELLS_PER_SECTOR), zstr_(@fClustersPlus2), " ", udec_(clusters + 2))
+    utils.evaluateSubBool(fatSectors * FAT_CELLS_PER_SECTOR +>= clusters + 2, @"cells in one FAT are at least clusters + 2", true)
+    utils.evaluateSubBool(clusters +>= FAT32_MIN_CLUSTERS, @"at least 65,525 clusters", true)
     utils.showSubTestResults()
 
 PRI tableSecPerClus(volumeSectors) : sectors
@@ -883,7 +1022,28 @@ PRI tableSecPerClus(volumeSectors) : sectors
     else
         sectors := 64
 
-PRI runSmallVolumeGroup() | bSame, result, reserved, sectorsPerClus, clusters
+PRI mountChecks(expectedFree, pExpectedLabel) | status, freeNow, bRaw
+' Four sub-checks on the volume the last format made: mount() takes it, freeSpace() is the
+' free space the formatter gave it, volumeLabel() is its label, and the unmount returns SUCCESS
+' with the card back in RAW mode for the checks after it. Entered in RAW mode; left in RAW mode.
+'
+' @param expectedFree - The free sectors a fresh volume has: its clusters less the root's, times the cluster size
+' @param pExpectedLabel - The 11 label bytes volumeLabel() must hold
+' @local status - mount()'s return
+' @local freeNow - freeSpace() of the mounted volume
+' @local bRaw - The unmount returned SUCCESS and the card is in RAW mode again
+
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(status, @"mount() of the volume the formatter made", sd.SUCCESS)
+    freeNow := sd.freeSpace()
+    utils.evaluateSubValue(freeNow, @"freeSpace(): the volume's clusters less the root's, times the cluster size", expectedFree)
+    showField(sd.volumeLabel(), NAME_BYTES)
+    utils.evaluateSubValue(firstDifference(sd.volumeLabel(), pExpectedLabel, NAME_BYTES), @"volumeLabel(): first byte differing from the label the format was given (-1 = none)", -1)
+    bRaw := sd.unmount() == sd.SUCCESS
+    bRaw := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS AND bRaw
+    utils.evaluateSubBool(bRaw, @"unmount() returns SUCCESS and the card is in RAW mode again", true)
+
+PRI runSmallVolumeGroup() | bSame, bSnapshot, result, reserved, sectorsPerClus, clusters, dataRel
 ' One test group: the formatter makes a volume of a chosen size, and refuses one below the
 ' FAT32 minimum without writing anything. The volume it leaves is SMALL_VOLUME_SECTORS sectors;
 ' sectorsPerFat and totalSectors are refreshed from its boot sector for the label group.
@@ -892,108 +1052,222 @@ PRI runSmallVolumeGroup() | bSame, result, reserved, sectorsPerClus, clusters
 ' returns FALSE, and the sectors snapshotCard() names read back byte for byte as they were.
 '
 ' Case 2: a volume of SMALL_VOLUME_SECTORS. The MBR's partition size and the boot sector's total
-' sector count are that number, the clusters the boot sector implies are 130,812, and each FAT is
-' 1,024 sectors.
+' sector count are that number, the clusters the boot sector implies are 130,812, each FAT is
+' 1,024 sectors, and the 32 reserved sectors leave the data area on a cluster boundary.
+'
+' Each volume made is mounted, and must give the free space and the label the format wrote.
 '
 ' @local bSame - TRUE when the sectors a refused format must not touch read back unchanged
+' @local bSnapshot - TRUE when the snapshot those refusals are judged against was taken
 ' @local result - Return value of a call
 ' @local reserved - Reserved sectors from the new boot sector
 ' @local sectorsPerClus - Sectors per cluster from the new boot sector
 ' @local clusters - Data clusters the new boot sector implies
+' @local dataRel - The first data sector, counted from the partition start
 
     utils.startTestGroup(@"Format A Volume Of A Chosen Size")
 
-    utils.requireSetup(snapshotCard(), @"SETUP: the MBR, the boot record and its backup, the first sector of each FAT and the root first sector were read before the formats")
+    ' "Writes nothing" is judged against this snapshot, so the two refusal cases run only when it
+    ' was taken; without it they would fail a second time for the same missing read
+    bSnapshot := utils.requireSetup(snapshotCard(), @"SETUP: the 16 sampled sectors (snapshotCard()) were read before the formats")
+
+    if bSnapshot
+        sd.stop()
+        utils.startTest(@"A volume below the FAT32 minimum is refused and writes nothing")
+        utils.setCheckCountPerTest(2)
+        result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @"P2-XFER", TOO_SMALL_VOLUME_SECTORS)
+        utils.evaluateSubBool(result, @"formatVolume() returns false", false)
+        fmt.stop()
+        ifnot restoreInitCard()
+            return
+        bSame := snapshotUnchanged()
+        utils.evaluateSubBool(bSame, @"the 16 sampled sectors unchanged: MBR, both boot records, each FAT's first and last, the data area's first, cluster 3's first, the data-to-card-end midpoint, the card's last two", true)
+        utils.showSubTestResults()
+
+        ' Case 1b: the boundary. A volume of 525,392 sectors holds 65,541 clusters, the fewest the
+        ' formatter makes (16 more than the 65,525 FAT16/FAT32 boundary value), and the formatter
+        ' makes it; one sector fewer holds 65,540 and is refused. The refused format is made first,
+        ' so the card still holds what case 1 compared; the made one is replaced by the format below.
+        ' The made volume's data area is aligned to the cluster size by its 36 reserved sectors.
+        sd.stop()
+        utils.startTest(@"A volume of 65,540 clusters is refused and writes nothing, and one of 65,541 clusters is made with an aligned data area")
+        utils.setCheckCountPerTest(6)
+        result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @"P2-XFER", BELOW_CLUSTER_VOLUME_SECTORS)
+        utils.evaluateSubBool(result, @"formatVolume() returns false for 65,540 clusters", false)
+        fmt.stop()
+        ifnot restoreInitCard()
+            return
+        bSame := snapshotUnchanged()
+        utils.evaluateSubBool(bSame, @"the 16 sampled sectors unchanged: MBR, both boot records, each FAT's first and last, the data area's first, cluster 3's first, the data-to-card-end midpoint, the card's last two", true)
+        sd.stop()
+        result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @"P2-XFER", MIN_CLUSTER_VOLUME_SECTORS)
+        utils.evaluateSubBool(result, @"formatVolume() returns true for 65,541 clusters", true)
+        fmt.stop()
+        ifnot restoreInitCard()
+            return
+        clusters := 0
+        reserved := 0
+        dataRel := -1
+        if readVerifySector(partitionStart, @buf, @buf_guard) AND buf[BPB_SEC_PER_CLUS_OFFSET] <> 0
+            reserved := WORD[@buf + BPB_RESERVED_OFFSET]
+            clusters := (LONG[@buf + BPB_TOTAL_SECTORS_OFFSET] - reserved - NUM_FATS * LONG[@buf + BPB_FAT_SIZE_OFFSET]) +/ buf[BPB_SEC_PER_CLUS_OFFSET]
+            dataRel := reserved + NUM_FATS * LONG[@buf + BPB_FAT_SIZE_OFFSET]
+        utils.evaluateSubValue(clusters, @"clusters the boot sector implies", MIN_FAT32_CLUSTER_COUNT)
+        utils.evaluateSubValue(reserved, @"reserved sectors: 32 plus the padding that aligns the data area", MIN_CLUSTER_RESERVED)
+        utils.evaluateSubValue((dataRel <> -1) ? dataRel +// SMALL_SEC_PER_CLUS : -1, @"first data sector, counted from the partition start, modulo the cluster size", 0)
+        utils.showSubTestResults()
+
+        utils.startTest(@"The 65,541-cluster volume mounts with the free space and the label its format wrote")
+        utils.setCheckCountPerTest(MOUNT_CHECKS)
+        mountChecks((MIN_FAT32_CLUSTER_COUNT - 1) * SMALL_SEC_PER_CLUS, @defaultLabel)
+        utils.showSubTestResults()
 
     sd.stop()
-    utils.startTest(@"A volume below the FAT32 minimum is refused and writes nothing")
-    utils.setCheckCountPerTest(2)
-    result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @"P2-XFER", TOO_SMALL_VOLUME_SECTORS)
-    utils.evaluateSubBool(result, @"formatVolume() returns false", false)
-    fmt.stop()
-    restoreInitCard()
-    bSame := snapshotUnchanged()
-    utils.evaluateSubBool(bSame, @"MBR, boot record and backup, both FATs' first sectors and the root first sector unchanged", true)
-    utils.showSubTestResults()
-
-    ' Case 1b: the boundary. A volume of 525,392 sectors holds 65,541 clusters, the fewest the
-    ' formatter makes (16 more than the 65,525 FAT16/FAT32 boundary value), and the formatter
-    ' makes it; one sector fewer holds 65,540 and is refused. The refused format is made first,
-    ' so the card still holds what case 1 compared; the made one is replaced by the format below.
-    ' The made volume's data area is aligned to the cluster size by its 36 reserved sectors.
-    sd.stop()
-    utils.startTest(@"A volume of 65,540 clusters is refused and writes nothing, and one of 65,541 clusters is made with an aligned data area")
-    utils.setCheckCountPerTest(5)
-    result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @"P2-XFER", BELOW_CLUSTER_VOLUME_SECTORS)
-    utils.evaluateSubBool(result, @"formatVolume() returns false for 65,540 clusters", false)
-    fmt.stop()
-    restoreInitCard()
-    bSame := snapshotUnchanged()
-    utils.evaluateSubBool(bSame, @"MBR, boot record and backup, both FATs' first sectors and the root first sector unchanged", true)
-    sd.stop()
-    result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @"P2-XFER", MIN_CLUSTER_VOLUME_SECTORS)
-    utils.evaluateSubBool(result, @"formatVolume() returns true for 65,541 clusters", true)
-    fmt.stop()
-    restoreInitCard()
-    clusters := 0
-    reserved := 0
-    if readVerifySector(partitionStart, @buf, @buf_guard) AND buf[BPB_SEC_PER_CLUS_OFFSET] > 0
-        reserved := WORD[@buf + BPB_RESERVED_OFFSET]
-        clusters := (LONG[@buf + BPB_TOTAL_SECTORS_OFFSET] - reserved - 2 * LONG[@buf + BPB_FAT_SIZE_OFFSET]) +/ buf[BPB_SEC_PER_CLUS_OFFSET]
-    utils.evaluateSubValue(clusters, @"clusters the boot sector implies", MIN_FAT32_CLUSTER_COUNT)
-    utils.evaluateSubValue(reserved, @"reserved sectors: 32 plus the padding that aligns the data area", MIN_CLUSTER_RESERVED)
-    utils.showSubTestResults()
-
-    sd.stop()
-    utils.startTest(@"A volume of 1,048,576 sectors is made with that partition size and a FAT32 cluster count")
-    utils.setCheckCountPerTest(5)
+    utils.startTest(@"A volume of 1,048,576 sectors is made with that partition size, a FAT32 cluster count and an aligned data area")
+    utils.setCheckCountPerTest(8)
     result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @"P2-XFER", SMALL_VOLUME_SECTORS)
     utils.evaluateSubBool(result, @"formatVolume() returns true", true)
     fmt.stop()
-    restoreInitCard()
+    ifnot restoreInitCard()
+        return
     result := -1
     if readVerifySector(0, @buf, @buf_guard)
-        result := LONG[@buf + sd.MBR_PART_SIZE_OFFSET]
+        result := LONG[@buf + MBR_PART_SIZE]
     utils.evaluateSubValue(result, @"MBR partition size", SMALL_VOLUME_SECTORS)
     totalSectors := -1
     sectorsPerFat := 0
     clusters := 0
+    reserved := -1
+    dataRel := -1
     if readVerifySector(partitionStart, @buf, @buf_guard)
         totalSectors := LONG[@buf + BPB_TOTAL_SECTORS_OFFSET]
         sectorsPerFat := LONG[@buf + BPB_FAT_SIZE_OFFSET]
         reserved := WORD[@buf + BPB_RESERVED_OFFSET]
         sectorsPerClus := buf[BPB_SEC_PER_CLUS_OFFSET]
-        if sectorsPerClus > 0
-            clusters := (totalSectors - reserved - 2 * sectorsPerFat) +/ sectorsPerClus
+        if sectorsPerClus <> 0
+            clusters := (totalSectors - reserved - NUM_FATS * sectorsPerFat) +/ sectorsPerClus
+            dataRel := reserved + NUM_FATS * sectorsPerFat
     utils.evaluateSubValue(totalSectors, @"boot sector total sectors", SMALL_VOLUME_SECTORS)
     utils.evaluateSubValue(clusters, @"clusters the boot sector implies", SMALL_VOLUME_CLUSTERS)
     utils.evaluateSubValue(sectorsPerFat, @"sectors per FAT", SMALL_VOLUME_FAT_SECTORS)
+    utils.evaluateSubValue(reserved, @"reserved sectors by the formatter's rule (no padding needed)", SMALL_VOLUME_RESERVED)
+    utils.evaluateSubValue((dataRel <> -1) ? dataRel +// SMALL_SEC_PER_CLUS : -1, @"first data sector, counted from the partition start, modulo the cluster size", 0)
+    utils.evaluateSubValue((dataRel <> -1) ? (partitionStart + dataRel) +// SMALL_SEC_PER_CLUS : -1, @"first data sector, as a card sector, modulo the cluster size", 0)
     utils.showSubTestResults()
 
     ' 1,048,576 sectors is under the 8 GB the table gives 8 sectors per cluster
-    geometryTest(@"A volume of 1,048,576 sectors uses 8 sectors per cluster, and its FAT has a cell for every cluster", 8)
+    geometryTest(@"A volume of 1,048,576 sectors uses 8 sectors per cluster, and its FAT has a cell for every cluster", SMALL_SEC_PER_CLUS)
 
-PRI runWholeCardRestoreGroup(cardSectors) | result
-' One test group: the whole card is formatted again after the groups that ran on a smaller
-' volume, so the card is left as the first format made it, and the partition spans the card.
+    utils.startTest(@"The 1,048,576-sector volume mounts with the free space and the label its format wrote")
+    utils.setCheckCountPerTest(MOUNT_CHECKS)
+    mountChecks((SMALL_VOLUME_CLUSTERS - 1) * SMALL_SEC_PER_CLUS, @defaultLabel)
+    utils.showSubTestResults()
+
+PRI runWithLabelGroup(cardSectors) | result, volumeSectors, clusters
+' One test group: formatWithLabel() formats the whole card under the label it is given. The
+' groups before it left a volume of SMALL_VOLUME_SECTORS on the card, and left the utility's own
+' volume size at that from its last formatVolume(), so a formatWithLabel() that kept that size,
+' or that wrote nothing, leaves a partition of 1,048,576 sectors and a label other than
+' WHOLECARD. Every value is compared with the layout format() documents for the whole card
+' (expectedLayout()), read raw; the volume is then mounted.
 '
 ' @param cardSectors - The card's sector count measured before the first format
 ' @local result - Return value of a call
+' @local volumeSectors - The whole-card volume's sectors
+' @local clusters - Its clusters by the documented layout
 
-    utils.startTestGroup(@"Whole-Card Format Restored")
+    utils.startTestGroup(@"Whole-Card Format With A Label")
 
     sd.stop()
-    utils.startTest(@"Format the whole card again with the default label")
-    result := fmt.format(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.evaluateBool(result, @"format() returns true", true)
+    utils.startTest(@"formatWithLabel() formats the whole card")
+    result := fmt.formatWithLabel(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @wholeCardLabelIn)
+    utils.evaluateBool(result, @"formatWithLabel() returns true", true)
     fmt.stop()
-    restoreInitCard()
+    ifnot restoreInitCard()
+        return
+
+    volumeSectors := cardSectors - PARTITION_START
+    utils.startTest(@"formatWithLabel() made the whole-card volume the documented layout gives, under the label it was given")
+    utils.setCheckCountPerTest(WITH_LABEL_LAYOUT_CHECKS + LABEL_CHECKS)
+    result := -1
+    if readVerifySector(0, @buf, @buf_guard)
+        result := LONG[@buf + MBR_PART_SIZE]
+    utils.evaluateSubValue(result, @"MBR partition size: the card's sectors past the partition start", volumeSectors)
+    readVerifySector(partitionStart, @buf, @buf_guard)      ' a failed read leaves POISON_BYTE in buf, which fails every check below
+    utils.evaluateSubValue(LONG[@buf + BPB_TOTAL_SECTORS_OFFSET], @"BPB_TotSec32: the partition's size", volumeSectors)
+    utils.evaluateSubValue(buf[BPB_SEC_PER_CLUS_OFFSET], @"BPB_SecPerClus by the formatter's table", expSpc)
+    utils.evaluateSubValue(LONG[@buf + BPB_FAT_SIZE_OFFSET], @"BPB_FATSz32 by the formatter's rule", expFatSectors)
+    utils.evaluateSubValue(WORD[@buf + BPB_RESERVED_OFFSET], @"BPB_RsvdSecCnt by the formatter's rule", expReserved)
+    labelChecks(@wholeCardLabel, "W")
+    utils.showSubTestResults()
+
+    ' The free space a fresh volume of the documented layout has: its clusters less the root's
+    clusters := (volumeSectors - expReserved - NUM_FATS * expFatSectors) +/ expSpc
+    utils.startTest(@"The formatWithLabel() volume mounts with the free space and the label its format wrote")
+    utils.setCheckCountPerTest(MOUNT_CHECKS)
+    mountChecks((clusters - 1) * expSpc, @wholeCardLabel)
+    utils.showSubTestResults()
+
+PRI runWholeCardRestoreGroup(cardSectors) | result, bStarted, bDone, bResult, started, waited
+' One test group: the whole card is formatted again through the asynchronous API, with the
+' default label, after the groups that ran on a smaller volume and under another label. The card
+' is left holding the volume the first format made, and the partition spans the card.
+'
+' startFormat() returns TRUE once the format's cog is launched. isDone() reads FALSE until that
+' cog has finished, then TRUE, and getResult() is then TRUE for a format that succeeded. The
+' format's progress lines come through the utility's FIFO, which blocks the format cog when it
+' is full, so the suite drains it while it polls. The default label on the card (the
+' formatWithLabel() group left WHOLECARD there) is what shows the format was made.
+'
+' @param cardSectors - The card's sector count measured before the first format
+' @local result - Return value of a call
+' @local bStarted - startFormat()'s return
+' @local bDone - isDone() when the polling ended
+' @local bResult - getResult() after isDone() read TRUE
+' @local started - getms() at the launch
+' @local waited - Milliseconds from the launch to the end of the polling
+
+    utils.startTestGroup(@"Whole-Card Format Restored, Through The Asynchronous API")
+
+    sd.stop()
+    utils.startTest(@"startFormat() launches the default-label format, isDone() reads FALSE and then TRUE, and getResult() is then TRUE")
+    utils.setCheckCountPerTest(4)
+    bStarted := fmt.startFormat(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    started := getms()
+    utils.evaluateSubBool(bStarted, @"startFormat() returns true", true)
+    utils.evaluateSubBool(fmt.isDone(), @"isDone() straight after the launch", false)
+    bDone := false
+    waited := 0
+    if bStarted
+        repeat until bDone OR waited > ASYNC_FORMAT_TIMEOUT_MS
+            repeat while fmt.hasOutput()
+                debug(zstr_(@fAsyncLine), " ", zstr_(fmt.getOutput()))
+            bDone := fmt.isDone()
+            waited := getms() - started
+        repeat while fmt.hasOutput()
+            debug(zstr_(@fAsyncLine), " ", zstr_(fmt.getOutput()))
+        if bDone
+            debug(zstr_(@fAsyncWaited), " ", udec_(waited))
+        else
+            debug(zstr_(@fAsyncTimedOut), " ", udec_(waited))
+    bResult := bDone AND fmt.getResult()
+    utils.evaluateSubBool(bDone, @"isDone() reads TRUE within 120 s", true)
+    utils.evaluateSubBool(bResult, @"getResult() after isDone() reads TRUE", true)
+    utils.showSubTestResults()
+    fmt.stopCog()                                       ' stops the format cog only if it has not finished; stops its worker
+    ifnot restoreInitCard()
+        return
 
     utils.startTest(@"The partition spans the card again")
     result := -1
     if readVerifySector(0, @buf, @buf_guard)
-        result := LONG[@buf + sd.MBR_PART_SIZE_OFFSET]
+        result := LONG[@buf + MBR_PART_SIZE]
     utils.evaluateSingleValue(result, @"MBR partition size", cardSectors - PARTITION_START)
+
+    utils.startTest(@"The asynchronous format wrote the default label in both boot sectors and the root entry")
+    utils.setCheckCountPerTest(LABEL_CHECKS)
+    labelChecks(@defaultLabel, "P")
+    utils.showSubTestResults()
 
 PRI runLabelGroup() | result, bUntouched
 ' One test group: the formatter's volume label is stored as the driver's setVolumeLabel() stores
@@ -1002,7 +1276,8 @@ PRI runLabelGroup() | result, bUntouched
 ' as formatWithLabel()), again, so the sectors it reads stay where they were.
 '
 ' Case 1: a label of $E5 followed by "bc-test" in lower case. Stored upper case, space-padded to
-' 11, the first byte $E5 in both boot sectors and $05 in the root directory entry.
+' 11, the first byte $E5 in both boot sectors and $05 in the root directory entry. The volume
+' mounts, and volumeLabel() gives the label with its $E5.
 '
 ' Case 2: a label holding a colon, which a FAT name may not hold. formatWithLabel() returns
 ' FALSE and the sectors snapshotCard() names are exactly as the first case left them.
@@ -1019,37 +1294,47 @@ PRI runLabelGroup() | result, bUntouched
     utils.startTestGroup(@"Format Volume Label Normalization")
 
     bytefill(@customLabel, 0, 16)
-    customLabel[0] := sd.DIR_ENTRY_DELETED
+    customLabel[0] := NAME_FIRST_E5
     bytemove(@customLabel + 1, @"bc-test", 7)
-    bytefill(@expectedLabel, " ", sd.SFN_TOTAL_LEN)
-    expectedLabel[0] := sd.DIR_ENTRY_DELETED
+    bytefill(@expectedLabel, " ", NAME_BYTES)
+    expectedLabel[0] := NAME_FIRST_E5
     bytemove(@expectedLabel + 1, @"BC-TEST", 7)
+    expectedLabel[NAME_BYTES] := 0
 
     sd.stop()
     utils.startTest(@"Format with a lower-case label starting with $E5")
     result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @customLabel, SMALL_VOLUME_SECTORS)
     utils.evaluateBool(result, @"formatVolume() returns true", true)
     fmt.stop()
-    restoreInitCard()
+    ifnot restoreInitCard()
+        return
 
     utils.startTest(@"The label is upper case, 11 bytes, $E5 in the boot sectors and $05 in the root entry")
-    utils.evaluateBool(labelIsStored(@expectedLabel, sd.DIR_ENTRY_KANJI), @"same 11 bytes in the root entry (first byte $05) and in both boot sectors", true)
-
-    ' Case 2: sectors a refused format must not touch, as the first case left them
-    utils.requireSetup(snapshotCard(), @"SETUP: the second format's MBR, boot record and backup, FAT first sectors and root were read")
-
-    bytefill(@customLabel, 0, 16)
-    bytemove(@customLabel, @"A:B", 3)
-    sd.stop()
-    utils.startTest(@"A label with a character a FAT name may not hold is refused and writes nothing")
-    utils.setCheckCountPerTest(2)
-    result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @customLabel, SMALL_VOLUME_SECTORS)
-    utils.evaluateSubBool(result, @"formatVolume() returns false", false)
-    fmt.stop()
-    restoreInitCard()
-    bUntouched := snapshotUnchanged()
-    utils.evaluateSubBool(bUntouched, @"MBR, boot record and backup, both FATs' first sectors and the root first sector unchanged", true)
+    utils.setCheckCountPerTest(LABEL_CHECKS)
+    labelChecks(@expectedLabel, NAME_FIRST_05)
     utils.showSubTestResults()
+
+    utils.startTest(@"The $E5 label volume mounts, and volumeLabel() gives the label with its first byte $E5")
+    utils.setCheckCountPerTest(MOUNT_CHECKS)
+    mountChecks((SMALL_VOLUME_CLUSTERS - 1) * SMALL_SEC_PER_CLUS, @expectedLabel)
+    utils.showSubTestResults()
+
+    ' Case 2: sectors a refused format must not touch, as the first case left them. The refusal
+    ' is judged against this snapshot, so it runs only when the snapshot was taken.
+    if utils.requireSetup(snapshotCard(), @"SETUP: the 16 sampled sectors (snapshotCard()) of the second format's volume were read")
+        bytefill(@customLabel, 0, 16)
+        bytemove(@customLabel, @"A:B", 3)
+        sd.stop()
+        utils.startTest(@"A label with a character a FAT name may not hold is refused and writes nothing")
+        utils.setCheckCountPerTest(2)
+        result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @customLabel, SMALL_VOLUME_SECTORS)
+        utils.evaluateSubBool(result, @"formatVolume() returns false", false)
+        fmt.stop()
+        ifnot restoreInitCard()
+            return
+        bUntouched := snapshotUnchanged()
+        utils.evaluateSubBool(bUntouched, @"the 16 sampled sectors unchanged: MBR, both boot records, each FAT's first and last, the data area's first, cluster 3's first, the data-to-card-end midpoint, the card's last two", true)
+        utils.showSubTestResults()
 
     ' Case 3: an empty label, and one of spaces only, mean no label. The root directory gets no
     ' label entry (its first entry is the end marker) and both boot sectors hold "NO NAME    ".
@@ -1059,9 +1344,12 @@ PRI runLabelGroup() | result, bUntouched
     result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @customLabel, SMALL_VOLUME_SECTORS)
     utils.evaluateBool(result, @"formatVolume() returns true", true)
     fmt.stop()
-    restoreInitCard()
+    ifnot restoreInitCard()
+        return
     utils.startTest(@"An empty label leaves the root without a label entry and writes NO NAME in both boot sectors")
-    utils.evaluateBool(noLabelIsStored(), @"first root entry is the end marker; BS_VolLab is NO NAME, in both boot sectors", true)
+    utils.setCheckCountPerTest(NO_LABEL_CHECKS)
+    noLabelChecks()
+    utils.showSubTestResults()
 
     bytefill(@customLabel, " ", 5)
     sd.stop()
@@ -1069,118 +1357,138 @@ PRI runLabelGroup() | result, bUntouched
     result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @customLabel, SMALL_VOLUME_SECTORS)
     utils.evaluateBool(result, @"formatVolume() returns true", true)
     fmt.stop()
-    restoreInitCard()
+    ifnot restoreInitCard()
+        return
     utils.startTest(@"A label of spaces only is no label either")
-    utils.evaluateBool(noLabelIsStored(), @"first root entry is the end marker; BS_VolLab is NO NAME, in both boot sectors", true)
-
-    ' Case 4: a label that starts with a space is refused with nothing written; the sectors are
-    ' those case 3 left
-    utils.requireSetup(snapshotCard(), @"SETUP: the no-label volume's MBR, boot record and backup, FAT first sectors and root were read")
-    bytefill(@customLabel, 0, 16)
-    bytemove(@customLabel, @" AB", 3)
-    sd.stop()
-    utils.startTest(@"A label that starts with a space is refused and writes nothing")
-    utils.setCheckCountPerTest(2)
-    result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @customLabel, SMALL_VOLUME_SECTORS)
-    utils.evaluateSubBool(result, @"formatVolume() returns false", false)
-    fmt.stop()
-    restoreInitCard()
-    bUntouched := snapshotUnchanged()
-    utils.evaluateSubBool(bUntouched, @"MBR, boot record and backup, both FATs' first sectors and the root first sector unchanged", true)
+    utils.setCheckCountPerTest(NO_LABEL_CHECKS)
+    noLabelChecks()
     utils.showSubTestResults()
 
-PRI noLabelIsStored() : bOk | idx, dataLba
-' Whether the volume carries no label: both boot sectors hold "NO NAME    " as BS_VolLab with
-' BS_BootSig $29, and the root's first entry is all zero (the end marker, so no label entry).
+    ' Case 4: a label that starts with a space is refused with nothing written; the sectors are
+    ' those case 3 left. As in case 2, it runs only when the snapshot was taken.
+    if utils.requireSetup(snapshotCard(), @"SETUP: the 16 sampled sectors (snapshotCard()) of the no-label volume were read")
+        bytefill(@customLabel, 0, 16)
+        bytemove(@customLabel, @" AB", 3)
+        sd.stop()
+        utils.startTest(@"A label that starts with a space is refused and writes nothing")
+        utils.setCheckCountPerTest(2)
+        result := fmt.formatVolume(SD_CS, SD_MOSI, SD_MISO, SD_SCK, @customLabel, SMALL_VOLUME_SECTORS)
+        utils.evaluateSubBool(result, @"formatVolume() returns false", false)
+        fmt.stop()
+        ifnot restoreInitCard()
+            return
+        bUntouched := snapshotUnchanged()
+        utils.evaluateSubBool(bUntouched, @"the 16 sampled sectors unchanged: MBR, both boot records, each FAT's first and last, the data area's first, cluster 3's first, the data-to-card-end midpoint, the card's last two", true)
+        utils.showSubTestResults()
+
+PRI readLabelSectors() : bOk | dataLba
+' Read the backup boot sector into bkVbrSave, the boot sector into buf2 and the root's first
+' sector into buf, the root addressed from the boot sector just read.
 '
-' @returns bOk - TRUE when the boot sector, the backup boot sector and the root's first sector were read and hold exactly that
-' @local idx - Byte index
+' @returns bOk - TRUE when all three were read
 ' @local dataLba - First sector of the root
 
-    bOk := readVerifySector(partitionStart + 6, @bkVbrSave, @bkVbrSave_guard)
+    bOk := readVerifySector(partitionStart + BACKUP_BOOT_REL, @bkVbrSave, @bkVbrSave_guard)
     bOk := readVerifySector(partitionStart, @buf2, @buf2_guard) AND bOk
-    dataLba := partitionStart + WORD[@buf2 + BPB_RESERVED_OFFSET] + 2 * sectorsPerFat
+    dataLba := partitionStart + WORD[@buf2 + BPB_RESERVED_OFFSET] + NUM_FATS * LONG[@buf2 + BPB_FAT_SIZE_OFFSET]
     bOk := readVerifySector(dataLba, @buf, @buf_guard) AND bOk
-    if bOk
-        repeat idx from 0 to sd.SFN_TOTAL_LEN - 1
-            if buf2[BPB_LABEL_OFFSET + idx] <> noNameText[idx] or bkVbrSave[BPB_LABEL_OFFSET + idx] <> noNameText[idx]
-                bOk := false
-        if buf2[BPB_EXT_BOOT_SIG_OFFSET] <> EXT_BOOT_SIG or bkVbrSave[BPB_EXT_BOOT_SIG_OFFSET] <> EXT_BOOT_SIG
-            bOk := false
-        repeat idx from 0 to sd.DIR_ENTRY_SIZE - 1
-            if buf[idx] <> 0
-                bOk := false
 
-PRI bootTailSector(lba) : bOk | idx
-' Whether a sector is the third sector of a FAT32 boot record: zeros, then the boot signature.
+PRI noLabelChecks()
+' NO_LABEL_CHECKS sub-checks that the volume carries no label: both boot sectors hold "NO NAME    "
+' as BS_VolLab with BS_BootSig $29, and the root's first entry is all zero (the end marker, so
+' no label entry). The caller opens the test and scores it.
+
+    utils.evaluateSubBool(readLabelSectors(), @"the boot sector, the backup boot sector and the root's first sector were read (precondition)", true)
+    showField(@buf2 + BPB_LABEL_OFFSET, NAME_BYTES)
+    utils.evaluateSubValue(firstDifference(@buf2 + BPB_LABEL_OFFSET, @noNameText, NAME_BYTES), @"boot sector BS_VolLab: first byte differing from NO NAME (-1 = none)", -1)
+    utils.evaluateSubValue(firstDifference(@bkVbrSave + BPB_LABEL_OFFSET, @noNameText, NAME_BYTES), @"backup boot sector BS_VolLab: first byte differing from NO NAME (-1 = none)", -1)
+    utils.evaluateSubValueHex(buf2[BPB_EXT_BOOT_SIG_OFFSET], @"boot sector BS_BootSig", EXT_BOOT_SIG)
+    utils.evaluateSubValueHex(bkVbrSave[BPB_EXT_BOOT_SIG_OFFSET], @"backup boot sector BS_BootSig", EXT_BOOT_SIG)
+    utils.evaluateSubValue(firstNonZeroByte(@buf, DIR_ENTRY_BYTES), @"root's first entry: first byte that is not zero (-1 = none)", -1)
+
+PRI bootTailSector(lba) : badAt
+' Where a sector differs from the third sector of a FAT32 boot record: zeros, then the boot
+' signature.
 '
 ' @param lba - The sector
-' @returns bOk - TRUE when it was read, bytes 0 to 509 are 0 and bytes 510-511 are $55 $AA
-' @local idx - Byte index
+' @returns badAt - The first byte that is not as that sector holds it; -1 when none; -2 when the read failed
 
-    bOk := readVerifySector(lba, @buf, @buf_guard)
-    if bOk
-        repeat idx from 0 to sd.BOOT_SIG_OFFSET - 1
-            if buf[idx] <> 0
-                bOk := false
-                quit
-    if bOk
-        bOk := WORD[@buf + sd.BOOT_SIG_OFFSET] == sd.BOOT_SIGNATURE
+    badAt := -2
+    if readVerifySector(lba, @buf, @buf_guard)
+        badAt := firstNonZeroByte(@buf, BOOT_SIG_AT)
+        if badAt == -1 AND WORD[@buf + BOOT_SIG_AT] <> BOOT_SIG_WORD
+            badAt := BOOT_SIG_AT
 
-PRI labelIsStored(pExpected, rootFirstByte) : bOk | idx, dataLba
-' Whether the volume label reads back as expected from the root directory's label entry, the
-' boot sector and the backup boot sector. The root's first sector is left in buf.
+PRI labelChecks(pExpected, rootFirstByte)
+' LABEL_CHECKS sub-checks that the volume label reads back as expected from the root directory's
+' label entry, the boot sector and the backup boot sector, and that the entry's other fields are
+' the formatter's: no cluster and no size (fatgen103: a volume label has neither), and the dates
+' it documents. The root's first sector is left in buf. The caller opens the test and scores it.
 '
 ' @param pExpected - Pointer to the 11 bytes of the label as the boot sectors hold it
 ' @param rootFirstByte - What the root directory entry holds as its first byte ($05 stands for $E5)
-' @returns bOk - TRUE when all three were read, the boot sectors hold the 11 bytes at BS_VolLab, and the root's first entry is a volume label holding rootFirstByte then bytes 1 to 10 of the 11
-' @local idx - Byte index
-' @local dataLba - First sector of the root
 
-    bOk := readVerifySector(partitionStart + 6, @bkVbrSave, @bkVbrSave_guard)
-    bOk := readVerifySector(partitionStart, @buf2, @buf2_guard) AND bOk
-    dataLba := partitionStart + WORD[@buf2 + BPB_RESERVED_OFFSET] + 2 * sectorsPerFat
-    bOk := readVerifySector(dataLba, @buf, @buf_guard) AND bOk
-    if bOk
-        repeat idx from 0 to sd.SFN_TOTAL_LEN - 1
-            if buf2[BPB_LABEL_OFFSET + idx] <> BYTE[pExpected][idx] or bkVbrSave[BPB_LABEL_OFFSET + idx] <> BYTE[pExpected][idx]
-                bOk := false
-            if idx > 0 and buf[idx] <> BYTE[pExpected][idx]
-                bOk := false
-        if buf[0] <> rootFirstByte
-            bOk := false
-        if buf[sd.DE_ATTR_OFFSET] <> sd.ATTR_VOLUME_ID
-            bOk := false
+    utils.evaluateSubBool(readLabelSectors(), @"the boot sector, the backup boot sector and the root's first sector were read (precondition)", true)
+    showField(@buf2 + BPB_LABEL_OFFSET, NAME_BYTES)
+    utils.evaluateSubValue(firstDifference(@buf2 + BPB_LABEL_OFFSET, pExpected, NAME_BYTES), @"boot sector BS_VolLab: first byte differing from the label (-1 = none)", -1)
+    utils.evaluateSubValue(firstDifference(@bkVbrSave + BPB_LABEL_OFFSET, pExpected, NAME_BYTES), @"backup boot sector BS_VolLab: first byte differing from the label (-1 = none)", -1)
+    utils.evaluateSubValueHex(buf[0], @"root label entry's first byte", rootFirstByte)
+    showField(@buf, NAME_BYTES)
+    utils.evaluateSubValue(firstDifference(@buf + 1, pExpected + 1, NAME_BYTES - 1), @"root label entry bytes 1-10: first differing from the label's (-1 = none)", -1)
+    utils.evaluateSubValueHex(buf[DIR_ATTR_OFFSET], @"DIR_Attr (ATTR_VOLUME_ID)", DIR_ATTR_VOLUME_ID)
+    utils.evaluateSubValue(WORD[@buf + DIR_CLUS_HI_OFFSET], @"DIR_FstClusHI", 0)
+    utils.evaluateSubValue(WORD[@buf + DIR_CLUS_LO_OFFSET], @"DIR_FstClusLO", 0)
+    utils.evaluateSubValue(LONG[@buf + DIR_SIZE_OFFSET], @"DIR_FileSize", 0)
+    utils.evaluateSubValue(firstDifference(@buf + DIR_TAIL_OFFSET, @labelEntryTail, DIR_TAIL_BYTES), @"entry bytes 12-31: first differing from the formatter's (zero, dates $0021) counted from byte 12 (-1 = none)", -1)
 
-PRI snapshotCard() : bTaken | slot, reserved, fat1Lba
+PRI snapshotCard() : bTaken | slot, reserved, fat1Lba, fatSize, dataLba, cardSectors
 ' Keep the sectors a refused format must not touch, read raw from the card as it is: the MBR; the
 ' boot record and the FSInfo and boot-signature sectors after it (partition start +0, +1, +2); the
-' backup boot sector, backup FSInfo and the backup's third sector (+6, +7, +8); the first sector of
-' each FAT; and the root's first sector. The FATs and the root are addressed from the boot sector
-' as it is on the card now. Each sector is read through buf and its guard, then copied into its slot.
+' backup boot sector, backup FSInfo and the backup's third sector (+6, +7, +8); the first and the
+' last sector of each FAT; the root's first sector and the first sector of cluster 3, past the
+' FATs; the sector halfway from the data area's start to the card's end; and the card's last two
+' sectors, which no format of a volume smaller than the card reaches. The FATs and the data area
+' are addressed from the boot sector as it is on the card now. Each sector is read through buf and
+' its guard, then copied into its slot. All arithmetic on sector numbers is unsigned.
 '
-' @returns bTaken - TRUE when the boot sector and all ten slots were read
+' @returns bTaken - TRUE when the boot sector and all SNAPSHOT_SECTORS slots were read
 ' @local slot - Snapshot slot being filled
 ' @local reserved - Reserved sectors from the boot sector on the card
 ' @local fat1Lba - First sector of FAT1
+' @local fatSize - Sectors per FAT from the boot sector on the card
+' @local dataLba - First sector of the data area (cluster 2, the root)
+' @local cardSectors - The card's size in sectors
 
     bTaken := readVerifySector(partitionStart, @buf, @buf_guard)
     if bTaken
         reserved := WORD[@buf + BPB_RESERVED_OFFSET]
+        fatSize := LONG[@buf + BPB_FAT_SIZE_OFFSET]
         fat1Lba := partitionStart + reserved
+        dataLba := fat1Lba + NUM_FATS * fatSize
+        cardSectors := sd.cardSizeSectors()
         snapshotLba[0] := 0
         snapshotLba[1] := partitionStart
-        snapshotLba[2] := partitionStart + 1
-        snapshotLba[3] := partitionStart + 2
-        snapshotLba[4] := partitionStart + 6
-        snapshotLba[5] := partitionStart + 7
-        snapshotLba[6] := partitionStart + 8
+        snapshotLba[2] := partitionStart + FSINFO_SECTOR_REL
+        snapshotLba[3] := partitionStart + BOOT_TAIL_REL
+        snapshotLba[4] := partitionStart + BACKUP_BOOT_REL
+        snapshotLba[5] := partitionStart + BACKUP_BOOT_REL + FSINFO_SECTOR_REL
+        snapshotLba[6] := partitionStart + BACKUP_BOOT_REL + BOOT_TAIL_REL
         snapshotLba[7] := fat1Lba
-        snapshotLba[8] := fat1Lba + LONG[@buf + BPB_FAT_SIZE_OFFSET]
-        snapshotLba[9] := fat1Lba + 2 * LONG[@buf + BPB_FAT_SIZE_OFFSET]
+        snapshotLba[8] := fat1Lba + fatSize
+        snapshotLba[9] := dataLba
+        snapshotLba[10] := fat1Lba + fatSize - 1
+        snapshotLba[11] := fat1Lba + NUM_FATS * fatSize - 1
+        snapshotLba[12] := dataLba + buf[BPB_SEC_PER_CLUS_OFFSET]
+        snapshotLba[13] := dataLba + (cardSectors - dataLba) +/ 2
+        snapshotLba[14] := cardSectors - 2
+        snapshotLba[15] := cardSectors - 1
+        if fatSize == 0 OR dataLba +>= cardSectors
+            bTaken := false                             ' a boot sector whose FATs end past the card names no sectors to keep
+            debug("  snapshot: the boot sector's FATs end at sector ", udec_(dataLba), " on a card of ", udec_(cardSectors))
+    if bTaken
         repeat slot from 0 to SNAPSHOT_SECTORS - 1
             if readVerifySector(snapshotLba[slot], @buf, @buf_guard)
-                bytemove(@snapshot + slot * sd.SECTOR_SIZE, @buf, sd.SECTOR_SIZE)
+                bytemove(@snapshot + slot * SECTOR_BYTES, @buf, SECTOR_BYTES)
             else
                 bTaken := false
                 debug("  snapshot: sector ", udec_(snapshotLba[slot]), " ", zstr_(@fCouldNotBeRead2))
@@ -1197,7 +1505,7 @@ PRI snapshotUnchanged() : bSame | slot
     if bSame
         repeat slot from 0 to SNAPSHOT_SECTORS - 1
             if readVerifySector(snapshotLba[slot], @buf, @buf_guard)
-                ifnot utils.bytesEqual(@buf, @snapshot + slot * sd.SECTOR_SIZE, sd.SECTOR_SIZE)
+                ifnot utils.bytesEqual(@buf, @snapshot + slot * SECTOR_BYTES, SECTOR_BYTES)
                     bSame := false
                     debug("  sector ", udec_(snapshotLba[slot]), " ", zstr_(@fSnapshotSlot), " ", udec_(slot), ") changed")
             else
@@ -1206,10 +1514,14 @@ PRI snapshotUnchanged() : bSame | slot
     else
         debug(zstr_(@fNoSnapshot))
 
-PRI restoreInitCard()
-' Bring the suite's own raw-access driver back after a format, which stopped it.
+PRI restoreInitCard() : bOk
+' Bring the suite's own raw-access driver back after a format, which stopped it. A failure is
+' one named failing test, and the caller stops its group: every check after it reads the card
+' through this driver.
+'
+' @returns bOk - TRUE when the card is in RAW mode again
 
-    utils.requireSetup(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: re-initialize SD card after the format")
+    bOk := utils.requireSetup(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: re-initialize SD card after the format")
 
 con { license }
 

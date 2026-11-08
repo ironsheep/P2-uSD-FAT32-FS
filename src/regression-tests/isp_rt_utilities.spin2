@@ -203,10 +203,24 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   openTest          LONG    0            ' Test number subsequent scores are charged to, 0 = none yet
   recordedMap       LONG    0[ID_MAP_LONGS]
   failedMap         LONG    0[ID_MAP_LONGS]
+
+  ' Tests marked NOT RUN by recordNotRun(): the card lacks what the test needs. Bit n of
+  ' notRunMap is set, with bit n of recordedMap, when test #n is marked; it scores neither a
+  ' pass nor a failure. notRunCount counts every marked test, including any numbered past the
+  ' identity map, so the totals check compares numberTests - notRunCount with the scores.
+  notRunMap         LONG    0[ID_MAP_LONGS]
+  notRunCount       LONG    0
+
   surplusRecords    LONG    0            ' Scores beyond one per test, or made before any test began
   firstSurplus      LONG    0            ' Test number of the first surplus score
   markedFailTest    LONG    0            ' Test marked to fail before it scored (a broken guard, a refused check count), 0 = none
   markedFailWhy     LONG    0            ' Pointer to the reason markedFailTest was marked, printed when it scores
+
+  ' What the open test already has, kept for every test number, including those past the
+  ' identity map, so recordNotRun() can refuse a test that already has a result whatever its
+  ' number. startTest() clears both.
+  openTestScored    LONG    0            ' TRUE once a score has been charged to openTest
+  openTestNotRun    LONG    0            ' TRUE once recordNotRun() has marked openTest
 
   ' Cogs a suite deliberately left running after a worker timed out inside a driver call.
   ' A later launch onto one of them is refused as a consequence of that timeout, which the
@@ -366,6 +380,9 @@ DAT { report text held outside debug() -- see the note below }
   txtMismatchAtOffset BYTE  " mismatch at offset", 0
   txtPatternMismatch BYTE   "  Pattern mismatch at", 0
   txtValueMismatch  BYTE    "  Value mismatch at", 0
+  txtPatternEmpty   BYTE    "  Pattern not verified: empty range, length", 0
+  txtNonceIs        BYTE    ", nonce", 0
+  txtStartIs        BYTE    ", start position", 0
   txtCogStillRunning BYTE   "still running from an earlier worker timeout --", 0
   txtCogNotLaunchedAgain BYTE "NOT launched, not scored again", 0
   txtCogAlreadyRunning BYTE "is already running --", 0
@@ -389,6 +406,33 @@ DAT { report text held outside debug() -- see the note below }
   txtTitleGuard     BYTE    "buffer guard intact", 0
   txtWhyCount       BYTE    "sub-check count refused", 0
   txtTitleCount     BYTE    "sub-check count declared above zero", 0
+  txtWhyNotRun      BYTE    "NOT RUN asked of a test that already had a result", 0
+  txtTitleNotRun    BYTE    "a NOT RUN test runs no checks", 0
+
+' The NOT RUN lines (see recordNotRun() and ShowTestEndCounts()).
+  txtNotRunRefused  BYTE    "  NOT RUN REFUSED: this test already has a result (a score, sub-checks or a NOT RUN mark) --", 0
+  txtNotRunMarked   BYTE    "  NOT RUN REFUSED: this test is already marked to fail --", 0
+
+' Why scratchRegion() or scratchClustersFree() refused, by status (see scratchStatusText()).
+  txtScratchOk          BYTE    "the scratch region is usable", 0
+  txtScratchMbrSig      BYTE    "the MBR does not end in $55 $AA", 0
+  txtScratchPartType    BYTE    "partition 1 is not FAT32 (type $0B or $0C)", 0
+  txtScratchBootSig     BYTE    "the boot sector does not end in $55 $AA", 0
+  txtScratchBytesPerSec BYTE    "the boot sector's bytes per sector is not 512", 0
+  txtScratchNumFats     BYTE    "the boot sector's number of FATs is 0", 0
+  txtScratchSecPerClus  BYTE    "the boot sector's sectors per cluster is not a power of two above 0", 0
+  txtScratchGeometry    BYTE    "the partition start, reserved sectors, FAT size or total sectors do not describe a data area", 0
+  txtScratchPastCard    BYTE    "the volume ends past the card's last sector", 0
+  txtScratchCount       BYTE    "the requested sector count is below 1 or needs more clusters than one FAT sector describes", 0
+  txtScratchNoRoom      BYTE    "the data area has no room for the region above the root cluster and below LBA $8000_0000", 0
+  txtScratchInUse       BYTE    "a cluster of the region is not free in FAT1", 0
+  txtScratchNoRegion    BYTE    "no scratch region has been chosen", 0
+  txtScratchUnknown     BYTE    "not a scratch region status", 0
+  txtScratchRefused     BYTE    "  SCRATCH REGION REFUSED:", 0
+  txtScratchCellHead    BYTE    "  SCRATCH REGION REFUSED: cluster", 0
+  txtScratchCellTail    BYTE    "is not free, FAT1 cell reads", 0
+  txtScratchChosen      BYTE    "  scratch region: LBA", 0
+  txtScratchClusters    BYTE    "clusters", 0
 
 PUB null()
 '' This is not an application
@@ -425,6 +469,8 @@ PUB startTest(pTestDescription)
 #endif
     numberTests++
     openTest := numberTests
+    openTestScored := false
+    openTestNotRun := false
     '  now show new test info
     debug(" ")  ' blank line
     debug("* Test #", udec_(numberTests), ": ", zstr_(pTestDescription))
@@ -474,7 +520,7 @@ PUB showSubTestResults() | passScaled, failScaled, total, executed
     failCountSub := 0
 
 
-PUB ShowTestEndCounts(stackDepth, stackSizeLongs) | missing, adjust, idx, ids[ID_LIST_MAX]
+PUB ShowTestEndCounts(stackDepth, stackSizeLongs) | missing, adjust, idx, listed, ids[ID_LIST_MAX]
 '' Display final summary of all tests with pass/fail counts
 ''
 '' @param stackDepth - worker-stack high-water mark in longs, from sd.reportStackDepth();
@@ -513,18 +559,38 @@ PUB ShowTestEndCounts(stackDepth, stackSizeLongs) | missing, adjust, idx, ids[ID
     adjust := missing + surplusRecords
     if adjust == 0
         ' Only tests numbered past the identity map can differ here; their totals still count.
-        adjust := abs(numberTests - (passCount + failCount))
+        ' A NOT RUN test is a test that scores nothing by design, so it is taken out first.
+        adjust := abs((numberTests - notRunCount) - (passCount + failCount))
 
     debug(" ")  ' blank line
     debug(zstr_(@txtRuleEquals))
     if adjust <> 0
-      debug("*  BAD TEST COUNTS: ", udec_(numberTests), " <> ", udec_(passCount + failCount), " (", udec_(missing), " test(s) scored nothing, ", udec_(surplusRecords), " surplus score(s), first in test #", udec_(firstSurplus), ")")
+      ' The left side is the tests that ran: every test numbered, less those marked NOT RUN.
+      debug("*  BAD TEST COUNTS: ", udec_(numberTests - notRunCount), " <> ", udec_(passCount + failCount), " (", udec_(missing), " test(s) scored nothing, ", udec_(surplusRecords), " surplus score(s), first in test #", udec_(firstSurplus), ")")
       if missing > 0
         debug("*  SCORED NOTHING: test #", udec_long_array_(@ids, missing <# ID_LIST_MAX))
       ' A startTest() whose body recorded nothing would vanish GREEN: the only
       ' trace is the warning line above, and the harness parses ONLY the totals
       ' line below. Score the discrepancy as failures so the parsed line carries it.
       failCount += adjust
+
+    ' *** WHAT THIS RUN DID NOT PROVE, NAMED BEFORE THE TOTALS. *** A NOT RUN test is neither a
+    ' pass nor a failure, so the totals line alone would hide it. The line carries the count and
+    ' the first ID_LIST_MAX test numbers; "and more" says the list was cut. A test numbered past
+    ' the identity map is counted but cannot be named.
+    if notRunCount > 0
+      listed := 0
+      repeat idx from 1 to (numberTests <# (ID_TRACK_TESTS - 1))
+          if ((notRunMap[idx >> 5] >> (idx & 31)) & 1) <> 0
+              if listed < ID_LIST_MAX
+                  ids[listed] := idx
+              listed++
+      if listed == 0
+        debug("* NOT RUN: ", udec_(notRunCount))
+      elseif notRunCount > (listed <# ID_LIST_MAX)
+        debug("* NOT RUN: ", udec_(notRunCount), " (test #", udec_long_array_(@ids, listed <# ID_LIST_MAX), " and more)")
+      else
+        debug("* NOT RUN: ", udec_(notRunCount), " (test #", udec_long_array_(@ids, listed), ")")
     debug("* ", udec_(numberTests), " Tests - Pass: ", udec_(passCount), ", Fail: ", udec_(failCount))
     debug(zstr_(@txtRuleEquals))
 
@@ -646,6 +712,64 @@ PUB recordFail()
 
     scoreRecord(false)
 
+PUB recordNotRun(pReason) | slot, bitMask
+'' Mark the open test NOT RUN: the card under test lacks a capability the test needs
+''
+'' @param pReason - pointer to the reason, naming what the card lacks; printed as "-> NOT RUN: <reason>"
+''
+'' A NOT RUN test scores neither a pass nor a failure. It is counted, ShowTestEndCounts() lists
+'' it on a "* NOT RUN:" line before the totals, and the runners report it, so a run states what
+'' it did not prove on this card. It is for a missing capability only: a setup step that failed
+'' is a failure, scored through requireSetup().
+''
+'' It opens no test when one is open: the open test is the one marked. With no test open it
+'' opens one, titled with the reason, and marks that.
+''
+'' THE TEST'S NUMBER STAYS ITS OWN. A NOT RUN test keeps the number startTest() gave it, so a
+'' test has the same number on every card, and the totals line's test count includes it: on a
+'' consistent run that count is Pass + Fail + NOT RUN. The identity map records the test as
+'' accounted for, so the count check does not name it as one that scored nothing; a score
+'' recorded for it afterwards is a surplus score, which the count check reports.
+''
+'' A TEST CANNOT BE BOTH. A test that has already scored, or has sub-checks waiting to be
+'' scored, ran: marking it NOT RUN would discard what it found. That call, and a second mark on
+'' a test already NOT RUN, is refused, printed, and fails the test once, the way a broken
+'' buffer guard does (see failCurrentTest()). This holds for every test number, including
+'' those past the identity map (ID_TRACK_TESTS).
+''
+'' A TEST MARKED TO FAIL STAYS A FAILURE. A test marked to fail before it scored (a buffer
+'' guard that broke, a refused check count; see failCurrentTest()) would lose that failure if
+'' it were marked NOT RUN, because the mark is only counted when the test scores. The call is
+'' refused and printed, and the test scores its one failure there and then, on a "-> FAIL"
+'' line naming the reason it was marked.
+''
+'' @local slot - The long in the identity maps that holds the open test's bit
+'' @local bitMask - The open test's bit in that long
+
+    initIfNotAlready()
+    if openTest <= 0
+        startTest(pReason)
+    if passCountSub + failCountSub <> 0
+        debug(zstr_(@txtNotRunRefused), " ", zstr_(pReason))
+        failCurrentTest(@txtWhyNotRun, @txtTitleNotRun)
+        return
+    if markedFailTest == openTest                       ' openTest is above 0 here
+        debug(zstr_(@txtNotRunMarked), " ", zstr_(pReason))
+        scoreRecord(true)                               ' the mark turns this score into the test's failure
+        return
+    if openTestScored OR openTestNotRun
+        debug(zstr_(@txtNotRunRefused), " ", zstr_(pReason))
+        failCurrentTest(@txtWhyNotRun, @txtTitleNotRun)
+        return
+    openTestNotRun := true
+    if openTest < ID_TRACK_TESTS
+        slot := openTest >> 5
+        bitMask := 1 << (openTest & 31)
+        recordedMap[slot] |= bitMask
+        notRunMap[slot] |= bitMask
+    notRunCount++
+    debug("   -> NOT RUN: ", zstr_(pReason))
+
 
 PUB requireSetup(condition, pLabel) : bOk
 '' Precondition gate: verify a setup step succeeded before dependent tests run
@@ -693,14 +817,18 @@ PUB nonceByte(position) : value
 '' @param position - Position in the pattern; any 32-bit value
 '' @returns value - The pattern's byte there, 0 to 255
 ''
-'' The byte is (nonce + position + lane) & $FF, where lane is 0 at a position that is a
-'' multiple of 4 and byte 1, 2 or 3 of the nonce at the other positions. So any four
-'' consecutive positions carry all four bytes of the nonce: two runs' patterns agree over
-'' four or more consecutive positions only when the two nonces are equal. Within one run the
-'' pattern behaves as fillBufferWithPattern()'s does: a stretch that starts at one position
-'' agrees with a stretch that starts at another only when the two positions differ by a
-'' multiple of 256, and a stretch read back from part way into a written one is checked by
-'' starting at the position it was written at.
+'' The byte is (nonce + position + lane + (position >> 8) * 101) & $FF, where lane is 0 at a
+'' position that is a multiple of 4 and byte 1, 2 or 3 of the nonce at the other positions.
+'' So any four consecutive positions carry all four bytes of the nonce: two runs' patterns
+'' agree over four or more consecutive positions only when the two nonces are equal.
+''
+'' Within one run the pattern has no period shorter than 65_536 positions (64 KB). The
+'' (position >> 8) * 101 term makes the bytes at p and p + 256 * k differ by 101 * k mod 256,
+'' which is zero only when k is a multiple of 256, so a sector does not repeat its neighbour
+'' 256 bytes on, and a stretch of 256 or more consecutive positions agrees with a stretch
+'' starting at another position only when the two starts differ by a multiple of 65_536.
+'' Shorter stretches can agree at other distances. A stretch read back from part way into a
+'' written one is checked by starting at the position it was written at.
 
     value := noncePatternByte(perRunNonce(), position)
 
@@ -723,17 +851,24 @@ PUB verifyBufferNonce(pBuffer, length, startPosition) : bMatch | idx, nonce, exp
 '' @param pBuffer - pointer to buffer to verify
 '' @param length - number of bytes to verify
 '' @param startPosition - pattern position the first byte was written at
-'' @returns bMatch - true if every byte matches (an empty range matches); the first mismatch is printed
+'' @returns bMatch - true when length is at least 1 and every byte matches
+''
+'' An empty range is not a match, as in bytesEqual(): a length of 0 or less returns false, so a
+'' length computed wrongly as zero cannot pass as a verified buffer. A false answer prints one
+'' line, naming the run's nonce and startPosition: the first byte that differs, or the empty
+'' range.
 
-    bMatch := true
-    if length <= 0                                  ' repeat from 0 to a negative bound would count down
-        return
+    bMatch := false
     nonce := perRunNonce()
+    if length <= 0                                  ' repeat from 0 to a negative bound would count down
+        debug(zstr_(@txtPatternEmpty), " ", sdec_(length), zstr_(@txtNonceIs), " ", uhex_long_(nonce), zstr_(@txtStartIs), " ", sdec_(startPosition))
+        return
+    bMatch := true
     repeat idx from 0 to length - 1
         expected := noncePatternByte(nonce, startPosition + idx)
         if BYTE[pBuffer][idx] <> expected
             bMatch := false
-            debug(zstr_(@txtPatternMismatch), " ", udec_(idx), ": got ", uhex_(BYTE[pBuffer][idx]), " expected ", uhex_(expected))
+            debug(zstr_(@txtPatternMismatch), " ", udec_(idx), ": got ", uhex_(BYTE[pBuffer][idx]), " expected ", uhex_(expected), zstr_(@txtNonceIs), " ", uhex_long_(nonce), zstr_(@txtStartIs), " ", sdec_(startPosition))
             quit
 
 
@@ -1211,6 +1346,235 @@ PUB assertFreeSpace(freeClusters, needClusters) : bOk
 '' @returns bOk - TRUE if freeClusters >= needClusters
 
     bOk := freeClusters >= needClusters
+
+CON { scratch region }
+
+' A SCRATCH REGION IS A RUN OF SECTORS A RAW TEST MAY OVERWRITE. It lies in the volume's data
+' area, in whole clusters whose FAT1 cells read free, so a raw write there lands in no FAT, no
+' boot record and no live file. This object declares no driver, so it reads nothing itself: the
+' suite reads the sectors raw and hands over their bytes, in three steps.
+'
+'   1. read sector 0 (the MBR) raw, and the sector scratchBootSector() names (the boot sector);
+'   2. scratchRegion() checks both and returns the region's first sector, or a SCRATCH_E_* status;
+'   3. read the sector scratchFatSector() names (the FAT1 sector holding every cell of the
+'      region), and scratchClustersFree() checks those cells.
+'
+' WHERE THE REGION IS PUT. In the highest whole clusters of the data area, below LBA
+' $8000_0000, and inside the clusters one FAT sector describes. The top of the volume is the
+' part a fresh volume's allocator reaches last; the LBA ceiling keeps every returned start a
+' positive long, so a negative return is always a status; one FAT sector means one read checks
+' every cell. All arithmetic on sector numbers is unsigned.
+
+  SCRATCH_E_MBR_SIGNATURE    = -1     ' the MBR's bytes 510 and 511 are not $55 $AA
+  SCRATCH_E_PARTITION_TYPE   = -2     ' partition entry 1's type is not FAT32 ($0B or $0C)
+  SCRATCH_E_BOOT_SIGNATURE   = -3     ' the boot sector's bytes 510 and 511 are not $55 $AA
+  SCRATCH_E_BYTES_PER_SECTOR = -4     ' the BPB's bytes per sector is not 512
+  SCRATCH_E_NUM_FATS         = -5     ' the BPB's number of FATs is 0
+  SCRATCH_E_SECTORS_PER_CLUS = -6     ' the BPB's sectors per cluster is 0 or not a power of two
+  SCRATCH_E_GEOMETRY         = -7     ' partition start, reserved sectors, FAT size or total sectors leave no data area
+  SCRATCH_E_PAST_CARD        = -8     ' the volume runs past the card's last sector
+  SCRATCH_E_COUNT            = -9     ' the sector count is below 1, or needs more than SCRATCH_MAX_CLUSTERS clusters
+  SCRATCH_E_NO_ROOM          = -10    ' the data area has no whole clusters for the region below the LBA ceiling
+  SCRATCH_E_CLUSTER_IN_USE   = -11    ' a cluster of the region has a non-zero FAT1 cell
+  SCRATCH_E_NO_REGION        = -12    ' scratchFatSector() or scratchClustersFree() before a region was chosen
+
+  ' MBR and boot-sector fields (FAT specification and the MBR layout, little-endian)
+  SCR_SIG_OFFSET          = 510       ' $55 at 510, $AA at 511, in both sectors
+  SCR_PART1_TYPE_OFFSET   = 450       ' BYTE: partition entry 1 (at 446) + 4, the partition type
+  SCR_PART1_LBA_OFFSET    = 454       ' LONG: partition entry 1 + 8, the partition's first sector
+  SCR_PART_TYPE_FAT32_CHS = $0B
+  SCR_PART_TYPE_FAT32_LBA = $0C
+  SCR_BPB_BYTES_PER_SEC   = $0B       ' WORD
+  SCR_BPB_SEC_PER_CLUS    = $0D       ' BYTE
+  SCR_BPB_RESERVED        = $0E       ' WORD: sectors before FAT1
+  SCR_BPB_NUM_FATS        = $10       ' BYTE
+  SCR_BPB_TOTSEC32        = $20       ' LONG: sectors in the volume
+  SCR_BPB_FATSZ32         = $24       ' LONG: sectors in one FAT
+  SCR_BPB_ROOT_CLUS       = $2C       ' LONG: the root directory's first cluster
+  SCR_SECTOR_BYTES        = 512
+  SCR_FAT_CELL_BYTES      = 4
+  SCRATCH_MAX_CLUSTERS    = SCR_SECTOR_BYTES / SCR_FAT_CELL_BYTES     ' cells in one FAT sector: 128
+  SCR_FAT_CELL_MASK       = $0FFF_FFFF  ' a FAT32 cell's 28 bits; 0 means free
+  SCR_FIRST_DATA_CLUSTER  = 2
+  SCR_CLUSTER_LIMIT       = $0FFF_FFF7  ' first cell value that is not a cluster number (bad-cluster and end marks)
+  SCR_LBA_CEILING         = $8000_0000  ' no sector of a region is at or above this
+
+DAT { scratch region -- the region scratchRegion() last chose }
+
+' Class state, like the card profile: one card is under test, and these describe the region
+' chosen on it. scratchRegion() writes them; scratchFatSector() and scratchClustersFree() read
+' them. scratchDataSec is kept even when the region is refused, for a suite's report.
+  scratchChosen         LONG    0       ' 1 once scratchRegion() has chosen a region, 0 before or after a refusal
+  scratchFatLba         LONG    0       ' FAT1 sector holding every cell of the region
+  scratchFirstClus      LONG    0       ' the region's first cluster
+  scratchClusCount      LONG    0       ' clusters in the region
+  scratchDataSec        LONG    0       ' first sector of the data area (cluster 2), 0 when the boot sector was not read
+
+PUB scratchBootSector(pMbr) : lba
+'' The sector the boot sector of partition 1 is in, as the MBR gives it: the sector to read and
+'' hand to scratchRegion() as its boot sector
+''
+'' @param pMbr - pointer to the 512 bytes of sector 0, read raw
+'' @returns lba - partition entry 1's first sector (0 when the entry is empty)
+
+    lba := rd32(pMbr, SCR_PART1_LBA_OFFSET)
+
+PUB scratchRegion(pMbr, pBoot, cardSectors, sectorCount) : start | partStart, numFats, secPerClus, reserved, fatSize, totalSec, rootClus, fatSec, dataSec, volEnd, needClus, endClus, firstClus, limit, pWhy
+'' Choose sectorCount scratch sectors from the card's own MBR and boot sector
+''
+'' @param pMbr - pointer to the 512 bytes of sector 0, read raw
+'' @param pBoot - pointer to the 512 bytes of the sector scratchBootSector() named, read raw
+'' @param cardSectors - the card's size in sectors (the driver's cardSizeSectors())
+'' @param sectorCount - how many consecutive sectors the suite will write, 1 or more
+'' @returns start - the region's first sector (0 or above), or a negative SCRATCH_E_* status
+''
+'' The checks, in order: the MBR signature; partition 1 is FAT32; the boot sector's signature;
+'' 512 bytes per sector; the number of FATs, read from the BPB, is not 0; sectors per cluster
+'' is a power of two; the data area lies inside the volume and the volume inside the card. The
+'' region is then the highest whole clusters of the data area that fit below LBA $8000_0000 and
+'' in one FAT sector's cells, above cluster 2 and clear of the root cluster. It starts on a
+'' cluster boundary. A refusal is printed with its reason and the numbers it was found from.
+''
+'' A start is not yet a licence to write: read the sector scratchFatSector() names and require
+'' scratchClustersFree() to return 0 first.
+''
+'' @local partStart - the volume's first sector, from the MBR
+'' @local numFats - the BPB's number of FATs
+'' @local secPerClus - the BPB's sectors per cluster
+'' @local reserved - the BPB's reserved sectors
+'' @local fatSize - the BPB's sectors per FAT
+'' @local totalSec - the BPB's sectors in the volume
+'' @local rootClus - the BPB's root cluster
+'' @local fatSec - FAT1's first sector
+'' @local dataSec - the data area's first sector (cluster 2)
+'' @local volEnd - the first sector past the volume
+'' @local needClus - clusters the region needs
+'' @local endClus - the cluster just past the region
+'' @local firstClus - the region's first cluster
+'' @local limit - a bound endClus must stay within
+'' @local pWhy - the words for a refusal
+
+    scratchChosen := 0
+    scratchDataSec := 0
+    start := scratchCheckRecords(pMbr, pBoot)
+    if start == 0
+        partStart := rd32(pMbr, SCR_PART1_LBA_OFFSET)
+        numFats := BYTE[pBoot][SCR_BPB_NUM_FATS]
+        secPerClus := BYTE[pBoot][SCR_BPB_SEC_PER_CLUS]
+        reserved := rd16(pBoot, SCR_BPB_RESERVED)
+        fatSize := rd32(pBoot, SCR_BPB_FATSZ32)
+        totalSec := rd32(pBoot, SCR_BPB_TOTSEC32)
+        rootClus := rd32(pBoot, SCR_BPB_ROOT_CLUS) & SCR_FAT_CELL_MASK
+        fatSec := partStart + reserved
+        volEnd := partStart + totalSec
+        if partStart == 0 or reserved == 0 or fatSize == 0 or totalSec == 0 or volEnd +< partStart or fatSec +< partStart
+            start := SCRATCH_E_GEOMETRY                                 ' an empty field, or a sum past the last sector number
+        elseif fatSize +> ($FFFF_FFFF - fatSec) +/ numFats
+            start := SCRATCH_E_GEOMETRY                                 ' the FATs would run past the last sector number
+        else
+            dataSec := fatSec + numFats * fatSize
+            scratchDataSec := dataSec
+            if dataSec +>= volEnd
+                start := SCRATCH_E_GEOMETRY
+            elseif volEnd +> cardSectors
+                start := SCRATCH_E_PAST_CARD
+    if start == 0
+        if sectorCount < 1
+            start := SCRATCH_E_COUNT
+        else
+            needClus := (sectorCount - 1) / secPerClus + 1
+            if needClus > SCRATCH_MAX_CLUSTERS
+                start := SCRATCH_E_COUNT
+    if start == 0
+        ' The cluster just past the last whole cluster of the data area, then each bound in turn.
+        endClus := (volEnd - dataSec) +/ secPerClus + SCR_FIRST_DATA_CLUSTER
+        if fatSize +< $FFFF_FFFF +/ SCRATCH_MAX_CLUSTERS
+            limit := fatSize * SCRATCH_MAX_CLUSTERS                     ' cells FAT1 holds
+            if limit +< endClus
+                endClus := limit
+        if SCR_CLUSTER_LIMIT +< endClus
+            endClus := SCR_CLUSTER_LIMIT
+        if dataSec +>= SCR_LBA_CEILING
+            start := SCRATCH_E_NO_ROOM
+        else
+            limit := (SCR_LBA_CEILING - dataSec) +/ secPerClus + SCR_FIRST_DATA_CLUSTER
+            if limit +< endClus
+                endClus := limit
+    if start == 0
+        ' endClus is now below $1000_0000, so the cluster arithmetic below is signed-safe.
+        firstClus := endClus - needClus
+        if firstClus / SCRATCH_MAX_CLUSTERS <> (endClus - 1) / SCRATCH_MAX_CLUSTERS
+            endClus := ((endClus - 1) / SCRATCH_MAX_CLUSTERS) * SCRATCH_MAX_CLUSTERS
+            firstClus := endClus - needClus
+        if firstClus <= SCR_FIRST_DATA_CLUSTER or (rootClus >= firstClus and rootClus < endClus)
+            start := SCRATCH_E_NO_ROOM
+    if start == 0
+        start := dataSec + (firstClus - SCR_FIRST_DATA_CLUSTER) * secPerClus
+        scratchFatLba := fatSec + firstClus / SCRATCH_MAX_CLUSTERS
+        scratchFirstClus := firstClus
+        scratchClusCount := needClus
+        scratchChosen := 1
+        debug(zstr_(@txtScratchChosen), " ", udec_(start), "..", udec_(start + sectorCount - 1), " in ", udec_(needClus), " ", zstr_(@txtScratchClusters), " ", udec_(firstClus), "..", udec_(endClus - 1), " (data area ", udec_(dataSec), "..", udec_(volEnd - 1), ", ", udec_(secPerClus), " sectors per cluster, ", udec_(numFats), " FATs)")
+    else
+        pWhy := scratchStatusText(start)
+        debug(zstr_(@txtScratchRefused), " ", zstr_(pWhy), " (partition ", udec_(partStart), ", data area ", udec_(dataSec), ", volume end ", udec_(volEnd), ", card ", udec_(cardSectors), " sectors, ", udec_(secPerClus), " sectors per cluster, ", udec_(numFats), " FATs, ", sdec_(sectorCount), " sectors asked)")
+
+PUB scratchFatSector() : lba
+'' The FAT1 sector holding the cell of every cluster in the region scratchRegion() chose: the
+'' sector to read and hand to scratchClustersFree()
+''
+'' @returns lba - that sector, or SCRATCH_E_NO_REGION when no region is chosen
+
+    if scratchChosen == 0
+        return SCRATCH_E_NO_REGION
+    lba := scratchFatLba
+
+PUB scratchClustersFree(pFatSector) : status | idx, cell
+'' Check that every cluster of the chosen region is free in FAT1
+''
+'' @param pFatSector - pointer to the 512 bytes of the sector scratchFatSector() named, read raw
+'' @returns status - 0 when every cell reads free; SCRATCH_E_CLUSTER_IN_USE, printed with the
+''                   cluster and its cell; SCRATCH_E_NO_REGION when no region is chosen
+'' @local idx - which cluster of the region
+'' @local cell - its FAT1 cell's 28 bits
+
+    if scratchChosen == 0
+        return SCRATCH_E_NO_REGION
+    repeat idx from 0 to scratchClusCount - 1
+        cell := rd32(pFatSector, ((scratchFirstClus + idx) // SCRATCH_MAX_CLUSTERS) * SCR_FAT_CELL_BYTES) & SCR_FAT_CELL_MASK
+        if cell <> 0
+            debug(zstr_(@txtScratchCellHead), " ", udec_(scratchFirstClus + idx), " ", zstr_(@txtScratchCellTail), " ", uhex_long_(cell))
+            return SCRATCH_E_CLUSTER_IN_USE
+
+PUB scratchDataStart() : lba
+'' The data area's first sector (cluster 2) as the last scratchRegion() call read it
+''
+'' @returns lba - that sector; 0 when the MBR or boot sector was refused before it was read
+
+    lba := scratchDataSec
+
+PUB scratchStatusText(status) : pText
+'' The words for a scratchRegion() or scratchClustersFree() result
+''
+'' @param status - 0 or above for a usable region, else a SCRATCH_E_* status
+'' @returns pText - pointer to a zero-terminated string naming the check
+
+    if status >= 0
+        return @txtScratchOk
+    case status
+        SCRATCH_E_MBR_SIGNATURE:    pText := @txtScratchMbrSig
+        SCRATCH_E_PARTITION_TYPE:   pText := @txtScratchPartType
+        SCRATCH_E_BOOT_SIGNATURE:   pText := @txtScratchBootSig
+        SCRATCH_E_BYTES_PER_SECTOR: pText := @txtScratchBytesPerSec
+        SCRATCH_E_NUM_FATS:         pText := @txtScratchNumFats
+        SCRATCH_E_SECTORS_PER_CLUS: pText := @txtScratchSecPerClus
+        SCRATCH_E_GEOMETRY:         pText := @txtScratchGeometry
+        SCRATCH_E_PAST_CARD:        pText := @txtScratchPastCard
+        SCRATCH_E_COUNT:            pText := @txtScratchCount
+        SCRATCH_E_NO_ROOM:          pText := @txtScratchNoRoom
+        SCRATCH_E_CLUSTER_IN_USE:   pText := @txtScratchInUse
+        SCRATCH_E_NO_REGION:        pText := @txtScratchNoRegion
+        other:                      pText := @txtScratchUnknown
 
 PUB prepWatchedStack(pStack, nStackLongs)
 '' Fill a suite cog's stack with the measurement sentinel and lay its guard.
@@ -2049,6 +2413,8 @@ PRI scoreRecordFor(testNum, bPassed) | slot, bitMask
         debug("   -> ", zstr_(bPassed ? @"pass" : @"FAIL"))
     if markedFailTest == testNum
         markedFailTest := 0
+    if testNum > 0 AND testNum == openTest
+        openTestScored := true
 
     if testNum <= 0
         surplusRecords++                                ' a result scored before any test began
@@ -2074,6 +2440,7 @@ PRI failCurrentTest(pWhy, pTitle) | slot, bitMask
 ' own: a buffer guard that broke (see checkGuard()), a check count that was refused (see
 ' setCheckCountPerTest()).
 '   not scored yet    -- marked, so the score it records later is counted as a failure
+'   marked NOT RUN    -- the mark is withdrawn and the test counted as a failure
 '   scored a pass     -- that pass is moved to the failures
 '   scored a failure  -- nothing more: it already fails
 ' With no open test, or one past the identity map, the finding gets a failing test of its
@@ -2095,6 +2462,12 @@ PRI failCurrentTest(pWhy, pTitle) | slot, bitMask
     if (recordedMap[slot] & bitMask) == 0
         markedFailTest := openTest
         markedFailWhy := pWhy
+    elseif notRunMap[slot] & bitMask
+        notRunMap[slot] &= !bitMask
+        notRunCount--
+        failedMap[slot] |= bitMask
+        failCount++
+        debug("   -> FAIL (NOT RUN test #", udec_(openTest), " fails: ", zstr_(pWhy), ")")
     elseif (failedMap[slot] & bitMask) == 0
         failedMap[slot] |= bitMask
         passCount--
@@ -2106,14 +2479,42 @@ PRI noncePatternByte(nonce, position) : value | lane
 '
 ' @param nonce - The run's nonce (perRunNonce())
 ' @param position - Position in the pattern
-' @returns value - (nonce + position + lane) & $FF; lane is 0 where position is a multiple of 4,
-'                  else byte (position & 3) of the nonce
+' @returns value - (nonce + position + lane + (position >> 8) * 101) & $FF; lane is 0 where
+'                  position is a multiple of 4, else byte (position & 3) of the nonce
 ' @local lane - Which byte of the nonce this position adds, then that byte
+'
+' The (position >> 8) * 101 term is what keeps the pattern from repeating every 256 bytes:
+' positions p and p + 256 * k get bytes that differ by 101 * k mod 256, and 101 is odd, so they
+' are equal only when k is a multiple of 256. The shortest period is 65_536 positions.
 
     lane := position & 3
     if lane <> 0
         lane := nonce >> (lane << 3)
-    value := (nonce + position + lane) & $FF
+    value := (nonce + position + lane + (position >> 8) * 101) & $FF
+
+PRI scratchCheckRecords(pMbr, pBoot) : status | partType, secPerClus
+' The checks scratchRegion() makes on the two records before it reads any geometry from them
+'
+' @param pMbr - pointer to the 512 bytes of sector 0
+' @param pBoot - pointer to the 512 bytes of the boot sector
+' @returns status - 0 when both records pass, else the SCRATCH_E_* status of the first that fails
+' @local partType - partition entry 1's type byte
+' @local secPerClus - the BPB's sectors per cluster
+
+    partType := BYTE[pMbr][SCR_PART1_TYPE_OFFSET]
+    secPerClus := BYTE[pBoot][SCR_BPB_SEC_PER_CLUS]
+    if BYTE[pMbr][SCR_SIG_OFFSET] <> $55 or BYTE[pMbr][SCR_SIG_OFFSET + 1] <> $AA
+        status := SCRATCH_E_MBR_SIGNATURE
+    elseif partType <> SCR_PART_TYPE_FAT32_CHS and partType <> SCR_PART_TYPE_FAT32_LBA
+        status := SCRATCH_E_PARTITION_TYPE
+    elseif BYTE[pBoot][SCR_SIG_OFFSET] <> $55 or BYTE[pBoot][SCR_SIG_OFFSET + 1] <> $AA
+        status := SCRATCH_E_BOOT_SIGNATURE
+    elseif rd16(pBoot, SCR_BPB_BYTES_PER_SEC) <> SCR_SECTOR_BYTES
+        status := SCRATCH_E_BYTES_PER_SECTOR
+    elseif BYTE[pBoot][SCR_BPB_NUM_FATS] == 0
+        status := SCRATCH_E_NUM_FATS
+    elseif secPerClus == 0 or (secPerClus & (secPerClus - 1)) <> 0
+        status := SCRATCH_E_SECTORS_PER_CLUS
 
 PRI abandonInFlight() | executed
 ' Discard the sub-checks of a test the observer interrupted. Without this the next flush, in
@@ -2171,10 +2572,14 @@ PRI initIfNotAlready()
         openTest := 0
         longfill(@recordedMap, 0, ID_MAP_LONGS)
         longfill(@failedMap, 0, ID_MAP_LONGS)
+        longfill(@notRunMap, 0, ID_MAP_LONGS)
+        notRunCount := 0
         surplusRecords := 0
         firstSurplus := 0
         markedFailTest := 0
         markedFailWhy := 0
+        openTestScored := false
+        openTestNotRun := false
         leftRunningMask := 0
         varSignature := TEST_SIGNATURE
         debug("* init VAR")

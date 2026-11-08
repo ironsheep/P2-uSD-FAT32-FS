@@ -31,10 +31,9 @@ Automated regression test suite for the P2 SD Card Driver. All tests execute on 
 | **Volume Tests** | Volume label, label protection from file operations, VBR access, syncAll, sync, setDate, disk full, auto-flush | 38 |
 | **Register Tests** | CSD, CID, SCR, SD Status and OCR register access, timeout values, capacity cross-check, RAW-mode repeat | 17 |
 | **Speed Tests** | SPI frequency, CMD6, high-speed mode, speed boundaries, **TX phase-cliff rule (hp-aware write pad)** | 21 |
-| **CRC Diagnostic Tests** | CRC counters, validation toggle, CMD13 diagnostics | 14 |
 | **Error Handling Tests** | Error conditions, invalid handles, dir handle type mismatch, rename edge cases | 19 |
 | **Error Injection Tests** | Targeted fault injection: named-LBA read/write failure, nth-write failure, one-shot vs sticky, clean disarm; failure paths turned back on the driver (primitive reporting, Tier-1 corruption, search failure, short counts); background flush reporting (slow: waits out idle windows); sync/freeSpace/stop status propagation; directory-extend true error codes | 36 |
-| **CRC Validation Tests** | CRC error injection hooks, forced read/write CRC errors, hook state management, multi-block CRC mismatch reporting, register CRC validation and retry, init-time probe CRC, command CRC-7 published vectors, CMD59 command-CRC probe (both limbs), the mount's CRC-checking default and the public enable, the card's refusal of a bad write CRC and the driver's re-send | 20 |
+| **CRC Validation Tests** | CRC match/mismatch/retry counters on a healthy card (before any fault is armed), CRC error injection hooks, forced read/write CRC errors, hook state management, multi-block CRC mismatch reporting, register CRC validation and retry, init-time probe CRC, command CRC-7 published vectors, CMD59 command-CRC probe (both limbs), the mount's CRC-checking default and the public enable, the card's refusal of a bad write CRC and the driver's re-send | 20 |
 | **Recovery Tests** | Recovery after read/write errors, CRC counter verification, remount recovery, handle isolation, bounded-WAITXFI timeout, CMD0 $00 presence | 9 |
 | **FIFO Tests** | String FIFO (isp_string_fifo) inter-cog communication | 21 |
 | **Cog CWD Tests** | Per-cog working directory isolation, multi-cog CWD independence | 5 |
@@ -284,6 +283,27 @@ to the failures:
 A broken buffer guard (`checkGuard()`) fails the test it happens in exactly once: it adds no score
 of its own, so it is not counted a second time by the count check.
 
+### NOT RUN Output
+
+A test that cannot run because **the card** lacks a capability calls `utils.recordNotRun(@"<reason>")`.
+The test scores neither a pass nor a failure; it keeps its number, so the totals line's test count is
+Pass + Fail + NOT RUN, and the count check leaves it out of the comparison. Every NOT RUN test is listed
+before the totals:
+
+```
+* Test #12: The card refuses a command with a bad CRC-7
+   -> NOT RUN: card not in the card table (unknown CID)
+...
+* NOT RUN: 2 (test #12, 15)
+* 40 Tests - Pass: 37, Fail: 1
+```
+
+`run_test.sh` prints `2 not run (test #12, 15)`, the sweep's row carries it, and the sweep's verdict
+lists every NOT RUN test by suite and says how many in its result line. NOT RUN never fails a run and
+never lets one pass silently. A setup step that failed is not NOT RUN: it is a failure, through
+`requireSetup()`. A test that already scored or ran sub-checks cannot be marked NOT RUN, and a test
+marked NOT RUN that scores afterwards is a surplus score; each of those fails.
+
 ### Hang Output
 
 A suite that hangs is classified by one line, `HANG SIGNATURE: <letter> <name> ...`:
@@ -323,15 +343,19 @@ right. Both are proven before any suite counts:
   run it also shows that each check can fail. It needs no board.
 - **The framework.** Each promise the framework makes is a small probe in `apparatus/`. A probe does one thing on
   purpose and has an `.expect` file stating exactly what its log must show. The things a probe does are: scoring,
-  a short sub-check count, a failed setup, a broken buffer guard, a test that scores nothing or twice, a stalled
-  suite, a wiped worker, a timeout, and mapping a file offset to its sector. Every probe that fails on purpose has a
+  a short sub-check count, a failed setup, a broken buffer guard, a test that scores nothing or twice, a test
+  marked NOT RUN (and the misuses of that mark), a stalled suite, a wiped worker, a timeout, and mapping a file
+  offset to its sector. Every probe that fails on purpose has a
   control twin, the same source built with `-D CONTROL`, which must pass. `tools/run_apparatus.sh` runs them all on
   the board and checks each log against its `.expect`; `--list` prints every command without running anything. The
   probes sit outside the `SD_RT_*` names, so a probe that fails on purpose never appears as a suite in a sweep.
 
 Data patterns that must tell this run's writes from a stale sector take their bytes from `perRunNonce()`, a 32-bit
 value fixed for the run, through `nonceByte()`, `fillBufferWithNonce()` and `verifyBufferNonce()`. Any four
-consecutive pattern bytes carry all 32 bits of it.
+consecutive pattern bytes carry all 32 bits of it. Within a run the pattern has no period shorter than 64 KB: a
+`(position >> 8) * 101` term makes the bytes at positions p and p + 256k differ unless k is a multiple of 256, so one
+sector's bytes never repeat in the sector beside it. Write and verify with the same helpers and the same start
+position; nothing else needs to know the formula.
 
 ### The suite template
 
@@ -381,10 +405,7 @@ PRI runSuiteBody() | status
     status := sd.unmount()                  ' ends any session runTests() left mounted, early return included
     utils.startTest(@"unmount() and stop() return SUCCESS")
     utils.setCheckCountPerTest(2)
-    if status == sd.E_NOT_MOUNTED
-        debug("   no driver session to end: the worker is not running")
-        status := sd.SUCCESS
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)   ' E_NOT_MOUNTED here is a failure: the worker was already stopped
     utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1                         ' set here so an early return from runTests() still reaches it
@@ -425,9 +446,12 @@ A suite that starts helpers launches helper `idx` with
 **Why `stop()` is required and scored.** `unmount()` releases the filesystem, but only `stop()`
 halts the worker cog, releases the API lock and returns the final unmount's status, and it is
 the last chance buffered data has to reach the card. A suite that never calls it leaves the
-worker running and the lock held. A suite that stops the driver mid-run for its own purposes (the
-register, error-injection and format suites) still ends through `runSuiteBody()`: `unmount()` on
-a stopped driver returns E_NOT_MOUNTED, which the template scores as SUCCESS, and `stop()` on one returns SUCCESS.
+worker running and the lock held.
+
+**The closing test fails when the worker is already stopped.** The template no longer turns
+`unmount()`'s E_NOT_MOUNTED into SUCCESS, so a suite that stops the driver mid-run for its own
+purposes starts it again (`mount()` or `initCardOnly()`) before `runTests()` returns, and a
+worker that stopped when nothing asked it to fails the run instead of passing it.
 
 **Key Functions:**
 | Function | Purpose |
@@ -439,7 +463,25 @@ a stopped driver returns E_NOT_MOUNTED, which the template scores as SUCCESS, an
 | `evaluateSubBool(...)` | Check boolean within multi-check test |
 | `evaluateSubValue(...)` | Check value within multi-check test |
 | `setCheckCountPerTest(n)` | Set expected sub-checks for current test |
+| `recordNotRun(pReason)` | Mark the open test NOT RUN: the card lacks what it needs (see *NOT RUN Output*) |
 | `ShowTestEndCounts()` | Display final pass/fail summary |
+
+**Scratch region (a run of sectors a raw test may overwrite):**
+| Function | Purpose |
+|----------|---------|
+| `scratchBootSector(pMbr)` | The boot sector to read, from the MBR's partition entry 1 |
+| `scratchRegion(pMbr, pBoot, cardSectors, sectorCount)` | From the MBR and boot sector bytes the suite read raw: checks the signatures, FAT32 partition type, 512 bytes per sector, the number of FATs read from the BPB and a power-of-two cluster size, then returns the first of `sectorCount` sectors in the highest whole clusters of the data area, or a negative `SCRATCH_E_*` status. It prints the region or the refusal |
+| `scratchFatSector()` | The FAT1 sector holding every cell of the region, to read raw next |
+| `scratchClustersFree(pFatSector)` | 0 when every cluster of the region reads free in that sector; nothing may be written before it returns 0 |
+| `scratchStatusText(status)`, `scratchDataStart()` | The words for a status; the data area's first sector, for a report |
+
+The framework declares no driver, so the suite does the three raw reads (sector 0, the boot sector,
+the FAT1 sector) and hands over the bytes.
+
+**Card expectations (`isp_rt_cards.spin2`):** what each catalog card is known to support, keyed by its
+CID (manufacturer, OEM, product name, serial): command CRC, real or dummy data CRC, CMD23 in SPI mode,
+high speed, and card class. A test compares the driver's own probe result with this table, never uses
+the probe to choose what to expect, and marks itself NOT RUN for a card the table does not know.
 
 **Card-Aware Test Helpers (v1.5.2+):**
 | Function | Purpose |

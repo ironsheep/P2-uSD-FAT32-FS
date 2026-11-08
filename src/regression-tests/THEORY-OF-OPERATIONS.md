@@ -113,7 +113,6 @@ Each test is identified by:
 | 13 | `SD_RT_volume_tests.spin2` | 38 | Volume label, label protection from file operations, VBR access, syncAll, sync, setDate, disk full, auto-flush | Volume Operations |
 | 14 | `SD_RT_register_tests.spin2` | 17 | CSD, CID, SCR, SD Status and OCR access, timeout values, capacity cross-check, RAW-mode repeat | Register Access |
 | 15 | `SD_RT_speed_tests.spin2` | 15 | SPI frequency, CMD6, high-speed mode, speed boundaries | Speed/CMD6 API |
-| 16 | `SD_RT_crc_diag_tests.spin2` | 14 | CRC counters, validation toggle, CMD13 diagnostics | CRC Diagnostic |
 | 17 | `SD_RT_error_handling_tests.spin2` | 19 | Error conditions, dir handle type mismatch, invalid handles, rename edge cases | Error Handling |
 | 18 | `SD_RT_error_injection_tests.spin2` | 36 | Targeted fault injection: named-LBA read/write failure, nth-write failure, one-shot vs sticky, clean disarm; failure paths turned back on the driver; background-flush reporting; sync/freeSpace/stop status propagation; directory-extend true error codes | Fault Injection |
 | 19 | `SD_RT_crc_validation_tests.spin2` | 6 | CRC error injection hooks, forced read/write errors, hook state management | CRC Injection |
@@ -883,49 +882,9 @@ Creates a test directory structure:
 
 ---
 
-### 4.16 SD_RT_crc_diag_tests.spin2
+### 4.16 CRC counters (now in SD_RT_crc_validation_tests.spin2)
 
-**Purpose:** Validate the CRC diagnostic API — match/mismatch/retry counters, CRC value inspection, validation toggle, and CMD13 status diagnostics.
-
-**Why we test this:** CRC validation is the primary data integrity mechanism for SD SPI communication. The diagnostic counters allow detection of marginal cards (high mismatch rates), flaky connections, or timing issues. The `setCRCValidation()` toggle allows disabling CRC for performance testing. These APIs must work correctly for the driver's self-healing retry mechanism.
-
-**Pragma:** `#pragma exportdef SD_INCLUDE_DEBUG`
-
-#### Test Groups
-
-**Group 1: CRC Counter Initial State** (4 tests)
-
-| Test | What We Verify | Why |
-|------|----------------|-----|
-| Match count > 0 after mount | `getCRCMatchCount()` > 0 | Mount reads sectors, generating CRC matches |
-| Mismatch count == 0 | `getCRCMismatchCount()` == 0 | Healthy card has no mismatches |
-| Retry count == 0 | `getCRCRetryCount()` == 0 | No retries needed on healthy card |
-| lastReceivedCRC != 0 | `getLastReceivedCRC()` != 0 | Mount generated CRC values |
-
-**Group 2: CRC Values After Operations** (4 tests)
-
-| Test | What We Verify | Why |
-|------|----------------|-----|
-| Match count increases after reads | Count before < count after | Read operations check CRC |
-| lastCalculatedCRC != 0 | Non-zero after reads | Local CRC computed |
-| lastSentCRC != 0 after write | Non-zero after write | Write CRC generated |
-| Counters after remount | > 0 after fresh mount | Reset and re-accumulate |
-
-**Group 3: setCRCValidation Toggle** (4 tests)
-
-| Test | What We Verify | Why |
-|------|----------------|-----|
-| Enabled: count increases on read | Match count grows | CRC checked when enabled |
-| Disabled: count unchanged on read | Match count stable | CRC skipped when disabled |
-| Reads work with CRC disabled | Data pattern matches | No corruption without CRC |
-| Reads work with CRC re-enabled | Data pattern matches | Toggle is reversible |
-
-**Group 4: CMD13 Diagnostic** (2 tests)
-
-| Test | What We Verify | Why |
-|------|----------------|-----|
-| getLastCMD13() valid | Returns accessible value | R2 response captured |
-| getLastCMD13Error() == 0 | No error on healthy card | Error tracking works |
+The read-CRC counters (`getCRCMatchCount()`, `getCRCMismatchCount()`, `getCRCRetryCount()`) are certified by the first test group of `SD_RT_crc_validation_tests.spin2`, before any fault is armed: zero mismatches and retries on a healthy card, one match counted per validated raw read, and the counts readable after `stop()` and restarted at the next card init.
 
 ---
 
@@ -1256,7 +1215,7 @@ All critical gaps identified in the original analysis have been addressed:
 | **Speed/CMD6 API** | ~14 tests: frequency get/set, CMD6 query, HS mode, data integrity, boundaries | `SD_RT_speed_tests.spin2` |
 | **setDate()** | 5 tests: timestamp on file, epoch boundary, end-of-day, V3 path, directory | `SD_RT_volume_tests.spin2` |
 | **sync() (legacy)** | 2 tests: flush legacy write, no file open | `SD_RT_volume_tests.spin2` |
-| **CRC diagnostic API** | ~14 tests: counters, CRC values, validation toggle, CMD13 | `SD_RT_crc_diag_tests.spin2` |
+| **CRC diagnostic API** | CRC counters: healthy-card zeros, one match per raw read, readable after stop() | `SD_RT_crc_validation_tests.spin2` |
 | **Large file multi-cluster** | 9 tests: 128KB, 256KB, seek across clusters, backward seek, delete reclaims | `SD_RT_read_write_tests.spin2` |
 
 ### 6.3 v1.4.0 Gaps — RESOLVED
@@ -1360,7 +1319,6 @@ cd /path/to/P2-uSD-FAT32-FS/tools
 ./run_test.sh ../src/regression-tests/SD_RT_volume_tests.spin2 -t 180
 ./run_test.sh ../src/regression-tests/SD_RT_register_tests.spin2
 ./run_test.sh ../src/regression-tests/SD_RT_speed_tests.spin2
-./run_test.sh ../src/regression-tests/SD_RT_crc_diag_tests.spin2
 ./run_test.sh ../src/regression-tests/SD_RT_error_handling_tests.spin2
 
 # CRC error injection and recovery tests

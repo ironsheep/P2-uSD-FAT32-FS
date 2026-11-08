@@ -146,6 +146,72 @@ rv_scan_markers() {
 }
 
 # ---------------------------------------------------------------------------------------
+# NOT RUN TESTS (run_test.sh, run_regression.sh, run_apparatus.sh)
+# ---------------------------------------------------------------------------------------
+# A test the framework marked NOT RUN (isp_rt_utilities recordNotRun()) could not run because
+# the card under test lacks a capability it needs. It is neither a pass nor a failure, so it
+# never changes an exit code or a row's state -- and it is never silent: run_test.sh prints the
+# count and the tests, the sweep's row carries "<n> not run", and the sweep's verdict lists every
+# one by suite. ShowTestEndCounts() prints one line for them before the totals:
+#     * NOT RUN: <n> (test #<a>, <b>, ...)      the first eight test numbers
+#     * NOT RUN: <n> (test #<a>, ... and more)  more than it lists
+#     * NOT RUN: <n>                            none of them numbered inside the identity map
+# Each marked test also prints "-> NOT RUN: <reason>" under its own header. Neither line is a
+# failure marker: the framework pattern above matches no "NOT RUN" text.
+RV_NOT_RUN_PATTERN='Cog[0-7] +\* NOT RUN: [0-9_]+( \(test #[0-9_, ]+( and more)?\))?'
+RV_NOT_RUN_TEST_PATTERN='^Cog[0-7] +-> NOT RUN: '
+
+# rv_not_run_text <clean log text> -- reads the NOT RUN line from _clean_log output. Sets
+# RV_NOT_RUN_COUNT (0 when there is no such line), RV_NOT_RUN_TESTS (the numbers it lists,
+# ascending, one space between; can be fewer than the count) and RV_NOT_RUN_MORE (1 when the
+# line says "and more"). A log with no totals line -- a suite that hung or died -- has no NOT RUN
+# line either, so its "-> NOT RUN:" lines are counted instead, and no numbers are given.
+rv_not_run_text() {
+    local line n count_re='NOT RUN: ([0-9_]+)' list_re='\(test #([0-9_, ]+)'
+    RV_NOT_RUN_COUNT=0
+    RV_NOT_RUN_TESTS=""
+    RV_NOT_RUN_MORE=0
+    if ! printf '%s\n' "$1" | LC_ALL=C grep -aqF -- "$RV_TOTALS_TEXT"; then
+        n=$(printf '%s\n' "$1" | LC_ALL=C grep -acE -- "$RV_NOT_RUN_TEST_PATTERN" || true)
+        [[ "$n" =~ ^[0-9]+$ ]] && RV_NOT_RUN_COUNT=$n
+        return 0
+    fi
+    line=$(printf '%s\n' "$1" | LC_ALL=C grep -aoE -- "$RV_NOT_RUN_PATTERN" | tail -1)
+    [[ -n "$line" ]] || return 0
+    if [[ "$line" =~ $count_re ]]; then
+        RV_NOT_RUN_COUNT=$(_ungroup "${BASH_REMATCH[1]}")
+    fi
+    if [[ "$line" =~ $list_re ]]; then
+        RV_NOT_RUN_TESTS=$(_rv_words "$(_ungroup "${BASH_REMATCH[1]//,/ }")")
+    fi
+    case "$line" in *"and more)"*) RV_NOT_RUN_MORE=1 ;; esac
+    return 0
+}
+
+# rv_not_run <log> -- rv_not_run_text on a log file; a log that cannot be read has none.
+rv_not_run() {
+    RV_NOT_RUN_COUNT=0
+    RV_NOT_RUN_TESTS=""
+    RV_NOT_RUN_MORE=0
+    [[ -n "$1" && -r "$1" ]] || return 0
+    rv_not_run_text "$(_clean_log "$1")"
+}
+
+# rv_not_run_phrase -- prints the words both runners use for what rv_not_run* found, e.g.
+# "2 not run (test #2, 7)", or nothing when the count is 0.
+rv_not_run_phrase() {
+    local tests
+    [[ "$RV_NOT_RUN_COUNT" -gt 0 ]] || return 0
+    if [[ -n "$RV_NOT_RUN_TESTS" ]]; then
+        tests="${RV_NOT_RUN_TESTS// /, }"
+        [[ "$RV_NOT_RUN_MORE" -eq 1 ]] && tests="$tests and more"
+        printf '%s not run (test #%s)' "$RV_NOT_RUN_COUNT" "$tests"
+    else
+        printf '%s not run' "$RV_NOT_RUN_COUNT"
+    fi
+}
+
+# ---------------------------------------------------------------------------------------
 # HANG SIGNATURE (run_test.sh) -- WHICH KIND OF HANG, NAMED FROM THE LOG
 # ---------------------------------------------------------------------------------------
 # A timeout used to end as one red line and nothing else, so three different failures were
@@ -355,7 +421,8 @@ RR_TEST_FAIL_PATTERN='^Cog[0-7] +-> FAIL([^A-Za-z:]|$)'
 RR_TEST_RESCORE_PATTERN='^Cog[0-7] +-> FAIL \(test #[0-9_]+ re-scored'
 
 # rr_count_test_lines -- counts the per-test score lines in $CLEAN_LOG.
-# Sets RR_LINE_PASS and RR_LINE_FAIL. A re-score line moves one pass to the failures.
+# Sets RR_LINE_PASS and RR_LINE_FAIL. A re-score line moves one pass to the failures. (A
+# "-> NOT RUN:" line is neither; rv_not_run_text counts those.)
 rr_count_test_lines() {
     local p f r
     p=$(printf '%s\n' "$CLEAN_LOG" | LC_ALL=C grep -acE -- "$RR_TEST_PASS_PATTERN" || true)
@@ -377,6 +444,10 @@ rr_count_test_lines() {
 #   RR_TERMINAL_ANOMALY  true when the suite RAN while pnut-term-ts exited non-zero (exit 4)
 #   RR_COUNTED_FROM_TESTS  true when the counts are the per-test lines, not a totals line
 #   RR_HANG_LINE         "<suite>: <signature>" for the sweep's HANG SIGNATURES block, or ""
+#   RR_NOT_RUN           tests the suite marked NOT RUN (rv_not_run_text: its NOT RUN line, or its
+#                        "-> NOT RUN:" lines when there is no totals line); never changes SUITE_STATE
+#   RR_NOT_RUN_NOTE      rv_not_run_phrase for the row ("2 not run (test #2, 7)"), or ""
+#   RR_NOT_RUN_LINE      "<suite>: <note>" for the sweep's NOT RUN block, or ""
 #
 # Outcomes:
 #   infra -- the suite never executed (run_test.sh exit 2; the caller has already retried)
@@ -404,6 +475,12 @@ rr_score_suite() {
     RR_TERMINAL_ANOMALY=false
     RR_COUNTED_FROM_TESTS=false
     RR_HANG_LINE=""
+    RR_NOT_RUN=0
+    RR_NOT_RUN_NOTE=""
+    RR_NOT_RUN_LINE=""
+    RV_NOT_RUN_COUNT=0
+    RV_NOT_RUN_TESTS=""
+    RV_NOT_RUN_MORE=0
 
     if [[ -n "$log" ]]; then
         # pnut-term-ts timestamps can split summary lines mid-word.
@@ -441,6 +518,12 @@ rr_score_suite() {
                 SUITE_FAIL=$RR_LINE_FAIL
                 RR_COUNTED_FROM_TESTS=true
             fi
+        fi
+        rv_not_run_text "$CLEAN_LOG"
+        RR_NOT_RUN=$RV_NOT_RUN_COUNT
+        RR_NOT_RUN_NOTE="$(rv_not_run_phrase)"
+        if [[ -n "$RR_NOT_RUN_NOTE" ]]; then
+            RR_NOT_RUN_LINE="${name}: ${RR_NOT_RUN_NOTE}"
         fi
     fi
 
@@ -509,6 +592,9 @@ rr_score_suite() {
 #   hang            the letter of the last HANG SIGNATURE line, or "none"              REQUIRED
 #   failed_tests    the test numbers whose own score line reads FAIL, ascending; a re-scored
 #                   test counts as failed. Optional: when absent it is not compared
+#   not_run         the test numbers on the "* NOT RUN:" line, ascending, space separated;
+#                   empty when the log must carry no such line. Optional: when absent it is
+#                   not compared
 #   lines           text each of which must appear in the log, '|' separated. Optional
 # A required key that is not stated is a mismatch: an expectation that says nothing certifies
 # nothing. Other keys (run_apparatus.sh's source, defines, timeout) are not read here.
@@ -559,18 +645,22 @@ RV_FAILED_AWK='
 '
 
 # rv_probe_facts <log> -- what a probe's log holds. Sets RV_P_TOTALS ("none" when absent),
-# RV_P_BAD (present | absent), RV_P_NOTHING, RV_P_FAILED (numbers, ascending), RV_P_HANG (a
-# letter, or "none") and RV_P_CLEAN (the _clean_log text the others came from).
+# RV_P_BAD (present | absent), RV_P_NOTHING, RV_P_FAILED (numbers, ascending), RV_P_NOT_RUN
+# (the numbers on the NOT RUN line), RV_P_HANG (a letter, or "none") and RV_P_CLEAN (the
+# _clean_log text the others came from).
 rv_probe_facts() {
     local log="$1" line
     RV_P_TOTALS="none"
     RV_P_BAD="absent"
     RV_P_NOTHING=""
     RV_P_FAILED=""
+    RV_P_NOT_RUN=""
     RV_P_HANG="none"
     RV_P_CLEAN=""
     [[ -n "$log" && -r "$log" ]] || return 0
     RV_P_CLEAN=$(_clean_log "$log")
+    rv_not_run_text "$RV_P_CLEAN"
+    RV_P_NOT_RUN="$RV_NOT_RUN_TESTS"
     line=$(printf '%s\n' "$RV_P_CLEAN" | LC_ALL=C grep -aoE '\* [0-9_]+ Tests - Pass: [0-9_]+, Fail: [0-9_]+' | tail -1)
     if [[ -n "$line" ]]; then
         line="${line#\* }"
@@ -617,7 +707,7 @@ rv_compare_expect() {
         return 1
     fi
     rv_probe_facts "$log"
-    for key in rt_exit totals bad_counts scored_nothing failed_tests hang; do
+    for key in rt_exit totals bad_counts scored_nothing failed_tests not_run hang; do
         want="$(rv_expect_get "$exp" "$key")" || continue
         case "$key" in
             rt_exit)        got="$got_exit" ;;
@@ -625,6 +715,7 @@ rv_compare_expect() {
             bad_counts)     got="$RV_P_BAD" ;;
             scored_nothing) got="$RV_P_NOTHING"; want="$(_rv_words "$want")" ;;
             failed_tests)   got="$RV_P_FAILED"; want="$(_rv_words "$want")" ;;
+            not_run)        got="$RV_P_NOT_RUN"; want="$(_rv_words "$want")" ;;
             hang)           got="$RV_P_HANG" ;;
         esac
         if [[ "$got" != "$want" ]]; then
@@ -640,7 +731,7 @@ rv_compare_expect() {
             fi
         done
     fi
-    RV_CMP_GOT="run_test.sh exit $got_exit, totals [$RV_P_TOTALS], BAD TEST COUNTS $RV_P_BAD, scored nothing [$RV_P_NOTHING], failed [$RV_P_FAILED], hang $RV_P_HANG"
+    RV_CMP_GOT="run_test.sh exit $got_exit, totals [$RV_P_TOTALS], BAD TEST COUNTS $RV_P_BAD, scored nothing [$RV_P_NOTHING], failed [$RV_P_FAILED], not run [$RV_P_NOT_RUN], hang $RV_P_HANG"
     [[ -z "$RV_CMP_DIFF" ]]
 }
 
@@ -653,9 +744,15 @@ rv_compare_expect() {
 #   REFORMAT_FAILED FAILED_SUITES[] STOP_ON_FAILURE FAILED_SUITE SUITE_NUM TOTAL_SUITES
 #   AUDIT_FAILED_SUITES[] HANG_LINES[] TERMINAL_ANOMALIES[] INFRA_SUITES[] CLOSING_AUDIT_FAIL
 #   AUDIT_LOG PREFLIGHT_FSCK_FAIL CARD_LEFT_DIRTY FROM_SUITE SUITES_RUN START_INDEX PREFLIGHT
+#   NOT_RUN_LINES[] (may be unset) PLANTED_REFORMATS[] (may be unset)
 # and the colour variables, which may be empty.
+#
+# NOT RUN NEVER DECIDES THE VERDICT AND IS NEVER LEFT OUT OF IT. Every suite that marked a test
+# NOT RUN is listed, with the tests, whatever the outcome, and a passing sweep says how many
+# tests went unproven in its result line, so a certification states what it did not prove on
+# this card.
 rr_final_verdict() {
-    local run_ok=true f _h _s
+    local run_ok=true f _h _s _n _nr_total=0
 
     if [[ "$REFORMAT_FAILED" == true ]]; then
         echo -e "  ${RED}ABORTED: card reformat failed — see the block above.${NC}"
@@ -725,15 +822,34 @@ rr_final_verdict() {
         echo -e "  ${CYAN}When done: ./run_regression.sh --reformat-only${NC}"
     fi
 
+    if [[ ${#PLANTED_REFORMATS[@]} -gt 0 ]]; then
+        echo -e "  ${YELLOW}CARD REFORMATTED AFTER A HUNG SUITE THAT PLANTS DAMAGE (${#PLANTED_REFORMATS[@]}) — its damage could not be put back:${NC}"
+        for _s in "${PLANTED_REFORMATS[@]}"; do echo -e "    ${YELLOW}- ${_s}${NC}"; done
+    fi
+
+    if [[ ${#NOT_RUN_LINES[@]} -gt 0 ]]; then
+        for _n in "${NOT_RUN_LINES[@]}"; do
+            [[ "$_n" =~ :\ ([0-9]+)\ not\ run ]] && _nr_total=$((_nr_total + BASH_REMATCH[1]))
+        done
+        echo -e "  ${YELLOW}NOT RUN (${_nr_total} test(s) in ${#NOT_RUN_LINES[@]} suite(s)) — this card lacks what they need; neither passed nor failed, and NOT proven on this card:${NC}"
+        for _n in "${NOT_RUN_LINES[@]}"; do
+            echo -e "    ${YELLOW}- ${_n}${NC}"
+        done
+    fi
+
     if [[ "$run_ok" == false ]]; then
         echo ""
         return 1
     fi
 
+    _s=""
+    if [[ $_nr_total -gt 0 ]]; then
+        _s=", ${_nr_total} test(s) NOT RUN"
+    fi
     if [[ -n "$FROM_SUITE" ]]; then
-        echo -e "  ${GREEN}Result: ALL $SUITES_RUN SUITES PASSED (resumed from #$((START_INDEX + 1)))${NC}"
+        echo -e "  ${GREEN}Result: ALL $SUITES_RUN SUITES PASSED (resumed from #$((START_INDEX + 1)))${_s}${NC}"
     else
-        echo -e "  ${GREEN}Result: ALL $TOTAL_SUITES SUITES PASSED${NC}"
+        echo -e "  ${GREEN}Result: ALL $TOTAL_SUITES SUITES PASSED${_s}${NC}"
     fi
     if [[ "$PREFLIGHT" == true && "$CLOSING_AUDIT_FAIL" == false ]]; then
         echo -e "  ${GREEN}Card health: closing audit clean.${NC}"

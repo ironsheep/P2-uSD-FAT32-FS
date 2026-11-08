@@ -20,15 +20,17 @@
 #   kind=probe  run_apparatus.sh's side: the log is put through run_test.sh's steps as for
 #               kind=log, giving the exit code and the hang line run_test.sh appends; then
 #               rv_compare_expect judges that log and exit against the probe keys in the same
-#               .expect (rt_exit totals bad_counts scored_nothing hang failed_tests lines, as
-#               lib_verdict.sh defines them), and its result must be the stated compare.
+#               .expect (rt_exit totals bad_counts scored_nothing hang failed_tests not_run
+#               lines, as lib_verdict.sh defines them), and its result must be the stated compare.
 #
 # Keys of a .expect file, one per line, "key=value" ('#' starts a comment line):
-#   log  pnut_exit  rt_exit  rt_markers  rt_hang  vehicle_ok  rr_state  rr_pass  rr_fail
-#   rr_reason  rr_anomaly  |  kind  args  |  total_suites  failed_suites  hang_lines
-#   infra_suites  terminal_anomalies  reformat_failed  closing_audit_fail  preflight_fsck_fail
-#   final_exit  final_says  |  compare (match | mismatch) and the probe keys above
-#   (list values are separated by '|')
+#   log  pnut_exit  rt_exit  rt_markers  rt_hang  rt_not_run  vehicle_ok  rr_state  rr_pass
+#   rr_fail  rr_reason  rr_anomaly  rr_not_run  rr_not_run_note  |  kind  args  |
+#   total_suites  failed_suites  hang_lines  infra_suites  terminal_anomalies  not_run_lines
+#   planted_reformats  reformat_failed  closing_audit_fail  preflight_fsck_fail  final_exit
+#   final_says  |  compare (match | mismatch) and the probe keys above
+#   (list values are separated by '|'). rt_not_run is the phrase run_test.sh prints for the
+#   log's NOT RUN tests (rv_not_run_phrase), empty for none.
 #
 # IT PROVES IT CAN FAIL, ON EVERY RUN. After a fixture matches, its primary expected value
 # (rt_exit, or final_exit) is flipped to a different code in a scratch copy of the .expect and
@@ -141,7 +143,10 @@ check_one() (
             want rt_exit "$RV_EXIT"
             want rt_markers "$RV_ERR_COUNT"
             want rt_hang "$RV_HANG_SIG"
-            summary="pnut $pnut -> run_test exit $RV_EXIT, markers $RV_ERR_COUNT (${RV_ERR_MODE:-not scanned})${RV_HANG_SIG:+, hang ${RV_HANG_SIG%% *}}"
+            rv_not_run "$tmp"
+            got="$(rv_not_run_phrase)"
+            want rt_not_run "$got"
+            summary="pnut $pnut -> run_test exit $RV_EXIT, markers $RV_ERR_COUNT (${RV_ERR_MODE:-not scanned})${RV_HANG_SIG:+, hang ${RV_HANG_SIG%% *}}${got:+, $got}"
             if has_key "$exp" vehicle_ok; then
                 if rv_vehicle_completed "$RV_EXIT"; then got=yes; else got=no; fi
                 want vehicle_ok "$got"
@@ -154,7 +159,9 @@ check_one() (
                 want rr_fail "$SUITE_FAIL"
                 want rr_reason "$SUITE_REASON"
                 want rr_anomaly "$RR_TERMINAL_ANOMALY"
-                summary="$summary; sweep row $SUITE_STATE $SUITE_PASS pass / $SUITE_FAIL fail"
+                want rr_not_run "$RR_NOT_RUN"
+                want rr_not_run_note "$RR_NOT_RUN_NOTE"
+                summary="$summary; sweep row $SUITE_STATE $SUITE_PASS pass / $SUITE_FAIL fail${RR_NOT_RUN_NOTE:+ / $RR_NOT_RUN_NOTE}"
             fi
             ;;
         probe)
@@ -188,10 +195,13 @@ check_one() (
             PREFLIGHT_FSCK_FAIL="$(get_key "$exp" preflight_fsck_fail)" || PREFLIGHT_FSCK_FAIL=false
             CARD_LEFT_DIRTY=false
             FAILED_SUITES=(); AUDIT_FAILED_SUITES=(); HANG_LINES=(); TERMINAL_ANOMALIES=(); INFRA_SUITES=()
+            NOT_RUN_LINES=(); PLANTED_REFORMATS=()
             v="$(get_key "$exp" failed_suites)" && IFS='|' read -r -a FAILED_SUITES <<< "$v"
             v="$(get_key "$exp" hang_lines)" && IFS='|' read -r -a HANG_LINES <<< "$v"
             v="$(get_key "$exp" infra_suites)" && IFS='|' read -r -a INFRA_SUITES <<< "$v"
             v="$(get_key "$exp" terminal_anomalies)" && IFS='|' read -r -a TERMINAL_ANOMALIES <<< "$v"
+            v="$(get_key "$exp" not_run_lines)" && IFS='|' read -r -a NOT_RUN_LINES <<< "$v"
+            v="$(get_key "$exp" planted_reformats)" && IFS='|' read -r -a PLANTED_REFORMATS <<< "$v"
             FAILED_SUITE=""
             [[ ${#FAILED_SUITES[@]} -gt 0 ]] && FAILED_SUITE="${FAILED_SUITES[${#FAILED_SUITES[@]}-1]}"
             out="$(rr_final_verdict)"
@@ -238,7 +248,7 @@ mutate_probe_value() {
                 echo "none"
             fi ;;
         bad_counts)     if [[ "$2" == "present" ]]; then echo absent; else echo present; fi ;;
-        scored_nothing|failed_tests)
+        scored_nothing|failed_tests|not_run)
                         if [[ -z "$2" ]]; then echo 1; else echo "$2 9999"; fi ;;
         hang)           case "$2" in none) echo B ;; B) echo C ;; *) echo none ;; esac ;;
         lines)          echo "${2:+$2|}NO SUCH LINE IN ANY FIXTURE LOG" ;;
@@ -272,7 +282,7 @@ prove_probe() {
         return 1
     fi
     if [[ "$compare" == "match" ]]; then
-        for key in rt_exit totals bad_counts scored_nothing failed_tests hang lines; do
+        for key in rt_exit totals bad_counts scored_nothing failed_tests not_run hang lines; do
             value="$(get_key "$exp" "$key")" || continue
             tried=$((tried + 1))
             plant_value "$exp" "$key" "$(mutate_probe_value "$key" "$value")" "$copy"
@@ -320,7 +330,31 @@ prove_one() {
         echo "$key $value->$flipped NOT caught"
         return 1
     fi
-    echo "$key $value->$flipped caught"
+    # NOT RUN changes no exit code, so the flip above cannot reach it: each NOT RUN key the
+    # fixture states is changed in turn as well, and each change must be caught.
+    local nr_key nr_value nr_tried=0 nr_missed=""
+    for nr_key in rt_not_run rr_not_run rr_not_run_note not_run_lines; do
+        nr_value="$(get_key "$exp" "$nr_key")" || continue
+        nr_tried=$((nr_tried + 1))
+        case "$nr_key" in
+            rr_not_run)    nr_value=$((nr_value + 1)) ;;
+            not_run_lines) nr_value="SD_RT_no_such_tests: 9 not run" ;;   # a different total, which final_says must catch
+            *)             nr_value="${nr_value:+$nr_value }WRONG" ;;
+        esac
+        plant_value "$exp" "$nr_key" "$nr_value" "$copy"
+        if check_one "$copy" >/dev/null 2>&1; then
+            nr_missed="${nr_missed}${nr_missed:+ }$nr_key"
+        fi
+    done
+    if [[ -n "$nr_missed" ]]; then
+        echo "$key $value->$flipped caught; NOT RUN key changes NOT caught: $nr_missed"
+        return 1
+    fi
+    if [[ $nr_tried -gt 0 ]]; then
+        echo "$key $value->$flipped caught; $nr_tried NOT RUN key change(s) caught"
+    else
+        echo "$key $value->$flipped caught"
+    fi
     return 0
 }
 

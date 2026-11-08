@@ -6,19 +6,30 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... FEB 2026
-''   Updated.... 26 AUG 2026
+''   Updated.... 08 NOV 2026
 ''
 '' =================================================================================================
 ''
-'' Tests the following APIs:
-''   - readCSDRaw() - CSD register raw read
-''   - readCIDRaw() / readSCRRaw() / readSDStatusRaw() - the other register reads
+'' Tests the card-register API on a card initialized raw (initCardOnly()), with no volume mounted:
+''   - readCSDRaw() / readCIDRaw() / readSCRRaw() / readSDStatusRaw() - the register reads, the
+''     CRC-7 the CSD and CID carry, their E_CRC_ERROR and E_BAD_RESPONSE limbs, the status each
+''     leaves in ERROR(), and E_NOT_MOUNTED from each with no worker running
 ''   - getReadTimeout() / getWriteTimeout() - timeout values
-''   - cardSizeSectors() - capacity cross-check
-''   - getCardMaxSpeed() - TRAN_SPEED cross-check
-''   - getOCR() / getManufacturerID() / eraseBlockSectors() - cached CSD/CID/OCR getters
-''   - checkCMD6Support() - cross-checked against the SCR's SD_SPEC field
-''   - initCardOnly() - every register read above must also serve in MODE_RAW
+''   - cardSizeSectors() - capacity cross-check against the CSD
+''   - getCardMaxSpeed() - the rate the CSD's TRAN_SPEED encodes
+''   - getOCR() / getManufacturerID() / eraseBlockSectors() - cached CSD/CID/OCR getters, and the
+''     defaults two of them document before any card init
+''   - cardWarnings() / cardCapabilities() - each reports only its own documented mask ($15 and
+''     $0A, which do not overlap), and the flags the card table (isp_rt_cards) records for this card
+''   - the cached getters answer with the worker stopped and leave ERROR() as it was
+''
+'' What a card is known to be (its class, its data-CRC kind, its flags) comes from the card table,
+'' keyed by the CID read straight after the init. A limb whose expectation needs the table is NOT
+'' RUN for a card the table does not hold, or for a table value recorded as unknown; for any
+'' other card it runs against the table's value.
+''
+'' The suite stops the worker for the stopped-worker group and initializes the card again before
+'' it ends, so the session-end unmount() and stop() run on a live worker.
 ''
 '' =================================================================================================
 
@@ -56,50 +67,77 @@ CON
      ' TRAN_SPEED in default speed mode (Physical Layer 5.3.2, Table 5-6): 25 MHz, "always" $32
      TRAN_SPEED_DEFAULT      = $32
 
-     ' Read timeout the driver applies: SDHC/SDXC (CSD structure 1) a fixed 100 ms; SDSC
-     ' (CSD structure 0) derived from TAAC and clamped to this range
+     ' Read timeout the driver applies (getReadTimeout() PUB doc): SDHC/SDXC (CSD structure 1)
+     ' a fixed 100 ms; SDSC (CSD structure 0) 100 times TAAC, clamped to this range
      READ_TIMEOUT_SDHC_MS    = 100
      READ_TIMEOUT_SDSC_MIN_MS = 100
      READ_TIMEOUT_SDSC_MAX_MS = 5_000
 
+     ' Write timeout the driver applies to every card class (getWriteTimeout() PUB doc: 1000 ms)
+     WRITE_TIMEOUT_DOC_MS    = 1_000
+
      ' CSD fixed erase block of an SDHC/SDXC card (SECTOR_SIZE field $7F): 64 KB
      ERASE_SECTORS_SDHC      = 128
 
-     ' SD_SPEC value from which a card must support CMD6 (Physical Layer 1.10)
-     SD_SPEC_CMD6_MIN        = 1
+     ' eraseBlockSectors() before any CSD has been parsed: its documented default
+     ERASE_SECTORS_DEFAULT   = 128
 
-' Enable register and raw access
+     ' CSD_STRUCTURE (CSD bits 127:126, Physical Layer 5.3.1): 0 is CSD Version 1.0 (SDSC), 1 is
+     ' CSD Version 2.0 (SDHC and SDXC)
+     CSD_STRUCTURE_SDSC      = 0
+     CSD_STRUCTURE_SDHC_SDXC = 1
+
+     ' The masks the getters document, as literals: cardWarnings() names CW_CMD13_UNRELIABLE
+     ' ($01), CW_NO_DATA_CRC ($04) and CW_NO_CMD_CRC ($10); cardCapabilities() names
+     ' CC_CMD23_SUPPORTED ($02) and CC_CRC_SUPPORTED ($08)
+     WARNING_MASK_DOC        = $15
+     CAPABILITY_MASK_DOC     = $0A
+
+     ' CRC-7 generator x^7 + x^3 + 1 (Physical Layer 4.5, page 93), less its x^7 term. The CSD and
+     ' CID carry it in byte 15, bits 7:1, over the 120 bits of bytes 0-14; bit 0 is always 1
+     CRC7_POLY               = $09
+     CRC7_COVERED_BYTES      = 15
+
+     ' A data pin five away from SCK: initCardOnly() refuses that pin set with E_BAD_PIN_CONFIG
+     ' before any pin is driven, worker running or not, which is how a test leaves a code in
+     ' ERROR() that the call under test must replace
+     BAD_DATA_PIN            = SD_SCK - 5
+
+' Enable register and raw access, and the fault-injection hooks the failure limbs use
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_REGISTERS
 #define SD_INCLUDE_RAW
-#define SD_INCLUDE_SPEED
+#define SD_INCLUDE_TEST_HOOKS
 #define SD_INCLUDE_STACK_CHECK
 #elseifdef __FLEXSPIN__
 #define SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_REGISTERS
 #define SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_RAW
-#define SD_INCLUDE_SPEED
-#pragma exportdef SD_INCLUDE_SPEED
+#define SD_INCLUDE_TEST_HOOKS
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
 #define SD_INCLUDE_STACK_CHECK
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #else
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_RAW
-#pragma exportdef SD_INCLUDE_SPEED
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #endif
 
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
+    cards : "isp_rt_cards"                      ' what each catalog card is known to support, by CID
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
 
 DAT
 
-' CSD register buffer (16 bytes)
+' CSD register buffer (16 bytes), and a second one the failure limbs read into
 csdBuf          BYTE    0[16]
 csdBuf_guard    BYTE    0[16]
+csdBuf2         BYTE    0[16]
+csdBuf2_guard   BYTE    0[16]
 
 ' CID (16), SCR (8), SD Status (64) register buffers
 cidBuf          BYTE    0[16]
@@ -157,15 +195,12 @@ PRI runSuiteBody() | status
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     utils.startTest(@"unmount() and stop() return SUCCESS")
     utils.setCheckCountPerTest(2)
-    if status == sd.E_NOT_MOUNTED
-        debug("   no driver session to end: the worker is not running")
-        status := sd.SUCCESS
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)    ' E_NOT_MOUNTED here is a failure: the worker was already stopped
     utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
-PRI runTests() | result, csdVer, rawCsdVer, tranSpeed, capacity, cardSectors, readTimeout, writeTimeout, maxSpeed, bCsdOk, bCidOk, mid, ocr, idx, bOk, serial, mdtYear, mdtMon, eraseSectors, eraseExpected, cmd6
+PRI runTests() | result, csdVer, tranSpeed, capacity, cardSectors, readTimeout, writeTimeout, maxSpeed, expectedHz, bCsdOk, bCidOk, mid, ocr, idx, bOk, serial, mdtYear, mdtMon, eraseSectors, eraseExpected, cardIdx, expDataCrc, cardCls, bCidKeyOk
 '' Main entry point for register access regression tests
 
     debug(" ")
@@ -173,20 +208,41 @@ PRI runTests() | result, csdVer, rawCsdVer, tranSpeed, capacity, cardSectors, re
     debug("  SD Card Driver - Register & Timeout Tests")
     debug("==============================================")
 
-    ' Mount the card first
-    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    ifnot utils.requireSetup(result == 0, @"SETUP: mount SD card")
-        debug("ERROR: Could not mount SD card!")
+    ' ======================================================================
+    ' TEST GROUP: Getters before any card init
+    ' ======================================================================
+    ' Nothing has started the driver yet, so these read the values the driver holds before any
+    ' card has been initialized. Only the two defaults the getters document are asserted.
+    utils.startTestGroup(@"Getters Before Any Card Init")
+
+    utils.startTest(@"getOCR() and eraseBlockSectors() hold their documented defaults before any card init")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(sd.getOCR(), @"getOCR() before init (0: card not initialized)", 0)
+    utils.evaluateSubValue(sd.eraseBlockSectors(), @"eraseBlockSectors() before any CSD is parsed (the default)", ERASE_SECTORS_DEFAULT)
+    utils.showSubTestResults()
+
+    ' The register commands sit outside the worker's filesystem-mode gate, so the card is
+    ' initialized raw and no volume is mounted.
+    result := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(result == sd.SUCCESS, @"SETUP: initialize the card raw (initCardOnly)")
+        debug("ERROR: Could not initialize the SD card, initCardOnly() returned ", sdec_(result))
         return
 
-    utils.startTest(@"Driver worker runs on its mapped cog")
-    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
-
-    ' Show card info
-    debug(" ")
-    debug("* SD Card Information:")
-    debug("   Volume Label: ", zstr_(sd.volumeLabel()))
-    debug("   Free Space: ", udec(sd.freeSpace()), " sectors")
+    ' The card table is keyed by the card's CID, read here before any test that needs the table.
+    ' A card it does not hold answers CARD_UNKNOWN, and every limb whose expectation depends on
+    ' the card is then NOT RUN. A CID that cannot be read is a failed setup, scored here, and
+    ' leaves the card unknown.
+    bytefill(@cidBuf, 0, 16)
+    utils.initGuard(@cidBuf_guard)
+    result := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    bCidKeyOk := utils.requireSetup(result == sd.SUCCESS, @"SETUP: read the card's CID for the card table")
+    cardIdx := cards.CARD_UNKNOWN
+    if bCidKeyOk
+        cardIdx := cards.findCard(@cidBuf)
+    expDataCrc := cards.dataCrc(cardIdx)
+    cardCls := cards.cardClass(cardIdx)
+    debug("   Card table: ", zstr_(cards.cardName(cardIdx)), "  class: ", udec_(cardCls), "  data CRC real: ", zstr_(cards.expectText(expDataCrc)), "  command CRC: ", zstr_(cards.expectText(cards.commandCrc(cardIdx))), "  CMD23: ", zstr_(cards.expectText(cards.cmd23(cardIdx))))
 
     ' ======================================================================
     ' TEST GROUP: readCSDRaw
@@ -208,14 +264,27 @@ PRI runTests() | result, csdVer, rawCsdVer, tranSpeed, capacity, cardSectors, re
     ' any working card, so a total failure to read the CSD scored a PASS on the test
     ' whose whole job is to check the CSD. The derived tests now fail explicitly.
 
-    ' Test: CSD version is valid (0 for SDSC, 1 for SDHC/SDXC)
-    utils.startTest(@"CSD version is valid (0 or 1)")
+    ' Test: CSD_STRUCTURE is the value for the card's class. For a card the table holds, the
+    ' class is the table's, so the field must be exactly 0 (SDSC) or exactly 1 (SDHC/SDXC): a
+    ' CSD read one bit or one byte out of place, or an SDHC card reporting structure 0, fails it.
+    ' For a card the table does not hold, only the two defined values are allowed (2 and 3 are
+    ' reserved), so a CSD of $FF bytes (structure 3) fails it.
+    utils.startTest(@"CSD_STRUCTURE is the card table's value for its class (0 or 1 when the table does not hold the card)")
     if bCsdOk
         csdVer := (csdBuf[0] >> 6) & $03
-        debug("   CSD version: ", udec_(csdVer))
-        utils.evaluateRange(csdVer, @"CSD_STRUCTURE", 0, 1)
+        debug("   CSD version: ", udec_(csdVer), "  table class: ", udec_(cardCls))
+        if cardCls == cards.CLASS_SDSC
+            utils.evaluateSingleValue(csdVer, @"CSD_STRUCTURE of a card the table records as SDSC", CSD_STRUCTURE_SDSC)
+        elseif cardCls == cards.CLASS_SDHC OR cardCls == cards.CLASS_SDXC
+            utils.evaluateSingleValue(csdVer, @"CSD_STRUCTURE of a card the table records as SDHC/SDXC", CSD_STRUCTURE_SDHC_SDXC)
+        else
+            utils.evaluateRange(csdVer, @"CSD_STRUCTURE (card not in the card table: 0 or 1)", CSD_STRUCTURE_SDSC, CSD_STRUCTURE_SDHC_SDXC)
     else
         utils.evaluateBool(false, @"CSD_STRUCTURE (CSD was never read)", true)
+
+    ' Test: the CSD's byte 15 is the CRC-7 of its bytes 0-14, with the stop bit set.
+    utils.startTest(@"CSD byte 15 is the CRC-7 of bytes 0-14, stop bit set")
+    registerCrc7(@csdBuf, bCsdOk, cardIdx, @"CSD")
 
     ' Test: TRAN_SPEED is $32 (byte 3 of CSD). The card is in default speed mode here, where
     ' the field "shall be always" $32 = 25 MHz; $5A is the high-speed mode value.
@@ -227,14 +296,10 @@ PRI runTests() | result, csdVer, rawCsdVer, tranSpeed, capacity, cardSectors, re
     else
         utils.evaluateBool(false, @"TRAN_SPEED byte (CSD was never read)", true)
 
-    ' Test: Capacity > 0
-    utils.startTest(@"Card capacity > 0 sectors")
-    cardSectors := sd.cardSizeSectors()
-    debug("   Card sectors: ", udec(cardSectors))
-    utils.evaluateSubBool(cardSectors > 0, @"capacity > 0", true)
-
     ' Test: Capacity matches cardSizeSectors()
     utils.startTest(@"CSD capacity consistent with cardSizeSectors()")
+    cardSectors := sd.cardSizeSectors()
+    debug("   Card sectors: ", udec(cardSectors))
     ' CSD_STRUCTURE 1 is "CSD Version 2.0" (SDHC/SDXC) per Physical Layer 5.3.1 --
     ' csdVer here is the raw field value, not the spec's version number. For that
     ' layout, capacity = (C_SIZE + 1) * 1024 sectors.
@@ -247,32 +312,16 @@ PRI runTests() | result, csdVer, rawCsdVer, tranSpeed, capacity, cardSectors, re
         debug("   CSD computed sectors: ", udec(capacity), "  cardSizeSectors(): ", udec(cardSectors))
         utils.evaluateSingleValue(capacity, @"CSD vs cardSizeSectors", cardSectors)
 
-    ' Test: readCSDRaw works via initCardOnly path (unmounted)
-    utils.startTest(@"readCSDRaw() works after initCardOnly")
-    utils.setCheckCountPerTest(4)
-    sd.unmount()
-    result := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.evaluateSubValue(result, @"initCardOnly()", sd.SUCCESS)
-    bytefill(@csdBuf, 0, 16)
-    utils.initGuard(@csdBuf_guard)
-    result := sd.readCSDRaw(@csdBuf)
-    utils.checkGuard(@csdBuf_guard, @"csdBuf guard")
-    utils.evaluateSubValue(result, @"readCSDRaw() unmounted", sd.SUCCESS)
-    ' Verify same version. csdVer is only a reading when the mounted read worked; otherwise
-    ' there is nothing to compare against and the check fails by name.
-    rawCsdVer := (csdBuf[0] >> 6) & $03
-    if bCsdOk
-        utils.evaluateSubValue(rawCsdVer, @"CSD version matches", csdVer)
+    ' Test: getCardMaxSpeed() is the rate the CSD's TRAN_SPEED byte encodes, decoded here from the
+    ' register read above, not from the driver's own copy.
+    utils.startTest(@"getCardMaxSpeed() equals the rate in the CSD's TRAN_SPEED")
+    maxSpeed := sd.getCardMaxSpeed()
+    ifnot bCsdOk
+        utils.evaluateBool(false, @"card max speed (CSD was never read)", true)
     else
-        utils.evaluateSubBool(false, @"CSD version matches (the mounted CSD read never succeeded)", true)
-    utils.evaluateSubValue(sd.stop(), @"stop() after the RAW-mode read", sd.SUCCESS)
-
-    ' Remount for timeout tests. Scored: without the named failure, an abort
-    ' here would print all-green partial totals and read as a passing run.
-    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    ifnot utils.requireSetup(result == 0, @"SETUP: remount for timeout tests")
-        debug("ERROR: Could not remount!")
-        return
+        expectedHz := decodeTranSpeed(csdBuf[3])
+        debug("   Card max speed: ", udec(maxSpeed), " Hz, TRAN_SPEED ", uhex_byte_(csdBuf[3]), " decodes to ", udec(expectedHz), " Hz")
+        utils.evaluateSingleValue(maxSpeed, @"card max speed Hz", expectedHz)
 
     ' ======================================================================
     ' TEST GROUP: Timeout Values
@@ -280,77 +329,50 @@ PRI runTests() | result, csdVer, rawCsdVer, tranSpeed, capacity, cardSectors, re
     utils.startTestGroup(@"Timeout Values")
 
     ' Test: getReadTimeout() reports the driver's read-busy ceiling.
-    ' SDHC/SDXC (CSD structure 1): fixed 100 ms. SDSC (CSD structure 0): derived from the CSD
-    ' TAAC field and clamped by parseTimeouts() to 100..5000 ms, so only the clamp is the contract.
+    ' SDHC/SDXC (CSD structure 1): fixed 100 ms. SDSC (CSD structure 0): 100 times the CSD's
+    ' TAAC, clamped to 100..5000 ms, computed here from the raw CSD bytes read above.
     utils.startTest(@"getReadTimeout() is the value for the card's class")
     readTimeout := sd.getReadTimeout()
-    debug("   Read timeout: ", udec(readTimeout), " ms, CSD structure ", udec(csdVer))
+    debug("   Read timeout: ", udec(readTimeout), " ms, CSD structure ", udec(csdVer), ", TAAC ", uhex_byte_(csdBuf[1]))
     ifnot bCsdOk
         utils.evaluateBool(false, @"read timeout (CSD was never read)", true)
     elseif csdVer == 1
         utils.evaluateSingleValue(readTimeout, @"SDHC/SDXC read timeout ms", READ_TIMEOUT_SDHC_MS)
     else
-        utils.evaluateRange(readTimeout, @"SDSC read timeout ms", READ_TIMEOUT_SDSC_MIN_MS, READ_TIMEOUT_SDSC_MAX_MS)
+        utils.evaluateSingleValue(readTimeout, @"SDSC read timeout ms (100 x TAAC, clamped)", sdscReadTimeoutMs(@csdBuf))
 
     ' Test: getWriteTimeout() reports the driver's write-busy ceiling.
-    ' EVERY CARD CLASS: 1000 ms (WRITE_TIMEOUT_MS), one number rather than two.
+    ' EVERY CARD CLASS: 1000 ms, one number rather than two, as getWriteTimeout() documents.
     ' The spec fixes 250 for SDHC; the driver does not use it -- it uses 1000 -- and
-    ' the SDSC R2W_FACTOR path, which could reach 30 s, is retired.
+    ' the SDSC R2W_FACTOR path, which could reach 30 s, is retired. The expectation is the
+    ' documented literal, not the driver's own constant.
     utils.startTest(@"getWriteTimeout() is the one fixed ceiling")
     writeTimeout := sd.getWriteTimeout()
     debug("   Write timeout: ", udec(writeTimeout), " ms")
-    utils.evaluateSingleValue(writeTimeout, @"write timeout ms", sd.WRITE_TIMEOUT_MS)
-
-    ' Test: the two timeouts together are each the driver's value. No contract orders one
-    ' above the other: an SDSC card with a long TAAC reads for longer than the write ceiling.
-    utils.startTest(@"Read and write timeouts are the driver's values")
-    utils.setCheckCountPerTest(2)
-    debug("   Read timeout: ", udec(readTimeout), " ms, write timeout: ", udec(writeTimeout), " ms")
-    ifnot bCsdOk
-        utils.evaluateSubBool(false, @"read timeout (CSD was never read)", true)
-    elseif csdVer == 1
-        utils.evaluateSubValue(readTimeout, @"SDHC/SDXC read timeout ms", READ_TIMEOUT_SDHC_MS)
-    else
-        utils.evaluateSubBool(readTimeout >= READ_TIMEOUT_SDSC_MIN_MS AND readTimeout <= READ_TIMEOUT_SDSC_MAX_MS, @"SDSC read timeout within the 100..5000 ms clamp", true)
-    utils.evaluateSubValue(writeTimeout, @"write timeout ms", sd.WRITE_TIMEOUT_MS)
-    utils.showSubTestResults()
-
-    ' Test: TRAN_SPEED matches getCardMaxSpeed(). TRAN_SPEED is $32 (25 MHz) in default speed mode;
-    ' any other reading has no defined card maximum and fails here by name.
-    utils.startTest(@"TRAN_SPEED consistent with getCardMaxSpeed()")
-    maxSpeed := sd.getCardMaxSpeed()
-    debug("   Card max speed: ", udec(maxSpeed), " Hz, TRAN_SPEED: ", uhex_(tranSpeed))
-    ifnot bCsdOk
-        utils.evaluateBool(false, @"max speed (CSD was never read)", true)
-    elseif tranSpeed == TRAN_SPEED_DEFAULT
-        utils.evaluateSingleValue(maxSpeed, @"25 MHz from $32", 25_000_000)
-    else
-        utils.evaluateBool(false, @"TRAN_SPEED is $32, so the card maximum is 25 MHz", true)
+    utils.evaluateSingleValue(writeTimeout, @"write timeout ms", WRITE_TIMEOUT_DOC_MS)
 
     ' ======================================================================
-    ' TEST GROUP: CID / SCR / SD Status / OCR (G-2)
+    ' TEST GROUP: CID / SCR / SD Status / OCR
     ' ======================================================================
-    ' These registers had ZERO regression coverage -- the worker commands
-    ' behind the read*Raw calls were the only non-debug commands with no
-    ' regression path. The cached getters (getOCR, getManufacturerID,
-    ' eraseBlockSectors) never touch set_error(), so nothing here judges
-    ' them via error() -- returned values only.
+    ' The cached getters (getOCR, getManufacturerID, eraseBlockSectors) never touch
+    ' set_error(), so nothing here judges them via error() -- returned values only.
     utils.startTestGroup(@"CID / SCR / SD Status / OCR")
 
     utils.startTest(@"readCIDRaw() returns valid CID")
-    utils.setCheckCountPerTest(3)
+    utils.setCheckCountPerTest(2)
     bytefill(@cidBuf, 0, 16)
     utils.initGuard(@cidBuf_guard)
     result := sd.readCIDRaw(@cidBuf)
     bCidOk := (result == sd.SUCCESS)
     utils.evaluateSubValue(result, @"readCIDRaw() status", sd.SUCCESS)
     mid := sd.getManufacturerID()
-    ' MDT: bytes 13-14 hold reserved(4) year-since-2000(8) month(4)
+    ' MDT: bytes 13-14 hold reserved(4) year-since-2000(8) month(4). INFORMATIONAL, like PNM
+    ' printability below: a date is the card's conformance, not the driver's transport, and
+    ' the MID check here and the CRC-7 test after this one catch a misaligned read.
     mdtYear := ((cidBuf[13] & $0F) << 4) | (cidBuf[14] >> 4)
     mdtMon := cidBuf[14] & $0F
-    debug("   CID MID byte: ", uhex_byte_(cidBuf[0]), "  getManufacturerID(): ", uhex_byte_(mid), "  MDT bytes: ", uhex_byte_(cidBuf[13]), " ", uhex_byte_(cidBuf[14]), " -> year-2000=", udec_(mdtYear), " month=", udec_(mdtMon))
+    debug("   CID MID byte: ", uhex_byte_(cidBuf[0]), "  getManufacturerID(): ", uhex_byte_(mid), "  MDT bytes: ", uhex_byte_(cidBuf[13]), " ", uhex_byte_(cidBuf[14]), " -> year-2000=", udec_(mdtYear), " month=", udec_(mdtMon), " ", zstr_((mdtMon >= 1 AND mdtMon <= 12) ? @"(plausible month)" : @"(month out of range - card quirk, informational)"))
     utils.evaluateSubBool(bCidOk AND cidBuf[0] == mid, @"CID MID == getManufacturerID()", true)
-    utils.evaluateSubBool(bCidOk AND mdtMon >= 1 AND mdtMon <= 12 AND mdtYear >= 1 AND mdtYear <= 45, @"MDT plausible (2001-2045)", true)
     ' PNM (bytes 3-7): the SD spec calls for printable ASCII, but OEM cards ship
     ' non-printable product names in the field (observed: Gigastone OEM ASTC).
     ' The driver's contract is faithful register transport, not card conformance,
@@ -361,39 +383,30 @@ PRI runTests() | result, csdVer, rawCsdVer, tranSpeed, capacity, cardSectors, re
         if cidBuf[idx] < $20 OR cidBuf[idx] > $7E
             bOk := false
     debug("   CID PNM bytes 3-7: ", uhex_byte_array_(@cidBuf[3], 5), " ", zstr_(bOk ? @"(printable ASCII)" : @"(NOT printable ASCII - card quirk, informational)"))
-    ' CRC7 stop bit (byte 15, bit 0): the spec fixes it at 1, and it is INFORMATIONAL,
-    ' not scored. It is card conformance, not driver transport, and it therefore belongs
-    ' with PNM printability above rather than with the structural checks. The Lerdisk
-    ' counterfeit fails it, its whole CID byte 15 being $00 -- recorded in
-    ' DOCs/cards/lerdisk-asdfg-1gb.md, where a zero CRC7 is one of the scored counterfeit
-    ' indicators.
-    '
-    ' Not scoring it loses no coverage of the thing this suite exists to test. A
-    ' misaligned CID read is what the stop bit could have caught, and the checks that
-    ' remain catch it more directly and on every card: the MID must equal
-    ' getManufacturerID(), and the MDT must decode to a plausible date. Both held on
-    ' the Lerdisk, which is how we know its transport was sound and its silicon is
-    ' simply out of spec.
-    debug("   CID CRC7 byte 15: ", uhex_byte_(cidBuf[15]), " ", zstr_((cidBuf[15] & 1) == 1 ? @"(stop bit set, per spec)" : @"(stop bit CLEAR - card quirk, informational)"))
     utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
     ' Transcript record for cross-checking against DOCs/cards/
     serial := (cidBuf[9] << 24) | (cidBuf[10] << 16) | (cidBuf[11] << 8) | cidBuf[12]
     debug("   CID: MID=", uhex_(mid), " PSN=", uhex_long_(serial))
     utils.showSubTestResults()
 
+    ' Test: the CID's byte 15 is the CRC-7 of its bytes 0-14, with the stop bit set. This and the
+    ' MID check above are what catch a CID delivered out of place. A CID that matches no
+    ' card-table key is not itself a failure: it makes the card unknown, and the CRC-7 limb is
+    ' then NOT RUN, because a counterfeit card can ship a CID whose byte 15 is $00
+    ' (DOCs/cards/lerdisk-asdfg-1gb.md).
+    utils.startTest(@"CID byte 15 is the CRC-7 of bytes 0-14, stop bit set")
+    registerCrc7(@cidBuf, bCidOk, cardIdx, @"CID")
+
+    cardFlagsAgreeWithTable(bCidKeyOk, cardIdx)
+
     utils.startTest(@"readSCRRaw() returns valid SCR")
-    utils.setCheckCountPerTest(4)
+    utils.setCheckCountPerTest(3)
     bytefill(@scrBuf, 0, 8)
     utils.initGuard(@scrBuf_guard)
     result := sd.readSCRRaw(@scrBuf)
     utils.evaluateSubValue(result, @"readSCRRaw() status", sd.SUCCESS)
     utils.evaluateSubBool((scrBuf[0] >> 4) == 0, @"SCR_STRUCTURE == 0", true)
-    ' CMD6 is mandatory from Physical Layer 1.10, which is SD_SPEC 1 (spec 4.3.10), so
-    ' checkCMD6Support() must say TRUE exactly when the SCR just read says SD_SPEC >= 1
-    cmd6 := sd.checkCMD6Support()
-    bOk := (scrBuf[0] & $0F) >= SD_SPEC_CMD6_MIN
-    debug("   SCR byte 0: ", uhex_byte_(scrBuf[0]), " -> SD_SPEC=", udec_(scrBuf[0] & $0F), " (CMD6 expected: ", sdec_(bOk), ")  checkCMD6Support()=", sdec_(cmd6))
-    utils.evaluateSubValue(cmd6 <> 0, @"checkCMD6Support() agrees with SD_SPEC >= 1", bOk)
+    debug("   SCR byte 0: ", uhex_byte_(scrBuf[0]), " -> SD_SPEC=", udec_(scrBuf[0] & $0F))
     utils.evaluateSubBool((scrBuf[1] & $01) == 1, @"1-bit bus width supported (mandatory)", true)
     utils.checkGuard(@scrBuf_guard, @"scrBuf guard")
     utils.showSubTestResults()
@@ -423,19 +436,6 @@ PRI runTests() | result, csdVer, rawCsdVer, tranSpeed, capacity, cardSectors, re
         utils.evaluateSubBool(((ocr >> 30) & 1) == csdVer, @"CCS agrees with CSD version", true)
     utils.showSubTestResults()
 
-    ' The spec fixes no value for a manufacturer ID, so the cached ID is compared with the
-    ' MID byte of a CID read now.
-    utils.startTest(@"getManufacturerID() equals the CID's MID byte")
-    utils.setCheckCountPerTest(2)
-    bytefill(@cidBuf, 0, 16)
-    utils.initGuard(@cidBuf_guard)
-    result := sd.readCIDRaw(@cidBuf)
-    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
-    debug("   CID MID byte: ", uhex_byte_(cidBuf[0]), "  getManufacturerID(): ", uhex_byte_(sd.getManufacturerID()))
-    utils.evaluateSubValue(result, @"readCIDRaw() status", sd.SUCCESS)
-    utils.evaluateSubValue(sd.getManufacturerID(), @"getManufacturerID() vs the CID's MID byte", cidBuf[0])
-    utils.showSubTestResults()
-
     ' SECTOR_SIZE (CSD bits 45:39) is the erase block in sectors, less one, in both CSD layouts;
     ' an SDHC/SDXC card fixes it at 64 KB.
     utils.startTest(@"eraseBlockSectors() equals the CSD's SECTOR_SIZE field plus one")
@@ -453,41 +453,453 @@ PRI runTests() | result, csdVer, rawCsdVer, tranSpeed, capacity, cardSectors, re
     utils.showSubTestResults()
 
     ' ======================================================================
-    ' TEST GROUP: Register Reads In RAW Mode (G-2)
+    ' TEST GROUP: Register read failure limbs
     ' ======================================================================
-    ' Register commands fall outside both worker mode-gate ranges, so they
-    ' must serve in MODE_RAW exactly as mounted -- mirroring the
-    ' CSD-after-initCardOnly test above.
-    utils.startTestGroup(@"Register Reads In RAW Mode")
+    ' A register read that cannot deliver the register reports why. The CRC limb is reached by
+    ' corrupting the CRC the card sent. readCIDRaw() documents that the driver skips register
+    ' CRC checks on a card that sends dummy data CRCs, so which outcome is expected is the
+    ' card's property: the card table decides it, never the driver's own CW_NO_DATA_CRC verdict.
+    ' On a card the table records as sending a real CRC, every corrupt attempt is refused; on
+    ' one it records as sending a dummy CRC, the corrupt CRC is not checked and the read
+    ' succeeds. Only a card the table does not hold, or whose data-CRC kind it records as
+    ' unknown, marks the test NOT RUN.
+    utils.startTestGroup(@"Register Read Failure Limbs")
 
-    utils.startTest(@"CID/SCR/SDStatus readable after initCardOnly")
-    utils.setCheckCountPerTest(5)
-    sd.unmount()
-    result := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.evaluateSubValue(result, @"initCardOnly()", sd.SUCCESS)
-    bytefill(@cidBuf, 0, 16)
-    utils.initGuard(@cidBuf_guard)
-    result := sd.readCIDRaw(@cidBuf)
-    utils.checkGuard(@cidBuf_guard, @"cidBuf guard (RAW)")
-    utils.evaluateSubValue(result, @"readCIDRaw() in RAW", sd.SUCCESS)
-    utils.evaluateSubBool(cidBuf[0] == mid, @"MID matches mounted read", true)
-    bytefill(@scrBuf, 0, 8)
-    utils.initGuard(@scrBuf_guard)
-    result := sd.readSCRRaw(@scrBuf)
-    utils.checkGuard(@scrBuf_guard, @"scrBuf guard (RAW)")
-    utils.evaluateSubValue(result, @"readSCRRaw() in RAW", sd.SUCCESS)
-    bytefill(@sdsBuf, 0, 64)
-    utils.initGuard(@sdsBuf_guard)
-    result := sd.readSDStatusRaw(@sdsBuf)
-    utils.checkGuard(@sdsBuf_guard, @"sdsBuf guard (RAW)")
-    utils.evaluateSubValue(result, @"readSDStatusRaw() in RAW", sd.SUCCESS)
-    utils.showSubTestResults()
+    case expDataCrc
+        cards.DATA_CRC_REAL:
+            utils.startTest(@"Register reads report E_CRC_ERROR when every attempt's CRC is corrupt, and a clean read follows")
+            registerCrcExhaustion(bCsdOk)
+        cards.DATA_CRC_DUMMY:
+            utils.startTest(@"On a card the table records as sending a dummy data CRC, a register read with a corrupt CRC is not refused")
+            registerCrcSkipped(bCsdOk)
+        other:
+            utils.startTest(@"Register reads report E_CRC_ERROR when every attempt's CRC is corrupt, and a clean read follows")
+            if cardIdx == cards.CARD_UNKNOWN
+                utils.recordNotRun(@"card not in the card table (unknown CID): whether it sends a real data CRC is unknown")
+            else
+                utils.recordNotRun(@"the card table records this card's data-CRC kind as unknown")
+    registerPrefixRefusal()
+    registerStatusInError()
+
+    ' ======================================================================
+    ' TEST GROUP: Cached getters with the worker stopped
+    ' ======================================================================
+    cachedGettersWithoutWorker()
 
     ' ======================================================================
     ' Cleanup and Summary
     ' ======================================================================
-    ' (the driver is still running in RAW mode; runSuiteBody() unmounts and stops it)
+    ' The worker was stopped above. The card is initialized raw again, so runSuiteBody()'s
+    ' unmount() (RAW mode: SUCCESS, nothing written) and stop() run on a live worker and can
+    ' fail: a stop() above that left the driver unable to start again fails here.
+    result := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.requireSetup(result == sd.SUCCESS, @"SETUP: initialize the card raw again for the session-end unmount() and stop()")
     debug(" ")
+
+PRI registerCrcExhaustion(bCsdOk) | status, before
+' The checks of the open test: readCSDRaw(), readSCRRaw() and readSDStatusRaw() each report
+' E_CRC_ERROR when the CRC the card sent is corrupt on every attempt the driver makes, and a clean
+' CSD read follows. The hook's own count shows each read made exactly MAX_REG_CRC_ATTEMPTS attempts.
+'
+' @param bCsdOk - TRUE when the first CSD read succeeded, so csdBuf holds the register
+' @local status - The register read's return code
+' @local before - The hook's triggered-error count before the read
+
+    utils.setCheckCountPerTest(7)
+    sd.clearTestErrors()
+
+    sd.setTestForceRegisterCrcError(sd.MAX_REG_CRC_ATTEMPTS)
+    utils.initGuard(@csdBuf2_guard)
+    status := sd.readCSDRaw(@csdBuf2)
+    utils.checkGuard(@csdBuf2_guard, @"csdBuf2 guard")
+    utils.evaluateSubValue(status, @"readCSDRaw() with every attempt's CRC corrupt", sd.E_CRC_ERROR)
+    utils.evaluateSubValue(sd.getTestErrorCount(), @"CSD attempts whose CRC was corrupted", sd.MAX_REG_CRC_ATTEMPTS)
+
+    before := sd.getTestErrorCount()
+    sd.setTestForceRegisterCrcError(sd.MAX_REG_CRC_ATTEMPTS)
+    utils.initGuard(@scrBuf_guard)
+    status := sd.readSCRRaw(@scrBuf)
+    utils.checkGuard(@scrBuf_guard, @"scrBuf guard")
+    utils.evaluateSubValue(status, @"readSCRRaw() with every attempt's CRC corrupt", sd.E_CRC_ERROR)
+    utils.evaluateSubValue(sd.getTestErrorCount() - before, @"SCR attempts whose CRC was corrupted", sd.MAX_REG_CRC_ATTEMPTS)
+
+    before := sd.getTestErrorCount()
+    sd.setTestForceRegisterCrcError(sd.MAX_REG_CRC_ATTEMPTS)
+    utils.initGuard(@sdsBuf_guard)
+    status := sd.readSDStatusRaw(@sdsBuf)
+    utils.checkGuard(@sdsBuf_guard, @"sdsBuf guard")
+    utils.evaluateSubValue(status, @"readSDStatusRaw() with every attempt's CRC corrupt", sd.E_CRC_ERROR)
+    utils.evaluateSubValue(sd.getTestErrorCount() - before, @"SD Status attempts whose CRC was corrupted", sd.MAX_REG_CRC_ATTEMPTS)
+
+    ' Nothing is armed now: the next CSD read succeeds and returns the register the first read did
+    sd.clearTestErrors()
+    bytefill(@csdBuf2, 0, 16)
+    utils.initGuard(@csdBuf2_guard)
+    status := sd.readCSDRaw(@csdBuf2)
+    utils.checkGuard(@csdBuf2_guard, @"csdBuf2 guard")
+    utils.evaluateSubBool(bCsdOk AND status == sd.SUCCESS AND utils.bytesEqual(@csdBuf2, @csdBuf, 16), @"a clean CSD read follows and returns the register the first read did", true)
+    utils.showSubTestResults()
+
+PRI registerCrcSkipped(bCsdOk) | status, used
+' The checks of the open test, for a card the table records as sending a dummy data CRC:
+' readCIDRaw() documents that the register CRC check is skipped there, so a CSD read whose CRC
+' is corrupted on every attempt still returns SUCCESS, after one attempt, with the register the
+' first read returned. A driver that checked the CRC on such a card fails the status check
+' with E_CRC_ERROR and the attempt count with MAX_REG_CRC_ATTEMPTS.
+'
+' @param bCsdOk - TRUE when the first CSD read succeeded, so csdBuf holds the register
+' @local status - readCSDRaw()'s return code
+' @local used - The hook's corrupted-attempt count after the read
+
+    utils.setCheckCountPerTest(3)
+    sd.clearTestErrors()
+    sd.setTestForceRegisterCrcError(sd.MAX_REG_CRC_ATTEMPTS)
+    bytefill(@csdBuf2, 0, 16)
+    utils.initGuard(@csdBuf2_guard)
+    status := sd.readCSDRaw(@csdBuf2)
+    utils.checkGuard(@csdBuf2_guard, @"csdBuf2 guard")
+    used := sd.getTestErrorCount()
+    sd.clearTestErrors()                                                        ' disarm the attempts left over
+    debug("   CSD read with every CRC corrupt on a dummy-CRC card: status ", sdec_(status), ", attempts corrupted ", udec_(used))
+    utils.evaluateSubValue(status, @"readCSDRaw() with a corrupt CRC on a dummy-CRC card", sd.SUCCESS)
+    utils.evaluateSubValue(used, @"attempts made (the first succeeds, its CRC unchecked)", 1)
+    utils.evaluateSubBool(bCsdOk AND utils.bytesEqual(@csdBuf2, @csdBuf, 16), @"the read returns the register the first read did", true)
+    utils.showSubTestResults()
+
+PRI armError() : bArmed
+' Leave ERROR() at E_BAD_PIN_CONFIG: an initCardOnly() refused for its pins, which drives no pin
+' and changes nothing else, with the worker running or stopped. A check of ERROR() after the
+' call that follows passes only if that call wrote the slot.
+'
+' @returns bArmed - TRUE when ERROR() reads E_BAD_PIN_CONFIG
+
+    sd.initCardOnly(SD_CS, BAD_DATA_PIN, SD_MISO, SD_SCK)
+    bArmed := sd.ERROR() == sd.E_BAD_PIN_CONFIG
+
+PRI registerStatusInError() | status, errCode, bAllArmed
+' One test: each register read leaves the status it returns in ERROR(), as its PUB documents.
+' ERROR() is first left at E_BAD_PIN_CONFIG (armError()) before each read. The four reads
+' succeed and leave SUCCESS; then an SCR read whose CMD55 prefix is refused returns
+' E_BAD_RESPONSE and leaves E_BAD_RESPONSE. A read that did not write the slot fails its check
+' with E_BAD_PIN_CONFIG; a read that wrote a code other than its return fails it with that code.
+'
+' @local status - The read's return code
+' @local errCode - ERROR() straight after it
+' @local bAllArmed - Every arm read back E_BAD_PIN_CONFIG
+
+    utils.startTest(@"Each register read leaves the status it returns in ERROR()")
+    utils.setCheckCountPerTest(11)
+    sd.clearTestErrors()
+    bAllArmed := true
+
+    bAllArmed := armError() AND bAllArmed
+    utils.initGuard(@csdBuf2_guard)
+    status := sd.readCSDRaw(@csdBuf2)
+    errCode := sd.ERROR()
+    utils.checkGuard(@csdBuf2_guard, @"csdBuf2 guard")
+    utils.evaluateSubValue(status, @"readCSDRaw() status", sd.SUCCESS)
+    utils.evaluateSubValue(errCode, @"ERROR() after readCSDRaw()", status)
+
+    bAllArmed := armError() AND bAllArmed
+    utils.initGuard(@csdBuf2_guard)
+    status := sd.readCIDRaw(@csdBuf2)
+    errCode := sd.ERROR()
+    utils.checkGuard(@csdBuf2_guard, @"csdBuf2 guard")
+    utils.evaluateSubValue(status, @"readCIDRaw() status", sd.SUCCESS)
+    utils.evaluateSubValue(errCode, @"ERROR() after readCIDRaw()", status)
+
+    bAllArmed := armError() AND bAllArmed
+    utils.initGuard(@scrBuf_guard)
+    status := sd.readSCRRaw(@scrBuf)
+    errCode := sd.ERROR()
+    utils.checkGuard(@scrBuf_guard, @"scrBuf guard")
+    utils.evaluateSubValue(status, @"readSCRRaw() status", sd.SUCCESS)
+    utils.evaluateSubValue(errCode, @"ERROR() after readSCRRaw()", status)
+
+    bAllArmed := armError() AND bAllArmed
+    utils.initGuard(@sdsBuf_guard)
+    status := sd.readSDStatusRaw(@sdsBuf)
+    errCode := sd.ERROR()
+    utils.checkGuard(@sdsBuf_guard, @"sdsBuf guard")
+    utils.evaluateSubValue(status, @"readSDStatusRaw() status", sd.SUCCESS)
+    utils.evaluateSubValue(errCode, @"ERROR() after readSDStatusRaw()", status)
+
+    bAllArmed := armError() AND bAllArmed
+    sd.setTestForceR1(sd.CMD55, sd.R1_ILLEGAL_CMD, 1)
+    utils.initGuard(@scrBuf_guard)
+    status := sd.readSCRRaw(@scrBuf)
+    errCode := sd.ERROR()
+    utils.checkGuard(@scrBuf_guard, @"scrBuf guard")
+    sd.clearTestErrors()                                                        ' disarm, should the refusal not have been used
+    debug("   refused-prefix SCR read: status ", sdec_(status), ", ERROR() ", sdec_(errCode))
+    utils.evaluateSubValue(status, @"readSCRRaw() with its CMD55 refused", sd.E_BAD_RESPONSE)
+    utils.evaluateSubValue(errCode, @"ERROR() after the refused SCR read", sd.E_BAD_RESPONSE)
+    utils.evaluateSubBool(bAllArmed, @"precondition: ERROR() read E_BAD_PIN_CONFIG before every read", true)
+    utils.showSubTestResults()
+
+PRI registerPrefixRefusal() | status
+' One test: readSCRRaw() and readSDStatusRaw() report E_BAD_RESPONSE when the card refuses the
+' CMD55 prefix their application command needs. The refusal is substituted for the CMD55 R1,
+' and the frame is not sent, as a refused command is not executed. A clean SCR read follows.
+'
+' @local status - The register read's return code
+
+    utils.startTest(@"readSCRRaw() and readSDStatusRaw() report E_BAD_RESPONSE when the CMD55 prefix is refused")
+    utils.setCheckCountPerTest(5)
+    sd.clearTestErrors()
+
+    sd.setTestForceR1(sd.CMD55, sd.R1_ILLEGAL_CMD, 1)
+    utils.initGuard(@scrBuf_guard)
+    status := sd.readSCRRaw(@scrBuf)
+    utils.checkGuard(@scrBuf_guard, @"scrBuf guard")
+    utils.evaluateSubValue(status, @"readSCRRaw() with its CMD55 refused", sd.E_BAD_RESPONSE)
+
+    sd.setTestForceR1(sd.CMD55, sd.R1_ILLEGAL_CMD, 1)
+    utils.initGuard(@sdsBuf_guard)
+    status := sd.readSDStatusRaw(@sdsBuf)
+    utils.checkGuard(@sdsBuf_guard, @"sdsBuf guard")
+    utils.evaluateSubValue(status, @"readSDStatusRaw() with its CMD55 refused", sd.E_BAD_RESPONSE)
+    utils.evaluateSubValue(sd.getTestErrorCount(), @"CMD55 prefixes refused by the hook", 2)
+
+    sd.clearTestErrors()
+    bytefill(@scrBuf, 0, 8)
+    utils.initGuard(@scrBuf_guard)
+    status := sd.readSCRRaw(@scrBuf)
+    utils.checkGuard(@scrBuf_guard, @"scrBuf guard")
+    utils.evaluateSubValue(status, @"readSCRRaw() with nothing armed", sd.SUCCESS)
+    utils.evaluateSubBool((scrBuf[0] >> 4) == 0, @"the clean read delivers the SCR (SCR_STRUCTURE == 0)", true)
+    utils.showSubTestResults()
+
+PRI cachedGettersWithoutWorker() | status, ocr, mid, maxSpeed, readTimeout, writeTimeout, eraseSectors, warnings, capabilities, bAllArmed
+' One test group, two tests. First: the cached register getters are pure accessors. They are read
+' while the worker runs, the worker is stopped (and the stop's status scored), and they are read
+' again: each answers what it did, with no worker to ask, and ERROR() keeps the code the last
+' command left. Each of the four register reads, with no worker running, reports E_NOT_MOUNTED
+' and leaves it in ERROR(), which armError() first sets to E_BAD_PIN_CONFIG; armError() runs once
+' more before the getters, which must leave that code. Second: the warning and capability getters each
+' report only the flags of their own documented mask, the driver's masks are those literals, and
+' they do not overlap.
+'
+' @local status - Return code of a driver call
+' @local ocr - getOCR() with the worker running
+' @local mid - getManufacturerID() with the worker running
+' @local maxSpeed - getCardMaxSpeed() with the worker running
+' @local readTimeout - getReadTimeout() with the worker running
+' @local writeTimeout - getWriteTimeout() with the worker running
+' @local eraseSectors - eraseBlockSectors() with the worker running
+' @local warnings - cardWarnings() with the worker running
+' @local capabilities - cardCapabilities() with the worker running
+' @local bAllArmed - Every armError() before a read left E_BAD_PIN_CONFIG
+
+    utils.startTestGroup(@"Cached Getters With The Worker Stopped")
+
+    ocr := sd.getOCR()
+    mid := sd.getManufacturerID()
+    maxSpeed := sd.getCardMaxSpeed()
+    readTimeout := sd.getReadTimeout()
+    writeTimeout := sd.getWriteTimeout()
+    eraseSectors := sd.eraseBlockSectors()
+    warnings := sd.cardWarnings()
+    capabilities := sd.cardCapabilities()
+    debug("   with the worker running: OCR ", uhex_long_(ocr), " MID ", uhex_byte_(mid), " max ", udec_(maxSpeed), " Hz, read ", udec_(readTimeout), " ms, write ", udec_(writeTimeout), " ms, erase ", udec_(eraseSectors), " sectors, warnings ", uhex_byte_(warnings), " capabilities ", uhex_byte_(capabilities))
+
+    status := sd.stop()
+
+    utils.startTest(@"stop() succeeds; with no worker, each register read reports E_NOT_MOUNTED; the cached getters answer unchanged and leave ERROR() alone")
+    utils.setCheckCountPerTest(19)
+    utils.evaluateSubValue(status, @"stop() with the card initialized raw", sd.SUCCESS)
+    bAllArmed := true
+
+    bAllArmed := armError() AND bAllArmed
+    utils.initGuard(@csdBuf2_guard)
+    status := sd.readCSDRaw(@csdBuf2)
+    utils.checkGuard(@csdBuf2_guard, @"csdBuf2 guard")
+    utils.evaluateSubValue(status, @"readCSDRaw() with no worker running", sd.E_NOT_MOUNTED)
+    utils.evaluateSubValue(sd.ERROR(), @"ERROR() after readCSDRaw() with no worker", sd.E_NOT_MOUNTED)
+
+    bAllArmed := armError() AND bAllArmed
+    utils.initGuard(@csdBuf2_guard)
+    status := sd.readCIDRaw(@csdBuf2)
+    utils.checkGuard(@csdBuf2_guard, @"csdBuf2 guard")
+    utils.evaluateSubValue(status, @"readCIDRaw() with no worker running", sd.E_NOT_MOUNTED)
+    utils.evaluateSubValue(sd.ERROR(), @"ERROR() after readCIDRaw() with no worker", sd.E_NOT_MOUNTED)
+
+    bAllArmed := armError() AND bAllArmed
+    utils.initGuard(@scrBuf_guard)
+    status := sd.readSCRRaw(@scrBuf)
+    utils.checkGuard(@scrBuf_guard, @"scrBuf guard")
+    utils.evaluateSubValue(status, @"readSCRRaw() with no worker running", sd.E_NOT_MOUNTED)
+    utils.evaluateSubValue(sd.ERROR(), @"ERROR() after readSCRRaw() with no worker", sd.E_NOT_MOUNTED)
+
+    bAllArmed := armError() AND bAllArmed
+    utils.initGuard(@sdsBuf_guard)
+    status := sd.readSDStatusRaw(@sdsBuf)
+    utils.checkGuard(@sdsBuf_guard, @"sdsBuf guard")
+    utils.evaluateSubValue(status, @"readSDStatusRaw() with no worker running", sd.E_NOT_MOUNTED)
+    utils.evaluateSubValue(sd.ERROR(), @"ERROR() after readSDStatusRaw() with no worker", sd.E_NOT_MOUNTED)
+
+    ' ERROR() is set to a code no getter could produce, so a getter that writes the slot fails the
+    ' check after them
+    bAllArmed := armError() AND bAllArmed
+    utils.evaluateSubBool(bAllArmed, @"precondition: ERROR() read E_BAD_PIN_CONFIG before every read and before the getters", true)
+    utils.evaluateSubValueHex(sd.getOCR(), @"getOCR() with no worker", ocr)
+    utils.evaluateSubValueHex(sd.getManufacturerID(), @"getManufacturerID() with no worker", mid)
+    utils.evaluateSubValue(sd.getCardMaxSpeed(), @"getCardMaxSpeed() with no worker", maxSpeed)
+    utils.evaluateSubValue(sd.getReadTimeout(), @"getReadTimeout() with no worker", readTimeout)
+    utils.evaluateSubValue(sd.getWriteTimeout(), @"getWriteTimeout() with no worker", writeTimeout)
+    utils.evaluateSubValue(sd.eraseBlockSectors(), @"eraseBlockSectors() with no worker", eraseSectors)
+    utils.evaluateSubValueHex(sd.cardWarnings(), @"cardWarnings() with no worker", warnings)
+    utils.evaluateSubValueHex(sd.cardCapabilities(), @"cardCapabilities() with no worker", capabilities)
+    utils.evaluateSubValue(sd.ERROR(), @"ERROR() after the getters: still the code left before them", sd.E_BAD_PIN_CONFIG)
+    utils.showSubTestResults()
+
+    ' The masks are the documented literals, not the driver's own constants, so a getter that
+    ' leaks a bit of the other kind fails here even if the driver's mask grew to admit it. The
+    ' last three checks compare the driver's masks with those literals and with each other: a
+    ' mask that gains or loses a bit, or two masks that share one, fail them.
+    utils.startTest(@"cardWarnings() and cardCapabilities() report only their documented masks, $15 and $0A, which do not overlap")
+    utils.setCheckCountPerTest(5)
+    debug("   warnings ", uhex_byte_(warnings), " capabilities ", uhex_byte_(capabilities), "; driver masks CW ", uhex_byte_(sd.CW_WARNING_MASK), " CC ", uhex_byte_(sd.CC_CAPABILITY_MASK))
+    utils.evaluateSubValueHex(warnings & !WARNING_MASK_DOC, @"cardWarnings() bits outside $15", 0)
+    utils.evaluateSubValueHex(capabilities & !CAPABILITY_MASK_DOC, @"cardCapabilities() bits outside $0A", 0)
+    utils.evaluateSubValueHex(sd.CW_WARNING_MASK, @"the driver's CW_WARNING_MASK is the documented $15", WARNING_MASK_DOC)
+    utils.evaluateSubValueHex(sd.CC_CAPABILITY_MASK, @"the driver's CC_CAPABILITY_MASK is the documented $0A", CAPABILITY_MASK_DOC)
+    utils.evaluateSubValueHex(sd.CW_WARNING_MASK & sd.CC_CAPABILITY_MASK, @"bits the driver's two masks share", 0)
+    utils.showSubTestResults()
+
+PRI cardFlagsAgreeWithTable(bCidOk, cardIdx) | warnings, capabilities, expCmdCrc, expDataCrc, expCmd23
+' One test: the flags the init found, cardWarnings() and cardCapabilities(), are the ones the card
+' table records for this card. CW_NO_DATA_CRC is set exactly when the table records a dummy data
+' CRC; CC_CRC_SUPPORTED exactly when it records that the card checks command CRC-7, and then
+' CW_NO_CMD_CRC is clear; CC_CMD23_SUPPORTED exactly when it records CMD23 working in SPI mode.
+' A card the table does not hold, or one with any of those three values recorded as unknown, is
+' NOT RUN.
+'
+' @param bCidOk - TRUE when the CID read succeeded, so cardIdx came from the card's own CID
+' @param cardIdx - The card's table entry, or CARD_UNKNOWN
+' @local warnings - cardWarnings()
+' @local capabilities - cardCapabilities()
+' @local expCmdCrc - The table's command-CRC answer
+' @local expDataCrc - The table's data-CRC answer
+' @local expCmd23 - The table's CMD23 answer
+
+    utils.startTest(@"cardWarnings() and cardCapabilities() carry the flags the card table records for this card")
+    ifnot bCidOk
+        utils.evaluateBool(false, @"flags vs card table (CID was never read)", true)
+        return
+    expCmdCrc := cards.commandCrc(cardIdx)
+    expDataCrc := cards.dataCrc(cardIdx)
+    expCmd23 := cards.cmd23(cardIdx)
+    if cardIdx == cards.CARD_UNKNOWN
+        utils.recordNotRun(@"card not in the card table (unknown CID): its expected flags are unknown")
+        return
+    if expCmdCrc == cards.EXPECT_UNKNOWN OR expDataCrc == cards.EXPECT_UNKNOWN OR expCmd23 == cards.EXPECT_UNKNOWN
+        utils.recordNotRun(@"the card table records one of this card's command-CRC, data-CRC or CMD23 values as unknown")
+        return
+    warnings := sd.cardWarnings()
+    capabilities := sd.cardCapabilities()
+    debug("   warnings ", uhex_byte_(warnings), "  capabilities ", uhex_byte_(capabilities))
+    utils.setCheckCountPerTest((expCmdCrc == cards.EXPECT_YES) ? 4 : 3)
+    utils.evaluateSubValueHex(warnings & sd.CW_NO_DATA_CRC, @"CW_NO_DATA_CRC, set exactly when the table records a dummy data CRC", (expDataCrc == cards.DATA_CRC_DUMMY) ? sd.CW_NO_DATA_CRC : 0)
+    utils.evaluateSubValueHex(capabilities & sd.CC_CRC_SUPPORTED, @"CC_CRC_SUPPORTED, set exactly when the table records command-CRC checking", (expCmdCrc == cards.EXPECT_YES) ? sd.CC_CRC_SUPPORTED : 0)
+    utils.evaluateSubValueHex(capabilities & sd.CC_CMD23_SUPPORTED, @"CC_CMD23_SUPPORTED, set exactly when the table records CMD23 in SPI mode", (expCmd23 == cards.EXPECT_YES) ? sd.CC_CMD23_SUPPORTED : 0)
+    if expCmdCrc == cards.EXPECT_YES
+        utils.evaluateSubValueHex(warnings & sd.CW_NO_CMD_CRC, @"CW_NO_CMD_CRC clear on a card the table records as checking command CRC-7", 0)
+    utils.showSubTestResults()
+
+PRI registerCrc7(pReg, bReadOk, cardIdx, pWhat) | computed
+' The checks of the open test: a 16-byte register (CSD or CID) carries in byte 15 the CRC-7 of its
+' bytes 0-14 in bits 7:1, and a stop bit of 1 in bit 0 (Physical Layer 4.5, 5.2, 5.3). The CRC-7 is
+' computed here (crc7()), not taken from the driver. A register delivered one byte out of place,
+' or with any of its 120 covered bits changed, fails the first check; a byte 15 of $00 fails both.
+' A register that was never read fails; for a card the table does not hold the test is NOT RUN,
+' because whether such a card computes its register CRC-7 at all is unknown.
+'
+' @param pReg - Pointer to the 16 register bytes, as read
+' @param bReadOk - TRUE when the read that filled them succeeded
+' @param cardIdx - The card's table entry, or CARD_UNKNOWN
+' @param pWhat - The register's name, for the report line
+' @local computed - The CRC-7 of bytes 0-14
+
+    ifnot bReadOk
+        utils.evaluateBool(false, @"register CRC-7 (the register was never read)", true)
+        return
+    computed := crc7(pReg, CRC7_COVERED_BYTES)
+    debug("   ", zstr_(pWhat), " byte 15: ", uhex_byte_(BYTE[pReg][15]), "  CRC-7 of bytes 0-14: ", uhex_byte_(computed), " (byte 15 should be ", uhex_byte_((computed << 1) | 1), ")")
+    if cardIdx == cards.CARD_UNKNOWN
+        utils.recordNotRun(@"card not in the card table (unknown CID): whether it computes its register CRC-7 is unknown")
+        return
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValueHex(BYTE[pReg][15] >> 1, @"byte 15 bits 7:1 equal the CRC-7 of bytes 0-14", computed)
+    utils.evaluateSubValue(BYTE[pReg][15] & 1, @"byte 15 bit 0 (stop bit) is 1", 1)
+    utils.showSubTestResults()
+
+PRI crc7(pBytes, length) : crc | idx, bitIdx, feedback
+' The CRC-7 of a byte string, most significant bit first: the remainder of M(x) * x^7 divided by
+' x^7 + x^3 + 1 (Physical Layer 4.5). Over the frame $40 $00 $00 $00 $00 (CMD0) it is $4A.
+'
+' @param pBytes - Pointer to the bytes
+' @param length - How many bytes
+' @returns crc - The 7-bit CRC
+' @local idx - The byte being shifted in
+' @local bitIdx - The bit of it, 7 down to 0
+' @local feedback - The bit leaving the register XOR the bit entering it
+
+    crc := 0
+    repeat idx from 0 to length - 1
+        repeat bitIdx from 7 to 0
+            feedback := ((crc >> 6) ^ (BYTE[pBytes][idx] >> bitIdx)) & 1
+            crc := (crc << 1) & $7F
+            if feedback
+                crc ^= CRC7_POLY
+
+PRI sdscReadTimeoutMs(pCsd) : ms | tenths, unitNs
+' The read timeout an SDSC card's CSD gives: 100 times TAAC (Physical Layer 5.3.2, Table 5-5),
+' clamped to READ_TIMEOUT_SDSC_MIN_MS..READ_TIMEOUT_SDSC_MAX_MS. NSAC is not part of it.
+'
+' @param pCsd - Pointer to the 16 CSD bytes, byte 1 holding TAAC
+' @returns ms - The timeout in milliseconds
+' @local tenths - TAAC's time value times ten (bits 6:3; 0 is reserved)
+' @local unitNs - TAAC's time unit in nanoseconds (bits 2:0)
+
+    tenths := lookupz((BYTE[pCsd + 1] >> 3) & $0F : 0, 10, 12, 13, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 70, 80)
+    unitNs := lookupz(BYTE[pCsd + 1] & $07 : 1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000)
+    ' 100 * TAAC in ms = 100 * (tenths / 10) * unitNs / 1_000_000 = tenths * unitNs / 100_000
+    ms := (tenths * unitNs) / 100_000 #> READ_TIMEOUT_SDSC_MIN_MS <# READ_TIMEOUT_SDSC_MAX_MS
+
+PRI decodeTranSpeed(tranSpeedByte) : hz | timeTenths, unitHz
+' Decode a CSD TRAN_SPEED byte (Physical Layer 5.3.2, Table 5-6) to a rate in Hz.
+' Bits 6:3 are the time value, bits 2:0 the rate unit.
+'
+' @param tranSpeedByte - The TRAN_SPEED byte
+' @returns hz - The rate in Hz, 0 for a reserved value
+' @local timeTenths - The time value times ten
+' @local unitHz - The rate unit in Hz
+
+    case (tranSpeedByte >> 3) & $0F
+        1:  timeTenths := 10
+        2:  timeTenths := 12
+        3:  timeTenths := 13
+        4:  timeTenths := 15
+        5:  timeTenths := 20
+        6:  timeTenths := 25
+        7:  timeTenths := 30
+        8:  timeTenths := 35
+        9:  timeTenths := 40
+        10: timeTenths := 45
+        11: timeTenths := 50
+        12: timeTenths := 55
+        13: timeTenths := 60
+        14: timeTenths := 70
+        15: timeTenths := 80
+        other: timeTenths := 0                                                  ' 0 is reserved
+    case tranSpeedByte & $07
+        0:  unitHz := 100_000
+        1:  unitHz := 1_000_000
+        2:  unitHz := 10_000_000
+        3:  unitHz := 100_000_000
+        other: unitHz := 0                                                      ' reserved
+    hz := timeTenths * (unitHz / 10)
 
 PRI csdSectors(pCsd) : sectorCount | readBlLen, cSize, cSizeMult
 ' Compute the card capacity in 512-byte sectors from the CSD register bytes (Physical Layer 5.3)

@@ -37,6 +37,7 @@ pass=0; fail=0; failed=""; stale_retries=0
 for f in "$ROOT"/diagnostic-tests/*.spin2 \
          "$ROOT"/src/regression-tests/SD_RT_*.spin2 \
          "$ROOT"/src/regression-tests/apparatus/RT_apparatus_*.spin2 \
+         "$ROOT"/src/regression-tests/pending/*_pending.spin2 \
          "$ROOT"/src/EXAMPLES/*.spin2 \
          "$ROOT"/src/UTILS/*.spin2 \
          "$ROOT"/src/DEMO/*.spin2; do

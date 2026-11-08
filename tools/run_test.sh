@@ -21,6 +21,9 @@
 #   5  - Ran to completion and did NOT pass: failure markers in the log, or the log unreadable
 #   64 - Usage or installation error (nothing was compiled or downloaded)
 #
+# Tests the framework marked NOT RUN (the card lacks what they need) change no exit code; the
+# console names them on a line of their own ("<n> not run (test #...)").
+#
 # The verdict -- the marker scan, the hang classification, the completion evidence and the
 # exit code -- is computed by the functions in lib_verdict.sh, so that check_runner_verdicts.sh
 # can feed canned logs through exactly the logic this script uses.
@@ -539,6 +542,14 @@ if [[ -n "$LOG_FILE" ]]; then
         echo -e "${RED}    B = suite silent while the observer ran, C = worker state wiped,${NC}"
         echo -e "${RED}    D = the witness found the observer frozen and stopped it (memory-watch builds).${NC}"
         rv_record_hang "$LOG_FILE"
+    fi
+
+    # NOT RUN TESTS (rv_not_run in lib_verdict.sh): tests the card could not exercise. They
+    # change no exit code, and they are never left unsaid.
+    rv_not_run "$LOG_FILE"
+    if [[ "$RV_NOT_RUN_COUNT" -gt 0 ]]; then
+        echo ""
+        echo -e "${YELLOW}  $(rv_not_run_phrase) -- the card lacks what these tests need: neither passed nor failed, NOT proven on this card${NC}"
     fi
 
     echo ""

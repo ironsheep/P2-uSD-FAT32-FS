@@ -89,6 +89,20 @@
 # Use --stop-on-failure for DETECT-style forensic runs, where the on-card damage
 # left by the failing suite IS the evidence and must not be reformatted away.
 #
+# A HUNG SUITE THAT PLANTS DAMAGE IS ALWAYS FOLLOWED BY A REFORMAT
+# ----------------------------------------------------------------
+# A suite in PLANTS_DAMAGE writes damaged structures (a boot sector, a FAT, a directory
+# entry, FSInfo) raw and puts them back itself. When it hangs or times out, nothing on the
+# card side can put them back, so in continue mode the runner reformats the card before the
+# next suite, whatever --clean-each says, prints a line saying so, and the verdict lists it.
+# Under --stop-on-failure the damage is left as evidence, with the recovery hint.
+#
+# NOT RUN TESTS
+# -------------
+# A test the framework marked NOT RUN (the card lacks what it needs) is neither a pass nor a
+# failure: it changes no row's state and no exit code. The row says "<n> not run", and the
+# verdict lists every NOT RUN test by suite, so a certification states what it did not prove.
+#
 # PREFLIGHT / CLOSING AUDIT
 # -------------------------
 # Before anything writes to the card, a hardware run identifies the card
@@ -346,8 +360,8 @@ while [[ $# -gt 0 ]]; do
             echo "                     attribute hangs, never to certify."
             echo "  --layer <L>        Run only the suites in the given layer(s) of the ladder,"
             echo "                     in the usual order. Comma list allowed: --layer L0,L1"
-            echo "                       L0  card and raw I/O: mount raw_sector multiblock"
-            echo "                           crc_validation crc_diag register speed (and format,"
+            echo "                       L0  card and raw I/O: lifecycle mount raw_sector multiblock"
+            echo "                           crc_validation register speed (and format,"
             echo "                           still only with --include-format)"
             echo "                       L1  single-file filesystem: read_write write_integrity"
             echo "                           file_ops seek timestamp fatchain directory subdir_ops"
@@ -492,6 +506,36 @@ REFORMAT_AFTER=(
     "SD_RT_fatchain_tests"
     "SD_RT_format_tests"
     "SD_RT_fsck_tests"
+)
+
+# Suites that write damaged or patched structures raw, outside any scratch region, and restore
+# them from the card side: a hang or a timeout leaves the damage on the card. After one of them
+# hangs or times out the card is reformatted before the next suite (see the header).
+#   mount        — patches the MBR, the VBR, FSInfo and FAT1 raw, and moves the root directory
+#   format       — formats the card, and writes raw sectors inside the partition
+#   fsck         — plants damaged boot sectors, FATs and directories
+#   fatchain     — writes sector images raw inside the volume
+#   defrag       — writes FAT1, FAT2 and directory sectors raw
+#   multihandle  — writes FSInfo, FAT1 and FAT2 raw and erases an erase block
+#   guard_limb   — zeroes a directory entry's cluster fields raw
+#   file_ops     — writes sector images raw inside the volume
+#   directory    — patches directory entries raw
+#   dirhandle    — writes sector images raw inside the volume
+#   volume       — writes sector images raw inside the volume
+#   write_integrity — rewrites a directory entry's sector raw
+PLANTS_DAMAGE=(
+    "SD_RT_mount_tests"
+    "SD_RT_format_tests"
+    "SD_RT_fsck_tests"
+    "SD_RT_fatchain_tests"
+    "SD_RT_defrag_tests"
+    "SD_RT_multihandle_tests"
+    "SD_RT_guard_limb_tests"
+    "SD_RT_file_ops_tests"
+    "SD_RT_directory_tests"
+    "SD_RT_dirhandle_tests"
+    "SD_RT_volume_tests"
+    "SD_RT_write_integrity_tests"
 )
 
 REFORMAT_COUNT=0
@@ -802,22 +846,20 @@ fi
 # Format: "filename:timeout_secs"
 # Ordered foundational-first so failures in lower layers are caught early.
 
-# Layer 1: Mount/Init
+# Tier 0, in certification order (charter §7.4): the driver's lifecycle, then raw sector and
+# multi-block I/O, card CRC, card registers and SPI speed. None of these mounts a volume.
 SUITES=(
-    "SD_RT_mount_tests.spin2:240"
-)
-
-# Layer 2: Raw I/O (below filesystem)
-SUITES+=(
+    "SD_RT_lifecycle_tests.spin2:120"
     "SD_RT_raw_sector_tests.spin2:120"
     "SD_RT_multiblock_tests.spin2:90"
-)
-
-# Layer 3: Hardware features
-SUITES+=(
+    "SD_RT_crc_validation_tests.spin2:120"
     "SD_RT_register_tests.spin2:120"
     "SD_RT_speed_tests.spin2:120"
-    "SD_RT_crc_diag_tests.spin2:120"
+)
+
+# Tier 1, first silo: mount and volume (format joins it under --include-format)
+SUITES+=(
+    "SD_RT_mount_tests.spin2:240"
 )
 
 # Layer 4: Error handling and recovery
@@ -830,7 +872,6 @@ SUITES+=(
     # 4 freeSpace() scans, a full two-FAT compare and ~25 remounts: 64-81 s measured on the
     # 8 GB and 64 GB cards
     "SD_RT_error_injection_tests.spin2:180"
-    "SD_RT_crc_validation_tests.spin2:120"
     "SD_RT_recovery_tests.spin2:120"
     # Fault injection against the three chain-safety guards, each provoked through its
     # real code path with a paired disarmed control. Layer 4 because a guard that does
@@ -957,8 +998,8 @@ fi
 # fifo is outside the ladder.
 _suite_layer() {   # _suite_layer <suite basename> -> L0..L4, or empty when outside the ladder
     case "$1" in
-        SD_RT_mount_tests|SD_RT_raw_sector_tests|SD_RT_multiblock_tests|SD_RT_crc_validation_tests|\
-        SD_RT_crc_diag_tests|SD_RT_register_tests|SD_RT_speed_tests|SD_RT_format_tests)
+        SD_RT_lifecycle_tests|SD_RT_mount_tests|SD_RT_raw_sector_tests|SD_RT_multiblock_tests|SD_RT_crc_validation_tests|\
+        SD_RT_register_tests|SD_RT_speed_tests|SD_RT_format_tests)
             echo "L0" ;;
         SD_RT_read_write_tests|SD_RT_write_integrity_tests|SD_RT_file_ops_tests|SD_RT_seek_tests|\
         SD_RT_timestamp_tests|SD_RT_fatchain_tests|SD_RT_directory_tests|SD_RT_subdir_ops_tests|\
@@ -1250,7 +1291,9 @@ if [[ "$COMPILE_ONLY" != true ]]; then
             if [[ "$CLEAN_EACH" == true ]] || _in_list "$ceil_base" "${REFORMAT_BEFORE[@]}"; then
                 CEIL_REFORMATS=$(( CEIL_REFORMATS + 1 ))
             fi
-            _in_list "$ceil_base" "${REFORMAT_AFTER[@]}" && CEIL_REFORMATS=$(( CEIL_REFORMATS + 1 ))
+            if _in_list "$ceil_base" "${REFORMAT_AFTER[@]}" || _in_list "$ceil_base" "${PLANTS_DAMAGE[@]}"; then
+                CEIL_REFORMATS=$(( CEIL_REFORMATS + 1 ))
+            fi
         fi
         [[ "$AUDIT_EACH" == true ]] && CEIL_AUDITS=$(( CEIL_AUDITS + 1 ))
     done
@@ -1650,6 +1693,8 @@ declare -a FAILED_SUITES=()
 declare -a INFRA_SUITES=()
 declare -a AUDIT_FAILED_SUITES=()   # suites whose own tests may have passed, but the card audit after them did not
 declare -a HANG_LINES=()            # "<suite>: <HANG SIGNATURE payload>" for every suite that hung
+declare -a NOT_RUN_LINES=()         # "<suite>: <n> not run (test #...)" for every suite that marked tests NOT RUN
+declare -a PLANTED_REFORMATS=()     # "<suite> (<why>)" for every reformat forced by a hung suite that plants damage
 # Suites that RAN and produced a result while pnut-term-ts exited non-zero. Not failures,
 # not infra -- reported separately so a flaky terminal is visible without contaminating
 # either tally. See run_test.sh's exit 4.
@@ -1812,6 +1857,18 @@ for i in "${!SUITES[@]}"; do
     if [[ -n "$RR_HANG_LINE" ]]; then
         HANG_LINES+=("$RR_HANG_LINE")
     fi
+    if [[ -n "$RR_NOT_RUN_LINE" ]]; then
+        NOT_RUN_LINES+=("$RR_NOT_RUN_LINE")
+    fi
+    # Kept apart from the row's reason, which an audit below may extend.
+    SUITE_NOT_RUN_NOTE="${RR_NOT_RUN_NOTE:+  [$RR_NOT_RUN_NOTE]}"
+    # A hang or a timeout in a suite that plants damage: the damage is still on the card.
+    PLANTED_HANG=false
+    if _in_list "$BASENAME" "${PLANTS_DAMAGE[@]}" && [[ -n "$HANG_SIG" || "$RUN_EXIT" -eq 3 ]]; then
+        PLANTED_HANG=true
+        PLANTED_WHY="${HANG_SIG:+HANG ${HANG_SIG%% last_*}}"
+        PLANTED_WHY="${PLANTED_WHY:-timeout}"
+    fi
 
     # Capture the per-suite worker-stack watermark line (emitted by isp_rt_utilities
     # beside the totals). Absence is NOT a failure here — a suite that died before its
@@ -1909,25 +1966,42 @@ for i in "${!SUITES[@]}"; do
             INFRA_SUITES+=("$BASENAME")
             ;;
         fail)
-            printf "  ${RED}[%2d/%d] %-38s %4d pass, %3d fail  [%3ds]%s%s${NC}\n" \
+            printf "  ${RED}[%2d/%d] %-38s %4d pass, %3d fail  [%3ds]%s%s%s${NC}\n" \
                 "$SUITE_NUM" "$TOTAL_SUITES" "$BASENAME" "$SUITE_PASS" "$SUITE_FAIL" "$ELAPSED" "$RETRY_NOTE" \
-                "${SUITE_REASON:+  ($SUITE_REASON)}"
+                "$SUITE_NOT_RUN_NOTE" "${SUITE_REASON:+  ($SUITE_REASON)}"
             FAILED_SUITE="$BASENAME"
             FAILED_SUITES+=("$BASENAME")
             ;;
         *)
-            printf "  ${GREEN}[%2d/%d]${NC} %-38s %4d pass, %3d fail  [%3ds]%s\n" \
-                "$SUITE_NUM" "$TOTAL_SUITES" "$BASENAME" "$SUITE_PASS" "$SUITE_FAIL" "$ELAPSED" "$RETRY_NOTE"
+            printf "  ${GREEN}[%2d/%d]${NC} %-38s %4d pass, %3d fail  [%3ds]%s%s\n" \
+                "$SUITE_NUM" "$TOTAL_SUITES" "$BASENAME" "$SUITE_PASS" "$SUITE_FAIL" "$ELAPSED" "$RETRY_NOTE" \
+                "$SUITE_NOT_RUN_NOTE"
             ;;
     esac
 
     # --stop-on-failure: halt here and preserve the on-card evidence that
     # explains the failure (deliberately NO reformat).
     if [[ "$SUITE_STATE" != "ok" && "$STOP_ON_FAILURE" == true ]]; then
-        if _in_list "$BASENAME" "${REFORMAT_AFTER[@]}"; then
+        if _in_list "$BASENAME" "${REFORMAT_AFTER[@]}" || [[ "$PLANTED_HANG" == true ]]; then
             CARD_LEFT_DIRTY=true
         fi
         break
+    fi
+
+    # A suite that plants damage hung or timed out, so the damage it planted is still on the
+    # card and nothing on the card side can put it back: reformat before the next suite,
+    # whatever --clean-each says, and say so. The reformat below for REFORMAT_AFTER then has
+    # nothing left to do.
+    if [[ "$REFORMAT" == true && "$PLANTED_HANG" == true ]]; then
+        echo -e "  ${YELLOW}$BASENAME ended in ${PLANTED_WHY} with the damage it plants still on the card — reformatting before the next suite${NC}"
+        if ! _reformat_card "after $BASENAME (${PLANTED_WHY})"; then
+            REFORMAT_FAILED=true
+            break
+        fi
+        PLANTED_REFORMATS+=("$BASENAME (${PLANTED_WHY})")
+        CARD_IS_FRESH=true
+    elif [[ "$PLANTED_HANG" == true ]]; then
+        echo -e "  ${YELLOW}$BASENAME ended in ${PLANTED_WHY} with the damage it plants still on the card — NOT reformatted (--no-reformat); later suites run on it${NC}"
     fi
 
     # Default (continue) mode: return the card to a clean baseline after a
@@ -1937,7 +2011,7 @@ for i in "${!SUITES[@]}"; do
     # reformats, because the run has to keep going and a damaged card would
     # cascade the failure into every suite after it. Forensics on a failed
     # destructive suite need --stop-on-failure.
-    if [[ "$REFORMAT" == true && "$SUITE_STATE" != "ok" ]] && _in_list "$BASENAME" "${REFORMAT_AFTER[@]}"; then
+    if [[ "$REFORMAT" == true && "$SUITE_STATE" != "ok" && "$PLANTED_HANG" != true ]] && _in_list "$BASENAME" "${REFORMAT_AFTER[@]}"; then
         if ! _reformat_card "after $BASENAME"; then
             REFORMAT_FAILED=true
             break

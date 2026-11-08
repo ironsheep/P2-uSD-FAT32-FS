@@ -1,0 +1,168 @@
+'' =================================================================================================
+''
+''   File....... RT_apparatus_notrun.spin2
+''   Purpose.... Apparatus probe: recordNotRun() marks the open test NOT RUN, which scores neither
+''               a pass nor a failure, keeps the count check exact, and is listed before the
+''               totals; and a test that ran, or scores after it was marked, cannot hide behind it
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... 08 NOV 2026
+''
+'' =================================================================================================
+''
+'' A PROBE, NOT A SUITE. Eight tests. Tests 2, 6, 7 and 8 are marked NOT RUN in both builds;
+'' tests 1 and 3 pass in both.
+''
+'' Built with -D CONTROL every test is used as recordNotRun() means it to be: the run passes with
+'' four NOT RUN tests listed, no BAD TEST COUNTS, and totals of eight tests, four passes and no
+'' failure. That is the proof that NOT RUN scores neither way and never fails a run.
+''
+'' Built as it stands, tests 4 to 8 misuse it, and each misuse must be caught:
+''   4  scores a pass, then is marked NOT RUN: refused, and the pass moves to the failures
+''   5  runs two sub-checks, then is marked NOT RUN: refused, and its record scores a failure
+''   6  is marked NOT RUN twice: the second mark is refused, and the test becomes a failure
+''   7  is marked NOT RUN, then scores a pass: a surplus score, which BAD TEST COUNTS reports
+''   8  breaks its buffer guard, which marks it to fail, then is marked NOT RUN: refused, and the
+''      test scores its one failure, naming the broken guard (the control leaves the guard
+''      intact, so the mark is accepted and the test is listed)
+'' Its log is judged against RT_apparatus_notrun.expect, the control's against
+'' RT_apparatus_notrun.control.expect, by tools/run_apparatus.sh.
+''
+'' No SD card is touched and no driver is declared.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 350_000_000
+
+     ' The observer (cog 0) and the probe body (cog 1) print; no other cog is started.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin, moved off P63 as every suite moves it (see the suites).
+     DEBUG_PIN_RX    = 54
+
+     DEBUG_BAUD      = 2_000_000
+
+     SUITE_STACK_LONGS = 1024
+
+     POKE_OFFSET     = 3                                ' the guard byte test 8 overwrites
+     POKE_VALUE      = $5A                              ' anything but the guard byte $CC
+
+OBJ
+    utils : "isp_rt_utilities"
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+DAT { probe cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack: it is isp_stack_check's guard long.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+DAT { test 8's guard zone }
+
+    guardZone       BYTE    0[utils.GUARD_SIZE]
+
+DAT { reasons }
+
+    reasonLacks     BYTE    "the card under test lacks the capability this test needs", 0
+    reasonAgain     BYTE    "a second NOT RUN mark for the same test", 0
+
+PUB go() | suiteCog
+'' Probe entry point: cog 0 launches the body on cog 1, watches it, prints the totals and
+'' END_SESSION, exactly as a suite does.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)       ' 0: no driver
+
+    utils.ShowTestEndCounts(0, 0)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody()
+' Runs on cog 1. The done flag is set here so an early return still reaches it.
+
+    runTests()
+    suite_done := 1
+
+PRI runTests()
+' The cases, in the order the .expect files number them.
+
+    utils.startTestGroup(@"NOT RUN")
+
+    utils.startTest(@"scores once (must pass)")
+    utils.recordPass()
+
+    utils.startTest(@"marked NOT RUN (must score neither way and be listed)")
+    utils.recordNotRun(@reasonLacks)
+
+    utils.startTest(@"scores once after a NOT RUN test (must pass)")
+    utils.recordPass()
+
+    utils.startTest(@"scores a pass, then is marked NOT RUN (must FAIL; control: must pass)")
+    utils.recordPass()
+#ifndef CONTROL
+    utils.recordNotRun(@reasonLacks)
+#endif
+
+    utils.startTest(@"runs two sub-checks, then is marked NOT RUN (must FAIL; control: must pass)")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubBool(TRUE, @"first sub-check", TRUE)
+    utils.evaluateSubBool(TRUE, @"second sub-check", TRUE)
+#ifndef CONTROL
+    utils.recordNotRun(@reasonLacks)
+#endif
+    utils.showSubTestResults()
+
+    utils.startTest(@"marked NOT RUN twice (must FAIL; control: marked once, listed)")
+    utils.recordNotRun(@reasonLacks)
+#ifndef CONTROL
+    utils.recordNotRun(@reasonAgain)
+#endif
+
+    utils.startTest(@"marked NOT RUN, then scores (must be counted: one surplus score; control: listed)")
+    utils.recordNotRun(@reasonLacks)
+#ifndef CONTROL
+    utils.recordPass()
+#endif
+
+    utils.startTest(@"its guard breaks, then it is marked NOT RUN (must FAIL; control: guard intact, listed)")
+    utils.initGuard(@guardZone)
+#ifndef CONTROL
+    BYTE[@guardZone][POKE_OFFSET] := POKE_VALUE
+#endif
+    utils.checkGuard(@guardZone, @"guard poked before the NOT RUN mark")
+    utils.recordNotRun(@reasonLacks)
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

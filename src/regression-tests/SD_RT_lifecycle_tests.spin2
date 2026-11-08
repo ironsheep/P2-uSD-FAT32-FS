@@ -1,0 +1,877 @@
+'' =================================================================================================
+''
+''   File....... SD_RT_lifecycle_tests.spin2
+''   Purpose.... The driver's lifecycle and identity: start(), stop(), the version and feature reports
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... NOV 2026
+''   Updated.... 8 NOV 2026
+''
+'' =================================================================================================
+''
+'' The lowest suite in the sweep: every other suite starts and stops the driver, so these calls
+'' are proven first.
+''
+'' Tests:
+''   - driverVersion() and driverVersionString() report the release this suite names
+''   - null() and compiledFeatures() are pure, and compiledFeatures() names exactly the features
+''     this build compiled
+''   - start() refuses every clause of a bad pin geometry, a lock pool with no free lock and a
+''     chip with no free cog, each with its own code, and launches no worker; a data pin exactly
+''     3 from SCK, on either side, is accepted, and one 4 from it is refused
+''   - start() from a stopped driver launches the worker on its mapped cog and takes one lock;
+''     start() on a running driver returns the worker's cog without checking the pins again
+''   - stop() with nothing started returns SUCCESS; stop() halts the worker, gives back its lock
+''     and clears the driver's state, so the next initCardOnly() starts a new worker; stop() of a
+''     raw session returns SUCCESS and not the result of the CMD59(0) that hands the card back,
+''     and when the card takes that CMD59(0), commandCRCChecking() reads FALSE afterwards
+''   - unmount() in RAW mode returns SUCCESS and writes nothing
+''
+'' stop()'s other clause, that it returns the status of its final unmount, needs a mounted volume
+'' and is the mount silo's (pending/mount_silo_pending.spin2), and so is the refusal of a
+'' filesystem call after a RAW-mode unmount.
+''
+'' Every check of ERROR() is armed first: a call before it leaves a code the call under test must
+'' replace, and that code is read back as a precondition.
+''
+'' What the card is known to do comes from the card table (isp_rt_cards), keyed by the card's
+'' CID. A limb that needs it is NOT RUN only where the table holds no answer; on a card the table
+'' knows, a limb that cannot run is a failure.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 350_000_000
+
+     ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
+     ' so a cog outside it neither prints nor takes the debug interrupt. This file's printing
+     ' cogs are the observer (cog 0) and the suite (cog 1). The cogs it occupies to leave none
+     ' free never print, and the driver's worker (cog 2) is never in the mask.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin, and the pin it holds the clock frequency on between debug
+     ' interrupts. The default (P63) is the bus monitor's SCK lane, so it moves to P54. P54 must
+     ' be free on the board: P55-P63 observe the SD bus, so P54 is the highest pin outside its
+     ' reach. Nothing here configures or drives it.
+     DEBUG_PIN_RX    = 54
+
+     ' SD card pin assignments
+     ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
+     ' to use the external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+#else
+     SD_CS   = 60
+     SD_MOSI = 59
+     SD_MISO = 58
+     SD_SCK  = 61
+#endif
+
+     ' The pin group the pin probes name, P32-P39, with either socket. The bench has never wired
+     ' it: no socket, harness or adapter uses it. The probes at exactly +/-3 from SCK are accepted
+     ' and briefly drive these pins, so the group must be one nothing is attached to.
+     PROBE_BASE = 32
+
+     ' The release this suite certifies, written here by hand and not read from the driver: a
+     ' version accessor that disagreed with the release would mislabel every figure stamped with
+     ' it, and comparing the accessor with the driver's own constants cannot see that.
+     EXPECTED_MAJOR           = 1
+     EXPECTED_MINOR           = 8
+     EXPECTED_PATCH           = 0
+
+     ' The features this suite compiles in, written here by hand and not built from the driver's
+     ' SD_FEAT_* constants: bit 2 raw access, bit 3 the register reads, bit 8 the test hooks and
+     ' bit 9 the stack check (the driver's CON: SD_FEAT_RAW = 1 << 2, SD_FEAT_REGISTERS = 1 << 3,
+     ' SD_FEAT_TEST_HOOKS = 1 << 8, SD_FEAT_STACK_CHECK = 1 << 9)
+     EXPECTED_FEATURES        = %0011_0000_1100
+
+     ' The hardware locks there are, and the cogs occupied so that none is free: every cog from
+     ' the worker's to the last, while the observer (cog 0) and the suite (cog 1) run
+     LOCK_COUNT               = 16
+     OCCUPIER_FIRST_COG       = 2
+     OCCUPIER_LAST_COG        = 7
+     OCCUPIER_COGS            = OCCUPIER_LAST_COG - OCCUPIER_FIRST_COG + 1
+     OCCUPIER_STACK_LONGS     = 32
+
+     ' A pin number above 63: refused as a pin geometry
+     PIN_PAST_LAST            = 64
+     PIN_GROUP_STEP           = 64
+
+     ' The pin set every probe that can be placed anywhere uses: a pin group with nothing
+     ' attached on the rig (PROBE_BASE), so a probe a defect accepted would drive only unattached
+     ' pins. FREE_FAR is five from FREE_SCK, out of the selector's reach; a CS above 63 is
+     ' FREE_CS one pin group up.
+     FREE_CS                  = PROBE_BASE + 4
+     FREE_MOSI                = PROBE_BASE + 3
+     FREE_MISO                = PROBE_BASE + 2
+     FREE_SCK                 = PROBE_BASE + 5
+     FREE_FAR                 = FREE_SCK - 5
+
+     ' The reach boundary on both sides of FREE_SCK: a data pin 3 from SCK is the farthest the
+     ' smart-pin selector reaches, and one 4 from it is the nearest it cannot
+     FREE_BELOW_3             = FREE_SCK - 3
+     FREE_ABOVE_3             = FREE_SCK + 3
+     FREE_BELOW_4             = FREE_SCK - 4
+     FREE_ABOVE_4             = FREE_SCK + 4
+
+     ' The negative-pin probes. A negative pin is refused because, read unsigned, it is above 63;
+     ' each probe keeps the other pins within reach of SCK, so only that clause refuses it. A
+     ' negative data pin or SCK can be within 3 of SCK only with SCK, MOSI and MISO at the bottom of
+     ' the pin range (LOW_*). Every probe is refused before any pin is driven.
+     NEG_PIN                  = -1
+     LOW_SCK                  = 1
+     LOW_DATA_A               = 1
+     LOW_DATA_B               = 2
+
+     ' The pin set the probes that must sit at the top of the pin range start from, in every
+     ' build. A data pin above 63 is within 3 of SCK only when SCK is 61 or higher, and an SCK
+     ' above 63 is within 3 of its data pins only when both are 61 or higher; only then is the
+     ' probe refused by the above-63 clause alone. HIGH_SCK_MOSI and HIGH_SCK_MISO are the data
+     ' pins of the SCK-above-63 probe: 3 and 1 below PIN_PAST_LAST, and not P62, the debugger's
+     ' transmit pin. Every probe is refused before any pin is driven, and startRefused() stops a
+     ' worker a defect started before anything is scored.
+     HIGH_CS                  = 60
+     HIGH_MOSI                = 59
+     HIGH_MISO                = 58
+     HIGH_SCK                 = 61
+     HIGH_SCK_MOSI            = PIN_PAST_LAST - 3
+     HIGH_SCK_MISO            = PIN_PAST_LAST - 1
+
+     ' The sectors the RAW-mode unmount test reads before and after the unmount: FAT1's first
+     ' sector, FAT2's first sector, the root directory's first sector, the FSInfo sector, the MBR
+     ' (LBA 0), the boot sector and the backup boot sector
+     WATCHED_SECTORS          = 7
+     WATCH_FAT1               = 0
+     WATCH_FAT2               = 1
+     WATCH_ROOT               = 2
+     WATCH_FSINFO             = 3
+     WATCH_MBR                = 4
+     WATCH_BOOT               = 5
+     WATCH_BACKUP_BOOT        = 6
+     BPB_FSINFO               = $30                     ' WORD: the FSInfo sector, relative to the boot sector
+     BPB_BACKUP_BOOT          = $32                     ' WORD: the backup boot sector, relative to the boot sector
+     FAT32_CELL_MASK          = $0FFF_FFFF
+     FIRST_DATA_CLUSTER       = 2
+
+     CID_BYTES                = 16
+
+' Exactly these features, so compiledFeatures() has one known answer: raw access (the card is
+' initialized raw), the register reads (the card's CID, for the card table), the hooks (the
+' CMD59 refusal), and the stack check every suite builds with.
+#ifdef __SPINTOOLS__
+#define SD_INCLUDE_RAW
+#define SD_INCLUDE_REGISTERS
+#define SD_INCLUDE_TEST_HOOKS
+#define SD_INCLUDE_STACK_CHECK
+#elseifdef __FLEXSPIN__
+#define SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_RAW
+#define SD_INCLUDE_REGISTERS
+#pragma exportdef SD_INCLUDE_REGISTERS
+#define SD_INCLUDE_TEST_HOOKS
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+#define SD_INCLUDE_STACK_CHECK
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+#else
+#pragma exportdef SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_REGISTERS
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+    cards : "isp_rt_cards"                      ' what each catalog card is known to support, by CID
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+DAT
+
+' The LONG tables first, so each starts on a long boundary
+watchedLba      LONG    0[WATCHED_SECTORS]
+heldLocks       LONG    0[LOCK_COUNT]
+occupyStacks    LONG    0[OCCUPIER_COGS * OCCUPIER_STACK_LONGS]
+cardIdx         LONG    0                               ' the card's entry in the card table, cards.CARD_UNKNOWN when it has none
+
+expectedVersion BYTE    "1.8.0", 0                      ' EXPECTED_MAJOR.EXPECTED_MINOR.EXPECTED_PATCH as text
+sectorBuffer    BYTE    0[512]                          ' raw reads: the refused one after stop(), the boot records, the watched sectors after the unmount
+sectorBuffer_guard BYTE 0[16]
+watchedSaved    BYTE    0[WATCHED_SECTORS * 512]        ' the watched sectors as read before the RAW-mode unmount
+watchedSaved_guard BYTE 0[16]
+cardCid         BYTE    0[CID_BYTES]                    ' the CID the card table is looked up by
+cardCid_guard   BYTE    0[16]
+crcStopTitle    BYTE    "stop() of a raw session returns SUCCESS, not the refusal of the CMD59(0) that hands the card back", 0
+crcTakenTitle   BYTE    "stop() of a raw session whose card takes the CMD59(0) leaves commandCRCChecking() FALSE", 0
+                ALIGNL                                  ' the suite cog's stack, in the DAT block below, starts on a long boundary
+
+CON { suite cog }
+
+  ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
+  ' is the measurement, and a stack sized before anyone has measured one would report
+  ' saturation (a floor) rather than a peak. Size this DOWN from real watermarks once a
+  ' full sweep has reported them -- never up from a guess.
+  SUITE_STACK_LONGS = 1024
+
+DAT { suite cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
+' memory, not ours: prepStackForCheck() writes its sentinel one long past the end of the
+' stack, and that is how an overflow is detected at all. Put anything between them and the
+' guard lands on that variable instead, turning the overflow detector into a detector of
+' its own corruption.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+PUB go() | suiteCog
+'' Entry point. Cog 0 does NOT run the tests -- it launches them and watches.
+''
+'' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody() | status
+' Runs on the launched cog. The done flag is set HERE so that an early return inside the body
+' still tells the observer the suite finished instead of leaving it to time out. runTests()
+' leaves a raw session running, so E_NOT_MOUNTED from the unmount is a failure: the worker had
+' stopped.
+
+    runTests()
+    status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
+    suite_done := 1
+
+PRI runTests() | vMajor, vMinor, vPatch, status
+'' The lifecycle and identity tests, in the order they need the driver: identity and the
+'' start() refusals with nothing started, then the running-driver and stop() tests, then the
+'' RAW-mode unmount. Ends with a raw session running.
+
+    debug(" ")
+    debug("==============================================")
+    debug("  Lifecycle and identity tests")
+    debug("==============================================")
+
+    ' ----------------------------------
+    ' Driver identity
+    ' ----------------------------------
+    ' Before any card is touched: these are core methods that must answer in every build. Every
+    ' performance figure in the card catalog is stamped with what driverVersionString() returns.
+    utils.startTestGroup(@"Driver identity")
+
+    utils.startTest(@"driverVersion() reports the release this suite certifies")
+    vMajor, vMinor, vPatch := sd.driverVersion()
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubValue(vMajor, @"major", EXPECTED_MAJOR)
+    utils.evaluateSubValue(vMinor, @"minor", EXPECTED_MINOR)
+    utils.evaluateSubValue(vPatch, @"patch", EXPECTED_PATCH)
+    utils.showSubTestResults()
+
+    utils.startTest(@"driverVersionString() returns the release this suite certifies as M.m.p")
+    utils.evaluateStringMatch(sd.driverVersionString(), @"driverVersionString()", @expectedVersion)
+
+    ' null() and compiledFeatures() send no command, so they must leave this cog's ERROR() slot
+    ' as the call before them left it. A refused initCardOnly() puts E_BAD_PIN_CONFIG there first.
+    utils.startTest(@"null() and compiledFeatures() leave ERROR() alone, and compiledFeatures() names this build's features")
+    utils.setCheckCountPerTest(3)
+    sd.initCardOnly(FREE_CS, FREE_FAR, FREE_MISO, FREE_SCK)
+    sd.null()
+    utils.evaluateSubValue(sd.ERROR(), @"ERROR() after null()", sd.E_BAD_PIN_CONFIG)
+    utils.evaluateSubValueHex(sd.compiledFeatures(), @"compiledFeatures(): RAW, REGISTERS, TEST_HOOKS and STACK_CHECK, nothing else (the suite's literal)", EXPECTED_FEATURES)
+    utils.evaluateSubValue(sd.ERROR(), @"ERROR() after compiledFeatures()", sd.E_BAD_PIN_CONFIG)
+    utils.showSubTestResults()
+
+    ' ----------------------------------
+    ' start() refusals, from a stopped driver
+    ' ----------------------------------
+    utils.startTestGroup(@"start() refusals")
+    startBadPins()
+    startReachBoundaryAccepted()
+    startNoLock()
+    startNoCog()
+    stopNothingStarted()
+
+    ' ----------------------------------
+    ' A running driver, and stop()
+    ' ----------------------------------
+    utils.startTestGroup(@"A running driver, and stop()")
+    startFromStopped()
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: initialize the card raw (initCardOnly)")
+        return
+    findCardInTable()
+    startWhileRunning()
+    stopReleases()
+    ifnot initAfterStop()
+        return
+    ifnot stopCrcRestore()
+        return
+
+    ' ----------------------------------
+    ' unmount() in RAW mode
+    ' ----------------------------------
+    utils.startTestGroup(@"unmount() in RAW mode")
+    unmountInRawWritesNothing()
+    debug(" ")
+
+PRI startBadPins()
+' One test: with no worker running, start() refuses each clause of a bad pin geometry with
+' E_BAD_PIN_CONFIG, writes it to ERROR(), and launches no worker. Each pin is probed on its own:
+' MOSI and MISO each 4 from SCK, below it and above it, with the other data pin in reach; SCK,
+' CS, MOSI and MISO each above 63, and each negative, with the other pins in reach so that only
+' the above-63 clause refuses it (a negative pin read unsigned is above 63). The reach probes and
+' the CS probes name pins of the unattached group (FREE_*); the SCK, MOSI and MISO above-63
+' probes can only be placed at the top of the pin range (HIGH_*), and their negative probes at
+' its bottom (LOW_*).
+
+    utils.startTest(@"start() refuses every clause of a bad pin geometry with E_BAD_PIN_CONFIG and launches no worker")
+    utils.setCheckCountPerTest(48)
+    startRefused(FREE_CS, FREE_BELOW_4, FREE_MISO, FREE_SCK, @"start() with MOSI 4 pins below SCK")
+    startRefused(FREE_CS, FREE_ABOVE_4, FREE_MISO, FREE_SCK, @"start() with MOSI 4 pins above SCK")
+    startRefused(FREE_CS, FREE_MOSI, FREE_BELOW_4, FREE_SCK, @"start() with MISO 4 pins below SCK")
+    startRefused(FREE_CS, FREE_MOSI, FREE_ABOVE_4, FREE_SCK, @"start() with MISO 4 pins above SCK")
+    startRefused(HIGH_CS, HIGH_SCK_MOSI, HIGH_SCK_MISO, PIN_PAST_LAST, @"start() with SCK above pin 63, within 3 of MOSI and MISO")
+    startRefused(FREE_CS + PIN_GROUP_STEP, FREE_MOSI, FREE_MISO, FREE_SCK, @"start() with CS above pin 63")
+    startRefused(HIGH_CS, PIN_PAST_LAST, HIGH_MISO, HIGH_SCK, @"start() with MOSI above pin 63, within 3 of SCK")
+    startRefused(HIGH_CS, HIGH_MOSI, PIN_PAST_LAST, HIGH_SCK, @"start() with MISO above pin 63, within 3 of SCK")
+    startRefused(NEG_PIN, FREE_MOSI, FREE_MISO, FREE_SCK, @"start() with CS negative")
+    startRefused(FREE_CS, LOW_DATA_A, LOW_DATA_B, NEG_PIN, @"start() with SCK negative, within 3 of MOSI and MISO")
+    startRefused(FREE_CS, NEG_PIN, LOW_DATA_B, LOW_SCK, @"start() with MOSI negative, within 3 of SCK")
+    startRefused(FREE_CS, LOW_DATA_B, NEG_PIN, LOW_SCK, @"start() with MISO negative, within 3 of SCK")
+    utils.showSubTestResults()
+
+PRI startRefused(_cs, _mosi, _miso, _sck, pWhat) | armErr, status, errCode, worker
+' Four sub-checks: with ERROR() first reset to SUCCESS, start() with this pin set returns
+' E_BAD_PIN_CONFIG, ERROR() reads the same, and no worker runs straight after the call. stop()
+' with nothing started writes SUCCESS to ERROR() (stopNothingStarted() proves it), and that
+' SUCCESS is read back, so the code read afterwards was written by this refusal. A start() that
+' launched a worker is stopped before anything is scored.
+'
+' @param _cs - CS pin of the probe
+' @param _mosi - MOSI pin of the probe
+' @param _miso - MISO pin of the probe
+' @param _sck - SCK pin of the probe
+' @param pWhat - What the probe is, as the status sub-check's message
+' @local armErr - ERROR() after the stop() that resets it
+' @local status - start()'s return
+' @local errCode - ERROR() straight after it
+' @local worker - cogchk() of the worker's cog straight after it (0 = stopped)
+
+    sd.stop()
+    armErr := sd.ERROR()
+    status := sd.start(_cs, _mosi, _miso, _sck)
+    errCode := sd.ERROR()
+    worker := cogchk(utils.COG_WORKER)
+    if status >= 0 OR worker <> 0
+        sd.stop()
+    debug("   ", zstr_(pWhat), ": ", sdec_(status), ", ERROR() ", sdec_(errCode), ", worker ", sdec_(worker))
+    utils.evaluateSubValue(armErr, @"ERROR() reads SUCCESS before the probe (precondition)", sd.SUCCESS)
+    utils.evaluateSubValue(status, pWhat, sd.E_BAD_PIN_CONFIG)
+    utils.evaluateSubValue(errCode, @"ERROR() after it", sd.E_BAD_PIN_CONFIG)
+    utils.evaluateSubValue(worker, @"the worker's cog is running after it (0 = stopped)", 0)
+
+PRI startReachBoundaryAccepted()
+' One test: with no worker running, start() accepts a data pin exactly 3 from SCK, the farthest
+' the smart-pin selector reaches, on both sides of SCK: MOSI 3 below and MISO 3 above, then MOSI
+' 3 above and MISO 3 below. Each launches the worker on its mapped cog and writes SUCCESS to
+' ERROR(), and is then stopped. The pins are those of the unattached group, which the worker
+' only sets to their idle levels until it is stopped.
+
+    utils.startTest(@"start() accepts a data pin exactly 3 from SCK, below it and above it")
+    utils.setCheckCountPerTest(10)
+    startAccepted(FREE_CS, FREE_BELOW_3, FREE_ABOVE_3, FREE_SCK, @"start() with MOSI 3 below SCK and MISO 3 above it")
+    startAccepted(FREE_CS, FREE_ABOVE_3, FREE_BELOW_3, FREE_SCK, @"start() with MOSI 3 above SCK and MISO 3 below it")
+    utils.showSubTestResults()
+
+PRI startAccepted(_cs, _mosi, _miso, _sck, pWhat) | armErr, workerCog, errCode, worker, stopStatus
+' Five sub-checks: with ERROR() first left at E_BAD_PIN_CONFIG by a refused start(), start() with
+' this pin set returns the worker's mapped cog, ERROR() reads SUCCESS and the worker runs; the
+' stop() after it returns SUCCESS and halts it.
+'
+' @param _cs - CS pin of the probe
+' @param _mosi - MOSI pin of the probe
+' @param _miso - MISO pin of the probe
+' @param _sck - SCK pin of the probe
+' @param pWhat - What the probe is, as the status sub-check's message
+' @local armErr - ERROR() after the refused start()
+' @local workerCog - start()'s return
+' @local errCode - ERROR() straight after it
+' @local worker - cogchk() of the worker's cog straight after it
+' @local stopStatus - The stop()'s return
+
+    sd.stop()
+    sd.start(FREE_CS, FREE_FAR, FREE_MISO, FREE_SCK)
+    armErr := sd.ERROR()
+    workerCog := sd.start(_cs, _mosi, _miso, _sck)
+    errCode := sd.ERROR()
+    worker := cogchk(utils.COG_WORKER)
+    stopStatus := sd.stop()
+    debug("   ", zstr_(pWhat), ": ", sdec_(workerCog), ", ERROR() ", sdec_(errCode), ", worker ", sdec_(worker), "; stop() ", sdec_(stopStatus))
+    utils.evaluateSubValue(armErr, @"a refused start() left E_BAD_PIN_CONFIG in ERROR() (precondition)", sd.E_BAD_PIN_CONFIG)
+    utils.evaluateSubValue(workerCog, pWhat, utils.COG_WORKER)
+    utils.evaluateSubValue(errCode, @"ERROR() after it", sd.SUCCESS)
+    utils.evaluateSubBool(worker <> 0, @"the worker's cog is running", true)
+    utils.evaluateSubBool(stopStatus == sd.SUCCESS AND cogchk(utils.COG_WORKER) == 0, @"stop() returns SUCCESS and halts it", true)
+
+PRI startNoLock() | armErr, held, status, errCode
+' One test: with every free hardware lock held by this cog, start() returns E_NO_LOCK, ERROR()
+' says the same, and no worker is launched. A refused start() first leaves E_BAD_PIN_CONFIG in
+' ERROR(), and that is checked, so the E_NO_LOCK read afterwards was written by this call. A
+' start() that launched one anyway is stopped, and the locks are given back, before anything is
+' scored.
+
+    utils.startTest(@"start() returns E_NO_LOCK while every lock is held, and launches no worker")
+    utils.setCheckCountPerTest(5)
+    sd.start(FREE_CS, FREE_FAR, FREE_MISO, FREE_SCK)
+    armErr := sd.ERROR()
+    held := holdAllLocks()
+    status := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    errCode := sd.ERROR()
+    if status >= 0
+        sd.stop()
+    releaseLocks(held)
+    debug("   locks held for the call: ", udec_(held), "; start() ", sdec_(status), ", ERROR() ", sdec_(errCode))
+    utils.evaluateSubValue(armErr, @"a refused start() left E_BAD_PIN_CONFIG in ERROR() (precondition)", sd.E_BAD_PIN_CONFIG)
+    utils.evaluateSubBool(held > 0, @"at least one lock was free to hold, and every free one is held (precondition)", true)
+    utils.evaluateSubValue(status, @"start() with no lock free", sd.E_NO_LOCK)
+    utils.evaluateSubValue(errCode, @"ERROR() after it", sd.E_NO_LOCK)
+    utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is running (0 = stopped)", 0)
+    utils.showSubTestResults()
+
+PRI startNoCog() | armErr, occupied, freeBefore, freeAfter, status, errCode, bAllBusy, cogNum
+' One test: with every cog occupied, start() returns E_NO_COG, ERROR() says the same, and the
+' lock it took is given back: as many locks are free after the refusal as before it. A refused
+' start() first leaves E_BAD_PIN_CONFIG in ERROR(), and that is checked, so the E_NO_COG read
+' afterwards was written by this call. A start() that launched a worker anyway is stopped, and
+' the occupiers are stopped, before anything is scored.
+
+    utils.startTest(@"start() returns E_NO_COG while every cog is busy, and keeps no lock")
+    utils.setCheckCountPerTest(5)
+    sd.start(FREE_CS, FREE_FAR, FREE_MISO, FREE_SCK)
+    armErr := sd.ERROR()
+    freeBefore := countFreeLocks()
+    occupied := occupyFreeCogs()
+    bAllBusy := true
+    repeat cogNum from 0 to 7
+        if cogchk(cogNum) == 0
+            bAllBusy := false
+    status := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    errCode := sd.ERROR()
+    freeAfter := countFreeLocks()
+    if status >= 0
+        sd.stop()
+    releaseCogs(occupied)
+    debug("   occupied cogs mask ", uhex_byte_(occupied), "; start() ", sdec_(status), ", ERROR() ", sdec_(errCode), "; free locks before ", udec_(freeBefore), ", after ", udec_(freeAfter))
+    utils.evaluateSubValue(armErr, @"a refused start() left E_BAD_PIN_CONFIG in ERROR() (precondition)", sd.E_BAD_PIN_CONFIG)
+    utils.evaluateSubBool(bAllBusy, @"every cog was running at the call (precondition)", true)
+    utils.evaluateSubValue(status, @"start() with no cog free", sd.E_NO_COG)
+    utils.evaluateSubValue(errCode, @"ERROR() after it", sd.E_NO_COG)
+    utils.evaluateSubValue(freeAfter, @"free locks after the refusal: the lock was given back", freeBefore)
+    utils.showSubTestResults()
+
+PRI stopNothingStarted() | setupErr, status
+' One test: stop() with no worker running is safe, returns SUCCESS and writes SUCCESS to
+' ERROR(). A refused start() first leaves E_BAD_PIN_CONFIG there, and that is checked, so the
+' SUCCESS read afterwards was written by stop().
+
+    utils.startTest(@"stop() with nothing started returns SUCCESS and writes it to ERROR()")
+    utils.setCheckCountPerTest(3)
+    sd.start(FREE_CS, FREE_FAR, FREE_MISO, FREE_SCK)
+    setupErr := sd.ERROR()
+    status := sd.stop()
+    utils.evaluateSubValue(setupErr, @"a refused start() left E_BAD_PIN_CONFIG in ERROR() (precondition)", sd.E_BAD_PIN_CONFIG)
+    utils.evaluateSubValue(status, @"stop() with no worker", sd.SUCCESS)
+    utils.evaluateSubValue(sd.ERROR(), @"ERROR() after it", sd.SUCCESS)
+    utils.showSubTestResults()
+
+PRI startFromStopped() | setupErr, freeBefore, freeAfter, workerCog, errCode, status
+' One test: start() from a stopped driver with good pins launches the worker on the cog the map
+' gives it, returns that cog, writes SUCCESS to ERROR() and takes exactly one lock. A refused
+' start() first leaves E_BAD_PIN_CONFIG in ERROR(), and that is checked. The worker is stopped
+' afterwards, as cleanup.
+'
+' @local status - The cleanup stop()'s return
+' @local setupErr - ERROR() after the refused start()
+' @local freeBefore - Free locks before the start()
+' @local freeAfter - Free locks after it
+' @local workerCog - start()'s return
+' @local errCode - ERROR() straight after it
+
+    utils.startTest(@"start() from a stopped driver launches the worker on its mapped cog, takes one lock and writes SUCCESS")
+    utils.setCheckCountPerTest(5)
+    sd.start(FREE_CS, FREE_FAR, FREE_MISO, FREE_SCK)
+    setupErr := sd.ERROR()
+    freeBefore := countFreeLocks()
+    workerCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    errCode := sd.ERROR()
+    freeAfter := countFreeLocks()
+    debug("   start() ", sdec_(workerCog), ", ERROR() ", sdec_(errCode), "; free locks before ", udec_(freeBefore), ", after ", udec_(freeAfter))
+    utils.evaluateSubValue(setupErr, @"a refused start() left E_BAD_PIN_CONFIG in ERROR() (precondition)", sd.E_BAD_PIN_CONFIG)
+    utils.evaluateSubValue(workerCog, @"start(): the worker's cog", utils.COG_WORKER)
+    utils.evaluateSubValue(errCode, @"ERROR() after it", sd.SUCCESS)
+    utils.evaluateSubBool(cogchk(utils.COG_WORKER) <> 0, @"the worker's cog is running", true)
+    utils.evaluateSubValue(freeAfter, @"free locks after start(): one fewer than before", freeBefore - 1)
+    utils.showSubTestResults()
+    status := sd.stop()
+    utils.requireSetup(status == sd.SUCCESS AND cogchk(utils.COG_WORKER) == 0, @"CLEANUP: stop() the worker start() launched")
+
+PRI startWhileRunning() | setupErr, workerCog
+' One test: start() on a running driver launches nothing and returns the worker's cog, on the
+' cog the map gives it, and does not check the pins it is given on that path: a geometry it
+' would refuse from a stopped driver is answered with the worker's cog and SUCCESS in ERROR().
+' A refused initCardOnly() first leaves E_BAD_PIN_CONFIG in ERROR(), and that is checked, so
+' the SUCCESS read afterwards was written by start().
+
+    utils.startTest(@"start() on a running driver returns the worker's cog and does not check the pins again")
+    utils.setCheckCountPerTest(4)
+    sd.initCardOnly(FREE_CS, FREE_FAR, FREE_MISO, FREE_SCK)
+    setupErr := sd.ERROR()
+    workerCog := sd.start(FREE_CS, FREE_FAR, FREE_MISO, FREE_SCK)
+    utils.evaluateSubValue(setupErr, @"a refused initCardOnly() left E_BAD_PIN_CONFIG in ERROR() (precondition)", sd.E_BAD_PIN_CONFIG)
+    utils.evaluateSubValue(workerCog, @"start(bad pins) on a running driver: the worker's cog", utils.COG_WORKER)
+    utils.evaluateSubValue(sd.ERROR(), @"ERROR() after it", sd.SUCCESS)
+    utils.evaluateSubValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"start(the real pins): the same cog", utils.COG_WORKER)
+    utils.showSubTestResults()
+
+PRI stopReleases() | freeRunning, status
+' One test: stop() on a raw session returns SUCCESS, halts the worker's cog, gives back its
+' lock (one more lock is free than while it ran), and leaves no worker, so a raw read and the
+' card-size query refuse, as before any start. Before the card-size query a refused start()
+' leaves E_BAD_PIN_CONFIG in ERROR(), and that is checked, so the E_NOT_MOUNTED read after the
+' query was written by it and not left by the raw read.
+
+    utils.startTest(@"stop() halts the worker, gives back its lock and leaves no worker to ask")
+    utils.setCheckCountPerTest(7)
+    freeRunning := countFreeLocks()
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop() of a raw session", sd.SUCCESS)
+    utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is running (0 = stopped)", 0)
+    utils.evaluateSubValue(countFreeLocks(), @"free locks after stop(): one more than while it ran", freeRunning + 1)
+    utils.initGuard(@sectorBuffer_guard)
+    utils.evaluateSubValue(sd.readSectorRaw(0, @sectorBuffer), @"readSectorRaw() after stop()", sd.E_NOT_MOUNTED)
+    utils.checkGuard(@sectorBuffer_guard, @"sectorBuffer guard")
+    sd.start(FREE_CS, FREE_FAR, FREE_MISO, FREE_SCK)
+    utils.evaluateSubValue(sd.ERROR(), @"a refused start() left E_BAD_PIN_CONFIG in ERROR() (precondition)", sd.E_BAD_PIN_CONFIG)
+    utils.evaluateSubValue(sd.cardSizeSectors(), @"cardSizeSectors() after stop() (0: not asked)", 0)
+    utils.evaluateSubValue(sd.ERROR(), @"ERROR() after cardSizeSectors()", sd.E_NOT_MOUNTED)
+    utils.showSubTestResults()
+
+PRI initAfterStop() : bOk | status
+' One test: stop() clears the driver's mode, so the next initCardOnly() starts a new worker on
+' its mapped cog and initializes the card, and that worker reads it. A stop() that left the
+' mode at RAW would make initCardOnly() answer SUCCESS with no worker started.
+'
+' @returns bOk - The card is initialized raw with a worker running
+' @local status - initCardOnly()'s return
+
+    utils.startTest(@"After stop(), initCardOnly() starts a new worker and initializes the card")
+    utils.setCheckCountPerTest(3)
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    bOk := status == sd.SUCCESS AND cogchk(utils.COG_WORKER) <> 0
+    utils.evaluateSubValue(status, @"initCardOnly() after stop()", sd.SUCCESS)
+    utils.evaluateSubBool(cogchk(utils.COG_WORKER) <> 0, @"a worker runs on its mapped cog", true)
+    utils.initGuard(@sectorBuffer_guard)
+    utils.evaluateSubValue(sd.readSectorRaw(0, @sectorBuffer), @"the new worker reads the card", sd.SUCCESS)
+    utils.checkGuard(@sectorBuffer_guard, @"sectorBuffer guard")
+    utils.showSubTestResults()
+
+PRI findCardInTable() | status
+' Read the card's CID raw and look it up in the card table, into cardIdx. A CID that cannot be
+' read is a failed setup, scored here, and leaves the card unknown to the table.
+'
+' @local status - readCIDRaw()'s return
+
+    cardIdx := cards.CARD_UNKNOWN
+    bytefill(@cardCid, 0, CID_BYTES)
+    utils.initGuard(@cardCid_guard)
+    status := sd.readCIDRaw(@cardCid)
+    utils.checkGuard(@cardCid_guard, @"cardCid guard")
+    if utils.requireSetup(status == sd.SUCCESS, @"SETUP: read the card's CID for the card table")
+        cardIdx := cards.findCard(@cardCid)
+    debug("   card table: ", zstr_(cards.cardName(cardIdx)), "; checks command CRC: ", zstr_(cards.expectText(cards.commandCrc(cardIdx))))
+
+PRI stopCrcRestore() : bOk | status, errCount, bAfter
+' Two tests, each on a raw session with the card's CRC checking on, about the CMD59(0) with which
+' stop() hands the card back.
+'
+' The first: when the card refuses that frame, stop() still returns SUCCESS, the status of a
+' stop with no volume mounted, and not the refusal. The refusal is substituted for the CMD59 R1
+' and the frame is not sent; commandCRCChecking() then still reads TRUE, because the card may
+' still be checking.
+'
+' The second: when the card takes the CMD59(0), stop() returns SUCCESS and commandCRCChecking()
+' reads FALSE afterwards. A stop() that skipped the frame, or did not record its acceptance,
+' leaves it TRUE.
+'
+' Each is entered with the card initialized raw and checking on (checkingOnForStop()), and each
+' stop() halts the worker, so the card is initialized again after it. At the end the card's
+' checking is turned off, so it is handed back as it powered up.
+'
+' @returns bOk - The card is initialized raw with a worker running, for the tests that follow
+' @local status - The most recent driver return
+' @local errCount - How many CMD59 R1s the hook forged
+' @local bAfter - commandCRCChecking() after the stop
+
+    if checkingOnForStop(@crcStopTitle)
+        utils.startTest(@crcStopTitle)
+        utils.setCheckCountPerTest(3)
+        sd.clearTestErrors()
+        sd.setTestForceR1(sd.CMD59, sd.R1_ILLEGAL_CMD, 1)
+        status := sd.stop()
+        errCount := sd.getTestErrorCount()
+        bAfter := sd.commandCRCChecking()
+        sd.clearTestErrors()
+        debug("   refused CMD59(0): stop() ", sdec_(status), ", forged ", udec_(errCount), ", commandCRCChecking() ", sdec_(bAfter))
+        utils.evaluateSubValue(errCount, @"the CMD59(0) was sent and refused once (precondition)", 1)
+        utils.evaluateSubValue(status, @"stop() with its CMD59(0) refused", sd.SUCCESS)
+        utils.evaluateSubBool(bAfter, @"commandCRCChecking() after the refusal (the card may still be checking)", true)
+        utils.showSubTestResults()
+
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: the card initialized raw again after the stop")
+        return false
+
+    if checkingOnForStop(@crcTakenTitle)
+        utils.startTest(@crcTakenTitle)
+        utils.setCheckCountPerTest(3)
+        sd.clearTestErrors()
+        status := sd.stop()
+        bAfter := sd.commandCRCChecking()
+        debug("   CMD59(0) taken: stop() ", sdec_(status), ", commandCRCChecking() ", sdec_(bAfter), ", worker ", sdec_(cogchk(utils.COG_WORKER)))
+        utils.evaluateSubValue(status, @"stop() of a raw session with checking on", sd.SUCCESS)
+        utils.evaluateSubBool(bAfter, @"commandCRCChecking() after the card took the CMD59(0)", false)
+        utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is running (0 = stopped)", 0)
+        utils.showSubTestResults()
+
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if status == sd.SUCCESS
+        status := sd.setCommandCRCChecking(false)
+    bOk := utils.requireSetup(status == sd.SUCCESS, @"CLEANUP: the card initialized again and its CRC checking turned off")
+
+PRI checkingOnForStop(pTitle) : bOn | setStatus
+' Make sure the card's CRC checking is on before a stop() test, turning it on where the init left
+' it off. A card that broke under checking in the init probe refuses that with E_NOT_SUPPORTED.
+' Where the card table holds no command-CRC answer for the card, that refusal makes the test
+' titled pTitle NOT RUN. On a card the table knows, it, and any other failure to turn checking
+' on, is a failed setup: a card the table records does not break under CMD59.
+'
+' @param pTitle - The title of the test that needs checking on
+' @returns bOn - TRUE when checking is on and the test may run
+' @local setStatus - setCommandCRCChecking(TRUE)'s return, SUCCESS when checking was already on
+
+    setStatus := sd.SUCCESS
+    bOn := sd.commandCRCChecking()
+    ifnot bOn
+        setStatus := sd.setCommandCRCChecking(true)
+        bOn := setStatus == sd.SUCCESS AND sd.commandCRCChecking()
+    if bOn
+        return
+    debug("   setCommandCRCChecking(TRUE) ", sdec_(setStatus), ", commandCRCChecking() ", sdec_(sd.commandCRCChecking()))
+    if setStatus == sd.E_NOT_SUPPORTED AND cards.commandCrc(cardIdx) == cards.EXPECT_UNKNOWN
+        utils.startTest(pTitle)
+        utils.recordNotRun(@"the card table holds no command-CRC answer for this card, and it broke under CRC checking in the init probe: setCommandCRCChecking(TRUE) returns E_NOT_SUPPORTED")
+    else
+        utils.requireSetup(false, @"SETUP: turn the card's CRC checking on (setCommandCRCChecking)")
+
+PRI unmountInRawWritesNothing() | bRead, status, initStatus, idx
+' One test: in RAW mode, with no volume mounted, unmount() has no session to end. It returns
+' SUCCESS and writes nothing: FAT1's first sector (FAT[1]'s volume bits), FAT2's first sector,
+' the root directory's first sector, the FSInfo sector, the MBR (LBA 0), the boot sector and the
+' backup boot sector, all found from the card's own boot records, read back byte for byte as
+' they were before it once the card is initialized raw again. Entered in RAW mode; left in RAW
+' mode.
+'
+' @local bRead - The watched sectors were found and read before the unmount
+' @local status - unmount()'s return
+' @local initStatus - initCardOnly()'s return after it
+' @local idx - Which watched sector
+
+    utils.startTest(@"unmount() in RAW mode returns SUCCESS and writes nothing")
+    utils.setCheckCountPerTest(3 + WATCHED_SECTORS)
+    utils.initGuard(@sectorBuffer_guard)
+    utils.initGuard(@watchedSaved_guard)
+    bRead := findWatchedSectors()
+    if bRead
+        repeat idx from 0 to WATCHED_SECTORS - 1
+            if sd.readSectorRaw(watchedLba[idx], @watchedSaved + idx * sd.SECTOR_SIZE) <> sd.SUCCESS
+                bRead := false
+    debug("   watched: FAT1 ", udec_(watchedLba[WATCH_FAT1]), ", FAT2 ", udec_(watchedLba[WATCH_FAT2]), ", root ", udec_(watchedLba[WATCH_ROOT]), ", FSInfo ", udec_(watchedLba[WATCH_FSINFO]), ", MBR ", udec_(watchedLba[WATCH_MBR]), ", boot ", udec_(watchedLba[WATCH_BOOT]), ", backup boot ", udec_(watchedLba[WATCH_BACKUP_BOOT]), "; read before the unmount ", sdec_(bRead))
+    utils.evaluateSubBool(bRead, @"the seven watched sectors were found and read before the unmount (precondition)", true)
+
+    status := sd.unmount()
+    utils.evaluateSubValue(status, @"unmount() in RAW mode", sd.SUCCESS)
+    initStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(initStatus, @"initCardOnly() after it initializes the card raw again", sd.SUCCESS)
+    repeat idx from 0 to WATCHED_SECTORS - 1
+        utils.evaluateSubBool(watchedUnchanged(idx, bRead AND initStatus == sd.SUCCESS), lookupz(idx : @"FAT1's first sector unchanged by the unmount", @"FAT2's first sector unchanged by the unmount", @"the root directory's first sector unchanged by the unmount", @"the FSInfo sector unchanged by the unmount", @"the MBR (LBA 0) unchanged by the unmount", @"the boot sector unchanged by the unmount", @"the backup boot sector unchanged by the unmount"), true)
+    utils.checkGuard(@sectorBuffer_guard, @"sectorBuffer guard")
+    utils.checkGuard(@watchedSaved_guard, @"watchedSaved guard")
+    utils.showSubTestResults()
+
+PRI findWatchedSectors() : bOk | vbrLba, reserved, numFats, fatSize, secPerClus, rootClus, fsiRel, bkRel, fatLba
+' Find the watched sectors from the card's own MBR and boot sector, read raw into sectorBuffer,
+' and print the fields they come from.
+'
+' @returns bOk - TRUE when both records were read and describe two FATs, a root cluster, and an
+'                FSInfo sector and a backup boot sector inside the reserved area, apart from each
+'                other; watchedLba[] then holds the sectors
+' @local vbrLba - The boot sector, from the MBR's partition entry 1
+' @local reserved - The BPB's reserved sectors
+' @local numFats - The BPB's number of FATs
+' @local fatSize - The BPB's sectors per FAT
+' @local secPerClus - The BPB's sectors per cluster
+' @local rootClus - The BPB's root cluster
+' @local fsiRel - The BPB's FSInfo sector, relative to the boot sector
+' @local bkRel - The BPB's backup boot sector, relative to the boot sector
+' @local fatLba - FAT1's first sector
+
+    longfill(@watchedLba, 0, WATCHED_SECTORS)
+    if sd.readSectorRaw(0, @sectorBuffer) <> sd.SUCCESS
+        debug("   the MBR could not be read")
+        return false
+    vbrLba := utils.scratchBootSector(@sectorBuffer)
+    if vbrLba == 0
+        debug("   the MBR's partition entry 1 is empty")
+        return false
+    if sd.readSectorRaw(vbrLba, @sectorBuffer) <> sd.SUCCESS
+        debug("   the boot sector at ", udec_(vbrLba), " could not be read")
+        return false
+    reserved := utils.rd16(@sectorBuffer, utils.SCR_BPB_RESERVED)
+    numFats := sectorBuffer[utils.SCR_BPB_NUM_FATS]
+    fatSize := utils.rd32(@sectorBuffer, utils.SCR_BPB_FATSZ32)
+    secPerClus := sectorBuffer[utils.SCR_BPB_SEC_PER_CLUS]
+    rootClus := utils.rd32(@sectorBuffer, utils.SCR_BPB_ROOT_CLUS) & FAT32_CELL_MASK
+    fsiRel := utils.rd16(@sectorBuffer, BPB_FSINFO)
+    bkRel := utils.rd16(@sectorBuffer, BPB_BACKUP_BOOT)
+    debug("   boot sector ", udec_(vbrLba), ": reserved ", udec_(reserved), ", FATs ", udec_(numFats), ", sectors per FAT ", udec_(fatSize), ", sectors per cluster ", udec_(secPerClus), ", root cluster ", udec_(rootClus), ", FSInfo +", udec_(fsiRel), ", backup boot +", udec_(bkRel))
+    if reserved == 0 or numFats <> 2 or fatSize == 0 or secPerClus == 0 or rootClus < FIRST_DATA_CLUSTER or fsiRel == 0 or fsiRel >= reserved or bkRel == 0 or bkRel >= reserved or bkRel == fsiRel
+        return false
+    fatLba := vbrLba + reserved
+    watchedLba[WATCH_FAT1] := fatLba
+    watchedLba[WATCH_FAT2] := fatLba + fatSize
+    watchedLba[WATCH_ROOT] := fatLba + 2 * fatSize + (rootClus - FIRST_DATA_CLUSTER) * secPerClus
+    watchedLba[WATCH_FSINFO] := vbrLba + fsiRel
+    watchedLba[WATCH_MBR] := 0
+    watchedLba[WATCH_BOOT] := vbrLba
+    watchedLba[WATCH_BACKUP_BOOT] := vbrLba + bkRel
+    bOk := true
+
+PRI watchedUnchanged(idx, bComparable) : bSame
+' Read one watched sector raw again and compare it with what it held before the unmount.
+'
+' @param idx - Which watched sector
+' @param bComparable - The sector was read before the unmount and the card is initialized again
+' @returns bSame - TRUE when the sector reads back byte for byte as before
+
+    bSame := false
+    if bComparable
+        if sd.readSectorRaw(watchedLba[idx], @sectorBuffer) == sd.SUCCESS
+            bSame := utils.bytesEqual(@sectorBuffer, @watchedSaved + idx * sd.SECTOR_SIZE, sd.SECTOR_SIZE)
+
+PRI holdAllLocks() : held | lockId
+' Take every free hardware lock into heldLocks[]; returns how many were taken.
+
+    held := 0
+    repeat while held < LOCK_COUNT
+        lockId := locknew()
+        if lockId < 0
+            quit
+        heldLocks[held++] := lockId
+
+PRI releaseLocks(held) | idx
+' Give back the first held entries of heldLocks[]; nothing when held is 0.
+
+    if held <= 0                                        ' repeat from 0 to -1 would count down and give back entries never taken
+        return
+    repeat idx from 0 to held - 1
+        lockret(heldLocks[idx])
+
+PRI countFreeLocks() : free
+' How many hardware locks are free: every free one is taken and given straight back.
+
+    free := holdAllLocks()
+    releaseLocks(free)
+
+PRI occupyFreeCogs() : occupied | cogNum
+' Launch a parked cog on every id from OCCUPIER_FIRST_COG to OCCUPIER_LAST_COG, each behind the
+' cog-map guard, so no cog is left free; returns the bit mask of the cogs launched. A cog a
+' framework role already runs on is occupied already: it is left running and is not offered to
+' the guard, which would score it as a cog-map failure.
+
+    occupied := 0
+    repeat cogNum from OCCUPIER_FIRST_COG to OCCUPIER_LAST_COG
+        if frameworkRoleRuns(cogNum)
+            debug("   cog ", udec_(cogNum), " is run by the framework, so it is occupied already")
+            next
+        if utils.cogFreeForLaunch(cogNum, @"start() refusal occupier")
+            cogspin(cogNum, parkOccupier(), @occupyStacks[(cogNum - OCCUPIER_FIRST_COG) * OCCUPIER_STACK_LONGS])
+            occupied |= 1 << cogNum
+
+PRI frameworkRoleRuns(cogNum) : bRuns
+' Is cog cogNum running a framework role? Only the memory watch's cog-0 witness runs on one of
+' the cogs occupyFreeCogs() covers, and only in a build with RT_MEM_WATCH.
+'
+' @param cogNum - The cog id
+' @returns bRuns - TRUE when a framework role is running on it
+
+    bRuns := false
+#ifdef RT_MEM_WATCH
+    bRuns := cogNum == utils.COG_WITNESS AND cogchk(cogNum) <> 0
+#endif
+
+PRI releaseCogs(occupied) | cogNum
+' Stop every cog occupyFreeCogs() launched; a cog it did not launch is never stopped.
+
+    repeat cogNum from 0 to 7
+        if occupied & (1 << cogNum)
+            cogstop(cogNum)
+
+PRI parkOccupier()
+' An occupier: waits for an attention no cog sends, until it is stopped.
+
+    repeat
+        waitatn()
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}
