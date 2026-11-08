@@ -476,7 +476,7 @@ that did.
 
 Codes are grouped in tiers so a range test tells you what kind of problem you have.
 
-### Card level (-1 … -9)
+### Card level (-1 … -11)
 
 | Code | Constant | Meaning |
 |---|---|---|
@@ -489,6 +489,8 @@ Codes are grouped in tiers so a range test tells you what kind of problem you ha
 | -7 | `E_IO_ERROR` | General I/O error during read or write |
 | -8 | `E_NO_CARD` | No card detected in slot |
 | -9 | `E_BAD_PIN_CONFIG` | A pin number above 63, or SPI pins too far apart |
+| -10 | `E_NOT_SUPPORTED` | The card was asked and would not do it: it refused the command, or took it and then misbehaved. Distinct from `E_BAD_RESPONSE`, which means the card answered wrongly rather than declined |
+| -11 | `E_CARD_WEDGED` | **Reserved — never produced.** Means a card that is present but no longer answering, which only a power cycle clears; any volume on it may be inconsistent. Nothing returns it until presence can be detected soundly |
 
 ### Filesystem level (-20 … -26)
 
