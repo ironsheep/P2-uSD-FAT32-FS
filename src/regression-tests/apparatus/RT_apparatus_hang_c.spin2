@@ -1,0 +1,164 @@
+'' =================================================================================================
+''
+''   File....... RT_apparatus_hang_c.spin2
+''   Purpose.... Apparatus probe for hang C: the driver worker's state is wiped after the observer
+''               has seen the worker running. The observer must name HANG SIGNATURE C, stop the
+''               probe cog, score the wipe, and end the run with its totals
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... 08 NOV 2026
+''
+'' =================================================================================================
+''
+'' A PROBE, NOT A SUITE. The observer's definition of a wiped worker (observeSuiteCog()) is a
+'' worker seen running -- workerStackState()'s depth word at 0 or above -- that a later progress
+'' tick reads as "never ran", depth -1. The driver reads -1 only while its stack_prepped long is 0,
+'' and only ever sets that long, so the probe wipes it: the long lies after the worker's end mark,
+'' its byte guard and the retained peak (driver DAT, in that order), and the probe aims at it from
+'' workerStackEndMark() and confirms its aim before it writes. It clears the retained peak too,
+'' and leaves the end mark and the guard alone, so no tick can read the wipe as an overflow.
+''
+'' Built as it stands, test 2 wipes those two longs and waits, so the run fails on purpose; its
+'' log is judged against RT_apparatus_hang_c.expect by tools/run_apparatus.sh. Built with
+'' -D CONTROL nothing is written, test 2 waits past one progress tick and scores, and the run ends
+'' through stop(); its log is judged against RT_apparatus_hang_c.control.expect.
+''
+'' The worker is started with start() and no card is mounted or read.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 350_000_000
+
+     ' The observer (cog 0) and the probe body (cog 1) print; the driver's worker (cog 2) never does.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin, moved off P63 as every suite moves it (see the suites).
+     DEBUG_PIN_RX    = 54
+
+     DEBUG_BAUD      = 2_000_000
+
+     SD_CS   = 60
+     SD_MOSI = 59
+     SD_MISO = 58
+     SD_SCK  = 61
+
+     SUITE_STACK_LONGS = 1024
+
+     SEEN_WAIT_MS    = 500                              ' long enough for the observer's per-poll latch to see the worker running
+     TICK_WAIT_MS    = 6_000                            ' longer than one PROGRESS_MS tick
+     WAIT_STEP_MS    = 50                               ' waitms() in short steps: a long one returns at once past about 6.1 s
+
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+DAT { probe cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack: it is isp_stack_check's guard long.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+PUB go() | suiteCog
+'' Probe entry point: cog 0 launches the body on cog 1, watches it, prints the totals and
+'' END_SESSION, exactly as a suite does.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody()
+' Runs on cog 1. It ends the driver session and sets the done flag. No volume was mounted, so
+' the session ends with stop() alone: it sends the worker no command, halts it and returns the
+' lock.
+
+    runTests()
+    utils.startTest(@"stop() returns SUCCESS")
+    utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
+    suite_done := 1
+
+PRI runTests() | pPrepped, pPeak, started, depth
+' The cases, in the order the .expect files number them.
+'
+' @local pPrepped - Hub address of the driver's stack_prepped long
+' @local pPeak - Hub address of the driver's retained peak long, the long before it
+' @local started - getms() when a wait began
+' @local depth - reportStackDepth() straight after the wipe
+
+    utils.startTestGroup(@"Hang C: the worker's state is wiped")
+
+    utils.startTest(@"Driver worker runs on its mapped cog")
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+    ' The observer latches "seen running" on every poll; give it several.
+    started := getms()
+    repeat until getms() - started >= SEEN_WAIT_MS
+        waitms(WAIT_STEP_MS)
+
+    ' After the end mark: STACK_GUARD_LONGS longs of byte guard, the retained peak, the run flag.
+    pPeak := sd.workerStackEndMark() + (1 + sd.STACK_GUARD_LONGS) * 4
+    pPrepped := pPeak + 4
+    ifnot utils.requireSetup(LONG[pPrepped] == 1 AND sd.reportStackDepth() >= 0, @"SETUP: the probe's aim is the worker's run flag, which reads 1 while the worker reads as running")
+        return
+
+    utils.startTest(@"the worker's state while the probe cog waits")
+#ifdef CONTROL
+    started := getms()
+    repeat until getms() - started >= TICK_WAIT_MS
+        waitms(WAIT_STEP_MS)
+    utils.evaluateBool(sd.reportStackDepth() >= 0, @"the worker still reads as running after a progress tick", TRUE)
+#else
+    ' The run flag first: from that write on the depth word reads -1 and the end mark and guard
+    ' are no longer read, so no tick can mistake what follows for an overflow.
+    LONG[pPrepped] := 0
+    LONG[pPeak] := 0
+    ' A wipe that missed the flag leaves the worker reading as running: scored, and the run goes
+    ' on to its end, which the .expect does not allow.
+    depth := sd.reportStackDepth()
+    if depth <> -1
+        utils.evaluateSingleValue(depth, @"reportStackDepth() after the wipe", -1)
+        return
+    ' The observer's next tick reads the wipe, stops this cog and names it; until then, wait.
+    repeat
+        waitatn()
+#endif
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

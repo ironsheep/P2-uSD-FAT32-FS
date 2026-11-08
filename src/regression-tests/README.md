@@ -313,6 +313,26 @@ All test files use the shared `isp_rt_utilities.spin2` framework.
 
 `isp_bus_monitor.spin2` is the SD-bus capture cog, which runs on fixed cog 7. Every suite declares it and leaves it idle, so the object is compiled into every suite but never armed. A bench build that arms it is the only path that starts the cog.
 
+### Proving the framework itself
+
+A suite's verdict means something only if the framework that scores it and the scripts that read its log are
+right. Both are proven before any suite counts:
+
+- **The runners.** `tools/check_runner_verdicts.sh` runs the pass/fail logic of `run_test.sh` and
+  `run_regression.sh` (one library, `tools/lib_verdict.sh`) over logs cut from real runs, one per outcome. On every
+  run it also shows that each check can fail. It needs no board.
+- **The framework.** Each promise the framework makes is a small probe in `apparatus/`. A probe does one thing on
+  purpose and has an `.expect` file stating exactly what its log must show. The things a probe does are: scoring,
+  a short sub-check count, a failed setup, a broken buffer guard, a test that scores nothing or twice, a stalled
+  suite, a wiped worker, a timeout, and mapping a file offset to its sector. Every probe that fails on purpose has a
+  control twin, the same source built with `-D CONTROL`, which must pass. `tools/run_apparatus.sh` runs them all on
+  the board and checks each log against its `.expect`; `--list` prints every command without running anything. The
+  probes sit outside the `SD_RT_*` names, so a probe that fails on purpose never appears as a suite in a sweep.
+
+Data patterns that must tell this run's writes from a stale sector take their bytes from `perRunNonce()`, a 32-bit
+value fixed for the run, through `nonceByte()`, `fillBufferWithNonce()` and `verifyBufferNonce()`. Any four
+consecutive pattern bytes carry all 32 bits of it.
+
 ### The suite template
 
 This is the one full-suite template. Every `SD_RT_*_tests.spin2` suite has this shape; a suite

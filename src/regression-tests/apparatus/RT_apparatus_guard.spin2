@@ -1,0 +1,145 @@
+'' =================================================================================================
+''
+''   File....... RT_apparatus_guard.spin2
+''   Purpose.... Apparatus probe: a broken buffer guard fails the test it breaks in exactly once,
+''               whether the test scores after the check, scored a pass before it, or already
+''               failed, and adds no score of its own, so the count check stays quiet
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... 08 NOV 2026
+''
+'' =================================================================================================
+''
+'' A PROBE, NOT A SUITE. Built as it stands, tests 2, 3 and 4 each poke one guard byte, so the run
+'' fails on purpose; its log is judged against RT_apparatus_guard.expect by tools/run_apparatus.sh.
+'' Every poked test scores exactly once, so a guard that added a score of its own would show as
+'' BAD TEST COUNTS, which the .expect does not allow. Built with -D CONTROL nothing is poked and
+'' test 4's own check holds; the log is judged against RT_apparatus_guard.control.expect.
+''
+'' No SD card is touched and no driver is declared.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 350_000_000
+
+     ' The observer (cog 0) and the probe body (cog 1) print; no other cog is started.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin, moved off P63 as every suite moves it (see the suites).
+     DEBUG_PIN_RX    = 54
+
+     DEBUG_BAUD      = 2_000_000
+
+     SUITE_STACK_LONGS = 1024
+
+     POKE_OFFSET     = 3                                ' the guard byte a poke overwrites
+     POKE_VALUE      = $5A                              ' anything but the guard's $CC
+
+#ifdef CONTROL
+     BAD             = 0
+#else
+     BAD             = 1
+#endif
+
+OBJ
+    utils : "isp_rt_utilities"
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+DAT { probe cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack: it is isp_stack_check's guard long.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+DAT { fixtures }
+
+    guardZone       BYTE    0[utils.GUARD_SIZE]
+
+PUB go() | suiteCog
+'' Probe entry point: cog 0 launches the body on cog 1, watches it, prints the totals and
+'' END_SESSION, exactly as a suite does.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)       ' 0: no driver
+
+    utils.ShowTestEndCounts(0, 0)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody()
+' Runs on cog 1. The done flag is set here so an early return still reaches it.
+
+    runTests()
+    suite_done := 1
+
+PRI runTests()
+' The cases, in the order the .expect files number them.
+
+    utils.startTestGroup(@"Buffer guard")
+
+    utils.startTest(@"an intact guard (must pass)")
+    utils.initGuard(@guardZone)
+    utils.checkGuard(@guardZone, @"untouched guard")
+    utils.evaluateSingleValue(1, @"the test's own check", 1)
+
+    utils.startTest(@"guard broken before the test scores (must FAIL: guard broke in this test)")
+    utils.initGuard(@guardZone)
+    pokeGuard()
+    utils.checkGuard(@guardZone, @"guard poked before the score")
+    utils.evaluateSingleValue(1, @"the test's own check, which holds", 1)
+
+    utils.startTest(@"guard broken after the test scored a pass (must FAIL: re-scored)")
+    utils.initGuard(@guardZone)
+    utils.evaluateSingleValue(1, @"the test's own check, which holds", 1)
+    pokeGuard()
+    utils.checkGuard(@guardZone, @"guard poked after the score")
+
+    utils.startTest(@"guard broken in a test that already failed (must FAIL once)")
+    utils.initGuard(@guardZone)
+    utils.evaluateSingleValue(1 + BAD, @"the test's own check", 1)
+    pokeGuard()
+    utils.checkGuard(@guardZone, @"guard poked after a failing score")
+
+    utils.startTest(@"a test after the guard tests (must pass)")
+    utils.evaluateSingleValue(1, @"the test's own check", 1)
+
+PRI pokeGuard()
+' Overwrite one guard byte in the probe build; leave the guard alone in the control build.
+
+    if BAD
+        guardZone[POKE_OFFSET] := POKE_VALUE
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

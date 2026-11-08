@@ -356,7 +356,7 @@ PRI runTests() | result, cardSectors
     debug(" ")
 
 
-PRI testRoundTripMultiBlock() | sector, idx, writeStatus, readStatus, errors, nonce
+PRI testRoundTripMultiBlock() | sector, idx, writeStatus, readStatus, errors
 ' TEST 1: Write 8 sectors with writeSectorsRaw, read back with readSectorsRaw
 '
 ' @local sector - Starting sector number for the test
@@ -364,19 +364,17 @@ PRI testRoundTripMultiBlock() | sector, idx, writeStatus, readStatus, errors, no
 ' @local writeStatus - Status from writeSectorsRaw() (v1.8.0: status, not count)
 ' @local readStatus - Status from readSectorsRaw() (v1.8.0: status, not count)
 ' @local errors - Count of byte mismatches during verification
-' @local nonce - Per-run byte mixed into the pattern (utils.perRunNonce())
 
     utils.startTest(@"Round-trip multi-block (8 sectors)")
     debug(zstr_(@mTest1))
     sector := TEST_SECTOR_BASE
 
-    ' Fill write buffer with a known pattern, offset by the per-run nonce so this
+    ' Fill write buffer with a known pattern, offset by the per-run nonce pattern so this
     ' run's data is distinguishable from what a previous run left in these sectors.
-    ' The nonce is read ONCE -- it is stable for the run, and calling it per byte
-    ' would put a method call in a 4 KB..32 KB loop for no benefit.
-    nonce := utils.perRunNonce()
+    ' utils.nonceByte() spreads all 32 bits of the nonce over every four consecutive
+    ' bytes, so a stale sector matches only when a previous run's nonce equals this one's.
     repeat idx from 0 to (SMALL_COUNT * sd.SECTOR_SIZE) - 1
-        write_buf[idx] := ((idx / sd.SECTOR_SIZE) * 17 + (idx // sd.SECTOR_SIZE) + nonce) & $FF
+        write_buf[idx] := ((idx / sd.SECTOR_SIZE) * 17 + (idx // sd.SECTOR_SIZE) + utils.nonceByte(idx)) & $FF
 
     ' Write all 8 sectors at once
     debug(zstr_(@mWriting8Starting), " ", udec_(sector))
@@ -419,7 +417,7 @@ PRI testRoundTripMultiBlock() | sector, idx, writeStatus, readStatus, errors, no
         utils.recordFail()
 
 
-PRI testMultiWriteSingleRead() | sector, idx, jdx, writeStatus, readStatus, errors, expected, actual, bufOffset, nonce
+PRI testMultiWriteSingleRead() | sector, idx, jdx, writeStatus, readStatus, errors, expected, actual, bufOffset
 ' TEST 2: Write 8 sectors with writeSectorsRaw, read back with individual readSectorRaw calls
 '
 ' @local sector - Starting sector number for the test
@@ -431,17 +429,15 @@ PRI testMultiWriteSingleRead() | sector, idx, jdx, writeStatus, readStatus, erro
 ' @local expected - Expected byte value at current position
 ' @local actual - Actual byte value read from buffer
 ' @local bufOffset - Byte offset into write_buf for current sector
-' @local nonce - Per-run byte mixed into the pattern (utils.perRunNonce())
 
     utils.startTest(@"Multi-write, single-read (8 sectors)")
     debug(" ")
     debug(zstr_(@mTest2))
     sector := TEST_SECTOR_BASE + 10
 
-    ' Fill write buffer with a different pattern; nonce read once, not per byte
-    nonce := utils.perRunNonce()
+    ' Fill write buffer with a different pattern, carrying the per-run nonce pattern
     repeat idx from 0 to (SMALL_COUNT * sd.SECTOR_SIZE) - 1
-        write_buf[idx] := ((idx / sd.SECTOR_SIZE) * 23 + (idx // sd.SECTOR_SIZE) + $A0 + nonce) & $FF
+        write_buf[idx] := ((idx / sd.SECTOR_SIZE) * 23 + (idx // sd.SECTOR_SIZE) + $A0 + utils.nonceByte(idx)) & $FF
 
     ' Write all 8 sectors at once
     debug(zstr_(@mWriting8WithMulti), " ", udec_(sector))
@@ -487,7 +483,7 @@ PRI testMultiWriteSingleRead() | sector, idx, jdx, writeStatus, readStatus, erro
         utils.recordFail()
 
 
-PRI testSingleWriteMultiRead() | sector, idx, jdx, writeStatus, readStatus, errors, expected, actual, bufOffset, nonce
+PRI testSingleWriteMultiRead() | sector, idx, jdx, writeStatus, readStatus, errors, expected, actual, bufOffset
 ' TEST 3: Write 8 sectors with individual writeSectorRaw calls, read back with readSectorsRaw
 '
 ' @local sector - Starting sector number for the test
@@ -499,7 +495,6 @@ PRI testSingleWriteMultiRead() | sector, idx, jdx, writeStatus, readStatus, erro
 ' @local expected - Expected byte value at current position
 ' @local actual - Actual byte value read from buffer
 ' @local bufOffset - Byte offset into write_buf for current sector
-' @local nonce - Per-run byte mixed into the pattern (utils.perRunNonce())
 
     utils.startTest(@"Single-write, multi-read (8 sectors)")
     debug(" ")
@@ -508,12 +503,11 @@ PRI testSingleWriteMultiRead() | sector, idx, jdx, writeStatus, readStatus, erro
 
     ' Write 8 sectors one at a time with unique pattern per sector
     debug(zstr_(@mWriting8Individual), " ", udec_(sector))
-    nonce := utils.perRunNonce()
     repeat idx from 0 to SMALL_COUNT - 1
         ' Fill single sector buffer
         bufOffset := idx * sd.SECTOR_SIZE
         repeat jdx from 0 to sd.SECTOR_SIZE - 1
-            write_buf[bufOffset + jdx] := ((idx * 31) + jdx + $B0 + nonce) & $FF
+            write_buf[bufOffset + jdx] := ((idx * 31) + jdx + $B0 + utils.nonceByte(bufOffset + jdx)) & $FF
 
         ' Write this sector
         writeStatus := sd.writeSectorRaw(sector + idx, @write_buf + bufOffset)
@@ -556,7 +550,7 @@ PRI testSingleWriteMultiRead() | sector, idx, jdx, writeStatus, readStatus, erro
         utils.recordFail()
 
 
-PRI testEdgeCases() | sector, idx, writeStatus, readStatus, writeCount, readCount, rawStatus, errors, nonce
+PRI testEdgeCases() | sector, idx, writeStatus, readStatus, writeCount, readCount, rawStatus, errors
 ' TEST 4: Edge cases - count=1, count=0
 '
 ' @local sector - Starting sector number for the test
@@ -567,7 +561,6 @@ PRI testEdgeCases() | sector, idx, writeStatus, readStatus, writeCount, readCoun
 ' @local readCount - lastRawSectorCount() straight after the count=0 read
 ' @local rawStatus - Status from the single-sector raw read that shows what the count=0 write left on the card
 ' @local errors - Count of byte mismatches during verification
-' @local nonce - Per-run byte mixed into the pattern (utils.perRunNonce())
 
     debug(" ")
     debug(zstr_(@mTest4))
@@ -578,10 +571,9 @@ PRI testEdgeCases() | sector, idx, writeStatus, readStatus, writeCount, readCoun
     sector := TEST_SECTOR_BASE + 30
     debug(zstr_(@mTest4a))
 
-    ' Fill single sector; nonce read once, not per byte
-    nonce := utils.perRunNonce()
+    ' Fill single sector, carrying the per-run nonce pattern
     repeat idx from 0 to sd.SECTOR_SIZE - 1
-        write_buf[idx] := (idx + $C0 + nonce) & $FF
+        write_buf[idx] := (idx + $C0 + utils.nonceByte(idx)) & $FF
 
     writeStatus := sd.writeSectorsRaw(sector, 1, @write_buf)                          ' status, not count (v1.8.0)
     if writeStatus <> sd.SUCCESS
@@ -641,7 +633,7 @@ PRI testEdgeCases() | sector, idx, writeStatus, readStatus, writeCount, readCoun
         utils.evaluateSubValue(rawStatus, @"raw read of sector +30 after the count=0 write", sd.SUCCESS)
 
 
-PRI testLargeMultiBlock() | sector, idx, writeStatus, readStatus, errors, nonce
+PRI testLargeMultiBlock() | sector, idx, writeStatus, readStatus, errors
 ' TEST 5: Large multi-block (64 sectors = 32KB)
 '
 ' @local sector - Starting sector number for the test
@@ -649,19 +641,16 @@ PRI testLargeMultiBlock() | sector, idx, writeStatus, readStatus, errors, nonce
 ' @local writeStatus - Status from writeSectorsRaw() (v1.8.0: status, not count)
 ' @local readStatus - Status from readSectorsRaw() (v1.8.0: status, not count)
 ' @local errors - Count of byte mismatches during verification
-' @local nonce - Per-run byte mixed into the pattern (utils.perRunNonce())
 
     utils.startTest(@"Large multi-block (64 sectors = 32KB)")
     debug(" ")
     debug(zstr_(@mTest5))
     sector := TEST_SECTOR_BASE + 50
 
-    ' Fill large write buffer with pattern
+    ' Fill large write buffer with pattern, carrying the per-run nonce pattern
     debug(zstr_(@mFilling32))
-    ' Nonce read ONCE. A per-byte call here would be 32768 method calls.
-    nonce := utils.perRunNonce()
     repeat idx from 0 to (LARGE_COUNT * sd.SECTOR_SIZE) - 1
-        large_write_buf[idx] := ((idx / sd.SECTOR_SIZE) + (idx // sd.SECTOR_SIZE) + nonce) & $FF
+        large_write_buf[idx] := ((idx / sd.SECTOR_SIZE) + (idx // sd.SECTOR_SIZE) + utils.nonceByte(idx)) & $FF
 
     ' Write 64 sectors at once
     debug(zstr_(@mWriting64Starting), " ", udec_(sector))
@@ -702,7 +691,7 @@ PRI testLargeMultiBlock() | sector, idx, writeStatus, readStatus, errors, nonce
         utils.recordFail()
 
 
-PRI testCmd25MidStreamRejection() | writeStatus, errCount, sector, idx, nonce, reportedErr, rawStatus
+PRI testCmd25MidStreamRejection() | writeStatus, errCount, sector, idx, reportedErr, rawStatus
 ' A block rejected PART WAY THROUGH a CMD25 stream must report the blocks that were
 ' actually accepted -- not the whole transfer, and not zero.
 '
@@ -724,7 +713,6 @@ PRI testCmd25MidStreamRejection() | writeStatus, errCount, sector, idx, nonce, r
 ' @local errCount - Injection counter, the precondition
 ' @local sector - Base sector for the transfer
 ' @local idx - Buffer fill loop variable
-' @local nonce - Per-run byte mixed into the pattern
 ' @local reportedErr - ERROR() immediately after the failed write
 ' @local rawStatus - Status from the raw reads of the two accepted blocks' sectors
 
@@ -732,9 +720,8 @@ PRI testCmd25MidStreamRejection() | writeStatus, errCount, sector, idx, nonce, r
     utils.setCheckCountPerTest(6)
 
     sector := TEST_SECTOR_BASE + 40
-    nonce := utils.perRunNonce()
     repeat idx from 0 to (SMALL_COUNT * sd.SECTOR_SIZE) - 1
-        write_buf[idx] := ((idx / sd.SECTOR_SIZE) * 31 + (idx // sd.SECTOR_SIZE) + $50 + nonce) & $FF
+        write_buf[idx] := ((idx / sd.SECTOR_SIZE) * 31 + (idx // sd.SECTOR_SIZE) + $50 + utils.nonceByte(idx)) & $FF
 
     ' Reject the THIRD block of four. Blocks 1 and 2 are accepted normally, so a driver
     ' that counted the rejected block would report a clean status, and one that abandoned
@@ -781,7 +768,7 @@ PRI testCmd25MidStreamRejection() | writeStatus, errCount, sector, idx, nonce, r
         utils.evaluateSubValue(rawStatus, @"raw read of accepted block 2", sd.SUCCESS)
     utils.showSubTestResults()
 
-PRI testCmd25ErrorStopUsesFdToken() | sector, idx, writeStatus, errCount, reportedErr, stopUsed, nonce
+PRI testCmd25ErrorStopUsesFdToken() | sector, idx, writeStatus, errCount, reportedErr, stopUsed
 ' A multi-block write that ENDED IN AN ERROR must be stopped with the $FD token, not with CMD12.
 '
 ' *** A CARD SETTLES THIS WHERE READINGS OF THE SPEC DO NOT. ***
@@ -805,15 +792,13 @@ PRI testCmd25ErrorStopUsesFdToken() | sector, idx, writeStatus, errCount, report
 ' @local errCount - Injection counter, the precondition
 ' @local reportedErr - ERROR() immediately after the failed write
 ' @local stopUsed - getLastCMD25Stop(): which mechanism terminated the transfer
-' @local nonce - Per-run byte mixed into the pattern
 
     utils.startTest(@"An error stops the write with the $FD token, not CMD12")
     utils.setCheckCountPerTest(5)
 
     sector := TEST_SECTOR_BASE + 56
-    nonce := utils.perRunNonce()
     repeat idx from 0 to (SMALL_COUNT * sd.SECTOR_SIZE) - 1
-        write_buf[idx] := ((idx / sd.SECTOR_SIZE) * 23 + (idx // sd.SECTOR_SIZE) + $90 + nonce) & $FF
+        write_buf[idx] := ((idx / sd.SECTOR_SIZE) * 23 + (idx // sd.SECTOR_SIZE) + $90 + utils.nonceByte(idx)) & $FF
 
     ' Reject the THIRD block of four, exactly as the mid-stream rejection test does: blocks
     ' 1 and 2 are accepted normally, so the transfer ends in a REJECTION rather than at its
@@ -841,7 +826,7 @@ PRI testCmd25ErrorStopUsesFdToken() | sector, idx, writeStatus, errCount, report
     utils.evaluateSubValue(reportedErr, @"ERROR() names the rejection (E_CRC_ERROR)", sd.E_CRC_ERROR)
     utils.showSubTestResults()
 
-PRI testCmd18Cmd13Fault() | sector, idx, writeStatus, readStatus, errCount, reportedErr, failPath, nonce
+PRI testCmd18Cmd13Fault() | sector, idx, writeStatus, readStatus, errCount, reportedErr, failPath
 ' Every sector arrived and validated, and THEN the card reported a fault about itself.
 '
 ' *** THE COUNT AND THE REASON ARE TWO CHANNELS, AND THIS IS THE ONE CASE THAT SEPARATES
@@ -870,12 +855,10 @@ PRI testCmd18Cmd13Fault() | sector, idx, writeStatus, readStatus, errCount, repo
 ' @local errCount - Injection counter, the precondition
 ' @local reportedErr - ERROR() immediately after the read
 ' @local failPath - getLastCMD18FailPath(), naming WHICH failure this was
-' @local nonce - Per-run byte mixed into the pattern
 
     sector := TEST_SECTOR_BASE + 48
-    nonce := utils.perRunNonce()
     repeat idx from 0 to (SMALL_COUNT * sd.SECTOR_SIZE) - 1
-        write_buf[idx] := ((idx / sd.SECTOR_SIZE) * 17 + (idx // sd.SECTOR_SIZE) + $70 + nonce) & $FF
+        write_buf[idx] := ((idx / sd.SECTOR_SIZE) * 17 + (idx // sd.SECTOR_SIZE) + $70 + utils.nonceByte(idx)) & $FF
 
     ' Lay down the whole block of good sectors with the injection DISARMED, so the read below is reading
     ' data known to be intact and the only thing wrong is the status check that follows it.

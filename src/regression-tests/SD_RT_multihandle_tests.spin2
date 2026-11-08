@@ -94,6 +94,9 @@ CON
 
 CON { fixtures }
 
+  ' A pattern seed is the position the per-run nonce pattern starts at
+  ' (utils.fillBufferWithNonce()), so bytes written from seed S and read back from offset K
+  ' into them are checked from seed S + K.
   APPEND_BYTES       = 100                      ' bytes appended after a reopen or a seek: less than one sector
   SEED_STEP          = 2                        ' sector N of a pattern file starts its pattern at seed + N * SEED_STEP
   APPEND_SEED_OFFSET = 1                        ' odd, so an appended run never repeats any sector's (even) seed
@@ -1005,14 +1008,14 @@ PRI testEofDetection() | handle, size, bytesRead
     utils.evaluateSubValue(sd.closeFileHandle(handle), @"close", sd.SUCCESS)
     utils.showSubTestResults()
 
-PRI testCacheCoherence() | nonce, writer, reader, overwriter, written, bytesRead
+PRI testCacheCoherence() | writer, reader, overwriter, written, bytesRead
 ' A write handle's flush must invalidate another handle's CLEAN cached copy of the same
 ' sector. The read handle primes its buffer with the file's first sector, the write handle
 ' overwrites that sector on the card, and the read handle must then serve the NEW bytes.
 ' Against a driver whose writeSector coherence sweep skips the per-handle tier, the read
-' handle's buffer stays tagged valid and serves the pre-overwrite pattern.
+' handle's buffer stays tagged valid and serves the pre-overwrite pattern. Pattern A is the
+' per-run nonce pattern from position 0 and pattern B the same from position $55.
 '
-' @local nonce - per-run pattern seed
 ' @local writer - handle that creates the file
 ' @local reader - handle that primes and then re-reads
 ' @local overwriter - handle that overwrites the sector
@@ -1023,11 +1026,10 @@ PRI testCacheCoherence() | nonce, writer, reader, overwriter, written, bytesRead
 
     utils.startTest(@"Read handle sees another handle's flushed overwrite")
     utils.setCheckCountPerTest(15)
-    nonce := utils.perRunNonce()
     sd.deleteFile(@cohFile)                             ' a leftover from an earlier run, or E_FILE_NOT_FOUND
     writer := sd.createFileNew(@cohFile)
     utils.evaluateSubBool(writer >= 0, @"create file", true)
-    utils.fillBufferWithPattern(@cohBuffer, 512, nonce)
+    utils.fillBufferWithNonce(@cohBuffer, 512, 0)
     written := sd.writeHandle(writer, @cohBuffer, 512)
     utils.evaluateSubValue(written, @"write full pattern-A sector", 512)
     utils.evaluateSubValue(closeIfOpen(writer), @"close writer", sd.SUCCESS)
@@ -1042,7 +1044,7 @@ PRI testCacheCoherence() | nonce, writer, reader, overwriter, written, bytesRead
     overwriter := sd.openFileWrite(@cohFile)
     utils.evaluateSubBool(overwriter >= 0, @"open write handle", true)
     utils.evaluateSubValue(sd.seekHandle(overwriter, 0), @"seek writer to 0", sd.SUCCESS)
-    utils.fillBufferWithPattern(@cohBuffer, 512, nonce + $55)
+    utils.fillBufferWithNonce(@cohBuffer, 512, $55)
     written := sd.writeHandle(overwriter, @cohBuffer, 512)
     utils.evaluateSubValue(written, @"overwrite with pattern B", 512)
     utils.evaluateSubValue(sd.syncHandle(overwriter), @"sync writer (flush to card)", sd.SUCCESS)
@@ -1054,7 +1056,7 @@ PRI testCacheCoherence() | nonce, writer, reader, overwriter, written, bytesRead
     bytesRead := sd.readHandle(reader, @readBuffer, 64)
     utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
     utils.evaluateSubValue(bytesRead, @"re-read after overwrite", 64)
-    utils.evaluateSubBool(utils.verifyBufferPattern(@readBuffer, 64, nonce + $55), @"reader serves post-overwrite bytes", true)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@readBuffer, 64, $55), @"reader serves post-overwrite bytes", true)
 
     utils.evaluateSubValue(closeIfOpen(overwriter), @"close writer", sd.SUCCESS)
     utils.evaluateSubValue(closeIfOpen(reader), @"close reader", sd.SUCCESS)
@@ -1166,7 +1168,7 @@ PRI testReaderAndWriter() | seed, writer, baseWritten, syncStatus, growWritten, 
 ' A reader opened while a writer holds unsynced bytes sees the file as the card has it.
 ' Once the writer syncs, the reader sees the new size and can read the new bytes.
 '
-' @local seed - pattern seed: byte N of the file is seed + N
+' @local seed - pattern seed: byte N of the file is the nonce pattern at position seed + N
 ' @local writer - write handle
 ' @local baseWritten - count of the bytes synced before the reader opens
 ' @local syncStatus - status of that sync
@@ -1176,8 +1178,8 @@ PRI testReaderAndWriter() | seed, writer, baseWritten, syncStatus, growWritten, 
 
     utils.startTestGroup(@"Reader and Writer on One File")
 
-    seed := utils.perRunNonce() + $33
-    utils.fillBufferWithPattern(@ioBuffer, RW_BASE_BYTES + RW_GROW_BYTES, seed)
+    seed := $33
+    utils.fillBufferWithNonce(@ioBuffer, RW_BASE_BYTES + RW_GROW_BYTES, seed)
     sd.deleteFile(@rwFile)                              ' a leftover from an earlier run, or E_FILE_NOT_FOUND
     writer := sd.createFileNew(@rwFile)
     baseWritten := sd.writeHandle(writer, @ioBuffer, RW_BASE_BYTES)
@@ -1197,7 +1199,7 @@ PRI testReaderAndWriter() | seed, writer, baseWritten, syncStatus, growWritten, 
     bytesRead := sd.readHandle(reader, @readBuffer, 256)
     utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
     utils.evaluateSubValue(bytesRead, @"reader's read count", RW_BASE_BYTES)
-    utils.evaluateSubBool(utils.verifyBufferPattern(@readBuffer, RW_BASE_BYTES, seed), @"reader's bytes", true)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@readBuffer, RW_BASE_BYTES, seed), @"reader's bytes", true)
     utils.evaluateSubBool(sd.eofHandle(reader), @"reader at EOF", true)
     utils.showSubTestResults()
 
@@ -1211,7 +1213,7 @@ PRI testReaderAndWriter() | seed, writer, baseWritten, syncStatus, growWritten, 
     bytesRead := sd.readHandle(reader, @readBuffer, 256)
     utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
     utils.evaluateSubValue(bytesRead, @"reader's read count", RW_GROW_BYTES)
-    utils.evaluateSubBool(utils.verifyBufferPattern(@readBuffer, RW_GROW_BYTES, seed + RW_BASE_BYTES), @"reader's new bytes", true)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@readBuffer, RW_GROW_BYTES, seed + RW_BASE_BYTES), @"reader's new bytes", true)
     utils.evaluateSubValue(closeIfOpen(reader), @"close the reader", sd.SUCCESS)
     utils.evaluateSubValue(sd.closeFileHandle(writer), @"close the writer", sd.SUCCESS)
     utils.showSubTestResults()
@@ -1234,7 +1236,7 @@ PRI testReaderOnBoundary() | seed, bSeeded, reader, seekReader, firstRead, secon
 
     utils.startTestGroup(@"Reader on a Sector Boundary")
 
-    seed := utils.perRunNonce() + $66
+    seed := $66
     bSeeded := writePatternFile(@warmFile, WARM_FILE_BYTES, seed)
     reader := sd.openFileRead(@warmFile)
     seekReader := sd.openFileRead(@warmFile)
@@ -1251,7 +1253,7 @@ PRI testReaderOnBoundary() | seed, bSeeded, reader, seekReader, firstRead, secon
     writer := sd.openFileWrite(@warmFile)
     utils.evaluateSubBool(writer >= 0, @"openFileWrite opens the file", true)
     utils.evaluateSubValue(sd.seekHandle(writer, 0), @"seek the writer to 0", sd.SUCCESS)
-    utils.fillBufferWithPattern(@ioBuffer, sd.SECTOR_SIZE, seed + WARM_NEW_SEED_OFFSET)
+    utils.fillBufferWithNonce(@ioBuffer, sd.SECTOR_SIZE, seed + WARM_NEW_SEED_OFFSET)
     utils.evaluateSubValue(sd.writeHandle(writer, @ioBuffer, sd.SECTOR_SIZE), @"rewrite sector 0 with a new pattern", sd.SECTOR_SIZE)
     utils.evaluateSubValue(sd.syncHandle(writer), @"sync the writer", sd.SUCCESS)
     utils.evaluateSubValue(sd.tellHandle(reader), @"reader's position is still the boundary", sd.SECTOR_SIZE)
@@ -1260,7 +1262,7 @@ PRI testReaderOnBoundary() | seed, bSeeded, reader, seekReader, firstRead, secon
     count := sd.readHandle(reader, @ioBuffer, NEAR_LEN)
     utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
     utils.evaluateSubValue(count, @"bytes read from the boundary", NEAR_LEN)
-    utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, NEAR_LEN, seed + SEED_STEP), @"the bytes are sector 1's, not sector 0's again", true)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@ioBuffer, NEAR_LEN, seed + SEED_STEP), @"the bytes are sector 1's, not sector 0's again", true)
     utils.showSubTestResults()
 
     utils.startTest(@"A reader on the same boundary that seeks back into the rewritten sector reads its new bytes")
@@ -1271,7 +1273,7 @@ PRI testReaderOnBoundary() | seed, bSeeded, reader, seekReader, firstRead, secon
     count := sd.readHandle(seekReader, @ioBuffer, NEAR_LEN)
     utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
     utils.evaluateSubValue(count, @"bytes read after the seek", NEAR_LEN)
-    utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, NEAR_LEN, seed + WARM_NEW_SEED_OFFSET + WARM_SEEK_POS), @"the bytes are the rewritten ones", true)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@ioBuffer, NEAR_LEN, seed + WARM_NEW_SEED_OFFSET + WARM_SEEK_POS), @"the bytes are the rewritten ones", true)
     utils.evaluateSubValue(closeIfOpen(writer), @"close the writer", sd.SUCCESS)
     utils.evaluateSubValue(closeIfOpen(reader), @"close the reader", sd.SUCCESS)
     utils.evaluateSubValue(closeIfOpen(seekReader), @"close the seeking reader", sd.SUCCESS)
@@ -1307,7 +1309,7 @@ PRI testBoundaryReaderFailedWrite() | seed, bSeeded, reader, seekReader, firstRe
 
     utils.startTestGroup(@"Reader on a Sector Boundary, Write Fails")
 
-    seed := utils.perRunNonce() + $67
+    seed := $67
     bSeeded := writePatternFile(@warmFailFile, WARM_FILE_BYTES, seed)
     reader := sd.openFileRead(@warmFailFile)
     seekReader := sd.openFileRead(@warmFailFile)
@@ -1321,7 +1323,7 @@ PRI testBoundaryReaderFailedWrite() | seed, bSeeded, reader, seekReader, firstRe
 
     writer := sd.openFileWrite(@warmFailFile)
     seekStatus := sd.seekHandle(writer, 0)
-    utils.fillBufferWithPattern(@ioBuffer, sd.SECTOR_SIZE, seed + WARM_NEW_SEED_OFFSET)
+    utils.fillBufferWithNonce(@ioBuffer, sd.SECTOR_SIZE, seed + WARM_NEW_SEED_OFFSET)
     written := sd.writeHandle(writer, @ioBuffer, sd.SECTOR_SIZE)
     sd.clearTestErrors()
     sd.setTestFailWriteAfter(1)
@@ -1340,7 +1342,7 @@ PRI testBoundaryReaderFailedWrite() | seed, bSeeded, reader, seekReader, firstRe
     count := sd.readHandle(reader, @ioBuffer, NEAR_LEN)
     utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
     utils.evaluateSubValue(count, @"bytes read from the boundary", NEAR_LEN)
-    utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, NEAR_LEN, seed + SEED_STEP), @"the bytes are sector 1's, not sector 0's again", true)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@ioBuffer, NEAR_LEN, seed + SEED_STEP), @"the bytes are sector 1's, not sector 0's again", true)
     utils.evaluateSubValue(sd.fileSizeHandle(reader), @"reader's size is unchanged", WARM_FILE_BYTES)
     utils.evaluateSubValue(sd.tellHandle(reader), @"reader's position moved on by the bytes it read", sd.SECTOR_SIZE + NEAR_LEN)
     utils.showSubTestResults()
@@ -1353,7 +1355,7 @@ PRI testBoundaryReaderFailedWrite() | seed, bSeeded, reader, seekReader, firstRe
     count := sd.readHandle(seekReader, @ioBuffer, NEAR_LEN)
     utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
     utils.evaluateSubValue(count, @"bytes read after the seek", NEAR_LEN)
-    utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, NEAR_LEN, seed + WARM_SEEK_POS), @"the bytes are the card's, which the failed write left unchanged", true)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@ioBuffer, NEAR_LEN, seed + WARM_SEEK_POS), @"the bytes are the card's, which the failed write left unchanged", true)
     utils.showSubTestResults()
 
     ' close reports the first failure latched on the handle: the earlier failed sync's
@@ -1367,14 +1369,14 @@ PRI testBoundaryReaderFailedWrite() | seed, bSeeded, reader, seekReader, firstRe
     count := sd.readHandle(reader, @ioBuffer, NEAR_LEN)
     utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
     utils.evaluateSubValue(count, @"bytes the first reader read", NEAR_LEN)
-    utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, NEAR_LEN, seed + WARM_NEW_SEED_OFFSET + WARM_SEEK_POS), @"the first reader's bytes are the new ones", true)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@ioBuffer, NEAR_LEN, seed + WARM_NEW_SEED_OFFSET + WARM_SEEK_POS), @"the first reader's bytes are the new ones", true)
     utils.evaluateSubValue(sd.seekHandle(seekReader, WARM_SEEK_POS), @"seek the second reader back to the same position", sd.SUCCESS)
     bytefill(@ioBuffer, 0, sd.SECTOR_SIZE)
     utils.initGuard(@ioBuffer_guard)
     count := sd.readHandle(seekReader, @ioBuffer, NEAR_LEN)
     utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
     utils.evaluateSubValue(count, @"bytes the second reader read", NEAR_LEN)
-    utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, NEAR_LEN, seed + WARM_NEW_SEED_OFFSET + WARM_SEEK_POS), @"the second reader's bytes are the new ones", true)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@ioBuffer, NEAR_LEN, seed + WARM_NEW_SEED_OFFSET + WARM_SEEK_POS), @"the second reader's bytes are the new ones", true)
     utils.evaluateSubValue(closeIfOpen(writer), @"close the writer reports the latched E_WRITE_REJECTED", sd.E_WRITE_REJECTED)
     utils.evaluateSubValue(closeIfOpen(reader), @"close the first reader", sd.SUCCESS)
     utils.evaluateSubValue(closeIfOpen(seekReader), @"close the second reader", sd.SUCCESS)
@@ -1409,7 +1411,7 @@ PRI testBoundaryReaderFailedReload() | seed, bSeeded, reader, seekReader, firstR
 
     utils.startTestGroup(@"Reader on a Sector Boundary, Write And Reload Fail")
 
-    seed := utils.perRunNonce() + $68
+    seed := $68
     bSeeded := writePatternFile(@warmReloadFile, WARM_FILE_BYTES, seed)
     reader := sd.openFileRead(@warmReloadFile)
     seekReader := sd.openFileRead(@warmReloadFile)
@@ -1424,7 +1426,7 @@ PRI testBoundaryReaderFailedReload() | seed, bSeeded, reader, seekReader, firstR
 
     writer := sd.openFileWrite(@warmReloadFile)
     seekStatus := sd.seekHandle(writer, 0)
-    utils.fillBufferWithPattern(@ioBuffer, sd.SECTOR_SIZE, seed + WARM_NEW_SEED_OFFSET)
+    utils.fillBufferWithNonce(@ioBuffer, sd.SECTOR_SIZE, seed + WARM_NEW_SEED_OFFSET)
     written := sd.writeHandle(writer, @ioBuffer, sd.SECTOR_SIZE)
     sd.clearTestErrors()
     sd.setTestFailWriteAfter(1)
@@ -1442,7 +1444,7 @@ PRI testBoundaryReaderFailedReload() | seed, bSeeded, reader, seekReader, firstR
     count := sd.readHandle(reader, @ioBuffer, NEAR_LEN)
     utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
     utils.evaluateSubValue(count, @"bytes read from the boundary", NEAR_LEN)
-    utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, NEAR_LEN, seed + SEED_STEP), @"the bytes are sector 1's, not sector 0's again", true)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@ioBuffer, NEAR_LEN, seed + SEED_STEP), @"the bytes are sector 1's, not sector 0's again", true)
     utils.evaluateSubValue(sd.fileSizeHandle(reader), @"reader's size is unchanged", WARM_FILE_BYTES)
     utils.evaluateSubValue(sd.tellHandle(reader), @"reader's position moved on by the bytes it read", sd.SECTOR_SIZE + NEAR_LEN)
     utils.showSubTestResults()
@@ -1455,7 +1457,7 @@ PRI testBoundaryReaderFailedReload() | seed, bSeeded, reader, seekReader, firstR
     count := sd.readHandle(seekReader, @ioBuffer, NEAR_LEN)
     utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
     utils.evaluateSubValue(count, @"bytes read after the seek", NEAR_LEN)
-    utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, NEAR_LEN, seed + WARM_SEEK_POS), @"the bytes are the card's, which the failed write left unchanged", true)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@ioBuffer, NEAR_LEN, seed + WARM_SEEK_POS), @"the bytes are the card's, which the failed write left unchanged", true)
     utils.showSubTestResults()
 
     ' close reports the first failure latched on the handle (the failed sync's E_WRITE_REJECTED),
@@ -1469,7 +1471,7 @@ PRI testBoundaryReaderFailedReload() | seed, bSeeded, reader, seekReader, firstR
     count := sd.readHandle(reader, @ioBuffer, NEAR_LEN)
     utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
     utils.evaluateSubValue(count, @"bytes the first reader read", NEAR_LEN)
-    utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, NEAR_LEN, seed + WARM_NEW_SEED_OFFSET + WARM_SEEK_POS), @"the first reader's bytes are the new ones", true)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@ioBuffer, NEAR_LEN, seed + WARM_NEW_SEED_OFFSET + WARM_SEEK_POS), @"the first reader's bytes are the new ones", true)
     utils.evaluateSubValue(closeIfOpen(writer), @"close the writer reports the latched E_WRITE_REJECTED", sd.E_WRITE_REJECTED)
     utils.evaluateSubValue(closeIfOpen(reader), @"close the first reader", sd.SUCCESS)
     utils.evaluateSubValue(closeIfOpen(seekReader), @"close the second reader", sd.SUCCESS)
@@ -1528,7 +1530,7 @@ PRI testStaleHandles() | seed, bSeeded, staleHandle, staleClose, reissued, seekS
 
     utils.startTestGroup(@"Stale Handles")
 
-    seed := utils.perRunNonce() + $44
+    seed := $44
     bSeeded := writePatternFile(@staleFile, STALE_FILE_BYTES, seed)
     staleHandle := sd.openFileRead(@testfile1)
     staleClose := sd.closeFileHandle(staleHandle)
@@ -1652,9 +1654,9 @@ PRI testAppendAfterReopen() : bMounted | clusBytes, seed512, seed1K, seedClus, b
     bMounted := true
 
     clusBytes := sd.clusterBytes()
-    seed512 := utils.perRunNonce() + $10
-    seed1K := utils.perRunNonce() + $20
-    seedClus := utils.perRunNonce() + $30
+    seed512 := $10
+    seed1K := $20
+    seedClus := $30
 
     bSeeded512 := utils.requireSetup(writePatternFile(@append512File, sd.SECTOR_SIZE, seed512), @"SETUP: write a 512-byte file")
     if bSeeded512
@@ -1719,9 +1721,9 @@ PRI testSeekToSize() : bMounted | clusBytes, secBytes, seed1C, seed2C, seedSec, 
 
     clusBytes := sd.clusterBytes()
     secBytes := clusBytes + sd.SECTOR_SIZE
-    seed1C := utils.perRunNonce() + $50
-    seed2C := utils.perRunNonce() + $60
-    seedSec := utils.perRunNonce() + $70
+    seed1C := $50
+    seed2C := $60
+    seedSec := $70
 
     bSeeded1C := utils.requireSetup(writePatternFile(@seek1CFile, clusBytes, seed1C), @"SETUP: write a one-cluster file")
     if bSeeded1C
@@ -1792,7 +1794,7 @@ PRI testNearbySeek() : bMounted | seed, newSeed, bSeeded, writer, bWritten, seek
     utils.startTestGroup(@"Seek To A Nearby Position")
     bMounted := true
 
-    seed := utils.perRunNonce() + $B0
+    seed := $B0
     newSeed := seed + NEAR_NEW_SEED_OFFSET
 
     bSeeded := utils.requireSetup(writePatternFile(@nearReadFile, 2 * sd.SECTOR_SIZE, seed), @"SETUP: write a 1024-byte file")
@@ -1821,7 +1823,7 @@ PRI testNearbySeek() : bMounted | seed, newSeed, bSeeded, writer, bWritten, seek
         ' Written only after a seek that succeeded, so a refused seek cannot send the bytes
         ' to the end of the file
         if seekStatus == sd.SUCCESS
-            utils.fillBufferWithPattern(@ioBuffer, NEAR_LEN, newSeed)
+            utils.fillBufferWithNonce(@ioBuffer, NEAR_LEN, newSeed)
             written := sd.writeHandle(writer, @ioBuffer, NEAR_LEN)
             utils.evaluateSubValue(written, @"bytes accepted at 512", NEAR_LEN)
         else
@@ -1849,20 +1851,20 @@ PRI testNearbySeek() : bMounted | seed, newSeed, bSeeded, writer, bWritten, seek
         count := sd.readHandle(handle, @ioBuffer, sd.SECTOR_SIZE)
         utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
         utils.evaluateSubValue(count, @"read of bytes 0 to 511", sd.SECTOR_SIZE)
-        utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, sd.SECTOR_SIZE, seed), @"bytes 0 to 511 hold sector 0's pattern", true)
+        utils.evaluateSubBool(utils.verifyBufferNonce(@ioBuffer, sd.SECTOR_SIZE, seed), @"bytes 0 to 511 hold sector 0's pattern", true)
         bytefill(@ioBuffer, 0, sd.SECTOR_SIZE)
         utils.initGuard(@ioBuffer_guard)
         count := sd.readHandle(handle, @ioBuffer, NEAR_LEN)
         utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
         utils.evaluateSubValue(count, @"read of bytes 512 to 521", NEAR_LEN)
-        utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, NEAR_LEN, newSeed), @"bytes 512 to 521 hold the new pattern", true)
+        utils.evaluateSubBool(utils.verifyBufferNonce(@ioBuffer, NEAR_LEN, newSeed), @"bytes 512 to 521 hold the new pattern", true)
         bytefill(@ioBuffer, 0, sd.SECTOR_SIZE)
         utils.initGuard(@ioBuffer_guard)
         count := sd.readHandle(handle, @ioBuffer, sd.SECTOR_SIZE)
         utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
         ' Sector 1 offsets 10 to 87: the rest of the 600 bytes, which the second write must not touch
         utils.evaluateSubValue(count, @"read of bytes 522 to 599, which stops at the size", NEAR_POS - sd.SECTOR_SIZE - NEAR_LEN)
-        utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, NEAR_POS - sd.SECTOR_SIZE - NEAR_LEN, seed + SEED_STEP + NEAR_LEN), @"bytes 522 to 599 hold sector 1's pattern from offset 10", true)
+        utils.evaluateSubBool(utils.verifyBufferNonce(@ioBuffer, NEAR_POS - sd.SECTOR_SIZE - NEAR_LEN, seed + SEED_STEP + NEAR_LEN), @"bytes 522 to 599 hold sector 1's pattern from offset 10", true)
         utils.evaluateSubValue(closeIfOpen(handle), @"close the read handle", sd.SUCCESS)
         utils.showSubTestResults()
 
@@ -1905,7 +1907,7 @@ PRI testFailedClusterStep() : bMounted | clusBytes, seedA, seedB, seedTail, writ
     bMounted := true
 
     clusBytes := sd.clusterBytes()
-    seedA := utils.perRunNonce() + $C0
+    seedA := $C0
     seedB := seedA + STEP_B_SEED_OFFSET
     seedTail := seedA + STEP_TAIL_SEED_OFFSET
 
@@ -1931,7 +1933,7 @@ PRI testFailedClusterStep() : bMounted | clusBytes, seedA, seedB, seedTail, writ
         ' The hook is armed for the one call and disarmed before anything is checked
         utils.startTest(@"A write at the end of a full cluster with no cluster to take returns E_DISK_FULL and leaves the handle where it was")
         utils.setCheckCountPerTest(4)
-        utils.fillBufferWithPattern(@ioBuffer, STEP_LEN, seedTail)
+        utils.fillBufferWithNonce(@ioBuffer, STEP_LEN, seedTail)
         sd.setTestMaxClusters(1)
         written := sd.writeHandle(writerA, @ioBuffer, STEP_LEN)
         sd.setTestMaxClusters(0)
@@ -2013,7 +2015,7 @@ PRI testFailedClusterStep() : bMounted | clusBytes, seedA, seedB, seedTail, writ
         count := sd.readHandle(reader, @ioBuffer, STEP_LEN)
         utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
         utils.evaluateSubValue(count, @"readHandle after the failure", STEP_LEN)
-        utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, STEP_LEN, seedA + (clusBytes / sd.SECTOR_SIZE) * SEED_STEP), @"the bytes are A's bytes at the end of its first cluster", true)
+        utils.evaluateSubBool(utils.verifyBufferNonce(@ioBuffer, STEP_LEN, seedA + (clusBytes / sd.SECTOR_SIZE) * SEED_STEP), @"the bytes are A's bytes at the end of its first cluster", true)
         utils.evaluateSubValue(sd.tellHandle(reader), @"position", clusBytes + STEP_LEN)
         utils.evaluateSubValue(closeIfOpen(reader), @"close: the failed read's error is latched", sd.E_CRC_ERROR)
         utils.showSubTestResults()
@@ -2037,7 +2039,7 @@ PRI testChainShorterThanSize() : bMounted | clusBytes, seed, freeBefore, bSeeded
     bMounted := true
 
     clusBytes := sd.clusterBytes()
-    seed := utils.perRunNonce() + $E0
+    seed := $E0
 
     sd.deleteFile(@shortChainFile)                      ' a leftover from an earlier run, or E_FILE_NOT_FOUND
     freeBefore := sd.freeSpace()
@@ -2084,7 +2086,7 @@ PRI testFailedClose() : bMounted | seed, writer, written, closeStatus, injected,
     utils.startTestGroup(@"Failed Close")
     bMounted := true
 
-    seed := utils.perRunNonce() + $80
+    seed := $80
     sd.deleteFile(@failCloseFile)                       ' a leftover from an earlier run, or E_FILE_NOT_FOUND
     writer := sd.createFileNew(@failCloseFile)
     ifnot utils.requireSetup(writer >= 0, @"SETUP: create the file whose close fails")
@@ -2094,7 +2096,7 @@ PRI testFailedClose() : bMounted | seed, writer, written, closeStatus, injected,
     ' the injected failure in the close's place.
     utils.startTest(@"A close whose flush fails returns E_WRITE_REJECTED and the handle stays open")
     utils.setCheckCountPerTest(5)
-    utils.fillBufferWithPattern(@ioBuffer, APPEND_BYTES, seed)
+    utils.fillBufferWithNonce(@ioBuffer, APPEND_BYTES, seed)
     written := sd.writeHandle(writer, @ioBuffer, APPEND_BYTES)
     sd.clearTestErrors()
     sd.setTestFailWriteAfter(1)
@@ -2146,8 +2148,8 @@ PRI testUnmountWithOpenHandles() : bMounted | seed, writer, written, reader, dir
     utils.startTestGroup(@"Unmount With Open Handles")
     bMounted := true
 
-    seed := utils.perRunNonce() + $90
-    utils.fillBufferWithPattern(@ioBuffer, APPEND_BYTES, seed)
+    seed := $90
+    utils.fillBufferWithNonce(@ioBuffer, APPEND_BYTES, seed)
     sd.deleteFile(@unmountFile)                         ' a leftover from an earlier run, or E_FILE_NOT_FOUND
     writer := sd.createFileNew(@unmountFile)
     written := sd.writeHandle(writer, @ioBuffer, APPEND_BYTES)
@@ -2267,7 +2269,7 @@ PRI testUnmountReportsFailures() : bMounted | seed, oldBytes, writer, written, s
     utils.startTestGroup(@"Unmount Reports Handle Failures")
     bMounted := true
 
-    seed := utils.perRunNonce() + $A0
+    seed := $A0
     oldBytes := sd.SECTOR_SIZE + APPEND_BYTES
 
     ' (b) The final flush fails
@@ -2275,7 +2277,7 @@ PRI testUnmountReportsFailures() : bMounted | seed, oldBytes, writer, written, s
     ifnot utils.requireSetup(writePatternFile(@unmountFailFile, oldBytes, seed), @"SETUP: write the file whose unmount flush fails")
         return
     writer := sd.openFileWrite(@unmountFailFile)
-    utils.fillBufferWithPattern(@ioBuffer, APPEND_BYTES, seed + APPEND_SEED_OFFSET)
+    utils.fillBufferWithNonce(@ioBuffer, APPEND_BYTES, seed + APPEND_SEED_OFFSET)
     written := sd.writeHandle(writer, @ioBuffer, APPEND_BYTES)
     ifnot utils.requireSetup(writer >= 0 and written == APPEND_BYTES, @"SETUP: a write handle with an unflushed append")
         closeIfOpen(writer)
@@ -2313,7 +2315,7 @@ PRI testUnmountReportsFailures() : bMounted | seed, oldBytes, writer, written, s
     ' the write that follows flushes it and lands the rest, and every byte reaches the card.
     sd.deleteFile(@unmountLatchFile)                    ' a leftover from an earlier run, or E_FILE_NOT_FOUND
     writer := sd.createFileNew(@unmountLatchFile)
-    utils.fillBufferWithPattern(@ioBuffer, sd.SECTOR_SIZE, seed)
+    utils.fillBufferWithNonce(@ioBuffer, sd.SECTOR_SIZE, seed)
     written := sd.writeHandle(writer, @ioBuffer, APPEND_BYTES)
     ifnot utils.requireSetup(writer >= 0 and written == APPEND_BYTES, @"SETUP: create the file whose handle carries an earlier failure")
         closeIfOpen(writer)
@@ -2363,10 +2365,10 @@ PRI testUnmountReportsFailures() : bMounted | seed, oldBytes, writer, written, s
     utils.evaluateSubValue(sd.fileSizeHandle(writer), @"file size", APPEND_BYTES + sd.SECTOR_SIZE)
     bytefill(@ioBuffer, 0, sd.SECTOR_SIZE)
     count := sd.readHandle(writer, @ioBuffer, APPEND_BYTES)
-    bPrefix := count == APPEND_BYTES and utils.verifyBufferPattern(@ioBuffer, APPEND_BYTES, seed)
+    bPrefix := count == APPEND_BYTES and utils.verifyBufferNonce(@ioBuffer, APPEND_BYTES, seed)
     bytefill(@ioBuffer, 0, sd.SECTOR_SIZE)
     count := sd.readHandle(writer, @ioBuffer, sd.SECTOR_SIZE)
-    bBody := count == sd.SECTOR_SIZE and utils.verifyBufferPattern(@ioBuffer, sd.SECTOR_SIZE, seed)
+    bBody := count == sd.SECTOR_SIZE and utils.verifyBufferNonce(@ioBuffer, sd.SECTOR_SIZE, seed)
     utils.evaluateSubBool(bPrefix and bBody, @"the bytes are the two writes' bytes in order", true)
     utils.evaluateSubValue(closeIfOpen(writer), @"close the read handle", sd.SUCCESS)
     utils.showSubTestResults()
@@ -2478,7 +2480,7 @@ PRI testReaderBufferAfterErase() : bMounted | eraseSectors, secPerClus, dataSec,
         return
 
     ' Plant the hint: unmount first, because unmount writes the driver's own hint to FSInfo
-    seed := utils.perRunNonce() + ERASE_SEED_OFFSET
+    seed := ERASE_SEED_OFFSET
     bSaved := false
     bOk := false
     if sd.unmount() == sd.SUCCESS
@@ -2497,7 +2499,7 @@ PRI testReaderBufferAfterErase() : bMounted | eraseSectors, secPerClus, dataSec,
         bSeeded := writePatternFile(@eraseFile, ERASE_FILE_BYTES, seed)
     if bSeeded
         status := sd.readSectorRaw(fileSec + ERASE_SECTOR_INDEX, @eraseCardBuf)
-        bSeeded := (status == sd.SUCCESS) and utils.verifyBufferPattern(@eraseCardBuf, sd.SECTOR_SIZE, seed + ERASE_SECTOR_INDEX * SEED_STEP)
+        bSeeded := (status == sd.SUCCESS) and utils.verifyBufferNonce(@eraseCardBuf, sd.SECTOR_SIZE, seed + ERASE_SECTOR_INDEX * SEED_STEP)
     utils.requireSetup(bSeeded, @"SETUP: the file's second sector lies where the erase will reach it")
 
     if bSeeded
@@ -2508,7 +2510,7 @@ PRI testReaderBufferAfterErase() : bMounted | eraseSectors, secPerClus, dataSec,
         eraseStatus := sd.debugEraseBlock(blockStart)
         cardStatus := sd.testCMD13()                    ' the card's own state straight after the erase reported done
         status := sd.readSectorRaw(fileSec + ERASE_SECTOR_INDEX, @eraseCardBuf)
-        bChanged := (status == sd.SUCCESS) and not utils.verifyBufferPattern(@eraseCardBuf, sd.SECTOR_SIZE, seed + ERASE_SECTOR_INDEX * SEED_STEP)
+        bChanged := (status == sd.SUCCESS) and not utils.verifyBufferNonce(@eraseCardBuf, sd.SECTOR_SIZE, seed + ERASE_SECTOR_INDEX * SEED_STEP)
         debug("  erase status ", sdec_(eraseStatus), ", CMD13 R2 ", uhex_word_(cardStatus), ", raw read status ", sdec_(status), ", first byte ", uhex_byte_(eraseCardBuf[0]))
         utils.evaluateSubValue(eraseStatus, @"debugEraseBlock()", sd.SUCCESS)
         utils.evaluateSubBool(bChanged, @"the erase changed the sector on the card", true)
@@ -2581,13 +2583,13 @@ PRI testWriteAtCap() | handle, written, bPlanted, freeBefore, freeFile, seed, ca
         sd.deleteFile(@capFile)
         return
 
-    seed := utils.perRunNonce() + CAP_SEED_OFFSET
+    seed := CAP_SEED_OFFSET
     utils.startTest(@"A write that would pass MAX_FILE_SIZE is cut to the bytes that fit with E_FILE_TOO_LARGE, and a write at the cap accepts nothing, and the close reports that latched E_FILE_TOO_LARGE")
     utils.setCheckCountPerTest(8)
     handle := sd.openFileWrite(@capFile)
     utils.evaluateSubBool(handle >= 0, @"openFileWrite() opens the file", true)
     utils.evaluateSubValueHex(sd.tellHandle(handle), @"position after the open is the size", capSize)
-    utils.fillBufferWithPattern(@ioBuffer, CAP_WRITE_BYTES, seed)
+    utils.fillBufferWithNonce(@ioBuffer, CAP_WRITE_BYTES, seed)
     written := sd.writeHandle(handle, @ioBuffer, CAP_WRITE_BYTES)
     utils.evaluateSubValue(written, @"bytes accepted of the 200 asked for", CAP_ROOM_BYTES)
     utils.evaluateSubValue(sd.handleError(handle), @"handleError after the cut write", sd.E_FILE_TOO_LARGE)
@@ -2602,7 +2604,7 @@ PRI testWriteAtCap() | handle, written, bPlanted, freeBefore, freeFile, seed, ca
     utils.setCheckCountPerTest(6)
     bSame := sd.readSectorRaw(capDataLba, @capReadBuf) == sd.SUCCESS
     utils.evaluateSubBool(bSame AND utils.bytesEqual(@capReadBuf, @capDataSaved, offsetInSector), @"the bytes of that sector before the position are as they were", true)
-    utils.evaluateSubBool(bSame AND utils.verifyBufferPattern(@capReadBuf + offsetInSector, CAP_ROOM_BYTES, seed), @"the 100 bytes that fit hold the pattern", true)
+    utils.evaluateSubBool(bSame AND utils.verifyBufferNonce(@capReadBuf + offsetInSector, CAP_ROOM_BYTES, seed), @"the 100 bytes that fit hold the pattern", true)
     utils.evaluateSubBool(bSame AND utils.bytesEqual(@capReadBuf + offsetInSector + CAP_ROOM_BYTES, @capDataSaved + offsetInSector + CAP_ROOM_BYTES, sd.SECTOR_SIZE - offsetInSector - CAP_ROOM_BYTES), @"the bytes after the cap are as they were", true)
     bSame := capFirstLba == capDataLba OR (sd.readSectorRaw(capFirstLba, @capReadBuf) == sd.SUCCESS AND utils.bytesEqual(@capReadBuf, @capFirstSaved, sd.SECTOR_SIZE))
     utils.evaluateSubBool(bSame, @"the cluster's first sector is as it was", true)
@@ -2637,7 +2639,7 @@ PRI makeCapFixture(capSize) : bOk | handle, idx, pEntry, vbrSec, fatSec, secPerF
     capSaved := false
     handle := sd.createFileNew(@capFile)
     if handle >= 0
-        utils.fillBufferWithPattern(@ioBuffer, sd.SECTOR_SIZE, utils.perRunNonce())
+        utils.fillBufferWithNonce(@ioBuffer, sd.SECTOR_SIZE, 0)
         bOk := sd.writeHandle(handle, @ioBuffer, sd.SECTOR_SIZE) == sd.SECTOR_SIZE
         if sd.closeFileHandle(handle) <> sd.SUCCESS
             bOk := false
@@ -2819,7 +2821,7 @@ PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainCluster
     utils.evaluateSubValue(closeIfOpen(handle), @"close", sd.SUCCESS)
     utils.showSubTestResults()
 
-    seed := utils.perRunNonce() + $A0
+    seed := $A0
     utils.startTest(@"A write across 2 GB is accepted and leaves the size as it was")
     utils.setCheckCountPerTest(8)
     writer := sd.openFileWrite(@bigFile)
@@ -2830,7 +2832,7 @@ PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainCluster
     ' Written only once the seek has walked the chain to this position, so the bytes land in
     ' clusters the chain holds
     if seekStatus == sd.SUCCESS
-        utils.fillBufferWithPattern(@ioBuffer, BIG_SPAN_LEN, seed)
+        utils.fillBufferWithNonce(@ioBuffer, BIG_SPAN_LEN, seed)
         written := sd.writeHandle(writer, @ioBuffer, BIG_SPAN_LEN)
         utils.evaluateSubValue(written, @"bytes accepted across 2 GB", BIG_SPAN_LEN)
     else
@@ -2856,7 +2858,7 @@ PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainCluster
     count := sd.readHandle(handle, @ioBuffer, BIG_SPAN_LEN)
     utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
     utils.evaluateSubValue(count, @"bytes read across 2 GB", BIG_SPAN_LEN)
-    utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, BIG_SPAN_LEN, seed), @"the bytes across 2 GB hold their pattern", true)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@ioBuffer, BIG_SPAN_LEN, seed), @"the bytes across 2 GB hold their pattern", true)
     utils.initGuard(@ioBuffer_guard)
     count := sd.readHandle(handle, @ioBuffer, sd.SECTOR_SIZE)
     utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
@@ -2908,7 +2910,7 @@ PRI appendAfterReopen(pName, size, appendSeed) | writer, written
     writer := sd.openFileWrite(pName)
     utils.evaluateSubBool(writer >= 0, @"openFileWrite opens the file", true)
     utils.evaluateSubValue(sd.tellHandle(writer), @"position after the open is the size", size)
-    utils.fillBufferWithPattern(@ioBuffer, APPEND_BYTES, appendSeed)
+    utils.fillBufferWithNonce(@ioBuffer, APPEND_BYTES, appendSeed)
     written := sd.writeHandle(writer, @ioBuffer, APPEND_BYTES)
     utils.evaluateSubValue(written, @"appended bytes accepted", APPEND_BYTES)
     utils.evaluateSubValue(sd.fileSizeHandle(writer), @"size after the append", size + APPEND_BYTES)
@@ -2935,7 +2937,7 @@ PRI seekToSizeAndAppend(pName, size, appendSeed) | writer, seekStatus, written
     utils.evaluateSubValue(sd.tellHandle(writer), @"position after the seek", size)
     ' A write after a refused seek would land at 0, over bytes the read-back must find intact
     if seekStatus == sd.SUCCESS
-        utils.fillBufferWithPattern(@ioBuffer, APPEND_BYTES, appendSeed)
+        utils.fillBufferWithNonce(@ioBuffer, APPEND_BYTES, appendSeed)
         written := sd.writeHandle(writer, @ioBuffer, APPEND_BYTES)
         utils.evaluateSubValue(written, @"appended bytes accepted at the size", APPEND_BYTES)
     else
@@ -2986,13 +2988,13 @@ PRI readAfterSeek(pName, firstLen, seekPos, expectSeed) | handle, count
     count := sd.readHandle(handle, @ioBuffer, NEAR_LEN)
     utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
     utils.evaluateSubValue(count, @"bytes read after the seek", NEAR_LEN)
-    utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, NEAR_LEN, expectSeed), @"the bytes are the file's bytes at the position seeked to", true)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@ioBuffer, NEAR_LEN, expectSeed), @"the bytes are the file's bytes at the position seeked to", true)
     utils.evaluateSubValue(closeIfOpen(handle), @"close", sd.SUCCESS)
 
 PRI writePatternRun(handle, startOffset, nBytes, seed) : bOk | done, chunk
 ' Write nBytes of the sector pattern to an open write handle, one sector at a time. The
 ' handle's position must be startOffset, a multiple of the sector size: the file's sector N
-' carries an incrementing byte pattern that starts at seed + N * SEED_STEP.
+' carries the per-run nonce pattern from position seed + N * SEED_STEP.
 '
 ' @param handle - A write handle positioned at startOffset
 ' @param startOffset - File offset of the first byte written, a multiple of sd.SECTOR_SIZE
@@ -3006,13 +3008,13 @@ PRI writePatternRun(handle, startOffset, nBytes, seed) : bOk | done, chunk
     done := 0
     repeat while done < nBytes and bOk
         chunk := (nBytes - done) <# sd.SECTOR_SIZE
-        utils.fillBufferWithPattern(@ioBuffer, chunk, seed + ((startOffset + done) / sd.SECTOR_SIZE) * SEED_STEP)
+        utils.fillBufferWithNonce(@ioBuffer, chunk, seed + ((startOffset + done) / sd.SECTOR_SIZE) * SEED_STEP)
         bOk := sd.writeHandle(handle, @ioBuffer, chunk) == chunk
         done += chunk
 
 PRI writePatternFile(pName, nBytes, seed) : bOk | handle, closeStatus
-' Create pName holding nBytes of the sector pattern: the file's sector N carries an
-' incrementing byte pattern that starts at seed + N * SEED_STEP.
+' Create pName holding nBytes of the sector pattern: the file's sector N carries the
+' per-run nonce pattern from position seed + N * SEED_STEP.
 '
 ' @param pName - Pointer to the filename
 ' @param nBytes - Bytes to write
@@ -3064,7 +3066,7 @@ PRI checkPatternFile(pName, nBytes, seed, appendLen, appendSeed) | handle, offse
         if count <> chunk
             debug("  short read at file offset ", udec_(offset), ": ", sdec_(count), " of ", udec_(chunk))
             bIntact := false
-        elseifnot utils.verifyBufferPattern(@ioBuffer, chunk, seed + (offset / sd.SECTOR_SIZE) * SEED_STEP)
+        elseifnot utils.verifyBufferNonce(@ioBuffer, chunk, seed + (offset / sd.SECTOR_SIZE) * SEED_STEP)
             debug("  pattern differs in the chunk at file offset ", udec_(offset))
             bIntact := false
         offset += chunk
@@ -3078,7 +3080,7 @@ PRI checkPatternFile(pName, nBytes, seed, appendLen, appendSeed) | handle, offse
     ifnot bAppendOk
         debug("  read after the original bytes returned ", sdec_(count), ", expected ", udec_(appendLen))
     if bAppendOk and appendLen > 0
-        bAppendOk := utils.verifyBufferPattern(@ioBuffer, appendLen, appendSeed)
+        bAppendOk := utils.verifyBufferNonce(@ioBuffer, appendLen, appendSeed)
     utils.evaluateSubBool(bAppendOk, @"exactly the appended bytes follow, holding their pattern", true)
     utils.evaluateSubValue(closeIfOpen(handle), @"close the read handle", sd.SUCCESS)
 

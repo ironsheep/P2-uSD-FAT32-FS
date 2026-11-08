@@ -26,9 +26,10 @@
 ''     - Fill pattern (bytes 8-503): Pattern-specific data
 ''     - Tail marker (bytes 504-511): CAFEBABE ^ nonce, pattern, pattern, sector#, sector#
 ''
-''   The nonce is a per-run byte (utils.perRunNonce()). Without it every run wrote
-''   byte-identical markers, so a write that silently did nothing still verified --
-''   against the previous run's data. The nonce makes stale sectors detectable.
+''   The nonce is a per-run 32-bit value (utils.perRunNonce()), XORed whole into each
+''   magic long. Without it every run wrote byte-identical markers, so a write that
+''   silently did nothing still verified -- against the previous run's data. The nonce
+''   makes stale sectors detectable.
 ''
 ''   This provides a full round-trip test of the streamer-based sector I/O.
 ''
@@ -87,6 +88,10 @@ CON
     PATTERN_C       = $C0
     PATTERN_D       = $D0
     PATTERN_E       = $E0
+
+    ' Magic longs of the head and tail markers, each XORed with the per-run nonce
+    MAGIC_HEAD      = $DEAD_BEEF
+    MAGIC_TAIL      = $CAFE_BABE
 
     ' Boot-record fields scratchRangeUsable() reads (FAT32 BPB, little-endian)
     BPB_SEC_PER_CLUS_OFFSET = $0D       ' BYTE in the boot sector: sectors per cluster
@@ -648,13 +653,14 @@ PRI bodyMatchesWriteBuf() : bMatch | idx
             bMatch := false
             quit
 
-PRI addBoundaryMarkers(sector, patternId) | secLow, nonce
+PRI addBoundaryMarkers(sector, patternId) | secLow, headMagic, tailMagic
 ' Add head and tail boundary markers to write_buf
 '
 ' @param sector - sector number for marker
 ' @param patternId - pattern identifier byte
 ' @local secLow - low byte of the sector number, written into both markers
-' @local nonce - per-run byte mixed into the magic values (see below)
+' @local headMagic - $DEAD_BEEF XOR the per-run nonce, stored most significant byte first
+' @local tailMagic - $CAFE_BABE XOR the per-run nonce, stored most significant byte first
 '
 ' Head (bytes 0-7): sector#, sector#, pattern, pattern, DEADBEEF ^ nonce
 ' Tail (bytes 504-511): CAFEBABE ^ nonce, pattern, pattern, sector#, sector#
@@ -663,27 +669,29 @@ PRI addBoundaryMarkers(sector, patternId) | secLow, nonce
 ' IDENTICAL markers, so a write that silently did nothing would still read back a perfect
 ' match -- from the PREVIOUS run's data sitting in those sectors. Phases 2 and 3
 ' re-read what phase 1 wrote, so all three phases could pass without a single byte
-' having been written this run. Mixing utils.perRunNonce() into the magic values
-' makes last run's bytes distinguishable from this run's.
+' having been written this run. XORing all 32 bits of utils.perRunNonce() into each magic
+' long makes last run's bytes distinguishable from this run's unless the two nonces are
+' equal.
 
     secLow := sector & $FF
-    nonce := utils.perRunNonce()
+    headMagic := MAGIC_HEAD ^ utils.perRunNonce()
+    tailMagic := MAGIC_TAIL ^ utils.perRunNonce()
 
     ' Head marker (bytes 0-7)
     write_buf[0] := secLow
     write_buf[1] := secLow
     write_buf[2] := patternId
     write_buf[3] := patternId
-    write_buf[4] := $DE ^ nonce
-    write_buf[5] := $AD ^ nonce
-    write_buf[6] := $BE ^ nonce
-    write_buf[7] := $EF ^ nonce
+    write_buf[4] := headMagic >> 24
+    write_buf[5] := headMagic >> 16
+    write_buf[6] := headMagic >> 8
+    write_buf[7] := headMagic
 
     ' Tail marker (bytes 504-511)
-    write_buf[504] := $CA ^ nonce
-    write_buf[505] := $FE ^ nonce
-    write_buf[506] := $BA ^ nonce
-    write_buf[507] := $BE ^ nonce
+    write_buf[504] := tailMagic >> 24
+    write_buf[505] := tailMagic >> 16
+    write_buf[506] := tailMagic >> 8
+    write_buf[507] := tailMagic
     write_buf[508] := patternId
     write_buf[509] := patternId
     write_buf[510] := secLow
@@ -751,19 +759,23 @@ PRI verifyPattern(sector, expectedPattern) : bOk | rdStatus
         debug("  -> FAIL (readback mismatch, API returned SUCCESS)")
         dumpReadFailDiag()
 
-PRI verifyMarkers(sector, expectedPattern) : bOk | secLow, nonce
+PRI verifyMarkers(sector, expectedPattern) : bOk | secLow, nonce, gotHead, gotTail
 ' Verify head and tail markers in read_buf
 '
 ' @param sector - sector number for expected marker values
 ' @param expectedPattern - expected pattern ID
 ' @returns bOk - true if all markers match
 ' @local secLow - low byte of the sector number the markers must carry
-' @local nonce - the same per-run byte addBoundaryMarkers() mixed in; a sector left
+' @local nonce - the same per-run nonce addBoundaryMarkers() XORed in; a sector left
 '                by an EARLIER run carries that run's nonce and fails here
+' @local gotHead - the head magic long as read, bytes 4-7 most significant first
+' @local gotTail - the tail magic long as read, bytes 504-507 most significant first
 
     bOk := true
     secLow := sector & $FF
     nonce := utils.perRunNonce()
+    gotHead := read_buf[4] << 24 | read_buf[5] << 16 | read_buf[6] << 8 | read_buf[7]
+    gotTail := read_buf[504] << 24 | read_buf[505] << 16 | read_buf[506] << 8 | read_buf[507]
 
     ' Check head marker
     if read_buf[0] <> secLow or read_buf[1] <> secLow
@@ -774,14 +786,14 @@ PRI verifyMarkers(sector, expectedPattern) : bOk | secLow, nonce
         debug(zstr_(@qErrPatternId), " ", uhex_byte_(expectedPattern), ", got ", uhex_byte_(read_buf[2]))
         bOk := false
 
-    if read_buf[4] <> ($DE ^ nonce) or read_buf[5] <> ($AD ^ nonce) or read_buf[6] <> ($BE ^ nonce) or read_buf[7] <> ($EF ^ nonce)
-        debug(zstr_(@qErrHeadMagic), "^", uhex_byte_(nonce), ", got ", uhex_byte_(read_buf[4]), uhex_byte_(read_buf[5]), uhex_byte_(read_buf[6]), uhex_byte_(read_buf[7]))
+    if gotHead <> (MAGIC_HEAD ^ nonce)
+        debug(zstr_(@qErrHeadMagic), "^", uhex_long_(nonce), ", got ", uhex_long_(gotHead))
         debug(zstr_(@qStaleDataNote))
         bOk := false
 
     ' Check tail marker
-    if read_buf[504] <> ($CA ^ nonce) or read_buf[505] <> ($FE ^ nonce) or read_buf[506] <> ($BA ^ nonce) or read_buf[507] <> ($BE ^ nonce)
-        debug(zstr_(@qErrTailMagic), "^", uhex_byte_(nonce))
+    if gotTail <> (MAGIC_TAIL ^ nonce)
+        debug(zstr_(@qErrTailMagic), "^", uhex_long_(nonce), ", got ", uhex_long_(gotTail))
         bOk := false
 
     if read_buf[508] <> expectedPattern or read_buf[509] <> expectedPattern

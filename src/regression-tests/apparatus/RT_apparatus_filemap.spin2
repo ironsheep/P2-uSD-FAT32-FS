@@ -1,0 +1,525 @@
+'' =================================================================================================
+''
+''   File....... RT_apparatus_filemap.spin2
+''   Purpose.... Apparatus probe for isp_rt_filemap: a small file is planted by raw writes at
+''               clusters the probe chooses, and sectorOfOffset() must name the sector the plant
+''               put each offset in, and that sector must hold the stamp the plant wrote there.
+''               The driver's own file read then confirms the plant is the file it describes
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... 08 NOV 2026
+''
+'' =================================================================================================
+''
+'' A PROBE, NOT A SUITE. Two truths stand against isp_rt_filemap, neither of them its code:
+''   - the plant: the probe picks three free clusters c1 < c2 < c3, links them c1 -> c3 -> c2 in
+''     every FAT, writes a root entry naming c1, and writes a stamp naming its file sector into
+''     each sector it will ask about. Out of numeric order on purpose, so only a mapper that
+''     follows the FAT finds the second and third clusters.
+''   - the driver: mounted afterwards, it opens the file by name, seeks to each of those
+''     sectors and must read back the stamp the plant wrote there.
+'' The sector sectorOfOffset() names is also read raw and must hold the stamp of its offset.
+''
+'' Built as it stands, the expected sectors are the ones a mapper that ignored the FAT would give
+'' (the file's clusters taken as consecutive from c1), so the three offsets in its second and
+'' third clusters fail on purpose while the stamp and driver checks pass; the log is judged
+'' against RT_apparatus_filemap.expect by tools/run_apparatus.sh. Built with -D CONTROL the
+'' expected sectors are the plant's, every check passes, and the log is judged against
+'' RT_apparatus_filemap.control.expect.
+''
+'' THE CARD. The plant uses only free clusters, one free root-directory slot and those clusters'
+'' FAT cells. The cells and the root sector are put back as found before the run ends, and that
+'' is checked; the free clusters' contents are not restored. The card must be FAT32 behind an MBR.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 350_000_000
+
+     ' The observer (cog 0) and the probe body (cog 1) print; the driver's worker (cog 2) never does.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin, moved off P63 as every suite moves it (see the suites).
+     DEBUG_PIN_RX    = 54
+
+     DEBUG_BAUD      = 2_000_000
+
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+#else
+     SD_CS   = 60
+     SD_MOSI = 59
+     SD_MISO = 58
+     SD_SCK  = 61
+#endif
+
+     SUITE_STACK_LONGS = 1024
+
+     ' Boot-record fields (FAT32 BPB, little-endian)
+     BPB_SEC_PER_CLUS   = $0D                           ' BYTE: sectors per cluster
+     BPB_RESERVED_SECS  = $0E                           ' WORD: reserved sectors before the first FAT
+     BPB_NUM_FATS       = $10                           ' BYTE: FAT copies
+     BPB_TOTAL_SEC32    = $20                           ' LONG: total sectors of the volume
+     BPB_SEC_PER_FAT32  = $24                           ' LONG: sectors in one FAT
+     BPB_ROOT_CLUS      = $2C                           ' LONG: first cluster of the root directory
+
+     FAT_CELL_BYTES     = 4
+     FAT_RESERVED_BITS  = $F000_0000                    ' the four high bits of a FAT32 cell, kept as found
+     MAX_FATS           = 2
+     SCAN_CELLS         = 8_192                         ' FAT cells searched for the three free clusters
+     CHAIN_LEN          = 3
+     DIR_ATTR_ARCHIVE   = $20
+
+     STAMP_TAG_BYTES    = 8                             ' "APPSTAMP"
+     STAMP_INDEX_OFFSET = 8                             ' LONG: the file sector the stamp names
+     STAMP_NONCE_OFFSET = 12                            ' LONG: the run's nonce
+     STAMP_FILL_OFFSET  = 16                            ' the rest is the nonce pattern
+
+     OFFSETS            = 5                             ' offsets asked about: first and last byte of the first two clusters, and one in the third
+     E_CLUSTER_INTO     = 100                           ' how far into the third cluster offset E lies
+
+#ifdef CONTROL
+     BAD                = 0
+#else
+     BAD                = 1
+#endif
+
+' Raw access for the plant and the restore, and the worker-stack check every driver suite builds
+#ifdef __SPINTOOLS__
+#define SD_INCLUDE_RAW
+#elseifdef __FLEXSPIN__
+#define SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_RAW
+#else
+#pragma exportdef SD_INCLUDE_RAW
+#define SD_INCLUDE_STACK_CHECK
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+    map   : "isp_rt_filemap"                    ' the object under test
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+DAT { probe cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack: it is isp_stack_check's guard long.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+DAT { plant }
+
+    plantName83     BYTE    "APPMAP  BIN"                   ' the planted entry's name as the entry holds it
+    plantNameDot    BYTE    "APPMAP.BIN", 0                 ' the same name as the driver opens it
+    unknownName83   BYTE    "NOSUCH  BIN"                   ' a name no entry has
+    stampTag        BYTE    "APPSTAMP"
+
+    secBuf          BYTE    0[512]                          ' work sector
+    expBuf          BYTE    0[512]                          ' the stamp a sector must hold
+    rootSaved       BYTE    0[512]                          ' the root sector the entry goes in, as found
+
+    geoVbrSec       LONG    0
+    geoSecPerClus   LONG    0
+    geoFatSec       LONG    0                               ' first FAT's first sector
+    geoNumFats      LONG    0
+    geoSecPerFat    LONG    0
+    geoDataSec      LONG    0                               ' cluster 2's first sector
+    geoRootSec      LONG    0                               ' the root directory's first sector
+    geoTotalClus    LONG    0                               ' data clusters: numbered 2 .. geoTotalClus + 1
+
+    chainClus       LONG    0[CHAIN_LEN]                    ' the file's clusters in file order: c1, c3, c2
+    cellSaved       LONG    0[CHAIN_LEN * MAX_FATS]         ' each cluster's cell in each FAT, as found
+    slotSec         LONG    0                               ' the root sector holding the planted entry
+    slotOfs         LONG    0                               ' the entry's byte offset in it
+    fileBytes       LONG    0
+    offsetList      LONG    0[OFFSETS]
+    loadedFatSec    LONG    -1                              ' the FAT sector secBuf holds while searching, -1 = none
+
+    bCellsTouched   LONG    FALSE                           ' a FAT cell may have been written
+    bEntryTouched   LONG    FALSE                           ' the root sector may have been written
+
+PUB go() | suiteCog
+'' Probe entry point: cog 0 launches the body on cog 1, watches it, prints the totals and
+'' END_SESSION, exactly as a suite does.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody() | status
+' Runs on cog 1. It ends the driver session as every suite does, and sets the done flag.
+'
+' @local status - unmount()'s status
+
+    runTests()
+    status := sd.unmount()
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    if status == sd.E_NOT_MOUNTED
+        debug("   no filesystem to unmount: the driver is in raw mode or stopped")
+        status := sd.SUCCESS
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
+    suite_done := 1
+
+PRI runTests() | status, idx, sector, clusBytes, bPlanted, bMounted
+' The cases, in the order the .expect files number them.
+'
+' @local status - a status under test
+' @local idx - offset index
+' @local sector - the sector sectorOfOffset() named
+' @local clusBytes - bytes in one cluster
+' @local bPlanted - every plant write landed
+' @local bMounted - the driver mounted the card with the planted file
+
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: initCardOnly()")
+        return
+
+    utils.startTest(@"Driver worker runs on its mapped cog")
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+    bPlanted := plantFile()
+    if utils.requireSetup(bPlanted, @"SETUP: plant a file by raw writes at three free clusters linked out of order")
+        clusBytes := geoSecPerClus * sd.SECTOR_SIZE
+        debug("  planted ", zstr_(@plantNameDot), " clusters ", udec_(chainClus[0]), " -> ", udec_(chainClus[1]), " -> ", udec_(chainClus[2]), ", ", udec_(geoSecPerClus), " sectors per cluster, data region at ", udec_(geoDataSec))
+
+        utils.startTestGroup(@"isp_rt_filemap against the plant")
+        repeat idx from 0 to OFFSETS - 1
+            utils.startTest(@"sectorOfOffset() names the sector the plant put this offset in, and that sector holds its stamp")
+            utils.setCheckCountPerTest(3)
+            debug("  offset ", udec_(offsetList[idx]), ": file sector ", udec_(offsetList[idx] / sd.SECTOR_SIZE))
+            sector, status := map.sectorOfOffset(@plantName83, offsetList[idx])
+            utils.evaluateSubValue(status, @"status", sd.SUCCESS)
+            utils.evaluateSubValue(sector, @"sector", expectedSector(offsetList[idx] / sd.SECTOR_SIZE))
+            utils.evaluateSubBool(status == sd.SUCCESS AND sectorHoldsStamp(sector, offsetList[idx] / sd.SECTOR_SIZE), @"the named sector holds the stamp of this offset", TRUE)
+            utils.showSubTestResults()
+
+        utils.startTest(@"sectorOfOffset() past the chain's end returns E_BAD_CHAIN")
+        sector, status := map.sectorOfOffset(@plantName83, CHAIN_LEN * clusBytes)
+        utils.evaluateSingleValue(status, @"status", sd.E_BAD_CHAIN)
+
+        utils.startTest(@"sectorOfOffset() of a name the root does not hold returns E_FILE_NOT_FOUND")
+        sector, status := map.sectorOfOffset(@unknownName83, 0)
+        utils.evaluateSingleValue(status, @"status", sd.E_FILE_NOT_FOUND)
+
+        utils.startTest(@"sectorOfOffset() of a negative offset returns E_INVALID_PARAM")
+        sector, status := map.sectorOfOffset(@plantName83, -1)
+        utils.evaluateSingleValue(status, @"status", sd.E_INVALID_PARAM)
+
+        ' The second truth: the driver's own view of the planted file
+        sd.stop()
+        status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        bMounted := utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount the card that holds the planted file")
+        if bMounted
+            driverReadsStamps()
+        sd.unmount()
+        sd.stop()
+        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    else
+        status := sd.SUCCESS
+
+    ' Put back whatever the plant touched, planted in full or not
+    utils.startTest(@"The FAT cells and the root sector the plant used are as found")
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubValue(status, @"initCardOnly() for the restore", sd.SUCCESS)
+    utils.evaluateSubBool(status == sd.SUCCESS AND restoreRoot(), @"the root sector written back and read back as found", TRUE)
+    utils.evaluateSubBool(status == sd.SUCCESS AND restoreCells(), @"every FAT cell written back and read back as found", TRUE)
+    utils.showSubTestResults()
+
+PRI driverReadsStamps() | handle, idx, count, status
+' One test of twelve sub-checks: the driver opens the planted file by name, and at the start of
+' each asked-about sector it reads 512 bytes, which are that sector's stamp; then it closes.
+'
+' @local handle - read handle
+' @local idx - offset index
+' @local count - readHandle() count, or the seek's status when the seek failed
+' @local status - seekHandle() status
+
+    utils.startTest(@"The driver reads the planted file's stamp at each sector asked about")
+    utils.setCheckCountPerTest(2 * OFFSETS + 2)
+    handle := sd.openFileRead(@plantNameDot)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() opens the planted file", TRUE)
+    repeat idx from 0 to OFFSETS - 1
+        count := handle
+        if handle >= 0
+            status := sd.seekHandle(handle, (offsetList[idx] / sd.SECTOR_SIZE) * sd.SECTOR_SIZE)
+            count := status
+            if status == sd.SUCCESS
+                bytefill(@secBuf, 0, sd.SECTOR_SIZE)
+                count := sd.readHandle(handle, @secBuf, sd.SECTOR_SIZE)
+        buildStamp(offsetList[idx] / sd.SECTOR_SIZE, @expBuf)
+        utils.evaluateSubValue(count, @"bytes read at the sector", sd.SECTOR_SIZE)
+        utils.evaluateSubBool(count == sd.SECTOR_SIZE AND utils.bytesEqual(@secBuf, @expBuf, sd.SECTOR_SIZE), @"they are that sector's stamp", TRUE)
+    status := sd.E_INVALID_HANDLE
+    if handle >= 0
+        status := sd.closeFileHandle(handle)
+    utils.evaluateSubValue(status, @"closeFileHandle()", sd.SUCCESS)
+    utils.showSubTestResults()
+
+PRI expectedSector(fileSec) : sector | clusIdx
+' The sector a correct mapper names for a file sector: the plant's, from the chain in FAT
+' order. The probe build states instead the sector a mapper that ignored the FAT would name,
+' taking the file's clusters as consecutive from the first.
+'
+' @param fileSec - Sector index within the file
+' @returns sector - Absolute sector
+' @local clusIdx - Which of the file's clusters holds it
+
+    clusIdx := fileSec / geoSecPerClus
+    if BAD
+        sector := clusterSector(chainClus[0] + clusIdx) + fileSec // geoSecPerClus
+    else
+        sector := clusterSector(chainClus[clusIdx]) + fileSec // geoSecPerClus
+
+PRI plantSector(fileSec) : sector
+' The sector the plant writes a file sector's stamp to: always the chain in FAT order.
+'
+' @param fileSec - Sector index within the file
+' @returns sector - Absolute sector
+
+    sector := clusterSector(chainClus[fileSec / geoSecPerClus]) + fileSec // geoSecPerClus
+
+PRI clusterSector(clus) : sector
+' A data cluster's first sector.
+
+    sector := geoDataSec + (clus - sd.ROOT_CLUSTER) * geoSecPerClus
+
+PRI buildStamp(fileSec, pBuf)
+' The 512 bytes the plant writes into a file sector: "APPSTAMP", the file sector's index, the
+' run's nonce, then the nonce pattern from the sector's own byte position in the file.
+'
+' @param fileSec - Sector index within the file
+' @param pBuf - Where to build it
+
+    bytemove(pBuf, @stampTag, STAMP_TAG_BYTES)
+    utils.wr32(pBuf, STAMP_INDEX_OFFSET, fileSec)
+    utils.wr32(pBuf, STAMP_NONCE_OFFSET, utils.perRunNonce())
+    utils.fillBufferWithNonce(pBuf + STAMP_FILL_OFFSET, sd.SECTOR_SIZE - STAMP_FILL_OFFSET, fileSec * sd.SECTOR_SIZE + STAMP_FILL_OFFSET)
+
+PRI sectorHoldsStamp(sector, fileSec) : bSame
+' Read a sector raw and compare it with a file sector's stamp.
+
+    bSame := false
+    if sd.readSectorRaw(sector, @secBuf) == sd.SUCCESS
+        buildStamp(fileSec, @expBuf)
+        bSame := utils.bytesEqual(@secBuf, @expBuf, sd.SECTOR_SIZE)
+
+PRI plantFile() : bOk | clusBytes, idx, fat, link, cellSec, cellOfs
+' Read the geometry, choose three free clusters and a free root slot, and write the file: the
+' stamps first, then the FAT cells in every FAT, then the entry. Nothing is written until every
+' choice is made. The flags record what may have been written, for the restore.
+'
+' @returns bOk - TRUE when every choice was made and every write landed
+' @local clusBytes - bytes in one cluster
+' @local idx - chain index or offset index
+' @local fat - FAT copy
+' @local link - the value a cell is planted with
+' @local cellSec - the FAT sector holding a cell
+' @local cellOfs - the cell's byte offset in it
+
+    bOk := loadGeometry()
+    if bOk
+        chainClus[0] := findFree(sd.ROOT_CLUSTER)
+        chainClus[2] := findFree(chainClus[0] + 3)                          ' c2: not c1 + 2, so the consecutive guess is wrong for it
+        chainClus[1] := findFree(chainClus[2] + 2)                          ' c3: above c2, linked before it
+        bOk := chainClus[0] > 0 AND chainClus[2] > 0 AND chainClus[1] > 0
+    if bOk
+        bOk := findRootSlot()
+    if bOk
+        clusBytes := geoSecPerClus * sd.SECTOR_SIZE
+        fileBytes := 2 * clusBytes + sd.SECTOR_SIZE
+        offsetList[0] := 0
+        offsetList[1] := clusBytes - 1
+        offsetList[2] := clusBytes
+        offsetList[3] := 2 * clusBytes - 1
+        offsetList[4] := 2 * clusBytes + E_CLUSTER_INTO
+        repeat idx from 0 to OFFSETS - 1
+            buildStamp(offsetList[idx] / sd.SECTOR_SIZE, @expBuf)
+            if sd.writeSectorRaw(plantSector(offsetList[idx] / sd.SECTOR_SIZE), @expBuf) <> sd.SUCCESS
+                bOk := false
+                quit
+
+    if bOk
+        bCellsTouched := true
+        repeat fat from 0 to geoNumFats - 1
+            repeat idx from 0 to CHAIN_LEN - 1
+                link := (idx < CHAIN_LEN - 1) ? chainClus[idx + 1] : sd.FAT32_EOC_MARK
+                cellSec := geoFatSec + fat * geoSecPerFat + chainClus[idx] / sd.FAT_ENTRIES_PER_SECTOR
+                cellOfs := (chainClus[idx] // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES
+                if sd.readSectorRaw(cellSec, @secBuf) <> sd.SUCCESS
+                    bOk := false
+                    quit
+                cellSaved[fat * CHAIN_LEN + idx] := utils.rd32(@secBuf, cellOfs)
+                utils.wr32(@secBuf, cellOfs, (cellSaved[fat * CHAIN_LEN + idx] & FAT_RESERVED_BITS) | link)
+                if sd.writeSectorRaw(cellSec, @secBuf) <> sd.SUCCESS
+                    bOk := false
+                    quit
+            ifnot bOk
+                quit
+
+    if bOk
+        bEntryTouched := true
+        bytemove(@secBuf, @rootSaved, sd.SECTOR_SIZE)
+        bytefill(@secBuf + slotOfs, 0, sd.DIR_ENTRY_SIZE)
+        bytemove(@secBuf + slotOfs, @plantName83, sd.SFN_TOTAL_LEN)
+        secBuf[slotOfs + sd.DE_ATTR_OFFSET] := DIR_ATTR_ARCHIVE
+        utils.wr16(@secBuf, slotOfs + sd.DE_CLUS_HI_OFFSET, chainClus[0] >> 16)
+        utils.wr16(@secBuf, slotOfs + sd.DE_CLUS_LO_OFFSET, chainClus[0] & $FFFF)
+        utils.wr32(@secBuf, slotOfs + sd.DE_FILESIZE_OFFSET, fileBytes)
+        bOk := sd.writeSectorRaw(slotSec, @secBuf) == sd.SUCCESS
+
+PRI loadGeometry() : bOk | reserved, totalSec
+' The volume's geometry from the card: the MBR's first partition, then its boot record.
+'
+' @returns bOk - TRUE when both reads landed and the record names a cluster size and one or two FATs
+' @local reserved - reserved sectors before the first FAT
+' @local totalSec - sectors in the volume
+
+    bOk := sd.readSectorRaw(0, @secBuf) == sd.SUCCESS
+    if bOk
+        geoVbrSec := utils.rd32(@secBuf, sd.MBR_PART_LBA_OFFSET)
+        bOk := sd.readSectorRaw(geoVbrSec, @secBuf) == sd.SUCCESS
+    if bOk
+        geoSecPerClus := secBuf[BPB_SEC_PER_CLUS]
+        geoNumFats := secBuf[BPB_NUM_FATS]
+        bOk := geoSecPerClus > 0 AND geoNumFats >= 1 AND geoNumFats <= MAX_FATS
+    if bOk
+        reserved := utils.rd16(@secBuf, BPB_RESERVED_SECS)
+        totalSec := utils.rd32(@secBuf, BPB_TOTAL_SEC32)
+        geoSecPerFat := utils.rd32(@secBuf, BPB_SEC_PER_FAT32)
+        geoFatSec := geoVbrSec + reserved
+        geoDataSec := geoFatSec + geoNumFats * geoSecPerFat
+        geoRootSec := clusterSector(utils.rd32(@secBuf, BPB_ROOT_CLUS))
+        geoTotalClus := (totalSec - reserved - geoNumFats * geoSecPerFat) +/ geoSecPerClus
+    loadedFatSec := -1
+
+PRI findFree(firstCell) : cell | lastCell, fatSec, value
+' The first cluster at or above firstCell whose cell in the first FAT reads free, among the first
+' SCAN_CELLS cells and the volume's clusters.
+'
+' @param firstCell - Where the search starts
+' @returns cell - The free cluster, or 0 when none was found or a read failed
+' @local lastCell - The last cell searched
+' @local fatSec - The FAT sector holding the cell
+' @local value - The cell's value
+
+    lastCell := (geoTotalClus + 1) <# (SCAN_CELLS - 1)
+    if firstCell > lastCell                                                 ' repeat from a higher bound would count down
+        return 0
+    repeat cell from firstCell to lastCell
+        fatSec := geoFatSec + cell / sd.FAT_ENTRIES_PER_SECTOR
+        if fatSec <> loadedFatSec
+            loadedFatSec := -1
+            if sd.readSectorRaw(fatSec, @secBuf) <> sd.SUCCESS
+                return 0
+            loadedFatSec := fatSec
+        value := utils.rd32(@secBuf, (cell // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES)
+        if (value & sd.FAT32_ENTRY_MASK) == 0
+            return cell
+    cell := 0
+
+PRI findRootSlot() : bOk | secIdx, entIdx, entOfs, bEnd
+' Find the first free entry in the root directory's first cluster -- deleted, or the end marker --
+' and keep its sector as found. Refuses when a live entry already has the planted name.
+'
+' @returns bOk - TRUE when a slot was found and no live entry has the planted name
+' @local secIdx - sector within the root cluster
+' @local entIdx - entry within the sector
+' @local entOfs - its byte offset
+' @local bEnd - the end marker was reached
+
+    bOk := false
+    bEnd := false
+    slotSec := 0
+    repeat secIdx from 0 to geoSecPerClus - 1
+        if sd.readSectorRaw(geoRootSec + secIdx, @secBuf) <> sd.SUCCESS
+            return false
+        repeat entIdx from 0 to sd.DIR_ENTRIES_PER_SECTOR - 1
+            entOfs := entIdx * sd.DIR_ENTRY_SIZE
+            if secBuf[entOfs] == 0 OR secBuf[entOfs] == sd.DIR_ENTRY_DELETED
+                if slotSec == 0
+                    slotSec := geoRootSec + secIdx
+                    slotOfs := entOfs
+                    bytemove(@rootSaved, @secBuf, sd.SECTOR_SIZE)
+                if secBuf[entOfs] == 0
+                    bEnd := true
+                    quit
+            elseif utils.bytesEqual(@secBuf + entOfs, @plantName83, sd.SFN_TOTAL_LEN)
+                return false
+        if bEnd
+            quit
+    bOk := slotSec <> 0
+
+PRI restoreRoot() : bOk
+' Write the root sector the entry went in back as found, and read it back.
+
+    bOk := true
+    if bEntryTouched
+        bOk := sd.writeSectorRaw(slotSec, @rootSaved) == sd.SUCCESS
+        bOk := bOk AND sd.readSectorRaw(slotSec, @secBuf) == sd.SUCCESS
+        bOk := bOk AND utils.bytesEqual(@secBuf, @rootSaved, sd.SECTOR_SIZE)
+
+PRI restoreCells() : bOk | fat, idx, cellSec, cellOfs
+' Write every planted FAT cell back as found, in every FAT, and read each back.
+'
+' @local fat - FAT copy
+' @local idx - chain index
+' @local cellSec - the FAT sector holding the cell
+' @local cellOfs - the cell's byte offset in it
+
+    bOk := true
+    if bCellsTouched
+        repeat fat from 0 to geoNumFats - 1
+            repeat idx from 0 to CHAIN_LEN - 1
+                cellSec := geoFatSec + fat * geoSecPerFat + chainClus[idx] / sd.FAT_ENTRIES_PER_SECTOR
+                cellOfs := (chainClus[idx] // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES
+                if sd.readSectorRaw(cellSec, @secBuf) == sd.SUCCESS
+                    utils.wr32(@secBuf, cellOfs, cellSaved[fat * CHAIN_LEN + idx])
+                    if sd.writeSectorRaw(cellSec, @secBuf) == sd.SUCCESS
+                        if sd.readSectorRaw(cellSec, @secBuf) == sd.SUCCESS
+                            if utils.rd32(@secBuf, cellOfs) == cellSaved[fat * CHAIN_LEN + idx]
+                                next
+                bOk := false
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

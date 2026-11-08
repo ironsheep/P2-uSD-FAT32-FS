@@ -1,0 +1,262 @@
+'' =================================================================================================
+''
+''   File....... RT_apparatus_scoring.spin2
+''   Purpose.... Apparatus probe: every evaluate*() passes and fails exactly when it should and
+''               scores once, evaluateRange() compares signed values at its edges, and the per-run
+''               nonce pattern is stable and checked
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... 08 NOV 2026
+''
+'' =================================================================================================
+''
+'' A PROBE, NOT A SUITE. Built as it stands, every case marked "must FAIL" is handed an input it
+'' must fail on, so the run fails on purpose; its log is judged against RT_apparatus_scoring.expect
+'' by tools/run_apparatus.sh, which names the exact totals and the exact tests that fail. Built
+'' with -D CONTROL, the same cases are handed inputs they must pass, and the log is judged against
+'' RT_apparatus_scoring.control.expect. Each test calls one evaluator once, so a test that scored
+'' twice or not at all shows as BAD TEST COUNTS, which neither .expect allows.
+''
+'' No SD card is touched and no driver is declared.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 350_000_000
+
+     ' The observer (cog 0) and the probe body (cog 1) print; no other cog is started.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin, moved off P63 as every suite moves it (see the suites).
+     DEBUG_PIN_RX    = 54
+
+     DEBUG_BAUD      = 2_000_000
+
+     SUITE_STACK_LONGS = 1024
+
+     ' 1 in the probe build: each "must FAIL" case is moved off its passing input by this much.
+     ' 0 in the control build: the same cases see their passing input.
+#ifdef CONTROL
+     BAD             = 0
+#else
+     BAD             = 1
+#endif
+
+     RANGE_LOW       = -5                               ' the cross-zero range: a signed compare passes -1 and 5, an unsigned one fails both
+     RANGE_HIGH      = 5
+     NEG_LOW         = -10                              ' the all-negative range
+     NEG_HIGH        = -1
+     MOST_NEGATIVE   = $8000_0000
+
+     BUF_BYTES       = 16
+     NONCE_BYTES     = 64
+
+OBJ
+    utils : "isp_rt_utilities"
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+DAT { probe cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack: it is isp_stack_check's guard long.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+DAT { fixtures }
+
+    textAbc         BYTE    "abc", 0
+    textAbcAgain    BYTE    "abc", 0
+    textAbd         BYTE    "abd", 0
+    bufFirst        BYTE    0[BUF_BYTES]
+    bufSecond       BYTE    0[BUF_BYTES]
+    nonceBuf        BYTE    0[NONCE_BYTES]
+
+PUB go() | suiteCog
+'' Probe entry point: cog 0 launches the body on cog 1, watches it, prints the totals and
+'' END_SESSION, exactly as a suite does.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)       ' 0: no driver
+
+    utils.ShowTestEndCounts(0, 0)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody()
+' Runs on cog 1. The done flag is set here so an early return still reaches it.
+
+    runTests()
+    suite_done := 1
+
+PRI runTests() | nonce1, nonce2, pExpected
+' The cases, in the order the .expect files number them.
+'
+' @local nonce1 - perRunNonce() at its first call
+' @local nonce2 - perRunNonce() at a later call
+' @local pExpected - the string a "must FAIL" string case is compared with
+
+    utils.startTestGroup(@"evaluateSingleValue / evaluateSingleValueHex")
+
+    utils.startTest(@"evaluateSingleValue equal values (must pass)")
+    utils.evaluateSingleValue(7, @"7 against 7", 7)
+
+    utils.startTest(@"evaluateSingleValue unequal values (must FAIL)")
+    utils.evaluateSingleValue(7 + BAD, @"7 + BAD against 7", 7)
+
+    utils.startTest(@"evaluateSingleValueHex equal values (must pass)")
+    utils.evaluateSingleValueHex($DEAD_BEEF, @"$DEAD_BEEF against itself", $DEAD_BEEF)
+
+    utils.startTest(@"evaluateSingleValueHex unequal values (must FAIL)")
+    utils.evaluateSingleValueHex($DEAD_BEEF, @"$DEAD_BEEF against $DEAD_BEEF + BAD", $DEAD_BEEF + BAD)
+
+    utils.startTestGroup(@"evaluateBool / evaluateNotZero")
+
+    utils.startTest(@"evaluateBool TRUE against TRUE (must pass)")
+    utils.evaluateBool(TRUE, @"TRUE", TRUE)
+
+    utils.startTest(@"evaluateBool any non-zero is TRUE (must pass)")
+    utils.evaluateBool(5, @"5 as a boolean", TRUE)
+
+    utils.startTest(@"evaluateBool FALSE against TRUE (must FAIL)")
+    utils.evaluateBool(BAD == 0, @"FALSE against TRUE", TRUE)
+
+    utils.startTest(@"evaluateNotZero on -1 (must pass)")
+    utils.evaluateNotZero(-1, @"-1")
+
+    utils.startTest(@"evaluateNotZero on 0 (must FAIL)")
+    utils.evaluateNotZero(1 - BAD, @"0")
+
+    utils.startTestGroup(@"evaluateStringMatch / evaluateBufferMatch")
+
+    utils.startTest(@"evaluateStringMatch equal strings at different addresses (must pass)")
+    utils.evaluateStringMatch(@textAbc, @"abc against abc", @textAbcAgain)
+
+    utils.startTest(@"evaluateStringMatch strings differing in the last character (must FAIL)")
+    pExpected := BAD ? @textAbd : @textAbcAgain
+    utils.evaluateStringMatch(@textAbc, @"abc against abd", pExpected)
+
+    bytefill(@bufFirst, $5A, BUF_BYTES)
+    bytefill(@bufSecond, $5A, BUF_BYTES)
+    utils.startTest(@"evaluateBufferMatch equal buffers (must pass)")
+    utils.evaluateBufferMatch(@bufFirst, @bufSecond, BUF_BYTES, @"16 bytes of $5A")
+
+    bufSecond[BUF_BYTES - 1] := $5A + BAD
+    utils.startTest(@"evaluateBufferMatch buffers differing in the last byte (must FAIL)")
+    utils.evaluateBufferMatch(@bufFirst, @bufSecond, BUF_BYTES, @"last byte differs")
+
+    utils.startTestGroup(@"evaluateRange at its signed edges")
+
+    utils.startTest(@"evaluateRange at the low edge of -5..5 (must pass)")
+    utils.evaluateRange(RANGE_LOW, @"-5 in -5..5", RANGE_LOW, RANGE_HIGH)
+
+    utils.startTest(@"evaluateRange at the high edge of -5..5 (must pass)")
+    utils.evaluateRange(RANGE_HIGH, @"5 in -5..5", RANGE_LOW, RANGE_HIGH)
+
+    utils.startTest(@"evaluateRange -1 inside -5..5, which an unsigned compare refuses (must pass)")
+    utils.evaluateRange(-1, @"-1 in -5..5", RANGE_LOW, RANGE_HIGH)
+
+    utils.startTest(@"evaluateRange one below the low edge (must FAIL)")
+    utils.evaluateRange(RANGE_LOW - BAD, @"-6 in -5..5", RANGE_LOW, RANGE_HIGH)
+
+    utils.startTest(@"evaluateRange one above the high edge (must FAIL)")
+    utils.evaluateRange(RANGE_HIGH + BAD, @"6 in -5..5", RANGE_LOW, RANGE_HIGH)
+
+    utils.startTest(@"evaluateRange the most negative long against -5..5 (must FAIL)")
+    utils.evaluateRange(BAD ? MOST_NEGATIVE : 0, @"$8000_0000 in -5..5", RANGE_LOW, RANGE_HIGH)
+
+    utils.startTest(@"evaluateRange at the low edge of -10..-1 (must pass)")
+    utils.evaluateRange(NEG_LOW, @"-10 in -10..-1", NEG_LOW, NEG_HIGH)
+
+    utils.startTest(@"evaluateRange 0 above -10..-1 (must FAIL)")
+    utils.evaluateRange(NEG_HIGH + BAD, @"0 in -10..-1", NEG_LOW, NEG_HIGH)
+
+    utils.startTestGroup(@"evaluateSub* and showSubTestResults")
+
+    utils.startTest(@"three sub-checks that hold (must pass)")
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubValue(1, @"evaluateSubValue 1 against 1", 1)
+    utils.evaluateSubValueHex($AB, @"evaluateSubValueHex $AB against $AB", $AB)
+    utils.evaluateSubBool(TRUE, @"evaluateSubBool TRUE against TRUE", TRUE)
+    utils.showSubTestResults()
+
+    utils.startTest(@"evaluateSubValue mismatch fails its record (must FAIL)")
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubValue(1 + BAD, @"evaluateSubValue 2 against 1", 1)
+    utils.evaluateSubValueHex($AB, @"evaluateSubValueHex $AB against $AB", $AB)
+    utils.evaluateSubBool(TRUE, @"evaluateSubBool TRUE against TRUE", TRUE)
+    utils.showSubTestResults()
+
+    utils.startTest(@"evaluateSubValueHex mismatch fails its record (must FAIL)")
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubValue(1, @"evaluateSubValue 1 against 1", 1)
+    utils.evaluateSubValueHex($AB + BAD, @"evaluateSubValueHex $AC against $AB", $AB)
+    utils.evaluateSubBool(TRUE, @"evaluateSubBool TRUE against TRUE", TRUE)
+    utils.showSubTestResults()
+
+    utils.startTest(@"evaluateSubBool mismatch fails its record (must FAIL)")
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubValue(1, @"evaluateSubValue 1 against 1", 1)
+    utils.evaluateSubValueHex($AB, @"evaluateSubValueHex $AB against $AB", $AB)
+    utils.evaluateSubBool(BAD == 0, @"evaluateSubBool FALSE against TRUE", TRUE)
+    utils.showSubTestResults()
+
+    utils.startTestGroup(@"recordPass / recordFail")
+
+    utils.startTest(@"recordPass (must pass)")
+    utils.recordPass()
+
+    utils.startTest(@"recordFail (must FAIL)")
+    if BAD
+        utils.recordFail()
+    else
+        utils.recordPass()
+
+    utils.startTestGroup(@"Per-run nonce")
+
+    utils.startTest(@"perRunNonce() returns the same value at every call (must pass)")
+    nonce1 := utils.perRunNonce()
+    nonce2 := utils.perRunNonce()
+    utils.evaluateSingleValueHex(nonce2, @"second call against the first", nonce1)
+
+    ' Filled from position 3 and checked from 3, 4 and 3 + 256: the first and last must
+    ' match, the shifted one must not.
+    utils.startTest(@"verifyBufferNonce() accepts its own fill and refuses one shifted by a byte (must pass)")
+    utils.setCheckCountPerTest(3)
+    utils.fillBufferWithNonce(@nonceBuf, NONCE_BYTES, 3)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@nonceBuf, NONCE_BYTES, 3), @"checked from the position it was filled at", TRUE)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@nonceBuf, NONCE_BYTES, 4), @"checked from one position later", FALSE)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@nonceBuf, NONCE_BYTES, 3 + 256), @"checked from 256 positions later", TRUE)
+    utils.showSubTestResults()
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

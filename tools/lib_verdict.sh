@@ -2,9 +2,11 @@
 # lib_verdict.sh -- how a captured P2 log becomes a verdict, defined once.
 #
 # Sourced by run_test.sh (one run: failure markers, hang kind, completion, exit code), by
-# run_regression.sh (one suite's row from its log, and the sweep's final verdict), and by
+# run_regression.sh (one suite's row from its log, and the sweep's final verdict), by
+# run_apparatus.sh (one apparatus probe's log against its .expect), and by
 # check_runner_verdicts.sh, which feeds canned logs through these same functions. Nothing
-# here touches hardware. Only rr_final_verdict prints.
+# here touches hardware. Only rr_final_verdict prints a report; rv_expect_get and _rv_words
+# print the value they return, for $(...).
 #
 # Kept bash 3.2 clean for macOS: no mapfile, no readarray, no ${var,,}, no declare -A.
 # Safe under `set -e`: every command that may legitimately fail is guarded.
@@ -491,6 +493,155 @@ rr_score_suite() {
         RR_HANG_LINE="${name}: ${HANG_SIG}"
     fi
     return 0
+}
+
+# ---------------------------------------------------------------------------------------
+# AN APPARATUS PROBE'S LOG AGAINST ITS .expect (run_apparatus.sh)
+# ---------------------------------------------------------------------------------------
+# A probe (src/regression-tests/apparatus/) does one thing on purpose, and its .expect file
+# states exactly what its log must then hold. "key=value" lines, '#' starts a comment line:
+#   rt_exit         run_test.sh's exit code (the codes at the top of this file)       REQUIRED
+#   totals          the last totals line without its "* ", e.g. "5 Tests - Pass: 2, Fail: 3",
+#                   numbers ungrouped; "none" when the log must carry no totals line  REQUIRED
+#   bad_counts      present | absent: the framework's BAD TEST COUNTS line             REQUIRED
+#   scored_nothing  the test numbers on the SCORED NOTHING line, ascending, space
+#                   separated; empty when the log must carry no such line              REQUIRED
+#   hang            the letter of the last HANG SIGNATURE line, or "none"              REQUIRED
+#   failed_tests    the test numbers whose own score line reads FAIL, ascending; a re-scored
+#                   test counts as failed. Optional: when absent it is not compared
+#   lines           text each of which must appear in the log, '|' separated. Optional
+# A required key that is not stated is a mismatch: an expectation that says nothing certifies
+# nothing. Other keys (run_apparatus.sh's source, defines, timeout) are not read here.
+#
+# Every fact is read the way the runners read it: totals, BAD TEST COUNTS, SCORED NOTHING, score
+# lines and the lines= text from _clean_log output (logical lines rebuilt on "Cog"), the hang
+# from the raw log, where run_test.sh appends its own line.
+RV_PROBE_KEYS_REQUIRED="rt_exit totals bad_counts scored_nothing hang"
+
+# rv_expect_get <expect file> <key> -- prints the value; returns 1 when the key is absent.
+rv_expect_get() {
+    local line
+    [[ -r "$1" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        case "$line" in
+            "#"*) ;;
+            "$2="*) printf '%s' "${line#*=}"; return 0 ;;
+        esac
+    done < "$1"
+    return 1
+}
+
+# _rv_words <text> -- the text's words separated by one space, nothing before or after.
+_rv_words() {
+    local -a words
+    read -r -a words <<< "$1" || true
+    printf '%s' "${words[*]}"
+}
+
+# The test numbers whose own score line reads FAIL, from _clean_log output. A plain FAIL line is
+# charged to the last "* Test #<n>:" header before it; a re-score line names its test. Prints
+# the numbers ascending, one space between, unique.
+RV_FAILED_AWK='
+{
+    i = index($0, "* Test #")
+    if (i > 0) {
+        t = substr($0, i + 8)
+        if (match(t, /^[0-9_]+/)) { cur = substr(t, 1, RLENGTH); gsub(/_/, "", cur) }
+    }
+    if ($0 ~ /^Cog[0-7] +-> FAIL \(test #[0-9_]+ re-scored/) {
+        t = substr($0, index($0, "(test #") + 7)
+        if (match(t, /^[0-9_]+/)) { n = substr(t, 1, RLENGTH); gsub(/_/, "", n); if (!(n in seen)) { seen[n] = 1; print n } }
+    } else if ($0 ~ /^Cog[0-7] +-> FAIL([^A-Za-z:]|$)/ && cur != "") {
+        if (!(cur in seen)) { seen[cur] = 1; print cur }
+    }
+}
+'
+
+# rv_probe_facts <log> -- what a probe's log holds. Sets RV_P_TOTALS ("none" when absent),
+# RV_P_BAD (present | absent), RV_P_NOTHING, RV_P_FAILED (numbers, ascending), RV_P_HANG (a
+# letter, or "none") and RV_P_CLEAN (the _clean_log text the others came from).
+rv_probe_facts() {
+    local log="$1" line
+    RV_P_TOTALS="none"
+    RV_P_BAD="absent"
+    RV_P_NOTHING=""
+    RV_P_FAILED=""
+    RV_P_HANG="none"
+    RV_P_CLEAN=""
+    [[ -n "$log" && -r "$log" ]] || return 0
+    RV_P_CLEAN=$(_clean_log "$log")
+    line=$(printf '%s\n' "$RV_P_CLEAN" | LC_ALL=C grep -aoE '\* [0-9_]+ Tests - Pass: [0-9_]+, Fail: [0-9_]+' | tail -1)
+    if [[ -n "$line" ]]; then
+        line="${line#\* }"
+        RV_P_TOTALS="${line//_/}"
+    fi
+    if printf '%s\n' "$RV_P_CLEAN" | LC_ALL=C grep -aqF -- 'BAD TEST COUNTS'; then
+        RV_P_BAD="present"
+    fi
+    line=$(printf '%s\n' "$RV_P_CLEAN" | LC_ALL=C grep -aoE 'SCORED NOTHING: test #[0-9_, ]+' | tail -1)
+    if [[ -n "$line" ]]; then
+        line="${line#SCORED NOTHING: test #}"
+        line="${line//_/}"
+        RV_P_NOTHING=$(_rv_words "${line//,/ }")
+    fi
+    RV_P_FAILED=$(_rv_words "$(printf '%s\n' "$RV_P_CLEAN" | LC_ALL=C awk "$RV_FAILED_AWK" 2>/dev/null | LC_ALL=C sort -n | tr '\n' ' ')")
+    line=$(LC_ALL=C grep -a "HANG SIGNATURE: " "$log" 2>/dev/null | tail -1 | tr -d '\r' | sed 's/.*HANG SIGNATURE: //')
+    if [[ -n "$line" ]]; then
+        RV_P_HANG="${line%% *}"
+    fi
+    return 0
+}
+
+# rv_compare_expect <log or ""> <expect file> <run_test.sh exit>
+# Compares one probe run with its .expect. Sets RV_CMP_DIFF (empty on a match, else every
+# disagreement as "<key>: got [..] expected [..]", '; ' separated) and RV_CMP_GOT (what the run
+# showed, one line). Returns 0 on a match, 1 otherwise. A run with no readable log never matches.
+rv_compare_expect() {
+    local log="$1" exp="$2" got_exit="$3" key want got needle
+    local -a needles
+    RV_CMP_DIFF=""
+    RV_CMP_GOT=""
+    if [[ ! -r "$exp" ]]; then
+        RV_CMP_DIFF="cannot read the expectation $exp"
+        return 1
+    fi
+    for key in $RV_PROBE_KEYS_REQUIRED; do
+        if ! rv_expect_get "$exp" "$key" >/dev/null; then
+            RV_CMP_DIFF="${RV_CMP_DIFF}${RV_CMP_DIFF:+; }$key: not stated"
+        fi
+    done
+    if [[ -z "$log" || ! -r "$log" ]]; then
+        RV_CMP_DIFF="${RV_CMP_DIFF}${RV_CMP_DIFF:+; }no log for this run"
+        RV_CMP_GOT="run_test.sh exit $got_exit, no log"
+        return 1
+    fi
+    rv_probe_facts "$log"
+    for key in rt_exit totals bad_counts scored_nothing failed_tests hang; do
+        want="$(rv_expect_get "$exp" "$key")" || continue
+        case "$key" in
+            rt_exit)        got="$got_exit" ;;
+            totals)         got="$RV_P_TOTALS"; want="${want//_/}" ;;
+            bad_counts)     got="$RV_P_BAD" ;;
+            scored_nothing) got="$RV_P_NOTHING"; want="$(_rv_words "$want")" ;;
+            failed_tests)   got="$RV_P_FAILED"; want="$(_rv_words "$want")" ;;
+            hang)           got="$RV_P_HANG" ;;
+        esac
+        if [[ "$got" != "$want" ]]; then
+            RV_CMP_DIFF="${RV_CMP_DIFF}${RV_CMP_DIFF:+; }$key: got [$got] expected [$want]"
+        fi
+    done
+    if want="$(rv_expect_get "$exp" lines)"; then
+        IFS='|' read -r -a needles <<< "$want" || true
+        for needle in "${needles[@]}"; do
+            [[ -n "$needle" ]] || continue
+            if ! printf '%s\n' "$RV_P_CLEAN" | LC_ALL=C grep -aqF -- "$needle"; then
+                RV_CMP_DIFF="${RV_CMP_DIFF}${RV_CMP_DIFF:+; }lines: not found [$needle]"
+            fi
+        done
+    fi
+    RV_CMP_GOT="run_test.sh exit $got_exit, totals [$RV_P_TOTALS], BAD TEST COUNTS $RV_P_BAD, scored nothing [$RV_P_NOTHING], failed [$RV_P_FAILED], hang $RV_P_HANG"
+    [[ -z "$RV_CMP_DIFF" ]]
 }
 
 # ---------------------------------------------------------------------------------------

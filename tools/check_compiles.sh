@@ -36,6 +36,7 @@ pass=0; fail=0; failed=""; stale_retries=0
 # globbed whole rather than by a top-level-program list that would drift.
 for f in "$ROOT"/diagnostic-tests/*.spin2 \
          "$ROOT"/src/regression-tests/SD_RT_*.spin2 \
+         "$ROOT"/src/regression-tests/apparatus/RT_apparatus_*.spin2 \
          "$ROOT"/src/EXAMPLES/*.spin2 \
          "$ROOT"/src/UTILS/*.spin2 \
          "$ROOT"/src/DEMO/*.spin2; do

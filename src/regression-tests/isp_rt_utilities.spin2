@@ -6,7 +6,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JAN 2026
-''   Updated.... 2 NOV 2026
+''   Updated.... 8 NOV 2026
 ''
 '' =================================================================================================
 
@@ -205,7 +205,8 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   failedMap         LONG    0[ID_MAP_LONGS]
   surplusRecords    LONG    0            ' Scores beyond one per test, or made before any test began
   firstSurplus      LONG    0            ' Test number of the first surplus score
-  guardFailTest     LONG    0            ' Test whose buffer guard broke before it scored, 0 = none
+  markedFailTest    LONG    0            ' Test marked to fail before it scored (a broken guard, a refused check count), 0 = none
+  markedFailWhy     LONG    0            ' Pointer to the reason markedFailTest was marked, printed when it scores
 
   ' Cogs a suite deliberately left running after a worker timed out inside a driver call.
   ' A later launch onto one of them is refused as a consequence of that timeout, which the
@@ -215,7 +216,7 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   varSignature      LONG    0            ' Sentinel value for detecting uninitialized state
 
   nonceCaptured     LONG    0            ' 0 = per-run nonce not yet captured
-  nonceValue        LONG    0            ' Per-run nonce byte (see perRunNonce())
+  nonceValue        LONG    0            ' Per-run nonce, all 32 bits (see perRunNonce())
 
   ' THE WATCHED STACK, REMEMBERED SO THE SUITE COG CAN READ ITS OWN DEPTH.
   ' The observer on cog 0 samples every PROGRESS_MS, and its FIRST sample lands 5 s in --
@@ -378,6 +379,16 @@ DAT { report text held outside debug() -- see the note below }
   txtWorkerOverflowTail BYTE "long stack. It halts at its next command, which never returns.", 0
   txtGroupStackSat  BYTE    "  GROUP STACK: SATURATED at", 0
   txtSubChecksDiscarded BYTE "sub-check(s) discarded", 0
+  txtCountRefused   BYTE    "  SUB-CHECK COUNT REFUSED:", 0
+  txtCountRefusedTail BYTE  "declared; a test is made of at least one check", 0
+
+' Why a test was marked to fail before it scored, and the title of the failing test opened
+' instead when no test is open (see failCurrentTest()). Each is printed inside a line that
+' carries values, between two literals.
+  txtWhyGuard       BYTE    "guard broke", 0
+  txtTitleGuard     BYTE    "buffer guard intact", 0
+  txtWhyCount       BYTE    "sub-check count refused", 0
+  txtTitleCount     BYTE    "sub-check count declared above zero", 0
 
 PUB null()
 '' This is not an application
@@ -538,8 +549,19 @@ PUB ShowTestEndCounts(stackDepth, stackSizeLongs) | missing, adjust, idx, ids[ID
 PUB setCheckCountPerTest(checksPerTest)
 '' Set the number of subtests per record/group
 ''
-'' @param checksPerTest - the number of checks per item tested
+'' @param checksPerTest - the number of checks per item tested, 1 or more
+''
+'' A count below 1 is refused and the declared count stays as it was. showSubTestResults()
+'' divides the executed checks by this count, and a record of no checks cannot be scored, so
+'' the refusal fails the open test once, the way a broken buffer guard does (see
+'' failCurrentTest()): its own score is counted as a failure, whether it scored already or
+'' scores later. A refusal outside any test opens a failing test of its own.
 
+    if checksPerTest < 1
+        initIfNotAlready()
+        debug(zstr_(@txtCountRefused), " ", sdec_(checksPerTest), " ", zstr_(@txtCountRefusedTail))
+        failCurrentTest(@txtWhyCount, @txtTitleCount)
+        return
     subTestPer := checksPerTest
 
 PUB evaluateSubValue(actualValue, pMessage, expectedValue) | bPassed, pPassFail
@@ -646,16 +668,73 @@ PUB requireSetup(condition, pLabel) : bOk
 PUB perRunNonce() : nonce
 '' Per-run nonce for suites that write deterministic data patterns
 ''
-'' @returns nonce - byte value (0-255) captured from getct() at first call, stable for the rest of the run
+'' @returns nonce - 32-bit value taken at the first call from the hardware random number
+''                  generator mixed with the system counter, and returned unchanged by every
+''                  later call in the run
 ''
 '' Mixing this into written patterns makes each run's data distinguishable from
 '' stale data a prior run left on the card -- a read-back match proves THIS
 '' run's write landed, not a leftover.
+''
+'' A stale sector passes only when its pattern agrees with this run's, so the protection is
+'' as wide as the part of the nonce the pattern carries. A pattern that kept one byte of it
+'' would let one stale sector in 256 through. Byte patterns therefore take their bytes from
+'' nonceByte(), fillBufferWithNonce() and verifyBufferNonce(), which carry all 32 bits; a
+'' pattern built of longs can XOR the nonce in whole.
 
     if nonceCaptured == 0
-        nonceValue := getct() & $FF
+        nonceValue := getrnd() ^ getct()
         nonceCaptured := 1
     nonce := nonceValue
+
+PUB nonceByte(position) : value
+'' The byte of this run's nonce pattern at a position
+''
+'' @param position - Position in the pattern; any 32-bit value
+'' @returns value - The pattern's byte there, 0 to 255
+''
+'' The byte is (nonce + position + lane) & $FF, where lane is 0 at a position that is a
+'' multiple of 4 and byte 1, 2 or 3 of the nonce at the other positions. So any four
+'' consecutive positions carry all four bytes of the nonce: two runs' patterns agree over
+'' four or more consecutive positions only when the two nonces are equal. Within one run the
+'' pattern behaves as fillBufferWithPattern()'s does: a stretch that starts at one position
+'' agrees with a stretch that starts at another only when the two positions differ by a
+'' multiple of 256, and a stretch read back from part way into a written one is checked by
+'' starting at the position it was written at.
+
+    value := noncePatternByte(perRunNonce(), position)
+
+PUB fillBufferWithNonce(pBuffer, length, startPosition) | idx, nonce
+'' Fill a buffer with this run's nonce pattern (see nonceByte())
+''
+'' @param pBuffer - pointer to buffer to fill
+'' @param length - number of bytes to fill
+'' @param startPosition - pattern position of the first byte; byte idx holds nonceByte(startPosition + idx)
+
+    if length <= 0                                  ' repeat from 0 to a negative bound would count down
+        return
+    nonce := perRunNonce()
+    repeat idx from 0 to length - 1
+        BYTE[pBuffer][idx] := noncePatternByte(nonce, startPosition + idx)
+
+PUB verifyBufferNonce(pBuffer, length, startPosition) : bMatch | idx, nonce, expected
+'' Verify a buffer holds this run's nonce pattern (see nonceByte())
+''
+'' @param pBuffer - pointer to buffer to verify
+'' @param length - number of bytes to verify
+'' @param startPosition - pattern position the first byte was written at
+'' @returns bMatch - true if every byte matches (an empty range matches); the first mismatch is printed
+
+    bMatch := true
+    if length <= 0                                  ' repeat from 0 to a negative bound would count down
+        return
+    nonce := perRunNonce()
+    repeat idx from 0 to length - 1
+        expected := noncePatternByte(nonce, startPosition + idx)
+        if BYTE[pBuffer][idx] <> expected
+            bMatch := false
+            debug(zstr_(@txtPatternMismatch), " ", udec_(idx), ": got ", uhex_(BYTE[pBuffer][idx]), " expected ", uhex_(expected))
+            quit
 
 
 PUB evaluateSingleValue(actualValue, pMessage, expectedValue) | bPassed
@@ -969,7 +1048,7 @@ PUB checkGuard(pGuardStart, pMessage) : bIntact | idx
     ifnot bIntact
         initIfNotAlready()
         debug("   -> GUARD FAIL")
-        failCurrentTest()
+        failCurrentTest(@txtWhyGuard, @txtTitleGuard)
 
 PUB initAndCheckGuard(pGuardStart, pMessage) : bIntact
 '' Combined check + re-init for use inside loops
@@ -1953,8 +2032,9 @@ PRI scoreRecordFor(testNum, bPassed) | slot, bitMask
 ' the result, and records which test it belongs to, so ShowTestEndCounts() can name a test
 ' that scored nothing or twice instead of comparing totals that can balance by accident.
 '
-' A pass for a test whose buffer guard broke before it scored is counted as a failure, so a
-' guard violation fails its test exactly once (see checkGuard()).
+' A pass for a test marked to fail before it scored (a buffer guard that broke, a refused
+' check count) is counted as a failure, so the mark fails its test exactly once (see
+' failCurrentTest()).
 '
 ' @param testNum - The test this result belongs to; 0 means no test was open
 ' @param bPassed - TRUE for a pass, FALSE for a failure
@@ -1962,13 +2042,13 @@ PRI scoreRecordFor(testNum, bPassed) | slot, bitMask
 ' @local bitMask - testNum's bit in that long
 
     initIfNotAlready()
-    if bPassed AND testNum > 0 AND guardFailTest == testNum
+    if bPassed AND testNum > 0 AND markedFailTest == testNum
         bPassed := false
-        debug("   -> FAIL (guard broke in this test)")
+        debug("   -> FAIL (", zstr_(markedFailWhy), " in this test)")
     else
         debug("   -> ", zstr_(bPassed ? @"pass" : @"FAIL"))
-    if guardFailTest == testNum
-        guardFailTest := 0
+    if markedFailTest == testNum
+        markedFailTest := 0
 
     if testNum <= 0
         surplusRecords++                                ' a result scored before any test began
@@ -1989,32 +2069,51 @@ PRI scoreRecordFor(testNum, bPassed) | slot, bitMask
     else
         failCount++
 
-PRI failCurrentTest() | slot, bitMask
-' Fail the open test, once, for a buffer guard that broke inside it (see checkGuard()).
+PRI failCurrentTest(pWhy, pTitle) | slot, bitMask
+' Fail the open test, once, for something found wrong inside it that is not a score of its
+' own: a buffer guard that broke (see checkGuard()), a check count that was refused (see
+' setCheckCountPerTest()).
 '   not scored yet    -- marked, so the score it records later is counted as a failure
 '   scored a pass     -- that pass is moved to the failures
 '   scored a failure  -- nothing more: it already fails
-' With no open test, or one past the identity map, the violation gets a failing test of its
+' With no open test, or one past the identity map, the finding gets a failing test of its
 ' own instead.
 '
+' @param pWhy - Pointer to the reason, printed on the line that counts the failure
+' @param pTitle - Pointer to the title of the failing test opened when no test is open
 ' @local slot - The long in recordedMap / failedMap that holds the open test's bit
 ' @local bitMask - The open test's bit in that long
 
     if openTest <= 0 OR openTest >= ID_TRACK_TESTS
         numberTests++
-        debug("* Test #", udec_(numberTests), ": buffer guard intact")
+        debug("* Test #", udec_(numberTests), ": ", zstr_(pTitle))
         scoreRecordFor(numberTests, false)
         return
 
     slot := openTest >> 5
     bitMask := 1 << (openTest & 31)
     if (recordedMap[slot] & bitMask) == 0
-        guardFailTest := openTest
+        markedFailTest := openTest
+        markedFailWhy := pWhy
     elseif (failedMap[slot] & bitMask) == 0
         failedMap[slot] |= bitMask
         passCount--
         failCount++
-        debug("   -> FAIL (test #", udec_(openTest), " re-scored: guard broke)")
+        debug("   -> FAIL (test #", udec_(openTest), " re-scored: ", zstr_(pWhy), ")")
+
+PRI noncePatternByte(nonce, position) : value | lane
+' The nonce pattern's byte at a position (see nonceByte())
+'
+' @param nonce - The run's nonce (perRunNonce())
+' @param position - Position in the pattern
+' @returns value - (nonce + position + lane) & $FF; lane is 0 where position is a multiple of 4,
+'                  else byte (position & 3) of the nonce
+' @local lane - Which byte of the nonce this position adds, then that byte
+
+    lane := position & 3
+    if lane <> 0
+        lane := nonce >> (lane << 3)
+    value := (nonce + position + lane) & $FF
 
 PRI abandonInFlight() | executed
 ' Discard the sub-checks of a test the observer interrupted. Without this the next flush, in
@@ -2074,7 +2173,8 @@ PRI initIfNotAlready()
         longfill(@failedMap, 0, ID_MAP_LONGS)
         surplusRecords := 0
         firstSurplus := 0
-        guardFailTest := 0
+        markedFailTest := 0
+        markedFailWhy := 0
         leftRunningMask := 0
         varSignature := TEST_SIGNATURE
         debug("* init VAR")

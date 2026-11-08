@@ -17,17 +17,26 @@
 #               anything, and checks the exit code.
 #   kind=final  sets the sweep's end state and checks run_regression.sh's final verdict
 #               (rr_final_verdict): its exit and one line it must print.
+#   kind=probe  run_apparatus.sh's side: the log is put through run_test.sh's steps as for
+#               kind=log, giving the exit code and the hang line run_test.sh appends; then
+#               rv_compare_expect judges that log and exit against the probe keys in the same
+#               .expect (rt_exit totals bad_counts scored_nothing hang failed_tests lines, as
+#               lib_verdict.sh defines them), and its result must be the stated compare.
 #
 # Keys of a .expect file, one per line, "key=value" ('#' starts a comment line):
 #   log  pnut_exit  rt_exit  rt_markers  rt_hang  vehicle_ok  rr_state  rr_pass  rr_fail
 #   rr_reason  rr_anomaly  |  kind  args  |  total_suites  failed_suites  hang_lines
 #   infra_suites  terminal_anomalies  reformat_failed  closing_audit_fail  preflight_fsck_fail
-#   final_exit  final_says       (list values are separated by '|')
+#   final_exit  final_says  |  compare (match | mismatch) and the probe keys above
+#   (list values are separated by '|')
 #
 # IT PROVES IT CAN FAIL, ON EVERY RUN. After a fixture matches, its primary expected value
 # (rt_exit, or final_exit) is flipped to a different code in a scratch copy of the .expect and
 # the same check is run again; it must now report a mismatch. A check that cannot be made to
 # fail certifies nothing, and that is reported as a failure of this script. --no-prove skips it.
+# A kind=probe fixture is proven harder, because the compare function is what it certifies:
+# its compare is flipped, and when it states a match, every probe key it states is changed in
+# turn to a value its log does not hold; each change must make the compare report a mismatch.
 #
 # Nothing here compiles, downloads or touches a card: run_test.sh is only ever started with
 # arguments it refuses before its compile step. Every command it runs is echoed in its line.
@@ -52,7 +61,7 @@ while [[ $# -gt 0 ]]; do
         --fixtures) FIXTURES="$2"; shift 2 ;;
         --run-test) RUN_TEST="$2"; shift 2 ;;
         --no-prove) PROVE=false; shift ;;
-        -h|--help)  sed -n '2,45p' "$0"; exit 0 ;;
+        -h|--help)  sed -n '2,50p' "$0"; exit 0 ;;
         *)          echo "check_runner_verdicts: unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -99,29 +108,36 @@ check_one() (
         fi
     }
 
+    # run_as_run_test -- puts the fixture's log through run_test.sh's steps, in its order: scan,
+    # (sanitize), classify and record the hang when there is a log, completion evidence, exit
+    # code. Sets tmp (the scratch copy of the log, "" for none) and pnut, and the RV_* results.
+    run_as_run_test() {
+        local logname
+        tmp=""
+        logname="$(get_key "$exp" log)" || logname="none"
+        pnut="$(get_key "$exp" pnut_exit)" || { echo "FAIL $name: no pnut_exit"; exit 1; }
+        if [[ "$logname" != "none" ]]; then
+            if [[ ! -r "$FIXTURES/$logname" ]]; then
+                echo "FAIL $name: fixture log $logname missing"; exit 1
+            fi
+            tmp="$WORK/$name.log"
+            cp "$FIXTURES/$logname" "$tmp"
+        fi
+        rv_scan_markers "$tmp"
+        RV_HANG_SIG=""; RV_HANG_SRC=""
+        if [[ -n "$tmp" ]]; then
+            rv_classify_hang "$tmp" "$pnut"
+            rv_record_hang "$tmp"
+        fi
+        rv_completion "$tmp"
+        rv_rt_exit "$pnut"
+    }
+
     case "$kind" in
         log)
             . "$LIB" || { echo "FAIL $name: cannot source $LIB"; exit 1; }
-            local logname pnut tmp=""
-            logname="$(get_key "$exp" log)" || logname="none"
-            pnut="$(get_key "$exp" pnut_exit)" || { echo "FAIL $name: no pnut_exit"; exit 1; }
-            if [[ "$logname" != "none" ]]; then
-                if [[ ! -r "$FIXTURES/$logname" ]]; then
-                    echo "FAIL $name: fixture log $logname missing"; exit 1
-                fi
-                tmp="$WORK/$name.log"
-                cp "$FIXTURES/$logname" "$tmp"
-            fi
-            # The order run_test.sh uses: scan, (sanitize), classify and record the hang when
-            # there is a log, completion evidence, exit code.
-            rv_scan_markers "$tmp"
-            RV_HANG_SIG=""; RV_HANG_SRC=""
-            if [[ -n "$tmp" ]]; then
-                rv_classify_hang "$tmp" "$pnut"
-                rv_record_hang "$tmp"
-            fi
-            rv_completion "$tmp"
-            rv_rt_exit "$pnut"
+            local pnut tmp=""
+            run_as_run_test
             want rt_exit "$RV_EXIT"
             want rt_markers "$RV_ERR_COUNT"
             want rt_hang "$RV_HANG_SIG"
@@ -140,6 +156,14 @@ check_one() (
                 want rr_anomaly "$RR_TERMINAL_ANOMALY"
                 summary="$summary; sweep row $SUITE_STATE $SUITE_PASS pass / $SUITE_FAIL fail"
             fi
+            ;;
+        probe)
+            . "$LIB" || { echo "FAIL $name: cannot source $LIB"; exit 1; }
+            local pnut tmp="" compared
+            run_as_run_test
+            if rv_compare_expect "$tmp" "$exp" "$RV_EXIT"; then compared=match; else compared=mismatch; fi
+            want compare "$compared"
+            summary="pnut $pnut -> run_test exit $RV_EXIT; compare $compared${RV_CMP_DIFF:+ (${RV_CMP_DIFF})}"
             ;;
         usage)
             local args rt_dir rc
@@ -200,11 +224,86 @@ flip_code() {
     esac
 }
 
+# mutate_probe_value <key> <value> -- a value of a probe key that the fixture's log does not hold
+# when <value> is the one it does.
+mutate_probe_value() {
+    case "$1" in
+        rt_exit)        flip_code "$2" ;;
+        totals)
+            if [[ "$2" == "none" ]]; then
+                echo "1 Tests - Pass: 1, Fail: 0"
+            elif [[ "$2" =~ ^(.*Fail:\ )([0-9]+)$ ]]; then
+                echo "${BASH_REMATCH[1]}$((BASH_REMATCH[2] + 1))"
+            else
+                echo "none"
+            fi ;;
+        bad_counts)     if [[ "$2" == "present" ]]; then echo absent; else echo present; fi ;;
+        scored_nothing|failed_tests)
+                        if [[ -z "$2" ]]; then echo 1; else echo "$2 9999"; fi ;;
+        hang)           case "$2" in none) echo B ;; B) echo C ;; *) echo none ;; esac ;;
+        lines)          echo "${2:+$2|}NO SUCH LINE IN ANY FIXTURE LOG" ;;
+    esac
+}
+
+# plant_value <expect> <key> <value> <copy> -- writes <copy>: <expect> with <key>'s line replaced.
+plant_value() {
+    local line
+    : > "$4"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in
+            "$2="*) echo "$2=$3" >> "$4" ;;
+            *)      echo "$line" >> "$4" ;;
+        esac
+    done < "$1"
+}
+
+# prove_probe <expect file> -- the kind=probe proof: the compare flipped, and, for a fixture that
+# states a match, each probe key it states changed in turn. Every one must be caught.
+prove_probe() {
+    local exp="$1" name compare flipped key value copy caught=0 tried=0 missed=""
+    name="$(basename "$exp" .expect)"
+    mkdir -p "$WORK/flip"
+    copy="$WORK/flip/$name.expect"
+    compare="$(get_key "$exp" compare)" || { echo "no compare to flip"; return 1; }
+    if [[ "$compare" == "match" ]]; then flipped=mismatch; else flipped=match; fi
+    plant_value "$exp" compare "$flipped" "$copy"
+    if check_one "$copy" >/dev/null 2>&1; then
+        echo "compare $compare->$flipped NOT caught"
+        return 1
+    fi
+    if [[ "$compare" == "match" ]]; then
+        for key in rt_exit totals bad_counts scored_nothing failed_tests hang lines; do
+            value="$(get_key "$exp" "$key")" || continue
+            tried=$((tried + 1))
+            plant_value "$exp" "$key" "$(mutate_probe_value "$key" "$value")" "$copy"
+            if check_one "$copy" >/dev/null 2>&1; then
+                missed="${missed}${missed:+ }$key"
+            else
+                caught=$((caught + 1))
+            fi
+        done
+    fi
+    if [[ -n "$missed" ]]; then
+        echo "compare $compare->$flipped caught; key changes NOT caught: $missed"
+        return 1
+    fi
+    if [[ $tried -gt 0 ]]; then
+        echo "compare $compare->$flipped caught; $caught of $tried key changes caught"
+    else
+        echo "compare $compare->$flipped caught"
+    fi
+    return 0
+}
+
 # prove_one <expect file> -- plants a flipped primary expectation and requires a mismatch.
 # Prints the flip it made; returns 0 when the check failed as it must.
 prove_one() {
     local exp="$1" name key value flipped copy line
     name="$(basename "$exp" .expect)"
+    if [[ "$(get_key "$exp" kind)" == "probe" ]]; then
+        prove_probe "$exp"
+        return $?
+    fi
     if has_key "$exp" final_exit; then key=final_exit; else key=rt_exit; fi
     value="$(get_key "$exp" "$key")" || { echo "no $key to flip"; return 1; }
     flipped="$(flip_code "$value")"

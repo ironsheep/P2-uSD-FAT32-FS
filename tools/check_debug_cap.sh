@@ -174,6 +174,7 @@ if [ "${1:-}" = "--all" ]; then
     ROOT="$(pwd)"
     for f in "$ROOT"/diagnostic-tests/*.spin2 \
              "$ROOT"/src/regression-tests/SD_RT_*.spin2 \
+             "$ROOT"/src/regression-tests/apparatus/RT_apparatus_*.spin2 \
              "$ROOT"/src/EXAMPLES/*.spin2 \
              "$ROOT"/src/UTILS/*.spin2 \
              "$ROOT"/src/DEMO/*.spin2; do

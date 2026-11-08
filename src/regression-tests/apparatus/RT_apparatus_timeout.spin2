@@ -1,0 +1,120 @@
+'' =================================================================================================
+''
+''   File....... RT_apparatus_timeout.spin2
+''   Purpose.... Apparatus probe for the observer's own timeout: a probe cog that never finishes is
+''               stopped when the observer's budget runs out, the interrupted test is named as
+''               scoring nothing, the timeout is scored as a failure, and the run still ends with
+''               its totals
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... 08 NOV 2026
+''
+'' =================================================================================================
+''
+'' A PROBE, NOT A SUITE. The observer is handed PROBE_TIMEOUT_MS instead of the suites'
+'' SUITE_TIMEOUT_MS, so its budget runs out well inside the run_test.sh -t the .expect states and
+'' well before the 60 s stall note. Built as it stands, test 2 never finishes, so the run fails on
+'' purpose; its log is judged against RT_apparatus_timeout.expect by tools/run_apparatus.sh. Built
+'' with -D CONTROL test 2 scores and the probe finishes inside the budget; the log is judged against
+'' RT_apparatus_timeout.control.expect.
+''
+'' What this does not exercise: the 600 s SUITE_TIMEOUT_MS itself, and its lift under
+'' RT_SUITE_TIMEOUT_SCALED. The mechanism is the same observeSuiteCog() path with a different
+'' budget.
+''
+'' No SD card is touched and no driver is declared.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 350_000_000
+
+     ' The observer (cog 0) and the probe body (cog 1) print; no other cog is started.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin, moved off P63 as every suite moves it (see the suites).
+     DEBUG_PIN_RX    = 54
+
+     DEBUG_BAUD      = 2_000_000
+
+     SUITE_STACK_LONGS = 1024
+
+     PROBE_TIMEOUT_MS = 15_000                          ' the observer's budget for this probe
+
+OBJ
+    utils : "isp_rt_utilities"
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+DAT { probe cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack: it is isp_stack_check's guard long.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+PUB go() | suiteCog
+'' Probe entry point: cog 0 launches the body on cog 1, watches it with a short budget, prints the
+'' totals and END_SESSION.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, PROBE_TIMEOUT_MS, 0)       ' 0: no driver
+
+    utils.ShowTestEndCounts(0, 0)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody()
+' Runs on cog 1. The done flag is set here so an early return still reaches it.
+
+    runTests()
+    suite_done := 1
+
+PRI runTests()
+' The cases, in the order the .expect files number them.
+
+    utils.startTestGroup(@"Observer timeout")
+
+    utils.startTest(@"a test before the overrun (must pass)")
+    utils.recordPass()
+
+    utils.startTest(@"the test that never finishes")
+#ifdef CONTROL
+    utils.recordPass()
+#else
+    ' Nothing ever sends this cog an attention, so it never returns.
+    repeat
+        waitatn()
+#endif
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}
