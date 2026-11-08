@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+# check_runner_verdicts.sh -- certifies how run_test.sh and run_regression.sh turn a captured
+# log into a verdict, with no hardware.
+#
+# WHAT IT CHECKS. The verdict logic both runners use lives in lib_verdict.sh. This script feeds
+# canned logs (tools/fixtures/verdicts/*.log, real bench logs trimmed to what the verdict reads,
+# or derived from one where no bench log carries the case) through those same functions, in the
+# order run_test.sh calls them, and compares the result with the fixture's .expect file:
+#
+#   kind=log    (the default) run_test.sh's side: rv_scan_markers, rv_classify_hang (when there
+#               is a log), rv_record_hang, rv_completion, rv_rt_exit, giving the exit code, the
+#               marker count and the hang signature; then, when the .expect has rr_* keys,
+#               run_regression.sh's row from that same log and exit code (rr_score_suite);
+#               and, when it has vehicle_ok, whether a utility vehicle's run is accepted
+#               (rv_vehicle_completed).
+#   kind=usage  runs run_test.sh itself with arguments it must refuse before compiling
+#               anything, and checks the exit code.
+#   kind=final  sets the sweep's end state and checks run_regression.sh's final verdict
+#               (rr_final_verdict): its exit and one line it must print.
+#
+# Keys of a .expect file, one per line, "key=value" ('#' starts a comment line):
+#   log  pnut_exit  rt_exit  rt_markers  rt_hang  vehicle_ok  rr_state  rr_pass  rr_fail
+#   rr_reason  rr_anomaly  |  kind  args  |  total_suites  failed_suites  hang_lines
+#   infra_suites  terminal_anomalies  reformat_failed  closing_audit_fail  preflight_fsck_fail
+#   final_exit  final_says       (list values are separated by '|')
+#
+# IT PROVES IT CAN FAIL, ON EVERY RUN. After a fixture matches, its primary expected value
+# (rt_exit, or final_exit) is flipped to a different code in a scratch copy of the .expect and
+# the same check is run again; it must now report a mismatch. A check that cannot be made to
+# fail certifies nothing, and that is reported as a failure of this script. --no-prove skips it.
+#
+# Nothing here compiles, downloads or touches a card: run_test.sh is only ever started with
+# arguments it refuses before its compile step. Every command it runs is echoed in its line.
+#
+# Usage:  ./check_runner_verdicts.sh [--lib PATH] [--fixtures DIR] [--run-test PATH] [--no-prove]
+#   --lib       the lib_verdict.sh to certify (default: the one beside this script)
+#   --fixtures  the fixture directory (default: fixtures/verdicts beside this script)
+#   --run-test  the run_test.sh the usage checks start (default: the one beside this script);
+#               it must sit in a directory named tools/, beside a lib_verdict.sh
+# Exit: 0 every fixture matched and every check was shown able to fail; 1 a mismatch, a check
+#       that could not be made to fail, or a fixture log no .expect names; 2 cannot run.
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+LIB="$SCRIPT_DIR/lib_verdict.sh"
+FIXTURES="$SCRIPT_DIR/fixtures/verdicts"
+RUN_TEST="$SCRIPT_DIR/run_test.sh"
+PROVE=true
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --lib)      LIB="$2"; shift 2 ;;
+        --fixtures) FIXTURES="$2"; shift 2 ;;
+        --run-test) RUN_TEST="$2"; shift 2 ;;
+        --no-prove) PROVE=false; shift ;;
+        -h|--help)  sed -n '2,45p' "$0"; exit 0 ;;
+        *)          echo "check_runner_verdicts: unknown option: $1" >&2; exit 2 ;;
+    esac
+done
+
+if [[ ! -r "$LIB" ]]; then
+    echo "check_runner_verdicts: REFUSING -- cannot read the verdict library $LIB" >&2
+    exit 2
+fi
+if ! ls "$FIXTURES"/*.expect >/dev/null 2>&1; then
+    echo "check_runner_verdicts: REFUSING -- no .expect files in $FIXTURES (finding none means the path is wrong)" >&2
+    exit 2
+fi
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/check_runner_verdicts.XXXXXX")" || { echo "check_runner_verdicts: cannot make a scratch directory" >&2; exit 2; }
+trap 'rm -rf "$WORK"' EXIT
+
+# get_key <file> <key> -- prints the value; returns 1 when the key is absent.
+get_key() {
+    local line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in
+            "#"*) ;;
+            "$2="*) printf '%s' "${line#*=}"; return 0 ;;
+        esac
+    done < "$1"
+    return 1
+}
+has_key() { get_key "$1" "$2" >/dev/null; }
+
+# check_one <expect file> -- prints one result line; returns 0 on a match, 1 on any mismatch.
+# Runs in a subshell so no state from one fixture reaches the next.
+check_one() (
+    local exp="$1" name kind bad="" got want summary
+    name="$(basename "$exp" .expect)"
+    kind="$(get_key "$exp" kind)" || kind="log"
+
+    # want <field> <got> -- compares one field when the .expect states it.
+    want() {
+        local expected
+        if expected="$(get_key "$exp" "$1")"; then
+            if [[ "$2" != "$expected" ]]; then
+                bad="${bad}${bad:+; }$1: got [$2] expected [$expected]"
+            fi
+        fi
+    }
+
+    case "$kind" in
+        log)
+            . "$LIB" || { echo "FAIL $name: cannot source $LIB"; exit 1; }
+            local logname pnut tmp=""
+            logname="$(get_key "$exp" log)" || logname="none"
+            pnut="$(get_key "$exp" pnut_exit)" || { echo "FAIL $name: no pnut_exit"; exit 1; }
+            if [[ "$logname" != "none" ]]; then
+                if [[ ! -r "$FIXTURES/$logname" ]]; then
+                    echo "FAIL $name: fixture log $logname missing"; exit 1
+                fi
+                tmp="$WORK/$name.log"
+                cp "$FIXTURES/$logname" "$tmp"
+            fi
+            # The order run_test.sh uses: scan, (sanitize), classify and record the hang when
+            # there is a log, completion evidence, exit code.
+            rv_scan_markers "$tmp"
+            RV_HANG_SIG=""; RV_HANG_SRC=""
+            if [[ -n "$tmp" ]]; then
+                rv_classify_hang "$tmp" "$pnut"
+                rv_record_hang "$tmp"
+            fi
+            rv_completion "$tmp"
+            rv_rt_exit "$pnut"
+            want rt_exit "$RV_EXIT"
+            want rt_markers "$RV_ERR_COUNT"
+            want rt_hang "$RV_HANG_SIG"
+            summary="pnut $pnut -> run_test exit $RV_EXIT, markers $RV_ERR_COUNT (${RV_ERR_MODE:-not scanned})${RV_HANG_SIG:+, hang ${RV_HANG_SIG%% *}}"
+            if has_key "$exp" vehicle_ok; then
+                if rv_vehicle_completed "$RV_EXIT"; then got=yes; else got=no; fi
+                want vehicle_ok "$got"
+                summary="$summary, vehicle accepted: $got"
+            fi
+            if has_key "$exp" rr_state; then
+                rr_score_suite "$tmp" "$RV_EXIT" "$name"
+                want rr_state "$SUITE_STATE"
+                want rr_pass "$SUITE_PASS"
+                want rr_fail "$SUITE_FAIL"
+                want rr_reason "$SUITE_REASON"
+                want rr_anomaly "$RR_TERMINAL_ANOMALY"
+                summary="$summary; sweep row $SUITE_STATE $SUITE_PASS pass / $SUITE_FAIL fail"
+            fi
+            ;;
+        usage)
+            local args rt_dir rc
+            args="$(get_key "$exp" args)" || args=""
+            rt_dir="$(cd "$(dirname "$RUN_TEST")" && pwd)"
+            # shellcheck disable=SC2086
+            ( cd "$rt_dir" && "./$(basename "$RUN_TEST")" $args ) </dev/null >"$WORK/$name.out" 2>&1
+            rc=$?
+            want rt_exit "$rc"
+            summary="+ (cd $rt_dir && ./$(basename "$RUN_TEST") $args) -> exit $rc"
+            ;;
+        final)
+            . "$LIB" || { echo "FAIL $name: cannot source $LIB"; exit 1; }
+            local v out rc says
+            RED=""; GREEN=""; YELLOW=""; CYAN=""; BOLD=""; NC=""
+            LOG_DIR="$WORK/no-logs"
+            TOTAL_SUITES="$(get_key "$exp" total_suites)" || TOTAL_SUITES=1
+            SUITE_NUM=$TOTAL_SUITES; SUITES_RUN=$TOTAL_SUITES; START_INDEX=0; FROM_SUITE=""
+            PREFLIGHT=true; STOP_ON_FAILURE=false; AUDIT_LOG=""
+            REFORMAT_FAILED="$(get_key "$exp" reformat_failed)" || REFORMAT_FAILED=false
+            CLOSING_AUDIT_FAIL="$(get_key "$exp" closing_audit_fail)" || CLOSING_AUDIT_FAIL=false
+            PREFLIGHT_FSCK_FAIL="$(get_key "$exp" preflight_fsck_fail)" || PREFLIGHT_FSCK_FAIL=false
+            CARD_LEFT_DIRTY=false
+            FAILED_SUITES=(); AUDIT_FAILED_SUITES=(); HANG_LINES=(); TERMINAL_ANOMALIES=(); INFRA_SUITES=()
+            v="$(get_key "$exp" failed_suites)" && IFS='|' read -r -a FAILED_SUITES <<< "$v"
+            v="$(get_key "$exp" hang_lines)" && IFS='|' read -r -a HANG_LINES <<< "$v"
+            v="$(get_key "$exp" infra_suites)" && IFS='|' read -r -a INFRA_SUITES <<< "$v"
+            v="$(get_key "$exp" terminal_anomalies)" && IFS='|' read -r -a TERMINAL_ANOMALIES <<< "$v"
+            FAILED_SUITE=""
+            [[ ${#FAILED_SUITES[@]} -gt 0 ]] && FAILED_SUITE="${FAILED_SUITES[${#FAILED_SUITES[@]}-1]}"
+            out="$(rr_final_verdict)"
+            rc=$?
+            want final_exit "$rc"
+            if says="$(get_key "$exp" final_says)"; then
+                case "$out" in
+                    *"$says"*) ;;
+                    *) bad="${bad}${bad:+; }final_says: [$says] not printed" ;;
+                esac
+            fi
+            summary="final verdict exit $rc"
+            ;;
+        *)
+            echo "FAIL $name: unknown kind $kind"; exit 1 ;;
+    esac
+
+    if [[ -n "$bad" ]]; then
+        echo "FAIL $name: $bad"
+        exit 1
+    fi
+    echo "PASS $name: $summary"
+    exit 0
+)
+
+# flip_code <code> -- a different, valid exit code to plant as a wrong expectation.
+flip_code() {
+    case "$1" in
+        0) echo 5 ;; 5) echo 0 ;; 3) echo 2 ;; 2) echo 3 ;; 4) echo 0 ;; 64) echo 4 ;; 1) echo 0 ;; *) echo 0 ;;
+    esac
+}
+
+# prove_one <expect file> -- plants a flipped primary expectation and requires a mismatch.
+# Prints the flip it made; returns 0 when the check failed as it must.
+prove_one() {
+    local exp="$1" name key value flipped copy line
+    name="$(basename "$exp" .expect)"
+    if has_key "$exp" final_exit; then key=final_exit; else key=rt_exit; fi
+    value="$(get_key "$exp" "$key")" || { echo "no $key to flip"; return 1; }
+    flipped="$(flip_code "$value")"
+    mkdir -p "$WORK/flip"
+    copy="$WORK/flip/$name.expect"
+    : > "$copy"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in
+            "$key="*) echo "$key=$flipped" >> "$copy" ;;
+            *)        echo "$line" >> "$copy" ;;
+        esac
+    done < "$exp"
+    if check_one "$copy" >/dev/null 2>&1; then
+        echo "$key $value->$flipped NOT caught"
+        return 1
+    fi
+    echo "$key $value->$flipped caught"
+    return 0
+}
+
+echo "check_runner_verdicts: lib $LIB"
+echo "check_runner_verdicts: fixtures $FIXTURES"
+
+TOTAL=0; MATCHED=0; PROVEN=0; FAILED=0
+for exp in "$FIXTURES"/*.expect; do
+    TOTAL=$((TOTAL + 1))
+    line="$(check_one "$exp")"
+    rc=$?
+    if [[ $rc -eq 0 ]]; then
+        MATCHED=$((MATCHED + 1))
+        if [[ "$PROVE" == true ]]; then
+            if proof="$(prove_one "$exp")"; then
+                PROVEN=$((PROVEN + 1))
+                line="$line | can fail: $proof"
+            else
+                FAILED=$((FAILED + 1))
+                line="FAIL ${line#PASS } | CANNOT FAIL: $proof"
+            fi
+        fi
+    else
+        FAILED=$((FAILED + 1))
+    fi
+    echo "$line"
+done
+
+# Every fixture log must be named by some .expect: a log with no stated verdict certifies nothing.
+for lg in "$FIXTURES"/*.log; do
+    [[ -e "$lg" ]] || continue
+    base="$(basename "$lg")"
+    if ! grep -qx "log=$base" "$FIXTURES"/*.expect; then
+        echo "FAIL orphan fixture: $base is named by no .expect, so no verdict is stated for it"
+        FAILED=$((FAILED + 1))
+    fi
+done
+
+if [[ "$PROVE" == true ]]; then
+    echo "check_runner_verdicts: $TOTAL checks, $MATCHED matched, $PROVEN shown able to fail, $FAILED failed"
+else
+    echo "check_runner_verdicts: $TOTAL checks, $MATCHED matched, $FAILED failed (--no-prove: not shown able to fail)"
+fi
+[[ $FAILED -eq 0 ]] && exit 0
+exit 1

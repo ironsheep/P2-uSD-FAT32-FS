@@ -581,10 +581,12 @@ _selftest() {
         _append_result "$results" "$mutation" "$suite" "$VERDICT" "$(_rel "${kept:-}")" "$RUN_EXIT" "$3"
     }
 
-    _chain "$work/allfail.log" 0 mutant
-    [[ "$VERDICT" == KILLED && "$RUN_EXIT" == 0 && -n "$RUN_LOG" ]]
-    _expect "every must_fail title failing is KILLED" $?
-    _chain "$work/onepass.log" 0 mutant
+    # The stub exits what the real run_test.sh exits for each log: 5 for a completed run whose
+    # log holds "-> FAIL" lines (lib_verdict.sh), 0 only for the all-pass log.
+    _chain "$work/allfail.log" 5 mutant
+    [[ "$VERDICT" == KILLED && "$RUN_EXIT" == 5 && -n "$RUN_LOG" ]]
+    _expect "every must_fail title failing is KILLED (run_test.sh exit 5)" $?
+    _chain "$work/onepass.log" 5 mutant
     [[ "$VERDICT" == SURVIVED ]]
     _expect "one must_fail title passing is SURVIVED" $?
     _chain "$work/cut.log" 3 mutant
@@ -596,13 +598,13 @@ _selftest() {
     _chain "" 3 mutant
     [[ "$VERDICT" == INCONCLUSIVE && -z "$RUN_LOG" ]]
     _expect "a KILLED log left by an earlier run is not taken for this run's" $?
-    _chain "$work/other.log" 0 mutant
+    _chain "$work/other.log" 5 mutant
     [[ "$VERDICT" == VERDICT-ERROR ]]
     _expect "a log naming another suite is VERDICT-ERROR" $?
     _chain "$work/allpass.log" 0 control
     _control_ok "$VERDICT"
     _expect "the control's expected outcome, a passing suite, is SURVIVED and accepted" $?
-    _chain "$work/allfail.log" 0 control
+    _chain "$work/allfail.log" 5 control
     ! _control_ok "$VERDICT"
     _expect "a control that says KILLED is not accepted" $?
 

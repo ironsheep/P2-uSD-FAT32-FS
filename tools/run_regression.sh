@@ -50,6 +50,16 @@
 # A truncated pass and a truncated failure are indistinguishable downstream, so
 # the only safe reading of "no totals" is failure.
 #
+#   * NO TOTALS => THE ROW COUNTS THE PER-TEST LINES. A suite that hangs or dies
+#     before its totals still scored the tests it ran ("-> pass" / "-> FAIL"), and
+#     its row carries those counts, marked "counted from per-test lines", instead
+#     of 0 pass, 0 fail. It still scores fail.
+#   * run_test.sh EXIT 5 => FAIL. The run reached END_SESSION but its log holds
+#     failure markers (lib_verdict.sh defines every run_test.sh exit code).
+#
+# The scoring and the final verdict live in lib_verdict.sh and are certified
+# against canned logs by check_runner_verdicts.sh.
+#
 # REFORMAT-AFTER IS CONDITIONAL
 # -----------------------------
 # REFORMAT_AFTER runs only when the suite did NOT pass. On a green run the
@@ -146,21 +156,13 @@ fi
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 REGTEST_DIR="$PROJECT_ROOT/src/regression-tests"
 
-# *** EVERY NUMBER PARSED OUT OF A P2 LOG IS UNDERSCORE-GROUPED. ***
-# Spin2's udec_() prints 1024 as "1_024" and 4294967295 as "4_294_967_295". Every capture
-# in this file was [0-9]+, which stops at the first underscore and silently yields the
-# leading group. It went unnoticed for as long as every value stayed under 1000.
-#
-# Two consequences:
-#   - a suite-cog column reporting "128 of 1 longs, -127 spare", because 1_024 parsed
-#     as 1. A spare-longs count that cannot exist is at least loud.
-#   - the QUIET one: a corrupted ledger printing "Fail: 4_294_967_295", which parses
-#     as 4. An impossible number that would have screamed corruption is silently rendered
-#     as a plausible small failure count. That is a false green in the direction that
-#     matters, in the instrument used to hunt exactly that corruption.
-#
-# Capture [0-9_]+ and pass it through here. Do not go back to [0-9]+.
-_ungroup() { echo "${1//_/}"; }
+# The verdict logic shared with run_test.sh and check_runner_verdicts.sh: run_test.sh's exit
+# codes, _ungroup (every number in a P2 log is underscore-grouped), _clean_log, _latest_log,
+# one suite's scoring (rr_score_suite) and the sweep's final verdict (rr_final_verdict).
+if ! . "$SCRIPT_DIR/lib_verdict.sh"; then
+    echo -e "${RED}Error: cannot source $SCRIPT_DIR/lib_verdict.sh -- refusing to run a sweep it could not score${NC}"
+    exit 1
+fi
 LOG_DIR="$SCRIPT_DIR/logs"
 
 # --- Parse Arguments ---
@@ -523,7 +525,7 @@ _reformat_card() {
     # Confirm the card really was formatted — a clean exit is not proof.
     ok=false
     log=$(ls -t "$LOG_DIR/${FORMAT_VEHICLE_BASE}_"*.log 2>/dev/null | head -1)
-    if [[ $exit_code -eq 0 && -n "$log" ]]; then
+    if rv_vehicle_completed "$exit_code" && [[ -n "$log" ]]; then
         # pnut-term-ts timestamps can split lines mid-word: strip per-line
         # timestamps, then join so the marker is contiguous again.
         clean=$(sed -E 's/^\[[-0-9T:.]+\] //' "$log" | tr -d '\r\0' | tr -d '\n')
@@ -575,20 +577,17 @@ _reformat_card() {
 }
 
 # --- Log normalization ---------------------------------------------------------
-# pnut-term-ts writes a per-line timestamp and can split a logical line mid-word,
-# so no marker is reliably greppable in the raw log. Strip timestamps/CRs/NULs,
-# join everything, then re-split on "Cog" boundaries to rebuild logical lines.
-_clean_log() {   # _clean_log <logfile>
-    sed -E 's/^\[[-0-9T:.]+\] //' "$1" | tr -d '\r\0' | tr -d '\n' | sed $'s/Cog/\\\nCog/g'
-}
-
-_latest_log() {  # _latest_log <basename> -> path of newest matching log, or empty
-    ls -t "$LOG_DIR/${1}_"*.log 2>/dev/null | head -1
-}
+# _clean_log and _latest_log come from lib_verdict.sh.
 
 # --- Preflight / closing vehicles ----------------------------------------------
 # Identify and the closing audit are read-only; the sweep-start fsck REPAIRS
 # (reclaims lost chains). All are run through the unmodified run_test.sh.
+#
+# Each vehicle judges its OWN log (FORMAT SUCCESSFUL, the L-lines, the audit and fsck
+# summaries), so a run counts as having happened on run_test.sh exit 0 or 5 -- see
+# rv_vehicle_completed. 5 is what run_test.sh returns when a vehicle's log carries the words
+# its prose scan matches, which is exactly what an audit that found damage prints; refusing it
+# here would turn "the audit found 2 errors" into "the audit did not run".
 
 # Identify the card in the socket. Echoes the vehicle's own L1/L2/L3 summary into
 # the transcript so the run is self-labeling (capacity, geometry, SN, warnings).
@@ -603,7 +602,7 @@ _identify_card() {
     set -e
 
     log=$(_latest_log "$IDENTIFY_VEHICLE_BASE")
-    if [[ $exit_code -ne 0 || -z "$log" ]]; then
+    if ! rv_vehicle_completed "$exit_code" || [[ -z "$log" ]]; then
         printf "${RED}FAILED${NC}\n"
         echo ""
         echo -e "${RED}============================================================${NC}"
@@ -649,7 +648,7 @@ _run_audit() {   # _run_audit <label>
     elapsed=$((end - start))
 
     AUDIT_LOG=$(_latest_log "$AUDIT_VEHICLE_BASE")
-    if [[ $exit_code -ne 0 || -z "$AUDIT_LOG" ]]; then
+    if ! rv_vehicle_completed "$exit_code" || [[ -z "$AUDIT_LOG" ]]; then
         printf "${RED}DID NOT RUN${NC} [%3ds]\n" "$elapsed"
         AUDIT_OUTCOME="did not run (run_test.sh exit $exit_code)"
         return 1
@@ -742,7 +741,7 @@ _run_fsck() {   # _run_fsck <label>
     elapsed=$((end - start))
 
     FSCK_LOG=$(_latest_log "$FSCK_VEHICLE_BASE")
-    if [[ $exit_code -ne 0 || -z "$FSCK_LOG" ]]; then
+    if ! rv_vehicle_completed "$exit_code" || [[ -z "$FSCK_LOG" ]]; then
         printf "${RED}DID NOT RUN${NC} [%3ds]\n" "$elapsed"
         return 1
     fi
@@ -1779,7 +1778,7 @@ for i in "${!SUITES[@]}"; do
     set +e
     ./run_test.sh "../src/regression-tests/$FILE" -t "$TIMEOUT" $EXTERNAL_FLAG $STACK_FLAG > /dev/null 2>&1
     RUN_EXIT=$?
-    # Only a genuine no-show is worth a retry. Exit 4 means it ran; re-running it would
+    # Only a genuine no-show is worth a retry. Exit 4 or 5 means it ran; re-running it would
     # spend a minute of hardware time re-proving something already in the log.
     if [[ $RUN_EXIT -eq 2 ]]; then
         RETRIED=true
@@ -1790,13 +1789,6 @@ for i in "${!SUITES[@]}"; do
 
     END_TIME=$(date +%s)
     ELAPSED=$((END_TIME - START_TIME))
-
-    # Parse log for pass/fail counts
-    SUITE_PASS=0
-    SUITE_FAIL=0
-    SUMMARY_FOUND=false
-    BAD_COUNTS=false
-    HANG_SIG=""
 
     # *** DO NOT REVERT THIS TO `ls -t ... | head -1`. ***
     # That picks the newest log whose NAME matches the suite, across ALL history in
@@ -1810,36 +1802,15 @@ for i in "${!SUITES[@]}"; do
     _POST_LOGS=$(ls "$LOG_DIR/${BASENAME}_"*.log 2>/dev/null | sort)
     LATEST_LOG=$(comm -13 <(echo "$_PRE_LOGS") <(echo "$_POST_LOGS") | grep -v '^$' | tail -1)
 
-    if [[ -n "$LATEST_LOG" ]]; then
-        # pnut-term-ts timestamps can split summary lines mid-word.
-        # Strip timestamps, CRs, and NULs, join everything, then re-split on "Cog"
-        # boundaries to reconstruct logical lines.
-        CLEAN_LOG=$(sed -E 's/^\[[-0-9T:.]+\] //' "$LATEST_LOG" | tr -d '\r\0' | tr -d '\n' | sed $'s/Cog/\\\nCog/g')
-
-        # Try ALL COGS line first (multi-cog tests), then regular summary
-        SUMMARY_LINE=$(echo "$CLEAN_LOG" | grep -a "ALL COGS.*Tests - Pass:" 2>/dev/null | tail -1)
-        if [[ -z "$SUMMARY_LINE" ]]; then
-            SUMMARY_LINE=$(echo "$CLEAN_LOG" | grep -a "Tests - Pass:" 2>/dev/null | tail -1)
-        fi
-
-        if [[ -n "$SUMMARY_LINE" ]]; then
-            SUITE_PASS=$(_ungroup "$(echo "$SUMMARY_LINE" | sed -E 's/.*Pass: *([0-9_]+).*/\1/')")
-            SUITE_FAIL=$(_ungroup "$(echo "$SUMMARY_LINE" | sed -E 's/.*Fail: *([0-9_]+).*/\1/')")
-            SUMMARY_FOUND=true
-        fi
-
-        # The framework prints "BAD TEST COUNTS" when its own bookkeeping shows
-        # tests that were counted but never scored (or scored extra) — a suite
-        # whose totals line balances can still be hiding vanished tests.
-        if echo "$CLEAN_LOG" | grep -qa "BAD TEST COUNTS"; then
-            BAD_COUNTS=true
-        fi
-
-        # Which KIND of hang, when the suite hung: one "HANG SIGNATURE:" line, written into
-        # this log by the observer on cog 0 (C) or by run_test.sh on a timeout (A, B, C).
-        # Read from the raw log, not CLEAN_LOG: run_test.sh's line has no "Cog" prefix and
-        # CLEAN_LOG would glue it onto the line before it.
-        HANG_SIG=$(grep -a "HANG SIGNATURE: " "$LATEST_LOG" 2>/dev/null | tail -1 | tr -d '\r' | sed 's/.*HANG SIGNATURE: //')
+    # Score the suite from THIS run's log: counts, totals or per-test lines, BAD TEST COUNTS,
+    # hang kind, and the ok / fail / infra outcome with its reason (rr_score_suite in
+    # lib_verdict.sh). Sets CLEAN_LOG, which the watermark capture below reads.
+    rr_score_suite "$LATEST_LOG" "$RUN_EXIT" "$BASENAME"
+    if [[ "$RR_TERMINAL_ANOMALY" == true ]]; then
+        TERMINAL_ANOMALIES+=("$BASENAME")
+    fi
+    if [[ -n "$RR_HANG_LINE" ]]; then
+        HANG_LINES+=("$RR_HANG_LINE")
     fi
 
     # Capture the per-suite worker-stack watermark line (emitted by isp_rt_utilities
@@ -1894,63 +1865,6 @@ for i in "${!SUITES[@]}"; do
         fi
     fi
     RESULT_SUITE_STACK+=("$SUITE_COG_STACK")
-
-    # Classify the outcome:
-    #   infra — the suite never executed (download/serial died twice)
-    #   fail  — it executed and reported failures, timed out / crashed, produced
-    #           no parseable totals line (no-summary), or its framework flagged
-    #           inconsistent bookkeeping (count-mismatch)
-    #   ok    — executed, zero failures, totals parsed, counts consistent
-    # SILENCE IS NEVER SUCCESS: a suite that fails mount, bails, and prints only
-    # END_SESSION used to score ok 0/0 — it now scores fail/no-summary.
-    SUITE_STATE="ok"
-    SUITE_REASON=""
-    if [[ $RUN_EXIT -eq 4 ]]; then
-        # run_test.sh exit 4: pnut-term-ts exited non-zero, but this run's log carries
-        # END_SESSION, so the suite RAN. run_test.sh does not require a totals line for that,
-        # because a diagnostic prints none; a suite must. Score it on its result -- the
-        # anomaly is in the terminal, not the subject. Falls through to the normal
-        # summary/count checks below, exactly like exit 0, and is only marked `fail` if
-        # the suite itself actually failed or printed no totals.
-        SUITE_REASON="terminal exit anomaly (pnut-term-ts non-zero on a completed run)"
-        TERMINAL_ANOMALIES+=("$BASENAME")
-    fi
-    if [[ $RUN_EXIT -eq 2 ]]; then
-        SUITE_STATE="infra"
-        # run_test.sh exit 2 means "the binary never reached the P2". If a log from THIS
-        # run nevertheless carries a complete totals line, those two statements cannot
-        # both be true -- the download-success detection misfired on a suite that ran.
-        # This can happen intermittently: a suite scored INFRA in-sweep while its log
-        # carries a complete totals line and a clean END_SESSION.
-        #
-        # DO NOT silently resolve this in either direction. Trusting the exit code
-        # discards a real result; trusting the log masks a real download failure. Name
-        # the contradiction and let a human route it -- an instrument contradicting its
-        # own documented behaviour needs a person's judgement. Counts are still withheld (infra contributes
-        # nothing), so the TOTAL goes visibly SHORT rather than quietly full.
-        if [[ "$SUMMARY_FOUND" == true ]]; then
-            SUITE_REASON="CONTRADICTION: exit 2 (never downloaded) but this run's log shows ${SUITE_PASS} pass / ${SUITE_FAIL} fail"
-        fi
-    elif [[ "$SUMMARY_FOUND" == false && ( $RUN_EXIT -eq 0 || $RUN_EXIT -eq 4 ) ]]; then
-        SUITE_STATE="fail"
-        SUITE_REASON="no-summary"
-    elif [[ "$BAD_COUNTS" == true ]]; then
-        SUITE_STATE="fail"
-        SUITE_REASON="count-mismatch"
-    elif [[ ( $RUN_EXIT -ne 0 && $RUN_EXIT -ne 4 ) || $SUITE_FAIL -gt 0 ]]; then
-        SUITE_STATE="fail"
-    fi
-
-    # A classified hang is a failure whatever else the log says, and its kind rides in the
-    # reason: the letter, its name and the test it stopped in. The full line is repeated in
-    # the HANG SIGNATURES block at the end.
-    if [[ -n "$HANG_SIG" && "$SUITE_STATE" != "infra" ]]; then
-        SUITE_STATE="fail"
-        # last_test is a quoted "#<n> <title>" from run_test.sh, a bare number from the observer.
-        HANG_SHORT=$(echo "$HANG_SIG" | sed -E 's/^([^ ]+ [^ ]+).*(last_test=("[^"]*"|[^ ]*)).*/\1 \2/')
-        SUITE_REASON="${SUITE_REASON:+$SUITE_REASON; }HANG ${HANG_SHORT}"
-        HANG_LINES+=("${BASENAME}: ${HANG_SIG}")
-    fi
 
     # The card as this suite left it, before anything reformats it. A suite that passed every
     # test but left a damaged card has failed: the audit's findings are charged to it.
@@ -2162,89 +2076,9 @@ fi
 
 # --- Verdict ------------------------------------------------------------------
 # Anything short of "every suite ran and passed, and the card ends healthy" is a
-# non-zero exit. Each condition is reported separately so the cause is explicit.
-RUN_OK=true
-
-if [[ "$REFORMAT_FAILED" == true ]]; then
-    echo -e "  ${RED}ABORTED: card reformat failed — see the block above.${NC}"
-    echo -e "  ${YELLOW}The card is in an unknown state; results after this point are void.${NC}"
-    RUN_OK=false
-fi
-
-if [[ ${#FAILED_SUITES[@]} -gt 0 ]]; then
-    if [[ "$STOP_ON_FAILURE" == true ]]; then
-        echo -e "  ${RED}STOPPED: $FAILED_SUITE failed (suite $SUITE_NUM of $TOTAL_SUITES)${NC}"
-    else
-        echo -e "  ${RED}FAILED SUITES (${#FAILED_SUITES[@]}):${NC}"
-        for f in "${FAILED_SUITES[@]}"; do
-            echo -e "    ${RED}- $f${NC}  ($(_latest_log "$f"))"
-        done
-    fi
-    if [[ ${#AUDIT_FAILED_SUITES[@]} -gt 0 ]]; then
-        echo -e "  ${RED}OF WHICH THE CARD AUDIT FAILED AFTER (${#AUDIT_FAILED_SUITES[@]}) — each one's reason line names the audit log:${NC}"
-        for f in "${AUDIT_FAILED_SUITES[@]}"; do
-            echo -e "    ${RED}- $f${NC}"
-        done
-    fi
-    if [[ ${#HANG_LINES[@]} -gt 0 ]]; then
-        echo -e "  ${RED}HANG SIGNATURES (${#HANG_LINES[@]}) — A channel-dead, B suite-silent, C worker-wiped, D observer-frozen:${NC}"
-        for _h in "${HANG_LINES[@]}"; do
-            echo -e "    ${RED}- ${_h}${NC}"
-        done
-    fi
-    RUN_OK=false
-fi
-
-if [[ ${#TERMINAL_ANOMALIES[@]} -gt 0 ]]; then
-    echo -e "  ${YELLOW}TERMINAL EXIT ANOMALIES (${#TERMINAL_ANOMALIES[@]}) — these suites RAN and their${NC}"
-    echo -e "  ${YELLOW}results ARE counted; pnut-term-ts exited non-zero on a completed run.${NC}"
-    echo -e "  ${YELLOW}A tool defect, not a driver or test result (punch-listed 2026-08-24):${NC}"
-    for _s in "${TERMINAL_ANOMALIES[@]}"; do echo -e "  ${YELLOW}  - ${_s}${NC}"; done
-    echo ""
-fi
-
-if [[ ${#INFRA_SUITES[@]} -gt 0 ]]; then
-    echo -e "  ${YELLOW}INFRASTRUCTURE FAILURES (${#INFRA_SUITES[@]}) — suite never executed,${NC}"
-    echo -e "  ${YELLOW}retried once and still failed to download. NOT a driver result:${NC}"
-    for f in "${INFRA_SUITES[@]}"; do
-        echo -e "    ${YELLOW}- $f${NC}"
-    done
-    echo -e "  ${CYAN}Re-run just these: ./run_regression.sh --from <name>${NC}"
-    RUN_OK=false
-fi
-
-if [[ "$CLOSING_AUDIT_FAIL" == true ]]; then
-    echo -e "  ${RED}CLOSING AUDIT FAILED — the sweep left the card unhealthy.${NC}"
-    echo -e "  ${CYAN}Audit log: ${AUDIT_LOG}${NC}"
-    echo -e "  ${YELLOW}Treat as a hard blocker: on a fixed driver the sweep must end clean.${NC}"
-    RUN_OK=false
-fi
-
-if [[ "$PREFLIGHT_FSCK_FAIL" == true ]]; then
-    echo -e "  ${YELLOW}Note: the sweep-start card check did not come back clean — fsck failed,${NC}"
-    echo -e "  ${YELLOW}could not fully repair, or the read-only audit found issues. Pre-existing,${NC}"
-    echo -e "  ${YELLOW}informational.${NC}"
-fi
-
-if [[ "$CARD_LEFT_DIRTY" == true ]]; then
-    echo ""
-    echo -e "  ${YELLOW}$FAILED_SUITE is destructive — the card was left as-is so you can${NC}"
-    echo -e "  ${YELLOW}inspect the damage (e.g. run the SD FAT32 audit).${NC}"
-    echo -e "  ${CYAN}When done: ./run_regression.sh --reformat-only${NC}"
-fi
-
-if [[ "$RUN_OK" == false ]]; then
-    echo ""
+# non-zero exit. Each condition is reported separately so the cause is explicit
+# (rr_final_verdict in lib_verdict.sh, which check_runner_verdicts.sh also drives).
+if ! rr_final_verdict; then
     exit 1
 fi
-
-if [[ -n "$FROM_SUITE" ]]; then
-    echo -e "  ${GREEN}Result: ALL $SUITES_RUN SUITES PASSED (resumed from #$((START_INDEX + 1)))${NC}"
-else
-    echo -e "  ${GREEN}Result: ALL $TOTAL_SUITES SUITES PASSED${NC}"
-fi
-if [[ "$PREFLIGHT" == true && "$CLOSING_AUDIT_FAIL" == false ]]; then
-    echo -e "  ${GREEN}Card health: closing audit clean.${NC}"
-fi
-echo ""
 exit 0

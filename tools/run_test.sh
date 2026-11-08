@@ -12,12 +12,18 @@
 # The script must be run from the tools/ directory.
 # It automatically includes ../src for the SD card driver.
 #
-# Exit codes:
-#   0 - Test completed successfully (END_SESSION found)
-#   1 - Compilation failed
-#   2 - Download/run failed
-#   3 - Timeout expired (END_SESSION not found in time)
-#   4 - Usage error
+# Exit codes (defined once, with their reasons, in lib_verdict.sh):
+#   0  - Passed: END_SESSION reached, the log was read, and it carries no failure marker
+#   1  - Compilation failed
+#   2  - The binary never reached the P2
+#   3  - Timeout expired (END_SESSION not found in time)
+#   4  - Ran to completion with no failure marker, but pnut-term-ts exited non-zero
+#   5  - Ran to completion and did NOT pass: failure markers in the log, or the log unreadable
+#   64 - Usage or installation error (nothing was compiled or downloaded)
+#
+# The verdict -- the marker scan, the hang classification, the completion evidence and the
+# exit code -- is computed by the functions in lib_verdict.sh, so that check_runner_verdicts.sh
+# can feed canned logs through exactly the logic this script uses.
 #
 # Requirements:
 #   - Test source MUST output END_SESSION via debug() when complete
@@ -40,7 +46,14 @@ TOOLS_DIR_NAME="$(basename "$SCRIPT_DIR")"
 if [[ "$TOOLS_DIR_NAME" != "tools" ]]; then
     echo -e "${RED}Error: This script must be run from the tools/ directory${NC}"
     echo "Current directory: $(pwd)"
-    exit 4
+    exit 64
+fi
+
+# The verdict logic, shared with run_regression.sh and the self-test. Without it no run can be
+# judged, so refuse before anything is compiled or downloaded.
+if ! . "$SCRIPT_DIR/lib_verdict.sh"; then
+    echo -e "${RED}Error: cannot source $SCRIPT_DIR/lib_verdict.sh -- refusing to run a test it could not judge${NC}"
+    exit 64
 fi
 
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -74,11 +87,13 @@ usage() {
     echo "               STACK_SIZE CON in the driver)"
     echo ""
     echo "Exit codes:"
-    echo "  0 - Test passed (END_SESSION found)"
-    echo "  1 - Compilation failed"
-    echo "  2 - Download/run failed"
-    echo "  3 - Timeout (END_SESSION not found)"
-    echo "  4 - Usage error"
+    echo "  0  - Passed: END_SESSION reached, log read, no failure marker in it"
+    echo "  1  - Compilation failed"
+    echo "  2  - The binary never reached the P2"
+    echo "  3  - Timeout (END_SESSION not found)"
+    echo "  4  - Ran to completion, no failure marker, but pnut-term-ts exited non-zero"
+    echo "  5  - Ran to completion and did NOT pass (failure markers, or log unreadable)"
+    echo "  64 - Usage error"
     echo ""
     echo "A hang is classified from the log and the verdict is printed and appended to the log:"
     echo "  HANG SIGNATURE: A channel-dead | B suite-silent | C worker-wiped | D observer-frozen  <key=value ...>"
@@ -86,7 +101,7 @@ usage() {
     echo "D is named by the suite cog in a memory-watch build, when the witness cog found cog 0"
     echo "frozen and stopped it; that line is used as-is too."
     echo "It only notes a possible B (\"SUITE STALL\"); B is decided here, at the timeout."
-    exit 4
+    exit $RV_EXIT_USAGE
 }
 
 # --- Parse Arguments ---
@@ -178,12 +193,12 @@ fi
 
 if [[ ! -f "$ABS_TEST_FILE" ]]; then
     echo -e "${RED}Error: Test file does not exist: $TEST_FILE${NC}"
-    exit 4
+    exit $RV_EXIT_USAGE
 fi
 
 if [[ ! "$ABS_TEST_FILE" == *.spin2 ]]; then
     echo -e "${RED}Error: Test file must be a .spin2 file${NC}"
-    exit 4
+    exit $RV_EXIT_USAGE
 fi
 
 # Extract directory and basename
@@ -396,75 +411,34 @@ fi
 
 # RESULT-AWARE VERDICT.
 #
-# END_SESSION appearing is not a claim this harness can turn into "TEST PASSED": it
-# knows the run COMPLETED, not that the tool was satisfied. A benchmark run that logged
-# 15 errors and emitted zero catalog rows would otherwise be reported green, and filed
-# as a successful capture of a card that does not come back.
-#
-# So the wording says what is actually known, and the transcript is scanned for
-# markers that mean a tool reported trouble. Patterns are deliberately narrow:
-# "-> FAIL" is the regression framework's per-check failure line, and matches
-# neither "Fail: 0" in its own summary nor the word "fail" in prose.
-#
-# Three defect classes are guarded against in this block.
-#
-#   CR-1  `grep -c` PRINTS "0" and EXITS 1 when nothing matches, so the old
-#         `|| echo 0` fallback fired on every CLEAN run and left ERR_COUNT as the
-#         two-line string "0\n0". `[[ "$ERR_COUNT" -gt 0 ]]` then died with an
-#         arithmetic syntax error -- the breakage fired precisely when the run passed.
-#         A zero count is not an error, so the fallback is gone entirely.
-#
-#   CR-2  When LOG_FILE was set but missing or unreadable, grep exited 2, the
-#         fallback yielded 0, and this printed "no error markers" on NO EVIDENCE --
-#         a false green in the one instrument whose whole job is preventing them.
-#         "Could not scan" is now its own outcome, distinct from "scanned, clean".
-#
-# One pattern, one variable: the counting grep and the display grep read the same
-# string so they cannot drift apart. Kept bash 3.2 clean for the macOS --
-# no mapfile, no readarray, no ${var,,}, no declare -A.
-#   CR-3  THE SAME CLASS AS CR-2.
-#         The pattern matched the literal "-> FAIL" while isp_rt_utilities also emits
-#         "   -> GUARD FAIL" (isp_rt_utilities checkGuard()) for a guard-byte breach. "-> GUARD FAIL" does not
-#         contain "-> FAIL", so a guard-only failure would be reported as a clean run. That
-#         marker is rare, so the blindness would go unexercised -- an instrument shown only
-#         healthy input, in the one instrument whose whole job is preventing false greens.
-#
-#         Sweeping the framework for its ACTUAL failure vocabulary rather than fixing the
-#         one reported site found TWO MORE the scanner was blind to: "Sub-FAIL" (the
-#         evaluateSub*() methods -- a failed sub-check) and "SETUP FAILED" (requireSetup() -- the line that
-#         announces dependent tests are being SKIPPED, which is the most expensive one to
-#         miss, because skipped tests still count as not-failed).
-#
-#         The "-> " arm is written as a class rather than as two alternatives, so a future
-#         "-> XYZ FAIL" is caught the day it is added instead of the day someone notices.
-#         It still cannot match "Fail: 0" in the framework's own summary: that is mixed
-#         case and carries no arrow, and this grep is case-sensitive.
-ERR_PATTERN='-> ([A-Z]+ )*FAIL|Sub-FAIL|SETUP FAILED|WRITE_ERR|CONFIRMED WRITE CORRUPTION|FATAL|ERROR:|MISMATCH|Cannot initialize|BAD TEST COUNTS'
+# END_SESSION appearing is not a claim this harness can turn into "TEST PASSED": it knows
+# the run COMPLETED, not that the tool was satisfied. So the transcript is scanned for
+# failure markers (rv_scan_markers in lib_verdict.sh, which documents the two scan modes
+# and why a suite's own "ERROR:" prose cannot steer the result), and the wording says what
+# is actually known. The counting grep and the display grep read the same pattern variable,
+# so they cannot drift apart.
+rv_scan_markers "$LOG_FILE"
 
-ERR_COUNT=0
-ERR_SCANNED=0
-if [[ -n "$LOG_FILE" && -r "$LOG_FILE" ]]; then
-    ERR_COUNT=$(LC_ALL=C grep -acE -- "$ERR_PATTERN" "$LOG_FILE" 2>/dev/null)
-    # Anything non-numeric means grep itself failed, not that the log was clean.
-    case "$ERR_COUNT" in
-        ''|*[!0-9]*) ERR_COUNT=0 ;;
-        *)           ERR_SCANNED=1 ;;
-    esac
-fi
+_show_markers() {   # the first lines that matched, and the no-totals marker when it counted
+    echo -e "${RED}    First lines that matched (${RV_ERR_MODE} scan):${NC}"
+    LC_ALL=C grep -anE -- "$RV_ERR_PATTERN" "$LOG_FILE" 2>/dev/null | head -5 | sed 's/^/      /'
+    if [[ "$RV_NO_TOTALS" -eq 1 ]]; then
+        echo -e "${RED}      (and: the framework started tests but printed no totals line -- the suite did not finish)${NC}"
+    fi
+}
 
 case $PNUT_EXIT_CODE in
     0)
-        if [[ "$ERR_SCANNED" -eq 0 ]]; then
+        if [[ "$RV_ERR_SCANNED" -eq 0 ]]; then
             echo -e "${YELLOW}=== RUN COMPLETED (END_SESSION) -- TRANSCRIPT NOT SCANNED [${RUN_ELAPSED}s elapsed] ===${NC}"
-            echo -e "${YELLOW}    The log could not be read, so this run is UNVERIFIED, not clean.${NC}"
+            echo -e "${YELLOW}    The log could not be read, so this run is UNVERIFIED, not clean (exit 5).${NC}"
             echo -e "${YELLOW}    Log path: ${LOG_FILE:-<none>}${NC}"
-        elif [[ "$ERR_COUNT" -gt 0 ]]; then
-            echo -e "${RED}=== RUN COMPLETED WITH ERRORS -- ${ERR_COUNT} marker line(s) [${RUN_ELAPSED}s elapsed] ===${NC}"
-            echo -e "${RED}    END_SESSION was reached, so the run finished; it did NOT pass.${NC}"
-            echo -e "${RED}    First lines that matched:${NC}"
-            LC_ALL=C grep -anE -- "$ERR_PATTERN" "$LOG_FILE" 2>/dev/null | head -5 | sed 's/^/      /'
+        elif [[ "$RV_ERR_COUNT" -gt 0 ]]; then
+            echo -e "${RED}=== RUN COMPLETED WITH ERRORS -- ${RV_ERR_COUNT} marker(s) [${RUN_ELAPSED}s elapsed] ===${NC}"
+            echo -e "${RED}    END_SESSION was reached, so the run finished; it did NOT pass (exit 5).${NC}"
+            _show_markers
         else
-            echo -e "${GREEN}=== RUN COMPLETED (END_SESSION, no error markers) [${RUN_ELAPSED}s elapsed] ===${NC}"
+            echo -e "${GREEN}=== RUN PASSED (END_SESSION, no failure markers) [${RUN_ELAPSED}s elapsed] ===${NC}"
         fi
         ;;
     124)
@@ -553,116 +527,18 @@ if [[ -n "$LOG_FILE" ]]; then
         echo -e "${YELLOW}     because this repair makes the transcript readable, not correct.${NC}"
     fi
 
-    # HANG SIGNATURE -- WHICH KIND OF HANG, NAMED FROM THE LOG.
-    #
-    # A timeout used to end as one red line and nothing else, so three different failures
-    # were the same silence. They are told apart here, AFTER the sanitizer so the log is
-    # text (control bytes are '~' now, 1:1). The verdict is appended to the log itself as
-    # well as printed: run_regression.sh discards this script's console, and a verdict that
-    # lives only on a console scrolls away while the log is what gets read.
-    #
-    #   A channel-dead  the observer's own tick lines stopped before the timeout: cog 0 fell
-    #                   silent too, so the debug channel (or every printing cog) died.
-    #                   raw_bytes counts the non-text bytes after the last clean line.
-    #   B suite-silent  the ticks ran to the end while the suite printed nothing.
-    #   C worker-wiped  a tick read the worker as "never ran" after a tick had read it as
-    #                   running, or a STACK GUARD VIOLATION printed an all-zero end mark.
-    # The observer names C itself and ends the run (see isp_rt_utilities
-    # reportHangSignature()); when its line is present, it is the verdict, and this
-    # classifier does not second-guess it. The observer's "SUITE STALL" line is only a note
-    # (a long legitimate driver call looks the same), so B is decided here.
-    #
-    # The tick period is isp_rt_utilities PROGRESS_MS (5 s); ticks are "running" when the
-    # last one is within two periods, plus slack, of the timeout. Plain awk, bash 3.2 and
-    # BSD awk clean: string matching by index(), no regex escapes that differ by awk.
-    TICK_STALE_SECS=12
-    HANG_AWK='
-function secs(line) {
-    if (substr(line, 1, 1) != "[" || substr(line, 12, 1) != "T" || substr(line, 25, 1) != "]") return -1
-    return substr(line, 13, 2) * 3600 + substr(line, 16, 2) * 60 + substr(line, 19, 6)
-}
-function since(later, earlier,   d) {
-    if (later < 0 || earlier < 0) return -1
-    d = later - earlier
-    if (d < 0) d += 86400
-    return int(d)
-}
-BEGIN { lastTickTs = -1; lastSuiteTs = -1; timeoutTs = -1; rawAfter = 0 }
-{
-    ts = secs($0)
-    cog = ""
-    if (ts >= 0 && substr($0, 26, 4) == " Cog" && substr($0, 30, 1) ~ /[0-7]/) cog = substr($0, 30, 1)
-    # Raw bytes are counted on timestamped lines only: the lines this script appends
-    # (the sanitizer note quotes a literal tilde) carry no timestamp.
-    if (ts >= 0) {
-        tmp = $0
-        raw = gsub(/[^ -}\t\r]/, "", tmp)
-        if (cog != "" && raw == 0) rawAfter = 0
-        else rawAfter += raw
-    }
-    if (cog != "" && index($0, "HANG SIGNATURE: ") > 0) obsSig = substr($0, index($0, "HANG SIGNATURE: ") + 16)
-    if (index($0, "[SYSTEM] Timeout expired") > 0) { timedOut = 1; timeoutTs = ts }
-    if (cog == "0" && index($0, "* SUITE STACK: t=") > 0) {
-        ticks++
-        lastTickTs = ts
-        lastTickWall = substr($0, 13, 12)
-        if (match($0, /t=[0-9_]+s/)) lastTickT = substr($0, RSTART + 2, RLENGTH - 3)
-        w = ""
-        i = index($0, "| worker=")
-        if (i > 0) { w = substr($0, i + 9); j = index(w, " clkfreq="); if (j > 0) w = substr(w, 1, j - 1) }
-        lastWorker = w
-        split(w, parts, " ")
-        wd = parts[1]
-        gsub(/_/, "", wd)
-        if (wd ~ /^[0-9]+$/) workerSeen = 1
-        else if (wd == "-1" && workerSeen) wipedByTicks = 1
-    } else if (cog != "" && cog != "0") lastSuiteTs = ts
-    i = index($0, "* Test #")
-    if (i > 0) {
-        t = substr($0, i + 7)
-        if (t ~ /^#[0-9_]+: /) { sub(/: /, " ", t); gsub(/"/, "", t); lastTest = substr(t, 1, 70); garbled = 0 }
-        else garbled = 1
-    }
-    if (index($0, "STACK GUARD VIOLATION") > 0 && index($0, "end_mark=$0000_0000") > 0) guardZero = 1
-}
-END {
-    if (obsSig != "") { print "OBSERVER " obsSig; exit }
-    if (!timedOut) exit
-    tickSilent = since(timeoutTs, lastTickTs)
-    if (ticks == 0) tickState = "none"
-    else if (tickSilent >= 0 && tickSilent <= stale) tickState = "running"
-    else tickState = "stopped"
-    common = "last_tick=" (ticks ? "t" lastTickT "s@" lastTickWall : "none") " ticks_silent=" tickSilent "s suite_silent=" since(timeoutTs, lastSuiteTs) "s raw_bytes=" rawAfter " last_test=\"" (lastTest != "" ? lastTest : "none") "\"" (garbled ? " garbled_header=yes" : "") " worker=\"" lastWorker "\""
-    if (wipedByTicks || guardZero) print "C worker-wiped evidence=" (wipedByTicks ? "ticks" : "guard-zero-end-mark") " ticks=" tickState " " common
-    else if (tickState == "none") print "? unclassified no-observer-ticks " common
-    else if (tickState == "stopped") print "A channel-dead " common
-    else print "B suite-silent " common
-}
-'
-    HANG_SIG=""
-    HANG_SRC=""
-    if [[ -r "$LOG_FILE" ]]; then
-        _hang=$(LC_ALL=C awk -v stale="$TICK_STALE_SECS" "$HANG_AWK" "$LOG_FILE" 2>/dev/null)
-        case "$_hang" in
-            "OBSERVER "*) HANG_SIG="${_hang#OBSERVER }"; HANG_SRC="the program itself (C: the observer on cog 0; D: the suite cog)" ;;
-            "")           ;;
-            *)            HANG_SIG="$_hang"; HANG_SRC="run_test.sh, from the log" ;;
-        esac
-    fi
-    # A timeout the classifier could not read is still a hang, and says so rather than nothing.
-    if [[ -z "$HANG_SIG" && $PNUT_EXIT_CODE -eq 124 ]]; then
-        HANG_SIG="? unclassified log-unreadable"
-        HANG_SRC="run_test.sh, from the log"
-    fi
-    if [[ -n "$HANG_SIG" ]]; then
+    # HANG SIGNATURE -- WHICH KIND OF HANG, NAMED FROM THE LOG (A, B, C, D or ?), AFTER the
+    # sanitizer so the log is text. The kinds, and who names each, are documented at
+    # rv_classify_hang in lib_verdict.sh. run_test.sh's own classification is appended to the
+    # log as well as printed, because run_regression.sh discards this console.
+    rv_classify_hang "$LOG_FILE" "$PNUT_EXIT_CODE"
+    if [[ -n "$RV_HANG_SIG" ]]; then
         echo ""
-        echo -e "${RED}  HANG SIGNATURE: ${HANG_SIG}${NC}"
-        echo -e "${RED}    named by ${HANG_SRC}. A = debug channel died (observer ticks stopped),${NC}"
+        echo -e "${RED}  HANG SIGNATURE: ${RV_HANG_SIG}${NC}"
+        echo -e "${RED}    named by ${RV_HANG_SRC}. A = debug channel died (observer ticks stopped),${NC}"
         echo -e "${RED}    B = suite silent while the observer ran, C = worker state wiped,${NC}"
         echo -e "${RED}    D = the witness found the observer frozen and stopped it (memory-watch builds).${NC}"
-        if [[ "$HANG_SRC" == run_test.sh* ]]; then
-            echo "[SYSTEM] run_test.sh HANG SIGNATURE: ${HANG_SIG}" >> "$LOG_FILE"
-        fi
+        rv_record_hang "$LOG_FILE"
     fi
 
     echo ""
@@ -675,82 +551,33 @@ else
     echo -e "${YELLOW}No log file found${NC}"
 fi
 
-# Exit with appropriate code.
+# Exit with the code lib_verdict.sh defines.
 #
-# *** EXIT 2 MEANS "THE BINARY NEVER REACHED THE P2". DO NOT ASSERT IT FROM AN UNKNOWN
-# EXIT CODE ALONE. *** A blanket `*) exit 2` would claim a download failure for ANY
-# non-zero pnut-term-ts status, which is a claim about something this script did not
-# observe. pnut-term-ts v1.0.3 exits 1 after runs it has itself just
-# declared complete -- its own headless output prints "Initiating shutdown: End marker
-# detected (exit code: 0)" and then the process exits 1, on about half of consecutive
-# attempts on one suite. Every one of those runs had downloaded, executed, and passed.
-# run_regression.sh would score them "suite never executed" and suppress their counts,
-# under-reporting the total.
-#
-# The evidence that a run HAPPENED is in the log, not in the exit status: a log written
-# for THIS run, carrying the end marker and a totals line. Where that evidence exists,
-# the honest report is "it ran, and the terminal exited oddly" -- a different state from
-# "it never downloaded", and only one of the two justifies discarding the result.
-#
-#   0 = clean          2 = never downloaded      3 = timeout
-#   4 = RAN TO COMPLETION, terminal exited non-zero  <-- NOT a download failure
-# WHAT COUNTS AS EVIDENCE THAT A RUN HAPPENED.
-#
-# Requiring END_SESSION *and* a "Tests - Pass:" totals line would be wrong. That second
-# clause is the REGRESSION FRAMEWORK's summary, and *** NO DIAGNOSTIC EMITS IT. *** So every
-# diagnostic that ran perfectly, produced good data, and hit its own end marker would be
-# reported as exit 2 -- "the binary never reached the P2" -- whenever the terminal exited
-# non-zero. A false RED, and the mirror image of the false GREEN that CR-2 guards: both
-# assert something the harness did not observe.
-#
-# END_SESSION is the vehicle's OWN declaration that it reached the end of its run, and it is
-# the last thing every vehicle here prints -- suite and diagnostic alike. Combined with the
-# fact that LOG_FILE was already selected by mtime against BEFORE_TIME (so it belongs to THIS
-# run, not a previous one), that is the evidence. A totals line is corroboration where a
-# suite offers it, never the requirement.
-#
-# This does not weaken the suite case that exit 4 was created for: suites emit both markers,
-# so they still qualify. And a genuine download failure leaves no log for this run at all,
-# so LOG_FILE stays empty and the exit-2 path is still reached correctly.
-# *** THE BANNER SAYS "END_SESSION" TOO. *** pnut-term-ts prints
-#     End Markers: "END_SESSION", "DEBUG_END_SESSION"
-# in its header, BEFORE it has downloaded anything. A bare grep for END_SESSION therefore
-# matches on a run that never reached the P2, and this reported exit 4 -- "it ran" -- about
-# a failed download.
-#
-# That is a FALSE GREEN, the opposite error to the false RED directly above it. Both
-# halves of this gate can be wrong in opposite directions, which is the argument for
-# testing it against a real failed-download transcript and not only a passing one.
-#
-# Excluding the banner LINE rather than matching the detection line is deliberate: the
-# detection wording is version-dependent (v1.0.3 said "Initiating shutdown: End marker
-# detected", v1.0.4 says 'End marker "END_SESSION" detected - initiating shutdown'), while
-# the banner label has been stable and is the only line that carries the string without the
-# run having happened.
-_ran_to_completion=false
-_totals_seen=false
-if [[ -n "$LOG_FILE" && -f "$LOG_FILE" ]]; then
-    if grep -av 'End Markers:' "$LOG_FILE" | grep -aq "END_SESSION"; then
-        _ran_to_completion=true
-        grep -aq "Tests - Pass:" "$LOG_FILE" && _totals_seen=true
+# *** EXIT 2 MEANS "THE BINARY NEVER REACHED THE P2". *** It is not asserted from an unknown
+# pnut-term-ts status alone: that terminal can exit non-zero after a run it has itself
+# declared complete. The evidence that a run HAPPENED is a log written for THIS run (selected
+# above by mtime against BEFORE_TIME) that carries END_SESSION outside the banner -- see
+# rv_completion. Where that evidence exists the report is "it ran, and the terminal exited
+# oddly" (4, or 5 when the log also holds failure markers), never "it never downloaded".
+rv_completion "$LOG_FILE"
+rv_rt_exit "$PNUT_EXIT_CODE"
+
+if [[ $PNUT_EXIT_CODE -ne 0 && $PNUT_EXIT_CODE -ne 124 && "$RV_RAN_TO_COMPLETION" == true ]]; then
+    if [[ "$RV_TOTALS_SEEN" == true ]]; then
+        _evidence="END_SESSION and a totals line"
+    else
+        _evidence="END_SESSION (no totals line -- normal for a diagnostic)"
+    fi
+    echo -e "${YELLOW}  NOTE: pnut-term-ts exited ${PNUT_EXIT_CODE}, but this run's log carries${NC}"
+    echo -e "${YELLOW}        ${_evidence} -- it RAN, NOT a download failure.${NC}"
+    if [[ $RV_EXIT -eq $RV_EXIT_TERMINAL_ANOMALY ]]; then
+        echo -e "${YELLOW}        Reporting exit 4 (ran to completion, no failure marker, terminal exit anomaly).${NC}"
+    else
+        echo -e "${RED}        Reporting exit 5: it ran, and it did NOT pass.${NC}"
+        if [[ "$RV_ERR_SCANNED" -eq 1 ]]; then
+            _show_markers
+        fi
     fi
 fi
 
-case $PNUT_EXIT_CODE in
-    0)   exit 0 ;;
-    124) exit 3 ;;
-    *)
-        if [[ "$_ran_to_completion" == true ]]; then
-            if [[ "$_totals_seen" == true ]]; then
-                _evidence="END_SESSION and a totals line"
-            else
-                _evidence="END_SESSION (no totals line -- normal for a diagnostic)"
-            fi
-            echo -e "${YELLOW}  NOTE: pnut-term-ts exited ${PNUT_EXIT_CODE}, but this run's log carries${NC}"
-            echo -e "${YELLOW}        ${_evidence} -- it RAN. Reporting exit 4${NC}"
-            echo -e "${YELLOW}        (ran-to-completion, terminal exit anomaly), NOT a download failure.${NC}"
-            exit 4
-        fi
-        exit 2
-        ;;
-esac
+exit $RV_EXIT

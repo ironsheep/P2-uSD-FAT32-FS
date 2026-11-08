@@ -8,9 +8,10 @@ Usage:
 
 MUTATION is a name in seed_fault_expected.json; LOG is the run_test.sh log of one suite run
 against that mutant's tree. The suite is read from the log's download line unless --suite
-names it. --run-exit is run_test.sh's own exit status when the caller has it: 1 (compile
-failed), 2 (download failed), 3 (timeout) and 4 (it ran, but did not finish cleanly) all
-mean the suite did not complete.
+names it. --run-exit is run_test.sh's own exit status when the caller has it (lib_verdict.sh
+defines them): 1 (compile failed), 2 (download failed), 3 (timeout) and 64 (usage error) mean
+the suite did not complete. 0, 4 (completed, the terminal exited non-zero) and 5 (completed with
+failure markers -- every caught mutant) mean it ran, and the log decides.
 
 For every title in the mutation's must_fail list for that suite, one verdict:
 
@@ -104,7 +105,7 @@ def suite_died(lines, facts, run_exit):
     """The reason the suite did not run to its end, or None."""
     if lines is None:
         return "no log"
-    if run_exit in (1, 2, 3, 4):
+    if run_exit in (1, 2, 3, 64):
         return "run_test.sh exited %d" % run_exit
     if not any(line.strip() for line in lines):
         return "empty log"
@@ -270,6 +271,14 @@ def selftest():
 
     status, text = run(synth_log([("A", "FAIL")]), run_exit=1)
     expect("run_test.sh exit 1 (compile failure) is SUITE-DIED for the unseen titles",
+           re.search(r"SUITE-DIED\s+B", text) is not None)
+
+    status, text = run(synth_log([("A", "FAIL"), ("B", "FAIL"), ("C", "FAIL")]), run_exit=5)
+    expect("run_test.sh exit 5 (completed, failure markers) is judged from the log: KILLED",
+           status == 0 and "VERDICT: KILLED" in text)
+
+    status, text = run(synth_log([("A", "FAIL")]), run_exit=64)
+    expect("run_test.sh exit 64 (usage error) is SUITE-DIED for the unseen titles",
            re.search(r"SUITE-DIED\s+B", text) is not None)
 
     status, text = run(synth_log([("A", "FAIL"), ("B", "FAIL"), ("C", "FAIL"), ("X", "FAIL"), ("Y", "FAIL"), ("Z", "pass")]))
