@@ -1338,7 +1338,7 @@ DAT  ' ---- Singleton Control ----
         cmd13_pre_capture                       BYTE    0[7]                     ' MISO bytes received DURING CMD13 command transmission (full-duplex)
 #endif
         cmd13_capture                           BYTE    0[8]                     ' Raw bytes post-command: NCR gap $FFs, R1, STATUS, extra bytes
-        cmd13_capture_len                       BYTE    0                        ' Bytes received through R1 (R1's index + 1, at most 8): the STATUS byte's index in cmd13_capture
+        cmd13_capture_len                       BYTE    0                        ' Bytes captured through R1 (R1's index + 1), or all that were captured when R1 came after byte 8 or never: at most 8
 
         ' PARAMETER BLOCK - Communication between API and worker cog
         pb_cmd                                  LONG    0                        ' Command (0 = idle/done)
@@ -5026,7 +5026,7 @@ PUB getLastCMD13Capture(p_dest) : count
 '' Caller must provide an 8-byte buffer.
 ''
 '' @param p_dest - Pointer to 8-byte destination buffer
-'' @returns count - Bytes received through R1 (the NCR gap plus R1 itself, at most 8)
+'' @returns count - Bytes captured through R1 (the NCR gap plus R1 itself), or all captured when R1 came later or never; at most 8
 
   bytemove(p_dest, @cmd13_capture, 8)
   count := cmd13_capture_len
@@ -5230,7 +5230,7 @@ PUB getLastCMD12Capture(p_dest) : count
 '' Caller must provide a 16-byte buffer.
 ''
 '' @param p_dest - Pointer to 16-byte destination buffer
-'' @returns count - Bytes received through R1 (the NCR gap plus R1 itself, at most 16)
+'' @returns count - Bytes captured through R1 (the NCR gap plus R1 itself), or all captured when R1 came later or never; at most 16
 
   bytemove(p_dest, @cmd12_capture, 16)
   count := cmd12_capture_len
@@ -6901,7 +6901,8 @@ PUB debugZeroRootSector() : status
 '' is the way back to a genuinely clean one. To delete everything, format -- there
 '' is no delete-all in this driver.
 ''
-'' @returns status - SUCCESS (0), or the write's own error code if it failed
+'' @returns status - SUCCESS (0), E_NOT_MOUNTED if no filesystem is mounted, or the write's
+''                   own error code if it failed
 ''                   (E_TIMEOUT / E_WRITE_REJECTED / E_CARD_BUSY / E_IO_ERROR)
 
   status := send_command(CMD_DEBUG_ZERO_ROOT_SEC, 0, 0, 0, 0)
@@ -6996,7 +6997,6 @@ CON ' ---- Worker Infrastructure ----
 
 #ifdef SD_INCLUDE_DEBUG
 
-#ifdef SD_INCLUDE_DEBUG
 PRI showSector(pSector) | address, char, idx, BYTE ascii[16]
 ' Print one sector as a hex dump with an ASCII column. The ASCII column is built in this
 ' call's own bytes, so two cogs can print at once and nothing is written to shared memory.
@@ -7017,8 +7017,6 @@ PRI showSector(pSector) | address, char, idx, BYTE ascii[16]
           else
             ascii[idx] := char // 26 + "a"
     DEBUG[CH_SECTOR](uhex_word_(address),uhex_byte_array_(pSector + address,8),"-",uhex_byte_array_(pSector + address + 8,8)," | ",lstr_(@ascii,16))
-
-#endif                                                  ' SD_INCLUDE_DEBUG
 
 PRI recompute_clock_state() | half_period
 ' Recompute host-side sysclk-dependent state against the new
@@ -7244,7 +7242,7 @@ PRI fs_worker() | cur_cmd, wr_status, slot
         ' indistinguishable from a clean read.
         pb_data0 := readSectors(cmd_param0, cmd_param1, cmd_param2)
         ' *** THE STATUS COMES FROM THE FAILURE PATH, NOT FROM THE COUNT. *** Inferring it
-        ' from `pb_data0 == pb_param1` holds only while EVERY failure also shortens the
+        ' from `pb_data0 == cmd_param1` holds only while EVERY failure also shortens the
         ' count. A failure that keeps the count (a CMD13 branch that reports a fault after
         ' the data validated) would answer SUCCESS for a card that had just reported a
         ' fault -- the exact shape of the CMD_WRITE_SECTORS hazard one arm below.
@@ -12546,7 +12544,7 @@ PRI writeVolumeFlags(bClean, scratch_type) : status | p_buf, p_tag, saved_tag
     if status == SUCCESS
       LONG[p_tag] := fat_sec
   elseif saved_tag <> -1
-    readSector(saved_tag, scratch_type)                                         ' status flattened: a failure leaves the tag cleared, and the caller's next access reads the card
+    readSector(saved_tag, scratch_type)                                         ' status intentionally ignored: a failure leaves the tag cleared, and the caller's next access reads the card
 #ifdef SD_INCLUDE_TEST_HOOKS
   wakeTestHooks()
 #endif
@@ -17326,7 +17324,7 @@ PRI probeCmd13() | r1, status
 #ifdef SD_INCLUDE_DEBUG
   DEBUG[CH_STATUS]("    [probeCmd13] pre=[", uhex_byte_(cmd13_pre_capture[0]), " ", uhex_byte_(cmd13_pre_capture[1]), " ", uhex_byte_(cmd13_pre_capture[2]), " ", uhex_byte_(cmd13_pre_capture[3]), " ", uhex_byte_(cmd13_pre_capture[4]), " ", uhex_byte_(cmd13_pre_capture[5]), "]")
 #endif
-  DEBUG[CH_STATUS]("    [probeCmd13] cap=[", uhex_byte_(cmd13_capture[0]), " ", uhex_byte_(cmd13_capture[1]), " ", uhex_byte_(cmd13_capture[2]), " ", uhex_byte_(cmd13_capture[3]), " ", uhex_byte_(cmd13_capture[4]), " ", uhex_byte_(cmd13_capture[5]), " ", uhex_byte_(cmd13_capture[6]), " ", uhex_byte_(cmd13_capture[7]), "] NCR=", udec_(cmd13_capture_len))
+  DEBUG[CH_STATUS]("    [probeCmd13] cap=[", uhex_byte_(cmd13_capture[0]), " ", uhex_byte_(cmd13_capture[1]), " ", uhex_byte_(cmd13_capture[2]), " ", uhex_byte_(cmd13_capture[3]), " ", uhex_byte_(cmd13_capture[4]), " ", uhex_byte_(cmd13_capture[5]), " ", uhex_byte_(cmd13_capture[6]), " ", uhex_byte_(cmd13_capture[7]), "] thruR1=", udec_(cmd13_capture_len))
   DEBUG[CH_STATUS]("    [probeCmd13] R1=", uhex_byte_(r1), " STATUS=", uhex_byte_(status))
 
   ' Check 1: Timeout - sendCmd13Transaction returns r1 = -1
@@ -17882,9 +17880,9 @@ PRI checkCardStatus(caller) : status | r1, cmd_status, cmd13_do_check
 
     ' Log the transaction for diagnostic visibility (the pre-capture exists only in a DEBUG build)
 #ifdef SD_INCLUDE_DEBUG
-    DEBUG[CH_STATUS]("  [checkCardStatus] ", zstr_(caller), ": pre=[", uhex_byte_(cmd13_pre_capture[0]), " ", uhex_byte_(cmd13_pre_capture[1]), " ", uhex_byte_(cmd13_pre_capture[2]), " ", uhex_byte_(cmd13_pre_capture[3]), " ", uhex_byte_(cmd13_pre_capture[4]), " ", uhex_byte_(cmd13_pre_capture[5]), "] NCR=", udec_(cmd13_capture_len), " R1=", uhex_byte_(r1), " ST=", uhex_byte_(cmd_status))
+    DEBUG[CH_STATUS]("  [checkCardStatus] ", zstr_(caller), ": pre=[", uhex_byte_(cmd13_pre_capture[0]), " ", uhex_byte_(cmd13_pre_capture[1]), " ", uhex_byte_(cmd13_pre_capture[2]), " ", uhex_byte_(cmd13_pre_capture[3]), " ", uhex_byte_(cmd13_pre_capture[4]), " ", uhex_byte_(cmd13_pre_capture[5]), "] thruR1=", udec_(cmd13_capture_len), " R1=", uhex_byte_(r1), " ST=", uhex_byte_(cmd_status))
 #else
-    DEBUG[CH_STATUS]("  [checkCardStatus] ", zstr_(caller), ": NCR=", udec_(cmd13_capture_len), " R1=", uhex_byte_(r1), " ST=", uhex_byte_(cmd_status))
+    DEBUG[CH_STATUS]("  [checkCardStatus] ", zstr_(caller), ": thruR1=", udec_(cmd13_capture_len), " R1=", uhex_byte_(r1), " ST=", uhex_byte_(cmd_status))
 #endif
 
     ' Check for errors

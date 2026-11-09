@@ -109,14 +109,14 @@ cd "$ROOT"
 GREEN=$'\033[0;32m'; RED=$'\033[0;31m'; YELLOW=$'\033[1;33m'; CYAN=$'\033[0;36m'; NC=$'\033[0m'
 
 # The fallible primitives whose status a call site can silently drop.
-WATCHED='writeSector|readSector|allocateCluster|searchDirectory'
+WATCHED='storeSector|writeSector|readSector|allocateCluster|searchDirectory'
 
 # Rule 5's list. DELIBERATELY WIDER THAN $WATCHED, and it includes the multi-block
 # siblings: writeSector and writeSectors are different functions, `writeSector\(` cannot
 # match `writeSectors(`, so a multi-block path can lack a guard
 # the single-block path carries. Where an API has a batched sibling,
 # both belong in every list that names either.
-PROPAGATE='writeSector|writeSectors|readSector|readSectors|allocateCluster|freeClusterChain|clearCluster|flushHandleBuffer|readNextSector|prepareNewEntry|prepareEntrySlot|dropAddedCluster|chainNext|checkEntryCluster|commitFatSector|findVolumeLabel|findRootFreeSlot|checkDirGrowth|findLfnRun|markLfnRun|deleteLfnEntries'
+PROPAGATE='storeSector|writeSector|writeSectors|readSector|readSectors|allocateCluster|freeClusterChain|clearCluster|flushHandleBuffer|readNextSector|prepareNewEntry|prepareEntrySlot|dropAddedCluster|chainNext|checkEntryCluster|commitFatSector|findVolumeLabel|findRootFreeSlot|checkDirGrowth|findLfnRun|markLfnRun|deleteLfnEntries'
 
 # ---------------------------------------------------------------------------
 # ALLOWLIST — legitimate predicates, exempt from rule 4.
