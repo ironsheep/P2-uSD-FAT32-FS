@@ -6362,7 +6362,7 @@ PUB setTestForceRegisterCrcError(count)
 '' Corrupt the CRC received with the next `count` register reads - CSD (CMD9),
 '' CID (CMD10), the CMD6 switch-function status, SCR (ACMD51) and SD Status.
 ''
-'' fetchDataRegister() makes up to MAX_REG_CRC_ATTEMPTS attempts, so the count
+'' A register read makes up to MAX_REG_CRC_ATTEMPTS attempts, so the count
 '' selects which limb is exercised: 1 corrupts the first attempt only and the
 '' retry recovers, MAX_REG_CRC_ATTEMPTS corrupts every attempt and the read
 '' reports E_CRC_ERROR.
@@ -18018,7 +18018,8 @@ PRI fetchDataRegisterOnce(cmd_num, arg, p_buf, byte_count) : status | timeout, i
 ' Used by: fetchCSD (CMD9, 16 bytes), fetchCID (CMD10, 16 bytes), issueCMD6 (CMD6, 64 bytes),
 ' fetchSCR (ACMD51, 8 bytes), fetchSDStatus (ACMD13, 64 bytes).
 '
-' Called only by fetchDataRegister(), which owns the retry policy above.
+' Called by fetchDataRegister(), which owns the retry policy above, and by
+' fetchAppRegister(), which applies it with a CMD55 prefix before each attempt.
 '
 ' This returns a STATUS, not a boolean: SUCCESS is 0 and 0 is FALSE in Spin2, so a
 ' caller written as `if NOT readCSD(...)` would compile clean and run backwards against
@@ -18521,48 +18522,57 @@ PRI sendAppCmdPrefix() : resp
   resp := cmd(CMD55, 0)
   pinh(cs)                                              '  deselect between CMD55 and ACMD
 
-PRI fetchSCR(p_scr) : status | resp
-' Read SCR register using ACMD51 - reads 8-byte SD Configuration Register.
-' Requires CMD55 prefix before ACMD51.
+PRI fetchAppRegister(acmd_num, arg, p_buf, byte_count) : status | attempt, resp
+' Register read by application command - up to MAX_REG_CRC_ATTEMPTS transactions, each with
+' its own CMD55 prefix.
+'
+' A CMD55 prefix applies to the one command after it, so every attempt sends its own. Without
+' it a retry is a different command: ACMD51 becomes an illegal CMD51, and ACMD13 becomes
+' CMD13 (SEND_STATUS), which sends no data block. The retry policy is fetchDataRegister()'s.
 '
 ' The CMD55 prefix has its own two failure modes (no R1, or an error R1), and each
-' reports its own code rather than the ACMD51 failure's.
+' reports its own code rather than the application command's.
+'
+' @param acmd_num - Application command number (ACMD51 or CMD13, which is ACMD13 after CMD55)
+' @param arg - 32-bit command argument
+' @param p_buf - Pointer to buffer to receive data
+' @param byte_count - Number of data bytes to read (8 or 64)
+' @returns status - SUCCESS (0); E_TIMEOUT if a CMD55 R1 or the data token never arrived;
+'                   E_BAD_RESPONSE if CMD55 or the command answered with an error;
+'                   E_CRC_ERROR if every attempt returned a bad CRC
+' @local attempt - Transaction attempt counter
+' @local resp - CMD55 R1 response
+
+  repeat attempt from 1 TO MAX_REG_CRC_ATTEMPTS
+    resp := sendAppCmdPrefix()
+    if cmd_r1_ms < 0                               ' cmd() returns 0 on R1 timeout, byte-identical to a valid R1=$00 clean
+      DEBUG[CH_STATUS]("  [fetchAppRegister] ACMD", udec_(acmd_num), " CMD55 R1 NEVER ARRIVED (cmd() timed out)")
+      status := E_TIMEOUT
+    elseif resp > $01                                   '  accept $00 or $01 (idle)
+      DEBUG[CH_STATUS]("  [fetchAppRegister] ACMD", udec_(acmd_num), " CMD55 error response: ", uhex_byte_(resp))
+      status := E_BAD_RESPONSE
+    else
+      status := fetchDataRegisterOnce(acmd_num, arg, p_buf, byte_count)
+    if status <> E_CRC_ERROR
+      quit                                                                      ' success, or a failure no retry can help
+    if attempt < MAX_REG_CRC_ATTEMPTS
+      DEBUG[CH_IDENT]("  [fetchAppRegister] ACMD", udec_(acmd_num), " register CRC retry ", udec_(attempt), "/", udec_(MAX_REG_CRC_ATTEMPTS))
+
+PRI fetchSCR(p_scr) : status
+' Read SCR register using ACMD51 - reads 8-byte SD Configuration Register.
 '
 ' @param p_scr - Pointer to 8-byte buffer to receive SCR data
-' @returns status - SUCCESS (0); E_TIMEOUT if the CMD55 R1 never arrived;
-'                   E_BAD_RESPONSE if CMD55 answered with an error; otherwise whatever
-'                   fetchDataRegister reported
-' @local resp - CMD55 R1 response
+' @returns status - SUCCESS (0), or the negative code from fetchAppRegister
 
-  resp := sendAppCmdPrefix()
-  if cmd_r1_ms < 0                                 ' cmd() returns 0 on R1 timeout, byte-identical to a valid R1=$00 clean
-    DEBUG[CH_STATUS]("  [fetchSCR] CMD55 R1 NEVER ARRIVED (cmd() timed out)")
-    status := E_TIMEOUT
-  elseif resp > $01                                     '  accept $00 or $01 (idle)
-    DEBUG[CH_STATUS]("  [fetchSCR] CMD55 error response: ", uhex_byte_(resp))
-    status := E_BAD_RESPONSE
-  else
-    status := fetchDataRegister(ACMD51, 0, p_scr, 8)
+  status := fetchAppRegister(ACMD51, 0, p_scr, 8)
 
-PRI fetchSDStatus(p_buf) : status | resp
+PRI fetchSDStatus(p_buf) : status
 ' Read SD Status register using ACMD13 - reads 64-byte SD Status.
-' Requires CMD55 prefix before ACMD13.
 '
 ' @param p_buf - Pointer to 64-byte buffer to receive SD Status data
-' @returns status - SUCCESS (0); E_TIMEOUT if the CMD55 R1 never arrived;
-'                   E_BAD_RESPONSE if CMD55 answered with an error; otherwise whatever
-'                   fetchDataRegister reported
-' @local resp - CMD55 R1 response
+' @returns status - SUCCESS (0), or the negative code from fetchAppRegister
 
-  resp := sendAppCmdPrefix()
-  if cmd_r1_ms < 0                                 ' cmd() returns 0 on R1 timeout, byte-identical to a valid R1=$00 clean
-    DEBUG[CH_STATUS]("  [fetchSDStatus] CMD55 R1 NEVER ARRIVED (cmd() timed out)")
-    status := E_TIMEOUT
-  elseif resp > $01                                     '  accept $00 or $01 (idle)
-    DEBUG[CH_STATUS]("  [fetchSDStatus] CMD55 error response: ", uhex_byte_(resp))
-    status := E_BAD_RESPONSE
-  else
-    status := fetchDataRegister(CMD13, 0, p_buf, 64)
+  status := fetchAppRegister(CMD13, 0, p_buf, 64)
 
 #ifdef SD_INCLUDE_DEBUG
 

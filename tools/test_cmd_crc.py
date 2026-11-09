@@ -292,6 +292,7 @@ CALL_PATTERNS = [
     (re.compile(r"(?<![A-Za-z_])cmd\(\s*(A?CMD\d+)\s*,\s*([^)]*)\)"), 1, 2, "cmd()"),
     (re.compile(r"calcCommandCRC\(\s*(A?CMD\d+)\s*,\s*([^)]*)\)"), 1, 2, "hand-built frame"),
     (re.compile(r"fetchDataRegister\(\s*(A?CMD\d+)\s*,\s*([^,]*),"), 1, 2, "fetchDataRegister()"),
+    (re.compile(r"fetchAppRegister\(\s*(A?CMD\d+)\s*,\s*([^,]*),"), 1, 2, "fetchAppRegister()"),
     # readR3R7() carries the CMD8/CMD58 collapse guard. It is not a
     # frame builder of its own -- it calls cmd(op, arg) with a VARIABLE opcode and
     # so gets its CRC from calcCommandCRC() like everything else -- but it is the
@@ -486,6 +487,8 @@ def main():
         "response := cmdWithCRC(op, parm, calcCommandCRC(op, parm))",
         "cmd12_pre_capture[5] := sp_transfer_8(calcCommandCRC(CMD12, 0))",
         "cmd13_pre_capture[5] := sp_transfer_8(calcCommandCRC(CMD13, 0))",
+        "sp_transfer_8(calcCommandCRC(CMD12, 0))",
+        "sp_transfer_8(calcCommandCRC(CMD13, 0))",
         "resp := cmdWithCRC(CMD16, SECTOR_SIZE, calcCommandCRC(CMD16, SECTOR_SIZE) ^ CRC7_ONE_BIT_ERROR)",
         "sp_transfer_8(calcCommandCRC(cmd_num, arg))"])
     check("exactly the known call sites compute a command CRC",
@@ -564,6 +567,7 @@ def main():
         "mask":        [l for l in bit_lines if l.startswith("CC_CAPABILITY_MASK")],
         "grant":       [l for l in bit_lines if l == "card_warning_flags |= CC_CRC_SUPPORTED"],
         "withdrawal":  [l for l in bit_lines if l == "card_warning_flags &= !CC_CRC_SUPPORTED"],
+        "reader":      [l for l in bit_lines if l.startswith("if (card_warning_flags & CC_CRC_SUPPORTED) AND NOT")],
     }
     accounted = [l for sites in by_role.values() for l in sites]
     unaccounted = [l for l in bit_lines if l not in accounted]
