@@ -33,20 +33,7 @@ LARGE_LOCALS_LONGS = 16
 
 # Every recursion must be named here with its bound, or it is a FAIL. `entry_edge` is the edge
 # that begins a trip round the cycle; `max_entries` is how many such trips one chain may make.
-ALLOWED_CYCLES = [
-    {
-        'object': 'micro_sd_fat32_fs',
-        'members': {'writesector', 'markvolumedirty', 'writevolumeflags'},
-        'entry_edge': ('writesector', 'markvolumedirty'),
-        'max_entries': 1,
-        'bound_text': 'two writeSector levels',
-        'why': 'markVolumeDirty() clears vol_mark_pending before writeVolumeFlags() re-enters '
-               'writeSector(), and writeSector() calls markVolumeDirty() only while it is set',
-        'cites': 'src/micro_sd_fat32_fs.spin2: markVolumeDirty() starts by clearing '
-                 'vol_mark_pending ("UNTIL A MARK SUCCEEDS, AND NO RECURSION" in its comment); '
-                 'writeSector() calls it only under `if vol_mark_pending`',
-    },
-]
+ALLOWED_CYCLES = []
 
 ROSTER = [
     'src/regression-tests/SD_RT_lifecycle_tests.spin2',
@@ -65,11 +52,14 @@ CALIBRATION = [
      'chain': ['fs_worker', 'do_mount', 'initCard', 'identifyCard', 'fetchCSD',
                'fetchDataRegister', 'fetchDataRegisterOnce', 'sp_transfer', 'sp_transfer_32'],
      'measured': 134, 'band': 2},
+    # 'measured': None means no board figure exists for this chain as the code now stands: the
+    # chain is computed and printed, it must still resolve, and it is held to no band. The 144
+    # below was the board's figure for this path when the mark sat inside writeSector().
     {'label': 'worker high-water (raw write on a mounted volume)',
      'build': 'src/regression-tests/SD_RT_mount_tests.spin2',
-     'chain': ['fs_worker', 'writeSector', 'markVolumeDirty', 'writeVolumeFlags', 'writeSector',
+     'chain': ['fs_worker', 'storeSector', 'markVolumeDirty', 'writeVolumeFlags', 'writeSector',
                'cmd', 'cmdWithCRC', 'sp_transfer', 'sp_transfer_8'],
-     'measured': 144, 'band': 2},
+     'measured': None, 'previous_measured': 144, 'band': 2},
 ]
 SUITE_MEASURED = [
     {'label': 'suite cog, mount', 'build': 'src/regression-tests/SD_RT_mount_tests.spin2',
@@ -1918,7 +1908,11 @@ def analyse_build(path, defines, debug_on=True):
         rec = {'root': root, 'peak': value, 'chain': chain,
                'budget': root.budget,
                'required': required_for(value)}
-        rec['pass'] = root.budget is not None and root.budget >= rec['required'] and value <= root.budget
+        # A root that makes no call of any kind (resolved, method pointer or unknown name) has no
+        # depth the model cannot see: there is nothing for the headroom to cover.
+        rec['leaf'] = not root.target.sites
+        rec['pass'] = (root.budget is not None and value <= root.budget
+                       and (rec['leaf'] or root.budget >= rec['required']))
         rec['margin'] = (root.budget - value) if root.budget is not None else None
         rec['top'] = depth.top_paths(root, TOP_N_PATHS)
         build.stacks.append(rec)
@@ -2016,19 +2010,28 @@ def run_calibration(verbose=True, roster_cache=None):
             ok = False
             continue
         predicted, min_pred, steps = result
-        diff = predicted - spec['measured']
-        within = abs(diff) <= spec['band']
-        if not within:
-            ok = False
-        rows.append((spec['label'], spec['measured'], predicted, diff, 'within +-%d' % spec['band']
-                     if within else 'OUTSIDE +-%d' % spec['band']))
+        if spec['measured'] is None:
+            rows.append((spec['label'], 'none', predicted, None,
+                         'AWAITING RE-MEASUREMENT ON THE BOARD (%d was measured on the previous shape)'
+                         % spec['previous_measured']))
+        else:
+            diff = predicted - spec['measured']
+            within = abs(diff) <= spec['band']
+            if not within:
+                ok = False
+            rows.append((spec['label'], spec['measured'], predicted, diff, 'within +-%d' % spec['band']
+                         if within else 'OUTSIDE +-%d' % spec['band']))
         if verbose:
             print('  chain: ' + ' > '.join(s[0] if len(s) == 2 else '%s[+%d frame %d]' % (s[0], s[2], s[1]) for s in steps))
             print('  site E range along chain: worst-site total %d, best-site total %d' % (predicted, min_pred))
     print('  %-52s %8s %9s %6s  %s' % ('calibration point', 'measured', 'predicted', 'diff', 'verdict'))
     for label, measured, predicted, diff, verdict in rows:
         print('  %-52s %8s %9s %6s  %s' % (label, measured, predicted if predicted is not None else '?',
-                                           '%+d' % diff if diff is not None else '?', verdict))
+                                           '%+d' % diff if diff is not None else '-', verdict))
+    awaiting = sum(1 for spec in CALIBRATION if spec['measured'] is None)
+    if awaiting:
+        print('  NOTE: %d of %d worker calibration points await a board measurement; until then '
+              'the worker model is anchored on the rest.' % (awaiting, len(CALIBRATION)))
     # Suite-cog figures: the static worst case must be at or above what the board measured.
     print('  %-52s %8s %9s %6s  %s' % ('suite-cog point (static worst case vs measured)', 'measured', 'worst', 'excess', 'note'))
     for spec in SUITE_MEASURED:
@@ -2075,6 +2078,8 @@ def print_build(build, opts):
             fail = True
         elif rec['pass']:
             verdict = 'PASS'
+            if root.budget < rec['required']:
+                verdict += ' (no calls, so no unknown depth: peak fits, headroom does not apply)'
         else:
             verdict = 'FAIL (needs %d, has %d)' % (rec['required'], root.budget)
             fail = True
@@ -2250,6 +2255,8 @@ def run_self_test():
         ('fixture_frame_model.spin2', 0, {'roota': 38, 'rootb': 24, 'rootc': 17}, None),
         ('fixture_over_budget.spin2', 1, {'hungry': 15}, 'FAIL (needs'),
         ('fixture_unbounded_recursion.spin2', 1, {}, '*** UNBOUNDED ***'),
+        ('fixture_leaf_root.spin2', 0, {'parked': 8}, 'headroom does not apply'),
+        ('fixture_leaf_over_budget.spin2', 1, {'parkedbig': 26}, 'FAIL (needs'),
     ]
     for fname, want_exit, expected, needle in tests:
         path = os.path.join(FIXTURE_DIR, fname)

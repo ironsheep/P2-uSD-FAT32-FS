@@ -33,7 +33,9 @@
 #     "The driver's CON block sizes the shipping stack as *max measured watermark + 32, rounded up
 #      to 16*"
 #   The rule as applied here, to every stack: required = ROUND_UP_16(predicted_peak + 32); PASS iff
-#   declared budget >= required.
+#   declared budget >= required. One exception: a root whose method makes no call of any kind has
+#   no unknown depth for the headroom to cover, so it passes when its peak fits its budget, and the
+#   verdict says so. Builtins (WAITATN and the like) are bytecodes of the method itself, not calls.
 #
 # THE MODEL. Each term is read from DOCs/REF-NO-COMMIT/pnut-v55/Spin2_interpreter.spin2 (v55) unless
 # stated otherwise. Longs throughout.
@@ -77,11 +79,9 @@
 #
 # RECURSION. Every cycle in the call graph is detected (Tarjan over resolved edges). An unbounded
 # cycle is a FAIL. A cycle may pass only if named, with its bound, in the ALLOWED_CYCLES table in the
-# .py. Initial entry: writeSector -> markVolumeDirty -> writeVolumeFlags -> writeSector, bounded to two
-# writeSector levels, because markVolumeDirty() clears vol_mark_pending before the inner call (its
-# comment, "UNTIL A MARK SUCCEEDS, AND NO RECURSION", in src/micro_sd_fat32_fs.spin2) and writeSector
-# calls markVolumeDirty only while it is set. The bound is applied to the entry edge: one trip round
-# per chain. Cited by name because those lines move as the driver is edited.
+# .py; the table is empty. The driver's volume-in-use mark does not recurse: storeSector() calls
+# markVolumeDirty(), which reaches the FATs through writeVolumeFlags() and writeSector(), and
+# neither of those calls storeSector().
 #
 # THE INPUTS. Each object is preprocessed honouring #ifdef/#ifndef/#elseifdef/#elseifndef/#else/
 # #endif/#define/#undef and #pragma exportdef. Symbols: -D args, the predefined set (__propeller__,
@@ -96,11 +96,15 @@
 #
 # CALIBRATION is the self-test: the mount suite measured the worker at 134 (test #51, CMD_MOUNT:
 # do_mount > initCard > identifyCard > fetchCSD > fetchDataRegister > fetchDataRegisterOnce >
-# sp_transfer > sp_transfer_32) and 144 at the high-water mark (writeSector > markVolumeDirty >
-# writeVolumeFlags > writeSector > cmd > cmdWithCRC > sp_transfer > sp_transfer_8); the two tested
-# suite cogs measured 134 (mount) and 114 (format). The two worker paths must be reproduced within
-# +-2; for the suites the static worst case must be at or above the measured depth. Nothing is
-# trusted before that.
+# sp_transfer > sp_transfer_32); the two tested suite cogs measured 134 (mount) and 114 (format).
+# The worker path must be reproduced within +-2; for the suites the static worst case must be at
+# or above the measured depth. Nothing is trusted before that.
+#
+# A second worker point, the raw write on a mounted volume (storeSector > markVolumeDirty >
+# writeVolumeFlags > writeSector > cmd > cmdWithCRC > sp_transfer > sp_transfer_8), is computed and
+# printed but held to no band: the board measured 144 for this path when the mark sat inside
+# writeSector(), a shape the code no longer has, and no board figure exists for the present shape.
+# The chain must still resolve. Its row says AWAITING RE-MEASUREMENT until a figure replaces it.
 #
 # WHAT THIS PROVES: for each build, an upper bound on the depth of each listed stack, given that the
 # model above holds and that every call edge was seen.

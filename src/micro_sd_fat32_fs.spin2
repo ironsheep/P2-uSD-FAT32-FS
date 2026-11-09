@@ -1315,7 +1315,7 @@ DAT  ' ---- Singleton Control ----
         last_cmd25_sector                       LONG    -1                       ' Absolute sector that failed (-1 = no per-block failure)
 
         last_cmd12_r1                           BYTE    0                        ' Last R1 from CMD12 (sendStopTransmission)
-        raw_write_tier                          BYTE    0                        ' TRUE only while the raw dispatch is inside writeSector() -- selects which code the metadata floor returns
+        raw_write_tier                          BYTE    0                        ' TRUE only while the raw dispatch is inside storeSector() -- selects which code the metadata floor returns
 #ifdef SD_INCLUDE_HEALTH
         diag_write_refused_sector               LONG    -1                       ' Last sector the metadata-region floor refused (-1 = never fired)
         diag_write_refused_count                LONG    0                        ' How many times the floor fired -- MUST be 0 in a passing run
@@ -3909,7 +3909,7 @@ PUB setCommandCRCChecking(enabled) : status | crc_arg
 '' argument on the wire is a valid command to the wrong sector and nothing anywhere
 '' notices. This is the mechanism the spec provides to tell "the host computed a bad
 '' address" apart from "the address was corrupted in transit", and the metadata-region
-'' floor in writeSector() exists because a corrupted argument can send a coherent FAT
+'' floor in storeSector() exists because a corrupted argument can send a coherent FAT
 '' sector to LBA 0 although no code path in the driver computes 0.
 ''
 '' TURNING IT OFF. setCommandCRCChecking(FALSE) is always honoured and holds until the
@@ -5531,7 +5531,7 @@ PUB debugGetEffectiveAlignDelay() : delay
 #endif
 #ifdef SD_INCLUDE_HEALTH
 PUB debugGetWriteRefusedCount() : count
-'' How many times writeSector()'s metadata-region floor refused a write.
+'' How many times storeSector()'s metadata-region floor refused a write.
 ''
 '' THIS MUST BE ZERO IN ANY PASSING RUN. The floor is a correct-by-construction
 '' backstop: a non-zero count means the driver computed a write destination below the
@@ -5546,7 +5546,7 @@ PUB debugGetWriteRefusedCount() : count
   count := diag_write_refused_count
 
 PUB debugGetWriteRefusedSector() : sector
-'' The last sector writeSector()'s metadata-region floor refused, or -1 if it never fired.
+'' The last sector storeSector()'s metadata-region floor refused, or -1 if it never fired.
 ''
 '' @returns sector - Refused sector number, or -1 when debugGetWriteRefusedCount() is 0
   sector := diag_write_refused_sector
@@ -6561,7 +6561,7 @@ PUB setTestForceFreeChainFatSector(sector)
 '' from the cluster the walk just freed, then offset by fat_sec/fat2_sec -- is
 '' substituted so the write lands at this ABSOLUTE sector instead.
 ''
-'' WHY THIS SITE. writeSector()'s own metadata-region floor (guard 1) exists for
+'' WHY THIS SITE. storeSector()'s own metadata-region floor (guard 1) exists for
 '' exactly this shape: a filesystem-tier write whose sector was COMPUTED from a
 '' chain-walk value rather than supplied by a raw caller. freeClusterChain()'s
 '' `fat_sector := clus >> 7` line IS that computation -- `clus` is a real,
@@ -6569,7 +6569,7 @@ PUB setTestForceFreeChainFatSector(sector)
 '' a wrong `clus` anywhere upstream would arrive here and produce exactly this
 '' kind of bad sector, the same way a wrong h_sector arrives at do_write_h's floor.
 '' This substitutes the RESULT of that computation, one line after it runs, and
-'' lets writeSector()'s own guard condition and return execute untouched -- the
+'' lets storeSector()'s own guard condition and return execute untouched -- the
 '' hook supplies a value, it does not re-test vbr_sec or driver_mode.
 ''
 '' The value supplied is the ABSOLUTE LBA the write should land at (typically 0);
@@ -7206,7 +7206,7 @@ PRI fs_worker() | cur_cmd, wr_status, slot
         else
           sec_in_buf := -1                                                      ' buf stops holding the tagged sector here
           bytefill(@buf, 0, SECTOR_SIZE)                                        ' Zero the buffer
-          wr_status := writeSector(root_sec, BUF_DATA)                          ' Write to root directory
+          wr_status := storeSector(root_sec, BUF_DATA)                          ' Write to root directory
           if wr_status == SUCCESS
             dir_sec_in_buf := -1                                                ' Invalidate cache
           pb_status := wr_status                                                ' the real code, not a flattened one
@@ -7274,12 +7274,12 @@ PRI fs_worker() | cur_cmd, wr_status, slot
         sec_in_buf := -1                                                        ' buf stops holding the tagged sector here, whether or not the write below is refused
         bytemove(@buf, pb_param1, SECTOR_SIZE)
         DEBUG[CH_SECTOR]("  [WRITE_RAW] after bytemove: buf[0..3]=", uhex_byte_(buf[0]), " ", uhex_byte_(buf[1]), " ", uhex_byte_(buf[2]), " ", uhex_byte_(buf[3]), " sig=", uhex_word_(WORD[@buf + BOOT_SIG_OFFSET]))
-        ' Set and cleared around the ONE call, never left standing: writeSector() cannot
+        ' Set and cleared around the ONE call, never left standing: storeSector() cannot
         ' exit any other way, and a flag that outlives its call would mislabel the next
         ' filesystem-tier refusal as a raw one. Safe as a plain flag because every
-        ' writeSector() caller in the driver runs on this single worker cog.
+        ' storeSector() caller in the driver runs on this single worker cog.
         raw_write_tier := true
-        pb_status := writeSector(pb_param0, BUF_DATA)                           ' pass through actual error code (E_TIMEOUT/E_WRITE_REJECTED/E_CARD_BUSY/E_IO_ERROR/E_METADATA_PROTECTED), mirrors CMD_READ_SECTOR_RAW
+        pb_status := storeSector(pb_param0, BUF_DATA)                           ' pass through actual error code (E_TIMEOUT/E_WRITE_REJECTED/E_CARD_BUSY/E_IO_ERROR/E_METADATA_PROTECTED), mirrors CMD_READ_SECTOR_RAW
         raw_write_tier := false
 
       CMD_INIT_CARD_ONLY:
@@ -8605,7 +8605,7 @@ PRI do_close() : status | wr_status, rd_status
       status := rd_status
     else
       bytemove(@dir_buf + entry_offset, @entry_buffer, DIR_ENTRY_SIZE)
-      if (wr_status := writeSector(entry_sector, BUF_DIR)) < 0
+      if (wr_status := storeSector(entry_sector, BUF_DIR)) < 0
         DEBUG[CH_FILE]("  [do_close] Directory write FAILED for sector ", udec_(entry_sector))
         status := wr_status
 
@@ -8887,7 +8887,7 @@ PRI do_create(p_path) : handle | prep_status, first_cluster, wr_status, rd_statu
       handle := rd_status
     else
       bytemove(@dir_buf + entry_offset, @entry_buffer, DIR_ENTRY_SIZE)
-      if (wr_status := writeSector(entry_sector, BUF_DIR)) < 0
+      if (wr_status := storeSector(entry_sector, BUF_DIR)) < 0
         DEBUG[CH_FILE]("  [do_create] Directory write FAILED for sector ", udec_(entry_sector))
         freeHandle(handle)
         handle := wr_status
@@ -9620,7 +9620,7 @@ PRI flushHandleBuffer(handle) : status | p_buf, wr_status
 ' all three do_write_h flush points (inline copies were collapsed into one:
 ' one copy owns the HF_DIRTY discipline,
 ' and the dirty-handle exemption of refreshHandleBuffers() and reloadHandleBuffers()
-' depends on this exact ordering -- writeSector is called while HF_DIRTY is still set).
+' depends on this exact ordering -- storeSector is called while HF_DIRTY is still set).
 '
 ' @param handle - Slot of an open file handle
 ' @returns status - SUCCESS (0), or the write's own card-level code if it failed
@@ -9631,7 +9631,7 @@ PRI flushHandleBuffer(handle) : status | p_buf, wr_status
     DEBUG[CH_FILE]("  [flushHandleBuffer] Flushing dirty buffer for sector ", udec_(h_buf_sector[handle]))
     p_buf := getHandleBuffer(handle)
     bytemove(@buf, p_buf, SECTOR_SIZE)
-    if (wr_status := writeSector(h_buf_sector[handle], BUF_DATA)) < 0
+    if (wr_status := storeSector(h_buf_sector[handle], BUF_DATA)) < 0
       DEBUG[CH_FILE]("  [flushHandleBuffer] Dirty buffer write FAILED for sector ", udec_(h_buf_sector[handle]))
       status := wr_status
       ' *** LATCH HERE, BECAUSE THIS IS THE ONLY POINT EVERY FLUSH PASSES THROUGH. ***
@@ -9704,7 +9704,7 @@ PRI do_sync_h(handle) : status | wr_status, rd_status
         ' the entry never names a cluster while it says the file is empty. The cluster and
         ' the first nonzero size reach the card in this one entry write.
         dirEntSetStartClus(@dir_buf + h_dir_offset[handle], (h_size[handle] == 0) ? 0 : h_start_clus[handle])
-        if (wr_status := writeSector(h_dir_sector[handle], BUF_DIR)) < 0
+        if (wr_status := storeSector(h_dir_sector[handle], BUF_DIR)) < 0
           DEBUG[CH_FILE]("  [do_sync_h] Directory write FAILED for sector ", udec_(h_dir_sector[handle]))
           status := wr_status
       ' Track the directory entry's staleness in its OWN flag: re-arming
@@ -10097,7 +10097,7 @@ PRI do_newdir(name_ptr) : status | dir_clus, parent_clus, wr_status, rd_status
 
     n_sec := clus2sec(dir_clus)
     DEBUG[CH_DIR]("  [do_newdir] Writing ./.. to sector ", udec_(n_sec), ": dir_buf[0]=[", lstr_(@dir_buf, 11), "] dir_buf[32]=[", lstr_(@dir_buf + 32, 11), "]")
-    if (wr_status := writeSector(n_sec, BUF_DIR)) < 0
+    if (wr_status := storeSector(n_sec, BUF_DIR)) < 0
       DEBUG[CH_DIR]("  [do_newdir] ./.. write FAILED for sector ", udec_(n_sec))
       return wr_status
     dir_sec_in_buf := n_sec
@@ -10122,7 +10122,7 @@ PRI do_newdir(name_ptr) : status | dir_clus, parent_clus, wr_status, rd_status
       bytemove(@dir_buf + entry_offset, @entry_buffer, DIR_ENTRY_SIZE)
       DEBUG[CH_DIR]("  [do_newdir] After copy: dir_buf[", udec_(entry_offset), "]=[", lstr_(@dir_buf + entry_offset, 11), "]")
       DEBUG[CH_DIR]("  [do_newdir] entry_buffer=[", lstr_(@entry_buffer, 11), "]")
-      if (wr_status := writeSector(entry_sector, BUF_DIR)) < 0
+      if (wr_status := storeSector(entry_sector, BUF_DIR)) < 0
         DEBUG[CH_DIR]("  [do_newdir] Parent entry write FAILED for sector ", udec_(entry_sector))
         status := wr_status
       ' Verify the parent entry by reading it back and comparing against the bytes
@@ -10230,7 +10230,7 @@ PRI do_delete(name_ptr) : status | wr_status, rd_status, lfn_status
         status := rd_status
       else
         dir_buf[entry_offset] := DIR_ENTRY_DELETED                              ' Mark entry as deleted in dir buffer
-        if (wr_status := writeSector(entry_sector, BUF_DIR)) < 0
+        if (wr_status := storeSector(entry_sector, BUF_DIR)) < 0
           DEBUG[CH_FILE]("  [do_delete] Entry-deleted write FAILED for sector ", udec_(entry_sector))
           status := wr_status                                                  ' Leave the chain intact -- see above
         else
@@ -10449,7 +10449,7 @@ PRI markLfnRun(run_sec, run_off, run_len) : status | remaining, off, adv, wr_sta
         off += DIR_ENTRY_SIZE
         remaining--
         if remaining == 0 OR off == SECTOR_SIZE
-          if (wr_status := writeSector(n_sec, BUF_DIR)) < 0
+          if (wr_status := storeSector(n_sec, BUF_DIR)) < 0
             DEBUG[CH_FILE]("  [markLfnRun] Directory write FAILED for sector ", udec_(n_sec))
             status := wr_status
             quit
@@ -10742,7 +10742,7 @@ PRI do_rename(old_name, new_name) : status | bookmark_sec, bookmark_off, temp_se
         ' not land the file simply keeps its old name, so reporting success would be
         ' telling the caller the rename happened when nothing changed on the card.
         bytemove(@entry_buffer, p_buf, DIR_ENTRY_SIZE)                          ' Capture what we are about to write
-        if (wr_status := writeSector(bookmark_sec, BUF_DIR)) < 0
+        if (wr_status := storeSector(bookmark_sec, BUF_DIR)) < 0
           DEBUG[CH_DIR]("  [do_rename] Entry write FAILED for sector ", udec_(bookmark_sec))
           status := wr_status
         else
@@ -10859,7 +10859,7 @@ PRI do_set_vol_label(p_label) : status | p_entry, label_83[3], pVBR, wr_status, 
   if bNoLabel
     if status == SUCCESS
       BYTE[p_entry] := DIR_ENTRY_DELETED
-      if (wr_status := writeSector(n_sec, BUF_DIR)) < 0
+      if (wr_status := storeSector(n_sec, BUF_DIR)) < 0
         DEBUG[CH_MOUNT]("  [do_set_vol_label] FAIL: write root dir entry")
         status := wr_status
       else
@@ -10872,7 +10872,7 @@ PRI do_set_vol_label(p_label) : status | p_entry, label_83[3], pVBR, wr_status, 
     bytemove(p_entry, @label_83, SFN_TOTAL_LEN)
     if BYTE[p_entry] == DIR_ENTRY_DELETED                                         ' a name starting with $E5 is stored as $05 in a directory entry (fatgen103), or the entry reads as free
       BYTE[p_entry] := DIR_ENTRY_KANJI
-    if (wr_status := writeSector(n_sec, BUF_DIR)) < 0
+    if (wr_status := storeSector(n_sec, BUF_DIR)) < 0
       DEBUG[CH_MOUNT]("  [do_set_vol_label] FAIL: write root dir entry")
       status := wr_status
     else
@@ -10888,7 +10888,7 @@ PRI do_set_vol_label(p_label) : status | p_entry, label_83[3], pVBR, wr_status, 
       dirEntSetAttr(p_entry, ATTR_VOLUME_ID)
       dirEntSetCreateStamp(p_entry, date_stamp)
       dirEntSetModifyStamp(p_entry, date_stamp)
-      if (wr_status := writeSector(n_sec, BUF_DIR)) < 0
+      if (wr_status := storeSector(n_sec, BUF_DIR)) < 0
         DEBUG[CH_MOUNT]("  [do_set_vol_label] FAIL: write new root dir entry")
         status := wr_status
       else
@@ -10912,7 +10912,7 @@ PRI do_set_vol_label(p_label) : status | p_entry, label_83[3], pVBR, wr_status, 
       pVBR := @buf
       if vbrExtBootSig(pVBR) == EXT_BOOT_SIGNATURE                                ' without BS_BootSig $29 those bytes are boot code, not a label field
         bytemove(vbrVolLabelAddr(pVBR), @label_83, SFN_TOTAL_LEN)
-        if (wr_status := writeSector(vbr_sec, BUF_DATA)) < 0
+        if (wr_status := storeSector(vbr_sec, BUF_DATA)) < 0
           DEBUG[CH_MOUNT]("  [do_set_vol_label] FAIL: write VBR")
           status := wr_status
 
@@ -10922,7 +10922,7 @@ PRI do_set_vol_label(p_label) : status | p_entry, label_83[3], pVBR, wr_status, 
       status := rd_status
     elseif vbrBootSig(@buf) == BOOT_SIGNATURE AND vbrExtBootSig(@buf) == EXT_BOOT_SIGNATURE
       bytemove(vbrVolLabelAddr(@buf), @label_83, SFN_TOTAL_LEN)
-      if (wr_status := writeSector(vbr_sec + bkboot_sec, BUF_DATA)) < 0
+      if (wr_status := storeSector(vbr_sec + bkboot_sec, BUF_DATA)) < 0
         DEBUG[CH_MOUNT]("  [do_set_vol_label] FAIL: write backup VBR")
         status := wr_status
 
@@ -11079,7 +11079,7 @@ PRI do_movefile(name_ptr, dest_folder) : status | bookmark_sec, bookmark_off, sr
           DEBUG[CH_DIR]("  [do_movefile] Copied entry: [", lstr_(@entry_buffer, 11), "]")
           BYTE[@dir_buf + bookmark_off] := DIR_ENTRY_DELETED
           DEBUG[CH_DIR]("  [do_movefile] After $E5: dir_buf[128]=[", lstr_(@dir_buf + 128, 11), "]")
-          if (wr_status := writeSector(bookmark_sec, BUF_DIR)) < 0
+          if (wr_status := storeSector(bookmark_sec, BUF_DIR)) < 0
             ' Source still live and the destination not yet written -- abandon the
             ' move rather than let do_close() add the second entry. F_NEWDIR must be
             ' cleared explicitly or the NEXT do_close() from any operation would
@@ -12420,7 +12420,7 @@ PRI commitFatSector(fat_sector, free_delta) : status
 ' @returns status - SUCCESS, or the code of the first write that failed (FAT1's if it did,
 '                   else FAT2's)
 
-  if (status := writeSector(fat_sec + fat_sector, BUF_FAT)) < 0
+  if (status := storeSector(fat_sec + fat_sector, BUF_FAT)) < 0
     DEBUG[CH_SECTOR]("  [commitFatSector] FAT1 write FAILED at sector ", udec_(fat_sector))
     return
   if fsi_free_count <> $FFFF_FFFF
@@ -12428,26 +12428,27 @@ PRI commitFatSector(fat_sector, free_delta) : status
     if fsi_free_count < 0 OR fsi_free_count > total_clusters
       fsi_free_count := $FFFF_FFFF
       fsi_count_dropped := TRUE
-  if (status := writeSector(fat2_sec + fat_sector, BUF_FAT)) < 0
+  if (status := storeSector(fat2_sec + fat_sector, BUF_FAT)) < 0
     DEBUG[CH_SECTOR]("  [commitFatSector] FAT2 write FAILED at sector ", udec_(fat_sector))
 
 PRI markVolumeDirty(payload_type, payload_sector)
 ' A write of a mounted session that FAT[1] does not yet carry the mark of: clear FAT[1]'s
 ' clean-shutdown bit in both FATs before the write that called this reaches the card, so
 ' once the mark has landed a session cut short -- power lost, card pulled -- leaves the
-' volume saying it was in use (fatgen103, ClnShutBitMask). Called by writeSector() and
+' volume saying it was in use (fatgen103, ClnShutBitMask). Called by storeSector() and
 ' writeSectors() while vol_mark_pending is set, after their metadata floor, so a refused
 ' write does not count.
 '
-' WHAT COUNTS AS A WRITE OF THE SESSION: every write that reaches writeSector() or
+' WHAT COUNTS AS A WRITE OF THE SESSION: every write that reaches storeSector() or
 ' writeSectors() while a volume is mounted -- the filesystem's own, and a raw write
 ' (writeSectorRaw(), writeSectorsRaw()), which can change any sector of the volume behind
 ' the filesystem's back. Not counted: the FSInfo rewrite, which before the first FAT write
 ' writes back what the mount read (see updateFSInfo()), and these FAT[1] writes themselves.
 '
-' UNTIL A MARK SUCCEEDS, AND NO RECURSION. vol_mark_pending is cleared before the FAT[1]
-' read and writes, which come back through writeSector(), so they cannot call this again.
-' It stays cleared only when writeVolumeFlags() reports both FATs written. When the read
+' UNTIL A MARK SUCCEEDS, AND NO RECURSION. The FAT[1] read and writes go straight to
+' readSector() and writeSector(), which do not call this method, so a mark cannot start
+' a mark. vol_mark_pending is cleared before them and stays cleared only when
+' writeVolumeFlags() reports both FATs written. When the read
 ' or either write fails it is set again, so the next counted write tries the mark again,
 ' and so does each one after it until a mark succeeds; until then FAT[1] on the card may
 ' still say the volume was unmounted cleanly, so a session cut short then may not be
@@ -12463,7 +12464,7 @@ PRI markVolumeDirty(payload_type, payload_sector)
 ' @param payload_type - buf_type of the write in flight (BUF_DATA for a raw multi-block write)
 ' @param payload_sector - The sector that write is about to write
 
-  vol_mark_pending := FALSE                                                     ' before the FAT[1] transfers, which come back through writeSector()
+  vol_mark_pending := FALSE                                                     ' this mark is under way; set again below if it does not land
   vol_session_dirty := TRUE
   if writeVolumeFlags(FALSE, (payload_type == BUF_FAT) ? BUF_DATA : BUF_FAT) <> SUCCESS
     vol_mark_pending := TRUE                                                    ' not marked: the next counted write tries again
@@ -12498,6 +12499,11 @@ PRI writeVolumeFlags(bClean, scratch_type) : status | p_buf, p_tag, saved_tag
 ' when both writes land FAT2's first sector is a copy of FAT1's, whatever it held before.
 ' Called between the transfers of an operation or at the unmount, never inside a timed
 ' window.
+'
+' The FAT writes go to writeSector() directly, the transfer alone, and not to
+' storeSector(): they are this write of FAT[1] and do not count as writes of the session,
+' their sectors lie inside the FATs where the metadata floor cannot refuse them, and no
+' handle buffer is tagged with a FAT sector, so a failure has nothing to reload.
 '
 ' THE SCRATCH BUFFER IS GIVEN BACK, OR LEFT HOLDING NOTHING. Whatever other sector it held
 ' for its caller is read back into it afterwards, so an operation this interrupts finds its
@@ -12654,7 +12660,7 @@ PRI clearCluster(cluster) : status | wr_status
   n_sec := clus2sec(cluster)                            '  set n_sec to 1st sector of specified cluster
   bytefill(@dir_buf, 0, SECTOR_SIZE)                    '  clear directory buffer
   repeat sec_per_clus                                   '  repeat for all sectors in the cluster
-    if (wr_status := writeSector(n_sec++, BUF_DIR)) < 0                '   overwrite sector
+    if (wr_status := storeSector(n_sec++, BUF_DIR)) < 0                '   overwrite sector
       DEBUG[CH_SECTOR]("  [clearCluster] Write FAILED for sector ", udec_(n_sec - 1))
       status := wr_status
       quit
@@ -12791,7 +12797,7 @@ PRI updateFSInfo() : bSuccess | pFSI, wr_status, rd_status, mark_was_pending
       ' not marked by it.
       mark_was_pending := vol_mark_pending
       vol_mark_pending := FALSE
-      if (wr_status := writeSector(vbr_sec + fsinfo_sec, BUF_DATA)) < 0
+      if (wr_status := storeSector(vbr_sec + fsinfo_sec, BUF_DATA)) < 0
         DEBUG[CH_MOUNT]("  [updateFSInfo] FSInfo write FAILED")
         fsinfo_error := wr_status
       else
@@ -12943,7 +12949,7 @@ PRI freeClusterChain(first_cluster) : status | clus, next_clus, fat_sector, loop
         ' GUARD-LIMB HOOK (guard 1, filesystem tier): substitute the sector
         ' this mid-walk FAT write just computed from a real, already-validated cluster --
         ' the same shape a chain-walk defect would have produced -- one-shot, right where
-        ' the real computation landed, before writeSector()'s own floor ever sees it.
+        ' the real computation landed, before storeSector()'s own floor ever sees it.
         if test_force_fc_fat_sector <> -1
           fat_sector := test_force_fc_fat_sector - fat_sec
           test_force_fc_fat_sector := -1           ' one-shot
@@ -13063,7 +13069,7 @@ PRI do_create_contiguous(p_path, file_size) : handle | cluster_count, new_first,
         handle := rd_status
       else
         bytemove(@dir_buf + entry_offset, @entry_buffer, DIR_ENTRY_SIZE)
-        if (wr_status := writeSector(entry_sector, BUF_DIR)) < 0
+        if (wr_status := storeSector(entry_sector, BUF_DIR)) < 0
           DEBUG[CH_FILE]("  [do_create_contiguous] Directory write FAILED")
           freeHandle(handle)
           handle := wr_status
@@ -13211,7 +13217,7 @@ PRI do_compact_file(p_path) : status | dir_sec, dir_off, start_cluster, file_siz
             bytemove(@entry_buffer, @dir_buf + dir_off, DIR_ENTRY_SIZE)
             dirEntSetStartClus(@entry_buffer, new_first)
             bytemove(@dir_buf + dir_off, @entry_buffer, DIR_ENTRY_SIZE)
-            if (wr_status := writeSector(dir_sec, BUF_DIR)) < 0
+            if (wr_status := storeSector(dir_sec, BUF_DIR)) < 0
               DEBUG[CH_FILE]("  [do_compact_file] dir entry write FAILED for sector ", udec_(dir_sec))
               status := wr_status
 
@@ -13411,7 +13417,7 @@ PRI copyClusterData(src_cluster, dst_cluster) : status | idx, wr_status, rd_stat
       DEBUG[CH_SECTOR]("  [copyClusterData] Read FAILED at sector ", udec_(clus2sec(src_cluster) + idx))
       status := rd_status
       quit
-    if (wr_status := writeSector(clus2sec(dst_cluster) + idx, BUF_DATA)) < 0
+    if (wr_status := storeSector(clus2sec(dst_cluster) + idx, BUF_DATA)) < 0
       DEBUG[CH_SECTOR]("  [copyClusterData] Write FAILED at sector ", udec_(clus2sec(dst_cluster) + idx))
       status := wr_status
       quit
@@ -15575,7 +15581,7 @@ PRI refreshHandleBuffers(first_sector, last_sector, p_source) | idx, tag
 ' erase -- go through reloadHandleBuffers().
 '
 ' DIRTY handle buffers are deliberately EXEMPT. Every handle-flush path copies
-' the handle buffer into buf and calls writeSector() while HF_DIRTY is still
+' the handle buffer into buf and calls storeSector() while HF_DIRTY is still
 ' set (the flag clears only after the call returns), so the exemption is what
 ' stops a handle's own flush from touching the very buffer it is flushing.
 ' For any OTHER dirty overlap the handle's pending flush is the newest copy of
@@ -15649,9 +15655,88 @@ PRI reloadHandleBuffers(first_sector, last_sector) | idx, tag
       else
         bytemove(getHandleBuffer(idx), @buf, SECTOR_SIZE)
 
+PRI storeSector(sector, buf_type) : status
+' One sector written the way every caller of the driver's single-block write path means
+' it, in this order: refuse a destination below the volume (the metadata-region floor,
+' below), mark the volume in use if that is still to be done (markVolumeDirty()), hand the
+' sector to writeSector() for the transfer, and when the transfer fails read every clean
+' handle buffer tagged with the sector from the card again (reloadHandleBuffers()), so
+' the handle serves what the card holds whether or not the write landed.
+'
+' A refused write returns before the mark and before the transfer: it writes nothing and
+' does not count as a write of the session.
+'
+' Every single-block write in the driver comes through here except the FAT[1] writes of
+' writeVolumeFlags(), which are the mark itself and go to writeSector() directly (see its
+' header). That is what keeps a mark from starting a mark: nothing below this method
+' calls it.
+'
+' @param sector - Sector number to write
+' @param buf_type - Buffer type: BUF_DIR, BUF_FAT, or BUF_DATA
+' @returns status - 0 on success, negative error code on failure
+
+  ' *** METADATA-REGION FLOOR. Correct-by-construction backstop; must never fire in a
+  ' passing run. *** Same shape and same reasoning as do_write_h's `h_sector < data_sec`
+  ' refusal: no filesystem-tier write has any business below the volume's own boot sector,
+  ' so a destination there means an address was computed wrong -- and LBA 0 specifically is
+  ' the MBR, whose loss costs the whole volume.
+  '
+  ' WHY THIS EXISTS: a coherent FAT sector landing at LBA 0 has two possible causes -- an
+  ' address computed wrongly, or an address corrupted in transit -- and the two cannot be
+  ' told apart while the write goes through silently. This guard splits exactly that
+  ' fork: if it FIRES, the driver computed the address and getWriteDiag() names the
+  ' caller; if it never fires and LBA 0 is damaged, the corruption happened on the wire.
+  '
+  ' Deliberately gated on MODE_FILESYSTEM only. Raw-tier callers own the whole card by
+  ' contract -- writeSectorsRaw(0, ..) is a legitimate thing for a formatter to do -- so
+  ' this must not become a rule that raw access cannot reach sector 0.
+  '
+  ' *** TWO DIFFERENT CONDITIONS FIRE THIS ONE GUARD, AND THEY GET DIFFERENT CODES. ***
+  '
+  '  - RAW TIER: the caller named the sector himself and the call is permitted. Nothing
+  '    is wrong with the card and nothing is wrong with any chain. What makes it refusable
+  '    is that a mount is in force: vbr_sec, fat_sec, data_sec, root_sec and sec_per_clus are derived
+  '    ONCE at mount and cached, so overwriting the region they describe would leave this
+  '    driver operating on geometry for a volume that no longer exists. The sector caches
+  '    would be invalidated correctly; the derived geometry would not, and nothing
+  '    re-derives it. That is E_METADATA_PROTECTED, and unmounting lifts it.
+  '  - FILESYSTEM TIER: nobody named this sector, it was COMPUTED -- so arriving here means
+  '    a chain walk produced an address it cannot have produced legitimately. That is
+  '    E_BAD_CHAIN. The filesystem-tier callers hand this method's status on as it is,
+  '    none substitutes E_IO_ERROR for it: flushHandleBuffer() returns it and latches it in
+  '    the handle's sticky error, do_write_h() records it with setHandleError() and returns
+  '    it when nothing was written, and do_write_h()'s own data-region guard refuses a
+  '    target below data_sec with the same E_BAD_CHAIN before this method is reached.
+  '
+  ' *** THE TIER IS NOT INFERABLE FROM buf_type: filesystem-tier writes use BUF_DATA too
+  ' (flushHandleBuffer, updateFSInfo, copyClusterData). *** The raw dispatch marks itself.
+  if driver_mode == MODE_FILESYSTEM AND vbr_sec <> 0 AND sector +< vbr_sec
+    DEBUG[CH_SECTOR]("  [storeSector] REFUSING metadata-region write at sector ", udec_(sector), " (vbr_sec=", udec_(vbr_sec), ", buf_type=", udec_(buf_type), ")")
+#ifdef SD_INCLUDE_HEALTH
+    diag_write_refused_sector := sector
+    diag_write_refused_count++
+#endif
+    if raw_write_tier
+      return E_METADATA_PROTECTED
+    return E_BAD_CHAIN
+
+  ' The first write of a mounted session marks the volume in use in FAT[1], in both FATs,
+  ' before this write reaches the card; when that mark fails, each later write tries it
+  ' again until one succeeds. A write refused above writes nothing and does not count. See
+  ' markVolumeDirty().
+  if vol_mark_pending
+    markVolumeDirty(buf_type, sector)
+
+  if (status := writeSector(sector, buf_type)) < 0
+    reloadHandleBuffers(sector, sector)
+
 PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, tx_pad, xfi_wait, xfi_late, resp, p_cache, inject_fail, post_status, attempt, busy_status
 ' Write buffer into a sector using P2 streamer - hardware DMA for bulk 512-byte transfer.
 ' Reference: flash_loader.spin2 pattern for SPI writes
+'
+' THE TRANSFER ALONE. The metadata floor, the volume-in-use mark and the handle reload after
+' a failed write are storeSector()'s, around this call; every single-block writer goes
+' through that method except writeVolumeFlags(), which is the mark.
 '
 ' PNY COMPATIBILITY: This implementation follows strict SPI write protocol:
 ' 1. CMD24 with sector address
@@ -15699,58 +15784,6 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
       p_buf := @buf
       p_cache := @sec_in_buf
 
-  ' *** METADATA-REGION FLOOR. Correct-by-construction backstop; must never fire in a
-  ' passing run. *** Same shape and same reasoning as do_write_h's `h_sector < data_sec`
-  ' refusal: no filesystem-tier write has any business below the volume's own boot sector,
-  ' so a destination there means an address was computed wrong -- and LBA 0 specifically is
-  ' the MBR, whose loss costs the whole volume.
-  '
-  ' WHY THIS EXISTS: a coherent FAT sector landing at LBA 0 has two possible causes -- an
-  ' address computed wrongly, or an address corrupted in transit -- and the two cannot be
-  ' told apart while the write goes through silently. This guard splits exactly that
-  ' fork: if it FIRES, the driver computed the address and getWriteDiag() names the
-  ' caller; if it never fires and LBA 0 is damaged, the corruption happened on the wire.
-  '
-  ' Deliberately gated on MODE_FILESYSTEM only. Raw-tier callers own the whole card by
-  ' contract -- writeSectorsRaw(0, ..) is a legitimate thing for a formatter to do -- so
-  ' this must not become a rule that raw access cannot reach sector 0.
-  '
-  ' *** TWO DIFFERENT CONDITIONS FIRE THIS ONE GUARD, AND THEY GET DIFFERENT CODES. ***
-  '
-  '  - RAW TIER: the caller named the sector himself and the call is permitted. Nothing
-  '    is wrong with the card and nothing is wrong with any chain. What makes it refusable
-  '    is that a mount is in force: vbr_sec, fat_sec, data_sec, root_sec and sec_per_clus are derived
-  '    ONCE at mount and cached, so overwriting the region they describe would leave this
-  '    driver operating on geometry for a volume that no longer exists. The sector caches
-  '    below would be invalidated correctly; the derived geometry would not, and nothing
-  '    re-derives it. That is E_METADATA_PROTECTED, and unmounting lifts it.
-  '  - FILESYSTEM TIER: nobody named this sector, it was COMPUTED -- so arriving here means
-  '    a chain walk produced an address it cannot have produced legitimately. That is
-  '    E_BAD_CHAIN. The filesystem-tier callers hand writeSector()'s status on as it is,
-  '    none substitutes E_IO_ERROR for it: flushHandleBuffer() returns it and latches it in
-  '    the handle's sticky error, do_write_h() records it with setHandleError() and returns
-  '    it when nothing was written, and do_write_h()'s own data-region guard refuses a
-  '    target below data_sec with the same E_BAD_CHAIN before writeSector() is reached.
-  '
-  ' *** THE TIER IS NOT INFERABLE FROM buf_type: filesystem-tier writes use BUF_DATA too
-  ' (flushHandleBuffer, updateFSInfo, copyClusterData). *** The raw dispatch marks itself.
-  if driver_mode == MODE_FILESYSTEM AND vbr_sec <> 0 AND sector +< vbr_sec
-    DEBUG[CH_SECTOR]("  [writeSector] REFUSING metadata-region write at sector ", udec_(sector), " (vbr_sec=", udec_(vbr_sec), ", buf_type=", udec_(buf_type), ")")
-#ifdef SD_INCLUDE_HEALTH
-    diag_write_refused_sector := sector
-    diag_write_refused_count++
-#endif
-    if raw_write_tier
-      return E_METADATA_PROTECTED
-    return E_BAD_CHAIN
-
-  ' The first write of a mounted session marks the volume in use in FAT[1], in both FATs,
-  ' before this write reaches the card; when that mark fails, each later write tries it
-  ' again until one succeeds. A write refused above writes nothing and does not count. See
-  ' markVolumeDirty().
-  if vol_mark_pending
-    markVolumeDirty(buf_type, sector)
-
   _sck := sck
   _mosi := mosi
   ' p_buf already set above based on buf_type
@@ -15763,8 +15796,8 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
   ' can never leave one claiming to describe the sector. The per-handle buffers are
   ' brought up to date at the end of the method, once the outcome is known -- see
   ' refreshHandleBuffers(), which also explains the dirty-handle exemption that
-  ' protects the flush-own-buffer path. A failed write reloads them instead -- see
-  ' reloadHandleBuffers().
+  ' protects the flush-own-buffer path. A failed write leaves them for the caller:
+  ' storeSector() reads them from the card again.
   invalidateCacheRange(sector, sector)
 
   ' Capture sector for diagnostics
@@ -15778,8 +15811,8 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
   ' and before CMD24, so the driver-visible outcome matches a card that rejected
   ' the data block on EVERY attempt: nothing committed, every shared cache holding
   ' this sector already invalidated above and every clean handle buffer holding it
-  ' read from the card again below, as a failed write does at the end of the method,
-  ' E_WRITE_REJECTED returned with write-diagnostic
+  ' read from the card again by storeSector(), as for a failed write at the
+  ' end of the method, E_WRITE_REJECTED returned with write-diagnostic
   ' code 3. It sits OUTSIDE the CRC retry loop below on purpose -- it models the
   ' rejection the retry could not recover, which is what a filesystem caller sees.
   ' Short-circuiting rather than corrupting the CRC makes the failure independent
@@ -15798,7 +15831,6 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
     diag_write_dresp := DATA_CRC_ERROR
     diag_write_result := 3                                                      '  3 = CRC reject, same as a genuine rejection
 #endif
-    reloadHandleBuffers(sector, sector)                                         '  as the failure arm at the end of the method
     noteIoFailure(sector)                                                       '  the rejection the retries could not recover, for FAT[1] as for the caller
     return E_WRITE_REJECTED
 #endif
@@ -16305,12 +16337,12 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
       status := E_IO_ERROR
 
   ' Per-handle coherence, now that the outcome is known. On success the sector holds
-  ' p_buf's bytes, and every clean handle buffer tagged with it is given them; on any
-  ' failure what the card holds is not known, and those buffers are read from the card again.
+  ' p_buf's bytes, and every clean handle buffer tagged with it is given them. On any
+  ' failure what the card holds is not known, and storeSector() reads those
+  ' buffers from the card again.
   if status == SUCCESS
     refreshHandleBuffers(sector, sector, p_buf)
   else
-    reloadHandleBuffers(sector, sector)
     noteIoFailure(sector)                                                       ' after the retries: FAT[1]'s hard-error bit goes to 0 at the next FAT[1] write
 
 PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, tx_pad, xfi_wait, xfi_late, resp, failure_path, failure_msg_ptr, postloop_msg_ptr
@@ -16376,7 +16408,7 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
   last_cmd25_written := 0
   last_cmd25_sector := -1
 
-  ' *** THE SAME METADATA-REGION FLOOR AS writeSector(), AND IT MUST BE HERE TOO. ***
+  ' *** THE SAME METADATA-REGION FLOOR AS storeSector(), AND IT MUST BE HERE TOO. ***
   ' This method has exactly one
   ' caller -- the CMD_WRITE_SECTORS raw dispatch -- so arriving here is always the raw
   ' tier and the code is always E_METADATA_PROTECTED; there is no filesystem-tier limb to
@@ -16410,7 +16442,7 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
     last_cmd25_fail := WS_FAIL_METADATA_FLOOR
     return 0                                                                    ' nothing transferred, so zero is the true count
 
-  ' A raw write while mounted is a write of the session, as in writeSector(). The blocks
+  ' A raw write while mounted is a write of the session, as in storeSector(). The blocks
   ' come from the caller's buffer, so none of the driver's buffers is in flight.
   if count > 0 AND vol_mark_pending
     markVolumeDirty(BUF_DATA, start_sector)
@@ -18742,7 +18774,7 @@ PRI do_set_entry_size(p_path, size) : status | dir_sec, wr_status, rd_status
       status := rd_status
     else
       LONG[@dir_buf + entry_offset + DE_FILESIZE_OFFSET] := size
-      if (wr_status := writeSector(dir_sec, BUF_DIR)) < 0
+      if (wr_status := storeSector(dir_sec, BUF_DIR)) < 0
         status := wr_status
       else
         dirEntSetFileSize(@entry_buffer, size)          ' fileSize() describes the entry as the card now holds it
