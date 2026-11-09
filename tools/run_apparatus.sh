@@ -26,6 +26,8 @@
 #                   download nothing (no hardware is touched). Each command is echoed first
 #   --only          run only the .expect named NAME (its file name without .expect); repeatable
 #   --external      pass --external to run_test.sh (the external SD header)
+#   --usb-dump      pass -u to run_test.sh: pnut-term-ts also dumps the raw USB bytes, below its
+#                   text decoding, so a run that emits non-text bytes keeps them exactly
 # Each run's run_test.sh console is kept in logs/run_apparatus_<timestamp>/<NAME>.console.
 # Exit: 0 every run matched its .expect and no twin is missing (--compile-only: every build
 #       compiled and no twin is missing); 1 a mismatch, a missing .expect or (--compile-only) a
@@ -51,6 +53,7 @@ APP_REL="../src/regression-tests/apparatus"           # relative to tools/, as r
 LIST_ONLY=false
 COMPILE_ONLY=false
 EXTERNAL=false
+USB_DUMP=false
 ONLY=()
 
 while [[ $# -gt 0 ]]; do
@@ -61,7 +64,8 @@ while [[ $# -gt 0 ]]; do
             if [[ -z "${2:-}" ]]; then echo "run_apparatus: --only needs a name" >&2; exit 2; fi
             ONLY+=("$2"); shift 2 ;;
         --external)     EXTERNAL=true; shift ;;
-        -h|--help)      sed -n '2,35p' "$0"; exit 0 ;;
+        --usb-dump)     USB_DUMP=true; shift ;;
+        -h|--help)      sed -n '2,37p' "$0"; exit 0 ;;
         *)              echo "run_apparatus: unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -182,6 +186,9 @@ for exp in "$APP_REL"/*.expect; do
     done
     if [[ "$EXTERNAL" == true ]]; then
         cmd+=(--external)
+    fi
+    if [[ "$USB_DUMP" == true ]]; then
+        cmd+=(-u)
     fi
     if [[ "$COMPILE_ONLY" == true ]]; then
         echo "build $name (the compile step of: ${cmd[*]})"
