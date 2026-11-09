@@ -1338,7 +1338,7 @@ DAT  ' ---- Singleton Control ----
         cmd13_pre_capture                       BYTE    0[7]                     ' MISO bytes received DURING CMD13 command transmission (full-duplex)
 #endif
         cmd13_capture                           BYTE    0[8]                     ' Raw bytes post-command: NCR gap $FFs, R1, STATUS, extra bytes
-        cmd13_capture_len                       BYTE    0                        ' Position of first non-$FF byte in cmd13_capture (NCR gap length)
+        cmd13_capture_len                       BYTE    0                        ' Bytes received through R1 (R1's index + 1, at most 8): the STATUS byte's index in cmd13_capture
 
         ' PARAMETER BLOCK - Communication between API and worker cog
         pb_cmd                                  LONG    0                        ' Command (0 = idle/done)
@@ -1350,6 +1350,13 @@ DAT  ' ---- Singleton Control ----
         pb_param3                               LONG    0                        ' Parameter 3
         pb_data0                                LONG    0                        ' Result data 0 (handle, count, etc.)
         pb_data1                                LONG    0                        ' Result data 1
+
+        ' The worker's own copy of a command's parameters, taken at dispatch. A command that
+        ' uses a parameter after card I/O reads it here, so the mailbox can never change it
+        ' mid-command. Worker cog only, and the dispatch never re-enters, so one copy serves.
+        cmd_param0                              LONG    0
+        cmd_param1                              LONG    0
+        cmd_param2                              LONG    0
 
         ' WORKER LOOP STATE (idle flush + clock tick)
         idle_timer                              LONG    0                        ' getct() at last command completion
@@ -1570,9 +1577,9 @@ DAT  ' ---- Singleton Control ----
         ' h_sector and serves the buffer without loading it. The range walks over the tags
         ' (refreshHandleBuffers(), reloadHandleBuffers()) skip an empty tag, so a range ending at
         ' $FFFF_FFFF does not copy into, or read the card for, a handle that holds nothing.
-        dir_sec_in_buf                          LONG    0                        ' Directory sector currently in dir_buf
-        fat_sec_in_buf                          LONG    0                        ' FAT sector currently in fat_buf
-        sec_in_buf                              LONG    0                        ' Data sector currently in buf
+        dir_sec_in_buf                          LONG    -1                       ' Directory sector currently in dir_buf
+        fat_sec_in_buf                          LONG    -1                       ' FAT sector currently in fat_buf
+        sec_in_buf                              LONG    -1                       ' Data sector currently in buf
         bit_delay                               LONG    0                        ' SPI bit delay
         hcs                                     LONG    0                        ' High capacity support flag
         fsinfo_sec                              LONG    0                        ' FSInfo sector number
@@ -1839,7 +1846,7 @@ DAT  ' ---- Singleton Control ----
         ' Each handle has its own buffer to eliminate thrashing when switching files
         ' Cost: 512 bytes per handle, but provides significant performance benefit
         h_buf                                   BYTE    0[SECTOR_SIZE * MAX_OPEN_FILES]  ' Per-handle sector buffers
-        h_buf_sector                            LONG    0[MAX_OPEN_FILES]        ' Sector currently in each buffer (-1 = invalid)
+        h_buf_sector                            LONG    -1[MAX_OPEN_FILES]       ' Sector currently in each buffer (-1 = none, from load onward: a raw write before the first mount must refresh nothing)
 #ifdef SD_INCLUDE_DEFRAG
         h_prealloc_end                          LONG    0[MAX_OPEN_FILES]        ' Last pre-allocated cluster (0 = normal handle)
 #endif
@@ -5014,12 +5021,12 @@ PUB getLastCMD13Error() : r2
 
 PUB getLastCMD13Capture(p_dest) : count
 '' Copy CMD13 raw byte stream capture to caller's buffer.
-'' Returns NCR gap length (position of first non-$FF byte).
+'' Returns the number of bytes received through R1 (the NCR gap plus R1 itself, at most 8).
 '' Buffer contains: NCR gap $FF bytes, R1 byte, STATUS byte, extra bytes.
 '' Caller must provide an 8-byte buffer.
 ''
 '' @param p_dest - Pointer to 8-byte destination buffer
-'' @returns count - NCR gap length (position of first non-$FF byte)
+'' @returns count - Bytes received through R1 (the NCR gap plus R1 itself, at most 8)
 
   bytemove(p_dest, @cmd13_capture, 8)
   count := cmd13_capture_len
@@ -5205,7 +5212,7 @@ PUB getLastCMD25DataResponse() : dresp
 PUB getLastCMD12R1() : r1
 '' Get last CMD12 R1 response - returns the R1 byte from the most recent sendStopTransmission().
 ''
-'' @returns r1 - R1 response byte (negative if timeout)
+'' @returns r1 - R1 response byte ($FF if no response arrived)
 
   r1 := last_cmd12_r1
 
@@ -5218,12 +5225,12 @@ PUB getLastCMD12Result() : code
 
 PUB getLastCMD12Capture(p_dest) : count
 '' Copy CMD12 raw byte stream capture to caller's buffer.
-'' Returns count of bytes before first non-$FF (NCR gap length).
+'' Returns the number of bytes received through R1 (the NCR gap plus R1 itself, at most 16).
 '' Buffer is 16 bytes: pre-R1 $FF padding, R1 byte, post-R1 bytes.
 '' Caller must provide a 16-byte buffer.
 ''
 '' @param p_dest - Pointer to 16-byte destination buffer
-'' @returns count - Position of first non-$FF byte (NCR gap length)
+'' @returns count - Bytes received through R1 (the NCR gap plus R1 itself, at most 16)
 
   bytemove(p_dest, @cmd12_capture, 16)
   count := cmd12_capture_len
@@ -6811,45 +6818,31 @@ PUB debugDumpRootDir() | sec, idx, p_entry, local_buf[128]
       else
         DEBUG[CH_DIR]("  Entry ", udec_(idx), ": [", lstr_(p_entry, SFN_TOTAL_LEN), "] attr=", uhex_byte_(BYTE[p_entry+DE_ATTR_OFFSET]), " clus=", udec_(WORD[p_entry+DE_CLUS_LO_OFFSET] | (WORD[p_entry+DE_CLUS_HI_OFFSET] << 16)))
 
-PUB displaySector() | address, char, ascii_ptr, idx
+PUB displaySector()
 '' Display sector in buffer - prints hex dump with ASCII representation.
-''
-' @local address - Current byte offset in buffer
-' @local char - Current character being processed
-' @local ascii_ptr - Pointer to ASCII representation string
-' @local idx - Loop counter
+'' Reads the worker's sector buffer from the calling cog, so a command in progress on
+'' another cog can change the bytes while they print.
 
-  ascii_ptr := string("0123456789ABCDEF")
-  repeat address from 0 TO (SECTOR_SIZE - 16) step 16   ' 32 rows -- the final row covers bytes 496..511
-    repeat idx from 0 TO 15
-      case char := (buf[address + idx])
-        $20..$7E: BYTE[ascii_ptr + idx] := char
-        other:
-          if char == 0
-            BYTE[ascii_ptr + idx] := "."
-          else
-            BYTE[ascii_ptr + idx] := char // 26 + "a"
-    DEBUG[CH_SECTOR](uhex_word_(address),uhex_byte_array_(@buf + address,8),"-",uhex_byte_array_(@buf + address + 8,8)," | ",lstr_(ascii_ptr,16))
+  showSector(@buf)
 
-PUB displayEntry() | address, char, ascii_ptr, idx
+PUB displayEntry() | address, char, idx, BYTE ascii[16]
 '' Display directory entry - prints hex dump of entry_buffer with ASCII representation.
 ''
 ' @local address - Current byte offset in entry
 ' @local char - Current character being processed
-' @local ascii_ptr - Pointer to ASCII representation string
 ' @local idx - Loop counter
+' @local ascii - The row's ASCII column
 
-  ascii_ptr := string("0123456789ABCDEF")
   repeat address from 0 TO 31 step 16
     repeat idx from 0 TO 15
       case char := (BYTE[@entry_buffer][address + idx])
-        $20..$7E: BYTE[ascii_ptr + idx] := char
+        $20..$7E: ascii[idx] := char
         other:
           if char == 0
-            BYTE[ascii_ptr + idx] := "."
+            ascii[idx] := "."
           else
-            BYTE[ascii_ptr + idx] := char // 26 + "a"
-    DEBUG[CH_RECOVER](uhex_word_(address),uhex_byte_array_(@entry_buffer + address,8),"-",uhex_byte_array_(@entry_buffer + address + 8,8)," | ",lstr_(ascii_ptr,16))
+            ascii[idx] := char // 26 + "a"
+    DEBUG[CH_RECOVER](uhex_word_(address),uhex_byte_array_(@entry_buffer + address,8),"-",uhex_byte_array_(@entry_buffer + address + 8,8)," | ",lstr_(@ascii,16))
 
 PUB displayFAT(cluster) | fat_sector, local_buf[128]
 '' Display FAT sector containing cluster number - reads and displays FAT entries.
@@ -6863,8 +6856,7 @@ PUB displayFAT(cluster) | fat_sector, local_buf[128]
   if send_command(CMD_READ_SECTOR_RAW, fat_sector, @local_buf, 0, 0) <> SUCCESS
     DEBUG[CH_SECTOR]("  [displayFAT] Read FAILED for sector ", udec_(fat_sector))
   else
-    bytemove(@buf, @local_buf, SECTOR_SIZE)             ' Copy to buf for displaySector()
-    displaySector()
+    showSector(@local_buf)
 
 #endif                                                  ' SD_INCLUDE_DEBUG
 
@@ -6888,6 +6880,8 @@ PUB debugZeroRootSector() : status
 '' This needs SD_INCLUDE_TEST_HOOKS, which SD_INCLUDE_DEBUG deliberately does NOT
 '' imply. A debug build is a legitimate thing to ship; a build that can destroy the
 '' root directory on request is not - see the header note.
+''
+'' Refused with E_NOT_MOUNTED unless a filesystem is mounted.
 ''
 '' Exactly what it does, and does not do:
 ''   - Zeroes ONLY root_sec, the first root-directory sector (16 entries).
@@ -7001,6 +6995,30 @@ PUB setTestEntrySize(p_path, size) : status
 CON ' ---- Worker Infrastructure ----
 
 #ifdef SD_INCLUDE_DEBUG
+
+#ifdef SD_INCLUDE_DEBUG
+PRI showSector(pSector) | address, char, idx, BYTE ascii[16]
+' Print one sector as a hex dump with an ASCII column. The ASCII column is built in this
+' call's own bytes, so two cogs can print at once and nothing is written to shared memory.
+'
+' @param pSector - The 512 bytes to print
+' @local address - Current byte offset in the sector
+' @local char - Current character being processed
+' @local idx - Loop counter
+' @local ascii - The row's ASCII column
+
+  repeat address from 0 TO (SECTOR_SIZE - 16) step 16   ' 32 rows -- the final row covers bytes 496..511
+    repeat idx from 0 TO 15
+      case char := BYTE[pSector][address + idx]
+        $20..$7E: ascii[idx] := char
+        other:
+          if char == 0
+            ascii[idx] := "."
+          else
+            ascii[idx] := char // 26 + "a"
+    DEBUG[CH_SECTOR](uhex_word_(address),uhex_byte_array_(pSector + address,8),"-",uhex_byte_array_(pSector + address + 8,8)," | ",lstr_(@ascii,16))
+
+#endif                                                  ' SD_INCLUDE_DEBUG
 
 PRI recompute_clock_state() | half_period
 ' Recompute host-side sysclk-dependent state against the new
@@ -7126,6 +7144,7 @@ PRI fs_worker() | cur_cmd, wr_status, slot
         next                                                                    ' Skip to next command
 
     ' Dispatch command
+    longmove(@cmd_param0, @pb_param0, 3)
     case cur_cmd
       CMD_MOUNT:
         pb_status := do_mount()
@@ -7181,11 +7200,16 @@ PRI fs_worker() | cur_cmd, wr_status, slot
         ' TEST: Zero the FIRST root-directory sector only. Later root sectors are
         ' untouched and the erased entries' cluster chains are NOT freed -- see
         ' debugZeroRootSector() for the full contract.
-        bytefill(@buf, 0, SECTOR_SIZE)                                          ' Zero the buffer
-        wr_status := writeSector(root_sec, BUF_DATA)                            ' Write to root directory
-        if wr_status == SUCCESS
-          dir_sec_in_buf := -1                                                  ' Invalidate cache
-        pb_status := wr_status                                                  ' the real code, not a flattened one
+        ' Unmounted, root_sec is 0 and this would zero LBA 0, the card's MBR.
+        if driver_mode <> MODE_FILESYSTEM
+          pb_status := E_NOT_MOUNTED
+        else
+          sec_in_buf := -1                                                      ' buf stops holding the tagged sector here
+          bytefill(@buf, 0, SECTOR_SIZE)                                        ' Zero the buffer
+          wr_status := writeSector(root_sec, BUF_DATA)                          ' Write to root directory
+          if wr_status == SUCCESS
+            dir_sec_in_buf := -1                                                ' Invalidate cache
+          pb_status := wr_status                                                ' the real code, not a flattened one
 
       CMD_DEBUG_ERASE_BLOCK:
         ' TEST: Erase one erase-block-sized region starting at param0
@@ -7209,7 +7233,7 @@ PRI fs_worker() | cur_cmd, wr_status, slot
         sec_in_buf := -1                                                        ' Force re-read
         pb_status := readSector(pb_param0, BUF_DATA)                            ' pass through the actual error code (E_TIMEOUT/E_BAD_RESPONSE/E_CRC_ERROR/E_IO_ERROR)
         if pb_status == SUCCESS
-          bytemove(pb_param1, @buf, SECTOR_SIZE)
+          bytemove(cmd_param1, @buf, SECTOR_SIZE)
 
 #ifdef SD_INCLUDE_RAW
       CMD_READ_SECTORS:
@@ -7218,7 +7242,7 @@ PRI fs_worker() | cur_cmd, wr_status, slot
         ' failure, see lastRawSectorCount() for how many validated", and an
         ' unconditional SUCCESS here would make a detected CRC mismatch
         ' indistinguishable from a clean read.
-        pb_data0 := readSectors(pb_param0, pb_param1, pb_param2)
+        pb_data0 := readSectors(cmd_param0, cmd_param1, cmd_param2)
         ' *** THE STATUS COMES FROM THE FAILURE PATH, NOT FROM THE COUNT. *** Inferring it
         ' from `pb_data0 == pb_param1` holds only while EVERY failure also shortens the
         ' count. A failure that keeps the count (a CMD13 branch that reports a fault after
@@ -7226,10 +7250,10 @@ PRI fs_worker() | cur_cmd, wr_status, slot
         ' fault -- the exact shape of the CMD_WRITE_SECTORS hazard one arm below.
         ' The count and the reason are two channels, so they are read from two places.
         pb_status := cmd18FailStatus()
-        if pb_status == SUCCESS AND pb_data0 <> pb_param1
+        if pb_status == SUCCESS AND pb_data0 <> cmd_param1
           pb_status := E_IO_ERROR                                               ' short count with no recorded path -- still a failure
         if pb_status < 0
-          noteIoFailure(pb_param0 + pb_data0)                                   ' the first sector that did not validate
+          noteIoFailure(cmd_param0 + pb_data0)                                  ' the first sector that did not validate
 
       CMD_WRITE_SECTORS:
         ' *** THIS ARM MUST NOT HARDCODE SUCCESS FOR A MULTI-BLOCK WRITE. *** send_command
@@ -7239,14 +7263,15 @@ PRI fs_worker() | cur_cmd, wr_status, slot
         ' ask ERROR() on a count short of what was asked; ERROR() must not say the write was fine.
         ' It is the twin of the CMD_READ_SECTORS arm, whose comment four arms up names the
         ' mechanism: converting a detectable failure into a reported success.
-        pb_data0 := writeSectors(pb_param0, pb_param1, pb_param2)
-        if pb_data0 == pb_param1
+        pb_data0 := writeSectors(cmd_param0, cmd_param1, cmd_param2)
+        if pb_data0 == cmd_param1
           pb_status := SUCCESS
         else
           pb_status := cmd25FailStatus()
-          noteIoFailure(pb_param0 + pb_data0)                                   ' the first sector not written; a refusal below the volume is not one of its sectors
+          noteIoFailure(cmd_param0 + pb_data0)                                 ' the first sector not written; a refusal below the volume is not one of its sectors
 
       CMD_WRITE_SECTOR_RAW:
+        sec_in_buf := -1                                                        ' buf stops holding the tagged sector here, whether or not the write below is refused
         bytemove(@buf, pb_param1, SECTOR_SIZE)
         DEBUG[CH_SECTOR]("  [WRITE_RAW] after bytemove: buf[0..3]=", uhex_byte_(buf[0]), " ", uhex_byte_(buf[1]), " ", uhex_byte_(buf[2]), " ", uhex_byte_(buf[3]), " sig=", uhex_word_(WORD[@buf + BOOT_SIG_OFFSET]))
         ' Set and cleared around the ONE call, never left standing: writeSector() cannot
@@ -7288,7 +7313,7 @@ PRI fs_worker() | cur_cmd, wr_status, slot
         ' ceiling, which is the mode the card is now actually in.
         if hs_mode_active
           applyDefaultSpeedMode()
-        applySPISpeed(clampUserSpeed(pb_param0))
+        applySPISpeed(clampUserSpeed(cmd_param0))
         pb_data0 := spi_freq
         pb_status := SUCCESS
 #endif
@@ -7596,8 +7621,15 @@ PRI send_command(op_cmd, p0, p1, p2, p3) : status
     ' Issue command (triggers worker)
     pb_cmd := op_cmd
 
-    ' Wait for completion using WAITATN (efficient sleep)
-    WAITATN()
+    ' Wait for completion using WAITATN (efficient sleep). An attention means "look", not
+    ' "done": the worker clears pb_cmd before it signals, so the command is finished only when
+    ' pb_cmd reads CMD_NONE. A stale or stray attention therefore costs one more wait. It can
+    ' never release the caller while the worker still reads this command's parameters; a
+    ' released caller's next command would rewrite them (CMD_READ_SECTOR_RAW reads its
+    ' destination pointer after the card I/O).
+    repeat
+      WAITATN()
+    until pb_cmd == CMD_NONE
 
     ' Get result
     status := pb_status
@@ -17066,7 +17098,7 @@ PRI sendStopTransmission() : status | resp, idx, timeout
       cmd12_capture[idx] := resp
       idx++
     if resp <> $FF AND resp <> RX_EXPIRED               ' an expired receive is not CMD12's R1: keep waiting
-      cmd12_capture_len := idx                          ' Record position of first non-$FF
+      cmd12_capture_len := idx                          ' Bytes received through R1
       last_cmd12_r1 := resp
       quit
     if GETMS() - timeout > 0
