@@ -882,7 +882,7 @@ All LFN test files follow the established pattern:
 
 ```spin2
 CON
-    _CLKFREQ = 350_000_000
+    _CLKFREQ = 320_000_000
     SD_CS = 60, SD_MOSI = 59, SD_MISO = 58, SD_SCK = 61
 
 #ifdef __SPINTOOLS__

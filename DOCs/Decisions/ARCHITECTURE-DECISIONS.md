@@ -195,7 +195,7 @@ How do caller cogs communicate with the worker cog?
 
 **COGATN is a hardware interrupt mechanism.** The caller cog truly sleeps—no instructions execute, no hub bandwidth consumed—until the worker sends attention.
 
-**Important nuance**: WAITATN is zero-*resource*-cost (no hub bandwidth, no power) but 100%-*opportunity*-cost. The sleeping cog is a fully independent 350 MHz processor doing absolutely nothing. For a 5ms SD write, that's 1.75 million wasted cycles on the calling cog. This is acceptable when the caller has nothing else to do. When the caller needs to keep running (sensor polling, control loops, display updates), the non-blocking file I/O API (see `PLAN-NONBLOCKING-FILE-IO`) provides an alternative that lets the caller cog continue at full speed while the worker handles the SD operation.
+**Important nuance**: WAITATN is zero-*resource*-cost (no hub bandwidth, no power) but 100%-*opportunity*-cost. The sleeping cog is a fully independent 320 MHz processor doing absolutely nothing. For a 5ms SD write, that's 1.6 million wasted cycles on the calling cog. This is acceptable when the caller has nothing else to do. When the caller needs to keep running (sensor polling, control loops, display updates), the non-blocking file I/O API (see `PLAN-NONBLOCKING-FILE-IO`) provides an alternative that lets the caller cog continue at full speed while the worker handles the SD operation.
 
 ### The Protocol
 
@@ -995,7 +995,7 @@ Caller:     [WAITATN - sleeping - - - - - - - - ][wake][compute ][pb_cmd→]
                                                         2ms work
 ```
 
-The caller is sleeping for the ENTIRE duration: SPI transfer (0.5ms) + card busy (5ms) + CMD13 (0.5ms) = **6ms blocked**. That's **2.1 million wasted cycles** on the calling cog at 350 MHz — a fully independent processor doing absolutely nothing while the worker waits for the card to finish programming. Only after the worker signals COGATN does the caller wake and do its 2ms of computation. Then it issues the next command.
+The caller is sleeping for the ENTIRE duration: SPI transfer (0.5ms) + card busy (5ms) + CMD13 (0.5ms) = **6ms blocked**. That's **1.9 million wasted cycles** on the calling cog at 320 MHz — a fully independent processor doing absolutely nothing while the worker waits for the card to finish programming. Only after the worker signals COGATN does the caller wake and do its 2ms of computation. Then it issues the next command.
 
 **Total cycle time: 8.1ms** (6ms blocked + 2ms compute + 0.1ms lock/param overhead)
 
@@ -1258,7 +1258,7 @@ The only point where a COG experiences timing variability is hub access, arbitra
 
 **Every decision in this document should be evaluated against these truths:**
 
-1. **Each COG runs at full speed unless it voluntarily waits.** Every cycle a cog spends sleeping on WAITATN or spinning on locktry is a cycle of a full-speed processor doing nothing. At 350 MHz, a 5ms SD write wastes 1.75 million cycles on the calling cog.
+1. **Each COG runs at full speed unless it voluntarily waits.** Every cycle a cog spends sleeping on WAITATN or spinning on locktry is a cycle of a full-speed processor doing nothing. At 320 MHz, a 5ms SD write wastes 1.6 million cycles on the calling cog.
 
 2. **Smart pins first.** Each I/O pin has an autonomous processor with 32 operating modes. SPI protocols should run in smart pin hardware, not bit-banged in a COG. This is why our SPI uses `P_SYNC_TX`/`P_SYNC_RX`/`P_TRANSITION` and why regression to byte loops is forbidden.
 

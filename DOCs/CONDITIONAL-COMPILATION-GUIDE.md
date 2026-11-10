@@ -222,7 +222,7 @@ PUB data_logger() | handle, status, bytes
         ' Start the write — returns immediately
         sd.startWriteHandle(handle, @sensor_buf, 512)
 
-        ' Cog keeps running at full 350 MHz while SD card writes
+        ' Cog keeps running at full 320 MHz while SD card writes
         repeat
             process_control_loop()
             update_display()
@@ -292,7 +292,7 @@ If you only need to compile with pnut-ts (the primary compiler for this project)
 
 ```spin2
 CON
-    _CLKFREQ = 350_000_000
+    _CLKFREQ = 320_000_000
     SD_CS = 60, SD_MOSI = 59, SD_MISO = 58, SD_SCK = 61
 
 ' Enable raw sector access and debug diagnostics
@@ -566,7 +566,7 @@ Your top-level application file has its **own** `DEBUG_DISABLE` setting, indepen
 
 ```spin2
 CON
-    _CLKFREQ = 350_000_000
+    _CLKFREQ = 320_000_000
     DEBUG_DISABLE = 0              ' Enable debug output in this file
 
 OBJ
@@ -665,7 +665,7 @@ Any 3 channels combined stay under the 255-record limit. Remember to restore `DE
 
 ```spin2
 CON
-    _CLKFREQ = 350_000_000
+    _CLKFREQ = 320_000_000
     SD_CS = 60, SD_MOSI = 59, SD_MISO = 58, SD_SCK = 61
 
 OBJ

@@ -2,7 +2,7 @@
 
 ## Motivating Principle: Cog Independence
 
-Each P2 cog is a fully independent 350 MHz processor. A cog is NEVER slowed by other cogs — it runs at full speed unless it **voluntarily waits** on a shared resource. This means idle cog cycles are genuinely wasted — they don't benefit any other cog. A cog polling `pb_cmd` in a tight loop is a 350 MHz processor burning millions of cycles per millisecond for zero useful output.
+Each P2 cog is a fully independent 320 MHz processor. A cog is NEVER slowed by other cogs — it runs at full speed unless it **voluntarily waits** on a shared resource. This means idle cog cycles are genuinely wasted — they don't benefit any other cog. A cog polling `pb_cmd` in a tight loop is a 320 MHz processor burning millions of cycles per millisecond for zero useful output.
 
 ## Problem Statement
 
@@ -13,7 +13,7 @@ The SD driver's worker cog is a dedicated hardware resource (one of eight P2 cog
 repeat until (cur_cmd := pb_cmd) <> CMD_NONE
 ```
 
-This burns 100% of a 350 MHz processor on hub RAM polling. Between filesystem operations — which take milliseconds each and may be separated by seconds or minutes — the cog does nothing useful. Because cogs are independent, these wasted cycles cannot benefit any other cog. They are simply gone.
+This burns 100% of a 320 MHz processor on hub RAM polling. Between filesystem operations — which take milliseconds each and may be separated by seconds or minutes — the cog does nothing useful. Because cogs are independent, these wasted cycles cannot benefit any other cog. They are simply gone.
 
 With only 8 cogs available, dedicating one exclusively to filesystem operations that occupy <1% of its time is a significant resource cost. If a caller cog needs periodic sensor polling or LED heartbeat, it must either do that work itself (consuming its own cycles) or dedicate yet another cog. The worker's idle cycles could absorb that work instead — freeing the caller cog to focus on its primary task at full speed.
 
@@ -371,7 +371,7 @@ PUB registerIdleTask(p_method, user_param) : task_id
 '' The driver handles all scheduling internally via a trampoline wrapper.
 ''
 '' RULES:
-''   1. Must return within MAX_IDLE_TASK_CYCLES (default 1ms at 350 MHz)
+''   1. Must return within MAX_IDLE_TASK_CYCLES (default 1ms at 320 MHz)
 ''   2. Must not call any SD driver API methods (would deadlock — the lock is not held)
 ''   3. Must not touch SPI pins (worker cog owns them)
 ''   4. May read/write hub RAM freely
@@ -556,7 +556,7 @@ When `registerIdleTask()` is called, the driver executes the method **once** as 
 
 ```spin2
 CON
-  MAX_IDLE_TASK_CYCLES = 350_000    ' 1ms at 350 MHz — configurable
+  MAX_IDLE_TASK_CYCLES = 320_000    ' 1ms at 320 MHz — configurable
   E_TASK_TOO_SLOW      = -96
 
 PRI do_register_idle_task() | p_method, param, start_ct, elapsed
@@ -616,7 +616,7 @@ One violation and the method is deregistered. This is strict, but correct — a 
 
 3. **Cannot abort mid-execution**: Spin2 cooperative TASK has no preemption. Once a method is called, it runs to completion. CT events can detect elapsed time but cannot interrupt — they're polled, not vectored. The only mitigation is the "return quickly" contract and the post-hoc deregistration.
 
-4. **GETCT wraparound**: At 350 MHz, the 32-bit counter wraps every ~12.3 seconds. A method that runs for more than 12 seconds would produce a small elapsed value, evading detection. This is not a real concern — a 12-second method would have been caught as a 12-second stall long before wraparound matters.
+4. **GETCT wraparound**: At 320 MHz, the 32-bit counter wraps every ~13.4 seconds. A method that runs for more than 13 seconds would produce a small elapsed value, evading detection. This is not a real concern — a 13-second method would have been caught as a 13-second stall long before wraparound matters.
 
 ---
 
@@ -693,6 +693,6 @@ sd.registerIdleTask(@compute_crc_chunk, @work_context)
 
 6. **TASK upgrade path**: The trampoline pattern means the user-facing API is identical regardless of internal dispatch mechanism. If TASK features are later needed for persistent-state background work, the existing `registerIdleTask` API doesn't change — only the driver's internal trampoline is swapped. A separate `registerIdleSpinTask(@method, @stack, stack_size, param)` could be added alongside for TASK-based registration, but only when a concrete use case demands it.
 
-7. **MAX_IDLE_TASK_CYCLES tuning**: Default 350,000 cycles (1ms at 350 MHz). Should this be user-configurable? A `setIdleTaskBudget(cycles)` method would let the user trade filesystem latency for more generous background work budgets. Recommend: hardcoded for v1, configurable if demand arises.
+7. **MAX_IDLE_TASK_CYCLES tuning**: Default 320,000 cycles (1ms at 320 MHz). Should this be user-configurable? A `setIdleTaskBudget(cycles)` method would let the user trade filesystem latency for more generous background work budgets. Recommend: hardcoded for v1, configurable if demand arises.
 
 8. **Should the caller be notified of runtime deregistration?** When a method is deregistered for exceeding its time budget at runtime, the caller currently has no notification — the method simply stops being called. Options: (a) status flag per slot that the caller can poll, (b) increment a violation counter readable via `getIdleTaskViolations()`, (c) documentation only ("if your method stops being called, it was too slow"). Recommend: (b) — a single counter is cheap and debuggable.

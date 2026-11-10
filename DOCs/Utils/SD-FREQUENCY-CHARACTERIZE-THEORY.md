@@ -4,7 +4,7 @@
 
 ## Overview
 
-This utility sweeps the P2 system clock from 200 MHz to 350 MHz and runs a
+This utility sweeps the P2 system clock from 200 MHz to 320 MHz (the documented maximum) and runs a
 write/read/verify test at each frequency. Its job is to answer: at which sysclk
 frequencies does the SD driver hold up, and which failures are about the **chip
 clock** versus failures about the **SPI clock**?
@@ -67,11 +67,11 @@ Earlier versions of the table interleaved frequency points (320, 310, 305,
 made the result table hard to read and made the boundary-detection logic fail
 to identify pass-fail transitions cleanly.
 
-Frequencies are now stored ascending 200 -> 350 MHz, with every step the test
-wants to characterize:
+Frequencies are now stored ascending 200 -> 320 MHz, with every step the test
+wants to characterize (the sweep never goes above the 320 MHz maximum):
 
 ```
-200, 220, 240, 250, 255, 260, 270, 280, 290, 295, 300, 305, 310, 320, 330, 340, 350
+200, 220, 240, 250, 255, 260, 270, 280, 290, 295, 300, 305, 310, 320
 ```
 
 Boundaries come from the natural transitions in the half-period table (where
@@ -91,8 +91,8 @@ Each pass anchors at 200 MHz boot before sweeping. 200 MHz is:
 - A safe SPI ceiling: `hp = 4` -> SPI = 25 MHz, in spec for any modern SD
   card.
 
-If the test booted at the *highest* frequency it intended to test (350 MHz),
-a chip that can't run reliably at 350 MHz would never reach the rest of the
+If the test booted at the *highest* frequency it intended to test (320 MHz),
+a chip that can't run reliably at 320 MHz would never reach the rest of the
 sweep.
 
 ## CLKMODE Encoding
@@ -147,7 +147,7 @@ For all entries this utility uses CC=%10 (15pF, 20 MHz crystal) and SS=%11
 
 Each entry chooses XDIV and XMUL so that `VCO = 20 MHz / XDIV * XMUL` equals
 the target frequency, with PPPP = /1. This keeps VCO at or below the P2's
-~350 MHz absolute max so the PLL stays within spec at every test point.
+documented 320 MHz maximum so the PLL stays within spec at every test point.
 Examples:
 
 | Target | XDIV | XMUL | VCO    | Post |
@@ -156,7 +156,6 @@ Examples:
 | 250    | 2    | 25   | 250    | /1   |
 | 305    | 4    | 61   | 305    | /1   |
 | 320    | 1    | 16   | 320    | /1   |
-| 350    | 2    | 35   | 350    | /1   |
 
 Avoiding "VCO = 2x target with /2 post-divide" (which would put VCO at
 600+ MHz for 300+ MHz targets) is what kept the original buggy code from
@@ -169,7 +168,7 @@ rebases its baud divisor against `_CLKFREQ` at compile time; if the baud
 calculation drifts when sysclk changes mid-test (because of compiler heuristics
 about debug timing), debug output becomes unreadable garbage. Locking the
 target baud explicitly tells the runtime to compute the divisor against
-current sysclk at every output and keeps the log readable across all 17
+current sysclk at every output and keeps the log readable across all 14
 frequencies.
 
 ## What "PASS" and "FAIL" Mean
@@ -207,7 +206,7 @@ threshold," which is a property of the card, not the driver.
 
 ## Relationship to the Regression Suite
 
-The regression suite mounts at 350 MHz and runs there - which is the Mode B
+The regression suite mounts at 320 MHz and runs there - which is the Mode B
 pattern (or, equivalently, "Mode A with the boot mount already at the right
 hp"). It passes because every frequency in that scenario gets the correct
 SPI hp from the start. This utility's Mode B columns confirm the regression

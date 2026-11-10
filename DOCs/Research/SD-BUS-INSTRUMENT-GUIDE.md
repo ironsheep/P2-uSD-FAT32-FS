@@ -94,7 +94,7 @@ of identical size.
 | `-D WRONG_BASE` | Captures at base 40 (P40..P47), where nothing of ours lives. **The detection path must fail here.** A pass means every green result is vacuous. |
 | `-D G9_COUNTER` | **No capture.** A silicon edge counter on P52 reading P51, plus a control on P53 reading P50. A cross-check on a mechanism that is not the streamer. |
 | `-D HARNESS_CONTINUITY` | **No card seated, no capture, no card operation of any kind.** Drives each bus pin one at a time and asserts that exactly the mapped landing pad follows. See §3.6. |
-| `-D SYSCLK_200/250/300` | System clock axis; default is 350 MHz. |
+| `-D SYSCLK_200/250/300` | System clock axis; default is 320 MHz. |
 | `-D FSPI_12M5/6M25/400K` | SPI-frequency axis at fixed system clock. **Structure only** — see §1.7. |
 | `-D ARM_CS2` / `-D ARM_CS3` | Arm on the 2nd / 3rd chip-select fall instead of the 1st. |
 | `-D NO_WARMUP` | Do not discard a first read after card init. |
@@ -167,10 +167,10 @@ Three details in that sequence carry their own reasoning:
 the streamer's documented ceiling. There is no capture rate to improve. The levers are depth and
 channel count:
 
-| Mode | Packing | Buffer | Samples | Window at 350 MHz |
+| Mode | Packing | Buffer | Samples | Window at 320 MHz |
 |---|---|---|---|---|
-| 8-pin (production) | 1 byte/sample | 224 KB | 229,376 | 655 µs |
-| 16-pin (certification) | 2 bytes/sample | 288 KB | 147,456 | 421 µs |
+| 8-pin (production) | 1 byte/sample | 224 KB | 229,376 | 717 µs |
+| 16-pin (certification) | 2 bytes/sample | 288 KB | 147,456 | 461 µs |
 
 **The two buffers differ on purpose.** The 16-pin arm never reduces its capture — the reducer is a
 byte reducer and 16-pin packs two bytes per sample, so the capture cog skips reduction and the arm
@@ -180,10 +180,10 @@ only remaining reader — and the capture buffer takes the released 62 KB. That 
 arrays rather than new hub demand, and it buys the certification window 28 % more depth. The 8-pin
 arm cannot make the same trade: its reducer runs, and every analyser downstream walks the events.
 
-A whole 512-byte sector read is about 218,000 system clocks at 350 MHz, so **one 8-pin window
+A whole 512-byte sector read is about 218,000 system clocks (681 µs at 320 MHz), so **one 8-pin window
 holds the entire transaction** and every regime change lands inside it. The 16-pin window is about
 two thirds of one, which is what a within-capture stub differential needs and all it claims. A
-whole *write* does not fit and never will: five milliseconds of programming busy is 1,750,000
+whole *write* does not fit and never will: five milliseconds of programming busy is 1,600,000
 system clocks, more than three times hub RAM. The write arm captures command through
 data-response and as much busy as fits, and says so.
 
@@ -256,7 +256,7 @@ A procedure with no stated failure mode is decoration. Each row below is a check
 | Startup self-test, continuity arm | The verdict evaluator classifies hand-built OPEN / SWAP / SHORT / STUCK vectors correctly | *"CONTINUITY SELF-TEST FAILED"* and the arm refuses to run. An inverted comparison otherwise passes a green bench run in silence. |
 | **G1** — reproduce the known answer | 4,736 SCK rises between the CS fall and the CS rise, for one 512-byte sector read | Any other count. Either the channel map is wrong, the window is misplaced, or the transaction genuinely differs. **Not yet run on this rig.** |
 | **G2** — stub transparency | `-D HARNESS_CONTINUITY`, empty socket: four PASS verdicts plus an OPEN on the negative control | Any verdict other than PASS on a real stub, or anything other than OPEN on the control. See §3.6. **Not yet run.** |
-| **G3** — mirror ≡ direct | **Closed, in two halves.** *Completeness* is served by smart-pin counters observing the source pins through the input selector, compared against the mirrors' captured edge counts — a standing check on every capture, not a one-off. *Delay* is closed by arithmetic: a 4-inch stub is ~500–600 ps one way against a 2.857 ns sysclk at 350 MHz, which is 0.21 samples, and it is common-mode across four matched stubs so it cancels in every differential | A source-versus-mirror edge-count disagreement on any channel. |
+| **G3** — mirror ≡ direct | **Closed, in two halves.** *Completeness* is served by smart-pin counters observing the source pins through the input selector, compared against the mirrors' captured edge counts — a standing check on every capture, not a one-off. *Delay* is closed by arithmetic: a 4-inch stub is ~500–600 ps one way against a 3.125 ns sysclk at 320 MHz, which is 0.19 samples, and it is common-mode across four matched stubs so it cancels in every differential | A source-versus-mirror edge-count disagreement on any channel. |
 | **G4** — a wrong base must FAIL | `-D WRONG_BASE`: G1 must **fail** | G1 *passing* at base 40. Then every green result from this instrument is meaningless. **G4 is only interpretable if the no-flag arm passed from the same seating** — a broken instrument fails at every base. **Not yet run.** |
 | **G5** — decode round-trip | The expected command frame appears within the first 24 decoded bytes | *"the expected command frame … is NOT in the first 24 decoded bytes"* — either the channel map is wrong or the framing origin is not CS. **Not yet run.** |
 | **G6** — `XCONT` seamlessness | At every chunk boundary inside the located burst, the SCK half-period either side is still hp | A break in the SCK grid at a boundary; or *"NOT TESTABLE"* if no burst was located. **Not yet run.** |

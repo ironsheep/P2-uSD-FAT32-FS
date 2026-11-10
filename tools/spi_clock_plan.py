@@ -78,7 +78,7 @@ def pad_state(hp):
     return WRITE_PAD.get(hp, ("UNCHARTED", "no write-pad measurement exists at this hp"))
 
 
-def best_practical(limit_mhz=350):
+def best_practical(limit_mhz=320):
     """Best DEFAULT-rung sysclk that runs uncooled. Not the mathematical optimum.
 
     400 MHz would land both ceilings exactly (400 = 8*50 = 16*25, so 0 % waste), and it is
@@ -99,7 +99,7 @@ def table():
     bs, bf, bfh = best_practical()
     print("| sysclk | default rung | % ideal | HS rung | % ideal | hp def/HS | write pad @hp | leaving on the table |")
     print("|---|---|---:|---|---:|---|---|---|")
-    for s in range(100, 361, 10):
+    for s in range(100, 321, 10):
         sy = s * 1e6
         hpd, fd = rung(sy, DEFAULT_CEIL)
         hph, fh = rung(sy, HS_CEIL)

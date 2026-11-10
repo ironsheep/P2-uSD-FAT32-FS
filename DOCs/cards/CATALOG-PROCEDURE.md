@@ -516,22 +516,27 @@ Measure it to the raw tier and stop.
 
 ## Sysclk choices
 
-All tools default to a sysclk from the family "**350 MHz and lower**". When the
+All tools default to a sysclk from the family "**320 MHz and lower**" (320 MHz is
+the documented maximum system clock; tested clean to 340 MHz on two P2 boards, and
+at 350 MHz one of the two boards' hub RAM returned wrong bits, so 350 MHz is not
+supported). When the
 catalog procedure requires multiple sysclk runs of the same tool, at least one
 of those sysclks must yield an **exact 25 MHz SCK** so throughput numbers are
 directly comparable across cards.
 
 | Sysclk | Default `hp` at target=25 MHz | Actual SCK | Exact 25 MHz? |
 |---:|---:|---:|:---:|
-| 350 MHz | 7 | 25.000 MHz | **yes** |
 | 320 MHz | 7 | 22.857 MHz | no |
 | 300 MHz | 6 | 25.000 MHz | **yes** |
 | 270 MHz | 6 | 22.500 MHz | no |
 | 250 MHz | 5 | 25.000 MHz | **yes** |
 
-Established catalog convention is **350 + 250** for the benchmark sweep. Both
-land on exact 25 MHz SCK; the spread isolates command/overhead-dominated paths
-(visible at the low-sysclk run) from bus-bandwidth-dominated paths.
+Established catalog convention is **300 + 250** for the benchmark sweep. Both
+land on exact 25 MHz SCK; 300 MHz samples MISO on-edge (hp 6) and 250 MHz
+pre-edge (hp 5), so the pair covers both sampling modes, and the spread isolates
+command/overhead-dominated paths (visible at the low-sysclk run) from
+bus-bandwidth-dominated paths. Catalog rows taken before the 320 MHz maximum was
+set were taken at 350 + 250; those rows stay as recorded.
 
 ## Rule: record actual SPI clock when ≠ 25 MHz
 
@@ -545,10 +550,10 @@ and the actual SPI clock so throughput numbers stay comparable across cards.
 
 | Condition | Catalog notation |
 |---|---|
-| Both benchmark runs at SPI 25 MHz | `350+250` (bare — 25 MHz assumed) |
-| Benchmark detuned at one sysclk | `350@22M+250` (only the detuned row annotated) |
-| Both detuned | `350@22M+250@22M` |
-| Other SPI target | `350@<N>M+250@<N>M` |
+| Both benchmark runs at SPI 25 MHz | `300+250` (bare — 25 MHz assumed) |
+| Benchmark detuned at one sysclk | `300@22M+250` (only the detuned row annotated) |
+| Both detuned | `300@22M+250@22M` |
+| Other SPI target | `300@<N>M+250@<N>M` |
 
 This applies to:
 
@@ -574,7 +579,7 @@ the catalog conflates "slow card" with "card the driver had to detune."
 ./run_test.sh ../src/UTILS/SD_card_identify.spin2
 ```
 
-- Default sysclk: 350 MHz (lands on exact 25 MHz SCK; file-level constant, change if needed)
+- Default sysclk: 300 MHz (lands on exact 25 MHz SCK; file-level constant, change if needed)
 - Output: 3-line designator (CID/CSD/SCR-derived) — paste into `CARD-REFERENCE.md`
 - Also reports `getSPIFrequency()` (driver's settled operating SPI rate) and
   `cardWarnings()` (CW_NO_DATA_CRC for dummy-CRC cards, etc.)
@@ -585,7 +590,7 @@ the catalog conflates "slow card" with "card the driver had to detune."
 ./run_test.sh ../src/UTILS/SD_card_characterize.spin2 -t 90
 ```
 
-- Default sysclk: 350 MHz (lands on exact 25 MHz SCK; file-level constant)
+- Default sysclk: 300 MHz (lands on exact 25 MHz SCK; file-level constant)
 - Output: every CID/CSD/SCR/OCR/MBR/VBR field, marked `[USED]` or `[INFO]`
 - Ends with `END_CHARACTERIZATION` **and** `END_SESSION`, so the run exits cleanly
   as soon as it is done. If you see a red `TEST FAILED (Timeout)` on a completed
@@ -615,19 +620,19 @@ the catalog conflates "slow card" with "card the driver had to detune."
   request is flagged in place, and its numbers belong to the landed clock.
 - Read the `CATALOG-ROW: instr=random_access` lines, or harvest them.
 
-### 4. Performance benchmark — first sysclk (350 MHz)
+### 4. Performance benchmark — first sysclk (300 MHz)
 
 ```bash
 ./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -t 180
 ```
 
-- Default sysclk: 350 MHz
+- Default sysclk: 300 MHz (exact 25 MHz SCK)
 - Output: throughput for RAW single-sector, RAW multi-sector (CMD18/CMD25 at
   8/32/64 sectors), and FILE-LEVEL (handle API) at standard sizes
 - Capture the log; paste numbers into the card's per-card data sheet
 - **Read the `SPI Frequency:` line** in the log. If it's not 25_000 kHz,
   annotate the benchmark entry per the "Rule: record actual SPI clock" above
-  (e.g., `350@22M` instead of bare `350`).
+  (e.g., `300@22M` instead of bare `300`).
 
 ### 5. Performance benchmark — second sysclk (250 MHz)
 
@@ -643,8 +648,8 @@ the catalog conflates "slow card" with "card the driver had to detune."
 > the command rather than in the file.
 
 - Same throughput categories, lower sysclk
-- Per-card data sheet records both rows: `350 MHz` and `250 MHz`
-- Card-catalog `Benchmark` column annotation: `350+250` (or annotated form
+- Per-card data sheet records both rows: `300 MHz` and `250 MHz`
+- Card-catalog `Benchmark` column annotation: `300+250` (or annotated form
   if SPI detuned — see "Rule: record actual SPI clock" above)
 - **Read the `SPI Frequency:` line** at this sysclk too. Both rows must match
   the convention; mismatched assumptions are how throughput comparisons go
@@ -658,7 +663,7 @@ the catalog conflates "slow card" with "card the driver had to detune."
   `./harvest_catalog.sh` over the session's logs and paste its output under the
   matching heading. Register and identity data is still entered by hand — it is a
   card property, it never stales, and it carries no version banner.
-- Mark the `Benchmark` column with `350+250` (or other sysclk pair if used)
+- Mark the `Benchmark` column with `300+250` (or other sysclk pair if used)
 
 ## Full-catalog sweep (release gate)
 
@@ -686,12 +691,12 @@ mislabelling is indistinguishable from correct data afterwards.
 - **Multi-card-position runs**: if running multiple cards in sequence, power-
   cycle the P2 Edge between cards (serial-download reset does not drop SD VCC).
 
-## Why "350 and lower"
+## Why "320 and lower"
 
 The driver's `hp` is an integer number of sysclks; ceiling-rounded division
 means most sysclks land an SCK *below* the target 25 MHz. Only the sysclks
 listed above (multiples of `2 × target`) hit exact 25 MHz. Choosing sysclks
-from the "350 and lower" family that satisfy this keeps catalog throughput
+from the "320 and lower" family that satisfy this keeps catalog throughput
 numbers honest and comparable; running at sysclks that land at e.g. 22.857 MHz
 SCK would slightly understate throughput for no good reason.
 
@@ -699,8 +704,8 @@ SCK would slightly understate throughput for no good reason.
 
 | Tool | `_CLKFREQ` | Notes |
 |------|---:|---|
-| `SD_card_identify` | 350 MHz | One-shot register read; aligned with benchmark sysclks (exact 25 MHz SCK) |
-| `SD_card_characterize` | 350 MHz | One-shot register dump; aligned with benchmark sysclks (exact 25 MHz SCK) |
-| `SD_speed_characterize` | 350 MHz | Capability table instrument; was 270 MHz, which landed 22.5 MHz for a 25 MHz request |
-| `SD_performance_benchmark` | 350 MHz | Edit to 250_000_000 for the low-sysclk catalog row |
-| Regression suites | 350 MHz | Standardized across all `SD_RT_*_tests.spin2` |
+| `SD_card_identify` | 300 MHz | One-shot register read; aligned with benchmark sysclks (exact 25 MHz SCK) |
+| `SD_card_characterize` | 300 MHz | One-shot register dump; aligned with benchmark sysclks (exact 25 MHz SCK) |
+| `SD_speed_characterize` | 300 MHz | Capability table instrument; was 270 MHz, which landed 22.5 MHz for a 25 MHz request |
+| `SD_performance_benchmark` | 300 MHz | Build with `-D SYSCLK_250` for the low-sysclk catalog row |
+| Regression suites | 320 MHz | Standardized across all `SD_RT_*_tests.spin2` (the mount and format suites also take `-D SYSCLK_300`) |

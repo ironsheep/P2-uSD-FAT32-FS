@@ -556,11 +556,10 @@ The half-period is clamped to a minimum of 4 system clocks (the hardware minimum
 Because the half-period is an integer, the clock the card actually sees is usually *below*
 the 25 MHz target, and it is the SCK on the pin -- not the sysclk -- that a card
 reacts to. A 25 MHz target lands exactly on 25.00 MHz only at sysclks that are multiples
-of 50 MHz (200, 250, 300, 350); in between, the half-period rounds up:
+of 50 MHz (200, 250, 300); in between, the half-period rounds up:
 
 | sysclk | half-period | actual SCK |
 |---|---|---|
-| 350 MHz | 7 | 25.00 MHz |
 | 340 MHz | 7 | 24.29 MHz |
 | 320 MHz | 7 | 22.86 MHz |
 | 300 MHz | 6 | 25.00 MHz |
@@ -568,9 +567,14 @@ of 50 MHz (200, 250, 300, 350); in between, the half-period rounds up:
 | 250 MHz | 5 | 25.00 MHz |
 | 200 MHz | 4 | 25.00 MHz |
 
-So 320 MHz drives a card *slower* than 300 MHz, and a marginal card can fail at 340 or
-350 MHz while reading cleanly at 270 or 320 MHz because its bus is genuinely being
-clocked faster there. Where the clock lands exactly on the target there is no rounding
+So 320 MHz drives a card *slower* than 300 MHz, and a marginal card can fail at 300 or
+340 MHz while reading cleanly at 270 or 320 MHz because its bus is genuinely being
+clocked faster there.
+
+The documented maximum system clock is 320 MHz (Parallax's documented PLL maximum), and
+the driver runs at any system clock that supports the 25 MHz SPI rate, up to that ceiling.
+Tested clean to 340 MHz on two P2 boards; at 350 MHz one of the two boards' hub RAM
+returned wrong bits, so 350 MHz is not supported. Where the clock lands exactly on the target there is no rounding
 margin, which is why the dummy-CRC clock probe starts one step slower in that case (see
 *Card Compatibility Handling*).
 
@@ -629,8 +633,8 @@ reports the clamped truth rather than the request. Characterization tools lift t
 bound through `debugSetOverspeedAllowed()`.
 
 **High-speed mode does not reach 50 MHz.** The SPI clock is `clkfreq / (2 * hp)`
-with integer `hp`, so at 350 MHz sysclk a 50 MHz request resolves to hp=4 and an
-actual **43.75 MHz**. `isHighSpeedActive()` therefore reports the card's *mode*, not
+with integer `hp`, so at 320 MHz sysclk a 50 MHz request resolves to hp=4 and an
+actual **40 MHz**. `isHighSpeedActive()` therefore reports the card's *mode*, not
 a clock threshold — a frequency comparison would answer FALSE at this project's own
 sysclk while high-speed mode was genuinely active. Use `getSPIFrequency()` for the
 clock and `isHighSpeedActive()` for the mode; they answer different questions.
@@ -1032,8 +1036,8 @@ frame is evidence rather than the expected reading. And the byte can be checked 
 card — see below.
 
 The routine costs 8 ALU instructions per bit at 2 clocks each plus a 4-clock
-taken branch — 20 clocks a bit, 800 clocks for the frame, 2.3 µs at 350 MHz —
-against roughly 164 µs of payload for a 512-byte transfer at 25 MHz SCK.
+taken branch — 20 clocks a bit, 800 clocks for the frame, 2.5 µs at 320 MHz —
+against roughly 179 µs of payload for a 512-byte transfer at 22.857 MHz SCK.
 
 `tools/test_cmd_crc.py` extracts the shipped PASM2 block and runs it against an
 independently written CRC-7 in Python over every command the driver can issue;
@@ -1484,7 +1488,7 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `getReadTimeout() : ms` | Read timeout from CSD |
 | `getWriteTimeout() : ms` | Write timeout from CSD |
 | `eraseBlockSectors() : sectors` | Erase block size from CSD (32=SDSC, 128=SDHC/SDXC typical) |
-| `isHighSpeedActive() : bool` | True while the CARD is in CMD6 high-speed mode (a mode, not a clock threshold -- at 350 MHz sysclk high speed is 43.75 MHz) |
+| `isHighSpeedActive() : bool` | True while the CARD is in CMD6 high-speed mode (a mode, not a clock threshold -- at 320 MHz sysclk high speed is 40 MHz) |
 | `driverVersion() : major, minor, patch` | This driver's version as three numbers |
 | `driverVersionString() : pStr` | This driver's version as printable text, e.g. `"1.8.0"` |
 

@@ -18,18 +18,17 @@ TEST_FILE="../diagnostic-tests/SD_spi_limit_test.spin2"
 #   220 MHz -> hp=5 -> 22.000 MHz
 #   270 MHz -> hp=6 -> 22.500 MHz
 #   320 MHz -> hp=7 -> 22.857 MHz
-#   370 MHz -> hp=8 -> 23.125 MHz
 #   280 MHz -> hp=6 -> 23.333 MHz
-#   380 MHz -> hp=8 -> 23.750 MHz
 #   240 MHz -> hp=5 -> 24.000 MHz
 #   290 MHz -> hp=6 -> 24.167 MHz
-#   390 MHz -> hp=8 -> 24.375 MHz
-#   350 MHz -> hp=7 -> 25.000 MHz (known FAIL, included as control)
+#   300 MHz -> hp=6 -> 25.000 MHz
+# Nothing above 320 MHz, the documented maximum system clock: one of two P2 boards returned wrong
+# bits from hub RAM at 350 MHz, so no tool runs a clock above it.
 
-SYSCLK_VALUES=(220 270 320 370 280 380 240 290 390 350)
+SYSCLK_VALUES=(220 270 320 280 240 290 300)
 
 # Parallel arrays for expected SPI frequency (for display)
-SPI_EXPECTED=("22.000" "22.500" "22.857" "23.125" "23.333" "23.750" "24.000" "24.167" "24.375" "25.000")
+SPI_EXPECTED=("22.000" "22.500" "22.857" "23.333" "24.000" "24.167" "25.000")
 
 echo ""
 echo "============================================================"
@@ -101,7 +100,6 @@ echo "============================================================"
 echo ""
 echo "  SPI (MHz)   SYSCLK  hp   Result"
 echo "  ---------   ------  --   ------"
-echo "  21.875      350     8    PASS (previous test)"
 
 idx=0
 for SYSCLK in "${SYSCLK_VALUES[@]}"; do

@@ -226,14 +226,14 @@ class Config(object):
     """Every knob, with the default that reproduces a healthy transaction.
 
     Defaults are chosen to be legible rather than to imitate one card: hp=7 is
-    the driver's production half-period at 350 MHz, and a 3-sysclk card launch
+    the driver's production half-period at 320 MHz, and a 3-sysclk card launch
     reproduces the one loop delay this project has actually measured (10 sysclks
     from SCK rise at hp=7).
     """
 
     def __init__(self, **kw):
         # --- timebase and clock grid -------------------------------------
-        self.sysclk = 350_000_000
+        self.sysclk = 320_000_000
         self.hp = 7                      # SCK half period, in samples
 
         # --- CS envelope ---------------------------------------------------
@@ -893,7 +893,7 @@ def main(argv=None):
     parser.add_argument("--out", help="write a .cap here")
     parser.add_argument("--transcript", help="write the P2-side transcript here")
     parser.add_argument("--hp", type=int, default=7, help="SCK half period, samples")
-    parser.add_argument("--sysclk", type=int, default=350_000_000)
+    parser.add_argument("--sysclk", type=int, default=320_000_000)
     parser.add_argument("--launch", type=int, default=3,
                         help="card MISO launch after the SCK fall, samples")
     parser.add_argument("--slip-bits", type=int, default=0,

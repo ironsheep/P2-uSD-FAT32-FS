@@ -327,7 +327,7 @@ def mode_for(pin_base):
     return mode | ((pin_base // span) << shift)
 
 
-def p2_header_lines(payload, sysclk=350_000_000, cap_base=48, driver="1.8.0"):
+def p2_header_lines(payload, sysclk=320_000_000, cap_base=48, driver="1.8.0"):
     """exportHeader() for the -D CERT_EXPORT arm. Values a card would supply are 0."""
     chan = {
         "MISO": SD_MISO - MIRROR_OFFSET - CH_BASE,

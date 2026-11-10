@@ -6,13 +6,15 @@ Complete procedure for characterizing, formatting, benchmarking, and cataloging 
 
 When a new microSD card arrives, this pipeline identifies the card, formats it for P2 use, determines its SPI speed limits, and measures performance at two sysclk speeds. All results are recorded in a card catalog file under `DOCs/cards/`.
 
-**Standard benchmark speeds:** 350 MHz and 250 MHz sysclk
+> **The documented maximum system clock is 320 MHz.** Tested clean to 340 MHz on two P2 boards; at 350 MHz one of the two boards' hub RAM returned wrong bits, so 350 MHz is not supported. Catalog rows taken earlier at 350 + 250 stay as recorded.
 
-These speeds were chosen because both produce **exact 25 MHz SPI** (the SD spec maximum):
-- 350 MHz: half_period = 7, SPI = 350 / (2 * 7) = **25.000 MHz**
+**Standard benchmark speeds:** 300 MHz and 250 MHz sysclk
+
+These speeds were chosen because both produce **exact 25 MHz SPI** (the SD spec maximum), and because 300 MHz samples MISO on-edge (hp 6) while 250 MHz samples pre-edge (hp 5), so the pair covers both sampling modes:
+- 300 MHz: half_period = 6, SPI = 300 / (2 * 6) = **25.000 MHz**
 - 250 MHz: half_period = 5, SPI = 250 / (2 * 5) = **25.000 MHz**
 
-Compare to the previous 320/270 MHz pair which produced sub-optimal SPI:
+Compare to the earlier 320/270 MHz pair which produced sub-optimal SPI:
 - 320 MHz: hp = 7, SPI = 320 / 14 = 22.857 MHz (-8.6% from spec max)
 - 270 MHz: hp = 6, SPI = 270 / 12 = 22.500 MHz (-10.0% from spec max)
 
@@ -153,39 +155,24 @@ Update the card catalog with the SPI Speed Characterization section.
 **Utility:** `src/UTILS/SD_performance_benchmark.spin2`
 **Purpose:** Measure throughput at raw, multi-sector, and file levels
 
-Run at **two sysclk speeds** (350 MHz and 250 MHz):
+Run at **two sysclk speeds** (300 MHz and 250 MHz):
 
-### 350 MHz Run
+### 300 MHz Run
 
-1. Edit `src/UTILS/SD_performance_benchmark.spin2`:
-   ```
-   _CLKFREQ = 350_000_000
-   ```
+300 MHz is the benchmark's default; no source edit is needed.
 
-2. Run:
-   ```bash
-   cd tools/
-   ./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -t 120
-   ```
+```bash
+cd tools/
+./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -t 120
+```
 
 ### 250 MHz Run
 
-1. Edit `src/UTILS/SD_performance_benchmark.spin2`:
-   ```
-   _CLKFREQ = 250_000_000
-   ```
+Build the 250 MHz arm; do not edit the constant.
 
-2. Run:
-   ```bash
-   cd tools/
-   ./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -t 120
-   ```
-
-### Restore default
-
-After both runs, restore the standard clock speed:
-```
-_CLKFREQ = 350_000_000
+```bash
+cd tools/
+./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D SYSCLK_250 -t 120
 ```
 
 **What to capture for each run:**
@@ -247,7 +234,7 @@ Add the following sections to the card catalog file:
 1. **SPI Speed Characterization** - frequency sweep results table
 2. **Internal Throughput** - calculated from Phase 2 duration
 3. **Benchmark Results** - both clock speed runs with full tables
-4. **Sysclk Effect** - comparison table (350 vs 250 MHz)
+4. **Sysclk Effect** - comparison table (300 vs 250 MHz)
 5. **Notes** - any interesting observations about the card's behavior
 
 ---
@@ -263,14 +250,13 @@ half_period = ceil(sysclk / (2 * target_SPI))
 
 | Sysclk (MHz) | half_period | Actual SPI (MHz) | Delta from 25 MHz |
 |---------------|-------------|------------------|-------------------|
-| **350** | **7** | **25.000** | **0.0%** |
 | 320 | 7 | 22.857 | -8.6% |
-| 300 | 6 | 25.000 | 0.0% |
+| **300** | **6** | **25.000** | **0.0%** |
 | 270 | 6 | 22.500 | -10.0% |
 | **250** | **5** | **25.000** | **0.0%** |
 | 200 | 4 | 25.000 | 0.0% |
 
-**Recommended benchmark pair:** 350 MHz / 250 MHz (both produce exact 25 MHz SPI)
+**Recommended benchmark pair:** 300 MHz / 250 MHz (both produce exact 25 MHz SPI; 300 MHz samples MISO on-edge at hp 6 and 250 MHz pre-edge at hp 5, so the pair covers both sampling modes)
 
 This means performance differences between the two speeds are purely due to **Spin2 code execution speed** (driver overhead, FAT traversal, cluster allocation), not SPI transfer rate. This cleanly isolates the sysclk effect on driver overhead.
 
@@ -278,18 +264,16 @@ This means performance differences between the two speeds are purely due to **Sp
 
 ## Appendix B: Re-Running Benchmarks for Existing Cards
 
-To benchmark an existing card at 350/250 MHz (e.g., to update catalog data from old 320/270 runs):
+To benchmark an existing card at 300/250 MHz (e.g., to update catalog data from old 350/250 or 320/270 runs):
 
 ### Quick benchmark (performance only)
 
 1. Insert the card
-2. Edit `src/UTILS/SD_performance_benchmark.spin2`: set `_CLKFREQ = 350_000_000`
-3. Run: `./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -t 120`
-4. Save the log
-5. Edit: set `_CLKFREQ = 250_000_000`
-6. Run again, save the log
-7. Restore: set `_CLKFREQ = 350_000_000`
-8. Update the card's catalog file with both new benchmark tables
+2. Run: `./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -t 120` (300 MHz is the default)
+3. Save the log
+4. Run: `./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D SYSCLK_250 -t 120`
+5. Save the log
+6. Update the card's catalog file with both new benchmark tables
 
 ### Full re-characterization (benchmark + documentation)
 

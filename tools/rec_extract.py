@@ -36,8 +36,8 @@ then laid on one absolute axis; a byte at absolute position p survives only if n
 was written at p + ring size, i.e. if p >= frontier + margin - ring size, where the frontier
 is where the streamer last stopped (CTL_STOPPTR / CTL_STOPCT). Everything older is gone.
 
-CT is the low 32 bits of the system counter and wraps every 2^32 sysclks (12.3 s at
-350 MHz); every time this tool reports is modulo that.
+CT is the low 32 bits of the system counter and wraps every 2^32 sysclks (13.4 s at
+320 MHz); every time this tool reports is modulo that.
 
 Run:  python3 tools/rec_extract.py transcript.log
       python3 tools/rec_extract.py transcript.log -o out/ --bytes
@@ -200,7 +200,7 @@ class Meta(object):
         self.ring_bytes = self.note[NOTE_RING_BYTES]
         self.margin = self.note[NOTE_MARGIN]
         self.quiet = self.note[NOTE_QUIET]
-        self.clkfreq = self.note[NOTE_CLKFREQ] or 350_000_000
+        self.clkfreq = self.note[NOTE_CLKFREQ] or 320_000_000
         xfrq = self.note[NOTE_XFRQ] or XFRQ_FULL_RATE
         self.xfrq = xfrq
         self.sample_sysclks = XFRQ_FULL_RATE // xfrq if XFRQ_FULL_RATE % xfrq == 0 else 1

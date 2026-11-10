@@ -365,7 +365,7 @@ that needs more adds to it and leaves the skeleton alone.
 <!-- api-audit: template — runTests() and the test names are the reader's own suite -->
 ```spin2
 CON
-    _CLKFREQ = 350_000_000
+    _CLKFREQ = 320_000_000
 
     ' Per-cog debug-INTERRUPT enable, one bit per cog: a cog outside it neither prints nor
     ' takes the debug interrupt. The printing cogs are the observer (cog 0), the suite (cog 1)
