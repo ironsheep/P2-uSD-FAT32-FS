@@ -19,9 +19,23 @@
 '' running. A record is written once per change; the copy is then updated, so a long that keeps
 '' changing records each new value until the record table is full.
 ''
+'' WHAT IT CAN AND CANNOT SEE.
+''   - A record is the moment of DETECTION, up to one pass after the write: the mailbox, lock and
+''     cog fields are read then, one long at a time. t is the system counter's low 32 bits, which
+''     wraps every 12.3 s at 350 MHz; it orders records, it does not place them in the log.
+''   - A long that changes and changes back within one pass, or is rewritten with its own value,
+''     leaves no record.
+''   - The debugger's protected hub ($FC000..$FFFFF, write-protected by its HUBSET) can be written
+''     only from inside a debug interrupt. A record there therefore names a write made by the
+''     debugger's own code; a stray write from an ordinary cog is discarded by the hardware.
+''   - Only the spans added are watched, and only from start().
+''   - It writes its own DAT on every pass, so it cannot be combined with RT_MEM_WATCH, which
+''     reports every changing block of hub as a stray write.
+''
 '' WHAT IT COSTS THE SUBJECT. Nothing on any driver path: the cog only reads hub, except its own
 '' record table, its copy and its pass counter in this object's DAT. It runs no debug() and holds
-'' no lock. It does occupy a cog, so a suite starts it where no test needs every cog free.
+'' no lock. It does occupy a cog, so a suite starts it on a cog its map leaves free, at a point
+'' where no test needs every cog free.
 ''
 '' READING LOCK 15 WITHOUT TOUCHING IT. LOCKREL clears a lock only when the releasing cog owns it
 '' (hub.sv: lock_cog == cogid), and with WC it returns the owner and the taken state. The watch cog
@@ -74,14 +88,15 @@ PUB addSpan(pStart, nLongs) : bOk | slot
   w_nspans++
   bOk := true
 
-PUB start(pMailbox) : cog
-'' Start the watch cog on the spans added so far.
+PUB start(watchCog, pMailbox) : cog
+'' Start the watch cog on the spans added so far, on cog watchCog.
 ''
+'' The caller has already checked watchCog is stopped: COGINIT on a fixed id stops whatever runs
+'' there.
+''
+'' @param watchCog - The cog to run on (fixed, so the suite's cog map is unchanged)
 '' @param pMailbox - Hub address of the first of MBOX_LONGS mailbox longs to copy into each record
-'' @returns cog - The watch cog's id, or -1 when no span was added, it is already running, or no
-''                cog was free
-''
-'' The cog id comes from COGINIT's result, tested by sign: a refused COGINIT sets bit 31.
+'' @returns cog - watchCog, or -1 when no span was added or it is already running
 
   cog := -1
   if w_cog >= 0 OR w_nspans < 1
@@ -91,10 +106,23 @@ PUB start(pMailbox) : cog
   w_pass := 0
   w_missed := 0
   w_reported := 0
-  cog := coginit(COGEXEC_NEW, @watch_entry, @w_nspans)
-  if cog < 0
-    cog := -1
+  coginit(watchCog, @watch_entry, @w_nspans)
+  cog := watchCog
   w_cog := cog
+
+PUB settle() | passAt, msAt
+'' Wait until the watch cog has made two more full passes, so a write that landed before this
+'' call has been compared and, if it changed a watched long, recorded. Returns at once when the
+'' watch is not running, and after 100 ms at most.
+''
+'' @local passAt - The pass count on entry
+'' @local msAt - The time on entry
+
+  if w_cog < 0
+    return
+  passAt := w_pass
+  msAt := getms()
+  repeat until w_pass - passAt >= 2 OR getms() - msAt > 100
 
 PUB stop()
 '' Stop the watch cog, if it is running. Its records stay readable.
@@ -122,6 +150,8 @@ PUB announce() | idx
 '' @local idx - Span index
 
   debug("  WATCH armed: cog ", sdec_(w_cog), ", ", udec_(w_nspans), " spans, ", udec_(w_copyUsed), " longs")
+  if w_nspans < 1                                       ' repeat from 0 to -1 would count down
+    return
   repeat idx from 0 to w_nspans - 1
     debug("  WATCH span ", udec_(idx), ": ", uhex_long_(w_spans[idx * 3]), " for ", udec_(w_spans[idx * 3 + 1]), " longs")
 

@@ -169,8 +169,14 @@ OBJ ' suite-cog stack measurement
   stk   : "isp_stack_check"
 
 #ifdef RT_WATCH
+#ifdef RT_MEM_WATCH
+#error "RT_WATCH and RT_MEM_WATCH both run on cog 6, and each would report the other's writes: build with one"
+#endif
 OBJ ' the write watch (build with -D RT_WATCH): armed by the suite, reported by the observer
   watch : "isp_rt_watch"
+
+CON
+  COG_WRITE_WATCH    = 6      ' the write watch's cog: unassigned in the cog map
 #endif
 
 
@@ -1601,23 +1607,33 @@ PUB armWatch(pSuiteTail, pEndMark, pMailbox) : bArmed
 '' change on every debug() call: the debugger's save buffer ($FEA00..$FF19F) and the per-cog
 '' buffers from $FFC00. The done flag changes once, legitimately, when the suite finishes.
 ''
+'' It runs on COG_WRITE_WATCH, which the cog map leaves free, so the worker and the helpers keep
+'' their ids. A span that cannot be added, or a cog that is not free, is a scored failing test.
+''
 '' Built with -D RT_WATCH_PROBE as well, it writes the canary once, so the run shows that a
-'' write is seen, recorded and printed.
+'' write is seen, recorded and printed. The canary's baseline is copied before the cog starts,
+'' so the write needs no wait: the first pass compares it.
 ''
 '' @param pSuiteTail - Address of the suite stack's last long
 '' @param pEndMark - Address of the worker stack's end mark (sd.workerStackEndMark())
 '' @param pMailbox - Address of the driver's mailbox (sd.workerMailbox())
-'' @returns bArmed - TRUE when the watch cog started
+'' @returns bArmed - TRUE when every span was added and the watch cog started
 
-  watch.addSpan(pSuiteTail, 3)
-  watch.addSpan(pEndMark, 1)
-  watch.addSpan($FC000, ($FEA00 - $FC000) / 4)
-  watch.addSpan($FF1A0, ($FFC00 - $FF1A0) / 4)
-  watch.addSpan(watch.canary(), 1)
-  bArmed := watch.start(pMailbox) >= 0
+  bArmed := watch.addSpan(pSuiteTail, 3)
+  bArmed &= watch.addSpan(pEndMark, 1)
+  bArmed &= watch.addSpan($FC000, ($FEA00 - $FC000) / 4)
+  bArmed &= watch.addSpan($FF1A0, ($FFC00 - $FF1A0) / 4)
+  bArmed &= watch.addSpan(watch.canary(), 1)
+  if bArmed AND cogFreeForLaunch(COG_WRITE_WATCH, @"write watch")
+    bArmed := watch.start(COG_WRITE_WATCH, pMailbox) >= 0
+  else
+    bArmed := false
   watch.announce()
+  ifnot bArmed
+    startTest(@"the write watch armed: every span added and its cog started")
+    recordFail()
+    return
 #ifdef RT_WATCH_PROBE
-  waitms(10)
   LONG[watch.canary()] := $5A5A_0001
   debug("  WATCH probe: canary ", uhex_long_(watch.canary()), " written with $5A5A_0001")
 #endif
@@ -1961,6 +1977,7 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
   while LONG[pDoneFlag] == 0 AND elapsed < timeoutMs AND NOT bOverflow AND NOT bWiped
 
 #ifdef RT_WATCH
+  watch.settle()                                        ' a write just before the loop ended is compared first
   watch.report()
   watch.summary()
 #endif
