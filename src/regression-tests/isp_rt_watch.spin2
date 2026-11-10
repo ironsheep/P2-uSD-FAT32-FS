@@ -1,0 +1,293 @@
+'' =================================================================================================
+''
+''   File....... isp_rt_watch.spin2
+''   Purpose.... A write watch for the regression suites: one PASM cog compares a list of hub spans
+''               against a copy taken when it was armed, and on any change records when, where,
+''               the old and new values, and what the driver and the cogs were doing at that moment
+''   Authors.... Stephen M. Moraco
+''               -- Copyright (c) 2026 Iron Sheep Productions, LLC
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... Nov 2026
+''
+'' =================================================================================================
+''
+'' WHAT IT IS FOR. A write that lands where it should not changes memory nobody meant to change.
+'' The watch cog sees the change within one pass over its spans (a few hundred microseconds) and
+'' records it. The record names the moment: the system counter, the driver's mailbox (which command
+'' was in flight, and for which cog), who held lock 15 (the debugger's lock), and which cogs were
+'' running. A record is written once per change; the copy is then updated, so a long that keeps
+'' changing records each new value until the record table is full.
+''
+'' WHAT IT COSTS THE SUBJECT. Nothing on any driver path: the cog only reads hub, except its own
+'' record table, its copy and its pass counter in this object's DAT. It runs no debug() and holds
+'' no lock. It does occupy a cog, so a suite starts it where no test needs every cog free.
+''
+'' READING LOCK 15 WITHOUT TOUCHING IT. LOCKREL clears a lock only when the releasing cog owns it
+'' (hub.sv: lock_cog == cogid), and with WC it returns the owner and the taken state. The watch cog
+'' never owns lock 15, so the LOCKREL below only reads it. Spin2's LOCKCHK is the same instruction.
+''
+'' USE. addSpan() each region before start(); report() from the observer cog prints the records
+'' found since the last call. DAT holds the state, so every instance of this object shares it: the
+'' suite arms it and the framework's observer reports it.
+''
+'' -------------------------------------------------------------------------------------------------
+
+CON
+
+  MAX_SPANS     = 8                                     ' regions watched
+  COPY_LONGS    = 3_600                                 ' baseline copy, in longs, across all spans
+  MAX_RECORDS   = 32                                    ' records kept; later changes are counted only
+  REC_LONGS     = 10                                    ' longs per record (layout in report())
+  REC_BYTES     = REC_LONGS * 4
+  MBOX_LONGS    = 4                                     ' mailbox longs copied into a record
+
+  ' Offsets, from w_nspans, of the longs the PASM cog reads and writes
+  OFF_SPANS     = 4
+  OFF_COUNT     = OFF_SPANS + MAX_SPANS * 12
+  OFF_PASS      = OFF_COUNT + 4
+  OFF_MISSED    = OFF_PASS + 4
+  OFF_MBOX      = OFF_MISSED + 4
+  OFF_RECS      = OFF_MBOX + 4
+
+PUB null()
+'' This is not a top-level object
+
+PUB addSpan(pStart, nLongs) : bOk | slot
+'' Add a hub region to the watch, before start(). Its present contents become the baseline.
+''
+'' @param pStart - Hub address of the region's first long (long-aligned)
+'' @param nLongs - Its length in longs, at least 1
+'' @returns bOk - TRUE when the region was added; FALSE when the span table or the copy is full,
+''                the length is under 1, or the watch is already running
+'' @local slot - The span's entry in w_spans
+
+  bOk := false
+  if w_cog >= 0 OR nLongs < 1 OR w_nspans >= MAX_SPANS OR w_copyUsed + nLongs > COPY_LONGS
+    return
+  slot := w_nspans * 3
+  w_spans[slot] := pStart
+  w_spans[slot + 1] := nLongs
+  w_spans[slot + 2] := @w_copy + w_copyUsed * 4
+  longmove(@w_copy + w_copyUsed * 4, pStart, nLongs)
+  w_copyUsed += nLongs
+  w_nspans++
+  bOk := true
+
+PUB start(pMailbox) : cog
+'' Start the watch cog on the spans added so far.
+''
+'' @param pMailbox - Hub address of the first of MBOX_LONGS mailbox longs to copy into each record
+'' @returns cog - The watch cog's id, or -1 when no span was added, it is already running, or no
+''                cog was free
+''
+'' The cog id comes from COGINIT's result, tested by sign: a refused COGINIT sets bit 31.
+
+  cog := -1
+  if w_cog >= 0 OR w_nspans < 1
+    return
+  w_mbox := pMailbox
+  w_count := 0
+  w_pass := 0
+  w_missed := 0
+  w_reported := 0
+  cog := coginit(COGEXEC_NEW, @watch_entry, @w_nspans)
+  if cog < 0
+    cog := -1
+  w_cog := cog
+
+PUB stop()
+'' Stop the watch cog, if it is running. Its records stay readable.
+
+  if w_cog >= 0
+    cogstop(w_cog)
+    w_cog := -1
+
+PUB canary() : pCanary
+'' Hub address of a long this object owns and nothing else writes: a probe build writes it once,
+'' to show that a write is seen and recorded.
+''
+'' @returns pCanary - Address of the canary long
+
+  pCanary := @w_canary
+
+PUB isArmed() : bArmed
+'' @returns bArmed - TRUE while the watch cog runs
+
+  bArmed := w_cog >= 0
+
+PUB announce() | idx
+'' Print what is watched: the cog, each span and the total.
+''
+'' @local idx - Span index
+
+  debug("  WATCH armed: cog ", sdec_(w_cog), ", ", udec_(w_nspans), " spans, ", udec_(w_copyUsed), " longs")
+  repeat idx from 0 to w_nspans - 1
+    debug("  WATCH span ", udec_(idx), ": ", uhex_long_(w_spans[idx * 3]), " for ", udec_(w_spans[idx * 3 + 1]), " longs")
+
+PUB report() | idx, pRec
+'' Print every record found since the last call, then nothing until the next is found.
+''
+'' A record reads: t (system counter, low 32 bits), addr, old, new, then the mailbox longs (the
+'' driver's pb_cmd, pb_status, pb_caller, pb_param0), lock 15 (bit 31 = taken, bits 3:0 = owner
+'' cog), the running-cog mask (bit n = cog n running), and the watch pass number.
+''
+'' @local idx - Record index
+'' @local pRec - The record's address
+
+  repeat while w_reported < w_count
+    idx := w_reported
+    pRec := @w_recs + idx * REC_BYTES
+    debug("  WATCH #", udec_(idx), " t=", uhex_long_(LONG[pRec][0]), " addr=", uhex_long_(LONG[pRec][1]), " old=", uhex_long_(LONG[pRec][2]), " new=", uhex_long_(LONG[pRec][3]))
+    debug("  WATCH #", udec_(idx), " pb_cmd=", sdec_(LONG[pRec][4]), " pb_status=", sdec_(LONG[pRec][5]), " pb_caller=", sdec_(LONG[pRec][6]), " pb_param0=", uhex_long_(LONG[pRec][7]), " lock15=", uhex_long_(LONG[pRec][8]), " cogs=", ubin_byte_(LONG[pRec][9] & $FF), " pass=", udec_(LONG[pRec][9] >> 8))
+    w_reported++
+
+PUB summary()
+'' Print the watch's totals: passes made, records kept, changes past the table.
+
+  debug("  WATCH summary: passes ", udec_(w_pass), ", records ", udec_(w_count), ", changes past the table ", udec_(w_missed), ", cog ", sdec_(w_cog))
+
+DAT
+                        ALIGNL
+        w_nspans        LONG    0                       ' -- the block the PASM cog reads, in this order
+        w_spans         LONG    0[MAX_SPANS * 3]        ' per span: start, length in longs, copy address
+        w_count         LONG    0                       ' records written
+        w_pass          LONG    0                       ' full passes over every span
+        w_missed        LONG    0                       ' changes seen after the table filled
+        w_mbox          LONG    0                       ' address of the driver mailbox
+        w_recs          LONG    0[MAX_RECORDS * REC_LONGS]
+        w_canary        LONG    0                       ' written only by a probe build
+        w_cog           LONG    -1
+        w_copyUsed      LONG    0
+        w_reported      LONG    0
+        w_copy          LONG    0[COPY_LONGS]
+
+' ---------------------------------------------------------------------------------------------
+' The watch cog. PTRA = @w_nspans. Each pass walks every span and compares each long with its
+' copy. A difference is recorded (when the table has room) and the copy takes the new value.
+' ---------------------------------------------------------------------------------------------
+DAT                     org     0
+watch_entry             mov     pbase, ptra
+
+.pass                   rdlong  nspan, pbase            ' the span count
+                        mov     sp, pbase
+                        add     sp, #OFF_SPANS
+.span                   rdlong  a, sp                   ' region start
+                        add     sp, #4
+                        rdlong  n, sp                   ' its length in longs
+                        add     sp, #4
+                        rdlong  c, sp                   ' its copy
+                        add     sp, #4
+.long                   rdlong  v, a
+                        rdlong  o, c
+                        cmp     v, o            wz
+        if_nz           call    #record
+                        add     a, #4
+                        add     c, #4
+                        djnz    n, #.long
+                        djnz    nspan, #.span
+                        add     pass, #1
+                        mov     t, pbase
+                        add     t, ##OFF_PASS
+                        wrlong  pass, t
+                        jmp     #.pass
+
+' One change: a = address, o = old, v = new, c = the copy's address
+record                  mov     pc_, pbase
+                        add     pc_, ##OFF_COUNT
+                        rdlong  nrec, pc_
+                        cmp     nrec, #MAX_RECORDS wc
+        if_nc           jmp     #.full
+                        mov     rp, nrec
+                        mul     rp, #REC_BYTES
+                        add     rp, pbase
+                        add     rp, ##OFF_RECS
+                        getct   t
+                        wrlong  t, rp
+                        add     rp, #4
+                        wrlong  a, rp
+                        add     rp, #4
+                        wrlong  o, rp
+                        add     rp, #4
+                        wrlong  v, rp
+                        add     rp, #4
+                        mov     mp, pbase               ' the mailbox longs, as they read now
+                        add     mp, ##OFF_MBOX
+                        rdlong  mp, mp
+                        mov     k, #MBOX_LONGS
+.mbox                   rdlong  t, mp
+                        wrlong  t, rp
+                        add     mp, #4
+                        add     rp, #4
+                        djnz    k, #.mbox
+                        mov     t, #15                  ' lock 15: owner into t, taken into C
+                        lockrel t               wc      ' a non-owner's LOCKREL releases nothing
+                        bitc    t, #31
+                        wrlong  t, rp
+                        add     rp, #4
+                        mov     m, #0                   ' running cogs, bit n = cog n
+                        mov     k, #0
+.cogs                   cogid   k               wc
+                        bitc    m, k
+                        add     k, #1
+                        cmp     k, #8           wz
+        if_nz           jmp     #.cogs
+                        mov     t, pass                 ' pass number above the mask
+                        shl     t, #8
+                        or      m, t
+                        wrlong  m, rp
+                        add     nrec, #1
+                        wrlong  nrec, pc_
+                        jmp     #.update
+.full                   mov     pc_, pbase
+                        add     pc_, ##OFF_MISSED
+                        rdlong  t, pc_
+                        add     t, #1
+                        wrlong  t, pc_
+.update                 wrlong  v, c                    ' the copy takes the new value
+                        ret
+
+pass                    long    0
+pbase                   res     1
+nspan                   res     1
+sp                      res     1
+a                       res     1
+n                       res     1
+c                       res     1
+v                       res     1
+o                       res     1
+t                       res     1
+pc_                     res     1
+nrec                    res     1
+rp                      res     1
+mp                      res     1
+k                       res     1
+m                       res     1
+                        fit     $1F0
+
+{{
+
+ -------------------------------------------------------------------------------------------------
+  MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+ -------------------------------------------------------------------------------------------------
+}}

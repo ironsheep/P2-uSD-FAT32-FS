@@ -168,6 +168,11 @@ OBJ ' suite-cog stack measurement
   ' clobber each other's index and both come away with a wrong depth, silently.)
   stk   : "isp_stack_check"
 
+#ifdef RT_WATCH
+OBJ ' the write watch (build with -D RT_WATCH): armed by the suite, reported by the observer
+  watch : "isp_rt_watch"
+#endif
+
 
 DAT { test stats -- CLASS state, deliberately DAT and not VAR }
 
@@ -1585,6 +1590,39 @@ PUB scratchStatusText(status) : pText
         SCRATCH_E_NO_REGION:        pText := @txtScratchNoRegion
         other:                      pText := @txtScratchUnknown
 
+#ifdef RT_WATCH
+PUB armWatch(pSuiteTail, pEndMark, pMailbox) : bArmed
+'' Start the write watch (build with -D RT_WATCH) on the regions a stray write has been seen to
+'' reach, from the suite cog, at a point where no later test needs every cog free.
+''
+'' Watched: the suite stack's last long with the guard and the done flag after it (pSuiteTail,
+'' 3 longs), the worker's stack end mark, the debugger's DEBUG data ($FC000..$FE9FF) and its
+'' resident image ($FF1A0..$FFBFF), and the watch's own canary. Not watched, because they
+'' change on every debug() call: the debugger's save buffer ($FEA00..$FF19F) and the per-cog
+'' buffers from $FFC00. The done flag changes once, legitimately, when the suite finishes.
+''
+'' Built with -D RT_WATCH_PROBE as well, it writes the canary once, so the run shows that a
+'' write is seen, recorded and printed.
+''
+'' @param pSuiteTail - Address of the suite stack's last long
+'' @param pEndMark - Address of the worker stack's end mark (sd.workerStackEndMark())
+'' @param pMailbox - Address of the driver's mailbox (sd.workerMailbox())
+'' @returns bArmed - TRUE when the watch cog started
+
+  watch.addSpan(pSuiteTail, 3)
+  watch.addSpan(pEndMark, 1)
+  watch.addSpan($FC000, ($FEA00 - $FC000) / 4)
+  watch.addSpan($FF1A0, ($FFC00 - $FF1A0) / 4)
+  watch.addSpan(watch.canary(), 1)
+  bArmed := watch.start(pMailbox) >= 0
+  watch.announce()
+#ifdef RT_WATCH_PROBE
+  waitms(10)
+  LONG[watch.canary()] := $5A5A_0001
+  debug("  WATCH probe: canary ", uhex_long_(watch.canary()), " written with $5A5A_0001")
+#endif
+#endif
+
 PUB prepWatchedStack(pStack, nStackLongs)
 '' Fill a suite cog's stack with the measurement sentinel and lay its guard.
 ''
@@ -1867,6 +1905,9 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
 #endif
     waitms(POLL_MS)
     elapsed := getms() - started
+#ifdef RT_WATCH
+    watch.report()                                      ' a record is printed within one poll of being found
+#endif
 #ifdef RT_MEM_WATCH
     memWatchScan(elapsed)
 #ifndef RT_MEM_WATCH_LIVE
@@ -1919,6 +1960,10 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
         bWiped := true
   while LONG[pDoneFlag] == 0 AND elapsed < timeoutMs AND NOT bOverflow AND NOT bWiped
 
+#ifdef RT_WATCH
+  watch.report()
+  watch.summary()
+#endif
 #ifdef RT_MEM_WATCH
   witnessArmed := 0
 #endif
