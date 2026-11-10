@@ -13,6 +13,17 @@ behave alike, and high-speed mode can be left without stranding the card.
 
 ### Bug Fixes
 
+- **A read or write past the card's end is refused at once, on every card.** The driver
+  sent such a request to the card and relied on the card to refuse it. Cards do that in
+  different ways, and one card we test simply stays silent, so the caller waited up to a
+  second and got `E_TIMEOUT`, the same answer a dead card gives. The driver now reads the
+  card's size from its CSD at init and refuses any read or write that reaches past the end
+  before anything is sent to the card: a raw call returns `E_INVALID_PARAM` (-94), and a
+  filesystem operation whose chain or geometry names such a sector returns `E_BAD_CHAIN`. A
+  multi-sector range that crosses the end is refused whole, and a refused write does not
+  mark the volume in use. A multi-sector read that ends exactly on the card's last sector
+  no longer fails when the card flags OUT_OF_RANGE afterwards; the SD specification says
+  that flag is to be ignored there.
 - **Files of 2 GB and over now work, up to 4 GB − 256 bytes.** FAT32 stores a file's
   size as an unsigned 32-bit number, but the driver compared and divided sizes and
   positions as signed ones, where every value of 2 GB or more is negative. A file of

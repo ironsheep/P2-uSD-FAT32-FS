@@ -538,7 +538,7 @@ CON ' error codes
   E_FILE_ALREADY_OPEN      = -92                                              ' File is already open for writing (single-writer policy)
   E_WRONG_HANDLE_KIND      = -93                                              ' A live handle of the wrong kind for this operation: a directory handle given to a file method, a file handle given to a directory method, or a write on a handle opened for reading
   E_NOT_A_DIR_HANDLE       = E_WRONG_HANDLE_KIND                              ' Former name of E_WRONG_HANDLE_KIND, kept so existing code compiles; same value, same meaning
-  E_INVALID_PARAM          = -94                                              ' Parameter value out of valid range (for example a negative transfer count)
+  E_INVALID_PARAM          = -94                                              ' Parameter value out of valid range (for example a negative transfer count, or a sector past the card's end)
 
 CON ' card WARNING flags -- things that are WRONG or DEGRADED about this card
   {Spin2_Doc_CON}
@@ -740,9 +740,15 @@ CON ' command-CRC probe outcomes -- WHAT probeCommandCrc() ACTUALLY ESTABLISHED
 
 ' WHERE A MULTI-BLOCK WRITE STOPPED, as staged in last_cmd25_fail for cmd25FailStatus().
 ' Paths 1-7 are card-side and are written as bare integers at their sites; 8 is unused.
-' Path 9 is named because it is the only path that refuses BEFORE the card is addressed
-' at all, so nothing was sent and no card state is implied by it.
+' Paths 9 and 14 are named because they refuse BEFORE the card is addressed at all, so
+' nothing was sent and no card state is implied by them.
   WS_FAIL_METADATA_FLOOR = 9                                                  ' Refused by the metadata-region floor -- see writeSectors()
+  WS_FAIL_PAST_CARD_END  = 14                                                 ' Refused because the range reaches past the card's last sector -- see pastCardEnd(); nothing was sent
+
+' WHERE A MULTI-BLOCK READ STOPPED, as staged in last_cmd18_fail for cmd18FailStatus().
+' Paths 1-7 are card-side and are written as bare integers at their sites. Path 8 is named
+' because, like WS_FAIL_METADATA_FLOOR, it refuses before the card is addressed at all.
+  RS_FAIL_PAST_CARD_END  = 8                                                  ' Refused because the range reaches past the card's last sector -- see pastCardEnd(); nothing was sent
 
 ' Paths 10-13 are named because they share one cause -- a data burst whose streamer did
 ' not finish inside XFI_POLL_LIMIT -- and differ in what the card did about it, which is
@@ -1293,7 +1299,7 @@ DAT  ' ---- Singleton Control ----
         last_cmd18_r1                           BYTE    0                        ' Last R1 byte from CMD18 (for multi-block read diagnostics)
         last_cmd18_token                        BYTE    0                        ' Last data token or error token from CMD18 waitDataToken()
         last_cmd18_result                       BYTE    0                        ' Last waitDataToken() result: 0=ok, 1=timeout, 2=error token
-        last_cmd18_fail                         BYTE    0                        ' Failure path: 0=none, 1=R1 reject, 2=data token, 3=CMD12 incomplete, 4=CMD13, 5=CMD12 tolerated, 6=R1 timeout, 7=data CRC mismatch
+        last_cmd18_fail                         BYTE    0                        ' Failure path: 0=none, 1=R1 reject, 2=data token, 3=CMD12 incomplete, 4=CMD13, 5=CMD12 tolerated, 6=R1 timeout, 7=data CRC mismatch, 8=past the card's end (RS_FAIL_PAST_CARD_END)
         last_cmd18_sread                        BYTE    0                        ' sectors_read at end of loop (before CMD12/CMD13)
         last_cmd18_cmd13_err                    LONG    0                        ' checkCardStatus() return from the post-transfer CMD13 (0 = card OK)
 
@@ -1307,7 +1313,7 @@ DAT  ' ---- Singleton Control ----
         ' last_cmd25_fail is CORE state, not diagnostic: the worker dispatch reads it to
         ' choose the status ERROR() will carry. The getLastCMD25*() accessors are gated
         ' with their CMD18 siblings under SD_INCLUDE_DEBUG.
-        last_cmd25_fail                         BYTE    0                        ' Failure path: 0=none, 1=R1 timeout, 2=R1 reject, 3=no dresp, 4=block rejected, 5=block-gap busy timeout, 6=final busy timeout, 7=CMD13 error, 9=metadata floor, 10-13=burst expired (WS_FAIL_XFI_*)
+        last_cmd25_fail                         BYTE    0                        ' Failure path: 0=none, 1=R1 timeout, 2=R1 reject, 3=no dresp, 4=block rejected, 5=block-gap busy timeout, 6=final busy timeout, 7=CMD13 error, 9=metadata floor, 10-13=burst expired (WS_FAIL_XFI_*), 14=past the card's end (WS_FAIL_PAST_CARD_END)
         last_cmd25_r1                           BYTE    0                        ' R1 byte from CMD25 when it was rejected
         last_cmd25_dresp                        BYTE    0                        ' Data-response token of a rejected block, or of a block whose burst expired ($05=accepted, $0B=CRC, $0D=write error, $FF=none came)
         last_cmd25_written                      LONG    0                        ' Sectors the card ACCEPTED and PROGRAMMED -- survives every failure path
@@ -1594,6 +1600,7 @@ DAT  ' ---- Singleton Control ----
         ' ADAPTIVE TIMING (card identification and speed adjustment)
         card_mfr_id                             LONG    0                        ' Manufacturer ID from CID (byte 0)
         card_max_speed_hz                       LONG    0                        ' Maximum speed from CSD TRAN_SPEED (Hz)
+        card_sector_count                       LONG    0                        ' User-area capacity in sectors, from the CSD at init; 0 = not known (see pastCardEnd())
         card_read_timeout_ms                    LONG    100                      ' Read timeout in ms (from CSD or spec default)
 #ifdef SD_INCLUDE_INSTRUMENT
         card_write_timeout_ms                   LONG    1_000                    ' Write busy ceiling in ms -- see WRITE_TIMEOUT_MS
@@ -4269,14 +4276,17 @@ PUB readSectorRaw(sector, p_buffer) : status
 '' Read a sector at absolute LBA address - low-level for verification.
 '' Bypasses filesystem. Requires initCardOnly() or mount() first.
 ''
-'' A sector past the card's last one (cardSizeSectors() or above) is refused by the card, in
-'' one of the two ways the SD spec allows, and the card chooses which: an R1 with its parameter
-'' or address error bit returns E_IO_ERROR, and a data error token with its out-of-range bit
-'' returns E_BAD_RESPONSE. A read that does not return SUCCESS leaves p_buffer as it was given.
+'' A sector past the card's last one (cardSizeSectors() or above) is refused by the driver
+'' before anything is sent to the card: it returns E_INVALID_PARAM at once. The driver does
+'' not leave this to the card, because cards report it in different ways and some not at
+'' all. The size comes from the card's CSD at init; on the rare card whose CSD could not be
+'' read then, or a card of exactly 2 TB, the size is not known and the card's own refusal is
+'' all there is. A read that does not return SUCCESS leaves p_buffer as it was given.
 ''
 '' @param sector - Absolute LBA sector number
 '' @param p_buffer - Pointer to 512-byte buffer to receive data
-'' @returns status - SUCCESS (0) on success, negative error code on failure
+'' @returns status - SUCCESS (0) on success, negative error code on failure;
+''                   E_INVALID_PARAM if sector is past the card's end
 
 ' Require worker cog to be running (no direct access allowed)
 
@@ -4309,11 +4319,16 @@ PUB writeSectorRaw(sector, p_buffer) : status
 '' volumeFlagsAtMount()). A raw write that rewrites a FAT's first sector itself writes
 '' FAT[1] as the caller gives it; the unmount writes the session's verdict over it.
 ''
+'' A sector past the card's last one (cardSizeSectors() or above) is refused by the driver
+'' before anything is sent to the card, and before a mounted session's volume mark: it
+'' returns E_INVALID_PARAM at once, and nothing is written. As for readSectorRaw(), this
+'' needs the size the card's CSD gave at init.
+''
 '' @param sector - Absolute LBA sector number
 '' @param p_buffer - Pointer to 512 bytes of data to write
 '' @returns status - SUCCESS (0) on success, negative error code on failure;
 ''                   E_METADATA_PROTECTED if a filesystem is mounted and sector is below
-''                   its boot sector
+''                   its boot sector; E_INVALID_PARAM if sector is past the card's end
 
 ' Require worker cog to be running (no direct access allowed)
 
@@ -4347,6 +4362,10 @@ PUB readSectorsRaw(start_sector, count, p_buffer) : status | validated
 '' lastRawSectorCount() reads 0. A NEGATIVE COUNT is refused before any command is sent:
 '' it returns E_INVALID_PARAM, which ERROR() also reports, p_buffer is not written,
 '' lastRawSectorCount() reads 0, and nothing is recorded against a mounted volume.
+''
+'' A RANGE THAT REACHES PAST THE CARD'S LAST SECTOR is refused whole, the same way and with
+'' the same E_INVALID_PARAM: nothing is read, not even the sectors before the end. A read
+'' that ends exactly on the last sector is an ordinary read.
 ''
 '' @param start_sector - First sector to read (absolute LBA)
 '' @param count - Number of sectors to read
@@ -4396,6 +4415,10 @@ PUB writeSectorsRaw(start_sector, count, p_buffer) : status | written
 '' lastRawSectorCount() reads 0. A NEGATIVE COUNT is refused before any command is sent:
 '' it returns E_INVALID_PARAM, which ERROR() also reports, lastRawSectorCount() reads 0, and
 '' nothing is recorded against a mounted volume.
+''
+'' A RANGE THAT REACHES PAST THE CARD'S LAST SECTOR is refused whole, the same way and with
+'' the same E_INVALID_PARAM, before a mounted session's volume mark: nothing is written, not
+'' even the sectors before the end.
 ''
 '' @param start_sector - First sector to write (absolute LBA)
 '' @param count - Number of sectors to write
@@ -5094,8 +5117,10 @@ PUB getLastCMD18FailPath() : failPathCode
 ''   5 = CMD12 fail, TOLERATED -- every sector was read, so the transfer stands
 ''   6 = R1 timeout (CMD18 never acknowledged at all)
 ''   7 = data CRC mismatch on a received sector -- the transfer was stopped
+''   8 = RS_FAIL_PAST_CARD_END: the range reaches past the card's last sector, refused
+''       before the card was addressed -- nothing was sent. The call returns E_INVALID_PARAM.
 ''
-'' Paths 5, 6 and 7 were added after the original 0-4 set; 5 is the only value
+'' Paths 5 to 8 were added after the original 0-4 set; 5 is the only value
 '' that does NOT mean the read failed.
 ''
 '' @returns failPathCode - Failure path code
@@ -5113,7 +5138,9 @@ PUB getLastCMD18SectorsRead() : count
 
 PUB getLastCMD18CMD13Error() : code
 '' Get the CMD13 outcome from the status check that follows a multi-block read.
-'' Meaningful when getLastCMD18FailPath() reports 4; 0 means the card reported itself OK.
+'' Meaningful when getLastCMD18FailPath() reports 4; 0 means the card reported itself OK,
+'' or reported only the OUT_OF_RANGE that a read ending on the card's last sector may raise,
+'' which the SD specification says the host ignores (v9.10 4.3.3).
 ''
 '' @returns code - 0, or the negative code checkCardStatus() returned (E_TIMEOUT/E_IO_ERROR)
 
@@ -5133,6 +5160,8 @@ PUB getLastCMD25FailPath() : failPathCode
 ''   7 = CMD13 reported an error after the transfer completed
 ''   9 = WS_FAIL_METADATA_FLOOR: refused by the metadata-region floor before the card
 ''       was addressed -- nothing was sent
+''  14 = WS_FAIL_PAST_CARD_END: the range reaches past the card's last sector, refused
+''       before the card was addressed -- nothing was sent. The call returns E_INVALID_PARAM.
 ''
 '' Paths 10-13 all mean a block's data burst did not finish inside the streamer's poll
 '' bound. SCK is a separate smart pin and normally still clocks the card through the whole
@@ -5393,6 +5422,17 @@ PUB getRxTimeoutCount() : count
   count := diag_rx_timeouts
 #endif
 #ifdef SD_INCLUDE_DEBUG
+
+PUB getRxCallCount() : count
+'' Get count of byte and long transfers on the SPI bus since the last card init.
+''
+'' Every command frame, response poll and token wait goes through the two counted
+'' primitives (the streamer's 512-byte bursts do not), so an unchanged count across a call
+'' shows the call sent the card nothing at all.
+''
+'' @returns count - Byte and long transfers since initCard() began
+
+  count := diag_rx_calls
 
 PUB getRxStallOps() : packed
 '' DIAG: what the first FOUR smart-pin receive stalls were, one packed byte each,
@@ -7239,8 +7279,11 @@ PRI fs_worker() | cur_cmd, wr_status, slot
 #endif
 
       CMD_READ_SECTOR_RAW:
-        sec_in_buf := -1                                                        ' Force re-read
-        pb_status := readSector(pb_param0, BUF_DATA)                            ' pass through the actual error code (E_TIMEOUT/E_BAD_RESPONSE/E_CRC_ERROR/E_IO_ERROR)
+        if pastCardEnd(pb_param0, 1)                                            ' the caller's argument: refused here, with the raw API's code, before readSector() is asked
+          pb_status := E_INVALID_PARAM
+        else
+          sec_in_buf := -1                                                      ' Force re-read
+          pb_status := readSector(pb_param0, BUF_DATA)                          ' pass through the actual error code (E_TIMEOUT/E_BAD_RESPONSE/E_CRC_ERROR/E_IO_ERROR)
         if pb_status == SUCCESS
           bytemove(cmd_param1, @buf, SECTOR_SIZE)
 
@@ -7261,7 +7304,7 @@ PRI fs_worker() | cur_cmd, wr_status, slot
         pb_status := cmd18FailStatus()
         if pb_status == SUCCESS AND pb_data0 <> cmd_param1
           pb_status := E_IO_ERROR                                               ' short count with no recorded path -- still a failure
-        if pb_status < 0
+        if pb_status < 0 AND last_cmd18_fail <> RS_FAIL_PAST_CARD_END             ' a refused range is the caller's mistake, not a failed transfer of the volume
           noteIoFailure(cmd_param0 + pb_data0)                                  ' the first sector that did not validate
 
       CMD_WRITE_SECTORS:
@@ -7277,7 +7320,8 @@ PRI fs_worker() | cur_cmd, wr_status, slot
           pb_status := SUCCESS
         else
           pb_status := cmd25FailStatus()
-          noteIoFailure(cmd_param0 + pb_data0)                                 ' the first sector not written; a refusal below the volume is not one of its sectors
+          if last_cmd25_fail <> WS_FAIL_PAST_CARD_END                           ' a refused range is the caller's mistake, not a failed transfer of the volume
+            noteIoFailure(cmd_param0 + pb_data0)                               ' the first sector not written; a refusal below the volume is not one of its sectors
 
       CMD_WRITE_SECTOR_RAW:
         sec_in_buf := -1                                                        ' buf stops holding the tagged sector here, whether or not the write below is refused
@@ -11186,16 +11230,13 @@ PRI do_init_card_only() : status
     driver_mode := MODE_NONE
     status := last_init_error
 
-PRI do_get_card_size() : sectorCount, status | csd[4], c_size, read_bl_len, c_size_mult
+PRI do_get_card_size() : sectorCount, status | csd[4]
 ' Internal get card size operation - returns total number of 512-byte sectors.
 ' Runs on worker cog where smart pins are configured.
 '
 ' @returns sectorCount - Total number of 512-byte sectors on the card, 0 when the CSD read failed
 ' @returns status - SUCCESS, or the CSD read's own error code
 ' @local csd - CSD register data (4 longs = 16 bytes)
-' @local c_size - Capacity size field from CSD
-' @local read_bl_len - Read block length from CSD
-' @local c_size_mult - Size multiplier from CSD
 
 ' Read CSD using CMD9
 
@@ -11204,24 +11245,7 @@ PRI do_get_card_size() : sectorCount, status | csd[4], c_size, read_bl_len, c_si
     DEBUG[CH_IDENT]("  [do_get_card_size] Failed to read CSD")
     sectorCount := 0
   else
-    ' CSD structure version is in bits [127:126] (byte 0, bits 7:6)
-    if (csd.BYTE[0] >> 6) == 0
-      ' CSD Version 1.0 (SDSC)
-      read_bl_len := csd.BYTE[5] & $0F
-      c_size := (csd.BYTE[6] & $03) << 10
-      c_size |= csd.BYTE[7] << 2
-      c_size |= csd.BYTE[8] >> 6
-      c_size_mult := (csd.BYTE[9] & $03) << 1
-      c_size_mult |= csd.BYTE[10] >> 7
-      sectorCount := (c_size + 1) << (c_size_mult + 2 + read_bl_len - 9)
-      DEBUG[CH_IDENT]("  [do_get_card_size] CSD v1.0: ", udec(sectorCount), " sectors")
-    else
-      ' CSD Version 2.0 (SDHC/SDXC)
-      c_size := (csd.BYTE[7] & $3F) << 16
-      c_size |= csd.BYTE[8] << 8
-      c_size |= csd.BYTE[9]
-      sectorCount := (c_size + 1) << 10                 ' * 1024 sectors (512KB units)
-      DEBUG[CH_IDENT]("  [do_get_card_size] CSD v2.0: ", udec(sectorCount), " sectors")
+    sectorCount := parseCardSectors(@csd)
 
 PRI do_test_cmd13() : r2_response | r1, status
 ' Internal CMD13 test - sends CMD13 and returns raw R2 response.
@@ -14030,6 +14054,7 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
 ' @local acmd41_arg - Argument for ACMD41 (HCS flag)
 ' @local got_response - TRUE if any CMD0 attempt got a non-timeout response
 
+  card_sector_count := 0                                                        ' the last card's size must not outlive it; identifyCard() sets this card's
 #ifdef SD_INCLUDE_DEBUG
   ' Zeroed per init, so a stall ordinal reads as "the Nth bounded transfer of THIS
   ' initCard" rather than as a boot-cumulative number nobody can place. The recovery
@@ -14819,6 +14844,9 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
       p_cache := @sec_in_buf
 
   if sector <> LONG[p_cache]                                                    '  cache miss - must read from card
+    if pastCardEnd(sector, 1)                                                   '  refused before CMD17: the buffer and its tag stay as they are
+      DEBUG[CH_SECTOR]("  [readSector] REFUSING sector ", udec_(sector), " past the card's end (", udec_(card_sector_count), " sectors)")
+      return E_BAD_CHAIN                                                        '  only the filesystem reaches here with such a sector: its chain or geometry named it (the raw read refuses it first)
     ' debug[CH_SECTOR]("  [readSector] Reading sector ", udec_(sector), " type=", udec_(buf_type), " p_buf=", uhex_(p_buf))
     ' The buffer is about to hold transfer-in-progress bytes; the tag commits
     ' only at the end, after every accept check has passed. Committing here
@@ -15238,6 +15266,11 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
 ' @local inject_fail - Targeted fault injection armed for this sector (test hooks only)
 
   last_cmd18_fail := 0                                                          ' Clear failure path, so a count of 0 cannot report the last transfer's failure
+  if count > 0 AND pastCardEnd(start_sector, count)                             ' refused before CMD18: nothing is read, p_buffer is not written
+    DEBUG[CH_SECTOR]("  [readSectors] REFUSING ", udec_(count), " sectors at ", udec_(start_sector), ": past the card's end (", udec_(card_sector_count), " sectors)")
+    last_cmd18_fail := RS_FAIL_PAST_CARD_END
+    last_cmd18_sread := 0                                                       ' the diagnostics describe this refusal, not the transfer before it
+    return 0                                                                    ' nothing transferred, so zero is the true count
   if count > 0
     ' Setup variables for streamer
     _sck := sck
@@ -15496,7 +15529,7 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
 
           ' CMD13: Verify card internal state after multi-block read
           last_cmd18_cmd13_err := checkCardStatus(@"readSectors")
-          if last_cmd18_cmd13_err < 0
+          if last_cmd18_cmd13_err < 0 AND NOT lastBlockOutOfRange(start_sector, count)
             last_cmd18_fail := 4                                                ' Path 4: CMD13 fail
             ' *** THE COUNT STANDS, so the user knows the read succeeded. *** Every sector
             ' counted here arrived and matched its own data CRC, and this branch is reached
@@ -15531,7 +15564,7 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
 
           ' CMD13: Verify card internal state after multi-block read
           last_cmd18_cmd13_err := checkCardStatus(@"readSectors")
-          if last_cmd18_cmd13_err < 0
+          if last_cmd18_cmd13_err < 0 AND NOT lastBlockOutOfRange(start_sector, count)
             ' *** THE COUNT STANDS -- same reasoning as the CMD23 arm above. ***
             '
             ' *** AND DO NOT OVERWRITE A REASON THE TRANSFER ALREADY RECORDED. *** The
@@ -15544,6 +15577,27 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
             if last_cmd18_fail == 0
               last_cmd18_fail := 4                                              ' Path 4: CMD13 fail
             DEBUG[CH_SECTOR]("  [readSectors] CMD13 FAILED, count stands at ", udec_(sectors_read))
+
+PRI lastBlockOutOfRange(start_sector, count) : bTolerate
+' Whether the CMD13 after a multi-block read reported only the OUT_OF_RANGE that reading the
+' card's last block may raise, which the specification tells the host to ignore (v9.10
+' 4.3.3, p52: "When the last block of user area is read using CMD18, the host should ignore
+' OUT_OF_RANGE error that may occur even the sequence is correct").
+'
+' Tolerated only when all three hold: the read ended exactly on the card's last sector, the
+' CMD13's R1 was clean, and its status byte carried OUT_OF_RANGE and no other bit. Any other
+' error, or the same bit after a read that ended anywhere else, stays a failure. Called
+' after the whole stream arrived and validated, so the data is never in question here.
+'
+' @param start_sector - First LBA of the read
+' @param count - Sectors in the read
+' @returns bTolerate - TRUE when the CMD13 failure is the last-block OUT_OF_RANGE alone
+
+  if card_sector_count <> 0 AND count +<= card_sector_count AND start_sector == card_sector_count - count
+    bTolerate := last_cmd13_r1 == $00 AND last_cmd13_status == CSR_OUT_OF_RANGE
+  if bTolerate
+    last_cmd18_cmd13_err := SUCCESS                                             ' ignored, so the CMD13 outcome reads as the card being fine, which the specification says it is
+    DEBUG[CH_SECTOR]("  [readSectors] CMD13 OUT_OF_RANGE after reading the card's last block: ignored, as the specification directs")
 
 PRI invalidateCacheRange(first_sector, last_sector)
 ' Shared-cache coherence for a written or erased LBA range: clear every dir/FAT/data tag
@@ -15667,7 +15721,9 @@ PRI reloadHandleBuffers(first_sector, last_sector) | idx, tag
 PRI storeSector(sector, buf_type) : status
 ' One sector written the way every caller of the driver's single-block write path means
 ' it, in this order: refuse a destination below the volume (the metadata-region floor,
-' below), mark the volume in use if that is still to be done (markVolumeDirty()), hand the
+' below), refuse a destination past the card's end (pastCardEnd(): E_INVALID_PARAM for a raw
+' write, E_BAD_CHAIN for a filesystem one, whose chain or geometry named the sector), mark
+' the volume in use if that is still to be done (markVolumeDirty()), hand the
 ' sector to writeSector() for the transfer, and when the transfer fails read every clean
 ' handle buffer tagged with the sector from the card again (reloadHandleBuffers()), so
 ' the handle serves what the card holds whether or not the write landed.
@@ -15729,6 +15785,12 @@ PRI storeSector(sector, buf_type) : status
       return E_METADATA_PROTECTED
     return E_BAD_CHAIN
 
+  if pastCardEnd(sector, 1)                                                     '  refused before the session's mark, so a write that cannot happen writes nothing
+    invalidateCacheRange(sector, sector)                                        '  a buffer the caller tagged with this sector does not hold what the card holds
+    if raw_write_tier
+      return E_INVALID_PARAM                                                    '  the raw caller's argument
+    return E_BAD_CHAIN                                                          '  the filesystem's chain or geometry named a sector the card does not have
+
   ' The first write of a mounted session marks the volume in use in FAT[1], in both FATs,
   ' before this write reaches the card; when that mark fails, each later write tries it
   ' again until one succeeds. A write refused above writes nothing and does not count. See
@@ -15743,9 +15805,11 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 ' Write buffer into a sector using P2 streamer - hardware DMA for bulk 512-byte transfer.
 ' Reference: flash_loader.spin2 pattern for SPI writes
 '
-' THE TRANSFER ALONE. The metadata floor, the volume-in-use mark and the handle reload after
-' a failed write are storeSector()'s, around this call; every single-block writer goes
-' through that method except writeVolumeFlags(), which is the mark.
+' THE TRANSFER ALONE, with one guard. The metadata floor, the volume-in-use mark and the
+' handle reload after a failed write are storeSector()'s, around this call; every
+' single-block writer goes through that method except writeVolumeFlags(), which is the
+' mark. The one guard here is the card's end (pastCardEnd()), repeated from storeSector()
+' so that writeVolumeFlags()' own writes are bounded too.
 '
 ' PNY COMPATIBILITY: This implementation follows strict SPI write protocol:
 ' 1. CMD24 with sector address
@@ -15799,6 +15863,16 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 
   ' Invalidate cache for this buffer type after write
   LONG[p_cache] := -1
+
+  if pastCardEnd(sector, 1)                                                     '  refused before CMD24; the tag is already cleared, since the caller may have changed the buffer
+    DEBUG[CH_SECTOR]("  [writeSector] REFUSING sector ", udec_(sector), " past the card's end (", udec_(card_sector_count), " sectors)")
+#ifdef SD_INCLUDE_HEALTH
+    diag_write_sector := sector
+    diag_write_result := 0                                                      '  no transfer was made, so no transfer result is reported
+#endif
+    if raw_write_tier
+      return E_INVALID_PARAM                                                    '  the raw caller's argument
+    return E_BAD_CHAIN                                                          '  the filesystem's chain or geometry named a sector the card does not have
 
   ' Cross-tier cache coherence: the two other DAT tiers holding this sector are stale
   ' the moment this write lands. Dropped before the transfer, so a failed/partial write
@@ -16451,6 +16525,11 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
     last_cmd25_fail := WS_FAIL_METADATA_FLOOR
     return 0                                                                    ' nothing transferred, so zero is the true count
 
+  if count > 0 AND pastCardEnd(start_sector, count)                             ' refused before the session's mark and before CMD25: nothing is written
+    DEBUG[CH_SECTOR]("  [writeSectors] REFUSING ", udec_(count), " sectors at ", udec_(start_sector), ": past the card's end (", udec_(card_sector_count), " sectors)")
+    last_cmd25_fail := WS_FAIL_PAST_CARD_END
+    return 0                                                                    ' nothing transferred, so zero is the true count
+
   ' A raw write while mounted is a write of the session, as in storeSector(). The blocks
   ' come from the caller's buffer, so none of the driver's buffers is in flight.
   if count > 0 AND vol_mark_pending
@@ -16888,6 +16967,8 @@ PRI cmd18FailStatus() : status
     5: status := SUCCESS                                                        ' CMD12 R1 garbled, every sector validated -- tolerated on purpose
     6: status := E_TIMEOUT                                                      ' CMD18 was never acknowledged
     7: status := E_CRC_ERROR                                                    ' a received sector failed its own data CRC
+    RS_FAIL_PAST_CARD_END:
+       status := E_INVALID_PARAM                                                ' refused before the card was addressed: the range reaches past its end
     other: status := E_IO_ERROR                                                 ' unrecorded path -- still a failure
 
 PRI cmd25FailStatus() : status
@@ -16922,6 +17003,8 @@ PRI cmd25FailStatus() : status
     7: status := E_IO_ERROR                                                     ' CMD13 reported an error after the transfer
     WS_FAIL_METADATA_FLOOR:
        status := E_METADATA_PROTECTED                                           ' refused before the card was addressed at all -- nothing was sent
+    WS_FAIL_PAST_CARD_END:
+       status := E_INVALID_PARAM                                                ' refused before the card was addressed: the range reaches past its end
     WS_FAIL_XFI_REFUSED:
        status := E_TIMEOUT                                                      ' burst expired; the card refused the block, nothing written
     WS_FAIL_XFI_PROGRAMMED:
@@ -18126,6 +18209,65 @@ PRI fetchCID(p_cid) : status
 
   status := fetchDataRegister(CMD10, 0, p_cid, 16)
 
+PRI parseCardSectors(p_csd) : sectorCount | c_size, read_bl_len, c_size_mult
+' The card's user-area capacity in 512-byte sectors, from its CSD (SD Physical Layer
+' Simplified Specification v9.10, 5.3.2 for CSD version 1.0 and 5.3.3 for version 2.0,
+' p234: "memory capacity = (C_SIZE+1) * 512KByte").
+'
+' A capacity of exactly 2 TB, the SDXC ceiling, is 2^32 sectors and reads 0 here, which
+' callers take as "size not known".
+'
+' @param p_csd - Pointer to the 16 CSD bytes, most significant byte first
+' @returns sectorCount - Total number of 512-byte sectors in the user area
+' @local c_size - Capacity size field from CSD
+' @local read_bl_len - Read block length from CSD
+' @local c_size_mult - Size multiplier from CSD
+
+  ' CSD structure version is in bits [127:126] (byte 0, bits 7:6)
+  if (BYTE[p_csd][0] >> 6) == 0
+    ' CSD Version 1.0 (SDSC)
+    read_bl_len := BYTE[p_csd][5] & $0F
+    c_size := (BYTE[p_csd][6] & $03) << 10
+    c_size |= BYTE[p_csd][7] << 2
+    c_size |= BYTE[p_csd][8] >> 6
+    c_size_mult := (BYTE[p_csd][9] & $03) << 1
+    c_size_mult |= BYTE[p_csd][10] >> 7
+    sectorCount := (c_size + 1) << (c_size_mult + 2 + read_bl_len - 9)
+    DEBUG[CH_IDENT]("  [parseCardSectors] CSD v1.0: ", udec(sectorCount), " sectors")
+  else
+    ' CSD Version 2.0 (SDHC/SDXC)
+    c_size := (BYTE[p_csd][7] & $3F) << 16
+    c_size |= BYTE[p_csd][8] << 8
+    c_size |= BYTE[p_csd][9]
+    sectorCount := (c_size + 1) << 10                   ' * 1024 sectors (512KB units)
+    DEBUG[CH_IDENT]("  [parseCardSectors] CSD v2.0: ", udec(sectorCount), " sectors")
+
+PRI pastCardEnd(start_sector, count) : bPast
+' Whether a transfer of count sectors from start_sector reaches past the card's last sector.
+'
+' *** THE DRIVER REFUSES THESE ITSELF; IT DOES NOT LEAVE THE REFUSAL TO THE CARD. *** The
+' specification lets a card report an out-of-range address in the R1 of the command, in
+' the R1 of the next command (v9.10 4.20.3, p190: "ADDRESS_ERROR or OUT_OF_RANGE is indicated
+' either R1 of the memory read/write command or R1 of the next command (ex., CMD12 or
+' CMD13)"), or, for a write, only once programming has run (7.2.4 p290: "Some errors (e.g.
+' address out of range, write protect violation etc.) are detected during programming
+' only"). And a card may say nothing at all and let the read time out. The capacity is in
+' the CSD (5.3.3), so the driver knows the end and answers every card the same way: at
+' once, before any command is sent. The raw API returns E_INVALID_PARAM (the caller named
+' the sector); the filesystem's paths return E_BAD_CHAIN (its chain or geometry did).
+'
+' Sector numbers are unsigned (see invalidateCacheRange()), so the compares are too, and
+' the length test is written as a subtraction so start_sector + count cannot overflow.
+' A size of 0 (the CSD could not be read at init) refuses nothing, and the card's own
+' checks are then the only ones.
+'
+' @param start_sector - First LBA of the transfer
+' @param count - Sectors in the transfer, 1 or more
+' @returns bPast - TRUE when any sector of the transfer is at or past card_sector_count
+
+  if card_sector_count <> 0
+    bPast := start_sector +>= card_sector_count OR count +> card_sector_count - start_sector
+
 PRI parseTransSpeed(p_csd) : speed_hz | tran_speed, time_val, mult_val
 ' Parse TRAN_SPEED from CSD register - returns max transfer speed in Hz.
 ' TRAN_SPEED format: bits [2:0] = rate unit, bits [6:3] = time value.
@@ -18298,8 +18440,10 @@ PRI identifyCard() | cid[4], csd[4]
   if fetchCSD(@csd) == SUCCESS
     card_max_speed_hz := parseTransSpeed(@csd)
     parseTimeouts(@csd)
+    card_sector_count := parseCardSectors(@csd)
   else
     DEBUG[CH_IDENT]("  [identifyCard] WARNING: Could not read CSD")
+    card_sector_count := 0                              ' size unknown: pastCardEnd() refuses nothing
     card_max_speed_hz := 25_000_000                     ' Default to 25 MHz
     card_read_timeout_ms := 100                         ' Safe defaults
 #ifdef SD_INCLUDE_INSTRUMENT

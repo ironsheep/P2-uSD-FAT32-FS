@@ -103,6 +103,10 @@ CON
     ' the call wrote the buffer
     UNTOUCHED_FILL  = $C3
 
+    ' A refusal the driver makes before sending the card anything takes a mailbox round trip,
+    ' microseconds. The card's own read timeout is 100 ms or more, so 5 ms separates the two.
+    REFUSAL_MS_MAX  = 5
+
     ' The out-of-reach probes' pin set, in a pin group with nothing attached on the rig
     ' (PROBE_BASE), so a probe a defect accepted would drive only unattached pins. BAD_DATA_PIN
     ' is five from PROBE_SCK: outside the +/-3 the smart-pin selector reaches, so a pin set with
@@ -975,16 +979,23 @@ PRI reportedHzFor(targetHz) : hz | halfPeriod
     halfPeriod #>= SPI_HALF_PERIOD_MIN
     hz := (clkfreq + (halfPeriod * 2) - 1) / (halfPeriod * 2)
 
-PRI testCardEnd() | cardSectors, errCode, lastStatus, pastStatus
-' The card says where it ends: its last sector, cardSizeSectors() - 1, reads, and the sector
-' after it is refused. The refused read must leave the caller's buffer as it was given and
-' put its code in ERROR(), and the card must still read afterwards.
+PRI testCardEnd() | cardSectors, errCode, lastStatus, pastStatus, writeStatus, writeErr, callsBefore, callsAfterRead, callsAfterWrite, startMs, elapsedMs
+' The card says where it ends: its last sector, cardSizeSectors() - 1, reads, and the driver
+' refuses a read and a write of the sector after it before sending the card anything.
 '
-' The refusal is one of the two codes readSectorRaw() documents for a sector past the card's
-' end. The spec lets the card say it either way: an R1 with its parameter or address error bit
-' (7.3.2.1), which the driver returns as E_IO_ERROR, or a data error token with its out-of-range
-' bit (7.3.3.3), which it returns as E_BAD_RESPONSE. Which one a card sends is the card's
-' choice, so the test accepts those two and no other code.
+' readSectorRaw() and writeSectorRaw() document a sector at or past cardSizeSectors() as
+' refused with E_INVALID_PARAM, at once and on every card. The driver checks the address
+' itself because cards report an out-of-range address in different ways and some not at all:
+' the SD Physical Layer Simplified Specification v9.10 lets a card report it in the R1 of the
+' command or of the next command (4.20.3, p190), and for a write only after programming
+' (7.2.4, p290). So the test proves the driver's refusal, not the card's:
+'   - the code is E_INVALID_PARAM and ERROR() carries it, for the read and for the write;
+'   - nothing was sent: the driver's count of SPI byte transfers (getRxCallCount()) does
+'     not move across either call;
+'   - it is at once: the read returns inside REFUSAL_MS_MAX, far below the card's own
+'     100 ms read timeout;
+'   - the refused read leaves the caller's buffer as it was given;
+'   - the card still reads afterwards.
 '
 ' Before cardSizeSectors() an initCardOnly() refused for its pins leaves E_BAD_PIN_CONFIG in
 ' ERROR(), and that is checked, so the SUCCESS read after it was written by the query.
@@ -993,9 +1004,16 @@ PRI testCardEnd() | cardSectors, errCode, lastStatus, pastStatus
 ' @local errCode - ERROR() after the refused initCardOnly(), after cardSizeSectors(), then after the refused read
 ' @local lastStatus - the read of the last sector
 ' @local pastStatus - the read of the sector past the end
+' @local writeStatus - the write of the sector past the end
+' @local writeErr - ERROR() after the refused write
+' @local callsBefore - getRxCallCount() before the refused read
+' @local callsAfterRead - getRxCallCount() after the refused read
+' @local callsAfterWrite - getRxCallCount() after the refused write
+' @local startMs - GETMS() before the refused read
+' @local elapsedMs - milliseconds the refused read took
 
-    utils.startTest(@"The card's last sector reads; the next is refused and the buffer left as given")
-    utils.setCheckCountPerTest(7)
+    utils.startTest(@"The card's last sector reads; a read and a write of the next are refused before the card is sent anything")
+    utils.setCheckCountPerTest(12)
     sd.initCardOnly(PROBE_CS, BAD_DATA_PIN, PROBE_MISO, PROBE_SCK)
     errCode := sd.ERROR()
     utils.evaluateSubValue(errCode, @"a refused initCardOnly() left E_BAD_PIN_CONFIG in ERROR() (precondition)", sd.E_BAD_PIN_CONFIG)
@@ -1005,15 +1023,27 @@ PRI testCardEnd() | cardSectors, errCode, lastStatus, pastStatus
     utils.initGuard(@read_buf_guard)
     lastStatus := sd.readSectorRaw(cardSectors - 1, @read_buf)
     utils.fillBufferWithValue(@read_buf, sd.SECTOR_SIZE, UNTOUCHED_FILL)
+    callsBefore := sd.getRxCallCount()
+    startMs := GETMS()
     pastStatus := sd.readSectorRaw(cardSectors, @read_buf)
+    elapsedMs := GETMS() - startMs
     errCode := sd.ERROR()
+    callsAfterRead := sd.getRxCallCount()
+    writeStatus := sd.writeSectorRaw(cardSectors, @write_buf)
+    writeErr := sd.ERROR()
+    callsAfterWrite := sd.getRxCallCount()
     utils.checkGuard(@read_buf_guard, @"read_buf guard")
-    debug(zstr_(@qCardEnd), "=", udec_(cardSectors), " ", zstr_(@qLastSectorRead), "=", sdec_(lastStatus), " ", zstr_(@qPastEndRead), "=", sdec_(pastStatus))
+    debug(zstr_(@qCardEnd), "=", udec_(cardSectors), " ", zstr_(@qLastSectorRead), "=", sdec_(lastStatus), " ", zstr_(@qPastEndRead), "=", sdec_(pastStatus), " in ", udec_(elapsedMs), " ms, write=", sdec_(writeStatus), " transfers ", udec_(callsBefore), "/", udec_(callsAfterRead), "/", udec_(callsAfterWrite))
     utils.evaluateSubValue(lastStatus, @"the last sector (cardSizeSectors() - 1) reads", sd.SUCCESS)
-    utils.evaluateSubBool(pastStatus == sd.E_IO_ERROR OR pastStatus == sd.E_BAD_RESPONSE, @"the sector past the end (cardSizeSectors()) is refused with E_IO_ERROR or E_BAD_RESPONSE", true)
-    utils.evaluateSubValue(errCode, @"ERROR() carries the refusal's code", pastStatus)
+    utils.evaluateSubValue(pastStatus, @"the read of the sector past the end (cardSizeSectors()) is refused with E_INVALID_PARAM", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(errCode, @"ERROR() carries the read's refusal", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(callsAfterRead - callsBefore, @"the refused read sent the card nothing (no SPI transfer)", 0)
+    utils.evaluateSubBool(elapsedMs <= REFUSAL_MS_MAX, @"the refused read returned at once, within REFUSAL_MS_MAX", true)
     utils.evaluateSubBool(utils.verifyBufferValue(@read_buf, sd.SECTOR_SIZE, UNTOUCHED_FILL), @"the refused read left the buffer as given", true)
-    utils.evaluateSubValue(sd.readSectorRaw(0, @read_buf), @"the card still reads after the refusal", sd.SUCCESS)
+    utils.evaluateSubValue(writeStatus, @"the write of the sector past the end is refused with E_INVALID_PARAM", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(writeErr, @"ERROR() carries the write's refusal", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(callsAfterWrite - callsAfterRead, @"the refused write sent the card nothing (no SPI transfer)", 0)
+    utils.evaluateSubValue(sd.readSectorRaw(0, @read_buf), @"the card still reads after the refusals", sd.SUCCESS)
     utils.showSubTestResults()
 
 PRI dumpWriteFailDiag() | code, r1, dresp, sec, cmd13, r1_ms, r1_polls, last_op

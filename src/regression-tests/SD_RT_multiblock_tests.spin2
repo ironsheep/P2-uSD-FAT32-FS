@@ -116,6 +116,13 @@ CON
     COUNT_ZERO_FILL         = $5A       ' sentinel in read_buf for the count=0 read
     COUNT_ZERO_WRITE_FILL   = $A5       ' what the count=0 write is handed; it must never reach the card
     NEGATIVE_COUNT          = -1        ' the negative count the refusal test asks for
+
+    ' The card-end tests. END_SPAN sectors end exactly on the card's last sector; the crossing
+    ' range starts END_SPAN / 2 sectors before the end and asks for END_SPAN, so half of it
+    ' lies past the end. Both tests only read the card: the crossing write must be refused.
+    END_SPAN                = 4
+    CROSS_WRITE_FILL        = $3C       ' what the crossing write is handed; it must never reach the card
+    CROSS_READ_FILL         = $69       ' sentinel in read_buf for the crossing read
     FORCED_CMD13_R1         = $04       ' R1 the forced CMD13 answer carries (illegal command)
     FORCED_CMD13_STATUS     = $20       ' STATUS byte it carries, so both bytes of the R2 are seen
 
@@ -415,6 +422,15 @@ PRI runTests() | result, cardSectors
     ' ========================================
     utils.startTestGroup(@"CMD23 (SET_BLOCK_COUNT) in SPI Mode")
     testCmd23AgreesWithTable()
+
+    ' ========================================
+    ' TEST 12: the card's end -- a read ending on it, and a range crossing it
+    ' ========================================
+    utils.startTestGroup(@"The Card's End")
+    if utils.requireSetup(cardSectors +> END_SPAN, @"SETUP: cardSizeSectors() is larger than END_SPAN")
+        testReadEndsOnLastSector(cardSectors)
+        testRangeCrossingEnd(cardSectors)
+        testLastBlockOutOfRange(cardSectors)
 
     ' Report stack depth while worker cog is still running
 #ifdef SD_INCLUDE_STACK_CHECK
@@ -1203,6 +1219,175 @@ PRI testCmd18Cmd13Fault() | sector, writeStatus, readStatus, errCount, reportedE
         utils.evaluateSubValue(reportedErr, @"ERROR() names the fault (E_IO_ERROR)", sd.E_IO_ERROR)
         utils.evaluateSubValue(failPath, @"the failure is named as the CMD13 path", 4)
         utils.showSubTestResults()
+
+PRI testReadEndsOnLastSector(cardSectors) | idx, singleStatus, bSame
+' TEST 12a: a multi-block read of the card's last END_SPAN sectors is an ordinary read. The SD
+' Physical Layer Simplified Specification v9.10, 4.3.3 (p52), says a card may raise
+' OUT_OF_RANGE after the last block of the user area is read with CMD18, and that the host
+' should ignore it, so the read returns SUCCESS with every sector counted. Each sector it
+' delivers is then compared with the same sector read alone.
+'
+' @param cardSectors - cardSizeSectors()
+' @local idx - which of the END_SPAN sectors
+' @local singleStatus - the single-sector reads all returned SUCCESS
+' @local bSame - every sector the multi-block read delivered matches its single-sector read
+
+    utils.startTest(@"A multi-block read ending on the card's last sector is an ordinary read")
+    utils.setCheckCountPerTest(6)
+    utils.initGuard(@read_buf_guard)
+    utils.initGuard(@fence_buf_guard)
+    readChecked(cardSectors - END_SPAN, END_SPAN, @read_buf, @"the read of the card's last END_SPAN sectors returns SUCCESS")
+    singleStatus := true
+    bSame := true
+    repeat idx from 0 to END_SPAN - 1
+        if sd.readSectorRaw(cardSectors - END_SPAN + idx, @fence_buf) <> sd.SUCCESS
+            singleStatus := false
+        elseif firstDifference(@read_buf + idx * sd.SECTOR_SIZE, @fence_buf, sd.SECTOR_SIZE) <> -1
+            bSame := false
+    utils.checkGuard(@read_buf_guard, @"read_buf guard")
+    utils.checkGuard(@fence_buf_guard, @"fence_buf guard")
+    utils.evaluateSubBool(singleStatus, @"each of those sectors also reads alone", true)
+    utils.evaluateSubBool(bSame, @"each sector the multi-block read delivered matches its single-sector read", true)
+    utils.showSubTestResults()
+
+PRI testRangeCrossingEnd(cardSectors) | bSnapshot, bArmedW, callsW, writeStatus, writeErr, writeCount, callsAfterW, bArmedR, callsR, readStatus, readErr, readCount, callsAfterR, pastStatus, onePastStatus, bUnchanged, idx
+' TEST 12b: a range that reaches past the card's last sector is refused whole by the driver,
+' before the card is sent anything. readSectorsRaw() and writeSectorsRaw() document it: the
+' return and ERROR() are E_INVALID_PARAM, lastRawSectorCount() reads 0, nothing is read or
+' written, not even the sectors before the end. The range starts END_SPAN / 2 sectors before
+' the end. A range that starts exactly at the end is refused the same way. "Nothing was sent"
+' is the driver's count of SPI byte transfers (getRxCallCount()), unchanged across each call;
+' "nothing was written" is the last END_SPAN / 2 sectors reading back as they did before.
+'
+' @param cardSectors - cardSizeSectors()
+' @local bSnapshot - the last END_SPAN / 2 sectors were read before the calls
+' @local bArmedW - the oracles were left at 1 and E_BAD_PIN_CONFIG before the write
+' @local callsW - getRxCallCount() before the write
+' @local writeStatus - the crossing write's return
+' @local writeErr - ERROR() after it
+' @local writeCount - lastRawSectorCount() after it
+' @local callsAfterW - getRxCallCount() after the write
+' @local bArmedR - the oracles were left at 1 and E_BAD_PIN_CONFIG before the read
+' @local callsR - getRxCallCount() before the read
+' @local readStatus - the crossing read's return
+' @local readErr - ERROR() after it
+' @local readCount - lastRawSectorCount() after it
+' @local callsAfterR - getRxCallCount() after the read
+' @local pastStatus - a one-sector read that starts at the end
+' @local onePastStatus - an END_SPAN read whose last sector is one past the end
+' @local bUnchanged - the last END_SPAN / 2 sectors read back as they did before
+' @local idx - which of those sectors
+
+    utils.startTest(@"A range that crosses the card's end is refused whole, before the card is sent anything")
+    utils.setCheckCountPerTest(15)
+    utils.initGuard(@read_buf_guard)
+    utils.initGuard(@large_read_buf_guard)
+    utils.initGuard(@fence_buf_guard)
+    bSnapshot := true
+    repeat idx from 0 to END_SPAN / 2 - 1
+        if sd.readSectorRaw(cardSectors - END_SPAN / 2 + idx, @large_read_buf + idx * sd.SECTOR_SIZE) <> sd.SUCCESS
+            bSnapshot := false
+
+    bytefill(@large_write_buf, CROSS_WRITE_FILL, END_SPAN * sd.SECTOR_SIZE)
+    bArmedW := armOracles(1)
+    callsW := sd.getRxCallCount()
+    writeStatus := sd.writeSectorsRaw(cardSectors - END_SPAN / 2, END_SPAN, @large_write_buf)
+    writeErr := sd.ERROR()
+    writeCount := sd.lastRawSectorCount()
+    callsAfterW := sd.getRxCallCount()
+
+    bArmedR := armOracles(1)
+    callsR := sd.getRxCallCount()
+    bytefill(@read_buf, CROSS_READ_FILL, END_SPAN * sd.SECTOR_SIZE)
+    readStatus := sd.readSectorsRaw(cardSectors - END_SPAN / 2, END_SPAN, @read_buf)
+    readErr := sd.ERROR()
+    readCount := sd.lastRawSectorCount()
+    callsAfterR := sd.getRxCallCount()
+    pastStatus := sd.readSectorsRaw(cardSectors, 1, @read_buf)
+    onePastStatus := sd.readSectorsRaw(cardSectors - END_SPAN + 1, END_SPAN, @read_buf)
+    utils.checkGuard(@read_buf_guard, @"read_buf guard")
+
+    bUnchanged := true
+    repeat idx from 0 to END_SPAN / 2 - 1
+        if sd.readSectorRaw(cardSectors - END_SPAN / 2 + idx, @fence_buf) <> sd.SUCCESS
+            bUnchanged := false
+        elseif firstDifference(@fence_buf, @large_read_buf + idx * sd.SECTOR_SIZE, sd.SECTOR_SIZE) <> -1
+            bUnchanged := false
+    utils.checkGuard(@large_read_buf_guard, @"large_read_buf guard")
+    utils.checkGuard(@fence_buf_guard, @"fence_buf guard")
+
+    debug("   crossing write ", sdec_(writeStatus), " ERROR() ", sdec_(writeErr), " count ", sdec_(writeCount), "; read ", sdec_(readStatus), " ERROR() ", sdec_(readErr), " count ", sdec_(readCount), "; at the end ", sdec_(pastStatus))
+    utils.evaluateSubBool(bSnapshot, @"precondition: the card's last END_SPAN / 2 sectors were read before the calls", true)
+    utils.evaluateSubBool(bArmedW, @"precondition: lastRawSectorCount() read 1 and ERROR() E_BAD_PIN_CONFIG before the write", true)
+    utils.evaluateSubValue(writeStatus, @"the crossing write is refused with E_INVALID_PARAM", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(writeCount, @"crossing write: lastRawSectorCount() 0", 0)
+    utils.evaluateSubValue(writeErr, @"crossing write: ERROR() E_INVALID_PARAM", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(callsAfterW - callsW, @"the crossing write sent the card nothing (no SPI transfer)", 0)
+    utils.evaluateSubBool(bArmedR, @"precondition: lastRawSectorCount() read 1 and ERROR() E_BAD_PIN_CONFIG before the read", true)
+    utils.evaluateSubValue(readStatus, @"the crossing read is refused with E_INVALID_PARAM", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(readCount, @"crossing read: lastRawSectorCount() 0", 0)
+    utils.evaluateSubValue(readErr, @"crossing read: ERROR() E_INVALID_PARAM", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(callsAfterR - callsR, @"the crossing read sent the card nothing (no SPI transfer)", 0)
+    utils.evaluateSubBool(utils.verifyBufferValue(@read_buf, END_SPAN * sd.SECTOR_SIZE, CROSS_READ_FILL), @"the crossing read left the buffer untouched", true)
+    utils.evaluateSubValue(pastStatus, @"a read that starts at the card's end is refused with E_INVALID_PARAM", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(onePastStatus, @"a read that ends one sector past the card's end is refused with E_INVALID_PARAM", sd.E_INVALID_PARAM)
+    utils.evaluateSubBool(bUnchanged, @"the card's last sectors still hold what they held: the crossing write wrote nothing", true)
+    utils.showSubTestResults()
+
+PRI testLastBlockOutOfRange(cardSectors) | endStatus, endPath, midStatus, midPath, otherStatus, otherPath, errCount
+' TEST 12c: the OUT_OF_RANGE a card may raise after a CMD18 read of its last block is ignored
+' there, and only there (v9.10 4.3.3, p52: "When the last block of user area is read using
+' CMD18, the host should ignore OUT_OF_RANGE error that may occur even the sequence is
+' correct"). A card raises it or not at its own choice, so the post-transfer CMD13 is forced
+' (debugForceCMD13Response()) to report it, and the three cases that bound the rule are read:
+'   - R1 $00, status OUT_OF_RANGE ($80), a read ending on the last sector: SUCCESS, path 0;
+'   - the same report after a read that ends mid-card: E_IO_ERROR, path 4;
+'   - R1 $00, status OUT_OF_RANGE plus another bit ($A0), ending on the last sector: E_IO_ERROR,
+'     path 4.
+' Every case only reads. The CMD13 check is forced to run even on a card whose CMD13 the
+' init's probe distrusted (setForceCmd13()), or there would be no status to report.
+'
+' @param cardSectors - cardSizeSectors()
+' @local endStatus - the read ending on the last sector, OUT_OF_RANGE alone
+' @local endPath - getLastCMD18FailPath() after it
+' @local midStatus - the mid-card read, OUT_OF_RANGE alone
+' @local midPath - getLastCMD18FailPath() after it
+' @local otherStatus - the read ending on the last sector, OUT_OF_RANGE plus another bit
+' @local otherPath - getLastCMD18FailPath() after it
+' @local errCount - injections that fired, across the three reads
+
+    utils.startTest(@"After a read of the card's last block a CMD13 OUT_OF_RANGE alone is ignored, and nowhere else")
+    utils.setCheckCountPerTest(7)
+    utils.initGuard(@read_buf_guard)
+    sd.clearTestErrors()
+    sd.setForceCmd13(TRUE)                                                      ' clearTestErrors() resets the override, so it is set after
+
+    sd.debugForceCMD13Response($00, $80, 1)
+    endStatus := sd.readSectorsRaw(cardSectors - END_SPAN, END_SPAN, @read_buf)
+    endPath := sd.getLastCMD18FailPath()
+
+    sd.debugForceCMD13Response($00, $80, 1)
+    midStatus := sd.readSectorsRaw(scratchBase + OFF_CMD13, END_SPAN, @read_buf)
+    midPath := sd.getLastCMD18FailPath()
+
+    sd.debugForceCMD13Response($00, $A0, 1)
+    otherStatus := sd.readSectorsRaw(cardSectors - END_SPAN, END_SPAN, @read_buf)
+    otherPath := sd.getLastCMD18FailPath()
+
+    errCount := sd.getTestErrorCount()
+    sd.clearTestErrors()
+    sd.setForceCmd13(FALSE)
+    utils.checkGuard(@read_buf_guard, @"read_buf guard")
+
+    debug("   last-block OUT_OF_RANGE: end ", sdec_(endStatus), " path ", udec_(endPath), "; mid-card ", sdec_(midStatus), " path ", udec_(midPath), "; with another bit ", sdec_(otherStatus), " path ", udec_(otherPath), "; injections ", udec_(errCount))
+    utils.evaluateSubValue(errCount, @"the CMD13 injection fired once for each of the three reads", 3)
+    utils.evaluateSubValue(endStatus, @"ending on the last sector, OUT_OF_RANGE alone: the read returns SUCCESS", sd.SUCCESS)
+    utils.evaluateSubValue(endPath, @"ending on the last sector, OUT_OF_RANGE alone: no failure path", 0)
+    utils.evaluateSubValue(midStatus, @"ending mid-card, OUT_OF_RANGE: the read fails with E_IO_ERROR", sd.E_IO_ERROR)
+    utils.evaluateSubValue(midPath, @"ending mid-card, OUT_OF_RANGE: the CMD13 path", 4)
+    utils.evaluateSubValue(otherStatus, @"ending on the last sector, OUT_OF_RANGE with another bit: the read fails with E_IO_ERROR", sd.E_IO_ERROR)
+    utils.evaluateSubValue(otherPath, @"ending on the last sector, OUT_OF_RANGE with another bit: the CMD13 path", 4)
+    utils.showSubTestResults()
 
 PRI firstDifference(pGot, pWant, length) : diffIdx | idx
 ' Find the first byte at which two ranges differ, and print the two bytes there

@@ -527,6 +527,10 @@ outside 1980 to 2107 (`E_INVALID_PARAM`) and still does.
     with no first cluster: now `E_BAD_CHAIN`.
 16. Code that parsed `fileName()` at its first space: it now returns the whole stored name,
     with a directory's extension.
+17. A raw read or write at or past `cardSizeSectors()`, or a multi-sector range that reaches
+    past it: now `E_INVALID_PARAM` at once, with nothing sent to the card. Before, the result
+    was whatever the card did: `E_IO_ERROR`, `E_BAD_RESPONSE`, or `E_TIMEOUT` after a wait of
+    up to a second on a card that stayed silent.
 
 Everything else about these two methods -- their parameters, and the shape of a partial
 transfer -- is unchanged.

@@ -152,3 +152,10 @@ SCR: $02 $B5 $80 $43 $00 $00 $00 $00
 - Product name "00000" and revision "0.0" = OEM/white-label product
 - Currently formatted with P2FMTER and used as primary development card
 - Third different silicon source found in Gigastone cards
+- **Stays silent on a read past its end.** A CMD17 for sector 15_218_688 (one past the last)
+  got neither of the refusals the SD specification describes, an R1 error bit or a data error
+  token, and the driver of the time gave up with E_TIMEOUT
+  (`tools/logs/SD_RT_raw_sector_tests_261110-115049.log`, 2026-11-10, 320 MHz). The violet
+  Gigastone 64GB refuses the same read with an R1 error at once. The driver now refuses a
+  sector past the card's end itself, before anything is sent, so this card's behaviour no
+  longer reaches a caller.
