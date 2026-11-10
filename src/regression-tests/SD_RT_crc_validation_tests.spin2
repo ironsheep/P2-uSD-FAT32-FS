@@ -144,6 +144,11 @@ CON
      POS_DRESP_FORGED = 5120                                                    ' test 29: the write whose data response is forged to a write error
      POS_DRESP_AFTER  = 5632                                                    ' test 29: the normal write after it
 
+     ' Test 5's two printed write readings: slots of writeReading, WR_FIELDS longs each
+     WR_FORCED = 0
+     WR_NORMAL = 1
+     WR_FIELDS = 10
+
      ' Forged "still initializing" ACMD41 replies for the init-timeout test: far more than the
      ' polls that fit in ACMD41_TIMEOUT_SECS (one per ACMD41_POLL_DELAY_MS at most), so the
      ' loop's own deadline ends the init before the count runs out
@@ -193,6 +198,10 @@ cardCid_guard   BYTE    0[utils.GUARD_SIZE]
 
 ' First data sector as the scratch gate read it from the boot record, for the NOT RUN lines
 scratchFirstData LONG   0
+
+' Test 5's two writes as latched right after each: status, getWriteDiag() code, R1, token and
+' sector, the CMD pre-select byte and its command, R1 polls, busy ms, busy timed out
+writeReading    LONG    0[2 * WR_FIELDS]
 
 ' The scratch sector scratchRegionStart() chose, or its negative status when it chose none
 crcScratchSec   LONG    0
@@ -699,14 +708,18 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         sd.clearTestErrors()
         utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_FORCED_WRITE)
         sd.setTestForceWriteError(1)
-        sd.writeSectorRaw(crcScratchSec, @writeBuffer)
+        writeStatus := sd.writeSectorRaw(crcScratchSec, @writeBuffer)
+        captureWriteReading(WR_FORCED, writeStatus)
         errCount := sd.getTestErrorCount()
         debug(zstr_(@cForcedWriteHook), " ", udec_(errCount), " time(s)")
         utils.evaluateSubValue(errCount, @"the forced error happened: the hook corrupted exactly one attempt", 1)
         sd.clearTestErrors()
         utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_NORMAL_WRITE)
         writeStatus := sd.writeSectorRaw(crcScratchSec, @writeBuffer)
+        captureWriteReading(WR_NORMAL, writeStatus)
         errCount := sd.getTestErrorCount()
+        printWriteReading(@"forced write", WR_FORCED)
+        printWriteReading(@"normal write", WR_NORMAL)
         bytefill(@readBuffer, 0, BUFFER_SIZE)
         utils.initGuard(@readBuffer_guard)
         readStatus := sd.readSectorRaw(crcScratchSec, @readBuffer)
@@ -1700,6 +1713,59 @@ PRI measureWriteCrcLimb(pLimbLabel, seedPos, badPos, badAttempts) : hookFired, w
         pVerdict := @"the sector holds NEITHER pattern -- copy this line verbatim"
 
     debug("  [write-crc ", zstr_(pLimbLabel), "] seed write=", sdec_(seedStatus), " ", zstr_(@cBadCrcWriteStatus), "=", sdec_(writeStatus), " last token=", uhex_byte_(diagToken), " diag=", udec_(diagCode), " R1=", uhex_byte_(diagR1), " sector=", udec_(diagSector), " hook fired=", udec_(hookFired), " re-sends=", udec_(retryDelta), " ", zstr_(@cReadBackStatus), "=", sdec_(readStatus), ": ", udec_(matchesBad), " ", zstr_(@cBytesAsWritten), " ", udec_(matchesSeed), " as seeded -> ", zstr_(pVerdict))
+
+PRI captureWriteReading(slot, writeStatus) | base, diagCode, diagR1, diagToken, diagSector, preByte, preOp, r1Ms, polls, r1Op
+' Latch the driver's record of the raw write just made into writeReading[slot], silently. Every
+' reading is replaced by the next write or command, so this is called immediately after the
+' write; printWriteReading() prints it later.
+'
+' What each reading is, and when it is stale:
+'   - getWriteDiag() code, R1 and sector are set by every writeSector() call that gets as far
+'     as the transfer. The data-response token is set only when a token was read (or forced);
+'     it is not reset at the start of a write, so after diag 1, 8, 9 or 13 it is the token of
+'     an earlier attempt or write.
+'   - busy ms and timed out are written only by the busy wait. A write that ends in diag 1, 2,
+'     8, 9, 12 or 13 does not run it, so they then show an earlier write's.
+'   - pre-select and R1 polls describe the last cmd() call, which after a successful write is
+'     its CMD13 (op 13), not its CMD24 (op 24); see getCmdPreselectByte().
+'
+' @param slot - WR_FORCED or WR_NORMAL
+' @param writeStatus - writeSectorRaw() status of the write just made
+' @local base - index of the slot's first reading
+' @local diagCode - getWriteDiag() outcome
+' @local diagR1 - getWriteDiag() CMD24 R1
+' @local diagToken - getWriteDiag() data-response token
+' @local diagSector - getWriteDiag() sector
+' @local preByte - getCmdPreselectByte() byte
+' @local preOp - the command that byte belongs to
+' @local r1Ms - getCmdR1Diag() latency (unused)
+' @local polls - getCmdR1Diag() byte polls before the R1
+' @local r1Op - getCmdR1Diag() command
+
+    base := slot * WR_FIELDS
+    diagCode, diagR1, diagToken, diagSector := sd.getWriteDiag()
+    preByte, preOp := sd.getCmdPreselectByte()
+    r1Ms, polls, r1Op := sd.getCmdR1Diag()
+    LONG[@writeReading][base + 0] := writeStatus
+    LONG[@writeReading][base + 1] := diagCode
+    LONG[@writeReading][base + 2] := diagR1
+    LONG[@writeReading][base + 3] := diagToken
+    LONG[@writeReading][base + 4] := diagSector
+    LONG[@writeReading][base + 5] := preByte
+    LONG[@writeReading][base + 6] := preOp
+    LONG[@writeReading][base + 7] := polls
+    LONG[@writeReading][base + 8] := sd.debugGetLastBusyMs()
+    LONG[@writeReading][base + 9] := sd.debugGetLastBusyTimedOut()
+
+PRI printWriteReading(pLabel, slot) | base
+' Print one write's latched readings on ONE line. Prints a reading and scores nothing.
+'
+' @param pLabel - Which write this is, as a zero-terminated string
+' @param slot - WR_FORCED or WR_NORMAL: which captureWriteReading() slot to print
+' @local base - index of the slot's first reading
+
+    base := slot * WR_FIELDS
+    debug("  [write-crc ", zstr_(pLabel), "] status=", sdec_(LONG[@writeReading][base]), " diag=", udec_(LONG[@writeReading][base + 1]), " R1=", uhex_byte_(LONG[@writeReading][base + 2]), " token=", uhex_byte_(LONG[@writeReading][base + 3]), " sector=", udec_(LONG[@writeReading][base + 4]), " pre-select=", uhex_byte_(LONG[@writeReading][base + 5]), " op=", udec_(LONG[@writeReading][base + 6]), " R1 polls=", udec_(LONG[@writeReading][base + 7]), " busy ms=", udec_(LONG[@writeReading][base + 8]), " timed out=", udec_(LONG[@writeReading][base + 9]))
 
 PRI scratchRegionStart(sectorCount) : start | lba, status
 ' Choose sectorCount scratch sectors through utils.scratchRegion() and check their clusters are

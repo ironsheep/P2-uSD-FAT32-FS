@@ -1728,6 +1728,7 @@ DAT  ' ---- Singleton Control ----
 #ifdef SD_INCLUDE_DEBUG
         diag_cmd_r1_polls                       LONG    0                        ' Bytes polled in last cmd() before R1 arrived (or timeout)
         diag_cmd_last_op                        LONG    0                        ' Op code of last cmd() call (for context)
+        diag_cmd_preselect                      LONG    -1                       ' Byte clocked in while CS was low, just before the last cmd() call's frame: $00 = card driving DataOut low (busy), $FF = idle; -1 = no command yet
         diag_cmd_last_r1                        LONG    -1                       ' R1 byte the last cmd() call reported, latched after its poll loop exits; -1 = no R1 arrived (timed out) or no command yet
         diag_rx_stall_ops                       LONG    0                       ' First FOUR receive stalls, one packed byte each, lowest byte first
         diag_cmd_in_flight                      BYTE    RX_OP_NONE, 0[3]         ' (padded to a long: a lone BYTE here shifts every later DAT item by 1 mod 4 in DEBUG builds -- pnut-ts does not auto-align DAT longs) Opcode of the command frame currently in flight, RX_OP_NONE between frames
@@ -4935,6 +4936,28 @@ PUB getCmdR1Diag() : r1_ms, polls, op
 
   r1_ms := cmd_r1_ms
   polls := diag_cmd_r1_polls
+  op    := diag_cmd_last_op
+
+PUB getCmdPreselectByte() : value, op
+'' Get the byte clocked in from the card, with CS already low, immediately before the
+'' last cmd() call's command frame was sent.
+''
+'' A card that is reselected while it is still programming a block holds DataOut low
+'' (SD Physical Layer spec 7.2.4), so this byte is $00 when the card was busy at the moment
+'' the command was issued and $FF when it was idle. A forged R1 (setTestForceR1()) replaces
+'' the reply, not this byte: it is read before the forge is looked at.
+''
+'' It describes the LAST cmd() call only, and the next cmd() call replaces it. After a
+'' writeSector() that ends in diagnostic code 1, 2, 3, 5, 6, 8, 9, 10, 11, 12 or 13 the last
+'' cmd() is that write's CMD24 (its final attempt's, if it was re-sent): CMD13 runs only after a
+'' write that succeeded, and after a $0D data response. After a write that succeeded, the last
+'' cmd() is its CMD13, unless the card's CMD13 check is skipped; compare op with CMD24 before
+'' reading this as the write's own pre-select.
+''
+'' @returns value - The byte, $00..$FF, or -1 if no cmd() call has run yet
+'' @returns op    - CMD opcode of that call (same field getCmdR1Diag() reports)
+
+  value := diag_cmd_preselect
   op    := diag_cmd_last_op
 
 PUB getCmdLastR1() : r1, op
@@ -14654,7 +14677,11 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms,
   pinl(cs)                                                                          '  CS LOW = selected (standard active-LOW)
   if op == CMD0
     DEBUG[CH_INIT]("      [cmd] CS after pinl: ", udec_(pinr(cs)), " MISO=", udec_(pinr(miso)))
+#ifdef SD_INCLUDE_DEBUG
+  diag_cmd_preselect := sp_transfer(-1,8)                                           '  required for certain cards (512MB and 32GB cards fail without it); the byte it reads is kept for getCmdPreselectByte()
+#else
   sp_transfer(-1,8)                                                                 '  required for certain cards (512MB and 32GB cards fail without it)
+#endif
 #ifdef SD_INCLUDE_TEST_HOOKS
   ' TEST HOOK: forge a refusal of a NAMED command -- AND DO NOT SEND IT.
   '

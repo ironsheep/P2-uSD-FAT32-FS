@@ -1,0 +1,521 @@
+{Spin2_v49}
+'' =================================================================================================
+''
+''   File....... SD_write_after_resend_probe.spin2
+''   Purpose.... Measure what a clean raw write does when it follows, with no command between,
+''               a raw write whose first attempt carried an inverted data CRC and was re-sent
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... NOV 2026
+''   Updated.... 10 NOV 2026
+''
+'' =================================================================================================
+''
+'' WHAT IT DOES
+''
+'' With the card's CRC checking on, setTestForceWriteError(1) makes the first attempt of the next
+'' raw write carry an inverted data CRC. The card refuses that block ($0B), the driver waits for
+'' the card's busy to end and sends the block again, clean. This program writes the same scratch
+'' sector a second time, clean, and records what the second write returned.
+''
+'' Three arms, run interleaved (A, B, C each iteration) so that drift in time or card temperature
+'' reaches all three alike:
+''
+''   A  forced write, then a clean write, back to back
+''   B  forced write, then a raw read of the sector, then a clean write
+''   C  clean write, then a clean write (the control: no forced error anywhere)
+''
+'' THE PREDICTION UNDER TEST. After the re-send's busy period the card may assert busy again. The
+'' next CMD24 would then be issued to a card that is still programming: the card is reselected
+'' while busy (SD Physical Layer spec 7.2.4), so it drives DataOut low and the byte clocked in
+'' just before the command frame, with CS low, reads $00 instead of $FF. That byte is the
+'' "pre-select" byte (getCmdPreselectByte()). The busy $00 is then also taken as the command's R1
+'' (a response is the first byte with bit 7 clear), the block goes to a card that is not
+'' listening, and the write ends with no data-response token: getWriteDiag() code 2, token $FF.
+'' An R1 of $00 alone proves nothing, since a healthy CMD24 returns $00 too; the pre-select byte
+'' is what tells a busy card from an idle one. If the prediction holds, arm A's second-write
+'' failures show diag 2 with pre-select $00, and arms B and C never fail. A failure with
+'' pre-select $FF refutes it.
+''
+'' The pre-select byte belongs to the LAST cmd() call. After a failed write (diag 1, 2, 3, 5, 6,
+'' 8, 9, 10, 11, 12, 13) that is the write's own CMD24; after a successful write it is its CMD13
+'' (op 13), unless the card's CMD13 check is skipped. The lines print op beside the byte, and the
+'' "busy" counter below counts a pre-select byte other than $FF only when op is 24, the second
+'' write's own CMD24: a successful write's CMD24 byte is overwritten by its CMD13 and not seen.
+''
+'' Staleness of the other readings: the data-response token is not reset at the start of a write,
+'' so after diag 1, 8, 9 or 13 it is an earlier attempt's or write's. Busy ms and the timed-out
+'' flag are written only by the busy wait, which a write ending in diag 1, 2, 8, 9, 12 or 13 does
+'' not run, so they then show an earlier write's.
+''
+'' Each write fills the buffer with this run's nonce pattern at its own position (positions 512
+'' apart differ at every byte offset), so the read-back after the second write says whose data the
+'' sector holds: the second write's, the first write's, or neither.
+''
+'' WHAT IT PRINTS. The header (with the prediction), the card's identity and CRC-checking state,
+'' the scratch sector, then ONE line per deviating iteration (second-write status other than 0,
+'' the sector not holding the second write's pattern, a clean first write that failed in arm C,
+'' a mid-arm read that failed, or the hook count wrong), at most MAX_PRINTED_PER_ARM per arm, then
+'' one summary per arm: iterations, second-write failures by getWriteDiag() code, the R1, the
+'' data-response token and the pre-select byte of the failing second writes, the number of
+'' second writes whose CMD24 is seen issued to a busy card (op 24, pre-select other than $FF), and the pattern-not-
+'' intact count.
+''
+'' Deviation line fields, abbreviated to keep the debug text small: w1 and w2 are the first and
+'' second write; st = writeSectorRaw() status; dg = getWriteDiag() code; R1 = its CMD24 R1;
+'' tk = data-response token; pre = pre-select byte; op = the command that byte belongs to;
+'' pl = R1 byte polls; ms = busy ms; h = injected-error count; mid = arm B's read status;
+'' rb = read-back status; n2 and n1 = read-back bytes holding the second and the first write's
+'' pattern.
+''
+'' If the card's CRC checking is off the forced-error arms cannot run (the card would store the
+'' bad block and nothing would be refused), so only arm C runs.
+''
+'' The card runs in RAW mode throughout: initCardOnly(), never mount(). The scratch sector is
+'' chosen exactly as SD_RT_crc_validation_tests chooses its own: one sector in a whole cluster of
+'' the data area whose FAT cell reads free. Nothing is written outside it.
+''
+'' Build: SD_INCLUDE_ALL (carries the write diagnostics and the busy-time readings),
+'' SD_INCLUDE_TEST_HOOKS (the forced write error) and SD_INCLUDE_STACK_CHECK (the observer's
+'' worker-stack report). Add -D SD_PINS_EXTERNAL for the external SD header.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' Per-cog debug-INTERRUPT enable, one bit per cog. The printing cogs are the observer
+     ' (cog 0) and the probe (cog 1); the driver's worker (cog 2) is never in the mask.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin moves off P63, which is the bus monitor's SCK lane. P54 must
+     ' be free on the board.
+     DEBUG_PIN_RX    = 54
+
+     ' SD card pin assignments
+     ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
+     ' to use the external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+#else
+     SD_CS   = 60
+     SD_MOSI = 59
+     SD_MISO = 58
+     SD_SCK  = 61
+#endif
+     BUFFER_SIZE = 512
+
+     ' Iterations of the three-arm round
+     ITERATIONS = 100
+
+     ' The arms, in the order they run within an iteration
+     ARM_A = 0                                                                  ' forced write, then clean write
+     ARM_B = 1                                                                  ' forced write, read, then clean write
+     ARM_C = 2                                                                  ' clean write, then clean write
+     ARM_COUNT = 3
+
+     ' Deviation lines printed per arm; the rest are counted, not printed
+     MAX_PRINTED_PER_ARM = 20
+
+     ' Nonce-pattern positions are 512 * (1 + serial // PATTERN_PERIOD). Two positions k * 512
+     ' apart differ at every byte offset unless k is a multiple of 128, and writes near each
+     ' other in the sequence differ by 1, 2, or PATTERN_PERIOD - 1 or - 2 steps, so no write's
+     ' pattern can be mistaken for the write before it.
+     PATTERN_PERIOD = 126
+
+     ' Per-arm counters, kept in one table: stat[arm * STAT_COUNT + STAT_*]
+     STAT_ITERS      = 0                                                        ' iterations run
+     STAT_FAIL2      = 1                                                        ' second write status other than 0
+     STAT_NOT_INTACT = 2                                                        ' read-back did not hold the second write's pattern
+     STAT_FIRST_BAD  = 3                                                        ' first write status other than 0
+     STAT_MID_BAD    = 4                                                        ' arm B's read between the writes failed
+     STAT_HOOK_BAD   = 5                                                        ' injected-error count was not what the arm arms
+     STAT_PRINTED    = 6                                                        ' deviation lines printed
+     STAT_SUPPRESSED = 7                                                        ' deviations past the print cap
+     STAT_BUSY2      = 8                                                        ' second write's CMD24 pre-select byte other than $FF (seen only when CMD24 was its last command)
+     STAT_COUNT      = 9
+
+     ' getWriteDiag() codes run 0..13; slots past that collect any larger value
+     DIAG_SLOTS = 16
+     BYTE_VALUES = 256
+
+     ' Stack for the launched probe cog
+     SUITE_STACK_LONGS = 1024
+
+#ifdef __SPINTOOLS__
+#define SD_INCLUDE_ALL
+#define SD_INCLUDE_TEST_HOOKS
+#define SD_INCLUDE_STACK_CHECK
+#elseifdef __FLEXSPIN__
+#define SD_INCLUDE_ALL
+#define SD_INCLUDE_TEST_HOOKS
+#pragma exportdef SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+#define SD_INCLUDE_STACK_CHECK
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+#else
+#pragma exportdef SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+    cards : "isp_rt_cards"                      ' the card's name, by CID
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+DAT
+
+' Buffers
+writeBuffer     BYTE    0[BUFFER_SIZE]
+readBuffer      BYTE    0[BUFFER_SIZE]
+readBuffer_guard BYTE   0[utils.GUARD_SIZE]
+cardCid         BYTE    0[16]
+cardCid_guard   BYTE    0[utils.GUARD_SIZE]
+
+' The scratch sector chosen, or its negative status when none was
+scratchSec      LONG    0
+scratchFirstData LONG   0
+
+' Counters, by arm
+stat            LONG    0[ARM_COUNT * STAT_COUNT]
+failDiag        LONG    0[ARM_COUNT * DIAG_SLOTS]                               ' second-write failures by getWriteDiag() code
+failR1          LONG    0[ARM_COUNT * BYTE_VALUES]                              ' second-write failures by CMD24 R1
+failToken       LONG    0[ARM_COUNT * BYTE_VALUES]                              ' second-write failures by data-response token
+failPre         LONG    0[ARM_COUNT * BYTE_VALUES]                              ' second-write failures by pre-select byte
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
+' memory, not ours: the sentinel is written one long past the end of the stack.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+DAT { text held outside debug() }
+
+' The text of lines that carry no value, printed with zstr_() so that it does not enlarge the
+' debug format table.
+    cBannerRule         BYTE    "==============================================", 0
+    cBannerTitle        BYTE    "  SD Card Driver - Write After Re-send Probe", 0
+    cPrediction         BYTE    "  predicts: arm A second-write failures show diag 2 and pre-select $00 (the CMD24 went to a busy card); B and C never fail; pre-select $FF on a failure refutes it", 0
+    cInitFail           BYTE    "ERROR: Could not initialize the SD card!", 0
+    cCheckingOff        BYTE    "  CRC checking is OFF: the forced-error arms cannot run, only arm C runs", 0
+    cSkipScratch        BYTE    "  no scratch sector, nothing is written: status", 0
+    cArmA               BYTE    "A", 0
+    cArmB               BYTE    "B", 0
+    cArmC               BYTE    "C", 0
+
+PUB go() | suiteCog
+'' Entry point. Cog 0 launches the probe on cog 1 through the cog-map guard, watches it,
+'' reports, and emits END_SESSION. It touches no SD hardware.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody() | status
+' Runs on the launched cog. The done flag is set here so that an early return from the probe
+' still tells the observer it finished.
+
+    runProbe()
+    status := sd.unmount()                              ' ends the RAW session, early return included
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
+    suite_done := 1
+
+PRI runProbe() | status, cardIdx, bChecking, iter, arm, serial
+' Initialize raw, identify the card, choose the scratch sector, then run the interleaved arms
+' and print the summaries.
+
+    debug(" ")
+    debug(zstr_(@cBannerRule))
+    debug(zstr_(@cBannerTitle))
+    debug(zstr_(@cPrediction))
+    debug(zstr_(@cBannerRule))
+
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: initialize SD card for raw access")
+        debug(zstr_(@cInitFail))
+        return
+    sd.clearTestErrors()
+
+    bytefill(@cardCid, 0, 16)
+    utils.initGuard(@cardCid_guard)
+    status := sd.readCIDRaw(@cardCid)
+    utils.checkGuard(@cardCid_guard, @"cardCid guard")
+    cardIdx := cards.CARD_UNKNOWN
+    if status == sd.SUCCESS
+        cardIdx := cards.findCard(@cardCid)
+    bChecking := sd.commandCRCChecking()
+    debug("  card: ", zstr_(cards.cardName(cardIdx)), " CID=", uhex_long_(LONG[@cardCid][0]), " ", uhex_long_(LONG[@cardCid][1]), " ", uhex_long_(LONG[@cardCid][2]), " ", uhex_long_(LONG[@cardCid][3]), " CRC checking=", sdec_(bChecking), " (-1 = on) sysclk=", udec_(clkfreq))
+    ifnot bChecking
+        debug(zstr_(@cCheckingOff))
+
+    scratchSec := scratchRegionStart()
+    ifnot utils.requireSetup(scratchSec >= 0, @"SETUP: the scratch sector lies in the data area, inside the volume, on a free cluster")
+        debug(zstr_(@cSkipScratch), " ", sdec_(scratchSec), ", first data sector ", udec_(scratchFirstData))
+        return
+    debug("  scratch sector=", udec_(scratchSec), " first data sector=", udec_(scratchFirstData), " iterations per arm=", udec_(ITERATIONS))
+
+    serial := 0
+    repeat iter from 1 to ITERATIONS
+        repeat arm from ARM_A to ARM_C
+            if arm == ARM_C OR bChecking
+                runArm(arm, iter, serial)
+                serial += 2
+
+    repeat arm from ARM_A to ARM_C
+        if arm == ARM_C OR bChecking
+            printArmSummary(arm)
+
+PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus, diag1, r11, token1, sector1, diag2, r12, token2, sector2, busy1, busy2, hook1, hook2, hookArmed, matchesSecond, matchesFirst, byteIdx, posFirst, posSecond, bDeviates, slot, pre1, op1, polls1, pre2, op2, polls2, r1Ms, r1Op
+' One iteration of one arm: the first write (forced in arms A and B), arm B's read, the clean
+' second write, then a read-back that says whose data the sector holds. Records the counters
+' and prints a line when anything deviates.
+'
+' @param arm - ARM_A, ARM_B or ARM_C
+' @param iter - the iteration number, for the printed line
+' @param serial - write sequence number; the first write's pattern position follows from it, the second write's from serial + 1
+' @local firstStatus - writeSectorRaw() status of the first write
+' @local secondStatus - writeSectorRaw() status of the second write
+' @local midStatus - readSectorRaw() status of arm B's read between the writes (0 in the other arms)
+' @local readStatus - readSectorRaw() status of the final read-back
+' @local diag1 - getWriteDiag() code after the first write
+' @local r11 - getWriteDiag() CMD24 R1 after the first write
+' @local token1 - getWriteDiag() data-response token after the first write
+' @local sector1 - getWriteDiag() sector after the first write
+' @local diag2 - getWriteDiag() code after the second write
+' @local r12 - getWriteDiag() CMD24 R1 after the second write
+' @local token2 - getWriteDiag() data-response token after the second write
+' @local sector2 - getWriteDiag() sector after the second write
+' @local busy1 - debugGetLastBusyMs() after the first write
+' @local busy2 - debugGetLastBusyMs() after the second write
+' @local hook1 - getTestErrorCount() after the first write
+' @local hook2 - getTestErrorCount() after the second write
+' @local hookArmed - injected errors the first write is armed for (1 in arms A and B, 0 in C)
+' @local matchesSecond - read-back bytes equal to the second write's pattern
+' @local matchesFirst - read-back bytes equal to the first write's pattern
+' @local byteIdx - read-back byte offset
+' @local posFirst - nonce-pattern position of the first write
+' @local posSecond - nonce-pattern position of the second write
+' @local bDeviates - TRUE when anything about this iteration is not as a healthy card gives
+' @local slot - index into the arm's counters
+' @local pre1 - getCmdPreselectByte() byte after the first write
+' @local op1 - the command that byte belongs to
+' @local polls1 - getCmdR1Diag() byte polls before the R1, after the first write
+' @local pre2 - getCmdPreselectByte() byte after the second write
+' @local op2 - the command that byte belongs to
+' @local polls2 - getCmdR1Diag() byte polls before the R1, after the second write
+' @local r1Ms - getCmdR1Diag() latency (unused)
+' @local r1Op - getCmdR1Diag() command (unused)
+
+    posFirst := patternPosition(serial)
+    posSecond := patternPosition(serial + 1)
+    hookArmed := (arm == ARM_C) ? 0 : 1
+    midStatus := sd.SUCCESS
+
+    ' First write. The hook is armed immediately before it: it is untargeted, so any write in
+    ' between would take it.
+    sd.clearTestErrors()
+    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, posFirst)
+    if hookArmed
+        sd.setTestForceWriteError(1)
+    firstStatus := sd.writeSectorRaw(scratchSec, @writeBuffer)
+    diag1, r11, token1, sector1 := sd.getWriteDiag()
+    busy1 := sd.debugGetLastBusyMs()
+    pre1, op1 := sd.getCmdPreselectByte()
+    r1Ms, polls1, r1Op := sd.getCmdR1Diag()
+    hook1 := sd.getTestErrorCount()
+    sd.clearTestErrors()
+
+    if arm == ARM_B
+        bytefill(@readBuffer, 0, BUFFER_SIZE)
+        utils.initGuard(@readBuffer_guard)
+        midStatus := sd.readSectorRaw(scratchSec, @readBuffer)
+        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+
+    ' Second write, clean, with nothing armed
+    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, posSecond)
+    secondStatus := sd.writeSectorRaw(scratchSec, @writeBuffer)
+    diag2, r12, token2, sector2 := sd.getWriteDiag()
+    busy2 := sd.debugGetLastBusyMs()
+    pre2, op2 := sd.getCmdPreselectByte()
+    r1Ms, polls2, r1Op := sd.getCmdR1Diag()
+    hook2 := sd.getTestErrorCount()
+
+    bytefill(@readBuffer, 0, BUFFER_SIZE)
+    utils.initGuard(@readBuffer_guard)
+    readStatus := sd.readSectorRaw(scratchSec, @readBuffer)
+    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+
+    ' Silent count: a mismatch against one pattern is a reading here, not a failure
+    matchesSecond := 0
+    matchesFirst := 0
+    repeat byteIdx from 0 to BUFFER_SIZE - 1
+        if BYTE[@readBuffer][byteIdx] == utils.nonceByte(posSecond + byteIdx)
+            matchesSecond++
+        elseif BYTE[@readBuffer][byteIdx] == utils.nonceByte(posFirst + byteIdx)
+            matchesFirst++
+
+    stat[arm * STAT_COUNT + STAT_ITERS]++
+    bDeviates := false
+    if op2 == 24 AND (pre2 & $FF) <> $FF                                        ' only when the byte is the second write's own CMD24
+        stat[arm * STAT_COUNT + STAT_BUSY2]++
+    if secondStatus <> sd.SUCCESS
+        failPre[arm * BYTE_VALUES + (pre2 & $FF)]++
+        stat[arm * STAT_COUNT + STAT_FAIL2]++
+        slot := diag2 <# (DIAG_SLOTS - 1)
+        failDiag[arm * DIAG_SLOTS + slot]++
+        failR1[arm * BYTE_VALUES + (r12 & $FF)]++
+        failToken[arm * BYTE_VALUES + (token2 & $FF)]++
+        bDeviates := true
+    if readStatus <> sd.SUCCESS OR matchesSecond <> BUFFER_SIZE
+        stat[arm * STAT_COUNT + STAT_NOT_INTACT]++
+        bDeviates := true
+    if firstStatus <> sd.SUCCESS
+        stat[arm * STAT_COUNT + STAT_FIRST_BAD]++
+        if arm == ARM_C
+            bDeviates := true
+    if midStatus <> sd.SUCCESS
+        stat[arm * STAT_COUNT + STAT_MID_BAD]++
+        bDeviates := true
+    if hook1 <> hookArmed OR hook2 <> 0
+        stat[arm * STAT_COUNT + STAT_HOOK_BAD]++
+        bDeviates := true
+
+    ifnot bDeviates
+        return
+    if stat[arm * STAT_COUNT + STAT_PRINTED] >= MAX_PRINTED_PER_ARM
+        stat[arm * STAT_COUNT + STAT_SUPPRESSED]++
+        return
+    stat[arm * STAT_COUNT + STAT_PRINTED]++
+    debug("  [", zstr_(armName(arm)), " #", udec_(iter), "] w1 st=", sdec_(firstStatus), " dg=", udec_(diag1), " R1=", uhex_byte_(r11), " tk=", uhex_byte_(token1), " pre=", uhex_byte_(pre1), " op=", udec_(op1), " pl=", udec_(polls1), " ms=", udec_(busy1), " h=", udec_(hook1), " mid=", sdec_(midStatus), " | w2 st=", sdec_(secondStatus), " dg=", udec_(diag2), " R1=", uhex_byte_(r12), " tk=", uhex_byte_(token2), " pre=", uhex_byte_(pre2), " op=", udec_(op2), " pl=", udec_(polls2), " ms=", udec_(busy2), " h=", udec_(hook2), " | rb=", sdec_(readStatus), " n2=", udec_(matchesSecond), " n1=", udec_(matchesFirst), " sec=", udec_(sector2))
+
+PRI patternPosition(serial) : position
+' The nonce-pattern position of one write in the sequence.
+'
+' @param serial - the write's sequence number
+' @returns position - 512 * (1 + serial // PATTERN_PERIOD)
+
+    position := BUFFER_SIZE * (1 + serial // PATTERN_PERIOD)
+
+PRI armName(arm) : pName
+' The arm's letter as a zero-terminated string.
+'
+' @param arm - ARM_A, ARM_B or ARM_C
+' @returns pName - pointer to its name
+
+    case arm
+        ARM_A: pName := @cArmA
+        ARM_B: pName := @cArmB
+        other: pName := @cArmC
+
+PRI printArmSummary(arm) | idx, count
+' Print one arm's totals, then the breakdown of its second-write failures: by diagnostic code,
+' by the R1 the CMD24 read, by the data-response token and by the pre-select byte.
+'
+' @param arm - ARM_A, ARM_B or ARM_C
+' @local idx - table index being printed
+' @local count - the counter at that index
+
+    debug("  [", zstr_(armName(arm)), " summary] iterations=", udec_(stat[arm * STAT_COUNT + STAT_ITERS]), " w2 failed=", udec_(stat[arm * STAT_COUNT + STAT_FAIL2]), " w2 sent to busy card=", udec_(stat[arm * STAT_COUNT + STAT_BUSY2]), " pattern not intact=", udec_(stat[arm * STAT_COUNT + STAT_NOT_INTACT]), " w1 failed=", udec_(stat[arm * STAT_COUNT + STAT_FIRST_BAD]), " mid-read failed=", udec_(stat[arm * STAT_COUNT + STAT_MID_BAD]), " hook count wrong=", udec_(stat[arm * STAT_COUNT + STAT_HOOK_BAD]), " lines not printed=", udec_(stat[arm * STAT_COUNT + STAT_SUPPRESSED]))
+    repeat idx from 0 to DIAG_SLOTS - 1
+        count := failDiag[arm * DIAG_SLOTS + idx]
+        if count <> 0
+            printBreakdown(arm, @"dg", idx, count)
+    repeat idx from 0 to BYTE_VALUES - 1
+        count := failR1[arm * BYTE_VALUES + idx]
+        if count <> 0
+            printBreakdown(arm, @"R1", idx, count)
+    repeat idx from 0 to BYTE_VALUES - 1
+        count := failToken[arm * BYTE_VALUES + idx]
+        if count <> 0
+            printBreakdown(arm, @"tk", idx, count)
+    repeat idx from 0 to BYTE_VALUES - 1
+        count := failPre[arm * BYTE_VALUES + idx]
+        if count <> 0
+            printBreakdown(arm, @"pre", idx, count)
+
+PRI printBreakdown(arm, pKind, value, count)
+' Print one line of a failure histogram: how many second-write failures had this value. The
+' value is printed in hex; a diag code of DIAG_SLOTS - 1 ($0F) stands for that code or more.
+'
+' @param arm - ARM_A, ARM_B or ARM_C
+' @param pKind - which reading the histogram is of ("dg", "R1", "tk" or "pre"), as a zero-terminated string
+' @param value - the reading
+' @param count - failures that had it
+
+    debug("  [", zstr_(armName(arm)), " w2 failed] ", zstr_(pKind), "=", uhex_byte_(value), " x ", udec_(count))
+
+PRI scratchRegionStart() : start | lba, status
+' Choose one scratch sector through utils.scratchRegion() and check its cluster is free. Reads
+' only: the MBR into readBuffer, the boot sector into writeBuffer, then the FAT1 sector into
+' readBuffer. Sets scratchFirstData to the first data sector utils read from the boot sector
+' (0 when it read none). utils prints the region it chose or why it refused.
+'
+' @returns start - the sector, or a negative status: a SCRATCH_E_* status from utils, or the
+'                  driver's read status when a record could not be read
+' @local lba - the sector being read
+' @local status - a read's status, then scratchClustersFree()'s
+
+    scratchFirstData := 0
+    status := sd.readSectorRaw(0, @readBuffer)
+    if status <> sd.SUCCESS
+        return status
+    lba := utils.scratchBootSector(@readBuffer)
+    status := sd.readSectorRaw(lba, @writeBuffer)
+    if status <> sd.SUCCESS
+        return status
+    start := utils.scratchRegion(@readBuffer, @writeBuffer, sd.cardSizeSectors(), 1)
+    scratchFirstData := utils.scratchDataStart()
+    if start < 0
+        return
+    lba := utils.scratchFatSector()
+    status := sd.readSectorRaw(lba, @readBuffer)
+    if status <> sd.SUCCESS
+        return status
+    status := utils.scratchClustersFree(@readBuffer)
+    if status <> 0
+        start := status
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}
