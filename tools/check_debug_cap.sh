@@ -247,7 +247,10 @@ else
     # The two wire-view probes: each has a no-write dry-run arm that the bench runs first, so a
     # mute dry run would end a visit before any measurement.
     check_file diagnostic-tests/SD_write_after_resend_probe.spin2 "" "-D RESEND_DRY_RUN"
-    check_file diagnostic-tests/SD_erase_busy_probe.spin2 "" "-D ERASE_DRY_RUN"
+    check_file diagnostic-tests/SD_erase_busy_probe.spin2 "" "-D ERASE_DRY_RUN" "-D ERASE_HOLD_CS"
+    # The read-only card-status probe: the bench runs it first on a card, so a mute build would
+    # look like a dead board.
+    check_file diagnostic-tests/SD_card_status_probe.spin2 ""
 fi
 
 echo

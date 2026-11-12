@@ -1718,7 +1718,7 @@ reason they have no place in a shipped build. They were reachable from
 | Method | Description |
 |--------|-------------|
 | `debugZeroRootSector()` | Zero the FIRST root sector only; entries in later root sectors survive and the erased entries' clusters are leaked. Run `SD_FAT32_fsck` after, or `SD_format_card` for a clean card. |
-| `debugEraseBlock(start_sector)` | Erase one erase-block-sized region via CMD32/33/38. `eraseBlockSectors()` reports the size; it is a plain getter and needs no flag. |
+| `debugEraseBlock(start_sector)` | Erase one erase-block-sized region via CMD32/33/38. `eraseBlockSectors()` reports the size; it is a plain getter and needs no flag. Needs a mounted filesystem: after `initCardOnly()` alone it returns `E_NOT_MOUNTED` and sends nothing. |
 
 ---
 

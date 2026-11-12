@@ -71,19 +71,23 @@
 ''
 '' THE FULL RUN, after the dry run held:
 ''
-''     cd tools && ./run_test.sh ../diagnostic-tests/SD_write_after_resend_probe.spin2 -t 230
+''     cd tools && ./run_test.sh ../diagnostic-tests/SD_write_after_resend_probe.spin2 -t 240
 ''
-'' RUNNER TIMEOUT: the full run needs `-t 230` (FULL_RUN_S, printed at the start of the run). It is
+'' RUNNER TIMEOUT: the full run needs `-t 240` (FULL_RUN_S, printed at the start of the run). It is
 '' computed from the loop counts: ITERATIONS rounds of three arms, which cost ARM_WRITE_UNITS
 '' write-times in all (a forced write counts twice: its refused attempt and its re-send; a read
-'' counts as one), plus two capture arms of up to CAPTURE_TRIES tries of TRY_WRITE_UNITS
-'' write-times each, plus the control's CONTROL_WRITE_UNITS, at WRITE_BUDGET_MS per write-time,
-'' plus DECODE_BUDGET_S for the decodes and the raw dumps of the three captures, IDLE_GRACE_MS for
-'' the closing idle wait and RUN_OVERHEAD_S for start-up and the closing calls, rounded up to a
-'' multiple of ten. WRITE_BUDGET_MS is a generous allowance for a write and its busy period on
-'' these cards, not a bound the card promises. The dry run needs `-t 60` (DRY_RUN_S, printed at
-'' its start): DRY_PROOFS proofs of DRY_PROOF_BUDGET_S each plus RUN_OVERHEAD_S; it writes nothing
-'' and has no closing idle wait.
+'' counts as one), plus the first-forced-write try's F_WRITE_UNITS, plus two capture arms of up to
+'' CAPTURE_TRIES tries of TRY_WRITE_UNITS write-times each, plus the control's CONTROL_WRITE_UNITS,
+'' at WRITE_BUDGET_MS per write-time, plus DECODE_BUDGET_S for the decodes and the raw dumps of the
+'' four captures (F, A, D and C), REFUSAL_BUDGET_S for the refusal handler (two CMD13 reads, the
+'' unmount and the card's re-initialisation, one write and one read), IDLE_GRACE_MS for the closing
+'' idle wait and RUN_OVERHEAD_S for start-up and the closing calls, rounded up to a multiple of ten.
+'' With the constants as they stand: (100 * 12 + 4 + 2 * 50 * 4 + 4) = 1608 write-times, at 100 ms
+'' = 160 s (integer division), + 40 + 5 + 30 + 3 = 238 s, rounded up to a multiple of ten = 240.
+'' WRITE_BUDGET_MS is a generous allowance for a write and its busy period on these cards, not a
+'' bound the card promises. The dry run needs `-t 60` (DRY_RUN_S, printed at its start): DRY_PROOFS
+'' proofs of DRY_PROOF_BUDGET_S each plus RUN_OVERHEAD_S; it writes nothing and has no closing idle
+'' wait.
 ''
 '' A WEDGED CARD. The arms stop after WEDGE_LIMIT consecutive first writes that ended in a
 '' timeout, no-card or busy-ceiling status (E_TIMEOUT, E_NO_CARD, E_CARD_BUSY), so a card that has
@@ -92,6 +96,90 @@
 '' (byte 0 of getLastCMD13PreCapture() must read $FF, with an R1 answered) for up to IDLE_GRACE_MS,
 '' so stop()'s CMD59 does not meet a card that is still programming; a warning line is printed
 '' when the card still read busy.
+''
+'' A REFUSED CMD24. The first write of the run, anywhere (the F try, an arm, capture A or D, or the
+'' control's seed or forced write), whose CMD24 the card refused at its R1 (getWriteDiag() code 1
+'' with an R1 that has an error bit) goes through the same handler, once. A refusal in the F try or
+'' an arm stops the arms there and the handler runs before the capture arms. A refusal in a capture
+'' or the control runs it at that point: a capture's frozen write is decoded and shown first; when
+'' the refused write is not the one the capture is about, the capture is left undecoded. After the
+'' handler the captures still to run, the control included, run only if writes are legal again (and
+'' the card's CRC checking is on); otherwise they are skipped and the line says so. A later refusal,
+'' once the handler has run, is only recorded, on one `[refusal] a later CMD24 refusal` line that
+'' carries its per-iteration evidence; the card is not re-initialised a second time. A capture's
+'' try number stands where an arm's iteration does (`[cap A #n]`, `[cap D #n]`, `[cap C #n]`; the
+'' control's w1 is its seed write and its w2 the forced one). The refusal is a reading, never a
+'' scored failure. In this order the probe prints (every line starts `[refusal]`):
+''   - the stopping iteration's full per-iteration line, from values the iteration kept in globals as
+''     each write returned: `stopping iteration: [A #n] w1 st= dg= R1= tk= pre= op= pl= ms= rs= h=`
+''     (the fields as DEVIATION LINE FIELDS below says), then, when the refused write was the second,
+''     `mid=` (arm B) and `| w2 st= dg= R1= tk= pre= op= pl= ms= rs= h=`. When the first write was
+''     the refused one, the second did not run and its fields are not printed. In the F try the same
+''     line is printed under its own tag, `[F #n] ... | not completed: ...`, before the arms start,
+''     so the F line is printed whether the F try completes or stops
+''   - the arm, the iteration, which of the two writes it was, and the driver's status, code and R1
+''   - the card's CMD13 answer (sd.testCMD13()): the R2 word with both bytes decoded by bit name.
+''     R2's first byte is the R1 (spec 7.3.2.3, DOCs/Specs/Part1PhysicalLayer.txt lines 28966-28967:
+''     the first byte is identical to R1; R1's bits are named at lines 28904-28912: in idle state,
+''     erase reset, illegal command, com crc error, erase sequence error, address error, parameter
+''     error). The second byte is the card status (lines 28949-28956 and 28967-28975): bit 0 card is
+''     locked, bit 1 wp erase skip / lock-unlock command failed, bit 2 error, bit 3 CC error, bit 4
+''     card ecc failed, bit 5 wp violation, bit 6 erase param, bit 7 out of range / csd overwrite.
+''     THE STATUS BYTE IS NOT ALWAYS SENT. When the R1 shows illegal command ($04) or com crc error
+''     ($08), the card outputs only the R1 byte (spec 7.3.2, lines 28893-28897). The driver's CMD13
+''     (sendCmd13Transaction()) clocks $FF in place of the missing status byte, so the word reads
+''     e.g. $04FF and `$01` of it would read "locked". The probe therefore decodes byte 2 only when
+''     (R1 & $0C) is zero. Otherwise it prints `byte 2 (status) not sent` and
+''     `card is locked: unknown (R1 shows illegal command or com crc error, so the card sent no
+''     status byte)`. When the status byte was sent, `card is locked: yes|no` is its bit 0
+''     (`unknown` when CMD13 got no answer, $FFFF)
+''   - from the same CMD13, `CMD13 itself refused: yes|no` (yes when R1 has illegal command or com
+''     crc error; `unknown` when there was no answer) and a line naming what the R1 says. The three
+''     states under study separate here:
+''       a LOCKED card responds to and executes the class 0 commands, CMD13 among them (the
+''       locked-card rule, line 6574): R1 $00 and status bit 0 set, CMD13 not refused;
+''       a card still IN A READ OPERATION rejects every command but CMD12 (spec 7.2.8, lines
+''       27788-27795): CMD13 gets a bare R1 with the illegal command bit, CMD13 refused;
+''       a card WAITING FOR A DATA BLOCK accepts CMD13: an R1 without error bits and status bit 0
+''       clear, CMD13 not refused.
+''     A bare R1 with com crc error says the card did not accept CMD13's own frame; that reads
+''     the same as the read-operation case and is told apart only by the bit
+''   - the card's re-initialisation from RAW mode: unmount() (which ends the RAW session and leaves
+''     the worker running: see unmount()'s RAW-mode paragraph) and then initCardOnly() (a repeat call
+''     while still in RAW mode sends nothing, see initCardOnly()'s already-RAW early return, so the
+''     unmount comes first; it runs the whole card initialisation, do_init_card_only() and
+''     initCard(), which also decides the card's CRC checking again: initCard() clears the driver's
+''     CRC-checking state at its start). The statuses of both are printed, with the CRC checking state
+''   - the CMD13 answer again, decoded the same way, with its locked and refused lines
+''   - one clean raw write of the scratch sector with the nonce pattern at position
+''     REINIT_PATTERN_POS (BUFFER_SIZE * (PATTERN_PERIOD + 1)) and a raw read-back of it. That
+''     position is one no other write of the run uses: patternPosition() gives
+''     BUFFER_SIZE * (1 + serial // PATTERN_PERIOD), at most BUFFER_SIZE * PATTERN_PERIOD, so the
+''     F try's writes, the arms' and the captures' all differ from it, and a landed write of the
+''     refused attempt cannot make the read-back match. The line prints the write's status,
+''     getWriteDiag() code, R1, token and busy ms, the read-back's status, how many of its 512 bytes
+''     equal the pattern written, and three words for what the known answer assumes of the write:
+''     `CMD24 accepted: yes|no` (code is not 1 and the R1 has no error bit), `token $05: yes|no` (the
+''     masked data-response token reads accepted) and `busy ended: yes|no` (the status is neither
+''     E_CARD_BUSY nor E_TIMEOUT). A `no` names the assumption that failed; the known answer is then
+''     not met, and the line below reads `no`
+''   - one line, `[refusal] after re-init: writes legal again: yes|no`, followed by
+''     `(write SUCCESS: yes|no, read-back matched all 512 bytes: yes|no)`. It reads yes only when
+''     the write returned SUCCESS AND the read-back returned SUCCESS and every one of its 512 bytes
+''     equals the pattern; no when either did not hold, or when the re-initialisation failed and no
+''     write was made
+'' When the re-initialisation failed the driver is in no mode with its worker still running, the
+'' CRC checking reads off (initCard() clears it first and turns it on only as its last step, which
+'' a failed initialisation does not reach) and nothing was written after it; the closing grace poll is skipped (one
+'' line says why, since a card that did not initialise cannot be waited on and there is no CMD59 to
+'' protect), and the closing calls return unmount() SUCCESS (no volume, no handle, nothing to
+'' write) and stop() SUCCESS (no volume mounted, so no unmount is sent; no CMD59 while the checking
+'' state reads off).
+'' When writes are legal again the capture arms run as they do without a refusal; when they are not,
+'' they are skipped and the line says so. The arm summaries still print, with `iterations=` the
+'' iterations that ran to the end: the iteration that stopped at the refusal is not counted in
+'' `iterations=`, in the counters or in the histograms, and the arms that did not run print
+'' `iterations=0`.
 ''
 '' THE CARD GUARDS. The full run writes the card hundreds of times. It refuses, as a scored setup
 '' failure with the stop reason printed and nothing written, when the CID cannot be read, when
@@ -104,6 +192,19 @@
 '' raw write carry an inverted data CRC. The card refuses that block ($0B), the driver waits for
 '' the card's busy to end and sends the block again, clean. This program writes the same scratch
 '' sector a second time, clean, and records what the second write returned.
+''
+'' THE FIRST FORCED WRITE COMES FIRST. Once the scratch sector is chosen, and before arm iteration 1,
+'' the probe makes one try of arm A's sequence with the bus recorder armed, tagged `F` ("first
+'' forced write"): the forced write w1, the recorder frozen at once after it returns, then w2 and
+'' the read-back of that try unrecorded. The arms can change the card's state (a refused or
+'' re-sent write, a programming busy, a card that stops taking commands), so the first forced
+'' write on a card nothing has yet written to is the one that shows what the card did on its own;
+'' every later write is a write to a card the probe has already handled. The recorder's decode and
+'' print take time, so in the F try w2 does NOT follow w1 back to back: the card sits idle between
+'' them. That is the one difference from arm A. The arms keep the back-to-back sequence, and
+'' the F try counts in no arm's summary. It needs the card's CRC checking on (the forced error needs
+'' it) and a build that has a wire view; otherwise it does not run. Its second write is the
+'' previous write to the sector (n0, below) for the first iteration of arm A.
 ''
 '' Three arms, run interleaved (A, B, C each iteration) so that drift in time or card temperature
 '' reaches all three alike:
@@ -150,15 +251,28 @@
 '' sector holds: the second write's, the first write's, or neither.
 ''
 '' WHAT IT PRINTS. The header (with the prediction), the card's identity and CRC-checking state,
-'' the scratch sector, then ONE line per deviating iteration (second-write status other than 0,
+'' the scratch sector, then `[cap F]` (the first forced write, see THE WIRE VIEW) and its one `[F`
+'' line in the per-iteration format below, always printed (a refused or stopped F try prints it
+'' with the writes that ran and `not completed`), then ONE line per deviating iteration
+'' (second-write status other than 0,
 '' the sector not holding the second write's pattern, a clean first write that failed in arm C,
 '' a mid-arm read that failed, or the hook count wrong), at most MAX_PRINTED_PER_ARM per arm, then
-'' one summary per arm: iterations, first writes re-sent and landed, second-write failures by
+'' the `[refusal]` lines when a CMD24 was refused (see A REFUSED CMD24), then
+'' one summary per arm: iterations (the iterations that ran to the end: ITERATIONS when no
+'' refusal and no wedge stopped the arms, fewer when one did, 0 for an arm that never ran),
+'' first writes re-sent and landed, second-write failures by
 '' getWriteDiag() code, the R1, the data-response token and the pre-select byte of the failing
 '' second writes, the number of second writes whose CMD24 pre-select was not $FF (counted as `$00`,
 '' the busy reading, apart from any other byte, and apart from an expired receive), and the
 '' pattern-not-intact count. Then, for every iteration and not only the deviating ones, one
 '' histogram line per arm and field (see READINGS ON EVERY ITERATION), then the wire view.
+''
+'' Every driver status code the probe prints is written as its number, then `/`, then the driver's
+'' name for it, with no space: `st=-7/E_IO_ERROR`, `st=0/SUCCESS`, `-20/E_NOT_MOUNTED`. A value the
+'' driver does not define is written `<n>/unknown code`. The mid=, rb=, st= and driver: st= fields
+'' of the lines above take this form. The scratch sector search's negative value is the one status
+'' printed as a bare number: it is a utility's SCRATCH_E_* code or a driver status, and the two
+'' ranges overlap, so it is not named.
 ''
 '' READINGS ON EVERY ITERATION. After the summaries, per arm, the non-zero bins of: the first
 '' write's pre-select byte, data-response token and getWriteDiag() code, then the same three for
@@ -169,10 +283,17 @@
 '' re-send's, not the refused first attempt's. Tokens are masked with DATA_RESPONSE_MASK ($1F), as
 '' the driver reports them.
 ''
-'' THE WIRE VIEW (capture arms). After the three arms' iterations, so it cannot change their
-'' counts, the on-chip bus monitor (isp_bus_monitor, run as its flight recorder on cog 7) watches
-'' the socket's MISO, MOSI, SCK and CS independently of the driver's receiver. Three captures, each
-'' frozen at once after the write it is about returns:
+'' THE WIRE VIEW (capture arms). The on-chip bus monitor (isp_bus_monitor, run as its flight
+'' recorder on cog 7) watches the socket's MISO, MOSI, SCK and CS independently of the driver's
+'' receiver. Four captures, each frozen at once after the write it is about returns. F runs before
+'' the arms (see THE FIRST FORCED WRITE COMES FIRST); A, D and C run after the arms' iterations, so
+'' they cannot change the arms' counts:
+''   F  the first forced write of the run, before the arms: one try of arm A's sequence, frozen
+''      after the forced write w1 whatever it returned. Decoded exactly as capture A decodes its
+''      write (both attempts when it was re-sent, labelled `attempt k of N`, the CRC check on MOSI,
+''      the token windows, the raw rows), under the tag `cap F`, headed `first forced write of the
+''      run`. A write that landed (SUCCESS) wraps the ring with its programming busy and is not
+''      decoded, as for capture A (see LIMIT)
 ''   A  arm A's sequence (read, forced write, clean write), up to CAPTURE_TRIES times, frozen after
 ''      the first write of the first try whose first write did not end in diag 7 or whose CMD24
 ''      pre-select was not $FF. Decoded: BOTH attempts of that write, labelled `attempt k of N`:
@@ -206,8 +327,9 @@
 '' driver's poll count), then the start token, 512 data bytes and 2 CRC bytes, then the data-response
 '' polls and the busy bytes. The token is looked for from R1 index + 516.
 ''
-'' Lines printed per capture, with tag `cap A`, `cap D` or `cap C`:
-''   [tag] first write deviated | second write deviated | no deviation in N tries; last try shown,
+'' Lines printed per capture, with tag `cap F`, `cap A`, `cap D` or `cap C`:
+''   [tag] first write deviated | second write deviated | no deviation in N tries; last try shown |
+''       first forced write of the run (cap F only),
 ''       try n, driver: st= dg= R1= tk= pre24= pl= rs=   what the driver read for the frozen write
 ''       (rs = re-sends, pl = R1 byte polls); capture D adds the first write's dg and rs
 ''   [tag] segs= took= kept= falls=                  the span: samples the segment took, samples
@@ -249,7 +371,8 @@
 '' container can redo the decode from the log.
 ''
 '' THE CONTROL'S VERDICT. `[cap C]` ends with one of three lines, which carry only the control's
-'' own reason (a finding from capture A or D is printed on a separate `[cap A/D]` line). The
+'' own reason (a finding from capture A or D is printed on a separate `[cap A/D]` line; capture F
+'' is a reading and never gates). The
 '' gate rests only on facts that do not come from the driver's MISO-side readings (pre-select
 '' byte, R1, data-response token, poll count), because those are what is under suspicion:
 ''   `instrument ok`       the ring held every frame (no wrap); the CMD24 frames in a row from the
@@ -270,34 +393,83 @@
 ''                         as such. The spec does not tie data-CRC enforcement to CMD59
 ''   `instrument BROKEN: <why>`   any of those did not hold with the ring intact (no format-valid token
 ''                         at S1 included), or a capture could not run (no recorder, no freeze, no
-''                         segment, no CMD24 frame). `wrong frame` names a CMD24 whose data is not
-''                         the buffer at any sample point
+''                         segment, no CMD24 frame). `wrong frame` names a CMD24 whose data is
+''                         present on MOSI and is not the buffer at any sample point
 ''   `instrument inconclusive: <why>`   the ring wrapped (the segment took more samples than the ring
-''                         holds), so the control's frames are not all held
+''                         holds), so the control's frames are not all held; or the card refused the
+''                         control's command
+'' A REFUSED COMMAND IS NOT A WRONG FRAME. The control's premise is a block the card refuses on its
+'' CRC. A card that answers the CMD24 itself with an R1 that has any bit set, read by the monitor on
+'' MISO at S1 (the wire's own R1, not the driver's reading), has refused the command: the spec's
+'' R1 is one byte whose other bits are error indications (7.3.2.1, lines 28899-28903, flags at
+'' 28904-28912), a card that is not accepting a command sends no more than that byte (lines
+'' 28893-28897), and the card waits for a data block only after a VALID write command (7.2.4, lines
+'' 27610-27612). No block is then due, so a CMD24 frame with such an R1 and no data phase on MOSI at
+'' any sample point (the frame ends before the CRC bytes) is not judged on its data, its CRC bytes or
+'' a token. If the command frame itself is right and no other frame is wrong, the verdict is
+'' `instrument inconclusive: the card refused the control's CMD24 (wire R1 $xx = <flags>) ...`, never
+'' BROKEN. A data phase that IS present and wrong stays BROKEN; so does a command frame that is not
+'' the one the probe sent. Captures A and D hold no such check because neither one gates the
+'' instrument on a frame's data: what they can record is no recorder or no freeze, which a refusal
+'' does not cause, and a refused frame in them is printed as what it is (the wire R1 and its flags).
 '' The driver's own readings of the same frame (pre-select, R1, R1 index, token, whether it
 '' reported the write refused) and its retry-count change (does it agree with the wire's frame
 '' count?) are printed as `driver vs wire` findings and never decide the verdict: a wire that shows
 '' $0B or $FF where the driver read $0F or $DF is the sampling finding the probe exists to make,
-'' and must not discard the capture that shows it. The scored test at the end, `The wire
-'' instrument's known answer holds`, passes on ok, and fails on BROKEN. When the card's CRC
-'' checking is on and the card is in the table (the full run refuses an unknown card), a control
-'' that is missing (no recorder, no freeze, a wedge before it), inconclusive or BROKEN FAILS the
-'' run. It is marked NOT RUN (scores neither) only when the capture was skipped because the card's
-'' CRC checking is off or the build uses the external SD header. Any other reading of the captures
-'' is only as good as that line.
+'' and must not discard the capture that shows it.
+''
+'' THE SCORED INSTRUMENT TEST. `The wire instrument's known answer holds` passes on ok. It FAILS
+'' only when the instrument is shown wrong (BROKEN), or when the control ran and its proof could not
+'' be completed for a reason inside the instrument: the ring wrapped, no recorder, no freeze. It is
+'' NOT RUN (scores neither) when the card stopped the exercise, because then the instrument was
+'' neither shown wrong nor shown right, and the reason is printed and recorded with
+'' utils.recordNotRun(). The reasons the card stopped it:
+''   - the card refused a CMD24 (the control's own, or one in the F try, an arm or a capture after
+''     which writes were not legal again or the card's CRC checking was left off)
+''   - the card is wedged (WEDGE_LIMIT first writes in a row ended in a timeout, no-card or busy
+''     status): the control did not run
+''   - a CMD24 of the control got no R1 (getWriteDiag() code 8): the control is left undecoded,
+''     since there is no exchange to prove the instrument on
+''   - the card's CRC checking is off (from the start, or after the refusal handler's
+''     re-initialisation) or the build uses the external SD header, so no control is possible
+'' A control whose wire frames show no data phase after a CMD24 R1 with an error bit is such a
+'' refusal too. A BROKEN reading wins over a NOT RUN one: a capture that proved the instrument
+'' wrong fails the test whatever the card did afterwards. Any other reading of the captures is only
+'' as good as that line.
+''
+'' WHAT THE TOTALS ARE. startTest() counts a NOT RUN test in the totals' test count. The dry run
+'' that ends ok: `* 2 Tests - Pass: 2, Fail: 0`. The full run scores two tests,
+'' `The wire instrument's known answer holds` and `unmount() and stop() return SUCCESS`. With the
+'' instrument test passing: `* 2 Tests - Pass: 2, Fail: 0`. With it NOT RUN (the card refused a
+'' CMD24, the card is wedged, a control CMD24 got no R1, the card's CRC checking is off, or the
+'' external-pins build) the totals are exactly two
+'' lines, `* NOT RUN: 1 (test #` followed by the instrument test's number and `)`, then
+'' `* 2 Tests - Pass: 1, Fail: 0`: the NOT RUN test is in the count of 2 and in neither Pass nor
+'' Fail. A setup failure (the card did not initialise, its CID could not be read, the card must
+'' never be written, the card is not in the card table, or no scratch sector) scores one named
+'' setup test as a failure, then the instrument test as NOT RUN, then the closing test as a pass:
+'' `* NOT RUN: 1 (test #` followed by the instrument test's number and `)`, then
+'' `* 3 Tests - Pass: 1, Fail: 1`. That holds while the worker cog started (the closing calls
+'' return SUCCESS); a failure of start() itself leaves unmount() returning E_NOT_MOUNTED and the
+'' closing test failing too. In the dry run a setup failure scores the setup test and the
+'' instrument test as failures: `* 3 Tests - Pass: 1, Fail: 2`. A refusal changes no total by itself. The arm summaries print `iterations=` the iterations that
+'' ran to the end (ITERATIONS when nothing stopped the arms), so `iterations=100` is not promised:
+'' after a refusal or a wedge the arms that stopped print fewer, and the arms that never ran print 0.
+'' A run is good when the verdict lines read as THE CONTROL'S VERDICT says and the totals show no
+'' failure; the refusal lines are what the run measured, not a pass or a fail.
 '' Reading the CRC line. Wire CRC = clean CRC: the injection did not reach the card (the test
 '' technique is at fault). Wire CRC = inverted and the card still stored the block: the card was
 '' not checking. Wire CRC = neither: our transmit path garbled it.
 ''
 '' LIMIT: the ring holds about 1.5 ms of activity (245_760 samples). A write that landed is followed
 '' by the card's programming busy, about 3 ms, which overruns the ring and overwrites the write's
-'' own frames. Capture A and D therefore cannot show a write that landed: such a capture prints
+'' own frames. Capture F, A and D therefore cannot show a write that landed: such a capture prints
 '' `inconclusive: the write's programming busy overran the ring; this attempt cannot be shown`
 '' and nothing else is decoded from it (it does not make the instrument BROKEN). What the ring
 '' does hold is a write that was refused with no re-send that landed (a refused first write with no
 '' re-send, such as diag 5 after 0 ms), and a second write that failed with no busy after it. The
 '' control writes nothing that is programmed (every attempt is refused), so its ring does not
-'' wrap; a wrapped control is inconclusive, which fails the run as THE CONTROL'S VERDICT says. The
+'' wrap; a wrapped control is inconclusive, which fails the run as THE SCORED INSTRUMENT TEST says. The
 '' dry run's CMD17 may wrap the ring on a card with a read latency of 1 ms or more, and is accepted
 '' then when the frame is held whole. Nothing in this probe covers a ring wrap after a busy.
 ''
@@ -308,16 +480,20 @@
 '' sensitivity.
 ''
 '' Deviation line fields, abbreviated to keep the debug text small: w1 and w2 are the first and
-'' second write; st = writeSectorRaw() status; dg = getWriteDiag() code; R1 = its CMD24 R1;
+'' second write; st = writeSectorRaw() status, printed as `<n>/<NAME>` (see WHAT IT PRINTS); dg = getWriteDiag() code; R1 = its CMD24 R1;
 '' tk = data-response token; pre = pre-select byte; op = the command that byte belongs to;
-'' pl = R1 byte polls; ms = busy ms; rs = re-sends the write took; h = injected-error count; mid = arm B's read status;
+'' pl = R1 byte polls; ms = busy ms; rs = re-sends the write took (the stopping iteration's line
+'' prints it for the second write too); h = injected-error count; mid = arm B's read status;
 '' rb = read-back status; n2, n1, n0, nx = read-back bytes holding the second write's pattern, the
-'' first write's, the previous write to the sector's (the prior arm's second write; none before the
-'' first arm's first iteration), and none of the three. The summary adds `[A read-back bytes]`
+'' first write's, the previous write to the sector's (the prior arm's second write, or the F try's
+'' second write for the first iteration of arm A; none before the first arm's first iteration when
+'' the F try did not run), and none of the three. The summary adds `[A read-back bytes]`
 '' totals of the four over all iterations.
 ''
 '' If the card's CRC checking is off the forced-error arms cannot run (the card would store the
-'' bad block and nothing would be refused), so only arm C runs.
+'' bad block and nothing would be refused), so only arm C runs, and neither the F try nor the capture
+'' arms run (they force errors too). The refusal handler's re-initialisation decides the card's CRC
+'' checking again; when it reads off afterwards the capture arms are skipped for that reason.
 ''
 '' The card runs in RAW mode throughout: initCardOnly(), never mount(). The scratch sector is
 '' chosen exactly as SD_RT_crc_validation_tests chooses its own: one sector in a whole cluster of
@@ -372,6 +548,11 @@ CON
      ARM_B = 1                                                                  ' forced write, read, then clean write
      ARM_C = 2                                                                  ' clean write, then clean write
      ARM_COUNT = 3
+     ARM_F = 3                                                                  ' the first forced write of the run: arm A's sequence, recorded, run before the arms
+     ARM_ROWS = ARM_COUNT + 1                                                   ' counter rows: one per arm, and one for ARM_F that no summary prints
+     ARM_CAP_A = 4                                                              ' capture A, D and C, named only for the refusal record (they have no counter row)
+     ARM_CAP_D = 5
+     ARM_CAP_C = 6
 
      ' Deviation lines printed per arm; the rest are counted, not printed
      MAX_PRINTED_PER_ARM = 20
@@ -381,6 +562,24 @@ CON
      ' other in the sequence differ by 1, 2, or PATTERN_PERIOD - 1 or - 2 steps, so no write's
      ' pattern can be mistaken for the write before it.
      PATTERN_PERIOD = 126
+
+     ' The refusal handler's clean write uses a position no other write of the run uses:
+     ' patternPosition() never gives more than BUFFER_SIZE * PATTERN_PERIOD, so this one, a period
+     ' step further, differs from all of them at every byte offset
+     REINIT_PATTERN_POS = BUFFER_SIZE * (PATTERN_PERIOD + 1)
+
+     ' What an iteration keeps of each write as it returns, for the refusal's line: ev[write * EV_COUNT + EV_*]
+     EV_ST   = 0                                                                ' writeSectorRaw() status
+     EV_DG   = 1                                                                ' getWriteDiag() code
+     EV_R1   = 2                                                                ' its CMD24 R1
+     EV_TK   = 3                                                                ' its masked data-response token
+     EV_PRE  = 4                                                                ' the pre-select byte of its last CMD24 (negative: expired)
+     EV_OP   = 5                                                                ' the command that byte belongs to
+     EV_PL   = 6                                                                ' R1 byte polls
+     EV_MS   = 7                                                                ' busy ms
+     EV_RS   = 8                                                                ' re-sends the write took
+     EV_H    = 9                                                                ' injected-error count
+     EV_COUNT = 10
 
      ' An arm's premise (first writes that were re-sent and landed) is met at or above this
      ' percentage of its iterations
@@ -409,7 +608,8 @@ CON
      DIAG_SLOTS = 16
      BYTE_VALUES = 256
      HIST_STRIDE = BYTE_VALUES + 1                                              ' a byte histogram's bins: every byte value, then one for an expired receive (-1)
-     DIAG_TOKEN_TIMEOUT = 2                                                     ' getWriteDiag() code: no data-response token
+     DIAG_CMD24_FATAL = 1                                                       ' ...CMD24's R1 had an error bit: the card refused the command, no data was sent
+     DIAG_TOKEN_TIMEOUT = 2                                                    ' getWriteDiag() code: no data-response token
      DIAG_CRC_REJECT = 3                                                        ' ...the last attempt's block refused with the CRC-error token
      DIAG_UNKNOWN_REJECT = 5                                                    ' ...refused with a token the driver does not know
      DIAG_RESENT_OK = 7                                                         ' ...a write that landed (after a re-send, the re-send's)
@@ -441,11 +641,13 @@ CON
      ' The runner timeout the full run needs, from its loop counts (see the header)
      WRITE_BUDGET_MS = 100                                                      ' one write and its busy period, allowed generously
      ARM_WRITE_UNITS = 12                                                       ' write-times per iteration, a read counting as one: A 4 (forced write 2, clean write, read-back), B 5 (forced write 2, read, clean write, read-back), C 3 (two writes, read-back)
+     F_WRITE_UNITS = 4                                                          ' write-times in the first-forced-write try: forced write (2), clean write, read-back
      TRY_WRITE_UNITS = 4                                                        ' write-times per capture try: read, forced write (2), clean write
      CONTROL_WRITE_UNITS = 4                                                    ' write-times in the control: the seed write and the forced write's MAX_WRITE_CRC_RETRIES attempts
-     DECODE_BUDGET_S = 30                                                       ' the three captures' decodes and raw dumps
+     DECODE_BUDGET_S = 40                                                       ' the four captures' decodes and raw dumps
+     REFUSAL_BUDGET_S = 5                                                       ' the refusal handler: two CMD13 reads, the unmount, the re-initialisation, one write and one read
      RUN_OVERHEAD_S = 30                                                        ' start-up and the closing calls
-     FULL_RUN_S = (((ITERATIONS * ARM_WRITE_UNITS + 2 * CAPTURE_TRIES * TRY_WRITE_UNITS + CONTROL_WRITE_UNITS) * WRITE_BUDGET_MS / 1000 + DECODE_BUDGET_S + RUN_OVERHEAD_S + IDLE_GRACE_MS / 1000 + 9) / 10) * 10
+     FULL_RUN_S = (((ITERATIONS * ARM_WRITE_UNITS + F_WRITE_UNITS + 2 * CAPTURE_TRIES * TRY_WRITE_UNITS + CONTROL_WRITE_UNITS) * WRITE_BUDGET_MS / 1000 + DECODE_BUDGET_S + REFUSAL_BUDGET_S + RUN_OVERHEAD_S + IDLE_GRACE_MS / 1000 + 9) / 10) * 10
      DRY_PROOF_BUDGET_S = 10                                                    ' one dry-run proof: the read, the freeze, the decode and its printing
      DRY_RUN_S = DRY_PROOFS * DRY_PROOF_BUDGET_S + RUN_OVERHEAD_S
 
@@ -548,9 +750,16 @@ seenBits        LONG    0[8]                                                    
 ' possible (not the external-pins build), so a control that does not prove the instrument fails
 ctlRequired     LONG    0
 
+' Pointer to the reason the card stopped the control's exercise (a refused CMD24, a wedge, a
+' CMD24 that got no R1, writes not legal after a re-initialisation, CRC checking off after one);
+' 0 = none. The scored instrument test is then NOT RUN, not failed, unless the instrument was
+' shown wrong
+pCtlNotRun      LONG    0
+
 ' What the bus instrument's known answer came to, and why when it is not ok
 instrOutcome    LONG    INSTR_NOT_RUN
 pInstrWhy       LONG    0                                                       ' pointer to the reason's text; 0 = none given
+whyBuf          BYTE    0[LINE_MAX + LINE_EXTRA]                                ' a reason that names a value, built at run time; a multiple of 4, so the LONG after it stays aligned
 
 ' The first reason the run stopped before its last step, as a pointer to its text; 0 = none
 pStop           LONG    0
@@ -563,6 +772,20 @@ wedgeStatus     LONG    0                                                       
 wedgePlace      LONG    0                                                       ' pointer to the text naming the arm or capture it happened in
 wedgeCount      LONG    0                                                       ' that arm's iteration or that capture's try
 
+' A refused CMD24: the first write, in the F try or an arm, whose CMD24 the card refused at its R1
+refStopped      LONG    0                                                       ' TRUE once one was seen; the arms stop there
+refArm          LONG    0                                                       ' the arm (ARM_A, ARM_B, ARM_C or ARM_F)
+refIter         LONG    0                                                       ' its iteration
+refWrite        LONG    0                                                       ' which write of the iteration, 1 or 2
+refStatus       LONG    0                                                       ' writeSectorRaw() status
+refDiag         LONG    0                                                       ' getWriteDiag() code
+refR1           LONG    0                                                       ' the CMD24 R1 the driver read
+refLegal        LONG    0                                                       ' TRUE when a clean write was accepted after the re-initialisation
+refChecking     LONG    0                                                       ' the card's CRC checking after the re-initialisation
+refInitFailed   LONG    0                                                       ' TRUE when the re-initialisation did not return SUCCESS
+ev              LONG    0[2 * EV_COUNT]                                         ' the latest iteration's writes: [write 0 or 1][EV_*]
+evMid           LONG    0                                                       ' arm B's read status between the writes, kept with the second write
+
 ' Whether the run wrote the card, and whether it still read busy at the end of the grace polls
 wroteAny        LONG    0
 graceEndedBusy  LONG    0
@@ -574,16 +797,16 @@ cardShift       LONG    0
 cardAddrUnknown LONG    0
 
 ' Counters, by arm
-stat            LONG    0[ARM_COUNT * STAT_COUNT]
-failDiag        LONG    0[ARM_COUNT * DIAG_SLOTS]                               ' second-write failures by getWriteDiag() code
-failR1          LONG    0[ARM_COUNT * BYTE_VALUES]                              ' second-write failures by CMD24 R1
-failToken       LONG    0[ARM_COUNT * BYTE_VALUES]                              ' second-write failures by data-response token
-failPre         LONG    0[ARM_COUNT * HIST_STRIDE]                              ' second-write failures by pre-select byte (the last bin: expired)
+stat            LONG    0[ARM_ROWS * STAT_COUNT]
+failDiag        LONG    0[ARM_ROWS * DIAG_SLOTS]                                ' second-write failures by getWriteDiag() code
+failR1          LONG    0[ARM_ROWS * BYTE_VALUES]                               ' second-write failures by CMD24 R1
+failToken       LONG    0[ARM_ROWS * BYTE_VALUES]                               ' second-write failures by data-response token
+failPre         LONG    0[ARM_ROWS * HIST_STRIDE]                               ' second-write failures by pre-select byte (the last bin: expired)
 
 ' Readings of every iteration, by arm and value: histPre/histTok/histDiag [write 1 or 2][arm]
-histPre         LONG    0[2 * ARM_COUNT * HIST_STRIDE]                          ' CMD24 pre-select byte of the last CMD24
-histTok         LONG    0[2 * ARM_COUNT * HIST_STRIDE]                          ' data-response token, masked
-histDiag        LONG    0[2 * ARM_COUNT * DIAG_SLOTS]                           ' getWriteDiag() code
+histPre         LONG    0[2 * ARM_ROWS * HIST_STRIDE]                           ' CMD24 pre-select byte of the last CMD24
+histTok         LONG    0[2 * ARM_ROWS * HIST_STRIDE]                           ' data-response token, masked
+histDiag        LONG    0[2 * ARM_ROWS * DIAG_SLOTS]                            ' getWriteDiag() code
 
 ' One printed line is built here, then emitted by one debug() call
 lineBuf         BYTE    0[LINE_MAX + LINE_EXTRA]                                ' a multiple of 4, so the LONG after it stays aligned
@@ -640,6 +863,7 @@ expFrame        BYTE    0[8]                                                    
 repFrames       LONG    0                                                       ' CMD24 frames in a row from the newest
 repHaveLast     LONG    0                                                       ' TRUE once the last attempt's frame was reported
 repFrameWhy     LONG    0                                                       ' control: pointer to the reason the first frame that failed its MOSI checks did, 0 if every frame held
+repRefusedR1    LONG    -1                                                      ' control: the wire's R1 (MISO at S1) of the first frame the card refused with no data phase, -1 if none
 repMisoMask     LONG    0                                                       ' MISO sample points that agree with the driver on every compared item (bit 0 S1-1, 1 S1, 2 S1+1): a finding, not a gate
 repTokS1        LONG    0                                                       ' the masked data-response token the wire shows at S1 (a format-valid one), -1 if none
 mosiCrcKind     LONG    0[3]                                                    ' per MOSI point: WIRE_* of the CRC bytes
@@ -677,6 +901,7 @@ DAT { text held outside debug() }
     cDryNotProven       BYTE    "  [dry] not proven here: MOSI under a write's streamer data phase (the full run's control capture covers that), the ring across a programming busy (nothing covers that), and a low pre-select byte (a read-only run never meets a busy card, so there is no known answer for it)", 0
     cDryCrcSkipped      BYTE    "  [dry] cardWarnings() reports CW_NO_DATA_CRC: the driver does not compare this card's read CRC, so the CRC bytes are not gated; the gate is the start token and the data equal to the buffer, which shows two receive paths agree, not that the bytes are the card's", 0
     cDryAddrCaveat      BYTE    "  [dry] the driver exposes no addressing-mode getter: the command frame's argument is tried with the card table's class first (SDSC byte addressing, else block), then the other; a match only with the other is printed as a finding", 0
+    cTagF               BYTE    "cap F", 0
     cTagA               BYTE    "cap A", 0
     cTagD               BYTE    "cap D", 0
     cTagC               BYTE    "cap C", 0
@@ -704,7 +929,9 @@ DAT { text held outside debug() }
     cWhyNotInverted     BYTE    "the CRC bytes of a CMD24 of the control were not the buffer's inverted CRC", 0
     cWhyNoCrcToken      BYTE    "MISO at S1 showed no format-valid data-response token (x x x 0 Status 1, spec 7.3.3.1) as the first non-$FF byte from the CRC bytes on", 0
     cWhyProofsStopped   BYTE    "a proof could not run (the stop line names why), so not every proof held", 0
-    cWhyWedged          BYTE    "the run stopped on consecutive first-write timeout, no-card or busy results, before the capture arms", 0
+    cWhyWedged          BYTE    "the card stopped answering (consecutive first writes ended in a timeout, no-card or busy status), so the control did not run", 0
+    cWhyNoR1            BYTE    "a CMD24 of the control got no R1 from the card, so the control did not exercise the instrument", 0
+    cWhyRefusedCtl      BYTE    "the card refused the control's CMD24 at its R1 (the driver's reading), so the control's premise, a block the card refuses on its CRC, was not met", 0
     cStopInitFail       BYTE    "initCardOnly() did not return SUCCESS", 0
     cStopCidFail        BYTE    "the card's CID could not be read", 0
     cStopNeverTouch     BYTE    "the card must never be written", 0
@@ -714,12 +941,63 @@ DAT { text held outside debug() }
     cStopInstrument     BYTE    "an instrument fault (see the verdict)", 0
     cStopReadFailed     BYTE    "the raw read of the volume boot sector failed", 0
     cStopWedged         BYTE    "the card looks wedged: consecutive first writes ended in a timeout, no-card or busy status", 0
+    cStopRefused        BYTE    "the card refused a CMD24 at its R1 (see the [refusal] lines)", 0
+    cWhyRefusedNoWrite  BYTE    "the card refused a CMD24 and writes were not legal again after the re-initialisation, so the capture arms still to run, the control included, did not run", 0
+    cSkipGrace          BYTE    "  the closing idle poll is skipped: the re-initialisation failed, so the card did not initialise and there is nothing to wait on; the driver is in no mode and the CRC checking state is the one the re-init line printed", 0
+    cNoCaptureRefused   BYTE"  the capture arms still to run are skipped: after the refusal and the re-initialisation a clean write was not accepted", 0
+    cRefusalNote        BYTE    "  [refusal] a CMD24 whose R1 has an error bit is a refusal and no data block follows it (spec 7.3.2.1, 7.2.4): a reading, not a scored failure", 0
     cGraceIdle          BYTE    "  the card read idle after the grace polls", 0
     cWarnStop           BYTE    "  WARNING: the card did not read idle in the grace period, so the CMD59 inside stop() reaches a card that may be busy; the card's CRC state after it is unknown", 0
     cArmA               BYTE    "A", 0
     cArmB               BYTE    "B", 0
     cArmC               BYTE    "C", 0
+    cArmF               BYTE    "F", 0
     cInstrTest          BYTE    "The wire instrument's known answer holds", 0
+
+' The names of the driver's status codes, printed beside each number by statusName()
+    sn_unknown          BYTE    "unknown code", 0
+    sn_SUCCESS          BYTE    "SUCCESS", 0
+    sn_E_TIMEOUT        BYTE    "E_TIMEOUT", 0
+    sn_E_NO_RESPONSE    BYTE    "E_NO_RESPONSE", 0
+    sn_E_BAD_RESPONSE   BYTE    "E_BAD_RESPONSE", 0
+    sn_E_CRC_ERROR      BYTE    "E_CRC_ERROR", 0
+    sn_E_WRITE_REJECTED BYTE    "E_WRITE_REJECTED", 0
+    sn_E_CARD_BUSY      BYTE    "E_CARD_BUSY", 0
+    sn_E_IO_ERROR       BYTE    "E_IO_ERROR", 0
+    sn_E_NO_CARD        BYTE    "E_NO_CARD", 0
+    sn_E_BAD_PIN_CONFIG BYTE    "E_BAD_PIN_CONFIG", 0
+    sn_E_NOT_SUPPORTED  BYTE    "E_NOT_SUPPORTED", 0
+    sn_E_CARD_WEDGED    BYTE    "E_CARD_WEDGED", 0
+    sn_E_NOT_MOUNTED    BYTE    "E_NOT_MOUNTED", 0
+    sn_E_INIT_FAILED    BYTE    "E_INIT_FAILED", 0
+    sn_E_NOT_FAT32      BYTE    "E_NOT_FAT32", 0
+    sn_E_BAD_SECTOR_SIZE BYTE   "E_BAD_SECTOR_SIZE", 0
+    sn_E_BAD_FSINFO     BYTE    "E_BAD_FSINFO", 0
+    sn_E_BAD_CHAIN      BYTE    "E_BAD_CHAIN", 0
+    sn_E_STACK_OVERFLOW BYTE    "E_STACK_OVERFLOW", 0
+    sn_E_METADATA_PROTECTED BYTE "E_METADATA_PROTECTED", 0
+    sn_E_FILE_NOT_FOUND BYTE    "E_FILE_NOT_FOUND", 0
+    sn_E_FILE_EXISTS    BYTE    "E_FILE_EXISTS", 0
+    sn_E_NOT_A_FILE     BYTE    "E_NOT_A_FILE", 0
+    sn_E_NOT_A_DIR      BYTE    "E_NOT_A_DIR", 0
+    sn_E_DIR_NOT_EMPTY  BYTE    "E_DIR_NOT_EMPTY", 0
+    sn_E_FILE_NOT_OPEN  BYTE    "E_FILE_NOT_OPEN", 0
+    sn_E_END_OF_FILE    BYTE    "E_END_OF_FILE", 0
+    sn_E_FILE_OPEN      BYTE    "E_FILE_OPEN", 0
+    sn_E_FILE_PROTECTED BYTE    "E_FILE_PROTECTED", 0
+    sn_E_DIR_FULL       BYTE    "E_DIR_FULL", 0
+    sn_E_FILE_TOO_LARGE BYTE    "E_FILE_TOO_LARGE", 0
+    sn_E_DISK_FULL      BYTE    "E_DISK_FULL", 0
+    sn_E_NO_CONTIGUOUS_SPACE BYTE "E_NO_CONTIGUOUS_SPACE", 0
+    sn_E_FILE_OPEN_FOR_COMPACT BYTE "E_FILE_OPEN_FOR_COMPACT", 0
+    sn_E_VERIFY_FAILED  BYTE    "E_VERIFY_FAILED", 0
+    sn_E_NO_LOCK        BYTE    "E_NO_LOCK", 0
+    sn_E_NO_COG         BYTE    "E_NO_COG", 0
+    sn_E_TOO_MANY_FILES BYTE    "E_TOO_MANY_FILES", 0
+    sn_E_INVALID_HANDLE BYTE    "E_INVALID_HANDLE", 0
+    sn_E_FILE_ALREADY_OPEN BYTE "E_FILE_ALREADY_OPEN", 0
+    sn_E_WRONG_HANDLE_KIND BYTE "E_WRONG_HANDLE_KIND", 0
+    sn_E_INVALID_PARAM  BYTE    "E_INVALID_PARAM", 0
 
 PUB go() | suiteCog
 '' Entry point. Cog 0 launches the probe on cog 1 through the cog-map guard, watches it,
@@ -744,10 +1022,13 @@ PRI runSuiteBody() | status
     printDryVerdict()
 #endif
     scoreInstrument()
-    closeGrace()
-    if graceEndedBusy
-        debug(zstr_(@cWarnStop))
-    status := sd.unmount()                              ' ends the RAW session, early return included
+    if refInitFailed
+        debug(zstr_(@cSkipGrace))
+    else
+        closeGrace()
+        if graceEndedBusy
+            debug(zstr_(@cWarnStop))
+    status := sd.unmount()                             ' ends the RAW session, early return included
     utils.startTest(@"unmount() and stop() return SUCCESS")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
@@ -782,10 +1063,13 @@ PRI printDryVerdict()
 PRI scoreInstrument()
 ' The scored test of the instrument's known answer. In the dry run it passes only on ok: BROKEN
 ' and NOT EXERCISED both fail, since proving the instrument is the whole job. In the full run
-' the control's verdict decides: ok passes and BROKEN fails. A control that is missing or
-' inconclusive fails too when it was required (the card's CRC checking is on and the capture is
-' possible: ctlRequired), and the reason is printed first; otherwise (CRC checking off, the
-' external-pins build) it is marked NOT RUN, which scores neither.
+' the control's verdict decides: ok passes and BROKEN fails. A control that ran and is
+' inconclusive for a reason inside the instrument (the ring wrapped), or that did not run for no
+' reason the card gave, fails too when it was required (the card's CRC checking is on and the
+' capture is possible: ctlRequired), and the reason is printed first. When the card stopped the
+' exercise (pCtlNotRun: a refused CMD24, a wedge, a CMD24 that got no R1) or the control was
+' never possible (CRC checking off, the external-pins build) the test is marked NOT RUN, which
+' scores neither: the instrument was neither shown wrong nor exercised.
 
     utils.startTest(@cInstrTest)
 #ifdef RESEND_DRY_RUN
@@ -793,7 +1077,7 @@ PRI scoreInstrument()
     utils.evaluateSubBool(instrOutcome == INSTR_OK, @"the dry run's verdict is ok: the wire's MISO and MOSI carried what the probe holds for a CMD17 frame (anything else, not exercised included, fails)", true)
     utils.showSubTestResults()
 #else
-    if instrOutcome == INSTR_OK OR instrOutcome == INSTR_BROKEN OR ctlRequired
+    if instrOutcome == INSTR_OK OR instrOutcome == INSTR_BROKEN OR (ctlRequired AND pCtlNotRun == 0)
         if instrOutcome <> INSTR_OK AND instrOutcome <> INSTR_BROKEN
             lbReset()
             lbStr(@"  the control did not prove the instrument: ")
@@ -806,7 +1090,9 @@ PRI scoreInstrument()
         utils.evaluateSubBool(instrOutcome == INSTR_OK, @"the control's frames on the wire carried what the probe sent, and the card answered the inverted CRC with a format-valid data-response token", true)
         utils.showSubTestResults()
     else
-        if pInstrWhy == 0
+        if pCtlNotRun <> 0
+            pInstrWhy := pCtlNotRun
+        elseif pInstrWhy == 0
             pInstrWhy := @cWhyNotExercised
         utils.recordNotRun(pInstrWhy)
 #endif
@@ -866,24 +1152,428 @@ PRI noteFirstWrite(status, pPlace, count)
         wedgeRun := 0
 
 PRI printWedge()
-' Print why the arms stopped on a wedged card, if they did, and record it as the stop reason.
+' Print why the arms stopped on a wedged card, if they did, and record it as the stop reason and,
+' when nothing else was recorded, as the reason the scored instrument test is NOT RUN for.
 
     ifnot wedgeStopped
         return
     noteStop(@cStopWedged)
-    if instrOutcome == INSTR_NOT_RUN AND pInstrWhy == 0
-        pInstrWhy := @cWhyWedged
+    if instrOutcome == INSTR_NOT_RUN AND pInstrWhy == 0 AND pCtlNotRun == 0
+        pCtlNotRun := @cWhyWedged
     lbReset()
     lbStr(@"  stopped: ")
     lbDec(WEDGE_LIMIT)
     lbStr(@" consecutive first writes ended in a timeout, no-card or busy status; the last was ")
-    lbDec(wedgeStatus)
+    lbStatus(wedgeStatus)
     lbStr(@" in [")
     lbStr(wedgePlace)
     lbStr(@" #")
     lbDec(wedgeCount)
     lbChar("]")
     lbFlush()
+
+PRI noteRefusal(arm, iter, which, status, diag, r1) : bRefused
+' Whether a write's CMD24 was refused by the card at its R1: getWriteDiag() code 1 (the driver
+' read an R1 with a fatal bit and sent no data) with an R1 that has a bit set. The first refusal is
+' kept (arm, iteration, which write, status, code and R1) for handleRefusal(), and the arms stop
+' there. Nothing is printed here: the card is asked about the refusal before anything else is.
+'
+' @param arm - ARM_A, ARM_B, ARM_C or ARM_F
+' @param iter - the arm's iteration
+' @param which - 1 for the iteration's first write, 2 for its second
+' @param status - writeSectorRaw()'s status
+' @param diag - getWriteDiag() code
+' @param r1 - getWriteDiag() CMD24 R1
+' @returns bRefused - TRUE when the card refused the command
+
+    bRefused := (diag == DIAG_CMD24_FATAL) AND ((r1 & $7F) <> 0)
+    if bRefused AND NOT refStopped
+        refStopped := true
+        refArm := arm
+        refIter := iter
+        refWrite := which
+        refStatus := status
+        refDiag := diag
+        refR1 := r1
+
+PRI handleRefusal() | unmountStatus, initStatus, writeStatus, readStatus, diagW, r1W, tokW, secW, busyW, matches, byteIdx, pos, bWriteOk, bReadOk
+' Ask the card why it refused a CMD24, in this order: print the stopping iteration's full line;
+' print the arm, iteration and write; print CMD13's answer decoded, with whether the card is
+' locked and whether CMD13 itself was refused; end the RAW session with unmount() and
+' initialise the card again with initCardOnly() (a repeat initCardOnly() in RAW mode sends nothing,
+' so the unmount comes first), printing both statuses; print CMD13's answer again; make one clean
+' raw write of the scratch sector with the nonce pattern at REINIT_PATTERN_POS (a position no
+' other write of the run uses) and read it back, printing the write's status and getWriteDiag(),
+' how many read-back bytes equal the pattern and whether the known answer's assumptions held (the
+' command accepted, token $05, the busy ended); then print whether writes are legal again (the
+' write returned SUCCESS and the read-back returned SUCCESS with all 512 bytes equal to the
+' pattern). Sets refLegal, refInitFailed and refChecking (the card's CRC checking after the
+' re-initialisation). A reading, never a scored failure.
+'
+' @local unmountStatus - unmount()'s status
+' @local initStatus - initCardOnly()'s status
+' @local writeStatus - the clean write's status
+' @local readStatus - the read-back's status
+' @local diagW - getWriteDiag() code after the clean write
+' @local r1W - its CMD24 R1
+' @local tokW - its data-response token
+' @local secW - its sector (unused)
+' @local busyW - debugGetLastBusyMs() after the clean write
+' @local matches - read-back bytes equal to the pattern written
+' @local byteIdx - read-back byte offset
+' @local pos - the nonce-pattern position of the clean write
+' @local bWriteOk - TRUE when the clean write returned SUCCESS
+' @local bReadOk - TRUE when the read-back returned SUCCESS and all 512 bytes equal the pattern
+
+    lbReset()
+    lbStr(@"  [refusal] stopping iteration: ")
+    lbIterEvidence(refArm, refIter, refWrite)
+    lbFlush()
+    lbReset()
+    lbStr(@"  [refusal] the card refused a CMD24 at its R1: arm ")
+    lbStr(armName(refArm))
+    lbStr(@", iteration ")
+    lbDec(refIter)
+    lbStr(@", write ")
+    lbDec(refWrite)
+    lbStr(@" of 2: st=")
+    lbStatus(refStatus)
+    lbStr(@" dg=")
+    lbDec(refDiag)
+    lbStr(@" R1=$")
+    lbHex(refR1, 2)
+    lbStr(@" = ")
+    lbR1Bits(refR1)
+    lbFlush()
+    lbReset()
+    lbStr(@cRefusalNote)
+    lbFlush()
+
+    printCardStatus(@"before the re-init")
+
+    unmountStatus := sd.unmount()
+    initStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    sd.clearTestErrors()
+    refChecking := sd.commandCRCChecking()
+    refLegal := false
+    refInitFailed := (initStatus <> sd.SUCCESS)
+    lbReset()
+    lbStr(@"  [refusal] re-init: unmount() st=")
+    lbStatus(unmountStatus)
+    lbStr(@", initCardOnly() st=")
+    lbStatus(initStatus)
+    lbStr(@", CRC checking=")
+    lbDec(refChecking)
+    lbStr(@" (-1 = on)")
+    lbFlush()
+
+    if initStatus == sd.SUCCESS
+        printCardStatus(@"after the re-init")
+        pos := REINIT_PATTERN_POS
+        utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, pos)
+        writeStatus := sd.writeSectorRaw(scratchSec, @writeBuffer)
+        diagW, r1W, tokW, secW := sd.getWriteDiag()
+        busyW := sd.debugGetLastBusyMs()
+        bytefill(@readBuffer, 0, BUFFER_SIZE)
+        utils.initGuard(@readBuffer_guard)
+        readStatus := sd.readSectorRaw(scratchSec, @readBuffer)
+        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+        matches := 0
+        repeat byteIdx from 0 to BUFFER_SIZE - 1
+            if BYTE[@readBuffer][byteIdx] == utils.nonceByte(pos + byteIdx)
+                matches++
+        sd.clearTestErrors()
+        bWriteOk := (writeStatus == sd.SUCCESS)
+        bReadOk := (readStatus == sd.SUCCESS AND matches == BUFFER_SIZE)
+        refLegal := bWriteOk AND bReadOk
+        lbReset()
+        lbStr(@"  [refusal] clean raw write of the scratch sector at pattern position ")
+        lbDec(pos)
+        lbStr(@": st=")
+        lbStatus(writeStatus)
+        lbStr(@" dg=")
+        lbDec(diagW)
+        lbStr(@" R1=$")
+        lbHex(r1W, 2)
+        lbStr(@" tk=$")
+        lbHex(tokW, 2)
+        lbStr(@" ms=")
+        lbDec(busyW)
+        lbStr(@"; raw read-back: st=")
+        lbStatus(readStatus)
+        lbStr(@" bytes equal to the pattern written=")
+        lbDec(matches)
+        lbStr(@" of 512")
+        lbFlush()
+        lbReset()
+        lbStr(@"  [refusal] the known answer assumes: CMD24 accepted: ")
+        lbYesNo(diagW <> DIAG_CMD24_FATAL AND (r1W & $7F) == 0)
+        lbStr(@", token $05: ")
+        lbYesNo(tokW == TOKEN_ACCEPTED)
+        lbStr(@", busy ended: ")
+        lbYesNo(writeStatus <> sd.E_CARD_BUSY AND writeStatus <> sd.E_TIMEOUT)
+        lbFlush()
+    else
+        lbReset()
+        lbStr(@"  [refusal] the re-initialisation did not return SUCCESS: no write was made")
+        lbFlush()
+    lbReset()
+    lbStr(@"  [refusal] after re-init: writes legal again: ")
+    lbYesNo(refLegal)
+    if initStatus == sd.SUCCESS
+        lbStr(@" (write SUCCESS: ")
+        lbYesNo(bWriteOk)
+        lbStr(@", read-back matched all 512 bytes: ")
+        lbYesNo(bReadOk)
+        lbChar(")")
+    lbFlush()
+
+PRI lbYesNo(bValue)
+' Append `yes` for a TRUE value and `no` for a FALSE one.
+'
+' @param bValue - the value
+
+    if bValue
+        lbStr(@"yes")
+    else
+        lbStr(@"no")
+
+PRI keepEvidence(which, status, diag, r1, token, pre, op, polls, busyMs, resends, hooks) | base
+' Keep what one write of an iteration returned, for the line printed when the iteration stops.
+'
+' @param which - 0 for the iteration's first write, 1 for its second
+' @param status - writeSectorRaw()'s status
+' @param diag - getWriteDiag() code
+' @param r1 - its CMD24 R1
+' @param token - its masked data-response token
+' @param pre - the pre-select byte of its last CMD24 (negative: expired)
+' @param op - the command that byte belongs to
+' @param polls - R1 byte polls
+' @param busyMs - busy ms
+' @param resends - re-sends the write took
+' @param hooks - injected-error count
+' @local base - the write's first slot in ev
+
+    base := which * EV_COUNT
+    ev[base + EV_ST] := status
+    ev[base + EV_DG] := diag
+    ev[base + EV_R1] := r1
+    ev[base + EV_TK] := token
+    ev[base + EV_PRE] := pre
+    ev[base + EV_OP] := op
+    ev[base + EV_PL] := polls
+    ev[base + EV_MS] := busyMs
+    ev[base + EV_RS] := resends
+    ev[base + EV_H] := hooks
+
+PRI lbEvWrite(which) | base
+' Append one kept write's fields: ` st= dg= R1=$ tk=$ pre= op= pl= ms= rs= h=`.
+'
+' @param which - 0 for the iteration's first write, 1 for its second
+' @local base - the write's first slot in ev
+
+    base := which * EV_COUNT
+    lbStr(@" st=")
+    lbStatus(ev[base + EV_ST])
+    lbStr(@" dg=")
+    lbDec(ev[base + EV_DG])
+    lbStr(@" R1=$")
+    lbHex(ev[base + EV_R1], 2)
+    lbStr(@" tk=$")
+    lbHex(ev[base + EV_TK], 2)
+    lbStr(@" pre=")
+    lbPre(ev[base + EV_PRE])
+    lbStr(@" op=")
+    lbDec(ev[base + EV_OP])
+    lbStr(@" pl=")
+    lbDec(ev[base + EV_PL])
+    lbStr(@" ms=")
+    lbDec(ev[base + EV_MS])
+    lbStr(@" rs=")
+    lbDec(ev[base + EV_RS])
+    lbStr(@" h=")
+    lbDec(ev[base + EV_H])
+
+PRI lbIterEvidence(arm, iter, nWrites)
+' Append the per-iteration line of an iteration that stopped after nWrites writes, from the
+' values kept as each write returned: `[A #n] w1 st= ...`, then for two writes (arm B: `mid=`)
+' `| w2 st= ...`.
+'
+' @param arm - ARM_A, ARM_B, ARM_C or ARM_F
+' @param iter - the iteration
+' @param nWrites - 1 when the first write was the last to run, 2 when the second was
+
+    lbChar("[")
+    lbStr(armName(arm))
+    lbStr(@" #")
+    lbDec(iter)
+    lbStr(@"] w1")
+    lbEvWrite(0)
+    if nWrites >= 2
+        if arm == ARM_B
+            lbStr(@" mid=")
+            lbStatus(evMid)
+        lbStr(@" | w2")
+        lbEvWrite(1)
+    else
+        lbStr(@" | w2 not run")
+
+PRI printFirstForcedEarly(iter, nWrites)
+' Print the F try's line when the try stopped before it could print its own: the writes that
+' ran, then `not completed`.
+'
+' @param iter - the iteration number of the F try
+' @param nWrites - the writes that ran
+
+    lbReset()
+    lbStr(@"  ")
+    lbIterEvidence(ARM_F, iter, nWrites)
+    lbStr(@" | not completed: the F try stopped after write ")
+    lbDec(nWrites)
+    lbFlush()
+
+PRI printCardStatus(pWhen) | r2, bAnswered, bBare
+' Print the card's CMD13 answer (sd.testCMD13()): the R1 byte decoded by bit name and, when the
+' card sent one, the status byte too. R2's first byte is an R1 and its second the card status
+' (spec 7.3.2.3). A card whose R1 shows illegal command or com crc error outputs only the R1
+' (spec 7.3.2), and the driver's CMD13 clocks $FF in the status byte's place, so that byte is then
+' not decoded. Then `card is locked: yes|no|unknown`, `CMD13 itself refused: yes|no|unknown` and a
+' line naming what the R1 says: a locked card accepts CMD13 (status bit 0 set), a card still in a
+' read operation refuses it with a bare R1, a card waiting for a data block accepts it with bit 0 clear.
+'
+' @param pWhen - which reading this is, as a zero-terminated string
+' @local r2 - the R2 word
+' @local bAnswered - TRUE when CMD13 got an answer ($FFFF is none)
+' @local bBare - TRUE when the R1 has illegal command or com crc error, so no status byte was sent
+
+    r2 := sd.testCMD13()
+    bAnswered := (r2 <> $FFFF)
+    bBare := bAnswered AND ((r2 >> 8) & $0C) <> 0
+    lbReset()
+    lbStr(@"  [refusal] CMD13 ")
+    lbStr(pWhen)
+    lbStr(@": R2=")
+    ifnot bAnswered
+        lbStr(@"no answer")
+    else
+        lbChar("$")
+        lbHex(r2, 4)
+        lbStr(@" byte 1 (R1) $")
+        lbHex(r2 >> 8, 2)
+        lbStr(@" = ")
+        lbR1Bits(r2 >> 8)
+        if bBare
+            lbStr(@"; byte 2 (status) not sent")
+        else
+            lbStr(@"; byte 2 (status) $")
+            lbHex(r2 & $FF, 2)
+            lbStr(@" = ")
+            lbStatusBits(r2 & $FF)
+    lbFlush()
+    lbReset()
+    lbStr(@"  [refusal] card is locked: ")
+    ifnot bAnswered
+        lbStr(@"unknown (CMD13 got no answer)")
+    elseif bBare
+        lbStr(@"unknown (R1 shows illegal command or com crc error, so the card sent no status byte)")
+    elseif r2 & $01
+        lbStr(@"yes")
+    else
+        lbStr(@"no")
+    lbFlush()
+    lbReset()
+    lbStr(@"  [refusal] CMD13 itself refused: ")
+    ifnot bAnswered
+        lbStr(@"unknown (no answer)")
+    else
+        lbYesNo(bBare)
+        lbStr(@"; the R1 says: ")
+        if bBare
+            lbStr(@"CMD13 was rejected, which a locked card does not do (class 0 is accepted); it fits a card still in a read operation (only CMD12 is accepted) or a CMD13 frame the card could not take")
+        elseif r2 & $01
+            lbStr(@"CMD13 accepted and status bit 0 set: a locked card")
+        else
+            lbStr(@"CMD13 accepted and status bit 0 clear: not locked, as a card waiting for a data block answers")
+    lbFlush()
+
+PRI lbR1Bits(r1) | bitNo, bAny
+' Append the names of the bits set in an R1 byte (spec 7.3.2.1), comma separated, or `none`.
+'
+' @param r1 - the R1 byte
+' @local bitNo - the bit
+' @local bAny - TRUE once a name was appended
+
+    bAny := false
+    repeat bitNo from 0 to 7
+        if r1 & (1 << bitNo)
+            if bAny
+                lbStr(@", ")
+            case bitNo
+                0: lbStr(@"in idle state")
+                1: lbStr(@"erase reset")
+                2: lbStr(@"illegal command")
+                3: lbStr(@"com crc error")
+                4: lbStr(@"erase sequence error")
+                5: lbStr(@"address error")
+                6: lbStr(@"parameter error")
+                other: lbStr(@"bit 7 set (an R1's top bit is always 0)")
+            bAny := true
+    ifnot bAny
+        lbStr(@"none")
+
+PRI lbStatusBits(status) | bitNo, bAny
+' Append the names of the bits set in the status byte of an R2 (spec 7.3.2.3), comma separated, or `none`.
+'
+' @param status - the R2's second byte
+' @local bitNo - the bit
+' @local bAny - TRUE once a name was appended
+
+    bAny := false
+    repeat bitNo from 0 to 7
+        if status & (1 << bitNo)
+            if bAny
+                lbStr(@", ")
+            case bitNo
+                0: lbStr(@"card is locked")
+                1: lbStr(@"wp erase skip / lock-unlock failed")
+                2: lbStr(@"error")
+                3: lbStr(@"CC error")
+                4: lbStr(@"card ecc failed")
+                5: lbStr(@"wp violation")
+                6: lbStr(@"erase param")
+                other: lbStr(@"out of range / csd overwrite")
+            bAny := true
+    ifnot bAny
+        lbStr(@"none")
+
+PRI keepRefusedWhy(r1)
+' Build the control's refusal reason, which names the wire's R1, into whyBuf.
+'
+' @param r1 - the wire's R1 of the refused frame
+
+    lbReset()
+    lbStr(@"the card refused the control's CMD24 (wire R1 $")
+    lbHex(r1, 2)
+    lbStr(@" = ")
+    lbR1Bits(r1)
+    lbStr(@"), so no data block was due and the control's premise, a block the card refuses on its CRC, was not met")
+    bytemove(@whyBuf, @lineBuf, lineLen + 1)
+    lbReset()
+
+PRI showFirstCapture()
+' Print the first forced write's capture (the recorder was frozen right after the write): its
+' heading with the driver's readings, then the decode as capture A prints it. Reclaims the
+' recorder's cog. The driver's readings are in the drv* variables (snapshotWrite()).
+
+    ifnot mon.waitDone(RECORDER_FREEZE_MS)
+        debug(zstr_(@cNoFreeze))
+        return
+    lbReset()
+    lbTag(@cTagF)
+    lbStr(@"first forced write of the run")
+    lbDriverLine(1)
+    lbFlush()
+    showWriteCapture(@cTagF, drvResends, true, false)
 
 PRI cmd13Read() : value, bAnswered | r2
 ' Send one CMD13 and return the byte the card drove during the first eight clocks after CS fell
@@ -937,10 +1627,6 @@ PRI printInstrVerdict(pTag, pOk)
         INSTR_INCONCLUSIVE:
             lbStr(@"instrument inconclusive: ")
             lbStr(pInstrWhy)
-            if ctlRequired
-                lbStr(@"; the control did not prove the instrument, so the scored test FAILS")
-            else
-                lbStr(@"; not a failure, the scored test is NOT RUN")
         other:
             lbStr(@"instrument not exercised: ")
             if pInstrWhy == 0
@@ -958,9 +1644,10 @@ PRI printCard(cardIdx, bChecking)
     debug("  card: ", zstr_(cards.cardName(cardIdx)), " CID=", uhex_long_(LONG[@cardCid][0]), " ", uhex_long_(LONG[@cardCid][1]), " ", uhex_long_(LONG[@cardCid][2]), " ", uhex_long_(LONG[@cardCid][3]), " CRC checking=", sdec_(bChecking), " (-1 = on) sysclk=", udec_(clkfreq))
 
 PRI runProbe() | status, cardIdx, bChecking, iter, arm, serial
-' Initialize raw, identify the card, apply the card guards, choose the scratch sector, then run
-' the interleaved arms and print the summaries; or, in the dry-run build, run the read-only
-' instrument proofs.
+' Initialize raw, identify the card, apply the card guards, choose the scratch sector, then make
+' the recorded first forced write, run the interleaved arms (they stop at the first refused CMD24,
+' and handleRefusal() asks the card why) and print the summaries; or, in the dry-run build, run
+' the read-only instrument proofs.
 
     debug(" ")
     debug(zstr_(@cBannerRule))
@@ -1019,15 +1706,24 @@ PRI runProbe() | status, cardIdx, bChecking, iter, arm, serial
 #endif
     wroteAny := true
     serial := 0
+#ifndef SD_PINS_EXTERNAL
+    if bChecking
+        runArm(ARM_F, 1, 0)                                     ' the first forced write of the run, recorded, before the arms can change the card's state
+        serial := 2
+#endif
     repeat iter from 1 to ITERATIONS
+        if wedgeStopped OR refStopped
+            quit
         repeat arm from ARM_A to ARM_C
             if arm == ARM_C OR bChecking
                 runArm(arm, iter, serial)
                 serial += 2
-                if wedgeStopped
+                if wedgeStopped OR refStopped
                     quit
-        if wedgeStopped
-            quit
+
+    if refStopped
+        noteStop(@cStopRefused)
+        handleRefusal()
 
     repeat arm from ARM_A to ARM_C
         if arm == ARM_C OR bChecking
@@ -1042,19 +1738,25 @@ PRI runProbe() | status, cardIdx, bChecking, iter, arm, serial
     pInstrWhy := @cWhyNoWire
 #else
     if bChecking
-        runCaptureArm()
+        ifnot skipRest()                                        ' after a refusal: the card would not take a clean write again, or its CRC checking is off: nothing to capture
+            runCaptureArm()
     else
         debug(zstr_(@cNoCrcCapture))
         pInstrWhy := @cWhyNoCrcCapture
 #endif
     printWedge()
 
-PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus, diag1, r11, token1, sector1, diag2, r12, token2, sector2, busy1, busy2, hook1, hook2, hookArmed, matchesSecond, matchesFirst, matchesPrev, matchesNone, byteIdx, posFirst, posSecond, posPrev, bDeviates, slot, pre1, op1, polls1, pre2, op2, polls2, r1Ms, r1Op, junk, count0, rs1
+PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus, diag1, r11, token1, sector1, diag2, r12, token2, sector2, busy1, busy2, hook1, hook2, hookArmed, matchesSecond, matchesFirst, matchesPrev, matchesNone, byteIdx, posFirst, posSecond, posPrev, bDeviates, slot, pre1, op1, polls1, pre2, op2, polls2, r1Ms, r1Op, junk, count0, rs1, rs2, bRec
 ' One iteration of one arm: the first write (forced in arms A and B), arm B's read, the clean
 ' second write, then a read-back that says whose data the sector holds. Records the counters
-' and prints a line when anything deviates.
+' and prints a line when anything deviates. With ARM_F it is the first forced write of the run:
+' arm A's sequence, with the bus recorder armed before the forced write and frozen at once after
+' it, the capture decoded and printed before the second write (so the second write does not
+' follow the first back to back), and its line always printed. A write whose CMD24 the card refused
+' at its R1 (getWriteDiag() code 1) ends the iteration at once, uncounted, and records the refusal
+' (noteRefusal()); so does a wedged card.
 '
-' @param arm - ARM_A, ARM_B or ARM_C
+' @param arm - ARM_A, ARM_B, ARM_C or ARM_F
 ' @param iter - the iteration number, for the printed line
 ' @param serial - write sequence number; the first write's pattern position follows from it, the second write's from serial + 1
 ' @local firstStatus - writeSectorRaw() status of the first write
@@ -1095,6 +1797,8 @@ PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus
 ' @local junk - getCmdPreselectByte()'s byte (unused: only its op is read)
 ' @local count0 - getWriteCRCRetryCount() before the first write
 ' @local rs1 - re-sends the first write took
+' @local rs2 - re-sends the second write took (the running total after it, less the total after the first write)
+' @local bRec - TRUE when the recorder was started for the first write (ARM_F only)
 
     posFirst := patternPosition(serial)
     posSecond := patternPosition(serial + 1)
@@ -1106,10 +1810,17 @@ PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus
     ' between would take it.
     sd.clearTestErrors()
     utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, posFirst)
+    bRec := false
+    if arm == ARM_F
+        bRec := startRecorder()
+        ifnot bRec
+            debug(zstr_(@cNoRecorder))
     if hookArmed
         sd.setTestForceWriteError(1)
     count0 := sd.getWriteCRCRetryCount()
     firstStatus := sd.writeSectorRaw(scratchSec, @writeBuffer)
+    if bRec
+        mon.freeze()                                            ' at once: the ring keeps only the newest 1.5 ms
     rs1 := sd.getWriteCRCRetryCount() - count0
     diag1, r11, token1, sector1 := sd.getWriteDiag()
     busy1 := sd.debugGetLastBusyMs()
@@ -1118,8 +1829,18 @@ PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus
     r1Ms, polls1, r1Op := sd.getCmdR1Diag()
     hook1 := sd.getTestErrorCount()
     sd.clearTestErrors()
+    keepEvidence(0, firstStatus, diag1, r11, token1, pre1, op1, polls1, busy1, rs1, hook1)
     noteFirstWrite(firstStatus, armName(arm), iter)
+    if bRec
+        snapshotWrite(firstStatus, rs1)
+        showFirstCapture()
     if wedgeStopped                                             ' the card stopped answering: the rest of this iteration is not run
+        if arm == ARM_F
+            printFirstForcedEarly(iter, 1)
+        return
+    if noteRefusal(arm, iter, 1, firstStatus, diag1, r11)       ' the card refused the command: ask it why before another write
+        if arm == ARM_F
+            printFirstForcedEarly(iter, 1)
         return
 
     if arm == ARM_B
@@ -1137,6 +1858,13 @@ PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus
     junk, op2 := sd.getCmdPreselectByte()
     r1Ms, polls2, r1Op := sd.getCmdR1Diag()
     hook2 := sd.getTestErrorCount()
+    rs2 := sd.getWriteCRCRetryCount() - (count0 + rs1)          ' count0 + rs1 is the total after the first write
+    keepEvidence(1, secondStatus, diag2, r12, token2, pre2, op2, polls2, busy2, rs2, hook2)
+    evMid := midStatus
+    if noteRefusal(arm, iter, 2, secondStatus, diag2, r12)
+        if arm == ARM_F
+            printFirstForcedEarly(iter, 2)
+        return
 
     bytefill(@readBuffer, 0, BUFFER_SIZE)
     utils.initGuard(@readBuffer_guard)
@@ -1175,9 +1903,9 @@ PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus
     histPre[arm * HIST_STRIDE + histBin(pre1)]++
     histTok[arm * HIST_STRIDE + histBin(token1)]++
     histDiag[arm * DIAG_SLOTS + (diag1 <# (DIAG_SLOTS - 1))]++
-    histPre[(ARM_COUNT + arm) * HIST_STRIDE + histBin(pre2)]++
-    histTok[(ARM_COUNT + arm) * HIST_STRIDE + histBin(token2)]++
-    histDiag[(ARM_COUNT + arm) * DIAG_SLOTS + (diag2 <# (DIAG_SLOTS - 1))]++
+    histPre[(ARM_ROWS + arm) * HIST_STRIDE + histBin(pre2)]++
+    histTok[(ARM_ROWS + arm) * HIST_STRIDE + histBin(token2)]++
+    histDiag[(ARM_ROWS + arm) * DIAG_SLOTS + (diag2 <# (DIAG_SLOTS - 1))]++
     if secondStatus <> sd.SUCCESS
         failPre[arm * HIST_STRIDE + histBin(pre2)]++
         stat[arm * STAT_COUNT + STAT_FAIL2]++
@@ -1199,6 +1927,8 @@ PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus
     if hook1 <> hookArmed OR hook2 <> 0
         stat[arm * STAT_COUNT + STAT_HOOK_BAD]++
         bDeviates := true
+    if arm == ARM_F                                             ' the first forced write's line is always printed
+        bDeviates := true
 
     ifnot bDeviates
         return
@@ -1212,7 +1942,7 @@ PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus
     lbStr(@" #")
     lbDec(iter)
     lbStr(@"] w1 st=")
-    lbDec(firstStatus)
+    lbStatus(firstStatus)
     lbStr(@" dg=")
     lbDec(diag1)
     lbStr(@" R1=$")
@@ -1232,9 +1962,9 @@ PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus
     lbStr(@" h=")
     lbDec(hook1)
     lbStr(@" mid=")
-    lbDec(midStatus)
+    lbStatus(midStatus)
     lbStr(@" | w2 st=")
-    lbDec(secondStatus)
+    lbStatus(secondStatus)
     lbStr(@" dg=")
     lbDec(diag2)
     lbStr(@" R1=$")
@@ -1252,7 +1982,7 @@ PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus
     lbStr(@" h=")
     lbDec(hook2)
     lbStr(@" | rb=")
-    lbDec(readStatus)
+    lbStatus(readStatus)
     lbStr(@" n2=")
     lbDec(matchesSecond)
     lbStr(@" n1=")
@@ -1276,12 +2006,16 @@ PRI patternPosition(serial) : position
 PRI armName(arm) : pName
 ' The arm's letter as a zero-terminated string.
 '
-' @param arm - ARM_A, ARM_B or ARM_C
+' @param arm - ARM_A, ARM_B, ARM_C, ARM_F, ARM_CAP_A, ARM_CAP_D or ARM_CAP_C
 ' @returns pName - pointer to its name
 
     case arm
         ARM_A: pName := @cArmA
         ARM_B: pName := @cArmB
+        ARM_F: pName := @cArmF
+        ARM_CAP_A: pName := @cTagA
+        ARM_CAP_D: pName := @cTagD
+        ARM_CAP_C: pName := @cTagC
         other: pName := @cArmC
 
 PRI printArmSummary(arm) | idx, count, nLanded, nIters
@@ -1465,6 +2199,69 @@ PRI lbPre(value)
         lbChar("$")
         lbHex(value, 2)
 
+PRI statusName(code) : pName
+' The name of a driver status code, as the driver's CON constant is spelled. The codes are the
+' ones the driver defines; a value it does not define reads `unknown code`. The defrag codes are
+' matched by value, since their constants exist only in a build with the defrag code.
+'
+' @param code - the status
+' @returns pName - pointer to the name's text
+
+    case code
+        sd.SUCCESS: pName := @sn_SUCCESS
+        sd.E_TIMEOUT: pName := @sn_E_TIMEOUT
+        sd.E_NO_RESPONSE: pName := @sn_E_NO_RESPONSE
+        sd.E_BAD_RESPONSE: pName := @sn_E_BAD_RESPONSE
+        sd.E_CRC_ERROR: pName := @sn_E_CRC_ERROR
+        sd.E_WRITE_REJECTED: pName := @sn_E_WRITE_REJECTED
+        sd.E_CARD_BUSY: pName := @sn_E_CARD_BUSY
+        sd.E_IO_ERROR: pName := @sn_E_IO_ERROR
+        sd.E_NO_CARD: pName := @sn_E_NO_CARD
+        sd.E_BAD_PIN_CONFIG: pName := @sn_E_BAD_PIN_CONFIG
+        sd.E_NOT_SUPPORTED: pName := @sn_E_NOT_SUPPORTED
+        sd.E_CARD_WEDGED: pName := @sn_E_CARD_WEDGED
+        sd.E_NOT_MOUNTED: pName := @sn_E_NOT_MOUNTED
+        sd.E_INIT_FAILED: pName := @sn_E_INIT_FAILED
+        sd.E_NOT_FAT32: pName := @sn_E_NOT_FAT32
+        sd.E_BAD_SECTOR_SIZE: pName := @sn_E_BAD_SECTOR_SIZE
+        sd.E_BAD_FSINFO: pName := @sn_E_BAD_FSINFO
+        sd.E_BAD_CHAIN: pName := @sn_E_BAD_CHAIN
+        sd.E_STACK_OVERFLOW: pName := @sn_E_STACK_OVERFLOW
+        sd.E_METADATA_PROTECTED: pName := @sn_E_METADATA_PROTECTED
+        sd.E_FILE_NOT_FOUND: pName := @sn_E_FILE_NOT_FOUND
+        sd.E_FILE_EXISTS: pName := @sn_E_FILE_EXISTS
+        sd.E_NOT_A_FILE: pName := @sn_E_NOT_A_FILE
+        sd.E_NOT_A_DIR: pName := @sn_E_NOT_A_DIR
+        sd.E_DIR_NOT_EMPTY: pName := @sn_E_DIR_NOT_EMPTY
+        sd.E_FILE_NOT_OPEN: pName := @sn_E_FILE_NOT_OPEN
+        sd.E_END_OF_FILE: pName := @sn_E_END_OF_FILE
+        sd.E_FILE_OPEN: pName := @sn_E_FILE_OPEN
+        sd.E_FILE_PROTECTED: pName := @sn_E_FILE_PROTECTED
+        sd.E_DIR_FULL: pName := @sn_E_DIR_FULL
+        sd.E_FILE_TOO_LARGE: pName := @sn_E_FILE_TOO_LARGE
+        sd.E_DISK_FULL: pName := @sn_E_DISK_FULL
+        -61: pName := @sn_E_NO_CONTIGUOUS_SPACE
+        -62: pName := @sn_E_FILE_OPEN_FOR_COMPACT
+        -63: pName := @sn_E_VERIFY_FAILED
+        sd.E_NO_LOCK: pName := @sn_E_NO_LOCK
+        sd.E_NO_COG: pName := @sn_E_NO_COG
+        sd.E_TOO_MANY_FILES: pName := @sn_E_TOO_MANY_FILES
+        sd.E_INVALID_HANDLE: pName := @sn_E_INVALID_HANDLE
+        sd.E_FILE_ALREADY_OPEN: pName := @sn_E_FILE_ALREADY_OPEN
+        sd.E_WRONG_HANDLE_KIND: pName := @sn_E_WRONG_HANDLE_KIND
+        sd.E_INVALID_PARAM: pName := @sn_E_INVALID_PARAM
+        other: pName := @sn_unknown
+
+PRI lbStatus(code)
+' Append a driver status as its number, then `/` and its name: `-7/E_IO_ERROR`, `0/SUCCESS`. A
+' value the driver does not define reads `-99/unknown code`.
+'
+' @param code - the status
+
+    lbDec(code)
+    lbChar("/")
+    lbStr(statusName(code))
+
 PRI lbTag(pTag)
 ' Begin a wire line: two spaces, the tag in brackets, a space.
 '
@@ -1536,9 +2333,9 @@ PRI printArmHistograms(arm)
     printHist(arm, @"w1 pre", @histPre, HIST_STRIDE, arm * HIST_STRIDE)
     printHist(arm, @"w1 tk", @histTok, HIST_STRIDE, arm * HIST_STRIDE)
     printHist(arm, @"w1 dg", @histDiag, DIAG_SLOTS, arm * DIAG_SLOTS)
-    printHist(arm, @"w2 pre", @histPre, HIST_STRIDE, (ARM_COUNT + arm) * HIST_STRIDE)
-    printHist(arm, @"w2 tk", @histTok, HIST_STRIDE, (ARM_COUNT + arm) * HIST_STRIDE)
-    printHist(arm, @"w2 dg", @histDiag, DIAG_SLOTS, (ARM_COUNT + arm) * DIAG_SLOTS)
+    printHist(arm, @"w2 pre", @histPre, HIST_STRIDE, (ARM_ROWS + arm) * HIST_STRIDE)
+    printHist(arm, @"w2 tk", @histTok, HIST_STRIDE, (ARM_ROWS + arm) * HIST_STRIDE)
+    printHist(arm, @"w2 dg", @histDiag, DIAG_SLOTS, (ARM_ROWS + arm) * DIAG_SLOTS)
     lbStart(arm, @"read-back bytes")
     lbStr(@" n2 ")
     lbDec(stat[arm * STAT_COUNT + STAT_N2])
@@ -2666,48 +3463,67 @@ PRI lbToken(token)
         lbChar("$")
         lbHex(token, 2)
 
-PRI frameFacts(sel, expected) : pWhy | rIdx, point, bDataAny, bCrcOk, mask
+PRI frameFacts(sel, expected) : pWhy | rIdx, point, bDataAny, bCrcOk, mask, bRefused, wireR1
 ' Check the CMD24 frame the last decodeFrom() formed, on MOSI only, against what the probe sent:
 ' the command byte, sector argument and CRC-7 at one or more sample points, the data equal to the
 ' buffer at one or more points, and the two CRC bytes the buffer's inverted CRC at the stream that
-' held the command byte. Prints one line.
+' held the command byte. A frame the card refused (the wire's R1, MISO at S1, has a bit set and no
+' sample point carries a data phase: the frame ends before the CRC bytes) is judged on its command
+' frame alone, since no block was due; the first such frame's wire R1 is kept in repRefusedR1 and
+' no reason is returned for it. Prints one line.
 '
 ' @param sel - the MOSI stream that held the command byte
 ' @param expected - the clean CRC of the buffer
-' @returns pWhy - a pointer to the reason the frame failed, 0 when it held
+' @returns pWhy - a pointer to the reason the frame failed, 0 when it held or was refused
 ' @local rIdx - the wire's R1 index at S1
 ' @local point - the sample point
 ' @local bDataAny - TRUE when the data is the buffer at one or more points
 ' @local bCrcOk - TRUE when the CRC bytes at the command's stream are the inverted CRC
 ' @local mask - the MOSI points that carried the command frame
+' @local bRefused - TRUE when the wire's R1 shows the card refused the command and no data phase follows it
+' @local wireR1 - the wire's R1 at S1, -1 if none
 
     pWhy := 0
     mask := mosiFrameMask(@cTagC, CMD24_FRAME_BYTE, scratchSec, false)
     rIdx := firstR1(@wireMiso)
     bDataAny := false
+    bRefused := false
+    wireR1 := -1
     if rIdx >= 0
         repeat point from 0 to 2
             mosiScan(point, rIdx, expected)
             if mosiDataBad[point] == 0
                 bDataAny := true
+        wireR1 := BYTE[@wireMiso][rIdx]
+        bRefused := ((wireR1 & $7F) <> 0) AND (mosiDataBad[0] < 0) AND (mosiDataBad[1] < 0) AND (mosiDataBad[2] < 0)
     bCrcOk := (rIdx >= 0 AND mosiDataBad[sel] >= 0 AND mosiCrcKind[sel] == WIRE_INVERTED)
     lbReset()
     lbTag(@cTagC)
     lbStr(@"frame, MOSI: command, sector and CRC-7 at")
     lbPointMask(mask)
-    lbStr(@"; data = buffer ")
-    if bDataAny
-        lbStr(@"at one or more points")
+    if bRefused
+        lbStr(@"; the card refused the command, wire R1 $")
+        lbHex(wireR1, 2)
+        lbStr(@" = ")
+        lbR1Bits(wireR1)
+        lbStr(@", so no data phase is due and none is judged")
     else
-        lbStr(@"at no point")
-    lbStr(@"; CRC bytes ")
-    if bCrcOk
-        lbStr(@"the inverted CRC")
-    else
-        lbStr(@"NOT the inverted CRC")
+        lbStr(@"; data = buffer ")
+        if bDataAny
+            lbStr(@"at one or more points")
+        else
+            lbStr(@"at no point")
+        lbStr(@"; CRC bytes ")
+        if bCrcOk
+            lbStr(@"the inverted CRC")
+        else
+            lbStr(@"NOT the inverted CRC")
     lbFlush()
     if mask == 0
         pWhy := @cWhyNoMosiCmd24
+    elseif bRefused
+        if repRefusedR1 < 0
+            repRefusedR1 := wireR1
     elseif NOT bDataAny
         pWhy := @cWhyWrongFrame
     elseif NOT bCrcOk
@@ -2796,6 +3612,13 @@ PRI reportWriteFrame(pTag, attemptNo, attempts, j0, sel, bDriver) | rIdx, expect
     lbStr(@" MOSI[0..6]")
     lbBytes(@wireMosi, 0, 6)
     lbFlush()
+    if rIdx >= 0 AND (BYTE[@wireMiso][rIdx] & $7F) <> 0
+        lbReset()
+        lbTag(pTag)
+        lbStr(@"wire R1 flags: ")
+        lbR1Bits(BYTE[@wireMiso][rIdx])
+        lbStr(@" (the bits set in an R1 are error indications, spec 7.3.2.1; a command the card refused is followed by no data block)")
+        lbFlush()
     misoRuns(pTag, 0, WIRE_HEAD_PRINT - 1)
 
     if j0 <> fallAt[0]
@@ -2866,14 +3689,14 @@ PRI showWriteCapture(pTag, resends, bFirst, bAll) : pWhy | nAttempts, j0, sel
 ' newest fall, the CMD24 frames in a row, and the write's attempts decoded and printed. The last
 ' attempt is always reported and compared with the driver's readings; with bFirst and more than
 ' one attempt, the first attempt is reported too, when the ring still holds it. With bFirst (capture
-' A and D) a write that landed and wrapped the ring is not decoded: its programming busy overran
+' F, A and D) a write that landed and wrapped the ring is not decoded: its programming busy overran
 ' the ring, and the line says so. With bAll (the control) every CMD24 frame in a row is also
 ' checked on MOSI, and the driver's retry-count change is printed beside the wire's frame count
-' as a finding. Sets repFrames, repHaveLast, repFrameWhy, repTokS1 and repMisoMask.
+' as a finding. Sets repFrames, repHaveLast, repFrameWhy, repRefusedR1, repTokS1 and repMisoMask.
 '
 ' @param pTag - the capture's tag, as a zero-terminated string
 ' @param resends - re-sends the driver counted for the write; its attempts, by that count, are one more
-' @param bFirst - TRUE to report the first attempt as well (capture A and D)
+' @param bFirst - TRUE to report the first attempt as well (capture F, A and D)
 ' @param bAll - TRUE to check every CMD24 frame in a row on MOSI (the control)
 ' @returns pWhy - a pointer to the reason when no frame could be decoded, else 0
 ' @local nAttempts - the write's attempts
@@ -2884,6 +3707,7 @@ PRI showWriteCapture(pTag, resends, bFirst, bAll) : pWhy | nAttempts, j0, sel
     repFrames := 0
     repHaveLast := false
     repFrameWhy := 0
+    repRefusedR1 := -1
     repMisoMask := 0
     repTokS1 := -1
     pWhy := locateRing()
@@ -2962,7 +3786,7 @@ PRI lbDriverLine(tryNo)
     lbStr(@", try ")
     lbDec(tryNo)
     lbStr(@", driver: st=")
-    lbDec(drvStatus)
+    lbStatus(drvStatus)
     lbStr(@" dg=")
     lbDec(drvDiag)
     lbStr(@" R1=$")
@@ -2976,23 +3800,85 @@ PRI lbDriverLine(tryNo)
     lbStr(@" rs=")
     lbDec(drvResends)
 
-PRI runCaptureArm() | adOutcome, pAdWhy
+PRI drvRefused() : bRefused
+' Whether the write snapshotWrite() last kept was refused by the card at its CMD24's R1: code
+' DIAG_CMD24_FATAL with an R1 that has a bit set (the test noteRefusal() applies).
+'
+' @returns bRefused - TRUE when the card refused the command
+
+    bRefused := (drvDiag == DIAG_CMD24_FATAL) AND ((drvR1 & $7F) <> 0)
+
+PRI keepDrvEvidence(which)
+' Keep the write snapshotWrite() last kept, with its busy ms and injected-error count, for the line
+' handleRefusal() prints. Call it before the injected-error count is cleared.
+'
+' @param which - 0 for the first write of the try, 1 for the second
+
+    keepEvidence(which, drvStatus, drvDiag, drvR1, drvTok, drvPre, drvOp, drvPolls, sd.debugGetLastBusyMs(), drvResends, sd.getTestErrorCount())
+
+PRI captureRefusal(arm, tryNo, which) | bFirst
+' A capture's write was refused at its CMD24's R1 (the evidence is kept by keepDrvEvidence()). The
+' first refusal of the run goes through noteRefusal() and handleRefusal(), exactly as an arm's
+' does, and prints the stopping write's evidence there. When an earlier refusal was already
+' handled, the card was re-initialised then, so this one is recorded on one line and nothing more.
+'
+' @param arm - ARM_CAP_A, ARM_CAP_D or ARM_CAP_C
+' @param tryNo - the capture's try
+' @param which - 1 for the try's first write, 2 for its second
+' @local bFirst - TRUE when no refusal was seen before this one
+
+    bFirst := NOT refStopped
+    noteRefusal(arm, tryNo, which, drvStatus, drvDiag, drvR1)
+    if bFirst
+        noteStop(@cStopRefused)
+        handleRefusal()
+    else
+        lbReset()
+        lbStr(@"  [refusal] a later CMD24 refusal, recorded only (the card was handled at the first): ")
+        lbIterEvidence(arm, tryNo, which)
+        lbFlush()
+
+PRI skipRest() : bSkip
+' Whether the capture arms still to run are to be skipped because of a refusal already handled:
+' writes are not legal again after the re-initialisation, or the re-initialisation left the card's
+' CRC checking off (no forced error can be refused). Prints the skip line and records the reason
+' the scored instrument test is NOT RUN for. FALSE when no refusal was seen.
+'
+' @returns bSkip - TRUE when the remaining captures are skipped
+
+    bSkip := false
+    if refStopped AND NOT refLegal
+        bSkip := true
+        debug(zstr_(@cNoCaptureRefused))
+        pCtlNotRun := @cWhyRefusedNoWrite
+    elseif refStopped AND NOT refChecking
+        bSkip := true
+        debug(zstr_(@cNoCrcCapture))
+        pCtlNotRun := @cWhyNoCrcCapture
+
+PRI runCaptureArm() | adOutcome, pAdWhy, bSkip
 ' The capture arms: A (frozen after a first write that deviates), D (frozen after a second write
 ' that deviates) and C, the control. Their order is A, D, C. The control's verdict line carries
 ' only the control's own reason, so what A and D recorded (no recorder, no freeze) is set aside
 ' while C runs, printed on its own `[cap A/D]` line, and merged back afterwards, where BROKEN
-' still wins.
+' still wins. After each capture, skipRest() decides whether a refusal first met in it lets the
+' next one run.
 '
 ' @local adOutcome - what capture A and D recorded
 ' @local pAdWhy - its reason
+' @local bSkip - TRUE when the captures still to run are skipped
 
     runWriteCapture(false)
-    runWriteCapture(true)
+    bSkip := skipRest()
+    ifnot bSkip
+        runWriteCapture(true)
+        bSkip := skipRest()
     adOutcome := instrOutcome
     pAdWhy := pInstrWhy
     instrOutcome := INSTR_NOT_RUN
     pInstrWhy := 0
-    runControlCapture()
+    ifnot bSkip
+        runControlCapture()
     if adOutcome == INSTR_BROKEN
         lbReset()
         lbTag(@cTagAD)
@@ -3001,7 +3887,7 @@ PRI runCaptureArm() | adOutcome, pAdWhy
         lbFlush()
         noteInstr(INSTR_BROKEN, pAdWhy)
 
-PRI runWriteCapture(bSecond) | tryNo, bDeviated, status1, status2, rs1, rs2, w1Diag, w1Rs, count0, serial, usedTry, pTag
+PRI runWriteCapture(bSecond) | tryNo, bDeviated, status1, status2, rs1, rs2, w1Diag, w1Rs, count0, serial, usedTry, pTag, pArm, refWhich
 ' Arm A's sequence (read, forced write, clean write) with the recorder running, up to
 ' CAPTURE_TRIES times. With bSecond FALSE (capture A) the recorder is frozen at once after the first
 ' write of the first try whose first write did not land after a re-send (status not SUCCESS or
@@ -3010,7 +3896,10 @@ PRI runWriteCapture(bSecond) | tryNo, bDeviated, status1, status2, rs1, rs2, w1D
 ' SUCCESS with code DIAG_RESENT_OK. If no try deviates the last try is frozen, and shown labelled
 ' as such. The frozen write is decoded and compared with the driver's readings of it. The capture
 ' is skipped when the arms stopped on a wedged card, and is left (recorder frozen, nothing decoded)
-' when WEDGE_LIMIT first writes in a row end in a timeout, no-card or busy status.
+' when WEDGE_LIMIT first writes in a row end in a timeout, no-card or busy status. A write whose
+' CMD24 the card refused at its R1 goes through captureRefusal(): when it is the frozen write the
+' capture is decoded and shown first; when it is the write the capture is not about, the capture
+' is left (recorder frozen, nothing decoded).
 '
 ' @param bSecond - TRUE for capture D, FALSE for capture A
 ' @local tryNo - the try
@@ -3025,11 +3914,14 @@ PRI runWriteCapture(bSecond) | tryNo, bDeviated, status1, status2, rs1, rs2, w1D
 ' @local serial - write sequence number, for the nonce pattern position
 ' @local usedTry - the try the recorder was frozen after
 ' @local pTag - the capture's tag
+' @local pArm - the capture's arm number, for the refusal record (ARM_CAP_A or ARM_CAP_D)
+' @local refWhich - which write of the try the card refused at its R1 (1 or 2); 0 when none
 
     if wedgeStopped
         return
     wedgeRun := 0
     pTag := (bSecond) ? @cTagD : @cTagA
+    pArm := (bSecond) ? ARM_CAP_D : ARM_CAP_A
     ifnot startRecorder()
         debug(zstr_(@cNoRecorder))
         noteInstr(INSTR_BROKEN, @cWhyNoRecorder)
@@ -3039,6 +3931,7 @@ PRI runWriteCapture(bSecond) | tryNo, bDeviated, status1, status2, rs1, rs2, w1D
     usedTry := CAPTURE_TRIES
     w1Diag := 0
     w1Rs := 0
+    refWhich := 0
     repeat tryNo from 1 to CAPTURE_TRIES
         bytefill(@readBuffer, 0, BUFFER_SIZE)
         sd.readSectorRaw(scratchSec, @readBuffer)               ' the forced write follows a read, as in arm A
@@ -3049,6 +3942,7 @@ PRI runWriteCapture(bSecond) | tryNo, bDeviated, status1, status2, rs1, rs2, w1D
         status1 := sd.writeSectorRaw(scratchSec, @writeBuffer)
         rs1 := sd.getWriteCRCRetryCount() - count0
         snapshotWrite(status1, rs1)
+        keepDrvEvidence(0)
         w1Diag := drvDiag
         w1Rs := rs1
         noteFirstWrite(status1, pTag, tryNo)
@@ -3057,6 +3951,14 @@ PRI runWriteCapture(bSecond) | tryNo, bDeviated, status1, status2, rs1, rs2, w1D
             mon.waitDone(RECORDER_FREEZE_MS)
             sd.clearTestErrors()
             return
+        if drvRefused()
+            refWhich := 1
+            if bSecond                                          ' capture D is about the second write, which the refused command cannot reach
+                mon.freeze()
+                mon.waitDone(RECORDER_FREEZE_MS)
+                sd.clearTestErrors()
+                captureRefusal(pArm, tryNo, 1)
+                return
         if NOT bSecond
             bDeviated := status1 <> sd.SUCCESS OR drvDiag <> DIAG_RESENT_OK OR drvPre <> $FF
             if bDeviated OR tryNo == CAPTURE_TRIES              ' the last try is shown too, so a card that never deviates still has a wire view
@@ -3068,8 +3970,17 @@ PRI runWriteCapture(bSecond) | tryNo, bDeviated, status1, status2, rs1, rs2, w1D
         count0 := sd.getWriteCRCRetryCount()
         status2 := sd.writeSectorRaw(scratchSec, @writeBuffer)
         rs2 := sd.getWriteCRCRetryCount() - count0
+        snapshotWrite(status2, rs2)
+        keepDrvEvidence(1)
+        if drvRefused()
+            refWhich := 2
+            ifnot bSecond                                       ' capture A is about the first write, already past
+                mon.freeze()
+                mon.waitDone(RECORDER_FREEZE_MS)
+                sd.clearTestErrors()
+                captureRefusal(pArm, tryNo, 2)
+                return
         if bSecond
-            snapshotWrite(status2, rs2)
             bDeviated := status2 <> sd.SUCCESS OR drvDiag <> DIAG_RESENT_OK
             if bDeviated OR tryNo == CAPTURE_TRIES
                 mon.freeze()
@@ -3080,6 +3991,8 @@ PRI runWriteCapture(bSecond) | tryNo, bDeviated, status1, status2, rs1, rs2, w1D
     ifnot mon.waitDone(RECORDER_FREEZE_MS)
         debug(zstr_(@cNoFreeze))
         noteInstr(INSTR_BROKEN, @cWhyNoFreeze)
+        if refWhich <> 0
+            captureRefusal(pArm, usedTry, refWhich)
         return
 
     lbReset()
@@ -3101,26 +4014,50 @@ PRI runWriteCapture(bSecond) | tryNo, bDeviated, status1, status2, rs1, rs2, w1D
         lbDec(w1Rs)
     lbFlush()
     showWriteCapture(pTag, drvResends, true, false)
+    if refWhich <> 0
+        captureRefusal(pArm, usedTry, refWhich)
 
-PRI runControlCapture() | status, resends, count0, pWhy, bRefused
+PRI controlNotRun(pWhy)
+' The card stopped the control's exercise: record the reason as the one the scored instrument test
+' is NOT RUN for, and print the control's verdict line (not exercised).
+'
+' @param pWhy - pointer to the reason's text
+
+    pCtlNotRun := pWhy
+    pInstrWhy := pWhy
+    printInstrVerdict(@cTagC, @cOkCtl)
+
+PRI runControlCapture() | status, resends, count0, pWhy, bRefused, bCtlRef
 ' The control capture: a clean seed write, then a write with every attempt forced to a refused
 ' CRC, with the recorder running and frozen as soon as the write returns. Nothing is programmed,
 ' so no busy clocks the ring full; the write ends with the last attempt's refusal,
 ' MAX_WRITE_CRC_RETRIES CMD24 frames in all, and the newest is the one decoded and compared with
 ' the driver's last-attempt values. Unlike capture A, which follows a read, it follows a write.
-' Its known answer is judged as the header's THE CONTROL'S VERDICT says.
+' Its known answer is judged as the header's THE CONTROL'S VERDICT says. A CMD24 of either write
+' that never got an R1 ends the control as not exercised (the scored test is NOT RUN). A CMD24 the
+' card refused at its R1 goes through captureRefusal(), and the control is not exercised too.
 '
 ' @local status - writeSectorRaw() status of the forced write
 ' @local resends - re-sends the forced write took (change in getWriteCRCRetryCount())
 ' @local count0 - that total before the forced write
 ' @local pWhy - why no frame could be decoded
 ' @local bRefused - TRUE when the driver reported the write refused (a finding only)
+' @local bCtlRef - TRUE when the driver read a refused CMD24 R1 for the forced write
 
     if wedgeStopped
         return
     sd.clearTestErrors()
     utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, patternPosition(0))
-    sd.writeSectorRaw(scratchSec, @writeBuffer)                 ' the seed write: the command before the forced one
+    status := sd.writeSectorRaw(scratchSec, @writeBuffer)       ' the seed write: the command before the forced one
+    snapshotWrite(status, 0)
+    keepDrvEvidence(0)
+    if drvDiag == DIAG_NO_R1
+        controlNotRun(@cWhyNoR1)
+        return
+    if drvRefused()
+        controlNotRun(@cWhyRefusedCtl)
+        captureRefusal(ARM_CAP_C, 1, 1)
+        return
     ifnot startRecorder()
         debug(zstr_(@cNoRecorder))
         noteInstr(INSTR_BROKEN, @cWhyNoRecorder)
@@ -3133,16 +4070,23 @@ PRI runControlCapture() | status, resends, count0, pWhy, bRefused
     mon.freeze()
     resends := sd.getWriteCRCRetryCount() - count0
     snapshotWrite(status, resends)
+    keepDrvEvidence(1)
     sd.clearTestErrors()
+    bCtlRef := drvRefused()
     ifnot mon.waitDone(RECORDER_FREEZE_MS)
         debug(zstr_(@cNoFreeze))
         noteInstr(INSTR_BROKEN, @cWhyNoFreeze)
         printInstrVerdict(@cTagC, @cOkCtl)
+        if bCtlRef
+            captureRefusal(ARM_CAP_C, 1, 2)
+        return
+    if drvDiag == DIAG_NO_R1
+        controlNotRun(@cWhyNoR1)
         return
     lbReset()
     lbTag(@cTagC)
     lbStr(@"control, every attempt refused after a write. driver: st=")
-    lbDec(drvStatus)
+    lbStatus(drvStatus)
     lbStr(@" dg=")
     lbDec(drvDiag)
     lbStr(@" R1=$")
@@ -3173,7 +4117,10 @@ PRI runControlCapture() | status, resends, count0, pWhy, bRefused
     ' the frame count between 1 and MAX_WRITE_CRC_RETRIES (a bound the probe knows), the command
     ' frame, the data and the CRC bytes the probe sent on MOSI in every frame, and a token that
     ' has the spec's format at S1. Nothing the driver read off MISO, and nothing computed from it
-    ' (the retry count included), enters.
+    ' (the retry count included), enters. The one MISO reading the gate uses is the wire's own R1
+    ' (the monitor at S1): a frame whose R1 shows the card refused it, with no data phase after it,
+    ' leaves the control inconclusive (and the scored test NOT RUN), and any frame that has a data
+    ' phase is judged on it.
     if ringWrapped
         noteInstr(INSTR_INCONCLUSIVE, @cWhyRingWrapped)
     elseif pWhy <> 0
@@ -3182,6 +4129,10 @@ PRI runControlCapture() | status, resends, count0, pWhy, bRefused
         noteInstr(INSTR_BROKEN, @cWhyFrameCount)
     elseif repFrameWhy <> 0
         noteInstr(INSTR_BROKEN, repFrameWhy)
+    elseif repRefusedR1 >= 0                                    ' the card refused a CMD24 and no data phase followed: the control's premise was not met, which says nothing of the instrument
+        keepRefusedWhy(repRefusedR1)
+        pCtlNotRun := @whyBuf
+        noteInstr(INSTR_INCONCLUSIVE, @whyBuf)
     elseif repTokS1 < 0
         noteInstr(INSTR_BROKEN, @cWhyNoCrcToken)
     else
@@ -3200,6 +4151,10 @@ PRI runControlCapture() | status, resends, count0, pWhy, bRefused
             other:
                 lbStr(@" = another format-valid status (bits 3..1 of the token), printed as it is")
         lbFlush()
+    if bCtlRef
+        if pCtlNotRun == 0
+            pCtlNotRun := @cWhyRefusedCtl
+        captureRefusal(ARM_CAP_C, 1, 2)
 
 PRI runDryRun(cardIdx) | proof, held, outcome
 ' The dry run: nothing is written. Choose the scratch sector as the full run does (reads only),
@@ -3293,7 +4248,7 @@ PRI dryProof(proof) : outcome | status, bFrozen, j0, sel, pWhy, point, bad, miso
     lbStr(@": raw read of the volume boot sector ")
     lbDec(scratchBootLba)
     lbStr(@" st=")
-    lbDec(status)
+    lbStatus(status)
     lbStr(@"; driver pre=")
     lbPre(drvPre)
     lbStr(@" op=")

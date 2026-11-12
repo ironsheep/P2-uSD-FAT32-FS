@@ -1,0 +1,396 @@
+{Spin2_v49}
+'' =================================================================================================
+''
+''   File....... SD_card_status_probe.spin2
+''   Purpose.... Read a card's status (CMD13, an R2 answer) and try one raw read of sector 0, and
+''               say whether the card reports itself locked
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... NOV 2026
+''   Updated.... 12 NOV 2026
+''
+'' =================================================================================================
+''
+'' THIS PROGRAM WRITES NOTHING TO THE CARD, EVER. It runs in RAW mode (initCardOnly(), never
+'' mount()) and calls only commands that read: the CID read, CMD13 and one single-block read of
+'' sector 0. It may therefore run on any card, a never-format card and a card that is not in the
+'' card table included.
+''
+''     cd tools && ./run_test.sh ../diagnostic-tests/SD_card_status_probe.spin2 -t 40
+''
+'' WHAT IT DOES
+''
+''   1. initCardOnly(), then reads the CID and prints the card line (name from the card table,
+''      CID, system clock) as SD_write_after_resend_probe does. When the CID read fails, the card
+''      line says the CID could not be read and the name is unknown; the failure is scored, and the
+''      probe goes on to CMD13, the read and the summary.
+''   2. CMD13 through testCMD13(). In SPI mode the answer is R2, two bytes. Byte 1 is the R1. Byte 2
+''      is the status byte (SD Physical Layer spec, DOCs/Specs/Part1PhysicalLayer.txt, section
+''      7.3.2.3 Format R2, figure 7-10 and its field text at lines 28937-28975): bit 0 card is
+''      locked, bit 1 write protect erase skip | lock/unlock command failed, bit 2 error, bit 3
+''      CC error, bit 4 card ECC failed, bit 5 write protect violation, bit 6 erase param, bit 7
+''      out of range | CSD overwrite. The R2 word is printed, then every bit of both bytes by name,
+''      then three verdict lines: `R2 answered: yes|no` ($FFFF means no answer), `CMD13 itself
+''      refused: yes|no` and `card is locked: yes|no|unknown` (status bit 0).
+''
+''      THE STATUS BYTE IS NOT ALWAYS SENT. When R1 shows illegal command ($04) or com crc error
+''      ($08) the card outputs the R1 byte ONLY (spec 7.3.2, lines 28893-28897), and the driver's
+''      CMD13 transaction then clocks $FF as the "status" byte, so testCMD13() returns a word such
+''      as $04FF whose low byte means nothing. In that case this probe decodes the R1 byte only,
+''      prints `status byte: not sent (R1 shows illegal command or com crc error)`, says
+''      `CMD13 itself refused: yes`, and reports `card is locked: unknown`. The summary's locked=
+''      reads `unknown` for the same R2, and so does it when there was no R2 at all.
+''   3. CMD13 three more times, so that a stale first answer shows.
+''   4. One raw read of sector 0 into a buffer pre-filled with a sentinel byte. It prints the
+''      read's status, the R1 the driver latched for that read's command (getCmdLastR1()), the R1
+''      latency and byte polls (getCmdR1Diag()), the pre-select byte (getCmdPreselectByte()), and on
+''      SUCCESS bytes 510 and 511 (an MBR holds $55 $AA there).
+''   5. One closing line:
+''        STATUS SUMMARY: R2=$xxxx locked=<yes|no|unknown> read sector 0 status=<n> R1=$xx
+''
+'' WHAT IT SEPARATES. A card that answers CMD13 but answers every CMD24 and CMD17 with R1 = $04
+'' (illegal command) fits three explanations:
+''
+''   H1  the card is waiting for a data block: a card that accepts a write command waits for the
+''       block (spec 7.2.4, lines 27610-27612), and in that state CMD24 and CMD17 are not legal. A CMD0
+''       re-initialisation clears it.
+''   H2  the card is LOCKED (CMD42; the CSD of such a card says it supports command class 7). A
+''       locked card accepts CMD13, which is class 0, and reports status bit 0 set (spec rule at
+''       line 6574). The lock survives a CMD0 re-initialisation and, if a password was set, a
+''       power cycle.
+''   H3  the card is still inside a read operation: every command but CMD12 is refused (spec
+''       7.2.8, lines 27788-27795). A CMD0 re-initialisation clears it.
+''
+'' WHAT THIS PROBE CAN TELL. It runs initCardOnly() BEFORE its CMD13, and initCardOnly() sends
+'' CMD0. So an H1 card and an H3 card have been cleared by the time CMD13 and the sector 0 read
+'' run, and both read here as `card is locked: no` with sector 0 readable: this probe cannot tell
+'' H1 from H3, and cannot tell either from a card that was never stuck. Only H2 survives into its
+'' readings: status bit 0 reads 1 (`card is locked: yes`) and the sector 0 read is refused.
+''
+'' ON A LOCKED CARD initCardOnly() STILL RETURNS SUCCESS. The steps of initCard() after the card's
+'' identification only observe: probeCmd23's SCR read fails soft (the driver logs it and takes
+'' CMD23 as unsupported), and probeDataCrc sends CMD17 for sector 0, ignores its R1, and waits for
+'' a start token that may never come, for up to the card read timeout, before it skips itself.
+'' initCard() then ends without failing, so a locked card reaches this probe's CMD13 and read.
+'' The probe's own sector 0 read is then refused, and its status and R1 are printed as read.
+''
+'' Anything else (R2 = $FFFF, no answer at all; CMD13 refused with no status byte; a sector 0 read
+'' refused with the card not locked; a status bit other than bit 0 set) fits none of them and is
+'' printed as read.
+''
+'' The scored tests are `CMD13 answered` (the first R2 is not $FFFF) and the closing
+'' `unmount() and stop() return SUCCESS`. A CID read failure and an initialisation failure each
+'' score one more, failing, test named `SETUP: ...` (isp_rt_utilities requireSetup), counted
+'' first. The totals line, by path:
+''
+''     good path                * 2 Tests - Pass: 2, Fail: 0
+''     CID read fails           * 3 Tests - Pass: 2, Fail: 1
+''     initialisation fails     * 2 Tests - Pass: 1, Fail: 1
+''
+'' The CID path counts three because the probe goes on: the SETUP test fails, `CMD13 answered` and
+'' the closing test then pass. A CID path whose CMD13 also gets no answer reads Pass: 1, Fail: 2.
+'' The initialisation path stops at the SETUP test, and the closing test still runs and passes,
+'' so long as the driver's worker cog started (unmount() on a driver with no worker returns
+'' E_NOT_MOUNTED and would add a failure).
+''
+'' Build: SD_INCLUDE_RAW (readSectorRaw(), testCMD13()), SD_INCLUDE_REGISTERS (readCIDRaw()),
+'' SD_INCLUDE_DEBUG (the command-diagnostic getters) and SD_INCLUDE_STACK_CHECK (the observer's
+'' worker-stack report).
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' Per-cog debug-INTERRUPT enable, one bit per cog. The printing cogs are the observer
+     ' (cog 0) and the probe (cog 1); the driver's worker (cog 2) is never in the mask.
+     DEBUG_COGS      = %0000_0011
+
+     ' SD card pin assignments
+     ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
+     ' to use the external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+#else
+     SD_CS   = 60
+     SD_MOSI = 59
+     SD_MISO = 58
+     SD_SCK  = 61
+#endif
+     BUFFER_SIZE = 512
+
+     NO_ANSWER = $FFFF                                                          ' testCMD13()'s word when the card did not answer
+     LOCK_BIT = $01                                                             ' R2 byte 2, bit 0: card is locked
+     NO_STATUS_MASK = $0C                                                       ' R1 bits 3 and 2 (com crc error, illegal command): the card sends no status byte after such an R1
+     REPEAT_CMD13 = 3                                                          ' CMD13 repeats after the first
+     SENTINEL = $5A                                                             ' fills the buffer before the read, so a failed read leaves nothing stale
+
+     ' Stack for the launched probe cog
+     SUITE_STACK_LONGS = 1024
+
+#ifdef __SPINTOOLS__
+#define SD_INCLUDE_RAW
+#define SD_INCLUDE_REGISTERS
+#define SD_INCLUDE_DEBUG
+#define SD_INCLUDE_STACK_CHECK
+#elseifdef __FLEXSPIN__
+#define SD_INCLUDE_RAW
+#define SD_INCLUDE_REGISTERS
+#define SD_INCLUDE_DEBUG
+#define SD_INCLUDE_STACK_CHECK
+#pragma exportdef SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_REGISTERS
+#pragma exportdef SD_INCLUDE_DEBUG
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+#else
+#pragma exportdef SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_REGISTERS
+#pragma exportdef SD_INCLUDE_DEBUG
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+    cards : "isp_rt_cards"                      ' the card's name, by CID
+
+DAT
+
+' Buffers
+readBuffer      BYTE    0[BUFFER_SIZE]
+readBuffer_guard BYTE   0[utils.GUARD_SIZE]
+cardCid         BYTE    0[16]
+cardCid_guard   BYTE    0[utils.GUARD_SIZE]
+
+' What the probe found
+firstR2         LONG    -1                                                      ' the first CMD13's R2 word; -1 until it has run
+readStatus      LONG    0                                                       ' the sector 0 read's status
+readR1          LONG    -1                                                      ' getCmdLastR1() after the read; -1 = no R1 arrived
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
+' memory, not ours: the sentinel is written one long past the end of the stack.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+PUB go() | suiteCog
+'' Entry point. Cog 0 launches the probe on cog 1 through the cog-map guard, watches it,
+'' reports, and emits END_SESSION. It touches no SD hardware.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody() | status
+' Runs on the launched cog. The done flag is set here so that an early return from the probe
+' still tells the observer it finished.
+
+    runProbe()
+    status := sd.unmount()                              ' ends the RAW session, early return included
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
+    suite_done := 1
+
+PRI runProbe() | status, cardIdx
+' Initialize raw, identify the card, read its status four times, read sector 0 once and print the
+' summary. Nothing is written.
+
+    debug(" ")
+    debug("==============================================")
+    debug("  SD Card Driver - Card Status Probe (writes nothing)")
+    debug("==============================================")
+
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    debug("  initCardOnly() status=", sdec_(status))
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: initialize SD card for raw access")
+        debug("ERROR: Could not initialize the SD card!")
+        return
+
+    bytefill(@cardCid, 0, 16)
+    utils.initGuard(@cardCid_guard)
+    status := sd.readCIDRaw(@cardCid)
+    utils.checkGuard(@cardCid_guard, @"cardCid guard")
+    if utils.requireSetup(status == sd.SUCCESS, @"SETUP: read the card's CID")
+        cardIdx := cards.findCard(@cardCid)
+        printCard(cardIdx)
+    else
+        ' The failure is scored; CMD13 and the summary do not depend on the CID, so the probe goes on.
+        debug("  card: unknown (the CID could not be read, status=", sdec_(status), ") sysclk=", udec_(clkfreq))
+
+    probeStatus()
+    probeRead()
+    printSummary()
+
+PRI printCard(cardIdx)
+' Print the card's name, its CID and the system clock.
+'
+' @param cardIdx - the card's index in the card table
+
+    debug("  card: ", zstr_(cards.cardName(cardIdx)), " CID=", uhex_long_(LONG[@cardCid][0]), " ", uhex_long_(LONG[@cardCid][1]), " ", uhex_long_(LONG[@cardCid][2]), " ", uhex_long_(LONG[@cardCid][3]), " sysclk=", udec_(clkfreq))
+
+PRI probeStatus() | r2, nth
+' CMD13 once with every bit decoded, the two verdict lines and the scored test, then
+' REPEAT_CMD13 more CMD13 with the word and the lock bit only.
+
+    r2 := sd.testCMD13()
+    firstR2 := r2
+    debug("  CMD13 #1: R2=", uhex_word_(r2))
+    decodeR2(r2)
+    printVerdict(r2)
+
+    utils.startTest(@"CMD13 answered")
+    utils.setCheckCountPerTest(1)
+    utils.evaluateSubBool(r2 <> NO_ANSWER, @"the first CMD13 returned an R2 (not $FFFF)", true)
+    utils.showSubTestResults()
+
+    repeat nth from 1 to REPEAT_CMD13
+        r2 := sd.testCMD13()
+        if r2 == NO_ANSWER
+            debug("  CMD13 #", udec_(nth + 1), ": R2=", uhex_word_(r2), " (no answer)")
+        elseif not statusByteSent(r2)
+            debug("  CMD13 #", udec_(nth + 1), ": R2=", uhex_word_(r2), " (refused, no status byte)")
+        else
+            debug("  CMD13 #", udec_(nth + 1), ": R2=", uhex_word_(r2), " locked bit=", udec_(r2 & LOCK_BIT))
+
+PRI statusByteSent(r2) : bSent
+' Whether the R2 word carries a status byte the card sent. After an R1 with illegal command or
+' com crc error set, the card sends the R1 byte only, and the driver's CMD13 transaction fills the
+' second byte with the idle $FF.
+'
+' @param r2 - the R2 word from testCMD13()
+' @returns bSent - TRUE when R2 is an answer and its R1 shows neither illegal command nor com crc error
+
+    bSent := r2 <> NO_ANSWER and ((r2 >> 8) & NO_STATUS_MASK) == 0
+
+PRI decodeR2(r2) | bitNo
+' Print every bit of the R2 word's R1 byte by name, one line per bit, and the status byte's bits
+' when the card sent one.
+'
+' @param r2 - the R2 word: byte 1 (R1) in bits 15..8, byte 2 (the status byte) in bits 7..0
+
+    if r2 == NO_ANSWER
+        debug("  R2 bits not decoded: no answer")
+        return
+    repeat bitNo from 7 to 0
+        debug("    byte 1 (R1)     bit ", udec_(bitNo), " ", zstr_(r1BitName(bitNo)), " = ", udec_((r2 >> (8 + bitNo)) & 1))
+    if not statusByteSent(r2)
+        debug("    status byte: not sent (R1 shows illegal command or com crc error)")
+        return
+    repeat bitNo from 7 to 0
+        debug("    byte 2 (status) bit ", udec_(bitNo), " ", zstr_(statusBitName(bitNo)), " = ", udec_((r2 >> bitNo) & 1))
+
+PRI printVerdict(r2)
+' Print the three verdict lines for an R2 word.
+'
+' @param r2 - the R2 word
+
+    if r2 == NO_ANSWER
+        debug("  R2 answered: no")
+        debug("  CMD13 itself refused: no")
+        debug("  card is locked: unknown (no R2 to read status bit 0 from)")
+        return
+    debug("  R2 answered: yes")
+    if statusByteSent(r2)
+        debug("  CMD13 itself refused: no")
+        if r2 & LOCK_BIT
+            debug("  card is locked: yes")
+        else
+            debug("  card is locked: no")
+    else
+        debug("  CMD13 itself refused: yes")
+        debug("  card is locked: unknown (the card sent no status byte, so status bit 0 was not read)")
+
+PRI r1BitName(bitNo) : pName
+' The name of an R1 bit (spec 7.3.2.1).
+'
+' @param bitNo - 0..7
+' @returns pName - pointer to the name's text
+
+    case bitNo
+        7: pName := @"always 0"
+        6: pName := @"parameter error"
+        5: pName := @"address error"
+        4: pName := @"erase sequence error"
+        3: pName := @"com crc error"
+        2: pName := @"illegal command"
+        1: pName := @"erase reset"
+        0: pName := @"in idle state"
+        other: pName := @"?"
+
+PRI statusBitName(bitNo) : pName
+' The name of a bit of the R2's second byte (spec 7.3.2.3, figure 7-10).
+'
+' @param bitNo - 0..7
+' @returns pName - pointer to the name's text
+
+    case bitNo
+        7: pName := @"out of range | csd overwrite"
+        6: pName := @"erase param"
+        5: pName := @"wp violation"
+        4: pName := @"card ecc failed"
+        3: pName := @"cc error"
+        2: pName := @"error"
+        1: pName := @"wp erase skip | lock/unlock cmd failed"
+        0: pName := @"card is locked"
+        other: pName := @"?"
+
+PRI probeRead() | op, r1ms, polls, pre, preOp
+' One raw read of sector 0 into a sentinel-filled buffer. Prints the status, the driver's readings
+' of the CMD17 and, on SUCCESS, bytes 510 and 511.
+
+    bytefill(@readBuffer, SENTINEL, BUFFER_SIZE)
+    utils.initGuard(@readBuffer_guard)
+    readStatus := sd.readSectorRaw(0, @readBuffer)
+    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+    readR1, op := sd.getCmdLastR1()
+    r1ms, polls, preOp := sd.getCmdR1Diag()
+    pre, preOp := sd.getCmdPreselectByte()
+
+    debug("  read sector 0: status=", sdec_(readStatus), " (0 = SUCCESS)")
+    if readR1 < 0
+        debug("    CMD17 R1: none arrived, op=", udec_(op))
+    else
+        debug("    CMD17 R1=", uhex_byte_(readR1), " op=", udec_(op))
+    debug("    R1 latency ms=", sdec_(r1ms), " (-1 = timed out) polls=", udec_(polls), " op=", udec_(preOp))
+    if pre < 0
+        debug("    pre-select byte: none, op=", udec_(preOp))
+    else
+        debug("    pre-select byte=", uhex_byte_(pre), " op=", udec_(preOp))
+    if readStatus == sd.SUCCESS
+        debug("    bytes 510..511 = ", uhex_byte_(readBuffer[510]), " ", uhex_byte_(readBuffer[511]), " (an MBR holds $55 $AA)")
+    else
+        debug("    buffer not filled: byte 510 = ", uhex_byte_(readBuffer[510]), " (sentinel is ", uhex_byte_(SENTINEL), ")")
+
+PRI printSummary()
+' The one closing line: the first R2, whether the card reported itself locked, and what the read of
+' sector 0 returned.
+
+    if not statusByteSent(firstR2)
+        summaryTail(@"unknown")
+    elseif firstR2 & LOCK_BIT
+        summaryTail(@"yes")
+    else
+        summaryTail(@"no")
+
+PRI summaryTail(pLocked)
+' Print the summary line with the locked word given.
+'
+' @param pLocked - pointer to the text yes, no or unknown
+
+    if readR1 < 0
+        debug("STATUS SUMMARY: R2=", uhex_word_(firstR2), " locked=", zstr_(pLocked), " read sector 0 status=", sdec_(readStatus), " R1=none")
+    else
+        debug("STATUS SUMMARY: R2=", uhex_word_(firstR2), " locked=", zstr_(pLocked), " read sector 0 status=", sdec_(readStatus), " R1=", uhex_byte_(readR1))

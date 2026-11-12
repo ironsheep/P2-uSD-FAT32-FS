@@ -7090,9 +7090,13 @@ PUB debugEraseBlock(start_sector) : status
 '' Misuse can corrupt the FAT32 filesystem if start_sector falls within
 '' filesystem-occupied space.
 ''
+'' Refused with E_NOT_MOUNTED unless a filesystem is mounted: after initCardOnly()
+'' the worker returns E_NOT_MOUNTED and sends nothing to the card.
+''
 '' @param start_sector - First sector of the erase block (caller responsible
 ''                       for erase-block alignment; no alignment check is done)
-'' @returns status - 0 on success, negative error code on timeout/IO error
+'' @returns status - 0 on success, E_NOT_MOUNTED without a mounted filesystem, or a
+''                   negative error code on timeout/IO error
 
   status := send_command(CMD_DEBUG_ERASE_BLOCK, start_sector, 0, 0, 0)
 
@@ -7291,6 +7295,7 @@ PRI fs_worker() | cur_cmd, wr_status, slot
 ' Raw sector commands are allowed in both MODE_RAW and MODE_FILESYSTEM
 ' Mode transitions (MOUNT, UNMOUNT, INIT_CARD_ONLY) have their own logic
 ' Filesystem commands (CMD_NEWDIR..CMD_MOVEFILE, CMD_OPEN_READ..CMD_SET_VOL_LABEL, CMD_CREATE_CONTIGUOUS..CMD_FILE_FRAGMENTS)
+' The second range also holds CMD_DEBUG_ERASE_BLOCK (42), so the erase hook is refused here too unless mounted
 #ifdef SD_INCLUDE_DEFRAG
     if (cur_cmd >= CMD_NEWDIR AND cur_cmd <= CMD_MOVEFILE) OR (cur_cmd >= CMD_OPEN_READ AND cur_cmd <= CMD_SET_VOL_LABEL) OR (cur_cmd >= CMD_CREATE_CONTIGUOUS AND cur_cmd <= CMD_FILE_FRAGMENTS)
 #else
@@ -14869,8 +14874,17 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms,
           response := false
           timed_out := true
           cmd_r1_ms := -1
+#ifndef SD_TEST_ERASE_HOLD_CS
     if op <> CMD17 AND op <> CMD24 AND op <> CMD18 AND op <> CMD25 AND op <> CMD55  '  keep cs asserted for sector read/write and application commands
       pinh(cs)                                                                      '  CS HIGH = deselected (standard active-LOW)
+#else
+    ' MEASUREMENT ARM: -D SD_TEST_ERASE_HOLD_CS also keeps CS asserted after CMD38's
+    ' R1, so do_erase_block() polls the card's busy while the card is selected, as
+    ' writeSector() polls a write's busy. It raises CS itself when the poll ends.
+    ' Test-only; absent unless defined on the command line.
+    if op <> CMD17 AND op <> CMD24 AND op <> CMD18 AND op <> CMD25 AND op <> CMD55 AND op <> CMD38
+      pinh(cs)                                                                      '  CS HIGH = deselected (standard active-LOW)
+#endif
 #ifdef SD_INCLUDE_DEBUG
   ' The frame is over. Safe as the last statement because this method has exactly one
   ' exit -- do not add a `return` above, which would skip this clear.
@@ -18980,7 +18994,9 @@ PRI do_erase_block(start_sector) : status | resp, end_sector, timeout, failed_cm
         pinh(cs)
         status := E_BAD_RESPONSE
       else
-        ' Wait for busy completion (MISO returns to $FF)
+        ' Wait for busy completion (MISO returns to $FF). cmd() has released CS after CMD38's
+        ' R1, so these clocks run with the card deselected; in a build with
+        ' SD_TEST_ERASE_HOLD_CS, cmd() leaves CS low and they run with the card selected.
         ' GETMS-based deadline (a GETCT-based one overflows at low sysclk)
         status := E_TIMEOUT
         timeout := GETMS() + WRITE_TIMEOUT_MS

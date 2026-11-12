@@ -11,7 +11,7 @@
 ''
 '' =================================================================================================
 ''
-'' THE VISIT'S FIRST STEP IS THE DRY RUN. It writes nothing and erases nothing, and it proves the bus
+'' THE FIRST RUN IS THE DRY RUN. It writes nothing and erases nothing, and it proves the bus
 '' instrument (the recorder, the decoder's alignment and the lane check) before anything destructive
 '' is sent:
 ''
@@ -22,8 +22,10 @@
 '' wire decode, comparison with the driver, both-levels lane check) and dumps the first frame's MISO
 '' samples. It then runs the two read-only steps of the full run, readEraseGeometry() (the SD Status
 '' and the SCR) and chooseEraseBlock() (reads the MBR, the boot sector and one FAT sector into RAM
-'' buffers, and writes nothing to the card), and prints what they found and the run plan. It seeds
-'' nothing and sends no erase. The lines after those, in this order:
+'' buffers, and writes nothing to the card), and prints what they found and the run plan. When
+'' chooseEraseBlock() finds no block, the dry run scores the setup failure `SETUP: an aligned erase
+'' block of free clusters inside the volume`, so its totals read Pass: 2, Fail: 1 (the instrument
+'' test and the closing calls pass). It seeds nothing and sends no erase. The lines after those, in this order:
 ''
 ''   1. the verdict line, `  instrument ok on the idle frame; no post-erase frame was compared (...)`
 ''      when the instrument holds, or `  instrument BROKEN: <why>` when it does not, or
@@ -33,6 +35,33 @@
 ''   4. the scored test `The bus instrument's known answers hold`, then the closing calls' scored test
 ''
 '' Send the full run only after that verdict reads ok.
+''
+'' THE DRY RUN DOES NOT MOUNT THE FILESYSTEM, and prints a line saying so. A mounted session with no
+'' file open still writes: do_idle_flush() runs once IDLE_FLUSH_MS pass with no command, and
+'' do_unmount() runs the same updateFSInfo(), which reads the FSInfo sector and writes it back
+'' whenever the cached free count is known (not $FFFF_FFFF). The dry run, which promises to write
+'' nothing, therefore stays in RAW mode. The driver has no public getter for its mode, so the run
+'' prints none. The full run mounts, as THE FULL RUN MOUNTS below says.
+''
+'' THE EXPERIMENT ARM, -D ERASE_HOLD_CS. The driver as shipped lets CS go high after CMD38's R1, so
+'' its busy poll clocks a deselected card (see WHAT IT DOES). The arm builds the driver with
+'' SD_TEST_ERASE_HOLD_CS, a test-only define that is never on by default: cmd() then leaves CS low
+'' after CMD38, as it does after CMD24, and do_erase_block() raises CS when its poll ends, so the poll
+'' reads the card's DataOut while the card is selected (busy $00 until done). The probe prints
+'' `erase arm: CS held through the CMD38 busy poll (test-only experiment arm)` or
+'' `erase arm: driver as shipped` first. It tests the candidate cause of the reads that fail with -3
+'' after debugEraseBlock(): that the deselected poll reports the erase done while the card is still
+'' erasing. The two commands, from tools/:
+''
+''     ./run_test.sh ../diagnostic-tests/SD_erase_busy_probe.spin2 -t 220
+''     ./run_test.sh ../diagnostic-tests/SD_erase_busy_probe.spin2 -D ERASE_HOLD_CS -t 220
+''
+'' As shipped, the prediction is that the first CMD13 after the erase reads busy ($00) and that reads
+'' recover later (`RESULT: prediction holds:`). With the arm, debugEraseBlock() returns only after the
+'' busy ended, so the first CMD13 reads $FF and the raw read of the seeded sector succeeds at once
+'' (`RESULT: idle on return:`). The arm refutes the candidate cause if the first CMD13 after the erase
+'' still reads $00 or the raw read still fails; it supports it if the shipped run reads busy and the
+'' arm run reads idle on return.
 ''
 '' THE FULL RUN, after the dry run held:
 ''
@@ -61,16 +90,45 @@
 '' that drives DataOut low and rejects commands. This program measures that against the driver as
 '' it is, and decodes MISO over the CMD38 busy-loop clocks to show what the bus did there.
 ''
-'' Per iteration, in RAW mode (initCardOnly(), never mount()), on one erase block of free
-'' clusters, with no file and no write to any FAT or FSInfo sector:
+'' THE FULL RUN MOUNTS THE FILESYSTEM, because the driver refuses debugEraseBlock() with E_NOT_MOUNTED
+'' unless a filesystem is mounted. It starts in RAW mode (initCardOnly()) and reads the CID, the erase
+'' geometry and the FAT1 sector that proves the block free; the never-format and card-table refusals
+'' come in that stretch, so nothing has been written when they fire. Only then does it call mount(),
+'' which upgrades the RAW session without initialising the card again and writes nothing itself. The
+'' raw sector reads and writes and testCMD13() work in both modes. While the filesystem is mounted
+'' the driver counts the seed write as a write of the session. The first one makes markVolumeDirty()
+'' read FAT1's first sector, clear the clean-shutdown bit of FAT[1] in it and write that whole sector
+'' to FAT1's first sector and then to FAT2's first sector (so FAT2's first sector becomes a copy of
+'' FAT1's, whatever it held), before the seed write itself. The closing unmount() writes FAT[1] the
+'' same way again, and rewrites the FSInfo sector only when its free count is known (it is not
+'' $FFFF_FFFF), or this session made it unknown. The probe itself writes only the seed sector, and
+'' creates no file.
+''
+'' THE WORKER'S IDLE FLUSH. While a filesystem is mounted the worker arms an idle flush after every
+'' command, and runs it once IDLE_FLUSH_MS (200 ms) pass with no command: do_idle_flush() syncs dirty
+'' handles (none here) and then calls updateFSInfo(), which reads the FSInfo sector and writes it back
+'' when the free count is known. The probe's own decode and print time between the idle CMD13 and the
+'' erase, and between iterations, is longer than that, so one FSInfo write can fall in those gaps.
+'' It does not fall inside the measurement: the polls after the erase follow each other with
+'' nothing between them, so the flush never arms long enough there. A write that lands before the
+'' erase is finished, card busy included (writeSector() waits for the card's busy to end), before
+'' the worker takes the erase command, because a flush is cut short only between handles and never
+'' inside updateFSInfo(). It does mean the erase can follow a sector write that the idle CMD13's
+'' known answer did not cover. The driver has no call that reports or suppresses the idle flush, so
+'' the probe counts writeSector() calls (getTestWriteCallCount()) right after the idle CMD13 and
+'' again right before the erase, and prints a line when they differ. The driver's FAT[1] writes are
+'' not in that count.
+''
+'' Per iteration, with the filesystem mounted, on one erase block of free clusters:
 ''
 ''   1. seed     write a nonce pattern into one sector of the block, read it back, require it
 ''   2. idle     start the bus recorder (cog 7), testCMD13(), freeze the recorder. The wire frame
 ''               is decoded first and must agree with the driver's capture; it must show both
 ''               levels (see KNOWN ANSWERS); byte 0 of getLastCMD13PreCapture() must be $FF, the
 ''               known answer of an idle card. A byte 0 other than $FF on which wire and driver
-''               agree is a fact about the card: it is printed as a RESULT, and the run stops
-''               without erasing
+''               agree is a fact about the card: it is printed as a RESULT, scored as the setup
+''               failure `SETUP: the card reads idle before the erase` in every iteration, and
+''               the run stops without erasing
 ''   3. erase    start the recorder again, call debugEraseBlock(), then at once testCMD13() and
 ''               keep that CMD13's capture; freeze the recorder
 ''   4. poll     repeat testCMD13() and byte 0, with getms() times, until an answered CMD13 reads
@@ -95,6 +153,9 @@
 '' busy. The first CMD13's byte 0 is $00 for a time, then $FF, and the raw read after it
 '' succeeds. It is refuted by $FF at once while reads still fail with -3.
 ''
+'' Every driver status the probe prints carries its name beside the number: `-20/E_NOT_MOUNTED`,
+'' `0/SUCCESS`; a value the driver does not define reads `<number>/unknown code`.
+''
 '' THE VERDICT PHRASES are exact. Each iteration's RESULT line is printed after that iteration's wire
 '' comparison, and ends with one clause: `; wire: agreed`, `; wire: disagreed` or
 '' `; wire: not compared (<why>)`. A disagreement does not drop the RESULT: the instrument verdict
@@ -105,13 +166,19 @@
 ''       returned SUCCESS.
 ''   `RESULT: prediction REFUTED:` only when the first post-erase CMD13 was answered with byte 0
 ''       exactly $FF and the raw read failed with exactly E_BAD_RESPONSE (-3).
+''   `RESULT: idle on return:` only when the first post-erase CMD13 was answered with byte 0
+''       exactly $FF and the raw read of the seeded sector returned SUCCESS. It is what the
+''       -D ERASE_HOLD_CS arm is expected to give; the run goes on to its next iteration.
 ''   `RESULT: inconclusive:` for every other combination, with every value: the first byte 0 and
 ''       whether it was answered, pre[0..5], the ms to idle (-1 when none) and the read status.
 ''       When no poll in the window got an answer the line before it says `no poll got an answer`,
 ''       never `busy`.
 ''   `RESULT: debugEraseBlock() did not run to completion:` for any erase status but SUCCESS, and
 ''       `RESULT: card fact:` for an idle frame whose byte 0 was not $FF (it says whether the lane was
-''       proven on that frame, and ends with the same wire clause).
+''       proven on that frame, and ends with the same wire clause). When the lane was proven there,
+''       the verdict line reads `instrument ok on the idle frame; ...` and the instrument test
+''       passes. The setup failure is scored, so the totals read Pass: 2, Fail: 1 (the instrument
+''       test and the closing calls pass) when it is the only failure.
 ''
 '' THE OUTCOMES. A run ends in one of three kinds of outcome, and only the first is "instrument
 '' BROKEN":
@@ -119,14 +186,14 @@
 ''   (a) an instrument fault: the probe's own known answers failed. The wire and the driver
 ''       disagree on a compared byte; the recorder did not start or freeze; no CS fall or no CMD13
 ''       frame was found; the idle frame did not show both levels on MISO. It sets the verdict
-''       line and fails the scored test `the bus instrument's known answers hold`, and stops the
+''       line and fails the scored test `The bus instrument's known answers hold`, and stops the
 ''       run.
 ''   (b) the measured result, printed as a `RESULT:` line and never as BROKEN: the phrases above.
 ''       A refuted prediction, a failed erase, a raw read that failed and a window that ended
 ''       without an idle reading stop the run: nothing is written to the card after them.
 ''   (c) a card or driver fault outside the measurement: the seed sector could not be written or
-''       read back, the idle CMD13 got no answer, or the card was not idle before an erase after
-''       the first. Each is a scored setup failure, and stops the run.
+''       read back, the idle CMD13 got no answer, or the card was not idle before an erase,
+''       the first included. Each is a scored setup failure, and stops the run.
 ''
 '' WHAT BYTE 0 IS. testCMD13() is a worker command (CMD_TEST_CMD13) that runs do_test_cmd13(), which
 '' calls sendCmd13Transaction(). That routine clocks two bytes with CS high, lowers CS, and in a
@@ -206,7 +273,7 @@
 '' The block is found like the CRC suite finds its scratch sector: utils.scratchRegion() picks
 '' the highest whole clusters of the data area, 2 * eraseBlockSectors() - 1 sectors of them, which
 '' always contain one aligned block; every FAT1 cell of the region must read free. Nothing
-'' outside the block is written; the one sector written inside it is the seed.
+'' outside the block is written by the probe; the one sector it writes inside the block is the seed.
 ''
 '' A CARD THAT MUST NEVER BE FORMATTED is never written or erased. When cards.neverFormat() is TRUE
 '' for the CID, the probe scores a setup failure that says why and goes to its normal closing
@@ -224,7 +291,8 @@
 '' second FAT check; the same block is reseeded before every erase, so each erase has data to
 '' erase and the iterations differ only in time and in the card's own state.
 ''
-'' CLEAN-UP. Nothing re-initialises the card: initCardOnly() runs once, first. The raw read of the
+'' CLEAN-UP. Nothing re-initialises the card: initCardOnly() runs once, first, and mount() goes on
+'' from that session without initialising again. The raw read of the
 '' seed sector runs only after an answered CMD13 read $FF. After a poll window that ended without
 '' an idle reading, the probe keeps polling (up to IDLE_GRACE_MS) before the closing calls, so
 '' stop()'s CMD59 does not meet a card that is still busy. stop() is scored, as the suite template
@@ -321,6 +389,13 @@ CON
      DRY_RUN_ARM = 0
 #endif
 
+     ' The experiment arm (-D ERASE_HOLD_CS): the driver keeps CS low through the CMD38 busy poll
+#ifdef ERASE_HOLD_CS
+     HOLD_CS_ARM = 1
+#else
+     HOLD_CS_ARM = 0
+#endif
+
      ' A CMD13 frame as the probe compares it: the six command bytes (the driver's pre-capture)
      ' then the eight bytes clocked after them (the driver's capture)
      FRAME_PRE_BYTES = 6
@@ -362,6 +437,7 @@ CON
      RESULT_HOLDS = 1
      RESULT_REFUTED = 2
      RESULT_INCONCLUSIVE = 3
+     RESULT_IDLE = 4
 
      ' Stack for the launched probe cog
      SUITE_STACK_LONGS = 1024
@@ -371,6 +447,9 @@ CON
 #define SD_INCLUDE_TEST_HOOKS
 #define SD_INCLUDE_STACK_CHECK
 #define BUS_RECORDER
+#ifdef ERASE_HOLD_CS
+#define SD_TEST_ERASE_HOLD_CS
+#endif
 #elseifdef __FLEXSPIN__
 #define SD_INCLUDE_ALL
 #define SD_INCLUDE_TEST_HOOKS
@@ -380,11 +459,18 @@ CON
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #define BUS_RECORDER
 #pragma exportdef BUS_RECORDER
+#ifdef ERASE_HOLD_CS
+#define SD_TEST_ERASE_HOLD_CS
+#pragma exportdef SD_TEST_ERASE_HOLD_CS
+#endif
 #else
 #pragma exportdef SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #pragma exportdef BUS_RECORDER
+#ifdef ERASE_HOLD_CS
+#pragma exportdef SD_TEST_ERASE_HOLD_CS
+#endif
 #endif
 
 OBJ
@@ -422,6 +508,7 @@ pWindowNote     LONG    0                                                       
 
 ' What cmd13Read() last saw
 lastCapCount    LONG    0                                                       ' getLastCMD13Capture() count: bytes taken through R1
+writesAtIdle    LONG    0                                                       ' getTestWriteCallCount() right after the idle CMD13
 
 ' The verdict
 pBroken         LONG    0                                                       ' the first reason an instrument was found broken, as a pointer to its text; 0 = none
@@ -505,6 +592,9 @@ DAT { text held outside debug() }
     cNotInTable         BYTE    "  this card is not in the card table: the probe writes and erases, so it stops here and writes nothing; the dry run (-D ERASE_DRY_RUN) writes nothing and may run on it", 0
     cNotInTableDry      BYTE    "  card not in the card table: the dry run writes nothing, so it goes on", 0
     cDryBanner          BYTE    "  DRY RUN: nothing is seeded, written or erased; only the idle CMD13 proof runs", 0
+    cDryNoMount         BYTE    "  dry run: the filesystem is not mounted, because a mounted session rewrites the FSInfo sector (the idle flush and unmount() both do, when the free count is known); the driver has no getter for its mode, so none is printed", 0
+    cArmHold            BYTE    "erase arm: CS held through the CMD38 busy poll (test-only experiment arm)", 0
+    cArmShipped         BYTE    "erase arm: driver as shipped", 0
     cNoCompare          BYTE    "  [wire] the first CMD13 after the erase got no answer: it held CS low for up to 100 ms, so its CS fall has left the 1.5 ms ring and the wire is not compared", 0
     cEraseFailWire      BYTE    "  [wire] the erase failed: the view below is of whatever transaction precedes the CMD13 in the ring, which need not be CMD38 (MOSI byte 1 names it); this frame is not counted as a post-erase frame", 0
     cNoCmd38            BYTE    "  [wire] the CS rise before the CMD13 (CMD38's, after a completed erase) is not in the held window (the transaction outlasted the ring, or is in an older segment)", 0
@@ -528,6 +618,7 @@ DAT { text held outside debug() }
     cStopNeverTouch     BYTE    "the card must never be written or erased", 0
     cStopNotInTable     BYTE    "the card is not in the card table and this run writes and erases", 0
     cStopNoBlock        BYTE    "no aligned erase block of free clusters was found", 0
+    cStopMountFail      BYTE    "mount() did not return SUCCESS, and debugEraseBlock() is refused unless a filesystem is mounted", 0
     cStopNoWire         BYTE    "this build has no wire view, and the full run does not erase without one", 0
     cStopSeed           BYTE    "the seed sector could not be written or read back", 0
     cStopNoAnswer       BYTE    "the idle CMD13 got no answer from the card", 0
@@ -541,6 +632,53 @@ DAT { text held outside debug() }
     cWinCapped          BYTE    "the cap: the card's own bound is longer", 0
     cWinUnknown         BYTE    "the SD Status gives no ERASE_TIMEOUT, so the window may be short", 0
     cInstrTest          BYTE    "The bus instrument's known answers hold", 0
+
+' The names of the driver's status codes, for lbStatus()
+    nSUCCESS                 BYTE    "SUCCESS", 0
+    nE_TIMEOUT               BYTE    "E_TIMEOUT", 0
+    nE_NO_RESPONSE           BYTE    "E_NO_RESPONSE", 0
+    nE_BAD_RESPONSE          BYTE    "E_BAD_RESPONSE", 0
+    nE_CRC_ERROR             BYTE    "E_CRC_ERROR", 0
+    nE_WRITE_REJECTED        BYTE    "E_WRITE_REJECTED", 0
+    nE_CARD_BUSY             BYTE    "E_CARD_BUSY", 0
+    nE_IO_ERROR              BYTE    "E_IO_ERROR", 0
+    nE_NO_CARD               BYTE    "E_NO_CARD", 0
+    nE_BAD_PIN_CONFIG        BYTE    "E_BAD_PIN_CONFIG", 0
+    nE_NOT_SUPPORTED         BYTE    "E_NOT_SUPPORTED", 0
+    nE_CARD_WEDGED           BYTE    "E_CARD_WEDGED", 0
+    nE_NOT_MOUNTED           BYTE    "E_NOT_MOUNTED", 0
+    nE_INIT_FAILED           BYTE    "E_INIT_FAILED", 0
+    nE_NOT_FAT32             BYTE    "E_NOT_FAT32", 0
+    nE_BAD_SECTOR_SIZE       BYTE    "E_BAD_SECTOR_SIZE", 0
+    nE_BAD_FSINFO            BYTE    "E_BAD_FSINFO", 0
+    nE_BAD_CHAIN             BYTE    "E_BAD_CHAIN", 0
+    nE_STACK_OVERFLOW        BYTE    "E_STACK_OVERFLOW", 0
+    nE_METADATA_PROTECTED    BYTE    "E_METADATA_PROTECTED", 0
+    nE_FILE_NOT_FOUND        BYTE    "E_FILE_NOT_FOUND", 0
+    nE_FILE_EXISTS           BYTE    "E_FILE_EXISTS", 0
+    nE_NOT_A_FILE            BYTE    "E_NOT_A_FILE", 0
+    nE_NOT_A_DIR             BYTE    "E_NOT_A_DIR", 0
+    nE_DIR_NOT_EMPTY         BYTE    "E_DIR_NOT_EMPTY", 0
+    nE_FILE_NOT_OPEN         BYTE    "E_FILE_NOT_OPEN", 0
+    nE_END_OF_FILE           BYTE    "E_END_OF_FILE", 0
+    nE_FILE_OPEN             BYTE    "E_FILE_OPEN", 0
+    nE_FILE_PROTECTED        BYTE    "E_FILE_PROTECTED", 0
+    nE_DIR_FULL              BYTE    "E_DIR_FULL", 0
+    nE_FILE_TOO_LARGE        BYTE    "E_FILE_TOO_LARGE", 0
+    nE_DISK_FULL             BYTE    "E_DISK_FULL", 0
+    nE_NO_CONTIGUOUS_SPACE   BYTE    "E_NO_CONTIGUOUS_SPACE", 0
+    nE_FILE_OPEN_FOR_COMPACT BYTE    "E_FILE_OPEN_FOR_COMPACT", 0
+    nE_VERIFY_FAILED         BYTE    "E_VERIFY_FAILED", 0
+    nE_NO_LOCK               BYTE    "E_NO_LOCK", 0
+    nE_NO_COG                BYTE    "E_NO_COG", 0
+    nE_TOO_MANY_FILES        BYTE    "E_TOO_MANY_FILES", 0
+    nE_INVALID_HANDLE        BYTE    "E_INVALID_HANDLE", 0
+    nE_FILE_ALREADY_OPEN     BYTE    "E_FILE_ALREADY_OPEN", 0
+    nE_WRONG_HANDLE_KIND     BYTE    "E_WRONG_HANDLE_KIND", 0
+    nE_INVALID_PARAM         BYTE    "E_INVALID_PARAM", 0
+    nE_ASYNC_BUSY            BYTE    "E_ASYNC_BUSY", 0
+    nE_NO_ASYNC_OP           BYTE    "E_NO_ASYNC_OP", 0
+    nUnknownCode             BYTE    "unknown code", 0
 
 PUB go() | suiteCog
 '' Entry point. Cog 0 launches the probe on cog 1 through the cog-map guard, watches it,
@@ -562,7 +700,7 @@ PRI runSuiteBody() | status
     runProbe()
     if graceEndedBusy
         debug(zstr_(@cWarnStop))
-    status := sd.unmount()                              ' ends the RAW session, early return included
+    status := sd.unmount()                              ' ends the session, RAW or mounted, early return included
     utils.startTest(@"unmount() and stop() return SUCCESS")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
@@ -572,7 +710,8 @@ PRI runSuiteBody() | status
 
 PRI runProbe() | status, cardIdx, iter, bContinue
 ' Initialize raw, identify the card, refuse a card that must never be written, read its erase
-' geometry, choose the erase block, run the iterations and print the verdict.
+' geometry, choose the erase block, mount the filesystem (full run only: the erase hook is
+' refused unless one is mounted), run the iterations and print the verdict.
 '
 ' @local status - a call's status
 ' @local cardIdx - the card's index in the card table
@@ -584,6 +723,9 @@ PRI runProbe() | status, cardIdx, iter, bContinue
     debug(zstr_(@cBannerTitle))
     debug(zstr_(@cPrediction))
     debug(zstr_(@cBannerRule))
+    lbReset()
+    lbStr((HOLD_CS_ARM) ? @cArmHold : @cArmShipped)
+    lbFlush()
 
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: initialize SD card for raw access")
@@ -612,6 +754,7 @@ PRI runProbe() | status, cardIdx, iter, bContinue
 
 #ifdef ERASE_DRY_RUN
     debug(zstr_(@cDryBanner))
+    debug(zstr_(@cDryNoMount))
     if cardIdx == cards.CARD_UNKNOWN
         debug(zstr_(@cNotInTableDry))
     repeat iter from 1 to DRY_PROOFS
@@ -623,7 +766,7 @@ PRI runProbe() | status, cardIdx, iter, bContinue
     eraseSectors := sd.eraseBlockSectors()
     readEraseGeometry()
     status := chooseEraseBlock()
-    if status >= 0
+    if utils.requireSetup(status >= 0, @"SETUP: an aligned erase block of free clusters inside the volume")
         debug("  dry run: erase block chosen, sector ", udec_(status), "; nothing was seeded or erased")
         printRunPlan()
     else
@@ -656,6 +799,21 @@ PRI runProbe() | status, cardIdx, iter, bContinue
         return
 
     printRunPlan()
+
+    ' debugEraseBlock() is refused unless a filesystem is mounted. The refusals above and every
+    ' read of the card's registers and of the MBR, boot sector and FAT sector are done, so
+    ' nothing has been written. Each raw read drops the driver's buffer tag before it reads, so
+    ' the raw reads that follow the mount read the card, not a cached sector.
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount the filesystem, which debugEraseBlock() needs")
+        lbReset()
+        lbStr(@"  mount() status ")
+        lbStatus(status)
+        lbStr(@"; nothing is written or erased")
+        lbFlush()
+        noteStop(@cStopMountFail, 0)
+        printVerdict()
+        return
 
     repeat iter from 1 to ITERATIONS
         bContinue := runIteration(iter)
@@ -816,7 +974,11 @@ PRI readEraseGeometry() | status, auCode, eraseSize, eraseTimeout, eraseOffset, 
                 eraseWaitMs := ERASE_WAIT_CAP_MS
                 pWindowNote := @cWinCapped
     else
-        debug(zstr_(@cNoGeometry), ": status ", sdec_(status))
+        lbReset()
+        lbStr(@cNoGeometry)
+        lbStr(@": status ")
+        lbStatus(status)
+        lbFlush()
 
     bytefill(@scrReg, 0, SCR_BYTES)
     utils.initGuard(@scrReg_guard)
@@ -827,7 +989,11 @@ PRI readEraseGeometry() | status, auCode, eraseSize, eraseTimeout, eraseOffset, 
         erasedByte := (scrBit == 0) ? $00 : $FF
         debug("  SCR: DATA_STAT_AFTER_ERASE ", udec_(scrBit), ": erased data reads as ", uhex_byte_(erasedByte))
     else
-        debug(zstr_(@cNoScr), ": status ", sdec_(status))
+        lbReset()
+        lbStr(@cNoScr)
+        lbStr(@": status ")
+        lbStatus(status)
+        lbFlush()
 
 PRI auSectorsOf(auCode) : sectors
 ' The sectors in one AU for an AU_SIZE code (spec 4.10.2.4), 0 for "not defined".
@@ -873,12 +1039,18 @@ PRI chooseEraseBlock() : start | status, lba, regionStart, regionEnd, secPerClus
         return BLOCK_E_NO_ERASE_SIZE
     status := sd.readSectorRaw(0, @readBuffer)
     if status <> sd.SUCCESS
-        debug("  MBR read status ", sdec_(status))
+        lbReset()
+        lbStr(@"  MBR read status ")
+        lbStatus(status)
+        lbFlush()
         return BLOCK_E_READ
     lba := utils.scratchBootSector(@readBuffer)
     status := sd.readSectorRaw(lba, @writeBuffer)
     if status <> sd.SUCCESS
-        debug("  boot sector read status ", sdec_(status))
+        lbReset()
+        lbStr(@"  boot sector read status ")
+        lbStatus(status)
+        lbFlush()
         return BLOCK_E_READ
     cardSectors := sd.cardSizeSectors()
     regionStart := utils.scratchRegion(@readBuffer, @writeBuffer, cardSectors, 2 * eraseSectors - 1)
@@ -887,7 +1059,10 @@ PRI chooseEraseBlock() : start | status, lba, regionStart, regionEnd, secPerClus
         return BLOCK_E_SCRATCH
     status := sd.readSectorRaw(utils.scratchFatSector(), @readBuffer)
     if status <> sd.SUCCESS
-        debug("  FAT sector read status ", sdec_(status))
+        lbReset()
+        lbStr(@"  FAT sector read status ")
+        lbStatus(status)
+        lbFlush()
         return BLOCK_E_READ
     if utils.scratchClustersFree(@readBuffer) <> 0
         return BLOCK_E_NOT_FREE
@@ -920,7 +1095,12 @@ PRI seedSector(iter, sec) : bOk | status
     status := sd.writeSectorRaw(sec, @writeBuffer)
     bOk := utils.requireSetup(status == sd.SUCCESS, @"SETUP: raw write of the nonce pattern into the seed sector")
     ifnot bOk
-        debug("  [iter ", udec_(iter), "] seed write status ", sdec_(status))
+        lbReset()
+        lbStr(@"  [iter ")
+        lbDec(iter)
+        lbStr(@"] seed write status ")
+        lbStatus(status)
+        lbFlush()
         return
     bytefill(@readBuffer, SENTINEL, BUFFER_SIZE)
     utils.initGuard(@readBuffer_guard)
@@ -928,7 +1108,12 @@ PRI seedSector(iter, sec) : bOk | status
     utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
     bOk := utils.requireSetup(status == sd.SUCCESS, @"SETUP: raw read of the seed sector")
     ifnot bOk
-        debug("  [iter ", udec_(iter), "] seed read status ", sdec_(status))
+        lbReset()
+        lbStr(@"  [iter ")
+        lbDec(iter)
+        lbStr(@"] seed read status ")
+        lbStatus(status)
+        lbFlush()
         return
     bOk := utils.requireSetup(utils.bytesEqual(@readBuffer, @writeBuffer, BUFFER_SIZE), @"SETUP: the seed sector reads back the pattern written")
 
@@ -1058,6 +1243,7 @@ PRI idlePhase(iter) : bOk | bRec, bFrozen, idleByte, bAns, pWhy, nBad, bLane
         noteBroken(@cWhyNoWire, iter)
 
     idleByte, bAns := cmd13Read()
+    writesAtIdle := sd.getTestWriteCallCount()
     bFrozen := freezeRecorder(bRec)
     lbReset()
     lbStr(@"  [iter ")
@@ -1118,8 +1304,10 @@ PRI idlePhase(iter) : bOk | bRec, bFrozen, idleByte, bAns, pWhy, nBad, bLane
         else
             lbWire(WIRE_NOT_COMPARED, @cWhyNoWire)
         lbFlush()
-        if iter > 1
-            utils.requireSetup(false, @"SETUP: the card reads idle before the erase")
+        ' wire and driver agreed on every compared byte above, so a lane proven on this frame stands
+        if bRec AND bLane
+            laneProven := true
+        utils.requireSetup(false, @"SETUP: the card reads idle before the erase")
         noteStop(@cStopNotIdle, iter)
         return
 
@@ -1149,7 +1337,13 @@ PRI readSeed(iter, sec) : status | idx, value, nZero, nFF, nPattern
     status := sd.readSectorRaw(sec, @readBuffer)
     utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
     if status <> sd.SUCCESS
-        debug("  [iter ", udec_(iter), "] raw read of the seeded sector: status ", sdec_(status), " (no bytes printed)")
+        lbReset()
+        lbStr(@"  [iter ")
+        lbDec(iter)
+        lbStr(@"] raw read of the seeded sector: status ")
+        lbStatus(status)
+        lbStr(@" (no bytes printed)")
+        lbFlush()
         return
     nZero := 0
     nFF := 0
@@ -1162,7 +1356,22 @@ PRI readSeed(iter, sec) : status | idx, value, nZero, nFF, nPattern
             nFF++
         if value == BYTE[@writeBuffer][idx]
             nPattern++
-    debug("  [iter ", udec_(iter), "] raw read of the seeded sector: status ", sdec_(status), "; of 512: equal to $00 ", udec_(nZero), ", to $FF ", udec_(nFF), ", to the seed pattern ", udec_(nPattern), "; first bytes ", uhex_byte_(BYTE[@readBuffer][0]), " ", uhex_byte_(BYTE[@readBuffer][1]), " ", uhex_byte_(BYTE[@readBuffer][2]), " ", uhex_byte_(BYTE[@readBuffer][3]))
+    lbReset()
+    lbStr(@"  [iter ")
+    lbDec(iter)
+    lbStr(@"] raw read of the seeded sector: status ")
+    lbStatus(status)
+    lbStr(@"; of 512: equal to $00 ")
+    lbDec(nZero)
+    lbStr(@", to $FF ")
+    lbDec(nFF)
+    lbStr(@", to the seed pattern ")
+    lbDec(nPattern)
+    lbStr(@"; first bytes")
+    repeat idx from 0 to 3
+        lbStr(@" $")
+        lbHex(BYTE[@readBuffer][idx], 2)
+    lbFlush()
     if erasedByte == ERASED_UNKNOWN
         debug(zstr_(@cReadUnknown))
     elseif nPattern == BUFFER_SIZE
@@ -1172,7 +1381,7 @@ PRI readSeed(iter, sec) : status | idx, value, nZero, nFF, nPattern
     else
         debug(zstr_(@cReadNeither))
 
-PRI runIteration(iter) : bContinue | sec, bRec, bFrozen, bRead, bFirstAns, bLastAns, bIdleNow, nAnswered, lastAnsByte, tCall, tRet, tRetMs, eraseUs, eraseStatus, firstByte, firstUs, firstCount, polls, lastByte, elapsedMs, msToIdle, readStatus, usClocks, resultKind, wireKind, pWireWhy
+PRI runIteration(iter) : bContinue | sec, bRec, bFrozen, bRead, bFirstAns, bLastAns, bIdleNow, nAnswered, lastAnsByte, tCall, tRet, tRetMs, eraseUs, eraseStatus, firstByte, firstUs, firstCount, polls, lastByte, elapsedMs, msToIdle, readStatus, usClocks, resultKind, wireKind, pWireWhy, nIdleWrites
 ' One iteration: seed, idle known answer, erase, first CMD13, freeze, polls, raw read, wire view.
 '
 ' @param iter - the iteration number
@@ -1203,6 +1412,7 @@ PRI runIteration(iter) : bContinue | sec, bRec, bFrozen, bRead, bFirstAns, bLast
 ' @local resultKind - which RESULT phrase the measured values earn
 ' @local wireKind - how the wire comparison of the first CMD13 after the erase ended
 ' @local pWireWhy - pointer to why it was not compared, when wireKind says so
+' @local nIdleWrites - writeSector() calls the worker made between the idle CMD13 and the erase (its idle flush rewriting FSInfo)
 
     bContinue := false
     usClocks := clkfreq / 1_000_000
@@ -1224,6 +1434,7 @@ PRI runIteration(iter) : bContinue | sec, bRec, bFrozen, bRead, bFirstAns, bLast
             noteBroken(@cWhyNoRecorder, iter)
             noteStop(@cStopNoRecorder, iter)
             return
+    nIdleWrites := sd.getTestWriteCallCount() - writesAtIdle
     tCall := getct()
     eraseStatus := sd.debugEraseBlock(blockStart)
     tRet := getct()
@@ -1248,7 +1459,7 @@ PRI runIteration(iter) : bContinue | sec, bRec, bFrozen, bRead, bFirstAns, bLast
         lbStr(@"  [iter ")
         lbDec(iter)
         lbStr(@"] RESULT: debugEraseBlock() did not run to completion: status ")
-        lbDec(eraseStatus)
+        lbStatus(eraseStatus)
         lbStr(@" after ")
         lbDec(eraseUs)
         lbStr(@" us; the first CMD13 after it: ")
@@ -1257,6 +1468,7 @@ PRI runIteration(iter) : bContinue | sec, bRec, bFrozen, bRead, bFirstAns, bLast
         lbPre(@firstPre)
         lbWire(wireKind, pWireWhy)
         lbFlush()
+        printIdleWrites(iter, nIdleWrites)
         closeGrace()
         return
     itersRun++
@@ -1287,7 +1499,7 @@ PRI runIteration(iter) : bContinue | sec, bRec, bFrozen, bRead, bFirstAns, bLast
     lbStr(@"  [iter ")
     lbDec(iter)
     lbStr(@"] debugEraseBlock() status ")
-    lbDec(eraseStatus)
+    lbStatus(eraseStatus)
     lbStr(@" in ")
     lbDec(eraseUs)
     lbStr(@" us; first CMD13 after it: ")
@@ -1321,6 +1533,7 @@ PRI runIteration(iter) : bContinue | sec, bRec, bFrozen, bRead, bFirstAns, bLast
         lbHex(lastAnsByte, 2)
     lbFlush()
     printHistogram(iter)
+    printIdleWrites(iter, nIdleWrites)
 
     ' 5. the raw read of the seeded sector, only once an answered CMD13 read $FF
     bRead := false
@@ -1336,6 +1549,8 @@ PRI runIteration(iter) : bContinue | sec, bRec, bFrozen, bRead, bFirstAns, bLast
     elseif bRead AND bFirstAns AND firstByte == IDLE_BYTE AND readStatus == sd.E_BAD_RESPONSE
         resultKind := RESULT_REFUTED
         noteStop(@cStopReadFailed, iter)
+    elseif bRead AND bFirstAns AND firstByte == IDLE_BYTE AND readStatus == sd.SUCCESS
+        resultKind := RESULT_IDLE
     else
         resultKind := RESULT_INCONCLUSIVE
         if NOT bRead
@@ -1357,7 +1572,9 @@ PRI runIteration(iter) : bContinue | sec, bRec, bFrozen, bRead, bFirstAns, bLast
             lbStr(@" ms, and the raw read of the seeded sector succeeded")
         RESULT_REFUTED:
             lbStr(@"] RESULT: prediction REFUTED: the first CMD13 read byte 0 $FF (answered) at once, and the raw read of the seeded sector failed with status ")
-            lbDec(readStatus)
+            lbStatus(readStatus)
+        RESULT_IDLE:
+            lbStr(@"] RESULT: idle on return: the first CMD13 read byte 0 $FF (answered) at once, and the raw read of the seeded sector succeeded: the card was not busy when debugEraseBlock() returned")
         other:
             lbStr(@"] RESULT: inconclusive: first ")
             lbByte0(firstByte, bFirstAns)
@@ -1367,7 +1584,7 @@ PRI runIteration(iter) : bContinue | sec, bRec, bFrozen, bRead, bFirstAns, bLast
             lbDec(msToIdle)
             lbStr(@"; read status ")
             if bRead
-                lbDec(readStatus)
+                lbStatus(readStatus)
             else
                 lbStr(@"not attempted")
     lbWire(wireKind, pWireWhy)
@@ -1379,6 +1596,19 @@ PRI runIteration(iter) : bContinue | sec, bRec, bFrozen, bRead, bFirstAns, bLast
     if pBroken <> 0
         noteStop(@cStopInstrument, iter)
     bContinue := (pStop == 0)
+
+PRI printIdleWrites(iter, nWrites)
+' Say how many sector writes the worker made between the idle CMD13 and the erase. With no file
+' open the only writer is the idle flush rewriting FSInfo, which finished (busy included) before
+' the erase command was taken; the count excludes the driver's FAT[1] writes.
+'
+' @param iter - the iteration
+' @param nWrites - writeSector() calls counted between the idle CMD13 and the erase
+
+    if nWrites == 0
+        debug("  [iter ", udec_(iter), "] no sector write by the worker between the idle CMD13 and the erase")
+    else
+        debug("  [iter ", udec_(iter), "] the worker wrote ", udec_(nWrites), " sector(s) between the idle CMD13 and the erase (its idle flush rewriting FSInfo); each write had finished, busy included, before the erase was sent")
 
 PRI checkEraseFrame(iter, firstByte, bAnswered, eraseUs, bMeasured, bRec, bFrozen) : wireKind, pNotWhy | pWhy, nBad
 ' Decode the frozen recorder's newest CMD13, print MISO across its first byte, compare the whole
@@ -1717,6 +1947,68 @@ PRI lbDec(value) | power, digit, started
             lbChar("0" + digit)
             started := true
         power /= 10
+
+PRI lbStatus(status)
+' Append a driver status as its number and its name, `-20/E_NOT_MOUNTED` or `0/SUCCESS`.
+'
+' @param status - the driver status
+
+    lbDec(status)
+    lbChar("/")
+    lbStr(statusName(status))
+
+PRI statusName(status) : pName
+' The name of a driver status code, as a pointer to a zero-terminated DAT string.
+'
+' @param status - the driver status
+' @returns pName - the name, or the text `unknown code` for a value the driver does not define
+
+    case status
+        sd.SUCCESS:                 pName := @nSUCCESS
+        sd.E_TIMEOUT:               pName := @nE_TIMEOUT
+        sd.E_NO_RESPONSE:           pName := @nE_NO_RESPONSE
+        sd.E_BAD_RESPONSE:          pName := @nE_BAD_RESPONSE
+        sd.E_CRC_ERROR:             pName := @nE_CRC_ERROR
+        sd.E_WRITE_REJECTED:        pName := @nE_WRITE_REJECTED
+        sd.E_CARD_BUSY:             pName := @nE_CARD_BUSY
+        sd.E_IO_ERROR:              pName := @nE_IO_ERROR
+        sd.E_NO_CARD:               pName := @nE_NO_CARD
+        sd.E_BAD_PIN_CONFIG:        pName := @nE_BAD_PIN_CONFIG
+        sd.E_NOT_SUPPORTED:         pName := @nE_NOT_SUPPORTED
+        sd.E_CARD_WEDGED:           pName := @nE_CARD_WEDGED
+        sd.E_NOT_MOUNTED:           pName := @nE_NOT_MOUNTED
+        sd.E_INIT_FAILED:           pName := @nE_INIT_FAILED
+        sd.E_NOT_FAT32:             pName := @nE_NOT_FAT32
+        sd.E_BAD_SECTOR_SIZE:       pName := @nE_BAD_SECTOR_SIZE
+        sd.E_BAD_FSINFO:            pName := @nE_BAD_FSINFO
+        sd.E_BAD_CHAIN:             pName := @nE_BAD_CHAIN
+        sd.E_STACK_OVERFLOW:        pName := @nE_STACK_OVERFLOW
+        sd.E_METADATA_PROTECTED:    pName := @nE_METADATA_PROTECTED
+        sd.E_FILE_NOT_FOUND:        pName := @nE_FILE_NOT_FOUND
+        sd.E_FILE_EXISTS:           pName := @nE_FILE_EXISTS
+        sd.E_NOT_A_FILE:            pName := @nE_NOT_A_FILE
+        sd.E_NOT_A_DIR:             pName := @nE_NOT_A_DIR
+        sd.E_DIR_NOT_EMPTY:         pName := @nE_DIR_NOT_EMPTY
+        sd.E_FILE_NOT_OPEN:         pName := @nE_FILE_NOT_OPEN
+        sd.E_END_OF_FILE:           pName := @nE_END_OF_FILE
+        sd.E_FILE_OPEN:             pName := @nE_FILE_OPEN
+        sd.E_FILE_PROTECTED:        pName := @nE_FILE_PROTECTED
+        sd.E_DIR_FULL:              pName := @nE_DIR_FULL
+        sd.E_FILE_TOO_LARGE:        pName := @nE_FILE_TOO_LARGE
+        sd.E_DISK_FULL:             pName := @nE_DISK_FULL
+        sd.E_NO_CONTIGUOUS_SPACE:   pName := @nE_NO_CONTIGUOUS_SPACE
+        sd.E_FILE_OPEN_FOR_COMPACT: pName := @nE_FILE_OPEN_FOR_COMPACT
+        sd.E_VERIFY_FAILED:         pName := @nE_VERIFY_FAILED
+        sd.E_NO_LOCK:               pName := @nE_NO_LOCK
+        sd.E_NO_COG:                pName := @nE_NO_COG
+        sd.E_TOO_MANY_FILES:        pName := @nE_TOO_MANY_FILES
+        sd.E_INVALID_HANDLE:        pName := @nE_INVALID_HANDLE
+        sd.E_FILE_ALREADY_OPEN:     pName := @nE_FILE_ALREADY_OPEN
+        sd.E_WRONG_HANDLE_KIND:     pName := @nE_WRONG_HANDLE_KIND
+        sd.E_INVALID_PARAM:         pName := @nE_INVALID_PARAM
+        sd.E_ASYNC_BUSY:            pName := @nE_ASYNC_BUSY
+        sd.E_NO_ASYNC_OP:           pName := @nE_NO_ASYNC_OP
+        other:                      pName := @nUnknownCode
 
 PRI lbFlush()
 ' Print the line buffer as one debug line and empty it.

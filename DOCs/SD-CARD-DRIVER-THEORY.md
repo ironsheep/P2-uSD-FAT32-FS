@@ -1606,7 +1606,7 @@ behind `SD_INCLUDE_DEBUG` until v1.8.0.
 | Method | Description |
 |--------|-------------|
 | `debugZeroRootSector() : result` | Zero the FIRST root sector only; leaks the erased entries' chains (destructive) |
-| `debugEraseBlock(start_sector) : result` | Erase one erase-block region via CMD32/33/38 |
+| `debugEraseBlock(start_sector) : result` | Erase one erase-block region via CMD32/33/38; refused with `E_NOT_MOUNTED` unless a filesystem is mounted |
 
 ### SD_INCLUDE_DEFRAG
 

@@ -29,6 +29,7 @@ Feature flags are declared in your **top-level application file** (the file that
 | `SD_INCLUDE_TEST_HOOKS` | Fault injection (make a named sector's read or write fail on purpose) **and the destructive card operations**: `debugZeroRootSector()`, `debugEraseBlock()`, `debugFreeLostCluster()` | Test | ~1 KB |
 | `SD_INCLUDE_STACK_CHECK` | Worker cog stack depth measurement: a sentinel fill per `start()` and an end-mark check by the worker before each command. Adds `workerStackState()`, `workerStackEndMark()` and `workerMailbox()` (the hub address of the worker's command mailbox, for an outside observer) | Diagnostic | ~1 KB |
 | `SD_INCLUDE_STACK_REPORT` | Measurement-build flag, normally given as a compile-line define (`-D SD_INCLUDE_STACK_REPORT`). Implies `SD_INCLUDE_STACK_CHECK` and enlarges the worker stack | Diagnostic | — |
+| `SD_TEST_ERASE_HOLD_CS` | Test-only experiment arm, given as a compile-line define and never on by default: `cmd()` keeps CS low after CMD38, so `debugEraseBlock()`'s busy poll reads the selected card (needs `SD_INCLUDE_TEST_HOOKS`) | Test | — |
 | `SD_INCLUDE_ALL` | Convenience: enables exactly eight flags — `ASYNC`, `DEFRAG`, `RAW`, `REGISTERS`, `SPEED`, `DEBUG`, `HEALTH` and `INSTRUMENT` — and nothing else | All | ~16 KB |
 
 **Application** flags add user-facing capabilities to your program. **Utility** flags support standalone tools (format, benchmark, card characterization). **Diagnostic** flags are for development and debugging. The **Test** flag is for the regression suites and belongs in no shipped program.
