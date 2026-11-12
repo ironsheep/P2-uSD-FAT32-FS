@@ -2377,7 +2377,8 @@ PUB openFileWrite(p_path) : handle
 ''
 '' A file whose directory entry has the read-only attribute is refused with E_FILE_PROTECTED
 '' (-48), and nothing is opened or changed: the FAT specification says writes to such a
-'' file should fail. openFileRead() still opens it, and rename() and moveFile() still apply.
+'' file should fail. openFileRead() still opens it; deleteFile(), rename() and moveFile() refuse
+'' it too, with E_FILE_PROTECTED.
 ''
 '' @param p_path - Pointer to null-terminated path string
 '' @returns handle - Non-negative file handle on success, negative error code on failure
@@ -2408,17 +2409,23 @@ PUB createFileNew(p_path) : handle
 '' ordinary navigation and is accepted. A name whose first character is $E5 is stored as $05
 '' on the card, as the FAT specification requires.
 ''
-'' The new file has no cluster: its directory entry names first cluster 0 and size 0 until
-'' the first write allocates one, so a create takes no space from the volume and a full volume
-'' reports E_DISK_FULL from the first write.
+'' The new file has no cluster. Its directory entry names first cluster 0 and size 0 until the
+'' next syncHandle(), sync(), closeFileHandle() or idle flush after data has been written: the
+'' first write allocates a cluster in the FAT at once, but the entry that names it is published
+'' later. The create itself takes no cluster for the file, so a full volume reports E_DISK_FULL
+'' from the first write. The one space a create can take is a cluster for the directory itself:
+'' when the new entry fills the last free slot of the directory, the directory grows by one
+'' zeroed cluster (if the volume has none free the create still succeeds).
 ''
 '' With no volume mounted -- no worker running, after unmount(), or in the raw mode
 '' initCardOnly() leaves -- the call returns E_NOT_MOUNTED and creates nothing.
 ''
 '' @param p_path - Pointer to null-terminated path string
 '' @returns handle - Non-negative file handle on success, negative error code on failure
-''                   (E_NOT_MOUNTED, E_INVALID_PARAM, ...). Treat the value as opaque: only
-''                   its sign is meaningful
+''                   (E_NOT_MOUNTED, E_INVALID_PARAM, E_FILE_EXISTS, E_TOO_MANY_FILES,
+''                   E_DIR_FULL for a full directory, E_FILE_NOT_FOUND for a path that does
+''                   not resolve, E_BAD_CHAIN for a cyclic directory chain, or a card-level
+''                   code). Treat the value as opaque: only its sign is meaningful
 
   handle := send_command(CMD_CREATE, p_path, 0, 0, 0)
   if handle == SUCCESS
@@ -2430,7 +2437,9 @@ PUB createFileNew(p_path) : handle
 
 PUB closeFileHandle(handle) : status
 '' Close file handle - flushes pending writes and, for a write handle, updates the
-'' directory entry with the final file size, then releases the handle. A released handle
+'' directory entry, then releases the handle. The entry is rewritten exactly as syncHandle()
+'' rewrites it: the final size, the start cluster (0 while the size is 0), the current
+'' modification time, and the archive bit set. A released handle
 '' is refused with E_INVALID_HANDLE by every method, and stays refused after the driver
 '' reuses its slot for another open.
 ''
@@ -2457,10 +2466,15 @@ PUB closeFileHandle(handle) : status
 '' A failure return does not by itself say whether the handle was kept or released. To
 '' find out, ask handleError(handle): E_INVALID_HANDLE means this close released it.
 ''
+'' A directory handle returns E_WRONG_HANDLE_KIND and stays open (close it with
+'' closeDirectoryHandle()); a value that is not a live handle returns E_INVALID_HANDLE.
+''
 '' @param handle - File handle to close
 '' @returns status - SUCCESS (0) only if nothing failed on this handle at any point, and
 ''                   the handle is released; the first earlier failure, with the handle
-''                   released; or the close's own error, with the handle kept open
+''                   released; or the close's own error (a card-level code of the sector
+''                   write or directory read that failed), with the handle kept open;
+''                   E_WRONG_HANDLE_KIND or E_INVALID_HANDLE as above
 
   status := send_command(CMD_CLOSE_H, handle, 0, 0, 0)
   if status == SUCCESS
@@ -2490,7 +2504,12 @@ PUB readHandle(handle, p_buffer, count) : bytes_read
 '' 2 GB and over. The count is never larger than the count you asked for, so it stays
 '' positive and `< 0` is a correct error test here; isHandleError() gives the same answer.
 ''
-'' @param handle - Valid read handle
+'' A handle opened for writing is accepted too: reading from a write handle is legal and
+'' is bounded by that handle's own size, which includes bytes not yet synced. A directory handle returns
+'' E_WRONG_HANDLE_KIND and stays open; a value that is not a live handle returns
+'' E_INVALID_HANDLE.
+''
+'' @param handle - Valid file handle (read or write)
 '' @param p_buffer - Pointer to destination buffer
 '' @param count - Number of bytes to read, 0 or more
 '' @returns bytes_read - Bytes actually read; 0 at end of file or when count is 0; negative
@@ -2573,6 +2592,14 @@ PUB seekHandle(handle, position) : status
 '' (-25): the card is fine and the volume is not, so run fsck. A chain that ends before the
 '' position is reached returns E_END_OF_FILE.
 ''
+'' A seek that stays inside the sector the handle already holds only moves the position and
+'' touches nothing on the card. Any other seek first writes the handle's pending (dirty)
+'' sector to the card, so that data is not lost when the handle moves to another sector.
+''
+'' EVERY REFUSAL OR FAILURE LEAVES THE POSITION WHERE IT WAS: a position above the size or past
+'' the chain's end (E_END_OF_FILE), E_BAD_CHAIN, a failed flush, a failed FAT read and a failed
+'' read of the file's last sector all return their error and the handle keeps its position.
+''
 '' @param handle - Valid file handle
 '' @param position - Absolute byte position to seek to, unsigned, 0 to the file's size
 '' @returns status - SUCCESS (0) on success, negative error code on failure
@@ -2593,9 +2620,13 @@ PUB tellHandle(handle) : position
 '' as a signed long. An error is always a value from -1 to -255, a band no position can
 '' take.
 ''
+'' A directory handle returns E_WRONG_HANDLE_KIND and stays open; a value that is not a live
+'' handle -- out of range, closed or stale -- returns E_INVALID_HANDLE. The position is read
+'' from the handle: the call does not touch the card.
+''
 '' @param handle - Valid file handle
 '' @returns position - Current position (0-based, unsigned), or an error code from -1 to
-''                     -255 (see isHandleError())
+''                     -255 (E_WRONG_HANDLE_KIND, E_INVALID_HANDLE; see isHandleError())
 
   position := send_command(CMD_TELL_H, handle, 0, 0, 0)
   if position == SUCCESS
@@ -2662,8 +2693,17 @@ PUB syncHandle(handle) : status
 '' Flush handle to disk - flushes pending writes and updates directory.
 '' File remains open for further operations.
 ''
+'' For a write handle the file's directory entry is rewritten with the handle's size, its
+'' start cluster (0 while the size is 0), the current modification time, and the archive bit
+'' set. The entry is written only after the data sector has reached the card: a failed data
+'' flush returns its error and leaves the entry as it was. On a failure the handle stays dirty
+'' and a later syncHandle(), closeFileHandle() or the idle flush retries. A read handle has
+'' nothing to write and returns SUCCESS.
+''
 '' @param handle - Valid file handle
 '' @returns status - SUCCESS (0) on success, negative error code on failure
+''                   (E_WRONG_HANDLE_KIND for a directory handle, E_INVALID_HANDLE, or the
+''                   card-level code of the sector write or directory read that failed)
 
   status := send_command(CMD_SYNC_H, handle, 0, 0, 0)
   if status <> SUCCESS
@@ -2708,6 +2748,11 @@ PUB openDirectory(p_path) : handle
 '' Pass "" or "." to enumerate calling cog's current working directory.
 '' Handles share the existing file handle pool (MAX_OPEN_FILES total).
 ''
+'' The entries come in directory order, the order they are stored on the card. A listing
+'' skips deleted entries, long-name (LFN) entries and hidden, system and volume-label entries;
+'' it returns every other entry, including the "." and ".." entries a subdirectory holds (the
+'' root holds neither).
+''
 '' A directory whose entry names a first cluster the volume does not have (cluster 0 included:
 '' only ".." holds 0, meaning the root), and a path through a directory whose chain is cyclic,
 '' are refused with E_BAD_CHAIN (-25). The card is fine and the volume is not: run fsck.
@@ -2724,8 +2769,11 @@ PUB openDirectory(p_path) : handle
 
 PUB readDirectoryHandle(handle) : p_entry
 '' Read next entry from directory handle (multi-cog safe) - returns pointer to entry data.
-'' Skips deleted, LFN, and hidden/system entries automatically.
-'' After each call, use fileName() and attributes() to inspect the returned entry.
+'' Entries come in directory order, the order they are stored on the card. Deleted entries,
+'' long-name (LFN) entries and hidden, system and volume-label entries are skipped; every
+'' other entry is returned, including the "." and ".." entries a subdirectory holds (the root
+'' holds neither).
+'' After each call, use fileName(), attributes() and fileSize() to inspect the returned entry.
 ''
 '' A ZERO RETURN MEANS EITHER END OF DIRECTORY OR A FAILED READ, and the enumeration
 '' loop `repeat while sd.readDirectoryHandle(h)` ends the same way for both -- so a
@@ -2770,6 +2818,12 @@ PUB readDirectory(entry) : pEntry
 '' As with readDirectoryHandle(), a 0 return covers both "no such entry" and a failed
 '' read; ERROR() carries which.
 ''
+'' The index counts the entries a listing returns, in directory order (the order they are
+'' stored on the card), starting at 0 in the calling cog's current directory. Deleted entries,
+'' long-name (LFN) entries and hidden, system and volume-label entries are skipped and take no
+'' index; every other entry is returned, including the "." and ".." entries a subdirectory
+'' holds (the root holds neither). Each call walks the directory from its first entry.
+''
 '' @param entry - Entry index to read (0-based)
 '' @returns pEntry - Pointer to entry_buffer on success, 0 if entry doesn't exist or on error
 
@@ -2778,7 +2832,11 @@ PUB readDirectory(entry) : pEntry
     pEntry := @entry_buffer
 
 PUB newDirectory(name_ptr) : status
-'' Create a new directory (multi-cog safe) in current directory.
+'' Create a new directory (multi-cog safe). The argument is a path, resolved from the
+'' calling cog's current directory (or from the root when it starts with "/"): its last
+'' component is the new directory's name, and the directory is created in the directory the
+'' rest of the path names. A bare name creates it in the current directory. Every directory
+'' before the last component must already exist; a missing one returns E_FILE_NOT_FOUND.
 ''
 '' A name that is not a file name returns E_INVALID_PARAM (-94) and creates nothing: "." and
 '' "..", an empty last component (a name ending in "/"), a name that starts with a dot or a
@@ -2787,10 +2845,18 @@ PUB newDirectory(name_ptr) : status
 '' $5B-$5D $7C. The name is refused whole, never shortened to fit. Lower case is accepted and
 '' stored upper case.
 ''
+'' The new directory's "." and ".." entries are written first and read back; the entry in the
+'' parent is written and read back too, and a read-back that differs from what was written
+'' returns E_IO_ERROR.
+''
 '' @param name_ptr - Pointer to null-terminated directory name string
 '' @returns status - SUCCESS (0) on success, negative error code on failure
-''                   (E_INVALID_PARAM for a name that is not a file name, E_FILE_EXISTS,
-''                   E_DIR_FULL, E_DISK_FULL, E_BAD_CHAIN, or a card-level code)
+''                   (E_NOT_MOUNTED, E_INVALID_PARAM for a name that is not a file name,
+''                   E_FILE_EXISTS, E_DIR_FULL when the parent has no free slot,
+''                   E_FILE_NOT_FOUND when the path to the parent does not resolve,
+''                   E_DISK_FULL when the volume has no free cluster for the directory,
+''                   E_BAD_CHAIN for a cyclic parent chain, E_IO_ERROR for a read-back
+''                   mismatch, or a card-level code)
 
   status := send_command(CMD_NEWDIR, name_ptr, 0, 0, 0)
 
@@ -2836,12 +2902,13 @@ PUB deleteFile(name_ptr) : status
 ''   delete its contents first (there is no recursive delete)
 ''
 '' And one protected one:
-'' - a read-only, hidden, system or volume-label entry returns E_FILE_PROTECTED (-48)
+'' - a read-only, hidden or system entry returns E_FILE_PROTECTED (-48)
 ''
 '' *** A PROTECTED ENTRY RETURNS E_FILE_PROTECTED, NEVER E_FILE_NOT_FOUND. *** "No such
 '' file" and "refused" call for opposite responses, so code that treats E_FILE_NOT_FOUND
 '' as "nothing to do" must not see a refusal as that. (Releases before v1.8.0 returned
-'' E_FILE_NOT_FOUND here.)
+'' E_FILE_NOT_FOUND here.) The volume label is the exception: the name search never finds it,
+'' so its name returns E_FILE_NOT_FOUND, as for every other call.
 ''
 '' A file written by a PC with a long name has long-name entries immediately before its short
 '' entry. They are deleted with it: after the short entry is marked deleted, the long-name
@@ -3399,7 +3466,9 @@ PUB fileName() : pName | p_name_83, name_len, ext_len
   pName := p_name_83
 
 PUB fileSize() : size
-'' Return the size of the currently opened file in bytes.
+'' Return the size, in bytes, of the directory entry most recently returned by a listing
+'' (readDirectory(), readDirectoryHandle()) or a lookup -- the same entry fileName() and
+'' attributes() describe. It is not the size of an open file: use fileSizeHandle() for a handle.
 ''
 '' The size is UNSIGNED, as FAT32 stores it: a file of 2 GB or more reads negative as a
 '' signed long. Compare it with the unsigned operators (+<, +>, +<=, +>=).
@@ -3409,7 +3478,9 @@ PUB fileSize() : size
   size := dirEntFileSize(@entry_buffer)
 
 PUB attributes() : attrByte
-'' Return the attribute byte of the currently opened file.
+'' Return the attribute byte of the directory entry most recently returned by a listing
+'' (readDirectory(), readDirectoryHandle()) or a lookup -- the same entry fileName() and
+'' fileSize() describe. It is not the attribute of an open file handle.
 ''
 '' @returns attrByte - FAT attribute byte
 
@@ -3645,8 +3716,10 @@ PUB fatClusterCapacity(fatSctrs) : capacity
     capacity := FAT32_MAX_CLUSTERS
 
 PUB syncDirCache()
-'' Force directory cache invalidation - invalidates the directory sector cache.
-'' The next read will re-fetch from card.
+'' Force directory cache invalidation - invalidates the directory-lookup sector cache
+'' (dir_sec_in_buf). The next lookup or readDirectory() will re-fetch from card.
+'' It does not touch a directory handle's own sector buffer: readDirectoryHandle() keeps
+'' reading from the buffer its handle holds.
 ''
 '' NOT NEEDED AFTER FILE OPERATIONS. Every sector the driver writes drops every cache that
 '' holds that sector, so a lookup after a create, rename, delete or close always sees the
@@ -4286,6 +4359,10 @@ PUB readSectorRaw(sector, p_buffer) : status
 '' all. The size comes from the card's CSD at init; on the rare card whose CSD could not be
 '' read then, or a card of exactly 2 TB, the size is not known and the card's own refusal is
 '' all there is. A read that does not return SUCCESS leaves p_buffer as it was given.
+''
+'' The sector is always read from the card, so it holds only what has reached the card: data
+'' a write handle has buffered but not flushed is not in it until syncHandle(), sync() or
+'' closeFileHandle() has written it.
 ''
 '' @param sector - Absolute LBA sector number
 '' @param p_buffer - Pointer to 512-byte buffer to receive data
@@ -9898,7 +9975,8 @@ PRI recordFlushError(status)
 
 PRI do_sync_all() : status | idx, sync_status
 ' Sync all open write handles - flushes all write handles to disk.
-' Called by unmount() to ensure all data is written before stopping.
+' Called by syncAllHandles(), by sync() and by unmount(), so every handle's data and entry
+' are on the card before they return.
 '
 ' Continues syncing remaining handles even if one fails so as much data as
 ' possible reaches disk; reports the first failure encountered.
@@ -12817,7 +12895,7 @@ PRI readNextSector(buf_type) : status | cluster, contents, rd_status
 PRI updateFSInfo() : bSuccess | pFSI, wr_status, rd_status, mark_was_pending
 ' Update FSInfo sector with current free cluster count.
 ' Uses cached fsi_free_count (tracked incrementally during alloc/delete).
-' Called by unmount() to ensure other OSes see correct free space.
+' Called by unmount(), by sync() and by the idle flush, so other OSes see correct free space.
 '
 ' A FALSE return alone does not mean failure -- "there was nothing to update" and
 ' "the update failed" are different outcomes. The companion field fsinfo_error

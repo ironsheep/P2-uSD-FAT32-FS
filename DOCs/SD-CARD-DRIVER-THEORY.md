@@ -405,8 +405,8 @@ Three 512-byte shared buffers serve the worker cog's internal operations:
 
 | Buffer | Cache Variable | Purpose |
 |--------|---------------|---------|
-| `buf` (512 bytes) | `sec_in_buf` | General data sector I/O |
-| `dir_buf` (512 bytes) | `dir_sec_in_buf` | Directory sector reads |
+| `buf` (512 bytes) | `sec_in_buf` | General data sector I/O, including the sectors `readDirectoryHandle()` lists (each is read through `buf` and copied into the directory handle's own buffer) |
+| `dir_buf` (512 bytes) | `dir_sec_in_buf` | Directory sector reads: name lookups, `readDirectory()`, and the directory-entry updates |
 | `fat_buf` (512 bytes) | `fat_sec_in_buf` | FAT table reads/writes |
 
 Additionally, `entry_buffer` (32 bytes) holds the most recently read directory entry.
@@ -1185,7 +1185,7 @@ The driver uses a next-fit allocator rather than first-fit. After each allocatio
 
 ### FSInfo Tracking
 
-The driver maintains `fsi_free_count` and `fsi_nxt_free` incrementally during operation (rather than scanning the entire FAT). Both are persisted to the FSInfo sector at unmount.
+The driver maintains `fsi_free_count` and `fsi_nxt_free` incrementally during operation (rather than scanning the entire FAT). Both are persisted to the FSInfo sector at unmount, by `sync()`, and by the idle flush once it has synced the dirty handles (see *Auto-Flush on Idle*).
 
 ## Write Path — Follow or Allocate
 
@@ -1220,14 +1220,14 @@ The same rule covers the first cluster a directory entry names. A file whose ent
 
 ### Metadata-region guard
 
-At the top of the write loop the driver refuses to write any sector below `root_sec`:
+At the top of the write loop the driver refuses to write any sector below `data_sec`:
 
 ```spin2
-if h_sector[handle] < root_sec
+if h_sector[handle] +< data_sec
   ' REFUSING metadata-region write -> report E_BAD_CHAIN
 ```
 
-File data always lives at or after `root_sec` (the first data cluster maps to `root_sec`). A target below it means the chain walk has gone wrong and landed in the FAT, VBR, or reserved region. This is a correct-by-construction backstop: it must **never** fire during a passing run, and if it does it stops before corrupting filesystem metadata. It reports `E_BAD_CHAIN` — as the return value if nothing had been accepted yet, otherwise as the bytes written so far with the reason in `handleError()`. Its firing is treated as a real defect, not a recoverable condition.
+File data always lives at or after `data_sec`, the first sector of cluster 2. (That is not `root_sec` when the root directory is not cluster 2: a file's clusters may then lie below the root directory's.) A target below `data_sec` means the chain walk has gone wrong and landed in the FAT, VBR, or reserved region. This is a correct-by-construction backstop: it must **never** fire during a passing run, and if it does it stops before corrupting filesystem metadata. It reports `E_BAD_CHAIN` — as the return value if nothing had been accepted yet, otherwise as the bytes written so far with the reason in `handleError()`. Its firing is treated as a real defect, not a recoverable condition.
 
 ### Why a zero-byte return is reserved for "nothing to do"
 
@@ -1239,13 +1239,15 @@ So every zero-byte failure exit returns its error code instead. `readHandle()` r
 
 ## Auto-Flush on Idle
 
-The worker cog monitors idle time between commands. When no command arrives for 200ms (`IDLE_FLUSH_MS`), the worker scans all handles for dirty buffers and flushes them to disk:
+The worker cog monitors idle time between commands. When no command arrives for 200ms (`IDLE_FLUSH_MS`), the worker scans all handle slots for a dirty buffer or a directory entry that is out of date, and syncs each one it finds:
 
 1. Worker polls `pb_cmd` in its main loop
 2. Between polls, a clock counter tracks elapsed idle time
 3. If `(getct() - idle_timer) >= idle_flush_clocks` and no command pending:
-   - Scan all handles for `HF_DIRTY` flag
-   - For each dirty handle: write the sector buffer to disk, update the directory entry with the current file size and timestamp, clear `HF_DIRTY`
+   - Scan all handles for the `HF_DIRTY` or `HF_DIRSTALE` flag (a pending sector buffer, or a directory entry that still owes an update)
+   - For each such handle (`do_sync_h`): write the sector buffer to disk if dirty, then, for a write handle, update the directory entry with the current size, start cluster and modification time and set the archive bit; clear `HF_DIRTY` and `HF_DIRSTALE`
+   - A command arriving between handles cuts the scan short
+   - If the scan was not cut short, update the FSInfo sector (`updateFSInfo()`) with the cached free-cluster count and next-free hint
 4. Reset the idle timer after flush or after any command completes
 
 This ensures data reaches the card even if the application forgets to call `syncHandle()` or `closeFileHandle()`. The 200ms threshold is short enough for data safety but long enough that it doesn't interfere with normal write bursts.

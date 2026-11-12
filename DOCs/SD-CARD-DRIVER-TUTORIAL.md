@@ -322,6 +322,8 @@ PUB readDirectory(entry) : result
 
 This function iterates through entries in the current directory. Call it with entry index 0, 1, 2, etc. to get successive entries. Returns a pointer to the internal entry buffer, or 0 when no more entries exist.
 
+**What a listing returns:** entries come in directory order, the order they are stored on the card. Deleted entries, long-name (LFN) entries and hidden, system and volume-label entries are skipped. Every other entry is returned, including the `.` and `..` entries that a subdirectory holds (the root has neither), so a loop that lists a subdirectory sees them too. `readDirectoryHandle()` (below) lists the same entries in the same order.
+
 **Getting Entry Information:**
 
 After `readDirectory()` returns successfully, use these methods:
@@ -720,15 +722,19 @@ PUB readFileHeader() | handle
 
 **Random Access Read:**
 ```spin2
-PUB readRecordAt(record_num) | handle, record[16]
-  ' Assuming 64-byte records
+PUB readRecordAt(record_num, p_record) : status | handle
+  ' Assuming 64-byte records; p_record points at a 64-byte buffer the caller owns
+  ' Returns the 64 bytes read, or a negative error code
   handle := sd.openFileRead(string("DATABASE.DAT"))
-  if handle >= 0
-    sd.seekHandle(handle, record_num * 64)
-    sd.readHandle(handle, @record, 64)
-    sd.closeFileHandle(handle)
-  return @record
+  if handle < 0
+    return handle
+  status := sd.seekHandle(handle, record_num * 64)
+  if status == sd.SUCCESS
+    status := sd.readHandle(handle, p_record, 64)
+  sd.closeFileHandle(handle)
 ```
+
+The caller supplies the buffer, so the data is still there after the method returns (a local array is gone once its method returns). A short count from `readHandle()` means a read failure or a record cut short by the end of the file; `handleError()` tells them apart.
 
 ---
 
@@ -850,7 +856,7 @@ else
 PUB rename(old_name, new_name) : status
 ```
 
-Renames a file or directory within the current directory. Both names are simple filenames (not paths). Returns `SUCCESS` (0) on success, a negative error code on failure: for example `E_FILE_NOT_FOUND` if the source doesn't exist, or `E_FILE_EXISTS` if the destination name is already in use.
+Renames a file or directory, and never moves it out of its directory. `old_name` may be a path (a plain name is looked up in the current directory), and the entry is renamed where it is found. Of `new_name` only the last component counts, so `rename("SUB/OLD.TXT", "NEW.TXT")` and `rename("SUB/OLD.TXT", "ELSE/NEW.TXT")` both leave `NEW.TXT` in `SUB`; use `moveFile()` to change directory. The new name must be an 8.3 name (see the naming rules above). A file or directory with an open handle, and a read-only entry, are refused (`E_FILE_OPEN`, `E_FILE_PROTECTED`). Returns `SUCCESS` (0) on success, a negative error code on failure: for example `E_FILE_NOT_FOUND` if the source doesn't exist, or `E_FILE_EXISTS` if the destination name is already in use.
 
 ```spin2
 if sd.rename(@"DRAFT.TXT", @"FINAL.TXT") <> sd.SUCCESS
@@ -1137,7 +1143,7 @@ PUB write_firmware_image(p_data, data_size) | handle, written
 
 `createFileContiguous()` finds a contiguous run of free clusters large enough for the specified size, allocates the entire chain upfront, and returns a write handle. Subsequent `writeHandle()` calls fill the pre-allocated space without ever calling the allocator — guaranteed no fragmentation.
 
-If the pre-allocated space is exhausted (caller writes more than `file_size` bytes), `writeHandle()` returns 0 bytes written, similar to disk-full behavior.
+If the pre-allocated space is exhausted (caller writes more than `file_size` bytes), `writeHandle()` accepts the bytes that fit in the reservation and stops. A write that cannot place any byte returns `E_NO_CONTIGUOUS_SPACE`, and a short count has `E_NO_CONTIGUOUS_SPACE` in `handleError()`. The driver does not grow a contiguous file past its reservation.
 
 ### API Reference
 

@@ -169,7 +169,7 @@ The default configuration uses base pin 56 (P2 Edge Module), giving pins P58-P61
 
 ## Regression Tests
 
-The regression test suite (635 tests across 30 test files) is included in `src/regression-tests/`. Each test compiles with pnut-ts and runs on P2 hardware, producing pass/fail results via debug output. Every suite runs its tests on cog 1 under a cog-0 observer, with the driver worker on cog 2 and a bus-monitor cog (idle unless armed) on cog 7, and every suite moves the debugger's receive pin to P44, so P44 must be free on your board. The suite shape is in `src/regression-tests/README.md`.
+The regression test suite (635 tests across 30 test files) is included in `src/regression-tests/`. Each test compiles with pnut-ts and runs on P2 hardware, producing pass/fail results via debug output. Every suite runs its tests on cog 1 under a cog-0 observer, with the driver worker on cog 2 and a bus-monitor cog (idle unless armed) on cog 7, and every suite moves the debugger's receive pin to P54, so P54 must be free on your board. The suite shape is in `src/regression-tests/README.md`.
 
 ## License
 
