@@ -50,7 +50,7 @@ CON
 
 PUB main() | handle, buf[128], bytes_read
   ' Mount the card
-  if not sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+  if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) < 0
     debug("Mount failed!")
     return
 
@@ -223,7 +223,7 @@ CON
   SD_MISO = SD_BASE + 2
 
 PUB setup()
-  if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+  if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
     debug("Card mounted successfully")
     debug("Volume: ", zstr(sd.volumeLabel()))
   else
@@ -308,7 +308,7 @@ PUB newDirectory(name_ptr) : result
 **Example:**
 ```spin2
 ' Create a new directory in current location
-if sd.newDirectory(string("BACKUP"))
+if sd.newDirectory(string("BACKUP")) == sd.SUCCESS
   debug("Directory created")
 else
   debug("Failed - may already exist")
@@ -437,7 +437,7 @@ if handle >= 0
 ### Check if Directory Exists
 
 ```spin2
-if sd.changeDirectory(string("LOGS"))
+if sd.changeDirectory(string("LOGS")) == sd.SUCCESS
   debug("LOGS directory exists")
   sd.changeDirectory(string(".."))          ' Go back up
 else
@@ -832,13 +832,13 @@ debug("Time: ", udec(hour), ":", udec(minute), ":", udec(second))
 ### Deleting Files
 
 ```spin2
-PUB deleteFile(name_ptr) : result
+PUB deleteFile(name_ptr) : status
 ```
 
-Deletes the named file from the current directory. Returns `true` on success, `false` on failure. The file must not be open. Use `sd.error()` to retrieve the error code on failure.
+Deletes the named file from the current directory. Returns `SUCCESS` (0) on success, a negative error code on failure. The file must not be open. `sd.error()` returns the same code.
 
 ```spin2
-if sd.deleteFile(@"OLD_DATA.TXT")
+if sd.deleteFile(@"OLD_DATA.TXT") == sd.SUCCESS
     debug("File deleted")
 else
     debug("Delete failed, error: ", sdec(sd.error()))
@@ -847,13 +847,13 @@ else
 ### Renaming Files and Directories
 
 ```spin2
-PUB rename(old_name, new_name) : result
+PUB rename(old_name, new_name) : status
 ```
 
-Renames a file or directory within the current directory. Both names are simple filenames (not paths). Returns `true` on success, `false` on failure. Fails with `E_FILE_NOT_FOUND` if the source doesn't exist, or `E_FILE_EXISTS` if the destination name is already in use.
+Renames a file or directory within the current directory. Both names are simple filenames (not paths). Returns `SUCCESS` (0) on success, a negative error code on failure: for example `E_FILE_NOT_FOUND` if the source doesn't exist, or `E_FILE_EXISTS` if the destination name is already in use.
 
 ```spin2
-if not sd.rename(@"DRAFT.TXT", @"FINAL.TXT")
+if sd.rename(@"DRAFT.TXT", @"FINAL.TXT") <> sd.SUCCESS
   debug("Rename failed: ", sdec(sd.error()))
 ```
 
@@ -1213,7 +1213,7 @@ Returns the error code from the most recent operation. Thread-safe (each cog has
 
 ```spin2
 PUB safeFileOperation() | handle
-  if not sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+  if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) < 0
     case sd.error()
       sd.E_TIMEOUT:
         debug("Card not inserted or not responding")
@@ -1254,7 +1254,7 @@ VAR
   byte line_buffer[MAX_LINE]
 
 PUB readConfig() | handle, charIdx, ch
-  if not sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+  if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) < 0
     return false
 
   handle := sd.openFileRead(string("CONFIG.INI"))
@@ -1300,14 +1300,14 @@ VAR
   long log_handle
 
 PUB startLogging() | handle
-  if not sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+  if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) < 0
     return false
 
   ' Set timestamp
   sd.setDate(2026, 2, 3, 12, 0, 0)
 
   ' Create logs directory if needed
-  if not sd.changeDirectory(string("LOGS"))
+  if sd.changeDirectory(string("LOGS")) <> sd.SUCCESS
     sd.newDirectory(string("LOGS"))
     sd.changeDirectory(string("LOGS"))
 
@@ -1365,7 +1365,7 @@ OBJ
   sd : "micro_sd_fat32_fs"
 
 PUB readRecord(filename, record_num, p_dest) : success | handle, size
-  if not sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+  if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) < 0
     return false
 
   handle := sd.openFileRead(filename)
@@ -1390,7 +1390,7 @@ PUB readRecord(filename, record_num, p_dest) : success | handle, size
   return true
 
 PUB appendRecord(filename, p_src) : success | handle
-  if not sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+  if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) < 0
     return false
 
   ' Try to open existing (appends), or create new

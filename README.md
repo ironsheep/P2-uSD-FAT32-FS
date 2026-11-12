@@ -85,7 +85,7 @@ CON
 
 PUB main() | handle, buffer[128], bytes_read
     ' Mount the SD card
-    if not sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) < 0
         debug("Mount failed!")
         return
 
