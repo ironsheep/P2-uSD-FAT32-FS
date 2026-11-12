@@ -219,8 +219,11 @@ PUB data_logger() | handle, status, bytes
     repeat
         acquire_sensor_data()
 
-        ' Start the write — returns immediately
-        sd.startWriteHandle(handle, @sensor_buf, 512)
+        ' Start the write — returns immediately; a failed start leaves nothing to wait for
+        status := sd.startWriteHandle(handle, @sensor_buf, 512)
+        if status < 0
+            report_error(status)
+            next
 
         ' Cog keeps running at full 320 MHz while SD card writes
         repeat

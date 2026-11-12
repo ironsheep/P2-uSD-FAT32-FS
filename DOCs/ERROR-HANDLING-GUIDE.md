@@ -466,9 +466,10 @@ The operation **belongs to the cog that started it**. Only that cog may collect 
 `E_NO_ASYNC_OP` and changes nothing. `isComplete()` reports `FALSE` in a cog that does not
 own the operation — that cog has none.
 
-The async calls release the API lock as their last act, so a cog collecting a result it
-does not own would release a lock it never held, freeing the driver out from under the cog
-that did.
+The async calls release the API lock as their last act, and only the cog holding a lock can
+release it. A cog collecting a result it does not own would mark the operation collected
+while its release did nothing, so the owner would keep the lock with no call left that
+releases it, and every other cog would wait for ever.
 
 ---
 

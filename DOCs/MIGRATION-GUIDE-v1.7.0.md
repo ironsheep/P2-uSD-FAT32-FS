@@ -275,8 +275,10 @@ as a complete file. See the guide for the checked form of the loop.
 did not start the operation, and `isComplete()` reports `FALSE` there.
 
 **This rejects only calls that were already incorrect.** Those methods release the API lock
-as their last act, so a cog collecting a result it did not own was releasing a lock it never
-held, freeing the driver out from under the cog that did. No correct consumer is affected.
+as their last act, and only the cog holding a lock can release it. A cog collecting a
+result it did not own marked the operation collected while its release did nothing, leaving
+the owner holding the lock with no call left that releases it. No correct consumer is
+affected.
 
 ---
 

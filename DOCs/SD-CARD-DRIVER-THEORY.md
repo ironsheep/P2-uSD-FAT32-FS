@@ -1328,7 +1328,7 @@ The async API reuses the existing command protocol but skips the `WAITATN` sleep
 - A **blocking** API call (`readHandle()`, `closeFileHandle()`, `unmount()`, ...) from the cog that owns the in-flight operation returns `E_ASYNC_BUSY` instead of deadlocking on the non-re-entrant lock; collect or cancel first
 - Only the cog that started the operation may collect or cancel it (`E_NO_ASYNC_OP` for any other cog)
 - The caller must not modify the data buffer while the async write is in progress
-- `SD_INCLUDE_ASYNC` is not part of `SD_INCLUDE_ALL` -- it must be enabled separately
+- `SD_INCLUDE_ALL` includes `SD_INCLUDE_ASYNC`; a build that wants async without the rest defines `SD_INCLUDE_ASYNC` alone
 
 ## Exported STRUCT Types
 

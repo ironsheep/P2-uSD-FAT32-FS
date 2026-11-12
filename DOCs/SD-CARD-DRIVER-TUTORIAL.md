@@ -981,8 +981,9 @@ with `getResult()` or drop it with `cancelAsync()`; another cog calling either g
 does not own the operation — that cog has none.
 
 This matters more than it looks. The async calls release the API lock as their last act,
-so a cog collecting a result it does not own would release a lock it never held, freeing
-the driver out from under the cog that did.
+and only the cog holding a lock can release it. A cog collecting a result it does not own
+would mark the operation collected while its release did nothing, so the owner would keep
+the lock with no call left that releases it, and every other cog would wait for ever.
 
 ### Error Codes
 
