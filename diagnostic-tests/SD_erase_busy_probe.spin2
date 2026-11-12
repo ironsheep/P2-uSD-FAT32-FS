@@ -1,0 +1,2005 @@
+{Spin2_v49}
+'' =================================================================================================
+''
+''   File....... SD_erase_busy_probe.spin2
+''   Purpose.... Measure whether the card is still busy after debugEraseBlock() returns
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... NOV 2026
+''   Updated.... 12 NOV 2026
+''
+'' =================================================================================================
+''
+'' THE VISIT'S FIRST STEP IS THE DRY RUN. It writes nothing and erases nothing, and it proves the bus
+'' instrument (the recorder, the decoder's alignment and the lane check) before anything destructive
+'' is sent:
+''
+''     cd tools && ./run_test.sh ../diagnostic-tests/SD_erase_busy_probe.spin2 -D ERASE_DRY_RUN -t 60
+''
+'' It reads the CID, refuses a card that must never be written (an unknown card may run, because
+'' nothing is written), then repeats the idle CMD13 proof DRY_PROOFS times (recorder, CMD13, freeze,
+'' wire decode, comparison with the driver, both-levels lane check) and dumps the first frame's MISO
+'' samples. It then runs the two read-only steps of the full run, readEraseGeometry() (the SD Status
+'' and the SCR) and chooseEraseBlock() (reads the MBR, the boot sector and one FAT sector into RAM
+'' buffers, and writes nothing to the card), and prints what they found and the run plan. It seeds
+'' nothing and sends no erase. The lines after those, in this order:
+''
+''   1. the verdict line, `  instrument ok on the idle frame; no post-erase frame was compared (...)`
+''      when the instrument holds, or `  instrument BROKEN: <why>` when it does not, or
+''      `  instrument not exercised: ...` when the run stopped before an idle frame was proven
+''   2. `  DRY RUN: idle proofs that held N of 3; nothing was written or erased`
+''   3. when the run stopped early, `  the run stopped ...: <reason>`
+''   4. the scored test `The bus instrument's known answers hold`, then the closing calls' scored test
+''
+'' Send the full run only after that verdict reads ok.
+''
+'' THE FULL RUN, after the dry run held:
+''
+''     cd tools && ./run_test.sh ../diagnostic-tests/SD_erase_busy_probe.spin2 -t 220
+''
+'' RUNNER TIMEOUT: the full run needs `-t 220`. The run is bounded: a busy-wait window of at most
+'' ERASE_WAIT_CAP_MS per iteration, ITERATIONS iterations, one grace period of IDLE_GRACE_MS after
+'' a window that ended without an idle reading, and RUN_OVERHEAD_S for start-up and the closing
+'' calls. The program prints the timeout its own card needs when it knows the card's erase timeout,
+'' and a line saying so when it does not.
+''
+'' A CARD THAT IS NOT IN THE CARD TABLE (cards.findCard() gives CARD_UNKNOWN) is refused by the full
+'' run as a scored setup failure with nothing written; the dry run may run on it.
+''
+'' WHAT IT DOES
+''
+'' debugEraseBlock() sends CMD32, CMD33 and CMD38, then clocks the bus until a byte reads $FF and
+'' returns. The driver raises CS after CMD38's R1 (CMD38 is not one of the commands cmd() leaves
+'' selected), so that clocking runs with the card deselected. The SD Physical Layer spec says of a
+'' busy card that is deselected during write programming that it releases DataOut and goes on
+'' programming, and that a card reselected before it finishes forces DataOut low and rejects all
+'' commands (7.2.4, Part1PhysicalLayer.txt :27717-27719). For erase it says the card holds DataOut
+'' low while it is busy (7.2.5, :27724-27728) and says nothing about a deselected one. So what MISO
+'' reads during the deselected clocks is up to the board, and the driver puts no pull-up on that pin. If a byte reads $FF at once, busy or not, the erase may
+'' still be running when the call returns, and the next command that selects the card meets a card
+'' that drives DataOut low and rejects commands. This program measures that against the driver as
+'' it is, and decodes MISO over the CMD38 busy-loop clocks to show what the bus did there.
+''
+'' Per iteration, in RAW mode (initCardOnly(), never mount()), on one erase block of free
+'' clusters, with no file and no write to any FAT or FSInfo sector:
+''
+''   1. seed     write a nonce pattern into one sector of the block, read it back, require it
+''   2. idle     start the bus recorder (cog 7), testCMD13(), freeze the recorder. The wire frame
+''               is decoded first and must agree with the driver's capture; it must show both
+''               levels (see KNOWN ANSWERS); byte 0 of getLastCMD13PreCapture() must be $FF, the
+''               known answer of an idle card. A byte 0 other than $FF on which wire and driver
+''               agree is a fact about the card: it is printed as a RESULT, and the run stops
+''               without erasing
+''   3. erase    start the recorder again, call debugEraseBlock(), then at once testCMD13() and
+''               keep that CMD13's capture; freeze the recorder
+''   4. poll     repeat testCMD13() and byte 0, with getms() times, until an answered CMD13 reads
+''               $FF or the busy-wait window passes. Nothing is printed between the erase's return
+''               and the end of the polls. Then print the erase's status and duration, the first
+''               byte and whether it was answered, the polls, the ms until $FF and a histogram of
+''               the byte values seen (a poll that got no answer is counted as `no-answer`)
+''   5. read     read the seeded sector raw: its status, and its bytes only on SUCCESS (the
+''               buffer is filled with a sentinel first, so a failed read prints nothing stale),
+''               what the SCR says erased data reads as, and what the sector holds
+''   6. wire     decode the frozen recorder's newest CS fall (the first CMD13 after the erase), print
+''               MISO's level across its first byte, compare the whole frame with the driver's
+''               capture, and decode the CMD38 transaction and the deselected clocks before it.
+''               When that CMD13 got no answer it held CS low for up to 100 ms, so its CS fall has
+''               left the 1.5 ms ring: the wire is then not compared, and a line says so (this is
+''               a result, not a fault). The iteration's RESULT line is printed after this step.
+''               When the erase failed, the transaction before the CMD13 in the ring is decoded
+''               too but is not CMD38's by assumption (MOSI byte 1 names it), and that frame is not
+''               counted in the frames that agreed
+''
+'' THE PREDICTION UNDER TEST (printed at the start): after debugEraseBlock() returns the card is
+'' busy. The first CMD13's byte 0 is $00 for a time, then $FF, and the raw read after it
+'' succeeds. It is refuted by $FF at once while reads still fail with -3.
+''
+'' THE VERDICT PHRASES are exact. Each iteration's RESULT line is printed after that iteration's wire
+'' comparison, and ends with one clause: `; wire: agreed`, `; wire: disagreed` or
+'' `; wire: not compared (<why>)`. A disagreement does not drop the RESULT: the instrument verdict
+'' goes BROKEN as well. Each iteration's RESULT line is one of:
+''
+''   `RESULT: prediction holds:` only when the first post-erase CMD13 was answered with byte 0
+''       exactly $00, a later answered CMD13 read $FF, and the raw read of the seeded sector
+''       returned SUCCESS.
+''   `RESULT: prediction REFUTED:` only when the first post-erase CMD13 was answered with byte 0
+''       exactly $FF and the raw read failed with exactly E_BAD_RESPONSE (-3).
+''   `RESULT: inconclusive:` for every other combination, with every value: the first byte 0 and
+''       whether it was answered, pre[0..5], the ms to idle (-1 when none) and the read status.
+''       When no poll in the window got an answer the line before it says `no poll got an answer`,
+''       never `busy`.
+''   `RESULT: debugEraseBlock() did not run to completion:` for any erase status but SUCCESS, and
+''       `RESULT: card fact:` for an idle frame whose byte 0 was not $FF (it says whether the lane was
+''       proven on that frame, and ends with the same wire clause).
+''
+'' THE OUTCOMES. A run ends in one of three kinds of outcome, and only the first is "instrument
+'' BROKEN":
+''
+''   (a) an instrument fault: the probe's own known answers failed. The wire and the driver
+''       disagree on a compared byte; the recorder did not start or freeze; no CS fall or no CMD13
+''       frame was found; the idle frame did not show both levels on MISO. It sets the verdict
+''       line and fails the scored test `the bus instrument's known answers hold`, and stops the
+''       run.
+''   (b) the measured result, printed as a `RESULT:` line and never as BROKEN: the phrases above.
+''       A refuted prediction, a failed erase, a raw read that failed and a window that ended
+''       without an idle reading stop the run: nothing is written to the card after them.
+''   (c) a card or driver fault outside the measurement: the seed sector could not be written or
+''       read back, the idle CMD13 got no answer, or the card was not idle before an erase after
+''       the first. Each is a scored setup failure, and stops the run.
+''
+'' WHAT BYTE 0 IS. testCMD13() is a worker command (CMD_TEST_CMD13) that runs do_test_cmd13(), which
+'' calls sendCmd13Transaction(). That routine clocks two bytes with CS high, lowers CS, and in a
+'' build with SD_INCLUDE_DEBUG stores the MISO byte received while it sends the CMD13 command
+'' byte: cmd13_pre_capture[0] (the array is first filled with $FF). getLastCMD13PreCapture() copies
+'' that array. So byte 0 is what the card drove during the first eight clocks after CS fell. A
+'' card reselected while it is busy holds DataOut low, so it is $00; an idle card gives $FF. A
+'' byte whose receive expired is stored as $FF in that array, and the wire view of the same
+'' clocks shows what MISO really did. testCMD13() does not go through cmd(), so
+'' getCmdPreselectByte() says nothing about it. An R2 of $0000 does not tell a busy card from an
+'' idle one (a busy card gives R1 $00 and status $00 too), so R2 is not printed as a reading. The
+'' probe keeps two things for every CMD13: byte 0 and an answered flag (an R1 arrived: testCMD13()
+'' did not return $FFFF). When no R1 arrived, pre[0..5] are still real bytes, the ones the card
+'' drove while the command went out, so they are printed; only the capture after them is empty.
+'' The build flags the capture needs are SD_INCLUDE_RAW (testCMD13, the raw sector calls) and
+'' SD_INCLUDE_DEBUG (the capture); SD_INCLUDE_ALL gives both.
+''
+'' WIRE BYTE AND CAPTURE BYTE. Wire byte k of a CMD13 frame is the byte formed from the SCK rising
+'' edges 8k+1 to 8k+8 after the CS fall. sendCmd13Transaction() clocks, in this order after
+'' pinl(cs):
+''   k = 0..5    the six command-frame bytes ($4D, four $00 argument bytes, the CRC byte). What the
+''               card drove during them is cmd13_pre_capture[0..5], so wire byte k is
+''               getLastCMD13PreCapture()[k]. Element 6 of that copy is $FF always and is not on
+''               the wire.
+''   k = 6..13   the bytes clocked with $FF out while R1 is awaited and the bytes after it, up to
+''               eight in all: wire byte 6 + i is cmd13_capture[i], that is
+''               getLastCMD13Capture()[i]. R1 is the first of them with bit 7 clear, at element
+''               count - 1, where count is the number getLastCMD13Capture() returns. The elements
+''               after R1 are the STATUS byte and filler. When R1 is element 7 the STATUS byte is
+''               wire byte 14 and is not in the capture.
+'' The probe compares wire bytes 0..13 with those 14 elements.
+''
+'' THE KNOWN ANSWERS, and the verdict. The idle answer is step 2 above. The busy answer comes from a
+'' receiver that is not the driver's: the on-chip bus monitor (isp_bus_monitor, run as a flight
+'' recorder on cog 7) samples MISO, MOSI, SCK and CS independently. The decode finds the newest CS
+'' fall in the frozen ring, forms the bytes after it one bit per SCK rising edge (MISO at the
+'' sample that first shows SCK high, S1, and at S1-1 and S1+1), and requires that the frame it
+'' found is a CMD13 (MOSI byte 0 is $4D). A wire byte agrees with the driver's byte when it equals
+'' it at any of S1-1, S1 or S1+1, so a card that changes level inside a byte does not read as a
+'' disagreement; all three are printed. Every one of the 14 bytes must agree. A lane stuck high
+'' agrees with an idle card and a lane stuck low agrees with a busy one, so agreement alone does not
+'' prove the lane. The lane counts as proven by the idle frame of step 2: a frame whose wire
+'' bytes, at S1, hold both a one bit and a zero bit (an idle card gives $FF NCR bytes and an R1 of
+'' $00), agreeing on all 14 bytes with a driver that read byte 0 as $FF. A post-erase frame that is
+'' all $00 (a card busy throughout) is compared the same way, and its $FF side is the idle frame's.
+'' At the end one line is printed: `instrument ok` when the lane was proven and nothing disagreed,
+'' else `instrument BROKEN: <why>`. The ok line says how many post-erase frames were compared and
+'' agreed (`... and N post-erase frames agreed`); when N is 0 it reads `instrument ok on the idle
+'' frame; no post-erase frame was compared`, and the scored test still passes on the idle-frame
+'' proof alone, which is all that was proven. The lane proof uses every decoded byte of the frame, up
+'' to WIRE_MAX of them, not only the 14 that are compared. It is followed by a scored test, and by the number of
+'' iterations in which the byte after the erase was not $FF with wire and driver agreeing, which is
+'' the only count that shows the busy side was seen. An `ok` with that count 0 shows the receivers
+'' agree on $FF and nothing about busy.
+''
+'' WHAT THE CMD38 CLOCKS SHOW. The frozen ring usually holds the CMD38 transaction too. The probe
+'' takes the newest CS rise before the CMD13's fall as CMD38's, the CS fall before it as CMD38's
+'' start, and decodes both: the CS-low bytes (a pre-select byte, the six frame bytes, the R1
+'' polls) and the deselected clocks after the rise (the busy loop's bytes, then testCMD13's own two
+'' dummy bytes). It prints MISO at S1 for each, how many of the deselected bytes read $FF and
+'' $00, and debugEraseBlock()'s duration. If the ring does not hold that transaction (an erase long
+'' enough to push it out, or a segment break) it says so and prints what is held.
+''
+'' THE ERASE BLOCK. debugEraseBlock() erases eraseBlockSectors() sectors from the sector it is
+'' given (CSD SECTOR_SIZE + 1: 128 on an SDHC/SDXC card) and checks no alignment. For SDHC and
+'' SDXC the CSD SECTOR_SIZE field "is not related to erase operation" and the AU is the card's
+'' memory boundary (spec 5.3.3, CSD Version 2.0 field notes), and ERASE_BLK_EN = 1 says the card
+'' erases any run of 512-byte units (Part1PhysicalLayer.txt :22727-22761 and, for the version 2.0
+'' field fixed to 1, :23277), so the card imposes no alignment on this block. The probe aligns its start to a multiple of eraseBlockSectors()
+'' anyway, which is the driver's own erase unit. With AU boundaries taken to start at sector 0
+'' and AU_SIZE a multiple of that unit (every AU size from 64 KB up is), the block then lies
+'' inside one AU; the probe prints the block start modulo the AU. It reads the SD Status (AU_SIZE,
+'' ERASE_SIZE, ERASE_TIMEOUT, ERASE_OFFSET) and the SCR (DATA_STAT_AFTER_ERASE, bit 55) and
+'' prints them; when the AU is larger than the block the erase is a partial-AU erase, which the
+'' spec gives an extra 250 ms (500 ms when the start and end are in the same AU) on top of a
+'' timeout of at least 1 s (spec 4.14.1 and 4.14.2).
+'' The block is found like the CRC suite finds its scratch sector: utils.scratchRegion() picks
+'' the highest whole clusters of the data area, 2 * eraseBlockSectors() - 1 sectors of them, which
+'' always contain one aligned block; every FAT1 cell of the region must read free. Nothing
+'' outside the block is written; the one sector written inside it is the seed.
+''
+'' A CARD THAT MUST NEVER BE FORMATTED is never written or erased. When cards.neverFormat() is TRUE
+'' for the CID, the probe scores a setup failure that says why and goes to its normal closing
+'' calls; it reads the CID and nothing else of the card. The dry run applies the same refusal.
+''
+'' THE BUSY-WAIT WINDOW. The polls after the erase run for the card's own bound when the SD Status
+'' gives one: ERASE_OFFSET + ERASE_TIMEOUT * (AUs in the block) / ERASE_SIZE seconds (spec 4.14,
+'' equation 9; ERASE_TIMEOUT is up to 63 s and ERASE_OFFSET up to 3 s), plus the 500 ms the spec
+'' gives a partial-AU erase and a margin of WINDOW_MARGIN_MS, but not less than ERASE_WAIT_MS and
+'' not more than ERASE_WAIT_CAP_MS. When the card gives no ERASE_TIMEOUT the window is
+'' ERASE_WAIT_MS and the start-up lines say it may be short; when the card's bound is above the cap
+'' they say the window is the cap.
+''
+'' ITERATIONS use the same block each time. A fresh block would need more free clusters and a
+'' second FAT check; the same block is reseeded before every erase, so each erase has data to
+'' erase and the iterations differ only in time and in the card's own state.
+''
+'' CLEAN-UP. Nothing re-initialises the card: initCardOnly() runs once, first. The raw read of the
+'' seed sector runs only after an answered CMD13 read $FF. After a poll window that ended without
+'' an idle reading, the probe keeps polling (up to IDLE_GRACE_MS) before the closing calls, so
+'' stop()'s CMD59 does not meet a card that is still busy. stop() is scored, as the suite template
+'' has it. When the grace period too ended without an idle reading, a warning line is printed
+'' before stop(): the CMD59 inside stop() reaches a card that may be busy, and the card's CRC state
+'' after it is unknown.
+''
+'' WHAT IT PRINTS. Lines starting `  [iter N]` for each iteration, the geometry lines, the wire
+'' lines starting `  [wire]` (with the raw MISO samples as dbgMemDump rows: one bit per sample,
+'' most significant bit first, the first sample being the one RAW_PRE_SAMPLES before the CS fall;
+'' one sample per two sysclks, so 160 million per second at 320 MHz), the `RESULT:` lines and the
+'' verdict. The dump window runs from RAW_PRE_SAMPLES before the CS fall to the held index of the
+'' last SCK rising edge the frame decode saw, plus RAW_TAIL_SAMPLES, and is capped at
+'' RAW_WIN_SAMPLES = 16384 samples = 2048 bytes; its heading says when the cap cut it. A CMD13
+'' frame of 14 bytes is 112 SCK periods; at the 7 samples per SCK period of 320 MHz that is 784
+'' samples of clocking, plus the gaps the driver leaves between its byte transfers, which no
+'' measurement here gives for this command. The nearest measured gaps are in
+'' DOCs/Research/SD-EDGE-MEASUREMENT-RECORD.md (350 MHz, one sample per sysclk there): the
+'' statements between a command and a data burst, 1 785 samples (R6), and after a burst, 2 044
+'' samples (R12), which are about 890 and 1 020 of this recorder's samples at 320 MHz. A gap of that
+'' size after each of 14 bytes would take about 14 000 samples, so the cap is set above that and the
+'' window follows the decode rather than a fixed length. Where a line carries both tallies and
+'' per-byte detail, the tallies come first, so a truncated line loses detail, not counts.
+''
+'' Build: SD_INCLUDE_ALL, SD_INCLUDE_TEST_HOOKS (debugEraseBlock) and SD_INCLUDE_STACK_CHECK. The
+'' monitor's recorder needs BUS_RECORDER, which this file exports. The monitor watches the Edge
+'' module socket only, so a build with -D SD_PINS_EXTERNAL measures the driver's byte and has no
+'' wire view (the verdict is then BROKEN). The full run in such a build refuses before any seed
+'' write or erase, with the stop reason printed, so nothing is written; the dry run goes on. DEBUG_PIN_RX is P54 because the monitor's SCK lane is
+'' P63, the debugger's default receive pin.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' Per-cog debug-INTERRUPT enable, one bit per cog. The printing cogs are the observer
+     ' (cog 0) and the probe (cog 1); the driver's worker (cog 2) is never in the mask.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin moves off P63, which is the bus monitor's SCK lane. P54 must
+     ' be free on the board.
+     DEBUG_PIN_RX    = 54
+
+     ' SD card pin assignments
+     ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
+     ' to use the external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+     WIRE_AVAILABLE = 0                                                         ' the monitor watches the Edge socket only
+#else
+     SD_CS   = 60
+     SD_MOSI = 59
+     SD_MISO = 58
+     SD_SCK  = 61
+     WIRE_AVAILABLE = 1
+#endif
+     BUFFER_SIZE = 512
+
+     ' Erase-and-poll rounds on the one block
+     ITERATIONS = 3
+
+     ' The busy-wait window after the erase: its floor (also the window when the card gives no
+     ' ERASE_TIMEOUT), its ceiling, and what is added to the card's own bound
+     ERASE_WAIT_MS = 5_000
+     ERASE_WAIT_CAP_MS = 40_000
+     PARTIAL_AU_EXTRA_MS = 500
+     WINDOW_MARGIN_MS = 1_000
+
+     ' How long the closing gate may keep polling a card that still reads busy
+     IDLE_GRACE_MS = 30_000
+
+     ' The run's time budget, for the runner timeout: debugEraseBlock() itself waits up to
+     ' ERASE_CALL_MS for the card, and RUN_OVERHEAD_S covers start-up and the closing calls
+     ERASE_CALL_MS = 1_000
+     RUN_OVERHEAD_S = 60
+
+     IDLE_BYTE = $FF                                                            ' what an idle card drives
+     CMD13_FRAME_BYTE = $4D                                                     ' $40 | 13, the first byte of a CMD13 frame
+     CMD38_FRAME_BYTE = $66                                                     ' $40 | 38
+     SENTINEL = $5A                                                             ' fills a buffer before a read, so a failed read prints nothing stale
+     HIST_BINS = 257                                                            ' every byte value, then one for "no byte" (-1)
+     BYTE_VALUES = 256
+
+     ' The dry run (-D ERASE_DRY_RUN): idle proofs, and nothing written or erased
+     DRY_PROOFS = 3
+#ifdef ERASE_DRY_RUN
+     DRY_RUN_ARM = 1
+#else
+     DRY_RUN_ARM = 0
+#endif
+
+     ' A CMD13 frame as the probe compares it: the six command bytes (the driver's pre-capture)
+     ' then the eight bytes clocked after them (the driver's capture)
+     FRAME_PRE_BYTES = 6
+     FRAME_CAP_BYTES = 8
+     FRAME_BYTES = 14
+
+     ' chooseEraseBlock() failures (negative; the reason is printed where it is found)
+     BLOCK_E_NO_ERASE_SIZE = -100
+     BLOCK_E_READ          = -101
+     BLOCK_E_SCRATCH       = -102
+     BLOCK_E_NOT_FREE      = -103
+     BLOCK_E_NO_ROOM       = -104
+
+     ' SD Status layout (512 bits, received most significant byte first: bit b is in byte 63 - b / 8)
+     STATUS_BYTES = 64
+     STATUS_AU_BYTE = 10                                                        ' AU_SIZE, bits 431:428: the high nibble of this byte
+     STATUS_ERASE_SIZE_HI = 11                                                  ' ERASE_SIZE, bits 423:408: this byte, then the next
+     STATUS_ERASE_TIMEOUT = 13                                                  ' ERASE_TIMEOUT bits 407:402 (high six bits), ERASE_OFFSET bits 401:400 (low two)
+     SCR_BYTES = 8
+     SCR_ERASE_BYTE = 1                                                         ' DATA_STAT_AFTER_ERASE, bit 55: the high bit of this byte
+     ERASED_UNKNOWN = -1
+
+     ' The recorder
+     RECORDER_FREEZE_MS = 100
+     WIRE_MAX = 20                                                              ' bytes of a decode that are kept (the rest are only counted)
+     RAW_WIN_SAMPLES = 16384                                                    ' the most MISO samples dumped, from just before the CS fall to the last decoded edge and a tail
+     RAW_WIN_BYTES = RAW_WIN_SAMPLES / 8                                        ' one bit per sample
+     RAW_PRE_SAMPLES = 4
+     RAW_TAIL_SAMPLES = 32                                                      ' samples dumped after the last decoded SCK rising edge
+     LINE_MAX = 118                                                             ' characters per printed histogram line
+     LINE_EXTRA = 194                                                           ' room past LINE_MAX for the long lines (a RESULT line and its wire clause)
+
+     ' How a post-erase frame's wire comparison ended
+     WIRE_AGREED = 1
+     WIRE_DISAGREED = 2
+     WIRE_NOT_COMPARED = 3
+
+     ' Which RESULT phrase an iteration's measured values earn
+     RESULT_HOLDS = 1
+     RESULT_REFUTED = 2
+     RESULT_INCONCLUSIVE = 3
+
+     ' Stack for the launched probe cog
+     SUITE_STACK_LONGS = 1024
+
+#ifdef __SPINTOOLS__
+#define SD_INCLUDE_ALL
+#define SD_INCLUDE_TEST_HOOKS
+#define SD_INCLUDE_STACK_CHECK
+#define BUS_RECORDER
+#elseifdef __FLEXSPIN__
+#define SD_INCLUDE_ALL
+#define SD_INCLUDE_TEST_HOOKS
+#pragma exportdef SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+#define SD_INCLUDE_STACK_CHECK
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+#define BUS_RECORDER
+#pragma exportdef BUS_RECORDER
+#else
+#pragma exportdef SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+#pragma exportdef BUS_RECORDER
+#endif
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+    cards : "isp_rt_cards"                      ' the card's name, by CID
+    mon   : "isp_bus_monitor"                   ' armed as a flight recorder, twice per iteration (cog 7)
+
+DAT
+
+' Buffers. writeBuffer holds the seed pattern until the next iteration; the boot sector while the
+' block is chosen.
+writeBuffer     BYTE    0[BUFFER_SIZE]
+readBuffer      BYTE    0[BUFFER_SIZE]
+readBuffer_guard BYTE   0[utils.GUARD_SIZE]
+cardCid         BYTE    0[16]
+cardCid_guard   BYTE    0[utils.GUARD_SIZE]
+sdStatus        BYTE    0[STATUS_BYTES]
+sdStatus_guard  BYTE    0[utils.GUARD_SIZE]
+scrReg          BYTE    0[SCR_BYTES]
+scrReg_guard    BYTE    0[utils.GUARD_SIZE]
+cmd13Pre        BYTE    0[8]                                                    ' getLastCMD13PreCapture() copies 7 bytes
+cmd13Cap        BYTE    0[8]                                                    ' getLastCMD13Capture() copies 8 bytes
+firstPre        BYTE    0[8]                                                    ' the driver's capture of the first CMD13 after the erase, kept while the polls overwrite cmd13Pre
+firstCap        BYTE    0[8]
+
+' The erase block chosen and what is known of the card's erase geometry
+eraseSectors    LONG    0                                                       ' sectors per erase block (the driver's)
+blockStart      LONG    0                                                       ' first sector of the block, a multiple of eraseSectors
+scratchFirstData LONG   0
+auSectors       LONG    0                                                       ' sectors in one AU, 0 when AU_SIZE is not defined or the SD Status was not read
+erasedByte      LONG    ERASED_UNKNOWN                                          ' what the SCR says an erased byte reads as: $00 or $FF
+eraseWaitMs     LONG    ERASE_WAIT_MS                                           ' the busy-wait window per iteration
+pWindowNote     LONG    0                                                       ' pointer to the text that says where the window came from
+
+' What cmd13Read() last saw
+lastCapCount    LONG    0                                                       ' getLastCMD13Capture() count: bytes taken through R1
+
+' The verdict
+pBroken         LONG    0                                                       ' the first reason an instrument was found broken, as a pointer to its text; 0 = none
+brokenIter      LONG    0
+pStop           LONG    0                                                       ' the first reason the run stopped before its last iteration, as a pointer to its text; 0 = none
+stopIter        LONG    0
+itersRun        LONG    0                                                       ' iterations that reached the first CMD13 after a successful erase
+itersBusySeen   LONG    0                                                       ' iterations whose byte after the erase was not $FF, wire and driver agreeing
+laneProven      LONG    0                                                       ' TRUE once an idle frame showed both levels on the wire and agreed with the driver
+framesAgreed    LONG    0                                                       ' post-erase frames whose wire bytes were compared with the driver's and agreed
+graceEndedBusy  LONG    0                                                       ' TRUE when the grace period ended with no idle reading
+
+' Histogram of the pre-capture byte 0 over one iteration's polls
+hist            LONG    0[HIST_BINS]
+
+' One printed line is built here, then emitted by one debug() call
+lineBuf         BYTE    0[LINE_MAX + LINE_EXTRA]                                ' a multiple of 4, so the LONG after it stays aligned
+lineLen         LONG    0
+
+' The wire view of a CMD13 frame: the bytes formed after the CS fall, at the three sample points
+wireMisoM       BYTE    0[WIRE_MAX]                                             ' MISO at S1-1
+wireMiso        BYTE    0[WIRE_MAX]                                             ' MISO at S1
+wireMisoP       BYTE    0[WIRE_MAX]                                             ' MISO at S1+1
+wireMosiM       BYTE    0[WIRE_MAX]                                             ' MOSI at S1-1 (the last SCK-low sample)
+wireMosiS       BYTE    0[WIRE_MAX]                                             ' MOSI at S1
+wireMosiP       BYTE    0[WIRE_MAX]                                             ' MOSI at S1+1
+wireCount       LONG    0                                                       ' bytes kept in the arrays above
+wireJ0          LONG    0                                                       ' held sample index of the CMD13's CS fall
+wireBase        LONG    0                                                       ' sampleAt() base of the held window
+wireHold        LONG    0                                                       ' samples held
+wireLastEdge    LONG    -1                                                      ' held sample index of the last SCK rising edge of the frame decode, -1 if none
+
+' The same three points for the CMD38 transaction and the deselected clocks after it
+auxMisoM        BYTE    0[WIRE_MAX]
+auxMiso         BYTE    0[WIRE_MAX]
+auxMisoP        BYTE    0[WIRE_MAX]
+auxMosi         BYTE    0[WIRE_MAX]                                             ' MOSI at S1
+
+' What the last decodeFrom() counted, kept bytes or not
+dcBytes         LONG    0                                                       ' whole bytes formed
+dcEdges         LONG    0                                                       ' SCK rising edges
+dcHigh          LONG    0                                                       ' of those, edges with MISO high at S1
+dcBytesFF       LONG    0                                                       ' bytes whose MISO value at S1 was $FF
+dcBytes00       LONG    0                                                       ' bytes whose MISO value at S1 was $00
+dcLastEdge      LONG    -1                                                      ' held sample index of the last SCK rising edge, -1 if none
+
+' What compareFrame() last found
+cmpFirstBad     LONG    0                                                       ' first wire byte that matched at no sample point, -1 if none
+cmpHasOne       LONG    0                                                       ' the wire bytes at S1 held a one bit
+cmpHasZero      LONG    0                                                       ' the wire bytes at S1 held a zero bit
+
+rawWin          BYTE    0[RAW_WIN_BYTES]
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
+' memory, not ours: the sentinel is written one long past the end of the stack.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+DAT { text held outside debug() }
+
+' The text of lines that carry no value, printed with zstr_() so that it does not enlarge the
+' debug format table; the reasons an instrument is called broken; and the reasons a run stops.
+    cBannerRule         BYTE    "==============================================", 0
+    cBannerTitle        BYTE    "  SD Card Driver - Erase Busy Probe", 0
+    cPrediction         BYTE    "  predicts: after debugEraseBlock() returns the card is busy: the first CMD13's byte 0 is $00 for a time, then $FF, and the raw read of the seeded sector after that succeeds; refuted by $FF at once while the read still fails with -3", 0
+    cInitFail           BYTE    "ERROR: Could not initialize the SD card!", 0
+    cNeverTouch         BYTE    "  this card is never written or erased: the probe writes and erases, so it stops here and reads nothing more of the card", 0
+    cNoMonitor          BYTE    "  no wire view: the bus monitor watches the Edge module socket only", 0
+    cPartialAu          BYTE    "  the AU is larger than the block: a partial-AU erase, which the spec gives 250 ms more (500 ms when start and end share an AU) on a timeout of at least 1 s", 0
+    cWholeAu            BYTE    "  the block is a whole AU, or larger than one", 0
+    cNoGeometry         BYTE    "  SD Status not read: AU geometry unknown", 0
+    cNoScr              BYTE    "  SCR not read: what erased data reads as is unknown", 0
+    cReadUnknown        BYTE    "  what erased data reads as is unknown (SCR not read)", 0
+    cReadPattern        BYTE    "  the sector still holds the seed pattern throughout: the erase left it unchanged", 0
+    cReadErased         BYTE    "  the sector holds the erased value throughout, as the SCR says erased data reads", 0
+    cReadNeither        BYTE    "  the sector holds neither the seed pattern nor the erased value throughout", 0
+    cStopsRun           BYTE    "  the card did not read idle in the grace period", 0
+    cGraceIdle          BYTE    "  the card read idle after the grace polls", 0
+    cWarnStop           BYTE    "  WARNING: the card did not read idle in the grace period, so the CMD59 inside stop() reaches a card that may be busy; the card's CRC state after it is unknown", 0
+    cNotInTable         BYTE    "  this card is not in the card table: the probe writes and erases, so it stops here and writes nothing; the dry run (-D ERASE_DRY_RUN) writes nothing and may run on it", 0
+    cNotInTableDry      BYTE    "  card not in the card table: the dry run writes nothing, so it goes on", 0
+    cDryBanner          BYTE    "  DRY RUN: nothing is seeded, written or erased; only the idle CMD13 proof runs", 0
+    cNoCompare          BYTE    "  [wire] the first CMD13 after the erase got no answer: it held CS low for up to 100 ms, so its CS fall has left the 1.5 ms ring and the wire is not compared", 0
+    cEraseFailWire      BYTE    "  [wire] the erase failed: the view below is of whatever transaction precedes the CMD13 in the ring, which need not be CMD38 (MOSI byte 1 names it); this frame is not counted as a post-erase frame", 0
+    cNoCmd38            BYTE    "  [wire] the CS rise before the CMD13 (CMD38's, after a completed erase) is not in the held window (the transaction outlasted the ring, or is in an older segment)", 0
+    cNoCmd38Start       BYTE    "  [wire] the CS fall of the transaction before the CMD13 is not in the held window; only the deselected clocks after its CS rise are decoded", 0
+    cWhyNoAnswerWire    BYTE    "the first CMD13 got no answer, so its CS fall left the ring", 0
+    cVerdictOk          BYTE    "  instrument ok: idle byte $FF, an idle frame with both levels on MISO agreed with the driver on all 14 bytes, and ", 0
+    cVerdictOkIdle      BYTE    "  instrument ok on the idle frame; no post-erase frame was compared (idle byte $FF, both levels on MISO, wire and driver agreed on 14 bytes)", 0
+    cVerdictNotRun      BYTE    "  instrument not exercised: no idle frame was proven (the stop line below names the exit)", 0
+    cVerdictBroken      BYTE    "  instrument BROKEN: ", 0
+    cWhyNoWire         BYTE    "no wire view in this build", 0
+    cWhyNoRecorder      BYTE    "the bus recorder did not start", 0
+    cWhyNoFreeze        BYTE    "the bus recorder did not report frozen", 0
+    cWhyNoSegment       BYTE    "the recorder holds no segment", 0
+    cWhyNoFall          BYTE    "no CS fall in the recorder's newest segment", 0
+    cWhyNotCmd13        BYTE    "the newest CS fall does not start a CMD13 frame", 0
+    cWhyShortFrame      BYTE    "the newest CS fall is followed by fewer than 14 whole bytes (eight SCK rising edges each)", 0
+    cWhyDisagree        BYTE    "the wire's MISO bytes differ from the driver's capture of the same CMD13", 0
+    cWhyOneLevel        BYTE    "the idle frame did not hold both a one bit and a zero bit on the wire's MISO, so the lane is not proven", 0
+    cStopInitFail       BYTE    "initCardOnly() did not return SUCCESS", 0
+    cStopCidFail        BYTE    "the card's CID could not be read", 0
+    cStopNeverTouch     BYTE    "the card must never be written or erased", 0
+    cStopNotInTable     BYTE    "the card is not in the card table and this run writes and erases", 0
+    cStopNoBlock        BYTE    "no aligned erase block of free clusters was found", 0
+    cStopNoWire         BYTE    "this build has no wire view, and the full run does not erase without one", 0
+    cStopSeed           BYTE    "the seed sector could not be written or read back", 0
+    cStopNoAnswer       BYTE    "the idle CMD13 got no answer from the card", 0
+    cStopNotIdle        BYTE    "the idle CMD13's byte 0 was not $FF before the erase (a card fact, see the RESULT line)", 0
+    cStopNoRecorder     BYTE    "the bus recorder did not start, so no erase was sent", 0
+    cStopInstrument     BYTE    "an instrument fault (see the verdict)", 0
+    cStopEraseFailed    BYTE    "debugEraseBlock() did not run to completion", 0
+    cStopStillBusy      BYTE    "the card did not read idle when the window ended", 0
+    cStopReadFailed    BYTE    "the raw read after the erase failed", 0
+    cWinFromCard        BYTE    "from the card's ERASE_TIMEOUT and ERASE_OFFSET", 0
+    cWinCapped          BYTE    "the cap: the card's own bound is longer", 0
+    cWinUnknown         BYTE    "the SD Status gives no ERASE_TIMEOUT, so the window may be short", 0
+    cInstrTest          BYTE    "The bus instrument's known answers hold", 0
+
+PUB go() | suiteCog
+'' Entry point. Cog 0 launches the probe on cog 1 through the cog-map guard, watches it,
+'' reports, and emits END_SESSION. It touches no SD hardware.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody() | status
+' Runs on the launched cog. The done flag is set here so that an early return from the probe
+' still tells the observer it finished.
+
+    runProbe()
+    if graceEndedBusy
+        debug(zstr_(@cWarnStop))
+    status := sd.unmount()                              ' ends the RAW session, early return included
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
+    suite_done := 1
+
+PRI runProbe() | status, cardIdx, iter, bContinue
+' Initialize raw, identify the card, refuse a card that must never be written, read its erase
+' geometry, choose the erase block, run the iterations and print the verdict.
+'
+' @local status - a call's status
+' @local cardIdx - the card's index in the card table
+' @local iter - the iteration
+' @local bContinue - TRUE while the run may go on after the last iteration
+
+    debug(" ")
+    debug(zstr_(@cBannerRule))
+    debug(zstr_(@cBannerTitle))
+    debug(zstr_(@cPrediction))
+    debug(zstr_(@cBannerRule))
+
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: initialize SD card for raw access")
+        debug(zstr_(@cInitFail))
+        noteStop(@cStopInitFail, 0)
+        printVerdict()
+        return
+    sd.clearTestErrors()
+
+    bytefill(@cardCid, 0, 16)
+    utils.initGuard(@cardCid_guard)
+    status := sd.readCIDRaw(@cardCid)
+    utils.checkGuard(@cardCid_guard, @"cardCid guard")
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: read the card's CID")
+        noteStop(@cStopCidFail, 0)
+        printVerdict()
+        return
+    cardIdx := cards.findCard(@cardCid)
+    printCard(cardIdx)
+
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cardCid), @"SETUP: card must never be written or erased: this probe does both")
+        debug(zstr_(@cNeverTouch))
+        noteStop(@cStopNeverTouch, 0)
+        printVerdict()
+        return
+
+#ifdef ERASE_DRY_RUN
+    debug(zstr_(@cDryBanner))
+    if cardIdx == cards.CARD_UNKNOWN
+        debug(zstr_(@cNotInTableDry))
+    repeat iter from 1 to DRY_PROOFS
+        ifnot idlePhase(iter)
+            quit
+        itersRun++
+    ' the two read-only steps of the full run: the SD Status and SCR reads, and the choice of the
+    ' erase block from the MBR, the boot sector and one FAT sector. Nothing is written to the card.
+    eraseSectors := sd.eraseBlockSectors()
+    readEraseGeometry()
+    status := chooseEraseBlock()
+    if status >= 0
+        debug("  dry run: erase block chosen, sector ", udec_(status), "; nothing was seeded or erased")
+        printRunPlan()
+    else
+        debug("  dry run: no erase block chosen (", sdec_(status), "), first data sector ", udec_(scratchFirstData), "; the full run would stop here")
+    printVerdict()
+    return
+#else
+    ifnot utils.requireSetup(cardIdx <> cards.CARD_UNKNOWN, @"SETUP: card must be in the card table: this probe writes and erases")
+        debug(zstr_(@cNotInTable))
+        noteStop(@cStopNotInTable, 0)
+        printVerdict()
+        return
+
+    ' no erase without a recorder: a build with no wire view refuses before any seed write or erase
+    ifnot WIRE_AVAILABLE
+        debug(zstr_(@cNoMonitor))
+        noteBroken(@cWhyNoWire, 0)
+        noteStop(@cStopNoWire, 0)
+        printVerdict()
+        return
+#endif
+
+    eraseSectors := sd.eraseBlockSectors()
+    readEraseGeometry()
+
+    ifnot utils.requireSetup(chooseEraseBlock() >= 0, @"SETUP: an aligned erase block of free clusters inside the volume")
+        debug("  no erase block, nothing is written or erased; first data sector ", udec_(scratchFirstData))
+        noteStop(@cStopNoBlock, 0)
+        printVerdict()
+        return
+
+    printRunPlan()
+
+    repeat iter from 1 to ITERATIONS
+        bContinue := runIteration(iter)
+        if not bContinue
+            quit
+
+    printVerdict()
+
+PRI printRunPlan() | neededS
+' Print the busy-wait window and the runner timeout the run needs.
+'
+' @local neededS - seconds the run can take at most, rounded up to ten
+
+    debug("  busy-wait window per iteration: ", udec_(eraseWaitMs), " ms, ", zstr_(pWindowNote))
+    neededS := ((ITERATIONS * (eraseWaitMs + ERASE_CALL_MS) + IDLE_GRACE_MS) / 1000 + RUN_OVERHEAD_S + 9) / 10 * 10
+    debug("  this card needs the runner timeout -t ", udec_(neededS), " at least (the header's -t 220 covers the cap)")
+
+PRI printCard(cardIdx) | idx
+' Print the card's name, its CID bytes in the order the card table keeps and compares them (the
+' order readCIDRaw() delivers: byte 0, the MID, first), and the system clock.
+'
+' @param cardIdx - the card's index in the card table
+' @local idx - the CID byte
+
+    lbReset()
+    lbStr(@"  card: ")
+    lbStr(cards.cardName(cardIdx))
+    lbStr(@" CID")
+    repeat idx from 0 to 15
+        lbStr(@" $")
+        lbHex(BYTE[@cardCid][idx], 2)
+    lbStr(@" sysclk=")
+    lbDec(clkfreq)
+    lbFlush()
+
+PRI lbIter(iter)
+' Append an iteration number, or `setup, before the first iteration` for 0.
+'
+' @param iter - the iteration, 0 for the setup
+
+    if iter == 0
+        lbStr(@"setup, before the first iteration")
+    else
+        lbStr(@"iteration ")
+        lbDec(iter)
+
+PRI printVerdict()
+' Print the one verdict line, the scored test that makes a broken or unexercised instrument a
+' failure, the measurement's count of iterations, and why the run stopped.
+
+    lbReset()
+    if pBroken == 0
+        if laneProven
+            if framesAgreed == 0
+                lbStr(@cVerdictOkIdle)
+            else
+                lbStr(@cVerdictOk)
+                lbDec(framesAgreed)
+                lbStr(@" post-erase frames agreed")
+        else
+            lbStr(@cVerdictNotRun)
+    else
+        lbStr(@cVerdictBroken)
+        lbStr(pBroken)
+        lbStr(@" (first seen in ")
+        lbIter(brokenIter)
+        lbStr(@")")
+    lbFlush()
+    if DRY_RUN_ARM
+        lbStr(@"  DRY RUN: idle proofs that held ")
+        lbDec(itersRun)
+        lbStr(@" of ")
+        lbDec(DRY_PROOFS)
+        lbStr(@"; nothing was written or erased")
+    else
+        lbStr(@"  iterations run ")
+        lbDec(itersRun)
+        lbStr(@" of ")
+        lbDec(ITERATIONS)
+        lbStr(@"; post-erase frames agreed ")
+        lbDec(framesAgreed)
+        lbStr(@"; byte after the erase not $FF, wire and driver agreeing, in ")
+        lbDec(itersBusySeen)
+    lbFlush()
+    if pStop <> 0
+        lbStr(@"  the run stopped in ")
+        lbIter(stopIter)
+        lbStr(@": ")
+        lbStr(pStop)
+        if NOT DRY_RUN_ARM
+            lbStr(@"; post-erase frames agreed ")
+            lbDec(framesAgreed)
+        lbFlush()
+    utils.startTest(@cInstrTest)
+    utils.setCheckCountPerTest(1)
+    utils.evaluateSubBool(pBroken == 0 AND laneProven, @"the idle byte was $FF, the wire proved MISO's lane on an idle frame, and it agreed with the driver on every frame", true)
+    utils.showSubTestResults()
+
+PRI noteBroken(pWhy, iter)
+' Record why an instrument is broken; the first reason found is the one kept.
+'
+' @param pWhy - pointer to the reason's text
+' @param iter - the iteration it was found in
+
+    if pBroken == 0
+        pBroken := pWhy
+        brokenIter := iter
+
+PRI noteStop(pWhy, iter)
+' Record why the run stopped before its last iteration; the first reason found is the one kept.
+'
+' @param pWhy - pointer to the reason's text
+' @param iter - the iteration it was found in
+
+    if pStop == 0
+        pStop := pWhy
+        stopIter := iter
+
+PRI readEraseGeometry() | status, auCode, eraseSize, eraseTimeout, eraseOffset, scrBit, nAu, boundMs
+' Read the SD Status and the SCR and print what they say about erasing; size the busy-wait window
+' from them. Context only: a failed read prints that the geometry is unknown and the run goes on
+' with the floor window.
+'
+' @local status - a register read's status
+' @local auCode - AU_SIZE
+' @local eraseSize - ERASE_SIZE, in AUs
+' @local eraseTimeout - ERASE_TIMEOUT, in seconds
+' @local eraseOffset - ERASE_OFFSET, in seconds
+' @local scrBit - DATA_STAT_AFTER_ERASE
+' @local nAu - AUs the erase block spans
+' @local boundMs - the card's bound on the erase, in ms
+
+    auSectors := 0
+    erasedByte := ERASED_UNKNOWN
+    eraseWaitMs := ERASE_WAIT_MS
+    pWindowNote := @cWinUnknown
+
+    bytefill(@sdStatus, 0, STATUS_BYTES)
+    utils.initGuard(@sdStatus_guard)
+    status := sd.readSDStatusRaw(@sdStatus)
+    utils.checkGuard(@sdStatus_guard, @"sdStatus guard")
+    if status == sd.SUCCESS
+        auCode := (BYTE[@sdStatus][STATUS_AU_BYTE] >> 4) & $F
+        eraseSize := (BYTE[@sdStatus][STATUS_ERASE_SIZE_HI] << 8) | BYTE[@sdStatus][STATUS_ERASE_SIZE_HI + 1]
+        eraseTimeout := BYTE[@sdStatus][STATUS_ERASE_TIMEOUT] >> 2
+        eraseOffset := BYTE[@sdStatus][STATUS_ERASE_TIMEOUT] & 3
+        auSectors := auSectorsOf(auCode)
+        debug("  SD Status: AU_SIZE code ", uhex_byte_(auCode), " = ", udec_(auSectors), " sectors, ERASE_SIZE ", udec_(eraseSize), " AU, ERASE_TIMEOUT ", udec_(eraseTimeout), " s, ERASE_OFFSET ", udec_(eraseOffset), " s")
+        if eraseSize > 0 AND eraseTimeout > 0
+            nAu := 1
+            if auSectors > 0 AND auSectors < eraseSectors
+                nAu := (eraseSectors + auSectors - 1) / auSectors
+            boundMs := eraseOffset * 1000 + (eraseTimeout * 1000 * nAu + eraseSize - 1) / eraseSize
+            boundMs += PARTIAL_AU_EXTRA_MS + WINDOW_MARGIN_MS
+            eraseWaitMs := boundMs #> ERASE_WAIT_MS
+            pWindowNote := @cWinFromCard
+            if eraseWaitMs > ERASE_WAIT_CAP_MS
+                eraseWaitMs := ERASE_WAIT_CAP_MS
+                pWindowNote := @cWinCapped
+    else
+        debug(zstr_(@cNoGeometry), ": status ", sdec_(status))
+
+    bytefill(@scrReg, 0, SCR_BYTES)
+    utils.initGuard(@scrReg_guard)
+    status := sd.readSCRRaw(@scrReg)
+    utils.checkGuard(@scrReg_guard, @"scrReg guard")
+    if status == sd.SUCCESS
+        scrBit := (BYTE[@scrReg][SCR_ERASE_BYTE] >> 7) & 1
+        erasedByte := (scrBit == 0) ? $00 : $FF
+        debug("  SCR: DATA_STAT_AFTER_ERASE ", udec_(scrBit), ": erased data reads as ", uhex_byte_(erasedByte))
+    else
+        debug(zstr_(@cNoScr), ": status ", sdec_(status))
+
+PRI auSectorsOf(auCode) : sectors
+' The sectors in one AU for an AU_SIZE code (spec 4.10.2.4), 0 for "not defined".
+'
+' @param auCode - AU_SIZE, 0..15
+' @returns sectors - 512-byte sectors in the AU, 0 when the code is 0
+
+    case auCode
+        $1: sectors := 16 * 2                                   ' 16 KB
+        $2: sectors := 32 * 2
+        $3: sectors := 64 * 2
+        $4: sectors := 128 * 2
+        $5: sectors := 256 * 2
+        $6: sectors := 512 * 2
+        $7: sectors := 1024 * 2                                 ' 1 MB
+        $8: sectors := 2048 * 2
+        $9: sectors := 4096 * 2
+        $A: sectors := 8192 * 2
+        $B: sectors := 12288 * 2
+        $C: sectors := 16384 * 2
+        $D: sectors := 24576 * 2
+        $E: sectors := 32768 * 2
+        $F: sectors := 65536 * 2                                ' 64 MB
+        other: sectors := 0
+
+PRI chooseEraseBlock() : start | status, lba, regionStart, regionEnd, secPerClus, needClus, cardSectors
+' Choose the erase block: a run of eraseSectors sectors starting at a multiple of eraseSectors,
+' inside a region of free clusters. Reads only: the MBR into readBuffer, the boot sector into
+' writeBuffer, then the FAT1 sector into readBuffer. Sets blockStart.
+'
+' @returns start - the block's first sector, or a negative BLOCK_E_* code (the reason is printed)
+' @local status - a read's status
+' @local lba - the boot sector's address
+' @local regionStart - the region utils chose
+' @local regionEnd - one past its last sector (it ends on a cluster boundary)
+' @local secPerClus - sectors per cluster, from the boot sector
+' @local needClus - clusters the region holds
+' @local cardSectors - the card's size in sectors
+
+    scratchFirstData := 0
+    if eraseSectors < 1
+        debug("  eraseBlockSectors() returned ", sdec_(eraseSectors))
+        return BLOCK_E_NO_ERASE_SIZE
+    status := sd.readSectorRaw(0, @readBuffer)
+    if status <> sd.SUCCESS
+        debug("  MBR read status ", sdec_(status))
+        return BLOCK_E_READ
+    lba := utils.scratchBootSector(@readBuffer)
+    status := sd.readSectorRaw(lba, @writeBuffer)
+    if status <> sd.SUCCESS
+        debug("  boot sector read status ", sdec_(status))
+        return BLOCK_E_READ
+    cardSectors := sd.cardSizeSectors()
+    regionStart := utils.scratchRegion(@readBuffer, @writeBuffer, cardSectors, 2 * eraseSectors - 1)
+    scratchFirstData := utils.scratchDataStart()
+    if regionStart < 0
+        return BLOCK_E_SCRATCH
+    status := sd.readSectorRaw(utils.scratchFatSector(), @readBuffer)
+    if status <> sd.SUCCESS
+        debug("  FAT sector read status ", sdec_(status))
+        return BLOCK_E_READ
+    if utils.scratchClustersFree(@readBuffer) <> 0
+        return BLOCK_E_NOT_FREE
+    secPerClus := BYTE[@writeBuffer][utils.SCR_BPB_SEC_PER_CLUS]
+    needClus := (2 * eraseSectors - 2) / secPerClus + 1
+    regionEnd := regionStart + needClus * secPerClus
+    start := ((regionStart + eraseSectors - 1) / eraseSectors) * eraseSectors
+    if start + eraseSectors > regionEnd
+        debug("  no aligned block of ", udec_(eraseSectors), " sectors inside ", udec_(regionStart), "..", udec_(regionEnd - 1))
+        return BLOCK_E_NO_ROOM
+    blockStart := start
+    debug("  erase block: sectors ", udec_(blockStart), "..", udec_(blockStart + eraseSectors - 1), " (", udec_(eraseSectors), " sectors, start is a multiple of ", udec_(eraseSectors), "), inside the free region ", udec_(regionStart), "..", udec_(regionEnd - 1), "; seed sector ", udec_(blockStart + eraseSectors / 2))
+    if auSectors > 0
+        debug("  block start mod AU = ", udec_(blockStart // auSectors), " sectors of ", udec_(auSectors))
+        if auSectors > eraseSectors
+            debug(zstr_(@cPartialAu))
+        else
+            debug(zstr_(@cWholeAu))
+
+PRI seedSector(iter, sec) : bOk | status
+' Write this iteration's nonce pattern into the seed sector, read it back into a sentinel-filled
+' buffer and require it. Each step is a scored setup.
+'
+' @param iter - the iteration (selects the pattern position)
+' @param sec - the seed sector
+' @returns bOk - TRUE when the sector reads back the pattern
+' @local status - a call's status
+
+    utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, BUFFER_SIZE * iter)
+    status := sd.writeSectorRaw(sec, @writeBuffer)
+    bOk := utils.requireSetup(status == sd.SUCCESS, @"SETUP: raw write of the nonce pattern into the seed sector")
+    ifnot bOk
+        debug("  [iter ", udec_(iter), "] seed write status ", sdec_(status))
+        return
+    bytefill(@readBuffer, SENTINEL, BUFFER_SIZE)
+    utils.initGuard(@readBuffer_guard)
+    status := sd.readSectorRaw(sec, @readBuffer)
+    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+    bOk := utils.requireSetup(status == sd.SUCCESS, @"SETUP: raw read of the seed sector")
+    ifnot bOk
+        debug("  [iter ", udec_(iter), "] seed read status ", sdec_(status))
+        return
+    bOk := utils.requireSetup(utils.bytesEqual(@readBuffer, @writeBuffer, BUFFER_SIZE), @"SETUP: the seed sector reads back the pattern written")
+
+PRI cmd13Read() : value, bAnswered | r2
+' Send one CMD13 and return the byte the card drove during the first eight clocks after CS fell
+' (byte 0 of getLastCMD13PreCapture()) and whether an R1 arrived. The pre-capture bytes are real
+' even when no R1 arrived. Also keeps the capture's count of bytes through R1, and the copies of
+' the pre-capture and the capture in cmd13Pre and cmd13Cap.
+'
+' @returns value - byte 0, 0..255
+' @returns bAnswered - TRUE when an R1 arrived (testCMD13() did not return $FFFF)
+' @local r2 - testCMD13()'s answer; $FFFF is "no answer"
+
+    r2 := sd.testCMD13()
+    sd.getLastCMD13PreCapture(@cmd13Pre)
+    lastCapCount := sd.getLastCMD13Capture(@cmd13Cap)
+    bAnswered := (r2 <> $FFFF)
+    value := BYTE[@cmd13Pre][0]
+
+PRI waitIdle(limitMs) : bIdle | startMs, byte0, bAns
+' Poll CMD13 until an answered one reads byte 0 = $FF or limitMs pass.
+'
+' @param limitMs - the longest wait
+' @returns bIdle - TRUE if the card read idle
+' @local startMs - GETMS() at the start
+' @local byte0 - a poll's byte 0
+' @local bAns - TRUE if that poll was answered
+
+    startMs := getms()
+    repeat
+        byte0, bAns := cmd13Read()
+        if bAns AND byte0 == IDLE_BYTE
+            return true
+        if getms() - startMs > limitMs
+            return false
+
+PRI closeGrace()
+' After a window that ended without an idle reading: keep polling for IDLE_GRACE_MS and print
+' whether the card read idle. Records the outcome for the warning printed before stop().
+
+    if waitIdle(IDLE_GRACE_MS)
+        debug(zstr_(@cGraceIdle))
+    else
+        graceEndedBusy := true
+        debug(zstr_(@cStopsRun))
+
+PRI histBin(value, bAnswered) : bin
+' The histogram bin of a reading: its byte 0, or BYTE_VALUES when it got no answer.
+'
+' @param value - byte 0, 0..255
+' @param bAnswered - TRUE if an R1 arrived
+' @returns bin - 0..BYTE_VALUES
+
+    bin := (bAnswered) ? value & $FF : BYTE_VALUES
+
+PRI lbPre(pPre) | idx
+' Append the driver's pre-capture bytes 0..5 as `pre[0..5] XX XX XX XX XX XX`.
+'
+' @param pPre - pointer to a pre-capture copy (at least 6 bytes)
+' @local idx - the byte
+
+    lbStr(@"pre[0..5]")
+    repeat idx from 0 to FRAME_PRE_BYTES - 1
+        lbChar(" ")
+        lbHex(BYTE[pPre][idx], 2)
+
+PRI lbByte0(value, bAnswered)
+' Append `byte 0 $XX, answered 1|0`.
+'
+' @param value - byte 0
+' @param bAnswered - TRUE if an R1 arrived
+
+    lbStr(@"byte 0 $")
+    lbHex(value, 2)
+    lbStr(@", answered ")
+    lbChar((bAnswered) ? "1" : "0")
+
+PRI popcount8(value) : count | idx
+' The number of one bits in the low eight bits of a value.
+'
+' @param value - the value
+' @returns count - 0..8
+' @local idx - the bit
+
+    count := 0
+    repeat idx from 0 to 7
+        count += (value >> idx) & 1
+
+PRI freezeRecorder(bRec) : bFrozen
+' Freeze the recorder started for this step, at once: the ring keeps only the newest 1.5 ms.
+'
+' @param bRec - TRUE if a recorder was started
+' @returns bFrozen - TRUE if it reported frozen; FALSE when none was started
+
+    bFrozen := false
+    if bRec
+        mon.freeze()
+        bFrozen := mon.waitDone(RECORDER_FREEZE_MS)
+
+PRI idlePhase(iter) : bOk | bRec, bFrozen, idleByte, bAns, pWhy, nBad, bLane
+' The idle known answer. Start the recorder, send one CMD13 to the card, freeze the recorder.
+' The wire frame is decoded first: it must agree with the driver's capture on all 14 bytes (a
+' disagreement is an instrument fault). The driver's byte 0 must then read $FF; a byte 0 on which
+' wire and driver agree but that is not $FF is a fact about the card, printed as a RESULT. The
+' frame must hold both levels on MISO, which proves the wire lane.
+'
+' @param iter - the iteration
+' @returns bOk - TRUE when the idle answer held and the erase may be sent
+' @local bRec - TRUE if the recorder started
+' @local bFrozen - TRUE if it reported frozen
+' @local idleByte - byte 0 of the idle CMD13
+' @local bAns - TRUE if that CMD13 got an R1
+' @local pWhy - the reason the wire view failed, 0 if it decoded
+' @local nBad - wire bytes that matched the driver's capture at no sample point
+' @local bLane - TRUE when the decoded bytes of the idle frame held both a one bit and a zero bit
+
+    bOk := false
+    bRec := false
+    if WIRE_AVAILABLE
+        bRec := startRecorder()
+        ifnot bRec
+            noteBroken(@cWhyNoRecorder, iter)
+            noteStop(@cStopNoRecorder, iter)
+            return
+    elseif iter == 1
+        debug(zstr_(@cNoMonitor))
+        noteBroken(@cWhyNoWire, iter)
+
+    idleByte, bAns := cmd13Read()
+    bFrozen := freezeRecorder(bRec)
+    lbReset()
+    lbStr(@"  [iter ")
+    lbDec(iter)
+    lbStr(@"] idle CMD13: ")
+    lbByte0(idleByte, bAns)
+    lbStr(@" (expected $FF), ")
+    lbPre(@cmd13Pre)
+    lbStr(@", bytes through R1 ")
+    lbDec(lastCapCount)
+    lbFlush()
+    if bRec AND NOT bFrozen
+        noteBroken(@cWhyNoFreeze, iter)
+        noteStop(@cStopInstrument, iter)
+        return
+
+    ifnot bAns
+        utils.requireSetup(false, @"SETUP: the idle CMD13 gets an answer from the card")
+        noteStop(@cStopNoAnswer, iter)
+        return
+
+    ' the wire is decoded and compared before the idle byte is judged: only a disagreement is a
+    ' fault of the instrument
+    if bRec
+        pWhy := wireView(DRY_RUN_ARM AND iter == 1)
+        if pWhy <> 0
+            noteBroken(pWhy, iter)
+            lbReset()
+            lbStr(@"  [wire] idle frame: ")
+            lbStr(pWhy)
+            lbFlush()
+            noteStop(@cStopInstrument, iter)
+            return
+        nBad := compareFrame(@cmd13Pre, @cmd13Cap)
+        printFrameRows(@cmd13Pre, @cmd13Cap, nBad)
+        if nBad > 0
+            noteBroken(@cWhyDisagree, iter)
+            noteStop(@cStopInstrument, iter)
+            return
+
+    ' the both-levels check on every decoded byte of the idle frame, before the line below prints it
+    bLane := false
+    if bRec
+        bLane := (cmpHasOne AND cmpHasZero)
+
+    if idleByte <> IDLE_BYTE
+        lbReset()
+        lbStr(@"  [iter ")
+        lbDec(iter)
+        lbStr(@"] RESULT: card fact: before this program sent any erase the idle CMD13 gave byte 0 $")
+        lbHex(idleByte, 2)
+        lbStr(@", not $FF; lane proven: ")
+        lbChar((bLane) ? "1" : "0")
+        lbStr(@"; nothing was erased; ")
+        lbPre(@cmd13Pre)
+        if bRec
+            lbWire(WIRE_AGREED, 0)
+        else
+            lbWire(WIRE_NOT_COMPARED, @cWhyNoWire)
+        lbFlush()
+        if iter > 1
+            utils.requireSetup(false, @"SETUP: the card reads idle before the erase")
+        noteStop(@cStopNotIdle, iter)
+        return
+
+    if bRec
+        ifnot bLane
+            noteBroken(@cWhyOneLevel, iter)
+            noteStop(@cStopInstrument, iter)
+            return
+        laneProven := true
+    bOk := true
+
+PRI readSeed(iter, sec) : status | idx, value, nZero, nFF, nPattern
+' Read the seeded sector raw into a sentinel-filled buffer and, on SUCCESS only, print its first
+' bytes and what it holds.
+'
+' @param iter - the iteration
+' @param sec - the seed sector
+' @returns status - the read's status
+' @local idx - loop index
+' @local value - a byte of the sector
+' @local nZero - bytes equal to $00
+' @local nFF - bytes equal to $FF
+' @local nPattern - bytes equal to the seed pattern
+
+    bytefill(@readBuffer, SENTINEL, BUFFER_SIZE)
+    utils.initGuard(@readBuffer_guard)
+    status := sd.readSectorRaw(sec, @readBuffer)
+    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+    if status <> sd.SUCCESS
+        debug("  [iter ", udec_(iter), "] raw read of the seeded sector: status ", sdec_(status), " (no bytes printed)")
+        return
+    nZero := 0
+    nFF := 0
+    nPattern := 0
+    repeat idx from 0 to BUFFER_SIZE - 1
+        value := BYTE[@readBuffer][idx]
+        if value == $00
+            nZero++
+        if value == $FF
+            nFF++
+        if value == BYTE[@writeBuffer][idx]
+            nPattern++
+    debug("  [iter ", udec_(iter), "] raw read of the seeded sector: status ", sdec_(status), "; of 512: equal to $00 ", udec_(nZero), ", to $FF ", udec_(nFF), ", to the seed pattern ", udec_(nPattern), "; first bytes ", uhex_byte_(BYTE[@readBuffer][0]), " ", uhex_byte_(BYTE[@readBuffer][1]), " ", uhex_byte_(BYTE[@readBuffer][2]), " ", uhex_byte_(BYTE[@readBuffer][3]))
+    if erasedByte == ERASED_UNKNOWN
+        debug(zstr_(@cReadUnknown))
+    elseif nPattern == BUFFER_SIZE
+        debug(zstr_(@cReadPattern))
+    elseif (erasedByte == $00 AND nZero == BUFFER_SIZE) OR (erasedByte == $FF AND nFF == BUFFER_SIZE)
+        debug(zstr_(@cReadErased))
+    else
+        debug(zstr_(@cReadNeither))
+
+PRI runIteration(iter) : bContinue | sec, bRec, bFrozen, bRead, bFirstAns, bLastAns, bIdleNow, nAnswered, lastAnsByte, tCall, tRet, tRetMs, eraseUs, eraseStatus, firstByte, firstUs, firstCount, polls, lastByte, elapsedMs, msToIdle, readStatus, usClocks, resultKind, wireKind, pWireWhy
+' One iteration: seed, idle known answer, erase, first CMD13, freeze, polls, raw read, wire view.
+'
+' @param iter - the iteration number
+' @returns bContinue - TRUE when the run may go on to another iteration
+' @local sec - the seed sector
+' @local bRec - TRUE if the recorder started
+' @local bFrozen - TRUE if it reported frozen
+' @local bRead - TRUE if the raw read was attempted
+' @local bFirstAns - TRUE if the first CMD13 after the erase got an R1
+' @local bLastAns - TRUE if the latest poll got an R1
+' @local bIdleNow - TRUE if the latest poll was answered with byte 0 = $FF
+' @local nAnswered - polls that got an R1, the first included
+' @local lastAnsByte - byte 0 of the latest answered poll, -1 if none
+' @local tCall - GETCT() before debugEraseBlock()
+' @local tRet - GETCT() when debugEraseBlock() returned
+' @local tRetMs - GETMS() at that moment
+' @local eraseUs - microseconds debugEraseBlock() took
+' @local eraseStatus - debugEraseBlock() status
+' @local firstByte - byte 0 of the first CMD13 after the erase
+' @local firstUs - microseconds from the return to the end of that CMD13
+' @local firstCount - bytes that CMD13's capture took through R1
+' @local polls - CMD13s sent after the erase, the first included
+' @local lastByte - byte 0 of the latest one
+' @local elapsedMs - ms since debugEraseBlock() returned
+' @local msToIdle - ms from the return to the answered CMD13 that first read $FF, -1 if none did
+' @local readStatus - the raw read's status
+' @local usClocks - system clocks per microsecond
+' @local resultKind - which RESULT phrase the measured values earn
+' @local wireKind - how the wire comparison of the first CMD13 after the erase ended
+' @local pWireWhy - pointer to why it was not compared, when wireKind says so
+
+    bContinue := false
+    usClocks := clkfreq / 1_000_000
+    sec := blockStart + eraseSectors / 2
+
+    ifnot seedSector(iter, sec)
+        noteStop(@cStopSeed, iter)
+        return
+
+    ' 2. the idle known answer
+    ifnot idlePhase(iter)
+        return
+
+    ' 3. the recorder, the erase, the first CMD13, the freeze. No erase without a recorder.
+    bRec := false
+    if WIRE_AVAILABLE
+        bRec := startRecorder()
+        ifnot bRec
+            noteBroken(@cWhyNoRecorder, iter)
+            noteStop(@cStopNoRecorder, iter)
+            return
+    tCall := getct()
+    eraseStatus := sd.debugEraseBlock(blockStart)
+    tRet := getct()
+    tRetMs := getms()
+    eraseUs := (tRet - tCall) / usClocks
+    firstByte, bFirstAns := cmd13Read()
+    firstUs := (getct() - tRet) / usClocks
+    firstCount := lastCapCount
+    bytemove(@firstPre, @cmd13Pre, 8)
+    bytemove(@firstCap, @cmd13Cap, 8)
+    bFrozen := freezeRecorder(bRec)
+    if bRec AND NOT bFrozen
+        noteBroken(@cWhyNoFreeze, iter)
+
+    ' an erase that did not run or did not complete is a result, and the last write to this card
+    if eraseStatus <> sd.SUCCESS
+        noteStop(@cStopEraseFailed, iter)
+        if bRec AND bFrozen
+            debug(zstr_(@cEraseFailWire))
+        wireKind, pWireWhy := checkEraseFrame(iter, firstByte, bFirstAns, eraseUs, false, bRec, bFrozen)
+        lbReset()
+        lbStr(@"  [iter ")
+        lbDec(iter)
+        lbStr(@"] RESULT: debugEraseBlock() did not run to completion: status ")
+        lbDec(eraseStatus)
+        lbStr(@" after ")
+        lbDec(eraseUs)
+        lbStr(@" us; the first CMD13 after it: ")
+        lbByte0(firstByte, bFirstAns)
+        lbStr(@", ")
+        lbPre(@firstPre)
+        lbWire(wireKind, pWireWhy)
+        lbFlush()
+        closeGrace()
+        return
+    itersRun++
+
+    ' 4. the polls: nothing is printed until they end
+    longfill(@hist, 0, HIST_BINS)
+    hist[histBin(firstByte, bFirstAns)]++
+    polls := 1
+    lastByte := firstByte
+    bLastAns := bFirstAns
+    nAnswered := (bFirstAns) ? 1 : 0
+    lastAnsByte := (bFirstAns) ? firstByte : -1
+    bIdleNow := bFirstAns AND firstByte == IDLE_BYTE
+    msToIdle := (bIdleNow) ? 0 : -1
+    elapsedMs := getms() - tRetMs
+    repeat while NOT bIdleNow AND elapsedMs < eraseWaitMs
+        lastByte, bLastAns := cmd13Read()
+        polls++
+        hist[histBin(lastByte, bLastAns)]++
+        elapsedMs := getms() - tRetMs
+        if bLastAns
+            nAnswered++
+            lastAnsByte := lastByte
+        bIdleNow := bLastAns AND lastByte == IDLE_BYTE
+        if bIdleNow
+            msToIdle := elapsedMs
+    lbReset()
+    lbStr(@"  [iter ")
+    lbDec(iter)
+    lbStr(@"] debugEraseBlock() status ")
+    lbDec(eraseStatus)
+    lbStr(@" in ")
+    lbDec(eraseUs)
+    lbStr(@" us; first CMD13 after it: ")
+    lbByte0(firstByte, bFirstAns)
+    lbStr(@", bytes through R1 ")
+    lbDec(firstCount)
+    lbStr(@", ")
+    lbDec(firstUs)
+    lbStr(@" us after the return; ")
+    lbPre(@firstPre)
+    lbFlush()
+    lbReset()
+    lbStr(@"  [iter ")
+    lbDec(iter)
+    lbStr(@"] polls ")
+    lbDec(polls)
+    lbStr(@" (the first included), answered ")
+    lbDec(nAnswered)
+    if msToIdle >= 0
+        lbStr(@"; an answered CMD13 read byte 0 $FF after ")
+        lbDec(msToIdle)
+        lbStr(@" ms")
+    elseif nAnswered == 0
+        lbStr(@"; no poll got an answer in ")
+        lbDec(elapsedMs)
+        lbStr(@" ms")
+    else
+        lbStr(@"; no answered CMD13 read $FF in ")
+        lbDec(elapsedMs)
+        lbStr(@" ms, the last answered byte 0 was $")
+        lbHex(lastAnsByte, 2)
+    lbFlush()
+    printHistogram(iter)
+
+    ' 5. the raw read of the seeded sector, only once an answered CMD13 read $FF
+    bRead := false
+    readStatus := sd.SUCCESS
+    if bIdleNow
+        bRead := true
+        readStatus := readSeed(iter, sec)
+
+    ' the verdict phrases are chosen here, for exactly the measured values, and the stop reasons
+    ' are noted; the line itself is printed after the wire comparison
+    if bRead AND bFirstAns AND firstByte == $00 AND readStatus == sd.SUCCESS
+        resultKind := RESULT_HOLDS
+    elseif bRead AND bFirstAns AND firstByte == IDLE_BYTE AND readStatus == sd.E_BAD_RESPONSE
+        resultKind := RESULT_REFUTED
+        noteStop(@cStopReadFailed, iter)
+    else
+        resultKind := RESULT_INCONCLUSIVE
+        if NOT bRead
+            noteStop(@cStopStillBusy, iter)
+        elseif readStatus <> sd.SUCCESS
+            noteStop(@cStopReadFailed, iter)
+
+    ' 6. the wire view of the first CMD13 after the erase
+    wireKind, pWireWhy := checkEraseFrame(iter, firstByte, bFirstAns, eraseUs, true, bRec, bFrozen)
+
+    ' 7. the result of this iteration, ending with the wire clause
+    lbReset()
+    lbStr(@"  [iter ")
+    lbDec(iter)
+    case resultKind
+        RESULT_HOLDS:
+            lbStr(@"] RESULT: prediction holds: byte 0 first read $00 (answered), an answered CMD13 read $FF after ")
+            lbDec(msToIdle)
+            lbStr(@" ms, and the raw read of the seeded sector succeeded")
+        RESULT_REFUTED:
+            lbStr(@"] RESULT: prediction REFUTED: the first CMD13 read byte 0 $FF (answered) at once, and the raw read of the seeded sector failed with status ")
+            lbDec(readStatus)
+        other:
+            lbStr(@"] RESULT: inconclusive: first ")
+            lbByte0(firstByte, bFirstAns)
+            lbStr(@"; ")
+            lbPre(@firstPre)
+            lbStr(@"; ms to idle ")
+            lbDec(msToIdle)
+            lbStr(@"; read status ")
+            if bRead
+                lbDec(readStatus)
+            else
+                lbStr(@"not attempted")
+    lbWire(wireKind, pWireWhy)
+    lbFlush()
+
+    ' the closing gate: nothing is sent that re-initialises the card until an answered CMD13 read $FF
+    if NOT bIdleNow
+        closeGrace()
+    if pBroken <> 0
+        noteStop(@cStopInstrument, iter)
+    bContinue := (pStop == 0)
+
+PRI checkEraseFrame(iter, firstByte, bAnswered, eraseUs, bMeasured, bRec, bFrozen) : wireKind, pNotWhy | pWhy, nBad
+' Decode the frozen recorder's newest CMD13, print MISO across its first byte, compare the whole
+' frame with the driver's capture of that CMD13, and show the clocks before it. A CMD13 that got
+' no answer is not decoded: its CS fall has left the ring, and that is a result, not a fault.
+' A frame after a failed erase is compared the same way but is not counted as a post-erase frame.
+'
+' @param iter - the iteration
+' @param firstByte - byte 0 of that CMD13
+' @param bAnswered - TRUE if that CMD13 got an R1
+' @param eraseUs - microseconds debugEraseBlock() took
+' @param bMeasured - TRUE if the erase completed, so the frame counts and a busy first byte counts as a busy reading
+' @param bRec - TRUE if a recorder was started
+' @param bFrozen - TRUE if it reported frozen
+' @returns wireKind - WIRE_AGREED, WIRE_DISAGREED or WIRE_NOT_COMPARED
+' @returns pNotWhy - pointer to why it was not compared, 0 otherwise
+' @local pWhy - the reason the wire view failed, 0 if it decoded
+' @local nBad - wire bytes that matched the driver's capture at no sample point
+
+    wireKind := WIRE_NOT_COMPARED
+    pNotWhy := 0
+    ifnot WIRE_AVAILABLE
+        pNotWhy := @cWhyNoWire
+        return
+    ifnot bRec AND bFrozen
+        pNotWhy := (bRec) ? @cWhyNoFreeze : @cWhyNoRecorder
+        return
+    ifnot bAnswered
+        debug(zstr_(@cNoCompare))
+        pNotWhy := @cWhyNoAnswerWire
+        return
+    pWhy := wireView(true)
+    if pWhy <> 0
+        noteBroken(pWhy, iter)
+        lbReset()
+        lbStr(@"  [wire] ")
+        lbStr(pWhy)
+        lbFlush()
+        pNotWhy := pWhy
+        return
+    debug("  [wire] first byte after the CS fall: MISO @S1-1 ", uhex_byte_(wireMisoM[0]), ", @S1 ", uhex_byte_(wireMiso[0]), ", @S1+1 ", uhex_byte_(wireMisoP[0]), "; MISO high on ", udec_(popcount8(wireMiso[0])), " of 8 rising edges at S1; MOSI ", uhex_byte_(wireMosiM[0]))
+    nBad := compareFrame(@firstPre, @firstCap)
+    printFrameRows(@firstPre, @firstCap, nBad)
+    if nBad > 0
+        wireKind := WIRE_DISAGREED
+        noteBroken(@cWhyDisagree, iter)
+    else
+        wireKind := WIRE_AGREED
+        if bMeasured
+            framesAgreed++
+            if firstByte <> IDLE_BYTE
+                itersBusySeen++
+    showEraseClocks(eraseUs, bMeasured)
+
+PRI lbWire(wireKind, pWhy)
+' Append the wire clause that ends a RESULT line.
+'
+' @param wireKind - WIRE_AGREED, WIRE_DISAGREED or WIRE_NOT_COMPARED
+' @param pWhy - pointer to the reason, used when the wire was not compared
+
+    case wireKind
+        WIRE_AGREED:
+            lbStr(@"; wire: agreed")
+        WIRE_DISAGREED:
+            lbStr(@"; wire: disagreed")
+        other:
+            lbStr(@"; wire: not compared (")
+            lbStr(pWhy)
+            lbChar(")")
+
+PRI compareFrame(pPre, pCap) : nBad | idx, drv, bMatch, orAll, andAll
+' Compare the wire's 14 MISO bytes with the driver's capture of the same CMD13: wire bytes 0..5
+' with the pre-capture's elements 0..5, wire bytes 6..13 with the capture's elements 0..7. A byte
+' matches when the driver's equals the wire's at S1-1, S1 or S1+1. Also records whether every
+' decoded wire byte at S1 (wireCount of them, up to WIRE_MAX, not only the 14 compared) held a one
+' bit and a zero bit, in cmpHasOne and cmpHasZero.
+'
+' @param pPre - pointer to the driver's pre-capture copy (at least 6 bytes)
+' @param pCap - pointer to the driver's capture copy (8 bytes)
+' @returns nBad - bytes that matched at no sample point
+' @local idx - the wire byte
+' @local drv - the driver's byte for it
+' @local bMatch - TRUE if some sample point matched
+' @local orAll - the wire bytes at S1 ORed
+' @local andAll - the wire bytes at S1 ANDed
+
+    nBad := 0
+    cmpFirstBad := -1
+    orAll := 0
+    andAll := $FF
+    repeat idx from 0 to FRAME_BYTES - 1
+        if idx < FRAME_PRE_BYTES
+            drv := BYTE[pPre][idx]
+        else
+            drv := BYTE[pCap][idx - FRAME_PRE_BYTES]
+        bMatch := (wireMiso[idx] == drv) OR (wireMisoM[idx] == drv) OR (wireMisoP[idx] == drv)
+        ifnot bMatch
+            nBad++
+            if cmpFirstBad < 0
+                cmpFirstBad := idx
+    repeat idx from 0 to wireCount - 1                                          ' every decoded byte, up to WIRE_MAX
+        orAll |= wireMiso[idx]
+        andAll &= wireMiso[idx]
+    cmpHasOne := (orAll <> 0)
+    cmpHasZero := (andAll <> $FF)
+
+PRI printFrameRows(pPre, pCap, nBad) | idx, drv
+' Print the compared frame: the wire's bytes at S1, the driver's, and the bytes where the wire at
+' S1-1 or S1+1 differs from S1.
+'
+' @param pPre - pointer to the driver's pre-capture copy
+' @param pCap - pointer to the driver's capture copy
+' @param nBad - bytes that matched at no sample point
+' @local idx - the wire byte
+' @local drv - the driver's byte for it
+
+    lbReset()
+    lbStr(@"  [wire] MISO @S1, wire bytes 0..13:  ")
+    repeat idx from 0 to FRAME_BYTES - 1
+        lbChar(" ")
+        lbHex(wireMiso[idx], 2)
+    lbFlush()
+    lbStr(@"  [wire] driver pre[0..5] cap[0..7]:  ")
+    repeat idx from 0 to FRAME_BYTES - 1
+        if idx < FRAME_PRE_BYTES
+            drv := BYTE[pPre][idx]
+        else
+            drv := BYTE[pCap][idx - FRAME_PRE_BYTES]
+        lbChar(" ")
+        lbHex(drv, 2)
+    lbFlush()
+    lbStr(@"  [wire] bytes matching at no point: ")
+    lbDec(nBad)
+    if nBad > 0
+        lbStr(@", the first is byte ")
+        lbDec(cmpFirstBad)
+    lbStr(@"; the ")
+    lbDec(wireCount)
+    lbStr(@" decoded bytes hold a one bit: ")
+    lbDec((cmpHasOne) ? 1 : 0)
+    lbStr(@", a zero bit: ")
+    lbDec((cmpHasZero) ? 1 : 0)
+    lbStr(@"; differing from S1 at S1-1 / S1+1:")
+    repeat idx from 0 to FRAME_BYTES - 1
+        if wireMisoM[idx] <> wireMiso[idx] OR wireMisoP[idx] <> wireMiso[idx]
+            lbStr(@" byte ")
+            lbDec(idx)
+            lbStr(@"=")
+            lbHex(wireMisoM[idx], 2)
+            lbStr(@"/")
+            lbHex(wireMisoP[idx], 2)
+    lbFlush()
+
+PRI showEraseClocks(eraseUs, bErased) | jr, j38, idx, r1Idx, nShow, pTx
+' Decode and print the transaction before the CMD13 and the deselected clocks after its CS rise,
+' from the frozen ring, found relative to the CMD13 whose CS fall wireView() located. After a
+' completed erase that transaction is CMD38 and is labelled so; after a failed erase it is
+' labelled only as the transaction before the CMD13, and MOSI byte 1 says what it is. Says so when
+' the ring does not hold them.
+'
+' @param eraseUs - microseconds debugEraseBlock() took
+' @param bErased - TRUE if the erase completed, so the transaction is CMD38's
+' @local jr - held sample index of that transaction's CS rise
+' @local j38 - held sample index of its CS fall
+' @local idx - loop index
+' @local r1Idx - the byte index of its R1
+' @local nShow - bytes kept of a decode
+' @local pTx - pointer to the label of that transaction
+
+    if bErased
+        pTx := @"CMD38"
+    else
+        pTx := @"the transaction before the CMD13"
+    jr := findCsEdge(wireBase, wireJ0 - 1, true)
+    if jr < 0
+        debug(zstr_(@cNoCmd38))
+        decodeFrom(0, wireJ0 - 1, wireBase, true, false)
+        debug("  [wire] held deselected clocks from the window's start (byte alignment unknown): ", udec_(dcEdges), " rising edges, MISO high at S1 on ", udec_(dcHigh), "; debugEraseBlock() took ", udec_(eraseUs), " us")
+        return
+
+    j38 := findCsEdge(wireBase, jr - 1, false)
+    if j38 >= 0
+        decodeFrom(j38, jr, wireBase, true, true)
+        nShow := dcBytes <# WIRE_MAX
+        r1Idx := -1
+        if nShow > 7
+            repeat idx from 7 to nShow - 1
+                if r1Idx < 0 AND (auxMiso[idx] & $80) == 0
+                    r1Idx := idx
+        lbReset()
+        lbStr(@"  [wire] ")
+        lbStr(pTx)
+        lbStr(@" with CS low: ")
+        lbDec(dcBytes)
+        lbStr(@" bytes; MOSI byte 1 ")
+        lbHex(auxMosi[1], 2)
+        if bErased
+            lbStr(@" (CMD38 is $66)")
+        lbStr(@"; R1 at byte ")
+        lbDec(r1Idx)
+        lbStr(@"; MISO @S1:")
+        lbAuxBytes(nShow)
+        lbFlush()
+    else
+        debug(zstr_(@cNoCmd38Start))
+
+    decodeFrom(jr, wireJ0 - 1, wireBase, true, false)
+    nShow := dcBytes <# WIRE_MAX
+    lbReset()
+    lbStr(@"  [wire] deselected clocks after ")
+    lbStr(pTx)
+    lbStr(@"'s CS rise: ")
+    lbDec(dcEdges)
+    lbStr(@" rising edges = ")
+    lbDec(dcBytes)
+    lbStr(@" bytes, the last 2 are testCMD13's own; MISO @S1 read $FF in ")
+    lbDec(dcBytesFF)
+    lbStr(@" of them and $00 in ")
+    lbDec(dcBytes00)
+    lbFlush()
+    lbReset()
+    lbStr(@"  [wire] MISO @S1 over the deselected bytes (first ")
+    lbDec(nShow)
+    lbStr(@"):")
+    lbAuxBytes(nShow)
+    lbStr(@"; debugEraseBlock() took ")
+    lbDec(eraseUs)
+    lbStr(@" us")
+    lbFlush()
+
+PRI lbAuxBytes(nBytes) | idx
+' Append the kept MISO bytes at S1 of the last aux decode, each after a space, and note any byte
+' where S1-1 or S1+1 differs from S1.
+'
+' @param nBytes - bytes to append
+' @local idx - the byte
+
+    if nBytes < 1
+        return
+    repeat idx from 0 to nBytes - 1
+        lbChar(" ")
+        lbHex(auxMiso[idx], 2)
+        if auxMisoM[idx] <> auxMiso[idx] OR auxMisoP[idx] <> auxMiso[idx]
+            lbChar("*")
+
+PRI printHistogram(iter) | idx, count
+' Print the non-zero bins of the byte 0 histogram as `[iter 1] byte 0: $00 x1234 $FF x1`, with
+' `no-answer` for polls that got no R1, continuing on a further line when one is full.
+'
+' @param iter - the iteration
+' @local idx - the bin
+' @local count - its count
+
+    lbStart(iter)
+    repeat idx from 0 to HIST_BINS - 1
+        count := hist[idx]
+        if count <> 0
+            if lineLen > LINE_MAX - 16
+                lbFlush()
+                lbStart(iter)
+            if idx == BYTE_VALUES
+                lbStr(@" no-answer")
+            else
+                lbStr(@" $")
+                lbHex(idx, 2)
+            lbStr(@" x")
+            lbDec(count)
+    lbFlush()
+
+PRI lbStart(iter)
+' Begin a histogram line: `  [iter 1] byte 0:`.
+'
+' @param iter - the iteration
+
+    lbReset()
+    lbStr(@"  [iter ")
+    lbDec(iter)
+    lbStr(@"] byte 0:")
+
+PRI lbReset()
+' Empty the line buffer.
+
+    lineLen := 0
+    BYTE[@lineBuf][0] := 0
+
+PRI lbChar(ch)
+' Append one character to the line buffer; characters past its end are dropped.
+'
+' @param ch - the character
+
+    if lineLen < LINE_MAX + LINE_EXTRA - 2
+        BYTE[@lineBuf][lineLen++] := ch
+        BYTE[@lineBuf][lineLen] := 0
+
+PRI lbStr(pStr) | ch
+' Append a zero-terminated string to the line buffer.
+'
+' @param pStr - pointer to the string
+' @local ch - the character being appended
+
+    repeat
+        ch := BYTE[pStr++]
+        if ch == 0
+            quit
+        lbChar(ch)
+
+PRI lbHex(value, digits) | nib, digit
+' Append a value in hex, most significant digit first, no prefix.
+'
+' @param value - the value
+' @param digits - hex digits to append
+' @local nib - the digit's position
+' @local digit - the digit
+
+    repeat nib from digits - 1 to 0
+        digit := (value >> (nib * 4)) & $F
+        lbChar((digit < 10) ? "0" + digit : "A" + digit - 10)
+
+PRI lbDec(value) | power, digit, started
+' Append a signed value in decimal.
+'
+' @param value - the value
+' @local power - the power of ten being divided out
+' @local digit - the digit at that power
+' @local started - TRUE once a non-zero digit has been appended
+
+    if value < 0
+        lbChar("-")
+        value := -value
+    started := false
+    power := 1_000_000_000
+    repeat while power > 0
+        digit := value / power
+        value -= digit * power
+        if digit <> 0 OR started OR power == 1
+            lbChar("0" + digit)
+            started := true
+        power /= 10
+
+PRI lbFlush()
+' Print the line buffer as one debug line and empty it.
+
+    debug(zstr_(@lineBuf))
+    lbReset()
+
+PRI startRecorder() : ok
+' Launch the bus monitor as a flight recorder on cog 7 and release its trigger poll.
+'
+' @returns ok - TRUE if the recorder is running
+
+    ok := mon.arm(mon.REC_RING, mon.REC_RING_BYTES, mon.REC_SEGS, mon.REC_CTL)
+    if ok
+        mon.trigger()
+
+PRI sampleAt(baseOff, idx) : sample
+' One recorder sample, by position in the held window.
+'
+' @param baseOff - ring offset of held sample 0, plus one ring length (so it is never negative)
+' @param idx - held sample index, 0 = oldest
+' @returns sample - the sample byte: bit 0 MOSI, bit 1 MISO, bit 4 CS, bit 7 SCK
+
+    sample := BYTE[mon.REC_RING + ((baseOff + idx) // mon.REC_RING_BYTES)]
+
+PRI findCsEdge(baseOff, fromIdx, bRise) : found | idx, csMask, here, older
+' The newest CS edge at or before held sample fromIdx. A fall is a sample with CS low whose older
+' neighbour has CS high; a rise is the reverse. The index returned is the newer sample of the pair.
+'
+' @param baseOff - as sampleAt()
+' @param fromIdx - the newest held sample to look at
+' @param bRise - TRUE for a rise, FALSE for a fall
+' @returns found - the held sample index, or -1 if there is none
+' @local idx - held sample index
+' @local csMask - CS bit in a sample
+' @local here - CS bit of the sample
+' @local older - CS bit of the sample before it
+
+    found := -1
+    if fromIdx < 1
+        return
+    csMask := 1 << mon.CH_CS
+    repeat idx from fromIdx to 1
+        here := sampleAt(baseOff, idx) & csMask
+        older := sampleAt(baseOff, idx - 1) & csMask
+        if bRise
+            if here <> 0 AND older == 0
+                found := idx
+                quit
+        elseif here == 0 AND older <> 0
+            found := idx
+            quit
+
+PRI wireView(bDump) : pWhy | segs, entry, stopPtr, startCT, stopCT, nTrue, nHold, baseOff, j0
+' Decode the bytes after the newest CS fall of the frozen recorder. The span is the newest
+' segment, to where the streamer stopped; the newest CS fall is the CMD13 just sent. Prints the
+' span and, when asked, the raw samples around the fall; leaves the bytes in the wire arrays and
+' the window's position in wireBase, wireHold and wireJ0.
+'
+' @param bDump - TRUE to print the raw samples around the fall
+' @returns pWhy - a pointer to the reason when there is nothing to compare, else 0
+' @local segs - segments the recorder closed
+' @local entry - the newest segment's table entry
+' @local stopPtr - the hub address where the streamer stopped
+' @local startCT - GETCT at the segment's start
+' @local stopCT - GETCT where the streamer last stopped
+' @local nTrue - samples the segment took (one per two sysclks)
+' @local nHold - samples still in the ring (nTrue, at most the ring length)
+' @local baseOff - as sampleAt()
+' @local j0 - held sample index of the newest CS fall
+
+    pWhy := 0
+    wireCount := 0
+    segs := LONG[mon.REC_CTL][mon.CTL_SEGS]
+    stopPtr := LONG[mon.REC_CTL][mon.CTL_STOPPTR]
+    if segs == 0 OR stopPtr < mon.REC_RING OR stopPtr > mon.REC_RING + mon.REC_RING_BYTES
+        return @cWhyNoSegment
+    entry := (segs - 1) & (mon.REC_SEG_MAX - 1)
+    startCT := LONG[mon.REC_SEGS][entry * mon.REC_SEG_LONGS + 1]
+    stopCT := LONG[mon.REC_CTL][mon.CTL_STOPCT]
+    nTrue := (stopCT - startCT) >> 1
+    nHold := nTrue <# mon.REC_RING_BYTES
+    if nHold < 2
+        return @cWhyNoSegment
+    baseOff := ((stopPtr - mon.REC_RING) // mon.REC_RING_BYTES) - nHold + mon.REC_RING_BYTES
+
+    j0 := findCsEdge(baseOff, nHold - 1, false)
+    wireBase := baseOff
+    wireHold := nHold
+    wireJ0 := j0
+    lbReset()
+    lbStr(@"  [wire] segs=")
+    lbDec(segs)
+    lbStr(@" took=")
+    lbDec(nTrue)
+    lbStr(@" kept=")
+    lbDec(nHold)
+    lbStr(@" newest CS fall at held sample ")
+    lbDec(j0)
+    if nTrue > mon.REC_RING_BYTES
+        lbStr(@" RING WRAPPED")
+    lbFlush()
+    if j0 < 0
+        return @cWhyNoFall
+
+    decodeFrom(j0, nHold - 1, baseOff, false, true)
+    wireCount := dcBytes <# WIRE_MAX
+    wireLastEdge := dcLastEdge
+    if bDump
+        dumpRaw(baseOff, nHold, j0, wireLastEdge)
+    if wireCount < FRAME_BYTES
+        return @cWhyShortFrame
+    if wireMosiM[0] <> CMD13_FRAME_BYTE AND wireMosiS[0] <> CMD13_FRAME_BYTE AND wireMosiP[0] <> CMD13_FRAME_BYTE
+        return @cWhyNotCmd13
+
+PRI dumpRaw(baseOff, nHold, j0, lastEdge) | firstSample, winLen, spanLen, winIdx
+' Print the raw MISO samples from just before the CS fall to the last decoded SCK rising edge plus
+' RAW_TAIL_SAMPLES as dbgMemDump rows under a heading, at most RAW_WIN_SAMPLES of them; the heading
+' says when the cap cut the window.
+'
+' @param baseOff - as sampleAt()
+' @param nHold - held samples
+' @param j0 - held sample index of the CS fall
+' @param lastEdge - held sample index of the last decoded SCK rising edge, -1 if none
+' @local firstSample - held sample index where the window starts
+' @local winLen - samples in the window
+' @local spanLen - samples the window would hold without the cap
+' @local winIdx - offset in the window
+
+    firstSample := (j0 - RAW_PRE_SAMPLES) #> 0
+    if lastEdge < 0
+        spanLen := RAW_WIN_SAMPLES
+    else
+        spanLen := lastEdge + RAW_TAIL_SAMPLES + 1 - firstSample
+    spanLen <#= nHold - firstSample
+    winLen := spanLen <# RAW_WIN_SAMPLES
+    if winLen < 1
+        return
+    bytefill(@rawWin, 0, RAW_WIN_BYTES)
+    repeat winIdx from 0 to winLen - 1
+        if (sampleAt(baseOff, firstSample + winIdx) & (1 << mon.CH_MISO)) <> 0
+            BYTE[@rawWin][winIdx >> 3] |= $80 >> (winIdx & 7)
+    lbReset()
+    lbStr(@"wire raw MISO, one bit per sample, MSB first, the CS fall is sample ")
+    lbDec(j0 - firstSample)
+    lbStr(@" of ")
+    lbDec(winLen)
+    lbStr(@", the last decoded SCK rising edge is sample ")
+    lbDec(lastEdge - firstSample)
+    if spanLen > winLen
+        lbStr(@", CUT by the cap: the span to that edge is ")
+        lbDec(spanLen)
+        lbStr(@" samples")
+    utils.dbgMemDump(@lineBuf, @rawWin, (winLen + 7) >> 3)
+    lbReset()
+
+PRI decodeFrom(startIdx, endIdx, baseOff, bAux, bSelected) | idx, sample, sPrev, prevSck, pend, bits, vMm, vM0, vMp, vXm, vX0, vXp, eMm, eM0, eXm, eX0, sckMask, csMask
+' Form the bytes of the clocks between held samples startIdx and endIdx. One bit per SCK rising
+' edge, MSB first. S1 is the first sample that shows SCK high: MISO and MOSI are each formed at
+' S1-1, S1 and S1+1. The first WIRE_MAX bytes are kept, in the wire arrays or, when bAux, in the
+' aux arrays (MISO at the three points, MOSI at S1); every byte is counted. Sets dcBytes, dcEdges,
+' dcHigh, dcBytesFF, dcBytes00 and dcLastEdge (the held index of the last rising edge, -1 if none). With bSelected the decode ends at the next CS rise.
+'
+' @param startIdx - held sample index where the clocks start (the state before the first edge)
+' @param endIdx - held sample index where they end, inclusive
+' @param baseOff - as sampleAt()
+' @param bAux - TRUE to keep the bytes in the aux arrays
+' @param bSelected - TRUE to end at a CS rise (the clocks are those of a selected card)
+' @local idx - held sample index
+' @local sample - the sample
+' @local sPrev - the sample before it
+' @local prevSck - SCK level in the previous sample
+' @local pend - TRUE for the sample after a rising edge (S1+1)
+' @local bits - bits in the byte being formed
+' @local vMm - MISO bits formed so far at S1-1
+' @local vM0 - at S1
+' @local vMp - at S1+1
+' @local vXm - MOSI bits formed so far at S1-1
+' @local vX0 - at S1
+' @local vXp - at S1+1
+' @local eMm - MISO at S1-1 of the edge just seen
+' @local eM0 - MISO at S1 of that edge
+' @local eXm - MOSI at S1-1 of that edge
+' @local eX0 - MOSI at S1 of that edge
+' @local sckMask - SCK bit in a sample
+' @local csMask - CS bit in a sample
+
+    dcBytes := 0
+    dcEdges := 0
+    dcHigh := 0
+    dcBytesFF := 0
+    dcBytes00 := 0
+    dcLastEdge := -1
+    if startIdx >= endIdx
+        return
+    sckMask := 1 << mon.CH_SCK
+    csMask := 1 << mon.CH_CS
+    sPrev := sampleAt(baseOff, startIdx)
+    prevSck := sPrev & sckMask
+    pend := false
+    bits := 0
+    vMm := 0
+    vM0 := 0
+    vMp := 0
+    vXm := 0
+    vX0 := 0
+    vXp := 0
+    repeat idx from startIdx + 1 to endIdx
+        sample := sampleAt(baseOff, idx)
+        if bSelected AND (sample & csMask) <> 0
+            quit
+        if pend
+            vMm := (vMm << 1) | eMm
+            vM0 := (vM0 << 1) | eM0
+            vMp := (vMp << 1) | ((sample >> mon.CH_MISO) & 1)
+            vXm := (vXm << 1) | eXm
+            vX0 := (vX0 << 1) | eX0
+            vXp := (vXp << 1) | ((sample >> mon.CH_MOSI) & 1)
+            pend := false
+            bits++
+            if bits == 8
+                if dcBytes < WIRE_MAX
+                    if bAux
+                        BYTE[@auxMisoM][dcBytes] := vMm & $FF
+                        BYTE[@auxMiso][dcBytes] := vM0 & $FF
+                        BYTE[@auxMisoP][dcBytes] := vMp & $FF
+                        BYTE[@auxMosi][dcBytes] := vX0 & $FF
+                    else
+                        BYTE[@wireMisoM][dcBytes] := vMm & $FF
+                        BYTE[@wireMiso][dcBytes] := vM0 & $FF
+                        BYTE[@wireMisoP][dcBytes] := vMp & $FF
+                        BYTE[@wireMosiM][dcBytes] := vXm & $FF
+                        BYTE[@wireMosiS][dcBytes] := vX0 & $FF
+                        BYTE[@wireMosiP][dcBytes] := vXp & $FF
+                if (vM0 & $FF) == $FF
+                    dcBytesFF++
+                elseif (vM0 & $FF) == $00
+                    dcBytes00++
+                dcBytes++
+                bits := 0
+                vMm := 0
+                vM0 := 0
+                vMp := 0
+                vXm := 0
+                vX0 := 0
+                vXp := 0
+        if (sample & sckMask) <> 0 AND prevSck == 0
+            dcEdges++
+            dcLastEdge := idx
+            pend := true
+            eMm := (sPrev >> mon.CH_MISO) & 1
+            eM0 := (sample >> mon.CH_MISO) & 1
+            eXm := (sPrev >> mon.CH_MOSI) & 1
+            eX0 := (sample >> mon.CH_MOSI) & 1
+            dcHigh += eM0
+        prevSck := sample & sckMask
+        sPrev := sample
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}
