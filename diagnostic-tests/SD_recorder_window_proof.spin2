@@ -1,0 +1,1069 @@
+{Spin2_v49}
+'' =================================================================================================
+''
+''   File....... SD_recorder_window_proof.spin2
+''   Purpose.... Prove, against a bus whose edge times are known, what the bus recorder reports
+''               across a ring wrap: where the streamer stopped, how long the segment ran, where
+''               the next segment opens, and whether anything outside the ring is disturbed
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... NOV 2026
+''   Updated.... 12 NOV 2026
+''
+'' =================================================================================================
+''
+'' THIS PROGRAM SENDS NO DATA TO THE CARD: no sector is written. The driver's stop() sends CMD59(0)
+'' (CRC checking off), which is a command and not a data write. Before the driver starts, this cog
+'' (cog 1) generates the edges on CS (P60) or SCK (P61) itself, at times it schedules, so in P0 to P4
+'' every expected value comes from that schedule and never from the recorder's readings. The
+'' recorder's readings are compared with the schedule and printed, never used as the expectation.
+'' P5 generates nothing: its scored checks are the read statuses and CRCs against the reference reads,
+'' that at least one segment closed per round, that none of the three no-segment tests fired, the hub
+'' health, and the safety check that no segment pointer lay outside the ring (checked after every
+'' driver call, once the recorder has had time to close the segment). The open-address chain and the
+'' TX-bit transitions are printed as readings. Whether the observer kept printing is read from the
+'' observer's tick lines in the log, which this program cannot see: they are the known answer for
+'' the debug channel staying alive.
+''
+'' THE HEALTH LINE. Scored: the guard band, the segment-table entries past the closed segments, and
+'' cog 7's stack sentinels. Printed as a reading and never scored: the debugger region's CRC before
+'' (the baseline taken in S0) and after, and whether they are equal.
+''
+''     cd tools && ./run_test.sh ../diagnostic-tests/SD_recorder_window_proof.spin2 -t 120
+''
+'' THE PIN GENERATOR'S SAFETY RULES. MOSI (P59) is driven high from the first moment to the last:
+'' a command needs a zero start bit, so the card receives nothing. CS toggles only while SCK is low.
+'' SCK toggles only while CS is high (dummy clocks). This program itself never drives P44, P54, P56,
+'' P57, P58, P62 or P63; the monitor configures P56, P57 and P63 (DIRL and WRPIN) as the recorder's
+'' lanes. The pins are floated before the driver starts, and this cog drives no SD pin from then
+'' on: P5 and everything after the driver starts leave the bus to the driver.
+''
+'' THE PHASES. Each prints one line on every path: its reading, or why it was skipped. A reading
+'' line is printed even when the freeze timed out:
+''     [Pn] done stage segs stopPtr startCT stopCT held took T0 T1 | segs0 stopOut held<2 fired | stack
+'' followed by a ring line (unwritten bytes, edges found, the offsets of the first three and the last,
+'' `none` where absent) and a health line (guard band, table beyond segs, cog 7's stack, debugger-
+'' region CRC). The three tests are the ones the probes use to decide there is no segment to decode;
+'' `fired` names the first that is true. If the recorder refuses to arm, the reading line says so and
+'' no control-block value is read.
+''
+''   S0  the program ends below the guard band (the margin is printed); the debugger-region CRC is
+''       steady across a print; the mirror CRC
+''   S1  on synthetic readings each case sets exactly the expected set of the three flags
+''   P0  no edges: segs 0, stopPtr 0, the ring unwritten
+''   P1  8 CS toggles, no wrap: the segment's length, stop pointer and edge spacing
+''   P2  CS toggles for 130 ms: the ring wrapped, and the stop pointer is where the schedule says
+''   P3  the same on SCK, then 1 ms quiet: the stop time, and the next segment's open address
+''   P4  four runs of 2.2, 3.3, 85 and 0.2 ring lengths: each run's edges are placed from that run's
+''       measured start; the prediction of each start from the previous measured start must be off by
+''       the same amount (within one block) in every run; where the newest edges of the third run
+''       sit under both models of the FIFO block after a wrap
+''   S3  the card initialises in RAW mode and the reference reads are taken
+''   P5b the reference reads repeat 20 times with no recorder
+''   P5  the same reads repeat 40 times under one recorder session
+''
+'' When P3 closed no segment, P4 and P5 are skipped for that reason. When P3's next open address lies
+'' outside the ring, P4 is skipped, and P5 runs only when both P3 and P4 kept the next open address
+'' inside the ring: such a segment would be opened by a WRFAST outside the ring. P4 stops generating
+'' after the first run whose next open address lies outside the ring. P5 waits P5_SETTLE_US after each
+'' driver call so the recorder closes the segment where this program can check it, checks every
+'' segment closed since the last check, and at the first one that implies an address outside the ring
+'' freezes the recorder at once and stops. Between the runs of P4 the bus is quiet for 1 ms.
+''
+'' Settings: DEBUG_COGS=%11, DEBUG_PIN_RX=54 (P63 is the recorder's SCK lane), BUS_RECORDER.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' Per-cog debug-INTERRUPT enable, one bit per cog: the observer (cog 0) and this suite (cog 1).
+     DEBUG_COGS      = %0000_0011
+
+     ' The receive pin moves off P63, the recorder's SCK lane. P54 must be free on the board.
+     DEBUG_PIN_RX    = 54
+
+     SD_CS           = 60
+     SD_MOSI         = 59
+     SD_MISO         = 58
+     SD_SCK          = 61
+
+     SUITE_STACK_LONGS = 1024
+
+     ' The recorder's fixed layout
+     RING_BASE       = mon.REC_RING
+     RING_BYTES      = mon.REC_RING_BYTES
+     RING_END        = RING_BASE + RING_BYTES
+     QUIET           = mon.REC_QUIET_CLKS
+     MARGIN          = mon.REC_MARGIN
+     CS_BIT          = 1 << mon.CH_CS
+     SCK_BIT         = 1 << mon.CH_SCK
+     TX_BIT          = 1 << 6
+     TABLE_BYTES     = mon.REC_SEG_MAX * mon.REC_SEG_LONGS * 4
+
+     ' The generator's schedule
+     PERIOD          = 32_000                      ' sysclks between edges
+     HALF            = PERIOD / 2                  ' samples between edges (one sample per 2 sysclks)
+     LEAD            = 64_000                      ' sysclks from the call to the first edge
+     DELTA           = 15                          ' samples from an edge to the segment's first sample (mid of 7..23)
+     TOL             = 128                         ' bytes
+     BLOCK           = 64
+     FREEZE_US       = 50                          ' the freeze must follow the last edge within this
+
+     ' Guard band: filled before the first phase, compared after every phase
+     GUARD_BASE      = $3_0000
+     GUARD_TOP       = mon.REC_NOTE
+     FILL            = $5A
+     FILL_LONG       = $5A5A_5A5A
+     EXTENT_ALLOW    = 4096                        ' VAR of the objects and cog 0's stack, above @varMark
+
+     ' The debugger's hub region, and its mirror
+     DBG_BASE        = $7_C000
+     DBG_MIRROR      = $F_C000
+     DBG_BYTES       = $3800
+     CRC_POLY        = $EDB8_8320
+
+     EDGE_MAX        = 64
+     RUN_COUNT       = 4
+     NEWEST          = 16                          ' edges that fit the ring: 15 x 16_000 gap < 245_760
+
+     BIG_SECTORS     = 32
+     BIG_BYTES       = BIG_SECTORS * 512
+     ROUNDS_REF      = 20
+     ROUNDS_REC      = 40
+     ROUND_GAP_MS    = 250
+     P5_SETTLE_US    = 600                         ' after a driver call: the 500 us quiet plus margin
+
+     ' The three flags of a reading, packed
+     FLAG_SEGS0      = 1
+     FLAG_STOPOUT    = 2
+     FLAG_HELD2      = 4
+
+     ' What a reading says is wrong with it
+     WHY_NONE        = 0
+     WHY_SEGS0       = 1
+     WHY_STOPOUT     = 2
+     WHY_HELD        = 3
+
+#pragma exportdef SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+#pragma exportdef BUS_RECORDER
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+    mon   : "isp_bus_monitor"                   ' armed as a flight recorder (cog 7)
+
+VAR
+    LONG varMark                                ' the end of the program's own VAR is found from here
+
+DAT
+
+suite_stack     LONG    0[SUITE_STACK_LONGS]
+suite_guard     LONG    0                       ' MUST stay immediately after suite_stack
+suite_done      LONG    0
+
+bigBuf          BYTE    0[BIG_BYTES]
+bigBuf_guard    BYTE    0[utils.GUARD_SIZE]
+lbaBuf          BYTE    0[512]
+lbaBuf_guard    BYTE    0[utils.GUARD_SIZE]
+cidBuf          BYTE    0[16]
+cidBuf_guard    BYTE    0[utils.GUARD_SIZE]
+
+' The reading just collected
+rDone           LONG    0
+rStage          LONG    0
+rSegs           LONG    0
+rStopPtr        LONG    0
+rStartCT        LONG    0
+rStopCT         LONG    0
+rTook           LONG    0
+rHeld           LONG    0
+rT0             LONG    0
+rT1             LONG    0
+rSegs0          LONG    0
+rStopOut        LONG    0
+rHeld2          LONG    0
+rStopEnd        LONG    0
+rWhy            LONG    0
+
+' The ring scan
+unwritten       LONG    0
+edgeCount       LONG    0
+txEdges         LONG    0
+edgeLast        LONG    -1                      ' offset of the last edge, -1 if none; counts edges past EDGE_MAX too
+edgeAt          LONG    0[EDGE_MAX]
+edgeTxt         BYTE    0[4 * 12]               ' four numbers or "none" as text, for the ring line
+
+' The schedule of the phase just run, and the freeze bracket
+e0              LONG    0
+eLast           LONG    0
+tBefore         LONG    0
+tAfter          LONG    0
+runN            LONG    34, 52, 1300, 4        ' edges per run of P4: all even, so CS ends high
+runStart        LONG    0[RUN_COUNT]            ' each run's MEASURED start offset (the prediction where none was measured)
+runPred         LONG    0[RUN_COUNT]            ' each run's start predicted from the previous run's measured start
+runLag          LONG    0[RUN_COUNT]            ' measured start minus predicted start, the shorter way round
+
+' Baselines and reference readings
+dbgBase         LONG    0
+recArmed        LONG    0                       ' TRUE if the last armRecorder() was accepted
+sawOutside      LONG    0                       ' TRUE once a next-open address fell outside the ring
+p3NoSeg         LONG    0                       ' TRUE if P3 closed no segment, so it has no next open address
+ringProven      LONG    0                       ' TRUE once P3 and P4 both ran and stayed inside the ring
+nextOpenAddr    LONG    0                       ' the address nextOpenOutside() last computed
+p5Stopped       LONG    0                       ' TRUE if P5 stopped early on an address outside the ring
+p5Rounds        LONG    0                       ' rounds P5 completed
+p5Checked       LONG    0                       ' table entries P5 has checked
+p5Watching      LONG    0                       ' TRUE while the reads run under the recorder
+refBig          LONG    0
+refLba          LONG    0
+refCid          LONG    0
+badStatus       LONG    0
+badCrc          LONG    0
+failName        LONG    0                       ' the first failing call of a phase (0 if none)
+failRound       LONG    0
+failStatus      LONG    0
+healthGuard     LONG    0
+healthTable     LONG    0
+healthStack     LONG    0
+healthCrc       LONG    0
+
+PUB go() | suiteCog
+'' Entry point. Cog 0 launches the suite on cog 1 through the cog-map guard, watches it, reports,
+'' and emits END_SESSION. It touches no SD hardware.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody() | status
+' Runs on the launched cog. The done flag is set here so an early return still reaches the observer.
+
+    runTests()
+    status := sd.unmount()                      ' ends the RAW session, early return included
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
+    suite_done := 1
+
+PRI runTests() | ok0, ok3
+' The order matters: the pin generator runs only before the driver starts, P4 runs only when P3
+' found the next open address inside the ring, and P5 only when P3 and P4 both did. Every phase
+' prints a line on every path.
+
+    ok0 := stageS0()
+    stageS1()
+    sawOutside := false
+    p3NoSeg := false
+    ringProven := false
+    if ok0
+        phaseP0()
+        phaseP1()
+        phaseP2()
+        phaseP3()
+        if p3NoSeg
+            skipLine(@"P4", @"P3 closed no segment, so it has no next open address")
+        elseif sawOutside
+            skipLine(@"P4", @"P3 found the next open address outside the ring")
+        else
+            phaseP4()
+    else
+        skipLine(@"P0", @"S0 failed")
+        skipLine(@"P1", @"S0 failed")
+        skipLine(@"P2", @"S0 failed")
+        skipLine(@"P3", @"S0 failed")
+        skipLine(@"P4", @"S0 failed")
+    pinf(SD_SCK)                                ' the clock first, so no edge can meet a floating CS or MOSI
+    pinf(SD_CS)
+    pinf(SD_MOSI)
+    ok3 := stageS3()
+    if ok3
+        phaseP5b()
+        if ringProven
+            phaseP5()
+        else
+            skipLine(@"P5", @"P3 and P4 did not both keep the next open address inside the ring")
+    else
+        skipLine(@"P5b", @"S3 failed: the card or a reference read did not succeed")
+        skipLine(@"P5", @"S3 failed: the card or a reference read did not succeed")
+
+PRI skipLine(pTag, pWhy)
+    debug("[", zstr_(pTag), "] skipped: ", zstr_(pWhy))
+
+' ---- the pin generator ---------------------------------------------------------------------
+
+PRI busSafe()
+' The bus's rest state, in the order the rules allow: MOSI high, CS high (SCK is low or floating
+' low), then SCK low while CS is high.
+
+    pinh(SD_MOSI)
+    pinh(SD_CS)
+    pinl(SD_SCK)
+
+PRI genEdges(pinNo, nEdges, perClk, leadClk) : firstCT | tgt
+' Toggle one pin nEdges times, edge k at firstCT + k * perClk sysclks, timed by CT1 so the spacing
+' is exact. The caller guarantees the pin's rule (CS while SCK is low, SCK while CS is high).
+'
+' @param pinNo - P60 or P61
+' @param nEdges - edges to generate
+' @param perClk - sysclks between edges
+' @param leadClk - sysclks from the call to the first edge
+' @returns firstCT - GETCT value of the first edge
+' @local tgt - the edge time being waited for
+
+    ORG
+              GETCT     tgt
+              ADD       tgt, leadClk
+              MOV       firstCT, tgt
+              SUB       tgt, perClk
+.next         ADDCT1    tgt, perClk
+              WAITCT1
+              DRVNOT    pinNo
+              DJNZ      nEdges, #.next
+    END
+
+' ---- the schedule's arithmetic ----------------------------------------------------------------
+
+PRI cyc(d) : r
+' @param d - a difference of ring offsets, any sign
+' @returns r - the same difference as the shorter way round the ring, in -R/2 .. R/2
+
+    r := (d + RING_BYTES + RING_BYTES / 2) // RING_BYTES - RING_BYTES / 2
+
+PRI offOf(dt) : offs
+' @param dt - sysclks after the first edge of a segment that starts at ring offset 0
+' @returns offs - the ring offset of the sample taken then
+
+    offs := ((dt >> 1) - DELTA + RING_BYTES) // RING_BYTES
+
+PRI posA(s, n) : offs
+' Offset of sample n of a segment that started at offset s when every wrap goes to the ring base.
+
+    if n < RING_BYTES - s
+        offs := s + n
+    else
+        offs := (n - (RING_BYTES - s)) // RING_BYTES
+
+PRI posB(s, n) : offs | m
+' Offset of sample n when only the first wrap goes to the ring base and later wraps go back to the
+' segment's start address.
+
+    if n < RING_BYTES - s
+        offs := s + n
+    else
+        m := n - (RING_BYTES - s)
+        if m < RING_BYTES
+            offs := m
+        else
+            offs := s + (m - RING_BYTES) // (RING_BYTES - s)
+
+PRI nextOff(offs) : nxt
+' Where the recorder opens the next segment, as an offset: the last-edge offset plus the margin,
+' rounded up to a block, wrapped once.
+
+    nxt := (offs + MARGIN + BLOCK - 1) & $FFFF_FFC0
+    if nxt >= RING_BYTES
+        nxt -= RING_BYTES
+
+PRI nearEdge(wantOff, tolB) : hit | i, n
+' @returns hit - TRUE if an edge of the latest scan lies within tolB bytes of the wanted offset
+
+    hit := false
+    n := edgeCount <# EDGE_MAX
+    if n > 0                                    ' a count-down loop would run on an empty set
+        repeat i from 0 to n - 1
+            if abs(cyc(edgeAt[i] - wantOff)) <= tolB
+                hit := true
+                quit
+
+PRI nextOpenOutside(idx) : outside | lastPtr
+' Reads the closed segment-table entry idx, recomputes the address the recorder opens the next
+' segment at (the last edge plus the margin, rounded up to a block, wrapped once) and leaves it in
+' nextOpenAddr.
+'
+' @param idx - the entry's segment number
+' @returns outside - TRUE if that address lies outside the ring, or if the entry is not closed yet
+
+    if LONG[mon.REC_CTL][mon.CTL_SEGS] <= idx
+        nextOpenAddr := 0
+        outside := true
+    else
+        lastPtr := LONG[mon.REC_SEGS][(idx & (mon.REC_SEG_MAX - 1)) * mon.REC_SEG_LONGS + 2]
+        nextOpenAddr := (lastPtr + MARGIN + BLOCK - 1) & $FFFF_FFC0
+        if nextOpenAddr >= RING_END
+            nextOpenAddr -= RING_BYTES
+        outside := nextOpenAddr < RING_BASE OR nextOpenAddr >= RING_END
+
+' ---- reading the recorder ---------------------------------------------------------------------
+
+PRI judge(segs, stopPtr, startCT, stopCT) : why
+' The three tests that say there is no segment to decode, from the readings. Sets rSegs0, rStopOut,
+' rStopEnd, rTook, rHeld and rHeld2.
+'
+' @returns why - WHY_SEGS0, WHY_STOPOUT or WHY_HELD for the first test that is true, else WHY_NONE
+
+    rSegs0 := segs == 0
+    rStopOut := stopPtr < RING_BASE OR stopPtr > RING_END
+    rStopEnd := stopPtr == RING_END
+    rTook := 0
+    if segs <> 0
+        rTook := (stopCT - startCT) >> 1
+    rHeld := rTook <# RING_BYTES
+    rHeld2 := rHeld < 2
+    if rSegs0
+        why := WHY_SEGS0
+    elseif rStopOut
+        why := WHY_STOPOUT
+    elseif rHeld2
+        why := WHY_HELD
+    else
+        why := WHY_NONE
+
+PRI whyName(why) : pName
+    case why
+        WHY_SEGS0:
+            pName := @"segs0"
+        WHY_STOPOUT:
+            pName := @"stopOut"
+        WHY_HELD:
+            pName := @"held<2"
+        other:
+            pName := @"none"
+
+PRI scanRing(mask, skipZero) | i, b, prev, d
+' Count the unwritten (zero) bytes, the transitions of the lane in mask (offsets of the first
+' EDGE_MAX are stored, the last is always kept) and the transitions of the TX bit between two
+' written bytes. Bytes beside an unwritten byte are not compared for the lane when skipZero is
+' set: the bus is held at MOSI high there, so a written byte is never zero.
+
+    unwritten := 0
+    edgeCount := 0
+    edgeLast := -1
+    txEdges := 0
+    longfill(@edgeAt, 0, EDGE_MAX)              ' only this scan's edges are ever consulted
+    prev := 0
+    repeat i from 0 to RING_BYTES - 1
+        b := BYTE[RING_BASE + i]
+        if b == 0
+            unwritten++
+        d := b ^ prev
+        if i > 0
+            if skipZero == 0 OR (b <> 0 AND prev <> 0)
+                if d & mask
+                    if edgeCount < EDGE_MAX
+                        edgeAt[edgeCount] := i
+                    edgeCount++
+                    edgeLast := i
+            if b <> 0 AND prev <> 0 AND (d & TX_BIT)
+                txEdges++
+        prev := b
+
+PRI edgeText(slot, v) : pTxt | p, n, t, i
+' @param slot - 0..3, which of the four text buffers to use
+' @param v - an offset, or negative for none
+' @returns pTxt - the offset as decimal text, or "none"
+
+    p := @edgeTxt + slot * 12
+    pTxt := p
+    if v < 0
+        bytemove(p, @"none", 5)
+    else
+        n := 1                                  ' digits in v
+        t := v
+        repeat while t >= 10
+            t /= 10
+            n++
+        BYTE[p + n] := 0
+        t := v
+        repeat i from n - 1 to 0                ' n >= 1, so this counts down by design
+            BYTE[p + i] := "0" + t // 10
+            t /= 10
+
+PRI flagsNow() : f
+' @returns f - the three flags of the reading judged last, packed
+    f := 0
+    if rSegs0
+        f |= FLAG_SEGS0
+    if rStopOut
+        f |= FLAG_STOPOUT
+    if rHeld2
+        f |= FLAG_HELD2
+
+PRI collect(pTag, mask, skipZero)
+' Wait for the recorder to finish, read its control block and newest table entry, judge the
+' reading, scan the ring and print the reading, ring and health lines. Runs on every path. When
+' the last arm was refused no control-block value is read: the reading is all zero and says so.
+
+    rDone := 0
+    rStage := 0
+    rSegs := 0
+    rStopPtr := 0
+    rStopCT := 0
+    rT0 := 0
+    rT1 := 0
+    rStartCT := 0
+    if recArmed
+        if mon.waitDone(1000)
+            rDone := 1
+        rStage := LONG[mon.REC_CTL][mon.CTL_STAGE]
+        rSegs := LONG[mon.REC_CTL][mon.CTL_SEGS]
+        rStopPtr := LONG[mon.REC_CTL][mon.CTL_STOPPTR]
+        rStopCT := LONG[mon.REC_CTL][mon.CTL_STOPCT]
+        rT0 := LONG[mon.REC_CTL][mon.CTL_T0]
+        rT1 := LONG[mon.REC_CTL][mon.CTL_T1]
+        if rSegs <> 0
+            rStartCT := LONG[mon.REC_SEGS][((rSegs - 1) & (mon.REC_SEG_MAX - 1)) * mon.REC_SEG_LONGS + 1]
+    else
+        debug("[", zstr_(pTag), "] the recorder was not armed: no reading taken")
+    rWhy := judge(rSegs, rStopPtr, rStartCT, rStopCT)
+    scanRing(mask, skipZero)
+    debug("[", zstr_(pTag), "] done=", udec_(rDone), " stage=", udec_(rStage), " segs=", udec_(rSegs), " stopPtr=", uhex_long_(rStopPtr), " startCT=", uhex_long_(rStartCT), " stopCT=", uhex_long_(rStopCT), " held=", udec_(rHeld), " took=", udec_(rTook), " T0=", uhex_long_(rT0), " T1=", uhex_long_(rT1), " | segs0=", udec_(rSegs0 & 1), " stopOut=", udec_(rStopOut & 1), " held<2=", udec_(rHeld2 & 1), " fired=", zstr_(whyName(rWhy)), " | stack=", udec_(mon.stackIntact() & 1))
+    if rStopEnd
+        debug("[", zstr_(pTag), "] stopPtr is exactly ringEnd")
+    if rTook > RING_BYTES
+        debug("[", zstr_(pTag), "] RING WRAPPED")
+    debug("[", zstr_(pTag), "] unwritten=", udec_(unwritten), " edges=", udec_(edgeCount), zstr_(edgeCount > EDGE_MAX ? @" (first 64 stored)" : @" "), " at ", zstr_(edgeText(0, edgeCount > 0 ? edgeAt[0] : -1)), " ", zstr_(edgeText(1, edgeCount > 1 ? edgeAt[1] : -1)), " ", zstr_(edgeText(2, edgeCount > 2 ? edgeAt[2] : -1)), " last ", zstr_(edgeText(3, edgeLast)), " txEdges(reading)=", udec_(txEdges))
+    health(pTag)
+
+PRI health(pTag) | i, nFrom
+' Count what changed outside the ring: the guard band, the table entries past the closed
+' segments, and cog 7's stack sentinels (all scored), and read the debugger region's CRC against its
+' baseline (printed, not scored). Sets healthGuard, healthTable, healthStack and healthCrc, and
+' prints them.
+
+    healthGuard := 0
+    repeat i from GUARD_BASE to GUARD_TOP - 4 step 4
+        if LONG[i] <> FILL_LONG
+            healthGuard++
+    healthTable := 0
+    nFrom := (rSegs <# mon.REC_SEG_MAX) * mon.REC_SEG_LONGS
+    if nFrom < mon.REC_SEG_MAX * mon.REC_SEG_LONGS      ' a full table has nothing beyond it
+        repeat i from nFrom to mon.REC_SEG_MAX * mon.REC_SEG_LONGS - 1
+            if LONG[mon.REC_SEGS][i] <> FILL_LONG
+                healthTable++
+    healthStack := mon.stackIntact()
+    healthCrc := getcrc(DBG_BASE, CRC_POLY, DBG_BYTES)
+    debug("[", zstr_(pTag), "] health guardChanged=", udec_(healthGuard), " tableChanged=", udec_(healthTable), " cog7Stack=", udec_(healthStack & 1), " | reading: dbgCRC before=", uhex_long_(dbgBase), " after=", uhex_long_(healthCrc), " equal: ", zstr_(healthCrc == dbgBase ? @"yes" : @"no"))
+
+PRI healthy() : ok
+    ok := healthGuard == 0 AND healthTable == 0 AND healthStack <> 0
+
+PRI beginPhase() : ok
+' For the phases that run before the driver starts: put the bus at rest, then arm the recorder.
+
+    busSafe()
+    ok := armRecorder()
+
+PRI armRecorder() : ok
+' Zero the ring, refill the table, then arm and trigger the recorder. It touches no SD pin, so it is
+' safe once the driver owns them.
+
+    longfill(RING_BASE, 0, RING_BYTES / 4)
+    bytefill(mon.REC_SEGS, FILL, TABLE_BYTES)
+    ok := mon.arm(mon.REC_RING, mon.REC_RING_BYTES, mon.REC_SEGS, mon.REC_CTL)
+    recArmed := ok
+    if ok
+        mon.trigger()
+    else
+        longfill(mon.REC_CTL, 0, mon.CTL_LONGS)
+        debug("  the recorder refused to arm")
+
+PRI freezeNow()
+' Freeze the recorder, bracketing the call with GETCT.
+
+    tBefore := getct()
+    mon.freeze()
+    tAfter := getct()
+
+PRI chk(cond, pMsg)
+    utils.evaluateSubBool(cond, pMsg, true)
+
+' ---- S0, S1 -----------------------------------------------------------------------------------
+
+PRI stageS0() : ok | dataEnd, varAt, extent, room, crcA, crcB, crcM
+' The program must end below the guard band before the band is filled, because the fill would
+' overwrite anything above it. The measured addresses are the end of this object's DAT and the start
+' of its VAR, whichever is higher; the allowance for the VARs of the objects after it and cog 0's
+' stack is an assumption, so the margin it leaves is printed and is what the check tests. Then the
+' debugger region's CRC is taken twice, and its mirror once. The debugger may legitimately change
+' its own region, so its CRC is a reading, printed here and in every health line, and never scored.
+
+    utils.startTest(@"S0: the program ends below the guard band")
+    utils.setCheckCountPerTest(1)
+    dataEnd := @cidBuf_guard + utils.GUARD_SIZE
+    varAt := @varMark
+    extent := (dataEnd #> varAt) + EXTENT_ALLOW
+    room := GUARD_BASE - extent
+    ok := room > 0
+    debug("[S0] dataEnd=", uhex_long_(dataEnd), " varAt=", uhex_long_(varAt), " allowance=", udec_(EXTENT_ALLOW), " extent=", uhex_long_(extent), " margin to guardBase=", sdec_(room))
+    chk(ok, @"program extent leaves a margin below the guard band")
+    if ok
+        bytefill(GUARD_BASE, FILL, GUARD_TOP - GUARD_BASE)
+    crcA := getcrc(DBG_BASE, CRC_POLY, DBG_BYTES)
+    debug("[S0] guardBase=", uhex_long_(GUARD_BASE), " guardTop=", uhex_long_(GUARD_TOP), " dbgCRC#1=", uhex_long_(crcA))
+    crcB := getcrc(DBG_BASE, CRC_POLY, DBG_BYTES)
+    crcM := getcrc(DBG_MIRROR, CRC_POLY, DBG_BYTES)
+    debug("[S0] dbgCRC#2=", uhex_long_(crcB), " steady: ", zstr_(crcA == crcB ? @"yes" : @"no"), " (reading) mirrorCRC=", uhex_long_(crcM), " mirror ", zstr_(crcM == crcA ? @"equal: region unprotected" : @"differs: region protected"))
+    dbgBase := crcA
+
+PRI synth(pName, expFlags, segs, stopPtr, startCT, stopCT) | why, got
+' One synthetic reading: all three flags, packed, against the case's expected set.
+
+    why := judge(segs, stopPtr, startCT, stopCT)
+    got := flagsNow()
+    debug("[S1] ", zstr_(pName), ": segs0=", udec_(got & 1), " stopOut=", udec_((got >> 1) & 1), " held<2=", udec_((got >> 2) & 1), " (fired=", zstr_(whyName(why)), ") expected set=", udec_(expFlags), " got set=", udec_(got))
+    utils.evaluateSubValue(got, pName, expFlags)
+
+PRI stageS1()
+    utils.startTest(@"S1: each synthetic reading sets exactly its expected set of the three flags")
+    utils.setCheckCountPerTest(4)
+    synth(@"segs=0: all three", FLAG_SEGS0 | FLAG_STOPOUT | FLAG_HELD2, 0, 0, 0, 0)
+    synth(@"stopPtr past ringEnd: stopOut only", FLAG_STOPOUT, 1, RING_END + 64, 0, 100_000)
+    synth(@"stopCT = startCT + 2: held<2 only", FLAG_HELD2, 1, RING_BASE + 1000, 5000, 5002)
+    synth(@"a valid reading: none", 0, 1, RING_BASE + 5000, 1000, 11_000)
+
+' ---- P0 .. P4 ---------------------------------------------------------------------------------
+
+PRI phaseP0() | ok
+    utils.startTest(@"P0: no edges - the recorder holds nothing")
+    utils.setCheckCountPerTest(5)
+    ok := beginPhase()
+    if ok
+        waitms(2)
+        freezeNow()
+    collect(@"P0", CS_BIT, 1)
+    chk(ok AND rDone <> 0, @"recorder armed and finished")
+    chk(rSegs == 0, @"no segment closed")
+    chk(rStopPtr == 0, @"stopPtr is 0")
+    chk(rWhy == WHY_SEGS0 AND unwritten == RING_BYTES, @"segs0 fires and the whole ring is unwritten")
+    chk(healthy(), @"health is clean")
+
+PRI phaseP1() | ok, expTook, expStop, d, i, bad
+' Eight CS toggles then quiet: one segment from the ring base, closed by the quiet period.
+
+    utils.startTest(@"P1: 8 CS toggles, no wrap")
+    utils.setCheckCountPerTest(9)
+    expTook := (7 * HALF) + QUIET / 2                           ' the last edge, then the quiet period
+    expStop := RING_BASE + expTook
+    ok := beginPhase()
+    if ok
+        e0 := genEdges(SD_CS, 8, PERIOD, LEAD)
+        waitms(3)
+        freezeNow()
+    collect(@"P1", CS_BIT, 1)
+    d := rStopPtr - expStop
+    bad := 0
+    if edgeCount > 1                            ' a count-down loop would run on fewer than two edges
+        repeat i from 1 to (edgeCount <# EDGE_MAX) - 1
+            if abs(edgeAt[i] - edgeAt[i - 1] - HALF) > 1
+                bad++
+    else
+        bad := 1                                ' fewer than two edges cannot show a spacing
+    debug("[P1] expected took=", udec_(expTook), " stopPtr=", uhex_long_(expStop), " d=", sdec_(d), " unwritten expected=", udec_(RING_BYTES - expTook), " edge spacing bad=", udec_(bad))
+    chk(ok AND rDone <> 0, @"recorder armed and finished")
+    chk(rSegs == 1, @"one segment")
+    chk(LONG[mon.REC_SEGS][0] == RING_BASE, @"the segment starts at the ring base")
+    chk(abs(rTook - expTook) <= 64, @"took matches the schedule within 64")
+    chk(abs(d) <= TOL, @"stopPtr matches the schedule")
+    chk(abs(unwritten - (RING_BYTES - expTook)) <= TOL, @"unwritten matches the schedule")
+    chk(edgeCount == 7 AND bad == 0, @"7 edges, 16_000 samples apart")
+    chk(rWhy == WHY_NONE, @"no test fires")
+    chk(healthy(), @"health is clean")
+
+PRI phaseP2() | ok, k, matched, expA, expB, stopOff
+' CS toggles for 130 ms, frozen within 50 us of the last edge: the ring wraps many times.
+
+    utils.startTest(@"P2: CS toggles for 130 ms - the stop pointer after a wrap")
+    utils.setCheckCountPerTest(9)
+    ok := beginPhase()
+    if ok
+        e0 := genEdges(SD_CS, 1300, PERIOD, LEAD)
+        eLast := e0 + 1299 * PERIOD
+        freezeNow()
+    collect(@"P2", CS_BIT, 1)
+    stopOff := rStopPtr - RING_BASE
+    expA := offOf(tBefore - e0)
+    expB := offOf(tAfter - e0)
+    matched := 0
+    repeat k from 0 to NEWEST - 1
+        if nearEdge(offOf((1299 - k) * PERIOD), TOL)
+            matched++
+    debug("[P2] freeze after last edge: ", udec_((tBefore - eLast) / (clkfreq / 1_000_000)), " us; expected stop offset ", udec_(expA), "..", udec_(expB), " reported ", sdec_(stopOff), " newest edges matched ", udec_(matched), " of ", udec_(NEWEST))
+    chk(ok AND rDone <> 0, @"recorder armed and finished")
+    chk(rTook > RING_BYTES, @"the ring wrapped")
+    chk(rStopOut == 0, @"stopPtr is inside the ring")
+    chk(cyc(stopOff - expA) >= -TOL AND cyc(stopOff - expB) <= TOL, @"stopPtr is where the schedule says")
+    chk(unwritten == 0, @"no unwritten byte")
+    chk(matched == NEWEST, @"the newest 16 edges are where the schedule says")
+    chk(tAfter - eLast < FREEZE_US * (clkfreq / 1_000_000), @"frozen within 50 us of the last edge")
+    chk(rWhy == WHY_NONE, @"no test fires")
+    chk(healthy(), @"health is clean")
+
+PRI phaseP3() | ok, entry, lastPtr, nextPtr, expNext, inRing, gap
+' SCK toggles for 130 ms, 1 ms quiet, freeze: the segment closed by silence, and the address the
+' recorder will open the next segment at, recomputed as the recorder computes it.
+
+    utils.startTest(@"P3: SCK toggles for 130 ms, then quiet - the stop time and the next open")
+    utils.setCheckCountPerTest(8)
+    ok := beginPhase()
+    if ok
+        e0 := genEdges(SD_SCK, 1300, PERIOD, LEAD)
+        eLast := e0 + 1299 * PERIOD
+        waitms(1)
+        freezeNow()
+    collect(@"P3", SCK_BIT, 1)
+    gap := rStopCT - eLast
+    p3NoSeg := rSegs == 0
+    lastPtr := 0
+    nextPtr := 0
+    inRing := false
+    expNext := RING_BASE + nextOff(offOf(1299 * PERIOD))
+    if p3NoSeg
+        debug("[P3] no segment: no next open address is computed")
+    else
+        entry := ((rSegs - 1) & (mon.REC_SEG_MAX - 1)) * mon.REC_SEG_LONGS
+        lastPtr := LONG[mon.REC_SEGS][entry + 2]
+        nextPtr := (lastPtr + MARGIN + BLOCK - 1) & $FFFF_FFC0
+        if nextPtr >= RING_END
+            nextPtr -= RING_BYTES
+        inRing := nextPtr >= RING_BASE AND nextPtr < RING_END
+        sawOutside := NOT inRing OR rStopOut
+        debug("[P3] stopCT - last edge=", udec_(gap), " (quiet=", udec_(QUIET), "); lastPtr=", uhex_long_(lastPtr), " next open=", uhex_long_(nextPtr), " predicted=", uhex_long_(expNext), " ", zstr_(inRing ? @"IN RING" : @"OUTSIDE THE RING"))
+    chk(ok AND rDone <> 0, @"recorder armed and finished")
+    chk(rSegs == 1, @"one segment")
+    ' The upper bound is QUIET plus the recorder's own latency: the edge-to-poll delay, one
+    ' pass of its active loop including a hub RDLONG, and the XSTOP/GETPTR/GETCT tail, which
+    ' together come to under 128 sysclks.
+    chk(gap >= QUIET AND gap <= QUIET + 128, @"stopCT is the quiet period after the last edge")
+    chk(rWhy == WHY_NONE, @"no test fires")
+    chk(inRing, @"the next open address is inside the ring")
+    chk(abs(nextPtr - expNext) <= 2 * BLOCK, @"the next open address is within 2 blocks of the schedule")
+    chk(rStopOut == 0, @"stopPtr is inside the ring")
+    chk(healthy(), @"health is clean")
+
+PRI phaseP4() | ok, r, startOff, segsRead, badMask, lagOk, i, kk, k, e, m4, mA, mB, un, miss, l4, expo, isR4, isA, isB, overwritten, n, sm, stopOff, isSeam
+' Four runs in one session, 1 ms quiet after each. The third run is long enough to wrap the ring
+' many times from an off-base start: its newest edges are compared with where each model of the FIFO
+' block after a wrap puts them. The fourth run overwrites part of them. After each run the closed
+' segment's next open address is recomputed, and generation stops at the first one outside the ring.
+' Every run's edges are placed from that run's measured start, taken from the segment table. The
+' starts are scored as a chain apart from the edges: each start is predicted from the previous run's
+' measured start, and the differences (measured minus predicted) must agree within one block in every
+' run, which a constant pointer lag does and a wrong wrap model does not. An edge that lies within a
+' block of the stop head or of a run's measured start is a seam, where two unrelated bytes meet: it
+' is counted apart and never as unexplained.
+
+    utils.startTest(@"P4: four runs - segment starts and the newest edges after many wraps")
+    utils.setCheckCountPerTest(RUN_COUNT + 9)
+    ok := beginPhase()
+    if ok
+        repeat r from 0 to RUN_COUNT - 1
+            e0 := genEdges(SD_CS, runN[r], PERIOD, LEAD)
+            waitms(1)
+            if nextOpenOutside(r)
+                sawOutside := true
+                debug("[P4] run ", udec_(r), " next open address ", uhex_long_(nextOpenAddr), " is outside the ring or the segment is not closed: generation stopped")
+                quit
+        freezeNow()
+    collect(@"P4", CS_BIT, 1)
+    runPred[0] := 0
+    badMask := 0
+    segsRead := rSegs <# mon.REC_SEG_MAX
+    repeat r from 0 to RUN_COUNT - 1
+        if r < segsRead
+            startOff := LONG[mon.REC_SEGS][r * mon.REC_SEG_LONGS] - RING_BASE
+        else
+            startOff := -1
+        if startOff < 0 OR startOff >= RING_BYTES
+            badMask |= 1 << r                   ' not measured or outside the ring: the prediction stands in
+            runStart[r] := runPred[r]
+        else
+            runStart[r] := startOff
+        runLag[r] := cyc(runStart[r] - runPred[r])
+        if r < RUN_COUNT - 1
+            runPred[r + 1] := nextOff(posA(runStart[r], (runN[r] - 1) * HALF - DELTA))
+    lagOk := rSegs == RUN_COUNT AND badMask == 0
+    ' Two blocks: GETPTR may trail the streamer by up to the FIFO's 19 longs (76 bytes), and each
+    ' next-open address is rounded up to a block, so two runs with a healthy recorder can differ
+    ' by up to two blocks.
+    repeat r from 2 to RUN_COUNT - 1            ' run 0 starts at the ring base by construction and has no lag to compare
+        if abs(cyc(runLag[r] - runLag[1])) > 2 * BLOCK
+            lagOk := false
+    l4 := 3 * HALF + QUIET / 2
+    m4 := 0
+    mA := 0
+    mB := 0
+    un := 0
+    sm := 0
+    miss := 0
+    stopOff := rStopPtr - RING_BASE
+    n := edgeCount <# EDGE_MAX
+    if n > 0                                    ' a count-down loop would run on an empty set
+        repeat i from 0 to n - 1
+            e := edgeAt[i]
+            isR4 := false
+            repeat k from 1 to runN[3] - 1
+                if abs(cyc(e - posA(runStart[3], k * HALF - DELTA))) <= TOL
+                    isR4 := true
+            isA := false
+            isB := false
+            repeat kk from 0 to NEWEST - 1
+                k := runN[2] - 1 - kk
+                if abs(cyc(e - posA(runStart[2], k * HALF - DELTA))) <= TOL
+                    isA := true
+                if abs(cyc(e - posB(runStart[2], k * HALF - DELTA))) <= TOL
+                    isB := true
+            isSeam := abs(cyc(e - stopOff)) <= BLOCK
+            repeat r from 0 to RUN_COUNT - 1
+                if abs(cyc(e - runStart[r])) <= BLOCK
+                    isSeam := true
+            if isR4
+                m4++
+            elseif isA
+                mA++
+            elseif isB
+                mB++
+            elseif isSeam
+                sm++
+            else
+                un++
+    repeat kk from 0 to NEWEST - 1                                ' every edge of the third run that run 4 left must be found
+        k := runN[2] - 1 - kk
+        expo := posA(runStart[2], k * HALF - DELTA)
+        overwritten := cyc(expo - runStart[3]) >= -TOL AND cyc(expo - runStart[3]) <= l4 + TOL
+        if NOT overwritten AND NOT nearEdge(expo, TOL)
+            miss++
+    debug("[P4] edges: run4=", udec_(m4), " run3 as wrapped-to-base=", udec_(mA), " run3 as FBLOCK-lost=", udec_(mB), " at a seam=", udec_(sm), " unexplained=", udec_(un), " expected but absent=", udec_(miss))
+    chk(ok AND rDone <> 0, @"recorder armed and finished")
+    chk(rSegs == RUN_COUNT, @"four segments")
+    repeat r from 0 to RUN_COUNT - 1
+        debug("[P4] run ", udec_(r), " measured start=", udec_(runStart[r]), " predicted from the previous measured start=", udec_(runPred[r]), " difference=", sdec_(runLag[r]), " measured: ", zstr_(((badMask >> r) & 1) == 0 ? @"yes" : @"no"))
+        chk(((badMask >> r) & 1) == 0, @"segment start is a table entry inside the ring")
+    chk((badMask & 1) == 0 AND runStart[0] == 0, @"run 0 starts at the ring base")
+    chk(lagOk, @"the start differences of runs 1 to 3 agree within two blocks")
+    chk(un == 0 AND miss == 0, @"every edge in the ring is where the wrapped-to-base model puts it")
+    chk(mA > 0 AND mB == 0, @"run 3's surviving edges match the wrapped-to-base model alone")
+    chk(rWhy == WHY_NONE, @"no test fires")
+    chk(healthy(), @"health is clean")
+    chk(rStopOut == 0, @"stopPtr is inside the ring")
+    ringProven := ok AND NOT sawOutside
+
+' ---- S3, P5b, P5 -------------------------------------------------------------------------------
+
+PRI stageS3() : ok | st
+' Start the driver in RAW mode, then take the reference CRCs of a 32-sector read at LBA 0, of LBA 0
+' alone and of the CID. Nothing is written.
+
+    utils.startTest(@"S3: the card initialises in RAW mode and the reference reads succeed")
+    utils.setCheckCountPerTest(4)
+    utils.initGuard(@bigBuf_guard)
+    utils.initGuard(@lbaBuf_guard)
+    utils.initGuard(@cidBuf_guard)
+    st := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    chk(st == 0, @"initCardOnly()")
+    ok := st == 0
+    if ok
+        bytefill(@bigBuf, 0, BIG_BYTES)
+        st := sd.readSectorsRaw(0, BIG_SECTORS, @bigBuf)
+        utils.checkGuard(@bigBuf_guard, @"bigBuf guard")
+        refBig := getcrc(@bigBuf, CRC_POLY, BIG_BYTES)
+        chk(st == 0, @"readSectorsRaw() of 32 sectors")
+        ok := ok AND st == 0
+        st := sd.readSectorRaw(0, @lbaBuf)
+        utils.checkGuard(@lbaBuf_guard, @"lbaBuf guard")
+        refLba := getcrc(@lbaBuf, CRC_POLY, 512)
+        chk(st == 0, @"readSectorRaw() of LBA 0")
+        ok := ok AND st == 0
+        st := sd.readCIDRaw(@cidBuf)
+        utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+        refCid := getcrc(@cidBuf, CRC_POLY, 16)
+        chk(st == 0, @"readCIDRaw()")
+        ok := ok AND st == 0
+        debug("[S3] reference CRCs: 32 sectors=", uhex_long_(refBig), " LBA0=", uhex_long_(refLba), " CID=", uhex_long_(refCid))
+        if NOT ok
+            debug("[S3] a reference read failed: the references are not usable")
+    else
+        repeat 3
+            chk(false, @"not run: initCardOnly() failed")
+    ok := ok AND utils.requireSetup(ok, @"SETUP: initCardOnly")
+
+PRI noteFail(pName, roundNo, status)
+' Remember the first failing call of the phase: its name, the round and the status.
+
+    if failName == 0
+        failName := pName
+        failRound := roundNo
+        failStatus := status
+
+PRI showFail(pTag)
+    if failName == 0
+        debug("[", zstr_(pTag), "] first failing call: none")
+    else
+        debug("[", zstr_(pTag), "] first failing call: ", zstr_(failName), " in round ", udec_(failRound), " status=", sdec_(failStatus))
+
+PRI p5Check()
+' Check every table entry closed since the last check. At the first one whose next open address lies
+' outside the ring, freeze the recorder at once, print, and stop P5.
+
+    repeat while p5Checked < LONG[mon.REC_CTL][mon.CTL_SEGS] AND NOT p5Stopped
+        if nextOpenOutside(p5Checked)
+            freezeNow()
+            p5Stopped := true
+            sawOutside := true
+            debug("[P5] segment ", udec_(p5Checked), ": next open address ", uhex_long_(nextOpenAddr), " is outside the ring: frozen and stopped")
+        p5Checked++
+
+PRI beforeCall() : halted
+' Under P5, check the segments the host work since the last call may have closed.
+
+    halted := false
+    if p5Watching
+        p5Check()
+        halted := p5Stopped
+
+PRI afterCall() : halted
+' Under P5, wait longer than the recorder's quiet period after a driver call. That makes the recorder
+' close the call's segment now, where this cog can check it, and not at a time the host work between
+' calls would choose. Then check every segment closed since the last check.
+
+    halted := false
+    if p5Watching
+        waitus(P5_SETTLE_US)
+        p5Check()
+        halted := p5Stopped
+
+PRI readRound(roundNo) | st
+' One round of reads, compared with the references; failures go to badStatus and badCrc, the first
+' to the failure record. The host work (guard check, CRC, fill) follows the segment check of the
+' call before it. Under P5 the round ends early when a segment implies an address outside the ring.
+
+    if beforeCall()
+        return
+    bytefill(@bigBuf, 0, BIG_BYTES)
+    st := sd.readSectorsRaw(0, BIG_SECTORS, @bigBuf)
+    if st <> 0
+        badStatus++
+        noteFail(@"readSectorsRaw(32 sectors)", roundNo, st)
+    if afterCall()
+        return
+    utils.checkGuard(@bigBuf_guard, @"bigBuf guard")
+    if getcrc(@bigBuf, CRC_POLY, BIG_BYTES) <> refBig
+        badCrc++
+        noteFail(@"CRC of the 32 sectors", roundNo, 0)
+    bytefill(@cidBuf, 0, 16)
+    if beforeCall()
+        return
+    st := sd.readCIDRaw(@cidBuf)
+    if st <> 0
+        badStatus++
+        noteFail(@"readCIDRaw()", roundNo, st)
+    if afterCall()
+        return
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    if getcrc(@cidBuf, CRC_POLY, 16) <> refCid
+        badCrc++
+        noteFail(@"CRC of the CID", roundNo, 0)
+    bytefill(@lbaBuf, 0, 512)
+    if beforeCall()
+        return
+    st := sd.readSectorRaw(0, @lbaBuf)
+    if st <> 0
+        badStatus++
+        noteFail(@"readSectorRaw(LBA 0)", roundNo, st)
+    if afterCall()
+        return
+    utils.checkGuard(@lbaBuf_guard, @"lbaBuf guard")
+    if getcrc(@lbaBuf, CRC_POLY, 512) <> refLba
+        badCrc++
+        noteFail(@"CRC of LBA 0", roundNo, 0)
+    waitms(ROUND_GAP_MS)
+
+PRI phaseP5b() | r
+    utils.startTest(@"P5b: the reads repeat with no recorder")
+    utils.setCheckCountPerTest(2)
+    badStatus := 0
+    badCrc := 0
+    failName := 0
+    p5Watching := false
+    repeat r from 1 to ROUNDS_REF
+        readRound(r)
+    debug("[P5b] rounds=", udec_(ROUNDS_REF), " badStatus=", udec_(badStatus), " badCrc=", udec_(badCrc))
+    showFail(@"P5b")
+    chk(badStatus == 0, @"every status is 0")
+    chk(badCrc == 0, @"every CRC equals the reference")
+
+PRI phaseP5() | ok, r, i, bad, chain, entries, lastPtr, startPtr, nextPtr, followPtr, t0
+' The same reads under one recorder session, with this cog driving no pin. Scored: the recorder
+' armed and finished, every read status and CRC against the references, no table pointer or open
+' address outside the ring (every driver call is followed by a wait and a check of the segments
+' closed so far, and the phase freezes and stops at the first one that implies such an address), at
+' least one segment closed per round, none of the three no-segment tests fired on the final reading,
+' the stop pointer inside the ring, and the hub health. The open-address chain and the TX-bit
+' transitions are readings. The start and end lines are printed so the observer's tick lines can be
+' counted between them.
+
+    utils.startTest(@"P5: the reads repeat under one recorder session")
+    utils.setCheckCountPerTest(8)
+    badStatus := 0
+    badCrc := 0
+    failName := 0
+    p5Stopped := false
+    p5Rounds := 0
+    p5Checked := 0
+    p5Watching := false
+    ok := armRecorder()
+    t0 := getms()
+    debug("[P5] start ms=", udec_(t0))
+    if ok
+        p5Watching := true
+        repeat r from 1 to ROUNDS_REC
+            readRound(r)
+            if p5Stopped
+                debug("[P5] stopped in round ", udec_(r))
+                quit
+            p5Rounds := r
+            if r // 10 == 0
+                debug("[P5] round ", udec_(r), " badStatus=", udec_(badStatus), " badCrc=", udec_(badCrc))
+        p5Watching := false
+        if NOT p5Stopped
+            p5Check()                           ' the last round's gap closed the final segment
+    debug("[P5] end ms=", udec_(getms() - t0), " rounds=", udec_(p5Rounds))
+    if NOT p5Stopped
+        freezeNow()                             ' p5Check() froze it already when it stopped the phase
+    collect(@"P5", 0, 0)
+    entries := rSegs <# mon.REC_SEG_MAX
+    bad := 0
+    chain := 0
+    if entries > 0                              ' a count-down loop would run on an empty table
+        repeat i from 0 to entries - 1
+            startPtr := LONG[mon.REC_SEGS][i * mon.REC_SEG_LONGS]
+            lastPtr := LONG[mon.REC_SEGS][i * mon.REC_SEG_LONGS + 2]
+            nextPtr := (lastPtr + MARGIN + BLOCK - 1) & $FFFF_FFC0
+            if nextPtr >= RING_END
+                nextPtr -= RING_BYTES
+            if startPtr < RING_BASE OR startPtr >= RING_END OR lastPtr < RING_BASE OR lastPtr > RING_END OR nextPtr < RING_BASE OR nextPtr >= RING_END
+                bad++
+            if i < entries - 1 AND rSegs <= mon.REC_SEG_MAX
+                followPtr := LONG[mon.REC_SEGS][(i + 1) * mon.REC_SEG_LONGS]
+                if followPtr <> nextPtr
+                    chain++
+    debug("[P5] segments=", udec_(rSegs), " pointers outside the ring=", udec_(bad), " open address not the next start=", udec_(chain), " badStatus=", udec_(badStatus), " badCrc=", udec_(badCrc), " txEdges(reading)=", udec_(txEdges))
+    showFail(@"P5")
+    chk(ok AND rDone <> 0, @"recorder armed and finished")
+    chk(bad == 0 AND NOT p5Stopped, @"no pointer or next open address outside the ring")
+    chk(rSegs >= ROUNDS_REC, @"at least one segment closed per round")
+    chk(rWhy == WHY_NONE, @"none of the three no-segment tests fired")
+    chk(rStopOut == 0, @"stopPtr is inside the ring")
+    chk(badStatus == 0 AND p5Rounds == ROUNDS_REC, @"every status is 0 in every round")
+    chk(badCrc == 0 AND p5Rounds == ROUNDS_REC, @"every CRC equals the reference in every round")
+    chk(healthy(), @"health is clean")

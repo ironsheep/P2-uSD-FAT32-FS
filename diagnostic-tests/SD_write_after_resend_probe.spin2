@@ -502,6 +502,96 @@
 '' Build: SD_INCLUDE_ALL (carries the write diagnostics and the busy-time readings),
 '' SD_INCLUDE_TEST_HOOKS (the forced write error) and SD_INCLUDE_STACK_CHECK (the observer's
 '' worker-stack report). The monitor's recorder needs BUS_RECORDER, which this file exports.
+''
+'' NO-WIRE BUILD, `-D RESEND_NO_WIRE`: for a bench with no bus recorder. It exports SD_WRITE_TRACE
+'' to the driver, so the driver records the raw bytes each CMD24 attempt saw (getWriteTrace()). The
+'' build starts no recorder: the first forced write's recorder, the capture arms and the dry-run
+'' proofs are each skipped with one printed line, and the scored instrument test is NOT RUN (with
+'' -D RESEND_DRY_RUN too, the dry run prints one line saying so and proves nothing). The arms, the
+'' refusal handling and the summaries are unchanged. One test is added and scored, `Every write in
+'' the arms recorded at least one CMD24 attempt and its trace agrees with the driver's own
+'' readings`: one check, that the count of writes the driver reports as having sent a CMD24
+'' (getWriteDiag() code other than 0) for which a comparison disagreed is 0. For each such write
+'' the comparisons are made on the LAST attempt's record, each counted as a disagreement when it
+'' fails, and the write is bad when any fails:
+''     attempt   the trace holds no attempt for a write that sent a CMD24
+''     pre       its pre-select byte against getCmd24PreselectByte()
+''     r1        its R1 against getWriteDiag()'s R1; a record with no R1 agrees only with the
+''               driver's code 8 (R1 timeout), and code 8 with an R1 on record disagrees
+''     crc       its CRC against getLastSentCRC(), made only when the attempt sent a CRC
+''     token     its last data-response byte masked with the driver's DATA_RESPONSE_MASK against
+''               getWriteDiag()'s token (and the wait must have ended on a token), made only when
+''               the code says a token arrived (3 to 7, 10 and 11)
+''     busy-polls its busy wait's byte count against debugGetLastBusyPolls(), made only when the
+''               attempt ran a busy wait
+''     busy-end  that wait's end (released, or timed out / poll limit) against
+''               debugGetLastBusyTimedOut(), under the same condition
+''     retries   attempts - 1 against the change in getWriteCRCRetryCount() over the write
+'' The two busy getters describe the same wait as the trace's busy fields: the driver's last busy
+'' wait is the last attempt's, because the post-write CMD13 does not wait on busy. Writes the
+'' driver reports as refused before any CMD24 (code 0, which storeSector() resets in this build, so
+'' it is not an earlier write's) are excluded and compared on nothing. The `trace test:` lines print
+'' the counted, bad and excluded writes and, per comparison, the writes it disagreed on over the
+'' writes it was made on. With no write counted the test is NOT RUN; in the dry run it is not run
+'' at all. The full run's totals therefore read three tests: the instrument test NOT RUN, this test
+'' and the closing test.
+''
+'' THE TRACE IS A MEASUREMENT, NOT A BYSTANDER. A build with RESEND_NO_WIRE compiles the driver
+'' with SD_WRITE_TRACE, which adds work to the driver's hub image and to the write's timed byte
+'' sequences (stores of bytes the code already holds, and a compare and an increment of a
+'' hub-resident local on every poll of the data-response and busy waits; see the driver's cost
+'' table, whose figures are unmeasured estimates), so its layout and the timing of the bytes
+'' around that work differ from the build without it. That is an accepted difference, not an
+'' absence of one: a RESEND_NO_WIRE run that does not reproduce the deviation is not evidence
+'' against it. The trace's value is in runs where the deviation occurs.
+''
+'' Each write's trace is copied into the probe the moment the write returns. What each gap holds,
+'' compared with the build without RESEND_NO_WIRE:
+''   inside each write call   the driver's stores and per-poll work above; at the top of the call,
+''                            before CMD24, the driver's two fills of its table (storeSector()
+''                            and writeSector()), storeSector()'s reset of the write code and the
+''                            setting of the first attempt's record pointer; after the post-write
+''                            CMD13, before the call returns, wtFinish() working out the derived
+''                            fields
+''   first write -> second    wtFinish() of the first write, then keepTrace(): one getWriteTrace()
+''                            call, a copy of the table into the probe and three getter reads
+''                            (getLastSentCRC(), debugGetLastBusyPolls(),
+''                            debugGetLastBusyTimedOut()); then the second write's top-of-call
+''                            work. Nothing is printed or compared in this gap
+''   second write -> read-back  the same: wtFinish(), then keepTrace(). Nothing is printed or
+''                            compared in this gap
+''   read-back -> next first write  two noteTrace() calls, arithmetic only and made on every
+''                            iteration (the comparisons above, counting); and, only in an
+''                            iteration that printed, the trace lines. The lines are printed when
+''                            that iteration deviated by the probe's own rule (the rule that prints
+''                            its deviation line, whether or not the print cap suppresses it),
+''                            when either write's status was not SUCCESS, when it is the first
+''                            iteration of its arm, or when a comparison disagreed on either write.
+''                            A write that ends the run (a wedge or a refused CMD24) prints its
+''                            trace at once. A quiet iteration prints no trace line
+'' A printed write has one line per CMD24 attempt, then one line for the write:
+''
+''     [T <arm> #<iter> w<1|2> a<k>/<n>] hi=<hi> p=<pre> r=<R1> s=<sent> c=<crc> d(n=<polls> end=<end> last=<idx>:<byte> nonFF=<idx>:<byte>,...) b(n=<polls> end=<end> last=<byte> first=<byte>,...)
+''     [T <arm> #<iter> w<1|2>] st=<status> attempts=<n> trace agrees with driver: <yes|no (differs: <names>)|n/a (...)>
+''
+'' hi is the byte read with CS high and p the byte read after CS went low, both just before CMD24's
+'' frame, r the R1; each prints as `$xx`, as `xx` when that receive expired (no byte arrived), or as
+'' `--` when nothing was stored for it. (The trace field is hi=, not h=: h= in the deviation line is
+'' the injected-error count.) s is 0 (no data block went out), 1 (block and CRC sent), 2 (burst
+'' expired, block closed with its CRC) or 3 (burst expired with the clock short, nothing more
+'' clocked), c the CRC sent. d describes the data-response wait: n its total byte count, end how it
+'' ended (tok = a valid token, to = timeout, - = no wait), last the final byte read (the token when
+'' it ended on one) with its index, and nonFF the first eight bytes that were not $FF, wherever in
+'' the wait they fall, each with its index. The d(n=...) counts are not comparable with the pl= of
+'' older logs: they count every byte the data-response wait read, where pl= counted the polls before
+'' CMD24's R1. b describes the busy wait: n its byte count, end how it ended (rel = the card
+'' released MISO, to = timeout, lim = the poll limit, or the deadline on that same byte, - = no wait),
+'' last the final byte and first its first eight bytes. Every `d` index is 0-based: 0 is the first
+'' byte the wait read. The agreement line says whether the comparisons above all agreed and, when
+'' not, names each that did not (attempt, pre, r1, crc, token, busy-polls, busy-end, retries); a
+'' write the driver reports as refused before any CMD24 says so on that line. A line that lost
+'' characters to the buffer's end ends in `[CUT!]`. The trace holds the driver's own readings; it
+'' is not a wire view.
 '' The monitor watches the Edge module socket only, so a build with -D SD_PINS_EXTERNAL
 '' (the external SD header) has no wire view: the arms run, the capture arm is skipped and the
 '' scored instrument test is NOT RUN (in the dry run it is a failure: the verdict reads NOT
@@ -701,6 +791,24 @@ CON
      TOKEN_CRC_ERROR = $0B
      TOKEN_ACCEPTED = $05
 
+#ifdef RESEND_NO_WIRE
+     ' The comparisons of the driver's write trace against the driver's own readings, one index
+     ' each: a write's result mask holds bit (1 << index) for every comparison that disagreed
+     TC_ATTEMPT = 0                                                             ' the trace holds no attempt (or one past its table) for a write that sent a CMD24
+     TC_PRE = 1                                                                 ' the last attempt's pre-select byte against getCmd24PreselectByte()
+     TC_R1 = 2                                                                  ' its R1 against getWriteDiag()'s R1; no R1 agrees only with code DIAG_NO_R1
+     TC_CRC = 3                                                                 ' its CRC against getLastSentCRC(), when the attempt sent one
+     TC_TOKEN = 4                                                               ' its data-response byte, masked, against getWriteDiag()'s token, when the code says a token arrived
+     TC_BPOLLS = 5                                                              ' its busy wait's byte count against debugGetLastBusyPolls(), when the attempt ran a busy wait
+     TC_BEND = 6                                                                ' how that wait ended against debugGetLastBusyTimedOut()
+     TC_RETRY = 7                                                               ' attempts - 1 against the getWriteCRCRetryCount() change over the write
+     TC_COUNT = 8
+     TD_CRC = 0                                                                 ' offsets in one write's readings kept beside its trace: getLastSentCRC()
+     TD_POLLS = 1                                                               ' ...debugGetLastBusyPolls()
+     TD_TIMEDOUT = 2                                                            ' ...debugGetLastBusyTimedOut()
+     TD_STRIDE = 3
+
+#endif
      ' Stack for the launched probe cog
      SUITE_STACK_LONGS = 1024
 
@@ -709,6 +817,9 @@ CON
 #define SD_INCLUDE_TEST_HOOKS
 #define SD_INCLUDE_STACK_CHECK
 #define BUS_RECORDER
+#ifdef RESEND_NO_WIRE
+#define SD_WRITE_TRACE
+#endif
 #elseifdef __FLEXSPIN__
 #define SD_INCLUDE_ALL
 #define SD_INCLUDE_TEST_HOOKS
@@ -718,11 +829,18 @@ CON
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #define BUS_RECORDER
 #pragma exportdef BUS_RECORDER
+#ifdef RESEND_NO_WIRE
+#define SD_WRITE_TRACE
+#pragma exportdef SD_WRITE_TRACE
+#endif
 #else
 #pragma exportdef SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #pragma exportdef BUS_RECORDER
+#ifdef RESEND_NO_WIRE
+#pragma exportdef SD_WRITE_TRACE
+#endif
 #endif
 
 OBJ
@@ -807,6 +925,22 @@ failPre         LONG    0[ARM_ROWS * HIST_STRIDE]                               
 histPre         LONG    0[2 * ARM_ROWS * HIST_STRIDE]                           ' CMD24 pre-select byte of the last CMD24
 histTok         LONG    0[2 * ARM_ROWS * HIST_STRIDE]                           ' data-response token, masked
 histDiag        LONG    0[2 * ARM_ROWS * DIAG_SLOTS]                            ' getWriteDiag() code
+
+#ifdef RESEND_NO_WIRE
+' The driver's write traces of one iteration's two writes, each copied out the moment its write
+' returned so that nothing is printed between the writes; printed after the second write
+trace1          LONG    0[sd.WT_ATTEMPTS * sd.WT_STRIDE]                       ' the first write's table
+trace2          LONG    0[sd.WT_ATTEMPTS * sd.WT_STRIDE]                       ' the second write's table
+traceMade       LONG    0[2]                                                    ' attempts each of the iteration's two writes made
+traceDrv        LONG    0[2 * TD_STRIDE]                                        ' each write's readings of the driver kept with its trace, the TD_ offsets
+traceMask       LONG    0[2]                                                    ' each write's result mask: a bit (1 << TC_ index) for every comparison that disagreed
+traceWrites     LONG    0                                                       ' writes in the arms the driver reports as having sent a CMD24 (scored)
+traceBad        LONG    0                                                       ' of those, the writes with a comparison that disagreed
+traceExcluded   LONG    0                                                       ' writes in the arms the driver reports as refused before any CMD24 (printed, not scored)
+traceCompared   LONG    0[TC_COUNT]                                             ' per comparison, the writes it was made on
+traceDisagreed  LONG    0[TC_COUNT]                                             ' per comparison, the writes it disagreed on
+lineCut         LONG    0                                                       ' TRUE once lbChar() has dropped a character from the line being built
+#endif
 
 ' One printed line is built here, then emitted by one debug() call
 lineBuf         BYTE    0[LINE_MAX + LINE_EXTRA]                                ' a multiple of 4, so the LONG after it stays aligned
@@ -910,6 +1044,12 @@ DAT { text held outside debug() }
     cOkCtl              BYTE    "every CMD24 of the control carried the command, argument and CRC-7 the probe sent, its data was the buffer and its CRC bytes the buffer's inverted CRC on MOSI, and the card's data-response token at S1 was format-valid (spec 7.3.3.1: x x x 0 Status 1)", 0
     cBusyOverran        BYTE    "inconclusive: the write's programming busy overran the ring; this attempt cannot be shown", 0
     cWhyNoWire          BYTE    "no wire view in this build (the monitor watches the Edge module socket only)", 0
+#ifdef RESEND_NO_WIRE
+    cSkipRecorder       BYTE    "  bus recorder not started: skipped by this build (RESEND_NO_WIRE)", 0
+    cSkipCapture        BYTE    "  capture arms skipped by this build (RESEND_NO_WIRE)", 0
+    cSkipDry            BYTE    "  dry run: the instrument test is NOT RUN, because this build (RESEND_NO_WIRE) starts no recorder", 0
+    cWhyNoWireBuild     BYTE    "no bus recorder in this build (RESEND_NO_WIRE)", 0
+#endif
     cWhyNoCrcCapture    BYTE    "the capture arm needs the card's CRC checking on, and it is off", 0
     cWhyNotExercised    BYTE    "no capture ran: the run stopped before it (the stop line names why)", 0
     cWhyNoRecorder      BYTE    "the bus recorder did not start", 0
@@ -1022,6 +1162,11 @@ PRI runSuiteBody() | status
     printDryVerdict()
 #endif
     scoreInstrument()
+#ifdef RESEND_NO_WIRE
+#ifndef RESEND_DRY_RUN
+    scoreTrace()
+#endif
+#endif
     if refInitFailed
         debug(zstr_(@cSkipGrace))
     else
@@ -1069,10 +1214,14 @@ PRI scoreInstrument()
 ' capture is possible: ctlRequired), and the reason is printed first. When the card stopped the
 ' exercise (pCtlNotRun: a refused CMD24, a wedge, a CMD24 that got no R1) or the control was
 ' never possible (CRC checking off, the external-pins build) the test is marked NOT RUN, which
-' scores neither: the instrument was neither shown wrong nor exercised.
+' scores neither: the instrument was neither shown wrong nor exercised. A RESEND_NO_WIRE build
+' starts no recorder, so there is no instrument to score: the test is always NOT RUN there, with
+' or without RESEND_DRY_RUN, and scoreTrace() scores the driver's trace in its place.
 
     utils.startTest(@cInstrTest)
-#ifdef RESEND_DRY_RUN
+#ifdef RESEND_NO_WIRE
+    utils.recordNotRun(@cWhyNoWireBuild)                        ' no recorder in this build: the instrument was neither shown wrong nor exercised
+#elseifdef RESEND_DRY_RUN
     utils.setCheckCountPerTest(1)
     utils.evaluateSubBool(instrOutcome == INSTR_OK, @"the dry run's verdict is ok: the wire's MISO and MOSI carried what the probe holds for a CMD17 frame (anything else, not exercised included, fails)", true)
     utils.showSubTestResults()
@@ -1647,7 +1796,9 @@ PRI runProbe() | status, cardIdx, bChecking, iter, arm, serial
 ' Initialize raw, identify the card, apply the card guards, choose the scratch sector, then make
 ' the recorded first forced write, run the interleaved arms (they stop at the first refused CMD24,
 ' and handleRefusal() asks the card why) and print the summaries; or, in the dry-run build, run
-' the read-only instrument proofs.
+' the read-only instrument proofs. A RESEND_NO_WIRE build starts no recorder: the first forced
+' write is made without one, the capture arms and the dry-run proofs are skipped with a printed
+' line each, and no control is required (ctlRequired stays FALSE).
 
     debug(" ")
     debug(zstr_(@cBannerRule))
@@ -1702,7 +1853,9 @@ PRI runProbe() | status, cardIdx, bChecking, iter, arm, serial
     debug("  this run needs the runner timeout -t ", udec_(FULL_RUN_S), " at least")
 
 #ifndef SD_PINS_EXTERNAL
+#ifndef RESEND_NO_WIRE
     ctlRequired := bChecking                                    ' the card is in the table (guarded above): a control that does not prove the instrument fails
+#endif
 #endif
     wroteAny := true
     serial := 0
@@ -1733,7 +1886,10 @@ PRI runProbe() | status, cardIdx, bChecking, iter, arm, serial
         if arm == ARM_C OR bChecking
             printArmHistograms(arm)
 
-#ifdef SD_PINS_EXTERNAL
+#ifdef RESEND_NO_WIRE
+    debug(zstr_(@cSkipCapture))
+    pInstrWhy := @cWhyNoWireBuild
+#elseifdef SD_PINS_EXTERNAL
     debug(zstr_(@cNoMonitor))
     pInstrWhy := @cWhyNoWire
 #else
@@ -1754,7 +1910,14 @@ PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus
 ' it, the capture decoded and printed before the second write (so the second write does not
 ' follow the first back to back), and its line always printed. A write whose CMD24 the card refused
 ' at its R1 (getWriteDiag() code 1) ends the iteration at once, uncounted, and records the refusal
-' (noteRefusal()); so does a wedged card.
+' (noteRefusal()); so does a wedged card. A RESEND_NO_WIRE build starts no recorder (ARM_F's
+' recorder step prints a skip line instead) and keeps each write's driver trace and three driver
+' readings the moment the write returns (keepTrace()). The traces are judged at the end of the
+' iteration on every iteration (noteTrace(), arithmetic only) and printed (printTrace()) only when
+' the iteration deviated by this method's own rule (bDeviates), a write's status was not SUCCESS,
+' it is the arm's first iteration, or a comparison disagreed: after the read-back and its counting
+' and before the deviation line. A path that ends the run early (a wedge or a refused CMD24)
+' judges and prints at once.
 '
 ' @param arm - ARM_A, ARM_B, ARM_C or ARM_F
 ' @param iter - the iteration number, for the printed line
@@ -1812,13 +1975,20 @@ PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus
     utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, posFirst)
     bRec := false
     if arm == ARM_F
+#ifdef RESEND_NO_WIRE
+        debug(zstr_(@cSkipRecorder))
+#else
         bRec := startRecorder()
         ifnot bRec
             debug(zstr_(@cNoRecorder))
+#endif
     if hookArmed
         sd.setTestForceWriteError(1)
     count0 := sd.getWriteCRCRetryCount()
     firstStatus := sd.writeSectorRaw(scratchSec, @writeBuffer)
+#ifdef RESEND_NO_WIRE
+    keepTrace(1)                                                ' the copy and three getter reads are all this build adds after the write; the trace is judged and printed later
+#endif
     if bRec
         mon.freeze()                                            ' at once: the ring keeps only the newest 1.5 ms
     rs1 := sd.getWriteCRCRetryCount() - count0
@@ -1837,10 +2007,18 @@ PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus
     if wedgeStopped                                             ' the card stopped answering: the rest of this iteration is not run
         if arm == ARM_F
             printFirstForcedEarly(iter, 1)
+#ifdef RESEND_NO_WIRE
+        noteTrace(1, diag1, r11, token1, pre1, rs1)             ' the run ends here: judged and printed at once
+        printTrace(arm, iter, 1, firstStatus, diag1)
+#endif
         return
     if noteRefusal(arm, iter, 1, firstStatus, diag1, r11)       ' the card refused the command: ask it why before another write
         if arm == ARM_F
             printFirstForcedEarly(iter, 1)
+#ifdef RESEND_NO_WIRE
+        noteTrace(1, diag1, r11, token1, pre1, rs1)             ' the run ends here: judged and printed at once
+        printTrace(arm, iter, 1, firstStatus, diag1)
+#endif
         return
 
     if arm == ARM_B
@@ -1852,6 +2030,9 @@ PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus
     ' Second write, clean, with nothing armed
     utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, posSecond)
     secondStatus := sd.writeSectorRaw(scratchSec, @writeBuffer)
+#ifdef RESEND_NO_WIRE
+    keepTrace(2)
+#endif
     diag2, r12, token2, sector2 := sd.getWriteDiag()
     busy2 := sd.debugGetLastBusyMs()
     pre2 := sd.getCmd24PreselectByte()
@@ -1864,6 +2045,12 @@ PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus
     if noteRefusal(arm, iter, 2, secondStatus, diag2, r12)
         if arm == ARM_F
             printFirstForcedEarly(iter, 2)
+#ifdef RESEND_NO_WIRE
+        noteTrace(1, diag1, r11, token1, pre1, rs1)             ' the run ends here: judged and printed at once
+        noteTrace(2, diag2, r12, token2, pre2, rs2)
+        printTrace(arm, iter, 1, firstStatus, diag1)
+        printTrace(arm, iter, 2, secondStatus, diag2)
+#endif
         return
 
     bytefill(@readBuffer, 0, BUFFER_SIZE)
@@ -1929,6 +2116,13 @@ PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus
         bDeviates := true
     if arm == ARM_F                                             ' the first forced write's line is always printed
         bDeviates := true
+#ifdef RESEND_NO_WIRE
+    noteTrace(1, diag1, r11, token1, pre1, rs1)                 ' arithmetic only, on every iteration: judges and counts each write's trace
+    noteTrace(2, diag2, r12, token2, pre2, rs2)
+    if bDeviates OR firstStatus <> sd.SUCCESS OR secondStatus <> sd.SUCCESS OR iter == 1 OR traceMask[0] <> 0 OR traceMask[1] <> 0   ' a quiet iteration prints nothing, so the gap before the next first write stays short
+        printTrace(arm, iter, 1, firstStatus, diag1)            ' after the read-back and its counting, before the deviation line
+        printTrace(arm, iter, 2, secondStatus, diag2)
+#endif
 
     ifnot bDeviates
         return
@@ -1994,6 +2188,310 @@ PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus
     lbStr(@" sec=")
     lbDec(sector2)
     lbFlush()
+
+#ifdef RESEND_NO_WIRE
+PRI keepTrace(which) | pTable, made, pCopy, base
+' Copy the driver's write trace of the write that just returned into one of the probe's own
+' arrays, and read the three driver readings that describe that write's last attempt and are
+' replaced by the next write, so that nothing is printed or compared between the writes.
+' Called immediately after the write returns; the driver fills its table only while a write
+' runs, so the copy is the whole trace. The readings: getLastSentCRC(), debugGetLastBusyPolls()
+' and debugGetLastBusyTimedOut(); the last two describe the driver's last busy wait, which is
+' the busy wait of the write's last attempt (nothing after it waits on busy: the post-write
+' CMD13 does not), and noteTrace() compares them only when that attempt ran a busy wait.
+'
+' @param which - 1 for the first write, 2 for the second
+' @local pTable - hub address of the driver's table
+' @local made - attempts the write made
+' @local pCopy - hub address of the probe-side table to fill
+' @local base - offset of this write's readings in traceDrv
+
+    pTable, made := sd.getWriteTrace()
+    traceMade[which - 1] := made
+    pCopy := (which == 1) ? @trace1 : @trace2
+    longmove(pCopy, pTable, sd.WT_ATTEMPTS * sd.WT_STRIDE)
+    base := (which - 1) * TD_STRIDE
+    traceDrv[base + TD_CRC] := sd.getLastSentCRC()
+    traceDrv[base + TD_POLLS] := sd.debugGetLastBusyPolls()
+    traceDrv[base + TD_TIMEDOUT] := sd.debugGetLastBusyTimedOut()
+
+PRI traceCmp(index, bDisagree) : bit
+' Count one comparison of the driver's trace against the driver's own reading, and say whether it
+' disagreed.
+'
+' @param index - the comparison, a TC_ index
+' @param bDisagree - TRUE when the trace and the reading differ
+' @returns bit - (1 << index) when it disagreed, otherwise 0
+
+    traceCompared[index]++
+    bit := 0
+    if bDisagree
+        traceDisagreed[index]++
+        bit := 1 << index
+
+PRI noteTrace(which, diag, r1Drv, token, preDrv, retries) | attempts, rec, base, mask
+' Judge one write's trace against the driver's own readings and count the write toward the
+' scored trace test (scoreTrace()). Arithmetic only. A write the driver's code says reached CMD24
+' (getWriteDiag() code other than 0) is counted; any other write is only counted as excluded,
+' and nothing is compared for it. For a counted write the comparisons are made on the LAST attempt's
+' record, and each disagreement sets its bit in the write's result mask (traceMask):
+'   TC_ATTEMPT  the trace holds no attempt, or one past its table
+'   TC_PRE      the pre-select byte differs from getCmd24PreselectByte()
+'   TC_R1       the R1 differs from getWriteDiag()'s; a record with no R1 agrees only with code
+'               DIAG_NO_R1 (an R1 that never arrived), and DIAG_NO_R1 with an R1 on record disagrees
+'   TC_CRC      the CRC sent differs from getLastSentCRC(); made only when the attempt sent a CRC
+'   TC_TOKEN    the last data-response byte, masked with the driver's DATA_RESPONSE_MASK, differs
+'               from getWriteDiag()'s token, or the wait did not end on a token; made only when the
+'               code says a token arrived (3 to 7, 10 and 11)
+'   TC_BPOLLS   the busy wait's byte count differs from debugGetLastBusyPolls(); made only when
+'               the attempt ran a busy wait
+'   TC_BEND     the busy wait ended on a release where debugGetLastBusyTimedOut() says it timed
+'               out, or the reverse
+'   TC_RETRY    attempts - 1 differs from the getWriteCRCRetryCount() change over the write
+'
+' @param which - 1 for the first write, 2 for the second
+' @param diag - getWriteDiag()'s code after the write; 0 = refused before any CMD24
+' @param r1Drv - getWriteDiag()'s CMD24 R1 after the write
+' @param token - getWriteDiag()'s data-response token after the write
+' @param preDrv - getCmd24PreselectByte() after the write
+' @param retries - the getWriteCRCRetryCount() change over the write
+' @local attempts - attempts the write made
+' @local rec - hub address of the last attempt's record in the kept copy
+' @local base - offset of this write's readings in traceDrv
+' @local mask - the write's result mask
+
+    attempts := traceMade[which - 1]
+    mask := 0
+    if diag == 0
+        traceExcluded++
+    else
+        traceWrites++
+        if attempts < 1 OR attempts > sd.WT_ATTEMPTS
+            mask := traceCmp(TC_ATTEMPT, true)
+        else
+            rec := ((which == 1) ? @trace1 : @trace2) + (((attempts - 1) * sd.WT_STRIDE) << 2)
+            base := (which - 1) * TD_STRIDE
+            mask |= traceCmp(TC_ATTEMPT, false)
+            mask |= traceCmp(TC_PRE, LONG[rec][sd.WT_PRESELECT] <> preDrv)
+            if LONG[rec][sd.WT_R1] == sd.WT_NONE
+                mask |= traceCmp(TC_R1, diag <> DIAG_NO_R1)
+            else
+                mask |= traceCmp(TC_R1, diag == DIAG_NO_R1 OR LONG[rec][sd.WT_R1] <> r1Drv)
+            if LONG[rec][sd.WT_CRC] <> sd.WT_NONE
+                mask |= traceCmp(TC_CRC, LONG[rec][sd.WT_CRC] <> traceDrv[base + TD_CRC])
+            if (diag >= 3 AND diag <= 7) OR diag == 10 OR diag == 11
+                mask |= traceCmp(TC_TOKEN, LONG[rec][sd.WT_DR_END] <> 1 OR (LONG[rec][sd.WT_DR_LAST] & sd.DATA_RESPONSE_MASK) <> token)
+            if LONG[rec][sd.WT_BUSY_POLLS] > 0
+                mask |= traceCmp(TC_BPOLLS, LONG[rec][sd.WT_BUSY_POLLS] <> traceDrv[base + TD_POLLS])
+                mask |= traceCmp(TC_BEND, ((LONG[rec][sd.WT_BUSY_END] >= 2) ? 1 : 0) <> traceDrv[base + TD_TIMEDOUT])
+            mask |= traceCmp(TC_RETRY, attempts - 1 <> retries)
+        if mask <> 0
+            traceBad++
+    traceMask[which - 1] := mask
+
+PRI lbTraceMask(mask) | index, bAny
+' Append the names of the comparisons whose bits are set in a result mask, separated by spaces.
+'
+' @param mask - a write's result mask
+' @local index - the comparison, a TC_ index
+' @local bAny - TRUE once a name has been appended
+
+    bAny := false
+    repeat index from 0 to TC_COUNT - 1
+        if mask & (1 << index)
+            if bAny
+                lbChar(" ")
+            lbStr(traceName(index))
+            bAny := true
+
+PRI traceName(index) : pName
+' The printed name of one comparison.
+'
+' @param index - a TC_ index
+' @returns pName - pointer to its zero-terminated name
+
+    case index
+        TC_ATTEMPT: pName := @"no-attempt"
+        TC_PRE: pName := @"pre"
+        TC_R1: pName := @"r1"
+        TC_CRC: pName := @"crc"
+        TC_TOKEN: pName := @"token"
+        TC_BPOLLS: pName := @"busy-polls"
+        TC_BEND: pName := @"busy-end"
+        TC_RETRY: pName := @"retries"
+        other: pName := @"?"
+
+PRI printTrace(arm, iter, which, status, diag) | idx, rec, count, attempts, pCopy
+' Print the driver's write trace kept by keepTrace(): one line per CMD24 attempt (see the
+' header's NO-WIRE BUILD), then one line with the write's status and whether the comparisons
+' noteTrace() made agreed, naming each that did not. Prints; it counts nothing.
+'
+' @param arm - ARM_A, ARM_B, ARM_C or ARM_F
+' @param iter - the iteration number
+' @param which - 1 for the first write, 2 for the second
+' @param status - the write's status
+' @param diag - getWriteDiag()'s code after the write; 0 = the write was refused before any CMD24
+' @local idx - the attempt being printed, from 0
+' @local rec - hub address of that attempt's record
+' @local count - bytes or entries printed from a list
+' @local attempts - attempts the write made
+' @local pCopy - hub address of the kept copy of the write's table
+
+    attempts := traceMade[which - 1]
+    pCopy := (which == 1) ? @trace1 : @trace2
+    idx := 0
+    repeat while idx < (attempts <# sd.WT_ATTEMPTS)                     ' a count of 0 prints no line; "repeat from 0 to -1" would run twice
+        rec := pCopy + ((idx * sd.WT_STRIDE) << 2)
+        lbReset()
+        lbStr(@"  [T ")
+        lbStr(armName(arm))
+        lbStr(@" #")
+        lbDec(iter)
+        lbStr(@" w")
+        lbDec(which)
+        lbStr(@" a")
+        lbDec(LONG[rec][sd.WT_ATTEMPT])
+        lbChar("/")
+        lbDec(attempts)
+        lbStr(@"] hi=")
+        lbTraceByte(LONG[rec][sd.WT_HI_BYTE])
+        lbStr(@" p=")
+        lbTraceByte(LONG[rec][sd.WT_PRESELECT])
+        lbStr(@" r=")
+        lbTraceByte(LONG[rec][sd.WT_R1])
+        lbStr(@" s=")
+        lbDec(LONG[rec][sd.WT_SENT])
+        lbStr(@" c=")
+        if LONG[rec][sd.WT_CRC] == sd.WT_NONE
+            lbStr(@"--")
+        else
+            lbChar("$")
+            lbHex(LONG[rec][sd.WT_CRC], 4)
+        lbStr(@" d(n=")
+        lbDec(LONG[rec][sd.WT_DR_POLLS])
+        lbStr(@" end=")
+        case LONG[rec][sd.WT_DR_END]
+            1: lbStr(@"tok")
+            2: lbStr(@"to")
+            other: lbChar("-")
+        lbStr(@" last=")
+        if LONG[rec][sd.WT_DR_POLLS] > 0
+            lbDec(LONG[rec][sd.WT_DR_LAST_IDX])
+            lbChar(":")
+            lbTraceByte(LONG[rec][sd.WT_DR_LAST])
+        else
+            lbChar("-")
+        lbStr(@" nonFF=")
+        count := 0
+        repeat while count < LONG[rec][sd.WT_DR_COUNT]
+            if count > 0
+                lbChar(",")
+            lbDec(LONG[rec][sd.WT_DR_IDX + count])
+            lbChar(":")
+            lbTraceByte(LONG[rec][sd.WT_DR_ENTRY + count])
+            count++
+        if count == 0
+            lbChar("-")
+        lbStr(@") b(n=")
+        lbDec(LONG[rec][sd.WT_BUSY_POLLS])
+        lbStr(@" end=")
+        case LONG[rec][sd.WT_BUSY_END]
+            1: lbStr(@"rel")
+            2: lbStr(@"to")
+            3: lbStr(@"lim")
+            other: lbChar("-")
+        lbStr(@" last=")
+        if LONG[rec][sd.WT_BUSY_POLLS] > 0
+            lbTraceByte(LONG[rec][sd.WT_BUSY_LAST])
+        else
+            lbChar("-")
+        lbStr(@" first=")
+        count := 0
+        repeat while count < (LONG[rec][sd.WT_BUSY_POLLS] <# sd.WT_KEEP)
+            if count > 0
+                lbChar(",")
+            lbTraceByte(WORD[rec + (sd.WT_BUSY_BYTES << 2)][count])
+            count++
+        if count == 0
+            lbChar("-")
+        lbChar(")")
+        if lineCut                                                      ' lbChar() dropped something: say so rather than print a line that looks whole
+            bytemove(@lineBuf + lineLen - 6, @"[CUT!]", 6)
+        lbFlush()
+        idx++
+    lbReset()
+    lbStr(@"  [T ")
+    lbStr(armName(arm))
+    lbStr(@" #")
+    lbDec(iter)
+    lbStr(@" w")
+    lbDec(which)
+    lbStr(@"] st=")
+    lbStatus(status)
+    lbStr(@" attempts=")
+    lbDec(attempts)
+    lbStr(@" trace agrees with driver: ")
+    if diag == 0
+        lbStr(@"n/a (excluded: the driver reports no CMD24 sent)")
+    elseif traceMask[which - 1] == 0
+        lbStr(@"yes")
+    else
+        lbStr(@"no (differs: ")
+        lbTraceMask(traceMask[which - 1])
+        lbChar(")")
+    lbFlush()
+
+PRI scoreTrace() | index
+' The scored test of the driver's write trace (RESEND_NO_WIRE builds). One check: the count of
+' writes the driver itself reports as having sent a CMD24 (getWriteDiag() code other than 0) for
+' which noteTrace() found a disagreement is 0. The comparisons are on the last attempt's record
+' and are listed at noteTrace(); a write whose trace holds no attempt disagrees. Writes the driver
+' reports as refused before any CMD24 are excluded and counted in a printed reading, and a second
+' printed reading gives, per comparison, the writes it disagreed on and the writes it was made on,
+' so that a comparison that was never made cannot pass unseen. With no write counted the test is
+' NOT RUN: nothing was shown.
+'
+' @local index - the comparison being printed, a TC_ index
+
+    utils.startTest(@"Every write in the arms recorded at least one CMD24 attempt and its trace agrees with the driver's own readings")
+    lbReset()
+    lbStr(@"  trace test: writes counted=")
+    lbDec(traceWrites)
+    lbStr(@" bad=")
+    lbDec(traceBad)
+    lbStr(@" excluded (no CMD24 sent)=")
+    lbDec(traceExcluded)
+    lbFlush()
+    lbReset()
+    lbStr(@"  trace test: disagreed/made per comparison:")
+    repeat index from 0 to TC_COUNT - 1
+        lbChar(" ")
+        lbStr(traceName(index))
+        lbChar("=")
+        lbDec(traceDisagreed[index])
+        lbChar("/")
+        lbDec(traceCompared[index])
+    lbFlush()
+    if traceWrites == 0
+        utils.recordNotRun(@"no write in the arms reached CMD24")
+    else
+        utils.setCheckCountPerTest(1)
+        utils.evaluateSubValue(traceBad, @"writes whose trace disagrees with the driver's own readings (no recorded attempt, pre-select byte, R1, CRC, data-response token, busy count, busy end or re-send count)", 0)
+        utils.showSubTestResults()
+
+PRI lbTraceByte(value)
+' Append a traced byte as `$xx`; `xx` when its receive expired (no byte arrived), `--` when it was never read.
+'
+' @param value - the byte 0..255, RX_EXPIRED or any other out-of-range value for an expired receive, or WT_NONE
+
+    if value == sd.WT_NONE
+        lbStr(@"--")
+    elseif value < 0 OR value > $FF
+        lbStr(@"xx")
+    else
+        lbChar("$")
+        lbHex(value, 2)
+#endif
 
 PRI patternPosition(serial) : position
 ' The nonce-pattern position of one write in the sequence.
@@ -2132,6 +2630,9 @@ PRI lbReset()
 
     lineLen := 0
     BYTE[@lineBuf][0] := 0
+#ifdef RESEND_NO_WIRE
+    lineCut := false
+#endif
 
 PRI lbChar(ch)
 ' Append one character to the line buffer; characters past its end are dropped.
@@ -2141,6 +2642,10 @@ PRI lbChar(ch)
     if lineLen < LINE_MAX + LINE_EXTRA - 2
         BYTE[@lineBuf][lineLen++] := ch
         BYTE[@lineBuf][lineLen] := 0
+#ifdef RESEND_NO_WIRE
+    else
+        lineCut := true                                         ' the line is no longer whole
+#endif
 
 PRI lbStr(pStr) | ch
 ' Append a zero-terminated string to the line buffer.
@@ -4169,6 +4674,11 @@ PRI runDryRun(cardIdx) | proof, held, outcome
 
     debug(zstr_(@cDryBanner))
     debug("  this run needs the runner timeout -t ", udec_(DRY_RUN_S), " at least")
+#ifdef RESEND_NO_WIRE
+    debug(zstr_(@cSkipDry))
+    pInstrWhy := @cWhyNoWireBuild
+    return
+#endif
     if cardIdx == cards.CARD_UNKNOWN
         debug(zstr_(@cNotInTableDry))
 #ifdef SD_PINS_EXTERNAL

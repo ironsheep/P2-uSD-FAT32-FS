@@ -1013,6 +1013,41 @@ CON ' CRC retry configuration
   MAX_REG_CRC_ATTEMPTS  = 2                                                   ' fetchDataRegister() attempts before a register CRC mismatch is reported
   PROBE_SCK_SAMPLES     = 8                                                   ' probeSpiCeiling: clean reads required at each candidate hp; first mismatch derates
 
+#ifdef SD_WRITE_TRACE
+CON ' write-trace table layout [SD_WRITE_TRACE]
+  {Spin2_Doc_CON}
+  ' getWriteTrace() returns the address of a table of WT_ATTEMPTS records of WT_STRIDE longs
+  ' each; the index below is a long's offset inside one record. The table is filled with
+  ' WT_NONE before a write, so a field nothing stored reads WT_NONE. Fields marked "stored"
+  ' are written by the byte sequences themselves, each with one store; the others are worked
+  ' out once the write has finished (wtFinish()) and are 0 or a code, never WT_NONE, in a
+  ' record whose attempt ran. A record past the attempts made is unused and holds only WT_NONE.
+  ' Every byte index in a record (WT_DR_LAST_IDX, WT_DR_IDX) is 0-based: 0 is the first byte
+  ' the wait read. A byte field holds 0..255, or RX_EXPIRED (-1) when that receive expired and
+  ' no byte arrived, or WT_NONE when no such byte was read at all.
+  WT_ATTEMPTS          = MAX_WRITE_CRC_RETRIES + 1                            ' Records kept: one per attempt writeSector() can make, and one spare
+  WT_STRIDE            = 34                                                   ' Longs in one record
+  WT_NONE              = -2                                                   ' A field that was never read or sent
+  WT_KEEP              = 8                                                    ' Bytes kept per wait
+  WT_ATTEMPT           = 0                                                    ' Attempt number, 1-based (worked out)
+  WT_HI_BYTE           = 1                                                    ' CMD24's byte read with CS high, before CS was lowered (stored)
+  WT_PRESELECT         = 2                                                    ' CMD24's byte read with CS low, just before the frame (stored)
+  WT_R1                = 3                                                    ' CMD24's R1 (stored); WT_NONE = no R1 arrived
+  WT_SENT              = 4                                                    ' 0 = no data block went out, 1 = the block and its CRC were sent, 2 = the burst expired and the block was closed with its CRC, 3 = the burst expired with the clock short and nothing more was clocked (worked out)
+  WT_CRC               = 5                                                    ' The CRC the driver sent after the data (stored); WT_NONE = none sent
+  WT_DR_POLLS          = 6                                                    ' Bytes the data-response wait read, $FF included; 0 = no wait (worked out)
+  WT_DR_END            = 7                                                    ' 0 = no data-response wait, 1 = a valid token ended it, 2 = it timed out (worked out)
+  WT_DR_LAST           = 8                                                    ' The last byte the data-response wait read: the token when it ended on one (stored)
+  WT_DR_LAST_IDX       = 9                                                    ' That byte's index among the bytes the wait read, WT_DR_POLLS - 1 (stored)
+  WT_DR_COUNT          = 10                                                   ' Entries used in WT_DR_ENTRY and WT_DR_IDX, at most WT_KEEP (stored; 0 when no wait)
+  WT_BUSY_POLLS        = 11                                                   ' Bytes the busy wait read, $FF included; 0 = no wait (stored)
+  WT_BUSY_END          = 12                                                   ' 0 = no busy wait, 1 = the card released MISO ($FF), 2 = it timed out, 3 = the poll limit ended it, or the deadline on that same byte (worked out)
+  WT_BUSY_LAST         = 13                                                   ' The last byte the busy wait read (stored)
+  WT_BUSY_BYTES        = 14                                                   ' The first WT_KEEP busy-wait bytes, one 16-bit word each, first byte in the lowest word: 0..255, or $FFFF for an expired receive (stored; 4 longs)
+  WT_DR_ENTRY          = 18                                                   ' The first WT_KEEP bytes the data-response wait read that were not $FF, one long each, as read: an expired receive is RX_EXPIRED (stored; 8 longs)
+  WT_DR_IDX            = 26                                                   ' The index among the bytes the wait read of each WT_DR_ENTRY byte, one long each (stored; 8 longs)
+#endif
+
 CON ' SD SPI command numbers (SD Physical Layer Spec)
   CMD0    = 0                                                                 ' GO_IDLE_STATE
   CMD6    = 6                                                                 ' SWITCH_FUNC (high-speed mode)
@@ -1719,6 +1754,59 @@ DAT  ' ---- Singleton Control ----
         diag_write_sector                       LONG    0                        ' Sector number attempted
 #endif
 
+#ifdef SD_WRITE_TRACE
+        ' WRITE TRACE (SD_WRITE_TRACE). The worker cog fills the table while a write runs; the
+        ' caller reads it through getWriteTrace() once its write call has returned. It is DAT
+        ' because the driver is a singleton and the reader is another cog. It describes the most
+        ' recent single-block write call only: storeSector() and writeSector() each clear it first.
+        '
+        ' The trace adds work inside the timed byte sequences, so it is a measurement build and
+        ' not a bystander; the work is kept small. A byte is read into the variable the flag-off
+        ' code already uses, or into a local, and a following statement stores it straight into
+        ' the record trace_rec points at; nothing new is evaluated between pinl(cs) and the
+        ' pre-select byte's clock. No test of trace_rec is made, because it always points at a
+        ' record: the current attempt's while one is recording, trace_idle otherwise, so the
+        ' commands and waits that no write is tracing store into trace_idle and nothing reads it.
+        ' Everything else is worked out by wtFinish() at the very end of writeSector(), after
+        ' its last command.
+        '
+        ' What the trace adds, in Spin2 bytecodes. THE FIGURES ARE UNMEASURED ESTIMATES; each is
+        ' tens of sysclks, and none has been timed. Spin2 locals live in the hub, so every local
+        ' read, compare, add or increment below is a hub access, and every record store also reads
+        ' trace_rec from the hub:
+        '   each cmdWithCRC() call, any command: 3 record stores (the CS-high byte, the pre-select
+        '     byte, the R1), about 5 bytecodes each. The CS-high byte is held in `response` and
+        '     stored before pinl(cs); the pre-select byte is stored after its clock; the R1 is
+        '     stored after the valid R1 byte, before the next byte
+        '   each attempt, at its top: one store of a local into trace_rec and one local add,
+        '     about 6 bytecodes together, with CS high before the command
+        '   waitDataResponse(): a frame two longs larger (wt_i, wt_n). Each poll that does not end
+        '     the wait pays a local increment (about 2); a poll that read a byte other than $FF
+        '     adds a compare against WT_KEEP (about 4) and, for each of the first WT_KEEP such
+        '     bytes, two record stores and a local increment (about 13). After its last byte: 3
+        '     record stores, about 15 bytecodes
+        '   waitBusyComplete(): a frame one long larger (wt_i). Each poll pays a local compare
+        '     against WT_KEEP and a local increment (about 6); each of the first WT_KEEP polls adds
+        '     one 16-bit record store (about 7). After its last byte, before anything else the
+        '     method does: 2 record stores, about 10 bytecodes. The same two waits serve CMD12 and
+        '     the multi-block writes, where they store into trace_idle
+        '   after the CRC bytes, at both sites that send them (the normal block and the block
+        '     closed after a burst expiry): 1 record store, about 5 bytecodes
+        '   at the write-error ($0D) rejection, with CS high, before the post-rejection CMD13: one
+        '     store of the address of trace_idle into trace_rec, about 3 bytecodes
+        '   after the busy wait that ends the last attempt, before CS rises: the same store
+        '   each write call: a fill of the whole table (WT_ATTEMPTS * WT_STRIDE longs) at the top
+        '     of storeSector() and again at the top of writeSector(), in storeSector() a reset of
+        '     the write diagnostic code, and wtFinish() after the post-write CMD13. None of them
+        '     sits inside a timed byte sequence, but the first two lengthen the time before the
+        '     write's CMD24 and wtFinish() the time before the call returns
+                                                ALIGNL
+        trace_table                           LONG    0[WT_ATTEMPTS * WT_STRIDE] ' WT_ATTEMPTS records of WT_STRIDE longs, indexed by the WT_ offsets
+        trace_idle                              LONG    0[WT_STRIDE]             ' The record trace_rec points at while no attempt is recording; the stores made then are never read
+        trace_made                              LONG    0                        ' Attempts the last write call made
+        trace_rec                               LONG    0                        ' Hub address of the record being filled, or of trace_idle when none is; start() sets it before the worker runs (a DAT initialiser would hold an object-relative offset, not an address)
+#endif
+
         ' CMD R1 LATENCY DIAGNOSTICS (set by every cmd() call)
         ' cmd_r1_ms is LOAD-BEARING, not diagnostic: it is the timeout-vs-R1-$00
         ' discriminator read across initCard/readSector/readSectors/writeSector/
@@ -2023,6 +2111,9 @@ PUB start(_cs, _mosi, _miso, _sck) : workerCogId | gotLock, gotCog
       pb_cmd := CMD_NONE
       pb_status := SUCCESS
       sec_in_buf := -1                                  ' Invalidate buffer
+#ifdef SD_WRITE_TRACE
+      trace_rec := @trace_idle                          ' the worker's commands store through trace_rec from their first byte, so it must point at a record before the worker runs
+#endif
 
       ' Initialize stack guard zone before launching worker
       bytefill(@cog_stack_guard, STACK_GUARD_BYTE, STACK_GUARD_LONGS * 4)
@@ -5002,6 +5093,42 @@ PUB getWriteDiag() : result_code, r1_resp, data_resp, sector_num
   r1_resp := diag_write_r1
   data_resp := diag_write_dresp
   sector_num := diag_write_sector
+#endif
+#ifdef SD_WRITE_TRACE
+
+PUB getWriteTrace() : p_table, attempts
+'' Get the raw-byte trace of the last single-block write call, one record per CMD24 attempt.
+'' Compiled only when SD_WRITE_TRACE is defined, a measurement build that is never shipped.
+''
+'' The table holds WT_ATTEMPTS records of WT_STRIDE longs; read a field with
+'' LONG[p_table][(attempt - 1) * WT_STRIDE + WT_<field>]. A record holds, for one attempt: the
+'' attempt number, the byte read with CS high and the byte read after CS went low (both just
+'' before CMD24's frame), CMD24's R1, whether the data block and its CRC were sent and the CRC
+'' sent, the raw bytes the data-response wait read (the count, how it ended, the last byte
+'' with its index, and the first WT_KEEP that were not $FF, each with its index among the
+'' bytes read), and the busy wait's count, how it ended, last byte and first WT_KEEP bytes.
+'' A data-response byte whose receive expired reads as RX_EXPIRED, never as a byte; a busy-wait
+'' byte whose receive expired reads $FFFF in its 16-bit word. A field nothing stored reads
+'' WT_NONE.
+''
+'' Call it only once the write has returned: the worker cog fills the table while a write runs,
+'' and works out the record's derived fields as the write's last step. storeSector() and
+'' writeSector() each fill the table with WT_NONE before anything else, so the table never
+'' holds an earlier call's trace after a later call returns: a call refused before CMD24
+'' leaves it all WT_NONE and attempts reads 0.
+''
+'' The table describes the most recent single-block write the worker made, which need not be the
+'' caller's: in a mounted session the worker's own writes, such as the idle flush, go through
+'' the same path and fill the table again, so a read after a pause can find a flush's trace.
+'' The table lives in the object's DAT and persists across stop() and start(): it holds the
+'' last write's trace until the next single-block write clears it. Before any write has run it
+'' reads 0 in every field (not WT_NONE) and attempts reads 0.
+''
+'' @returns p_table - Hub address of the table
+'' @returns attempts - Attempts the call made; the first attempts records are the ones that ran
+
+  p_table := @trace_table
+  attempts := trace_made
 #endif
 #ifdef SD_INCLUDE_DEBUG
 
@@ -14768,14 +14895,27 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms,
 #endif
   if op == CMD0
     DEBUG[CH_INIT]("      [cmd] CS before assert: ", udec_(pinr(cs)))
+#ifdef SD_WRITE_TRACE
+  response := sp_transfer(-1,8)                                                     '  required for certain cards (a 512MB card fails without it); the byte is held in `response`, which is assigned again before it is read
+  LONG[trace_rec][WT_HI_BYTE] := response                                           '  stored with CS still high
+#else
   sp_transfer(-1,8)                                                                 '  required for certain cards (a 512MB card fails without it)
+#endif
   pinl(cs)                                                                          '  CS LOW = selected (standard active-LOW)
   if op == CMD0
     DEBUG[CH_INIT]("      [cmd] CS after pinl: ", udec_(pinr(cs)), " MISO=", udec_(pinr(miso)))
 #ifdef SD_INCLUDE_DEBUG
   diag_cmd_preselect := sp_transfer(-1,8)                                           '  required for certain cards (512MB and 32GB cards fail without it); the byte it reads is kept for getCmdPreselectByte()
+#ifdef SD_WRITE_TRACE
+  LONG[trace_rec][WT_PRESELECT] := diag_cmd_preselect                               '  the same byte, stored after its clock
+#endif
+#else
+#ifdef SD_WRITE_TRACE
+  response := sp_transfer(-1,8)                                                     '  required for certain cards (512MB and 32GB cards fail without it); the byte is held in `response`, which is assigned again before it is read
+  LONG[trace_rec][WT_PRESELECT] := response                                         '  stored after its clock
 #else
   sp_transfer(-1,8)                                                                 '  required for certain cards (512MB and 32GB cards fail without it)
+#endif
 #endif
 #ifdef SD_INCLUDE_TEST_HOOKS
   ' TEST HOOK: forge a refusal of a NAMED command -- AND DO NOT SEND IT.
@@ -14811,6 +14951,9 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms,
     bForged := true
     response := test_force_r1_value
     cmd_r1_ms := 0                                                                  '  a substituted R1 is an R1 that arrived
+#ifdef SD_WRITE_TRACE
+    LONG[trace_rec][WT_R1] := response                                              '  the trace holds the R1 the driver acted on, forged or not
+#endif
     test_force_r1_count--
     test_error_count++
 #endif
@@ -14831,6 +14974,9 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms,
 #endif
       if (response & $80) == 0                                                      '  valid R1 has bit 7 = 0 (SD spec 7.3.2.1)
         cmd_r1_ms := GETMS() - r1_start_ms
+#ifdef SD_WRITE_TRACE
+        LONG[trace_rec][WT_R1] := response                                          '  the valid R1, before the CMD8/CMD58 tail can widen `response`; a timeout stores nothing, so the field keeps WT_NONE
+#endif
         quit
       if GETMS() - timeout > 0                                                      '  check timeout
         pinh(cs)                                                                    '  CS HIGH = deselected (standard active-LOW)
@@ -15908,6 +16054,13 @@ PRI storeSector(sector, buf_type) : status
   '
   ' *** THE TIER IS NOT INFERABLE FROM buf_type: filesystem-tier writes use BUF_DATA too
   ' (flushHandleBuffer, updateFSInfo, copyClusterData). *** The raw dispatch marks itself.
+#ifdef SD_WRITE_TRACE
+  longfill(@trace_table, WT_NONE, WT_ATTEMPTS * WT_STRIDE)                      ' the trace describes this call only, so a refusal below leaves it empty
+  trace_made := 0
+#ifdef SD_INCLUDE_HEALTH
+  diag_write_result := 0                                                        ' likewise the write diagnostic code: a refusal below sends no CMD24, and must not leave an earlier write's code to be read with the empty trace
+#endif
+#endif
   if driver_mode == MODE_FILESYSTEM AND vbr_sec <> 0 AND sector +< vbr_sec
     DEBUG[CH_SECTOR]("  [storeSector] REFUSING metadata-region write at sector ", udec_(sector), " (vbr_sec=", udec_(vbr_sec), ", buf_type=", udec_(buf_type), ")")
 #ifdef SD_INCLUDE_HEALTH
@@ -15934,7 +16087,11 @@ PRI storeSector(sector, buf_type) : status
   if (status := writeSector(sector, buf_type)) < 0
     reloadHandleBuffers(sector, sector)
 
+#ifdef SD_WRITE_TRACE
+PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, tx_pad, xfi_wait, xfi_late, resp, p_cache, inject_fail, post_status, attempt, busy_status, wt_rec
+#else
 PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, tx_pad, xfi_wait, xfi_late, resp, p_cache, inject_fail, post_status, attempt, busy_status
+#endif
 ' Write buffer into a sector using P2 streamer - hardware DMA for bulk 512-byte transfer.
 ' Reference: flash_loader.spin2 pattern for SPI writes
 '
@@ -15976,9 +16133,17 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 ' @local post_status - CMD13 result after a rejected block (recorded, never returned)
 ' @local attempt - Write attempt number, 1..MAX_WRITE_CRC_RETRIES (CRC retry loop)
 ' @local busy_status - waitBusyComplete() result after a rejected block; a re-send needs SUCCESS
+#ifdef SD_WRITE_TRACE
+' @local wt_rec - Address of the next attempt's trace record
+#endif
 
 ' Select buffer and cache based on type
 
+#ifdef SD_WRITE_TRACE
+  longfill(@trace_table, WT_NONE, WT_ATTEMPTS * WT_STRIDE)                      ' the trace describes this call only; writeVolumeFlags() comes here without storeSector()
+  trace_made := 0
+  wt_rec := @trace_table                                                        ' the first attempt's record; one add per attempt moves it on
+#endif
   case buf_type
     BUF_DIR:
       p_buf := @dir_buf
@@ -16073,6 +16238,10 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
   ' kinds, as readSector's diag_crc_retries counts both of its kinds.
   repeat attempt from 1 TO MAX_WRITE_CRC_RETRIES
     status := SUCCESS                                                           ' each attempt is judged on its own
+#ifdef SD_WRITE_TRACE
+    trace_rec := wt_rec                                                         ' this attempt's record; WT_ATTEMPTS exceeds MAX_WRITE_CRC_RETRIES, so there always is one
+    wt_rec += WT_STRIDE << 2
+#endif
     resp := cmd(CMD24, sector << hcs)
 #ifdef SD_INCLUDE_HEALTH
     diag_write_r1 := resp                                                       ' Capture CMD24 R1 response
@@ -16390,6 +16559,9 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
           crc_sent := calcDataCRC(p_buf, SECTOR_SIZE)                           '  the INTENDED data's CRC: a block the stall garbled fails the card's check
           sp_transfer_8(crc_sent >> 8)                                          '  CRC high byte -- the block's own remainder, CS still low
           sp_transfer_8(crc_sent & $FF)                                         '  CRC low byte: the card now holds a whole block and answers it
+#ifdef SD_WRITE_TRACE
+          LONG[trace_rec][WT_CRC] := crc_sent
+#endif
           resp := waitDataResponse()
           if resp < 0
 #ifdef SD_INCLUDE_HEALTH
@@ -16449,6 +16621,9 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 #endif
       sp_transfer_8(crc_sent >> 8)                                              ' CRC high byte
       sp_transfer_8(crc_sent & $FF)                                             ' CRC low byte
+#ifdef SD_WRITE_TRACE
+      LONG[trace_rec][WT_CRC] := crc_sent
+#endif
 
       ' Wait for data-response token (should be immediate, within a few bytes)
       resp := waitDataResponse()
@@ -16500,6 +16675,9 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
           ' (7.3.3.1). Observability only: the write is already rejected and this does not
           ' change what the caller is told.
           if resp == DATA_WRITE_ERROR
+#ifdef SD_WRITE_TRACE
+            trace_rec := @trace_idle                                            ' this attempt's record is complete; the CMD13 below stores its bytes elsewhere
+#endif
             post_status := checkCardStatus(@"writeSector rejected")
             DEBUG[CH_SECTOR]("  [writeSector] post-rejection CMD13 status ", sdec_(post_status))
 
@@ -16541,6 +16719,9 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
       pinh(cs)
       status := E_CARD_BUSY
 
+#ifdef SD_WRITE_TRACE
+  trace_rec := @trace_idle                                                      ' the last attempt's record is complete: the CMD13 below, and every later command, store elsewhere
+#endif
   if status == SUCCESS
     pinh(cs)
 #ifdef SD_INCLUDE_HEALTH
@@ -16560,6 +16741,9 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
     refreshHandleBuffers(sector, sector, p_buf)
   else
     noteIoFailure(sector)                                                       ' after the retries: FAT[1]'s hard-error bit goes to 0 at the next FAT[1] write
+#ifdef SD_WRITE_TRACE
+  wtFinish(attempt, xfi_late)                                                   ' last: CS is high and no command follows
+#endif
 
 PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, tx_pad, xfi_wait, xfi_late, resp, failure_path, failure_msg_ptr, postloop_msg_ptr
 ' Write multiple consecutive sectors using CMD25 (WRITE_MULTIPLE_BLOCK).
@@ -17181,7 +17365,11 @@ PRI waitDataToken() : status | timeout, resp
       DEBUG[CH_RECOVER]("  [waitDataToken] TIMEOUT")
       quit
 
+#ifdef SD_WRITE_TRACE
+PRI waitDataResponse() : response | timeout, resp, wt_i, wt_n
+#else
 PRI waitDataResponse() : response | timeout, resp
+#endif
 ' Wait for data response token after write - polls for data response after sending a block.
 ' Response format: xxx0sss1 where sss = 010 (accepted), 101 (CRC err), 110 (write err)
 ' Timeout: 100ms
@@ -17189,6 +17377,10 @@ PRI waitDataResponse() : response | timeout, resp
 ' @returns response - Response status on success, negative error code on timeout
 ' @local timeout - Timeout deadline
 ' @local resp - Received byte
+#ifdef SD_WRITE_TRACE
+' @local wt_i - Index of the byte being read, 0-based; after the loop, the last byte's index
+' @local wt_n - Bytes other than $FF kept for the trace so far
+#endif
 
   ' GETMS-based deadline (a GETCT-based one overflows at low sysclk)
   response := E_TIMEOUT                                 '  default: timeout
@@ -17196,6 +17388,12 @@ PRI waitDataResponse() : response | timeout, resp
   repeat
     resp := sp_transfer_8($FF)
     if resp <> $FF
+#ifdef SD_WRITE_TRACE
+      if wt_n < WT_KEEP                                 ' the first WT_KEEP bytes that are not $FF, wherever they fall
+        LONG[trace_rec][WT_DR_ENTRY + wt_n] := resp     ' as read: an expired receive is RX_EXPIRED
+        LONG[trace_rec][WT_DR_IDX + wt_n] := wt_i       ' wt_i is this byte's 0-based index
+        wt_n++
+#endif
       ' Got response - check if it's a valid data response token (bit 0 = 1, bit 4 = 0)
       if (resp & $11) == $01                            ' Valid data response format
         response := resp & DATA_RESPONSE_MASK           ' Lower 5 bits
@@ -17204,6 +17402,18 @@ PRI waitDataResponse() : response | timeout, resp
     if GETMS() - timeout > 0
       DEBUG[CH_RECOVER]("  [waitDataResponse] TIMEOUT")
       quit
+#ifdef SD_WRITE_TRACE
+    wt_i++
+#endif
+
+#ifdef SD_WRITE_TRACE
+  ' Three stores of the loop's own locals, straight into the record, and nothing else is done
+  ' here: the poll count and how the wait ended are worked out by wtFinish(). They come before
+  ' the test hook below, which can replace the token.
+  LONG[trace_rec][WT_DR_LAST_IDX] := wt_i
+  LONG[trace_rec][WT_DR_LAST] := resp
+  LONG[trace_rec][WT_DR_COUNT] := wt_n
+#endif
 
 #ifdef SD_INCLUDE_TEST_HOOKS
   ' TEST HOOK: report a different token than the card sent. Placed AFTER the poll,
@@ -17219,7 +17429,11 @@ PRI waitDataResponse() : response | timeout, resp
       test_error_count++
 #endif
 
+#ifdef SD_WRITE_TRACE
+PRI waitBusyComplete() : status | timeout, resp, started, polls, started_ct, wt_i
+#else
 PRI waitBusyComplete() : status | timeout, resp, started, polls, started_ct
+#endif
 ' Wait for card to finish programming - polls until MISO returns $FF (not busy).
 ' Timeout: card_write_timeout_ms, WRITE_TIMEOUT_MS (1000) for every card class.
 ' See getWriteTimeout() and parseTimeouts().
@@ -17229,6 +17443,9 @@ PRI waitBusyComplete() : status | timeout, resp, started, polls, started_ct
 ' @local timeout - Timeout deadline
 ' @local resp - Received byte
 ' @local started_ct - GETCT() bracket onset -- see last_busy_ticks below
+#ifdef SD_WRITE_TRACE
+' @local wt_i - Bytes read so far
+#endif
 
   ' GETMS-based deadline (a GETCT-based one overflows at low sysclk
   ' for SDSC's spec'd long write timeouts up to 30s)
@@ -17276,6 +17493,11 @@ PRI waitBusyComplete() : status | timeout, resp, started, polls, started_ct
 #ifdef SD_INCLUDE_HEALTH
     polls++
 #endif
+#ifdef SD_WRITE_TRACE
+    if wt_i < WT_KEEP                                                           ' only the first WT_KEEP bytes are kept; later polls pay the compare and the increment
+      WORD[trace_rec + (WT_BUSY_BYTES << 2)][wt_i] := resp                      ' an expired receive reads $FFFF
+    wt_i++
+#endif
     if resp == $FF                                                              ' Card released MISO = done
       status := 0
       quit
@@ -17295,6 +17517,12 @@ PRI waitBusyComplete() : status | timeout, resp, started, polls, started_ct
       DEBUG[CH_RECOVER]("  [waitBusyComplete] POLL LIMIT - abandoning at ", udec_(polls), " polls (diagnostic)")
       quit
 #endif
+#ifdef SD_WRITE_TRACE
+  ' Two stores of the loop's own locals, straight into the record, ahead of everything else
+  ' the method does after its last byte; how the wait ended is worked out by wtFinish().
+  LONG[trace_rec][WT_BUSY_POLLS] := wt_i
+  LONG[trace_rec][WT_BUSY_LAST] := resp
+#endif
   ' Record what we just watched. Costs no bus time and answers the question
   ' HOW LONG WAS THE CARD ACTUALLY BUSY.
   ' Note the asymmetry deliberately preserved -- on timeout this is the CEILING,
@@ -17307,6 +17535,55 @@ PRI waitBusyComplete() : status | timeout, resp, started, polls, started_ct
     last_busy_ticks := -1                                                       '   say so, rather than report a wrapped value that looks plausible
   else
     last_busy_ticks := GETCT() - started_ct                                     ' sysclk-resolution bracket, read outside the loop above and here
+#endif
+
+#ifdef SD_WRITE_TRACE
+PRI wtFinish(attempts, xfiLate) | idx, rec, last
+' Work out the fields of the trace records that the byte sequences do not store, from the ones
+' they do. Called as the last step of writeSector(), once CS is high and no command follows, so
+' none of this sits in a timed sequence.
+'
+' Only the last attempt can have run a data burst that expired (an expiry ends the loop), so
+' xfiLate describes that attempt alone; every earlier attempt ended in a refusal or a rejected
+' block. A block went out when its CRC was stored, since the CRC bytes follow the block.
+'
+' @param attempts - attempts writeSector() made (the retry loop's counter on exit)
+' @param xfiLate - writeSector()'s burst-expiry code: 0 = the burst finished, XFI_LATE_SCK_DONE = it expired with the clock finished, otherwise it expired with the clock short
+' @local idx - The record being worked out, from 0
+' @local rec - Hub address of that record
+' @local last - The last byte a wait read
+
+  trace_made := attempts
+  idx := 0
+  repeat while idx < (attempts <# WT_ATTEMPTS)                                  ' a count of 0 does nothing; "repeat from 0 to -1" would run twice
+    rec := @trace_table + ((idx * WT_STRIDE) << 2)
+    LONG[rec][WT_ATTEMPT] := idx + 1
+    if LONG[rec][WT_CRC] <> WT_NONE                                             ' the block and its CRC went out
+      LONG[rec][WT_SENT] := (idx == attempts - 1 AND xfiLate == XFI_LATE_SCK_DONE) ? 2 : 1
+    else
+      LONG[rec][WT_SENT] := (idx == attempts - 1 AND xfiLate <> 0) ? 3 : 0
+    if LONG[rec][WT_DR_COUNT] == WT_NONE                                        ' no data-response wait ran
+      LONG[rec][WT_DR_COUNT] := 0
+      LONG[rec][WT_DR_POLLS] := 0
+      LONG[rec][WT_DR_END] := 0
+    else
+      last := LONG[rec][WT_DR_LAST]
+      LONG[rec][WT_DR_POLLS] := LONG[rec][WT_DR_LAST_IDX] + 1
+      LONG[rec][WT_DR_END] := ((last & $11) == $01) ? 1 : 2                     ' the wait leaves its loop on a token, or when the deadline passes
+    if LONG[rec][WT_BUSY_POLLS] == WT_NONE                                      ' no busy wait ran
+      LONG[rec][WT_BUSY_POLLS] := 0
+      LONG[rec][WT_BUSY_END] := 0
+    else
+      last := LONG[rec][WT_BUSY_LAST]
+      if last == $FF
+        LONG[rec][WT_BUSY_END] := 1
+#ifdef SD_INCLUDE_INSTRUMENT
+      elseif busy_poll_limit > 0 AND LONG[rec][WT_BUSY_POLLS] >= busy_poll_limit
+        LONG[rec][WT_BUSY_END] := 3
+#endif
+      else
+        LONG[rec][WT_BUSY_END] := 2
+    idx++
 #endif
 
 PRI sendStopTransmission() : status | resp, idx, timeout
