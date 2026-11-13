@@ -98,6 +98,14 @@ behave alike, and high-speed mode can be left without stranding the card.
   has the file open, and leave it unchanged; `rename()` also refuses a directory that
   `openDirectory()` has open (see Breaking Changes).
 
+- **Deleting a directory that is open, or is a cog's working directory, is now refused.**
+  `deleteFile()` freed the clusters of an empty directory that a directory handle had open
+  or that a cog had made its current directory, so the handle read, and the cog's next
+  create wrote an entry into, clusters the FAT called free. It now returns `E_FILE_OPEN`
+  (-47) and leaves the directory, before the emptiness check; a directory that holds another
+  cog's working directory is not empty and still returns `E_DIR_NOT_EMPTY`. A cog that has
+  stopped no longer counts (see Breaking Changes).
+
 - **A reader now sees a writer's file grow.** A read handle took the file's size once, at
   open, and kept it, so a handle reading a file that another handle was appending to never
   saw the new bytes, even after the writer had synced them: it reached end of file at the
@@ -271,6 +279,15 @@ behave alike, and high-speed mode can be left without stranding the card.
   it.** A further call after the end read sectors that belong to other files and could
   return their entries as the directory's. Every later call now returns 0 with
   `E_FILE_NOT_FOUND` and reads nothing.
+
+- **`readDirectoryHandle()` no longer skips a sector when a call is retried after a failed
+  read, and a cyclic directory chain ends with `E_BAD_CHAIN` across calls.** A call whose
+  sector read failed had already stepped the handle on, so the retry started at the next
+  sector and the entries of the failed one were never returned. The handle now stays where
+  it was and the retry reads that sector. The cap on cluster hops that stops a cyclic chain
+  was counted within one call, so a cycle holding live entries returned them on every call
+  and never reached it; the handle now counts the hops across calls, and the step past what
+  a directory can hold returns 0 with `E_BAD_CHAIN`.
 
 - **A directory extend whose chain-link write fails is undone.** When the link reached
   the first FAT but not its mirror, the directory was left chaining into a cluster that
@@ -679,6 +696,14 @@ behave alike, and high-speed mode can be left without stranding the card.
 - **`rename()` and `moveFile()` refuse a file that has an open handle.** They return
   `E_FILE_OPEN` (-47), as `deleteFile()` does, where they used to succeed. **A program that
   renames or moves a file it still has open must close the handle first.**
+
+- **`deleteFile()` refuses a directory that is open or is a cog's working directory.** It
+  returns `E_FILE_OPEN` (-47) where it used to succeed, for a directory that
+  `openDirectory()` has open or that a running cog has made its current directory (the
+  caller's own included), empty or not, before `E_DIR_NOT_EMPTY` is considered. **A program
+  that deletes a directory it has open, or that it is working in, must close the handle or
+  `changeDirectory()` elsewhere first.** The working directory of a cog that has stopped
+  does not block the delete.
 
 - **`mount()` refuses a volume whose boot sector does not describe a mountable one.**
   It returns `E_NOT_FAT32` where it used to mount: for a root directory cluster that is

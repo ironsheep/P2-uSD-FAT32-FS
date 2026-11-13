@@ -533,10 +533,10 @@ was written.
 | -41 | `E_FILE_EXISTS` | File already exists |
 | -42 | `E_NOT_A_FILE` | Expected file, found directory |
 | -43 | `E_NOT_A_DIR` | Expected directory, found file. `changeDirectory()`, and `moveFile()` for its destination folder, report this only for a name that exists and is not a directory; a missing name (including the volume label, invisible to file APIs) reports `E_FILE_NOT_FOUND` |
-| -44 | `E_DIR_NOT_EMPTY` | `deleteFile()` on a directory that still has entries — empty it first |
+| -44 | `E_DIR_NOT_EMPTY` | `deleteFile()` on a directory that still has entries (including one that holds another cog's current directory) — empty it first. Checked after `E_FILE_OPEN` |
 | -45 | `E_FILE_NOT_OPEN` | **Reserved** — never produced; a closed handle reports `E_INVALID_HANDLE` |
 | -46 | `E_END_OF_FILE` | Read past end of file |
-| -47 | `E_FILE_OPEN` | `deleteFile()`, `rename()` or `moveFile()` on a file that still has an open handle (and `rename()` on a directory a directory handle has open) — close it first |
+| -47 | `E_FILE_OPEN` | `deleteFile()`, `rename()` or `moveFile()` on a file that still has an open handle (`deleteFile()` and `rename()` also on a directory a directory handle has open, and `deleteFile()` on a directory that is a running cog's current directory) — close the handle, or change directory away, first. Checked before `E_DIR_NOT_EMPTY` |
 | -48 | `E_FILE_PROTECTED` | The entry exists and the call is refused: `deleteFile()` of a read-only, hidden or system entry (the volume label is invisible to the name search, so its name reports `E_FILE_NOT_FOUND`); `openFileWrite()`, `compactFile()`, `rename()` and `moveFile()` of a read-only file. Not the same as `E_FILE_NOT_FOUND` |
 | -50 | `E_FILE_TOO_LARGE` | The file would pass `MAX_FILE_SIZE` (4 GB − 256). From `handleError()` after a short write: the write stopped at the cap. From `writeHandle()` itself: the position is already at the cap. From an open: the directory entry gives a size above the cap. From `createFileContiguous()`: the size asked for is above the cap |
 | -60 | `E_DISK_FULL` | No free clusters. `newDirectory()`, which needs a cluster of its own, and the first `writeHandle()` of a new file report this on a genuinely full disk; `createFileNew()` itself takes no cluster. A directory that cannot grow because the disk is full still gives up its last slot (the next create into it returns `E_DIR_FULL`), and a physical failure during an extend reports its own code (e.g. `E_IO_ERROR`) |
@@ -564,7 +564,15 @@ was written.
 
 `E_DIR_NOT_EMPTY` (-44) and `E_FILE_OPEN` (-47) are both returned by `deleteFile()`, and
 both are recoverable by the caller. `rename()` and `moveFile()` return `E_FILE_OPEN` too,
-for the same reason, and the same close-then-retry step applies. Treating them as ordinary failures produces programs
+for the same reason, and the same close-then-retry step applies. `deleteFile()` also returns
+`E_FILE_OPEN` for a directory that a directory handle has open or that is the current
+directory of a running cog, whether or not it is empty: close the handle with
+`closeDirectoryHandle()` (or `unmount()`), or `changeDirectory()` that cog elsewhere, and
+retry. The order is `E_FILE_OPEN` first (an open file handle, an open directory handle or a
+working directory), then `E_DIR_NOT_EMPTY`; a directory that holds another cog's working
+directory is not empty and returns `E_DIR_NOT_EMPTY`. A cog that has stopped no longer holds
+its working directory, but a directory handle it left open still blocks the delete until it is
+closed or the card is unmounted. Treating them as ordinary failures produces programs
 that give up where they should take one more step.
 
 ```spin2

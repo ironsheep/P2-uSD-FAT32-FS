@@ -841,7 +841,7 @@ debug("Time: ", udec(hour), ":", udec(minute), ":", udec(second))
 PUB deleteFile(name_ptr) : status
 ```
 
-Deletes the named file from the current directory. Returns `SUCCESS` (0) on success, a negative error code on failure. The file must not be open. `sd.error()` returns the same code.
+Deletes the named file, or an empty directory, from the current directory. Returns `SUCCESS` (0) on success, a negative error code on failure. The file must not be open. A directory must not be open with `openDirectory()` and must not be the current directory of a running cog (your own included): either returns `E_FILE_OPEN`, so close the handle or `changeDirectory()` elsewhere first. A directory that still has entries returns `E_DIR_NOT_EMPTY`; delete its contents first. `sd.error()` returns the same code.
 
 ```spin2
 if sd.deleteFile(@"OLD_DATA.TXT") == sd.SUCCESS
@@ -1204,7 +1204,7 @@ Returns the error code from the most recent operation. Thread-safe (each cog has
 | -43 | `E_NOT_A_DIR` | Expected directory, found file |
 | -45 | `E_FILE_NOT_OPEN` | RESERVED -- never produced; a closed handle reports `E_INVALID_HANDLE` |
 | -46 | `E_END_OF_FILE` | Read past end of file |
-| -47 | `E_FILE_OPEN` | `deleteFile()`, `rename()` or `moveFile()` on a file that has an open handle -- close it first |
+| -47 | `E_FILE_OPEN` | `deleteFile()`, `rename()` or `moveFile()` on a file that has an open handle -- close it first. `deleteFile()` and `rename()` also on a directory that has a directory handle open, and `deleteFile()` on a directory that is a running cog's current directory -- close the handle, or change directory away, first |
 | -50 | `E_FILE_TOO_LARGE` | The file would pass `MAX_FILE_SIZE` (4 GB − 256): a write stopped at the cap, an entry above the cap was refused at open, or `createFileContiguous()` was asked for more |
 | -60 | `E_DISK_FULL` | No free clusters |
 | -64 | `E_NO_LOCK` | Couldn't allocate hardware lock |

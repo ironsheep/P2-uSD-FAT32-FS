@@ -547,9 +547,9 @@ PRI runTest5_CwdIsolationOnReset() | handle
 PRI workerTestDispatch(workerIdx) | rootStatus
     ' Worker cog dispatcher -- routes to correct test based on test_phase
     '
-    ' The driver keeps one working-directory slot per cog id (cog_dir_sec[pb_caller]) and does
-    ' not clear it when a cog is stopped and started again. A cog started again on this id
-    ' therefore begins in the directory its previous launch left it in, and a relative
+    ' The driver keeps one working-directory slot per cog id (cog_dir_sec[pb_caller]). It puts
+    ' a stopped cog's slot back at the root only when a directory delete runs, so a cog started
+    ' again on this id can begin in the directory its previous launch left it in, and a relative
     ' changeDirectory() to a directory name would look for that name inside that directory.
     ' Every worker starts by changing to the root, so each launch begins in the same place.
     '
@@ -594,15 +594,33 @@ PRI workerTest1(workerIdx) | handle, bytesRead, cdStatus
             bytefill(@worker_buf, 0, 64)
             bytesRead := sd.readHandle(handle, @worker_buf, 4)
             sd.closeFileHandle(handle)
+            workerLeaveDirectory(workerIdx)
             worker_status[workerIdx] := STATUS_PASS
         else
+            workerLeaveDirectory(workerIdx)
             worker_status[workerIdx] := STATUS_FAIL
+
+
+PRI workerLeaveDirectory(workerIdx) | leaveStatus
+    ' Put this worker's working directory back at the root before it publishes its status.
+    ' The driver refuses to delete a running cog's working directory, so a worker still
+    ' running in CWDTEST2 at cleanup would keep that directory from being deleted, and the
+    ' test must not depend on whether the worker has stopped by then. Called before the status
+    ' is published, so the main cog never stops the worker while this change is still in
+    ' flight.
+    '
+    ' @param workerIdx - Worker identifier
+    ' @local leaveStatus - changeDirectory() status of the change to the root
+
+    leaveStatus := sd.changeDirectory(@rootPath)
+    workerNoteFailure(workerIdx, @"changeDirectory root (leave)", leaveStatus, sd.SUCCESS)
 
 
 PRI workerTest2(workerIdx) | cdStatus
     ' Worker for Test 2: just cd to CWDTEST2 and report success
     cdStatus := sd.changeDirectory(@dirName2)
     if cdStatus == sd.SUCCESS
+        workerLeaveDirectory(workerIdx)
         worker_status[workerIdx] := STATUS_PASS
     else
         workerNoteFailure(workerIdx, @"changeDirectory CWDTEST2", cdStatus, sd.SUCCESS)
@@ -622,9 +640,11 @@ PRI workerTest3(workerIdx) | handle, cdStatus
         if handle >= 0
             sd.writeHandle(handle, @contentCog1, strsize(@contentCog1))
             sd.closeFileHandle(handle)
+            workerLeaveDirectory(workerIdx)
             worker_status[workerIdx] := STATUS_PASS
         else
             workerNoteFailure(workerIdx, @"createFileNew COG1.TXT", handle, sd.SUCCESS)
+            workerLeaveDirectory(workerIdx)
             worker_status[workerIdx] := STATUS_FAIL
 
 
@@ -673,6 +693,7 @@ PRI workerTest4(workerIdx) | handle, iter, opStatus
             workerNoteFailure(workerIdx, @"closeFileHandle VERIFY.TXT (read)", opStatus, sd.SUCCESS)
             opStatus := sd.deleteFile(@verifyFile)
             workerNoteFailure(workerIdx, @"deleteFile VERIFY.TXT", opStatus, sd.SUCCESS)
+        workerLeaveDirectory(workerIdx)
         if handle >= 0 and worker_errors[workerIdx] == 0
             worker_status[workerIdx] := STATUS_PASS
         else

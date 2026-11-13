@@ -206,6 +206,21 @@ into the directory slot the file had left. In v1.8.0 they return `E_FILE_OPEN` (
 `deleteFile()` always has, when any read or write handle has the file open, and the file
 is left as it was. `rename()` also refuses a directory that `openDirectory()` has open.
 
+**`deleteFile()` refuses a directory that is open or is a cog's working directory.** In
+v1.7.x it deleted an empty directory that a directory handle had open, or that a cog had
+made its current directory with `changeDirectory()`, and the handle then read, and the cog's
+next create wrote an entry into, clusters the FAT called free. In v1.8.0 it returns
+`E_FILE_OPEN` (-47) and leaves the directory, whether or not it is empty; this is checked
+before `E_DIR_NOT_EMPTY`. A directory that holds another cog's working directory is not
+empty and still returns `E_DIR_NOT_EMPTY`. The working directory of a cog that has stopped
+does not block the delete; a directory handle left open does, until it is closed with
+`closeDirectoryHandle()` or the card is unmounted.
+
+**`readDirectoryHandle()` after a failed read, and on a cyclic directory.** A call retried
+after a failed read no longer skips the sector it was about to read, and a directory whose
+cluster chain is a cycle now ends with `E_BAD_CHAIN` across calls instead of listing for
+ever.
+
 **A negative count is `E_INVALID_PARAM` (-94).** In v1.7.x `readHandle()` and
 `writeHandle()` with a negative count returned 0, which a read loop takes as end of file.
 In v1.8.0 they return `E_INVALID_PARAM`, transfer nothing and leave the position unchanged;
@@ -220,6 +235,8 @@ In v1.8.0 they return `E_INVALID_PARAM`, transfer nothing and leave the position
   test for `E_WRONG_HANDLE_KIND`.
 - Code that renames or moves a file it has open: close the handle first, then rename or
   move, then reopen if needed.
+- Code that deletes a directory it has open, or that is a cog's working directory: close
+  the handle or `changeDirectory()` elsewhere first, then delete.
 - Code that passes a count computed by subtraction (`last - first`) can now get -94 where
   it used to get 0. Check the count, or treat -94 as the caller error it is.
 
@@ -531,6 +548,12 @@ outside 1980 to 2107 (`E_INVALID_PARAM`) and still does.
     past it: now `E_INVALID_PARAM` at once, with nothing sent to the card. Before, the result
     was whatever the card did: `E_IO_ERROR`, `E_BAD_RESPONSE`, or `E_TIMEOUT` after a wait of
     up to a second on a card that stayed silent.
+18. `deleteFile()` of a directory that a directory handle has open, or that is a cog's
+    working directory: now `E_FILE_OPEN`, checked before `E_DIR_NOT_EMPTY`. Close the handle
+    or change directory first.
+19. A `readDirectoryHandle()` loop on a directory with a cyclic cluster chain: it now ends
+    with `E_BAD_CHAIN` (check `ERROR()` after the loop) instead of listing for ever; and a
+    call retried after a failed read no longer skips a sector.
 
 Everything else about these two methods -- their parameters, and the shape of a partial
 transfer -- is unchanged.

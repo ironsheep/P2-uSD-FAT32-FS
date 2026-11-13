@@ -519,7 +519,7 @@ CON ' error codes
   E_DIR_NOT_EMPTY          = -44                                              ' Directory still contains entries (delete refused; empty it first)
   E_FILE_NOT_OPEN          = -45                                              ' RESERVED -- never produced; the driver reports E_INVALID_HANDLE for a closed handle
   E_END_OF_FILE            = -46                                              ' Read past end of file
-  E_FILE_OPEN              = -47                                              ' File has an open handle (delete, rename or move refused; close it first)
+  E_FILE_OPEN              = -47                                              ' File has an open handle, or a directory has a directory handle open (delete, rename or move refused; close it first), or a directory is a running cog's current directory (delete refused; change directory first). Checked before E_DIR_NOT_EMPTY
   E_FILE_PROTECTED         = -48                                              ' Entry is read-only, hidden, system or a volume label -- it EXISTS and the delete, or the open for writing, compaction, rename or move of a read-only file, was refused. Distinct from E_FILE_NOT_FOUND, which means it is not there at all
   E_DIR_FULL               = -49                                              ' Directory has no free entry slot and its cluster chain has ended -- the PATH IS VALID, there is simply nowhere to put the new entry. Distinct from E_FILE_NOT_FOUND, which means the path itself was not found
   E_FILE_TOO_LARGE         = -50                                              ' The file would pass MAX_FILE_SIZE: a write stopped at the cap, an entry whose size is above the cap was refused at open, or createFileContiguous() was asked for more than the cap
@@ -789,7 +789,7 @@ CON ' Multi-file handle configuration
   ' Override MAX_OPEN_FILES on the OBJ declaration: sd : "micro_sd_fat32_fs" | MAX_OPEN_FILES = 8
   ' (a constant of the same name in your own CON block does not reach this object). The driver
   ' is a singleton, so every declaration of it in the program must give the same value.
-  ' Memory cost: 556 bytes per handle (44 bytes state + 512 bytes buffer; 560 with SD_INCLUDE_DEFRAG)
+  ' Memory cost: 560 bytes per handle (48 bytes state + 512 bytes buffer; 564 with SD_INCLUDE_DEFRAG)
   ' Default 6 covers 2-3 cogs with mixed file/directory operations
   MAX_OPEN_FILES  = 6                                                         ' Default number of handles (user-overridable, at most 256)
 
@@ -829,6 +829,9 @@ CON ' Multi-file handle configuration
   HF_DIR          = 4
   HF_DIRSTALE     = $40                                 ' Directory entry update failed and is owed (see do_sync_h)
   HF_DIRTY        = $80
+  STEP_NONE       = 0                                   ' do_read_dir_h: the pass has not moved the handle's sector
+  STEP_SECTOR     = 1                                   ' do_read_dir_h: the pass moved to the next sector of the same cluster
+  STEP_CLUSTER    = 2                                   ' do_read_dir_h: the pass moved to the first sector of the next cluster
   DIR_ENUM_ENDED  = $FFFF_FFFF                          ' h_position of a directory handle whose enumeration has ended (see do_read_dir_h)
 
 CON ' worker cog stack size
@@ -1936,7 +1939,7 @@ DAT  ' ---- Singleton Control ----
         search_name_83                          BYTE    0[SFN_TOTAL_LEN + 1]     ' searchDirectoryFor()'s copy of each entry's 11 name bytes + null
         file_name_text                          BYTE    0[8 * FILE_NAME_TEXT_LEN] ' fileName()'s result, one slot per possible cog: name, ".", extension + null
 
-        ' FILE HANDLE TABLE - 28 bytes of state per handle here, plus the generation, the error slots and buffer bookkeeping below
+        ' FILE HANDLE TABLE - 32 bytes of state per handle here, plus the generation, the error slots and buffer bookkeeping below
         ' Each handle tracks an independently open file with its own state
         ' HANDLE GENERATION - one per slot, the upper field of every handle token (see the
         ' handle configuration CON block). Advanced by freeHandle() on every release and
@@ -1951,6 +1954,7 @@ DAT  ' ---- Singleton Control ----
         h_size                                  LONG    0[MAX_OPEN_FILES]        ' File size in bytes
         h_dir_sector                            LONG    0[MAX_OPEN_FILES]        ' Sector containing directory entry
         h_cluster                               LONG    0[MAX_OPEN_FILES]        ' Current cluster in FAT chain
+        h_dir_hops                              LONG    0[MAX_OPEN_FILES]        ' Directory handle: cluster hops readDirectoryHandle() has taken since the open (the cycle cap counts across calls)
 
         ' PER-HANDLE ERROR SLOT - why the last read/write on this handle came up short.
         ' readHandle()/writeHandle() return a byte COUNT, and a partial count is positive,
@@ -2537,8 +2541,12 @@ PUB createFileNew(p_path) : handle
 '' @returns handle - Non-negative file handle on success, negative error code on failure
 ''                   (E_NOT_MOUNTED, E_INVALID_PARAM, E_FILE_EXISTS, E_TOO_MANY_FILES,
 ''                   E_DIR_FULL for a full directory, E_FILE_NOT_FOUND for a path that does
-''                   not resolve, E_BAD_CHAIN for a cyclic directory chain, or a card-level
-''                   code). Treat the value as opaque: only its sign is meaningful
+''                   not resolve, E_BAD_CHAIN for a cyclic directory chain, E_ASYNC_BUSY when
+''                   the calling cog's own async operation is in flight (a build with
+''                   SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the worker's stack guard was
+''                   found overwritten after the command, or a card-level code from the
+''                   directory read or write). Treat the value as opaque: only its sign is
+''                   meaningful
 
   handle := send_command(CMD_CREATE, p_path, 0, 0, 0)
   if handle == SUCCESS
@@ -2618,8 +2626,11 @@ PUB readHandle(handle, p_buffer, count) : bytes_read
 '' positive and `< 0` is a correct error test here; isHandleError() gives the same answer.
 ''
 '' A handle opened for writing is accepted too: reading from a write handle is legal and
-'' is bounded by that handle's own size, which includes bytes not yet synced. A directory handle returns
-'' E_WRONG_HANDLE_KIND and stays open; a value that is not a live handle returns
+'' is bounded by that handle's own size, which includes bytes not yet synced. The bytes read
+'' are the handle's own, including data still in its buffer that has not reached the card; a
+'' dirty buffer is written to the card before another sector is loaded over it, so a read on a
+'' write handle can fail with that write's code (handleError() says which). A directory handle
+'' returns E_WRONG_HANDLE_KIND and stays open; a value that is not a live handle returns
 '' E_INVALID_HANDLE.
 ''
 '' @param handle - Valid file handle (read or write)
@@ -2813,10 +2824,22 @@ PUB syncHandle(handle) : status
 '' and a later syncHandle(), closeFileHandle() or the idle flush retries. A read handle has
 '' nothing to write and returns SUCCESS.
 ''
+'' The entry names the handle's start cluster, so a first cluster allocated lazily by the first
+'' write (a file made by createFileNew(), or a PC-written empty file with start cluster 0) is
+'' published here once the file has a size. Every read handle open on the same entry is given
+'' the size published.
+''
+'' syncHandle() writes no FSInfo sector: the free-cluster count reaches the card at sync(),
+'' unmount() and the idle flush.
+''
 '' @param handle - Valid file handle
 '' @returns status - SUCCESS (0) on success, negative error code on failure
-''                   (E_WRONG_HANDLE_KIND for a directory handle, E_INVALID_HANDLE, or the
-''                   card-level code of the sector write or directory read that failed)
+''                   (E_WRONG_HANDLE_KIND for a directory handle, E_INVALID_HANDLE for a value
+''                   that is not a live handle, E_NOT_MOUNTED with no worker running,
+''                   E_ASYNC_BUSY (a build with SD_INCLUDE_ASYNC) when the calling cog's own
+''                   async operation is in flight, E_STACK_OVERFLOW when the worker's stack
+''                   guard was found overwritten, or the card-level code of the sector write
+''                   or directory read that failed)
 
   status := send_command(CMD_SYNC_H, handle, 0, 0, 0)
   if status <> SUCCESS
@@ -2896,6 +2919,15 @@ PUB readDirectoryHandle(handle) : p_entry
 '' E_BAD_CHAIN, for a directory whose chain is cyclic or links to a cluster the volume
 '' cannot have. Check it after the loop, the same way a short read is checked with
 '' handleError().
+''
+'' A cyclic chain ends the loop too: the handle counts the clusters it has stepped through
+'' since openDirectory(), across calls, and the step past what a directory can hold returns
+'' 0 with E_BAD_CHAIN even when every cluster of the cycle holds live entries.
+''
+'' A call that fails does not lose the handle's place. A failed sector read, a failed FAT
+'' read or a refused link leaves the handle where it was, so the next call on that handle
+'' tries the same step again and serves that sector's entries when it succeeds; no entry is
+'' skipped.
 ''
 '' The end is sticky: once a call has returned the end, every later call on that handle
 '' returns 0 with E_FILE_NOT_FOUND and reads nothing. Close the handle and open the
@@ -3009,10 +3041,20 @@ CON ' ---- Metadata ----
 PUB deleteFile(name_ptr) : status
 '' Delete file or empty directory (multi-cog safe) - deletes from current directory.
 ''
-'' Refuses two dangerous deletes:
+'' Refuses three dangerous deletes, checked in this order (the two E_FILE_OPEN refusals come
+'' before the emptiness check, so an open or working directory returns E_FILE_OPEN even when
+'' it is empty):
 '' - a file any handle still has open returns E_FILE_OPEN (-47); close it first
+'' - a directory that openDirectory() has open, or that is the current directory of a running
+''   cog (the calling cog's own included), returns E_FILE_OPEN (-47) and is left intact; close
+''   the handle, or changeDirectory() out of it on that cog, first. A cog's working directory
+''   is kept until that cog changes directory or the card is unmounted, but only while the
+''   cog runs: the working directory of a cog that has stopped no longer blocks the delete
+''   (its slot is put back at the root). An unclosed directory handle blocks it even when the
+''   cog that opened it has stopped, until the handle is closed or the card is unmounted
 '' - a non-empty directory returns E_DIR_NOT_EMPTY (-44) and is left intact;
-''   delete its contents first (there is no recursive delete)
+''   delete its contents first (there is no recursive delete). A directory that holds
+''   another cog's current directory is not empty, so it is refused this way
 ''
 '' And one protected one:
 '' - a read-only, hidden or system entry returns E_FILE_PROTECTED (-48)
@@ -8086,6 +8128,7 @@ PRI freeHandle(handle)
   h_size[handle] := 0
   h_dir_sector[handle] := 0
   h_cluster[handle] := 0
+  h_dir_hops[handle] := 0
   h_buf_sector[handle] := -1                            ' Mark buffer as invalid
   h_error[handle] := SUCCESS                            ' Slot is reusable -- never hand a new file a stale error
   h_first_error[handle] := SUCCESS                      ' Ditto for the sticky latch -- a close has already reported it, an unmount discards it
@@ -8202,9 +8245,9 @@ PRI isFileOpen(dir_sector, dir_offset) : bOpen
 PRI isDirectoryOpen(start_cluster) : bOpen | idx
 ' Check if any open DIRECTORY handle enumerates the directory whose first cluster is
 ' start_cluster. A directory handle holds no entry coordinates (do_open_dir never sets
-' them), so it is matched on the cluster it enumerates. Used by do_rename, which refuses
-' a directory that a directory handle has open, as it refuses a file that a file handle
-' has open. An entry with no cluster (below ROOT_CLUSTER) names no directory a handle can
+' them), so it is matched on the cluster it enumerates. Used by do_rename and do_delete (both
+' through findEntryForModify()), which refuse a directory that a directory handle has open, as
+' they refuse a file that a file handle has open. An entry with no cluster (below ROOT_CLUSTER) names no directory a handle can
 ' hold.
 '
 ' @param start_cluster - First cluster of the directory, from its directory entry
@@ -10266,10 +10309,11 @@ PRI do_open_dir(p_path) : handle | start_cluster
       h_sector[handle] := clus2sec(start_cluster)
       h_position[handle] := 0                           ' Entry index
       h_size[handle] := 0                               ' Not used for directories
+      h_dir_hops[handle] := 0                           ' No cluster hop taken yet
       h_buf_sector[handle] := -1                        ' No sector cached yet
       DEBUG[CH_DIR]("  [do_open_dir] Success: handle=", udec_(handle), " cluster=", udec_(start_cluster))
 
-PRI do_read_dir_h(handle) : status | p_hbuf, offset, char, attrib, cluster, next_cluster, hops, rd_status
+PRI do_read_dir_h(handle) : status | p_hbuf, offset, char, attrib, cluster, next_cluster, prev_sector, stepKind, rd_status
 ' Read next directory entry from handle - skips deleted, LFN, and hidden/system/
 ' volume-label entries.
 ' Copies valid entry into entry_buffer for caller to inspect via fileName()/attributes().
@@ -10295,7 +10339,9 @@ PRI do_read_dir_h(handle) : status | p_hbuf, offset, char, attrib, cluster, next
 ' @local attrib - Entry attribute byte
 ' @local cluster - Current cluster number
 ' @local next_cluster - chainNext() result: the next cluster, END_OF_CHAIN, or an error code
-' @local hops - Cluster hops taken by THIS call's scan (see the cap below)
+' @local prev_sector - The handle's sector before this pass stepped it on
+' @local stepKind - What this pass did to the handle's place: STEP_NONE, STEP_SECTOR (next sector of the
+'               same cluster) or STEP_CLUSTER (first sector of the next cluster, hop counted)
 
   if NOT (h_flags[handle] & HF_DIR)
     status := E_WRONG_HANDLE_KIND
@@ -10311,17 +10357,20 @@ PRI do_read_dir_h(handle) : status | p_hbuf, offset, char, attrib, cluster, next
     ' offers none of the three. The clusters are then re-served forever from a cached FAT
     ' sector, so the walk stops touching the card and spins in pure Spin2: no pb_status,
     ' no COGATN, and a caller asleep in WAITATN for good. Count the hops and refuse the
-    ' one that exceeds what a directory can hold -- see maxDirClusters().
-    hops := 0
-
+    ' one that exceeds what a directory can hold -- see maxDirClusters(). The count lives in
+    ' the handle (h_dir_hops, zero at open), not in this call: a cycle that holds a live entry
+    ' returns that entry on every call and would never reach the cap within one.
     repeat
+      stepKind := STEP_NONE
       ' Check if we need to advance to next sector (16 entries per 512-byte sector)
       if h_position[handle] > 0 AND (h_position[handle] & (DIR_ENTRIES_PER_SECTOR - 1)) == 0
+        prev_sector := h_sector[handle]                                               ' Kept, with the cluster, so a failed read of the sector stepped to can put the handle back
+        cluster := h_cluster[handle]
+        stepKind := STEP_SECTOR
         h_sector[handle]++
         ' Check if we crossed a cluster boundary
         if ((h_sector[handle] - cluster_offset) & (sec_per_clus - 1)) == 0
           ' Follow FAT chain to next cluster
-          cluster := h_cluster[handle]
           next_cluster := chainNext(cluster)
           if next_cluster == END_OF_CHAIN
             h_sector[handle]--                                                        ' Back on the last sector of the chain
@@ -10332,11 +10381,13 @@ PRI do_read_dir_h(handle) : status | p_hbuf, offset, char, attrib, cluster, next
             status := next_cluster                                                    ' The FAT read's own code, or E_BAD_CHAIN for a link the volume cannot have
             h_sector[handle]--                                                        ' Back on the last sector of the cluster, so a retry steps again
             quit
-          if ++hops +> maxDirClusters()
+          if h_dir_hops[handle] +>= maxDirClusters()                                  ' This would be hop number h_dir_hops + 1: refuse the one past the cap, as readNextSector() does
             DEBUG[CH_DIR]("  [do_read_dir_h] chain hop cap at cluster ", udec_(cluster))
             status := E_BAD_CHAIN                                                     ' A cycle, not a long directory -- and it must not read as a clean end of directory
             h_sector[handle]--                                                        ' Back on the last sector of the cluster, so a retry steps again
             quit
+          stepKind := STEP_CLUSTER
+          h_dir_hops[handle]++
           h_cluster[handle] := next_cluster
           h_sector[handle] := clus2sec(next_cluster)
         h_buf_sector[handle] := -1                                                    ' Force re-read
@@ -10346,6 +10397,11 @@ PRI do_read_dir_h(handle) : status | p_hbuf, offset, char, attrib, cluster, next
         if (rd_status := readSector(h_sector[handle], BUF_DATA)) < 0
           DEBUG[CH_DIR]("  [do_read_dir_h] Sector read FAILED for sector ", udec_(h_sector[handle]))
           status := rd_status
+          if stepKind <> STEP_NONE                                                      ' The step to this sector is undone, so a retry steps again and reads it
+            if stepKind == STEP_CLUSTER
+              h_dir_hops[handle]--                                                    ' Crossed into a new cluster: the hop is not taken until the read succeeds
+              h_cluster[handle] := cluster
+            h_sector[handle] := prev_sector                                           ' The sector before the step; for a cluster crossing, the last sector of the old cluster, which is not the new first sector minus one
           quit
         bytemove(p_hbuf, @buf, SECTOR_SIZE)
         h_buf_sector[handle] := h_sector[handle]
@@ -10542,7 +10598,7 @@ PRI entryMatches(p_actual, p_expected) : bMatch | idx
       bMatch := false
       quit
 
-PRI do_delete(name_ptr) : status | wr_status, rd_status, lfn_status
+PRI do_delete(name_ptr) : status | wr_status, rd_status, lfn_status, dir_first_sec
 ' Internal delete operation - deletes a file and frees its clusters.
 '
 ' THE WHOLE CHAIN IS WALKED FIRST, READING ONLY (validateChain()). A chain freeClusterChain()
@@ -10563,10 +10619,18 @@ PRI do_delete(name_ptr) : status | wr_status, rd_status, lfn_status
 ' freeing a chain out from under a live entry is not. After the walk, only a write the
 ' card refuses can stop the free part-way, and what that leaves is lost clusters.
 '
-' TWO REFUSALS:
+' THREE REFUSALS, in this order; the first two return E_FILE_OPEN and are checked before the
+' emptiness check, so a directory that is open or is a working directory returns E_FILE_OPEN
+' whether or not it is empty:
 ' - E_FILE_OPEN: any open file handle still references the entry. Deleting under
 '   it would let a later sync/idle flush write the handle's dirty buffer into
 '   freed -- possibly reallocated -- clusters.
+' - E_FILE_OPEN: the target is a directory that a directory handle has open, or that is
+'   the working directory of a running cog (the caller's own included). The handle would
+'   read, and the cog's next create would write a directory entry into, a cluster the FAT
+'   calls free. A cog that is no longer running does not count, and its slot is put back at
+'   the root (see isWorkingDirectory()). A directory that CONTAINS a working directory is
+'   not empty, and is refused below with E_DIR_NOT_EMPTY.
 ' - E_DIR_NOT_EMPTY: the target is a directory with live children. Deleting it
 '   would free only the directory's OWN chain, orphaning every child's clusters
 '   as lost chains. The caller empties the directory first (no recursive delete).
@@ -10587,7 +10651,8 @@ PRI do_delete(name_ptr) : status | wr_status, rd_status, lfn_status
 ' @returns status - SUCCESS on success, E_FILE_NOT_FOUND if not found,
 '                   E_INVALID_PARAM if the last component is "." or "..",
 '                   E_FILE_PROTECTED if it exists but is read-only/hidden/system/volume,
-'                   E_FILE_OPEN if a handle still references the file,
+'                   E_FILE_OPEN if a handle still references the file or a directory
+'                   handle has the directory open or a cog's working directory is it,
 '                   E_DIR_NOT_EMPTY if a directory still has entries, the read's own code
 '                   (a card-level code, or E_BAD_CHAIN for a cyclic directory chain) if
 '                   the name search or the emptiness check could not read a directory,
@@ -10598,15 +10663,21 @@ PRI do_delete(name_ptr) : status | wr_status, rd_status, lfn_status
 '                   long-name entries being marked (the file is deleted and its chain freed
 '                   all the same)
 ' @local lfn_status - Status of finding and marking the file's long-name entries
+' @local dir_first_sec - First sector of a directory target, taken before the emptiness walk
 
   do_close()
   ' Refused before anything is changed: a dot entry, a read-only, hidden, system or volume
-  ' label entry (directories are allowed through), and an entry a file handle has open --
-  ' see the header for the open-handle corruption path
-  status := findEntryForModify(name_ptr, ATTR_LFN, MODIFY_ANY_ENTRY)
+  ' label entry (directories are allowed through), an entry a file handle has open, and a
+  ' directory a directory handle has open -- see the header for the open-handle corruption path
+  status := findEntryForModify(name_ptr, ATTR_LFN, MODIFY_ANY_ENTRY | MODIFY_GUARD_DIR_HANDLE)
   if status == SUCCESS
     if attributes() & ATTR_DIRECTORY
-      status := checkDirectoryEmpty()                                           ' Clobbers n_sec and dir_buf
+      dir_first_sec := clus2sec(firstCluster())                                 ' Read from entry_buffer before the emptiness walk runs
+      if firstCluster() >= ROOT_CLUSTER AND isWorkingDirectory(dir_first_sec)   ' Both E_FILE_OPEN refusals come before the emptiness check
+        DEBUG[CH_FILE]("  [do_delete] Refused: a cog's working directory")
+        status := E_FILE_OPEN
+      else
+        status := checkDirectoryEmpty()                                         ' Clobbers n_sec and dir_buf; a directory holding a working directory is not empty
     if status == SUCCESS
       status := validateChain(firstCluster())                                   ' Reads only: a chain the free would refuse part-way is refused here, before any write
     if status == SUCCESS
@@ -10627,6 +10698,28 @@ PRI do_delete(name_ptr) : status | wr_status, rd_status, lfn_status
           status := freeClusterChain(firstCluster())
           if status == SUCCESS
             status := lfn_status                                                ' the entry is gone and the chain is free; a long-name entry left behind is an orphan, which is harmless but reported
+
+PRI isWorkingDirectory(first_sector) : bIs | idx
+' Whether any cog's working directory is the directory whose first sector is given. A working
+' directory is always held as the first sector of its directory (changeDirectory() stores
+' that sector, the root's first sector for "/"), so the comparison needs no chain walk.
+'
+' A slot whose cog is not running (COGCHK) holds nobody's working directory: it does not
+' count, and it is put back at the root so a cog started later on that id does not begin in
+' a directory that may since have been deleted. The calling cog and the worker are running,
+' so they are never reset. Only the worker cog writes cog_dir_sec, and it is the cog running
+' this method.
+'
+' @param first_sector - First sector of the directory's first cluster
+' @returns bIs - TRUE when some running cog's working directory is that directory
+' @local idx - Cog number
+
+  bIs := false
+  repeat idx from 0 to 7
+    if NOT COGCHK(idx)
+      cog_dir_sec[idx] := root_sec                      ' Not running: no working directory to protect, and none to inherit
+    elseif cog_dir_sec[idx] == first_sector
+      bIs := true                                       ' No quit: every stopped slot is still put back at the root
 
 PRI lfnChecksum(p_name) : sum | idx
 ' The checksum of an 11-byte short name that fatgen103 keeps in every long-name entry of

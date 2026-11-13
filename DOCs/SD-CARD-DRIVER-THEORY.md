@@ -325,6 +325,9 @@ Each handle slot contains:
 | `h_size` | LONG | File size in bytes | 0 (unused) |
 | `h_dir_sector` | LONG | Sector of directory entry | 0 (unused) |
 | `h_dir_offset` | WORD | Offset within dir sector | 0 (unused) |
+| `h_dir_hops` | LONG | 0 (unused) | Cluster hops `readDirectoryHandle()` has taken since the open (bounds a cyclic chain across calls) |
+| `h_error` | LONG | Outcome of the last read/write on the handle | Same |
+| `h_first_error` | LONG | First failure since the open (sticky) | Same |
 | `h_buf[512]` | BYTE | Per-handle data buffer | Per-handle sector cache |
 | `h_buf_sector` | LONG | Sector in buffer (-1=none) | Sector in buffer (-1=none) |
 | `h_prealloc_end` | LONG | Last pre-allocated cluster (defrag only, 0=normal) | 0 (unused) |
@@ -368,7 +371,7 @@ A refusal (the wrong kind of handle, a write on a read handle, or a negative cou
 
 A read handle takes its size from the directory entry at open. When a write handle on the same entry syncs or closes, `do_sync_h` writes the entry and then gives every read handle on that entry the published size; a reader's position is never moved. The bytes follow the same rule: once `writeSector()` has written a sector, every clean handle buffer that holds that sector is given the bytes written and keeps its tag, so a reader serves what the writer flushed. (A write that fails drops those tags instead, and the reader reads the card.) The buffer is refreshed rather than dropped because a reader that has just finished a sector keeps it tagged, and that tag is what tells its next read to move on to the following sector. A reader therefore sees what the writer has synced or closed, and nothing it has not.
 
-`deleteFile()`, `rename()` and `moveFile()` refuse a file that any read or write handle has open, with `E_FILE_OPEN`: each would leave the handle naming a directory entry that no longer holds its file. `rename()` also refuses a directory that a directory handle has open.
+`deleteFile()`, `rename()` and `moveFile()` refuse a file that any read or write handle has open, with `E_FILE_OPEN`: each would leave the handle naming a directory entry that no longer holds its file. `deleteFile()` and `rename()` also refuse a directory that a directory handle has open, and `deleteFile()` refuses a directory that is the current directory of a running cog (the calling cog's included), with the same code. The order is fixed: `E_FILE_OPEN` for an open file handle, an open directory handle or a working directory is checked before `E_DIR_NOT_EMPTY`, so an open or working directory returns `E_FILE_OPEN` even when it is empty; a directory that merely *contains* a cog's working directory is not empty and returns `E_DIR_NOT_EMPTY`. A cog's working directory is kept until that cog changes directory or the card is unmounted, but only while the cog runs: `deleteFile()` does not count a stopped cog's working directory and puts that cog's slot back at the root. An unclosed directory handle of a stopped cog still blocks the delete until it is closed or the card is unmounted.
 
 ### Single-Writer Policy
 
@@ -428,11 +431,11 @@ Per-handle buffers eliminate thrashing when alternating between multiple open fi
 |-----------|------|
 | Shared buffers (buf + dir_buf + fat_buf) | 1,536 bytes |
 | Entry buffer | 32 bytes |
-| Per-handle state (40 bytes x 6; 44 with `SD_INCLUDE_DEFRAG`) | 240 bytes |
+| Per-handle state (48 bytes x 6; 52 with `SD_INCLUDE_DEFRAG`) | 288 bytes |
 | Per-handle buffers (512 bytes x 6) | 3,072 bytes |
 | Per-cog CWD (8 LONGs) | 32 bytes |
 | Worker cog stack and its guard (`STACK_SIZE` 256 longs + 4 guard longs) | 1,040 bytes |
-| **Total (6 handles, default)** | **5,952 bytes** |
+| **Total (6 handles, default)** | **6,000 bytes** |
 
 ### Choosing the Handle Count
 
@@ -463,16 +466,16 @@ MAX_OPEN_FILES = (N × peak_handles_per_cog) + headroom
 | 3 cogs, single file + dir each | 3 | 2 | +1 | 7 |
 | 3 cogs, each does file copy | 3 | 2 | +2 | 8 |
 
-**Incremental memory cost** for additional handles (556 bytes each: 44 bytes state + 512 bytes buffer; 560 with `SD_INCLUDE_DEFRAG`):
+**Incremental memory cost** for additional handles (560 bytes each: 48 bytes state + 512 bytes buffer; 564 with `SD_INCLUDE_DEFRAG`):
 
 | MAX_OPEN_FILES | Handle Memory | Delta from 4 |
 |----------------|---------------|--------------|
-| 4 (old default) | 2,224 bytes | — |
-| 6 (recommended) | 3,336 bytes | +1,112 |
-| 8 | 4,448 bytes | +2,224 |
-| 10 | 5,560 bytes | +3,336 |
+| 4 (old default) | 2,240 bytes | — |
+| 6 (recommended) | 3,360 bytes | +1,120 |
+| 8 | 4,480 bytes | +2,240 |
+| 10 | 5,600 bytes | +3,360 |
 
-**Recommended default: 6.** This covers the common case of 2–3 cogs with mixed file and directory operations, providing 2 handles per active cog plus room for a directory enumeration or transient open. The cost is 1,112 bytes above the previous default — a modest investment from the P2's 512KB hub RAM that avoids `E_TOO_MANY_FILES` errors during normal multi-cog operation. Applications with a single file-using cog can reduce to 2 or 3; applications where every cog does file I/O should size to their actual peak demand.
+**Recommended default: 6.** This covers the common case of 2–3 cogs with mixed file and directory operations, providing 2 handles per active cog plus room for a directory enumeration or transient open. The cost is 1,120 bytes above the previous default — a modest investment from the P2's 512KB hub RAM that avoids `E_TOO_MANY_FILES` errors during normal multi-cog operation. Applications with a single file-using cog can reduce to 2 or 3; applications where every cog does file I/O should size to their actual peak demand.
 
 The value may be at most 256, the size of a handle token's slot field; a larger one fails the build with a divide-by-zero error at the driver's `_HANDLE_SLOTS_FIT` constant.
 
@@ -1209,7 +1212,7 @@ The driver uses a next-fit allocator rather than first-fit. After each allocatio
 
 ### FSInfo Tracking
 
-The driver maintains `fsi_free_count` and `fsi_nxt_free` incrementally during operation (rather than scanning the entire FAT). Both are persisted to the FSInfo sector at unmount, by `sync()`, and by the idle flush once it has synced the dirty handles (see *Auto-Flush on Idle*).
+The driver maintains `fsi_free_count` and `fsi_nxt_free` incrementally during operation (rather than scanning the entire FAT). Both are persisted to the FSInfo sector at unmount, by `sync()`, and by the idle flush once it has synced the dirty handles (see *Auto-Flush on Idle*). Nothing else writes it: `syncHandle()`, `syncAllHandles()` and `closeFileHandle()` write the file's data and directory entry and no FSInfo sector.
 
 ## Write Path — Follow or Allocate
 
@@ -1419,10 +1422,10 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `E_FILE_EXISTS` | -41 | File already exists |
 | `E_NOT_A_FILE` | -42 | Expected file, found directory |
 | `E_NOT_A_DIR` | -43 | Expected directory, found file |
-| `E_DIR_NOT_EMPTY` | -44 | Directory still contains entries; `deleteFile()` refused. Empty it first |
+| `E_DIR_NOT_EMPTY` | -44 | Directory still contains entries (this includes a directory that holds another cog's current directory); `deleteFile()` refused. Empty it first. Checked after `E_FILE_OPEN` |
 | `E_FILE_NOT_OPEN` | -45 | RESERVED -- never produced; a closed handle reports `E_INVALID_HANDLE` |
 | `E_END_OF_FILE` | -46 | Read past end of file |
-| `E_FILE_OPEN` | -47 | File has an open handle; `deleteFile()`, `rename()` or `moveFile()` refused. Close it first |
+| `E_FILE_OPEN` | -47 | File has an open handle, or a directory has a directory handle open or is a running cog's current directory (`deleteFile()` only); `deleteFile()`, `rename()` or `moveFile()` refused. Close it, or change directory, first. Checked before `E_DIR_NOT_EMPTY` |
 | `E_FILE_TOO_LARGE` | -50 | The file would pass `MAX_FILE_SIZE` (4 GB − 256): a write stopped at the cap, an entry above the cap was refused at open, or `createFileContiguous()` was asked for more |
 | `E_DISK_FULL` | -60 | No free clusters available |
 | `E_NO_CONTIGUOUS_SPACE` | -61 | No contiguous run of sufficient length (defrag) |
