@@ -1078,7 +1078,31 @@ it off until the next mount.
 
 **A refused block is sent again.** `writeSector()` re-sends a block the card answers
 with `$0B`, after the card's busy period, up to `MAX_WRITE_CRC_RETRIES` (3) attempts in
-all — the mirror of the read path's retry. A `CMD24` the card refuses on its own CRC-7
+all — the mirror of the read path's retry. Before that re-send it climbs a recovery ladder.
+Rung 1: the status check (`CMD13`) an accepted write makes, then the re-send — so a refused
+write takes the same step between its token and the next command that an accepted one does.
+Rung 2: when that re-send gets no data response, or a token whose status the spec does not
+define, the driver waits out the card's busy, re-runs only the card's SPI-mode bring-up
+(`reinitForResend()`: 80 clocks at 400 kHz with CS high, `CMD0`, `CMD8`, `ACMD41` until ready,
+`CMD58` — whose CCS bit must match the addressing already in use — `CMD16` on an SDSC card,
+and `CMD59(1)` when checking was on), and sends the block once more. A `CMD8` echo that does
+not match fails the recovery rather than treating the card as Ver 1.x, as a first init
+would: the card is already known, and for an SDHC card that downgrade would leave `ACMD41`
+never completing. Checking that was on and cannot be turned on again (the card refuses
+`CMD59(1)`, or is flagged `CW_NO_CMD_CRC`) also fails it, so a block is never re-sent to a
+card that will not check its CRC. Rung 2 reads no sector and rediscovers nothing, so
+buffers, cache tags and the card's known properties are untouched. The SPI clock goes back
+to the one in use, a `setSPISpeed()` clock included. A card that was in high-speed mode
+left it at `CMD0`; it is re-sent at the default-mode clock, and switched back to high speed
+(`CMD6`) with its clock when the worker command or idle flush that made the write has
+finished. If rung 2 fails, the write fails. A card that never answered `CMD0` with the idle
+bit may be untouched, with the clock and flags as they were; a card that did is left in
+the idle state, where it refuses reads and writes, with CRC checking and high-speed mode
+recorded as off. The next command may fail, and nothing re-initialises the card until the
+next `mount()` or `initCardOnly()`. When the card is still busy after the unreadable
+re-send, rung 2 is skipped and the write fails without addressing it.
+`getWriteRecovery()` (`SD_INCLUDE_HEALTH`) reports the highest rung the last write ran and
+counts the writes each rung landed. A `CMD24` the card refuses on its own CRC-7
 (R1 bit 3 — the sector address arrived damaged, and the card wrote nothing) is re-sent
 the same way, after a deselect and recovery clocks, exactly as the read path re-sends a
 refused `CMD17`. Those two CRC events are the only retries: a write error (`$0D`) is the
@@ -1562,6 +1586,7 @@ diagnosing the wrong thing.
 | `getCRCMismatchCount() : count` | CRC mismatch count |
 | `getCRCRetryCount() : count` | CRC retry count |
 | `getWriteCRCRetryCount() : count` | Single-block write re-sends after the card refused a block's CRC or `CMD24`'s own CRC-7 (`SD_INCLUDE_HEALTH`) |
+| `getWriteRecovery() : lastRung, cmd13Landed, reinitLanded, failed, reinits` | The write recovery ladder after a `$0B` refusal: the highest rung the last write ran (`WR_RUNG_NONE`, `WR_RUNG_CMD13`, `WR_RUNG_REINIT`), the writes that landed with rung 1 or after rung 2, the writes it did not save, and the re-initialisations made (`SD_INCLUDE_HEALTH`) |
 | `setCRCValidation(enabled)` | Enable/disable HOST-side checking of the CRC-16 the card sends with read data. **Not** `setCommandCRCChecking()`, which is the card checking the CRCs we send -- the CRC-7 with a command and the CRC-16 with write data |
 | `getCommandCRCProbe() : code` | `CRCP_*` -- what the init probe established about command-CRC checking on this card, including `CRCP_NO_ENFORCE` |
 | `getWriteDiag() : result_code, r1_resp, data_resp, sector_num` | Last write diagnostic data |

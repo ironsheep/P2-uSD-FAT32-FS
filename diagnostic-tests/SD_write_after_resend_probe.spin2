@@ -8,7 +8,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 12 NOV 2026
+''   Updated.... 13 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -71,19 +71,23 @@
 ''
 '' THE FULL RUN, after the dry run held:
 ''
-''     cd tools && ./run_test.sh ../diagnostic-tests/SD_write_after_resend_probe.spin2 -t 240
+''     cd tools && ./run_test.sh ../diagnostic-tests/SD_write_after_resend_probe.spin2 -t 390
 ''
-'' RUNNER TIMEOUT: the full run needs `-t 240` (FULL_RUN_S, printed at the start of the run). It is
+'' RUNNER TIMEOUT: the full run needs `-t 390` (FULL_RUN_S, printed at the start of the run). It is
 '' computed from the loop counts: ITERATIONS rounds of three arms, which cost ARM_WRITE_UNITS
 '' write-times in all (a forced write counts twice: its refused attempt and its re-send; a read
 '' counts as one), plus the first-forced-write try's F_WRITE_UNITS, plus two capture arms of up to
 '' CAPTURE_TRIES tries of TRY_WRITE_UNITS write-times each, plus the control's CONTROL_WRITE_UNITS,
-'' at WRITE_BUDGET_MS per write-time, plus DECODE_BUDGET_S for the decodes and the raw dumps of the
+'' at WRITE_BUDGET_MS per write-time, plus REINIT_BUDGET_MS for each of the LADDER_WRITES forced
+'' writes that can reach the driver's re-initialisation rung (see THE DRIVER'S RECOVERY LADDER: at
+'' most one per write), plus DECODE_BUDGET_S for the decodes and the raw dumps of the
 '' four captures (F, A, D and C), REFUSAL_BUDGET_S for the refusal handler (two CMD13 reads, the
 '' unmount and the card's re-initialisation, one write and one read), IDLE_GRACE_MS for the closing
 '' idle wait and RUN_OVERHEAD_S for start-up and the closing calls, rounded up to a multiple of ten.
 '' With the constants as they stand: (100 * 12 + 4 + 2 * 50 * 4 + 4) = 1608 write-times, at 100 ms
-'' = 160 s (integer division), + 40 + 5 + 30 + 3 = 238 s, rounded up to a multiple of ten = 240.
+'' = 160 s (integer division), + (2 * 100 + 1 + 2 * 50 + 1) = 302 re-initialisations at 500 ms
+'' = 151 s, + 40 + 5 + 30 + 3 = 389 s, rounded up to a multiple of ten = 390. A card on which no
+'' write reaches rung 2 finishes in about the 240 s the run took before the ladder.
 '' WRITE_BUDGET_MS is a generous allowance for a write and its busy period on these cards, not a
 '' bound the card promises. The dry run needs `-t 60` (DRY_RUN_S, printed at its start): DRY_PROOFS
 '' proofs of DRY_PROOF_BUDGET_S each plus RUN_OVERHEAD_S; it writes nothing and has no closing idle
@@ -190,8 +194,52 @@
 ''
 '' With the card's CRC checking on, setTestForceWriteError(1) makes the first attempt of the next
 '' raw write carry an inverted data CRC. The card refuses that block ($0B), the driver waits for
-'' the card's busy to end and sends the block again, clean. This program writes the same scratch
-'' sector a second time, clean, and records what the second write returned.
+'' the card's busy to end, takes the first rung of its recovery ladder (a status check, CMD13) and
+'' sends the block again, clean; when that re-send's answer cannot be read it takes the second rung
+'' (a light re-initialisation of the card) and sends the block once more (see THE DRIVER'S
+'' RECOVERY LADDER).
+'' This program writes the same scratch sector a second time, clean, and records what the second
+'' write returned.
+''
+'' THE DRIVER'S RECOVERY LADDER. After a $0B refusal the driver runs rung 1 (CMD13, then the
+'' re-send); if that re-send got no data response or a token whose status the spec does not define,
+'' it runs rung 2 (the busy wait, then a light re-initialisation: 80 clocks at 400 kHz with CS
+'' high, CMD0, CMD8, ACMD41 until ready, CMD58 checked against the addressing in use, CMD16 on an
+'' SDSC card, CMD59(1) when checking was on (a refusal fails the recovery) and the SPI clock as it
+'' was; a CMD8 echo that does not match fails it too; no sector is read and nothing about the
+'' card is rediscovered; then one more re-send), all within MAX_WRITE_CRC_RETRIES attempts. This
+'' probe never selects high-speed mode, so the re-send after rung 2 goes at the clock the arms ran
+'' at. getWriteRecovery() reports the highest
+'' rung a write ran (0 none, 1 CMD13, 2 re-init, 3 = rung 2 was due but the card was still busy
+'' after the unreadable re-send, so it was not addressed and the write failed) and the driver's
+'' counts. On a card flagged CW_CMD13_UNRELIABLE rung 1 sends no CMD13 and still reads 1. For
+'' every forced write
+'' that ran to the end of its iteration (the F try and arms A and B) the probe prints one line,
+'' after the read-back (and the trace lines of a RESEND_NO_WIRE build), before any deviation line:
+''
+''     [R <arm> #<iter>] w1 rung=<0|1|2|3> rs=<n> st=<status> dg=<code> pre=<$xx|exp> tk=$<xx> landed=<yes|no> rate=<full|paired|failed|none> | w2 rung=<0|1|2|3> pre=<$xx|exp> tk=$<xx> st=<status> | rb=<status> n2=<n>
+''
+'' w1 is the forced write: rung the highest rung the driver ran for it, rs its re-sends, st, dg and
+'' tk its status, getWriteDiag() code and masked token, pre the pre-select byte of its LAST CMD24
+'' (the re-send's; after rung 2, the one after the re-initialisation), landed yes when it returned
+'' SUCCESS with code 7. rate judges that last CMD24: none = the write was not re-sent; full = its
+'' pre-select read $FF and the write landed; paired = its pre-select read a byte other than $FF
+'' (the reading of a card whose output runs at half rate, $DF on record); failed = neither. A write
+'' with rung=2 had a rung-1 re-send that could not be read; only a RESEND_NO_WIRE build's trace
+'' shows that re-send's own bytes. w2 is the clean second write (rung is non-zero only if it was
+'' refused on its CRC too), and rb and n2 the read-back's status and the bytes holding w2's
+'' pattern. Each arm summary of A and B is followed by
+''
+''     [<A|B> recovery] forced=<n> not refused=<n> rung 1 landed=<n> rung 2 landed=<n> not landed=<n> | last CMD24 full=<n> paired=<n> failed=<n> | w2 took the ladder=<n> w2 bad=<n> read-back bad=<n>
+''
+'' (not refused = the driver ran no rung; the three after it split the rest by the highest rung and
+'' whether the write landed; full, paired and failed count the re-sent writes as rate does; w2 bad =
+'' w2 not SUCCESS or its pre-select not $FF; read-back bad = the read-back failed or n2 < 512), and
+'' after the summaries one run line, the same fields summed over F, A and B, then the driver's own
+'' counts since the card was last started (they include the capture arms' writes and restart at
+'' the refusal handler's re-initialisation):
+''
+''     [R run] ladder: CMD13, then re-init; forced=<n> ... read-back bad=<n> | driver: rung 1 landed=<n> rung 2 landed=<n> not landed=<n> re-inits=<n>
 ''
 '' THE FIRST FORCED WRITE COMES FIRST. Once the scratch sector is chosen, and before arm iteration 1,
 '' the probe makes one try of arm A's sequence with the bus recorder armed, tagged `F` ("first
@@ -253,7 +301,8 @@
 '' WHAT IT PRINTS. The header (with the prediction), the card's identity and CRC-checking state,
 '' the scratch sector, then `[cap F]` (the first forced write, see THE WIRE VIEW) and its one `[F`
 '' line in the per-iteration format below, always printed (a refused or stopped F try prints it
-'' with the writes that ran and `not completed`), then ONE line per deviating iteration
+'' with the writes that ran and `not completed`), then for each forced write that ran to the end of
+'' its iteration its `[R` line (see THE DRIVER'S RECOVERY LADDER), and ONE line per deviating iteration
 '' (second-write status other than 0,
 '' the sector not holding the second write's pattern, a clean first write that failed in arm C,
 '' a mid-arm read that failed, or the hook count wrong), at most MAX_PRINTED_PER_ARM per arm, then
@@ -264,8 +313,10 @@
 '' getWriteDiag() code, the R1, the data-response token and the pre-select byte of the failing
 '' second writes, the number of second writes whose CMD24 pre-select was not $FF (counted as `$00`,
 '' the busy reading, apart from any other byte, and apart from an expired receive), and the
-'' pattern-not-intact count. Then, for every iteration and not only the deviating ones, one
-'' histogram line per arm and field (see READINGS ON EVERY ITERATION), then the wire view.
+'' pattern-not-intact count, with the `[A recovery]` and `[B recovery]` lines after A's and B's
+'' premise lines and the `[R run]` line after the last summary. Then, for every iteration and not
+'' only the deviating ones, one histogram line per arm and field (see READINGS ON EVERY
+'' ITERATION), then the wire view.
 ''
 '' Every driver status code the probe prints is written as its number, then `/`, then the driver's
 '' name for it, with no space: `st=-7/E_IO_ERROR`, `st=0/SUCCESS`, `-20/E_NOT_MOUNTED`. A value the
@@ -337,7 +388,9 @@
 ''   ** tag newest, sample 0 = CS fall - 4:          raw window at the newest fall, sized to the first
 ''       WIRE_HEAD_PRINT bytes of that frame (at most RAW_WIN_SAMPLES, the heading says when cut)
 ''   [tag] CMD24 frames found: n ...                  CMD24 frames in a row from the newest, against the
-''       write's attempts
+''       write's attempts. The CMD13 frame the driver's recovery ladder sends between a refused
+''       attempt and its re-send does not end the row; any other command's frame does, so the
+''       frames before a rung-2 re-initialisation are not counted (the ring does not hold them)
 ''   [tag] attempt k of N: frame fall@= cmd24 in MOSI@S1.. edges= bytes=   the decoded fall's held sample
 ''       index, the MOSI stream that held the CMD24 byte, SCK rising edges counted from it, bytes formed
 ''   [tag] wire pre=$ R1@i=$ MOSI[0..6] ...          the wire's pre-select byte (byte 0, S1), the R1's
@@ -432,6 +485,11 @@
 ''     since there is no exchange to prove the instrument on
 ''   - the card's CRC checking is off (from the start, or after the refusal handler's
 ''     re-initialisation) or the build uses the external SD header, so no control is possible
+''   - the driver's recovery ladder re-initialised the card between the control's attempts (its
+''     forced write's getWriteRecovery() rung reads 2): the ring cannot hold the control's frames
+''     across it. The probe prints `[cap C] the driver's recovery ladder re-initialised the card
+''     ...`; the decode still runs and its verdict line is printed, and the test is scored only
+''     when that verdict is ok or BROKEN, and is NOT RUN otherwise
 '' A control whose wire frames show no data phase after a CMD24 R1 with an error bit is such a
 '' refusal too. A BROKEN reading wins over a NOT RUN one: a capture that proved the instrument
 '' wrong fails the test whatever the card did afterwards. Any other reading of the captures is only
@@ -471,7 +529,11 @@
 '' control writes nothing that is programmed (every attempt is refused), so its ring does not
 '' wrap; a wrapped control is inconclusive, which fails the run as THE SCORED INSTRUMENT TEST says. The
 '' dry run's CMD17 may wrap the ring on a card with a read latency of 1 ms or more, and is accepted
-'' then when the frame is held whole. Nothing in this probe covers a ring wrap after a busy.
+'' then when the frame is held whole. Nothing in this probe covers a ring wrap after a busy. A
+'' write the driver's recovery ladder took to rung 2 (a re-initialisation at 400 kHz whose ACMD41
+'' loop alone lasts milliseconds or more) wraps the
+'' ring too: a capture of it holds only what followed the re-initialisation, and the control's
+'' case is handled as THE SCORED INSTRUMENT TEST says.
 ''
 '' HOW TO READ THE PREDICTION LINES. Wire pre-select $DF at all three sample points = the card
 '' or the line sent it. Wire $FF at all three while the driver read $DF = our sampling. Tokens are
@@ -737,7 +799,9 @@ CON
      DECODE_BUDGET_S = 40                                                       ' the four captures' decodes and raw dumps
      REFUSAL_BUDGET_S = 5                                                       ' the refusal handler: two CMD13 reads, the unmount, the re-initialisation, one write and one read
      RUN_OVERHEAD_S = 30                                                        ' start-up and the closing calls
-     FULL_RUN_S = (((ITERATIONS * ARM_WRITE_UNITS + F_WRITE_UNITS + 2 * CAPTURE_TRIES * TRY_WRITE_UNITS + CONTROL_WRITE_UNITS) * WRITE_BUDGET_MS / 1000 + DECODE_BUDGET_S + REFUSAL_BUDGET_S + RUN_OVERHEAD_S + IDLE_GRACE_MS / 1000 + 9) / 10) * 10
+     REINIT_BUDGET_MS = 500                                                     ' one card re-initialisation by the driver's recovery ladder (rung 2), allowed generously
+     LADDER_WRITES = 2 * ITERATIONS + 1 + 2 * CAPTURE_TRIES + 1                ' forced writes that can reach rung 2 (at most once each): arms A and B, the F try, captures A and D, and the control's forced write
+     FULL_RUN_S = (((ITERATIONS * ARM_WRITE_UNITS + F_WRITE_UNITS + 2 * CAPTURE_TRIES * TRY_WRITE_UNITS + CONTROL_WRITE_UNITS) * WRITE_BUDGET_MS / 1000 + LADDER_WRITES * REINIT_BUDGET_MS / 1000 + DECODE_BUDGET_S + REFUSAL_BUDGET_S + RUN_OVERHEAD_S + IDLE_GRACE_MS / 1000 + 9) / 10) * 10
      DRY_PROOF_BUDGET_S = 10                                                    ' one dry-run proof: the read, the freeze, the decode and its printing
      DRY_RUN_S = DRY_PROOFS * DRY_PROOF_BUDGET_S + RUN_OVERHEAD_S
 
@@ -790,6 +854,21 @@ CON
      ' status 101 of a block refused on its CRC, and the status 010 of a block accepted
      TOKEN_CRC_ERROR = $0B
      TOKEN_ACCEPTED = $05
+
+     ' The driver's recovery ladder after a $0B refusal, per forced write: recov[arm * REC_COUNT + REC_*]
+     CMD13_FRAME_BYTE = $4D                                                     ' $40 | 13: the status check the ladder's rung 1 sends between CMD24 attempts
+     REC_FORCED      = 0                                                        ' forced writes counted (iterations that ran to the end)
+     REC_NONE        = 1                                                        ' ...the driver ran no rung: no block of the write was refused on its CRC
+     REC_R1_LANDED   = 2                                                        ' ...landed with rung 1 (status check, then re-send) the highest rung run
+     REC_R2_LANDED   = 3                                                        ' ...landed after rung 2 (re-initialisation, then re-send)
+     REC_NOT_LANDED  = 4                                                        ' ...the ladder ran and the write did not land
+     REC_FULL        = 5                                                        ' re-sent writes whose last CMD24 pre-select read $FF and which landed
+     REC_PAIRED      = 6                                                        ' re-sent writes whose last CMD24 pre-select read a byte other than $FF
+     REC_FAILED      = 7                                                        ' re-sent writes in neither of those (pre-select $FF or expired, not landed)
+     REC_W2_LADDER   = 8                                                        ' second writes the driver ran a rung on
+     REC_W2_BAD      = 9                                                        ' second writes that did not return SUCCESS or whose pre-select was not $FF
+     REC_RB_BAD      = 10                                                       ' read-backs that failed or did not hold the second write's pattern
+     REC_COUNT       = 11
 
 #ifdef RESEND_NO_WIRE
      ' The comparisons of the driver's write trace against the driver's own readings, one index
@@ -925,6 +1004,9 @@ failPre         LONG    0[ARM_ROWS * HIST_STRIDE]                               
 histPre         LONG    0[2 * ARM_ROWS * HIST_STRIDE]                           ' CMD24 pre-select byte of the last CMD24
 histTok         LONG    0[2 * ARM_ROWS * HIST_STRIDE]                           ' data-response token, masked
 histDiag        LONG    0[2 * ARM_ROWS * DIAG_SLOTS]                            ' getWriteDiag() code
+
+' What the driver's recovery ladder did for each forced write, by arm (ARM_F included): the REC_ offsets
+recov           LONG    0[ARM_ROWS * REC_COUNT]
 
 #ifdef RESEND_NO_WIRE
 ' The driver's write traces of one iteration's two writes, each copied out the moment its write
@@ -1072,6 +1154,8 @@ DAT { text held outside debug() }
     cWhyWedged          BYTE    "the card stopped answering (consecutive first writes ended in a timeout, no-card or busy status), so the control did not run", 0
     cWhyNoR1            BYTE    "a CMD24 of the control got no R1 from the card, so the control did not exercise the instrument", 0
     cWhyRefusedCtl      BYTE    "the card refused the control's CMD24 at its R1 (the driver's reading), so the control's premise, a block the card refuses on its CRC, was not met", 0
+    cCtlReinit          BYTE    "  [cap C] the driver's recovery ladder re-initialised the card between the control's attempts (rung 2), so the ring cannot hold them all: the control is not exercised", 0
+    cWhyCtlReinit       BYTE    "the driver re-initialised the card between the control's attempts (recovery rung 2), so the ring could not hold the control's frames", 0
     cStopInitFail       BYTE    "initCardOnly() did not return SUCCESS", 0
     cStopCidFail        BYTE    "the card's CID could not be read", 0
     cStopNeverTouch     BYTE    "the card must never be written", 0
@@ -1881,6 +1965,8 @@ PRI runProbe() | status, cardIdx, bChecking, iter, arm, serial
     repeat arm from ARM_A to ARM_C
         if arm == ARM_C OR bChecking
             printArmSummary(arm)
+    if bChecking
+        printRecoveryRun()
 
     repeat arm from ARM_A to ARM_C
         if arm == ARM_C OR bChecking
@@ -1902,7 +1988,7 @@ PRI runProbe() | status, cardIdx, bChecking, iter, arm, serial
 #endif
     printWedge()
 
-PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus, diag1, r11, token1, sector1, diag2, r12, token2, sector2, busy1, busy2, hook1, hook2, hookArmed, matchesSecond, matchesFirst, matchesPrev, matchesNone, byteIdx, posFirst, posSecond, posPrev, bDeviates, slot, pre1, op1, polls1, pre2, op2, polls2, r1Ms, r1Op, junk, count0, rs1, rs2, bRec
+PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus, diag1, r11, token1, sector1, diag2, r12, token2, sector2, busy1, busy2, hook1, hook2, hookArmed, matchesSecond, matchesFirst, matchesPrev, matchesNone, byteIdx, posFirst, posSecond, posPrev, bDeviates, slot, pre1, op1, polls1, pre2, op2, polls2, r1Ms, r1Op, junk, count0, rs1, rs2, bRec, rung1, rung2
 ' One iteration of one arm: the first write (forced in arms A and B), arm B's read, the clean
 ' second write, then a read-back that says whose data the sector holds. Records the counters
 ' and prints a line when anything deviates. With ARM_F it is the first forced write of the run:
@@ -1962,6 +2048,8 @@ PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus
 ' @local rs1 - re-sends the first write took
 ' @local rs2 - re-sends the second write took (the running total after it, less the total after the first write)
 ' @local bRec - TRUE when the recorder was started for the first write (ARM_F only)
+' @local rung1 - the highest recovery rung the driver ran for the first write (getWriteRecovery())
+' @local rung2 - the same for the second write
 
     posFirst := patternPosition(serial)
     posSecond := patternPosition(serial + 1)
@@ -1998,6 +2086,7 @@ PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus
     junk, op1 := sd.getCmdPreselectByte()
     r1Ms, polls1, r1Op := sd.getCmdR1Diag()
     hook1 := sd.getTestErrorCount()
+    rung1 := lastRung()
     sd.clearTestErrors()
     keepEvidence(0, firstStatus, diag1, r11, token1, pre1, op1, polls1, busy1, rs1, hook1)
     noteFirstWrite(firstStatus, armName(arm), iter)
@@ -2039,6 +2128,7 @@ PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus
     junk, op2 := sd.getCmdPreselectByte()
     r1Ms, polls2, r1Op := sd.getCmdR1Diag()
     hook2 := sd.getTestErrorCount()
+    rung2 := lastRung()
     rs2 := sd.getWriteCRCRetryCount() - (count0 + rs1)          ' count0 + rs1 is the total after the first write
     keepEvidence(1, secondStatus, diag2, r12, token2, pre2, op2, polls2, busy2, rs2, hook2)
     evMid := midStatus
@@ -2123,6 +2213,8 @@ PRI runArm(arm, iter, serial) | firstStatus, secondStatus, midStatus, readStatus
         printTrace(arm, iter, 1, firstStatus, diag1)            ' after the read-back and its counting, before the deviation line
         printTrace(arm, iter, 2, secondStatus, diag2)
 #endif
+    if hookArmed
+        noteRecovery(arm, iter, rung1, rung2, readStatus, matchesSecond)    ' every forced write: what the driver's recovery ladder did, one line
 
     ifnot bDeviates
         return
@@ -2575,6 +2667,7 @@ PRI printArmSummary(arm) | idx, count, nLanded, nIters
             lbDec(nIters)
             lbStr(@" first writes were re-sent and landed, so most second writes did not follow a re-sent write and this arm says little about the prediction")
         lbFlush()
+        printRecoverySummary(arm)
     repeat idx from 0 to DIAG_SLOTS - 1
         count := failDiag[arm * DIAG_SLOTS + idx]
         if count <> 0
@@ -2615,6 +2708,173 @@ PRI printBreakdown(arm, pKind, value, count)
         lbHex(value, 2)
     lbStr(@" x ")
     lbDec(count)
+    lbFlush()
+
+PRI lastRung() : rung | landed1, landed2, failed, reinits
+' The highest recovery rung the driver ran for the write that just returned.
+'
+' @returns rung - sd.WR_RUNG_NONE, sd.WR_RUNG_CMD13, sd.WR_RUNG_REINIT or sd.WR_RUNG_BUSY
+' @local landed1 - getWriteRecovery()'s rung 1 count (unused)
+' @local landed2 - its rung 2 count (unused)
+' @local failed - its not-landed count (unused)
+' @local reinits - its re-initialisation count (unused)
+
+    rung, landed1, landed2, failed, reinits := sd.getWriteRecovery()
+
+PRI noteRecovery(arm, iter, rung1, rung2, readStatus, matchesSecond) | base, bLanded, rs1, pre1
+' Count and print, for one forced write that ran to the end of its iteration, what the driver's
+' recovery ladder did, from the values the iteration kept in ev: one line
+' `[R <arm> #<iter>] w1 rung=<n> rs= st= dg= pre= tk= landed=<yes|no> rate=<full|paired|failed|none>
+' | w2 rung=<n> pre= tk= st= | rb= n2=`. rate is judged on the write's LAST CMD24 (the re-send's,
+' or the one after the re-initialisation): none when it was not re-sent, full when its pre-select
+' read $FF and the write landed, paired when its pre-select read a byte other than $FF, failed
+' otherwise.
+'
+' @param arm - ARM_A, ARM_B or ARM_F
+' @param iter - the iteration
+' @param rung1 - the highest rung the driver ran for the first (forced) write
+' @param rung2 - the same for the second write
+' @param readStatus - the read-back's status
+' @param matchesSecond - read-back bytes holding the second write's pattern
+' @local base - the arm's first slot in recov
+' @local bLanded - TRUE when the forced write returned SUCCESS with getWriteDiag() code 7
+' @local rs1 - re-sends the forced write took
+' @local pre1 - the pre-select byte of its last CMD24
+
+    base := arm * REC_COUNT
+    bLanded := ev[EV_ST] == sd.SUCCESS AND ev[EV_DG] == DIAG_RESENT_OK
+    rs1 := ev[EV_RS]
+    pre1 := ev[EV_PRE]
+    recov[base + REC_FORCED]++
+    if rung1 == sd.WR_RUNG_NONE
+        recov[base +REC_NONE]++
+    elseifnot bLanded
+        recov[base +REC_NOT_LANDED]++
+    elseif rung1 == sd.WR_RUNG_CMD13
+        recov[base +REC_R1_LANDED]++
+    else
+        recov[base +REC_R2_LANDED]++
+    if rung2 <> sd.WR_RUNG_NONE
+        recov[base +REC_W2_LADDER]++
+    if ev[EV_COUNT + EV_ST] <> sd.SUCCESS OR ev[EV_COUNT + EV_PRE] <> $FF
+        recov[base +REC_W2_BAD]++
+    if readStatus <> sd.SUCCESS OR matchesSecond <> BUFFER_SIZE
+        recov[base +REC_RB_BAD]++
+
+    lbReset()
+    lbStr(@"  [R ")
+    lbStr(armName(arm))
+    lbStr(@" #")
+    lbDec(iter)
+    lbStr(@"] w1 rung=")
+    lbDec(rung1)
+    lbStr(@" rs=")
+    lbDec(rs1)
+    lbStr(@" st=")
+    lbStatus(ev[EV_ST])
+    lbStr(@" dg=")
+    lbDec(ev[EV_DG])
+    lbStr(@" pre=")
+    lbPre(pre1)
+    lbStr(@" tk=$")
+    lbHex(ev[EV_TK], 2)
+    lbStr(@" landed=")
+    lbYesNo(bLanded)
+    lbStr(@" rate=")
+    if rs1 < 1
+        lbStr(@"none")
+    elseif pre1 == $FF AND bLanded
+        recov[base +REC_FULL]++
+        lbStr(@"full")
+    elseif pre1 >= 0 AND pre1 <> $FF
+        recov[base +REC_PAIRED]++
+        lbStr(@"paired")
+    else
+        recov[base +REC_FAILED]++
+        lbStr(@"failed")
+    lbStr(@" | w2 rung=")
+    lbDec(rung2)
+    lbStr(@" pre=")
+    lbPre(ev[EV_COUNT + EV_PRE])
+    lbStr(@" tk=$")
+    lbHex(ev[EV_COUNT + EV_TK], 2)
+    lbStr(@" st=")
+    lbStatus(ev[EV_COUNT + EV_ST])
+    lbStr(@" | rb=")
+    lbStatus(readStatus)
+    lbStr(@" n2=")
+    lbDec(matchesSecond)
+    lbFlush()
+
+PRI lbRecCounts(base)
+' Append one row of the recovery counters: ` forced= not refused= rung 1 landed= rung 2 landed=
+' not landed= | last CMD24 full= paired= failed= | w2 took the ladder= w2 bad= read-back bad=`.
+'
+' @param base - the hub address of the row's first slot in recov (or of a total built the same way)
+
+    lbStr(@" forced=")
+    lbDec(LONG[base][REC_FORCED])
+    lbStr(@" not refused=")
+    lbDec(LONG[base][REC_NONE])
+    lbStr(@" rung 1 landed=")
+    lbDec(LONG[base][REC_R1_LANDED])
+    lbStr(@" rung 2 landed=")
+    lbDec(LONG[base][REC_R2_LANDED])
+    lbStr(@" not landed=")
+    lbDec(LONG[base][REC_NOT_LANDED])
+    lbStr(@" | last CMD24 full=")
+    lbDec(LONG[base][REC_FULL])
+    lbStr(@" paired=")
+    lbDec(LONG[base][REC_PAIRED])
+    lbStr(@" failed=")
+    lbDec(LONG[base][REC_FAILED])
+    lbStr(@" | w2 took the ladder=")
+    lbDec(LONG[base][REC_W2_LADDER])
+    lbStr(@" w2 bad=")
+    lbDec(LONG[base][REC_W2_BAD])
+    lbStr(@" read-back bad=")
+    lbDec(LONG[base][REC_RB_BAD])
+
+PRI printRecoverySummary(arm)
+' Print one forced-error arm's recovery line, `[A recovery]` followed by lbRecCounts()'s fields.
+'
+' @param arm - ARM_A or ARM_B
+
+    lbReset()
+    lbStr(@"  [")
+    lbStr(armName(arm))
+    lbStr(@" recovery]")
+    lbRecCounts(@recov + arm * REC_COUNT * 4)
+    lbFlush()
+
+PRI printRecoveryRun() | idx, landed1, landed2, failed, reinits, lastR, total[REC_COUNT]
+' Print the run's recovery line: the counters of the forced writes of arms A and B and of the
+' first forced write (F) summed, then the driver's own counts since the card was last started
+' (getWriteRecovery(); they include the capture arms' writes and restart at the refusal
+' handler's re-initialisation).
+'
+' @local idx - a counter's offset
+' @local landed1 - the driver's rung 1 count
+' @local landed2 - its rung 2 count
+' @local failed - its not-landed count
+' @local reinits - its re-initialisation count
+' @local lastR - its last rung (unused)
+' @local total - the summed counters
+
+    repeat idx from 0 to REC_COUNT - 1
+        total[idx] := recov[ARM_A * REC_COUNT + idx] + recov[ARM_B * REC_COUNT + idx] + recov[ARM_F * REC_COUNT + idx]
+    lastR, landed1, landed2, failed, reinits := sd.getWriteRecovery()
+    lbReset()
+    lbStr(@"  [R run] ladder: CMD13, then re-init;")
+    lbRecCounts(@total)
+    lbStr(@" | driver: rung 1 landed=")
+    lbDec(landed1)
+    lbStr(@" rung 2 landed=")
+    lbDec(landed2)
+    lbStr(@" not landed=")
+    lbDec(failed)
+    lbStr(@" re-inits=")
+    lbDec(reinits)
     lbFlush()
 
 PRI histBin(value) : bin
@@ -3126,8 +3386,9 @@ PRI selectFrame(cmdByte, skipFrames) : j0, sel | fallIdx, matches, streamIdx
 
 PRI countFrames(cmdByte) : frames | fallIdx, bStarted
 ' Count the frames of a command in a row from the newest one: frames newer than the first of them
-' (the CMD13 that follows a write that landed) are passed over, and the count ends at the first
-' frame of another command. Leaves the last frame decoded.
+' (the CMD13 that follows a write that landed) are passed over, a CMD13 frame between two of them
+' (the status check the driver's recovery ladder sends before a re-send) does not end the row, and
+' the count ends at the first frame of any other command. Leaves the last frame decoded.
 '
 ' @param cmdByte - the command byte, $40 | the command's number
 ' @returns frames - frames of the command in a row
@@ -3141,7 +3402,7 @@ PRI countFrames(cmdByte) : frames | fallIdx, bStarted
         if frameSel(cmdByte) >= 0
             frames++
             bStarted := true
-        elseif bStarted
+        elseif bStarted AND frameSel(CMD13_FRAME_BYTE) < 0
             quit
 
 PRI headEnd(lastByte) : endIdx
@@ -4031,9 +4292,10 @@ PRI frameFacts(sel, expected) : pWhy | rIdx, point, bDataAny, bCrcOk, mask, bRef
         pWhy := @cWhyNotInverted
 
 PRI verifyFrames() : frames | fallIdx, bStarted, sel, pWhy, expected
-' Count the CMD24 frames in a row from the newest, as countFrames() does, and check each one on
-' MOSI (frameFacts()). Sets repFrameWhy to the reason of the first frame that failed, 0 if every
-' frame held. Leaves the oldest frame decoded.
+' Count the CMD24 frames in a row from the newest, as countFrames() does (a CMD13 frame between
+' two of them does not end the row), and check each one on MOSI (frameFacts()). Sets repFrameWhy
+' to the reason of the first frame that failed, 0 if every frame held. Leaves the oldest frame
+' decoded.
 '
 ' @returns frames - CMD24 frames in a row
 ' @local fallIdx - the fall being decoded
@@ -4055,7 +4317,7 @@ PRI verifyFrames() : frames | fallIdx, bStarted, sel, pWhy, expected
             pWhy := frameFacts(sel, expected)
             if repFrameWhy == 0
                 repFrameWhy := pWhy
-        elseif bStarted
+        elseif bStarted AND frameSel(CMD13_FRAME_BYTE) < 0
             quit
 
 PRI reportWriteFrame(pTag, attemptNo, attempts, j0, sel, bDriver) | rIdx, expected, firstIdx, point, bad, wireMask
@@ -4574,6 +4836,9 @@ PRI runControlCapture() | status, resends, count0, pWhy, bRefused, bCtlRef
     keepDrvEvidence(1)
     sd.clearTestErrors()
     bCtlRef := drvRefused()
+    if lastRung() == sd.WR_RUNG_REINIT                          ' the driver re-initialised the card between the control's attempts: the ring cannot hold them all
+        debug(zstr_(@cCtlReinit))
+        pCtlNotRun := @cWhyCtlReinit
     ifnot mon.waitDone(RECORDER_FREEZE_MS)
         debug(zstr_(@cNoFreeze))
         noteInstr(INSTR_BROKEN, @cWhyNoFreeze)

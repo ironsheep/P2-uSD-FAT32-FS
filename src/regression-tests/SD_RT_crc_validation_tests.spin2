@@ -320,7 +320,7 @@ PRI restoreRawSession() : bOk
     endRawSession()
     bOk := utils.requireSetup(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: the card initializes again, unforced, for the tests that follow")
 
-PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDummyCrcCard, bPatternOk, readStatus, failPath, probeCode, probeCodeUnforced, bNoCmdCrcCard, bCmd23Before, seedStatus, bExpectCrcOn, writeStatus, retryDelta, diagToken, matchesNew, matchesSeed, bScratchOk, bSector0Ok, captureStatus, regCaptureStatus, errCode, bCrcBefore, bCrcTarget, bCrcAfterRead, reinitStatus, readBackStatus, matchCount, mismatchCount, retryCount, matchBefore, matchAfter, matchStopped, mismatchStopped, retryStopped, bReinit, stopStatus, cardIdx, expDataCrc, expCmdCrc, expCmd23, bDataCrcKnown, matchInit, bCrcInitState, bTableCrcOn, sizeBefore, sectorIdx
+PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDummyCrcCard, bPatternOk, readStatus, failPath, probeCode, probeCodeUnforced, bNoCmdCrcCard, bCmd23Before, seedStatus, bExpectCrcOn, writeStatus, retryDelta, diagToken, matchesNew, matchesSeed, bScratchOk, bSector0Ok, captureStatus, regCaptureStatus, errCode, bCrcBefore, bCrcTarget, bCrcAfterRead, reinitStatus, readBackStatus, matchCount, mismatchCount, retryCount, matchBefore, matchAfter, matchStopped, mismatchStopped, retryStopped, bReinit, stopStatus, cardIdx, expDataCrc, expCmdCrc, expCmd23, bDataCrcKnown, matchInit, bCrcInitState, bTableCrcOn, sizeBefore, sectorIdx, bMbRefOk
 '' Main entry point for CRC validation regression tests
 
     debug(" ")
@@ -800,47 +800,49 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         if status <> sd.SUCCESS AND captureStatus == sd.SUCCESS
             captureStatus := status
     utils.checkGuard(@mbRefBuffer_guard, @"mbRefBuffer guard")
-    utils.requireSetup(captureStatus == sd.SUCCESS, @"SETUP: read the multi-block range one sector at a time, as the reference for its content")
+    ' Both multi-block tests compare against this reference, so neither runs without it.
+    bMbRefOk := utils.requireSetup(captureStatus == sd.SUCCESS, @"SETUP: read the multi-block range one sector at a time, as the reference for its content")
 
-    utils.startTest(@"Multi-block CRC mismatch reports a failure status, and the sectors before it hold their content")
-    utils.setCheckCountPerTest(5)
-    sd.clearTestErrors()
-    bytefill(@mbBuffer, MB_POISON, MB_COUNT * BUFFER_SIZE)
-    sd.setTestFailSector(MB_START + MB_FAIL_OFF, sd.TF_READ)
-    utils.initGuard(@mbBuffer_guard)
-    readStatus := sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer)
-    utils.checkGuard(@mbBuffer_guard, @"mbBuffer guard")
-    errCount := sd.getTestErrorCount()
-    failPath := sd.getLastCMD18FailPath()
-    debug("  readStatus=", sdec_(readStatus), " ", zstr_(@cLastRawSectorCount), "=", udec_(sd.lastRawSectorCount()), " errCount=", udec_(errCount), " failPath=", udec_(failPath))
-    utils.evaluateSubValue(errCount, @"injection fired inside the CMD18 stream", 1)
-    utils.evaluateSubValue(readStatus, @"reports the failure status (E_CRC_ERROR)", sd.E_CRC_ERROR)
-    utils.evaluateSubValue(failPath, @"CMD18 fail path 7 (data CRC mismatch)", 7)
-    ' *** THE VALIDATED COUNT NOW LIVES BEHIND lastRawSectorCount(), NOT THE RETURN. ***
-    ' readSectors() preserved the validated count on purpose ("Leave sectors_read at the
-    ' count actually validated"), and a readSectorsRaw() that threw it away and
-    ' returned 0 on every failure would defeat that one level up, invisibly, because
-    ' <> MB_COUNT passes either way. The sectors before the injected one validated against
-    ' their own CRCs and are in the caller's buffer; MB_FAIL_OFF is where the stream
-    ' stopped, and it is now read from the getter, never from the return.
-    utils.evaluateSubValue(sd.lastRawSectorCount(), @"reports the sectors that validated", MB_FAIL_OFF)
-    utils.evaluateSubValue(firstDifference(@mbBuffer, @mbRefBuffer, MB_FAIL_OFF * BUFFER_SIZE), @"the sectors that validated hold their content (first differing offset, -1 = none)", -1)
-    utils.showSubTestResults()
+    if bMbRefOk
+        utils.startTest(@"Multi-block CRC mismatch reports a failure status, and the sectors before it hold their content")
+        utils.setCheckCountPerTest(5)
+        sd.clearTestErrors()
+        bytefill(@mbBuffer, MB_POISON, MB_COUNT * BUFFER_SIZE)
+        sd.setTestFailSector(MB_START + MB_FAIL_OFF, sd.TF_READ)
+        utils.initGuard(@mbBuffer_guard)
+        readStatus := sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer)
+        utils.checkGuard(@mbBuffer_guard, @"mbBuffer guard")
+        errCount := sd.getTestErrorCount()
+        failPath := sd.getLastCMD18FailPath()
+        debug("  readStatus=", sdec_(readStatus), " ", zstr_(@cLastRawSectorCount), "=", udec_(sd.lastRawSectorCount()), " errCount=", udec_(errCount), " failPath=", udec_(failPath))
+        utils.evaluateSubValue(errCount, @"injection fired inside the CMD18 stream", 1)
+        utils.evaluateSubValue(readStatus, @"reports the failure status (E_CRC_ERROR)", sd.E_CRC_ERROR)
+        utils.evaluateSubValue(failPath, @"CMD18 fail path 7 (data CRC mismatch)", 7)
+        ' *** THE VALIDATED COUNT NOW LIVES BEHIND lastRawSectorCount(), NOT THE RETURN. ***
+        ' readSectors() preserved the validated count on purpose ("Leave sectors_read at the
+        ' count actually validated"), and a readSectorsRaw() that threw it away and
+        ' returned 0 on every failure would defeat that one level up, invisibly, because
+        ' <> MB_COUNT passes either way. The sectors before the injected one validated against
+        ' their own CRCs and are in the caller's buffer; MB_FAIL_OFF is where the stream
+        ' stopped, and it is now read from the getter, never from the return.
+        utils.evaluateSubValue(sd.lastRawSectorCount(), @"reports the sectors that validated", MB_FAIL_OFF)
+        utils.evaluateSubValue(firstDifference(@mbBuffer, @mbRefBuffer, MB_FAIL_OFF * BUFFER_SIZE), @"the sectors that validated hold their content (first differing offset, -1 = none)", -1)
+        utils.showSubTestResults()
 
-    ' Test 8: the stream recovers -- the same range reads clean once disarmed, and every sector
-    ' of it holds what the single-block reference read found there
-    utils.startTest(@"Multi-block read recovers after an injected mismatch")
-    utils.setCheckCountPerTest(3)
-    sd.clearTestErrors()
-    bytefill(@mbBuffer, MB_POISON, MB_COUNT * BUFFER_SIZE)
-    utils.initGuard(@mbBuffer_guard)
-    readStatus := sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer)
-    utils.checkGuard(@mbBuffer_guard, @"mbBuffer guard")
-    debug("  readStatus=", sdec_(readStatus), " ", zstr_(@cLastRawSectorCount), "=", udec_(sd.lastRawSectorCount()), " (expected ", udec_(MB_COUNT), ") ", zstr_(@cReferenceReadStatus), "=", sdec_(captureStatus))
-    utils.evaluateSubValue(readStatus, @"read succeeds after disarming (status SUCCESS)", sd.SUCCESS)
-    utils.evaluateSubValue(sd.lastRawSectorCount(), @"every requested sector validated", MB_COUNT)
-    utils.evaluateSubValue(firstDifference(@mbBuffer, @mbRefBuffer, MB_COUNT * BUFFER_SIZE), @"the stream delivered every sector's content (first differing offset, -1 = none)", -1)
-    utils.showSubTestResults()
+        ' Test 8: the stream recovers -- the same range reads clean once disarmed, and every sector
+        ' of it holds what the single-block reference read found there
+        utils.startTest(@"Multi-block read recovers after an injected mismatch")
+        utils.setCheckCountPerTest(3)
+        sd.clearTestErrors()
+        bytefill(@mbBuffer, MB_POISON, MB_COUNT * BUFFER_SIZE)
+        utils.initGuard(@mbBuffer_guard)
+        readStatus := sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer)
+        utils.checkGuard(@mbBuffer_guard, @"mbBuffer guard")
+        debug("  readStatus=", sdec_(readStatus), " ", zstr_(@cLastRawSectorCount), "=", udec_(sd.lastRawSectorCount()), " (expected ", udec_(MB_COUNT), ") ", zstr_(@cReferenceReadStatus), "=", sdec_(captureStatus))
+        utils.evaluateSubValue(readStatus, @"read succeeds after disarming (status SUCCESS)", sd.SUCCESS)
+        utils.evaluateSubValue(sd.lastRawSectorCount(), @"every requested sector validated", MB_COUNT)
+        utils.evaluateSubValue(firstDifference(@mbBuffer, @mbRefBuffer, MB_COUNT * BUFFER_SIZE), @"the stream delivered every sector's content (first differing offset, -1 = none)", -1)
+        utils.showSubTestResults()
 
     ' ======================================================================
     ' TEST GROUP: Register CRC

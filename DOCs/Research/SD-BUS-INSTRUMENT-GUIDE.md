@@ -609,7 +609,18 @@ else owns is not a measurement.** Check what else is configured on the pin befor
 > may be the capture cog's observer for the connector's high-order pin (P61, SCK) — the only legal
 > neighbour for it, since P58–P60 are bus pins and P62 is the debug transmitter.
 >
-> ⛔ **Before the nearest-neighbour form is used for any measurement, RE-CERTIFY it.** "Believed tested"
+> ✅ **Status, 2026-11-13: the nearest-neighbour form is proven by known answers, on both regression cards.**
+> It runs as the flight recorder in `src/regression-tests/isp_bus_monitor.spin2`. The P63 conflict is resolved
+> by moving the debugger's receive pin (`DEBUG_PIN_RX = 54` in every suite that arms it), so P63 is the capture
+> cog's alone. The proofs:
+> - `diagnostic-tests/SD_recorder_window_proof.spin2`, 11 of 11 on both cards (crossing 119): a pin pattern on a
+>   known schedule, ring wrap, multi-segment sessions, and the debugger's memory unchanged.
+> - The resend and erase probes' dry runs, where the wire agrees with the driver byte for byte on an idle frame.
+> - The inverted-CRC control, whose `$EB` token reads the same at all three sample points.
+>
+> The record of that work, which the warning below asked for, follows.
+>
+> ⛔ **(Historical, before 2026-11-12) Before the nearest-neighbour form is used for any measurement, RE-CERTIFY it.** "Believed tested"
 > is not certified. The re-certification must explain the P63 observation above (a counter on P63 killed
 > the transcript) — for instance, whether the debugger configures P63 at startup (`DEBUG_PIN_RX` defaults
 > to 63) — and must show P63 is the capture cog's alone. **What to do about P62 is decided then**, not now.

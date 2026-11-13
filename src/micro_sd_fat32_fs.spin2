@@ -956,6 +956,7 @@ CON ' 8.3 Short Filename (SFN) constants
   SFN_EXT_LEN        = 3
   SFN_TOTAL_LEN      = 11
   SFN_WITH_DOT_LEN   = 12
+  FILE_NAME_TEXT_LEN = SFN_WITH_DOT_LEN + 1                                   ' one cog's fileName() result: name, ".", extension + null
   ASCII_CASE_OFFSET  = $20                                                    ' lowercase - uppercase; SFN and volume labels are stored upper-case
   DIR_ENTRY_KANJI    = $05                                                    ' DIR_Name[0] stands in for $E5 on the card, so a name that starts with $E5 does not read as a free entry
 
@@ -1009,8 +1010,14 @@ CON ' CRC-16-CCITT configuration (using P2 GETCRC instruction)
 
 CON ' CRC retry configuration
   MAX_READ_CRC_RETRIES  = 3                                                   ' Number of read retries on CRC mismatch (industry standard)
-  MAX_WRITE_CRC_RETRIES = 3                                                   ' writeSector() attempts when the card refuses on CRC -- the block's CRC-error token ($0B) or CMD24's own CRC-7 (R1 bit 3) -- the first included, so up to 2 re-sends. Mirrors MAX_READ_CRC_RETRIES. A write error ($0D) is the card's fault, not the wire's, and is not retried
+  MAX_WRITE_CRC_RETRIES = 3                                                   ' writeSector() attempts when the card refuses on CRC -- the block's CRC-error token ($0B) or CMD24's own CRC-7 (R1 bit 3) -- the first included, so up to 2 re-sends (a re-send after the recovery ladder's re-initialisation among them). Mirrors MAX_READ_CRC_RETRIES. A write error ($0D) is the card's fault, not the wire's, and is not retried
   MAX_REG_CRC_ATTEMPTS  = 2                                                   ' fetchDataRegister() attempts before a register CRC mismatch is reported
+
+  ' writeSector()'s recovery ladder after a $0B refusal (getWriteRecovery() reports them)
+  WR_RUNG_NONE          = 0                                                   ' No recovery ran: no block was refused on its CRC
+  WR_RUNG_CMD13         = 1                                                   ' Rung 1: a status check (CMD13), then the re-send
+  WR_RUNG_REINIT        = 2                                                   ' Rung 2: a light card re-initialisation (reinitForResend()), then one more re-send
+  WR_RUNG_BUSY          = 3                                                   ' Rung 2 was due, but the busy wait after the unreadable re-send did not end, so the card was not re-initialised and the write failed
   PROBE_SCK_SAMPLES     = 8                                                   ' probeSpiCeiling: clean reads required at each candidate hp; first mismatch derates
 
 #ifdef SD_WRITE_TRACE
@@ -1303,6 +1310,9 @@ DAT  ' ---- Singleton Control ----
         ' speed feature this stays 0 forever -- correct by construction, since there
         ' is then no way into high-speed mode at all.
         hs_mode_active                          LONG    0                        ' TRUE while the card is in CMD6 high-speed mode
+#ifdef SD_INCLUDE_SPEED
+        hs_reselect_target                      LONG    0                        ' Non-zero after a write's light re-initialisation took the card out of high-speed mode: the SPI target to set once fs_worker has switched it back (reselectHighSpeed())
+#endif
         ' Declared unconditionally for the same reason as hs_mode_active above: a build
         ' without the speed feature never sets it and never reads it, and HS_AUTO == 0
         ' means the zero-initialised value is already the correct default.
@@ -1727,6 +1737,10 @@ DAT  ' ---- Singleton Control ----
         diag_crc_retries                        LONG    0                        ' Count of CRC retry attempts
         diag_write_crc_retries                  LONG    0                        ' Count of single-block write re-sends after a CRC refusal: the block's CRC-error token ($0B), or CMD24 refused on its CRC-7 (R1 bit 3)
         diag_rx_timeouts                       LONG    0                        ' Count of smart-pin receive waits that hit RX_POLL_LIMIT
+        diag_write_rec_cmd13                    LONG    0                        ' Writes the recovery ladder ran on that landed with rung 1 (status check) the highest rung run
+        diag_write_rec_reinit                   LONG    0                        ' Writes that landed after rung 2 (re-initialisation)
+        diag_write_rec_failed                   LONG    0                        ' Writes the ladder ran on that did not land
+        diag_write_reinits                      LONG    0                        ' Re-initialisations rung 2 made, failed ones included
 #endif
         ' PRODUCTION STATE, NOT A DIAGNOSTIC. It deliberately has no diag_ prefix:
         ' readSector's CRC-skip predicate reads it
@@ -1752,7 +1766,13 @@ DAT  ' ---- Singleton Control ----
         diag_write_r1                           LONG    0                        ' CMD24 R1 response byte
         diag_write_dresp                        LONG    0                        ' Data response token from card
         diag_write_sector                       LONG    0                        ' Sector number attempted
+        diag_write_last_rung                    LONG    0                        ' The highest recovery rung the last writeSector call ran (WR_RUNG_*)
 #endif
+        ' What reinitForResend() gives back after its light re-initialisation, held here rather
+        ' than in its locals because it runs at the deepest point of the worker's stack.
+        reinit_target                           LONG    0                        ' current_spi_target_hz on entry: the SPI clock to set again
+        reinit_crc_on                           LONG    0                        ' cmd_crc_on on entry: the CRC checking to set again with CMD59
+        reinit_hs                               LONG    0                        ' hs_mode_active on entry: TRUE when the card must be switched back to high-speed mode
 
 #ifdef SD_WRITE_TRACE
         ' WRITE TRACE (SD_WRITE_TRACE). The worker cog fills the table while a write runs; the
@@ -1913,6 +1933,8 @@ DAT  ' ---- Singleton Control ----
                                                 WORD    0[7]                     ' crtTime, crtDate, accDate, clusHI, wrtTime, wrtDate, clusLO
                                                 LONG    0                        ' fileSize
         vol_label                               BYTE    0[12]                    ' Volume label (11 chars + null)
+        search_name_83                          BYTE    0[SFN_TOTAL_LEN + 1]     ' searchDirectoryFor()'s copy of each entry's 11 name bytes + null
+        file_name_text                          BYTE    0[8 * FILE_NAME_TEXT_LEN] ' fileName()'s result, one slot per possible cog: name, ".", extension + null
 
         ' FILE HANDLE TABLE - 28 bytes of state per handle here, plus the generation, the error slots and buffer bookkeeping below
         ' Each handle tracks an independently open file with its own state
@@ -3534,12 +3556,15 @@ PUB fileName() : pName | p_name_83, name_len, ext_len
 '' A name whose first character is $E5 is stored on the card as $05 (fatgen103: so that the
 '' entry does not read as free); the first character is returned as $E5.
 ''
+'' Each cog gets its own result buffer, so one cog's call never changes the string another cog
+'' holds. The next fileName() call from the same cog overwrites it: copy it to keep it.
+''
 '' @returns pName - Pointer to filename string
-' @local p_name_83 - Pointer to temporary filename buffer
+' @local p_name_83 - Pointer to the calling cog's result buffer
 ' @local name_len - Characters in the name part once its trailing padding is dropped
 ' @local ext_len - Characters in the extension once its trailing padding is dropped
 
-  p_name_83 := @"filename.txt"
+  p_name_83 := @file_name_text + COGID() * FILE_NAME_TEXT_LEN
   name_len := SFN_NAME_LEN
   repeat while name_len > 0 AND BYTE[@entry_buffer + name_len - 1] == " "
     name_len--
@@ -5077,9 +5102,15 @@ PUB getWriteDiag() : result_code, r1_resp, data_resp, sector_num
 '' The values describe the call's LAST ATTEMPT. A block the card refused with the CRC-error
 '' token ($0B), and a CMD24 the card refused on its own CRC-7, are re-sent (see
 '' setCommandCRCChecking()), so a write that a re-send landed reports 7 and data_resp $05
-'' here; how many re-sends it took is getWriteCRCRetryCount(). Code 3 means the last
+'' here; how many re-sends it took is getWriteCRCRetryCount(), and which recovery the re-send
+'' followed is getWriteRecovery(). Code 3 means the last
 '' attempt's block was refused and nothing followed it: every attempt was refused, or the
-'' card was still busy after a refusal and was not re-addressed. Code 9 means the last
+'' card was still busy after a refusal and was not re-addressed. Code 2 or 5 after a $0B
+'' refusal means the re-send's answer could not be read, and the card was not saved by a
+'' re-initialisation for one of three reasons, which getWriteRecovery()'s lastRung tells
+'' apart: no attempt was left for it (lastRung WR_RUNG_CMD13); the busy wait after the
+'' unreadable re-send did not end, so the card was not addressed (WR_RUNG_BUSY); or the
+'' re-initialisation ran and failed (WR_RUNG_REINIT). Code 9 means the last
 '' attempt's CMD24 was refused on its CRC-7 with no attempts left. data_resp is the last
 '' token the card actually sent, so after a code 9 it belongs to an earlier attempt or an
 '' earlier write, not to this one.
@@ -5093,6 +5124,49 @@ PUB getWriteDiag() : result_code, r1_resp, data_resp, sector_num
   r1_resp := diag_write_r1
   data_resp := diag_write_dresp
   sector_num := diag_write_sector
+
+PUB getWriteRecovery() : lastRung, cmd13Landed, reinitLanded, failed, reinits
+'' Get what the single-block write's recovery ladder did. After the card refuses a block on
+'' its CRC (token $0B) the write checks the card's status (CMD13, rung 1) and sends the block
+'' again; when that re-send gets no data response, or a token whose status the spec does not
+'' define, it re-runs the card's SPI-mode bring-up (rung 2: CMD0, CMD8, ACMD41, CMD58, CMD16
+'' on an SDSC card, CMD59 as it was, then the clock the driver had) and sends the block once
+'' more, within MAX_WRITE_CRC_RETRIES attempts in all. A card that was in high-speed mode is
+'' re-sent at the default-mode clock and switched back to high speed, with its clock, when the
+'' command that made the write has finished (isHighSpeedActive() reads FALSE until then, and
+'' stays FALSE if the switch is refused). Rung 2 reads no
+'' sector and rediscovers nothing: the driver keeps what it knows of the card. When it fails
+'' the write fails, and what it leaves depends on where it stopped: a card that never
+'' answered CMD0 with the idle bit may be untouched, with the clock, CRC-checking and
+'' high-speed state as they were; a card that did is left in the idle state (it refuses
+'' reads and writes), with commandCRCChecking() FALSE and isHighSpeedActive() FALSE. The next
+'' command may fail; nothing re-initialises the card until mount() or initCardOnly().
+'' Rung 1 on a card flagged CW_CMD13_UNRELIABLE sends no CMD13 (the status check is skipped
+'' there) and is still reported as rung 1.
+''
+'' lastRung describes the last single-block write call that reached the transfer, as
+'' getWriteDiag() does: WR_RUNG_NONE when no block of it was refused on its CRC, WR_RUNG_CMD13
+'' when rung 1 was the highest rung it ran, WR_RUNG_REINIT when it ran rung 2 (whether or not
+'' the re-initialisation succeeded), WR_RUNG_BUSY when rung 2 was due but the card was still
+'' busy after the unreadable re-send, so it was not addressed and the write failed. Such a
+'' write counts in failed, like every write the ladder did not save. The four counts cover the writes
+'' the ladder ran on, and count one card's session, clearing as getCRCMatchCount() describes;
+'' rung 2's own re-initialisation does not clear them. A write is counted once, by the
+'' highest rung it ran. The write the call returns SUCCESS for is the only kind counted as
+'' landed. The worker's own writes (the idle flush, a FAT[1] mark) go through the same path,
+'' so lastRung can describe one of those.
+''
+'' @returns lastRung - Highest rung the last write call ran (WR_RUNG_*)
+'' @returns cmd13Landed - Writes that landed with rung 1 the highest rung run
+'' @returns reinitLanded - Writes that landed after rung 2
+'' @returns failed - Writes the ladder ran on that did not land
+'' @returns reinits - Re-initialisations rung 2 made, failed ones included
+
+  lastRung := diag_write_last_rung
+  cmd13Landed := diag_write_rec_cmd13
+  reinitLanded := diag_write_rec_reinit
+  failed := diag_write_rec_failed
+  reinits := diag_write_reinits
 #endif
 #ifdef SD_WRITE_TRACE
 
@@ -5637,11 +5711,15 @@ PUB getWriteCRCRetryCount() : count
 '' Counted once per writeSector() call, after its attempts are over, never inside the
 '' timed transfer. A write refused on every attempt adds MAX_WRITE_CRC_RETRIES - 1 here
 '' and returns E_WRITE_REJECTED. A refusal after which the card stays busy is not re-sent
-'' and adds nothing for that attempt. Multi-block writes (writeSectorsRaw) are not retried
+'' and adds nothing for that attempt. The re-send a $0B refusal leads to comes after a status
+'' check, and when that re-send's answer cannot be read the block is sent once more after the
+'' card's SPI-mode bring-up is run again; each of those sends counts one here (getWriteRecovery() says
+'' which recovery a write took). Multi-block writes (writeSectorsRaw) are not retried
 '' and are not counted here: a mid-stream $0B there ends the transfer with E_CRC_ERROR
 '' and an exact count of the blocks that landed.
 ''
-'' Counts one card's session, and clears as getCRCMatchCount() describes.
+'' Counts one card's session, and clears as getCRCMatchCount() describes. The card
+'' initialisation the write path itself makes does not clear it.
 ''
 '' @returns count - Write re-sends since the card was started
 
@@ -7403,6 +7481,10 @@ PRI fs_worker() | cur_cmd, wr_status, slot
       if NOT flush_done
         if (GETCT() - idle_timer) >= idle_flush_clocks
           do_idle_flush()
+#ifdef SD_INCLUDE_SPEED
+          if hs_reselect_target                                                 '  a write of the flush took the card out of high-speed mode
+            reselectHighSpeed()
+#endif
 
 #ifdef SD_INCLUDE_STACK_CHECK
     ' The formal stack-check object owns cog_stack_end_mark and detects a shallower
@@ -7766,6 +7848,13 @@ PRI fs_worker() | cur_cmd, wr_status, slot
     ' is latched by setHandleError(), and one the unmount itself meets by do_unmount().
     if pb_status == E_BAD_CHAIN
       vol_corrupt := TRUE
+
+#ifdef SD_INCLUDE_SPEED
+    ' A write of this command re-initialised the card and took it out of high-speed mode:
+    ' switch it back here, before the caller is told, at a shallow point of the stack.
+    if hs_reselect_target
+      reselectHighSpeed()
+#endif
 
     ' Signal completion and reset idle timer. The flush arms only while a
     ' filesystem is mounted: unmounted (the caller was told the card is
@@ -11680,7 +11769,7 @@ PRI do_attempt_high_speed() : hs_ok | idx, mismatch, rd_status
           sec_in_buf := -1                              ' buf holds the suspect-speed bytes -- must not stay cached as valid
         else
           DEBUG[CH_HSPEED]("  [do_attempt_high_speed] VERIFIED - 50 MHz high-speed mode ACTIVE")
-          hs_mode_active := true                        ' The ONE place the card enters high-speed mode
+          hs_mode_active := true                        ' The ONE place the card enters a new high-speed mode; reselectHighSpeed() only re-selects one that reinitForResend()'s CMD0 ended
           hs_ok := true
 
     ' Invalidate dir cache since we borrowed dir_buf as the baseline copy
@@ -11918,7 +12007,7 @@ PRI searchDirectoryFor(name_ptr, p_stored) : bFound | p_name_83, p_entry, idx, s
 
   search_io_status := SUCCESS
   search_dir_full  := false
-  p_name_83 := @"FILENAMETXT"
+  p_name_83 := @search_name_83
   search_sec := cog_dir_sec[pb_caller]
   if BYTE[name_ptr] == "/"
     search_sec := root_sec
@@ -14321,6 +14410,10 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
   diag_crc_mismatches := 0
   diag_crc_retries := 0
   diag_write_crc_retries := 0
+  diag_write_rec_cmd13 := 0
+  diag_write_rec_reinit := 0
+  diag_write_rec_failed := 0
+  diag_write_reinits := 0
   ' -1 / 0 per init, so a failure before CMD12 or CMD0 reads as "never reached" rather than
   ' as the previous init's replies.
   diag_init_cmd12_r1 := -1
@@ -14365,6 +14458,9 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
   ' the card's own mode: a card left in high-speed mode by a previous session
   ' without a power cycle is a separate, uncharacterized case.
   hs_mode_active := false
+#ifdef SD_INCLUDE_SPEED
+  hs_reselect_target := 0                                                       '  a switch-back owed to the last card is not owed to this one
+#endif
 
   ' ============================================
   ' STEP 2: Configure SPI pins and slow clock
@@ -15020,17 +15116,16 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms,
           response := false
           timed_out := true
           cmd_r1_ms := -1
-#ifndef SD_TEST_ERASE_HOLD_CS
-    if op <> CMD17 AND op <> CMD24 AND op <> CMD18 AND op <> CMD25 AND op <> CMD55  '  keep cs asserted for sector read/write and application commands
-      pinh(cs)                                                                      '  CS HIGH = deselected (standard active-LOW)
-#else
-    ' MEASUREMENT ARM: -D SD_TEST_ERASE_HOLD_CS also keeps CS asserted after CMD38's
-    ' R1, so do_erase_block() polls the card's busy while the card is selected, as
-    ' writeSector() polls a write's busy. It raises CS itself when the poll ends.
-    ' Test-only; absent unless defined on the command line.
+    ' CS stays asserted for the sector reads and writes, for CMD55 (its ACMD follows), and for
+    ' CMD38. Spec 7.2.5 says a card that is erasing is busy and holds DataOut low (:27726-27727);
+    ' it says nothing about a deselected card. Spec 7.2.4 says a deselected card releases DataOut
+    ' while it programs a WRITE (:27717-27719). do_erase_block() follows the write's discipline:
+    ' it polls the erase busy with CS low, as writeSector() polls a write's busy, and raises CS
+    ' itself when the poll ends. A card polled deselected can read idle while it is still
+    ' erasing, so the erase would be reported done early. The spec does not state this for an
+    ' erase; the driver applies the write's rule to it.
     if op <> CMD17 AND op <> CMD24 AND op <> CMD18 AND op <> CMD25 AND op <> CMD55 AND op <> CMD38
       pinh(cs)                                                                      '  CS HIGH = deselected (standard active-LOW)
-#endif
 #ifdef SD_INCLUDE_DEBUG
   ' The frame is over. Safe as the last statement because this method has exactly one
   ' exit -- do not add a `return` above, which would skip this clear.
@@ -16088,9 +16183,9 @@ PRI storeSector(sector, buf_type) : status
     reloadHandleBuffers(sector, sector)
 
 #ifdef SD_WRITE_TRACE
-PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, tx_pad, xfi_wait, xfi_late, resp, p_cache, inject_fail, post_status, attempt, busy_status, wt_rec
+PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, tx_pad, xfi_wait, xfi_late, resp, p_cache, inject_fail, post_status, attempt, busy_status, rung, wt_rec
 #else
-PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, tx_pad, xfi_wait, xfi_late, resp, p_cache, inject_fail, post_status, attempt, busy_status
+PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, tx_pad, xfi_wait, xfi_late, resp, p_cache, inject_fail, post_status, attempt, busy_status, rung
 #endif
 ' Write buffer into a sector using P2 streamer - hardware DMA for bulk 512-byte transfer.
 ' Reference: flash_loader.spin2 pattern for SPI writes
@@ -16111,11 +16206,15 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 ' CRITICAL: CS must stay LOW and clocking must continue during entire busy period!
 ' A block answered with the CRC-error token ($0B), or a CMD24 refused on its own CRC-7
 ' (R1 bit 3), is re-sent from step 1 once the card is idle again, up to
-' MAX_WRITE_CRC_RETRIES attempts in all -- see the retry loop.
+' MAX_WRITE_CRC_RETRIES attempts in all -- see the retry loop. A $0B refusal is followed by
+' a recovery ladder before its re-send: the status check (CMD13) first, and if the re-send
+' made after it gets no data response or an undefined one, a light re-initialisation of the
+' card (its SPI-mode bring-up only, reinitForResend()) and one more re-send -- see THE
+' RECOVERY LADDER in the retry loop.
 '
 ' *** THE LOCAL LIST ORDER IS LOAD-BEARING. *** Inline PASM reaches only a method's first
 ' 16 longs (parameters, result, locals). Every name the ORG blocks touch sits inside
-' them; attempt and busy_status are Spin2-only and go LAST, past the sixteenth.
+' them; attempt, busy_status and rung are Spin2-only and go LAST, past the sixteenth.
 '
 ' @param sector - Sector number to write
 ' @param buf_type - Buffer type: BUF_DIR, BUF_FAT, or BUF_DATA
@@ -16133,6 +16232,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 ' @local post_status - CMD13 result after a rejected block (recorded, never returned)
 ' @local attempt - Write attempt number, 1..MAX_WRITE_CRC_RETRIES (CRC retry loop)
 ' @local busy_status - waitBusyComplete() result after a rejected block; a re-send needs SUCCESS
+' @local rung - The recovery the next or current attempt follows: WR_RUNG_NONE, WR_RUNG_CMD13 or WR_RUNG_REINIT; WR_RUNG_BUSY when rung 2 was due and skipped
 #ifdef SD_WRITE_TRACE
 ' @local wt_rec - Address of the next attempt's trace record
 #endif
@@ -16167,6 +16267,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 #ifdef SD_INCLUDE_HEALTH
     diag_write_sector := sector
     diag_write_result := 0                                                      '  no transfer was made, so no transfer result is reported
+    diag_write_last_rung := WR_RUNG_NONE                                        '  and no recovery ran
 #endif
     if raw_write_tier
       return E_INVALID_PARAM                                                    '  the raw caller's argument
@@ -16185,6 +16286,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 #ifdef SD_INCLUDE_HEALTH
   diag_write_sector := sector
   diag_write_result := 0                                                        ' Reset: not yet determined
+  diag_write_last_rung := WR_RUNG_NONE                                          ' Reset: an injected failure below runs no recovery
 #endif
 
 #ifdef SD_INCLUDE_TEST_HOOKS
@@ -16228,14 +16330,44 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
   ' write error ($0D) is the card reporting a fault of its own, an unknown token is not
   ' understood, a fatal R1 is deterministic, and a CMD24 that never answered left the
   ' card's state unknown -- none of those is re-sent. A $0B re-send follows the busy
-  ' wait the rejection branch already performs; a refused-CMD24 re-send follows the
-  ' deselect and recovery clocks, as readSector's does. Either way the card is idle
-  ' before it is addressed again.
+  ' wait the rejection branch already performs and the first rung of the ladder below; a
+  ' refused-CMD24 re-send follows the deselect and recovery clocks, as readSector's does.
+  ' Either way the card is idle before it is addressed again.
   '
-  ' Every path through an attempt ends in `quit` except the two `next`s below, each taken
+  ' *** THE RECOVERY LADDER, after a $0B refusal. ***
+  '   Rung 1 (WR_RUNG_CMD13): once the busy wait has ended and CS is high, the status check
+  '     an accepted write makes (checkCardStatus(), CMD13), then the re-send. Spec 7.2.4 says
+  '     the host should check the result of programming with CMD13 once it is complete; it
+  '     names no step between a CRC refusal and the next command (7.3.3.1 names CMD13 only
+  '     for a write error). The ladder makes the refusal path take the same step an accepted
+  '     write takes, so the card is never addressed with a CMD24 straight after a refusal.
+  '     The check's result is recorded and never decides anything: the re-send is the test.
+  '     On a card flagged CW_CMD13_UNRELIABLE checkCardStatus() sends no CMD13 (it counts the
+  '     skip in status_checks_skipped), so there rung 1 is the re-send alone; the write is
+  '     still reported as rung 1 (getWriteRecovery()).
+  '   Rung 2 (WR_RUNG_REINIT): when the re-send made after rung 1 gets no data response
+  '     within its wait, or a token whose status is none of accepted, CRC error and write
+  '     error, the card's answers can no longer be read, so the card's SPI-mode bring-up is
+  '     run again (reinitForResend(): CMD0, CMD8, ACMD41, CMD58, CMD16 on SDSC, CMD59, and the
+  '     clock the driver had; a high-speed mode is switched back by fs_worker once the
+  '     command is over), keeping everything the driver knows about the card, and the block
+  '     is sent once more. A token whose status is undefined may
+  '     still be an accepted block that the card is programming, and CMD0 terminates
+  '     programming (spec 7.2.4), so the busy wait runs first, with CS low, on both causes,
+  '     and the card is re-initialised only when it ended. Rung 2 runs at most once per call
+  '     and only while an attempt remains. When the busy wait did not end, rung 2 is skipped
+  '     and the call reports WR_RUNG_BUSY: the card is still busy and is not addressed. When
+  '     the re-initialisation fails, the attempt's own status is returned, and the state it
+  '     leaves (card, clock, CRC and high-speed flags) is the one reinitForResend() describes
+  '     for that failure; the next command may fail.
+  ' A write error ($0D) does not enter the ladder, and neither does a refused CMD24 (R1 bit
+  ' 3), whose re-send needs no recovery: the card never executed it.
+  '
+  ' Every path through an attempt ends in `quit` except the three `next`s below, each taken
   ' only while attempts remain. So `attempt` on exit is exactly the number of attempts
   ' made, and the HEALTH counter after the loop derives the re-sends from it -- both
   ' kinds, as readSector's diag_crc_retries counts both of its kinds.
+  rung := WR_RUNG_NONE
   repeat attempt from 1 TO MAX_WRITE_CRC_RETRIES
     status := SUCCESS                                                           ' each attempt is judged on its own
 #ifdef SD_WRITE_TRACE
@@ -16632,8 +16764,13 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
         diag_write_result := 2                                                  ' 2 = data-response timeout
         diag_write_dresp := $FF
 #endif
-        pinh(cs)
         status := E_TIMEOUT
+        ' A re-send made after rung 1 that timed out goes to rung 2 below, which needs the
+        ' card's busy over first: the block may have been taken and be programming. The
+        ' wait runs here, before the deselect, because busy is driven only while selected.
+        if rung == WR_RUNG_CMD13 AND attempt < MAX_WRITE_CRC_RETRIES
+          busy_status := waitBusyComplete()
+        pinh(cs)
       else
 #ifdef SD_INCLUDE_HEALTH
         diag_write_dresp := resp                                                ' Capture data response token (masked)
@@ -16681,20 +16818,46 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
             post_status := checkCardStatus(@"writeSector rejected")
             DEBUG[CH_SECTOR]("  [writeSector] post-rejection CMD13 status ", sdec_(post_status))
 
-          ' THE RE-SEND. The card discarded the block, it is idle, and attempts remain:
-          ' send the same block again under a new CMD24. A card still busy is not
-          ' re-addressed -- E_WRITE_REJECTED stands.
+          ' THE RE-SEND, after rung 1. The card discarded the block, it is idle, and
+          ' attempts remain: check its status as an accepted write does (CS is high), then
+          ' send the same block again under a new CMD24. The check's result is recorded
+          ' and does not stop the re-send. A card still busy is not re-addressed --
+          ' E_WRITE_REJECTED stands.
           if resp == DATA_CRC_ERROR AND busy_status == SUCCESS AND attempt < MAX_WRITE_CRC_RETRIES
-            DEBUG[CH_SECTOR]("  [writeSector] re-sending sector ", udec_(sector), " after a CRC rejection")
+#ifdef SD_WRITE_TRACE
+            trace_rec := @trace_idle                                            ' this attempt's record is complete; the CMD13 below stores its bytes elsewhere
+#endif
+            post_status := checkCardStatus(@"writeSector CRC refusal")
+            DEBUG[CH_SECTOR]("  [writeSector] re-sending sector ", udec_(sector), " after a CRC rejection and a status check (CMD13 status ", sdec_(post_status), ")")
+            if rung == WR_RUNG_NONE
+              rung := WR_RUNG_CMD13
             next
-    quit                                                                        ' every outcome but a retryable CRC event ($0B, or R1 bit 3 on CMD24) ends the loop here
+
+      ' RUNG 2. The re-send made after rung 1 got no data response, or a token whose status
+      ' is none of the three the spec defines (7.3.3.1), and an attempt remains. Its busy
+      ' wait has run with CS low (above, on both causes) and CS is high. Only a card that
+      ' released its busy is re-initialised; reinitForResend() reads no sector and touches no
+      ' buffer, tag or session counter, and on SUCCESS the block goes once more.
+      if rung == WR_RUNG_CMD13 AND attempt < MAX_WRITE_CRC_RETRIES AND (resp < 0 OR (resp <> DATA_ACCEPTED AND resp <> DATA_CRC_ERROR AND resp <> DATA_WRITE_ERROR))
+        if busy_status == SUCCESS
+#ifdef SD_WRITE_TRACE
+          trace_rec := @trace_idle                                              ' this attempt's record is complete; the re-initialisation's commands store elsewhere
+#endif
+          DEBUG[CH_RECOVER]("  [writeSector] re-send after the status check unreadable (response=", sdec_(resp), ") - re-initialising the card")
+          rung := WR_RUNG_REINIT
+          if reinitForResend() == SUCCESS
+            next
+        else
+          rung := WR_RUNG_BUSY                                                  ' rung 2 was due and the card was still busy: it is not addressed
+    quit                                                                        ' every outcome but a retryable CRC event ($0B, or R1 bit 3 on CMD24) or a successful rung 2 ends the loop here
 
 #ifdef SD_INCLUDE_HEALTH
   ' HEALTH counter DERIVED at the retry loop's convergence point, never inside the timed
   ' transfer -- the same construction as readSector's diag_crc_retries. Each `next` above
-  ' (a $0B refusal or a CMD24 refused on its CRC-7) is one re-send and is followed by
-  ' exactly one more attempt, and the loop never runs out on its own (both `next`s are
-  ' guarded by attempt < MAX), so attempt - 1 re-sends were made. ONE counter for both
+  ' (a $0B refusal, a CMD24 refused on its CRC-7, or rung 2's re-initialisation) is one
+  ' re-send and is followed by exactly one more attempt, and the loop never runs out on its
+  ' own (every `next` is guarded by attempt < MAX), so attempt - 1 re-sends were made. A
+  ' re-send after rung 2 counts here like any other. ONE counter for both
   ' kinds, deliberately: it answers "how many wire errors did the write path recover
   ' from", which is what getCRCRetryCount() answers for reads with its two kinds, and a
   ' sibling would need an increment INSIDE the loop to tell them apart. The kind of a
@@ -16733,6 +16896,20 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
     if checkCardStatus(@"writeSector") < 0
       status := E_IO_ERROR
 
+#ifdef SD_INCLUDE_HEALTH
+  ' The recovery ladder's outcome, derived once the call's outcome is known: the highest
+  ' rung this call ran, and which rung, if any, the write landed after. Outside every
+  ' timed transfer, like the re-send count above.
+  diag_write_last_rung := rung
+  if rung <> WR_RUNG_NONE
+    if status <> SUCCESS
+      diag_write_rec_failed++
+    elseif rung == WR_RUNG_CMD13
+      diag_write_rec_cmd13++
+    else
+      diag_write_rec_reinit++
+#endif
+
   ' Per-handle coherence, now that the outcome is known. On success the sector holds
   ' p_buf's bytes, and every clean handle buffer tagged with it is given them. On any
   ' failure what the card holds is not known, and storeSector() reads those
@@ -16744,6 +16921,226 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 #ifdef SD_WRITE_TRACE
   wtFinish(attempt, xfi_late)                                                   ' last: CS is high and no command follows
 #endif
+
+PRI reinitForResend() : status | resp, deadline, acmd41_arg, bReady
+' writeSector()'s rung 2: a LIGHT re-initialisation of the card in the middle of a write. It
+' re-runs only the SPI-mode bring-up that resets the card's state, and keeps everything the
+' driver knows about the card: the card is the same card. Called with CS high and the card's
+' busy over. The caller re-sends the block only on SUCCESS.
+'
+' The sequence (Physical Layer spec, DOCs/Specs/Part1PhysicalLayer.txt):
+'   1. The 400 kHz identification clock and 80 clocks with CS high. The spec bounds the clock
+'      while ACMD41 runs to 100-400 kHz (4.4, :9784-9790) and asks for at least 74 clocks
+'      before the first command (6.4.1, :26670).
+'   2. CMD0 with CS low, up to CMD0_MAX_RETRIES times, until its R1 reads exactly the idle
+'      bit. CMD0 is GO_IDLE_STATE, "Resets the SD Memory Card" (SPI command table, :28304); a
+'      card selected during it is in SPI mode (7.2.1, :27324-27327); the R1 idle bit means the
+'      card "is in idle state and running the initializing process" (7.3.2.1, :28904). CMD0
+'      also returns every function a CMD6 selected to its default (4.3.10, :8771-8774) and
+'      terminates any programming (7.2.4, :27720-27721), which is why the caller waits out the
+'      busy first. Only once CMD0 has answered idle does the driver record the card's new
+'      state: hs_mode_active FALSE, and cmd_crc_on FALSE -- the CRC OFF state the SPI
+'      interface is initialised in (7.2.2, :27482), the state initCard() also assumes. The
+'      spec does not say whether a CMD0 sent in SPI mode clears a CMD59 setting (:27488-27489
+'      says only that CRC is then checked according to it), so step 7 sends CMD59(1)
+'      whenever checking is wanted.
+'   3. CMD8, mandatory before the first ACMD41; its echo selects the HCS bit (7.2.1,
+'      :27457-27460). The card always checks CMD8's CRC (7.2.2, :27492-27493). An echo that
+'      does not match, or a refused frame, FAILS the recovery. initCard() instead treats
+'      such a card as Ver 1.x; that is right for an unknown card, but this card is known:
+'      for an SDHC or SDXC card the downgrade would send ACMD41 without HCS, which such a
+'      card never completes (:5324), and a wrong echo means the exchange itself is not
+'      being read correctly.
+'   4. CMD55 + ACMD41 until the idle bit clears, bounded by ACMD41_TIMEOUT_SECS (7.2.1,
+'      :27461-27465). The polls follow each other with no pause.
+'   5. CMD58: the CCS bit must give the addressing the driver uses (hcs), or the recovery
+'      fails and the card is not written to (7.2.1, :27468-27474).
+'   6. CMD16 (512) on an SDSC card only, whose block length CMD16 sets; SDHC and SDXC fix it
+'      at 512 (7.2.3, :27498-27500; the command table, :28387-28391).
+'   7. CMD59(1), only when the driver had checking on (reinit_crc_on) and the card is not
+'      flagged CW_NO_CMD_CRC, the rule setCommandCRCChecking() and enableCrcByDefault()
+'      follow. cmd_crc_on becomes TRUE only on a clean R1. When checking was on and either
+'      the card is CW_NO_CMD_CRC or it refused CMD59(1), the recovery FAILS: a block re-sent
+'      to a card that will not check its CRC could be stored with a wire error in it.
+'      CMD59(0) is never sent; when checking was off, the card is left as CMD0 left it.
+'   8. The clock the driver ran at: applySPISpeed() with the same target gives the same
+'      half-period, a setSPISpeed() clock included. A card that was in high-speed mode left it
+'      at CMD0 (step 2), so it must be switched again with CMD6 before the high-speed clock is
+'      used. Here it gets the default-mode clock (setOptimalSpeed()) and the re-send goes at
+'      that clock; the CMD6 switch and the high-speed clock come back when the worker command
+'      or idle flush this write belongs to has finished (hs_reselect_target,
+'      reselectHighSpeed()). The CMD6 switch reads a 64-byte status block through
+'      fetchDataRegister(), and at this depth of a write that chain does not fit the worker's
+'      stack.
+'
+' What it does NOT do, because the card's properties are already known: the recovery flush,
+' CMD12, the identification (CID, CSD), probeCmd13(), probeCmd23(), probeCommandCrc(),
+' probeDataCrc() and probeSpiCeiling(). It reads no sector and moves no data block, so no
+' sector buffer, cache tag, handle, the mount's geometry, hcs or card_warning_flags changes.
+' What does change: the command bookkeeping every cmd() call writes (cmd_r1_ms,
+' cmd_resp_r1_only, and in a DEBUG build the last-command latches), ocr_value (step 5),
+' cmd_crc_on and hs_mode_active (steps 2 and 7), the clock state applySPISpeed() writes
+' (spi_period, spi_freq, current_spi_target_hz, miso_wxpin, given back their earlier values
+' in step 8 unless the card was in high-speed mode), hs_reselect_target, diag_write_reinits,
+' and, if a receive expires, the receive-timeout count and its stall record.
+'
+' HOW LONG IT CAN TAKE. Each cmd() waits up to 1 s for its R1. The worst case is about 13 s:
+' up to 5 s in CMD0's retries, up to 4 s in the ACMD41 loop (its ACMD41_TIMEOUT_SECS bound
+' of 2 s, plus a CMD55 and an ACMD41 begun just before the bound passed), and up to 1 s each
+' for CMD8, CMD58, CMD16 and CMD59 (or the closing CMD0 of a failure). The caller's cog
+' waits in send_command() for all of it.
+'
+' WHAT A FAILURE LEAVES. The write fails with the attempt's own status; the driver's mode
+' does not change, and nothing re-initialises the card until mount() or initCardOnly().
+'   - CMD0 never answered idle (E_TIMEOUT or E_BAD_RESPONSE): the card may not have been
+'     reset at all. cmd_crc_on and hs_mode_active keep their values, and the clock is given
+'     back as it was (the high-speed clock included). The next command may fail.
+'   - CMD0 answered idle and CMD8 or ACMD41 failed: the card is in the idle state, where it
+'     refuses reads and writes. cmd_crc_on and hs_mode_active are FALSE; the clock is the one
+'     the driver had, or the default-mode clock for a card that was in high-speed mode.
+'   - ACMD41 completed and CMD58, CMD16 or CMD59 failed: one more CMD0 returns the card to
+'     the idle state, so it refuses reads and writes rather than serve them with an
+'     addressing, a block length or a CRC state the driver cannot vouch for. The flags and
+'     the clock are as in the case above.
+' In every case hs_reselect_target is not set, so no CMD6 follows.
+'
+' @returns status - SUCCESS; E_TIMEOUT when a command got no R1 or ACMD41 did not finish;
+'                   E_BAD_RESPONSE when CMD0, CMD8, CMD58 or CMD16 answered wrongly;
+'                   E_NOT_SUPPORTED when checking was on and the card is CW_NO_CMD_CRC;
+'                   E_IO_ERROR when the card refused CMD59(1)
+' @local resp - The last command's reply
+' @local deadline - ACMD41 deadline (GETMS)
+' @local acmd41_arg - ACMD41's argument: ACMD41_HCS_BIT when CMD8 echoed, else 0
+' @local bReady - TRUE once ACMD41 completed, so a later failure puts the card back to idle
+'
+' What it must give back is held in DAT (reinit_target, reinit_crc_on, reinit_hs), not in
+' locals: this method sits at the deepest point of the worker's stack, and every long of its
+' frame counts against the stack's headroom.
+
+  reinit_target := current_spi_target_hz
+  reinit_crc_on := cmd_crc_on
+  reinit_hs := hs_mode_active
+  status := SUCCESS
+
+  ' 1. The identification clock, and at least 74 clocks with CS high (80: INIT_DUMMY_BYTES).
+  pinh(cs)
+  applySPISpeed(INIT_SPI_FREQ)
+  repeat INIT_DUMMY_BYTES
+    sp_transfer_8($FF)
+
+  ' 2. CMD0 with CS low. Only an idle answer says the card was reset: then it has left any
+  '    high-speed mode and is taken to be in the CRC OFF state, and the driver records both.
+  repeat CMD0_MAX_RETRIES
+    resp := cmd(CMD0, 0)
+    if cmd_r1_ms >= 0 AND resp == R1_IN_IDLE
+      quit
+  if cmd_r1_ms < 0
+    status := E_TIMEOUT
+  elseif resp <> R1_IN_IDLE
+    status := E_BAD_RESPONSE
+  else
+    hs_mode_active := false
+    cmd_crc_on := FALSE
+
+  ' 3. CMD8, which must come before the first ACMD41. Its echo decides the HCS bit, as in
+  '    initCard(); a card that answers illegal command is a Ver 1.x card. cmd() reads the
+  '    32-bit tail itself. A refused frame or a wrong echo fails the recovery (see the
+  '    method header): it is not retried as readR3R7() would, nor downgraded as initCard() does.
+  if status == SUCCESS
+    resp := cmd(CMD8, CMD8_CHECK_PATTERN)
+    if cmd_r1_ms < 0
+      status := E_TIMEOUT
+    elseif cmd_resp_r1_only
+      if resp & R1_CRC_ERROR
+        status := E_BAD_RESPONSE
+      else
+        acmd41_arg := 0
+    elseif (resp & CMD8_ECHO_MASK) == CMD8_ECHO_EXPECTED
+      acmd41_arg := ACMD41_HCS_BIT
+    else
+      status := E_BAD_RESPONSE
+
+  ' 4. CMD55 + ACMD41 until the card leaves the idle state, bounded by ACMD41_TIMEOUT_SECS.
+  '    The polls follow each other with no pause: the clock runs during every frame, and
+  '    the gaps between frames are far below the 50 ms the spec allows a stopped clock.
+  if status == SUCCESS
+    status := E_TIMEOUT
+    deadline := GETMS() + ACMD41_TIMEOUT_SECS * 1000
+    repeat
+      resp := cmd(CMD55, 0)
+      if cmd_r1_ms >= 0 AND resp <= R1_IN_IDLE
+        resp := cmd(ACMD41, acmd41_arg)
+        if cmd_r1_ms >= 0 AND resp == $00
+          status := SUCCESS
+          bReady := TRUE
+          quit
+      if GETMS() - deadline > 0
+        quit
+
+  ' 5. CMD58: the OCR's CCS bit must give the addressing the driver already uses (hcs). A card
+  '    that answers otherwise is not the card the driver knows, and is not written to.
+  if status == SUCCESS
+    resp := cmd(CMD58, 0)
+    if cmd_r1_ms < 0
+      status := E_TIMEOUT
+    elseif cmd_resp_r1_only OR ((resp >> OCR_CCS_SHIFT) & 1) <> ((hcs == 0) ? 1 : 0)
+      status := E_BAD_RESPONSE
+    else
+      ocr_value := resp
+
+  ' 6. CMD16 on a byte-addressed (SDSC) card: its block length is set by CMD16, so it is set
+  '    to 512 again, as initCard() sets it. SDHC and SDXC cards fix it at 512.
+  if status == SUCCESS AND hcs <> 0
+    resp := cmd(CMD16, SECTOR_SIZE)
+    if cmd_r1_ms < 0
+      status := E_TIMEOUT
+    elseif resp & (R1_FATAL_MASK | R1_CRC_ERROR)
+      status := E_BAD_RESPONSE
+  pinh(cs)
+
+  ' 7. CMD59(1) when the driver had checking on, on a card not flagged CW_NO_CMD_CRC, sent
+  '    with cmd() as do_set_cmd_crc() sends it (one call level less on this deep path).
+  '    cmd_crc_on becomes TRUE only on a clean R1. Checking that was on and cannot be set
+  '    again fails the recovery: the block is not re-sent to a card that will not check it.
+  '    CMD59(0) is never sent.
+  if status == SUCCESS AND reinit_crc_on
+    if card_warning_flags & CW_NO_CMD_CRC
+      status := E_NOT_SUPPORTED
+    else
+      resp := cmd(CMD59, CMD59_CRC_ON)
+      if cmd_r1_ms >= 0 AND (resp & (R1_FATAL_MASK | R1_CRC_ERROR)) == 0
+        cmd_crc_on := TRUE
+      else
+        status := E_IO_ERROR
+
+  ' A card that completed ACMD41 and then failed a step goes back to the idle state, where it
+  ' refuses reads and writes instead of serving them in a state the driver cannot vouch for.
+  if status <> SUCCESS AND bReady
+    cmd(CMD0, 0)
+
+  ' 8. The clock the driver ran at, through applySPISpeed() with the same target, which gives
+  '    the same half-period. A card that was in high-speed mode runs at the default-mode
+  '    clock (setOptimalSpeed()) until its CMD6 switch is made again: that switch reads a
+  '    64-byte status block, too deep a call chain for this point of a write, so it is left
+  '    to fs_worker, which makes it (reselectHighSpeed()) when the command or the idle flush
+  '    this write belongs to has finished, and only then sets the high-speed clock again.
+  '    A card whose CMD0 never answered idle may still be in high-speed mode (hs_mode_active
+  '    is still TRUE), and gets its clock back as it was.
+#ifdef SD_INCLUDE_SPEED
+  if reinit_hs AND NOT hs_mode_active
+    setOptimalSpeed()
+    if status == SUCCESS
+      hs_reselect_target := reinit_target
+  else
+    applySPISpeed(reinit_target)
+#else
+  applySPISpeed(reinit_target)
+#endif
+
+#ifdef SD_INCLUDE_HEALTH
+  diag_write_reinits++
+#endif
+  DEBUG[CH_RECOVER]("  [reinitForResend] card re-initialised for a re-send, status ", sdec_(status))
 
 PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, tx_pad, xfi_wait, xfi_late, resp, failure_path, failure_msg_ptr, postloop_msg_ptr
 ' Write multiple consecutive sectors using CMD25 (WRITE_MULTIPLE_BLOCK).
@@ -19069,12 +19466,38 @@ PRI applyDefaultSpeedMode() | cmd6_status[16]
 ' there is no recovery decision to make on it, and the caller has already
 ' recorded the failure that brought us here.
 '
-' This is the ONE place the card leaves high-speed mode, so it is also the one
-' place hs_mode_active is cleared. Every exit from high speed routes here --
-' the three failed-switch/failed-verify paths, a user speed change, and unmount.
+' This is the one place a CMD6 takes the card out of high-speed mode. Every exit from
+' high speed by command routes here -- the three failed-switch/failed-verify paths, a user
+' speed change, and unmount. A CMD0 also returns the card to default mode (spec 4.3.10), and
+' the two methods that send one, initCard() and reinitForResend(), clear hs_mode_active
+' themselves.
 
   issueCMD6($80FFFFF0, @cmd6_status)
   hs_mode_active := false
+
+PRI reselectHighSpeed() | target
+' Put a card back in the high-speed mode a write's light re-initialisation (reinitForResend())
+' took it out of, and give the bus the clock it had. Called by fs_worker after the command or
+' idle flush that made the write, while hs_reselect_target is non-zero. The card has been
+' running at the default-mode clock since the re-initialisation.
+'
+' The CMD6 switch is the one attemptHighSpeed() made (applyHighSpeed()), on the same card,
+' whose 50 MHz link that call verified; it is not verified again here. When the switch fails,
+' the card is switched to default mode (applyDefaultSpeedMode()), as attemptHighSpeed()'s own
+' fallback does, and the bus stays at the default-mode clock: isHighSpeedActive() then reads
+' FALSE. A card unmounted meanwhile (driver_mode MODE_NONE) is not switched.
+'
+' @local target - The SPI target to set once the card is in high-speed mode
+
+  target := hs_reselect_target
+  hs_reselect_target := 0
+  if driver_mode == MODE_NONE
+    return
+  if applyHighSpeed() == SUCCESS
+    hs_mode_active := true
+    applySPISpeed(target)
+  else
+    applyDefaultSpeedMode()
 
 #endif
 
@@ -19271,9 +19694,12 @@ PRI do_erase_block(start_sector) : status | resp, end_sector, timeout, failed_cm
         pinh(cs)
         status := E_BAD_RESPONSE
       else
-        ' Wait for busy completion (MISO returns to $FF). cmd() has released CS after CMD38's
-        ' R1, so these clocks run with the card deselected; in a build with
-        ' SD_TEST_ERASE_HOLD_CS, cmd() leaves CS low and they run with the card selected.
+        ' Wait for busy completion (MISO returns to $FF). cmd() leaves CS low after CMD38's
+        ' R1, so the card is selected while it is polled. Spec 7.2.5 says an erasing card is
+        ' busy and holds DataOut low (:27726-27727), and is silent about deselection; spec
+        ' 7.2.4 says a card deselected while it programs a write releases DataOut
+        ' (:27717-27719). Polling the erase with CS low follows that write discipline; the spec
+        ' does not state it for an erase.
         ' GETMS-based deadline (a GETCT-based one overflows at low sysclk)
         status := E_TIMEOUT
         timeout := GETMS() + WRITE_TIMEOUT_MS

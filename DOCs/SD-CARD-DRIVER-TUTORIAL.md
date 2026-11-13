@@ -1666,6 +1666,7 @@ For driver development, debugging, and regression testing. Includes CRC diagnost
 | `getCRCMismatchCount()` | Count of reads where CRC did not match |
 | `getCRCRetryCount()` | Count of CRC retries on reads |
 | `getWriteCRCRetryCount()` | Count of single-block write re-sends after the card refused a block's CRC or the write command's own CRC (`SD_INCLUDE_HEALTH`) |
+| `getWriteRecovery()` | What the write recovery ladder did after a refused block: the highest rung the last write ran (a status check, or a light re-initialisation of the card that keeps its known properties and clock), and how many writes each rung landed (`SD_INCLUDE_HEALTH`) |
 | `setCRCValidation(enabled)` | Enable/disable CRC checking |
 | `debugGetRootSec()` | Root directory sector number |
 | `debugGetDataSec()` | First sector of the data region (cluster 2) |

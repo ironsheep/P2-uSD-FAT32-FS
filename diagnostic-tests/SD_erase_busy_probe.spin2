@@ -45,25 +45,20 @@
 '' nothing, therefore stays in RAW mode. The driver has no public getter for its mode, so the run
 '' prints none. The full run mounts, as THE FULL RUN MOUNTS below says.
 ''
-'' THE EXPERIMENT ARM, -D ERASE_HOLD_CS. The driver as shipped lets CS go high after CMD38's R1, so
-'' its busy poll clocks a deselected card (see WHAT IT DOES). The arm builds the driver with
-'' SD_TEST_ERASE_HOLD_CS, a test-only define that is never on by default: cmd() then leaves CS low
-'' after CMD38, as it does after CMD24, and do_erase_block() raises CS when its poll ends, so the poll
-'' reads the card's DataOut while the card is selected (busy $00 until done). The probe prints
-'' `erase arm: CS held through the CMD38 busy poll (test-only experiment arm)` or
-'' `erase arm: driver as shipped` first. It tests the candidate cause of the reads that fail with -3
-'' after debugEraseBlock(): that the deselected poll reports the erase done while the card is still
-'' erasing. The two commands, from tools/:
+'' WHAT THE FULL RUN CHECKS. The driver keeps CS low after CMD38's R1 (as it does after CMD24), and
+'' do_erase_block() raises CS when its busy poll ends, so the poll reads the card's DataOut while
+'' the card is selected (busy $00 until done) and debugEraseBlock() returns only after the card's
+'' busy ended. This probe is the check of that behaviour. Its first output line is
+'' `erase arm: driver as shipped (CS held through the CMD38 busy poll)` (the dry run prints
+'' `erase arm: driver as shipped (dry run: nothing is erased)`). The command, from tools/:
 ''
 ''     ./run_test.sh ../diagnostic-tests/SD_erase_busy_probe.spin2 -t 220
-''     ./run_test.sh ../diagnostic-tests/SD_erase_busy_probe.spin2 -D ERASE_HOLD_CS -t 220
 ''
-'' As shipped, the prediction is that the first CMD13 after the erase reads busy ($00) and that reads
-'' recover later (`RESULT: prediction holds:`). With the arm, debugEraseBlock() returns only after the
-'' busy ended, so the first CMD13 reads $FF and the raw read of the seeded sector succeeds at once
-'' (`RESULT: idle on return:`). The arm refutes the candidate cause if the first CMD13 after the erase
-'' still reads $00 or the raw read still fails; it supports it if the shipped run reads busy and the
-'' arm run reads idle on return.
+'' The expected result is that the first CMD13 after the erase reads $FF and the raw read of the
+'' seeded sector succeeds at once (`RESULT: idle on return:`). A first CMD13 that reads $00
+'' (`RESULT: prediction holds:`), or a read that fails with -3 after an idle first CMD13
+'' (`RESULT: prediction REFUTED:`), means the erase returned early or the card is in a state the
+'' CS hold does not cover. THE VERDICT PHRASES below say what each phrase requires.
 ''
 '' THE NO-WIRE ARM, -D ERASE_NO_WIRE. The build starts no bus recorder on any path (no arm, trigger,
 '' freeze or wire decode) and prints one line per skipped capture, `[iter N] idle bus capture skipped:
@@ -90,7 +85,7 @@
 ''   `[iter N] byte 0: $XX xN ...` (the histogram), then `[iter N] the worker wrote N sector(s) between the
 ''       idle CMD13 and the erase` or `no sector write by the worker ...` (the idle-writes line),
 ''   `[iter N] read after the card read idle (raw read of the seeded sector): status N/NAME[; ...]`
-''   `[iter N] RESULT: erase arm: shipped|CS held; erase status N/NAME in N us; first CMD13 after the
+''   `[iter N] RESULT: erase arm: driver as shipped; erase status N/NAME in N us; first CMD13 after the
 ''       erase: byte 0 $XX, answered 1; ms to idle N; read right after the erase: status N/NAME; read
 ''       after the card read idle: status N/NAME|not attempted`
 ''
@@ -112,16 +107,16 @@
 '' block, plus the filesystem metadata writes that the mounted session (mount(), the dirty flag and
 '' unmount()) makes on the regression card, as THE FULL RUN MOUNTS THE FILESYSTEM describes.
 ''
-'' THE ARM'S LIMIT. With -D ERASE_HOLD_CS the driver's busy poll still ends at the first $FF it reads
-'' with CS held. A card that sends $FF before its busy begins would still return early. The printed
-'' erase duration and the first CMD13's byte 0 show whether that happened.
+'' THE POLL'S LIMIT. The driver's busy poll ends at the first $FF it reads with CS held. A card that
+'' sent $FF before its busy begins would still return early. The printed erase duration and the
+'' first CMD13's byte 0 show whether that happened.
 ''
-'' The arm composes with ERASE_HOLD_CS and with ERASE_DRY_RUN. The dry run in this build takes
-'' `idle readings (driver only)`, not idle proofs, has no read test, and with ERASE_HOLD_CS prints
-'' `erase arm: CS held (dry run: nothing is erased)`. The commands, from tools/:
+'' The no-wire arm composes with ERASE_DRY_RUN. The dry run in this build takes
+'' `idle readings (driver only)`, not idle proofs, has no read test, and prints the same dry-run
+'' arm line as the wire build. The commands, from tools/:
 ''
 ''     ./run_test.sh ../diagnostic-tests/SD_erase_busy_probe.spin2 -D ERASE_NO_WIRE -t 220
-''     ./run_test.sh ../diagnostic-tests/SD_erase_busy_probe.spin2 -D ERASE_NO_WIRE -D ERASE_HOLD_CS -t 220
+''     ./run_test.sh ../diagnostic-tests/SD_erase_busy_probe.spin2 -D ERASE_NO_WIRE -D ERASE_DRY_RUN -t 60
 ''
 '' THE FULL RUN, after the dry run held:
 ''
@@ -139,16 +134,18 @@
 '' WHAT IT DOES
 ''
 '' debugEraseBlock() sends CMD32, CMD33 and CMD38, then clocks the bus until a byte reads $FF and
-'' returns. The driver raises CS after CMD38's R1 (CMD38 is not one of the commands cmd() leaves
-'' selected), so that clocking runs with the card deselected. The SD Physical Layer spec says of a
-'' busy card that is deselected during write programming that it releases DataOut and goes on
+'' returns. cmd() leaves CS low after CMD38's R1, so that clocking runs with the card selected,
+'' and the driver raises CS only when the poll ends. The SD Physical Layer spec says of a busy
+'' card that is deselected during write programming that it releases DataOut and goes on
 '' programming, and that a card reselected before it finishes forces DataOut low and rejects all
 '' commands (7.2.4, Part1PhysicalLayer.txt :27717-27719). For erase it says the card holds DataOut
-'' low while it is busy (7.2.5, :27724-27728) and says nothing about a deselected one. So what MISO
-'' reads during the deselected clocks is up to the board, and the driver puts no pull-up on that pin. If a byte reads $FF at once, busy or not, the erase may
-'' still be running when the call returns, and the next command that selects the card meets a card
-'' that drives DataOut low and rejects commands. This program measures that against the driver as
-'' it is, and decodes MISO over the CMD38 busy-loop clocks to show what the bus did there.
+'' low while it is busy (7.2.5, :27724-27728) and says nothing about a deselected one. A poll with
+'' the card deselected would read what the board's MISO lane gives, and a byte that reads $FF at
+'' once, busy or not, would let the call return while the erase is still running; the next command
+'' that selects the card would then meet a card that drives DataOut low and rejects commands.
+'' With CS held the poll reads the card's own DataOut, $00 until the erase ends. This program
+'' measures that against the driver as it is, and decodes MISO over the CMD38 busy-poll clocks to
+'' show what the bus did there.
 ''
 '' THE FULL RUN MOUNTS THE FILESYSTEM, because the driver refuses debugEraseBlock() with E_NOT_MOUNTED
 '' unless a filesystem is mounted. It starts in RAW mode (initCardOnly()) and reads the CID, the erase
@@ -201,7 +198,7 @@
 ''               what the SCR says erased data reads as, and what the sector holds
 ''   6. wire     decode the frozen recorder's newest CS fall (the first CMD13 after the erase), print
 ''               MISO's level across its first byte, compare the whole frame with the driver's
-''               capture, and decode the CMD38 transaction and the deselected clocks before it.
+''               capture, and decode the CMD38 transaction (busy poll included) and the clocks after its CS rise.
 ''               When that CMD13 got no answer it held CS low for up to 100 ms, so its CS fall has
 ''               left the 1.5 ms ring: the wire is then not compared, and a line says so (this is
 ''               a result, not a fault). The iteration's RESULT line is printed after this step.
@@ -211,7 +208,9 @@
 ''
 '' THE PREDICTION UNDER TEST (printed at the start): after debugEraseBlock() returns the card is
 '' busy. The first CMD13's byte 0 is $00 for a time, then $FF, and the raw read after it
-'' succeeds. It is refuted by $FF at once while reads still fail with -3.
+'' succeeds. The driver holds CS through the busy poll, so the expected run refutes it with
+'' `RESULT: idle on return:` (the first CMD13 reads $FF and the read succeeds). The prediction
+'' holding again is a regression of the CS hold.
 ''
 '' Every driver status the probe prints carries its name beside the number: `-20/E_NOT_MOUNTED`,
 '' `0/SUCCESS`; a value the driver does not define reads `<number>/unknown code`.
@@ -222,14 +221,19 @@
 '' `; wire: not compared (<why>)`. A disagreement does not drop the RESULT: the instrument verdict
 '' goes BROKEN as well. Each iteration's RESULT line is one of:
 ''
+''   `RESULT: idle on return:` only when the first post-erase CMD13 was answered with byte 0
+''       exactly $FF and the raw read of the seeded sector returned SUCCESS. It is the EXPECTED
+''       result of the full run: the driver holds CS through the CMD38 busy poll, so
+''       debugEraseBlock() returns only after the card's busy ended. The run goes on to its next
+''       iteration.
 ''   `RESULT: prediction holds:` only when the first post-erase CMD13 was answered with byte 0
 ''       exactly $00, a later answered CMD13 read $FF, and the raw read of the seeded sector
-''       returned SUCCESS.
+''       returned SUCCESS. It means debugEraseBlock() returned while the card was still busy: a
+''       regression of the CS hold.
 ''   `RESULT: prediction REFUTED:` only when the first post-erase CMD13 was answered with byte 0
-''       exactly $FF and the raw read failed with exactly E_BAD_RESPONSE (-3).
-''   `RESULT: idle on return:` only when the first post-erase CMD13 was answered with byte 0
-''       exactly $FF and the raw read of the seeded sector returned SUCCESS. It is what the
-''       -D ERASE_HOLD_CS arm is expected to give; the run goes on to its next iteration.
+''       exactly $FF and the raw read failed with exactly E_BAD_RESPONSE (-3). It means the
+''       card was not busy on return and still failed the read: not the early return the CS
+''       hold fixes, and a fault to look into on its own.
 ''   `RESULT: inconclusive:` for every other combination, with every value: the first byte 0 and
 ''       whether it was answered, pre[0..5], the ms to idle (-1 when none) and the read status.
 ''       When no poll in the window got an answer the line before it says `no poll got an answer`,
@@ -315,9 +319,11 @@
 '' WHAT THE CMD38 CLOCKS SHOW. The frozen ring usually holds the CMD38 transaction too. The probe
 '' takes the newest CS rise before the CMD13's fall as CMD38's, the CS fall before it as CMD38's
 '' start, and decodes both: the CS-low bytes (a pre-select byte, the six frame bytes, the R1
-'' polls) and the deselected clocks after the rise (the busy loop's bytes, then testCMD13's own two
-'' dummy bytes). It prints MISO at S1 for each, how many of the deselected bytes read $FF and
-'' $00, and debugEraseBlock()'s duration. If the ring does not hold that transaction (an erase long
+'' polls, then the busy poll's bytes, all with CS low) and the clocks after the rise (testCMD13's own
+'' two dummy bytes, because the driver raises CS only when its poll ends). It prints MISO at S1 for
+'' each, how many of the bytes after the rise read $FF and $00, and debugEraseBlock()'s duration.
+'' A CMD38 transaction that ran with CS low shows $00 bytes in its busy poll (up to the first
+'' $FF, the byte the poll ended on) and a CS rise right after it. If the ring does not hold that transaction (an erase long
 '' enough to push it out, or a segment break) it says so and prints what is held.
 ''
 '' THE ERASE BLOCK. debugEraseBlock() erases eraseBlockSectors() sectors from the sector it is
@@ -460,13 +466,6 @@ CON
      DRY_RUN_ARM = 0
 #endif
 
-     ' The experiment arm (-D ERASE_HOLD_CS): the driver keeps CS low through the CMD38 busy poll
-#ifdef ERASE_HOLD_CS
-     HOLD_CS_ARM = 1
-#else
-     HOLD_CS_ARM = 0
-#endif
-
      ' A CMD13 frame as the probe compares it: the six command bytes (the driver's pre-capture)
      ' then the eight bytes clocked after them (the driver's capture)
      FRAME_PRE_BYTES = 6
@@ -525,9 +524,6 @@ CON
 #define SD_INCLUDE_TEST_HOOKS
 #define SD_INCLUDE_STACK_CHECK
 #define BUS_RECORDER
-#ifdef ERASE_HOLD_CS
-#define SD_TEST_ERASE_HOLD_CS
-#endif
 #elseifdef __FLEXSPIN__
 #define SD_INCLUDE_ALL
 #define SD_INCLUDE_TEST_HOOKS
@@ -537,18 +533,11 @@ CON
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #define BUS_RECORDER
 #pragma exportdef BUS_RECORDER
-#ifdef ERASE_HOLD_CS
-#define SD_TEST_ERASE_HOLD_CS
-#pragma exportdef SD_TEST_ERASE_HOLD_CS
-#endif
 #else
 #pragma exportdef SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #pragma exportdef BUS_RECORDER
-#ifdef ERASE_HOLD_CS
-#pragma exportdef SD_TEST_ERASE_HOLD_CS
-#endif
 #endif
 
 OBJ
@@ -633,7 +622,7 @@ wireBase        LONG    0                                                       
 wireHold        LONG    0                                                       ' samples held
 wireLastEdge    LONG    -1                                                      ' held sample index of the last SCK rising edge of the frame decode, -1 if none
 
-' The same three points for the CMD38 transaction and the deselected clocks after it
+' The same three points for the CMD38 transaction and the clocks after its CS rise
 auxMisoM        BYTE    0[WIRE_MAX]
 auxMiso         BYTE    0[WIRE_MAX]
 auxMisoP        BYTE    0[WIRE_MAX]
@@ -666,7 +655,7 @@ DAT { text held outside debug() }
 ' debug format table; the reasons an instrument is called broken; and the reasons a run stops.
     cBannerRule         BYTE    "==============================================", 0
     cBannerTitle        BYTE    "  SD Card Driver - Erase Busy Probe", 0
-    cPrediction         BYTE    "  predicts: after debugEraseBlock() returns the card is busy: the first CMD13's byte 0 is $00 for a time, then $FF, and the raw read of the seeded sector after that succeeds; refuted by $FF at once while the read still fails with -3", 0
+    cPrediction         BYTE    "  tests: the driver holds CS through the CMD38 busy poll, so after debugEraseBlock() returns the card is idle: the first CMD13's byte 0 is $FF and the raw read of the seeded sector succeeds (RESULT: idle on return); byte 0 $00 at first (RESULT: prediction holds) means the erase returned early", 0
     cInitFail           BYTE    "ERROR: Could not initialize the SD card!", 0
     cNeverTouch         BYTE    "  this card is never written or erased: the probe writes and erases, so it stops here and reads nothing more of the card", 0
     cNoMonitor          BYTE    "  no wire view: the bus monitor watches the Edge module socket only", 0
@@ -689,17 +678,15 @@ DAT { text held outside debug() }
     cDryBanner          BYTE    "  DRY RUN: nothing is seeded, written or erased; only the idle CMD13 proof runs", 0
 #endif
     cDryNoMount         BYTE    "  dry run: the filesystem is not mounted, because a mounted session rewrites the FSInfo sector (the idle flush and unmount() both do, when the free count is known); the driver has no getter for its mode, so none is printed", 0
-    cArmHold            BYTE    "erase arm: CS held through the CMD38 busy poll (test-only experiment arm)", 0
-    cArmShipped         BYTE    "erase arm: driver as shipped", 0
-#ifdef ERASE_HOLD_CS
 #ifdef ERASE_DRY_RUN
-    cArmHoldDry         BYTE    "erase arm: CS held (dry run: nothing is erased)", 0
-#endif
+    cArmDry             BYTE    "erase arm: driver as shipped (dry run: nothing is erased)", 0
+#else
+    cArmShipped         BYTE    "erase arm: driver as shipped (CS held through the CMD38 busy poll)", 0
 #endif
     cNoCompare          BYTE    "  [wire] the first CMD13 after the erase got no answer: it held CS low for up to 100 ms, so its CS fall has left the 1.5 ms ring and the wire is not compared", 0
     cEraseFailWire      BYTE    "  [wire] the erase failed: the view below is of whatever transaction precedes the CMD13 in the ring, which need not be CMD38 (MOSI byte 1 names it); this frame is not counted as a post-erase frame", 0
     cNoCmd38            BYTE    "  [wire] the CS rise before the CMD13 (CMD38's, after a completed erase) is not in the held window (the transaction outlasted the ring, or is in an older segment)", 0
-    cNoCmd38Start       BYTE    "  [wire] the CS fall of the transaction before the CMD13 is not in the held window; only the deselected clocks after its CS rise are decoded", 0
+    cNoCmd38Start       BYTE    "  [wire] the CS fall of the transaction before the CMD13 is not in the held window; only the clocks after its CS rise are decoded", 0
     cWhyNoAnswerWire    BYTE    "the first CMD13 got no answer, so its CS fall left the ring", 0
     cVerdictOk          BYTE    "  instrument ok: idle byte $FF, an idle frame with both levels on MISO agreed with the driver on all 14 bytes, and ", 0
     cVerdictOkIdle      BYTE    "  instrument ok on the idle frame; no post-erase frame was compared (idle byte $FF, both levels on MISO, wire and driver agreed on 14 bytes)", 0
@@ -814,11 +801,6 @@ PRI runSuiteBody() | status
     utils.showSubTestResults()
     suite_done := 1
 
-#ifdef ERASE_HOLD_CS
-#ifdef ERASE_DRY_RUN
-#define ARM_HELD_DRY
-#endif
-#endif
 PRI runProbe() | status, cardIdx, iter, bContinue
 ' Initialize raw, identify the card, refuse a card that must never be written, read its erase
 ' geometry, choose the erase block, mount the filesystem (full run only: the erase hook is
@@ -835,10 +817,10 @@ PRI runProbe() | status, cardIdx, iter, bContinue
     debug(zstr_(@cPrediction))
     debug(zstr_(@cBannerRule))
     lbReset()
-#ifdef ARM_HELD_DRY
-    lbStr(@cArmHoldDry)
+#ifdef ERASE_DRY_RUN
+    lbStr(@cArmDry)
 #else
-    lbStr((HOLD_CS_ARM) ? @cArmHold : @cArmShipped)
+    lbStr(@cArmShipped)
 #endif
     lbFlush()
 
@@ -2004,9 +1986,9 @@ PRI lbWire(wireKind, pWhy)
 
 #ifdef ERASE_NO_WIRE
 PRI lbArmName()
-' Append `erase arm: shipped` or `erase arm: CS held`.
+' Append `erase arm: driver as shipped`.
 
-    lbStr((HOLD_CS_ARM) ? @"erase arm: CS held" : @"erase arm: shipped")
+    lbStr(@"erase arm: driver as shipped")
 
 PRI lbArm()
 ' Append the erase arm as the clause that ends a RESULT line.
@@ -2113,7 +2095,7 @@ PRI printFrameRows(pPre, pCap, nBad) | idx, drv
     lbFlush()
 
 PRI showEraseClocks(eraseUs, bErased) | jr, j38, idx, r1Idx, nShow, pTx
-' Decode and print the transaction before the CMD13 and the deselected clocks after its CS rise,
+' Decode and print the transaction before the CMD13 and the clocks after its CS rise,
 ' from the frozen ring, found relative to the CMD13 whose CS fall wireView() located. After a
 ' completed erase that transaction is CMD38 and is labelled so; after a failed erase it is
 ' labelled only as the transaction before the CMD13, and MOSI byte 1 says what it is. Says so when
@@ -2136,7 +2118,7 @@ PRI showEraseClocks(eraseUs, bErased) | jr, j38, idx, r1Idx, nShow, pTx
     if jr < 0
         debug(zstr_(@cNoCmd38))
         decodeFrom(0, wireJ0 - 1, wireBase, true, false)
-        debug("  [wire] held deselected clocks from the window's start (byte alignment unknown): ", udec_(dcEdges), " rising edges, MISO high at S1 on ", udec_(dcHigh), "; debugEraseBlock() took ", udec_(eraseUs), " us")
+        debug("  [wire] held clocks from the window's start (byte alignment unknown; CS is low through the busy poll, so they are the busy poll's when the window starts inside it): ", udec_(dcEdges), " rising edges, MISO high at S1 on ", udec_(dcHigh), "; debugEraseBlock() took ", udec_(eraseUs), " us")
         return
 
     j38 := findCsEdge(wireBase, jr - 1, false)
@@ -2151,7 +2133,7 @@ PRI showEraseClocks(eraseUs, bErased) | jr, j38, idx, r1Idx, nShow, pTx
         lbReset()
         lbStr(@"  [wire] ")
         lbStr(pTx)
-        lbStr(@" with CS low: ")
+        lbStr(@" with CS low (its busy poll included): ")
         lbDec(dcBytes)
         lbStr(@" bytes; MOSI byte 1 ")
         lbHex(auxMosi[1], 2)
@@ -2168,9 +2150,9 @@ PRI showEraseClocks(eraseUs, bErased) | jr, j38, idx, r1Idx, nShow, pTx
     decodeFrom(jr, wireJ0 - 1, wireBase, true, false)
     nShow := dcBytes <# WIRE_MAX
     lbReset()
-    lbStr(@"  [wire] deselected clocks after ")
+    lbStr(@"  [wire] clocks between ")
     lbStr(pTx)
-    lbStr(@"'s CS rise: ")
+    lbStr(@"'s CS rise and the CMD13's CS fall: ")
     lbDec(dcEdges)
     lbStr(@" rising edges = ")
     lbDec(dcBytes)
@@ -2180,7 +2162,7 @@ PRI showEraseClocks(eraseUs, bErased) | jr, j38, idx, r1Idx, nShow, pTx
     lbDec(dcBytes00)
     lbFlush()
     lbReset()
-    lbStr(@"  [wire] MISO @S1 over the deselected bytes (first ")
+    lbStr(@"  [wire] MISO @S1 over the bytes after the CS rise (first ")
     lbDec(nShow)
     lbStr(@"):")
     lbAuxBytes(nShow)
