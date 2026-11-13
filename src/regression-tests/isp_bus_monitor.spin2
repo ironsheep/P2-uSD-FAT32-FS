@@ -9,7 +9,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... OCT 2026
-''   Updated.... 29 OCT 2026
+''   Updated.... 12 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -76,7 +76,7 @@
 ''     - An edge on the CS lane or the SCK lane (selectable events SE1, SE2) opens a SEGMENT:
 ''       WRFAST at the next free 64-byte boundary, FBLOCK for the whole ring, XINIT with the
 ''       perpetual count.
-''     - Every edge seen while it is open records the FIFO pointer and GETCT as the last
+''     - Every edge seen while it is open records the write position and GETCT as the last
 ''       activity. REC_QUIET_CLKS with no edge closes it: XSTOP, and the next segment starts
 ''       REC_MARGIN bytes past the last activity, so idle time costs the ring only the margin.
 ''     - freeze() closes the open segment, flushes the FIFO, releases the lanes and sets
@@ -85,9 +85,38 @@
 ''   Each closed segment is one REC_SEG_LONGS entry {startPtr, startCT, lastPtr, lastCT} in a
 ''   table of REC_SEG_MAX entries, indexed by the closed-segment count modulo REC_SEG_MAX.
 ''   CTL_SEGS is that count; CTL_STOPPTR and CTL_STOPCT say where and when the streamer last
-''   stopped. A segment's data runs from startPtr to lastPtr + REC_MARGIN (to CTL_STOPPTR for
-''   the segment the freeze closed), wrapping at the ring's end. Sample k of a segment was
-''   taken about 2k sysclks after startCT.
+''   stopped, and CTL_STOPLEN how many samples that segment wrote, from its startPtr to
+''   CTL_STOPPTR, saturating at $FFFF_FFFF. A segment's data runs from startPtr to lastPtr +
+''   REC_MARGIN (to CTL_STOPPTR for the newest segment), wrapping at the ring's end; the ring
+''   holds the newest CTL_STOPLEN of them, at most REC_RING_BYTES, ending just before
+''   CTL_STOPPTR. Sample k of a segment was taken about 2k sysclks after startCT.
+''
+''   Every pointer the recorder publishes -- startPtr, lastPtr, CTL_STOPPTR -- is an address
+''   inside the ring, REC_RING up to but not including REC_RING + REC_RING_BYTES, whatever the
+''   segment's length: the address the next sample would have been written to. CTL_STOPPTR is
+''   0 only while no segment has closed.
+''
+''   Where the positions come from. GETPTR on a write FIFO is not an address inside the ring:
+''   it is the hub address the stream would have reached had FBLOCK not wrapped it, modulo
+''   2^20, while the samples themselves do wrap into the ring. No GETPTR value is therefore
+''   published. The cog reads GETPTR once before XINIT and again at every edge and at the stop;
+''   the difference of two readings, modulo 2^20, is exactly the bytes written between them,
+''   provided fewer than 2^20 were. Two readings are never further apart than REC_QUIET_CLKS
+''   plus one pass of the loop, REC_QUIET_CLKS / 2 bytes and a few more, which is far below
+''   both 2^20 and REC_RING_BYTES at any clock the P2 runs at. Each difference advances a ring
+''   offset, folded with one CMPSUB, and the saturating sample count. At the close both
+''   offsets are reduced modulo the ring length with QDIV before they become addresses, so a
+''   published pointer lies inside the ring whatever the readings were.
+''
+''   Where the next segment opens. Its offset is the last activity's offset plus REC_MARGIN,
+''   rounded up to 64, less one ring length if it reaches the ring length. For an offset below
+''   the ring length R, with R a multiple of 64 and at least 192, the result is a multiple of
+''   64 below R, so WRFAST starts on a block boundary inside the ring and the block count to
+''   the ring's end is 1..REC_RING_BLOCKS, never 0.
+''
+''   The CT stamps are times, and no position is derived from them. The start stamp trails
+''   XINIT by 2 sysclks and the stop stamp trails XSTOP by 10 on either close path (XSTOP, MOV,
+''   JMP, GETPTR), so (stopCT - startCT) / 2 exceeds the samples written by about 3.
 ''
 ''   The ring, the table, the control block and a note block for the caller sit at fixed
 ''   addresses in free hub (REC_*), below the debugger's 16 KB at the top and far above the
@@ -96,12 +125,14 @@
 ''
 ''       arm(REC_RING, REC_RING_BYTES, REC_SEGS, REC_CTL)   trigger()   ...   freeze()
 ''
-''   What the restart costs: the first sample of a segment is taken about 14 to 27 sysclks after
+''   What the restart costs: the first sample of a segment is taken about 16 to 29 sysclks after
 ''   its opening edge sets the event flag -- up to 10 for the poll loop to reach the flag, then
-''   the POLLSEs, the JMP, WRFAST, FBLOCK and XINIT, then the first NCO rollover -- and about 45
-''   when the edge lands in the one pass in REC_FREEZE_POLLS that also reads the freeze flag.
-''   That is one to two SCK periods at 25 MHz. The pin-to-event delay is not documented in P2KB
-''   and is not counted.
+''   the POLLSEs, the JMP, WRFAST, FBLOCK, GETPTR and XINIT, then the first NCO rollover -- and
+''   about 47 when the edge lands in the one pass in REC_FREEZE_POLLS that also reads the freeze
+''   flag. That is one to two SCK periods at 25 MHz. A segment's close takes about 150 sysclks
+''   (two QDIVs and the table writes) before the poll resumes; an edge in that time opens the
+''   next segment that much later. The pin-to-event delay is not documented in P2KB and is not
+''   counted.
 ''
 ''   What the quiet threshold costs: the streamer runs on through the REC_QUIET_CLKS of silence
 ''   that close a segment, so the REC_QUIET_CLKS / 2 bytes past the newest segment's margin
@@ -305,12 +336,14 @@ CON ' ---- Control block, shared with the capture cog ----
     CTL_MODE     = 7
     CTL_REDUCE   = 8
 #ifdef BUS_RECORDER
-    ' The recorder's own fields. CTL_SEGS, CTL_STOPPTR and CTL_STOPCT are consecutive because
-    ' the cog writes them with one SETQ block write. T0 is the trigger, T1 the freeze.
+    ' The recorder's own fields. CTL_SEGS, CTL_STOPPTR, CTL_STOPCT and CTL_STOPLEN are
+    ' consecutive because the cog writes them with one SETQ block write. T0 is the trigger, T1
+    ' the freeze.
     CTL_FREEZE   = 9                            ' set non-zero by freeze()
     CTL_SEGS     = 10                           ' segments closed so far (the table's index)
-    CTL_STOPPTR  = 11                           ' FIFO pointer where the streamer last stopped
+    CTL_STOPPTR  = 11                           ' ring address after the newest sample, where the streamer last stopped
     CTL_STOPCT   = 12                           ' GETCT at that stop
+    CTL_STOPLEN  = 13                           ' samples that segment wrote, saturating at $FFFF_FFFF
     CTL_LONGS    = 16
 #else
     CTL_LONGS    = 9
@@ -367,7 +400,9 @@ CON ' ---- The recorder (BUS_RECORDER): rate, segmenting, and where it lives in 
 
     ' A segment closes after this long with no edge on CS or SCK. Longer than any gap inside one
     ' of the driver's transactions; every closed segment leaves REC_QUIET_CLKS / 2 bytes of idle
-    ' ahead of the write position (THE RECORDER above).
+    ' ahead of the write position (THE RECORDER above). It also bounds the bytes between two
+    ' GETPTR readings, which one CMPSUB folds into the ring only while REC_QUIET_CLKS / 2 is
+    ' below REC_RING_BYTES: true for any MON_CLKFREQ under 980 MHz.
     REC_QUIET_CLKS   = MON_CLKFREQ / 2_000      ' 500 us
     REC_MARGIN       = 128                      ' bytes of idle kept after a segment's last edge,
                                                 '  more than the FIFO's 19 longs, so a FIFO pointer
@@ -416,12 +451,13 @@ DAT ' ---- launch record ----
     msgCogBusy     BYTE "  *** COGSPIN on a fixed id STOPS a cog already running there, so this build", 13, 10
                    BYTE "  *** will not take the capture cog's id from whatever owns it. Nothing was", 13, 10
                    BYTE "  *** captured. Find what started a cog on that id before re-running. ***", 0
-#ifdef BUS_RECORDER
-    ' Padding, and nothing else. The recorder is smaller than the one-shot it replaces; this
-    ' makes up the difference so the image keeps the one-shot build's size, and with it the
-    ' address of everything after it. Edit anything in a BUS_RECORDER section of this file and
-    ' re-size it from the build map.
-    recPad         BYTE 0[33]
+#ifndef BUS_RECORDER
+    ' Padding, and nothing else. The one-shot build is smaller than the recorder that replaces
+    ' it in a BUS_RECORDER build; this makes up the difference so both builds of this object
+    ' are one size, and everything after it sits at one address in either. Edit anything in a
+    ' section of this file that only one of the two builds assembles and re-size it from the
+    ' build maps of both.
+    oneShotPad     BYTE 0[63]
 #endif
 
 
@@ -589,30 +625,37 @@ PRI fillCapStack() | idx
 
 
 #ifdef BUS_RECORDER
-PRI captureCog(pRing, ringBytes, pSegs, pCtl) | mode, ringEnd, nextBlocks, entry, tmp, nextPtr, startCT, lastPtr, lastCT, segCount, stopPtr, stopCT
+PRI captureCog(pRing, ringBytes, pSegs, pCtl) | mode, nextBlocks, entry, tmp, nextPtr, startCT, lastPtr, lastCT, segCount, stopPtr, stopCT, stopLen
 ' Runs in its own cog: the recorder (THE RECORDER above). Everything after ORG is cogexec, so the
 ' FIFO is the cog's own, and nothing else runs on this cog until END: the Spin2 interpreter is
 ' suspended inside the block and the cog is outside DEBUG_COGS, so no debug interrupt can take
 ' it. SE1 and SE2 are therefore this block's alone.
 '
 ' Sequence: [neighbour layout: configure monitors] -> trigger poll -> SETXFRQ, SETSE1/SETSE2 ->
-' QUIET (poll the events) <-> OPEN (stream, track the last edge) ... freeze -> close -> flush ->
-' [neighbour layout: reset monitors] -> done.
+' QUIET (poll the events) <-> OPEN (stream, track the write position at each edge) ... freeze ->
+' close -> flush -> [neighbour layout: reset monitors] -> done.
 '
 ' The locals are declared in an order the block writes rely on: nextPtr, startCT, lastPtr,
-' lastCT are one table entry (SETQ #3), and segCount, stopPtr, stopCT are CTL_SEGS..CTL_STOPCT
-' (SETQ #2). The first 16 long variables sit in $1E0..$1EF in declaration order
-' (p2kbSpin2InlinePasm). PR0..PR5 carry the rest (p2kbPasm2PrRegisters):
+' lastCT are one table entry (SETQ #3), and segCount, stopPtr, stopCT, stopLen are
+' CTL_SEGS..CTL_STOPLEN (SETQ #3). The first 16 long variables sit in $1E0..$1EF in declaration
+' order (p2kbSpin2InlinePasm), and these are exactly 16. PR0..PR7 carry the rest
+' (p2kbPasm2PrRegisters):
 '
-'   PR0  the ring in 64-byte blocks     PR3  REC_QUIET_CLKS
-'   PR1  address of CTL_FREEZE          PR4  poll countdown; then 1 when the freeze closed it
-'   PR2  address of CTL_STAGE           PR5  scratch hub address
+'   PR0  the ring in 64-byte blocks     PR4  poll countdown; then 1 when the freeze closed it
+'   PR1  address of CTL_FREEZE          PR5  scratch hub address
+'   PR2  address of CTL_STAGE           PR6  ring offset of the write position at the last reading
+'   PR3  REC_QUIET_CLKS                 PR7  GETPTR at the last reading
 '
 ' A segment opens with WRFAST at nextPtr for the blocks left to the ring's end and FBLOCK for the
 ' whole ring, so every wrap after the first restarts at the ring base (p2kbArchFifo,
 ' circular_buffer). The count is $FFFF, so the streamer runs until XSTOP. WRFAST waits for the
 ' previous segment's FIFO data to reach hub before it starts (p2kbPasm2Wrfast), and RDFAST at the
 ' end does the same for the last one.
+'
+' Positions are tracked as ring offsets, never taken from GETPTR (THE RECORDER above, where the
+' positions come from). A reading is GETPTR then GETCT; its advance over the previous reading is
+' SUB then ZEROX #19 (modulo 2^20), which moves PR6 (one CMPSUB keeps it below the ring length)
+' and stopLen (saturating), and PR7 becomes the new reading.
 
     ORG
               MOV       tmp, pCtl
@@ -621,8 +664,6 @@ PRI captureCog(pRing, ringBytes, pSegs, pCtl) | mode, ringEnd, nextBlocks, entry
               OR        mode, ##CAP_PERPETUAL   '  one command that never expires
               MOV       PR0, ringBytes
               SHR       PR0, #6                 '  the whole ring, in 64-byte blocks
-              MOV       ringEnd, pRing
-              ADD       ringEnd, ringBytes
               MOV       nextPtr, pRing          '  the first segment opens at the ring base
               MOV       nextBlocks, PR0
               MOV       PR1, pCtl
@@ -666,40 +707,25 @@ PRI captureCog(pRing, ringBytes, pSegs, pCtl) | mode, ringEnd, nextBlocks, entry
               TJZ       tmp, #.qarm
               JMP       #.finish                '  frozen with no segment open
 
-              '  OPEN. Nothing between the poll and XINIT but the FIFO setup: nextPtr and
-              '  nextBlocks were worked out when the last segment closed.
-.open         WRFAST    nextBlocks, nextPtr     '  to the ring's end, then...
-              FBLOCK    PR0, pRing              '  ...the whole ring at every wrap
-              XINIT     mode, #0                '  <<< A SEGMENT OPENS HERE
-              GETCT     startCT                 '  stamp FIRST: a few clocks after XINIT
-              MOV       lastCT, startCT
-              MOV       lastPtr, nextPtr
-              WRLONG    #STAGE_REC_OPEN, PR2
-
-              '  ACTIVE. Each edge moves the last-activity pointer and time. The freeze flag is
-              '  read on every pass, so a bus that never goes quiet can still be frozen.
-.active       RDLONG    tmp, PR1
-              TJNZ      tmp, #.freeze
-              POLLSE1                    wc
-    if_nc     POLLSE2                    wc
-    if_c      GETPTR    lastPtr                 '  where the streamer is writing now
-    if_c      GETCT     lastCT
-    if_c      JMP       #.active
-              GETCT     tmp
-              SUB       tmp, lastCT             '  sysclks since the last edge, wrap-safe
-              CMP       tmp, PR3         wc
-    if_c      JMP       #.active
-              XSTOP                             '  REC_QUIET_CLKS of silence: close it
-              MOV       PR4, #0                 '  0: closed by silence, recording goes on
-              JMP       #.close
-
-.freeze       XSTOP
-              GETPTR    lastPtr                 '  everything up to the freeze is kept
-              GETCT     lastCT
-              MOV       PR4, #1                 '  1: closed by the freeze
-
-.close        GETPTR    stopPtr                 '  where the streamer stopped writing
+              '  CLOSE, from either path below, both of which take 10 sysclks from XSTOP to the
+              '  stop stamp. The streamer has stopped: the last reading gives the stop position.
+.close        GETPTR    tmp                     '  where the streamer stopped writing
               GETCT     stopCT
+              SUB       tmp, PR7
+              ZEROX     tmp, #19                '  bytes written since the last reading
+              ADD       stopLen, tmp     wc
+    if_c      NEG       stopLen, #1             '  saturate at $FFFF_FFFF
+              MOV       lastPtr, PR6            '  the last edge's offset
+              ADD       PR6, tmp                '  the stop's offset
+              TJZ       PR4, #.fold
+              MOV       lastPtr, PR6            '  frozen: everything up to the freeze is kept
+              MOV       lastCT, stopCT
+.fold         QDIV      lastPtr, ringBytes      '  both offsets modulo the ring length, so the
+              GETQY     lastPtr                 '  addresses below are inside the ring whatever
+              QDIV      PR6, ringBytes          '  the readings were
+              GETQY     stopPtr
+              ADD       lastPtr, pRing
+              ADD       stopPtr, pRing
               MOV       entry, segCount
               AND       entry, ##REC_SEG_MAX - 1
               SHL       entry, #4               '  REC_SEG_LONGS longs per entry
@@ -709,21 +735,69 @@ PRI captureCog(pRing, ringBytes, pSegs, pCtl) | mode, ringEnd, nextBlocks, entry
               ADD       segCount, #1
               MOV       PR5, pCtl
               ADD       PR5, #CTLB_SEGS
-              SETQ      #2
-              WRLONG    segCount, PR5           '  CTL_SEGS, CTL_STOPPTR, CTL_STOPCT
+              SETQ      #3
+              WRLONG    segCount, PR5           '  CTL_SEGS, CTL_STOPPTR, CTL_STOPCT, CTL_STOPLEN
               TJNZ      PR4, #.finish
 
               '  The next segment starts REC_MARGIN past the last edge, on a 64-byte boundary
-              '  (WRFAST's start), wrapped into the ring, and runs to the ring's end.
+              '  (WRFAST's start), wrapped into the ring, and runs to the ring's end. As an
+              '  offset: lastPtr - pRing is below the ring length R; plus REC_MARGIN + 63 and
+              '  rounded down to 64 it is at most R + 128, and one CMPSUB leaves a multiple of 64
+              '  below R (THE RECORDER above, where the next segment opens).
               MOV       nextPtr, lastPtr
+              SUB       nextPtr, pRing
               ADD       nextPtr, #REC_MARGIN + 63
               ANDN      nextPtr, #63
-              CMP       nextPtr, ringEnd  wc
-    if_nc     SUB       nextPtr, ringBytes
-              MOV       nextBlocks, ringEnd
+              CMPSUB    nextPtr, ringBytes
+              MOV       nextBlocks, ringBytes
               SUB       nextBlocks, nextPtr
               SHR       nextBlocks, #6          '  1..REC_RING_BLOCKS, never 0 (0 means 16384)
+              ADD       nextPtr, pRing
               JMP       #.quiet
+
+              '  OPEN. Nothing between the poll and XINIT but the FIFO setup: nextPtr and
+              '  nextBlocks were worked out when the last segment closed. GETPTR before XINIT is
+              '  the reading every later one is measured from, taken before the first sample.
+.open         WRFAST    nextBlocks, nextPtr     '  to the ring's end, then...
+              FBLOCK    PR0, pRing              '  ...the whole ring at every wrap
+              GETPTR    PR7
+              XINIT     mode, #0                '  <<< A SEGMENT OPENS HERE
+              GETCT     startCT                 '  stamp FIRST: a few clocks after XINIT
+              MOV       lastCT, startCT
+              MOV       PR6, nextPtr
+              SUB       PR6, pRing              '  the segment's first sample goes here
+              MOV       stopLen, #0
+              WRLONG    #STAGE_REC_OPEN, PR2
+
+              '  ACTIVE. Each edge takes a reading: the last-activity position and time. The
+              '  freeze flag is read on every pass, so a bus that never goes quiet can still be
+              '  frozen.
+.active       RDLONG    tmp, PR1
+              TJNZ      tmp, #.freeze
+              POLLSE1                    wc
+    if_nc     POLLSE2                    wc
+    if_nc     JMP       #.still
+              GETPTR    tmp                     '  where the streamer is writing now
+              GETCT     lastCT
+              SUB       tmp, PR7
+              ADD       PR7, tmp                '  this reading becomes the last one
+              ZEROX     tmp, #19                '  bytes written since the last reading
+              ADD       PR6, tmp
+              CMPSUB    PR6, ringBytes          '  fewer than a ring length apart: one fold
+              ADD       stopLen, tmp     wc
+    if_c      NEG       stopLen, #1             '  saturate at $FFFF_FFFF
+              JMP       #.active
+.still        GETCT     tmp
+              SUB       tmp, lastCT             '  sysclks since the last edge, wrap-safe
+              CMP       tmp, PR3         wc
+    if_c      JMP       #.active
+              XSTOP                             '  REC_QUIET_CLKS of silence: close it
+              MOV       PR4, #0                 '  0: closed by silence, recording goes on
+              JMP       #.close
+
+.freeze       XSTOP
+              MOV       PR4, #1                 '  1: closed by the freeze
+              JMP       #.close
 
 .finish       RDFAST    #0, pRing               '  waits for the last WRFAST's data to reach hub
               GETCT     tmp                     '  T1: frozen

@@ -2924,35 +2924,31 @@ PRI sampleAt(idx) : sample
 
     sample := BYTE[mon.REC_RING + ((ringBase + idx) // mon.REC_RING_BYTES)]
 
-PRI locateRing() : pWhy | segs, entry, stopPtr, startCT, stopCT
+PRI locateRing() : pWhy | segs, stopPtr
 ' Find the frozen recorder's newest segment: how many samples it took, how many the ring still
 ' holds, and where they start. Sets ringBase, ringHold, ringTrue and ringWrapped. The span is the
-' newest segment, to where the streamer stopped.
+' newest segment, to where the streamer stopped: the recorder publishes that segment's sample count
+' (CTL_STOPLEN) and the ring address after its newest sample (CTL_STOPPTR), which is always inside
+' the ring once a segment has closed.
 '
 ' @returns pWhy - a pointer to the reason when there is nothing to decode, else 0
 ' @local segs - segments the recorder closed
-' @local entry - the newest segment's table entry
-' @local stopPtr - the hub address where the streamer stopped
-' @local startCT - GETCT at the segment's start
-' @local stopCT - GETCT where the streamer last stopped
+' @local stopPtr - the ring address after the newest sample
 
     pWhy := 0
     ringHold := 0
     ringWrapped := false
     segs := LONG[mon.REC_CTL][mon.CTL_SEGS]
     stopPtr := LONG[mon.REC_CTL][mon.CTL_STOPPTR]
-    if segs == 0 OR stopPtr < mon.REC_RING OR stopPtr > mon.REC_RING + mon.REC_RING_BYTES
+    if segs == 0 OR stopPtr < mon.REC_RING OR stopPtr >= mon.REC_RING + mon.REC_RING_BYTES
         return @cWhyNoSegment
-    entry := (segs - 1) & (mon.REC_SEG_MAX - 1)
-    startCT := LONG[mon.REC_SEGS][entry * mon.REC_SEG_LONGS + 1]
-    stopCT := LONG[mon.REC_CTL][mon.CTL_STOPCT]
-    ringTrue := (stopCT - startCT) >> 1
-    ringHold := ringTrue <# mon.REC_RING_BYTES
+    ringTrue := LONG[mon.REC_CTL][mon.CTL_STOPLEN]           ' unsigned: it saturates at $FFFF_FFFF
+    ringWrapped := ringTrue +> mon.REC_RING_BYTES
+    ringHold := ringWrapped ? mon.REC_RING_BYTES : ringTrue
     if ringHold < 2
         ringHold := 0
         return @cWhyNoSegment
-    ringBase := ((stopPtr - mon.REC_RING) // mon.REC_RING_BYTES) - ringHold + mon.REC_RING_BYTES
-    ringWrapped := ringTrue > mon.REC_RING_BYTES
+    ringBase := (stopPtr - mon.REC_RING) - ringHold + mon.REC_RING_BYTES
     ringSegs := segs
 
 PRI findFalls(pTag) | idx, sample, bLow, nextLow, csMask

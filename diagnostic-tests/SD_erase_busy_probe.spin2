@@ -2412,20 +2412,19 @@ PRI findCsEdge(baseOff, fromIdx, bRise) : found | idx, csMask, here, older
             found := idx
             quit
 
-PRI wireView(bDump) : pWhy | segs, entry, stopPtr, startCT, stopCT, nTrue, nHold, baseOff, j0
+PRI wireView(bDump) : pWhy | segs, stopPtr, nTrue, nHold, baseOff, j0
 ' Decode the bytes after the newest CS fall of the frozen recorder. The span is the newest
-' segment, to where the streamer stopped; the newest CS fall is the CMD13 just sent. Prints the
-' span and, when asked, the raw samples around the fall; leaves the bytes in the wire arrays and
-' the window's position in wireBase, wireHold and wireJ0.
+' segment, to where the streamer stopped: the recorder publishes that segment's sample count
+' (CTL_STOPLEN) and the ring address after its newest sample (CTL_STOPPTR), which is always inside
+' the ring once a segment has closed. The newest CS fall is the CMD13 just sent. Prints the span
+' and, when asked, the raw samples around the fall; leaves the bytes in the wire arrays and the
+' window's position in wireBase, wireHold and wireJ0.
 '
 ' @param bDump - TRUE to print the raw samples around the fall
 ' @returns pWhy - a pointer to the reason when there is nothing to compare, else 0
 ' @local segs - segments the recorder closed
-' @local entry - the newest segment's table entry
-' @local stopPtr - the hub address where the streamer stopped
-' @local startCT - GETCT at the segment's start
-' @local stopCT - GETCT where the streamer last stopped
-' @local nTrue - samples the segment took (one per two sysclks)
+' @local stopPtr - the ring address after the newest sample
+' @local nTrue - samples the segment took (one per two sysclks), unsigned, saturating at $FFFF_FFFF
 ' @local nHold - samples still in the ring (nTrue, at most the ring length)
 ' @local baseOff - as sampleAt()
 ' @local j0 - held sample index of the newest CS fall
@@ -2434,16 +2433,13 @@ PRI wireView(bDump) : pWhy | segs, entry, stopPtr, startCT, stopCT, nTrue, nHold
     wireCount := 0
     segs := LONG[mon.REC_CTL][mon.CTL_SEGS]
     stopPtr := LONG[mon.REC_CTL][mon.CTL_STOPPTR]
-    if segs == 0 OR stopPtr < mon.REC_RING OR stopPtr > mon.REC_RING + mon.REC_RING_BYTES
+    if segs == 0 OR stopPtr < mon.REC_RING OR stopPtr >= mon.REC_RING + mon.REC_RING_BYTES
         return @cWhyNoSegment
-    entry := (segs - 1) & (mon.REC_SEG_MAX - 1)
-    startCT := LONG[mon.REC_SEGS][entry * mon.REC_SEG_LONGS + 1]
-    stopCT := LONG[mon.REC_CTL][mon.CTL_STOPCT]
-    nTrue := (stopCT - startCT) >> 1
-    nHold := nTrue <# mon.REC_RING_BYTES
+    nTrue := LONG[mon.REC_CTL][mon.CTL_STOPLEN]
+    nHold := nTrue +> mon.REC_RING_BYTES ? mon.REC_RING_BYTES : nTrue
     if nHold < 2
         return @cWhyNoSegment
-    baseOff := ((stopPtr - mon.REC_RING) // mon.REC_RING_BYTES) - nHold + mon.REC_RING_BYTES
+    baseOff := (stopPtr - mon.REC_RING) - nHold + mon.REC_RING_BYTES
 
     j0 := findCsEdge(baseOff, nHold - 1, false)
     wireBase := baseOff
@@ -2458,7 +2454,7 @@ PRI wireView(bDump) : pWhy | segs, entry, stopPtr, startCT, stopCT, nTrue, nHold
     lbDec(nHold)
     lbStr(@" newest CS fall at held sample ")
     lbDec(j0)
-    if nTrue > mon.REC_RING_BYTES
+    if nTrue +> mon.REC_RING_BYTES
         lbStr(@" RING WRAPPED")
     lbFlush()
     if j0 < 0

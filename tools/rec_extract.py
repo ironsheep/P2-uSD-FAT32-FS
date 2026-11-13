@@ -28,7 +28,9 @@ WHAT IT PRODUCES
 HOW THE RING IS UNROLLED
 ------------------------
 A table entry is {startPtr, startCT, lastPtr, lastCT}: the ring address the segment opened
-at, GETCT just after its XINIT, and the FIFO pointer and GETCT at its last edge. The
+at, GETCT just after its XINIT, and the ring address and GETCT at its last edge. Every
+pointer the recorder publishes is an address inside the ring (it tracks positions from
+GETPTR differences, because GETPTR itself does not follow the FBLOCK wrap). The
 segment's data runs from startPtr to lastPtr + margin, wrapping at the ring's end. Its true
 length can exceed the ring, so the number of whole wraps is taken from the CT span (one
 sample per sample_sysclks sysclks) and the pointer supplies the remainder. Positions are
