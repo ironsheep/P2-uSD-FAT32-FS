@@ -16,7 +16,7 @@
 ''   - Single-writer policy, in both open orders
 ''   - Pool limits for every open method, and handle values outside the pool
 ''   - The wrong kind of handle, in both directions
-''   - Transfer counts of zero and below zero
+''   - Read counts of zero and below zero
 ''   - handleError() on closed and out-of-range handles
 ''   - Use after close, end-of-file detection, and stale handles whose slot has been handed
 ''     to another file
@@ -35,7 +35,6 @@
 ''   - A seek to a nearby position, forward or back, reads and writes at that position
 ''   - A step to the next cluster that fails leaves the handle where it was, for a write
 ''     refused for want of space and for a read whose FAT read fails
-''   - A file whose cluster chain is shorter than its size is refused at append-open
 ''   - A write that runs into MAX_FILE_SIZE is cut at the cap and reports it, and a write at the
 ''     cap accepts nothing; the file is built from metadata (a one-cluster file whose FAT cell
 ''     links to itself), and the FAT cells and the entry are put back afterwards
@@ -94,7 +93,7 @@ CON
 ' setTestFailSector()), and the sync, cap and failed-read groups drop the sector-cache tags
 ' with setTestInvalidateCaches() so their read-back comes from the card. The failed-cluster-step
 ' groups refuse every cluster allocation with setTestMaxClusters() and fail one card read
-' with setTestFailReadAfter(). The 2 GB group, the short-chain group and the cap group set a
+' with setTestFailReadAfter(). The 2 GB group and the cap group set a
 ' closed file's directory-entry size with setTestEntrySize(). The cache-range group plants
 ' sector cache tags with testInvalidateCacheRange(). The groups read back what the hooks
 ' did with getTestErrorCount() and getTestReadCallCount().
@@ -123,7 +122,6 @@ CON { fixtures }
   STALE_FILE_BYTES   = 64                       ' size of the file whose handle takes over a stale handle's slot
   STALE_SEEK_POS     = 10                       ' that handle's position, which the stale handle must not move
   COUNT_READ_POS     = 5                        ' the read handle's position in the transfer-count tests
-  COUNT_FILE_BYTES   = 10                       ' bytes the write handle holds in the transfer-count tests
   NAME_POS           = 12                       ' offset of "file ONE" in content1
   NAME_LEN           = 8                        ' length of "file ONE"
   WORD_LEN           = 7                        ' length of "Content", the first word of every content string
@@ -181,7 +179,7 @@ content4        BYTE    "Content for file FOUR - fourth test file", 0
 
 ' One file per scenario, so no group can see another group's leftovers
 closedFile      BYTE    "MHCLOSED.TXT", 0     ' use after close
-countFile       BYTE    "MHCOUNT.BIN", 0      ' write handle of the transfer-count tests
+countFile       BYTE    "MHCOUNT.BIN", 0      ' a name earlier runs wrote, still deleted at clean-up
 noFitFile       BYTE    "MHNOFIT.TXT", 0      ' createFileNew refused by a full pool: must never exist
 guardFile       BYTE    "MHGUARD.TXT", 0      ' delete, rename and move while open
 renamedFile     BYTE    "MHGUARD2.TXT", 0     ' where a rename that should have been refused puts guardFile
@@ -207,7 +205,7 @@ stepWriteA      BYTE    "MHSTWA.BIN", 0       ' a write whose step to the next c
 stepWriteB      BYTE    "MHSTWB.BIN", 0       ' its neighbour: the file whose cluster follows A's
 stepReadA       BYTE    "MHSTRA.BIN", 0       ' a read whose step to the next cluster fails; chain not contiguous
 stepReadB       BYTE    "MHSTRB.BIN", 0       ' its neighbour: holds the cluster between A's two
-shortChainFile  BYTE    "MHSHORT.BIN", 0      ' entry size one byte above its one-cluster chain
+shortChainFile  BYTE    "MHSHORT.BIN", 0      ' a name earlier runs wrote, still deleted at clean-up
 failCloseFile   BYTE    "MHFCLOSE.BIN", 0     ' a close whose flush fails
 unmountFile     BYTE    "MHUMOUNT.BIN", 0     ' a write handle left open across unmount
 unmountFailFile BYTE    "MHUMFAIL.BIN", 0     ' a write handle whose flush fails during unmount
@@ -471,8 +469,6 @@ PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown
     ifnot testNearbySeek()
         return
     ifnot testFailedClusterStep()
-        return
-    ifnot testChainShorterThanSize()
         return
     ifnot testFailedClose()
         return
@@ -825,14 +821,12 @@ PRI testWrongHandleKind() | dirToClose, dirForFileOps, fileToDirClose, fileToDir
         utils.evaluateSubValue(sd.closeFileHandle(fileToDirRead), @"closeFileHandle", sd.SUCCESS)
         utils.showSubTestResults()
 
-PRI testTransferCounts() | reader, seekStatus, writer, written
-' A transfer count of 0 moves nothing and returns 0; a negative count is a bad parameter.
-' Neither moves the position or changes the size.
+PRI testTransferCounts() | reader, seekStatus
+' A read count of 0 moves nothing and returns 0; a negative count is a bad parameter. Neither
+' moves the position.
 '
 ' @local reader - read handle at COUNT_READ_POS
 ' @local seekStatus - status of the seek that places the reader
-' @local writer - write handle holding COUNT_FILE_BYTES
-' @local written - writeHandle() count of the writer's fixture bytes
 
     utils.startTestGroup(@"Transfer Counts")
 
@@ -858,27 +852,6 @@ PRI testTransferCounts() | reader, seekStatus, writer, written
         utils.showSubTestResults()
     else
         closeIfOpen(reader)
-
-    sd.deleteFile(@countFile)                           ' a leftover from an earlier run, or E_FILE_NOT_FOUND
-    writer := sd.createFileNew(@countFile)
-    written := sd.writeHandle(writer, @content1, COUNT_FILE_BYTES)
-    if utils.requireSetup(writer >= 0 and written == COUNT_FILE_BYTES, @"SETUP: write handle holding 10 bytes")
-        utils.startTest(@"writeHandle with count 0 returns 0 and leaves the position and size")
-        utils.setCheckCountPerTest(3)
-        utils.evaluateSubValue(sd.writeHandle(writer, @content2, 0), @"writeHandle(count 0)", 0)
-        utils.evaluateSubValue(sd.tellHandle(writer), @"position", COUNT_FILE_BYTES)
-        utils.evaluateSubValue(sd.fileSizeHandle(writer), @"size", COUNT_FILE_BYTES)
-        utils.showSubTestResults()
-
-        utils.startTest(@"writeHandle with count -1 returns E_INVALID_PARAM and leaves the position and size")
-        utils.setCheckCountPerTest(4)
-        utils.evaluateSubValue(sd.writeHandle(writer, @content2, -1), @"writeHandle(count -1)", sd.E_INVALID_PARAM)
-        utils.evaluateSubValue(sd.tellHandle(writer), @"position", COUNT_FILE_BYTES)
-        utils.evaluateSubValue(sd.fileSizeHandle(writer), @"size", COUNT_FILE_BYTES)
-        utils.evaluateSubValue(sd.closeFileHandle(writer), @"close the writer", sd.SUCCESS)
-        utils.showSubTestResults()
-    else
-        closeIfOpen(writer)
 
 PRI testHandleError() | handle, bytesRead, closeStatus
 ' handleError() answers E_INVALID_HANDLE for a handle that is closed or out of range: such
@@ -969,19 +942,17 @@ PRI testUseAfterClose() | handle, written, closeStatus
     ifnot utils.requireSetup(handle >= 0 and written == strsize(@content1) and closeStatus == sd.SUCCESS, @"SETUP: create, write and close a file")
         return
 
-    utils.startTest(@"All handle ops fail on closed handle")
-    utils.setCheckCountPerTest(8)                       ' 7 ops; eofHandle contributes 2 (bool + ERROR())
+    utils.startTest(@"Read, seek, tell, size and end-of-file calls fail on a closed handle")
+    utils.setCheckCountPerTest(6)                       ' 5 ops; eofHandle contributes 2 (bool + ERROR())
     utils.initGuard(@readBuffer_guard)
     utils.evaluateSubValue(sd.readHandle(handle, @readBuffer, 10), @"readHandle(closed)", sd.E_INVALID_HANDLE)
     utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    utils.evaluateSubValue(sd.writeHandle(handle, @content1, 5), @"writeHandle(closed)", sd.E_INVALID_HANDLE)
     utils.evaluateSubValue(sd.seekHandle(handle, 0), @"seekHandle(closed)", sd.E_INVALID_HANDLE)
     utils.evaluateSubValue(sd.tellHandle(handle), @"tellHandle(closed)", sd.E_INVALID_HANDLE)
     utils.evaluateSubValue(sd.fileSizeHandle(handle), @"fileSizeHandle(closed)", sd.E_INVALID_HANDLE)
     ' eofHandle is boolean-only -- TRUE on failure, with the code in ERROR()
     utils.evaluateSubBool(sd.eofHandle(handle), @"eofHandle(closed) reports TRUE", true)
     utils.evaluateSubValue(sd.ERROR(), @"eofHandle(closed) ERROR()", sd.E_INVALID_HANDLE)
-    utils.evaluateSubValue(sd.syncHandle(handle), @"syncHandle(closed)", sd.E_INVALID_HANDLE)
     utils.showSubTestResults()
 
 PRI testEofDetection() | handle, size, bytesRead
@@ -2082,55 +2053,6 @@ PRI testFailedClusterStep() : bMounted | clusBytes, seedA, seedB, seedTail, writ
         utils.evaluateSubValue(closeIfOpen(reader), @"close: the failed read's error is latched", sd.E_CRC_ERROR)
         utils.showSubTestResults()
 
-PRI testChainShorterThanSize() : bMounted | clusBytes, seed, freeBefore, bSeeded, handle, probe
-' A file whose cluster chain ends before its entry's size does is refused when opened for
-' append. The file is one cluster long and its entry is given a size one byte past it: the
-' open walks to the cluster that would hold the size's last byte and finds the end of the
-' chain there. The entry's size is put back before the delete, and the free-space count
-' taken before the file was made must come back, so the delete returned every cluster.
-'
-' @returns bMounted - always TRUE: this group never unmounts
-' @local clusBytes - bytes per cluster
-' @local seed - pattern seed of the file's first sector
-' @local freeBefore - free sectors before the file was made
-' @local bSeeded - TRUE when the file was written and its entry size set
-' @local handle - the open that is refused
-' @local probe - a read handle opened after the refusal, to show which slot is free
-
-    utils.startTestGroup(@"A Chain Shorter Than The Entry's Size")
-    bMounted := true
-
-    clusBytes := sd.clusterBytes()
-    seed := $E0
-
-    sd.deleteFile(@shortChainFile)                      ' a leftover from an earlier run, or E_FILE_NOT_FOUND
-    freeBefore := sd.freeSpace()
-    bSeeded := utils.requireSetup(clusBytes > 0 and freeBefore > 0, @"SETUP: freeSpace() before the file is made returns a count")
-    if bSeeded
-        bSeeded := utils.requireSetup(writePatternFile(@shortChainFile, clusBytes, seed), @"SETUP: write a one-cluster file")
-    if bSeeded
-        bSeeded := utils.requireSetup(sd.setTestEntrySize(@shortChainFile, clusBytes + 1) == sd.SUCCESS, @"SETUP: give the entry a size one byte above its chain")
-        ifnot bSeeded
-            sd.deleteFile(@shortChainFile)
-
-    if bSeeded
-        utils.startTest(@"openFileWrite of a file one byte longer than its chain returns E_BAD_CHAIN and takes no handle")
-        utils.setCheckCountPerTest(3)
-        handle := sd.openFileWrite(@shortChainFile)
-        utils.evaluateSubValue(handle, @"openFileWrite", sd.E_BAD_CHAIN)
-        probe := sd.openFileRead(@testfile1)
-        utils.evaluateSubValue(slotOf(probe), @"the next open takes slot 0: the refused open left the pool empty", 0)
-        utils.evaluateSubValue(closeIfOpen(probe), @"close the probe", sd.SUCCESS)
-        closeIfOpen(handle)                             ' closes only an open that should have been refused
-        utils.showSubTestResults()
-
-        utils.startTest(@"With the entry's size put back, the file deletes and every cluster it took is free")
-        utils.setCheckCountPerTest(3)
-        utils.evaluateSubValue(sd.setTestEntrySize(@shortChainFile, clusBytes), @"put the entry's size back", sd.SUCCESS)
-        utils.evaluateSubValue(sd.deleteFile(@shortChainFile), @"deleteFile", sd.SUCCESS)
-        utils.evaluateSubValue(sd.freeSpace(), @"free sectors after the delete", freeBefore)
-        utils.showSubTestResults()
-
 PRI testFailedClose() : bMounted | seed, writer, written, closeStatus, injected, retryStatus
 ' A close whose flush fails keeps the handle open with its data, so a second close can
 ' land it once the fault has cleared. setTestFailWriteAfter(1) fails the next sector
@@ -2587,7 +2509,7 @@ PRI restoreCapFixture() : bOk
     bOk := bOk AND sd.readSectorRaw(capFat2Lba, @capReadBuf) == sd.SUCCESS AND utils.bytesEqual(@capReadBuf, @capFat2Saved, sd.SECTOR_SIZE)
     bOk := bOk AND sd.setTestEntrySize(@capFile, sd.SECTOR_SIZE) == sd.SUCCESS
 
-PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainClusters, startMs, seed, handle, writer, size, position, seekStatus, written, count, refusedRead, refusedWrite
+PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainClusters, startMs, seed, handle, writer, size, position, seekStatus, written, count, refusedRead
 ' Files of 2 GB and over, and the MAX_FILE_SIZE cap. A size or position of 2 GB or more is
 ' negative as a signed long, so each test here fails while any signed comparison, division
 ' or clamp of one is left in the driver.
@@ -2620,7 +2542,6 @@ PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainCluster
 ' @local written - writeHandle() count
 ' @local count - readHandle() count
 ' @local refusedRead - openFileRead() of an entry above the cap
-' @local refusedWrite - openFileWrite() of an entry above the cap
 
     utils.startTestGroup(@"Files Of 2 GB And Over")
     bMounted := true
@@ -2763,15 +2684,12 @@ PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainCluster
 
     ' Only opens and a size query: nothing here walks the chain, which is far shorter than
     ' these sizes
-    utils.startTest(@"An entry whose size is above MAX_FILE_SIZE is refused at open, and one at the cap opens")
-    utils.setCheckCountPerTest(9)
+    utils.startTest(@"An entry whose size is above MAX_FILE_SIZE is refused by openFileRead(), and one at the cap opens")
+    utils.setCheckCountPerTest(8)
     utils.evaluateSubValue(sd.setTestEntrySize(@bigFile, sd.MAX_FILE_SIZE + 1), @"set the entry's size to MAX_FILE_SIZE + 1", sd.SUCCESS)
     refusedRead := sd.openFileRead(@bigFile)
     utils.evaluateSubValue(refusedRead, @"openFileRead", sd.E_FILE_TOO_LARGE)
     closeIfOpen(refusedRead)                            ' closes only an open that should have been refused
-    refusedWrite := sd.openFileWrite(@bigFile)
-    utils.evaluateSubValue(refusedWrite, @"openFileWrite", sd.E_FILE_TOO_LARGE)
-    closeIfOpen(refusedWrite)                           ' closes only an open that should have been refused
     utils.evaluateSubValue(sd.setTestEntrySize(@bigFile, sd.MAX_FILE_SIZE), @"set the entry's size to MAX_FILE_SIZE", sd.SUCCESS)
     handle := sd.openFileRead(@bigFile)
     utils.evaluateSubBool(handle >= 0, @"openFileRead at exactly MAX_FILE_SIZE opens the file", true)

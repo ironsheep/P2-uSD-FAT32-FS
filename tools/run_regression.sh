@@ -524,6 +524,7 @@ REFORMAT_AFTER=(
 #   volume       — writes sector images raw inside the volume
 #   test_hooks   — patches a directory entry and FAT cells raw, fills a directory cluster raw,
 #                  and erases an erase block
+#   file_write   — patches a directory entry and a FAT1 cell raw, and FAT[1] after the unmount
 PLANTS_DAMAGE=(
     "SD_RT_mount_tests"
     "SD_RT_format_tests"
@@ -537,6 +538,7 @@ PLANTS_DAMAGE=(
     "SD_RT_dirhandle_tests"
     "SD_RT_volume_tests"
     "SD_RT_test_hooks_tests"
+    "SD_RT_file_write_tests"
 )
 
 REFORMAT_COUNT=0

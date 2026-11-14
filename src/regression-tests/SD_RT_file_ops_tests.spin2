@@ -537,20 +537,6 @@ PRI runTests() | result, handle, hndl1, hndl2, hndl3, fileSize, bytesWritten, by
     else
         debug("  WARNING: File not found after close! Error=", sdec_(result))
 
-    utils.startTest(@"createFileNew() fails if file already exists")
-    debug("  DEBUG: Attempting to create same file again...")
-    handle := sd.createFileNew(@testfile1)
-    debug("  DEBUG: Second createFileNew returned handle=", sdec_(handle))
-    utils.evaluateSingleValue(handle, @"createFileNew() on existing", sd.E_FILE_EXISTS)
-    ' This create MUST fail. If it ever succeeds, it has handed back an open WRITE
-    ' handle that nothing closes -- the slot leaks for the rest of the suite and
-    ' surfaces much later as a spurious "too many open files". Close it here.
-    ' Deliberately NOT deleting the file: the tests immediately below read
-    ' testfile1's content, so deleting it would turn one failure into six.
-    if handle >= 0
-        debug("  fixture may be compromised: the duplicate create SUCCEEDED")
-        sd.closeFileHandle(handle)
-
     ' ----------------------------------
     ' TEST GROUP: File open/close with handles
     ' ----------------------------------
@@ -815,36 +801,18 @@ PRI runTests() | result, handle, hndl1, hndl2, hndl3, fileSize, bytesWritten, by
     utils.showSubTestResults()
     utils.setCheckCountPerTest(1)
 
-    ' The same names are refused on every create path, before anything is searched for or
-    ' written. openFileWrite() opens an existing file and never creates, so it only has to
-    ' fail and leave the directory alone: ".." and ".HID" name no entry in the root, and "."
-    ' names the root itself, a directory. The root has no ".." entry, so a create that went
-    ' through used to add one.
-    utils.startTest(@"A create with a name that is not a file name is refused and writes nothing")
-    utils.setCheckCountPerTest(15)
+    ' The same names are refused by the directory and contiguous create paths, before anything
+    ' is searched for or written. The root has no ".." entry, so a create that went through
+    ' used to add one. createFileNew()'s refusal of these names is the file-write suite's.
+    utils.startTest(@"newDirectory() and createFileContiguous() refuse a name that is not a file name and write nothing")
+    utils.setCheckCountPerTest(11)
     entriesBefore := countVisibleEntries(@dotsBefore)
-    utils.evaluateSubValue(createNameRefused(@".."), @"create paths refuse ..", sd.E_INVALID_PARAM)
-    utils.evaluateSubValue(createNameRefused(@"."), @"create paths refuse .", sd.E_INVALID_PARAM)
-    utils.evaluateSubValue(createNameRefused(@".HID"), @"create paths refuse a leading-dot name", sd.E_INVALID_PARAM)
-    utils.evaluateSubValue(createNameRefused(@"ABC/"), @"create paths refuse an empty last component", sd.E_INVALID_PARAM)
-    utils.evaluateSubValue(createNameRefused(@emptyName), @"create paths refuse the empty name", sd.E_INVALID_PARAM)
-    handle := sd.createFileNew(@"/..")
-    if handle >= 0
-        sd.closeFileHandle(handle)                      ' an accepted create hands back a handle; give it back
-    utils.evaluateSubValue(handle, @"createFileNew() refuses /..", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(otherCreatesRefused(@".."), @"create paths refuse ..", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(otherCreatesRefused(@"."), @"create paths refuse .", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(otherCreatesRefused(@".HID"), @"create paths refuse a leading-dot name", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(otherCreatesRefused(@"ABC/"), @"create paths refuse an empty last component", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(otherCreatesRefused(@emptyName), @"create paths refuse the empty name", sd.E_INVALID_PARAM)
     utils.evaluateSubValue(sd.newDirectory(@"/ABC/"), @"newDirectory() refuses /ABC/", sd.E_INVALID_PARAM)
-    handle := sd.openFileWrite(@"..")
-    if handle >= 0
-        sd.closeFileHandle(handle)
-    utils.evaluateSubValue(handle, @"openFileWrite() of .. finds no entry", sd.E_FILE_NOT_FOUND)
-    handle := sd.openFileWrite(@".")                    ' "." names this directory, the root, which is no file
-    if handle >= 0
-        sd.closeFileHandle(handle)
-    utils.evaluateSubValue(handle, @"openFileWrite() of . names the directory, not a file", sd.E_NOT_A_FILE)
-    handle := sd.openFileWrite(@".HID")
-    if handle >= 0
-        sd.closeFileHandle(handle)
-    utils.evaluateSubValue(handle, @"openFileWrite() of .HID finds no entry", sd.E_FILE_NOT_FOUND)
     entriesAfter := countVisibleEntries(@dotsAfter)
     utils.evaluateSubValue(entriesAfter, @"the directory lists the same entries", entriesBefore)
     utils.evaluateSubValue(dotsAfter, @"no dot-named entry appeared", dotsBefore)
@@ -996,10 +964,6 @@ PRI runTests() | result, handle, hndl1, hndl2, hndl3, fileSize, bytesWritten, by
     ' directory (E_FILE_NOT_FOUND is the code for a name with
     ' no entry at all), so the contract is defined -- this suite simply does not
     ' exercise it yet.
-
-    utils.startTest(@"openFileWrite() on non-existent returns E_FILE_NOT_FOUND")
-    handle := sd.openFileWrite(@nonexistent)
-    utils.evaluateSingleValue(handle, @"openFileWrite(nonexistent)", sd.E_FILE_NOT_FOUND)
 
     ' Clean up the test directory
     sd.deleteFile(@testdir1)
@@ -1401,6 +1365,19 @@ PRI createNameRefused(pName) : status | handle
         return 0
     elseif handle <> sd.E_INVALID_PARAM
         return handle
+    status := otherCreatesRefused(pName)
+
+PRI otherCreatesRefused(pName) : status | handle
+' Try the directory and contiguous create paths on one name and report the first status that
+' is not the refusal. Each must return E_INVALID_PARAM; a path that created something returns
+' that result instead.
+'
+' @param pName - The name to try
+' @returns status - E_INVALID_PARAM when newDirectory() and createFileContiguous() both refused;
+'                   otherwise the first other value returned
+' @local handle - newDirectory() / createFileContiguous() result
+
+    status := sd.E_INVALID_PARAM
     handle := sd.newDirectory(pName)
     if handle <> sd.E_INVALID_PARAM
         return handle
@@ -2734,10 +2711,10 @@ PRI listedByIndex(pName) : bFound | idx, pEntry
 
 PRI readOnlyGroup() | bOk, bPlanted, cluster, cell1, cell2, freeBefore, status, rootSec
 ' ATTR_READ_ONLY: "writes to the file should fail" (fatgen103). A file marked read-only raw is
-' refused by openFileWrite() and by compactFile() (which moves its clusters and rewrites its
-' entry) with E_FILE_PROTECTED, still reads, and nothing is changed: its entry, the FAT cells of
-' its cluster in both FATs and the free space are as they were. The old driver opened it for
-' writing and compacted it. deleteFile() refused it already, and still does.
+' refused by compactFile() (which moves its clusters and rewrites its entry) with
+' E_FILE_PROTECTED, still reads, and nothing is changed: its entry, the FAT cells of its cluster
+' in both FATs and the free space are as they were. The old driver compacted it. deleteFile()
+' refused it already, and still does. openFileWrite()'s refusal is the file-write suite's.
 '
 ' @local bOk - A check passed
 ' @local bPlanted - The file was written and marked read-only
@@ -2748,10 +2725,10 @@ PRI readOnlyGroup() | bOk, bPlanted, cluster, cell1, cell2, freeBefore, status, 
 ' @local status - Most recent driver return code
 ' @local rootSec - The root's first sector
 
-    utils.startTestGroup(@"A read-only file is not opened for writing")
+    utils.startTestGroup(@"A read-only file is not compacted")
 
-    utils.startTest(@"openFileWrite() and compactFile() of a read-only file return E_FILE_PROTECTED and change nothing")
-    utils.setCheckCountPerTest(9)
+    utils.startTest(@"compactFile() of a read-only file returns E_FILE_PROTECTED and changes nothing")
+    utils.setCheckCountPerTest(8)
     rootSec := geoRootSec
     sd.changeDirectory(@"/")
     setEntryAttrRaw(rootSec, @sfnRo, 0, sd.ATTR_READONLY)                       ' a fixture an aborted run left read-only could not be deleted
@@ -2767,10 +2744,6 @@ PRI readOnlyGroup() | bOk, bPlanted, cluster, cell1, cell2, freeBefore, status, 
         cell2 := fatCell(2, cluster)
         freeBefore := sd.freeSpace()
     utils.evaluateSubBool(bPlanted AND cluster +>= sd.ROOT_CLUSTER, @"RTRO.TXT written with 600 bytes and marked read-only (raw)", true)
-    status := sd.openFileWrite(@roName)
-    if status >= 0
-        sd.closeFileHandle(status)
-    utils.evaluateSubValue(status, @"openFileWrite() is refused", sd.E_FILE_PROTECTED)
     utils.evaluateSubValue(sd.compactFile(@roName), @"compactFile() is refused", sd.E_FILE_PROTECTED)
     utils.evaluateSubBool(readsPattern(@roName), @"openFileRead() still reads the 600 bytes", true)
     bOk := findEntryRawIn(rootSec, @sfnRo)
