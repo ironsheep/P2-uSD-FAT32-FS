@@ -917,10 +917,14 @@ SUITES+=(
 # Layer 6: File operations
 SUITES+=(
     "SD_RT_seek_tests.spin2:120"
-    # The volume silo: 3 freeSpace() scans and one raw read of every FAT1 sector (the four whole-FAT
-    # reads the suite had before took 49-65 s on the 8 GB and 64 GB cards), about 30 mount cycles,
-    # and a CRC snapshot of the reserved area and the root read twice per label test; not yet measured
-    "SD_RT_volume_tests.spin2:180"
+    # The volume silo, estimated, not yet measured. Four whole-FAT freeSpace() scans and one raw
+    # read of every FAT1 sector: the same FAT work the fatchain suite measured at 60-80 s on the
+    # 8 GB and 64 GB cards, so 80 s. About 40 mount cycles, each an unmount, an initCardOnly() and a
+    # mount, at up to 1.5 s each: 60 s. A CRC snapshot of the reserved area, both FATs' first
+    # sectors and the root, read twice in each of about 40 label tests (about 260 raw reads each at
+    # 64 sectors per cluster), the root fill and its write-back, and three idle waits: 30 s. About
+    # 170 s in all on the 64 GB card; 360 s is twice that, below the suite observer's 600 s limit.
+    "SD_RT_volume_tests.spin2:360"
     "SD_RT_subdir_ops_tests.spin2:120"
 )
 

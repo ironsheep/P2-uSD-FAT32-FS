@@ -93,6 +93,11 @@
 '' frees a cluster the root was cut back from, and clearTestErrors() disarms them all.
 '' SD_RT_test_hooks_tests proves each of them.
 ''
+'' A SESSION THAT CHANGES THE FAT, for the FSInfo tests, frees a lost cluster: in raw mode the first
+'' cluster free in both FATs is planted as an end-of-chain cell no chain reaches, and in the session
+'' debugFreeLostCluster() frees it, through the driver's one FAT write path, which moves the free
+'' count the driver tracks. No directory sector is written, and the cell ends as found.
+''
 '' THE CARD. A FAT32 card with two FATs whose first sectors agree outside FAT[1]. Tests that need
 '' a backup boot sector, an FSInfo sector, or a label field in the boot sector are NOT RUN on a
 '' card without one. Before its first write, in raw mode, the suite reads the boot sector, the
@@ -224,7 +229,6 @@ DAT { buffers }
     fsiPlanted      LONG    0[SECTOR_LONGS]                 ' the FSInfo sector as last written raw
     markBefore      LONG    0[2 * SECTOR_LONGS]             ' FAT1's and FAT2's first sectors before the call
     fatWin          LONG    0[4 * SECTOR_LONGS]             ' around a growth: the FAT sectors of the root's last cell and of the cluster it takes, FAT1 then FAT2
-    tgSave          LONG    0[SECTOR_LONGS]                 ' the sector the take-and-give fixture's entry lands in, as found
     entBuf          LONG    0[ENTRY_BYTES / 4]              ' one directory slot read raw
     labelEnt        LONG    0[ENTRY_BYTES / 4]              ' the first label entry labelScan() found
     fillEnt         LONG    0[ENTRY_BYTES / 4]              ' one filler entry
@@ -262,13 +266,13 @@ DAT { the card and the state of the run }
     rawFree         LONG    0                               ' FAT1's free cells, counted raw
     labelPtr        LONG    0                               ' volumeLabel()'s pointer while mounted
     rootLenFound    LONG    0                               ' the root's clusters as found
-    rootTailFound   LONG    0                               ' its last cluster as found
 
     ' The capture
     bCaptured       LONG    FALSE
     bCapBk          LONG    FALSE
     bCapFsi         LONG    FALSE
     capRootASec     LONG    -1
+    capRootAOfs     LONG    0                               ' the label entry's offset in that sector
     capRootBSec     LONG    -1
     fat0Found       LONG    0[2]
     fat1Found       LONG    0[2]
@@ -284,9 +288,10 @@ DAT { the card and the state of the run }
     preEntSec       LONG    -1
     allowCount      LONG    0
 
-    ' The take-and-give fixture
-    tgSec           LONG    -1
-    bTgSaved        LONG    FALSE
+    ' The lost-cluster fixture: a free cluster planted raw as allocated, then freed through the driver
+    lostClus        LONG    0
+    lostCell        LONG    0[2]                            ' its cell as found, FAT1 then FAT2
+    bLostPlanted    LONG    FALSE                           ' planted and not yet freed: a write-back is owed
 
     ' The growth fixture
     bRootTouched    LONG    FALSE
@@ -327,7 +332,6 @@ DAT { the card and the state of the run }
 
 DAT { names and labels }
 
-    tgName          BYTE    "VLHINT.BIN", 0                 ' the take-and-give fixture's file
     noNameText      BYTE    "NO NAME    ", 0                ' the label of a volume with none (fatgen103)
     emptyText       BYTE    0
     spacesText      BYTE    "     ", 0
@@ -349,7 +353,6 @@ DAT { names and labels }
     fillName        BYTE    "VLF00000TMP"                   ' the stored name of the next filler entry
     expBuf          BYTE    0[16]
     dstBuf          BYTE    0[16]
-    labelFound      BYTE    0[12]                           ' volumeLabel() as the suite found it
     curLabel        BYTE    0[12]                           ' the label the label tests last set, as volumeLabel() returns it
     prevLabel       BYTE    0[12]
 
@@ -454,7 +457,7 @@ PRI showCard() | status, index
     debug("  volume: ", udec_(map.secPerClus()), " sectors per cluster, ", udec_(map.clusterCount()), " clusters, root cluster ", udec_(map.rootCluster()))
 
 PRI captureCard() : bOk | status, sector, ofs, count, diffIdx, freeCount
-' Remove an earlier run's fixture file, keep the label as found, then in raw mode read everything
+' Keep volumeLabel()'s pointer, then in raw mode read everything
 ' the suite can write before its first write: the boot sector, the backup boot sector, FSInfo,
 ' both FATs' first sectors, the root sectors holding the label entry and the first free slot, the
 ' root's length, and FAT1's free cells counted raw.
@@ -467,9 +470,7 @@ PRI captureCard() : bOk | status, sector, ofs, count, diffIdx, freeCount
 ' @local diffIdx - The first long the two FATs' first sectors differ in, outside FAT[1]
 ' @local freeCount - FSInfo's count as found
 
-    sd.deleteFile(@tgName)                              ' nothing is written when it is absent
     labelPtr := sd.volumeLabel()
-    bytemove(@labelFound, labelPtr, NAME_BYTES + 1)
     sd.unmount()
     bOk := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
     if bOk
@@ -524,6 +525,7 @@ PRI captureCard() : bOk | status, sector, ofs, count, diffIdx, freeCount
         status, sector, ofs, count := labelScan()
         if status == sd.SUCCESS
             capRootASec := sector
+            capRootAOfs := ofs
             bOk := readSec(sector, @capRootA)
         else
             bOk := status == sd.E_FILE_NOT_FOUND
@@ -537,9 +539,6 @@ PRI captureCard() : bOk | status, sector, ofs, count, diffIdx, freeCount
     if bOk
         rootLenFound, _, status := map.chainWalk(rootClus, 0, map.CHECK_FAT2)
         bOk := status == sd.SUCCESS
-        if bOk
-            rootTailFound, status := map.chainCluster(rootClus, rootLenFound - 1)
-            bOk := status == sd.SUCCESS
     if bOk
         rawFree, status := map.countFree(0, map.lastCluster())
         bOk := status == sd.SUCCESS
@@ -710,6 +709,7 @@ PRI fsInfoGroup()
         fsiNotRun(@"A volume found not closed cleanly whose freeSpace() scan finds the count the card holds, with the hint unchanged, writes no FSInfo sector: sync() and unmount() leave it byte for byte as planted (raw)")
         fsiNotRun(@"A freeSpace() scan that failed adopts no count: the unmount leaves the unknown count unwritten")
         fsiNotRun(@"A session that allocates and frees nothing writes no FSInfo sector: the planted count and an out-of-range hint survive sync(), the idle flush and unmount()")
+        fsiNotRun(@"A read failure of a sector outside the volume is not latched: a session that only read leaves FAT[1] as planted through the unmount (raw)")
         fsiNotRun(@"A raw write onto the FSInfo sector makes the next update write it: sync() writes the driver's count over the raw write's, and with the count unknown nothing is written")
         fsiNotRun(@"An FSInfo update writes a hint that names no cluster of the volume as unknown")
         fsiNotRun(@"sync() leaves the volume marked in use: after a written session's sync() FAT[1]'s clean-shutdown bit reads clear in both FATs, and the unmount sets it again (raw)")
@@ -736,16 +736,17 @@ PRI fsiNotRun(pTitle)
 
 PRI uncleanCountTest() | caseIdx, clearBits, bSetup[3], uStatus[3], bRest[3], uCount[3], uHint[3]
 ' The count of a volume whose last session did not end cleanly is unknown, so the card's count is
-' not trusted; the card still holds PLANT_COUNT, and the session that takes a cluster and gives it
-' back changes the FAT under it. The unmount writes $FFFF_FFFF over the count, so the next mount
-' counts the FAT itself, and the hint the driver left (a cluster of the volume after the one taken).
-' A session that only mounts and unmounts changes nothing and writes no FSInfo. Case 0 plants FAT[1]'s
-' clean-shutdown bit 0, case 1 its hard-error bit 0, case 2 its clean-shutdown bit 0 and takes
+' not trusted; the card still holds PLANT_COUNT, and a session that frees a cluster planted raw as
+' lost (lostClusterPlant(), then debugFreeLostCluster() through the driver) changes the FAT under
+' it. The unmount writes $FFFF_FFFF over the count, so the next mount counts the FAT itself, and
+' the hint as the driver holds it: PLANT_HINT, which freeing a cluster does not move. A session that
+' only mounts and unmounts changes nothing and writes no FSInfo. Case 0 plants FAT[1]'s
+' clean-shutdown bit 0, case 1 its hard-error bit 0, case 2 its clean-shutdown bit 0 and frees
 ' nothing; each plants FSInfo valid with count PLANT_COUNT and hint PLANT_HINT.
 '
 ' @local caseIdx - 0, 1 or 2
 ' @local clearBits - The FAT[1] bit the case plants 0
-' @local bSetup - The plants, the mount and (cases 0 and 1) the take-and-give succeeded
+' @local bSetup - The plants, the mount and (cases 0 and 1) the lost cluster freed succeeded
 ' @local uStatus - The unmount's status
 ' @local bRest - FSInfo read raw after the unmount: every byte outside the count and the hint as planted
 ' @local uCount - Its free count
@@ -753,25 +754,28 @@ PRI uncleanCountTest() | caseIdx, clearBits, bSetup[3], uStatus[3], bRest[3], uC
 
     repeat caseIdx from 0 to 2
         clearBits := (caseIdx == 1) ? sd.FAT1_NO_DISK_ERROR : sd.FAT1_CLEAN_SHUTDOWN
-        bSetup[caseIdx] := fsiSession(clearBits, PLANT_COUNT, PLANT_HINT, map.FSI_TRAIL_SIG)
+        bSetup[caseIdx] := TRUE
+        if caseIdx < 2
+            bSetup[caseIdx] := lostClusterPlant()
+        bSetup[caseIdx] := fsiSession(clearBits, PLANT_COUNT, PLANT_HINT, map.FSI_TRAIL_SIG) AND bSetup[caseIdx]
         if bSetup[caseIdx] AND caseIdx < 2
-            bSetup[caseIdx] := takeAndGive()
+            bSetup[caseIdx] := lostClusterFree()
         uStatus[caseIdx] := endSession()
-        bRest[caseIdx] := bRawNow AND readSame(fsiSec, @fsiPlanted, map.FSI_FREE_COUNT_OFS, 8)
+        bRest[caseIdx] := bRawNow AND readSame(fsiSec, @fsiPlanted, map.FSI_FREE_COUNT_OFS, 4)
         uCount[caseIdx] := utils.rd32(@chkBuf, map.FSI_FREE_COUNT_OFS)
         uHint[caseIdx] := utils.rd32(@chkBuf, map.FSI_NXT_FREE_OFS)
-        restoreTg()
+        lostClusterRestore()
     utils.startTest(@"A volume found not closed cleanly mounts with an unknown FSInfo count: a session that changes the FAT writes unknown over the count the card holds, and one that only reads writes nothing")
     utils.setCheckCountPerTest(14)
-    utils.evaluateSubBool(bSetup[0], @"clean-shutdown bit planted 0, FSInfo planted valid, mounted, a cluster taken and given back", TRUE)
+    utils.evaluateSubBool(bSetup[0], @"a free cluster planted lost, clean-shutdown bit planted 0, FSInfo planted valid, mounted, the cluster freed by debugFreeLostCluster()", TRUE)
     utils.evaluateSubValue(uStatus[0], @"its unmount()", sd.SUCCESS)
     utils.evaluateSubValue(uCount[0], @"FSInfo's free count after it: unknown, $FFFF_FFFF (raw)", $FFFF_FFFF)
-    utils.evaluateSubBool(map.isDataCluster(uHint[0]) AND uHint[0] > PLANT_HINT, @"FSInfo's hint after it names a cluster of the volume after the one taken (raw)", TRUE)
+    utils.evaluateSubValue(uHint[0], @"FSInfo's hint after it: PLANT_HINT, which freeing does not move (raw)", PLANT_HINT)
     utils.evaluateSubBool(bRest[0], @"every other byte of FSInfo as planted (raw)", TRUE)
-    utils.evaluateSubBool(bSetup[1], @"hard-error bit planted 0, FSInfo planted valid, mounted, a cluster taken and given back", TRUE)
+    utils.evaluateSubBool(bSetup[1], @"a free cluster planted lost, hard-error bit planted 0, FSInfo planted valid, mounted, the cluster freed by debugFreeLostCluster()", TRUE)
     utils.evaluateSubValue(uStatus[1], @"its unmount()", sd.SUCCESS)
     utils.evaluateSubValue(uCount[1], @"FSInfo's free count after it: unknown, $FFFF_FFFF (raw)", $FFFF_FFFF)
-    utils.evaluateSubBool(map.isDataCluster(uHint[1]) AND uHint[1] > PLANT_HINT, @"FSInfo's hint after it names a cluster of the volume after the one taken (raw)", TRUE)
+    utils.evaluateSubValue(uHint[1], @"FSInfo's hint after it: PLANT_HINT, which freeing does not move (raw)", PLANT_HINT)
     utils.evaluateSubBool(bRest[1], @"every other byte of FSInfo as planted (raw)", TRUE)
     utils.evaluateSubBool(bSetup[2], @"clean-shutdown bit planted 0, FSInfo planted valid, mounted, nothing taken", TRUE)
     utils.evaluateSubValue(uStatus[2], @"its unmount()", sd.SUCCESS)
@@ -779,43 +783,43 @@ PRI uncleanCountTest() | caseIdx, clearBits, bSetup[3], uStatus[3], bRest[3], uC
     utils.evaluateSubBool(bRest[2], @"every other byte of FSInfo as planted (raw)", TRUE)
     utils.showSubTestResults()
 
-PRI takeAndGive() : bOk | status, ofs, handle, written, closeStatus, delStatus, rootLastSec
-' Take a cluster and give it back through the driver: create VLHINT.BIN, write one byte, close it
-' and delete it. The sector its entry lands in (the root's first free slot) is kept first, for
-' restoreTg(). Refused, before anything is written, when the first free slot is the root's last.
+PRI lostClusterPlant() : bOk | status, copyIdx
+' In raw mode, before a mount: make the first cluster that reads free in both FATs a lost one, its
+' cell an end-of-chain mark in both FATs (the reserved high 4 bits kept) that no chain reaches. Its
+' cells as found are kept for lostClusterRestore().
 '
-' @returns bOk - TRUE when every step succeeded
-' @local status - The free-slot scan's status
-' @local ofs - The free slot's offset
-' @local handle - The create's handle
-' @local written - The write's count
-' @local closeStatus - The close's status
-' @local delStatus - The delete's status
-' @local rootLastSec - The root's last sector
+' @returns bOk - TRUE when the cluster was found and both cells written
+' @local status - The search's status
+' @local copyIdx - 0 for FAT1, 1 for FAT2
 
-    status, tgSec, ofs := freeScan()
-    rootLastSec := map.clusterSector(rootTailFound) + spc - 1
-    bOk := status == sd.SUCCESS AND NOT (tgSec == rootLastSec AND ofs == LAST_SLOT_OFS)
+    lostClus, status := map.findFreeCluster(sd.ROOT_CLUSTER, map.lastCluster(), TRUE)
+    bOk := status == sd.SUCCESS
+    repeat copyIdx from 0 to 1
+        if bOk
+            lostCell[copyIdx], status := map.fatCell(copyIdx, lostClus)
+            bOk := status == sd.SUCCESS
     if bOk
-        bOk := readSec(tgSec, @tgSave)
-    ifnot bOk
-        return
-    bTgSaved := TRUE
-    handle := sd.createFileNew(@tgName)
-    written := handle
-    closeStatus := handle
-    if handle >= 0
-        written := sd.writeHandle(handle, @"V", 1)
-        closeStatus := sd.closeFileHandle(handle)
-    delStatus := sd.deleteFile(@tgName)
-    bOk := written == 1 AND closeStatus == sd.SUCCESS AND delStatus == sd.SUCCESS
+        bLostPlanted := TRUE
+        bOk := setCell(0, lostClus, (lostCell[0] & !map.CELL_MASK) | map.CELL_MASK)
+        bOk := setCell(1, lostClus, (lostCell[1] & !map.CELL_MASK) | map.CELL_MASK) AND bOk
 
-PRI restoreTg()
-' Write back the root sector the take-and-give fixture's entry landed in.
+PRI lostClusterFree() : bOk
+' While mounted: free the planted lost cluster through the driver, which zeroes its cell's low 28
+' bits in both FATs and counts it free: a change of the FAT and of the free count the driver tracks,
+' with no directory sector written.
+'
+' @returns bOk - TRUE when debugFreeLostCluster() returned SUCCESS
 
-    if bTgSaved
-        if writeSec(tgSec, @tgSave)
-            bTgSaved := FALSE
+    bOk := sd.debugFreeLostCluster(lostClus) == sd.SUCCESS
+    if bOk
+        bLostPlanted := FALSE
+
+PRI lostClusterRestore()
+' In raw mode: write the planted cluster's cells back as found when the driver did not free it.
+
+    if bLostPlanted
+        if setCell(0, lostClus, lostCell[0]) AND setCell(1, lostClus, lostCell[1])
+            bLostPlanted := FALSE
 
 PRI adoptAtUnmountTest() | bSetup, freeAnswer, uStatus, cellOne, cellTwo, bCells, count, bRest
 ' A volume found not clean, FSInfo valid with count PLANT_COUNT: freeSpace() counts the FAT, the
@@ -1214,7 +1218,7 @@ PRI rewriteCase() | bPre, status
     utils.evaluateSubBool(entryNameVerdict(lblSec, lblOfs, @"TESTLABEL  "), @"the label entry, in its slot, holds TESTLABEL, and every other byte of its sector is as before (raw)", TRUE)
     utils.evaluateSubBool(labelCountIs(1), @"the root's whole chain holds one label entry (raw)", TRUE)
     utils.evaluateSubBool(bootVerdict(@"TESTLABEL  "), @"the boot sector's label field holds TESTLABEL (when BS_BootSig is $29) and every other byte of it is as before (raw)", TRUE)
-    utils.evaluateSubBool(snapAfter(lblSec, vbrSec, bkSec, -1), @"nothing else changed: the reserved area, both FATs' first sectors outside FAT[1], and the root's chain (raw snapshot)", TRUE)
+    utils.evaluateSubBool(snapAfter(lblSec, vbrSec, bkAllow(), -1), @"nothing else changed: the reserved area, both FATs' first sectors outside FAT[1], and the root's chain (raw snapshot)", TRUE)
     utils.evaluateSubBool(labelIs(@"TESTLABEL  "), @"volumeLabel()", TRUE)
     utils.showSubTestResults()
     setCur(@"TESTLABEL  ")
@@ -1311,7 +1315,7 @@ PRI attrCase() | attrFound, bPlant, bMount, bLabel, bPre, status, bEntry, bBoot,
     status := sd.setVolumeLabel(@"UPDATEDFORM")
     bEntry := entryNameVerdict(lblSec, lblOfs, @"UPDATEDFORM") AND BYTE[@chkBuf][lblOfs + map.DE_ATTR] == sd.ATTR_VOLUME_ID | sd.ATTR_ARCHIVE
     bBoot := bootVerdict(@"UPDATEDFORM")
-    bSnap := snapAfter(lblSec, vbrSec, bkSec, -1)
+    bSnap := snapAfter(lblSec, vbrSec, bkAllow(), -1)
     utils.startTest(@"A label entry with attribute $28 is found at mount and updated by setVolumeLabel()")
     utils.setCheckCountPerTest(7)
     utils.evaluateSubBool(bPlant, @"the label entry planted with attribute $28 and the name ATTRFORM (raw)", TRUE)
@@ -1353,7 +1357,7 @@ PRI createCase() | bPlant, status, freeStatus, sector, ofs, bPre, bEntry, bOne, 
     bEntry := newEntryVerdict(sector, ofs, @"ENTRYMADE  ")
     bOne := labelCountIs(1)
     bBoot := bootVerdict(@"ENTRYMADE  ")
-    bSnap := snapAfter(sector, vbrSec, bkSec, -1)
+    bSnap := snapAfter(sector, vbrSec, bkAllow(), -1)
     bLabel := labelIs(@"ENTRYMADE  ")
     utils.startTest(@"setVolumeLabel() creates the root label entry when the root has none")
     utils.setCheckCountPerTest(7)
@@ -1386,7 +1390,7 @@ PRI kanjiCase() | bPre, status, bEntry, bBoot, bSnap, firstByte, bMount, bLabel
     status := sd.setVolumeLabel(@e5Text)
     bEntry := entryNameVerdict(lblSec, lblOfs, @e5Stored)
     bBoot := bootVerdict(@e5Field)
-    bSnap := snapAfter(lblSec, vbrSec, bkSec, -1)
+    bSnap := snapAfter(lblSec, vbrSec, bkAllow(), -1)
     firstByte := BYTE[sd.volumeLabel()]
     bMount := remountClean()
     bLabel := labelIs(@e5Field)
@@ -1629,7 +1633,7 @@ PRI emptyCase() | keepStatus, scanStatus, sector, ofs, count, bPre, status, bDel
     bNone := labelCountIs(0)
     bBoot := bootVerdict(@noNameText)
     bBk := bkVerdict(@noNameText)
-    bSnap := snapAfter(sector, vbrSec, bkSec, -1)
+    bSnap := snapAfter(sector, vbrSec, bkAllow(), -1)
     bLabel := labelIs(@noNameText)
     utils.startTest(@"An empty label removes the label: the root keeps no label entry and both boot sectors hold NO NAME")
     utils.setCheckCountPerTest(8)
@@ -1658,7 +1662,7 @@ PRI emptyNoEntryCase() | bPre, status, bNone, bBoot, bSnap
     status := sd.setVolumeLabel(@emptyText)
     bNone := labelCountIs(0)
     bBoot := bootVerdict(@noNameText)
-    bSnap := snapAfter(-1, vbrSec, bkSec, -1)
+    bSnap := snapAfter(-1, vbrSec, bkAllow(), -1)
     utils.startTest(@"An empty label on a root with no label entry leaves the root as it is and writes NO NAME into both boot sectors")
     utils.setCheckCountPerTest(5)
     utils.evaluateSubBool(bPre, @"the root holds no label entry, and the before-state was read (raw)", TRUE)
@@ -1819,7 +1823,11 @@ PRI failureGroup()
     failCase(@"setVolumeLabel() reports a root directory read failure and keeps the label", lblSec, sd.TF_READ | sd.TF_STICKY, @"FAILREAD", 0, sd.E_CRC_ERROR)
     failCase(@"setVolumeLabel() reports a refused write of the label entry and changes no copy of the label", lblSec, sd.TF_WRITE, @"FAILWRITE", 1, sd.E_WRITE_REJECTED)
     failCase(@"A boot sector read that fails after the label entry was written returns E_CRC_ERROR: the entry holds the new label, the boot sectors and volumeLabel() the old", vbrSec, sd.TF_READ | sd.TF_STICKY, @"BOOTREAD", 2, sd.E_CRC_ERROR)
-    failCase(@"A boot sector write that is refused after the label entry was written returns E_WRITE_REJECTED: the entry holds the new label, the boot sectors and volumeLabel() the old", vbrSec, sd.TF_WRITE, @"BOOTWRITE", 3, sd.E_WRITE_REJECTED)
+    readSec(vbrSec, @bootBefore)
+    ifnot bootWritable()
+        notRun(@"A boot sector write that is refused after the label entry was written returns E_WRITE_REJECTED: the entry holds the new label, the boot sectors and volumeLabel() the old", @"the boot sector carries no label field: BS_BootSig is not $29, so it is never written")
+    else
+        failCase(@"A boot sector write that is refused after the label entry was written returns E_WRITE_REJECTED: the entry holds the new label, the boot sectors and volumeLabel() the old", vbrSec, sd.TF_WRITE, @"BOOTWRITE", 3, sd.E_WRITE_REJECTED)
     if bkSec == -1
         notRun(@"A backup boot sector read that fails returns E_CRC_ERROR: the entry and the boot sector hold the new label, the backup and volumeLabel() the old", @"the volume has no backup boot record")
     else
@@ -1944,18 +1952,20 @@ PRI growthNotRun(pWhy)
     notRun(@"A refused write of the label entry after the root grew returns E_WRITE_REJECTED and leaves the root one zeroed cluster longer, with a valid chain (raw)", pWhy)
     notRun(@"A refused write of the boot sector after the root grew returns E_WRITE_REJECTED: the root one cluster longer, its entry holding the new label, the boot sector and volumeLabel() the old (raw)", pWhy)
 
-PRI lastSlotCase() | bPre, start, status, bEntry, len, bChain, bBoot, bSnap
+PRI lastSlotCase() | bPre, start, labelStatus, walkStatus, bEntry, len, bChain, bBoot, bBk, bSnap
 ' The one free slot the fill left is taken by the label entry, and the root does not grow. The
 ' writes the call makes are counted for the growth cases. The entry is then written over with a
 ' filler, so the root has no free slot and no label.
 '
 ' @local bPre - The before-state was read
 ' @local start - getTestWriteCallCount() before the call
-' @local status - setVolumeLabel()'s status
+' @local labelStatus - setVolumeLabel()'s status
+' @local walkStatus - The chain walk's status
 ' @local bEntry - The entry's verdict
 ' @local len - The root's clusters after the call
 ' @local bChain - The chain as before in both FATs
 ' @local bBoot - The boot sector's verdict
+' @local bBk - The backup's verdict
 ' @local bSnap - The snapshot's verdict
 
     if lastFreeSec == -1
@@ -1964,19 +1974,22 @@ PRI lastSlotCase() | bPre, start, status, bEntry, len, bChain, bBoot, bSnap
         return
     bPre := labelPre(lastFreeSec)
     start := sd.getTestWriteCallCount()
-    status := sd.setVolumeLabel(@"LASTSLOT")
+    labelStatus := sd.setVolumeLabel(@"LASTSLOT")
     lastWrites := sd.getTestWriteCallCount() - start
     bEntry := newEntryVerdict(lastFreeSec, lastFreeOfs, @"LASTSLOT   ")
-    len, _, status := map.chainWalk(rootClus, 0, map.CHECK_FAT2)
-    bChain := status == sd.SUCCESS AND len == rootLen
+    len, _, walkStatus := map.chainWalk(rootClus, 0, map.CHECK_FAT2)
+    bChain := walkStatus == sd.SUCCESS AND len == rootLen
     bBoot := bootVerdict(@"LASTSLOT   ")
-    bSnap := snapAfter(lastFreeSec, vbrSec, bkSec, -1)
+    bBk := bkVerdict(@"LASTSLOT   ")
+    bSnap := snapAfter(lastFreeSec, vbrSec, bkAllow(), -1)
     utils.startTest(@"setVolumeLabel() takes the root's last free slot without growing it")
-    utils.setCheckCountPerTest(5)
+    utils.setCheckCountPerTest(7)
     utils.evaluateSubBool(bPre, @"the before-state was read (raw)", TRUE)
+    utils.evaluateSubValue(labelStatus, @"setVolumeLabel(LASTSLOT)", sd.SUCCESS)
     utils.evaluateSubBool(bEntry, @"the root's one free slot holds LASTSLOT, attribute $08, cluster and size 0, every other byte of its sector as before (raw)", TRUE)
     utils.evaluateSubBool(bChain, @"the root's chain is its length as found, FAT1 and FAT2 equal along it (raw)", TRUE)
     utils.evaluateSubBool(bBoot, @"the boot sector's label field holds LASTSLOT (raw)", TRUE)
+    utils.evaluateSubBool(bBk, @"the backup boot sector's label field holds LASTSLOT where the driver writes it, else the backup as before (raw)", TRUE)
     utils.evaluateSubBool(bSnap, @"nothing else changed (raw snapshot)", TRUE)
     utils.showSubTestResults()
     nextFiller(@fillEnt)
@@ -2033,7 +2046,7 @@ PRI diskFullCase() | bPre, status, len, bChain, bSnap
     utils.evaluateSubBool(bSnap, @"nothing changed: no sector is allowed to (raw snapshot)", TRUE)
     utils.showSubTestResults()
 
-PRI growCase() | newClus, bFree, bPre, start, status, written, len, lastClus, bChain, bEntry, zeroAt, bZero, nUnexp, bWin, bBoot, bSnap, syncStatus, count, hint, bFsi
+PRI growCase() | newClus, bFree, bPre, start, labelStatus, written, len, lastClus, bChain, bEntry, zeroAt, bZero, nUnexp, bWin, bBoot, bBk, bSnap, syncStatus, count, hint, fsiStatus, bFsi
 ' The root full with no label entry: it grows by the first free cluster after its last, zeroed,
 ' linked in both FATs, and the entry takes the new cluster's first slot. Then a remount reads the
 ' label there and a second call rewrites it in place; then a growth whose entry write is refused,
@@ -2043,7 +2056,7 @@ PRI growCase() | newClus, bFree, bPre, start, status, written, len, lastClus, bC
 ' @local bFree - It read free in both FATs before
 ' @local bPre - The before-state was read
 ' @local start - getTestWriteCallCount() before the call
-' @local status - A step's status
+' @local labelStatus - setVolumeLabel()'s status
 ' @local written - The writes the call made
 ' @local len - The root's clusters after it
 ' @local lastClus - Its last cluster after it
@@ -2054,17 +2067,19 @@ PRI growCase() | newClus, bFree, bPre, start, status, written, len, lastClus, bC
 ' @local nUnexp - FAT window cells changed that may not
 ' @local bWin - None
 ' @local bBoot - The boot sector's verdict
+' @local bBk - The backup's verdict
 ' @local bSnap - The snapshot's verdict
 ' @local syncStatus - sync()'s status
 ' @local count - FSInfo's free count after it
 ' @local hint - Its hint
+' @local fsiStatus - The FSInfo read's status
 ' @local bFsi - FSInfo lower by one, the hint a data cluster
 
     newClus := predictGrowth()
     bFree := newClus > 0 AND fatWinSave(rootTail, newClus) AND freeBefore(newClus)
     bPre := bFree AND labelPre(map.clusterSector(newClus))
     start := sd.getTestWriteCallCount()
-    status := sd.setVolumeLabel(@"GROWN")
+    labelStatus := sd.setVolumeLabel(@"GROWN")
     written := sd.getTestWriteCallCount() - start
     growWrites := written - lastWrites
     len, lastClus := rootShape()
@@ -2075,22 +2090,24 @@ PRI growCase() | newClus, bFree, bPre, start, status, written, len, lastClus, bC
     nUnexp := fatWinUnexpected(rootTail, newClus)
     bWin := nUnexp == 0
     bBoot := bootVerdict(@"GROWN      ")
+    bBk := bkVerdict(@"GROWN      ")
     allowFatWin(rootTail, newClus)
-    bSnap := snapAfter(map.clusterSector(newClus), vbrSec, bkSec, fsiSec)
+    bSnap := snapAfter(map.clusterSector(newClus), vbrSec, bkAllow(), fsiSec)
     syncStatus := sd.sync()
     bFsi := TRUE
     if bCapFsi
-        count, hint, status := map.fsInfo()
-        bFsi := status == sd.SUCCESS AND count == fsiCountGrow - 1 AND map.isDataCluster(hint)
+        count, hint, fsiStatus := map.fsInfo()
+        bFsi := fsiStatus == sd.SUCCESS AND count == fsiCountGrow - 1 AND map.isDataCluster(hint)
     utils.startTest(@"On a full root with no label entry setVolumeLabel() grows the root by one zeroed cluster, the first free one after its last, and puts the entry in its first slot (raw)")
-    utils.setCheckCountPerTest(9)
+    utils.setCheckCountPerTest(10)
     utils.evaluateSubBool(bPre, @"the cluster after the root's last that reads free in FAT1, free in both FATs, and the before-state read (raw)", TRUE)
-    utils.evaluateSubValue(status, @"setVolumeLabel(GROWN)", sd.SUCCESS)
+    utils.evaluateSubValue(labelStatus, @"setVolumeLabel(GROWN)", sd.SUCCESS)
     utils.evaluateSubBool(bChain, @"the root's chain one cluster longer, ending in that cluster, FAT1 and FAT2 equal along it (raw)", TRUE)
     utils.evaluateSubBool(bEntry, @"the new cluster's first slot holds GROWN, attribute $08, cluster and size 0 (raw)", TRUE)
     utils.evaluateSubBool(bZero, @"every byte of the new cluster past its first slot is zero (raw)", TRUE)
     utils.evaluateSubBool(bWin, @"no other FAT cell of the sectors holding the root's last cell and the new one changed, in FAT1 and FAT2 (raw)", TRUE)
     utils.evaluateSubBool(bBoot, @"the boot sector's label field holds GROWN (raw)", TRUE)
+    utils.evaluateSubBool(bBk, @"the backup boot sector's label field holds GROWN where the driver writes it, else the backup as before (raw)", TRUE)
     utils.evaluateSubBool(bSnap, @"nothing else changed: the filled root's sectors among them (raw snapshot)", TRUE)
     utils.evaluateSubBool(syncStatus == sd.SUCCESS AND bFsi, @"after sync(), FSInfo's free count one lower, its hint a data cluster (raw)", TRUE)
     utils.showSubTestResults()
@@ -2100,7 +2117,7 @@ PRI growCase() | newClus, bFree, bPre, start, status, written, len, lastClus, bC
     entryFailCase()
     bootFailCase()
 
-PRI secondClusterCase(grownClus) | bMount, bLabel, bPre, status, bEntry, len, lastClus, bChain, bSnap
+PRI secondClusterCase(grownClus) | bMount, bLabel, bPre, status, bEntry, len, lastClus, bChain, bBoot, bBk, bSnap
 ' A remount finds the label entry in the cluster the root grew by, its second or later, and a call
 ' rewrites that entry in place, growing nothing.
 '
@@ -2113,6 +2130,8 @@ PRI secondClusterCase(grownClus) | bMount, bLabel, bPre, status, bEntry, len, la
 ' @local len - The root's clusters after it
 ' @local lastClus - Its last cluster
 ' @local bChain - The chain as after the growth
+' @local bBoot - The boot sector's verdict
+' @local bBk - The backup's verdict
 ' @local bSnap - The snapshot's verdict
 
     bMount := remountClean()
@@ -2122,14 +2141,18 @@ PRI secondClusterCase(grownClus) | bMount, bLabel, bPre, status, bEntry, len, la
     bEntry := entryNameVerdict(map.clusterSector(grownClus), 0, @"SECONDCLUS ")
     len, lastClus := rootShape()
     bChain := len == rootLen + 1 AND lastClus == grownClus
-    bSnap := snapAfter(map.clusterSector(grownClus), vbrSec, bkSec, -1)
+    bBoot := bootVerdict(@"SECONDCLUS ")
+    bBk := bkVerdict(@"SECONDCLUS ")
+    bSnap := snapAfter(map.clusterSector(grownClus), vbrSec, bkAllow(), -1)
     utils.startTest(@"The next mount finds the label entry in the cluster the root grew by, and setVolumeLabel() rewrites it there (raw)")
-    utils.setCheckCountPerTest(6)
+    utils.setCheckCountPerTest(8)
     utils.evaluateSubBool(bMount AND bPre, @"remount, and the before-state read", TRUE)
     utils.evaluateSubBool(bLabel, @"volumeLabel() is GROWN, from the entry in the root's last cluster", TRUE)
     utils.evaluateSubValue(status, @"setVolumeLabel(SECONDCLUS)", sd.SUCCESS)
     utils.evaluateSubBool(bEntry, @"that entry holds SECONDCLUS, every other byte of its sector as before (raw)", TRUE)
     utils.evaluateSubBool(bChain, @"the root's chain as after the growth (raw)", TRUE)
+    utils.evaluateSubBool(bBoot, @"the boot sector's label field holds SECONDCLUS (raw)", TRUE)
+    utils.evaluateSubBool(bBk, @"the backup boot sector's label field holds SECONDCLUS where the driver writes it, else the backup as before (raw)", TRUE)
     utils.evaluateSubBool(bSnap, @"nothing else changed (raw snapshot)", TRUE)
     utils.showSubTestResults()
     setCur(@"SECONDCLUS ")
@@ -2192,6 +2215,10 @@ PRI bootFailCase() | newClus, bPre, status, len, lastClus, bChain, bEntry, bBoot
 ' @local bBk - The backup as before
 ' @local bLabel - volumeLabel() as before
 
+    readSec(vbrSec, @bootBefore)
+    ifnot bootWritable()
+        notRun(@"A refused write of the boot sector after the root grew returns E_WRITE_REJECTED: the root one cluster longer, its entry holding the new label, the boot sector and volumeLabel() the old (raw)", @"the boot sector carries no label field: BS_BootSig is not $29, so it is never written")
+        return
     newClus := predictGrowth()
     bytemove(@prevLabel, sd.volumeLabel(), NAME_BYTES + 1)
     bPre := newClus > 0 AND labelPre(map.clusterSector(newClus))
@@ -2683,11 +2710,12 @@ PRI errorRidesCase() | bPlant, mStatus, readStatus, writeStatus, cellOne, cellTw
 ' Teardown
 ' =================================================================================================
 
-PRI teardown() | bRaw, bWrites, bSectors, bFats, len, status, bChain, mStatus, bLabel
+PRI teardown() | bRaw, bWrites, bSectors, bFats, len, status, bChain, mStatus, scanStatus, sector, ofs, count, bEntry, bField, bLabel
 ' Put the card back as captured, from raw mode, on every exit path: a root the growth fixture left
 ' filled or grown is cut back raw, then the captured sectors are written back and FAT[0] and FAT[1]
-' of both FATs cell by cell, and everything is read back. Then the volume is mounted to show its
-' label as found; the caller's unmount ends that session, which only reads.
+' of both FATs cell by cell, and everything is read back. Then the volume is mounted, its label
+' entry and boot field read raw against the capture, and volumeLabel() judged against the label
+' those records name; the caller's unmount ends that session, which only reads.
 '
 ' @local bRaw - The card is in raw mode
 ' @local bWrites - Every write-back landed
@@ -2697,7 +2725,13 @@ PRI teardown() | bRaw, bWrites, bSectors, bFats, len, status, bChain, mStatus, b
 ' @local status - The walk's status
 ' @local bChain - The root's chain its length as found
 ' @local mStatus - The final mount's status
-' @local bLabel - volumeLabel() as found
+' @local scanStatus - The raw label scan's status
+' @local sector - The label entry's sector
+' @local ofs - Its offset
+' @local count - Label entries
+' @local bEntry - The label entry as captured, or none as captured
+' @local bField - The boot sector's BS_BootSig and label field as captured
+' @local bLabel - volumeLabel() is the label those records name
 
     ifnot bCaptured
         return
@@ -2718,11 +2752,30 @@ PRI teardown() | bRaw, bWrites, bSectors, bFats, len, status, bChain, mStatus, b
     utils.evaluateSubBool(bChain, @"the root's chain its length as found, FAT1 and FAT2 equal along it (raw)", TRUE)
     utils.showSubTestResults()
     mStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    bLabel := mStatus == sd.SUCCESS AND utils.bytesEqual(sd.volumeLabel(), @labelFound, NAME_BYTES + 1)
-    utils.startTest(@"CLEAN-UP: the volume mounts and volumeLabel() is its label as the suite found it")
-    utils.setCheckCountPerTest(2)
+    scanStatus, sector, ofs, count := labelScan()
+    if capRootASec <> -1
+        bEntry := scanStatus == sd.SUCCESS AND sector == capRootASec AND ofs == capRootAOfs AND utils.bytesEqual(@labelEnt, @capRootA + capRootAOfs, NAME_BYTES)
+    else
+        bEntry := scanStatus == sd.E_FILE_NOT_FOUND
+    bField := readSec(vbrSec, @ioBuf) AND utils.bytesEqual(@ioBuf + BS_VOL_LABEL, @capVbr + BS_VOL_LABEL, NAME_BYTES) AND BYTE[@ioBuf][BS_BOOT_SIG] == BYTE[@capVbr][BS_BOOT_SIG]
+    ' The label the records name: the root entry's (a stored $05 is the label's $E5), else the boot
+    ' sector's field when its BS_BootSig is $29, else NO NAME
+    if capRootASec <> -1
+        bytemove(@expBuf, @capRootA + capRootAOfs, NAME_BYTES)
+        if expBuf[0] == map.NAME_KANJI_E5
+            expBuf[0] := map.NAME_DELETED
+    elseif BYTE[@capVbr][BS_BOOT_SIG] == EXT_BOOT_SIG
+        bytemove(@expBuf, @capVbr + BS_VOL_LABEL, NAME_BYTES)
+    else
+        bytemove(@expBuf, @noNameText, NAME_BYTES)
+    expBuf[NAME_BYTES] := 0
+    bLabel := mStatus == sd.SUCCESS AND labelIs(@expBuf)
+    utils.startTest(@"CLEAN-UP: the volume mounts with its label records as the suite found them, read raw, and volumeLabel() is the label those records name")
+    utils.setCheckCountPerTest(4)
     utils.evaluateSubValue(mStatus, @"mount()", sd.SUCCESS)
-    utils.evaluateSubBool(bLabel, @"volumeLabel() as found", TRUE)
+    utils.evaluateSubBool(bEntry, @"the root's label entry in its slot as found with its name as found, or no label entry when it had none (raw)", TRUE)
+    utils.evaluateSubBool(bField, @"the boot sector's BS_BootSig and label field as found (raw)", TRUE)
+    utils.evaluateSubBool(bLabel, @"volumeLabel(): the root entry's name, else the boot sector's field when BS_BootSig is $29, else NO NAME", TRUE)
     utils.showSubTestResults()
 
 PRI restoreAll() : bOk | copyIdx, len, idx, cell, status
@@ -2750,9 +2803,9 @@ PRI restoreAll() : bOk | copyIdx, len, idx, cell, status
         ifnot restoreFill()
             bOk := FALSE
         bRootTouched := FALSE
-    if bTgSaved
-        restoreTg()
-        bOk := bOk AND NOT bTgSaved
+    if bLostPlanted
+        lostClusterRestore()
+        bOk := bOk AND NOT bLostPlanted
     if capRootASec <> -1
         bOk := writeSec(capRootASec, @capRootA) AND bOk
     if capRootBSec <> -1
@@ -3232,6 +3285,16 @@ PRI bkWritable() : bWrite
 ' @returns bWrite - TRUE when all hold
 
     bWrite := bkSec <> -1 AND WORD[@bkBefore][BOOT_SIG_OFS / 2] == BOOT_SIG_WORD AND BYTE[@bkBefore][BS_BOOT_SIG] == EXT_BOOT_SIG
+
+PRI bkAllow() : sector
+' The backup boot sector, for a snapshot's allow list, only when the driver writes it (bkWritable()
+' of the copy labelPre() read); otherwise -1, so the snapshot requires it unchanged.
+'
+' @returns sector - bkSec, or -1
+
+    sector := -1
+    if bkWritable()
+        sector := bkSec
 
 PRI labelStoredAll(pStored) : bOk | status, sector, ofs, count
 ' Whether the root's one label entry holds these 11 bytes, and both boot records' label fields too
