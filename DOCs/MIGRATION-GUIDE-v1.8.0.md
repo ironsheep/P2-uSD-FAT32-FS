@@ -9,7 +9,7 @@ It also covers the volumes and cluster chains the driver now refuses at `mount()
 takes. Sections 11 to 15 cover read-only files, the `.` and `..` entries, entries with no
 first cluster, the names `moveFile()` and `fileName()` handle, the backup boot sector and
 boot-sector label at mount, and the end of the clock. Section 16 covers a full directory
-growing when a create needs room.
+growing when a create needs room. Section 17 covers `stop()` handing the card back idle.
 
 For the full picture of how error reporting now works, see
 [ERROR-HANDLING-GUIDE.md](ERROR-HANDLING-GUIDE.md).
@@ -547,6 +547,36 @@ root then returns `E_DIR_FULL` or `E_DISK_FULL`.
 **What to change:** code that handled `E_DIR_FULL` by deleting entries should also handle
 `E_DISK_FULL` by freeing space. Nothing else.
 
+## 17. `stop()` hands the card back idle
+
+**Before:** `stop()` unmounted, sent `CMD59(0)` if CRC checking was on, and halted the worker.
+The card was left as its last command left it, and no clock followed the last chip-select rise.
+One user reported, with a different driver, that some cards would not boot the P2 after a reset
+until the card had been put idle (`CMD0`, deselect, 16 clocks) at dismount.
+
+**Now:** after the CRC restore, `stop()` has the worker send `CMD0` (the card enters the idle
+state), raise chip select, clock 16 times with chip select and MOSI high, and clear the
+smart-pin modes of SCK, MOSI and MISO. Then the worker halts, and a halted cog stops driving
+its pins, so after `stop()` all four SPI pins, chip select included, are high-Z. The card's own
+pull-up on CD/DAT3 (connected at power-up; this driver never sends ACMD42, which would
+disconnect it) or a pull-up on your board keeps it deselected. A P2 reset re-initialises every
+pin anyway; what the next program or the boot ROM meets is the card, and it is now idle.
+
+- The status `stop()` returns is unchanged: the final unmount's. A card that does not answer
+  `CMD0` costs the write busy ceiling (up to 1 s) plus the 1 s command timeout. The `CMD59(0)`
+  and the hand-back are each waited for at most 4 s, so `stop()` completes even if the worker
+  is wedged.
+- If the card is still busy programming at the write ceiling, `CMD0` is sent anyway and the
+  write is abandoned: the SD specification says `CMD0` ends any active programming. A normal
+  `stop()` never meets this, since every write waits out its busy.
+- A worker that never initialised the card sends it nothing.
+- After `stop()` the card is idle, so firmware that runs next (or this driver's next `mount()`
+  or `initCardOnly()`) meets a card that has been reset. A reset without `stop()` skips this.
+- `unmount()` is unchanged: the card stays the driver's after it, and the next `mount()` or
+  `initCardOnly()` initializes it.
+
+**What to change:** nothing.
+
 ---
 
 ## Summary: what actually breaks
@@ -599,6 +629,9 @@ root then returns `E_DIR_FULL` or `E_DISK_FULL`.
 20. `E_DIR_FULL` from `createFileNew()`, `newDirectory()` or `moveFile()`: a full directory now
     grows, so it is returned only at the 65,536-entry size limit. A full directory on a
     volume with no free cluster returns `E_DISK_FULL`.
+21. Nothing breaks, but `stop()` now sends the card `CMD0` and clocks it before halting the
+    worker: it can take up to a few seconds longer when the card is pulled or wedged, and
+    the SPI pins are high-Z afterwards (section 17).
 
 Everything else about these two methods -- their parameters, and the shape of a partial
 transfer -- is unchanged.

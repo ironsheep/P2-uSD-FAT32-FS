@@ -13,6 +13,18 @@ behave alike, and high-speed mode can be left without stranding the card.
 
 ### Bug Fixes
 
+- **`stop()` now hands the card back idle.** It left the card as its last command left it,
+  with no clock after the last chip-select rise. One user reported, with a different driver,
+  that some cards would not boot the P2 after a reset until the card had been put idle at
+  dismount (`CMD0`, deselect, 16 clocks); this driver now does the same. After the CRC restore
+  and before the worker cog stops, `stop()` has the worker send `CMD0`, raise chip select, clock
+  16 times with chip select and MOSI high, and clear the SCK, MOSI and MISO smart-pin modes.
+  If the card is still busy at the write ceiling the `CMD0` is sent anyway, and a write still
+  programming is abandoned (the SD specification says `CMD0` ends programming). A card that
+  does not answer costs the busy ceiling plus the 1 s command timeout; the `CMD59(0)` and the
+  hand-back are each waited for at most 4 s, so `stop()` still completes with a wedged worker.
+  None of this changes what `stop()` returns. `unmount()` is unchanged. A reset without
+  `stop()` still skips this. See the migration guide, section 17.
 - **A full directory now grows when a create needs room, instead of refusing every create
   for good.** The driver added a cluster to a directory only when a create took its last
   free slot. If that growth could not happen then (the volume had no free cluster, or the

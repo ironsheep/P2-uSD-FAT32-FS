@@ -1164,6 +1164,52 @@ driver's, and the next `mount()` re-probes it. A P2 reset or power loss **withou
 to CRC OFF is **unmeasured**. Firmware that runs next and sends placeholder command CRCs
 would have its commands refused; this driver's own next mount is unaffected.
 
+**Handing the card back idle.** The CRC restore is followed, in the same
+worker command sequence and before the worker cog stops, by a second hand-back
+(`CMD_RELEASE_CARD`, `do_release_card()`). One user reported, with a different driver, that
+some cards would not boot the P2 after a reset until the card had been put idle (CMD0,
+deselect, 16 clocks) at dismount; this driver used to leave the card as its last command left
+it, with no clock after the last chip-select rise, and now does the same. The cause of that
+report is not established here; the specification asks the host to keep clocking after the
+last transaction (§4.4). The worker, which still owns the pins:
+
+1. selects the card and waits for any busy to end, with the wait every write ends with
+   (§7.2.4: a deselected card cannot show busy). The busy getters are saved and restored
+   around it;
+2. sends `CMD0` through `cmd()`, the primitive init uses, which raises CS after the frame. It
+   is sent even if the busy wait reached its ceiling: it is the only reset there is, and
+   §7.2.4 says CMD0 "will terminate any pending or active programming operation" and "may
+   destroy the data formats on the card", so a write still programming past the ceiling is
+   abandoned. §7.2.7: the card enters the idle state on CMD0; in SPI mode it does not leave
+   SPI mode (§7.2.1). An `R1` of `$01` clears `hs_mode_active`, since an idle card is in
+   default speed. `cmd_crc_on` stays as the `CMD59(0)` before it left it: §7.2.2 says checking
+   follows CMD59, whether CMD0 clears it is not stated, and it is not measured;
+3. clocks two bytes of `$FF` through the smart pins with CS high, MOSI high (16 clocks);
+4. clears the smart-pin modes of SCK, MOSI and MISO.
+
+Then `stop()` halts the worker. A halted cog's OUT and DIR no longer reach a pin (P2
+Knowledge Base, `COGSTOP`), so **after `stop()` all four pins, chip select included, are
+high-Z.** The card stays deselected through the pull-up on its CD/DAT3 pin, which is
+connected at power-up (§3.7.1, pin table note 3) and is disconnected only by ACMD42, which
+this driver never sends (§7.3.1.3 command table), or through a pull-up on the board. A P2
+reset re-initialises every pin anyway, so what a boot ROM meets is the card's state, not the
+pin state between `stop()` and the reset; that is why the card is idled. Whether the pins
+were driven after `COGSTOP` before this step is not something the Knowledge Base text
+establishes for the modes used here.
+
+Whatever step 1 came to, steps 2 to 4 run. A card that does not answer (pulled, wedged)
+costs the busy ceiling plus the 1 s `R1` timeout. None of this fails `stop()` or changes its
+returned status; the outcome is logged like the `CMD59(0)` restore. The `CMD59(0)` and the
+hand-back are each waited for at most `STOP_WAIT_MS` (4 s, lock and worker together,
+`send_command_bounded()`), so a wedged or halted worker cannot strand `stop()`; the final
+unmount keeps the unbounded wait of every unmount. Both are sent only to a card that has
+answered this worker (`card_answered`); a worker that never heard from the card sends nothing.
+`unmount()` does not do this for the same reason it does not send `CMD59(0)`: the card stays
+the driver's and the next `mount()` re-initializes it. A P2 reset without `stop()` skips the
+hand-back. The lifecycle suite sees only that a CMD0 reached the card: the first reply the
+next init draws (CMD12's R1) carries the idle bit (§7.3.2.1). The clocks and the pin clear
+leave no trace in any reply; the bus recorder is the instrument for them.
+
 ## Where the Driver Departs from the SD Specification
 
 Every place the driver does something other than what the Physical Layer Simplified
@@ -1191,7 +1237,7 @@ the driver is written to the SPI-mode rules:
 - **The specification is silent** on whether a later CMD0 clears the CMD59 setting, on
   using chip-select deassert plus clocks as an abort, and on retry counts or clock counts.
   `recoverToIdle()` works inside that silence, and `stop()` returns the card to its
-  power-up CRC mode rather than assume a reset would.
+  power-up CRC mode before its `CMD0` rather than assume the reset would.
 
 ## Cluster Allocation
 
@@ -1451,7 +1497,7 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 |--------|-------------|
 | `mount(cs, mosi, miso, sck)` | Initialize card and mount filesystem |
 | `unmount()` | Flush all handles, update FSInfo, release every handle, unmount |
-| `stop()` | Stop worker cog and release hardware lock; returns the final unmount's status |
+| `stop()` | Hand the card back idle (CMD0, 16 clocks, pin modes cleared), stop worker cog and release hardware lock; returns the final unmount's status |
 | `error()` | Last error code for calling cog |
 | `handleError(handle)` | Why the last read/write on this handle came up short |
 | `lastFlushError()` | First failure of an automatic background flush (sticky) |

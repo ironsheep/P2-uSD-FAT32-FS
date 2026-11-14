@@ -427,6 +427,7 @@ CON ' command codes for worker cog
 #endif
 
   CMD_SET_CMD_CRC          = 52                                               ' Send CMD59 (CRC_ON_OFF): param0=1 turns the card's CRC checking on (command CRC-7 AND write-data CRC-16), 0 turns it off
+  CMD_RELEASE_CARD         = 54                                               ' Hand the card back idle (stop() only): CMD0, CS high, RELEASE_CLOCK_BYTES of clocks, SCK/MOSI/MISO smart-pin modes cleared
 
   CMD_READ_SECTOR_RAW      = 20                                               ' Raw single sector read: param0=sector, param1=buffer ptr (infrastructure - used across multiple feature flags)
 
@@ -1146,6 +1147,8 @@ CON ' Card initialization timing
   ACMD41_TIMEOUT_SECS      = 2                                                ' ACMD41 init loop timeout
   ACMD41_POLL_DELAY_MS     = 10                                               ' Delay between ACMD41 polls
   INIT_DUMMY_BYTES         = 10                                               ' Dummy bytes after smart pin init (80+ clocks)
+  STOP_WAIT_MS             = 4000                                             ' Longest stop() waits for the worker on the CMD59(0) and on the hand-back (the busy ceiling plus the R1 timeout is about 2 s)
+  RELEASE_CLOCK_BYTES      = 2                                             ' Bytes clocked with CS high after the closing CMD0 of stop() (16 clocks, MOSI high)
   POST_INIT_DUMMY_REPS     = 8                                                ' Dummy transfers after speed change (64 clocks)
 
   ' Card Status Register (CSR) bits - returned by CMD13 (R2 response = R1 + status byte)
@@ -1388,6 +1391,7 @@ DAT  ' ---- Singleton Control ----
         card_warning_flags                      BYTE    CW_NONE                  ' Advisory bitmask (queried via cardWarnings())
         cmd_crc_on                              BYTE    FALSE                    ' TRUE while CMD59(1) is in force -- the card is checking the CRC-7 on every frame we send AND the CRC-16 on every block we write. initCard() leaves it TRUE on a card that proved enforcement (enableCrcByDefault)
         cmd_crc_probe                           BYTE    CRCP_NOT_RUN             ' What probeCommandCrc() established about THIS card (CRCP_* codes)
+        card_answered                           BYTE    FALSE                    ' TRUE from the first CMD0 reply of an init until stop() hands the card back: the card may be out of idle, so stop() sends it CMD0. start() and initCard() clear it
 #ifdef SD_INCLUDE_DEBUG
         cmd13_pre_capture                       BYTE    0[7]                     ' MISO bytes received DURING CMD13 command transmission (full-duplex)
 #endif
@@ -2136,6 +2140,7 @@ PUB start(_cs, _mosi, _miso, _sck) : workerCogId | gotLock, gotCog
       ' Initialize parameter block
       pb_cmd := CMD_NONE
       pb_status := SUCCESS
+      card_answered := FALSE                            ' a new worker has not spoken to the card
       sec_in_buf := -1                                  ' Invalidate buffer
 #ifdef SD_WRITE_TRACE
       trace_rec := @trace_idle                          ' the worker's commands store through trace_rec from their first byte, so it must point at a record before the worker runs
@@ -2169,7 +2174,7 @@ PUB start(_cs, _mosi, _miso, _sck) : workerCogId | gotLock, gotCog
         workerCogId := cog_id
         set_error(SUCCESS)                              ' write-on-exit: start() never reaches send_command()
 
-PUB stop() : status | crc_status
+PUB stop() : status | crc_status, release_status
 '' Stop worker cog - cleanly shut down the worker cog and release resources.
 '' Safe to call even if not started.
 ''
@@ -2209,8 +2214,51 @@ PUB stop() : status | crc_status
 '' mode ... including CMD0" and says nothing about CMD0 clearing it. This driver's own
 '' next mount() is unaffected either way: every frame it sends carries a correct CRC-7.
 ''
+'' THE CARD IS HANDED BACK IDLE, THEN THE PINS ARE LET GO. After the CRC restore, and while
+'' the worker still owns the pins, stop() has the worker send CMD0 (GO_IDLE_STATE: the card
+'' enters the idle state on CMD0, Physical Layer 7.2.7; in SPI mode CMD0 does not leave SPI
+'' mode, 7.2.1), raise CS, clock 16 times with CS high and MOSI high, and clear the SCK, MOSI
+'' and MISO smart-pin modes. Then the worker is halted, and a halted cog's OUT and DIR no
+'' longer reach any pin (P2 Knowledge Base, COGSTOP): AFTER stop() ALL FOUR PINS, CS
+'' INCLUDED, ARE HIGH-Z. The card stays deselected through the pull-up on its CD/DAT3
+'' (CS) pin, which is connected at power-up (Physical Layer 3.7.1, pin table note 3) and is
+'' disconnected only by ACMD42, which this driver never sends (7.3.1.3 command table), or
+'' through a pull-up on the board. The pin state between stop() and a P2 reset is not what
+'' protects whatever boots next: a reset re-initialises every pin anyway. What it meets is
+'' the card, and the card is now idle.
+''
+'' WHY. One user reported, with a different driver, that some cards would not boot the P2
+'' after a reset until the card had been put idle (CMD0, deselect, 16 clocks) at dismount;
+'' this driver used to leave the card as its last command left it, with no clock after the
+'' last CS rise, and now does the same. The spec asks the host to keep clocking after the
+'' last transaction (4.4). The cause of that report is not established here.
+''
+'' The CMD0 and the CMD59(0) are sent only to a card that has answered this worker (a worker
+'' started and stopped without an init sends the card nothing). Before the CMD0 the worker
+'' selects the card and waits out its busy, the wait every write ends with. If the card is
+'' still busy at that ceiling, the CMD0 is sent anyway: it is the only reset there is, and
+'' Physical Layer 7.2.4 says CMD0 terminates "any pending or active programming operation"
+'' and "may destroy the data formats on the card", so A WRITE STILL PROGRAMMING PAST THE
+'' CEILING IS ABANDONED. A card that does not answer (pulled, wedged) costs the busy ceiling
+'' plus the 1 s R1 timeout. No outcome of the CMD0 fails stop() or changes the status it
+'' returns; it is logged, like the CMD59(0) restore. The next start() and mount() or
+'' initCardOnly() run a full init either way, since stop() clears the driver's mode.
+''
+'' STOP ALWAYS COMPLETES. The CMD59(0) and the hand-back are each waited for at most
+'' STOP_WAIT_MS (lock and worker together); a worker that is wedged or already halted cannot
+'' strand stop() there. After a timeout stop() halts the worker as usual. The final unmount is
+'' not bounded this way: it is the data's last chance, and its wait is the one every
+'' unmount has.
+''
+'' unmount() does NOT do this: after an unmount the card is still this driver's, and the next
+'' mount() re-initializes it. A P2 RESET OR A POWER LOSS WITHOUT stop() SKIPS THE HAND-BACK,
+'' so the card is left in the state the last command put it in. Whether CMD0 clears the
+'' CMD59 setting is not stated by the spec (7.2.2 says checking follows CMD59) and is not
+'' measured; the CMD59(0) is therefore sent first.
+''
 '' @returns status - SUCCESS (0), or the negative error code from the final unmount
 '' @local crc_status - result of the CMD59(0) that restores the power-up CRC mode (logged, never returned)
+'' @local release_status - result of the CMD0 that returns the card to idle (logged, never returned)
 
   status := SUCCESS
   if cog_id <> -1
@@ -2224,10 +2272,19 @@ PUB stop() : status | crc_status
     ' still went out under checking) and BEFORE the COGSTOP (only the worker may drive
     ' the pins). Through send_command like every other card access; the worker clears
     ' cmd_crc_on only if the card takes the CMD59(0).
-    if cmd_crc_on
-      crc_status := send_command(CMD_SET_CMD_CRC, CMD59_CRC_OFF, 0, 0, 0)
+    ' Only a card this worker has answered is sent anything. Both commands are bounded
+    ' (send_command_bounded) so that a worker that cannot answer cannot hold stop() here.
+    if cmd_crc_on AND card_answered
+      crc_status := send_command_bounded(CMD_SET_CMD_CRC, CMD59_CRC_OFF, STOP_WAIT_MS)
       if crc_status <> SUCCESS
         DEBUG[CH_API]("  [stop] CMD59(0) did not restore the card's CRC OFF mode: ", sdec_(crc_status), " -- the card may still be checking CRCs")
+
+    ' Hand the card back idle and the pins released -- AFTER the CMD59(0) (so the card is
+    ' reset in the CRC mode it powers up in) and BEFORE the COGSTOP (only the worker may
+    ' drive the pins). Its failure does not fail stop(), as the CMD59(0)'s does not.
+    release_status := send_command_bounded(CMD_RELEASE_CARD, 0, STOP_WAIT_MS)
+    if release_status <> SUCCESS
+      DEBUG[CH_API]("  [stop] Card not handed back idle: ", sdec_(release_status), " -- it may not have been reset")
 
     ' Stop the worker cog
     COGSTOP(cog_id)
@@ -4207,8 +4264,9 @@ PUB setCommandCRCChecking(enabled) : status | crc_arg
 '' default, so a setting chosen for one card never survives into the next. The card
 '' itself keeps whatever CMD59 last told it until it loses power, so the driver hands it
 '' back as it found it: stop() sends CMD59(0) after its final unmount when checking is
-'' on (unmount() does not -- the card is still this driver's). A P2 reset or power loss
-'' WITHOUT stop() leaves the card in CRC ON until power-off, and whether CMD0 alone
+'' on (unmount() does not -- the card is still this driver's), and then sends CMD0, so the
+'' card is handed back idle and, by the CMD59(0), in CRC OFF (see stop()). A P2 reset or power
+'' loss WITHOUT stop() leaves the card in CRC ON until power-off, and whether CMD0 alone
 '' returns it to CRC OFF is UNMEASURED. Firmware that runs next and sends placeholder
 '' command CRCs would then have its commands refused; this driver's own next mount() is
 '' unaffected, since every frame it sends carries a correct CRC-7.
@@ -7656,6 +7714,9 @@ PRI fs_worker() | cur_cmd, wr_status, slot
       CMD_SET_CMD_CRC:
         pb_status := do_set_cmd_crc(pb_param0)
 
+      CMD_RELEASE_CARD:
+        pb_status := do_release_card()
+
 #ifdef SD_INCLUDE_DEBUG
       CMD_DEBUG_SLOW_READ:
         ' DEBUG: Read sector byte-by-byte without streamer for comparison
@@ -8133,6 +8194,52 @@ PRI send_command(op_cmd, p0, p1, p2, p3) : status
 
   ' Both exits land here -- record the outcome for ERROR() (write-on-exit)
   set_error(status)
+
+PRI send_command_bounded(op_cmd, p0, limit_ms) : status | deadline, bLocked, bAttention
+' send_command() for stop()'s two last commands: the same mailbox and lock, but the lock
+' and the worker's answer are each waited for only until limit_ms has passed since the call,
+' so a worker that is wedged, or already halted, cannot hold the caller. send_command() is
+' unchanged and unbounded; every other call keeps it.
+'
+' It polls where send_command() sleeps in WAITATN, because WAITATN has no timeout. The
+' attention a finished command raises is consumed by POLLATN(). It does not write ERROR():
+' its only caller, stop(), writes its own status last. The worker is not told to abandon a
+' command that timed out; the caller halts it next.
+'
+' @param op_cmd - Command opcode to send
+' @param p0 - Parameter 0
+' @param limit_ms - Longest wait, in milliseconds, for the lock and for the worker together
+' @returns status - The worker's status, E_TIMEOUT when the lock or the worker's answer did not come in time, E_STACK_OVERFLOW as send_command() reports it, E_NOT_MOUNTED when no worker runs (E_ASYNC_BUSY when this cog's own async operation holds the lock)
+' @local deadline - GETMS() value after which the wait ends
+' @local bLocked - TRUE once api_lock is held
+' @local bAttention - POLLATN()'s result, read only to consume the attention
+
+  if cog_id == -1
+    status := E_NOT_MOUNTED
+#ifdef SD_INCLUDE_ASYNC
+  elseif async_active AND async_caller == COGID()
+    status := E_ASYNC_BUSY                                                      ' this cog's own async operation holds api_lock, and locks are not re-entrant
+#endif
+  else
+    deadline := GETMS() + limit_ms
+    status := E_TIMEOUT
+    bLocked := FALSE
+    repeat until bLocked OR (GETMS() - deadline > 0)
+      bLocked := LOCKTRY(api_lock)
+    if bLocked
+      pb_caller := COGID()
+      pb_param0 := p0
+      pb_param1 := 0
+      pb_param2 := 0
+      pb_param3 := 0
+      pb_cmd := op_cmd
+      repeat until pb_cmd == CMD_NONE OR (GETMS() - deadline > 0)
+        bAttention := POLLATN()
+      if pb_cmd == CMD_NONE
+        status := pb_status
+        if NOT checkStackGuard()
+          status := E_STACK_OVERFLOW
+      LOCKREL(api_lock)
 
 CON ' ---- Handle Management ----
 
@@ -14665,6 +14772,7 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
   cmd23_supported := FALSE
   cmd_crc_on := FALSE                                                           ' the SPI interface powers up in CRC OFF mode (spec 7.2.2); the probe and enableCrcByDefault() below decide what this card ends at
   cmd_crc_probe := CRCP_NOT_RUN
+  card_answered := FALSE                                                        ' this init has heard nothing from the card yet; the CMD0 loop below sets it
   hcs := 0
   ocr_value := 0
 
@@ -14878,6 +14986,7 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
 #ifdef SD_INCLUDE_HEALTH
   diag_init_got_response := got_response ? 1 : 0                                '  for getLastInitProbe()
 #endif
+  card_answered := got_response                                                 '  a card that answered CMD0 is one stop() must put back to idle, whether or not the rest of this init succeeds
 
   bSuccess := true                                                              '  optimistic - set false on any failure
 
@@ -18688,6 +18797,82 @@ PRI do_set_cmd_crc(bEnable) : status | resp
     cmd_crc_on := bEnable ? TRUE : FALSE
     status := SUCCESS
   DEBUG[CH_STATUS]("    [do_set_cmd_crc] enable=", udec_(bEnable), " R1=", uhex_byte_(resp), " status=", sdec_(status))
+
+#ifdef SD_INCLUDE_HEALTH
+PRI do_release_card() : status | resp, busy_status, saved_busy_ms, saved_busy_polls, saved_busy_timed_out, saved_busy_ticks
+#else
+PRI do_release_card() : status | resp, busy_status
+#endif
+' Worker-side hand-back of the card, run by stop() just before the worker is halted. The
+' contract and the reasons are on stop(). In order:
+'   1. If the card has answered this worker: with CS low, wait for the card's busy to end,
+'      the wait every write ends with. Physical Layer 7.2.4: a deselected card cannot show
+'      busy (it releases DataOut while it programs), so the card is selected for the check.
+'      The busy getters (debugGetLastBusy*) are saved before this wait and restored after
+'      it, so the hand-back leaves the last write's figures alone.
+'   2. CMD0 through cmd(), the primitive init uses, which raises CS when the frame is done.
+'      It is sent even when the busy wait reached its ceiling: it is the only reset there is,
+'      and 7.2.4 says CMD0 "will terminate any pending or active programming operation", so a
+'      write still programming at the ceiling is abandoned. R1 $01 means the card is idle:
+'      hs_mode_active is cleared, because CMD0 returns the card to default speed, and so is a
+'      high-speed switch-back owed to it. cmd_crc_on is left as the CMD59(0) before this left
+'      it: 7.2.2 says checking follows CMD59 and does not say CMD0 clears it.
+'   3. Whatever step 2 came to: RELEASE_CLOCK_BYTES of $FF through the smart pins with CS high
+'      (16 clocks, MOSI high), so the card sees clock edges after its last CS rise.
+'   4. SCK, MOSI and MISO smart-pin modes cleared (the pinclear() init uses to take the pins
+'      back). CS is left as it is, driven high by this cog until the cog is halted; after the
+'      halt all four pins are high-Z and the card's own CD/DAT3 pull-up keeps it deselected.
+'      The pins are unusable to this worker afterwards, so card_answered is cleared and the
+'      next init configures them again.
+' A worker that has not spoken to the card (card_answered FALSE: started and stopped with no
+' init, or an init that heard nothing) does step 4 only. It sends the card nothing and clocks
+' nothing, because the smart pins that carry the clocks may never have been set up.
+'
+' @returns status - SUCCESS; E_TIMEOUT or E_BAD_RESPONSE from the CMD0; E_CARD_BUSY when the CMD0 was answered idle but the busy wait had reached its ceiling (a write was abandoned). stop() logs it and returns the unmount's status regardless
+' @local resp - CMD0's R1
+' @local busy_status - the busy wait's result
+' @local saved_busy_ms - last_busy_ms as stop() found it
+' @local saved_busy_polls - last_busy_polls as stop() found it
+' @local saved_busy_timed_out - last_busy_timed_out as stop() found it
+' @local saved_busy_ticks - last_busy_ticks as stop() found it
+
+  status := SUCCESS
+  if card_answered
+#ifdef SD_INCLUDE_HEALTH
+    saved_busy_ms := last_busy_ms
+    saved_busy_polls := last_busy_polls
+    saved_busy_timed_out := last_busy_timed_out
+    saved_busy_ticks := last_busy_ticks
+#endif
+    pinl(cs)                                                                    '  selected: only a selected card shows busy on DataOut
+    busy_status := waitBusyComplete()
+    pinh(cs)
+#ifdef SD_INCLUDE_HEALTH
+    last_busy_ms := saved_busy_ms
+    last_busy_polls := saved_busy_polls
+    last_busy_timed_out := saved_busy_timed_out
+    last_busy_ticks := saved_busy_ticks
+#endif
+    resp := cmd(CMD0, 0)
+    if cmd_r1_ms < 0                                                            ' cmd() returns 0 on R1 timeout, byte-identical to a valid R1=$00 clean
+      status := E_TIMEOUT
+    elseif resp <> R1_IN_IDLE
+      status := E_BAD_RESPONSE
+    else
+      hs_mode_active := false                                                   '  an idle card is in default speed mode
+#ifdef SD_INCLUDE_SPEED
+      hs_reselect_target := 0
+#endif
+      if busy_status <> SUCCESS
+        status := E_CARD_BUSY                                                   '  reset, but the card was still programming: that write was abandoned
+    pinh(cs)                                                                    '  deselected on every path, including a CMD0 that never answered
+    repeat RELEASE_CLOCK_BYTES
+      sp_transfer_8($FF)                                                        '  clocks with CS high, MOSI high
+  pinclear(sck)
+  pinclear(mosi)
+  pinclear(miso)
+  card_answered := FALSE
+  DEBUG[CH_STATUS]("    [do_release_card] status=", sdec_(status))
 
 PRI enableCrcByDefault() | status
 ' Init step 13: leave the card's CRC checking ON -- command CRC-7 and write-data CRC-16 --
