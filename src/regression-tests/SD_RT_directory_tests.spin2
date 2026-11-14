@@ -2616,7 +2616,7 @@ PRI workingDirDeleteGroup() | bOk, clus, status, second, handle, getter, bClean,
 ' Group 9: no volume, and past 4 GiB
 ' =================================================================================================
 
-PRI notMountedGroup() | unmountStatus, firstNd, firstCd, rawStatus, secondNd, secondCd, bClean, mountStatus, found, status, bInRtdir1, getter
+PRI notMountedGroup() | unmountStatus, firstNd, firstCd, rawStatus, secondNd, secondCd, bClean, bPlanted, mountStatus, found, status, bInRtdir1, getter
 ' With no volume mounted the two calls return E_NOT_MOUNTED: after unmount(), and in the raw mode
 ' initCardOnly() leaves, where raw reads still work and show that nothing changed. The card is
 ' then mounted again; this cog's working directory, RTDIR1 before the unmount, is the root after
@@ -2629,6 +2629,7 @@ PRI notMountedGroup() | unmountStatus, firstNd, firstCd, rawStatus, secondNd, se
 ' @local secondNd - newDirectory() in raw mode
 ' @local secondCd - changeDirectory() in raw mode
 ' @local bClean - The snapshot reads nothing changed
+' @local bPlanted - FAT[1] was planted clean in both FATs before the mount, so the session is trusted with FSInfo's count
 ' @local mountStatus - mount()'s status
 ' @local found - The raw lookup of NMDIR after the mount
 ' @local status - A step's status
@@ -2654,11 +2655,12 @@ PRI notMountedGroup() | unmountStatus, firstNd, firstCd, rawStatus, secondNd, se
     secondCd := sd.changeDirectory(@"RTDIR1")
     allowReset()
     bClean := status == sd.SUCCESS AND snapClean()
+    bPlanted := bFat1Found AND plantFat1Clean()                 ' after the snapshot check, which includes the FATs' first sectors
     mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     getter := sd.debugGetDirSec()
     found, _, _ := map.findEntry83(map.ROOT_DIR, @dsNmdir)
     utils.startTest(@"With no volume mounted, newDirectory() and changeDirectory() return E_NOT_MOUNTED and change nothing: after unmount(), and in the raw mode initCardOnly() leaves (raw)")
-    utils.setCheckCountPerTest(9)
+    utils.setCheckCountPerTest(10)
     utils.evaluateSubValue(unmountStatus, @"unmount()", sd.SUCCESS)
     utils.evaluateSubValue(firstNd, @"newDirectory() after unmount()", sd.E_NOT_MOUNTED)
     utils.evaluateSubValue(firstCd, @"changeDirectory() after unmount()", sd.E_NOT_MOUNTED)
@@ -2666,6 +2668,7 @@ PRI notMountedGroup() | unmountStatus, firstNd, firstCd, rawStatus, secondNd, se
     utils.evaluateSubValue(secondNd, @"newDirectory() in raw mode", sd.E_NOT_MOUNTED)
     utils.evaluateSubValue(secondCd, @"changeDirectory() in raw mode", sd.E_NOT_MOUNTED)
     utils.evaluateSubBool(bClean, @"no sector of the root, the first sector of each FAT or FSInfo changed in raw mode (raw snapshot)", TRUE)
+    utils.evaluateSubBool(bPlanted, @"FAT[1] planted clean in both FATs before the mount (raw)", TRUE)
     utils.evaluateSubValue(mountStatus, @"mount() again", sd.SUCCESS)
     utils.evaluateSubValue(found, @"the raw lookup of NMDIR in the root", sd.E_FILE_NOT_FOUND)
     utils.showSubTestResults()
@@ -2730,14 +2733,14 @@ PRI past4GiBGroup() | spc, firstHigh, highClus, lowerSec, pLowerWhy, bOk, status
     map.snapInit(@snapTab, SNAP_CAP)
     if pLowerWhy == 0
         status := map.snapAdd(@snapTab, lowerSec, spc)
-    bOk := status == sd.SUCCESS AND bHintFound AND sd.changeDirectory(@"/") == sd.SUCCESS AND sd.sync() == sd.SUCCESS
+    bOk := status == sd.SUCCESS AND bHintFound AND bFat1Found AND sd.changeDirectory(@"/") == sd.SUCCESS AND sd.sync() == sd.SUCCESS
     if bOk
         bOk := sd.unmount() == sd.SUCCESS
     if bOk
         bHintPlanted := TRUE
-        bOk := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS AND writeHint(highClus)
+        bOk := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS AND writeHint(highClus) AND plantFat1Clean()
         bOk := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS AND bOk
-    ifnot utils.requireSetup(bOk, @"SETUP: the hint as found before the suite's first write is known, the sectors 4 GiB below the cluster snapshotted where the check runs, then unmounted, FSInfo's next-free hint planted raw past LBA 8,388,608, and mounted again (raw)")
+    ifnot utils.requireSetup(bOk, @"SETUP: the hint found before the suite's first write is known, the sectors 4 GiB below the cluster snapshotted where the check runs, then unmounted, the hint planted raw past LBA 8,388,608 and FAT[1] planted clean, and mounted again (raw)")
         return
     debug("  the hint is planted at cluster ", udec_(highClus), ", sector ", udec_(map.clusterSector(highClus)))
 

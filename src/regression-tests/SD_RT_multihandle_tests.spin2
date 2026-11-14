@@ -222,6 +222,11 @@ cohBuffer       BYTE    0[512]
 ' One scratch sector for raw reads of the boot sector and the root directory
 rawWorkBuf      BYTE    0[sd.SECTOR_SIZE]
 
+' FAT[1] of each FAT as the suite found it, and the first sector of each FAT
+fatFlagsSec     LONG    0[2]
+fatFlagsFound   LONG    0[2]
+bFatFlagsFound  LONG    FALSE
+
 CON { suite cog }
 
   ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
@@ -352,19 +357,73 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status
+PRI runSuiteBody() | status, bRestored
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
-' tells the observer the suite finished instead of leaving it to time out.
+' tells the observer the suite finished instead of leaving it to time out. FAT[1] is written
+' back after the last unmount, in raw mode, so no later driver write of FAT[1] follows it: the
+' failed-write groups leave the volume marked with a hard error, and the unmount keeps it so.
+'
+' @local status - unmount()'s status
+' @local bRestored - restoreFatFlags()'s answer
 
     runTests()
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
+    if bFatFlagsFound
+        bRestored := restoreFatFlags()
+        utils.startTest(@"CLEAN-UP: FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)")
+        utils.evaluateBool(bRestored, @"FAT[1] restored in FAT1 and FAT2", TRUE)
     utils.startTest(@"unmount() and stop() return SUCCESS")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
     utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
+
+PRI saveFatFlags() | copyIdx, vbrSec, fatSec, secPerFat
+' Keep FAT[1] of each FAT, read raw from the sectors the card's own MBR and boot sector name, for
+' restoreFatFlags(). Leaves bFatFlagsFound FALSE when a read fails; nothing is then restored.
+'
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+' @local vbrSec - The boot sector's LBA, from the MBR
+' @local fatSec - FAT1's first sector
+' @local secPerFat - Sectors per FAT, from the boot sector
+
+    bFatFlagsFound := sd.readSectorRaw(0, @rawWorkBuf) == sd.SUCCESS
+    if bFatFlagsFound
+        vbrSec := long[@rawWorkBuf + MBR_PARTITION_LBA_OFFSET]
+        bFatFlagsFound := sd.readSectorRaw(vbrSec, @rawWorkBuf) == sd.SUCCESS
+    if bFatFlagsFound
+        fatSec := vbrSec + word[@rawWorkBuf + BPB_RESERVED_OFFSET]
+        secPerFat := long[@rawWorkBuf + BPB_FAT_SECTORS_OFFSET]
+        repeat copyIdx from 0 to 1
+            fatFlagsSec[copyIdx] := fatSec + copyIdx * secPerFat
+            if bFatFlagsFound
+                bFatFlagsFound := sd.readSectorRaw(fatFlagsSec[copyIdx], @rawWorkBuf) == sd.SUCCESS
+            if bFatFlagsFound
+                fatFlagsFound[copyIdx] := long[@rawWorkBuf + sd.FAT1_CELL_OFFSET]
+
+PRI restoreFatFlags() : bRestored | copyIdx
+' Write FAT[1] back in each FAT as saveFatFlags() found it, by a raw read-modify-write of each
+' FAT's first sector, in raw mode after the last unmount, then read each back.
+'
+' @returns bRestored - TRUE when the card started in raw mode and both FATs read back FAT[1] as found
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+
+    bRestored := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    ifnot bRestored
+        return
+    repeat copyIdx from 0 to 1
+        if sd.readSectorRaw(fatFlagsSec[copyIdx], @rawWorkBuf) <> sd.SUCCESS
+            bRestored := FALSE
+        elseif long[@rawWorkBuf + sd.FAT1_CELL_OFFSET] <> fatFlagsFound[copyIdx]
+            long[@rawWorkBuf + sd.FAT1_CELL_OFFSET] := fatFlagsFound[copyIdx]
+            if sd.writeSectorRaw(fatFlagsSec[copyIdx], @rawWorkBuf) <> sd.SUCCESS
+                bRestored := FALSE
+        if bRestored
+            bRestored := sd.readSectorRaw(fatFlagsSec[copyIdx], @rawWorkBuf) == sd.SUCCESS
+            if bRestored
+                bRestored := long[@rawWorkBuf + sd.FAT1_CELL_OFFSET] == fatFlagsFound[copyIdx]
 
 PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown
 '' Main entry point for multi-handle regression tests
@@ -390,6 +449,8 @@ PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown
 
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+    saveFatFlags()                                      ' before the first write of the session
 
     debug(" ")
     debug("* SD Card Information:")

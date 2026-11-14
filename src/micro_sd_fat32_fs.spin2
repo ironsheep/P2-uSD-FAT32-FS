@@ -2350,15 +2350,21 @@ PUB mount(_cs, _mosi, _miso, _sck) : status
 ''
 '' THE FSINFO FREE COUNT IS A HINT, AND THE MOUNT TRUSTS IT ONLY WHEN IT CAN. A bad FSInfo
 '' sector (unreadable, or any of its three signatures wrong, or no FSInfo sector in the
-'' reserved area) is TOLERATED at mount, and the driver has no free count: it surfaces as
-'' E_BAD_FSINFO only if an update to it later has to write the sector at unmount/sync time
-'' and a signature is wrong then. The count is also taken as UNKNOWN ($FFFF_FFFF) when it is
-'' above the volume's cluster count, and when FAT[1] says the volume was not closed cleanly
-'' (clean-shutdown bit clear: VF_NOT_CLEAN) or recorded a disk error (hard-error bit clear:
-'' VF_DISK_ERROR), because a count written by a session that did not end cleanly may be wrong.
-'' While the count is unknown the driver does not write the FSInfo sector. A complete freeSpace()
-'' scan counts the FAT, and the exact count it finds replaces the unknown one (when the FSInfo
+'' reserved area) is TOLERATED at mount, and the driver has no free count and never writes that
+'' sector: it never surfaces as E_BAD_FSINFO. E_BAD_FSINFO is reported only for a sector that
+'' passed the mount and whose signatures were changed afterwards (a raw write, for one), when
+'' the update at unmount/sync time reads it back. The count is also taken as UNKNOWN
+'' ($FFFF_FFFF) when it is above the volume's cluster count, and when FAT[1] says the volume
+'' was not closed cleanly (clean-shutdown bit clear: VF_NOT_CLEAN) or recorded a disk error
+'' (hard-error bit clear: VF_DISK_ERROR), because a count written by a session that did not
+'' end cleanly may be wrong. While the count is unknown no FSInfo sector is written, except
+'' that a session whose own FAT changes took a known count out of range writes $FFFF_FFFF,
+'' so the card does not keep a count those changes made wrong. A complete freeSpace() scan
+'' counts the FAT, and the exact count it finds replaces the unknown one (when the FSInfo
 '' sector passed the mount), so the next sync(), idle flush or unmount() writes a right count.
+'' A volume found unclean stays flagged: the unmount does not set the clean-shutdown bit again
+'' (only fsck's repair does), so every later session mounts with an unknown count until its
+'' freeSpace() has run.
 '' The next-free hint is read as it is and used only if it names a cluster of the volume.
 '' A BPB_BkBootSec that is not a sector of the reserved area (or is the boot record's or the
 '' FSInfo sector) means the volume has no backup boot record. The boot record's volume
@@ -2999,8 +3005,9 @@ PUB syncAllHandles() : status
 PUB sync() : status
 '' Flush all pending writes to the card (multi-cog safe): every open write
 '' handle's buffered data and directory entry, which reach the card with both FATs, then
-'' the FSInfo free-space sector when its count or hint changed. No FSInfo sector is written
-'' while the driver does not know the free count (see mount() and freeSpace()).
+'' the FSInfo free-space sector when its count or hint changed. While the driver does not
+'' know the free count no FSInfo sector is written, except the $FFFF_FFFF a session writes when
+'' its own FAT changes took a known count out of range (see mount() and freeSpace()).
 ''
 '' *** sync() DOES NOT MARK THE VOLUME CLEAN. *** The volume stays marked in use -- FAT[1]'s
 '' clean-shutdown bit stays clear once the session has written anything -- until unmount()
@@ -3872,8 +3879,9 @@ PUB setVolumeLabel(p_label) : status
 '' HOLD: BPB_BkBootSec names a sector of the reserved area other than the boot sector and the
 '' FSInfo sector (mount() takes any other value as "no backup", and no sector is written for
 '' it); the sector there reads; it ends in the boot signature $AA55 (otherwise it is not a boot
-'' record and is left alone); and its BS_BootSig is $29. A backup that fails any of the last
-'' three is skipped without an error; a backup that cannot be read is the read's own error.
+'' record and is left alone); and its BS_BootSig is $29. A backup that fails either of the last
+'' two is skipped without an error, as is a volume with no backup; a backup that cannot be
+'' read returns the read's own error.
 ''
 '' A root with no label entry and no free slot grows by a cluster for the new entry; at its size
 '' limit that is E_DIR_FULL, and with no free cluster E_DISK_FULL, with nothing written. A root
@@ -4783,6 +4791,12 @@ PUB writeSectorRaw(sector, p_buffer) : status
 '' volumeFlagsAtMount()). A raw write that rewrites a FAT's first sector itself writes
 '' FAT[1] as the caller gives it; the unmount writes the session's verdict over it.
 ''
+'' A raw write onto the volume's FSInfo sector makes the driver stop trusting what it last saw
+'' there: the next FSInfo update (sync(), unmount()) writes the sector from the driver's count
+'' and hint instead of finding nothing changed, over what the raw write put there. It writes
+'' only when the driver knows the count, and a sector whose signatures the raw write broke is
+'' not written: the update returns E_BAD_FSINFO.
+''
 '' A sector past the card's last one (cardSizeSectors() or above) is refused by the driver
 '' before anything is sent to the card, and before a mounted session's volume mark: it
 '' returns E_INVALID_PARAM at once, and nothing is written. As for readSectorRaw(), this
@@ -4873,7 +4887,9 @@ PUB writeSectorsRaw(start_sector, count, p_buffer) : status | written
 '' E_METADATA_PROTECTED, and lastRawSectorCount() reads 0. Use initCardOnly() instead of
 '' mount() to write there. And as with writeSectorRaw(), a raw write while mounted is a
 '' write of the session: while no mark of the session has succeeded, it marks the volume in
-'' use in FAT[1].
+'' use in FAT[1]. And as with writeSectorRaw(), a range that includes the volume's FSInfo
+'' sector makes the next FSInfo update write that sector from the driver's count and hint
+'' (when it knows the count), over what the raw write put there.
 ''
 '' A COUNT OF 0 returns SUCCESS and writes nothing: no sector is addressed, and
 '' lastRawSectorCount() reads 0. A NEGATIVE COUNT is refused before any command is sent:
@@ -7935,6 +7951,7 @@ PRI fs_worker() | cur_cmd, wr_status, slot
         ' It is the twin of the CMD_READ_SECTORS arm, whose comment four arms up names the
         ' mechanism: converting a detectable failure into a reported success.
         pb_data0 := writeSectors(cmd_param0, cmd_param1, cmd_param2)
+        noteRawFsInfoWrite(cmd_param0, cmd_param1)                              ' the FSInfo sector may be in the range: the change gate must not trust what it last saw
         if pb_data0 == cmd_param1
           pb_status := SUCCESS
         else
@@ -7953,6 +7970,7 @@ PRI fs_worker() | cur_cmd, wr_status, slot
         raw_write_tier := true
         pb_status := storeSector(pb_param0, BUF_DATA)                           ' pass through actual error code (E_TIMEOUT/E_WRITE_REJECTED/E_CARD_BUSY/E_IO_ERROR/E_METADATA_PROTECTED), mirrors CMD_READ_SECTOR_RAW
         raw_write_tier := false
+        noteRawFsInfoWrite(pb_param0, 1)                                        ' the FSInfo sector may be the one written: the change gate must not trust what it last saw
 
       CMD_INIT_CARD_ONLY:
         pb_status := do_init_card_only()
@@ -13476,6 +13494,21 @@ PRI volumeFlagCell(cell, bClean) : new_cell
     new_cell := cell & !FAT1_CLEAN_SHUTDOWN
   if vol_io_failed
     new_cell &= !FAT1_NO_DISK_ERROR
+
+PRI noteRawFsInfoWrite(first_sector, count)
+' A raw write whose range includes the volume's FSInfo sector may have changed what that
+' sector holds, so what the driver believes the card holds (fsi_card_count, fsi_card_hint) is
+' set to a pair no real count and hint make, and the next updateFSInfo() writes instead of
+' finding nothing changed. Called on the worker for every raw write, whether or not it
+' landed, over the whole range asked for. No volume mounted (fsinfo_sec is 0) or a count the
+' driver does not know leaves updateFSInfo() writing nothing, as it does without this.
+'
+' @param first_sector - First sector of the raw write (absolute LBA)
+' @param count - Number of sectors of the raw write
+
+  if count > 0 AND fsinfo_sec <> 0 AND (vbr_sec + fsinfo_sec) +>= first_sector AND (vbr_sec + fsinfo_sec) +< first_sector + count
+    fsi_card_count := $FFFF_FFFE
+    fsi_card_hint := $FFFF_FFFE
 
 PRI noteIoFailure(sector)
 ' Latch a failed read or write of a sector of the mounted volume, made after the transfer's

@@ -594,9 +594,14 @@ whenever it was in range, even on a volume the last session left marked in use.
 - `volumeLabel()` points at an empty string after `unmount()`, `stop()` and a refused `mount()`.
   The pointer is the same each time, so copy the text before you unmount if you keep it.
 - `mount()` treats the FSInfo free count as unknown when FAT[1] shows the volume was not closed
-  cleanly or recorded a disk error. While the count is unknown no FSInfo sector is written. A
-  `freeSpace()` scan that completes replaces the unknown count with the exact one it counted, and
-  the next `sync()`, idle flush or `unmount()` writes it.
+  cleanly or recorded a disk error. While the count is unknown no FSInfo sector is written,
+  except the `$FFFF_FFFF` a session writes when its own FAT changes took a known count out of
+  range. A `freeSpace()` scan that completes replaces the unknown count with the exact one it
+  counted, and the next `sync()`, idle flush or `unmount()` writes it. A volume found unclean
+  stays flagged until fsck repairs it (the unmount sets the clean-shutdown bit only when it was
+  set at mount), so every later session mounts with an unknown count until its `freeSpace()` has
+  run. An FSInfo sector that failed the mount is never written and never reports
+  `E_BAD_FSINFO`; that code is for a sector that passed the mount and was changed afterwards.
 - The FSInfo sector is written only when the free count or the next-free hint changed since the
   card last held them. A session that allocates and frees nothing writes no FSInfo sector, and a
   read-only session no longer causes that card write. A hint that names no cluster of the volume
@@ -664,6 +669,11 @@ will find it as it was.
 21. Nothing breaks, but `stop()` now sends the card `CMD0` and clocks it before halting the
     worker: it can take up to a few seconds longer when the card is pulled or wedged, and
     the SPI pins are high-Z afterwards (section 17).
+22. Code that reads `volumeLabel()` after `unmount()` or `stop()`: it is now an empty string,
+    not the departed card's label (section 18). Code that reads the FSInfo sector raw: after a
+    session on a volume found unclean it still holds the count the previous session left until
+    a `freeSpace()` scan has completed and the next `sync()` or `unmount()` has written it, and
+    after a session that changed neither the count nor the hint it is not rewritten at all.
 
 Everything else about these two methods -- their parameters, and the shape of a partial
 transfer -- is unchanged.

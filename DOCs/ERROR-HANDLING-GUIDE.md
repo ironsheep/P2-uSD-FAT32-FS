@@ -391,7 +391,7 @@ exposed is the tail, not the whole write.
 | After writes, before any sync or close, and less than 200 ms after the last driver call | The buffered tail is lost. The file shows its **old size** — 0 bytes for a file created this session. Sectors already written are on the card inside the file's cluster chain but beyond the recorded size, so no normal reader sees them |
 | 200 ms or more after the last driver call, when the idle flush has run | Nothing lost, provided the flush **succeeded**. It runs on its own, with no caller to return a failure to — poll `lastFlushError()` |
 | After `syncHandle()` / `sync()` | Nothing lost for the synced handles |
-| After `closeFileHandle()` | The file is complete. Only the FSInfo free-space hint may be stale; it changes only the free space shown on the next mount and is rebuilt by the driver |
+| After `closeFileHandle()` | The file is complete. Only the FSInfo free-space count may be stale. The next mount finds the volume marked in use (`VF_NOT_CLEAN`) and takes the count as unknown; a `freeSpace()` scan that completes gives the driver the exact count, and the next `sync()` or `unmount()` writes it. The volume stays flagged until fsck repairs it, so each later session mounts with an unknown count until its `freeSpace()` has run |
 | After `unmount()` or `stop()` | Nothing lost, provided it returned `SUCCESS`; the card is released and may be removed or swapped. On a failure, the data that could not be written was discarded with its handle |
 | During a sector write | That sector may be partly programmed. No software can prevent this, and the driver has no journal to roll it back |
 

@@ -39,11 +39,11 @@
 '' Send the full run only after that verdict reads ok.
 ''
 '' THE DRY RUN DOES NOT MOUNT THE FILESYSTEM, and prints a line saying so. A mounted session with no
-'' file open still writes: do_idle_flush() runs once IDLE_FLUSH_MS pass with no command, and
-'' do_unmount() runs the same updateFSInfo(), which reads the FSInfo sector and writes it back
-'' whenever the cached free count is known (not $FFFF_FFFF). The dry run, which promises to write
-'' nothing, therefore stays in RAW mode. The driver has no public getter for its mode, so the run
-'' prints none. The full run mounts, as THE FULL RUN MOUNTS below says.
+'' file open reads the FSInfo sector at the idle flush and at the unmount (updateFSInfo()), and
+'' writes it only when the free count or the next-free hint changed; a session that changes
+'' neither writes no FSInfo sector. The dry run promises to write nothing, and stays in RAW mode
+'' so that the promise does not rest on that. The driver has no public getter for its mode, so the
+'' run prints none. The full run mounts, as THE FULL RUN MOUNTS below says.
 ''
 '' WHAT THE FULL RUN CHECKS. The driver keeps CS low after CMD38's R1 (as it does after CMD24), and
 '' do_erase_block() raises CS when its busy poll ends, so the poll reads the card's DataOut while
@@ -105,7 +105,8 @@
 ''
 '' WHAT THE FULL RUN WRITES in these builds: the seed sector in the scratch region and the erase of its
 '' block, plus the filesystem metadata writes that the mounted session (mount(), the dirty flag and
-'' unmount()) makes on the regression card, as THE FULL RUN MOUNTS THE FILESYSTEM describes.
+'' unmount()) makes on the regression card, and a 16-byte file made and deleted in each iteration,
+'' as THE FULL RUN MOUNTS THE FILESYSTEM describes.
 ''
 '' THE POLL'S LIMIT. The driver's busy poll ends at the first $FF it reads with CS held. A card that
 '' sent $FF before its busy begins would still return early. The printed erase duration and the
@@ -157,28 +158,35 @@
 '' read FAT1's first sector, clear the clean-shutdown bit of FAT[1] in it and write that whole sector
 '' to FAT1's first sector and then to FAT2's first sector (so FAT2's first sector becomes a copy of
 '' FAT1's, whatever it held), before the seed write itself. The closing unmount() writes FAT[1] the
-'' same way again, and rewrites the FSInfo sector only when its free count is known (it is not
-'' $FFFF_FFFF), or this session made it unknown. The probe itself writes only the seed sector, and
-'' creates no file.
+'' same way again, and writes the FSInfo sector only when the free count or the next-free hint
+'' changed. Each iteration makes the next-free hint move on purpose (step 0 below), so the FSInfo
+'' sector is owed a write in every iteration. The probe itself writes the seed sector and, in step
+'' 0, makes a 16-byte file ERBUSY.TMP and deletes it again; the free count ends where it began.
 ''
 '' THE WORKER'S IDLE FLUSH. While a filesystem is mounted the worker arms an idle flush after every
 '' command, and runs it once IDLE_FLUSH_MS (200 ms) pass with no command: do_idle_flush() syncs dirty
-'' handles (none here) and then calls updateFSInfo(), which reads the FSInfo sector and writes it back
-'' when the free count is known. The probe's own decode and print time between the idle CMD13 and the
-'' erase, and between iterations, is longer than that, so one FSInfo write can fall in those gaps.
-'' It does not fall inside the measurement: the polls after the erase follow each other with
-'' nothing between them, so the flush never arms long enough there. A write that lands before the
-'' erase is finished, card busy included (writeSector() waits for the card's busy to end), before
-'' the worker takes the erase command, because a flush is cut short only between handles and never
-'' inside updateFSInfo(). It does mean the erase can follow a sector write that the idle CMD13's
-'' known answer did not cover. The driver has no call that reports or suppresses the idle flush, so
-'' the probe counts writeSector() calls (getTestWriteCallCount()) right after the idle CMD13 and
-'' again right before the erase, and prints a line when they differ. The driver's FAT[1] writes are
-'' not in that count.
+'' handles (none here) and then calls updateFSInfo(), which writes the FSInfo sector only when the
+'' count or the hint changed, and only when the mount found the volume clean so that the count is
+'' known (on a volume found marked, the flush writes nothing and the count lines below read 0). Step
+'' 0 moves the hint, so the flush has a write to make. The probe's own decode and print time between
+'' the idle CMD13 and the erase, and between iterations, is longer than IDLE_FLUSH_MS, so the write
+'' can fall in those gaps. It does not fall inside the measurement: the polls after the erase follow
+'' each other with nothing between them, so the flush never arms long enough there. A write that
+'' lands before the erase finishes, card busy included (writeSector() waits for the card's busy to
+'' end), before the worker takes the erase command, because a flush is cut short only between
+'' handles and never inside updateFSInfo(). It does mean the erase can follow a sector write that
+'' the idle CMD13's known answer did not cover. The driver has no call that reports or suppresses
+'' the idle flush, so the probe counts writeSector() calls (getTestWriteCallCount()) right after the
+'' idle CMD13 and again right before the erase, and prints a line when they differ. The driver's
+'' FAT[1] writes are not in that count.
 ''
 '' Per iteration, with the filesystem mounted, on one erase block of free clusters:
 ''
-''   1. seed     write a nonce pattern into one sector of the block, read it back, require it
+''   0. stage    create ERBUSY.TMP, write 16 bytes, close it, delete it (a scored setup, stop reason
+''               `the small file ... could not be made, written, closed and deleted`), so the idle
+''               flush owes the FSInfo sector a write. Before the seed, so that the file's cluster,
+''               if it lands in the erase block, is free again before the seed sector is written
+''   1. seed    write a nonce pattern into one sector of the block, read it back, require it
 ''   2. idle     start the bus recorder (cog 7), testCMD13(), freeze the recorder. The wire frame
 ''               is decoded first and must agree with the driver's capture; it must show both
 ''               levels (see KNOWN ANSWERS); byte 0 of getLastCMD13PreCapture() must be $FF, the
@@ -576,6 +584,7 @@ pWindowNote     LONG    0                                                       
 ' What cmd13Read() last saw
 lastCapCount    LONG    0                                                       ' getLastCMD13Capture() count: bytes taken through R1
 writesAtIdle    LONG    0                                                       ' getTestWriteCallCount() right after the idle CMD13
+stageFile       BYTE    "ERBUSY.TMP", 0                                         ' the small file each iteration makes and deletes, so that the idle flush owes FSInfo a write
 
 ' The verdict
 pBroken         LONG    0                                                       ' the first reason an instrument was found broken, as a pointer to its text; 0 = none
@@ -677,7 +686,7 @@ DAT { text held outside debug() }
 #else
     cDryBanner          BYTE    "  DRY RUN: nothing is seeded, written or erased; only the idle CMD13 proof runs", 0
 #endif
-    cDryNoMount         BYTE    "  dry run: the filesystem is not mounted, because a mounted session rewrites the FSInfo sector (the idle flush and unmount() both do, when the free count is known); the driver has no getter for its mode, so none is printed", 0
+    cDryNoMount         BYTE    "  dry run: the filesystem is not mounted, because a mounted session may write (FAT[1] at the first write and at unmount(), the FSInfo sector when its count or hint changed); the driver has no getter for its mode, so none is printed", 0
 #ifdef ERASE_DRY_RUN
     cArmDry             BYTE    "erase arm: driver as shipped (dry run: nothing is erased)", 0
 #else
@@ -709,6 +718,7 @@ DAT { text held outside debug() }
     cStopMountFail      BYTE    "mount() did not return SUCCESS, and debugEraseBlock() is refused unless a filesystem is mounted", 0
     cStopNoWire         BYTE    "this build has no wire view, and the full run does not erase without one", 0
     cStopSeed           BYTE    "the seed sector could not be written or read back", 0
+    cStopStage          BYTE    "the small file that makes the idle flush owe an FSInfo write could not be made, written, closed and deleted", 0
     cStopNoAnswer       BYTE    "the idle CMD13 got no answer from the card", 0
     cStopNotIdle        BYTE    "the idle CMD13's byte 0 was not $FF before the erase (a card fact, see the RESULT line)", 0
     cStopNoRecorder     BYTE    "the bus recorder did not start, so no erase was sent", 0
@@ -1233,6 +1243,30 @@ PRI chooseEraseBlock() : start | status, lba, regionStart, regionEnd, secPerClus
         else
             debug(zstr_(@cWholeAu))
 
+PRI stageFsInfoWrite() : bOk | handle, bWritten, bClosed, bDeleted
+' With the filesystem mounted, take a cluster and give it back: create a small file, write 16
+' bytes to it, close it and delete it. The free count ends where it began and the next-free hint
+' has moved, so the idle flush owes the FSInfo sector a write (when the mount found the volume
+' clean, so that the count is known). A file of that name an earlier run left is deleted first.
+' Full run only: the dry run mounts nothing and never calls this.
+'
+' @returns bOk - TRUE when the create, the write, the close and the delete all succeeded
+' @local handle - The file's handle
+' @local bWritten - The 16 bytes were written
+' @local bClosed - The close succeeded
+' @local bDeleted - The delete succeeded
+
+    bWritten := FALSE
+    bClosed := FALSE
+    bDeleted := FALSE
+    sd.deleteFile(@stageFile)                                                   ' absence is the point, not this status
+    handle := sd.createFileNew(@stageFile)
+    if handle >= 0
+        bWritten := sd.writeHandle(handle, @writeBuffer, 16) == 16
+        bClosed := sd.closeFileHandle(handle) == sd.SUCCESS
+        bDeleted := sd.deleteFile(@stageFile) == sd.SUCCESS
+    bOk := utils.requireSetup(bWritten AND bClosed AND bDeleted, @"SETUP: a small file made, written, closed and deleted, so the idle flush owes the FSInfo sector a write")
+
 PRI seedSector(iter, sec) : bOk | status
 ' Write this iteration's nonce pattern into the seed sector, read it back into a sentinel-filled
 ' buffer and require it. Each step is a scored setup.
@@ -1648,11 +1682,17 @@ PRI runIteration(iter) : bContinue | sec, bRec, bFrozen, bRead, bFirstAns, bLast
 ' @local resultKind - which RESULT phrase the measured values earn
 ' @local wireKind - how the wire comparison of the first CMD13 after the erase ended
 ' @local pWireWhy - pointer to why it was not compared, when wireKind says so
-' @local nIdleWrites - writeSector() calls the worker made between the idle CMD13 and the erase (its idle flush rewriting FSInfo)
+' @local nIdleWrites - writeSector() calls the worker made between the idle CMD13 and the erase (an idle flush writing FSInfo, which needs a changed count or hint)
 
     bContinue := false
     usClocks := clkfreq / 1_000_000
     sec := blockStart + eraseSectors / 2
+
+    ' 0. the FSInfo write the idle flush owes, made before the seed so that the file's cluster, if it
+    ' lands in the erase block, is free again before the seed sector is written
+    ifnot stageFsInfoWrite()
+        noteStop(@cStopStage, iter)
+        return
 
     ifnot seedSector(iter, sec)
         noteStop(@cStopSeed, iter)
@@ -1904,8 +1944,11 @@ PRI runIteration(iter) : bContinue | sec, bRec, bFrozen, bRead, bFirstAns, bLast
 
 PRI printIdleWrites(iter, nWrites)
 ' Say how many sector writes the worker made between the idle CMD13 and the erase. With no file
-' open the only writer is the idle flush rewriting FSInfo, which finished (busy included) before
-' the erase command was taken; the count excludes the driver's FAT[1] writes.
+' open the only writer is the idle flush writing FSInfo, which it does only when the count or
+' the hint changed (each iteration moves the hint in its staging step, so a write is owed; the
+' count reads 0 when the flush ran before the idle CMD13, or when the mount found the volume
+' marked and the count is unknown); a write it made finished (busy included) before the erase
+' command was taken; the count excludes the driver's FAT[1] writes.
 '
 ' @param iter - the iteration
 ' @param nWrites - writeSector() calls counted between the idle CMD13 and the erase

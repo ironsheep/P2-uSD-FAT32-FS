@@ -544,8 +544,9 @@ behave alike, and high-speed mode can be left without stranding the card.
   written anything) until `unmount()` or `stop()` sets it, so a card pulled after `sync()`
   holds everything `sync()` flushed and mounts with `VF_NOT_CLEAN`. The earlier text called
   `sync()` the full unmount-grade pass; before power-down or card removal call `unmount()`
-  (or `stop()`). The code is unchanged. No FSInfo sector is written while the driver does not
-  know the free count. `sync()` can also return `E_NOT_MOUNTED` and `E_BAD_FSINFO`.
+  (or `stop()`). The code is unchanged. While the driver does not know the free count no FSInfo
+  sector is written, except the `$FFFF_FFFF` a session writes when its own FAT changes took a
+  known count out of range. `sync()` can also return `E_NOT_MOUNTED` and `E_BAD_FSINFO`.
 - **`volumeLabel()` is empty after `unmount()` and `stop()`.** It used to keep returning the
   departed card's label until the next `mount()`. It now reads an empty string with no volume
   mounted, as `sectorsPerCluster()` and `clusterBytes()` read 0.
@@ -553,10 +554,16 @@ behave alike, and high-speed mode can be left without stranding the card.
   repairs it.** `mount()` treats the FSInfo free count as unknown when FAT[1] says the last
   session did not end cleanly (`VF_NOT_CLEAN`) or recorded a disk error (`VF_DISK_ERROR`), as it
   already did for a count above the volume's cluster count. While the count is unknown the
-  driver writes no FSInfo sector. A `freeSpace()` scan that completes now gives the driver the
-  exact count it found, so the next `sync()`, idle flush or `unmount()` writes a correct count;
-  a volume whose FSInfo sector failed the mount (a wrong signature, unreadable) is not repaired
-  this way. The `mount()` text that called a bad FSInfo "rebuilt lazily" described nothing the
+  driver writes no FSInfo sector, except the `$FFFF_FFFF` a session writes when its own FAT
+  changes took a known count out of range. A `freeSpace()` scan that completes now gives the
+  driver the exact count it found, so the next `sync()`, idle flush or `unmount()` writes a
+  correct count; a volume whose FSInfo sector failed the mount (a wrong signature, unreadable)
+  is not repaired this way, and is never written (so it never reports `E_BAD_FSINFO`; that
+  code is for a sector that passed the mount and was changed afterwards). A volume found
+  unclean stays flagged until fsck repairs it, because the unmount sets the clean-shutdown bit
+  only when it was set at mount: every later session mounts with an unknown count until its
+  `freeSpace()` has run. A raw write whose range includes the FSInfo sector makes the next
+  update write that sector from the driver's count and hint. The `mount()` text that called a bad FSInfo "rebuilt lazily" described nothing the
   code did and is corrected.
 - **The FSInfo sector is written only when something changed.** It used to be rewritten after
   every command burst by the idle flush, and at every `sync()` and `unmount()`, even in a

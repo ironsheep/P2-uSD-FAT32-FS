@@ -145,6 +145,9 @@ VAR
     BYTE    wrBuf[64]
     BYTE    wrBuf_guard[16]
     BYTE    fatScratch[sd.SECTOR_SIZE]          ' raw FAT and FSInfo reads by the lost-cluster helpers
+    LONG    fatFlagsSec[2]                      ' the first sector of FAT1 and of FAT2
+    LONG    fatFlagsFound[2]                    ' FAT[1] of each as the suite found it
+    LONG    bFatFlagsFound                      ' both were read before the suite's first write
 
     LONG    czSec
     LONG    czOfs
@@ -182,13 +185,22 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status
+PRI runSuiteBody() | status, bRestored
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
-' tells the observer the suite finished instead of leaving it to time out.
+' tells the observer the suite finished instead of leaving it to time out. FAT[1] is
+' written back after the last unmount, in raw mode, so no later driver write of FAT[1]
+' follows it: the refusals below mark the volume damaged, and the unmount leaves it marked.
+'
+' @local status - unmount()'s status
+' @local bRestored - restoreFatFlags()'s answer
 
     runTests()
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
+    if bFatFlagsFound
+        bRestored := restoreFatFlags()
+        utils.startTest(@"CLEAN-UP: FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)")
+        utils.evaluateBool(bRestored, @"FAT[1] restored in FAT1 and FAT2", TRUE)
     utils.startTest(@"unmount() and stop() return SUCCESS")
     utils.setCheckCountPerTest(2)
     if status == sd.E_NOT_MOUNTED
@@ -208,9 +220,10 @@ PRI runTests() | freeAtStart
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
 
+    saveFatFlags()                                                              ' before the first write of the session
     sd.clearTestErrors()                                                        ' start from a known-disarmed state
 
-    sd.sync()                                                                   ' FSInfo now holds the driver's own count
+    sd.sync()                                                                  ' FSInfo now holds the driver's own count
     freeAtStart := fsInfoLong(FSI_FREE_COUNT_OFFSET)
     debug("  free clusters at start: ", udec_(freeAtStart))
 
@@ -766,6 +779,42 @@ PRI fatCell(fatCopy, cluster) : value
     if sd.readSectorRaw(sd.debugGetFatSec() + (fatCopy - 1) * sd.debugGetSecPerFat() + (cluster >> 7), @fatScratch) <> sd.SUCCESS
         return -1
     value := LONG[@fatScratch + ((cluster & 127) << 2)] & sd.FAT32_ENTRY_MASK
+
+PRI saveFatFlags() | copyIdx
+' Keep FAT[1] of each FAT, read raw from the sectors the mounted volume names, for
+' restoreFatFlags(). Leaves bFatFlagsFound FALSE when a read fails; nothing is then restored.
+'
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+
+    bFatFlagsFound := TRUE
+    repeat copyIdx from 0 to 1
+        fatFlagsSec[copyIdx] := sd.debugGetFatSec() + copyIdx * sd.debugGetSecPerFat()
+        if sd.readSectorRaw(fatFlagsSec[copyIdx], @fatScratch) == sd.SUCCESS
+            fatFlagsFound[copyIdx] := LONG[@fatScratch + sd.FAT1_CELL_OFFSET]
+        else
+            bFatFlagsFound := FALSE
+
+PRI restoreFatFlags() : bRestored | copyIdx
+' Write FAT[1] back in each FAT as saveFatFlags() found it, by a raw read-modify-write of each
+' FAT's first sector, in raw mode after the last unmount, then read each back.
+'
+' @returns bRestored - TRUE when the card started in raw mode and both FATs read back FAT[1] as found
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+
+    bRestored := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    ifnot bRestored
+        return
+    repeat copyIdx from 0 to 1
+        if sd.readSectorRaw(fatFlagsSec[copyIdx], @fatScratch) <> sd.SUCCESS
+            bRestored := FALSE
+        elseif LONG[@fatScratch + sd.FAT1_CELL_OFFSET] <> fatFlagsFound[copyIdx]
+            LONG[@fatScratch + sd.FAT1_CELL_OFFSET] := fatFlagsFound[copyIdx]
+            if sd.writeSectorRaw(fatFlagsSec[copyIdx], @fatScratch) <> sd.SUCCESS
+                bRestored := FALSE
+        if bRestored
+            bRestored := sd.readSectorRaw(fatFlagsSec[copyIdx], @fatScratch) == sd.SUCCESS
+            if bRestored
+                bRestored := LONG[@fatScratch + sd.FAT1_CELL_OFFSET] == fatFlagsFound[copyIdx]
 
 PRI fsInfoLong(offset) : value | vbrSec
 ' One long of the FSInfo sector, read from the card. Call sync() first: FSInfo holds the

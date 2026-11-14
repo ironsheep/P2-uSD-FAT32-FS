@@ -525,14 +525,21 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status
+PRI runSuiteBody() | status, bRestored
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
-' tells the observer the suite finished instead of leaving it to time out.
+' tells the observer the suite finished instead of leaving it to time out. FAT[1] is written
+' back after the last unmount, and the write-back is scored.
+'
+' @local status - unmount()'s status
+' @local bRestored - restoreFat1()'s answer
 
     runTests()
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
-    restoreFat1()
+    if bFat1Found
+        bRestored := restoreFat1()
+        utils.startTest(@"CLEAN-UP: FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)")
+        utils.evaluateBool(bRestored, @"FAT[1] restored in FAT1 and FAT2", TRUE)
     utils.startTest(@"unmount() and stop() return SUCCESS")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)    ' E_NOT_MOUNTED here is a failure: the worker was already stopped
@@ -2255,16 +2262,16 @@ PRI saveFat1() | copyIdx
         else
             bFat1Found := FALSE
 
-PRI restoreFat1() | copyIdx
+PRI restoreFat1() : bRestored | copyIdx
 ' Write FAT[1] back in both FATs as saveFat1() found it, by raw read-modify-write of each
-' FAT's first sector. Runs after the last unmount, in raw mode, so no later driver write of
-' FAT[1] follows it. Best effort, as cleanup is: a failure is reported, not scored.
+' FAT's first sector, then read each back. Runs after the last unmount, in raw mode, so no later
+' driver write of FAT[1] follows it. A failure is reported and scored by the caller.
 '
+' @returns bRestored - TRUE when the card started in raw mode and both FATs read back FAT[1] as found
 ' @local copyIdx - 0 for FAT1, 1 for FAT2
 
-    ifnot bFat1Found
-        return
-    if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) <> sd.SUCCESS
+    bRestored := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    ifnot bRestored
         debug(zstr_(@rRestoreNotRaw))
         return
     repeat copyIdx from 0 to 1
@@ -2273,8 +2280,14 @@ PRI restoreFat1() | copyIdx
                 LONG[@dirSectorBuf + sd.FAT1_CELL_OFFSET] := fat1Found[copyIdx]
                 if rawWriteGuarded(fatSecFound + copyIdx * secPerFatFound, @dirSectorBuf, bpbFatSec, bpbDataSec) <> sd.SUCCESS
                     debug(zstr_(@rRestoreWriteOfFA), "T", udec_(copyIdx + 1), "'", zstr_(@rSFirstSectorFailed))
+                    bRestored := FALSE
         else
             debug(zstr_(@rRestoreReadOfFA), "T", udec_(copyIdx + 1), "'", zstr_(@rSFirstSectorFailed))
+            bRestored := FALSE
+        if bRestored
+            bRestored := sd.readSectorRaw(fatSecFound + copyIdx * secPerFatFound, @dirSectorBuf) == sd.SUCCESS
+            if bRestored
+                bRestored := LONG[@dirSectorBuf + sd.FAT1_CELL_OFFSET] == fat1Found[copyIdx]
 
 PRI rawFillRootToLastSlot(rootSec, secPerClus) : bOk | sctrIdx, slotOfs, slotIdx, lastIdx
 ' Occupy every FREE slot of the root's first cluster except its last, by raw sector

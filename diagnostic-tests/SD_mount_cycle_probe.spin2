@@ -23,10 +23,16 @@
 ''   counted, with progress printed BEFORE each call so a hang is attributable to the operation that
 ''   never returned rather than to the one after it.
 ''
-''   *** IT IS NOT READ-ONLY. *** do_unmount() calls updateFSInfo() unconditionally, and that
-''   writes the FSInfo sector AND its backup at vbr_sec + 7. So EVERY CYCLE WRITES TWO SECTORS,
-''   ALWAYS THE SAME TWO -- many write/erase cycles concentrated on one erase block, and the
-''   stall is at unmount(), the only operation here that writes. Know the media state before
+''   *** IT IS NOT READ-ONLY, ON PURPOSE. *** do_unmount() writes the FSInfo sector only when the free
+''   count or the next-free hint changed, and FAT[1] only when the session wrote or latched a
+''   finding. A cycle that only mounts, reads and unmounts changes neither, so it would write no
+''   sector at all, and the stalls this probe was written for sat at unmount() after writes. So each
+''   filesystem cycle (phases A, C, D, E and F) makes and deletes a 16-byte file, MCPROBE.TMP, once
+''   the volume is mounted: that takes one cluster and gives it back, writes FAT1 and FAT2, the
+''   directory entry and the data, marks the volume in use, and moves the next-free hint, so the
+''   unmount has FAT[1] to write and, on a volume found clean, an FSInfo sector as well. (On a
+''   volume found unclean the count is unknown until freeSpace() has run, and phase A runs it.) The
+''   RAW-only cycles (phase B and the raw half of C) write nothing. Know the media state before
 ''   each run.
 ''
 ''   The instrument exists to avoid SD_RT_mount_tests damaging its own fixture; it must not
@@ -57,6 +63,8 @@ OBJ
 
 DAT
     hb_stack    LONG    0[64]                   ' heartbeat cog stack -- debug loop only, nothing deep
+    churnName   BYTE    "MCPROBE.TMP", 0        ' the file each filesystem cycle makes and deletes
+    churnData   BYTE    "0123456789ABCDEF"      ' the 16 bytes it holds
 
 PUB go() | cycle, status, freeK, t0
 
@@ -115,6 +123,7 @@ PUB go() | cycle, status, freeK, t0
             quit
         ' Touch the volume so the mount is real work and not just a state flag.
         freeK := sd.freeSpace() / 1024
+        churnCluster(@"A", cycle)
         debug("[", udec_(getms() - t0), "ms] A", udec_(cycle), " mounted, free=", udec_(freeK), "K, unmount...")
         status := sd.unmount()
         if status < 0
@@ -151,6 +160,7 @@ PUB go() | cycle, status, freeK, t0
         if status < 0
             debug("[", udec_(getms() - t0), "ms] C", udec_(cycle), " MOUNT FAILED status=", sdec_(status))
             quit
+        churnCluster(@"C", cycle)
         debug("[", udec_(getms() - t0), "ms] C", udec_(cycle), " unmount...")
         status := sd.unmount()
         if status < 0
@@ -194,6 +204,7 @@ PUB go() | cycle, status, freeK, t0
         if status < 0
             debug("[", udec_(getms() - t0), "ms] D", udec_(cycle), " MOUNT AFTER REJECTS FAILED status=", sdec_(status))
             quit
+        churnCluster(@"D", cycle)
         debug("[", udec_(getms() - t0), "ms] D", udec_(cycle), " unmount...")
         status := sd.unmount()
         if status < 0
@@ -218,6 +229,7 @@ PUB go() | cycle, status, freeK, t0
         if status < 0
             debug("[", udec_(getms() - t0), "ms] E", udec_(cycle), " DOUBLE MOUNT FAILED status=", sdec_(status))
             quit
+        churnCluster(@"E", cycle)
         debug("[", udec_(getms() - t0), "ms] E", udec_(cycle), " unmount...")
         status := sd.unmount()
         if status < 0
@@ -241,6 +253,7 @@ PUB go() | cycle, status, freeK, t0
         if status < 0
             debug("[", udec_(getms() - t0), "ms] F", udec_(cycle), " UPGRADE FAILED status=", sdec_(status))
             quit
+        churnCluster(@"F", cycle)
         debug("[", udec_(getms() - t0), "ms] F", udec_(cycle), " initCardOnly while mounted...")
         status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
         debug("[", udec_(getms() - t0), "ms] F", udec_(cycle), " (returned ", sdec_(status), ") unmount...")
@@ -258,6 +271,26 @@ PUB go() | cycle, status, freeK, t0
     ' from the summary -- but a checker grepping that line would score every run INCOMPLETE.
     waitms(500)
     debug("END_SESSION")
+
+PRI churnCluster(phase, cycle) | handle, bOk
+' With the volume mounted, take a cluster and give it back: create MCPROBE.TMP, write 16 bytes to
+' it, close it and delete it, so that the unmount that follows has FAT[1], and the FSInfo sector
+' when the count is known, to write. Prints a line only when a step fails; the cycle goes on.
+'
+' @param phase - Pointer to the phase letter as a string, for the failure line
+' @param cycle - The cycle number, for the failure line
+' @local handle - The file's handle
+' @local bOk - Every step succeeded
+
+  bOk := FALSE
+  sd.deleteFile(@churnName)                             ' absence is the point, not this status
+  handle := sd.createFileNew(@churnName)
+  if handle >= 0
+    bOk := sd.writeHandle(handle, @churnData, 16) == 16
+    bOk := sd.closeFileHandle(handle) == sd.SUCCESS AND bOk
+    bOk := sd.deleteFile(@churnName) == sd.SUCCESS AND bOk
+  ifnot bOk
+    debug("  ", zstr_(phase), udec_(cycle), " CHURN FILE STEP FAILED, error ", sdec_(sd.error()))
 
 PRI heartbeat() | beat
 ' Emit a line every 2 seconds, forever, from a cog that never touches the SD driver.

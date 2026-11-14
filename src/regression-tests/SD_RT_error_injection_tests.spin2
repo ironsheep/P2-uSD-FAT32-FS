@@ -323,6 +323,11 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
         return
     debug("   FAT[1] at start: FAT1=", uhex_long_(fatFlagsAtStart1), " FAT2=", uhex_long_(fatFlagsAtStart2))
 
+    ' The free count the suite reads from FSInfo must be the card's own in every session, so
+    ' the first session is mounted again on a volume planted clean, whatever state the last run
+    ' left FAT[1] in; the end of the suite puts FAT[1] back as it was found.
+    remountTrusted()
+
     ' Start from a known-disarmed state, with no fixture residue from an
     ' aborted prior run (an interrupted suite never reaches its teardown).
     sd.clearTestErrors()
@@ -595,9 +600,8 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
         sd.closeFileHandle(handle)
     utils.evaluateSubBool(bytesWritten > sd.clusterBytes(), @"test file spans more than one cluster", true)
 
-    sd.unmount()
-    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    chainTail := fatCell(1, chainHead)                  ' read raw, so the FAT cache stays cold for the injection
+    remountTrusted()
+    chainTail := fatCell(1, chainHead)                 ' read raw, so the FAT cache stays cold for the injection
     debug("  test file's chain: ", udec_(chainHead), " -> ", udec_(chainTail))
     freeBefore := sd.freeSpace()
     sd.setTestFailSector(sd.debugGetFatSec() + (chainHead >> 7), sd.TF_READ | sd.TF_STICKY)
@@ -621,8 +625,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' Nothing was written, so the chain is exactly as the file left it, in both FAT copies,
     ' and the entry still reaches it: the same delete with nothing armed frees it. The
     ' remount drops every cache the injection touched before the chain is read raw.
-    sd.unmount()
-    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    remountTrusted()
     utils.startTest(@"Refused delete left the file's chain exactly as it was, in both FATs")
     utils.setCheckCountPerTest(4)
     utils.evaluateSubValueHex(fatCell(1, chainHead), @"FAT1 first cell", chainTail)
@@ -649,13 +652,11 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
             sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
         sd.closeFileHandle(handle)
 
-    sd.unmount()
-    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    remountTrusted()
     status := sd.fileFragments(@injFile)
     utils.evaluateSubBool(status > 0, @"fragment count is positive when healthy", true)
 
-    sd.unmount()
-    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    remountTrusted()
     sd.setTestFailSector(sd.debugGetFatSec() + (chainHead >> 7), sd.TF_READ | sd.TF_STICKY)
     sd.setTestInvalidateCaches()                        ' the mount leaves the FAT's first sector cached
     status := sd.fileFragments(@injFile)
@@ -665,8 +666,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.evaluateSubValue(status, @"fileFragments reports the FAT read's own code", sd.E_CRC_ERROR)
     utils.showSubTestResults()
 
-    sd.unmount()
-    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    remountTrusted()
 
     ' ======================================================================
     ' TEST GROUP: Tier-1 Silent Corruption Paths
@@ -931,8 +931,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' Remount, then DROP the directory cache so the armed read is a cache MISS.
     ' The remount alone is not enough: mount's volume-label walk primes dir_buf
     ' with root_sec, so without the invalidation the injection never fires.
-    sd.unmount()
-    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    remountTrusted()
     sd.syncDirCache()
     sd.setTestFailSector(sd.debugGetRootSec(), sd.TF_READ | sd.TF_STICKY)
     status := sd.createFileNew(@injFile)
@@ -945,8 +944,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.evaluateSubBool(status <> sd.E_FILE_EXISTS, @"error is the I/O failure, not FILE_EXISTS", true)
 
     ' The assertion the whole finding is about: one name, one entry.
-    sd.unmount()
-    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    remountTrusted()
     nameMatches := 0
     handle := sd.openDirectory(@rootPath)
     if handle >= 0
@@ -1017,8 +1015,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     sd.sync()
     utils.evaluateSubValue(bytesWritten, @"test file is four sectors long", BUFFER_SIZE * 4)
 
-    sd.unmount()
-    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    remountTrusted()
     handle := sd.openFileRead(@injFile)
     bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
     utils.evaluateSubValue(bytesRead, @"full sector read returns every byte", BUFFER_SIZE)
@@ -1045,8 +1042,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.evaluateSubBool(dataSector > sd.debugGetRootSec(), @"discovered a data-region LBA to arm", true)
 
     ' Remount so the read is a cache miss, then make that one sector fail for good.
-    sd.unmount()
-    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    remountTrusted()
     sd.setTestFailSector(dataSector, sd.TF_READ | sd.TF_STICKY)
     handle := sd.openFileRead(@injFile)
     bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
@@ -1069,8 +1065,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
 
     dataSector := discoverDataSector(BUFFER_SIZE)       ' The file's SECOND sector this time
 
-    sd.unmount()
-    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    remountTrusted()
     sd.setTestFailSector(dataSector, sd.TF_READ | sd.TF_STICKY)
     handle := sd.openFileRead(@injFile)
     bytesRead := sd.readHandle(handle, @spanBuffer, BUFFER_SIZE * 2)
@@ -1319,13 +1314,11 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.startTest(@"An incomplete free-space scan reports an error, not a number")
     utils.setCheckCountPerTest(3)
     sd.clearTestErrors()
-    sd.unmount()
-    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    remountTrusted()
     freeBefore := sd.freeSpace()                        ' The true figure, measured cleanly
     utils.evaluateSubBool(freeBefore > 0, @"a healthy scan returns a real count", true)
 
-    sd.unmount()
-    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    remountTrusted()
     ' The scan reads every FAT sector, so the one armed is the sector holding the volume's
     ' last cluster: the scan reaches it last, with almost every cluster already counted,
     ' and must still report the error rather than the number.
@@ -1402,8 +1395,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' (-1 on a Lexar card, where the CMD59(0) is actually sent).
     utils.startTest(@"stop() returns the outcome of its final unmount")
     utils.setCheckCountPerTest(3)
-    sd.unmount()
-    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    remountTrusted()
     sd.clearTestErrors()
     bCrcWasOn := sd.commandCRCChecking()
     status := sd.stop()
@@ -1412,7 +1404,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.evaluateSubBool(sd.commandCRCChecking(), @"stop() handed the card back with CRC checking OFF", false)
 
     ' Bring the driver back up for the cleanup below.
-    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    status := remountTrusted()
     utils.evaluateSubValue(status, @"driver remounts after stop()", 0)
     utils.showSubTestResults()
 
@@ -2107,6 +2099,28 @@ PRI restoreFatFlags(fatCopy, value) : status | sector
     long[@fatScratch + sd.FAT1_CELL_OFFSET] := value
     status := sd.writeSectorRaw(sector, @fatScratch)
 
+PRI remountTrusted() : status | statusPlant, statusMount
+' Unmount and mount again so that the new session's free count is the card's own. An injected
+' failure leaves the volume marked (FAT[1]'s hard-error bit cleared by the session's unmount),
+' and a volume found marked mounts with an unknown free count: the session then writes no
+' FSInfo sector until a freeSpace() scan completes, so the FSInfo reads and the free-count
+' checks after it would read a stale sector or prove nothing. So between the unmount and the
+' mount, in raw mode, both FATs' FAT[1] are written back as the suite found them with the
+' clean-shutdown and no-disk-error bits set. Also brings the driver back after stop().
+'
+' @returns status - SUCCESS, or the code of the raw start or FAT[1] write that failed, else the mount's
+' @local statusPlant - initCardOnly() and the two FAT[1] writes
+' @local statusMount - The mount's status
+
+  sd.unmount()                                          ' E_NOT_MOUNTED after stop(): nothing to release
+  statusPlant := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+  if statusPlant == sd.SUCCESS
+    statusPlant := restoreFatFlags(1, fatFlagsAtStart1 | sd.FAT1_CLEAN_SHUTDOWN | sd.FAT1_NO_DISK_ERROR)
+  if statusPlant == sd.SUCCESS
+    statusPlant := restoreFatFlags(2, fatFlagsAtStart2 | sd.FAT1_CLEAN_SHUTDOWN | sd.FAT1_NO_DISK_ERROR)
+  statusMount := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+  status := (statusPlant <> sd.SUCCESS) ? statusPlant : statusMount
+
 PRI fsInfoLong(offset) : value
 ' Read one long of the FSInfo sector from the card. Call sync() first: FSInfo holds the
 ' driver's own free count and next-free hint only once sync() has published them.
@@ -2318,8 +2332,7 @@ PRI discoverDataSector(fileOffset) : sector | handle
 ' @returns sector - LBA of the sector containing that offset
 ' @local handle - Read handle used for the probing read
 
-  sd.unmount()
-  sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+  remountTrusted()
   handle := sd.openFileRead(@injFile)
   if fileOffset > 0
     sd.seekHandle(handle, fileOffset)

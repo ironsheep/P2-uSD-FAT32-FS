@@ -527,8 +527,33 @@ PRI removeFsiCycleFile()
         sd.unmount()
     sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
 
+PRI plantFat1Clean(vbrLba) : bOk | reserved, fatSectors, fatLba, copyIdx
+' Set the clean-shutdown and no-disk-error bits of FAT[1] in the first sector of both FATs, each
+' read raw, changed in that one long and written back, so the next mount trusts FSInfo's count.
+' The FATs' geometry is the boot sector's own. Entered in RAW mode; leaves sectorBuffer changed.
+'
+' @param vbrLba - The VBR's LBA
+' @returns bOk - TRUE when every read and write succeeded
+' @local reserved - Reserved sectors from the VBR
+' @local fatSectors - Sectors per FAT from the VBR
+' @local fatLba - The first sector of one FAT
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+
+    bOk := sd.readSectorRaw(vbrLba, @sectorBuffer) == sd.SUCCESS
+    if bOk
+        reserved := utils.rd16(@sectorBuffer, BPB_RESERVED_OFFSET)
+        fatSectors := utils.rd32(@sectorBuffer, BPB_SEC_PER_FAT32_OFFSET)
+        repeat copyIdx from 0 to 1
+            if bOk
+                fatLba := vbrLba + reserved + copyIdx * fatSectors
+                bOk := sd.readSectorRaw(fatLba, @sectorBuffer) == sd.SUCCESS
+            if bOk
+                utils.wr32(@sectorBuffer, sd.FAT1_CELL_OFFSET, utils.rd32(@sectorBuffer, sd.FAT1_CELL_OFFSET) | sd.FAT1_CLEAN_SHUTDOWN | sd.FAT1_NO_DISK_ERROR)
+                bOk := sd.writeSectorRaw(fatLba, @sectorBuffer) == sd.SUCCESS
+
 PRI fsInfoUnknownCase(pTitle, vbrLba, plantedCount, plantedTrail) | status, uStatus, fsiLba, bPlanted, bSaved, bFile, bMade, handle
-' Plant an FSInfo sector with valid lead and struct signatures, one count and one trail
+' Plant FAT[1] clean in both FATs, so that only the planted FSInfo can make the count unknown,
+' then an FSInfo sector with valid lead and struct signatures, one count and one trail
 ' signature; mount; make a file with data so the cached count would move if it were trusted;
 ' unmount. The driver's design for an unknown count is to leave the sector alone, so the
 ' count on the card must be exactly the one planted. A driver that adopts the count writes it
@@ -561,6 +586,8 @@ PRI fsInfoUnknownCase(pTitle, vbrLba, plantedCount, plantedTrail) | status, uSta
         if fsiLba > vbrLba
             status := sd.readSectorRaw(fsiLba, @saveBuffer)
             bSaved := status == 0
+    if bSaved
+        bSaved := plantFat1Clean(vbrLba)                 ' a volume found unclean would take the count as unknown whatever FSInfo holds
     if bSaved
         bytemove(@sectorBuffer, @saveBuffer, sd.SECTOR_SIZE)
         utils.wr32(@sectorBuffer, 0, sd.FSINFO_LEAD_SIG)
@@ -620,7 +647,8 @@ PRI fsInfoUnknownCase(pTitle, vbrLba, plantedCount, plantedTrail) | status, uSta
     utils.showSubTestResults()
 
 PRI fsInfoDroppedCase(vbrLba, clusters) | status, uStatus, fsiLba, bPlanted, bSaved, bMade, handle
-' Make a file with data, then plant an FSInfo count equal to the volume's cluster count: in
+' Plant FAT[1] clean in both FATs, so that the mount trusts a count in range. Make a file with
+' data, then plant an FSInfo count equal to the volume's cluster count: in
 ' range, so the mount trusts it, but too high for a volume holding that file. Mount and delete
 ' the file. The delete frees the file's clusters, which takes the count past the volume's
 ' clusters, so it becomes unknown. The card's FSInfo must then say unknown ($FFFF_FFFF) after
@@ -653,6 +681,8 @@ PRI fsInfoDroppedCase(vbrLba, clusters) | status, uStatus, fsiLba, bPlanted, bSa
         if fsiLba > vbrLba
             status := sd.readSectorRaw(fsiLba, @saveBuffer)
             bSaved := status == 0
+    if bSaved
+        bSaved := plantFat1Clean(vbrLba)                 ' a volume found unclean would take the count as unknown whatever FSInfo holds
 
     status := -1
     if bSaved

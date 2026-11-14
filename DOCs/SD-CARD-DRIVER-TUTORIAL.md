@@ -268,7 +268,7 @@ Always unmount cleanly to ensure data integrity:
 sd.unmount()
 ```
 
-This flushes any pending writes and updates the FSInfo sector with the correct free cluster count.
+This flushes any pending writes and writes the FSInfo sector with the current free cluster count when the count or the next-free hint changed. A volume that an earlier session left marked in use mounts with an unknown count and stays flagged until fsck repairs it, so its FSInfo count is written only after a `freeSpace()` scan has completed in the session.
 
 ---
 
