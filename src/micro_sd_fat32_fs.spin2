@@ -2526,7 +2526,10 @@ PUB openFileRead(p_path) : handle
 '' through a directory whose chain is cyclic or names such a cluster, are refused with
 '' E_BAD_CHAIN (-25). The card is fine and the volume is not: run fsck. So is a file whose
 '' entry gives a size and no first cluster (cluster 0 with size above 0): there is nothing to
-'' read. An empty file (size 0) opens whatever cluster it names.
+'' read. The first cluster is judged before the size, so an empty file (size 0) whose entry
+'' names cluster 1, a cluster past the volume's last, or a number of 2^31 and above is
+'' refused the same way; an empty file whose entry names cluster 0 or any cluster of the
+'' volume opens, and that cluster is never read.
 ''
 '' A name that is not an 8.3 name (more than 8 characters before the dot, more than 3 after
 '' it, a second dot) is not on the card: it returns E_FILE_NOT_FOUND. It is never shortened to
@@ -2572,9 +2575,12 @@ PUB openFileWrite(p_path) : handle
 '' Opening a file whose size is a multiple of 512 bytes reads its last sector, so the open
 '' can fail with that read's error. A file whose cluster chain is shorter than its size, or
 '' whose chain links to a cluster the volume cannot have (0, 1, the bad-cluster mark, a
-'' number past the last cluster), is refused with E_BAD_CHAIN. So is a file whose directory
-'' entry names a first cluster the volume does not have, or gives a size and no first cluster
-'' (cluster 0 with size above 0), as in openFileRead().
+'' number past the last cluster), or whose chain links back to a cluster it has already
+'' visited (a cycle within the clusters its size spans), is refused with E_BAD_CHAIN. So is a
+'' file whose directory entry names a first cluster the volume does not have, or gives a size
+'' and no first cluster (cluster 0 with size above 0), as in openFileRead(). A chain longer
+'' than the size needs is legal, and an append that reaches the end of the size's last cluster
+'' goes on into it (see writeHandle()).
 ''
 '' When every handle slot is in use the call returns E_TOO_MANY_FILES before it looks at the
 '' directory: nothing is opened and nothing is read or written.
@@ -2739,9 +2745,21 @@ PUB readHandle(handle, p_buffer, count) : bytes_read
 '' `repeat until n == 0` both stop for the right reason -- a zero here would make a dying
 '' card indistinguishable from a finished file.
 ''
-'' A POSITIVE COUNT SHORTER THAN REQUESTED MEANS EITHER END OF FILE OR A CARD FAILURE,
-'' and the two look identical here. Call handleError(handle) after any short count to
+'' A POSITIVE COUNT SHORTER THAN REQUESTED MEANS END OF FILE, A CARD FAILURE OR A DAMAGED
+'' CHAIN, and the three look identical here. Call handleError(handle) after any short count to
 '' tell them apart; it reports SUCCESS for a clean end of file.
+''
+'' *** E_BAD_CHAIN (-25) FROM A READ MEANS THE CARD IS FINE AND YOUR VOLUME IS NOT. *** The
+'' read stops with it (as the return when no byte moved, or in handleError() after a partial
+'' count) at a link the volume cannot have (a free cell, the reserved value 1, the bad-cluster
+'' mark, a number past the last cluster) and at a chain that ends before the file's size.
+'' Do not replace the card: run fsck. The volume is left marked for repair when it is
+'' unmounted (see volumeFlagsAtMount()).
+''
+'' A chain that links back on itself is not detected by a read: the read is bounded by the
+'' file's size, not by the chain, so a cyclic damaged file serves the cycle's clusters again as
+'' later bytes. Nothing on the card is changed by that. Run fsck; openFileWrite() refuses such
+'' a file, and deleteFile() does too.
 ''
 '' Files up to MAX_FILE_SIZE (4 GB - 256) read normally, including every position of
 '' 2 GB and over. The count is never larger than the count you asked for, so it stays
@@ -2807,6 +2825,15 @@ PUB writeHandle(handle, p_buffer, count) : bytes_written
 '' that names the new size, and a first cluster taken by the first write, reach the card only
 '' at a sync or close.
 ''
+'' A WRITE THAT REACHES THE END OF A CLUSTER FOLLOWS THE CHAIN, AND ALLOCATES ONLY AT AN END
+'' MARK. A chain may be longer than the file's size needs (a contiguous reservation, for one):
+'' the write goes on into the next cluster of the chain, and a new cluster is taken only from
+'' a cluster whose link is an end mark. A link the volume cannot have (0, 1, the bad-cluster
+'' mark, a number past the last cluster) stops the write at the end of the cluster with
+'' E_BAD_CHAIN (the return when nothing was accepted, else the partial count with
+'' handleError() reporting it); nothing is allocated and nothing is written past it. The card
+'' is fine and the volume is not: run fsck.
+''
 '' A count of 0 returns 0. A NEGATIVE COUNT returns E_INVALID_PARAM, writes nothing and
 '' leaves the position and the size unchanged; a later closeFileHandle() does not report it.
 ''
@@ -2842,22 +2869,31 @@ PUB seekHandle(handle, position) : status
 ''
 '' A seek walks the file's cluster chain from its first cluster. A link the volume cannot
 '' have (0, 1, the bad-cluster mark, a number past the last cluster) returns E_BAD_CHAIN
-'' (-25): the card is fine and the volume is not, so run fsck. A chain that ends before the
-'' position is reached returns E_END_OF_FILE.
+'' (-25): the card is fine and the volume is not, so run fsck. So does a chain that ends
+'' before a position inside the file's size: the entry and the chain disagree, and the volume
+'' is marked for repair when it is unmounted. A position above the size is E_END_OF_FILE, never
+'' a short chain.
+''
+'' A chain that links back on itself is not detected by a seek: the walk is bounded by the
+'' number of clusters the position is into the file, so a cyclic damaged file seeks to a
+'' position whose cluster is one of the cycle's, and later bytes are served from clusters
+'' already served. Nothing on the card is changed by that. Run fsck; openFileWrite() refuses
+'' such a file, and deleteFile() does too.
 ''
 '' A seek that stays inside the sector the handle already holds only moves the position and
 '' touches nothing on the card. Any other seek first writes the handle's pending (dirty)
 '' sector to the card, so that data is not lost when the handle moves to another sector.
 ''
-'' EVERY REFUSAL OR FAILURE LEAVES THE POSITION WHERE IT WAS: a position above the size or past
-'' the chain's end (E_END_OF_FILE), E_BAD_CHAIN, a failed flush, a failed FAT read and a failed
+'' EVERY REFUSAL OR FAILURE LEAVES THE POSITION WHERE IT WAS: a position above the size
+'' (E_END_OF_FILE), E_BAD_CHAIN, a failed flush, a failed FAT read and a failed
 '' read of the file's last sector all return their error and the handle keeps its position.
 ''
 '' @param handle - Valid file handle
 '' @param position - Absolute byte position to seek to, unsigned, 0 to the file's size
 '' @returns status - SUCCESS (0) on success, negative error code on failure
-''                   (E_END_OF_FILE for a position above the size or past the chain's end,
-''                   E_BAD_CHAIN, E_WRONG_HANDLE_KIND for a directory handle,
+''                   (E_END_OF_FILE for a position above the size,
+''                   E_BAD_CHAIN for a link the volume cannot have or a chain that ends before
+''                   a position inside the size, E_WRONG_HANDLE_KIND for a directory handle,
 ''                   E_INVALID_HANDLE, or a card-level code when a FAT or data sector could
 ''                   not be read or a pending write could not be flushed)
 
@@ -3248,6 +3284,14 @@ PUB deleteFile(name_ptr) : status
 '' nothing either: E_INVALID_PARAM, or E_FILE_NOT_FOUND for "../" in the root, which has no
 '' "..". "." and ".." earlier in a path ("../X", "./X") are ordinary navigation.
 ''
+'' AN EMPTY FILE OWNS NO CHAIN. A file whose entry has size 0 is marked deleted and no cluster
+'' is freed, whatever first cluster the entry names: a zero-length file has first cluster 0, so
+'' an entry of size 0 that names a cluster is damaged and the chain it names may belong to
+'' another file. That chain is neither walked nor refused (an empty file's delete does not
+'' return E_BAD_CHAIN for it); it stays allocated on the card, and fsck reports it as lost
+'' clusters or as cross-linked. A directory has size 0 in its entry and does own its chain: it
+'' is always walked and freed as described below.
+''
 '' @param name_ptr - Pointer to null-terminated filename string
 '' @returns status - SUCCESS (0) on success, negative error code on failure
 ''                   (E_FILE_NOT_FOUND, E_INVALID_PARAM, E_FILE_PROTECTED, E_FILE_OPEN, E_DIR_NOT_EMPTY,
@@ -3268,10 +3312,19 @@ PUB deleteFile(name_ptr) : status
 '' in the on-disk structure rather than the media. The volume is left marked for repair
 '' when it is unmounted (see volumeFlagsAtMount()).
 ''
-'' Only a write that fails after the walk -- the card refusing the entry's or a FAT
-'' sector's write -- can stop a delete part-way. The entry is marked deleted before its
+'' A write that fails after the walk -- the card refusing the entry's or a FAT sector's
+'' write -- can stop a delete part-way. The entry is marked deleted before its
 '' chain is freed, so such a failure leaves clusters that no entry reaches (fsck reports
 '' them as lost), never a live entry over freed clusters.
+''
+'' *** A FAILURE RETURNED AFTER THE CHAIN WAS FREED MEANS THE FILE IS GONE. *** The file's
+'' long-name entries are looked for and marked deleted after its short entry is marked and
+'' its chain is freed. If that step fails, the delete returns the failing code although the
+'' entry is deleted and the chain is free; only the long-name entries may remain, as orphans
+'' that harm nothing. The codes are a card-level code of the read or write that failed (such
+'' as E_CRC_ERROR or E_IO_ERROR), or E_BAD_CHAIN when the directory's own cluster chain is
+'' cyclic or ends inside the long-name set. This E_BAD_CHAIN does not mean "left exactly as
+'' it was": the delete has happened. Look the name up again before acting on it.
 
   status := send_command(CMD_DELETE, name_ptr, 0, 0, 0)
 
@@ -3480,9 +3533,12 @@ CON ' ---- Defragmentation API ----
 
 PUB fileFragments(p_path) : fragment_count
 '' Count the number of non-contiguous fragments in a file's cluster chain.
-'' A contiguous file returns 1. An empty file returns 0. A chain that links to a cluster the
-'' volume does not have, or back to a cluster it has already visited (a cycle), has no
-'' fragment count and returns E_BAD_CHAIN.
+'' A contiguous file returns 1. An empty file returns 0, whatever first cluster its entry
+'' names: a file of size 0 owns no clusters, so a damaged entry of size 0 that names one still
+'' returns 0 and the chain it names is not read. (A directory's entry has size 0 too; the
+'' chain of a directory is counted.) A chain that links to a cluster the volume does not have,
+'' or back to a cluster it has already visited (a cycle), has no fragment count and returns
+'' E_BAD_CHAIN, as does an entry whose first cluster is not a cluster of the volume.
 ''
 '' @param p_path - Pointer to null-terminated path string
 '' @returns fragment_count - Fragment count (1 = contiguous), 0 if empty, or negative error code
@@ -3495,6 +3551,9 @@ PUB fileFragments(p_path) : fragment_count
 PUB isFileContiguous(p_path) : bContiguous
 '' Check if a file's clusters are stored contiguously on disk.
 '' Convenience wrapper around fileFragments().
+''
+'' An empty file has no clusters to be contiguous, so it returns FALSE: fileFragments() counts
+'' 0 for it, whatever first cluster its entry names.
 ''
 '' RETURNS A BOOLEAN ONLY -- see eofHandle() for why a method cannot return both. A mixed
 '' return would be actively misleading here: every negative error code is non-zero, so a
@@ -9456,7 +9515,7 @@ PRI do_open_read(p_path) : handle | start_cluster, clus_status
     h_flags[handle] := HF_READ
     DEBUG[CH_FILE]("  [do_open_read] Success: handle=", udec_(handle), " size=", udec_(h_size[handle]), " cluster=", udec_(start_cluster))
 
-PRI do_open_write(p_path) : handle | start_cluster, current_cluster, next_link, file_size, cluster_count, rd_status, clus_status
+PRI do_open_write(p_path) : handle | start_cluster, current_cluster, next_link, file_size, cluster_count, rd_status, clus_status, lap_clus, lap_steps, lap_len
 ' Open file for writing/append - opens existing file for appending.
 ' Enforces single-writer policy: only one write handle per file allowed.
 ' Position is set to end of file for appending.
@@ -9469,7 +9528,8 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, next_link, 
 ' be taken into the last sector at offset 0 and written over its 512 bytes.
 '
 ' A cluster chain that ends before the size does, or that links to a cluster the volume
-' cannot have, is refused with E_BAD_CHAIN, as do_read_h refuses an entry and a chain that
+' cannot have, or that links back to a cluster it has already visited (a cycle), is refused
+' with E_BAD_CHAIN, as do_read_h refuses an entry and a chain that
 ' disagree. So is an entry whose first cluster is not one the volume has (see
 ' checkEntryCluster()), and, as do_open_read refuses it, an entry that has a size and no
 ' first cluster (cluster 0 with size above 0); only an empty file carries cluster 0. Each
@@ -9491,6 +9551,9 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, next_link, 
 ' @local cluster_count - Number of clusters to walk
 ' @local rd_status - Status of the last sector's read
 ' @local clus_status - checkEntryCluster() result for the entry's first cluster
+' @local lap_clus - The visited cluster every link of this lap is compared with (cycle detection)
+' @local lap_steps - Links followed since lap_clus was taken
+' @local lap_len - Links in this lap; doubled each time lap_clus is replaced
 
 ' Allocate a handle slot
 
@@ -9559,6 +9622,14 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, next_link, 
       ' Calculate which cluster contains the last byte (unsigned divide, same reason)
       cluster_count := (file_size - 1) +/ (sec_per_clus << SECTOR_SHIFT)
       current_cluster := start_cluster
+      ' A CHAIN THAT LINKS BACK ON ITSELF is refused as validateChain() refuses it (Brent's
+      ' cycle detection: lap_clus is a cluster already visited, replaced after 1, 2, 4 ... links,
+      ' and a valid chain never links to a cluster it has visited). Without it the walk would
+      ' go round the cycle and place the append on a cluster inside it, over the file's own
+      ' earlier clusters.
+      lap_clus := start_cluster
+      lap_steps := 0
+      lap_len := 1
       repeat cluster_count
         next_link := chainNext(current_cluster)
         if next_link == END_OF_CHAIN
@@ -9572,7 +9643,15 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, next_link, 
           DEBUG[CH_FILE]("  [do_open_write] Chain step FAILED at cluster ", udec_(current_cluster), ": ", sdec_(next_link))
           freeHandle(handle)                            '  from a garbage chain would write into another file
           return next_link
+        if next_link == lap_clus
+          DEBUG[CH_FILE]("  [do_open_write] Chain links back to cluster ", udec_(next_link), " at cluster ", udec_(current_cluster))
+          freeHandle(handle)
+          return E_BAD_CHAIN
         current_cluster := next_link
+        if ++lap_steps == lap_len
+          lap_clus := current_cluster                   ' the next lap compares with the cluster just reached
+          lap_steps := 0
+          lap_len := lap_len << 1
       h_cluster[handle] := current_cluster
       h_sector[handle] := clus2sec(current_cluster) + ((file_size - 1) >> SECTOR_SHIFT) & (sec_per_clus - 1)
       ' A size on a sector boundary: hold the last sector, as a write that ended there does.
@@ -9918,20 +9997,26 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
 
 PRI writeAdvanceCluster(handle) : ok | cluster, next_cluster, new_cluster
 ' Advance a write handle across a cluster boundary: FOLLOW the existing FAT link
-' when the current cluster already links forward (in-place overwrite), and only
-' allocate a fresh cluster when the current cluster is truly end-of-chain (growth).
+' when the current cluster already links forward (an in-place overwrite, or a tail reserved
+' beyond the size: a chain may be longer than the size needs), and allocate a fresh cluster
+' only when the current cluster is truly end-of-chain (growth).
 '
-' Mirrors do_read_h's chain-follow idiom exactly. An unconditional allocate at a
-' boundary advance would re-link a live FAT entry on a cross-boundary overwrite,
-' orphaning the tail of the chain.
+' Mirrors do_read_h's chain-follow idiom. An unconditional allocate at a boundary advance
+' would re-link a live FAT entry on a cross-boundary overwrite, orphaning the tail of the
+' chain.
+'
+' A LINK THE VOLUME CANNOT HAVE (0, 1, the bad-cluster mark, a number past the last cluster)
+' is refused by chainNext(): the advance returns FALSE with E_BAD_CHAIN, nothing is allocated
+' and nothing is written past the cluster.
 '
 ' A FALSE return has two very different causes -- the card is failing, or the
 ' card is full -- and a caller that cannot tell them apart reports one as the
 ' other. The companion field advance_cluster_error carries which it was.
 '
 ' @param handle - Valid write handle, positioned at a cluster boundary
-' @returns ok - TRUE on success (h_cluster/h_sector advanced), FALSE on I/O or alloc failure
-'               (see advance_cluster_error for a card-level code vs E_DISK_FULL)
+' @returns ok - TRUE on success (h_cluster/h_sector advanced), FALSE on I/O or alloc failure,
+'               or a link the volume cannot have (see advance_cluster_error for a card-level
+'               code, E_DISK_FULL, or E_BAD_CHAIN)
 ' @local cluster - Current cluster whose FAT entry we read
 ' @local next_cluster - chainNext() result for the current cluster: its successor, END_OF_CHAIN, or an error code
 ' @local new_cluster - Freshly allocated cluster when growing the chain
@@ -9956,7 +10041,8 @@ PRI writeAdvanceCluster(handle) : ok | cluster, next_cluster, new_cluster
     h_cluster[handle] := new_cluster
     h_sector[handle] := clus2sec(new_cluster)
   else
-    ' Cluster already links forward (in-place overwrite) -- FOLLOW it, do not allocate
+    ' Cluster already links forward -- FOLLOW it, do not allocate: an overwrite inside the file,
+    ' or a tail reserved beyond the size (a chain may be longer than the size needs)
     h_cluster[handle] := next_cluster
     h_sector[handle] := clus2sec(next_cluster)
   return true
@@ -10263,8 +10349,8 @@ PRI do_seek_h(handle, position) : status | target_cluster_idx, cluster, idx, nex
 ' @param handle - Slot of a file handle, already decoded by validateHandle() in the dispatcher
 ' @param position - Absolute byte position to seek to
 ' @returns status - SUCCESS (0) on success, negative error code on failure (E_END_OF_FILE for a
-'                   position past the size or past the end of the chain, E_BAD_CHAIN for a
-'                   link the volume cannot have, or the FAT read's own code)
+'                   position past the size, E_BAD_CHAIN for a link the volume cannot have or a
+'                   chain that ends before a position inside the size, or the FAT read's own code)
 ' @local target_cluster_idx - Target cluster index from start
 ' @local cluster - Current cluster during walk
 ' @local idx - Loop counter
@@ -10334,9 +10420,10 @@ PRI do_seek_h(handle, position) : status | target_cluster_idx, cluster, idx, nex
               quit
             next_link := LONG[@fat_buf + ((cluster << 2) & SECTOR_OFFSET_MASK)] & FAT32_ENTRY_MASK
             if next_link +>= FAT32_EOC_MIN
-              ' End of chain reached before target - shouldn't happen
-              DEBUG[CH_FILE]("  [do_seek_h] Unexpected end of FAT chain at index ", udec_(idx))
-              status := E_END_OF_FILE
+              ' The chain ends before a position the size allows: the entry and the chain
+              ' disagree, as do_read_h and do_open_write judge it
+              DEBUG[CH_FILE]("  [do_seek_h] Chain ends before the position, at index ", udec_(idx))
+              status := E_BAD_CHAIN
               quit
             if next_link +< ROOT_CLUSTER OR next_link +> last_clus
               ' A link the volume cannot have: 0, 1, the bad-cluster mark or past the last cluster
@@ -10960,8 +11047,16 @@ PRI entryMatches(p_actual, p_expected) : bMatch | idx
       bMatch := false
       quit
 
-PRI do_delete(name_ptr) : status | wr_status, rd_status, lfn_status, dir_first_sec
+PRI do_delete(name_ptr) : status | wr_status, rd_status, lfn_status, dir_first_sec, bOwnsChain
 ' Internal delete operation - deletes a file and frees its clusters.
+'
+' AN EMPTY FILE OWNS NO CHAIN. A file entry whose size is 0 is marked deleted and no cluster
+' is freed, whatever first cluster it names (fatgen103: a zero-length file has a first cluster
+' number of 0, so an entry of size 0 that names one is damaged, and the chain it names may
+' belong to another file). The chain is neither walked nor refused: it is left on the card for
+' a check to reclaim or to find cross-linked, as do_open_write() and releaseEmptyReservation()
+' leave it. A directory has size 0 in its entry and does own its chain: a directory is always
+' walked and freed.
 '
 ' THE WHOLE CHAIN IS WALKED FIRST, READING ONLY (validateChain()). A chain freeClusterChain()
 ' would refuse part-way -- a first cluster the volume does not have, a link that is not a
@@ -11026,6 +11121,7 @@ PRI do_delete(name_ptr) : status | wr_status, rd_status, lfn_status, dir_first_s
 '                   all the same)
 ' @local lfn_status - Status of finding and marking the file's long-name entries
 ' @local dir_first_sec - First sector of a directory target, taken before the emptiness walk
+' @local bOwnsChain - TRUE for a directory or a file with a size: the entry's chain is walked and freed
 
   do_close()
   ' Refused before anything is changed: a dot entry, a read-only, hidden, system or volume
@@ -11033,6 +11129,7 @@ PRI do_delete(name_ptr) : status | wr_status, rd_status, lfn_status, dir_first_s
   ' directory a directory handle has open -- see the header for the open-handle corruption path
   status := findEntryForModify(name_ptr, ATTR_LFN, MODIFY_ANY_ENTRY | MODIFY_GUARD_DIR_HANDLE)
   if status == SUCCESS
+    bOwnsChain := (attributes() & ATTR_DIRECTORY) <> 0 OR fileSize() <> 0         ' An empty file owns no chain, whatever cluster its entry names
     if attributes() & ATTR_DIRECTORY
       dir_first_sec := clus2sec(firstCluster())                                 ' Read from entry_buffer before the emptiness walk runs
       if firstCluster() >= ROOT_CLUSTER AND isWorkingDirectory(dir_first_sec)   ' Both E_FILE_OPEN refusals come before the emptiness check
@@ -11040,7 +11137,7 @@ PRI do_delete(name_ptr) : status | wr_status, rd_status, lfn_status, dir_first_s
         status := E_FILE_OPEN
       else
         status := checkDirectoryEmpty()                                         ' Clobbers n_sec and dir_buf; a directory holding a working directory is not empty
-    if status == SUCCESS
+    if status == SUCCESS AND bOwnsChain
       status := validateChain(firstCluster())                                   ' Reads only: a chain the free would refuse part-way is refused here, before any write
     if status == SUCCESS
       ' Re-read the entry's sector: the emptiness walk above (or any interim
@@ -11056,8 +11153,10 @@ PRI do_delete(name_ptr) : status | wr_status, rd_status, lfn_status, dir_first_s
         else
           ' The long-name entries that belong to the short entry go with it (see below)
           lfn_status := deleteLfnEntries(entry_sector, entry_offset, @entry_buffer)
-          ' Only deallocate clusters if file has data (cluster >= 2)
-          status := freeClusterChain(firstCluster())
+          ' Only a directory or a file with data owns its chain. An empty file's entry may name a
+          ' cluster that belongs to another file, so that chain is left on the card (see the header).
+          if bOwnsChain
+            status := freeClusterChain(firstCluster())
           if status == SUCCESS
             status := lfn_status                                                ' the entry is gone and the chain is free; a long-name entry left behind is an orphan, which is harmless but reported
 
@@ -12726,7 +12825,7 @@ PRI prepareNewEntry(name_ptr) : status
   else
     status := prepareEntrySlot(name_ptr, 0)
 
-PRI prepareEntrySlot(name_ptr, p_stored) : status | clstr, p_link
+PRI prepareEntrySlot(name_ptr, p_stored) : status | clstr, next_link
 ' Find the slot a new directory entry will take, for every create path: do_create,
 ' do_newfile, do_newdir and do_create_contiguous. On SUCCESS, entry_sector and
 ' entry_offset name the first free slot in the directory the path resolves to. When that
@@ -12766,11 +12865,14 @@ PRI prepareEntrySlot(name_ptr, p_stored) : status | clstr, p_link
 ' - BEFORE THE LAST SLOT IS USED. A slot that is the last one of the LAST cluster in the
 '   directory's chain is the directory's last free slot, so the directory gains the cluster
 '   first and a later create finds a free slot at once. The decision reads that cluster's
-'   own FAT link, never the directory buffer: the free slot a create takes is the FIRST one,
+'   own FAT link by chainNext()'s rules, never the directory buffer: the free slot a create takes is the FIRST one,
 '   which can be a deleted ($E5) entry in an EARLIER cluster than the one the scan ended in,
 '   and linking a new cluster after a cluster that already has a successor would cut every
 '   later cluster, and every entry in it, out of the directory. A last slot whose cluster
-'   has a successor needs nothing: the successor is still part of the directory.
+'   has a successor needs nothing: the successor is still part of the directory. A last slot
+'   whose cluster's link is not a cluster of the volume (a free cell, the reserved value 1, the
+'   bad-cluster mark, a number past the last cluster) is refused with E_BAD_CHAIN and nothing
+'   is written, as every walk of the chain refuses it.
 '
 ' A DIRECTORY NEVER GROWS PAST 65,536 ENTRIES (2 MiB, fatgen103). When the new cluster would
 ' take it past that (see checkDirGrowth()), a directory that still has its last slot free is
@@ -12805,10 +12907,11 @@ PRI prepareEntrySlot(name_ptr, p_stored) : status | clstr, p_link
 '                   E_FILE_EXISTS or E_FILE_NOT_FOUND as above; E_DIR_FULL when a directory with no
 '                   free slot is at its size limit; E_DISK_FULL when it needs a cluster and the
 '                   volume has none; the search's own code (a card-level code, or E_BAD_CHAIN for
-'                   a cyclic directory chain); or, when the directory had to grow, the FAT read's,
+'                   a cyclic directory chain); E_BAD_CHAIN, or the FAT read's own code, when the slot is
+'                   the last of its cluster and that cluster's link cannot be followed; or, when the directory had to grow, the FAT read's,
 '                   the allocator's (a card-level code), clearCluster()'s or the link write's own code
 ' @local clstr - Cluster holding the free slot; then the cluster a growth added
-' @local p_link - Pointer to that cluster's FAT cell
+' @local next_link - chainNext() result for that cluster: its successor, END_OF_CHAIN, or an error code
 
   status := SUCCESS
   if searchDirectoryFor(name_ptr, p_stored)
@@ -12829,16 +12932,16 @@ PRI prepareEntrySlot(name_ptr, p_stored) : status | clstr, p_link
     ' The slot is the last one of its cluster: grow the directory only if that cluster is
     ' the last of its chain
     clstr := sec2clus(entry_sector)
-    p_link := readFat(clstr)
-    if fat_io_status < 0
-      DEBUG[CH_DIR]("  [prepareEntrySlot] FAT read FAILED for directory cluster ", udec_(clstr))
-      status := fat_io_status
-    elseif (LONG[p_link] & FAT32_ENTRY_MASK) +>= FAT32_EOC_MIN
+    next_link := chainNext(clstr)
+    if next_link < 0
+      DEBUG[CH_DIR]("  [prepareEntrySlot] Directory cluster ", udec_(clstr), " has no valid link: ", sdec_(next_link))
+      status := next_link                                 ' E_BAD_CHAIN for a link the volume cannot have, or the FAT read's own code
+    elseif next_link == END_OF_CHAIN
       status, clstr := growDirectory()                    ' the added cluster is not needed: the entry keeps this slot
       if status == E_DIR_FULL OR status == E_DISK_FULL    ' size limit or full volume: not grown, and the last slot is still usable
         status := SUCCESS
 
-PRI growDirectory() : status, new_clstr | last_clus
+PRI growDirectory() : status, new_clstr | last_clus, hint_before
 ' Add a zeroed cluster to the end of the directory the last path component was scanned in
 ' (the one whose first sector is search_parent_sec), for both ways prepareEntrySlot() grows
 ' a directory. The directory's last cluster is the end of the chain checkDirGrowth() walks.
@@ -12851,10 +12954,11 @@ PRI growDirectory() : status, new_clstr | last_clus
 ' mark, nothing points at it), clearCluster() zeroes it, and linkAddedCluster() then writes
 ' the last cluster's link to it, FAT1 and the FAT2 mirror. The scan starts just after the
 ' directory's last cluster (the next-free hint is set there first), as a linked allocation
-' would start, so a directory's clusters stay together. The hint is advisory: it is left at
-' that position when the allocation fails. When the directory's last cluster is the volume's
-' last, the scan starts at the volume's first data cluster (cluster 2), so the hint set here
-' is a cluster the volume has.
+' would start, so a directory's clusters stay together. When the directory's last cluster is
+' the volume's last, the scan starts at the volume's first data cluster (cluster 2), so the
+' hint set here is a cluster the volume has. A growth that fails for any reason puts the hint
+' back to the value it had before the call, so a refused growth changes nothing FSInfo records;
+' a growth that succeeds leaves the hint where the allocator put it, after the added cluster.
 '
 ' A POWER LOSS BETWEEN THE ZEROING AND THE LINK leaves the added cluster allocated and owned
 ' by no chain: the directory is unchanged and valid, and the cluster is lost space that fsck
@@ -12885,12 +12989,14 @@ PRI growDirectory() : status, new_clstr | last_clus
 '                   clearCluster()'s or the link's own code
 ' @returns new_clstr - The added cluster (meaningful on SUCCESS only)
 ' @local last_clus - The directory's last cluster, which the new one is linked after
+' @local hint_before - The next-free hint as the call found it, restored if the growth fails
 '
 ' On a failure new_clstr is reused as the scratch for the undo's status: the worker's stack is
 ' sized for the deepest call chain, and this frame is on it.
 
   status, last_clus := checkDirGrowth()
   if status == SUCCESS
+    hint_before := fsi_nxt_free                           ' put back if the growth fails
     fsi_nxt_free := last_clus + 1                         ' scan from just after the directory's last cluster
     if fsi_nxt_free +> total_clusters + 1                 ' the last cluster of the volume: wrap to the first, as the allocator's own scan does
       fsi_nxt_free := ROOT_CLUSTER
@@ -12909,6 +13015,8 @@ PRI growDirectory() : status, new_clstr | last_clus
       new_clstr := dropAddedCluster(last_clus, new_clstr) ' refused with the link's own code, whatever the undo does
       if new_clstr < 0
         DEBUG[CH_DIR]("  [growDirectory] Undoing the growth FAILED: ", sdec_(new_clstr))
+    if status < 0
+      fsi_nxt_free := hint_before                         ' a refused growth leaves the hint where it was found, so it changes nothing FSInfo records
   elseif status == E_DIR_FULL
     DEBUG[CH_DIR]("  [growDirectory] Directory at its size limit, not grown")
   else
@@ -13191,14 +13299,18 @@ PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat
 ' Search FAT for an empty cluster, allocate it, and return cluster number.
 ' If cluster parameter is non-zero, links the new cluster to that chain.
 ' Uses next-fit scanning: starts after previous cluster (or fsi_nxt_free hint)
-' and wraps around to cluster 2 if end-of-FAT is reached without finding free space.
+' and wraps around to cluster 2 when it passes the volume's last cluster, without finding
+' free space. The scan never goes beyond that cluster: the cells after it (the padding that
+' rounds the FAT up to whole sectors) read as free but are not clusters, and are never taken.
 '
 ' HALF-WRITTEN STATE. Allocation is four writes (new cluster FAT1 + FAT2 mirror,
 ' then chain-link FAT1 + FAT2 mirror) and any of them can fail with the earlier
 ' ones already on the card. The rule is the same at every one of those points:
 ' return the failing operation's own code and never report the cluster as allocated. The consequence is
-' deliberate -- a cluster whose FAT1 entry landed becomes a LEAKED cluster, marked
-' in use and owned by no file, recoverable by fsck. The alternative, handing the
+' deliberate -- a cluster whose FAT1 entry landed, and whose link did not, becomes a LEAKED
+' cluster, marked in use and owned by no file, recoverable by fsck. (When only the chain-link's
+' FAT2 mirror write failed, FAT1 holds the link: the cluster is reachable from the chain, and
+' the two FATs differ in that one cell until fsck copies FAT1 over FAT2.) The alternative, handing the
 ' number back after a partial write, is a cross-link: the same cluster given to a
 ' second file later, both reported as successful writes, and unrecoverable. A leak
 ' costs space; a cross-link costs data. The free count follows the card: it drops when
@@ -13209,8 +13321,8 @@ PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat
 ' cluster of the volume.
 '
 ' @param cluster - Previous cluster to link (0 for new chain)
-' @returns clstrNum - Cluster number on success, E_DISK_FULL when the whole FAT has been
-'                     scanned with no free cell, a card-level code on a FAT read or write failure
+' @returns clstrNum - Cluster number on success, E_DISK_FULL when every cluster of the volume
+'                     has been scanned with no free cell, a card-level code on a FAT read or write failure
 ' @local fat_idx - Current FAT byte index
 ' @local buf_idx - Index within FAT buffer
 ' @local high_bits - Preserved high 4 bits of FAT entry
@@ -13251,8 +13363,8 @@ PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat
     '   if cluster parameter <> 0, writes newly allocated cluster number in parameter cell
     repeat
       if fat_idx & SECTOR_OFFSET_MASK == 0 AND fat_idx > 0                       '  if at sector boundary (but not first iteration)
-        if fat_idx >= fat_limit                                                  '   past end of FAT?
-          if wrapped                                                             '    already wrapped once - entire FAT scanned
+        if fat_idx >= fat_limit                                                  '   past the volume's last cluster?
+          if wrapped                                                             '    already wrapped once - every cluster scanned
             clstrNum := E_DISK_FULL
             quit
           fat_idx := 8                                                           '    wrap to cluster 2
@@ -13304,15 +13416,15 @@ PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat
             high_bits := LONG[@fat_buf + buf_idx] & FAT32_RESERVED_MASK          '  preserve high 4 bits
             LONG[@fat_buf + buf_idx] := high_bits | (clstrNum & FAT32_ENTRY_MASK)  '  link to new cluster, preserve high bits
             if (wr_status := commitFatSector(cluster >> 7, 0)) < 0                '  FAT1 then FAT2 mirror; a link changes no count
-              DEBUG[CH_SECTOR]("  [allocateCluster] chain-link FAT write FAILED - cluster orphaned")
-              clstrNum := wr_status                                               '   new cluster is allocated but unreachable
+              DEBUG[CH_SECTOR]("  [allocateCluster] chain-link FAT write FAILED")
+              clstrNum := wr_status                                               '   FAT1 failed: the cluster is allocated but unreachable. FAT2 failed: FAT1 links it, FAT2 does not
         if clstrNum >= 0                                                           '  the hint moves only when the allocation truly landed
           fsi_nxt_free := clstrNum + 1                                             '   update next-free hint
           if fsi_nxt_free +> total_clusters + 1                                    '   the volume's last cluster was taken: the hint wraps to the first, as the scan does
             fsi_nxt_free := ROOT_CLUSTER
         quit
       fat_idx += 4                                                               '  advance index to next cluster cell
-      if fat_idx >= fat_limit AND NOT wrapped                                    '  past end of FAT? wrap around
+      if fat_idx >= fat_limit AND NOT wrapped                                    '  past the volume's last cluster? wrap around
         fat_idx := 8
         wrapped := true
         if (rd_status := readSector(fat_sec, BUF_FAT)) < 0                                      '   pre-load first FAT sector after wrap
@@ -13635,6 +13747,12 @@ PRI readNextSector(buf_type) : status | cluster, contents, rd_status
 ' largest legal directory, not after as many clusters as the volume has. Every caller that seeds n_sec must
 ' zero n_chain_hops at the same place; the counter is per-walk, exactly as n_sec is.
 '
+' n_sec ADVANCES BY ONE ON EVERY CALL, whatever the result. On SUCCESS it is the sector now
+' in the buffer. When a sector read fails it is the sector whose read failed (the next
+' cluster's first sector when the walk crossed a cluster boundary). When the link is refused,
+' the hop cap is reached or the chain ends it is one past the last sector the walk was on:
+' the next physical sector, not a sector of the chain.
+'
 ' @param buf_type - Buffer type: BUF_DIR, BUF_FAT, or BUF_DATA
 ' @returns status - SUCCESS on success, E_BAD_CHAIN when the walk has already hopped
 '                   through more clusters than a directory may hold (a cycle, or a chain
@@ -13676,8 +13794,9 @@ PRI readNextSector(buf_type) : status | cluster, contents, rd_status
       elseif ++n_chain_hops +> maxDirClusters()
         ' A CYCLE, OR A CHAIN NO DIRECTORY MAY HAVE. The walk has now followed more links
         ' than the largest directory the specification allows has clusters (see maxDirClusters()).
-        ' Refuse the hop and report it: n_sec is left on the last real sector, nothing is
-        ' served, and the caller's loop exits on the negative status it already tests.
+        ' Refuse the hop and report it: n_sec is one past the last real sector (the next physical
+        ' sector, not a sector of the chain), nothing is served, and the caller's loop exits on
+        ' the negative status it already tests.
         DEBUG[CH_SECTOR]("  [readNextSector] chain hop cap at cluster ", udec_(cluster))
         status := E_BAD_CHAIN
       else
@@ -13837,8 +13956,14 @@ PRI validateChain(first_cluster) : status | clus, next_clus, visited, lap_clus, 
 
 PRI freeClusterChain(first_cluster) : status | clus, next_clus, fat_sector, loop_count, wr_status, p_cell, unwritten
 ' Walk a FAT chain and mark every cluster as free (zero entry).
-' Writes both FAT1 and FAT2 (mirror) once for each FAT sector the chain touches: when the
-' walk leaves a FAT sector and at the chain's last cell.
+' Writes both FAT1 and FAT2 (mirror) every time the walk leaves a FAT sector, and at the
+' chain's last cell. A chain whose consecutive clusters stay in one FAT sector writes that
+' sector once; a chain that returns to a FAT sector it already left writes it again, once for
+' each visit.
+'
+' A first cluster of 0 or 1 names no chain: nothing is read or written and the result is
+' SUCCESS. A first cluster the volume does not have (past its last cluster, or 2^31 and above)
+' is refused with E_BAD_CHAIN before anything is zeroed.
 ' Used by do_delete(), compactFile() and releaseEmptyReservation(). do_delete() walks the
 ' chain with validateChain() first and compactFile() counts it before it copies, both
 ' reading only, so on those paths the link and loop-cap refusals below are reached only
@@ -13873,7 +13998,7 @@ PRI freeClusterChain(first_cluster) : status | clus, next_clus, fat_sector, loop
   clus := first_cluster
   loop_count := 0
   unwritten := 0
-  if clus >= ROOT_CLUSTER
+  if clus +>= ROOT_CLUSTER
     repeat
       next_clus := chainNext(clus)
 #ifdef SD_INCLUDE_TEST_HOOKS
@@ -13952,7 +14077,7 @@ PRI freeClusterChain(first_cluster) : status | clus, next_clus, fat_sector, loop
         DEBUG[CH_FILE]("  [freeClusterChain] safety limit at cluster ", udec_(clus))
         status := E_BAD_CHAIN
         quit
-    until next_clus == END_OF_CHAIN                                             ' the last cell's sector was committed above, so each touched FAT sector is written once
+    until next_clus == END_OF_CHAIN                                             ' the last cell's sector was committed above
     ' A stopped walk can leave fat_buf holding zeroes that never reached the card, still
     ' tagged as that sector when no write was attempted on it. Drop the tag so the next
     ' FAT access re-reads the card. Any `unwritten` count is dropped with it.
@@ -14219,8 +14344,8 @@ PRI do_file_fragments(p_path) : count | start_cluster, clus_status
     count := clus_status
   else
     start_cluster := firstCluster()
-    if start_cluster < ROOT_CLUSTER
-      count := 0                                        '  empty file (no clusters)
+    if start_cluster +< ROOT_CLUSTER OR (fileSize() == 0 AND NOT (attributes() & ATTR_DIRECTORY))
+      count := 0                                        '  empty file: it owns no clusters, whatever cluster its entry names
     else
       count := countFileFragments(start_cluster)
 
@@ -14240,8 +14365,8 @@ PRI countFileFragments(first_cluster) : count | clus, next_clus, loop_count
 '                 is not a cluster of the volume or the chain links back on itself, a card-level
 '                 code on FAT read failure
 
-  if first_cluster < ROOT_CLUSTER
-    count := 0                                          '  empty or invalid chain
+  if first_cluster +< ROOT_CLUSTER
+    count := 0                                          '  no chain: first cluster 0 or 1
   elseif (count := validateChain(first_cluster)) <> SUCCESS
     DEBUG[CH_FILE]("  [countFileFragments] chain refused: ", sdec_(count))
   else

@@ -10,6 +10,8 @@ takes. Sections 11 to 15 cover read-only files, the `.` and `..` entries, entrie
 first cluster, the names `moveFile()` and `fileName()` handle, the backup boot sector and
 boot-sector label at mount, and the end of the clock. Section 16 covers a full directory
 growing when a create needs room. Section 17 covers `stop()` handing the card back idle.
+Section 19 covers damaged chains: an empty file's delete, a seek on a short chain, an empty
+file's fragment count, and opening a cyclic chain for writing.
 
 For the full picture of how error reporting now works, see
 [ERROR-HANDLING-GUIDE.md](ERROR-HANDLING-GUIDE.md).
@@ -614,6 +616,49 @@ whenever it was in range, even on a volume the last session left marked in use.
 be rewritten after a session that changed nothing, or after a volume that was not closed cleanly,
 will find it as it was.
 
+## 19. Damaged chains: an empty file's delete, a short chain's seek, an empty file's fragment count, a cyclic chain's open for writing
+
+**Before:**
+
+- `deleteFile()` of a file whose entry had size 0 and named a cluster freed the chain it named,
+  even when that cluster belonged to another file.
+- `seekHandle()` to a position inside the size, past the end of a chain that ended early,
+  returned `E_END_OF_FILE`.
+- `fileFragments()` of a size-0 entry that named a cluster returned that chain's count, and
+  `isFileContiguous()` returned TRUE for an empty file.
+- A create refused with `E_DISK_FULL` because a full directory could not grow moved the
+  next-free-cluster hint, so the next `sync()` or `unmount()` wrote the FSInfo sector.
+- `openFileWrite()` of a file whose chain cycled opened it and placed the append inside the
+  cycle.
+
+**Now:**
+
+- `deleteFile()` of an empty file (size 0, not a directory) marks the entry deleted and frees
+  nothing, whatever cluster the entry names. It does not walk that chain and does not return
+  `E_BAD_CHAIN` for it. A chain lost this way is for fsck to reclaim. A directory's chain is
+  still walked and freed. If removing the long-name entries fails after the file is deleted,
+  `deleteFile()` returns that failure although the file is gone; its documentation lists the
+  codes.
+- `seekHandle()` returns `E_BAD_CHAIN` (-25) for a chain that ends before a position inside
+  the size, as `readHandle()` and `openFileWrite()` do, and the volume is marked for repair at
+  unmount. A position above the size is still `E_END_OF_FILE`.
+- `fileFragments()` returns 0 for an empty file whatever cluster its entry names, and
+  `isFileContiguous()` is FALSE for it. A directory's chain is still counted.
+- A create or `newDirectory()` refused because the directory could not grow leaves the
+  next-free-cluster hint where it was, and writes nothing, FSInfo included.
+- `openFileWrite()` returns `E_BAD_CHAIN` for a chain that links back to a cluster it has
+  visited within the clusters the size spans. A chain longer than its size is legal and an
+  append still goes on into it; a link the volume cannot have still stops a write with
+  `E_BAD_CHAIN`.
+- `readHandle()` and `seekHandle()` are bounded by the size, not by the chain. On a file whose
+  chain cycles they serve the cycle's clusters again as later bytes; nothing on the card is
+  changed. Run fsck.
+
+**What to change:** nothing in a program that works on a sound volume. Code that deleted empty
+files to reclaim the clusters their entries named must let fsck do it; a test for
+`E_END_OF_FILE` from `seekHandle()` on a short chain is now a test for `E_BAD_CHAIN`; code that
+expected `fileFragments()` to count an empty file's chain gets 0.
+
 ---
 
 ## Summary: what actually breaks
@@ -674,6 +719,10 @@ will find it as it was.
     session on a volume found unclean it still holds the count the previous session left until
     a `freeSpace()` scan has completed and the next `sync()` or `unmount()` has written it, and
     after a session that changed neither the count nor the hint it is not rewritten at all.
+23. Code that relied on `deleteFile()` of an empty file to free the clusters its entry named
+    (it frees none), on `seekHandle()` returning `E_END_OF_FILE` for a short chain (it returns
+    `E_BAD_CHAIN`), on `fileFragments()` counting an empty file (it returns 0), or on `openFileWrite()` opening a
+    file whose chain cycles (`E_BAD_CHAIN`; section 19).
 
 Everything else about these two methods -- their parameters, and the shape of a partial
 transfer -- is unchanged.

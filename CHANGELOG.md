@@ -536,6 +536,57 @@ behave alike, and high-speed mode can be left without stranding the card.
   to 2107; the live clock carried out of 2107 and wrapped to 1980. `setDate()` has always
   refused years outside that range and still does.
 
+- **`deleteFile()` of an empty file frees no clusters.** A file entry of size 0 owns no
+  chain (a zero-length file has first cluster 0), so one that names a cluster is damaged, and
+  the cluster may belong to another file. The delete used to free the chain the entry named,
+  and the file it belonged to was left naming free clusters that the next allocation could
+  take. The entry is marked deleted and no cluster is freed or walked, whatever cluster it
+  names (an empty file's delete no longer returns `E_BAD_CHAIN` for it); fsck reclaims the
+  chain. A directory has size 0 in its entry and still has its chain walked and freed.
+  `deleteFile()` also now documents the codes it can return after the file is gone (a failure
+  to remove its long-name entries, including `E_BAD_CHAIN` for a cyclic directory).
+
+- **`seekHandle()` reports a chain shorter than the size as `E_BAD_CHAIN`.** A seek to a
+  position inside the file's size, past the end of a chain that ends early, returned
+  `E_END_OF_FILE` and did not mark the volume for repair, where `readHandle()` and
+  `openFileWrite()` returned `E_BAD_CHAIN` for the same disagreement. It now returns
+  `E_BAD_CHAIN` and the volume is marked for repair at unmount. A position above the size is
+  still `E_END_OF_FILE`.
+
+- **`fileFragments()` of an empty file returns 0.** A size-0 entry that named a cluster
+  returned that chain's fragment count (1 or more), and `isFileContiguous()` returned TRUE for
+  an empty file. The documented 0 is returned whatever cluster the entry names, and
+  `isFileContiguous()` is FALSE. A directory's chain is still counted.
+
+- **A create refused for lack of a cluster no longer changes FSInfo.** Growing a full
+  directory moved the next-free-cluster hint before it allocated, and left it there when the
+  allocation failed, so a create documented to write nothing made the next `sync()`,
+  idle flush or `unmount()` rewrite the FSInfo sector. A growth that fails now puts the hint
+  back.
+
+- **`openFileWrite()` refuses a chain that cycles.** The open walked a cyclic chain without
+  noticing and placed the append inside the cycle, over the file's own earlier clusters. A
+  chain that links back to a cluster it has visited, within the clusters the size spans, is
+  refused with `E_BAD_CHAIN`. A chain longer than its size is legal (a contiguous reservation
+  is one) and an append still goes on into it. `readHandle()` and `seekHandle()` are bounded
+  by the size, not by the chain: a
+  cyclic damaged file serves the cycle's clusters again as later bytes and nothing is
+  corrupted; their documentation says so and names fsck. `readHandle()` now documents
+  `E_BAD_CHAIN` (a link the volume cannot have, or a chain that ends before the size).
+
+- **A create into the last slot of a directory's cluster refuses a link the volume cannot
+  have.** The decision to grow the directory tested only for an end mark, so a last cluster
+  whose link was 0, 1, the bad-cluster mark or past the volume was taken for having a
+  successor. It is judged by the rule every other chain walk uses and returns `E_BAD_CHAIN`
+  with nothing written.
+
+- **Comments and documentation that misdescribed the code were corrected.**
+  `allocateCluster()`'s scan ends at the volume's last cluster, not the FAT's end, and a
+  chain-link write whose FAT2 mirror alone failed leaves the cluster reachable, not orphaned;
+  `freeClusterChain()` writes a FAT sector each time the walk leaves it, not once;
+  `readNextSector()` states where `n_sec` stands on each result; `openFileRead()` states
+  which first clusters of an empty file it refuses.
+
 ### Changes
 
 - **`sync()` is documented as it behaves: it does not mark the volume clean.** `sync()` makes
