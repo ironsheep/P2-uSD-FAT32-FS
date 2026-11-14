@@ -1,0 +1,580 @@
+'' =================================================================================================
+''
+''   File....... file_ops_moved_pending.spin2
+''   Purpose.... Tests the delete, rename and move silo gave away, each waiting here for the suite
+''               that receives it
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... NOV 2026
+''   Updated.... 14 NOV 2026
+''
+'' =================================================================================================
+''
+'' PENDING, NOT SWEPT. Each test here asserts a clause of another group or tier than delete,
+'' rename and move, and waits here, as it ran in SD_RT_file_ops_tests, until the suite that
+'' receives it is reshaped. Each is tagged with its tier and its destination. The file compiles on
+'' its own and runs with the same template as every suite.
+''
+'' Tests:
+''   - [tier 1, directory listing: SD_RT_dirhandle_tests] fileName() of a stored name with a space
+''     inside, of a directory with an extension and of a name without one; readDirectory() and
+''     readDirectoryHandle() skip a hidden entry; a name that starts with $E5 is listed under it
+''     (fileName() turns the stored $05 back into $E5) and opened by it (the open is the file-read
+''     silo's half)
+''   - [tier 1, file read: SD_RT_read_write_tests] openFileRead() of a lower-case and a mixed-case
+''     spelling of a name stored upper case
+''   - [tier 1, directory changes: SD_RT_directory_tests] changeDirectory() of a name longer than
+''     8.3 that begins like a directory's name
+''   - [tier 1, entry timestamps: SD_RT_timestamp_tests] a create stamps the entry from the clock
+''   - [tier 2, defrag: SD_RT_defrag_tests] compactFile() of a read-only file
+''   - [tier 3, multihandle: SD_RT_multihandle_tests] three read handles open at once, each
+''     reading its own file
+''
+'' What the receiving suites must settle before these certify. Their verdicts are partly the
+'' driver's own listing, lookups and reads (readDirectory(), openFileRead(), readHandle()); each
+'' receiving suite replaces them with raw reads through isp_rt_filemap, and gives each test a
+'' fixture of its own, made and confirmed raw.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
+     ' so a cog outside it neither prints nor takes the debug interrupt. This file's printing cogs
+     ' are the observer (cog 0) and the suite (cog 1); it starts no helper cog, and the driver's
+     ' worker (cog 2) is never in the mask. Cog map: isp_rt_utilities COG_*.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin, and the pin it holds the clock frequency on between debug
+     ' interrupts. The default (P63) is the bus monitor's SCK lane, so it moves to P54. P54 must
+     ' be free on the board: P55-P63 observe the SD bus, so P54 is the highest pin outside its
+     ' reach. Nothing here configures or drives it.
+     DEBUG_PIN_RX    = 54
+
+     ' SD card pin assignments. Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL to
+     ' use the external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+#else
+     SD_CS   = 60
+     SD_MOSI = 59
+     SD_MISO = 58
+     SD_SCK  = 61
+#endif
+
+     SUITE_STACK_LONGS = 1024
+     ENTRY_BYTES     = map.ENTRY_BYTES                  ' 32, fatgen103 p.22
+     NAME_BYTES      = map.NAME83_BYTES                 ' 11
+     PATTERN_BYTES   = 600
+
+     ' The stamps setDate() sets before the create: 2026-03-15 14:30:00 as FAT stores them
+     ' (fatgen103 p.23)
+     EF_CREATE_DATE  = $5C6F                            ' (2026 - 1980) << 9 | 3 << 5 | 15
+     EF_CREATE_TIME  = $73C0                            ' 14 << 11 | 30 << 5
+     DE_CRT_TIME     = 14
+     DE_CRT_DATE     = 16
+     DE_WRT_TIME     = 22
+     DE_WRT_DATE     = 24
+
+' Raw sector access for the oracle, compactFile(), and the worker-stack check every driver suite
+' builds
+#pragma exportdef SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_DEFRAG
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+    map   : "isp_rt_filemap"                    ' the raw-read oracle
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+DAT { suite cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack: it is isp_stack_check's guard long.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+DAT { buffers and names }
+
+    entBuf          LONG    0[ENTRY_BYTES / 4]
+    entSave         LONG    0[ENTRY_BYTES / 4]
+    patBuf          BYTE    0[PATTERN_BYTES]
+    readBuf         BYTE    0[32]
+
+    ' fileName() shapes
+    fnTmpName       BYTE    "RTFNM1.TXT", 0
+    sfnFnTmp        BYTE    "RTFNM1  TXT"
+    sfnFnSpace      BYTE    "MY FILE TXT"                   ' the name field "MY FILE " and the extension "TXT"
+    fnSpaceName     BYTE    "MY FILE.TXT", 0
+    fnDirName       BYTE    "RTFND1", 0
+    sfnFnDir        BYTE    "RTFND1     "
+    sfnFnDirExt     BYTE    "RTFND1  EXT"
+    fnDirExtName    BYTE    "RTFND1.EXT", 0
+    fnPlainName     BYTE    "RTFNP1", 0
+
+    ' hidden entries
+    efShownName     BYTE    "RTHSHOW.TXT", 0
+    efHiddenName    BYTE    "RTHHID.TXT", 0
+    sfnEfHidden     BYTE    "RTHHID  TXT"
+
+    ' $E5 names
+    kanjiName       BYTE    $E5, "ANJI.TXT", 0
+    kanjiText       BYTE    "kanji content!!", 0
+
+    ' case-insensitive open
+    lowerName       BYTE    "lower.txt", 0
+
+    ' changeDirectory() of a name longer than 8.3
+    cdEightName     BYTE    "ABCDEFGH", 0
+    cdNineName      BYTE    "ABCDEFGHI", 0
+
+    ' stamps
+    efName          BYTE    "RTEFLD.TXT", 0
+    sfnEf           BYTE    "RTEFLD  TXT"
+
+    ' read-only compaction
+    roName          BYTE    "RTRO.TXT", 0
+    sfnRo           BYTE    "RTRO    TXT"
+
+    ' three handles
+    testfile1       BYTE    "RTFILE1.TXT", 0
+    testfile2       BYTE    "RTFILE2.BIN", 0
+    testfile3       BYTE    "RTFILE3.DAT", 0
+
+PUB go() | suiteCog
+'' Entry point. Cog 0 launches the body on cog 1, watches it, reports, and emits END_SESSION; it
+'' touches no SD hardware.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody() | status
+' Runs on cog 1. The done flag is set here so an early return from runTests() still reaches it.
+'
+' @local status - unmount()'s status
+
+    runTests()
+    status := sd.unmount()
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
+    suite_done := 1
+
+PRI runTests() | status
+' The tests, in the order the header lists them.
+'
+' @local status - mount()'s status
+
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == sd.SUCCESS AND map.loadVolume() == sd.SUCCESS, @"SETUP: mount SD card and read its geometry (raw)")
+        return
+    sd.changeDirectory(@"/")
+    fileNameShapeTest()
+    hiddenListingTest()
+    kanjiListingTest()
+    caseOpenTest()
+    longChangeDirTest()
+    stampTest()
+    readOnlyCompactTest()
+    threeHandleTests()
+
+PRI fileNameShapeTest() | handle, bPatched, bOk
+' [tier 1, directory listing: SD_RT_dirhandle_tests] fileName() returns the stored name as written:
+' the name and extension fields are each space padded and only that padding is dropped, so a space
+' inside a name stays, a directory shows its extension like a file, and a blank extension leaves
+' no dot. A file and a directory are given those stored names raw.
+'
+' @local handle - File handle
+' @local bPatched - The raw names landed
+' @local bOk - A check passed
+
+    utils.startTest(@"fileName() keeps a space inside a name, shows a directory's extension and has no dot without one")
+    utils.setCheckCountPerTest(5)
+    sd.deleteFile(@fnSpaceName)
+    sd.deleteFile(@fnTmpName)
+    sd.deleteFile(@fnDirExtName)
+    sd.deleteFile(@fnDirName)
+    sd.deleteFile(@fnPlainName)
+    bPatched := FALSE
+    handle := sd.createFileNew(@fnTmpName)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+        bPatched := rawRename(@sfnFnTmp, @sfnFnSpace)
+    if bPatched
+        bPatched := sd.newDirectory(@fnDirName) == sd.SUCCESS
+    if bPatched
+        bPatched := rawRename(@sfnFnDir, @sfnFnDirExt)
+    utils.evaluateSubBool(bPatched, @"RTFNM1.TXT stored as MY FILE TXT and RTFND1 stored as RTFND1  EXT (raw)", TRUE)
+    bOk := FALSE
+    handle := sd.openFileRead(@fnSpaceName)
+    if handle >= 0
+        bOk := strcomp(sd.fileName(), @fnSpaceName)
+        sd.closeFileHandle(handle)
+    utils.evaluateSubBool(bOk, @"the stored name MY FILE TXT is returned as MY FILE.TXT, not MY.TXT", TRUE)
+    utils.evaluateSubBool(listsByHandle(@fnDirExtName), @"a directory stored with extension EXT is listed as RTFND1.EXT", TRUE)
+    utils.evaluateSubBool(NOT listsByHandle(@fnDirName), @"and is not listed as RTFND1", TRUE)
+    bOk := FALSE
+    handle := sd.createFileNew(@fnPlainName)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+        handle := sd.openFileRead(@fnPlainName)
+        if handle >= 0
+            bOk := strcomp(sd.fileName(), @fnPlainName)
+            sd.closeFileHandle(handle)
+    utils.evaluateSubBool(bOk, @"a name with a blank extension has no dot: RTFNP1", TRUE)
+    utils.showSubTestResults()
+    sd.deleteFile(@fnSpaceName)
+    sd.deleteFile(@fnTmpName)
+    sd.deleteFile(@fnDirExtName)
+    sd.deleteFile(@fnDirName)
+    sd.deleteFile(@fnPlainName)
+
+PRI hiddenListingTest() | bOk
+' [tier 1, directory listing: SD_RT_dirhandle_tests] ATTR_HIDDEN "should not show in dir listing"
+' (fatgen103, the ATTR_HIDDEN row). Two files are made; the first is marked hidden raw. Both
+' listing calls list the second and not the first; with the bit cleared raw both list it again.
+'
+' @local bOk - A step succeeded
+
+    rawAttr(@sfnEfHidden, 0, map.ATTR_HIDDEN)
+    sd.deleteFile(@efShownName)
+    sd.deleteFile(@efHiddenName)
+    utils.startTest(@"readDirectory() and readDirectoryHandle() list a visible file and skip a hidden one, and list it again once the bit is cleared")
+    utils.setCheckCountPerTest(7)
+    bOk := writePattern(@efShownName)
+    bOk := writePattern(@efHiddenName) AND bOk
+    if bOk
+        bOk := rawAttr(@sfnEfHidden, map.ATTR_HIDDEN, 0)
+    utils.evaluateSubBool(bOk, @"two files made and the hidden bit set on the second (raw)", TRUE)
+    utils.evaluateSubBool(listsByIndex(@efShownName), @"readDirectory() lists the visible file", TRUE)
+    utils.evaluateSubBool(listsByIndex(@efHiddenName), @"readDirectory() does not list the hidden file", FALSE)
+    utils.evaluateSubBool(listsByHandle(@efShownName), @"readDirectoryHandle() lists the visible file", TRUE)
+    utils.evaluateSubBool(listsByHandle(@efHiddenName), @"readDirectoryHandle() does not list the hidden file", FALSE)
+    bOk := rawAttr(@sfnEfHidden, 0, map.ATTR_HIDDEN)
+    utils.evaluateSubBool(bOk AND listsByIndex(@efHiddenName), @"with the bit cleared (raw) readDirectory() lists it", TRUE)
+    utils.evaluateSubBool(bOk AND listsByHandle(@efHiddenName), @"and readDirectoryHandle() lists it", TRUE)
+    utils.showSubTestResults()
+    rawAttr(@sfnEfHidden, 0, map.ATTR_HIDDEN)
+    sd.deleteFile(@efShownName)
+    sd.deleteFile(@efHiddenName)
+
+PRI kanjiListingTest() | handle, bMade, bRead
+' [tier 1, directory listing: SD_RT_dirhandle_tests; its open half, SD_RT_read_write_tests] A name
+' whose first byte is $E5 is stored with $05 first (fatgen103 p.23); the listing returns it as
+' $E5, and an open by that name finds it.
+'
+' @local handle - File handle
+' @local bMade - The file was created, written and closed
+' @local bRead - The file read back as written
+
+    sd.deleteFile(@kanjiName)
+    utils.startTest(@"A file whose name starts with $E5 is listed and opened by that name")
+    utils.setCheckCountPerTest(3)
+    bMade := FALSE
+    handle := sd.createFileNew(@kanjiName)
+    if handle >= 0
+        bMade := sd.writeHandle(handle, @kanjiText, strsize(@kanjiText)) == strsize(@kanjiText)
+        if sd.closeFileHandle(handle) <> sd.SUCCESS
+            bMade := FALSE
+    utils.evaluateSubBool(bMade, @"the file is created and written", TRUE)
+    utils.evaluateSubBool(listsByIndex(@kanjiName), @"readDirectory() lists an entry whose name starts with $E5", TRUE)
+    bRead := FALSE
+    handle := sd.openFileRead(@kanjiName)
+    if handle >= 0
+        bytefill(@readBuf, 0, 32)
+        bRead := sd.readHandle(handle, @readBuf, strsize(@kanjiText)) == strsize(@kanjiText) AND strcomp(@readBuf, @kanjiText)
+        sd.closeFileHandle(handle)
+    utils.evaluateSubBool(bRead, @"openFileRead() by the name reads the bytes written", TRUE)
+    utils.showSubTestResults()
+    sd.deleteFile(@kanjiName)
+
+PRI caseOpenTest() | handle, bUpper, bMixed
+' [tier 1, file read: SD_RT_read_write_tests] A name created lower case is stored upper case; an
+' open finds it by its upper-case and its mixed-case spelling.
+'
+' @local handle - File handle
+' @local bUpper - The upper-case open succeeded
+' @local bMixed - The mixed-case open succeeded
+
+    sd.deleteFile(@"LOWER.TXT")
+    utils.startTest(@"openFileRead() finds a file stored upper case by its upper-case and its mixed-case spelling")
+    utils.setCheckCountPerTest(3)
+    handle := sd.createFileNew(@lowerName)
+    utils.evaluateSubBool(handle >= 0, @"create lower.txt", TRUE)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+    handle := sd.openFileRead(@"LOWER.TXT")
+    bUpper := handle >= 0
+    if bUpper
+        sd.closeFileHandle(handle)
+    utils.evaluateSubBool(bUpper, @"open LOWER.TXT", TRUE)
+    handle := sd.openFileRead(@"Lower.Txt")
+    bMixed := handle >= 0
+    if bMixed
+        sd.closeFileHandle(handle)
+    utils.evaluateSubBool(bMixed, @"open Lower.Txt", TRUE)
+    utils.showSubTestResults()
+    sd.deleteFile(@"LOWER.TXT")
+
+PRI longChangeDirTest() | status
+' [tier 1, directory changes: SD_RT_directory_tests] A lookup of a name longer than 8.3 finds
+' nothing: changeDirectory() of ABCDEFGHI does not enter ABCDEFGH.
+'
+' @local status - changeDirectory()'s status
+
+    sd.deleteFile(@cdEightName)
+    utils.startTest(@"changeDirectory() of a name longer than 8.3 returns E_FILE_NOT_FOUND, not the directory it begins like")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(sd.newDirectory(@cdEightName), @"newDirectory(ABCDEFGH)", sd.SUCCESS)
+    status := sd.changeDirectory(@cdNineName)
+    sd.changeDirectory(@"/")
+    utils.evaluateSubValue(status, @"changeDirectory(ABCDEFGHI)", sd.E_FILE_NOT_FOUND)
+    utils.showSubTestResults()
+    sd.deleteFile(@cdEightName)
+
+PRI stampTest() | handle, bFound, crtTime
+' [tier 1, entry timestamps: SD_RT_timestamp_tests] A create stamps the entry from the clock: the
+' creation date and time, and the write stamp equal to them. It waits on the clock rework.
+'
+' @local handle - File handle
+' @local bFound - The entry was read raw
+' @local crtTime - Its DIR_CrtTime
+
+    sd.deleteFile(@efName)
+    utils.startTest(@"A create writes the creation and write stamps from the clock")
+    utils.setCheckCountPerTest(4)
+    sd.setDate(2026, 3, 15, 14, 30, 0)
+    handle := sd.createFileNew(@efName)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+    bFound := readRootEntry(@sfnEf)
+    utils.evaluateSubBool(bFound, @"the entry was created", TRUE)
+    utils.evaluateSubValueHex(utils.rd16(@entBuf, DE_CRT_DATE), @"DIR_CrtDate is the date set", EF_CREATE_DATE)
+    crtTime := utils.rd16(@entBuf, DE_CRT_TIME)
+    utils.evaluateSubBool(crtTime >= EF_CREATE_TIME AND crtTime <= EF_CREATE_TIME + 2, @"DIR_CrtTime is the time set (2-second units, within 4 s)", TRUE)
+    utils.evaluateSubBool(utils.rd16(@entBuf, DE_WRT_TIME) == crtTime AND utils.rd16(@entBuf, DE_WRT_DATE) == EF_CREATE_DATE, @"the write time and date are the creation's", TRUE)
+    utils.showSubTestResults()
+    sd.deleteFile(@efName)
+
+PRI readOnlyCompactTest() | bPlanted, bSame
+' [tier 2, defrag: SD_RT_defrag_tests] ATTR_READ_ONLY: compactFile() moves a file's clusters and
+' rewrites its entry, so a file marked read-only raw is refused with E_FILE_PROTECTED, and its
+' entry is as it was.
+'
+' @local bPlanted - The file was written and marked read-only
+' @local bSame - The entry is byte for byte as it was
+
+    rawAttr(@sfnRo, 0, map.ATTR_READ_ONLY)
+    sd.deleteFile(@roName)
+    utils.startTest(@"compactFile() of a read-only file returns E_FILE_PROTECTED and changes nothing")
+    utils.setCheckCountPerTest(3)
+    bPlanted := writePattern(@roName)
+    if bPlanted
+        bPlanted := rawAttr(@sfnRo, map.ATTR_READ_ONLY, 0)
+    if bPlanted
+        bytemove(@entSave, @entBuf, ENTRY_BYTES)
+    utils.evaluateSubBool(bPlanted, @"RTRO.TXT written with 600 bytes and marked read-only (raw)", TRUE)
+    utils.evaluateSubValue(sd.compactFile(@roName), @"compactFile() is refused", sd.E_FILE_PROTECTED)
+    bSame := readRootEntry(@sfnRo)
+    if bSame
+        bSame := utils.bytesEqual(@entBuf, @entSave, ENTRY_BYTES)
+    utils.evaluateSubBool(bSame, @"the entry is byte for byte as it was (raw)", TRUE)
+    utils.showSubTestResults()
+    rawAttr(@sfnRo, 0, map.ATTR_READ_ONLY)
+    sd.deleteFile(@roName)
+
+PRI threeHandleTests() | bMade, idx, handle, handles[3], pName, bytesRead
+' [tier 3, multihandle: SD_RT_multihandle_tests] Three files, each with its own content, open for
+' reading at once: three distinct handles, each reading its own file.
+'
+' @local bMade - Every file was made
+' @local idx - A file
+' @local handle - A create's handle
+' @local handles - The three read handles
+' @local pName - A file's name
+' @local bytesRead - A read's count
+
+    bMade := TRUE
+    repeat idx from 0 to 2
+        pName := lookupz(idx : @testfile1, @testfile2, @testfile3)
+        sd.deleteFile(pName)
+        handle := sd.createFileNew(pName)
+        if handle >= 0
+            bytemove(@readBuf, @"File n content", 15)
+            BYTE[@readBuf][5] := "1" + idx
+            bMade := sd.writeHandle(handle, @readBuf, 14) == 14 AND bMade
+            sd.closeFileHandle(handle)
+        else
+            bMade := FALSE
+    ifnot utils.requireSetup(bMade, @"SETUP: RTFILE1.TXT, RTFILE2.BIN and RTFILE3.DAT made, each with its own content")
+        return
+
+    utils.startTest(@"Open all 3 files simultaneously")
+    utils.setCheckCountPerTest(4)
+    repeat idx from 0 to 2
+        handles[idx] := sd.openFileRead(lookupz(idx : @testfile1, @testfile2, @testfile3))
+    utils.evaluateSubBool(handles[0] >= 0, @"handle 1 valid", TRUE)
+    utils.evaluateSubBool(handles[1] >= 0, @"handle 2 valid", TRUE)
+    utils.evaluateSubBool(handles[2] >= 0, @"handle 3 valid", TRUE)
+    utils.evaluateSubBool(handles[0] <> handles[1] AND handles[1] <> handles[2] AND handles[0] <> handles[2], @"handles unique", TRUE)
+    utils.showSubTestResults()
+
+    utils.startTest(@"Read from all 3 and verify correct data")
+    utils.setCheckCountPerTest(3)
+    repeat idx from 0 to 2
+        bytefill(@readBuf, 0, 32)
+        bytesRead := -1
+        if handles[idx] >= 0
+            bytesRead := sd.readHandle(handles[idx], @readBuf, 14)
+        utils.evaluateSubBool(bytesRead == 14 AND BYTE[@readBuf][5] == "1" + idx, lookupz(idx : @"file1 content", @"file2 content", @"file3 content"), TRUE)
+    utils.showSubTestResults()
+    repeat idx from 0 to 2
+        if handles[idx] >= 0
+            sd.closeFileHandle(handles[idx])
+        sd.deleteFile(lookupz(idx : @testfile1, @testfile2, @testfile3))
+
+PRI readRootEntry(pName83) : bOk | status, sector, ofs
+' Read the root's live entry of a stored name raw into entBuf.
+'
+' @param pName83 - The 11 stored bytes
+' @returns bOk - TRUE when exactly one was found and read
+' @local status - A step's status
+' @local sector - Its sector
+' @local ofs - Its offset
+
+    status, sector, ofs := map.findEntry83(map.ROOT_DIR, pName83)
+    if status == sd.SUCCESS
+        status := map.readEntry(sector, ofs, @entBuf)
+    bOk := status == sd.SUCCESS
+
+PRI rawRename(pOld83, pNew83) : bOk | status, sector, ofs
+' Give a root entry another stored name raw, and read it back under it.
+'
+' @param pOld83 - The stored name now
+' @param pNew83 - The stored name to give it
+' @returns bOk - TRUE when the root holds one live entry under the new name
+' @local status - A step's status
+' @local sector - Its sector
+' @local ofs - Its offset
+
+    status, sector, ofs := map.findEntry83(map.ROOT_DIR, pOld83)
+    if status == sd.SUCCESS
+        status := map.readEntry(sector, ofs, @entBuf)
+    if status == sd.SUCCESS
+        bytemove(@entBuf, pNew83, NAME_BYTES)
+        status := map.writeSlots(sector, ofs, @entBuf, 1)
+    bOk := status == sd.SUCCESS AND readRootEntry(pNew83)
+
+PRI rawAttr(pName83, setMask, clearMask) : bOk | status, sector, ofs
+' Set and clear attribute bits of a root entry raw, and read it back.
+'
+' @param pName83 - The entry's stored name
+' @param setMask - Bits to set
+' @param clearMask - Bits to clear
+' @returns bOk - TRUE when it reads back with the set bits set and the cleared bits clear
+' @local status - A step's status
+' @local sector - Its sector
+' @local ofs - Its offset
+
+    bOk := FALSE
+    status, sector, ofs := map.findEntry83(map.ROOT_DIR, pName83)
+    if status == sd.SUCCESS
+        status := map.readEntry(sector, ofs, @entBuf)
+    if status == sd.SUCCESS
+        BYTE[@entBuf][map.DE_ATTR] := (BYTE[@entBuf][map.DE_ATTR] | setMask) & !clearMask
+        status := map.writeSlots(sector, ofs, @entBuf, 1)
+    if status == sd.SUCCESS
+        status := map.readEntry(sector, ofs, @entBuf)
+    if status == sd.SUCCESS
+        bOk := (BYTE[@entBuf][map.DE_ATTR] & (setMask | clearMask)) == setMask
+
+PRI writePattern(pPath) : bOk | handle
+' Create a file holding a 600-byte pattern.
+'
+' @param pPath - The new file's path
+' @returns bOk - TRUE when the file was created, written in full and closed
+' @local handle - The file's handle
+
+    bOk := FALSE
+    handle := sd.createFileNew(pPath)
+    if handle >= 0
+        utils.fillBufferWithNonce(@patBuf, PATTERN_BYTES, 0)
+        bOk := sd.writeHandle(handle, @patBuf, PATTERN_BYTES) == PATTERN_BYTES
+        if sd.closeFileHandle(handle) <> sd.SUCCESS
+            bOk := FALSE
+
+PRI listsByHandle(pName) : bFound | handle
+' Enumerate the root with openDirectory() and readDirectoryHandle() and look for one name, as
+' fileName() returns it.
+'
+' @param pName - The name to look for
+' @returns bFound - TRUE when the enumeration returned the name
+' @local handle - The directory handle
+
+    bFound := FALSE
+    handle := sd.openDirectory(@"/")
+    if handle >= 0
+        repeat while sd.readDirectoryHandle(handle) <> 0
+            if strcomp(sd.fileName(), pName)
+                bFound := TRUE
+                quit
+        sd.closeDirectoryHandle(handle)
+
+PRI listsByIndex(pName) : bFound | idx, pEntry
+' Enumerate the working directory with readDirectory() and look for one name, as fileName()
+' returns it.
+'
+' @param pName - The name to look for
+' @returns bFound - TRUE when readDirectory() returned the name
+' @local idx - Entry index
+' @local pEntry - Entry pointer from readDirectory()
+
+    bFound := FALSE
+    idx := 0
+    repeat
+        pEntry := sd.readDirectory(idx++)
+        if pEntry == 0
+            quit
+        if strcomp(sd.fileName(), pName)
+            bFound := TRUE
+            quit
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+  associated documentation files (the "Software"), to deal in the Software without restriction,
+  including without limitation the rights to use, copy, modify, merge, publish, distribute,
+  sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or
+  substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+  NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+  DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

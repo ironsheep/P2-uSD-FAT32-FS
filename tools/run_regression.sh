@@ -898,7 +898,14 @@ SUITES+=(
 
 # Layer 5: Basic file I/O
 SUITES+=(
-    "SD_RT_file_ops_tests.spin2:480"            # ~11 freeSpace() scans, each ~10 s (64 GB, 1.9M clusters) to ~14 s (the slowest card read): ~115 s measured on the 64 GB card, ~160 s estimated on the slowest, ~3x that
+    # The delete, rename and move silo, estimated, not yet measured. No whole-FAT scan: about 55
+    # tests, each one or two CRC snapshots (a sync(), FSInfo, the FATs' first and last sectors and
+    # up to four directories' sectors, taken and read again: at 64 sectors per cluster about 530 raw
+    # reads) and a directory or two made and removed, about 45,000 sector transfers in all, 60 to
+    # 120 s; about twice that at 128 sectors per cluster. A run that finds its own FSInfo plant left
+    # by an aborted run adds one raw count of FAT1 at the end, ~15 s on the 8 GB card. 480 s is
+    # twice the worst estimate.
+    "SD_RT_file_ops_tests.spin2:480"
     # The file-write silo runs before the file-read silo, whose reads are judged against data the
     # write calls put on the card. 540 s, estimated and not yet measured. At 64 sectors per
     # cluster: about 75 tests of 300 to 900 raw sector reads each (a snapshot taken and read
