@@ -46,7 +46,8 @@
 ''   3. FSInfo: a count from a volume not closed cleanly, or with its hard-error bit clear, is
 ''      unknown, left alone by a session that only reads and written as unknown by one that
 ''      changes the FAT; freeSpace() adopts its exact count when the count is unknown and
-''      the sector passed the mount (written at the unmount, and at sync()), adopts nothing
+''      the sector passed the mount (written at the unmount, and at sync()) and writes nothing
+''      when the count it finds is the one the card holds and the hint is unchanged, adopts nothing
 ''      without a valid sector or from a scan that failed (freeSpace() 0, the reason in ERROR());
 ''      a session that changes nothing writes nothing (sync(), the idle flush, the unmount); a
 ''      raw write onto FSInfo makes the next update write it when the count is known, and not
@@ -706,6 +707,7 @@ PRI fsInfoGroup()
         fsiNotRun(@"freeSpace() on a volume whose FSInfo count is unknown makes the count known: the next unmount writes the exact count it counted")
         fsiNotRun(@"freeSpace() on a volume whose FSInfo sector failed the mount adopts no count: the unmount returns SUCCESS and leaves the sector as found")
         fsiNotRun(@"A changed free count alone is written to FSInfo at sync(): freeSpace() on an unknown count makes the count known and sync() writes it with the hint unchanged")
+        fsiNotRun(@"A volume found not closed cleanly whose freeSpace() scan finds the count the card holds, with the hint unchanged, writes no FSInfo sector: sync() and unmount() leave it byte for byte as planted (raw)")
         fsiNotRun(@"A freeSpace() scan that failed adopts no count: the unmount leaves the unknown count unwritten")
         fsiNotRun(@"A session that allocates and frees nothing writes no FSInfo sector: the planted count and an out-of-range hint survive sync(), the idle flush and unmount()")
         fsiNotRun(@"A raw write onto the FSInfo sector makes the next update write it: sync() writes the driver's count over the raw write's, and with the count unknown nothing is written")
@@ -718,6 +720,7 @@ PRI fsInfoGroup()
     adoptAtUnmountTest()
     adoptWithoutValidTest()
     adoptAtSyncTest()
+    adoptEqualTest()
     partialScanTest()
     noChangeTest()
     rawWriteSessions()
@@ -894,6 +897,41 @@ PRI adoptAtSyncTest() | bSetup, freeAnswer, syncStatus, count, bRest, uStatus
     utils.evaluateSubValue(count, @"FSInfo's free count after the sync(), read while mounted: FAT1's free cells (raw)", rawFree)
     utils.evaluateSubBool(bRest, @"every other byte of FSInfo, the hint PLANT_HINT included, as planted (raw)", TRUE)
     utils.evaluateSubValue(uStatus, @"unmount()", sd.SUCCESS)
+    utils.showSubTestResults()
+
+PRI adoptEqualTest() | bSetup, freeAnswer, syncStatus, bSyncSame, uStatus, bSame, cellOne, cellTwo, bCells
+' A volume found not clean whose FSInfo holds the exact count of FAT1's free cells and a hint past
+' every volume, which the mount reads as it is. freeSpace() counts the FAT and finds the count the
+' card holds, and the hint is unchanged, so the sector already holds what the driver would write:
+' neither sync() nor the unmount writes it, and it reads byte for byte as planted (a write would
+' carry the hint as unknown). The session only read, so FAT[1] stays as planted.
+'
+' @local bSetup - The plants and the mount succeeded
+' @local freeAnswer - freeSpace()
+' @local syncStatus - sync()'s status
+' @local bSyncSame - FSInfo byte for byte as planted after the sync(), read while mounted
+' @local uStatus - The unmount's status
+' @local bSame - FSInfo byte for byte as planted after it
+' @local cellOne - FAT1's FAT[1] after it
+' @local cellTwo - FAT2's
+' @local bCells - Both read
+
+    bSetup := fsiSession(sd.FAT1_CLEAN_SHUTDOWN, rawFree, HINT_PAST, map.FSI_TRAIL_SIG)
+    freeAnswer := sd.freeSpace()
+    syncStatus := sd.sync()
+    bSyncSame := readSame(fsiSec, @fsiPlanted, 0, 0)
+    uStatus := endSession()
+    bSame := bRawNow AND readSame(fsiSec, @fsiPlanted, 0, 0)
+    cellOne, cellTwo, bCells := fat1Now()
+    utils.startTest(@"A volume found not closed cleanly whose freeSpace() scan finds the count the card holds, with the hint unchanged, writes no FSInfo sector: sync() and unmount() leave it byte for byte as planted (raw)")
+    utils.setCheckCountPerTest(7)
+    utils.evaluateSubBool(bSetup, @"clean-shutdown bit planted 0, FSInfo planted valid with count FAT1's free cells and hint HINT_PAST, mounted", TRUE)
+    utils.evaluateSubValue(freeAnswer, @"freeSpace(): FAT1's free cells counted raw, times sectors per cluster", rawFree * spc)
+    utils.evaluateSubValue(syncStatus, @"sync()", sd.SUCCESS)
+    utils.evaluateSubBool(bSyncSame, @"FSInfo byte for byte as planted after the sync(), read while mounted (raw)", TRUE)
+    utils.evaluateSubValue(uStatus, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubBool(bSame, @"FSInfo byte for byte as planted after the unmount (raw)", TRUE)
+    utils.evaluateSubBool(bCells AND cellOne == plantedCell[0] AND cellTwo == plantedCell[1], @"FAT[1] of both FATs as planted: a session that only read writes no FAT[1] (raw)", TRUE)
     utils.showSubTestResults()
 
 PRI partialScanTest() | bSetup, freeAnswer, errAnswer, uStatus, bSame

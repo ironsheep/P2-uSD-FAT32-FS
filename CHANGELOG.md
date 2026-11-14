@@ -578,8 +578,11 @@ behave alike, and high-speed mode can be left without stranding the card.
   walks the file's whole chain, to its end-of-chain mark, and a chain that links back to a
   cluster it has visited anywhere along its length (in the clusters the size spans or in the
   tail beyond them, whatever the cycle's length) or has more clusters than the volume is
-  refused with `E_BAD_CHAIN`; the walk reads every cluster's FAT cell, so the open of a large
-  file takes longer. A chain longer than its size is legal when it ends (a contiguous
+  refused with `E_BAD_CHAIN`. The walk reads one FAT cell for each cluster of the chain: the
+  open costs one FAT read more than before (the size's last cluster's own cell, which holds the
+  link past the size or the end mark) plus one for each cluster of any reservation or damaged
+  tail. A file of one cluster or less now has its cluster's cell read at the open, so a
+  bad-cluster mark in a one-cluster file's cell refuses the open with `E_BAD_CHAIN`. A chain longer than its size is legal when it ends (a contiguous
   reservation is one) and an append still goes on into it. `readHandle()` and `seekHandle()`
   are bounded by the size, not by the chain: a
   cyclic damaged file serves the cycle's clusters again as later bytes and nothing is
@@ -620,9 +623,10 @@ behave alike, and high-speed mode can be left without stranding the card.
   driver writes no FSInfo sector, except the `$FFFF_FFFF` a session writes when its own FAT
   changes took a known count out of range, or changed the FAT under a count the mount
   distrusted (the card still holds that count, which those changes make wrong); a session
-  that only reads writes no FSInfo sector. A `freeSpace()` scan that completes now gives the
-  driver the exact count it found, so the next `sync()`, idle flush or `unmount()` writes a
-  correct count; a volume whose FSInfo sector failed the mount (a wrong signature, unreadable)
+  that neither changes the FAT nor adopts a count with `freeSpace()` writes no FSInfo sector.
+  A `freeSpace()` scan that completes now gives the driver the exact count it found, so the
+  next `sync()`, idle flush or `unmount()` writes a correct count (even in a session that
+  changed no FAT, unless the sector already holds that count and the same next-free hint); a volume whose FSInfo sector failed the mount (a wrong signature, unreadable)
   is not repaired this way, and is never written (so it never reports `E_BAD_FSINFO`; that
   code is for a sector that passed the mount and was changed afterwards). A volume found
   unclean stays flagged until fsck repairs it, because the unmount sets the clean-shutdown bit

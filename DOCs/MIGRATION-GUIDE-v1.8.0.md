@@ -599,9 +599,11 @@ whenever it was in range, even on a volume the last session left marked in use.
   cleanly or recorded a disk error. While the count is unknown no FSInfo sector is written,
   except the `$FFFF_FFFF` a session writes when its own FAT changes took a known count out of
   range, or changed the FAT under a count the mount distrusted (the card still holds that
-  count, which those changes make wrong). A session that only reads writes no FSInfo sector.
-  A `freeSpace()` scan that completes replaces the unknown count with the exact one it
-  counted, and the next `sync()`, idle flush or `unmount()` writes it. A volume found unclean
+  count, which those changes make wrong). A session that neither changes the FAT nor adopts a
+  count with `freeSpace()` writes no FSInfo sector. A `freeSpace()` scan that completes
+  replaces the unknown count with the exact one it counted, and the next `sync()`, idle flush
+  or `unmount()` writes it, even in a session that changed no FAT (nothing is written when the
+  sector already holds that count and the same next-free hint). A volume found unclean
   stays flagged until fsck repairs it (the unmount sets the clean-shutdown bit only when it was
   set at mount), so every later session mounts with an unknown count until its `freeSpace()` has
   run. An FSInfo sector that failed the mount is never written and never reports
@@ -652,9 +654,12 @@ will find it as it was.
 - `openFileWrite()` walks the file's whole chain to its end-of-chain mark and returns
   `E_BAD_CHAIN` for a chain that links back to a cluster it has visited anywhere along its
   length (in the clusters the size spans or in the tail beyond them), that has more clusters
-  than the volume, or that links to a cluster the volume cannot have; the open of a large file
-  reads its whole chain. A chain longer than its size is legal when it ends, and an append
-  still goes on into it.
+  than the volume, or that links to a cluster the volume cannot have. The open reads one FAT
+  cell for each cluster of the chain: one read more than before (the size's last cluster's own
+  cell) plus one for each cluster of any reservation or damaged tail. A file of one cluster or
+  less now has its cluster's cell read at the open, so a bad-cluster mark in that cell refuses
+  the open with `E_BAD_CHAIN`. A chain longer than its size is legal when it ends, and an
+  append still goes on into it.
 - A reader opened on an empty entry that names a cluster is moved to the first cluster a
   writer allocates when the writer publishes a non-zero size, and never serves the cluster the
   entry named.

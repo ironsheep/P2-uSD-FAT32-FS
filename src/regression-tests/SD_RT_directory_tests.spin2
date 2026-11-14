@@ -70,7 +70,9 @@
 ''      a directory whose first sector is full, which takes the first slot of its second sector;
 ''   7. growth: a create into a directory's last slot, a create into a cluster's last slot that
 ''      is not the directory's last, a full directory grown on demand by createFileNew() and by
-''      newDirectory(), newDirectory() into its parent's last slot, a newDirectory() whose
+''      newDirectory(), newDirectory() into its parent's last slot, a create into the last slot
+''      of a directory whose last cluster's link is 0, 1, the bad-cluster mark or past the
+''      volume, refused with nothing written, a newDirectory() whose
 ''      parent grew and which then failed (its own cluster refused, its entry's write refused),
 ''      each leaving the parent one zeroed cluster longer that the next create uses, a directory
 ''      made in a root whose first cluster has no free slot (its entry past that cluster, its
@@ -263,7 +265,8 @@ CON
      D_NDPGBSUB      = 45
      D_ZCNEW         = 46
      D_ZCNEWROOT     = 47
-     DIR_COUNT       = 48
+     D_PSBAD         = 48
+     DIR_COUNT       = 49
      DATA_FILE_COUNT = 4                                ' the files dataFile() lists
 
 ' Raw sector access for the oracle, the card registers for the card's identity, the working-
@@ -458,6 +461,8 @@ DAT { names }
     dpZcnew         BYTE    "/ZCPAR/ZCDIR/ZCNEW", 0
     dsZcnew         BYTE    "ZCNEW      "
     dpZcnewRoot     BYTE    "/ZCNEW", 0
+    dpPsbad         BYTE    "/PSBAD", 0
+    dsPsbad         BYTE    "PSBAD      "
 
     ' Files: the name, then the 11 stored bytes
     nmWit           BYTE    "CWDWIT.TXT", 0
@@ -495,6 +500,8 @@ DAT { names }
     sfSpan          BYTE    "SPAN    TXT"
     nmPgNext        BYTE    "PGNEXT.TXT", 0
     sfPgNext        BYTE    "PGNEXT  TXT"
+    nmPsnew         BYTE    "PSNEW.TXT", 0
+    sfPsnew         BYTE    "PSNEW   TXT"
 
     ' The files whose clusters the clean-up frees by deleting them, by path
     dfCdfile        BYTE    "/RTDIR1/CDFILE.TXT", 0
@@ -1730,6 +1737,7 @@ PRI growthGroup()
     demandCase()
     demandNewDirCases()
     lastSlotNewDirCase()
+    lastSlotLinkCases()
     partialGrowthCases()
     rootSecondClusterCase()
     fullVolumeCases()
@@ -1873,6 +1881,83 @@ PRI lastSlotNewDirCase() | bOk, clus, status
         judgeNewDir(clus, @dsNewsub, clus, GROW_LAST, clustersTaken(GROW_LAST), status)
         utils.showSubTestResults()
     sd.changeDirectory(@"/")
+
+PRI lastSlotLinkCases() | bOk, clus
+' A create into the last slot of a directory's last cluster is refused, with nothing written,
+' when that cluster's link is not a cluster of the volume or an end mark. PSBAD is made and filled
+' raw to its last slot, so its first free slot is the last of its one cluster, whose cell is
+' planted in both FATs to each of 0, 1, the bad-cluster mark and a number past the volume's last
+' cluster in turn, and put back after each.
+'
+' @local bOk - The fixture is ready
+' @local clus - PSBAD's first cluster
+
+    bOk, clus := growthFixture(D_PSBAD, FILL_TO_LAST)
+    ifnot utils.requireSetup(bOk, @"SETUP: PSBAD made, filled raw up to its last slot, and entered (raw)")
+        return
+    linkCase(@"A create into the last slot of a directory's last cluster whose link is 0 returns E_BAD_CHAIN and writes nothing (raw)", clus, 0)
+    linkCase(@"A create into the last slot of a directory's last cluster whose link is 1 returns E_BAD_CHAIN and writes nothing (raw)", clus, 1)
+    linkCase(@"A create into the last slot of a directory's last cluster whose link is the bad-cluster mark returns E_BAD_CHAIN and writes nothing (raw)", clus, map.CELL_BAD)
+    linkCase(@"A create into the last slot of a directory's last cluster whose link is past the volume's last cluster returns E_BAD_CHAIN and writes nothing (raw)", clus, map.lastCluster() + 1)
+    sd.changeDirectory(@"/")
+
+PRI linkCase(pTitle, clus, value) | bOk, bPlant1, bPlant2, status, handle, found, bClean, bFsi
+' One create into PSBAD's last slot with its cluster's cell planted to value in both FATs. The
+' before-state is the cluster's sectors, the FAT sectors holding its cell and the cluster the
+' allocator would take next, and FSInfo; the create must return E_BAD_CHAIN, no entry of its name
+' may exist, nothing may have changed, and after sync() FSInfo's count and hint must be as found.
+' The cell is put back as found.
+'
+' @param pTitle - The test's title
+' @param clus - PSBAD's first cluster
+' @param value - The cell's planted low 28 bits
+' @local bOk - A step succeeded
+' @local bPlant1 - The FAT1 cell is planted
+' @local bPlant2 - The FAT2 cell is planted
+' @local status - A step's status
+' @local handle - createFileNew()'s answer
+' @local found - The raw lookup of the new name
+' @local bClean - The snapshot reads nothing changed
+' @local bFsi - FSInfo's count and hint are as before
+
+    bPlant2 := FALSE
+    bPlant1 := setCell(0, clus, value, @cycSave)
+    if bPlant1
+        bPlant2 := setCell(1, clus, value, @cycSave + 4)
+    sd.setTestInvalidateCaches()
+    bOk := bPlant1 AND bPlant2
+    if bOk
+        bOk := sd.sync() == sd.SUCCESS
+        fsiFreeBefore, fsiHintBefore, status := map.fsInfo()
+        bOk := bOk AND status == sd.SUCCESS
+    if bOk
+        map.snapInit(@snapTab, SNAP_CAP)
+        status := map.snapAddCluster(@snapTab, clus)
+        if status == sd.SUCCESS
+            status := map.snapAddFat(@snapTab, clus, clus)
+        if status == sd.SUCCESS
+            status := map.snapAddFat(@snapTab, freeFrom(fsiHintBefore), freeFrom(fsiHintBefore))
+        bOk := status == sd.SUCCESS
+    if utils.requireSetup(bOk, @"SETUP: PSBAD's one cluster full to its last slot, its cell planted in both FATs, and the cluster, its FAT sectors and FSInfo snapshotted (raw)")
+        handle := sd.createFileNew(@nmPsnew)
+        closeIfOpen(handle)
+        found, _, _ := map.findEntry83(clus, @sfPsnew)
+        allowReset()
+        bClean := snapClean()
+        bFsi := fsiDropped(0, TRUE)
+        utils.startTest(pTitle)
+        utils.setCheckCountPerTest(4)
+        utils.evaluateSubValue(handle, @"createFileNew() into the last slot", sd.E_BAD_CHAIN)
+        utils.evaluateSubValue(found, @"the raw lookup of the new name in the directory", sd.E_FILE_NOT_FOUND)
+        utils.evaluateSubBool(bClean, @"no sector of the cluster or of its FAT sectors changed (raw snapshot)", TRUE)
+        utils.evaluateSubBool(bFsi, @"after sync(), FSInfo's free count and next-free hint are as before (raw)", TRUE)
+        utils.showSubTestResults()
+    if bPlant1
+        setCell(0, clus, LONG[@cycSave][0], 0)
+    if bPlant2
+        setCell(1, clus, LONG[@cycSave][1], 0)
+    if bPlant1 OR bPlant2
+        sd.setTestInvalidateCaches()
 
 PRI partialGrowthCases()
 ' A newDirectory() whose full parent grows and which then fails leaves the parent one empty,
@@ -4068,6 +4153,8 @@ PRI dirInfo(idx) : pPath, pSfn, parent
             pPath, pSfn, parent := @dpZcnew, @dsZcnew, D_ZCDIR
         D_ZCNEWROOT:
             pPath, pSfn := @dpZcnewRoot, @dsZcnew
+        D_PSBAD:
+            pPath, pSfn := @dpPsbad, @dsPsbad
         other:
             pPath, pSfn := @dpNmdir, @dsNmdir
 

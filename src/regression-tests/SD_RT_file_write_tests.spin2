@@ -75,7 +75,13 @@
 ''   9. openFileWrite() of an entry with one field planted raw: the read-only attribute, a first
 ''      link the volume cannot have, a first cluster the volume does not have, a size and no
 ''      first cluster, a size past the chain and a size above MAX_FILE_SIZE, each refused with
-''      nothing changed; and a write that meets the bad-cluster mark at a cluster boundary;
+''      nothing changed; a chain that cycles (a self-loop, a last cluster linking back to the
+''      first, a third cluster linking back to the second, a tail beyond the size that links to
+''      itself, and a chain that crosses FAT sectors and links back, whose refusal is bounded in
+''      card reads), a bad-cluster mark or a link past the volume in the tail, and a bad-cluster
+''      mark in a one-cluster file's cell, each refused with nothing changed; a tail that ends
+''      normally, followed by an append past the size; and a write that meets the
+''      bad-cluster mark at a cluster boundary;
 ''  10. writeHandle() with a count of 0 and of -1, the write calls on a closed handle, and
 ''      writeHandle() of values that are not handles;
 ''  11. the names a create stores: legal names upper case in their 11 bytes, and a first
@@ -260,11 +266,22 @@ CON
      F_ABORT         = 46
      F_POOLX         = 47                               ' the create a full pool refuses
      F_DIR           = 48                               ' a subdirectory, made by newDirectory()
-     F_POOL0         = 49                               ' the pool's files: F_POOL0 .. F_POOL0 + POOL_FILES - 1
+     F_CYCLE         = 49                               ' the four-cluster fixture of the cycle inside a file's size
+     F_POOL0         = 50                               ' the pool's files: F_POOL0 .. F_POOL0 + POOL_FILES - 1
      POOL_FILES      = sd.MAX_OPEN_FILES + 1            ' one closed before the pool is filled, then one per slot
      FILE_COUNT      = F_POOL0 + POOL_FILES
 
      EXTRA_MAX       = 4                                ' clusters a test adds to the snapshot beside the window
+
+     ' A cycle the open must refuse in a few hops: the card reads its refusal may take (the root's
+     ' sectors up to the entry, then one FAT sector per hop across two FAT sectors, three hops),
+     ' and the card read at which a failure is armed, far past them: a walk that has lost its cycle
+     ' test reads a FAT sector for every hop and meets the failure there, long before the volume's
+     ' cluster count ends it
+     CYCLE_READ_LIMIT = 24
+     CYCLE_FAIL_AT   = 64
+     CELL_SLOTS      = 4                                ' FAT sectors cellPlant() keeps: two cells' sectors in each FAT
+     TAIL_MORE       = 100                              ' the bytes appended past a size that ends a cluster short of its chain's end
      PLANT_ATTR      = 0                                ' plant(): OR bits into DIR_Attr
      PLANT_CLUS      = 1                                ' plant(): set DIR_FstClusHI/LO
      PLANT_SIZE      = 2                                ' plant(): set DIR_FileSize
@@ -430,11 +447,17 @@ DAT { the before-state of the test running, and its verdict }
     plantClusCount  LONG    0                               ' plantClus entries the snapshot holds
     plantEntSec     LONG    0
     plantEntOfs     LONG    0
-    plantClus       LONG    0[2]
+    plantClus       LONG    0[EXTRA_MAX]
     plantFatSec     LONG    -1[2]                           ' the FAT1 and FAT2 sectors plant() wrote, or -1
     plantEntArmed   LONG    FALSE                           ' an entry plant is held: unplant() puts the entry back
     plantFatSave    LONG    0[2 * SECTOR_LONGS]             ' those sectors as found
     plantEntSave    LONG    0[ENTRY_BYTES / 4]              ' the entry as found
+
+    ' The FAT sectors cellPlant() changed, with each as first found, for cellUnplant(); and the
+    ' tail cluster's first sector as the append test found it
+    cellSecNum      LONG    -1[CELL_SLOTS]                  ' a held FAT sector's number, or -1 for a free slot
+    cellSecImg      LONG    0[CELL_SLOTS * SECTOR_LONGS]    ' the held sectors as found
+    tailBefore      LONG    0[SECTOR_LONGS]
 
     ' The cap test's last sector of the cluster as found, and the planted entry fields' test copy
     capBefore       LONG    0[SECTOR_LONGS]
@@ -559,6 +582,8 @@ DAT { names }
     sfPoolX         BYTE    "FWPOOLX BIN"
     nmDir           BYTE    "FWDIR", 0
     sfDir           BYTE    "FWDIR      "
+    nmCycle         BYTE    "FWCYCLE.BIN", 0
+    sfCycle         BYTE    "FWCYCLE BIN"
     nmPool          BYTE    "FWPOOL0.BIN", 0                ' poolName() writes the digit at POOL_DIGIT
     sfPool          BYTE    "FWPOOL0 BIN"
     nmNoDir         BYTE    "FWNODIR/FWNODIR.BIN", 0         ' a path through a directory the root does not hold
@@ -1830,22 +1855,29 @@ PRI restoreNewSlots() : nUndone | idx, ofs, pBefore, status
 ' openFileWrite() of a damaged or protected entry: one field planted raw, then put back
 ' =================================================================================================
 
-PRI plantGroup() | bFixture, size, status, nChain, beyond
-' Two fixtures are made once. FWPLANT.BIN, one cluster and one sector long so that an append-open
-' walks one link, takes the plants an open must meet on its walk: the read-only attribute, the
-' first cluster's FAT1 cell, and a size past the chain or above the cap. FWPLNT1.BIN, 100 bytes
-' in one cluster so that an append-open walks no link and reads no sector, takes the plants of
-' the entry's first cluster: there the first-cluster check is the only one that can refuse.
-' Each case plants one field raw, runs openFileWrite(), judges the refusal raw, and puts the
-' field back. That every refusal took no handle is judged by the handle pool group, which
+PRI plantGroup() | bFixture, size, status, nChain, beyond, otherSecClus
+' Three fixtures are made. FWPLANT.BIN, one cluster and one sector long so that an append-open
+' reads the cells of two clusters, takes the plants an open must meet on its walk: the read-only
+' attribute, the first cluster's FAT1 cell, a size past the chain or above the cap; a chain that
+' links its last cluster back to its first; and, with the size cut to the first cluster so that
+' the second is a tail beyond it, a tail that cycles on itself, ends in the bad-cluster mark,
+' links past the volume, or ends normally and is followed by an append. FWPLNT1.BIN, 100 bytes
+' in one cluster so that an append-open reads that cluster's cell and no data sector, takes the
+' plants of the entry's first cluster (the first-cluster check refuses before any cell is read),
+' a cell holding the bad-cluster mark or a link to itself before the open, and a chain that
+' leaves its FAT sector and links back, which the open must refuse within a bounded number of
+' card reads. FWCYCLE.BIN, four clusters, takes a third cluster that links back to the second.
+' Each case plants raw, runs openFileWrite(), judges the refusal raw, and puts what it
+' planted back. That every refusal took no handle is judged by the handle pool group, which
 ' finds every slot free. Last, a write on FWPLNT1.BIN meets the bad-cluster mark planted in its
-' cluster's cell at the cluster's end.
+' cluster's cell after the open, at the cluster's end.
 '
 ' @local bFixture - The fixtures are on the card as written, FWPLANT.BIN with a chain of two clusters
 ' @local size - FWPLANT.BIN's size: one cluster and one sector
 ' @local status - chainList()'s status
 ' @local nChain - Clusters in its chain
 ' @local beyond - The cluster number one past the volume's last
+' @local otherSecClus - A free cluster whose cell is in another FAT sector than FWPLNT1.BIN's cluster's
 
     utils.startTestGroup(@"openFileWrite() of a damaged or read-only entry")
     size := map.clusterBytes() + SECTOR_BYTES
@@ -1867,6 +1899,11 @@ PRI plantGroup() | bFixture, size, status, nChain, beyond
     plantCase(@"openFileWrite() refuses a link past the volume's last cluster", PLANT_LINK, beyond, sd.E_BAD_CHAIN)
     plantCase(@"openFileWrite() of a file one byte longer than its chain returns E_BAD_CHAIN, and nothing on the card changes (raw)", PLANT_SIZE, 2 * map.clusterBytes() + 1, sd.E_BAD_CHAIN)
     plantCase(@"openFileWrite() of an entry whose size is above MAX_FILE_SIZE returns E_FILE_TOO_LARGE, and nothing on the card changes (raw)", PLANT_SIZE, sd.MAX_FILE_SIZE + 1, sd.E_FILE_TOO_LARGE)
+    cellCase(@"openFileWrite() of a file whose last cluster links back to its first, a cycle the size spans entirely, returns E_BAD_CHAIN, and nothing on the card changes (raw)", plantClus[1], plantClus[0], 0, 0, 0, 0)
+    cellCase(@"openFileWrite() of a file whose tail beyond the size links to itself returns E_BAD_CHAIN, and nothing on the card changes (raw)", plantClus[1], plantClus[1], 0, 0, FIELDS_BASE, 0)
+    cellCase(@"openFileWrite() of a file whose tail beyond the size holds the bad-cluster mark returns E_BAD_CHAIN, and nothing on the card changes (raw)", plantClus[1], map.CELL_BAD, 0, 0, FIELDS_BASE, 0)
+    cellCase(@"openFileWrite() of a file whose tail beyond the size links past the volume's last cluster returns E_BAD_CHAIN, and nothing on the card changes (raw)", plantClus[1], beyond, 0, 0, FIELDS_BASE, 0)
+    tailAppendTest()
 
     bFixture, plantEntSec, plantEntOfs, plantClus[0] := makeFile(F_PLANT1, FIELDS_BASE)
     ifnot utils.requireSetup(bFixture, @"SETUP: FWPLNT1.BIN made with 100 bytes of this run's pattern in one cluster and closed, its entry and bytes confirmed (raw)")
@@ -1877,7 +1914,13 @@ PRI plantGroup() | bFixture, size, status, nChain, beyond
     plantCase(@"openFileWrite() refuses an entry whose first cluster is past the volume", PLANT_CLUS, beyond, sd.E_BAD_CHAIN)
     plantCase(@"openFileWrite() refuses an entry whose first cluster is 2^31 and above", PLANT_CLUS, $8000_0002, sd.E_BAD_CHAIN)
     plantCase(@"openFileWrite() of an entry with a size and first cluster 0 returns E_BAD_CHAIN, and nothing on the card changes (raw)", PLANT_CLUS, 0, sd.E_BAD_CHAIN)
+    plantCase(@"openFileWrite() of a one-cluster file whose cluster's cell holds the bad-cluster mark returns E_BAD_CHAIN, and nothing on the card changes (raw)", PLANT_LINK, map.CELL_BAD, sd.E_BAD_CHAIN)
+    plantCase(@"openFileWrite() of a one-cluster file whose cluster links to itself returns E_BAD_CHAIN, and nothing on the card changes (raw)", PLANT_LINK, plantClus[0], sd.E_BAD_CHAIN)
+    otherSecClus := otherSectorCluster(plantClus[0])
+    if utils.requireSetup(otherSecClus <> 0, @"SETUP: a free cluster whose cell is in another FAT sector than the fixture's cluster's found, raw")
+        cellCase(@"openFileWrite() of a file whose chain leaves its FAT sector and links back to its first cluster returns E_BAD_CHAIN within a bounded number of card reads, and nothing on the card changes (raw)", plantClus[0], otherSecClus, otherSecClus, plantClus[0], 0, otherSecClus)
     badMarkWriteTest()
+    cycleInsideTest()
 
 PRI plantCase(pTitle, kind, value, expected) | handle, bRestored
 ' One planted case on the fixture plantName names: plant the field, take the before-state with
@@ -1920,8 +1963,11 @@ PRI plantCase(pTitle, kind, value, expected) | handle, bRestored
 
 PRI badMarkWriteTest() | cBytes, salt, handle, filled, partial, why, closeStatus, u0, u1, st0, st1, nAllow, spc, idx, snapStatus, snapCount, snapFirst, entDiff, cpIdx, status, bRestored, bEntry, bBytes, bad
 ' A write that meets the bad-cluster mark at a cluster boundary, judged raw. FWPLNT1.BIN, 100
-' bytes in one cluster, has that cluster's FAT1 cell planted with the bad-cluster mark. Opened
-' for writing, it is filled in calls to 100 bytes short of the cluster's end, then a write of
+' bytes in one cluster, is opened for writing with that cluster's cell good, because the open
+' reads the cell and a mark there refuses the open; the FAT1 cell is then planted with the
+' bad-cluster mark. The before-state is taken with the mark planted, so the mark is planted,
+' the before-state taken, the cell put back for the open, and the mark planted again. The file
+' is filled in calls to 100 bytes short of the cluster's end, then a write of
 ' 300 bytes fills the cluster and must step to the next one through the planted link. It
 ' accepts the 100 bytes that fit, returns that partial count, and handleError() names
 ' E_BAD_CHAIN; the close reports that first failure. Nothing past the cluster is written: no FAT
@@ -1963,6 +2009,8 @@ PRI badMarkWriteTest() | cBytes, salt, handle, filled, partial, why, closeStatus
     ifnot prepareOrFail(0, plantEntSec, 0)
         unplant()
         return
+    ifnot utils.requireSetup(unplant(), @"SETUP: FWPLNT1.BIN's cluster's FAT1 cell put back as found for the open, and read back so")
+        return
 
     filled := 0
     partial := sd.E_INVALID_HANDLE
@@ -1971,6 +2019,10 @@ PRI badMarkWriteTest() | cBytes, salt, handle, filled, partial, why, closeStatus
     callBegin()
     handle := sd.openFileWrite(@nmPlant1)
     callEnd()
+    ifnot utils.requireSetup(plant(PLANT_LINK, map.CELL_BAD), @"SETUP: FWPLNT1.BIN's cluster's FAT1 cell planted raw with the bad-cluster mark after the open, and read back so")
+        closeIfOpen(handle)
+        unplant()
+        return
     if handle >= 0
         filled := writeCalls(handle, salt, FIELDS_BASE, cBytes - FIELDS_BASE - EXHAUST_ROOM, WR_BUF_BYTES, 0)
         map.patternFill(@wrBuf, STEP_ASK, salt, cBytes - EXHAUST_ROOM)
@@ -2015,7 +2067,7 @@ PRI badMarkWriteTest() | cBytes, salt, handle, filled, partial, why, closeStatus
 
     utils.startTest(@"writeHandle() stops at the bad-cluster mark: a write that fills a cluster whose cell holds the mark accepts the bytes that fit, handleError() and the close report E_BAD_CHAIN, and nothing past the cluster is written (raw)")
     utils.setCheckCountPerTest(12)
-    utils.evaluateSubBool(handle >= 0, @"openFileWrite() returns a handle: one cluster, no link walked", TRUE)
+    utils.evaluateSubBool(handle >= 0, @"openFileWrite() returns a handle: one cluster, its cell good at the open", TRUE)
     utils.evaluateSubValue(filled, @"bytes the fill to 100 short of the cluster's end accepted", cBytes - FIELDS_BASE - EXHAUST_ROOM)
     utils.evaluateSubValue(partial, @"bytes the 300-byte write across the cluster's end accepted", EXHAUST_ROOM)
     utils.evaluateSubValue(why, @"handleError() after it", sd.E_BAD_CHAIN)
@@ -2027,6 +2079,321 @@ PRI badMarkWriteTest() | cBytes, salt, handle, filled, partial, why, closeStatus
     utils.evaluateSubBool(bRestored, @"the planted cell put back as found (raw)", TRUE)
     utils.evaluateSubBool(bEntry, @"the entry holds a full cluster and the same first cluster (raw)", TRUE)
     utils.evaluateSubBool(bBytes, @"every byte of the cluster holds the pattern (raw)", TRUE)
+    utils.showSubTestResults()
+    reportShortWrite()
+
+PRI cycleInsideTest() | cBytes, bFixture, status, nChain, idx
+' A cycle inside the clusters a file's size spans, judged raw. FWCYCLE.BIN, four clusters (3
+' clusters and one byte), has its third cluster's cell planted to its second cluster, in both
+' FATs: the walk of the open reaches the third cluster, whose link goes back to a cluster the
+' walk has visited, and must refuse.
+'
+' @local cBytes - Bytes in one cluster
+' @local bFixture - The fixture is on the card as written, with a chain of four clusters
+' @local status - chainList()'s status
+' @local nChain - Clusters in its chain
+' @local idx - A cluster of the chain
+
+    cBytes := map.clusterBytes()
+    bFixture, plantEntSec, plantEntOfs, plantClus[0] := makeFile(F_CYCLE, 3 * cBytes + 1)
+    if bFixture
+        nChain, status := map.chainList(plantClus[0], @chainBuf, CHAIN_MAX)
+        bFixture := status == sd.SUCCESS AND nChain == 4
+        if bFixture
+            repeat idx from 1 to 3
+                plantClus[idx] := chainBuf[idx]
+    ifnot utils.requireSetup(bFixture, @"SETUP: FWCYCLE.BIN made with 3 clusters and one byte of this run's pattern and closed, its entry, its four-cluster chain and its bytes confirmed (raw)")
+        return
+    plantName := @nmCycle
+    plantClusCount := 4
+    cellCase(@"openFileWrite() of a four-cluster file whose third cluster links back to its second, a cycle inside the clusters its size spans, returns E_BAD_CHAIN, and nothing on the card changes (raw)", plantClus[2], plantClus[1], 0, 0, 0, 0)
+
+PRI otherSectorCluster(clus) : freeClus | status, sectorStart
+' A free cluster whose FAT cell lies in another FAT sector than clus's, read raw: the first free
+' cluster in the sectors after clus's, else the first free cluster before them.
+'
+' @param clus - A cluster
+' @returns freeClus - The free cluster, or 0 when there is none
+' @local status - findFreeCluster()'s status
+' @local sectorStart - The first cluster whose cell is in clus's FAT sector
+
+    sectorStart := (clus >> map.CELL_SHIFT) << map.CELL_SHIFT
+    freeClus, status := map.findFreeCluster(sectorStart + map.CELLS_PER_SECTOR, map.lastCluster(), FALSE)
+    if status <> sd.SUCCESS AND sectorStart > map.FIRST_DATA_CLUSTER
+        freeClus, status := map.findFreeCluster(map.FIRST_DATA_CLUSTER, sectorStart - 1, FALSE)
+    if status <> sd.SUCCESS
+        freeClus := 0
+
+PRI cellPlant(clus, value) : bOk | copyIdx, sector, cellIdx, slot, cell, status
+' Plant one FAT cell raw, all 32 bits, in FAT1 and in FAT2, keeping each FAT sector as first found
+' for cellUnplant(), and read the cell back in both. Cells in the same or in other sectors may be
+' planted one after another, up to CELL_SLOTS sectors held. The driver is then made to read again
+' what it holds of the planted sectors.
+'
+' @param clus - The cluster whose cell is planted
+' @param value - The cell's new value
+' @returns bOk - TRUE when the cell was written in both FATs and reads back
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+' @local sector - The FAT sector holding the cell
+' @local cellIdx - The cell's index in it
+' @local slot - The held sector's slot
+' @local cell - The cell read back
+' @local status - A step's status
+
+    bOk := FALSE
+    cellIdx := clus & (map.CELLS_PER_SECTOR - 1)
+    repeat copyIdx from 0 to 1
+        sector := map.fatStart(copyIdx) + (clus >> map.CELL_SHIFT)
+        slot := cellSlotOf(sector)
+        if slot < 0
+            return
+        if cellSecNum[slot] == -1
+            if sd.readSectorRaw(sector, @cellSecImg + slot * SECTOR_BYTES) <> sd.SUCCESS
+                return
+            cellSecNum[slot] := sector
+        if sd.readSectorRaw(sector, @ioBuf) <> sd.SUCCESS
+            return
+        ioBuf[cellIdx] := value
+        if sd.writeSectorRaw(sector, @ioBuf) <> sd.SUCCESS
+            return
+    sd.setTestInvalidateCaches()
+    bOk := TRUE
+    repeat copyIdx from 0 to 1
+        cell, status := map.fatCell(copyIdx, clus)
+        bOk := bOk AND status == sd.SUCCESS AND cell == value
+
+PRI cellSlotOf(sector) : slot | idx
+' The slot that holds a FAT sector for cellPlant(): the one already holding it, else a free one.
+'
+' @param sector - The FAT sector
+' @returns slot - Its slot, or -1 when the sector is not held and no slot is free
+' @local idx - A slot
+
+    slot := -1
+    repeat idx from 0 to CELL_SLOTS - 1
+        if cellSecNum[idx] == sector
+            slot := idx
+            return
+    repeat idx from 0 to CELL_SLOTS - 1
+        if cellSecNum[idx] == -1
+            slot := idx
+            return
+
+PRI cellUnplant() : bOk | slot, status
+' Put back every FAT sector cellPlant() changed as it was first found, read each back, and make
+' the driver read them again.
+'
+' @returns bOk - TRUE when every held sector reads back as found, or none was held
+' @local slot - A held sector's slot
+' @local status - A step's status
+
+    bOk := TRUE
+    repeat slot from 0 to CELL_SLOTS - 1
+        if cellSecNum[slot] <> -1
+            status := sd.writeSectorRaw(cellSecNum[slot], @cellSecImg + slot * SECTOR_BYTES)
+            if status == sd.SUCCESS
+                status := sd.readSectorRaw(cellSecNum[slot], @ioBuf)
+            ifnot status == sd.SUCCESS AND utils.bytesEqual(@ioBuf, @cellSecImg + slot * SECTOR_BYTES, SECTOR_BYTES)
+                bOk := FALSE
+            cellSecNum[slot] := -1
+    sd.setTestInvalidateCaches()
+
+PRI unplantAll() : bOk
+' Put back what cellPlant() and plant() changed.
+'
+' @returns bOk - TRUE when every planted cell and field reads back as found
+
+    bOk := cellUnplant()
+    bOk := unplant() AND bOk
+
+PRI cellCase(pTitle, clusA, valueA, clusB, valueB, sizeValue, boundedClus) | handle, bPlanted, bRestored, bBounded, reads, injected, idx
+' One refused open of the fixture plantName names, its chain planted raw: the cell of clusA is
+' set to valueA in both FATs, that of clusB (when not 0) to valueB, and the entry's size (when
+' not 0) to sizeValue. The before-state is taken with the plants in place and the fixture's
+' clusters in the snapshot, openFileWrite() must return E_BAD_CHAIN with nothing changed, and
+' every plant is put back.
+'
+' When boundedClus is not 0 it is a cluster the walk of the open crosses to from another FAT
+' sector, and the case also bounds the open's work: it joins the snapshot, the caches are
+' dropped, a read failure is armed at card read CYCLE_FAIL_AT, and the open must make at most
+' CYCLE_READ_LIMIT card reads and meet no failure. A walk that does not notice the cycle reads a
+' FAT sector at every hop, so it reaches the armed failure (and the open returns that read's
+' error, not E_BAD_CHAIN) long before the volume's cluster count ends it.
+'
+' @param pTitle - The test's title
+' @param clusA - The cluster of the first planted cell
+' @param valueA - Its value
+' @param clusB - The cluster of the second planted cell, or 0 for none
+' @param valueB - Its value
+' @param sizeValue - The size planted in the entry, or 0 to leave it
+' @param boundedClus - 0, or the cluster the walk reaches across a FAT sector, which also bounds the open's work
+' @local handle - openFileWrite()'s answer
+' @local bPlanted - Every plant was written and reads back
+' @local bRestored - Every plant was put back as found
+' @local bBounded - The open's work is bounded
+' @local reads - Card reads the open made
+' @local injected - Failures injected during it
+' @local idx - A cluster of the fixture
+
+    bBounded := boundedClus <> 0
+    bPlanted := cellPlant(clusA, valueA)
+    if bPlanted AND clusB <> 0
+        bPlanted := cellPlant(clusB, valueB)
+    if bPlanted AND sizeValue <> 0
+        bPlanted := plant(PLANT_SIZE, sizeValue)
+    ifnot utils.requireSetup(bPlanted, @"SETUP: the fixture's FAT cells (and the entry's size) planted raw, and read back so")
+        unplantAll()
+        return
+    repeat idx from 0 to plantClusCount - 1
+        extraClus[idx] := plantClus[idx]
+    extraCount := plantClusCount
+    if bBounded
+        extraClus[extraCount++] := boundedClus
+    ifnot prepareOrFail(0, plantEntSec, 0)
+        unplantAll()
+        return
+
+    sd.clearTestErrors()
+    if bBounded
+        callBegin()
+        sd.setTestInvalidateCaches()
+        callEnd()
+        sd.setTestFailReadAfter(CYCLE_FAIL_AT)
+    callBegin()
+    handle := sd.openFileWrite(plantName)
+    callEnd()
+    reads := sd.getTestReadCallCount()
+    injected := sd.getTestErrorCount()
+    sd.clearTestErrors()
+    probeFsInfo()
+    closeIfOpen(handle)
+    ifnot idleHeld()
+        unplantAll()
+        return
+
+    utils.startTest(pTitle)
+    utils.setCheckCountPerTest(1 + REFUSAL_CHECKS + 1 + (bBounded ? 2 : 0))
+    utils.evaluateSubValue(handle, @"openFileWrite() of the planted fixture", sd.E_BAD_CHAIN)
+    if bBounded
+        utils.evaluateSubBool(reads <= CYCLE_READ_LIMIT, @"the open made at most CYCLE_READ_LIMIT card reads: the root's sectors and the first hops of the cycle", TRUE)
+        utils.evaluateSubValue(injected, @"no read failure fired: the walk ended before card read number CYCLE_FAIL_AT", 0)
+    refusalScore()
+    bRestored := unplantAll()
+    utils.evaluateSubBool(bRestored, @"the planted cells and fields put back as found (raw)", TRUE)
+    utils.showSubTestResults()
+
+PRI tailAppendTest() | cBytes, altSalt, salt, handle, accepted, closeStatus, u0, u1, st0, st1, nAllow, snapStatus, snapCount, snapFirst, entDiff, cpIdx, status, bRestored, bSaved, bEntry, bFirst, bTail, bad, tailSector
+' A reserved tail that ends normally is followed by an append past the size, judged raw.
+' FWPLANT.BIN, a chain of two clusters, has its entry's size planted to one cluster, so the
+' second cluster is a tail beyond the size that ends with an end-of-chain mark. The open walks
+' it and succeeds, and TAIL_MORE bytes of a pattern of their own are appended at the size, which
+' is the first cluster's end: they must land in the tail's first sector, with no cluster
+' allocated and no FAT cell changed, and the entry must grow to one cluster and TAIL_MORE bytes
+' with the same first cluster. The tail's first sector and the entry are then put back as found.
+'
+' @local cBytes - Bytes in one cluster
+' @local altSalt - The appended bytes' pattern salt, not the fixture's own
+' @local salt - The fixture's pattern salt
+' @local handle - openFileWrite()'s handle
+' @local accepted - Bytes the append accepted
+' @local closeStatus - closeFileHandle()'s status
+' @local u0 - FAT1 cells changed
+' @local u1 - FAT2 cells changed
+' @local st0 - FAT1 compare's status
+' @local st1 - FAT2 compare's status
+' @local nAllow - Sectors in allowList
+' @local snapStatus - snapUnexpected()'s status
+' @local snapCount - Snapshot sectors changed outside the allowed
+' @local snapFirst - The first of them
+' @local entDiff - The first byte changed outside the entry's slot, -1 for none
+' @local cpIdx - The entry sector's copy
+' @local status - A step's status
+' @local bRestored - The entry and the tail's first sector were put back as found
+' @local bSaved - The tail's first sector was read
+' @local bEntry - The entry holds one cluster and TAIL_MORE bytes and the same first cluster
+' @local bFirst - The first cluster's bytes hold the fixture's pattern
+' @local bTail - The tail's first TAIL_MORE bytes hold the appended pattern
+' @local bad - verifyFilePattern()'s answer
+' @local tailSector - The tail cluster's first sector
+
+    cBytes := map.clusterBytes()
+    salt := saltOf(F_PLANT)
+    altSalt := salt + FILE_COUNT
+    tailSector := map.clusterSector(plantClus[1])
+    bSaved := sd.readSectorRaw(tailSector, @tailBefore) == sd.SUCCESS
+    ifnot utils.requireSetup(bSaved, @"SETUP: FWPLANT.BIN's second cluster's first sector read raw, to be put back")
+        return
+    ifnot utils.requireSetup(plant(PLANT_SIZE, cBytes), @"SETUP: FWPLANT.BIN's entry's size planted raw as one cluster, so that the second cluster is a tail beyond it that ends normally, and read back so")
+        unplant()
+        return
+    extraClus[0] := plantClus[0]
+    extraClus[1] := plantClus[1]
+    extraCount := 2
+    ifnot prepareOrFail(0, plantEntSec, 0)
+        unplant()
+        return
+
+    accepted := 0
+    closeStatus := sd.SUCCESS
+    callBegin()
+    handle := sd.openFileWrite(@nmPlant)
+    callEnd()
+    if handle >= 0
+        accepted := writeCalls(handle, altSalt, cBytes, TAIL_MORE, WR_BUF_BYTES, 0)
+        callBegin()
+        closeStatus := sd.closeFileHandle(handle)
+        callEnd()
+
+    callBegin()
+    u0, _, _, st0 := compareFat(0, 0, 0, 0, 0)
+    u1, _, _, st1 := compareFat(1, 0, 0, 0, 0)
+    entDiff := ENT_NOT_HELD
+    cpIdx := copyIndexOf(plantEntSec)
+    if cpIdx >= 0
+        entDiff, status := map.sectorSameExcept(plantEntSec, @dirCopy + cpIdx * SECTOR_BYTES, plantEntOfs, ENTRY_BYTES)
+        if status <> sd.SUCCESS
+            entDiff := ENT_READ_FAILED
+    nAllow := 0
+    allowList[nAllow++] := plantEntSec
+    allowList[nAllow++] := tailSector
+    map.snapRecheck(@snapTab)
+    snapStatus, snapCount, snapFirst := map.snapUnexpected(@snapTab, @allowList, nAllow)
+    callEnd()
+    probeFsInfo()
+    ifnot idleHeld()
+        unplant()
+        sd.writeSectorRaw(tailSector, @tailBefore)
+        sd.setTestInvalidateCaches()
+        return
+
+    bEntry := FALSE
+    if map.readEntry(plantEntSec, plantEntOfs, @entBuf) == sd.SUCCESS
+        bEntry := map.entrySize(@entBuf) == cBytes + TAIL_MORE AND map.entryCluster(@entBuf) == plantClus[0]
+    bad, status := map.verifyFilePattern(plantClus[0], 0, cBytes, salt)
+    bFirst := status == sd.SUCCESS AND bad == -1
+    bad, status := map.verifyFilePattern(plantClus[0], cBytes, TAIL_MORE, altSalt)
+    bTail := status == sd.SUCCESS AND bad == -1
+
+    bRestored := unplant()
+    status := sd.writeSectorRaw(tailSector, @tailBefore)
+    if status == sd.SUCCESS
+        status := sd.readSectorRaw(tailSector, @ioBuf)
+    bRestored := bRestored AND status == sd.SUCCESS AND utils.bytesEqual(@ioBuf, @tailBefore, SECTOR_BYTES)
+    sd.setTestInvalidateCaches()
+
+    utils.startTest(@"openFileWrite() of a file whose chain is a cluster longer than its size opens, and an append at the size follows the tail: the bytes land in the tail's first sector, no cluster is allocated and no FAT cell changes (raw)")
+    utils.setCheckCountPerTest(11)
+    utils.evaluateSubBool(handle >= 0, @"openFileWrite() returns a handle: the tail ends in an end-of-chain mark", TRUE)
+    utils.evaluateSubValue(accepted, @"bytes the append at the size accepted", TAIL_MORE)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+    utils.evaluateSubValue((st0 == sd.SUCCESS AND st1 == sd.SUCCESS) ? u0 + u1 : -1, @"FAT1 and FAT2 cells changed, in the FAT sectors compared: no cluster taken (raw)", 0)
+    utils.evaluateSubValue(entDiff, @"the entry's sector: the first byte changed outside the entry's slot (raw)", -1)
+    utils.evaluateSubBool(snapStatus == sd.SUCCESS AND snapCount == 0, @"no sector changed but the entry's and the tail's first (raw snapshot)", TRUE)
+    scoreFsiProbe(@"FSInfo sector unchanged (raw)")
+    utils.evaluateSubBool(bEntry, @"the entry holds one cluster and the appended bytes, and the same first cluster (raw)", TRUE)
+    utils.evaluateSubBool(bFirst, @"every byte of the first cluster still holds the fixture's pattern (raw)", TRUE)
+    utils.evaluateSubBool(bTail, @"the first bytes of the tail cluster hold the appended pattern (raw)", TRUE)
+    utils.evaluateSubBool(bRestored, @"the entry and the tail's first sector put back as found (raw)", TRUE)
     utils.showSubTestResults()
     reportShortWrite()
 
@@ -5010,6 +5377,9 @@ PRI fileName(fileIdx) : pName, pSfn
         F_DIR:
             pName := @nmDir
             pSfn := @sfDir
+        F_CYCLE:
+            pName := @nmCycle
+            pSfn := @sfCycle
         F_POOL0..F_POOL0 + POOL_FILES - 1:
             pName, pSfn := poolName(fileIdx - F_POOL0)
         other:

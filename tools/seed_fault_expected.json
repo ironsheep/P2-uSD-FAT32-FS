@@ -42,7 +42,11 @@
           ]
         },
         "SD_RT_file_write_tests": {
-          "must_fail": ["writeHandle() stops at the bad-cluster mark: a write that fills a cluster whose cell holds the mark accepts the bytes that fit, handleError() and the close report E_BAD_CHAIN, and nothing past the cluster is written (raw)"]
+          "must_fail": [
+            "writeHandle() stops at the bad-cluster mark: a write that fills a cluster whose cell holds the mark accepts the bytes that fit, handleError() and the close report E_BAD_CHAIN, and nothing past the cluster is written (raw)",
+            "openFileWrite() of a one-cluster file whose cluster's cell holds the bad-cluster mark returns E_BAD_CHAIN, and nothing on the card changes (raw)",
+            "openFileWrite() of a file whose tail beyond the size holds the bad-cluster mark returns E_BAD_CHAIN, and nothing on the card changes (raw)"
+          ]
         },
         "SD_RT_dirhandle_tests": {
           "must_fail": ["readDirectoryHandle() stops at the bad-cluster mark"]
@@ -3173,10 +3177,10 @@
       "edit": "the walk of the file's chain no longer notices a link back to a visited cluster",
       "target": "        if next_link == lap_clus",
       "replacement": "        if FALSE",
-      "note": "No test exists yet. Proposed test for SD_RT_file_write_tests: \"openFileWrite() of a file whose chain links back to a visited cluster, in the clusters its size spans or in the tail beyond them, returns E_BAD_CHAIN and nothing on the card changes (raw)\". Fixture A: a file of four clusters (size 3 * clusterBytes + 1) c1 c2 c3 c4, with c3's cell planted raw (both FATs) to c2. Fixture B: a file of two clusters (size clusterBytes + 1) c1 c2, with c2's cell planted raw to c1 (a short cycle the size spans entirely). Fixture C: a file of two clusters (size 1) c1 c2 with c2's cell planted to c2 (a cycle in the tail beyond the size). Fixture D: c1's own cell planted to c1 (a self-loop, size 1). Known answers: openFileWrite = E_BAD_CHAIN for each; FAT1, FAT2, the entry and the data sectors as before; after unmount() FAT[1]'s clean-shutdown bit clear. Under the edit the walk runs to the volume's cluster-count bound, which also returns E_BAD_CHAIN, so the answers are the same and only the time differs: the edit survives an answer-only test, because the volume's cluster-count bound then refuses the same chain; to catch it the test must also bound the walk's work (a count of FAT sector reads if the test hooks give one, else the elapsed time): a cycle of L clusters entered after M links is refused within 2 * (M + L) + L cell reads.",
+      "note": "Under the edit the walk runs to the volume's cluster-count bound, which also returns E_BAD_CHAIN, so every answer-only cycle case survives it: the self-loop, the third cluster linking back to the second, the last cluster linking back to the first, and the tail that links to itself all refuse the same chain after more hops. Only the test that bounds the walk's work catches it: a one-cluster file whose cell is planted (both FATs) to a free cluster in another FAT sector, whose own cell is planted back to the first, so that every hop reads a FAT sector. The cycle test refuses it on the third hop (3 FAT sector reads); a read failure is armed at card read 64, so without the cycle test the walk meets it and the open returns E_CRC_ERROR, not E_BAD_CHAIN, and the read count and the failure count fail too.",
       "suites": {
         "SD_RT_file_write_tests": {
-          "survivor_check": []
+          "must_fail": ["openFileWrite() of a file whose chain leaves its FAT sector and links back to its first cluster returns E_BAD_CHAIN within a bounded number of card reads, and nothing on the card changes (raw)"]
         }
       }
     },
@@ -3186,10 +3190,14 @@
       "edit": "the walk stops at the cluster the size needs, so the tail beyond it is never walked, as before the whole chain was",
       "target": "          h_cluster[handle] := current_cluster\n        next_link := chainNext(current_cluster)",
       "replacement": "          h_cluster[handle] := current_cluster\n          chain_steps++\n          quit\n        next_link := chainNext(current_cluster)",
-      "note": "No test exists yet. Proposed test for SD_RT_file_write_tests: \"openFileWrite() of a file whose chain has a cycle only in the tail beyond the size's last cluster returns E_BAD_CHAIN (raw)\". Fixture: a file of two clusters c1 c2 (size 1), c2's cell planted raw (both FATs) to c2, and a second case with a third cluster c3 where c2 -> c3 -> c2. Known answers: openFileWrite = E_BAD_CHAIN; FAT1, FAT2 and the entry as before. Third case: a tail that ends (c1 -> c2 -> c3 -> end mark, size 1) opens, and a write of three clusters' bytes follows the tail and reaches c3's end without allocating (the file's size grows, the FAT unchanged). Under the edit the first two cases open and a write that reaches the tail walks the cycle.",
+      "note": "The tail cases plant FWPLANT.BIN (two clusters) with its entry's size cut to 100 bytes, so the second cluster is a tail beyond the size, and plant the second cluster's cell (both FATs) to itself, to the bad-cluster mark, or past the volume's last cluster. Under the edit the walk stops at the size's cluster, so each opens and returns a handle, not E_BAD_CHAIN. The positive case (the tail ends normally and an append at the size lands in the tail's first sector, allocating nothing) passes under the edit: the write follows the tail's link either way, so it is not listed.",
       "suites": {
         "SD_RT_file_write_tests": {
-          "survivor_check": []
+          "must_fail": [
+            "openFileWrite() of a file whose tail beyond the size links to itself returns E_BAD_CHAIN, and nothing on the card changes (raw)",
+            "openFileWrite() of a file whose tail beyond the size holds the bad-cluster mark returns E_BAD_CHAIN, and nothing on the card changes (raw)",
+            "openFileWrite() of a file whose tail beyond the size links past the volume's last cluster returns E_BAD_CHAIN, and nothing on the card changes (raw)"
+          ]
         }
       }
     },
@@ -3228,10 +3236,15 @@
       "edit": "the last slot's cluster link is judged by an end-mark test only: a link the volume cannot have is taken for a successor",
       "target": "    if next_link < 0\n      DEBUG[CH_DIR](\"  [prepareEntrySlot] Directory cluster ",
       "replacement": "    if FALSE\n      DEBUG[CH_DIR](\"  [prepareEntrySlot] Directory cluster ",
-      "note": "No test exists yet. Proposed test for SD_RT_directory_tests: \"A create into the last slot of a directory's cluster whose link is 0, 1, the bad-cluster mark or past the volume's last cluster returns E_BAD_CHAIN and writes nothing (raw)\". Fixture: a directory of one cluster filled raw up to its last slot (FILL_TO_LAST), the cluster's cell planted raw to each of the four values in FAT1 and FAT2 in turn. Known answers: createFileNew = E_BAD_CHAIN for each; no entry of the name; the directory sector, both FATs and FSInfo's hint as before; after unmount() FAT[1]'s clean-shutdown bit clear. Under the edit the create succeeds and takes the slot.",
+      "note": "The four cases share one fixture: a directory of one cluster filled raw up to its last slot, the cluster's cell planted in FAT1 and FAT2 to each value in turn. Under the edit the first case (link 0) creates the file in the last slot and returns a handle, not E_BAD_CHAIN; the entry stays, so each later case finds the name taken and returns E_FILE_EXISTS, and every case fails.",
       "suites": {
         "SD_RT_directory_tests": {
-          "survivor_check": []
+          "must_fail": [
+            "A create into the last slot of a directory's last cluster whose link is 0 returns E_BAD_CHAIN and writes nothing (raw)",
+            "A create into the last slot of a directory's last cluster whose link is 1 returns E_BAD_CHAIN and writes nothing (raw)",
+            "A create into the last slot of a directory's last cluster whose link is the bad-cluster mark returns E_BAD_CHAIN and writes nothing (raw)",
+            "A create into the last slot of a directory's last cluster whose link is past the volume's last cluster returns E_BAD_CHAIN and writes nothing (raw)"
+          ]
         }
       }
     },
@@ -3279,10 +3292,13 @@
       "edit": "the mount does not record the count the card holds in fsi_card_count: it stays unknown, so a distrusted count is never seen as one the card holds and an equal adopted count is written again",
       "target": "                  fsi_card_count := fsi_free_count                                                  '  what the card holds, whatever the driver goes on to trust\n",
       "replacement": "",
-      "note": "With the line removed fsi_card_count keeps the $FFFF_FFFF the mount set before the read, so commitFatSector() never sees a count the card holds: the first case of the test named below fails (the card keeps the planted count after the FAT change). A second behaviour has no test yet: a freeSpace() scan that finds the count the card already holds writes nothing. Proposed test for SD_RT_volume_tests: \"A volume found not closed cleanly whose freeSpace() scan finds the count the card holds writes no FSInfo (raw)\". Fixture: FAT[1] planted with the clean-shutdown bit 0, FSInfo planted valid with count = the raw free cell count and hint HINT_PAST, mounted, freeSpace(), sync(), unmount(). Known answers: freeSpace() = raw free cells * sectors per cluster; sync() and unmount() = SUCCESS; FSInfo byte for byte as planted (raw). Under the edit the card's count is recorded as unknown, the adopted count differs from it, the sector is written, and the hint HINT_PAST goes out as unknown, so the bytes differ.",
+      "note": "With the line removed fsi_card_count keeps the $FFFF_FFFF the mount set before the read, so commitFatSector() never sees a count the card holds: the first case of the first test named below fails (the card keeps the planted count after the FAT change). The second test covers a freeSpace() scan that finds the count the card already holds: FAT[1] planted with the clean-shutdown bit 0, FSInfo planted valid with count = the raw free cell count and hint HINT_PAST, mounted, freeSpace(), sync(), unmount(); FSInfo must read byte for byte as planted after the sync() and after the unmount. Under the edit the card's count is recorded as unknown, the adopted count differs from it, the sector is written, and the hint HINT_PAST goes out as unknown, so the bytes differ.",
       "suites": {
         "SD_RT_volume_tests": {
-          "must_fail": ["A volume found not closed cleanly mounts with an unknown FSInfo count: a session that changes the FAT writes unknown over the count the card holds, and one that only reads writes nothing"]
+          "must_fail": [
+            "A volume found not closed cleanly mounts with an unknown FSInfo count: a session that changes the FAT writes unknown over the count the card holds, and one that only reads writes nothing",
+            "A volume found not closed cleanly whose freeSpace() scan finds the count the card holds, with the hint unchanged, writes no FSInfo sector: sync() and unmount() leave it byte for byte as planted (raw)"
+          ]
         }
       }
     }
