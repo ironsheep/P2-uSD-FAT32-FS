@@ -917,7 +917,10 @@ SUITES+=(
 # Layer 6: File operations
 SUITES+=(
     "SD_RT_seek_tests.spin2:120"
-    "SD_RT_volume_tests.spin2:180"              # 4 freeSpace() scans: 49-65 s measured on the 8 GB and 64 GB cards
+    # The volume silo: 3 freeSpace() scans and one raw read of every FAT1 sector (the four whole-FAT
+    # reads the suite had before took 49-65 s on the 8 GB and 64 GB cards), about 30 mount cycles,
+    # and a CRC snapshot of the reserved area and the root read twice per label test; not yet measured
+    "SD_RT_volume_tests.spin2:180"
     "SD_RT_subdir_ops_tests.spin2:120"
 )
 
