@@ -51,8 +51,6 @@ CON
      ' FAT32 on-disk offsets for the raw FSInfo reads (FAT32 specification).
      BPB_FSINFO_OFFSET     = 48             ' boot sector: FSInfo's sector, relative to the boot sector
      FSI_FREE_COUNT_OFFSET = 488            ' FSInfo: free cluster count
-     LOST_NIBBLE           = $B000_0000     ' reserved high 4 bits planted on a lost cluster's FAT cell
-     FAT_NIBBLE_MASK       = $F000_0000     ' a FAT cell's reserved high 4 bits
      CZ_APPEND_BYTES       = 513            ' bytes appended to the cluster-0 file: spans a sector inside the lazy cluster
 
      ' The suite reads the volume's geometry from the card's own BPB and aims every raw address
@@ -323,11 +321,6 @@ geoDataSec      LONG    0                               ' cluster 2's first sect
 geoRootSec      LONG    0                               ' first sector of the root directory
 geoTotalClus    LONG    0                               ' data clusters: numbered 2 .. geoTotalClus + 1
 
-' The reserved high 4 bits of the lost cluster's FAT cell in each FAT, read before the nibble
-' is planted, and whether each was read
-lostHighBits    LONG    0[2]
-lostCaptured    LONG    0[2]
-
 guardText       BYTE    "  GUARD: raw write refused, nothing written, sector", 0
 
 CON { suite cog }
@@ -387,7 +380,7 @@ PRI runSuiteBody() | status
     utils.showSubTestResults()
     suite_done := 1
 
-PRI runTests() | bNibble, result, handle, hndl1, hndl2, hndl3, fileSize, bytesWritten, bytesRead, root_sec, idx, d_sec, d_buftype, d_token, d_b0, d_b1, d_b2, d_b3, d_pbuf, d_bef0, d_bef1, d_bef2, d_bef3, d_spi, freeAtCzero, hiddenCluster, entriesBefore, entriesAfter, dotsBefore, dotsAfter, bRaw, chainClusters
+PRI runTests() | result, handle, hndl1, hndl2, hndl3, fileSize, bytesWritten, bytesRead, root_sec, idx, d_sec, d_buftype, d_token, d_b0, d_b1, d_b2, d_b3, d_pbuf, d_bef0, d_bef1, d_bef2, d_bef3, d_spi, freeAtCzero, hiddenCluster, entriesBefore, entriesAfter, dotsBefore, dotsAfter, bRaw, chainClusters
 '' Main entry point for file operations regression tests
 ''
 '' Tests file create, open, close, delete, rename
@@ -1184,9 +1177,7 @@ PRI runTests() | bNibble, result, handle, hndl1, hndl2, hndl3, fileSize, bytesWr
     czSec := -1                                                                 ' happy path never restores (see the hidden-cluster note above)
 
     if result AND hiddenCluster +>= sd.ROOT_CLUSTER
-        bNibble := plantFatNibble(hiddenCluster, LOST_NIBBLE)                ' a reserved high nibble on the lost cluster's cell, in both FATs
         reclaimLostCluster(@"Fabrication left exactly the hidden cluster allocated", hiddenCluster, sd.FAT32_EOC_MARK)
-        lostClusterKeepsNibble(hiddenCluster, bNibble)
 
     utils.startTest(@"Disk-full during lazy allocation fails closed")
     utils.setCheckCountPerTest(4)
@@ -1746,15 +1737,15 @@ PRI sfnMatches(pEntry, pSfn) : bMatch | idx
             quit
 
 PRI reclaimLostCluster(pWhat, cluster, expectedCell)
-' Two scored tests for one lost cluster. The first reads its cell from both FAT copies
-' on the card and expects exactly the value the fixture left there: the leak, asserted
-' as a value. The second returns the cluster with debugFreeLostCluster(), which zeroes
-' the cell in both copies and counts it in the driver's own free count, and reads both
-' copies back. The driver does the freeing, so no cached FAT sector or count is left
-' behind to contradict the card. SD_RT_guard_limb_tests and SD_RT_error_injection_tests
-' carry the same helper; isp_rt_utilities cannot, because it holds no sd reference.
+' One scored test for one lost cluster: its cell, read from both FAT copies on the card, is
+' exactly the value the fixture left there -- the leak, asserted as a value. The cluster is
+' then returned with debugFreeLostCluster(), which zeroes the cell in both copies and counts it
+' in the driver's own free count, so no cached FAT sector or count is left behind to contradict
+' the card. The return is the setup of the free-count test that ends the group: a refused
+' return is scored as that failed setup. SD_RT_test_hooks_tests proves debugFreeLostCluster()
+' itself. isp_rt_utilities cannot hold this helper, because it holds no sd reference.
 '
-' @param pWhat - Name of the first test: what left the cluster lost
+' @param pWhat - Name of the test: what left the cluster lost
 ' @param cluster - The lost cluster
 ' @param expectedCell - The cell the fixture left (an end-of-chain mark)
 
@@ -1765,84 +1756,7 @@ PRI reclaimLostCluster(pWhat, cluster, expectedCell)
     utils.evaluateSubValueHex(fatCell(2, cluster), @"FAT2 cell", expectedCell)
     utils.showSubTestResults()
 
-    utils.startTest(@"Lost cluster returned to the free pool in both FATs")
-    utils.setCheckCountPerTest(3)
-    utils.evaluateSubValue(sd.debugFreeLostCluster(cluster), @"debugFreeLostCluster()", sd.SUCCESS)
-    utils.evaluateSubValueHex(fatCell(1, cluster), @"FAT1 cell", 0)
-    utils.evaluateSubValueHex(fatCell(2, cluster), @"FAT2 cell", 0)
-    utils.showSubTestResults()
-
-PRI plantFatNibble(cluster, nibble) : bPlanted | copyIdx, fatLba, cellOfs
-' Put a reserved high nibble on a lost cluster's FAT cell in both FAT copies, raw, keeping
-' the 28-bit value the cell holds. The sector is read from the card, so a driver cache that
-' holds nothing newer is not contradicted. The reserved high bits the cell held are kept in
-' lostHighBits before the nibble goes on, per FAT, and lostCaptured says which were read, for
-' the put-back after the free.
-'
-' @param cluster - The lost cluster
-' @param nibble - The high 4 bits to set (in bits 31..28)
-' @returns bPlanted - TRUE when both copies were written
-' @local copyIdx - 0 for FAT1, 1 for FAT2
-' @local fatLba - First sector of that FAT
-' @local cellOfs - Byte offset of the cell in its sector
-
-    bPlanted := true
-    cellOfs := (cluster & 127) << 2
-    repeat copyIdx from 0 to 1
-        fatLba := geoFatSec + copyIdx * geoSecPerFat
-        lostCaptured[copyIdx] := FALSE
-        if sd.readSectorRaw(fatLba + (cluster >> 7), @fatScratch) <> sd.SUCCESS
-            bPlanted := false
-        else
-            lostHighBits[copyIdx] := LONG[@fatScratch + cellOfs] & FAT_NIBBLE_MASK
-            lostCaptured[copyIdx] := TRUE
-            LONG[@fatScratch + cellOfs] := (LONG[@fatScratch + cellOfs] & sd.FAT32_ENTRY_MASK) | nibble
-            if writeGuarded(fatLba + (cluster >> 7), @fatScratch) <> sd.SUCCESS
-                bPlanted := false
-
-PRI lostClusterKeepsNibble(cluster, bPlanted) | copyIdx, cellOfs, fatLba, fat1Cell, fat2Cell, bRestored
-' After debugFreeLostCluster() has freed a lost cluster whose cell carries a reserved high
-' nibble, both FAT copies hold the cell with its 28-bit value zero and the nibble as it was
-' (fatgen103: the high 4 bits of a FAT32 entry are not the driver's to change). The cell is
-' then put back with the reserved high bits it held before the nibble was planted and a zero
-' 28-bit value, in each FAT whose original bits were read.
-'
-' @param cluster - The lost cluster that was freed
-' @param bPlanted - The nibble was planted before the free
-' @local copyIdx - 0 for FAT1, 1 for FAT2
-' @local cellOfs - Byte offset of the cell in its sector
-' @local fatLba - First sector of that FAT
-' @local fat1Cell - The whole 32-bit cell in FAT1
-' @local fat2Cell - The whole 32-bit cell in FAT2
-' @local bRestored - Both copies were written back with the high bits they held before the plant
-
-    utils.startTest(@"A lost cluster freed by debugFreeLostCluster() keeps its cell's reserved high 4 bits")
-    utils.setCheckCountPerTest(4)
-    utils.evaluateSubBool(bPlanted, @"a high nibble was planted on the cell in both FATs (precondition)", true)
-    cellOfs := (cluster & 127) << 2
-    fat1Cell := -1
-    fat2Cell := -1
-    bRestored := true
-    repeat copyIdx from 0 to 1
-        fatLba := geoFatSec + copyIdx * geoSecPerFat
-        if sd.readSectorRaw(fatLba + (cluster >> 7), @fatScratch) == sd.SUCCESS
-            if copyIdx == 0
-                fat1Cell := LONG[@fatScratch + cellOfs]
-            else
-                fat2Cell := LONG[@fatScratch + cellOfs]
-            if lostCaptured[copyIdx]                    ' only what was read before the plant is put back
-                LONG[@fatScratch + cellOfs] := lostHighBits[copyIdx]
-                if writeGuarded(fatLba + (cluster >> 7), @fatScratch) <> sd.SUCCESS
-                    bRestored := false
-            else
-                bRestored := false
-        else
-            bRestored := false
-    utils.evaluateSubValueHex(fat1Cell, @"FAT1 cell: low 28 bits zero, high nibble kept", LOST_NIBBLE)
-    utils.evaluateSubValueHex(fat2Cell, @"FAT2 cell: low 28 bits zero, high nibble kept", LOST_NIBBLE)
-    utils.evaluateSubBool(bRestored, @"the cell is written back with its original high bits in both FATs", true)
-    sd.setTestInvalidateCaches()
-    utils.showSubTestResults()
+    utils.requireSetup(sd.debugFreeLostCluster(cluster) == sd.SUCCESS, @"SETUP: debugFreeLostCluster() returns the lost cluster to the free pool")
 
 PRI fatCell(fatCopy, cluster) : value
 ' One cluster's cell in FAT1 or FAT2, read from the card past every driver cache.

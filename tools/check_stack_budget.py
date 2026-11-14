@@ -43,6 +43,7 @@ ROSTER = [
     'src/regression-tests/SD_RT_register_tests.spin2',
     'src/regression-tests/SD_RT_speed_tests.spin2',
     'src/regression-tests/SD_RT_mount_tests.spin2',
+    'src/regression-tests/SD_RT_test_hooks_tests.spin2',
     'src/regression-tests/SD_RT_format_tests.spin2',
 ]
 
@@ -1050,7 +1051,7 @@ def parse_method_header(obj, sec):
         locals_bytes += size
     # The compiler packs a method's locals end to end, one byte-counted run, with no alignment
     # between them, and reserves whole longs for the total: verified against the rfvar locals
-    # count of 5 probe shapes and of every method in the 8 roster builds by check_map().
+    # count of 5 probe shapes and of every method in the 9 roster builds by check_map().
     method.l = (locals_bytes + 3) // 4
     if name.lower() in obj.methods:
         obj.program.warn('%s:%d: duplicate method %s' % (obj.path, header_line, name))

@@ -361,7 +361,7 @@ while [[ $# -gt 0 ]]; do
             echo "  --layer <L>        Run only the suites in the given layer(s) of the ladder,"
             echo "                     in the usual order. Comma list allowed: --layer L0,L1"
             echo "                       L0  card and raw I/O: lifecycle mount raw_sector multiblock"
-            echo "                           crc_validation register speed (and format,"
+            echo "                           crc_validation register speed test_hooks (and format,"
             echo "                           still only with --include-format)"
             echo "                       L1  single-file filesystem: read_write write_integrity"
             echo "                           file_ops seek timestamp fatchain directory subdir_ops"
@@ -523,6 +523,8 @@ REFORMAT_AFTER=(
 #   dirhandle    — writes sector images raw inside the volume
 #   volume       — writes sector images raw inside the volume
 #   write_integrity — rewrites a directory entry's sector raw
+#   test_hooks   — patches a directory entry and FAT cells raw, fills a directory cluster raw,
+#                  and erases an erase block
 PLANTS_DAMAGE=(
     "SD_RT_mount_tests"
     "SD_RT_format_tests"
@@ -536,6 +538,7 @@ PLANTS_DAMAGE=(
     "SD_RT_dirhandle_tests"
     "SD_RT_volume_tests"
     "SD_RT_write_integrity_tests"
+    "SD_RT_test_hooks_tests"
 )
 
 REFORMAT_COUNT=0
@@ -864,6 +867,14 @@ SUITES+=(
     "SD_RT_mount_tests.spin2:450"
 )
 
+# Tier 0, the test hooks the file and directory silos use as fixtures. They act on a mounted
+# volume, so they run after the mount silo and before every suite that uses a hook. 240 s: the
+# oracle's self-check, a raw fill and wipe of one directory cluster, free-cluster scans from
+# cluster 2, and two erases with a read of every sector of the erase block
+SUITES+=(
+    "SD_RT_test_hooks_tests.spin2:240"
+)
+
 # Layer 4: Error handling and recovery
 SUITES+=(
     # v1.8.0 API and error-contract changes. Placed here rather than later because a
@@ -1002,7 +1013,7 @@ fi
 _suite_layer() {   # _suite_layer <suite basename> -> L0..L4, or empty when outside the ladder
     case "$1" in
         SD_RT_lifecycle_tests|SD_RT_mount_tests|SD_RT_raw_sector_tests|SD_RT_multiblock_tests|SD_RT_crc_validation_tests|\
-        SD_RT_register_tests|SD_RT_speed_tests|SD_RT_format_tests)
+        SD_RT_register_tests|SD_RT_speed_tests|SD_RT_format_tests|SD_RT_test_hooks_tests)
             echo "L0" ;;
         SD_RT_read_write_tests|SD_RT_write_integrity_tests|SD_RT_file_ops_tests|SD_RT_seek_tests|\
         SD_RT_timestamp_tests|SD_RT_fatchain_tests|SD_RT_directory_tests|SD_RT_subdir_ops_tests|\

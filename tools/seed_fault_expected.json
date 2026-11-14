@@ -547,8 +547,81 @@
       "target": "  LONG[p_cell] &= FAT32_RESERVED_MASK                   '  the low 28 bits go to zero, the reserved high 4 stay as found",
       "replacement": "  LONG[p_cell] := 0",
       "suites": {
-        "SD_RT_file_ops_tests": {
+        "SD_RT_test_hooks_tests": {
           "must_fail": ["A lost cluster freed by debugFreeLostCluster() keeps its cell's reserved high 4 bits"]
+        }
+      }
+    },
+    {
+      "name": "erase-returns-while-busy",
+      "helper": "do_erase_block (the busy poll)",
+      "edit": "the busy poll after CMD38 ends at its first byte, so the erase returns, and deselects the card, while the card is still busy",
+      "target": "        timeout := GETMS() + WRITE_TIMEOUT_MS\n        repeat\n          if sp_transfer_8($FF) == $FF",
+      "replacement": "        timeout := GETMS() + WRITE_TIMEOUT_MS\n        repeat\n          if TRUE",
+      "suites": {
+        "SD_RT_test_hooks_tests": {
+          "must_fail": [
+            "debugEraseBlock() returns SUCCESS and the card is idle on return: the first command after it, a CMD13, answers R2 $0000 with the data line idle through its frame, and a raw read of the seeded sector right after it reads the erased value the SCR names",
+            "After a second erase the first command, a CMD13, again answers R2 $0000 with the data line idle through its frame, and the seeded sector reads erased"
+          ]
+        }
+      }
+    },
+    {
+      "name": "alloc-scan-ignores-cluster-limit",
+      "helper": "allocateCluster (the test hook's limit inside the scan)",
+      "edit": "the scan no longer stops at setTestMaxClusters()'s limit, so a refused allocation takes a cluster at or past it",
+      "target": "      if test_max_clusters > 0 AND (fat_idx >> 2) >= test_max_clusters           '  test hook: artificial cluster limit",
+      "replacement": "      if FALSE AND test_max_clusters > 0 AND (fat_idx >> 2) >= test_max_clusters           '  test hook: artificial cluster limit",
+      "suites": {
+        "SD_RT_test_hooks_tests": {
+          "must_fail": [
+            "With that limit still set, the next allocation is refused with E_DISK_FULL, makes no card write, and leaves the next free cluster free (raw)",
+            "setTestMaxClusters(ROOT_CLUSTER) and setTestMaxClusters(1) each refuse every allocation with E_DISK_FULL and make no card write"
+          ]
+        }
+      }
+    },
+    {
+      "name": "dir-growth-ignores-entry-limit",
+      "helper": "checkDirGrowth (the test hook's limit)",
+      "edit": "setTestMaxDirEntries() no longer lowers the directory size limit",
+      "target": "    limit_entries := test_max_dir_entries",
+      "replacement": "    limit_entries := MAX_DIR_ENTRIES",
+      "suites": {
+        "SD_RT_test_hooks_tests": {
+          "must_fail": ["With the limit at one cluster's entries, a create takes HKFULL's last slot without growing it, and the next create is refused with E_DIR_FULL (raw)"]
+        }
+      }
+    },
+    {
+      "name": "invalidate-caches-does-nothing",
+      "helper": "fs_worker (CMD_TEST_INVAL_CACHES)",
+      "edit": "setTestInvalidateCaches() returns SUCCESS and drops no cache tag",
+      "target": "        ' TEST: see setTestInvalidateCaches() for the contract\n        invalidateAllCaches()",
+      "replacement": "        ' TEST: see setTestInvalidateCaches() for the contract",
+      "suites": {
+        "SD_RT_test_hooks_tests": {
+          "must_fail": [
+            "After setTestInvalidateCaches() the same search reads HKDIR's first sector from the card: one card read",
+            "With FAT sector 0 cached, a refused allocation makes no card read; after setTestInvalidateCaches() the same refusal reads FAT sector 0 from the card, once",
+            "With HKT.BIN's first sector cached, a second handle's first read makes no card read; after setTestInvalidateCaches() a handle's own buffered sector still reads with no card read, and a new handle's first read reads that sector from the card, once"
+          ]
+        }
+      }
+    },
+    {
+      "name": "write-call-count-frozen",
+      "helper": "writeSector (the test hook's write counter)",
+      "edit": "writeSector() no longer counts its calls, so getTestWriteCallCount() stays 0 and setTestFailWriteAfter() never fires",
+      "target": "  test_write_call_count++",
+      "replacement": "  test_write_call_count += 0",
+      "suites": {
+        "SD_RT_test_hooks_tests": {
+          "must_fail": [
+            "getTestWriteCallCount() counts each write from a reset, and setTestFailWriteAfter(2) refuses exactly the second with E_WRITE_REJECTED, leaving its sector as it was",
+            "A multi-block write is not counted by getTestWriteCallCount() and does not meet setTestFailWriteAfter(1): the single-block write after it is the one refused"
+          ]
         }
       }
     },
