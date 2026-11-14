@@ -935,7 +935,16 @@ SUITES+=(
 
 # Layer 6: File operations
 SUITES+=(
-    "SD_RT_seek_tests.spin2:120"
+    # The seek silo, estimated, not yet measured. No whole-FAT scan. About 25 CRC snapshots, each a
+    # sync() and FSInfo, the FATs' first sectors, the root and a four-cluster file read twice: at 64
+    # sectors per cluster about 660 raw reads each, at 128 about 1,300, so 16,000 to 33,000 raw
+    # reads, 20 to 40 s. Three seeks walk a one-cluster cycle to 2 GiB and to MAX_FILE_SIZE, about
+    # 2^33 / cluster bytes hops in all with no FAT read after the first: 262,000 at 32 KB clusters,
+    # 2.1 million at 4 KB, at an unmeasured few microseconds each; the suite prints their time. The
+    # fixtures (two of about 100 KB at 64 sectors per cluster, written and confirmed raw), the
+    # oracle's self-check, one session of its own and the clean-up: 20 s. About 60 s at 128
+    # sectors per cluster; 240 s is four times that.
+    "SD_RT_seek_tests.spin2:240"
     # The volume silo, estimated, not yet measured. Four whole-FAT freeSpace() scans and one raw
     # read of every FAT1 sector: four such scans and a FAT read were measured at 60-80 s on the
     # 8 GB and 64 GB cards, so 80 s. About 40 mount cycles, each an unmount, an initCardOnly() and a

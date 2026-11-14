@@ -23,15 +23,14 @@
 ''     follows the chain: "3-cluster overwrite-first-2 preserves tail"
 ''   - [tier 2, defrag: SD_RT_defrag_tests] fileFragments() and compactFile() refuse a chain that
 ''     links back to itself
-''   - [tier 1, seek: SD_RT_seek_tests] seekHandle() refuses a link of 0, 1, the bad-cluster mark
-''     and past the volume's last cluster
 ''   - [tier 2, write-read-seek: a tier-2 suite not yet made] writeHandle() overwriting in place
 ''     stops at the same four links
 ''   - [tier 1, directory: SD_RT_directory_tests] changeDirectory() refuses a directory whose
 ''     entry names a cluster past the volume
 ''
 '' readHandle() at the same four links, and openFileRead() of an entry whose first cluster is 1,
-'' past the volume, or 2^31 and above, are the file-read silo's (SD_RT_read_write_tests).
+'' past the volume, or 2^31 and above, are the file-read silo's (SD_RT_read_write_tests);
+'' seekHandle() at them is the seek silo's (SD_RT_seek_tests).
 ''
 '' Why the overwrite test is shaped this way (do NOT "simplify" it): a FULL overwrite does not
 '' expose the fault (the reader follows the rewritten-but-consistent chain and sees all the new
@@ -110,8 +109,7 @@ CON
      A_FIXTURE_CLUSTERS = 3                             ' clusters in Group A's file
      CHAIN_WALK_LIMIT   = 16                            ' clusters a raw chain walk follows before it gives the chain up
 
-     ' The file operations hotPathCase() runs over a planted bad link
-     OP_SEEK            = 1                             ' seek to a position beyond the link
+     ' The file operation hotPathCase() runs over a planted bad link
      OP_WRITE           = 2                             ' overwrite in place across the link
 
 ' Raw sector access enables geometry helpers used by the precondition gate. DEFRAG brings in
@@ -458,8 +456,8 @@ PRI chainRulebookGroup() | bOk, status
 '
 ' Builds a two-cluster file, then for each value a corrupt FAT can hold in place of the file's
 ' first link (0 = free, 1 = reserved, the bad-cluster mark, a number past the volume's last
-' cluster) plants it in FAT1 with a raw write and drives a seek or an in-place overwrite across
-' it; then plants a directory entry's own first cluster for changeDirectory(). Every case puts
+' cluster) plants it in FAT1 with a raw write and drives an in-place overwrite across it; then
+' plants a directory entry's own first cluster for changeDirectory(). Every case puts
 ' the card's sectors back, whatever it found.
 '
 ' @local bOk - A setup step succeeded
@@ -483,12 +481,8 @@ PRI chainRulebookGroup() | bOk, status
     cycleCase(@"fileFragments() refuses a chain that links back to itself", false)
     cycleCase(@"compactFile() refuses a chain that links back to itself", true)
 
-    ' The seek and write paths follow the link as they cross into the file's second cluster.
-    ' Each must stop with E_BAD_CHAIN, never read or write the cluster the link names.
-    hotPathCase(@"seekHandle() refuses a link of 0", 0, OP_SEEK)
-    hotPathCase(@"seekHandle() refuses a link of 1", 1, OP_SEEK)
-    hotPathCase(@"seekHandle() refuses the bad-cluster mark", FAT_BAD_CLUSTER_MARK, OP_SEEK)
-    hotPathCase(@"seekHandle() refuses a link past the volume's last cluster", geoTotalClus + 2, OP_SEEK)
+    ' The write path follows the link as it crosses into the file's second cluster. Each case
+    ' must stop with E_BAD_CHAIN, never read or write the cluster the link names.
     hotPathCase(@"writeHandle() stops at a link of 0", 0, OP_WRITE)
     hotPathCase(@"writeHandle() stops at a link of 1", 1, OP_WRITE)
     hotPathCase(@"writeHandle() stops at the bad-cluster mark", FAT_BAD_CLUSTER_MARK, OP_WRITE)
@@ -547,7 +541,7 @@ PRI cycleCase(pTitle, bCompact) | status, fatSector, fat2Sector, cellOfs, bKept
     utils.showSubTestResults()
 
 PRI hotPathCase(pTitle, plantValue, fileOp) | status, handle, secIdx, count, bGood, bPlanted, bKept, bRestored, bWildReadable, bWildNamed, wildSector, fatSector, fat2Sector, cellOfs
-' One Group C case on a seek or write path: plant plantValue as the fixture's first link,
+' One Group C case on the write path: plant plantValue as the fixture's first link,
 ' drive the operation across it, and check the refusal, the sectors before the link and that
 ' nothing was written (FAT1 still the planted sector, FAT2 untouched, and the first sector of
 ' the cluster the link names unchanged when the card has that sector). Then restore every
@@ -559,7 +553,7 @@ PRI hotPathCase(pTitle, plantValue, fileOp) | status, handle, secIdx, count, bGo
 '
 ' @param pTitle - Test title
 ' @param plantValue - Value written over the first cluster's FAT cell
-' @param fileOp - OP_SEEK or OP_WRITE
+' @param fileOp - OP_WRITE
 ' @local status - Result of the operation that must be refused
 ' @local handle - Handle the operation runs on
 ' @local secIdx - Sector index within the first cluster
@@ -606,13 +600,6 @@ PRI hotPathCase(pTitle, plantValue, fileOp) | status, handle, secIdx, count, bGo
     bGood := true
     status := sd.SUCCESS
     case fileOp
-        OP_SEEK:
-            handle := sd.openFileRead(@chainCName)
-            if handle >= 0
-                status := sd.seekHandle(handle, geoSecPerClus * sd.SECTOR_SIZE + 1)
-                sd.closeFileHandle(handle)
-            else
-                bGood := false
         OP_WRITE:
             if handle >= 0
                 utils.fillBufferWithValue(@wBuf, sd.SECTOR_SIZE, A_ORIG_C0)

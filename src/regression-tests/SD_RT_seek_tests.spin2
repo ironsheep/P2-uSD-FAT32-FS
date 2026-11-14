@@ -1,12 +1,86 @@
 '' =================================================================================================
 ''
 ''   File....... SD_RT_seek_tests.spin2
-''   Purpose.... This object exercises seek operations and random access reading
+''   Purpose.... The seek silo: seekHandle() and tellHandle(), and eofHandle() after a seek, each
+''               seek judged by what raw sector reads show on the card at the sought offset
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JAN 2026
-''   Updated.... 12 AUG 2026
+''   Updated.... 14 NOV 2026
+''
+'' =================================================================================================
+''
+'' HOW A SEEK IS JUDGED. Every file a seek moves through is written through the file-write calls
+'' (createFileNew(), writeHandle(), closeFileHandle()) with the raw-read oracle's position
+'' pattern, keyed by this run's nonce and the file's own salt: no two positions below 4 GiB hold
+'' the same long, so a seek that lands anywhere but the sought offset reads bytes the card does
+'' not hold there, and no byte of an earlier run can pass for this one. Before any test seeks in
+'' it, the file is confirmed raw through isp_rt_filemap: exactly one live entry of the name
+'' holding the size and a data cluster; the chain in FAT1 as long as the size needs, FAT2 equal
+'' to it along it; every byte below the size the pattern. Each seek is then judged three ways:
+'' its status, tellHandle() at the sought position, and the bytes the next readHandle() returns,
+'' compared byte for byte with the bytes the oracle reads raw at the same file offsets through
+'' the chain. A refused seek is judged by its code, by tellHandle() still at the old position,
+'' and, where the test says so, by the next read returning the card's bytes from there. No seek
+'' is judged against what the suite meant to write, and no driver call is the oracle of another.
+''
+'' A SEEK WRITES NOTHING. Each test takes a CRC snapshot after a sync(): the FSInfo sector, each
+'' FAT's first sector, every sector of the root's chain, and every sector of the chains of the
+'' files it seeks in with the FAT sectors holding their cells. After the calls under test the
+'' snapshot is read again, and no sector may differ: seeks, refusals and failures change nothing
+'' on the card, a damaged chain included, and so does a seek on a write handle holding nothing
+'' unwritten (that snapshot is read again before the close, which rewrites the entry).
+''
+'' THE GROUPS, in order:
+''   1. in raw mode, the oracle's known answers (selfCheck(): "instrument ok" or "instrument
+''      BROKEN"), the card's own records (cardCheck()), and FAT[1] planted clean in both FATs
+''      before the first mount; then its identity; files an earlier run left are removed;
+''   2. a session of its own, started from FAT[1] planted clean with an early end of chain
+''      planted in raw mode, whose only E_BAD_CHAIN is a seek's: it must leave the
+''      clean-shutdown bit clear;
+''   3. seeks on a read handle of a file of three clusters and 700 bytes: tellHandle() at open and
+''      after a read; inside one sector forward and back; to sector boundaries and across
+''      sectors; to each cluster's first and last byte forward; backward to a cluster other than
+''      the first, to each cluster's first byte and to 0; to where the handle already is; from a
+''      read that ended on a sector boundary; eofHandle() after seeks;
+''   4. a seek to the size: a size that is not a multiple of 512, a size of whole clusters, and
+''      the read of the last sector failing;
+''   5. refusals: positions above the size, unsigned, up to $FFFF_FFFF; an empty file; a closed
+''      handle; values that are not handles;
+''   6. write handles: tellHandle() following writes on a new file; seeks on a write handle that
+''      holds nothing unwritten;
+''   7. damaged chains planted raw in FAT1: a link of 0, of 1, the bad-cluster mark and past the
+''      volume's last cluster; a chain that ends before the size; a first cluster linked to
+''      itself, with the size as written and with a size of MAX_FILE_SIZE, so that positions of
+''      2 GiB and over are reached; a FAT sector that cannot be read during the walk;
+''   8. at the end: the files removed and FSInfo's count back where it started, less any cluster
+''      the root gained; FAT[1] written back as the suite found it.
+''
+'' HELD ELSEWHERE. seekHandle() and tellHandle() of a directory handle are the listing silo's
+'' (SD_RT_dirhandle_tests): the handle-kind refusal belongs to the later group. A write followed
+'' by a seek on one handle (the seek's flush of pending data), and a write after a seek, are
+'' tier 2: they wait in pending/seek_moved_pending.spin2. readHandle(), fileSizeHandle() and
+'' eofHandle() at open are the file-read silo's (SD_RT_read_write_tests); a reader seeking inside
+'' a size another handle published is tier 3 (SD_RT_multihandle_tests).
+''
+'' FIXTURE HOOKS. setTestFailSector() fails every read of one sector, setTestInvalidateCaches()
+'' makes the driver read the next sector from the card, getTestErrorCount() counts the failures
+'' injected and clearTestErrors() disarms them. SD_RT_test_hooks_tests proves each of them.
+''
+'' PLANTS. Some cases plant one FAT1 cell, or one field of an entry, raw; FAT2 keeps the chain as
+'' written. Each plant is read back, put back in the test that made it, and the put-back read
+'' back and scored. A put-back that fails stops every later plant. Every session starts from
+'' FAT[1] planted clean in both FATs, so the mount trusts FSInfo's count and the unmount's mark is
+'' the session's own. FAT[1] of both FATs is written back raw after the last unmount as the suite
+'' found it, since a session that met E_BAD_CHAIN leaves the volume marked for repair.
+''
+'' THE CARD. A FAT32 card with two FATs and FSInfo holding a known free count of at least
+'' FREE_NEEDED clusters. Each test's snapshot must fit SNAP_CAP rows: at 128 sectors per cluster
+'' the largest is 651 rows, with a root of one cluster. A test whose snapshot would not fit, on a
+'' card whose root is longer, is NOT RUN with that reason. The suite's files are SK*.BIN in the
+'' root, removed at the start and at the end; a leftover the driver will not delete, such as an
+'' entry a cut run left planted, is marked deleted raw and its clusters are left for fsck.
 ''
 '' =================================================================================================
 
@@ -26,9 +100,8 @@ CON
      ' reach. Nothing in this suite configures or drives it.
      DEBUG_PIN_RX    = 54
 
-     ' SD card pin assignments
-     ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
-     ' to use the external SD header (base pin 16).
+     ' SD card pin assignments. Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL to
+     ' use the external SD header (base pin 16).
 #ifdef SD_PINS_EXTERNAL
      SD_CS   = 20
      SD_MOSI = 19
@@ -40,68 +113,136 @@ CON
      SD_MISO = 58
      SD_SCK  = 61
 #endif
-     TEST_FILE_SIZE = 2048    ' 4 sectors worth
 
-     ' The fixture byte at file offset POS is (POS + (POS >> 8) * 41) & $FF. The step per 256
-     ' bytes keeps offsets 256 apart, and so every sector, from reading the same, which a plain
-     ' POS & $FF would not.
-     STAMP_BLOCK_SHIFT = 8
-     STAMP_BLOCK_MUL   = 41
-     STALE_BYTE        = $5A    ' fills a buffer before a read, so a read that never happened cannot match
-     SEQUENCE_BYTES    = 10     ' bytes of the sequential and re-read checks
-     PRIOR_READ_BYTES  = 50     ' read that moves a handle forward before a seek back to 0
+     SUITE_STACK_LONGS = 1024
 
-' Worker-cog stack measurement. SD_INCLUDE_ALL deliberately does NOT imply this,
-' so a suite that does not name it reports -2 ("this build cannot answer") rather
-' than a watermark. Every suite that drives the worker names it.
+     ' The oracle's work areas
+     CK_WORK_LONGS   = map.SELF_CHECK_WORK_BYTES / 4    ' the scratch the oracle's self-check needs
+     SNAP_CAP        = 720                              ' snapshot rows; the largest set at 128 sectors per cluster is 651: FSInfo, two FAT sectors, a one-cluster root and a four-cluster file with two FAT sectors per cluster
+     SNAP_LONGS      = map.SNAP_HEADER_LONGS + map.SNAP_ENTRY_LONGS * SNAP_CAP
+
+     SECTOR_BYTES    = map.SECTOR_BYTES                 ' 512, fatgen103 p.9
+     SECTOR_SHIFT    = map.SECTOR_SHIFT
+     SECTOR_LONGS    = SECTOR_BYTES / 4
+     ENTRY_BYTES     = map.ENTRY_BYTES                  ' 32, fatgen103 p.22
+     ENTRY_LONGS     = ENTRY_BYTES / 4
+     FAT1_CELL       = 1                                ' FAT[1]: the cell the driver's volume mark rewrites (fatgen103 p.18)
+     CLEAN_SHUTDOWN_BIT = $0800_0000                    ' FAT[1] ClnShutBitMask: 1 = the volume was dismounted cleanly (fatgen103 p.18)
+     NO_DISK_ERROR_BIT  = $0400_0000                    ' FAT[1] HrdErrBitMask: 1 = no disk I/O error was met (fatgen103 p.18)
+     FSI_UNKNOWN     = $FFFF_FFFF                       ' FSI_Free_Count's "not known" (fatgen103 p.21)
+     END_MARK        = $0FFF_FFFF                       ' an end-of-chain mark (fatgen103 p.17)
+     TWO_GIB         = $8000_0000                       ' 2 GiB: negative as a signed long
+     NAME_DELETED    = map.NAME_DELETED                 ' $E5: a deleted slot's first byte
+
+     ' Reads
+     READ_MAX        = 1024                             ' the longest single read call
+     SPAN            = 64                               ' the bytes read after a seek to judge where it landed
+     STALE_BYTE      = $5A                              ' fills a destination before a read, so a byte the read did not write is seen
+     WR_BUF_BYTES    = 2048                             ' the longest single write call a fixture makes
+
+     ' The fixtures: the suite's files and their sizes
+     F_MULTI         = 0                                ' three clusters and MULTI_TAIL bytes: four clusters, five at 512-byte clusters
+     F_WHOLE         = 1                                ' exactly three clusters
+     F_SMALL         = 2                                ' SMALL_BYTES: not a multiple of 512
+     F_EMPTY         = 3                                ' created and closed with no write
+     F_COUNT         = 4
+     MULTI_TAIL      = 700                              ' not a multiple of 512, and more than a sector
+     SMALL_BYTES     = 600
+     SMALL_MIDDLE    = 300                              ' the position the refusal tests hold
+     CHAIN_MAX       = 5                                ' clusters a fixture's chain holds at most
+     SALT_BASE       = $534B_0000
+     SALT_TELL       = SALT_BASE + F_COUNT
+     TELL_FIRST      = 256                              ' SKTELL.BIN's writes
+     TELL_LAST       = 100
+     TELL_BYTES      = 2 * TELL_FIRST + TELL_LAST
+
+     ' Clusters the suite's files take at most, all held until the clean-up, with room
+     FREE_NEEDED     = 20
+
+     ABOVE_COUNT     = 6                                ' positions above the size the refusal test seeks to
+     BAD_HANDLE_COUNT = 4                               ' values the calls are given that are not handles
+
+' Raw sector access for the oracle, the card registers for the card's identity, the test hooks
+' the fixtures use, and the worker-stack check every driver suite builds
+#pragma exportdef SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_REGISTERS
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
+    map   : "isp_rt_filemap"                    ' the raw-read oracle
+    cards : "isp_rt_cards"                      ' the card's name, from its CID
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
-
-DAT
-
-' Test filename
-testSeek        BYTE    "RTSEEK.BIN", 0
-testEmpty       BYTE    "RTEMPTY.BIN", 0
-testDirty       BYTE    "RTDIRTY.BIN", 0
-
-' Buffers
-writeBuffer     BYTE    0[TEST_FILE_SIZE]
-readBuffer      BYTE    0[64]
-readBuffer_guard BYTE   0[16]
-
-CON { suite cog }
-
-  ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
-  ' is the measurement, and a stack sized before anyone has measured one would report
-  ' saturation (a floor) rather than a peak. Size this DOWN from real watermarks once a
-  ' full sweep has reported them -- never up from a guess.
-  SUITE_STACK_LONGS = 1024
 
 DAT { suite cog }
 
-' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
-' memory, not ours: prepStackForCheck() writes its sentinel one long past the end of the
-' stack, and that is how an overflow is detected at all. Put anything between them and the
-' guard lands on that variable instead, turning the overflow detector into a detector of
-' its own corruption.
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack: it is isp_stack_check's guard long.
     suite_stack     LONG    0[SUITE_STACK_LONGS]
     suite_guard     LONG    0
     suite_done      LONG    0
 
+DAT { buffers }
+
+    ckWork          LONG    0[CK_WORK_LONGS]                ' the oracle self-check's scratch
+    snapTab         LONG    0[SNAP_LONGS]                   ' the snapshot a seek is judged by
+    allowList       LONG    0[1]                            ' no sector may change: the list stays empty
+    ioBuf           LONG    0[SECTOR_LONGS]                 ' one sector read raw
+    entBuf          LONG    0[ENTRY_LONGS]                  ' one directory slot read raw
+    plantSave       LONG    0[ENTRY_LONGS]                  ' the planted slot as found
+    cellSave        LONG    0[SECTOR_LONGS]                 ' the planted FAT1 sector as found
+    cidBuf          LONG    0[4]                            ' the card's CID
+    wrBuf           LONG    0[WR_BUF_BYTES / 4]             ' the bytes of one write call
+    rawBuf          LONG    0[READ_MAX / 4]                 ' the card's bytes at a read's file offsets, read raw
+    rdArea          BYTE    0[READ_MAX]                     ' a read's destination: it ends at the guard
+    rdGuard         BYTE    0[utils.GUARD_SIZE]
+
+DAT { the card and the run }
+
+    clusBytes       LONG    0                               ' bytes in one cluster, from the boot record
+    lastClus        LONG    0                               ' the volume's last data cluster
+    fsiStartFree    LONG    0                               ' FSInfo's free count before the first test
+    bStartKnown     LONG    FALSE                           ' fsiStartFree and rootStartLen were read
+    rootStartLen    LONG    0                               ' the root's clusters before the first test
+    fat1Sec         LONG    0[2]
+    fat1Found       LONG    0[2]
+    bFat1Found      LONG    FALSE
+    bPlantedClean   LONG    FALSE                           ' FAT[1] was planted clean before the first mount
+    sessionUp       LONG    FALSE                           ' the volume is mounted again after the session of one finding
+    bSnapReady      LONG    FALSE                           ' the snapshot of the test running was taken
+    bDamage         LONG    FALSE                           ' a plant could not be put back
+    heldUnexpected  LONG    0                               ' scoreSnapInto()'s count, scored by scoreHeldSnap()
+
+    ' The plant held: an entry slot, or a FAT1 sector, as found
+    plantSec        LONG    -1
+    plantOfs        LONG    0
+    cellSec         LONG    -1
+
+    ' The fixtures, as confirmed raw
+    fxSize          LONG    0[F_COUNT]
+    fxClus          LONG    0[F_COUNT]
+    fxEntSec        LONG    0[F_COUNT]
+    fxEntOfs        LONG    0[F_COUNT]
+    fxLen           LONG    0[F_COUNT]                      ' clusters in the chain
+    fxChain         LONG    0[F_COUNT * CHAIN_MAX]
+
+DAT { names }
+
+    nmMulti         BYTE    "SKMULTI.BIN", 0
+    sfMulti         BYTE    "SKMULTI BIN"
+    nmWhole         BYTE    "SKWHOLE.BIN", 0
+    sfWhole         BYTE    "SKWHOLE BIN"
+    nmSmall         BYTE    "SKSMALL.BIN", 0
+    sfSmall         BYTE    "SKSMALL BIN"
+    nmEmpty         BYTE    "SKEMPTY.BIN", 0
+    sfEmpty         BYTE    "SKEMPTY BIN"
+    nmTell          BYTE    "SKTELL.BIN", 0
+    sfTell          BYTE    "SKTELL  BIN"
+
 PUB go() | suiteCog
-'' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
-''
-'' The tests run on a cog whose stack we allocated, sentinel-filled and guarded, so the
-'' depth they reach is measurable and running off the end is a reported failure rather
-'' than silent corruption of whatever lay beyond. Cog 0 stays shallow and touches no SD
-'' hardware, so the observer cannot be the thing that fails.
-''
-'' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
-'' Emitted from the body it would end the harness capture before the stack was read.
+'' Suite entry point. Cog 0 launches the body on cog 1, watches it, reports, and emits
+'' END_SESSION; it touches no SD hardware.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
@@ -112,526 +253,1645 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status
-' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
-' so that an early return inside the body -- a failed mount, a missing fixture -- still
-' tells the observer the suite finished instead of leaving it to time out.
+PRI runSuiteBody() | status, bRaw, bRestored
+' Runs on cog 1. After the last unmount, in raw mode, FAT[1] is written back as found. The done
+' flag is set here so an early return from runTests() still reaches it.
+'
+' @local status - unmount()'s status
+' @local bRaw - initCardOnly() put the card in raw mode
+' @local bRestored - restoreFat1()'s answer
 
     runTests()
-    status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
+    status := sd.unmount()                  ' ends any session runTests() left mounted, early return included
+    if bFat1Found
+        bRaw := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+        bRestored := bRaw AND restoreFat1()
+        utils.startTest(@"CLEAN-UP: FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)")
+        utils.evaluateBool(bRestored, @"FAT[1] restored in FAT1 and FAT2", TRUE)
     utils.startTest(@"unmount() and stop() return SUCCESS")
     utils.setCheckCountPerTest(2)
-    if status == sd.E_NOT_MOUNTED
-        debug("   no driver session to end: the worker is not running")
-        status := sd.SUCCESS
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)    ' E_NOT_MOUNTED here is a failure: the worker was already stopped
     utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
-PRI runTests() | status, bytesRead, bytesWritten, closeStatus, idx, fileSize, handle
-'' Main entry point for seek operation regression tests
-''
-'' Tests seek operations and random access reading
+PRI runTests() | status
+' The groups, in the order the header lists them. The card starts in raw mode: the oracle is
+' checked and FAT[1] planted clean in both FATs before the first mount, so the mount trusts
+' FSInfo's free count whatever an earlier session left. The clean-up runs whenever the fixtures
+' were started.
+'
+' @local status - initCardOnly()'s status
 
     debug(" ")
-    debug("==============================================")
     debug("  SD Card Driver - Seek Tests")
-    debug("==============================================")
 
-    ' Mount the card first
-    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
-        debug("ERROR: Could not mount SD card!")
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: the card started in raw mode (initCardOnly)")
         return
 
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
 
-    ' Show card info
-    debug(" ")
-    debug("* SD Card Information:")
-    debug("   Volume Label: ", zstr_(sd.volumeLabel()))
-    debug("   Free Space: ", udec(sd.freeSpace()), " sectors")
+    ifnot oracleReady()
+        return
+    saveFat1()
+    bPlantedClean := bFat1Found AND plantFat1Clean()
+    ifnot utils.requireSetup(bPlantedClean, @"SETUP: in raw mode, FAT[1] planted with its clean-shutdown and no-disk-error bits set in both FATs, and read back (raw)")
+        return
+    ifnot utils.requireSetup(toMounted(), @"SETUP: mount SD card")
+        return
+    showCard()
+    if prepare()
+        if rootFixtures()
+            if latchGroup()
+                readHandleGroup()
+                sizeGroup()
+                refusalGroup()
+                writeHandleGroup()
+                damageGroup()
+    cleanup()
 
-    ' Clean up any existing test file
-    sd.deleteFile(@testSeek)
+PRI oracleReady() : bReady | mask, cardMask
+' The oracle's known answers, printed as one instrument verdict, then its reading of the card's
+' geometry and of the card's own records. A broken oracle ends the run: nothing it would read
+' could be trusted.
+'
+' @returns bReady - TRUE when the self-check holds, the geometry loaded with two FATs, and the card's records agree
+' @local mask - selfCheck()'s failing check groups
+' @local cardMask - cardCheck()'s failing checks
 
-    ' ----------------------------------
-    ' Create test file with known pattern
-    ' ----------------------------------
-    utils.startTestGroup(@"Create Test File")
+    utils.startTestGroup(@"The raw oracle's known answers")
 
-    ' Fill buffer with the position-stamped pattern: each byte is stampedByte(its offset)
-    repeat idx from 0 to TEST_FILE_SIZE - 1
-        writeBuffer[idx] := stampedByte(idx)
-    debug("  Buffer filled with the position-stamped pattern")
+    utils.startTest(@"selfCheck(): every oracle method gives the answer worked out for the synthetic volume and its damaged variants")
+    mask := map.selfCheck(@ckWork)
+    if mask == 0
+        debug("  instrument ok")
+    else
+        debug("  instrument BROKEN: ", zstr_(map.selfCheckName(mask)), " (mask ", uhex_(mask), ")")
+    utils.evaluateSingleValueHex(mask, @"failing check groups", 0)
 
-    ' The write is the fixture EVERY seek test below reads back. It was unchecked:
-    ' a short or failed write produced a file whose contents no longer match the
-    ' position pattern, and the seek tests then reported wrong-byte failures that
-    ' looked like seek defects. Scored here, a bad fixture is named as a bad fixture.
-    utils.startTest(@"Create test file with 2048 bytes")
-    utils.setCheckCountPerTest(3)
-    handle := sd.createFileNew(@testSeek)
-    subHandle(handle, @"createFileNew()")
+    bReady := FALSE
+    if mask == 0
+        bReady := map.loadVolume() == sd.SUCCESS
+    bReady := utils.requireSetup(bReady AND map.fatCount() == 2, @"SETUP: the oracle is sound and reads the card's geometry: two FATs")
+    if bReady
+        cardMask := map.cardCheck()
+        if cardMask <> 0
+            debug("  cardCheck: ", zstr_(map.cardCheckName(cardMask)), " (mask ", uhex_(cardMask), ")")
+        bReady := utils.requireSetup(cardMask == 0, @"SETUP: the card's own records agree: the backup boot record, FSInfo's signatures, FAT[0], and the root's chain in both FATs (cardCheck)")
+    if bReady
+        clusBytes := map.clusterBytes()
+        lastClus := map.lastCluster()
 
-    ' Write test data and close (setup)
-    bytesWritten := 0
+PRI showCard() | status, index
+' Name the card and the volume in the log: the card from its CID through the card table, its
+' size, and the geometry the oracle read from the boot record.
+'
+' @local status - readCIDRaw()'s status
+' @local index - The card's entry in the card table
+
+    bytefill(@cidBuf, 0, 16)
+    status := sd.readCIDRaw(@cidBuf)
+    index := cards.findCard(@cidBuf)
+    debug("  card: ", zstr_(cards.cardName(index)), " (CID read ", sdec_(status), "), ", udec_(sd.cardSizeSectors()), " sectors")
+    debug("  volume: ", udec_(map.secPerClus()), " sectors per cluster, ", udec_(map.clusterCount()), " clusters, root cluster ", udec_(map.rootCluster()), ", data from sector ", udec_(map.dataStart()))
+
+PRI prepare() : bOk | status, freeCount, hint, fsiStatus, rootStatus
+' Remove what an earlier run left, then take FSInfo's free count after a sync() as the count the
+' clean-up must come back to, and the root's length, since a root that grows for an entry keeps
+' the cluster it gained.
+'
+' @returns bOk - TRUE when none of the suite's names is in the root and FSInfo holds a known count with room for the suite's files
+' @local status - sync()'s status
+' @local freeCount - FSInfo's free count
+' @local hint - FSInfo's next-free hint
+' @local fsiStatus - fsInfo()'s status
+' @local rootStatus - The root's chain walk's status
+
+    bOk := utils.requireSetup(removeAll(), @"SETUP: files an earlier run left are removed, and none of the suite's names is in the root (raw)")
+    ifnot bOk
+        return
+    status := sd.sync()
+    freeCount, hint, fsiStatus := map.fsInfo()
+    rootStartLen, _, rootStatus := map.chainWalk(map.rootCluster(), 0, map.CHECK_FAT2)
+    bOk := utils.requireSetup(status == sd.SUCCESS AND fsiStatus == sd.SUCCESS AND freeCount <> FSI_UNKNOWN AND freeCount +>= FREE_NEEDED AND rootStatus == sd.SUCCESS, @"SETUP: sync(), FSInfo holds a known free count with room for the suite's files, and the root's chain reads to its end (raw)")
+    fsiStartFree := freeCount
+    bStartKnown := bOk
+
+' =================================================================================================
+' Fixtures
+' =================================================================================================
+
+PRI rootFixtures() : bOk | idx
+' Write the suite's files through the file-write calls and confirm each raw. SKEMPTY.BIN is
+' created and closed with no write.
+'
+' @returns bOk - TRUE when every file is on the card as written
+' @local idx - A fixture
+
+    fxSize[F_MULTI] := 3 * clusBytes + MULTI_TAIL
+    fxSize[F_WHOLE] := 3 * clusBytes
+    fxSize[F_SMALL] := SMALL_BYTES
+    fxSize[F_EMPTY] := 0
+    bOk := TRUE
+    repeat idx from 0 to F_COUNT - 1
+        if bOk
+            bOk := makeFile(idx)
+    bOk := utils.requireSetup(bOk, @"SETUP: SKMULTI (three clusters and 700 bytes), SKWHOLE (three clusters), SKSMALL (600 bytes) and SKEMPTY written with this run's pattern and closed; each entry, chain in both FATs and every byte confirmed (raw)")
+
+PRI makeFile(idx) : bOk | pName, pSfn, handle, done, thisLen, count, status
+' Make one fixture in the root: create it, write its size in calls of WR_BUF_BYTES of its
+' pattern, close it, and confirm it raw.
+'
+' @param idx - The fixture
+' @returns bOk - TRUE when every step succeeded and the card holds the file as written
+' @local pName - Its name
+' @local pSfn - Its stored name
+' @local handle - createFileNew()'s handle
+' @local done - Bytes written so far
+' @local thisLen - Bytes in this call
+' @local count - writeHandle()'s answer
+' @local status - closeFileHandle()'s status
+
+    pName, pSfn := fixName(idx)
+    bOk := FALSE
+    handle := sd.createFileNew(pName)
+    if handle < 0
+        debug("  fixture ", zstr_(pName), ": createFileNew() ", sdec_(handle))
+        return
+    done := 0
+    repeat while done < fxSize[idx]
+        thisLen := (fxSize[idx] - done) <# WR_BUF_BYTES
+        map.patternFill(@wrBuf, thisLen, saltOf(idx), done)
+        count := sd.writeHandle(handle, @wrBuf, thisLen)
+        if count <> thisLen
+            debug("  fixture ", zstr_(pName), ": writeHandle() at ", udec_(done), " returned ", sdec_(count))
+            quit
+        done += thisLen
+    status := sd.closeFileHandle(handle)
+    if done == fxSize[idx] AND status == sd.SUCCESS
+        bOk := confirmFile(idx)
+
+PRI confirmFile(idx) : bOk | pName, pSfn, status, length, bad
+' Read one fixture raw: exactly one live entry of its name in the root, a file, holding its size;
+' for a file with data, a data cluster whose chain in FAT1 is as long as the size needs, ended,
+' FAT2 equal to it along it, and every byte below the size its pattern. Keeps what was read for
+' the tests.
+'
+' @param idx - The fixture
+' @returns bOk - TRUE when every check holds
+' @local pName - Its name
+' @local pSfn - Its stored name
+' @local status - A step's status
+' @local length - Clusters in its chain
+' @local bad - verifyFilePattern()'s answer
+
+    pName, pSfn := fixName(idx)
+    bOk := FALSE
+    status, fxEntSec[idx], fxEntOfs[idx] := map.findEntry83(map.ROOT_DIR, pSfn)
+    if status == sd.SUCCESS
+        status := map.readEntry(fxEntSec[idx], fxEntOfs[idx], @entBuf)
+    if status <> sd.SUCCESS OR map.entrySize(@entBuf) <> fxSize[idx] OR (map.entryAttr(@entBuf) & map.ATTR_DIRECTORY) <> 0
+        return
+    fxClus[idx] := map.entryCluster(@entBuf)
+    fxLen[idx] := 0
+    if fxSize[idx] == 0
+        bOk := fxClus[idx] == 0
+        return
+    ifnot map.isDataCluster(fxClus[idx])
+        return
+    length, status := map.chainList(fxClus[idx], @fxChain + idx * CHAIN_MAX * 4, CHAIN_MAX)
+    if status <> sd.SUCCESS OR length <> (fxSize[idx] + clusBytes - 1) / clusBytes
+        return
+    fxLen[idx] := length
+    _, _, status := map.chainWalk(fxClus[idx], length, map.CHECK_FAT2)
+    if status <> sd.SUCCESS
+        return
+    bad, status := map.verifyFilePattern(fxClus[idx], 0, fxSize[idx], saltOf(idx))
+    bOk := status == sd.SUCCESS AND bad == -1
+    ifnot bOk
+        debug("  fixture ", zstr_(pName), ": raw pattern check ", sdec_(status), ", first byte off at ", sdec_(bad))
+
+' =================================================================================================
+' Group 2: the volume marked for repair by a seek
+' =================================================================================================
+
+PRI latchGroup() : bMounted
+' A session of its own, started from FAT[1] planted clean, with SKWHOLE.BIN's second cluster's
+' FAT1 cell planted as an end mark in raw mode before the mount, so that the session itself
+' writes nothing and its only E_BAD_CHAIN is the seek's. The main session is mounted again
+' after it.
+'
+' @returns bMounted - TRUE when the volume is mounted again; FALSE is a scored setup failure
+
+    utils.startTestGroup(@"The volume marked for repair by a seek")
+    sessionUp := FALSE
+    latchTest()
+    bMounted := utils.requireSetup(sessionUp, @"SETUP: the volume mounted again after the session of one finding")
+
+PRI latchTest() | bRaw, bPlanted, bUp, handle, answer, told, closeStatus, unmountStatus, bRawAfter, bMarked, bBack
+' A seek into the third cluster of a file whose chain ends after its second.
+'
+' @local answer - seekHandle()'s answer
+' @local told - tellHandle() after it
+
+    utils.startTest(@"A session whose only E_BAD_CHAIN is a seek's, into a cluster past an early end of chain, ends with FAT[1]'s clean-shutdown bit clear in both FATs; the seek keeps the position and the close and unmount() return SUCCESS (raw plant)")
+    utils.setCheckCountPerTest(9)
+    bRaw := toRaw() AND plantFat1Clean()
+    bPlanted := bRaw AND plantLink(fxChain[F_WHOLE * CHAIN_MAX + 1], END_MARK)
+    bUp := bPlanted AND toMounted()
+    handle := sd.E_INVALID_HANDLE
+    answer := sd.E_INVALID_HANDLE
+    told := sd.E_INVALID_HANDLE
     closeStatus := sd.E_INVALID_HANDLE
-    if handle >= 0
-        bytesWritten := sd.writeHandle(handle, @writeBuffer, TEST_FILE_SIZE)
+    if bUp
+        handle := sd.openFileRead(@nmWhole)
+        answer := sd.seekHandle(handle, 2 * clusBytes + 1)
+        told := sd.tellHandle(handle)
         closeStatus := sd.closeFileHandle(handle)
-    utils.evaluateSubValue(bytesWritten, @"writeHandle() wrote the whole fixture", TEST_FILE_SIZE)
+    unmountStatus := sd.unmount()
+    bRawAfter := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    bMarked := bRawAfter AND markCleared()
+    bBack := bRawAfter AND unplant()
+    sessionUp := bRawAfter AND plantFat1Clean() AND toMounted()
+    utils.evaluateSubBool(bPlanted AND bUp, @"in raw mode, FAT[1] planted clean and SKWHOLE.BIN's second cluster's FAT1 cell planted as an end mark; then mount() (raw)", TRUE)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
+    utils.evaluateSubValue(answer, @"seekHandle() into the third cluster, inside the size", sd.E_BAD_CHAIN)
+    utils.evaluateSubValue(told, @"tellHandle() after it: still 0", 0)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle(): a refused seek is not latched", sd.SUCCESS)
+    utils.evaluateSubValue(unmountStatus, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubBool(bMarked, @"clean-shutdown bit clear in FAT1 and FAT2 after the unmount (raw)", TRUE)
+    utils.evaluateSubBool(bBack, @"the FAT1 sector put back and read back as before (raw)", TRUE)
+    utils.evaluateSubBool(sessionUp, @"FAT[1] planted clean again and the volume mounted again", TRUE)
+    utils.showSubTestResults()
+
+' =================================================================================================
+' Group 3: seeks on a read handle
+' =================================================================================================
+
+PRI readHandleGroup()
+' Seeks inside SKMULTI.BIN, three clusters and 700 bytes, on a read handle.
+
+    utils.startTestGroup(@"seekHandle() and tellHandle() on a read handle")
+    withinSectorTest()
+    sectorTest()
+    forwardTest()
+    backwardTest()
+    sameSpotTest()
+    boundaryStateTest()
+    eofTest()
+
+PRI withinSectorTest() | handle, told0, bRead, told1, bForward, bBack, closeStatus
+' tellHandle() at open and after a read, then seeks inside the first sector.
+
+    utils.startTest(@"tellHandle() is 0 at open and 100 after a 100-byte read; seekHandle() inside one sector, forward to 300 and back to 10, moves only the position: tellHandle() is the position and the next read returns the card's bytes there; nothing changes (raw)")
+    utils.setCheckCountPerTest(8)
+    ifnot snapFits(F_MULTI, -1)
+        return
+    snapFor(F_MULTI, -1)
+    handle := sd.openFileRead(@nmMulti)
+    told0 := sd.tellHandle(handle)
+    bRead := readStep(handle, F_MULTI, 0, 100)
+    told1 := sd.tellHandle(handle)
+    bForward := seekStep(handle, F_MULTI, 300)
+    bBack := seekStep(handle, F_MULTI, 10)
+    closeStatus := sd.closeFileHandle(handle)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
+    utils.evaluateSubValue(told0, @"tellHandle() at open", 0)
+    utils.evaluateSubBool(bRead, @"readHandle(100) from 0 returns the card's bytes (raw)", TRUE)
+    utils.evaluateSubValue(told1, @"tellHandle() after it", 100)
+    utils.evaluateSubBool(bForward, @"seek forward to 300 in the same sector: SUCCESS, tellHandle() 300, the card's bytes there (raw)", TRUE)
+    utils.evaluateSubBool(bBack, @"seek back to 10 in the same sector: SUCCESS, tellHandle() 10, the card's bytes there (raw)", TRUE)
     utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
-    utils.showSubTestResults()
-    debug("  Wrote ", udec_(bytesWritten), " bytes")
-
-    utils.startTest(@"Verify file size")
-    handle := sd.openFileRead(@testSeek)
-    fileSize := sd.fileSizeHandle(handle)
-    utils.evaluateSingleValue(fileSize, @"fileSizeHandle()", TEST_FILE_SIZE)
-
-    sd.closeFileHandle(handle)
-
-    ' ----------------------------------
-    ' TEST GROUP: Basic seek operations
-    ' ----------------------------------
-    utils.startTestGroup(@"Basic Seek Operations")
-
-    utils.startTest(@"Open file for seek tests")
-    handle := sd.openFileRead(@testSeek)
-    scoreHandle(handle, @"openFileRead()")
-
-    utils.startTest(@"seek(0) - beginning of file")
-    status := sd.seekHandle(handle, 0)
-    utils.evaluateSingleValue(status, @"seekHandle(0)", sd.SUCCESS)
-
-    utils.startTest(@"Read byte at position 0")
-    readByteTest(handle, 0, @"byte at 0")
-
-    utils.startTest(@"seek(100) - position 100")
-    status := sd.seekHandle(handle, 100)
-    utils.evaluateSingleValue(status, @"seekHandle(100)", sd.SUCCESS)
-
-    utils.startTest(@"Read byte at position 100")
-    readByteTest(handle, 100, @"byte at 100")
-
-    utils.startTest(@"seek(255) - position 255")
-    status := sd.seekHandle(handle, 255)
-    utils.evaluateSingleValue(status, @"seekHandle(255)", sd.SUCCESS)
-
-    utils.startTest(@"Read byte at position 255")
-    readByteTest(handle, 255, @"byte at 255")
-
-    utils.startTest(@"seek(256) - position 256")
-    status := sd.seekHandle(handle, 256)
-    utils.evaluateSingleValue(status, @"seekHandle(256)", sd.SUCCESS)
-
-    utils.startTest(@"Read byte at position 256")
-    readByteTest(handle, 256, @"byte at 256")
-
-    sd.closeFileHandle(handle)
-
-    ' ----------------------------------
-    ' TEST GROUP: Cross-sector seeks
-    ' ----------------------------------
-    utils.startTestGroup(@"Cross-Sector Seeks")
-
-    utils.startTest(@"Open file")
-    handle := sd.openFileRead(@testSeek)
-    scoreHandle(handle, @"openFileRead()")
-
-    ' Sector boundary is at 512 bytes
-    utils.startTest(@"seek(511) - last byte of first sector")
-    status := sd.seekHandle(handle, 511)
-    utils.evaluateSingleValue(status, @"seekHandle(511)", sd.SUCCESS)
-
-    utils.startTest(@"Read byte at 511")
-    readByteTest(handle, 511, @"byte at 511")
-
-    utils.startTest(@"seek(512) - first byte of second sector")
-    status := sd.seekHandle(handle, 512)
-    utils.evaluateSingleValue(status, @"seekHandle(512)", sd.SUCCESS)
-
-    utils.startTest(@"Read byte at 512")
-    readByteTest(handle, 512, @"byte at 512")
-
-    utils.startTest(@"seek(1023) - last byte of second sector")
-    status := sd.seekHandle(handle, 1023)
-    utils.evaluateSingleValue(status, @"seekHandle(1023)", sd.SUCCESS)
-
-    utils.startTest(@"Read byte at 1023")
-    readByteTest(handle, 1023, @"byte at 1023")
-
-    utils.startTest(@"seek(1024) - first byte of third sector")
-    status := sd.seekHandle(handle, 1024)
-    utils.evaluateSingleValue(status, @"seekHandle(1024)", sd.SUCCESS)
-
-    utils.startTest(@"Read byte at 1024")
-    readByteTest(handle, 1024, @"byte at 1024")
-
-    sd.closeFileHandle(handle)
-
-    ' ----------------------------------
-    ' TEST GROUP: Random access pattern
-    ' ----------------------------------
-    utils.startTestGroup(@"Random Access Pattern")
-
-    utils.startTest(@"Open file")
-    handle := sd.openFileRead(@testSeek)
-    scoreHandle(handle, @"openFileRead()")
-
-    utils.startTest(@"Random seeks and reads")
-    utils.setCheckCountPerTest(24)               ' eight positions, three checks each
-
-    ' Test several random positions
-    testSeekPosition(handle, 1500)
-    testSeekPosition(handle, 200)
-    testSeekPosition(handle, 1999)
-    testSeekPosition(handle, 0)
-    testSeekPosition(handle, 750)
-    testSeekPosition(handle, 2000)
-    testSeekPosition(handle, 512)
-    testSeekPosition(handle, 1024)
-
-    sd.closeFileHandle(handle)
-
-    ' ----------------------------------
-    ' TEST GROUP: readByte via seekHandle+readHandle
-    ' ----------------------------------
-    utils.startTestGroup(@"readByte() Random Access")
-
-    utils.startTest(@"Open file")
-    handle := sd.openFileRead(@testSeek)
-    scoreHandle(handle, @"openFileRead()")
-
-    utils.startTest(@"seekHandle() then readHandle() - byte at 0")
-    seekReadByteTest(handle, 0, @"byte at 0")
-
-    utils.startTest(@"seekHandle() then readHandle() - byte at 100")
-    seekReadByteTest(handle, 100, @"byte at 100")
-
-    utils.startTest(@"seekHandle() then readHandle() - byte at 512")
-    seekReadByteTest(handle, 512, @"byte at 512")
-
-    utils.startTest(@"seekHandle() then readHandle() - byte at 1000")
-    seekReadByteTest(handle, 1000, @"byte at 1000")
-
-    sd.closeFileHandle(handle)
-
-    ' ----------------------------------
-    ' TEST GROUP: Seek beyond EOF
-    ' ----------------------------------
-    utils.startTestGroup(@"Seek Edge Cases")
-
-    utils.startTest(@"Open file")
-    handle := sd.openFileRead(@testSeek)
-    scoreHandle(handle, @"openFileRead()")
-
-    ' An expected-failure test on a handle nobody validated is not a test: if the
-    ' open above failed, seekHandle returns E_INVALID_HANDLE, which is negative, and
-    ' "seek beyond EOF is rejected" passes without a file ever being involved.
-    utils.startTest(@"seek() beyond EOF should fail")
-    utils.setCheckCountPerTest(2)
-    utils.evaluateSubBool(handle >= 0, @"seeking on a real open handle", true)
-    ' EXPECTED ERROR: seek beyond EOF must fail with E_END_OF_FILE because the position
-    ' would be past the file's data
-    status := sd.seekHandle(handle, TEST_FILE_SIZE + 100)
-    utils.evaluateSubValue(status, @"seekHandle(beyond EOF)", sd.E_END_OF_FILE)
+    scoreSnap()
     utils.showSubTestResults()
 
-    utils.startTest(@"seek() to the last byte (EOF-1) should succeed")
-    ' EXPECTED SUCCESS: seeking to the LAST BYTE (EOF-1) is inside the file, so it must
-    ' succeed. This is not the end-of-file boundary itself -- seeking to exactly
-    ' TEST_FILE_SIZE is covered by "Seek to exact EOF position" in the boundary group.
-    status := sd.seekHandle(handle, TEST_FILE_SIZE - 1)
-    utils.evaluateSingleValue(status, @"seekHandle(EOF-1)", sd.SUCCESS)
+PRI sectorTest() | handle, bFirst, bSecond, bBackOne, bLast, bBackStart, closeStatus
+' Seeks to and across sector boundaries below 2 KB.
 
-    utils.startTest(@"Read the last byte (EOF-1)")
-    readByteTest(handle, TEST_FILE_SIZE - 1, @"byte at EOF-1")
+    utils.startTest(@"seekHandle() to sector boundaries and across sectors: to 512 from 0, to 1024 from 576, back to 511 from 1088, to 1023 from 575, back to 200 from 1087; each SUCCESS with tellHandle() the position and the card's bytes there; nothing changes (raw)")
+    utils.setCheckCountPerTest(8)
+    ifnot snapFits(F_MULTI, -1)
+        return
+    snapFor(F_MULTI, -1)
+    handle := sd.openFileRead(@nmMulti)
+    bFirst := seekStep(handle, F_MULTI, SECTOR_BYTES)
+    bSecond := seekStep(handle, F_MULTI, 2 * SECTOR_BYTES)
+    bBackOne := seekStep(handle, F_MULTI, SECTOR_BYTES - 1)
+    bLast := seekStep(handle, F_MULTI, 2 * SECTOR_BYTES - 1)
+    bBackStart := seekStep(handle, F_MULTI, 200)
+    closeStatus := sd.closeFileHandle(handle)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
+    utils.evaluateSubBool(bFirst, @"seek to 512, the second sector's first byte (raw)", TRUE)
+    utils.evaluateSubBool(bSecond, @"seek to 1024, the third sector's first byte (raw)", TRUE)
+    utils.evaluateSubBool(bBackOne, @"seek back to 511, the first sector's last byte (raw)", TRUE)
+    utils.evaluateSubBool(bLast, @"seek to 1023, the second sector's last byte (raw)", TRUE)
+    utils.evaluateSubBool(bBackStart, @"seek back to 200, in the first sector (raw)", TRUE)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+    scoreSnap()
+    utils.showSubTestResults()
 
-    sd.closeFileHandle(handle)
+PRI forwardTest() | handle, bLastSector, bStraddle, bSecondLast, bFourth, bLateSector, bFinal, closeStatus
+' Seeks forward through the clusters: each walks the chain from the first cluster.
 
-    ' ----------------------------------
-    ' TEST GROUP: Sequential vs seek read
-    ' ----------------------------------
-    utils.startTestGroup(@"Sequential vs Seek Read Comparison")
+    utils.startTest(@"seekHandle() forward through the chain to the first cluster's last sector, 4 bytes before the second cluster, the second's last byte, the fourth's first byte and second sector, and the last byte: tellHandle() and the card's bytes there (raw)")
+    utils.setCheckCountPerTest(9)
+    ifnot snapFits(F_MULTI, -1)
+        return
+    snapFor(F_MULTI, -1)
+    handle := sd.openFileRead(@nmMulti)
+    bLastSector := seekStep(handle, F_MULTI, clusBytes - SECTOR_BYTES)
+    bStraddle := seekStep(handle, F_MULTI, clusBytes - 4)
+    bSecondLast := seekStep(handle, F_MULTI, 2 * clusBytes - 1)
+    bFourth := seekStep(handle, F_MULTI, 3 * clusBytes)
+    bLateSector := seekStep(handle, F_MULTI, 3 * clusBytes + SECTOR_BYTES)
+    bFinal := seekStep(handle, F_MULTI, fxSize[F_MULTI] - 1)
+    closeStatus := sd.closeFileHandle(handle)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
+    utils.evaluateSubBool(bLastSector, @"seek to the first cluster's last sector (raw)", TRUE)
+    utils.evaluateSubBool(bStraddle, @"seek to 4 bytes before the second cluster, the read crossing into it (raw)", TRUE)
+    utils.evaluateSubBool(bSecondLast, @"seek to the second cluster's last byte (raw)", TRUE)
+    utils.evaluateSubBool(bFourth, @"seek to the fourth cluster's first byte (raw)", TRUE)
+    utils.evaluateSubBool(bLateSector, @"seek to the fourth cluster's second sector (raw)", TRUE)
+    utils.evaluateSubBool(bFinal, @"seek to the file's last byte: a read of one byte (raw)", TRUE)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+    scoreSnap()
+    utils.showSubTestResults()
 
-    utils.startTest(@"Open file")
-    handle := sd.openFileRead(@testSeek)
-    scoreHandle(handle, @"openFileRead()")
+PRI backwardTest() | handle, bLate, bThird, bSecondIn, bSecond, bStart, closeStatus
+' Seeks backward: each walks the chain from the first cluster again, never from where the
+' handle is.
 
-    utils.startTest(@"Sequential read first 10 bytes")
+    utils.startTest(@"seekHandle() backward: from the fourth cluster to the third cluster's first byte, into the second cluster, to the second cluster's first byte and to 0; each SUCCESS with tellHandle() the position and the card's bytes there; nothing changes (raw)")
+    utils.setCheckCountPerTest(8)
+    ifnot snapFits(F_MULTI, -1)
+        return
+    snapFor(F_MULTI, -1)
+    handle := sd.openFileRead(@nmMulti)
+    bLate := seekStep(handle, F_MULTI, 3 * clusBytes + 100)
+    bThird := seekStep(handle, F_MULTI, 2 * clusBytes)
+    bSecondIn := seekStep(handle, F_MULTI, clusBytes + 100)
+    bSecond := seekStep(handle, F_MULTI, clusBytes)
+    bStart := seekStep(handle, F_MULTI, 0)
+    closeStatus := sd.closeFileHandle(handle)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
+    utils.evaluateSubBool(bLate, @"seek to 100 bytes into the fourth cluster (raw)", TRUE)
+    utils.evaluateSubBool(bThird, @"seek back to the third cluster's first byte (raw)", TRUE)
+    utils.evaluateSubBool(bSecondIn, @"seek back to 100 bytes into the second cluster (raw)", TRUE)
+    utils.evaluateSubBool(bSecond, @"seek back to the second cluster's first byte (raw)", TRUE)
+    utils.evaluateSubBool(bStart, @"seek back to 0 (raw)", TRUE)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+    scoreSnap()
+    utils.showSubTestResults()
+
+PRI sameSpotTest() | handle, bAtOpen, bAtEnd, firstStatus, bAgain, closeStatus
+' Seeks to the position the handle already holds.
+
+    utils.startTest(@"seekHandle() to where the handle already is (0 at open, where a read ended, 300 twice) returns SUCCESS and moves nothing: tellHandle() and the card's bytes there each time; nothing changes (raw)")
+    utils.setCheckCountPerTest(7)
+    ifnot snapFits(F_MULTI, -1)
+        return
+    snapFor(F_MULTI, -1)
+    handle := sd.openFileRead(@nmMulti)
+    bAtOpen := seekStep(handle, F_MULTI, 0)
+    bAtEnd := seekStep(handle, F_MULTI, SPAN)
+    firstStatus := sd.seekHandle(handle, 300)
+    bAgain := seekStep(handle, F_MULTI, 300)
+    closeStatus := sd.closeFileHandle(handle)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
+    utils.evaluateSubBool(bAtOpen, @"seek to 0 at open (raw)", TRUE)
+    utils.evaluateSubBool(bAtEnd, @"seek to 64, where the 64-byte read ended (raw)", TRUE)
+    utils.evaluateSubValue(firstStatus, @"the first seekHandle(300)", sd.SUCCESS)
+    utils.evaluateSubBool(bAgain, @"seekHandle(300) again (raw)", TRUE)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+    scoreSnap()
+    utils.showSubTestResults()
+
+PRI boundaryStateTest() | handle, bRead1, bOut, bZero2, bRead2, bStay, bZero3, bRead3, bInto, bZero4, bRead4, bBack, closeStatus
+' A read that ends on a sector boundary leaves the handle holding the sector it finished; these
+' seeks start from that state, and from a read that ended just past it.
+
+    utils.startTest(@"seekHandle() after a read that ended on a sector boundary (to 600, to 512 where it is, back to 100 in the sector it finished) and after one that ended at 600 (to 512): tellHandle() and the card's bytes each time; nothing changes (raw)")
+    utils.setCheckCountPerTest(14)
+    ifnot snapFits(F_MULTI, -1)
+        return
+    snapFor(F_MULTI, -1)
+    handle := sd.openFileRead(@nmMulti)
+    bRead1 := readStep(handle, F_MULTI, 0, SECTOR_BYTES)
+    bOut := seekStep(handle, F_MULTI, 600)
+    bZero2 := seekStep(handle, F_MULTI, 0)
+    bRead2 := readStep(handle, F_MULTI, SPAN, SECTOR_BYTES - SPAN)
+    bStay := seekStep(handle, F_MULTI, SECTOR_BYTES)
+    bZero3 := seekStep(handle, F_MULTI, 0)
+    bRead3 := readStep(handle, F_MULTI, SPAN, SECTOR_BYTES - SPAN)
+    bInto := seekStep(handle, F_MULTI, 100)
+    bZero4 := seekStep(handle, F_MULTI, 0)
+    bRead4 := readStep(handle, F_MULTI, SPAN, 600 - SPAN)
+    bBack := seekStep(handle, F_MULTI, SECTOR_BYTES)
+    closeStatus := sd.closeFileHandle(handle)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
+    utils.evaluateSubBool(bRead1, @"readHandle(512) from 0, ending on the boundary (raw)", TRUE)
+    utils.evaluateSubBool(bOut, @"from there, seek to 600 (raw)", TRUE)
+    utils.evaluateSubBool(bZero2, @"seek to 0 (raw)", TRUE)
+    utils.evaluateSubBool(bRead2, @"a read that ends on the boundary again (raw)", TRUE)
+    utils.evaluateSubBool(bStay, @"from there, seek to 512, where it already is (raw)", TRUE)
+    utils.evaluateSubBool(bZero3, @"seek to 0 (raw)", TRUE)
+    utils.evaluateSubBool(bRead3, @"a read that ends on the boundary again (raw)", TRUE)
+    utils.evaluateSubBool(bInto, @"from there, seek back to 100 in the sector the read finished (raw)", TRUE)
+    utils.evaluateSubBool(bZero4, @"seek to 0 (raw)", TRUE)
+    utils.evaluateSubBool(bRead4, @"a read that ends at 600 (raw)", TRUE)
+    utils.evaluateSubBool(bBack, @"from there, seek back to 512 (raw)", TRUE)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+    scoreSnap()
+    utils.showSubTestResults()
+
+PRI eofTest() | handle, lastStatus, bEof1, bRead, bEof2, zeroStatus, bEof3, endStatus, bEof4, closeStatus
+' eofHandle() after seeks to the last byte, to 0 and to the size.
+
+    utils.startTest(@"eofHandle() after seeks: FALSE after a seek to the last byte, TRUE once that byte is read, FALSE after a seek back to 0, TRUE after a seek to the size; ERROR() SUCCESS each time; nothing changes (raw)")
     utils.setCheckCountPerTest(11)
-    bytefill(@readBuffer, STALE_BYTE, SEQUENCE_BYTES)
-    utils.initGuard(@readBuffer_guard)
-    bytesRead := sd.readHandle(handle, @readBuffer, SEQUENCE_BYTES)
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    utils.evaluateSubValue(bytesRead, @"bytes read", SEQUENCE_BYTES)
-    repeat idx from 0 to SEQUENCE_BYTES - 1
-        utils.evaluateSubValue(readBuffer[idx], @"sequential byte", stampedByte(idx))
+    ifnot snapFits(F_MULTI, -1)
+        return
+    snapFor(F_MULTI, -1)
+    handle := sd.openFileRead(@nmMulti)
+    lastStatus := sd.seekHandle(handle, fxSize[F_MULTI] - 1)
+    bEof1 := eofIs(handle, FALSE)
+    bRead := readStep(handle, F_MULTI, fxSize[F_MULTI] - 1, 1)
+    bEof2 := eofIs(handle, TRUE)
+    zeroStatus := sd.seekHandle(handle, 0)
+    bEof3 := eofIs(handle, FALSE)
+    endStatus := sd.seekHandle(handle, fxSize[F_MULTI])
+    bEof4 := eofIs(handle, TRUE)
+    closeStatus := sd.closeFileHandle(handle)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
+    utils.evaluateSubValue(lastStatus, @"seekHandle() to the last byte", sd.SUCCESS)
+    utils.evaluateSubBool(bEof1, @"eofHandle() FALSE, ERROR() SUCCESS", TRUE)
+    utils.evaluateSubBool(bRead, @"readHandle(1) returns the card's last byte (raw)", TRUE)
+    utils.evaluateSubBool(bEof2, @"eofHandle() TRUE, ERROR() SUCCESS", TRUE)
+    utils.evaluateSubValue(zeroStatus, @"seekHandle(0)", sd.SUCCESS)
+    utils.evaluateSubBool(bEof3, @"eofHandle() FALSE, ERROR() SUCCESS", TRUE)
+    utils.evaluateSubValue(endStatus, @"seekHandle() to the size", sd.SUCCESS)
+    utils.evaluateSubBool(bEof4, @"eofHandle() TRUE, ERROR() SUCCESS", TRUE)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+    scoreSnap()
+    utils.showSubTestResults()
 
-    ' The buffer is refilled with a byte no fixture position holds, so neither a seek that did
-    ' nothing nor a read that failed can leave the answer from the read above behind
-    utils.startTest(@"Seek back and re-read")
-    utils.setCheckCountPerTest(12)
-    status := sd.seekHandle(handle, 0)
-    bytefill(@readBuffer, STALE_BYTE, SEQUENCE_BYTES)
-    utils.initGuard(@readBuffer_guard)
-    bytesRead := sd.readHandle(handle, @readBuffer, SEQUENCE_BYTES)
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    utils.evaluateSubValue(status, @"seekHandle(0)", sd.SUCCESS)
-    utils.evaluateSubValue(bytesRead, @"bytes read", SEQUENCE_BYTES)
-    repeat idx from 0 to SEQUENCE_BYTES - 1
-        utils.evaluateSubValue(readBuffer[idx], @"re-read byte", stampedByte(idx))
+' =================================================================================================
+' Group 4: a seek to the size
+' =================================================================================================
 
-    sd.closeFileHandle(handle)
+PRI sizeGroup()
+' A seek to the size of a file whose size is not a multiple of 512, of one of whole clusters,
+' and the read of the last sector failing.
 
-    ' ----------------------------------
-    ' TEST GROUP: Seek Boundary Conditions
-    ' ----------------------------------
-    utils.startTestGroup(@"Seek Boundary Conditions")
+    utils.startTestGroup(@"seekHandle() to the size")
+    sizeCase(@"seekHandle() to a size that is not a multiple of 512: SUCCESS, tellHandle() the size, eofHandle() TRUE, readHandle() 0 with handleError() SUCCESS; then a seek back reads the card's bytes; nothing changes (raw)", F_MULTI)
+    sizeCase(@"seekHandle() to the size of a file of whole clusters, whose next sector lies past the chain: SUCCESS, tellHandle() the size, eofHandle() TRUE, readHandle() 0 with handleError() SUCCESS; then a seek back reads the card's bytes (raw)", F_WHOLE)
+    lastSectorFailTest()
 
-    ' Test: Seek to position 0 returns to absolute start
-    utils.startTest(@"Seek to position 0 returns to absolute start")
-    handle := sd.openFileRead(@testSeek)
-    if handle >= 0
-        utils.setCheckCountPerTest(4)
-        ' First read to move position forward
-        bytesRead := sd.readHandle(handle, @readBuffer, PRIOR_READ_BYTES)
-        utils.evaluateSubValue(bytesRead, @"read that moves the position forward", PRIOR_READ_BYTES)
-        ' Now seek back to 0
-        status := sd.seekHandle(handle, 0)
-        utils.evaluateSubValue(status, @"seekHandle(0)", sd.SUCCESS)
-        ' Read first byte - verifies we're at position 0
-        bytefill(@readBuffer, STALE_BYTE, 1)
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, 1)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSubValue(bytesRead, @"bytes read", 1)
-        utils.evaluateSubValue(readBuffer[0], @"first byte", stampedByte(0))
-        sd.closeFileHandle(handle)
-    else
-        utils.evaluateBool(false, @"seek-to-0 (file would not open)", true)
+PRI sizeCase(pTitle, idx) | pName, handle, status, told, bEof, got, why, bBack, closeStatus
+' One file: a seek to its size from 0, then a seek back out.
+'
+' @param pTitle - The test's title
+' @param idx - The fixture
+' @local pName - Its name
 
-    ' Test: Seek to exact EOF and verify read returns 0
-    utils.startTest(@"Seek to exact EOF position")
+    utils.startTest(pTitle)
+    utils.setCheckCountPerTest(9)
+    ifnot snapFits(idx, -1)
+        return
+    pName, _ := fixName(idx)
+    snapFor(idx, -1)
+    handle := sd.openFileRead(pName)
+    status := sd.seekHandle(handle, fxSize[idx])
+    told := sd.tellHandle(handle)
+    bEof := eofIs(handle, TRUE)
+    got, _ := readInto(handle, SPAN)
+    why := sd.handleError(handle)
+    bBack := seekStep(handle, idx, fxSize[idx] - 100)
+    closeStatus := sd.closeFileHandle(handle)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
+    utils.evaluateSubValue(status, @"seekHandle() to the size", sd.SUCCESS)
+    utils.evaluateSubValue(told, @"tellHandle() after it: the size", fxSize[idx])
+    utils.evaluateSubBool(bEof, @"eofHandle() TRUE, ERROR() SUCCESS", TRUE)
+    utils.evaluateSubValue(got, @"readHandle(64) at the size", 0)
+    utils.evaluateSubValue(why, @"handleError() after it", sd.SUCCESS)
+    utils.evaluateSubBool(bBack, @"seek back to 100 bytes before the size (raw)", TRUE)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+    scoreSnap()
+    utils.showSubTestResults()
+
+PRI lastSectorFailTest() | sector, sectorStatus, handle, errBefore, answer, told, errAfter, bRead, again, toldAgain, bEof, closeStatus
+' A seek to the size of SKWHOLE.BIN, a multiple of 512, reads the last sector; that read is made
+' to fail, then succeed.
+'
+' @local sector - The last sector, found through the chain raw
+' @local sectorStatus - fileSector()'s status
+' @local errBefore - getTestErrorCount() before the armed seek
+' @local errAfter - getTestErrorCount() after it
+
+    utils.startTest(@"seekHandle() to a size on a sector boundary whose last sector cannot be read returns E_CRC_ERROR and keeps the position (tellHandle() 0, the next read the card's); disarmed, it returns SUCCESS with eofHandle() TRUE; the close SUCCESS (raw)")
+    utils.setCheckCountPerTest(11)
+    ifnot snapFits(F_WHOLE, -1)
+        return
+    sector, sectorStatus := map.fileSector(fxClus[F_WHOLE], fxSize[F_WHOLE] - 1)
+    snapFor(F_WHOLE, -1)
+    handle := sd.openFileRead(@nmWhole)
+    if sectorStatus == sd.SUCCESS
+        sd.setTestFailSector(sector, sd.TF_READ | sd.TF_STICKY)
+    sd.setTestInvalidateCaches()
+    errBefore := sd.getTestErrorCount()
+    answer := sd.seekHandle(handle, fxSize[F_WHOLE])
+    told := sd.tellHandle(handle)
+    errAfter := sd.getTestErrorCount()
+    sd.setTestFailSector(-1, sd.TF_OFF)
+    sd.clearTestErrors()
+    bRead := readStep(handle, F_WHOLE, 0, SPAN)
+    again := sd.seekHandle(handle, fxSize[F_WHOLE])
+    toldAgain := sd.tellHandle(handle)
+    bEof := eofIs(handle, TRUE)
+    closeStatus := sd.closeFileHandle(handle)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
+    utils.evaluateSubValue(sectorStatus, @"the last sector found through the chain (raw)", sd.SUCCESS)
+    utils.evaluateSubValue(answer, @"seekHandle() to the size, the last sector unreadable", sd.E_CRC_ERROR)
+    utils.evaluateSubValue(told, @"tellHandle() after it: still 0", 0)
+    utils.evaluateSubBool(errAfter > errBefore, @"the injected read failure was met", TRUE)
+    utils.evaluateSubBool(bRead, @"the next readHandle(64) returns the card's bytes from 0 (raw)", TRUE)
+    utils.evaluateSubValue(again, @"seekHandle() to the size, disarmed", sd.SUCCESS)
+    utils.evaluateSubValue(toldAgain, @"tellHandle() after it: the size", fxSize[F_WHOLE])
+    utils.evaluateSubBool(bEof, @"eofHandle() TRUE, ERROR() SUCCESS", TRUE)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle(): a failed seek is not latched", sd.SUCCESS)
+    scoreSnap()
+    utils.showSubTestResults()
+
+' =================================================================================================
+' Group 5: refusals
+' =================================================================================================
+
+PRI refusalGroup()
+' Positions above the size, an empty file, a closed handle and values that are not handles.
+
+    utils.startTestGroup(@"seekHandle() and tellHandle() refusals")
+    aboveSizeTest()
+    emptyTest()
+    closedTest()
+    notHandleTest()
+
+PRI aboveSizeTest() | handle, bMiddle, held, idx, position, nRefused, bRead, endStatus, toldEnd, closeStatus
+' Six positions above a 600-byte size, each read unsigned.
+'
+' @local held - The position the handle holds through the refusals
+' @local position - A refused position
+
+    utils.startTest(@"seekHandle() above the size returns E_END_OF_FILE whatever the unsigned value (size + 1, $7FFF_FFFF, $8000_0000, $FFFF_FFFF, MAX_FILE_SIZE and above) and keeps the position; a seek to the size succeeds; nothing changes (raw)")
+    utils.setCheckCountPerTest(7)
+    ifnot snapFits(F_SMALL, -1)
+        return
+    snapFor(F_SMALL, -1)
+    handle := sd.openFileRead(@nmSmall)
+    bMiddle := seekStep(handle, F_SMALL, SMALL_MIDDLE)
+    held := SMALL_MIDDLE + SPAN
+    nRefused := 0
+    repeat idx from 0 to ABOVE_COUNT - 1
+        case idx
+            0:
+                position := SMALL_BYTES + 1
+            1:
+                position := POSX
+            2:
+                position := TWO_GIB
+            3:
+                position := $FFFF_FFFF
+            4:
+                position := sd.MAX_FILE_SIZE
+            other:
+                position := sd.MAX_FILE_SIZE + 1
+        if refused(handle, position, sd.E_END_OF_FILE, held)
+            nRefused++
+    bRead := readStep(handle, F_SMALL, held, SPAN)
+    endStatus := sd.seekHandle(handle, SMALL_BYTES)
+    toldEnd := sd.tellHandle(handle)
+    closeStatus := sd.closeFileHandle(handle)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
+    utils.evaluateSubBool(bMiddle, @"seek to 300 (raw)", TRUE)
+    utils.evaluateSubValue(nRefused, @"seeks answered E_END_OF_FILE with tellHandle() unchanged, of 6", ABOVE_COUNT)
+    utils.evaluateSubBool(bRead, @"the next readHandle(64) returns the card's bytes where the handle was (raw)", TRUE)
+    utils.evaluateSubBool(endStatus == sd.SUCCESS AND toldEnd == SMALL_BYTES, @"seekHandle() to the size: SUCCESS, tellHandle() the size", TRUE)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+    scoreSnap()
+    utils.showSubTestResults()
+
+PRI emptyTest() | handle, zeroStatus, told0, oneStatus, told1, allStatus, bEof, closeStatus
+' The file created and closed with no write.
+
+    utils.startTest(@"An empty file (cluster 0, size 0): seekHandle(0) returns SUCCESS with tellHandle() 0; seekHandle(1) and seekHandle($FFFF_FFFF) return E_END_OF_FILE with tellHandle() still 0; eofHandle() TRUE with ERROR() SUCCESS; nothing changes (raw)")
+    utils.setCheckCountPerTest(9)
+    ifnot snapFits(-1, -1)
+        return
+    snapFor(-1, -1)
+    handle := sd.openFileRead(@nmEmpty)
+    zeroStatus := sd.seekHandle(handle, 0)
+    told0 := sd.tellHandle(handle)
+    oneStatus := sd.seekHandle(handle, 1)
+    told1 := sd.tellHandle(handle)
+    allStatus := sd.seekHandle(handle, $FFFF_FFFF)
+    bEof := eofIs(handle, TRUE)
+    closeStatus := sd.closeFileHandle(handle)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
+    utils.evaluateSubValue(zeroStatus, @"seekHandle(0)", sd.SUCCESS)
+    utils.evaluateSubValue(told0, @"tellHandle() after it", 0)
+    utils.evaluateSubValue(oneStatus, @"seekHandle(1)", sd.E_END_OF_FILE)
+    utils.evaluateSubValue(told1, @"tellHandle() after it: still 0", 0)
+    utils.evaluateSubValue(allStatus, @"seekHandle($FFFF_FFFF)", sd.E_END_OF_FILE)
+    utils.evaluateSubBool(bEof, @"eofHandle() TRUE, ERROR() SUCCESS", TRUE)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+    scoreSnap()
+    utils.showSubTestResults()
+
+PRI closedTest() | first, firstClose, seekClosed, tellClosed, second, seekStale, tellStale, bSecond, secondClose
+' A read handle after its close, before and after another open takes its slot.
+
+    utils.startTest(@"seekHandle() and tellHandle() of a closed read handle return E_INVALID_HANDLE, also after another open takes its slot, whose own seek is judged by the card's bytes; nothing changes (raw)")
+    utils.setCheckCountPerTest(10)
+    ifnot snapFits(F_MULTI, -1)
+        return
+    snapFor(F_MULTI, -1)
+    first := sd.openFileRead(@nmSmall)
+    firstClose := sd.closeFileHandle(first)
+    seekClosed := sd.seekHandle(first, 0)
+    tellClosed := sd.tellHandle(first)
+    second := sd.openFileRead(@nmMulti)
+    seekStale := sd.seekHandle(first, 0)
+    tellStale := sd.tellHandle(first)
+    bSecond := seekStep(second, F_MULTI, clusBytes + 100)
+    secondClose := sd.closeFileHandle(second)
+    utils.evaluateSubBool(first >= 0, @"openFileRead(SKSMALL.BIN) returns a handle", TRUE)
+    utils.evaluateSubValue(firstClose, @"closeFileHandle()", sd.SUCCESS)
+    utils.evaluateSubValue(seekClosed, @"seekHandle() of the closed handle", sd.E_INVALID_HANDLE)
+    utils.evaluateSubValue(tellClosed, @"tellHandle() of it", sd.E_INVALID_HANDLE)
+    utils.evaluateSubBool(second >= 0, @"openFileRead(SKMULTI.BIN) returns a handle", TRUE)
+    utils.evaluateSubValue(seekStale, @"seekHandle() of the closed handle after that open", sd.E_INVALID_HANDLE)
+    utils.evaluateSubValue(tellStale, @"tellHandle() of it", sd.E_INVALID_HANDLE)
+    utils.evaluateSubBool(bSecond, @"the new handle's seek into the second cluster (raw)", TRUE)
+    utils.evaluateSubValue(secondClose, @"its close", sd.SUCCESS)
+    scoreSnap()
+    utils.showSubTestResults()
+
+PRI notHandleTest() | idx, value, nRefused, answer
+' seekHandle() and tellHandle() of values that are not handles, with no handle open.
+
+    utils.startTest(@"seekHandle() and tellHandle() of a value that is not a handle (-1, the slot count, POSX, NEGX), with no handle open, return E_INVALID_HANDLE, which isHandleError() reads as an error; nothing changes (raw)")
     utils.setCheckCountPerTest(2)
-    handle := sd.openFileRead(@testSeek)
-    if handle >= 0
-        ' Seek to exact end (file size position)
-        ' This should succeed - seeking to EOF is valid (seeking PAST EOF is what
-        ' fails). The status is asserted, not just printed: a rejected seek would
-        ' leave the position wherever it was and the read-returns-0 check below could
-        ' pass for a completely different reason.
-        status := sd.seekHandle(handle, TEST_FILE_SIZE)
-        debug("  seekHandle(", udec_(TEST_FILE_SIZE), ") = ", sdec_(status))
-        utils.evaluateSubValue(status, @"seekHandle(exact EOF) succeeds", sd.SUCCESS)
-        ' Try to read - should get 0 bytes
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, 10)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSubValue(bytesRead, @"read at EOF", 0)
-        sd.closeFileHandle(handle)
-        utils.showSubTestResults()
-    else
-        utils.evaluateBool(false, @"seek-to-EOF (file would not open)", true)
+    ifnot snapFits(-1, -1)
+        return
+    snapFor(-1, -1)
+    nRefused := 0
+    repeat idx from 0 to BAD_HANDLE_COUNT - 1
+        case idx
+            0:
+                value := -1
+            1:
+                value := sd.MAX_OPEN_FILES
+            2:
+                value := POSX
+            other:
+                value := NEGX
+        answer := sd.seekHandle(value, 0)
+        if answer == sd.E_INVALID_HANDLE
+            nRefused++
+        answer := sd.tellHandle(value)
+        if answer == sd.E_INVALID_HANDLE AND sd.isHandleError(answer)
+            nRefused++
+    utils.evaluateSubValue(nRefused, @"calls answered E_INVALID_HANDLE, of 8", 2 * BAD_HANDLE_COUNT)
+    scoreSnap()
+    utils.showSubTestResults()
 
-    ' Test: Seek in empty file
-    utils.startTest(@"Seek in empty file: seek(0) succeeds, read returns 0, seek(1) is refused")
-    utils.setCheckCountPerTest(7)
-    sd.deleteFile(@testEmpty)
-    handle := sd.createFileNew(@testEmpty)
-    subHandle(handle, @"createFileNew()")
-    closeScored(handle)                                         ' Create 0-byte file
-    handle := sd.openFileRead(@testEmpty)
-    subHandle(handle, @"openFileRead()")
-    ' Try seek(0) in empty file - should succeed
-    status := sd.E_INVALID_HANDLE
-    bytesRead := sd.E_INVALID_HANDLE
-    if handle >= 0
-        status := sd.seekHandle(handle, 0)
-    utils.evaluateSubValue(status, @"seekHandle(0) in empty", sd.SUCCESS)
-    ' Try to read - should get 0 bytes
-    if handle >= 0
-        utils.initGuard(@readBuffer_guard)
-        bytesRead := sd.readHandle(handle, @readBuffer, 1)
-        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    utils.evaluateSubValue(bytesRead, @"read from empty", 0)
-    ' EXPECTED ERROR: seek(1) in an empty file is past the end of the file
-    status := sd.E_INVALID_HANDLE
-    if handle >= 0
-        status := sd.seekHandle(handle, 1)
-    utils.evaluateSubValue(status, @"seekHandle(1) in empty", sd.E_END_OF_FILE)
-    closeScored(handle)
-    removeFixture(@testEmpty)
+' =================================================================================================
+' Group 6: write handles
+' =================================================================================================
 
-    ' ----------------------------------
-    ' TEST GROUP: Dirty-buffer seek integrity
-    ' ----------------------------------
-    ' A cross-sector seek on a write handle with unflushed data must land that
-    ' data on the card before the buffer identity changes. A driver that discarded
-    ' the dirty buffer at the seek would lose the bytes past the last sector
-    ' boundary. The check reads the data back through the file layer, which reads
-    ' the card: the write path clears its sector cache tag, so the read is a card read.
-    utils.startTestGroup(@"Dirty-Buffer Seek Integrity")
+PRI writeHandleGroup()
+' tellHandle() following writes, and seeks on a write handle with nothing unwritten.
 
-    utils.startTest(@"Unsynced write survives cross-sector seek")
-    utils.setCheckCountPerTest(7)
-    sd.deleteFile(@testDirty)
-    handle := sd.createFileNew(@testDirty)
-    utils.evaluateSubBool(handle >= 0, @"createFileNew()", true)
-    if handle >= 0
-        utils.fillBufferWithNonce(@writeBuffer, 600, 0)          ' the per-run nonce pattern, from position 0
-        status := sd.writeHandle(handle, @writeBuffer, 600)
-        utils.evaluateSubValue(status, @"write 600 bytes", 600)
-        status := sd.seekHandle(handle, 0)
-        utils.evaluateSubValue(status, @"seek to 0 with dirty buffer", sd.SUCCESS)
-        bytefill(@writeBuffer, 0, 600)
-        bytesRead := sd.readHandle(handle, @writeBuffer, 600)
-        utils.evaluateSubValue(bytesRead, @"read-back 600 bytes", 600)
-        utils.evaluateSubBool(utils.verifyBufferNonce(@writeBuffer, 600, 0), @"data intact after dirty seek", true)
-        closeStatus := sd.closeFileHandle(handle)        ' the success path owns the close (see below)
-        utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
-    else
-        ' Without this the 6 gated checks short the record and the failure reads as
-        ' "SUB-CHECK SHORTFALL" rather than naming the create that actually failed.
-        utils.evaluateSubValue(-1, @"write 600 bytes", 600)
-        utils.evaluateSubValue(-1, @"seek to 0 with dirty buffer", sd.SUCCESS)
-        utils.evaluateSubValue(-1, @"read-back 600 bytes", 600)
-        utils.evaluateSubBool(false, @"data intact after dirty seek", true)
-        utils.evaluateSubValue(-1, @"closeFileHandle()", sd.SUCCESS)
-        utils.evaluateSubValue(-1, @"cleanup deleteFile()", sd.SUCCESS)
+    utils.startTestGroup(@"tellHandle() and seekHandle() on a write handle")
+    tellWriteTest()
+    writeSeekTest()
 
-    ' The close must not sit in the ELSE branch, where the handle is invalid by
-    ' definition -- the SUCCESS path would never close and this delete would come back
-    ' E_FILE_OPEN into a discarded return value, leaving a stray RTDIRTY.BIN behind.
-    ' Scoring the delete stops that happening silently.
-    if handle >= 0
-        utils.evaluateSubValue(sd.deleteFile(@testDirty), @"cleanup deleteFile()", sd.SUCCESS)
+PRI tellWriteTest() | handle, told0, first, told1, second, told2, third, told3, closeStatus, status, sector, ofs, clus, bad, bOnCard
+' A new file: tellHandle() after its create and after each write.
 
-    ' ----------------------------------
-    ' Cleanup
-    ' ----------------------------------
-    debug(" ")
-    debug("* Cleaning up test file...")
-    removeFixture(@testSeek)
+    utils.startTest(@"tellHandle() of a new file is 0 after createFileNew() and follows each write: 256, 512, then 612; the file then holds the 612 bytes (raw)")
+    utils.setCheckCountPerTest(10)
+    handle := sd.createFileNew(@nmTell)
+    told0 := sd.tellHandle(handle)
+    map.patternFill(@wrBuf, TELL_BYTES, SALT_TELL, 0)
+    first := sd.writeHandle(handle, @wrBuf, TELL_FIRST)
+    told1 := sd.tellHandle(handle)
+    second := sd.writeHandle(handle, @wrBuf + TELL_FIRST, TELL_FIRST)
+    told2 := sd.tellHandle(handle)
+    third := sd.writeHandle(handle, @wrBuf + 2 * TELL_FIRST, TELL_LAST)
+    told3 := sd.tellHandle(handle)
+    closeStatus := sd.closeFileHandle(handle)
+    bOnCard := FALSE
+    status, sector, ofs := map.findEntry83(map.ROOT_DIR, @sfTell)
+    if status == sd.SUCCESS
+        status := map.readEntry(sector, ofs, @entBuf)
+    if status == sd.SUCCESS AND map.entrySize(@entBuf) == TELL_BYTES
+        clus := map.entryCluster(@entBuf)
+        bad, status := map.verifyFilePattern(clus, 0, TELL_BYTES, SALT_TELL)
+        bOnCard := map.isDataCluster(clus) AND status == sd.SUCCESS AND bad == -1
+    utils.evaluateSubBool(handle >= 0, @"createFileNew() returns a handle", TRUE)
+    utils.evaluateSubValue(told0, @"tellHandle() after the create", 0)
+    utils.evaluateSubValue(first, @"writeHandle(256)", TELL_FIRST)
+    utils.evaluateSubValue(told1, @"tellHandle() after it", TELL_FIRST)
+    utils.evaluateSubValue(second, @"writeHandle(256)", TELL_FIRST)
+    utils.evaluateSubValue(told2, @"tellHandle() after it", 2 * TELL_FIRST)
+    utils.evaluateSubValue(third, @"writeHandle(100)", TELL_LAST)
+    utils.evaluateSubValue(told3, @"tellHandle() after it", TELL_BYTES)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+    utils.evaluateSubBool(bOnCard, @"the entry holds 612 bytes, a data cluster, and the bytes are the pattern (raw)", TRUE)
+    utils.showSubTestResults()
 
-    ' ----------------------------------
-    ' Summary
-    ' ----------------------------------
-
-    debug(" ")
-    debug("* Seek Tests Complete")
-
-
-PRI stampedByte(position) : stamped
-' The fixture byte at a file offset
+PRI writeSeekTest() | handle, told0, bStart, bSecond, endStatus, toldEnd, nChanged, closeStatus, bKept
+' openFileWrite() of SKMULTI.BIN, seeks on it with nothing written, and reads as the instrument.
+' The snapshot is read again before the close, which rewrites the entry.
 '
-' @param position - Byte offset from the start of the fixture file
-' @returns stamped - The byte the fixture holds there
+' @local nChanged - Sectors the snapshot found changed after the seeks
+' @local bKept - The file confirmed raw after the close, as written
 
-    stamped := (position + ((position >> STAMP_BLOCK_SHIFT) * STAMP_BLOCK_MUL)) & $FF
+    utils.startTest(@"seekHandle() on a write handle with nothing unwritten: tellHandle() the size at the open; seeks to 0, into the second cluster and to the size succeed with the card's bytes and change nothing; the file is as written after the close (raw)")
+    utils.setCheckCountPerTest(8)
+    ifnot snapFits(F_MULTI, -1)
+        return
+    handle := sd.openFileWrite(@nmMulti)
+    told0 := sd.tellHandle(handle)
+    snapFor(F_MULTI, -1)
+    bStart := seekStep(handle, F_MULTI, 0)
+    bSecond := seekStep(handle, F_MULTI, clusBytes + 100)
+    endStatus := sd.seekHandle(handle, fxSize[F_MULTI])
+    toldEnd := sd.tellHandle(handle)
+    nChanged := snapCheck()
+    closeStatus := sd.closeFileHandle(handle)
+    bKept := confirmFile(F_MULTI)
+    utils.evaluateSubBool(handle >= 0, @"openFileWrite() returns a handle", TRUE)
+    utils.evaluateSubValue(told0, @"tellHandle() at the open: the size", fxSize[F_MULTI])
+    utils.evaluateSubBool(bStart, @"seek to 0 (raw)", TRUE)
+    utils.evaluateSubBool(bSecond, @"seek into the second cluster (raw)", TRUE)
+    utils.evaluateSubBool(endStatus == sd.SUCCESS AND toldEnd == fxSize[F_MULTI], @"seekHandle() to the size: SUCCESS, tellHandle() the size", TRUE)
+    utils.evaluateSubValue(nChanged, @"sectors changed on the card by the seeks: none (raw snapshot)", 0)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+    utils.evaluateSubBool(bKept, @"after the close, the entry, the chain in both FATs and every byte are as written (raw)", TRUE)
+    utils.showSubTestResults()
 
+' =================================================================================================
+' Group 7: damaged chains
+' =================================================================================================
 
-PRI subHandle(handle, pMsg)
-' Score one sub-check: a handle came back, not an error code (printed when it is one)
+PRI damageGroup()
+' Cells planted raw in FAT1, entries planted raw, and a FAT sector that cannot be read.
+
+    utils.startTestGroup(@"seekHandle() over a damaged chain")
+    linkCase(@"seekHandle() refuses a link of 0: E_BAD_CHAIN into the second cluster or to the size, the position kept and the next read the card's; above the size E_END_OF_FILE; first-cluster seeks succeed; close SUCCESS; nothing changes (raw plant)", 0)
+    linkCase(@"seekHandle() refuses a link of 1: E_BAD_CHAIN into the second cluster or to the size, the position kept and the next read the card's; above the size E_END_OF_FILE; first-cluster seeks succeed; close SUCCESS; nothing changes (raw plant)", 1)
+    linkCase(@"seekHandle() refuses the bad-cluster mark: E_BAD_CHAIN into the second cluster or to the size, the position kept and the next read the card's; above the size E_END_OF_FILE; first-cluster seeks succeed; close SUCCESS; nothing changes (raw plant)", map.CELL_BAD)
+    linkCase(@"seekHandle() refuses a link past the volume's last cluster: E_BAD_CHAIN into the second cluster or to the size, the position kept and the next read the card's; above the size E_END_OF_FILE; close SUCCESS; nothing changes (raw plant)", lastClus + 1)
+    shortChainTest()
+    cycleTest()
+    largeTest()
+    fatFailTest()
+
+PRI linkCase(pTitle, linkValue) | bPlanted, handle, bFirst, answer, told, bRead, sizeAnswer, toldSize, above, bBack, closeStatus, bUnplanted
+' One link planted in SKMULTI.BIN's first cluster's FAT1 cell.
 '
-' @param handle - Value returned by an open or create
-' @param pMsg - Label of the check
+' @param pTitle - The test's title
+' @param linkValue - The link planted, in the cell's low 28 bits
+' @local answer - The seek into the second cluster
+' @local sizeAnswer - The seek to the size, which walks past the link
+' @local above - The seek above the size, which walks nothing
 
-    if handle < 0
-        debug("  ", zstr_(pMsg), " returned ", sdec_(handle))
-    utils.evaluateSubBool(handle >= 0, pMsg, true)
+    ifnot plantReady()
+        return
+    utils.startTest(pTitle)
+    utils.setCheckCountPerTest(13)
+    ifnot snapFits(F_MULTI, -1)
+        return
+    bPlanted := plantLink(fxClus[F_MULTI], linkValue)
+    snapFor(F_MULTI, -1)
+    handle := sd.openFileRead(@nmMulti)
+    bFirst := seekStep(handle, F_MULTI, 200)
+    answer := sd.seekHandle(handle, clusBytes + 1)
+    told := sd.tellHandle(handle)
+    bRead := readStep(handle, F_MULTI, 200 + SPAN, SPAN)
+    sizeAnswer := sd.seekHandle(handle, fxSize[F_MULTI])
+    toldSize := sd.tellHandle(handle)
+    above := sd.seekHandle(handle, fxSize[F_MULTI] + 1)
+    bBack := seekStep(handle, F_MULTI, 100)
+    closeStatus := sd.closeFileHandle(handle)
+    scoreSnapInto()
+    bUnplanted := unplant()
+    utils.evaluateSubBool(bPlanted, @"the link planted in FAT1 and read back (raw)", TRUE)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
+    utils.evaluateSubBool(bFirst, @"seek to 200, in the first cluster (raw)", TRUE)
+    utils.evaluateSubValue(answer, @"seekHandle() into the second cluster", sd.E_BAD_CHAIN)
+    utils.evaluateSubValue(told, @"tellHandle() after it: unchanged", 200 + SPAN)
+    utils.evaluateSubBool(bRead, @"the next readHandle(64) returns the card's bytes where the handle was (raw)", TRUE)
+    utils.evaluateSubValue(sizeAnswer, @"seekHandle() to the size", sd.E_BAD_CHAIN)
+    utils.evaluateSubValue(toldSize, @"tellHandle() after it: unchanged", 200 + 2 * SPAN)
+    utils.evaluateSubValue(above, @"seekHandle() above the size", sd.E_END_OF_FILE)
+    utils.evaluateSubBool(bBack, @"seek back to 100, in the first cluster (raw)", TRUE)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle(): a refused seek is not latched", sd.SUCCESS)
+    scoreHeldSnap()
+    utils.evaluateSubBool(bUnplanted, @"the FAT1 sector put back and read back as before (raw)", TRUE)
+    utils.showSubTestResults()
 
-
-PRI scoreHandle(handle, pMsg)
-' Score a whole test: a handle came back, not an error code (printed when it is one)
+PRI shortChainTest() | bPlanted, handle, bInChain, answer, told, bRead, sizeAnswer, toldSize, above, bBack, closeStatus, bUnplanted
+' SKWHOLE.BIN, three clusters, with its second cluster's FAT1 cell planted as an end mark: the
+' chain ends a cluster before the size.
 '
-' @param handle - Value returned by an open or create
-' @param pMsg - Label of the check
+' @local answer - The seek into the missing third cluster
+' @local sizeAnswer - The seek to the size, on a boundary: placed on the missing cluster's last byte
+' @local above - The seek above the size, which walks nothing
 
-    if handle < 0
-        debug("  ", zstr_(pMsg), " returned ", sdec_(handle))
-    utils.evaluateBool(handle >= 0, pMsg, true)
+    ifnot plantReady()
+        return
+    utils.startTest(@"seekHandle() of a chain that ends a cluster before the size returns E_BAD_CHAIN into the missing cluster and to the size, the position kept; above the size E_END_OF_FILE; seeks inside the chain succeed; close SUCCESS; nothing changes (raw plant)")
+    utils.setCheckCountPerTest(13)
+    ifnot snapFits(F_WHOLE, -1)
+        return
+    bPlanted := plantLink(fxChain[F_WHOLE * CHAIN_MAX + 1], END_MARK)
+    snapFor(F_WHOLE, -1)
+    handle := sd.openFileRead(@nmWhole)
+    bInChain := seekStep(handle, F_WHOLE, clusBytes + 100)
+    answer := sd.seekHandle(handle, 2 * clusBytes + 1)
+    told := sd.tellHandle(handle)
+    bRead := readStep(handle, F_WHOLE, clusBytes + 100 + SPAN, SPAN)
+    sizeAnswer := sd.seekHandle(handle, fxSize[F_WHOLE])
+    toldSize := sd.tellHandle(handle)
+    above := sd.seekHandle(handle, fxSize[F_WHOLE] + 1)
+    bBack := seekStep(handle, F_WHOLE, 2 * clusBytes - 100)
+    closeStatus := sd.closeFileHandle(handle)
+    scoreSnapInto()
+    bUnplanted := unplant()
+    utils.evaluateSubBool(bPlanted, @"the second cluster's cell planted as an end mark in FAT1 and read back (raw)", TRUE)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
+    utils.evaluateSubBool(bInChain, @"seek to 100 bytes into the second cluster (raw)", TRUE)
+    utils.evaluateSubValue(answer, @"seekHandle() into the third cluster, inside the size", sd.E_BAD_CHAIN)
+    utils.evaluateSubValue(told, @"tellHandle() after it: unchanged", clusBytes + 100 + SPAN)
+    utils.evaluateSubBool(bRead, @"the next readHandle(64) returns the card's bytes where the handle was (raw)", TRUE)
+    utils.evaluateSubValue(sizeAnswer, @"seekHandle() to the size", sd.E_BAD_CHAIN)
+    utils.evaluateSubValue(toldSize, @"tellHandle() after it: unchanged", clusBytes + 100 + 2 * SPAN)
+    utils.evaluateSubValue(above, @"seekHandle() above the size", sd.E_END_OF_FILE)
+    utils.evaluateSubBool(bBack, @"seek to 100 bytes before the second cluster's end (raw)", TRUE)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle(): a refused seek is not latched", sd.SUCCESS)
+    scoreHeldSnap()
+    utils.evaluateSubBool(bUnplanted, @"the FAT1 sector put back and read back as before (raw)", TRUE)
+    utils.showSubTestResults()
 
+PRI cycleTest() | bPlanted, handle, bSecond, bFourth, bStraddle, endStatus, toldEnd, bEof, closeStatus, bUnplanted
+' SKMULTI.BIN's first cluster linked to itself: every position past the first cluster is served
+' from the first cluster again.
 
-PRI closeScored(handle) : status
-' Close a handle and score the close as one sub-check
+    ifnot plantReady()
+        return
+    utils.startTest(@"seekHandle() of a file whose first cluster links to itself is not refused: seeks into later clusters return SUCCESS, tellHandle() the position, and the first cluster's bytes; a seek to the size succeeds; close SUCCESS; nothing changes (raw plant)")
+    utils.setCheckCountPerTest(9)
+    ifnot snapFits(F_MULTI, -1)
+        return
+    bPlanted := plantLink(fxClus[F_MULTI], fxClus[F_MULTI])
+    snapFor(F_MULTI, -1)
+    handle := sd.openFileRead(@nmMulti)
+    bSecond := cycleStep(handle, clusBytes + 50, fxSize[F_MULTI])
+    bFourth := cycleStep(handle, 3 * clusBytes + 10, fxSize[F_MULTI])
+    bStraddle := cycleStep(handle, 2 * clusBytes - 32, fxSize[F_MULTI])
+    endStatus := sd.seekHandle(handle, fxSize[F_MULTI])
+    toldEnd := sd.tellHandle(handle)
+    bEof := eofIs(handle, TRUE)
+    closeStatus := sd.closeFileHandle(handle)
+    scoreSnapInto()
+    bUnplanted := unplant()
+    utils.evaluateSubBool(bPlanted, @"the first cluster's cell planted to name itself and read back (raw)", TRUE)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
+    utils.evaluateSubBool(bSecond, @"seek to 50 bytes into the second cluster: the first cluster's bytes at 50 (raw)", TRUE)
+    utils.evaluateSubBool(bFourth, @"seek to 10 bytes into the fourth cluster: the first cluster's bytes at 10 (raw)", TRUE)
+    utils.evaluateSubBool(bStraddle, @"seek to 32 bytes before the third cluster: the first cluster's last 32 bytes, then its first 32 (raw)", TRUE)
+    utils.evaluateSubBool(endStatus == sd.SUCCESS AND toldEnd == fxSize[F_MULTI] AND bEof, @"seekHandle() to the size: SUCCESS, tellHandle() the size, eofHandle() TRUE with ERROR() SUCCESS", TRUE)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+    scoreHeldSnap()
+    utils.evaluateSubBool(bUnplanted, @"the FAT1 sector put back and read back as before (raw)", TRUE)
+    utils.showSubTestResults()
+
+PRI largeTest() | bPlanted, handle, started, bHigh, bBelow, endStatus, toldEnd, bEof, gotEnd, bAbove, bTop, elapsed, closeStatus, bUnplanted
+' SKMULTI.BIN's entry planted with a size of MAX_FILE_SIZE and its first cluster linked to
+' itself, so the chain reaches every position: seeks of 2 GiB and over walk the cycle.
 '
-' @param handle - File handle, or a negative code from a failed open
-' @returns status - closeFileHandle()'s return, or E_INVALID_HANDLE when there is no handle
+' @local started - getms() before the first long walk
+' @local elapsed - Milliseconds the three long walks took
 
-    status := sd.E_INVALID_HANDLE
-    if handle >= 0
-        status := sd.closeFileHandle(handle)
-    utils.evaluateSubValue(status, @"closeFileHandle()", sd.SUCCESS)
+    ifnot plantReady()
+        return
+    utils.startTest(@"seekHandle() positions are unsigned: in a file planted to MAX_FILE_SIZE whose first cluster links to itself, seeks to 2 GiB + 700, $7FFF_FFFF and the size succeed, tellHandle() no error; above it E_END_OF_FILE; nothing changes (raw plant)")
+    utils.setCheckCountPerTest(12)
+    ifnot snapFits(F_MULTI, -1)
+        return
+    bPlanted := plant(fxEntSec[F_MULTI], fxEntOfs[F_MULTI], sd.MAX_FILE_SIZE)
+    bPlanted := plantLink(fxClus[F_MULTI], fxClus[F_MULTI]) AND bPlanted
+    snapFor(F_MULTI, -1)
+    handle := sd.openFileRead(@nmMulti)
+    started := getms()
+    bHigh := cycleStep(handle, TWO_GIB + MULTI_TAIL, sd.MAX_FILE_SIZE)
+    bBelow := cycleStep(handle, POSX, sd.MAX_FILE_SIZE)
+    endStatus := sd.seekHandle(handle, sd.MAX_FILE_SIZE)
+    elapsed := getms() - started
+    toldEnd := sd.tellHandle(handle)
+    bEof := eofIs(handle, TRUE)
+    gotEnd, _ := readInto(handle, SPAN)
+    bAbove := refused(handle, sd.MAX_FILE_SIZE + 1, sd.E_END_OF_FILE, sd.MAX_FILE_SIZE)
+    bTop := refused(handle, $FFFF_FFFF, sd.E_END_OF_FILE, sd.MAX_FILE_SIZE)
+    closeStatus := sd.closeFileHandle(handle)
+    scoreSnapInto()
+    bUnplanted := unplant()
+    debug("  seeks to 2 GiB + 700, $7FFF_FFFF and MAX_FILE_SIZE through the cycle: ", udec_(elapsed), " ms")
+    utils.evaluateSubBool(bPlanted, @"the size planted as MAX_FILE_SIZE and the first cluster's cell to name itself, each read back (raw)", TRUE)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
+    utils.evaluateSubBool(bHigh, @"seek to 2 GiB + 700: the first cluster's bytes at that offset in a cluster (raw)", TRUE)
+    utils.evaluateSubBool(bBelow, @"seek back to $7FFF_FFFF: the first cluster's last byte, then its first (raw)", TRUE)
+    utils.evaluateSubBool(endStatus == sd.SUCCESS AND toldEnd == sd.MAX_FILE_SIZE AND NOT sd.isHandleError(toldEnd), @"seekHandle() to MAX_FILE_SIZE, the size: SUCCESS, tellHandle() the size, not an error", TRUE)
+    utils.evaluateSubBool(bEof, @"eofHandle() TRUE, ERROR() SUCCESS", TRUE)
+    utils.evaluateSubValue(gotEnd, @"readHandle(64) at the size", 0)
+    utils.evaluateSubBool(bAbove, @"seekHandle(MAX_FILE_SIZE + 1): E_END_OF_FILE, tellHandle() unchanged", TRUE)
+    utils.evaluateSubBool(bTop, @"seekHandle($FFFF_FFFF): E_END_OF_FILE, tellHandle() unchanged", TRUE)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+    scoreHeldSnap()
+    utils.evaluateSubBool(bUnplanted, @"the entry and the FAT1 sector put back and read back as before (raw)", TRUE)
+    utils.showSubTestResults()
 
-
-PRI removeFixture(pName) | status
-' Delete a fixture; a delete that fails for any reason other than "not there" is a failed setup
+PRI fatFailTest() | handle, bFirst, sector, errBefore, answer, told, errAfter, bRead, bAgain, closeStatus
+' The FAT1 sector holding SKMULTI.BIN's first cluster's cell made unreadable for a seek into the
+' second cluster, then readable again.
 '
-' @param pName - File name
+' @local sector - That FAT1 sector
+' @local errBefore - getTestErrorCount() before the armed seek
+' @local errAfter - getTestErrorCount() after it
+
+    utils.startTest(@"seekHandle() into the second cluster when the FAT sector of the first cluster's cell cannot be read returns E_CRC_ERROR and keeps the position; disarmed, the same seek succeeds with the card's bytes; close SUCCESS; nothing changes (raw)")
+    utils.setCheckCountPerTest(9)
+    ifnot snapFits(F_MULTI, -1)
+        return
+    snapFor(F_MULTI, -1)
+    handle := sd.openFileRead(@nmMulti)
+    bFirst := seekStep(handle, F_MULTI, 200)
+    sector := map.fatStart(0) + (fxClus[F_MULTI] >> map.CELL_SHIFT)
+    sd.setTestFailSector(sector, sd.TF_READ | sd.TF_STICKY)
+    sd.setTestInvalidateCaches()
+    errBefore := sd.getTestErrorCount()
+    answer := sd.seekHandle(handle, clusBytes + 1)
+    told := sd.tellHandle(handle)
+    errAfter := sd.getTestErrorCount()
+    sd.setTestFailSector(-1, sd.TF_OFF)
+    sd.clearTestErrors()
+    bRead := readStep(handle, F_MULTI, 200 + SPAN, SPAN)
+    bAgain := seekStep(handle, F_MULTI, clusBytes + 1)
+    closeStatus := sd.closeFileHandle(handle)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
+    utils.evaluateSubBool(bFirst, @"seek to 200, in the first cluster (raw)", TRUE)
+    utils.evaluateSubValue(answer, @"seekHandle() into the second cluster, the FAT sector unreadable", sd.E_CRC_ERROR)
+    utils.evaluateSubValue(told, @"tellHandle() after it: unchanged", 200 + SPAN)
+    utils.evaluateSubBool(errAfter > errBefore, @"the injected read failure was met", TRUE)
+    utils.evaluateSubBool(bRead, @"the next readHandle(64) returns the card's bytes where the handle was (raw)", TRUE)
+    utils.evaluateSubBool(bAgain, @"the same seek disarmed (raw)", TRUE)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle(): a failed seek is not latched", sd.SUCCESS)
+    scoreSnap()
+    utils.showSubTestResults()
+
+' =================================================================================================
+' Clean-up
+' =================================================================================================
+
+PRI cleanup() | bAbsent, syncStatus, freeCount, hint, status, flushError, rootLen, rootStatus, wantFree
+' Remove every file the suite made, then check the volume as the run leaves it, scored once as
+' clean-up. A root that grew for an entry keeps the clusters it gained, so the free count must be
+' the one found at the start less the clusters the root's chain gained. When the start was never
+' read (the removal before the first test failed, a setup failure already scored), the free
+' count is not judged.
+'
+' @local bAbsent - None of the suite's names is in the root (raw)
+' @local syncStatus - sync()'s status
+' @local freeCount - FSInfo's free count after the sync
+' @local hint - FSInfo's next-free hint
+' @local status - fsInfo()'s status
+' @local flushError - lastFlushError()
+' @local rootLen - The root's clusters now
+' @local rootStatus - Its walk's status
+' @local wantFree - The free count the clean-up must find
+
+    bAbsent := removeAll()
+    syncStatus := sd.sync()
+    freeCount, hint, status := map.fsInfo()
+    rootLen, _, rootStatus := map.chainWalk(map.rootCluster(), 0, map.CHECK_FAT2)
+    wantFree := fsiStartFree - (rootLen - rootStartLen)
+    flushError := sd.lastFlushError()
+    utils.startTest(@"CLEAN-UP: every file the suite made is gone from the root; after sync() FSInfo holds the free count found at the start, less any cluster the root gained; no background flush failed (raw)")
+    utils.setCheckCountPerTest(bStartKnown ? 4 : 3)
+    utils.evaluateSubBool(bAbsent, @"none of the suite's names is in the root (raw)", TRUE)
+    utils.evaluateSubValue(syncStatus, @"sync()", sd.SUCCESS)
+    if bStartKnown
+        utils.evaluateSubBool(status == sd.SUCCESS AND rootStatus == sd.SUCCESS AND rootLen >= rootStartLen AND freeCount == wantFree, @"FSInfo: the free count found at the start less the root's gained clusters (raw)", TRUE)
+    utils.evaluateSubValue(flushError, @"lastFlushError()", sd.SUCCESS)
+    utils.showSubTestResults()
+    if bStartKnown AND freeCount <> wantFree
+        debug("  FSInfo free count ", udec_(freeCount), ", at the start ", udec_(fsiStartFree), ", root clusters ", udec_(rootStartLen), " -> ", udec_(rootLen))
+
+PRI removeAll() : bAbsent | idx, pName, pSfn
+' Remove the suite's files: each through deleteFile(), and an entry the driver will not delete,
+' or a label it cannot see, marked deleted raw.
+'
+' @returns bAbsent - TRUE when none of the suite's names is left in the root
+' @local idx - A file
+' @local pName - Its name
+' @local pSfn - Its stored name
+
+    repeat idx from 0 to F_COUNT - 1
+        pName, pSfn := fixName(idx)
+        removeOne(pName, pSfn)
+    removeOne(@nmTell, @sfTell)
+    sd.setTestInvalidateCaches()
+    bAbsent := TRUE
+    repeat idx from 0 to F_COUNT - 1
+        pName, pSfn := fixName(idx)
+        bAbsent := bAbsent AND rootAbsent(pSfn)
+    bAbsent := bAbsent AND rootAbsent(@sfTell)
+
+PRI removeOne(pName, pSfn) | status, tries, sector, ofs
+' Delete one root file through the driver, then mark deleted raw any live slot of it the root
+' still holds, label slots included. A slot so marked leaves its clusters to fsck.
+'
+' @param pName - The name deleteFile() is given
+' @param pSfn - The name's 11 stored bytes
+' @local status - A step's status
+' @local tries - Slots marked so far
+' @local sector - A slot's sector
+' @local ofs - Its offset
 
     status := sd.deleteFile(pName)
-    if status <> sd.SUCCESS and status <> sd.E_FILE_NOT_FOUND
-        debug("  fixture ", zstr_(pName), " could not be deleted: ", sdec_(status))
-    utils.requireSetup(status == sd.SUCCESS or status == sd.E_FILE_NOT_FOUND, @"SETUP: a fixture file is removable")
+    repeat tries from 1 to 4
+        status, sector, ofs := slotOfAnyKind(pSfn)
+        if status <> sd.SUCCESS
+            quit
+        if map.readEntry(sector, ofs, @entBuf) <> sd.SUCCESS
+            quit
+        BYTE[@entBuf] := NAME_DELETED
+        if map.writeSlots(sector, ofs, @entBuf, 1) <> sd.SUCCESS
+            quit
+        debug("  leftover ", zstr_(pName), " marked deleted raw; its clusters are left for fsck")
+        sd.setTestInvalidateCaches()
 
-
-PRI readByteTest(handle, position, pMsg) | bytesRead
-' Score one test that reads one byte at the handle's position: the count and the byte.
-' Call it straight after startTest().
+PRI rootAbsent(pSfn) : bAbsent | status
+' Whether the root holds no live slot of a name, label slots included.
 '
-' @param handle - File handle, already seeked to position
-' @param position - The offset the byte is read from
-' @param pMsg - Label of the byte check
+' @param pSfn - The name's 11 stored bytes
+' @returns bAbsent - TRUE when the root was read to its end and holds none
+' @local status - The scan's answer
 
-    utils.setCheckCountPerTest(2)
-    bytefill(@readBuffer, STALE_BYTE, 1)
-    utils.initGuard(@readBuffer_guard)
-    bytesRead := sd.readHandle(handle, @readBuffer, 1)
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    utils.evaluateSubValue(bytesRead, @"bytes read", 1)
-    utils.evaluateSubValue(readBuffer[0], pMsg, stampedByte(position))
+    status, _, _ := slotOfAnyKind(pSfn)
+    bAbsent := status == sd.E_FILE_NOT_FOUND
 
-
-PRI seekReadByteTest(handle, position, pMsg) | status, bytesRead
-' Score one test that seeks and reads one byte there: the seek, the count and the byte.
-' Call it straight after startTest().
+PRI slotOfAnyKind(pSfn) : status, sector, ofs | kind
+' The first live slot of a name in the root, before its end mark: a file, a directory or a
+' label.
 '
-' @param handle - File handle
-' @param position - The offset to seek to and read
-' @param pMsg - Label of the byte check
+' @param pSfn - The name's 11 stored bytes
+' @returns status - SUCCESS, E_FILE_NOT_FOUND, or the scan's own failure
+' @returns sector - The slot's sector
+' @returns ofs - Its offset
+' @local kind - A slot's kind
 
-    utils.setCheckCountPerTest(3)
-    bytefill(@readBuffer, STALE_BYTE, 1)
+    sector := 0
+    ofs := 0
+    status := map.dirOpen(map.ROOT_DIR)
+    repeat while status == sd.SUCCESS
+        status := map.dirNext(@entBuf)
+        if status <> sd.SUCCESS OR map.dirPastEnd()
+            quit
+        kind := map.entryKind(@entBuf)
+        if (kind == map.KIND_FILE OR kind == map.KIND_DIR OR kind == map.KIND_LABEL) AND map.entryNameIs(@entBuf, pSfn)
+            return sd.SUCCESS, map.dirSlotSector(), map.dirSlotOffset()
+    if status == sd.SUCCESS OR status == sd.E_END_OF_FILE
+        status := sd.E_FILE_NOT_FOUND
+
+' =================================================================================================
+' Seeks judged
+' =================================================================================================
+
+PRI seekStep(handle, idx, position) : bGood | status, told, ask, got, pData
+' Seek a handle to a position, then judge where it landed: seekHandle() SUCCESS, tellHandle()
+' the position, and a read of SPAN bytes (fewer when the size leaves fewer) returning the card's
+' bytes at those file offsets, read raw through the fixture's chain. The read moves the handle
+' on by what it returned.
+'
+' @param handle - The handle
+' @param idx - The fixture it reads
+' @param position - The position, 0 to the fixture's size
+' @returns bGood - TRUE when every check held; a failing one is printed
+' @local status - seekHandle()'s answer
+' @local told - tellHandle()'s answer
+' @local ask - The bytes the read asks for
+' @local got - readHandle()'s answer
+' @local pData - Where the bytes went
+
     status := sd.seekHandle(handle, position)
-    utils.initGuard(@readBuffer_guard)
-    bytesRead := sd.readHandle(handle, @readBuffer, 1)
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    utils.evaluateSubValue(status, @"seekHandle()", sd.SUCCESS)
-    utils.evaluateSubValue(bytesRead, @"bytes read", 1)
-    utils.evaluateSubValue(readBuffer[0], pMsg, stampedByte(position))
+    told := sd.tellHandle(handle)
+    ask := SPAN <# (fxSize[idx] - position)
+    got, pData := readInto(handle, ask)
+    bGood := status == sd.SUCCESS AND told == position AND got == ask
+    if bGood AND ask > 0
+        bGood := cardSame(pData, got, idx, position)
+    ifnot bGood
+        debug("  seek to ", udec_(position), ": seekHandle() ", sdec_(status), ", tellHandle() ", sdec_(told), ", readHandle(", udec_(ask), ") ", sdec_(got))
 
-
-PRI testSeekPosition(handle, position) | status, bytesRead, expectedByte
-' Helper to test seek to a position and verify content: scores three sub-checks
+PRI readStep(handle, idx, position, count) : bGood | got, pData, told
+' A read of count bytes from the handle's position, judged: the whole count returned, the card's
+' bytes at those file offsets (raw), and tellHandle() after it at the position plus the count.
 '
-' @param handle - file handle to seek/read on
-' @param position - file position to seek to and verify
+' @param handle - The handle
+' @param idx - The fixture it reads
+' @param position - The handle's position, below the size
+' @param count - Bytes to read, 1 to READ_MAX, all below the size
+' @returns bGood - TRUE when every check held; a failing one is printed
+' @local got - readHandle()'s answer
+' @local pData - Where the bytes went
+' @local told - tellHandle() after the read
+
+    got, pData := readInto(handle, count)
+    told := sd.tellHandle(handle)
+    bGood := got == count AND told == position + count
+    if bGood
+        bGood := cardSame(pData, got, idx, position)
+    ifnot bGood
+        debug("  read of ", udec_(count), " at ", udec_(position), ": readHandle() ", sdec_(got), ", tellHandle() after it ", sdec_(told))
+
+PRI refused(handle, position, expected, heldAt) : bGood | status, told
+' A seek that must be refused: its answer, and tellHandle() still at the position held.
+'
+' @param handle - The handle
+' @param position - The position sought; unsigned
+' @param expected - The answer it must give
+' @param heldAt - The position the handle holds
+' @returns bGood - TRUE when both held; a failing one is printed
+' @local status - seekHandle()'s answer
+' @local told - tellHandle()'s answer
 
     status := sd.seekHandle(handle, position)
-    expectedByte := stampedByte(position)
-    bytefill(@readBuffer, STALE_BYTE, 1)
-    utils.initGuard(@readBuffer_guard)
-    bytesRead := sd.readHandle(handle, @readBuffer, 1)
-    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    utils.evaluateSubValue(status, @"seekHandle()", sd.SUCCESS)
-    utils.evaluateSubValue(bytesRead, @"bytes read", 1)
-    utils.evaluateSubValue(readBuffer[0], @"byte value", expectedByte)
-    debug("  Position ", udec_(position), ": expected ", uhex_(expectedByte), " got ", uhex_(readBuffer[0]))
+    told := sd.tellHandle(handle)
+    bGood := status == expected AND told == heldAt
+    ifnot bGood
+        debug("  seek to ", uhex_long_(position), ": seekHandle() ", sdec_(status), ", tellHandle() ", uhex_long_(told), ", held at ", uhex_long_(heldAt))
+
+PRI cycleStep(handle, position, size) : bGood | status, told, ask, got, pData
+' A seek in SKMULTI.BIN while its first cluster links to itself: seekHandle() SUCCESS,
+' tellHandle() the position and no error, and a read of SPAN bytes (fewer when the size leaves
+' fewer) returning the first cluster's bytes at the same offsets within a cluster, read raw.
+'
+' @param handle - The handle
+' @param position - The position; unsigned, at most the size
+' @param size - The size the handle holds
+' @returns bGood - TRUE when every check held; a failing one is printed
+' @local status - seekHandle()'s answer
+' @local told - tellHandle()'s answer
+' @local ask - The bytes the read asks for
+' @local got - readHandle()'s answer
+' @local pData - Where the bytes went
+
+    status := sd.seekHandle(handle, position)
+    told := sd.tellHandle(handle)
+    ask := SPAN
+    if size - position +< SPAN
+        ask := size - position
+    got, pData := readInto(handle, ask)
+    bGood := status == sd.SUCCESS AND told == position AND NOT sd.isHandleError(told) AND got == ask
+    if bGood AND ask > 0
+        bGood := cycleSame(pData, got, position)
+    ifnot bGood
+        debug("  seek to ", uhex_long_(position), " in the cycle: seekHandle() ", sdec_(status), ", tellHandle() ", uhex_long_(told), ", readHandle(", udec_(ask), ") ", sdec_(got))
+
+PRI cycleSame(pData, count, position) : bSame | idx, inClus, sector, held
+' Whether bytes read at a file position of SKMULTI.BIN, its first cluster linked to itself, are
+' the first cluster's bytes at the same offsets within a cluster, read raw from that cluster.
+'
+' @param pData - The bytes
+' @param count - How many, 1 or more
+' @param position - The file position of the first; unsigned
+' @returns bSame - TRUE when every byte matches
+' @local idx - Byte
+' @local inClus - Its offset within a cluster
+' @local sector - The first cluster's sector that holds it
+' @local held - The sector ioBuf holds, or -1
+
+    bSame := FALSE
+    if count < 1
+        return
+    held := -1
+    repeat idx from 0 to count - 1
+        inClus := (position + idx) +// clusBytes
+        sector := map.clusterSector(fxClus[F_MULTI]) + (inClus >> SECTOR_SHIFT)
+        if sector <> held
+            if sd.readSectorRaw(sector, @ioBuf) <> sd.SUCCESS
+                return
+            held := sector
+        if BYTE[pData][idx] <> BYTE[@ioBuf][inClus & (SECTOR_BYTES - 1)]
+            debug("  read at ", uhex_long_(position), ": byte ", udec_(idx), " is not the first cluster's byte at ", udec_(inClus))
+            return
+    bSame := TRUE
+
+PRI eofIs(handle, bWant) : bOk | bEof, why
+' eofHandle() of a handle, with ERROR() after it.
+'
+' @param handle - The handle
+' @param bWant - TRUE or FALSE
+' @returns bOk - TRUE when eofHandle() answered bWant and ERROR() SUCCESS
+' @local bEof - eofHandle()'s answer
+' @local why - ERROR() after it
+
+    bEof := sd.eofHandle(handle)
+    why := sd.ERROR()
+    bOk := (bEof <> 0) == (bWant <> 0) AND why == sd.SUCCESS
+    ifnot bOk
+        debug("  eofHandle() ", sdec_(bEof), ", ERROR() ", sdec_(why))
+
+' =================================================================================================
+' Snapshots, reads and plants
+' =================================================================================================
+
+PRI snapFor(firstIdx, secondIdx) | status, fsiSec
+' After a sync(), take the snapshot a test's calls are judged by: FSInfo, each FAT's first sector,
+' the root's chain, and the chains of up to two fixtures with the FAT sectors of their cells.
+'
+' @param firstIdx - A fixture, or -1
+' @param secondIdx - Another, or -1
+' @local status - A step's status
+' @local fsiSec - The FSInfo sector
+
+    bSnapReady := FALSE
+    status := sd.sync()
+    if status <> sd.SUCCESS
+        return
+    map.snapInit(@snapTab, SNAP_CAP)
+    fsiSec := map.fsInfoSector()
+    if fsiSec <> -1
+        status := map.snapAdd(@snapTab, fsiSec, 1)
+    if status == sd.SUCCESS
+        status := map.snapAdd(@snapTab, map.fatStart(0), 1)
+    if status == sd.SUCCESS
+        status := map.snapAdd(@snapTab, map.fatStart(1), 1)
+    if status == sd.SUCCESS
+        status := map.snapAddDirectory(@snapTab, map.ROOT_DIR)
+    if status == sd.SUCCESS AND firstIdx >= 0
+        status := snapFile(firstIdx)
+    if status == sd.SUCCESS AND secondIdx >= 0
+        status := snapFile(secondIdx)
+    bSnapReady := status == sd.SUCCESS
+    ifnot bSnapReady
+        debug("  snapshot not taken: ", sdec_(status))
+
+PRI snapFile(idx) : status | chainIdx, clus
+' Add a fixture's clusters, as confirmed, and the FAT sectors of their cells. An empty file has
+' none.
+'
+' @param idx - The fixture
+' @returns status - As the oracle's snapAdd()
+' @local chainIdx - Its index in the chain
+' @local clus - The cluster
+
+    status := sd.SUCCESS
+    if fxLen[idx] == 0
+        return
+    repeat chainIdx from 0 to fxLen[idx] - 1
+        clus := fxChain[idx * CHAIN_MAX + chainIdx]
+        status := map.snapAddCluster(@snapTab, clus)
+        if status == sd.SUCCESS
+            status := map.snapAddFat(@snapTab, clus, clus)
+        if status <> sd.SUCCESS
+            quit
+
+PRI snapCheck() : nUnexpected | nChanged, status, first
+' Read the snapshot again: the sectors that changed. No sector may.
+'
+' @returns nUnexpected - Sectors that differ; map.SNAP_COUNT_UNKNOWN when the snapshot was not taken or could not be read
+' @local nChanged - The recheck's count
+' @local status - A step's status
+' @local first - The first sector that differs
+
+    nUnexpected := map.SNAP_COUNT_UNKNOWN
+    ifnot bSnapReady
+        return
+    nChanged, status := map.snapRecheck(@snapTab)
+    if status == sd.SUCCESS
+        status, nUnexpected, first := map.snapUnexpected(@snapTab, @allowList, 0)
+    if nUnexpected <> 0
+        debug("  snapshot: ", udec_(nUnexpected), " sector(s) changed, the first ", sdec_(first), " (status ", sdec_(status), ")")
+
+PRI scoreSnap()
+' Score, as one sub-check, that no sector of the snapshot changed.
+
+    utils.evaluateSubValue(snapCheck(), @"sectors changed on the card: none (raw snapshot)", 0)
+
+PRI scoreSnapInto()
+' Read the snapshot again before a plant is put back, keeping the count for scoreHeldSnap().
+
+    heldUnexpected := snapCheck()
+
+PRI scoreHeldSnap()
+' Score the count scoreSnapInto() kept.
+
+    utils.evaluateSubValue(heldUnexpected, @"sectors changed on the card: none (raw snapshot)", 0)
+
+PRI readInto(handle, count) : got, pData
+' One readHandle() into the end of rdArea, so the guard after it sits at exactly count bytes, the
+' destination filled with STALE_BYTE first.
+'
+' @param handle - The handle
+' @param count - Bytes to ask for, 0 to READ_MAX
+' @returns got - readHandle()'s answer
+' @returns pData - Where the bytes went
+
+    count := 0 #> count <# READ_MAX
+    pData := @rdArea + READ_MAX - count
+    bytefill(pData, STALE_BYTE, count)
+    utils.initGuard(@rdGuard)
+    got := sd.readHandle(handle, pData, count)
+    utils.checkGuard(@rdGuard, @"read destination guard")
+
+PRI cardSame(pData, count, idx, position) : bSame | got, status, at
+' Whether bytes a read returned are the card's at the same file offsets, read raw through the
+' fixture's chain as FAT1 holds it.
+'
+' @param pData - The bytes
+' @param count - How many, 1 to READ_MAX
+' @param idx - The fixture
+' @param position - The file offset of the first
+' @returns bSame - TRUE when all count bytes are equal
+' @local got - Bytes the oracle read
+' @local status - Its status
+' @local at - The first byte that differs
+
+    bSame := FALSE
+    if count < 1
+        return
+    got, status := map.readFileBytes(fxClus[idx], position, @rawBuf, count)
+    if status == sd.SUCCESS AND got == count
+        bSame := utils.bytesEqual(pData, @rawBuf, count)
+    ifnot bSame
+        at := 0
+        if status == sd.SUCCESS
+            repeat at from 0 to count - 1
+                if BYTE[pData][at] <> BYTE[@rawBuf][at]
+                    quit
+        debug("  read at file offset ", udec_(position), ", ", udec_(count), " bytes: raw read ", sdec_(status), ", first difference at byte ", udec_(at), ": read ", uhex_byte_(BYTE[pData][at]), ", card ", uhex_byte_(BYTE[@rawBuf][at]))
+
+PRI plantReady() : bReady
+' Whether every earlier plant was put back: a later plant would otherwise take a damaged
+' fixture for the one confirmed.
+'
+' @returns bReady - TRUE when none failed; FALSE is a scored setup failure
+
+    bReady := utils.requireSetup(NOT bDamage, @"SETUP: every earlier plant was put back")
+
+PRI plant(sector, ofs, sizeValue) : bOk | status
+' Plant an entry's DIR_FileSize raw, keeping the slot as first found for unplant(), read it back,
+' and make the driver read it again.
+'
+' @param sector - The slot's sector
+' @param ofs - Its offset
+' @param sizeValue - The size
+' @returns bOk - TRUE when it was written and reads back
+' @local status - A step's status
+
+    bOk := FALSE
+    if plantSec == -1
+        if map.readEntry(sector, ofs, @plantSave) <> sd.SUCCESS
+            return
+        plantSec := sector
+        plantOfs := ofs
+    if map.readEntry(sector, ofs, @entBuf) <> sd.SUCCESS
+        return
+    utils.wr32(@entBuf, map.DE_FILE_SIZE, sizeValue)
+    bytemove(@ioBuf, @entBuf, ENTRY_BYTES)
+    status := map.writeSlots(sector, ofs, @entBuf, 1)
+    sd.setTestInvalidateCaches()
+    if status == sd.SUCCESS
+        status := map.readEntry(sector, ofs, @entBuf)
+    bOk := status == sd.SUCCESS AND utils.bytesEqual(@entBuf, @ioBuf, ENTRY_BYTES)
+
+PRI plantLink(clus, value) : bOk | sector, cellIdx, cell, status
+' Plant the low 28 bits of a cluster's FAT1 cell raw, keeping its high 4 and the sector as found
+' for unplant(), read it back, and make the driver read it again. FAT2 is left as it is.
+'
+' @param clus - The cluster
+' @param value - The link
+' @returns bOk - TRUE when it was written and reads back
+' @local sector - The FAT1 sector of its cell
+' @local cellIdx - The cell's index in it
+' @local cell - The cell read back
+' @local status - A step's status
+
+    bOk := FALSE
+    sector := map.fatStart(0) + (clus >> map.CELL_SHIFT)
+    cellIdx := clus & (map.CELLS_PER_SECTOR - 1)
+    if cellSec == -1
+        if sd.readSectorRaw(sector, @cellSave) <> sd.SUCCESS
+            return
+        cellSec := sector
+    bytemove(@ioBuf, @cellSave, SECTOR_BYTES)
+    ioBuf[cellIdx] := (ioBuf[cellIdx] & !map.CELL_MASK) | (value & map.CELL_MASK)
+    status := sd.writeSectorRaw(sector, @ioBuf)
+    sd.setTestInvalidateCaches()
+    if status == sd.SUCCESS
+        cell, status := map.fatCell(0, clus)
+        bOk := status == sd.SUCCESS AND (cell & map.CELL_MASK) == (value & map.CELL_MASK)
+
+PRI unplant() : bOk | status
+' Put back what plant() and plantLink() changed, read it back, and make the driver read it
+' again. A put-back that fails stops every later plant.
+'
+' @returns bOk - TRUE when each planted slot and sector holds what it held before, or nothing was planted
+' @local status - A step's status
+
+    bOk := TRUE
+    if cellSec <> -1
+        status := sd.writeSectorRaw(cellSec, @cellSave)
+        if status == sd.SUCCESS
+            status := sd.readSectorRaw(cellSec, @ioBuf)
+        ifnot status == sd.SUCCESS AND utils.bytesEqual(@ioBuf, @cellSave, SECTOR_BYTES)
+            bOk := FALSE
+        cellSec := -1
+    if plantSec <> -1
+        status := map.writeSlots(plantSec, plantOfs, @plantSave, 1)
+        if status == sd.SUCCESS
+            status := map.readEntry(plantSec, plantOfs, @entBuf)
+        ifnot status == sd.SUCCESS AND utils.bytesEqual(@entBuf, @plantSave, ENTRY_BYTES)
+            bOk := FALSE
+        plantSec := -1
+    sd.setTestInvalidateCaches()
+    ifnot bOk
+        bDamage := TRUE
+
+PRI markCleared() : bCleared | copyIdx, cell, status
+' In raw mode after an unmount: whether FAT[1]'s clean-shutdown bit, the specification's
+' ClnShutBitMask, reads clear in both FATs, read through the oracle.
+'
+' @returns bCleared - TRUE when both reads succeeded and both bits are clear
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+' @local cell - FAT[1] as the card holds it
+' @local status - The oracle's status
+
+    bCleared := TRUE
+    repeat copyIdx from 0 to 1
+        cell, status := map.fatFlags(copyIdx)
+        bCleared := bCleared AND status == sd.SUCCESS AND (cell & CLEAN_SHUTDOWN_BIT) == 0
+
+PRI plantFat1Clean() : bOk | copyIdx, cell, status
+' In raw mode: set FAT[1]'s clean-shutdown and no-disk-error bits in the first sector of both
+' FATs, each read raw, changed in that one long and written back, then read back through the
+' oracle. A mount then trusts FSInfo's free count, and the unmount's verdict is the session's
+' own.
+'
+' @returns bOk - TRUE when every read and write succeeded and both cells read back with both bits set
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+' @local cell - FAT[1] read back
+' @local status - A step's status
+
+    bOk := TRUE
+    repeat copyIdx from 0 to 1
+        if bOk
+            bOk := sd.readSectorRaw(fat1Sec[copyIdx], @ioBuf) == sd.SUCCESS
+        if bOk
+            ioBuf[FAT1_CELL] |= CLEAN_SHUTDOWN_BIT | NO_DISK_ERROR_BIT
+            bOk := sd.writeSectorRaw(fat1Sec[copyIdx], @ioBuf) == sd.SUCCESS
+        if bOk
+            cell, status := map.fatFlags(copyIdx)
+            bOk := status == sd.SUCCESS AND (cell & (CLEAN_SHUTDOWN_BIT | NO_DISK_ERROR_BIT)) == (CLEAN_SHUTDOWN_BIT | NO_DISK_ERROR_BIT)
+
+PRI toRaw() : bOk | status
+' End the mounted session and put the card in raw mode.
+'
+' @returns bOk - TRUE when the unmount returned SUCCESS and initCardOnly() put the card in raw mode
+' @local status - unmount()'s status
+
+    status := sd.unmount()
+    bOk := status == sd.SUCCESS AND sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    ifnot bOk
+        debug("  to raw mode: unmount() ", sdec_(status))
+
+PRI toMounted() : bOk
+' End the raw session and mount the volume.
+'
+' @returns bOk - TRUE when the mount returned SUCCESS
+
+    sd.unmount()
+    bOk := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+
+PRI snapFits(firstIdx, secondIdx) : bFits | rows
+' Whether the snapshot snapFor() would take with these arguments fits SNAP_CAP rows. When it
+' does not, the open test is marked NOT RUN with the reason: the card's root is longer than the
+' table holds.
+'
+' @param firstIdx - A fixture, or -1
+' @param secondIdx - Another, or -1
+' @returns bFits - TRUE when the rows fit
+' @local rows - The rows the snapshot needs, or SNAP_CAP + 1 when the root's chain could not be walked
+
+    rows := 3 + rootRows() + fileRows(firstIdx) + fileRows(secondIdx)
+    bFits := rows +<= SNAP_CAP
+    ifnot bFits
+        debug("  snapshot needs ", udec_(rows), " rows, SNAP_CAP is ", udec_(SNAP_CAP))
+        utils.recordNotRun(@"the snapshot of the root and the chains this test reads needs more rows than SNAP_CAP: the card's root is too long")
+
+PRI rootRows() : rows | length, status
+' The snapshot rows of the root's chain: every sector of every cluster.
+'
+' @returns rows - The rows; SNAP_CAP + 1 when the chain could not be walked
+' @local length - Clusters in it
+' @local status - The walk's status
+
+    length, _, status := map.chainWalk(map.rootCluster(), 0, 0)
+    rows := SNAP_CAP + 1
+    if status == sd.SUCCESS
+        rows := length * map.secPerClus()
+
+PRI fileRows(idx) : rows
+' The snapshot rows of a fixture: every sector of its chain, and one FAT sector in each FAT per
+' cluster.
+'
+' @param idx - The fixture, or -1
+' @returns rows - The rows; 0 for -1
+'
+' The root's walk and this count read the chain as confirmed, so a plant made before the
+' snapshot does not change them.
+
+    rows := 0
+    if idx >= 0
+        rows := fxLen[idx] * (map.secPerClus() + 2)
+
+PRI saveFat1() | copyIdx
+' Keep FAT[1] of each FAT, read raw before the suite's first write, and the sector it is in, for
+' restoreFat1(). Leaves bFat1Found FALSE when a read fails; nothing is then restored.
+'
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+
+    bFat1Found := TRUE
+    repeat copyIdx from 0 to 1
+        fat1Sec[copyIdx] := map.fatStart(copyIdx)
+        if sd.readSectorRaw(fat1Sec[copyIdx], @ioBuf) == sd.SUCCESS
+            fat1Found[copyIdx] := ioBuf[FAT1_CELL]
+        else
+            bFat1Found := FALSE
+
+PRI restoreFat1() : bRestored | copyIdx
+' Write FAT[1] back in each FAT as saveFat1() found it, by a raw read-modify-write of each FAT's
+' first sector, in raw mode after the last unmount, then read each back.
+'
+' @returns bRestored - TRUE when both FATs read back FAT[1] as found
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+
+    bRestored := TRUE
+    repeat copyIdx from 0 to 1
+        if sd.readSectorRaw(fat1Sec[copyIdx], @ioBuf) <> sd.SUCCESS
+            bRestored := FALSE
+        elseif ioBuf[FAT1_CELL] <> fat1Found[copyIdx]
+            ioBuf[FAT1_CELL] := fat1Found[copyIdx]
+            if sd.writeSectorRaw(fat1Sec[copyIdx], @ioBuf) <> sd.SUCCESS
+                bRestored := FALSE
+        if bRestored
+            bRestored := sd.readSectorRaw(fat1Sec[copyIdx], @ioBuf) == sd.SUCCESS AND ioBuf[FAT1_CELL] == fat1Found[copyIdx]
+
+' =================================================================================================
+' Names
+' =================================================================================================
+
+PRI fixName(idx) : pName, pSfn
+' A fixture's name, as given to the driver, and as its entry stores it.
+'
+' @param idx - The fixture
+' @returns pName - The name
+' @returns pSfn - Its 11 stored bytes
+
+    case idx
+        F_MULTI:
+            pName, pSfn := @nmMulti, @sfMulti
+        F_WHOLE:
+            pName, pSfn := @nmWhole, @sfWhole
+        F_SMALL:
+            pName, pSfn := @nmSmall, @sfSmall
+        other:
+            pName, pSfn := @nmEmpty, @sfEmpty
+
+PRI saltOf(idx) : salt
+' A fixture's pattern salt.
+'
+' @param idx - The fixture
+' @returns salt - Its own value
+
+    salt := SALT_BASE + idx
 
 con { license }
 
