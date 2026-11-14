@@ -910,7 +910,13 @@ SUITES+=(
     # observer's own 600 s limit. The suite prints each cap open's elapsed time ("CAP case").
     "SD_RT_file_write_tests.spin2:540"
     "SD_RT_read_write_tests.spin2:180"
-    "SD_RT_fatchain_tests.spin2:240"            # 4 freeSpace() scans plus a raw read of every FAT sector: 60-80 s measured on the 8 GB and 64 GB cards
+    # The FAT-maintenance silo, estimated, not yet measured. No whole-FAT scan (one raw count only
+    # when an earlier run's FSInfo plant is found). About 25 mount cycles at up to 1.5 s each: 40 s.
+    # About 70 delete and allocation cases, each a sync() and a CRC snapshot of the chain's FAT
+    # sectors, FSInfo and the root read twice (about 150 raw reads each at 64 sectors per cluster):
+    # 30 s. Three builds of a four-cluster file, a directory cluster filled and cleared raw, and the
+    # oracle's self-check: 15 s. About 85 s in all on the 64 GB card; 240 s is nearly three times that.
+    "SD_RT_fatchain_tests.spin2:240"
     "SD_RT_multihandle_tests.spin2:480"         # a 2 GB file built from metadata: at 4 KB clusters its reserve, seeks and delete walk ~4_096 FAT sectors each; ~101 s measured on the 64 GB card, ~250 s on the 8 GB
 )
 
@@ -918,7 +924,7 @@ SUITES+=(
 SUITES+=(
     "SD_RT_seek_tests.spin2:120"
     # The volume silo, estimated, not yet measured. Four whole-FAT freeSpace() scans and one raw
-    # read of every FAT1 sector: the same FAT work the fatchain suite measured at 60-80 s on the
+    # read of every FAT1 sector: four such scans and a FAT read were measured at 60-80 s on the
     # 8 GB and 64 GB cards, so 80 s. About 40 mount cycles, each an unmount, an initCardOnly() and a
     # mount, at up to 1.5 s each: 60 s. A CRC snapshot of the reserved area, both FATs' first
     # sectors and the root, read twice in each of about 40 label tests (about 260 raw reads each at
