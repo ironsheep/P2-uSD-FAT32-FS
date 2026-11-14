@@ -521,7 +521,7 @@ CON ' error codes
   E_FILE_NOT_OPEN          = -45                                              ' RESERVED -- never produced; the driver reports E_INVALID_HANDLE for a closed handle
   E_END_OF_FILE            = -46                                              ' Read past end of file
   E_FILE_OPEN              = -47                                              ' File has an open handle, or a directory has a directory handle open (delete, rename or move refused; close it first), or a directory is a running cog's current directory (delete refused; change directory first). Checked before E_DIR_NOT_EMPTY
-  E_FILE_PROTECTED         = -48                                              ' Entry is read-only, hidden, system or a volume label -- it EXISTS and the delete, or the open for writing, compaction, rename or move of a read-only file, was refused. Distinct from E_FILE_NOT_FOUND, which means it is not there at all
+  E_FILE_PROTECTED         = -48                                              ' Entry is read-only, hidden or system -- it EXISTS and the delete, or the open for writing, compaction, rename or move of a read-only file, was refused. A volume label is never reported with this code: no name finds it, so its name returns E_FILE_NOT_FOUND. Distinct from E_FILE_NOT_FOUND, which means it is not there at all
   E_DIR_FULL               = -49                                              ' Directory has no free entry slot and is at its size limit (65,536 entries), so it cannot grow -- the PATH IS VALID, there is simply nowhere to put the new entry. A full directory below the limit grows instead; one that needs a cluster the volume lacks returns E_DISK_FULL. Distinct from E_FILE_NOT_FOUND, which means the path itself was not found
   E_FILE_TOO_LARGE         = -50                                              ' The file would pass MAX_FILE_SIZE: a write stopped at the cap, an entry whose size is above the cap was refused at open, or createFileContiguous() was asked for more than the cap
   E_DISK_FULL              = -60                                              ' No free clusters: a write or a new directory needs one, or a full directory needs one to grow into. Freeing space cures it
@@ -2553,7 +2553,9 @@ PUB openFileRead(p_path) : handle
 '' @returns handle - Non-negative file handle on success, negative error code on failure
 ''                   (E_NOT_MOUNTED, E_FILE_NOT_FOUND, E_NOT_A_FILE for a directory,
 ''                   E_FILE_TOO_LARGE, E_TOO_MANY_FILES, E_BAD_CHAIN, or a card-level code
-''                   when a directory sector could not be read). Treat the value as opaque:
+''                   when a directory sector could not be read). A directory entry on the path,
+''                   other than "..", that names cluster 0 or a cluster the volume lacks is
+''                   refused with E_BAD_CHAIN. Treat the value as opaque:
 ''                   only its sign is meaningful
 
   handle := send_command(CMD_OPEN_READ, p_path, 0, 0, 0)
@@ -2968,7 +2970,9 @@ PUB fileSizeHandle(handle) : size
 ''
 '' @param handle - Valid file handle
 '' @returns size - File size in bytes (unsigned), or an error code from -1 to -255
-''                 (see isHandleError())
+''                 (see isHandleError()). A closed, stale or never-issued handle returns
+''                 E_INVALID_HANDLE (-91); a directory handle returns E_WRONG_HANDLE_KIND (-93).
+''                 Either way ERROR() is set to the same code.
 
   size := send_command(CMD_FILESIZE_H, handle, 0, 0, 0)
   if size == SUCCESS
@@ -3192,7 +3196,7 @@ PUB newDirectory(name_ptr) : status
 '' space, a name longer than 8.3 (more than 8 characters before the dot, more than 3 after it,
 '' a second dot) and a name with a character below $20 or one of $22 $2A $2B $2C $2F $3A-$3F
 '' $5B-$5D $7C. The name is refused whole, never shortened to fit. Lower case is accepted and
-'' stored upper case.
+'' stored upper case. A first character of $E5 is stored as $05, so the entry does not read as free.
 ''
 '' The new directory's "." and ".." entries are written first and read back; the entry in the
 '' parent is written and read back too, and a read-back that differs from what was written
@@ -3372,6 +3376,10 @@ PUB rename(old_name, new_name) : status
 '' byte as it was, as the specification requires, so a file another system marked for lower-case
 '' display on Windows (bits 3 and 4) shows its new name in lower case too.
 ''
+'' A renamed file (not a directory) has the archive attribute set; a directory's attribute byte
+'' is kept as it was. The new name is stored in upper case, and a first character of $E5 is
+'' stored as $05, as every new entry stores it.
+''
 '' An old_name whose last component is "." or ".." also returns E_INVALID_PARAM and changes
 '' nothing: those are the entries a directory keeps for itself and its parent. An old_name
 '' ending in "./" or "../" is refused as deleteFile() refuses it.
@@ -3390,7 +3398,9 @@ PUB moveFile(name_ptr, dest_folder) : status
 '' Move file to another directory (multi-cog safe).
 ''
 '' FILES ONLY. A directory is never moved: a name_ptr that names a directory returns
-'' E_FILE_NOT_FOUND, and the directory is left where it is.
+'' E_FILE_NOT_FOUND, and the directory is left where it is. A hidden, system or volume-label
+'' source is reported the same way, as E_FILE_NOT_FOUND, and is left where it is. The caller's
+'' working directory is left where it was on every exit.
 ''
 '' A file any handle has open, for reading or writing, is refused with E_FILE_OPEN (-47),
 '' as deleteFile() refuses it, and is left where it is. Close the handle first.
@@ -11146,9 +11156,10 @@ PRI do_delete(name_ptr) : status | wr_status, rd_status, lfn_status, dir_first_s
 ' found by), and marking one deleted would cut the directory off from its parent.
 '
 ' @param name_ptr - Pointer to null-terminated filename string
-' @returns status - SUCCESS on success, E_FILE_NOT_FOUND if not found,
+' @returns status - SUCCESS on success, E_FILE_NOT_FOUND if not found (the volume label
+'                   included: no name finds it),
 '                   E_INVALID_PARAM if the last component is "." or "..",
-'                   E_FILE_PROTECTED if it exists but is read-only/hidden/system/volume,
+'                   E_FILE_PROTECTED if it exists but is read-only, hidden or system,
 '                   E_FILE_OPEN if a handle still references the file or a directory
 '                   handle has the directory open or a cog's working directory is it,
 '                   E_DIR_NOT_EMPTY if a directory still has entries, the read's own code
@@ -20643,7 +20654,7 @@ PRI do_set_entry_size(p_path, size) : status | dir_sec, wr_status, rd_status
     status := (search_io_status < 0) ? search_io_status : E_FILE_NOT_FOUND
   elseif attributes() & ATTR_DIRECTORY
     status := E_NOT_A_FILE
-  elseif attributes() & ATTR_LFN                        ' read-only, hidden, system or volume label
+  elseif attributes() & ATTR_LFN                        ' read-only, hidden or system (a volume label is never found by name)
     status := E_FILE_PROTECTED
   elseif isFileOpen(entry_sector, entry_offset)
     status := E_FILE_OPEN                               ' An open handle's next sync would write its own size over this one
