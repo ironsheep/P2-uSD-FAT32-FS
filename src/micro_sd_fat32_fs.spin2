@@ -521,9 +521,9 @@ CON ' error codes
   E_END_OF_FILE            = -46                                              ' Read past end of file
   E_FILE_OPEN              = -47                                              ' File has an open handle, or a directory has a directory handle open (delete, rename or move refused; close it first), or a directory is a running cog's current directory (delete refused; change directory first). Checked before E_DIR_NOT_EMPTY
   E_FILE_PROTECTED         = -48                                              ' Entry is read-only, hidden, system or a volume label -- it EXISTS and the delete, or the open for writing, compaction, rename or move of a read-only file, was refused. Distinct from E_FILE_NOT_FOUND, which means it is not there at all
-  E_DIR_FULL               = -49                                              ' Directory has no free entry slot and its cluster chain has ended -- the PATH IS VALID, there is simply nowhere to put the new entry. Distinct from E_FILE_NOT_FOUND, which means the path itself was not found
+  E_DIR_FULL               = -49                                              ' Directory has no free entry slot and is at its size limit (65,536 entries), so it cannot grow -- the PATH IS VALID, there is simply nowhere to put the new entry. A full directory below the limit grows instead; one that needs a cluster the volume lacks returns E_DISK_FULL. Distinct from E_FILE_NOT_FOUND, which means the path itself was not found
   E_FILE_TOO_LARGE         = -50                                              ' The file would pass MAX_FILE_SIZE: a write stopped at the cap, an entry whose size is above the cap was refused at open, or createFileContiguous() was asked for more than the cap
-  E_DISK_FULL              = -60                                              ' No free clusters
+  E_DISK_FULL              = -60                                              ' No free clusters: a write or a new directory needs one, or a full directory needs one to grow into. Freeing space cures it
 #ifdef SD_INCLUDE_DEFRAG
   E_NO_CONTIGUOUS_SPACE    = -61                                              ' No contiguous run of sufficient length
   E_FILE_OPEN_FOR_COMPACT  = -62                                              ' File is open (cannot compact while open)
@@ -1688,7 +1688,7 @@ DAT  ' ---- Singleton Control ----
         cmd13_check_override                    LONG    0                        ' 0 = follow probe, +1 = force check, -1 = force skip
         cmd23_support_override                  LONG    0                        ' 0 = follow probe, +1 = force the CMD23 path on, -1 = force it off. The CMD23 branch is unreachable on a card whose SCR does not advertise it
 #endif
-        card_erase_block_sectors                LONG    128                      ' Erase block size in sectors (from CSD SECTOR_SIZE+1; default 128 = SDHC)
+        card_erase_block_sectors                LONG    128                      ' CSD SECTOR_SIZE+1 in sectors (the span debugEraseBlock() erases; not an erase block on SDHC/SDXC, where the field is fixed; default 128)
 
         ' PER-COG ERROR STORAGE (for thread-safe error reporting)
         last_error                              LONG    0[8]                     ' One slot per possible cog
@@ -2532,7 +2532,15 @@ PUB createFileNew(p_path) : handle
 '' later. The create itself takes no cluster for the file, so a full volume reports E_DISK_FULL
 '' from the first write. The one space a create can take is a cluster for the directory itself:
 '' when the new entry fills the last free slot of the directory, the directory grows by one
-'' zeroed cluster (if the volume has none free the create still succeeds).
+'' zeroed cluster (if the volume has none free, or the directory is at its size limit, the
+'' create still succeeds and the entry takes that last slot). A directory with no free slot
+'' left (one filled earlier because it could not grow, or filled by a PC) grows when a create
+'' needs the room, and the entry takes the first slot of the new cluster. The directory
+'' cannot grow past 65,536 entries (2 MiB): a create into a full directory at that size returns
+'' E_DIR_FULL. A full directory on a volume with no free cluster returns E_DISK_FULL, which
+'' freeing space cures. A create refused for either writes nothing; one that fails after the
+'' directory grew (the entry's own write failing) leaves the directory one empty, zeroed
+'' cluster longer, with a valid chain that the next create there uses.
 ''
 '' With no volume mounted -- no worker running, after unmount(), or in the raw mode
 '' initCardOnly() leaves -- the call returns E_NOT_MOUNTED and creates nothing.
@@ -2540,8 +2548,9 @@ PUB createFileNew(p_path) : handle
 '' @param p_path - Pointer to null-terminated path string
 '' @returns handle - Non-negative file handle on success, negative error code on failure
 ''                   (E_NOT_MOUNTED, E_INVALID_PARAM, E_FILE_EXISTS, E_TOO_MANY_FILES,
-''                   E_DIR_FULL for a full directory, E_FILE_NOT_FOUND for a path that does
-''                   not resolve, E_BAD_CHAIN for a cyclic directory chain, E_ASYNC_BUSY when
+''                   E_DIR_FULL when the directory is full and at its size limit,
+''                   E_DISK_FULL when the full directory needs a cluster and the volume has
+''                   none, E_FILE_NOT_FOUND for a path that does not resolve, E_BAD_CHAIN for a cyclic directory chain, E_ASYNC_BUSY when
 ''                   the calling cog's own async operation is in flight (a build with
 ''                   SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the worker's stack guard was
 ''                   found overwritten after the command, or a card-level code from the
@@ -2994,12 +3003,19 @@ PUB newDirectory(name_ptr) : status
 '' parent is written and read back too, and a read-back that differs from what was written
 '' returns E_IO_ERROR.
 ''
+'' A parent with no free slot grows by a cluster first. The directory's own cluster is taken
+'' after that, so a call that returns E_DISK_FULL for it, or fails on a later write, leaves
+'' the parent one empty, zeroed cluster longer; its chain is valid and the next create there
+'' uses the cluster. A call refused because the parent could not grow writes nothing.
+''
 '' @param name_ptr - Pointer to null-terminated directory name string
 '' @returns status - SUCCESS (0) on success, negative error code on failure
 ''                   (E_NOT_MOUNTED, E_INVALID_PARAM for a name that is not a file name,
-''                   E_FILE_EXISTS, E_DIR_FULL when the parent has no free slot,
+''                   E_FILE_EXISTS, E_DIR_FULL when the parent has no free slot and is at its
+''                   size limit (a full parent below it grows),
 ''                   E_FILE_NOT_FOUND when the path to the parent does not resolve,
-''                   E_DISK_FULL when the volume has no free cluster for the directory,
+''                   E_DISK_FULL when the volume has no free cluster for the directory, or
+''                   for the parent's growth when the parent has no free slot,
 ''                   E_BAD_CHAIN for a cyclic parent chain, E_IO_ERROR for a read-back
 ''                   mismatch, or a card-level code)
 
@@ -3171,12 +3187,18 @@ PUB moveFile(name_ptr, dest_folder) : status
 ''
 '' A name_ptr whose last component is "." or ".." returns E_INVALID_PARAM and moves nothing.
 ''
+'' A destination with no free slot grows by a cluster, as for createFileNew(), and the moved
+'' entry takes the first slot of it. The growth comes before the source entry is marked
+'' deleted, so a move that fails after it (a later write) leaves the destination one empty,
+'' zeroed cluster longer, with a valid chain.
+''
 '' @param name_ptr - Pointer to null-terminated filename to move
 '' @param dest_folder - Pointer to null-terminated destination folder name
 '' @returns status - SUCCESS (0) on success, negative error code on failure
 ''                   (E_FILE_NOT_FOUND, E_FILE_PROTECTED, E_INVALID_PARAM, E_NOT_A_DIR when dest_folder is not a directory,
-''                   E_FILE_OPEN, E_FILE_EXISTS, E_DIR_FULL, E_BAD_CHAIN,
-''                   or a card-level code)
+''                   E_FILE_OPEN, E_FILE_EXISTS, E_DIR_FULL when the destination has no free slot
+''                   and is at its size limit, E_DISK_FULL when a full destination needs a
+''                   cluster and the volume has none, E_BAD_CHAIN, or a card-level code)
 
   status := send_command(CMD_MOVEFILE, name_ptr, dest_folder, 0, 0)
 
@@ -3346,6 +3368,12 @@ PUB createFileContiguous(p_path, file_size) : handle
 '' of $22 $2A $2B $2C $2F $3A-$3F $5B-$5D $7C. The name is refused whole, never shortened to
 '' fit. Lower case is accepted and stored upper case. ".." earlier in the path is ordinary
 '' navigation and is accepted.
+''
+'' A directory with no free slot grows by a cluster for the entry, as for createFileNew(), and
+'' returns E_DIR_FULL (at its size limit) or E_DISK_FULL (no free cluster for it) when it cannot.
+'' The directory grows BEFORE the file's clusters are looked for, so a create that then
+'' returns E_NO_CONTIGUOUS_SPACE leaves the directory one empty, zeroed cluster longer; its
+'' chain is valid and the next create there uses the cluster.
 ''
 '' @param p_path - Pointer to null-terminated path string
 '' @param file_size - Expected file size in bytes, unsigned (determines cluster count)
@@ -3675,9 +3703,18 @@ PUB setVolumeLabel(p_label) : status
 '' written into it; the root entry carries the label. A BPB_BkBootSec that names no reserved
 '' sector (or the FSInfo sector) is no backup, and no sector is written for it.
 ''
+'' A root with no label entry and no free slot grows by a cluster for the new entry; at its size
+'' limit that is E_DIR_FULL, and with no free cluster E_DISK_FULL, with nothing written. A root
+'' that has a free slot is not grown: the label takes it, even the root's last free slot, and
+'' when the root cannot grow (size limit or full volume) the next create in the root then
+'' returns E_DIR_FULL or E_DISK_FULL. A call whose boot-sector write fails after the root grew
+'' leaves the root one empty, zeroed cluster longer, with a valid chain.
+''
 '' @param p_label - Pointer to new volume label string (max 11 chars)
-'' @returns status - SUCCESS (0) on success; E_INVALID_PARAM for a forbidden character; E_DIR_FULL when the root has no room for a
-''                   label entry it must create; otherwise a negative error code on failure
+'' @returns status - SUCCESS (0) on success; E_INVALID_PARAM for a forbidden character; E_DIR_FULL when the root is full and at its size
+''                   limit; E_DISK_FULL when a full root needs a cluster to hold a label entry it
+''                   must create and the volume has none (a full root otherwise grows); otherwise
+''                   a negative error code on failure
 
   status := send_command(CMD_SET_VOL_LABEL, p_label, 0, 0, 0)
 
@@ -5054,19 +5091,26 @@ PUB getWriteTimeout() : ms
 #endif
 
 PUB eraseBlockSectors() : sectors
-'' Get erase block size in sectors as reported by the card's CSD SECTOR_SIZE field.
-'' Useful for application logic that wants to align writes to erase boundaries
-'' for reduced wear and improved write throughput.
+'' Get the CSD SECTOR_SIZE field plus one, as a number of 512-byte sectors. This is the
+'' size the driver uses for the span debugEraseBlock() erases; on an SDSC card
+'' (CSD v1.0) the field is the erase unit, counted in write blocks, and the driver reads it
+'' as sectors.
+''
+'' *** ON SDHC AND SDXC THIS IS NOT THE CARD'S ERASE BLOCK. *** The specification fixes
+'' SECTOR_SIZE at 7Fh for those cards, "which indicates 64 KBytes. This value is not related
+'' to erase operation", and says they "indicate memory boundary by AU size and this field
+'' should not be used". So the value is 128 sectors (64 KB) on every SDHC/SDXC card, whatever
+'' its real erase or allocation-unit size, and it is no guide to aligning writes.
 ''
 '' Typical values:
-''   SDSC (CSD v1.0):           32 sectors (16 KB block)
-''   SDHC/SDXC (CSD v2.0):     128 sectors (64 KB block)
+''   SDSC (CSD v1.0):           the card's erase unit, e.g. 32 sectors (16 KB)
+''   SDHC/SDXC (CSD v2.0):     128 sectors (64 KB), the fixed field value
 ''
 '' A pure accessor: it issues no command and leaves ERROR() as it was. The value is kept from
 '' the last mount() or initCardOnly(), so it still answers after stop().
 ''
-'' @returns sectors - Number of 512-byte sectors per erase block.
-''                    Returns the default (128) if CSD has not been parsed.
+'' @returns sectors - CSD SECTOR_SIZE + 1, in 512-byte sectors (see above: not an erase
+''                    block on SDHC/SDXC). Returns the default (128) if CSD has not been parsed.
 
   sectors := card_erase_block_sectors
 
@@ -6427,9 +6471,10 @@ PUB setTestMaxClusters(maxClusters)
 PUB setTestMaxDirEntries(maxEntries)
 '' Set an artificial directory size limit, so the 65,536-entry limit can be reached with a
 '' directory of one or two clusters. When non-zero, a create that would add a cluster to a
-'' directory that would then hold more than maxEntries entries leaves the directory as it is
-'' (see prepareNewEntry()): the create takes the directory's last slot, and the next create into
-'' it returns E_DIR_FULL. Set to 0 to use the real limit, MAX_DIR_ENTRIES (normal operation).
+'' directory that would then hold more than maxEntries entries leaves the directory as it is:
+'' a create that takes the directory's last slot succeeds, and the next create into it returns
+'' E_DIR_FULL. Raising or clearing the limit lets the next create into that full directory
+'' grow it. Set to 0 to use the real limit, MAX_DIR_ENTRIES (normal operation).
 ''
 '' The count is entries, 16 to a sector, so a directory of N clusters holds
 '' N * sectorsPerCluster() * 16. The limit applies to growth only: a directory already larger
@@ -6450,11 +6495,18 @@ PUB setTestFailSector(sector, mode)
 ''   TF_WRITE               writeSector() fails at this LBA
 ''   TF_BOTH                both directions fail
 ''   ... | TF_STICKY        keep failing until cleared; without it, one-shot
+''
+'' A one-shot TF_BOTH arming is spent by the first transfer of that LBA in either direction
+'' that reaches the card (a read that misses its cache, or a write): whichever comes first
+'' fails, and the other direction is then no longer armed.
 ''   TF_OFF                 disarm (same as setTestFailSector(-1, TF_OFF))
 ''
 '' An injected failure is indistinguishable to the caller from a genuine one.
-'' A read failure runs the real CRC retry loop, bumps the same CRC diagnostic
-'' counters, invalidates the same cache entry and returns E_CRC_ERROR. A write
+'' A read failure is a data-CRC mismatch inside the real CRC retry loop: it bumps the same
+'' CRC diagnostic counters, and the arming is consumed once per read ATTEMPT. A STICKY
+'' arming therefore fails every attempt and the read returns E_CRC_ERROR with the cache entry
+'' invalidated. A ONE-SHOT arming fails attempt 1 only and the retry succeeds, so the read
+'' returns SUCCESS. Each failed attempt adds 1 to getTestErrorCount(). A write
 '' failure returns E_WRITE_REJECTED with the same cache invalidation and the
 '' same write-diagnostic code (3) as a card that rejected the data block on EVERY
 '' attempt: it fires before CMD24 and outside writeSector()'s CRC retry, so it
@@ -6820,7 +6872,8 @@ PUB setTestFailReadAfter(readIndex)
 ''
 '' The failure is one-shot: the armed read returns E_CRC_ERROR before any
 '' transfer starts, modeling an unrecoverable read; the cache tag for that
-'' tier is left invalid, exactly as a genuine exhausted-retries read leaves it.
+'' tier is left invalid, exactly as a genuine exhausted-retries read leaves it. Firing adds
+'' 1 to getTestErrorCount().
 ''
 '' @param readIndex - Which subsequent card read fails (1 = the very next; 0 disarms)
 
@@ -7318,7 +7371,7 @@ PUB debugZeroRootSector() : status
   status := send_command(CMD_DEBUG_ZERO_ROOT_SEC, 0, 0, 0, 0)
 
 PUB debugEraseBlock(start_sector) : status
-'' DESTRUCTIVE [SD_INCLUDE_TEST_HOOKS]: Erase one erase-block region starting at
+'' DESTRUCTIVE [SD_INCLUDE_TEST_HOOKS]: Erase eraseBlockSectors() sectors starting at
 '' start_sector.
 ''
 '' This needs SD_INCLUDE_TEST_HOOKS, which SD_INCLUDE_DEBUG deliberately does NOT
@@ -7327,7 +7380,9 @@ PUB debugEraseBlock(start_sector) : status
 ''
 '' Sequence: CMD32 (ERASE_WR_BLK_START_ADDR), CMD33 (ERASE_WR_BLK_END_ADDR),
 '' CMD38 (ERASE), then waits for busy completion. End address is computed as
-'' start_sector + eraseBlockSectors() - 1 so exactly one erase block is erased.
+'' start_sector + eraseBlockSectors() - 1, so the span is the CSD SECTOR_SIZE field plus one
+'' sectors (128 on SDHC/SDXC, where the specification says that field is not related to
+'' erase: the span is a fixed length, not the card's erase block).
 ''
 '' For erase-then-write recovery tests that distinguish "card flash is
 '' recoverable" from "card flash is failing."
@@ -7340,8 +7395,8 @@ PUB debugEraseBlock(start_sector) : status
 '' Refused with E_NOT_MOUNTED unless a filesystem is mounted: after initCardOnly()
 '' the worker returns E_NOT_MOUNTED and sends nothing to the card.
 ''
-'' @param start_sector - First sector of the erase block (caller responsible
-''                       for erase-block alignment; no alignment check is done)
+'' @param start_sector - First sector of the span (the caller is responsible for any
+''                       alignment the card needs; no alignment check is done)
 '' @returns status - 0 on success, E_NOT_MOUNTED without a mounted filesystem, or a
 ''                   negative error code on timeout/IO error
 
@@ -9278,7 +9333,8 @@ PRI do_create(p_path) : handle | prep_status, first_cluster, wr_status, rd_statu
 '                  into the caller's token; E_FILE_EXISTS if the name
 '                  is taken, E_TOO_MANY_FILES if the handle pool is exhausted,
 '                  E_INVALID_PARAM if the last component is not a file name,
-'                  E_DIR_FULL if the directory has no free slot and its chain has ended,
+'                  E_DIR_FULL if the directory has no free slot and is at its size limit,
+'                  E_DISK_FULL if it has none and needs a cluster the volume lacks,
 '                  E_FILE_NOT_FOUND if the path itself is bad (prepareNewEntry() keeps
 '                  these two apart), E_BAD_CHAIN when the directory's cluster chain is
 '                  cyclic, or a card-level code (E_TIMEOUT..E_IO_ERROR) on failure
@@ -10458,12 +10514,13 @@ PRI do_newfile(p_stored) : status
 '
 ' @param p_stored - Pointer to the 11 stored name bytes of the entry being placed
 ' @returns status - SUCCESS, E_FILE_EXISTS if the name is taken, E_DIR_FULL if the
-'                   directory has no free slot and its chain has ended, E_FILE_NOT_FOUND
+'                   directory has no free slot and is at its size limit, E_DISK_FULL if it has
+'                   none and needs a cluster the volume lacks, E_FILE_NOT_FOUND
 '                   if the path itself is bad (prepareNewEntry() keeps these two apart),
 '                   E_BAD_CHAIN when the directory's cluster chain is cyclic, or a
-'                   card-level code if the directory could not be read or extended. A
-'                   full volume is not an error here: no cluster is taken for the file, and
-'                   a directory that cannot grow still gives up its last slot.
+'                   card-level code if the directory could not be read or extended. No
+'                   cluster is taken for the file, and a directory that still has its last
+'                   slot free but cannot grow gives up that slot.
 
   do_close()
   status := prepareEntrySlot(string("*"), p_stored)               ' the path only has to be a component: p_stored names the entry
@@ -10485,7 +10542,8 @@ PRI do_newdir(name_ptr) : status | dir_clus, parent_clus, wr_status, rd_status
 '
 ' @param name_ptr - Pointer to null-terminated directory name string
 ' @returns status - SUCCESS on success, E_FILE_EXISTS if directory exists, E_DIR_FULL if
-'                   the PARENT directory has no free slot and its chain has ended,
+'                   the PARENT directory has no free slot and is at its size limit (a full
+'                   parent below it grows; E_DISK_FULL below when it cannot),
 '                   E_FILE_NOT_FOUND if the path itself is bad (prepareNewEntry() keeps
 '                   these two apart), E_DISK_FULL when the volume has no free clusters,
 '                   E_BAD_CHAIN when the parent's cluster chain is cyclic, or a card-level
@@ -11292,10 +11350,12 @@ PRI findVolumeLabel() : status, p_entry | idx, adv
 
 PRI do_set_vol_label(p_label) : status | p_entry, label_83[3], pVBR, wr_status, rd_status, bNoLabel, bad_char
 ' Internal set volume label - writes the root directory's volume label entry (created in the
-' root's first free slot when the root has none), then the label field of the boot sector
+' root's first free slot when the root has none, growing a full root by a cluster), then the
+' label field of the boot sector
 ' and of the backup boot sector when BPB_BkBootSec names one (each only when its BS_BootSig
 ' is $29, the value that says a label field is there). The directory entry is written
-' first, so a root with no room for a label entry refuses the call with nothing written.
+' first, so a root that cannot give a slot (at its size limit, or full on a volume with no free
+' cluster) refuses the call with nothing written.
 ' The in-memory label changes only when every write landed. A label holding a character a name
 ' may not contain, or one that starts with a space and has other characters after it, is
 ' refused with nothing read or written.
@@ -11309,8 +11369,9 @@ PRI do_set_vol_label(p_label) : status | p_entry, label_83[3], pVBR, wr_status, 
 ' @param p_label - Pointer to new volume label string (max 11 chars)
 ' @returns status - SUCCESS on success, E_INVALID_PARAM for a label with a character a name
 '                   may not contain or with a leading space, E_DIR_FULL when the root has no
-'                   free slot for a label entry it must create, or the failing read's or
-'                   write's own code
+'                   free slot for a label entry it must create and is at its size limit,
+'                   E_DISK_FULL when it needs a cluster to grow and the volume has none, or
+'                   the failing read's or write's own code
 ' @local p_entry - Pointer to directory entry
 ' @local label_83 - 11-byte buffer for formatted 8.3 label
 ' @local pVBR - Pointer to Volume Boot Record overlay
@@ -11332,8 +11393,8 @@ PRI do_set_vol_label(p_label) : status | p_entry, label_83[3], pVBR, wr_status, 
 
   ' Step 1: the root directory's label entry -- the volume label proper (fatgen103, the
   ' ATTR_VOLUME_ID attribute row). An existing entry is updated in place; a root with none
-  ' gets one in its first free slot. It goes first so that a root with no room refuses the
-  ' call before any sector is written. With no label to set, the entry is marked deleted
+  ' gets one in its first free slot. It goes first so that a root that cannot give a slot
+  ' refuses the call before the boot sectors are written. With no label to set, the entry is marked deleted
   ' instead and a root without one has nothing to change.
   status, p_entry := findVolumeLabel()
   if bNoLabel
@@ -11419,16 +11480,18 @@ PRI findRootFreeSlot() : status, p_entry | idx, adv
 ' dir_buf holds the sector that contains the slot, n_sec names that sector and p_entry
 ' points at the slot inside dir_buf, with the same lifetime as findVolumeLabel()'s p_entry.
 '
-' The slot that would be the root's last (the final entry of the last cluster of its chain)
-' is refused: taking it would leave the root without a free slot, and this routine does not
-' grow the directory, as prepareEntrySlot() does for a created file. A chain that ends
-' with no free slot is refused likewise.
+' A root whose chain ends with no free slot is grown, as prepareEntrySlot() grows a directory
+' for a created file: growDirectory() adds a zeroed cluster after the last one and the slot is
+' its first. The root's last free slot is taken like any other; the next create into a root
+' that has no slot left grows it then.
 '
-' @returns status - SUCCESS, E_DIR_FULL when the root has no slot to give, or the code of the
-'                   read that stopped the walk (a card-level code or E_BAD_CHAIN)
+' @returns status - SUCCESS; E_DIR_FULL when the root is full and at its size limit;
+'                   E_DISK_FULL when it is full and the volume has no free cluster; or the code
+'                   of the read or the growth that stopped the walk (a card-level code or
+'                   E_BAD_CHAIN)
 ' @returns p_entry - Address of the free slot in dir_buf (meaningful on SUCCESS only)
 ' @local idx - Byte offset of the entry within the root directory sector
-' @local adv - readNextSector() result
+' @local adv - readNextSector() result; then the cluster the growth added
 
   n_sec := root_sec
   n_chain_hops := 0                                     ' New walk -- readNextSector() bounds it against a cyclic chain
@@ -11440,12 +11503,6 @@ PRI findRootFreeSlot() : status, p_entry | idx, adv
       p_entry := @dir_buf + (idx & SECTOR_OFFSET_MASK)
       if BYTE[p_entry] == $00 OR BYTE[p_entry] == DIR_ENTRY_DELETED
         status := SUCCESS
-        if (idx & SECTOR_OFFSET_MASK) == LAST_DIR_ENTRY_OFFSET AND ((n_sec - cluster_offset) & (sec_per_clus - 1)) == (sec_per_clus - 1)
-          adv := chainNext(sec2clus(n_sec))
-          if adv < 0
-            status := adv                               ' the FAT read failed, or the link names no cluster
-          elseif adv == END_OF_CHAIN
-            status := E_DIR_FULL                        ' the last slot of the last cluster
         quit
       idx += DIR_ENTRY_SIZE
       if idx & SECTOR_OFFSET_MASK == 0
@@ -11454,7 +11511,13 @@ PRI findRootFreeSlot() : status, p_entry | idx, adv
           status := adv
           quit
         elseif adv == END_OF_CHAIN
-          quit                                          ' status is still E_DIR_FULL
+          search_parent_sec := root_sec                 ' the directory growDirectory() grows
+          status, adv := growDirectory()                ' the chain ended with no free slot
+          if status == SUCCESS
+            n_sec := clus2sec(adv)
+            status := readSector(n_sec, BUF_DIR)        ' the new cluster's first sector
+            p_entry := @dir_buf
+          quit
 
 PRI do_movefile(name_ptr, dest_folder) : status | bookmark_sec, bookmark_off, src_name[3], temp_sec, src_dir_sec, wr_status, rd_status, lfn_status
 ' Internal move file operation - moves file from current directory to destination.
@@ -11507,9 +11570,11 @@ PRI do_movefile(name_ptr, dest_folder) : status | bookmark_sec, bookmark_off, sr
 '                   folder is not there, E_NOT_A_DIR if the destination names something
 '                   that is not a directory, E_FILE_OPEN if a handle has the file open,
 '                   E_FILE_EXISTS if the file is already in the destination folder,
-'                   E_DIR_FULL if the destination has no room for the entry (a full volume
-'                   does not refuse a move: the entry takes the destination's last slot
-'                   without the directory growing), E_BAD_CHAIN if a directory's cluster chain is cyclic, or a
+'                   E_DIR_FULL if the destination has no free slot and is at its size limit
+'                   (a full destination below it grows), E_DISK_FULL if it has none and needs a
+'                   cluster the volume lacks (a destination that still has its last slot free
+'                   is not refused on a full volume: the entry takes that slot without the
+'                   directory growing), E_BAD_CHAIN if a directory's cluster chain is cyclic, or a
 '                   card-level code if a directory sector read or write failed; failing
 '                   that, the code of the read or write that stopped the source's long-name
 '                   entries being marked deleted (the file is moved all the same)
@@ -12196,7 +12261,8 @@ PRI searchDirectoryFor(name_ptr, p_stored) : bFound | p_name_83, p_entry, idx, s
         ' physical LBA -- a "free slot" built from it would hand do_create/do_newfile
         ' /do_newdir a FOREIGN sector to write a directory entry into. A full
         ' terminator-less directory (legal FAT32, typically PC-written) therefore
-        ' leaves entry_sector == 0 and the create paths fail closed.
+        ' leaves entry_sector == 0, never a foreign sector; the create paths then grow the
+        ' directory (see search_dir_full) and take the new cluster's first slot.
         if (entry_sector == 0) AND (adv <> END_OF_CHAIN) AND (BYTE[p_name_83] == DIR_ENTRY_DELETED OR BYTE[p_name_83] == $00)  '  if no slot recorded yet, and 1st byte is $E5 or $00
           entry_sector := n_sec                                                                   '    record the 1st unused entry (for prepareNewEntry)
           entry_offset := idx & SECTOR_OFFSET_MASK
@@ -12335,12 +12401,14 @@ PRI prepareNewEntry(name_ptr) : status
   else
     status := prepareEntrySlot(name_ptr, 0)
 
-PRI prepareEntrySlot(name_ptr, p_stored) : status | dir_clstr, p_link, new_clstr, wr_status, undo_status, chain_link, limit_status
+PRI prepareEntrySlot(name_ptr, p_stored) : status | clstr, p_link
 ' Find the slot a new directory entry will take, for every create path: do_create,
 ' do_newfile, do_newdir and do_create_contiguous. On SUCCESS, entry_sector and
-' entry_offset name the first free slot in the directory the path resolves to, and when
-' that is the last slot of the directory's last cluster the directory has already been
-' grown by a cluster, unless the volume has none to give (below). Nothing has been written for the entry itself; the caller
+' entry_offset name the first free slot in the directory the path resolves to. When that
+' is the last slot of the directory's last cluster the directory has already been grown by
+' a cluster, unless the volume has none to give or the directory is at its size limit
+' (below); and a directory that had no free slot at all is grown here, and the slot is the
+' first of the new cluster. Nothing has been written for the entry itself; the caller
 ' stages and writes it. The name is not judged here: prepareNewEntry() refuses a text name
 ' that is not a file name before calling, and a stored name is already on the card.
 '
@@ -12351,62 +12419,48 @@ PRI prepareEntrySlot(name_ptr, p_stored) : status | dir_clstr, p_link, new_clstr
 '   cluster chain for a name that may already exist. The search's own code is returned.
 ' - No free slot (entry_sector == 0) has two causes and they are NOT the same error. The
 '   directory may be FULL (path resolved, chain walked to its end, no free slot -- legal
-'   FAT32, and what a PC writes when it fills a directory): E_DIR_FULL. Or the PATH may
-'   be bad: E_FILE_NOT_FOUND. A full directory must not be reported as E_FILE_NOT_FOUND,
-'   which would tell a caller its path was wrong when the path was fine. Either way
-'   nothing is written.
+'   FAT32, and what a PC writes when it fills a directory): the directory is grown (below)
+'   and the create goes on, unless it cannot grow: E_DIR_FULL at its size limit,
+'   E_DISK_FULL when the volume has no free cluster. Or the PATH may be bad:
+'   E_FILE_NOT_FOUND. A full directory must not be reported as E_FILE_NOT_FOUND, which would
+'   tell a caller its path was wrong when the path was fine.
+' A create refused here, by any of these, writes nothing. That holds for a refusal BEFORE the
+' directory grew. A caller that fails AFTER this routine returned SUCCESS (do_newdir when its
+' own cluster cannot be had, do_create_contiguous with E_NO_CONTIGUOUS_SPACE, a move whose
+' later write fails, setVolumeLabel() whose boot-sector write fails) leaves a directory that
+' grew one empty zeroed cluster longer than it was; the chain is valid and the next create
+' there uses the cluster.
 '
-' GROWING THE DIRECTORY. A slot that is the last one of the LAST cluster in the
-' directory's chain is the directory's last free slot: once it is used no slot is left,
-' and searchDirectory() finds none past the end of the chain, so every later create
-' would fail with E_DIR_FULL. So before the entry is written the directory gains a
-' zeroed cluster, linked after that one. The decision reads that cluster's own FAT link,
-' never the directory buffer: the free slot a create takes is the FIRST one, which can
-' be a deleted ($E5) entry in an EARLIER cluster than the one the scan ended in, and
-' linking a new cluster after a cluster that already has a successor would cut every
-' later cluster, and every entry in it, out of the directory. A last slot whose cluster
-' has a successor needs nothing: the successor is still part of the directory.
+' GROWING THE DIRECTORY, in one routine, growDirectory(), for both ways a directory grows:
+' - WHEN A FULL DIRECTORY IS FOUND. The chain ended with no free slot, so the directory
+'   gains a cluster, zeroed and then linked after its last cluster, and the entry takes that
+'   cluster's first slot. This is the root directory too: the FAT32 root is a cluster
+'   chain like any other.
+' - BEFORE THE LAST SLOT IS USED. A slot that is the last one of the LAST cluster in the
+'   directory's chain is the directory's last free slot, so the directory gains the cluster
+'   first and a later create finds a free slot at once. The decision reads that cluster's
+'   own FAT link, never the directory buffer: the free slot a create takes is the FIRST one,
+'   which can be a deleted ($E5) entry in an EARLIER cluster than the one the scan ended in,
+'   and linking a new cluster after a cluster that already has a successor would cut every
+'   later cluster, and every entry in it, out of the directory. A last slot whose cluster
+'   has a successor needs nothing: the successor is still part of the directory.
 '
 ' A DIRECTORY NEVER GROWS PAST 65,536 ENTRIES (2 MiB, fatgen103). When the new cluster would
-' take it past that (see checkDirGrowth()) the directory is left as it is, the call succeeds
-' with the slot set, and the entry written there is the directory's last: the next create into
-' it returns E_DIR_FULL, as for a full volume.
+' take it past that (see checkDirGrowth()), a directory that still has its last slot free is
+' left as it is: the call succeeds with the slot set, and the entry written there is the
+' directory's last. A directory that has no slot left returns E_DIR_FULL, which therefore
+' means that the directory is at its size limit and nothing else.
 '
-' A GROWTH THAT CANNOT ZERO ITS CLUSTER IS UNDONE. allocateCluster() has already linked
-' the new cluster when clearCluster() runs, and until it is zeroed the cluster holds
-' whatever it held before, which every later scan of the directory would read as
-' entries. So on that failure dropAddedCluster() ends the chain at the old last cluster
-' again and frees the new one, and the create is refused with clearCluster()'s code.
-' If the undo itself fails, clearCluster()'s code is still the one returned, and the
-' card is left in one of two states (dropAddedCluster() says which write decides):
-' the link was not cut, so the directory still ends in the unzeroed cluster and its old
-' bytes read as entries until fsck repairs the directory (when only the FAT2 mirror of
-' the cut failed, FAT1 is cut and the two copies disagree); or the link was cut and the
-' cluster was not freed, so it is a lost cluster -- allocated, unreachable -- that fsck
-' reclaims.
+' A VOLUME WITH NO FREE CLUSTER. When the allocator reports E_DISK_FULL and the directory
+' still has its last slot free, the slot is usable: a directory whose chain is full, with no
+' $00 entry after the last used one, is a legal directory, and every scan ends at the
+' chain's end (readNextSector() serves zeros there). The call succeeds with the slot set and
+' no cluster added; the entry written there is the directory's last. Once that slot is used
+' the next create finds the directory full and needs a cluster: with the volume still full it
+' returns E_DISK_FULL, which tells the caller that freeing space helps, and it succeeds
+' once a cluster is free.
 '
-' A GROWTH THE ALLOCATOR REFUSES AFTER LINKING IS UNDONE TOO. allocateCluster() writes
-' the new cluster's cell and then the chain link, FAT1 then FAT2 mirror each, and can fail
-' on the last write with the link already in FAT1: the directory then chains into a
-' cluster that was never zeroed. So when the allocator returns a code other than
-' E_DISK_FULL (which fails before it writes anything), the directory cluster's link is
-' read again with chainNext(). A link that is no longer the end of the chain landed in
-' FAT1, and dropAddedCluster() cuts it and frees the cluster as above; the allocator's own
-' code is returned either way. Three partial states can remain after a double fault, and
-' none is the one this undo exists to prevent:
-' - the link never reached FAT1 (the allocator's cell write or FAT1 link write failed):
-'   the directory is unchanged and the added cluster is allocated in FAT1 and owned by no
-'   chain, a leaked cluster that fsck reclaims;
-' - the link read-back itself failed: the state is unknown, nothing is undone, and the
-'   directory may chain into an unzeroed cluster as in the first paragraph above;
-' - the undo failed: as dropAddedCluster() states for the zeroing case.
-'
-' A FULL VOLUME DOES NOT REFUSE THE CREATE. When the allocator reports E_DISK_FULL, the
-' slot is still free and usable: a directory whose chain is full, with no $00 entry after
-' the last used one, is a legal directory, and every scan ends at the chain's end
-' (readNextSector() serves zeros there, and searchDirectory() reports E_DIR_FULL). The call
-' succeeds with the slot set and no cluster added; the entry written there is the
-' directory's last, and the next create into it returns E_DIR_FULL.
+' What a growth that fails leaves on the card is described at growDirectory().
 '
 ' The create paths call searchDirectory() only through this routine, so search_io_status
 ' is consulted here, once, for all four.
@@ -12421,18 +12475,13 @@ PRI prepareEntrySlot(name_ptr, p_stored) : status | dir_clstr, p_link, new_clstr
 ' @param name_ptr - Pointer to null-terminated path of the entry to create
 ' @param p_stored - 0, or the 11 stored name bytes that the last component stands for
 ' @returns status - SUCCESS with entry_sector/entry_offset set;
-'                   E_FILE_EXISTS, E_DIR_FULL or E_FILE_NOT_FOUND as above; the search's own code (a
-'                   card-level code, or E_BAD_CHAIN for a cyclic directory chain); or,
-'                   when the directory had to grow, the FAT read's, the allocator's
-'                   (a card-level code; E_DISK_FULL is not an error here, see above) or
-'                   clearCluster()'s own code
-' @local dir_clstr - Cluster holding the free slot
+'                   E_FILE_EXISTS or E_FILE_NOT_FOUND as above; E_DIR_FULL when a directory with no
+'                   free slot is at its size limit; E_DISK_FULL when it needs a cluster and the
+'                   volume has none; the search's own code (a card-level code, or E_BAD_CHAIN for
+'                   a cyclic directory chain); or, when the directory had to grow, the FAT read's,
+'                   the allocator's (a card-level code), clearCluster()'s or the link write's own code
+' @local clstr - Cluster holding the free slot; then the cluster a growth added
 ' @local p_link - Pointer to that cluster's FAT cell
-' @local new_clstr - Cluster added to the directory
-' @local wr_status - Status of zeroing the added cluster
-' @local undo_status - Status of undoing a growth that failed after its link landed
-' @local chain_link - The directory cluster's link read again after the allocator failed
-' @local limit_status - checkDirGrowth() result: SUCCESS to grow, E_DIR_FULL at the size limit, or why not known
 
   status := SUCCESS
   if searchDirectoryFor(name_ptr, p_stored)
@@ -12441,59 +12490,117 @@ PRI prepareEntrySlot(name_ptr, p_stored) : status | dir_clstr, p_link, new_clstr
     DEBUG[CH_DIR]("  [prepareEntrySlot] Existence check FAILED, refusing to create: ", sdec_(search_io_status))
     status := search_io_status
   elseif entry_sector == 0
-    DEBUG[CH_DIR]("  [prepareEntrySlot] No free slot -- ", zstr_(search_dir_full ? @"directory FULL" : @"path not valid"))
-    status := search_dir_full ? E_DIR_FULL : E_FILE_NOT_FOUND
+    DEBUG[CH_DIR]("  [prepareEntrySlot] No free slot -- ", zstr_(search_dir_full ? @"chain ended, directory to be grown" : @"path not valid"))
+    if search_dir_full
+      status, clstr := growDirectory()                    ' the chain ended: the entry takes the first slot of a new cluster
+      if status == SUCCESS
+        entry_sector := clus2sec(clstr)
+        entry_offset := 0
+    else
+      status := E_FILE_NOT_FOUND
   elseif (entry_offset == LAST_DIR_ENTRY_OFFSET) AND (((entry_sector - cluster_offset) & (sec_per_clus - 1)) == (sec_per_clus - 1))
     ' The slot is the last one of its cluster: grow the directory only if that cluster is
     ' the last of its chain
-    dir_clstr := sec2clus(entry_sector)
-    p_link := readFat(dir_clstr)
+    clstr := sec2clus(entry_sector)
+    p_link := readFat(clstr)
     if fat_io_status < 0
-      DEBUG[CH_DIR]("  [prepareEntrySlot] FAT read FAILED for directory cluster ", udec_(dir_clstr))
+      DEBUG[CH_DIR]("  [prepareEntrySlot] FAT read FAILED for directory cluster ", udec_(clstr))
       status := fat_io_status
     elseif (LONG[p_link] & FAT32_ENTRY_MASK) +>= FAT32_EOC_MIN
-      limit_status := checkDirGrowth()
-      if limit_status == E_DIR_FULL
-        DEBUG[CH_DIR]("  [prepareEntrySlot] Directory at its size limit, not grown: the last slot is still usable")
-      elseif limit_status < 0
-        DEBUG[CH_DIR]("  [prepareEntrySlot] Directory size check FAILED: ", sdec_(limit_status))
-        status := limit_status
-      else
-        new_clstr := allocateCluster(dir_clstr)
-        if new_clstr < 0
-          if new_clstr == E_DISK_FULL
-            DEBUG[CH_DIR]("  [prepareEntrySlot] Volume full, directory not grown: the last slot is still usable")
-          else
-            DEBUG[CH_DIR]("  [prepareEntrySlot] Failed to allocate directory cluster: ", sdec_(new_clstr))
-            status := new_clstr                         ' allocator's true code -- a card-level code
-            chain_link := chainNext(dir_clstr)          ' did the link land in FAT1 before the allocator failed?
-            if chain_link >= ROOT_CLUSTER               ' a cluster number: the chain no longer ends here
-              undo_status := dropAddedCluster(dir_clstr, chain_link)
-              if undo_status < 0
-                DEBUG[CH_DIR]("  [prepareEntrySlot] Undoing the growth FAILED: ", sdec_(undo_status))
-        elseif (wr_status := clearCluster(new_clstr)) < 0
-          DEBUG[CH_DIR]("  [prepareEntrySlot] Failed to clear new directory cluster ", udec_(new_clstr))
-          status := wr_status                           ' refused with the zeroing's own code, whatever the undo does
-          undo_status := dropAddedCluster(dir_clstr, new_clstr)
-          if undo_status < 0
-            DEBUG[CH_DIR]("  [prepareEntrySlot] Undoing the growth FAILED: ", sdec_(undo_status))
+      status, clstr := growDirectory()                    ' the added cluster is not needed: the entry keeps this slot
+      if status == E_DIR_FULL OR status == E_DISK_FULL    ' size limit or full volume: not grown, and the last slot is still usable
+        status := SUCCESS
 
-PRI checkDirGrowth() : status | clus, next_clus, count, limit_entries
+PRI growDirectory() : status, new_clstr | last_clus
+' Add a zeroed cluster to the end of the directory the last path component was scanned in
+' (the one whose first sector is search_parent_sec), for both ways prepareEntrySlot() grows
+' a directory. The directory's last cluster is the end of the chain checkDirGrowth() walks.
+' On SUCCESS new_clstr is the added cluster, linked after that last cluster and zeroed in
+' every sector; the caller decides which of its slots the entry takes.
+'
+' THE ORDER IS ALLOCATE UNLINKED, ZERO, THEN LINK. The directory is never chained into a
+' cluster that has not been zeroed, so a power loss at any point leaves a directory every scan
+' reads correctly: allocateCluster(0) takes the cluster as a chain of its own (end-of-chain
+' mark, nothing points at it), clearCluster() zeroes it, and linkAddedCluster() then writes
+' the last cluster's link to it, FAT1 and the FAT2 mirror. The scan starts just after the
+' directory's last cluster (the next-free hint is set there first), as a linked allocation
+' would start, so a directory's clusters stay together. The hint is advisory: it is left at
+' that position when the allocation fails.
+'
+' A GROWTH THAT FAILS IS UNDONE WHERE THE CARD ALLOWS. Nothing links the cluster before it is
+' zeroed, so:
+' - the allocator fails (E_DISK_FULL, or a card code): the directory is unchanged. When the
+'   allocator's own FAT2 mirror write failed after its FAT1 write landed, the cluster is
+'   allocated and owned by no chain, a leaked cluster that fsck reclaims (allocateCluster()
+'   states this);
+' - zeroing fails: dropAddedCluster() frees the unlinked cluster, in both FATs, and the growth
+'   is refused with clearCluster()'s code. If that free fails, the cluster stays allocated and
+'   unreachable, a lost cluster that fsck reclaims;
+' - the link fails: dropAddedCluster() cuts the directory's last cluster back to the end of
+'   the chain and frees the cluster, and the growth is refused with the link's code. When the
+'   link reached FAT1 but not the FAT2 mirror, the two copies disagree until the cut lands. If
+'   the undo itself fails the card is left in one of two states (dropAddedCluster() says which
+'   write decides): the link was not cut, so the directory still ends in the added cluster,
+'   which is zeroed and valid, and fsck repairs the FAT copies; or the link was cut and the
+'   cluster was not freed, a lost cluster that fsck reclaims.
+' In every case the returned code is the failing step's own, whatever the undo does.
+'
+' @returns status - SUCCESS when the cluster was added; E_DIR_FULL when the directory is at its
+'                   size limit (see checkDirGrowth()); E_DISK_FULL when the volume has no free
+'                   cluster (nothing was written); E_BAD_CHAIN for a cyclic or over-long
+'                   directory chain; otherwise the failing read's, the allocator's,
+'                   clearCluster()'s or the link's own code
+' @returns new_clstr - The added cluster (meaningful on SUCCESS only)
+' @local last_clus - The directory's last cluster, which the new one is linked after
+'
+' On a failure new_clstr is reused as the scratch for the undo's status: the worker's stack is
+' sized for the deepest call chain, and this frame is on it.
+
+  status, last_clus := checkDirGrowth()
+  if status == SUCCESS
+    fsi_nxt_free := last_clus + 1                         ' scan from just after the directory's last cluster
+    new_clstr := allocateCluster(0)                       ' unlinked: nothing points at it yet
+    if new_clstr < 0
+      status := new_clstr                                 ' allocator's true code -- E_DISK_FULL or a card-level code
+      if status <> E_DISK_FULL
+        DEBUG[CH_DIR]("  [growDirectory] Failed to allocate directory cluster: ", sdec_(status))
+    elseif (status := clearCluster(new_clstr)) < 0
+      DEBUG[CH_DIR]("  [growDirectory] Failed to clear new directory cluster ", udec_(new_clstr))
+      new_clstr := dropAddedCluster(0, new_clstr)         ' refused with the zeroing's own code, whatever the undo does
+      if new_clstr < 0
+        DEBUG[CH_DIR]("  [growDirectory] Undoing the growth FAILED: ", sdec_(new_clstr))
+    elseif (status := linkAddedCluster(last_clus, new_clstr)) < 0
+      DEBUG[CH_DIR]("  [growDirectory] Failed to link new directory cluster ", udec_(new_clstr))
+      new_clstr := dropAddedCluster(last_clus, new_clstr) ' refused with the link's own code, whatever the undo does
+      if new_clstr < 0
+        DEBUG[CH_DIR]("  [growDirectory] Undoing the growth FAILED: ", sdec_(new_clstr))
+  elseif status == E_DIR_FULL
+    DEBUG[CH_DIR]("  [growDirectory] Directory at its size limit, not grown")
+  else
+    DEBUG[CH_DIR]("  [growDirectory] Directory size check FAILED: ", sdec_(status))
+
+PRI checkDirGrowth() : status, last_clus | clus, next_clus, count, limit_entries
 ' Whether the directory the last path component was scanned in may gain a cluster: it may
 ' not once that would make it larger than 65,536 entries (fatgen103: "a FAT file system
 ' driver must not allow a directory ... to be larger than 65,536 * 32 (2,097,152) bytes").
 ' The directory is the one whose first sector is search_parent_sec, and its size is its
-' chain's length in clusters, counted from the first cluster; a chain that reaches more
-' clusters than a directory may hold (maxDirClusters()) is cyclic, or larger than any
-' directory the specification allows, and is refused.
+' chain's length in clusters, counted from the first cluster.
+'
+' THE RULE FOR A LONG CHAIN is the scan's own: readNextSector() follows at most
+' maxDirClusters() links, so a chain of up to maxDirClusters() + 1 clusters is a directory the
+' scan reads, and this walk counts the same chain. Such a chain (it is one cluster more than
+' the specification's size) is at or over the size limit, so it returns E_DIR_FULL, not
+' E_BAD_CHAIN. Only a chain the scan would also refuse -- one of more than maxDirClusters() + 1
+' clusters, or a cyclic one -- returns E_BAD_CHAIN.
 '
 ' The limit is on the directory's SIZE, so a directory that already holds exactly the limit
-' may still be filled: this refuses only the cluster that would take it past. The caller
-' gives up the directory's last slot all the same, and the create after that finds none
-' (E_DIR_FULL).
+' may still be filled: this refuses only the cluster that would take it past. A directory
+' that has no free slot left is then refused with E_DIR_FULL, and so is every create after it.
 '
 ' @returns status - SUCCESS when a cluster may be added, E_DIR_FULL when it may not, the
 '                   FAT read's own code, or E_BAD_CHAIN for a cyclic or over-long chain
+' @returns last_clus - The directory's last cluster, the one a new cluster is linked after
+'                      (meaningful on SUCCESS and E_DIR_FULL only)
 ' @local clus - Cluster whose link is being read
 ' @local next_clus - chainNext() result: the next cluster, END_OF_CHAIN, or an error code
 ' @local count - Clusters in the chain so far
@@ -12514,16 +12621,17 @@ PRI checkDirGrowth() : status | clus, next_clus, count, limit_entries
       quit
     if next_clus == END_OF_CHAIN
       quit
-    if ++count +> maxDirClusters()
+    if ++count +> maxDirClusters() + 1                    ' clusters = links followed + 1: the scan's cap on links, counted in clusters
       status := E_BAD_CHAIN
       quit
     clus := next_clus
+  last_clus := clus
   if status == SUCCESS AND (count + 1) * sec_per_clus * DIR_ENTRIES_PER_SECTOR +> limit_entries
     status := E_DIR_FULL
 
 PRI dropAddedCluster(prev_clstr, added_clstr) : status | buf_idx, high_bits, wr_status, rd_status
-' Undo allocateCluster(prev_clstr) after it returned added_clstr: end the chain at
-' prev_clstr again, then free added_clstr. Each cell is written to FAT1 and then to the
+' Undo an allocation that returned added_clstr: end the chain at prev_clstr again (when
+' prev_clstr is not 0), then free added_clstr. Each cell is written to FAT1 and then to the
 ' FAT2 mirror, preserving the cell's reserved high 4 bits, as allocateCluster() and
 ' freeClusterChain() write them.
 '
@@ -12535,22 +12643,24 @@ PRI dropAddedCluster(prev_clstr, added_clstr) : status | buf_idx, high_bits, wr_
 ' and unreachable, a lost cluster. The free count follows FAT1, as everywhere: it rises
 ' when the freeing FAT1 write lands.
 '
-' @param prev_clstr - The cluster allocateCluster() linked the new one after
-' @param added_clstr - The cluster allocateCluster() returned
+' @param prev_clstr - The cluster the added one was linked after, or 0 when it was never
+'                     linked (nothing to cut)
+' @param added_clstr - The cluster the allocation returned
 ' @returns status - SUCCESS when both cells landed in both FATs, else the first failing
 '                   read's or write's own code
 ' @local buf_idx - Byte index of the cell within fat_buf
 ' @local high_bits - The cell's reserved high 4 bits, preserved
 
   status := SUCCESS
-  if (rd_status := readSector(fat_sec + prev_clstr >> 7, BUF_FAT)) < 0
-    status := rd_status
-  else
-    buf_idx := (prev_clstr << 2) & SECTOR_OFFSET_MASK
-    high_bits := LONG[@fat_buf + buf_idx] & FAT32_RESERVED_MASK
-    LONG[@fat_buf + buf_idx] := high_bits | FAT32_EOC_MARK                     ' the chain ends here again
-    if (wr_status := commitFatSector(prev_clstr >> 7, 0)) < 0
-      status := wr_status
+  if prev_clstr <> 0
+    if (rd_status := readSector(fat_sec + prev_clstr >> 7, BUF_FAT)) < 0
+      status := rd_status
+    else
+      buf_idx := (prev_clstr << 2) & SECTOR_OFFSET_MASK
+      high_bits := LONG[@fat_buf + buf_idx] & FAT32_RESERVED_MASK
+      LONG[@fat_buf + buf_idx] := high_bits | FAT32_EOC_MARK                   ' the chain ends here again
+      if (wr_status := commitFatSector(prev_clstr >> 7, 0)) < 0
+        status := wr_status
 
   if status == SUCCESS
     if (rd_status := readSector(fat_sec + added_clstr >> 7, BUF_FAT)) < 0      ' re-read: a write drops the FAT tier's tag
@@ -12561,6 +12671,26 @@ PRI dropAddedCluster(prev_clstr, added_clstr) : status | buf_idx, high_bits, wr_
       LONG[@fat_buf + buf_idx] := high_bits                                    ' free
       if (wr_status := commitFatSector(added_clstr >> 7, 1)) < 0                ' FAT1 holds the cluster free once it lands: counted then
         status := wr_status
+
+PRI linkAddedCluster(prev_clstr, added_clstr) : status | buf_idx, high_bits
+' Chain added_clstr after prev_clstr, the last cluster of a chain: write prev_clstr's cell
+' as added_clstr in FAT1 and then in the FAT2 mirror, preserving the cell's reserved high 4
+' bits, as allocateCluster() writes a link. added_clstr was allocated unlinked and (for a
+' directory) zeroed first, so the chain never reaches a cluster that holds old data. A link
+' changes no free count.
+'
+' @param prev_clstr - The cluster that ends the chain
+' @param added_clstr - The cluster to chain after it
+' @returns status - SUCCESS when the cell landed in both FATs, else the first failing read's
+'                   or write's own code (FAT1's if it failed, so the chain is then unchanged)
+' @local buf_idx - Byte index of the cell within fat_buf
+' @local high_bits - The cell's reserved high 4 bits, preserved
+
+  if (status := readSector(fat_sec + prev_clstr >> 7, BUF_FAT)) >= 0
+    buf_idx := (prev_clstr << 2) & SECTOR_OFFSET_MASK
+    high_bits := LONG[@fat_buf + buf_idx] & FAT32_RESERVED_MASK
+    LONG[@fat_buf + buf_idx] := high_bits | (added_clstr & FAT32_ENTRY_MASK)
+    status := commitFatSector(prev_clstr >> 7, 0)
 
 PRI firstCluster() : cluster
 ' Return the 1st cluster location of the currently opened file.
@@ -19228,6 +19358,7 @@ PRI parseTimeouts(p_csd) | csd_ver, taac, nsac, r2w_factor, read_timeout_ms, tim
 '        The constant is NAMED here, never repeated as a number, so this comment
 '        cannot drift from the value.
 ' Also sets card_erase_block_sectors from CSD SECTOR_SIZE (same field for both CSD v1.0 and v2.0).
+' On SDHC/SDXC that field is fixed at 7Fh and is not related to erase, so the value is 128.
 '
 ' @param p_csd - Pointer to CSD register data
 ' @local csd_ver - CSD structure version
@@ -19713,10 +19844,9 @@ PRI readSectorSlow(sector, p_buffer) : status | rxByte, idx, timeout
 #ifdef SD_INCLUDE_TEST_HOOKS
 
 PRI do_erase_block(start_sector) : status | resp, end_sector, timeout, failed_cmd, failed_r1, failed_msg_ptr
-' DESTRUCTIVE [SD_INCLUDE_TEST_HOOKS]: Erase one erase-block-sized region via the
-' CMD32/CMD33/CMD38 sequence.
-' End address is computed as start_sector + (eraseBlockSectors - 1) so exactly
-' one erase block is erased. After CMD38 we wait for MISO to return to $FF
+' DESTRUCTIVE [SD_INCLUDE_TEST_HOOKS]: Erase card_erase_block_sectors sectors (the CSD
+' SECTOR_SIZE field plus one) via the CMD32/CMD33/CMD38 sequence.
+' End address is computed as start_sector + (card_erase_block_sectors - 1). After CMD38 we wait for MISO to return to $FF
 ' (busy completion) using WRITE_TIMEOUT_MS -- the fixed ceiling, NOT the overridable
 ' card_write_timeout_ms, because this path is destructive and must not honour a knob.
 '
@@ -19724,7 +19854,7 @@ PRI do_erase_block(start_sector) : status | resp, end_sector, timeout, failed_cm
 ' failed_msg_ptr) and emits one debug record at the end of the method, instead of
 ' one compiled record per branch.
 '
-' @param start_sector - First sector of erase block (caller alignment-responsible)
+' @param start_sector - First sector of the span (caller alignment-responsible)
 ' @returns status - 0 on success, negative error code on timeout/IO error
 ' @local resp - R1 response from card
 ' @local end_sector - Last sector address in the range

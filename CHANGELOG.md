@@ -13,6 +13,20 @@ behave alike, and high-speed mode can be left without stranding the card.
 
 ### Bug Fixes
 
+- **A full directory now grows when a create needs room, instead of refusing every create
+  for good.** The driver added a cluster to a directory only when a create took its last
+  free slot. If that growth could not happen then (the volume had no free cluster, or the
+  directory was at its size limit), or if a PC had filled the directory, every later create,
+  `newDirectory()` and `moveFile()` into it returned `E_DIR_FULL` for ever, even after space
+  was freed. A create that finds no free slot and the directory's chain at its end now adds
+  a zeroed cluster after the last one and places the entry in its first slot; the root
+  directory grows the same way, including for the label entry `setVolumeLabel()` creates. `E_DIR_FULL` now means only that the directory is at its
+  size limit of 65,536 entries, and a full directory that needs a cluster on a volume that has
+  none returns the new answer `E_DISK_FULL`, which freeing space cures. The new cluster is
+  allocated unlinked, zeroed, and only then linked from the directory's last cluster, so a
+  power loss never leaves a directory chained into a cluster of old data; a failed growth is
+  undone where the card allows, and a card error returns its own code. A create that fails after
+  the directory grew leaves it one empty cluster longer, with a valid chain. See the migration guide, section 16.
 - **A read or write past the card's end is refused at once, on every card.** The driver
   sent such a request to the card and relied on the card to refuse it. Cards do that in
   different ways, and one card we test simply stays silent, so the caller waited up to a
@@ -272,8 +286,9 @@ behave alike, and high-speed mode can be left without stranding the card.
 - **A directory that fills its last slot on a full volume still accepts the entry.**
   `moveFile()` into a directory whose only free slot was the last one of its last cluster,
   on a volume with no free cluster, returned `E_DISK_FULL` although the slot was usable.
-  The entry now takes the slot, and the next create into that directory returns
-  `E_DIR_FULL`.
+  The entry now takes the slot. The next create into that directory finds it full and needs
+  a cluster: it returns `E_DISK_FULL` while the volume has none, and grows the directory
+  once a cluster is free (`E_DIR_FULL` only if the directory is at its size limit).
 
 - **`readDirectoryHandle()` keeps returning the end of the directory once it has returned
   it.** A further call after the end read sectors that belong to other files and could
@@ -316,8 +331,10 @@ behave alike, and high-speed mode can be left without stranding the card.
 - **`setVolumeLabel()` finds a label entry whose attribute byte carries more than the label
   bit, creates the root's label entry when the root has none, and updates the backup boot
   sector's label.** An entry with the archive bit set (`$28`, as other systems write it) was
-  not found, so the call left it and `mount()` fell back to the boot-sector label. A root
-  with no room for a new label entry returns `E_DIR_FULL` with nothing written.
+  not found, so the call left it and `mount()` fell back to the boot-sector label. A full
+  root grows by a cluster to hold a new label entry; a root that cannot grow returns
+  `E_DIR_FULL` (at its 65,536-entry size limit) or `E_DISK_FULL` (no free cluster), with
+  nothing written.
 
 - **`rename()` and writing to a file set the archive bit** in the file's directory entry, as
   creating one already did. A renamed directory keeps its attribute byte.
@@ -621,6 +638,12 @@ behave alike, and high-speed mode can be left without stranding the card.
 
 ### Breaking Changes
 
+- **`E_DIR_FULL` now means only "the directory is at its size limit".** `createFileNew()`,
+  `newDirectory()`, `moveFile()` and `setVolumeLabel()` into a directory with no free slot used to return it
+  whenever the directory's chain had ended; the directory now grows instead. A caller that
+  treated `E_DIR_FULL` as "make room by deleting entries" should expect `E_DISK_FULL` (free
+  space) when the volume has no free cluster for the directory, and `E_DIR_FULL` only at
+  65,536 entries.
 - **`mount()` refuses more malformed boot sectors, with `E_NOT_FAT32`.** A reserved sector
   count of 0, a boot signature other than `$55`,`$AA`, a filesystem version other than 0:0, a
   nonzero root entry count, 16-bit total sector count or 16-bit FAT size, and `BPB_ExtFlags`

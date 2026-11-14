@@ -1190,7 +1190,7 @@ Returns the error code from the most recent operation. Thread-safe (each cog has
 | -5 | `E_WRITE_REJECTED` | Card rejected write operation |
 | -6 | `E_CARD_BUSY` | Card busy |
 | -20 | `E_NOT_MOUNTED` | Filesystem not mounted |
-| -49 | `E_DIR_FULL` | Directory full — no free entry slot, chain ended. The path IS valid. |
+| -49 | `E_DIR_FULL` | Directory full and at its size limit (65,536 entries), so it cannot grow. The path IS valid. A full directory below the limit grows when a create needs room. |
 | -21 | `E_INIT_FAILED` | **Reserved — never returned.** Superseded by specific init causes (`E_NO_CARD`, `E_BAD_RESPONSE`, `E_TIMEOUT`). |
 | -22 | `E_NOT_FAT32` | Card not formatted as FAT32, or its boot sector describes a volume the driver will not mount (for example a root directory cluster the volume does not have) |
 | -23 | `E_BAD_SECTOR_SIZE` | Sector size not 512 bytes |
@@ -1206,7 +1206,7 @@ Returns the error code from the most recent operation. Thread-safe (each cog has
 | -46 | `E_END_OF_FILE` | Read past end of file |
 | -47 | `E_FILE_OPEN` | `deleteFile()`, `rename()` or `moveFile()` on a file that has an open handle -- close it first. `deleteFile()` and `rename()` also on a directory that has a directory handle open, and `deleteFile()` on a directory that is a running cog's current directory -- close the handle, or change directory away, first |
 | -50 | `E_FILE_TOO_LARGE` | The file would pass `MAX_FILE_SIZE` (4 GB − 256): a write stopped at the cap, an entry above the cap was refused at open, or `createFileContiguous()` was asked for more |
-| -60 | `E_DISK_FULL` | No free clusters |
+| -60 | `E_DISK_FULL` | No free clusters: a write or a new directory needs one, or a full directory needs one to grow into. Freeing space cures it. |
 | -64 | `E_NO_LOCK` | Couldn't allocate hardware lock |
 | -65 | `E_NO_COG` | No free cog to run the worker (all eight in use) |
 | -7 | `E_IO_ERROR` | I/O error during read or write |

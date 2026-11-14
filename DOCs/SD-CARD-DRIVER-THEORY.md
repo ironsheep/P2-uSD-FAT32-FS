@@ -1410,7 +1410,7 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `E_IO_ERROR` | -7 | General I/O error |
 | `E_NO_CARD` | -8 | No card detected in slot |
 | `E_NOT_MOUNTED` | -20 | Filesystem not mounted |
-| `E_DIR_FULL` | -49 | Directory full — no free entry slot, chain ended. The path IS valid. |
+| `E_DIR_FULL` | -49 | Directory full and at its size limit (65,536 entries), so it cannot grow. The path IS valid. A full directory below the limit grows when a create needs room. |
 | `E_INIT_FAILED` | -21 | **Reserved — never returned.** Superseded by specific init causes (`E_NO_CARD`, `E_BAD_RESPONSE`, `E_TIMEOUT`). |
 | `E_NOT_FAT32` | -22 | Card not formatted as FAT32, or its boot sector describes a volume the driver will not mount (see Mount Validation) |
 | `E_BAD_SECTOR_SIZE` | -23 | Sector size not 512 bytes |
@@ -1427,7 +1427,7 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `E_END_OF_FILE` | -46 | Read past end of file |
 | `E_FILE_OPEN` | -47 | File has an open handle, or a directory has a directory handle open or is a running cog's current directory (`deleteFile()` only); `deleteFile()`, `rename()` or `moveFile()` refused. Close it, or change directory, first. Checked before `E_DIR_NOT_EMPTY` |
 | `E_FILE_TOO_LARGE` | -50 | The file would pass `MAX_FILE_SIZE` (4 GB − 256): a write stopped at the cap, an entry above the cap was refused at open, or `createFileContiguous()` was asked for more |
-| `E_DISK_FULL` | -60 | No free clusters available |
+| `E_DISK_FULL` | -60 | No free clusters available: a write or a new directory needs one, or a full directory needs one to grow into. Freeing space cures it. |
 | `E_NO_CONTIGUOUS_SPACE` | -61 | No contiguous run of sufficient length (defrag) |
 | `E_FILE_OPEN_FOR_COMPACT` | -62 | File is open, cannot compact (defrag) |
 | `E_VERIFY_FAILED` | -63 | Read-back verification failed after compact (defrag) |

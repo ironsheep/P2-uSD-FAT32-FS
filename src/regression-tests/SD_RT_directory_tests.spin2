@@ -87,7 +87,7 @@ CON
      BPB_TOT_SEC32_OFFSET  = 32             ' boot sector: total sectors in the volume
      BPB_FSINFO_OFFSET     = 48             ' boot sector: FSInfo's sector, relative to the boot sector
      FSI_NEXT_FREE_OFFSET  = 492            ' FSInfo: next-free hint
-     LINK_FAT2_WRITE       = 4              ' a directory extend's writes, in order: the new cluster's FAT1 cell, its FAT2 mirror, the chain link's FAT1 cell, its FAT2 mirror
+     LINK_FAT2_WRITE       = 4              ' a directory extend's FAT writes, in order: the new cluster's FAT1 cell, its FAT2 mirror, [the zeroing's sectors-per-cluster writes], the chain link's FAT1 cell, its FAT2 mirror; the test adds the zeroing writes
 
      ' Boot-sector fields the suite's own copy of the volume geometry is read from (FAT32 specification)
      BPB_BYTES_PER_SEC_OFFSET = 11          ' boot sector: bytes per sector
@@ -1976,8 +1976,8 @@ PRI runExtendUndoGroup() | secPerClus, dirSec, dirClstr, lastSec, nextClstr, cel
 PRI runExtendLinkFaultGroup() | secPerClus, dirSec, dirClstr, lastSec, nextClstr, cell, handle, status, bMade, bLastMade
 ' One test group: a directory extend whose chain link reaches FAT1 but not its FAT2 mirror
 ' is undone. The fixture fills XLINK's first cluster up to its last slot, so the next create
-' grows the directory. The extend's four FAT writes come in a fixed order (LINK_FAT2_WRITE),
-' and the fourth, the chain link's FAT2 mirror, is made to fail. The create must be refused
+' grows the directory. The extend's writes come in a fixed order (LINK_FAT2_WRITE plus the
+' zeroing's sectors-per-cluster writes), and the last, the chain link's FAT2 mirror, is made to fail. The create must be refused
 ' with that write's code, XLINK's chain must end at its first cluster again in both FATs, the
 ' added cluster must be free again in both, and the next create must succeed.
 '
@@ -2014,7 +2014,7 @@ PRI runExtendLinkFaultGroup() | secPerClus, dirSec, dirClstr, lastSec, nextClstr
         ' Expected error: the write of the chain link's FAT2 mirror is rejected after the
         ' link reached FAT1, so the create is refused with E_WRITE_REJECTED
         sd.clearTestErrors()
-        sd.setTestFailWriteAfter(LINK_FAT2_WRITE)
+        sd.setTestFailWriteAfter(LINK_FAT2_WRITE + secPerClus)
         handle := sd.createFileNew(@xlLastName)
         sd.clearTestErrors()
         utils.evaluateSubValue(handle, @"createFileNew() refused with the mirror write's code", sd.E_WRITE_REJECTED)
@@ -2063,8 +2063,11 @@ PRI runExtendFullVolumeGroup() | secPerClus, dirSec, dirClstr, lastSec, cell, ha
 ' the slot is usable, and a directory whose chain is full is a legal directory. The fixture
 ' fills XFULL's first cluster up to its last slot; setTestMaxClusters() leaves the allocator
 ' no cluster to give. The entry must land in the last slot with the chain unchanged and be
-' found by name, and the next create must be refused with E_DIR_FULL. A create that needs a
-' cluster of its own is refused with E_DISK_FULL and leaves the slot free.
+' found by name. The next create finds the directory full: with a directory-entry limit of one
+' cluster it is refused with E_DIR_FULL (the directory is at its size limit), and with the
+' allocator left no cluster it is refused with E_DISK_FULL (the directory needs a cluster);
+' neither adds a cluster. A create that needs a cluster of its own is refused with E_DISK_FULL
+' and leaves the slot free.
 '
 ' @local secPerClus - Sectors per cluster
 ' @local dirSec - XFULL's first sector
@@ -2124,12 +2127,33 @@ PRI runExtendFullVolumeGroup() | secPerClus, dirSec, dirClstr, lastSec, cell, ha
             sd.closeFileHandle(handle)
         utils.evaluateSubValue(handle, @"the root no longer holds XUMOVE.TXT", sd.E_FILE_NOT_FOUND)
         sd.changeDirectory(@xuDirName)
-        ' Expected error: the directory's chain is full, so the next create is refused
+        ' Expected error: the directory's chain is full and its size limit is one cluster, so
+        ' the next create cannot grow it and is refused
+        sd.setTestMaxDirEntries(secPerClus * sd.DIR_ENTRIES_PER_SECTOR)
         handle := sd.createFileNew(@xuNextName)
+        sd.setTestMaxDirEntries(0)
         utils.evaluateSubValue(handle, @"the next create returns E_DIR_FULL", sd.E_DIR_FULL)
         if handle >= 0
             sd.closeFileHandle(handle)
         utils.checkGuard(@dirSectorBuf_guard, @"dirSectorBuf guard")
+        utils.showSubTestResults()
+
+        ' The same full directory, below its size limit, needs a cluster to hold the next entry:
+        ' with the allocator left none that is E_DISK_FULL, and nothing is written
+        utils.startTest(@"A create into a full directory on a full volume returns E_DISK_FULL, leaves the chain alone and writes no entry")
+        utils.setCheckCountPerTest(3)
+        sd.setTestMaxClusters(sd.ROOT_CLUSTER)
+        handle := sd.createFileNew(@xuNextName)
+        sd.setTestMaxClusters(0)
+        if handle >= 0
+            sd.closeFileHandle(handle)
+        utils.evaluateSubValue(handle, @"the next create returns E_DISK_FULL", sd.E_DISK_FULL)
+        cell := fatCellOf(1, dirClstr)
+        utils.evaluateSubBool(cell +>= sd.FAT32_EOC_MIN AND cell +<= sd.FAT32_ENTRY_MASK, @"XFULL's chain still ends at its first cluster (FAT1, raw)", true)
+        status := sd.openFileRead(@xuNextName)
+        if status >= 0
+            sd.closeFileHandle(status)
+        utils.evaluateSubValue(status, @"nothing was written for it", sd.E_FILE_NOT_FOUND)
         utils.showSubTestResults()
 
         ' newDirectory() takes a cluster for the directory itself (a new file takes none until

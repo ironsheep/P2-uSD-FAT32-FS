@@ -8,7 +8,8 @@ It also covers the volumes and cluster chains the driver now refuses at `mount()
 `moveFile()`, the names a create or rename now refuses, and the cluster a new file no longer
 takes. Sections 11 to 15 cover read-only files, the `.` and `..` entries, entries with no
 first cluster, the names `moveFile()` and `fileName()` handle, the backup boot sector and
-boot-sector label at mount, and the end of the clock.
+boot-sector label at mount, and the end of the clock. Section 16 covers a full directory
+growing when a create needs room.
 
 For the full picture of how error reporting now works, see
 [ERROR-HANDLING-GUIDE.md](ERROR-HANDLING-GUIDE.md).
@@ -364,8 +365,9 @@ space than the volume has.
 - A volume that mounted under v1.7.x and now returns `E_NOT_FAT32` needs repairing or
   reformatting. Call sites need no change.
 - `setVolumeLabel()` can now return `E_INVALID_PARAM` (-94) for a label with a character a FAT
-  name may not hold, and `E_DIR_FULL` (-49), when the root has no label entry and
-  no free slot to create one in; nothing is written then. A program that already handles
+  name may not hold, `E_DIR_FULL` (-49), when the root has no label entry and
+  is full at its size limit, and `E_DISK_FULL` when a full root must grow and the volume has no
+  free cluster (a full root otherwise grows, section 16); nothing is written then. A program that already handles
   any nonzero return needs no change.
 - Code that tests `moveFile()`'s result for `E_FILE_NOT_FOUND` to catch a non-directory
   destination or a file already in place: test for `E_NOT_A_DIR` and `E_FILE_EXISTS`.
@@ -505,6 +507,46 @@ until the root names one. After a refused `mount()`, `sectorsPerCluster()`, `clu
 **Now:** it stops at 2107-12-31 23:59:58 and stays there. `setDate()` has always refused a year
 outside 1980 to 2107 (`E_INVALID_PARAM`) and still does.
 
+## 16. A full directory grows when a create needs room; `E_DIR_FULL` means the size limit
+
+**Before:** a directory gained a cluster only when a create took its last free slot. If the
+volume had no free cluster then, or the directory was at its size limit, or a PC had filled it,
+`createFileNew()`, `newDirectory()` and `moveFile()` into it returned `E_DIR_FULL` for ever, even
+after space was freed.
+
+**Now:** a create that finds the directory full adds a zeroed cluster after its last one and
+places the entry in the new cluster's first slot. This holds for the root directory, for
+`newDirectory()` (the parent grows) and for `moveFile()` (the destination grows). Three results:
+
+- `E_DIR_FULL` is returned only when the directory is at its size limit (65,536 entries, 2 MiB).
+- `E_DISK_FULL` is returned when the directory needs a cluster and the volume has none. Freeing
+  space cures it; the same call then succeeds. A create that takes a directory's last free slot
+  on a full volume still succeeds, as before, and it is the next create that returns
+  `E_DISK_FULL`.
+- A card or FAT error during the growth returns its own code, and the growth is undone where
+  the card allows. The cluster is taken unlinked, zeroed, and only then linked from the
+  directory's last cluster, so a power loss never leaves a directory chained into a cluster
+  of old data. If a step fails the cluster is freed and the directory is as it was. States
+  that can remain only when the undo itself also fails: a lost cluster (allocated in the FAT,
+  reached by no chain; `fsck` reclaims it), or, when the link reached one FAT copy and not
+  the other, two FAT copies that disagree until `fsck` repairs them.
+
+A create refused for a full directory (`E_DIR_FULL`, `E_DISK_FULL`) writes nothing. A create
+that fails AFTER the directory grew leaves the directory one empty, zeroed cluster longer; the
+chain is valid and the next create there uses the cluster. This applies to `newDirectory()`
+when its own cluster cannot be had, `createFileContiguous()` with `E_NO_CONTIGUOUS_SPACE`,
+`moveFile()` when a later write fails, and `setVolumeLabel()` when a boot-sector write fails.
+
+`setVolumeLabel()` grows a full root the same way when it must create a label entry, and
+returns the same two codes: `E_DIR_FULL` at the size limit, `E_DISK_FULL` with no free cluster.
+It no longer refuses to give the root's last free slot to the label: when the root has a free
+slot the label takes it, even the last one, and the root is not grown for it. If the root
+cannot grow (at its size limit, or the volume has no free cluster), the next create in the
+root then returns `E_DIR_FULL` or `E_DISK_FULL`.
+
+**What to change:** code that handled `E_DIR_FULL` by deleting entries should also handle
+`E_DISK_FULL` by freeing space. Nothing else.
+
 ---
 
 ## Summary: what actually breaks
@@ -554,6 +596,9 @@ outside 1980 to 2107 (`E_INVALID_PARAM`) and still does.
 19. A `readDirectoryHandle()` loop on a directory with a cyclic cluster chain: it now ends
     with `E_BAD_CHAIN` (check `ERROR()` after the loop) instead of listing for ever; and a
     call retried after a failed read no longer skips a sector.
+20. `E_DIR_FULL` from `createFileNew()`, `newDirectory()` or `moveFile()`: a full directory now
+    grows, so it is returned only at the 65,536-entry size limit. A full directory on a
+    volume with no free cluster returns `E_DISK_FULL`.
 
 Everything else about these two methods -- their parameters, and the shape of a partial
 transfer -- is unchanged.
