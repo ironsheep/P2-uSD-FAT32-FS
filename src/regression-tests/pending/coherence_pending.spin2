@@ -1,0 +1,281 @@
+'' =================================================================================================
+''
+''   File....... coherence_pending.spin2
+''   Purpose.... Tests waiting for the tier-2 cache-coherence silo (SD_RT_coherence_tests)
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... NOV 2026
+''   Updated.... 13 NOV 2026
+''
+'' =================================================================================================
+''
+'' PENDING, NOT SWEPT. Each test here asserts an interaction between the raw sector calls and
+'' the file layer's caches: a sector changed raw that the next file call must see. They wait
+'' here until the suite that receives them exists; each is tagged with its target tier and silo.
+'' The file compiles on its own and runs with the same template as every suite.
+''
+'' Tests:
+''   - A raw multi-block rewrite of a directory entry's sector: the new name opens and the old
+''     name is gone
+''
+'' What the receiving silo must settle before this test can certify. The documentation of
+'' writeSectorRaw() and writeSectorsRaw() says a raw write can change any sector behind the
+'' filesystem's back, and says nothing of whether the file layer then sees the change: the clause
+'' this test asserts is not yet in the contract. A lookup reads the directory from its first
+'' sector on, so a stale cached copy of the entry's sector can be served only when the entry is in
+'' that first sector: the receiving test places the entry there (or in a fresh directory, whose
+'' first sector holds ".", ".." and the entry) and confirms it raw, primes once per assertion
+'' (rewrite A to B and look up B; prime again, rewrite B to A and look up B, which must be
+'' absent), and reads the rewritten sector raw before each lookup is judged. It locates the
+'' entry through isp_rt_filemap rather than the debug getters.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
+     ' so a cog outside it neither prints nor takes the debug interrupt. This file's printing
+     ' cogs are the observer (cog 0) and the suite (cog 1); it starts no helper cog, and the
+     ' driver's worker (cog 2) is never in the mask. Cog map: isp_rt_utilities COG_*.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin, and the pin it holds the clock frequency on between debug
+     ' interrupts. The default (P63) is the bus monitor's SCK lane, so it moves to P54. P54 must
+     ' be free on the board: P55-P63 observe the SD bus, so P54 is the highest pin outside its
+     ' reach. Nothing here configures or drives it.
+     DEBUG_PIN_RX    = 54
+
+     ' SD card pin assignments
+     ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
+     ' to use the external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+#else
+     SD_CS   = 60
+     SD_MOSI = 59
+     SD_MISO = 58
+     SD_SCK  = 61
+#endif
+
+     SECTOR_BYTES      = 512
+     ENTRY_BYTES       = 32                     ' fatgen103 p.22
+     NAME83_BYTES      = 11                     ' fatgen103 p.23
+
+     ' The new entry is looked for in this many sectors from the start of the root directory
+     ' (8 covers a 4 KB cluster, the smallest the certification pairing uses)
+     ROOT_SCAN_SECTORS = 8
+
+' The debug getters (the root's first sector) and raw sector access
+#pragma exportdef SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+DAT { the test moved from the write-integrity suite }
+
+    cohFileA        BYTE    "WICOHA.TXT", 0
+    cohFileB        BYTE    "WICOHB.TXT", 0
+    sfnCohA         BYTE    "WICOHA  TXT"
+    sfnCohB         BYTE    "WICOHB  TXT"
+    cohProbe        BYTE    "coherence probe", 0
+                    ALIGNL
+    cohSector       BYTE    0[SECTOR_BYTES]     ' the directory sector the test reads, renames in, and writes back
+
+CON { suite cog }
+
+  ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
+  ' is the measurement, and a stack sized before anyone has measured one would report
+  ' saturation (a floor) rather than a peak. Size this DOWN from real watermarks once a
+  ' full sweep has reported them -- never up from a guess.
+  SUITE_STACK_LONGS = 1024
+
+DAT { suite cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
+' memory, not ours: prepStackForCheck() writes its sentinel one long past the end of the
+' stack, and that is how an overflow is detected at all. Put anything between them and the
+' guard lands on that variable instead, turning the overflow detector into a detector of
+' its own corruption.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+PUB go() | suiteCog
+'' Entry point. Cog 0 does NOT run the tests -- it launches them and watches.
+''
+'' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody() | status
+' Runs on the launched cog. The done flag is set HERE so that an early return inside the body
+' still tells the observer the suite finished instead of leaving it to time out. runTests()
+' leaves the worker running on every path, so E_NOT_MOUNTED from the unmount is a failure: a
+' stopped worker is one nothing asked to stop.
+
+    runTests()
+    status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)   ' E_NOT_MOUNTED here is a failure: the worker was already stopped
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
+    suite_done := 1
+
+PRI runTests() | status
+
+    debug(" ")
+    debug("==============================================")
+    debug("  PENDING: cache-coherence tests (tier 2)")
+    debug("==============================================")
+
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount SD card")
+        return
+
+    utils.startTest(@"Driver worker runs on its mapped cog")
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+    rawRewriteOfDirectorySector()
+
+PRI rawRewriteOfDirectorySector() | rootSec, secIdx, scanSectors, entryOfs, entrySec, writeStatus, hProbe, hPrime, hNew, hStale, written, closeStatus, bFixture
+' TARGET: tier 2, silo SD_RT_coherence_tests. Moved from SD_RT_write_integrity_tests.
+'
+' Creates a file, locates its directory entry on disk, primes the directory cache with that
+' sector, then REWRITES the sector via CMD25 with the entry renamed -- a raw multi-block write
+' behind the file layer's back. Opening the new name must succeed and the old name must be gone.
+' Against a driver whose multi-block write invalidates no cache tier, the directory cache serves
+' the stale pre-rename sector: the new name is not found and the old name still opens.
+'
+' @local rootSec - The root directory's first sector
+' @local secIdx - A root sector scanned for the entry
+' @local scanSectors - Root sectors scanned
+' @local entryOfs - The entry's offset in its sector
+' @local entrySec - The entry's sector, or -1
+' @local writeStatus - writeSectorsRaw()'s status
+' @local hProbe - The fixture's handle
+' @local hPrime - The priming open's handle
+' @local hNew - The open of the new name
+' @local hStale - The open of the old name
+' @local written - Bytes the fixture's write accepted
+' @local closeStatus - The fixture's close status
+' @local bFixture - The fixture is in place
+
+    utils.startTestGroup(@"Raw multi-block write of a directory sector is seen by the file layer")
+
+    removeFixture(@cohFileA)                                ' self-establishing preconditions
+    removeFixture(@cohFileB)
+
+    ' Setup, before the test is opened: a fixture that fails scores as one named setup failure
+    written := 0
+    closeStatus := sd.E_INVALID_HANDLE
+    hProbe := sd.createFileNew(@cohFileA)
+    if hProbe >= 0
+        written := sd.writeHandle(hProbe, @cohProbe, strsize(@cohProbe))
+        closeStatus := sd.closeFileHandle(hProbe)
+    bFixture := utils.requireSetup(hProbe >= 0 AND written == strsize(@cohProbe) AND closeStatus == sd.SUCCESS, @"SETUP: the coherence probe file is created, written and closed")
+
+    ' Locate the on-disk sector holding the new entry, in the first root sectors. The scan
+    ' stops at the end of the root's first cluster: a sector past it is not the root.
+    entrySec := -1
+    if bFixture
+        rootSec := sd.debugGetRootSec()
+        scanSectors := ROOT_SCAN_SECTORS <# sd.sectorsPerCluster()
+        repeat secIdx from 0 to scanSectors - 1
+            if sd.readSectorRaw(rootSec + secIdx, @cohSector) <> sd.SUCCESS
+                quit
+            repeat entryOfs from 0 to SECTOR_BYTES - ENTRY_BYTES step ENTRY_BYTES
+                if utils.bytesEqual(@cohSector + entryOfs, @sfnCohA, NAME83_BYTES)
+                    entrySec := rootSec + secIdx
+                    quit
+            if entrySec >= 0
+                quit
+        bFixture := utils.requireSetup(entrySec >= 0, @"SETUP: the new entry is in the first root sectors")
+
+    if bFixture
+        utils.startTest(@"CMD25 rewrite of a directory entry's sector: the new name opens and the old name is gone")
+        utils.setCheckCountPerTest(4)
+
+        ' Prime the directory cache with the entry's sector (the open's search
+        ' walks the root directory and leaves that sector cached)
+        hPrime := sd.openFileRead(@cohFileA)
+        if hPrime >= 0
+            sd.closeFileHandle(hPrime)
+        utils.evaluateSubBool(hPrime >= 0, @"the priming open found the file", true)
+
+        ' Rename the entry ON DISK via CMD25, behind the file layer's back
+        bytemove(@cohSector + entryOfs, @sfnCohB, NAME83_BYTES)
+        writeStatus := sd.writeSectorsRaw(entrySec, 1, @cohSector)
+        utils.evaluateSubValue(writeStatus, @"writeSectorsRaw() of the renamed entry's sector", sd.SUCCESS)
+
+        ' The file layer must see the post-CMD25 directory contents. The old name is no longer
+        ' in the directory, so it is not found.
+        hNew := sd.openFileRead(@cohFileB)
+        hStale := sd.openFileRead(@cohFileA)
+        if hStale >= 0
+            sd.closeFileHandle(hStale)
+        if hNew >= 0
+            sd.closeFileHandle(hNew)
+        debug("  [cache coherence] sector ", udec_(entrySec), " (root + ", udec_(entrySec - rootSec), "), priming open=", sdec_(hPrime), " new name open=", sdec_(hNew), " old name open=", sdec_(hStale))
+        utils.evaluateSubBool(hNew >= 0, @"the new name opens (cache re-read after CMD25)", true)
+        utils.evaluateSubValue(hStale, @"the old name is gone", sd.E_FILE_NOT_FOUND)
+        utils.showSubTestResults()
+
+    removeFixture(@cohFileB)                                ' the entry's on-disk name is B after the rewrite
+    removeFixture(@cohFileA)                                ' not there when renamed; covers early-failure residue
+
+PRI removeFixture(pName) | status
+' Delete a fixture. "Not there" is fine; any other failure is a failed clean-up, scored by name.
+'
+' @param pName - The file's name
+' @local status - deleteFile()'s status
+
+    status := sd.deleteFile(pName)
+    if status <> sd.SUCCESS and status <> sd.E_FILE_NOT_FOUND
+        debug("    fixture ", zstr_(pName), " could not be deleted: ", sdec_(status))
+    utils.requireSetup(status == sd.SUCCESS or status == sd.E_FILE_NOT_FOUND, @"CLEAN-UP: a fixture file is removable")
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

@@ -363,7 +363,7 @@ while [[ $# -gt 0 ]]; do
             echo "                       L0  card and raw I/O: lifecycle mount raw_sector multiblock"
             echo "                           crc_validation register speed test_hooks (and format,"
             echo "                           still only with --include-format)"
-            echo "                       L1  single-file filesystem: read_write write_integrity"
+            echo "                       L1  single-file filesystem: file_write read_write"
             echo "                           file_ops seek timestamp fatchain directory subdir_ops"
             echo "                           dirhandle volume error_handling"
             echo "                       L2  multi-handle, faults and recovery: multihandle"
@@ -522,7 +522,6 @@ REFORMAT_AFTER=(
 #   directory    — patches directory entries raw
 #   dirhandle    — writes sector images raw inside the volume
 #   volume       — writes sector images raw inside the volume
-#   write_integrity — rewrites a directory entry's sector raw
 #   test_hooks   — patches a directory entry and FAT cells raw, fills a directory cluster raw,
 #                  and erases an erase block
 PLANTS_DAMAGE=(
@@ -537,7 +536,6 @@ PLANTS_DAMAGE=(
     "SD_RT_directory_tests"
     "SD_RT_dirhandle_tests"
     "SD_RT_volume_tests"
-    "SD_RT_write_integrity_tests"
     "SD_RT_test_hooks_tests"
 )
 
@@ -898,8 +896,12 @@ SUITES+=(
 # Layer 5: Basic file I/O
 SUITES+=(
     "SD_RT_file_ops_tests.spin2:480"            # ~11 freeSpace() scans, each ~10 s (64 GB, 1.9M clusters) to ~14 s (the slowest card read): ~115 s measured on the 64 GB card, ~160 s estimated on the slowest, ~3x that
+    # The file-write silo runs before the file-read silo, whose reads are judged against data the
+    # write calls put on the card. 240 s, estimated and not yet measured: about 20 tests of 300 to
+    # 700 raw sector reads each (a snapshot taken and read again, at 64 sectors per cluster) plus
+    # the oracle's self-check, about 60 s, times 3 with room for 128-sector clusters
+    "SD_RT_file_write_tests.spin2:240"
     "SD_RT_read_write_tests.spin2:180"
-    "SD_RT_write_integrity_tests.spin2:180"
     "SD_RT_fatchain_tests.spin2:240"            # 4 freeSpace() scans plus a raw read of every FAT sector: 60-80 s measured on the 8 GB and 64 GB cards
     "SD_RT_multihandle_tests.spin2:480"         # a 2 GB file built from metadata: at 4 KB clusters its reserve, seeks and delete walk ~4_096 FAT sectors each; ~101 s measured on the 64 GB card, ~250 s on the 8 GB
 )
@@ -1015,7 +1017,7 @@ _suite_layer() {   # _suite_layer <suite basename> -> L0..L4, or empty when outs
         SD_RT_lifecycle_tests|SD_RT_mount_tests|SD_RT_raw_sector_tests|SD_RT_multiblock_tests|SD_RT_crc_validation_tests|\
         SD_RT_register_tests|SD_RT_speed_tests|SD_RT_format_tests|SD_RT_test_hooks_tests)
             echo "L0" ;;
-        SD_RT_read_write_tests|SD_RT_write_integrity_tests|SD_RT_file_ops_tests|SD_RT_seek_tests|\
+        SD_RT_file_write_tests|SD_RT_read_write_tests|SD_RT_file_ops_tests|SD_RT_seek_tests|\
         SD_RT_timestamp_tests|SD_RT_fatchain_tests|SD_RT_directory_tests|SD_RT_subdir_ops_tests|\
         SD_RT_dirhandle_tests|SD_RT_volume_tests|SD_RT_error_handling_tests)
             echo "L1" ;;

@@ -22,6 +22,8 @@
 ''     to another file
 ''   - Delete, rename and move of a file that has an open handle
 ''   - A reader and a writer open on one file
+''   - Three write handles open at once, written a sector at a time in turn: each file holds
+''     only its own bytes
 ''   - A reader that stopped on a sector boundary reads on past it after another handle
 ''     rewrites the sector that ends there, after another handle's write of that
 ''     sector fails, and after the driver's re-read of that sector fails as well
@@ -154,6 +156,9 @@ CON { fixtures }
   CAP_ROOM_BYTES     = 100                      ' write-at-the-cap test: the file's size is this far below MAX_FILE_SIZE
   CAP_WRITE_BYTES    = 200                      ' ...and the write is this long, so only CAP_ROOM_BYTES of it fit
   CAP_SEED_OFFSET    = $23                      ' odd, so the pattern written at the cap never repeats any sector's (even) seed
+  ILV_BYTES          = 2048                     ' interleaved writers: bytes in each of the three files
+  ILV_SEED_BASE      = $1000                    ' interleaved writers: file A's seed; even, as every sector seed is
+  ILV_SEED_GAP       = $1000                    ' the distance between the three files' seeds: far more than four sectors' steps
 
 OBJ
     sd    : "micro_sd_fat32_fs"
@@ -208,6 +213,9 @@ unmountFile     BYTE    "MHUMOUNT.BIN", 0     ' a write handle left open across 
 unmountFailFile BYTE    "MHUMFAIL.BIN", 0     ' a write handle whose flush fails during unmount
 unmountLatchFile BYTE   "MHUMLTCH.BIN", 0     ' a write handle with an earlier failure latched, then a clean unmount
 cohFile         BYTE    "MHCOHER.TXT", 0      ' cross-handle cache coherence
+ilvFileA        BYTE    "MHILVA.BIN", 0       ' three writers interleaved
+ilvFileB        BYTE    "MHILVB.BIN", 0
+ilvFileC        BYTE    "MHILVC.BIN", 0
 bigFile         BYTE    "MHBIG.BIN", 0        ' 2 GB + 1 cluster chain, entry size set to 2 GB and over
 bigNoFile       BYTE    "MHBIGNO.BIN", 0      ' createFileContiguous() above the cap: must never exist
 eraseFile       BYTE    "MHERASE.BIN", 0      ' no longer created; deleted in cleanup in case a card still holds it
@@ -446,6 +454,7 @@ PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown
     testUseAfterClose()
     testEofDetection()
     testCacheCoherence()
+    testInterleavedWriters()
     testCacheRangeSignBit()
     testOpenFileRefusals()
     testReaderAndWriter()
@@ -1058,6 +1067,63 @@ PRI testCacheCoherence() | writer, reader, overwriter, written, bytesRead
     utils.evaluateSubValue(closeIfOpen(reader), @"close reader", sd.SUCCESS)
     utils.evaluateSubValue(sd.deleteFile(@cohFile), @"delete the file", sd.SUCCESS)
     utils.showSubTestResults()
+
+PRI testInterleavedWriters() | writers[3], accepted[3], closes[3], sectorIdx, fileIdx, written
+' Three write handles open at once, written a sector at a time in turn: A's sector 0, B's, C's,
+' then each one's sector 1, and on to ILV_BYTES. A per-handle buffer written to the wrong file,
+' or a cache tier serving another file's sector, leaves a file holding another one's bytes.
+' Each file's sectors carry the sector pattern from its own seed (writePatternFile()'s layout),
+' and the three seeds' patterns never meet.
+'
+' @local writers - The three write handles
+' @local accepted - Bytes each file's writeHandle() calls accepted
+' @local closes - Each close's status
+' @local sectorIdx - The sector being written in each file
+' @local fileIdx - 0, 1, 2 for A, B, C
+' @local written - writeHandle()'s answer
+
+    utils.startTestGroup(@"Interleaved Writers")
+
+    utils.startTest(@"Three files written interleaved a sector at a time each hold their own bytes, read back through fresh handles")
+    utils.setCheckCountPerTest(9 + 3 * 5)
+    sd.deleteFile(@ilvFileA)                            ' a leftover from an earlier run, or E_FILE_NOT_FOUND
+    sd.deleteFile(@ilvFileB)
+    sd.deleteFile(@ilvFileC)
+    writers[0] := sd.createFileNew(@ilvFileA)
+    writers[1] := sd.createFileNew(@ilvFileB)
+    writers[2] := sd.createFileNew(@ilvFileC)
+    longfill(@accepted, 0, 3)
+    if writers[0] >= 0 AND writers[1] >= 0 AND writers[2] >= 0
+        repeat sectorIdx from 0 to ILV_BYTES / sd.SECTOR_SIZE - 1
+            repeat fileIdx from 0 to 2
+                utils.fillBufferWithNonce(@ioBuffer, sd.SECTOR_SIZE, ilvSeed(fileIdx) + sectorIdx * SEED_STEP)
+                written := sd.writeHandle(writers[fileIdx], @ioBuffer, sd.SECTOR_SIZE)
+                accepted[fileIdx] += written #> 0
+    else
+        debug("  handles: A=", sdec_(writers[0]), " B=", sdec_(writers[1]), " C=", sdec_(writers[2]))
+    repeat fileIdx from 0 to 2
+        closes[fileIdx] := closeIfOpen(writers[fileIdx])
+    utils.evaluateSubBool(writers[0] >= 0, @"file A created", true)
+    utils.evaluateSubBool(writers[1] >= 0, @"file B created", true)
+    utils.evaluateSubBool(writers[2] >= 0, @"file C created", true)
+    utils.evaluateSubValue(accepted[0], @"file A bytes accepted by writeHandle()", ILV_BYTES)
+    utils.evaluateSubValue(accepted[1], @"file B bytes accepted by writeHandle()", ILV_BYTES)
+    utils.evaluateSubValue(accepted[2], @"file C bytes accepted by writeHandle()", ILV_BYTES)
+    utils.evaluateSubValue(closes[0], @"file A closed", sd.SUCCESS)
+    utils.evaluateSubValue(closes[1], @"file B closed", sd.SUCCESS)
+    utils.evaluateSubValue(closes[2], @"file C closed", sd.SUCCESS)
+    checkPatternFile(@ilvFileA, ILV_BYTES, ilvSeed(0), 0, 0)
+    checkPatternFile(@ilvFileB, ILV_BYTES, ilvSeed(1), 0, 0)
+    checkPatternFile(@ilvFileC, ILV_BYTES, ilvSeed(2), 0, 0)
+    utils.showSubTestResults()
+
+PRI ilvSeed(fileIdx) : seed
+' The pattern seed of an interleaved writer's file.
+'
+' @param fileIdx - 0, 1, 2 for A, B, C
+' @returns seed - Its seed: far enough from the others' that no sector's pattern repeats another file's
+
+    seed := ILV_SEED_BASE + fileIdx * ILV_SEED_GAP
 
 PRI testCacheRangeSignBit() | cleared
 ' The range invalidation of the sector caches compares sector numbers as unsigned. A card
@@ -3031,6 +3097,9 @@ PRI cleanupTestFiles()
     sd.deleteFile(@unmountFailFile)
     sd.deleteFile(@unmountLatchFile)
     sd.deleteFile(@cohFile)
+    sd.deleteFile(@ilvFileA)
+    sd.deleteFile(@ilvFileB)
+    sd.deleteFile(@ilvFileC)
     sd.deleteFile(@bigFile)
     sd.deleteFile(@bigNoFile)
     sd.deleteFile(@eraseFile)
