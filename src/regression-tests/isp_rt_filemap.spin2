@@ -459,6 +459,7 @@ VAR
   LONG    ckStageSeq                                ' expectations that method has made so far
   LONG    ckFailStage[SC_LAST_BIT + 1]              ' per group: the name of the method that made its first failed expectation, or 0
   LONG    ckFailSeq[SC_LAST_BIT + 1]                ' per group: that expectation's number within the method (1 is its first), or 0
+  LONG    ckFailTotal                               ' failed expectations in every group so far
 
   LONG    secBuf[SECTOR_BYTES / 4]                  ' the sector last read by a method that is not the scan
   LONG    fatBuf[SECTOR_BYTES / 4]                  ' one FAT1 sector, kept within one call
@@ -2115,18 +2116,22 @@ PUB selfCheckLarge(pWork) : failMask
     ckLarge(pWork)
     failMask := synthEnd()
 
-PUB selfCheckFirstFail(failMask) : pStage, seq | bitIdx
+PUB selfCheckFirstFail(failMask) : pStage, seq, total | bitIdx
 '' The first failed expectation of the lowest group a selfCheck() or selfCheckLarge() mask holds:
-'' the check method it was in and its number there. Valid until the next selfCheck() or
-'' selfCheckLarge(), which clear it. A group set by a failed geometry load alone has none.
+'' the check method it was in and its number there, and how many expectations failed in all. A
+'' group records only its first failure, so the count says whether more lie behind it. Valid until
+'' the next selfCheck() or selfCheckLarge(), which clear it. A group set by a failed geometry load
+'' alone has none.
 ''
 '' @param failMask - A mask from the last selfCheck() or selfCheckLarge()
 '' @returns pStage - Zero-terminated name of the check method (ckData, ...); "none" when there is none
 '' @returns seq - The expectation's number within that method, 1 for its first, every call counted (a loop's passes each count); 0 when there is none
+'' @returns total - Failed expectations in every group, the harness's deliberate one excluded
 '' @local bitIdx - The lowest bit set
 
     pStage := @txtCkNone
     seq := 0
+    total := ckFailTotal
     if failMask == 0
         return
     repeat bitIdx from 0 to SC_LAST_BIT
@@ -2724,6 +2729,7 @@ PRI synthBegin()
     ckFail := 0
     longfill(@ckFailStage, 0, SC_LAST_BIT + 1)
     longfill(@ckFailSeq, 0, SC_LAST_BIT + 1)
+    ckFailTotal := 0
     ckBegin(@"start")
     bSynth := true
     synthPlain()
@@ -3106,8 +3112,9 @@ PRI synthBigRead(sector, pBuf) : status | clus, secIdx, cellBase, idx, cell
 ' =================================================================================================
 
 PRI expect(bCond, groupBit) | bitIdx
-' Record a failed known answer: its group's bit, and, for the first failure of a group, the check
-' method and the number of the expectation within it (every call counts, loop passes included).
+' Record a failed known answer: its group's bit, one more in the count of failed expectations, and,
+' for the first failure of a group, the check method and the number of the expectation within it
+' (every call counts, loop passes included).
 '
 ' @param bCond - The answer was right
 ' @param groupBit - The SC_* group it belongs to
@@ -3118,6 +3125,7 @@ PRI expect(bCond, groupBit) | bitIdx
         ckFail |= groupBit
         repeat bitIdx from 0 to SC_LAST_BIT
             if groupBit == 1 << bitIdx
+                ckFailTotal++
                 if ckFailSeq[bitIdx] == 0
                     ckFailStage[bitIdx] := ckStage
                     ckFailSeq[bitIdx] := ckStageSeq
@@ -3382,7 +3390,9 @@ PRI ckData(pWork) | sector, status, got, bad, idx
     expect(status == sd.SUCCESS and bad >= 0 and bad < 8, SC_DATA)
     bad, status := verifyFilePattern(3, 100, 0, SYN_SALT)
     expect(status == sd.SUCCESS and bad == 100, SC_DATA)
-    bad, status := verifyFilePattern(3, 3000, 200, SYN_SALT)
+    bad, status := verifyFilePattern(3, 3000, 200, SYN_SALT)  ' past the size the sectors hold zeros: the first byte the pattern does not give is named before the chain ends
+    expect(status == sd.SUCCESS and bad >= 3000 and bad < 3072, SC_DATA)
+    bad, status := verifyFilePattern(3, 3072, 200, SYN_SALT)  ' a stretch that starts past the chain's last cluster
     expect(status == sd.E_BAD_CHAIN, SC_DATA)
     ' One inverted byte at each edge: the file's first byte, each sector's and cluster's first
     ' and last, the mutation in the middle, the file's last byte; each must be named exactly
