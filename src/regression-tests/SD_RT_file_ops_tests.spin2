@@ -48,11 +48,6 @@ CON
      SD_SCK  = 61
 #endif
 
-     ' FAT32 on-disk offsets for the raw FSInfo reads (FAT32 specification).
-     BPB_FSINFO_OFFSET     = 48             ' boot sector: FSInfo's sector, relative to the boot sector
-     FSI_FREE_COUNT_OFFSET = 488            ' FSInfo: free cluster count
-     CZ_APPEND_BYTES       = 513            ' bytes appended to the cluster-0 file: spans a sector inside the lazy cluster
-
      ' The suite reads the volume's geometry from the card's own BPB and aims every raw address
      ' with it, never with the driver's getters. VBR offsets are from the start of the boot sector.
      BPB_SEC_PER_CLUS      = $0D            ' sectors per cluster (byte)
@@ -69,8 +64,6 @@ CON
      DE_CRT_DATE           = 16             ' DIR_CrtDate
      DE_ACC_DATE           = 18             ' DIR_LstAccDate
      DE_WRT_DATE           = 24             ' DIR_WrtDate
-     DE_FILESIZE           = 28             ' DIR_FileSize
-     DE_STAMP_BYTES        = 9              ' bytes 11 to 19: attribute through last access date
      ATTR_RESERVED_BITS    = $C0            ' the top two bits of DIR_Attr, reserved
      EF_NTRES              = $19            ' planted DIR_NTRes: the two lower-case display bits ($18) and bit 0
      DE_AFTER_NTRES_BYTES  = 7             ' bytes 13 to 19: CrtTimeTenth through last access date
@@ -78,10 +71,8 @@ CON
      EF_CRT_TIME           = $6C21          ' planted DIR_CrtTime
      EF_CRT_DATE           = $4A8F          ' planted DIR_CrtDate
      EF_ACC_DATE           = $5C70          ' planted DIR_LstAccDate
-     EF_APPEND_BYTES       = 600            ' bytes written to the planted file
      EF_CREATE_DATE        = $5C6F          ' FAT date of 2026-03-15: (2026 - 1980) << 9 | 3 << 5 | 15
      EF_CREATE_TIME        = $73C0          ' FAT time of 14:30:00: 14 << 11 | 30 << 5
-     EF_WRITE_DATE         = $5C82          ' FAT date of 2026-04-02
 
 ' Enable raw sector access and debug methods for diagnostic tests
 ' TEST_HOOKS powers the cluster-0 fixture (setTestInvalidateCaches,
@@ -143,20 +134,9 @@ readBuffer_guard BYTE   0[16]
 sectorBuffer    BYTE    0[sd.SECTOR_SIZE]        ' For reading raw sectors during diagnostics
 sectorBuffer_guard BYTE 0[16]
 
-' Cluster-zero lazy-allocation fixtures (S5 witness): names, on-disk SFN
-' forms for the raw scan, a 513-byte buffer (spans a sector inside the lazy
-' cluster), and the raw-patch bookkeeping shared by make/restore helpers.
-' sectorBuffer above doubles as the raw-sector scratch.
+' Names earlier runs wrote, still deleted at clean-up
 czFile          BYTE    "CZERO.TXT", 0
 czFullFile      BYTE    "CZFULL.TXT", 0
-sfnCzero        BYTE    "CZERO   TXT"
-sfnCzFull       BYTE    "CZFULL  TXT"
-czBuf           BYTE    0[513]
-czBuf_guard     BYTE    0[16]
-czSec           LONG    -1
-czOfs           LONG    0
-czOrigHi        WORD    0
-czOrigLo        WORD    0
 
 ' Archive-bit group: fixture names, their on-disk forms for the raw scan, and where the
 ' entry last found by findRootEntryRaw() sits.
@@ -201,19 +181,7 @@ nrCtl01         BYTE    "A", $01, "B.TXT", 0
 nrCtl1F         BYTE    "A", $1F, "B.TXT", 0
 nrLeadSpace     BYTE    " AB.TXT", 0
 
-' Names an entry may carry, and the 11 bytes each is stored as
-nrOkMax         BYTE    "ABCDEFGH.XYZ", 0
-sfnOkMax        BYTE    "ABCDEFGHXYZ"
-nrOkLower       BYTE    "a.b", 0
-sfnOkLower      BYTE    "A       B  "
-nrOkTrailDot    BYTE    "foo.", 0                       ' fatgen103: "foo." -> "FOO        "
-sfnOkTrailDot   BYTE    "FOO        "
-nrOkSpace       BYTE    "A B.TXT", 0                    ' a space inside the name is legal, only the first may not be
-sfnOkSpace      BYTE    "A B     TXT"
-nrOkPunct       BYTE    "$#@!%&().~^-", 0
-sfnOkPunct      BYTE    "$#@!%&()~^-"
-nrOkHigh        BYTE    "X", $7F, $82, ".TXT", 0        ' bytes above $7E are not in the forbidden list
-sfnOkHigh       BYTE    "X", $7F, $82, "     TXT"
+' Names rename() and newDirectory() are given, and the 11 bytes each is stored as
 nrDirLower      BYTE    "lowdir", 0
 sfnDirLower     BYTE    "LOWDIR     "
 nrRenameTo      BYTE    "newname.ext", 0
@@ -273,10 +241,6 @@ roEntryBefore   BYTE    0[sd.DIR_ENTRY_SIZE]
 ncName          BYTE    "RTNC.TXT", 0
 sfnNc           BYTE    "RTNC    TXT"
 neName          BYTE    "RTNE.TXT", 0
-xlaName         BYTE    "RTXLA.TXT", 0
-sfnXla          BYTE    "RTXLA   TXT"
-xleName         BYTE    "RTXLE.TXT", 0
-sfnXle          BYTE    "RTXLE   TXT"
 ncEntryBefore   BYTE    0[sd.DIR_ENTRY_SIZE]
 
 ' Entry-field group: a file whose entry carries bytes the driver does not own, the name it is
@@ -291,9 +255,7 @@ efHiddenName    BYTE    "RTHHID.TXT", 0
 sfnEfHidden     BYTE    "RTHHID  TXT"
 efEntryBefore   BYTE    0[sd.DIR_ENTRY_SIZE]            ' the planted entry before the write, rename and move
 
-' Empty-create group
-emName          BYTE    "EMPTY.DAT", 0
-sfnEmpty        BYTE    "EMPTY   DAT"
+' A 600-byte pattern buffer
 emBuf           BYTE    0[600]
 emBuf_guard     BYTE    0[16]
 
@@ -380,7 +342,7 @@ PRI runSuiteBody() | status
     utils.showSubTestResults()
     suite_done := 1
 
-PRI runTests() | result, handle, hndl1, hndl2, hndl3, fileSize, bytesWritten, bytesRead, root_sec, idx, d_sec, d_buftype, d_token, d_b0, d_b1, d_b2, d_b3, d_pbuf, d_bef0, d_bef1, d_bef2, d_bef3, d_spi, freeAtCzero, hiddenCluster, entriesBefore, entriesAfter, dotsBefore, dotsAfter, bRaw, chainClusters
+PRI runTests() | result, handle, hndl1, hndl2, hndl3, fileSize, bytesWritten, bytesRead, root_sec, idx, d_sec, d_buftype, d_token, d_b0, d_b1, d_b2, d_b3, d_pbuf, d_bef0, d_bef1, d_bef2, d_bef3, d_spi, entriesBefore, entriesAfter, dotsBefore, dotsAfter, bRaw
 '' Main entry point for file operations regression tests
 ''
 '' Tests file create, open, close, delete, rename
@@ -830,15 +792,15 @@ PRI runTests() | result, handle, hndl1, hndl2, hndl3, fileSize, bytesWritten, by
     utils.showSubTestResults()
     utils.setCheckCountPerTest(1)
 
+    ' A new file's first cluster and size 0, and an empty entry that names another file's
+    ' cluster opened for writing, are the file-write suite's clauses
     archiveBitGroup()
     nameRulesGroup()
     kanjiNameGroup()
-    emptyCreateGroup()
     fileNameShapeGroup()
     moveByStoredNameGroup()
     readOnlyGroup()
     noClusterReadGroup()
-    emptyEntryClusterGroup()
     entryFieldsGroup()
     hiddenListingGroup()
 
@@ -1064,125 +1026,8 @@ PRI runTests() | result, handle, hndl1, hndl2, hndl3, fileSize, bytesWritten, by
     utils.showSubTestResults()
     utils.setCheckCountPerTest(1)
 
-    ' ----------------------------------
-    ' TEST GROUP: Cluster-zero lazy allocation
-    ' ----------------------------------
-    ' A PC-written empty file carries start cluster 0. Without lazy allocation the first
-    ' writeHandle() would trip the metadata backstop (E_BAD_CHAIN) and the file
-    ' would be permanently unappendable. The fixture fabricates that shape raw
-    ' (idiom established by SD_RT_directory_tests' makeClusterZeroFile); the
-    ' append must lazily allocate a real first cluster, publish it to the
-    ' on-disk entry, and the data must read back.
-    ' THE HIDDEN CLUSTER: fabrication hides the cluster the fixture's first byte gave the
-    ' file (createFileNew() itself leaves the entry at cluster 0), and a SUCCESSFUL lazy
-    ' append gives the entry a NEW cluster, so the
-    ' delete frees the new one and nothing reaches the hidden one. Its number is
-    ' the one the patch saved; after the delete the group asserts by raw FAT read
-    ' that exactly it is still allocated, returns it with debugFreeLostCluster(),
-    ' and checks that the free count is the one the group started with. The
-    ' disk-full case restores its fixture and leaves nothing behind.
-    utils.startTestGroup(@"Cluster-Zero Lazy Allocation")
-
-    sd.sync()                                                                   ' FSInfo now holds the driver's own count
-    freeAtCzero := fsInfoLong(FSI_FREE_COUNT_OFFSET)
-
-    utils.startTest(@"Fabricate cluster-0 empty file (raw patch)")
-    result := makeClusterZeroFile(@czFile, @sfnCzero)
-    utils.evaluateBool(result, @"fixture fabricated", true)
-    hiddenCluster := (czOrigHi << 16) | czOrigLo                                ' saved by the patch; a data cluster only when result is TRUE and it is >= ROOT_CLUSTER
-
-    ' Gated on the fixture: probing a missing/unpatched file would exercise
-    ' the ordinary append path and score green for the wrong reason
-    utils.startTest(@"Append to cluster-0 file lazily allocates")
-    utils.setCheckCountPerTest(4)
-    utils.initGuard(@czBuf_guard)                                               ' unconditional: checkGuard below runs whenever the read opens
-    if result
-        handle := sd.openFileWrite(@czFile)
-        utils.evaluateSubBool(handle >= 0, @"openFileWrite on cluster-0 file", true)
-        bytesWritten := -1
-        if handle >= 0
-            utils.fillBufferWithPattern(@czBuf, 513, $5A)
-            bytesWritten := sd.writeHandle(handle, @czBuf, 513)                 ' 513 spans a sector inside the lazy cluster
-            sd.closeFileHandle(handle)
-        utils.evaluateSubValue(bytesWritten, @"513-byte write accepted", 513)
-        bytesRead := -1
-        handle := sd.openFileRead(@czFile)
-        if handle >= 0
-            bytefill(@czBuf, 0, 513)
-            bytesRead := sd.readHandle(handle, @czBuf, 513)
-            utils.checkGuard(@czBuf_guard, @"czBuf guard")
-            sd.closeFileHandle(handle)
-        utils.evaluateSubValue(bytesRead, @"513 bytes read back", 513)
-        utils.evaluateSubBool(utils.verifyBufferPattern(@czBuf, 513, $5A), @"data matches pattern", true)
-    else
-        utils.evaluateSubBool(false, @"openFileWrite on cluster-0 file", true)
-        utils.evaluateSubBool(false, @"513-byte write accepted", true)
-        utils.evaluateSubBool(false, @"513 bytes read back", true)
-        utils.evaluateSubBool(false, @"data matches pattern", true)
-    utils.showSubTestResults()
-
-    utils.startTest(@"Entry now names a real cluster (raw witness)")
-    utils.setCheckCountPerTest(2)
-    idx := readCzEntryCluster()
-    if idx >= 0
-        debug("  entry start cluster now ", udec_(idx), ", the hidden cluster ", udec_(hiddenCluster), ", the volume's last cluster ", udec_(geoTotalClus + 1))
-        utils.evaluateSubBool(idx +>= sd.ROOT_CLUSTER AND idx +<= geoTotalClus + 1 AND idx <> hiddenCluster, @"entry cluster is a cluster of the volume and not the hidden one", true)
-    else
-        utils.evaluateSubBool(false, @"entry raw re-read", true)
-    ' The chain the entry starts, walked in FAT1 raw: as many clusters as the appended bytes need
-    chainClusters := -1
-    if idx >= 0
-        chainClusters := chainLength(idx)
-    utils.evaluateSubValue(chainClusters, @"the chain the entry starts holds the appended bytes (raw FAT walk)", (CZ_APPEND_BYTES + geoSecPerClus * sd.SECTOR_SIZE - 1) / (geoSecPerClus * sd.SECTOR_SIZE))
-    utils.showSubTestResults()
-
-    utils.startTest(@"Lazy-alloc fixture cleanup")
-    utils.evaluateSingleValue(sd.deleteFile(@czFile), @"delete appended file", sd.SUCCESS)
-    czSec := -1                                                                 ' happy path never restores (see the hidden-cluster note above)
-
-    if result AND hiddenCluster +>= sd.ROOT_CLUSTER
-        reclaimLostCluster(@"Fabrication left exactly the hidden cluster allocated", hiddenCluster, sd.FAT32_EOC_MARK)
-
-    utils.startTest(@"Disk-full during lazy allocation fails closed")
-    utils.setCheckCountPerTest(4)
-    result := makeClusterZeroFile(@czFullFile, @sfnCzFull)
-    utils.evaluateSubBool(result, @"second fixture fabricated", true)
-    if result
-        handle := sd.openFileWrite(@czFullFile)
-        bytesWritten := 0
-        if handle >= 0
-            sd.setTestMaxClusters(1)                                            ' every allocation refused
-            bytesWritten := sd.writeHandle(handle, @czBuf, 16)
-            sd.clearTestErrors()
-            sd.closeFileHandle(handle)
-        utils.evaluateSubValue(bytesWritten, @"write returns E_DISK_FULL", sd.E_DISK_FULL)
-        ' The entry must still read cluster-0 / size-0 (raw witness)
-        idx := readCzEntryCluster()
-        if idx >= 0
-            utils.evaluateSubValue(idx, @"entry still cluster 0", 0)
-            utils.evaluateSubValue(LONG[@sectorBuffer + czOfs + sd.DE_FILESIZE_OFFSET], @"entry still size 0", 0)
-        else
-            utils.evaluateSubBool(false, @"entry still cluster 0", true)
-            utils.evaluateSubBool(false, @"entry still size 0", true)
-    else
-        utils.evaluateSubBool(false, @"write returns E_DISK_FULL", true)
-        utils.evaluateSubBool(false, @"entry still cluster 0", true)
-        utils.evaluateSubBool(false, @"entry still size 0", true)
-    utils.showSubTestResults()
-
-    utils.startTest(@"Disk-full fixture teardown (restore + delete)")
-    utils.evaluateBool(restoreClusterZeroFile(@czFullFile), @"fixture removed, nothing leaked", true)
-
-    ' Both fixtures are gone and the hidden cluster is back, so the group has freed
-    ' every cluster it took.
-    utils.startTest(@"Free count is what it was when the group began")
-    utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(sd.sync(), @"sync() publishes the driver's count", sd.SUCCESS)
-    if freeAtCzero >= 0
-        utils.evaluateSubValue(fsInfoLong(FSI_FREE_COUNT_OFFSET), @"FSInfo free count is the one the group began with", freeAtCzero)
-    else
-        utils.evaluateSubBool(false, @"FSInfo free count was read when the group began", true)
-    utils.showSubTestResults()
+    ' An empty cluster-0 file reopened for writing, its first write allocating or refused for
+    ' want of space, is the file-write suite's clause
 
     ' ----------------------------------
     ' Cleanup: Delete test files
@@ -1460,20 +1305,20 @@ PRI restoreIfRenamed(status)
 
 PRI archiveBitGroup() | handle, bOk, bClear, bSet
 ' ATTR_ARCHIVE is set by the driver "when a file is created, renamed, or written to"
-' (fatgen103, the ATTR_ARCHIVE row). The bit is cleared RAW on a file's directory entry and
-' the file is then written, and again then renamed, each time reading the entry's attribute
-' byte back raw. A renamed directory is not a file: its attribute byte stays ATTR_DIRECTORY.
-' The fixtures are removed through the driver.
+' (fatgen103, the ATTR_ARCHIVE row). The create and the write halves are the file-write suite's;
+' here the bit is cleared RAW on a written file's directory entry and the file is then renamed,
+' reading the entry's attribute byte back raw. A renamed directory is not a file: its attribute
+' byte stays ATTR_DIRECTORY. The fixtures are removed through the driver.
 '
 ' @local handle - Fixture handle
 ' @local bOk - A step succeeded
 ' @local bClear - The raw clear landed
 ' @local bSet - The entry reads back with the bit set
 
-    utils.startTestGroup(@"ATTR_ARCHIVE is set when a file is created, written or renamed")
+    utils.startTestGroup(@"ATTR_ARCHIVE is set when a file is renamed")
 
-    utils.startTest(@"The archive bit follows create, write and rename")
-    utils.setCheckCountPerTest(6)
+    utils.startTest(@"The archive bit follows a rename, and a renamed directory keeps ATTR_DIRECTORY alone")
+    utils.setCheckCountPerTest(3)
 
     sd.deleteFile(@arcFile)
     sd.deleteFile(@arcRenamed)
@@ -1486,34 +1331,13 @@ PRI archiveBitGroup() | handle, bOk, bClear, bSet
         bOk := sd.writeHandle(handle, @testContent1, strsize(@testContent1)) == strsize(@testContent1)
         if sd.closeFileHandle(handle) <> sd.SUCCESS
             bOk := false
-    bSet := false
+
+    ' Renamed: clear the bit behind the driver's back, rename, read the renamed entry.
+    bClear := false
     if bOk
         if findRootEntryRaw(@sfnArcFile)
-            bSet := (arcEntryAttr() & sd.ATTR_ARCHIVE) <> 0
-    utils.evaluateSubBool(bSet, @"a created file's entry has the archive bit", true)
-
-    ' Written to: clear the bit behind the driver's back, write, close.
-    bClear := false
-    if bSet
-        bClear := setArcBitRaw(false)
-    utils.evaluateSubBool(bClear, @"the archive bit is cleared raw (precondition)", true)
-    handle := -1
-    if bClear
-        handle := sd.openFileWrite(@arcFile)
-    if handle >= 0
-        sd.writeHandle(handle, @testContent1, strsize(@testContent1))
-        sd.closeFileHandle(handle)
-    bSet := false
-    if bClear AND handle >= 0
-        if findRootEntryRaw(@sfnArcFile)
-            bSet := (arcEntryAttr() & sd.ATTR_ARCHIVE) <> 0
-    utils.evaluateSubBool(bSet, @"a file written to has the archive bit again", true)
-
-    ' Renamed: clear it again, rename, read the renamed entry.
-    bClear := false
-    if bSet
-        bClear := setArcBitRaw(false)
-    utils.evaluateSubBool(bClear, @"the archive bit is cleared raw again (precondition)", true)
+            bClear := setArcBitRaw(false)
+    utils.evaluateSubBool(bClear, @"a written file's archive bit is cleared raw (precondition)", true)
     bSet := false
     if bClear
         if sd.rename(@arcFile, @arcRenamed) == sd.SUCCESS
@@ -1591,114 +1415,6 @@ PRI setArcBitRaw(bSet) : bLanded
             if sd.readSectorRaw(arcSec, @sectorBuffer) == sd.SUCCESS
                 bLanded := ((arcEntryAttr() & sd.ATTR_ARCHIVE) <> 0) == bSet
 
-PRI makeClusterZeroFile(pName, pSfn) : bOk | rootSec, secIdx, entryOfs, pEntry, bDone, bWrote
-' Fabricate what a PC writes for an empty file that once had data: a directory entry whose
-' first-cluster words are 0 while its cluster is still allocated. createFileNew() leaves the
-' entry at cluster 0, so one byte is written first to give the file a real cluster; the
-' entry is then patched RAW -- readSectorRaw, zero DE_CLUS_HI/LO and the size,
-' writeSectorRaw -- behind the filesystem's back, and setTestInvalidateCaches() forces the
-' driver to re-read the patched entry from the card. The original cluster words are
-' saved so restoreClusterZeroFile() can undo the patch BEFORE the delete.
-'
-' Copy of the reference implementation in SD_RT_directory_tests, parameterized
-' for this suite's two fixtures (it cannot live in
-' isp_rt_utilities -- that object deliberately holds no sd reference).
-'
-' @param pName - Pointer to filename to create in the CURRENT directory (root expected)
-' @param pSfn - Pointer to the name's 11-byte space-padded on-disk SFN form
-' @returns bOk - TRUE when the file exists on disk with cluster words 0 and the byte written
-'               gave it a cluster (czOrigHi / czOrigLo)
-' @local rootSec - First sector of the root directory
-' @local secIdx - Create handle briefly, then root-sector scan index
-' @local entryOfs - Byte offset of the entry within its sector
-' @local pEntry - Pointer to the entry under inspection in sectorBuffer
-' @local bDone - TRUE once the end-of-directory terminator was seen
-' @local bWrote - The first byte was written and the file closed
-
-    bOk := false
-    czSec := -1
-    czOrigHi := 0                                                               ' a failed fixture leaves no cluster to be taken for the hidden one
-    czOrigLo := 0
-    bDone := false
-    secIdx := sd.createFileNew(pName)
-    if secIdx < 0
-        return
-    bWrote := sd.writeHandle(secIdx, @czBuf, 1) == 1                            ' the first write allocates the cluster the patch hides
-    if sd.closeFileHandle(secIdx) <> sd.SUCCESS
-        bWrote := false
-    ifnot bWrote
-        return                                                                  ' no cluster was given to the file, so there is none to hide
-
-    ' Scan covers the root's FIRST cluster only -- on a root grown past one
-    ' cluster the fresh entry can land further out and the fixture fails
-    ' VISIBLY (never silently probing the wrong thing)
-    rootSec := geoRootSec
-    repeat secIdx from 0 to geoSecPerClus - 1
-        if sd.readSectorRaw(rootSec + secIdx, @sectorBuffer) < 0
-            quit
-        repeat entryOfs from 0 to sd.LAST_DIR_ENTRY_OFFSET step sd.DIR_ENTRY_SIZE
-            pEntry := @sectorBuffer + entryOfs
-            if BYTE[pEntry] == 0                                                ' end-of-directory: nothing lives beyond
-                bDone := true
-                quit
-            if BYTE[pEntry] <> sd.DIR_ENTRY_DELETED AND sfnMatches(pEntry, pSfn)
-                czSec := rootSec + secIdx
-                czOfs := entryOfs
-                quit
-        if czSec >= 0 OR bDone
-            quit
-    if czSec < 0
-        return
-
-    czOrigHi := WORD[@sectorBuffer + czOfs + sd.DE_CLUS_HI_OFFSET]              ' save for the paired restore
-    czOrigLo := WORD[@sectorBuffer + czOfs + sd.DE_CLUS_LO_OFFSET]
-    WORD[@sectorBuffer + czOfs + sd.DE_CLUS_HI_OFFSET] := 0
-    WORD[@sectorBuffer + czOfs + sd.DE_CLUS_LO_OFFSET] := 0
-    LONG[@sectorBuffer + czOfs + sd.DE_FILESIZE_OFFSET] := 0                    ' an empty file, as a PC leaves one
-    if writeGuarded(czSec, @sectorBuffer) < 0
-        czSec := -1                                                             ' patch never landed -- nothing to restore
-        return
-    sd.setTestInvalidateCaches()                                                  ' the patched entry must be re-read from the card
-    bOk := true
-
-PRI restoreClusterZeroFile(pName) : bOk | status
-' Undo the raw cluster-0 patch, then delete the fixture through the normal
-' API. Restoring the saved cluster words FIRST means deleteFile() frees the
-' file's real chain -- raw-patch discipline: capture, patch, probe, restore,
-' then clean up through the front door.
-'
-' @param pName - Pointer to the fixture's filename (in the current directory, root expected)
-' @returns bOk - TRUE when restore (if armed) and delete both succeeded
-' @local status - Intermediate API status
-
-    bOk := true
-    if czSec >= 0
-        if sd.readSectorRaw(czSec, @sectorBuffer) == sd.SUCCESS
-            WORD[@sectorBuffer + czOfs + sd.DE_CLUS_HI_OFFSET] := czOrigHi
-            WORD[@sectorBuffer + czOfs + sd.DE_CLUS_LO_OFFSET] := czOrigLo
-            if writeGuarded(czSec, @sectorBuffer) < 0
-                bOk := false
-            sd.setTestInvalidateCaches()
-        else
-            bOk := false
-        czSec := -1
-    status := sd.deleteFile(pName)
-    if status < 0
-        bOk := false
-
-PRI readCzEntryCluster() : cluster
-' Raw-read the tracked fixture entry's sector into sectorBuffer and return the
-' entry's start-cluster value -- the independent witness both cluster-0 tests
-' share. Leaves sectorBuffer loaded so a caller can also inspect other entry
-' fields (the disk-full test reads DE_FILESIZE from it).
-'
-' @returns cluster - Entry's start cluster (>= 0), or -1 when untracked or the raw read failed
-
-    cluster := -1
-    if czSec >= 0
-        if sd.readSectorRaw(czSec, @sectorBuffer) == sd.SUCCESS
-            cluster := (WORD[@sectorBuffer + czOfs + sd.DE_CLUS_HI_OFFSET] << 16) | WORD[@sectorBuffer + czOfs + sd.DE_CLUS_LO_OFFSET]
-
 PRI sfnMatches(pEntry, pSfn) : bMatch | idx
 ' Compare a directory entry's 11-byte on-disk SFN field against an expected name
 '
@@ -1713,28 +1429,6 @@ PRI sfnMatches(pEntry, pSfn) : bMatch | idx
             bMatch := false
             quit
 
-PRI reclaimLostCluster(pWhat, cluster, expectedCell)
-' One scored test for one lost cluster: its cell, read from both FAT copies on the card, is
-' exactly the value the fixture left there -- the leak, asserted as a value. The cluster is
-' then returned with debugFreeLostCluster(), which zeroes the cell in both copies and counts it
-' in the driver's own free count, so no cached FAT sector or count is left behind to contradict
-' the card. The return is the setup of the free-count test that ends the group: a refused
-' return is scored as that failed setup. SD_RT_test_hooks_tests proves debugFreeLostCluster()
-' itself. isp_rt_utilities cannot hold this helper, because it holds no sd reference.
-'
-' @param pWhat - Name of the test: what left the cluster lost
-' @param cluster - The lost cluster
-' @param expectedCell - The cell the fixture left (an end-of-chain mark)
-
-    utils.startTest(pWhat)
-    utils.setCheckCountPerTest(2)
-    debug("  lost cluster ", udec_(cluster), ", expected cell ", uhex_long_(expectedCell))
-    utils.evaluateSubValueHex(fatCell(1, cluster), @"FAT1 cell", expectedCell)
-    utils.evaluateSubValueHex(fatCell(2, cluster), @"FAT2 cell", expectedCell)
-    utils.showSubTestResults()
-
-    utils.requireSetup(sd.debugFreeLostCluster(cluster) == sd.SUCCESS, @"SETUP: debugFreeLostCluster() returns the lost cluster to the free pool")
-
 PRI fatCell(fatCopy, cluster) : value
 ' One cluster's cell in FAT1 or FAT2, read from the card past every driver cache.
 '
@@ -1745,20 +1439,6 @@ PRI fatCell(fatCopy, cluster) : value
     if sd.readSectorRaw(geoFatSec + (fatCopy - 1) * geoSecPerFat + (cluster >> 7), @fatScratch) <> sd.SUCCESS
         return -1
     value := LONG[@fatScratch + ((cluster & 127) << 2)] & sd.FAT32_ENTRY_MASK
-
-PRI fsInfoLong(offset) : value | vbrSec
-' One long of the FSInfo sector, read from the card. Call sync() first: FSInfo holds the
-' driver's own free count only once sync() has published it.
-'
-' @param offset - Byte offset within FSInfo
-' @returns value - The long, or -1 when the boot sector or FSInfo cannot be read
-
-    vbrSec := geoVbrSec
-    if sd.readSectorRaw(vbrSec, @fatScratch) <> sd.SUCCESS
-        return -1
-    if sd.readSectorRaw(vbrSec + WORD[@fatScratch + BPB_FSINFO_OFFSET], @fatScratch) <> sd.SUCCESS
-        return -1
-    value := LONG[@fatScratch + offset]
 
 PRI nameRulesGroup() | handle, status, bPatched, bRead
 ' fatgen103 "DIR_Name": a short name is 1 to 8 characters, an optional "." and up to 3 more,
@@ -1823,17 +1503,7 @@ PRI nameRulesGroup() | handle, status, bPatched, bRead
     utils.showSubTestResults()
     utils.setCheckCountPerTest(1)
 
-    utils.startTest(@"A legal name is stored upper case in its 11 bytes, opens and deletes")
-    utils.setCheckCountPerTest(24)
-    acceptedName(@nrOkMax, @sfnOkMax, @"8.3 at its longest")
-    acceptedName(@nrOkLower, @sfnOkLower, @"lower case, one-character parts")
-    acceptedName(@nrOkTrailDot, @sfnOkTrailDot, @"trailing dot, no extension")
-    acceptedName(@nrOkSpace, @sfnOkSpace, @"a space inside the name")
-    acceptedName(@nrOkPunct, @sfnOkPunct, @"punctuation the specification allows")
-    acceptedName(@nrOkHigh, @sfnOkHigh, @"bytes $7F and $82")
-    utils.showSubTestResults()
-    utils.setCheckCountPerTest(1)
-
+    ' A legal name stored upper case by createFileNew() is the file-write suite's clause
     utils.startTest(@"rename() and newDirectory() store a legal name upper case")
     utils.setCheckCountPerTest(6)
     sd.deleteFile(@nrRenameTo)                          ' standalone armor: the names this test creates start absent
@@ -1952,36 +1622,6 @@ PRI refusedName(pName, pLabel) | status, countBefore, countAfter
     countAfter := countVisibleEntries(@nrDots)
     utils.evaluateSubValue(countAfter, @"the directory lists the same entries", countBefore)
 
-PRI acceptedName(pName, pSfn, pLabel) | handle, bMade, bRead
-' One name an entry may carry. Four sub-checks: createFileNew() makes the file and writes four
-' bytes, the root entry holds exactly the 11 bytes pSfn, the file opens by the name and reads
-' the bytes back, and deleteFile() removes it. The file is gone afterwards.
-'
-' @param pName - The name
-' @param pSfn - The 11 bytes the entry must hold
-' @param pLabel - What the first sub-check says
-' @local handle - File handle
-' @local bMade - The file was created, written and closed
-' @local bRead - The file read back as written
-
-    sd.deleteFile(pName)                                ' a survivor of an aborted run would refuse the create
-    bMade := false
-    handle := sd.createFileNew(pName)
-    if handle >= 0
-        bMade := sd.writeHandle(handle, @nrOkText, strsize(@nrOkText)) == strsize(@nrOkText)
-        if sd.closeFileHandle(handle) <> sd.SUCCESS
-            bMade := false
-    utils.evaluateSubBool(bMade, pLabel, true)
-    utils.evaluateSubBool(findRootEntryRaw(pSfn), @"the entry holds the upper-case 11-byte form", true)
-    bRead := false
-    handle := sd.openFileRead(pName)
-    if handle >= 0
-        bytefill(@readBuffer, 0, 8)
-        bRead := sd.readHandle(handle, @readBuffer, strsize(@nrOkText)) == strsize(@nrOkText) AND strcomp(@readBuffer, @nrOkText)
-        sd.closeFileHandle(handle)
-    utils.evaluateSubBool(bRead, @"the file opens by the name and reads back", true)
-    utils.evaluateSubValue(sd.deleteFile(pName), @"deleteFile() by the name", sd.SUCCESS)
-
 PRI rawRootByte0(pTail) : byte0 | rootSec, secIdx, entryOfs, pEntry, bDone, idx, bSame
 ' The first byte of a root entry found by the 10 bytes after it, live or deleted, straight
 ' from the card: a name that starts with $E5 is $05 while it is live and $E5 once deleted, and
@@ -2040,8 +1680,10 @@ PRI kanjiNameGroup() | handle, bMade, bRead, bListed, idx, pEntry, freeBefore, b
 
     utils.startTestGroup(@"A name that starts with $E5 is stored as $05")
 
-    utils.startTest(@"A name starting with $E5 is stored as $05, listed, opened, renamed and deleted")
-    utils.setCheckCountPerTest(12)
+    ' createFileNew() storing the $E5 as $05 is the file-write suite's clause; here the file is
+    ' the listing's, the lookups' and the rename's fixture
+    utils.startTest(@"A file whose name starts with $E5 is listed and opened by that name, renamed back to it as $05, and deleted to $E5")
+    utils.setCheckCountPerTest(11)
     sd.changeDirectory(@"/")
     sd.deleteFile(@kanjiName)
     sd.deleteFile(@kanjiPlain)
@@ -2054,7 +1696,6 @@ PRI kanjiNameGroup() | handle, bMade, bRead, bListed, idx, pEntry, freeBefore, b
         if sd.closeFileHandle(handle) <> sd.SUCCESS
             bMade := false
     utils.evaluateSubBool(bMade, @"the file is created and written", true)
-    utils.evaluateSubValue(rawRootByte0(@kanjiTail), @"DIR_Name[0] on the card is $05", $05)
 
     bListed := false
     idx := 0
@@ -2097,93 +1738,6 @@ PRI entryClusterRaw() : cluster
 ' @returns cluster - The entry's first cluster
 
     cluster := (WORD[@sectorBuffer + arcOfs + sd.DE_CLUS_HI_OFFSET] << 16) | WORD[@sectorBuffer + arcOfs + sd.DE_CLUS_LO_OFFSET]
-
-PRI chainLength(first) : count | cluster, cell
-' Clusters in the chain that starts at first, counted from FAT1 read raw. 0 for a first cluster
-' below ROOT_CLUSTER.
-'
-' @param first - The first cluster
-' @returns count - Clusters in the chain, or -1 when a cell cannot be read or the chain runs past 4096
-' @local cluster - The cluster being counted
-' @local cell - Its FAT1 cell
-
-    count := 0
-    cluster := first
-    repeat while cluster +>= sd.ROOT_CLUSTER
-        cell := fatCell(1, cluster)
-        if cell < 0 OR ++count > 4096
-            return -1
-        if cell +>= sd.FAT32_EOC_MIN
-            quit
-        cluster := cell
-
-PRI emptyCreateGroup() | handle, bMade, freeBefore, written, bFound, clusters, clusBytes, bRead
-' fatgen103: "a zero-length file -- a file that has no data allocated to it -- has a first
-' cluster number of 0". A file made with createFileNew() and closed with nothing written has
-' first cluster 0 and size 0 and takes no space from the volume; its first write allocates the
-' first cluster, and the chain that results is as long as the data needs.
-'
-' @local handle - File handle
-' @local bMade - A step succeeded
-' @local freeBefore - Free sectors before the file was made
-' @local written - writeHandle() count
-' @local bFound - The root entry was found
-' @local clusters - Clusters in the file's chain
-' @local clusBytes - Bytes per cluster
-' @local bRead - The file read back as written
-
-    utils.startTestGroup(@"A new file has no cluster until it is written")
-
-    utils.startTest(@"createFileNew() and close with no write leave first cluster 0, size 0 and the free space; the first write allocates")
-    utils.setCheckCountPerTest(13)
-    sd.changeDirectory(@"/")
-    sd.deleteFile(@emName)
-    clusBytes := geoSecPerClus * sd.SECTOR_SIZE
-    freeBefore := sd.freeSpace()
-
-    bMade := false
-    handle := sd.createFileNew(@emName)
-    if handle >= 0
-        bMade := sd.closeFileHandle(handle) == sd.SUCCESS
-    utils.evaluateSubBool(bMade, @"created and closed with nothing written", true)
-    bFound := findRootEntryRaw(@sfnEmpty)
-    utils.evaluateSubBool(bFound, @"the root holds the entry", true)
-    utils.evaluateSubValue(entryClusterRaw(), @"first cluster is 0", 0)
-    utils.evaluateSubValue(LONG[@sectorBuffer + arcOfs + sd.DE_FILESIZE_OFFSET], @"size is 0", 0)
-    utils.evaluateSubValue(sd.freeSpace(), @"free space is what it was", freeBefore)
-
-    utils.fillBufferWithPattern(@emBuf, 600, $3C)
-    utils.initGuard(@emBuf_guard)
-    written := -1
-    handle := sd.openFileWrite(@emName)
-    if handle >= 0
-        written := sd.writeHandle(handle, @emBuf, 600)
-        if sd.closeFileHandle(handle) <> sd.SUCCESS
-            written := -1
-    utils.evaluateSubValue(written, @"600 bytes written to the empty file", 600)
-    bFound := findRootEntryRaw(@sfnEmpty)
-    ' A cluster of the volume is one from 2 to the last, whose number the BPB gives
-    if bFound AND NOT (entryClusterRaw() +>= sd.ROOT_CLUSTER AND entryClusterRaw() +<= geoTotalClus + 1)
-        debug("  first cluster ", udec_(entryClusterRaw()), ", the volume's clusters run 2 to ", udec_(geoTotalClus + 1))
-    utils.evaluateSubBool(bFound AND entryClusterRaw() +>= sd.ROOT_CLUSTER AND entryClusterRaw() +<= geoTotalClus + 1, @"first cluster is a cluster of the volume", true)
-    utils.evaluateSubValue(LONG[@sectorBuffer + arcOfs + sd.DE_FILESIZE_OFFSET], @"size is 600", 600)
-    clusters := chainLength(entryClusterRaw())
-    utils.evaluateSubValue(clusters, @"the chain is as long as 600 bytes need", (600 + clusBytes - 1) / clusBytes)
-    utils.evaluateSubValue(sd.freeSpace(), @"free space fell by exactly that chain", freeBefore - clusters * geoSecPerClus)
-
-    bRead := false
-    handle := sd.openFileRead(@emName)
-    if handle >= 0
-        bytefill(@emBuf, 0, 600)
-        bRead := sd.readHandle(handle, @emBuf, 600) == 600 AND utils.verifyBufferPattern(@emBuf, 600, $3C)
-        sd.closeFileHandle(handle)
-    utils.checkGuard(@emBuf_guard, @"emBuf guard")
-    utils.evaluateSubBool(bRead, @"the 600 bytes read back as written", true)
-    utils.evaluateSubValue(sd.deleteFile(@emName), @"deleteFile()", sd.SUCCESS)
-    utils.evaluateSubValue(sd.freeSpace(), @"free space is back to what it was", freeBefore)
-    utils.showSubTestResults()
-    utils.setCheckCountPerTest(1)
-    sd.deleteFile(@emName)
 
 PRI findEntryRawIn(firstSec, pSfn) : bFound | secIdx, entryOfs, pEntry, bDone
 ' Find a live entry by its 11-byte name in the first cluster of any directory, straight from the
@@ -2529,9 +2083,11 @@ PRI entryFieldsGroup() | handle, bOk, rootSec, destSec, crtTime
 ' write stamp, the first cluster, the name and the archive bit, and leaves every other byte of an
 ' entry as it found it, whatever another system put there, DIR_NTRes included.
 '
-' Case 1: a created entry, read back raw. Case 2: those bytes are planted raw with other values on
-' an entry; the file is then written, renamed and moved to another directory, and its entry is
-' read raw after each. The fixtures are removed through the driver.
+' Case 1: a created entry's stamps, read back raw; the zero bytes of a created entry, and a
+' write's keeping of the bytes it does not own, are the file-write suite's clauses. Case 2: those
+' bytes are planted raw with other values on an entry; the file is then renamed and moved to
+' another directory, and its entry is read raw after each. The fixtures are removed through the
+' driver.
 '
 ' @local handle - Fixture handle
 ' @local bOk - A step or check passed
@@ -2547,17 +2103,13 @@ PRI entryFieldsGroup() | handle, bOk, rootSec, destSec, crtTime
     sd.deleteFile(@efMovedPath)
     sd.deleteFile(@mvDirName)
 
-    utils.startTest(@"A create writes zero in the reserved attribute bits, DIR_NTRes, DIR_CrtTimeTenth and DIR_LstAccDate, and the creation and write stamps from the clock")
-    utils.setCheckCountPerTest(8)
+    utils.startTest(@"A create writes the creation and write stamps from the clock")
+    utils.setCheckCountPerTest(4)
     sd.setDate(2026, 3, 15, 14, 30, 0)
     handle := sd.createFileNew(@efName)
     if handle >= 0
         sd.closeFileHandle(handle)
     utils.evaluateSubBool(findRootEntryRaw(@sfnEf), @"the entry was created", true)
-    utils.evaluateSubValueHex(arcEntryAttr(), @"DIR_Attr: only the archive bit, so both reserved bits are 0", sd.ATTR_ARCHIVE)
-    utils.evaluateSubValueHex(entryByteAt(DE_NTRES), @"DIR_NTRes", 0)
-    utils.evaluateSubValueHex(entryByteAt(DE_CRT_TENTH), @"DIR_CrtTimeTenth", 0)
-    utils.evaluateSubValueHex(entryWordAt(DE_ACC_DATE), @"DIR_LstAccDate", 0)
     utils.evaluateSubValueHex(entryWordAt(DE_CRT_DATE), @"DIR_CrtDate is the date set", EF_CREATE_DATE)
     crtTime := entryWordAt(DE_CRT_TIME)
     ifnot crtTime >= EF_CREATE_TIME AND crtTime <= EF_CREATE_TIME + 2
@@ -2567,8 +2119,8 @@ PRI entryFieldsGroup() | handle, bOk, rootSec, destSec, crtTime
     utils.showSubTestResults()
     utils.setCheckCountPerTest(1)
 
-    utils.startTest(@"A write, a rename and a move leave the reserved attribute bits, DIR_NTRes, DIR_CrtTimeTenth, the creation stamp and DIR_LstAccDate as they were")
-    utils.setCheckCountPerTest(7)
+    utils.startTest(@"A rename and a move leave the reserved attribute bits, DIR_NTRes, DIR_CrtTimeTenth, the creation stamp and DIR_LstAccDate as they were")
+    utils.setCheckCountPerTest(3)
     destSec := 0
     if sd.newDirectory(@mvDirName) == sd.SUCCESS
         if findEntryRawIn(rootSec, @sfnMvDir)
@@ -2592,20 +2144,6 @@ PRI entryFieldsGroup() | handle, bOk, rootSec, destSec, crtTime
         bOk := (arcEntryAttr() & ATTR_RESERVED_BITS) == ATTR_RESERVED_BITS AND entryByteAt(DE_NTRES) == EF_NTRES AND entryByteAt(DE_CRT_TENTH) == EF_CRT_TENTH
         bOk := bOk AND entryWordAt(DE_CRT_TIME) == EF_CRT_TIME AND entryWordAt(DE_CRT_DATE) == EF_CRT_DATE AND entryWordAt(DE_ACC_DATE) == EF_ACC_DATE
     utils.evaluateSubBool(bOk, @"the reserved attribute bits, NTRes, CrtTimeTenth, CrtTime, CrtDate and LstAccDate planted (raw)", true)
-
-    ' Written and closed, on another day
-    sd.setDate(2026, 4, 2, 9, 0, 0)
-    bOk := false
-    handle := sd.openFileWrite(@efName)
-    if handle >= 0
-        utils.fillBufferWithPattern(@emBuf, EF_APPEND_BYTES, $3C)
-        bOk := sd.writeHandle(handle, @emBuf, EF_APPEND_BYTES) == EF_APPEND_BYTES
-        if sd.closeFileHandle(handle) <> sd.SUCCESS
-            bOk := false
-    utils.evaluateSubBool(bOk AND findRootEntryRaw(@sfnEf), @"the file was written and closed", true)
-    utils.evaluateSubValue(entryLongAt(DE_FILESIZE), @"DIR_FileSize is the bytes written", EF_APPEND_BYTES)
-    utils.evaluateSubValueHex(entryWordAt(DE_WRT_DATE), @"DIR_WrtDate is the date set before the write", EF_WRITE_DATE)
-    utils.evaluateSubBool(utils.bytesEqual(@sectorBuffer + arcOfs + sd.DE_ATTR_OFFSET, @efEntryBefore + sd.DE_ATTR_OFFSET, DE_STAMP_BYTES), @"the write left DIR_Attr, NTRes, CrtTimeTenth, CrtTime, CrtDate and LstAccDate as planted", true)
 
     ' Renamed, in place: DIR_NTRes is not the driver's to change, so it and every other byte
     ' the rename does not own are as planted
@@ -2646,13 +2184,6 @@ PRI entryWordAt(offset) : value
 
     value := WORD[@sectorBuffer + arcOfs + offset]
 
-PRI entryLongAt(offset) : value
-' A little-endian long of the entry last found, from sectorBuffer.
-'
-' @param offset - Byte offset within the entry
-' @returns value - The long
-
-    value := LONG[@sectorBuffer + arcOfs + offset]
 
 PRI hiddenListingGroup() | bOk, rootSec
 ' ATTR_HIDDEN "should not show in dir listing" (fatgen103, the ATTR_HIDDEN row), and the two
@@ -2829,124 +2360,6 @@ PRI noClusterReadGroup() | handle, bOk, bPlanted, bPatchWrote, status, rootSec, 
                 bOk := readsPattern(@ncName)
     utils.evaluateSubBool(bOk, @"with the cluster words restored the file reads back its 600 bytes", true)
     utils.evaluateSubBool(sd.deleteFile(@ncName) == sd.SUCCESS AND sd.deleteFile(@neName) == sd.SUCCESS, @"both fixtures deleted", true)
-    utils.showSubTestResults()
-    utils.setCheckCountPerTest(1)
-
-PRI setEntryClusterRaw(firstSec, pSfn, cluster) : bLanded
-' Write the first-cluster words of the entry that carries pSfn in the directory at firstSec,
-' behind the driver's back, make the driver re-read, and prove the entry reads back with that
-' cluster. Leaves the entry's sector in sectorBuffer.
-'
-' @param firstSec - The directory's first sector
-' @param pSfn - The entry's 11-byte name
-' @param cluster - The first cluster to give it
-' @returns bLanded - TRUE when the entry reads back with that first cluster
-
-    bLanded := false
-    if findEntryRawIn(firstSec, pSfn)
-        WORD[@sectorBuffer + arcOfs + sd.DE_CLUS_HI_OFFSET] := cluster >> 16
-        WORD[@sectorBuffer + arcOfs + sd.DE_CLUS_LO_OFFSET] := cluster & $FFFF
-        if writeGuarded(arcSec, @sectorBuffer) == sd.SUCCESS
-            sd.setTestInvalidateCaches()
-            if findEntryRawIn(firstSec, pSfn)
-                bLanded := entryClusterRaw() == cluster
-
-PRI removeCrossLinkFixtures(rootSec, ownerClus)
-' Delete both fixtures of emptyEntryClusterGroup(). An empty-file entry that still names the
-' owner's cluster (or any cluster, when the owner's is not known) has its cluster words zeroed
-' first, so its delete cannot free a chain that belongs to the owner.
-'
-' @param rootSec - The root's first sector
-' @param ownerClus - The owner file's first cluster, or 0 when not known
-
-    if findEntryRawIn(rootSec, @sfnXle)
-        if ownerClus == 0 OR entryClusterRaw() == ownerClus
-            setEntryClusterRaw(rootSec, @sfnXle, 0)
-    sd.deleteFile(@xleName)
-    sd.deleteFile(@xlaName)
-
-PRI emptyEntryClusterGroup() | handle, bOk, bPlanted, status, rootSec, ownerClus, cell1Before, cell2Before, written
-' fatgen103: a zero-length file "has a first cluster number of 0". An empty entry that names a
-' cluster is damage, and the cluster may be another file's. The entry of an empty file is patched
-' raw to name the first cluster of a 600-byte file. Opened for writing and closed with nothing
-' written, it must not free that cluster. Opened for writing and written, its data must go to a
-' cluster of its own, and the other file must read back unchanged.
-'
-' @local handle - File handle
-' @local bOk - A check passed
-' @local bPlanted - The empty entry was patched to name the owner's cluster and reads back so
-' @local status - Most recent driver return code
-' @local rootSec - The root's first sector
-' @local ownerClus - The 600-byte file's first cluster
-' @local cell1Before - FAT1's cell for that cluster before the empty file was opened
-' @local cell2Before - FAT2's cell for that cluster before the empty file was opened
-' @local written - writeHandle() count
-
-    utils.startTestGroup(@"An empty file that names another file's cluster")
-
-    utils.startTest(@"openFileWrite() of an empty entry naming a cluster neither frees that cluster nor writes into it")
-    utils.setCheckCountPerTest(8)
-    rootSec := geoRootSec
-    sd.changeDirectory(@"/")
-    removeCrossLinkFixtures(rootSec, 0)
-
-    bPlanted := false
-    ownerClus := 0
-    cell1Before := -1
-    cell2Before := -1
-    if writePattern(@xlaName)
-        if findEntryRawIn(rootSec, @sfnXla)
-            ownerClus := entryClusterRaw()
-    if ownerClus +>= sd.ROOT_CLUSTER
-        cell1Before := fatCell(1, ownerClus)
-        cell2Before := fatCell(2, ownerClus)
-        handle := sd.createFileNew(@xleName)
-        if handle >= 0
-            if sd.closeFileHandle(handle) == sd.SUCCESS
-                if setEntryClusterRaw(rootSec, @sfnXle, ownerClus)
-                    bPlanted := LONG[@sectorBuffer + arcOfs + sd.DE_FILESIZE_OFFSET] == 0 AND cell1Before >= 0 AND cell2Before >= 0
-    utils.evaluateSubBool(bPlanted, @"RTXLE.TXT has size 0 and names RTXLA.TXT's first cluster (raw patch, read back)", true)
-
-    status := -1
-    if bPlanted
-        handle := sd.openFileWrite(@xleName)
-        status := handle
-        if handle >= 0
-            status := sd.closeFileHandle(handle)
-    utils.evaluateSubValue(status, @"opened for writing and closed with nothing written", sd.SUCCESS)
-    bOk := false
-    if bPlanted
-        bOk := fatCell(1, ownerClus) == cell1Before AND fatCell(2, ownerClus) == cell2Before
-    utils.evaluateSubBool(bOk, @"the owner's cluster cell is unchanged in both FATs (raw)", true)
-    bOk := false
-    if bPlanted
-        bOk := readsPattern(@xlaName)
-    utils.evaluateSubBool(bOk, @"RTXLA.TXT reads back its 600 bytes", true)
-
-    written := -1
-    if bPlanted                                                                 ' nested, not AND: Spin2 evaluates both sides, and the patch must not run unplanted
-        if setEntryClusterRaw(rootSec, @sfnXle, ownerClus)
-            handle := sd.openFileWrite(@xleName)
-            if handle >= 0
-                bytefill(@emBuf, $A5, 600)
-                written := sd.writeHandle(handle, @emBuf, 600)
-                if sd.closeFileHandle(handle) <> sd.SUCCESS
-                    written := -1
-    utils.evaluateSubValue(written, @"600 bytes written to the re-patched empty file and closed", 600)
-    bOk := findEntryRawIn(rootSec, @sfnXle)
-    if bOk
-        bOk := entryClusterRaw() +>= sd.ROOT_CLUSTER AND entryClusterRaw() <> ownerClus
-    utils.evaluateSubBool(bOk, @"RTXLE.TXT now names a cluster of its own (raw)", true)
-    bOk := false
-    if bPlanted
-        bOk := readsPattern(@xlaName)
-        if bOk
-            bOk := fatCell(1, ownerClus) == cell1Before AND fatCell(2, ownerClus) == cell2Before
-    utils.evaluateSubBool(bOk, @"RTXLA.TXT reads back its 600 bytes and its cluster cell is unchanged", true)
-
-    removeCrossLinkFixtures(rootSec, ownerClus)
-    bOk := NOT findEntryRawIn(rootSec, @sfnXla) AND NOT findEntryRawIn(rootSec, @sfnXle)
-    utils.evaluateSubBool(bOk, @"both fixtures deleted", true)
     utils.showSubTestResults()
     utils.setCheckCountPerTest(1)
 

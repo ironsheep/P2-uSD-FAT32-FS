@@ -129,7 +129,6 @@ dfVerifyFile    BYTE    "DFVERFY.BIN", 0
 dfNameBuf       BYTE    "DF00.BIN", 0
 
 ' The fixtures' names as a directory entry holds them (11 bytes, no terminator needed)
-vlFlush83       BYTE    "VLFLUSH TXT"
 vlLegacy83      BYTE    "VLLEGCY TXT"
 vlDate1Entry    BYTE    "VLDATE1 TXT"
 vlDate2Entry    BYTE    "VLDATE2 TXT"
@@ -302,7 +301,7 @@ PRI runSuiteBody() | status
     utils.showSubTestResults()
     suite_done := 1
 
-PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, wrtDate, wrtTime, vbrSector, found, baselineFree, filesCreated, dfHandle, maxWrites, dfSecPerClus, dfFreeClus, rootSec, lblSec, lblOfs, bBootRead, dfCapFree, dfSectors, dfWrittenSectors
+PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, wrtDate, wrtTime, vbrSector, found, baselineFree, filesCreated, dfHandle, dfSecPerClus, dfFreeClus, rootSec, lblSec, lblOfs, bBootRead, dfCapFree, dfSectors, dfWrittenSectors
 '' Main entry point for volume operation regression tests
 
     debug(" ")
@@ -567,42 +566,7 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, wrtDate, wrtTi
     ' ======================================================================
     utils.startTestGroup(@"Auto-Flush on Idle")
 
-    ' Test: Auto-flush writes dirty handle after idle period
-    utils.startTest(@"Auto-flush persists data after 300ms idle")
-    utils.setCheckCountPerTest(2)
-    sd.deleteFile(@vlFlushFile)
-    hndl1 := sd.createFileNew(@vlFlushFile)
-    utils.evaluateSubBool(hndl1 >= 0, @"create file", true)
-    if hndl1 >= 0
-        bytesWritten := sd.writeHandle(hndl1, @flushContent, strsize(@flushContent))
-        ' Do NOT close - wait for auto-flush (200ms threshold)
-        waitms(300)
-        ' The directory entry is read raw before anything else opens the file: only the idle
-        ' flush can have published the size
-        utils.evaluateSubValue(rawEntrySize(@vlFlush83), @"entry size on the card (raw)", strsize(@flushContent))
-        sd.closeFileHandle(hndl1)
-    else
-        utils.evaluateSubBool(false, @"entry size on the card (raw)", true)
-    utils.showSubTestResults()
-
-    ' Test: Auto-flush updates directory entry
-    utils.startTest(@"Auto-flush updates dir entry size")
-    utils.setCheckCountPerTest(2)
-    sd.deleteFile(@vlFlushFile)
-    hndl1 := sd.createFileNew(@vlFlushFile)
-    utils.evaluateSubBool(hndl1 >= 0, @"create file", true)
-    if hndl1 >= 0
-        ' Write twice to grow the file
-        sd.writeHandle(hndl1, @flushContent, strsize(@flushContent))
-        sd.writeHandle(hndl1, @flushContent, strsize(@flushContent))
-        waitms(300)
-        ' Verify size reflects both writes: the entry read raw, before anything else opens the file
-        utils.evaluateSubValue(rawEntrySize(@vlFlush83), @"entry size on the card after 2 writes (raw)", strsize(@flushContent) * 2)
-        sd.closeFileHandle(hndl1)
-    else
-        utils.evaluateSubBool(false, @"entry size on the card after 2 writes (raw)", true)
-    utils.showSubTestResults()
-
+    ' The idle flush publishing a written file is the file-write suite's clause
     ' Test: Auto-flush does not interfere with active I/O
     utils.startTest(@"Active I/O not disrupted by flush")
     utils.setCheckCountPerTest(2)
@@ -787,12 +751,9 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, wrtDate, wrtTi
         sd.unmount()
         return
 
-    ' Test A: E_DISK_FULL on the first write of a created file with cluster limit. A created
-    ' file has no cluster (its entry names cluster 0), so the create itself never meets the
-    ' full volume: the first write, which allocates the file's first cluster, does.
-    ' Use limit of 20 to allow root dir cluster + a few data clusters before exhaustion
-    utils.startTest(@"E_DISK_FULL on the first write of a created file with cluster limit")
-    utils.setCheckCountPerTest(3)
+    ' The fixture of the recovery test: files of one cluster each are made under a cluster limit
+    ' of DF_MAX_CLUSTERS until the first write of one is refused. E_DISK_FULL on a first write is
+    ' the file-write suite's clause; here the files are what the delete and retry below need.
     ' The cap limits clusters 2 to DF_MAX_CLUSTERS - 1 only, and each file takes one cluster, so
     ' the files that fit are the free cells there, counted from the raw FAT
     sd.sync()
@@ -814,17 +775,9 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, wrtDate, wrtTi
             quit
         filesCreated++
     debug("   Files created before full: ", udec_(filesCreated), " result=", sdec_(result))
-    utils.evaluateSubValue(filesCreated, @"files created = free cells in clusters 2 to 19 (raw FAT)", dfCapFree)
-    utils.evaluateSubValue(result, @"error is E_DISK_FULL", sd.E_DISK_FULL)
-    ' Was `evaluateSubBool(true, @"guard", true)` -- a check that cannot fail, present
-    ' only to make the count reach 3. The real property it should have asserted: the
-    ' SIMULATED limit stopped us, not the physical card, so the run must have halted
-    ' short of the 30 files the loop would otherwise have made.
-    utils.evaluateSubBool(filesCreated < 30, @"stopped before the loop ran out", true)
-    utils.showSubTestResults()
-    utils.setCheckCountPerTest(1)
+    utils.requireSetup(filesCreated == dfCapFree AND result == sd.E_DISK_FULL AND filesCreated < 30, @"SETUP: files of one cluster made under the cluster limit until a first write is refused with E_DISK_FULL, as many as the free cells in clusters 2 to 19 (raw FAT)")
 
-    ' Test B: Recovery after disk full - delete and retry
+    ' Recovery after disk full - delete and retry
     utils.startTest(@"Recovery after disk full - delete and retry")
     utils.setCheckCountPerTest(2)
     ' Delete the first file to free a cluster
@@ -842,47 +795,7 @@ PRI runTests() | result, hndl1, hndl2, bytesWritten, pLabel, idx, wrtDate, wrtTi
     utils.showSubTestResults()
     utils.setCheckCountPerTest(1)
 
-    ' Test C: Write-path disk full (write exhausts clusters)
-    utils.startTest(@"Write-path disk full exhausts clusters")
-    utils.setCheckCountPerTest(3)
-    sd.clearTestErrors()
-    ' Delete all files from Tests A and B to start with a clean disk
-    repeat idx from 0 to 29
-        dfNameBuf[2] := $30 + idx / 10
-        dfNameBuf[3] := $30 + idx // 10
-        sd.deleteFile(@dfNameBuf)
-    sd.deleteFile(@dfTestFile)
-    sd.sync()
-    dfCapFree := freeCellsUnderCap()                    ' counted before the cap is armed, once the files above are gone
-    sd.setTestMaxClusters(DF_MAX_CLUSTERS)
-    ' Compute writes needed to exhaust all possible clusters at any cluster size.
-    ' (test_max_clusters - 2) covers clusters 2..19 - the maximum the allocator
-    ' can hand out.  Multiply by sec_per_clus to get sector count, then add margin.
-    maxWrites := (DF_MAX_CLUSTERS - 2) * dfSecPerClus + 1
-    debug("   maxWrites=", udec_(maxWrites), " secPerClus=", udec_(dfSecPerClus), " free cells under the cap=", udec_(dfCapFree))
-    dfHandle := sd.createFileNew(@dfTestFile)
-    utils.evaluateSubBool(dfHandle >= 0, @"create for write test", true)
-    bytesWritten := 0
-    if dfHandle >= 0
-        bytefill(@writeBuf, $55, 512)
-        repeat maxWrites
-            result := sd.writeHandle(dfHandle, @writeBuf, 512)
-            if result <= 0
-                quit
-            bytesWritten += result
-        debug("   Bytes written before full: ", udec_(bytesWritten), " last result=", sdec_(result))
-        utils.evaluateSubValue(bytesWritten, @"bytes written = free cells in clusters 2 to 19 x cluster bytes (raw FAT)", dfCapFree * dfSecPerClus * sd.SECTOR_SIZE)
-        ' `result <= 0` accepted ANY failure, including a real I/O error or a
-        ' zero-byte short write, as proof of the disk-full path. Name the code.
-        utils.evaluateSubValue(result, @"write stops with E_DISK_FULL", sd.E_DISK_FULL)
-        sd.closeFileHandle(dfHandle)
-    else
-        utils.evaluateSubBool(false, @"bytes written = free cells in clusters 2 to 19 x cluster bytes (raw FAT)", true)
-        utils.evaluateSubBool(false, @"write stops with E_DISK_FULL", true)
-    utils.showSubTestResults()
-    utils.setCheckCountPerTest(1)
-
-    ' Test D: Cleanup and restore - clearTestErrors restores normal operation
+    ' Cleanup and restore - clearTestErrors restores normal operation
     utils.startTest(@"clearTestErrors restores normal operation")
     utils.setCheckCountPerTest(3)
     sd.clearTestErrors()
