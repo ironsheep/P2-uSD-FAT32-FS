@@ -538,6 +538,42 @@ behave alike, and high-speed mode can be left without stranding the card.
 
 ### Changes
 
+- **`sync()` is documented as it behaves: it does not mark the volume clean.** `sync()` makes
+  the open files' data and directory entries, both FATs and the FSInfo sector durable. The
+  volume stays marked in use (FAT[1]'s clean-shutdown bit stays clear once the session has
+  written anything) until `unmount()` or `stop()` sets it, so a card pulled after `sync()`
+  holds everything `sync()` flushed and mounts with `VF_NOT_CLEAN`. The earlier text called
+  `sync()` the full unmount-grade pass; before power-down or card removal call `unmount()`
+  (or `stop()`). The code is unchanged. No FSInfo sector is written while the driver does not
+  know the free count. `sync()` can also return `E_NOT_MOUNTED` and `E_BAD_FSINFO`.
+- **`volumeLabel()` is empty after `unmount()` and `stop()`.** It used to keep returning the
+  departed card's label until the next `mount()`. It now reads an empty string with no volume
+  mounted, as `sectorsPerCluster()` and `clusterBytes()` read 0.
+- **A free count from a volume that was not closed cleanly is not trusted, and `freeSpace()`
+  repairs it.** `mount()` treats the FSInfo free count as unknown when FAT[1] says the last
+  session did not end cleanly (`VF_NOT_CLEAN`) or recorded a disk error (`VF_DISK_ERROR`), as it
+  already did for a count above the volume's cluster count. While the count is unknown the
+  driver writes no FSInfo sector. A `freeSpace()` scan that completes now gives the driver the
+  exact count it found, so the next `sync()`, idle flush or `unmount()` writes a correct count;
+  a volume whose FSInfo sector failed the mount (a wrong signature, unreadable) is not repaired
+  this way. The `mount()` text that called a bad FSInfo "rebuilt lazily" described nothing the
+  code did and is corrected.
+- **The FSInfo sector is written only when something changed.** It used to be rewritten after
+  every command burst by the idle flush, and at every `sync()` and `unmount()`, even in a
+  session that only read. It is now written only when the free count or the next-free hint
+  differs from what the card holds (what `mount()` read, or the driver last wrote), so a
+  session that allocates and frees nothing writes no FSInfo. A hint that names no cluster of
+  the volume is written as `$FFFF_FFFF` (unknown), and all three signatures (lead, struct and
+  trail) are checked before the write; one that is wrong is `E_BAD_FSINFO`, as the lead and
+  struct signatures already were.
+- **Documentation corrections in `setVolumeLabel()`, `normalizeVolumeLabel()` and
+  `clusterBytes()`.** `setVolumeLabel()` cuts a label to 11 characters before it judges the
+  characters, writes the backup boot sector only when `BPB_BkBootSec` names a reserved sector
+  that reads, ends in `$AA55` and has `BS_BootSig` `$29`, leaves the new label in the root entry
+  when the boot sector or its backup then fails (the call returns the error and `volumeLabel()`
+  keeps the old label), and can return `E_NOT_MOUNTED`. `clusterBytes()` is a public method for
+  sizing writes and buffers to the volume's allocation unit.
+
 - **The characterization knobs moved to their own feature flag, `SD_INCLUDE_INSTRUMENT`.**
   `SD_INCLUDE_DEBUG` previously carried both the diagnostic getters and the tuning
   controls that change how the driver clocks the card — sample edge, streamer phase,

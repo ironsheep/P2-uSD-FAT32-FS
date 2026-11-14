@@ -222,7 +222,8 @@ OBJ
 DAT
 
 testfile1      BYTE    "TEST1.TXT", 0
-sectorBuffer    BYTE    0[512]
+fsiProbeFile   BYTE    "FSIPROBE.TMP", 0                ' the file whose cluster is taken and given back to move the next-free hint
+sectorBuffer   BYTE    0[512]
 sectorBuffer_guard BYTE 0[16]
 saveBuffer      BYTE    0[512]                          ' corruption group: pristine copy for restore
 saveBuffer_guard BYTE   0[16]
@@ -582,11 +583,13 @@ PRI runTests() | result, pLabel, freeSpace, handle, vbrSec, sckIn, sckZ, misoZ, 
 
     ' The geometry the mount set is cleared by the unmount: a getter that kept it would describe
     ' a volume that is no longer mounted. While mounted they equalled the boot sector's values
-    ' (clusterGeometryMatchesBpb()).
-    utils.startTest(@"sectorsPerCluster(), clusterBytes() read 0 and volumeFlagsAtMount() E_NOT_MOUNTED after unmount()")
-    utils.setCheckCountPerTest(3)
+    ' (clusterGeometryMatchesBpb()). The volume label goes with them: volumeLabel() describes the
+    ' volume, so it reads as an empty string once the volume is gone.
+    utils.startTest(@"sectorsPerCluster(), clusterBytes() and volumeLabel() read 0 or empty, and volumeFlagsAtMount() E_NOT_MOUNTED, after unmount()")
+    utils.setCheckCountPerTest(4)
     utils.evaluateSubValue(sd.sectorsPerCluster(), @"sectorsPerCluster() after unmount", 0)
     utils.evaluateSubValue(sd.clusterBytes(), @"clusterBytes() after unmount", 0)
+    utils.evaluateSubValue(BYTE[sd.volumeLabel()], @"volumeLabel() first byte after unmount (empty string)", 0)
     utils.evaluateSubValue(sd.volumeFlagsAtMount(), @"volumeFlagsAtMount() after unmount", sd.E_NOT_MOUNTED)
     utils.showSubTestResults()
 
@@ -757,7 +760,7 @@ PRI runTests() | result, pLabel, freeSpace, handle, vbrSec, sckIn, sckZ, misoZ, 
     debug(" ")
     debug("* Mount/Unmount Tests Complete")
 
-PRI structuralCorruptionCases(vbrSec) | result, fsiSec, pLabel, bFsiSaved
+PRI structuralCorruptionCases(vbrSec) | result, fsiSec, pLabel, bFsiSaved, bClean, flagsAtMount, bStaged
 ' Every structural-corruption case, then the FSInfo tolerance test, against the volume whose boot
 ' sector is at vbrSec. Entered in RAW mode with the guards already initialised; ends unmounted.
 '
@@ -766,6 +769,9 @@ PRI structuralCorruptionCases(vbrSec) | result, fsiSec, pLabel, bFsiSaved
 ' @local fsiSec - The FSInfo sector's LBA, from the boot sector
 ' @local pLabel - The volume label the remount reports
 ' @local bFsiSaved - The FSInfo sector as found was captured (so a restore is owed)
+' @local bClean - FAT[1] was planted clean in both FATs, so the mount trusts the planted count
+' @local flagsAtMount - volumeFlagsAtMount() of the mount that cached the planted count
+' @local bStaged - A cluster was taken and given back, so the count and the hint are owed to the card
 
     corruptCase(@"MBR partition type rejects with E_NOT_FAT32", 0, MBR_PART_TYPE, $00, sd.E_NOT_FAT32)
     mbrSignatureCase(vbrSec)
@@ -813,11 +819,11 @@ PRI structuralCorruptionCases(vbrSec) | result, fsiSec, pLabel, bFsiSaved
     fsInfoBackupCase(@"BPB_BkBootSec 20: the sector after it is not written as a backup FSInfo", vbrSec, BK_BOOT_MIDDLE)
 
     ' FSInfo tolerance contract: bad FSInfo is TOLERATED at mount (free-count
-    ' hint marked unknown); it surfaces as E_BAD_FSINFO only when a free-count
-    ' change forces unmount/sync to write it back and the signatures fail the
-    ' pre-write verify.
+    ' hint marked unknown); it surfaces as E_BAD_FSINFO only when a change of the
+    ' free count or the next-free hint forces unmount/sync to write it back and the
+    ' signatures fail the pre-write verify.
     utils.startTest(@"Corrupt FSInfo: tolerated at mount, E_BAD_FSINFO at unmount")
-    utils.setCheckCountPerTest(7)
+    utils.setCheckCountPerTest(10)
     ' FSInfo LBA parsed from the VBR (WORD at $30, relative to the VBR)
     fsiSec := 0
     if vbrSec > 0 AND sd.readSectorRaw(vbrSec, @sectorBuffer) == 0
@@ -828,14 +834,20 @@ PRI structuralCorruptionCases(vbrSec) | result, fsiSec, pLabel, bFsiSaved
     ' E_BAD_FSINFO at unmount is reachable ONLY when the driver cached a real
     ' free count at mount: updateFSInfo() gates on fsi_free_count <> $FFFF_FFFF,
     ' and do_mount sets exactly that sentinel whenever the FSInfo sector is
-    ' absent, out of the reserved region, unreadable, or carries bad signatures.
-    ' On such a card unmount() correctly returns SUCCESS -- there is nothing to
+    ' absent, out of the reserved region, unreadable, carries bad signatures, or
+    ' comes from a volume FAT[1] says was not closed cleanly or recorded a disk
+    ' error. On such a card unmount() correctly returns SUCCESS -- there is nothing to
     ' write back -- and this test would fail for a reason that is not a driver
     ' defect. Locating the sector via the VBR
     ' pointer (scored above) does NOT establish that the driver accepted it.
     ' So plant a known-good FSInfo here and stop depending on how the card under
-    ' test happens to have been formatted. The card's original sector is saved
+    ' test happens to have been formatted, and plant FAT[1] clean in both FATs so the
+    ' mount trusts the count (restoreFat1() puts FAT[1] back at the end of the suite).
+    ' The card's original sector is saved
     ' first, and written back at the end of the test only if that save succeeded.
+    bClean := false
+    if bFat1Found
+        bClean := plantFat1(FAT1_ALL_CLEAR)
     bFsiSaved := false
     result := -1
     if fsiSec > vbrSec
@@ -855,6 +867,10 @@ PRI structuralCorruptionCases(vbrSec) | result, fsiSec, pLabel, bFsiSaved
     utils.evaluateSubBool(result == 0 AND utils.rd32(@sectorBuffer, 0) == FSI_LEAD_SIG_VALUE AND utils.rd32(@sectorBuffer, FSI_STRUCT_SIG_OFFSET) == FSI_STRUCT_SIG_VALUE AND utils.rd32(@sectorBuffer, FSI_TRAIL_SIG_OFFSET) == FSI_TRAIL_SIG_VALUE AND utils.rd32(@sectorBuffer, FSI_FREE_COUNT_OFFSET) <> $FFFF_FFFF, @"valid FSInfo planted (precondition)", true)
 
     result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)  ' clean mount caches the PLANTED free count
+    flagsAtMount := -1
+    if result == 0
+        flagsAtMount := sd.volumeFlagsAtMount()
+    utils.evaluateSubBool(bClean AND flagsAtMount == VOL_FLAGS_NONE, @"FAT[1] planted clean and the volume mounted with no flags, so the planted count is trusted (precondition)", true)
     if fsiSec <= vbrSec
         result := -1                                     ' bad locate (scored above) -- touch nothing
     if result == 0
@@ -868,13 +884,15 @@ PRI structuralCorruptionCases(vbrSec) | result, fsiSec, pLabel, bFsiSaved
     showInputs(@"mount or raw-I/O status, lead signature read back, struct signature read back", result, utils.rd32(@sectorBuffer, 0), utils.rd32(@sectorBuffer, FSI_STRUCT_SIG_OFFSET))
     utils.evaluateSubBool(result == 0 AND utils.rd32(@sectorBuffer, 0) == 0 AND utils.rd32(@sectorBuffer, FSI_STRUCT_SIG_OFFSET) == 0, @"FSInfo corruption landed while mounted", true)
 
-    ' No free-count change is staged here on purpose. do_unmount() calls
-    ' updateFSInfo() unconditionally -- there is no dirty gate -- so the write-back
-    ' is attempted on every unmount and the corrupted signatures are what it trips
-    ' over. No create/write/delete setup belongs here: with no dirty gate it would be
-    ' unscored setup for a gate that does not exist, able to fail silently and change
-    ' nothing about what this test proves. Omitting it also keeps this test from writing
-    ' files to whatever card it lands on.
+    ' A change is staged AFTER the corruption, and it is scored. updateFSInfo() writes the
+    ' sector only when the free count or the next-free hint differs from what the card
+    ' holds, so a session that changed neither would unmount SUCCESS with the corruption
+    ' untouched. Taking a cluster and giving it back leaves the count where it was and
+    ' moves the hint: the unmount owes the sector a write, and the corrupted signatures are
+    ' what it trips over. Staged after the corruption so that an idle flush between the
+    ' steps meets the corrupted signatures too, fails, and leaves the write owed.
+    bStaged := stageFsInfoChange()
+    utils.evaluateSubBool(bStaged, @"a cluster was taken and given back while mounted, so the hint moved (precondition)", true)
     result := sd.unmount()
     utils.evaluateSubValue(result, @"unmount reports E_BAD_FSINFO", sd.E_BAD_FSINFO)
 
@@ -2021,17 +2039,44 @@ PRI sectorFilledWith(lba, fillValue) : bFilled | idx
                 bFilled := false
                 quit
 
-PRI fsInfoBackupCase(pTitle, vbrLba, bkValue) | status, reserved, fsiRel, bSetup, bVbrSaved, bNearSaved, bFarSaved, bFsiSaved, bUnmounted, bNear, bFar
+PRI stageFsInfoChange() : bStaged | handle, bWritten, bClosed, bDeleted
+' With a volume mounted, take a cluster and give it back: create a file, write one sector to it,
+' close it and delete it. The free count ends where it began and the next-free hint has moved,
+' so the driver owes the FSInfo sector a write at the next sync(), idle flush or unmount().
+'
+' @returns bStaged - TRUE when the create, the write, the close and the delete all succeeded
+' @local handle - The probe file's handle, or the refusal create returned
+' @local bWritten - The whole sector was written
+' @local bClosed - The close succeeded
+' @local bDeleted - The delete succeeded
+
+    bStaged := FALSE
+    bWritten := FALSE
+    bClosed := FALSE
+    bDeleted := FALSE
+    utils.initGuard(@scratchBuffer_guard)
+    handle := sd.createFileNew(@fsiProbeFile)
+    if handle >= 0
+        bytefill(@scratchBuffer, "F", sd.SECTOR_SIZE)
+        bWritten := sd.writeHandle(handle, @scratchBuffer, sd.SECTOR_SIZE) == sd.SECTOR_SIZE
+        bClosed := sd.closeFileHandle(handle) == sd.SUCCESS
+        bDeleted := sd.deleteFile(@fsiProbeFile) == sd.SUCCESS
+    bStaged := bWritten AND bClosed AND bDeleted
+    utils.checkGuard(@scratchBuffer_guard, @"scratchBuffer guard")
+
+PRI fsInfoBackupCase(pTitle, vbrLba, bkValue) | status, reserved, fsiRel, bSetup, bVbrSaved, bNearSaved, bFarSaved, bFsiSaved, bUnmounted, bNear, bFar, bStaged
 ' Set BPB_BkBootSec, plant sentinels in the sector where a backup FSInfo would sit
 ' (VBR + 7) and in the sector just after bkValue (VBR + 21 when bkValue is 20), plant a valid
-' FSInfo, mount, unmount, and require both sentinels to be untouched: only the FSInfo that
-' BPB_FSInfo names is kept up to date, and BPB_BkBootSec 0 means no backup exists.
+' FSInfo and FAT[1] clean, mount, take a cluster and give it back, unmount, and require both
+' sentinels to be untouched: only the FSInfo that BPB_FSInfo names is kept up to date, and
+' BPB_BkBootSec 0 means no backup exists.
 '
-' The unmount writes the FSInfo sector whenever the mount read a valid free count from it, with
-' no change of its own needed, so the planted FSInfo (all three signatures and a count in range)
-' is what makes the unmount write it at all; the card's own FSInfo may hold an unknown count,
-' and then nothing would be written anywhere and the sentinels would prove nothing. The VBR,
-' the FSInfo sector and both sentinel sectors are restored on every path.
+' The unmount writes the FSInfo sector only when the mount read a valid, trusted free count from
+' it and the count or the hint changed. The planted FSInfo (all three signatures and a count in
+' range) and the clean FAT[1] make the count trusted, and the cluster taken and given back moves
+' the hint; without both, nothing would be written anywhere and the sentinels would prove
+' nothing. The VBR, the FSInfo sector and both sentinel sectors are restored on every path, and
+' FAT[1] is put back by restoreFat1() at the end of the suite.
 '
 ' @param pTitle - Test title
 ' @param vbrLba - The VBR's LBA
@@ -2047,6 +2092,7 @@ PRI fsInfoBackupCase(pTitle, vbrLba, bkValue) | status, reserved, fsiRel, bSetup
 ' @local bUnmounted - The unmount returned SUCCESS and the card is back in RAW mode
 ' @local bNear - VBR + 7 still holds the sentinel
 ' @local bFar - VBR + 21 still holds the sentinel
+' @local bStaged - The cluster was taken and given back, so the FSInfo write is owed
 
     utils.startTest(pTitle)
 
@@ -2068,7 +2114,7 @@ PRI fsInfoBackupCase(pTitle, vbrLba, bkValue) | status, reserved, fsiRel, bSetup
             debug("   reserved sectors ", udec_(reserved), ", BPB_FSInfo ", udec_(fsiRel), "; the sentinels need sectors ", udec_(SENTINEL_NEAR_LBA), " and ", udec_(SENTINEL_FAR_LBA))
             utils.recordNotRun(@"the volume's reserved area has no free sectors 7 and 21 beside its FSInfo")
             return
-    utils.setCheckCountPerTest(6)
+    utils.setCheckCountPerTest(7)
     if bSetup
         bNearSaved := sd.readSectorRaw(vbrLba + SENTINEL_NEAR_LBA, @bkSaveBuffer) == sd.SUCCESS
         bFarSaved := sd.readSectorRaw(vbrLba + SENTINEL_FAR_LBA, @rootSaveBuffer) == sd.SUCCESS
@@ -2098,15 +2144,21 @@ PRI fsInfoBackupCase(pTitle, vbrLba, bkValue) | status, reserved, fsiRel, bSetup
         bSetup := sectorFilledWith(vbrLba + SENTINEL_NEAR_LBA, SENTINEL_BYTE)
     if bSetup
         bSetup := sectorFilledWith(vbrLba + SENTINEL_FAR_LBA, SENTINEL_BYTE)
+    if bSetup
+        bSetup := bFat1Found AND plantFat1(FAT1_ALL_CLEAR)                            ' a volume that was not closed cleanly has no trusted count, so nothing would be written
     ifnot bSetup
         showInputs(@"VBR + 7, VBR + 21 and FSInfo captured (0 = no); a later plant failed when all three are -1", bNearSaved, bFarSaved, bFsiSaved)
-    utils.evaluateSubBool(bSetup, @"BkBootSec set, both sentinels planted, and a valid FSInfo planted (precondition)", true)
+    utils.evaluateSubBool(bSetup, @"BkBootSec set, both sentinels planted, a valid FSInfo planted, and FAT[1] planted clean (precondition)", true)
 
     status := -1
     if bSetup
         status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.evaluateSubValue(status, @"mount returns SUCCESS", sd.SUCCESS)
 
+    bStaged := FALSE
+    if status == 0
+        bStaged := stageFsInfoChange()
+    utils.evaluateSubBool(bStaged, @"a cluster was taken and given back while mounted, so the hint moved and the FSInfo write is owed (precondition)", true)
     bUnmounted := false
     if status == 0
         bUnmounted := sd.unmount() == sd.SUCCESS

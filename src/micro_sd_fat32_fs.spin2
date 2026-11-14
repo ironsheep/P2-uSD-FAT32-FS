@@ -1646,6 +1646,9 @@ DAT  ' ---- Singleton Control ----
         fsi_free_count                         LONG    0                        ' Cached free cluster count
         fsi_nxt_free                            LONG    0                        ' Cached next free cluster hint
         fsi_count_dropped                       LONG    0                        ' TRUE when this session's FAT changes took a known free count out of range, so FSInfo on the card must be told "unknown"
+        fsi_valid                               LONG    0                        ' TRUE when the mount found an FSInfo sector with all three signatures valid: only then may freeSpace() adopt the count it computed
+        fsi_card_count                          LONG    0                        ' The free count the card's FSInfo sector holds as far as the driver knows: as the mount took it, or as last written
+        fsi_card_hint                           LONG    0                        ' The next-free hint the card's FSInfo sector holds as far as the driver knows: as the mount read it, or as last written
         vbr_sec                                 LONG    0                        ' Volume Boot Record sector
         cmd_resp_r1_only                        BYTE    0                        ' Set when a CMD8/CMD58 reply COLLAPSED to R1 with no 32-bit tail (spec 7.3.2). Without it, filler is parsed as an answer
         ocr_value                               LONG    0                        ' Cached OCR register (from CMD58)
@@ -2343,11 +2346,20 @@ PUB mount(_cs, _mosi, _miso, _sck) : status
 '' own fields: a reserved sector count of 0, a signature other than $55,$AA at bytes
 '' 510/511, a filesystem version other than 0:0, a nonzero BPB_RootEntCnt, BPB_TotSec16
 '' or BPB_FATSz16, and BPB_ExtFlags bit 7 set (FAT mirroring disabled: only one FAT is
-'' live, and the driver reads FAT1 and keeps both identical). A bad FSInfo
-'' sector is TOLERATED at mount (free-count rebuilt lazily); it surfaces as
-'' E_BAD_FSINFO only if an update to it later fails at unmount/sync time. An FSInfo
-'' free count above the volume's cluster count, or a trail signature that is not
-'' $AA550000, is treated as an unknown count: the driver does not write that sector.
+'' live, and the driver reads FAT1 and keeps both identical).
+''
+'' THE FSINFO FREE COUNT IS A HINT, AND THE MOUNT TRUSTS IT ONLY WHEN IT CAN. A bad FSInfo
+'' sector (unreadable, or any of its three signatures wrong, or no FSInfo sector in the
+'' reserved area) is TOLERATED at mount, and the driver has no free count: it surfaces as
+'' E_BAD_FSINFO only if an update to it later has to write the sector at unmount/sync time
+'' and a signature is wrong then. The count is also taken as UNKNOWN ($FFFF_FFFF) when it is
+'' above the volume's cluster count, and when FAT[1] says the volume was not closed cleanly
+'' (clean-shutdown bit clear: VF_NOT_CLEAN) or recorded a disk error (hard-error bit clear:
+'' VF_DISK_ERROR), because a count written by a session that did not end cleanly may be wrong.
+'' While the count is unknown the driver does not write the FSInfo sector. A complete freeSpace()
+'' scan counts the FAT, and the exact count it finds replaces the unknown one (when the FSInfo
+'' sector passed the mount), so the next sync(), idle flush or unmount() writes a right count.
+'' The next-free hint is read as it is and used only if it names a cluster of the volume.
 '' A BPB_BkBootSec that is not a sector of the reserved area (or is the boot record's or the
 '' FSInfo sector) means the volume has no backup boot record. The boot record's volume
 '' label field is read only when BS_BootSig is $29; without it the volume label is
@@ -2449,7 +2461,8 @@ PUB mount(_cs, _mosi, _miso, _sck) : status
         DEBUG[CH_API]("  [mount] Mount failed with error ", sdec_(status))
 
 PUB unmount() : status
-'' Unmount SD card (multi-cog safe) - cleanly unmounts, flushing data and updating FSInfo.
+'' Unmount SD card (multi-cog safe) - cleanly unmounts, flushing data and updating FSInfo
+'' when its free count or next-free hint changed.
 ''
 '' *** EVERY OPEN HANDLE IS CLOSED, AND NONE SURVIVES THE UNMOUNT. *** Each write handle's
 '' buffered data and directory entry are written first. Then every handle -- file or
@@ -2985,9 +2998,15 @@ PUB syncAllHandles() : status
 
 PUB sync() : status
 '' Flush all pending writes to the card (multi-cog safe): every open write
-'' handle's buffered data and directory entry, then the FSInfo free-space
-'' sector. The full unmount-grade persistence pass, without unmounting --
-'' call it before power-down or card removal to make everything durable.
+'' handle's buffered data and directory entry, which reach the card with both FATs, then
+'' the FSInfo free-space sector when its count or hint changed. No FSInfo sector is written
+'' while the driver does not know the free count (see mount() and freeSpace()).
+''
+'' *** sync() DOES NOT MARK THE VOLUME CLEAN. *** The volume stays marked in use -- FAT[1]'s
+'' clean-shutdown bit stays clear once the session has written anything -- until unmount()
+'' sets it. A card pulled after sync() holds all the data sync() flushed, and mounts with
+'' VF_NOT_CLEAN. Before power-down or card removal call unmount() (or stop(), which runs the
+'' final unmount).
 ''
 '' Use syncHandle() to checkpoint a single handle without paying for the rest.
 ''
@@ -2995,6 +3014,9 @@ PUB sync() : status
 '' first error encountered, so a later sync() retries whatever did not land.
 ''
 '' @returns status - SUCCESS (0) on success, negative error code on failure
+''                   (E_NOT_MOUNTED with no volume mounted, E_BAD_FSINFO when the FSInfo
+''                   sector has to be written and a signature in it is wrong, or the code of
+''                   the first write or read that failed)
 
   status := send_command(CMD_SYNC, 0, 0, 0, 0)
   if status <> SUCCESS
@@ -3342,6 +3364,14 @@ PUB freeSpace() : sectorCount
 '' would be told there is no room -- or, reasoning the other way, would trust space that
 '' was never verified. Zero-with-an-error cannot be mistaken for either.
 ''
+'' THE SCAN ALWAYS COUNTS THE FAT; IT NEVER USES THE FSINFO COUNT. When a scan completes on a
+'' volume whose FSInfo free count the driver does not know -- the mount treated the count as
+'' unknown because the volume was not closed cleanly, its hard-error bit was clear, or the
+'' count was out of range, or a session's changes took the count out of range -- the exact
+'' count the scan found becomes the driver's count, and the next sync(), the idle flush or
+'' unmount() writes it to the FSInfo sector. A volume whose FSInfo sector failed the mount
+'' (a signature wrong or the sector unreadable) is not repaired this way.
+''
 '' *** THE COUNT IS UNSIGNED. *** A FAT32 volume has fewer than 2^32 sectors, so the count
 '' always fits in 32 bits, but with 1 TB or more free it is 2^31 or more, which is negative as
 '' a signed long. Divide it with +/ and compare it with +< and +>, as cardSizeSectors()'s
@@ -3374,8 +3404,10 @@ PUB sectorsPerCluster() : count
 PUB clusterBytes() : bytesPerCluster
 '' Get the number of bytes per cluster of the mounted volume.
 '' Returns 0 if no card is mounted. Direct DAT read (not worker-routed).
-'' Test helper: lets a suite place a write exactly on a cluster boundary
-'' and size fixtures to cluster geometry at run time.
+'' It is the size of the unit the volume allocates in: a file takes whole clusters, so a caller
+'' sizing a file, a buffer or a write to the volume's allocation unit (a write that ends on a
+'' cluster boundary, a contiguous file of a whole number of clusters) reads it here. A
+'' file of 1 to this many bytes takes one cluster; an empty file takes none.
 ''
 '' Reads sec_per_clus, which do_mount() sets and do_unmount() clears -- so 0 genuinely
 '' means "no volume". A value left over from the previous card after an unmount would have a
@@ -3806,9 +3838,13 @@ PUB volumeLabel() : pLabel
 '' Return pointer to volume label string.
 ''
 '' The root directory's label entry when it has one, else the boot sector's label field when
-'' its BS_BootSig is $29, else "NO NAME". Empty after a refused mount().
+'' its BS_BootSig is $29, else "NO NAME". EMPTY WHEN NO VOLUME IS MOUNTED: after a refused
+'' mount(), after unmount() and after stop(), like the geometry getters (sectorsPerCluster()
+'' and the others read 0 there), and before any mount. The pointer is the same each time;
+'' only the bytes it points at change, so a caller that keeps the text across an unmount()
+'' copies it first.
 ''
-'' @returns pLabel - Pointer to volume label (11 chars + null)
+'' @returns pLabel - Pointer to volume label (11 chars + null), or to an empty string with no volume mounted
 
   pLabel := @vol_label
 
@@ -3819,7 +3855,9 @@ PUB setVolumeLabel(p_label) : status
 '' has one). A label that starts with $E5 is stored in the directory entry as $05 (fatgen103:
 '' the entry would read as free otherwise); volumeLabel() returns the $E5.
 ''
-'' Lower case becomes upper case, and a label longer than 11 characters is cut to 11. AN EMPTY
+'' Lower case becomes upper case, and a label longer than 11 characters is cut to 11 BEFORE
+'' it is judged: only its first 11 characters are checked for a forbidden character, so a
+'' forbidden character at position 12 or later is cut off, not refused. AN EMPTY
 '' OR ALL-SPACE LABEL REMOVES THE LABEL: the root's label entry is marked deleted (a root
 '' with none is left alone) and the boot sectors' label field gets "NO NAME    ", the value
 '' the FAT specification gives a volume with no label; volumeLabel() then returns
@@ -3829,9 +3867,13 @@ PUB setVolumeLabel(p_label) : status
 '' entry's name may not start with a space), is refused with E_INVALID_PARAM and nothing is
 '' read or written.
 ''
-'' A boot sector (or backup) whose BS_BootSig is not $29 has no label field, so none is
-'' written into it; the root entry carries the label. A BPB_BkBootSec that names no reserved
-'' sector (or the FSInfo sector) is no backup, and no sector is written for it.
+'' A boot sector whose BS_BootSig is not $29 has no label field, so none is written into it;
+'' the root entry carries the label. THE BACKUP BOOT SECTOR IS WRITTEN ONLY WHEN ALL OF THESE
+'' HOLD: BPB_BkBootSec names a sector of the reserved area other than the boot sector and the
+'' FSInfo sector (mount() takes any other value as "no backup", and no sector is written for
+'' it); the sector there reads; it ends in the boot signature $AA55 (otherwise it is not a boot
+'' record and is left alone); and its BS_BootSig is $29. A backup that fails any of the last
+'' three is skipped without an error; a backup that cannot be read is the read's own error.
 ''
 '' A root with no label entry and no free slot grows by a cluster for the new entry; at its size
 '' limit that is E_DIR_FULL, and with no free cluster E_DISK_FULL, with nothing written. A root
@@ -3839,12 +3881,17 @@ PUB setVolumeLabel(p_label) : status
 '' when the root cannot grow (size limit or full volume) the next create in the root then
 '' returns E_DIR_FULL or E_DISK_FULL. A call that fails after the root grew leaves the root one
 '' cluster longer, with a valid chain. If the failure is the write of the label entry, that cluster
-'' is empty and zeroed. If it is a later read or write (the boot sector or its backup), the label
-'' entry had been written: that cluster holds the new label entry although the call returned an
-'' error, and volumeLabel() still returns the previous label.
+'' is empty and zeroed.
 ''
-'' @param p_label - Pointer to new volume label string (max 11 chars)
-'' @returns status - SUCCESS (0) on success; E_INVALID_PARAM for a forbidden character; E_DIR_FULL when the root is full and at its size
+'' THE STATE AFTER A FAILURE OF THE BOOT SECTOR OR ITS BACKUP, whether or not the root grew: the
+'' call returned an error, but the root's label entry had been written -- it holds the new label
+'' (or is marked deleted, for a label that removes it) -- and so does the boot sector when the
+'' failing step is the backup. volumeLabel() still returns the previous label, so the card and
+'' the driver disagree until the call is repeated or the volume is mounted again.
+''
+'' @param p_label - Pointer to new volume label string; text beyond 11 characters is cut off
+'' @returns status - SUCCESS (0) on success; E_NOT_MOUNTED with no volume mounted; E_INVALID_PARAM
+''                   for a forbidden character; E_DIR_FULL when the root is full and at its size
 ''                   limit; E_DISK_FULL when a full root needs a cluster to hold a label entry it
 ''                   must create and the volume has none (a full root otherwise grows); otherwise
 ''                   a negative error code on failure
@@ -3865,8 +3912,10 @@ PUB normalizeVolumeLabel(p_label, p_dst) : status, bNoLabel, badChar | idx, ch
 ''
 '' A label that holds a byte a name may not contain (below a space, or one of " * + , . / : ; < =
 '' > ? [ \ ] |), or that starts with a space and has other characters after it (DIR_Name[0] may
-'' not be a space), is refused with E_INVALID_PARAM. p_dst then holds the text as far as it was
-'' converted, so a caller can show it.
+'' not be a space), is refused with E_INVALID_PARAM. THE BYTES ARE JUDGED AFTER THE CUT TO 11: a
+'' forbidden byte at position 12 or later is not looked at. p_dst then holds all 11 bytes, converted
+'' as for an accepted label (upper case, padded with spaces), the forbidden byte among them, so a
+'' caller can show the text.
 ''
 '' @param p_label - Pointer to the null-terminated label text
 '' @param p_dst - Receives the 11 label bytes and a null at byte 11; at least 12 bytes
@@ -9077,6 +9126,9 @@ PRI do_mount() : status | reserved, pPart, pVBR, pFSI, p_entry, next_cluster, rd
 
             ' Read FSInfo sector for free cluster count and next-free hint
             fsi_count_dropped := FALSE
+            fsi_valid := FALSE
+            fsi_card_count := $FFFF_FFFF
+            fsi_card_hint := $FFFF_FFFF
             if fsinfo_sec > 0 AND fsinfo_sec < reserved
               if readSector(vbr_sec + fsinfo_sec, BUF_DATA) < 0                        ' status intentionally flattened: FSInfo is optional; an unreadable one degrades to no cached free count, it does not fail the mount
                 DEBUG[CH_MOUNT]("  [do_mount] FSInfo read failed, continuing without free count")
@@ -9085,6 +9137,7 @@ PRI do_mount() : status | reserved, pPart, pVBR, pFSI, p_entry, next_cluster, rd
               else
                 pFSI := @buf                                                                     '  overlay FSInfo
                 if fsiLeadSig(pFSI) == FSINFO_LEAD_SIG AND fsiStructSig(pFSI) == FSINFO_STRUCT_SIG AND fsiTrailSig(pFSI) == FSINFO_TRAIL_SIG
+                  fsi_valid := TRUE
                   fsi_free_count := fsiFreeClusters(pFSI)
                   fsi_nxt_free := fsiNextFreeHint(pFSI)
                   ' FSI_Free_Count is only the last count the previous driver knew, "not
@@ -9095,6 +9148,16 @@ PRI do_mount() : status | reserved, pPart, pVBR, pFSI, p_entry, next_cluster, rd
                   if fsi_free_count <> $FFFF_FFFF AND fsi_free_count +> total_clusters
                     DEBUG[CH_MOUNT]("  [do_mount] FSInfo: free_count ", udec(fsi_free_count), " exceeds the volume's ", udec(total_clusters), " clusters, treated as unknown")
                     fsi_free_count := $FFFF_FFFF
+                  ' A volume the last session did not close (clean-shutdown bit clear) or that
+                  ' recorded a disk error (hard-error bit clear) may have changed after the count
+                  ' was written, so the count is a hint that may be wrong (fatgen103). It is
+                  ' treated as unknown too; freeSpace() counts the FAT and the count it finds
+                  ' replaces the unknown one.
+                  if fsi_free_count <> $FFFF_FFFF AND (vol_flags_mount & (VF_NOT_CLEAN | VF_DISK_ERROR)) <> 0
+                    DEBUG[CH_MOUNT]("  [do_mount] FSInfo: free_count ", udec(fsi_free_count), " comes from a session that did not end cleanly, treated as unknown")
+                    fsi_free_count := $FFFF_FFFF
+                  fsi_card_count := fsi_free_count
+                  fsi_card_hint := fsi_nxt_free
                   DEBUG[CH_MOUNT]("  [do_mount] FSInfo: free_count=", udec(fsi_free_count), " nxt_free=", udec(fsi_nxt_free))
                 else
                   fsi_free_count := $FFFF_FFFF
@@ -9122,11 +9185,11 @@ PRI do_mount() : status | reserved, pPart, pVBR, pFSI, p_entry, next_cluster, rd
   ' reporting its cluster count, sector layout and label.
   if status <> SUCCESS
     clearVolumeGeometry()
-    bytefill(@vol_label, 0, SFN_TOTAL_LEN + 1)
 
 PRI clearVolumeGeometry()
 ' Reset every field that describes the mounted volume to its never-mounted value (0): the
-' sector layout, the cluster geometry, the FSInfo cache and each cog's working directory.
+' sector layout, the cluster geometry, the FSInfo cache, the volume label and each cog's
+' working directory.
 ' Called when a mount is refused and when a volume is unmounted, so that neither leaves a
 ' description of a volume that is not there.
 
@@ -9145,10 +9208,14 @@ PRI clearVolumeGeometry()
   fsi_free_count := 0
   fsi_nxt_free := 0
   fsi_count_dropped := FALSE
+  fsi_valid := FALSE
+  fsi_card_count := 0
+  fsi_card_hint := 0
+  bytefill(@vol_label, 0, SFN_TOTAL_LEN + 1)
   longfill(@cog_dir_sec, 0, 8)
 
 PRI do_unmount() : status | sync_status, close_status, idx
-' Internal unmount operation - syncs all handles, updates FSInfo, records the session's
+' Internal unmount operation - syncs all handles, updates FSInfo (when it changed), records the session's
 ' verdict in FAT[1], then releases every handle and clears every cache and the volume
 ' geometry.
 '
@@ -9255,8 +9322,9 @@ PRI do_unmount() : status | sync_status, close_status, idx
   ' The tags above stop a stale BUFFER describing the old card. These fields are the
   ' stale DESCRIPTION of it: every one is written only by do_mount() from the departing
   ' card's VBR, so leaving them set means the driver keeps reporting the geometry of a
-  ' card the user may already have pulled. All thirteen declare LONG 0, so this restores the
-  ' exact never-mounted state rather than inventing a sentinel.
+  ' card the user may already have pulled, and so does the volume label, which volumeLabel()
+  ' hands out. Every one declares 0 (the label as an empty string), so this restores the exact
+  ' never-mounted state rather than inventing a sentinel.
   '
   ' *** cog_dir_sec IS THE ONE THAT MATTERS MOST. *** It is the per-cog CWD, seeded from
   ' root_sec at mount, so a surviving value points every cog at the REMOVED card's root
@@ -10445,9 +10513,11 @@ PRI publishToReaders(handle) | idx
       h_size[idx] := h_size[handle]
 
 PRI do_idle_flush() | idx, bAborted, status
-' Auto-flush dirty handles after idle period. Scans all handles for HF_DIRTY,
-' syncs each, then updates FSInfo if needed. Checks pb_cmd between each handle
-' sync to abort immediately if a command arrives.
+' Auto-flush after an idle period. The worker arms it after every command that finishes while
+' a volume is mounted, whether or not any handle is dirty. Scans all handles for HF_DIRTY or
+' HF_DIRSTALE and syncs each, then calls updateFSInfo(), which writes the FSInfo sector only
+' when the free count or the next-free hint changed since the card last held them. Checks
+' pb_cmd between each handle sync to abort immediately if a command arrives.
 '
 ' THIS IS THE PATH A CALLER'S DATA TAKES when they write without explicit syncs, and
 ' it is the only one the worker starts on its own -- there is no cog waiting on it, so
@@ -11314,6 +11384,10 @@ PRI do_freespace() : sectorCount | cluster, fat_sector, first_cell, last_cell, r
 ' The companion field freespace_error says whether the scan completed; do_freespace
 ' still returns the partial count so a diagnostic caller can see how far it got.
 '
+' A COMPLETE SCAN REPAIRS AN UNKNOWN FSINFO COUNT. When fsi_free_count is unknown and the mount
+' found a valid FSInfo sector (fsi_valid), the count the scan computed becomes the driver's
+' count, so the next FSInfo update writes a count that is right. A partial scan changes nothing.
+'
 ' @returns sectorCount - Number of free sectors (partial if freespace_error is set)
 ' @local cluster - Cell index within the FAT sector being scanned
 ' @local fat_sector - Index of the FAT sector being scanned
@@ -11343,6 +11417,15 @@ PRI do_freespace() : sectorCount | cluster, fat_sector, first_cell, last_cell, r
         ' FAT32: top 4 bits reserved -- a free cluster is free regardless of them
         if (LONG[@fat_buf + cluster << 2] & FAT32_ENTRY_MASK) == 0
           sectorCount++
+    ' A scan that read the whole FAT has counted every free cluster of the volume, so the
+    ' count is exact. When the driver's own count is unknown (the FSInfo sector it read was
+    ' not trusted, or this session took the count out of range) and the volume has an
+    ' FSInfo sector that passed the mount, the exact count replaces it: the next FSInfo
+    ' update writes it, and the incremental updates build on it from here.
+    if freespace_error == SUCCESS AND fsi_valid AND fsi_free_count == $FFFF_FFFF
+      fsi_free_count := sectorCount
+      fsi_count_dropped := FALSE
+      DEBUG[CH_MOUNT]("  [do_freespace] FSInfo count adopted from the scan: ", udec(fsi_free_count))
     sectorCount := sectorCount * sec_per_clus
 
 PRI do_sync() : status
@@ -11360,7 +11443,8 @@ PRI do_sync() : status
 ' Mode enforcement gates CMD_SYNC on MODE_FILESYSTEM, so mount state (and
 ' fsinfo_sec) is always valid here.
 '
-' @returns status - SUCCESS (0) if every dirty handle and FSInfo reached disk;
+' @returns status - SUCCESS (0) if every dirty handle reached disk and FSInfo did too, where
+'                   it had changed;
 '                   first non-SUCCESS encountered otherwise. Failed handles
 '                   stay dirty, so a later sync() retries them.
 
@@ -11587,7 +11671,7 @@ PRI do_set_vol_label(p_label) : status | p_entry, label_83[3], pVBR, wr_status, 
 ' has one (a root with none is left as it is) and "NO NAME    " is written to the boot sector
 ' and to the backup boot sector, under the same BS_BootSig rule as any label.
 '
-' @param p_label - Pointer to new volume label string (max 11 chars)
+' @param p_label - Pointer to new volume label string; text beyond 11 characters is cut off
 ' @returns status - SUCCESS on success, E_INVALID_PARAM for a label with a character a name
 '                   may not contain or with a leading space, E_DIR_FULL when the root has no
 '                   free slot for a label entry it must create and is at its size limit,
@@ -13573,7 +13657,7 @@ PRI readNextSector(buf_type) : status | cluster, contents, rd_status
       DEBUG[CH_SECTOR]("  [readNextSector] Sector read FAILED for sector ", udec_(n_sec))
       status := rd_status
 
-PRI updateFSInfo() : bSuccess | pFSI, wr_status, rd_status, mark_was_pending
+PRI updateFSInfo() : bSuccess | pFSI, wr_status, rd_status, mark_was_pending, hint_out
 ' Update FSInfo sector with current free cluster count.
 ' Uses cached fsi_free_count (tracked incrementally during alloc/delete).
 ' Called by unmount(), by sync() and by the idle flush, so other OSes see correct free space.
@@ -13584,32 +13668,52 @@ PRI updateFSInfo() : bSuccess | pFSI, wr_status, rd_status, mark_was_pending
 ' carries the error code when an update was attempted and did not land.
 '
 ' AN UNKNOWN COUNT IS WRITTEN ONLY WHEN THIS SESSION MADE IT UNKNOWN. A count that was
-' already unknown at mount ($FFFF_FFFF, out of range, or no valid FSInfo) leaves the sector
-' as the mount found it. A count this session's FAT changes took out of range
-' (fsi_count_dropped, see commitFatSector()) is written as $FFFF_FFFF, because the in-range
-' count on the card is no longer right (fatgen103, the FSI_Free_Count row: $FFFF_FFFF means
-' the count is not known). That can only happen after a valid FSInfo was read at mount.
+' already unknown at mount ($FFFF_FFFF, out of range, from a volume that was not closed
+' cleanly, or no valid FSInfo) leaves the sector as the mount found it, until freeSpace()
+' counts the FAT and the count it found is known. A count this session's FAT changes took
+' out of range (fsi_count_dropped, see commitFatSector()) is written as $FFFF_FFFF, because
+' the in-range count on the card is no longer right (fatgen103, the FSI_Free_Count row:
+' $FFFF_FFFF means the count is not known). That can only happen after a valid FSInfo was
+' read at mount.
+'
+' THE SECTOR IS WRITTEN ONLY WHEN SOMETHING CHANGED. fsi_card_count and fsi_card_hint are the
+' count and the hint the card's FSInfo sector holds as far as the driver knows -- as the mount
+' read them, or as this method last wrote them. When the count and the hint still equal them
+' and the count was not dropped, nothing is read or written: a session that changes neither
+' the count nor the hint, as a session that allocates and frees nothing does not, writes no
+' FSInfo. A session that gives back every cluster it took still moves the hint, so it writes.
+'
+' THE HINT IS WRITTEN ONLY IF IT NAMES A CLUSTER OF THE VOLUME. A hint that is not a cluster
+' number from ROOT_CLUSTER to the volume's last cluster is written as $FFFF_FFFF, "not
+' known" (fatgen103, the FSI_Nxt_Free row), and the driver's own hint becomes unknown with it.
+'
+' All three signatures are checked before the write; one that is wrong is E_BAD_FSINFO and
+' nothing is written.
 '
 ' @returns bSuccess - TRUE when the FSInfo sector was updated, FALSE otherwise
 ' @local pFSI - Pointer overlaid on buf for fsinfo_t struct access
+' @local hint_out - The hint as it is written: the cached hint if it names a cluster of the volume, else $FFFF_FFFF
 
   fsinfo_error := SUCCESS
+  hint_out := (fsi_nxt_free +>= ROOT_CLUSTER AND fsi_nxt_free +<= total_clusters + 1) ? fsi_nxt_free : $FFFF_FFFF
   if fsinfo_sec == 0 OR (fsi_free_count == $FFFF_FFFF AND NOT fsi_count_dropped)
     DEBUG[CH_MOUNT]("  [updateFSInfo] No valid FSInfo to update")  '  not a failure -- fsinfo_error stays SUCCESS
+  elseif NOT fsi_count_dropped AND fsi_free_count == fsi_card_count AND fsi_nxt_free == fsi_card_hint
+    DEBUG[CH_MOUNT]("  [updateFSInfo] FSInfo holds the count and the hint already")  '  not a failure -- nothing changed since the mount read it or it was last written
   elseif (rd_status := readSector(vbr_sec + fsinfo_sec, BUF_DATA)) < 0
     DEBUG[CH_MOUNT]("  [updateFSInfo] FSInfo read FAILED")
     fsinfo_error := rd_status
   else
     pFSI := @buf                                        '  overlay FSInfo
 
-    ' Verify signatures before writing
-    if fsiLeadSig(pFSI) <> FSINFO_LEAD_SIG OR fsiStructSig(pFSI) <> FSINFO_STRUCT_SIG
+    ' Verify all three signatures before writing
+    if fsiLeadSig(pFSI) <> FSINFO_LEAD_SIG OR fsiStructSig(pFSI) <> FSINFO_STRUCT_SIG OR fsiTrailSig(pFSI) <> FSINFO_TRAIL_SIG
       DEBUG[CH_MOUNT]("  [updateFSInfo] Invalid FSInfo signatures")
       fsinfo_error := E_BAD_FSINFO
     else
       ' Update free count and next-free hint
       fsiSetFreeClusters(pFSI, fsi_free_count)          '  FSI_Free_Count (cached value)
-      fsiSetNextFreeHint(pFSI, fsi_nxt_free)            '  FSI_Nxt_Free (keep cached value)
+      fsiSetNextFreeHint(pFSI, hint_out)                '  FSI_Nxt_Free (cached value, or unknown if it names no cluster)
 
       ' Write the updated FSInfo sector, the one BPB_FSInfo names. The copy that sits with
       ' the backup boot record is not written: only the copy BPB_FSInfo points at is kept
@@ -13619,9 +13723,9 @@ PRI updateFSInfo() : bSuccess | pFSI, wr_status, rd_status, mark_was_pending
       '
       ' NOT A WRITE THAT MARKS THE VOLUME IN USE. The count and the hint change only with a
       ' FAT write, and the first of those has already cleared the clean-shutdown bit or
-      ' tried to (markVolumeDirty()); before it, this rewrites the values the mount read. So a
-      ' session that only reads, whose idle flush and unmount still come through here, is
-      ' not marked by it.
+      ' tried to (markVolumeDirty()); the one change that is not a FAT write, the count
+      ' freeSpace() adopts, is written back to a sector the mount read. So a session that
+      ' only reads is not marked by this write.
       mark_was_pending := vol_mark_pending
       vol_mark_pending := FALSE
       if (wr_status := storeSector(vbr_sec + fsinfo_sec, BUF_DATA)) < 0
@@ -13630,6 +13734,9 @@ PRI updateFSInfo() : bSuccess | pFSI, wr_status, rd_status, mark_was_pending
       else
         DEBUG[CH_MOUNT]("  [updateFSInfo] Updated FSInfo: free_count=", udec(fsi_free_count))
         fsi_count_dropped := FALSE                      '  the card now says unknown, if that is what it must say
+        fsi_nxt_free := hint_out
+        fsi_card_count := fsi_free_count
+        fsi_card_hint := hint_out
         bSuccess := true
       vol_mark_pending := mark_was_pending
 

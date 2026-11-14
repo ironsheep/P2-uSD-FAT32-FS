@@ -577,6 +577,38 @@ pin anyway; what the next program or the boot ROM meets is the card, and it is n
 
 **What to change:** nothing.
 
+## 18. `sync()` does not mark the volume clean; `volumeLabel()` clears at unmount; FSInfo is written only when it changed
+
+**Before:** the `sync()` documentation called it the full unmount-grade pass, to run before
+power-down or card removal. `volumeLabel()` kept returning the departed card's label after
+`unmount()`. The FSInfo sector was rewritten after every command burst, at every `sync()` and at
+every `unmount()`, whether or not anything had changed. The FSInfo free count was trusted
+whenever it was in range, even on a volume the last session left marked in use.
+
+**Now:**
+
+- `sync()` makes the data, the directory entries, both FATs and the FSInfo sector durable, and
+  nothing more: the volume stays marked in use until `unmount()` (or `stop()`), so a card pulled
+  after `sync()` mounts with `VF_NOT_CLEAN` in `volumeFlagsAtMount()`. The code is the same; the
+  documentation said more than it did.
+- `volumeLabel()` points at an empty string after `unmount()`, `stop()` and a refused `mount()`.
+  The pointer is the same each time, so copy the text before you unmount if you keep it.
+- `mount()` treats the FSInfo free count as unknown when FAT[1] shows the volume was not closed
+  cleanly or recorded a disk error. While the count is unknown no FSInfo sector is written. A
+  `freeSpace()` scan that completes replaces the unknown count with the exact one it counted, and
+  the next `sync()`, idle flush or `unmount()` writes it.
+- The FSInfo sector is written only when the free count or the next-free hint changed since the
+  card last held them. A session that allocates and frees nothing writes no FSInfo sector, and a
+  read-only session no longer causes that card write. A hint that names no cluster of the volume
+  is written as `$FFFF_FFFF`; a wrong trail signature is `E_BAD_FSINFO` like a wrong lead or
+  struct signature.
+
+**What to change:** call `unmount()` (or `stop()`) before power-down or card removal, as
+`sync()` alone does not set the clean-shutdown bit. Copy `volumeLabel()`'s text before an
+`unmount()` if you still need it. A program that read the FSInfo sector raw and expected it to
+be rewritten after a session that changed nothing, or after a volume that was not closed cleanly,
+will find it as it was.
+
 ---
 
 ## Summary: what actually breaks
