@@ -82,18 +82,25 @@
 ''
 '' NO PLANTED DAMAGE OUTLIVES A RUN. A cell of a fixture's chain is planted in FAT1 only, so FAT2
 '' keeps the chain as built. Every plant is put back in the test that made it, on every path, and a
-'' put-back that fails stops the tests that need the fixture. At the start of a run and again at its
-'' end, in raw mode, every name the suite uses is looked for in the root: a file or directory found
-'' has FAT1 put back from FAT2 along FAT2's chain (and a directory its slots cleared) and is deleted
-'' through the driver; an entry the suite only plants (its first cluster or size) is marked deleted
-'' raw, so the chain it may name is never freed. An FSInfo count found at a value the suite plants is
-'' written back as FAT1's free cells counted raw. A run cut short between a stopped free or a
-'' refused allocation and the debugFreeLostCluster() that follows it leaves up to three lost
-'' clusters, which fsck reclaims.
+'' put-back that fails stops the tests that need the fixture, and each fixture is deleted in its last
+'' test. Every entry the suite makes carries its signature: each session sets the driver's clock to
+'' SIG_DATE, which becomes the entry's creation date. At the start of a run and again at its end, in
+'' raw mode, every name the suite uses is looked for in the root, and only an entry carrying the
+'' signature is touched: a file or directory has FAT1 put back from FAT2 along FAT2's chain (and a
+'' directory its slots cleared) and is deleted through the driver; an entry the suite only plants (its
+'' first cluster or size) is marked deleted raw, so the chain it may name is never freed. An entry of
+'' such a name without the signature is reported, left exactly as it is, and fails the setup. Every
+'' FSInfo plant carries FSI_PLANT_MARK in FSI_Reserved2; an FSInfo sector found with it is written
+'' back with FAT1's free cells counted raw, the hint unknown and the mark cleared, and any other is
+'' written back exactly as found. A run cut short between a stopped free or a refused allocation and
+'' the debugFreeLostCluster() that follows it leaves up to three lost clusters, which fsck reclaims.
 ''
 '' THE CARD. A FAT32 card with two FATs and an FSInfo sector of its reserved area; on a card without
-'' either, every test after the oracle's is NOT RUN. Tests that need cells past the volume's last
-'' cluster, or a free last cluster, judge those parts only on a card that has them. Before its first
+'' either, every test after the oracle's is NOT RUN. The tests of the four-cluster file are NOT RUN on
+'' a card with no free run of four clusters from the last cell of a FAT sector, the full-scan test on
+'' one with fewer than three free clusters or with them spread across more than FAT_SPAN_MAX FAT
+'' sectors, and the last-cluster test on one whose last cluster is in use. Tests that need cells past
+'' the volume's last cluster judge that part only on a card that has them. Before its first
 '' write, in raw mode, the suite reads FSInfo and both FATs' first sectors; at the end, in raw mode
 '' on every exit path, it writes them back (FAT[0] and FAT[1] cell by cell) and reads them back.
 ''
@@ -156,7 +163,20 @@ CON
      FSI_UNKNOWN     = $FFFF_FFFF                       ' FSI_Free_Count and FSI_Nxt_Free: not known
      HINT_HIGH       = $2000_0000                       ' a hint whose cell offset goes negative as a signed long
      N_HINTS         = 5                                ' the hints that name no cluster: 0, 1, past the last, HINT_HIGH, FSI_UNKNOWN
-     LEFTOVER_SPAN   = 16                               ' an FSInfo count this close to one the suite plants is taken for its leftover
+     FSI_RESERVED2_OFS = 496                            ' FSI_Reserved2, 12 bytes the specification keeps 0 and the driver never writes
+     FSI_PLANT_MARK  = $4746_5346                       ' "FSFG": the suite's mark in FSI_Reserved2 on every FSInfo it plants
+
+     ' The suite's signature on every entry it makes: each session sets the driver's clock to this
+     ' date, so the create stamp (DIR_CrtDate, fatgen103 p.23) of a fixture holds it. The leftover
+     ' repair acts only on an entry that carries it.
+     SIG_YEAR        = 2099
+     SIG_MONTH       = 9
+     SIG_DAY         = 9
+     SIG_DATE        = (SIG_YEAR - 1980) << 9 | SIG_MONTH << 5 | SIG_DAY
+     DE_CRT_DATE     = 16                               ' WORD: an entry's creation date
+
+     ' The full-scan fixture's snapshot holds the FAT sectors of the first three free clusters
+     FAT_SPAN_MAX    = 32
 
      ' The fixtures: the names the suite uses, and what each is
      FIX_A           = 0                                ' four clusters across a FAT-sector boundary
@@ -436,14 +456,14 @@ PRI oracleReady() : bReady | mask, cardMask, status, vbr
 ' Group 1: the start of the run
 ' =================================================================================================
 
-PRI prepare() : bOk | count, status, rawFree, copyIdx
+PRI prepare() : bOk | status, rawFree, copyIdx
 ' In raw mode, before the suite's first write: repair and delete what an earlier run left, then read
-' FSInfo and both FATs' first sectors. An FSInfo count at a value the suite plants (0, the volume's
-' cluster count, which no volume with a root can have free, or near PLANT_COUNT) is taken for an
-' earlier run's plant: it is written back at the end as FAT1's free cells counted raw.
+' FSInfo and both FATs' first sectors. An FSInfo sector that carries FSI_PLANT_MARK in FSI_Reserved2
+' is one this suite planted and a run left: it is written back at the end with its count as FAT1's
+' free cells counted raw, its hint unknown and FSI_Reserved2 zero. Any other FSInfo sector is the
+' card's own and goes back exactly as found.
 '
 ' @returns bOk - TRUE when every step succeeded; also TRUE on a card that is not capable
-' @local count - FSInfo's count as found
 ' @local status - The raw count's status
 ' @local rawFree - FAT1's free cells counted raw
 ' @local copyIdx - 0 for FAT1, 1 for FAT2
@@ -454,6 +474,8 @@ PRI prepare() : bOk | count, status, rawFree, copyIdx
         return
     if bOk
         bOk := repairFixtures()
+        if leftCount > 0
+            debug("  ", udec_(leftCount), " fixture(s) an earlier run left were found and repaired")
     if bOk AND leftCount > 0
         bOk := mountOnly()
         if bOk
@@ -470,37 +492,33 @@ PRI prepare() : bOk | count, status, rawFree, copyIdx
             fat0Found[copyIdx] := ioBuf[0]
             fat1Found[copyIdx] := ioBuf[1]
             cleanCell[copyIdx] := fat1Found[copyIdx] | sd.FAT1_CLEAN_SHUTDOWN | sd.FAT1_NO_DISK_ERROR
-    if bOk
-        count := utils.rd32(@capFsi, map.FSI_FREE_COUNT_OFS)
-        if count == 0 OR count == nClusters OR nearTo(count, plantCount)
-            rawFree, status := map.countFree(0, lastClus)
-            if status == sd.SUCCESS
-                utils.wr32(@capFsi, map.FSI_FREE_COUNT_OFS, rawFree)
-                debug("  FSInfo's count ", udec_(count), " is one this suite plants: it goes back as FAT1's free cells counted raw, ", udec_(rawFree))
+    if bOk AND utils.rd32(@capFsi, FSI_RESERVED2_OFS) == FSI_PLANT_MARK
+        rawFree, status := map.countFree(0, lastClus)
+        if status == sd.SUCCESS
+            utils.wr32(@capFsi, map.FSI_FREE_COUNT_OFS, rawFree)
+            utils.wr32(@capFsi, map.FSI_NXT_FREE_OFS, FSI_UNKNOWN)
+            utils.wr32(@capFsi, FSI_RESERVED2_OFS, 0)
+            debug("  FSInfo carries this suite's plant mark: it goes back with FAT1's free cells counted raw, ", udec_(rawFree), ", and the hint unknown")
+        else
+            bOk := FALSE
     bCaptured := bOk
-    bOk := utils.requireSetup(bOk, @"SETUP: in raw mode, the fixtures an earlier run left are repaired and deleted, none of the suite's names is in the root, and FSInfo and both FATs' first sectors are read before the first write (raw)")
+    bOk := utils.requireSetup(bOk, @"SETUP: in raw mode, the fixtures an earlier run left are repaired and deleted, no entry of the suite's names that it did not make is in the root, and FSInfo and both FATs' first sectors are read (raw)")
 
-PRI nearTo(value, target) : bNear
-' Whether a count lies within LEFTOVER_SPAN of one the suite plants.
+PRI repairFixtures() : bOk | idx, status, sector, ofs, clus, pPath
+' In raw mode: every entry of a name the suite uses that the root holds, and that carries the suite's
+' signature (SIG_DATE as its creation date), is made safe to remove. A planted-entry name is marked
+' deleted raw and the chain its entry may name is left alone; a file or directory has FAT1 put back
+' from FAT2 along FAT2's chain (and a directory its slots cleared) and is flagged for a delete
+' through the driver. An entry of such a name without the signature is not the suite's: it is
+' reported and left exactly as it is, and the repair fails.
 '
-' @param value - The count found
-' @param target - A count the suite plants
-' @returns bNear - TRUE when it does
-
-    bNear := value >= target - LEFTOVER_SPAN AND value <= target + LEFTOVER_SPAN
-
-PRI repairFixtures() : bOk | idx, status, sector, ofs, clus
-' In raw mode: every name the suite uses that the root holds is made safe to remove. A planted-entry
-' name is marked deleted raw and the chain its entry may name is left alone; a file or directory has
-' FAT1 put back from FAT2 along FAT2's chain (and a directory its slots cleared) and is flagged for a
-' delete through the driver.
-'
-' @returns bOk - TRUE when every name was looked up and every repair landed
+' @returns bOk - TRUE when every name was looked up, every entry found was the suite's, and every repair landed
 ' @local idx - A fixture
 ' @local status - Its lookup's status
 ' @local sector - Its entry's sector
 ' @local ofs - Its offset
 ' @local clus - Its first cluster
+' @local pPath - Its path, for the report
 
     bOk := TRUE
     leftCount := 0
@@ -510,6 +528,11 @@ PRI repairFixtures() : bOk | idx, status, sector, ofs, clus
         if status == sd.E_FILE_NOT_FOUND
             next
         if status <> sd.SUCCESS OR map.readEntry(sector, ofs, @entBuf) <> sd.SUCCESS
+            bOk := FALSE
+            next
+        ifnot isOwnEntry(@entBuf)
+            pPath := fixPath(idx)
+            debug("  the root holds ", zstr_(pPath), " without this suite's signature: it is not the suite's, and is left as it is")
             bOk := FALSE
             next
         clus := map.entryCluster(@entBuf)
@@ -523,8 +546,15 @@ PRI repairFixtures() : bOk | idx, status, sector, ofs, clus
                 bOk := wipeDir(clus) AND bOk
         leftFlag[idx] := TRUE
         leftCount++
-    if leftCount > 0
-        debug("  ", udec_(leftCount), " fixture(s) an earlier run left were found and repaired")
+
+PRI isOwnEntry(pEntry) : bOwn
+' Whether an entry is one this suite made: its creation date is SIG_DATE, the date every session of
+' the suite sets the driver's clock to before it creates anything.
+'
+' @param pEntry - The entry's 32 bytes
+' @returns bOwn - TRUE when it carries the signature
+
+    bOwn := utils.rd16(pEntry, DE_CRT_DATE) == SIG_DATE
 
 PRI journalRepair(firstClus) : bOk | clus, cellOne, cellTwo, statusOne, statusTwo
 ' Put FAT1 back from FAT2 along FAT2's chain: the suite plants a fixture's cells in FAT1 only.
@@ -599,16 +629,16 @@ PRI refusalGroup() | idx
     if bCapable
         buildFixtures()
 
-    if begin(@"deleteFile() refuses a chain with a link of 0 at its first cell, a middle cell or its last cell: E_BAD_CHAIN, and nothing on the card changes (raw)", 9, readyA(), 0)
+    if begin(@"deleteFile() refuses a chain with a link of 0 at its first cell, a middle cell or its last cell: E_BAD_CHAIN, and nothing on the card changes (raw)", 9, readyA(), noCross())
         linkCases(0)
-    if begin(@"deleteFile() refuses a chain with a link of 1 at its first cell, a middle cell or its last cell: E_BAD_CHAIN, and nothing on the card changes (raw)", 9, readyA(), 0)
+    if begin(@"deleteFile() refuses a chain with a link of 1 at its first cell, a middle cell or its last cell: E_BAD_CHAIN, and nothing on the card changes (raw)", 9, readyA(), noCross())
         linkCases(1)
-    if begin(@"deleteFile() refuses a chain with the bad-cluster mark at its first cell, a middle cell or its last cell: E_BAD_CHAIN, and nothing on the card changes (raw)", 9, readyA(), 0)
+    if begin(@"deleteFile() refuses a chain with the bad-cluster mark at its first cell, a middle cell or its last cell: E_BAD_CHAIN, and nothing on the card changes (raw)", 9, readyA(), noCross())
         linkCases(map.CELL_BAD)
-    if begin(@"deleteFile() refuses a chain with a link past the volume's last cluster at its first cell, a middle cell or its last cell: E_BAD_CHAIN, and nothing on the card changes (raw)", 9, readyA(), 0)
+    if begin(@"deleteFile() refuses a chain with a link past the volume's last cluster at its first cell, a middle cell or its last cell: E_BAD_CHAIN, and nothing on the card changes (raw)", 9, readyA(), noCross())
         linkCases(lastClus + 1)
 
-    if begin(@"deleteFile() refuses a cyclic chain before any write: a cluster linked to itself, the third linked back to the first, and a cycle of two entered after two links: E_BAD_CHAIN, and nothing on the card changes (raw)", 9, readyA(), 0)
+    if begin(@"deleteFile() refuses a cyclic chain before any write: a cluster linked to itself, the third linked back to the first, and a cycle of two entered after two links: E_BAD_CHAIN, and nothing on the card changes (raw)", 9, readyA(), noCross())
         refuseCase(FIX_A, aClus[0], aClus[0], aClus[0], aClus[3])
         refuseCase(FIX_A, aClus[2], aClus[0], aClus[0], aClus[3])
         refuseCase(FIX_A, aClus[3], aClus[2], aClus[0], aClus[3])
@@ -630,7 +660,7 @@ PRI refusalGroup() | idx
         entryCase(FIX_BADDIR, badDirSec, badDirOfs, map.ATTR_DIRECTORY, $8000_0002, 0, sd.E_BAD_CHAIN, sd.ROOT_CLUSTER, sd.ROOT_CLUSTER)
         utils.showSubTestResults()
 
-    if begin(@"deleteFile() of an empty file whose entry names another file's chain marks the entry deleted and frees nothing: SUCCESS, the entry $E5, the other file's chain unchanged in both FATs, and FSInfo unchanged after sync() (raw)", 4, readyMisc(), 0)
+    if begin(@"deleteFile() of an empty file whose entry names another file's chain marks the entry deleted and frees nothing: SUCCESS, the entry $E5, the other file's chain unchanged in both FATs, and FSInfo unchanged after sync() (raw)", 5, readyMisc(), 0)
         sharedChainCase()
 
     if begin(@"deleteFile() of an empty file whose entry names cluster 1, a cluster past the volume, 2^31 and above, or cluster 0 is not refused and frees nothing: SUCCESS, the entry $E5, and nothing else on the card changes (raw)", 12, readyMisc(), 0)
@@ -878,19 +908,29 @@ PRI dirCases() | idx, value, status, syncStatus, bSnap, bClean, bFree, cellOne, 
     utils.evaluateSubBool(bClean, @"nothing else changed but the cell's FAT sectors, the entry's sector and FSInfo (raw)", TRUE)
     utils.showSubTestResults()
 
-PRI sharedChainCase() | len, status, nextClus, nextStatus
+PRI sharedChainCase() | len, status, nextClus, nextStatus, delStatus, cellOne, cellTwo, statusOne, statusTwo
 ' The empty file's entry planted to name the two-cluster file's first cluster with a size of 0: the
-' delete succeeds and the other file's chain is as it was. Four sub-checks.
+' delete succeeds and the other file's chain is as it was. This is the two-cluster file's last
+' test, so it is then deleted, and the clean-up is scored. Five sub-checks.
 '
 ' @local len - The other chain's length after
 ' @local status - Its walk's status
 ' @local nextClus - Its second cluster after
 ' @local nextStatus - That lookup's status
+' @local delStatus - The two-cluster file's delete
+' @local cellOne - Its first cell in FAT1 after that
+' @local cellTwo - In FAT2
+' @local statusOne - FAT1's read status
+' @local statusTwo - FAT2's read status
 
     entryCase(FIX_EMPTY, emptySec, emptyOfs, map.ATTR_ARCHIVE, gClus[0], 0, sd.SUCCESS, gClus[0], gClus[1])
     len, _, status := map.chainWalk(gClus[0], 2, map.CHECK_FAT2)
     nextClus, nextStatus := map.chainCluster(gClus[0], 1)
     utils.evaluateSubBool(status == sd.SUCCESS AND len == 2 AND nextStatus == sd.SUCCESS AND nextClus == gClus[1], @"the other file's chain is as it was: its two clusters, an end mark, FAT1 and FAT2 equal along it (raw)", TRUE)
+    delStatus := sd.deleteFile(fixPath(FIX_G))
+    cellOne, statusOne := map.fatCell(0, gClus[0])
+    cellTwo, statusTwo := map.fatCell(1, gClus[0])
+    utils.evaluateSubBool(delStatus == sd.SUCCESS AND statusOne == sd.SUCCESS AND statusTwo == sd.SUCCESS AND cellOne & CELL_MASK == 0 AND cellTwo & CELL_MASK == 0, @"CLEAN-UP: the two-cluster file deleted, SUCCESS, its first cell free in both FATs (raw)", TRUE)
     utils.showSubTestResults()
 
 PRI endMarkCases() | idx, clus, found, status, bPlant, delStatus, cellOne, cellTwo, statusOne, statusTwo
@@ -935,9 +975,9 @@ PRI failureGroup()
     bS2 := FALSE
     if bCapable AND readyA()
         bS2 := fsiSession(0, plantCount, sd.ROOT_CLUSTER)
-    if begin(@"deleteFile() of a chain whose second FAT sector cannot be read returns the read's own code, and nothing on the card changes (raw)", 3, bS2 AND readyA(), 0)
+    if begin(@"deleteFile() of a chain whose second FAT sector cannot be read returns the read's own code, and nothing on the card changes (raw)", 3, bS2 AND readyA(), noCross())
         ioCase(fatSec[0] + aClus[1] >> 7, sd.TF_READ | sd.TF_STICKY, sd.E_CRC_ERROR)
-    if begin(@"deleteFile() whose entry write is refused returns the write's code: the entry stays live, the chain stays allocated, and nothing on the card changes (raw)", 3, bS2 AND readyA(), 0)
+    if begin(@"deleteFile() whose entry write is refused returns the write's code: the entry stays live, the chain stays allocated, and nothing on the card changes (raw)", 3, bS2 AND readyA(), noCross())
         ioCase(aEntSec, sd.TF_WRITE, sd.E_WRITE_REJECTED)
     endSession()
 
@@ -979,7 +1019,7 @@ PRI freeGroup()
 
     utils.startTestGroup(@"deleteFile() frees the chain: whole, or stopped part-way by a refused FAT write")
     successCase()
-    if begin(@"A delete refused with E_BAD_CHAIN leaves the volume marked for repair at its unmount, and a session without one does not: FAT[1]'s clean-shutdown bit clear in both FATs after the first, set after the second (raw)", 4, bMarkRef AND bMarkClean, 0)
+    if begin(@"A delete refused with E_BAD_CHAIN leaves the volume marked for repair at its unmount, and a session without one does not: FAT[1]'s clean-shutdown bit clear in both FATs after the first, set after the second (raw)", 4, bMarkRef AND bMarkClean, noCross())
         utils.evaluateSubValueHex(markRef[0] & sd.FAT1_CLEAN_SHUTDOWN, @"FAT1's clean-shutdown bit after the session of refused deletes", 0)
         utils.evaluateSubValueHex(markRef[1] & sd.FAT1_CLEAN_SHUTDOWN, @"FAT2's clean-shutdown bit after it", 0)
         utils.evaluateSubValueHex(markClean[0] & sd.FAT1_CLEAN_SHUTDOWN, @"FAT1's clean-shutdown bit after the session of the successful delete", sd.FAT1_CLEAN_SHUTDOWN)
@@ -988,7 +1028,7 @@ PRI freeGroup()
     partialCase(FALSE)
     partialCase(TRUE)
 
-PRI successCase() | bReady, bOk, bPlanted, idx, status, syncStatus, count, hint, fsiStatus, cellPre[A_CLUSTERS], expect[A_CLUSTERS], cell, cellStatus, bCells, diffIdx, bMirror, bOthers, bEntry, bClean, secIdx
+PRI successCase() | bReady, bOk, bPlanted, bBack, idx, status, syncStatus, count, hint, fsiStatus, cellPre[A_CLUSTERS], expect[A_CLUSTERS], cell, cellStatus, bCells, diffIdx, bMirror, bOthers, bEntry, bClean, secIdx
 ' In raw mode the first cell of the four-cluster file is planted in FAT1 with reserved bits
 ' NIB_FIRST and its last with NIB_LAST and the end mark $0FFF_FFF8; FAT2 keeps the cells as
 ' allocated, so the delete's FAT2 writes must copy FAT1's sectors over them. Then one session: the
@@ -997,6 +1037,7 @@ PRI successCase() | bReady, bOk, bPlanted, idx, status, syncStatus, count, hint,
 ' @local bReady - The fixture is there, nothing planted left on it
 ' @local bOk - Every setup step succeeded
 ' @local bPlanted - The plant was attempted: the cells it wrote are owed a put-back
+' @local bBack - The put-back of the cells landed, each written whatever the other did
 ' @local idx - A cell of the chain
 ' @local status - deleteFile()'s status
 ' @local syncStatus - sync()'s status
@@ -1068,11 +1109,16 @@ PRI successCase() | bReady, bOk, bPlanted, idx, status, syncStatus, count, hint,
         if status == sd.SUCCESS
             bFixA := FALSE
             repeat idx from 0 to A_CLUSTERS - 1
-                ifnot setCell(0, aClus[idx], aFound1[idx]) AND setCell(1, aClus[idx], aFound2[idx])
+                bBack := setCell(0, aClus[idx], aFound1[idx])
+                bBack := setCell(1, aClus[idx], aFound2[idx]) AND bBack
+                ifnot bBack
                     owe(aClus[idx], aFound1[idx], aFound2[idx])
-        elseifnot setCell(0, aClus[0], cellPre[0]) AND setCell(0, aClus[A_CLUSTERS - 1], cellPre[A_CLUSTERS - 1])
-            bDamage := TRUE
-    if begin(@"deleteFile() of a four-cluster file across two FAT sectors frees every cell with its reserved bits kept, FAT2's sectors FAT1's byte for byte, the entry $E5, FSInfo four higher, its hint unchanged, nothing else changed (raw)", 8, bReady, 0)
+        else
+            bBack := setCell(0, aClus[0], cellPre[0])
+            bBack := setCell(0, aClus[A_CLUSTERS - 1], cellPre[A_CLUSTERS - 1]) AND bBack
+            ifnot bBack
+                bDamage := TRUE
+    if begin(@"deleteFile() of a four-cluster file across two FAT sectors frees every cell with its reserved bits kept, FAT2's sectors FAT1's byte for byte, the entry $E5, FSInfo four higher, its hint unchanged, nothing else changed (raw)", 8, bReady, noCross())
         utils.evaluateSubBool(bOk, @"SETUP: reserved bits planted on the first and last cells in FAT1, the last cell $0FFF_FFF8, mounted, the before-state read (raw)", TRUE)
         utils.evaluateSubValue(status, @"deleteFile() returns SUCCESS", sd.SUCCESS)
         utils.evaluateSubBool(bCells, @"every FAT1 cell of the chain: low 28 bits 0, its reserved high 4 bits as before the delete (raw)", TRUE)
@@ -1195,9 +1241,9 @@ PRI partialCase(bFat2) | bReady, bOk, idx, status, syncStatus, countBefore, hint
         bFixA := NOT bEntry AND status <> sd.SUCCESS
     endSession()
     if bFat2
-        bGo := begin(@"deleteFile() with FAT2's write of the chain's first FAT sector refused returns that code: FAT1 holds the first cell free and FAT2 its link, the rest still allocated, FSInfo one higher, nothing else changed (raw)", 7, bReady, 0)
+        bGo := begin(@"deleteFile() with FAT2's write of the chain's first FAT sector refused returns that code: FAT1 holds the first cell free and FAT2 its link, the rest still allocated, FSInfo one higher, nothing else changed (raw)", 7, bReady, noCross())
     else
-        bGo := begin(@"deleteFile() with FAT1's write of the chain's second FAT sector refused returns that code: the entry $E5, the first cell free in both FATs, the rest still allocated and reached by no entry, FSInfo one higher, nothing else changed (raw)", 7, bReady, 0)
+        bGo := begin(@"deleteFile() with FAT1's write of the chain's second FAT sector refused returns that code: the entry $E5, the first cell free in both FATs, the rest still allocated and reached by no entry, FSInfo one higher, nothing else changed (raw)", 7, bReady, noCross())
     if bGo
         utils.evaluateSubBool(bOk, @"SETUP: the file written again as the planned run, mounted, the before-state read (raw)", TRUE)
         utils.evaluateSubValue(status, @"deleteFile() returns the refused write's code", sd.E_WRITE_REJECTED)
@@ -1443,7 +1489,7 @@ PRI wrapTest() | nChecks, cell, status, expect, bOk, wStatus, first, len, cStatu
             utils.evaluateSubBool(bPadSame, @"the free cell past the volume's last cluster is untouched in both FATs (raw)", TRUE)
         utils.showSubTestResults()
 
-PRI diskFullTest() | bOk, firstFree, secondFree, thirdFree, status, handle, wStatus, errStatus, closeStatus, syncStatus, bFsi, bClean, delStatus, wStatus2, first2, entSec
+PRI diskFullTest() | bOk, firstFree, secondFree, thirdFree, status, handle, wStatus, errStatus, closeStatus, syncStatus, bFsi, bClean, delStatus, wStatus2, first2, entSec, pWhy, recheck
 ' Two one-cluster files take the first two free clusters (one session). Then a session with the hint
 ' at the second and the allocator limited to the clusters below the third: every cell from the hint
 ' to the limit, and from cluster 2 back to the hint, is in use, so a new file's first write is
@@ -1466,13 +1512,22 @@ PRI diskFullTest() | bOk, firstFree, secondFree, thirdFree, status, handle, wSta
 ' @local wStatus2 - The next new file's write
 ' @local first2 - Its first cluster
 ' @local entSec - The refused file's entry's sector
+' @local pWhy - Why the test cannot run on this card, or 0
+' @local recheck - The third free cluster read again once the two files exist
 
-    if begin(@"E_DISK_FULL only after the whole scan: limited below the third free cluster with the hint at the second, a new file's first write returns E_DISK_FULL and changes no cell, count or hint; with the first freed, the next chain takes it (raw)", 7, NOT bDamage, 0)
+    pWhy := 0
+    if bCapable
         firstFree, status := map.findFreeCluster(sd.ROOT_CLUSTER, lastClus, FALSE)
-        bOk := status == sd.SUCCESS
-        if bOk
+        if status == sd.SUCCESS
             secondFree, status := map.findFreeCluster(firstFree + 1, lastClus, FALSE)
-            bOk := status == sd.SUCCESS
+        if status == sd.SUCCESS
+            thirdFree, status := map.findFreeCluster(secondFree + 1, lastClus, FALSE)
+        if status == sd.E_DISK_FULL
+            pWhy := @"the volume has fewer than three free clusters"
+        elseif status == sd.SUCCESS AND (thirdFree >> 7) - (firstFree >> 7) + 1 > FAT_SPAN_MAX
+            pWhy := @"the first three free clusters lie across more FAT sectors than the snapshot holds"
+    if begin(@"E_DISK_FULL only after the whole scan: limited below the third free cluster with the hint at the second, a new file's first write returns E_DISK_FULL and changes no cell, count or hint; with the first freed, the next chain takes it (raw)", 7, NOT bDamage, pWhy)
+        bOk := status == sd.SUCCESS
         if bOk
             bOk := fsiSession(0, plantCount, sd.ROOT_CLUSTER)
         if bOk
@@ -1480,8 +1535,8 @@ PRI diskFullTest() | bOk, firstFree, secondFree, thirdFree, status, handle, wSta
             bOk := bOk AND firstOf(FIX_W1) == firstFree AND firstOf(FIX_W2) == secondFree
         endSession()
         if bOk
-            thirdFree, status := map.findFreeCluster(secondFree + 1, lastClus, FALSE)
-            bOk := status == sd.SUCCESS
+            recheck, status := map.findFreeCluster(secondFree + 1, lastClus, FALSE)
+            bOk := status == sd.SUCCESS AND recheck == thirdFree
         if bOk
             bOk := fsiSession(0, plantCount, secondFree)
         if bOk
@@ -1643,7 +1698,9 @@ PRI linkFailTest() | bReady, bOk, newClus, status, found1, found2, statusOne, st
     bReady := FALSE
     if bCapable AND hCross <> 0
         bReady := cellsFree(hCross, 2)
-    if begin(@"An allocation whose link write is refused returns that write's code: the new cluster allocated in both FATs and reached by no chain, the file's chain as it was, FSInfo one lower with the hint unchanged (raw)", 6, bReady AND NOT bDamage, 0)
+    if begin(@"An allocation whose link write is refused returns that write's code: the new cluster allocated in both FATs and reached by no chain, the file's chain as it was, FSInfo one lower with the hint unchanged (raw)", 6, bReady AND NOT bDamage, noCross())
+        countBefore := 0
+        hintBefore := 0
         newClus, status := map.findFreeCluster(hCross + 1, lastClus, FALSE)
         bOk := status == sd.SUCCESS
         if bOk
@@ -1667,8 +1724,6 @@ PRI linkFailTest() | bReady, bOk, newClus, status, found1, found2, statusOne, st
         closeStatus := sd.E_INVALID_PARAM
         countAfter := 0
         hintAfter := -1
-        countBefore := 0
-        hintBefore := 0
         cellOne := 0
         cellTwo := 0
         cStatus := sd.E_INVALID_PARAM
@@ -1764,9 +1819,6 @@ PRI growthGroup() | bFill
         bFill := fillDir(dir2Clus)
     fullGrowthCase(bFill)
     zeroGrowthCase(bFill)
-    if bFill
-        ifnot wipeDir(dir2Clus)
-            bDamage := TRUE
 
 PRI fullGrowthCase(bFill) | bOk, handle, syncStatus, bSync, uStatus, bAfter, len, cStatus
 ' The create refused with the allocator limited to nothing.
@@ -1804,9 +1856,11 @@ PRI fullGrowthCase(bFill) | bOk, handle, syncStatus, bSync, uStatus, bAfter, len
         utils.evaluateSubBool(cStatus == sd.SUCCESS AND len == 1, @"the directory's chain is its one cluster and an end mark, FAT1 and FAT2 equal (raw)", TRUE)
         utils.showSubTestResults()
 
-PRI zeroGrowthCase(bFill) | newClus, status, found1, found2, statusOne, statusTwo, bOk, handle, syncStatus, bSync, cellOne, cellTwo, len, cStatus
+PRI zeroGrowthCase(bFill) | newClus, status, found1, found2, statusOne, statusTwo, bOk, handle, syncStatus, bSync, cellOne, cellTwo, len, cStatus, bGone, dirCell1, dirCell2, dirStatus1, dirStatus2
 ' The create refused by a failed write of the new cluster's first sector: the growth frees the
 ' cluster again, so the free count is back and the hint is put back, and FSInfo is not written.
+' This is the filled directory's last test, so it is then cleared and deleted, and the clean-up is
+' scored.
 '
 ' @param bFill - The directory was filled
 ' @local newClus - The cluster the growth takes: the first free one after the directory's
@@ -1823,8 +1877,13 @@ PRI zeroGrowthCase(bFill) | newClus, status, found1, found2, statusOne, statusTw
 ' @local cellTwo - Its FAT2 cell
 ' @local len - The directory's chain's length after
 ' @local cStatus - That walk's status
+' @local bGone - The directory was cleared and deleted and its cluster is free
+' @local dirCell1 - The directory's cell in FAT1 after its delete
+' @local dirCell2 - In FAT2
+' @local dirStatus1 - FAT1's read status
+' @local dirStatus2 - FAT2's read status
 
-    if begin(@"A growth whose zeroing write is refused frees the cluster and puts the hint back: the create returns that code, the cluster's cells and the directory's chain as they were, FSInfo byte for byte as planted after sync() (raw)", 5, bFill, 0)
+    if begin(@"A growth whose zeroing write is refused frees the cluster and puts the hint back: the create returns that code, the cluster's cells and the directory's chain as they were, FSInfo byte for byte as planted after sync() (raw)", 6, bFill, 0)
         found1 := 0
         found2 := 0
         cellOne := -1
@@ -1857,12 +1916,21 @@ PRI zeroGrowthCase(bFill) | newClus, status, found1, found2, statusOne, statusTw
             cellOne, statusOne := map.fatCell(0, newClus)
             cellTwo, statusTwo := map.fatCell(1, newClus)
             len, _, cStatus := map.chainWalk(dir2Clus, 1, map.CHECK_FAT2)
+        ' The filled directory's last test: its slots are cleared raw and it is deleted
+        bGone := FALSE
+        if bOk
+            bGone := wipeDir(dir2Clus)
+            bGone := sd.deleteFile(fixPath(FIX_DIR2)) == sd.SUCCESS AND bGone
+            dirCell1, dirStatus1 := map.fatCell(0, dir2Clus)
+            dirCell2, dirStatus2 := map.fatCell(1, dir2Clus)
+            bGone := bGone AND dirStatus1 == sd.SUCCESS AND dirStatus2 == sd.SUCCESS AND dirCell1 & CELL_MASK == 0 AND dirCell2 & CELL_MASK == 0
         endSession()
         utils.evaluateSubBool(bOk, @"SETUP: the directory filled raw, FSInfo planted with the hint at cluster 2, mounted (raw)", TRUE)
         utils.evaluateSubValue(handle, @"createFileNew() returns the refused write's code", sd.E_WRITE_REJECTED)
         utils.evaluateSubBool(syncStatus == sd.SUCCESS AND bSync, @"after sync() FSInfo is byte for byte as planted: the count and the hint unchanged (raw)", TRUE)
         utils.evaluateSubBool(statusOne == sd.SUCCESS AND statusTwo == sd.SUCCESS AND cellOne == found1 AND cellTwo == found2, @"the cluster the growth took is as found in FAT1 and FAT2 (raw)", TRUE)
         utils.evaluateSubBool(cStatus == sd.SUCCESS AND len == 1, @"the directory's chain is its one cluster and an end mark, FAT1 and FAT2 equal (raw)", TRUE)
+        utils.evaluateSubBool(bGone, @"CLEAN-UP: the filled directory's slots cleared raw and the directory deleted, SUCCESS, its cluster free in both FATs (raw)", TRUE)
         utils.showSubTestResults()
 
 PRI fillDir(clus) : bOk | secIdx, ofs, sector
@@ -1965,6 +2033,7 @@ PRI teardown() | bWrites, bGone, bFound, bCells, idx, copyIdx, cellOne, cellTwo,
     bWrites := bWrites AND NOT bPadPlanted
     bWrites := repairFixtures() AND bWrites
     if leftCount > 0
+        debug("  ", udec_(leftCount), " fixture(s) this run did not remove were found and repaired")
         bWrites := fsiSession(0, plantCount, sd.ROOT_CLUSTER) AND bWrites
         bWrites := deleteLeft() AND bWrites
         endSession()
@@ -2021,7 +2090,8 @@ PRI payOwed() : bOk | idx
     bOk := TRUE
     if owedCount > 0
         repeat idx from 0 to owedCount - 1
-            bOk := setCell(0, owedClus[idx], owedCell1[idx]) AND setCell(1, owedClus[idx], owedCell2[idx]) AND bOk
+            bOk := setCell(0, owedClus[idx], owedCell1[idx]) AND bOk
+            bOk := setCell(1, owedClus[idx], owedCell2[idx]) AND bOk
     owedCount := 0
 
 ' =================================================================================================
@@ -2066,6 +2136,17 @@ PRI readyMisc() : bReady
 ' @returns bReady - TRUE when they are
 
     bReady := bFixMisc AND NOT bDamage
+
+PRI noCross() : pWhy
+' What this card lacks for a test of the four-cluster file, when it lacks it: the file is placed on
+' a free run from the last cell of a FAT sector, and a card whose free clusters give none cannot
+' hold it.
+'
+' @returns pWhy - The NOT RUN reason, or 0 when the run was found (or the card is not capable)
+
+    pWhy := 0
+    if bCapable AND hCross == 0
+        pWhy := @"no free run of four clusters starts at the last cell of a FAT sector on this card, so the file that crosses a FAT-sector boundary cannot be placed"
 
 PRI fixName(idx) : pName83
 ' A fixture's name as its entry stores it.
@@ -2352,11 +2433,14 @@ PRI endSession() : uStatus
     bRawNow := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
 
 PRI mountOnly() : bOk
-' Mount the volume.
+' Mount the volume and set the driver's clock to the suite's signature date, so every entry the
+' session creates carries SIG_DATE as its creation date.
 '
-' @returns bOk - TRUE on SUCCESS
+' @returns bOk - TRUE when the mount and setDate() returned SUCCESS
 
     bOk := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    if bOk
+        bOk := sd.setDate(SIG_YEAR, SIG_MONTH, SIG_DAY, 0, 0, 0) == sd.SUCCESS
 
 PRI plantFat1(cellOne, cellTwo) : bOk | copyIdx, cell
 ' Write FAT[1] of FAT1 and FAT2 raw, each first sector read, changed in that long and written back,
@@ -2397,8 +2481,9 @@ PRI fat1Now() : cellOne, cellTwo, bOk
             cellTwo := ioBuf[1]
 
 PRI plantFsi(count, hint) : bOk
-' Write the FSInfo sector raw: as found, with all three signatures set, and the count and hint given.
-' Kept in fsiPlanted, and read back.
+' Write the FSInfo sector raw: as found, with all three signatures set, the count and hint given,
+' and FSI_PLANT_MARK in FSI_Reserved2, which the driver keeps, so a plant a run leaves behind is
+' known for the suite's own. Kept in fsiPlanted, and read back.
 '
 ' @param count - FSI_Free_Count
 ' @param hint - FSI_Nxt_Free
@@ -2410,6 +2495,7 @@ PRI plantFsi(count, hint) : bOk
     utils.wr32(@wrBuf, map.FSI_FREE_COUNT_OFS, count)
     utils.wr32(@wrBuf, map.FSI_NXT_FREE_OFS, hint)
     utils.wr32(@wrBuf, map.FSI_TRAIL_SIG_OFS, map.FSI_TRAIL_SIG)
+    utils.wr32(@wrBuf, FSI_RESERVED2_OFS, FSI_PLANT_MARK)
     bytemove(@fsiPlanted, @wrBuf, SECTOR_BYTES)
     bOk := writeSec(fsiSec, @wrBuf)
     if bOk

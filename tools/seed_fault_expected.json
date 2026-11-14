@@ -139,7 +139,7 @@
       "edit": "the cluster count is what the FAT has cells for, not what the data region holds",
       "target": "clusterCnt := (totalSctrs - reservedSctrs - EXPECTED_FAT_COUNT * fatSctrs) +/ clstrSctrs",
       "replacement": "clusterCnt := (fatSctrs << 7) - ROOT_CLUSTER",
-      "note": "The edit changes nothing on a FAT with no cells past the last cluster, and both must_fail tests plant the first such cell free when it is not: under the edit a hint naming it is accepted and taken, and a scan from the last cluster takes it. The delete of a chain linked past the last cluster is refused at the next hop unless the cell there reads as an end mark, and the volume test sees the padding counted only when it is free; hence also_expected. The readHandle(), seekHandle() and writeHandle() cases wait in the pending file.",
+      "note": "CARD-DEPENDENT: on a card whose FAT has no cell past the last cluster (spare == 0) the edit changes nothing and survives every test; the must_fail list holds on a card with one. Both must_fail tests plant the first such cell free when it is not: under the edit a hint naming it is accepted and taken, and a scan from the last cluster takes it. The delete of a chain linked past the last cluster is refused at the next hop unless the cell there reads as an end mark, and the volume test sees the padding counted only when it is free; hence also_expected. The readHandle(), seekHandle() and writeHandle() cases wait in the pending file.",
       "pending": {
         "file": "src/regression-tests/pending/fatchain_moved_pending.spin2",
         "titles": [
@@ -3374,6 +3374,74 @@
             "A volume found not closed cleanly mounts with an unknown FSInfo count: a session that changes the FAT writes unknown over the count the card holds, and one that only reads writes nothing",
             "A volume found not closed cleanly whose freeSpace() scan finds the count the card holds, with the hint unchanged, writes no FSInfo sector: sync() and unmount() leave it byte for byte as planted (raw)"
           ]
+        }
+      }
+    },
+    {
+      "name": "alloc-link-failure-ignored",
+      "helper": "allocateCluster (the refused chain-link write)",
+      "edit": "a refused write of the link to the new cluster is ignored, so the cluster is handed out as allocated though no chain reaches it",
+      "target": "DEBUG[CH_SECTOR](\"  [allocateCluster] chain-link FAT write FAILED\")\n              clstrNum := wr_status",
+      "replacement": "DEBUG[CH_SECTOR](\"  [allocateCluster] chain-link FAT write FAILED\")\n              clstrNum := clstrNum",
+      "note": "The test refuses FAT1's write of the file's own cluster's sector (the last cell of a FAT sector), so the new cluster, in the next FAT sector, is allocated in both FATs and the link is not written. Under the edit the allocation returns the cluster, the hint moves to the cluster after it and the write is accepted into a cluster no chain reaches: the write returns 1, not E_WRITE_REJECTED, handleError() is SUCCESS and FSInfo's hint after sync() is not the one before. NOT RUN, and so a survivor, on a card with no free run of four clusters from the last cell of a FAT sector.",
+      "suites": {
+        "SD_RT_fatchain_tests": {
+          "must_fail": ["An allocation whose link write is refused returns that write's code: the new cluster allocated in both FATs and reached by no chain, the file's chain as it was, FSInfo one lower with the hint unchanged (raw)"]
+        }
+      }
+    },
+    {
+      "name": "commit-ignores-fat2-failure",
+      "helper": "commitFatSector (the FAT2 mirror write's status)",
+      "edit": "a refused FAT2 write is reported as SUCCESS",
+      "target": "    DEBUG[CH_SECTOR](\"  [commitFatSector] FAT2 write FAILED at sector \", udec_(fat_sector))",
+      "replacement": "    DEBUG[CH_SECTOR](\"  [commitFatSector] FAT2 write FAILED at sector \", udec_(fat_sector))\n    status := SUCCESS",
+      "note": "Under the edit an allocation whose FAT2 write is refused hands its cluster out: the first write returns 1, not E_WRITE_REJECTED, and the file's first cluster is the one whose FAT2 cell was never written, not the next free one. A free stopped by a refused FAT2 write goes on: the delete returns SUCCESS and the chain is freed in FAT1 alone.",
+      "suites": {
+        "SD_RT_fatchain_tests": {
+          "must_fail": [
+            "An allocation whose FAT2 write is refused returns that code and hands out nothing: FAT1 holds an end mark and FAT2 the cell as found, FSInfo one lower, the hint unchanged, and the next chain takes the next free cell (raw)",
+            "deleteFile() with FAT2's write of the chain's first FAT sector refused returns that code: FAT1 holds the first cell free and FAT2 its link, the rest still allocated, FSInfo one higher, nothing else changed (raw)"
+          ]
+        }
+      }
+    },
+    {
+      "name": "alloc-hint-not-wrapped-after-last",
+      "helper": "allocateCluster (the hint after the volume's last cluster is taken)",
+      "edit": "taking the volume's last cluster leaves the hint at the cluster after it, which the volume does not have",
+      "target": "the volume's last cluster was taken: the hint wraps to the first, as the scan does\n            fsi_nxt_free := ROOT_CLUSTER",
+      "replacement": "the volume's last cluster was taken: the hint wraps to the first, as the scan does\n            fsi_nxt_free := fsi_nxt_free",
+      "note": "Under the edit the hint after the last cluster is taken is the last cluster + 1; sync() writes a hint that names no cluster as $FFFF_FFFF, so FSInfo's hint reads $FFFF_FFFF, not 2. CARD-DEPENDENT: the test is NOT RUN, and the edit survives, on a card whose last cluster is in use.",
+      "suites": {
+        "SD_RT_fatchain_tests": {
+          "must_fail": ["A free last cluster named by the next-free hint is taken, and the hint wraps to cluster 2 (raw)"]
+        }
+      }
+    },
+    {
+      "name": "alloc-scan-reads-past-last-cluster",
+      "helper": "allocateCluster (the scan's wrap at the volume's end)",
+      "edit": "the scan wraps one cell late, so it reads the first FAT cell past the volume's last cluster",
+      "target": "      if fat_idx >= fat_limit AND NOT wrapped",
+      "replacement": "      if fat_idx >= fat_limit + 4 AND NOT wrapped",
+      "note": "The test starts the scan at the volume's last cluster, in use, with the first cell past it planted free. Under the edit the scan reads that cell and takes it, so the new file's first cluster is the last cluster + 1, not the first free cell from cluster 2. CARD-DEPENDENT: it survives on a card with no FAT cell past the last cluster (spare == 0), and on one where the cell past the last cluster starts a FAT sector, where the sector-boundary test wraps first. The cluster taken lies past the volume's data region, so the write that lands there may reach a sector outside the volume: run it on a card that is formatted afterwards.",
+      "suites": {
+        "SD_RT_fatchain_tests": {
+          "must_fail": ["A scan that starts at the volume's last cluster, in use, wraps to cluster 2 and takes the first free cell there, never a free cell past the last cluster (raw)"]
+        }
+      }
+    },
+    {
+      "name": "commit-count-not-capped-at-volume",
+      "helper": "commitFatSector (a count the change takes above the volume's clusters)",
+      "edit": "only a count below 0 becomes unknown; one above the volume's cluster count is kept",
+      "target": "    if fsi_free_count < 0 OR fsi_free_count > total_clusters",
+      "replacement": "    if fsi_free_count < 0",
+      "note": "The test's first case mounts with the count planted at the volume's cluster count and deletes a one-cluster file. Under the edit the count becomes the cluster count + 1 and stays known, so sync() writes it instead of $FFFF_FFFF. Its second case (a count of 0 that an allocation takes below 0) passes under the edit.",
+      "suites": {
+        "SD_RT_fatchain_tests": {
+          "must_fail": ["A free count a FAT change takes out of range becomes unknown: a delete under a count at the volume's cluster count, and an allocation under a count of 0, each make the next sync() write $FFFF_FFFF (raw)"]
         }
       }
     }
