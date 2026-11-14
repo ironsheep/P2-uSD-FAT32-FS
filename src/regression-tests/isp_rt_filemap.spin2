@@ -455,6 +455,10 @@ VAR
   LONG    synthOverSec                              ' the sector the first 512 stand for, or -1
   LONG    synthOverSec2                             ' the sector the second 512 stand for, or -1
   LONG    ckFail                                    ' self-check bits failed so far
+  LONG    ckStage                                   ' the name of the check method running
+  LONG    ckStageSeq                                ' expectations that method has made so far
+  LONG    ckFailStage[SC_LAST_BIT + 1]              ' per group: the name of the method that made its first failed expectation, or 0
+  LONG    ckFailSeq[SC_LAST_BIT + 1]                ' per group: that expectation's number within the method (1 is its first), or 0
 
   LONG    secBuf[SECTOR_BYTES / 4]                  ' the sector last read by a method that is not the scan
   LONG    fatBuf[SECTOR_BYTES / 4]                  ' one FAT1 sector, kept within one call
@@ -2041,30 +2045,52 @@ PUB selfCheck(pWork) : failMask
 '' card. Reads no card sector; the self-test program prints how long it takes.
 
     synthBegin()
+    ckBegin(@"ckHarness")
     ckHarness()
     if loadVolume() <> sd.SUCCESS
         ckFail |= SC_GEOMETRY
     else
+        ckBegin(@"ckGeometry")
         ckGeometry()
+        ckBegin(@"ckFat")
         ckFat()
+        ckBegin(@"ckChain")
         ckChain(pWork)
+        ckBegin(@"ckData")
         ckData(pWork)
+        ckBegin(@"ckPattern")
         ckPattern(pWork)
+        ckBegin(@"ckScan")
         ckScan(pWork)
+        ckBegin(@"ckLookup")
         ckLookup()
+        ckBegin(@"ckLfn")
         ckLfn(pWork)
+        ckBegin(@"ckEntry")
         ckEntry(pWork)
+        ckBegin(@"ckFree")
         ckFree()
+        ckBegin(@"ckZero")
         ckZero()
+        ckBegin(@"ckLegacy")
         ckLegacy()
+        ckBegin(@"ckSnapshot")
         ckSnapshot(pWork)
+        ckBegin(@"ckWrite")
         ckWrite(pWork)
+        ckBegin(@"ckLfnFaults")
         ckLfnFaults(pWork)
+        ckBegin(@"ckLongNames")
         ckLongNames(pWork)
+        ckBegin(@"ckDots")
         ckDots(pWork)
+        ckBegin(@"ckFsInfo")
         ckFsInfo()
+        ckBegin(@"ckCard")
         ckCard()
+        ckBegin(@"ckGeometryRefusals")
         ckGeometryRefusals()
+        ckBegin(@"ckAltVolume")
         ckAltVolume(pWork)
     failMask := synthEnd()
 
@@ -2082,10 +2108,33 @@ PUB selfCheckLarge(pWork) : failMask
 '' takes.
 
     synthBegin()
+    ckBegin(@"ckHarness")
     ckHarness()
     synthVariant := SV_BIG
+    ckBegin(@"ckLarge")
     ckLarge(pWork)
     failMask := synthEnd()
+
+PUB selfCheckFirstFail(failMask) : pStage, seq | bitIdx
+'' The first failed expectation of the lowest group a selfCheck() or selfCheckLarge() mask holds:
+'' the check method it was in and its number there. Valid until the next selfCheck() or
+'' selfCheckLarge(), which clear it. A group set by a failed geometry load alone has none.
+''
+'' @param failMask - A mask from the last selfCheck() or selfCheckLarge()
+'' @returns pStage - Zero-terminated name of the check method (ckData, ...); "none" when there is none
+'' @returns seq - The expectation's number within that method, 1 for its first, every call counted (a loop's passes each count); 0 when there is none
+'' @local bitIdx - The lowest bit set
+
+    pStage := @txtCkNone
+    seq := 0
+    if failMask == 0
+        return
+    repeat bitIdx from 0 to SC_LAST_BIT
+        if failMask & (1 << bitIdx)
+            quit
+    if bitIdx <= SC_LAST_BIT and ckFailSeq[bitIdx] <> 0
+        pStage := ckFailStage[bitIdx]
+        seq := ckFailSeq[bitIdx]
 
 PUB selfCheckName(failMask) : pText | bitIdx
 '' The name of the lowest group a selfCheck() or selfCheckLarge() mask holds.
@@ -2673,6 +2722,9 @@ PRI synthBegin()
 
     forgetVolume()
     ckFail := 0
+    longfill(@ckFailStage, 0, SC_LAST_BIT + 1)
+    longfill(@ckFailSeq, 0, SC_LAST_BIT + 1)
+    ckBegin(@"start")
     bSynth := true
     synthPlain()
 
@@ -3053,14 +3105,31 @@ PRI synthBigRead(sector, pBuf) : status | clus, secIdx, cellBase, idx, cell
 ' Private: the known-answer checks
 ' =================================================================================================
 
-PRI expect(bCond, groupBit)
-' Record a failed known answer.
+PRI expect(bCond, groupBit) | bitIdx
+' Record a failed known answer: its group's bit, and, for the first failure of a group, the check
+' method and the number of the expectation within it (every call counts, loop passes included).
 '
 ' @param bCond - The answer was right
 ' @param groupBit - The SC_* group it belongs to
+' @local bitIdx - The group's bit number
 
+    ckStageSeq++
     ifnot bCond
         ckFail |= groupBit
+        repeat bitIdx from 0 to SC_LAST_BIT
+            if groupBit == 1 << bitIdx
+                if ckFailSeq[bitIdx] == 0
+                    ckFailStage[bitIdx] := ckStage
+                    ckFailSeq[bitIdx] := ckStageSeq
+                quit
+
+PRI ckBegin(pStage)
+' Name the check method about to run, and restart the count of its expectations.
+'
+' @param pStage - Its name, zero-terminated
+
+    ckStage := pStage
+    ckStageSeq := 0
 
 PRI ckHarness()
 ' The check that records failures must record a deliberate one and nothing for a true one.
@@ -3304,6 +3373,7 @@ PRI ckData(pWork) | sector, status, got, bad, idx
     bytefill(pWork, $3C, 240)
     got, status := readFileBytes(3, 3000, pWork, 200)
     expect(status == sd.E_BAD_CHAIN and got == 72 and allBytes(pWork + 72, 168, $3C), SC_DATA)
+    bytefill(pWork, $3C, 240)                               ' the request above wrote its 72 bytes: renew the sentinel
     got, status := readFileBytes(3, 0, pWork, 0)
     expect(status == sd.SUCCESS and got == 0 and allBytes(pWork, 240, $3C), SC_DATA)
     bad, status := verifyFilePattern(3, 0, SYN_ALPHA_SIZE, SYN_SALT)

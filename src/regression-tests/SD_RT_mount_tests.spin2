@@ -97,9 +97,10 @@ CON
      VOL_FLAGS_NOT_CLEAN      = $01
      VOL_FLAGS_DISK_ERROR     = $02
 
-     ' How many CMD24 frames the final-unmount case refuses: every attempt of each single-sector
-     ' write the unmount can make (FAT[1] in both FATs, and FSInfo), with room to spare. The hook
-     ' sends none of the refused frames, so the card is not touched by them.
+     ' How many CMD24 frames the final-unmount case refuses: every attempt of the single-sector
+     ' FSInfo write the unmount owes, with room to spare (the driver's own FAT[1] writes are not
+     ' subject to the hook). The hook sends none of the refused frames, so the card is not
+     ' touched by them.
      REFUSED_WRITES           = 8 * 3
 
      ' The negative count the refusal case passes to both multi-sector calls
@@ -823,7 +824,7 @@ PRI structuralCorruptionCases(vbrSec) | result, fsiSec, pLabel, bFsiSaved, bClea
     ' free count or the next-free hint forces unmount/sync to write it back and the
     ' signatures fail the pre-write verify.
     utils.startTest(@"Corrupt FSInfo: tolerated at mount, E_BAD_FSINFO at unmount")
-    utils.setCheckCountPerTest(10)
+    utils.setCheckCountPerTest(9)
     ' FSInfo LBA parsed from the VBR (WORD at $30, relative to the VBR)
     fsiSec := 0
     if vbrSec > 0 AND sd.readSectorRaw(vbrSec, @sectorBuffer) == 0
@@ -1345,21 +1346,24 @@ PRI negativeCountLeavesVolumeClean() | status, scratchLba, bPlanted, readStatus,
 
     restoreFat1()
 
-PRI stopReturnsFinalUnmount() | status, scratchLba, errCount, stopStatus, stopErr
+PRI stopReturnsFinalUnmount() | status, bStaged, errCount, stopStatus, stopErr
 ' One test, on stop()'s clause that it returns the status of its final unmount.
 '
-' With a volume mounted that has a write of the session to record, stop() unmounts first; when
-' every write of that unmount is refused, stop() returns the unmount's failure (E_WRITE_REJECTED:
-' each CMD24 is refused on its command CRC until its attempts are spent), writes it to ERROR(),
-' and still halts the worker. The session's write is one raw sector in the scratch region, which
-' marks the volume in use in FAT[1] and so gives the unmount FAT[1] to write. Cleanup, on every
-' path once FAT[1] and the FSInfo sector were read as found (saveFat1()): a mount or a raw write
-' that failed may already have marked FAT[1], so the session is ended and restoreFat1() puts them
-' back, initializing the card raw on a fresh worker. The hook is cleared before the suite's own
-' closing stop(), which then has no volume to unmount. Entered in RAW mode; left in RAW mode.
+' With a volume mounted that owes the card a write, stop() unmounts first; when every write of
+' that unmount is refused, stop() returns the unmount's failure (E_WRITE_REJECTED: each CMD24 is
+' refused on its command CRC until its attempts are spent), writes it to ERROR(), and still halts
+' the worker. The write owed is the FSInfo sector: the session takes a cluster and gives it back
+' (stageFsInfoChange()), which leaves the free count where it was and moves the next-free hint,
+' and the unmount writes FSInfo only when one of the two changed. The unmount's FAT[1] write is
+' not the refused one: the driver sets the test hooks' transfer arming aside while it writes
+' FAT[1] for itself. Cleanup, on every path once FAT[1] and the FSInfo sector were read as found
+' (saveFat1()): a mount or a write that failed may already have marked FAT[1], so the session is
+' ended and restoreFat1() puts them back, initializing the card raw on a fresh worker. The hook
+' is cleared before the suite's own closing stop(), which then has no volume to unmount.
+' Entered in RAW mode; left in RAW mode.
 '
 ' @local status - Most recent setup return
-' @local scratchLba - The scratch sector the session writes
+' @local bStaged - The cluster was taken and given back
 ' @local errCount - How many CMD24 frames the hook refused
 ' @local stopStatus - stop()'s return
 ' @local stopErr - ERROR() straight after it
@@ -1367,29 +1371,25 @@ PRI stopReturnsFinalUnmount() | status, scratchLba, errCount, stopStatus, stopEr
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: initialize the card raw to read its records")
         return
-    scratchLba := scratchSector()
-    ifnot utils.requireSetup(scratchLba >= 0, @"SETUP: a scratch sector lies in the data area on a free cluster")
-        return
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     if utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount the volume (an upgrade from RAW)")
-        utils.fillBufferWithNonce(@scratchBuffer, sd.SECTOR_SIZE, 0)
-        status := sd.writeSectorRaw(scratchLba, @scratchBuffer)
-        if utils.requireSetup(status == sd.SUCCESS, @"SETUP: a raw write of the session to the scratch sector")
-            utils.startTest(@"stop() returns its final unmount's failure, writes it to ERROR(), and still halts the worker")
-            utils.setCheckCountPerTest(4)
-            sd.clearTestErrors()
-            sd.setTestForceR1(sd.CMD24, sd.R1_CRC_ERROR, REFUSED_WRITES)
-            stopStatus := sd.stop()
-            stopErr := sd.ERROR()
-            errCount := sd.getTestErrorCount()
-            sd.setTestForceR1(-1, 0, 0)
-            sd.clearTestErrors()
-            debug("   stop() ", sdec_(stopStatus), ", ERROR() ", sdec_(stopErr), ", CMD24 frames refused ", udec_(errCount))
-            utils.evaluateSubBool(errCount >= sd.MAX_WRITE_CRC_RETRIES, @"precondition: the unmount's first write was refused on every attempt", true)
-            utils.evaluateSubValue(stopStatus, @"stop() returns the final unmount's failure", sd.E_WRITE_REJECTED)
-            utils.evaluateSubValue(stopErr, @"ERROR() after it names the same failure", sd.E_WRITE_REJECTED)
-            utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is running (0 = stopped)", 0)
-            utils.showSubTestResults()
+        utils.startTest(@"stop() returns its final unmount's failure, writes it to ERROR(), and still halts the worker")
+        utils.setCheckCountPerTest(5)
+        sd.clearTestErrors()
+        bStaged := stageFsInfoChange()                  ' last before the stop, so no idle flush falls between and writes the FSInfo sector first
+        sd.setTestForceR1(sd.CMD24, sd.R1_CRC_ERROR, REFUSED_WRITES)
+        stopStatus := sd.stop()
+        stopErr := sd.ERROR()
+        errCount := sd.getTestErrorCount()
+        sd.setTestForceR1(-1, 0, 0)
+        sd.clearTestErrors()
+        debug("   stop() ", sdec_(stopStatus), ", ERROR() ", sdec_(stopErr), ", CMD24 frames refused ", udec_(errCount))
+        utils.evaluateSubBool(bStaged, @"precondition: a cluster was taken and given back, so the unmount owes the FSInfo sector a write", true)
+        utils.evaluateSubBool(errCount >= sd.MAX_WRITE_CRC_RETRIES, @"precondition: the unmount's first write was refused on every attempt", true)
+        utils.evaluateSubValue(stopStatus, @"stop() returns the final unmount's failure", sd.E_WRITE_REJECTED)
+        utils.evaluateSubValue(stopErr, @"ERROR() after it names the same failure", sd.E_WRITE_REJECTED)
+        utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is running (0 = stopped)", 0)
+        utils.showSubTestResults()
 
     ' A setup failure above can leave the volume mounted, where initCardOnly() is refused, so the
     ' session is ended first. After the test's stop() there is no worker, and this unmount has
