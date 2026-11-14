@@ -97,6 +97,27 @@ CON
      VOL_FLAGS_NOT_CLEAN      = $01
      VOL_FLAGS_DISK_ERROR     = $02
 
+     ' How many CMD24 frames the final-unmount case refuses: every attempt of each single-sector
+     ' write the unmount can make (FAT[1] in both FATs, and FSInfo), with room to spare. The hook
+     ' sends none of the refused frames, so the card is not touched by them.
+     REFUSED_WRITES           = 8 * 3
+
+     ' The negative count the refusal case passes to both multi-sector calls
+     NEGATIVE_COUNT           = -1
+
+     ' High-speed group: the register buffers' sizes, and the CSD's TRAN_SPEED (byte 3 as
+     ' readCSDRaw() delivers it, most significant byte first): $32 in default speed, $5A in
+     ' high-speed mode (SD Physical Layer Simplified Specification v9.10, section 5.3.2, the note
+     ' under Table 5-6, page 227)
+     CID_BYTES                = 16
+     CSD_BYTES                = 16
+     CSD_TRAN_SPEED_BYTE      = 3
+     TRAN_SPEED_DEFAULT       = $32
+     TRAN_SPEED_HIGH          = $5A
+
+     ' The default-speed SPI rate the host clock returns to when the card leaves high speed
+     SPEED_STANDARD           = 25_000_000
+
      ' Pin-offset group: the probes' pin sets, in pin group P32-P39 (PROBE_BASE). The rig has
      ' never carried anything there: its sockets were at P58-P61, P16-P21 and P8-P13, its
      ' harnesses and jumpers at P47-P57, and its debugger pins are P44, P54 and P62-P63. A probe a
@@ -156,10 +177,15 @@ CON
 
 ' Enable raw sector access and debug diagnostics
 ' Uncomment SD_INCLUDE_STACK_CHECK to measure worker cog stack depth
+' The high-speed cases use the speed and register calls, and the final-unmount case the
+' fault-injection hook that refuses the unmount's writes
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_RAW
 #define SD_INCLUDE_DEBUG
 #define SD_INCLUDE_HEALTH
+#define SD_INCLUDE_REGISTERS
+#define SD_INCLUDE_SPEED
+#define SD_INCLUDE_TEST_HOOKS
 #define SD_INCLUDE_STACK_CHECK
 #elseifdef __FLEXSPIN__
 #define SD_INCLUDE_RAW
@@ -168,6 +194,12 @@ CON
 #define SD_INCLUDE_HEALTH
 #pragma exportdef SD_INCLUDE_DEBUG
 #pragma exportdef SD_INCLUDE_HEALTH
+#define SD_INCLUDE_REGISTERS
+#pragma exportdef SD_INCLUDE_REGISTERS
+#define SD_INCLUDE_SPEED
+#pragma exportdef SD_INCLUDE_SPEED
+#define SD_INCLUDE_TEST_HOOKS
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
 #define SD_INCLUDE_STACK_CHECK
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #else
@@ -175,12 +207,16 @@ CON
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_DEBUG
 #pragma exportdef SD_INCLUDE_HEALTH
+#pragma exportdef SD_INCLUDE_REGISTERS
+#pragma exportdef SD_INCLUDE_SPEED
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #endif
 
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
+    cards : "isp_rt_cards"                      ' what each catalog card is known to support, by CID
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
 
 DAT
@@ -211,6 +247,12 @@ fsiSaveBuffer_guard BYTE 0[16]
 fsiFoundBuf     BYTE    0[512]                          ' the FSInfo sector as the suite found it, written back after its last unmount
 fsiFoundBuf_guard BYTE  0[16]
 expectedLabel   BYTE    0[12]                           ' a volume label (11 bytes and a terminator) expected from the card's own bytes
+scratchBuffer   BYTE    0[512]                          ' the scratch sector the raw-call cases write and read
+scratchBuffer_guard BYTE 0[16]
+cidBuf          BYTE    0[CID_BYTES]                    ' high-speed group: the card's CID, read raw
+cidBuf_guard    BYTE    0[16]
+csdBuf          BYTE    0[CSD_BYTES]                    ' high-speed group: the card's CSD, read raw
+csdBuf_guard    BYTE    0[16]
 
 ' The start() refusal group: the locks it holds, and the stacks of the cogs it occupies
                 ALIGNL                                  ' a cog's stack starts on a long boundary; the byte tables above end anywhere
@@ -705,6 +747,7 @@ PRI runTests() | result, pLabel, freeSpace, handle, vbrSec, sckIn, sckZ, misoZ, 
         volumeStateGroup()
     else
         debug("  partition 1 starts at sector ", udec_(vbrSec), " on a card of ", udec_(sd.cardSizeSectors()), " sectors: the structural-corruption, root-move and volume-state groups did not run")
+    highSpeedAtMount()
     rawModeGroup()
 
     ' ----------------------------------
@@ -902,6 +945,7 @@ PRI rawModeGroup() | result, handle, bCounted, rawFree, pSource, freeAfter
     result := sd.changeDirectory(@"/")
     utils.evaluateSingleValue(result, @"changeDirectory()", sd.E_NOT_MOUNTED)
 
+    fsCallRefusedAfterRawUnmount()
     vbrRefusedInRawMode()
     bpbJudgeCases()
 
@@ -1129,6 +1173,8 @@ PRI volumeStateGroup()
     volumeFlagsCase(@"volumeFlagsAtMount() reports a hard-error bit of 0 as VF_DISK_ERROR, and a read-only session leaves FAT[1] as found", FAT1_ALL_CLEAR & !FAT1_NO_ERROR_BIT, VOL_FLAGS_DISK_ERROR)
     volumeFlagsCase(@"volumeFlagsAtMount() reports both bits at 0 as VF_NOT_CLEAN | VF_DISK_ERROR, and a read-only session leaves FAT[1] as found", FAT1_ALL_CLEAR & !FAT1_CLEAN_BIT & !FAT1_NO_ERROR_BIT, VOL_FLAGS_NOT_CLEAN | VOL_FLAGS_DISK_ERROR)
     writeMarksVolumeCase()
+    negativeCountLeavesVolumeClean()
+    stopReturnsFinalUnmount()
 
 PRI volumeFlagsCase(pTitle, plantedCell, expectedFlags) | status, cell1, cell2, bRead
 ' One test: FAT[1] planted in both FATs, then a mount and an unmount with nothing written in
@@ -1197,6 +1243,337 @@ PRI writeMarksVolumeCase() | status, vbrSec, cell1, cell2, bRead, bRaw
     debug("   after the unmount: FAT1 FAT[1] ", uhex_long_(cell1), ", FAT2 FAT[1] ", uhex_long_(cell2), " (raw mode ", sdec_(bRaw), ", read ", sdec_(bRead), "), expected ", uhex_long_(FAT1_ALL_CLEAR))
     utils.evaluateSubBool(bRaw AND bRead AND cell1 == FAT1_ALL_CLEAR AND cell2 == FAT1_ALL_CLEAR, @"FAT[1] of both FATs is clean, no disk error, after the unmount", true)
     utils.showSubTestResults()
+
+PRI negativeCountLeavesVolumeClean() | status, scratchLba, bPlanted, readStatus, readErr, readCount, writeStatus, writeErr, writeCount, unmountStatus, bRaw, cell1, cell2, bRead, flagsNext
+' One test, on the clause of readSectorsRaw() and writeSectorsRaw() that a negative count is
+' refused before any command and recorded against no mounted volume.
+'
+' FAT[1] is planted with both state bits at 1 in both FATs, and the volume mounted. A one-sector
+' readSectorsRaw() of a sector of the volume first leaves a count of 1 and SUCCESS, so what each
+' refusal reads afterwards was written by it. readSectorsRaw() and then writeSectorsRaw() with a
+' count of -1 on that sector each return E_INVALID_PARAM, report it in ERROR(), and leave
+' lastRawSectorCount() at 0. The session writes nothing else, so its unmount leaves FAT[1] as
+' planted: read raw afterwards, the hard-error bit is still 1 in both FATs and the cell is
+' unchanged, and the next mount's volumeFlagsAtMount() reports nothing. A driver that passed the
+' count to the worker returns E_IO_ERROR instead, records it as a disk error of the session, and
+' its unmount writes FAT[1] with the hard-error bit at 0 -- the cell then reads $0BFF_FFFF and the
+' next mount reports VF_DISK_ERROR. The FAT positions and FAT[1] as found were read before
+' anything was written (saveFat1()). Cleanup: restoreFat1() writes FAT[1] back as found.
+' Entered in RAW mode; left in RAW mode.
+'
+' @local status - Most recent setup or cleanup return
+' @local scratchLba - A sector of the volume, in the data area on a free cluster
+' @local bPlanted - FAT[1] reads back as planted in both FATs
+' @local readStatus - readSectorsRaw()'s return with the negative count
+' @local readErr - ERROR() straight after it
+' @local readCount - lastRawSectorCount() straight after it
+' @local writeStatus - writeSectorsRaw()'s return with the negative count
+' @local writeErr - ERROR() straight after it
+' @local writeCount - lastRawSectorCount() straight after it
+' @local unmountStatus - The session's unmount()
+' @local bRaw - The card is back in RAW mode after the unmount
+' @local cell1 - FAT[1] of FAT1 after the unmount
+' @local cell2 - FAT[1] of FAT2 after the unmount
+' @local bRead - Both were read
+' @local flagsNext - volumeFlagsAtMount() at the next mount
+
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: initialize the card raw to read its records")
+        return
+    scratchLba := scratchSector()
+    ifnot utils.requireSetup(scratchLba >= 0, @"SETUP: a sector of the volume lies in the data area on a free cluster")
+        return
+
+    utils.startTest(@"A negative count to readSectorsRaw() and writeSectorsRaw() while mounted is refused with E_INVALID_PARAM, and the unmount leaves FAT[1] with no hard-error mark")
+    utils.setCheckCountPerTest(14)
+    bPlanted := plantFat1(FAT1_ALL_CLEAR)
+    utils.evaluateSubBool(bPlanted, @"FAT[1] planted with both state bits at 1 in both FATs (precondition)", true)
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(status, @"mount() (precondition)", sd.SUCCESS)
+    utils.evaluateSubValueHex(sd.volumeFlagsAtMount(), @"volumeFlagsAtMount() of the planted volume (precondition)", VOL_FLAGS_NONE)
+
+    utils.initGuard(@scratchBuffer_guard)
+    status := sd.readSectorsRaw(scratchLba, 1, @scratchBuffer)
+    utils.evaluateSubBool(status == sd.SUCCESS AND sd.lastRawSectorCount() == 1, @"a one-sector readSectorsRaw() leaves SUCCESS and a count of 1 (precondition)", true)
+    readStatus := sd.readSectorsRaw(scratchLba, NEGATIVE_COUNT, @scratchBuffer)
+    readErr := sd.ERROR()
+    readCount := sd.lastRawSectorCount()
+    writeStatus := sd.writeSectorsRaw(scratchLba, NEGATIVE_COUNT, @scratchBuffer)
+    writeErr := sd.ERROR()
+    writeCount := sd.lastRawSectorCount()
+    utils.checkGuard(@scratchBuffer_guard, @"scratchBuffer guard")
+    debug("   count -1 at ", udec_(scratchLba), ": read ", sdec_(readStatus), ", ERROR() ", sdec_(readErr), ", count ", sdec_(readCount), "; write ", sdec_(writeStatus), ", ERROR() ", sdec_(writeErr), ", count ", sdec_(writeCount))
+    utils.evaluateSubValue(readStatus, @"readSectorsRaw() with a count of -1", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(readErr, @"ERROR() after it", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(readCount, @"lastRawSectorCount() after it", 0)
+    utils.evaluateSubValue(writeStatus, @"writeSectorsRaw() with a count of -1", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(writeErr, @"ERROR() after it", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(writeCount, @"lastRawSectorCount() after it", 0)
+
+    unmountStatus := sd.unmount()
+    bRaw := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    cell1, cell2, bRead := readFat1Cells()
+    debug("   unmount ", sdec_(unmountStatus), ": FAT1 FAT[1] ", uhex_long_(cell1), ", FAT2 FAT[1] ", uhex_long_(cell2), " (raw ", sdec_(bRaw), ", read ", sdec_(bRead), "), planted ", uhex_long_(FAT1_ALL_CLEAR))
+    utils.evaluateSubValue(unmountStatus, @"unmount() of the session", sd.SUCCESS)
+    utils.evaluateSubBool(bRaw AND bRead AND (cell1 & FAT1_NO_ERROR_BIT) <> 0 AND (cell2 & FAT1_NO_ERROR_BIT) <> 0, @"FAT[1] of both FATs has the hard-error bit still at 1 (no disk error marked) after the unmount", true)
+    utils.evaluateSubBool(bRaw AND bRead AND cell1 == FAT1_ALL_CLEAR AND cell2 == FAT1_ALL_CLEAR, @"FAT[1] of both FATs reads back as planted after the unmount", true)
+
+    flagsNext := -1
+    if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+        flagsNext := sd.volumeFlagsAtMount()
+        sd.unmount()
+    utils.evaluateSubValueHex(flagsNext, @"volumeFlagsAtMount() at the next mount (-1: that mount failed)", VOL_FLAGS_NONE)
+    utils.showSubTestResults()
+
+    restoreFat1()
+
+PRI stopReturnsFinalUnmount() | status, scratchLba, errCount, stopStatus, stopErr
+' One test, on stop()'s clause that it returns the status of its final unmount.
+'
+' With a volume mounted that has a write of the session to record, stop() unmounts first; when
+' every write of that unmount is refused, stop() returns the unmount's failure (E_WRITE_REJECTED:
+' each CMD24 is refused on its command CRC until its attempts are spent), writes it to ERROR(),
+' and still halts the worker. The session's write is one raw sector in the scratch region, which
+' marks the volume in use in FAT[1] and so gives the unmount FAT[1] to write. Cleanup, on every
+' path once FAT[1] and the FSInfo sector were read as found (saveFat1()): a mount or a raw write
+' that failed may already have marked FAT[1], so the session is ended and restoreFat1() puts them
+' back, initializing the card raw on a fresh worker. The hook is cleared before the suite's own
+' closing stop(), which then has no volume to unmount. Entered in RAW mode; left in RAW mode.
+'
+' @local status - Most recent setup return
+' @local scratchLba - The scratch sector the session writes
+' @local errCount - How many CMD24 frames the hook refused
+' @local stopStatus - stop()'s return
+' @local stopErr - ERROR() straight after it
+
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: initialize the card raw to read its records")
+        return
+    scratchLba := scratchSector()
+    ifnot utils.requireSetup(scratchLba >= 0, @"SETUP: a scratch sector lies in the data area on a free cluster")
+        return
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount the volume (an upgrade from RAW)")
+        utils.fillBufferWithNonce(@scratchBuffer, sd.SECTOR_SIZE, 0)
+        status := sd.writeSectorRaw(scratchLba, @scratchBuffer)
+        if utils.requireSetup(status == sd.SUCCESS, @"SETUP: a raw write of the session to the scratch sector")
+            utils.startTest(@"stop() returns its final unmount's failure, writes it to ERROR(), and still halts the worker")
+            utils.setCheckCountPerTest(4)
+            sd.clearTestErrors()
+            sd.setTestForceR1(sd.CMD24, sd.R1_CRC_ERROR, REFUSED_WRITES)
+            stopStatus := sd.stop()
+            stopErr := sd.ERROR()
+            errCount := sd.getTestErrorCount()
+            sd.setTestForceR1(-1, 0, 0)
+            sd.clearTestErrors()
+            debug("   stop() ", sdec_(stopStatus), ", ERROR() ", sdec_(stopErr), ", CMD24 frames refused ", udec_(errCount))
+            utils.evaluateSubBool(errCount >= sd.MAX_WRITE_CRC_RETRIES, @"precondition: the unmount's first write was refused on every attempt", true)
+            utils.evaluateSubValue(stopStatus, @"stop() returns the final unmount's failure", sd.E_WRITE_REJECTED)
+            utils.evaluateSubValue(stopErr, @"ERROR() after it names the same failure", sd.E_WRITE_REJECTED)
+            utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is running (0 = stopped)", 0)
+            utils.showSubTestResults()
+
+    ' A setup failure above can leave the volume mounted, where initCardOnly() is refused, so the
+    ' session is ended first. After the test's stop() there is no worker, and this unmount has
+    ' nothing to end.
+    sd.unmount()
+    restoreFat1()
+
+PRI fsCallRefusedAfterRawUnmount() | status, unmountStatus, armErr, openStatus, openErr
+' One test, on openFileRead()'s clause that with no volume mounted it returns E_NOT_MOUNTED and
+' opens nothing, reached through unmount() in RAW mode.
+'
+' With the card initialized raw, unmount() ends the RAW session and returns SUCCESS, and
+' openFileRead() after it returns E_NOT_MOUNTED, which ERROR() also names. Between the two, an
+' initCardOnly() refused for its pins leaves E_BAD_PIN_CONFIG in ERROR(), and that is checked, so
+' the E_NOT_MOUNTED read afterwards was written by openFileRead(). A RAW-mode unmount that left a
+' filesystem mode behind would have the open answered with a filesystem code instead. Cleanup:
+' the card is initialized raw again.
+'
+' @local status - The setup's and the cleanup's initCardOnly() return
+' @local unmountStatus - unmount()'s return in RAW mode
+' @local armErr - ERROR() after the refused initCardOnly()
+' @local openStatus - openFileRead()'s return
+' @local openErr - ERROR() straight after it
+
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: initialize the card raw for the RAW-mode unmount")
+        return
+
+    utils.startTest(@"After unmount() in RAW mode, openFileRead() returns E_NOT_MOUNTED and ERROR() names it")
+    utils.setCheckCountPerTest(4)
+    unmountStatus := sd.unmount()
+    sd.initCardOnly(SD_CS, SD_SCK - 5, SD_MISO, SD_SCK)
+    armErr := sd.ERROR()
+    openStatus := sd.openFileRead(@testfile1)
+    openErr := sd.ERROR()
+    debug("   RAW-mode unmount() ", sdec_(unmountStatus), "; openFileRead() ", sdec_(openStatus), ", ERROR() ", sdec_(openErr))
+    utils.evaluateSubValue(unmountStatus, @"unmount() in RAW mode", sd.SUCCESS)
+    utils.evaluateSubValue(armErr, @"a refused initCardOnly() left E_BAD_PIN_CONFIG in ERROR() (precondition)", sd.E_BAD_PIN_CONFIG)
+    utils.evaluateSubValue(openStatus, @"openFileRead() after the RAW-mode unmount", sd.E_NOT_MOUNTED)
+    utils.evaluateSubValue(openErr, @"ERROR() after it", sd.E_NOT_MOUNTED)
+    utils.showSubTestResults()
+
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.requireSetup(status == sd.SUCCESS, @"CLEANUP: the card initialized raw again")
+
+PRI highSpeedAtMount() | status, cardIdx, hsExpect, setStatus, unmountStatus, bHsMounted, bHsUnmounted, tranMounted, tranUnmounted, settingAfter, spiUnmounted
+' Three tests. mount() under HS_AUTO enters no high-speed mode. mount() under HS_ALWAYS succeeds
+' whatever the card answers, and unmount() then resets the setting to HS_AUTO: that holds on
+' every card. And under HS_ALWAYS the mount enters high-speed mode exactly when the card table
+' says the card switches, and unmount() leaves it: that test needs the table's answer, so it is
+' NOT RUN for a card the table does not know or whose high-speed answer it does not hold.
+'
+' The mode is judged by the card's own register as well as by the driver's getter: the CSD's
+' TRAN_SPEED, read raw, is $32 in default speed and $5A in high-speed mode, and returns to $32
+' when CMD6 or CMD0 takes the card back to default (SD Physical Layer Simplified Specification
+' v9.10, section 5.3.2, the note under Table 5-6, page 227; section 5.3.3 keeps that definition
+' for CSD version 2.0). Between unmount() and the read no CMD0 is sent, so a $32 read there was
+' set by the unmount's own return to default speed. The card's identity, read raw in RAW mode,
+' chooses the expectation: the driver's own answer never does. Entered in RAW mode; the worker is
+' stopped so each mount starts from a fresh init, and the last unmount leaves it running.
+'
+' @local status - Most recent driver return
+' @local cardIdx - The card's entry in the card table
+' @local hsExpect - What the card table says about the card switching to high speed
+' @local setStatus - setHighSpeedNegotiation(HS_ALWAYS)'s return
+' @local unmountStatus - unmount()'s return after the HS_ALWAYS mount
+' @local bHsMounted - isHighSpeedActive() after the HS_ALWAYS mount
+' @local bHsUnmounted - isHighSpeedActive() after its unmount
+' @local tranMounted - TRAN_SPEED read raw after the HS_ALWAYS mount; -1 when the CSD read failed
+' @local tranUnmounted - TRAN_SPEED read raw after its unmount; -1 when the CSD read failed
+' @local settingAfter - highSpeedNegotiation() after the unmount
+' @local spiUnmounted - getSPIFrequency() after the unmount
+
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: initCardOnly to read the CID")
+        return
+    utils.initGuard(@cidBuf_guard)
+    status := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: read the CID raw")
+        return
+    cardIdx := cards.findCard(@cidBuf)
+    hsExpect := cards.highSpeed(cardIdx)
+    debug("   card: ", zstr_(cards.cardName(cardIdx)), "; switches to high speed: ", zstr_(cards.expectText(hsExpect)))
+    ifnot utils.requireSetup(sd.stop() == sd.SUCCESS, @"SETUP: stop the RAW-mode worker so each mount starts from a fresh init")
+        return
+
+    utils.startTestGroup(@"High-Speed Negotiation At Mount")
+
+    ' HS_AUTO, the default, attempts nothing at mount. A driver that negotiated under HS_AUTO
+    ' leaves isHighSpeedActive() TRUE here, and the card's TRAN_SPEED at $5A.
+    utils.startTest(@"mount() under HS_AUTO enters no high-speed mode")
+    utils.setCheckCountPerTest(5)
+    utils.evaluateSubValue(sd.highSpeedNegotiation(), @"highSpeedNegotiation() before any setting", sd.HS_AUTO)
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(status, @"mount()", sd.SUCCESS)
+    utils.evaluateSubBool(sd.isHighSpeedActive(), @"isHighSpeedActive() after the mount", false)
+    utils.evaluateSubValueHex(readTranSpeed(), @"the card's CSD TRAN_SPEED after the mount, read raw (default speed; -1 = CSD unread)", TRAN_SPEED_DEFAULT)
+    utils.evaluateSubValue(sd.unmount(), @"unmount()", sd.SUCCESS)
+    utils.showSubTestResults()
+
+    ' One HS_ALWAYS session, judged by the two tests after it
+    setStatus := sd.setHighSpeedNegotiation(sd.HS_ALWAYS)
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    bHsMounted := sd.isHighSpeedActive()
+    tranMounted := readTranSpeed()
+    debug("   HS_ALWAYS mount: active ", sdec_(bHsMounted), ", TRAN_SPEED ", sdec_(tranMounted), ", SPI clock ", udec_(sd.getSPIFrequency()), " Hz")
+    unmountStatus := sd.unmount()
+    bHsUnmounted := sd.isHighSpeedActive()
+    spiUnmounted := sd.getSPIFrequency()
+    tranUnmounted := readTranSpeed()
+    settingAfter := sd.highSpeedNegotiation()
+    debug("   its unmount: active ", sdec_(bHsUnmounted), ", TRAN_SPEED ", sdec_(tranUnmounted), ", highSpeedNegotiation() ", sdec_(settingAfter))
+
+    ' HS_ALWAYS negotiates as part of mount(), and the mount succeeds whatever the card answers:
+    ' a driver that failed the mount on a card that declined, or on a switch that fell back,
+    ' fails the second check on such a card. unmount() leaves any high-speed mode and resets the
+    ' setting to HS_AUTO, so a driver that kept either fails the last two checks.
+    utils.startTest(@"mount() under HS_ALWAYS succeeds whatever the card answers, and unmount() leaves high-speed mode and resets the setting")
+    utils.setCheckCountPerTest(5)
+    utils.evaluateSubValue(setStatus, @"setHighSpeedNegotiation(HS_ALWAYS)", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"mount() under HS_ALWAYS", sd.SUCCESS)
+    utils.evaluateSubValue(unmountStatus, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubBool(bHsUnmounted, @"isHighSpeedActive() after the unmount", false)
+    utils.evaluateSubValue(settingAfter, @"highSpeedNegotiation() after the unmount", sd.HS_AUTO)
+    utils.showSubTestResults()
+
+    ' On a card the table says switches, the mode is entered: the getter reads TRUE and the card's
+    ' TRAN_SPEED reads $5A; a driver that ignored the setting, or negotiated and fell back, fails
+    ' both. The unmount must take the card back to default speed, so TRAN_SPEED then reads $32; a
+    ' driver that only cleared its own flag leaves $5A. It brings the host clock down with the
+    ' card, to the default-speed rate the half-period ladder reaches for 25 MHz. On a card the
+    ' table says does not switch, the mode is not entered and TRAN_SPEED stays $32 throughout.
+    utils.startTest(@"Under HS_ALWAYS the mount enters high-speed mode exactly when the card table says the card switches, and unmount() leaves it, by the card's TRAN_SPEED")
+    if hsExpect <> cards.EXPECT_YES AND hsExpect <> cards.EXPECT_NO
+        utils.recordNotRun(@"the card table holds no high-speed answer for this card")
+        return
+    utils.setCheckCountPerTest((hsExpect == cards.EXPECT_YES) ? 4 : 3)
+    if hsExpect == cards.EXPECT_YES
+        utils.evaluateSubBool(bHsMounted, @"isHighSpeedActive() after the mount, on a card that switches", true)
+        utils.evaluateSubValueHex(tranMounted, @"TRAN_SPEED after the mount, read raw (high speed; -1 = CSD unread)", TRAN_SPEED_HIGH)
+        utils.evaluateSubValue(spiUnmounted, @"getSPIFrequency() after the unmount: the default-speed rate", achievableHz(SPEED_STANDARD))
+    else
+        utils.evaluateSubBool(bHsMounted, @"isHighSpeedActive() after the mount, on a card that does not switch", false)
+        utils.evaluateSubValueHex(tranMounted, @"TRAN_SPEED after the mount, read raw (default speed; -1 = CSD unread)", TRAN_SPEED_DEFAULT)
+    utils.evaluateSubValueHex(tranUnmounted, @"TRAN_SPEED after the unmount, read raw with no CMD0 between (default speed; -1 = CSD unread)", TRAN_SPEED_DEFAULT)
+    utils.showSubTestResults()
+
+PRI scratchSector() : lba | status
+' One scratch sector through utils.scratchRegion(), with its cluster checked free in FAT1. Reads
+' only: the MBR into sectorBuffer, the boot sector into saveBuffer, then the FAT1 sector into
+' sectorBuffer.
+'
+' @returns lba - The sector, or a negative status
+' @local status - A read's status, then scratchClustersFree()'s
+
+    utils.initGuard(@sectorBuffer_guard)
+    utils.initGuard(@saveBuffer_guard)
+    status := sd.readSectorRaw(0, @sectorBuffer)
+    if status <> sd.SUCCESS
+        return status
+    status := sd.readSectorRaw(utils.scratchBootSector(@sectorBuffer), @saveBuffer)
+    if status <> sd.SUCCESS
+        return status
+    lba := utils.scratchRegion(@sectorBuffer, @saveBuffer, sd.cardSizeSectors(), 1)
+    if lba < 0
+        return
+    status := sd.readSectorRaw(utils.scratchFatSector(), @sectorBuffer)
+    if status <> sd.SUCCESS
+        return status
+    status := utils.scratchClustersFree(@sectorBuffer)
+    if status <> 0
+        lba := status
+    utils.checkGuard(@sectorBuffer_guard, @"sectorBuffer guard")
+    utils.checkGuard(@saveBuffer_guard, @"saveBuffer guard")
+
+PRI achievableHz(targetHz) : hz | halfPeriod
+' The SCK frequency getSPIFrequency() reports after setSPISpeed() lands on a target: the
+' half-period rounded UP to whole system clocks (never fewer than 4), and the bus rate it gives,
+' clkfreq / (2 * half-period), rounded UP to the whole Hz.
+'
+' @param targetHz - The rate asked for
+' @returns hz - The rate reported
+' @local halfPeriod - System clocks per SCK half-period
+
+    halfPeriod := (clkfreq + (targetHz * 2) - 1) / (targetHz * 2)
+    halfPeriod #>= 4
+    hz := (clkfreq + (halfPeriod * 2) - 1) / (halfPeriod * 2)
+
+PRI readTranSpeed() : tranSpeed | status
+' The card's CSD TRAN_SPEED byte, read raw.
+'
+' @returns tranSpeed - CSD byte CSD_TRAN_SPEED_BYTE; -1 when the CSD could not be read
+' @local status - readCSDRaw()'s return
+
+    bytefill(@csdBuf, 0, CSD_BYTES)
+    utils.initGuard(@csdBuf_guard)
+    status := sd.readCSDRaw(@csdBuf)
+    utils.checkGuard(@csdBuf_guard, @"csdBuf guard")
+    tranSpeed := -1
+    if status == sd.SUCCESS
+        tranSpeed := csdBuf[CSD_TRAN_SPEED_BYTE]
 
 PRI corruptCase(pTitle, lba, offset, newValue, expectedCode) | status, bCaptured
 ' One structural-corruption case: capture the sector raw, patch one byte,

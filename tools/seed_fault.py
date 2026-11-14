@@ -15,6 +15,14 @@ mutated driver; a suite that stays green against it has a gap. A mutation edits 
 unless it carries a "file" (a path from the repository root, such as a utility library), in
 which case the edit is made in that file of the copy.
 
+A mutation may also carry "pending": {"file": <path from the repository root>, "titles": [...]}.
+It names the test that catches the mutation but waits in a file no suite sweep runs yet (a
+src/regression-tests/pending/ file). --check proves the file exists and each title is a
+startTest() argument in it, exactly as it does for a suite. The swept suites do not catch such a
+mutation, so its "suites" entry for them carries survivor_check; when the test is promoted into a
+suite, its titles move to that suite's must_fail and "pending" is removed. seed_campaign.sh and
+seed_verdict.py ignore the field.
+
 A tree is made by copying src/, tools/ and diagnostic-tests/ (without tools/logs, binaries
 or caches) into tools/logs/seed/NAME/, then applying the one edit to that copy's driver.
 The edit is refused, and no tree is made, unless its target text occurs EXACTLY ONCE in
@@ -142,6 +150,30 @@ def make_tree(root, data, name):
     return destination
 
 
+def check_pending(root, mutation, emit):
+    """Problems with the mutation's "pending" entry: the unswept file that holds the test which
+    catches it, and the titles it names. The entry is {"file": <path from the repository root>,
+    "titles": [<startTest titles>]}. It records where the catching test waits; the swept suites
+    do not catch the mutation until that test is promoted, so the mutation's "suites" carries
+    survivor_check for them. Nothing here runs the file."""
+    pending = mutation.get("pending")
+    if pending is None:
+        return 0
+    problems = 0
+    path = os.path.join(root, pending["file"])
+    if not os.path.exists(path):
+        emit("  %-34s %-14s no such file" % (pending["file"], "pending"))
+        return 1
+    text = read_text(path)
+    for title in pending["titles"]:
+        seen = count_start_test(text, title)
+        mark = "ok" if seen >= 1 else "MISSING"
+        if seen < 1:
+            problems += 1
+        emit("  %-34s %-14s %-7s %s" % (os.path.basename(pending["file"]), "pending", mark, title))
+    return problems
+
+
 def check(root, data):
     problems = 0
     for mutation in data["mutations"]:
@@ -165,7 +197,8 @@ def check(root, data):
                     if seen < 1:
                         problems += 1
                     print("  %-34s %-14s %-7s %s" % (suite, kind, mark, title))
-    print("check: %s" % ("clean" if problems == 0 else "%d problem(s)" % problems))
+        problems += check_pending(root, mutation, print)
+    print("check:%s" % ("clean" if problems == 0 else "%d problem(s)" % problems))
     return 0 if problems == 0 else 1
 
 
@@ -267,6 +300,22 @@ def selftest():
         expect("a title that appears only elsewhere in the file is not found",
                count_start_test(suite_text, "SETUP: named only here") == 0
                and count_start_test(suite_text, "comment title") == 0)
+
+        pending_rel = os.path.join("src", "regression-tests", "pending", "waiting.spin2")
+        os.makedirs(os.path.dirname(os.path.join(mini, pending_rel)))
+        with open(os.path.join(mini, pending_rel), "wb") as handle:
+            handle.write(suite_text.encode("utf-8"))
+        lines = []
+        expect("a pending title that is a startTest argument is found",
+               check_pending(mini, {"pending": {"file": pending_rel, "titles": ["real title"]}},
+                             lines.append) == 0)
+        expect("a pending title that is absent, and a pending file that is absent, are problems",
+               check_pending(mini, {"pending": {"file": pending_rel, "titles": ["no such title"]}},
+                             lines.append) == 1
+               and check_pending(mini, {"pending": {"file": pending_rel + ".gone", "titles": []}},
+                                 lines.append) == 1)
+        expect("a mutation with no pending entry has no pending problems",
+               check_pending(mini, {}, lines.append) == 0)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     print("selftest: %s" % ("all cases behaved" if failures == 0 else "%d case(s) WRONG" % failures))
