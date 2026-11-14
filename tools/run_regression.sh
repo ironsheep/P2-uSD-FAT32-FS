@@ -519,7 +519,8 @@ REFORMAT_AFTER=(
 #   multihandle  — writes FSInfo, FAT1 and FAT2 raw and erases an erase block
 #   guard_limb   — zeroes a directory entry's cluster fields raw
 #   file_ops     — writes sector images raw inside the volume
-#   directory    — patches directory entries raw
+#   directory    — fills directory clusters raw, patches a directory entry and FAT cells raw,
+#                  and FAT[1] and FSInfo's next-free hint after the unmount
 #   dirhandle    — writes sector images raw inside the volume
 #   volume       — writes sector images raw inside the volume
 #   test_hooks   — patches a directory entry and FAT cells raw, fills a directory cluster raw,
@@ -917,7 +918,10 @@ SUITES+=(
 
 # Layer 7: Directory operations
 SUITES+=(
-    "SD_RT_directory_tests.spin2:240"           # 4 freeSpace() scans, ~25 raw cluster fills and ~60 create/delete cycles: 60-69 s measured on the 8 GB and 64 GB cards
+    # The directory silo: about 70 tests, most a before-state snapshot read twice (300 to 900 raw
+    # sector reads at 64 sectors per cluster) and many a directory cluster filled raw; estimated
+    # at about 120 s, not yet measured, so 300 s with room for 128-sector clusters
+    "SD_RT_directory_tests.spin2:300"
     "SD_RT_dirhandle_tests.spin2:120"
 )
 

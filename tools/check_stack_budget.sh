@@ -91,9 +91,9 @@
 # of the file. Method signatures come from PUB/PRI lines; call sites from the bodies: name(),
 # obj.name(), obj[i].name(). A call through a variable is a method pointer and is listed UNRESOLVED.
 # Stack roots are found by reading every COGSPIN in the compiled tree, each with its declared stack.
-# The roster below is the nine tier-0 and mount-silo builds and the file-write silo, listed by
-# hand in the .py: RUN_SUITES-order lifecycle, raw_sector, multiblock, crc_validation, register,
-# speed, mount, test_hooks, format, then file_write.
+# The roster below is the nine tier-0 and mount-silo builds, the file-write silo and the directory
+# silo, listed by hand in the .py: RUN_SUITES-order lifecycle, raw_sector, multiblock,
+# crc_validation, register, speed, mount, test_hooks, format, then file_write and directory.
 #
 # CALIBRATION is the self-test: the mount suite measured the worker at 134 (test #51, CMD_MOUNT:
 # do_mount > initCard > identifyCard > fetchCSD > fetchDataRegister > fetchDataRegisterOnce >

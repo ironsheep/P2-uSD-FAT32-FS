@@ -258,35 +258,9 @@ PRI runTests() | status, handle, hndl1, hndl2, hDir, bytesRead, bytesWritten, cl
         closeStatus := sd.closeFileHandle(handle)
     utils.evaluateSubValue(closeStatus, @"closeFileHandle() of the reader", sd.SUCCESS)
 
-    ' ----------------------------------
-    ' TEST GROUP: Directory Errors
-    ' ----------------------------------
-    utils.startTestGroup(@"Directory Errors")
-
-    ' Test: Create directory that already exists returns error
-    utils.startTest(@"newDirectory() on existing directory fails")
-    utils.setCheckCountPerTest(2)
-    ' Create directory first time - should succeed
-    status := sd.newDirectory(@testdir1)
-    utils.evaluateSubValue(status, @"first newDirectory()", sd.SUCCESS)
-    ' Try to create same directory again - should fail
-    status := sd.newDirectory(@testdir1)
-    ' EXPECTED ERROR: the name already exists as a directory, so the second create
-    ' must be refused. newDirectory() returns a status code (SUCCESS or a negative
-    ' error), never a boolean -- E_FILE_EXISTS is the specific refusal.
-    utils.evaluateSubValue(status, @"second newDirectory()", sd.E_FILE_EXISTS)
-
-    ' EXPECTED ERROR: NONEXIST is pre-cleaned above, so there is no such directory
-    ' and the cd must report E_FILE_NOT_FOUND. That refusal is what makes creating
-    ' a file "in" a non-existent directory impossible in the first place -- this
-    ' test calls changeDirectory(), not createFileNew(); the bad-parent create path
-    ' is covered by the Path Safety group below.
-    utils.startTest(@"changeDirectory() to a missing directory returns E_FILE_NOT_FOUND")
-    status := sd.changeDirectory(@testdir2)
-    utils.evaluateSingleValue(status, @"cd to non-existent dir", sd.E_FILE_NOT_FOUND)
-    ' Defensive: if that cd unexpectedly SUCCEEDED, every remaining test would run
-    ' inside NONEXIST while its name claims root. Cost is one no-op call.
-    sd.changeDirectory(@rootPath)
+    ' newDirectory() of a name that exists, changeDirectory() of a missing name, and
+    ' newDirectory() of a path whose parent is missing (with sector 0 read raw as a witness)
+    ' are the directory silo's clauses, judged there by raw reads.
 
     ' ----------------------------------
     ' TEST GROUP: Handle Reuse Patterns
@@ -342,43 +316,6 @@ PRI runTests() | status, handle, hndl1, hndl2, hDir, bytesRead, bytesWritten, cl
         sd.closeFileHandle(hndl2)
     if hndl1 >= 0
         sd.closeFileHandle(hndl1)
-
-    ' ----------------------------------
-    ' TEST GROUP: Path Safety (MBR corruption guard)
-    ' ----------------------------------
-    utils.startTestGroup(@"Path Safety")
-
-    ' Test: newDirectory() with non-existent parent must not corrupt MBR
-    ' REGRESSION GUARD for a defect that IS FIXED -- do not read the paragraph below
-    ' as current behaviour. It once went: searchDirectory("NOEXIST/CHILD") fails
-    ' because "NOEXIST" does not exist, the driver's entry address stays 0, and do_newdir
-    ' wrote a directory entry to sector 0 (the MBR), corrupting the partition table.
-    ' The driver now refuses when no slot was found (entry sector 0) and the path is bad,
-    ' returning E_FILE_NOT_FOUND (a full directory is a different case: it grows, or returns
-    ' E_DIR_FULL at its size limit or E_DISK_FULL with no free cluster). This test asserts the refusal AND re-reads the MBR as an
-    ' independent witness that nothing was written.
-    utils.startTest(@"newDirectory() with bad parent path preserves MBR")
-
-    utils.setCheckCountPerTest(6)
-
-    ' Read MBR before the test -- save signature as ground truth. Each copy is filled with a
-    ' different byte first, so a read that fails leaves a buffer that cannot match the other.
-    bytefill(@mbr_buf, STALE_BYTE, sd.SECTOR_SIZE)
-    bytefill(@mbr_after, STALE_BYTE + 1, sd.SECTOR_SIZE)
-    statusBefore := sd.readSectorRaw(0, @mbr_buf)
-    utils.evaluateSubValue(statusBefore, @"read of sector 0 before", sd.SUCCESS)
-    utils.evaluateSubValue(WORD[@mbr_buf + sd.BOOT_SIG_OFFSET], @"MBR sig before", sd.BOOT_SIGNATURE)
-
-    ' Attempt to create directory with non-existent parent
-    status := sd.newDirectory(@badPath1)
-    debug("  newDirectory(NOEXIST/CHILD) returned ", sdec_(status))
-    utils.evaluateSubValue(status, @"newDirectory(bad path)", sd.E_FILE_NOT_FOUND)
-
-    ' Re-read MBR into its own buffer -- every byte MUST be as it was
-    statusAfter := sd.readSectorRaw(0, @mbr_after)
-    utils.evaluateSubValue(statusAfter, @"read of sector 0 after", sd.SUCCESS)
-    utils.evaluateSubValue(WORD[@mbr_after + sd.BOOT_SIG_OFFSET], @"MBR sig after", sd.BOOT_SIGNATURE)
-    utils.evaluateSubBool(sectorsIdentical(@mbr_buf, @mbr_after), @"sector 0 identical before and after", true)
 
     ' ----------------------------------
     ' TEST GROUP: Handle Type Mismatch

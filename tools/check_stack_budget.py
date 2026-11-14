@@ -46,6 +46,7 @@ ROSTER = [
     'src/regression-tests/SD_RT_test_hooks_tests.spin2',
     'src/regression-tests/SD_RT_format_tests.spin2',
     'src/regression-tests/SD_RT_file_write_tests.spin2',
+    'src/regression-tests/SD_RT_directory_tests.spin2',
 ]
 
 CALIBRATION = [
