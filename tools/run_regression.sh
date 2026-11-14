@@ -962,7 +962,15 @@ SUITES+=(
     # sector reads at 64 sectors per cluster) and many a directory cluster filled raw; estimated
     # at about 120 s, not yet measured, so 300 s with room for 128-sector clusters
     "SD_RT_directory_tests.spin2:300"
-    "SD_RT_dirhandle_tests.spin2:120"
+    # The directory-listing silo, estimated, not yet measured. No whole-FAT scan. About 40 tests,
+    # each a sync() and a CRC snapshot of FSInfo, the FATs' first sectors, the root and one or two
+    # directories read twice: at 64 sectors per cluster about 400 raw reads each, 16,000 in all.
+    # Eight plants of a directory cluster filled and put back raw (about 200 transfers each), the
+    # two-cluster DHPLANT planted and put back, and readDirectory() walking each directory from its
+    # start for every index: 4,000. The cycle walks 2 MiB of directory sectors twice, about 8,200
+    # reads; the suite prints its time. The oracle's self-check and the fixtures: 20 s. About 60 s
+    # at 64 sectors per cluster, twice that at 128; 300 s is 2.5 times the larger.
+    "SD_RT_dirhandle_tests.spin2:300"
 )
 
 # Layer 8: Inter-cog

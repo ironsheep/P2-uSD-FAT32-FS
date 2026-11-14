@@ -17,11 +17,8 @@
 '' its own and runs with the same template as every suite.
 ''
 '' Tests:
-''   - [tier 1, directory listing: SD_RT_dirhandle_tests] fileName() of a stored name with a space
-''     inside, of a directory with an extension and of a name without one; readDirectory() and
-''     readDirectoryHandle() skip a hidden entry; a name that starts with $E5 is listed under it
-''     (fileName() turns the stored $05 back into $E5) and opened by it (the open is the file-read
-''     silo's half)
+''   - [tier 1, file read: SD_RT_read_write_tests] openFileRead() of a name that starts with $E5,
+''     stored with $05 first
 ''   - [tier 1, file read: SD_RT_read_write_tests] openFileRead() of a lower-case and a mixed-case
 ''     spelling of a name stored upper case
 ''   - [tier 1, directory changes: SD_RT_directory_tests] changeDirectory() of a name longer than
@@ -32,7 +29,7 @@
 ''     reading its own file
 ''
 '' What the receiving suites must settle before these certify. Their verdicts are partly the
-'' driver's own listing, lookups and reads (readDirectory(), openFileRead(), readHandle()); each
+'' driver's own lookups and reads (openFileRead(), readHandle()); each
 '' receiving suite replaces them with raw reads through isp_rt_filemap, and gives each test a
 '' fixture of its own, made and confirmed raw.
 ''
@@ -108,22 +105,6 @@ DAT { buffers and names }
     patBuf          BYTE    0[PATTERN_BYTES]
     readBuf         BYTE    0[32]
 
-    ' fileName() shapes
-    fnTmpName       BYTE    "RTFNM1.TXT", 0
-    sfnFnTmp        BYTE    "RTFNM1  TXT"
-    sfnFnSpace      BYTE    "MY FILE TXT"                   ' the name field "MY FILE " and the extension "TXT"
-    fnSpaceName     BYTE    "MY FILE.TXT", 0
-    fnDirName       BYTE    "RTFND1", 0
-    sfnFnDir        BYTE    "RTFND1     "
-    sfnFnDirExt     BYTE    "RTFND1  EXT"
-    fnDirExtName    BYTE    "RTFND1.EXT", 0
-    fnPlainName     BYTE    "RTFNP1", 0
-
-    ' hidden entries
-    efShownName     BYTE    "RTHSHOW.TXT", 0
-    efHiddenName    BYTE    "RTHHID.TXT", 0
-    sfnEfHidden     BYTE    "RTHHID  TXT"
-
     ' $E5 names
     kanjiName       BYTE    $E5, "ANJI.TXT", 0
     kanjiText       BYTE    "kanji content!!", 0
@@ -184,107 +165,25 @@ PRI runTests() | status
     ifnot utils.requireSetup(status == sd.SUCCESS AND map.loadVolume() == sd.SUCCESS, @"SETUP: mount SD card and read its geometry (raw)")
         return
     sd.changeDirectory(@"/")
-    fileNameShapeTest()
-    hiddenListingTest()
-    kanjiListingTest()
+    kanjiOpenTest()
     caseOpenTest()
     longChangeDirTest()
     stampTest()
     readOnlyCompactTest()
     threeHandleTests()
 
-PRI fileNameShapeTest() | handle, bPatched, bOk
-' [tier 1, directory listing: SD_RT_dirhandle_tests] fileName() returns the stored name as written:
-' the name and extension fields are each space padded and only that padding is dropped, so a space
-' inside a name stays, a directory shows its extension like a file, and a blank extension leaves
-' no dot. A file and a directory are given those stored names raw.
-'
-' @local handle - File handle
-' @local bPatched - The raw names landed
-' @local bOk - A check passed
-
-    utils.startTest(@"fileName() keeps a space inside a name, shows a directory's extension and has no dot without one")
-    utils.setCheckCountPerTest(5)
-    sd.deleteFile(@fnSpaceName)
-    sd.deleteFile(@fnTmpName)
-    sd.deleteFile(@fnDirExtName)
-    sd.deleteFile(@fnDirName)
-    sd.deleteFile(@fnPlainName)
-    bPatched := FALSE
-    handle := sd.createFileNew(@fnTmpName)
-    if handle >= 0
-        sd.closeFileHandle(handle)
-        bPatched := rawRename(@sfnFnTmp, @sfnFnSpace)
-    if bPatched
-        bPatched := sd.newDirectory(@fnDirName) == sd.SUCCESS
-    if bPatched
-        bPatched := rawRename(@sfnFnDir, @sfnFnDirExt)
-    utils.evaluateSubBool(bPatched, @"RTFNM1.TXT stored as MY FILE TXT and RTFND1 stored as RTFND1  EXT (raw)", TRUE)
-    bOk := FALSE
-    handle := sd.openFileRead(@fnSpaceName)
-    if handle >= 0
-        bOk := strcomp(sd.fileName(), @fnSpaceName)
-        sd.closeFileHandle(handle)
-    utils.evaluateSubBool(bOk, @"the stored name MY FILE TXT is returned as MY FILE.TXT, not MY.TXT", TRUE)
-    utils.evaluateSubBool(listsByHandle(@fnDirExtName), @"a directory stored with extension EXT is listed as RTFND1.EXT", TRUE)
-    utils.evaluateSubBool(NOT listsByHandle(@fnDirName), @"and is not listed as RTFND1", TRUE)
-    bOk := FALSE
-    handle := sd.createFileNew(@fnPlainName)
-    if handle >= 0
-        sd.closeFileHandle(handle)
-        handle := sd.openFileRead(@fnPlainName)
-        if handle >= 0
-            bOk := strcomp(sd.fileName(), @fnPlainName)
-            sd.closeFileHandle(handle)
-    utils.evaluateSubBool(bOk, @"a name with a blank extension has no dot: RTFNP1", TRUE)
-    utils.showSubTestResults()
-    sd.deleteFile(@fnSpaceName)
-    sd.deleteFile(@fnTmpName)
-    sd.deleteFile(@fnDirExtName)
-    sd.deleteFile(@fnDirName)
-    sd.deleteFile(@fnPlainName)
-
-PRI hiddenListingTest() | bOk
-' [tier 1, directory listing: SD_RT_dirhandle_tests] ATTR_HIDDEN "should not show in dir listing"
-' (fatgen103, the ATTR_HIDDEN row). Two files are made; the first is marked hidden raw. Both
-' listing calls list the second and not the first; with the bit cleared raw both list it again.
-'
-' @local bOk - A step succeeded
-
-    rawAttr(@sfnEfHidden, 0, map.ATTR_HIDDEN)
-    sd.deleteFile(@efShownName)
-    sd.deleteFile(@efHiddenName)
-    utils.startTest(@"readDirectory() and readDirectoryHandle() list a visible file and skip a hidden one, and list it again once the bit is cleared")
-    utils.setCheckCountPerTest(7)
-    bOk := writePattern(@efShownName)
-    bOk := writePattern(@efHiddenName) AND bOk
-    if bOk
-        bOk := rawAttr(@sfnEfHidden, map.ATTR_HIDDEN, 0)
-    utils.evaluateSubBool(bOk, @"two files made and the hidden bit set on the second (raw)", TRUE)
-    utils.evaluateSubBool(listsByIndex(@efShownName), @"readDirectory() lists the visible file", TRUE)
-    utils.evaluateSubBool(listsByIndex(@efHiddenName), @"readDirectory() does not list the hidden file", FALSE)
-    utils.evaluateSubBool(listsByHandle(@efShownName), @"readDirectoryHandle() lists the visible file", TRUE)
-    utils.evaluateSubBool(listsByHandle(@efHiddenName), @"readDirectoryHandle() does not list the hidden file", FALSE)
-    bOk := rawAttr(@sfnEfHidden, 0, map.ATTR_HIDDEN)
-    utils.evaluateSubBool(bOk AND listsByIndex(@efHiddenName), @"with the bit cleared (raw) readDirectory() lists it", TRUE)
-    utils.evaluateSubBool(bOk AND listsByHandle(@efHiddenName), @"and readDirectoryHandle() lists it", TRUE)
-    utils.showSubTestResults()
-    rawAttr(@sfnEfHidden, 0, map.ATTR_HIDDEN)
-    sd.deleteFile(@efShownName)
-    sd.deleteFile(@efHiddenName)
-
-PRI kanjiListingTest() | handle, bMade, bRead
-' [tier 1, directory listing: SD_RT_dirhandle_tests; its open half, SD_RT_read_write_tests] A name
-' whose first byte is $E5 is stored with $05 first (fatgen103 p.23); the listing returns it as
-' $E5, and an open by that name finds it.
+PRI kanjiOpenTest() | handle, bMade, bRead
+' [tier 1, file read: SD_RT_read_write_tests] A name whose first byte is $E5 is stored with $05
+' first (fatgen103 p.23), and an open by that name finds it. Its listing half is the listing
+' silo's, SD_RT_dirhandle_tests, which lists a planted $05 entry as $E5.
 '
 ' @local handle - File handle
 ' @local bMade - The file was created, written and closed
 ' @local bRead - The file read back as written
 
     sd.deleteFile(@kanjiName)
-    utils.startTest(@"A file whose name starts with $E5 is listed and opened by that name")
-    utils.setCheckCountPerTest(3)
+    utils.startTest(@"A file whose name starts with $E5 is opened by that name")
+    utils.setCheckCountPerTest(2)
     bMade := FALSE
     handle := sd.createFileNew(@kanjiName)
     if handle >= 0
@@ -292,7 +191,6 @@ PRI kanjiListingTest() | handle, bMade, bRead
         if sd.closeFileHandle(handle) <> sd.SUCCESS
             bMade := FALSE
     utils.evaluateSubBool(bMade, @"the file is created and written", TRUE)
-    utils.evaluateSubBool(listsByIndex(@kanjiName), @"readDirectory() lists an entry whose name starts with $E5", TRUE)
     bRead := FALSE
     handle := sd.openFileRead(@kanjiName)
     if handle >= 0
@@ -462,24 +360,6 @@ PRI readRootEntry(pName83) : bOk | status, sector, ofs
         status := map.readEntry(sector, ofs, @entBuf)
     bOk := status == sd.SUCCESS
 
-PRI rawRename(pOld83, pNew83) : bOk | status, sector, ofs
-' Give a root entry another stored name raw, and read it back under it.
-'
-' @param pOld83 - The stored name now
-' @param pNew83 - The stored name to give it
-' @returns bOk - TRUE when the root holds one live entry under the new name
-' @local status - A step's status
-' @local sector - Its sector
-' @local ofs - Its offset
-
-    status, sector, ofs := map.findEntry83(map.ROOT_DIR, pOld83)
-    if status == sd.SUCCESS
-        status := map.readEntry(sector, ofs, @entBuf)
-    if status == sd.SUCCESS
-        bytemove(@entBuf, pNew83, NAME_BYTES)
-        status := map.writeSlots(sector, ofs, @entBuf, 1)
-    bOk := status == sd.SUCCESS AND readRootEntry(pNew83)
-
 PRI rawAttr(pName83, setMask, clearMask) : bOk | status, sector, ofs
 ' Set and clear attribute bits of a root entry raw, and read it back.
 '
@@ -517,42 +397,6 @@ PRI writePattern(pPath) : bOk | handle
         bOk := sd.writeHandle(handle, @patBuf, PATTERN_BYTES) == PATTERN_BYTES
         if sd.closeFileHandle(handle) <> sd.SUCCESS
             bOk := FALSE
-
-PRI listsByHandle(pName) : bFound | handle
-' Enumerate the root with openDirectory() and readDirectoryHandle() and look for one name, as
-' fileName() returns it.
-'
-' @param pName - The name to look for
-' @returns bFound - TRUE when the enumeration returned the name
-' @local handle - The directory handle
-
-    bFound := FALSE
-    handle := sd.openDirectory(@"/")
-    if handle >= 0
-        repeat while sd.readDirectoryHandle(handle) <> 0
-            if strcomp(sd.fileName(), pName)
-                bFound := TRUE
-                quit
-        sd.closeDirectoryHandle(handle)
-
-PRI listsByIndex(pName) : bFound | idx, pEntry
-' Enumerate the working directory with readDirectory() and look for one name, as fileName()
-' returns it.
-'
-' @param pName - The name to look for
-' @returns bFound - TRUE when readDirectory() returned the name
-' @local idx - Entry index
-' @local pEntry - Entry pointer from readDirectory()
-
-    bFound := FALSE
-    idx := 0
-    repeat
-        pEntry := sd.readDirectory(idx++)
-        if pEntry == 0
-            quit
-        if strcomp(sd.fileName(), pName)
-            bFound := TRUE
-            quit
 
 con { license }
 

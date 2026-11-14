@@ -26,7 +26,7 @@
           "must_fail": ["openFileWrite() refuses a link of 1"]
         },
         "SD_RT_dirhandle_tests": {
-          "must_fail": ["readDirectoryHandle() stops at a link of 1"]
+          "must_fail": ["readDirectoryHandle() of a directory whose FAT link is 1 serves the entries before the link, then 0 with E_BAD_CHAIN, and E_BAD_CHAIN again on the next call; nothing changes (raw plant)"]
         },
         "SD_RT_defrag_tests": {
           "must_fail": ["compactFile() refuses a link of 1"]
@@ -61,7 +61,7 @@
           ]
         },
         "SD_RT_dirhandle_tests": {
-          "must_fail": ["readDirectoryHandle() stops at the bad-cluster mark"]
+          "must_fail": ["readDirectoryHandle() of a directory whose FAT link is the bad-cluster mark serves the entries before the link, then 0 with E_BAD_CHAIN, and E_BAD_CHAIN again on the next call; nothing changes (raw plant)"]
         },
         "SD_RT_defrag_tests": {
           "must_fail": ["compactFile() refuses the bad-cluster mark"]
@@ -280,7 +280,54 @@
       "suites": {
         "SD_RT_dirhandle_tests": {
           "must_fail": [
-            "readDirectoryHandle() after the end of the chain returns the end each time"
+            "readDirectoryHandle() of DHPLANT serves the raw scan's entries in order, every skip rule kept, through a later sector, a cluster's last slot and a second cluster, nothing after $00; three more calls return the end and read nothing (raw)",
+            "A live entry after a $00 entry is never listed or found: both listing calls end at the $00, the end sticky and reading nothing; openFileRead() and deleteFile() of it return E_FILE_NOT_FOUND; the directory deletes as empty (raw)",
+            "readDirectoryHandle() of a directory whose one cluster ends in deleted entries ends at the chain's end: the raw scan's dot entries, then E_FILE_NOT_FOUND three more times, reading nothing; entries past the cluster never served (raw plant)"
+          ]
+        }
+      }
+    },
+    {
+      "name": "dir-handle-read-failure-skips-sector",
+      "helper": "do_read_dir_h (the undo of a step whose sector read failed)",
+      "edit": "a failed sector read leaves the handle on the sector it stepped to, so the retry steps past it",
+      "target": "h_sector[handle] := prev_sector",
+      "replacement": "h_sector[handle] := h_sector[handle]",
+      "note": "At a sector step the retry steps on and the failed sector's entries are never served; at a cluster step the handle is left on the new cluster's first sector with the old cluster, so the retry reads the new cluster's second sector as the old one's. The failed FAT read's undo is a separate line and is not reached by the edit.",
+      "suites": {
+        "SD_RT_dirhandle_tests": {
+          "must_fail": [
+            "readDirectoryHandle() whose step to a cluster's next sector cannot read it returns 0 with E_CRC_ERROR twice; once it reads, the listing serves that sector's first entry and goes on to its end as the raw scan shows; nothing changes (raw)",
+            "readDirectoryHandle() whose step to the next cluster cannot read its first sector returns 0 with E_CRC_ERROR twice; once it reads, the listing serves that cluster's first entry and goes on as the raw scan shows; nothing changes (raw)"
+          ]
+        }
+      }
+    },
+    {
+      "name": "dir-handle-hop-cap-one-late",
+      "helper": "do_read_dir_h (the hop cap)",
+      "edit": "the hop cap refuses one hop later, so a cyclic chain is listed for one lap more",
+      "target": "if h_dir_hops[handle] +>= maxDirClusters()",
+      "replacement": "if h_dir_hops[handle] +> maxDirClusters()",
+      "suites": {
+        "SD_RT_dirhandle_tests": {
+          "must_fail": [
+            "A directory whose one cluster links to itself and holds a live entry: readDirectoryHandle() serves its three entries for maxDirClusters() + 1 laps across calls, then E_BAD_CHAIN twice; openDirectory() through it returns E_BAD_CHAIN (raw plant)"
+          ]
+        }
+      }
+    },
+    {
+      "name": "dir-handle-hops-not-counted",
+      "helper": "do_read_dir_h (the hop count kept in the handle)",
+      "edit": "a hop is not counted, so a cyclic chain that holds a live entry is listed for ever",
+      "target": "          h_dir_hops[handle]++",
+      "replacement": "          h_dir_hops[handle] += 0",
+      "note": "The test bounds its own loop at three entries past the laps it expects, so the endless listing ends there and fails its count.",
+      "suites": {
+        "SD_RT_dirhandle_tests": {
+          "must_fail": [
+            "A directory whose one cluster links to itself and holds a live entry: readDirectoryHandle() serves its three entries for maxDirClusters() + 1 laps across calls, then E_BAD_CHAIN twice; openDirectory() through it returns E_BAD_CHAIN (raw plant)"
           ]
         }
       }
@@ -1254,15 +1301,17 @@
       "edit": "fileName() returns the $05 stored on the card instead of the $E5 it stands for",
       "target": "  if name_len > 0 AND BYTE[p_name_83] == DIR_ENTRY_KANJI\n    BYTE[p_name_83] := DIR_ENTRY_DELETED",
       "replacement": "  if FALSE\n    BYTE[p_name_83] := DIR_ENTRY_DELETED",
-      "note": "The listing half of the $E5 test left the delete, rename and move silo for the listing silo, and waits in its pending file.",
+      "note": "The listing silo plants an entry whose stored first byte is $05 and judges fileName() against the text the raw entry stands for.",
       "suites": {
         "SD_RT_file_ops_tests": {
           "survivor_check": []
+        },
+        "SD_RT_dirhandle_tests": {
+          "must_fail": [
+            "readDirectoryHandle() of DHPLANT serves the raw scan's entries in order, every skip rule kept, through a later sector, a cluster's last slot and a second cluster, nothing after $00; three more calls return the end and read nothing (raw)",
+            "readDirectory(n) in a working directory returns the n-th entry the raw scan of it shows, by the same rules as readDirectoryHandle(), and past the last 0 with E_FILE_NOT_FOUND: in DHPLANT, in DHTDIR1 and in the root; nothing changes (raw)"
+          ]
         }
-      },
-      "pending": {
-        "file": "src/regression-tests/pending/file_ops_moved_pending.spin2",
-        "titles": ["A file whose name starts with $E5 is listed and opened by that name"]
       }
     },
     {
@@ -1638,15 +1687,17 @@
       "edit": "the name part ends at its first space, so a space inside a stored name cuts it off",
       "target": "repeat while name_len > 0 AND BYTE[@entry_buffer + name_len - 1] == \" \"\n    name_len--",
       "replacement": "name_len := 0\n  repeat while name_len < SFN_NAME_LEN AND BYTE[@entry_buffer + name_len] <> \" \"\n    name_len++",
-      "note": "fileName() is the listing silo's; its test left the delete, rename and move silo and waits in that silo's pending file.",
+      "note": "The listing silo plants MY FILE TXT and judges fileName() against the text the raw entry stands for.",
       "suites": {
         "SD_RT_file_ops_tests": {
           "survivor_check": []
+        },
+        "SD_RT_dirhandle_tests": {
+          "must_fail": [
+            "readDirectoryHandle() of DHPLANT serves the raw scan's entries in order, every skip rule kept, through a later sector, a cluster's last slot and a second cluster, nothing after $00; three more calls return the end and read nothing (raw)",
+            "readDirectory(n) in a working directory returns the n-th entry the raw scan of it shows, by the same rules as readDirectoryHandle(), and past the last 0 with E_FILE_NOT_FOUND: in DHPLANT, in DHTDIR1 and in the root; nothing changes (raw)"
+          ]
         }
-      },
-      "pending": {
-        "file": "src/regression-tests/pending/file_ops_moved_pending.spin2",
-        "titles": ["fileName() keeps a space inside a name, shows a directory's extension and has no dot without one"]
       }
     },
     {
@@ -1655,15 +1706,17 @@
       "edit": "a directory's name is returned without its extension",
       "target": "if ext_len > 0\n    BYTE[p_name_83 + name_len++] := \".\"",
       "replacement": "if ext_len > 0 AND NOT (attributes() & ATTR_DIRECTORY)\n    BYTE[p_name_83 + name_len++] := \".\"",
-      "note": "fileName() is the listing silo's; its test left the delete, rename and move silo and waits in that silo's pending file.",
+      "note": "The listing silo plants a directory entry stored as DIREXT  EXT and judges fileName() against the text the raw entry stands for.",
       "suites": {
         "SD_RT_file_ops_tests": {
           "survivor_check": []
+        },
+        "SD_RT_dirhandle_tests": {
+          "must_fail": [
+            "readDirectoryHandle() of DHPLANT serves the raw scan's entries in order, every skip rule kept, through a later sector, a cluster's last slot and a second cluster, nothing after $00; three more calls return the end and read nothing (raw)",
+            "readDirectory(n) in a working directory returns the n-th entry the raw scan of it shows, by the same rules as readDirectoryHandle(), and past the last 0 with E_FILE_NOT_FOUND: in DHPLANT, in DHTDIR1 and in the root; nothing changes (raw)"
+          ]
         }
-      },
-      "pending": {
-        "file": "src/regression-tests/pending/file_ops_moved_pending.spin2",
-        "titles": ["fileName() keeps a space inside a name, shows a directory's extension and has no dot without one"]
       }
     },
     {
@@ -2543,11 +2596,12 @@
       "suites": {
         "SD_RT_file_ops_tests": {
           "survivor_check": []
+        },
+        "SD_RT_dirhandle_tests": {
+          "must_fail": [
+            "readDirectory(n) in a working directory returns the n-th entry the raw scan of it shows, by the same rules as readDirectoryHandle(), and past the last 0 with E_FILE_NOT_FOUND: in DHPLANT, in DHTDIR1 and in the root; nothing changes (raw)"
+          ]
         }
-      },
-      "pending": {
-        "file": "src/regression-tests/pending/file_ops_moved_pending.spin2",
-        "titles": ["readDirectory() and readDirectoryHandle() list a visible file and skip a hidden one, and list it again once the bit is cleared"]
       }
     },
     {
@@ -2559,11 +2613,12 @@
       "suites": {
         "SD_RT_file_ops_tests": {
           "survivor_check": []
+        },
+        "SD_RT_dirhandle_tests": {
+          "must_fail": [
+            "readDirectoryHandle() of DHPLANT serves the raw scan's entries in order, every skip rule kept, through a later sector, a cluster's last slot and a second cluster, nothing after $00; three more calls return the end and read nothing (raw)"
+          ]
         }
-      },
-      "pending": {
-        "file": "src/regression-tests/pending/file_ops_moved_pending.spin2",
-        "titles": ["readDirectory() and readDirectoryHandle() list a visible file and skip a hidden one, and list it again once the bit is cleared"]
       }
     },
     {
@@ -2575,11 +2630,12 @@
       "suites": {
         "SD_RT_file_ops_tests": {
           "survivor_check": []
+        },
+        "SD_RT_dirhandle_tests": {
+          "must_fail": [
+            "readDirectory(n) in a working directory returns the n-th entry the raw scan of it shows, by the same rules as readDirectoryHandle(), and past the last 0 with E_FILE_NOT_FOUND: in DHPLANT, in DHTDIR1 and in the root; nothing changes (raw)"
+          ]
         }
-      },
-      "pending": {
-        "file": "src/regression-tests/pending/file_ops_moved_pending.spin2",
-        "titles": ["readDirectory() and readDirectoryHandle() list a visible file and skip a hidden one, and list it again once the bit is cleared"]
       }
     },
     {
@@ -2591,11 +2647,12 @@
       "suites": {
         "SD_RT_directory_tests": {
           "survivor_check": []
+        },
+        "SD_RT_dirhandle_tests": {
+          "must_fail": [
+            "A live entry after a $00 entry is never listed or found: both listing calls end at the $00, the end sticky and reading nothing; openFileRead() and deleteFile() of it return E_FILE_NOT_FOUND; the directory deletes as empty (raw)"
+          ]
         }
-      },
-      "pending": {
-        "file": "src/regression-tests/pending/tier1_from_directory_pending.spin2",
-        "titles": ["An entry planted after a $00 entry is not found, not listed, and not a child of the directory"]
       }
     },
     {
@@ -2607,11 +2664,13 @@
       "suites": {
         "SD_RT_directory_tests": {
           "survivor_check": []
+        },
+        "SD_RT_dirhandle_tests": {
+          "must_fail": [
+            "A live entry after a $00 entry is never listed or found: both listing calls end at the $00, the end sticky and reading nothing; openFileRead() and deleteFile() of it return E_FILE_NOT_FOUND; the directory deletes as empty (raw)",
+            "readDirectory(n) in a working directory returns the n-th entry the raw scan of it shows, by the same rules as readDirectoryHandle(), and past the last 0 with E_FILE_NOT_FOUND: in DHPLANT, in DHTDIR1 and in the root; nothing changes (raw)"
+          ]
         }
-      },
-      "pending": {
-        "file": "src/regression-tests/pending/tier1_from_directory_pending.spin2",
-        "titles": ["An entry planted after a $00 entry is not found, not listed, and not a child of the directory"]
       }
     },
     {
@@ -2623,11 +2682,13 @@
       "suites": {
         "SD_RT_directory_tests": {
           "survivor_check": []
+        },
+        "SD_RT_dirhandle_tests": {
+          "must_fail": [
+            "A live entry after a $00 entry is never listed or found: both listing calls end at the $00, the end sticky and reading nothing; openFileRead() and deleteFile() of it return E_FILE_NOT_FOUND; the directory deletes as empty (raw)",
+            "readDirectoryHandle() of DHPLANT serves the raw scan's entries in order, every skip rule kept, through a later sector, a cluster's last slot and a second cluster, nothing after $00; three more calls return the end and read nothing (raw)"
+          ]
         }
-      },
-      "pending": {
-        "file": "src/regression-tests/pending/tier1_from_directory_pending.spin2",
-        "titles": ["An entry planted after a $00 entry is not found, not listed, and not a child of the directory"]
       }
     },
     {
@@ -2639,11 +2700,12 @@
       "suites": {
         "SD_RT_directory_tests": {
           "survivor_check": []
+        },
+        "SD_RT_dirhandle_tests": {
+          "must_fail": [
+            "A live entry after a $00 entry is never listed or found: both listing calls end at the $00, the end sticky and reading nothing; openFileRead() and deleteFile() of it return E_FILE_NOT_FOUND; the directory deletes as empty (raw)"
+          ]
         }
-      },
-      "pending": {
-        "file": "src/regression-tests/pending/tier1_from_directory_pending.spin2",
-        "titles": ["An entry planted after a $00 entry is not found, not listed, and not a child of the directory"]
       }
     },
     {

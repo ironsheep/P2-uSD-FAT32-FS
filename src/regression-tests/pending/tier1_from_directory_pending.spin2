@@ -1,8 +1,7 @@
 '' =================================================================================================
 ''
 ''   File....... tier1_from_directory_pending.spin2
-''   Purpose.... Tests waiting for two tier-1 silos: directory listing
-''               (SD_RT_dirhandle_tests) and file write (SD_RT_file_write_tests)
+''   Purpose.... A test waiting for the tier-1 file-write silo (SD_RT_file_write_tests)
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
@@ -21,16 +20,12 @@
 '' Tests, by target:
 ''   - SD_RT_file_write_tests (tier 1, file write): createFileNew() of a maximal 8.3 name, as
 ''     the entry stores it
-''   - SD_RT_dirhandle_tests (tier 1, directory listing): readDirectory() of the root and of a
-''     subdirectory, of an empty directory, of a maximal 8.3 name and of twenty files, which
-''     span past the directory's first sector and are read back from either side of it;
-''     openDirectory() of a directory entry that names cluster 0; an entry planted after a $00
-''     entry, and orphan long-name entries beside a new entry, as the listings see them
 ''
-'' What the receiving silos must settle before these certify. Their verdicts are partly the
-'' driver's own listing and lookups (readDirectory(), openFileRead(), freeSpace()) and addresses
-'' taken from the working-directory getter; each receiving silo replaces them with raw reads
-'' through isp_rt_filemap, as the directory silo did.
+'' The listing tests that waited here are in SD_RT_dirhandle_tests now.
+''
+'' What the receiving silo must settle before this certifies. Its verdict is partly the driver's
+'' own lookups (freeSpace()) and an address taken from the working-directory getter; the
+'' receiving silo replaces them with raw reads through isp_rt_filemap, as the directory silo did.
 ''
 '' =================================================================================================
 
@@ -614,68 +609,7 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, secPe
     ifnot utils.requireSetup(bFixtureOk, @"SETUP: RTDIR1 and RTDIR2 in the root, FILE1.TXT and SUBDIR1 in RTDIR1, FILE2.TXT in SUBDIR1")
         return
 
-    ' ----------------------------------
-    ' TEST GROUP: Directory listing
-    ' ----------------------------------
-    utils.startTestGroup(@"Directory Listing")
-
-    ' TARGET: tier 1, silo SD_RT_dirhandle_tests. Moved from SD_RT_directory_tests, with the
-    ' test after it.
-    ' Root's other contents depend on what earlier groups left, so the listing is held
-    ' to the two directories this suite made there, by name.
-    utils.startTest(@"readDirectory() enumerates entries")
-    utils.setCheckCountPerTest(2)
-    bSeenA := false
-    bSeenB := false
-    idx := 0
-    repeat
-        pEntry := sd.readDirectory(idx)
-        if pEntry == 0
-            quit
-        pFilename := sd.fileName()
-        attrs := sd.attributes()
-        debug("  Entry ", udec_(idx), ": [", zstr_(pFilename), "] attr=", uhex_(attrs))
-        if strcomp(pFilename, @testDir1)
-            bSeenA := true
-        elseif strcomp(pFilename, @testDir2)
-            bSeenB := true
-        idx++
-    utils.evaluateSubBool(bSeenA, @"RTDIR1 listed in root", true)
-    utils.evaluateSubBool(bSeenB, @"RTDIR2 listed in root", true)
-    utils.showSubTestResults()
-
-    ' RTDIR1 holds exactly '.', '..', FILE1.TXT and SUBDIR1 here.
-    utils.startTest(@"List subdirectory contents")
-    utils.setCheckCountPerTest(4)
-    status := sd.changeDirectory(@testDir1)
-    utils.evaluateSubValue(status, @"cd to the subdirectory being listed", sd.SUCCESS)
-    fileCount := 0
-    bSeenA := false
-    bSeenB := false
-    idx := 0
-    repeat
-        pEntry := sd.readDirectory(idx)
-        if pEntry == 0
-            quit
-        pFilename := sd.fileName()
-        attrs := sd.attributes()
-        debug("  Entry ", udec_(idx), ": [", zstr_(pFilename), "] attr=", uhex_(attrs))
-        if strcomp(pFilename, @testFile1)
-            bSeenA := true
-        elseif strcomp(pFilename, @subDir1)
-            bSeenB := true
-        fileCount++
-        idx++
-    utils.evaluateSubBool(bSeenA, @"FILE1.TXT listed", true)
-    utils.evaluateSubBool(bSeenB, @"SUBDIR1 listed", true)
-    utils.evaluateSubValue(fileCount, @"entries: . .. FILE1.TXT SUBDIR1", 4)
-    utils.showSubTestResults()
-    sd.changeDirectory(@"/")
-
     runBoundaryGroup()
-    runManyFilesGroup()
-    runZeroClusterDirGroup()
-    runEndMarkerGroup()
 
     ' ----------------------------------
     ' Cleanup
@@ -715,48 +649,15 @@ PRI runBoundaryGroup() | handle, status, bChain, bFound, bListed, fileCount, bSe
 
     utils.startTestGroup(@"Directory Boundary Conditions")
 
-    ' TARGET: tier 1, silo SD_RT_dirhandle_tests. Moved from SD_RT_directory_tests, with the
-    ' maximal-name tests after it, each tagged with its own silo.
-    ' Test: Empty directory listing
-    ' The directory is made and entered under assertion, and its listing is the two dot
-    ' entries, by name.
-    utils.startTest(@"Empty directory listing")
-    utils.setCheckCountPerTest(3)
+    ' The directory the maximal-name create is made in
     sd.changeDirectory(@"/")
-    status := sd.newDirectory(@manyFilesDir)
-    utils.evaluateSubValue(status, @"newDirectory(RTMANY)", sd.SUCCESS)
-    bChain := (status == sd.SUCCESS)
-    status := STEP_NOT_RUN
-    if bChain
-        status := sd.changeDirectory(@manyFilesDir)
-    utils.evaluateSubValue(status, @"changeDirectory(RTMANY)", sd.SUCCESS)
-    bChain := (status == sd.SUCCESS)
-    fileCount := 0
-    bSeenDot := false
-    bSeenDotDot := false
-    if bChain
-        idx := 0
-        repeat
-            pEntry := sd.readDirectory(idx)
-            if pEntry == 0
-                quit
-            if strcomp(sd.fileName(), @".")
-                bSeenDot := true
-            elseif strcomp(sd.fileName(), @"..")
-                bSeenDotDot := true
-            fileCount++
-            idx++
-    ' FAT32 empty directories contain . and .. entries (2 entries)
-    debug(zstr_(@rEmptyDirEntries), " ", udec_(fileCount), ", . listed ", udec_(bSeenDot <> 0), ", .. listed ", udec_(bSeenDotDot <> 0))
-    utils.evaluateSubBool(fileCount == 2 AND bSeenDot AND bSeenDotDot, @"the empty directory lists exactly . and ..", true)
-    utils.showSubTestResults()
-    sd.changeDirectory(@"/")
+    ifnot utils.requireSetup(sd.newDirectory(@manyFilesDir) == sd.SUCCESS, @"SETUP: newDirectory(RTMANY)")
+        return
 
-    ' Tests: Max filename length (8.3 format), one per silo. The name is stored as 12345678 and
-    ' 123 with no dot; it is read back from the card in that form, then listed in the form
-    ' fileName() gives, so a name cut short the same way on the way in and on the way out cannot
-    ' pass. The listing runs only when the create made what it reads. The open of a maximal 8.3
-    ' name is the file-read silo's, SD_RT_read_write_tests.
+    ' Test: Max filename length (8.3 format). The name is stored as 12345678 and 123 with no dot;
+    ' it is read back from the card in that form. Its listing as 12345678.123 is the listing
+    ' silo's, SD_RT_dirhandle_tests, which lists a planted maximal name; the open of a maximal
+    ' 8.3 name is the file-read silo's, SD_RT_read_write_tests.
     '
     ' TARGET: tier 1, silo SD_RT_file_write_tests: the create and what its entry stores.
     utils.startTest(@"Max filename length (8.3): createFileNew() of 12345678.123 stores 12345678123 (raw)")
@@ -777,20 +678,6 @@ PRI runBoundaryGroup() | handle, status, bChain, bFound, bListed, fileCount, bSe
         bFound := rawHas(sd.debugGetDirSec(), @sfnMaxName)
     utils.evaluateSubBool(bFound, @"the entry is stored as 12345678123 (raw)", true)
     utils.showSubTestResults()
-
-    ' TARGET: tier 1, silo SD_RT_dirhandle_tests: the listing's name.
-    utils.startTest(@"Max filename length (8.3): readDirectory() lists it as 12345678.123")
-    bListed := false
-    if bFound
-        idx := 0
-        repeat
-            pEntry := sd.readDirectory(idx)
-            if pEntry == 0
-                quit
-            if strcomp(sd.fileName(), @maxNameFile)
-                bListed := true
-            idx++
-    utils.evaluateBool(bListed, @"the directory lists it as 12345678.123", true)
     sd.changeDirectory(@"/")
 
     ' Clean up boundary test items
@@ -798,104 +685,6 @@ PRI runBoundaryGroup() | handle, status, bChain, bFound, bListed, fileCount, bSe
     sd.deleteFile(@maxNameFile)
     sd.changeDirectory(@"/")
     sd.deleteFile(@manyFilesDir)
-
-PRI runManyFilesGroup() | handle, status, idx, pEntry, fileCount, bAllCreated, bNamesOk, bContent
-' One test group: twenty files in one directory. The directory is entered under assertion, the
-' listing names each file in the slot it was made in, and a file read back holds its own name.
-' The deep directories the boundary group made are removed at its end.
-'
-' @local handle - File handle
-' @local status - API status
-' @local idx - File number, then entry index of the listing
-' @local pEntry - readDirectory()'s entry pointer
-' @local fileCount - Entries the listing returned
-' @local bAllCreated - TRUE when RTMANY was entered and every file was created
-' @local bNamesOk - TRUE when every listed file name is the one made in that slot
-' @local bContent - TRUE when FILE10.TXT read back its name
-
-    utils.startTestGroup(@"Many Files Stress Test")
-
-    ' TARGET: tier 1, silo SD_RT_dirhandle_tests. Moved from SD_RT_directory_tests; the read of
-    ' FILE15.TXT, past the directory's first sector, stands for the read half of the directory
-    ' suite's recycled-cluster test, whose files spanned sectors the same way.
-    utils.startTest(@"Create and list 20 files in one directory")
-    utils.setCheckCountPerTest(8)
-
-    ' (a) Create RTMANY directory
-    sd.changeDirectory(@"/")
-    status := sd.newDirectory(@manyFilesDir)
-    utils.evaluateSubValue(status, @"create RTMANY dir", sd.SUCCESS)
-
-    ' (b) Enter it, then create 20 files FILE01.TXT through FILE20.TXT. A failed cd would
-    ' put them in the root, where nothing removes them.
-    status := sd.changeDirectory(@manyFilesDir)
-    utils.evaluateSubValue(status, @"changeDirectory(RTMANY)", sd.SUCCESS)
-    bAllCreated := (status == sd.SUCCESS)
-    if bAllCreated
-        repeat idx from 1 to 20
-            buildFileName(idx)
-            handle := sd.createFileNew(@genFileName)
-            if handle >= 0
-                sd.writeHandle(handle, @genFileName, strsize(@genFileName))
-                sd.closeFileHandle(handle)
-            else
-                debug(zstr_(@rCreateFailedFil), "E", udec_(idx))
-                bAllCreated := false
-                quit
-    utils.evaluateSubBool(bAllCreated, @"create 20 files", true)
-
-    ' (c) Count entries via readDirectory - expect 22 (20 files + . + ..) - and compare each
-    ' listed file with the name it was made under: entries 2 to 21 are FILE01 to FILE20
-    fileCount := 0
-    bNamesOk := true
-    idx := 0
-    repeat
-        pEntry := sd.readDirectory(idx)
-        if pEntry == 0
-            quit
-        if idx >= 2
-            buildFileName(idx - 1)
-            if NOT strcomp(sd.fileName(), @genFileName)
-                bNamesOk := false
-                debug("  entry ", udec_(idx), " is [", zstr_(sd.fileName()), "], made as [", zstr_(@genFileName), "]")
-        fileCount++
-        idx++
-    debug(zstr_(@rDirEntryCount), " ", udec_(fileCount))
-    utils.evaluateSubValue(fileCount, @"count == 22 (20+.+..)", 22)
-    utils.evaluateSubBool(bNamesOk, @"entries 2 to 21 are FILE01.TXT to FILE20.TXT in the order they were made", true)
-
-    ' (d) Verify sample file is readable (FILE10.TXT)
-    buildFileName(10)
-    handle := sd.openFileRead(@genFileName)
-    bContent := false
-    if handle >= 0
-        bContent := readBack(handle, @genFileName, strsize(@genFileName))
-    else
-        debug(zstr_(@rOpenFile10Failed), " ", sdec_(handle))
-    ' Each file holds its own name, written with strsize: FILE10.TXT reads back as itself
-    utils.evaluateSubBool(bContent, @"FILE10.TXT reads back what was written", true)
-
-    ' FILE15.TXT is the directory's 17th entry after . and .., the first of its second sector, so
-    ' a file on the far side of the sector boundary is found and read too
-    buildFileName(15)
-    handle := sd.openFileRead(@genFileName)
-    bContent := false
-    if handle >= 0
-        bContent := readBack(handle, @genFileName, strsize(@genFileName))
-    utils.evaluateSubBool(bContent, @"FILE15.TXT, in the directory's second sector, reads back what was written", true)
-
-    ' (e) Clean up: delete all 20 files and remove directory
-    repeat idx from 1 to 20
-        buildFileName(idx)
-        sd.deleteFile(@genFileName)
-    sd.changeDirectory(@"/")
-    sd.deleteFile(@manyFilesDir)
-    ' Verify directory was removed
-    status := sd.changeDirectory(@manyFilesDir)
-    utils.evaluateSubValue(status, @"RTMANY removed (no such name)", sd.E_FILE_NOT_FOUND)
-    sd.changeDirectory(@"/")
-
-    utils.showSubTestResults()
 
 PRI buildFileName(fileNum) | tensDigit, onesDigit
 ' Build filename "FILEnn.TXT" in genFileName buffer
@@ -926,114 +715,6 @@ PRI sfnMatches(pEntry, pName) : bMatch | idx
             bMatch := false
             quit
 
-PRI runZeroClusterDirGroup() | handle, status, bRootMade, bParMade, bDirMade, parSec, dirOfs, savedHi, savedLo, bWritten, bPatched, digestBefore, digestAfter, bOk
-' One test group: only a ".." entry holds cluster 0 (it means the root). A directory entry of any
-' other name that names cluster 0 is not the root: openDirectory() of it must not reach the
-' root. The entry of a directory ZCDIR, made inside the first-level directory ZCPAR, is patched
-' raw to name cluster 0; openDirectory() of it must return E_BAD_CHAIN and leave the root as it
-' was, by a digest of the root's first cluster read raw before and after. The patch is undone raw
-' before ZCDIR is deleted, so its cluster is freed. changeDirectory() and createFileNew() through
-' such an entry are the directory silo's, and openFileRead() of a path through one the file-read
-' silo's (SD_RT_read_write_tests).
-'
-' TARGET: tier 1, silo SD_RT_dirhandle_tests (openDirectory()). Moved from
-' SD_RT_directory_tests.
-'
-' @local handle - File handle
-' @local status - Most recent driver return code
-' @local bRootMade - ZCROOT.TXT was created in the root
-' @local bParMade - ZCPAR was created
-' @local bDirMade - ZCDIR was created inside ZCPAR
-' @local parSec - ZCPAR's first sector
-' @local dirOfs - Byte offset of ZCDIR's entry in ZCPAR's first sector
-' @local savedHi - ZCDIR's first-cluster high word as found
-' @local savedLo - ZCDIR's first-cluster low word as found
-' @local bWritten - The patched sector was written, whether or not it read back as patched
-' @local bPatched - The entry was patched and reads back with cluster 0
-' @local digestBefore - Digest of the root's first cluster before the refused calls; -1 when unreadable
-' @local digestAfter - The same digest after them
-' @local bOk - A step succeeded
-
-    utils.startTestGroup(@"A directory entry that names cluster 0 is not the root")
-    sd.changeDirectory(@"/")
-    sd.deleteFile(@zcNewName)
-    sd.deleteFile(@zcRootFile)
-    if sd.changeDirectory(@zcParName) == sd.SUCCESS
-        sd.deleteFile(@zcDirName)
-        sd.changeDirectory(@"/")
-    sd.deleteFile(@zcParName)
-
-    handle := sd.createFileNew(@zcRootFile)
-    bRootMade := handle >= 0
-    if bRootMade
-        sd.closeFileHandle(handle)
-    bParMade := sd.newDirectory(@zcParName) == sd.SUCCESS
-    bDirMade := false
-    status := -1
-    if bRootMade AND bParMade
-        status := sd.changeDirectory(@zcParName)
-    if status == sd.SUCCESS
-        bDirMade := sd.newDirectory(@zcDirName) == sd.SUCCESS
-    if utils.requireSetup(bDirMade, @"SETUP: ZCROOT.TXT in the root, ZCDIR made inside ZCPAR")
-        parSec := sd.debugGetDirSec()
-        utils.startTest(@"A directory entry with cluster 0 is refused with E_BAD_CHAIN by openDirectory(), and the root is not touched")
-        utils.setCheckCountPerTest(5)
-        utils.initGuard(@dirSectorBuf_guard)
-        bWritten := false
-        bPatched := false
-        dirOfs := findEntryOffset(parSec, @sfnZcDir)
-        if dirOfs >= 0
-            savedHi := WORD[@dirSectorBuf + dirOfs + sd.DE_CLUS_HI_OFFSET]
-            savedLo := WORD[@dirSectorBuf + dirOfs + sd.DE_CLUS_LO_OFFSET]
-            WORD[@dirSectorBuf + dirOfs + sd.DE_CLUS_HI_OFFSET] := 0
-            WORD[@dirSectorBuf + dirOfs + sd.DE_CLUS_LO_OFFSET] := 0
-            if writeDataSector(parSec, @dirSectorBuf) == sd.SUCCESS
-                bWritten := true                                ' the undo below runs on this, not on the read-back
-                sd.setTestInvalidateCaches()                    ' the patched entry must be re-read from the card
-                if findEntryOffset(parSec, @sfnZcDir) == dirOfs
-                    bPatched := WORD[@dirSectorBuf + dirOfs + sd.DE_CLUS_HI_OFFSET] == 0 AND WORD[@dirSectorBuf + dirOfs + sd.DE_CLUS_LO_OFFSET] == 0
-        utils.evaluateSubBool(bPatched, @"ZCDIR's entry names cluster 0 (raw patch, read back)", true)
-        digestBefore := clusterDigest(bpbRootSec, bpbSecPerClus)
-
-        ' This walked into the root before
-        status := sd.openDirectory(@zcDirName)
-        if status >= 0
-            sd.closeDirectoryHandle(status)
-        utils.evaluateSubValue(status, @"openDirectory(ZCDIR) is refused", sd.E_BAD_CHAIN)
-
-        ' The root: its own file is there
-        sd.changeDirectory(@"/")
-        handle := sd.openFileRead(@zcRootFile)
-        bOk := handle >= 0
-        if bOk
-            sd.closeFileHandle(handle)
-        utils.evaluateSubBool(bOk, @"ZCROOT.TXT opens from the root", true)
-        digestAfter := clusterDigest(bpbRootSec, bpbSecPerClus)
-        debug(zstr_(@rRootDigestBefore), " ", uhex_long_(digestBefore), ", after ", uhex_long_(digestAfter))
-        utils.evaluateSubBool(digestBefore <> -1 AND digestAfter == digestBefore, @"the root's first cluster is byte for byte as before the refused calls (raw)", true)
-
-        ' Undo the patch raw, then delete through the driver so ZCDIR's cluster is freed. The undo
-        ' runs whenever the patched sector was written, even if it did not read back as patched.
-        bOk := false
-        if bWritten AND sd.changeDirectory(@zcParName) == sd.SUCCESS
-            dirOfs := findEntryOffset(parSec, @sfnZcDir)
-            if dirOfs >= 0
-                WORD[@dirSectorBuf + dirOfs + sd.DE_CLUS_HI_OFFSET] := savedHi
-                WORD[@dirSectorBuf + dirOfs + sd.DE_CLUS_LO_OFFSET] := savedLo
-                if writeDataSector(parSec, @dirSectorBuf) == sd.SUCCESS
-                    sd.setTestInvalidateCaches()
-                    bOk := sd.deleteFile(@zcDirName) == sd.SUCCESS
-        utils.evaluateSubBool(bOk, @"the entry restored raw, ZCDIR deleted through the driver", true)
-        utils.checkGuard(@dirSectorBuf_guard, @"dirSectorBuf guard")
-        utils.showSubTestResults()
-
-    sd.changeDirectory(@"/")
-    sd.deleteFile(@zcNewName)
-    sd.deleteFile(@zcRootFile)
-    if sd.changeDirectory(@zcParName) == sd.SUCCESS
-        sd.deleteFile(@zcDirName)                       ' only when the restore above did not run
-        sd.changeDirectory(@"/")
-    sd.deleteFile(@zcParName)
 
 PRI countNamedEntries(pName) : nameCnt | idx, pEntry
 ' Count the entries of the working directory that carry a name.
@@ -1829,137 +1510,6 @@ PRI rawDeleteRootFakes(rootSec, secPerClus) | sctrIdx, slotOfs, bChanged
                     bChanged := true
             if bChanged
                 rawWriteGuarded(rootSec + sctrIdx, @dirSectorBuf, bpbRootSec, bpbRootSec + bpbSecPerClus)
-
-PRI runEndMarkerGroup() | dirSec, bMade, bPlanted, handle, pEntry, listed, bListed, bSame
-' One test group over two directories made for it (fatgen103: an entry whose first byte is
-' 0x00 is free and "all the entries following the current entry are free"; a directory's search
-' ends at it).
-'
-' ENDDIR: a live-looking short entry is planted raw two slots after the "..", with $00 entries
-' between. A lookup by name does not find it (open and delete both answer E_FILE_NOT_FOUND),
-' neither listing call returns it, the raw entry is as planted afterwards, and the directory
-' counts as empty: deleting it succeeds.
-'
-' RESDIR: an orphan long-name entry (its checksum is not the short name's) sits directly before
-' a deleted short entry, and a create takes that deleted slot. The new short entry holds its own
-' name, both listing calls return that name and no other, and the long-name entry before it is
-' byte for byte as planted: it is not paired with the new entry, its text is not taken for the
-' name, and it is not rewritten.
-'
-' TARGET: tier 1, silo SD_RT_dirhandle_tests, for both tests: each ends on what readDirectory()
-' and readDirectoryHandle() list, the latest group they use. Their lookup, delete and create
-' halves are the read, delete and write silos' clauses. Moved from SD_RT_directory_tests.
-'
-' @local dirSec - The group directory's first sector
-' @local bMade - A fixture directory was made and entered
-' @local bPlanted - The planted entries were written
-' @local handle - File handle
-' @local pEntry - Entry pointer from a listing call
-' @local listed - Entries a listing returned
-' @local bListed - A listing returned the created name
-' @local bSame - The long-name entry reads back as planted
-
-    utils.startTestGroup(@"A $00 entry ends a directory, and long-name residue next to a new entry is not its name")
-    sd.changeDirectory(@"/")
-    wipeAndDelete(@endDirName)
-    wipeAndDelete(@resDirName)
-
-    ' ---- ENDDIR ----
-    bMade := (sd.newDirectory(@endDirName) == sd.SUCCESS)
-    if bMade
-        bMade := (sd.changeDirectory(@endDirName) == sd.SUCCESS)
-    ifnot utils.requireSetup(bMade, @"SETUP: ENDDIR created and entered")
-        sd.changeDirectory(@"/")
-        wipeAndDelete(@endDirName)
-        return
-    dirSec := sd.debugGetDirSec()
-
-    utils.startTest(@"An entry planted after a $00 entry is not found, not listed, and not a child of the directory")
-    utils.setCheckCountPerTest(7)
-    buildShort(@sfnEndAfter)
-    bPlanted := plantEntry(dirSec, 4 * sd.DIR_ENTRY_SIZE, @lfEntryBuf)
-    sd.setTestInvalidateCaches()
-    utils.evaluateSubBool(bPlanted, @"AFTERED.TXT planted at slot 4, slots 2 and 3 left $00 (raw)", true)
-    handle := sd.openFileRead(@endAfterName)
-    if handle >= 0
-        sd.closeFileHandle(handle)
-    utils.evaluateSubValue(handle, @"openFileRead() of the planted name", sd.E_FILE_NOT_FOUND)
-    utils.evaluateSubValue(sd.deleteFile(@endAfterName), @"deleteFile() of the planted name", sd.E_FILE_NOT_FOUND)
-    listed := 0
-    repeat
-        pEntry := sd.readDirectory(listed)
-        if pEntry == 0
-            quit
-        listed++
-    utils.evaluateSubValue(listed, @"readDirectory() returns . and .. and nothing after the $00", 2)
-    listed := 0
-    handle := sd.openDirectory(@".")
-    if handle >= 0
-        repeat while sd.readDirectoryHandle(handle) <> 0
-            listed++
-        sd.closeDirectoryHandle(handle)
-    utils.evaluateSubValue(listed, @"readDirectoryHandle() returns . and .. and nothing after the $00", 2)
-    utils.evaluateSubValueHex(slotByte0(dirSec, 4), @"the planted entry's first byte is as planted", "A")
-    sd.changeDirectory(@"/")
-    utils.evaluateSubValue(sd.deleteFile(@endDirName), @"deleteFile() of the directory, whose only entry is past the $00", sd.SUCCESS)
-    utils.showSubTestResults()
-    utils.setCheckCountPerTest(1)
-    wipeAndDelete(@endDirName)
-
-    ' ---- RESDIR ----
-    bMade := (sd.newDirectory(@resDirName) == sd.SUCCESS)
-    if bMade
-        bMade := (sd.changeDirectory(@resDirName) == sd.SUCCESS)
-    ifnot utils.requireSetup(bMade, @"SETUP: RESDIR created and entered")
-        sd.changeDirectory(@"/")
-        wipeAndDelete(@resDirName)
-        return
-    dirSec := sd.debugGetDirSec()
-
-    utils.startTest(@"A create beside orphan long-name entries takes its own short name, lists under it, and leaves the long-name entry as it was")
-    utils.setCheckCountPerTest(6)
-    buildLfn($41, (lfnSum(@sfnResNew) + 1) & $FF)       ' a last entry of a set of one, whose checksum is not RESNEW.TXT's
-    bytemove(@resLfnBefore, @lfEntryBuf, sd.DIR_ENTRY_SIZE)
-    bPlanted := plantEntry(dirSec, 2 * sd.DIR_ENTRY_SIZE, @lfEntryBuf)
-    buildShort(@sfnResOld)
-    BYTE[@lfEntryBuf] := sd.DIR_ENTRY_DELETED
-    bPlanted := plantEntry(dirSec, 3 * sd.DIR_ENTRY_SIZE, @lfEntryBuf) AND bPlanted
-    sd.setTestInvalidateCaches()
-    utils.evaluateSubBool(bPlanted, @"an orphan long-name entry at slot 2 and a deleted short entry at slot 3 planted (raw)", true)
-    handle := sd.createFileNew(@resNewName)
-    utils.evaluateSubBool(handle >= 0, @"createFileNew() succeeds", true)
-    if handle >= 0
-        sd.closeFileHandle(handle)
-    utils.evaluateSubValue(slotHolds(dirSec, 3 * sd.DIR_ENTRY_SIZE, @sfnResNew), @"the new short entry took the deleted slot, right after the long-name entry, under its own name", SLOT_NAMED)
-    bSame := false
-    if sd.readSectorRaw(dirSec, @dirSectorBuf) == sd.SUCCESS
-        bSame := utils.bytesEqual(@dirSectorBuf + 2 * sd.DIR_ENTRY_SIZE, @resLfnBefore, sd.DIR_ENTRY_SIZE)
-    utils.evaluateSubBool(bSame, @"the long-name entry is byte for byte as planted", true)
-    ' One call at a time: fileName() names the entry readDirectory() last returned, so the name
-    ' is read before the next call, and no two driver calls share an expression
-    pEntry := sd.readDirectory(2)
-    bListed := (pEntry <> 0)
-    if bListed
-        bListed := strcomp(sd.fileName(), @resNewName)
-    pEntry := sd.readDirectory(3)
-    bListed := bListed AND (pEntry == 0)
-    utils.evaluateSubBool(bListed, @"readDirectory() returns RESNEW.TXT as its third entry and no fourth", true)
-    listed := 0
-    bListed := false
-    handle := sd.openDirectory(@".")
-    if handle >= 0
-        repeat while sd.readDirectoryHandle(handle) <> 0
-            listed++
-            if strcomp(sd.fileName(), @resNewName)
-                bListed := true
-        sd.closeDirectoryHandle(handle)
-    utils.evaluateSubBool(bListed AND listed == 3, @"readDirectoryHandle() returns ., .. and RESNEW.TXT only", true)
-    utils.showSubTestResults()
-    utils.setCheckCountPerTest(1)
-
-    sd.deleteFile(@resNewName)
-    sd.changeDirectory(@"/")
-    wipeAndDelete(@resDirName)
 
 PRI plantFile(dirSec, slot, pSfn, attr, ntres) : bOk
 ' Plant an empty file's short entry at one slot of a directory, raw, with the given attribute
