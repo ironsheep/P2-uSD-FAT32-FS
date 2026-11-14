@@ -320,7 +320,7 @@ PRI restoreRawSession() : bOk
     endRawSession()
     bOk := utils.requireSetup(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: the card initializes again, unforced, for the tests that follow")
 
-PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDummyCrcCard, bPatternOk, readStatus, failPath, probeCode, probeCodeUnforced, bNoCmdCrcCard, bCmd23Before, seedStatus, bExpectCrcOn, writeStatus, retryDelta, diagToken, matchesNew, matchesSeed, bScratchOk, bSector0Ok, captureStatus, regCaptureStatus, errCode, bCrcBefore, bCrcTarget, bCrcAfterRead, reinitStatus, readBackStatus, matchCount, mismatchCount, retryCount, matchBefore, matchAfter, matchStopped, mismatchStopped, retryStopped, bReinit, stopStatus, cardIdx, expDataCrc, expCmdCrc, expCmd23, bDataCrcKnown, matchInit, bCrcInitState, bTableCrcOn, sizeBefore, sectorIdx, bMbRefOk
+PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDummyCrcCard, bPatternOk, readStatus, failPath, probeCode, probeCodeUnforced, bNoCmdCrcCard, bCmd23Before, seedStatus, bExpectCrcOn, writeStatus, retryDelta, diagToken, matchesNew, matchesSeed, bScratchOk, bSector0Ok, captureStatus, regCaptureStatus, errCode, bCrcBefore, bCrcTarget, bCrcAfterRead, reinitStatus, readBackStatus, matchCount, mismatchCount, retryCount, matchBefore, matchAfter, matchStopped, mismatchStopped, retryStopped, bReinit, stopStatus, cardIdx, expDataCrc, expCmdCrc, expCmd23, bDataCrcKnown, matchInit, bCrcInitState, bTableCrcOn, sizeBefore, sectorIdx, bMbRefOk, wrRung, wrLandedBefore, wrFailedBefore, wrLanded, wrFailed
 '' Main entry point for CRC validation regression tests
 
     debug(" ")
@@ -675,27 +675,45 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
                 sd.setCommandCRCChecking(true)
             utils.evaluateBool(bCrcInitState, @"the init left the card's CRC checking off, as the card table records for this card", false)
         else
-            utils.setCheckCountPerTest(13)
+            utils.setCheckCountPerTest(18)
             utils.evaluateSubBool(bCrcInitState, @"ON: the init left the card's CRC checking on, as the card table says it must", true)
             status := sd.setCommandCRCChecking(true)
             utils.evaluateSubValue(status, @"ON: setCommandCRCChecking(true) is accepted", sd.SUCCESS)
 
-            ' Limb 2: CMD59 ON, ONE corrupted attempt -- the wire error the retry exists for
+            ' Limb 2: CMD59 ON, ONE corrupted attempt -- the wire error the retry exists for.
+            ' The recovery ladder's own record is scored too: the refused block was saved by
+            ' rung 1 or rung 2 (which one is the card's behaviour after a refusal, so either is
+            ' accepted and the rung is printed), it counts as exactly one landed write, and no
+            ' write failed.
+            wrLandedBefore, wrFailedBefore := recoveryTotals()
             errCount, writeStatus, retryDelta, diagToken, matchesNew, matchesSeed, seedStatus := measureWriteCrcLimb(@"CMD59 ON, 1 bad attempt", POS_WCRC_ON_SEED, POS_WCRC_ON_BAD, 1)
+            wrRung, _, _, _, _ := sd.getWriteRecovery()
+            wrLanded, wrFailed := recoveryTotals()
+            debug("  ON, 1 bad attempt: recovery rung ", udec_(wrRung), " (1 = status check, 2 = re-init), landed +", udec_(wrLanded - wrLandedBefore), ", failed +", udec_(wrFailed - wrFailedBefore))
             utils.evaluateSubValue(seedStatus, @"ON, 1 bad attempt: the seed write succeeds", sd.SUCCESS)
             utils.evaluateSubValue(errCount, @"ON, 1 bad attempt: the hook corrupted exactly one attempt", 1)
             utils.evaluateSubValue(writeStatus, @"ON, 1 bad attempt: the re-send landed -- status 0", sd.SUCCESS)
             utils.evaluateSubValue(retryDelta, @"ON, 1 bad attempt: exactly one re-send counted", 1)
             utils.evaluateSubValue(matchesNew, @"ON, 1 bad attempt: the sector holds the block as written", BUFFER_SIZE)
+            utils.evaluateSubBool(wrRung == sd.WR_RUNG_CMD13 OR wrRung == sd.WR_RUNG_REINIT, @"ON, 1 bad attempt: the recovery ladder ran rung 1 or rung 2 (getWriteRecovery)", true)
+            utils.evaluateSubValue(wrLanded - wrLandedBefore, @"ON, 1 bad attempt: the ladder counts exactly one landed write", 1)
+            utils.evaluateSubValue(wrFailed - wrFailedBefore, @"ON, 1 bad attempt: the ladder counts no failed write", 0)
 
-            ' Limb 3: CMD59 ON, EVERY attempt corrupted -- the card's raw refusal, made visible
+            ' Limb 3: CMD59 ON, EVERY attempt corrupted -- the card's raw refusal, made visible.
+            ' The ladder ran and could not save the write: one failed write, none landed.
+            wrLandedBefore, wrFailedBefore := recoveryTotals()
             errCount, writeStatus, retryDelta, diagToken, matchesNew, matchesSeed, seedStatus := measureWriteCrcLimb(@"CMD59 ON, every attempt bad", POS_WCRC_EX_SEED, POS_WCRC_EX_BAD, sd.MAX_WRITE_CRC_RETRIES)
+            wrRung, _, _, _, _ := sd.getWriteRecovery()
+            wrLanded, wrFailed := recoveryTotals()
+            debug("  ON, every attempt bad: recovery rung ", udec_(wrRung), ", landed +", udec_(wrLanded - wrLandedBefore), ", failed +", udec_(wrFailed - wrFailedBefore))
             utils.evaluateSubValue(seedStatus, @"ON, every attempt bad: the seed write succeeds", sd.SUCCESS)
             utils.evaluateSubValue(errCount, @"ON, every attempt bad: the hook corrupted every attempt", sd.MAX_WRITE_CRC_RETRIES)
             utils.evaluateSubValue(writeStatus, @"ON, every attempt bad: reported E_WRITE_REJECTED", sd.E_WRITE_REJECTED)
             utils.evaluateSubValue(diagToken, @"ON, every attempt bad: the card's token is the CRC error ($0B)", sd.DATA_CRC_ERROR)
             utils.evaluateSubValue(retryDelta, @"ON, every attempt bad: MAX_WRITE_CRC_RETRIES - 1 re-sends counted", sd.MAX_WRITE_CRC_RETRIES - 1)
             utils.evaluateSubValue(matchesSeed, @"ON, every attempt bad: the card discarded them all -- the sector kept its seed", BUFFER_SIZE)
+            utils.evaluateSubValue(wrFailed - wrFailedBefore, @"ON, every attempt bad: the ladder counts exactly one failed write", 1)
+            utils.evaluateSubValue(wrLanded - wrLandedBefore, @"ON, every attempt bad: the ladder counts no landed write", 0)
             utils.showSubTestResults()
 
     ' Test 5: Normal write after forced error succeeds. The forced error is armed and consumed by
@@ -1646,6 +1664,21 @@ PRI forcedReadExhaustion(bDummyCrcCard) | mismatchBefore, mismatchAfter, readSta
         ' failed every attempt leaves the zeros the buffer was given
         utils.evaluateSubBool(utils.bytesAreZero(@readBuffer, BUFFER_SIZE), @"the failed read left the caller's buffer as given", true)
     utils.showSubTestResults()
+
+PRI recoveryTotals() : landed, failed | lastRung, cmd13Landed, reinitLanded, reinits
+' The write-recovery ladder's session totals, read from getWriteRecovery(): the writes it saved
+' on either rung, and the writes it could not save. A limb reads them before and after its
+' write and scores the difference, so writes earlier in the session do not matter.
+'
+' @returns landed - Writes the ladder saved: rung 1 plus rung 2
+' @returns failed - Writes the ladder ran on and could not save
+' @local lastRung - The last write's highest rung (not used here)
+' @local cmd13Landed - Writes saved on rung 1
+' @local reinitLanded - Writes saved on rung 2
+' @local reinits - Re-initialisations run (not used here)
+
+  lastRung, cmd13Landed, reinitLanded, failed, reinits := sd.getWriteRecovery()
+  landed := cmd13Landed + reinitLanded
 
 PRI measureWriteCrcLimb(pLimbLabel, seedPos, badPos, badAttempts) : hookFired, writeStatus, retryDelta, diagToken, matchesBad, matchesSeed, seedStatus | retryBefore, diagCode, diagR1, diagSector, readStatus, byteIdx, pVerdict
 ' One limb of test 4: seed the scratch sector, write it again with the data CRC inverted

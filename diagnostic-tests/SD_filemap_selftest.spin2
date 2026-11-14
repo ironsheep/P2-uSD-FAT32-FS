@@ -1,0 +1,718 @@
+'' =================================================================================================
+''
+''   File....... SD_filemap_selftest.spin2
+''   Purpose.... Proves the raw-read oracle isp_rt_filemap on the card seated, before any suite
+''               relies on it: its known answers on a synthetic volume, the card's own records,
+''               and its readings of files and a directory the driver writes here, each held
+''               against what this program wrote
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... 13 NOV 2026
+''
+'' =================================================================================================
+''
+'' A PROBE OF THE INSTRUMENT, NOT A SUITE. It prints one "instrument ok" or "instrument BROKEN"
+'' line, decided by the oracle's known answers alone (selfCheck() and selfCheckLarge()), and one
+'' "card records ok" or "card records FAULT" line for the card's own records (cardCheck()), then
+'' scores the oracle's readings of driver-made fixtures. A reading that disagrees with the
+'' fixture is a fault of the oracle or of the driver, and the log is where the two are told
+'' apart; neither is assumed. What the driver itself claims (FSInfo's count, freeSpace()) is
+'' printed as a labelled reading beside the oracle's and decides nothing.
+''
+'' THE GROUPS, in order:
+''   1. selfCheck() and selfCheckLarge(): every oracle method against synthetic volumes in hub
+''      RAM, refusals and faults included; no card I/O. Each prints its time.
+''   2. cardCheck(): the card's boot record and its backup, FSInfo, FAT[0], the root's chain.
+''   3. a file of three clusters and 700 bytes, written in 300-byte calls with the position
+''      pattern: entry, chain in both FATs, every data byte, a read across a cluster boundary,
+''      the sector of an offset, the free count around the next-free hint.
+''   4. the file deleted: the slot's $E5 and its other bytes, every chain cell free in both FATs,
+''      the free count back to its value before the file.
+''   5. a directory and a file in it: the directory's cluster from its entry, "." and "..",
+''      the cluster zero past its entries, the child found once; a duplicate and a long-name set
+''      planted raw beside it, read back, and removed again.
+''   6. a snapshot around a driver create, write and close: only the sectors that call may touch
+''      change. NOT RUN when the new cluster's FAT sector lies outside the snapshot, or the root
+''      is too large for the table.
+''   7. a timed free count of the whole FAT, with freeSpace() and FSInfo printed beside it.
+''
+'' THE CARD. Any FAT32 card behind an MBR with a few megabytes free; a freshly formatted one is
+'' the intended state. Everything it creates is removed at the end, and the raw plants are
+'' written back as found inside the test that made them. The whole-FAT count can take tens of
+'' seconds on a large FAT: run with -t 240.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' The observer (cog 0) and the probe body (cog 1) print; the driver's worker (cog 2) never does.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin, moved off P63 as every suite moves it.
+     DEBUG_PIN_RX    = 54
+
+     DEBUG_BAUD      = 2_000_000
+
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+#else
+     SD_CS   = 60
+     SD_MOSI = 59
+     SD_MISO = 58
+     SD_SCK  = 61
+#endif
+
+     SUITE_STACK_LONGS = 1024
+
+     CK_WORK_LONGS   = map.SELF_CHECK_WORK_BYTES / 4    ' the scratch the oracle's self-checks need
+     SALT_FILE       = 1                                ' the position pattern's salt for FMSELF.BIN
+     SALT_CHILD      = 2                                ' and for CHILD.TXT
+     SALT_SNAP       = 3                                ' and for FMSNAP.TXT
+     FILE_TAIL       = 700                              ' bytes past the file's three whole clusters
+     WRITE_CHUNK     = 300                              ' bytes per writeHandle() call: calls start mid-sector
+     CHILD_BYTES     = 5
+     SNAP_BYTES      = 10
+     WINDOW_SECTORS  = 8                                ' FAT sectors counted from the next-free hint: 1,024 clusters
+     CELLS_PER_SECTOR = 128
+     SNAP_CAP        = 600                              ' sectors the snapshot can hold: a four-cluster root at 128 sectors per cluster, the window and FSInfo; checked against the card before use
+     CHAIN_MAX       = 8                                ' clusters the file's chain may have
+     ALLOW_MAX       = 8
+     ENTRY_BYTES     = 32
+     ATTR_ARCHIVE    = $20                              ' fatgen103 p.23
+     NAME_DELETED    = $E5
+     CELL_MASK       = $0FFF_FFFF
+     FSI_UNKNOWN     = $FFFF_FFFF                       ' FSInfo's "free count not known"
+
+' Raw access for the oracle and the plants, and the worker-stack check every driver suite builds
+#ifdef __SPINTOOLS__
+#define SD_INCLUDE_RAW
+#elseifdef __FLEXSPIN__
+#define SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_RAW
+#else
+#pragma exportdef SD_INCLUDE_RAW
+#define SD_INCLUDE_STACK_CHECK
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+    map   : "isp_rt_filemap"                    ' the instrument under test
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+DAT { probe cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack: it is isp_stack_check's guard long.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+DAT { buffers }
+
+    ckWork          LONG    0[CK_WORK_LONGS]                ' selfCheck()'s scratch
+    snapTab         LONG    0[3 + 3 * SNAP_CAP]             ' the snapshot table: map.SNAP_HEADER_LONGS + map.SNAP_ENTRY_LONGS * SNAP_CAP
+    chainSaved      LONG    0[CHAIN_MAX]                    ' FMSELF.BIN's clusters, kept before its delete
+    allowList       LONG    0[ALLOW_MAX]                    ' sectors the snapshotted call may change
+    ioBuf           BYTE    0[512]
+    markBefore      BYTE    0[2 * 512]                      ' each FAT's first sector before the snapshotted call
+    entBefore       BYTE    0[ENTRY_BYTES]
+    entAfter        BYTE    0[ENTRY_BYTES]
+    slotSaved       BYTE    0[4 * ENTRY_BYTES]              ' directory slots as found, before a plant
+    lfnSlots        BYTE    0[4 * ENTRY_BYTES]              ' a planted long-name set and its short entry
+
+DAT { names }
+
+    file83          BYTE    "FMSELF  BIN"
+    fileDot         BYTE    "FMSELF.BIN", 0
+    dir83           BYTE    "FMSDIR     "
+    dirDot          BYTE    "FMSDIR", 0
+    child83         BYTE    "CHILD   TXT"
+    childPath       BYTE    "/FMSDIR/CHILD.TXT", 0
+    snap83          BYTE    "FMSNAP  TXT"
+    snapDot         BYTE    "FMSNAP.TXT", 0
+    lfnShort83      BYTE    "FMSELF~1TXT"
+    longName        BYTE    "FMSelf Long Name.txt", 0
+    longNameOther   BYTE    "fmself LONG name.TXT", 0       ' the same name in other cases
+
+DAT { state shared between the groups }
+
+    clusBytes       LONG    0
+    fileBytes       LONG    0
+    fileClus        LONG    0                               ' FMSELF.BIN's first cluster
+    fileLength      LONG    0                               ' clusters in its chain
+    fileSec         LONG    0                               ' its entry's sector
+    fileOfs         LONG    0                               ' and offset
+    winFirst        LONG    0                               ' the counted window's first cluster
+    winLast         LONG    0                               ' and last
+    winFreeBefore   LONG    0                               ' free clusters in it before the file
+    fsFreeBefore    LONG    0                               ' FSInfo's free count before the file
+    bInWindow       LONG    FALSE                           ' every cluster of the file lies in the window
+    bFileMade       LONG    FALSE
+
+PUB go() | suiteCog
+'' Probe entry point: cog 0 launches the body on cog 1, watches it, prints the totals and
+'' END_SESSION, exactly as a suite does.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody() | status
+' Runs on cog 1. It ends the driver session as every suite does, and sets the done flag.
+'
+' @local status - unmount()'s status
+
+    runTests()
+    status := sd.unmount()
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
+    suite_done := 1
+
+PRI runTests() | status
+' The groups, in the order the header lists them.
+'
+' @local status - mount()'s status
+
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount()")
+        return
+
+    utils.startTest(@"Driver worker runs on its mapped cog")
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+    knownAnswers()
+    if utils.requireSetup(map.loadVolume() == sd.SUCCESS, @"SETUP: the oracle loads the card's geometry")
+        clusBytes := map.clusterBytes()
+        debug("  card: ", udec_(map.secPerClus()), " sectors per cluster, ", udec_(map.clusterCount()), " clusters, ", udec_(map.fatCount()), " FATs of ", udec_(map.sectorsPerFat()), " sectors, root cluster ", udec_(map.rootCluster()))
+        fileGroup()
+        deleteGroup()
+        directoryGroup()
+        snapshotGroup()
+        wholeCountGroup()
+        cleanup()
+
+PRI knownAnswers() | mask, largeMask, startMs
+' Groups 1 and 2: the instrument's own known answers, printed as one instrument verdict, then
+' the card's records, printed as one card verdict, each with the time it took.
+'
+' @local mask - selfCheck()'s failing groups, then cardCheck()'s failing checks
+' @local largeMask - selfCheckLarge()'s failing groups
+' @local startMs - When a check started
+
+    utils.startTestGroup(@"The oracle's known answers")
+
+    utils.startTest(@"selfCheck(): every oracle method gives the answer worked out for the synthetic volume and its damaged variants")
+    startMs := getms()
+    mask := map.selfCheck(@ckWork)
+    debug("  selfCheck() took ", udec_(getms() - startMs), " ms")
+    utils.evaluateSingleValueHex(mask, @"failing check groups", 0)
+
+    utils.startTest(@"selfCheckLarge(): the file-data and chain methods give the answers worked out at and above 2 GiB")
+    startMs := getms()
+    largeMask := map.selfCheckLarge(@ckWork)
+    debug("  selfCheckLarge() took ", udec_(getms() - startMs), " ms")
+    utils.evaluateSingleValueHex(largeMask, @"failing check groups", 0)
+
+    mask |= largeMask
+    if mask == 0
+        debug("  instrument ok")
+    else
+        debug("  instrument BROKEN: ", zstr_(map.selfCheckName(mask)), " (mask ", uhex_(mask), ")")
+
+    utils.startTest(@"cardCheck(): the card's boot record and backup, FSInfo, FAT[0] and root chain agree")
+    startMs := getms()
+    mask := map.cardCheck()
+    debug("  cardCheck() took ", udec_(getms() - startMs), " ms")
+    if mask == 0
+        debug("  card records ok")
+    else
+        debug("  card records FAULT: ", zstr_(map.cardCheckName(mask)), " (mask ", uhex_(mask), ")")
+    utils.evaluateSingleValueHex(mask, @"failing card checks", 0)
+
+    utils.startTest(@"The oracle's sectors per cluster, read from the BPB, equal the driver's")
+    utils.evaluateSingleValue(map.secPerClus(), @"secPerClus()", sd.sectorsPerCluster())
+
+PRI fileGroup() | status, handle, pos, chunk, written, hint, length, lastCell, bad, got, clus, sector, sector2, idx, freeAfter, fsFreeAfter
+' Group 3: FMSELF.BIN, written by the driver with the position pattern, read back by the oracle.
+'
+' @local status - A status
+' @local handle - The write handle
+' @local pos - Bytes written so far
+' @local chunk - This call's length
+' @local written - writeHandle()'s return
+' @local hint - FSInfo's next-free hint
+' @local length - Clusters in the chain
+' @local lastCell - The chain's end mark
+' @local bad - verifyFilePattern()'s answer
+' @local got - Bytes read
+' @local clus - A chain cluster
+' @local sector - A sector
+' @local sector2 - Another
+' @local idx - Chain index
+' @local freeAfter - Free clusters in the window after the file
+' @local fsFreeAfter - FSInfo's count after the file
+
+    fileBytes := 3 * clusBytes + FILE_TAIL
+    status := sd.deleteFile(@fileDot)
+    ifnot utils.requireSetup(status == sd.SUCCESS or status == sd.E_FILE_NOT_FOUND, @"SETUP: no FMSELF.BIN is left from an earlier run")
+        return
+    ifnot utils.requireSetup(sd.sync() == sd.SUCCESS, @"SETUP: sync() before the free counts are taken")
+        return
+    fsFreeBefore, hint, status := map.fsInfo()
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: FSInfo reads with its signatures")
+        return
+    winFirst := map.FIRST_DATA_CLUSTER
+    if map.isDataCluster(hint)
+        winFirst := hint & !(CELLS_PER_SECTOR - 1)
+    winLast := winFirst + WINDOW_SECTORS * CELLS_PER_SECTOR - 1
+    winFreeBefore, status := map.countFree(winFirst, winLast)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: countFree() over the window from the next-free hint")
+        return
+
+    handle := sd.createFileNew(@fileDot)
+    ifnot utils.requireSetup(handle >= 0, @"SETUP: createFileNew(FMSELF.BIN)")
+        return
+    bFileMade := true
+    pos := 0
+    repeat while pos < fileBytes
+        chunk := WRITE_CHUNK <# (fileBytes - pos)
+        map.patternFill(@ioBuf, chunk, SALT_FILE, pos)
+        written := sd.writeHandle(handle, @ioBuf, chunk)
+        if written <> chunk
+            quit
+        pos += chunk
+    status := sd.closeFileHandle(handle)
+    ifnot utils.requireSetup(pos == fileBytes and status == sd.SUCCESS, @"SETUP: FMSELF.BIN written in 300-byte calls and closed")
+        return
+    ifnot utils.requireSetup(sd.sync() == sd.SUCCESS, @"SETUP: sync() after the file")
+        return
+
+    utils.startTestGroup(@"The oracle against a file the driver wrote")
+
+    utils.startTest(@"findEntry83() finds exactly one FMSELF.BIN in the root; its entry holds the size, the archive bit and a data cluster")
+    utils.setCheckCountPerTest(4)
+    status, fileSec, fileOfs := map.findEntry83(map.ROOT_DIR, @file83)
+    utils.evaluateSubValue(status, @"findEntry83()", sd.SUCCESS)
+    bytefill(@entBefore, 0, ENTRY_BYTES)
+    if status == sd.SUCCESS
+        map.readEntry(fileSec, fileOfs, @entBefore)
+    fileClus := map.entryCluster(@entBefore)
+    utils.evaluateSubValue(map.entrySize(@entBefore), @"DIR_FileSize", fileBytes)
+    utils.evaluateSubBool((map.entryAttr(@entBefore) & ATTR_ARCHIVE) <> 0, @"archive bit set", TRUE)
+    utils.evaluateSubBool(map.isDataCluster(fileClus), @"first cluster is a data cluster", TRUE)
+    utils.showSubTestResults()
+
+    utils.startTest(@"chainWalk(): the chain is ceil(size / cluster bytes) clusters, ends cleanly, FAT2 equal to FAT1 all along")
+    utils.setCheckCountPerTest(2)
+    fileLength, lastCell, status := map.chainWalk(fileClus, CHAIN_MAX, map.CHECK_FAT2)
+    utils.evaluateSubValue(status, @"chainWalk()", sd.SUCCESS)
+    utils.evaluateSubValue(fileLength, @"clusters", (fileBytes + clusBytes - 1) / clusBytes)
+    utils.showSubTestResults()
+
+    utils.startTest(@"verifyFilePattern(): every byte of the file, read raw through its chain, is the pattern written")
+    utils.setCheckCountPerTest(2)
+    bad, status := map.verifyFilePattern(fileClus, 0, fileBytes, SALT_FILE)
+    utils.evaluateSubValue(status, @"verifyFilePattern()", sd.SUCCESS)
+    utils.evaluateSubValue(bad, @"first offset that differs (-1 for none)", -1)
+    utils.showSubTestResults()
+
+    utils.startTest(@"readFileBytes() across the first cluster boundary returns the pattern bytes of those offsets")
+    utils.setCheckCountPerTest(3)
+    bytefill(@ioBuf, $A5, WRITE_CHUNK)
+    got, status := map.readFileBytes(fileClus, clusBytes - 150, @ioBuf, WRITE_CHUNK)
+    utils.evaluateSubValue(status, @"readFileBytes()", sd.SUCCESS)
+    utils.evaluateSubValue(got, @"bytes read", WRITE_CHUNK)
+    utils.evaluateSubValue(map.patternCheck(@ioBuf, WRITE_CHUNK, SALT_FILE, clusBytes - 150), @"first byte that differs (-1 for none)", -1)
+    utils.showSubTestResults()
+
+    utils.startTest(@"fileSector() of each cluster's first byte is the first sector of chainCluster() at that index")
+    utils.setCheckCountPerTest(fileLength #> 1)
+    repeat idx from 0 to (fileLength #> 1) - 1
+        clus, status := map.chainCluster(fileClus, idx)
+        sector2 := -1
+        if status == sd.SUCCESS
+            sector, status := map.fileSector(fileClus, idx * clusBytes)
+            sector2 := map.clusterSector(clus)
+        utils.evaluateSubValue(sector, @"fileSector()", sector2)
+    utils.showSubTestResults()
+
+    _, status := map.chainList(fileClus, @chainSaved, CHAIN_MAX)
+    bInWindow := status == sd.SUCCESS
+    if bInWindow
+        repeat idx from 0 to fileLength - 1
+            if chainSaved[idx] +< winFirst or chainSaved[idx] +> winLast
+                bInWindow := false
+
+    utils.startTest(@"countFree(): the free cells of the window from the next-free hint fell by the chain's length")
+    if not bInWindow
+        utils.recordNotRun(@"the file's clusters do not all lie in the counted window")
+    else
+        freeAfter, status := map.countFree(winFirst, winLast)
+        utils.evaluateSingleValue(freeAfter, @"free clusters in the window", winFreeBefore - fileLength)
+
+    ' FSInfo is what the driver's sync() claims: a reading beside the oracle's, never a verdict here
+    fsFreeAfter, hint, status := map.fsInfo()
+    debug("  reading, driver's FSInfo after sync(): status ", sdec_(status), ", free ", udec_(fsFreeBefore), " -> ", udec_(fsFreeAfter), " (the chain took ", udec_(fileLength), "), hint ", udec_(hint))
+
+PRI deleteGroup() | status, idx, cell, bFree, sector, ofs
+' Group 4: FMSELF.BIN deleted by the driver, the delete read raw.
+'
+' @local status - A status
+' @local idx - Chain index
+' @local cell - A FAT cell
+' @local bFree - Every cell read free
+' @local sector - A lookup's sector
+' @local ofs - Its offset
+
+    ifnot bFileMade
+        return
+    ifnot utils.requireSetup(fileLength >= 1 and fileLength <= CHAIN_MAX, @"SETUP: FMSELF.BIN's chain was kept before its delete")
+        return
+    status := sd.deleteFile(@fileDot)
+    bFileMade := status <> sd.SUCCESS
+    ifnot utils.requireSetup(status == sd.SUCCESS and sd.sync() == sd.SUCCESS, @"SETUP: deleteFile(FMSELF.BIN) and sync()")
+        return
+
+    utils.startTestGroup(@"The oracle against a delete the driver made")
+
+    utils.startTest(@"readEntry(): the deleted slot holds $E5 and its other 31 bytes as before")
+    utils.setCheckCountPerTest(3)
+    status := map.readEntry(fileSec, fileOfs, @entAfter)
+    utils.evaluateSubValue(status, @"readEntry()", sd.SUCCESS)
+    utils.evaluateSubValueHex(entAfter[0], @"first byte", NAME_DELETED)
+    utils.evaluateSubBool(utils.bytesEqual(@entAfter + 1, @entBefore + 1, ENTRY_BYTES - 1), @"bytes 1-31 as before", TRUE)
+    utils.showSubTestResults()
+
+    utils.startTest(@"fatCell(): every cell of the deleted chain is free in FAT1 and in FAT2")
+    bFree := true
+    repeat idx from 0 to fileLength - 1
+        cell, status := map.fatCell(0, chainSaved[idx])
+        if status <> sd.SUCCESS or (cell & CELL_MASK) <> 0
+            bFree := false
+        if map.fatCount() > 1
+            cell, status := map.fatCell(1, chainSaved[idx])
+            if status <> sd.SUCCESS or (cell & CELL_MASK) <> 0
+                bFree := false
+    utils.evaluateBool(bFree, @"every cell free", TRUE)
+
+    utils.startTest(@"findEntry83() no longer finds FMSELF.BIN")
+    status, sector, ofs := map.findEntry83(map.ROOT_DIR, @file83)
+    utils.evaluateSingleValue(status, @"findEntry83()", sd.E_FILE_NOT_FOUND)
+
+    utils.startTest(@"countFree(): the window holds as many free cells as before the file")
+    if not bInWindow
+        utils.recordNotRun(@"the file's clusters did not all lie in the counted window")
+    else
+        cell, status := map.countFree(winFirst, winLast)
+        utils.evaluateSingleValue(cell, @"free clusters in the window", winFreeBefore)
+
+PRI directoryGroup() | status, handle, dirClus, dotClus, dotDotClus, first, childSec, childOfs, count, nPieces, sector, ofs, bClear
+' Group 5: FMSDIR and CHILD.TXT made by the driver; a duplicate and a long-name set planted raw
+' beside the child, each written back as found inside its test.
+'
+' @local status - A status
+' @local handle - CHILD.TXT's handle
+' @local dirClus - FMSDIR's cluster, from its entry
+' @local dotClus - Its "."
+' @local dotDotClus - Its ".."
+' @local first - clusterZeroFrom()'s answer
+' @local childSec - CHILD.TXT's entry's sector
+' @local childOfs - Its offset
+' @local count - countEntries83()'s answer
+' @local nPieces - Long-name pieces built
+' @local sector - A lookup's sector
+' @local ofs - Its offset
+' @local bClear - The slots after the child were free before a plant
+
+    sd.deleteFile(@childPath)
+    status := sd.deleteFile(@dirDot)
+    ifnot utils.requireSetup(status == sd.SUCCESS or status == sd.E_FILE_NOT_FOUND, @"SETUP: no FMSDIR is left from an earlier run")
+        return
+    ifnot utils.requireSetup(sd.newDirectory(@dirDot) == sd.SUCCESS, @"SETUP: newDirectory(FMSDIR)")
+        return
+    handle := sd.createFileNew(@childPath)
+    ifnot utils.requireSetup(handle >= 0, @"SETUP: createFileNew(/FMSDIR/CHILD.TXT)")
+        return
+    map.patternFill(@ioBuf, CHILD_BYTES, SALT_CHILD, 0)
+    count := sd.writeHandle(handle, @ioBuf, CHILD_BYTES)
+    status := sd.closeFileHandle(handle)
+    if status == sd.SUCCESS
+        status := sd.sync()
+    ifnot utils.requireSetup(count == CHILD_BYTES and status == sd.SUCCESS, @"SETUP: CHILD.TXT written, closed and synced")
+        return
+
+    utils.startTestGroup(@"The oracle against a directory the driver made")
+
+    utils.startTest(@"dirClusterOf() finds FMSDIR as a directory; dirDots() names its own cluster and the root")
+    utils.setCheckCountPerTest(4)
+    dirClus, status := map.dirClusterOf(map.ROOT_DIR, @dir83)
+    utils.evaluateSubValue(status, @"dirClusterOf()", sd.SUCCESS)
+    dotClus, dotDotClus, status := map.dirDots(dirClus)
+    utils.evaluateSubValue(status, @"dirDots()", sd.SUCCESS)
+    utils.evaluateSubValue(dotClus, @". names", dirClus)
+    utils.evaluateSubValue(dotDotClus, @".. names", 0)
+    utils.showSubTestResults()
+
+    utils.startTest(@"findEntry83() finds CHILD.TXT once in FMSDIR and not in the root; its data is the pattern written")
+    utils.setCheckCountPerTest(4)
+    status, childSec, childOfs := map.findEntry83(dirClus, @child83)
+    utils.evaluateSubValue(status, @"findEntry83() in FMSDIR", sd.SUCCESS)
+    count, status := map.countEntries83(dirClus, @child83)
+    utils.evaluateSubValue(count, @"live CHILD.TXT entries", 1)
+    status, sector, ofs := map.findEntry83(map.ROOT_DIR, @child83)
+    utils.evaluateSubValue(status, @"findEntry83() in the root", sd.E_FILE_NOT_FOUND)
+    map.readEntry(childSec, childOfs, @entAfter)
+    first, status := map.verifyFilePattern(map.entryCluster(@entAfter), 0, CHILD_BYTES, SALT_CHILD)
+    utils.evaluateSubValue(first, @"first child byte that differs (-1 for none)", -1)
+    utils.showSubTestResults()
+
+    utils.startTest(@"clusterZeroFrom(): FMSDIR's cluster is zero after its three entries")
+    first, status := map.clusterZeroFrom(dirClus, 3 * ENTRY_BYTES)
+    utils.evaluateSingleValue(first, @"first non-zero byte (-1 for none)", -1)
+
+    ' The plants go in the slots after the child, in its sector: they must be free and fit
+    bClear := childOfs + 4 * ENTRY_BYTES <= 512
+    if bClear
+        bClear := map.readEntry(childSec, childOfs + ENTRY_BYTES, @slotSaved) == sd.SUCCESS
+        bClear := bClear and utils.bytesAreZero(@slotSaved, ENTRY_BYTES)
+
+    utils.startTest(@"findEntry83() reports a planted second CHILD.TXT as a duplicate, and one entry once it is removed")
+    if not bClear
+        utils.recordNotRun(@"the slot after CHILD.TXT is not a free one in its sector")
+    else
+        utils.setCheckCountPerTest(5)
+        map.readEntry(childSec, childOfs, @entAfter)
+        utils.evaluateSubValue(map.writeSlots(childSec, childOfs + ENTRY_BYTES, @entAfter, 1), @"plant written", sd.SUCCESS)
+        bytefill(@entBefore, 0, ENTRY_BYTES)
+        map.readEntry(childSec, childOfs + ENTRY_BYTES, @entBefore)
+        utils.evaluateSubBool(utils.bytesEqual(@entBefore, @entAfter, ENTRY_BYTES), @"the planted slot reads back as written", TRUE)
+        status, sector, ofs := map.findEntry83(dirClus, @child83)
+        utils.evaluateSubValue(status, @"findEntry83()", map.ORC_DUPLICATE)
+        utils.evaluateSubValue(map.writeSlots(childSec, childOfs + ENTRY_BYTES, @slotSaved, 1), @"slot written back", sd.SUCCESS)
+        count, status := map.countEntries83(dirClus, @child83)
+        utils.evaluateSubValue(count, @"live CHILD.TXT entries after", 1)
+        utils.showSubTestResults()
+
+    utils.startTest(@"findEntryLong() finds a planted long-name set in other cases, at its short entry; not once removed")
+    if not bClear
+        utils.recordNotRun(@"the three slots after CHILD.TXT are not free ones in its sector")
+    else
+        bClear := map.readEntry(childSec, childOfs + 2 * ENTRY_BYTES, @slotSaved + ENTRY_BYTES) == sd.SUCCESS
+        bClear := bClear and map.readEntry(childSec, childOfs + 3 * ENTRY_BYTES, @slotSaved + 2 * ENTRY_BYTES) == sd.SUCCESS
+        bClear := bClear and utils.bytesAreZero(@slotSaved, 3 * ENTRY_BYTES)
+        nPieces := map.buildLfnSet(@lfnSlots, @longName, @lfnShort83)
+        if not bClear or nPieces <> 2
+            utils.recordNotRun(@"the three slots after CHILD.TXT are not free ones in its sector")
+        else
+            utils.setCheckCountPerTest(5)
+            map.buildShortEntry(@lfnSlots + nPieces * ENTRY_BYTES, @lfnShort83, ATTR_ARCHIVE, 0, 0)
+            utils.evaluateSubValue(map.writeSlots(childSec, childOfs + ENTRY_BYTES, @lfnSlots, nPieces + 1), @"plant written", sd.SUCCESS)
+            status, sector, ofs := map.findEntryLong(dirClus, @longNameOther)
+            utils.evaluateSubValue(status, @"findEntryLong()", sd.SUCCESS)
+            utils.evaluateSubValue(ofs, @"short entry's offset", childOfs + (nPieces + 1) * ENTRY_BYTES)
+            utils.evaluateSubValue(map.writeSlots(childSec, childOfs + ENTRY_BYTES, @slotSaved, nPieces + 1), @"slots written back", sd.SUCCESS)
+            status, sector, ofs := map.findEntryLong(dirClus, @longName)
+            utils.evaluateSubValue(status, @"findEntryLong() after", sd.E_FILE_NOT_FOUND)
+            utils.showSubTestResults()
+
+PRI snapshotGroup() | status, hint, handle, clus, entSec, entOfs, nChanged, nBad, firstBad, nAllow, rootLength, need, fatSec1, written, changed, diffOfs
+' Group 6: a snapshot of the root, the FAT window, FSInfo and the hint's cluster, around a
+' driver create, write and close of FMSNAP.TXT.
+'
+' @local status - A status
+' @local hint - FSInfo's next-free hint
+' @local handle - FMSNAP.TXT's handle
+' @local clus - Its first cluster
+' @local entSec - Its entry's sector
+' @local entOfs - Its offset
+' @local nChanged - Sectors that changed
+' @local nBad - Changes the call was not allowed
+' @local firstBad - The first of them
+' @local nAllow - Entries of allowList
+' @local rootLength - Clusters in the root's chain
+' @local need - Rows the snapshot needs
+' @local fatSec1 - The FAT1 sector holding the new file's cell
+' @local written - writeHandle()'s count
+' @local changed - snapChanged()'s answer
+' @local diffOfs - fatMarkSectorSame()'s answer
+
+    status := sd.deleteFile(@snapDot)
+    ifnot utils.requireSetup((status == sd.SUCCESS or status == sd.E_FILE_NOT_FOUND) and sd.sync() == sd.SUCCESS, @"SETUP: no FMSNAP.TXT is left, and sync()")
+        return
+    _, hint, status := map.fsInfo()
+    rootLength, _, status := map.chainWalk(map.rootCluster(), 0, 0)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: the root's chain walks cleanly")
+        return
+    need := rootLength * map.secPerClus() + map.fatCount() * ((winLast >> 7) - (winFirst >> 7) + 1) + 1 + map.secPerClus()
+    if need > SNAP_CAP
+        utils.startTest(@"snapUnexpected(): only the sectors a create, write and close may touch changed")
+        utils.recordNotRun(@"the root and the window need more snapshot rows than the table holds")
+        return
+    status := map.fatMarkSectorRead(0, @markBefore)
+    if status == sd.SUCCESS and map.fatCount() > 1
+        status := map.fatMarkSectorRead(1, @markBefore + 512)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: each FAT's first sector read before the create")
+        return
+    map.snapInit(@snapTab, SNAP_CAP)
+    status := map.snapAddDirectory(@snapTab, map.ROOT_DIR)
+    if status == sd.SUCCESS
+        status := map.snapAddFat(@snapTab, winFirst, winLast <# map.lastCluster())
+    if status == sd.SUCCESS
+        status := map.snapAdd(@snapTab, map.fsInfoSector(), 1)
+    if status == sd.SUCCESS and map.isDataCluster(hint)
+        status := map.snapAddCluster(@snapTab, hint)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: the snapshot holds the root, the FAT window, FSInfo and the hint's cluster")
+        return
+
+    handle := sd.createFileNew(@snapDot)
+    status := handle
+    if handle >= 0
+        map.patternFill(@ioBuf, SNAP_BYTES, SALT_SNAP, 0)
+        written := sd.writeHandle(handle, @ioBuf, SNAP_BYTES)
+        status := sd.closeFileHandle(handle)
+        if status == sd.SUCCESS
+            status := sd.sync()                             ' the oracle reads the card: everything the call wrote must be on it
+    ifnot utils.requireSetup(handle >= 0 and written == SNAP_BYTES and status == sd.SUCCESS, @"SETUP: FMSNAP.TXT created, written, closed and synced")
+        return
+    nChanged, status := map.snapRecheck(@snapTab)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: the snapshot read again")
+        return
+
+    utils.startTestGroup(@"The oracle's snapshot against a driver create, write and close")
+
+    utils.startTest(@"snapUnexpected(): only the entry's sector, its cluster's FAT sectors, its data sector and FSInfo changed")
+    status, entSec, entOfs := map.findEntry83(map.ROOT_DIR, @snap83)
+    map.readEntry(entSec, entOfs, @entAfter)
+    clus := map.entryCluster(@entAfter)
+    ' The driver said the create, the write and the close succeeded: the entry must be there and
+    ' name a data cluster. Only a cluster whose FAT sector the window missed is a NOT RUN
+    if status <> sd.SUCCESS or not map.isDataCluster(clus)
+        utils.setCheckCountPerTest(2)
+        utils.evaluateSubValue(status, @"findEntry83(FMSNAP.TXT)", sd.SUCCESS)
+        utils.evaluateSubBool(map.isDataCluster(clus), @"its first cluster is a data cluster", TRUE)
+        utils.showSubTestResults()
+        return
+    fatSec1 := map.fatStart(0) + clus >> 7
+    status, changed := map.snapChanged(@snapTab, fatSec1)
+    if status == map.ORC_SNAP_NOT_HELD
+        utils.recordNotRun(@"the new file's FAT sector lies outside the snapshot window")
+        return
+    utils.setCheckCountPerTest(6)
+    nAllow := 0
+    allowList[nAllow++] := entSec
+    allowList[nAllow++] := map.fsInfoSector()
+    allowList[nAllow++] := fatSec1
+    if map.fatCount() > 1
+        allowList[nAllow++] := map.fatStart(1) + clus >> 7
+    allowList[nAllow++] := map.clusterSector(clus)
+    nAllow := map.addVolumeMarkSectors(@allowList, nAllow, ALLOW_MAX)
+    status, nBad, firstBad := map.snapUnexpected(@snapTab, @allowList, nAllow)
+    debug("  snapshot: ", udec_(nChanged), " sectors changed, ", sdec_(nBad), " not allowed (first ", sdec_(firstBad), ")")
+    utils.evaluateSubValue(status, @"snapUnexpected() status", sd.SUCCESS)
+    utils.evaluateSubValue(nBad, @"changes not allowed", 0)
+    status, changed := map.snapChanged(@snapTab, entSec)
+    utils.evaluateSubBool(status == sd.SUCCESS and changed == 1, @"entry's sector changed", TRUE)
+    status, changed := map.snapChanged(@snapTab, fatSec1)
+    utils.evaluateSubBool(status == sd.SUCCESS and changed == 1, @"FAT1 sector of its cluster changed", TRUE)
+    ' The volume-mark sectors were allowed whole: their other cells must still be as before
+    diffOfs, status := map.fatMarkSectorSame(0, @markBefore)
+    utils.evaluateSubBool(status == sd.SUCCESS and (diffOfs == -1 or fatSec1 == map.fatStart(0)), @"FAT1's first sector unchanged but FAT[1] (or it holds the new cell)", TRUE)
+    diffOfs := -1
+    status := sd.SUCCESS
+    if map.fatCount() > 1
+        diffOfs, status := map.fatMarkSectorSame(1, @markBefore + 512)
+    utils.evaluateSubBool(status == sd.SUCCESS and (diffOfs == -1 or fatSec1 == map.fatStart(0)), @"FAT2's first sector unchanged but FAT[1] (or it holds the new cell)", TRUE)
+    utils.showSubTestResults()
+
+PRI wholeCountGroup() | status, freeCount, hint, fsFree, startMs, countMs, freeSectors, driverMs
+' Group 7: the whole FAT counted raw and timed. The driver's freeSpace() and FSInfo after sync()
+' are printed beside it as readings: what the driver claims decides nothing here.
+'
+' @local status - A status
+' @local freeCount - The oracle's count
+' @local hint - FSInfo's hint
+' @local fsFree - FSInfo's count
+' @local startMs - When a count started
+' @local countMs - How long the oracle's took
+' @local freeSectors - freeSpace()'s answer
+' @local driverMs - How long freeSpace() took
+
+    ifnot utils.requireSetup(sd.sync() == sd.SUCCESS, @"SETUP: sync() before the whole-FAT count")
+        return
+    fsFree, hint, status := map.fsInfo()
+
+    utils.startTestGroup(@"The oracle's whole-FAT free count")
+
+    utils.startTest(@"countFree() reads every FAT1 sector of the volume")
+    startMs := getms()
+    freeCount, status := map.countFree(0, map.lastCluster())
+    countMs := getms() - startMs
+    startMs := getms()
+    freeSectors := sd.freeSpace()
+    driverMs := getms() - startMs
+    debug("  whole-FAT count: ", udec_(freeCount), " free clusters in ", udec_(countMs), " ms")
+    debug("  reading, driver's freeSpace(): ", udec_(freeSectors +/ map.secPerClus()), " free clusters in ", udec_(driverMs), " ms; FSInfo after sync(): ", udec_(fsFree), " (", sdec_(status), ")")
+    utils.evaluateSingleValue(status, @"countFree()", sd.SUCCESS)
+
+PRI cleanup() | status, bOk
+' Remove what the groups made, scored once as clean-up.
+'
+' @local status - A delete's status
+' @local bOk - Every delete left its name absent
+
+    bOk := true
+    status := sd.deleteFile(@snapDot)
+    bOk := bOk and (status == sd.SUCCESS or status == sd.E_FILE_NOT_FOUND)
+    status := sd.deleteFile(@childPath)
+    bOk := bOk and (status == sd.SUCCESS or status == sd.E_FILE_NOT_FOUND)
+    status := sd.deleteFile(@dirDot)
+    bOk := bOk and (status == sd.SUCCESS or status == sd.E_FILE_NOT_FOUND)
+    if bFileMade
+        status := sd.deleteFile(@fileDot)
+        bOk := bOk and (status == sd.SUCCESS or status == sd.E_FILE_NOT_FOUND)
+    utils.startTest(@"CLEAN-UP: FMSNAP.TXT, CHILD.TXT, FMSDIR and FMSELF.BIN are removed, and sync() lands")
+    utils.evaluateBool(bOk and sd.sync() == sd.SUCCESS, @"every delete and the sync", TRUE)
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}
