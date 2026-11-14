@@ -324,6 +324,8 @@ CON
      CAP_ROOM        = 100                              ' the planted size is this far below the cap
      CAP_ASK         = 200                              ' the write at that size that would pass it
      CAP_CASES       = 3                                ' the opens: a write that passes the cap, one that ends on it, an open at it
+     CAP_RUN_SECTORS = 8                                ' FAT sectors the chain is planted, checked and put back in one transfer
+     CAP_RUN_LONGS   = CAP_RUN_SECTORS * SECTOR_LONGS
 
      ' Card failures inside a sync, a close and an idle flush
      FAIL_BYTES      = 100                              ' the bytes written before the failing sync, close or idle flush
@@ -461,7 +463,18 @@ DAT { the before-state of the test running, and its verdict }
 
     ' The cap test's last sector of the cluster as found, and the planted entry fields' test copy
     capBefore       LONG    0[SECTOR_LONGS]
-    fieldsWant      LONG    0[ENTRY_BYTES / 4]
+
+    ' The cap test's planted chain: FWCAP.BIN's first cluster links over one free cluster to a run
+    ' of cells, each linking to the next, ending in an end-of-chain mark, in both FATs
+    capLastClus     LONG    0                               ' the chain's last cluster
+    capChainLen     LONG    0                               ' the chain's clusters, the first included
+    capRunFirst     LONG    0                               ' the run's first cluster
+    capRunArmed     LONG    FALSE                           ' the run may be (part) planted: the restore zeroes its cells
+    capLastSaved    LONG    FALSE                           ' capLastSave holds the chain's last sector as found
+    capLastSave     LONG    0[SECTOR_LONGS]                 ' the chain's last sector as found
+    capFsiSave      LONG    0[SECTOR_LONGS]                 ' the FSInfo sector as the group found it
+    capRunBuf       LONG    0[CAP_RUN_LONGS]                ' one transfer of FAT sectors
+    fieldsWant     LONG    0[ENTRY_BYTES / 4]
 
     ' The three cells the nibble test plants, and their values as found, FAT1 then FAT2
     nibClus         LONG    0[NIB_CELLS]
@@ -3610,23 +3623,37 @@ PRI closeEntryFailTest() | pName, pSfn, salt, newClus, handle, status, entSec, e
     judgeAndScore(F_FCLOSE2, FAIL_BYTES, newClus, newClus, newClus)
     utils.showSubTestResults()
 
-PRI capTests() | bFixture, entSec, entOfs, clus, bPlanted, caseIdx, bRestored
+PRI capTests() | bFixture, entSec, entOfs, clus, pWhy, bFree, status, bSaved, bPlanted, caseIdx, bRestored
 ' A file stops at MAX_FILE_SIZE. Reaching the cap by writing takes a 4 GB chain, so the file is
-' built raw instead: FWCAP.BIN, one sector in one cluster, has that cluster's cell made to link
-' to itself in both FATs. The open's chain walk then ends on that cluster whatever the size, and
-' the bytes land in the cluster's last sector (the cap and the size below it are both in the
-' last sector of any cluster size). Three cases, each with the size planted again: a write that
-' would pass the cap, a write that ends exactly on it, and an open at it. The open walks
-' (size - 1) / cluster bytes links, about 8.4 million at 512-byte clusters, so each open's time
-' is printed. The cell and the entry are put back after the last verdict.
+' built raw instead: FWCAP.BIN, one sector in one cluster, is given a legal chain as long as a
+' file of MAX_FILE_SIZE bytes needs, (MAX_FILE_SIZE - 1) / cluster bytes + 1 clusters, ending in
+' an end-of-chain mark, in both FATs. Its first cluster links over one free cluster to a run of
+' consecutive clusters, each linking to the next: the free cluster keeps the next cluster the
+' allocator takes right after the file's, where a test's before-state looks for it, and a scan
+' for it does not have to cross the run. The run is planted a transfer of FAT sectors at a time,
+' not a cell at a time, in both FATs: 131,072 clusters at 64 sectors per cluster, 1,048,576 at 8,
+' 8.4 million at 1. The bytes land in the last sector of the chain's last cluster (the cap and the
+' size below it are both in the last sector of any cluster size).
+'
+' Every cluster of the run, and the one left free before it, must read free (all 32 bits 0) in both
+' FATs before anything is written, or the three tests are NOT RUN: the volume has no room, or
+' another file holds a cluster the chain would take. Three cases, each with the size planted
+' again: a write that would pass the cap, a write that ends exactly on it, and an open at it.
+' The open walks the whole chain, so each open's time is printed. After the last verdict the run
+' is zeroed, the first cluster's cell, the entry, the chain's last sector and the FSInfo sector are
+' put back as found, on every path, and read back.
 '
 ' @local bFixture - The file is on the card as written
 ' @local entSec - Its entry's sector
 ' @local entOfs - Its offset
-' @local clus - Its cluster
-' @local bPlanted - The self-link plant read back
+' @local clus - Its first cluster
+' @local pWhy - Why the card cannot run the tests, or 0
+' @local bFree - Every cell the plant takes reads free in both FATs
+' @local status - A step's status
+' @local bSaved - What the restore puts back was read
+' @local bPlanted - The chain was planted and reads back
 ' @local caseIdx - 0: the write past the cap, 1: the write that ends on it, 2: the open at it
-' @local bRestored - unplant()'s answer
+' @local bRestored - The restore's answer
 
     bFixture, entSec, entOfs, clus := makeFile(F_CAP, SECTOR_BYTES)
     ifnot utils.requireSetup(bFixture, @"SETUP: FWCAP.BIN made with one sector of this run's pattern and closed, its entry and bytes confirmed (raw)")
@@ -3634,20 +3661,221 @@ PRI capTests() | bFixture, entSec, entOfs, clus, bPlanted, caseIdx, bRestored
     plantEntSec := entSec
     plantEntOfs := entOfs
     plantClus[0] := clus
-    bPlanted := plant(PLANT_LINK2, clus)
-    ifnot utils.requireSetup(bPlanted, @"SETUP: FWCAP.BIN's cell made to link to itself in both FATs, raw, and read back so")
-        unplant()
+    capChainLen := (sd.MAX_FILE_SIZE - 1) +/ map.clusterBytes() + 1
+    capRunFirst := clus + 2
+    capLastClus := clus + capChainLen
+    capRunArmed := FALSE
+    capLastSaved := FALSE
+    pWhy := 0
+    bSaved := sd.readSectorRaw(map.fsInfoSector(), @capFsiSave) == sd.SUCCESS
+    ifnot utils.requireSetup(bSaved, @"SETUP: the FSInfo sector read raw, to be put back")
         return
-    repeat caseIdx from 0 to CAP_CASES - 1
-        capCase(caseIdx)
-    bRestored := unplant()
-    utils.startTest(@"CLEAN-UP: FWCAP.BIN's cell in both FATs and its entry are put back as found, and read back so (raw)")
-    utils.evaluateBool(bRestored, @"cell and entry restored", TRUE)
+    ifnot map.isDataCluster(capLastClus)
+        pWhy := @"the volume has no room for a chain of the clusters a file of MAX_FILE_SIZE bytes needs, starting at FWCAP.BIN's first cluster"
+    else
+        bSaved := sd.readSectorRaw(lastSectorOf(capLastClus), @capLastSave) == sd.SUCCESS
+        ifnot utils.requireSetup(bSaved, @"SETUP: the chain's last cluster's last sector read raw, to be put back")
+            return
+        capLastSaved := TRUE
+        bFree, status := capRunIsFree(clus + 1, capLastClus)
+        ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: the cells of the clusters the chain takes read in both FATs (raw)")
+            return
+        ifnot bFree
+            pWhy := @"a cluster the chain would take after FWCAP.BIN's first is not free in both FATs"
+    bPlanted := FALSE
+    if pWhy == 0
+        capRunArmed := TRUE
+        bPlanted := plant(PLANT_LINK2, clus + 2) AND capRunWrite(capRunFirst, capLastClus, TRUE)
+        sd.setTestInvalidateCaches()
+        if bPlanted
+            bPlanted := capRunReads()
+        utils.requireSetup(bPlanted, @"SETUP: FWCAP.BIN's cell linked over a free cluster to a run of cells ending in an end-of-chain mark, in both FATs, raw, and read back so")
+    if bPlanted
+        repeat caseIdx from 0 to CAP_CASES - 1
+            capCase(caseIdx)
+    elseif pWhy <> 0
+        repeat caseIdx from 0 to CAP_CASES - 1
+            capStartTest(caseIdx)
+            utils.recordNotRun(pWhy)
+    bRestored := capRestore()
+    utils.startTest(@"CLEAN-UP: the cap test's chain is zeroed, FWCAP.BIN's cell in both FATs, its entry, the chain's last sector and the FSInfo sector are put back as found, and read back so (raw)")
+    utils.evaluateBool(bRestored, @"chain, cell, entry, last sector and FSInfo restored", TRUE)
+
+PRI capStartTest(caseIdx)
+' Open the test of one cap case, which a case that runs and one that is NOT RUN both use.
+'
+' @param caseIdx - 0: the write past the cap, 1: the write that ends on it, 2: the open at it
+
+    case caseIdx
+        0:
+            utils.startTest(@"A write that would pass MAX_FILE_SIZE is cut to the bytes that fit with E_FILE_TOO_LARGE, a write at the cap accepts nothing, and the close reports it; only the bytes that fit changed, and the entry holds MAX_FILE_SIZE (raw)")
+        1:
+            utils.startTest(@"A write that ends exactly at MAX_FILE_SIZE is accepted whole with handleError() SUCCESS, the next byte is refused with E_FILE_TOO_LARGE, and the close reports it; only the bytes written changed on the media, and the entry holds MAX_FILE_SIZE (raw)")
+        other:
+            utils.startTest(@"openFileWrite() of a file of exactly MAX_FILE_SIZE opens, a write of one byte returns E_FILE_TOO_LARGE, and the close reports it; nothing on the media changes but the entry's stamp, and the entry holds MAX_FILE_SIZE (raw)")
+
+PRI lastSectorOf(clus) : sector
+' A cluster's last sector.
+'
+' @param clus - A data cluster
+' @returns sector - Its last sector
+
+    sector := map.clusterSector(clus) + map.secPerClus() - 1
+
+PRI capRunIsFree(firstCell, lastCell) : bFree, status | firstIdx, lastIdx, idx, nSec, copyIdx, cellIdx, clus, bits
+' Whether every cell of a range of clusters is free, all 32 bits 0, in every FAT, read raw a
+' transfer of FAT sectors at a time. The range's first and last transfers hold cells outside it,
+' so only the cells in the range are looked at; every cell of the others is in the range.
+'
+' @param firstCell - The range's first cluster
+' @param lastCell - Its last
+' @returns bFree - TRUE when every cell of the range is 0 in both FATs
+' @returns status - SUCCESS or the failing raw read's code
+' @local firstIdx - The FAT sector (counted from the FAT's start) holding the first cell
+' @local lastIdx - The FAT sector holding the last
+' @local idx - The first FAT sector of the transfer
+' @local nSec - Sectors in it
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+' @local cellIdx - A cell of the transfer
+' @local clus - The cluster whose cell it is
+' @local bits - Every cell of a transfer wholly in the range, or-ed together
+
+    bFree := TRUE
+    status := sd.SUCCESS
+    firstIdx := firstCell >> map.CELL_SHIFT
+    lastIdx := lastCell >> map.CELL_SHIFT
+    repeat copyIdx from 0 to 1
+        idx := firstIdx
+        repeat while idx <= lastIdx
+            nSec := CAP_RUN_SECTORS <# (lastIdx - idx + 1)
+            status := sd.readSectorsRaw(map.fatStart(copyIdx) + idx, nSec, @capRunBuf)
+            if status <> sd.SUCCESS
+                return FALSE, status
+            if idx == firstIdx OR idx + nSec - 1 == lastIdx
+                repeat cellIdx from 0 to nSec * map.CELLS_PER_SECTOR - 1
+                    clus := (idx << map.CELL_SHIFT) + cellIdx
+                    if clus +>= firstCell AND clus +<= lastCell AND capRunBuf[cellIdx] <> 0
+                        return FALSE, sd.SUCCESS
+            else
+                bits := 0
+                repeat cellIdx from 0 to nSec * map.CELLS_PER_SECTOR - 1
+                    bits |= capRunBuf[cellIdx]
+                if bits <> 0
+                    return FALSE, sd.SUCCESS
+            idx += nSec
+
+PRI capRunWrite(firstCell, lastCell, bLink) : bOk | firstIdx, lastIdx, idx, nSec, copyIdx, cellIdx, clus, sector
+' Write the cells of a range of clusters, raw, in every FAT, a transfer of FAT sectors at a time:
+' with bLink each links to the next cluster and the last holds an end-of-chain mark, else each is
+' 0. The range's first and last transfers are read and changed in the range's cells only; the
+' others are built whole and written to both FATs, so the range's cells must have been 0 and the
+' sectors in its middle hold nothing else.
+'
+' @param firstCell - The range's first cluster
+' @param lastCell - Its last
+' @param bLink - TRUE to link the cells, FALSE to zero them
+' @returns bOk - TRUE when every transfer was written
+' @local firstIdx - The FAT sector (counted from the FAT's start) holding the first cell
+' @local lastIdx - The FAT sector holding the last
+' @local idx - The first FAT sector of the transfer
+' @local nSec - Sectors in it
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+' @local cellIdx - A cell of the transfer
+' @local clus - The cluster whose cell it is
+' @local sector - The transfer's first sector in a FAT
+
+    bOk := FALSE
+    firstIdx := firstCell >> map.CELL_SHIFT
+    lastIdx := lastCell >> map.CELL_SHIFT
+    idx := firstIdx
+    repeat while idx <= lastIdx
+        nSec := CAP_RUN_SECTORS <# (lastIdx - idx + 1)
+        if idx == firstIdx OR idx + nSec - 1 == lastIdx
+            repeat copyIdx from 0 to 1
+                sector := map.fatStart(copyIdx) + idx
+                if sd.readSectorsRaw(sector, nSec, @capRunBuf) <> sd.SUCCESS
+                    return
+                repeat cellIdx from 0 to nSec * map.CELLS_PER_SECTOR - 1
+                    clus := (idx << map.CELL_SHIFT) + cellIdx
+                    if clus +>= firstCell AND clus +<= lastCell
+                        if bLink
+                            capRunBuf[cellIdx] := (clus == lastCell) ? map.CELL_MASK : clus + 1
+                        else
+                            capRunBuf[cellIdx] := 0
+                if sd.writeSectorsRaw(sector, nSec, @capRunBuf) <> sd.SUCCESS
+                    return
+        else
+            if bLink
+                repeat cellIdx from 0 to nSec * map.CELLS_PER_SECTOR - 1
+                    capRunBuf[cellIdx] := (idx << map.CELL_SHIFT) + cellIdx + 1
+            else
+                longfill(@capRunBuf, 0, nSec * map.CELLS_PER_SECTOR)
+            repeat copyIdx from 0 to 1
+                if sd.writeSectorsRaw(map.fatStart(copyIdx) + idx, nSec, @capRunBuf) <> sd.SUCCESS
+                    return
+        idx += nSec
+    bOk := TRUE
+
+PRI capRunReads() : bOk | copyIdx, cell, status, mid
+' Read back the planted chain's cells that bound it, in both FATs: the first cluster's link over
+' the free cluster, the free cluster itself, the run's first and middle cells and the last cell.
+'
+' @returns bOk - TRUE when every one reads as planted
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+' @local cell - A cell read
+' @local status - Its read's status
+' @local mid - The run's middle cluster
+
+    bOk := TRUE
+    mid := (capRunFirst + capLastClus) >> 1
+    repeat copyIdx from 0 to 1
+        cell, status := map.fatCell(copyIdx, plantClus[0])
+        bOk := bOk AND status == sd.SUCCESS AND (cell & map.CELL_MASK) == capRunFirst
+        cell, status := map.fatCell(copyIdx, plantClus[0] + 1)
+        bOk := bOk AND status == sd.SUCCESS AND cell == 0
+        cell, status := map.fatCell(copyIdx, capRunFirst)
+        bOk := bOk AND status == sd.SUCCESS AND cell == capRunFirst + 1
+        cell, status := map.fatCell(copyIdx, mid)
+        bOk := bOk AND status == sd.SUCCESS AND cell == mid + 1
+        cell, status := map.fatCell(copyIdx, capLastClus)
+        bOk := bOk AND status == sd.SUCCESS AND cell == map.CELL_MASK
+
+PRI capRestore() : bOk | status
+' Put back what the cap test changed, on every path, and read the small parts back: the run's
+' cells zeroed, the first cluster's cell and the entry as found (unplant()), the chain's last
+' sector as found, and the FSInfo sector as the group found it when it differs. The driver is
+' made to read again what it holds.
+'
+' @returns bOk - TRUE when every part reads back as found, or was never changed
+' @local status - A step's status
+
+    bOk := TRUE
+    if capRunArmed
+        capRunArmed := FALSE
+        bOk := capRunWrite(capRunFirst, capLastClus, FALSE)
+    bOk := unplant() AND bOk
+    if capLastSaved
+        capLastSaved := FALSE
+        status := sd.writeSectorRaw(lastSectorOf(capLastClus), @capLastSave)
+        if status == sd.SUCCESS
+            status := sd.readSectorRaw(lastSectorOf(capLastClus), @ioBuf)
+        ifnot status == sd.SUCCESS AND utils.bytesEqual(@ioBuf, @capLastSave, SECTOR_BYTES)
+            bOk := FALSE
+    status := sd.readSectorRaw(map.fsInfoSector(), @ioBuf)
+    if status == sd.SUCCESS AND NOT utils.bytesEqual(@ioBuf, @capFsiSave, SECTOR_BYTES)
+        status := sd.writeSectorRaw(map.fsInfoSector(), @capFsiSave)
+        if status == sd.SUCCESS
+            status := sd.readSectorRaw(map.fsInfoSector(), @ioBuf)
+        ifnot status == sd.SUCCESS AND utils.bytesEqual(@ioBuf, @capFsiSave, SECTOR_BYTES)
+            bOk := FALSE
+    elseif status <> sd.SUCCESS
+        bOk := FALSE
+    sd.setTestInvalidateCaches()
 
 PRI capCase(caseIdx) | pName, salt, clus, lastSec, capSize, ofs, nFit, ask, handle, openMs, first, why, atCap, closeStatus, status, bBefore, bFit, bAfter, bEntry, u0, u1, st0, st1, idx, entDiff, snapStatus, snapCount, snapFirst, bSynced, freeFsi, hintFsi
-' One cap case on FWCAP.BIN, its cell linking to itself (capTests()). The size is planted, the
-' cluster's last sector is read raw, the before-state taken with the cluster in the snapshot,
-' and then: case 0 opens at CAP_ROOM below the cap and writes CAP_ASK bytes, cut to the CAP_ROOM
+' One cap case on FWCAP.BIN, the file capTests() gave a chain of capChainLen clusters. The size
+' is planted, the chain's last cluster's last sector is read raw, the before-state taken with the
+' first and last clusters in the snapshot, and then: case 0 opens at CAP_ROOM below the cap and writes CAP_ASK bytes, cut to the CAP_ROOM
 ' that fit with E_FILE_TOO_LARGE; case 1 opens there and writes exactly CAP_ROOM, accepted whole
 ' with SUCCESS; case 2 opens at the cap itself, which opens. Each then writes one byte at the
 ' cap, refused with E_FILE_TOO_LARGE, and closes, which reports the first failure. Raw: only the
@@ -3657,8 +3885,8 @@ PRI capCase(caseIdx) | pName, salt, clus, lastSec, capSize, ofs, nFit, ask, hand
 ' @param caseIdx - 0, 1 or 2
 ' @local pName - The file's name
 ' @local salt - Its pattern salt
-' @local clus - Its cluster
-' @local lastSec - The cluster's last sector
+' @local clus - Its first cluster
+' @local lastSec - The chain's last cluster's last sector
 ' @local capSize - The planted size
 ' @local ofs - Where that size falls in its sector
 ' @local nFit - Bytes below the cap at that size
@@ -3690,15 +3918,16 @@ PRI capCase(caseIdx) | pName, salt, clus, lastSec, capSize, ofs, nFit, ask, hand
     pName, _ := fileName(F_CAP)
     salt := saltOf(F_CAP)
     clus := plantClus[0]
-    lastSec := map.clusterSector(clus) + map.secPerClus() - 1
+    lastSec := lastSectorOf(capLastClus)
     nFit := (caseIdx == 2) ? 0 : CAP_ROOM
     ask := (caseIdx == 0) ? CAP_ASK : CAP_ROOM
     capSize := sd.MAX_FILE_SIZE - nFit
     ofs := capSize & (SECTOR_BYTES - 1)
-    ifnot utils.requireSetup(plant(PLANT_SIZE, capSize) AND sd.readSectorRaw(lastSec, @capBefore) == sd.SUCCESS, @"SETUP: FWCAP.BIN's size planted raw for the case and read back so, and its cluster's last sector read (raw)")
+    ifnot utils.requireSetup(plant(PLANT_SIZE, capSize) AND sd.readSectorRaw(lastSec, @capBefore) == sd.SUCCESS, @"SETUP: FWCAP.BIN's size planted raw for the case and read back so, and its chain's last cluster's last sector read (raw)")
         return
     extraClus[0] := clus
-    extraCount := 1
+    extraClus[1] := capLastClus
+    extraCount := 2
     ifnot prepareOrFail(0, plantEntSec, 0)
         return
 
@@ -3758,13 +3987,7 @@ PRI capCase(caseIdx) | pName, salt, clus, lastSec, capSize, ofs, nFit, ask, hand
     freeFsi, hintFsi, status := map.fsInfo()
     bSynced := bSynced AND status == sd.SUCCESS AND freeFsi == fsiFreeBefore AND hintFsi == fsiHintBefore
 
-    case caseIdx
-        0:
-            utils.startTest(@"A write that would pass MAX_FILE_SIZE is cut to the bytes that fit with E_FILE_TOO_LARGE, a write at the cap accepts nothing, and the close reports it; only the bytes that fit changed, and the entry holds MAX_FILE_SIZE (raw)")
-        1:
-            utils.startTest(@"A write that ends exactly at MAX_FILE_SIZE is accepted whole with handleError() SUCCESS, the next byte is refused with E_FILE_TOO_LARGE, and the close reports it; only the bytes written changed on the media, and the entry holds MAX_FILE_SIZE (raw)")
-        other:
-            utils.startTest(@"openFileWrite() of a file of exactly MAX_FILE_SIZE opens, a write of one byte returns E_FILE_TOO_LARGE, and the close reports it; nothing on the media changes but the entry's stamp, and the entry holds MAX_FILE_SIZE (raw)")
+    capStartTest(caseIdx)
     utils.setCheckCountPerTest(12 + ((nFit > 0) ? 2 : 0))
     utils.evaluateSubBool(handle >= 0, @"openFileWrite() opens the file", TRUE)
     if nFit > 0
@@ -3782,7 +4005,9 @@ PRI capCase(caseIdx) | pName, salt, clus, lastSec, capSize, ofs, nFit, ask, hand
     scoreFsiProbe(@"FSInfo sector unchanged (raw)")
     utils.evaluateSubBool(bSynced, @"after sync(), FSInfo's free count and next-free hint are as found (raw)", TRUE)
     utils.showSubTestResults()
-    debug("  CAP case ", udec_(caseIdx), ": the open walked ", udec_((capSize - 1) +/ map.clusterBytes()), " links in ", udec_(openMs), " ms")
+    if handle < 0
+        debug("  CAP case ", udec_(caseIdx), ": openFileWrite() failed with status ", sdec_(handle))
+    debug("  CAP case ", udec_(caseIdx), ": the open walked a chain of ", udec_(capChainLen), " clusters in ", udec_(openMs), " ms")
 
 PRI nibbleTest() | pName, pSfn, salt, size, status, hint, idx, nSaved, bPlanted, handle, accepted, closeStatus, cell0, cell1, cell2, bMirror, copyIdx, cell, bDeleted, bPutBack
 ' Allocating and extending a chain keeps a cell's reserved high 4 bits (fatgen103 p.17: the

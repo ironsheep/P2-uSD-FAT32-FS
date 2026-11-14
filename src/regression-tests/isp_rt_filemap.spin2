@@ -154,7 +154,7 @@ CON { kinds, faults, flags }
   SC_ENTRY             = 1 << 8                         ' the entry field getters, entryKind(), entryVisible(), entryNameText(), buildShortEntry()
   SC_FREE              = 1 << 9                         ' countFree(), findFreeCluster()
   SC_FSINFO            = 1 << 10                        ' fsInfo()
-  SC_SNAPSHOT          = 1 << 11                        ' the snapshot methods, sectorSameExcept(), readEntry(), addVolumeMarkSectors()
+  SC_SNAPSHOT          = 1 << 11                        ' the snapshot methods, sectorSameExcept(), readEntry(), addVolumeMarkSectors(), the FAT-mark pair and fatMarkSectorSameExcept()
   SC_ZERO              = 1 << 12                        ' clusterZeroFrom()
   SC_CARD              = 1 << 13                        ' cardCheck()'s logic, every bit, against the synthetic volume
   SC_LEGACY            = 1 << 14                        ' sectorOfOffset()
@@ -743,6 +743,54 @@ PUB fatMarkSectorSame(fatCopy, pBefore) : diffOfs, status
         if fatCopy +>= geoNumFats
             return -1, sd.E_INVALID_PARAM
         diffOfs, status := sectorSameExcept(geoFatSec + fatCopy * geoSecPerFat, pBefore, FAT1_CELL_OFS, FAT1_CELL_BYTES)
+
+PUB fatMarkSectorSameExcept(fatCopy, pBefore, cellA, cellB) : diffOfs, status | idx, cellOfsA, cellOfsB
+'' Compare a FAT's first sector with its copy from fatMarkSectorRead(), every byte but FAT[1]'s
+'' (offsets 4 to 7, which the volume mark may rewrite) and the four bytes of each of two more
+'' cells: the proof that a call which legitimately changed those two cells (a chain grown by one
+'' cluster: the old tail's cell and the new cluster's) left every other cell of that sector as it
+'' was. fatMarkSectorSame() is the strict form, with no cell besides FAT[1] excused.
+''
+'' A cell that does not lie in the first FAT sector (a cluster number of 128 or more, or -1)
+'' excuses nothing, as the sector holds no such cell: pass any cluster number and only those
+'' that fall in this sector are excused.
+''
+'' @param fatCopy - 0 for FAT1, 1 for FAT2
+'' @param pBefore - The 512 bytes read before the call
+'' @param cellA - A cluster number whose cell may differ, or -1 for none
+'' @param cellB - Another, or -1 for none
+'' @returns diffOfs - -1 when every byte but FAT[1]'s and the two cells' is as before; else the offset of the first that is not
+'' @returns status - As sectorSameExcept(); E_INVALID_PARAM for a copy the volume lacks
+'' @local idx - Byte
+'' @local cellOfsA - The first byte of cellA in the sector, or -1
+'' @local cellOfsB - The first byte of cellB in the sector, or -1
+''
+'' Cost: one raw read.
+
+    diffOfs := -1
+    status := beginCall()
+    if status <> sd.SUCCESS
+        return
+    if fatCopy +>= geoNumFats
+        return -1, sd.E_INVALID_PARAM
+    cellOfsA := -1
+    if cellA +< CELLS_PER_SECTOR
+        cellOfsA := cellA << 2
+    cellOfsB := -1
+    if cellB +< CELLS_PER_SECTOR
+        cellOfsB := cellB << 2
+    status := readSec(geoFatSec + fatCopy * geoSecPerFat, @secBuf)
+    if status <> sd.SUCCESS
+        return
+    repeat idx from 0 to SECTOR_BYTES - 1
+        if idx - FAT1_CELL_OFS +< FAT1_CELL_BYTES
+            next
+        if cellOfsA <> -1 and idx - cellOfsA +< 4
+            next
+        if cellOfsB <> -1 and idx - cellOfsB +< 4
+            next
+        if BYTE[@secBuf][idx] <> BYTE[pBefore][idx]
+            return idx, sd.SUCCESS
 
 ' =================================================================================================
 ' FAT cells
@@ -3968,6 +4016,27 @@ PRI ckSnapshot(pWork) | pSnap, pBefore, pAllow, pMark, status, nChanged, nBad, f
     expect(status == sd.SUCCESS and diffOfs == 50 * 4, SC_SNAPSHOT)
     diffOfs, status := fatMarkSectorSame(2, pMark)
     expect(status == sd.E_INVALID_PARAM, SC_SNAPSHOT)
+
+    ' The same pair with two more cells excused: exactly those two, and only inside this sector
+    diffOfs, status := fatMarkSectorSameExcept(0, pMark, 50, 3)
+    expect(status == sd.SUCCESS and diffOfs == -1, SC_SNAPSHOT)
+    diffOfs, status := fatMarkSectorSameExcept(0, pMark, 3, 50)
+    expect(status == sd.SUCCESS and diffOfs == -1, SC_SNAPSHOT)
+    diffOfs, status := fatMarkSectorSameExcept(0, pMark, -1, 50)
+    expect(status == sd.SUCCESS and diffOfs == -1, SC_SNAPSHOT)
+    diffOfs, status := fatMarkSectorSameExcept(0, pMark, 49, 51)
+    expect(status == sd.SUCCESS and diffOfs == 50 * 4, SC_SNAPSHOT)
+    diffOfs, status := fatMarkSectorSameExcept(0, pMark, 3, 4)
+    expect(status == sd.SUCCESS and diffOfs == 50 * 4, SC_SNAPSHOT)
+    diffOfs, status := fatMarkSectorSameExcept(0, pMark, -1, -1)
+    expect(status == sd.SUCCESS and diffOfs == 50 * 4, SC_SNAPSHOT)
+    diffOfs, status := fatMarkSectorSameExcept(0, pMark, 50 + CELLS_PER_SECTOR, 49)
+    expect(status == sd.SUCCESS and diffOfs == 50 * 4, SC_SNAPSHOT)
+    diffOfs, status := fatMarkSectorSameExcept(2, pMark, 50, 3)
+    expect(status == sd.E_INVALID_PARAM and diffOfs == -1, SC_SNAPSHOT)
+    synthFatTouch := %01
+    diffOfs, status := fatMarkSectorSameExcept(0, pMark, 3, 7)
+    expect(status == sd.SUCCESS and diffOfs == -1, SC_SNAPSHOT)
     synthFatTouch := 0
 
 PRI ckWrite(pWork) | pSlot, pOver, status, sector, ofs

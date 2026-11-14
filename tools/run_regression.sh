@@ -909,12 +909,19 @@ SUITES+=(
     # The file-write silo runs before the file-read silo, whose reads are judged against data the
     # write calls put on the card. 540 s, estimated and not yet measured. At 64 sectors per
     # cluster: about 75 tests of 300 to 900 raw sector reads each (a snapshot taken and read
-    # again) plus the oracle's self-check, about 100 s. At 1 sector per cluster (--format-spc 1)
-    # the snapshots shrink but the three MAX_FILE_SIZE opens each walk (4 GB - 356) / 512, about
-    # 8.4 million links of a self-linked cell held in the FAT cache: at the 9.6 us per link the
-    # guard-limb suite measured for freeClusterChain()'s heavier loop, about 81 s each, 243 s for
-    # the three, about 300 s with the rest. 540 s is 1.8x that worst case, and below the suite
-    # observer's own 600 s limit. The suite prints each cap open's elapsed time ("CAP case").
+    # again) plus the oracle's self-check, about 100 s. The three MAX_FILE_SIZE tests each plant a
+    # legal chain of 2^32 / cluster bytes clusters (131,072 at 64 sectors per cluster, 1,048,576 at
+    # 8, 8.4 million at 1) in both FATs, 8 FAT sectors a transfer, and open the file, which walks
+    # the whole chain: at an estimated 13 us a link (the 9.6 us per link the guard-limb suite
+    # measured for freeClusterChain()'s heavier loop, and a FAT sector read for each 128 links),
+    # 1.7 s an open at 64 sectors per cluster, 14 s at 8. The chain is checked free (1 MB read at
+    # 64 sectors per cluster, 8 MB at 8), planted and put back (2 MB written at 64, 16 MB at 8) at
+    # an estimated 1 to 3 MB/s, with Spin2 loops over its cells (about 3 us a cell): 4 to 6 s on
+    # the 64 GB card, 20 to 40 s on the 8 GB card. So about 115 s on the 64 GB card at 64 sectors
+    # per cluster, and 160 to 190 s on the 8 GB card at 8; 540 s is three times the worse. At 1
+    # sector per cluster (--format-spc 1) the opens alone are 109 s each, and the whole run is
+    # estimated at 600 to 700 s: past the suite observer's own 600 s limit, which --timeout-scale
+    # lifts. The suite prints each cap open's elapsed time ("CAP case").
     "SD_RT_file_write_tests.spin2:540"
     # The file-read silo, estimated, not yet measured. No whole-FAT scan. About 45 CRC snapshots,
     # each a sync() and FSInfo, the FATs' first sectors, the root and up to a three-cluster file
@@ -963,7 +970,10 @@ SUITES+=(
 SUITES+=(
     # The directory silo: about 70 tests, most a before-state snapshot read twice (300 to 900 raw
     # sector reads at 64 sectors per cluster) and many a directory cluster filled raw; estimated
-    # at about 120 s, not yet measured, so 300 s with room for 128-sector clusters
+    # at about 120 s, not yet measured, so 300 s with room for 128-sector clusters. The past-4-GiB
+    # group now runs (an unmount, a raw plant and a mount, and a free-cluster search from the first
+    # cluster 4 GiB up: about 5 s), and the limited-allocator test scans the clusters below its
+    # growth once for free ones (about 10 us a cluster) and marks up to 256 of them: about 5 s more.
     "SD_RT_directory_tests.spin2:300"
     # The directory-listing silo, estimated, not yet measured. No whole-FAT scan. About 40 tests,
     # each a sync() and a CRC snapshot of FSInfo, the FATs' first sectors, the root and one or two

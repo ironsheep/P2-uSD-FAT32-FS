@@ -176,6 +176,7 @@ CON
      ENT_READ_FAILED = -3                               ' the entry's sector could not be read again
      ENT_WRONG_SLOT  = -4                               ' the entry is in the sector of the first free slot, at another offset
      FREE_NEEDED     = 128                              ' clusters the suite's directories and files take at most
+     HOLE_MAX        = 256                              ' free clusters below a growth the limited-allocator test plants over, at most
 
      ' How a call may grow a directory, for the verdict
      GROW_NONE       = 0                                ' no growth: the chain as before
@@ -214,6 +215,8 @@ CON
      BAD_NAME_COUNT  = 25                               ' the names badName() lists
 
      LBA_PAST_4GIB   = 8_388_608                        ' the first sector whose byte address does not fit in 32 bits
+     LOWER_MARGIN    = 3                                ' clusters the sectors 4 GiB below the past-4-GiB directory lie above the data area's start, at least
+     LOWER_TRIES     = 8                                ' free clusters tried for one whose lower cluster the check can hold to "nothing changed"
      STALE_SALT      = $5354                            ' the pattern salt of the zeroing fixture
 
      ' The suite's directories (dirInfo()): each one's parent comes before it
@@ -337,6 +340,10 @@ DAT { the before-state of the test running }
     ndWrites        LONG    0                               ' the writes a newDirectory() that grew nothing made
     ndDemandWrites  LONG    0                               ' the writes a newDirectory() that grew its full parent made
     cycSave         LONG    0[2]                            ' the cyclic fixture's planted cell as found, FAT1 then FAT2
+    holeCount       LONG    0                               ' free clusters planted over with an end-of-chain mark, and owed back
+    holeClus        LONG    0[HOLE_MAX]                     ' those clusters
+    holeCell        LONG    0[2 * HOLE_MAX]                 ' their cells as found, FAT1 then FAT2 for each
+    holeSet         LONG    0[HOLE_MAX]                     ' per cluster, the cells planted and not yet put back: %01 FAT1, %10 FAT2
     cdCellSave      LONG    0[2]                            ' the sized-file fixture's cluster's cell as found, FAT1 then FAT2
     cdClus          LONG    0                               ' that cluster
     cdCellsSet      LONG    0                               ' the cells the fixture set: %01 FAT1, %10 FAT2
@@ -1968,13 +1975,15 @@ PRI partialGrowthCases()
     partialCase(@"A newDirectory() whose parent grows on demand and whose own cluster is then refused returns E_DISK_FULL and leaves the parent one zeroed cluster longer, linked in both FATs; FSInfo one lower after sync() (raw)", @"After the newDirectory() refused its own cluster, the next create there takes the first slot of the cluster the parent gained and grows nothing (raw)", D_NDPGA, FALSE)
     partialCase(@"A newDirectory() whose parent grows on demand and whose entry's write the card then refuses returns E_WRITE_REJECTED and leaves the parent one zeroed cluster longer, linked in both FATs; FSInfo one lower once its own cluster is freed (raw)", @"After the newDirectory() whose entry's write was refused, the next create there takes the first slot of the cluster the parent gained and grows nothing (raw)", D_NDPGB, TRUE)
 
-PRI partialCase(pTitle, pNextTitle, idx, bWriteFails) | bOk, clus, grown, leakClus, status, injected, lowFree, lowStatus, handle, closeStatus, eStatus, eSec, eOfs
+PRI partialCase(pTitle, pNextTitle, idx, bWriteFails) | bOk, clus, grown, leakClus, status, injected, nHoles, lowStatus, bHoles, handle, closeStatus, eStatus, eSec, eOfs
 ' One partial growth and the create after it. The parent is made full raw (FILL_ALL), so the
 ' call grows it on demand by the first free cluster after its last (freeAfterLast).
 ' - Own cluster refused: the allocator is limited to clusters up to that one, so the growth gets
 '   it and the directory's own allocation, which scans from the cluster after it and wraps to
-'   cluster 2, finds nothing. A volume with a free cluster below it would give the directory that
-'   one, so the test does not run there.
+'   cluster 2, finds nothing. A free cluster below it would be given to the directory, so every
+'   free cluster below it is first marked allocated, with an end-of-chain mark in both FATs, raw,
+'   and put back as found right after the call, on every path. More than HOLE_MAX of them cannot
+'   be marked, and the test does not run.
 ' - Entry write refused: the call's last write, counted from the writes the full-parent
 '   newDirectory() above was measured to make, is armed to fail; the directory's own cluster
 '   (freeAfterGrown) is then left allocated and is freed before FSInfo is read.
@@ -1989,8 +1998,9 @@ PRI partialCase(pTitle, pNextTitle, idx, bWriteFails) | bOk, clus, grown, leakCl
 ' @local leakClus - The directory's own cluster the call left allocated, 0 for none
 ' @local status - newDirectory()'s status
 ' @local injected - Injected failures that fired
-' @local lowFree - A free cluster below grown
-' @local lowStatus - Its search's status
+' @local nHoles - Free clusters below grown, HOLE_MAX + 1 when there are more
+' @local lowStatus - The search's status
+' @local bHoles - They were marked, and later put back
 ' @local handle - The next create's handle
 ' @local closeStatus - Its close's status
 ' @local eStatus - The raw lookup of PGNEXT.TXT
@@ -2016,17 +2026,30 @@ PRI partialCase(pTitle, pNextTitle, idx, bWriteFails) | bOk, clus, grown, leakCl
         injected := sd.getTestErrorCount()
         sd.clearTestErrors()
     else
-        lowFree, lowStatus := map.findFreeCluster(map.FIRST_DATA_CLUSTER, grown - 1, FALSE)
-        if lowStatus == sd.SUCCESS
+        nHoles, lowStatus := holeScan(grown)
+        ifnot utils.requireSetup(lowStatus == sd.SUCCESS, @"SETUP: the free clusters below the one the growth takes found, FAT1 read raw")
+            sd.changeDirectory(@"/")
+            return
+        if nHoles > HOLE_MAX
             utils.startTest(pTitle)
-            utils.recordNotRun(@"the volume has a free cluster below the one the growth takes, which the limited allocator would give the directory")
+            utils.recordNotRun(@"the volume has more free clusters below the one the growth takes than the test can mark allocated, HOLE_MAX")
             utils.startTest(pNextTitle)
             utils.recordNotRun(@"the failing call before it did not run")
+            sd.changeDirectory(@"/")
+            return
+        bHoles := holePlant(nHoles)
+        sd.setTestInvalidateCaches()
+        ifnot utils.requireSetup(bHoles, @"SETUP: every free cluster below the one the growth takes marked allocated in both FATs, raw, so that the limited allocator has none to give the directory")
+            holeRestore()
+            sd.setTestInvalidateCaches()
             sd.changeDirectory(@"/")
             return
         sd.setTestMaxClusters(grown + 1)
         status := sd.newDirectory(@"NEWSUB")
         sd.setTestMaxClusters(0)
+        bHoles := holeRestore()
+        sd.setTestInvalidateCaches()
+        utils.requireSetup(bHoles, @"SETUP: the free clusters marked allocated below the one the growth took put back as found in both FATs, and read back so")
     utils.startTest(pTitle)
     if bWriteFails
         utils.setCheckCountPerTest(PARTIAL_CHECKS + 1)
@@ -2764,22 +2787,28 @@ PRI notMountedGroup() | unmountStatus, firstNd, firstCd, rawStatus, secondNd, se
         utils.evaluateSubValue(getter, @"the working directory: the root's first sector", map.clusterSector(map.rootCluster()))
         utils.showSubTestResults()
 
-PRI past4GiBGroup() | spc, firstHigh, highClus, lowerSec, pLowerWhy, bOk, status, eStatus, eSec, eOfs, newClus, dotClus, dotDotClus, dStatus, cdStatus, getter, handle, fStatus, fSec, fOfs, bClean
+PRI past4GiBGroup() | spc, firstHigh, highClus, lowerSec, pLowerWhy, tries, nextClus, bOk, status, eStatus, eSec, eOfs, newClus, dotClus, dotDotClus, dStatus, cdStatus, getter, handle, fStatus, fSec, fOfs, bClean
 ' A directory past LBA 8,388,608, and a file's entry in it, are written at their own sectors: a
 ' 32-bit byte address of such a sector would name the sector 4 GiB lower. The next-free hint is
 ' planted raw in FSInfo while unmounted, so the mount starts the allocator at a free cluster past
 ' that sector. The directory's cluster is written by the zeroing, the "." and ".." and the file's
 ' entry; the cluster 4 GiB below it is snapshotted and must not change. That check needs the
 ' lower cluster to be a data cluster outside the root's chain, which the calls change on their own
-' account; a card where it is not does not run that check. The hint as found before the suite's
-' first write is put back after the last unmount. A volume that ends before that sector cannot
-' run the tests. What the file holds is the file-write silo's, so nothing is written into it.
+' account. The directory's cluster is therefore chosen so that its first sector lies at least
+' LOWER_MARGIN clusters' worth of sectors beyond the sector 4 GiB above the data area's start:
+' the first free cluster from there, then the next free ones in turn (LOWER_TRIES at most) while
+' the lower cluster is the root's. A card where none serves does not run that check. The hint as
+' found before the suite's first write is put back after the last unmount. A volume that ends
+' before that sector cannot run the tests. What the file holds is the file-write silo's, so
+' nothing is written into it.
 '
 ' @local spc - Sectors per cluster
-' @local firstHigh - The first cluster whose first sector is at or past LBA 8,388,608
+' @local firstHigh - The first cluster whose first sector is at least LOWER_MARGIN clusters' worth of sectors beyond the data area's start, 4 GiB higher
 ' @local highClus - The free cluster the hint is planted at
 ' @local lowerSec - The first sector 4 GiB below highClus's
 ' @local pLowerWhy - Why the 4-GiB-lower check cannot run, or 0
+' @local tries - Free clusters tried for one the lower check can use
+' @local nextClus - The next free cluster after the one tried
 ' @local bOk - A step succeeded
 ' @local status - A step's status
 ' @local eStatus - The raw lookup of HIGHDIR
@@ -2800,20 +2829,28 @@ PRI past4GiBGroup() | spc, firstHigh, highClus, lowerSec, pLowerWhy, bOk, status
     utils.startTestGroup(@"A directory past 4 GiB")
     spc := map.secPerClus()
     highClus := 0
-    if map.dataStart() +< LBA_PAST_4GIB
-        firstHigh := map.FIRST_DATA_CLUSTER + (LBA_PAST_4GIB - map.dataStart() + spc - 1) / spc
-        if firstHigh +< map.lastCluster()
-            highClus := freeFrom(firstHigh)
-            if highClus +< firstHigh
-                highClus := 0
+    firstHigh := map.FIRST_DATA_CLUSTER + (LBA_PAST_4GIB + (LOWER_MARGIN + 1) * spc - 1) / spc
+    if firstHigh +< map.lastCluster()
+        highClus := freeFrom(firstHigh)
+        if highClus +< firstHigh
+            highClus := 0
     if highClus == 0 OR highClus +>= map.lastCluster()
         utils.startTest(@"A directory past LBA 8,388,608 and a file's entry in it are written at their own sectors (raw)")
-        utils.recordNotRun(@"the volume has no free cluster past LBA 8,388,608 below its last")
+        utils.recordNotRun(@"the volume has no free cluster below its last, LOWER_MARGIN clusters past the data area's start 4 GiB higher")
         utils.startTest(@"The sectors 4 GiB below that directory's cluster are as before (raw snapshot)")
-        utils.recordNotRun(@"the volume has no free cluster past LBA 8,388,608 below its last")
+        utils.recordNotRun(@"the volume has no free cluster below its last, LOWER_MARGIN clusters past the data area's start 4 GiB higher")
         return
     lowerSec := map.clusterSector(highClus) - LBA_PAST_4GIB
     pLowerWhy := lowerWhy(lowerSec)
+    repeat tries from 1 to LOWER_TRIES
+        if pLowerWhy == 0
+            quit
+        nextClus := freeFrom(highClus + 1)
+        if nextClus +<= highClus OR nextClus +>= map.lastCluster()
+            quit
+        highClus := nextClus
+        lowerSec := map.clusterSector(highClus) - LBA_PAST_4GIB
+        pLowerWhy := lowerWhy(lowerSec)
     status := sd.SUCCESS
     map.snapInit(@snapTab, SNAP_CAP)
     if pLowerWhy == 0
@@ -3919,6 +3956,72 @@ PRI setCell(fatCopy, clus, value, pSave) : bOk | sector, status
             wrBuf[clus & (map.CELLS_PER_SECTOR - 1)] := value
         status := sd.writeSectorRaw(sector, @wrBuf)
         bOk := status == sd.SUCCESS
+
+PRI holeScan(belowClus) : nHoles, status | clus
+' The free clusters below a cluster, found in FAT1 raw and kept in holeClus. At most HOLE_MAX are
+' kept; when there are more, nHoles is HOLE_MAX + 1 and the search stops.
+'
+' @param belowClus - The cluster they must lie below
+' @returns nHoles - Free clusters found, 0 for none
+' @returns status - SUCCESS or the failing raw read's code
+' @local clus - Where the search goes on from
+
+    nHoles := 0
+    status := sd.SUCCESS
+    clus := map.FIRST_DATA_CLUSTER
+    repeat while clus < belowClus
+        clus, status := map.findFreeCluster(clus, belowClus - 1, FALSE)
+        if status == sd.E_DISK_FULL
+            status := sd.SUCCESS
+            quit
+        if status <> sd.SUCCESS
+            quit
+        if nHoles == HOLE_MAX
+            nHoles++
+            quit
+        holeClus[nHoles++] := clus
+        clus++
+
+PRI holePlant(nHoles) : bOk | idx, copyIdx
+' Mark each cluster of holeClus allocated: its cell set to an end-of-chain mark in FAT1 and FAT2,
+' raw, its reserved high 4 bits kept and each cell as found kept in holeCell. holeSet records what
+' was written, so holeRestore() puts back exactly that, after a failure part-way as well.
+'
+' @param nHoles - Clusters in holeClus
+' @returns bOk - TRUE when every cell was written
+' @local idx - A cluster of holeClus
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+
+    bOk := TRUE
+    holeCount := nHoles
+    if nHoles > 0
+        repeat idx from 0 to nHoles - 1
+            holeSet[idx] := 0
+        repeat idx from 0 to nHoles - 1
+            repeat copyIdx from 0 to 1
+                ifnot setCell(copyIdx, holeClus[idx], map.CELL_MASK, @holeCell + (2 * idx + copyIdx) * 4)
+                    return FALSE
+                holeSet[idx] |= 1 << copyIdx
+
+PRI holeRestore() : bOk | idx, copyIdx
+' Put back, as found, every cell holePlant() wrote, by a raw read-modify-write of its FAT sector.
+' A cell is owed until it is written back; a second call writes back only what is still owed.
+'
+' @returns bOk - TRUE when no cell is owed any longer
+' @local idx - A cluster of holeClus
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+
+    bOk := TRUE
+    if holeCount > 0
+        repeat idx from 0 to holeCount - 1
+            repeat copyIdx from 0 to 1
+                if (holeSet[idx] & (1 << copyIdx)) <> 0
+                    if setCell(copyIdx, holeClus[idx], holeCell[2 * idx + copyIdx], 0)
+                        holeSet[idx] &= !(1 << copyIdx)
+                    else
+                        bOk := FALSE
+    if bOk
+        holeCount := 0
 
 PRI freeLeak(clus) | cell, status
 ' Free a cluster a refused call left allocated, through debugFreeLostCluster().

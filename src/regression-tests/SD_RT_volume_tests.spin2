@@ -287,6 +287,8 @@ DAT { the card and the state of the run }
     lblOfs          LONG    0
     preEntSec       LONG    -1
     allowCount      LONG    0
+    exceptCellA     LONG    -1                              ' a cluster whose cell in a FAT's first sector the next snapAfter() excuses, or -1
+    exceptCellB     LONG    -1                              ' another, or -1
 
     ' The lost-cluster fixture: a free cluster planted raw as allocated, then freed through the driver
     lostClus        LONG    0
@@ -2092,6 +2094,7 @@ PRI growCase() | newClus, bFree, bPre, start, labelStatus, written, len, lastClu
     bBoot := bootVerdict(@"GROWN      ")
     bBk := bkVerdict(@"GROWN      ")
     allowFatWin(rootTail, newClus)
+    allowFatCells(rootTail, newClus)
     bSnap := snapAfter(map.clusterSector(newClus), vbrSec, bkAllow(), fsiSec)
     syncStatus := sd.sync()
     bFsi := TRUE
@@ -3149,10 +3152,13 @@ PRI takeSnap() : bOk | status
         status := map.fatMarkSectorRead(1, @markBefore + SECTOR_BYTES)
     bOk := status == sd.SUCCESS
     allowCount := 0
+    exceptCellA := -1
+    exceptCellB := -1
 
 PRI snapAfter(secOne, secTwo, secThree, secFour) : bClean | nAllow, status, nUnexp, firstBad, diffOne, stOne, diffTwo, stTwo
 ' The snapshot read again: no sector changed but those allowed, the four given (-1 for none), any
-' allowFatWin() added, and both FATs' first sectors, which must still read as before outside FAT[1].
+' allowFatWin() added, and both FATs' first sectors, which must still read as before outside FAT[1]
+' and outside the two cells allowFatCells() named since the snapshot was taken.
 '
 ' @param secOne - A sector the call may change, or -1
 ' @param secTwo - Another, or -1
@@ -3175,12 +3181,29 @@ PRI snapAfter(secOne, secTwo, secThree, secFour) : bClean | nAllow, status, nUne
     nAllow := map.addVolumeMarkSectors(@allowList, allowCount, ALLOW_MAX)
     map.snapRecheck(@snapTab)
     status, nUnexp, firstBad := map.snapUnexpected(@snapTab, @allowList, nAllow)
-    diffOne, stOne := map.fatMarkSectorSame(0, @markBefore)
-    diffTwo, stTwo := map.fatMarkSectorSame(1, @markBefore + SECTOR_BYTES)
+    if exceptCellA == -1 AND exceptCellB == -1
+        diffOne, stOne := map.fatMarkSectorSame(0, @markBefore)
+        diffTwo, stTwo := map.fatMarkSectorSame(1, @markBefore + SECTOR_BYTES)
+    else
+        diffOne, stOne := map.fatMarkSectorSameExcept(0, @markBefore, exceptCellA, exceptCellB)
+        diffTwo, stTwo := map.fatMarkSectorSameExcept(1, @markBefore + SECTOR_BYTES, exceptCellA, exceptCellB)
     bClean := nAllow >= 0 AND status == sd.SUCCESS AND nUnexp == 0 AND stOne == sd.SUCCESS AND diffOne == -1 AND stTwo == sd.SUCCESS AND diffTwo == -1
     ifnot bClean
         debug("  snapshot: status ", sdec_(status), ", ", sdec_(nUnexp), " sectors changed unexpectedly, first ", sdec_(firstBad), "; FAT first sectors outside FAT[1] differ at ", sdec_(diffOne), " and ", sdec_(diffTwo))
     allowCount := 0
+    exceptCellA := -1
+    exceptCellB := -1
+
+PRI allowFatCells(clusA, clusB)
+' Excuse, in the next snapAfter() verdict, the cells of two clusters in both FATs' first sectors
+' (a cluster numbered 128 or more has its cell elsewhere and excuses nothing there). For a call
+' that links a chain: its old tail's cell and the new cluster's.
+'
+' @param clusA - A cluster whose cell may differ
+' @param clusB - Another
+
+    exceptCellA := clusA
+    exceptCellB := clusB
 
 PRI allowAdd(sector)
 ' Allow one more sector to change in the next snapshot verdict.
