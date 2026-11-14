@@ -13,6 +13,19 @@ behave alike, and high-speed mode can be left without stranding the card.
 
 ### Bug Fixes
 
+- **`closeFileHandle()` now reports a failed directory-entry write.** The per-handle record of
+  the first failure, which a close returns when nothing in the close itself fails, was kept
+  only for the write of a data sector. A failed read or write of the file's directory entry
+  during `syncHandle()`, `syncAllHandles()`, `sync()` or the idle flush (a retry of a stale
+  entry included) was returned to that call but not kept, so a later sync that landed the entry
+  let `closeFileHandle()` return `SUCCESS` to a caller who had ignored the failure. The entry's
+  failures are now kept the same way the data's are: the first one stays, a later success does
+  not erase it, and the close that releases the handle returns it. The record is cleared only
+  when the handle is released, and a close that itself fails leaves it as it was. The
+  documentation of `closeFileHandle()`, `syncHandle()` and `handleError()` now states what is
+  kept and when it is cleared, and `writeHandle()`, `syncHandle()`, `syncAllHandles()`,
+  `closeFileHandle()`, `createFileNew()` and `openFileWrite()` state what each puts on the
+  card and what each leaves alone.
 - **`stop()` now hands the card back idle.** It left the card as its last command left it,
   with no clock after the last chip-select rise. One user reported, with a different driver,
   that some cards would not boot the P2 after a reset until the card had been put idle at

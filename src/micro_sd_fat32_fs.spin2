@@ -2549,6 +2549,9 @@ PUB openFileWrite(p_path) : handle
 '' entry names a first cluster the volume does not have, or gives a size and no first cluster
 '' (cluster 0 with size above 0), as in openFileRead().
 ''
+'' When every handle slot is in use the call returns E_TOO_MANY_FILES before it looks at the
+'' directory: nothing is opened and nothing is read or written.
+''
 '' A file whose directory entry has the read-only attribute is refused with E_FILE_PROTECTED
 '' (-48), and nothing is opened or changed: the FAT specification says writes to such a
 '' file should fail. openFileRead() still opens it; deleteFile(), rename() and moveFile() refuse
@@ -2582,6 +2585,13 @@ PUB createFileNew(p_path) : handle
 '' to fit. Lower case is accepted and stored upper case. ".." earlier in the path is
 '' ordinary navigation and is accepted. A name whose first character is $E5 is stored as $05
 '' on the card, as the FAT specification requires.
+''
+'' The new entry is written with DIR_NTRes 0 (and every byte of it not named here zero): the
+'' name, the archive attribute, the creation and modification time and date, first cluster 0
+'' and size 0.
+''
+'' When every handle slot is in use the call returns E_TOO_MANY_FILES before it looks at the
+'' directory: nothing is created and nothing is written.
 ''
 '' The new file has no cluster. Its directory entry names first cluster 0 and size 0 until the
 '' next syncHandle(), sync(), closeFileHandle() or idle flush after data has been written: the
@@ -2646,6 +2656,22 @@ PUB closeFileHandle(handle) : status
 '' earlier failure is not dropped: it is what the close that finally succeeds returns.
 '' The close's own failure is reported once, by the call that returns it, so a retried
 '' close that writes every byte of a handle with no earlier failure returns SUCCESS.
+''
+'' WHAT IS LATCHED. The latch holds the first failure of any of these on this handle: a stop
+'' of readHandle() or writeHandle() with a reason in handleError() (including a full disk, a
+'' bad chain, the size cap and a failed cluster step); the write of a data sector, whichever
+'' call made it (a write, a seek, a sync, the idle flush or a close); the read of the
+'' directory entry's sector; and the write of that sector, whichever call made it:
+'' syncHandle(), syncAllHandles(), sync(), closeFileHandle() or the idle flush (a retry of
+'' an entry left stale included). The first failure stays; a later failure
+'' does not replace it, and a later success -- a retry that lands every byte and the entry --
+'' does not erase it. A call refused before it was attempted (a negative count, a handle of the
+'' wrong kind) is not latched. The latch is cleared only when the handle is released, by
+'' this close or by unmount() or stop(); a close that itself fails returns its own error and
+'' leaves the latch holding what it held before that close.
+''
+'' closeFileHandle() writes no FSInfo sector: the free-cluster count reaches the card at sync(),
+'' unmount() and the idle flush.
 ''
 '' So a SUCCESS from this method means what a caller would assume it means: every byte
 '' handed to this handle reached the card, and the directory entry describes it.
@@ -2743,6 +2769,13 @@ PUB writeHandle(handle, p_buffer, count) : bytes_written
 '' accepted and the return is E_FILE_TOO_LARGE itself. The count is never larger than the
 '' count you asked for, so it stays positive and `< 0` is a correct error test here;
 '' isHandleError() gives the same answer.
+''
+'' WHAT IS ON THE CARD WHEN THE CALL RETURNS. Every full sector the write moves past is
+'' written to the card, and every cluster the write takes is allocated in both FATs, before
+'' the call returns. The sector the write ends in is held in the handle's buffer until a later
+'' write, a seek, a sync or the close writes it (and the idle flush may); the directory entry
+'' that names the new size, and a first cluster taken by the first write, reach the card only
+'' at a sync or close.
 ''
 '' A count of 0 returns 0. A NEGATIVE COUNT returns E_INVALID_PARAM, writes nothing and
 '' leaves the position and the size unchanged; a later closeFileHandle() does not report it.
@@ -2895,6 +2928,16 @@ PUB syncHandle(handle) : status
 '' published here once the file has a size. Every read handle open on the same entry is given
 '' the size published.
 ''
+'' The entry's sector is read, and these fields of the entry are written: the file size, the
+'' start cluster (0 while the size is 0; both its high and low words), the modification time
+'' and date, and the archive bit of the attribute byte (the other attribute bits are kept).
+'' Every other byte of the entry, and of the rest of its sector, is left as it was.
+''
+'' A failure of the data sector's write, of the entry sector's read or of its write is returned
+'' here and is also latched as this handle's first failure, if it has none yet: a later
+'' syncHandle() or closeFileHandle() that succeeds does not erase it, and the close that
+'' releases the handle returns it (see closeFileHandle()). The latch is not read by handleError().
+''
 '' syncHandle() writes no FSInfo sector: the free-cluster count reaches the card at sync(),
 '' unmount() and the idle flush.
 ''
@@ -2916,7 +2959,11 @@ PUB syncAllHandles() : status
 '' Useful before risky operations or for periodic safety.
 ''
 '' Every dirty handle is attempted even after one fails, so as much data as possible
-'' reaches the card; the FIRST failure encountered is what comes back.
+'' reaches the card; the FIRST failure encountered is what comes back. Each handle's own
+'' failure is also latched on that handle, as syncHandle() latches it.
+''
+'' syncAllHandles() writes no FSInfo sector: the free-cluster count reaches the card at sync(),
+'' unmount() and the idle flush.
 ''
 '' @returns status - SUCCESS (0) if every write handle synced cleanly, otherwise the
 ''                   negative error code of the first handle that failed
@@ -4036,6 +4083,11 @@ PUB handleError(handle) : status | slot
 '' E_INVALID_HANDLE rather than SUCCESS -- its slot is back in the pool and has no outcome
 '' to report -- so read this BEFORE closeFileHandle() or unmount(), which releases every
 '' handle. A handle kept open by a failed closeFileHandle() is not closed, and still answers.
+''
+'' This reports the LAST read or write only. It is not the first-failure latch that
+'' closeFileHandle() returns, and syncHandle() and the close do not set it: a failed data or
+'' directory-entry write during a sync is returned by that sync and latched for the close,
+'' and leaves this value as the last readHandle()/writeHandle() set it.
 ''
 '' This is a pure accessor -- it reads a DAT variable directly and issues no command, so it
 '' does not disturb ERROR().
@@ -10229,7 +10281,7 @@ PRI flushHandleBuffer(handle) : status | p_buf, wr_status
       ' *** LATCH HERE, BECAUSE THIS IS THE ONLY POINT EVERY FLUSH PASSES THROUGH. ***
       ' Latching only from do_read_h and do_write_h would leave a hole: sync(), syncHandle(),
       ' syncAllHandles() and the background idle flush all reach the card via do_sync_h, and
-      ' do_sync_h touches neither error slot. A caller whose data failed during a sync would
+      ' do_sync_h latches only its directory-entry failures, not this flush's. A caller whose data failed during a sync would
       ' get SUCCESS from closeFileHandle() -- exactly the report the sticky slot exists to
       ' prevent. This method is "shared by EVERY path that evicts or invalidates a handle
       ' buffer", which makes it the right choke point.
@@ -10253,6 +10305,15 @@ PRI flushHandleBuffer(handle) : status | p_buf, wr_status
 PRI do_sync_h(handle) : status | wr_status, rd_status
 ' Sync handle buffer to disk - flushes pending writes and updates directory.
 ' Does NOT close handle - file remains open for further operations.
+'
+' THE FIRST-ERROR LATCH (h_first_error) TAKES EVERY WRITE THE HANDLE'S OWN DATA OR ENTRY
+' NEEDS, FROM THIS ONE METHOD. The data sector's write is latched in flushHandleBuffer(); the
+' directory-entry read and the entry write are latched here. Every route that writes a
+' handle's entry passes through this method -- syncHandle(), syncAllHandles(), sync(), the
+' unmount, closeFileHandle() and the background idle flush (a retry of a stale entry
+' included) -- so a failure on any of them is latched. The first failure wins; a retry that
+' lands does not clear it. The latch is cleared only when the slot is released (freeHandle),
+' and a close that itself fails restores it to what it held before that close.
 '
 ' Takes a SLOT that is in use, never a caller's token: CMD_SYNC_H decodes the token in the
 ' dispatcher, and do_close_h, do_sync_all and do_idle_flush pass slots they have already
@@ -10283,6 +10344,8 @@ PRI do_sync_h(handle) : status | wr_status, rd_status
       if (rd_status := readSector(h_dir_sector[handle], BUF_DIR)) < 0
         DEBUG[CH_FILE]("  [do_sync_h] Directory read FAILED for sector ", udec_(h_dir_sector[handle]))
         status := rd_status
+        if h_first_error[handle] == SUCCESS             ' Latched as the data flush latches: first failure wins, and a later retry that lands does not erase it
+          h_first_error[handle] := rd_status
       else
         LONG[@dir_buf + h_dir_offset[handle] + DE_FILESIZE_OFFSET] := h_size[handle]
         LONG[@dir_buf + h_dir_offset[handle] + DE_WRT_TIME_OFFSET] := date_stamp  ' Update modification timestamp
@@ -10299,6 +10362,8 @@ PRI do_sync_h(handle) : status | wr_status, rd_status
         if (wr_status := storeSector(h_dir_sector[handle], BUF_DIR)) < 0
           DEBUG[CH_FILE]("  [do_sync_h] Directory write FAILED for sector ", udec_(h_dir_sector[handle]))
           status := wr_status
+          if h_first_error[handle] == SUCCESS           ' Latched as the data flush latches: first failure wins, and a later retry that lands does not erase it
+            h_first_error[handle] := wr_status
       ' Track the directory entry's staleness in its OWN flag: re-arming
       ' HF_DIRTY here would be cancelled by any intervening buffer-evicting
       ' flush (seek, read), silently dropping the background retry.
