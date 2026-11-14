@@ -695,7 +695,7 @@
       "replacement": "                  if FALSE\n",
       "suites": {
         "SD_RT_volume_tests": {
-          "must_fail": ["A volume found not closed cleanly mounts with an unknown FSInfo count, so a session that moves the hint leaves the planted count and hint on the card"]
+          "must_fail": ["A volume found not closed cleanly mounts with an unknown FSInfo count: a session that changes the FAT writes unknown over the count the card holds, and one that only reads writes nothing"]
         }
       }
     },
@@ -707,7 +707,7 @@
       "replacement": " AND (vol_flags_mount & VF_NOT_CLEAN) <> 0\n",
       "suites": {
         "SD_RT_volume_tests": {
-          "must_fail": ["A volume found not closed cleanly mounts with an unknown FSInfo count, so a session that moves the hint leaves the planted count and hint on the card"]
+          "must_fail": ["A volume found not closed cleanly mounts with an unknown FSInfo count: a session that changes the FAT writes unknown over the count the card holds, and one that only reads writes nothing"]
         }
       }
     },
@@ -3085,9 +3085,22 @@
       "name": "fragments-counts-an-empty-file",
       "helper": "do_file_fragments (the size-0 entry)",
       "edit": "fileFragments() counts the chain a size-0 file entry names instead of returning 0",
-      "target": "if start_cluster +< ROOT_CLUSTER OR (fileSize() == 0 AND NOT (attributes() & ATTR_DIRECTORY))",
-      "replacement": "if start_cluster +< ROOT_CLUSTER",
+      "target": "  elseif fileSize() == 0 AND NOT (attributes() & ATTR_DIRECTORY)\n    count := 0",
+      "replacement": "  elseif FALSE\n    count := 0",
       "note": "No test exists yet. Proposed test for SD_RT_defrag_tests (tier 2): \"fileFragments() of an empty file whose entry names a live cluster returns 0 and isFileContiguous() is FALSE (raw)\". Fixture: A of one cluster, B created empty and closed, B's entry planted raw (first cluster = A's cluster, size 0). Known answers: fileFragments(B) = 0; isFileContiguous(B) = FALSE; the same for an empty file naming cluster 0 (0, FALSE); fileFragments(A) = 1 and a directory's chain is still counted. Under the edit fileFragments(B) = 1 and isFileContiguous(B) = TRUE.",
+      "suites": {
+        "SD_RT_defrag_tests": {
+          "survivor_check": []
+        }
+      }
+    },
+    {
+      "name": "fragments-judges-the-cluster-of-an-empty-entry",
+      "helper": "do_file_fragments (the order of the size-0 test and the first-cluster check)",
+      "edit": "the entry's first cluster is judged before its size, so an empty entry that names a cluster the volume does not have is E_BAD_CHAIN, not 0",
+      "target": "  elseif fileSize() == 0 AND NOT (attributes() & ATTR_DIRECTORY)\n    count := 0",
+      "replacement": "  elseif (clus_status := checkEntryCluster(firstCluster())) < 0\n    count := clus_status\n  elseif fileSize() == 0 AND NOT (attributes() & ATTR_DIRECTORY)\n    count := 0",
+      "note": "No test exists yet. Proposed test for SD_RT_defrag_tests (tier 2): \"fileFragments() of an empty file whose entry names a cluster the volume does not have returns 0, and isFileContiguous() is FALSE (raw)\". Fixture: B created empty and closed, B's entry planted raw with size 0 and first cluster set in turn to 1, the volume's last cluster + 1, and $8000_0002. Known answers: fileFragments(B) = 0 for each (not E_BAD_CHAIN); isFileContiguous(B) = FALSE; the entry and both FATs as planted. A non-empty file whose entry names the last cluster + 1 (size 100) still returns E_BAD_CHAIN. Under the edit the empty entries return E_BAD_CHAIN.",
       "suites": {
         "SD_RT_defrag_tests": {
           "survivor_check": []
@@ -3157,10 +3170,36 @@
     {
       "name": "open-write-follows-a-cycle",
       "helper": "do_open_write (the cycle test of the chain walk)",
-      "edit": "the walk to the file's last cluster no longer notices a link back to a visited cluster",
-      "target": "if next_link == lap_clus",
-      "replacement": "if FALSE",
-      "note": "No test exists yet. Proposed test for SD_RT_file_write_tests: \"openFileWrite() of a file whose chain links back to a visited cluster within the clusters its size spans returns E_BAD_CHAIN and nothing on the card changes (raw)\". Fixture: a file of four clusters (size 3 * clusterBytes + 1) c1 c2 c3 c4, with c3's cell planted raw (both FATs) to c2. Known answers: openFileWrite = E_BAD_CHAIN; FAT1, FAT2, the entry and the data sectors as before; after unmount() FAT[1]'s clean-shutdown bit clear. A second case plants c1's own cell to c1 (a self-loop): E_BAD_CHAIN. Under the edit the open succeeds and the handle sits on a cluster inside the cycle.",
+      "edit": "the walk of the file's chain no longer notices a link back to a visited cluster",
+      "target": "        if next_link == lap_clus",
+      "replacement": "        if FALSE",
+      "note": "No test exists yet. Proposed test for SD_RT_file_write_tests: \"openFileWrite() of a file whose chain links back to a visited cluster, in the clusters its size spans or in the tail beyond them, returns E_BAD_CHAIN and nothing on the card changes (raw)\". Fixture A: a file of four clusters (size 3 * clusterBytes + 1) c1 c2 c3 c4, with c3's cell planted raw (both FATs) to c2. Fixture B: a file of two clusters (size clusterBytes + 1) c1 c2, with c2's cell planted raw to c1 (a short cycle the size spans entirely). Fixture C: a file of two clusters (size 1) c1 c2 with c2's cell planted to c2 (a cycle in the tail beyond the size). Fixture D: c1's own cell planted to c1 (a self-loop, size 1). Known answers: openFileWrite = E_BAD_CHAIN for each; FAT1, FAT2, the entry and the data sectors as before; after unmount() FAT[1]'s clean-shutdown bit clear. Under the edit the walk runs to the volume's cluster-count bound, which also returns E_BAD_CHAIN, so the answers are the same and only the time differs: the edit survives an answer-only test, because the volume's cluster-count bound then refuses the same chain; to catch it the test must also bound the walk's work (a count of FAT sector reads if the test hooks give one, else the elapsed time): a cycle of L clusters entered after M links is refused within 2 * (M + L) + L cell reads.",
+      "suites": {
+        "SD_RT_file_write_tests": {
+          "survivor_check": []
+        }
+      }
+    },
+    {
+      "name": "open-write-stops-walking-at-the-size",
+      "helper": "do_open_write (the walk past the cluster the size needs)",
+      "edit": "the walk stops at the cluster the size needs, so the tail beyond it is never walked, as before the whole chain was",
+      "target": "          h_cluster[handle] := current_cluster\n        next_link := chainNext(current_cluster)",
+      "replacement": "          h_cluster[handle] := current_cluster\n          chain_steps++\n          quit\n        next_link := chainNext(current_cluster)",
+      "note": "No test exists yet. Proposed test for SD_RT_file_write_tests: \"openFileWrite() of a file whose chain has a cycle only in the tail beyond the size's last cluster returns E_BAD_CHAIN (raw)\". Fixture: a file of two clusters c1 c2 (size 1), c2's cell planted raw (both FATs) to c2, and a second case with a third cluster c3 where c2 -> c3 -> c2. Known answers: openFileWrite = E_BAD_CHAIN; FAT1, FAT2 and the entry as before. Third case: a tail that ends (c1 -> c2 -> c3 -> end mark, size 1) opens, and a write of three clusters' bytes follows the tail and reaches c3's end without allocating (the file's size grows, the FAT unchanged). Under the edit the first two cases open and a write that reaches the tail walks the cycle.",
+      "suites": {
+        "SD_RT_file_write_tests": {
+          "survivor_check": []
+        }
+      }
+    },
+    {
+      "name": "open-write-chain-bound-removed",
+      "helper": "do_open_write (the bound on the walk)",
+      "edit": "the walk is no longer bounded by the volume's cluster count",
+      "target": "        if ++chain_steps +> maxChainClusters()",
+      "replacement": "        if ++chain_steps +> $7FFF_FFFF",
+      "note": "Survivor by construction on any volume a test can build: the cycle test refuses a cyclic chain within 2 * (M + L) + L links, and a walk can reach the volume's cluster count first only on a chain of about a third of the volume's clusters or more that then cycles. The bound is a backstop for that case and for a FAT that changes under the walk.",
       "suites": {
         "SD_RT_file_write_tests": {
           "survivor_check": []
@@ -3193,6 +3232,57 @@
       "suites": {
         "SD_RT_directory_tests": {
           "survivor_check": []
+        }
+      }
+    },
+    {
+      "name": "publish-keeps-reader-on-empty-entrys-cluster",
+      "helper": "publishToReaders (a reader opened on a damaged empty entry)",
+      "edit": "a reader whose size is 0 but whose first cluster is a cluster of the volume is not moved to the writer's first cluster when the writer publishes",
+      "target": "if (h_size[idx] == 0 OR h_start_clus[idx] < ROOT_CLUSTER) AND h_size[handle] <> 0 AND",
+      "replacement": "if h_start_clus[idx] < ROOT_CLUSTER AND",
+      "note": "No test exists yet. Proposed test for SD_RT_multihandle_tests: \"A reader opened on an empty entry that names another file's cluster reads the writer's bytes, not the other file's, once the writer syncs (raw)\". Fixture: A of one cluster holding 100 bytes of pattern P; B created empty and closed, B's entry planted raw (first cluster = A's cluster, size 0); a read handle on B opened, then a write handle on B that writes 100 bytes of pattern Q and syncs. Known answers: both opens return handles; after the sync the reader's fileSizeHandle = 100, readHandle(100) = 100 and the bytes are pattern Q; A's cluster is unchanged on the card (raw) and B's entry names a different cluster. Second case: the writer has written but not synced: the reader's size is 0 and readHandle returns 0. Under the edit the reader's size becomes 100 and it reads A's pattern P.",
+      "suites": {
+        "SD_RT_multihandle_tests": {
+          "survivor_check": []
+        }
+      }
+    },
+    {
+      "name": "publish-moves-reader-for-a-writer-with-no-size",
+      "helper": "publishToReaders (the writer's size)",
+      "edit": "a reader is moved to the writer's first cluster whatever size the writer publishes",
+      "target": " AND h_size[handle] <> 0 AND h_start_clus[handle] >= ROOT_CLUSTER",
+      "replacement": " AND h_start_clus[handle] >= ROOT_CLUSTER",
+      "note": "Survivor by construction as far as a reader can tell: the move only matters when a writer holds a first cluster at a size of 0, which a createFileContiguous() reservation does; the reader's size stays 0 and nothing is read from the cluster it was placed on, and the next publication with a size places it again. Proposed test in SD_RT_multihandle_tests if a difference is wanted: a reader on a created-contiguous empty file, the writer synced at size 0, then the reader's tellHandle and fileSizeHandle are 0 and readHandle returns 0.",
+      "suites": {
+        "SD_RT_multihandle_tests": {
+          "survivor_check": []
+        }
+      }
+    },
+    {
+      "name": "unclean-mount-count-kept-after-fat-change",
+      "helper": "commitFatSector (a count the mount distrusted)",
+      "edit": "a session that changes the FAT under a count the mount distrusted does not tell the card the count is unknown",
+      "target": "  elseif fsi_card_count +<= total_clusters\n    fsi_count_dropped := TRUE",
+      "replacement": "  elseif FALSE\n    fsi_count_dropped := TRUE",
+      "suites": {
+        "SD_RT_volume_tests": {
+          "must_fail": ["A volume found not closed cleanly mounts with an unknown FSInfo count: a session that changes the FAT writes unknown over the count the card holds, and one that only reads writes nothing"]
+        }
+      }
+    },
+    {
+      "name": "unclean-mount-count-dropped-without-a-change",
+      "helper": "do_mount (the count the card holds)",
+      "edit": "the mount does not record the count the card holds in fsi_card_count: it stays unknown, so a distrusted count is never seen as one the card holds and an equal adopted count is written again",
+      "target": "                  fsi_card_count := fsi_free_count                                                  '  what the card holds, whatever the driver goes on to trust\n",
+      "replacement": "",
+      "note": "With the line removed fsi_card_count keeps the $FFFF_FFFF the mount set before the read, so commitFatSector() never sees a count the card holds: the first case of the test named below fails (the card keeps the planted count after the FAT change). A second behaviour has no test yet: a freeSpace() scan that finds the count the card already holds writes nothing. Proposed test for SD_RT_volume_tests: \"A volume found not closed cleanly whose freeSpace() scan finds the count the card holds writes no FSInfo (raw)\". Fixture: FAT[1] planted with the clean-shutdown bit 0, FSInfo planted valid with count = the raw free cell count and hint HINT_PAST, mounted, freeSpace(), sync(), unmount(). Known answers: freeSpace() = raw free cells * sectors per cluster; sync() and unmount() = SUCCESS; FSInfo byte for byte as planted (raw). Under the edit the card's count is recorded as unknown, the adopted count differs from it, the sector is written, and the hint HINT_PAST goes out as unknown, so the bytes differ.",
+      "suites": {
+        "SD_RT_volume_tests": {
+          "must_fail": ["A volume found not closed cleanly mounts with an unknown FSInfo count: a session that changes the FAT writes unknown over the count the card holds, and one that only reads writes nothing"]
         }
       }
     }

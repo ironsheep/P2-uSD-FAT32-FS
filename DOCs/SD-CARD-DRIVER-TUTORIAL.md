@@ -701,7 +701,7 @@ PUB seekHandle(handle, position) : result
 | `handle` | File handle |
 | `pos` | Byte offset from start of file |
 
-**Returns:** `SUCCESS` (0) on success, or a negative error code: `E_END_OF_FILE` if the position is beyond the end of the file (or of its chain), `E_BAD_CHAIN` if the file's cluster chain links to a cluster the volume cannot have, or a card-level code if a sector could not be read
+**Returns:** `SUCCESS` (0) on success, or a negative error code: `E_END_OF_FILE` if the position is beyond the end of the file, `E_BAD_CHAIN` if the file's cluster chain links to a cluster the volume cannot have or ends before a position inside the file's size, or a card-level code if a sector could not be read
 
 ### Seeking Examples
 

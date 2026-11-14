@@ -556,20 +556,32 @@ behave alike, and high-speed mode can be left without stranding the card.
 - **`fileFragments()` of an empty file returns 0.** A size-0 entry that named a cluster
   returned that chain's fragment count (1 or more), and `isFileContiguous()` returned TRUE for
   an empty file. The documented 0 is returned whatever cluster the entry names, and
-  `isFileContiguous()` is FALSE. A directory's chain is still counted.
+  `isFileContiguous()` is FALSE. A directory's chain is still counted. The size is judged
+  before the entry's first cluster, so an empty entry that names a cluster the volume does not
+  have returns 0 too, not `E_BAD_CHAIN`.
+
+- **A reader opened on a damaged empty entry never serves the cluster the entry named.** A read
+  handle opened on a size-0 entry that named a cluster kept that cluster when a writer on the
+  same file published its first bytes, and read another file's data as the new file's. A
+  reader whose size is 0 is now placed on the first cluster the writer allocated when the
+  writer publishes a non-zero size.
 
 - **A create refused for lack of a cluster no longer changes FSInfo.** Growing a full
   directory moved the next-free-cluster hint before it allocated, and left it there when the
   allocation failed, so a create documented to write nothing made the next `sync()`,
   idle flush or `unmount()` rewrite the FSInfo sector. A growth that fails now puts the hint
-  back.
+  back; the free count follows the FAT writes that landed (it is restored when the undo frees
+  the cluster again, and a cluster the undo could not free stays counted as in use).
 
 - **`openFileWrite()` refuses a chain that cycles.** The open walked a cyclic chain without
-  noticing and placed the append inside the cycle, over the file's own earlier clusters. A
-  chain that links back to a cluster it has visited, within the clusters the size spans, is
-  refused with `E_BAD_CHAIN`. A chain longer than its size is legal (a contiguous reservation
-  is one) and an append still goes on into it. `readHandle()` and `seekHandle()` are bounded
-  by the size, not by the chain: a
+  noticing and placed the append inside the cycle, over the file's own earlier clusters. It now
+  walks the file's whole chain, to its end-of-chain mark, and a chain that links back to a
+  cluster it has visited anywhere along its length (in the clusters the size spans or in the
+  tail beyond them, whatever the cycle's length) or has more clusters than the volume is
+  refused with `E_BAD_CHAIN`; the walk reads every cluster's FAT cell, so the open of a large
+  file takes longer. A chain longer than its size is legal when it ends (a contiguous
+  reservation is one) and an append still goes on into it. `readHandle()` and `seekHandle()`
+  are bounded by the size, not by the chain: a
   cyclic damaged file serves the cycle's clusters again as later bytes and nothing is
   corrupted; their documentation says so and names fsck. `readHandle()` now documents
   `E_BAD_CHAIN` (a link the volume cannot have, or a chain that ends before the size).
@@ -597,7 +609,7 @@ behave alike, and high-speed mode can be left without stranding the card.
   `sync()` the full unmount-grade pass; before power-down or card removal call `unmount()`
   (or `stop()`). The code is unchanged. While the driver does not know the free count no FSInfo
   sector is written, except the `$FFFF_FFFF` a session writes when its own FAT changes took a
-  known count out of range. `sync()` can also return `E_NOT_MOUNTED` and `E_BAD_FSINFO`.
+  known count out of range or changed the FAT under a count the mount distrusted. `sync()` can also return `E_NOT_MOUNTED` and `E_BAD_FSINFO`.
 - **`volumeLabel()` is empty after `unmount()` and `stop()`.** It used to keep returning the
   departed card's label until the next `mount()`. It now reads an empty string with no volume
   mounted, as `sectorsPerCluster()` and `clusterBytes()` read 0.
@@ -606,7 +618,9 @@ behave alike, and high-speed mode can be left without stranding the card.
   session did not end cleanly (`VF_NOT_CLEAN`) or recorded a disk error (`VF_DISK_ERROR`), as it
   already did for a count above the volume's cluster count. While the count is unknown the
   driver writes no FSInfo sector, except the `$FFFF_FFFF` a session writes when its own FAT
-  changes took a known count out of range. A `freeSpace()` scan that completes now gives the
+  changes took a known count out of range, or changed the FAT under a count the mount
+  distrusted (the card still holds that count, which those changes make wrong); a session
+  that only reads writes no FSInfo sector. A `freeSpace()` scan that completes now gives the
   driver the exact count it found, so the next `sync()`, idle flush or `unmount()` writes a
   correct count; a volume whose FSInfo sector failed the mount (a wrong signature, unreadable)
   is not repaired this way, and is never written (so it never reports `E_BAD_FSINFO`; that

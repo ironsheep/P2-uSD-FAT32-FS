@@ -2358,8 +2358,10 @@ PUB mount(_cs, _mosi, _miso, _sck) : status
 '' was not closed cleanly (clean-shutdown bit clear: VF_NOT_CLEAN) or recorded a disk error
 '' (hard-error bit clear: VF_DISK_ERROR), because a count written by a session that did not
 '' end cleanly may be wrong. While the count is unknown no FSInfo sector is written, except
-'' that a session whose own FAT changes took a known count out of range writes $FFFF_FFFF,
-'' so the card does not keep a count those changes made wrong. A complete freeSpace() scan
+'' that a session whose own FAT changes took a known count out of range, or changed the FAT
+'' under a count the mount distrusted (the card then still holds that count), writes
+'' $FFFF_FFFF, so the card does not keep a count those changes made wrong; a session that
+'' only reads writes no FSInfo sector. A complete freeSpace() scan
 '' counts the FAT, and the exact count it finds replaces the unknown one (when the FSInfo
 '' sector passed the mount), so the next sync(), idle flush or unmount() writes a right count.
 '' A volume found unclean stays flagged: the unmount does not set the clean-shutdown bit again
@@ -2529,7 +2531,9 @@ PUB openFileRead(p_path) : handle
 '' read. The first cluster is judged before the size, so an empty file (size 0) whose entry
 '' names cluster 1, a cluster past the volume's last, or a number of 2^31 and above is
 '' refused the same way; an empty file whose entry names cluster 0 or any cluster of the
-'' volume opens, and that cluster is never read.
+'' volume opens, and that cluster is never read: a read of the empty file ends at its size, and
+'' if a writer on the same file then publishes a size, this handle is moved to the first cluster
+'' that writer allocated, not the one the empty entry named.
 ''
 '' A name that is not an 8.3 name (more than 8 characters before the dot, more than 3 after
 '' it, a second dot) is not on the card: it returns E_FILE_NOT_FOUND. It is never shortened to
@@ -2573,14 +2577,16 @@ PUB openFileWrite(p_path) : handle
 '' write to it at the end returns E_FILE_TOO_LARGE.
 ''
 '' Opening a file whose size is a multiple of 512 bytes reads its last sector, so the open
-'' can fail with that read's error. A file whose cluster chain is shorter than its size, or
-'' whose chain links to a cluster the volume cannot have (0, 1, the bad-cluster mark, a
-'' number past the last cluster), or whose chain links back to a cluster it has already
-'' visited (a cycle within the clusters its size spans), is refused with E_BAD_CHAIN. So is a
+'' can fail with that read's error. The open walks the file's WHOLE cluster chain, to its
+'' end-of-chain mark, and refuses with E_BAD_CHAIN a file whose chain is shorter than its
+'' size, or links anywhere along its length to a cluster the volume cannot have (0, 1, the
+'' bad-cluster mark, a number past the last cluster), or links back anywhere along its length
+'' to a cluster it has already visited (a cycle, in the clusters the size spans or in the tail
+'' beyond them), or has more clusters than the volume. So is a
 '' file whose directory entry names a first cluster the volume does not have, or gives a size
 '' and no first cluster (cluster 0 with size above 0), as in openFileRead(). A chain longer
-'' than the size needs is legal, and an append that reaches the end of the size's last cluster
-'' goes on into it (see writeHandle()).
+'' than the size needs is legal when it ends, and an append that reaches the end of the size's
+'' last cluster goes on into it (see writeHandle()).
 ''
 '' When every handle slot is in use the call returns E_TOO_MANY_FILES before it looks at the
 '' directory: nothing is opened and nothing is read or written.
@@ -3429,7 +3435,8 @@ PUB freeSpace() : sectorCount
 '' unknown because the volume was not closed cleanly, its hard-error bit was clear, or the
 '' count was out of range, or a session's changes took the count out of range -- the exact
 '' count the scan found becomes the driver's count, and the next sync(), the idle flush or
-'' unmount() writes it to the FSInfo sector. A volume whose FSInfo sector failed the mount
+'' unmount() writes it to the FSInfo sector (unless the sector already holds that count and
+'' the same next-free hint, when nothing is written). A volume whose FSInfo sector failed the mount
 '' (a signature wrong or the sector unreadable) is not repaired this way.
 ''
 '' *** THE COUNT IS UNSIGNED. *** A FAT32 volume has fewer than 2^32 sectors, so the count
@@ -3538,7 +3545,8 @@ PUB fileFragments(p_path) : fragment_count
 '' returns 0 and the chain it names is not read. (A directory's entry has size 0 too; the
 '' chain of a directory is counted.) A chain that links to a cluster the volume does not have,
 '' or back to a cluster it has already visited (a cycle), has no fragment count and returns
-'' E_BAD_CHAIN, as does an entry whose first cluster is not a cluster of the volume.
+'' E_BAD_CHAIN, as does an entry that is not empty whose first cluster is not a cluster of the
+'' volume.
 ''
 '' @param p_path - Pointer to null-terminated path string
 '' @returns fragment_count - Fragment count (1 = contiguous), 0 if empty, or negative error code
@@ -9216,6 +9224,7 @@ PRI do_mount() : status | reserved, pPart, pVBR, pFSI, p_entry, next_cluster, rd
                 if fsiLeadSig(pFSI) == FSINFO_LEAD_SIG AND fsiStructSig(pFSI) == FSINFO_STRUCT_SIG AND fsiTrailSig(pFSI) == FSINFO_TRAIL_SIG
                   fsi_valid := TRUE
                   fsi_free_count := fsiFreeClusters(pFSI)
+                  fsi_card_count := fsi_free_count                                                  '  what the card holds, whatever the driver goes on to trust
                   fsi_nxt_free := fsiNextFreeHint(pFSI)
                   ' FSI_Free_Count is only the last count the previous driver knew, "not
                   ' necessarily correct" and to "be range checked at least to make sure it is
@@ -9229,11 +9238,13 @@ PRI do_mount() : status | reserved, pPart, pVBR, pFSI, p_entry, next_cluster, rd
                   ' recorded a disk error (hard-error bit clear) may have changed after the count
                   ' was written, so the count is a hint that may be wrong (fatgen103). It is
                   ' treated as unknown too; freeSpace() counts the FAT and the count it finds
-                  ' replaces the unknown one.
+                  ' replaces the unknown one. The card keeps the count it holds
+                  ' (fsi_card_count) until this session changes the FAT, when the next FSInfo
+                  ' update writes "unknown" over it (see commitFatSector()); a session that
+                  ' changes nothing writes nothing.
                   if fsi_free_count <> $FFFF_FFFF AND (vol_flags_mount & (VF_NOT_CLEAN | VF_DISK_ERROR)) <> 0
                     DEBUG[CH_MOUNT]("  [do_mount] FSInfo: free_count ", udec(fsi_free_count), " comes from a session that did not end cleanly, treated as unknown")
                     fsi_free_count := $FFFF_FFFF
-                  fsi_card_count := fsi_free_count
                   fsi_card_hint := fsi_nxt_free
                   DEBUG[CH_MOUNT]("  [do_mount] FSInfo: free_count=", udec(fsi_free_count), " nxt_free=", udec(fsi_nxt_free))
                 else
@@ -9515,7 +9526,7 @@ PRI do_open_read(p_path) : handle | start_cluster, clus_status
     h_flags[handle] := HF_READ
     DEBUG[CH_FILE]("  [do_open_read] Success: handle=", udec_(handle), " size=", udec_(h_size[handle]), " cluster=", udec_(start_cluster))
 
-PRI do_open_write(p_path) : handle | start_cluster, current_cluster, next_link, file_size, cluster_count, rd_status, clus_status, lap_clus, lap_steps, lap_len
+PRI do_open_write(p_path) : handle | start_cluster, current_cluster, next_link, file_size, cluster_count, rd_status, clus_status, lap_clus, lap_steps, lap_len, chain_steps
 ' Open file for writing/append - opens existing file for appending.
 ' Enforces single-writer policy: only one write handle per file allowed.
 ' Position is set to end of file for appending.
@@ -9527,10 +9538,13 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, next_link, 
 ' a cluster boundary follows or grows the chain. Without the read, the first write would
 ' be taken into the last sector at offset 0 and written over its 512 bytes.
 '
-' A cluster chain that ends before the size does, or that links to a cluster the volume
-' cannot have, or that links back to a cluster it has already visited (a cycle), is refused
-' with E_BAD_CHAIN, as do_read_h refuses an entry and a chain that
-' disagree. So is an entry whose first cluster is not one the volume has (see
+' THE WHOLE CHAIN IS WALKED to its end-of-chain mark, not only as far as the size needs, and
+' the handle is placed on the cluster the size needs. A chain that ends before the size does,
+' or that links to a cluster the volume cannot have anywhere along its length, or that links
+' back to a cluster it has already visited (a cycle) anywhere along its length, or that has
+' more clusters than the volume, is refused with E_BAD_CHAIN (a FAT read that fails returns
+' its own code), as do_read_h refuses an entry and a chain that disagree. A tail beyond the
+' size is therefore known to end, which the cluster advance of a write follows. So is an entry whose first cluster is not one the volume has (see
 ' checkEntryCluster()), and, as do_open_read refuses it, an entry that has a size and no
 ' first cluster (cluster 0 with size above 0); only an empty file carries cluster 0. Each
 ' is refused before any sector is read or written.
@@ -9541,7 +9555,8 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, next_link, 
 ' @param p_path - Pointer to null-terminated path string
 ' @returns handle - Slot (0 to MAX_OPEN_FILES-1) on success, which the dispatcher turns
 '                  into the caller's token; negative error code on failure (E_BAD_CHAIN
-'                  for a chain shorter than the size or with an invalid link, for a first
+'                  for a chain shorter than the size or with an invalid link or a cycle
+'                  anywhere along it, for a first
 '                  cluster the volume does not have, or for a size with no first cluster,
 '                  or the FAT read's or the last sector's read status)
 ' @local start_cluster - Starting cluster of the file
@@ -9554,6 +9569,7 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, next_link, 
 ' @local lap_clus - The visited cluster every link of this lap is compared with (cycle detection)
 ' @local lap_steps - Links followed since lap_clus was taken
 ' @local lap_len - Links in this lap; doubled each time lap_clus is replaced
+' @local chain_steps - Links followed so far, which is also the index of current_cluster in the chain
 
 ' Allocate a handle slot
 
@@ -9622,27 +9638,31 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, next_link, 
       ' Calculate which cluster contains the last byte (unsigned divide, same reason)
       cluster_count := (file_size - 1) +/ (sec_per_clus << SECTOR_SHIFT)
       current_cluster := start_cluster
-      ' A CHAIN THAT LINKS BACK ON ITSELF is refused as validateChain() refuses it (Brent's
-      ' cycle detection: lap_clus is a cluster already visited, replaced after 1, 2, 4 ... links,
-      ' and a valid chain never links to a cluster it has visited). Without it the walk would
-      ' go round the cycle and place the append on a cluster inside it, over the file's own
-      ' earlier clusters.
+      ' THE WHOLE CHAIN IS WALKED, to its end-of-chain mark. The handle is placed on the cluster
+      ' the size needs (index cluster_count, counting the first cluster as 0), and the walk goes
+      ' on past it, so a chain that links back on itself ANYWHERE is refused, including in the
+      ' tail do_write_h will follow from the last cluster. It is refused as validateChain()
+      ' refuses it (Brent's cycle detection: lap_clus is a cluster already visited, replaced
+      ' after 1, 2, 4 ... links, and a valid chain never links to a cluster it has visited), and
+      ' a walk that has visited more clusters than the volume has is refused as well.
       lap_clus := start_cluster
       lap_steps := 0
       lap_len := 1
-      repeat cluster_count
+      chain_steps := 0
+      repeat
+        if chain_steps == cluster_count                 ' current_cluster holds the file's last byte
+          h_cluster[handle] := current_cluster
         next_link := chainNext(current_cluster)
-        if next_link == END_OF_CHAIN
-          ' The chain ends before the size does: the entry and the chain disagree. Taken as
-          ' a cluster number, the end-of-chain marker would place the append at a sector far
-          ' above the data region, where the write loop's metadata floor cannot see it.
-          DEBUG[CH_FILE]("  [do_open_write] Chain ends before the size")
-          freeHandle(handle)
-          return E_BAD_CHAIN
         if next_link < 0                                ' Stale or invalid link -- appending at a position derived
           DEBUG[CH_FILE]("  [do_open_write] Chain step FAILED at cluster ", udec_(current_cluster), ": ", sdec_(next_link))
           freeHandle(handle)                            '  from a garbage chain would write into another file
           return next_link
+        if ++chain_steps +> maxChainClusters()
+          DEBUG[CH_FILE]("  [do_open_write] Chain visits more clusters than the volume has, at cluster ", udec_(current_cluster))
+          freeHandle(handle)
+          return E_BAD_CHAIN
+        if next_link == END_OF_CHAIN
+          quit
         if next_link == lap_clus
           DEBUG[CH_FILE]("  [do_open_write] Chain links back to cluster ", udec_(next_link), " at cluster ", udec_(current_cluster))
           freeHandle(handle)
@@ -9652,7 +9672,14 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, next_link, 
           lap_clus := current_cluster                   ' the next lap compares with the cluster just reached
           lap_steps := 0
           lap_len := lap_len << 1
-      h_cluster[handle] := current_cluster
+      if chain_steps +<= cluster_count
+        ' The chain ends before the size does: the entry and the chain disagree. Taken as
+        ' a cluster number, the end-of-chain marker would place the append at a sector far
+        ' above the data region, where the write loop's metadata floor cannot see it.
+        DEBUG[CH_FILE]("  [do_open_write] Chain ends before the size")
+        freeHandle(handle)
+        return E_BAD_CHAIN
+      current_cluster := h_cluster[handle]              ' the cluster the size needs, placed in the walk above
       h_sector[handle] := clus2sec(current_cluster) + ((file_size - 1) >> SECTOR_SHIFT) & (sec_per_clus - 1)
       ' A size on a sector boundary: hold the last sector, as a write that ended there does.
       ' current_cluster is a cluster of the volume here: an entry with a size and a first
@@ -10007,7 +10034,9 @@ PRI writeAdvanceCluster(handle) : ok | cluster, next_cluster, new_cluster
 '
 ' A LINK THE VOLUME CANNOT HAVE (0, 1, the bad-cluster mark, a number past the last cluster)
 ' is refused by chainNext(): the advance returns FALSE with E_BAD_CHAIN, nothing is allocated
-' and nothing is written past the cluster.
+' and nothing is written past the cluster. The advance tests no cycle itself: a write handle's
+' chain was walked to its end-of-chain mark, cycles refused, when the file was opened (see
+' do_open_write()), and the driver's own growth only appends to it.
 '
 ' A FALSE return has two very different causes -- the card is failing, or the
 ' card is full -- and a caller that cannot tell them apart reports one as the
@@ -10600,17 +10629,20 @@ PRI publishToReaders(handle) | idx
 ' sees exactly the size on the card: never a size whose bytes have not reached it.
 '
 ' Read handles only, matched on the entry's coordinates. A reader's position is never
-' touched. A reader opened on a file that had no cluster (a PC-written empty file, start
-' cluster 0) has size 0 and position 0; the writer's first write allocated the file's first
-' cluster, which the entry now names, so the reader is placed on it as an open would place
-' it, with no sector cached.
+' touched. A reader opened on an empty file has size 0 and position 0, and holds whatever
+' first cluster the entry named: none (a PC-written empty file, start cluster 0) or, on a
+' damaged entry, a cluster the empty file does not own. When the writer publishes a non-zero
+' size, the file's first cluster is the one the writer allocated, which the entry now names,
+' so such a reader (one whose size is 0 or whose first cluster is below 2) is placed on it as
+' an open would place it, with no sector cached, and never serves the cluster the empty entry
+' named.
 '
 ' @param handle - Slot of the write handle whose directory entry just landed
 ' @local idx - Handle slot being checked
 
   repeat idx from 0 TO MAX_OPEN_FILES - 1
     if idx <> handle AND (h_flags[idx] & HF_READ) AND h_dir_sector[idx] == h_dir_sector[handle] AND h_dir_offset[idx] == h_dir_offset[handle]
-      if h_start_clus[idx] < ROOT_CLUSTER AND h_start_clus[handle] >= ROOT_CLUSTER
+      if (h_size[idx] == 0 OR h_start_clus[idx] < ROOT_CLUSTER) AND h_size[handle] <> 0 AND h_start_clus[handle] >= ROOT_CLUSTER
         h_start_clus[idx] := h_start_clus[handle]
         h_cluster[idx] := h_start_clus[handle]
         h_sector[idx] := clus2sec(h_start_clus[handle])
@@ -12956,9 +12988,11 @@ PRI growDirectory() : status, new_clstr | last_clus, hint_before
 ' directory's last cluster (the next-free hint is set there first), as a linked allocation
 ' would start, so a directory's clusters stay together. When the directory's last cluster is
 ' the volume's last, the scan starts at the volume's first data cluster (cluster 2), so the
-' hint set here is a cluster the volume has. A growth that fails for any reason puts the hint
-' back to the value it had before the call, so a refused growth changes nothing FSInfo records;
-' a growth that succeeds leaves the hint where the allocator put it, after the added cluster.
+' hint set here is a cluster the volume has. A growth that fails for any reason puts the
+' next-free hint back to the value it had before the call; the free count is restored only
+' where the cluster was freed again (a failed zeroing or link whose undo succeeded, see
+' below), and a cluster left allocated stays counted as in use. A growth that succeeds leaves
+' the hint where the allocator put it, after the added cluster.
 '
 ' A POWER LOSS BETWEEN THE ZEROING AND THE LINK leaves the added cluster allocated and owned
 ' by no chain: the directory is unchanged and valid, and the cluster is lost space that fsck
@@ -13016,7 +13050,7 @@ PRI growDirectory() : status, new_clstr | last_clus, hint_before
       if new_clstr < 0
         DEBUG[CH_DIR]("  [growDirectory] Undoing the growth FAILED: ", sdec_(new_clstr))
     if status < 0
-      fsi_nxt_free := hint_before                         ' a refused growth leaves the hint where it was found, so it changes nothing FSInfo records
+      fsi_nxt_free := hint_before                         ' a refused growth puts the next-free hint back; the free count follows the FAT writes that landed (see above)
   elseif status == E_DIR_FULL
     DEBUG[CH_DIR]("  [growDirectory] Directory at its size limit, not grown")
   else
@@ -13455,6 +13489,13 @@ PRI commitFatSector(fat_sector, free_delta) : status
 ' and the next mount would accept it. So fsi_count_dropped is set, and updateFSInfo() writes
 ' $FFFF_FFFF to the card, which tells the next mount to count the FAT itself.
 '
+' *** THE SAME HOLDS FOR A COUNT THE MOUNT DISTRUSTED. *** A volume that was not closed
+' cleanly, or recorded a disk error, has its card count treated as unknown ($FFFF_FFFF) while
+' the card still holds an in-range count (fsi_card_count). The first FAT change of the session
+' makes that count wrong, so it too sets fsi_count_dropped and the next FSInfo update writes
+' $FFFF_FFFF. A session that never changes the FAT never gets here and writes no FSInfo.
+' Once the card says unknown (fsi_card_count is $FFFF_FFFF) nothing is set again.
+'
 ' @param fat_sector - The sector's index within a FAT copy (cluster >> 7 for a cluster's cell)
 ' @param free_delta - Change to the free cluster count once FAT1 holds the sector: negative
 '                    for clusters now in use, positive for clusters now free, 0 for a link
@@ -13469,6 +13510,8 @@ PRI commitFatSector(fat_sector, free_delta) : status
     if fsi_free_count < 0 OR fsi_free_count > total_clusters
       fsi_free_count := $FFFF_FFFF
       fsi_count_dropped := TRUE
+  elseif fsi_card_count +<= total_clusters
+    fsi_count_dropped := TRUE                           '  the mount distrusted the count the card holds (see do_mount()); the card's copy is wrong from this FAT change on
   if (status := storeSector(fat2_sec + fat_sector, BUF_FAT)) < 0
     DEBUG[CH_SECTOR]("  [commitFatSector] FAT2 write FAILED at sector ", udec_(fat_sector))
 
@@ -13612,7 +13655,8 @@ PRI noteRawFsInfoWrite(first_sector, count)
 ' sector holds, so what the driver believes the card holds (fsi_card_count, fsi_card_hint) is
 ' set to a pair no real count and hint make, and the next updateFSInfo() writes instead of
 ' finding nothing changed. Called on the worker for every raw write, whether or not it
-' landed, over the whole range asked for. No volume mounted (fsinfo_sec is 0) or a count the
+' landed, over the whole range asked for; the block erase [SD_INCLUDE_TEST_HOOKS] calls it
+' too, over the sectors it erases. No volume mounted (fsinfo_sec is 0) or a count the
 ' driver does not know leaves updateFSInfo() writing nothing, as it does without this.
 '
 ' @param first_sector - First sector of the raw write (absolute LBA)
@@ -13823,10 +13867,12 @@ PRI updateFSInfo() : bSuccess | pFSI, wr_status, rd_status, mark_was_pending, hi
 ' already unknown at mount ($FFFF_FFFF, out of range, from a volume that was not closed
 ' cleanly, or no valid FSInfo) leaves the sector as the mount found it, until freeSpace()
 ' counts the FAT and the count it found is known. A count this session's FAT changes took
-' out of range (fsi_count_dropped, see commitFatSector()) is written as $FFFF_FFFF, because
-' the in-range count on the card is no longer right (fatgen103, the FSI_Free_Count row:
-' $FFFF_FFFF means the count is not known). That can only happen after a valid FSInfo was
-' read at mount.
+' out of range, or that the mount distrusted (a volume not closed cleanly) and the session then
+' changed the FAT under (fsi_count_dropped, see commitFatSector()), is written as $FFFF_FFFF,
+' because the in-range count on the card is no longer right (fatgen103, the FSI_Free_Count
+' row: $FFFF_FFFF means the count is not known). That can only happen after a valid FSInfo
+' was read at mount. A session that did not change the FAT leaves the sector as the mount
+' found it.
 '
 ' THE SECTOR IS WRITTEN ONLY WHEN SOMETHING CHANGED. fsi_card_count and fsi_card_hint are the
 ' count and the hint the card's FSInfo sector holds as far as the driver knows -- as the mount
@@ -14332,20 +14378,27 @@ PRI do_file_fragments(p_path) : count | start_cluster, clus_status
 ' Worker-side handler for CMD_FILE_FRAGMENTS.
 ' Looks up the file and counts its FAT chain fragments.
 '
+' An entry of size 0 that is not a directory is empty and owns no clusters: it counts 0
+' before its first cluster is judged, whatever cluster its entry names, even one the volume
+' does not have. Every other entry's first cluster is judged first.
+'
 ' @param p_path - Pointer to null-terminated path string
 ' @returns count - Fragment count (1 = contiguous), 0 if empty, or negative error code
-'                 (E_BAD_CHAIN when the entry's first cluster is not one the volume has)
+'                 (E_BAD_CHAIN when the first cluster of an entry that is not empty is not
+'                 one the volume has)
 ' @local start_cluster - First cluster named by the file's entry
 ' @local clus_status - checkEntryCluster() result for that cluster
 
   if searchDirectory(p_path) == 0
     count := (search_io_status < 0) ? search_io_status : E_FILE_NOT_FOUND
+  elseif fileSize() == 0 AND NOT (attributes() & ATTR_DIRECTORY)
+    count := 0                                          '  empty file: it owns no clusters, whatever cluster its entry names
   elseif (clus_status := checkEntryCluster(firstCluster())) < 0
     count := clus_status
   else
     start_cluster := firstCluster()
-    if start_cluster +< ROOT_CLUSTER OR (fileSize() == 0 AND NOT (attributes() & ATTR_DIRECTORY))
-      count := 0                                        '  empty file: it owns no clusters, whatever cluster its entry names
+    if start_cluster +< ROOT_CLUSTER
+      count := 0                                        '  no chain: first cluster 0 (a directory entry that names the root)
     else
       count := countFileFragments(start_cluster)
 
@@ -20465,6 +20518,7 @@ PRI do_erase_block(start_sector) : status | resp, end_sector, timeout, failed_cm
   ' sector reads back as is the card's choice, so the clean handle buffers are read from
   ' the card after the erase is over -- see the end of the method.
   invalidateCacheRange(start_sector, end_sector)
+  noteRawFsInfoWrite(start_sector, card_erase_block_sectors)       ' the FSInfo sector may be in the erased range: the change gate must not trust what it last saw
 
 ' CMD32: ERASE_WR_BLK_START_ADDR
 

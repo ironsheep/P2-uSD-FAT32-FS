@@ -44,7 +44,8 @@
 ''   2. the oracle's known answers and the card's records; the card captured in raw mode;
 ''      setVolumeLabel() and sync() with no volume mounted;
 ''   3. FSInfo: a count from a volume not closed cleanly, or with its hard-error bit clear, is
-''      unknown and left alone; freeSpace() adopts its exact count when the count is unknown and
+''      unknown, left alone by a session that only reads and written as unknown by one that
+''      changes the FAT; freeSpace() adopts its exact count when the count is unknown and
 ''      the sector passed the mount (written at the unmount, and at sync()), adopts nothing
 ''      without a valid sector or from a scan that failed (freeSpace() 0, the reason in ERROR());
 ''      a session that changes nothing writes nothing (sync(), the idle flush, the unmount); a
@@ -701,7 +702,7 @@ PRI fsInfoGroup()
 
     utils.startTestGroup(@"FSInfo: what the mount trusts, what freeSpace() repairs, what sync() and the unmount write")
     ifnot bCapFsi
-        fsiNotRun(@"A volume found not closed cleanly mounts with an unknown FSInfo count, so a session that moves the hint leaves the planted count and hint on the card")
+        fsiNotRun(@"A volume found not closed cleanly mounts with an unknown FSInfo count: a session that changes the FAT writes unknown over the count the card holds, and one that only reads writes nothing")
         fsiNotRun(@"freeSpace() on a volume whose FSInfo count is unknown makes the count known: the next unmount writes the exact count it counted")
         fsiNotRun(@"freeSpace() on a volume whose FSInfo sector failed the mount adopts no count: the unmount returns SUCCESS and leaves the sector as found")
         fsiNotRun(@"A changed free count alone is written to FSInfo at sync(): freeSpace() on an unknown count makes the count known and sync() writes it with the hint unchanged")
@@ -730,34 +731,49 @@ PRI fsiNotRun(pTitle)
     utils.startTest(pTitle)
     utils.recordNotRun(@"the volume names no FSInfo sector of its reserved area")
 
-PRI uncleanCountTest() | caseIdx, clearBits, bSetup[2], uStatus[2], bKept[2]
-' The count of a volume whose last session did not end cleanly is unknown, so a session that takes a
-' cluster and gives it back, moving the driver's next-free hint, writes no FSInfo. Case 0 plants
-' FAT[1]'s clean-shutdown bit 0, case 1 its hard-error bit 0; each plants FSInfo valid with count
-' PLANT_COUNT and hint PLANT_HINT.
+PRI uncleanCountTest() | caseIdx, clearBits, bSetup[3], uStatus[3], bRest[3], uCount[3], uHint[3]
+' The count of a volume whose last session did not end cleanly is unknown, so the card's count is
+' not trusted; the card still holds PLANT_COUNT, and the session that takes a cluster and gives it
+' back changes the FAT under it. The unmount writes $FFFF_FFFF over the count, so the next mount
+' counts the FAT itself, and the hint the driver left (a cluster of the volume after the one taken).
+' A session that only mounts and unmounts changes nothing and writes no FSInfo. Case 0 plants FAT[1]'s
+' clean-shutdown bit 0, case 1 its hard-error bit 0, case 2 its clean-shutdown bit 0 and takes
+' nothing; each plants FSInfo valid with count PLANT_COUNT and hint PLANT_HINT.
 '
-' @local caseIdx - 0 or 1
+' @local caseIdx - 0, 1 or 2
 ' @local clearBits - The FAT[1] bit the case plants 0
-' @local bSetup - The plants, the mount and the take-and-give succeeded
+' @local bSetup - The plants, the mount and (cases 0 and 1) the take-and-give succeeded
 ' @local uStatus - The unmount's status
-' @local bKept - FSInfo read raw after the unmount, byte for byte as planted
+' @local bRest - FSInfo read raw after the unmount: every byte outside the count and the hint as planted
+' @local uCount - Its free count
+' @local uHint - Its next-free hint
 
-    repeat caseIdx from 0 to 1
-        clearBits := (caseIdx == 0) ? sd.FAT1_CLEAN_SHUTDOWN : sd.FAT1_NO_DISK_ERROR
+    repeat caseIdx from 0 to 2
+        clearBits := (caseIdx == 1) ? sd.FAT1_NO_DISK_ERROR : sd.FAT1_CLEAN_SHUTDOWN
         bSetup[caseIdx] := fsiSession(clearBits, PLANT_COUNT, PLANT_HINT, map.FSI_TRAIL_SIG)
-        if bSetup[caseIdx]
+        if bSetup[caseIdx] AND caseIdx < 2
             bSetup[caseIdx] := takeAndGive()
         uStatus[caseIdx] := endSession()
-        bKept[caseIdx] := bRawNow AND readSame(fsiSec, @fsiPlanted, 0, 0)
+        bRest[caseIdx] := bRawNow AND readSame(fsiSec, @fsiPlanted, map.FSI_FREE_COUNT_OFS, 8)
+        uCount[caseIdx] := utils.rd32(@chkBuf, map.FSI_FREE_COUNT_OFS)
+        uHint[caseIdx] := utils.rd32(@chkBuf, map.FSI_NXT_FREE_OFS)
         restoreTg()
-    utils.startTest(@"A volume found not closed cleanly mounts with an unknown FSInfo count, so a session that moves the hint leaves the planted count and hint on the card")
-    utils.setCheckCountPerTest(6)
+    utils.startTest(@"A volume found not closed cleanly mounts with an unknown FSInfo count: a session that changes the FAT writes unknown over the count the card holds, and one that only reads writes nothing")
+    utils.setCheckCountPerTest(14)
     utils.evaluateSubBool(bSetup[0], @"clean-shutdown bit planted 0, FSInfo planted valid, mounted, a cluster taken and given back", TRUE)
     utils.evaluateSubValue(uStatus[0], @"its unmount()", sd.SUCCESS)
-    utils.evaluateSubBool(bKept[0], @"FSInfo byte for byte as planted: count PLANT_COUNT, hint PLANT_HINT (raw)", TRUE)
+    utils.evaluateSubValue(uCount[0], @"FSInfo's free count after it: unknown, $FFFF_FFFF (raw)", $FFFF_FFFF)
+    utils.evaluateSubBool(map.isDataCluster(uHint[0]) AND uHint[0] > PLANT_HINT, @"FSInfo's hint after it names a cluster of the volume after the one taken (raw)", TRUE)
+    utils.evaluateSubBool(bRest[0], @"every other byte of FSInfo as planted (raw)", TRUE)
     utils.evaluateSubBool(bSetup[1], @"hard-error bit planted 0, FSInfo planted valid, mounted, a cluster taken and given back", TRUE)
     utils.evaluateSubValue(uStatus[1], @"its unmount()", sd.SUCCESS)
-    utils.evaluateSubBool(bKept[1], @"FSInfo byte for byte as planted: count PLANT_COUNT, hint PLANT_HINT (raw)", TRUE)
+    utils.evaluateSubValue(uCount[1], @"FSInfo's free count after it: unknown, $FFFF_FFFF (raw)", $FFFF_FFFF)
+    utils.evaluateSubBool(map.isDataCluster(uHint[1]) AND uHint[1] > PLANT_HINT, @"FSInfo's hint after it names a cluster of the volume after the one taken (raw)", TRUE)
+    utils.evaluateSubBool(bRest[1], @"every other byte of FSInfo as planted (raw)", TRUE)
+    utils.evaluateSubBool(bSetup[2], @"clean-shutdown bit planted 0, FSInfo planted valid, mounted, nothing taken", TRUE)
+    utils.evaluateSubValue(uStatus[2], @"its unmount()", sd.SUCCESS)
+    utils.evaluateSubBool(uCount[2] == PLANT_COUNT AND uHint[2] == PLANT_HINT, @"FSInfo's count and hint after it: PLANT_COUNT and PLANT_HINT, as planted (raw)", TRUE)
+    utils.evaluateSubBool(bRest[2], @"every other byte of FSInfo as planted (raw)", TRUE)
     utils.showSubTestResults()
 
 PRI takeAndGive() : bOk | status, ofs, handle, written, closeStatus, delStatus, rootLastSec

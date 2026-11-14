@@ -598,7 +598,9 @@ whenever it was in range, even on a volume the last session left marked in use.
 - `mount()` treats the FSInfo free count as unknown when FAT[1] shows the volume was not closed
   cleanly or recorded a disk error. While the count is unknown no FSInfo sector is written,
   except the `$FFFF_FFFF` a session writes when its own FAT changes took a known count out of
-  range. A `freeSpace()` scan that completes replaces the unknown count with the exact one it
+  range, or changed the FAT under a count the mount distrusted (the card still holds that
+  count, which those changes make wrong). A session that only reads writes no FSInfo sector.
+  A `freeSpace()` scan that completes replaces the unknown count with the exact one it
   counted, and the next `sync()`, idle flush or `unmount()` writes it. A volume found unclean
   stays flagged until fsck repairs it (the unmount sets the clean-shutdown bit only when it was
   set at mount), so every later session mounts with an unknown count until its `freeSpace()` has
@@ -642,14 +644,20 @@ will find it as it was.
 - `seekHandle()` returns `E_BAD_CHAIN` (-25) for a chain that ends before a position inside
   the size, as `readHandle()` and `openFileWrite()` do, and the volume is marked for repair at
   unmount. A position above the size is still `E_END_OF_FILE`.
-- `fileFragments()` returns 0 for an empty file whatever cluster its entry names, and
-  `isFileContiguous()` is FALSE for it. A directory's chain is still counted.
+- `fileFragments()` returns 0 for an empty file whatever cluster its entry names (even one the
+  volume does not have), and `isFileContiguous()` is FALSE for it. A directory's chain is
+  still counted.
 - A create or `newDirectory()` refused because the directory could not grow leaves the
   next-free-cluster hint where it was, and writes nothing, FSInfo included.
-- `openFileWrite()` returns `E_BAD_CHAIN` for a chain that links back to a cluster it has
-  visited within the clusters the size spans. A chain longer than its size is legal and an
-  append still goes on into it; a link the volume cannot have still stops a write with
-  `E_BAD_CHAIN`.
+- `openFileWrite()` walks the file's whole chain to its end-of-chain mark and returns
+  `E_BAD_CHAIN` for a chain that links back to a cluster it has visited anywhere along its
+  length (in the clusters the size spans or in the tail beyond them), that has more clusters
+  than the volume, or that links to a cluster the volume cannot have; the open of a large file
+  reads its whole chain. A chain longer than its size is legal when it ends, and an append
+  still goes on into it.
+- A reader opened on an empty entry that names a cluster is moved to the first cluster a
+  writer allocates when the writer publishes a non-zero size, and never serves the cluster the
+  entry named.
 - `readHandle()` and `seekHandle()` are bounded by the size, not by the chain. On a file whose
   chain cycles they serve the cycle's clusters again as later bytes; nothing on the card is
   changed. Run fsck.

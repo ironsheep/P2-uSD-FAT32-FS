@@ -210,7 +210,8 @@ Both stop at `MAX_FILE_SIZE` (`$FFFF_FF00`, 4 GB − 256):
 - `seekHandle()` refuses any position above the file's size with `E_END_OF_FILE`, as
   before. No size is above the cap, so no position is either. It also walks the file's
   cluster chain, so a link the volume cannot have returns `E_BAD_CHAIN`, and a chain that
-  ends before the position returns `E_END_OF_FILE`.
+  ends before a position inside the file's size returns `E_BAD_CHAIN` too (the entry and
+  the chain disagree); `E_END_OF_FILE` is only for a position above the size.
 - `openFileRead()` and `openDirectory()` return `E_BAD_CHAIN` for an entry that names a first
   cluster the volume does not have, and for a path through a directory whose chain is
   cyclic. `openFileRead()` also returns it for a file with a size and no first cluster (an
