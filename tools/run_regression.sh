@@ -900,10 +900,15 @@ SUITES+=(
 SUITES+=(
     "SD_RT_file_ops_tests.spin2:480"            # ~11 freeSpace() scans, each ~10 s (64 GB, 1.9M clusters) to ~14 s (the slowest card read): ~115 s measured on the 64 GB card, ~160 s estimated on the slowest, ~3x that
     # The file-write silo runs before the file-read silo, whose reads are judged against data the
-    # write calls put on the card. 240 s, estimated and not yet measured: about 20 tests of 300 to
-    # 700 raw sector reads each (a snapshot taken and read again, at 64 sectors per cluster) plus
-    # the oracle's self-check, about 60 s, times 3 with room for 128-sector clusters
-    "SD_RT_file_write_tests.spin2:240"
+    # write calls put on the card. 540 s, estimated and not yet measured. At 64 sectors per
+    # cluster: about 75 tests of 300 to 900 raw sector reads each (a snapshot taken and read
+    # again) plus the oracle's self-check, about 100 s. At 1 sector per cluster (--format-spc 1)
+    # the snapshots shrink but the three MAX_FILE_SIZE opens each walk (4 GB - 356) / 512, about
+    # 8.4 million links of a self-linked cell held in the FAT cache: at the 9.6 us per link the
+    # guard-limb suite measured for freeClusterChain()'s heavier loop, about 81 s each, 243 s for
+    # the three, about 300 s with the rest. 540 s is 1.8x that worst case, and below the suite
+    # observer's own 600 s limit. The suite prints each cap open's elapsed time ("CAP case").
+    "SD_RT_file_write_tests.spin2:540"
     "SD_RT_read_write_tests.spin2:180"
     "SD_RT_fatchain_tests.spin2:240"            # 4 freeSpace() scans plus a raw read of every FAT sector: 60-80 s measured on the 8 GB and 64 GB cards
     "SD_RT_multihandle_tests.spin2:480"         # a 2 GB file built from metadata: at 4 KB clusters its reserve, seeks and delete walk ~4_096 FAT sectors each; ~101 s measured on the 64 GB card, ~250 s on the 8 GB
