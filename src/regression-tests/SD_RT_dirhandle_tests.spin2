@@ -43,7 +43,8 @@
 ''      system, label and read-only entries, a stored first byte of $05, a space inside a name, a
 ''      blank extension, a directory with an extension, a size of $8000_0001, a maximal 8.3 name,
 ''      live entries in a later sector and in the last slot of the first cluster, a second cluster
-''      linked in both FATs, and a live entry after its end marker;
+''      linked in both FATs, and live entries after its end marker, one in that sector's last
+''      slot; DHTEMPTY is made after the plant, so the cluster after it is free;
 ''   3. openDirectory() paths: "/", "." and "" at the root and in a working directory, a name, an
 ''      absolute and a relative nested path, "..", an empty directory; the open leaves the
 ''      working directory where it was; a reopen lists from the start;
@@ -69,6 +70,12 @@
 '' attributes() and fileSize() read is one for the whole driver; another cog's listing changing it
 '' is tier 3 (SD_RT_multicog_tests). What a create of a maximal 8.3 name stores is the file-write
 '' silo's, waiting in pending/tier1_from_directory_pending.spin2.
+''
+'' CLAUSES OF EARLIER GROUPS KEPT HERE. Two tests also assert clauses of earlier groups on the
+'' fixture they plant for a listing: which slot a create beside an orphan long-name piece takes,
+'' and that a lookup and an emptiness check stop at a $00 entry (openFileRead() and deleteFile()
+'' of a name planted after it, and the delete of the directory). No suite of those groups plants
+'' either fixture, so the assertions stay beside the listing they bracket.
 ''
 '' FIXTURE HOOKS. setTestFailSector() fails every read of one sector, setTestInvalidateCaches()
 '' makes the driver read the next sector from the card, getTestErrorCount() counts the failures
@@ -174,13 +181,19 @@ CON
      P2_MAX          = 5
      P2_END          = 6                                ' the end marker
      P2_AFTER        = 7                                ' a live entry after it
+     P2_TAIL         = 15                               ' a live entry in the end marker's sector's last slot: the slot a handle that ignored its ended state would read
+     ' The forms plantEmpty() gives DHTEMPTY's cluster
+     EMPTY_DELETED   = 0                                ' deleted slots after the dot entries
+     EMPTY_CYCLE     = 1                                ' a live entry in slot 2, then deleted slots
+     EMPTY_TAIL      = 2                                ' deleted slots, and a live entry in the last slot of the last sector
      VIS_SIZE        = 1234
      SPACE_SIZE      = 77
      NOEXT_SIZE      = 3
      CLUS2_SIZE      = 9
      MAX_SIZE        = 21
      BIG_SIZE        = $8000_0001                       ' 2 GiB + 1: negative as a signed long
-     PLANT_VISIBLE   = 14                               ' the entries DHPLANT lists with one sector per cluster; two more with two or more
+     ROOT_INDEX_MAX  = 48                               ' the root entries readDirectory() is judged on: each index walks the root from its start, so the cost is quadratic in the entries indexed
+     PLANT_VISIBLE   = 14                              ' the entries DHPLANT lists with one sector per cluster; two more with two or more
 
      ' Plants made in a test, and put back by it
      PLANT_MAX       = 6                                ' sectors kept as first read
@@ -304,6 +317,8 @@ DAT { names, as the driver is given them and as an entry stores them }
     sfBig           BYTE    "BIGSIZE BIN"
     sfMax           BYTE    "12345678123"
     sfAfter         BYTE    "AFTER00 TXT"
+    sfTail          BYTE    "AFTER15 TXT"
+    sfLastEnd       BYTE    "LASTEND TXT"
     lnLong          BYTE    "Long Listed Name.txt", 0
     lnOrph          BYTE    "Orphan", 0
 
@@ -475,8 +490,10 @@ PRI prepare() : bOk | status, freeCount, hint, fsiStatus, rootStatus
 ' =================================================================================================
 
 PRI makeFixtures() : bOk
-' Make the fixtures through the directory and file-write calls, confirm each raw, then plant
-' DHPLANT raw.
+' Make the fixtures through the directory and file-write calls, confirm each raw, plant DHPLANT
+' raw, and only then make DHTEMPTY. DHTEMPTY is the last cluster the fixtures take, so on a card
+' whose free clusters lie together the cluster after it is still free when the chain-end case
+' plants in it; DHPLANT's second cluster, taken raw, is not free and is passed over.
 '
 ' @returns bOk - TRUE when every fixture is on the card as confirmed
 
@@ -493,14 +510,14 @@ PRI makeFixtures() : bOk
     if bOk
         bOk := writeFile(@"/DHTDIR1/DHSUB1/DHSUB.TXT", SIZE_SUB, SALT_BASE + 4)
     if bOk
-        bOk := sd.newDirectory(@"/DHTEMPTY") == sd.SUCCESS
-    if bOk
         bOk := sd.newDirectory(@"/DHPLANT") == sd.SUCCESS
     if bOk
         bOk := confirmFixtures()
-    bOk := utils.requireSetup(bOk, @"SETUP: DHTDIR1 (DH1.TXT of 30 bytes, DH2.TXT of 600, DH3.TXT empty, DHSUB1 holding DHSUB.TXT of 5), DHTEMPTY and DHPLANT made; every entry, size, dot entry and one-cluster chain confirmed (raw)")
+    bOk := utils.requireSetup(bOk, @"SETUP: DHTDIR1 (DH1.TXT of 30 bytes, DH2.TXT of 600, DH3.TXT empty, DHSUB1 holding DHSUB.TXT of 5) and DHPLANT made; every entry, size, dot entry and one-cluster chain confirmed (raw)")
     if bOk
         bOk := utils.requireSetup(plantDirectory(), @"SETUP: DHPLANT planted raw with an entry of every kind, a second cluster linked in both FATs, and the listing the raw scan shows confirmed (raw)")
+    if bOk
+        bOk := utils.requireSetup(makeEmpty(), @"SETUP: DHTEMPTY made last; its dot entries and one zeroed cluster, ended in both FATs, confirmed (raw)")
 
 PRI writeFile(pPath, size, salt) : bOk | handle, done, thisLen, count, status
 ' Make one fixture file: create it, write its size of the oracle's pattern, close it.
@@ -534,8 +551,7 @@ PRI writeFile(pPath, size, salt) : bOk | handle, done, thisLen, count, status
 PRI confirmFixtures() : bOk | status
 ' Read the fixtures raw: each directory an entry of its parent with the directory attribute and a
 ' data cluster, its "." naming itself and its ".." its parent (0 for the root); each file one live
-' entry holding its size; DHTEMPTY and DHPLANT one cluster each, ended in both FATs, zero after
-' their dot entries.
+' entry holding its size; DHPLANT one cluster, ended in both FATs, zero after its dot entries.
 '
 ' @returns bOk - TRUE when every check holds
 ' @local status - A lookup's status
@@ -558,15 +574,29 @@ PRI confirmFixtures() : bOk | status
     if bOk
         bOk, _ := fileIs(subClus, @sfSubFile, SIZE_SUB)
     if bOk
+        plantClus, status := map.dirClusterOf(map.ROOT_DIR, @sfPlant)
+        bOk := status == sd.SUCCESS
+    if bOk
+        bOk := dotsAre(plantClus, 0) AND oneClusterZero(plantClus)
+
+PRI makeEmpty() : bOk | status, cell
+' Make DHTEMPTY and confirm it raw: an entry of the root with the directory attribute, its dot
+' entries, one cluster ended in both FATs and zero after the dots. Whether the cluster after it is
+' free is printed: the chain-end case needs it.
+'
+' @returns bOk - TRUE when every check holds
+' @local status - A step's status
+' @local cell - The next cluster's FAT1 cell
+
+    bOk := sd.newDirectory(@"/DHTEMPTY") == sd.SUCCESS
+    if bOk
         emptyClus, status := map.dirClusterOf(map.ROOT_DIR, @sfEmpty)
         bOk := status == sd.SUCCESS
     if bOk
         bOk := dotsAre(emptyClus, 0) AND oneClusterZero(emptyClus)
     if bOk
-        plantClus, status := map.dirClusterOf(map.ROOT_DIR, @sfPlant)
-        bOk := status == sd.SUCCESS
-    if bOk
-        bOk := dotsAre(plantClus, 0) AND oneClusterZero(plantClus)
+        cell, status := map.fatCell(0, emptyClus + 1)
+        debug("  DHTEMPTY at cluster ", udec_(emptyClus), "; the next cluster's FAT1 cell ", uhex_long_(cell), " (status ", sdec_(status), ")")
 
 PRI dotsAre(dirClus, parentClus) : bOk | dotClus, dotDotClus, status
 ' Whether a directory's "." names itself and its ".." its parent, read raw.
@@ -658,6 +688,7 @@ PRI plantDirectory() : bOk | status, sec0, sec2, secIdx, count
     plantShort(P2_BIG, @sfBig, map.ATTR_ARCHIVE, 0, BIG_SIZE)
     plantShort(P2_MAX, @sfMax, map.ATTR_ARCHIVE, 0, MAX_SIZE)
     plantShort(P2_AFTER, @sfAfter, map.ATTR_ARCHIVE, 0, 0)
+    plantShort(P2_TAIL, @sfTail, map.ATTR_ARCHIVE, 0, 0)
     status := writeGuarded(sec2, @planBuf)
     if spc > 1
         repeat secIdx from 1 to spc - 1
@@ -1078,7 +1109,7 @@ PRI plantListTest() | handle, bListed, reads0, badCalls, idx, pEntry, reads1, cl
 PRI indexListTest() | bCd, bPlant, bTdir, bRoot
 ' readDirectory() by index in three working directories.
 
-    utils.startTest(@"readDirectory(n) in a working directory returns the n-th entry the raw scan of it shows, by the same rules as readDirectoryHandle(), and past the last 0 with E_FILE_NOT_FOUND: in DHPLANT, in DHTDIR1 and in the root; nothing changes (raw)")
+    utils.startTest(@"readDirectory(n) in a working directory returns the n-th entry the raw scan of it shows, by the same rules as readDirectoryHandle(), and past the last 0 with E_FILE_NOT_FOUND: in DHPLANT and DHTDIR1 whole, in the root to ROOT_INDEX_MAX entries (raw)")
     utils.setCheckCountPerTest(5)
     ifnot snapFits(2 * CHAIN_MAX)
         return
@@ -1087,20 +1118,20 @@ PRI indexListTest() | bCd, bPlant, bTdir, bRoot
     bPlant := FALSE
     bTdir := FALSE
     if sd.changeDirectory(@"/DHPLANT") == sd.SUCCESS
-        bPlant := listIndexed(plantClus)
+        bPlant := listIndexed(plantClus, 0)
     else
         bCd := FALSE
     if sd.changeDirectory(@"/DHTDIR1") == sd.SUCCESS
-        bTdir := listIndexed(tdirClus)
+        bTdir := listIndexed(tdirClus, 0)
     else
         bCd := FALSE
     if sd.changeDirectory(@"/") <> sd.SUCCESS
         bCd := FALSE
-    bRoot := listIndexed(rootClus)
+    bRoot := listIndexed(rootClus, ROOT_INDEX_MAX)
     utils.evaluateSubBool(bCd, @"changeDirectory() into each and back to the root (fixture)", TRUE)
     utils.evaluateSubBool(bPlant, @"readDirectory() in DHPLANT is the raw scan's, entry by entry, then 0 with E_FILE_NOT_FOUND (raw)", TRUE)
     utils.evaluateSubBool(bTdir, @"readDirectory() in DHTDIR1 likewise (raw)", TRUE)
-    utils.evaluateSubBool(bRoot, @"readDirectory() in the root likewise (raw)", TRUE)
+    utils.evaluateSubBool(bRoot, @"readDirectory() in the root likewise, its end judged when it lists no more than ROOT_INDEX_MAX entries (raw)", TRUE)
     scoreSnap()
     utils.showSubTestResults()
 
@@ -1173,7 +1204,7 @@ PRI hiddenClearedTest() | bPlanted, handle, bOpened, bListed, closeStatus, bInde
     closeStatus := closeIfOpen(handle)
     bIndexed := FALSE
     if sd.changeDirectory(@"/DHPLANT") == sd.SUCCESS
-        bIndexed := listIndexed(plantClus)
+        bIndexed := listIndexed(plantClus, 0)
     sd.changeDirectory(@"/")
     scoreSnapInto()
     bBack := putBack()
@@ -1193,7 +1224,9 @@ PRI hiddenClearedTest() | bPlanted, handle, bOpened, bListed, closeStatus, bInde
     utils.showSubTestResults()
 
 PRI orphanCreateTest() | bMade, clus, sector, bPlanted, handle, closeStatus, bSlot, bSame, bListed, bCount, bIndexed, bGone, status
-' A create beside an orphan long-name piece, then both listings.
+' A create beside an orphan long-name piece, then both listings. Which slot the create takes and
+' the piece left as it was are the create's clauses; they stay here with the listing they are
+' judged beside, because no other suite plants an orphan piece before a deleted slot.
 '
 ' @local clus - DHRESDIR's cluster
 ' @local sector - Its first sector
@@ -1238,7 +1271,7 @@ PRI orphanCreateTest() | bMade, clus, sector, bPlanted, handle, closeStatus, bSl
             bListed := listDir(handle, clus)
         closeIfOpen(handle)
         if sd.changeDirectory(@"/DHRESDIR") == sd.SUCCESS
-            bIndexed := listIndexed(clus)
+            bIndexed := listIndexed(clus, 0)
         sd.changeDirectory(@"/")
     sd.deleteFile(@"/DHRESDIR/RESNEW.TXT")
     sd.deleteFile(@"/DHRESDIR")
@@ -1271,7 +1304,11 @@ PRI endGroup()
     cycleTest()
 
 PRI markerEndTest() | bMade, clus, sector, bPlanted, handle, bListed, reads0, badCalls, idx, pEntry, reads1, closeStatus, openStatus, delStatus, bIndexed, bKept, dirStatus, status, bGone
-' An entry planted after the end marker in a directory made for it.
+' Entries planted after the end marker in a directory made for it: one in slot 4, and one in the
+' marker sector's last slot, where a handle that ignored its ended state would read. The lookups
+' of the planted name and the delete of the directory are the read and delete groups' clauses;
+' they stay here, beside the listing they bracket, because no other suite plants an entry after
+' a $00 entry.
 '
 ' @local clus - DHENDDIR's cluster
 ' @local sector - Its first sector
@@ -1291,10 +1328,12 @@ PRI markerEndTest() | bMade, clus, sector, bPlanted, handle, bListed, reads0, ba
         if status == sd.SUCCESS
             if dotsAre(clus, 0) AND oneClusterZero(clus)
                 sector := map.clusterSector(clus)
+                map.buildShortEntry(@lfnBuf, @sfTail, map.ATTR_ARCHIVE, 0, 0)
                 map.buildShortEntry(@slotBuf, @sfAftered, map.ATTR_ARCHIVE, 0, 0)
-                if map.writeSlots(sector, 4 * ENTRY_BYTES, @slotBuf, 1) == sd.SUCCESS
-                    sd.setTestInvalidateCaches()
-                    bPlanted := TRUE
+                if map.writeSlots(sector, (SLOTS - 1) * ENTRY_BYTES, @lfnBuf, 1) == sd.SUCCESS
+                    if map.writeSlots(sector, 4 * ENTRY_BYTES, @slotBuf, 1) == sd.SUCCESS
+                        bPlanted := countVisible(clus) == 2
+                sd.setTestInvalidateCaches()
     handle := sd.E_INVALID_HANDLE
     bListed := FALSE
     badCalls := -1
@@ -1315,7 +1354,7 @@ PRI markerEndTest() | bMade, clus, sector, bPlanted, handle, bListed, reads0, ba
     bIndexed := FALSE
     if bPlanted
         if sd.changeDirectory(@"/DHENDDIR") == sd.SUCCESS
-            bIndexed := listIndexed(clus)
+            bIndexed := listIndexed(clus, 0)
         sd.changeDirectory(@"/")
     openStatus := sd.openFileRead(@"/DHENDDIR/AFTERED.TXT")
     if openStatus >= 0
@@ -1328,7 +1367,7 @@ PRI markerEndTest() | bMade, clus, sector, bPlanted, handle, bListed, reads0, ba
     dirStatus := sd.deleteFile(@"/DHENDDIR")
     status, _, _ := map.findEntry83(map.ROOT_DIR, @sfEnd)
     bGone := status == sd.E_FILE_NOT_FOUND
-    utils.evaluateSubBool(bPlanted, @"DHENDDIR made and confirmed; AFTERED.TXT planted at slot 4 after the $00 at slot 2 (raw)", TRUE)
+    utils.evaluateSubBool(bPlanted, @"DHENDDIR made and confirmed; AFTERED.TXT at slot 4 and AFTER15.TXT at slot 15 planted after the $00 at slot 2; the raw scan lists the dot entries only (raw)", TRUE)
     utils.evaluateSubBool(bListed, @"readDirectoryHandle() is the raw scan's: the two dot entries, then 0 with E_FILE_NOT_FOUND (raw)", TRUE)
     utils.evaluateSubValue(badCalls, @"three more calls that served an entry or reported anything but E_FILE_NOT_FOUND", 0)
     utils.evaluateSubValue(reads1 - reads0, @"card reads made by the three calls", 0)
@@ -1341,9 +1380,11 @@ PRI markerEndTest() | bMade, clus, sector, bPlanted, handle, bListed, reads0, ba
     utils.showSubTestResults()
 
 PRI chainEndTest() | nextClus, foreignSec, bFree, bPlanted, handle, bListed, reads0, badCalls, idx, pEntry, reads1, closeStatus, bBack, cell, status
-' DHTEMPTY's one cluster ends in deleted slots only, so its listing ends at the chain's end, with
-' live entries planted in the two sectors after the cluster, inside the next cluster, which is
-' free in both FATs: they are where a handle that stepped on past the end would read.
+' DHTEMPTY's one cluster holds no $00 entry: deleted slots, and a live LASTEND.TXT in the last
+' slot of its last sector, the slot a handle that ignored its ended state would read again. So
+' the listing ends at the chain's end, with live entries planted in the two sectors after the
+' cluster, inside the next cluster, which is free in both FATs: they are where a handle that
+' stepped on past the end would read.
 '
 ' @local nextClus - The cluster after DHTEMPTY's
 ' @local foreignSec - Its first sector
@@ -1352,7 +1393,7 @@ PRI chainEndTest() | nextClus, foreignSec, bFree, bPlanted, handle, bListed, rea
 ' @local badCalls - Calls after the end that served an entry or reported anything but the end
 ' @local reads1 - getTestReadCallCount() after them
 
-    utils.startTest(@"readDirectoryHandle() of a directory whose one cluster ends in deleted entries ends at the chain's end: the raw scan's dot entries, then E_FILE_NOT_FOUND three more times, reading nothing; entries past the cluster never served (raw plant)")
+    utils.startTest(@"readDirectoryHandle() of a directory whose one cluster holds no $00 entry ends at the chain's end: the raw scan's entries, then E_FILE_NOT_FOUND three more times, reading nothing; entries past the cluster never served (raw plant)")
     utils.setCheckCountPerTest(7)
     if spc < 2
         utils.recordNotRun(@"one sector per cluster: the two sectors past the cluster are not both in the next cluster")
@@ -1372,13 +1413,15 @@ PRI chainEndTest() | nextClus, foreignSec, bFree, bPlanted, handle, bListed, rea
         return
     foreignSec := map.clusterSector(nextClus)
     bPlanted := FALSE
-    if plantEmpty(FALSE)
+    if plantEmpty(EMPTY_TAIL)
         if keep(foreignSec) AND keep(foreignSec + 1)
             bytefill(@planBuf, 0, SECTOR_BYTES)
             plantShort(0, @sfForeign, map.ATTR_ARCHIVE, 0, 0)
             if writeGuarded(foreignSec, @planBuf) == sd.SUCCESS
                 bPlanted := writeGuarded(foreignSec + 1, @planBuf) == sd.SUCCESS
             sd.setTestInvalidateCaches()
+    if bPlanted
+        bPlanted := countVisible(emptyClus) == 3                ' ".", ".." and LASTEND.TXT, ended by the chain
     snapForCluster(emptyClus)
     handle := sd.E_INVALID_HANDLE
     bListed := FALSE
@@ -1399,8 +1442,8 @@ PRI chainEndTest() | nextClus, foreignSec, bFree, bPlanted, handle, bListed, rea
     closeStatus := closeIfOpen(handle)
     scoreSnapInto()
     bBack := putBack()
-    utils.evaluateSubBool(bPlanted, @"DHTEMPTY's cluster filled with deleted entries after its dots, FOREIGN.TXT planted in the two sectors past it (raw plant)", TRUE)
-    utils.evaluateSubBool(bListed, @"readDirectoryHandle() is the raw scan's: the two dot entries, then 0 with E_FILE_NOT_FOUND (raw)", TRUE)
+    utils.evaluateSubBool(bPlanted, @"DHTEMPTY's cluster filled with deleted entries after its dots and LASTEND.TXT in its last slot, FOREIGN.TXT planted in the two sectors past it; the raw scan lists three entries (raw plant)", TRUE)
+    utils.evaluateSubBool(bListed, @"readDirectoryHandle() is the raw scan's: the dot entries and LASTEND.TXT, then 0 with E_FILE_NOT_FOUND (raw)", TRUE)
     utils.evaluateSubValue(badCalls, @"three more calls that served an entry or reported anything but E_FILE_NOT_FOUND", 0)
     utils.evaluateSubValue(reads1 - reads0, @"card reads made by the three calls", 0)
     utils.evaluateSubValue(closeStatus, @"closeDirectoryHandle()", sd.SUCCESS)
@@ -1422,7 +1465,7 @@ PRI chainCase(pTitle, linkValue) | bPlanted, handle, bListed, again, againWhy, c
     ifnot snapFits(CHAIN_MAX)
         return
     bPlanted := FALSE
-    if plantEmpty(FALSE)
+    if plantEmpty(EMPTY_DELETED)
         bPlanted := plantCell(0, emptyClus, linkValue)
     snapForCluster(emptyClus)
     handle := sd.E_INVALID_HANDLE
@@ -1470,7 +1513,7 @@ PRI cycleTest() | maxDir, laps, bound, bPlanted, handle, served, bServed, pEntry
     laps := maxDir + 1
     bound := 3 * laps + 3
     bPlanted := FALSE
-    if plantEmpty(TRUE)
+    if plantEmpty(EMPTY_CYCLE)
         if plantCell(0, emptyClus, emptyClus)
             bPlanted := sd.readSectorRaw(map.clusterSector(emptyClus), @ioBuf) == sd.SUCCESS
             bytemove(@cycleImg, @ioBuf, 3 * ENTRY_BYTES)
@@ -1517,12 +1560,13 @@ PRI cycleTest() | maxDir, laps, bound, bPlanted, handle, served, bServed, pEntry
     utils.evaluateSubBool(bBack, @"every planted sector put back and read back (raw)", TRUE)
     utils.showSubTestResults()
 
-PRI plantEmpty(bLive) : bOk | sector, first, status, secIdx
-' Fill DHTEMPTY's cluster raw after its dot entries: deleted slots to the cluster's end, or a live
-' CYCLIVE.TXT in slot 2 and deleted slots after it. The cluster is first proved zero after the dot
-' entries, so the put-back writes zeros. The first sector is kept for the put-back.
+PRI plantEmpty(form) : bOk | sector, first, status, secIdx
+' Fill DHTEMPTY's cluster raw after its dot entries with deleted slots to the cluster's end; in the
+' EMPTY_CYCLE form a live CYCLIVE.TXT takes slot 2, and in the EMPTY_TAIL form a live LASTEND.TXT
+' takes the last slot of the last sector. The cluster is first proved zero after the dot entries,
+' so the put-back writes zeros. The first sector is kept for the put-back.
 '
-' @param bLive - TRUE for the live entry in slot 2
+' @param form - EMPTY_DELETED, EMPTY_CYCLE or EMPTY_TAIL
 ' @returns bOk - TRUE when every write succeeded
 ' @local sector - The cluster's first sector
 ' @local first - The first byte after the dot entries that is not zero, or -1
@@ -1543,16 +1587,21 @@ PRI plantEmpty(bLive) : bOk | sector, first, status, secIdx
         return
     repeat secIdx from 2 to SLOTS - 1
         BYTE[@planBuf][secIdx * ENTRY_BYTES] := NAME_DELETED
-    if bLive
+    if form == EMPTY_CYCLE
         plantShort(2, @sfCycle, map.ATTR_ARCHIVE, 0, 0)
+    if form == EMPTY_TAIL AND spc == 1
+        plantShort(SLOTS - 1, @sfLastEnd, map.ATTR_ARCHIVE, 0, 0)
     status := writeGuarded(sector, @planBuf)
     if spc > 1 AND status == sd.SUCCESS
         zeroClus[zeroCount] := emptyClus
         zeroFrom[zeroCount] := 1
         zeroCount++
         repeat secIdx from 1 to spc - 1
+            bytemove(@planBuf, @fillBuf, SECTOR_BYTES)
+            if form == EMPTY_TAIL AND secIdx == spc - 1
+                plantShort(SLOTS - 1, @sfLastEnd, map.ATTR_ARCHIVE, 0, 0)
             if status == sd.SUCCESS
-                status := writeGuarded(sector + secIdx, @fillBuf)
+                status := writeGuarded(sector + secIdx, @planBuf)
     sd.setTestInvalidateCaches()
     bOk := status == sd.SUCCESS
 
@@ -2059,12 +2108,15 @@ PRI listRest(handle) : bOk | status, served, want, pEntry, why
     ifnot bOk
         debug("  after ", udec_(served), " entries the raw scan ends with ", sdec_(status), "; the listing answered ", uhex_long_(pEntry), " with ERROR() ", sdec_(why))
 
-PRI listIndexed(dirClus) : bOk | status, idx, want, pEntry, why
+PRI listIndexed(dirClus, maxEntries) : bOk | status, idx, want, pEntry, why
 ' Judge readDirectory(0), readDirectory(1) ... in the working directory against the raw scan of
-' it, then the index past the last.
+' it, then the index past the last. Each index walks the directory from its first entry, so with
+' a bound only the first maxEntries indexes are judged, and the end only when the raw scan ends
+' within them; a directory longer than that is printed.
 '
 ' @param dirClus - The working directory's first cluster
-' @returns bOk - TRUE when every entry and the end agree
+' @param maxEntries - The most indexes judged; 0 for every one
+' @returns bOk - TRUE when every entry judged and, when reached, the end agree
 ' @local status - The raw scan's answer
 ' @local idx - The index
 ' @local want - The code past the last must carry
@@ -2080,6 +2132,9 @@ PRI listIndexed(dirClus) : bOk | status, idx, want, pEntry, why
         status := rawNext()
         if status <> sd.SUCCESS
             quit
+        if maxEntries > 0 AND idx == maxEntries
+            debug("  readDirectory() judged on the first ", udec_(idx), " entries; the directory lists more")
+            return TRUE
         ifnot entryMatches(sd.readDirectory(idx))
             debug("  readDirectory(", udec_(idx), ") differs from the raw scan")
             return
