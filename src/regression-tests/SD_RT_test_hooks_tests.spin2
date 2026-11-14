@@ -24,19 +24,35 @@
 ''      debugGetDirSec() for this cog and for a helper cog in another directory;
 ''   3. setTestInvalidateCaches(): no transfer and no sector changed; the directory, FAT and
 ''      data cache tiers each read nothing while warm and their sector exactly once after the
-''      drop; an open handle's own buffered sector still reads with no card read;
-''   4. setTestFailSector(): one-shot and sticky, read, write and both, and the two disarms;
+''      drop; an open handle's own buffered sector still reads with no card read; a write handle
+''      with a dirty buffer is not flushed by it and its bytes still land at the close;
+''   4. setTestFailSector(): one-shot and sticky, read, write and both, and the two disarms; a
+''      one-shot write arming is not spent by a read of its sector; a sticky read arming
+''      through the driver's directory tier;
 ''   5. setTestFailWriteAfter() with getTestWriteCallCount(): the nth write, a multi-block write
-''      not counted, and clearTestErrors() clearing a sticky write failure and the counter;
+''      not counted, clearTestErrors() clearing a sticky write failure, and clearTestErrors()
+''      zeroing the write and read counts with nothing armed after it;
 ''   6. setTestFailReadAfter() with getTestReadCallCount(), and clearTestErrors() clearing them;
-''   7. setTestMaxClusters(): the limit, its lifting, the values the suites use, and
-''      clearTestErrors() dropping it;
+''   7. setTestMaxClusters(): the limit, its lifting, the values the suites use, a chain
+''      extension refused under it, and clearTestErrors() dropping it;
 ''   8. setTestMaxDirEntries(): a directory held to one cluster, then let grow by a create into
-''      its last slot, and clearTestErrors() dropping the limit;
+''      its last slot, clearTestErrors() dropping the limit, and the limit at the size a
+''      growth would reach and one below it, with newDirectory() refused under the latter;
 ''   9. debugFreeLostCluster(): a lost cluster returned to the free pool in both FATs, its
 ''      reserved high bits kept, nothing else changed, the cell put back, and the refusals;
-''  10. debugEraseBlock(): an erase block wholly inside free clusters, seeded, erased, the card
-''      idle on return, and the sectors around it untouched.
+''  10. debugEraseBlock(): an erase block wholly inside free clusters, seeded at its first and
+''      last sectors and in each quarter, erased, the card idle on return, and the sectors
+''      around it untouched.
+''
+'' THE VOLUME'S LAST CLUSTER. debugFreeLostCluster() on the
+'' volume's last cluster is not tried: the driver counts a cluster free when it frees one, and
+'' a cluster made allocated raw is one the driver never counted in use, so freeing it would
+'' leave FSInfo's free count one above the card. Only an allocation the driver made can be
+'' returned without that.
+''
+'' THE CONTIGUOUS RUN SEARCH. setTestMaxClusters() also bounds the search createFileContiguous()
+'' makes. That call is part of the defragmentation tier, which this suite does not build, so the
+'' clause is proven where createFileContiguous() is.
 ''
 '' A test that needs an earlier one's result to know its answer is NOT RUN, naming that test,
 '' when the earlier one did not produce it, so one fault is not counted again in every test
@@ -151,6 +167,13 @@ CON
      POS_STICKY      = 18 * SECTOR_BYTES
      POS_FILE        = 19 * SECTOR_BYTES                ' HKT.BIN's bytes: 19 and 20
      POS_NB          = 32 * SECTOR_BYTES                ' the erase block's neighbours: 32 .. 32 + 2 * PAD_SECTORS - 1
+     POS_DIRTY       = 21 * SECTOR_BYTES                ' HKW.BIN's bytes, buffered by an open handle
+     POS_RANGE       = 48 * SECTOR_BYTES                ' the erase range's seeded sectors: 48 .. 48 + RANGE_SEEDS - 1
+
+     DIRTY_BYTES     = 100                              ' what HKW.BIN's handle holds unwritten
+     RANGE_SEEDS     = 10                               ' erase range sectors seeded besides the middle one: the first, the last, two in each quarter
+     WRITES_COUNTED  = 3                                ' raw writes made before a clearTestErrors() that arms nothing
+     READS_COUNTED   = 2                                ' raw reads made before it
 
 ' Raw sector access for the oracle and the plants, the card registers for the SCR, the debug
 ' getters and CMD13 capture, the test hooks, and the worker-stack check every driver suite builds
@@ -222,6 +245,11 @@ DAT { names }
     hkrName         BYTE    "HKR.BIN", 0
     hktName         BYTE    "HKT.BIN", 0
     sfnHkt          BYTE    "HKT     BIN"
+    hkwName         BYTE    "HKW.BIN", 0
+    sfnHkw          BYTE    "HKW     BIN"
+    hkxName         BYTE    "HKX.BIN", 0
+    sfnHkx          BYTE    "HKX     BIN"
+    hkSubName       BYTE    "HKSUB", 0
     hkLastName      BYTE    "HKLAST.TXT", 0
     sfnHkLast       BYTE    "HKLAST  TXT"
     hkNextName      BYTE    "HKNEXT.TXT", 0
@@ -242,6 +270,8 @@ DAT { state shared between the groups }
     rootSec         LONG    0                               ' the root's first sector, from the boot record
     scratchSec      LONG    -1                              ' two scratch sectors: scratchSec and scratchSec + 1
     bScratch        LONG    FALSE
+    fsFreeStart     LONG    0                               ' FSInfo's free count before the suite made anything (raw)
+    bFsStart        LONG    FALSE                           ' fsFreeStart was read and is a count
 
     ' The lost cluster's FAT sector in each FAT, and the high bits its cell held before the plant
     lostFatSec      LONG    0[2]
@@ -301,12 +331,17 @@ PRI runTests() | status
     ifnot oracleReady()
         return
     saveFat1()                              ' before the first write of the session
+    ifnot utils.requireSetup(bFat1Found, @"SETUP: FAT[1] of each FAT read raw before the first write, so the groups that latch a hard error can be undone")
+        return
     ifnot fixturesReady()
+        cleanup()                           ' a part-made HKDIR does not stay
         return
 
     getterGroup()
     invalidateGroup()
+    invalidateDirtyGroup()
     failSectorGroup()
+    failSectorDriverGroup()
     failWriteAfterGroup()
     failReadAfterGroup()
     maxClustersGroup()
@@ -376,14 +411,19 @@ PRI restoreFat1() : bRestored | copyIdx
             if bRestored
                 bRestored := utils.rd32(@ioBuf, sd.FAT1_CELL_OFFSET) == fat1Found[copyIdx]
 
-PRI fixturesReady() : bOk | status, start
-' Remove what an earlier run cut short left, make HKDIR, and choose two scratch sectors.
+PRI fixturesReady() : bOk | status
+' Remove what an earlier run cut short left, note FSInfo's free count (raw) for the clean-up to
+' compare with, and make HKDIR.
 '
 ' @returns bOk - TRUE when HKDIR is made and its first sector reads ".", ".." and the end mark
 ' @local status - A call's status
-' @local start - scratchRegion()'s answer
 
     removeFixtures()
+    bFsStart := FALSE
+    status := sd.sync()
+    if status == sd.SUCCESS
+        fsFreeStart, _, status := map.fsInfo()
+        bFsStart := status == sd.SUCCESS AND fsFreeStart <> FSI_UNKNOWN
     status := sd.newDirectory(@hkDirName)
     if status == sd.SUCCESS
         hkDirClus, status := map.dirClusterOf(map.ROOT_DIR, @sfnHkDir)
@@ -394,11 +434,19 @@ PRI fixturesReady() : bOk | status, start
         hkDirSec := map.clusterSector(hkDirClus)
         status := sd.readSectorRaw(hkDirSec, @ioBuf)
     bOk := utils.requireSetup(status == sd.SUCCESS AND dotsAt(@ioBuf) AND ioBuf[DOT_BYTES] == $00, @"SETUP: HKDIR made in the root; its first sector holds . and .. then the end mark (raw)")
-    ifnot bOk
-        return
 
-    ' Two scratch sectors in the highest free cluster of the volume, chosen from raw reads
-    status := sd.readSectorRaw(0, @ioBuf)
+PRI chooseScratch() | status, start
+' Choose two scratch sectors in the highest free cluster of the volume, from raw reads. It runs
+' when the scratch sectors are first needed, after every earlier group has made its files, and
+' after a sync() so that the cluster the raw read finds free is free in the driver's FAT too.
+'
+' @local status - A call's status
+' @local start - scratchRegion()'s answer
+
+    scratchSec := -1
+    status := sd.sync()
+    if status == sd.SUCCESS
+        status := sd.readSectorRaw(0, @ioBuf)
     if status == sd.SUCCESS
         status := sd.readSectorRaw(utils.scratchBootSector(@ioBuf), @refBuf)
     start := -1
@@ -709,18 +757,71 @@ PRI invalidateGroup() | status, reads, writes, errBefore, nChanged, snapStatus, 
 
     sd.changeDirectory(@"/")
 
-PRI failSectorGroup() | status, errBefore, resultCode, diagSector, status2
+PRI invalidateDirtyGroup() | status, handle, written, writes, closeStatus, clus, bData
+' setTestInvalidateCaches() while a write handle holds bytes the card does not: the hook's
+' documentation says the handle's buffer is untouched and nothing is flushed. HKW.BIN's handle
+' is written DIRTY_BYTES bytes and left open; the drop makes no card write, and the close that
+' follows lands the bytes in the file's first sector.
+'
+' @local status - A call's status
+' @local handle - HKW.BIN's handle
+' @local written - writeHandle()'s answer
+' @local writes - Card writes counted across the drop
+' @local closeStatus - closeFileHandle()'s status
+' @local clus - HKW.BIN's first cluster, from its entry (raw)
+' @local bData - The file's first sector holds the bytes written
+
+    handle := -1
+    written := sd.E_INVALID_HANDLE
+    status := sd.sync()
+    if status == sd.SUCCESS
+        status := sd.changeDirectory(@hkDirName)
+    if status == sd.SUCCESS
+        handle := sd.createFileNew(@hkwName)
+    if handle >= 0
+        utils.fillBufferWithNonce(@ioBuf, DIRTY_BYTES, POS_DIRTY)
+        written := sd.writeHandle(handle, @ioBuf, DIRTY_BYTES)
+    ifnot utils.requireSetup(written == DIRTY_BYTES, @"SETUP: HKW.BIN made in HKDIR and left open holding bytes written but not flushed")
+        closeIfOpen(handle)
+        sd.changeDirectory(@"/")
+        return
+
+    utils.startTest(@"setTestInvalidateCaches() with a write handle's buffer dirty returns SUCCESS and makes no card write, and the handle's bytes reach the file's first sector when it is closed")
+    utils.setCheckCountPerTest(5)
+    sd.setTestFailWriteAfter(0)
+    status := sd.setTestInvalidateCaches()
+    writes := sd.getTestWriteCallCount()
+    closeStatus := sd.closeFileHandle(handle)
+    clus := entryClusterIn(hkDirClus, @sfnHkw)
+    bData := FALSE
+    if map.isDataCluster(clus)
+        bytefill(@refBuf, $A5, SECTOR_BYTES)
+        if sd.readSectorRaw(map.clusterSector(clus), @refBuf) == sd.SUCCESS
+            bData := utils.verifyBufferNonce(@refBuf, DIRTY_BYTES, POS_DIRTY)
+    utils.evaluateSubValue(status, @"setTestInvalidateCaches()", sd.SUCCESS)
+    utils.evaluateSubValue(writes, @"card writes during it", 0)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+    utils.evaluateSubBool(map.isDataCluster(clus), @"HKW.BIN's entry names a data cluster after the close (raw)", TRUE)
+    utils.evaluateSubBool(bData, @"its first sector holds the bytes written (raw)", TRUE)
+    utils.showSubTestResults()
+    sd.changeDirectory(@"/")
+
+PRI failSectorGroup() | status, errBefore, resultCode, diagSector, status2, bUnderStored, bBothLanded, bSpentLanded
 ' setTestFailSector() on the two scratch sectors, through the raw calls, which always reach the
 ' card: a one-shot write failure, a sticky read failure, a sticky failure in both directions,
-' and a one-shot one in both directions.
+' a one-shot one in both directions, and a one-shot write failure a read of its sector passes.
 '
 ' @local status - A call's status
 ' @local errBefore - getTestErrorCount() before the arming
 ' @local resultCode - getWriteDiag()'s result code
 ' @local diagSector - getWriteDiag()'s sector
 ' @local status2 - A second call's status
+' @local bUnderStored - The sticky read test's write under the arming landed
+' @local bBothLanded - The sticky both-direction test's write after the disarm landed
+' @local bSpentLanded - The one-shot both-direction test's write landed
 
     utils.startTestGroup(@"setTestFailSector()")
+    chooseScratch()
     ifnot bScratch
         return
     ifnot utils.requireSetup(sd.sync() == sd.SUCCESS AND seedSector(scratchSec, POS_SCR_A) AND seedSector(scratchSec + 1, POS_SCR_B), @"SETUP: sync(), and both scratch sectors seeded with this run's pattern (raw)")
@@ -768,53 +869,126 @@ PRI failSectorGroup() | status, errBefore, resultCode, diagSector, status2
     bytefill(@refBuf, $A5, SECTOR_BYTES)
     status := sd.readSectorRaw(scratchSec, @refBuf)
     utils.evaluateSubValue(status, @"a read after setTestFailSector(-1, TF_OFF)", sd.SUCCESS)
-    utils.evaluateSubBool(utils.verifyBufferNonce(@refBuf, SECTOR_BYTES, POS_UNDER_READ), @"it returns what the write under the arming stored", TRUE)
+    bUnderStored := utils.verifyBufferNonce(@refBuf, SECTOR_BYTES, POS_UNDER_READ)
+    utils.evaluateSubBool(bUnderStored, @"it returns what the write under the arming stored", TRUE)
     utils.evaluateSubValue(sd.getTestErrorCount() - errBefore, @"no injection fired after the disarm", 2 * sd.MAX_READ_CRC_RETRIES)
     utils.evaluateSubValue(sd.readSectorRaw(scratchSec, @refBuf), @"a second read after the disarm", sd.SUCCESS)
     utils.showSubTestResults()
     sd.setTestFailSector(-1, sd.TF_OFF)
 
+    bBothLanded := FALSE
     utils.startTest(@"A sticky TF_BOTH arming fails a write of its sector with E_WRITE_REJECTED and a read with E_CRC_ERROR, and setTestFailSector(sector, TF_OFF) disarms it")
-    utils.setCheckCountPerTest(6)
-    errBefore := sd.getTestErrorCount()
-    sd.setTestFailSector(scratchSec, sd.TF_BOTH | sd.TF_STICKY)
-    utils.fillBufferWithNonce(@ioBuf, SECTOR_BYTES, POS_BOTH)
-    status := sd.writeSectorRaw(scratchSec, @ioBuf)
-    status2 := sd.readSectorRaw(scratchSec, @refBuf)
-    utils.evaluateSubValue(status, @"write of the armed sector", sd.E_WRITE_REJECTED)
-    utils.evaluateSubValue(status2, @"read of the armed sector", sd.E_CRC_ERROR)
-    utils.evaluateSubValue(sd.getTestErrorCount() - errBefore, @"injections fired: the write, and every attempt of the read", 1 + sd.MAX_READ_CRC_RETRIES)
-    sd.setTestFailSector(scratchSec, sd.TF_OFF)
-    utils.evaluateSubBool(holds(scratchSec, POS_UNDER_READ), @"after setTestFailSector(sector, TF_OFF) the sector reads, holding what it held before the refused write", TRUE)
-    utils.fillBufferWithNonce(@ioBuf, SECTOR_BYTES, POS_BOTH_AFTER)
-    utils.evaluateSubValue(sd.writeSectorRaw(scratchSec, @ioBuf), @"a write after the disarm", sd.SUCCESS)
-    utils.evaluateSubBool(holds(scratchSec, POS_BOTH_AFTER), @"it landed (raw)", TRUE)
-    utils.showSubTestResults()
+    if notRunUnless(bUnderStored, @"the sticky TF_READ test's write under the arming did not store what it wrote, so what the sector held before the refused write is not known")
+        utils.setCheckCountPerTest(6)
+        errBefore := sd.getTestErrorCount()
+        sd.setTestFailSector(scratchSec, sd.TF_BOTH | sd.TF_STICKY)
+        utils.fillBufferWithNonce(@ioBuf, SECTOR_BYTES, POS_BOTH)
+        status := sd.writeSectorRaw(scratchSec, @ioBuf)
+        status2 := sd.readSectorRaw(scratchSec, @refBuf)
+        utils.evaluateSubValue(status, @"write of the armed sector", sd.E_WRITE_REJECTED)
+        utils.evaluateSubValue(status2, @"read of the armed sector", sd.E_CRC_ERROR)
+        utils.evaluateSubValue(sd.getTestErrorCount() - errBefore, @"injections fired: the write, and every attempt of the read", 1 + sd.MAX_READ_CRC_RETRIES)
+        sd.setTestFailSector(scratchSec, sd.TF_OFF)
+        utils.evaluateSubBool(holds(scratchSec, POS_UNDER_READ), @"after setTestFailSector(sector, TF_OFF) the sector reads, holding what it held before the refused write", TRUE)
+        utils.fillBufferWithNonce(@ioBuf, SECTOR_BYTES, POS_BOTH_AFTER)
+        status := sd.writeSectorRaw(scratchSec, @ioBuf)
+        utils.evaluateSubValue(status, @"a write after the disarm", sd.SUCCESS)
+        bBothLanded := status == sd.SUCCESS AND holds(scratchSec, POS_BOTH_AFTER)
+        utils.evaluateSubBool(bBothLanded, @"it landed (raw)", TRUE)
+        utils.showSubTestResults()
     sd.setTestFailSector(-1, sd.TF_OFF)
 
     ' What the code does, which the hook's documentation does not state: a one-shot arming is
     ' spent by the first transfer of its sector in either direction, and a one-shot read failure
     ' fails only the first attempt, which the retry recovers
+    bSpentLanded := FALSE
     utils.startTest(@"A one-shot TF_BOTH arming is spent by the first transfer of its sector: a read, which its retry recovers, and the write after it lands")
-    utils.setCheckCountPerTest(6)
-    errBefore := sd.getTestErrorCount()
-    sd.setTestFailSector(scratchSec, sd.TF_BOTH)
-    bytefill(@refBuf, $A5, SECTOR_BYTES)
-    status := sd.readSectorRaw(scratchSec, @refBuf)
-    utils.evaluateSubValue(status, @"read of the armed sector", sd.SUCCESS)
-    utils.evaluateSubBool(utils.verifyBufferNonce(@refBuf, SECTOR_BYTES, POS_BOTH_AFTER), @"it returns the sector's content", TRUE)
-    utils.evaluateSubValue(sd.getTestErrorCount() - errBefore, @"injections fired by the read: its first attempt", 1)
-    utils.fillBufferWithNonce(@ioBuf, SECTOR_BYTES, POS_SPENT)
-    utils.evaluateSubValue(sd.writeSectorRaw(scratchSec, @ioBuf), @"the write after it: the arming was spent", sd.SUCCESS)
-    utils.evaluateSubValue(sd.getTestErrorCount() - errBefore, @"injections fired in all", 1)
-    utils.evaluateSubBool(holds(scratchSec, POS_SPENT), @"the write landed (raw)", TRUE)
-    utils.showSubTestResults()
+    if notRunUnless(bBothLanded, @"the sticky TF_BOTH test's write after the disarm did not land, so what the sector holds is not known")
+        utils.setCheckCountPerTest(6)
+        errBefore := sd.getTestErrorCount()
+        sd.setTestFailSector(scratchSec, sd.TF_BOTH)
+        bytefill(@refBuf, $A5, SECTOR_BYTES)
+        status := sd.readSectorRaw(scratchSec, @refBuf)
+        utils.evaluateSubValue(status, @"read of the armed sector", sd.SUCCESS)
+        utils.evaluateSubBool(utils.verifyBufferNonce(@refBuf, SECTOR_BYTES, POS_BOTH_AFTER), @"it returns the sector's content", TRUE)
+        utils.evaluateSubValue(sd.getTestErrorCount() - errBefore, @"injections fired by the read: its first attempt", 1)
+        utils.fillBufferWithNonce(@ioBuf, SECTOR_BYTES, POS_SPENT)
+        status := sd.writeSectorRaw(scratchSec, @ioBuf)
+        utils.evaluateSubValue(status, @"the write after it: the arming was spent", sd.SUCCESS)
+        utils.evaluateSubValue(sd.getTestErrorCount() - errBefore, @"injections fired in all", 1)
+        bSpentLanded := status == sd.SUCCESS AND holds(scratchSec, POS_SPENT)
+        utils.evaluateSubBool(bSpentLanded, @"the write landed (raw)", TRUE)
+        utils.showSubTestResults()
     sd.setTestFailSector(-1, sd.TF_OFF)
 
-PRI failWriteAfterGroup() | status, errBefore, count0, count1, countArmed, countEnd, status2
+    ' A write arming is for writes: a read of the armed sector neither fires it nor spends it
+    utils.startTest(@"A one-shot TF_WRITE arming is neither fired nor spent by a read of its sector: the read succeeds with no injection, and the write after it is the one refused")
+    if notRunUnless(bSpentLanded, @"the one-shot TF_BOTH test's write did not land, so what the sector holds is not known")
+        utils.setCheckCountPerTest(6)
+        errBefore := sd.getTestErrorCount()
+        sd.setTestFailSector(scratchSec, sd.TF_WRITE)
+        bytefill(@refBuf, $A5, SECTOR_BYTES)
+        status := sd.readSectorRaw(scratchSec, @refBuf)
+        utils.evaluateSubValue(status, @"read of the sector armed for writes", sd.SUCCESS)
+        utils.evaluateSubBool(utils.verifyBufferNonce(@refBuf, SECTOR_BYTES, POS_SPENT), @"it returns the sector's content", TRUE)
+        utils.evaluateSubValue(sd.getTestErrorCount() - errBefore, @"injections fired by the read", 0)
+        utils.fillBufferWithNonce(@ioBuf, SECTOR_BYTES, POS_REFUSED)
+        status := sd.writeSectorRaw(scratchSec, @ioBuf)
+        utils.evaluateSubValue(status, @"the write after the read: the arming was still there", sd.E_WRITE_REJECTED)
+        utils.evaluateSubValue(sd.getTestErrorCount() - errBefore, @"injections fired in all", 1)
+        utils.evaluateSubBool(holds(scratchSec, POS_SPENT), @"the refused write left the sector as it was (raw)", TRUE)
+        utils.showSubTestResults()
+    sd.setTestFailSector(-1, sd.TF_OFF)
+
+PRI failSectorDriverGroup() | status, status2, errBefore, errMid, errEnd, status3
+' setTestFailSector() through the driver's directory tier: a sticky read failure armed at HKDIR's
+' first sector fails a search of HKDIR rather than reporting the name absent, and the search
+' after the disarm reads the sector and reports it absent. The status the search returns is the
+' read's failure; which code the driver gives it is not part of the hook's contract.
+'
+' @local status - The first search's status
+' @local status2 - The second's
+' @local errBefore - getTestErrorCount() before the arming
+' @local errMid - Injections fired across the two searches under the arming
+' @local errEnd - Injections fired across all three searches
+' @local status3 - The search after the disarm
+
+    status := sd.sync()
+    if status == sd.SUCCESS
+        status := sd.changeDirectory(@hkDirName)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: sync() and HKDIR entered")
+        sd.changeDirectory(@"/")
+        return
+
+    utils.startTest(@"A sticky TF_READ arming at HKDIR's first sector fails every search of HKDIR through the driver's directory tier, and after setTestFailSector(-1, TF_OFF) the same search reads the sector and reports the name absent")
+    utils.setCheckCountPerTest(6)
+    sd.setTestInvalidateCaches()
+    errBefore := sd.getTestErrorCount()
+    sd.setTestFailSector(hkDirSec, sd.TF_READ | sd.TF_STICKY)
+    status := sd.openFileRead(@absentName)
+    closeIfOpen(status)
+    status2 := sd.openFileRead(@absentName)
+    closeIfOpen(status2)
+    errMid := sd.getTestErrorCount() - errBefore
+    sd.setTestFailSector(-1, sd.TF_OFF)
+    status3 := sd.openFileRead(@absentName)
+    closeIfOpen(status3)
+    errEnd := sd.getTestErrorCount() - errBefore
+    utils.evaluateSubBool(status < 0 AND status <> sd.E_FILE_NOT_FOUND, @"first search under the arming fails, and not as an absent name", TRUE)
+    utils.evaluateSubBool(status2 < 0 AND status2 <> sd.E_FILE_NOT_FOUND, @"second search under the arming fails too: a failed read leaves nothing cached", TRUE)
+    utils.evaluateSubBool(errMid >= 2 * sd.MAX_READ_CRC_RETRIES, @"every attempt of each search's read was injected", TRUE)
+    utils.evaluateSubValue(status3, @"the search after the disarm", sd.E_FILE_NOT_FOUND)
+    utils.evaluateSubValue(errEnd - errMid, @"injections fired by it", 0)
+    utils.evaluateSubBool(errMid // sd.MAX_READ_CRC_RETRIES == 0, @"the injections come in whole reads' attempts", TRUE)
+    utils.showSubTestResults()
+    sd.setTestFailSector(-1, sd.TF_OFF)
+    sd.changeDirectory(@"/")
+
+PRI failWriteAfterGroup() | status, errBefore, count0, count1, countArmed, countEnd, status2, idx, readsBefore, writesAfter, readsAfter
 ' setTestFailWriteAfter() and getTestWriteCallCount() on the two scratch sectors, each raw
 ' single-sector write being one writeSector() call; a two-sector multi-block write, which the
-' counter does not count; then clearTestErrors() clearing a sticky write failure and the counter.
+' counter does not count; then clearTestErrors() clearing a sticky write failure, and zeroing the
+' write and read counts when no arming call follows it.
 '
 ' @local status - A call's status
 ' @local errBefore - getTestErrorCount() before the arming
@@ -823,6 +997,10 @@ PRI failWriteAfterGroup() | status, errBefore, count0, count1, countArmed, count
 ' @local countArmed - The write count right after the arming
 ' @local countEnd - The write count at the end of a test
 ' @local status2 - A second call's status
+' @local idx - A write or read made before the clear
+' @local readsBefore - The read count right before the clear
+' @local writesAfter - The write count right after it
+' @local readsAfter - The read count right after it
 
     utils.startTestGroup(@"setTestFailWriteAfter() and getTestWriteCallCount()")
     ifnot bScratch
@@ -896,6 +1074,29 @@ PRI failWriteAfterGroup() | status, errBefore, count0, count1, countArmed, count
     utils.evaluateSubBool(holds(scratchSec, POS_CLEARED), @"it landed (raw)", TRUE)
     utils.evaluateSubValue(sd.getTestWriteCallCount(), @"write count after it", 1)
     utils.evaluateSubValue(sd.getTestErrorCount(), @"injection count after it", 0)
+    utils.showSubTestResults()
+
+    ' Nothing is armed after the clear, so only the clear can have taken the counts to zero
+    utils.startTest(@"clearTestErrors() zeroes the write count and the card-read count, with no arming call after it to do so")
+    utils.setCheckCountPerTest(6)
+    sd.setTestFailWriteAfter(0)
+    sd.setTestFailReadAfter(0)
+    utils.fillBufferWithNonce(@ioBuf, SECTOR_BYTES, POS_COUNTED)
+    repeat idx from 1 to WRITES_COUNTED
+        status := sd.writeSectorRaw(scratchSec, @ioBuf)
+    repeat idx from 1 to READS_COUNTED
+        status2 := sd.readSectorRaw(scratchSec, @refBuf)
+    countEnd := sd.getTestWriteCallCount()
+    readsBefore := sd.getTestReadCallCount()
+    sd.clearTestErrors()
+    writesAfter := sd.getTestWriteCallCount()
+    readsAfter := sd.getTestReadCallCount()
+    utils.evaluateSubValue(countEnd, @"write count before the clear", WRITES_COUNTED)
+    utils.evaluateSubValue(readsBefore, @"card-read count before the clear", READS_COUNTED)
+    utils.evaluateSubValue(writesAfter, @"write count after the clear", 0)
+    utils.evaluateSubValue(readsAfter, @"card-read count after the clear", 0)
+    utils.evaluateSubValue(status, @"the last write", sd.SUCCESS)
+    utils.evaluateSubValue(status2, @"the last read", sd.SUCCESS)
     utils.showSubTestResults()
 
 PRI failReadAfterGroup() | status, status2, status3, errBefore, count0, countEnd
@@ -1037,10 +1238,86 @@ PRI maxClustersGroup() | status, firstFree, nextFree, thirdFree, written, clus, 
         utils.evaluateSubValue(clus, @"HKF.BIN's first cluster", thirdFree)
         utils.showSubTestResults()
 
+    maxClustersExtension()
     sd.setTestMaxClusters(0)
     sd.changeDirectory(@"/")
 
-PRI maxDirEntriesGroup() | status, dirClus, dirSec, spc, growClus, growClus2, handle, cell, bLastTaken, bGrown, first, zeroStatus
+PRI maxClustersExtension() | handle, spc, sectorIdx, firstClus, written, writes, written2, writes2, bFilled, bRefused, linked, syncStatus
+' setTestMaxClusters() on the extension of a chain, in HKDIR (the working directory). HKX.BIN is
+' filled to exactly the end of its one cluster and synced, so its buffer is clean and the next
+' byte must extend the chain across the boundary: the extension asks the allocator for a cluster
+' after the file's last. Under each limit it is refused and the chain stays as it was; with the
+' limit lifted the same write extends it.
+'
+' @local handle - HKX.BIN's handle
+' @local spc - Sectors per cluster
+' @local sectorIdx - Sector of the cluster being written
+' @local firstClus - HKX.BIN's first cluster, from its entry (raw)
+' @local written - The extending write's answer under limit ROOT_CLUSTER, then with the limit lifted
+' @local writes - Card writes counted across it
+' @local written2 - The extending write's answer under limit 1
+' @local writes2 - Card writes counted across it
+' @local bFilled - HKX.BIN holds one cluster of bytes, synced, ending its chain
+' @local bRefused - Both refusals held and the chain is as it was
+' @local linked - The cluster the first one links to (FAT1, raw)
+' @local syncStatus - syncHandle()'s status
+
+    spc := map.secPerClus()
+    sd.setTestMaxClusters(0)
+    firstClus := -1
+    bFilled := FALSE
+    handle := sd.createFileNew(@hkxName)
+    if handle >= 0
+        bFilled := TRUE
+        bytefill(@ioBuf, $5A, SECTOR_BYTES)
+        repeat sectorIdx from 1 to spc
+            if sd.writeHandle(handle, @ioBuf, SECTOR_BYTES) <> SECTOR_BYTES
+                bFilled := FALSE
+                quit
+        if bFilled
+            bFilled := sd.syncHandle(handle) == sd.SUCCESS
+        if bFilled
+            firstClus := entryClusterIn(hkDirClus, @sfnHkx)
+            bFilled := map.isDataCluster(firstClus) AND cellLow(0, firstClus) == sd.FAT32_EOC_MARK AND cellLow(1, firstClus) == sd.FAT32_EOC_MARK
+    ifnot utils.requireSetup(bFilled, @"SETUP: HKX.BIN holds exactly one cluster of bytes, synced, and its cluster ends its chain in both FATs (raw)")
+        closeIfOpen(handle)
+        return
+
+    bRefused := FALSE
+    utils.startTest(@"With the cluster limit at ROOT_CLUSTER or at 1, the write that extends a one-cluster file across its boundary is refused with E_DISK_FULL, makes no card write, and leaves the chain as it was in both FATs (raw)")
+    utils.setCheckCountPerTest(6)
+    sd.setTestMaxClusters(sd.ROOT_CLUSTER)
+    sd.setTestFailWriteAfter(0)
+    written := sd.writeHandle(handle, @ioBuf, 1)
+    writes := sd.getTestWriteCallCount()
+    sd.setTestMaxClusters(1)
+    sd.setTestFailWriteAfter(0)
+    written2 := sd.writeHandle(handle, @ioBuf, 1)
+    writes2 := sd.getTestWriteCallCount()
+    sd.setTestMaxClusters(0)
+    bRefused := written == sd.E_DISK_FULL AND writes == 0 AND written2 == sd.E_DISK_FULL AND writes2 == 0 AND cellLow(0, firstClus) == sd.FAT32_EOC_MARK AND cellLow(1, firstClus) == sd.FAT32_EOC_MARK
+    utils.evaluateSubValue(written, @"extending write under setTestMaxClusters(ROOT_CLUSTER)", sd.E_DISK_FULL)
+    utils.evaluateSubValue(writes, @"card writes during it", 0)
+    utils.evaluateSubValue(written2, @"extending write under setTestMaxClusters(1)", sd.E_DISK_FULL)
+    utils.evaluateSubValue(writes2, @"card writes during it", 0)
+    utils.evaluateSubValueHex(cellLow(0, firstClus), @"FAT1 cell of HKX.BIN's cluster: still end of chain", sd.FAT32_EOC_MARK)
+    utils.evaluateSubValueHex(cellLow(1, firstClus), @"FAT2 cell of HKX.BIN's cluster: still end of chain", sd.FAT32_EOC_MARK)
+    utils.showSubTestResults()
+
+    utils.startTest(@"With the limit lifted, the write that was refused extends the chain by one cluster, linked from HKX.BIN's first in both FATs (raw)")
+    if notRunUnless(bRefused, @"the refused extensions did not leave the chain as it was")
+        utils.setCheckCountPerTest(4)
+        written := sd.writeHandle(handle, @ioBuf, 1)
+        syncStatus := sd.syncHandle(handle)
+        linked := cellLow(0, firstClus)
+        utils.evaluateSubValue(written, @"the extending write", 1)
+        utils.evaluateSubValue(syncStatus, @"syncHandle()", sd.SUCCESS)
+        utils.evaluateSubBool(map.isDataCluster(linked) AND linked <> firstClus, @"FAT1 cell of the first cluster names another data cluster", TRUE)
+        utils.evaluateSubValueHex(cellLow(1, firstClus), @"FAT2 cell of the first cluster", linked)
+        utils.showSubTestResults()
+    closeIfOpen(handle)
+
+PRI maxDirEntriesGroup() | status, dirClus, dirSec, spc, growClus, growClus2, handle, cell, bLastTaken, bGrown, first, zeroStatus, bThird
 ' setTestMaxDirEntries() on HKFULL, a directory whose first cluster is filled raw up to its last
 ' slot. The driver grows a directory when a create takes the last slot of its last cluster,
 ' linking a zeroed cluster after it, unless the growth would take the directory past its size
@@ -1059,6 +1336,7 @@ PRI maxDirEntriesGroup() | status, dirClus, dirSec, spc, growClus, growClus2, ha
 ' @local bGrown - The lifted create grew the directory into growClus
 ' @local first - clusterZeroFrom()'s answer
 ' @local zeroStatus - Its status
+' @local bThird - The create after the limit was cleared grew HKFULL into a third cluster
 
     utils.startTestGroup(@"setTestMaxDirEntries()")
 
@@ -1126,6 +1404,7 @@ PRI maxDirEntriesGroup() | status, dirClus, dirSec, spc, growClus, growClus2, ha
 
     ' The new cluster is filled raw up to its last slot too, the limit set below HKFULL's size,
     ' and then cleared: the create into that last slot must grow the directory again
+    bThird := FALSE
     utils.startTest(@"clearTestErrors() drops the directory size limit: a create into the last slot of HKFULL's second cluster grows it into a third")
     if notRunUnless(bGrown, @"the lifted create did not grow HKFULL into a second cluster")
         status := fillCluster(map.clusterSector(growClus), spc, FALSE)
@@ -1139,16 +1418,74 @@ PRI maxDirEntriesGroup() | status, dirClus, dirSec, spc, growClus, growClus2, ha
             sd.clearTestErrors()
             handle := sd.createFileNew(@hkMoreName)
             closeIfOpen(handle)
+            bThird := handle >= 0 AND cellLow(0, growClus) == growClus2 AND cellLow(1, growClus) == growClus2
             utils.evaluateSubBool(handle >= 0, @"createFileNew(HKMORE.TXT)", TRUE)
             utils.evaluateSubBool(slotNamed(map.clusterSector(growClus) + spc - 1, LAST_SLOT_OFS, @sfnHkMore), @"its entry is the second cluster's last slot (raw)", TRUE)
             utils.evaluateSubValueHex(cellLow(0, growClus), @"FAT1 cell of the second cluster", growClus2)
             utils.evaluateSubValueHex(cellLow(1, growClus), @"FAT2 cell of the second cluster", growClus2)
             utils.showSubTestResults()
 
+    utils.startTest(@"With the limit one entry below the size a growth would reach, a create takes HKFULL's last slot without growing it and newDirectory() is refused with E_DIR_FULL, writing nothing; at exactly that size the create into the last slot grows it")
+    if notRunUnless(bThird, @"the lifted create did not grow HKFULL into a third cluster")
+        maxDirEntriesBoundary(growClus2, spc)
+
     sd.setTestMaxDirEntries(0)
     sd.changeDirectory(@"/")
 
-PRI lostClusterGroup() | status, written, lost, entSec, entOfs, cellOfs, freeLost, hintLost, freeAfter, hintAfter, bOk, bLostMade, bFreed, cell1, cell2, diffOfs, status1, status2, status3, writes, bSame1, bSame2, bSameData, bPutBack
+PRI maxDirEntriesBoundary(thirdClus, spc) | status, handle, handle2, fourthClus, writes, subStatus, bKept, bGrownEnd
+' The boundary of setTestMaxDirEntries() on HKFULL's third cluster, the open test's body: a
+' growth to a fourth cluster would take the directory to four clusters' entries. The third
+' cluster is filled raw up to its last slot. With the limit one below that size a create takes the
+' last slot and does not grow the directory, and a newDirectory() after it, which needs a slot,
+' is refused with E_DIR_FULL and writes nothing; with the limit exactly that size the create
+' into the last slot, after the first is deleted, grows the directory.
+'
+' @param thirdClus - HKFULL's third cluster, empty
+' @param spc - Sectors per cluster
+' @local status - A call's status
+' @local handle - A create's handle
+' @local handle2 - The second create's handle
+' @local fourthClus - The cluster a growth takes
+' @local writes - Card writes counted across the refused newDirectory()
+' @local subStatus - newDirectory()'s status
+' @local bKept - The first create took the last slot and the chain still ends at the third cluster
+' @local bGrownEnd - The create at exactly the size grew the directory
+
+    fourthClus := 0
+    status := fillCluster(map.clusterSector(thirdClus), spc, FALSE)
+    if status == sd.SUCCESS
+        fourthClus, status := growthCluster(thirdClus)
+    if status <> sd.SUCCESS
+        utils.recordNotRun(@"HKFULL's third cluster could not be filled raw, or no cluster is free after it")
+        return
+
+    utils.setCheckCountPerTest(8)
+    sd.setTestMaxDirEntries(4 * spc * sd.DIR_ENTRIES_PER_SECTOR - 1)
+    handle := sd.createFileNew(@hkLastName)
+    closeIfOpen(handle)
+    bKept := handle >= 0 AND slotNamed(map.clusterSector(thirdClus) + spc - 1, LAST_SLOT_OFS, @sfnHkLast) AND cellLow(0, thirdClus) +>= sd.FAT32_EOC_MIN
+    utils.evaluateSubBool(handle >= 0, @"createFileNew(HKLAST.TXT) one entry below the size a growth would reach", TRUE)
+    utils.evaluateSubBool(slotNamed(map.clusterSector(thirdClus) + spc - 1, LAST_SLOT_OFS, @sfnHkLast), @"its entry is the third cluster's last slot (raw)", TRUE)
+    utils.evaluateSubBool(cellLow(0, thirdClus) +>= sd.FAT32_EOC_MIN, @"HKFULL's chain still ends at its third cluster (FAT1, raw)", TRUE)
+    sd.setTestFailWriteAfter(0)
+    subStatus := sd.newDirectory(@hkSubName)
+    writes := sd.getTestWriteCallCount()
+    utils.evaluateSubValue(subStatus, @"newDirectory(HKSUB) with no slot left and no growth allowed", sd.E_DIR_FULL)
+    utils.evaluateSubValue(writes, @"card writes during it", 0)
+    utils.evaluateSubValueHex(cellLow(0, fourthClus), @"FAT1 cell of the cluster a growth would take", 0)
+    utils.evaluateSubValueHex(cellLow(1, fourthClus), @"FAT2 cell of the cluster a growth would take", 0)
+
+    handle2 := -1
+    bGrownEnd := FALSE
+    if bKept AND sd.deleteFile(@hkLastName) == sd.SUCCESS
+        sd.setTestMaxDirEntries(4 * spc * sd.DIR_ENTRIES_PER_SECTOR)
+        handle2 := sd.createFileNew(@hkLastName)
+        closeIfOpen(handle2)
+        bGrownEnd := handle2 >= 0 AND cellLow(0, thirdClus) == fourthClus AND cellLow(1, thirdClus) == fourthClus
+    utils.evaluateSubBool(bGrownEnd, @"with the limit exactly that size, the create into the last slot grows HKFULL into the fourth cluster, linked in both FATs (raw)", TRUE)
+    utils.showSubTestResults()
+
+PRI lostClusterGroup() | status, written, lost, entSec, entOfs, cellOfs, freeLost, hintLost, freeAfter, hintAfter, bOk, bLostMade, bFreed, cell1, cell2, diffOfs, status1, status2, status3, status4, writes, bSame1, bSame2, bSameData, bPutBack
 ' debugFreeLostCluster() on a cluster made lost on purpose: HKL.BIN's first write allocates it,
 ' its entry's first cluster and size are then set to 0 raw, so its delete frees nothing, and a
 ' reserved high nibble is planted on its cell in both FATs. The driver counted the cluster in
@@ -1175,6 +1512,7 @@ PRI lostClusterGroup() | status, written, lost, entSec, entOfs, cellOfs, freeLos
 ' @local status1 - The first refusal's status
 ' @local status2 - The second's
 ' @local status3 - The third's
+' @local status4 - The fourth's
 ' @local writes - Card writes counted across the refusals
 ' @local bSame1 - FAT1's sector is as before but the cell
 ' @local bSame2 - FAT2's sector is as before but the cell
@@ -1285,19 +1623,21 @@ PRI lostClusterGroup() | status, written, lost, entSec, entOfs, cellOfs, freeLos
     utils.evaluateSubValue(freeAfter, @"FSInfo free count", freeLost + 1)
     utils.showSubTestResults()
 
-    utils.startTest(@"debugFreeLostCluster() refuses a cell already free, cluster 1 and the cluster past the volume's last with E_INVALID_PARAM, and makes no card write")
+    utils.startTest(@"debugFreeLostCluster() refuses a cell already free, clusters 0 and 1 and the cluster past the volume's last with E_INVALID_PARAM, and makes no card write")
     if notRunUnless(bPutBack, @"the lost cluster was not left free")
-        utils.setCheckCountPerTest(6)
+        utils.setCheckCountPerTest(7)
         sd.setTestFailWriteAfter(0)
         status1 := sd.debugFreeLostCluster(lost)
         status2 := sd.debugFreeLostCluster(1)
         status3 := sd.debugFreeLostCluster(map.lastCluster() + 1)
+        status4 := sd.debugFreeLostCluster(0)
         writes := sd.getTestWriteCallCount()
         status := sd.sync()
         freeAfter, _, _ := map.fsInfo()
         utils.evaluateSubValue(status1, @"the cluster just freed", sd.E_INVALID_PARAM)
         utils.evaluateSubValue(status2, @"cluster 1", sd.E_INVALID_PARAM)
         utils.evaluateSubValue(status3, @"the cluster past the last", sd.E_INVALID_PARAM)
+        utils.evaluateSubValue(status4, @"cluster 0", sd.E_INVALID_PARAM)
         utils.evaluateSubValue(writes, @"card writes", 0)
         utils.evaluateSubValue(status, @"sync()", sd.SUCCESS)
         utils.evaluateSubValue(freeAfter, @"FSInfo free count unchanged", freeLost + 1)
@@ -1307,7 +1647,9 @@ PRI lostClusterGroup() | status, written, lost, entSec, entOfs, cellOfs, freeLos
 
 PRI eraseGroup() | status, eraseSectors, erasedByte, blockStart, seedSec, bOk, bErased, nBad, nNbBad, idx
 ' debugEraseBlock() on one erase range wholly inside free clusters at the top of the volume,
-' with PAD_SECTORS seeded sectors on each side of it, in free clusters too. The driver holds the
+' seeded at its first and last sectors, in each quarter and in the middle, with PAD_SECTORS
+' seeded sectors on each side of it, in free clusters too. The range is judged on its seeded
+' sectors, because a free cluster may already read as erased. The driver holds the
 ' card selected through the erase's busy period, so the card is idle when the call returns: the
 ' first command after it, a CMD13, is answered at once with the data line idle, and a raw read
 ' right after it succeeds. Those checks do not depend on the value an erased byte reads as.
@@ -1319,7 +1661,7 @@ PRI eraseGroup() | status, eraseSectors, erasedByte, blockStart, seedSec, bOk, b
 ' @local seedSec - The seeded sector inside it
 ' @local bOk - A setup step held
 ' @local bErased - The first erase returned SUCCESS
-' @local nBad - Sectors of the range that did not read erased
+' @local nBad - Seeded sectors of the range that did not read erased
 ' @local nNbBad - Neighbour sectors that did not keep their seed
 ' @local idx - A sector index
 
@@ -1337,7 +1679,7 @@ PRI eraseGroup() | status, eraseSectors, erasedByte, blockStart, seedSec, bOk, b
     if blockStart == BLOCK_NONE
         utils.startTest(@"debugEraseBlock() returns SUCCESS and the card is idle on return: the first command after it, a CMD13, answers R2 $0000 with the data line idle through its frame, and a raw read of the seeded sector right after it reads the erased value the SCR names")
         utils.recordNotRun(@"no erase range and its neighbours lie inside free clusters near the top of the volume")
-        utils.startTest(@"Every sector of the erase range reads the erased value, and every seeded sector around it keeps its seed (raw)")
+        utils.startTest(@"Every seeded sector of the erase range, its first, its last, two in each quarter and its middle one, reads the erased value, and every seeded sector around it keeps its seed (raw)")
         utils.recordNotRun(@"no erase range and its neighbours lie inside free clusters near the top of the volume")
         utils.startTest(@"After a second erase the first command, a CMD13, again answers R2 $0000 with the data line idle through its frame, and the seeded sector reads erased")
         utils.recordNotRun(@"no erase range and its neighbours lie inside free clusters near the top of the volume")
@@ -1346,28 +1688,33 @@ PRI eraseGroup() | status, eraseSectors, erasedByte, blockStart, seedSec, bOk, b
     seedSec := blockStart + eraseSectors / 2
     debug("  erase range ", udec_(blockStart), "..", udec_(blockStart + eraseSectors - 1), ", seed ", udec_(seedSec), ", ", udec_(PAD_SECTORS), " neighbours each side, erased value ", uhex_byte_(erasedByte))
     bOk := seedSector(seedSec, POS_ERASE_1)
+    repeat idx from 0 to RANGE_SEEDS - 1
+        ifnot seedSector(rangeSeedSector(blockStart, eraseSectors, idx), POS_RANGE + idx * SECTOR_BYTES)
+            bOk := FALSE
     repeat idx from 0 to 2 * PAD_SECTORS - 1
         ifnot seedSector(neighbourSector(blockStart, eraseSectors, idx), POS_NB + idx * SECTOR_BYTES)
             bOk := FALSE
-    ifnot utils.requireSetup(bOk, @"SETUP: the seeded sector and the sectors around the range hold this run's pattern (raw)")
+    ifnot utils.requireSetup(bOk, @"SETUP: the range's first and last sectors, two in each quarter of it and its middle one, and the sectors around the range, hold this run's pattern (raw)")
         return
 
     utils.startTest(@"debugEraseBlock() returns SUCCESS and the card is idle on return: the first command after it, a CMD13, answers R2 $0000 with the data line idle through its frame, and a raw read of the seeded sector right after it reads the erased value the SCR names")
     utils.setCheckCountPerTest(5)
     bErased := eraseAndProbe(blockStart, seedSec, erasedByte)
 
-    utils.startTest(@"Every sector of the erase range reads the erased value, and every seeded sector around it keeps its seed (raw)")
+    utils.startTest(@"Every seeded sector of the erase range, its first, its last, two in each quarter and its middle one, reads the erased value, and every seeded sector around it keeps its seed (raw)")
     if notRunUnless(bErased, @"the erase did not return SUCCESS")
         utils.setCheckCountPerTest(2)
         nBad := 0
-        repeat idx from 0 to eraseSectors - 1
-            ifnot erasedSector(blockStart + idx, erasedByte)
+        repeat idx from 0 to RANGE_SEEDS - 1
+            ifnot erasedSector(rangeSeedSector(blockStart, eraseSectors, idx), erasedByte)
                 nBad++
+        ifnot erasedSector(seedSec, erasedByte)
+            nBad++
         nNbBad := 0
         repeat idx from 0 to 2 * PAD_SECTORS - 1
             ifnot holds(neighbourSector(blockStart, eraseSectors, idx), POS_NB + idx * SECTOR_BYTES)
                 nNbBad++
-        utils.evaluateSubValue(nBad, @"sectors of the range not erased", 0)
+        utils.evaluateSubValue(nBad, @"seeded sectors of the range not erased", 0)
         utils.evaluateSubValue(nNbBad, @"sectors around the range that lost their seed", 0)
         utils.showSubTestResults()
 
@@ -1414,17 +1761,28 @@ PRI eraseAndProbe(blockStart, seedSec, erasedByte) : bErased | status, r2, bIdle
     utils.evaluateSubBool(bValue, @"every byte is the erased value the SCR names", TRUE)
     utils.showSubTestResults()
 
-PRI cleanup() | bOk, status
-' Remove what the groups made, scored once as clean-up.
+PRI cleanup() | bOk, status, freeEnd, fsStatus
+' Remove what the groups made, scored as clean-up, then compare FSInfo's free count with the one
+' noted before anything was made: a cluster left allocated shows as a smaller count.
 '
 ' @local bOk - Every fixture is gone
 ' @local status - sync()'s status
+' @local freeEnd - FSInfo's free count after the clean-up (raw)
+' @local fsStatus - Its read's status
 
     sd.clearTestErrors()
     bOk := removeFixtures()
     status := sd.sync()
     utils.startTest(@"CLEAN-UP: HKDIR, HKFULL and the files in them are removed, and sync() lands")
     utils.evaluateBool(bOk AND status == sd.SUCCESS, @"every delete and the sync", TRUE)
+
+    utils.startTest(@"CLEAN-UP: FSInfo's free count is what it was before the suite made anything (raw)")
+    if notRunUnless(bFsStart, @"FSInfo's free count was not read as a count before the suite made anything")
+        utils.setCheckCountPerTest(2)
+        freeEnd, _, fsStatus := map.fsInfo()
+        utils.evaluateSubValue(fsStatus, @"FSInfo read", sd.SUCCESS)
+        utils.evaluateSubValue(freeEnd, @"FSInfo free count", fsFreeStart)
+        utils.showSubTestResults()
 
 ' =================================================================================================
 ' Helpers
@@ -1458,6 +1816,7 @@ PRI removeFixtures() : bOk | dirClus, status
         bOk := gone(sd.deleteFile(@hkLastName)) AND bOk
         bOk := gone(sd.deleteFile(@hkNextName)) AND bOk
         bOk := gone(sd.deleteFile(@hkMoreName)) AND bOk
+        bOk := gone(sd.deleteFile(@hkSubName)) AND bOk
         dirClus, status := map.dirClusterOf(map.ROOT_DIR, @sfnHkFull)
         if status == sd.SUCCESS
             bOk := wipeChain(dirClus) AND bOk
@@ -1475,6 +1834,8 @@ PRI removeFixtures() : bOk | dirClus, status
         bOk := gone(sd.deleteFile(@hkqName)) AND bOk
         bOk := gone(sd.deleteFile(@hkrName)) AND bOk
         bOk := gone(sd.deleteFile(@hktName)) AND bOk
+        bOk := gone(sd.deleteFile(@hkwName)) AND bOk
+        bOk := gone(sd.deleteFile(@hkxName)) AND bOk
         sd.changeDirectory(@"/")
     bOk := gone(sd.deleteFile(@hkDirName)) AND bOk
 
@@ -1752,6 +2113,27 @@ PRI finishLost(clus) : bDone | copyIdx, cellOfs
         bDone := FALSE
     if sd.sync() <> sd.SUCCESS
         bDone := FALSE
+
+PRI rangeSeedSector(blockStart, eraseSectors, idx) : sector | quarter
+' The idx-th sector seeded inside the erase range, besides its middle one: 0 is the first sector,
+' 1 the last, and 2 .. RANGE_SEEDS - 1 are two in each quarter, a quarter and three quarters of
+' the way into that quarter. An erase that stops short at either end, or skips a quarter, leaves one of
+' them holding its seed.
+'
+' @param blockStart - The range's first sector
+' @param eraseSectors - Its length in sectors
+' @param idx - 0 .. RANGE_SEEDS - 1
+' @returns sector - The sector
+' @local quarter - Which quarter of the range the sector lies in
+
+    case idx
+        0:
+            sector := blockStart
+        1:
+            sector := blockStart + eraseSectors - 1
+        other:
+            quarter := (idx - 2) >> 1
+            sector := blockStart + quarter * (eraseSectors / 4) + ((idx & 1) ? (3 * eraseSectors / 16) : (eraseSectors / 16))
 
 PRI neighbourSector(blockStart, eraseSectors, idx) : sector
 ' The idx-th sector around the erase range: 0 .. PAD_SECTORS - 1 are the PAD_SECTORS sectors
