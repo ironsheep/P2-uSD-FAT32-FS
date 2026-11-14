@@ -2886,10 +2886,10 @@ PUB seekHandle(handle, position) : status
 ''
 '' A seek walks the file's cluster chain from its first cluster. A link the volume cannot
 '' have (0, 1, the bad-cluster mark, a number past the last cluster) returns E_BAD_CHAIN
-'' (-25): the card is fine and the volume is not, so run fsck. So does a chain that ends
-'' before a position inside the file's size: the entry and the chain disagree, and the volume
-'' is marked for repair when it is unmounted. A position above the size is E_END_OF_FILE, never
-'' a short chain.
+'' (-25): the card is fine and the volume is not, so run fsck. Every E_BAD_CHAIN this call
+'' returns, including the one for a chain that ends before a position inside the file's size
+'' (the entry and the chain disagree), latches the volume for repair: the unmount leaves the
+'' clean-shutdown bit clear. A position above the size is E_END_OF_FILE, never a short chain.
 ''
 '' A chain that links back on itself is not detected by a seek: the walk is bounded by the
 '' number of clusters the position is into the file, so a cyclic damaged file seeks to a
@@ -2898,8 +2898,16 @@ PUB seekHandle(handle, position) : status
 '' such a file, and deleteFile() does too.
 ''
 '' A seek that stays inside the sector the handle already holds only moves the position and
-'' touches nothing on the card. Any other seek first writes the handle's pending (dirty)
-'' sector to the card, so that data is not lost when the handle moves to another sector.
+'' touches nothing on the card. That fast path is taken only when the position is unchanged, or
+'' when neither the old nor the new position is a non-zero multiple of 512: from such a boundary,
+'' every seek takes the full path, even one that stays in the same sector. The full path first
+'' writes the handle's pending (dirty) sector to the card, so that data is not lost when the handle
+'' moves to another sector. It then walks the file's chain, reading each FAT sector the walk needs
+'' that is not already buffered; a seek to a size that is a non-zero multiple of 512 reads the
+'' file's last sector unless the handle holds it. A seek that lands on a non-zero multiple of 512
+'' below the size, or back into the sector the old position had finished, drops the handle's
+'' buffer, so the next read or write loads that sector from the card; the seek itself does not
+'' read it.
 ''
 '' EVERY REFUSAL OR FAILURE LEAVES THE POSITION WHERE IT WAS: a position above the size
 '' (E_END_OF_FILE), E_BAD_CHAIN, a failed flush, a failed FAT read and a failed
@@ -2948,7 +2956,8 @@ PUB eofHandle(handle) : is_eof
 ''
 '' A failed query reports TRUE, which is the safe direction: a loop reading until EOF
 '' stops rather than spinning on a card that is not answering. ERROR() says whether it
-'' was a real end of file.
+'' was a real end of file. A directory handle is refused with E_WRONG_HANDLE_KIND, so it
+'' reports TRUE with that error.
 ''
 '' @param handle - Valid file handle
 '' @returns is_eof - TRUE if at EOF or the query failed (see ERROR()), FALSE if not at EOF
@@ -3128,9 +3137,11 @@ PUB readDirectoryHandle(handle) : p_entry
 '' cannot have. Check it after the loop, the same way a short read is checked with
 '' handleError().
 ''
-'' A cyclic chain ends the loop too: the handle counts the clusters it has stepped through
-'' since openDirectory(), across calls, and the step past what a directory can hold returns
-'' 0 with E_BAD_CHAIN even when every cluster of the cycle holds live entries.
+'' A cyclic chain ends the loop too: the handle counts the cluster hops it has taken since
+'' openDirectory(), across calls. The hop after maxDirClusters() of them is refused, so a chain
+'' is served for at most maxDirClusters() + 1 clusters, the size a directory may have (see
+'' checkDirGrowth()). That refusal returns 0 with E_BAD_CHAIN even when every cluster of the
+'' cycle holds live entries.
 ''
 '' A call that fails does not lose the handle's place. A failed sector read, a failed FAT
 '' read or a refused link leaves the handle where it was, so the next call on that handle
@@ -3169,7 +3180,8 @@ PUB readDirectory(entry) : pEntry
 '' Read directory entry (multi-cog safe) - iterates through directory entries.
 ''
 '' As with readDirectoryHandle(), a 0 return covers both "no such entry" and a failed
-'' read; ERROR() carries which.
+'' read; ERROR() carries which. Past the last entry the call returns 0 with ERROR() set to
+'' E_FILE_NOT_FOUND, the clean end.
 ''
 '' The index counts the entries a listing returns, in directory order (the order they are
 '' stored on the card), starting at 0 in the calling cog's current directory. Deleted entries,
@@ -3875,7 +3887,9 @@ PUB cancelAsync() : status
 CON ' ---- Legacy ----
 
 PUB fileName() : pName | p_name_83, name_len, ext_len
-'' Return the 8.3 filename of the currently opened file or directory entry.
+'' Return the 8.3 filename of the directory entry most recently returned by a listing
+'' (readDirectory(), readDirectoryHandle()) or a lookup -- the same entry fileSize() and
+'' attributes() describe. The string is held in the calling cog's own result buffer.
 ''
 '' The 8-character name and the 3-character extension are each stored space padded, so only
 '' the padding at the END of each is dropped: a stored name of "MY FILE TXT" is returned as
@@ -10400,9 +10414,11 @@ PRI do_seek_h(handle, position) : status | target_cluster_idx, cluster, idx, nex
 '
 ' @param handle - Slot of a file handle, already decoded by validateHandle() in the dispatcher
 ' @param position - Absolute byte position to seek to
-' @returns status - SUCCESS (0) on success, negative error code on failure (E_END_OF_FILE for a
-'                   position past the size, E_BAD_CHAIN for a link the volume cannot have or a
-'                   chain that ends before a position inside the size, or the FAT read's own code)
+' @returns status - SUCCESS (0) on success, negative error code on failure (E_WRONG_HANDLE_KIND for
+'                   a directory handle, E_END_OF_FILE for a position past the size, E_BAD_CHAIN for a
+'                   link the volume cannot have or a chain that ends before a position inside the size,
+'                   the FAT read's own code, the write's own code from a failed flush of the dirty buffer,
+'                   or the last sector read's own code)
 ' @local target_cluster_idx - Target cluster index from start
 ' @local cluster - Current cluster during walk
 ' @local idx - Loop counter
