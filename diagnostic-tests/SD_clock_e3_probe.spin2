@@ -1,0 +1,491 @@
+'' =================================================================================================
+''
+''   File....... SD_clock_e3_probe.spin2
+''   Purpose.... Measure the P2 counter erratum "GETCT WC returns a stale upper long" (E3) on
+''               this silicon without the driver, then run the driver's clock with its worker
+''               cog in the second group of four cogs (4-7)
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''
+'' =================================================================================================
+''
+''     cd tools && ./run_test.sh ../diagnostic-tests/SD_clock_e3_probe.spin2 -t 120
+''
+'' THE ERRATUM (P2KB p2kbPasm2Getct, p2kbSpin2Getsec). The counter is 64 bits and the lower long
+'' wraps every 2^32 clocks: 13.42 s at 320 MHz. In a cog whose group of four (cogs 0-3 or 4-7) had
+'' NO RUNNING COG at a wrap, GETCT WC returns an upper long that is behind by one per missed wrap,
+'' so GETSEC() and GETMS() read short by one wrap period per missed wrap. The window closes at the
+'' group's next wrap, in one step. The lower long (GETCT without WC) is not affected. From reset
+'' only cog 0 runs, so group 4-7 misses every wrap until a program starts a cog there.
+''
+'' PART A -- E3 WITHOUT THE DRIVER. Cogs 1-3 are occupied (the probe body on cog 1, an idle stub on
+'' each of cogs 2 and 3), so the next cog started lands on cog 4. Cog 0 (the observer) and cog 1
+'' (the probe body) are both in group 0-3, which cog 0 keeps running at every wrap, so their
+'' readings are the reference. The probe waits for the first wrap of the lower long to pass, starts
+'' a reader cog on cog 4 a few seconds after it, and has the reader and cog 1 read GETMS() and
+'' GETSEC() at the same moment. E3 predicts the reader reads short by one wrap period per wrap
+'' that passed since reset (13.42 s after the first wrap). It then waits for the next wrap with
+'' the reader still running, and samples again: E3 predicts the gap is gone. The scored test says
+'' only that both samples were taken. Whether E3 reproduced is data, printed as
+'' `E3 reproduced: yes|no` and `E3 gap closed at the next wrap: yes|no`; it is evidence about the
+'' silicon, not a verdict on the driver.
+''
+'' PART B -- THE DRIVER'S CLOCK WITH ITS WORKER IN GROUP 4-7. With cogs 1-3 still occupied the
+'' probe mounts the driver, so its worker (COGSPIN(NEWCOG, ...)) lands on cog 4. It prints the
+'' worker's cog and which cogs are running, calls setDate() at once, waits 30 s and compares
+'' getDate()'s elapsed time with this cog's getms() elapsed time, within 2 s.
+''
+''   *** ON THE CURRENT DRIVER, PART B IS EXPECTED TO PASS. *** Its clock counts time with the lower
+''   32 bits of the counter only (GETCT without WC), which E3 does not touch. The test becomes the
+''   real test of the erratum when the driver's clock is moved onto GETSEC(): a worker that reads
+''   GETSEC() in a group that missed a wrap anchors the clock short, and the clock then runs fast
+''   by the missed wraps once the window closes. Until then this part is the baseline.
+''
+'' ORDER MATTERS, AND IT IS WHY THERE ARE TWO ARMS. The window of group 4-7 is closed by part A: its
+'' reader runs through a wrap. So in the default build part B starts with the window already
+'' closed, and cannot exercise a worker that starts inside an open window. Build with
+'' -D E3_SKIP_REPRO to skip part A: the probe then waits for the same point after the first wrap,
+'' mounts at once, and the worker starts inside the open window, which is the case the clock
+'' rework must survive.
+''
+''     cd tools && ./run_test.sh ../diagnostic-tests/SD_clock_e3_probe.spin2 -t 120 -D E3_SKIP_REPRO
+''
+'' RUN TIME. Measured from reset at 320 MHz (wrap period 13.42 s): the reader starts about 16.4 s
+'' after reset, the second sample is taken about 29.8 s after reset, the mount follows and part B
+'' waits 30 s, so the default build ends about 62 s after reset. The E3_SKIP_REPRO build ends about
+'' 48 s after reset. A program that starts after the first wrap waits less. Use -t 120.
+''
+'' Build: SD_INCLUDE_ALL and SD_INCLUDE_STACK_CHECK, as the regression suites build.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' Per-cog debug-INTERRUPT enable, one bit per cog. The printing cogs are the observer
+     ' (cog 0) and the probe body (cog 1). The idle stubs, the reader and the driver's worker
+     ' never print and are not in the mask.
+     DEBUG_COGS      = %0000_0011
+
+     ' SD card pin assignments
+     ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
+     ' to use the external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+#else
+     SD_CS   = 60
+     SD_MOSI = 59
+     SD_MISO = 58
+     SD_SCK  = 61
+#endif
+
+     SUITE_STACK_LONGS  = 1024
+     STUB_STACK_LONGS   = 32                    ' an idle stub makes no call, so this is generous
+     READER_STACK_LONGS = 32                    ' the reader calls no method either
+
+     FIRST_COG_OF_GROUP_B = 4                   ' cogs 4-7 are the second group of four
+     LAST_COG             = 7
+
+     ' Timing, in ms unless named otherwise
+     LEAD_MS            = 3_000                 ' how long after a wrap the reader starts, and is sampled
+     LAUNCH_GUARD_MS    = 4_000                 ' a start this close before the next wrap is moved to after it
+     WAIT_CHUNK_MS      = 250                   ' every wait is a loop of waits this long: waitms() returns at once past about 6 s
+     HEARTBEAT_MS       = 5_000                 ' a waiting probe says so this often, well inside the observer's stall note
+     ANSWER_MS          = 1_000                 ' how long the reader has to answer a request
+     STOP_MS            = 1_000                 ' how long a cog has to stop
+     MATCH_TOLERANCE_US = 100_000               ' the two readings are one moment, within this
+     CLOCK_WAIT_MS      = 30_000                ' part B: how long the driver's clock runs
+     CLOCK_TOLERANCE_SEC = 2                    ' part B: clock against getms(), within this
+     MS_PER_SECOND      = 1000
+     US_PER_MS          = 1000
+     US_PER_SECOND      = 1_000_000
+     SECONDS_PER_HOUR   = 3600
+     SECONDS_PER_MINUTE = 60
+     CLOCK_SET_HOUR     = 10                    ' the hour part B sets the clock to
+
+#pragma exportdef SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+
+DAT
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
+' memory, not ours: the sentinel is written one long past the end of the stack.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+    stub_stack_a    LONG    0[STUB_STACK_LONGS]
+    stub_stack_b    LONG    0[STUB_STACK_LONGS]
+    reader_stack    LONG    0[READER_STACK_LONGS]
+
+    stub_cog_a      LONG    -1                  ' the idle stubs' cogs; -1 until launched
+    stub_cog_b      LONG    -1
+
+    ' The reader's mailbox. The probe body writes reader_request; the reader answers with its
+    ' own getms() and getsec() and raises reader_ack.
+    reader_cog      LONG    -1                  ' the reader's cog, written by the reader itself
+    reader_request  LONG    0
+    reader_ack      LONG    0
+    reader_stop     LONG    0
+    reader_ms       LONG    0
+    reader_sec      LONG    0
+
+    wrap_us         LONG    0                   ' microseconds in 2^32 clocks at the running clkfreq
+    wrap_ms         LONG    0                   ' the same in whole ms
+    launch_wrap     LONG    0                   ' the wrap the worker or the reader started after: wraps missed by group 4-7
+
+    cog_map_text    BYTE    0[LAST_COG + 2]     ' one character per cog, then the terminator
+
+PUB go() | suiteCog
+'' Entry point. Cog 0 launches the probe on cog 1 through the cog-map guard, watches it,
+'' reports, and emits END_SESSION. It touches no SD hardware.
+''
+'' @local suiteCog - The cog the probe body was launched on
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody() | status
+' Runs on the launched cog. The done flag is set here so that an early return from the probe
+' still tells the observer it finished. The closing test ends the driver session, and every
+' cog the probe started is stopped before the flag is set.
+'
+' @local status - unmount()'s result
+
+    runProbe()
+    status := sd.unmount()                              ' ends any session runProbe() left mounted, early return included
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
+    stopReader()
+    stopStubs()
+    suite_done := 1
+
+PRI runProbe() | bReady
+' Compute the wrap period, occupy cogs 2 and 3, then run part A and part B.
+'
+' @local bReady - TRUE when the idle stubs hold cogs 2 and 3
+
+    debug(" ")
+    debug("==============================================")
+    debug("  Clock E3 Probe - the counter erratum, and the driver's clock in cogs 4-7")
+    debug("==============================================")
+
+    ' 2^32 clocks as microseconds. 2^32 does not fit a long, so it is $FFFF_FFFF divided unsigned:
+    ' the 1-clock shortfall is 3 ns.
+    wrap_us := $FFFF_FFFF +/ (clkfreq / US_PER_SECOND)
+    wrap_ms := wrap_us / US_PER_MS
+    debug("  clkfreq ", udec_(clkfreq), " Hz, the counter's lower long wraps every ", udec_(wrap_us), " us (", udec_(wrap_ms), " ms)")
+    debug("  ms since reset on entry ", udec_(getms()), ", seconds since reset ", udec_(getsec()), ", this cog ", udec_(cogid()))
+
+    bReady := occupyCogs()
+    ifnot utils.requireSetup(bReady, @"SETUP: idle stubs hold cogs 2 and 3")
+        return
+    printCogMap(@"after the stubs started")
+
+#ifndef E3_SKIP_REPRO
+    reproduceE3()
+#else
+    debug("  part A skipped (E3_SKIP_REPRO): group 4-7 stays idle until the worker starts")
+    launch_wrap := chooseLaunchWrap()
+    waitUntilMs(launch_wrap * wrap_ms + LEAD_MS, @"the start point after the wrap")
+#endif
+    driversClockInGroupB()
+
+PRI occupyCogs() : bReady
+' Start an idle stub on cog 2 and another on cog 3, each behind the cog-map guard. With the probe
+' body on cog 1 and the observer on cog 0, the next cog started lands on cog 4.
+'
+' @returns bReady - TRUE when both stubs are running
+
+    bReady := false
+    if utils.cogFreeForLaunch(utils.COG_WORKER, @"idle stub A")
+        stub_cog_a := cogspin(utils.COG_WORKER, idleStub(), @stub_stack_a)
+    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"idle stub B")
+        stub_cog_b := cogspin(utils.COG_HELPER_BASE, idleStub(), @stub_stack_b)
+    bReady := (stub_cog_a == utils.COG_WORKER) AND (stub_cog_b == utils.COG_HELPER_BASE)
+
+PRI idleStub()
+' Runs on a cog that only has to be running. A cog in a wait is running, which is what keeps its
+' group "occupied" for the erratum.
+
+    repeat
+        waitms(MS_PER_SECOND)
+
+PRI readerLoop()
+' Runs on the cog the probe starts in group 4-7. Answers each request with its own getms() and
+' getsec(), read in that cog, until it is told to stop; returning ends the cog.
+
+    reader_cog := cogid()
+    repeat
+        if reader_stop <> 0
+            quit
+        if reader_request <> 0
+            reader_ms := getms()
+            reader_sec := getsec()
+            reader_request := 0
+            reader_ack := 1
+
+PRI reproduceE3() | readerCog, bMatchOne, bMatchTwo, bAnswerOne, bAnswerTwo, refMs, refSec, readMs, readSec, diffMs, deviationUs
+' Part A. Start the reader on cog 4 after the first wrap, sample it against this cog, wait for
+' the next wrap with the reader running, and sample again.
+'
+' @local readerCog - The cog the reader landed on
+' @local bMatchOne - TRUE when sample one is short by the wraps that passed before the reader started
+' @local bMatchTwo - TRUE when sample two shows no gap
+' @local bAnswerOne - TRUE when the reader answered the first request
+' @local bAnswerTwo - TRUE when the reader answered the second request
+' @local refMs - This cog's getms()
+' @local refSec - This cog's getsec()
+' @local readMs - The reader's getms()
+' @local readSec - The reader's getsec()
+' @local diffMs - Reference minus reader, in ms
+' @local deviationUs - How far the difference is from what E3 predicts, in microseconds
+
+    debug(" ")
+    debug("--- PART A: E3 without the driver ---")
+    launch_wrap := chooseLaunchWrap()
+    debug("  the reader starts ", udec_(LEAD_MS), " ms after wrap ", udec_(launch_wrap), " of the lower long; group 4-7 has had no running cog at any of the ", udec_(launch_wrap), " wraps")
+    waitUntilMs(launch_wrap * wrap_ms + LEAD_MS, @"the reader's start point")
+
+    reader_cog := -1
+    reader_request := 0
+    reader_ack := 0
+    reader_stop := 0
+    readerCog := cogspin(NEWCOG, readerLoop(), @reader_stack)
+    startWaitForReader()
+    readerCog := reader_cog
+    debug("  reader cog ", sdec_(readerCog), " (-1 means the reader never reported)")
+    ifnot utils.requireSetup(readerCog >= FIRST_COG_OF_GROUP_B AND readerCog <= LAST_COG, @"SETUP: reader runs in group 4-7")
+        return
+    printCogMap(@"with the reader running")
+
+    refMs, refSec, readMs, readSec, bAnswerOne := takeSample()
+    diffMs := refMs - readMs
+    debug("  sample 1: reference ", udec_(refMs), " ms / ", udec_(refSec), " s; reader on cog ", udec_(readerCog), " ", udec_(readMs), " ms / ", udec_(readSec), " s")
+    debug("  sample 1: reference minus reader ", sdec_(diffMs), " ms = ", sdec_(refSec - readSec), " s; E3 predicts ", udec_(launch_wrap * wrap_ms), " ms (", udec_(launch_wrap), " wrap(s))")
+    deviationUs := diffMs * US_PER_MS - launch_wrap * wrap_us
+    if deviationUs < 0
+        deviationUs := -deviationUs
+    bMatchOne := bAnswerOne AND (deviationUs <= MATCH_TOLERANCE_US)
+    debug("  wraps the reader is short by: ", sdec_((diffMs + wrap_ms / 2) / wrap_ms))
+    debug("  E3 reproduced: ", zstr_(bMatchOne ? @"yes" : @"no"))
+
+    waitUntilMs((launch_wrap + 1) * wrap_ms + LEAD_MS, @"the next wrap, with the reader running")
+    refMs, refSec, readMs, readSec, bAnswerTwo := takeSample()
+    diffMs := refMs - readMs
+    debug("  sample 2: reference ", udec_(refMs), " ms / ", udec_(refSec), " s; reader on cog ", udec_(readerCog), " ", udec_(readMs), " ms / ", udec_(readSec), " s")
+    debug("  sample 2: reference minus reader ", sdec_(diffMs), " ms = ", sdec_(refSec - readSec), " s; E3 predicts 0 ms")
+    deviationUs := diffMs * US_PER_MS
+    if deviationUs < 0
+        deviationUs := -deviationUs
+    bMatchTwo := bAnswerTwo AND (deviationUs <= MATCH_TOLERANCE_US)
+    debug("  E3 gap closed at the next wrap: ", zstr_(bMatchTwo ? @"yes" : @"no"))
+
+    utils.startTest(@"E3 measurement: both samples of the reader in group 4-7 were taken")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubBool(bAnswerOne, @"the reader answered sample 1", true)
+    utils.evaluateSubBool(bAnswerTwo, @"the reader answered sample 2", true)
+    utils.showSubTestResults()
+    stopReader()
+
+PRI startWaitForReader() | startMs
+' Wait, bounded, for the reader to report its cog.
+'
+' @local startMs - getms() when the wait began
+
+    startMs := getms()
+    repeat
+        if reader_cog >= 0 OR getms() - startMs > ANSWER_MS
+            quit
+
+PRI takeSample() : referenceMs, referenceSec, readerMsOut, readerSecOut, bAnswered | startMs
+' Ask the reader to read the clock and read it here at the same moment. Both cogs read GETMS()
+' and GETSEC(); this cog is in group 0-3, which cog 0 keeps running at every wrap.
+'
+' @returns referenceMs - This cog's getms()
+' @returns referenceSec - This cog's getsec()
+' @returns readerMsOut - The reader's getms()
+' @returns readerSecOut - The reader's getsec()
+' @returns bAnswered - TRUE when the reader answered in time
+' @local startMs - getms() when the request was raised
+
+    reader_ack := 0
+    reader_request := 1
+    referenceMs := getms()
+    referenceSec := getsec()
+    startMs := getms()
+    repeat
+        if reader_ack <> 0 OR getms() - startMs > ANSWER_MS
+            quit
+    bAnswered := (reader_ack <> 0)
+    readerMsOut := reader_ms
+    readerSecOut := reader_sec
+
+PRI chooseLaunchWrap() : wrapIndex | nowMs, phaseMs
+' Pick the wrap after which the reader or the worker is started: the wrap that last passed, or
+' the next one when none has passed yet or the next is less than LAUNCH_GUARD_MS away, so the
+' first sample is taken well inside the wrap period.
+'
+' @returns wrapIndex - The number of wraps of the lower long the start waits for, at least 1
+' @local nowMs - getms() now
+' @local phaseMs - Time since the last wrap
+
+    nowMs := getms()
+    wrapIndex := nowMs / wrap_ms
+    phaseMs := nowMs - wrapIndex * wrap_ms
+    if wrapIndex == 0 OR phaseMs > wrap_ms - LAUNCH_GUARD_MS
+        wrapIndex++
+
+PRI waitUntilMs(targetMs, pWhy) | remainingMs, nextBeatMs
+' Wait until getms() reaches targetMs, in chunks of WAIT_CHUNK_MS, saying so every HEARTBEAT_MS.
+'
+' @param targetMs - The getms() value to wait for
+' @param pWhy - Pointer to what is being waited for, for the heartbeat line
+' @local remainingMs - Time left
+' @local nextBeatMs - When the next heartbeat line is due
+
+    nextBeatMs := getms() + HEARTBEAT_MS
+    repeat
+        remainingMs := targetMs - getms()
+        if remainingMs <= 0
+            quit
+        if getms() >= nextBeatMs
+            debug("  waiting for ", zstr_(pWhy), ": ", sdec_(remainingMs), " ms to go, ", udec_(getms()), " ms since reset")
+            nextBeatMs += HEARTBEAT_MS
+        waitms(remainingMs <# WAIT_CHUNK_MS)
+
+PRI driversClockInGroupB() | status, workerCog, startMs, checkMs, year, month, day, hour, minute, second, clockElapsed, realElapsed, bInGroup, bClockOk
+' Part B. Mount the driver with cogs 1-3 occupied, set the clock at once, let it run
+' CLOCK_WAIT_MS and compare it with this cog's getms().
+'
+' @local status - mount()'s result
+' @local workerCog - The cog the driver's worker runs on
+' @local startMs - getms() after setDate()
+' @local checkMs - getms() just before the clock was read
+' @local year - getDate() year, read and not used
+' @local month - getDate() month, read and not used
+' @local day - getDate() day, read and not used
+' @local hour - getDate() hour
+' @local minute - getDate() minute
+' @local second - getDate() second
+' @local clockElapsed - Seconds the clock moved on since setDate()
+' @local realElapsed - Seconds getms() says passed since setDate()
+' @local bInGroup - TRUE when the worker is in cogs 4-7
+' @local bClockOk - TRUE when the clock agrees with getms() within CLOCK_TOLERANCE_SEC
+
+    debug(" ")
+    debug("--- PART B: the driver's clock with its worker in group 4-7 ---")
+    stopReader()                                        ' the reader's cog is free for the worker again
+#ifndef E3_SKIP_REPRO
+    debug("  group 4-7 has run through a wrap since part A started its reader: its window is already closed")
+#else
+    debug("  group 4-7 has had no running cog at any of ", udec_(launch_wrap), " wrap(s): the worker starts inside the open window")
+#endif
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount SD card")
+        return
+    workerCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)  ' already running: returns the worker's cog and starts nothing
+    debug("  COGCHK: the driver's worker runs on cog ", sdec_(workerCog))
+    printCogMap(@"with the driver mounted")
+
+    sd.setDate(2026, 3, 15, CLOCK_SET_HOUR, 0, 0)
+    startMs := getms()
+    waitUntilMs(startMs + CLOCK_WAIT_MS, @"the driver's clock to run")
+    checkMs := getms()
+    year, month, day, hour, minute, second := sd.getDate()
+    clockElapsed := hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second - CLOCK_SET_HOUR * SECONDS_PER_HOUR
+    realElapsed := (checkMs - startMs) / MS_PER_SECOND
+    debug("  clock elapsed ", sdec_(clockElapsed), " s, measured elapsed ", sdec_(realElapsed), " s (", udec_(checkMs - startMs), " ms), difference ", sdec_(clockElapsed - realElapsed), " s")
+
+    bInGroup := (workerCog >= FIRST_COG_OF_GROUP_B AND workerCog <= LAST_COG)
+    bClockOk := (clockElapsed >= realElapsed - CLOCK_TOLERANCE_SEC AND clockElapsed <= realElapsed + CLOCK_TOLERANCE_SEC)
+    utils.startTest(@"The driver's clock keeps time with its worker in cogs 4-7")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubBool(bInGroup, @"the worker runs in cogs 4-7", true)
+    utils.evaluateSubBool(bClockOk, @"clock elapsed time matches getms() within 2 s", true)
+    utils.showSubTestResults()
+
+PRI printCogMap(pWhen) | cogNum
+' Print which cogs are running: one character per cog, 1 for running and . for stopped.
+'
+' @param pWhen - Pointer to when this is read, for the line
+' @local cogNum - The cog being read
+
+    repeat cogNum from 0 to LAST_COG
+        cog_map_text[cogNum] := cogchk(cogNum) <> 0 ? "1" : "."
+    cog_map_text[LAST_COG + 1] := 0
+    debug("  cogs 0..7 running ", zstr_(pWhen), ": ", zstr_(@cog_map_text))
+
+PRI stopReader() | startMs
+' Tell the reader to leave, and wait, bounded, for its cog to stop. Safe when no reader runs.
+'
+' @local startMs - getms() when the stop was asked for
+
+    if reader_cog < 0 OR cogchk(reader_cog) == 0
+        reader_cog := -1
+        return
+    reader_stop := 1
+    startMs := getms()
+    repeat
+        if cogchk(reader_cog) == 0 OR getms() - startMs > STOP_MS
+            quit
+    if cogchk(reader_cog) <> 0
+        cogstop(reader_cog)
+    reader_cog := -1
+
+PRI stopStubs()
+' Stop the idle stubs, so the probe leaves no cog running. Safe when they were never started.
+
+    if stub_cog_a >= 0
+        cogstop(stub_cog_a)
+        stub_cog_a := -1
+    if stub_cog_b >= 0
+        cogstop(stub_cog_b)
+        stub_cog_b := -1
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

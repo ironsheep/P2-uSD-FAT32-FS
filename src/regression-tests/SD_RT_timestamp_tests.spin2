@@ -2,8 +2,9 @@
 ''
 ''   File....... SD_RT_timestamp_tests.spin2
 ''   Purpose.... This object tests date/time timestamps: setDate, getDate, the live clock and
-''               its saturation, setDate validation, and the write (modification) date and
-''               time stamped into a file's directory entry
+''               its saturation, setDate validation, the clock across a command that holds the
+''               worker for seconds, and the write (modification) date and time stamped
+''               into a file's directory entry
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
@@ -61,6 +62,17 @@ CON
      TIME_SECOND_MASK   = $1F
      UNITS_PER_MINUTE   = 30                    ' 2-second units in a minute
      UNITS_PER_HOUR     = 1800                  ' 2-second units in an hour
+
+     ' The long-command test: the command must hold the worker at least LONG_COMMAND_MS, the clock
+     ' is read POST_COMMAND_WAIT_MS after it returns, and the clock's elapsed time may differ from
+     ' the caller's own measurement by CLOCK_TOLERANCE_SEC.
+     LONG_COMMAND_MS      = 10_000
+     POST_COMMAND_WAIT_MS = 3_000
+     CLOCK_TOLERANCE_SEC  = 2
+     MS_PER_SECOND        = 1000
+     SECONDS_PER_HOUR     = 3600
+     SECONDS_PER_MINUTE   = 60
+     LONG_TEST_HOUR       = 10                   ' the hour the long-command test sets the clock to
 
 ' Enable all features for testing
 #pragma exportdef SD_INCLUDE_ALL
@@ -179,6 +191,7 @@ PRI runTests() | status
     runTest6_GetDateAdvances()
     runTest7_SetDateValidation()
     runTest8_ClockSaturates()
+    runTest9_LongCommandKeepsClock()                    ' last: it holds the worker for seconds and leaves the clock restored
 
     ' Cleanup
     sd.deleteFile(@tsTestFile1)
@@ -445,6 +458,68 @@ PRI runTest8_ClockSaturates() | status, year, month, day, hour, minute, second
     utils.evaluateSubBool(hour == 23 AND minute == 59 AND second == 58, @"held at 23:59:58", true)
     utils.showSubTestResults()
     status := sd.setDate(2026, 3, 15, 14, 30, 0)        ' restore a mid-range date for anything after us
+
+PRI runTest9_LongCommandKeepsClock() | freeSectors, startMs, commandMs, checkMs, year, month, day, hour, minute, second, clockElapsed, realElapsed
+' A driver command that holds the worker for LONG_COMMAND_MS or more must cost the clock no
+' time: after it, the clock has moved on by the time that really passed, within
+' CLOCK_TOLERANCE_SEC.
+'
+' THE COMMAND IS freeSpace(), AND IT NEEDS NO ARRANGEMENT TO SCAN. It always reads every sector
+' of the FAT and counts the free cells, whatever the FSInfo sector holds: the FSInfo count is
+' only ever replaced by what the scan found, never used in place of the scan. It runs as one
+' worker command, and its length is the volume's cluster count times the cost of reading a FAT
+' sector, so the test measures it rather than assuming it. A card whose scan comes in under
+' LONG_COMMAND_MS cannot hold the worker past a clock step, and the test is then NOT RUN with
+' the measured duration printed, not passed.
+'
+' The expected values come from this cog's own getms() and the time setDate() was given, never
+' from the driver. The test waits POST_COMMAND_WAIT_MS after the command returns before it
+' reads the clock, so a driver that notices the missed time only once it is idle again has had
+' the chance to do so.
+'
+' @local freeSectors - What freeSpace() returned; 0 with an error when the scan failed
+' @local startMs - getms() after setDate(), before the command
+' @local commandMs - How long the command held this cog, from getms()
+' @local checkMs - getms() just before the clock was read
+' @local year - getDate() year, read and not used
+' @local month - getDate() month, read and not used
+' @local day - getDate() day, read and not used
+' @local hour - getDate() hour
+' @local minute - getDate() minute
+' @local second - getDate() second
+' @local clockElapsed - Seconds the clock moved on since setDate()
+' @local realElapsed - Seconds this cog's getms() says really passed since setDate()
+
+    utils.startTest(@"A command that holds the worker for 10 s or more loses no clock time")
+    utils.setCheckCountPerTest(1)
+
+    sd.setDate(2026, 3, 15, LONG_TEST_HOUR, 0, 0)
+    startMs := getms()
+    freeSectors := sd.freeSpace()
+    commandMs := getms() - startMs
+    if freeSectors == 0 AND sd.ERROR() <> sd.SUCCESS
+        debug("  freeSpace() scan did not complete, ERROR() ", sdec_(sd.ERROR()))
+        utils.evaluateSubValue(sd.ERROR(), @"freeSpace() completed its scan", sd.SUCCESS)
+        utils.showSubTestResults()
+        sd.setDate(2026, 3, 15, 14, 30, 0)
+        return
+
+    if commandMs < LONG_COMMAND_MS
+        debug("  freeSpace() held the worker ", udec_(commandMs), " ms, under the ", udec_(LONG_COMMAND_MS), " ms the test needs")
+        utils.recordNotRun(@"freeSpace() on this card holds the worker for less than 10 s, too short to show a missed clock step")
+        sd.setDate(2026, 3, 15, 14, 30, 0)
+        return
+
+    waitms(POST_COMMAND_WAIT_MS)
+    checkMs := getms()
+    year, month, day, hour, minute, second := sd.getDate()
+    clockElapsed := hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second - LONG_TEST_HOUR * SECONDS_PER_HOUR
+    realElapsed := (checkMs - startMs) / MS_PER_SECOND
+
+    debug("  clock elapsed ", sdec_(clockElapsed), " s, measured elapsed ", sdec_(realElapsed), " s, command ", udec_(commandMs), " ms (freeSpace)")
+    utils.evaluateSubBool(clockElapsed >= realElapsed - CLOCK_TOLERANCE_SEC AND clockElapsed <= realElapsed + CLOCK_TOLERANCE_SEC, @"clock elapsed time matches the measured time within 2 s", true)
+    utils.showSubTestResults()
+    sd.setDate(2026, 3, 15, 14, 30, 0)                  ' restore a mid-range date for anything after us
 
 PRI loadRootGeometry() : status | vbrSec, reservedSecs, secPerFat, rootClus
 ' Find the root directory from the card itself: the MBR names the VBR, and the VBR's BPB
