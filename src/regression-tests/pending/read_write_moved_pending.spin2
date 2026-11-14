@@ -1,0 +1,462 @@
+'' =================================================================================================
+''
+''   File....... read_write_moved_pending.spin2
+''   Purpose.... Tests the file-read silo gave away, each waiting here for the suite that receives
+''               it
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... JAN 2026
+''   Updated.... 14 NOV 2026
+''
+'' =================================================================================================
+''
+'' PENDING, NOT SWEPT. Each test here asserts a clause of the seek group, tellHandle() or
+'' seekHandle(), with a read as its instrument, so it belongs to the seek silo, not to the
+'' file-read silo (SD_RT_read_write_tests). They wait here, as they ran in the file-read suite,
+'' until the seek silo is reshaped. The file compiles on its own and runs with the same template
+'' as every suite.
+''
+'' Tests:
+''   - [tier 1, seek: SD_RT_seek_tests] tellHandle() follows writes on a new file, and reads on a
+''     512-byte file
+''   - [tier 1, seek: SD_RT_seek_tests] seekHandle() then a 2 KB read: the middle and the last
+''     chunk of a 128 KB file, four positions of a 256 KB file across cluster boundaries, a seek
+''     backward to the start, the last sector of the first cluster and the first of the second,
+''     and eight bytes straddling a cluster boundary
+''
+'' What the seek silo must settle before these certify. Their fixtures are written by the
+'' driver and judged by the driver's own reads against a stamped pattern that has no per-run
+'' nonce and repeats inside a sector; the receiving silo confirms each fixture raw through
+'' isp_rt_filemap, writes the oracle's position pattern, and judges each read against the raw
+'' bytes, as the file-read silo does. The capacity gate reads freeSpace(), which the receiving
+'' silo replaces with FSInfo's count read raw.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
+     ' so a cog outside it neither prints nor takes the debug interrupt. This file's printing
+     ' cogs are the observer (cog 0) and the suite (cog 1); it starts no helper cog, and the
+     ' driver's worker (cog 2) is never in the mask. Cog map: isp_rt_utilities COG_*.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin, and the pin it holds the clock frequency on between debug
+     ' interrupts. The default (P63) is the bus monitor's SCK lane, so it moves to P54. P54 must
+     ' be free on the board: P55-P63 observe the SD bus, so P54 is the highest pin outside its
+     ' reach. Nothing here configures or drives it.
+     DEBUG_PIN_RX    = 54
+
+     ' SD card pin assignments. Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL to
+     ' use the external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+#else
+     SD_CS   = 60
+     SD_MOSI = 59
+     SD_MISO = 58
+     SD_SCK  = 61
+#endif
+
+     SUITE_STACK_LONGS = 1024
+     LARGE_BUFFER_SIZE = 2048
+
+     ' Peak on-card footprint of the large-file group: RTLG128 and RTLG256 are alive at the same
+     ' time, 384 KB, with 64 KB of headroom
+     LARGE_PEAK_BYTES  = 458_752
+
+     FILE_64K_BYTES    = 65_536
+     FILE_128K_BYTES   = 131_072
+     FILE_256K_BYTES   = 262_144
+     STRADDLE_BYTES    = 8                              ' bytes read across the cluster boundary
+     STALE_BYTE        = $5A                            ' fills a buffer before a read, so a read that never happened cannot match
+
+     ' Stamped fixtures: the byte at absolute file offset OFF is
+     '   (OFF + (OFF >> 9) * 37 + (OFF >> 16) * 101 + seed) & $FF
+     STAMP_SECTOR_SHIFT = 9
+     STAMP_SECTOR_MUL   = 37
+     STAMP_BLOCK_SHIFT  = 16
+     STAMP_BLOCK_MUL    = 101
+     SEED_128K          = $3B
+     SEED_256K          = $4D
+     SEED_CLUSTER       = $57
+
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+DAT { suite cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack: it is isp_stack_check's guard long.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+DAT { names and buffers }
+
+    testPattern     BYTE    "RTPATTRN.BIN", 0
+    testBoundary    BYTE    "RTBOUND.BIN", 0
+    testLarge128    BYTE    "RTLG128.BIN", 0
+    testLarge256    BYTE    "RTLG256.BIN", 0
+    testCluster     BYTE    "RTCLUST.BIN", 0
+
+    writeBuffer     BYTE    0[512]
+    readBuffer      BYTE    0[512]
+    readBuffer_guard BYTE   0[16]
+    largeWriteBuf   BYTE    0[LARGE_BUFFER_SIZE]
+    largeReadBuf    BYTE    0[LARGE_BUFFER_SIZE]
+    largeReadBuf_guard BYTE 0[16]
+
+PUB go() | suiteCog
+'' Entry point. Cog 0 launches the body on cog 1, watches it, reports, and emits END_SESSION.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody() | status
+' Runs on cog 1. The done flag is set here so an early return from runTests() still reaches it.
+'
+' @local status - unmount()'s status
+
+    runTests()
+    status := sd.unmount()
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
+    suite_done := 1
+
+PRI runTests() | mountStatus, secPerClus, clusterBytes, freeSec, freeClus, needClus, largeOk
+' The groups, as they ran in the file-read suite.
+
+    mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(mountStatus == sd.SUCCESS, @"SETUP: mount SD card")
+        return
+
+    utils.startTest(@"Driver worker runs on its mapped cog")
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+    cleanupTestFiles()
+
+    ' Geometry and the capacity gate for the large-file group. The free count is unsigned, so it
+    ' is divided with +/.
+    secPerClus   := sd.sectorsPerCluster()
+    clusterBytes := sd.clusterBytes()
+    freeSec      := sd.freeSpace()
+    freeClus     := 0
+    if secPerClus > 0
+        freeClus := freeSec +/ secPerClus
+    needClus := utils.clustersForBytes(LARGE_PEAK_BYTES, clusterBytes) + 1
+    largeOk := utils.requireSetup(clusterBytes <> 0 and utils.assertFreeSpace(freeClus, needClus), @"SETUP: free space for the 128KB and 256KB group")
+
+    tellGroup()
+    if largeOk
+        multiClusterGroup(clusterBytes)
+    clusterGroup(clusterBytes)
+    cleanupTestFiles()
+
+' ----------------------------------
+' [tier 1, seek: SD_RT_seek_tests] tellHandle()
+' ----------------------------------
+PRI tellGroup() | handle, position, bSector
+
+    utils.startTestGroup(@"tellHandle()")
+
+    utils.fillBufferWithPattern(@writeBuffer, 512, $E0)
+    bSector := utils.requireSetup(writeFixture(@testBoundary, @writeBuffer, 512), @"SETUP: the 512-byte read fixture is written")
+
+    utils.startTest(@"tellHandle() tracks write position")
+    utils.setCheckCountPerTest(3)
+    sd.deleteFile(@testPattern)
+    handle := sd.createFileNew(@testPattern)
+    if handle >= 0
+        position := sd.tellHandle(handle)
+        utils.evaluateSubValue(position, @"tell after create", 0)
+        utils.fillBufferWithPattern(@writeBuffer, 256, $E0)
+        sd.writeHandle(handle, @writeBuffer, 256)
+        position := sd.tellHandle(handle)
+        utils.evaluateSubValue(position, @"tell after write 256", 256)
+        sd.writeHandle(handle, @writeBuffer, 256)
+        position := sd.tellHandle(handle)
+        utils.evaluateSubValue(position, @"tell after write 512", 512)
+        sd.closeFileHandle(handle)
+    else
+        utils.evaluateBool(false, @"tellHandle write position (file would not open)", true)
+    utils.showSubTestResults()
+    utils.setCheckCountPerTest(1)
+
+    if bSector
+        utils.startTest(@"tellHandle() tracks read position")
+        utils.setCheckCountPerTest(2)
+        handle := sd.openFileRead(@testBoundary)
+        if handle >= 0
+            position := sd.tellHandle(handle)
+            utils.evaluateSubValue(position, @"tell at start", 0)
+            sd.readHandle(handle, @readBuffer, 100)
+            position := sd.tellHandle(handle)
+            utils.evaluateSubValue(position, @"tell after read 100", 100)
+            sd.closeFileHandle(handle)
+        else
+            utils.evaluateBool(false, @"tellHandle read position (file would not open)", true)
+        utils.showSubTestResults()
+        utils.setCheckCountPerTest(1)
+    removeFixture(@testBoundary)
+    removeFixture(@testPattern)
+
+' ----------------------------------
+' [tier 1, seek: SD_RT_seek_tests] seekHandle() then a read, over large files
+' ----------------------------------
+PRI multiClusterGroup(clusterBytes) | handle, posOne, posTwo, posLast, bFiles
+
+    utils.startTestGroup(@"Large File Multi-Cluster Verification")
+    bFiles := writeStampedFile(@testLarge128, FILE_128K_BYTES, SEED_128K, LARGE_BUFFER_SIZE)
+    bFiles := bFiles AND writeStampedFile(@testLarge256, FILE_256K_BYTES, SEED_256K, LARGE_BUFFER_SIZE)
+    ifnot utils.requireSetup(bFiles, @"SETUP: the 128KB and 256KB stamped files are written")
+        return
+
+    utils.startTest(@"Verify middle chunk (seek to 65536)")
+    utils.setCheckCountPerTest(4)
+    handle := sd.openFileRead(@testLarge128)
+    subHandle(handle, @"openFileRead()")
+    subSeekStamped(handle, FILE_64K_BYTES, SEED_128K, @"seek to 65536", @"middle chunk pattern")
+    closeScored(handle)
+
+    utils.startTest(@"Verify last chunk (seek to 129024)")
+    utils.setCheckCountPerTest(4)
+    handle := sd.openFileRead(@testLarge128)
+    subHandle(handle, @"openFileRead()")
+    subSeekStamped(handle, FILE_128K_BYTES - LARGE_BUFFER_SIZE, SEED_128K, @"seek to 129024", @"last chunk pattern")
+    closeScored(handle)
+
+    ' The positions come from the cluster size: one 2 KB read starts half a sector before the end
+    ' of the first cluster, another half a sector before the end of the third
+    posOne := clusterBytes - 256
+    posTwo := 3 * clusterBytes - 256
+    posLast := FILE_256K_BYTES - LARGE_BUFFER_SIZE
+    utils.startTest(@"Random access across cluster boundaries in 256KB file")
+    utils.setCheckCountPerTest(10)
+    handle := sd.openFileRead(@testLarge256)
+    subHandle(handle, @"openFileRead()")
+    subSeekStamped(handle, 0, SEED_256K, @"seek to the start", @"start of file pattern")
+    subSeekStamped(handle, posOne, SEED_256K, @"seek into the first cluster", @"first to second cluster crossing pattern")
+    subSeekStamped(handle, posTwo, SEED_256K, @"seek into the third cluster", @"third to fourth cluster crossing pattern")
+    subSeekStamped(handle, posLast, SEED_256K, @"seek to the last 2KB", @"last chunk pattern")
+    closeScored(handle)
+
+    utils.startTest(@"Backward seek in 256KB file")
+    utils.setCheckCountPerTest(6)
+    handle := sd.openFileRead(@testLarge256)
+    subHandle(handle, @"openFileRead()")
+    subSeekStamped(handle, posLast, SEED_256K, @"seek to the last 2KB", @"near-end read")
+    subSeekStamped(handle, 0, SEED_256K, @"seek backward to the start", @"backward seek read")
+    closeScored(handle)
+
+    removeFixture(@testLarge256)
+    removeFixture(@testLarge128)
+
+' ----------------------------------
+' [tier 1, seek: SD_RT_seek_tests] seekHandle() then a read, at a cluster boundary
+' ----------------------------------
+PRI clusterGroup(clusterBytes) | handle, writeLen, seekStatus, seekPos, bFixture, bLast, bFirst, bytesRead, bMatch, idx
+
+    utils.startTestGroup(@"Cluster Boundary Verification")
+    writeLen := clusterBytes + 512
+    bFixture := utils.requireSetup(clusterBytes <> 0 AND writeStampedFile(@testCluster, writeLen, SEED_CLUSTER, 512), @"SETUP: the file across the cluster boundary is written")
+    if bFixture
+        utils.startTest(@"Write file spanning cluster boundary")
+        utils.setCheckCountPerTest(5)
+        handle := sd.openFileRead(@testCluster)
+        seekStatus := sd.E_INVALID_HANDLE
+        bLast := false
+        bFirst := false
+        if handle >= 0
+            seekStatus := sd.seekHandle(handle, clusterBytes - 512)
+            bLast := readStamped(handle, clusterBytes - 512, 512, SEED_CLUSTER)
+            bFirst := readStamped(handle, clusterBytes, 512, SEED_CLUSTER)
+        subHandle(handle, @"openFileRead()")
+        utils.evaluateSubValue(seekStatus, @"seek to the last sector of the first cluster", sd.SUCCESS)
+        utils.evaluateSubBool(bLast, @"last sector of the first cluster", true)
+        utils.evaluateSubBool(bFirst, @"first sector of the second cluster", true)
+        closeScored(handle)
+
+        utils.startTest(@"Seek across cluster boundary verifies continuity")
+        utils.setCheckCountPerTest(5)
+        handle := sd.openFileRead(@testCluster)
+        seekPos := clusterBytes - 4
+        seekStatus := sd.E_INVALID_HANDLE
+        if handle >= 0
+            seekStatus := sd.seekHandle(handle, seekPos)
+        bytefill(@readBuffer, STALE_BYTE, STRADDLE_BYTES)
+        bytesRead := readSmall(handle, STRADDLE_BYTES)
+        bMatch := true
+        repeat idx from 0 to STRADDLE_BYTES - 1
+            if readBuffer[idx] <> posByte(seekPos + idx, SEED_CLUSTER)
+                bMatch := false
+                quit
+        subHandle(handle, @"openFileRead()")
+        utils.evaluateSubValue(seekStatus, @"seek near boundary", sd.SUCCESS)
+        utils.evaluateSubValue(bytesRead, @"read 8 bytes across boundary", STRADDLE_BYTES)
+        utils.evaluateSubBool(bMatch, @"8 straddling bytes", true)
+        closeScored(handle)
+    removeFixture(@testCluster)
+
+' ----------------------------------
+' Helpers, as they ran in the file-read suite
+' ----------------------------------
+PRI posByte(absOff, seed) : stamped
+' The byte a stamped fixture holds at an absolute file offset
+
+    stamped := (absOff + ((absOff >> STAMP_SECTOR_SHIFT) * STAMP_SECTOR_MUL) + ((absOff >> STAMP_BLOCK_SHIFT) * STAMP_BLOCK_MUL) + seed) & $FF
+
+PRI fillStamped(pBuf, startOff, length, seed) | idx
+' Fill a buffer with the stamped bytes of the file range that starts at startOff
+
+    repeat idx from 0 to length - 1
+        BYTE[pBuf][idx] := posByte(startOff + idx, seed)
+
+PRI stampedMatches(pBuf, startOff, length, seed) : bMatch | idx
+' Judge a buffer against the stamped bytes of the file range that starts at startOff
+
+    bMatch := true
+    repeat idx from 0 to length - 1
+        if BYTE[pBuf][idx] <> posByte(startOff + idx, seed)
+            bMatch := false
+            debug("  Stamped mismatch at file offset ", udec_(startOff + idx), ": got ", uhex_byte_(BYTE[pBuf][idx]), " expected ", uhex_byte_(posByte(startOff + idx, seed)))
+            quit
+
+PRI readSmall(handle, count) : got
+' Read count bytes (at most one sector) into readBuffer behind its guard
+
+    got := sd.E_INVALID_HANDLE
+    if handle >= 0
+        utils.initGuard(@readBuffer_guard)
+        got := sd.readHandle(handle, @readBuffer, count)
+        utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+
+PRI readStamped(handle, startOff, length, seed) : bGood | got
+' Read length bytes from the handle's position and judge count and content against the stamp
+
+    bGood := false
+    bytefill(@largeReadBuf, STALE_BYTE, length)
+    utils.initGuard(@largeReadBuf_guard)
+    got := sd.readHandle(handle, @largeReadBuf, length)
+    utils.checkGuard(@largeReadBuf_guard, @"largeReadBuf guard")
+    if got == length
+        bGood := stampedMatches(@largeReadBuf, startOff, length, seed)
+
+PRI subSeekStamped(handle, position, seed, pSeekMsg, pDataMsg) | seekStatus, bGood
+' Seek, then read one 2 KB chunk there and judge it: scores two sub-checks
+
+    seekStatus := sd.E_INVALID_HANDLE
+    bGood := false
+    if handle >= 0
+        seekStatus := sd.seekHandle(handle, position)
+        bGood := readStamped(handle, position, LARGE_BUFFER_SIZE, seed)
+    utils.evaluateSubValue(seekStatus, pSeekMsg, sd.SUCCESS)
+    utils.evaluateSubBool(bGood, pDataMsg, true)
+
+PRI subHandle(handle, pMsg)
+' Score one sub-check: a handle came back, not an error code
+
+    utils.evaluateSubBool(handle >= 0, pMsg, true)
+
+PRI closeScored(handle) : status
+' Close a handle and score the close as one sub-check
+
+    status := sd.E_INVALID_HANDLE
+    if handle >= 0
+        status := sd.closeFileHandle(handle)
+    utils.evaluateSubValue(status, @"closeFileHandle()", sd.SUCCESS)
+
+PRI writeFixture(pName, pBuf, length) : bOk | handle, written, closeStatus
+' Delete, create, write length bytes in one call and close
+
+    sd.deleteFile(pName)
+    written := 0
+    closeStatus := sd.E_INVALID_HANDLE
+    handle := sd.createFileNew(pName)
+    if handle >= 0
+        if length > 0
+            written := sd.writeHandle(handle, pBuf, length)
+        closeStatus := sd.closeFileHandle(handle)
+    bOk := handle >= 0 and written == length and closeStatus == sd.SUCCESS
+
+PRI writeStampedFile(pName, length, seed, chunkSize) : bOk | handle, off, thisLen, accepted, written, closeStatus
+' Delete, create, write a stamped file in chunks and close
+
+    sd.deleteFile(pName)
+    written := 0
+    closeStatus := sd.E_INVALID_HANDLE
+    handle := sd.createFileNew(pName)
+    if handle >= 0
+        off := 0
+        repeat while off < length
+            thisLen := (length - off) <# chunkSize
+            fillStamped(@largeWriteBuf, off, thisLen, seed)
+            accepted := sd.writeHandle(handle, @largeWriteBuf, thisLen)
+            written += accepted #> 0
+            if accepted <> thisLen
+                quit
+            off += thisLen
+        closeStatus := sd.closeFileHandle(handle)
+    bOk := handle >= 0 and written == length and closeStatus == sd.SUCCESS
+
+PRI removeFixture(pName) | status
+' Delete a fixture; a delete that fails for any reason other than "not there" is a failed setup
+
+    status := sd.deleteFile(pName)
+    utils.requireSetup(status == sd.SUCCESS or status == sd.E_FILE_NOT_FOUND, @"SETUP: a fixture file is removable")
+
+PRI cleanupTestFiles()
+' Delete every fixture this file owns
+
+    removeFixture(@testPattern)
+    removeFixture(@testBoundary)
+    removeFixture(@testLarge128)
+    removeFixture(@testLarge256)
+    removeFixture(@testCluster)
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

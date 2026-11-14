@@ -1,9 +1,9 @@
 '' =================================================================================================
 ''
 ''   File....... tier1_from_directory_pending.spin2
-''   Purpose.... Tests waiting for four tier-1 silos: delete, rename and move
-''               (SD_RT_file_ops_tests), directory listing (SD_RT_dirhandle_tests), file read
-''               (SD_RT_read_write_tests) and file write (SD_RT_file_write_tests)
+''   Purpose.... Tests waiting for three tier-1 silos: delete, rename and move
+''               (SD_RT_file_ops_tests), directory listing (SD_RT_dirhandle_tests) and file
+''               write (SD_RT_file_write_tests)
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
@@ -13,18 +13,14 @@
 '' =================================================================================================
 ''
 '' PENDING, NOT SWEPT. Each test here asserts a clause of a call that belongs to a silo other
-'' than the directory silo: a delete, a rename or a move, a listing, an open for reading, or what
-'' a create stores for a file name. They wait here, as they ran in the directory suite, until the
+'' than the directory silo: a delete, a rename or a move, a listing, or what a create stores for
+'' a file name. They wait here, as they ran in the directory suite, until the
 '' silo that receives them is reshaped; each is tagged with its target tier and silo. The file
 '' compiles on its own and runs with the same template as every suite.
 ''
 '' Tests, by target:
 ''   - SD_RT_file_write_tests (tier 1, file write): createFileNew() of a maximal 8.3 name, as
 ''     the entry stores it
-''   - SD_RT_read_write_tests (tier 1, file read): openFileRead() of an absolute path one and two
-''     levels deep, and of a path through a directory entry that names cluster 0; a path open
-''     does not move the working directory; a directory read that fails during the name search
-''     returns the read's own code; a maximal 8.3 name read back
 ''   - SD_RT_dirhandle_tests (tier 1, directory listing): readDirectory() of the root and of a
 ''     subdirectory, of an empty directory, of a maximal 8.3 name and of twenty files, which
 ''     span past the directory's first sector and are read back from either side of it;
@@ -296,12 +292,11 @@ deNewName       BYTE    "DOTENTX", 0
 deSaved         BYTE    0[2 * sd.DIR_ENTRY_SIZE]        ' the "." and ".." entries as found
 
 ' Zero-cluster directory group: a parent (ZCPAR) holding a directory (ZCDIR) whose entry is
-' patched to name cluster 0, and a file in the root that a path through ZCDIR must not reach
+' patched to name cluster 0, and a file in the root
 zcParName       BYTE    "ZCPAR", 0
 zcDirName       BYTE    "ZCDIR", 0
 sfnZcDir        BYTE    "ZCDIR      "
 zcRootFile      BYTE    "ZCROOT.TXT", 0
-zcThroughPath   BYTE    "ZCDIR/ZCROOT.TXT", 0
 zcNewName       BYTE    "ZCNEW.TXT", 0
 zcNewPath       BYTE    "ZCDIR/ZCNEW.TXT", 0
 
@@ -627,34 +622,6 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, secPe
         return
 
     ' ----------------------------------
-    ' TEST GROUP: Path navigation
-    ' ----------------------------------
-    utils.startTestGroup(@"Path Navigation")
-
-    ' TARGET: tier 1, silo SD_RT_read_write_tests. Moved from SD_RT_directory_tests, with the
-    ' two tests after it.
-    utils.startTest(@"Open file with path: /RTDIR1/FILE1.TXT")
-    handle := sd.openFileRead(@"/RTDIR1/FILE1.TXT")
-    utils.evaluateBool(handleOk(handle, @"openFileRead() with path"), @"openFileRead() with path", true)
-    if handle >= 0
-        sd.closeFileHandle(handle)
-
-    utils.startTest(@"Open nested file: /RTDIR1/SUBDIR1/FILE2.TXT")
-    handle := sd.openFileRead(@"/RTDIR1/SUBDIR1/FILE2.TXT")
-    utils.evaluateBool(handleOk(handle, @"openFileRead() nested path"), @"openFileRead() nested path", true)
-    if handle >= 0
-        sd.closeFileHandle(handle)
-
-    ' A path open does not move the working directory, so it is still the root; the cd / below
-    ' would succeed from anywhere, so the check comes first
-    utils.startTest(@"Ensure back at root after path operations")
-    utils.setCheckCountPerTest(2)
-    utils.evaluateSubBool(cwdIsRoot(), @"the working directory is the root before any cd", true)
-    status := sd.changeDirectory(@"/")
-    utils.evaluateSubValue(status, @"changeDirectory(/)", sd.SUCCESS)
-    utils.showSubTestResults()
-
-    ' ----------------------------------
     ' TEST GROUP: Directory listing
     ' ----------------------------------
     utils.startTestGroup(@"Directory Listing")
@@ -814,7 +781,7 @@ PRI runMoveFileGroup() | handle, status, slotIdx, srcByte, bDestFound, bContent
     utils.showSubTestResults()
     sd.changeDirectory(@"/")
 
-PRI runBoundaryGroup() | handle, status, bChain, bFound, bContent, bListed, fileCount, bSeenDot, bSeenDotDot, idx, pEntry
+PRI runBoundaryGroup() | handle, status, bChain, bFound, bListed, fileCount, bSeenDot, bSeenDotDot, idx, pEntry
 ' One test group: a directory with nothing in it, as readDirectory() lists it; a file whose name
 ' uses every character an 8.3 name has.
 '
@@ -822,7 +789,6 @@ PRI runBoundaryGroup() | handle, status, bChain, bFound, bContent, bListed, file
 ' @local status - API status
 ' @local bChain - TRUE while every step so far worked, so the next one runs in the directory it expects
 ' @local bFound - TRUE when the raw entry is in the directory
-' @local bContent - TRUE when the file read back its bytes
 ' @local bListed - TRUE when the listing returned the name
 ' @local fileCount - Entries a listing returned
 ' @local bSeenDot - TRUE when the listing returned "."
@@ -870,9 +836,10 @@ PRI runBoundaryGroup() | handle, status, bChain, bFound, bContent, bListed, file
     sd.changeDirectory(@"/")
 
     ' Tests: Max filename length (8.3 format), one per silo. The name is stored as 12345678 and
-    ' 123 with no dot; it is read back from the card in that form, then read through the file and
-    ' listed in the form fileName() gives, so a name cut short the same way on the way in and on
-    ' the way out cannot pass. Each test runs only when the one before it made what it reads.
+    ' 123 with no dot; it is read back from the card in that form, then listed in the form
+    ' fileName() gives, so a name cut short the same way on the way in and on the way out cannot
+    ' pass. The listing runs only when the create made what it reads. The open of a maximal 8.3
+    ' name is the file-read silo's, SD_RT_read_write_tests.
     '
     ' TARGET: tier 1, silo SD_RT_file_write_tests: the create and what its entry stores.
     utils.startTest(@"Max filename length (8.3): createFileNew() of 12345678.123 stores 12345678123 (raw)")
@@ -892,19 +859,6 @@ PRI runBoundaryGroup() | handle, status, bChain, bFound, bContent, bListed, file
     if bChain
         bFound := rawHas(sd.debugGetDirSec(), @sfnMaxName)
     utils.evaluateSubBool(bFound, @"the entry is stored as 12345678123 (raw)", true)
-    utils.showSubTestResults()
-
-    ' TARGET: tier 1, silo SD_RT_read_write_tests: the open by that name and the read.
-    utils.startTest(@"Max filename length (8.3): openFileRead() of 12345678.123 reads back its 21 bytes")
-    utils.setCheckCountPerTest(2)
-    handle := STEP_NOT_RUN
-    if bFound
-        handle := sd.openFileRead(@maxNameFile)
-    utils.evaluateSubBool(handleOk(handle, @"open 12345678.123"), @"open 12345678.123", true)
-    bContent := false
-    if handle >= 0
-        bContent := readBack(handle, @"Max name file content", 21)
-    utils.evaluateSubBool(bContent, @"it reads back the 21 bytes it was written with", true)
     utils.showSubTestResults()
 
     ' TARGET: tier 1, silo SD_RT_dirhandle_tests: the listing's name.
@@ -1157,8 +1111,8 @@ PRI runExtendFullVolumeGroup() | secPerClus, dirSec, dirClstr, lastSec, cell, ha
 PRI runScanErrorGroup() | secPerClus, dirSec, idx, handle, status, deleteFails, bFilesMade, bSrcKept
 ' One test group: a directory read that fails part-way through a scan is reported with
 ' the read's own code. The armed sector is RTSCAN's second sector, which a scan reaches
-' only by advancing past the first: the name search's advance (an open, and each of
-' moveFile()'s three lookups), and the advance of the emptiness check that runs before a
+' only by advancing past the first: the name search's advance (each of moveFile()'s three
+' lookups), and the advance of the emptiness check that runs before a
 ' directory is deleted. The arming is sticky, so every
 ' read attempt fails and the read returns E_CRC_ERROR; the call must return that code,
 ' never a generic E_IO_ERROR in its place.
@@ -1193,28 +1147,11 @@ PRI runScanErrorGroup() | secPerClus, dirSec, idx, handle, status, deleteFails, 
                 debug(zstr_(@rCreateFailedSCA), "N", udec_(idx), ": ", sdec_(handle))
                 bFilesMade := false
                 quit
+        utils.requireSetup(bFilesMade, @"SETUP: RTSCAN holds files into its second sector")
 
-        ' TARGET: tier 1, silo SD_RT_read_write_tests: the call is openFileRead(). Moved from
-        ' SD_RT_directory_tests.
-        utils.startTest(@"A directory read failing during a name search returns the read's own code")
-        utils.setCheckCountPerTest(3)
-        utils.evaluateSubBool(bFilesMade, @"RTSCAN holds files into its second sector", true)
-        ' Expected error: every read of the second sector fails, so the search for an
-        ' absent name cannot reach the directory's end, and the read's code is E_CRC_ERROR
-        sd.setTestFailSector(dirSec + 1, sd.TF_READ | sd.TF_STICKY)
-        sd.setTestInvalidateCaches()
-        handle := sd.openFileRead(@scanAbsentName)
-        sd.setTestFailSector(-1, sd.TF_OFF)
-        utils.evaluateSubValue(handle, @"openFileRead() of an absent name, second sector unreadable", sd.E_CRC_ERROR)
-        if handle >= 0
-            sd.closeFileHandle(handle)
-        ' Control: the same search disarmed reaches the end and reports the name absent
-        handle := sd.openFileRead(@scanAbsentName)
-        utils.evaluateSubValue(handle, @"the same search disarmed", sd.E_FILE_NOT_FOUND)
-        if handle >= 0
-            sd.closeFileHandle(handle)
-        utils.showSubTestResults()
-
+        ' The open whose search meets the failed read is the file-read silo's,
+        ' SD_RT_read_write_tests.
+        '
         ' moveFile() looks a name up three times: the source in the working directory, the
         ' destination folder in the working directory, and the destination entry in that
         ' folder. A failed read in any of the three is reported with the read's own code,
@@ -1467,15 +1404,16 @@ PRI runDotEntryGroup() | handle, status, bDirMade, bFileMade, dirSec, bSaved, bO
 
 PRI runZeroClusterDirGroup() | handle, status, bRootMade, bParMade, bDirMade, parSec, dirOfs, savedHi, savedLo, bWritten, bPatched, digestBefore, digestAfter, bOk
 ' One test group: only a ".." entry holds cluster 0 (it means the root). A directory entry of any
-' other name that names cluster 0 is not the root: openDirectory() of it and an open through it
-' must not reach the root. The entry of a directory ZCDIR, made inside the first-level directory
-' ZCPAR, is patched raw to name cluster 0; openDirectory() and openFileRead() of a path through it
-' must return E_BAD_CHAIN and leave the root as it was, by a digest of the root's first cluster
-' read raw before and after. The patch is undone raw before ZCDIR is deleted, so its cluster is
-' freed. changeDirectory() and createFileNew() through such an entry are the directory silo's.
+' other name that names cluster 0 is not the root: openDirectory() of it must not reach the
+' root. The entry of a directory ZCDIR, made inside the first-level directory ZCPAR, is patched
+' raw to name cluster 0; openDirectory() of it must return E_BAD_CHAIN and leave the root as it
+' was, by a digest of the root's first cluster read raw before and after. The patch is undone raw
+' before ZCDIR is deleted, so its cluster is freed. changeDirectory() and createFileNew() through
+' such an entry are the directory silo's, and openFileRead() of a path through one the file-read
+' silo's (SD_RT_read_write_tests).
 '
-' TARGET: tier 1, silo SD_RT_dirhandle_tests (openDirectory(), the later of the two groups); its
-' openFileRead() half is the read silo's clause. Moved from SD_RT_directory_tests.
+' TARGET: tier 1, silo SD_RT_dirhandle_tests (openDirectory()). Moved from
+' SD_RT_directory_tests.
 '
 ' @local handle - File handle
 ' @local status - Most recent driver return code
@@ -1514,8 +1452,8 @@ PRI runZeroClusterDirGroup() | handle, status, bRootMade, bParMade, bDirMade, pa
         bDirMade := sd.newDirectory(@zcDirName) == sd.SUCCESS
     if utils.requireSetup(bDirMade, @"SETUP: ZCROOT.TXT in the root, ZCDIR made inside ZCPAR")
         parSec := sd.debugGetDirSec()
-        utils.startTest(@"A directory entry with cluster 0 is refused with E_BAD_CHAIN by openDirectory() and by an open through it, and the root is not touched")
-        utils.setCheckCountPerTest(6)
+        utils.startTest(@"A directory entry with cluster 0 is refused with E_BAD_CHAIN by openDirectory(), and the root is not touched")
+        utils.setCheckCountPerTest(5)
         utils.initGuard(@dirSectorBuf_guard)
         bWritten := false
         bPatched := false
@@ -1533,15 +1471,11 @@ PRI runZeroClusterDirGroup() | handle, status, bRootMade, bParMade, bDirMade, pa
         utils.evaluateSubBool(bPatched, @"ZCDIR's entry names cluster 0 (raw patch, read back)", true)
         digestBefore := clusterDigest(bpbRootSec, bpbSecPerClus)
 
-        ' Each of these walked into the root before
+        ' This walked into the root before
         status := sd.openDirectory(@zcDirName)
         if status >= 0
             sd.closeDirectoryHandle(status)
         utils.evaluateSubValue(status, @"openDirectory(ZCDIR) is refused", sd.E_BAD_CHAIN)
-        status := sd.openFileRead(@zcThroughPath)
-        if status >= 0
-            sd.closeFileHandle(status)
-        utils.evaluateSubValue(status, @"openFileRead(ZCDIR/ZCROOT.TXT) does not find the root's file", sd.E_BAD_CHAIN)
 
         ' The root: its own file is there
         sd.changeDirectory(@"/")
@@ -1884,21 +1818,6 @@ PRI cwdMatchesDot() : bOk | dirSec, dotClstr, expectSec
     bOk := (dotClstr >= sd.ROOT_CLUSTER AND dirSec == expectSec)
     ifnot bOk
         debug(zstr_(@rWorkingDirDriver), " ", udec_(dirSec), ",", zstr_(@rItsRawDotNames), " ", sdec_(dotClstr), " = sector ", udec_(expectSec))
-
-PRI cwdIsRoot() : bOk | dirSec, rootSec
-' Whether the working directory is the root: the driver's working-directory sector against the
-' root's first sector from the boot sector. The driver's own root getter is read beside it and a
-' disagreement is printed.
-'
-' @returns bOk - TRUE when the working directory is the root
-' @local dirSec - The driver's working-directory sector
-' @local rootSec - The root's first sector
-
-    dirSec := sd.debugGetDirSec()
-    rootSec := geomRootSec()
-    bOk := (dirSec == rootSec)
-    ifnot bOk
-        debug(zstr_(@rWorkingDirDriver), " ", udec_(dirSec), ", the root's is ", udec_(rootSec))
 
 PRI handleOk(handle, pLabel) : bOk
 ' Whether a file call returned a handle. A negative return is an error code, and the bare

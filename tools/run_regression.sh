@@ -909,6 +909,12 @@ SUITES+=(
     # the three, about 300 s with the rest. 540 s is 1.8x that worst case, and below the suite
     # observer's own 600 s limit. The suite prints each cap open's elapsed time ("CAP case").
     "SD_RT_file_write_tests.spin2:540"
+    # The file-read silo, estimated, not yet measured. No whole-FAT scan. About 45 CRC snapshots,
+    # each a sync() and FSInfo, the FATs' first sectors, the root and up to a three-cluster file
+    # read twice: at 64 sectors per cluster about 400 raw reads each, at 128 about 800, so 18,000
+    # to 36,000 raw reads, 20 to 40 s. The fixtures (up to 128 KB + 1 written once), the raw
+    # comparison of every read, the oracle's self-check and the clean-up's directory scans: 20 s.
+    # About 60 s at 128 sectors per cluster; 180 s is three times that.
     "SD_RT_read_write_tests.spin2:180"
     # The FAT-maintenance silo, estimated, not yet measured. No whole-FAT scan (one raw count only
     # when an earlier run's FSInfo plant is found). About 25 mount cycles at up to 1.5 s each: 40 s.

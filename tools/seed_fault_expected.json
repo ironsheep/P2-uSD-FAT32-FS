@@ -8,16 +8,19 @@
       "edit": "the lowest valid cluster number becomes 1, so the reserved link 1 is followed",
       "target": "elseif link +< ROOT_CLUSTER OR link +> total_clusters + 1",
       "replacement": "elseif link +< 1 OR link +> total_clusters + 1",
-      "note": "A link of 1 is END_OF_CHAIN's value, so under the edit a planted 1 ends the chain: the delete frees the cells before it and returns SUCCESS. The readHandle() and in-place writeHandle() cases wait in the pending file.",
+      "note": "A link of 1 is END_OF_CHAIN's value, so under the edit a planted 1 ends the chain: the delete frees the cells before it and returns SUCCESS. The in-place writeHandle() case waits in the pending file. The file-read silo's readHandle() test of a link of 1 survives the edit by construction: a read refuses a chain that ends before the size with the same E_BAD_CHAIN and the same short count as a link it cannot follow, so a 1 taken for the end of the chain reads the same.",
       "pending": {
         "file": "src/regression-tests/pending/fatchain_moved_pending.spin2",
-        "titles": ["readHandle() stops at a link of 1", "writeHandle() stops at a link of 1"]
+        "titles": ["writeHandle() stops at a link of 1"]
       },
       "suites": {
         "SD_RT_fatchain_tests": {
           "must_fail": [
             "deleteFile() refuses a chain with a link of 1 at its first cell, a middle cell or its last cell: E_BAD_CHAIN, and nothing on the card changes (raw)"
           ]
+        },
+        "SD_RT_read_write_tests": {
+          "survivor_check": []
         },
         "SD_RT_file_write_tests": {
           "must_fail": ["openFileWrite() refuses a link of 1"]
@@ -36,11 +39,15 @@
       "edit": "the end-of-chain test starts one below the end marks, so the bad-cluster mark $0FFF_FFF7 reads as a valid end of chain",
       "target": "if link +>= FAT32_EOC_MIN\n        link := END_OF_CHAIN",
       "replacement": "if link +>= FAT32_EOC_MIN - 1\n        link := END_OF_CHAIN",
+      "note": "The in-place writeHandle() case waits in the pending file. The file-read silo's readHandle() test of the bad-cluster mark survives the edit by construction: a read refuses a chain that ends before the size with the same E_BAD_CHAIN and the same short count as a link it cannot follow, so the mark taken for the end of the chain reads the same.",
       "pending": {
         "file": "src/regression-tests/pending/fatchain_moved_pending.spin2",
-        "titles": ["readHandle() stops at the bad-cluster mark", "writeHandle() stops at the bad-cluster mark"]
+        "titles": ["writeHandle() stops at the bad-cluster mark"]
       },
       "suites": {
+        "SD_RT_read_write_tests": {
+          "survivor_check": []
+        },
         "SD_RT_fatchain_tests": {
           "must_fail": [
             "deleteFile() refuses a chain with the bad-cluster mark at its first cell, a middle cell or its last cell: E_BAD_CHAIN, and nothing on the card changes (raw)"
@@ -101,16 +108,21 @@
       "edit": "the upper bound on an entry's first cluster is dropped",
       "target": "if clstr == 0 OR (clstr +>= ROOT_CLUSTER AND clstr +<= total_clusters + 1)",
       "replacement": "if clstr == 0 OR clstr +>= ROOT_CLUSTER",
-      "note": "deleteFile()'s refusal of such an entry does not depend on this check alone: validateChain() hands the cluster to chainNext(), which refuses it as no cluster of the volume. The openFileRead() and changeDirectory() cases wait in the pending file.",
+      "note": "deleteFile()'s refusal of such an entry does not depend on this check alone: validateChain() hands the cluster to chainNext(), which refuses it as no cluster of the volume. The changeDirectory() case waits in the pending file. In the file-read silo the entry with a size and the empty entry each open under the edit.",
       "pending": {
         "file": "src/regression-tests/pending/fatchain_moved_pending.spin2",
         "titles": [
-          "openFileRead() refuses an entry whose first cluster is past the volume",
-          "openFileRead() refuses an entry whose first cluster is 2^31 and above",
           "changeDirectory() refuses a directory whose entry names a cluster past the volume"
         ]
       },
       "suites": {
+        "SD_RT_read_write_tests": {
+          "must_fail": [
+            "openFileRead() refuses an entry whose first cluster is past the volume, with a size of 100: E_BAD_CHAIN, and nothing on the card changes (raw plant)",
+            "openFileRead() refuses an entry whose first cluster is 2^31 and above, with a size of 100: E_BAD_CHAIN, and nothing on the card changes (raw plant)",
+            "openFileRead() of an empty entry (size 0) whose first cluster is 1, past the volume, or 2^31 and above returns E_BAD_CHAIN each time: the first cluster is judged before the size, and nothing on the card changes (raw plant)"
+          ]
+        },
         "SD_RT_file_write_tests": {
           "must_fail": [
             "openFileWrite() refuses an entry whose first cluster is past the volume",
@@ -139,16 +151,22 @@
       "edit": "the cluster count is what the FAT has cells for, not what the data region holds",
       "target": "clusterCnt := (totalSctrs - reservedSctrs - EXPECTED_FAT_COUNT * fatSctrs) +/ clstrSctrs",
       "replacement": "clusterCnt := (fatSctrs << 7) - ROOT_CLUSTER",
-      "note": "CARD-DEPENDENT: on a card whose FAT has no cell past the last cluster (spare == 0) the edit changes nothing and survives every test; the must_fail list holds on a card with one. Both must_fail tests plant the first such cell free when it is not: under the edit a hint naming it is accepted and taken, and a scan from the last cluster takes it. The delete of a chain linked past the last cluster is refused at the next hop unless the cell there reads as an end mark, and the volume test sees the padding counted only when it is free; hence also_expected. The readHandle(), seekHandle() and writeHandle() cases wait in the pending file.",
+      "note": "CARD-DEPENDENT: on a card whose FAT has no cell past the last cluster (spare == 0) the edit changes nothing and survives every test; the must_fail list holds on a card with one. Both must_fail tests plant the first such cell free when it is not: under the edit a hint naming it is accepted and taken, and a scan from the last cluster takes it. The delete of a chain linked past the last cluster is refused at the next hop unless the cell there reads as an end mark, and the volume test sees the padding counted only when it is free; hence also_expected. The seekHandle() and writeHandle() cases wait in the pending file. The file-read silo plants the last cluster + 1, the first FAT cell past the volume, as a link and as an entry's first cluster: on a card with a spare cell the edit takes it for a cluster, so the read goes on past the link and the opens are not refused; hence also_expected there too.",
       "pending": {
         "file": "src/regression-tests/pending/fatchain_moved_pending.spin2",
         "titles": [
-          "readHandle() stops at a link past the volume's last cluster",
           "seekHandle() refuses a link past the volume's last cluster",
           "writeHandle() stops at a link past the volume's last cluster"
         ]
       },
       "suites": {
+        "SD_RT_read_write_tests": {
+          "also_expected": [
+            "readHandle() stops at a link past the volume's last cluster: the card's bytes before it, a short count with handleError() E_BAD_CHAIN, then E_BAD_CHAIN with nothing moved; the close reports E_BAD_CHAIN; nothing changes (raw plant)",
+            "openFileRead() refuses an entry whose first cluster is past the volume, with a size of 100: E_BAD_CHAIN, and nothing on the card changes (raw plant)",
+            "openFileRead() of an empty entry (size 0) whose first cluster is 1, past the volume, or 2^31 and above returns E_BAD_CHAIN each time: the first cluster is judged before the size, and nothing on the card changes (raw plant)"
+          ]
+        },
         "SD_RT_fatchain_tests": {
           "must_fail": [
             "A new chain starts at the first free cell from cluster 2 when the hint is 0, 1, past the last cluster, $2000_0000 or $FFFF_FFFF: one cluster in both FATs, FSInfo one lower with the hint after it, no free cell past the last cluster taken (raw)",
@@ -383,16 +401,20 @@
       "edit": "a failed advance to the next directory sector is reported as E_IO_ERROR again",
       "target": "search_io_status := adv",
       "replacement": "search_io_status := E_IO_ERROR",
-      "note": "The tests that fail a read during the advance to a directory's next sector moved to the tier-1 pending file with their fixture, a directory whose first sector is full. The directory silo's own read failure is of the working directory's first sector, which the advance does not reach.",
+      "note": "The tests that fail a read during the advance to a directory's next sector moved out of the directory silo with their fixture, a directory whose first sector is full: the open's to the file-read silo, the move's to the tier-1 pending file. The directory silo's own read failure is of the working directory's first sector, which the advance does not reach.",
       "suites": {
         "SD_RT_directory_tests": {
           "survivor_check": []
+        },
+        "SD_RT_read_write_tests": {
+          "must_fail": [
+            "openFileRead() of a path whose directory search meets an unreadable second sector returns the read's own code, E_CRC_ERROR; disarmed, the same open returns E_FILE_NOT_FOUND, and nothing on the card changes (raw)"
+          ]
         }
       },
       "pending": {
         "file": "src/regression-tests/pending/tier1_from_directory_pending.spin2",
         "titles": [
-          "A directory read failing during a name search returns the read's own code",
           "moveFile() returns the read's own code when a directory read fails"
         ]
       }
@@ -1693,6 +1715,9 @@
       "suites": {
         "SD_RT_file_ops_tests": {
           "must_fail": ["openFileRead() of a 600-byte entry with cluster 0 returns E_BAD_CHAIN; an empty cluster-0 file opens"]
+        },
+        "SD_RT_read_write_tests": {
+          "must_fail": ["openFileRead() of an entry with a size of 600 and first cluster 0 returns E_BAD_CHAIN: there is nothing to read, and nothing on the card changes (raw plant)"]
         }
       }
     },
