@@ -74,7 +74,7 @@
       "edit": "the seek walk's lowest valid cluster number becomes 1, so the reserved link 1 is followed",
       "target": "if next_link +< ROOT_CLUSTER OR next_link +> last_clus",
       "replacement": "if next_link +< 1 OR next_link +> last_clus",
-      "note": "Under the edit the walk follows the planted 1 as a cluster: the seek into the second cluster returns SUCCESS and moves the position to a sector below the data region, so the test's E_BAD_CHAIN and its unchanged tellHandle() both fail. The seek to the size and the reads stay inside the first cluster, which the edit does not reach.",
+      "note": "Under the edit the walk takes the planted 1 for a cluster: the seek into the second cluster returns SUCCESS and places the handle on cluster 1, whose sectors lie just below the data region (the end of the last FAT), at position clusterBytes + 1. So the test's E_BAD_CHAIN, its unchanged tellHandle(), the next read's bytes (read from that metadata sector, not the file's at the held position) and the tellHandle() after the seek to the size all fail. That seek to the size still returns E_BAD_CHAIN, one hop further: cluster 1's cell is FAT[1], which reads as an end mark (a chain that ends before the size) or, with the clean-shutdown bit clear, as a link past the volume. Nothing is written either way.",
       "suites": {
         "SD_RT_seek_tests": {
           "must_fail": [
@@ -93,6 +93,87 @@
       "suites": {
         "SD_RT_seek_tests": {
           "survivor_check": []
+        }
+      }
+    },
+    {
+      "name": "seek-keeps-cluster",
+      "helper": "do_seek_h (the handle state a seek leaves)",
+      "edit": "a seek no longer records the cluster it landed on: the handle keeps the cluster it held before",
+      "target": "h_cluster[handle] := cluster\n          h_sector[handle] := target_sector",
+      "replacement": "h_sector[handle] := target_sector",
+      "note": "The seek still places the handle on the right sector, so a read that stays inside that cluster returns the right bytes; only a read that runs past the cluster's end follows the link of the stale cluster. The catching test seeks from the first cluster to 32 bytes before the fourth: under the edit the read past the third cluster's end follows the first cluster's link and returns the second cluster's first bytes instead of the fourth's. At 512-byte clusters, where every sector is a cluster, many reads after a seek cross a cluster end, so other tests fail there too.",
+      "suites": {
+        "SD_RT_seek_tests": {
+          "must_fail": [
+            "After a seekHandle() that changes cluster, a read across the end of the cluster it landed on continues in the next one: to 32 bytes before the fourth cluster from 0, before the second from the fourth, and before the fourth from the second (raw)"
+          ]
+        }
+      }
+    },
+    {
+      "name": "seek-signed-divide",
+      "helper": "do_seek_h (the cluster index of the position)",
+      "edit": "the position is divided by the cluster size as a signed value, so every position of 2 GiB and over gives a negative cluster index and the walk is not taken",
+      "target": "target_cluster_idx := walk_pos +/ (sec_per_clus << SECTOR_SHIFT)",
+      "replacement": "target_cluster_idx := walk_pos / (sec_per_clus << SECTOR_SHIFT)",
+      "note": "Only positions of 2 GiB and over change. The catching test plants a size of MAX_FILE_SIZE over a cycle of two clusters, the second's cell naming the first, and seeks only to positions whose cluster index is odd, which lie in the second cluster. Under the edit those above 2 GiB land in the first: the read after the seek to 2 GiB + a cluster + 100, and the one after the seek to 64 bytes before MAX_FILE_SIZE, return the first cluster's bytes; at more than one sector per cluster the seek to the size also reads the first cluster's last sector, which the test has made unreadable, and returns E_CRC_ERROR.",
+      "suites": {
+        "SD_RT_seek_tests": {
+          "must_fail": [
+            "seekHandle() positions are unsigned: in a file planted to MAX_FILE_SIZE whose chain is a cycle of two clusters, seeks to 2 GiB and over land in the cluster their index names, tellHandle() no error; above the size E_END_OF_FILE (raw plant)"
+          ]
+        }
+      }
+    },
+    {
+      "name": "seek-walk-skipped",
+      "helper": "do_seek_h (the chain walk)",
+      "edit": "the chain walk is never taken: every seek lands in the file's first cluster, at the sector its offset within a cluster names",
+      "target": "        if target_cluster_idx > 0\n",
+      "replacement": "        if FALSE\n",
+      "note": "Every seek past the first cluster reads the first cluster's bytes at the same offset within a cluster, which the position pattern holds nowhere else; and no planted link is ever met, so the refusal tests' E_BAD_CHAIN does not come either. The four tests named fail on every geometry; most of the damaged-chain tests fail with them.",
+      "suites": {
+        "SD_RT_seek_tests": {
+          "must_fail": [
+            "seekHandle() forward through the chain to the first cluster's last sector, 4 bytes before the second cluster, the second's last byte, the fourth's first byte and second sector, and the last byte: tellHandle() and the card's bytes there (raw)",
+            "seekHandle() backward: from the fourth cluster to the third cluster's first byte, into the second cluster, to the second cluster's first byte and to 0; each SUCCESS with tellHandle() the position and the card's bytes there; nothing changes (raw)",
+            "After a seekHandle() that changes cluster, a read across the end of the cluster it landed on continues in the next one: to 32 bytes before the fourth cluster from 0, before the second from the fourth, and before the fourth from the second (raw)",
+            "seekHandle() positions are unsigned: in a file planted to MAX_FILE_SIZE whose chain is a cycle of two clusters, seeks to 2 GiB and over land in the cluster their index names, tellHandle() no error; above the size E_END_OF_FILE (raw plant)"
+          ]
+        }
+      }
+    },
+    {
+      "name": "seek-keeps-finished-sector",
+      "helper": "do_seek_h (a seek back into the sector the old position had finished)",
+      "edit": "the handle's buffer is kept on a seek back into the sector the old position had finished, instead of being read from the card again",
+      "target": "if h_buf_sector[handle] <> h_sector[handle] OR bFinishedSector OR",
+      "replacement": "if h_buf_sector[handle] <> h_sector[handle] OR",
+      "note": "On a read handle whose copy matches the card the bytes are the same either way, so the boundary-state test's seek back to 100 survives the edit. The catching test makes that sector unreadable after the read that finished it: the correct driver reads it again and the next read returns E_CRC_ERROR; under the edit the read is served from the handle's copy and returns 64 bytes, and the close returns SUCCESS.",
+      "suites": {
+        "SD_RT_seek_tests": {
+          "must_fail": [
+            "After a read that ended on a sector boundary, seekHandle() back into the sector it finished drops the handle's copy: with that sector unreadable, the next read returns E_CRC_ERROR; disarmed, the card's bytes; the close reports E_CRC_ERROR (raw)"
+          ]
+        }
+      }
+    },
+    {
+      "name": "seek-rereads-held-last-sector",
+      "helper": "do_seek_h (a seek to a size on a sector boundary)",
+      "edit": "a seek to a size on a sector boundary reads the last sector even when the handle already holds it",
+      "target": "if bEndOnBoundary AND cluster >= ROOT_CLUSTER AND h_buf_sector[handle] <> target_sector",
+      "replacement": "if bEndOnBoundary AND cluster >= ROOT_CLUSTER",
+      "note": "The bytes read are the same, so only an unreadable last sector shows the extra read. The catching tests read inside the last sector, make it unreadable, and seek to the size: the correct driver reads nothing and returns SUCCESS; under the edit the seek reads the sector and returns E_CRC_ERROR with the position unchanged. The test on a size of a cluster and a sector is NOT RUN at 512-byte clusters, where no such size exists; hence also_expected.",
+      "suites": {
+        "SD_RT_seek_tests": {
+          "must_fail": [
+            "seekHandle() to a size of whole clusters from inside the last sector, which the handle holds, reads nothing: with that sector unreadable it returns SUCCESS, tellHandle() the size, eofHandle() TRUE; no read failure is met (raw)"
+          ],
+          "also_expected": [
+            "seekHandle() to a size of a cluster and a sector from inside the last sector, which the handle holds, reads nothing: with that sector unreadable it returns SUCCESS, tellHandle() the size, eofHandle() TRUE; no read failure is met (raw)"
+          ]
         }
       }
     },

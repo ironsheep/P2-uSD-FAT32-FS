@@ -938,9 +938,12 @@ SUITES+=(
     # The seek silo, estimated, not yet measured. No whole-FAT scan. About 25 CRC snapshots, each a
     # sync() and FSInfo, the FATs' first sectors, the root and a four-cluster file read twice: at 64
     # sectors per cluster about 660 raw reads each, at 128 about 1,300, so 16,000 to 33,000 raw
-    # reads, 20 to 40 s. Three seeks walk a one-cluster cycle to 2 GiB and to MAX_FILE_SIZE, about
-    # 2^33 / cluster bytes hops in all with no FAT read after the first: 262,000 at 32 KB clusters,
-    # 2.1 million at 4 KB, at an unmeasured few microseconds each; the suite prints their time. The
+    # reads, 20 to 40 s. Four seeks walk a two-cluster cycle at and above 2 GiB: two near 2 GiB and
+    # two near MAX_FILE_SIZE, 3 * 2^32 / cluster bytes hops in all, with no FAT read after the
+    # first (the test is NOT RUN when the two cells lie in different FAT sectors, where every hop
+    # would read the card): 197,000 at 64 KB clusters, 393,000 at 32 KB, 3.1
+    # million at 4 KB and 25.2 million at 512 bytes (8.4 million in one seek), at an unmeasured
+    # few microseconds each; the suite prints their time. The
     # fixtures (two of about 100 KB at 64 sectors per cluster, written and confirmed raw), the
     # oracle's self-check, one session of its own and the clean-up: 20 s. About 60 s at 128
     # sectors per cluster; 240 s is four times that.

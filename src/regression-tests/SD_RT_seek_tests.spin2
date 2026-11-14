@@ -43,17 +43,22 @@
 ''      after a read; inside one sector forward and back; to sector boundaries and across
 ''      sectors; to each cluster's first and last byte forward; backward to a cluster other than
 ''      the first, to each cluster's first byte and to 0; to where the handle already is; from a
-''      read that ended on a sector boundary; eofHandle() after seeks;
-''   4. a seek to the size: a size that is not a multiple of 512, a size of whole clusters, and
-''      the read of the last sector failing;
+''      read that ended on a sector boundary, and back into the sector it finished, which must
+''      be read from the card again; a read past the end of the cluster a seek landed on;
+''      eofHandle() after seeks;
+''   4. a seek to the size: a size that is not a multiple of 512, a size of whole clusters, and a
+''      size of a cluster and a sector (a multiple of 512 that is not one of the cluster size,
+''      NOT RUN at 512-byte clusters, where none exists); for the last two, the read of the last
+''      sector failing, and the handle already holding the last sector, which is not read again;
 ''   5. refusals: positions above the size, unsigned, up to $FFFF_FFFF; an empty file; a closed
 ''      handle; values that are not handles;
 ''   6. write handles: tellHandle() following writes on a new file; seeks on a write handle that
 ''      holds nothing unwritten;
 ''   7. damaged chains planted raw in FAT1: a link of 0, of 1, the bad-cluster mark and past the
 ''      volume's last cluster; a chain that ends before the size; a first cluster linked to
-''      itself, with the size as written and with a size of MAX_FILE_SIZE, so that positions of
-''      2 GiB and over are reached; a FAT sector that cannot be read during the walk;
+''      itself; a size of MAX_FILE_SIZE over a cycle of two clusters, so that positions of 2 GiB
+''      and over are reached and each lands in the cluster its index names; a FAT sector that
+''      cannot be read during the walk;
 ''   8. at the end: the files removed and FSInfo's count back where it started, less any cluster
 ''      the root gained; FAT[1] written back as the suite found it.
 ''
@@ -145,7 +150,8 @@ CON
      F_WHOLE         = 1                                ' exactly three clusters
      F_SMALL         = 2                                ' SMALL_BYTES: not a multiple of 512
      F_EMPTY         = 3                                ' created and closed with no write
-     F_COUNT         = 4
+     F_PART          = 4                                ' one cluster and one sector: a multiple of 512 that is not one of the cluster size; not made at 512-byte clusters, where no such size exists
+     F_COUNT         = 5
      MULTI_TAIL      = 700                              ' not a multiple of 512, and more than a sector
      SMALL_BYTES     = 600
      SMALL_MIDDLE    = 300                              ' the position the refusal tests hold
@@ -237,6 +243,8 @@ DAT { names }
     sfSmall         BYTE    "SKSMALL BIN"
     nmEmpty         BYTE    "SKEMPTY.BIN", 0
     sfEmpty         BYTE    "SKEMPTY BIN"
+    nmPart          BYTE    "SKPART.BIN", 0
+    sfPart          BYTE    "SKPART  BIN"
     nmTell          BYTE    "SKTELL.BIN", 0
     sfTell          BYTE    "SKTELL  BIN"
 
@@ -385,7 +393,9 @@ PRI prepare() : bOk | status, freeCount, hint, fsiStatus, rootStatus
 
 PRI rootFixtures() : bOk | idx
 ' Write the suite's files through the file-write calls and confirm each raw. SKEMPTY.BIN is
-' created and closed with no write.
+' created and closed with no write. SKPART.BIN, one cluster and one sector, is made only when a
+' cluster is more than one sector; at 512-byte clusters its size stays 0 and its tests are NOT
+' RUN.
 '
 ' @returns bOk - TRUE when every file is on the card as written
 ' @local idx - A fixture
@@ -394,11 +404,14 @@ PRI rootFixtures() : bOk | idx
     fxSize[F_WHOLE] := 3 * clusBytes
     fxSize[F_SMALL] := SMALL_BYTES
     fxSize[F_EMPTY] := 0
+    fxSize[F_PART] := 0
+    if clusBytes > SECTOR_BYTES
+        fxSize[F_PART] := clusBytes + SECTOR_BYTES
     bOk := TRUE
     repeat idx from 0 to F_COUNT - 1
-        if bOk
+        if bOk AND (idx <> F_PART OR fxSize[F_PART] <> 0)
             bOk := makeFile(idx)
-    bOk := utils.requireSetup(bOk, @"SETUP: SKMULTI (three clusters and 700 bytes), SKWHOLE (three clusters), SKSMALL (600 bytes) and SKEMPTY written with this run's pattern and closed; each entry, chain in both FATs and every byte confirmed (raw)")
+    bOk := utils.requireSetup(bOk, @"SETUP: SKMULTI (three clusters and 700 bytes), SKWHOLE (three clusters), SKSMALL (600 bytes), SKEMPTY and SKPART (a cluster and a sector) written with this run's pattern and closed; each confirmed (raw)")
 
 PRI makeFile(idx) : bOk | pName, pSfn, handle, done, thisLen, count, status
 ' Make one fixture in the root: create it, write its size in calls of WR_BUF_BYTES of its
@@ -540,6 +553,8 @@ PRI readHandleGroup()
     backwardTest()
     sameSpotTest()
     boundaryStateTest()
+    finishedSectorTest()
+    clusterEndTest()
     eofTest()
 
 PRI withinSectorTest() | handle, told0, bRead, told1, bForward, bBack, closeStatus
@@ -645,11 +660,11 @@ PRI backwardTest() | handle, bLate, bThird, bSecondIn, bSecond, bStart, closeSta
     scoreSnap()
     utils.showSubTestResults()
 
-PRI sameSpotTest() | handle, bAtOpen, bAtEnd, firstStatus, bAgain, closeStatus
+PRI sameSpotTest() | handle, bAtOpen, bAtEnd, firstStatus, firstTold, bAgain, closeStatus
 ' Seeks to the position the handle already holds.
 
     utils.startTest(@"seekHandle() to where the handle already is (0 at open, where a read ended, 300 twice) returns SUCCESS and moves nothing: tellHandle() and the card's bytes there each time; nothing changes (raw)")
-    utils.setCheckCountPerTest(7)
+    utils.setCheckCountPerTest(8)
     ifnot snapFits(F_MULTI, -1)
         return
     snapFor(F_MULTI, -1)
@@ -657,12 +672,14 @@ PRI sameSpotTest() | handle, bAtOpen, bAtEnd, firstStatus, bAgain, closeStatus
     bAtOpen := seekStep(handle, F_MULTI, 0)
     bAtEnd := seekStep(handle, F_MULTI, SPAN)
     firstStatus := sd.seekHandle(handle, 300)
+    firstTold := sd.tellHandle(handle)
     bAgain := seekStep(handle, F_MULTI, 300)
     closeStatus := sd.closeFileHandle(handle)
     utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
     utils.evaluateSubBool(bAtOpen, @"seek to 0 at open (raw)", TRUE)
     utils.evaluateSubBool(bAtEnd, @"seek to 64, where the 64-byte read ended (raw)", TRUE)
     utils.evaluateSubValue(firstStatus, @"the first seekHandle(300)", sd.SUCCESS)
+    utils.evaluateSubValue(firstTold, @"tellHandle() after it", 300)
     utils.evaluateSubBool(bAgain, @"seekHandle(300) again (raw)", TRUE)
     utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
     scoreSnap()
@@ -706,6 +723,73 @@ PRI boundaryStateTest() | handle, bRead1, bOut, bZero2, bRead2, bStay, bZero3, b
     scoreSnap()
     utils.showSubTestResults()
 
+PRI finishedSectorTest() | handle, bRead, sector, sectorStatus, errBefore, backStatus, told, failed, why, errAfter, bAgain, closeStatus
+' A seek back into the sector a read has just finished reads that sector from the card again
+' rather than keeping the handle's copy: with every card read of it failing, the read after
+' the seek must meet the failure.
+'
+' @local sector - SKMULTI.BIN's first sector, found through the chain raw
+' @local sectorStatus - fileSector()'s status
+' @local errBefore - getTestErrorCount() before the armed read
+' @local failed - readHandle() after the seek back, the sector unreadable
+' @local errAfter - getTestErrorCount() after it
+
+    utils.startTest(@"After a read that ended on a sector boundary, seekHandle() back into the sector it finished drops the handle's copy: with that sector unreadable, the next read returns E_CRC_ERROR; disarmed, the card's bytes; the close reports E_CRC_ERROR (raw)")
+    utils.setCheckCountPerTest(11)
+    ifnot snapFits(F_MULTI, -1)
+        return
+    sector, sectorStatus := map.fileSector(fxClus[F_MULTI], 0)
+    snapFor(F_MULTI, -1)
+    handle := sd.openFileRead(@nmMulti)
+    bRead := readStep(handle, F_MULTI, 0, SECTOR_BYTES)
+    if sectorStatus == sd.SUCCESS
+        sd.setTestFailSector(sector, sd.TF_READ | sd.TF_STICKY)
+    sd.setTestInvalidateCaches()
+    errBefore := sd.getTestErrorCount()
+    backStatus := sd.seekHandle(handle, 100)
+    told := sd.tellHandle(handle)
+    failed, _ := readInto(handle, SPAN)
+    why := sd.handleError(handle)
+    errAfter := sd.getTestErrorCount()
+    sd.setTestFailSector(-1, sd.TF_OFF)
+    sd.clearTestErrors()
+    bAgain := readStep(handle, F_MULTI, 100, SPAN)
+    closeStatus := sd.closeFileHandle(handle)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
+    utils.evaluateSubBool(bRead, @"readHandle(512) from 0, ending on the boundary (raw)", TRUE)
+    utils.evaluateSubValue(sectorStatus, @"the first sector found through the chain (raw)", sd.SUCCESS)
+    utils.evaluateSubValue(backStatus, @"seekHandle(100), back into that sector", sd.SUCCESS)
+    utils.evaluateSubValue(told, @"tellHandle() after it", 100)
+    utils.evaluateSubValue(failed, @"readHandle(64), the sector unreadable: nothing moved", sd.E_CRC_ERROR)
+    utils.evaluateSubValue(why, @"handleError() after it", sd.E_CRC_ERROR)
+    utils.evaluateSubBool(errAfter > errBefore, @"the injected read failure was met: the sector was read from the card", TRUE)
+    utils.evaluateSubBool(bAgain, @"disarmed, readHandle(64) returns the card's bytes at 100 (raw)", TRUE)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle(): the latched read failure", sd.E_CRC_ERROR)
+    scoreSnap()
+    utils.showSubTestResults()
+
+PRI clusterEndTest() | handle, bForward, bBackward, bAgain, closeStatus
+' After a seek into another cluster, a read that runs past that cluster's end must follow the
+' link of the cluster the seek landed on, not of the one the handle held before.
+
+    utils.startTest(@"After a seekHandle() that changes cluster, a read across the end of the cluster it landed on continues in the next one: to 32 bytes before the fourth cluster from 0, before the second from the fourth, and before the fourth from the second (raw)")
+    utils.setCheckCountPerTest(6)
+    ifnot snapFits(F_MULTI, -1)
+        return
+    snapFor(F_MULTI, -1)
+    handle := sd.openFileRead(@nmMulti)
+    bForward := seekStep(handle, F_MULTI, 3 * clusBytes - 32)
+    bBackward := seekStep(handle, F_MULTI, clusBytes - 32)
+    bAgain := seekStep(handle, F_MULTI, 3 * clusBytes - 32)
+    closeStatus := sd.closeFileHandle(handle)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
+    utils.evaluateSubBool(bForward, @"from the first cluster, seek to 32 bytes before the fourth: the read takes the third cluster's last 32 bytes and the fourth's first 32 (raw)", TRUE)
+    utils.evaluateSubBool(bBackward, @"from the fourth cluster, seek to 32 bytes before the second: the first cluster's last 32 and the second's first 32 (raw)", TRUE)
+    utils.evaluateSubBool(bAgain, @"from the second cluster, seek to 32 bytes before the fourth again (raw)", TRUE)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+    scoreSnap()
+    utils.showSubTestResults()
+
 PRI eofTest() | handle, lastStatus, bEof1, bRead, bEof2, zeroStatus, bEof3, endStatus, bEof4, closeStatus
 ' eofHandle() after seeks to the last byte, to 0 and to the size.
 
@@ -743,12 +827,17 @@ PRI eofTest() | handle, lastStatus, bEof1, bRead, bEof2, zeroStatus, bEof3, endS
 
 PRI sizeGroup()
 ' A seek to the size of a file whose size is not a multiple of 512, of one of whole clusters,
-' and the read of the last sector failing.
+' and of one that is a multiple of 512 but not of the cluster size; for the last two, the read
+' of the last sector failing, and the handle already holding the last sector.
 
     utils.startTestGroup(@"seekHandle() to the size")
     sizeCase(@"seekHandle() to a size that is not a multiple of 512: SUCCESS, tellHandle() the size, eofHandle() TRUE, readHandle() 0 with handleError() SUCCESS; then a seek back reads the card's bytes; nothing changes (raw)", F_MULTI)
     sizeCase(@"seekHandle() to the size of a file of whole clusters, whose next sector lies past the chain: SUCCESS, tellHandle() the size, eofHandle() TRUE, readHandle() 0 with handleError() SUCCESS; then a seek back reads the card's bytes (raw)", F_WHOLE)
-    lastSectorFailTest()
+    sizeCase(@"seekHandle() to a size of a cluster and a sector, a multiple of 512 but not of the cluster: SUCCESS, tellHandle() the size, eofHandle() TRUE, readHandle() 0 with handleError() SUCCESS; then a seek back reads the card's bytes (raw)", F_PART)
+    lastSectorFailCase(@"seekHandle() to a size of whole clusters whose last sector cannot be read returns E_CRC_ERROR and keeps the position (tellHandle() 0, the next read the card's); disarmed, it returns SUCCESS with eofHandle() TRUE; the close SUCCESS (raw)", F_WHOLE)
+    lastSectorFailCase(@"seekHandle() to a size of a cluster and a sector whose last sector cannot be read returns E_CRC_ERROR and keeps the position (tellHandle() 0, the next read the card's); disarmed, it returns SUCCESS with eofHandle() TRUE; the close SUCCESS (raw)", F_PART)
+    lastSectorHeldCase(@"seekHandle() to a size of whole clusters from inside the last sector, which the handle holds, reads nothing: with that sector unreadable it returns SUCCESS, tellHandle() the size, eofHandle() TRUE; no read failure is met (raw)", F_WHOLE)
+    lastSectorHeldCase(@"seekHandle() to a size of a cluster and a sector from inside the last sector, which the handle holds, reads nothing: with that sector unreadable it returns SUCCESS, tellHandle() the size, eofHandle() TRUE; no read failure is met (raw)", F_PART)
 
 PRI sizeCase(pTitle, idx) | pName, handle, status, told, bEof, got, why, bBack, closeStatus
 ' One file: a seek to its size from 0, then a seek back out.
@@ -759,6 +848,8 @@ PRI sizeCase(pTitle, idx) | pName, handle, status, told, bEof, got, why, bBack, 
 
     utils.startTest(pTitle)
     utils.setCheckCountPerTest(9)
+    ifnot fixtureMade(idx)
+        return
     ifnot snapFits(idx, -1)
         return
     pName, _ := fixName(idx)
@@ -782,33 +873,39 @@ PRI sizeCase(pTitle, idx) | pName, handle, status, told, bEof, got, why, bBack, 
     scoreSnap()
     utils.showSubTestResults()
 
-PRI lastSectorFailTest() | sector, sectorStatus, handle, errBefore, answer, told, errAfter, bRead, again, toldAgain, bEof, closeStatus
-' A seek to the size of SKWHOLE.BIN, a multiple of 512, reads the last sector; that read is made
-' to fail, then succeed.
+PRI lastSectorFailCase(pTitle, idx) | pName, sector, sectorStatus, handle, errBefore, answer, told, errAfter, bRead, again, toldAgain, bEof, closeStatus
+' A seek to a size on a sector boundary reads the last sector; that read is made to fail, then
+' succeed.
 '
+' @param pTitle - The test's title
+' @param idx - The fixture: its size a non-zero multiple of 512
+' @local pName - Its name
 ' @local sector - The last sector, found through the chain raw
 ' @local sectorStatus - fileSector()'s status
 ' @local errBefore - getTestErrorCount() before the armed seek
 ' @local errAfter - getTestErrorCount() after it
 
-    utils.startTest(@"seekHandle() to a size on a sector boundary whose last sector cannot be read returns E_CRC_ERROR and keeps the position (tellHandle() 0, the next read the card's); disarmed, it returns SUCCESS with eofHandle() TRUE; the close SUCCESS (raw)")
+    utils.startTest(pTitle)
     utils.setCheckCountPerTest(11)
-    ifnot snapFits(F_WHOLE, -1)
+    ifnot fixtureMade(idx)
         return
-    sector, sectorStatus := map.fileSector(fxClus[F_WHOLE], fxSize[F_WHOLE] - 1)
-    snapFor(F_WHOLE, -1)
-    handle := sd.openFileRead(@nmWhole)
+    ifnot snapFits(idx, -1)
+        return
+    pName, _ := fixName(idx)
+    sector, sectorStatus := map.fileSector(fxClus[idx], fxSize[idx] - 1)
+    snapFor(idx, -1)
+    handle := sd.openFileRead(pName)
     if sectorStatus == sd.SUCCESS
         sd.setTestFailSector(sector, sd.TF_READ | sd.TF_STICKY)
     sd.setTestInvalidateCaches()
     errBefore := sd.getTestErrorCount()
-    answer := sd.seekHandle(handle, fxSize[F_WHOLE])
+    answer := sd.seekHandle(handle, fxSize[idx])
     told := sd.tellHandle(handle)
     errAfter := sd.getTestErrorCount()
     sd.setTestFailSector(-1, sd.TF_OFF)
     sd.clearTestErrors()
-    bRead := readStep(handle, F_WHOLE, 0, SPAN)
-    again := sd.seekHandle(handle, fxSize[F_WHOLE])
+    bRead := readStep(handle, idx, 0, SPAN)
+    again := sd.seekHandle(handle, fxSize[idx])
     toldAgain := sd.tellHandle(handle)
     bEof := eofIs(handle, TRUE)
     closeStatus := sd.closeFileHandle(handle)
@@ -819,9 +916,56 @@ PRI lastSectorFailTest() | sector, sectorStatus, handle, errBefore, answer, told
     utils.evaluateSubBool(errAfter > errBefore, @"the injected read failure was met", TRUE)
     utils.evaluateSubBool(bRead, @"the next readHandle(64) returns the card's bytes from 0 (raw)", TRUE)
     utils.evaluateSubValue(again, @"seekHandle() to the size, disarmed", sd.SUCCESS)
-    utils.evaluateSubValue(toldAgain, @"tellHandle() after it: the size", fxSize[F_WHOLE])
+    utils.evaluateSubValue(toldAgain, @"tellHandle() after it: the size", fxSize[idx])
     utils.evaluateSubBool(bEof, @"eofHandle() TRUE, ERROR() SUCCESS", TRUE)
     utils.evaluateSubValue(closeStatus, @"closeFileHandle(): a failed seek is not latched", sd.SUCCESS)
+    scoreSnap()
+    utils.showSubTestResults()
+
+PRI lastSectorHeldCase(pTitle, idx) | pName, sector, sectorStatus, handle, bNear, errBefore, status, told, bEof, errAfter, closeStatus
+' A seek to a size on a sector boundary reads the last sector unless the handle already holds
+' it. A read inside the last sector leaves the handle holding it; that sector is then made
+' unreadable, and the seek to the size must not read it.
+'
+' @param pTitle - The test's title
+' @param idx - The fixture: its size a non-zero multiple of 512
+' @local pName - Its name
+' @local sector - The last sector, found through the chain raw
+' @local sectorStatus - fileSector()'s status
+' @local bNear - The seek and read inside the last sector
+' @local errBefore - getTestErrorCount() before the armed seek
+' @local errAfter - getTestErrorCount() after it
+
+    utils.startTest(pTitle)
+    utils.setCheckCountPerTest(9)
+    ifnot fixtureMade(idx)
+        return
+    ifnot snapFits(idx, -1)
+        return
+    pName, _ := fixName(idx)
+    sector, sectorStatus := map.fileSector(fxClus[idx], fxSize[idx] - 1)
+    snapFor(idx, -1)
+    handle := sd.openFileRead(pName)
+    bNear := seekStep(handle, idx, fxSize[idx] - 100)
+    if sectorStatus == sd.SUCCESS
+        sd.setTestFailSector(sector, sd.TF_READ | sd.TF_STICKY)
+    sd.setTestInvalidateCaches()
+    errBefore := sd.getTestErrorCount()
+    status := sd.seekHandle(handle, fxSize[idx])
+    told := sd.tellHandle(handle)
+    bEof := eofIs(handle, TRUE)
+    errAfter := sd.getTestErrorCount()
+    sd.setTestFailSector(-1, sd.TF_OFF)
+    sd.clearTestErrors()
+    closeStatus := sd.closeFileHandle(handle)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
+    utils.evaluateSubValue(sectorStatus, @"the last sector found through the chain (raw)", sd.SUCCESS)
+    utils.evaluateSubBool(bNear, @"seek to 100 bytes before the size, and a read there, inside the last sector (raw)", TRUE)
+    utils.evaluateSubValue(status, @"seekHandle() to the size, the last sector unreadable", sd.SUCCESS)
+    utils.evaluateSubValue(told, @"tellHandle() after it: the size", fxSize[idx])
+    utils.evaluateSubBool(bEof, @"eofHandle() TRUE, ERROR() SUCCESS", TRUE)
+    utils.evaluateSubValue(errAfter - errBefore, @"injected read failures met: the last sector was not read again", 0)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
     scoreSnap()
     utils.showSubTestResults()
 
@@ -882,11 +1026,11 @@ PRI aboveSizeTest() | handle, bMiddle, held, idx, position, nRefused, bRead, end
     scoreSnap()
     utils.showSubTestResults()
 
-PRI emptyTest() | handle, zeroStatus, told0, oneStatus, told1, allStatus, bEof, closeStatus
+PRI emptyTest() | handle, zeroStatus, told0, oneStatus, told1, allStatus, toldAll, bEof, closeStatus
 ' The file created and closed with no write.
 
     utils.startTest(@"An empty file (cluster 0, size 0): seekHandle(0) returns SUCCESS with tellHandle() 0; seekHandle(1) and seekHandle($FFFF_FFFF) return E_END_OF_FILE with tellHandle() still 0; eofHandle() TRUE with ERROR() SUCCESS; nothing changes (raw)")
-    utils.setCheckCountPerTest(9)
+    utils.setCheckCountPerTest(10)
     ifnot snapFits(-1, -1)
         return
     snapFor(-1, -1)
@@ -896,6 +1040,7 @@ PRI emptyTest() | handle, zeroStatus, told0, oneStatus, told1, allStatus, bEof, 
     oneStatus := sd.seekHandle(handle, 1)
     told1 := sd.tellHandle(handle)
     allStatus := sd.seekHandle(handle, $FFFF_FFFF)
+    toldAll := sd.tellHandle(handle)
     bEof := eofIs(handle, TRUE)
     closeStatus := sd.closeFileHandle(handle)
     utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
@@ -904,6 +1049,7 @@ PRI emptyTest() | handle, zeroStatus, told0, oneStatus, told1, allStatus, bEof, 
     utils.evaluateSubValue(oneStatus, @"seekHandle(1)", sd.E_END_OF_FILE)
     utils.evaluateSubValue(told1, @"tellHandle() after it: still 0", 0)
     utils.evaluateSubValue(allStatus, @"seekHandle($FFFF_FFFF)", sd.E_END_OF_FILE)
+    utils.evaluateSubValue(toldAll, @"tellHandle() after it: still 0", 0)
     utils.evaluateSubBool(bEof, @"eofHandle() TRUE, ERROR() SUCCESS", TRUE)
     utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
     scoreSnap()
@@ -978,12 +1124,20 @@ PRI writeHandleGroup()
     tellWriteTest()
     writeSeekTest()
 
-PRI tellWriteTest() | handle, told0, first, told1, second, told2, third, told3, closeStatus, status, sector, ofs, clus, bad, bOnCard
-' A new file: tellHandle() after its create and after each write.
+PRI tellWriteTest() | handle, told0, first, told1, second, told2, third, told3, closeStatus
+' A new file: tellHandle() after its create and after each write. The create, the writes and the
+' close are the file-write silo's; only the positions are judged here, and a write or close that
+' fails is printed.
+'
+' @local first - The first writeHandle()'s answer
+' @local second - The second's
+' @local third - The third's
 
-    utils.startTest(@"tellHandle() of a new file is 0 after createFileNew() and follows each write: 256, 512, then 612; the file then holds the 612 bytes (raw)")
-    utils.setCheckCountPerTest(10)
     handle := sd.createFileNew(@nmTell)
+    ifnot utils.requireSetup(handle >= 0, @"SETUP: createFileNew(SKTELL.BIN) returns a handle")
+        return
+    utils.startTest(@"tellHandle() of a new file is 0 after createFileNew() and follows each write: 256, 512, then 612")
+    utils.setCheckCountPerTest(4)
     told0 := sd.tellHandle(handle)
     map.patternFill(@wrBuf, TELL_BYTES, SALT_TELL, 0)
     first := sd.writeHandle(handle, @wrBuf, TELL_FIRST)
@@ -993,24 +1147,12 @@ PRI tellWriteTest() | handle, told0, first, told1, second, told2, third, told3, 
     third := sd.writeHandle(handle, @wrBuf + 2 * TELL_FIRST, TELL_LAST)
     told3 := sd.tellHandle(handle)
     closeStatus := sd.closeFileHandle(handle)
-    bOnCard := FALSE
-    status, sector, ofs := map.findEntry83(map.ROOT_DIR, @sfTell)
-    if status == sd.SUCCESS
-        status := map.readEntry(sector, ofs, @entBuf)
-    if status == sd.SUCCESS AND map.entrySize(@entBuf) == TELL_BYTES
-        clus := map.entryCluster(@entBuf)
-        bad, status := map.verifyFilePattern(clus, 0, TELL_BYTES, SALT_TELL)
-        bOnCard := map.isDataCluster(clus) AND status == sd.SUCCESS AND bad == -1
-    utils.evaluateSubBool(handle >= 0, @"createFileNew() returns a handle", TRUE)
+    if first <> TELL_FIRST OR second <> TELL_FIRST OR third <> TELL_LAST OR closeStatus <> sd.SUCCESS
+        debug("  SKTELL.BIN: writeHandle() ", sdec_(first), ", ", sdec_(second), ", ", sdec_(third), ", closeFileHandle() ", sdec_(closeStatus))
     utils.evaluateSubValue(told0, @"tellHandle() after the create", 0)
-    utils.evaluateSubValue(first, @"writeHandle(256)", TELL_FIRST)
-    utils.evaluateSubValue(told1, @"tellHandle() after it", TELL_FIRST)
-    utils.evaluateSubValue(second, @"writeHandle(256)", TELL_FIRST)
-    utils.evaluateSubValue(told2, @"tellHandle() after it", 2 * TELL_FIRST)
-    utils.evaluateSubValue(third, @"writeHandle(100)", TELL_LAST)
-    utils.evaluateSubValue(told3, @"tellHandle() after it", TELL_BYTES)
-    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
-    utils.evaluateSubBool(bOnCard, @"the entry holds 612 bytes, a data cluster, and the bytes are the pattern (raw)", TRUE)
+    utils.evaluateSubValue(told1, @"tellHandle() after writeHandle(256)", TELL_FIRST)
+    utils.evaluateSubValue(told2, @"tellHandle() after another writeHandle(256)", 2 * TELL_FIRST)
+    utils.evaluateSubValue(told3, @"tellHandle() after writeHandle(100)", TELL_BYTES)
     utils.showSubTestResults()
 
 PRI writeSeekTest() | handle, told0, bStart, bSecond, endStatus, toldEnd, nChanged, closeStatus, bKept
@@ -1161,9 +1303,9 @@ PRI cycleTest() | bPlanted, handle, bSecond, bFourth, bStraddle, endStatus, told
     bPlanted := plantLink(fxClus[F_MULTI], fxClus[F_MULTI])
     snapFor(F_MULTI, -1)
     handle := sd.openFileRead(@nmMulti)
-    bSecond := cycleStep(handle, clusBytes + 50, fxSize[F_MULTI])
-    bFourth := cycleStep(handle, 3 * clusBytes + 10, fxSize[F_MULTI])
-    bStraddle := cycleStep(handle, 2 * clusBytes - 32, fxSize[F_MULTI])
+    bSecond := cycleStep(handle, clusBytes + 50, fxSize[F_MULTI], 1)
+    bFourth := cycleStep(handle, 3 * clusBytes + 10, fxSize[F_MULTI], 1)
+    bStraddle := cycleStep(handle, 2 * clusBytes - 32, fxSize[F_MULTI], 1)
     endStatus := sd.seekHandle(handle, fxSize[F_MULTI])
     toldEnd := sd.tellHandle(handle)
     bEof := eofIs(handle, TRUE)
@@ -1181,44 +1323,69 @@ PRI cycleTest() | bPlanted, handle, bSecond, bFourth, bStraddle, endStatus, told
     utils.evaluateSubBool(bUnplanted, @"the FAT1 sector put back and read back as before (raw)", TRUE)
     utils.showSubTestResults()
 
-PRI largeTest() | bPlanted, handle, started, bHigh, bBelow, endStatus, toldEnd, bEof, gotEnd, bAbove, bTop, elapsed, closeStatus, bUnplanted
-' SKMULTI.BIN's entry planted with a size of MAX_FILE_SIZE and its first cluster linked to
-' itself, so the chain reaches every position: seeks of 2 GiB and over walk the cycle.
+PRI largeTest() | bPlanted, firstClus, secondClus, decoy, handle, started, bHigh, bBelow, errBefore, endStatus, toldEnd, errAfter, bEof, gotEnd, bNearTop, elapsed, bAbove, bTop, closeStatus, bUnplanted
+' SKMULTI.BIN's entry planted with a size of MAX_FILE_SIZE and its second cluster's cell planted
+' to name its first, so the chain is a cycle of two clusters that reaches every position: a
+' position whose cluster index is odd lies in the second cluster, an even one in the first. The
+' index of every position sought here is odd. A walk that was skipped, cut a hop short, or
+' divided the position as a signed value lands in the first cluster instead, and reads its
+' bytes. For the seek to the size, which reads the last sector of the cluster it lands on, the
+' first cluster's last sector is also made unreadable.
 '
+' @local firstClus - The first cluster
+' @local secondClus - The second, whose cell is planted
+' @local decoy - The first cluster's last sector, where a wrong walk to the size would read
 ' @local started - getms() before the first long walk
-' @local elapsed - Milliseconds the three long walks took
+' @local errBefore - getTestErrorCount() before the seek to the size
+' @local errAfter - getTestErrorCount() after it
+' @local elapsed - Milliseconds the four long walks took
 
     ifnot plantReady()
         return
-    utils.startTest(@"seekHandle() positions are unsigned: in a file planted to MAX_FILE_SIZE whose first cluster links to itself, seeks to 2 GiB + 700, $7FFF_FFFF and the size succeed, tellHandle() no error; above it E_END_OF_FILE; nothing changes (raw plant)")
-    utils.setCheckCountPerTest(12)
+    utils.startTest(@"seekHandle() positions are unsigned: in a file planted to MAX_FILE_SIZE whose chain is a cycle of two clusters, seeks to 2 GiB and over land in the cluster their index names, tellHandle() no error; above the size E_END_OF_FILE (raw plant)")
+    utils.setCheckCountPerTest(14)
     ifnot snapFits(F_MULTI, -1)
         return
+    firstClus := fxChain[F_MULTI * CHAIN_MAX]
+    secondClus := fxChain[F_MULTI * CHAIN_MAX + 1]
+    if (firstClus >> map.CELL_SHIFT) <> (secondClus >> map.CELL_SHIFT)
+        utils.recordNotRun(@"SKMULTI.BIN's first two clusters have their cells in different FAT sectors, so every hop of the walk to 2 GiB would read the card")
+        return
+    decoy := map.clusterSector(firstClus) + map.secPerClus() - 1
     bPlanted := plant(fxEntSec[F_MULTI], fxEntOfs[F_MULTI], sd.MAX_FILE_SIZE)
-    bPlanted := plantLink(fxClus[F_MULTI], fxClus[F_MULTI]) AND bPlanted
+    bPlanted := plantLink(secondClus, firstClus) AND bPlanted
     snapFor(F_MULTI, -1)
     handle := sd.openFileRead(@nmMulti)
     started := getms()
-    bHigh := cycleStep(handle, TWO_GIB + MULTI_TAIL, sd.MAX_FILE_SIZE)
-    bBelow := cycleStep(handle, POSX, sd.MAX_FILE_SIZE)
+    bHigh := cycleStep(handle, TWO_GIB + clusBytes + 100, sd.MAX_FILE_SIZE, 2)
+    bBelow := cycleStep(handle, POSX, sd.MAX_FILE_SIZE, 2)
+    sd.setTestFailSector(decoy, sd.TF_READ | sd.TF_STICKY)
+    sd.setTestInvalidateCaches()
+    errBefore := sd.getTestErrorCount()
     endStatus := sd.seekHandle(handle, sd.MAX_FILE_SIZE)
-    elapsed := getms() - started
     toldEnd := sd.tellHandle(handle)
+    errAfter := sd.getTestErrorCount()
+    sd.setTestFailSector(-1, sd.TF_OFF)
+    sd.clearTestErrors()
     bEof := eofIs(handle, TRUE)
     gotEnd, _ := readInto(handle, SPAN)
+    bNearTop := cycleStep(handle, sd.MAX_FILE_SIZE - SPAN, sd.MAX_FILE_SIZE, 2)
+    elapsed := getms() - started
     bAbove := refused(handle, sd.MAX_FILE_SIZE + 1, sd.E_END_OF_FILE, sd.MAX_FILE_SIZE)
     bTop := refused(handle, $FFFF_FFFF, sd.E_END_OF_FILE, sd.MAX_FILE_SIZE)
     closeStatus := sd.closeFileHandle(handle)
     scoreSnapInto()
     bUnplanted := unplant()
-    debug("  seeks to 2 GiB + 700, $7FFF_FFFF and MAX_FILE_SIZE through the cycle: ", udec_(elapsed), " ms")
-    utils.evaluateSubBool(bPlanted, @"the size planted as MAX_FILE_SIZE and the first cluster's cell to name itself, each read back (raw)", TRUE)
+    debug("  four seeks at and above 2 GiB through the two-cluster cycle: ", udec_(elapsed), " ms")
+    utils.evaluateSubBool(bPlanted, @"the size planted as MAX_FILE_SIZE and the second cluster's cell to name the first, each read back (raw)", TRUE)
     utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
-    utils.evaluateSubBool(bHigh, @"seek to 2 GiB + 700: the first cluster's bytes at that offset in a cluster (raw)", TRUE)
-    utils.evaluateSubBool(bBelow, @"seek back to $7FFF_FFFF: the first cluster's last byte, then its first (raw)", TRUE)
+    utils.evaluateSubBool(bHigh, @"seek to 2 GiB + a cluster + 100, an odd cluster index: the second cluster's bytes at 100 (raw)", TRUE)
+    utils.evaluateSubBool(bBelow, @"seek back to $7FFF_FFFF, an odd index: the second cluster's last byte, then the first cluster's first (raw)", TRUE)
     utils.evaluateSubBool(endStatus == sd.SUCCESS AND toldEnd == sd.MAX_FILE_SIZE AND NOT sd.isHandleError(toldEnd), @"seekHandle() to MAX_FILE_SIZE, the size: SUCCESS, tellHandle() the size, not an error", TRUE)
+    utils.evaluateSubValue(errAfter - errBefore, @"read failures met at the first cluster's last sector: the walk to the size landed in the second cluster", 0)
     utils.evaluateSubBool(bEof, @"eofHandle() TRUE, ERROR() SUCCESS", TRUE)
     utils.evaluateSubValue(gotEnd, @"readHandle(64) at the size", 0)
+    utils.evaluateSubBool(bNearTop, @"seek to 64 bytes before MAX_FILE_SIZE, an odd index: the second cluster's last 64 bytes (raw)", TRUE)
     utils.evaluateSubBool(bAbove, @"seekHandle(MAX_FILE_SIZE + 1): E_END_OF_FILE, tellHandle() unchanged", TRUE)
     utils.evaluateSubBool(bTop, @"seekHandle($FFFF_FFFF): E_END_OF_FILE, tellHandle() unchanged", TRUE)
     utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
@@ -1447,14 +1614,16 @@ PRI refused(handle, position, expected, heldAt) : bGood | status, told
     ifnot bGood
         debug("  seek to ", uhex_long_(position), ": seekHandle() ", sdec_(status), ", tellHandle() ", uhex_long_(told), ", held at ", uhex_long_(heldAt))
 
-PRI cycleStep(handle, position, size) : bGood | status, told, ask, got, pData
-' A seek in SKMULTI.BIN while its first cluster links to itself: seekHandle() SUCCESS,
-' tellHandle() the position and no error, and a read of SPAN bytes (fewer when the size leaves
-' fewer) returning the first cluster's bytes at the same offsets within a cluster, read raw.
+PRI cycleStep(handle, position, size, period) : bGood | status, told, ask, got, pData
+' A seek in SKMULTI.BIN while its chain is a cycle of its first period clusters: seekHandle()
+' SUCCESS, tellHandle() the position and no error, and a read of SPAN bytes (fewer when the size
+' leaves fewer) returning, for each byte, the bytes of the cycle's cluster its cluster index
+' names, at the same offset within a cluster, read raw.
 '
 ' @param handle - The handle
 ' @param position - The position; unsigned, at most the size
 ' @param size - The size the handle holds
+' @param period - Clusters in the cycle: 1 (the first links to itself) or 2 (the second links back to the first)
 ' @returns bGood - TRUE when every check held; a failing one is printed
 ' @local status - seekHandle()'s answer
 ' @local told - tellHandle()'s answer
@@ -1470,21 +1639,24 @@ PRI cycleStep(handle, position, size) : bGood | status, told, ask, got, pData
     got, pData := readInto(handle, ask)
     bGood := status == sd.SUCCESS AND told == position AND NOT sd.isHandleError(told) AND got == ask
     if bGood AND ask > 0
-        bGood := cycleSame(pData, got, position)
+        bGood := cycleSame(pData, got, position, period)
     ifnot bGood
         debug("  seek to ", uhex_long_(position), " in the cycle: seekHandle() ", sdec_(status), ", tellHandle() ", uhex_long_(told), ", readHandle(", udec_(ask), ") ", sdec_(got))
 
-PRI cycleSame(pData, count, position) : bSame | idx, inClus, sector, held
-' Whether bytes read at a file position of SKMULTI.BIN, its first cluster linked to itself, are
-' the first cluster's bytes at the same offsets within a cluster, read raw from that cluster.
+PRI cycleSame(pData, count, position, period) : bSame | idx, cycleIdx, inClus, sector, held
+' Whether bytes read at a file position of SKMULTI.BIN, its chain a cycle of its first period
+' clusters, are the bytes of the cluster each one's cluster index names in the cycle (the index
+' modulo period, unsigned), at the same offset within a cluster, read raw from that cluster.
 '
 ' @param pData - The bytes
 ' @param count - How many, 1 or more
 ' @param position - The file position of the first; unsigned
+' @param period - Clusters in the cycle, 1 or 2
 ' @returns bSame - TRUE when every byte matches
 ' @local idx - Byte
+' @local cycleIdx - The cluster of the cycle that holds it, 0 to period - 1
 ' @local inClus - Its offset within a cluster
-' @local sector - The first cluster's sector that holds it
+' @local sector - That cluster's sector that holds it
 ' @local held - The sector ioBuf holds, or -1
 
     bSame := FALSE
@@ -1492,14 +1664,15 @@ PRI cycleSame(pData, count, position) : bSame | idx, inClus, sector, held
         return
     held := -1
     repeat idx from 0 to count - 1
+        cycleIdx := ((position + idx) +/ clusBytes) +// period
         inClus := (position + idx) +// clusBytes
-        sector := map.clusterSector(fxClus[F_MULTI]) + (inClus >> SECTOR_SHIFT)
+        sector := map.clusterSector(fxChain[F_MULTI * CHAIN_MAX + cycleIdx]) + (inClus >> SECTOR_SHIFT)
         if sector <> held
             if sd.readSectorRaw(sector, @ioBuf) <> sd.SUCCESS
                 return
             held := sector
         if BYTE[pData][idx] <> BYTE[@ioBuf][inClus & (SECTOR_BYTES - 1)]
-            debug("  read at ", uhex_long_(position), ": byte ", udec_(idx), " is not the first cluster's byte at ", udec_(inClus))
+            debug("  read at ", uhex_long_(position), ": byte ", udec_(idx), " is not cycle cluster ", udec_(cycleIdx), "'s byte at ", udec_(inClus))
             return
     bSame := TRUE
 
@@ -1882,8 +2055,22 @@ PRI fixName(idx) : pName, pSfn
             pName, pSfn := @nmWhole, @sfWhole
         F_SMALL:
             pName, pSfn := @nmSmall, @sfSmall
-        other:
+        F_EMPTY:
             pName, pSfn := @nmEmpty, @sfEmpty
+        other:
+            pName, pSfn := @nmPart, @sfPart
+
+PRI fixtureMade(idx) : bMade
+' Whether a fixture exists on this card. SKPART.BIN is made only where a size that is a multiple
+' of 512 and not of the cluster size exists; elsewhere the open test is marked NOT RUN with the
+' reason.
+'
+' @param idx - The fixture
+' @returns bMade - TRUE when the fixture was made and confirmed
+
+    bMade := idx <> F_PART OR fxSize[F_PART] <> 0
+    ifnot bMade
+        utils.recordNotRun(@"at 512-byte clusters every multiple of 512 is a whole number of clusters, so no file of a sector-multiple size that is not a cluster multiple exists")
 
 PRI saltOf(idx) : salt
 ' A fixture's pattern salt.
