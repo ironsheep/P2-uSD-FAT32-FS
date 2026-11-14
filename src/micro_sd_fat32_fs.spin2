@@ -851,7 +851,7 @@ CON ' worker cog stack size
 #ifdef SD_INCLUDE_STACK_REPORT
   STACK_SIZE         = 512                                                    ' MEASUREMENT BUILD: generous headroom so the watermark, not an overflow, is the datum
 #else
-  STACK_SIZE         = 256                                                    ' 256 longs = 1 KB. Size it with the formula above from a measurement-build sweep. A watermark equal to STACK_SIZE is saturated (overflow, or never prepared), not a depth.
+  STACK_SIZE         = 272                                                    ' 272 longs = 1088 bytes. Size it with the formula above from a measurement-build sweep. A watermark equal to STACK_SIZE is saturated (overflow, or never prepared), not a depth.
 #endif
   STACK_GUARD_LONGS  = 4                                                      ' 4 longs = 16 bytes guard zone after stack
   STACK_GUARD_BYTE   = $CC                                                    ' Sentinel value (matches isp_rt_utilities convention)
@@ -1147,8 +1147,9 @@ CON ' Card initialization timing
   ACMD41_TIMEOUT_SECS      = 2                                                ' ACMD41 init loop timeout
   ACMD41_POLL_DELAY_MS     = 10                                               ' Delay between ACMD41 polls
   INIT_DUMMY_BYTES         = 10                                               ' Dummy bytes after smart pin init (80+ clocks)
-  STOP_WAIT_MS             = 4000                                             ' Longest stop() waits for the worker on the CMD59(0) and on the hand-back (the busy ceiling plus the R1 timeout is about 2 s)
-  RELEASE_CLOCK_BYTES      = 2                                             ' Bytes clocked with CS high after the closing CMD0 of stop() (16 clocks, MOSI high)
+  STOP_WAIT_MS             = 4000                                             ' Longest stop() waits for the worker on the CMD59(0) and on the hand-back (the busy ceiling, at most RELEASE_BUSY_MAX_MS, plus the 1 s R1 timeout is at most 3 s)
+  RELEASE_BUSY_MAX_MS      = 2000                                             ' Longest the hand-back waits for the card's busy: WRITE_TIMEOUT_MS (1 s) in a build without SD_INCLUDE_INSTRUMENT; a card_write_timeout_ms raised above this is held to it for the wait and restored after
+  RELEASE_CLOCK_BYTES      = 2                                                ' Bytes clocked with CS high after the closing CMD0 of stop() (16 clocks, MOSI high)
   POST_INIT_DUMMY_REPS     = 8                                                ' Dummy transfers after speed change (64 clocks)
 
   ' Card Status Register (CSR) bits - returned by CMD13 (R2 response = R1 + status byte)
@@ -1656,6 +1657,7 @@ DAT  ' ---- Singleton Control ----
         card_read_timeout_ms                    LONG    100                      ' Read timeout in ms (from CSD or spec default)
 #ifdef SD_INCLUDE_INSTRUMENT
         card_write_timeout_ms                   LONG    1_000                    ' Write busy ceiling in ms -- see WRITE_TIMEOUT_MS
+        release_saved_write_timeout_ms          LONG    0                        ' card_write_timeout_ms as do_release_card() found it, restored after its busy wait (see RELEASE_BUSY_MAX_MS)
 #endif
         ' BUSY-DURATION INSTRUMENTATION. Two LONGs, ZERO bus time --
         ' they record what waitBusyComplete() already observes, so the card's real busy
@@ -2227,15 +2229,14 @@ PUB stop() : status | crc_status, release_status
 '' protects whatever boots next: a reset re-initialises every pin anyway. What it meets is
 '' the card, and the card is now idle.
 ''
-'' WHY. One user reported, with a different driver, that some cards would not boot the P2
-'' after a reset until the card had been put idle (CMD0, deselect, 16 clocks) at dismount;
-'' this driver used to leave the card as its last command left it, with no clock after the
-'' last CS rise, and now does the same. The spec asks the host to keep clocking after the
-'' last transaction (4.4). The cause of that report is not established here.
+'' WHY. The Physical Layer specification (4.4) asks the host to keep clocking after the last
+'' transaction, so that the card sees clock edges after its last CS rise. The 16 clocks sent
+'' with CS high and MOSI high, after the CMD0, are those clocks.
 ''
 '' The CMD0 and the CMD59(0) are sent only to a card that has answered this worker (a worker
 '' started and stopped without an init sends the card nothing). Before the CMD0 the worker
-'' selects the card and waits out its busy, the wait every write ends with. If the card is
+'' selects the card and waits out its busy, the wait every write ends with (held to at most
+'' RELEASE_BUSY_MAX_MS, whatever write ceiling a build lets be set). If the card is
 '' still busy at that ceiling, the CMD0 is sent anyway: it is the only reset there is, and
 '' Physical Layer 7.2.4 says CMD0 terminates "any pending or active programming operation"
 '' and "may destroy the data formats on the card", so A WRITE STILL PROGRAMMING PAST THE
@@ -2244,11 +2245,18 @@ PUB stop() : status | crc_status, release_status
 '' returns; it is logged, like the CMD59(0) restore. The next start() and mount() or
 '' initCardOnly() run a full init either way, since stop() clears the driver's mode.
 ''
-'' STOP ALWAYS COMPLETES. The CMD59(0) and the hand-back are each waited for at most
+'' THE HAND-BACK IS BOUNDED. The CMD59(0) and the hand-back are each waited for at most
 '' STOP_WAIT_MS (lock and worker together); a worker that is wedged or already halted cannot
 '' strand stop() there. After a timeout stop() halts the worker as usual. The final unmount is
 '' not bounded this way: it is the data's last chance, and its wait is the one every
-'' unmount has.
+'' unmount has, so stop() as a whole has no time limit.
+''
+'' STOP WANTS THE DRIVER TO ITSELF. If another cog still holds api_lock when the lock wait
+'' of the CMD59(0) or of the hand-back ends, send_command_bounded() gives up on the lock and
+'' stop() goes on to halt the worker, although that cog's command may be running on it. The
+'' halt can then fall in the middle of that command (a write with FAT1 updated and the FAT2
+'' mirror not yet, for one), leaving the card as a power loss at that point would. Stop every
+'' other cog's use of the driver before calling stop().
 ''
 '' unmount() does NOT do this: after an unmount the card is still this driver's, and the next
 '' mount() re-initializes it. A P2 RESET OR A POWER LOSS WITHOUT stop() SKIPS THE HAND-BACK,
@@ -2617,7 +2625,10 @@ PUB createFileNew(p_path) : handle
 ''                   (E_NOT_MOUNTED, E_INVALID_PARAM, E_FILE_EXISTS, E_TOO_MANY_FILES,
 ''                   E_DIR_FULL when the directory is full and at its size limit,
 ''                   E_DISK_FULL when the full directory needs a cluster and the volume has
-''                   none, E_FILE_NOT_FOUND for a path that does not resolve, E_BAD_CHAIN for a cyclic directory chain, E_ASYNC_BUSY when
+''                   none, E_FILE_NOT_FOUND for a path that does not resolve (a file used as a
+''                   directory part, of any size, included), E_BAD_CHAIN for a cyclic or
+''                   over-long directory chain, or for a directory entry on the path other than
+''                   ".." that names cluster 0 or a cluster the volume lacks, E_ASYNC_BUSY when
 ''                   the calling cog's own async operation is in flight (a build with
 ''                   SD_INCLUDE_ASYNC), E_STACK_OVERFLOW when the worker's stack guard was
 ''                   found overwritten after the command, or a card-level code from the
@@ -3107,10 +3118,15 @@ PUB newDirectory(name_ptr) : status
 '' parent is written and read back too, and a read-back that differs from what was written
 '' returns E_IO_ERROR.
 ''
-'' A parent with no free slot grows by a cluster first. The directory's own cluster is taken
-'' after that, so a call that returns E_DISK_FULL for it, or fails on a later write, leaves
+'' A parent grows by a cluster first in two cases: when it has no free slot at all (the entry
+'' takes the first slot of the new cluster), and when its first free slot is the last slot of
+'' its last cluster (the entry keeps that slot, and the next create finds a free one). In the
+'' second case a growth refused for the size limit (E_DIR_FULL) or a full volume (E_DISK_FULL)
+'' is forgiven and the entry takes the last slot. The directory's own cluster is taken after
+'' the growth, so a call that returns E_DISK_FULL for it, or fails on a later write, leaves
 '' the parent one empty, zeroed cluster longer; its chain is valid and the next create there
-'' uses the cluster. A call refused because the parent could not grow writes nothing.
+'' uses the cluster. A call refused because a parent with no free slot could not grow writes
+'' nothing.
 ''
 '' @param name_ptr - Pointer to null-terminated directory name string
 '' @returns status - SUCCESS (0) on success, negative error code on failure
@@ -3119,9 +3135,11 @@ PUB newDirectory(name_ptr) : status
 ''                   size limit (a full parent below it grows),
 ''                   E_FILE_NOT_FOUND when the path to the parent does not resolve,
 ''                   E_DISK_FULL when the volume has no free cluster for the directory, or
-''                   for the parent's growth when the parent has no free slot,
-''                   E_BAD_CHAIN for a cyclic parent chain, E_IO_ERROR for a read-back
-''                   mismatch, or a card-level code)
+''                   for a parent that has no free slot at all and cannot get a cluster,
+''                   E_BAD_CHAIN for a cyclic or over-long chain of the parent or of a directory
+''                   on the path, or a directory entry on the path other than ".." that names
+''                   cluster 0 or a cluster the volume lacks,
+''                   E_IO_ERROR for a read-back mismatch, or a card-level code)
 
   status := send_command(CMD_NEWDIR, name_ptr, 0, 0, 0)
 
@@ -3138,9 +3156,13 @@ PUB changeDirectory(name_ptr) : status
 '' exists but is not a directory. The volume label is invisible here as
 '' everywhere: its name reports E_FILE_NOT_FOUND.
 ''
+'' A file used as a directory part of the path ("EMPTY.TXT/SUB"), of any size, returns
+'' E_FILE_NOT_FOUND and leaves the working directory unchanged: a file is not a directory.
+''
 '' A directory entry other than ".." whose first cluster is 0 returns E_BAD_CHAIN and leaves
 '' the working directory unchanged: only ".." holds 0 (it means the root), and following any
-'' other would land in the root.
+'' other would land in the root. So does a directory entry on the path that names a cluster
+'' the volume lacks, and a directory whose cluster chain is cyclic or over-long.
 ''
 '' "." names the directory a path has reached, in the root as in any subdirectory: "."
 '' alone returns SUCCESS and leaves the working directory where it is, and "./SUB" is SUB.
@@ -3151,7 +3173,7 @@ PUB changeDirectory(name_ptr) : status
 ''
 '' @param name_ptr - Pointer to null-terminated directory name string
 '' @returns status - SUCCESS (0) on success, negative error code on failure
-''                   (E_NOT_MOUNTED, E_FILE_NOT_FOUND, E_NOT_A_DIR, E_BAD_CHAIN, or a
+''                   (E_NOT_MOUNTED, E_FILE_NOT_FOUND, E_NOT_A_DIR, E_BAD_CHAIN as above, or a
 ''                   card-level code)
 
   status := send_command(CMD_CHDIR, name_ptr, 0, 0, 0)
@@ -3261,7 +3283,9 @@ PUB rename(old_name, new_name) : status
 '' @param new_name - Pointer to new filename string (only its last component is used)
 '' @returns status - SUCCESS (0) on success, negative error code on failure
 ''                   (E_FILE_NOT_FOUND, E_FILE_PROTECTED, E_FILE_OPEN, E_INVALID_PARAM, E_FILE_EXISTS, a card-level code, or
-''                   E_BAD_CHAIN when the directory's cluster chain is cyclic)
+''                   E_BAD_CHAIN when a directory's cluster chain is cyclic or over-long, or a
+''                   directory entry on the path other than ".." names cluster 0 or a cluster
+''                   the volume lacks)
 
   status := send_command(CMD_RENAME, old_name, new_name, 0, 0)
 
@@ -3302,7 +3326,9 @@ PUB moveFile(name_ptr, dest_folder) : status
 ''                   (E_FILE_NOT_FOUND, E_FILE_PROTECTED, E_INVALID_PARAM, E_NOT_A_DIR when dest_folder is not a directory,
 ''                   E_FILE_OPEN, E_FILE_EXISTS, E_DIR_FULL when the destination has no free slot
 ''                   and is at its size limit, E_DISK_FULL when a full destination needs a
-''                   cluster and the volume has none, E_BAD_CHAIN, or a card-level code)
+''                   cluster and the volume has none, E_BAD_CHAIN for a cyclic or over-long
+''                   directory chain or a directory entry on a path, other than "..", that names
+''                   cluster 0 or a cluster the volume lacks, or a card-level code)
 
   status := send_command(CMD_MOVEFILE, name_ptr, dest_folder, 0, 0)
 
@@ -3811,8 +3837,11 @@ PUB setVolumeLabel(p_label) : status
 '' limit that is E_DIR_FULL, and with no free cluster E_DISK_FULL, with nothing written. A root
 '' that has a free slot is not grown: the label takes it, even the root's last free slot, and
 '' when the root cannot grow (size limit or full volume) the next create in the root then
-'' returns E_DIR_FULL or E_DISK_FULL. A call whose boot-sector write fails after the root grew
-'' leaves the root one empty, zeroed cluster longer, with a valid chain.
+'' returns E_DIR_FULL or E_DISK_FULL. A call that fails after the root grew leaves the root one
+'' cluster longer, with a valid chain. If the failure is the write of the label entry, that cluster
+'' is empty and zeroed. If it is a later read or write (the boot sector or its backup), the label
+'' entry had been written: that cluster holds the new label entry although the call returned an
+'' error, and volumeLabel() still returns the previous label.
 ''
 '' @param p_label - Pointer to new volume label string (max 11 chars)
 '' @returns status - SUCCESS (0) on success; E_INVALID_PARAM for a forbidden character; E_DIR_FULL when the root is full and at its size
@@ -5391,8 +5420,13 @@ PUB getWriteTrace() : p_table, attempts
 '' caller's: in a mounted session the worker's own writes, such as the idle flush, go through
 '' the same path and fill the table again, so a read after a pause can find a flush's trace.
 '' The table lives in the object's DAT and persists across stop() and start(): it holds the
-'' last write's trace until the next single-block write clears it. Before any write has run it
-'' reads 0 in every field (not WT_NONE) and attempts reads 0.
+'' last write's trace until the next single-block write clears it. stop() on a mounted volume
+'' runs the final unmount first, and that unmount's own writes (the volume flags, the FSInfo
+'' sector) fill the table: a table read after stop() describes the unmount's last write, not
+'' the write made before it. The CMD59(0) and the CMD0 of the hand-back that follow are not
+'' single-block writes and store only into the record the worker keeps for stores nobody reads.
+'' Read the trace before calling stop(). Before any write has run the table reads 0 in every
+'' field (not WT_NONE) and attempts reads 0.
 ''
 '' @returns p_table - Hub address of the table
 '' @returns attempts - Attempts the call made; the first attempts records are the ones that ran
@@ -6605,11 +6639,11 @@ PUB setTestFailSector(sector, mode)
 ''   TF_WRITE               writeSector() fails at this LBA
 ''   TF_BOTH                both directions fail
 ''   ... | TF_STICKY        keep failing until cleared; without it, one-shot
+''   TF_OFF                 disarm (same as setTestFailSector(-1, TF_OFF))
 ''
 '' A one-shot TF_BOTH arming is spent by the first transfer of that LBA in either direction
 '' that reaches the card (a read that misses its cache, or a write): whichever comes first
 '' fails, and the other direction is then no longer armed.
-''   TF_OFF                 disarm (same as setTestFailSector(-1, TF_OFF))
 ''
 '' An injected failure is indistinguishable to the caller from a genuine one.
 '' A read failure is a data-CRC mismatch inside the real CRC retry loop: it bumps the same
@@ -8254,7 +8288,12 @@ PRI send_command_bounded(op_cmd, p0, limit_ms) : status | deadline, bLocked, bAt
 ' unchanged and unbounded; every other call keeps it.
 '
 ' It polls where send_command() sleeps in WAITATN, because WAITATN has no timeout. The
-' attention a finished command raises is consumed by POLLATN(). It does not write ERROR():
+' attention a finished command raises may be left pending on the calling cog: POLLATN() reads
+' it only while this loop runs, so an answer that comes after the limit, or between the last
+' poll and the return, raises an attention nobody reads. send_command() is not affected (its
+' WAITATN loop re-checks the mailbox); it matters only to code in the calling cog that waits on
+' attention for something else after stop() returns, which would see this one first. It does
+' not write ERROR():
 ' its only caller, stop(), writes its own status last. The worker is not told to abandon a
 ' command that timed out; the caller halts it next.
 '
@@ -10689,10 +10728,13 @@ PRI do_newfile(p_stored) : status
 '                   directory has no free slot and is at its size limit, E_DISK_FULL if it has
 '                   none and needs a cluster the volume lacks, E_FILE_NOT_FOUND
 '                   if the path itself is bad (prepareNewEntry() keeps these two apart),
-'                   E_BAD_CHAIN when the directory's cluster chain is cyclic, or a
-'                   card-level code if the directory could not be read or extended. No
-'                   cluster is taken for the file, and a directory that still has its last
-'                   slot free but cannot grow gives up that slot.
+'                   E_BAD_CHAIN when a directory's cluster chain is cyclic or over-long, or a
+'                   directory entry on the path other than ".." names cluster 0 or a cluster
+'                   the volume lacks, or a card-level code if the directory could not be
+'                   read or extended. No cluster is taken for the file. A directory that
+'                   still has its last slot free but cannot grow (size limit, no free
+'                   cluster) still gives the entry that last slot, and the next create there
+'                   returns E_DIR_FULL or E_DISK_FULL.
 
   do_close()
   status := prepareEntrySlot(string("*"), p_stored)               ' the path only has to be a component: p_stored names the entry
@@ -10718,7 +10760,9 @@ PRI do_newdir(name_ptr) : status | dir_clus, parent_clus, wr_status, rd_status
 '                   parent below it grows; E_DISK_FULL below when it cannot),
 '                   E_FILE_NOT_FOUND if the path itself is bad (prepareNewEntry() keeps
 '                   these two apart), E_DISK_FULL when the volume has no free clusters,
-'                   E_BAD_CHAIN when the parent's cluster chain is cyclic, or a card-level
+'                   E_BAD_CHAIN when a directory's cluster chain on the path is cyclic or
+'                   over-long, or a directory entry on the path other than ".." names
+'                   cluster 0 or a cluster the volume lacks, or a card-level
 '                   code if a read, a cluster or a write failed
 ' @local dir_clus - Cluster allocated for the new directory itself
 ' @local parent_clus - The parent directory's first cluster, which the new directory's ".." entry names (0 for root)
@@ -10939,6 +10983,11 @@ PRI isWorkingDirectory(first_sector) : bIs | idx
 ' a directory that may since have been deleted. The calling cog and the worker are running,
 ' so they are never reset. Only the worker cog writes cog_dir_sec, and it is the cog running
 ' this method.
+'
+' COGCHK tells whether a cog id is running, not whether it is the cog that set the working
+' directory: a cog that stopped and whose id was started again by another program is running,
+' and its slot still counts. A directory that such a slot names is then refused as a
+' working directory (E_FILE_OPEN) until that id changes directory or stops running.
 '
 ' @param first_sector - First sector of the directory's first cluster
 ' @returns bIs - TRUE when some running cog's working directory is that directory
@@ -12306,16 +12355,18 @@ PRI searchDirectoryFor(name_ptr, p_stored) : bFound | p_name_83, p_entry, idx, s
 '
 ' A DIRECTORY ENTRY OTHER THAN ".." THAT NAMES CLUSTER 0 IS NOT A DIRECTORY THE SEARCH GOES
 ' INTO. Only ".." holds 0, and there it means the root (fatgen103: the ".." entry's cluster
-' is "0 if this directory is the root directory even for FAT32 volumes"). Any other directory entry
-' with a first cluster below 2 -- or any component with more path after it -- is refused
-' with E_BAD_CHAIN in search_io_status, the code a first cluster the volume does not have
-' gets, instead of being taken for the root.
+' is "0 if this directory is the root directory even for FAT32 volumes"). Any other directory
+' entry with a first cluster of 0 is refused with E_BAD_CHAIN in search_io_status, the code a
+' first cluster the volume does not have gets, instead of being taken for the root. So is any
+' entry, directory or file, with more path after it that names a cluster the volume lacks (1,
+' or a number past the last cluster).
 '
-' A COMPONENT WITH MORE PATH AFTER IT MUST BE A DIRECTORY. A file that names a cluster of the
-' volume is not gone into: its data would be read as directory entries, a create would mint
-' a slot in it, and "FILE.TXT/." would make a file's cluster a working directory. The search
-' ends there with FALSE, search_io_status SUCCESS and entry_sector 0, as for a component that
-' is not an 8.3 name.
+' A COMPONENT WITH MORE PATH AFTER IT MUST BE A DIRECTORY. A file is not gone into, whatever
+' its size: a file that names a cluster of the volume would have its data read as directory
+' entries, a create would mint a slot in it, and "FILE.TXT/." would make a file's cluster a
+' working directory; an empty file, which a PC writes with first cluster 0, is a file all the
+' same and is not mistaken for a damaged directory. The search ends there with FALSE,
+' search_io_status SUCCESS and entry_sector 0, as for a component that is not an 8.3 name.
 '
 ' @param name_ptr - Pointer to null-terminated path string
 ' @param p_stored - 0, or the 11 stored name bytes the last component is looked up by
@@ -12411,8 +12462,8 @@ PRI searchDirectoryFor(name_ptr, p_stored) : bFound | p_name_83, p_entry, idx, s
         DEBUG[CH_DIR]("  [searchDir] FOUND at idx=", udec_(idx), " firstCluster=", udec_(firstCluster()), " n_sec will be ", udec_(clus2sec(firstCluster())))
         clus_status := checkEntryCluster(firstCluster())
         bParentLink := BYTE[@entry_buffer] == "." AND BYTE[@entry_buffer + 1] == "." AND BYTE[@entry_buffer + 2] == " "   '  the ".." entry
-        if clus_status == SUCCESS AND firstCluster() == 0 AND NOT bParentLink AND ((attributes() & ATTR_DIRECTORY) OR BYTE[name_ptr] <> $00)
-          clus_status := E_BAD_CHAIN                                                              '  cluster 0 is the root only as ".."'s value; anywhere else it is no directory to go into
+        if clus_status == SUCCESS AND firstCluster() == 0 AND NOT bParentLink AND (attributes() & ATTR_DIRECTORY)
+          clus_status := E_BAD_CHAIN                                                              '  cluster 0 is the root only as ".."'s value; anywhere else a DIRECTORY naming it is damaged (a file naming it is an empty file, judged below)
         if clus_status < 0 AND ((attributes() & ATTR_DIRECTORY) OR BYTE[name_ptr] <> $00)         '  a directory, or a component the search would go on into, must name a real cluster
           search_io_status := clus_status
           bFound := false
@@ -12599,9 +12650,11 @@ PRI prepareEntrySlot(name_ptr, p_stored) : status | clstr, p_link
 ' A create refused here, by any of these, writes nothing. That holds for a refusal BEFORE the
 ' directory grew. A caller that fails AFTER this routine returned SUCCESS (do_newdir when its
 ' own cluster cannot be had, do_create_contiguous with E_NO_CONTIGUOUS_SPACE, a move whose
-' later write fails, setVolumeLabel() whose boot-sector write fails) leaves a directory that
-' grew one empty zeroed cluster longer than it was; the chain is valid and the next create
-' there uses the cluster.
+' later write fails) leaves a directory that grew one cluster longer than it was; the chain is
+' valid and the next create there uses the cluster. That cluster is empty and zeroed, with
+' one exception: setVolumeLabel() fails after its label entry was written when the boot-sector
+' (or backup) read or write fails, and the new cluster then holds that label entry although
+' the call returned an error.
 '
 ' GROWING THE DIRECTORY, in one routine, growDirectory(), for both ways a directory grows:
 ' - WHEN A FULL DIRECTORY IS FOUND. The chain ended with no free slot, so the directory
@@ -12697,7 +12750,13 @@ PRI growDirectory() : status, new_clstr | last_clus
 ' the last cluster's link to it, FAT1 and the FAT2 mirror. The scan starts just after the
 ' directory's last cluster (the next-free hint is set there first), as a linked allocation
 ' would start, so a directory's clusters stay together. The hint is advisory: it is left at
-' that position when the allocation fails.
+' that position when the allocation fails. When the directory's last cluster is the volume's
+' last, the scan starts at the volume's first data cluster (cluster 2), so the hint set here
+' is a cluster the volume has.
+'
+' A POWER LOSS BETWEEN THE ZEROING AND THE LINK leaves the added cluster allocated and owned
+' by no chain: the directory is unchanged and valid, and the cluster is lost space that fsck
+' reclaims.
 '
 ' A GROWTH THAT FAILS IS UNDONE WHERE THE CARD ALLOWS. Nothing links the cluster before it is
 ' zeroed, so:
@@ -12731,6 +12790,8 @@ PRI growDirectory() : status, new_clstr | last_clus
   status, last_clus := checkDirGrowth()
   if status == SUCCESS
     fsi_nxt_free := last_clus + 1                         ' scan from just after the directory's last cluster
+    if fsi_nxt_free +> total_clusters + 1                 ' the last cluster of the volume: wrap to the first, as the allocator's own scan does
+      fsi_nxt_free := ROOT_CLUSTER
     new_clstr := allocateCluster(0)                       ' unlinked: nothing points at it yet
     if new_clstr < 0
       status := new_clstr                                 ' allocator's true code -- E_DISK_FULL or a card-level code
@@ -13041,7 +13102,9 @@ PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat
 ' costs space; a cross-link costs data. The free count follows the card: it drops when
 ' the new cell's FAT1 write lands, because from then on FAT1 holds the cluster in use
 ' whether or not the rest lands (freeClusterChain() follows the same rule). The
-' next-free hint moves only when all required writes landed.
+' next-free hint moves only when all required writes landed, to the cluster after the one
+' taken, or to cluster 2 when that was the volume's last cluster, so the hint always names a
+' cluster of the volume.
 '
 ' @param cluster - Previous cluster to link (0 for new chain)
 ' @returns clstrNum - Cluster number on success, E_DISK_FULL when the whole FAT has been
@@ -13143,6 +13206,8 @@ PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat
               clstrNum := wr_status                                               '   new cluster is allocated but unreachable
         if clstrNum >= 0                                                           '  the hint moves only when the allocation truly landed
           fsi_nxt_free := clstrNum + 1                                             '   update next-free hint
+          if fsi_nxt_free +> total_clusters + 1                                    '   the volume's last cluster was taken: the hint wraps to the first, as the scan does
+            fsi_nxt_free := ROOT_CLUSTER
         quit
       fat_idx += 4                                                               '  advance index to next cluster cell
       if fat_idx >= fat_limit AND NOT wrapped                                    '  past end of FAT? wrap around
@@ -14165,6 +14230,8 @@ PRI allocateContiguousChain(first_cluster, count) : status | clus, fat_idx, buf_
       status := wr_status
   if status == SUCCESS
     fsi_nxt_free := first_cluster + count                                       '  update next-free hint
+    if fsi_nxt_free +> total_clusters + 1                                       '  the volume's last cluster was taken: the hint wraps to the first
+      fsi_nxt_free := ROOT_CLUSTER
 
 PRI copyClusterData(src_cluster, dst_cluster) : status | idx, wr_status, rd_status
 ' Copy all sectors of one cluster from source to destination.
@@ -18874,7 +18941,10 @@ PRI do_release_card() : status | resp, busy_status
 '      the wait every write ends with. Physical Layer 7.2.4: a deselected card cannot show
 '      busy (it releases DataOut while it programs), so the card is selected for the check.
 '      The busy getters (debugGetLastBusy*) are saved before this wait and restored after
-'      it, so the hand-back leaves the last write's figures alone.
+'      it, so the hand-back leaves the last write's figures alone. The wait lasts at most
+'      RELEASE_BUSY_MAX_MS: in a build with SD_INCLUDE_INSTRUMENT, whose write ceiling
+'      (card_write_timeout_ms) can be raised, a ceiling above that is held to it for this
+'      wait and restored after it; in any other build the ceiling is WRITE_TIMEOUT_MS.
 '   2. CMD0 through cmd(), the primitive init uses, which raises CS when the frame is done.
 '      It is sent even when the busy wait reached its ceiling: it is the only reset there is,
 '      and 7.2.4 says CMD0 "will terminate any pending or active programming operation", so a
@@ -18910,7 +18980,14 @@ PRI do_release_card() : status | resp, busy_status
     saved_busy_ticks := last_busy_ticks
 #endif
     pinl(cs)                                                                    '  selected: only a selected card shows busy on DataOut
+#ifdef SD_INCLUDE_INSTRUMENT
+    release_saved_write_timeout_ms := card_write_timeout_ms                     '  a raised write ceiling must not outlast stop()'s own wait
+    card_write_timeout_ms <#= RELEASE_BUSY_MAX_MS
+#endif
     busy_status := waitBusyComplete()
+#ifdef SD_INCLUDE_INSTRUMENT
+    card_write_timeout_ms := release_saved_write_timeout_ms
+#endif
     pinh(cs)
 #ifdef SD_INCLUDE_HEALTH
     last_busy_ms := saved_busy_ms

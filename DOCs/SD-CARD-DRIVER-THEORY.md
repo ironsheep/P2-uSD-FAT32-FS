@@ -434,8 +434,8 @@ Per-handle buffers eliminate thrashing when alternating between multiple open fi
 | Per-handle state (48 bytes x 6; 52 with `SD_INCLUDE_DEFRAG`) | 288 bytes |
 | Per-handle buffers (512 bytes x 6) | 3,072 bytes |
 | Per-cog CWD (8 LONGs) | 32 bytes |
-| Worker cog stack and its guard (`STACK_SIZE` 256 longs + 4 guard longs) | 1,040 bytes |
-| **Total (6 handles, default)** | **6,000 bytes** |
+| Worker cog stack and its guard (`STACK_SIZE` 272 longs + 4 guard longs) | 1,104 bytes |
+| **Total (6 handles, default)** | **6,064 bytes** |
 
 ### Choosing the Handle Count
 

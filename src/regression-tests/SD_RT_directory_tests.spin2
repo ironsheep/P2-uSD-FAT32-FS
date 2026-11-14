@@ -54,8 +54,11 @@
 ''      of several components, "." alone and "./SUB", and "../.."; then the refusals, each
 ''      leaving the working directory where it was: ".." in the root, no such name, a name
 ''      longer than 8.3, a file, an empty file whose entry names cluster 0, a path through a
-''      file, the volume label, a directory read that fails; and a directory entry other than
-''      ".." naming cluster 0, refused by changeDirectory() and by newDirectory() through it;
+''      file, a path through an empty file, the volume label, a directory read that fails; a
+''      directory entry other than ".." naming cluster 0, refused by changeDirectory() and by
+''      newDirectory() through it; and a path through an empty file refused by both with
+''      E_FILE_NOT_FOUND without marking the volume for repair (FAT[1] read raw after the
+''      unmount, in a session of its own);
 ''   4. five directories nested, each level's dot entries, a create in the fifth level, and the
 ''      climb back with "..";
 ''   5. newDirectory() refusals: the name taken by a directory and by a file, names that are
@@ -358,6 +361,7 @@ DAT { the before-state of the test running }
     ' write, for the write-back after the last unmount
     fat1Sec         LONG    0[2]
     fat1Found       LONG    0[2]
+    fat1Planted     LONG    0[2]                            ' FAT[1] of each FAT as emptyFilePathCase() planted it
     bFat1Found      LONG    FALSE
     hintFound       LONG    0
     bHintFound      LONG    FALSE
@@ -808,11 +812,13 @@ PRI chdirRefusalGroup() | handle, rtClus, bOk, bPlanted
         cdRefusal(@"changeDirectory() of a file returns E_NOT_A_DIR (raw)", D_RTDIR1, @nmCdfile, sd.E_NOT_A_DIR)
         cdRefusal(@"changeDirectory() of an empty file, whose entry names cluster 0 as a root-pointing .. does, returns E_NOT_A_DIR (raw)", D_RTDIR1, @nmCdzero, sd.E_NOT_A_DIR)
         cdRefusal(@"changeDirectory() of a path through a file returns E_FILE_NOT_FOUND: the path names no entry (raw)", -1, @"RTDIR1/CDFILE.TXT/X", sd.E_FILE_NOT_FOUND)
+        cdRefusal(@"changeDirectory() of a path through an empty file, whose entry names cluster 0, returns E_FILE_NOT_FOUND: a file is no directory (raw)", -1, @"RTDIR1/CDZERO.TXT/X", sd.E_FILE_NOT_FOUND)
     if bPlanted
         unplantSizedFile()
     labelCase()
     readFailCase()
     zeroClusterDirCase()
+    emptyFilePathCase()
 
 PRI plantSizedFile(dirClus) : bOk | status, hint
 ' Plant CDFILE.TXT raw in a directory's first free slot: an archive entry of size 1 whose first
@@ -1011,6 +1017,92 @@ PRI zeroClusterDirCase() | bOk, parClus, dirClus, status, sector, ofs, cdStatus,
         map.writeSlots(sector, ofs, @zcSave, 1)                ' the entry as found, whatever the test did
         sd.setTestInvalidateCaches()
     sd.changeDirectory(@"/")
+
+PRI emptyFilePathCase() | bOk, bUnmounted, rtClus, cdStatus, ndStatus, getter, unmountStatus, rawStatus, bPlanted, mountStatus, flagsAtMount
+' An empty file (what a PC writes: first cluster 0) used as a directory part of a path is a file,
+' not a damaged directory: changeDirectory() and newDirectory() through CDZERO.TXT return
+' E_FILE_NOT_FOUND, the working directory stays, and the volume is NOT marked for repair. A
+' session that has already found damage would leave the clean-shutdown bit clear, so this case
+' starts a session of its own: it unmounts, plants FAT[1] clean in both FATs in raw mode and
+' mounts again; the two calls are made; then the unmount, and FAT[1] is read raw from both FATs and
+' must still be as planted, and the mount that follows must report no volume flags. The suite
+' ends mounted, and FAT[1] as the suite found it is written back after its last unmount.
+'
+' @local bOk - A setup step succeeded
+' @local bUnmounted - The setup's unmount succeeded, so the volume is mounted again below
+' @local rtClus - RTDIR1's first cluster (raw)
+' @local cdStatus - changeDirectory()'s status
+' @local ndStatus - newDirectory()'s status
+' @local getter - The working-directory sector after the calls
+' @local unmountStatus - The unmount that follows the calls
+' @local rawStatus - initCardOnly()'s status
+' @local bPlanted - Both FATs' FAT[1] read raw as planted
+' @local mountStatus - The last mount's status
+' @local flagsAtMount - volumeFlagsAtMount() of that mount
+
+    rtClus := dirClusOrRoot(D_RTDIR1)
+    bOk := rtClus > 0 AND bFat1Found AND fileClusterIn(rtClus, @sfCdzero) == 0
+    if bOk
+        bOk := sd.changeDirectory(@"/") == sd.SUCCESS AND sd.sync() == sd.SUCCESS
+    bUnmounted := FALSE
+    if bOk
+        bUnmounted := sd.unmount() == sd.SUCCESS
+        bOk := bUnmounted
+    if bOk
+        bOk := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS AND plantFat1Clean()
+    if bUnmounted
+        bOk := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS AND bOk
+    ifnot utils.requireSetup(bOk, @"SETUP: CDZERO.TXT in RTDIR1 is an empty file, FAT[1] was planted clean in both FATs in raw mode, and the volume is mounted again in a session of its own (raw)")
+        return
+    cdStatus := sd.changeDirectory(@"RTDIR1/CDZERO.TXT/SUB")
+    getter := sd.debugGetDirSec()
+    ndStatus := sd.newDirectory(@"RTDIR1/CDZERO.TXT/SUB")
+    unmountStatus := sd.unmount()
+    rawStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    bPlanted := rawStatus == sd.SUCCESS AND fat1IsPlanted()
+    mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    flagsAtMount := sd.volumeFlagsAtMount()
+    utils.startTest(@"changeDirectory() and newDirectory() through an empty file return E_FILE_NOT_FOUND, and the volume is not marked for repair: FAT[1] reads clean in both FATs after the unmount (raw)")
+    utils.setCheckCountPerTest(7)
+    utils.evaluateSubValue(cdStatus, @"changeDirectory(RTDIR1/CDZERO.TXT/SUB)", sd.E_FILE_NOT_FOUND)
+    utils.evaluateSubValue(getter, @"the working directory: the root's first sector", map.clusterSector(map.rootCluster()))
+    utils.evaluateSubValue(ndStatus, @"newDirectory(RTDIR1/CDZERO.TXT/SUB)", sd.E_FILE_NOT_FOUND)
+    utils.evaluateSubValue(unmountStatus, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubBool(bPlanted, @"after the unmount: FAT[1] still as planted, clean, in both FATs (raw)", TRUE)
+    utils.evaluateSubValue(mountStatus, @"mount() again", sd.SUCCESS)
+    utils.evaluateSubValueHex(flagsAtMount, @"volumeFlagsAtMount()", sd.VF_NONE)
+    utils.showSubTestResults()
+
+PRI plantFat1Clean() : bOk | copyIdx
+' Set the clean-shutdown and no-disk-error bits of FAT[1] in the first sector of both FATs, each
+' read raw, changed in that one long and written back, and keep each FAT[1] as planted
+' (fat1Planted). Call with the card in raw mode.
+'
+' @returns bOk - TRUE when every read and write succeeded
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+
+    bOk := TRUE
+    repeat copyIdx from 0 to 1
+        if bOk
+            bOk := sd.readSectorRaw(fat1Sec[copyIdx], @ioBuf) == sd.SUCCESS
+        if bOk
+            ioBuf[FAT1_CELL] := ioBuf[FAT1_CELL] | sd.FAT1_CLEAN_SHUTDOWN | sd.FAT1_NO_DISK_ERROR
+            fat1Planted[copyIdx] := ioBuf[FAT1_CELL]
+            bOk := sd.writeSectorRaw(fat1Sec[copyIdx], @ioBuf) == sd.SUCCESS
+
+PRI fat1IsPlanted() : bSame | copyIdx
+' Whether FAT[1] reads raw, from both FATs, as plantFat1Clean() left it. Call with the card in
+' raw mode.
+'
+' @returns bSame - TRUE when both reads succeeded and both cells are as planted
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+
+    bSame := TRUE
+    repeat copyIdx from 0 to 1
+        if bSame
+            bSame := sd.readSectorRaw(fat1Sec[copyIdx], @ioBuf) == sd.SUCCESS
+        if bSame
+            bSame := ioBuf[FAT1_CELL] == fat1Planted[copyIdx]
 
 ' =================================================================================================
 ' Group 4: nesting
