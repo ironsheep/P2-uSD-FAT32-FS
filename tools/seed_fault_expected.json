@@ -267,6 +267,85 @@
       }
     },
     {
+      "name": "newdir-cluster-not-zeroed",
+      "helper": "do_newdir",
+      "edit": "the new directory's cluster is not zeroed: clearCluster() is skipped and only the first sector, which the . and .. write fills, is written",
+      "target": "if (wr_status := clearCluster(dir_clus)) < 0",
+      "replacement": "if (wr_status := SUCCESS) < 0",
+      "note": "The zeroing test writes this run's pattern into every sector of the cluster the call will take, so every sector but the first still holds it. It needs two sectors per cluster or more, which every FAT32 SD card in the catalog has. Other new directories take clusters that may or may not hold old data, so their zero checks are card-dependent.",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": [
+            "newDirectory() of a directory whose cluster held this run's pattern in every sector: the cluster holds . and .. and is zero from there to its end, every sector (raw)"
+          ]
+        }
+      }
+    },
+    {
+      "name": "newdir-entry-before-dots",
+      "helper": "do_newdir",
+      "edit": "the parent's entry is written before the new cluster's . and .., so a failure between them leaves the parent naming a directory with no dot entries",
+      "target": "    ' Step 1: write the ./.. entries into the new cluster FIRST. Ordering is what",
+      "replacement": "    if (rd_status := readSector(entry_sector, BUF_DIR)) < 0\n      return rd_status\n    bytemove(@dir_buf + entry_offset, @entry_buffer, DIR_ENTRY_SIZE)\n    if (wr_status := storeSector(entry_sector, BUF_DIR)) < 0\n      return wr_status\n    ' Step 1: write the ./.. entries into the new cluster FIRST. Ordering is what",
+      "note": "The parent-write failure then stops the call before the dot entries, so the new cluster holds none; the parent-read failure fires at the early read, also before them; and the dot read-back failure finds the parent's entry already written. The dot-write failure counts writes, so its measured count no longer matches and it fails as setup instead.",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": [
+            "newDirectory() whose write of the parent's entry the card refuses returns E_WRITE_REJECTED; the new cluster already holds . and .., written first, and the parent's sector is as before (raw)",
+            "newDirectory() whose read of the parent's entry sector fails, after the . and .. are written and read back, returns the read's own code, E_CRC_ERROR, and writes no entry in the parent (raw)",
+            "newDirectory() whose read-back of the new cluster's . and .. fails returns the read's own code, E_CRC_ERROR: the . and .. are on the card, and no entry is written in the parent (raw)"
+          ]
+        }
+      }
+    },
+    {
+      "name": "newdir-overwrites-existing-name",
+      "helper": "do_newdir",
+      "edit": "E_FILE_EXISTS from the slot search is taken as SUCCESS, so the directory is made over the entry that holds the name",
+      "target": "  status := prepareNewEntry(name_ptr)\n  if status == SUCCESS\n    dir_clus := allocateCluster(0)",
+      "replacement": "  status := prepareNewEntry(name_ptr)\n  if status == E_FILE_EXISTS\n    status := SUCCESS\n  if status == SUCCESS\n    dir_clus := allocateCluster(0)",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": [
+            "newDirectory() of a name the root holds as a directory returns E_FILE_EXISTS and changes nothing (raw)",
+            "newDirectory() of a name the root holds as a file returns E_FILE_EXISTS and changes nothing (raw)"
+          ]
+        }
+      }
+    },
+    {
+      "name": "delete-ignores-working-directory",
+      "helper": "do_delete (the working-directory refusal)",
+      "edit": "a directory that is a running cog's working directory is no longer refused with E_FILE_OPEN",
+      "target": "if firstCluster() >= ROOT_CLUSTER AND isWorkingDirectory(dir_first_sec)",
+      "replacement": "if firstCluster() >= ROOT_CLUSTER AND FALSE",
+      "note": "The empty working directory is then deleted with SUCCESS, and the one holding a file is refused with E_DIR_NOT_EMPTY from the emptiness check that now comes first.",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": [
+            "deleteFile() of the calling cog's working directory, an empty one, returns E_FILE_OPEN and leaves it on the card as it was; the working directory stays (raw)",
+            "deleteFile() of the working directory refuses with E_FILE_OPEN before the emptiness check; once the cog has left it, the same delete returns E_DIR_NOT_EMPTY, and the directory stays (raw)"
+          ]
+        }
+      }
+    },
+    {
+      "name": "chdir-accepts-file",
+      "helper": "do_chdir",
+      "edit": "every entry the search finds is taken as a directory, so a file is no longer refused with E_NOT_A_DIR",
+      "target": "    if attributes() & ATTR_DIRECTORY\n      cog_dir_sec[pb_caller] := n_sec",
+      "replacement": "    if TRUE\n      cog_dir_sec[pb_caller] := n_sec",
+      "note": "The file with a cluster then becomes the working directory at its data's first sector, and the empty file at the root's first sector, where the search's cluster-0 redirect leaves it; both calls return SUCCESS.",
+      "suites": {
+        "SD_RT_directory_tests": {
+          "must_fail": [
+            "changeDirectory() of a file returns E_NOT_A_DIR (raw)",
+            "changeDirectory() of an empty file, whose entry names cluster 0 as a root-pointing .. does, returns E_NOT_A_DIR (raw)"
+          ]
+        }
+      }
+    },
+    {
       "name": "search-flattens-error",
       "helper": "searchDirectory",
       "edit": "a failed advance to the next directory sector is reported as E_IO_ERROR again",
@@ -1357,7 +1436,7 @@
       "replacement": "firstCluster() == 0 AND FALSE AND",
       "suites": {
         "SD_RT_directory_tests": {
-          "must_fail": ["A directory entry other than .. that names cluster 0 is refused with E_BAD_CHAIN by changeDirectory() and by a create through it; the working directory stays, and the root and the parent are as before (raw)"]
+          "must_fail": ["A directory entry other than .. that names cluster 0 is refused with E_BAD_CHAIN by changeDirectory() and by a newDirectory() through it; the working directory stays, and the root and the parent are as before (raw)"]
         }
       }
     },

@@ -1,9 +1,9 @@
 '' =================================================================================================
 ''
 ''   File....... tier1_from_directory_pending.spin2
-''   Purpose.... Tests waiting for three tier-1 silos: delete, rename and move
-''               (SD_RT_file_ops_tests), directory listing (SD_RT_dirhandle_tests) and file read
-''               (SD_RT_read_write_tests)
+''   Purpose.... Tests waiting for four tier-1 silos: delete, rename and move
+''               (SD_RT_file_ops_tests), directory listing (SD_RT_dirhandle_tests), file read
+''               (SD_RT_read_write_tests) and file write (SD_RT_file_write_tests)
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
@@ -12,27 +12,31 @@
 ''
 '' =================================================================================================
 ''
-'' PENDING, NOT SWEPT. Each test here asserts a clause of a call that belongs to a silo later
-'' than the directory silo: a delete, a rename or a move, a listing, or an open for reading. They
-'' wait here, as they ran in the directory suite, until the silo that receives them is reshaped;
-'' each is tagged with its target tier and silo. The file compiles on its own and runs with the
-'' same template as every suite.
+'' PENDING, NOT SWEPT. Each test here asserts a clause of a call that belongs to a silo other
+'' than the directory silo: a delete, a rename or a move, a listing, an open for reading, or what
+'' a create stores for a file name. They wait here, as they ran in the directory suite, until the
+'' silo that receives them is reshaped; each is tagged with its target tier and silo. The file
+'' compiles on its own and runs with the same template as every suite.
 ''
 '' Tests, by target:
+''   - SD_RT_file_write_tests (tier 1, file write): createFileNew() of a maximal 8.3 name, as
+''     the entry stores it
 ''   - SD_RT_read_write_tests (tier 1, file read): openFileRead() of an absolute path one and two
 ''     levels deep, and of a path through a directory entry that names cluster 0; a path open
 ''     does not move the working directory; a directory read that fails during the name search
-''     returns the read's own code
+''     returns the read's own code; a maximal 8.3 name read back
 ''   - SD_RT_dirhandle_tests (tier 1, directory listing): readDirectory() of the root and of a
-''     subdirectory, of an empty directory, of a maximal 8.3 name and of twenty files;
+''     subdirectory, of an empty directory, of a maximal 8.3 name and of twenty files, which
+''     span past the directory's first sector and are read back from either side of it;
 ''     openDirectory() of a directory entry that names cluster 0; an entry planted after a $00
 ''     entry, and orphan long-name entries beside a new entry, as the listings see them
-''   - SD_RT_file_ops_tests (tier 1, delete, rename and move): moveFile() and deleteFile() whose
-''     directory read fails; moveFile() judged by the destination's first sector; the dot entries
-''     refused by deleteFile(), rename() and moveFile(); moveFile() into the last slot of a
-''     directory on a full volume; the long-name entries a delete, a rename and a move must take
-''     with them; rename() and moveFile() of read-only entries and DIR_NTRes, and a rename whose
-''     writes fail
+''   - SD_RT_file_ops_tests (tier 1, delete, rename and move): moveFile() of a file from the root
+''     into a subdirectory, judged by the root's slot, the destination's raw entry and the file
+''     found and read only where it was moved; moveFile() and deleteFile() whose directory read
+''     fails; moveFile() judged by the destination's first sector; the dot entries refused by
+''     deleteFile(), rename() and moveFile(); moveFile() into the last slot of a directory on a
+''     full volume; the long-name entries a delete, a rename and a move must take with them;
+''     rename() and moveFile() of read-only entries and DIR_NTRes, and a rename whose writes fail
 ''
 '' What the receiving silos must settle before these certify. Their verdicts are partly the
 '' driver's own listing and lookups (readDirectory(), openFileRead(), freeSpace()) and addresses
@@ -72,11 +76,9 @@ CON
      SD_SCK  = 61
 #endif
 
-     ' Peak on-card footprint: the stale-cluster group writes a 32 KB polluter
-     ' file (64 x 512) to occupy and then free a cluster, on top of the 20-file
-     ' and 5-level-deep directory groups.
-     STALE_POLLUTER_BYTES = 64 * 512
-     PEAK_BYTES           = STALE_POLLUTER_BYTES + 32 * 1024
+     ' The bytes of file data the free-space gate allows for: the files the groups write, the
+     ' 20-file group's among them, with room to spare
+     PEAK_BYTES           = 64 * 1024
 
      ' '.' and '..' occupy the first two 32-byte slots of a directory's first sector
      DOT_ENTRIES_BYTES     = 64
@@ -176,23 +178,11 @@ testFile1       BYTE    "FILE1.TXT", 0
 testFile2       BYTE    "FILE2.TXT", 0
 testContent     BYTE    "Test file content", 0
 
-' The 11-byte on-disk forms of those names, and of the dot entries, for the raw checks
-sfnTestDir1     BYTE    "RTDIR1     "
-sfnTestDir2     BYTE    "RTDIR2     "
-sfnSubDir1      BYTE    "SUBDIR1    "
-sfnFile1        BYTE    "FILE1   TXT"
-sfnFile2        BYTE    "FILE2   TXT"
+' The 11-byte on-disk forms of the moved file's name, the maximal 8.3 name and the dot entry,
+' for the raw checks
 sfnMoveMe       BYTE    "MOVEME  TXT"
-sfnDeepFile     BYTE    "DEEP    TXT"
 sfnMaxName      BYTE    "12345678123"
 sfnDot          BYTE    ".          "
-
-' Deep nesting directory names
-deepDir1        BYTE    "DEEP1", 0
-deepDir2        BYTE    "DEEP2", 0
-deepDir3        BYTE    "DEEP3", 0
-deepDir4        BYTE    "DEEP4", 0
-deepDir5        BYTE    "DEEP5", 0
 
 ' Max filename (8.3 format)
 maxNameFile     BYTE    "12345678.123", 0
@@ -207,17 +197,8 @@ genFileName     BYTE    0[16]
 readBuf         BYTE    0[32]
 readBuf_guard   BYTE    0[utils.GUARD_SIZE]
 
-' Stale cluster test names and buffers
-staleDir        BYTE    "STALE", 0
-stalePolluter   BYTE    "STPOLL.TXT", 0
-staleBuf        BYTE    0[sd.SECTOR_SIZE]
-staleBuf_guard  BYTE    0[utils.GUARD_SIZE]
-staleGenName    BYTE    0[16]
-staleSfn        BYTE    "STR00   TXT"                   ' the 11-byte form of staleGenName, digits set by buildStaleSfn()
-
 ' Cluster-zero fixture (S2 witness): names, the on-disk SFN form for the raw
-' scan, and the raw-patch bookkeeping the restore helper needs. staleBuf above
-' doubles as the raw-sector scratch (the stale group refills it itself).
+' scan, and the raw-patch bookkeeping the restore helper needs.
 czFile          BYTE    "CZERO.TXT", 0
 czPath          BYTE    "/CZERO.TXT", 0
 czWitness       BYTE    "CZWIT.TXT", 0
@@ -461,47 +442,16 @@ DAT { report text held outside debug() }
     rSetupNeed          BYTE    "  *** SETUP NOT MET: need", 0
     rFreeClusHave       BYTE    "free clusters, have", 0
     rDirNotRun          BYTE    "-- directory tests NOT run ***", 0
-    rCwdSub             BYTE    "  CWD is not the test subdirectory -- refusing to create in the wrong place", 0
-    rCwdFirst           BYTE    "  CWD is not the first directory -- refusing to nest in the wrong place", 0
-    rCwdNested          BYTE    "  CWD is not the nested subdirectory -- refusing to create in the wrong place", 0
-    rCwdDeep5           BYTE    "  CWD is not DEEP5 -- refusing to create in the wrong place", 0
-    rCwdLimdir          BYTE    "  CWD is not LIMDIR -- refusing to create in the wrong place", 0
+    rCwdLimdir         BYTE    "  CWD is not LIMDIR -- refusing to create in the wrong place", 0
     rFixtureMissing     BYTE    "  Fixture missing -- refusing to probe absence and score it as rejection", 0
     rCleaning           BYTE    "* Cleaning up test items...", 0
     rComplete           BYTE    "* Directory Tests Complete", 0
     rWorkerStack        BYTE    "* Worker cog stack:", 0
     rMoveMeSlot         BYTE    "  MOVEME.TXT's slot in the root before the move:", 0
-    rLevelAbove         BYTE    " the level above is cluster", 0
-    rDeep4Cluster       BYTE    " DEEP4 is cluster", 0
     rEmptyDirEntries    BYTE    "  empty directory entries:", 0
     rCreateFailedFil    BYTE    "  createFileNew failed at FIL", 0
     rDirEntryCount      BYTE    "  Directory entry count:", 0
     rOpenFile10Failed   BYTE    "  openFileRead of FILE10.TXT failed:", 0
-    rStaleRawDot        BYTE    "  STALE: raw . names cluster", 0
-    rTheStaleClusterIs  BYTE    " the stale cluster is", 0
-    rCogDirSector       BYTE    " cog directory sector", 0
-    rCreateFailedST     BYTE    "  createFileNew failed at ST", 0
-    rStaleEntryCount    BYTE    "  Stale dir entry count:", 0
-    rOpenStr15Failed    BYTE    "  openFileRead of STR15.TXT failed:", 0
-    rDeleteFailedST     BYTE    "  deleteFile failed at ST", 0
-    rStaleDirSectorWas  BYTE    "  STALE's directory sector was", 0
-    rWhenEnteredAndIs   BYTE    "when it was entered and is", 0
-    rStaleFixtureHint   BYTE    "  stale fixture: FSInfo hint", 0
-    rPatternWritten     BYTE    " pattern written", 0
-    rMissNameAsked      BYTE    "  miss: name asked for ", 0
-    rMissCogDirSector   BYTE    "  miss: cog directory sector", 0
-    rLastReadSector     BYTE    " last read sector", 0
-    rMissCrcMatches     BYTE    "  miss: CRC matches", 0
-    rMissFirstSector    BYTE    "  miss: first sector when STALE was entered", 0
-    rMissDeleteAgain    BYTE    "  miss: delete again returned", 0
-    rMissNameRebuilt    BYTE    "  miss: name rebuilt as ", 0
-    rDeleteReturned     BYTE    " delete returned", 0
-    rMissRawReadOf      BYTE    "  miss: raw read of sector ", 0
-    rMissRawSector      BYTE    "  miss: raw sector ", 0
-    rLeftoversRaw       BYTE    "  STALE leftovers, raw from sector", 0
-    rRawReadFailed      BYTE    " raw read failed", 0
-    rLeftoversAsListed  BYTE    "  STALE leftovers, as the driver lists them:", 0
-    rChdirStaleRefused  BYTE    "    changeDirectory(STALE) refused", 0
     rPatchReadBackHi    BYTE    "  cluster-0 patch read back as hi", 0
     rPatchNotReadBack   BYTE    "  cluster-0 patch could not be read back from sector", 0
     rGrowthWasToTake    BYTE    " the growth was to take", 0
@@ -755,6 +705,7 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, secPe
     utils.showSubTestResults()
     sd.changeDirectory(@"/")
 
+    runMoveFileGroup()
     runBoundaryGroup()
     runManyFilesGroup()
     runExtendFullVolumeGroup()
@@ -787,6 +738,75 @@ PRI runTests() | status, pEntry, pFilename, attrs, fileCount, idx, handle, secPe
     debug(zstr_(@rComplete))
 
 
+PRI runMoveFileGroup() | handle, status, slotIdx, srcByte, bDestFound, bContent
+' One test group: a file made in the root and moved into RTDIR2. The move is judged by the root
+' slot the file held, read raw, by its raw entry in RTDIR2's first sector, and by the file being
+' found, and reading back its bytes, only where it was moved.
+'
+' TARGET: tier 1, silo SD_RT_file_ops_tests, for the group's four tests. Moved from
+' SD_RT_directory_tests. The first test is the move's fixture: it asserts only a create and a
+' write, which the file-write silo certifies, and the receiving silo makes it a setup step. The
+' two openFileRead() checks are lookups the receiving silo replaces with raw ones.
+'
+' @local handle - File handle
+' @local status - API status
+' @local slotIdx - Slot of MOVEME.TXT's entry in the root's first cluster before the move; -1 absent, -2 unreadable
+' @local srcByte - First byte of that slot after the move, -1 when there was no slot to read
+' @local bDestFound - TRUE when RTDIR2's first cluster holds the entry
+' @local bContent - TRUE when the moved file read back its bytes
+
+    utils.startTestGroup(@"Move File")
+
+    utils.startTest(@"Create file in root to move")
+    utils.setCheckCountPerTest(2)
+    sd.changeDirectory(@"/")
+    handle := sd.createFileNew(@"MOVEME.TXT")
+    utils.evaluateSubBool(handleOk(handle, @"createFileNew() MOVEME.TXT"), @"createFileNew()", true)
+    if handle >= 0
+        utils.evaluateSubBool(writeAndClose(handle, @mvFileText, MOVE_FILE_BYTES), @"the 16 bytes written and the handle closed", true)
+    else
+        utils.evaluateSubBool(false, @"the 16 bytes written and the handle closed", true)
+    utils.showSubTestResults()
+
+    utils.startTest(@"moveFile() to subdirectory")
+    utils.setCheckCountPerTest(3)
+    slotIdx := rawEntrySlot(bpbRootSec, bpbSecPerClus, @sfnMoveMe)
+    debug(zstr_(@rMoveMeSlot), " ", sdec_(slotIdx))
+    status := sd.moveFile(@"MOVEME.TXT", @testDir2)
+    utils.evaluateSubValue(status, @"moveFile()", sd.SUCCESS)
+    srcByte := -1
+    if slotIdx >= 0
+        srcByte := slotByte0(bpbRootSec, slotIdx)
+    utils.evaluateSubValueHex(srcByte, @"the root slot MOVEME.TXT held is marked deleted (raw)", sd.DIR_ENTRY_DELETED)
+    bDestFound := false
+    if sd.changeDirectory(@testDir2) == sd.SUCCESS
+        bDestFound := cwdMatchesDot()
+        if bDestFound
+            bDestFound := rawHas(sd.debugGetDirSec(), @sfnMoveMe)
+    sd.changeDirectory(@"/")
+    utils.evaluateSubBool(bDestFound, @"MOVEME.TXT's entry is in RTDIR2 (raw)", true)
+    utils.showSubTestResults()
+
+    utils.startTest(@"File no longer in root")
+    handle := sd.openFileRead(@"MOVEME.TXT")
+    utils.evaluateSingleValue(handle, @"openFileRead() old location", sd.E_FILE_NOT_FOUND)
+    if handle >= 0                                                              ' Must fail; if the move left it behind, do not leak the slot
+        sd.closeFileHandle(handle)
+
+    ' The cd is asserted, so a failed cd cannot look in the root for MOVEME.TXT, where it started
+    utils.startTest(@"File exists in new location")
+    utils.setCheckCountPerTest(3)
+    status := sd.changeDirectory(@testDir2)
+    utils.evaluateSubValue(status, @"cd to the move destination", sd.SUCCESS)
+    handle := sd.openFileRead(@"MOVEME.TXT")
+    utils.evaluateSubBool(handleOk(handle, @"openFileRead() new location"), @"openFileRead() new location", true)
+    bContent := false
+    if handle >= 0
+        bContent := readBack(handle, @mvFileText, MOVE_FILE_BYTES)
+    utils.evaluateSubBool(bContent, @"the moved file reads back the 16 bytes it was written with", true)
+    utils.showSubTestResults()
+    sd.changeDirectory(@"/")
+
 PRI runBoundaryGroup() | handle, status, bChain, bFound, bContent, bListed, fileCount, bSeenDot, bSeenDotDot, idx, pEntry
 ' One test group: a directory with nothing in it, as readDirectory() lists it; a file whose name
 ' uses every character an 8.3 name has.
@@ -805,8 +825,8 @@ PRI runBoundaryGroup() | handle, status, bChain, bFound, bContent, bListed, file
 
     utils.startTestGroup(@"Directory Boundary Conditions")
 
-    ' TARGET: tier 1, silo SD_RT_dirhandle_tests, with the test after it. Moved from
-    ' SD_RT_directory_tests.
+    ' TARGET: tier 1, silo SD_RT_dirhandle_tests. Moved from SD_RT_directory_tests, with the
+    ' maximal-name tests after it, each tagged with its own silo.
     ' Test: Empty directory listing
     ' The directory is made and entered under assertion, and its listing is the two dot
     ' entries, by name.
@@ -842,12 +862,14 @@ PRI runBoundaryGroup() | handle, status, bChain, bFound, bContent, bListed, file
     utils.showSubTestResults()
     sd.changeDirectory(@"/")
 
-    ' Test: Max filename length (8.3 format)
-    ' The name is stored as 12345678 and 123 with no dot. It is read back from the card in that
-    ' form and listed in the form fileName() gives, so a name cut short the same way on the way
-    ' in and on the way out cannot pass.
-    utils.startTest(@"Max filename length (8.3)")
-    utils.setCheckCountPerTest(7)
+    ' Tests: Max filename length (8.3 format), one per silo. The name is stored as 12345678 and
+    ' 123 with no dot; it is read back from the card in that form, then read through the file and
+    ' listed in the form fileName() gives, so a name cut short the same way on the way in and on
+    ' the way out cannot pass. Each test runs only when the one before it made what it reads.
+    '
+    ' TARGET: tier 1, silo SD_RT_file_write_tests: the create and what its entry stores.
+    utils.startTest(@"Max filename length (8.3): createFileNew() of 12345678.123 stores 12345678123 (raw)")
+    utils.setCheckCountPerTest(4)
     status := sd.changeDirectory(@manyFilesDir)
     utils.evaluateSubValue(status, @"changeDirectory(RTMANY)", sd.SUCCESS)
     bChain := (status == sd.SUCCESS)
@@ -863,16 +885,25 @@ PRI runBoundaryGroup() | handle, status, bChain, bFound, bContent, bListed, file
     if bChain
         bFound := rawHas(sd.debugGetDirSec(), @sfnMaxName)
     utils.evaluateSubBool(bFound, @"the entry is stored as 12345678123 (raw)", true)
+    utils.showSubTestResults()
 
-    ' Verify can open and read it back
-    handle := sd.openFileRead(@maxNameFile)
+    ' TARGET: tier 1, silo SD_RT_read_write_tests: the open by that name and the read.
+    utils.startTest(@"Max filename length (8.3): openFileRead() of 12345678.123 reads back its 21 bytes")
+    utils.setCheckCountPerTest(2)
+    handle := STEP_NOT_RUN
+    if bFound
+        handle := sd.openFileRead(@maxNameFile)
     utils.evaluateSubBool(handleOk(handle, @"open 12345678.123"), @"open 12345678.123", true)
     bContent := false
     if handle >= 0
         bContent := readBack(handle, @"Max name file content", 21)
     utils.evaluateSubBool(bContent, @"it reads back the 21 bytes it was written with", true)
+    utils.showSubTestResults()
+
+    ' TARGET: tier 1, silo SD_RT_dirhandle_tests: the listing's name.
+    utils.startTest(@"Max filename length (8.3): readDirectory() lists it as 12345678.123")
     bListed := false
-    if bChain
+    if bFound
         idx := 0
         repeat
             pEntry := sd.readDirectory(idx)
@@ -881,8 +912,7 @@ PRI runBoundaryGroup() | handle, status, bChain, bFound, bContent, bListed, file
             if strcomp(sd.fileName(), @maxNameFile)
                 bListed := true
             idx++
-    utils.evaluateSubBool(bListed, @"the directory lists it as 12345678.123", true)
-    utils.showSubTestResults()
+    utils.evaluateBool(bListed, @"the directory lists it as 12345678.123", true)
     sd.changeDirectory(@"/")
 
     ' Clean up boundary test items
@@ -907,9 +937,11 @@ PRI runManyFilesGroup() | handle, status, idx, pEntry, fileCount, bAllCreated, b
 
     utils.startTestGroup(@"Many Files Stress Test")
 
-    ' TARGET: tier 1, silo SD_RT_dirhandle_tests. Moved from SD_RT_directory_tests.
+    ' TARGET: tier 1, silo SD_RT_dirhandle_tests. Moved from SD_RT_directory_tests; the read of
+    ' FILE15.TXT, past the directory's first sector, stands for the read half of the directory
+    ' suite's recycled-cluster test, whose files spanned sectors the same way.
     utils.startTest(@"Create and list 20 files in one directory")
-    utils.setCheckCountPerTest(7)
+    utils.setCheckCountPerTest(8)
 
     ' (a) Create RTMANY directory
     sd.changeDirectory(@"/")
@@ -964,6 +996,15 @@ PRI runManyFilesGroup() | handle, status, idx, pEntry, fileCount, bAllCreated, b
         debug(zstr_(@rOpenFile10Failed), " ", sdec_(handle))
     ' Each file holds its own name, written with strsize: FILE10.TXT reads back as itself
     utils.evaluateSubBool(bContent, @"FILE10.TXT reads back what was written", true)
+
+    ' FILE15.TXT is the directory's 17th entry after . and .., the first of its second sector, so
+    ' a file on the far side of the sector boundary is found and read too
+    buildFileName(15)
+    handle := sd.openFileRead(@genFileName)
+    bContent := false
+    if handle >= 0
+        bContent := readBack(handle, @genFileName, strsize(@genFileName))
+    utils.evaluateSubBool(bContent, @"FILE15.TXT, in the directory's second sector, reads back what was written", true)
 
     ' (e) Clean up: delete all 20 files and remove directory
     repeat idx from 1 to 20
