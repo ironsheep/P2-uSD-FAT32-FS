@@ -1,0 +1,1116 @@
+'' =================================================================================================
+''
+''   File....... SD_e3_sleep_probe.spin2
+''   Purpose.... Measure, without the driver and without a card, how the counter erratum "GETCT WC
+''               returns a stale upper long" (E3) behaves for a cog that sleeps in a timed wait, and
+''               whether a stale upper long changes only at the group's closing rollover
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''
+'' =================================================================================================
+''
+''     cd tools && ./run_test.sh ../diagnostic-tests/SD_e3_sleep_probe.spin2 -t 420
+''
+'' Build it plain: no -D RT_WATCH and no -D RT_MEM_WATCH, which would start a helper cog of their
+'' own in cogs 4-7.
+''
+'' NO DRIVER, NO CARD. The program declares no driver object and touches no pin but the debug
+'' link. Every result is data printed as CONFIRMED, REFUTED or NOT RUN; the scored tests say only
+'' that each measurement was valid (the probe cog started, the stall began at its lead and lasted
+'' its length, the readings and the sampler window were taken).
+''
+'' THE ERRATUM (P2KB p2kbPasm2Getct). The counter is 64 bits and its lower long wraps (a
+'' "rollover") every 2^32 clocks: 13.42 s at 320 MHz. In a cog whose group of four (cogs 0-3 or
+'' 4-7) had no running cog at a rollover, GETCT WC reads an upper long behind by one per missed
+'' rollover, until the group runs through its next rollover. The lower long is never affected.
+''
+'' THE TWO QUESTIONS
+''     Stalled cog. Does a cog stalled in SETQ + WAITATN, or in WAITX, count as running for the
+''     erratum? The only started cog of group 4-7 stalls across a rollover, then reads its pair:
+''     upper long true (lag 0) means a stalled cog keeps its group true.
+''     Single step. Does a stale upper long change only at the group's closing rollover, in one
+''     step, to the true value? A continuous sampler on the stale cog logs every change of its
+''     upper long through the whole window, and the log is judged against the true value.
+''
+'' COG MAP
+''     cog 0   observer: launches the probe body, watches it, prints the totals. It has run since
+''             reset, so group 0-3 reads a true counter at every rollover.
+''     cog 1   probe body: runs every phase, takes the reference readings and prints. It is in
+''             group 0-3, so its pair is the true one.
+''     cog 4   probe cog, started by an explicit COGSPIN(4, ...). The only cog ever started in
+''             group 4-7. When it stalls, no cog of group 4-7 is executing.
+''     cogs 5-7  never started. The program checks they read stopped at the start and the end.
+''
+'' THE READING AND THE LAG. Cog 4 reads its pair with GETCT WC then GETCT (read again when the
+'' upper long moved between two reads) and keeps its own lower long. Cog 1 reads its pair after
+'' it; the true upper long at cog 4's lower long is cog 1's upper long less one when cog 1's lower
+'' long is below cog 4's (a rollover lay between). The lag is that value minus cog 4's upper
+'' long, in whole rollovers. A sampler start is judged the other way round, against a pair cog 1
+'' took before it.
+''
+'' THE SAMPLER. Where cog 4 is stale, a tight inline loop reads its upper long on every pass
+'' (10 clocks: GETCT WC, CMP, a conditional jump not taken, DJNZ taken) and, on a change only,
+'' reads GETCT at once and writes (lower, upper) to a 16-entry hub log with an overflow count. A
+'' step lasting more than 10 clocks cannot be missed. The loop runs a fixed number of passes
+'' chosen so that it ends 10 ms after the next rollover. Cog 1 takes a reference pair before the
+'' loop begins; the window is under one rollover period, so the true upper long after the
+'' closing rollover is that reference's upper long plus one. Expected log, every time: exactly
+'' one change, its lower long within a few passes of zero, to the reference's upper long plus
+'' one. A change at any other lower long, a second change, or a change to any other value
+'' refutes the single-step claim.
+''
+'' EVERY TIMED WAIT'S DEADLINE is taken from GETCT in the instruction run just before SETQ, and
+'' its length is never below WAIT_MIN_CLOCKS, so it is in the future by construction: a SETQ +
+'' WAITATN whose deadline is already past stalls a full counter wrap.
+''
+'' PHASES (each prints CONFIRMED, REFUTED or NOT RUN, with the raw readings)
+''     Q0 truly idle    group 4-7 idle across at least SETUP_WRAPS rollovers; cog 4 started, reads
+''                      at once (lag expected >= SETUP_WRAPS), the sampler runs through the next
+''                      rollover, cog 4 reads again (lag expected 0).
+''     Q1 busy          cog 4 runs a GETCT loop through BUSY_ROLLOVERS rollovers and reads after
+''                      each (lag expected 0, the control).
+''     Q2 WAITATN       STALL_ITERATIONS times: from STALL_LEAD_MS before a rollover, one SETQ +
+''                      WAITATN of STALL_DUR_MS, then read.
+''     Q3 WAITX         the same with a WAITX of STALL_DUR_MS.
+''     Q4 sleep         one SETQ + WAITATN of SLEEP_DUR_MS covering a rollover, then read.
+''     sampler          after any stall phase whose last reading shows a lag: the sampler from that
+''                      reading through the next rollover, then read.
+''     Q5 idle again    cog 4 stopped for STOP_ROLLOVERS rollovers, started again, read, the
+''                      sampler through a rollover, read.
+''
+'' RUN TIME. About 21 rollovers (282 s at 320 MHz) counted from reset, and up to 3 more if a stall
+'' phase leaves a lag to sample. Use -t 420.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' Per-cog debug-INTERRUPT enable, one bit per cog. The printing cogs are the observer
+     ' (cog 0) and the probe body (cog 1). The probe cog never prints.
+     DEBUG_COGS      = %0000_0011
+
+     SUITE_STACK_LONGS  = 1024
+     PROBE_STACK_LONGS  = 96                    ' the probe cog's methods nest four deep at most
+
+     PROBE_COG           = 4                    ' the only cog ever started in group 4-7
+     FIRST_COG_OF_GROUP_B = 4
+     FIRST_NEVER_STARTED = 5                    ' cogs 5-7 are never started
+     LAST_COG            = 7
+
+     ' Commands the probe body posts to the probe cog
+     CMD_BUSY            = 1                    ' run a GETCT loop through m_count rollovers, read after each
+     CMD_READ            = 2                    ' read the pair
+     CMD_STALL           = 3                    ' m_count stalls across a rollover, read after each
+     CMD_SAMPLE          = 4                    ' the sampler through the next rollover, then read
+     CMD_EXIT            = 5                    ' the probe cog's method returns, which stops the cog
+     STALL_WAITATN       = 0                    ' the m_kind of a SETQ + WAITATN stall
+     STALL_WAITX         = 1                    ' the m_kind of a WAITX stall
+
+     ' Verdict codes
+     R_NOT_RUN           = 0
+     R_CONFIRMED         = 1
+     R_REFUTED           = 2
+
+     ' Sizes
+     RD_MAX              = 4                    ' readings the probe cog can publish per command
+     SMP_LOG_ENTRIES     = 16                   ' changes the sampler can log
+     SMP_LOG_LONGS       = SMP_LOG_ENTRIES * 2  ' (lower, upper) per entry
+     PASS_CLOCKS         = 10                   ' clocks of one sampler pass, the no-change path
+
+     ' Phase shape
+     SETUP_WRAPS         = 4                    ' rollovers that must have passed since reset before the first start
+     STOP_ROLLOVERS      = 5                    ' rollovers cog 4 is stopped for before it is started again
+     BUSY_ROLLOVERS      = 3
+     STALL_ITERATIONS    = 3
+     START_LEAD_MS       = 400                  ' a start (or a restart) is made this long before a rollover, at most
+     START_FLOOR_MS      = 150                  ' and at least this long before it
+     STALL_LEAD_MS       = 10                   ' the stalls of Q2 and Q3 begin this long before a rollover
+     STALL_DUR_MS        = 20                   ' and last this long, so they end 10 ms after it
+     SLEEP_LEAD_MS       = 500                  ' the sleep of Q4 begins this long before a rollover
+     SLEEP_DUR_MS        = 1_000                ' and lasts this long (the worker's idle wake interval)
+     GATE_WINDOW_US      = 250                  ' a stall begins in the last this-many microseconds of its lead
+     STALL_ACCEPT_LOW_MS = 1                    ' a stall's measured length is accepted this far under its length
+     STALL_ACCEPT_HIGH_MS = 5                   ' and this far over
+     WAIT_MIN_CLOCKS     = 1_000                ' the smallest timed-wait length: far above the clocks between GETCT and SETQ
+     SMP_MARGIN_MS       = 10                   ' the sampler ends this long after the closing rollover
+     SMP_MIN_LEAD_MS     = 100                  ' a sampler is begun only this long before the closing rollover, at least
+     SMP_END_MIN_MS      = 3                    ' a window is valid when it ends this long after the rollover, at least
+     SMP_END_MAX_MS      = 200                  ' and at most this long
+     SMP_STEP_MAX_CLOCKS = 40                   ' a logged change is "at the rollover" within this many clocks of zero
+
+     ' Bounded waits, counted in slices of one second (clkfreq clocks)
+     HEARTBEAT_SLICES    = 5                    ' a long wait says so this often
+     WRAP_SLICES         = 15                   ' a rollover period is 13.42 s at 320 MHz
+     GATE_MAX_SLICES     = 16                   ' the probe cog waits for a stall's start point this long, at most
+     READING_WAIT_SLICES = 17                   ' the probe body waits for one reading this long, at most
+     DONE_WAIT_SLICES    = 3                    ' and for a command's completion this long after its last reading
+     SETUP_WAIT_SLICES   = 140                  ' the wait for the first start point (SETUP_WRAPS rollovers from reset)
+     STOP_WAIT_SLICES    = 110                  ' the wait for the restart point (STOP_ROLLOVERS rollovers)
+     WAIT_POLL_MS        = 10                   ' how often a start-point wait reads the counter
+
+     MS_PER_SECOND       = 1000
+     US_PER_SECOND       = 1_000_000
+     US_PER_MS           = 1000
+
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+
+OBJ
+    utils : "isp_rt_utilities"
+
+DAT
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
+' memory, not ours: the sentinel is written one long past the end of the stack.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+    probe_stack     LONG    0[PROBE_STACK_LONGS]
+    probe_up        LONG    0                   ' 1 while the probe body has the probe cog started
+
+    ticks_per_ms    LONG    0                   ' clocks in 1 ms at the running clkfreq
+    ticks_per_us    LONG    0
+    slice_ticks     LONG    0                   ' clocks in one wait slice (one second)
+    gate_window_ticks LONG  0
+    margin_ticks    LONG    0                   ' the sampler's margin past the rollover
+
+    ' The probe cog's mailbox. The probe body writes the arguments, then m_cmd last. The probe cog
+    ' clears m_cmd, runs the command, and sets m_done to the command. Readings are published
+    ' into rd_lo / rd_hi, then rd_seq is raised.
+    m_cmd           LONG    0
+    m_done          LONG    0
+    m_kind          LONG    0
+    m_count         LONG    0
+    m_lead_ticks    LONG    0
+    m_dur_ticks     LONG    0
+
+    rd_seq          LONG    0                   ' readings published since the command was posted
+    rd_lo           LONG    0[RD_MAX]           ' the probe cog's lower long of each reading
+    rd_hi           LONG    0[RD_MAX]           ' and its upper long
+    st_gate         LONG    0[RD_MAX]           ' 1 when a stall began inside its start window
+    st_ran          LONG    0[RD_MAX]           ' 1 when the stall's length was above WAIT_MIN_CLOCKS and it ran
+    st_c            LONG    0[RD_MAX]           ' C of a WAITATN: 1 when it ended by its deadline
+    st_ticks        LONG    0[RD_MAX]           ' the stall's measured length in clocks
+
+    ' The sampler's results, written by the probe cog
+    smp_log         LONG    0[SMP_LOG_LONGS]    ' (lower, upper) of each logged change
+    smp_count       LONG    0
+    smp_over        LONG    0                   ' changes that did not fit the log
+    smp_n           LONG    0                   ' passes the loop was set to run
+    smp_start_lo    LONG    0                   ' the pair read as the loop began
+    smp_start_hi    LONG    0
+    smp_end_lo      LONG    0                   ' the lower long as the loop ended
+
+    ' Verdicts, one per phase question
+    res_q0_repro    LONG    0
+    res_q0_close    LONG    0
+    res_q1          LONG    0
+    res_q2          LONG    0
+    res_q3          LONG    0
+    res_q4          LONG    0
+    res_q5_repro    LONG    0
+    res_q5_close    LONG    0
+    f3_windows      LONG    0                   ' sampler windows that were valid and began stale
+    f3_ok           LONG    0                   ' of those, the windows whose log was as expected and that ended at lag 0
+
+    cog_map_text    BYTE    0[LAST_COG + 2]     ' one character per cog, then the terminator
+
+PUB go() | suiteCog
+'' Entry point. Cog 0 launches the probe on cog 1 through the cog-map guard, watches it,
+'' reports, and emits END_SESSION. It starts no driver.
+''
+'' @local suiteCog - The cog the probe body was launched on
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)    ' 0: no driver
+
+    utils.ShowTestEndCounts(0, 0)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody()
+' Runs on the launched cog. The done flag is set here so that an early return from the probe
+' still tells the observer it finished. The probe cog is stopped first.
+
+    runProbe()
+    stopProbeCog()
+    suite_done := 1
+
+PRI runProbe() | bGroupIdle
+' Run the phases in order. Each phase that cannot run says so and the rest go on.
+'
+' @local bGroupIdle - TRUE when cogs 4-7 read stopped at the start
+
+    debug(" ")
+    debug("==============================================")
+    debug("  E3 sleep probe - does a stalled cog keep its group true, and does a stale upper long change in one step")
+    debug("==============================================")
+
+    ticks_per_ms := clkfreq / MS_PER_SECOND
+    ticks_per_us := clkfreq / US_PER_SECOND
+    slice_ticks := clkfreq
+    gate_window_ticks := ticks_per_us * GATE_WINDOW_US
+    margin_ticks := ticks_per_ms * SMP_MARGIN_MS
+    debug("  clkfreq ", udec_(clkfreq), " Hz, the lower long rolls over every ", udec_($FFFF_FFFF +/ ticks_per_us), " us, this cog ", udec_(cogid()))
+    printCogMap(@"at the start")
+
+    bGroupIdle := (groupBRunning() == 0)
+    ifnot utils.requireSetup(bGroupIdle, @"SETUP: cogs 4-7 are stopped before the probe starts")
+        return
+
+    runQ0()
+    runQ1()
+    res_q2 := runStallPhase(@"Q2 WAITATN", STALL_WAITATN, STALL_ITERATIONS, STALL_LEAD_MS, STALL_DUR_MS)
+    res_q3 := runStallPhase(@"Q3 WAITX", STALL_WAITX, STALL_ITERATIONS, STALL_LEAD_MS, STALL_DUR_MS)
+    res_q4 := runStallPhase(@"Q4 sleep", STALL_WAITATN, 1, SLEEP_LEAD_MS, SLEEP_DUR_MS)
+    runQ5()
+    printSummary()
+
+' ---------------------------------------------------------------------------------------------
+' The probe cog (cog 4)
+' ---------------------------------------------------------------------------------------------
+
+PRI probeBody() | cmd
+' Runs on cog 4. Polls the mailbox, runs each command, and answers it. Returning ends the cog.
+' The poll keeps the cog executing between commands.
+'
+' @local cmd - The command being run
+
+    repeat
+        cmd := m_cmd
+        if cmd <> 0
+            m_cmd := 0
+            if cmd == CMD_EXIT
+                return
+            case cmd
+                CMD_BUSY:   runBusy()
+                CMD_READ:   runRead()
+                CMD_STALL:  runStall()
+                CMD_SAMPLE: runSample()
+            m_done := cmd
+
+PRI readPair() : lo, hi | hi2
+' Read the 64-bit counter as the driver's reading does: GETCT WC for the upper long, GETCT for the
+' lower, the upper long again, and a read again when it moved in between. The upper long of a
+' cog in a stale group is the stale one.
+'
+' @returns lo - The lower long
+' @returns hi - The upper long
+' @local hi2 - The second read of the upper long
+
+    org
+.again      getct   hi wc
+            getct   lo
+            getct   hi2 wc
+            cmp     hi, hi2 wz
+    if_nz   jmp     #.again
+    end
+
+PRI publish(lo, hi) | idx
+' Publish one reading and raise the count last, so the reader finds the pair whole.
+'
+' @param lo - The reading's lower long
+' @param hi - Its upper long
+' @local idx - The reading's index
+
+    idx := rd_seq
+    if idx < RD_MAX
+        rd_lo[idx] := lo
+        rd_hi[idx] := hi
+    rd_seq := idx + 1
+
+PRI slicePassed(pStart) : bPassed
+' TRUE once one wait slice has passed since LONG[pStart], and moves LONG[pStart] on by one slice.
+' The differences are of the lower long, so they are exact in any cog.
+'
+' @param pStart - Address of the long holding the slice's start
+' @returns bPassed - TRUE when a slice has passed
+
+    bPassed := false
+    if getct() - LONG[pStart] +>= slice_ticks
+        LONG[pStart] += slice_ticks
+        bPassed := true
+
+PRI runRead() | lo, hi
+' CMD_READ: read the pair and publish it.
+'
+' @local lo - The lower long
+' @local hi - The upper long
+
+    lo, hi := readPair()
+    publish(lo, hi)
+
+PRI runBusy() | idx, prevCt, nowCt, t0, slices, maxSlices, lo, hi
+' CMD_BUSY: execute a GETCT loop until m_count rollovers of the lower long have been seen, reading
+' the pair after each. Bounded by a slice count.
+'
+' @local idx - Rollovers seen
+' @local prevCt - The previous GETCT
+' @local nowCt - The latest GETCT
+' @local t0 - Start of the current slice
+' @local slices - Slices passed
+' @local maxSlices - The bound
+' @local lo - The reading's lower long
+' @local hi - Its upper long
+
+    maxSlices := m_count * WRAP_SLICES + GATE_MAX_SLICES
+    t0 := getct()
+    slices := 0
+    idx := 0
+    prevCt := t0
+    repeat while idx < m_count
+        nowCt := getct()
+        if nowCt +< prevCt
+            lo, hi := readPair()
+            publish(lo, hi)
+            idx++
+        prevCt := nowCt
+        if slicePassed(@t0)
+            slices++
+            if slices > maxSlices
+                quit
+
+PRI gateBeforeRollover(leadTicks) : bArrived | toRoll, t0, slices
+' Busy-wait, executing, until the clocks to the next rollover of the lower long are within
+' GATE_WINDOW_US under leadTicks. A rollover is the lower long reaching zero, so the clocks to it
+' are 0 less the lower long, unsigned. Bounded by a slice count.
+'
+' @param leadTicks - How many clocks before the rollover the stall is to begin
+' @returns bArrived - TRUE when the point was reached
+' @local toRoll - Clocks to the next rollover
+' @local t0 - Start of the current slice
+' @local slices - Slices passed
+
+    bArrived := false
+    t0 := getct()
+    slices := 0
+    repeat
+        toRoll := 0 - getct()
+        if toRoll +<= leadTicks AND toRoll +>= leadTicks - gate_window_ticks
+            bArrived := true
+            quit
+        if slicePassed(@t0)
+            slices++
+            if slices > GATE_MAX_SLICES
+                quit
+
+PRI stallOnce(kind, durTicks) : timedOut, startCt, endCt, bRan | deadlineCt
+' One stall. A SETQ + WAITATN has its deadline taken from GETCT in the instructions run just
+' before SETQ, a length of at least WAIT_MIN_CLOCKS ahead, so it is in the future by construction.
+' A WAITX is durTicks long. Nothing strikes this cog's attention, so a WAITATN ends by its
+' deadline with C set.
+'
+' @param kind - STALL_WAITATN or STALL_WAITX
+' @param durTicks - The stall's length in clocks
+' @returns timedOut - 1 when a WAITATN ended by its deadline, 0 for a WAITX
+' @returns startCt - GETCT as the stall was begun
+' @returns endCt - GETCT after it
+' @returns bRan - 1 when the stall ran (its length was at least WAIT_MIN_CLOCKS)
+' @local deadlineCt - The SETQ operand
+
+    timedOut := 0
+    startCt := 0
+    endCt := 0
+    bRan := 0
+    if durTicks +< WAIT_MIN_CLOCKS
+        return
+    bRan := 1
+    org
+            getct   startCt
+            mov     deadlineCt, startCt
+            add     deadlineCt, durTicks
+            tjnz    kind, #.sleepx
+            setq    deadlineCt
+            waitatn wc
+            wrc     timedOut
+            jmp     #.over
+.sleepx     waitx   durTicks
+.over       getct   endCt
+    end
+
+PRI runStall() | idx, lo, hi, bGate, timedOut, startCt, endCt, bRan, drain
+' CMD_STALL: m_count times, wait executing until m_lead_ticks before a rollover, drain the attention
+' flag, stall m_dur_ticks (SETQ + WAITATN or WAITX by m_kind), read the pair and publish it. A stall
+' whose start point was not reached is not made; its reading is still published.
+'
+' @local idx - The stall's index
+' @local lo - The reading's lower long
+' @local hi - Its upper long
+' @local bGate - TRUE when the start point was reached
+' @local timedOut - The stall's C result
+' @local startCt - GETCT as the stall began
+' @local endCt - GETCT after it
+' @local bRan - 1 when the stall ran
+' @local drain - The attention flag as drained
+
+    repeat idx from 0 to m_count - 1
+        bGate := gateBeforeRollover(m_lead_ticks)
+        st_gate[idx] := 0
+        st_ran[idx] := 0
+        st_c[idx] := 0
+        st_ticks[idx] := 0
+        if bGate
+            st_gate[idx] := 1
+            drain := pollatn()
+            timedOut, startCt, endCt, bRan := stallOnce(m_kind, m_dur_ticks)
+            st_c[idx] := timedOut
+            st_ticks[idx] := endCt - startCt
+            st_ran[idx] := bRan
+        lo, hi := readPair()
+        publish(lo, hi)
+
+PRI sampleLoop(passes, pLog) : startHi, startLo, endLo, count, over | last, hi, lo
+' The sampler. Reads the upper long on every pass, for `passes` passes of PASS_CLOCKS each, and on a change
+' reads GETCT at once and logs (lower, upper) to the hub at pLog, up to SMP_LOG_ENTRIES entries,
+' counting the rest in over. Nothing but the pass runs between two reads when the upper long has
+' not moved.
+'
+' @param passes - Passes to run, at least 1
+' @param pLog - Hub address of the log
+' @returns startHi - The upper long read first
+' @returns startLo - The lower long read with it
+' @returns endLo - The lower long as the passes ended
+' @returns count - Changes logged
+' @returns over - Changes that did not fit
+' @local last - The upper long last seen
+' @local hi - The upper long just read
+' @local lo - The lower long read on a change
+
+    count := 0
+    over := 0
+    org
+            getct   last wc
+            getct   startLo
+            mov     startHi, last
+.pass       getct   hi wc
+            cmp     hi, last wz
+    if_nz   jmp     #.change
+.next       djnz    passes, #.pass
+            getct   endLo
+            jmp     #.fin
+.change     getct   lo
+            mov     last, hi
+            cmp     count, #SMP_LOG_ENTRIES wc
+    if_nc   add     over, #1
+    if_c    wrlong  lo, pLog
+    if_c    add     pLog, #4
+    if_c    wrlong  hi, pLog
+    if_c    add     pLog, #4
+    if_c    add     count, #1
+            jmp     #.next
+.fin        nop
+    end
+
+PRI runSample() | toRoll, passes, lo, hi, startHi, startLo, endLo, count, over
+' CMD_SAMPLE: run the sampler so that it ends SMP_MARGIN_MS after the next rollover, publish its
+' results, then read the pair and publish it.
+'
+' @local toRoll - Clocks to the next rollover
+' @local passes - Passes to run
+' @local lo - The final reading's lower long
+' @local hi - Its upper long
+' @local startHi - The sampler's first upper long
+' @local startLo - Its first lower long
+' @local endLo - The lower long as it ended
+' @local count - Changes logged
+' @local over - Changes that did not fit
+
+    toRoll := 0 - getct()
+    passes := toRoll +/ PASS_CLOCKS + margin_ticks +/ PASS_CLOCKS
+    smp_n := passes
+    startHi, startLo, endLo, count, over := sampleLoop(passes, @smp_log)
+    smp_start_hi := startHi
+    smp_start_lo := startLo
+    smp_end_lo := endLo
+    smp_over := over
+    smp_count := count
+    lo, hi := readPair()
+    publish(lo, hi)
+
+' ---------------------------------------------------------------------------------------------
+' The probe body (cog 1): mailbox and waits
+' ---------------------------------------------------------------------------------------------
+
+PRI prepareMailbox()
+' Clear the answers of the last command, with the probe cog idle.
+
+    m_cmd := 0
+    m_done := 0
+    rd_seq := 0
+    smp_count := 0
+    smp_over := 0
+
+PRI postCommand(cmd, kind, count, leadTicks, durTicks)
+' Post a command to the running probe cog: arguments first, the command last.
+'
+' @param cmd - The command
+' @param kind - STALL_WAITATN or STALL_WAITX
+' @param count - Rollovers or stalls
+' @param leadTicks - A stall's lead in clocks
+' @param durTicks - A stall's length in clocks
+
+    prepareMailbox()
+    m_kind := kind
+    m_count := count
+    m_lead_ticks := leadTicks
+    m_dur_ticks := durTicks
+    m_cmd := cmd
+
+PRI startProbeCog(firstCmd) : bUp | cogNum
+' Start the probe cog on cog 4 by an explicit COGSPIN, behind the free-cog guard, with its first
+' command already in the mailbox.
+'
+' @param firstCmd - The command the probe cog finds when it starts
+' @returns bUp - TRUE when cog 4 started
+' @local cogNum - COGSPIN's result
+
+    bUp := false
+    probe_up := 0
+    prepareMailbox()
+    m_count := 0
+    m_cmd := firstCmd
+    if utils.cogFreeForLaunch(PROBE_COG, @"probe cog")
+        cogNum := cogspin(PROBE_COG, probeBody(), @probe_stack)
+        bUp := (cogNum == PROBE_COG)
+    if bUp
+        probe_up := 1
+
+PRI stopProbeCog() | startCt, slices
+' Tell the probe cog to leave and wait, bounded, for it to stop, then stop it if it has not. Safe
+' when it never ran.
+'
+' @local startCt - Start of the current slice
+' @local slices - Slices passed
+
+    if cogchk(PROBE_COG) == 0
+        probe_up := 0
+        return
+    m_cmd := CMD_EXIT
+    startCt := getct()
+    slices := 0
+    repeat
+        if cogchk(PROBE_COG) == 0
+            quit
+        if slicePassed(@startCt)
+            slices++
+            if slices > 1
+                quit
+    if cogchk(PROBE_COG) <> 0
+        cogstop(PROBE_COG)
+    probe_up := 0
+
+PRI beat(pWhat, slices)
+' Say that a long wait is still going, every HEARTBEAT_SLICES.
+'
+' @param pWhat - Pointer to what is being waited for
+' @param slices - Slices waited so far
+
+    if slices // HEARTBEAT_SLICES == 0
+        debug("  waiting for ", zstr_(pWhat), ": ", udec_(slices), " s")
+
+PRI waitCounter(pCounter, target, pWhat, maxSlices) : bOk | t0, slices
+' Wait, bounded, until LONG[pCounter] reaches target. Polls without sleeping, so a reading is
+' taken at once.
+'
+' @param pCounter - Address of the counter
+' @param target - The value to reach
+' @param pWhat - Pointer to what is waited for, for the heartbeat
+' @param maxSlices - The bound, in slices
+' @returns bOk - TRUE when the counter reached the target
+' @local t0 - Start of the current slice
+' @local slices - Slices passed
+
+    bOk := false
+    t0 := getct()
+    slices := 0
+    repeat
+        if LONG[pCounter] >= target
+            bOk := true
+            quit
+        if slicePassed(@t0)
+            slices++
+            beat(pWhat, slices)
+            if slices > maxSlices
+                quit
+
+PRI waitLead(minHi, leadMs, pWhat, maxSlices) : bOk | lo, hi, toRoll, t0, slices, leadTicks, floorTicks
+' Wait, bounded, until the true upper long (read here, in group 0-3) has reached minHi and the next
+' rollover is between START_FLOOR_MS and leadMs away.
+'
+' @param minHi - The upper long to have reached
+' @param leadMs - The latest time before the rollover, in ms
+' @param pWhat - Pointer to what is waited for, for the heartbeat
+' @param maxSlices - The bound, in slices
+' @returns bOk - TRUE when the point was reached
+' @local lo - The lower long read
+' @local hi - The upper long read
+' @local toRoll - Clocks to the next rollover
+' @local t0 - Start of the current slice
+' @local slices - Slices passed
+' @local leadTicks - leadMs in clocks
+' @local floorTicks - START_FLOOR_MS in clocks
+
+    bOk := false
+    leadTicks := leadMs * ticks_per_ms
+    floorTicks := START_FLOOR_MS * ticks_per_ms
+    t0 := getct()
+    slices := 0
+    repeat
+        lo, hi := readPair()
+        toRoll := 0 - lo
+        if hi +>= minHi AND toRoll +<= leadTicks AND toRoll +>= floorTicks
+            bOk := true
+            quit
+        waitms(WAIT_POLL_MS)
+        if slicePassed(@t0)
+            slices++
+            beat(pWhat, slices)
+            if slices > maxSlices
+                quit
+
+PRI reportReading(pTag, idx, lo4, hi4, refLo, refHi, bAfter) : lag | expected
+' Print one reading of the probe cog beside the reference and return its lag.
+'
+' @param pTag - Pointer to the phase's tag
+' @param idx - The reading's index in its phase
+' @param lo4 - The probe cog's lower long
+' @param hi4 - Its upper long
+' @param refLo - The reference's lower long
+' @param refHi - Its upper long
+' @param bAfter - TRUE when the reference was read after the probe cog's reading, FALSE before
+' @returns lag - The expected upper long less the probe cog's, in whole rollovers
+' @local expected - The true upper long at the probe cog's lower long
+
+    expected := refHi
+    if bAfter
+        if refLo +< lo4
+            expected--
+    else
+        if lo4 +< refLo
+            expected++
+    lag := expected - hi4
+    debug("  ", zstr_(pTag), " reading ", udec_(idx), ": cog 4 upper ", udec_(hi4), " lower ", uhex_long_(lo4), " | reference upper ", udec_(refHi), " lower ", uhex_long_(refLo), " | expected upper ", udec_(expected), " | lag ", sdec_(lag))
+
+PRI sampleWindow(pTag, bLaunch) : bUp, bWindow, bReads, bLog, startLag, endLag | refLo, refHi, lo1, hi1, trueAfter, entry, entryLo, entryHi
+' One sampler window judged: take the reference, start the probe cog with the sampler (bLaunch) or
+' post it to the running one, wait for it, read the reference again, and judge the start, the log
+' and the end. The counters f3_windows and f3_ok take the window when it was valid.
+'
+' @param pTag - Pointer to the phase's tag
+' @param bLaunch - TRUE to start the probe cog with the sampler as its first command
+' @returns bUp - TRUE when the probe cog was running to take the command
+' @returns bWindow - TRUE when the loop ended in its window after the rollover and began stale
+' @returns bReads - TRUE when the end reading was taken
+' @returns bLog - TRUE when the log was one change, at the rollover, to the true value
+' @returns startLag - The lag of the sampler's first pair
+' @returns endLag - The lag of the reading after the window
+' @local refLo - The reference's lower long, read before the command
+' @local refHi - Its upper long
+' @local lo1 - The reference's lower long, read after the end reading
+' @local hi1 - Its upper long
+' @local trueAfter - The true upper long after the closing rollover
+' @local entry - The log entry printed
+' @local entryLo - Its lower long
+' @local entryHi - Its upper long
+
+    bUp := false
+    bWindow := false
+    bReads := false
+    bLog := false
+    startLag := 0
+    endLag := 0
+
+    refLo, refHi := readPair()
+    if (0 - refLo) +< SMP_MIN_LEAD_MS * ticks_per_ms
+        debug("  ", zstr_(pTag), " sampler: the rollover is under ", udec_(SMP_MIN_LEAD_MS), " ms away, window not run")
+        return
+    trueAfter := refHi + 1
+    debug("  ", zstr_(pTag), " sampler: reference upper ", udec_(refHi), " lower ", uhex_long_(refLo), "; the true upper long after the closing rollover is ", udec_(trueAfter))
+
+    if bLaunch
+        bUp := startProbeCog(CMD_SAMPLE)
+    elseif probe_up <> 0
+        postCommand(CMD_SAMPLE, 0, 0, 0, 0)
+        bUp := true
+    ifnot bUp
+        debug("  ", zstr_(pTag), " sampler: the probe cog is not running")
+        return
+
+    bReads := waitCounter(@rd_seq, 1, pTag, READING_WAIT_SLICES)
+    lo1, hi1 := readPair()
+    ifnot bReads
+        debug("  ", zstr_(pTag), " sampler: the probe cog gave no end reading in time")
+        return
+    waitCounter(@m_done, CMD_SAMPLE, pTag, DONE_WAIT_SLICES)
+
+    startLag := reportReading(pTag, 0, smp_start_lo, smp_start_hi, refLo, refHi, false)
+    endLag := reportReading(pTag, 1, rd_lo[0], rd_hi[0], lo1, hi1, true)
+    debug("  ", zstr_(pTag), " sampler: ", udec_(smp_n), " passes, ended at lower long ", uhex_long_(smp_end_lo), " (", udec_(smp_end_lo +/ ticks_per_us), " us after the rollover); ", udec_(smp_count), " change(s) logged, ", udec_(smp_over), " over the log")
+    repeat entry from 0 to smp_count - 1
+        entryLo := smp_log[entry * 2]
+        entryHi := smp_log[entry * 2 + 1]
+        debug("  ", zstr_(pTag), " change ", udec_(entry), ": at lower long ", udec_(entryLo), " clocks, upper long now ", udec_(entryHi), " (expected ", udec_(trueAfter), ")")
+
+    bWindow := (smp_end_lo +>= SMP_END_MIN_MS * ticks_per_ms) AND (smp_end_lo +<= SMP_END_MAX_MS * ticks_per_ms) AND (startLag > 0)
+    bLog := (smp_count == 1) AND (smp_over == 0)
+    if smp_count >= 1
+        bLog := bLog AND (smp_log[0] +<= SMP_STEP_MAX_CLOCKS) AND (smp_log[1] == trueAfter)
+    if bWindow
+        f3_windows++
+        if bLog AND endLag == 0
+            f3_ok++
+    debug("  ", zstr_(pTag), " sampler log as expected (one change, at the rollover, to the true value): ", zstr_(bLog ? @"yes" : @"no"), "; window valid: ", zstr_(bWindow ? @"yes" : @"no"))
+
+PRI ensureTrue(pTag) : bTrue | lag, refLo, refHi, bUp, bWindow, bReads, bLog, startLag, endLag
+' Read the probe cog and return TRUE when it reads true. When it reads stale, run the sampler once to
+' close the window and read again.
+'
+' @param pTag - Pointer to the phase's tag
+' @returns bTrue - TRUE when the probe cog's last reading showed lag 0
+' @local lag - The reading's lag
+' @local refLo - The reference's lower long
+' @local refHi - Its upper long
+' @local bUp - sampleWindow's result, unused
+' @local bWindow - sampleWindow's result, unused
+' @local bReads - sampleWindow's result, unused
+' @local bLog - sampleWindow's result, unused
+' @local startLag - sampleWindow's result, unused
+' @local endLag - sampleWindow's result, unused
+
+    bTrue := false
+    if probe_up == 0
+        return
+    postCommand(CMD_READ, 0, 0, 0, 0)
+    ifnot waitCounter(@rd_seq, 1, pTag, DONE_WAIT_SLICES)
+        return
+    refLo, refHi := readPair()
+    lag := reportReading(pTag, 0, rd_lo[0], rd_hi[0], refLo, refHi, true)
+    if lag == 0
+        bTrue := true
+        return
+    debug("  ", zstr_(pTag), " the probe cog reads stale before the phase: closing the window first")
+    bUp, bWindow, bReads, bLog, startLag, endLag := sampleWindow(pTag, false)
+    bTrue := (bReads AND endLag == 0)
+
+' ---------------------------------------------------------------------------------------------
+' Phases
+' ---------------------------------------------------------------------------------------------
+
+PRI runQ0() | bOk, bUp, bWindow, bReads, bLog, startLag, endLag
+' Q0. Wait until SETUP_WRAPS rollovers have passed since reset and a rollover is near, start the
+' probe cog, and judge the sampler window.
+'
+' @local bOk - TRUE when the start point was reached
+' @local bUp - TRUE when the probe cog started
+' @local bWindow - TRUE when the window was valid
+' @local bReads - TRUE when the end reading was taken
+' @local bLog - TRUE when the log was as expected
+' @local startLag - The lag of the first reading
+' @local endLag - The lag of the reading after the window
+
+    debug(" ")
+    debug("--- Q0: group 4-7 truly idle; cog 4 started, read at once, sampled through the next rollover, read again ---")
+    bOk := waitLead(SETUP_WRAPS, START_LEAD_MS, @"Q0 start point", SETUP_WAIT_SLICES)
+    ifnot utils.requireSetup(bOk, @"SETUP: Q0 start point reached")
+        debug("Q0 E3 reproduces in this setup: NOT RUN - the start point was not reached")
+        debug("Q0 the stale upper long closes in one step at the rollover, to the true value: NOT RUN - the start point was not reached")
+        return
+
+    bUp, bWindow, bReads, bLog, startLag, endLag := sampleWindow(@"Q0", true)
+    printCogMap(@"after Q0")
+
+    utils.startTest(@"Q0 measurement valid: the probe cog started and the sampler window and both readings were taken")
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubBool(bUp, @"cog 4 started by COGSPIN", true)
+    utils.evaluateSubBool(bReads, @"the end reading was taken", true)
+    utils.evaluateSubBool(bWindow, @"the sampler window ran through the rollover from a stale start", true)
+    utils.showSubTestResults()
+
+    if bUp AND bReads
+        if startLag > 0
+            res_q0_repro := R_CONFIRMED
+        else
+            res_q0_repro := R_REFUTED
+            debug("  Q0 the first reading was true: E3 did not reproduce, so this run proves nothing about the stale upper long")
+        if bWindow
+            if bLog AND endLag == 0
+                res_q0_close := R_CONFIRMED
+            else
+                res_q0_close := R_REFUTED
+    debug("Q0 E3 reproduces in this setup (first lag ", sdec_(startLag), ", expected at least ", udec_(SETUP_WRAPS), "): ", zstr_(verdictText(res_q0_repro)))
+    debug("Q0 the stale upper long closes in one step at the rollover, to the true value (end lag ", sdec_(endLag), "): ", zstr_(verdictText(res_q0_close)))
+
+PRI runQ1() | idx, lag, refLo, refHi, got, bAllTrue
+' Q1. The probe cog executes a GETCT loop through BUSY_ROLLOVERS rollovers and reads after each.
+'
+' @local idx - The reading's index
+' @local lag - The reading's lag
+' @local refLo - The reference's lower long
+' @local refHi - Its upper long
+' @local got - Readings taken
+' @local bAllTrue - TRUE while every reading had lag 0
+
+    debug(" ")
+    debug("--- Q1: the control. Cog 4 executes a GETCT loop through ", udec_(BUSY_ROLLOVERS), " rollovers and reads after each ---")
+    if probe_up == 0
+        debug("Q1 an executing cog keeps its group true: NOT RUN - the probe cog is not running")
+        return
+    got := 0
+    bAllTrue := true
+    postCommand(CMD_BUSY, 0, BUSY_ROLLOVERS, 0, 0)
+    repeat idx from 0 to BUSY_ROLLOVERS - 1
+        ifnot waitCounter(@rd_seq, idx + 1, @"Q1 rollover", READING_WAIT_SLICES)
+            quit
+        refLo, refHi := readPair()
+        lag := reportReading(@"Q1", idx, rd_lo[idx], rd_hi[idx], refLo, refHi, true)
+        got++
+        if lag <> 0
+            bAllTrue := false
+    waitCounter(@m_done, CMD_BUSY, @"Q1", DONE_WAIT_SLICES)
+
+    utils.startTest(@"Q1 measurement valid: a reading was taken after each rollover")
+    utils.setCheckCountPerTest(1)
+    utils.evaluateSubValue(got, @"readings taken", BUSY_ROLLOVERS)
+    utils.showSubTestResults()
+
+    if got == BUSY_ROLLOVERS
+        if bAllTrue
+            res_q1 := R_CONFIRMED
+        else
+            res_q1 := R_REFUTED
+    debug("Q1 an executing cog keeps its group true (lag 0 at each of ", udec_(BUSY_ROLLOVERS), " rollovers): ", zstr_(verdictText(res_q1)))
+
+PRI runStallPhase(pTag, kind, count, leadMs, durMs) : code | idx, lag, lastLag, refLo, refHi, got, bAnyLag, bValid, bThis, durTicks, lowTicks, highTicks, bUp, bWindow, bReads, bLog, startLag, endLag
+' A stall phase: make sure the probe cog reads true, post count stalls across a rollover, take a
+' reading after each, and if the last reading shows a lag, run the sampler to close the window.
+'
+' @param pTag - Pointer to the phase's tag
+' @param kind - STALL_WAITATN or STALL_WAITX
+' @param count - Stalls to make, one per rollover
+' @param leadMs - How long before the rollover each begins, in ms
+' @param durMs - How long each lasts, in ms
+' @returns code - R_CONFIRMED when every reading had lag 0, R_REFUTED when any had a lag, R_NOT_RUN otherwise
+' @local idx - The reading's index
+' @local lag - The reading's lag
+' @local lastLag - The last reading's lag
+' @local refLo - The reference's lower long
+' @local refHi - Its upper long
+' @local got - Readings taken
+' @local bAnyLag - TRUE when any reading had a lag
+' @local bValid - TRUE while every stall began at its lead and lasted its length
+' @local bThis - TRUE when this stall was valid
+' @local durTicks - The stall's length in clocks
+' @local lowTicks - The shortest accepted measured length
+' @local highTicks - The longest accepted
+' @local bUp - sampleWindow's result, unused
+' @local bWindow - sampleWindow's result, unused
+' @local bReads - sampleWindow's result, unused
+' @local bLog - sampleWindow's result, unused
+' @local startLag - sampleWindow's result, unused
+' @local endLag - sampleWindow's result, unused
+
+    code := R_NOT_RUN
+    debug(" ")
+    debug("--- ", zstr_(pTag), ": ", udec_(count), " stall(s) of ", udec_(durMs), " ms from ", udec_(leadMs), " ms before a rollover, a reading after each ---")
+    ifnot ensureTrue(pTag)
+        debug(zstr_(pTag), " a stalled cog keeps its group true: NOT RUN - the probe cog did not read true before the phase")
+        utils.startTest(@"stall phase starts from a true probe cog")
+        utils.recordNotRun(@"the probe cog did not read true before the phase")
+        return
+
+    durTicks := durMs * ticks_per_ms
+    lowTicks := durTicks - STALL_ACCEPT_LOW_MS * ticks_per_ms
+    highTicks := durTicks + STALL_ACCEPT_HIGH_MS * ticks_per_ms
+    got := 0
+    bAnyLag := false
+    bValid := true
+    lastLag := 0
+    postCommand(CMD_STALL, kind, count, leadMs * ticks_per_ms, durTicks)
+    repeat idx from 0 to count - 1
+        ifnot waitCounter(@rd_seq, idx + 1, pTag, READING_WAIT_SLICES)
+            bValid := false
+            quit
+        refLo, refHi := readPair()
+        lag := reportReading(pTag, idx, rd_lo[idx], rd_hi[idx], refLo, refHi, true)
+        got++
+        bThis := (st_gate[idx] == 1) AND (st_ran[idx] == 1) AND (st_ticks[idx] +>= lowTicks) AND (st_ticks[idx] +<= highTicks)
+        if kind == STALL_WAITATN
+            bThis := bThis AND (st_c[idx] == 1)
+        debug("  ", zstr_(pTag), " stall ", udec_(idx), ": began in its window ", udec_(st_gate[idx]), ", ran ", udec_(st_ran[idx]), ", C=", udec_(st_c[idx]), ", lasted ", udec_(st_ticks[idx] +/ ticks_per_us), " us (", udec_(st_ticks[idx]), " clocks), valid ", zstr_(bThis ? @"yes" : @"no"))
+        ifnot bThis
+            bValid := false
+        if lag <> 0
+            bAnyLag := true
+        lastLag := lag
+    waitCounter(@m_done, CMD_STALL, pTag, DONE_WAIT_SLICES)
+
+    utils.startTest(@"stall phase measurement valid: every stall began at its lead and lasted its length, and every reading was taken")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(got, @"readings taken", count)
+    utils.evaluateSubBool(bValid, @"every stall began in its window and lasted its length", true)
+    utils.showSubTestResults()
+
+    if got == count AND bValid
+        if bAnyLag
+            code := R_REFUTED
+        else
+            code := R_CONFIRMED
+    debug(zstr_(pTag), " a stalled cog keeps its group true (lag 0 at every rollover): ", zstr_(verdictText(code)))
+
+    if lastLag <> 0 AND got == count
+        debug("  ", zstr_(pTag), " the last reading was stale: the sampler runs from here through the next rollover")
+        bUp, bWindow, bReads, bLog, startLag, endLag := sampleWindow(pTag, false)
+        debug(zstr_(pTag), " sampler: the group closed to lag 0 after the window (end lag ", sdec_(endLag), "): ", zstr_(bReads AND endLag == 0 ? @"yes" : @"no"))
+        utils.startTest(@"stall phase sampler measurement valid: the window ran and the end reading was taken")
+        utils.setCheckCountPerTest(2)
+        utils.evaluateSubBool(bUp, @"the probe cog took the sampler", true)
+        utils.evaluateSubBool(bReads AND bWindow, @"the window ran through the rollover and the end reading was taken", true)
+        utils.showSubTestResults()
+
+PRI runQ5() | bOk, bUp, bWindow, bReads, bLog, startLag, endLag, lo, hi
+' Q5. Stop the probe cog for STOP_ROLLOVERS rollovers, start it again, and judge the sampler window.
+'
+' @local bOk - TRUE when the restart point was reached
+' @local bUp - TRUE when the probe cog started
+' @local bWindow - TRUE when the window was valid
+' @local bReads - TRUE when the end reading was taken
+' @local bLog - TRUE when the log was as expected
+' @local startLag - The lag of the first reading
+' @local endLag - The lag of the reading after the window
+' @local lo - The upper long's reading after the stop: its lower long
+' @local hi - and its upper long
+
+    debug(" ")
+    debug("--- Q5: group 4-7 idle again. Cog 4 stopped for ", udec_(STOP_ROLLOVERS), " rollovers, started again, read, sampled, read ---")
+    stopProbeCog()
+    lo, hi := readPair()
+    debug("  cog 4 stopped with the true upper long at ", udec_(hi), "; started again once it reaches ", udec_(hi + STOP_ROLLOVERS))
+    bOk := waitLead(hi + STOP_ROLLOVERS, START_LEAD_MS, @"Q5 restart point", STOP_WAIT_SLICES)
+    ifnot utils.requireSetup(bOk, @"SETUP: Q5 restart point reached")
+        debug("Q5 E3 reproduces again at a second lag: NOT RUN - the restart point was not reached")
+        debug("Q5 the stale upper long closes in one step at the rollover, to the true value: NOT RUN - the restart point was not reached")
+        return
+
+    bUp, bWindow, bReads, bLog, startLag, endLag := sampleWindow(@"Q5", true)
+    printCogMap(@"after Q5")
+
+    utils.startTest(@"Q5 measurement valid: the probe cog started again and the sampler window and both readings were taken")
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubBool(bUp, @"cog 4 started again by COGSPIN", true)
+    utils.evaluateSubBool(bReads, @"the end reading was taken", true)
+    utils.evaluateSubBool(bWindow, @"the sampler window ran through the rollover from a stale start", true)
+    utils.showSubTestResults()
+
+    if bUp AND bReads
+        if startLag >= STOP_ROLLOVERS
+            res_q5_repro := R_CONFIRMED
+        else
+            res_q5_repro := R_REFUTED
+        if bWindow
+            if bLog AND endLag == 0
+                res_q5_close := R_CONFIRMED
+            else
+                res_q5_close := R_REFUTED
+    debug("Q5 E3 reproduces again at a second lag (first lag ", sdec_(startLag), ", expected ", udec_(STOP_ROLLOVERS), "): ", zstr_(verdictText(res_q5_repro)))
+    debug("Q5 the stale upper long closes in one step at the rollover, to the true value (end lag ", sdec_(endLag), "): ", zstr_(verdictText(res_q5_close)))
+
+PRI printSummary() | f4Code, f3Code
+' Print what each outcome decides: the stalled-cog question (F4) and the single-step question (F3 (b)).
+'
+' @local f4Code - The stalled-cog verdict over Q2, Q3 and Q4
+' @local f3Code - The single-step verdict over every sampler window
+
+    debug(" ")
+    debug("--- Summary ---")
+    if res_q2 == R_REFUTED OR res_q3 == R_REFUTED OR res_q4 == R_REFUTED
+        f4Code := R_REFUTED
+    elseif res_q2 == R_CONFIRMED AND res_q3 == R_CONFIRMED AND res_q4 == R_CONFIRMED
+        f4Code := R_CONFIRMED
+    else
+        f4Code := R_NOT_RUN
+    debug("Q2 WAITATN across a rollover keeps the group true: ", zstr_(verdictText(res_q2)))
+    debug("Q3 WAITX across a rollover keeps the group true: ", zstr_(verdictText(res_q3)))
+    debug("Q4 the 1 s idle wait across a rollover keeps the group true: ", zstr_(verdictText(res_q4)))
+    debug("F4 a stalled cog keeps its group true (Q2, Q3 and Q4 all at lag 0): ", zstr_(verdictText(f4Code)))
+
+    if f3_windows == 0
+        f3Code := R_NOT_RUN
+    elseif f3_ok == f3_windows
+        f3Code := R_CONFIRMED
+    else
+        f3Code := R_REFUTED
+    debug("  sampler windows judged ", udec_(f3_windows), ", as expected ", udec_(f3_ok))
+    debug("F3 (b) a stale upper long changes only at the closing rollover, in one step, to the true value: ", zstr_(verdictText(f3Code)))
+    printCogMap(@"at the end")
+    debug("  cogs 5-7 were never started: ", zstr_(groupBRunning() == 0 ? @"yes" : @"no"))
+
+' ---------------------------------------------------------------------------------------------
+' Housekeeping
+' ---------------------------------------------------------------------------------------------
+
+PRI verdictText(code) : pText
+' Say a verdict code in words.
+'
+' @param code - R_NOT_RUN, R_CONFIRMED or R_REFUTED
+' @returns pText - Pointer to the words
+
+    case code
+        R_CONFIRMED: pText := @"CONFIRMED"
+        R_REFUTED:   pText := @"REFUTED"
+        other:       pText := @"NOT RUN"
+
+PRI groupBRunning() : nRunning | cogNum
+' Count the cogs of 4-7 that read running.
+'
+' @returns nRunning - How many
+' @local cogNum - The cog being read
+
+    nRunning := 0
+    repeat cogNum from FIRST_COG_OF_GROUP_B to LAST_COG
+        if cogchk(cogNum) <> 0
+            nRunning++
+
+PRI printCogMap(pWhen) | cogNum
+' Print which cogs are running: one character per cog, 1 for running and . for stopped.
+'
+' @param pWhen - Pointer to when this is read, for the line
+' @local cogNum - The cog being read
+
+    repeat cogNum from 0 to LAST_COG
+        cog_map_text[cogNum] := cogchk(cogNum) <> 0 ? "1" : "."
+    cog_map_text[LAST_COG + 1] := 0
+    debug("  cogs 0..7 running ", zstr_(pWhen), ": ", zstr_(@cog_map_text))
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}
