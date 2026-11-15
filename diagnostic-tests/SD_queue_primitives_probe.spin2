@@ -1,0 +1,713 @@
+'' =================================================================================================
+''
+''   File....... SD_queue_primitives_probe.spin2
+''   Purpose.... Measure three silicon behaviours without the driver and without a card: whether
+''               COGINIT over a running cog that holds a lock releases the lock (P5), whether a
+''               SETQ + WAITATN WC pair times out, returns early on an attention and returns at once
+''               on a deadline already past (P10), and whether a restart clears a stale attention
+''               flag (P8)
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''
+'' =================================================================================================
+''
+''     cd tools && ./run_test.sh ../diagnostic-tests/SD_queue_primitives_probe.spin2 -t 120
+''
+'' NO DRIVER AND NO CARD. The program declares no driver object and touches no pin but the debug
+'' link. Every result is data printed as a verdict line; the scored tests say only that each
+'' measurement was valid (the holder was seen holding, the pinger fired, the cog launched).
+''
+'' COG MAP
+''     cog 0   observer: launches the probe body, watches it, prints the totals
+''     cog 1   probe body: runs every probe and prints
+''     cog 2   lock holder, then (P5) the image COGINIT puts over it
+''     cog 3   attention pinger (P10b), then the attention target (P8)
+''     cog 4   waiter in the idle group of four (P10d)
+''
+'' P5 -- DOES COGINIT OVER A RUNNING HOLDER RELEASE ITS LOCK? The probe body takes a lock with
+'' LOCKNEW. The holder on cog 2 LOCKTRYs it and spins. The probe body reads LOCKCHK, which is safe
+'' here because it never holds the lock (LOCKCHK is `lockrel x wc` and RELEASES a lock its caller
+'' holds). Then COGSPIN(2, ...) restarts cog 2 with an image that never touches the lock, and the
+'' probe body reads LOCKCHK at once and again 10 ms later. The control repeats the sequence with
+'' COGSTOP(2) in place of the restart. The raw LOCKCHK values are printed: bit 31 is the state,
+'' bits 3:0 the owner field, which is stale on a free lock.
+''
+'' P10 -- DOES SETQ + WAITATN WC STALL WITH A TIMEOUT? An inline PASM method arms a deadline with
+'' SETQ and waits. (a) no attention: times out after about 1 ms with C=1. (b) a COGATN from the
+'' pinger cog 0.3 ms after the wait starts, deadline 5 ms: returns after about 0.3 ms with C=0 and
+'' leaves the flag clear. (c) a deadline 1 ms in the past: returns at once. (d) the same wait as
+'' (a) on a cog started by explicit id in the group of four cogs 4-7, once those four cogs have
+'' read stopped at every 10 ms sample for IDLE_PROOF_MS. Cog 0 keeps cogs 0-3 running, so only
+'' cogs 4-7 can be such a group. Every pause of the probe samples cogs 4-7, so the proof
+'' accumulates while P5, P8 and (a)-(c) run; if cogs 4-7 are not proven idle within
+'' IDLE_GIVEUP_MS, (d) is reported NOT RUN.
+''
+'' P8 -- IS A STALE ATTENTION FLAG CLEARED WHEN A COG IS RESTARTED ON ITS ID? A target on cog 3
+'' that never polls receives a COGATN, a poll on it proves the strobe set the flag (control), a
+'' second COGATN is left unpolled, and COGSPIN(3, ...) restarts the cog. The new image polls
+'' first thing. A third COGATN and a poll prove the restarted image can see a flag.
+''
+'' RUN TIME. About 27 s, almost all of it the idle-group proof; at most about 45 s.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' Per-cog debug-INTERRUPT enable, one bit per cog. The printing cogs are the observer
+     ' (cog 0) and the probe body (cog 1). The holder, pinger, target and waiter never print.
+     DEBUG_COGS      = %0000_0011
+
+     SUITE_STACK_LONGS  = 1024
+     HELPER_STACK_LONGS = 64                    ' the helper bodies call at most the inline PASM method
+
+     HOLDER_COG          = 2                    ' P5: the lock holder, and what is started over it
+     HELPER_COG          = 3                    ' P10b: the pinger; P8: the attention target
+     GROUP_B_COG         = 4                    ' P10d: the waiter, in cogs 4-7
+     FIRST_COG_OF_GROUP_B = 4
+     LAST_COG            = 7
+
+     ' Timing, in ms unless named otherwise
+     SAMPLE_STEP_MS      = 10                   ' the idle-group sampling interval
+     MAX_SAMPLE_GAP_MS   = 250                  ' a longer gap between samples restarts the idle proof
+     IDLE_PROOF_MS       = 25_000               ' cogs 4-7 must read stopped at every sample this long
+     IDLE_GIVEUP_MS      = 40_000               ' the wait for the proof gives up after this long
+     HEARTBEAT_MS        = 5_000                ' a waiting probe says so this often
+     ANSWER_MS           = 1_000                ' how long a helper cog has to answer
+     SETTLE_MS           = 10                   ' how long after an action a lock is read again
+
+     ' P10 expectations, in microseconds
+     TIMEOUT_A_US        = 1_000                ' the deadline of cases (a) and (d)
+     ACCEPT_A_MIN_US     = 900
+     ACCEPT_A_MAX_US     = 1_500
+     DEADLINE_B_US       = 5_000                ' the deadline of case (b), well after the attention
+     PING_DELAY_US       = 300                  ' when the pinger strikes after it sees the arm
+     ACCEPT_B_MIN_US     = 150
+     ACCEPT_B_MAX_US     = 600
+     PAST_US             = 1_000                ' how far in the past the deadline of case (c) is
+     ACCEPT_C_MAX_US     = 100                  ' "at once"
+
+     US_PER_MS           = 1000
+     US_PER_SECOND       = 1_000_000
+     MS_PER_SECOND       = 1000
+     NO_ANSWER           = 99                   ' a poll the target never answered (a real poll is 0 or -1)
+
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+
+OBJ
+    utils : "isp_rt_utilities"
+
+DAT
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
+' memory, not ours: the sentinel is written one long past the end of the stack.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+    holder_stack    LONG    0[HELPER_STACK_LONGS]
+    spinner_stack   LONG    0[HELPER_STACK_LONGS]
+    helper_stack    LONG    0[HELPER_STACK_LONGS]
+    waiter_stack    LONG    0[HELPER_STACK_LONGS]
+
+    ticks_per_ms    LONG    0                   ' clocks in 1 ms at the running clkfreq
+    ticks_per_us    LONG    0
+
+    ' Idle-group proof, written by the probe body only
+    idle_since_ms   LONG    0                   ' start of the current run of samples that read cogs 4-7 stopped
+    idle_last_ms    LONG    0                   ' time of the last sample
+    idle_seen_mask  LONG    0                   ' bit n set: cog n was ever read running in cogs 4-7
+
+    ' P5 mailbox
+    p5_lock         LONG    -1                  ' the lock under test; -1 until LOCKNEW succeeds
+    holder_has      LONG    0                   ' the holder sets 1 once it holds the lock
+    holder_stop     LONG    0
+    spinner_ran     LONG    0                   ' the image started over the holder sets 1
+
+    ' P10 mailbox
+    pinger_arm      LONG    0
+    pinger_stop     LONG    0
+    pinger_target   LONG    0                   ' the cog the pinger strikes
+    pinger_fired    LONG    0
+    waiter_done     LONG    0
+    waiter_c        LONG    0
+    waiter_ticks    LONG    0
+
+    ' P8 mailbox
+    p8_ready        LONG    0
+    p8_cmd          LONG    0
+    p8_ack          LONG    0
+    p8_polled       LONG    0                   ' the answer to the last command
+    p8_first        LONG    0                   ' what a restarted image's first POLLATN() read
+    p8_first_valid  LONG    0
+
+    cog_map_text    BYTE    0[LAST_COG + 2]     ' one character per cog, then the terminator
+
+PUB go() | suiteCog
+'' Entry point. Cog 0 launches the probe on cog 1 through the cog-map guard, watches it,
+'' reports, and emits END_SESSION. It starts no driver.
+''
+'' @local suiteCog - The cog the probe body was launched on
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)    ' 0: no driver
+
+    utils.ShowTestEndCounts(0, 0)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody()
+' Runs on the launched cog. The done flag is set here so that an early return from the probe
+' still tells the observer it finished. Every cog the probe started is stopped first.
+
+    runProbe()
+    stopHelpers()
+    suite_done := 1
+
+PRI runProbe()
+' Run P5, P8 and P10 in that order. P10 ends with the adoption line.
+
+    debug(" ")
+    debug("==============================================")
+    debug("  Queue primitives probe - P5 lock release, P10 timed WAITATN, P8 attention across restart")
+    debug("==============================================")
+
+    ticks_per_ms := clkfreq / MS_PER_SECOND
+    ticks_per_us := clkfreq / US_PER_SECOND
+    idle_since_ms := getms()
+    idle_last_ms := idle_since_ms
+    idle_seen_mask := 0
+    debug("  clkfreq ", udec_(clkfreq), " Hz, ", udec_(ticks_per_us), " clocks per us, this cog ", udec_(cogid()))
+    printCogMap(@"at the start")
+
+    runP5()
+    runP8()
+    runP10()
+
+' ---------------------------------------------------------------------------------------------
+' Pauses and the idle-group sampler
+' ---------------------------------------------------------------------------------------------
+
+PRI sampleIdleGroup() | nowMs, cogNum
+' Read cogs 4-7 once. A cog read running restarts the idle proof, and so does a gap between
+' samples longer than MAX_SAMPLE_GAP_MS.
+'
+' @local nowMs - getms() now
+' @local cogNum - The cog being read
+
+    nowMs := getms()
+    if nowMs - idle_last_ms > MAX_SAMPLE_GAP_MS
+        idle_since_ms := nowMs
+    idle_last_ms := nowMs
+    repeat cogNum from FIRST_COG_OF_GROUP_B to LAST_COG
+        if cogchk(cogNum) <> 0
+            idle_since_ms := nowMs
+            idle_seen_mask |= 1 << cogNum
+
+PRI pauseMs(durationMs) | startCt, limitTicks
+' Wait durationMs (at most a few seconds) with GETCT differences, sampling the idle group every
+' SAMPLE_STEP_MS. At least one sample is taken.
+'
+' @param durationMs - How long to wait
+' @local startCt - GETCT() at entry
+' @local limitTicks - The wait in clocks
+
+    startCt := getct()
+    limitTicks := ticks_per_ms * durationMs
+    repeat
+        sampleIdleGroup()
+        if (getct() - startCt) +>= limitTicks
+            quit
+        waitms(SAMPLE_STEP_MS)
+
+PRI waitIdleProof() : bProven | beginMs, nextBeatMs
+' Sample cogs 4-7 until they have read stopped for IDLE_PROOF_MS, or IDLE_GIVEUP_MS has passed.
+'
+' @returns bProven - TRUE when the proof is complete
+' @local beginMs - getms() when this wait began
+' @local nextBeatMs - When the next heartbeat line is due
+
+    beginMs := getms()
+    nextBeatMs := beginMs + HEARTBEAT_MS
+    repeat
+        pauseMs(SAMPLE_STEP_MS)
+        if getms() - idle_since_ms >= IDLE_PROOF_MS
+            bProven := true
+            quit
+        if getms() - beginMs > IDLE_GIVEUP_MS
+            bProven := false
+            quit
+        if getms() >= nextBeatMs
+            debug("  waiting for cogs 4-7 to read idle: ", udec_(getms() - idle_since_ms), " of ", udec_(IDLE_PROOF_MS), " ms")
+            nextBeatMs += HEARTBEAT_MS
+
+' ---------------------------------------------------------------------------------------------
+' P5
+' ---------------------------------------------------------------------------------------------
+
+PRI holderBody() | startMs
+' Runs on cog 2. Takes the lock under test and spins until stopped. Returning ends the cog.
+'
+' @local startMs - getms() when the attempts began
+
+    startMs := getms()
+    repeat until locktry(p5_lock)
+        if getms() - startMs > ANSWER_MS
+            return
+    holder_has := 1
+    repeat
+        if holder_stop <> 0
+            quit
+
+PRI spinnerBody()
+' Runs on the image started over the holder. Never touches the lock.
+
+    spinner_ran := 1
+    repeat
+        if holder_stop <> 0
+            quit
+
+PRI runP5() | lockNum, bCoginitOk, bCogstopOk, bReleasedCoginit, bReleasedCogstop
+' P5. Allocate the lock, run the COGINIT case and the COGSTOP control, return the lock.
+'
+' @local lockNum - LOCKNEW's result
+' @local bCoginitOk - TRUE when the COGINIT case was a valid measurement
+' @local bCogstopOk - TRUE when the control was a valid measurement
+' @local bReleasedCoginit - TRUE when the lock was free after the COGINIT
+' @local bReleasedCogstop - TRUE when the lock was free after the COGSTOP
+
+    debug(" ")
+    debug("--- P5: does COGINIT over a running holder release its lock? ---")
+    lockNum := locknew()
+    debug("  LOCKNEW returned ", sdec_(lockNum), " (", uhex_long_(lockNum), "); a negative result is a failure")
+    ifnot utils.requireSetup(lockNum >= 0, @"SETUP: LOCKNEW returns a lock")
+        debug("P5 COGINIT releases the lock: inconclusive - LOCKNEW failed")
+        debug("P5 COGSTOP control releases the lock: inconclusive - LOCKNEW failed")
+        return
+    p5_lock := lockNum
+
+    bCoginitOk, bReleasedCoginit := p5Case(true, @"coginit")
+    pauseMs(SETTLE_MS)
+    bCogstopOk, bReleasedCogstop := p5Case(false, @"cogstop")
+
+    utils.startTest(@"P5 measurement valid: the holder was seen holding before each restart or stop")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubBool(bCoginitOk, @"COGINIT case: holder seen holding, replacement image ran, cog running", true)
+    utils.evaluateSubBool(bCogstopOk, @"COGSTOP control: holder seen holding, cog stopped", true)
+    utils.showSubTestResults()
+
+    lockret(p5_lock)
+    debug("  LOCKRET returned lock ", udec_(p5_lock), " to the pool")
+    p5_lock := -1
+
+PRI p5Case(bCoginit, pName) : bValid, bReleased | rawBefore, rawNow, rawLater, rawEnd, running, bHeld, bRan, bLaunched, startMs, pWhy
+' One P5 case: start the holder, read LOCKCHK, restart or stop cog 2, read LOCKCHK at once and
+' 10 ms later. LOCKCHK is read only here, on a cog that does not hold the lock.
+'
+' @param bCoginit - TRUE to restart cog 2 with COGSPIN, FALSE to stop it with COGSTOP
+' @param pName - Pointer to the case name, for the lines
+' @returns bValid - TRUE when the holder was seen holding and the action took effect
+' @returns bReleased - TRUE when the lock read free 10 ms after the action
+' @local rawBefore - LOCKCHK with the holder running
+' @local rawNow - LOCKCHK straight after the action
+' @local rawLater - LOCKCHK SETTLE_MS after the action
+' @local rawEnd - LOCKCHK after the final stop of cog 2
+' @local running - COGCHK of cog 2 after the action
+' @local bHeld - TRUE when rawBefore shows the lock held by cog 2
+' @local bRan - TRUE when the replacement image started
+' @local bLaunched - TRUE when the holder launched
+' @local startMs - getms() when the wait for the holder began
+' @local pWhy - Pointer to why the case is inconclusive
+
+    holder_has := 0
+    holder_stop := 0
+    spinner_ran := 0
+    bValid := false
+    bReleased := false
+    bLaunched := false
+    pWhy := 0
+
+    if utils.cogFreeForLaunch(HOLDER_COG, @"P5 lock holder")
+        bLaunched := (cogspin(HOLDER_COG, holderBody(), @holder_stack) == HOLDER_COG)
+    ifnot bLaunched
+        debug("P5 ", zstr_(pName), " the holder did not launch")
+        return
+
+    startMs := getms()
+    repeat until holder_has <> 0 OR getms() - startMs > ANSWER_MS
+        pauseMs(1)
+
+    rawBefore := lockchk(p5_lock)
+    bHeld := (rawBefore < 0) AND ((rawBefore & $F) == HOLDER_COG)
+
+    if bCoginit
+        cogspin(HOLDER_COG, spinnerBody(), @spinner_stack)      ' deliberately over a running cog: no free-cog guard
+    else
+        cogstop(HOLDER_COG)
+    rawNow := lockchk(p5_lock)
+    running := cogchk(HOLDER_COG)
+    pauseMs(SETTLE_MS)
+    rawLater := lockchk(p5_lock)
+    bRan := (spinner_ran <> 0)
+    cogstop(HOLDER_COG)
+    pauseMs(SETTLE_MS)
+    rawEnd := lockchk(p5_lock)
+
+    debug("P5 ", zstr_(pName), " before=", uhex_long_(rawBefore), " ", zstr_(lockText(rawBefore)), ", owner field ", udec_(rawBefore & $F), " (expected $8000_000", udec_(HOLDER_COG), ")")
+    debug("P5 ", zstr_(pName), " after-", zstr_(pName), "=", uhex_long_(rawNow), " ", zstr_(lockText(rawNow)), " running=", sdec_(running), " replacement-image-ran=", udec_(bRan ? 1 : 0))
+    debug("P5 ", zstr_(pName), " after+", udec_(SETTLE_MS), "ms=", uhex_long_(rawLater), " ", zstr_(lockText(rawLater)), "; after-final-stop=", uhex_long_(rawEnd), " ", zstr_(lockText(rawEnd)))
+
+    bReleased := (rawLater >= 0)
+    if NOT bHeld
+        pWhy := @"the holder was not seen holding the lock before the action"
+    elseif bCoginit AND NOT bRan
+        pWhy := @"the replacement image never started"
+    elseif bCoginit AND running == 0
+        pWhy := @"cog 2 was not running after the COGINIT"
+    elseif NOT bCoginit AND running <> 0
+        pWhy := @"cog 2 was still running after the COGSTOP"
+    bValid := (pWhy == 0)
+
+    if bValid
+        debug("P5 ", zstr_(bCoginit ? @"COGINIT" : @"COGSTOP control"), " releases the lock: ", zstr_(bReleased ? @"yes" : @"no"))
+        debug("P5 ", zstr_(bCoginit ? @"COGINIT" : @"COGSTOP control"), " lock free at the first read after the action: ", zstr_(rawNow >= 0 ? @"yes" : @"no"))
+    else
+        debug("P5 ", zstr_(bCoginit ? @"COGINIT" : @"COGSTOP control"), " releases the lock: inconclusive - ", zstr_(pWhy))
+
+PRI lockText(raw) : pText
+' Say what a LOCKCHK value means: bit 31 is the lock's state.
+'
+' @param raw - A LOCKCHK result
+' @returns pText - Pointer to "HELD" or "FREE"
+
+    pText := (raw < 0) ? @"HELD" : @"FREE"
+
+' ---------------------------------------------------------------------------------------------
+' P8
+' ---------------------------------------------------------------------------------------------
+
+PRI p8Body(bFresh)
+' Runs on cog 3 as the attention target. A fresh image (one started over a running cog) reads
+' its attention flag before anything else. It then answers each command with POLLATN().
+'
+' @param bFresh - Non-zero for the image started over the running target
+
+    if bFresh <> 0
+        p8_first := pollatn()
+        p8_first_valid := 1
+    p8_ready := 1
+    repeat
+        if p8_cmd <> 0
+            p8_polled := pollatn()
+            p8_cmd := 0
+            p8_ack := 1
+
+PRI p8Poll() : answer | startMs
+' Ask the target to poll its attention flag and wait, bounded, for the answer.
+'
+' @returns answer - The target's POLLATN() result, or NO_ANSWER
+' @local startMs - getms() when the command was raised
+
+    p8_ack := 0
+    p8_cmd := 1
+    startMs := getms()
+    repeat until p8_ack <> 0 OR getms() - startMs > ANSWER_MS
+        pauseMs(1)
+    answer := (p8_ack <> 0) ? p8_polled : NO_ANSWER
+
+PRI p8WaitReady() : bReady | startMs
+' Wait, bounded, for the target to report ready.
+'
+' @returns bReady - TRUE when it did
+' @local startMs - getms() when the wait began
+
+    startMs := getms()
+    repeat until p8_ready <> 0 OR getms() - startMs > ANSWER_MS
+        pauseMs(1)
+    bReady := (p8_ready <> 0)
+
+PRI runP8() | bFirstUp, bSecondUp, controlPoll, restartedPoll, afterPoll
+' P8. See the file header for the sequence.
+'
+' @local bFirstUp - TRUE when the first target image reported ready
+' @local bSecondUp - TRUE when the restarted image reported ready
+' @local controlPoll - POLLATN() of the running target after a COGATN
+' @local restartedPoll - What the restarted image read first
+' @local afterPoll - POLLATN() of the restarted image after a COGATN
+
+    debug(" ")
+    debug("--- P8: is a stale attention flag cleared when a cog is restarted on its id? ---")
+    p8_ready := 0
+    p8_cmd := 0
+    p8_first_valid := 0
+    bFirstUp := false
+    if utils.cogFreeForLaunch(HELPER_COG, @"P8 attention target")
+        cogspin(HELPER_COG, p8Body(0), @helper_stack)
+        bFirstUp := p8WaitReady()
+
+    controlPoll := NO_ANSWER
+    restartedPoll := NO_ANSWER
+    afterPoll := NO_ANSWER
+    bSecondUp := false
+    if bFirstUp
+        cogatn(1 << HELPER_COG)
+        pauseMs(SETTLE_MS)
+        controlPoll := p8Poll()                 ' proves a strobe sets the flag of a running cog
+        cogatn(1 << HELPER_COG)                 ' the stale flag
+        pauseMs(SETTLE_MS)
+        p8_ready := 0
+        cogspin(HELPER_COG, p8Body(1), @helper_stack)           ' deliberately over the running target
+        bSecondUp := p8WaitReady()
+        if bSecondUp AND p8_first_valid <> 0
+            restartedPoll := p8_first
+            cogatn(1 << HELPER_COG)
+            pauseMs(SETTLE_MS)
+            afterPoll := p8Poll()               ' proves the restarted image can see a flag
+    cogstop(HELPER_COG)
+
+    debug("P8 running target, COGATN then POLLATN()=", sdec_(controlPoll), " (expect -1; ", udec_(NO_ANSWER), " means no answer)")
+    debug("P8 restarted image, first POLLATN() after a COGATN left unpolled=", sdec_(restartedPoll), " (-1: flag survived the restart; 0: cleared)")
+    debug("P8 restarted image, COGATN then POLLATN()=", sdec_(afterPoll), " (expect -1)")
+    if controlPoll == -1 AND afterPoll == -1 AND bSecondUp
+        debug("P8 stale flag cleared by restart: ", zstr_(restartedPoll == 0 ? @"yes" : @"no"))
+    else
+        debug("P8 stale flag cleared by restart: inconclusive - the control polls did not both read -1 or the images did not start")
+
+    utils.startTest(@"P8 measurement valid: both control polls saw the flag and the restart image ran")
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubBool(controlPoll == -1, @"running target saw a COGATN", true)
+    utils.evaluateSubBool(bSecondUp, @"restarted image started and read its flag", true)
+    utils.evaluateSubBool(afterPoll == -1, @"restarted image saw a COGATN", true)
+    utils.showSubTestResults()
+
+' ---------------------------------------------------------------------------------------------
+' P10
+' ---------------------------------------------------------------------------------------------
+
+PRI timedWait(deltaTicks) : timedOut, elapsedTicks | startCt, endCt, deadlineCt
+' SETQ a deadline deltaTicks from now and WAITATN WC. A negative delta is a deadline in the past.
+' Inline PASM reaches only the first 16 longs of a method's variables; this one uses six.
+'
+' @param deltaTicks - Clocks from now to the deadline, signed
+' @returns timedOut - 1 when the wait ended by its deadline (C set), 0 when by an attention
+' @returns elapsedTicks - Clocks from before the SETQ to after the WAITATN
+' @local startCt - GETCT before the SETQ
+' @local endCt - GETCT after the WAITATN
+' @local deadlineCt - The SETQ operand
+
+    org
+                getct   startCt
+                mov     deadlineCt, startCt
+                add     deadlineCt, deltaTicks
+                setq    deadlineCt
+                waitatn wc
+                getct   endCt
+                wrc     timedOut
+                mov     elapsedTicks, endCt
+                sub     elapsedTicks, startCt
+    end
+
+PRI pingerBody()
+' Runs on cog 3. When armed, waits PING_DELAY_US and strikes the attention of the target cog.
+
+    repeat
+        if pinger_stop <> 0
+            quit
+        if pinger_arm <> 0
+            pinger_arm := 0
+            waitus(PING_DELAY_US)
+            cogatn(1 << pinger_target)
+            pinger_fired := 1
+
+PRI waiterBody() | timedOut, elapsedTicks
+' Runs on the cog started in group 4-7. Clears its flag, runs the wait of case (a), publishes.
+'
+' @local timedOut - The wait's C result
+' @local elapsedTicks - The wait's length in clocks
+
+    if pollatn()                                        ' drain any stale attention before the wait
+    timedOut, elapsedTicks := timedWait(ticks_per_ms)
+    waiter_c := timedOut
+    waiter_ticks := elapsedTicks
+    waiter_done := 1
+
+PRI runP10() | cResult, ticksResult, usResult, bA, bB, bC, bD, bDRan, bFlagClear, bFired, bProven, startMs, waiterCog, pNotRunWhy
+' P10 cases (a) to (d), then the adoption line.
+'
+' @local cResult - C of the wait just run
+' @local ticksResult - Its length in clocks
+' @local usResult - Its length in microseconds
+' @local bA - TRUE when case (a) matched
+' @local bB - TRUE when case (b) matched
+' @local bC - TRUE when case (c) matched
+' @local bD - TRUE when case (d) matched
+' @local bDRan - TRUE when case (d) ran
+' @local bFlagClear - TRUE when the attention flag read clear after case (b)
+' @local bFired - TRUE when the pinger struck in case (b)
+' @local bProven - TRUE when cogs 4-7 were proven idle
+' @local startMs - getms() when the waiter's answer wait began
+' @local waiterCog - The cog launched for case (d)
+' @local pNotRunWhy - Pointer to why case (d) did not run
+
+    debug(" ")
+    debug("--- P10: does SETQ + WAITATN WC stall with a timeout? ---")
+
+    ' (a) no attention: times out after about 1 ms
+    if pollatn()                                        ' drain any stale attention before the wait
+    cResult, ticksResult := timedWait(ticks_per_ms)
+    usResult := ticksResult +/ ticks_per_us
+    bA := (cResult == 1) AND (usResult >= ACCEPT_A_MIN_US) AND (usResult <= ACCEPT_A_MAX_US)
+    debug("P10a no attention: C=", sdec_(cResult), " elapsed=", udec_(usResult), " us (", udec_(ticksResult), " clocks); expect C=1, about ", udec_(TIMEOUT_A_US), " us, accepted ", udec_(ACCEPT_A_MIN_US), "-", udec_(ACCEPT_A_MAX_US))
+    debug("P10a timeout about 1 ms with C=1: ", zstr_(bA ? @"yes" : @"no"))
+    pauseMs(SETTLE_MS)
+
+    ' (b) an attention 0.3 ms in, deadline 5 ms
+    pinger_stop := 0
+    pinger_arm := 0
+    pinger_fired := 0
+    bB := false
+    bFlagClear := false
+    bFired := false
+    if utils.cogFreeForLaunch(HELPER_COG, @"P10 pinger")
+        cogspin(HELPER_COG, pingerBody(), @helper_stack)
+        pauseMs(SETTLE_MS)
+        if pollatn()                                    ' drain any stale attention before the wait
+        pinger_target := cogid()
+        pinger_arm := 1
+        cResult, ticksResult := timedWait(ticks_per_us * DEADLINE_B_US)
+        pauseMs(SETTLE_MS)
+        usResult := ticksResult +/ ticks_per_us
+        bFired := (pinger_fired <> 0)
+        bFlagClear := (pollatn() == 0)
+        bB := bFired AND (cResult == 0) AND (usResult >= ACCEPT_B_MIN_US) AND (usResult <= ACCEPT_B_MAX_US) AND bFlagClear
+        debug("P10b attention at ", udec_(PING_DELAY_US), " us, deadline ", udec_(DEADLINE_B_US), " us: C=", sdec_(cResult), " elapsed=", udec_(usResult), " us (", udec_(ticksResult), " clocks); pinger fired=", udec_(bFired ? 1 : 0), "; expect C=0, accepted ", udec_(ACCEPT_B_MIN_US), "-", udec_(ACCEPT_B_MAX_US))
+        debug("P10b flag clear afterwards (POLLATN()=0): ", zstr_(bFlagClear ? @"yes" : @"no"))
+        pinger_stop := 1
+        pauseMs(SETTLE_MS)
+        cogstop(HELPER_COG)
+        debug("P10b early COGATN ends the wait with C=0 and leaves the flag clear: ", zstr_(bB ? @"yes" : @"no"))
+    else
+        debug("P10b early COGATN ends the wait with C=0 and leaves the flag clear: inconclusive - the pinger cog was not free")
+
+    ' (c) a deadline 1 ms in the past: returns at once
+    if pollatn()                                        ' drain any stale attention before the wait
+    cResult, ticksResult := timedWait(-(ticks_per_us * PAST_US))
+    usResult := ticksResult +/ ticks_per_us
+    bC := (usResult < ACCEPT_C_MAX_US)
+    debug("P10c deadline ", udec_(PAST_US), " us in the past: C=", sdec_(cResult), " elapsed=", udec_(usResult), " us (", udec_(ticksResult), " clocks); expect at once, under ", udec_(ACCEPT_C_MAX_US), " us (a refuting stall is about 2^32 clocks)")
+    debug("P10c a deadline already past returns at once: ", zstr_(bC ? @"yes" : @"no"))
+    pauseMs(SETTLE_MS)
+
+    ' (d) the case (a) wait on a cog started by explicit id in an idle group of four
+    bDRan := false
+    bD := false
+    pNotRunWhy := 0
+    printCogMap(@"before the idle-group wait")
+    bProven := waitIdleProof()
+    if NOT bProven
+        pNotRunWhy := @"cogs 4-7 were not proven idle (a cog in 4-7 was read running; see the mask above)"
+    else
+        waiter_done := 0
+        if utils.cogFreeForLaunch(GROUP_B_COG, @"P10d waiter in group 4-7")
+            waiterCog := cogspin(GROUP_B_COG, waiterBody(), @waiter_stack)
+            startMs := getms()
+            repeat until waiter_done <> 0 OR getms() - startMs > ANSWER_MS
+                pauseMs(1)
+            if waiter_done <> 0
+                bDRan := true
+            else
+                pNotRunWhy := @"the waiter in group 4-7 never answered"
+        else
+            pNotRunWhy := @"cog 4 was not free to launch on"
+    debug("  idle proof: cogs 4-7 read stopped for ", udec_(getms() - idle_since_ms), " ms; mask of cogs ever read running in 4-7: ", uhex_long_(idle_seen_mask))
+    if bDRan
+        usResult := waiter_ticks +/ ticks_per_us
+        bD := (waiter_c == 1) AND (usResult >= ACCEPT_A_MIN_US) AND (usResult <= ACCEPT_A_MAX_US)
+        debug("P10d cog ", udec_(GROUP_B_COG), " in idle group 4-7, no attention: C=", sdec_(waiter_c), " elapsed=", udec_(usResult), " us (", udec_(waiter_ticks), " clocks); expect the same as P10a")
+        debug("P10d idle group matches P10a: ", zstr_(bD ? @"yes" : @"no"))
+    else
+        debug("P10d idle group matches P10a: NOT RUN - ", zstr_(pNotRunWhy))
+    if cogchk(GROUP_B_COG) <> 0
+        cogstop(GROUP_B_COG)
+
+    ' the adoption line
+    if bA AND bB AND bC AND bDRan AND bD
+        debug("P10 adopt waitAttention (all four confirm): yes")
+    elseif NOT (bA AND bB AND bC) OR (bDRan AND NOT bD)
+        debug("P10 adopt waitAttention (all four confirm): no")
+    else
+        debug("P10 adopt waitAttention (all four confirm): not decided - (a)-(c) confirm and (d) was NOT RUN")
+
+    utils.startTest(@"P10 measurement valid: the pinger fired in (b) and the waiter in (d) answered")
+    utils.setCheckCountPerTest(1)
+    utils.evaluateSubBool(bFired, @"case (b) pinger struck the waiting cog", true)
+    utils.showSubTestResults()
+    utils.startTest(@"P10d idle-group wait in cogs 4-7")
+    if bDRan
+        utils.setCheckCountPerTest(1)
+        utils.evaluateSubBool(waiter_done <> 0, @"the waiter in an idle group answered", true)
+        utils.showSubTestResults()
+    else
+        utils.recordNotRun(pNotRunWhy)
+
+' ---------------------------------------------------------------------------------------------
+' Housekeeping
+' ---------------------------------------------------------------------------------------------
+
+PRI printCogMap(pWhen) | cogNum
+' Print which cogs are running: one character per cog, 1 for running and . for stopped.
+'
+' @param pWhen - Pointer to when this is read, for the line
+' @local cogNum - The cog being read
+
+    repeat cogNum from 0 to LAST_COG
+        cog_map_text[cogNum] := cogchk(cogNum) <> 0 ? "1" : "."
+    cog_map_text[LAST_COG + 1] := 0
+    debug("  cogs 0..7 running ", zstr_(pWhen), ": ", zstr_(@cog_map_text))
+
+PRI stopHelpers() | cogNum
+' Stop the helper cogs, so the probe leaves no cog running of its own. Safe when none runs.
+'
+' @local cogNum - The cog being stopped
+
+    pinger_stop := 1
+    holder_stop := 1
+    repeat cogNum from HOLDER_COG to GROUP_B_COG
+        if cogchk(cogNum) <> 0
+            cogstop(cogNum)
+    if p5_lock >= 0
+        lockret(p5_lock)
+        p5_lock := -1
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}
