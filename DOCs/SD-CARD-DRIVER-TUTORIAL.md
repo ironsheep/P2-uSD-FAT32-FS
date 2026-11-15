@@ -788,7 +788,16 @@ debug("Free space: ", udec(free_sectors >> 11), " MB")  ' sectors / 2048 = MB
 
 ### Date and Time
 
-The driver maintains an auto-incrementing clock for file timestamps. Call `setDate()` once to seed the clock — the worker cog then advances it automatically using a CT1-based 2-second tick. Files created or modified after `setDate()` receive accurate timestamps without further calls.
+The driver keeps a clock for file timestamps. Call `setDate()` once per driver session, after `start()` or the first `mount()` (and again after every `stop()` and `start()`): from then on the clock keeps time by itself, measured from the P2's system counter, including while the driver is busy with a long command. Files created or modified after `setDate()` receive accurate timestamps without further calls.
+
+What to know about the clock:
+
+- **It belongs to the driver session.** `unmount()` and `mount()` keep it running. `stop()` ends it, and the next session starts at the mount default, 2009-01-27 07:00:00, until `setDate()` is called again. Between a `stop()` and the next `start()`, `getDate()` reads that default.
+- **`setDate()` is a queued command.** It is served in turn with every other cog's commands, and the time it sets is the time of the call, however long it waited. Before `start()` it returns `E_NOT_MOUNTED` and sets nothing; from a cog whose own async operation is outstanding it returns `E_ASYNC_BUSY`.
+- **Two seconds is FAT's storage resolution**, so `getDate()` and the stamps read back even seconds. During a long command, `getDate()` and the stamps the command writes are within about 1.7 s of real time.
+- **The range is 1980–2107.** At 2107-12-31 23:59:58 the clock stops rather than wrapping to 1980.
+- **It is not battery-backed.** A reset loses it, so a program sets it at the start of every session.
+- **Change `clkfreq` only while the driver is idle.** The clock follows a change at its next count; clocks counted while a long command runs across the change are counted at the old rate.
 
 **Setting the Clock:**
 
@@ -805,10 +814,11 @@ PUB setDate(year, month, day, hour, minute, second) : result
 | `minute` | 0-59 | Minute |
 | `second` | 0-59 | Second |
 
-**Returns:** `SUCCESS` (0) or `E_INVALID_PARAM` if any value is out of range.
+**Returns:** `SUCCESS` (0); `E_INVALID_PARAM` if any value is out of range; `E_NOT_MOUNTED` before `start()`; `E_ASYNC_BUSY` from a cog whose own async operation is outstanding. A refusal sets nothing.
 
 ```spin2
-' Seed the clock at startup — it auto-increments from here
+' Set the clock once the driver is running -- it keeps time from here until stop()
+sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
 sd.setDate(2026, 3, 18, 14, 30, 0)
 
 ' All files created after this get accurate timestamps
@@ -822,7 +832,7 @@ sd.closeFileHandle(handle)
 PUB getDate() : year, month, day, hour, minute, second
 ```
 
-Returns the live clock value maintained by the worker cog. If `setDate()` was never called, returns the default timestamp. Seconds are even values only (FAT32 stores seconds / 2).
+Returns the clock: the date and time the next new or changed file is stamped with. Outside a driver session (before the first `start()`, and after `stop()`), and inside one before `mount()` or `setDate()`, it returns the mount default, 2009-01-27 07:00:00. It reads one value the worker writes whole, so the six results always belong to one instant, and it never waits for the worker. Seconds are even values only (FAT32 stores seconds / 2).
 
 ```spin2
 ' Read current driver clock
@@ -1538,8 +1548,8 @@ These methods are always available in the core driver (no feature flags required
 | `setVolumeLabel(label)` | Set volume label |
 | `freeSpace()` | Free sectors on card |
 | `sectorsPerCluster()` | Sectors per cluster (power of 2: 1..128) |
-| `setDate(y,m,d,h,mi,s)` | Set date/time, starts auto-incrementing clock |
-| `getDate()` | Get current clock (returns year, month, day, hour, minute, second) |
+| `setDate(y,m,d,h,mi,s)` | Set the clock for this driver session (a queued command; `E_NOT_MOUNTED` before `start()`); `stop()` ends it |
+| `getDate()` | Get current clock (returns year, month, day, hour, minute, second); the mount default 2009-01-27 07:00:00 outside a session |
 | `getSPIFrequency()` | Current SPI clock in Hz |
 | `getCardMaxSpeed()` | Card's reported max speed in Hz |
 | `getManufacturerID()` | Card manufacturer ID byte |

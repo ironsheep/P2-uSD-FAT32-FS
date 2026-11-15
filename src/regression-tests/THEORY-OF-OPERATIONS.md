@@ -1036,12 +1036,12 @@ Live clock timestamps via setDate/getDate and FAT32 directory entry verification
 
 | Test | What We Verify | Why |
 |------|----------------|-----|
-| setDate creates correct timestamp | Packed FAT date/time in directory entry matches | FIELD-based packing produces correct bit layout |
+| setDate creates correct timestamp | Packed FAT date/time in directory entry matches | The clock's packed stamp has the correct bit layout |
 | Mod timestamp updated on close | WrtDate/WrtTime equal the clock set before the close, not the one at create | Close path writes timestamp to directory entry |
-| Timestamps advance over time | File B later than file A (5s apart) | Live clock ticks at 2-second intervals |
-| Timestamp fields are valid ranges | Year/month/day in plausible ranges | No FIELD overflow or adjacent-field corruption |
-| getDate round-trip matches setDate | All 6 fields match after set+get | Packed FIELD read/write round-trip correct |
-| getDate advances after 5 seconds | Time-of-day increases by >= 2s | Worker cog clock tick runs independently |
+| Timestamps advance over time | File B later than file A (5s apart) | The clock advances in real time (stored in FAT's 2-second units) |
+| Timestamp fields are valid ranges | Year/month/day in plausible ranges | No overflow or adjacent-field corruption in the packed stamp |
+| getDate round-trip matches setDate | All 6 fields match after set+get | The queued setDate and the packed stamp round-trip correctly |
+| getDate advances after 5 seconds | Time-of-day increases by 4 to 6 s | The worker's clock keeps counting between commands |
 
 #### SD_RT_async_tests.spin2
 

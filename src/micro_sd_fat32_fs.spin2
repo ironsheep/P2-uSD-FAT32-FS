@@ -426,10 +426,12 @@ CON ' command codes for worker cog
   CMD_TEST_INVAL_RANGE     = 88                                               ' TEST: Plant one tag in all three sector caches, invalidate a range: param0=tag, param1=first sector, param2=last sector, returns data0=mask of caches cleared
   CMD_TEST_HOLD            = 91                                               ' TEST: Hold the worker: param0=milliseconds, counted in GETCT() differences
   CMD_TEST_SELF_POST       = 92                                               ' TEST: The worker calls its own API: param0=0 calls tellHandle(0), 1 calls driverReady()
+  CMD_TEST_LONG_SCAN       = 93                                               ' TEST: Repeat the free-space FAT scan until param0 milliseconds have passed, returns data0=the last scan's free count
 #endif
 
   CMD_SET_CMD_CRC          = 52                                               ' Send CMD59 (CRC_ON_OFF): param0=1 turns the card's CRC checking on (command CRC-7 AND write-data CRC-16), 0 turns it off
   CMD_STOP                 = 89                                               ' The orderly stop (stop() only): final unmount, CRC restore, card hand-back, the queue closed and drained, the session ended; accepted in every mode
+  CMD_SET_DATE             = 90                                               ' Set the clock (setDate() only): param0=days since 1980-01-01, param1=seconds of the day, param2=the caller's GETCT() at its call; accepted in every mode
 
   CMD_READ_SECTOR_RAW      = 20                                               ' Raw single sector read: param0=sector, param1=buffer ptr (infrastructure - used across multiple feature flags)
 
@@ -928,6 +930,10 @@ CON ' ---- MBR/VBR Structure Constants ----
   PART_TYPE_FAT32_LBA    = $0C                                                ' FAT32 partition type (LBA)
   FAT_EPOCH_YEAR         = 1980                                               ' FAT timestamp base year
   FAT_MAX_YEAR           = 2107                                               ' Last year the 7-bit FAT timestamp year field holds (1980 + 127)
+  MAX_FAT_DAY            = 46_750                                             ' Days from 1980-01-01 to 2107-12-31, the last day a FAT timestamp holds: the clock stops there
+  DATE_DEFAULT_STAMP     = $3A3B_3800                                         ' 2009-01-27 07:00:00 as a packed FAT stamp: the clock outside a session, and in one no date has been set in
+  CLOCK_TICK_MS          = 1_000                                              ' The clock's guard counts the elapsed clocks once this long has passed since the last count
+  CLOCK_GAP_LIMIT_MS     = 2_500                                              ' The longest interval between two clock counts a regression suite accepts (debugClockMaxGapMs())
   EXT_BOOT_SIGNATURE     = $29                                                ' BS_BootSig value that says BS_VolID, BS_VolLab and BS_FilSysType are present
 
 CON ' FSInfo sector signatures
@@ -1431,6 +1437,7 @@ DAT  ' ---- Singleton Control ----
         cog_p0                                  LONG    0[8]                     ' The request's parameters, likewise
         cog_p1                                  LONG    0[8]
         cog_p2                                  LONG    0[8]
+        cog_age_w                               LONG    0[8]                     ' A date request's age while its cog waits: (counter wraps since its GETCT() << 1) | the top bit of the last sample; 0 from before its cog queues
         cog_req                                 LONG    0[8]                     ' Request counter (0..255): its cog advances it under queue_lock, immediately before it queues
         cog_status                              LONG    0[8]                     ' The answer's status: written first
         cog_done                                LONG    0[8]                     ' The answer's counter: written last, equal to cog_req once the request is answered
@@ -1527,12 +1534,26 @@ DAT  ' ---- Singleton Control ----
         test_answer_count                       LONG    0[8]                     ' Per cog: the answers published on the worker
         test_service_log                        LONG    0[SERVICE_LOG_LEN]       ' The cog ids served, oldest overwritten
         test_service_count                      LONG    0                        ' How many have been served since the last clear
-        test_lock_log                           LONG    0[8 * LOCK_LOG_PER_COG * 4]  ' Per cog, a ring of (time, event, number, cog | repeats << 8)
+        test_lock_log                           LONG    0[8 * LOCK_LOG_PER_COG * 4]  ' Per cog, a ring of (sequence, event, number, cog | repeats << 8)
         test_lock_log_next                      LONG    0[8]                     ' Per cog: the next place in its ring
         test_lock_log_used                      LONG    0[8]                     ' Per cog: the places of its ring in use
+        test_lock_log_seq                       LONG    0                        ' The sequence number the next lock-log entry of any cog takes
+        ' Clock hooks and records
+        test_rate_follow_off                    LONG    0                        ' clockRefresh() does not follow a clkfreq change: later clocks are counted at the old rate
+        test_age_stop_cog                       LONG    NO_COG                   ' That cog stops publishing its date request's age ...
+        test_age_stop_clocks                    LONG    0                        ' ... once the request's elapsed count is within this many clocks of a counter wrap
+        test_poll_stall_site                    LONG    0                        ' The card wait (SITE_*) that goes round its loop without clocking the card, once ...
+        test_poll_stall_ms                      LONG    0                        ' ... for this many milliseconds, its deadline extended by as much
+        test_poll_stall_started                 LONG    0                        ' 1 while that stall runs
+        test_poll_stall_t0                      LONG    0                        ' GETMS() at its start
+        test_date_wrap_fixes                    LONG    0                        ' Date requests whose age said the count had wrapped again after the caller's last sample
+        test_date_rem_carries                   LONG    0                        ' Carries of a whole second out of a date request's sub-second lag
+        test_last_lag_secs                      LONG    0                        ' The last date request's lag: whole seconds ...
+        test_last_lag_rem                       LONG    0                        ' ... and the clocks past them
+        test_long_scan_passes                   LONG    0                        ' FAT scans the last CMD_TEST_LONG_SCAN made
 #endif
 
-        ' WORKER LOOP STATE (idle flush + clock tick)
+        ' WORKER LOOP STATE (idle flush)
         idle_timer                              LONG    0                        ' getct() at last command completion
         idle_flush_clocks                       LONG    0                        ' Threshold in clock ticks (set at mount time)
         flush_done                              BYTE    false                    ' TRUE after idle flush completes (reset on next command)
@@ -1556,9 +1577,27 @@ DAT  ' ---- Singleton Control ----
 #ifdef SD_INCLUDE_RAW
         last_raw_sector_count                   LONG    0[8]                     ' Per cog: the sector count the worker reported for that cog's last readSectorsRaw()/writeSectorsRaw() call
 #endif
-        ct_active                               BYTE    0                        ' TRUE when live clock is enabled (set by setDate)
-        ct_last_tick                            LONG    0                        ' getct() at last clock tick
-        ct_tick_clocks                          LONG    0                        ' Clock ticks per 2-second interval (set at mount)
+
+        ' THE CLOCK. The date is kept as a day number since 1980-01-01, the seconds of that day
+        ' and the clocks past the last whole second, and the worker adds to it the clocks that
+        ' pass, read from the lower 32 bits of the system counter (clockRefresh()). Written by
+        ' the worker only, except that a recovery of a session whose worker has stopped clears
+        ' clk_active and resets date_stamp. date_stamp, below, is what directory entries are
+        ' stamped with and what getDate() reads.
+                                                ALIGNL
+        clk_active                              LONG    FALSE                    ' TRUE once this session has a date, from setDate() or the mount default
+        clk_base_day                            LONG    0                        ' Days since 1980-01-01, as of the last count
+        clk_base_sod                            LONG    0                        ' Seconds of that day (0 .. 86_399), as of the last count
+        clk_frac                                LONG    0                        ' Clocks counted past clk_base_sod's whole second (0 .. clk_hz - 1)
+        clk_last_ct                             LONG    0                        ' GETCT() at the last count (the counter's lower long)
+        clk_hz                                  LONG    0                        ' The clkfreq the clocks since clk_last_ct are counted at
+        clk_tick_clocks                         LONG    0                        ' The guard's threshold: CLOCK_TICK_MS in clocks at clk_hz
+        clk_date_day                            LONG    -1                       ' The day clk_date_hi was built for; -1 forces the calendar walk
+        clk_date_hi                             LONG    0                        ' date_stamp's date half (year, month, day) for that day
+#ifdef SD_INCLUDE_DEBUG
+        clk_max_gap                             LONG    0                        ' The longest interval, in clocks, one count has covered since debugClockGapReset(), across sessions (unsigned)
+        clk_gap_overruns                        LONG    0                        ' Counts that covered half a counter wrap or more, since debugClockGapReset()
+#endif
 
         release_timer                           LONG    0                        ' GETCT() at the worker's last idle sweep of stopped cogs and orphan check
         release_scan_clocks                     LONG    0                        ' clkfreq >> RELEASE_SCAN_SHIFT, set when the worker starts and at a clock change
@@ -1732,15 +1771,11 @@ DAT  ' ---- Singleton Control ----
         ' address: 512 * sector does not fit in 32 bits past the card's first 4 GiB.
         entry_sector                            LONG    0                        ' Sector holding the current entry; 0 = no entry (sector 0 is never a directory sector)
         entry_offset                            LONG    0                        ' Byte offset of the current entry within entry_sector
-        date_stamp                              LONG    0                        ' Timestamp for new files (live packed FAT32 date+time)
-
-        ' FIELD pointers into date_stamp (initialized in worker startup)
-        fld_yr                                  LONG    0                        ' ^@date_stamp.[31..25]  Year-1980 (7 bits)
-        fld_mon                                 LONG    0                        ' ^@date_stamp.[24..21]  Month (4 bits)
-        fld_day                                 LONG    0                        ' ^@date_stamp.[20..16]  Day (5 bits)
-        fld_hr                                  LONG    0                        ' ^@date_stamp.[15..11]  Hour (5 bits)
-        fld_min                                 LONG    0                        ' ^@date_stamp.[10..5]   Minute (6 bits)
-        fld_sec                                 LONG    0                        ' ^@date_stamp.[4..0]    Second/2 (5 bits)
+        ' The clock as a packed FAT date and time, the value new and changed directory entries
+        ' are stamped with. Long-aligned and written whole with one LONG store, so a reader on
+        ' any cog sees one complete value, the old or the new.
+                                                ALIGNL
+        date_stamp                              LONG    DATE_DEFAULT_STAMP       ' year - 1980 [31..25], month [24..21], day [20..16], hour [15..11], minute [10..5], seconds / 2 [4..0]
         days_table                              BYTE    31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
         n_sec                                   LONG    0                        ' Current sector number
         n_chain_hops                            LONG    0                        ' Cluster hops taken by readNextSector() since the current walk was started. Every walk that uses n_sec must zero this where it seeds n_sec -- readNextSector() refuses the hop that would take this count past maxDirClusters(), the most clusters a directory may hold, which is what stops a CYCLIC directory chain from spinning forever
@@ -2443,6 +2478,11 @@ PUB stop() : status | me, bAlive, data
 '' THE CALLING COG'S OWN ASYNC OPERATION IS CANCELLED FIRST [SD_INCLUDE_ASYNC]: stop() waits
 '' for it as cancelAsync() does and discards its result (the bytes it moved stay moved).
 ''
+'' THE CLOCK ENDS WITH THE SESSION. After stop(), getDate() reads the mount default,
+'' 2009-01-27 07:00:00, and the next session starts there: call setDate() again after the next
+'' start() or mount(). No worker counts the time between a stop() and the next start(), so the
+'' clock cannot be carried across it.
+''
 '' Safe to ignore the return value if the caller does not care -- Spin2 allows calling a
 '' value-returning method as a bare statement.
 ''
@@ -2656,6 +2696,11 @@ PUB mount(_cs, _mosi, _miso, _sck) : status | data
 ''
 '' A REFUSED MOUNT DESCRIBES NO VOLUME: sectorsPerCluster(), clusterBytes() and the other
 '' geometry getters read 0 after it, as they do before any mount.
+''
+'' THE CLOCK. A mount in a driver session that has no date yet sets the clock to the mount
+'' default, 2009-01-27 07:00:00. A mount in a session whose clock is running (setDate() was
+'' called, or an earlier mount set the default) keeps it running: unmount() and mount() do not
+'' change the date. stop() ends the session and its clock (see setDate()).
 ''
 '' *** KNOWN LIMITATION: a card that is PRESENT but has stopped answering reports
 '' E_NO_CARD (-8), the same as an empty socket. *** The two are not currently
@@ -3855,54 +3900,65 @@ PUB clusterBytes() : bytesPerCluster
 
   bytesPerCluster := sec_per_clus << SECTOR_SHIFT
 
-PUB setDate(year, month, day, hour, minute, second) : status
-'' Set the current date and time for file timestamps.
-'' Starts the auto-incrementing clock (CT1-based, 2-second tick).
+PUB setDate(year, month, day, hour, minute, second) : status | ctRef
+'' Set the driver's clock, the date and time new and changed files are stamped with.
 ''
-'' A date outside what a FAT timestamp holds is refused with E_INVALID_PARAM and leaves the
-'' clock as it was: a year before 1980 or after 2107, and a day the month does not have.
-'' The clock stops at the last instant a FAT timestamp holds, 2107-12-31 23:59:58, rather
-'' than wrapping to 1980.
+'' Call it once per driver session, after start() or the first mount(): the clock then keeps
+'' time by itself, measured from the system counter, including while the driver is busy. It
+'' belongs to the driver session: unmount() and mount() keep it running, stop() ends it, and
+'' the next session starts at the mount default, 2009-01-27 07:00:00, until setDate() is
+'' called again. It is not battery-backed: a reset loses it.
+''
+'' It is a queued command, served in turn with every other cog's commands. The time it sets is
+'' the time of this call: however long it waits behind other commands, the clock is set as if
+'' it had been served at once, exact to the system clock.
+''
+'' A FAT stamp holds seconds in 2-second units, so getDate() and the stamps read back even
+'' seconds. The range is 1980-01-01 to 2107-12-31; the clock stops at the last instant a FAT
+'' stamp holds, 2107-12-31 23:59:58, rather than wrapping to 1980. Change clkfreq only while
+'' the driver is idle: the clock follows a change at its next count, and clocks counted while
+'' a long command is running across the change are counted at the old rate.
 ''
 '' @param year - Year (1980-2107)
 '' @param month - Month (1-12)
-'' @param day - Day (1-31)
+'' @param day - Day (1 to the days in that month)
 '' @param hour - Hour (0-23)
 '' @param minute - Minute (0-59)
 '' @param second - Second (0-59)
-'' @returns status - SUCCESS (0) or E_INVALID_PARAM
+'' @returns status - SUCCESS (0); E_INVALID_PARAM for a field out of range, which sets nothing;
+''                   E_NOT_MOUNTED before start() (or after stop()), which sets nothing;
+''                   E_ASYNC_BUSY from a cog whose own async operation is outstanding
+'' @local ctRef - GETCT() at the call: the instant the date names
 
-  if year < 1980 OR year > 2107 OR month < 1 OR month > 12 OR day < 1 OR day > daysInMonth(year, month) OR hour < 0 OR hour > 23 OR minute < 0 OR minute > 59 OR second < 0 OR second > 59
-    status := set_error(E_INVALID_PARAM)
-  else
-    FIELD[fld_yr][0]  := year - FAT_EPOCH_YEAR
-    FIELD[fld_mon][0] := month
-    FIELD[fld_day][0] := day
-    FIELD[fld_hr][0]  := hour
-    FIELD[fld_min][0] := minute
-    FIELD[fld_sec][0] := second >> 1
-    ct_active := true
-    ct_last_tick := GETCT()
-    status := set_error(SUCCESS)                        ' write-on-exit: never reaches send_command()
+  if year < FAT_EPOCH_YEAR OR year > FAT_MAX_YEAR OR month < 1 OR month > 12 OR day < 1 OR day > daysInMonth(year, month) OR hour < 0 OR hour > 23 OR minute < 0 OR minute > 59 OR second < 0 OR second > 59
+    return set_error(E_INVALID_PARAM)                   ' sets nothing
+  ctRef := GETCT()                                      ' the counter's lower long
+  status, _ := send_command(CMD_SET_DATE, dateToDay(year, month, day), hour * 3_600 + minute * 60 + second, ctRef)
 
-PUB getDate() : year, month, day, hour, minute, second
-'' Get the current date and time as the driver knows it.
-'' Returns the live clock value maintained by the worker cog CT1 tick.
-'' If setDate() was never called, returns the default timestamp.
+PUB getDate() : year, month, day, hour, minute, second | stamp
+'' Get the driver's clock: the date and time the next new or changed file is stamped with.
 ''
-'' @returns year - Year (e.g., 2026)
+'' Outside a driver session (before the first start(), and after stop()), and inside one
+'' before mount() or setDate(), it returns the mount default, 2009-01-27 07:00:00. During a
+'' long command it is within about 1.7 s of real time, and so are the stamps the command
+'' writes. It reads one long the worker writes whole, so the six values always belong to one
+'' instant, and it never waits for the worker.
+''
+'' @returns year - Year (1980-2107)
 '' @returns month - Month (1-12)
 '' @returns day - Day (1-31)
 '' @returns hour - Hour (0-23)
 '' @returns minute - Minute (0-59)
-'' @returns second - Second (0-58, even values only)
+'' @returns second - Second (0-58, even values only: FAT holds seconds in 2-second units)
+'' @local stamp - date_stamp, read once
 
-  year   := FIELD[fld_yr][0] + FAT_EPOCH_YEAR
-  month  := FIELD[fld_mon][0]
-  day    := FIELD[fld_day][0]
-  hour   := FIELD[fld_hr][0]
-  minute := FIELD[fld_min][0]
-  second := FIELD[fld_sec][0] << 1
+  stamp := date_stamp                                   ' one LONG read: never a mix of two values
+  year   := (stamp >> 25) + FAT_EPOCH_YEAR              ' >> is a logical shift, so the years from 2044 read right
+  month  := (stamp >> 21) & $0F
+  day    := (stamp >> 16) & $1F
+  hour   := (stamp >> 11) & $1F
+  minute := (stamp >> 5) & $3F
+  second := (stamp & $1F) << 1
 
 #ifdef SD_INCLUDE_DEFRAG
 
@@ -5812,7 +5868,8 @@ PUB debugOnClockChange() : status
 ''   - miso_wxpin (sample mode reflects new hp)
 ''   - WXPIN(miso, miso_wxpin) so MISO uses the new sample mode (worker only)
 ''   - idle_flush_clocks (auto-flush threshold in new sysclks)
-''   - ct_tick_clocks (clock-tick threshold in new sysclks)
+''   - the clock: counted at the old rate up to the change, at the new rate after it (worker only;
+''     with no worker there is no session clock to follow the change)
 ''
 '' Does NOT re-initialize the card. The card's internal state (CMD0/CMD8/
 '' ACMD41/CMD58 results) is preserved across the call. Card register
@@ -7776,7 +7833,12 @@ CON ' ---- Request-protocol and lifecycle test hooks [SD_INCLUDE_TEST_HOOKS] ---
   TF_ORPHAN_PAUSED         = 5                                                ' the idle orphan check is in its test pause
   TF_TAIL_ACTIVE           = 6                                                ' the worker is in its test tail after worker_done
 
-  ' debugLockLog() events: (time, event, number, cog | repeats << 8)
+  ' testPollStall() sites: the card waits that can be made to go round without clocking the card
+  SITE_TOKEN               = 1                                                ' readSector()'s start-token poll
+  SITE_BUSY                = 2                                                ' waitBusyComplete()'s busy poll
+  SITE_ACMD41              = 3                                                ' initCard()'s ACMD41 loop
+
+  ' debugLockLog() events: (sequence, event, number, cog | repeats << 8)
   LK_AP_TRY_OK             = 1                                                ' appendSelf(): a LOCKTRY that took the queue lock
   LK_AP_TRY_FAIL           = 2                                                ' appendSelf(): a LOCKTRY that did not
   LK_AP_REL                = 3                                                ' appendSelf(): a LOCKREL
@@ -8035,6 +8097,110 @@ PUB testStopReadGap(cog, ms)
   test_stop_read_ms := ms
   test_stop_read_cog := cog
 
+PUB testRateFollowOff(bOff)
+'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: While set, the clock does not follow a clkfreq change:
+'' every later interval is still counted at the rate in force before the change.
+''
+'' @param bOff - Non-zero to stop following, 0 to follow again
+
+  test_rate_follow_off := bOff
+
+PUB testAgeStopBeforeWrap(cog, clocks)
+'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: Once, that cog's next setDate() stops publishing its
+'' request's age when the elapsed count since its call is within clocks of a counter wrap, so
+'' the worker reads an age whose last sample came just before the wrap.
+''
+'' @param cog - The cog, or NO_COG to turn the hook off
+'' @param clocks - How close to the wrap the publishing stops, in clocks
+
+  test_age_stop_clocks := clocks
+  test_age_stop_cog := cog
+
+PUB testPollStall(site, ms)
+'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: Once, the named card wait goes round its loop for ms
+'' without clocking the card (it still evaluates the clock's guard), its deadline extended by
+'' as much, then carries on as normal. The card is clocked by the host, so it simply waits.
+''
+'' @param site - SITE_TOKEN (readSector()'s start-token poll), SITE_BUSY (waitBusyComplete())
+''               or SITE_ACMD41 (initCard()'s ACMD41 loop); 0 turns the hook off
+'' @param ms - The stall in milliseconds
+
+  test_poll_stall_started := 0
+  test_poll_stall_ms := ms
+  test_poll_stall_site := site
+
+PUB debugDateWrapFixes() : count
+'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: How many date requests, since testFlagsClear(), had an age
+'' whose last sample came in the upper half of a counter wrap while the worker's own reading
+'' came in the lower half: the count had wrapped once more after the caller's last sample.
+''
+'' @returns count - The number of such requests
+
+  count := test_date_wrap_fixes
+
+PUB debugDateRemCarries() : count
+'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: How many whole seconds, since testFlagsClear(), the worker
+'' carried out of a date request's sub-second lag while it added the counter wraps of the wait.
+''
+'' @returns count - The number of carries
+
+  count := test_date_rem_carries
+
+PUB debugLastDateLag() : lagSecs, lagRem
+'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: The last date request's wait, from its setDate() call to
+'' the worker's service of it: whole seconds and the clocks past them, at the clkfreq then.
+''
+'' @returns lagSecs - Whole seconds
+'' @returns lagRem - Clocks past them (always below clkfreq)
+
+  lagSecs := test_last_lag_secs
+  lagRem := test_last_lag_rem
+
+PUB debugDateToDay(year, month, day) : dayNum
+'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: The day number the clock keeps for a date: days since
+'' 1980-01-01. 2107-12-31 is MAX_FAT_DAY.
+''
+'' @param year - Year (1980-2107)
+'' @param month - Month (1-12)
+'' @param day - Day (1 to the days in that month)
+'' @returns dayNum - Days since 1980-01-01
+
+  dayNum := dateToDay(year, month, day)
+
+PUB debugClockState() : hz, baseDay, baseSod, fracClocks
+'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: The clock as of the worker's last count, as four plain
+'' reads.
+''
+'' @returns hz - The clkfreq the clocks since that count are counted at
+'' @returns baseDay - Days since 1980-01-01
+'' @returns baseSod - Seconds of that day
+'' @returns fracClocks - Clocks past that second
+
+  hz := clk_hz
+  baseDay := clk_base_day
+  baseSod := clk_base_sod
+  fracClocks := clk_frac
+
+PUB debugLongScanPasses() : count
+'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: How many FAT scans the last long scan made
+'' (testLongScan(), startTestLongScan()).
+''
+'' @returns count - The number of scans
+
+  count := test_long_scan_passes
+
+PUB testLongScan(ms) : status, freeCount
+'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: Hold the worker for at least ms milliseconds with real
+'' work: it repeats the free-space scan of the whole FAT (freeSpace()'s) until ms have passed.
+'' The scan adds nothing of its own to keep the clock; every count during it is made by the
+'' card I/O path the scan uses.
+''
+'' @param ms - Milliseconds, measured on the worker with GETMS()
+'' @returns status - SUCCESS, the last scan's error, or E_NOT_MOUNTED with no volume mounted
+'' @returns freeCount - The last scan's free count
+
+  status, freeCount := send_command(CMD_TEST_LONG_SCAN, ms, 0, 0)
+
 PUB testFlagAddr(id) : pFlag
 '' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: Hub address of a flag the driver sets, for a hook that
 '' waits on a flag, or a suite that watches one.
@@ -8055,7 +8221,8 @@ PUB testFlagAddr(id) : pFlag
 
 PUB testFlagsClear()
 '' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: Clear every flag the driver sets (testFlagAddr()), the
-'' hook-expiry count, the service log, the answer counts and the lock log.
+'' hook-expiry count, the service log, the answer counts, the lock log and the date-request
+'' counts (debugDateWrapFixes(), debugDateRemCarries()).
 
   test_close_seen := 0
   test_scan_started := 0
@@ -8068,6 +8235,8 @@ PUB testFlagsClear()
   longfill(@test_answer_count, 0, 8)
   longfill(@test_lock_log_next, 0, 8)
   longfill(@test_lock_log_used, 0, 8)
+  test_date_wrap_fixes := 0
+  test_date_rem_carries := 0
 
 #ifdef SD_INCLUDE_ASYNC
 PUB startTestHold(ms) : status | me
@@ -8081,6 +8250,24 @@ PUB startTestHold(ms) : status | me
 
   me := COGID()
   status := postRequest(CMD_TEST_HOLD, ms, 0, 0)
+  if status == SUCCESS
+    LONG[@cog_async][me] := 1
+    set_error(SUCCESS)
+    status := PENDING
+  else
+    set_error(status)
+
+PUB startTestLongScan(ms) : status | me
+'' TEST HOOK [SD_INCLUDE_TEST_HOOKS, SD_INCLUDE_ASYNC]: testLongScan() as an async request of
+'' this cog's. Collect it with getResult(), which returns the last scan's free count or the
+'' error; like any async operation it makes this cog's other calls E_ASYNC_BUSY until then.
+''
+'' @param ms - Milliseconds, measured on the worker with GETMS()
+'' @returns status - PENDING (1) once queued, or the refusal (E_ASYNC_BUSY, E_NOT_MOUNTED)
+'' @local me - This cog's id
+
+  me := COGID()
+  status := postRequest(CMD_TEST_LONG_SCAN, ms, 0, 0)
   if status == SUCCESS
     LONG[@cog_async][me] := 1
     set_error(SUCCESS)
@@ -8133,26 +8320,28 @@ PUB debugServiceLog(pBuf) : count | idx, first
       quit
     LONG[pBuf][idx] := LONG[@test_service_log][(first + idx) & (SERVICE_LOG_LEN - 1)]
 
-PUB debugLockLog(pBuf) : count | now, total, idx, jdx, kdx, best, bestAge, age, base, BYTE order[8 * LOCK_LOG_PER_COG]
+PUB debugLockLog(pBuf) : count | seqNext, total, idx, jdx, kdx, best, bestAge, age, base, BYTE order[8 * LOCK_LOG_PER_COG]
 '' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: Copy the lock event log into the caller's buffer, oldest
-'' first: the newest LOCK_LOG_LEN entries of every cog's ring, each four longs (time, event,
-'' number, cog | repeats << 8). time is GETCT() at the event; repeats counts identical events
-'' a cog logged back to back after the first, which are folded into one entry.
+'' first: the newest LOCK_LOG_LEN entries of every cog's ring, each four longs (sequence,
+'' event, number, cog | repeats << 8). sequence is the entry's place in the order every cog's
+'' entries were made in, so the order is right however far apart in time two entries are;
+'' repeats counts identical events a cog logged back to back after the first, which are
+'' folded into one entry. Each cog's ring keeps its newest LOCK_LOG_PER_COG entries.
 ''
 '' @param pBuf - Hub address of at least LOCK_LOG_LEN * 4 longs
 '' @returns count - How many entries were copied
-'' @local now - GETCT() at the call: entries are ordered by their age against it
+'' @local seqNext - The sequence number the next entry will take: entries are ordered by their age against it
 '' @local total - Entries held in all rings
 '' @local idx - Output position
 '' @local jdx - Ring entry being compared
 '' @local kdx - Entries skipped as older than the newest LOCK_LOG_LEN
-'' @local best - The next entry in time order
-'' @local bestAge - Its age
+'' @local best - The next entry in sequence order
+'' @local bestAge - Its age, in entries made since
 '' @local age - A candidate's age
 '' @local base - Hub address of a ring entry
-'' @local order - The entries in time order, by ring index
+'' @local order - The entries in sequence order, by ring index
 
-  now := GETCT()
+  seqNext := test_lock_log_seq
   ' every entry in use, by ring index, then sorted oldest first (largest age first)
   repeat jdx from 0 to 8 * LOCK_LOG_PER_COG - 1
     if (jdx & (LOCK_LOG_PER_COG - 1)) < LONG[@test_lock_log_used][jdx / LOCK_LOG_PER_COG]
@@ -8161,10 +8350,10 @@ PUB debugLockLog(pBuf) : count | now, total, idx, jdx, kdx, best, bestAge, age, 
     return
   repeat idx from 0 to total - 1
     best := idx
-    bestAge := now - LONG[@test_lock_log + order[idx] * 16][0]
+    bestAge := seqNext - LONG[@test_lock_log + order[idx] * 16][0]
     repeat kdx from idx to total - 1
       base := @test_lock_log + order[kdx] * 16
-      age := now - LONG[base][0]
+      age := seqNext - LONG[base][0]
       if age +> bestAge
         best := kdx
         bestAge := age
@@ -8247,6 +8436,42 @@ PUB debugPairState() : lq, la, sess, done
   la := alive_lock
   sess := drv_session
   done := worker_done
+
+PUB debugClockMaxGapMs() : ms | hz
+'' DEBUG: The longest interval between two consecutive counts of the clock on the worker, in
+'' milliseconds, since the last debugClockGapReset(), across every session since. The clock
+'' stays exact while every interval is under one counter wrap; the driver keeps each under
+'' about 1.7 s at 320 MHz, and a regression suite expects it below CLOCK_GAP_LIMIT_MS.
+''
+'' The interval is read as an unsigned count, so one of half a wrap or more reads as the
+'' large value it is. One of a whole wrap or more cannot be seen: the clock's 32-bit
+'' difference holds only its remainder, so it reads as that remainder.
+''
+'' @returns ms - The longest interval, in milliseconds at the clkfreq the clock last counted at
+'' @local hz - That clkfreq (the current one before any session has run)
+
+  hz := clk_hz
+  if hz == 0
+    hz := clkfreq
+  ms := clk_max_gap +/ (hz / 1000)
+
+PUB debugClockGapOverruns() : count
+'' DEBUG: How many intervals between two counts of the clock, since the last
+'' debugClockGapReset(), were half a counter wrap or more. The clock still counted each one
+'' exactly; a passing run reads 0.
+''
+'' @returns count - The number of such intervals
+
+  count := clk_gap_overruns
+
+PUB debugClockGapReset()
+'' DEBUG: Zero debugClockMaxGapMs() and debugClockGapOverruns(). Nothing else resets them, not
+'' stop() or start(): a suite calls this at its start and reads both at its end. It writes
+'' the two values directly, from the calling cog: an interval the worker was counting when it
+'' was called is recorded when that count ends, as it would have been without the reset.
+
+  clk_max_gap := 0
+  clk_gap_overruns := 0
 
 PUB debugGetRootSec() : sector
 '' DEBUG: Return root_sec for diagnostic.
@@ -8605,6 +8830,13 @@ PRI recompute_clock_state() | half_period
 ' calculation. Same formula as applySPISpeed (ceiling division clamped to >=4).
 ' ARITHMETIC ONLY -- it touches no pin, so it is safe on any cog. The worker's
 ' CMD_APPLY_CLOCK_STATE handler is what applies the result to SCK and MISO.
+'
+' On the worker it first counts the session clock up to now at the rate it was running at,
+' then follows the new clkfreq (clockRefresh()). On another cog no worker runs, so there is
+' no session clock to follow the change.
+
+  if onWorker()
+    clockRefresh()                                      ' count to now at the old rate, then follow the new clkfreq
 
   ' Recompute spi_period (= hp) from new clkfreq against cached SPI target
   half_period := (clkfreq + (current_spi_target_hz * 2) - 1) / (current_spi_target_hz * 2)
@@ -8632,7 +8864,6 @@ PRI recompute_clock_state() | half_period
 
   ' Recompute worker-cog timing thresholds against new clkfreq
   idle_flush_clocks := clkfreq / 1000 * IDLE_FLUSH_MS
-  ct_tick_clocks := clkfreq * 2
   release_scan_clocks := clkfreq >> RELEASE_SCAN_SHIFT
 
 #endif                                                  ' SD_INCLUDE_DEBUG
@@ -8671,16 +8902,21 @@ PRI fs_worker(aliveLock, sess) | head, t0, bMine, caller, cur_cmd, wr_status, sl
 ' by validateHandle() into a slot, and only the slot goes on to a do_*_h worker; an open's
 ' slot is encoded here by handleToken() on the way out. Every worker below works on slots.
 '
+' THE CLOCK. clockStart() begins the session's clock at entry. The worker counts the clocks
+' that pass into it at every dispatch and on every idle pass, and every loop or wait below
+' that can run for a second or more evaluates the clock's guard on each pass, so no two
+' counts are half a counter wrap apart and no command, however long, loses time.
+'
 ' @param aliveLock - This session's alive lock, as start() allocated it
 ' @param sess - This session's number
 ' @local head - The worker's copy of fifo_head
-' @local t0 - GETCT() at entry, for the take's and the publish gate's bound; reused by CMD_TEST_HOLD
+' @local t0 - GETCT() at entry, for the take's and the publish gate's bound; reused by CMD_TEST_HOLD and CMD_TEST_LONG_SCAN
 ' @local bMine - TRUE while this worker is still the published one
 ' @local caller - The cog being served (serving_cog's copy)
 ' @local cur_cmd - Current command being processed
 ' @local wr_status - CMD_DEBUG_ZERO_ROOT_SEC's write status
 ' @local slot - Handle slot decoded from cmd_param0 by a handle command
-' @local ringIdx - CMD_STOP's drain position in the ring; CMD_TEST_HOLD's millisecond count
+' @local ringIdx - CMD_STOP's drain position in the ring; CMD_TEST_HOLD's millisecond count; CMD_TEST_LONG_SCAN's scan count
 ' @local dc - The cog CMD_STOP's drain answers
 ' @local crc_status - CMD_STOP's CMD59(0) result (logged, never returned)
 ' @local release_status - CMD_STOP's card hand-back result (logged, never returned)
@@ -8727,19 +8963,12 @@ PRI fs_worker(aliveLock, sess) | head, t0, bMine, caller, cur_cmd, wr_status, sl
 
   DEBUG[CH_API]("  [fs_worker] Pins initialized: CS=P", udec_(cs), " MOSI=P", udec_(mosi), " MISO=P", udec_(miso), " SCK=P", udec_(sck))
 
-  ' Initialize FIELD pointers for direct date_stamp access
-  fld_yr  := ^@date_stamp.[31..25]
-  fld_mon := ^@date_stamp.[24..21]
-  fld_day := ^@date_stamp.[20..16]
-  fld_hr  := ^@date_stamp.[15..11]
-  fld_min := ^@date_stamp.[10..5]
-  fld_sec := ^@date_stamp.[4..0]
-
   ' Main command loop (structured: idle duties, command dispatch, completion)
   idle_timer := GETCT()
   flush_done := true
   release_scan_clocks := clkfreq >> RELEASE_SCAN_SHIFT
   release_timer := GETCT()
+  clockStart()                                                                  ' the session's clock counts from now
   head := fifo_head
 
   repeat
@@ -8751,14 +8980,12 @@ PRI fs_worker(aliveLock, sess) | head, t0, bMine, caller, cur_cmd, wr_status, sl
           workerRelease(aliveLock)                      ' superseded, or the session was ended: give up the hold,
           workerFinish(sess)                            ' then the last shared write,
           return                                        ' and stop
+        next                                            ' a worker held by a test hook: no longer published, it touches nothing and never dispatches
       if fifo_tail <> head
         quit
 
-      ' --- Clock tick (2-second live timestamp) ---
-      if ct_active
-        if (GETCT() - ct_last_tick) >= ct_tick_clocks
-          tick_clock()
-          ct_last_tick := GETCT()
+      ' --- The clock: count the clocks since the last count, on every idle pass ---
+      clockRefresh()
 
       ' --- About once a millisecond: release what stopped cogs left, and answer any request
       ' --- whose cog stopped inside its append ---
@@ -8813,11 +9040,12 @@ PRI fs_worker(aliveLock, sess) | head, t0, bMine, caller, cur_cmd, wr_status, sl
     wk_status := SUCCESS
     wk_data := 0
     ifnot COGCHK(caller)                                                        ' checked after the copy
-      answer(caller, E_NOT_MOUNTED, E_NOT_MOUNTED)                              ' a caller that stopped: its command is not run
+      answer(caller, E_NOT_MOUNTED, E_NOT_MOUNTED, FALSE)                       ' a caller that stopped: its command is not run
       releaseCog(caller)
       next
     serving_cog := caller
     serving_cmd := cur_cmd
+    clockRefresh()                                                              ' date_stamp current as the command starts; the guards keep it so while it runs
 #ifdef SD_INCLUDE_TEST_HOOKS
     LONG[@test_service_log][test_service_count & (SERVICE_LOG_LEN - 1)] := caller
     test_service_count++
@@ -8888,12 +9116,16 @@ PRI fs_worker(aliveLock, sess) | head, t0, bMine, caller, cur_cmd, wr_status, sl
         driver_mode := MODE_NONE
         flags := 0
         sec_in_buf := -1
+        clk_active := FALSE                                                     ' the clock is session state: it ends here
+        date_stamp := DATE_DEFAULT_STAMP                                        ' getDate() between sessions reads the mount default
 #ifdef SD_INCLUDE_SPEED
         hs_reselect_target := 0                                                 ' no switch-back is owed to a released card
 #endif
         ' Close: one hold of the queue lock for the flag and the orphan body. After it no
         ' append can land, so fifo_tail is final.
         repeat until LOCKTRY(queue_lock)
+          if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+            clockRefresh()                                                      ' the clock's guard: a holder halted by a debugger, or a test hook, can hold the lock for seconds
         fifo_closed := 1
         orphanBody()                                                            ' never orphanCheck(), which would take the lock again
         LOCKREL(queue_lock)
@@ -8906,14 +9138,15 @@ PRI fs_worker(aliveLock, sess) | head, t0, bMine, caller, cur_cmd, wr_status, sl
         repeat while ringIdx <> fifo_tail
           dc := LONG[@fifo_ring][ringIdx]
           if LONG[@cog_cmd][dc] == CMD_STOP
-            answer(dc, E_NOT_MOUNTED, STOP_DRAINED)                             ' another cog's stop(): its answer says the driver stopped
+            answer(dc, E_NOT_MOUNTED, STOP_DRAINED, FALSE)                      ' another cog's stop(): its answer says the driver stopped
           else
-            answer(dc, E_NOT_MOUNTED, E_NOT_MOUNTED)
+            answer(dc, E_NOT_MOUNTED, E_NOT_MOUNTED, FALSE)
           ringIdx := (ringIdx + 1) & 7
         head := ringIdx
         fifo_head := head
         serving_cog := NO_COG                                                   ' the close's orphan body needed the stopper here; nothing does now
         serving_cmd := CMD_NONE
+        DEBUG[CH_API]("  [fs_worker] Stopping, cog ", udec_(COGID()))           ' before the stopper's answer: nothing runs between the answer and the alive-lock release
         cog_id := -1                                                            ' the session ends
 #ifdef SD_INCLUDE_TEST_HOOKS
         testPause(test_stop_pause_publish_ms)
@@ -8930,7 +9163,6 @@ PRI fs_worker(aliveLock, sess) | head, t0, bMine, caller, cur_cmd, wr_status, sl
 #endif
         LONG[@cog_done][caller] := wk_req
         COGATN(1 << caller)
-        DEBUG[CH_API]("  [fs_worker] Stopped, cog ", udec_(COGID()))
         workerRelease(aliveLock)
 #ifdef SD_INCLUDE_TEST_HOOKS
         if test_await_split_cog == caller
@@ -8939,6 +9171,9 @@ PRI fs_worker(aliveLock, sess) | head, t0, bMine, caller, cur_cmd, wr_status, sl
 #endif
         workerFinish(sess)                                                      ' the worker's last shared write
         return                                                                  ' the cog stops
+
+      CMD_SET_DATE:
+        serveSetDate(caller)                                                    ' accepted in every mode: the clock needs no volume
 
       CMD_UNMOUNT:
         wk_status := do_unmount()
@@ -9019,13 +9254,34 @@ PRI fs_worker(aliveLock, sess) | head, t0, bMine, caller, cur_cmd, wr_status, sl
       CMD_TEST_HOLD:
         ' TEST: hold the worker for cmd_param0 milliseconds, counted in GETCT() differences
         ' one millisecond at a time, never waitms() (which returns at once past about 6.1 s
-        ' at a high clock), so any length is exact
+        ' at a high clock), so any length is exact. A hold can last many counter wraps, so
+        ' each pass evaluates the clock's guard.
         t0 := GETCT()
         ringIdx := 0
         repeat while ringIdx < cmd_param0
+          if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+            clockRefresh()                                                      ' the clock's guard
           if (GETCT() - t0) >= clkfreq / 1000
             t0 += clkfreq / 1000
             ringIdx++
+
+      CMD_TEST_LONG_SCAN:
+        ' TEST: hold the worker with real work, the free-space scan of the whole FAT, repeated
+        ' until cmd_param0 milliseconds have passed. It has no clock guard of its own: every
+        ' count during it is made by the card I/O path the scan uses. Its length is measured
+        ' with GETMS(), as the card deadlines are, because one scan can outlast a counter wrap.
+        if driver_mode <> MODE_FILESYSTEM
+          wk_status := E_NOT_MOUNTED
+          wk_data := E_NOT_MOUNTED
+        else
+          t0 := GETMS()
+          ringIdx := 0
+          repeat
+            wk_data := do_freespace()                                           ' the whole FAT, through readFat() and readSector()
+            ringIdx++
+          until ((GETMS() - t0) >= cmd_param0) OR (freespace_error <> SUCCESS)  ' a scan error ends the loop, as CMD_FREESPACE reports it
+          wk_status := freespace_error                                          ' as CMD_FREESPACE reports it
+          test_long_scan_passes := ringIdx
 
       CMD_TEST_SELF_POST:
         ' TEST: the worker calls its own API, which must refuse it (tellHandle(0)) or answer
@@ -9329,32 +9585,243 @@ PRI fs_worker(aliveLock, sess) | head, t0, bMine, caller, cur_cmd, wr_status, sl
     idle_timer := GETCT()
     flush_done := NOT (flags & F_MOUNTED)
 
-PRI tick_clock()
-' Advance the live clock by 2 seconds. Operates directly on the packed
-' date_stamp LONG via FIELD pointers - no unpacking, no repacking.
+PRI serveSetDate(caller) | age, age2, refCt, lag_ct, lag_wraps, wrap_secs, wrap_rem, lag_secs, lag_rem
+' CMD_SET_DATE, on the worker: set the clock to the caller's date, as of the caller's call.
 '
-' The year field is 7 bits (1980 .. 2107), so the clock stops at the last representable
-' instant, 2107-12-31 23:59:58, and stays there: carrying out of that year would wrap the
-' field to 1980.
+' THE WAIT IS COUNTED EXACTLY, HOWEVER LONG IT WAS. The caller took GETCT() at its call
+' (cmd_param2) and, while it waits, publishes in cog_age_w how many times its elapsed count
+' has wrapped and the top bit of its last sample. The worker's own reading, refCt, minus the
+' caller's is the wait modulo 2^32 clocks; the wraps give the rest. If the caller's last
+' sample was in the upper half of a wrap and the worker's reading is in the lower half, the
+' count wrapped once more after that sample. The caller samples about once a millisecond, so
+' its last sample is far less than half a wrap old. The wait is converted at the clkfreq in
+' force, the rate the dispatch's count has just made the clock's own.
+'
+' @param caller - The cog being served
+' @local age - cog_age_w as read until two reads agree
+' @local age2 - The second of those reads
+' @local refCt - GETCT() here: the instant the lag is measured to, passed on to do_set_date()
+' @local lag_ct - The wait modulo 2^32 clocks
+' @local lag_wraps - The whole counter wraps in the wait
+' @local wrap_secs - One wrap in whole seconds ...
+' @local wrap_rem - ... and the clocks past them
+' @local lag_secs - The wait in whole seconds ...
+' @local lag_rem - ... and the clocks past them (below clkfreq)
 
-  if FIELD[fld_yr][0] + FAT_EPOCH_YEAR == FAT_MAX_YEAR AND FIELD[fld_mon][0] == 12 AND FIELD[fld_day][0] == 31 AND FIELD[fld_hr][0] == 23 AND FIELD[fld_min][0] == 59 AND FIELD[fld_sec][0] == 29
-    return
-  FIELD[fld_sec][0]++
-  if FIELD[fld_sec][0] >= 30
-    FIELD[fld_sec][0]~
-    FIELD[fld_min][0]++
-    if FIELD[fld_min][0] >= 60
-      FIELD[fld_min][0]~
-      FIELD[fld_hr][0]++
-      if FIELD[fld_hr][0] >= 24
-        FIELD[fld_hr][0]~
-        FIELD[fld_day][0]++
-        if FIELD[fld_day][0] > daysInMonth(FIELD[fld_yr][0] + FAT_EPOCH_YEAR, FIELD[fld_mon][0])
-          FIELD[fld_day][0] := 1
-          FIELD[fld_mon][0]++
-          if FIELD[fld_mon][0] > 12
-            FIELD[fld_mon][0] := 1
-            FIELD[fld_yr][0]++
+  age := LONG[@cog_age_w][caller]
+  repeat until age == (age2 := LONG[@cog_age_w][caller])  ' two equal reads: a value the caller really wrote
+    age := age2
+  refCt := GETCT()
+  lag_ct := refCt - cmd_param2
+  lag_wraps := age >> 1
+#ifdef SD_INCLUDE_TEST_HOOKS
+  if age & 1
+    if (lag_ct >> 31) == 0
+      test_date_wrap_fixes++
+#endif
+  if age & 1
+    if (lag_ct >> 31) == 0
+      lag_wraps++                                       ' it wrapped again after the caller's last sample
+  wrap_secs := $FFFF_FFFF +/ clkfreq                    ' 2^32 = wrap_secs * clkfreq + wrap_rem
+  wrap_rem := ($FFFF_FFFF +// clkfreq) + 1
+  if wrap_rem == clkfreq                                ' only when clkfreq divides 2^32
+    wrap_secs++
+    wrap_rem := 0
+  lag_secs := lag_ct +/ clkfreq
+  lag_rem := lag_ct +// clkfreq
+  repeat lag_wraps
+    lag_secs += wrap_secs
+    lag_rem += wrap_rem                                 ' both terms are below clkfreq, so the sum fits
+    if lag_rem +>= clkfreq
+      lag_rem -= clkfreq
+      lag_secs++
+#ifdef SD_INCLUDE_TEST_HOOKS
+      test_date_rem_carries++
+#endif
+#ifdef SD_INCLUDE_TEST_HOOKS
+  test_last_lag_secs := lag_secs
+  test_last_lag_rem := lag_rem
+#endif
+  do_set_date(cmd_param0, cmd_param1, lag_secs, lag_rem, refCt)
+
+PRI dateToDay(year, month, day) : dayNum | yearNum, monthNum
+' Days since 1980-01-01 for a valid date. Pure arithmetic, safe on any cog. Each loop is
+' guarded: a Spin2 "from..to" range counts down when its end is below its start, so without
+' the guard 1980 and January would count two years or two months.
+'
+' @param year - Year (1980-2107)
+' @param month - Month (1-12)
+' @param day - Day (1 to the days in that month)
+' @returns dayNum - Days since 1980-01-01, 0 .. MAX_FAT_DAY
+' @local yearNum - Year being counted
+' @local monthNum - Month being counted
+
+  if year > FAT_EPOCH_YEAR
+    repeat yearNum from FAT_EPOCH_YEAR to year - 1
+      dayNum += isLeapYear(yearNum) ? 366 : 365
+  if month > 1
+    repeat monthNum from 1 to month - 1
+      dayNum += daysInMonth(year, monthNum)
+  dayNum += day - 1
+
+PRI dayToDate(dayNum) : year, month, day | len
+' The inverse of dateToDay(), for 0 <= dayNum <= MAX_FAT_DAY: at most 128 year passes and 12
+' month passes. The leap-year rule and the month table are read here directly rather than
+' through isLeapYear() and daysInMonth(), because this runs inside the clock's guard at the
+' bottom of the worker's deepest card waits, where each nested call costs worker stack.
+' isLeapYear() and daysInMonth() own that rule and that table; the copies below are the same
+' rule and table written out, so a change to either owner must be made to this method too,
+' together with it.
+'
+' @param dayNum - Days since 1980-01-01
+' @returns year - Year
+' @returns month - Month (1-12)
+' @returns day - Day of the month
+' @local len - Days in the year or month being passed
+
+  year := FAT_EPOCH_YEAR
+  repeat
+    len := 365
+    if (year & 3) == 0 AND year <> 2100                 ' isLeapYear()'s rule
+      len := 366
+    if dayNum < len
+      quit
+    dayNum -= len
+    year++
+  month := 1
+  repeat
+    len := BYTE[@days_table][month - 1]                 ' daysInMonth()'s table and rule
+    if month == 2 AND (year & 3) == 0 AND year <> 2100
+      len := 29
+    if dayNum < len
+      quit
+    dayNum -= len
+    month++
+  day := dayNum + 1
+
+PRI clockStart()
+' At worker entry: a new session begins with no date. The previous session's clock ended with
+' it, whether it stopped or was stopped some other way and recovered: no worker counted the
+' clocks in between, and a lower-long difference cannot count an interval of a wrap or more.
+' do_mount() applies the default date when the session has none. clk_max_gap and
+' clk_gap_overruns are not reset here: they accumulate across sessions.
+
+  clk_active := FALSE                                   ' this session has no date yet
+  clk_frac := 0
+  clk_date_day := -1                                    ' force the calendar walk at the next build
+  date_stamp := DATE_DEFAULT_STAMP                      ' getDate() reads the default until a date is set
+  clk_last_ct := GETCT()
+  clk_hz := clkfreq
+  clk_tick_clocks := clk_hz / 1000 * CLOCK_TICK_MS
+
+PRI clockAddSecs(secs) | sum
+' Add secs to the clock, carrying whole days.
+'
+' @param secs - Seconds to add (unsigned, below 2^32 - 86_400)
+' @local sum - Seconds of the day plus secs
+
+  sum := clk_base_sod + secs
+  clk_base_day += sum +/ 86_400
+  clk_base_sod := sum +// 86_400
+
+PRI clockRefresh() | now, elapsedClocks, wholeSecs
+' Count the clocks since the last count into the clock, at the rate they ran at, then follow
+' a clkfreq change. Worker cog only.
+'
+' THE CLOCK IS MEASURED, NOT TICKED. Each count adds GETCT() - clk_last_ct, the clocks since the
+' last count, read from the counter's lower long only: a 32-bit difference is exact for any
+' interval under one counter wrap (2^32 clocks, 13.4 s at 320 MHz), and the worker counts at
+' every dispatch, on every idle pass and at the guard of every long loop or wait, so no
+' interval reaches half a wrap. Whole seconds go into the date; the clocks past them stay in
+' clk_frac, so nothing is truncated however often it counts. The upper long, which a cog group
+' that had no running cog at a wrap reads short, is never read.
+'
+' A CLKFREQ CHANGE. The clocks since the last count ran at clk_hz, so they are counted at
+' clk_hz; then clk_frac is converted to the new rate with MULDIV64, so nothing is lost, and
+' the later clocks are counted at the new rate. The clocks between the change and the first
+' count after it are counted at the old rate, which is why clkfreq is changed only while the
+' driver is idle.
+'
+' @local now - GETCT() now
+' @local elapsedClocks - The clocks since the last count (unsigned)
+' @local wholeSecs - Whole seconds to add
+
+  now := GETCT()
+  elapsedClocks := now - clk_last_ct
+  clk_last_ct := now
+#ifdef SD_INCLUDE_DEBUG
+  if elapsedClocks +> clk_max_gap
+    clk_max_gap := elapsedClocks                        ' unsigned: an interval of half a wrap or more reads as the large value it is
+  if elapsedClocks < 0
+    clk_gap_overruns++                                  ' half a wrap to a wrap: still counted exactly, but the bound was broken
+#endif
+  if clk_active
+    wholeSecs := elapsedClocks +/ clk_hz                ' whole seconds in the interval, at the rate they ran at
+    clk_frac += elapsedClocks +// clk_hz                ' both terms are below clk_hz, so the sum fits
+    if clk_frac +>= clk_hz
+      clk_frac -= clk_hz
+      wholeSecs++
+    if wholeSecs
+      clockAddSecs(wholeSecs)
+      clockBuild()
+  if clkfreq <> clk_hz
+#ifdef SD_INCLUDE_TEST_HOOKS
+    if test_rate_follow_off
+      return                                            ' the hook: later clocks stay counted at the old rate
+#endif
+    clk_frac := MULDIV64(clk_frac, clkfreq, clk_hz)     ' the remainder, now in clocks of the new rate
+    clk_hz := clkfreq
+    clk_tick_clocks := clk_hz / 1000 * CLOCK_TICK_MS
+
+PRI clockBuild() | secOfDay, dayNum, yearNum, mo, dayOfMonth
+' Rebuild date_stamp from the clock, with one LONG store. The calendar walk runs only when the
+' day has changed. Past 2107-12-31 the clock reads 2107-12-31 23:59:58 for good, never a year
+' the 7-bit field would wrap to 1980.
+'
+' @local secOfDay - Seconds of the day
+' @local dayNum - Days since 1980-01-01
+' @local yearNum - Year
+' @local mo - Month
+' @local dayOfMonth - Day
+
+  dayNum := clk_base_day
+  secOfDay := clk_base_sod
+  if dayNum > MAX_FAT_DAY
+    dayNum := MAX_FAT_DAY                               ' the clamp: the last instant a FAT stamp holds
+    secOfDay := 86_399
+  if dayNum <> clk_date_day
+    yearNum, mo, dayOfMonth := dayToDate(dayNum)
+    clk_date_hi := ((yearNum - FAT_EPOCH_YEAR) << 25) | (mo << 21) | (dayOfMonth << 16)
+    clk_date_day := dayNum
+  date_stamp := clk_date_hi | ((secOfDay / 3_600) << 11) | (((secOfDay // 3_600) / 60) << 5) | ((secOfDay // 60) >> 1)
+
+PRI do_set_date(dayNum, sod, lagSecs, lagRem, refCt) | now
+' Set the clock: (dayNum, sod) was the time lagSecs seconds and lagRem clocks before the
+' counter reading refCt, taken on this cog just before the call. The clock then runs from that
+' same reading, so the set time and the clock's sub-second phase name one instant. Worker cog
+' only.
+'
+' @param dayNum - Days since 1980-01-01
+' @param sod - Seconds of that day
+' @param lagSecs - Whole seconds from the set time to refCt
+' @param lagRem - Clocks past them (below clkfreq)
+' @param refCt - GETCT() the lag is measured to
+' @local now - GETCT() now
+
+  now := GETCT()
+  clockRefresh()                                        ' count up to now at the old setting, and follow any clkfreq change
+  clk_base_day := dayNum
+  clk_base_sod := sod
+  clk_frac := 0
+  clockAddSecs(lagSecs)
+  clk_frac := lagRem + (now - refCt)                    ' the set instant's sub-second phase, to now
+  if clk_frac +>= clk_hz                                ' lagRem is below clk_hz and now - refCt is microseconds: at most one carry
+    clk_frac -= clk_hz
+    clockAddSecs(1)
+  clk_last_ct := now                                    ' the clocks after now are the next count's
+  clk_active := TRUE
+  clk_date_day := -1                                    ' force the calendar walk
+  clockBuild()
 
 PRI daysInMonth(year, month) : days
 ' Return the number of days in the given month.
@@ -9433,8 +9900,8 @@ PRI entryAttr() : attrByte
 PRI onWorker() : bOn | here
 ' TRUE when this code runs on the worker's own stack, its end mark or its guard zone. Only the
 ' worker cog runs there, so this tells the worker apart even from a new program started on
-' its cog id. The worker's own code never calls it: only a call of the public API made on the
-' worker reaches it.
+' its cog id. It is called by methods that run on either kind of cog and must tell which
+' (aliveHeld(), postRequest(), answer(), recompute_clock_state(), start(), stop()).
 '
 ' @returns bOn - TRUE on the worker
 ' @local here - The hub address of this local, on the calling cog's stack
@@ -9505,6 +9972,7 @@ PRI postRequest(op_cmd, p0, p1, p2) : status | me
   LONG[@cog_p0][me] := p0
   LONG[@cog_p1][me] := p1
   LONG[@cog_p2][me] := p2
+  LONG[@cog_age_w][me] := 0                             ' before the append: a date request served at once reads age 0
   status := appendSelf(me)
 
 PRI appendSelf(me) : status | lk, tail
@@ -9588,9 +10056,15 @@ PRI appendSelf(me) : status | lk, tail
   lockLog(LK_AP_FLAG0, 0)
 #endif
 
-PRI awaitAnswer(me, req) : status | bAlive, delta, t0
+PRI awaitAnswer(me, req) : status | bAlive, delta, t0, sinceCall, ePrev, wraps, bAgeHeld
 ' Wait until this cog's request is answered. If the worker is gone, answer it here, in this
 ' cog's own slot only, with E_NOT_MOUNTED.
+'
+' A DATE REQUEST PUBLISHES ITS AGE WHILE IT WAITS. For CMD_SET_DATE, after every slice this cog
+' publishes in cog_age_w how many times its elapsed count since the call (GETCT() - cog_p2)
+' has wrapped, and the top bit of that count. The worker reads it to count the whole wait,
+' however many wraps it lasted (serveSetDate()). The count is taken in slices of about a
+' millisecond, far under half a wrap, so a wrap shows as a count smaller than the last.
 '
 ' THE ORDER OF THE TWO READS IS WHAT MAKES THE SELF-ANSWER SAFE. Liveness is read first, then
 ' the counter. The worker publishes every answer before it releases its alive lock, and a
@@ -9613,6 +10087,10 @@ PRI awaitAnswer(me, req) : status | bAlive, delta, t0
 ' @local bAlive - aliveHeld() as read on this pass, before the counter
 ' @local delta - The slice, in clocks
 ' @local t0 - GETCT() at the start of the wait
+' @local sinceCall - A date request's elapsed count since its call, this slice
+' @local ePrev - The same, the slice before
+' @local wraps - The counter wraps in that count so far
+' @local bAgeHeld - TRUE once a test hook has stopped this wait's age publication
 
   t0 := GETCT()
   repeat until LONG[@cog_done][me] == req
@@ -9622,6 +10100,21 @@ PRI awaitAnswer(me, req) : status | bAlive, delta, t0
       delta := 0
 #endif
     waitAttention(delta)                                ' until the worker's COGATN, or one slice
+    if LONG[@cog_cmd][me] == CMD_SET_DATE               ' publish the date request's wrap count and phase
+      sinceCall := GETCT() - LONG[@cog_p2][me]
+      if sinceCall +< ePrev
+        wraps++
+      ePrev := sinceCall
+#ifdef SD_INCLUDE_TEST_HOOKS
+      if test_age_stop_cog == me
+        if (0 - sinceCall) +<= test_age_stop_clocks     ' within that many clocks of the next wrap
+          test_age_stop_cog := NO_COG
+          bAgeHeld := TRUE                              ' the last value published stays: its sample came just before the wrap
+      ifnot bAgeHeld
+        LONG[@cog_age_w][me] := (wraps << 1) | (sinceCall >> 31)
+#else
+      LONG[@cog_age_w][me] := (wraps << 1) | (sinceCall >> 31)
+#endif
     bAlive := aliveHeld()                               ' liveness first,
 #ifdef SD_INCLUDE_TEST_HOOKS
     if test_wait_pause_cog == me
@@ -9661,19 +10154,26 @@ PRI waitAttention(delta) | dClocks
         waitatn                 wc
   end
 
-PRI answer(cog, code, data)
+PRI answer(cog, code, data, bLocked)
 ' Publish an answer for a request that was not run: status, then data, then the counter, in
 ' that fixed order, and wake the cog if it is running. Used by the worker (a stopped caller
 ' skipped at dispatch, the drain at CMD_STOP, the orphan check) and by a recovery.
 '
+' THE QUEUE LOCK IS ALWAYS A SHORT HOLD. The orphan check and a recovery answer while they
+' hold queue_lock, and every other holder waits on it (an append retries; returnPair() and a
+' recovery give up after QUEUE_WAIT_MS and leave the pair unreturned). So an answer made under
+' the lock never takes the test build's publish-gap pause; only answers made without it do.
+'
 ' @param cog - The cog whose slot is answered
 ' @param code - The status
 ' @param data - The data result
+' @param bLocked - TRUE when the caller holds queue_lock
 
   LONG[@cog_status][cog] := code
   LONG[@cog_result][cog] := data
 #ifdef SD_INCLUDE_TEST_HOOKS
-  testPause(test_publish_gap_ms)
+  ifnot bLocked
+    testPause(test_publish_gap_ms)                      ' never while queue_lock is held
   if onWorker()
     LONG[@test_answer_count][cog]++
 #endif
@@ -9693,6 +10193,8 @@ PRI orphanCheck()
     test_orphan_paused := 0
 #endif
   repeat until LOCKTRY(queue_lock)
+    if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+      clockRefresh()                                    ' the clock's guard: a holder halted by a debugger, or a test hook, can hold the lock for seconds
   orphanBody()
   LOCKREL(queue_lock)
 
@@ -9720,7 +10222,7 @@ PRI orphanBody() | ringHead, ringTail, idx, ringIdx, bQueued
             bQueued := TRUE
           ringIdx := (ringIdx + 1) & 7
         ifnot bQueued
-          answer(idx, E_NOT_MOUNTED, E_NOT_MOUNTED)
+          answer(idx, E_NOT_MOUNTED, E_NOT_MOUNTED, TRUE)                       ' under queue_lock
 
 PRI returnPair(bStopped) : bDone | sess, lq, la, t0, cogIdx, me
 ' Give back a pair of lock numbers no worker uses any more: hold the queue lock, re-check
@@ -9836,8 +10338,8 @@ PRI returnPair(bStopped) : bDone | sess, lq, la, t0, cogIdx, me
 PRI reclaimDeadSession() : bDone | idx, t0, lq, bAlive
 ' With cog_id <> -1 and the worker gone (stopped by a COGSTOP, or by a COGINIT over its cog):
 ' answer every in-flight slot E_NOT_MOUNTED, clear the async flag of every stopped cog, reset
-' the mode and the serving fields, and close the session. Run by start() and by stop(), under
-' the queue lock, and idempotent.
+' the mode, the clock (the session's clock ends with it) and the serving fields, and close the
+' session. Run by start() and by stop(), under the queue lock, and idempotent.
 '
 ' WHY LIVENESS IS READ BEFORE cog_id, HERE AND IN EVERY CALLER. A worker that finishes its own
 ' CMD_STOP writes cog_id := -1 before it releases its alive lock. So the alive lock read free
@@ -9868,11 +10370,13 @@ PRI reclaimDeadSession() : bDone | idx, t0, lq, bAlive
       fifo_closed := 1
       repeat idx from 0 to 7
         if LONG[@cog_req][idx] <> LONG[@cog_done][idx]
-          answer(idx, E_NOT_MOUNTED, E_NOT_MOUNTED)
+          answer(idx, E_NOT_MOUNTED, E_NOT_MOUNTED, TRUE)                       ' under queue_lock
         ifnot COGCHK(idx)
           LONG[@cog_async][idx] := 0
       driver_mode := MODE_NONE
       flags := 0
+      clk_active := FALSE                               ' the dead session's clock ends with it: no worker writes it now
+      date_stamp := DATE_DEFAULT_STAMP                  ' getDate() between sessions reads the mount default
       serving_cog := NO_COG
       serving_cmd := CMD_NONE
       cog_id := -1
@@ -10021,10 +10525,35 @@ PRI testWaitEquals(pLong, value) : bSet | t0, elapsed
         lockLog(LK_HOOK_EXPIRE, pLong)
         return FALSE
 
+PRI pollStalled(pDeadline) : bStall
+' testPollStall()'s body, called by the armed card wait on each pass: TRUE while the stall
+' runs, and that pass then clocks nothing. Its first call extends the wait's deadline by the
+' stall, so the deadline cannot run out during it; its first call after the stall clears the
+' hook and returns FALSE, and the wait carries on as normal.
+'
+' @param pDeadline - Hub address of the wait's GETMS() deadline
+' @returns bStall - TRUE while the stall runs
+
+  ifnot test_poll_stall_started
+    test_poll_stall_started := 1
+    test_poll_stall_t0 := GETMS()
+    LONG[pDeadline] += test_poll_stall_ms
+  if GETMS() - test_poll_stall_t0 < test_poll_stall_ms
+    return TRUE
+  test_poll_stall_site := 0
+  test_poll_stall_started := 0
+
 PRI lockLog(event, number) | me, place, base
 ' Record one lock event in this cog's own ring of the lock log (debugLockLog()). Each cog
 ' writes only its own ring, so no lock is needed. An event identical to the cog's last one is
 ' folded into it, counting the repeat.
+'
+' THE ORDER COMES FROM A SEQUENCE NUMBER, NOT A TIME. Every new entry takes the next number
+' of one counter all cogs share, so entries of different cogs merge in the order they were
+' made however far apart in time they are; a counter reading would alias after one wrap. The
+' read and the increment are two hub operations, so two cogs logging within the same few
+' instructions can take the same number, and the merge may then put either first. An entry
+' is made just after its event, so the log cannot order two events that close anyway.
 '
 ' @param event - An LK_* event
 ' @param number - The lock number, cog or session it concerns
@@ -10042,7 +10571,7 @@ PRI lockLog(event, number) | me, place, base
         return
   place := LONG[@test_lock_log_next][me]
   base := @test_lock_log + (me * LOCK_LOG_PER_COG + place) * 16
-  LONG[base][0] := GETCT()
+  LONG[base][0] := test_lock_log_seq++
   LONG[base][1] := event
   LONG[base][2] := number
   LONG[base][3] := me
@@ -10770,7 +11299,6 @@ PRI do_mount() : status | reserved, pPart, pVBR, pFSI, p_entry, next_cluster, rd
             DEBUG[CH_MOUNT]("  [do_mount] FAT[1] = ", uhex_long_(LONG[@fat_buf + FAT1_CELL_OFFSET]), ", volume flags ", uhex_byte_(vol_flags_mount))
             longfill(@cog_dir_sec, root_sec, 8)                                                  ' All cogs start at root
             idle_flush_clocks := clkfreq / 1000 * IDLE_FLUSH_MS                                  ' Auto-flush threshold
-            ct_tick_clocks := clkfreq * 2                                                        ' 2-second clock tick interval
 
             ' Check root directory for authoritative volume label entry (ATTR_VOLUME_ID)
             ' The root directory entry is the primary source per the FAT32 spec;
@@ -10842,8 +11370,11 @@ PRI do_mount() : status | reserved, pPart, pVBR, pFSI, p_entry, next_cluster, rd
               DEBUG[CH_MOUNT]("  [do_mount] FSInfo: sector not present")
 
             DEBUG[CH_MOUNT]("  [do_mount] SUCCESS")
-            if date_stamp == 0
-              setdate(2009,01,27,07,00,00)
+            ' The mount default, 2009-01-27 07:00:00, only for a session with no date yet: a
+            ' remount within a session keeps the running clock. Set directly: the public
+            ' setDate() is a queued request, and a request made on the worker is refused.
+            ifnot clk_active
+              do_set_date(dateToDay(2009, 1, 27), 7 * 3_600, 0, 0, GETCT())
             flags |= F_MOUNTED
             vol_mark_pending := TRUE                                                             ' each write of the session marks the volume in use until one mark succeeds (markVolumeDirty())
 
@@ -16968,6 +17499,8 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
   ' If MISO still held low, keep clocking until card releases or timeout
   flush_extra := 0
   repeat while (pinr(miso) == 0) AND (flush_extra < RECOVERY_BUSY_TIMEOUT_CLKS)
+    if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+      clockRefresh()                                                            '  the clock's guard: this wait can run about 2 s
     pinh(sck)
     waitus(10)
     pinl(sck)
@@ -17197,6 +17730,13 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
     timeout := GETMS() + ACMD41_TIMEOUT_SECS * 1000                             '  2 second timeout
 
     repeat
+      if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+        clockRefresh()                                                          '  the clock's guard: this loop runs up to ACMD41_TIMEOUT_SECS
+#ifdef SD_INCLUDE_TEST_HOOKS
+      if test_poll_stall_site == SITE_ACMD41
+        if pollStalled(@timeout)
+          next                                                                  '  the hook: this pass sends no command
+#endif
       resp := cmd(CMD55, 0)                                                     '  APP_CMD prefix
       if cmd_r1_ms < 0                                                     ' cmd() returns 0 on R1 timeout, byte-identical to a valid R1=$00 clean
         DEBUG[CH_INIT]("    [initCard] CMD55 R1 NEVER ARRIVED (cmd() timed out)")
@@ -17496,6 +18036,8 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms,
     r1_start_ms := GETMS()
     timeout := r1_start_ms + 1000                                                 '  1s timeout
     repeat
+      if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+        clockRefresh()                                                              '  the clock's guard, between polls: every card command passes here
       response := sp_transfer(-1,8)                                                 '  read 1st byte of reply
 #ifdef SD_INCLUDE_DEBUG
       diag_cmd_r1_polls++
@@ -17636,6 +18178,9 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
 ' @local attempt - CRC retry loop counter
 ' @local inject_fail - Targeted fault injection armed for this sector (test hooks only)
 
+  if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+    clockRefresh()                                                              '  the clock's guard, before any part of the read
+
 ' Select buffer and cache based on type
 
   case buf_type
@@ -17747,6 +18292,13 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
       timeout := GETMS() + card_read_timeout_ms                                 ' CSD-based timeout (ms)
       loop_ctr := 0
       repeat
+        if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+          clockRefresh()                                                        ' the clock's guard, between polls: the card waits for the next clock
+#ifdef SD_INCLUDE_TEST_HOOKS
+        if test_poll_stall_site == SITE_TOKEN
+          if pollStalled(@timeout)
+            next                                                                ' the hook: this pass clocks nothing
+#endif
         rxByte := sp_transfer_8($FF)
         loop_ctr++
         if rxByte == $FE
@@ -18133,6 +18685,8 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
       ' Read each sector
       sectors_read := 0
       repeat count
+        if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+          clockRefresh()                                                        ' the clock's guard, between blocks, before the token wait: never inside a burst
         p_buf := p_buffer + (sectors_read * SECTOR_SIZE)                        ' Calculate buffer position
 
         ' Wait for data token ($FE) for this sector
@@ -18668,6 +19222,9 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 #ifdef SD_WRITE_TRACE
 ' @local wt_rec - Address of the next attempt's trace record
 #endif
+
+  if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+    clockRefresh()                                                              ' the clock's guard, before any part of the write
 
 ' Select buffer and cache based on type
 
@@ -19499,6 +20056,8 @@ PRI reinitForResend() : status | resp, deadline, acmd41_arg, bReady
     status := E_TIMEOUT
     deadline := GETMS() + ACMD41_TIMEOUT_SECS * 1000
     repeat
+      if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+        clockRefresh()                                  ' the clock's guard: this loop runs up to ACMD41_TIMEOUT_SECS
       resp := cmd(CMD55, 0)
       if cmd_r1_ms >= 0 AND resp <= R1_IN_IDLE
         resp := cmd(ACMD41, acmd41_arg)
@@ -19727,6 +20286,8 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
       sectors_written := 0
       failure_path := 0                                                         ' 0=ok, 1=card state unknown, 2=card answered the block, 3=stuck busy
       repeat count
+        if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+          clockRefresh()                                                        ' the clock's guard, between blocks, before the start token: never inside a burst
         p_buf := p_buffer + (sectors_written * SECTOR_SIZE)                     ' Calculate buffer position
 
         ' Send multi-block write start token ($FC, NOT $FE!)
@@ -20178,6 +20739,8 @@ PRI waitDataToken() : status | timeout, resp
   last_cmd18_result := 1                                                        ' Default: timeout
   timeout := GETMS() + card_read_timeout_ms                                     ' CSD-based timeout (ms)
   repeat
+    if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+      clockRefresh()                                                            ' the clock's guard, first in every poll: it runs even when the first poll finds the token
     resp := sp_transfer_8($FF)
     if resp == TOKEN_START_BLOCK                                                ' $FE = data coming
       last_cmd18_token := resp
@@ -20290,9 +20853,10 @@ PRI waitBusyComplete() : status | timeout, resp, started, polls, started_ct
   last_busy_timed_out := 0
 #endif
   ' sysclk-resolution bracket around the SAME poll loop
-  ' last_busy_ms already watches. GETCT() is read here, OUTSIDE the loop, and
-  ' again after it -- never inside -- so this adds zero bus time to the busy
-  ' wait. GETCT is the free-running 32-bit system counter; it wraps every
+  ' last_busy_ms already watches. The bracket reads GETCT() here, OUTSIDE the loop,
+  ' and again after it -- never inside -- so the bracket adds zero bus time to the
+  ' busy wait (the clock's guard inside the loop is its own reading, and counts
+  ' the clock only once a second). GETCT is the free-running 32-bit system counter; it wraps every
   ' 2^32 sysclks (~13.4s at 320MHz, longer at any lower clkfreq). A plain
   ' unsigned subtraction (GETCT() - started_ct) is correct across that wrap
   ' by two's-complement modular arithmetic, PROVIDED the true elapsed time is
@@ -20318,6 +20882,13 @@ PRI waitBusyComplete() : status | timeout, resp, started, polls, started_ct
   started_ct := GETCT()
 #endif
   repeat
+    if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+      clockRefresh()                                                            ' the clock's guard, between polls: a count once a second, not a read of the bus
+#ifdef SD_INCLUDE_TEST_HOOKS
+    if test_poll_stall_site == SITE_BUSY
+      if pollStalled(@timeout)
+        next                                                                    ' the hook: this pass clocks nothing
+#endif
     resp := sp_transfer_8($FF)
 #ifdef SD_INCLUDE_HEALTH
     polls++
@@ -21041,6 +21612,8 @@ PRI probeDataCrc() | rxByte, idx, timeout, recv_crc, calc_crc, got_token
   got_token := FALSE
   timeout := GETMS() + card_read_timeout_ms
   repeat
+    if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+      clockRefresh()                                                            ' the clock's guard, between polls
     rxByte := sp_transfer_8($FF)
     if rxByte == $FE
       got_token := TRUE
@@ -21054,6 +21627,8 @@ PRI probeDataCrc() | rxByte, idx, timeout, recv_crc, calc_crc, got_token
   else
     ' Read 512 data bytes + 2 CRC bytes byte-by-byte (no streamer)
     repeat idx from 0 TO SECTOR_SIZE - 1
+      if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+        clockRefresh()                                                          ' the clock's guard: each byte can wait up to RX_POLL_LIMIT
       BYTE[@buf + idx] := sp_transfer_8($FF)
     recv_crc := sp_transfer_8($FF) << 8
     recv_crc |= sp_transfer_8($FF)
@@ -21172,6 +21747,8 @@ PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc,
   got_token := FALSE
   timeout := GETMS() + card_read_timeout_ms
   repeat
+    if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+      clockRefresh()                                                            ' the clock's guard, between polls
     rxByte := sp_transfer_8($FF)
     if rxByte == $FE
       got_token := TRUE
@@ -21186,6 +21763,8 @@ PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc,
     return
 
   repeat idx from 0 TO SECTOR_SIZE - 1
+    if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+      clockRefresh()                                                            ' the clock's guard: each byte can wait up to RX_POLL_LIMIT
     BYTE[@fat_buf + idx] := sp_transfer_8($FF)
   sp_transfer_8($FF)                                                            ' discard CRC byte 1
   sp_transfer_8($FF)                                                            ' discard CRC byte 2
@@ -21215,6 +21794,8 @@ PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc,
   ' to hp = N+1 whenever 2N does not divide clkfreq evenly.
   operating_hp := -1
   repeat hp from default_hp TO 32
+    if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+      clockRefresh()                                                            ' the clock's guard: the sweep runs one probe per period and sample
     freq_for_hp := (clkfreq + (2 * hp) - 1) / (2 * hp)
     applySPISpeed(freq_for_hp)
 
@@ -21224,6 +21805,8 @@ PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc,
     ' is no value in burning the remaining samples.
     hp_is_clean := TRUE
     repeat sample from 1 TO PROBE_SCK_SAMPLES
+      if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+        clockRefresh()                                                          ' the clock's guard
       sec_in_buf := -1                                                          ' force re-read (bypass cache)
       status := readSector(0, BUF_DATA)
       if status < 0
@@ -21472,6 +22055,8 @@ PRI fetchDataRegisterOnce(cmd_num, arg, p_buf, byte_count) : status | timeout, i
   ' GETMS-based deadlines (GETCT-based ones overflow at low sysclk)
   timeout := GETMS() + 1000                             '  1s timeout
   repeat
+    if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+      clockRefresh()                                    '  the clock's guard, between polls
     resp := sp_transfer_8($FF)
     if (resp & $80) == 0                                '  valid R1 has bit 7 = 0
       quit
@@ -21487,6 +22072,8 @@ PRI fetchDataRegisterOnce(cmd_num, arg, p_buf, byte_count) : status | timeout, i
     status := E_TIMEOUT                                 ' Until the token arrives, that is what happened
     timeout := GETMS() + 1000                           '  1s timeout
     repeat
+      if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+        clockRefresh()                                  '  the clock's guard, between polls
       resp := sp_transfer_8($FF)
       if resp == TOKEN_START_BLOCK                      '  $FE = data coming
         quit
@@ -21496,6 +22083,8 @@ PRI fetchDataRegisterOnce(cmd_num, arg, p_buf, byte_count) : status | timeout, i
     if resp == TOKEN_START_BLOCK
       ' Read data bytes into caller's buffer
       repeat idx from 0 TO byte_count - 1
+        if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+          clockRefresh()                                '  the clock's guard: each byte can wait up to RX_POLL_LIMIT
         BYTE[p_buf + idx] := sp_transfer_8($FF)
 
       ' Read the 2-byte CRC that follows the register data (high byte first)
@@ -22104,6 +22693,8 @@ PRI readSectorSlow(sector, p_buffer) : status | rxByte, idx, timeout
   status := E_TIMEOUT                                   '  assume failure
   timeout := GETMS() + card_read_timeout_ms
   repeat
+    if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+      clockRefresh()                                    '  the clock's guard, between polls
     rxByte := sp_transfer_8($FF)
     if rxByte == $FE
       status := 0                                       '  got start token
@@ -22117,6 +22708,8 @@ PRI readSectorSlow(sector, p_buffer) : status | rxByte, idx, timeout
   if status == 0
     ' Read 512 bytes one at a time using sp_transfer_8
     repeat idx from 0 TO SECTOR_SIZE - 1
+      if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+        clockRefresh()                                  '  the clock's guard: each byte can wait up to RX_POLL_LIMIT
       BYTE[p_buffer + idx] := sp_transfer_8($FF)
 
     ' Read and capture 2 CRC bytes (high byte first per SD protocol)
@@ -22223,6 +22816,8 @@ PRI do_erase_block(start_sector) : status | resp, end_sector, timeout, failed_cm
         status := E_TIMEOUT
         timeout := GETMS() + WRITE_TIMEOUT_MS
         repeat
+          if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz
+            clockRefresh()                              ' the clock's guard, between polls
           if sp_transfer_8($FF) == $FF
             status := 0
             quit

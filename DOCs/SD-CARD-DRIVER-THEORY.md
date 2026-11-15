@@ -342,6 +342,8 @@ the driver, and do not call any of them while another cog is inside `stop()`.
 | Command | Value | Parameters | Returns |
 |---------|-------|------------|---------|
 | `CMD_SET_VOL_LABEL` | 46 | param0=label string | status |
+| `CMD_STOP` | 89 | -- | status (the final unmount's); accepted in every mode |
+| `CMD_SET_DATE` | 90 | param0=days since 1980-01-01, param1=seconds of the day, param2=the caller's `GETCT()` at its call | status; accepted in every mode |
 
 **Conditional Commands:**
 
@@ -1430,6 +1432,20 @@ The flush is started by the worker itself, so unlike every other write path ther
 
 The field is sticky on the first failure and is cleared only by `clearFlushError()`. Flushes run on a timer, so a later clean one would otherwise erase the report before the application ever polled for it. A failed flush leaves the handle `HF_DIRTY`, so the data is still in the driver's buffer and a later `syncHandle()` or `closeFileHandle()` can still land it.
 
+## Clock
+
+The clock that stamps new and changed directory entries is **measured, not ticked**. The worker keeps the date as a day number since 1980-01-01, the seconds of that day, and the clocks counted past the last whole second (`clk_frac`). At each **count** (`clockRefresh()`) it adds `GETCT() - clk_last_ct`, the system clocks since the last count, at the `clkfreq` they ran at: whole seconds go into the date, the remainder stays in `clk_frac`, and nothing is truncated however often it counts. Each count that completes a second rebuilds `date_stamp`, the packed FAT value the stamping code reads, with one long store, so a reader on another cog (`getDate()`) always sees one whole value. The calendar walk runs only when the day changes. Past 2107-12-31 the clock reads 2107-12-31 23:59:58: FAT's 7-bit year field has no later year.
+
+**The refresh bound.** A 32-bit counter difference is exact for any interval under one counter wrap (2^32 clocks, 13.42 s at 320 MHz). The worker counts at every dispatch, on every idle pass, and at a **guard** — `if (GETCT() - clk_last_ct) +>= clk_tick_clocks OR clkfreq <> clk_hz`, a count once a second (`CLOCK_TICK_MS`) or at a clock change — placed first in the body of every loop or wait in the worker that can run for a second or more: every card command's R1 poll, the start-token and busy polls, the multi-block loops, the init loops, the byte-by-byte probe receives, and the entries of `readSector()` and `writeSector()`. Every stretch between two guards is short in-memory work, a wait of at most 100 ms, or one streamer burst (bounded by `XFI_POLL_LIMIT`), so two counts are never more than about 1.7 s apart at 320 MHz, against the 6.71 s of half a wrap. A guard never sits inside a streamer burst or between a smart-pin arm and its wait; the card is clocked by the host, so a count between two polls only delays the next clock edge. A command that runs for minutes therefore loses no time, and stamps it writes late in its run carry later times.
+
+**Why the upper counter long is never read.** In a cog whose group of four had no running cog at a wrap of the counter's lower long, `GETCT WC` reads the **upper** long short by one per missed wrap until the group's next wrap (erratum E3). The lower long is not affected. The clock reads only the lower long, and nothing reads `GETSEC()` or `GETMS()` for it, so it is right in any cog layout.
+
+**A clock change.** The clocks since the last count ran at `clk_hz`, so they are counted at `clk_hz`; then the remainder is converted to the new rate with `MULDIV64`, and later clocks are counted at the new rate. The driver cannot see the `clkset()` itself, so the clocks between the change and the next count are counted at the old rate: an error of `t × (f_new / f_old − 1)` for `t` seconds. With the driver idle `t` is one idle pass (microseconds); during a long command it can be a few hundred milliseconds. So `clkfreq` is changed only while the driver is idle.
+
+**`setDate()` is exact whatever it waits.** It is a queued command (`CMD_SET_DATE`). The caller takes `GETCT()` at its call and, while it waits, publishes how many times its elapsed count has wrapped and the top bit of its last sample (`cog_age_w`). The worker adds that many wraps to its own counter difference, and one more if the caller's last sample was in the upper half of a wrap and the worker's reading is in the lower half. It sets the clock as of the call, and starts counting from the same reading it measured the wait to.
+
+**The clock is driver-session state.** A session is one worker's life. `clockStart()` at worker entry begins it with no date; `mount()` sets the default, 2009-01-27 07:00:00, only when the session has none, so `unmount()` and `mount()` keep a running clock. `stop()` and the recovery of a stopped worker put `date_stamp` back to the default, which is also its initial value, so `getDate()` reads the default outside a session. The clock cannot outlive a session: between a `stop()` and the next `start()` no worker counts, and a lower-long difference cannot count an interval of a wrap or more.
+
 ## Defragmentation
 
 *Requires `SD_INCLUDE_DEFRAG`.*
@@ -1647,12 +1663,12 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `fileName() : pStr` | Name from the calling cog's own copy of the entry its last listing, open or create returned |
 | `fileSize() : size` | File size from that entry |
 | `attributes() : attr` | Attributes from that entry |
-| `setDate(y,m,d,h,mi,s)` | Set date/time for new files |
+| `setDate(y,m,d,h,mi,s)` | Set the clock new and changed files are stamped with, for this driver session (a queued command, exact however long it waits) |
 | `cardWarnings() : flags` | `CW_*` bitmask -- what this card cannot do properly |
 | `cardCapabilities() : flags` | `CC_*` bitmask -- what this card was proved to do |
 | `setCommandCRCChecking(enabled) : status` | CMD59. Turn the card's own CRC checking on or off -- of our command frames **and of our write data**. **Default on** for a card that proves it enforces (`CC_CRC_SUPPORTED` without `CW_NO_CMD_CRC`/`CW_NO_DATA_CRC`), off for every other card |
 | `commandCRCChecking() : bool` | Whether CMD59(1) is in force right now |
-| `getDate() : y, m, d, h, mi, s` | Get current clock (auto-increments from last `setDate()`) |
+| `getDate() : y, m, d, h, mi, s` | Get current clock (measured from the system counter since the last `setDate()`; the mount default outside a session) |
 | `getSPIFrequency() : hz` | Current SPI clock frequency |
 | `getCardMaxSpeed() : hz` | Card's reported max speed from CSD |
 | `getManufacturerID() : mid` | Card manufacturer ID byte |

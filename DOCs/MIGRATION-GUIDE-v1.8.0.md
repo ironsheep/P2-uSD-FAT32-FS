@@ -12,7 +12,8 @@ boot-sector label at mount, and the end of the clock. Section 16 covers a full d
 growing when a create needs room. Section 17 covers `stop()` handing the card back idle.
 Section 19 covers damaged chains: an empty file's delete, a seek on a short chain, an empty
 file's fragment count, and opening a cyclic chain for writing. Section 20 covers several cogs
-calling the driver at once.
+calling the driver at once. Section 21 covers the clock: measured from the system counter,
+owned by the driver session, and set by a queued `setDate()`.
 
 For the full picture of how error reporting now works, see
 [ERROR-HANDLING-GUIDE.md](ERROR-HANDLING-GUIDE.md).
@@ -770,6 +771,42 @@ failure does not retry it; `stop()` cannot return `E_DRIVER_BUSY`. Code that use
 `debugCogSlotState()` or `workerQueue()`. A task that uses relative paths on a cog id another
 task may have just left calls `changeDirectory(@"/")` first. Nothing else.
 
+## 21. The clock: measured, owned by the driver session, set by a queued `setDate()`
+
+**Before:** the worker advanced the clock by a 2-second tick it counted while idle, so a command
+that held the worker for seconds lost that time; `setDate()` wrote the date straight into the
+driver from the calling cog and returned at once; and the date survived `stop()` and `start()`.
+
+**Now:** the clock is measured from the P2's system counter (its lower 32 bits) at every
+command, on every idle pass and inside every long wait, so no command, however long, loses
+time, and the stamps a long command writes are within about 1.7 s of real time. A change of
+`clkfreq` is followed; make it while the driver is idle. Four behaviours differ from v1.7.0:
+
+1. **A date no longer survives `stop()` and `start()`.** The clock belongs to the driver
+   session: `unmount()` and `mount()` keep it running, `stop()` ends it, and the next session
+   starts at the mount default, 2009-01-27 07:00:00. Between a `stop()` and the next
+   `start()`, `getDate()` reads that default.
+   *What to change:* call `setDate()` after every `start()` (or the first `mount()`) that
+   follows a `stop()`.
+2. **`setDate()` before `start()` returns `E_NOT_MOUNTED`** and sets nothing. v1.7.0 wrote the
+   date straight into the driver.
+   *What to change:* call `setDate()` after `start()` or `mount()`.
+3. **`setDate()` is a queued command.** It can wait behind other cogs' commands, and the time
+   it sets is still exactly the time of the call. From a cog whose own async operation is
+   outstanding it returns `E_ASYNC_BUSY` and sets nothing; v1.7.0's returned at once and never
+   refused.
+   *What to change:* collect or cancel the async operation first.
+4. **The demo shell's `date` command** (`src/DEMO/SD_demo_shell.spin2`) sets the clock for the
+   current driver session only. `format`, `audit` and `fsck` stop the driver when no volume is
+   mounted (with one mounted they unmount, which keeps the date), and `card` and `bench` stop it
+   only when they started it, that is, when no volume was mounted on entry. A stop ends the
+   date, and the clock then reads the mount default until `date` is entered again. The shell's
+   help says so.
+
+`getDate()` now reads one value the worker writes whole, so its six results always belong to
+one instant. Before the first `start()` it returns the mount default; before, it returned a
+zero stamp (year 1980, month and day 0) until the first mount.
+
 ---
 
 ## Summary: what actually breaks
@@ -841,6 +878,10 @@ task may have just left calls `changeDirectory(@"/")` first. Nothing else.
     start, that tested `cancelAsync()` for `SUCCESS` after a failed operation, that handles
     lifecycle failures without `E_DRIVER_BUSY`, or that used `debugLockState()`,
     `debugGetAsyncState()` or `workerMailbox()`; see section 20.
+25. Code that called `setDate()` before `start()`, or once and then relied on the date across a
+    `stop()` and `start()`: the date is now set only in a running session and ends with it, so
+    call `setDate()` after each `start()` or first `mount()`. A `setDate()` from a cog with its
+    own async operation outstanding returns `E_ASYNC_BUSY`; see section 21.
 
 Everything else about these two methods -- their parameters, and the shape of a partial
 transfer -- is unchanged.

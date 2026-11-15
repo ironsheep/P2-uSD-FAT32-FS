@@ -21,7 +21,7 @@ This project provides a robust, high-performance SD card driver for the P2 micro
 - **Card-side CRC checking (CMD59)**: every command frame carries its own CRC-7. Mount probes each card with a deliberately wrong CRC and reports through `cardCapabilities()` whether it actually enforces. **On a card that does, mount leaves the card's CRC checking on**, and that covers write data as well as commands: measured on a card in the test rig, a block sent with a wrong CRC is stored silently with checking off and refused with it on. Cards that do not prove enforcement, that misbehave under it, or that fake their read CRC are left with checking off -- the state the SPI interface powers up in. `setCommandCRCChecking()` turns it on or off by hand and `commandCRCChecking()` reports which is in force. `stop()` turns it back off, handing the card back as it powered up.
 - **Directory Operations**: Create, navigate, and enumerate directories (index-based and handle-based)
 - **File Operations**: Create, open, read, write, seek, rename, delete
-- **Live Timestamps**: `setDate()`/`getDate()` with 2-second auto-advance for file creation and modification stamps
+- **Live Timestamps**: `setDate()`/`getDate()`: a clock measured from the system counter, kept for the driver session, for file creation and modification stamps
 - **Auto-Flush**: Dirty handles flushed after 200ms idle — protects against card removal data loss
 - **Non-Blocking Async I/O**: Optional `startReadHandle()`/`startWriteHandle()` for overlapping computation with SD I/O (`SD_INCLUDE_ASYNC`)
 - **Defragmentation**: `compactFile()` relocates fragmented files into contiguous clusters; `createFileContiguous()` pre-allocates contiguous space (`SD_INCLUDE_DEFRAG`)

@@ -109,6 +109,35 @@ behave alike, and high-speed mode can be left without stranding the card.
     `debugQueueEntries()` and `debugPairState()` (`SD_INCLUDE_DEBUG`), and `workerQueue()`
     (`SD_INCLUDE_STACK_CHECK`), the address of the arrival queue's head, tail, serving cog and
     serving command.
+- **The clock loses no time during a long command.** The worker advanced the clock by a
+  2-second tick it counted only while idle, so a command that held the worker for seconds (a
+  free-space scan of a large card, a long multi-block transfer) lost that time, and a gap of a
+  counter wrap or more was miscounted. The clock is now measured from the system counter's
+  lower 32 bits at every command, on every idle pass and inside every wait that can run for a
+  second or more, so no command loses time, and the stamps a long command writes are within
+  about 1.7 s of real time rather than its start time. It is right in any cog layout, follows a
+  change of `clkfreq` (make one while the driver is idle), and `getDate()` reads one value the
+  worker writes whole, so its six results always belong to one instant. Four behaviours change
+  (the migration guide, section 21, says what to do for each):
+  - **A date no longer survives `stop()` and `start()`.** The clock belongs to the driver
+    session: `unmount()` and `mount()` keep it running, `stop()` ends it, and the next session
+    starts at the mount default, 2009-01-27 07:00:00. Before, the old date carried into the new
+    session. Call `setDate()` after every `start()` (or first `mount()`) that follows a `stop()`.
+  - **`setDate()` before `start()` returns `E_NOT_MOUNTED`** and sets nothing. Before, it wrote
+    the date straight into the driver. Call `setDate()` after `start()` or `mount()`.
+  - **`setDate()` is a queued command.** It can wait behind other cogs' commands, and the time it
+    sets is still exactly the time of the call. From a cog whose own async operation is
+    outstanding it returns `E_ASYNC_BUSY`; before, it returned at once and never refused.
+    Collect or cancel the async operation first.
+  - **The demo shell's `date` command** sets the clock for the current driver session only.
+    `format`, `audit` and `fsck` stop the driver when no volume is mounted (with one mounted they
+    unmount, which keeps the session), and `card` and `bench` stop it only when they started it,
+    that is, when no volume was mounted on entry. A stop ends the date: the clock then reads the
+    mount default until `date` is entered again.
+  `getDate()` outside a session (before the first `start()`, after `stop()`) and before the first
+  `mount()` or `setDate()` of one reads the mount default; before, it read a zero stamp until the
+  first mount. Diagnostic API added: `debugClockMaxGapMs()`, `debugClockGapOverruns()` and
+  `debugClockGapReset()` (`SD_INCLUDE_DEBUG`).
 - **`closeFileHandle()` now reports a failed directory-entry write.** The per-handle record of
   the first failure, which a close returns when nothing in the close itself fails, was kept
   only for the write of a data sector. A failed read or write of the file's directory entry
