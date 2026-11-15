@@ -320,7 +320,7 @@ else
 PUB readDirectory(entry) : result
 ```
 
-This function iterates through entries in the current directory. Call it with entry index 0, 1, 2, etc. to get successive entries. Returns a pointer to the internal entry buffer, or 0 when no more entries exist.
+This function iterates through entries in the current directory. Call it with entry index 0, 1, 2, etc. to get successive entries. Returns a pointer to the calling cog's own 32-byte copy of the entry, or 0 when no more entries exist.
 
 **What a listing returns:** entries come in directory order, the order they are stored on the card. Deleted entries, long-name (LFN) entries and hidden, system and volume-label entries are skipped. Every other entry is returned, including the `.` and `..` entries that a subdirectory holds (the root has neither), so a loop that lists a subdirectory sees them too. `readDirectoryHandle()` (below) lists the same entries in the same order.
 
@@ -334,7 +334,7 @@ After `readDirectory()` returns successfully, use these methods:
 | `fileSize()` | long | Size in bytes (0 for directories) |
 | `attributes()` | byte | Attribute flags (see below) |
 
-> **Important:** The pointers returned by `fileName()` and the data from `attributes()` / `fileSize()` are only valid until the next call to `readDirectory()` or `readDirectoryHandle()`. If you need to keep a filename, copy it with `bytemove()` before reading the next entry.
+> **Important:** Each cog has its own copy of the entry, so another cog's calls never change what `fileName()`, `attributes()` and `fileSize()` report to this one. The copy is replaced by this cog's next successful `readDirectory()`, `readDirectoryHandle()`, `openFileRead()`, `openFileWrite()`, `createFileNew()` or `createFileContiguous()`, and cleared by `unmount()`; no other call changes it. If you need to keep a filename, copy it with `bytemove()` before reading the next entry.
 
 **Attribute Flags:**
 | Value | Meaning |
@@ -366,7 +366,7 @@ PUB listDirectory() | entry_num, p_entry
 
 ### Handle-Based Directory Enumeration
 
-For more advanced use cases, the driver provides handle-based directory enumeration. This lets you enumerate a specific directory **without changing your CWD**, and supports concurrent enumeration from multiple cogs since each handle has its own state.
+For more advanced use cases, the driver provides handle-based directory enumeration. This lets you enumerate a specific directory **without changing your CWD**, and supports concurrent enumeration from multiple cogs: each handle has its own place in its directory, and each cog gets its own copy of every entry it is handed, made before the call returns.
 
 ```spin2
 PUB openDirectory(p_path) : handle
@@ -884,12 +884,16 @@ Returns `SUCCESS` (0) or a negative error code: `E_FILE_NOT_FOUND` when the file
 
 ### Concept
 
-The P2 has 8 cogs, and the SD driver is designed for safe concurrent access from any of them. The driver runs a dedicated worker cog that serializes all SPI operations through a hardware lock — your application cogs never touch the SPI bus directly.
+The P2 has 8 cogs, and the SD driver is designed for safe concurrent access from any of them. The driver runs a dedicated worker cog that owns the SPI bus — your application cogs never touch it directly. Each cog that calls the driver has its own mailbox slot: a call writes its request there and joins an arrival queue, and the worker serves the queue first come, first served, publishing each answer into the asking cog's own slot. A call waits only for the calls other cogs made before it.
 
 ### What Each Cog Gets
 
-- **Its own current working directory (CWD)** — cog A can navigate to `/LOGS` while cog B works in `/DATA`
+- **Its own current working directory (CWD)** — cog A can navigate to `/LOGS` while cog B works in `/DATA`. Every cog starts at the root when the volume is mounted
+- **State that ends with the cog** — when a cog stops, the driver releases what it kept for it: its CWD goes back to the root, its error slot and entry copy are cleared, and an async operation it left uncollected ends. This happens at the next command any cog sends, or within about a millisecond while the worker is idle. The driver sees only whether a cog id is running, so a task started on that id before either comes (the worker busy without a break since the stop) can still find the stopped task's state; a task that uses relative paths and may start that way on a reused cog id calls `changeDirectory(@"/")` first
+- **⚠ A request of a cog that has stopped can still run, with the stopped program's buffer pointers**, when a new program starts on the same cog id before the worker reaches that request (NEWCOG takes the lowest free cog, so reuse is likely). Never stop a cog that is inside a driver call, or that has an async operation outstanding, and then start another program before the driver has seen the stop: cancel or collect first
+- **Its own async operation** — each cog may have one async operation outstanding, and several cogs may have one at once. While a cog's is outstanding, that cog's other calls return `E_ASYNC_BUSY` at once (except `isComplete()`, `getResult()`, `cancelAsync()` and `stop()`); other cogs are never blocked by it
 - **Its own error slot** — `error()` returns the last error for the calling cog only
+- **Its own results** — the handle, count, size or position a call returns, and the directory entry a listing returns (the pointer, `fileName()`, `fileSize()`, `attributes()`), belong to the calling cog: another cog's call made at the same moment never replaces them
 - **Shared file handles** — handles are allocated from a common pool and can be used from any cog. A handle one cog has closed is refused (`E_INVALID_HANDLE`) in every cog, so a stale copy held elsewhere cannot act on the file that next takes its slot
 
 ### Singleton Pattern
@@ -914,10 +918,14 @@ PUB readerTask() | handle, buf[128], bytes_read
 
 ### Rules for Multi-Cog Access
 
-1. **Mount from one cog only.** Call `mount()` before starting other cogs that use the driver.
+1. **Start the driver from one cog.** Let `start()`, the first `mount()` or `initCardOnly()` return before another cog calls the driver, and do not call any of them while another cog is inside `stop()`. Calls that break this rule can start two workers and corrupt a card command. Call `mount()` before starting other cogs that use the driver. Once the worker runs, a `mount()` from another cog is safe: the worker checks on the worker whether the volume is already mounted, and a second mount returns `SUCCESS` and changes nothing.
 2. **One writer per file.** Only one write handle per file is allowed across all cogs. Different files can be open for writing simultaneously.
 3. **Close handles when done.** Handles are a shared resource (default 6 total).
-4. **Don't call `stop()` or `unmount()` while other cogs are using the driver.**
+4. **`stop()` and `unmount()` end the session for every cog.** `stop()` is queued like any call: the calls other cogs made before it are served first, and it never stops the worker inside a command. Every cog queued behind it is answered `E_NOT_MOUNTED`. It never waits for another cog's async result to be collected: that result was answered before `stop()`'s turn and stays collectable, so the other cog's `getResult()` still returns it. `stop()` cancels its own cog's async operation first. A second `stop()` made meanwhile returns `SUCCESS`. After `stop()`, every call from any cog that needs the worker returns `E_NOT_MOUNTED` until `mount()`, `initCardOnly()` or `start()` starts the driver again (and `stop()` itself returns `SUCCESS`); none of those three may be called while another cog's `stop()` is under way. `unmount()` releases every cog's open handles. Finish the other cogs' use of the driver first.
+5. **The driver uses two hardware locks.** It allocates them at `start()` and returns them at `stop()`. After a worker stopped some other way (a `COGSTOP`, or a `COGINIT` over its cog), every cog waiting on it gets `E_NOT_MOUNTED` within about a millisecond, and the next `stop()` or `start()` returns the locks. If another program starts on the driver's worker cog after that worker was stopped some other way than `stop()`, the next `start()` or `stop()` can take up to 0.7 s longer. `start()` returns `E_DRIVER_BUSY` when a stop or that recovery is still under way when its wait runs out (`mount()` and `initCardOnly()` return it through `start()`); `stop()` never does. Retry.
+6. **Attention.** While a cog waits inside a driver call, the driver consumes that cog's attention flag (`COGATN` to it).
+7. **Tasks.** The cooperative tasks of one cog share that cog's slot: a blocking call holds every task on the cog, an async start makes the slot busy for all of them, and one task's `getResult()` collects another task's result. Use the driver from one task per cog.
+8. **A command that never finishes holds everyone.** In a build with `SD_INCLUDE_STACK_CHECK` (never a shipping tier), a worker-stack overflow halts the worker while it still holds its alive lock; the caller being served, every cog queued behind it, and a later `stop()` then wait for ever.
 
 > **See also:** [SD_example_multicog.spin2](../src/EXAMPLES/SD_example_multicog.spin2) for a complete working example.
 
@@ -927,7 +935,7 @@ PUB readerTask() | handle, buf[128], bytes_read
 
 ### Concept
 
-The standard `readHandle()` and `writeHandle()` calls are **blocking** — the calling cog halts (via `WAITATN`) until the SD card finishes. For many applications this is fine. But when your cog has real-time work — sensor polling, control loops, display updates — those 5-50ms SD transfers waste millions of clock cycles.
+The standard `readHandle()` and `writeHandle()` calls are **blocking** — the calling cog waits until the SD card finishes. For many applications this is fine. But when your cog has real-time work — sensor polling, control loops, display updates — those 5-50ms SD transfers waste millions of clock cycles.
 
 The async API lets you **start** a read or write, **keep running** while the worker cog handles the SD transfer, then **collect the result** when you're ready.
 
@@ -952,7 +960,7 @@ OBJ
 2. DO WORK — Your cog runs freely while the SD transfer happens
              Poll sd.isComplete() when convenient
 3. COLLECT — sd.getResult() returns bytes read/written
-             Releases the lock so other cogs can use the driver
+             Frees this cog's slot for its next call
 ```
 
 ### API Reference
@@ -961,43 +969,42 @@ OBJ
 |--------|-------------|
 | `startReadHandle(handle, buffer, count)` | Begin async read. Returns `PENDING` (1) or negative error |
 | `startWriteHandle(handle, buffer, count)` | Begin async write. Returns `PENDING` (1) or negative error |
-| `isComplete()` | Returns `TRUE` if the operation has finished |
-| `getResult()` | Returns bytes read/written (or error). Releases the lock |
-| `cancelAsync()` | Waits for worker to finish, discards result, releases lock |
+| `isComplete()` | Returns `TRUE` if the operation has finished (or the worker stopped before answering it) |
+| `getResult()` | Returns bytes read/written (or error), waiting if needed. Frees this cog's slot |
+| `cancelAsync()` | Waits for worker to finish, discards the count (a negative status is still returned), frees this cog's slot |
 
-### Important: Lock Behavior
+### Important: One Async Operation Per Cog
 
-While an async operation is in flight, the **API lock is held**. No other cog can issue SD commands until you call `getResult()` or `cancelAsync()`. This means:
+Each cog has its own mailbox slot, so **each cog may have one async operation outstanding,
+and several cogs may have one at the same time**. One cog's operation never blocks or refuses
+another cog's call. While your cog's operation is outstanding (queued, running, or answered and
+not yet collected):
 
-- Don't start an async op and forget about it — other cogs will block
-- Call `getResult()` as soon as you're ready for the data
-- If you need to bail out, call `cancelAsync()` (it still waits for the SPI transfer to finish safely)
-- Your own cog's **blocking** calls (`readHandle()`, `closeFileHandle()`, `unmount()`, ...)
-  return `E_ASYNC_BUSY` while your async op is in flight — collect or cancel first. The
-  lock is not re-entrant, so without this guard such a call could never return.
+- Your own cog's other calls (`readHandle()`, `closeFileHandle()`, `unmount()`, a second
+  `startReadHandle()`, ...) return `E_ASYNC_BUSY` at once — collect or cancel first. Such a
+  refusal never changes the pending result. `isComplete()`, `getResult()`, `cancelAsync()`
+  and `stop()` are the exceptions; `stop()` cancels the operation first.
+- Call `getResult()` as soon as you're ready for the data.
+- If you need to bail out, call `cancelAsync()` (it still waits for the SPI transfer to finish safely).
 
-### Important: One Async Operation, and It Belongs to One Cog
+### Important: An Async Operation Belongs to One Cog
 
-There is a **single in-flight slot for the whole driver**, not one per cog. A second cog
-that starts an async operation while one is pending gets `E_ASYNC_BUSY`.
-
-The operation also **belongs to the cog that started it**. Only that cog may collect it
+The operation **belongs to the cog that started it**. Only that cog may collect it
 with `getResult()` or drop it with `cancelAsync()`; another cog calling either gets
-`E_NO_ASYNC_OP` and changes nothing. `isComplete()` likewise reports `FALSE` in a cog that
-does not own the operation — that cog has none.
+`E_NO_ASYNC_OP` (it has no operation of its own) and changes nothing. `isComplete()` likewise
+reports `FALSE` in a cog that has no operation outstanding.
 
-This matters more than it looks. The async calls release the API lock as their last act,
-and only the cog holding a lock can release it. A cog collecting a result it does not own
-would mark the operation collected while its release did nothing, so the owner would keep
-the lock with no call left that releases it, and every other cog would wait for ever.
+An operation answered before another cog's `stop()` keeps its result: `getResult()` returns it
+after the stop. One queued behind a `stop()`, or whose worker was stopped some other way, is
+answered `E_NOT_MOUNTED`.
 
 ### Error Codes
 
 | Code | Constant | Description |
 |------|----------|-------------|
 | 1 | `PENDING` | Operation launched successfully |
-| -95 | `E_ASYNC_BUSY` | Another async operation is already in flight |
-| -96 | `E_NO_ASYNC_OP` | No async operation to get result from, or it belongs to another cog |
+| -95 | `E_ASYNC_BUSY` | This cog already has an async operation outstanding |
+| -96 | `E_NO_ASYNC_OP` | This cog has no async operation to get a result from |
 
 ### Example: Async Read with Sensor Polling
 
@@ -1061,7 +1068,7 @@ PUB logWithAsync(handle, p_data, count) | status, result
 |-----------|-----|
 | Simple file operations, no time pressure | `readHandle()` / `writeHandle()` (blocking) |
 | Cog has real-time work during SD transfers | `startReadHandle()` / `startWriteHandle()` (async) |
-| Multiple cogs issuing frequent SD commands | Blocking (async holds the lock longer) |
+| Multiple cogs issuing frequent SD commands | Either: each cog's calls are served in arrival order, and an async operation blocks no other cog |
 | Single cog with control loop + logging | Async (keeps control loop responsive) |
 
 ---
@@ -1207,14 +1214,16 @@ Returns the error code from the most recent operation. Thread-safe (each cog has
 | -47 | `E_FILE_OPEN` | `deleteFile()`, `rename()` or `moveFile()` on a file that has an open handle -- close it first. `deleteFile()` and `rename()` also on a directory that has a directory handle open, and `deleteFile()` on a directory that is a running cog's current directory -- close the handle, or change directory away, first |
 | -50 | `E_FILE_TOO_LARGE` | The file would pass `MAX_FILE_SIZE` (4 GB − 256): a write stopped at the cap, an entry above the cap was refused at open, or `createFileContiguous()` was asked for more |
 | -60 | `E_DISK_FULL` | No free clusters: a write or a new directory needs one, or a full directory needs one to grow into. Freeing space cures it. |
-| -64 | `E_NO_LOCK` | Couldn't allocate hardware lock |
-| -65 | `E_NO_COG` | No free cog to run the worker (all eight in use) |
+| -64 | `E_NO_LOCK` | Couldn't allocate a hardware lock (the driver needs two) |
+| -65 | `E_NO_COG` | No free cog to run the worker (all eight in use), or the worker launched did not start |
+| -66 | `E_DRIVER_BUSY` | `start()` found a stop or a recovery still under way when its wait ran out; `mount()` and `initCardOnly()` return it through `start()`. `stop()` never returns it. Retry, it clears by itself |
 | -7 | `E_IO_ERROR` | I/O error during read or write |
 | -90 | `E_TOO_MANY_FILES` | All file handles in use |
 | -91 | `E_INVALID_HANDLE` | Not a live handle: out of range, never issued, closed, or stale |
 | -92 | `E_FILE_ALREADY_OPEN` | File already open (same path) |
 | -93 | `E_WRONG_HANDLE_KIND` | A live handle of the wrong kind for this operation: a directory handle for a file method, a file handle for a directory method, or a write on a read handle (former name `E_NOT_A_DIR_HANDLE`, kept as an alias) |
 | -94 | `E_INVALID_PARAM` | A parameter out of range, such as a negative `readHandle()` or `writeHandle()` count |
+| -95 | `E_ASYNC_BUSY` | This cog already has a request outstanding: its own async operation is in flight or not yet collected (defined in every build) |
 
 ### Error Handling Pattern
 
@@ -1456,7 +1465,7 @@ PUB example()
 
 All SPI operations are performed by a dedicated worker cog. This:
 - Isolates timing-sensitive SPI operations from your application code
-- Provides multi-cog safety through a hardware lock
+- Provides multi-cog safety through one mailbox slot per cog and a first-come, first-served arrival queue
 - Allows the main cog to continue other work during SD operations
 
 ### Memory Usage
@@ -1464,7 +1473,7 @@ All SPI operations are performed by a dedicated worker cog. This:
 | Resource | Usage |
 |----------|-------|
 | Cogs | 1 (worker) |
-| Locks | 1 |
+| Locks | 2, allocated at `start()` and returned at `stop()` |
 | Hub RAM | ~6KB (handles + worker stack + sector buffers) |
 
 ---
@@ -1478,7 +1487,7 @@ These methods are always available in the core driver (no feature flags required
 |--------|-------------|
 | `mount(cs, mosi, miso, sck)` | Mount card, returns true/false |
 | `unmount()` | Unmount card cleanly |
-| `stop()` | Stop worker cog; returns the final unmount's status |
+| `stop()` | Stop worker cog once any other cog's command in progress has finished; returns the final unmount's status |
 | `error()` | Last error code for calling cog |
 | `handleError(handle)` | Why the last read/write on this handle came up short |
 | `lastFlushError()` | First failure of an automatic background flush (sticky) |
@@ -1522,9 +1531,9 @@ These methods are always available in the core driver (no feature flags required
 ### Information
 | Method | Description |
 |--------|-------------|
-| `fileName()` | Name of last directory entry |
-| `fileSize()` | Size of last directory entry in bytes |
-| `attributes()` | Attributes of last directory entry |
+| `fileName()` | Name of the calling cog's last listed, opened or created entry |
+| `fileSize()` | Size in bytes of that entry |
+| `attributes()` | Attributes of that entry |
 | `volumeLabel()` | Card volume label |
 | `setVolumeLabel(label)` | Set volume label |
 | `freeSpace()` | Free sectors on card |
@@ -1584,8 +1593,8 @@ For applications where the calling cog must keep running during SD transfers. Se
 | `startReadHandle(handle, buffer, count)` | Begin async read, returns `PENDING` (1) |
 | `startWriteHandle(handle, buffer, count)` | Begin async write, returns `PENDING` (1) |
 | `isComplete()` | Check if async operation has finished |
-| `getResult()` | Get bytes read/written, release lock |
-| `cancelAsync()` | Discard result, release lock |
+| `getResult()` | Get bytes read/written; frees this cog's slot |
+| `cancelAsync()` | Discard the count; frees this cog's slot |
 
 ### SD_INCLUDE_DEFRAG - File Defragmentation
 
@@ -1732,7 +1741,7 @@ The driver abstracts away all FAT32 complexity:
 - **Sector buffering:** Managing the 512-byte sector buffer
 - **Directory parsing:** Converting 8.3 names and navigating entries
 - **Path resolution:** Walking the directory tree for absolute paths
-- **Multi-cog safety:** Serializing access through a worker cog
+- **Multi-cog safety:** One mailbox slot per cog, served first come, first served by a worker cog
 - **Multiple file handles:** Track up to 6 open files/directories simultaneously (configurable)
 - **Single-writer enforcement:** Prevent data corruption from concurrent writes
 - **CRC validation:** Hardware-accelerated CRC-16 on every data block. The driver checks it on reads; on writes the card checks it, on every card that proves at mount that it enforces CRC checking, and a block it refuses is sent again

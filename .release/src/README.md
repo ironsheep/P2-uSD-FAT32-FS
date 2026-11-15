@@ -13,7 +13,7 @@ demo shell and several utilities both use it, so it lives here rather than insid
 
 Features:
 - Smart pin SPI with streamer DMA for hardware-accelerated transfers
-- Dedicated worker cog with hardware lock serialization
+- Dedicated worker cog serving calls from any cog, first come, first served
 - Multi-file handle system (up to 6 simultaneous file and directory handles, configurable)
 - Per-cog current working directory for safe multi-cog navigation
 - Handle-based file API: open, read, write, seek, close

@@ -14,13 +14,13 @@
 ''
 '' WHAT IT IS FOR. A write that lands where it should not changes memory nobody meant to change.
 '' The watch cog sees the change within one pass over its spans (a few hundred microseconds) and
-'' records it. The record names the moment: the system counter, the driver's mailbox (which command
-'' was in flight, and for which cog), who held lock 15 (the debugger's lock), and which cogs were
-'' running. A record is written once per change; the copy is then updated, so a long that keeps
+'' records it. The record names the moment: the system counter, the driver's arrival-queue block
+'' (workerQueue(): the queue's head and tail, and which command was in service, for which cog), who
+'' held lock 15 (the debugger's lock), and which cogs were running. A record is written once per change; the copy is then updated, so a long that keeps
 '' changing records each new value until the record table is full.
 ''
 '' WHAT IT CAN AND CANNOT SEE.
-''   - A record is the moment of DETECTION, up to one pass after the write: the mailbox, lock and
+''   - A record is the moment of DETECTION, up to one pass after the write: the queue, lock and
 ''     cog fields are read then, one long at a time. t is the system counter's low 32 bits, which
 ''     wraps every 13.4 s at 320 MHz; it orders records, it does not place them in the log.
 ''   - A long that changes and changes back within one pass, or is rewritten with its own value,
@@ -55,7 +55,7 @@ CON
   MAX_RECORDS   = 32                                    ' records kept; later changes are counted only
   REC_LONGS     = 10                                    ' longs per record (layout in report())
   REC_BYTES     = REC_LONGS * 4
-  MBOX_LONGS    = 4                                     ' mailbox longs copied into a record
+  MBOX_LONGS    = 4                                     ' driver queue-block longs copied into a record (workerQueue())
 
   ' Offsets, from w_nspans, of the longs the PASM cog reads and writes
   OFF_SPANS     = 4
@@ -89,20 +89,21 @@ PUB addSpan(pStart, nLongs) : bOk | slot
   w_nspans++
   bOk := true
 
-PUB start(watchCog, pMailbox) : cog
+PUB start(watchCog, pQueue) : cog
 '' Start the watch cog on the spans added so far, on cog watchCog.
 ''
 '' The caller has already checked watchCog is stopped: COGINIT on a fixed id stops whatever runs
 '' there.
 ''
 '' @param watchCog - The cog to run on (fixed, so the suite's cog map is unchanged)
-'' @param pMailbox - Hub address of the first of MBOX_LONGS mailbox longs to copy into each record
+'' @param pQueue - Hub address of the driver's queue block (sd.workerQueue()): the first of the
+''                 MBOX_LONGS longs copied into each record
 '' @returns cog - watchCog, or -1 when no span was added or it is already running
 
   cog := -1
   if w_cog >= 0 OR w_nspans < 1
     return
-  w_mbox := pMailbox
+  w_mbox := pQueue
   w_count := 0
   w_pass := 0
   w_missed := 0
@@ -171,9 +172,9 @@ PUB announce() | idx
 PUB report() | idx, pRec
 '' Print every record found since the last call, then nothing until the next is found.
 ''
-'' A record reads: t (system counter, low 32 bits), addr, old, new, then the mailbox longs (the
-'' driver's pb_cmd, pb_status, pb_caller, pb_param0), lock 15 (bit 31 = taken, bits 3:0 = owner
-'' cog), the running-cog mask (bit n = cog n running), and the watch pass number.
+'' A record reads: t (system counter, low 32 bits), addr, old, new, then the driver's queue-block
+'' longs (fifo_head, fifo_tail, serving_cog, serving_cmd), lock 15 (bit 31 = taken, bits 3:0 =
+'' owner cog), the running-cog mask (bit n = cog n running), and the watch pass number.
 ''
 '' @local idx - Record index
 '' @local pRec - The record's address
@@ -182,7 +183,7 @@ PUB report() | idx, pRec
     idx := w_reported
     pRec := @w_recs + idx * REC_BYTES
     debug("  WATCH #", udec_(idx), " t=", uhex_long_(LONG[pRec][0]), " addr=", uhex_long_(LONG[pRec][1]), " old=", uhex_long_(LONG[pRec][2]), " new=", uhex_long_(LONG[pRec][3]))
-    debug("  WATCH #", udec_(idx), " pb_cmd=", sdec_(LONG[pRec][4]), " pb_status=", sdec_(LONG[pRec][5]), " pb_caller=", sdec_(LONG[pRec][6]), " pb_param0=", uhex_long_(LONG[pRec][7]), " lock15=", uhex_long_(LONG[pRec][8]), " cogs=", ubin_byte_(LONG[pRec][9] & $FF), " pass=", udec_(LONG[pRec][9] >> 8))
+    debug("  WATCH #", udec_(idx), " fifo_head=", udec_(LONG[pRec][4]), " fifo_tail=", udec_(LONG[pRec][5]), " serving_cog=", uhex_byte_(LONG[pRec][6]), " serving_cmd=", sdec_(LONG[pRec][7]), " lock15=", uhex_long_(LONG[pRec][8]), " cogs=", ubin_byte_(LONG[pRec][9] & $FF), " pass=", udec_(LONG[pRec][9] >> 8))
     w_reported++
 
 PUB summary()
@@ -197,7 +198,7 @@ DAT
         w_count         LONG    0                       ' records written
         w_pass          LONG    0                       ' full passes over every span
         w_missed        LONG    0                       ' changes seen after the table filled
-        w_mbox          LONG    0                       ' address of the driver mailbox
+        w_mbox          LONG    0                       ' address of the driver's queue block (workerQueue())
         w_recs          LONG    0[MAX_RECORDS * REC_LONGS]
         w_canary        LONG    0                       ' written only by a probe build
         w_pattern       LONG    0[PATTERN_LONGS]        ' written once, by pattern(), before it is watched
@@ -255,7 +256,7 @@ record                  mov     pc_, pbase
                         add     rp, #4
                         wrlong  v, rp
                         add     rp, #4
-                        mov     mp, pbase               ' the mailbox longs, as they read now
+                        mov     mp, pbase               ' the driver's queue-block longs, as they read now
                         add     mp, ##OFF_MBOX
                         rdlong  mp, mp
                         mov     k, #MBOX_LONGS

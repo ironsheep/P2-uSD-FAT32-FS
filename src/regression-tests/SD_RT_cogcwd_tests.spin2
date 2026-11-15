@@ -1,8 +1,9 @@
 '' =================================================================================================
 ''
 ''   File....... SD_RT_cogcwd_tests.spin2
-''   Purpose.... This object exercises per-cog CWD isolation: verifies that cog_dir_sec[pb_caller]
-''               correctly isolates working directories across cogs
+''   Purpose.... This object exercises per-cog CWD isolation: each cog's working directory is its
+''               own, no other cog's call moves it (a caller stopped inside a command included),
+''               and a stopped cog's working directory is released
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
@@ -54,6 +55,8 @@ CON
      ' of hanging the harness (see waitBarrier2 / waitForWorkers)
      WORKER_TIMEOUT_POLLS  = 3000    ' x 10ms polls = 30s generous worker-completion budget
      BARRIER_TIMEOUT_POLLS = 3000    ' x 1ms polls = 3s mid-test barrier budget
+     STAGE_TIMEOUT_MS      = 2000    ' longest test 6 waits to see the helper's change of directory reach the card
+     IDLE_SETTLE_MS        = 400     ' longer than the driver's 200 ms idle flush: the bus is quiet when test 6 starts watching it
 
      ' Worker status codes
      STATUS_IDLE      = 0
@@ -94,6 +97,21 @@ contentCog1     BYTE    "FROM_COG1", 0
 ' Verification file for test 4
 verifyFile      BYTE    "VERIFY.TXT", 0
 verifyContent   BYTE    "OK", 0
+
+' Test 6: a directory five levels down, so a change into it reads several directory sectors
+' and is still running on the worker when its caller is stopped
+deepDir0        BYTE    "CWDDEEP", 0
+deepDir1        BYTE    "CWDDEEP/L1", 0
+deepDir2        BYTE    "CWDDEEP/L1/L2", 0
+deepDir3        BYTE    "CWDDEEP/L1/L2/L3", 0
+deepDir4        BYTE    "CWDDEEP/L1/L2/L3/L4", 0
+deepPath        BYTE    "/CWDDEEP/L1/L2/L3/L4", 0
+absFileA        BYTE    "/CWDTEST1/FILE_A.TXT", 0
+
+' The worker's working-directory sector as it read it (tests 7 and 8)
+worker_dir_sec  LONG    0
+' Set by the worker when it waits at the first barrier, after its change to the root (test 6)
+worker_ready    LONG    0
 
 ' Worker cog stacks: STACK_SIZE usable longs + 1 guard long each (stride STACK_SIZE + 1;
 ' see utils.prepWorkerStacks).
@@ -244,6 +262,13 @@ PRI runTests() | status
     utils.startTestGroup(@"CWD Persistence Under Load")
     runTest4_CwdSurvivesRepeatOps()
     runTest5_CwdIsolationOnReset()
+
+    ' ----------------------------------
+    ' TEST GROUP 3: A Cog That Stops
+    ' ----------------------------------
+    utils.startTestGroup(@"A Cog That Stops")
+    runTest6_StoppedCallerCwd()
+    runTest7_StoppedCwdReleased()
 
     ' ----------------------------------
     ' Cleanup and summary
@@ -540,6 +565,137 @@ PRI runTest5_CwdIsolationOnReset() | handle
     sd.changeDirectory(@rootPath)
 
 
+PRI runTest6_StoppedCallerCwd() | rootSec, pQueue, deadline, bStaged, handle, bytesRead, victim
+    ' Test 6: a cog stopped while the worker runs its change of directory.
+    '
+    ' The helper changes into a directory five levels down and is stopped while the worker is
+    ' still reading the card for it. The main cog's next call queues behind the stopped
+    ' helper's command, which still runs. What must hold:
+    '   - the main cog's call runs as its own command and returns its own result: it opens
+    '     /CWDTEST1/FILE_A.TXT by an absolute path and reads AAAA from it;
+    '   - the main cog's working directory is still the root: the stopped helper's change of
+    '     directory moves only the helper's own.
+    ' THE STAGING IS JUDGED AFTER THE STOP, as a precondition. The helper is stopped once its
+    ' change of directory is on the worker and the card is being read for it; then, read at
+    ' once after the cogstop, the worker must still be serving the helper's CMD_CHDIR: the
+    ' command was unfinished at the moment of the stop. A staging that did not happen is a
+    ' failed setup step, so the test is never scored as a pass on a command that finished
+    ' before its caller stopped. The staging is sampled by polling, so a command the worker
+    ' starts and finishes between two samples is missed, and the setup step then fails.
+    '
+    ' @local rootSec - The main cog's working-directory sector at the root
+    ' @local pQueue - Address of the worker's queue block (workerQueue()): serving_cog at
+    '                 long 2, serving_cmd at long 3
+    ' @local deadline - GETMS() value after which a staging wait gives up
+    ' @local bStaged - TRUE once the helper was stopped with its change of directory unfinished
+    ' @local handle - The main cog's open of FILE_A.TXT
+    ' @local bytesRead - readHandle() count
+    ' @local victim - The helper's cog id
+
+    utils.initGuard(@main_buf_guard)
+
+    sd.changeDirectory(@rootPath)
+    rootSec := sd.debugGetDirSec()
+    sd.sync()                                           ' nothing left for the idle flush to write
+    pQueue := sd.workerQueue()
+
+    test_phase := 6
+    sync_barrier := 0
+    worker_ready := 0
+    resetWorker()
+    launchWorker0()
+
+    ' Wait until the helper has changed to the root and waits at the barrier, then let the
+    ' worker's idle flush come and go, so the next card access is the helper's own command
+    deadline := GETMS() + STAGE_TIMEOUT_MS
+    repeat until worker_ready <> 0 or GETMS() - deadline > 0
+    waitms(IDLE_SETTLE_MS)
+
+    bStaged := false
+    if worker_ready <> 0 and launched_cogs[0] <> -1
+        victim := launched_cogs[0]
+        sync_barrier := 1
+        ' The worker serves the helper's CMD_CHDIR until it finishes the command, and only the
+        ' worker drives CS: both together mean the change of directory is running on the card
+        deadline := GETMS() + STAGE_TIMEOUT_MS
+        repeat until bStaged or GETMS() - deadline > 0
+            bStaged := LONG[pQueue][2] == victim and LONG[pQueue][3] == sd.CMD_CHDIR and pinread(SD_CS) == 0
+        if bStaged
+            cogstop(launched_cogs[0])
+            bStaged := LONG[pQueue][2] == victim and LONG[pQueue][3] == sd.CMD_CHDIR   ' read at once after the stop: still unfinished
+            launched_cogs[0] := -1                      ' stopped above
+            worker_status[0] := STATUS_IDLE
+    if launched_cogs[0] <> -1
+        sync_barrier := 1                               ' a helper still at the barrier goes on, and is waited for as usual
+        waitForWorkers()
+        stopWorkerCogs()
+    ifnot utils.requireSetup(bStaged, @"SETUP: helper stopped with its change of directory unfinished on the worker")
+        sd.changeDirectory(@rootPath)
+        return
+
+    utils.startTest(@"A caller stopped inside a command moves no other cog's directory")
+    utils.setCheckCountPerTest(3)
+
+    ' The main cog's own call, made while the stopped helper's command may still be running
+    bytefill(@main_buf, 0, 64)
+    handle := sd.openFileRead(@absFileA)
+    utils.evaluateSubValue(handle < 0 ? handle : 0, @"main cog's open ran as its own command (openFileRead status, 0 = opened)", 0)
+    if handle >= 0
+        bytesRead := sd.readHandle(handle, @main_buf, 4)
+        sd.closeFileHandle(handle)
+    utils.evaluateSubBool(bytecomp(@main_buf, @contentA, 4), @"main cog read its own file: AAAA", true)
+    utils.evaluateSubValue(sd.debugGetDirSec(), @"main cog's working directory is still the root (sector)", rootSec)
+    utils.checkGuard(@main_buf_guard, @"main_buf guard")
+    utils.showSubTestResults()
+    sd.changeDirectory(@rootPath)
+
+
+PRI runTest7_StoppedCwdReleased() | rootSec
+    ' Test 7: a stopped cog's working directory is released.
+    '
+    ' The helper changes into CWDTEST2 and stops there. The main cog then makes one driver
+    ' call. A helper started again on the same cog id reads its working directory before it
+    ' makes any call of its own: it must be the root, not CWDTEST2 (changeDirectory()'s
+    ' documented lifetime of a working directory). The driver releases the slot at the next
+    ' command's dispatch or in its idle worker, whichever comes first, so this checks the
+    ' outcome and does not tell the two apart.
+    '
+    ' @local rootSec - The working-directory sector of the root
+
+    utils.startTest(@"A stopped cog's working directory is put back at the root")
+    utils.setCheckCountPerTest(3)
+
+    sd.changeDirectory(@rootPath)
+    rootSec := sd.debugGetDirSec()
+
+    ' First launch: into CWDTEST2, and stop there
+    test_phase := 7
+    sync_barrier := 0
+    resetWorker()
+    worker_dir_sec := 0
+    launchWorker0()
+    sync_barrier := 1
+    waitForWorkers()
+    utils.evaluateSubBool(worker_status[0] == STATUS_PASS and worker_dir_sec <> rootSec, @"helper changed into CWDTEST2 and stopped there", true)
+    showWorkerFailure()
+    stopWorkerCogs()
+
+    ' One call, from this cog, after the helper has stopped
+    utils.evaluateSubValue(sd.changeDirectory(@rootPath), @"main cog's call after the stop (changeDirectory status)", sd.SUCCESS)
+
+    ' Second launch on the same id: it reads its slot before any call of its own
+    test_phase := 8
+    sync_barrier := 0
+    resetWorker()
+    worker_dir_sec := 0
+    launchWorker0()
+    waitForWorkers()
+    utils.evaluateSubValue(worker_dir_sec, @"helper started again on that id begins at the root (sector)", rootSec)
+    utils.showSubTestResults()
+    stopWorkerCogs()
+    sd.changeDirectory(@rootPath)
+
+
 ' ═══════════════════════════════════════════════════════════════════════════
 ' WORKER COG METHODS
 ' ═══════════════════════════════════════════════════════════════════════════
@@ -547,16 +703,24 @@ PRI runTest5_CwdIsolationOnReset() | handle
 PRI workerTestDispatch(workerIdx) | rootStatus
     ' Worker cog dispatcher -- routes to correct test based on test_phase
     '
-    ' The driver keeps one working-directory slot per cog id (cog_dir_sec[pb_caller]). It puts
-    ' a stopped cog's slot back at the root only when a directory delete runs, so a cog started
-    ' again on this id can begin in the directory its previous launch left it in, and a relative
-    ' changeDirectory() to a directory name would look for that name inside that directory.
-    ' Every worker starts by changing to the root, so each launch begins in the same place.
+    ' The driver keeps one working directory per cog id. It puts a stopped cog's directory
+    ' back at the root at the next command any cog sends, or within about a millisecond while
+    ' its worker is idle, so a cog started again on this id before then could begin in the
+    ' directory its previous launch left it in, and a
+    ' relative changeDirectory() to a directory name would look for that name inside that
+    ' directory. Every worker except test 7's second launch starts by changing to the root, so
+    ' each launch begins in the same place; that one reads where it begins instead.
     '
     ' @param workerIdx - Worker identifier (always 0 for this suite)
     ' @local rootStatus - changeDirectory() status of the change to the root
 
+    if test_phase == 8
+        worker_dir_sec := sd.debugGetDirSec()           ' before any driver call of this launch: a pure DAT read
+        worker_status[workerIdx] := STATUS_PASS
+        return
+
     rootStatus := sd.changeDirectory(@rootPath)
+    worker_ready := 1
 
     ' Wait for barrier
     repeat until sync_barrier <> 0
@@ -568,6 +732,8 @@ PRI workerTestDispatch(workerIdx) | rootStatus
             3: workerTest3(workerIdx)
             4: workerTest4(workerIdx)
             5: workerTest5(workerIdx)
+            6: workerTest6(workerIdx)
+            7: workerTest7(workerIdx)
     else
         ' No test can start from an unknown directory: fail the worker, publish the status the
         ' main cog reads for this phase, and release the main cog's mid-test wait.
@@ -718,6 +884,29 @@ PRI workerTest5(workerIdx) | cdStatus
         worker_status[workerIdx] := STATUS_FAIL
 
 
+PRI workerTest6(workerIdx) | cdStatus
+    ' Worker for Test 6: change into the deep directory. The main cog stops this cog while the
+    ' worker runs the change, so the lines after the call run only when the staging failed;
+    ' they then report the call and leave the directory, as every worker does.
+    cdStatus := sd.changeDirectory(@deepPath)
+    worker_result[workerIdx] := cdStatus
+    workerNoteFailure(workerIdx, @"changeDirectory deep path", cdStatus, sd.SUCCESS)
+    workerLeaveDirectory(workerIdx)
+    worker_status[workerIdx] := STATUS_FAIL                 ' the call returned: this cog was not stopped inside it
+
+
+PRI workerTest7(workerIdx) | cdStatus
+    ' Worker for Test 7: change into CWDTEST2, record the working-directory sector there, and
+    ' stop without leaving it: the directory is what the driver must release.
+    cdStatus := sd.changeDirectory(@dirName2)
+    worker_dir_sec := sd.debugGetDirSec()
+    if cdStatus == sd.SUCCESS
+        worker_status[workerIdx] := STATUS_PASS
+    else
+        workerNoteFailure(workerIdx, @"changeDirectory CWDTEST2", cdStatus, sd.SUCCESS)
+        worker_status[workerIdx] := STATUS_FAIL
+
+
 ' ═══════════════════════════════════════════════════════════════════════════
 ' HELPER METHODS
 ' ═══════════════════════════════════════════════════════════════════════════
@@ -821,13 +1010,11 @@ PRI waitForWorkers()
     debug("  *** waitForWorkers TIMEOUT (30s): worker cog still in a driver call ***")
 
     ' *** WHY THIS NO LONGER STOPS THE COG. ***
-    ' A caller reaped while asleep in WAITATN leaves the mailbox unowned: COGSTOP releases
-    ' the LOCK (measured), but nothing binds the parameter block to the caller that filled
-    ' it -- so a stopped caller's pb_caller/pb_cmd get overwritten by the next caller in,
-    ' and the worker (still finishing the stopped caller's command) clears the NEW caller's
-    ' command and wakes it with the OLD caller's status. A worker still inside send_command
-    ' is therefore never fed to cogstop -- it is left to finish on its own, which it always
-    ' does: every wait under the worker is bounded.
+    ' A worker still inside a driver call is never fed to cogstop here. Its own result would
+    ' be lost with it, and stopping it would leave behind what the driver cannot give back for
+    ' it: the handles it opened stay open until the next unmount, and work of several calls
+    ' (a write and then its close) stops part-way. It is left to finish on its own, which it
+    ' always does: every wait under the driver's worker is bounded.
     worker_status[0] := STATUS_FAIL
     debug("  WORKER 0 cog ", sdec_(launched_cogs[0]), " still in a driver call -- left running")
     ' A later launch onto this cog is refused as a consequence of this timeout, not scored
@@ -869,8 +1056,27 @@ PRI createTestDirectories() : bOk
     ' failing fixture (safe: seedDirWithFile leaves CWD at root on every exit).
     bOk := seedDirWithFile(@dirName1, @fileNameA, @contentA)
     bOk := seedDirWithFile(@dirName2, @fileNameB, @contentB) and bOk
+    bOk := seedDeepChain() and bOk
     if bOk
         debug("  Test directories created")
+
+PRI seedDeepChain() : bOk | idx, pDir
+    ' Create /CWDDEEP/L1/L2/L3/L4 for test 6, each directory by a path from the root, so the
+    ' working directory (the root) is not moved.
+    '
+    ' @returns bOk - TRUE only when all five directories were created
+    ' @local idx - Depth of the directory being created
+    ' @local pDir - Its path
+
+    bOk := true
+    repeat idx from 0 to 4
+        pDir := lookupz(idx : @deepDir0, @deepDir1, @deepDir2, @deepDir3, @deepDir4)
+        if sd.newDirectory(pDir) <> sd.SUCCESS
+            debug("    FAILED to create dir ", zstr_(pDir), " error=", sdec_(sd.error()))
+            bOk := false
+            quit
+    if bOk
+        debug("    Created ", zstr_(@deepPath))
 
 PRI seedDirWithFile(pDir, pFile, pContent) : bOk | handle, contentLen
     ' Create one directory, cd into it, and land one fully written seed file.
@@ -925,10 +1131,15 @@ PRI cleanupTestDirectories()
     sd.deleteFile(@verifyFile)
     sd.deleteFile(@"TMPW.TXT")
 
-    ' Return to root and delete directories
+    ' Return to root and delete directories, the deep chain from its bottom up
     sd.changeDirectory(@rootPath)
     sd.deleteFile(@dirName1)
     sd.deleteFile(@dirName2)
+    sd.deleteFile(@deepDir4)
+    sd.deleteFile(@deepDir3)
+    sd.deleteFile(@deepDir2)
+    sd.deleteFile(@deepDir1)
+    sd.deleteFile(@deepDir0)
 
     debug("  Test directories cleaned up")
 

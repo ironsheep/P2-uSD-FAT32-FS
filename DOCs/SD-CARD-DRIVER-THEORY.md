@@ -4,7 +4,7 @@
 
 ## Overview
 
-The SD card driver provides full FAT32 filesystem access for the Parallax Propeller 2 (P2). It runs a dedicated worker cog that owns the SPI hardware, accepts commands from any calling cog via a shared mailbox, and serializes all card access through a hardware lock.
+The SD card driver provides full FAT32 filesystem access for the Parallax Propeller 2 (P2). It runs a dedicated worker cog that owns the SPI hardware. Each calling cog has its own mailbox slot and joins a first-come, first-served arrival queue; the worker serves the queue one request at a time and publishes each answer into the asking cog's own slot.
 
 Key architectural features:
 - **Smart pin SPI** with streamer DMA for hardware-accelerated sector transfers
@@ -32,8 +32,10 @@ Key architectural features:
   │       └────────────┼────────────┘                         │
   │                    │ send_command()                        │
   │              ┌─────▼─────┐                                │
-  │              │ Mailbox   │  pb_cmd, pb_param0..3          │
-  │              │ (Hub RAM) │  pb_status, pb_data0..1        │
+  │              │ Per-cog   │  slots: cog_cmd, cog_p0..2,    │
+  │              │ slots and │  cog_status, cog_result ...    │
+  │              │ arrival   │  fifo_ring, fifo_head/tail     │
+  │              │ queue     │  (queue lock, alive lock)      │
   │              └─────┬─────┘                                │
   │                    │                                      │
   │              ┌─────▼─────────────────┐                    │
@@ -190,26 +192,106 @@ OBJ
 
 ## Worker Cog and Command Protocol
 
-### Mailbox Registers
+### Per-Cog Mailboxes
 
-All cog-to-worker communication flows through shared hub RAM variables:
+Every cog that calls the driver has its own mailbox slot: one long of each array below,
+indexed by its cog id. No other cog writes in a slot, except that whoever answers a request
+writes its three answer fields.
 
-| Register | Direction | Purpose |
-|----------|-----------|---------|
-| `pb_cmd` | Caller -> Worker | Command opcode (0 = idle) |
-| `pb_param0..3` | Caller -> Worker | Command parameters |
-| `pb_caller` | Caller -> Worker | Calling cog's ID (for COGATN wakeup) |
-| `pb_status` | Worker -> Caller | Result status code |
-| `pb_data0..1` | Worker -> Caller | Result data (handle, count, pointer) |
+| Field | Written by | Purpose |
+|-------|------------|---------|
+| `cog_cmd`, `cog_p0..2` | the cog, before it queues; fixed while in flight | Command opcode and parameters |
+| `cog_req` | the cog, under the queue lock, just before it queues | Request counter (0..255) |
+| `cog_status`, `cog_result`, `cog_done` | the answerer, in that order | The answer: status, data result (handle, count, pointer), and the counter, written last |
+| `cog_async` | the cog | 1 while an async operation is outstanding |
+| `cog_has_state`, `cog_appending` | the cog; cleared for a stopped cog | The driver keeps state for this cog; this cog may be about to use the queue lock |
+
+A slot is **idle** when `cog_req == cog_done` and `cog_async == 0`, **in flight** while
+`cog_req <> cog_done`, and holds an **uncollected** async result while the two are equal and
+`cog_async == 1`.
+
+### The Arrival Queue
+
+`fifo_ring` holds up to 8 cog ids, in the order the cogs asked; `fifo_head` is the place the
+worker takes next and `fifo_tail` the place the next caller fills (the queue is empty when they
+are equal). With at most 7 callers the ring never fills. `serving_cog` and `serving_cmd` name
+the request the worker is running. `workerQueue()` (`SD_INCLUDE_STACK_CHECK`) gives the address
+of `fifo_head`, `fifo_tail`, `serving_cog` and `serving_cmd`, four contiguous longs.
 
 ### Command Flow
 
-1. Caller acquires hardware lock (prevents other cogs from sending commands)
-2. Caller writes `pb_param0..3`, `pb_caller := COGID()`, then `pb_cmd := command`
-3. Caller sleeps via `WAITATN()` (efficient hardware sleep, not polling)
-4. Worker completes command, sets `pb_cmd := CMD_NONE`, wakes caller via `COGATN(1 << pb_caller)`
-5. Caller reads `pb_status` and `pb_data0` for results
-6. Caller releases hardware lock
+1. Caller checks its own slot: a cog whose own request is in flight, or whose async result is
+   not collected, is refused `E_ASYNC_BUSY` at once and the slot is untouched. With no session
+   open (or when called on the worker itself) the call is refused `E_NOT_MOUNTED`.
+2. Caller writes the command and parameters into its slot, then takes the **queue lock** for a
+   few statements: it re-checks that the session is open, not closed and its worker alive,
+   advances `cog_req`, writes its cog id at `fifo_ring[fifo_tail]` and advances `fifo_tail`
+   (that write is its arrival), and releases the lock.
+3. Caller waits in slices of about a millisecond (`SETQ` + `WAITATN` with a deadline computed
+   just before it), until its `cog_done` equals its `cog_req`. Each slice it reads the **alive
+   lock** first, then the counter: if the worker is gone it answers its own slot
+   `E_NOT_MOUNTED`. The wait consumes the cog's attention flag.
+4. Worker takes the cog at `fifo_head`, copies its request, and, if that cog has stopped,
+   answers it `E_NOT_MOUNTED` without running it. Otherwise it runs the command against that
+   cog's state (its working directory, its copy of a directory entry), publishes the answer into
+   the cog's slot (status, data, then `cog_done`), and wakes it with `COGATN`.
+5. Caller reads its own slot's status and data, then checks the worker stack guard.
+
+The worker serves the queue strictly in arrival order, so a call waits only for the calls other
+cogs made before it: at most six, plus one background step (an idle-flush handle sync, a sweep
+of stopped cogs or an orphan check). That is a count, not a time.
+
+### The Session and Its Two Locks
+
+A **session** is one worker's life, numbered by `drv_session`. `start()` allocates two hardware
+locks into locals, writes them to `queue_lock` and `alive_lock` only once both are good
+(advancing `drv_session` first), resets the queue, and launches the worker:
+
+- The **queue lock** is held only for short, bounded sections: an append, the worker's close and
+  its idle orphan check, a recovery, and the pair return. Never across a command or a wait.
+- The **alive lock** is taken by the worker as its first act (bounded, and re-checked against
+  its number and its session) and released with `LOCKREL` as its last act. It therefore reads
+  held exactly while a driver worker runs, whatever stops it: a `COGSTOP` or a `COGINIT` over the
+  cog frees it at once (see `DOCs/Reference/P2-LOCK-SEMANTICS.md`).
+
+`start()` waits up to 100 ms for its worker to take the alive lock, then publishes it in
+`cog_id`. The worker touches the pins, the queue and the card only once published; an
+unpublished worker leaves by itself within 500 ms.
+
+**`stop()`** is a queued command (`CMD_STOP`). When its turn comes the worker unmounts, restores
+the card's CRC mode, hands the card back idle, floats the pins, closes the queue
+(`fifo_closed := 1`) under the queue lock together with an orphan check, answers every cog still
+queued (`E_NOT_MOUNTED`; another `stop()` gets `STOP_DRAINED`), ends the session
+(`cog_id := -1`), answers the stopper (`STOP_SERVED`), releases its alive lock, writes
+`worker_done` and returns. Every `stop()` that took part then calls **`returnPair()`**, which:
+
+1. waits (bounded) for the alive lock to read free and for `worker_done` to name the session;
+2. waits (bounded, per cog) for every appender's `cog_appending` flag to clear, so that no cog
+   still holds the queue-lock number it read;
+3. takes the queue lock, re-checks that no session is open and that the session number and both
+   lock variables are the ones it read, clears both variables, and only then `LOCKREL`s and
+   `LOCKRET`s both numbers.
+
+At most one call returns a given pair, and none returns another program's lock. Whenever
+`stop()` returns after the driver has stopped, both locks have been returned and the worker's
+cog has stopped (`stackFree()` waits for it before any later `start()` reuses `cog_stack`).
+
+**A worker stopped some other way** leaves the alive lock free while `cog_id` still names it.
+Each waiting cog answers itself within about a slice. The next `stop()` or `start()` runs the
+recovery (`reclaimDeadSession()`): under the queue lock it answers every in-flight slot
+`E_NOT_MOUNTED`, clears the async flag of every stopped cog, resets the mode and the serving
+fields and ends the session; then it returns the pair. `mount()` and `initCardOnly()` decide
+whether to start a worker with `driverReady()` (a session is published, its queue is open and
+its worker holds the alive lock), so a dead session never reports `SUCCESS` and its pins never
+block a restart. When `start()`'s bounded wait runs out it returns `E_DRIVER_BUSY` (`mount()` and `initCardOnly()` return it through `start()`); `stop()` never does.
+
+**The orphan check.** A cog stopped between its `cog_req` write and its tail write leaves a slot
+in flight with no queue entry. The idle worker, about once a millisecond, and the close at
+`CMD_STOP` answer such a slot under the queue lock, reading the tail only once the lock is held.
+
+**The start rule.** `start()`, `mount()` and `initCardOnly()` are not serialized with each other
+or with `stop()`. Start the driver from one cog, let that call return before another cog calls
+the driver, and do not call any of them while another cog is inside `stop()`.
 
 ### Command Opcodes
 
@@ -392,13 +474,14 @@ DAT
   cog_dir_sec   LONG    0[8]    ' Per-cog CWD sector (one per P2 cog)
 ```
 
-- Indexed by `pb_caller` (the calling cog's ID)
+- Indexed by `serving_cog`, the id of the cog whose request the worker is running
 - Initialized to `root_sec` for all 8 cogs at mount time
-- `changeDirectory()` only modifies `cog_dir_sec[pb_caller]`
-- `searchDirectory()` reads `cog_dir_sec[pb_caller]` as its starting point
-- `readDirectory()` enumerates from `cog_dir_sec[pb_caller]`
+- `changeDirectory()` only modifies `cog_dir_sec[serving_cog]`
+- `searchDirectory()` reads `cog_dir_sec[serving_cog]` as its starting point
+- `readDirectory()` enumerates from `cog_dir_sec[serving_cog]`
+- Put back at `root_sec` for every cog that is not running (`COGCHK`), with the rest of the state the driver keeps for that cog (its entry copy, its error slot, its raw sector count, its async flag), by the dispatcher before each command, by the idle worker about once a millisecond, and again by `deleteFile()`'s working-directory check. The answer fields of its slot are never touched by this release
 
-This ensures Cog A can `cd /FOLDER1` while Cog B does `cd /FOLDER2` without interference.
+This ensures Cog A can `cd /FOLDER1` while Cog B does `cd /FOLDER2` without interference. The state a cog has ends when the cog stops, but the driver sees only whether a cog id is running, never a cog start: a task started on a cog id while the worker has been busy without a break since the previous task on that id stopped (one command after another, or one long command) still finds that task's state. `changeDirectory()`'s documentation says so.
 
 ## Buffer Management
 
@@ -412,7 +495,7 @@ Three 512-byte shared buffers serve the worker cog's internal operations:
 | `dir_buf` (512 bytes) | `dir_sec_in_buf` | Directory sector reads: name lookups, `readDirectory()`, and the directory-entry updates |
 | `fat_buf` (512 bytes) | `fat_sec_in_buf` | FAT table reads/writes |
 
-Additionally, `entry_buffer` (32 bytes) holds the most recently read directory entry.
+Additionally, `entry_buffer` (32 bytes) holds the directory entry the worker's current command found, staged or copied. It is the worker's own: a successful listing, open or create copies it into the caller's 32-byte slot of `cog_entry` before the caller is woken, and `fileName()`, `fileSize()`, `attributes()` and the pointer `readDirectoryHandle()` and `readDirectory()` return all name that slot, so no other cog's command can change an entry a cog was handed.
 
 ### Per-Handle Buffers
 
@@ -434,8 +517,16 @@ Per-handle buffers eliminate thrashing when alternating between multiple open fi
 | Per-handle state (48 bytes x 6; 52 with `SD_INCLUDE_DEFRAG`) | 288 bytes |
 | Per-handle buffers (512 bytes x 6) | 3,072 bytes |
 | Per-cog CWD (8 LONGs) | 32 bytes |
+| Per-cog entry copies (`cog_entry`, 8 x 32 bytes) | 256 bytes |
+| Per-cog command results (`cog_result`, 8 LONGs) | 32 bytes |
+| Per-cog mailbox slots (`cog_cmd`, `cog_p0..2`, `cog_req`, `cog_status`, `cog_done`, `cog_async`, `cog_has_state`, `cog_appending`: 10 x 8 LONGs) | 320 bytes |
+| Arrival queue and session (`fifo_ring` 8 LONGs; `fifo_head`, `fifo_tail`, `serving_cog`, `serving_cmd`, `fifo_closed`; `cog_id`, `queue_lock`, `alive_lock`, `drv_session`, `worker_done`, `stack_cog`; `wk_status`, `wk_data`, `wk_req`; the two idle-sweep timers) | 96 bytes |
 | Worker cog stack and its guard (`STACK_SIZE` 272 longs + 4 guard longs) | 1,104 bytes |
-| **Total (6 handles, default)** | **6,064 bytes** |
+| **Total (6 handles, default)** | **6,768 bytes** |
+
+`SD_INCLUDE_RAW` adds 28 bytes more: `lastRawSectorCount()` keeps one LONG per cog. Two `ALIGNL`
+directives (before the slot arrays and before the session block) add up to 6 bytes of padding.
+The figures are counted from the declarations; a build's `.map` file is authoritative.
 
 ### Choosing the Handle Count
 
@@ -1166,7 +1257,7 @@ would have its commands refused; this driver's own next mount is unaffected.
 
 **Handing the card back idle.** The CRC restore is followed, in the same
 worker command sequence and before the worker cog stops, by a second hand-back
-(`CMD_RELEASE_CARD`, `do_release_card()`). One user reported, with a different driver, that
+(`do_release_card()`, run by the `CMD_STOP` command just before the worker cog stops). One user reported, with a different driver, that
 some cards would not boot the P2 after a reset until the card had been put idle (CMD0,
 deselect, 16 clocks) at dismount; this driver used to leave the card as its last command left
 it, with no clock after the last chip-select rise, and now does the same. The cause of that
@@ -1187,9 +1278,9 @@ last transaction (§4.4). The worker, which still owns the pins:
 3. clocks two bytes of `$FF` through the smart pins with CS high, MOSI high (16 clocks);
 4. clears the smart-pin modes of SCK, MOSI and MISO.
 
-Then `stop()` halts the worker. A halted cog's OUT and DIR no longer reach a pin (P2
-Knowledge Base, `COGSTOP`), so **after `stop()` all four pins, chip select included, are
-high-Z.** The card stays deselected through the pull-up on its CD/DAT3 pin, which is
+Then the worker floats all four pins and stops (its `CMD_STOP` arm returns, and the cog ends). A
+stopped cog's OUT and DIR no longer reach a pin (P2 Knowledge Base, `COGSTOP`), so **after
+`stop()` all four pins, chip select included, are high-Z.** The card stays deselected through the pull-up on its CD/DAT3 pin, which is
 connected at power-up (§3.7.1, pin table note 3) and is disconnected only by ACMD42, which
 this driver never sends (§7.3.1.3 command table), or through a pull-up on the board. A P2
 reset re-initialises every pin anyway, so what a boot ROM meets is the card's state, not the
@@ -1199,10 +1290,12 @@ establishes for the modes used here.
 
 Whatever step 1 came to, steps 2 to 4 run. A card that does not answer (pulled, wedged)
 costs the busy ceiling plus the 1 s `R1` timeout. None of this fails `stop()` or changes its
-returned status; the outcome is logged like the `CMD59(0)` restore. The `CMD59(0)` and the
-hand-back are each waited for at most `STOP_WAIT_MS` (4 s, lock and worker together,
-`send_command_bounded()`), so a wedged or halted worker cannot strand `stop()`; the final
-unmount keeps the unbounded wait of every unmount. Both are sent only to a card that has
+returned status; the outcome is logged like the `CMD59(0)` restore. All of it runs on the
+worker as one queued command, `CMD_STOP`, so it starts only once the commands other cogs queued
+before it have finished, and never inside one. It does not wait for an async result another cog
+has not collected: that result was answered before `CMD_STOP`'s turn and stays collectable. The
+`CMD59(0)` and the hand-back are bounded by their own card timeouts; the final unmount keeps the
+wait of every unmount. Both are sent only to a card that has
 answered this worker (`card_answered`); a worker that never heard from the card sends nothing.
 `unmount()` does not do this for the same reason it does not send `CMD59(0)`: the card stays
 the driver's and the next `mount()` re-initializes it. A P2 reset without `stop()` skips the
@@ -1308,7 +1401,7 @@ File data always lives at or after `data_sec`, the first sector of cluster 2. (T
 
 Both `do_read_h` and `do_write_h` return a byte **count**, and every stopping point records its reason in the per-handle `h_error` slot. Once any byte has moved, a failure returns the partial count: the caller must be able to tell how much of the file is valid, and an error code would destroy that information. `handleError()` supplies the reason.
 
-A failure that moves **no** bytes is the one case where that reasoning inverts. There is no partial count worth preserving, and zero is the value every read loop is written to stop on — `repeat while n > 0`, `repeat until n == 0`. Returning zero there makes a failing card indistinguishable from a finished file, and the driver's own dispatcher compounds it: `pb_status := pb_data0 < 0 ? pb_data0 : SUCCESS` means a zero return also drives `ERROR()` to report `SUCCESS`, and `getResult()` inherits the same value on the async path.
+A failure that moves **no** bytes is the one case where that reasoning inverts. There is no partial count worth preserving, and zero is the value every read loop is written to stop on — `repeat while n > 0`, `repeat until n == 0`. Returning zero there makes a failing card indistinguishable from a finished file, and the driver's own dispatcher compounds it: `wk_status := wk_data < 0 ? wk_data : SUCCESS` means a zero return also drives `ERROR()` to report `SUCCESS`, and `getResult()` inherits the same value on the async path.
 
 So every zero-byte failure exit returns its error code instead. `readHandle()` returning `0` therefore means a genuine end of file and nothing else, and both loop idioms stop for the right reason. `do_read_h` implements this as a single guard at its tail rather than at each stopping point, so a future early-exit cannot forget it.
 
@@ -1316,12 +1409,12 @@ So every zero-byte failure exit returns its error code instead. `readHandle()` r
 
 The worker cog monitors idle time between commands. When no command arrives for 200ms (`IDLE_FLUSH_MS`), the worker scans all handle slots for a dirty buffer or a directory entry that is out of date, and syncs each one it finds:
 
-1. Worker polls `pb_cmd` in its main loop
+1. Worker polls the arrival queue (`fifo_tail <> head`) in its main loop
 2. Between polls, a clock counter tracks elapsed idle time
 3. If `(getct() - idle_timer) >= idle_flush_clocks` and no command pending:
    - Scan all handles for the `HF_DIRTY` or `HF_DIRSTALE` flag (a pending sector buffer, or a directory entry that still owes an update)
    - For each such handle (`do_sync_h`): write the sector buffer to disk if dirty, then, for a write handle, update the directory entry with the current size, start cluster and modification time and set the archive bit; clear `HF_DIRTY` and `HF_DIRSTALE`
-   - A command arriving between handles cuts the scan short
+   - A command arriving between handles, or during the last one, cuts the scan short
    - If the scan was not cut short, offer the cached free-cluster count and next-free hint to `updateFSInfo()`, which writes the FSInfo sector only when either differs from what the card holds (nothing is read or written otherwise)
 4. Reset the idle timer after flush or after any command completes
 
@@ -1387,22 +1480,22 @@ When `h_prealloc_end` is non-zero, `writeHandle()` skips the normal `allocateClu
 
 *Requires `SD_INCLUDE_ASYNC`.*
 
-The standard `readHandle()` and `writeHandle()` block the caller via `WAITATN` until the worker completes. For applications where the calling cog must keep running (sensor polling, control loops, display updates), the async API provides non-blocking alternatives.
+The standard `readHandle()` and `writeHandle()` make the caller wait until the worker has answered. For applications where the calling cog must keep running (sensor polling, control loops, display updates), the async API provides non-blocking alternatives.
 
 ### How It Works
 
-The async API reuses the existing command protocol but skips the `WAITATN` sleep:
+The async API reuses the per-cog request protocol but skips the wait:
 
-1. **`startReadHandle()` / `startWriteHandle()`** -- acquires the API lock, writes mailbox parameters, sets `pb_cmd`, then returns immediately with `PENDING` (1). The lock is held throughout the operation.
-2. **`isComplete()`** -- polls `pb_cmd == CMD_NONE` (the worker clears `pb_cmd` when done). Returns TRUE/FALSE without blocking.
-3. **`getResult()`** -- waits if needed, reads the result from `pb_status`/`pb_data0`, releases the lock, and drains any stale `COGATN`. After this call, new commands can be issued. Runs the same worker stack-guard check as the blocking path: a violation reports `E_STACK_OVERFLOW`, overriding even a successful result.
-4. **`cancelAsync()`** -- waits for the worker to finish (cannot interrupt SPI mid-transfer), discards the result, and releases the lock. Cancel discards the *result*, not the operation: the handle's position has moved by the bytes transferred, and a write's data landed. It runs the same stack-guard check as `getResult()`.
+1. **`startReadHandle()` / `startWriteHandle()`** -- posts the request in the calling cog's own slot and queues the cog, exactly as a blocking call does, sets that cog's `cog_async`, then returns immediately with `PENDING` (1). No lock is held: other cogs' calls are served in their turn meanwhile.
+2. **`isComplete()`** -- reads the calling cog's own slot: TRUE once `cog_done` equals `cog_req` (the worker has answered), or once the worker is gone (the alive lock reads free). Returns without blocking.
+3. **`getResult()`** -- waits if needed, reads the answer from the cog's own slot (`cog_status`, `cog_result`), and clears `cog_async`. After this call, this cog's other calls are accepted again. Runs the same worker stack-guard check as the blocking path: a violation reports `E_STACK_OVERFLOW`, overriding even a successful result.
+4. **`cancelAsync()`** -- waits for the worker to finish (cannot interrupt SPI mid-transfer), discards the count, and clears `cog_async`; a negative status is still returned. Cancel discards the *result*, not the operation: the handle's position has moved by the bytes transferred, and a write's data landed. It runs the same stack-guard check as `getResult()`.
 
 ### Constraints
 
-- Only one async operation can be in flight at a time, across the whole driver (`E_ASYNC_BUSY` if a second is attempted -- promptly, even when two starts race)
-- The API lock is held for the entire duration, so no other cog can issue commands until `getResult()` or `cancelAsync()` is called
-- A **blocking** API call (`readHandle()`, `closeFileHandle()`, `unmount()`, ...) from the cog that owns the in-flight operation returns `E_ASYNC_BUSY` instead of deadlocking on the non-re-entrant lock; collect or cancel first
+- One async operation per cog; several cogs may each have one outstanding at the same time, and one cog's operation never blocks another cog's calls
+- Every other call from the cog that owns an outstanding operation (`readHandle()`, `closeFileHandle()`, `unmount()`, a second start, ...) returns `E_ASYNC_BUSY` at once, without touching the pending result, except `isComplete()`, `getResult()`, `cancelAsync()` and `stop()` (which cancels it first); collect or cancel first
+- An operation answered before another cog's `stop()` stays collectable after it; one queued behind a `stop()`, or whose worker was stopped some other way, is answered `E_NOT_MOUNTED`
 - Only the cog that started the operation may collect or cancel it (`E_NO_ASYNC_OP` for any other cog)
 - The caller must not modify the data buffer while the async write is in progress
 - `SD_INCLUDE_ALL` includes `SD_INCLUDE_ASYNC`; a build that wants async without the rest defines `SD_INCLUDE_ASYNC` alone
@@ -1479,14 +1572,15 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `E_NO_CONTIGUOUS_SPACE` | -61 | No contiguous run of sufficient length (defrag) |
 | `E_FILE_OPEN_FOR_COMPACT` | -62 | File is open, cannot compact (defrag) |
 | `E_VERIFY_FAILED` | -63 | Read-back verification failed after compact (defrag) |
-| `E_NO_LOCK` | -64 | Could not acquire hardware lock |
-| `E_NO_COG` | -65 | No free cog to run the worker (all eight in use) |
+| `E_NO_LOCK` | -64 | Could not allocate a hardware lock (the driver needs two) |
+| `E_NO_COG` | -65 | No free cog to run the worker (all eight in use), or the worker launched did not start |
+| `E_DRIVER_BUSY` | -66 | `start()` found a stop or a recovery still under way when its wait ran out (`mount()` and `initCardOnly()` return it through `start()`); retry. `stop()` never returns it |
 | `E_TOO_MANY_FILES` | -90 | All handle slots in use |
 | `E_INVALID_HANDLE` | -91 | Not a live handle: out of range, never issued, or closed (even after its slot is reused) |
 | `E_FILE_ALREADY_OPEN` | -92 | File already open for writing |
 | `E_WRONG_HANDLE_KIND` | -93 | A live handle of the wrong kind for this operation: a directory handle given to a file method, a file handle given to a directory method, or `writeHandle()` on a handle opened for reading. `E_NOT_A_DIR_HANDLE` is the former name, kept as an alias |
 | `E_INVALID_PARAM` | -94 | A parameter out of range, such as a negative `readHandle()` or `writeHandle()` count |
-| `E_ASYNC_BUSY` | -95 | An async operation is already in flight -- returned by a second `start*()`, and by ANY blocking API call from the cog that owns the in-flight operation |
+| `E_ASYNC_BUSY` | -95 | This cog already has a request outstanding (its own async operation in flight or not yet collected) -- returned to any call from that cog except `isComplete()`, `getResult()`, `cancelAsync()` and `stop()`. Per cog, and defined in every build |
 | `E_NO_ASYNC_OP` | -96 | No async operation to get result from |
 
 ## Public API Summary
@@ -1499,7 +1593,7 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 |--------|-------------|
 | `mount(cs, mosi, miso, sck)` | Initialize card and mount filesystem |
 | `unmount()` | Flush all handles, update FSInfo, release every handle, unmount |
-| `stop()` | Hand the card back idle (CMD0, 16 clocks, pin modes cleared), stop worker cog and release hardware lock; returns the final unmount's status |
+| `stop()` | Queued like any call (the commands other cogs queued before it finish first): final unmount, card handed back idle (CMD0, 16 clocks, pin modes cleared), cogs queued behind it answered `E_NOT_MOUNTED`, worker cog stopped, both hardware locks returned; returns the final unmount's status |
 | `error()` | Last error code for calling cog |
 | `handleError(handle)` | Why the last read/write on this handle came up short |
 | `lastFlushError()` | First failure of an automatic background flush (sticky) |
@@ -1550,9 +1644,9 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `sectorsPerCluster() : count` | Sectors per cluster (power of 2: 1..128), 0 if not mounted |
 | `volumeLabel() : pStr` | Pointer to volume label string |
 | `setVolumeLabel(pLabel) : result` | Set volume label |
-| `fileName() : pStr` | Name from last directory read |
-| `fileSize() : size` | File size from last directory read |
-| `attributes() : attr` | Attributes from last directory read |
+| `fileName() : pStr` | Name from the calling cog's own copy of the entry its last listing, open or create returned |
+| `fileSize() : size` | File size from that entry |
+| `attributes() : attr` | Attributes from that entry |
 | `setDate(y,m,d,h,mi,s)` | Set date/time for new files |
 | `cardWarnings() : flags` | `CW_*` bitmask -- what this card cannot do properly |
 | `cardCapabilities() : flags` | `CC_*` bitmask -- what this card was proved to do |

@@ -173,7 +173,7 @@ Recomputes host-side sysclk-dependent state after a caller-initiated `clkset()` 
 
 Does NOT re-initialize the card. The card's internal state and register caches are preserved.
 
-The worker cog must be idle (`pb_cmd == CMD_NONE`) when this is called. If the worker is busy, returns `E_BAD_RESPONSE` without modifying state.
+The worker cog must be idle (no command queued or running) when this is called. If the worker is busy, returns `E_BAD_RESPONSE` without modifying state.
 
 Used by `diagnostic-tests/SD_frequency_characterize.spin2` Mode C to isolate host-side runtime timing from card-init state for marginal-card triage.
 

@@ -191,7 +191,7 @@ These methods call `initCard()` and translate its boolean into error codes. They
 
 ```spin2
   if not initCard()
-    pb_status := last_init_error                ' Was: E_INIT_FAILED (generic)
+    status := last_init_error                   ' Was: E_INIT_FAILED (generic)
 ```
 
 This way `mount()` returns `E_NO_CARD` to the caller when no card is present, instead of the generic `E_INIT_FAILED`.
@@ -221,7 +221,7 @@ User calls mount()
       -> CMD0 loop: all timeouts, no card
       -> result := false, last_init_error := E_NO_CARD
     -> do_mount sees initCard() failed
-    -> pb_status := last_init_error  (= E_NO_CARD)
+    -> status := last_init_error  (= E_NO_CARD)
   -> mount() returns E_NO_CARD to caller
 ```
 

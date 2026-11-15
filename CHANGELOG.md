@@ -13,6 +13,102 @@ behave alike, and high-speed mode can be left without stranding the card.
 
 ### Bug Fixes
 
+- **Several cogs calling the driver at once each get their own results.** Each of these
+  could hand one cog another cog's result, or leave a cog stranded:
+  - **The value a call returns** (a handle, a byte count, a size, a position, a free-space or
+    sector count) was read from the shared mailbox after the driver's lock had been released,
+    so another cog's command could replace it first. Every cog now has its own mailbox slot,
+    and the worker publishes each answer into the calling cog's own slot.
+    `lastRawSectorCount()` is kept per cog too: it reports the calling cog's last raw
+    multi-sector call, never another cog's.
+  - **The directory entry a listing returns** was one buffer for the whole driver.
+    `readDirectoryHandle()` and `readDirectory()` now return a pointer to the calling cog's own
+    copy of the entry, and `fileName()`, `fileSize()` and `attributes()` read that copy. It is
+    made before the call returns, by a successful `readDirectoryHandle()`, `readDirectory()`,
+    `openFileRead()`, `openFileWrite()`, `createFileNew()` or `createFileContiguous()`, and
+    nothing another cog does changes it, so several cogs can enumerate directories at the same
+    time, as documented. Other calls no longer change what `fileName()` reports (before, a
+    `deleteFile()`, `rename()`, `changeDirectory()`, `newDirectory()`, `moveFile()`,
+    `openDirectory()`, `fileFragments()`, `isFileContiguous()` or `compactFile()` left its own
+    entry, or an empty one, there); `unmount()` clears every cog's copy.
+  - **Calls are served first come, first served.** Each cog writes its request into its own
+    slot and joins an arrival queue; the worker serves the queue in order. A call waits only
+    for the calls other cogs made before it: at most six, plus one background step (that is a
+    count, not a time).
+  - **An async operation no longer blocks other cogs.** `E_ASYNC_BUSY` is now per cog: it is
+    returned to every call from a cog whose own async operation is outstanding (in flight, or
+    answered and not yet collected), except `isComplete()`, `getResult()`, `cancelAsync()` and
+    `stop()`, and such a refusal never changes the pending result. Other cogs are never blocked
+    by it, and several cogs may have async operations outstanding at once. Before, one cog's
+    async operation held the driver's lock until it was collected, so every other cog waited,
+    and a second cog's async start was refused.
+  - **`stop()` is a queued command.** The calls other cogs made before it are served, and
+    their cogs get their answers; then the worker unmounts, hands the card back, answers every
+    cog still queued behind it with `E_NOT_MOUNTED`, answers `stop()` and stops. It never stops
+    in the middle of a command, and never waits for an async result another cog has not
+    collected: that result was answered before `stop()`'s turn and stays collectable after it.
+    `stop()` cancels its own cog's async operation first. A second `stop()` made while one is
+    under way returns `SUCCESS`. A cog that calls the driver after `stop()` gets
+    `E_NOT_MOUNTED` until `start()`, `mount()` or `initCardOnly()` starts the driver again.
+    Before, a cog waiting for the lock when `stop()` returned it could go on to take lock 15
+    (the debugger's in a DEBUG build) and wait forever.
+  - **The driver uses two hardware locks, allocated at `start()` and returned at `stop()`.**
+    Whenever `stop()` returns after the driver has stopped, both have been returned (LOCKRET).
+    The only exception needs a cog halted by an interactive debugger inside one of the driver's
+    few-statement lock windows; the next `stop()` or `start()` then returns them.
+  - **A worker stopped some other way releases every waiting cog.** If the worker cog is
+    stopped by `COGSTOP` or by a `COGINIT` over it, every cog waiting on it answers itself with
+    `E_NOT_MOUNTED` within about a millisecond, and later calls are refused. The next `stop()`
+    answers whatever the worker left unanswered, returns the locks and returns `E_NOT_MOUNTED`;
+    a later `stop()` returns `SUCCESS`. A `start()`, `mount()` or `initCardOnly()` instead
+    recovers the dead session the same way and starts a new worker, on new pins if asked. Before,
+    a `mount()` after such a death returned `SUCCESS` with no worker, and its pins blocked a
+    restart.
+  - **A cog stopped in the middle of a driver call** no longer disturbs the next caller. Its
+    queued request is answered without being run if the worker finds the cog stopped when it
+    reaches it; a request already running finishes, and its working-directory change lands on
+    the stopped cog's own working directory, never on the next caller's. An async operation a
+    cog leaves uncollected when it stops ends with it: before, it survived `stop()` and the next
+    `mount()`, and every later `startReadHandle()` and `startWriteHandle()` from any cog
+    returned `E_ASYNC_BUSY`.
+  - **The state the driver keeps for a cog ends when the cog stops.** Its working directory
+    goes back to the root, and its copy of a directory entry, its `error()` slot, its
+    `lastRawSectorCount()` and its async flag are cleared, at the next command any cog sends or
+    within about a millisecond while the worker is idle, whichever comes first. So a task
+    started later on that cog id begins at the root rather than in the directory the stopped
+    task left. One gap remains: a task started on the id before either comes (the worker busy
+    without a break since the stop, one command after another or one long command) still finds
+    the stopped task's state, because the driver sees only whether a cog id is running and
+    cannot tell the two tasks apart. A task that may start under that load on an id another task
+    has just left, and that uses relative paths, calls `changeDirectory(@"/")` first. And a
+    request of a cog that has stopped can still run, with the stopped program's buffer pointers,
+    when a new program starts on the same id before the worker reaches it (NEWCOG takes the
+    lowest free cog, so reuse is likely): never stop a cog that is inside a driver call, or that
+    has an async operation outstanding, and then start another program before the driver has
+    seen the stop. Until the worker reaches the old request the new program's calls return
+    `E_ASYNC_BUSY`.
+  - **Two cogs calling `mount()` at once mount the volume once.** Each could find the volume
+    unmounted and send the mount, and the second mount re-read the card and released every
+    handle the first cog had opened since. The worker now checks again, on the worker, whether
+    the volume is mounted: the second call returns `SUCCESS` and changes nothing. A concurrent
+    `initCardOnly()` is checked the same way.
+  - **Start the driver from one cog.** Let `start()`, the first `mount()` or `initCardOnly()`
+    return before another cog calls the driver, and do not call any of them while another cog is
+    inside `stop()`. Calls that break this rule can start two workers and corrupt a card command,
+    as in earlier releases.
+  - **New error code `E_DRIVER_BUSY` (-66).** `start()` returns it, and so do `mount()` and
+    `initCardOnly()` through it, when a stop still under way, or the recovery of a worker
+    stopped some other way, did not finish within its bound. `stop()` never returns it. Retry:
+    it clears by itself.
+    `E_ASYNC_BUSY` (-95) is now defined in every build, not only with `SD_INCLUDE_ASYNC`.
+  - **While a cog waits inside a driver call, the driver consumes that cog's attention flag**
+    (`COGATN` to it), as it did before.
+  - **Diagnostic API.** Removed: `debugLockState()` (`SD_INCLUDE_HEALTH`),
+    `debugGetAsyncState()` (`SD_INCLUDE_DEBUG`) and `workerMailbox()`
+    (`SD_INCLUDE_STACK_CHECK`). Added: `debugQueueState()`, `debugCogSlotState()`,
+    `debugQueueEntries()` and `debugPairState()` (`SD_INCLUDE_DEBUG`), and `workerQueue()`
+    (`SD_INCLUDE_STACK_CHECK`), the address of the arrival queue's head, tail, serving cog and
+    serving command.
 - **`closeFileHandle()` now reports a failed directory-entry write.** The per-handle record of
   the first failure, which a close returns when nothing in the close itself fails, was kept
   only for the write of a data sector. A failed read or write of the file's directory entry
@@ -34,9 +130,9 @@ behave alike, and high-speed mode can be left without stranding the card.
   16 times with chip select and MOSI high, and clear the SCK, MOSI and MISO smart-pin modes.
   If the card is still busy at the write ceiling the `CMD0` is sent anyway, and a write still
   programming is abandoned (the SD specification says `CMD0` ends programming). A card that
-  does not answer costs the busy ceiling plus the 1 s command timeout; the `CMD59(0)` and the
-  hand-back are each waited for at most 4 s, so `stop()` still completes with a wedged worker.
-  None of this changes what `stop()` returns. `unmount()` is unchanged. A reset without
+  does not answer costs the busy ceiling plus the 1 s command timeout: the `CMD59(0)` and the
+  hand-back run on the worker as part of its `stop()` command and are bounded by those card
+  timeouts. None of this changes what `stop()` returns. `unmount()` is unchanged. A reset without
   `stop()` still skips this. See the migration guide, section 17.
 - **A full directory now grows when a create needs room, instead of refusing every create
   for good.** The driver added a cluster to a directory only when a create took its last

@@ -10,7 +10,7 @@ number is leaked even though the lock is not.**
 ⭐ **Source: a P2 silicon study reading the hub RTL.** The RTL line references are the study's.
 
 ⛔ **This SUPERSEDES the older explanation of the mechanism** — not the observation. The
-measured result (a held `api_lock` reads FREE immediately after the owner cog is stopped, 3/3)
+measured result (a held lock, the driver's former `api_lock`, reads FREE immediately after the owner cog is stopped, 3/3)
 stands unchanged. What was wrong in the older explanation was the *mechanism* attached to it.
 See §4.
 
@@ -86,8 +86,27 @@ data-correctness failure wearing a null check.
 
 The measured observation is right, and the mechanism "`COGSTOP` releases a held lock" is wrong.
 
-**Observation, unchanged:** a held `api_lock` reads FREE immediately after the owner cog is
-stopped (measured 3/3; see the lock-ownership comments in `src/micro_sd_fat32_fs.spin2`).
+**Observation, unchanged:** a held `api_lock` (the driver's single lock before v1.8.0) read FREE
+immediately after the owner cog was stopped (measured 3/3 by the lock-orphan probe, retired with the
+single lock; it is in the repository history). The queue-primitives probe
+(`diagnostic-tests/SD_queue_primitives_probe`) measured it again as its COGSTOP control, and measured
+the same for a `COGINIT` over a running holder: the lock reads free at the first read after the
+restart.
+
+**How the driver uses this now.** The driver holds two locks per session, both allocated by
+`start()` and both returned with `LOCKRET` when the session is over, on every path (`returnPair()`
+in `src/micro_sd_fat32_fs.spin2`, whose header restates §2):
+
+- the **queue lock**, held only for the few statements that change the arrival queue, never across
+  a command or a wait;
+- the **alive lock**, taken by the worker as its first act and released (`LOCKREL`, never
+  `LOCKRET`) as its last. It reads held exactly while a worker runs, so a waiting cog reads it
+  (from a cog that never holds it, rule 5) to learn that the worker is gone, whatever stopped it:
+  this is the observation above, put to work.
+
+So the driver follows rule 1: whenever `stop()` returns after the driver has stopped, both numbers
+have been returned, and after a worker stopped some other way the next `stop()` or `start()` returns
+them.
 
 **The mechanism:**
 
@@ -120,6 +139,10 @@ per §2 it is the *only* thing that reclaims the number.
 3. ⛔ **Treat a failed `LOCKNEW` (a negative result, never only `-1`) as a hard error**, never
    as a reason to skip locking.
 4. **Do not trust `LOCKCHK`'s owner field on a free lock.** It is stale by construction.
+5. ⛔ **Never call `LOCKCHK` from the cog that holds the lock.** The Spin2 interpreter runs
+   `LOCKCHK(lock)` as `lockrel x wc` (`Spin2_interpreter.spin2`, the `lockchk_` entry), and
+   `LOCKREL` releases a lock its caller holds. It reads the lock without changing it only when
+   called from any other cog.
 
 ---
 

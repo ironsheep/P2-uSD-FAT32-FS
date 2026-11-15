@@ -27,7 +27,7 @@ This project provides a robust, high-performance SD card driver for the P2 micro
 - **Defragmentation**: `compactFile()` relocates fragmented files into contiguous clusters; `createFileContiguous()` pre-allocates contiguous space (`SD_INCLUDE_DEFRAG`)
 - **Built-in Card Formatter**: Format any SD card as FAT32 directly from the P2 — no PC required
 - **Filesystem Repair**: Two tools sharing one four-pass engine — `audit` (read-only) and `fsck` (repairs)
-- **Multi-Cog Safe**: Dedicated worker cog with hardware lock serialization
+- **Multi-Cog Safe**: Dedicated worker cog serving calls from any cog, first come, first served
 - **Per-Cog Working Directory**: Each cog maintains its own CWD for safe concurrent navigation
 - **Regression Tested**: 635 automated tests across 30 test suites, certified on two cluster geometries
 

@@ -49,7 +49,7 @@ CON
      ' Stress test configuration
      STRESS_ITERATIONS = 50          ' Iterations per stress test loop
      READ_SIZE         = 512         ' One full sector per read
-     WRITE_SIZE        = 64          ' Small writes to maximize lock contention
+     WRITE_SIZE        = 64          ' Small writes to maximize queue contention
      NUM_SECTORS       = 10          ' Sectors in STRESS_R.TXT
      OPEN_CLOSE_CYCLES = 20          ' Rapid open/close iteration count
      DUAL_READ_CYCLES  = 20          ' Dual-reader iteration count
@@ -88,7 +88,7 @@ CON
 ' -------------------------------------------------------------------------------------------
 ' MEASUREMENT ARM, OFF BY DEFAULT: -D ST_ARM_ATN_PROBE
 '
-' The question: does a caller cog's WAITATN in send_command return early because an
+' The question: does a caller cog's attention wait in send_command return early because an
 ' attention was ALREADY PENDING on that cog? Every caller cog this suite launches -- the
 ' suite cog (runSuiteBody, typically cog 1) and the stress worker (workerDispatch,
 ' cog 3) -- samples its own ATN event flag at ENTRY, again IMMEDIATELY BEFORE ITS FIRST
@@ -101,7 +101,7 @@ CON
 '
 ' *** THE SAMPLE MUST NOT CONSUME WHAT IT MEASURES. *** POLLATN() returns the flag AND
 ' CLEARS IT, so polling at entry would itself remove a stale attention before the first
-' WAITATN -- the arm would then be testing "clear a stale ATN at entry", a different
+' attention wait -- the arm would then be testing "clear a stale ATN at entry", a different
 ' experiment. The entry and pre-call samples therefore use atnPeek(): GETBRK D WC returns
 ' the cog's 16 event flags in D[15:0] without clearing them, and ATN is event 14 (P2KB
 ' p2kbPasm2Getbrk and p2kbArchEventSystem, from Silicon Doc v35). That reading is
@@ -114,7 +114,7 @@ CON
 '   entry=1                       an attention reached the cog before it had sent anything --
 '                                 at COGINIT or before it existed. The next question is the
 '                                 sender: the DEBUG interrupt taken on COGINIT, or a worker
-'                                 COGATN aimed at a stale pb_caller.
+'                                 COGATN aimed at a cog it once answered.
 '   entry=0, before-first-call=1  something between entry and the first call delivered it.
 '   0 / 0, after-last-call=1      an attention arrived DURING the cog's run and was left over:
 '                                 the +1 offset of section 2 (a real worker COGATN outliving an
@@ -755,13 +755,11 @@ PRI waitForWorkers()
     debug("  *** waitForWorkers TIMEOUT (30s): worker cog still in a driver call ***")
 
     ' *** WHY THIS DOES NOT STOP THE COG. ***
-    ' A caller stopped while asleep in WAITATN leaves the mailbox unowned: COGSTOP frees
-    ' the LOCK, but nothing binds the parameter block to the caller that filled it -- so a
-    ' stopped caller's pb_caller/pb_cmd get overwritten by the next caller in, and the
-    ' worker (still finishing the stopped caller's command) clears the NEW caller's command
-    ' and wakes it with the OLD caller's status. A worker still inside send_command is
-    ' therefore never fed to cogstop -- it is left to finish on its own, which it always
-    ' does, because every wait under the worker is bounded.
+    ' A worker still inside a driver call is never fed to cogstop. Its own result would be
+    ' lost with it, and stopping it would leave behind what the driver cannot give back for
+    ' it: the handles it opened stay open until the next unmount, and work of several calls
+    ' (a write and then its close) stops part-way. It is left to finish on its own, which it
+    ' always does, because every wait under the driver's worker is bounded.
     worker_status[0] := STATUS_FAIL
     debug("  WORKER 0 cog ", sdec_(launched_cogs[0]), " still in a driver call -- left running")
 #ifdef ST_ARM_ATN_PROBE

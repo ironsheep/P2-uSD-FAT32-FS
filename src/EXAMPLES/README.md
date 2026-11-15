@@ -47,7 +47,7 @@ The most common real-world pattern. Opens an existing file for append (or create
 Shows both index-based (`readDirectory`) and handle-based (`openDirectory` / `readDirectoryHandle`) directory enumeration. Also demonstrates `deleteFile()`, `rename()`, `newDirectory()`, and `changeDirectory()`.
 
 ### Multi-Cog
-The P2-specific killer feature. Starts a second cog that reads a file while the main cog writes a different file. Demonstrates the singleton driver pattern, per-cog isolation, and the hardware lock serialization that makes concurrent access safe.
+The P2-specific killer feature. Starts a second cog that reads a file while the main cog writes a different file. Demonstrates the singleton driver pattern, per-cog isolation, and the worker's first-come, first-served handling of calls from both cogs that makes concurrent access safe.
 
 ---
 

@@ -15,7 +15,7 @@ Automated regression test suite for the P2 SD Card Driver. All tests execute on 
 | **Read/Write Tests** | Data integrity, sector/cluster boundaries, constant patterns, tellHandle/EOF, multi-cluster, large files | 49 |
 | **Directory Tests** | Directory listing, navigation, deep nesting, boundaries, many-file stress, stale cluster, cluster-0 chdir rejection | 33 |
 | **Seek Tests** | Random access, cross-sector seeks, seek boundaries | 38 |
-| **Multicog Tests** | Singleton pattern, concurrent access, lock serialization | 15 |
+| **Multicog Tests** | Singleton pattern, concurrent access, the first-come, first-served arrival queue, the lock pair returned by `stop()` | 15 |
 | **Multihandle Tests** | Multiple simultaneous file handles, use-after-close, pool recycling | 22 |
 | **Multiblock Tests** | Multi-sector streamer DMA transfers (CMD18/CMD25) | 7 |
 | **Raw Sector Tests** | Direct sector read/write, large LBA addressing | 14 |
@@ -444,9 +444,9 @@ A suite that starts helpers launches helper `idx` with
 `cogspin(utils.COG_HELPER_BASE + idx, ...)` behind `cogFreeForLaunch()`.
 
 **Why `stop()` is required and scored.** `unmount()` releases the filesystem, but only `stop()`
-halts the worker cog, releases the API lock and returns the final unmount's status, and it is
-the last chance buffered data has to reach the card. A suite that never calls it leaves the
-worker running and the lock held.
+stops the worker cog, returns the driver's two hardware locks and returns the final unmount's
+status, and it is the last chance buffered data has to reach the card. A suite that never calls
+it leaves the worker running and the locks allocated.
 
 **The closing test fails when the worker is already stopped.** The template no longer turns
 `unmount()`'s E_NOT_MOUNTED into SUCCESS, so a suite that stops the driver mid-run for its own
@@ -508,11 +508,11 @@ The three worker-launching suites (`SD_RT_multicog_tests`, `SD_RT_stress_tests`,
 framework's stride so a worker that overruns hits its own guard before it reaches the next
 stack, the buffers, or the launched-cog table (`SD_RT_async_tests` guards its helper stack
 the same way). **Reap semantics changed in v1.8.0:** a worker that has timed out while
-still inside a driver call (asleep in `WAITATN`) is no longer `cogstop`'d -- `COGSTOP`
-releases the lock the stopped cog held, so the next caller takes `api_lock` and overwrites
-the mailbox while the worker is still finishing the stopped caller's command. The suites
-instead score the timeout as a failure, print the mailbox triple, and leave the cog running,
-clearing its slot in the launched-cog roster (`-1`) without stopping it.
+still inside a driver call (waiting for its answer) is no longer `cogstop`'d -- its request
+may still be queued or running on the driver's worker, with that cog's buffer pointers, and a
+later launch on the same cog id would inherit the outstanding request (`E_ASYNC_BUSY`) until
+the worker reaches it. The suites instead score the timeout as a failure and leave the cog
+running, clearing its slot in the launched-cog roster (`-1`) without stopping it.
 
 ---
 

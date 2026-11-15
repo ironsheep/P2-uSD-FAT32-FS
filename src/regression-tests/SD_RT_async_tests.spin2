@@ -108,10 +108,10 @@ samecog_read    LONG    0
 samecog_close   LONG    0
 samecog_collect LONG    0
 
-' TRUE when a deadlocked helper died owning api_lock: any further driver call
-' would hang the suite, so go() skips driver cleanup and goes straight to the
-' score + END_SESSION
-cleanup_unsafe  LONG    0
+' Test 14: what the orphaning helper's start returned, and what a cog restarted on its id got
+orphan_start    LONG    0
+reused_collect  LONG    0
+reused_read     LONG    0
 
 
 CON { suite cog }
@@ -161,19 +161,15 @@ PRI runSuiteBody() | status
 ' tells the observer the suite finished instead of leaving it to time out.
 
     runTests()
-    ' A helper that died inside a driver call owns api_lock for good, and unmount() or stop()
-    ' would wait on it forever, so the session is left alone in that one case (runTests()
-    ' has already scored it).
-    ifnot cleanup_unsafe
-        status := sd.unmount()                          ' ends any session runTests() left mounted, early return included
-        utils.startTest(@"unmount() and stop() return SUCCESS")
-        utils.setCheckCountPerTest(2)
-        if status == sd.E_NOT_MOUNTED
-            debug("   no driver session to end: the worker is not running")
-            status := sd.SUCCESS
-        utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
-        utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
-        utils.showSubTestResults()
+    status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    if status == sd.E_NOT_MOUNTED
+        debug("   no driver session to end: the worker is not running")
+        status := sd.SUCCESS
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
     suite_done := 1
 
 PRI runTests() | status
@@ -213,7 +209,7 @@ PRI runTests() | status
     ' ----------------------------------
     utils.startTestGroup(@"Async Lifecycle")
     runTest3_IsCompleteTransition()
-    runTest4_CancelReleasesLock()
+    runTest4_CancelFreesSlot()
 
     ' ----------------------------------
     ' TEST GROUP: Multi-Cog Async
@@ -233,9 +229,9 @@ PRI runTests() | status
     ' TEST GROUP: Async Failure Paths
     ' ----------------------------------
     ' Error propagation through the async path is correct in code (worker maps
-    ' a negative op result into pb_status; getResult returns it and set_error()s
-    ' it for the collecting cog) but NOTHING witnessed it before this group --
-    ' the error cases above cover only E_ASYNC_BUSY and foreign-cog refusals.
+    ' a negative op result into the answer's status; getResult returns it and
+    ' set_error()s it for the collecting cog) but NOTHING witnessed it before this
+    ' group -- the error cases above cover only E_ASYNC_BUSY and foreign-cog refusals.
     utils.startTestGroup(@"Async Failure Paths")
     runTest9_CollectTimeInvalid()
     runTest10_InjectedReadFailure()
@@ -243,13 +239,13 @@ PRI runTests() | status
     runTest12_AsyncWriteAppend()
     runTest13_ErrorAfterStart()
 
-    ' Cleanup -- skipped when a deadlocked helper stranded api_lock (Test 8
-    ' timeout path): the named failures are already recorded, and the score +
-    ' END_SESSION must still reach the log instead of hanging here
-    if cleanup_unsafe
-        debug("  *** api_lock stranded by deadlocked helper -- driver cleanup skipped ***")
-    else
-        sd.deleteFile(@asyncTestFile)
+    ' ----------------------------------
+    ' TEST GROUP: An Owner That Stops
+    ' ----------------------------------
+    utils.startTestGroup(@"An Owner That Stops")
+    runTest14_StoppedOwnerEndsOp()
+
+    sd.deleteFile(@asyncTestFile)
 
     debug(" ")
     debug("* Async I/O Tests Complete")
@@ -413,14 +409,14 @@ PRI runTest3_IsCompleteTransition() | handle, status, wasFalse, contentLen
         debug("  (isComplete was TRUE immediately - fast card)")
 
 
-PRI runTest4_CancelReleasesLock() | handle, status, bytesRead, contentLen, position
+PRI runTest4_CancelFreesSlot() | handle, status, bytesRead, contentLen, position
 ' Verify cancelAsync()'s documented semantics: the operation runs to COMPLETION
-' (only the result is discarded), so the position MOVES -- and the lock is
-' released for the next blocking call. The recovery seek must stay AFTER the
+' (only the result is discarded), so the position MOVES -- and this cog's slot is
+' free for its next blocking call. The recovery seek must stay AFTER the
 ' position assertion; seeking first would mask the movement.
 '
 
-    utils.startTest(@"cancelAsync completes op, moves position, releases lock")
+    utils.startTest(@"cancelAsync completes op, moves position, frees the cog's slot")
     utils.setCheckCountPerTest(5)
 
     contentLen := strsize(@asyncContent)
@@ -437,7 +433,7 @@ PRI runTest4_CancelReleasesLock() | handle, status, bytesRead, contentLen, posit
         utils.evaluateSubValue(status, @"cancelAsync SUCCESS", 0)
 
         ' tellHandle is itself a blocking command, so a correct answer here also
-        ' proves the lock was released.
+        ' proves this cog's slot was freed (it would answer E_ASYNC_BUSY otherwise).
         position := sd.tellHandle(handle)
         utils.evaluateSubValue(position, @"position moved to contentLen", contentLen)
 
@@ -458,12 +454,14 @@ PRI runTest4_CancelReleasesLock() | handle, status, bytesRead, contentLen, posit
     utils.checkGuard(@asyncBuf_guard, @"asyncBuf guard")
 
 
-PRI runTest5_AsyncInterleave() | hMain, hHelper, status, bytesMain, contentLen
-' Verify async read on main cog and blocking read on helper cog interleave correctly.
+PRI runTest5_AsyncInterleave() | hMain, hHelper, status, bytesMain, contentLen, helperFirst
+' Verify an async read on the main cog never blocks another cog: the helper's blocking read
+' completes while the main cog's async result is still uncollected, and both reads are right.
 '
+' @local helperFirst - The helper's outcome, read before the main cog collects its result
 
     utils.startTest(@"Async + blocking interleave from 2nd cog")
-    utils.setCheckCountPerTest(3)
+    utils.setCheckCountPerTest(4)
 
     contentLen := strsize(@asyncContent)
     utils.initGuard(@asyncBuf_guard)
@@ -486,18 +484,20 @@ PRI runTest5_AsyncInterleave() | hMain, hHelper, status, bytesMain, contentLen
         if helper_cogid == -1
             ' No cog free: a named failure, not a hang -- the wait below would
             ' spin forever on a status no cog will ever set.
+            utils.evaluateSubBool(false, @"helper reads while main's result is uncollected", true)
             utils.evaluateSubBool(false, @"both cogs read OK", true)
         else
-            ' Start async read on main cog (acquires lock)
+            ' Start async read on main cog; its result stays uncollected below
             status := sd.startReadHandle(hMain, @asyncBuf, contentLen)
 
-            ' Release helper - it will try blocking read (will spin on locktry)
+            ' Release helper: its blocking read is served in its turn, not held by ours
             sync_barrier := 1
-
-            ' Complete our async op (releases lock - helper can proceed)
-            bytesMain := sd.getResult()
-
             waitHelperDone()
+            helperFirst := helper_status
+            utils.evaluateSubValue(helperFirst, @"helper reads while main's result is uncollected", STATUS_PASS)
+
+            ' Only now collect our own async op
+            bytesMain := sd.getResult()
 
             ' Both operations should succeed
             utils.evaluateSubBool(bytesMain == contentLen and helper_status == STATUS_PASS, @"both cogs read OK", true)
@@ -508,6 +508,7 @@ PRI runTest5_AsyncInterleave() | hMain, hHelper, status, bytesMain, contentLen
         sd.closeFileHandle(hMain)
         sd.closeFileHandle(hHelper)
     else
+        utils.evaluateSubBool(false, @"helper reads while main's result is uncollected", true)
         utils.evaluateSubBool(false, @"both cogs read OK", true)
         if hMain >= 0
             sd.closeFileHandle(hMain)
@@ -550,11 +551,9 @@ PRI runTest6_DoubleStartBusy() | handle, status1, status2, contentLen
 PRI runTest7_ForeignCogRejected() | handle, status, bytesMain, contentLen
 ' Verify an async operation belongs to the cog that started it.
 '
-' A cog that did not start the operation must not be able to take its result. The
-' damaging part is not the stolen byte count. A foreign collect would mark the operation
-' collected while its LOCKREL() released nothing (only the cog holding a lock can release
-' it), so the owner's own collect would then refuse and the API lock would stay held for
-' ever.
+' A cog that did not start the operation must not be able to take its result. Each cog
+' reads only its own slot, so a foreign collect or cancel finds no operation of its own,
+' and the owner's own collect still returns the real count.
 '
 ' @local handle - Read handle owned by the main cog
 ' @local status - Start status
@@ -606,7 +605,7 @@ PRI runTest7_ForeignCogRejected() | handle, status, bytesMain, contentLen
 
             ' The decisive check: the operation is still ours, so our own collection
             ' returns the real data. Had the helper's collect gone through, this call would
-            ' refuse with E_NO_ASYNC_OP and the lock would stay held.
+            ' refuse with E_NO_ASYNC_OP.
             bytesMain := sd.getResult()
 #ifdef RT_PROBE_ASYNC_OWNER
             probeAsyncOwner(@"after the owner's getResult")
@@ -627,21 +626,23 @@ PRI runTest7_ForeignCogRejected() | handle, status, bytesMain, contentLen
 
 
 #ifdef RT_PROBE_ASYNC_OWNER
-PRI probeAsyncOwner(pWhere) | active, caller
-' Print the driver's async in-flight flag and recorded owner, and the cog asking.
+PRI probeAsyncOwner(pWhere) | bInFlight, bAsync, cmd
+' Print the asking cog's own slot: whether its request is in flight, whether it has an
+' async operation outstanding, and the slot's command.
 '
 ' @param pWhere - Where in the test the reading is taken
-' @local active - The driver's in-flight flag
-' @local caller - The cog ID the driver recorded at the start
+' @local bInFlight - TRUE while the cog's request is queued or running
+' @local bAsync - TRUE while the cog has an async operation outstanding
+' @local cmd - The slot's command
 
-    active, caller := sd.debugGetAsyncState()
-    debug("  [probeAsync] ", zstr_(pWhere), ": active=", udec_(active), " caller=", udec_(caller), " asking cog=", udec_(cogid()))
+    bInFlight, bAsync, cmd := sd.debugCogSlotState(cogid())
+    debug("  [probeAsync] ", zstr_(pWhere), ": inFlight=", sdec_(bInFlight), " async=", sdec_(bAsync), " cmd=", udec_(cmd), " asking cog=", udec_(cogid()))
 
 #endif
 PRI runTest8_SameCogAsyncBusy() | handle, contentLen
 ' The owning cog's own blocking calls during its in-flight async op must answer
-' E_ASYNC_BUSY promptly -- the api_lock is not re-entrant, and before v1.7.0's
-' send_command same-cog guard every such call deadlocked silently forever.
+' E_ASYNC_BUSY promptly: a cog with a request outstanding cannot queue another, and
+' before v1.7.0's send_command same-cog guard every such call deadlocked silently forever.
 ' The scenario runs in a helper cog so a regression stays BOUNDED: the main
 ' cog's 5s waitHelperDone turns a helper deadlock into named check failures
 ' instead of a silently hung suite.
@@ -687,11 +688,6 @@ PRI runTest8_SameCogAsyncBusy() | handle, contentLen
             probeAsyncOwner(@"after the same-cog helper finished")
 #endif
 
-            if helper_status == STATUS_RUNNING
-                ' Helper never reported: it is deadlocked INSIDE a driver call
-                ' and died owning api_lock -- driver cleanup would hang go()
-                cleanup_unsafe := true
-
             utils.evaluateSubValue(samecog_start, @"own async started PENDING", sd.PENDING)
             utils.evaluateSubValue(samecog_read, @"readHandle answered E_ASYNC_BUSY (no hang)", sd.E_ASYNC_BUSY)
             utils.evaluateSubValue(samecog_close, @"closeFileHandle answered E_ASYNC_BUSY (no hang)", sd.E_ASYNC_BUSY)
@@ -701,8 +697,7 @@ PRI runTest8_SameCogAsyncBusy() | handle, contentLen
             cogstop(helper_cogid)
             helper_cogid := -1
         ' On the success path the helper already closed the handle; a repeat
-        ' close here would touch a recycled slot. On the timeout path the lock
-        ' may still be held -- a close would hang, so it is skipped either way.
+        ' close here would touch a recycled slot, so it is skipped.
     else
         utils.evaluateSubBool(false, @"own async started PENDING", true)
         utils.evaluateSubBool(false, @"readHandle answered E_ASYNC_BUSY (no hang)", true)
@@ -750,7 +745,7 @@ PRI runTest10_InjectedReadFailure() | dataSector, handle, status, asyncResult, b
     ' actually returned, and a TF_READ
     ' injection returns E_CRC_ERROR -- so asserting E_CRC_ERROR here is what
     ' demonstrates the real code survives the whole async path (worker read ->
-    ' setHandleError -> h_error -> bytes_read -> pb_data0 -> getResult), five
+    ' setHandleError -> h_error -> bytes_read -> the answer's data -> getResult), five
     ' frames. Asserting E_IO_ERROR would pass only while the flatten existed.
     utils.evaluateSubValue(asyncResult, @"getResult reports the read's own code", sd.E_CRC_ERROR)
     utils.evaluateSubValue(sd.error(), @"error() reports the same code", asyncResult)
@@ -847,6 +842,106 @@ PRI runTest13_ErrorAfterStart() | handle, status, asyncResult, contentLen
     sd.closeFileHandle(handle)
     utils.showSubTestResults()
 
+PRI runTest14_StoppedOwnerEndsOp() | hOrphan, hReuse, hMain, status, bytesMain, contentLen
+' An async operation whose owner stops uncollected ends with its owner (the state the driver
+' keeps for a caller cog ends when that cog stops). A helper starts an async read, the worker
+' finishes it, and the helper is stopped without collecting. Then:
+'   - within 50 ms of the cogstop the driver has released the stopped helper's slot (it
+'     reads idle: no request in flight, no async operation);
+'   - a helper started again on the same explicit cog id is not the owner: its getResult()
+'     is E_NO_ASYNC_OP, and its blocking read works;
+'   - this cog's own startReadHandle() is not refused, and its result is its own;
+'   - after a second orphaned operation, stop(), mount() and a new async read all work.
+'
+' @local hOrphan - Handle the stopped helper's operation read through
+' @local hReuse - Handle the helper started again on the same id reads through
+' @local hMain - Handle this cog's operations read through
+' @local status - A start's status
+' @local bytesMain - A getResult() count
+' @local contentLen - Length of the known test content
+
+    utils.startTest(@"An async operation whose owner stops uncollected ends with it, through stop() and a new mount")
+    utils.setCheckCountPerTest(10)
+    contentLen := strsize(@asyncContent)
+    hOrphan := sd.openFileRead(@asyncTestFile)
+    hReuse := sd.openFileRead(@asyncTestFile)
+    hMain := sd.openFileRead(@asyncTestFile)
+
+    ' The first orphan, then a helper on the same id
+    status := orphanAsyncOp(hOrphan)
+    utils.evaluateSubValue(orphan_start, @"stopped helper had started its async read", sd.PENDING)
+    utils.evaluateSubBool(status, @"stopped helper's slot reads idle within 50 ms", true)
+    reused_collect := -99
+    reused_read := -99
+    helper_status := STATUS_RUNNING
+    sync_barrier := 0
+    helper_cogid := -1
+    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"async helper cog")
+        helper_cogid := cogspin(utils.COG_HELPER_BASE, helper_reused_id(hReuse), utils.workerStack(@helper_stack, 0, STACK_SIZE))
+    if helper_cogid <> -1
+        sync_barrier := 1
+        waitHelperDone()
+        cogstop(helper_cogid)
+        helper_cogid := -1
+    utils.evaluateSubValue(reused_collect, @"helper on the same id is not the owner (getResult)", sd.E_NO_ASYNC_OP)
+    utils.evaluateSubValue(reused_read, @"helper on the same id reads (blocking readHandle count)", contentLen)
+
+    ' This cog's own async read
+    status := sd.startReadHandle(hMain, @asyncBuf, contentLen)
+    utils.evaluateSubValue(status, @"this cog's start after the orphan", sd.PENDING)
+    bytesMain := (status == sd.PENDING) ? sd.getResult() : status
+    utils.evaluateSubValue(bytesMain, @"this cog collects its own count", contentLen)
+
+    ' A second orphan, then stop(), mount() and a new async read
+    sd.seekHandle(hOrphan, 0)
+    orphanAsyncOp(hOrphan)
+    utils.evaluateSubValue(sd.stop(), @"stop() with an orphaned operation (its final unmount)", sd.SUCCESS)
+    utils.evaluateSubValue(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"mount() after that stop()", sd.SUCCESS)
+    hMain := sd.openFileRead(@asyncTestFile)
+    status := sd.startReadHandle(hMain, @asyncBuf, contentLen)
+    utils.evaluateSubValue(status, @"start after stop() and mount()", sd.PENDING)
+    bytesMain := (status == sd.PENDING) ? sd.getResult() : status
+    utils.evaluateSubValue(bytesMain, @"collect after stop() and mount()", contentLen)
+    if hMain >= 0
+        sd.closeFileHandle(hMain)
+    utils.showSubTestResults()
+
+PRI orphanAsyncOp(handle) : bIdle | deadline, bInFlight, bAsync, cmd
+' Have a helper start an async read through handle, wait for the worker to finish it, and
+' stop the helper without collecting. orphan_start records what the start returned. Then
+' wait at most 50 ms for the driver to release the stopped helper's slot.
+'
+' @param handle - Read handle for the helper's operation
+' @returns bIdle - TRUE when the stopped helper's slot read idle (no request in flight, no
+'                  async operation) within 50 ms of the cogstop
+' @local deadline - GETMS() value after which a wait gives up
+' @local bInFlight - The helper's slot: request queued or running
+' @local bAsync - The helper's slot: async operation outstanding
+' @local cmd - The helper's slot's command (unused)
+
+    orphan_start := -99
+    helper_status := STATUS_RUNNING
+    sync_barrier := 0
+    helper_cogid := -1
+    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"async helper cog")
+        helper_cogid := cogspin(utils.COG_HELPER_BASE, helper_orphan_start(handle), utils.workerStack(@helper_stack, 0, STACK_SIZE))
+    if helper_cogid <> -1
+        sync_barrier := 1
+        waitHelperDone()
+        deadline := GETMS() + 2000
+        repeat                                                              ' the helper's slot not in flight: the read has finished, uncollected
+            bInFlight, bAsync, cmd := sd.debugCogSlotState(helper_cogid)
+            if not bInFlight or GETMS() - deadline > 0
+                quit
+        cogstop(helper_cogid)
+        deadline := GETMS() + 50
+        repeat                                                              ' the driver releases a stopped cog's state within about a millisecond of idle
+            bInFlight, bAsync, cmd := sd.debugCogSlotState(helper_cogid)
+            bIdle := not bInFlight and not bAsync
+            if bIdle or GETMS() - deadline > 0
+                quit
+        helper_cogid := -1
+
 PRI discoverFileSector(pName, fileOffset) : sector | handle
 ' Find the LBA of the data sector holding a given offset of a file.
 ' No accessor reports where a file's data lives, so this measures it: read
@@ -900,8 +995,8 @@ PRI helper_foreign_collect()
 PRI helper_samecog_busy(handle) | contentLen
 ' Helper cog entry point: start an async read, then -- while it is in flight or
 ' uncollected -- call blocking APIs from THIS SAME COG. Each must answer
-' E_ASYNC_BUSY promptly (the api_lock this cog already holds is not re-entrant),
-' and getResult afterward must still collect the undisturbed operation.
+' E_ASYNC_BUSY promptly (this cog's own request is outstanding), and getResult
+' afterward must still collect the undisturbed operation.
 '
 ' @param handle - open read handle used for the async op and the blocking calls
 '
@@ -916,10 +1011,34 @@ PRI helper_samecog_busy(handle) | contentLen
     sd.closeFileHandle(handle)                                         ' real close now succeeds
     helper_status := STATUS_PASS
 
+PRI helper_orphan_start(handle)
+' Helper cog entry point: start an async read, report, and wait to be stopped without
+' collecting it.
+'
+' @param handle - open read handle for the operation
+
+    repeat until sync_barrier <> 0
+
+    orphan_start := sd.startReadHandle(handle, @asyncBuf, strsize(@asyncContent))
+    helper_status := STATUS_PASS
+    repeat                                                              ' stopped here by the main cog, uncollected
+
+PRI helper_reused_id(handle)
+' Helper cog entry point, started on the id of a helper stopped with an operation
+' uncollected: ask for that operation's result, then make a blocking read.
+'
+' @param handle - open read handle for the blocking read
+
+    repeat until sync_barrier <> 0
+
+    reused_collect := sd.getResult()
+    reused_read := sd.readHandle(handle, @blockBuf, strsize(@asyncContent))
+    helper_status := STATUS_PASS
+
 PRI helper_blocking_read(handle) | bytesRead, contentLen
 ' Helper cog entry point: wait for barrier, then do a blocking read.
-' The main cog holds the api_lock via async -- this cog will spin
-' on locktry until main calls getResult().
+' The main cog has an async read outstanding and uncollected; this cog's read is
+' served in its turn, without waiting for the main cog's getResult().
 '
 ' @param handle - open read handle to use
 '

@@ -244,7 +244,7 @@ for f in "${SRCS[@]}"; do
                     if (rhs ~ /<>|==|>=|<=|=<|=>/ || rhs ~ /(^|[^A-Za-z0-9_])(TRUE|true|FALSE|false)([^A-Za-z0-9_]|$)/) {
                         if (!m_has_cmp) { m_has_cmp = 1; m_cmp_line = ln }
                     }
-                    if (rhs ~ /pb_status/ || rhs ~ /(^|[^A-Za-z0-9_])E_[A-Z0-9_]+/) {
+                    if (rhs ~ /wk_status|cog_status/ || rhs ~ /(^|[^A-Za-z0-9_])E_[A-Z0-9_]+/) {
                         if (!m_has_status) { m_has_status = 1; m_evidence_line = ln }
                     }
                 }

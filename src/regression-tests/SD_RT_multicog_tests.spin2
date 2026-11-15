@@ -2,7 +2,7 @@
 ''
 ''   File....... SD_RT_multicog_tests.spin2
 ''   Purpose.... This object exercises multi-cog safety: singleton pattern, concurrent access,
-''               and API lock serialization of the SD card driver
+''               and the first-come, first-served arrival queue of the SD card driver
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
@@ -73,6 +73,13 @@ CON
      WORKER_TIMEOUT_POLLS = 3000     ' x 10ms polls = 30s generous worker-completion budget
      STACK_SIZE      = 128           ' Stack size per worker cog (longs)
      ITERATIONS      = 10            ' Number of iterations per stress test
+     RESULT_ITERATIONS = 200         ' Rounds per worker in the per-cog results group
+     ENUM_PASSES     = 20            ' Listings per worker in the concurrent enumeration group
+     ENUM_WORKERS    = 2             ' Workers in the concurrent enumeration group: one per directory
+     ENUM_FILES      = 3             ' Files in each enumerated directory
+     ENUM_ENTRIES    = ENUM_FILES + 2 ' Entries a listing of one of them returns: its files, "." and ".."
+     STOP_RACE_CALLS = 20            ' Calls the stop() group's worker makes before stop() is called
+     STOP_RACE_WAIT_MS = 3000        ' Longest the stop() group waits for those calls
 
      ' Worker status codes
      STATUS_IDLE      = 0
@@ -94,6 +101,10 @@ CON
 ' (reportBusHealth), so a healthy run prints nothing extra.
 #pragma exportdef SD_INCLUDE_DEBUG
 
+' The card-read counter (getTestReadCallCount()), which the two-cog mount test uses to tell one
+' mount from two. Fault injection is never armed in this suite.
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
@@ -106,6 +117,39 @@ testfile1       BYTE    "MCOG1.TXT", 0
 testfile2       BYTE    "MCOG2.TXT", 0
 testfile3       BYTE    "MCOG3.TXT", 0
 testContent     BYTE    "Multi-cog test content 12345", 0
+
+' Per-cog results group: worker i has its own file, of its own length, so every handle, size,
+' position and count it is given is its own and no other worker's
+resFile0        BYTE    "MCRES0.TXT", 0
+resFile1        BYTE    "MCRES1.TXT", 0
+resFile2        BYTE    "MCRES2.TXT", 0
+
+' Concurrent enumeration group: worker 0 lists MCDIRA, worker 1 lists MCDIRB, each name in one
+' directory only, each file a size no file in the other directory has
+enumDirA        BYTE    "MCDIRA", 0
+enumDirB        BYTE    "MCDIRB", 0
+enumA1          BYTE    "A1.TXT", 0
+enumA2          BYTE    "A2.TXT", 0
+enumA3          BYTE    "A3.TXT", 0
+enumB1          BYTE    "B1.TXT", 0
+enumB2          BYTE    "B2.TXT", 0
+enumB3          BYTE    "B3.TXT", 0
+
+' Per-worker scratch for the enumeration workers: the name a listing returned, and the path
+' built from it (DAT, not the worker's stack)
+enum_name       BYTE    0[ENUM_WORKERS * 16]
+enum_path       BYTE    0[ENUM_WORKERS * 32]
+
+' Fill bytes for the fixture files of both groups
+fillContent     BYTE    "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 0
+
+' First failure each worker recorded in the newer groups: what it checked and what it got
+worker_fail_op      LONG    0[NUM_WORKER_COGS]
+worker_fail_value   LONG    0[NUM_WORKER_COGS]
+
+' stop() group: set by the suite once stop() has returned; the worker's call after it
+stop_released   LONG    0
+worker_last_status LONG 0
 
 ' Worker cog stacks: STACK_SIZE usable longs + 1 guard long each (stride STACK_SIZE + 1;
 ' see utils.prepWorkerStacks). Launch at utils.workerStack(@worker_stacks, idx, STACK_SIZE).
@@ -131,7 +175,7 @@ launched_cogs   LONG    0[NUM_WORKER_COGS]
 #ifdef MC_ARM_WORKER_TIMEOUT
 ' EDGE ARM flag: main cog sets this only AFTER waitForWorkers() has returned and scored
 ' the timeout, so the parked worker cog (see worker_error_slot_test) exits its poll loop
-' on its own -- never cogstop'd, so a stopped cog cannot be what releases the lock.
+' on its own -- never cogstop'd, so a stopped cog cannot be what ends its call.
 edge_release_flag LONG 0
 #endif
 
@@ -199,7 +243,7 @@ PRI runSuiteBody() | status
     utils.showSubTestResults()
     suite_done := 1
 
-PRI runTests() | result, idx, firstCogId, allSame, totalErrors
+PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, singleReads, handle, got, freeBefore, freeAfter, pairLq, pairLa
 '' Main entry point -- runs multi-cog concurrent access tests.
 
     debug(" ")
@@ -208,7 +252,7 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
     debug("==============================================")
     debug(" ")
     debug("  Testing singleton pattern, concurrent access,")
-    debug("  and API lock serialization with ", udec_(NUM_WORKER_COGS), " worker cogs")
+    debug("  and the driver's arrival queue with ", udec_(NUM_WORKER_COGS), " worker cogs")
 
     ' Initialize worker status
     repeat idx from 0 to NUM_WORKER_COGS - 1
@@ -343,7 +387,7 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
     ' deadlock, no crash) and every worker reads the whole file back with the content
     ' that was written. Simultaneous opens of one file are the supported case, so a
     ' failed or hung worker is a failure, never tolerated.
-    utils.startTest(@"Concurrent operations completed (lock mechanism works)")
+    utils.startTest(@"Concurrent operations completed (the arrival queue serves every cog)")
     totalErrors := 0
     repeat idx from 0 to NUM_WORKER_COGS - 1
         if worker_status[idx] == STATUS_PASS
@@ -393,7 +437,7 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
     ' What this check asserts: under load every worker completes all ITERATIONS cycles
     ' and every open, read and content compare in them succeeds. Simultaneous opens of
     ' one file are the supported case, so a failed iteration is a failure.
-    utils.startTest(@"Stress test completed (no crashes, lock works under load)")
+    utils.startTest(@"Stress test completed (no crashes, the queue serves every cog under load)")
     utils.setCheckCountPerTest(1 + NUM_WORKER_COGS)
     totalErrors := 0
     repeat idx from 0 to NUM_WORKER_COGS - 1
@@ -409,6 +453,55 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
 
     ' Stop worker cogs
     stopWorkerCogs()
+
+    ' ----------------------------------
+    ' TEST GROUP: Per-Cog Results Under Contention
+    ' ----------------------------------
+    ' Every handle, size, position and byte count a cog is given must be that cog's own. Each
+    ' worker has its own file of its own length, opens it, and for RESULT_ITERATIONS rounds asks
+    ' its size, seeks to a position no other worker uses, asks the position back, and reads the
+    ' whole file; every answer is checked against that worker's own values. A result handed to
+    ' the wrong cog is a wrong value here, never an equal one.
+    '
+    ' WHAT THIS GUARDS, AND WHAT IT DOES NOT SHOW. It is a regression guard only, and it does
+    ' not discriminate: it checks that each cog's values are its own while several cogs call
+    ' at once, but nothing in it forces a window in which one cog's answer could reach another.
+    ' Each answer is published into the asking cog's own slot, so a driver that crossed results
+    ' only now and then could pass this group. The enumeration group below is different: a
+    ' driver that built fileName(), fileSize() and attributes() from one shared entry after the
+    ' command reads it for tens of microseconds, long enough for the other cog's open to
+    ' replace it.
+    utils.startTestGroup(@"Per-Cog Results Under Contention")
+    if utils.requireSetup(createResultFiles(), @"SETUP: create the per-worker files MCRES0-2.TXT")
+        utils.startTest(@"Each cog's size, position and count are its own under contention")
+        utils.setCheckCountPerTest(NUM_WORKER_COGS * 2)
+        launchGroup(5, NUM_WORKER_COGS)
+        repeat idx from 0 to NUM_WORKER_COGS - 1
+            showWorkerFailure(idx)
+            utils.evaluateSubValue(worker_status[idx], @"worker finished its rounds (status, 2 = STATUS_PASS)", STATUS_PASS)
+            utils.evaluateSubValue(worker_errors[idx], @"answers that were not the worker's own", 0)
+        utils.showSubTestResults()
+        stopWorkerCogs()
+
+    ' ----------------------------------
+    ' TEST GROUP: Concurrent Directory Enumeration
+    ' ----------------------------------
+    ' Two cogs each list a different directory ENUM_PASSES times while opening each file they
+    ' are handed. Every entry a cog receives -- the 32 bytes behind the pointer, fileName(),
+    ' attributes(), fileSize() -- must be an entry of its own directory, with that file's own
+    ' size; every listing must return exactly that directory's entries and end cleanly. The
+    ' other cog's listings and opens run between them the whole time.
+    utils.startTestGroup(@"Concurrent Directory Enumeration")
+    if utils.requireSetup(createEnumTree(), @"SETUP: create MCDIRA and MCDIRB with their files")
+        utils.startTest(@"Each cog's listing returns only its own directory's entries")
+        utils.setCheckCountPerTest(ENUM_WORKERS * 2)
+        launchGroup(6, ENUM_WORKERS)
+        repeat idx from 0 to ENUM_WORKERS - 1
+            showWorkerFailure(idx)
+            utils.evaluateSubValue(worker_status[idx], @"worker finished its listings (status, 2 = STATUS_PASS)", STATUS_PASS)
+            utils.evaluateSubValue(worker_errors[idx], @"entries or listings that were not the worker's own", 0)
+        utils.showSubTestResults()
+        stopWorkerCogs()
 
     ' ----------------------------------
     ' TEST GROUP: Per-Cog Error Storage
@@ -515,6 +608,98 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
 
     stopWorkerCogs()
 #endif
+
+    ' ----------------------------------
+    ' TEST GROUP: Two Cogs Mount At Once
+    ' ----------------------------------
+    ' A worker calls mount() while this cog's mount() is running on the driver's worker, so
+    ' both found the volume unmounted. The worker cog must mount once: the second mount finds
+    ' the volume mounted on the worker and changes nothing, so a handle this cog opened after
+    ' its own mount stays valid, and the card is read exactly as many times as one cog's
+    ' mount, open, read and close read it. A second full mount would read the boot records
+    ' again and reset the handle table under the open handle.
+    utils.startTestGroup(@"Two Cogs Mount At Once")
+    singleReads := mountReadCount()
+    if utils.requireSetup(singleReads > 0, @"SETUP: one cog's unmount, mount, open, read and close, its card reads counted")
+        utils.startTest(@"Two cogs mounting at once mount the volume once, and the first cog's handle stays valid")
+        utils.setCheckCountPerTest(6)
+        sd.unmount()
+        sd.clearTestErrors()                                ' the card-read count starts at 0
+        repeat idx from 0 to NUM_WORKER_COGS - 1
+            worker_status[idx] := STATUS_IDLE
+        worker_result[0] := -99
+        worker_errors[0] := 0
+        worker_status[0] := STATUS_RUNNING
+        sync_barrier := 0
+        if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"multicog mount-race worker")
+            launched_cogs[0] := cogspin(utils.COG_HELPER_BASE, worker_mount_race(0), utils.workerStack(@worker_stacks, 0, STACK_SIZE))
+        else
+            worker_status[0] := STATUS_FAIL
+        sync_barrier := 1
+        result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        handle := sd.openFileRead(@testfile1)
+        waitForWorkers()
+        utils.evaluateSubValue(worker_errors[0], @"STAGING: the worker's mount() began while this cog's was on the worker (0 = it did)", 0)
+        utils.evaluateSubValue(result, @"this cog's mount()", sd.SUCCESS)
+        utils.evaluateSubValue(worker_result[0], @"the worker's mount()", sd.SUCCESS)
+        bytefill(@worker_buffers, 0, 64)
+        got := (handle >= 0) ? sd.readHandle(handle, @worker_buffers, strsize(@testContent)) : handle
+        utils.evaluateSubBool(got == strsize(@testContent) and strcomp(@worker_buffers, @testContent), @"the handle opened after this cog's mount reads the file", true)
+        utils.evaluateSubValue((handle >= 0) ? sd.closeFileHandle(handle) : handle, @"closeFileHandle of that handle", sd.SUCCESS)
+        got := sd.getTestReadCallCount()
+        debug("  card reads: one cog's sequence ", udec_(singleReads), ", the same sequence with a second mount racing it ", udec_(got))
+        utils.evaluateSubValue(got, @"card reads equal one cog's mount, open, read and close (one mount)", singleReads)
+        utils.showSubTestResults()
+        stopWorkerCogs()
+
+    ' ----------------------------------
+    ' TEST GROUP: stop() While Another Cog Calls the Driver
+    ' ----------------------------------
+    ' A worker calls the driver in a tight loop while this cog calls stop(). stop() is queued
+    ' like any call: the worker's calls queued before it are answered, the driver stops
+    ' between two of them, and every call after it is answered E_NOT_MOUNTED, promptly. A
+    ' worker that never finishes is a call stranded on a stopped driver. When stop() returns,
+    ' the session's two hardware locks have been returned: the pair reads closed (-1, -1) and
+    ' this cog finds two more free locks than it did before the stop.
+    utils.startTestGroup(@"stop() While Another Cog Calls the Driver")
+    utils.startTest(@"stop() waits out another cog's call, and every later call is refused")
+    utils.setCheckCountPerTest(6)
+    stop_released := 0
+    worker_last_status := 0
+    repeat idx from 0 to NUM_WORKER_COGS - 1
+        worker_status[idx] := STATUS_IDLE
+    worker_result[0] := 0
+    worker_errors[0] := 0
+    worker_fail_op[0] := 0
+    worker_status[0] := STATUS_RUNNING
+    sync_barrier := 0
+    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"multicog stop-race worker")
+        launched_cogs[0] := cogspin(utils.COG_HELPER_BASE, worker_stop_race_test(0), utils.workerStack(@worker_stacks, 0, STACK_SIZE))
+    else
+        worker_status[0] := STATUS_FAIL
+    sync_barrier := 1
+    deadline := GETMS() + STOP_RACE_WAIT_MS
+    repeat until worker_result[0] >= STOP_RACE_CALLS or worker_status[0] <> STATUS_RUNNING or GETMS() - deadline > 0
+    utils.evaluateSubBool(worker_result[0] >= STOP_RACE_CALLS, @"worker was calling the driver when stop() was called", true)
+    freeBefore := freeLockCount()
+    result := sd.stop()
+    freeAfter := freeLockCount()                        ' at stop()'s return
+    pairLq, pairLa, _, _ := sd.debugPairState()
+    stop_released := 1
+    waitForWorkers()
+    utils.evaluateSubValue(result, @"stop() (its final unmount)", sd.SUCCESS)
+    utils.evaluateSubValue(worker_status[0], @"worker's calls all returned (status, 2 = STATUS_PASS)", STATUS_PASS)
+    utils.evaluateSubValue(worker_last_status, @"worker's call after stop() (fileSizeHandle status)", sd.E_NOT_MOUNTED)
+    utils.evaluateSubBool(pairLq == -1 and pairLa == -1, @"the lock pair reads closed after stop() (debugPairState -1, -1)", true)
+    utils.evaluateSubValue(freeAfter - freeBefore, @"hardware locks returned by stop() (free count after minus before)", 2)
+    showWorkerFailure(0)
+    utils.showSubTestResults()
+    stopWorkerCogs()
+
+    ' The cleanup below needs the volume again
+    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(result == sd.SUCCESS, @"SETUP: mount again after stop()")
+        return
 
     ' ----------------------------------
     ' TEST GROUP: Cleanup
@@ -672,6 +857,173 @@ PRI worker_stress_test(worker_id) | iter, handle, bytesRead, expectedLen
     else
         worker_status[worker_id] := STATUS_FAIL
 
+PRI worker_result_test(worker_id) | handle, iter, expectedLen, pos, got, pBuf
+    ' Worker cog: RESULT_ITERATIONS rounds on this worker's own file. Every answer is compared
+    ' with this worker's own value: its file's length, a position only this worker seeks to,
+    ' and the bytes read back, which begin with this worker's digit. The handle is checked by
+    ' the same answers: a handle that names another worker's file has another length.
+    '
+    ' @param worker_id - Worker cog identifier (0 to NUM_WORKER_COGS-1)
+    ' @local handle - This worker's handle on its own file
+    ' @local iter - Round number
+    ' @local expectedLen - Length of this worker's file
+    ' @local pos - The position this worker seeks to: its own index plus one
+    ' @local got - The answer under test
+    ' @local pBuf - This worker's 64-byte slice of worker_buffers
+
+    repeat until sync_barrier <> 0
+
+    expectedLen := resultFileLength(worker_id)
+    pos := worker_id + 1
+    pBuf := @worker_buffers[worker_id * 64]
+    handle := sd.openFileRead(lookupz(worker_id : @resFile0, @resFile1, @resFile2))
+    if handle < 0
+        noteWorkerFailure(worker_id, @"openFileRead of its own file", handle)
+        worker_status[worker_id] := STATUS_FAIL
+        return
+
+    repeat iter from 1 to RESULT_ITERATIONS
+        if (got := sd.fileSizeHandle(handle)) <> expectedLen
+            noteWorkerFailure(worker_id, @"fileSizeHandle", got)
+        if (got := sd.seekHandle(handle, pos)) <> sd.SUCCESS
+            noteWorkerFailure(worker_id, @"seekHandle to its own position", got)
+        if (got := sd.tellHandle(handle)) <> pos
+            noteWorkerFailure(worker_id, @"tellHandle", got)
+        if (got := sd.seekHandle(handle, 0)) <> sd.SUCCESS
+            noteWorkerFailure(worker_id, @"seekHandle to 0", got)
+        bytefill(pBuf, 0, 64)
+        if (got := sd.readHandle(handle, pBuf, 64)) <> expectedLen
+            noteWorkerFailure(worker_id, @"readHandle count", got)
+        elseif BYTE[pBuf] <> "0" + worker_id or BYTE[pBuf][expectedLen - 1] <> "x" or BYTE[pBuf][expectedLen] <> 0
+            noteWorkerFailure(worker_id, @"readHandle bytes (first byte shown)", BYTE[pBuf])
+        worker_result[worker_id] := iter
+
+    if (got := sd.closeFileHandle(handle)) <> sd.SUCCESS
+        noteWorkerFailure(worker_id, @"closeFileHandle", got)
+    if worker_errors[worker_id] == 0
+        worker_status[worker_id] := STATUS_PASS
+    else
+        worker_status[worker_id] := STATUS_FAIL
+
+PRI worker_enum_test(worker_id) | pass, dirHandle, pEntry, seen, attr, size, fileIdx, pName, pPath, pDir, fh, listStatus
+    ' Worker cog: ENUM_PASSES listings of this worker's own directory, opening every file it
+    ' is handed. Each entry is checked as it arrives: the attribute byte behind the pointer is
+    ' the one attributes() reports, the name is "." or ".." (a directory) or one of this
+    ' directory's files, with that file's size, and the open of that file by its path
+    ' succeeds and leaves fileName() naming it. Each listing returns ENUM_ENTRIES entries
+    ' and ends with E_FILE_NOT_FOUND.
+    '
+    ' @param worker_id - Worker cog identifier (0 to ENUM_WORKERS-1)
+    ' @local pass - Listing number
+    ' @local dirHandle - Directory handle
+    ' @local pEntry - The entry pointer readDirectoryHandle() returned
+    ' @local seen - Entries this listing returned
+    ' @local attr - attributes()
+    ' @local size - fileSize()
+    ' @local fileIdx - Index of the name among this directory's files, or -1
+    ' @local pName - This worker's copy of fileName()
+    ' @local pPath - This worker's path buffer
+    ' @local pDir - This worker's directory
+    ' @local fh - Handle of the opened file
+    ' @local listStatus - ERROR() after the listing's last call
+
+    repeat until sync_barrier <> 0
+
+    pDir := lookupz(worker_id : @enumDirA, @enumDirB)
+    pName := @enum_name[worker_id * 16]
+    pPath := @enum_path[worker_id * 32]
+    repeat pass from 1 to ENUM_PASSES
+        dirHandle := sd.openDirectory(pDir)
+        if dirHandle < 0
+            noteWorkerFailure(worker_id, @"openDirectory of its own directory", dirHandle)
+            next
+        seen := 0
+        repeat
+            pEntry := sd.readDirectoryHandle(dirHandle)
+            if pEntry == 0
+                listStatus := sd.error()
+                quit
+            seen++
+            bytemove(pName, sd.fileName(), 13)
+            attr := sd.attributes()
+            size := sd.fileSize()
+            if BYTE[pEntry][11] <> attr
+                noteWorkerFailure(worker_id, @"attribute byte behind the pointer differs from attributes()", BYTE[pEntry][11])
+            elseif strcomp(pName, @".") or strcomp(pName, @"..")
+                if (attr & sd.ATTR_DIRECTORY) == 0
+                    noteWorkerFailure(worker_id, @"a dot entry that is not a directory (attributes)", attr)
+            elseif (fileIdx := ownFileIndex(worker_id, pName)) < 0
+                if worker_errors[worker_id] == 0
+                    debug("  Enum worker ", udec_(worker_id), " pass ", udec_(pass), ": handed [", zstr_(pName), "], not an entry of ", zstr_(pDir))
+                noteWorkerFailure(worker_id, @"a name not in its own directory (entry number)", seen)
+            elseif size <> enumFileSize(worker_id, fileIdx)
+                noteWorkerFailure(worker_id, @"fileSize() of its own file", size)
+            else
+                buildPath(pPath, pDir, pName)
+                fh := sd.openFileRead(pPath)
+                if fh < 0
+                    noteWorkerFailure(worker_id, @"openFileRead of a listed file", fh)
+                else
+                    ifnot strcomp(sd.fileName(), pName)
+                        noteWorkerFailure(worker_id, @"fileName() after the open is not the file opened (entry number)", seen)
+                    sd.closeFileHandle(fh)
+        if listStatus <> sd.E_FILE_NOT_FOUND
+            noteWorkerFailure(worker_id, @"listing did not end with E_FILE_NOT_FOUND", listStatus)
+        if seen <> ENUM_ENTRIES
+            noteWorkerFailure(worker_id, @"entries in one listing", seen)
+        sd.closeDirectoryHandle(dirHandle)
+        worker_result[worker_id] := pass
+
+    if worker_errors[worker_id] == 0
+        worker_status[worker_id] := STATUS_PASS
+    else
+        worker_status[worker_id] := STATUS_FAIL
+
+PRI worker_mount_race(worker_id) | deadline, pQueue, bSeen
+    ' Worker cog: wait until the suite cog's mount() is on the driver's worker (the worker is
+    ' serving the suite cog's CMD_MOUNT, and the volume is not mounted until that command
+    ' ends), then call mount() itself. worker_errors counts 1 when that moment was never seen,
+    ' so the staging is judged.
+    '
+    ' @param worker_id - Worker cog identifier (always 0 for this group)
+    ' @local deadline - GETMS() value after which the wait gives up
+    ' @local pQueue - Address of the worker's queue block (workerQueue()): serving_cog at
+    '                 long 2, serving_cmd at long 3
+    ' @local bSeen - TRUE once the suite cog's CMD_MOUNT was seen in service
+
+    repeat until sync_barrier <> 0
+
+    pQueue := sd.workerQueue()
+    deadline := GETMS() + 2000
+    repeat until bSeen or GETMS() - deadline > 0
+        bSeen := LONG[pQueue][3] == sd.CMD_MOUNT and LONG[pQueue][2] == utils.COG_SUITE
+    ifnot bSeen
+        worker_errors[worker_id] := 1
+    worker_result[worker_id] := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    worker_status[worker_id] := STATUS_PASS
+
+PRI worker_stop_race_test(worker_id) | status
+    ' Worker cog: call the driver in a loop until the suite cog says stop() has returned, then
+    ' make one more call and keep its status. Any call will do; fileSizeHandle(-1) needs no
+    ' handle and touches no card: E_INVALID_HANDLE while a volume is mounted, E_NOT_MOUNTED
+    ' once stop() has stopped the driver.
+    '
+    ' @param worker_id - Worker cog identifier (always 0 for this group)
+    ' @local status - The last call's status
+
+    repeat until sync_barrier <> 0
+
+    repeat until stop_released <> 0
+        status := sd.fileSizeHandle(-1)
+        if status <> sd.E_INVALID_HANDLE and status <> sd.E_NOT_MOUNTED
+            noteWorkerFailure(worker_id, @"fileSizeHandle(-1) in the loop", status)
+        worker_result[worker_id]++
+    worker_last_status := sd.fileSizeHandle(-1)
+    if worker_errors[worker_id] == 0
+        worker_status[worker_id] := STATUS_PASS
+    else
+        worker_status[worker_id] := STATUS_FAIL
+
 #ifdef MC_ARM_STACK_OVERRUN
 PRI worker_stack_overrun_test(worker_id) | pGuard
     ' Worker cog: overrun its own stack by EXACTLY ONE LONG -- the guard long that follows
@@ -730,13 +1082,12 @@ PRI waitForWorkers() | idx, allDone
     debug("  *** waitForWorkers TIMEOUT (30s): worker cog(s) still in a driver call ***")
 
     ' *** WHY THE REAP DOES NOT STOP ANYTHING. ***
-    ' A caller stopped while asleep in WAITATN leaves the mailbox unowned: COGSTOP frees
-    ' the LOCK, but nothing binds the parameter block to the caller that filled it -- so a
-    ' stopped caller's pb_caller/pb_cmd get overwritten by the next caller in, and the
-    ' worker (still finishing the stopped caller's command) clears the NEW caller's command
-    ' and wakes it with the OLD caller's status. A worker still inside send_command is
-    ' therefore never fed to cogstop -- it is left to finish on its own, which it always
-    ' does, because every wait under the worker is bounded.
+    ' A worker still inside a driver call is never fed to cogstop. Its result would be lost
+    ' with it, and that result is what this suite exists to read. Stopping it would also
+    ' leave behind what the driver cannot give back for it: the handles it opened stay
+    ' open until the next unmount, and a command of several steps (a write and then its
+    ' close) stops part-way. It is left to finish on its own, which it always does,
+    ' because every wait under the driver's worker is bounded.
     ' This suite simply stops waiting for it and reports what it left behind.
     debug("  ROSTER AT TIMEOUT: ", sdec_(launched_cogs[0]), " ", sdec_(launched_cogs[1]), " ", sdec_(launched_cogs[2]), " (-1 = already reaped; status ", sdec_(worker_status[0]), " ", sdec_(worker_status[1]), " ", sdec_(worker_status[2]), ")")
 
@@ -778,6 +1129,206 @@ PRI stopWorkerCogs() | idx
             launched_cogs[idx] := -1
 
 
+PRI launchGroup(kind, count) | idx
+    ' Launch workers 0 to count-1 on their mapped helper cogs for the per-cog results group
+    ' (kind 5) or the concurrent enumeration group (kind 6), release them together, and wait
+    ' for them. Workers from count on are parked.
+    '
+    ' @param kind - 5 for worker_result_test(), 6 for worker_enum_test()
+    ' @param count - Workers to launch
+    ' @local idx - Worker index
+
+    test_phase := kind
+    sync_barrier := 0
+    utils.initGuard(@worker_buffers_guard)
+    repeat idx from 0 to NUM_WORKER_COGS - 1
+        worker_status[idx] := STATUS_IDLE
+        worker_result[idx] := 0
+        worker_errors[idx] := 0
+        worker_fail_op[idx] := 0
+        worker_fail_value[idx] := 0
+    repeat idx from 0 to count - 1
+        worker_status[idx] := STATUS_RUNNING
+        if utils.cogFreeForLaunch(utils.COG_HELPER_BASE + idx, @"multicog test worker")
+            if kind == 5
+                launched_cogs[idx] := cogspin(utils.COG_HELPER_BASE + idx, worker_result_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE))
+            else
+                launched_cogs[idx] := cogspin(utils.COG_HELPER_BASE + idx, worker_enum_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE))
+        else
+            worker_status[idx] := STATUS_FAIL
+    sync_barrier := 1
+    waitForWorkers()
+    utils.checkGuard(@worker_buffers_guard, @"worker_buffers guard")
+
+
+PRI noteWorkerFailure(worker_id, pOpName, gotValue)
+    ' Count one wrong answer a worker was given, and keep the first one for the suite cog to
+    ' print. Writes shared memory only.
+    '
+    ' @param worker_id - Worker cog identifier
+    ' @param pOpName - Pointer to what was checked
+    ' @param gotValue - What it returned
+
+    if worker_errors[worker_id] == 0
+        worker_fail_op[worker_id] := pOpName
+        worker_fail_value[worker_id] := gotValue
+    worker_errors[worker_id]++
+
+
+PRI showWorkerFailure(worker_id)
+    ' Print the first wrong answer a worker recorded, when it recorded any.
+    '
+    ' @param worker_id - Worker cog identifier
+
+    if worker_errors[worker_id] <> 0 and worker_fail_op[worker_id] <> 0
+        debug("  Worker ", udec_(worker_id), ": ", udec_(worker_errors[worker_id]), " wrong answer(s), the first: ", zstr_(worker_fail_op[worker_id]), " gave ", sdec_(worker_fail_value[worker_id]))
+
+
+PRI resultFileLength(worker_id) : length
+    ' The length of worker worker_id's file in the per-cog results group: lengths no other
+    ' worker's file has.
+    '
+    ' @param worker_id - Worker cog identifier (0 to NUM_WORKER_COGS-1)
+    ' @returns length - Bytes in its file
+
+    length := lookupz(worker_id : 23, 37, 51)
+
+
+PRI ownFileIndex(worker_id, pName) : fileIdx | idx
+    ' Which of worker worker_id's directory's files a name is.
+    '
+    ' @param worker_id - 0 for MCDIRA, 1 for MCDIRB
+    ' @param pName - The name to look for
+    ' @returns fileIdx - 0 to ENUM_FILES-1, or -1 when the name is none of them
+    ' @local idx - File index
+
+    fileIdx := -1
+    repeat idx from 0 to ENUM_FILES - 1
+        if strcomp(pName, enumFileName(worker_id, idx))
+            fileIdx := idx
+            quit
+
+
+PRI enumFileName(worker_id, fileIdx) : pName
+    ' The name of file fileIdx of worker worker_id's directory.
+    '
+    ' @param worker_id - 0 for MCDIRA, 1 for MCDIRB
+    ' @param fileIdx - File index, 0 to ENUM_FILES-1
+    ' @returns pName - Pointer to the name
+
+    if worker_id == 0
+        pName := lookupz(fileIdx : @enumA1, @enumA2, @enumA3)
+    else
+        pName := lookupz(fileIdx : @enumB1, @enumB2, @enumB3)
+
+
+PRI enumFileSize(worker_id, fileIdx) : size
+    ' The size of file fileIdx of worker worker_id's directory: sizes no file of the other has.
+    '
+    ' @param worker_id - 0 for MCDIRA, 1 for MCDIRB
+    ' @param fileIdx - File index, 0 to ENUM_FILES-1
+    ' @returns size - Its size in bytes
+
+    if worker_id == 0
+        size := lookupz(fileIdx : 3, 5, 7)
+    else
+        size := lookupz(fileIdx : 11, 13, 17)
+
+
+PRI buildPath(pPath, pDir, pName) | dirLen, nameLen
+    ' Build "dir/name" in pPath.
+    '
+    ' @param pPath - Destination, at least 32 bytes
+    ' @param pDir - Directory name
+    ' @param pName - File name
+    ' @local dirLen - Characters in the directory name
+    ' @local nameLen - Characters in the file name
+
+    dirLen := strsize(pDir)
+    nameLen := strsize(pName)
+    bytemove(pPath, pDir, dirLen)
+    BYTE[pPath][dirLen] := "/"
+    bytemove(pPath + dirLen + 1, pName, nameLen)
+    BYTE[pPath][dirLen + 1 + nameLen] := 0
+
+
+PRI writeFixture(pPath, firstByte, length) : bOk | handle, written, closed
+    ' Create a file of length bytes: firstByte, then "x" to the end.
+    '
+    ' @param pPath - Path of the file, from the root
+    ' @param firstByte - Its first byte
+    ' @param length - Its length, 1 to 64
+    ' @returns bOk - TRUE when the file was created, written in full and closed
+    ' @local handle - createFileNew() handle
+    ' @local written - Bytes written
+    ' @local closed - closeFileHandle() status
+
+    bOk := false
+    sd.deleteFile(pPath)
+    handle := sd.createFileNew(pPath)
+    if handle < 0
+        debug("    FAILED to create ", zstr_(pPath), ": ", sdec_(handle))
+        return
+    BYTE[@worker_buffers] := firstByte
+    bytemove(@worker_buffers + 1, @fillContent, length - 1)
+    written := sd.writeHandle(handle, @worker_buffers, length)
+    closed := sd.closeFileHandle(handle)
+    bOk := written == length and closed == sd.SUCCESS
+    ifnot bOk
+        debug("    FAILED to write ", zstr_(pPath), ": write=", sdec_(written), " close=", sdec_(closed))
+
+
+PRI createResultFiles() : bOk | idx
+    ' Create MCRES0.TXT to MCRES2.TXT, each of its worker's own length, beginning with the
+    ' worker's digit.
+    '
+    ' @returns bOk - TRUE when all three were written
+    ' @local idx - Worker index
+
+    bOk := true
+    repeat idx from 0 to NUM_WORKER_COGS - 1
+        ifnot writeFixture(lookupz(idx : @resFile0, @resFile1, @resFile2), "0" + idx, resultFileLength(idx))
+            bOk := false
+
+
+PRI createEnumTree() : bOk | dirIdx, fileIdx, pDir
+    ' Create MCDIRA and MCDIRB in the root, each holding its ENUM_FILES files of their own
+    ' sizes, so a listing of either returns ENUM_ENTRIES entries.
+    '
+    ' @returns bOk - TRUE when both directories and all their files were created
+    ' @local dirIdx - 0 for MCDIRA, 1 for MCDIRB
+    ' @local fileIdx - File index
+    ' @local pDir - Directory name
+
+    bOk := true
+    cleanupEnumTree()
+    repeat dirIdx from 0 to ENUM_WORKERS - 1
+        pDir := lookupz(dirIdx : @enumDirA, @enumDirB)
+        if sd.newDirectory(pDir) <> sd.SUCCESS
+            debug("    FAILED to create dir ", zstr_(pDir), ": ", sdec_(sd.error()))
+            bOk := false
+        else
+            repeat fileIdx from 0 to ENUM_FILES - 1
+                buildPath(@enum_path, pDir, enumFileName(dirIdx, fileIdx))
+                ifnot writeFixture(@enum_path, "x", enumFileSize(dirIdx, fileIdx))
+                    bOk := false
+
+
+PRI cleanupEnumTree() | dirIdx, fileIdx, pDir
+    ' Delete the enumeration directories and their files, where they exist.
+    '
+    ' @local dirIdx - 0 for MCDIRA, 1 for MCDIRB
+    ' @local fileIdx - File index
+    ' @local pDir - Directory name
+
+    repeat dirIdx from 0 to ENUM_WORKERS - 1
+        pDir := lookupz(dirIdx : @enumDirA, @enumDirB)
+        repeat fileIdx from 0 to ENUM_FILES - 1
+            buildPath(@enum_path, pDir, enumFileName(dirIdx, fileIdx))
+            sd.deleteFile(@enum_path)
+        sd.deleteFile(pDir)
+
+
 PRI readFileToBuffer(worker_id, handle) : bytesRead | fileSize, toRead
     ' Read file into worker's dedicated buffer (NOT the stack!)
     '
@@ -805,6 +1356,44 @@ PRI readFileToBuffer(worker_id, handle) : bytesRead | fileSize, toRead
         debug("  Worker ", udec_(worker_id), ": bytes read differ from the content written")
         worker_errors[worker_id]++
 
+
+PRI freeLockCount() : count | lk, idx, BYTE taken[16]
+' Count the hardware locks free right now: take every lock LOCKNEW gives, count them, and
+' return them all. The driver's two session locks are not among them while a session is
+' open, and are once stop() has returned them.
+'
+' @returns count - How many locks LOCKNEW issued before it refused
+' @local lk - A lock number LOCKNEW issued, or its refusal (bit 31 set)
+' @local idx - Lock being returned
+' @local taken - The numbers issued, returned before this method returns
+
+    repeat
+        lk := LOCKNEW()
+        if lk < 0 or count >= 16
+            quit
+        taken[count++] := lk
+    if count > 0
+        repeat idx from 0 to count - 1
+            LOCKRET(taken[idx])
+
+PRI mountReadCount() : reads | handle, got
+    ' One cog alone: unmount, then mount, open MCOG1.TXT, read it and close it, and count the
+    ' card reads that took. The two-cog mount test repeats the same sequence with a second
+    ' mount racing the first.
+    '
+    ' @returns reads - Card reads of the sequence (getTestReadCallCount()), or -1 when a step failed
+    ' @local handle - The open's handle
+    ' @local got - The read's count
+
+    reads := -1
+    sd.unmount()
+    sd.clearTestErrors()
+    if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+        handle := sd.openFileRead(@testfile1)
+        if handle >= 0
+            got := sd.readHandle(handle, @worker_buffers, strsize(@testContent))
+            if sd.closeFileHandle(handle) == sd.SUCCESS and got == strsize(@testContent)
+                reads := sd.getTestReadCallCount()
 
 PRI createTestFiles() : bOk | handle, contentLen, written, closed, got
     ' Create the one fixture the worker cogs actually consume, then READ IT BACK on
@@ -892,6 +1481,10 @@ PRI cleanupTestFiles()
     sd.deleteFile(@testfile1)
     sd.deleteFile(@testfile2)
     sd.deleteFile(@testfile3)
+    sd.deleteFile(@resFile0)
+    sd.deleteFile(@resFile1)
+    sd.deleteFile(@resFile2)
+    cleanupEnumTree()
     debug("  Test files cleaned up")
 
 con { license }

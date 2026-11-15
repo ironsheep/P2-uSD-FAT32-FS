@@ -167,9 +167,9 @@ the worker guard broken. They no longer return a count at all:
 `SUCCESS` (0) means every sector you asked for arrived and was validated. Anything else is the
 negative error code, the same shape `readHandle()`/`writeHandle()` use. The count — how many
 sectors actually validated (read) or were acknowledged by the card (write) before the transfer
-stopped — is a separate question, answered by `lastRawSectorCount()`, which describes the most
-recent raw multi-sector call and is overwritten by every call to either method, success or
-failure.
+stopped — is a separate question, answered by `lastRawSectorCount()`, which describes the calling
+cog's most recent raw multi-sector call and is overwritten by that cog's every call to either
+method, success or failure. Each cog has its own count.
 
 A full validated transfer can still carry a fault: every sector can arrive and match its own
 data CRC, and **then** the card reports a fault about *itself* in the status check that follows
@@ -443,16 +443,20 @@ with `<> SUCCESS`, never with `NOT`.
 
 ---
 
-## Async is one operation, owned by one cog
+## Async is one operation per cog, owned by that cog
 
-There is a **single in-flight slot for the whole driver**, not one per cog. A second cog
-starting an async operation while one is pending gets `E_ASYNC_BUSY` — promptly, even when
-the two starts race.
+Each cog has its own mailbox slot, so **each cog may have one async operation outstanding, and
+several cogs may have one at once**. One cog's operation never blocks or refuses another cog's
+call. `E_ASYNC_BUSY` is per cog, and is defined in every build: it is returned to every call
+from a cog whose own async operation is outstanding (in flight, or answered and not yet
+collected), and such a refusal never changes the pending result.
 
-The owning cog gets the same answer from its own **blocking** calls: `readHandle()`,
-`closeFileHandle()`, `unmount()`, or any other blocking API called while that cog's async
-operation is in flight returns `E_ASYNC_BUSY` instead of deadlocking on the non-re-entrant
-lock. Collect with `getResult()` or cancel first. Info getters that return a value rather
+So the owning cog gets `E_ASYNC_BUSY` from its own other calls: a second `start*()`,
+`readHandle()`, `closeFileHandle()`, `unmount()`, or any other call made while that cog's
+async operation is outstanding, except `isComplete()`, `getResult()`, `cancelAsync()` and
+`stop()` (which cancels the operation first). Collect with `getResult()` or cancel first. In a
+build without `SD_INCLUDE_ASYNC` it is returned only to a cog whose id still carries a request
+a stopped program left in flight. Info getters that return a value rather
 than a status (`tellHandle()`, `fileSizeHandle()`) return the code itself, which
 `isHandleError()` recognises; boolean and
 count getters return their safe value (`eofHandle()` TRUE, counts 0) with `ERROR()`
@@ -464,13 +468,21 @@ successful result, because nothing a corrupted worker reported can be trusted.
 
 The operation **belongs to the cog that started it**. Only that cog may collect it with
 `getResult()` or drop it with `cancelAsync()`; another cog calling either gets
-`E_NO_ASYNC_OP` and changes nothing. `isComplete()` reports `FALSE` in a cog that does not
-own the operation — that cog has none.
+`E_NO_ASYNC_OP` (it has no operation of its own) and changes nothing. `isComplete()` reports
+`FALSE` in a cog that has no operation outstanding. `cancelAsync()` returns the operation's own
+status when it is negative, as `getResult()` does; only the count is discarded.
 
-The async calls release the API lock as their last act, and only the cog holding a lock can
-release it. A cog collecting a result it does not own would mark the operation collected
-while its release did nothing, so the owner would keep the lock with no call left that
-releases it, and every other cog would wait for ever.
+An operation the worker never answered, because it was queued behind a `stop()` or the worker
+was stopped some other way, is answered `E_NOT_MOUNTED`.
+
+## Lifecycle calls that find the driver busy
+
+`start()` waits, for a bounded time, for a `stop()` still under way or for the recovery of a
+worker stopped some other way. When that wait runs out it returns `E_DRIVER_BUSY` (-66), having
+started no worker: retry, the condition clears by itself. `mount()` and `initCardOnly()` return
+it too when they start the worker. `stop()` never returns it. Within the start/stop rule (start the driver from one cog, and call
+none of these while another cog is inside `stop()`) it takes a cog halted by an interactive
+debugger to cause it.
 
 ---
 
@@ -544,8 +556,9 @@ was written.
 | -61 | `E_NO_CONTIGUOUS_SPACE` | No contiguous run of sufficient length |
 | -62 | `E_FILE_OPEN_FOR_COMPACT` | File is open; cannot compact |
 | -63 | `E_VERIFY_FAILED` | Read-back verification failed after compact |
-| -64 | `E_NO_LOCK` | Couldn't allocate hardware lock |
-| -65 | `E_NO_COG` | No free cog to run the worker (all eight in use) |
+| -64 | `E_NO_LOCK` | Couldn't allocate a hardware lock (the driver needs two) |
+| -65 | `E_NO_COG` | No free cog to run the worker (all eight in use), or the worker launched did not start |
+| -66 | `E_DRIVER_BUSY` | `start()` found a stop or a recovery still under way when its wait ran out; `mount()` and `initCardOnly()` return it through `start()`. `stop()` never returns it. Retry, it clears by itself |
 
 ### Handle level (-90 … -96)
 
@@ -556,8 +569,8 @@ was written.
 | -92 | `E_FILE_ALREADY_OPEN` | File already open for writing (single-writer policy) |
 | -93 | `E_WRONG_HANDLE_KIND` | A live handle of the wrong kind for this operation: a directory handle given to a file method, a file handle given to a directory method, or `writeHandle()` on a handle opened for reading. The handle stays open. `E_NOT_A_DIR_HANDLE` is the former name, kept as an alias |
 | -94 | `E_INVALID_PARAM` | Parameter value out of range, including a negative `readHandle()` or `writeHandle()` count (nothing moves, and the position is unchanged), a create or rename name that is not a file name, and a `deleteFile()`, `rename()` or `moveFile()` source whose last component is `.` or `..`, and a raw read or write of a sector, or a range, that reaches past the card's last sector (refused before anything is sent to the card) |
-| -95 | `E_ASYNC_BUSY` | An async operation is already in flight — from a second `start*()`, or from any blocking API call by the cog that owns it |
-| -96 | `E_NO_ASYNC_OP` | No async operation, or it belongs to another cog |
+| -95 | `E_ASYNC_BUSY` | This cog already has a request outstanding: its own async operation is in flight or not yet collected — from any call by that cog except `isComplete()`, `getResult()`, `cancelAsync()` and `stop()`. Per cog: other cogs are not refused. Defined in every build |
+| -96 | `E_NO_ASYNC_OP` | This cog has no async operation outstanding |
 
 ---
 

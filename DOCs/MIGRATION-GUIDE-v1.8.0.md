@@ -11,7 +11,8 @@ first cluster, the names `moveFile()` and `fileName()` handle, the backup boot s
 boot-sector label at mount, and the end of the clock. Section 16 covers a full directory
 growing when a create needs room. Section 17 covers `stop()` handing the card back idle.
 Section 19 covers damaged chains: an empty file's delete, a seek on a short chain, an empty
-file's fragment count, and opening a cyclic chain for writing.
+file's fragment count, and opening a cyclic chain for writing. Section 20 covers several cogs
+calling the driver at once.
 
 For the full picture of how error reporting now works, see
 [ERROR-HANDLING-GUIDE.md](ERROR-HANDLING-GUIDE.md).
@@ -558,16 +559,17 @@ until the card had been put idle (`CMD0`, deselect, 16 clocks) at dismount.
 
 **Now:** after the CRC restore, `stop()` has the worker send `CMD0` (the card enters the idle
 state), raise chip select, clock 16 times with chip select and MOSI high, and clear the
-smart-pin modes of SCK, MOSI and MISO. Then the worker halts, and a halted cog stops driving
-its pins, so after `stop()` all four SPI pins, chip select included, are high-Z. The card's own
+smart-pin modes of SCK, MOSI and MISO. Then the worker floats its pins and stops, and a stopped
+cog stops driving its pins, so after `stop()` all four SPI pins, chip select included, are
+high-Z. The card's own
 pull-up on CD/DAT3 (connected at power-up; this driver never sends ACMD42, which would
 disconnect it) or a pull-up on your board keeps it deselected. A P2 reset re-initialises every
 pin anyway; what the next program or the boot ROM meets is the card, and it is now idle.
 
 - The status `stop()` returns is unchanged: the final unmount's. A card that does not answer
   `CMD0` costs the write busy ceiling (up to 1 s) plus the 1 s command timeout. The `CMD59(0)`
-  and the hand-back are each waited for at most 4 s, so `stop()` completes even if the worker
-  is wedged.
+  and the hand-back run on the worker as part of its `stop()` command, bounded by those card
+  timeouts.
 - If the card is still busy programming at the write ceiling, `CMD0` is sent anyway and the
   write is abandoned: the SD specification says `CMD0` ends any active programming. A normal
   `stop()` never meets this, since every write waits out its busy.
@@ -672,6 +674,102 @@ files to reclaim the clusters their entries named must let fsck do it; a test fo
 `E_END_OF_FILE` from `seekHandle()` on a short chain is now a test for `E_BAD_CHAIN`; code that
 expected `fileFragments()` to count an empty file's chain gets 0.
 
+## 20. Several cogs at once: one mailbox per cog, served first come, first served; `stop()` is queued
+
+**Before:**
+
+- Every call from every cog went through one shared mailbox under one hardware lock.
+- The value a call returned (a handle, a count, a size, a position) was read from the shared
+  mailbox after the driver's lock was released, so another cog's command could replace it.
+- There was one async operation for the whole driver: while one cog's was outstanding it held
+  the lock, every other cog's call waited for it to be collected, and another cog's async start
+  returned `E_ASYNC_BUSY`. `E_ASYNC_BUSY` was defined only with `SD_INCLUDE_ASYNC`.
+- `readDirectoryHandle()` and `readDirectory()` returned a pointer to one entry buffer for the
+  whole driver, and `fileName()`, `fileSize()` and `attributes()` read it: another cog's lookup,
+  open or listing could change the entry a cog had just been handed. Almost any call that
+  looked up a name (`deleteFile()`, `rename()`, `changeDirectory()`, `newDirectory()`,
+  `moveFile()`, `openDirectory()`, `fileFragments()`, `isFileContiguous()`, `compactFile()`)
+  also left its own entry, or an empty one, in that buffer.
+- `lastRawSectorCount()` was one value for the whole driver.
+- `stop()` waited for the lock only for its final unmount, and at most 4 s for each of its last
+  two commands; it could halt the worker in the middle of another cog's command, and a cog
+  waiting for the lock as `stop()` returned it could take lock 15 instead.
+- A stopped cog's working directory stayed until the next unmount or directory delete, and an
+  async operation it left uncollected stayed in flight through `stop()` and the next `mount()`:
+  every later async start from any cog returned `E_ASYNC_BUSY`.
+- Two cogs calling `mount()` at once could both mount: the second re-read the card and released
+  the handles the first had opened.
+- After the worker cog was stopped some other way than `stop()` (a `COGSTOP`, or a `COGINIT`
+  over it), a cog waiting on it waited for ever, `mount()` returned `SUCCESS` with no worker,
+  and the dead worker's pins blocked a restart on other pins.
+
+**Now:**
+
+- Each cog has its own mailbox slot. A call writes its request into its own slot and joins an
+  arrival queue; the worker serves the queue in order and publishes each answer into the asking
+  cog's own slot. A call waits only for the calls other cogs made before it.
+- `E_ASYNC_BUSY` is per cog and defined in every build: it is returned to every call from a cog
+  whose own async operation is outstanding (in flight, or answered and not yet collected),
+  except `isComplete()`, `getResult()`, `cancelAsync()` and `stop()`, and it never changes the
+  pending result. Other cogs are never blocked by it, and several cogs may have async
+  operations outstanding at once.
+- `cancelAsync()` returns the operation's own status when it is negative, as `getResult()`
+  does; only the count is discarded.
+- Each cog has its own 32-byte copy of a directory entry. A successful `readDirectoryHandle()`,
+  `readDirectory()`, `openFileRead()`, `openFileWrite()`, `createFileNew()` or
+  `createFileContiguous()` replaces it before it returns; no other call, and no call from
+  another cog, changes it; `unmount()` clears it. The pointer the two listing calls return is
+  the address of the calling cog's copy.
+- `lastRawSectorCount()` reports the calling cog's own last raw multi-sector call.
+- `stop()` is a queued command. The calls other cogs made before it are served first and get
+  their answers; then the worker unmounts, hands the card back, answers every cog queued behind
+  it with `E_NOT_MOUNTED`, answers `stop()` and stops. It never stops in the middle of a
+  command, and never waits for an async result another cog has not collected: that result was
+  answered before `stop()`'s turn and stays collectable, so the other cog's `getResult()`
+  returns it. `stop()` cancels its own cog's async operation first. A `stop()` made while
+  another is under way returns `SUCCESS`. On a worker stopped some other way it answers what
+  that worker left unanswered and returns `E_NOT_MOUNTED`; with no driver running it returns
+  `SUCCESS`. Calls from other cogs after `stop()` return `E_NOT_MOUNTED` until the driver is
+  started again.
+- The driver uses two hardware locks, allocated at `start()` and returned at `stop()`: whenever
+  `stop()` returns after the driver has stopped, both have been returned. After a worker stopped
+  some other way, the next `stop()` or `start()` returns them.
+- A worker stopped some other way releases every waiting cog within about a millisecond
+  (`E_NOT_MOUNTED`), and `start()`, `mount()` or `initCardOnly()` start a new session after it,
+  on new pins if asked. If another program has started on the old worker's cog meanwhile, the
+  next `start()` or `stop()` can take up to 0.7 s longer.
+- A cog stopped in the middle of a driver call no longer disturbs the next cog's call.
+- The state the driver keeps for a cog (its working directory, its async operation, its entry
+  copy, its `error()` slot, its `lastRawSectorCount()`) ends when the cog stops. It is released
+  at the next command any cog sends, or within about a millisecond while the worker is idle. A
+  task started on that cog id before either comes can still find the old state, and a request
+  the stopped cog left queued can still run, with its buffer pointers.
+- Once the worker runs, two cogs calling `mount()` at once mount the volume once; the second
+  returns `SUCCESS` and changes nothing.
+- Start the driver from one cog: let `start()`, the first `mount()` or `initCardOnly()` return
+  before another cog calls the driver, and do not call any of them while another cog is inside
+  `stop()`.
+- A new error code, `E_DRIVER_BUSY` (-66): `start()` found a stop or a recovery still under way
+  when its bound ran out (`mount()` and `initCardOnly()` return it through `start()`). Retry.
+  `stop()` never returns it: a `stop()` failure is the final unmount's status, and it is not
+  retried.
+- Diagnostic API: `debugLockState()`, `debugGetAsyncState()` and `workerMailbox()` are removed;
+  `debugQueueState()`, `debugCogSlotState()`, `debugQueueEntries()`, `debugPairState()`
+  (`SD_INCLUDE_DEBUG`) and `workerQueue()` (`SD_INCLUDE_STACK_CHECK`) are added.
+
+**What to change:** code that read `fileName()`, `fileSize()` or `attributes()` after a
+`deleteFile()`, `rename()`, `changeDirectory()`, `newDirectory()`, `moveFile()`,
+`openDirectory()`, `fileFragments()`, `isFileContiguous()` or `compactFile()` and expected
+that call's entry gets the cog's last listed, opened or created entry instead. Code that
+expected another cog's async start to return `E_ASYNC_BUSY` while one cog's operation is
+outstanding now sees it start. Code that tested `cancelAsync()` for `SUCCESS` after a failed
+operation gets the operation's negative status. Code that handles `start()`, `mount()` or
+`initCardOnly()` failures should treat `E_DRIVER_BUSY` as "retry". Code that handles a `stop()`
+failure does not retry it; `stop()` cannot return `E_DRIVER_BUSY`. Code that used
+`debugLockState()`, `debugGetAsyncState()` or `workerMailbox()` uses `debugPairState()`,
+`debugCogSlotState()` or `workerQueue()`. A task that uses relative paths on a cog id another
+task may have just left calls `changeDirectory(@"/")` first. Nothing else.
+
 ---
 
 ## Summary: what actually breaks
@@ -736,6 +834,13 @@ expected `fileFragments()` to count an empty file's chain gets 0.
     (it frees none), on `seekHandle()` returning `E_END_OF_FILE` for a short chain (it returns
     `E_BAD_CHAIN`), on `fileFragments()` counting an empty file (it returns 0), or on `openFileWrite()` opening a
     file whose chain cycles (`E_BAD_CHAIN`; section 19).
+24. Code that read `fileName()`, `fileSize()` or `attributes()` after a call other than a
+    listing, an open or a create (`deleteFile()`, `rename()`, `changeDirectory()`,
+    `newDirectory()`, `moveFile()`, `openDirectory()`, `fileFragments()`, `isFileContiguous()`,
+    `compactFile()`), that expected one cog's async operation to refuse another cog's async
+    start, that tested `cancelAsync()` for `SUCCESS` after a failed operation, that handles
+    lifecycle failures without `E_DRIVER_BUSY`, or that used `debugLockState()`,
+    `debugGetAsyncState()` or `workerMailbox()`; see section 20.
 
 Everything else about these two methods -- their parameters, and the shape of a partial
 transfer -- is unchanged.

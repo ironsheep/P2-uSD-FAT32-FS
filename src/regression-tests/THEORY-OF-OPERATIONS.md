@@ -78,7 +78,7 @@ run_test.sh (from tools/ directory)
 
 `DEBUG_COGS` lists only the cogs that print: the observer, the suite and the helpers that suite starts. The worker and the bus monitor are never in it.
 
-**Session end.** `runSuiteBody()` runs the tests, then calls `unmount()` and a scored `stop()`, so every session ends with the worker halted and the API lock released even when the tests returned early. Cog 0 then prints the end counts.
+**Session end.** `runSuiteBody()` runs the tests, then calls `unmount()` and a scored `stop()`, so every session ends with the worker halted and both hardware locks returned even when the tests returned early. Cog 0 then prints the end counts.
 
 **Stack observation.** A line is printed every 5 s while the suite runs, carrying the worker's stack depth, end mark and guard and the suite stack's depth. A `STACK VERDICT` line closes every suite. A broken worker end mark is scored as `WORKER STACK OVERFLOW`. The worker's figures are present only in suites that build the driver with `SD_INCLUDE_STACK_CHECK`; the template exports it.
 
@@ -103,7 +103,7 @@ Each test is identified by:
 | 3 | `SD_RT_read_write_tests.spin2` | 49 | Read/write data integrity, boundaries, constant patterns, tellHandle/EOF, large multi-cluster | Data I/O |
 | 4 | `SD_RT_directory_tests.spin2` | 33 | Directory create, navigate, enumerate, nesting, many-file stress, stale cluster, cluster-0 chdir rejection | Directory Operations |
 | 5 | `SD_RT_seek_tests.spin2` | 38 | Seek, tell, position tracking, cross-sector seeks | File Positioning |
-| 6 | `SD_RT_multicog_tests.spin2` | 15 | Multi-cog singleton, concurrent access, lock serialization | Multi-Cog Safety |
+| 6 | `SD_RT_multicog_tests.spin2` | 15 | Multi-cog singleton, concurrent access, first-come, first-served worker queue | Multi-Cog Safety |
 | 7 | `SD_RT_multihandle_tests.spin2` | 22 | Handle API, use-after-close, pool recycling, limits, errors | Multi-Handle |
 | 8 | `SD_RT_multiblock_tests.spin2` | 7 | CMD18/CMD25 multi-sector read/write round-trips | Raw Multi-Block |
 | 9 | `SD_RT_raw_sector_tests.spin2` | 14 | Raw sector read/write, patterns, address boundaries | Raw Sector I/O |
@@ -413,7 +413,7 @@ Verifies that seeking back to position 0 and re-reading produces the same bytes 
 
 ### 4.6 SD_RT_multicog_tests.spin2
 
-**Purpose:** Validate multi-cog safety — the singleton driver pattern, hardware lock serialization, concurrent access from multiple P2 cogs, and per-cog error isolation.
+**Purpose:** Validate multi-cog safety — the singleton driver pattern, the worker's first-come, first-served handling of calls from multiple P2 cogs, concurrent access from those cogs, and per-cog error isolation.
 
 **Why we test this:** The P2 has 8 cogs that share hub memory. The SD driver uses a single worker cog for all SPI I/O, serialized through a hardware lock and a shared parameter block. If the lock mechanism fails, concurrent cog access produces corrupted commands, garbled data, or deadlocks. These tests launch 3 worker cogs that hammer the driver simultaneously.
 
@@ -1021,7 +1021,7 @@ Per-cog working directory isolation. The driver maintains `cog_dir_sec[8]` — o
 
 #### SD_RT_stress_tests.spin2
 
-Sustained concurrent load testing. Multiple cogs issue rapid file operations simultaneously to stress lock serialization and handle management.
+Sustained concurrent load testing. Multiple cogs issue rapid file operations simultaneously to stress the worker's first-come, first-served queue and handle management.
 
 | Test | What We Verify | Why |
 |------|----------------|-----|
