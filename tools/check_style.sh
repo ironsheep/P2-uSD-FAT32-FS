@@ -190,8 +190,15 @@ for f in "${FILES[@]}"; do
                 gsub(/^[[:space:]]+|[[:space:]]+$/, "", parts[i])
                 gsub(/\).*$/, "", parts[i])
                 if (parts[i] ~ /^[A-Za-z]$/) { print ln": "parts[i]; }
-            } }' | head -4)
-    [[ -n "$hits" ]] && { fail "$f" "single-letter name(s): $(echo "$hits" | tr '\n' ' ')"; found=1; }
+            } }')
+    if [[ -n "$hits" ]]; then
+        total=$(echo "$hits" | wc -l | tr -d ' ')
+        shown=$(echo "$hits" | head -4 | tr '\n' ' ')
+        more=""
+        [[ $total -gt 4 ]] && more="(+$((total - 4)) more; $total in all)"
+        fail "$f" "single-letter name(s): $shown$more"
+        found=1
+    fi
 done
 [[ $found -eq 0 ]] && echo -e "  ${GREEN}None.${NC}"
 

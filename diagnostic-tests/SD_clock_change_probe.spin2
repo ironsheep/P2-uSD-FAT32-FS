@@ -1,0 +1,421 @@
+'' =================================================================================================
+''
+''   File....... SD_clock_change_probe.spin2
+''   Purpose.... Measure the driver's clock across twelve clkfreq changes between 320 MHz and
+''               100 MHz, one of them made while a command holds the worker, and prove the
+''               measurement can see a clock that does not follow a change
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''
+'' =================================================================================================
+''
+''     cd tools && ./run_test.sh ../diagnostic-tests/SD_clock_change_probe.spin2 -t 180
+''
+'' WHAT IT MEASURES. The driver's clock counts the clocks between two of its counts at the rate
+'' that was in force at the earlier count, then follows a clkfreq change, converting its
+'' sub-second remainder to the new rate. This probe sets the clock, then makes twelve changes,
+'' alternating 320 MHz -> 100 MHz -> 320 MHz, each one CHANGE_GAP_MS after the last, so every
+'' change lands at a different fractional-second phase. Each change is followed by
+'' debugOnClockChange(). The change at BUSY_CHANGE is made while the holder cog's 3 s
+'' CMD_TEST_HOLD is running, so it lands on a busy worker; its debugOnClockChange() then waits
+'' behind the hold.
+''
+'' THE PROBE'S OWN COUNT. This cog counts the time since setDate() itself: every stretch between
+'' two changes is a GETCT() difference converted at the clkfreq in force during it, and each
+'' clkset() itself, which runs through RCFAST for about 10 ms while clkfreq reads 20 MHz, is
+'' converted at 20 MHz. RCFAST's real rate differs from that figure by a few percent, a few
+'' hundred microseconds per change.
+''
+'' THE DECISIVE PRINTOUT, for every change: clkfreq before and after, the clock's rate (clk_hz)
+'' before and after, the clock's day number, second of the day and sub-second clocks after the
+'' change was followed, the probe's own elapsed count in microseconds and seconds, and
+'' getDate(). At the end: the clock's advance against the probe's count.
+''
+''   ARM 1 (the clock follows): the advance equals the probe's count within 2 s.
+''   ARM 2 (the negative control, testRateFollowOff(1)): the clock never follows a change, so
+''     every 100 MHz stretch is counted at 320 MHz, 31 % of its length: over the six 100 MHz
+''     stretches (about 14 s) it loses about 10 s. The advance must differ from the probe's
+''     count by more than 5 s, or the run proves nothing about arm 1.
+''
+'' THE OBSERVER'S ms READINGS JUMP. Cog 0's observer times its progress lines with getms(),
+'' which divides the whole counter by the current clkfreq, so each change rescales its reading.
+'' Its tick lines and any SUITE STALL note during the run are not timings; the run is bounded
+'' by the harness timeout.
+''
+'' RUN TIME, AT 320 MHz. Each arm is twelve gaps of 2.37 s plus the changes and the hold, about
+'' 32 s; the mount and the two arms take about 70 s. Use -t 180.
+''
+'' Build: SD_INCLUDE_ALL (its INSTRUMENT part has debugOnClockChange()), SD_INCLUDE_TEST_HOOKS and
+'' SD_INCLUDE_STACK_CHECK.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' Per-cog debug-INTERRUPT enable, one bit per cog. The printing cogs are the observer
+     ' (cog 0) and the probe body (cog 1); the holder (cog 3) is in the mask as a cog this
+     ' program starts. The driver's worker (cog 2) is never in the mask.
+     DEBUG_COGS      = %0000_1011
+
+     ' SD card pin assignments
+     ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
+     ' to use the external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+#else
+     SD_CS   = 60
+     SD_MOSI = 59
+     SD_MISO = 58
+     SD_SCK  = 61
+#endif
+
+     SUITE_STACK_LONGS  = 1024
+     H0_STACK_LONGS     = 256
+
+     ' The other clock: the 20 MHz crystal, divided by 1 and multiplied by 10 (VCO 200 MHz),
+     ' then divided by 2. Bits: PLL on [24], XDIV-1 [23..18], XMUL-1 [17..8], post divider [7..4]
+     ' (%0000 = /2), 15 pF crystal loading [3..2], PLL source [1..0].
+     LOW_HZ             = 100_000_000
+     LOW_MODE           = %1_000000_0000001001_0000_10_11
+     RCFAST_HZ          = 20_000_000            ' what clkfreq reads while clkset() runs through RCFAST
+
+     CHANGES            = 12
+     CHANGE_GAP_MS      = 2_370                 ' between changes: a fractional second, so each lands at a new phase
+     BUSY_CHANGE        = 5                     ' this change is made while the holder's hold runs
+     BUSY_HOLD_MS       = 3_000                 ' longer than CHANGE_GAP_MS, so the change lands inside it
+     HELPER_WAIT_MS     = 1_000
+     HOLD_SLACK_MS      = 10_000
+     H0_STOP_MS         = 1_000
+     FOLLOW_TOLERANCE_MS = 2_000                ' arm 1: the advance against the count
+     CONTROL_MIN_MS     = 5_000                 ' arm 2: the advance must miss the count by more than this
+
+     MS_PER_SECOND      = 1000
+     US_PER_SECOND      = 1_000_000
+     SECONDS_PER_HOUR   = 3600
+     SECONDS_PER_DAY    = 86_400
+     CLOCK_SET_HOUR     = 10                    ' the hour each arm sets the clock to
+
+     H0_IDLE            = 0
+     H0_HOLD            = 1
+     H0_QUIT            = 2
+
+#pragma exportdef SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+
+DAT
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
+' memory, not ours: the sentinel is written one long past the end of the stack.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+' The holder posts the busy change's hold as its own async request, so the probe body holds
+' nothing and its debugOnClockChange() simply waits behind the hold. Its stack is laid out by
+' prepWorkerStacks(): the stack, then its guard long.
+    h0_stack        LONG    0[H0_STACK_LONGS + 1]
+    h0_cog          LONG    -1
+    h0_cmd          LONG    H0_IDLE
+    h0_arg          LONG    0
+    h0_posted       LONG    0
+    h0_post_status  LONG    0
+    h0_release      LONG    0
+    h0_done         LONG    0
+    h0_result       LONG    0
+
+PUB go() | suiteCog
+'' Entry point. Cog 0 launches the probe on cog 1 through the cog-map guard, watches it,
+'' reports, and emits END_SESSION. It touches no SD hardware.
+''
+'' @local suiteCog - The cog the probe body was launched on
+
+    utils.prepWorkerStacks(@h0_stack, 1, H0_STACK_LONGS)
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+
+    utils.reportWorkerStacks(@h0_stack, 1, H0_STACK_LONGS)
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody() | status
+' Runs on the launched cog. The done flag is set here so that an early return from the probe
+' still tells the observer it finished. The clock is put back to the compiled 320 MHz before
+' the closing test, and the holder is stopped before the flag is set.
+'
+' @local status - unmount()'s result
+
+    runProbe()
+    if clkfreq <> clkfreq_
+        clkset(clkmode_, clkfreq_)
+        sd.debugOnClockChange()
+    sd.testRateFollowOff(0)
+    status := sd.unmount()
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
+    stopHolder()
+    suite_done := 1
+
+PRI runProbe() | status, followMs, controlMs
+' Mount, start the holder, and run the two arms.
+'
+' @local status - mount()'s result
+' @local followMs - Arm 1: the clock's advance minus the probe's count, in ms
+' @local controlMs - Arm 2: the same, with the rate not followed
+
+    debug(" ")
+    debug("==============================================")
+    debug("  Clock Change Probe - the driver's clock across clkfreq changes")
+    debug("==============================================")
+
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount SD card")
+        return
+    utils.startTest(@"Driver worker runs on its mapped cog")
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+    startHolder()
+
+    debug(" ")
+    debug("--- ARM 1: the clock follows each change ---")
+    followMs := runArm(FALSE)
+    utils.startTest(@"Across 12 clkfreq changes between 320 and 100 MHz, one on a busy worker, the clock advances by the probe's own count within 2 s")
+    utils.evaluateSingleValue((ABS followMs) <= FOLLOW_TOLERANCE_MS, @"the clock's advance minus the probe's count within 2 s", true)
+
+    debug(" ")
+    debug("--- ARM 2: the negative control, testRateFollowOff(1) ---")
+    controlMs := runArm(TRUE)
+    utils.startTest(@"The negative control: with the rate not followed, the clock misses the probe's count by more than 5 s")
+    utils.evaluateSingleValue((ABS controlMs) > CONTROL_MIN_MS, @"the clock's advance misses the probe's count by more than 5 s", true)
+    debug("  arm 1 off by ", sdec_(followMs), " ms; arm 2 off by ", sdec_(controlMs), " ms")
+
+PRI runArm(bControl) : offMs | idx, segStart, ctBefore, ctAfter, totalUs, fBefore, hzB, dayB, sodB, fracB, hzA, dayA, sodA, fracA, year, month, day, hour, minute, second, status, bHeld, setDay, clockMs
+' One arm: set the clock, make CHANGES changes CHANGE_GAP_MS apart, printing each, and return
+' the clock's advance minus the probe's own count.
+'
+' @param bControl - TRUE for the negative control: the clock does not follow a change
+' @returns offMs - The clock's advance since setDate() minus the probe's count, in ms
+' @local idx - The change being made
+' @local segStart - GETCT() at the start of the stretch being counted
+' @local ctBefore - GETCT() just before a clkset()
+' @local ctAfter - GETCT() just after it
+' @local totalUs - The probe's count since setDate(), in microseconds
+' @local fBefore - clkfreq before the change
+' @local hzB - The clock's rate before the change (and dayB, sodB, fracB)
+' @local hzA - The clock's rate after the change was followed (and dayA, sodA, fracA)
+' @local year - getDate() year (and month, day, hour, minute, second)
+' @local status - debugOnClockChange()'s result
+' @local bHeld - The busy change's hold was posted and taken by the worker
+' @local setDay - The day number the clock was set to
+' @local clockMs - The clock's advance since setDate(), in ms
+
+    sd.testRateFollowOff(bControl ? 1 : 0)
+    setDay := sd.debugDateToDay(2026, 3, 15)
+    segStart := GETCT()
+    sd.setDate(2026, 3, 15, CLOCK_SET_HOUR, 0, 0)
+    totalUs := 0
+    bHeld := FALSE
+    repeat idx from 1 to CHANGES
+        if idx == BUSY_CHANGE
+            bHeld := holdPost(BUSY_HOLD_MS)
+        waitSlicesMs(CHANGE_GAP_MS)
+        ctBefore := GETCT()
+        totalUs += MULDIV64(ctBefore - segStart, US_PER_SECOND, clkfreq)
+        fBefore := clkfreq
+        hzB, dayB, sodB, fracB := readClockState()
+        if clkfreq == LOW_HZ
+            clkset(clkmode_, clkfreq_)
+        else
+            clkset(LOW_MODE, LOW_HZ)
+        ctAfter := GETCT()
+        totalUs += MULDIV64(ctAfter - ctBefore, US_PER_SECOND, RCFAST_HZ)
+        segStart := ctAfter
+        status := sd.debugOnClockChange()               ' waits behind the hold at the busy change
+        hzA, dayA, sodA, fracA := readClockState()
+        year, month, day, hour, minute, second := sd.getDate()
+        debug("  change ", udec_(idx), zstr_(idx == BUSY_CHANGE ? @" (during a 3 s hold)" : @" (idle worker)"), ": clkfreq ", udec_(fBefore), " -> ", udec_(clkfreq), ", clock rate ", udec_(hzB), " -> ", udec_(hzA), "; debugOnClockChange() ", sdec_(status))
+        debug("    after: day ", udec_(dayA), " sod ", udec_(sodA), " clocks ", udec_(fracA), "; probe count ", udec_(totalUs), " us (", udec_(totalUs / US_PER_SECOND), " s); getDate() ", udec_(hour), ":", udec_(minute), ":", udec_(second))
+        if idx == BUSY_CHANGE
+            debug("    the hold: posted and taken ", zstr_(bHeld ? @"yes" : @"no"), ", collected with ", sdec_(holdCollect(HOLD_SLACK_MS)))
+    ctAfter := GETCT()
+    totalUs += MULDIV64(ctAfter - segStart, US_PER_SECOND, clkfreq)
+    hzA, dayA, sodA, fracA := readClockState()
+    clockMs := ((dayA - setDay) * SECONDS_PER_DAY + sodA - CLOCK_SET_HOUR * SECONDS_PER_HOUR) * MS_PER_SECOND + fracA +/ (hzA / 1000)
+    offMs := clockMs - totalUs / 1000
+    debug("  end of arm: clock advanced ", udec_(clockMs), " ms, the probe counted ", udec_(totalUs / 1000), " ms, difference ", sdec_(offMs), " ms; the busy change's hold posted ", zstr_(bHeld ? @"yes" : @"no"))
+    sd.testRateFollowOff(0)
+
+PRI readClockState() : hz, day, sod, fracClocks | dayA, sodA, dayC, sodC
+' debugClockState() as one consistent reading. A reading is taken between two others; when
+' the day and second agree before and after, no second ended between them, so the middle
+' reading's remainder belongs to its own second.
+'
+' @returns hz - The rate the clock counts at
+' @returns day - Days since 1980-01-01
+' @returns sod - Seconds of that day
+' @returns fracClocks - The clocks past that second
+' @local dayA - The day before (and sodA)
+' @local dayC - The day after (and sodC)
+
+    repeat
+        _, dayA, sodA, _ := sd.debugClockState()
+        hz, day, sod, fracClocks := sd.debugClockState()
+        _, dayC, sodC, _ := sd.debugClockState()
+    until dayA == dayC AND sodA == sodC
+
+PRI waitSlicesMs(ms) | tb, count, clkMs
+' Wait ms milliseconds, counted in GETCT() slices of one millisecond at the clkfreq in force.
+'
+' @param ms - The wait, in ms
+' @local tb - GETCT() at the start of the slice being counted
+' @local count - Slices counted
+' @local clkMs - Clocks in one millisecond
+
+    clkMs := clkfreq / 1000
+    tb := GETCT()
+    repeat while count < ms
+        if (GETCT() - tb) +>= clkMs
+            tb += clkMs
+            count++
+
+PRI msSince(ct) : ms
+' Whole milliseconds since a GETCT() reading, at the clkfreq in force, for an interval under
+' one counter wrap with no change in it.
+'
+' @param ct - The earlier GETCT() reading
+' @returns ms - Milliseconds since it
+
+    ms := (GETCT() - ct) +/ (clkfreq / 1000)
+
+' ═══════════════════════════════════════════════════════════════════════════
+' THE HOLDER
+' ═══════════════════════════════════════════════════════════════════════════
+
+PRI startHolder()
+' Launch the holder on its mapped helper cog, behind the cog-map guard.
+
+    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"holder")
+        h0_cmd := H0_IDLE
+        h0_cog := cogspin(utils.COG_HELPER_BASE, holderMain(), utils.workerStack(@h0_stack, 0, H0_STACK_LONGS))
+
+PRI stopHolder() | t0
+' Tell the holder to leave and wait, bounded, for its cog to stop. Safe when it never ran.
+'
+' @local t0 - GETCT() when the stop was asked for
+
+    if h0_cog < 0
+        return
+    h0_release := 1
+    h0_cmd := H0_QUIT
+    t0 := GETCT()
+    repeat while cogchk(h0_cog) AND msSince(t0) < H0_STOP_MS
+    if cogchk(h0_cog)
+        cogstop(h0_cog)
+    h0_cog := -1
+
+PRI holderMain()
+' Runs on the holder cog. H0_HOLD posts startTestHold(h0_arg) as this cog's own async request
+' and collects it once the probe releases it; H0_QUIT returns, which ends the cog.
+
+    repeat
+        if h0_cmd == H0_QUIT
+            quit
+        if h0_cmd == H0_HOLD
+            h0_post_status := sd.startTestHold(h0_arg)
+            h0_posted := 1
+            if h0_post_status == sd.PENDING
+                repeat until h0_release
+                h0_result := sd.getResult()
+            h0_cmd := H0_IDLE
+            h0_done := 1
+
+PRI holdPost(ms) : bOk | t0, pQueue
+' Have the holder post a hold of ms milliseconds, and return once the worker is serving it.
+'
+' @param ms - The hold, in ms
+' @returns bOk - TRUE when the hold was queued and the worker took it within HELPER_WAIT_MS
+' @local t0 - GETCT() when the hold was asked for
+' @local pQueue - The worker's queue block: head, tail, serving cog, serving command
+
+    h0_done := 0
+    h0_posted := 0
+    h0_release := 0
+    h0_result := 0
+    h0_arg := ms
+    h0_cmd := H0_HOLD
+    t0 := GETCT()
+    repeat until h0_posted OR msSince(t0) >= HELPER_WAIT_MS
+    if h0_posted == 0 OR h0_post_status <> sd.PENDING
+        return FALSE
+    pQueue := sd.workerQueue()
+    repeat
+        if LONG[pQueue][2] == utils.COG_HELPER_BASE AND LONG[pQueue][3] == sd.CMD_TEST_HOLD
+            return TRUE
+        if msSince(t0) >= HELPER_WAIT_MS
+            return FALSE
+
+PRI holdCollect(limitMs) : holdResult | tb, count, clkMs
+' Release the holder and wait, counting in GETCT() slices for at most limitMs, until it has
+' collected its hold.
+'
+' @param limitMs - The longest wait, in ms
+' @returns holdResult - The hold's result, or E_NOT_MOUNTED when the holder did not finish in time
+' @local tb - GETCT() at the start of the slice being counted
+' @local count - Slices counted
+' @local clkMs - Clocks in one millisecond
+
+    h0_release := 1
+    clkMs := clkfreq / 1000
+    tb := GETCT()
+    repeat until h0_done OR count >= limitMs
+        if (GETCT() - tb) +>= clkMs
+            tb += clkMs
+            count++
+    if h0_done
+        holdResult := h0_result
+    else
+        holdResult := sd.E_NOT_MOUNTED
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

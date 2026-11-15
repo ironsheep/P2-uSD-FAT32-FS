@@ -1,0 +1,606 @@
+'' =================================================================================================
+''
+''   File....... SD_clock_idle_group_probe.spin2
+''   Purpose.... Measure the driver's clock with its worker started in the idle group of four
+''               cogs (4-7), inside the window in which that group reads a stale upper counter
+''               long, against the same measurement with the worker in group 0-3; each idle,
+''               and across a hold of one counter wrap and 3 s
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''
+'' =================================================================================================
+''
+''     cd tools && ./run_test.sh ../diagnostic-tests/SD_clock_idle_group_probe.spin2 -t 240
+''
+'' THE ERRATUM (P2KB p2kbPasm2Getct). In a cog whose group of four (cogs 0-3 or 4-7) had no
+'' running cog at a wrap of the counter's lower long, GETCT WC returns an upper long that is
+'' behind by one per missed wrap, until the group's next wrap. The lower long is not affected.
+'' The driver's clock reads only the lower long, so it needs no special handling in either
+'' group; this probe measures that.
+''
+'' THE LAYOUT. The holder runs on cog 2 and an idle WAITATN stub on cog 3, so with the observer
+'' on cog 0 and the probe body on cog 1, group 0-3 is full and the driver's worker lands on
+'' cog 4. Group 4-7 has had no running cog since reset.
+''
+'' THE MEASUREMENTS. Every wait is counted on the probe body (cog 1, in group 0-3, which cog 0
+'' keeps running at every wrap) in 1 ms slices of GETCT() differences: never waitms(), which
+'' returns at once past about 6.1 s at 320 MHz, and never getms(), which reads the upper long.
+''   B1 The worker in group 4-7: started LEAD_MS after a wrap the group missed, setDate() at
+''      once, then 30 s idle (the group's window closes during it). The clock against the
+''      count, within 2 s.
+''   B2 The same group, reopened: stop(), then wait with group 4-7 idle until a wrap has passed
+''      and LEAD_MS more, start the worker there again, setDate() at once, and have the holder
+''      hold the worker for one wrap and 3 s, which spans the group's first wrap after the
+''      start. The clock against the count, within 2 s.
+''   A1, A2 The controls: the stub on cog 3 is stopped, so the worker lands on cog 3 (group
+''      0-3), and the same two measurements are made there.
+''
+'' THE PRINTOUT. The worker's cog for each measurement. At each start in group 4-7, the upper
+'' long that a reader cog in group 4-7 reads with GETCT WC beside the probe body's own: they
+'' differ while the window is open, which proves the setup reproduced the erratum. If they do
+'' not differ the line says so, and that measurement proves nothing about the erratum. For
+'' each measurement: the clock's elapsed time and the count, and the clock's own state against
+'' the count in ms.
+''
+'' RUN TIME, AT 320 MHz (one wrap is 13.42 s). B1 starts 3 s after the first wrap (16.4 s
+'' after reset) and runs 30 s; B2 waits up to 16.4 s for the next wrap and its lead, then 17.4
+'' s; A1 30 s; A2 17.4 s. About 130 s. Use -t 240.
+''
+'' Build: SD_INCLUDE_ALL, SD_INCLUDE_TEST_HOOKS (the hold, debugClockState()) and
+'' SD_INCLUDE_STACK_CHECK.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' Per-cog debug-INTERRUPT enable, one bit per cog. The printing cogs are the observer
+     ' (cog 0) and the probe body (cog 1). The holder, the stub, the reader and the driver's
+     ' worker never print and are not in the mask: the holder and the stub occupy group 0-3
+     ' by running, and need no debug interrupt to do it.
+     DEBUG_COGS      = %0000_0011
+
+     ' SD card pin assignments
+     ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
+     ' to use the external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+#else
+     SD_CS   = 60
+     SD_MOSI = 59
+     SD_MISO = 58
+     SD_SCK  = 61
+#endif
+
+     SUITE_STACK_LONGS  = 1024
+     H0_STACK_LONGS     = 256
+     STUB_STACK_LONGS   = 32                    ' the stub makes no call
+     READER_STACK_LONGS = 32                    ' the reader calls no method
+
+     HOLDER_COG         = 2                     ' the holder occupies the worker's usual cog
+     STUB_COG           = 3
+     FIRST_COG_OF_GROUP_B = 4                   ' cogs 4-7 are the second group of four
+     LAST_COG           = 7
+
+     LEAD_MS            = 3_000                 ' a start comes this long after a wrap the idle group missed
+     IDLE_RUN_MS        = 30_000                ' the idle measurements
+     HOLD_EXTRA_SECS    = 3                     ' the hold is one wrap and this long
+     AFTER_HOLD_MS      = 1_000                 ' the clock is read this long after the hold
+     HELPER_WAIT_MS     = 1_000
+     HOLD_SLACK_MS      = 5_000
+     STOP_MS            = 1_000
+     CLOCK_TOLERANCE_SEC = 2
+     MS_PER_SECOND      = 1000
+     SECONDS_PER_HOUR   = 3600
+     SECONDS_PER_MINUTE = 60
+     SECONDS_PER_DAY    = 86_400
+     CLOCK_SET_HOUR     = 10                    ' the hour each measurement sets the clock to
+
+     H0_IDLE            = 0
+     H0_HOLD            = 1
+     H0_QUIT            = 2
+
+#pragma exportdef SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+
+DAT
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
+' memory, not ours: the sentinel is written one long past the end of the stack.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+    stub_stack      LONG    0[STUB_STACK_LONGS]
+    reader_stack    LONG    0[READER_STACK_LONGS]
+    stub_id        LONG    -1
+
+    ' The reader: started in group 4-7, it answers each request with its own GETCT WC upper
+    ' long, read in that cog.
+    reader_cog      LONG    -1
+    reader_request  LONG    0
+    reader_ack      LONG    0
+    reader_stop     LONG    0
+    reader_upper    LONG    0
+
+' This cog's stopwatch: whole milliseconds counted in GETCT() slices since swStart()
+    sw_tb           LONG    0
+    sw_ms           LONG    0
+
+' The holder posts each hold as its own async request. Its stack is laid out by
+' prepWorkerStacks(): the stack, then its guard long.
+    h0_stack        LONG    0[H0_STACK_LONGS + 1]
+    h0_cog          LONG    -1
+    h0_cmd          LONG    H0_IDLE
+    h0_arg          LONG    0
+    h0_posted       LONG    0
+    h0_post_status  LONG    0
+    h0_release      LONG    0
+    h0_done         LONG    0
+    h0_result       LONG    0
+
+    cog_map_text    BYTE    0[LAST_COG + 2]     ' one character per cog, then the terminator
+
+PUB go() | suiteCog
+'' Entry point. Cog 0 launches the probe on cog 1 through the cog-map guard, watches it,
+'' reports, and emits END_SESSION. It touches no SD hardware.
+''
+'' @local suiteCog - The cog the probe body was launched on
+
+    utils.prepWorkerStacks(@h0_stack, 1, H0_STACK_LONGS)
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+
+    utils.reportWorkerStacks(@h0_stack, 1, H0_STACK_LONGS)
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody() | status
+' Runs on the launched cog. The done flag is set here so that an early return from the probe
+' still tells the observer it finished. Every cog the probe started is stopped before it.
+'
+' @local status - unmount()'s result
+
+    runProbe()
+    status := sd.unmount()
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
+    stopReader()
+    stopHolder()
+    stopStub()
+    suite_done := 1
+
+PRI runProbe() | workerCog
+' Occupy group 0-3, run B1 and B2 with the worker in group 4-7, then free cog 3 and run A1 and
+' A2 with the worker in group 0-3.
+'
+' @local workerCog - The cog the worker runs on
+
+    debug(" ")
+    debug("==============================================")
+    debug("  Clock Idle-Group Probe - the driver's clock with its worker in cogs 4-7")
+    debug("==============================================")
+    debug("  clkfreq ", udec_(clkfreq), " Hz; one wrap of the lower long is ", udec_(wrapMs()), " ms; ", udec_(getms()), " ms since reset on entry")
+
+    if utils.cogFreeForLaunch(HOLDER_COG, @"holder (occupies group 0-3)")
+        h0_cmd := H0_IDLE
+        h0_cog := cogspin(HOLDER_COG, holderMain(), utils.workerStack(@h0_stack, 0, H0_STACK_LONGS))
+    if utils.cogFreeForLaunch(STUB_COG, @"idle stub (occupies group 0-3)")
+        stub_id := cogspin(STUB_COG, idleStub(), @stub_stack)
+    ifnot utils.requireSetup(h0_cog == HOLDER_COG AND stub_id == STUB_COG, @"SETUP: the holder and the stub hold cogs 2 and 3")
+        return
+    printCogMap(@"with group 0-3 occupied")
+
+    ' B1: the first wrap since reset has passed with group 4-7 idle
+    waitForWrapAndLead()
+    workerCog := startWorker()
+    ifnot utils.requireSetup(workerCog >= FIRST_COG_OF_GROUP_B AND workerCog <= LAST_COG, @"SETUP: the worker starts in group 4-7")
+        return
+    measureIdle(@"B1: the clock keeps time 30 s with its worker started in group 4-7 inside the stale-upper-long window", workerCog, TRUE)
+
+    ' B2: reopen the window, then hold across the group's first wrap
+    sd.stop()
+    printCogMap(@"after stop(): group 4-7 idle again")
+    waitForWrapAndLead()
+    workerCog := startWorker()
+    ifnot utils.requireSetup(workerCog >= FIRST_COG_OF_GROUP_B AND workerCog <= LAST_COG, @"SETUP: the worker starts in group 4-7 again")
+        return
+    measureHold(@"B2: the clock keeps time through a hold of one wrap and 3 s across group 4-7's first wrap since the worker started", workerCog, TRUE)
+
+    ' A1, A2: the worker in group 0-3
+    sd.stop()
+    stopStub()
+    workerCog := startWorker()
+    ifnot utils.requireSetup(workerCog >= 0 AND workerCog < FIRST_COG_OF_GROUP_B, @"SETUP: the worker starts in group 0-3")
+        return
+    measureIdle(@"A1: the clock keeps time 30 s with its worker in group 0-3 (control)", workerCog, FALSE)
+    measureHold(@"A2: the clock keeps time through a hold of one wrap and 3 s with its worker in group 0-3 (control)", workerCog, FALSE)
+
+PRI startWorker() : workerCog | status
+' Mount, print where the worker runs, and when it is in group 4-7, print the upper long a
+' reader cog there reads beside this cog's own.
+'
+' @returns workerCog - The worker's cog, or -1 when the mount failed
+' @local status - mount()'s result
+
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if status <> sd.SUCCESS
+        debug("  mount() returned ", sdec_(status))
+        return -1
+    workerCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)  ' already running: returns the worker's cog and starts nothing
+    debug("  the driver's worker runs on cog ", sdec_(workerCog), "; ", udec_(getms()), " ms since reset")
+    printCogMap(@"with the driver mounted")
+    if workerCog >= FIRST_COG_OF_GROUP_B
+        compareUpperLongs()
+
+PRI measureIdle(pTitle, workerCog, bGroupB) | clockSecs, countSecs, offMs
+' setDate() at once, IDLE_RUN_MS counted on this cog, then the clock against the count.
+'
+' @param pTitle - The test's title
+' @param workerCog - The worker's cog
+' @param bGroupB - TRUE when the worker is expected in group 4-7
+' @local clockSecs - Seconds the clock moved on, from getDate()
+' @local countSecs - Seconds this cog counted
+' @local offMs - The clock's own state minus the count, in ms
+
+    swStart()
+    sd.setDate(2026, 3, 15, CLOCK_SET_HOUR, 0, 0)
+    swWaitMs(IDLE_RUN_MS)
+    clockSecs, countSecs, offMs := clockAgainstCount()
+    scoreMeasurement(pTitle, workerCog, bGroupB, clockSecs, countSecs, offMs, TRUE)
+
+PRI measureHold(pTitle, workerCog, bGroupB) | holdMs, bHeld, holdResult, clockSecs, countSecs, offMs
+' setDate() at once, the holder's hold of one wrap and HOLD_EXTRA_SECS, AFTER_HOLD_MS more,
+' then the clock against the count.
+'
+' @param pTitle - The test's title
+' @param workerCog - The worker's cog
+' @param bGroupB - TRUE when the worker is expected in group 4-7
+' @local holdMs - The hold, in ms
+' @local bHeld - The hold was posted and taken by the worker
+' @local holdResult - The hold's result
+' @local clockSecs - Seconds the clock moved on, from getDate()
+' @local countSecs - Seconds this cog counted
+' @local offMs - The clock's own state minus the count, in ms
+
+    holdMs := wrapMs() + HOLD_EXTRA_SECS * MS_PER_SECOND
+    swStart()
+    sd.setDate(2026, 3, 15, CLOCK_SET_HOUR, 0, 0)
+    bHeld := holdPost(holdMs)
+    holdResult := holdCollect(holdMs + HOLD_SLACK_MS)
+    swWaitMs(AFTER_HOLD_MS)
+    clockSecs, countSecs, offMs := clockAgainstCount()
+    debug("  hold of ", udec_(holdMs), " ms: posted and taken ", zstr_(bHeld ? @"yes" : @"no"), ", result ", sdec_(holdResult))
+    scoreMeasurement(pTitle, workerCog, bGroupB, clockSecs, countSecs, offMs, bHeld AND holdResult >= 0)
+
+PRI scoreMeasurement(pTitle, workerCog, bGroupB, clockSecs, countSecs, offMs, bRan)
+' Print and score one measurement.
+'
+' @param pTitle - The test's title
+' @param workerCog - The worker's cog
+' @param bGroupB - TRUE when the worker is expected in group 4-7
+' @param clockSecs - Seconds the clock moved on, from getDate()
+' @param countSecs - Seconds this cog counted
+' @param offMs - The clock's own state minus the count, in ms
+' @param bRan - The measurement's own step (a hold, where there is one) completed
+
+    debug("  worker on cog ", sdec_(workerCog), ": clock elapsed ", sdec_(clockSecs), " s, counted ", sdec_(countSecs), " s; the clock's own state against the count ", sdec_(offMs), " ms")
+    utils.startTest(pTitle)
+    utils.setCheckCountPerTest(3)
+    if bGroupB
+        utils.evaluateSubBool(workerCog >= FIRST_COG_OF_GROUP_B AND workerCog <= LAST_COG, @"the worker runs in cogs 4-7", true)
+    else
+        utils.evaluateSubBool(workerCog >= 0 AND workerCog < FIRST_COG_OF_GROUP_B, @"the worker runs in cogs 0-3", true)
+    utils.evaluateSubBool(bRan, @"the measurement's hold completed (or it has none)", true)
+    utils.evaluateSubBool(clockSecs >= countSecs - CLOCK_TOLERANCE_SEC AND clockSecs <= countSecs + CLOCK_TOLERANCE_SEC, @"clock elapsed time matches the count within 2 s", true)
+    utils.showSubTestResults()
+
+PRI clockAgainstCount() : clockSecs, countSecs, offMs | ms, year, month, day, hour, minute, second, hz, dayNum, sod, fracClocks
+' The clock's elapsed time since CLOCK_SET_HOUR:00:00 on 2026-03-15, from getDate() and from
+' its own state, against this cog's stopwatch.
+'
+' @returns clockSecs - Seconds the clock moved on, from getDate()
+' @returns countSecs - Seconds this cog counted
+' @returns offMs - The clock's own state minus the count, in ms
+' @local ms - The stopwatch, in ms
+' @local year - getDate() year (and month, day, hour, minute, second)
+' @local hz - debugClockState() (and dayNum, sod, fracClocks)
+
+    ms := swPoll()
+    year, month, day, hour, minute, second := sd.getDate()
+    _, dayNum, sod, fracClocks := sd.debugClockState()
+    hz := clkfreq
+    clockSecs := hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second - CLOCK_SET_HOUR * SECONDS_PER_HOUR
+    countSecs := ms / MS_PER_SECOND
+    offMs := ((dayNum - sd.debugDateToDay(2026, 3, 15)) * SECONDS_PER_DAY + sod - CLOCK_SET_HOUR * SECONDS_PER_HOUR) * MS_PER_SECOND + fracClocks +/ (hz / 1000) - ms
+
+PRI compareUpperLongs() | myUpper, startMs, bAnswered, missed
+' Start the reader in group 4-7 and have it read its upper counter long at the moment this cog
+' reads its own. They differ while group 4-7's window is open.
+'
+' @local myUpper - This cog's GETCT WC upper long
+' @local startMs - When the request was raised, for the bound
+' @local bAnswered - The reader answered in time
+' @local missed - This cog's upper long minus the reader's
+
+    reader_cog := -1
+    reader_request := 0
+    reader_ack := 0
+    reader_stop := 0
+    cogspin(NEWCOG, readerLoop(), @reader_stack)
+    startMs := GETCT()
+    repeat until reader_cog >= 0 OR msSince(startMs) >= STOP_MS
+    reader_request := 1
+    myUpper := upperLong()
+    startMs := GETCT()
+    repeat until reader_ack OR msSince(startMs) >= STOP_MS
+    bAnswered := reader_ack <> 0
+    missed := myUpper - reader_upper
+    debug("  upper counter long: cog ", udec_(cogid()), " (group 0-3) reads ", udec_(myUpper), ", the reader on cog ", sdec_(reader_cog), " (group 4-7) reads ", udec_(reader_upper), zstr_(bAnswered ? @" (answered)" : @" (no answer)"))
+    if bAnswered AND missed <> 0
+        debug("  stale upper long reproduced: yes, the reader is ", sdec_(missed), " wrap(s) behind; this start is inside the window")
+    else
+        debug("  stale upper long reproduced: no -- this measurement proves nothing about the erratum")
+    stopReader()
+
+PRI readerLoop()
+' Runs on the reader cog. Answers each request with its own GETCT WC upper long, until it is
+' told to stop; returning ends the cog.
+
+    reader_cog := cogid()
+    repeat
+        if reader_stop <> 0
+            quit
+        if reader_request <> 0
+            reader_upper := upperLong()
+            reader_request := 0
+            reader_ack := 1
+
+PRI upperLong() : hi
+' The upper long of the system counter, as GETCT WC reads it in this cog.
+'
+' @returns hi - The upper long
+
+    org
+            getct   hi wc
+    end
+
+PRI idleStub()
+' Runs on a cog that only has to be running. A cog waiting for an attention that never comes
+' is running, which is what keeps its group occupied.
+
+    repeat
+        waitatn()
+
+PRI stopReader() | t0
+' Tell the reader to leave and wait, bounded, for its cog to stop. Safe when no reader runs.
+'
+' @local t0 - GETCT() when the stop was asked for
+
+    if reader_cog < 0
+        return
+    reader_stop := 1
+    t0 := GETCT()
+    repeat while cogchk(reader_cog) AND msSince(t0) < STOP_MS
+    if cogchk(reader_cog)
+        cogstop(reader_cog)
+    reader_cog := -1
+
+PRI stopStub()
+' Stop the idle stub. Safe when it never ran.
+
+    if stub_id >= 0
+        cogstop(stub_id)
+        stub_id := -1
+
+PRI waitForWrapAndLead() | prev, now
+' Wait until the counter's lower long next wraps, then LEAD_MS more, counted in GETCT()
+' slices. A wrap that passes while group 4-7 has no running cog opens that group's window.
+'
+' @local prev - The last lower-long reading
+' @local now - This reading
+
+    prev := GETCT()
+    repeat
+        now := GETCT()
+        if now +< prev
+            quit
+        prev := now
+    debug("  a wrap of the lower long has passed; ", udec_(getms()), " ms since reset")
+    waitSlicesMs(LEAD_MS)
+
+PRI printCogMap(pWhen) | cogNum
+' Print which cogs are running: one character per cog, 1 for running and . for stopped.
+'
+' @param pWhen - Pointer to when this is read, for the line
+' @local cogNum - The cog being read
+
+    repeat cogNum from 0 to LAST_COG
+        cog_map_text[cogNum] := cogchk(cogNum) <> 0 ? "1" : "."
+    cog_map_text[LAST_COG + 1] := 0
+    debug("  cogs 0..7 running ", zstr_(pWhen), ": ", zstr_(@cog_map_text))
+
+PRI wrapMs() : ms
+' One wrap of the counter's lower long, 2^32 clocks, in whole ms at clkfreq.
+'
+' @returns ms - The wrap in ms
+
+    ms := $FFFF_FFFF +/ (clkfreq / 1000)
+
+PRI swStart()
+' Start this cog's stopwatch at this instant.
+
+    sw_tb := GETCT()
+    sw_ms := 0
+
+PRI swPoll() : ms | clkMs
+' Count the whole milliseconds since the last poll into the stopwatch, and return its total.
+'
+' @returns ms - Whole milliseconds since swStart()
+' @local clkMs - Clocks in one millisecond
+
+    clkMs := clkfreq / 1000
+    repeat while (GETCT() - sw_tb) +>= clkMs
+        sw_tb += clkMs
+        sw_ms++
+    ms := sw_ms
+
+PRI swWaitMs(ms) | target
+' Wait ms milliseconds on the stopwatch.
+'
+' @param ms - The wait, in ms
+' @local target - The stopwatch reading the wait ends at
+
+    target := swPoll() + ms
+    repeat until swPoll() >= target
+
+PRI waitSlicesMs(ms) | tb, count, clkMs
+' Wait ms milliseconds, counted in GETCT() slices of one millisecond.
+'
+' @param ms - The wait, in ms
+' @local tb - GETCT() at the start of the slice being counted
+' @local count - Slices counted
+' @local clkMs - Clocks in one millisecond
+
+    clkMs := clkfreq / 1000
+    tb := GETCT()
+    repeat while count < ms
+        if (GETCT() - tb) +>= clkMs
+            tb += clkMs
+            count++
+
+PRI msSince(ct) : ms
+' Whole milliseconds since a GETCT() reading, for an interval under one counter wrap.
+'
+' @param ct - The earlier GETCT() reading
+' @returns ms - Milliseconds since it
+
+    ms := (GETCT() - ct) +/ (clkfreq / 1000)
+
+' ═══════════════════════════════════════════════════════════════════════════
+' THE HOLDER
+' ═══════════════════════════════════════════════════════════════════════════
+
+PRI stopHolder() | t0
+' Tell the holder to leave and wait, bounded, for its cog to stop. Safe when it never ran.
+'
+' @local t0 - GETCT() when the stop was asked for
+
+    if h0_cog < 0
+        return
+    h0_release := 1
+    h0_cmd := H0_QUIT
+    t0 := GETCT()
+    repeat while cogchk(h0_cog) AND msSince(t0) < STOP_MS
+    if cogchk(h0_cog)
+        cogstop(h0_cog)
+    h0_cog := -1
+
+PRI holderMain()
+' Runs on the holder cog. H0_HOLD posts startTestHold(h0_arg) as this cog's own async request
+' and collects it once the probe releases it; H0_QUIT returns, which ends the cog.
+
+    repeat
+        if h0_cmd == H0_QUIT
+            quit
+        if h0_cmd == H0_HOLD
+            h0_post_status := sd.startTestHold(h0_arg)
+            h0_posted := 1
+            if h0_post_status == sd.PENDING
+                repeat until h0_release
+                h0_result := sd.getResult()
+            h0_cmd := H0_IDLE
+            h0_done := 1
+
+PRI holdPost(ms) : bOk | t0, pQueue
+' Have the holder post a hold of ms milliseconds, and return once the worker is serving it.
+'
+' @param ms - The hold, in ms
+' @returns bOk - TRUE when the hold was queued and the worker took it within HELPER_WAIT_MS
+' @local t0 - GETCT() when the hold was asked for
+' @local pQueue - The worker's queue block: head, tail, serving cog, serving command
+
+    h0_done := 0
+    h0_posted := 0
+    h0_release := 0
+    h0_result := 0
+    h0_arg := ms
+    h0_cmd := H0_HOLD
+    t0 := GETCT()
+    repeat until h0_posted OR msSince(t0) >= HELPER_WAIT_MS
+    if h0_posted == 0 OR h0_post_status <> sd.PENDING
+        return FALSE
+    pQueue := sd.workerQueue()
+    repeat
+        if LONG[pQueue][2] == HOLDER_COG AND LONG[pQueue][3] == sd.CMD_TEST_HOLD
+            return TRUE
+        if msSince(t0) >= HELPER_WAIT_MS
+            return FALSE
+
+PRI holdCollect(limitMs) : holdResult | tb, count, clkMs
+' Release the holder and wait, counting in GETCT() slices for at most limitMs, until it has
+' collected its hold. This cog's stopwatch is kept counting meanwhile.
+'
+' @param limitMs - The longest wait, in ms
+' @returns holdResult - The hold's result, or E_NOT_MOUNTED when the holder did not finish in time
+' @local tb - GETCT() at the start of the slice being counted
+' @local count - Slices counted
+' @local clkMs - Clocks in one millisecond
+
+    h0_release := 1
+    clkMs := clkfreq / 1000
+    tb := GETCT()
+    repeat until h0_done OR count >= limitMs
+        swPoll()
+        if (GETCT() - tb) +>= clkMs
+            tb += clkMs
+            count++
+    if h0_done
+        holdResult := h0_result
+    else
+        holdResult := sd.E_NOT_MOUNTED
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

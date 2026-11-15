@@ -1,0 +1,256 @@
+'' =================================================================================================
+''
+''   File....... SD_queue_ring7_diag.spin2
+''   Purpose.... The driver's arrival queue at its largest: seven callers queued at once, every
+''               cog but the worker's, held in the ring of eight and served in arrival order
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... NOV 2026
+''   Updated.... 15 NOV 2026
+''
+'' =================================================================================================
+''
+''     cd tools && ./run_test.sh ../diagnostic-tests/SD_queue_ring7_diag.spin2 -t 60
+''
+'' WHY A DIAGNOSTIC AND NOT A SUITE TEST. Seven callers need every cog but the worker's, so cog 0
+'' is a caller here and there is no observer: a regression suite's cog 0 only watches. The
+'' regression suites queue at most six (SD_RT_multicog_tests, the ring test).
+''
+'' COG MAP
+''     cog 0   the program: mounts, holds the worker idle, queues its own request, scores, prints
+''     cog 1   the driver's worker (mount() starts it on the lowest free cog, before the callers)
+''     cogs 2-7  six callers, each making one blocking call when told; they never print
+''
+'' WHAT IS MEASURED. The worker is held in its idle loop for 300 ms (testIdleHoldMs), so no
+'' request is taken while the seven are appended: cog 0's own async request first, then the
+'' callers on cogs 7 down to 2, each released once the tail shows the previous append. The ring
+'' must then hold the seven in that order (debugQueueEntries()), and once the hold ends the
+'' worker must serve them in that order (debugServiceLog()). A ring index masked with & 3
+'' overwrites the first entries at the fifth append, so a caller is lost or served out of order.
+''
+'' EVERY WAIT IS BOUNDED by GETCT() differences. A request the worker never reaches is ended by
+'' stopping the worker, so every caller's wait answers itself and the program reaches its totals.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' Only cog 0 prints. The callers and the driver's worker never do.
+     DEBUG_COGS      = %0000_0001
+
+     ' The debugger's receive pin, moved off the bus monitor's SCK lane as in the suites.
+     DEBUG_PIN_RX    = 54
+
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+#else
+     SD_CS   = 60
+     SD_MOSI = 59
+     SD_MISO = 58
+     SD_SCK  = 61
+#endif
+
+     CALLER_COUNT       = 6                     ' with cog 0, the seven callers
+     CALLER_FIRST_COG   = 2
+     CALLER_STACK_LONGS = 256
+     WORKER_COG         = 1
+
+     IDLE_HOLD_MS       = 300                   ' how long the worker is held idle while the seven queue
+     WAIT_CALL_MS       = 3_000                 ' a call that must return
+     WAIT_QUEUE_MS      = 500                   ' an append that must reach the tail
+
+     BAD_HANDLE         = $FF                   ' a token whose slot no build has: tellHandle() of it is refused by the worker with no card I/O
+     NO_RESULT          = $7EEE_0000            ' a caller's result before its call returned: no call returns it
+
+#pragma exportdef SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+
+DAT
+
+caller_go       LONG    0[CALLER_COUNT]         ' 1: make the call
+caller_done     LONG    0[CALLER_COUNT]         ' 1: the call returned
+caller_result   LONG    0[CALLER_COUNT]
+caller_stacks   LONG    0[CALLER_COUNT * (CALLER_STACK_LONGS + 1)]
+caller_cog      LONG    -1[CALLER_COUNT]
+q_entries       LONG    0[8]
+svc_log         LONG    0[sd.SERVICE_LOG_LEN]
+
+PUB go() | status, idx, pq, tail, entryCount, bEntries, bAll, bServed, bLaunched, bWorker, workerId
+
+    debug(" ")
+    debug("==============================================")
+    debug("  The arrival queue: a full ring of seven")
+    debug("==============================================")
+
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount SD card")
+        finish()
+        return
+    bWorker := workerCog() == WORKER_COG
+
+    bLaunched := true
+    repeat idx from 0 to CALLER_COUNT - 1
+        caller_go[idx] := 0
+        caller_done[idx] := 0
+        caller_result[idx] := NO_RESULT
+        if utils.cogFreeForLaunch(CALLER_FIRST_COG + idx, @"ring caller")
+            caller_cog[idx] := cogspin(CALLER_FIRST_COG + idx, caller(idx), @caller_stacks[idx * (CALLER_STACK_LONGS + 1)])
+        if caller_cog[idx] < 0
+            bLaunched := false
+
+    sd.testFlagsClear()
+    pq := sd.workerQueue()
+    sd.testIdleHoldMs(IDLE_HOLD_MS)
+    pauseMs(2)                                          ' the worker is inside its idle hold
+    tail := LONG[pq][1]
+    sd.startTestHold(0)                                 ' cog 0's own request, async so cog 0 can go on
+    tail := (tail + 1) & 7
+    waitLong(pq + 4, tail, WAIT_QUEUE_MS)
+    repeat idx from CALLER_COUNT - 1 to 0
+        caller_go[idx] := 1
+        tail := (tail + 1) & 7
+        waitLong(pq + 4, tail, WAIT_QUEUE_MS)
+    entryCount := sd.debugQueueEntries(@q_entries)
+    bEntries := orderIs(@q_entries, entryCount)
+    collectBounded(WAIT_CALL_MS)
+    bAll := true
+    repeat idx from 0 to CALLER_COUNT - 1
+        ifnot waitLong(@caller_done[idx], 1, WAIT_CALL_MS)
+            bAll := false
+        elseif caller_result[idx] <> sd.E_INVALID_HANDLE
+            bAll := false
+    entryCount := sd.debugServiceLog(@svc_log)
+    bServed := orderIs(@svc_log, entryCount)
+
+    utils.startTest(@"Seven callers queued at once are held in the ring and served in arrival order")
+    utils.setCheckCountPerTest(5)
+    utils.evaluateSubBool(bWorker and bLaunched, @"STAGING: the worker on cog 1 and six callers on cogs 2-7", true)
+    utils.evaluateSubBool(bEntries, @"the ring holds cog 0, then cogs 7 down to 2", true)
+    utils.evaluateSubBool(bAll, @"every caller's call was answered (E_INVALID_HANDLE)", true)
+    utils.evaluateSubBool(bServed, @"the service log reads cog 0, then cogs 7 down to 2", true)
+    utils.evaluateSubValue(sd.debugHookExpiries(), @"hook waits that ran out", 0)
+    utils.showSubTestResults()
+    ifnot bServed
+        entryCount := sd.debugServiceLog(@svc_log)
+        debug("   service log: ", udec_long_array_(@svc_log, entryCount))
+
+    ifnot bAll
+        workerId := workerCog()                         ' a call never answered: the worker is stopped, so stop() below recovers
+        if workerId >= 0
+            cogstop(workerId)
+    repeat idx from 0 to CALLER_COUNT - 1
+        if caller_cog[idx] >= 0
+            cogstop(caller_cog[idx])                    ' each has returned from its one call and idles
+    sd.testIdleHoldMs(0)
+    status := sd.unmount()
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    if status == sd.E_NOT_MOUNTED
+        debug("   no driver session to end: the worker is not running")
+        status := sd.SUCCESS
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
+    finish()
+
+PRI finish()
+' The totals, then the marker the harness waits for.
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI caller(idx)
+' One caller: wait to be told, make one blocking call, record its result, then idle.
+'
+' @param idx - Its slot
+
+    repeat until caller_go[idx]
+    caller_result[idx] := sd.tellHandle(BAD_HANDLE)
+    caller_done[idx] := 1
+    repeat
+
+PRI orderIs(pIds, idCount) : bOk | idx
+' TRUE when the idCount cog ids at pIds read cog 0, then the callers' cogs from 7 down to 2.
+'
+' @param pIds - Hub address of the ids
+' @param idCount - How many there are
+' @local idx - Caller
+
+    bOk := (idCount == CALLER_COUNT + 1) and LONG[pIds][0] == cogid()
+    repeat idx from 0 to CALLER_COUNT - 1
+        if LONG[pIds][1 + idx] <> CALLER_FIRST_COG + CALLER_COUNT - 1 - idx
+            bOk := false
+
+PRI collectBounded(ms) : resultValue | t0, wkCog
+' Cog 0's own async result, waited for at most ms. A request the worker never reaches is ended
+' by stopping the worker, so every wait answers itself.
+
+    t0 := getct()
+    repeat until sd.isComplete()
+        if (getct() - t0) >= clkfreq / 1000 * ms
+            wkCog := workerCog()
+            if wkCog >= 0
+                cogstop(wkCog)
+            quit
+    resultValue := sd.getResult()
+
+PRI workerCog() : wkCog
+' The published worker's cog, or -1.
+
+    _, _, _, wkCog := sd.debugQueueState()
+
+PRI waitLong(pLong, value, ms) : bOk | t0
+' Wait until LONG[pLong] == value, at most ms.
+
+    t0 := getct()
+    repeat until LONG[pLong] == value
+        if (getct() - t0) >= clkfreq / 1000 * ms
+            return false
+    bOk := true
+
+PRI pauseMs(ms) | t0
+' Pause ms, counted in GETCT() differences.
+
+    t0 := getct()
+    repeat until (getct() - t0) >= clkfreq / 1000 * ms
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

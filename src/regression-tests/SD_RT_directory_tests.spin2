@@ -557,7 +557,7 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bRaw, bFat1, bHint
+PRI runSuiteBody() | status, bRaw, bFat1, bHint, gapMs, overruns
 ' Runs on cog 1. After the last unmount, in raw mode, FAT[1] is written back as the suite found
 ' it before its first write, and FSInfo's next-free hint too, as found then, when the past-4-GiB
 ' group planted one, so no later driver write follows them; each write-back is scored. The done
@@ -567,6 +567,8 @@ PRI runSuiteBody() | status, bRaw, bFat1, bHint
 ' @local bRaw - initCardOnly() put the card in raw mode
 ' @local bFat1 - restoreFat1()'s answer
 ' @local bHint - restoreHint()'s answer
+' @local gapMs - The longest interval between clock counts, in ms
+' @local overruns - Intervals of half a counter wrap or more
 
     runTests()
     status := sd.unmount()                  ' ends any session runTests() left mounted, early return included
@@ -585,6 +587,15 @@ PRI runSuiteBody() | status, bRaw, bFat1, bHint
     utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)    ' E_NOT_MOUNTED here is a failure: the worker was already stopped
     utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
     utils.showSubTestResults()
+    ' The longest interval is read after stop(), so it covers every session the suite ran.
+    gapMs := sd.debugClockMaxGapMs()
+    overruns := sd.debugClockGapOverruns()
+    utils.startTest(@"The clock was counted at least every 2.5 s, and its count advanced, in every session this suite ran")
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubBool(gapMs < sd.CLOCK_GAP_LIMIT_MS, @"longest interval below CLOCK_GAP_LIMIT_MS", true)
+    utils.evaluateSubBool(gapMs > 0, @"longest interval above zero (the counter accumulated)", true)
+    utils.evaluateSubValue(overruns, @"intervals of half a counter wrap or more", 0)
+    utils.showSubTestResults()
     suite_done := 1
 
 PRI runTests() | status
@@ -594,6 +605,10 @@ PRI runTests() | status
 
     debug(" ")
     debug("  SD Card Driver - Directory Tests")
+
+    ' The interval counters accumulate across sessions and are zeroed only here. No worker
+    ' runs yet, so nothing is counting while they are zeroed.
+    sd.debugClockGapReset()
 
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount SD card")

@@ -64,14 +64,38 @@ CON
      STATUS_PASS      = 2
      STATUS_FAIL      = -1
 
+     ' The stopped-caller group's callers: helper cogs, each running the one driver call the
+     ' suite posts in its slot (actor()), on cogs 3 and 4. They never print.
+     ACTOR_COUNT        = 2
+     ACTOR_FIRST_COG    = 3                     ' caller idx runs on cog ACTOR_FIRST_COG + idx (isp_rt_utilities COG_HELPER_BASE)
+     ACTOR_STACK_LONGS  = 256
+
+     ' What a caller does (act_cmd)
+     ACT_NONE           = 0
+     ACT_QUIT           = 1                     ' return, which stops the cog
+     ACT_HOLD           = 2                     ' startTestHold(p0 ms)
+     ACT_COLLECT        = 3                     ' getResult()
+     ACT_TELL           = 4                     ' tellHandle(BAD_HANDLE): a command that touches no card
+     ACT_DELETE         = 5                     ' deleteFile(p0)
+
+     NO_RESULT          = $7EEE_0000            ' a caller's result before its call returned: no call returns it
+     BAD_HANDLE         = $FF                   ' a token for slot 255: past the handle table below MAX_OPEN_FILES 256, a free slot at 256; tellHandle() of it is refused by the worker with no card I/O
+     WAIT_CALL_MS       = 3_000                 ' a call that must return
+     WAIT_QUEUE_MS      = 500                   ' a post that must reach the queue
+     CALLER_HOLD_MS     = 300                   ' a hold a caller is queued behind
+
 ' Enable all features for testing
 #pragma exportdef SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+
+' The stopped-caller group's hooks, holds and answer counts.
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
 
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+    stk   : "isp_stack_check"                   ' the stopped-caller group's callers' stacks
 
 DAT
 
@@ -145,6 +169,23 @@ main_buf_guard  BYTE    0[utils.GUARD_SIZE]
 ' Current test phase -- tells worker which test to run
 test_phase      LONG    0
 
+' The stopped-caller group's callers: one slot each
+act_cog         LONG    -1[ACTOR_COUNT]         ' the cog the caller runs on, or -1
+act_cmd         LONG    0[ACTOR_COUNT]          ' the action posted; the caller clears it when it takes it
+act_p0          LONG    0[ACTOR_COUNT]
+act_seq         LONG    0[ACTOR_COUNT]          ' actions completed
+act_posted      LONG    -1[ACTOR_COUNT]         ' act_seq when the last action was posted: pending while equal
+act_result      LONG    0[ACTOR_COUNT]
+
+' Caller stacks: ACTOR_STACK_LONGS usable longs + 1 guard long each, the stride
+' utils.workerStack() and utils.reportWorkerStacks() use
+act_stacks      LONG    0[ACTOR_COUNT * (ACTOR_STACK_LONGS + 1)]
+q_entries       LONG    0[8]
+
+' The file a stopped caller's delete must not remove
+t6File          BYTE    "T6.TXT", 0
+                ALIGNL
+
 
 CON { suite cog }
 
@@ -178,11 +219,13 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.prepWorkerStacks(@worker_stacks, NUM_WORKER_COGS, STACK_SIZE)
+    prepActorStacks()
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
 
     utils.reportWorkerStacks(@worker_stacks, NUM_WORKER_COGS, STACK_SIZE)
+    utils.reportWorkerStacks(@act_stacks, ACTOR_COUNT, ACTOR_STACK_LONGS)
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
     debug("END_SESSION")
@@ -269,6 +312,13 @@ PRI runTests() | status
     utils.startTestGroup(@"A Cog That Stops")
     runTest6_StoppedCallerCwd()
     runTest7_StoppedCwdReleased()
+
+    ' ----------------------------------
+    ' TEST GROUP 4: A Stopped Caller's Request
+    ' ----------------------------------
+    utils.startTestGroup(@"A Stopped Caller's Request")
+    ifnot runStoppedCallerTests()
+        return
 
     ' ----------------------------------
     ' Cleanup and summary
@@ -1142,6 +1192,279 @@ PRI cleanupTestDirectories()
     sd.deleteFile(@deepDir0)
 
     debug("  Test directories cleaned up")
+
+' ═══════════════════════════════════════════════════════════════════════════
+' A STOPPED CALLER'S REQUEST
+' ═══════════════════════════════════════════════════════════════════════════
+
+PRI runStoppedCallerTests() : bOk
+' The stopped-caller tests: what the driver does with a request whose cog stopped before it was
+' served, or inside its own append. Each starts and ends with a mounted volume, the suite at the
+' root, and every caller stopped (endCallerTest()).
+'
+' @returns bOk - FALSE when a mount between two tests failed (a scored setup failure)
+
+    sd.changeDirectory(@rootPath)
+    t06_StoppedCallerNotRun()
+    ifnot endCallerTest()
+        return false
+    t30_DeathInsideAppend()
+    ifnot endCallerTest()
+        return false
+    t30b_DeathInAppendAcrossStop()
+    bOk := endCallerTest()
+
+PRI t06_StoppedCallerNotRun() | stoppedCog, answers, bExists
+' V posts deleteFile("T6.TXT") behind H0's hold and is stopped while queued. When the worker
+' reaches V's entry it finds V stopped: it answers the slot once, without running the command,
+' and releases V's state. The file still exists and debugAnswerCount(V) is exactly 1. Fails if
+' the dispatch runs a stopped caller's command: the file is gone. Fails if the sweep answers a
+' slot: the sweep before the dispatch answers V, then the dispatch answers it again, and the
+' count reads 2.
+
+    ifnot utils.requireSetup(writeT6(), @"SETUP: create T6.TXT")
+        return
+    startActors(2)                                      ' 0: H0, 1: V
+    stoppedCog := act_cog[1]
+    sd.testFlagsClear()
+    post(0, ACT_HOLD, CALLER_HOLD_MS)
+    waitDone(0, WAIT_CALL_MS)
+    waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
+    post(1, ACT_DELETE, @t6File)
+    waitQueued(stoppedCog, WAIT_QUEUE_MS)
+    cogstop(stoppedCog)
+    act_cog[1] := -1
+    post(0, ACT_COLLECT, 0)                             ' returns once the hold is over
+    waitDone(0, WAIT_CALL_MS)
+    pauseMs(5)                                          ' the worker has reached V's entry
+    answers := sd.debugAnswerCount(stoppedCog)
+    bExists := fileExists(@t6File)
+    sd.deleteFile(@t6File)
+    utils.startTest(@"A caller stopped while queued: its command is not run, and its slot is answered once")
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubValue(act_result[0], @"H0's getResult()", sd.SUCCESS)
+    utils.evaluateSubBool(bExists, @"T6.TXT still exists (the stopped caller's delete never ran)", true)
+    utils.evaluateSubValue(answers, @"answers the worker published for the stopped caller", 1)
+    utils.showSubTestResults()
+
+PRI t30_DeathInsideAppend() | appenderCog, bDied, bInFlight, replyResult
+' V stops itself inside its append, between its cog_req write and its tail write, holding the
+' queue lock (testAppendDie): its slot is in flight with no queue entry. The idle orphan check
+' is held off until a new program has started on V's id, then allowed again; that program's
+' first call, made 5 ms later, is served. Fails if the orphan check is skipped, or checks only
+' the slots of stopped cogs (V's id runs again): the slot stays in flight and every call from
+' the new program is refused E_ASYNC_BUSY.
+
+    startActors(1)
+    appenderCog := act_cog[0]
+    sd.testOrphanCheckOff(1)
+    sd.testAppendDie(appenderCog)
+    post(0, ACT_TELL, 0)
+    bDied := waitCogStopped(appenderCog, WAIT_QUEUE_MS)
+    act_cog[0] := -1
+    bInFlight, _, _ := sd.debugCogSlotState(appenderCog)
+    startActor(0, appenderCog)                          ' a new program on V's id
+    sd.testOrphanCheckOff(0)
+    pauseMs(5)
+    post(0, ACT_TELL, 0)
+    waitDone(0, WAIT_CALL_MS)
+    replyResult := act_result[0]
+    utils.startTest(@"A caller that stopped inside its append leaves no stuck slot: a new program on its id is served")
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubBool(bDied, @"STAGING: V stopped itself inside its append", true)
+    utils.evaluateSubBool(bInFlight, @"STAGING: V's slot was left in flight", true)
+    utils.evaluateSubValue(replyResult, @"the new program's first call", sd.E_INVALID_HANDLE)
+    utils.showSubTestResults()
+
+PRI t30b_DeathInAppendAcrossStop() | appenderCog, bDied, stopResult, mountResult, replyResult
+' As T30, but the idle orphan check stays off throughout: the suite's stop() runs while V's
+' slot is in flight, a new program starts on V's id, and the driver is mounted again. The
+' check CMD_STOP makes at its close answers V's slot, so the new program's first call is
+' served. Fails if the close's orphan check is skipped: the slot stays in flight into the new
+' session, whose idle check is off, and the call is refused E_ASYNC_BUSY.
+
+    startActors(1)
+    appenderCog := act_cog[0]
+    sd.testOrphanCheckOff(1)
+    sd.testAppendDie(appenderCog)
+    post(0, ACT_TELL, 0)
+    bDied := waitCogStopped(appenderCog, WAIT_QUEUE_MS)
+    act_cog[0] := -1
+    stopResult := sd.stop()
+    startActor(0, appenderCog)
+    mountResult := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    post(0, ACT_TELL, 0)
+    waitDone(0, WAIT_CALL_MS)
+    replyResult := act_result[0]
+    sd.testOrphanCheckOff(0)
+    utils.startTest(@"A slot left in flight by a caller that stopped inside its append is answered by the stop's close")
+    utils.setCheckCountPerTest(4)
+    utils.evaluateSubBool(bDied, @"STAGING: V stopped itself inside its append", true)
+    utils.evaluateSubValue(stopResult, @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(mountResult, @"mount()", sd.SUCCESS)
+    utils.evaluateSubValue(replyResult, @"the new program's first call in the new session", sd.E_INVALID_HANDLE)
+    utils.showSubTestResults()
+
+PRI writeT6() : bOk | createdHandle
+' Create T6.TXT afresh in the root, holding contentA.
+
+    sd.deleteFile(@t6File)
+    createdHandle := sd.createFileNew(@t6File)
+    if createdHandle < 0
+        return false
+    bOk := sd.writeHandle(createdHandle, @contentA, strsize(@contentA)) == strsize(@contentA)
+    if sd.closeFileHandle(createdHandle) <> sd.SUCCESS
+        bOk := false
+
+PRI fileExists(pPath) : bExists | openHandle
+' TRUE when pPath opens for reading.
+
+    openHandle := sd.openFileRead(pPath)
+    if openHandle >= 0
+        sd.closeFileHandle(openHandle)
+        bExists := true
+
+' ---- The stopped-caller group's callers ----
+
+PRI actor(idx) | cmd
+' A helper caller. It waits for an action in its slot, makes the driver call and records the
+' result. It prints nothing.
+'
+' @param idx - Its slot
+' @local cmd - The action taken
+
+    repeat
+        repeat
+            cmd := act_cmd[idx]
+        until cmd <> ACT_NONE
+        act_cmd[idx] := ACT_NONE
+        if cmd == ACT_QUIT
+            act_seq[idx]++
+            return
+        case cmd
+            ACT_HOLD:       act_result[idx] := sd.startTestHold(act_p0[idx])
+            ACT_COLLECT:    act_result[idx] := sd.getResult()
+            ACT_TELL:       act_result[idx] := sd.tellHandle(BAD_HANDLE)
+            ACT_DELETE:     act_result[idx] := sd.deleteFile(act_p0[idx])
+            other:          act_result[idx] := NO_RESULT
+        act_seq[idx]++
+
+PRI prepActorStacks() | idx
+' Fill each caller's stack with the measurement sentinel and write its guard long, at the stride
+' utils.workerStack() and utils.reportWorkerStacks() use.
+
+    repeat idx from 0 to ACTOR_COUNT - 1
+        stk.prepStackForCheck(utils.workerStack(@act_stacks, idx, ACTOR_STACK_LONGS), ACTOR_STACK_LONGS)
+
+PRI startActor(idx, cog) : bOk
+' Start caller idx on cog, behind cogFreeForLaunch().
+
+    act_cog[idx] := -1
+    act_cmd[idx] := ACT_NONE
+    act_posted[idx] := -1
+    act_seq[idx] := 0
+    act_result[idx] := NO_RESULT
+    ifnot utils.cogFreeForLaunch(cog, @"stopped-caller test caller")
+        return false
+    act_cog[idx] := cogspin(cog, actor(idx), utils.workerStack(@act_stacks, idx, ACTOR_STACK_LONGS))
+    bOk := act_cog[idx] >= 0
+
+PRI startActors(callerCount) : bOk | idx
+' Start callers 0 .. callerCount-1, caller idx on cog ACTOR_FIRST_COG + idx.
+
+    bOk := true
+    repeat idx from 0 to callerCount - 1
+        ifnot startActor(idx, ACTOR_FIRST_COG + idx)
+            bOk := false
+
+PRI post(idx, cmd, p0)
+' Post an action to caller idx.
+
+    act_p0[idx] := p0
+    act_result[idx] := NO_RESULT
+    act_posted[idx] := act_seq[idx]
+    act_cmd[idx] := cmd
+
+PRI waitDone(idx, ms) : bDone | t0, elapsed
+' Wait until caller idx has finished its last action, at most ms, counted one millisecond at a
+' time so any length is exact.
+
+    t0 := getct()
+    repeat while act_seq[idx] == act_posted[idx]
+        if (getct() - t0) >= clkfreq / 1000
+            t0 += clkfreq / 1000
+            if ++elapsed >= ms
+                return false
+    bDone := true
+
+PRI endCallerTest() : bOk | idx, cog, wkCog
+' Leave the driver as the next test needs it: every hook off, every caller stopped (one still
+' inside a driver call is released first by stopping the worker, so its wait answers itself),
+' the session stopped and a new one mounted, the suite at the root.
+'
+' @returns bOk - FALSE when the mount failed (a scored setup failure)
+
+    sd.testOrphanCheckOff(0)
+    sd.testAppendDie(sd.NO_COG)
+    sd.testFlagsClear()
+    repeat idx from 0 to ACTOR_COUNT - 1
+        cog := act_cog[idx]
+        if cog >= 0
+            if cogchk(cog)
+                ifnot waitDone(idx, WAIT_CALL_MS)
+                    _, _, _, wkCog := sd.debugQueueState()
+                    if wkCog >= 0
+                        cogstop(wkCog)
+                    waitDone(idx, WAIT_CALL_MS)
+                act_posted[idx] := act_seq[idx]
+                act_cmd[idx] := ACT_QUIT
+                ifnot waitCogStopped(cog, 100)
+                    cogstop(cog)
+            act_cog[idx] := -1
+    sd.stop()
+    bOk := utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: mount again after the stopped-caller test")
+
+PRI inRing(cog) : bIn | entryCount, idx
+' TRUE when cog has an entry in the arrival queue.
+
+    entryCount := sd.debugQueueEntries(@q_entries)
+    repeat idx from 0 to 7
+        if idx < entryCount and q_entries[idx] == cog
+            return true
+
+PRI waitQueued(cog, ms) : bOk | t0
+' Wait until cog has an entry in the arrival queue, at most ms.
+
+    t0 := getct()
+    repeat until inRing(cog)
+        if (getct() - t0) >= clkfreq / 1000 * ms
+            return false
+    bOk := true
+
+PRI waitServing(cog, cmd, ms) : bOk | t0, pq
+' Wait until the worker is serving cog's command cmd, at most ms.
+
+    pq := sd.workerQueue()
+    t0 := getct()
+    repeat until LONG[pq][2] == cog and LONG[pq][3] == cmd
+        if (getct() - t0) >= clkfreq / 1000 * ms
+            return false
+    bOk := true
+
+PRI waitCogStopped(cog, ms) : bOk | t0
+' Wait until cog reads stopped, at most ms.
+
+    t0 := getct()
+    repeat while cogchk(cog)
+        if (getct() - t0) >= clkfreq / 1000 * ms
+            return false
+    bOk := true
+
+PRI pauseMs(ms) | t0
+' Pause ms, counted in GETCT() differences.
+
+    t0 := getct()
+    repeat until (getct() - t0) >= clkfreq / 1000 * ms
 
 con { license }
 

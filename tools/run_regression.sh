@@ -996,9 +996,10 @@ SUITES+=(
     "SD_RT_fifo_tests.spin2:120"
     "SD_RT_multicog_tests.spin2:120"
     "SD_RT_cogcwd_tests.spin2:120"
-    "SD_RT_timestamp_tests.spin2:120"
+    "SD_RT_timestamp_tests.spin2:360"            # ~170 s at 320 MHz, up to ~240 s with retries: several holds and scans of one counter wrap (13.4 s) plus margin
     "SD_RT_stress_tests.spin2:120"
     "SD_RT_async_tests.spin2:120"
+    "SD_RT_session_tests.spin2:240"              # start, stop, the worker's death and the lock pair's return, about 30 tests that stop and restart the worker
     "SD_RT_defrag_tests.spin2:600"              # ~13 freeSpace() scans at ~10 s (64 GB, 1.9M clusters) to ~14 s: reached test 24 at 120 s with the last case and the stop still to run, so ~145 s to ~200 s needed, ~3x that
 )
 
@@ -1096,7 +1097,7 @@ _suite_layer() {   # _suite_layer <suite basename> -> L0..L4, or empty when outs
         SD_RT_multihandle_tests|SD_RT_recovery_tests|SD_RT_error_injection_tests|\
         SD_RT_guard_limb_tests|SD_RT_defrag_tests|SD_RT_v180_contract_tests)
             echo "L2" ;;
-        SD_RT_multicog_tests|SD_RT_cogcwd_tests|SD_RT_async_tests|SD_RT_stress_tests)
+        SD_RT_multicog_tests|SD_RT_cogcwd_tests|SD_RT_async_tests|SD_RT_stress_tests|SD_RT_session_tests)
             echo "L3" ;;
         SD_RT_fsck_tests)
             echo "L4" ;;

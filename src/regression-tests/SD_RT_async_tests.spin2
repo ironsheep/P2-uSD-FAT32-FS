@@ -58,6 +58,39 @@ CON
      STATUS_PASS      = 2
      STATUS_FAIL      = -1
 
+     ' The per-cog async group's callers: helper cogs, each running the one driver call the
+     ' suite posts in its slot (actor()), on cogs 3 to 6. They never print.
+     ACTOR_COUNT        = 4
+     ACTOR_FIRST_COG    = 3                     ' caller idx runs on cog ACTOR_FIRST_COG + idx (isp_rt_utilities COG_HELPER_BASE)
+     ACTOR_STACK_LONGS  = 256
+
+     ' What a caller does (act_cmd)
+     ACT_NONE           = 0
+     ACT_QUIT           = 1                     ' return, which stops the cog
+     ACT_HOLD           = 2                     ' startTestHold(p0 ms)
+     ACT_COLLECT        = 3                     ' getResult()
+     ACT_TELL           = 4                     ' tellHandle(BAD_HANDLE): a command that touches no card
+     ACT_READ_ASYNC     = 5                     ' startReadHandle(p0, p1, p2)
+     ACT_READ           = 6                     ' readHandle(p0, p1, p2)
+     ACT_COLLECT_LATER  = 7                     ' wait p0 ms, then getResult()
+     ACT_REFUSALS       = 8                     ' the refused-calls sequence (actorRefusals())
+
+     NO_RESULT          = $7EEE_0000            ' a caller's result before its call returned: no call returns it
+     BAD_HANDLE         = $FF                   ' a token for slot 255: past the handle table below MAX_OPEN_FILES 256, a free slot at 256; tellHandle() of it is refused by the worker with no card I/O
+
+     ' Bounds and holds, in ms
+     WAIT_CALL_MS       = 3_000                 ' a call that must return
+     WAIT_QUEUE_MS      = 500                   ' a post that must reach the queue
+     ASYNC_HOLD_MS      = 300                   ' a hold the callers queue behind
+     LONG_HOLD_MS       = 2_000                 ' a hold the test cuts short
+
+     ' The owners and refusals tests' files
+     OWNER_FILES        = 3                     ' T8: one file per async owner
+     OWNER_BASE_LEN     = 11                    ' owner i's file is OWNER_BASE_LEN + 12 * i bytes of OWNER_FILL + i
+     OWNER_FILL         = $61
+     REFUSE_BYTES       = 8192                  ' T27: the async read's count, sixteen sectors so its service lasts
+     REFUSE_SEED        = $37                   ' T27: the pattern's first byte
+
 ' Enable all features including async
 #pragma exportdef SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
@@ -68,8 +101,46 @@ OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+    stk   : "isp_stack_check"                   ' the per-cog async group's callers' stacks
 
 DAT
+
+' The per-cog async group's callers: one slot each
+act_cog         LONG    -1[ACTOR_COUNT]         ' the cog the caller runs on, or -1
+act_cmd         LONG    0[ACTOR_COUNT]          ' the action posted; the caller clears it when it takes it
+act_p0          LONG    0[ACTOR_COUNT]
+act_p1          LONG    0[ACTOR_COUNT]
+act_p2          LONG    0[ACTOR_COUNT]
+act_seq         LONG    0[ACTOR_COUNT]          ' actions completed
+act_posted      LONG    -1[ACTOR_COUNT]         ' act_seq when the last action was posted: pending while equal
+act_result      LONG    0[ACTOR_COUNT]
+act_aux         LONG    0[ACTOR_COUNT]
+act_t0          LONG    0[ACTOR_COUNT]          ' GETCT() just before the call
+act_t1          LONG    0[ACTOR_COUNT]          ' GETCT() just after it returned
+
+' Caller stacks: ACTOR_STACK_LONGS usable longs + 1 guard long each, the stride
+' utils.workerStack() and utils.reportWorkerStacks() use
+act_stacks      LONG    0[ACTOR_COUNT * (ACTOR_STACK_LONGS + 1)]
+
+svc_log         LONG    0[sd.SERVICE_LOG_LEN]
+q_entries       LONG    0[8]
+
+' T27: the three refused calls' results in each phase (queued, served, uncollected), whether
+' the served phase was seen, and where the refused calls read into
+refuse_res      LONG    0[9]
+refuse_served   LONG    0
+refuse_scratch  BYTE    0[512]
+refuse_buf      BYTE    0[REFUSE_BYTES]
+refuse_buf_guard BYTE   0[utils.GUARD_SIZE]
+
+' T8: one file and one read buffer per owner
+ownerFile0      BYTE    "AOWN0.TXT", 0
+ownerFile1      BYTE    "AOWN1.TXT", 0
+ownerFile2      BYTE    "AOWN2.TXT", 0
+refuseFile      BYTE    "AREF.BIN", 0
+owner_buf       BYTE    0[OWNER_FILES * 64]
+owner_buf_guard BYTE    0[utils.GUARD_SIZE]
+                ALIGNL
 
 ' Test files
 asyncTestFile   BYTE    "ASYNC1.TXT", 0
@@ -146,11 +217,13 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.prepWorkerStacks(@helper_stack, 1, STACK_SIZE)
+    prepActorStacks()
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
 
     utils.reportWorkerStacks(@helper_stack, 1, STACK_SIZE)
+    utils.reportWorkerStacks(@act_stacks, ACTOR_COUNT, ACTOR_STACK_LONGS)
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
     debug("END_SESSION")
@@ -244,6 +317,13 @@ PRI runTests() | status
     ' ----------------------------------
     utils.startTestGroup(@"An Owner That Stops")
     runTest14_StoppedOwnerEndsOp()
+
+    ' ----------------------------------
+    ' TEST GROUP: Every Cog's Own Async Slot
+    ' ----------------------------------
+    utils.startTestGroup(@"Every Cog's Own Async Slot")
+    ifnot runOwnSlotTests()
+        return
 
     sd.deleteFile(@asyncTestFile)
 
@@ -1078,6 +1158,571 @@ PRI createTestFile() : bOk | handle, contentLen
         debug("  Created test file: ", zstr_(@asyncTestFile))
     ifnot bOk
         debug("  FAILED to create test file!")
+
+' ═══════════════════════════════════════════════════════════════════════════
+' EVERY COG'S OWN ASYNC SLOT
+' ═══════════════════════════════════════════════════════════════════════════
+
+PRI runOwnSlotTests() : bOk
+' The per-cog async tests. Each starts and ends with a mounted volume and every caller stopped
+' (endOwnSlotTest()). A caller that must wait inside the driver while the suite looks is a
+' helper cog, so every wait the suite makes is bounded by its own clock.
+'
+' @returns bOk - FALSE when a setup step failed (a scored setup failure)
+
+    ifnot utils.requireSetup(writeOwnerFiles(), @"SETUP: create AOWN0.TXT .. AOWN2.TXT and AREF.BIN")
+        return false
+    t02_AtMostOnce()
+    ifnot endOwnSlotTest()
+        return false
+    t03_BusyInEveryPhase()
+    ifnot endOwnSlotTest()
+        return false
+    t27_RefusalsKeepResult()
+    ifnot endOwnSlotTest()
+        return false
+    t08_SeveralOwners()
+    ifnot endOwnSlotTest()
+        return false
+    t05_UncollectedResult()
+    ifnot endOwnSlotTest()
+        return false
+    t14_StopWithOwnAsync()
+    ifnot endOwnSlotTest()
+        return false
+    t16_IsCompleteDeadWorker()
+    bOk := endOwnSlotTest()
+    sd.deleteFile(@ownerFile0)
+    sd.deleteFile(@ownerFile1)
+    sd.deleteFile(@ownerFile2)
+    sd.deleteFile(@refuseFile)
+
+PRI t02_AtMostOnce() | openHandle, len, actorCog, first, second, fast2, inRingNow, third, fast3, got, logLength, idx, served
+' A's async read is queued behind H0's hold. Its second startReadHandle() and a readHandle()
+' are each refused E_ASYNC_BUSY in under 1 ms; the queue holds A once, and the service log
+' shows A served once. Fails if postRequest() skips its own-slot busy checks: the second start
+' queues A again (two entries), and the readHandle() waits to be served.
+
+    len := strsize(@asyncContent)
+    openHandle := sd.openFileRead(@asyncTestFile)
+    startActors(2)                                      ' 0: H0, 1: A
+    actorCog := act_cog[1]
+    sd.testFlagsClear()
+    post(0, ACT_HOLD, ASYNC_HOLD_MS, 0, 0)
+    waitDone(0, WAIT_CALL_MS)
+    waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
+    post(1, ACT_READ_ASYNC, openHandle, @asyncBuf, len)
+    waitDone(1, WAIT_CALL_MS)
+    first := act_result[1]
+    post(1, ACT_READ_ASYNC, openHandle, @asyncBuf, len)
+    waitDone(1, WAIT_CALL_MS)
+    second := act_result[1]
+    fast2 := (act_t1[1] - act_t0[1]) < clkfreq / 1000
+    inRingNow := ringCount(actorCog)
+    post(1, ACT_READ, openHandle, @blockBuf, len)
+    waitDone(1, WAIT_CALL_MS)
+    third := act_result[1]
+    fast3 := (act_t1[1] - act_t0[1]) < clkfreq / 1000
+    post(1, ACT_COLLECT, 0, 0, 0)
+    waitDone(1, WAIT_CALL_MS)
+    got := act_result[1]
+    post(0, ACT_COLLECT, 0, 0, 0)
+    waitDone(0, WAIT_CALL_MS)
+    logLength := sd.debugServiceLog(@svc_log)
+    repeat idx from 0 to sd.SERVICE_LOG_LEN - 1
+        if idx < logLength and svc_log[idx] == actorCog
+            served++
+    if openHandle >= 0
+        sd.closeFileHandle(openHandle)
+    utils.startTest(@"A cog's request is queued at most once: its second start and a blocking call are refused at once")
+    utils.setCheckCountPerTest(8)
+    utils.evaluateSubValue(first, @"A's startReadHandle()", sd.PENDING)
+    utils.evaluateSubValue(second, @"A's second startReadHandle()", sd.E_ASYNC_BUSY)
+    utils.evaluateSubBool(fast2, @"refused in under 1 ms", true)
+    utils.evaluateSubValue(inRingNow, @"A's entries in the queue", 1)
+    utils.evaluateSubValue(third, @"A's readHandle()", sd.E_ASYNC_BUSY)
+    utils.evaluateSubBool(fast3, @"refused in under 1 ms", true)
+    utils.evaluateSubValue(got, @"A's getResult()", len)
+    utils.evaluateSubValue(served, @"times the service log shows A", 1)
+    utils.showSubTestResults()
+
+PRI t03_BusyInEveryPhase() | openHandle, len, actorCog, rq, fq, sq, rs, fs, ss, ru, fu, su, gotQ, gotU
+' The owner of an async operation is refused E_ASYNC_BUSY promptly in each phase -- queued
+' (behind H0's hold), in service (A's own hold) and answered but uncollected -- while another
+' cog's blocking call completes. The uncollected phase is read after the idle worker has
+' swept for 5 ms. Fails if postRequest() skips its own-slot busy checks: the owner is
+' accepted. Fails if the sweep clears cog_async of a running cog: in the uncollected phase
+' the owner's call is accepted.
+
+    len := strsize(@asyncContent)
+    openHandle := sd.openFileRead(@asyncTestFile)
+    startActors(2)                                      ' 0: H0, 1: A
+    actorCog := act_cog[1]
+    ' queued
+    post(0, ACT_HOLD, ASYNC_HOLD_MS, 0, 0)
+    waitDone(0, WAIT_CALL_MS)
+    waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
+    post(1, ACT_READ_ASYNC, openHandle, @asyncBuf, len)
+    waitDone(1, WAIT_CALL_MS)
+    waitQueued(actorCog, WAIT_QUEUE_MS)
+    post(1, ACT_TELL, 0, 0, 0)
+    waitDone(1, WAIT_CALL_MS)
+    rq := act_result[1]
+    fq := (act_t1[1] - act_t0[1]) < clkfreq / 1000
+    sq := sd.tellHandle(BAD_HANDLE)
+    post(1, ACT_COLLECT, 0, 0, 0)
+    waitDone(1, WAIT_CALL_MS)
+    gotQ := act_result[1]
+    post(0, ACT_COLLECT, 0, 0, 0)
+    waitDone(0, WAIT_CALL_MS)
+    ' in service: A's own hold
+    post(1, ACT_HOLD, ASYNC_HOLD_MS, 0, 0)
+    waitDone(1, WAIT_CALL_MS)
+    waitServing(actorCog, sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
+    post(1, ACT_TELL, 0, 0, 0)
+    waitDone(1, WAIT_CALL_MS)
+    rs := act_result[1]
+    fs := (act_t1[1] - act_t0[1]) < clkfreq / 1000
+    ss := sd.tellHandle(BAD_HANDLE)
+    post(1, ACT_COLLECT, 0, 0, 0)
+    waitDone(1, WAIT_CALL_MS)
+    ' answered, uncollected
+    post(1, ACT_READ_ASYNC, openHandle, @asyncBuf, len)
+    waitDone(1, WAIT_CALL_MS)
+    waitAnswered(actorCog, WAIT_QUEUE_MS)
+    pauseMs(5)                                          ' the idle worker sweeps about once a millisecond
+    post(1, ACT_TELL, 0, 0, 0)
+    waitDone(1, WAIT_CALL_MS)
+    ru := act_result[1]
+    fu := (act_t1[1] - act_t0[1]) < clkfreq / 1000
+    su := sd.tellHandle(BAD_HANDLE)
+    post(1, ACT_COLLECT, 0, 0, 0)
+    waitDone(1, WAIT_CALL_MS)
+    gotU := act_result[1]
+    if openHandle >= 0
+        sd.closeFileHandle(openHandle)
+    utils.startTest(@"An async owner is refused at once while its operation is queued, served or uncollected; other cogs are not")
+    utils.setCheckCountPerTest(11)
+    utils.evaluateSubValue(rq, @"queued: the owner's call", sd.E_ASYNC_BUSY)
+    utils.evaluateSubBool(fq, @"queued: refused in under 1 ms", true)
+    utils.evaluateSubValue(sq, @"queued: another cog's call", sd.E_INVALID_HANDLE)
+    utils.evaluateSubValue(gotQ, @"queued: the owner's getResult()", len)
+    utils.evaluateSubValue(rs, @"in service: the owner's call", sd.E_ASYNC_BUSY)
+    utils.evaluateSubBool(fs, @"in service: refused in under 1 ms", true)
+    utils.evaluateSubValue(ss, @"in service: another cog's call", sd.E_INVALID_HANDLE)
+    utils.evaluateSubValue(ru, @"uncollected: the owner's call", sd.E_ASYNC_BUSY)
+    utils.evaluateSubBool(fu, @"uncollected: refused in under 1 ms", true)
+    utils.evaluateSubValue(su, @"uncollected: another cog's call", sd.E_INVALID_HANDLE)
+    utils.evaluateSubValue(gotU, @"uncollected: the owner's getResult()", len)
+    utils.showSubTestResults()
+
+PRI t27_RefusalsKeepResult() | openHandle, bAllBusy, idx
+' A's async read of REFUSE_BYTES (sixteen sectors). While it is queued behind H0's hold, while
+' it is in service and once it is answered and uncollected, readHandle(), fileSizeHandle() and
+' readSectorsRaw() from A are each refused E_ASYNC_BUSY; getResult() then returns the full
+' count and the buffer holds the file's bytes. The uncollected phase is read after the idle
+' worker has swept for 5 ms. Fails if a refusal writes cog_result: getResult() returns
+' E_ASYNC_BUSY. Fails if the sweep clears cog_async of a running cog: the uncollected refusals
+' are accepted and getResult() returns E_NO_ASYNC_OP.
+
+    openHandle := sd.openFileRead(@refuseFile)
+    bytefill(@refuse_buf, 0, REFUSE_BYTES)
+    utils.initGuard(@refuse_buf_guard)
+    longfill(@refuse_res, sd.SUCCESS, 9)
+    refuse_served := 0
+    startActors(2)                                      ' 0: H0, 1: A
+    post(0, ACT_HOLD, ASYNC_HOLD_MS, 0, 0)
+    waitDone(0, WAIT_CALL_MS)
+    waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
+    post(1, ACT_REFUSALS, openHandle, @refuse_buf, REFUSE_BYTES)
+    waitDone(1, WAIT_CALL_MS)
+    post(0, ACT_COLLECT, 0, 0, 0)
+    waitDone(0, WAIT_CALL_MS)
+    if openHandle >= 0
+        sd.closeFileHandle(openHandle)
+    bAllBusy := true
+    repeat idx from 0 to 8
+        if refuse_res[idx] <> sd.E_ASYNC_BUSY
+            bAllBusy := false
+    utils.startTest(@"Calls refused while an async read is outstanding leave its result: getResult() returns the full count")
+    utils.setCheckCountPerTest(6)
+    utils.evaluateSubValue(act_result[1], @"A's startReadHandle()", sd.PENDING)
+    utils.evaluateSubBool(refuse_served, @"STAGING: the refused calls were made while the read was being served", true)
+    utils.evaluateSubBool(bAllBusy, @"readHandle(), fileSizeHandle() and readSectorsRaw() refused E_ASYNC_BUSY in each phase", true)
+    utils.evaluateSubValue(act_aux[1], @"A's getResult()", REFUSE_BYTES)
+    utils.evaluateSubBool(utils.verifyBufferPattern(@refuse_buf, REFUSE_BYTES, REFUSE_SEED), @"the read's bytes are the file's", true)
+    utils.evaluateSubBool(utils.checkGuard(@refuse_buf_guard, @"refuse_buf guard"), @"the read stayed inside its buffer", true)
+    utils.showSubTestResults()
+
+PRI t08_SeveralOwners() | idx, h0, h1, h2, len, pBuf, bStarted, bCounts, bBytes, s0, s1, s2
+' Three cogs each have an async read outstanding at once, queued behind H0's hold, each of its
+' own file (its own length and byte), while a fourth cog's blocking calls are served among
+' them. Each owner collects its own count and its own bytes, and the fourth cog's calls are
+' never refused. Fails if a result is crossed between slots, or a cog's call is refused
+' E_ASYNC_BUSY because another cog has an operation outstanding.
+
+    h0 := sd.openFileRead(@ownerFile0)
+    h1 := sd.openFileRead(@ownerFile1)
+    h2 := sd.openFileRead(@ownerFile2)
+    bytefill(@owner_buf, 0, OWNER_FILES * 64)
+    utils.initGuard(@owner_buf_guard)
+    startActors(4)                                      ' 0: H0, 1..3: the owners
+    post(0, ACT_HOLD, ASYNC_HOLD_MS, 0, 0)
+    waitDone(0, WAIT_CALL_MS)
+    waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
+    post(1, ACT_READ_ASYNC, h0, @owner_buf[0 * 64], 60)
+    post(2, ACT_READ_ASYNC, h1, @owner_buf[1 * 64], 60)
+    post(3, ACT_READ_ASYNC, h2, @owner_buf[2 * 64], 60)
+    bStarted := true
+    repeat idx from 1 to 3
+        waitDone(idx, WAIT_CALL_MS)
+        if act_result[idx] <> sd.PENDING
+            bStarted := false
+    s0 := sd.tellHandle(BAD_HANDLE)
+    s1 := sd.tellHandle(BAD_HANDLE)
+    s2 := sd.tellHandle(BAD_HANDLE)
+    bCounts := true
+    bBytes := true
+    repeat idx from 1 to 3
+        post(idx, ACT_COLLECT, 0, 0, 0)
+        waitDone(idx, WAIT_CALL_MS)
+        len := OWNER_BASE_LEN + 12 * (idx - 1)
+        pBuf := @owner_buf[(idx - 1) * 64]
+        if act_result[idx] <> len
+            bCounts := false
+        ifnot utils.verifyBufferValue(pBuf, len, OWNER_FILL + idx - 1)
+            bBytes := false
+        if BYTE[pBuf][len] <> 0
+            bBytes := false
+    post(0, ACT_COLLECT, 0, 0, 0)
+    waitDone(0, WAIT_CALL_MS)
+    sd.closeFileHandle(h0)
+    sd.closeFileHandle(h1)
+    sd.closeFileHandle(h2)
+    utils.startTest(@"Several cogs each with an async read outstanding: each collects its own count and bytes, and another cog is served")
+    utils.setCheckCountPerTest(5)
+    utils.evaluateSubBool(bStarted, @"STAGING: the three owners' startReadHandle() each returned PENDING", true)
+    utils.evaluateSubBool(bCounts, @"each owner's getResult() is its own file's length", true)
+    utils.evaluateSubBool(bBytes, @"each owner's buffer holds its own file's bytes, and nothing past them", true)
+    utils.evaluateSubBool(s0 == sd.E_INVALID_HANDLE and s1 == sd.E_INVALID_HANDLE and s2 == sd.E_INVALID_HANDLE, @"the fourth cog's three calls were served (E_INVALID_HANDLE)", true)
+    utils.evaluateSubBool(utils.checkGuard(@owner_buf_guard, @"owner_buf guard"), @"the reads stayed inside their buffers", true)
+    utils.showSubTestResults()
+
+PRI t05_UncollectedResult() | openHandle, len, t0, stopResult, ms
+' L's async read is answered and left uncollected; L collects it only 2 s later. The suite's
+' stop() does not wait for it: it returns within 1 s, and L's later getResult() still returns
+' the count. Fails if stop() waits for an uncollected result: it returns only after L
+' collects, 2 s on.
+
+    len := strsize(@asyncContent)
+    openHandle := sd.openFileRead(@asyncTestFile)
+    startActors(1)
+    post(0, ACT_READ_ASYNC, openHandle, @asyncBuf, len)
+    waitDone(0, WAIT_CALL_MS)
+    waitAnswered(act_cog[0], WAIT_QUEUE_MS)
+    post(0, ACT_COLLECT_LATER, 2_000, 0, 0)
+    t0 := getct()
+    stopResult := sd.stop()
+    ms := (getct() - t0) / (clkfreq / 1000)
+    waitDone(0, WAIT_CALL_MS + 2_000)
+    utils.startTest(@"stop() does not wait for another cog's uncollected async result, which stays collectable")
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubValue(stopResult, @"stop()", sd.SUCCESS)
+    utils.evaluateSubBool(ms < 1_000, @"stop() returned within 1 s", true)
+    utils.evaluateSubValue(act_result[0], @"L's getResult() after the stop", len)
+    utils.showSubTestResults()
+
+PRI t14_StopWithOwnAsync() | openHandle, len, readResult, stopResult, afterStopResult
+' The suite's own async read is outstanding when it calls stop(): stop() cancels it first
+' (waits for it and discards the result), so the bytes it read are in the buffer, stop()
+' returns SUCCESS, and getResult() then has nothing to collect.
+
+    len := strsize(@asyncContent)
+    openHandle := sd.openFileRead(@asyncTestFile)
+    bytefill(@asyncBuf, 0, BUF_SIZE)
+    readResult := sd.startReadHandle(openHandle, @asyncBuf, len)
+    stopResult := sd.stop()
+    afterStopResult := sd.getResult()
+    utils.startTest(@"stop() with the calling cog's own async read outstanding cancels it: the bytes moved, nothing to collect")
+    utils.setCheckCountPerTest(4)
+    utils.evaluateSubValue(readResult, @"startReadHandle()", sd.PENDING)
+    utils.evaluateSubValue(stopResult, @"stop()", sd.SUCCESS)
+    utils.evaluateSubBool(utils.bytesEqual(@asyncBuf, @asyncContent, len), @"the read's bytes are in the buffer", true)
+    utils.evaluateSubValue(afterStopResult, @"getResult() after stop()", sd.E_NO_ASYNC_OP)
+    utils.showSubTestResults()
+
+PRI t16_IsCompleteDeadWorker() | openHandle, readResult, t0, bDone, dt, resultAfterKill
+' The suite's async read is queued behind H0's hold when the worker is stopped by COGSTOP.
+' isComplete() reads TRUE within 2 ms, and getResult() returns E_NOT_MOUNTED. Fails if
+' isComplete() ignores liveness: it stays FALSE.
+
+    openHandle := sd.openFileRead(@asyncTestFile)
+    startActors(1)
+    post(0, ACT_HOLD, LONG_HOLD_MS, 0, 0)
+    waitDone(0, WAIT_CALL_MS)
+    waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
+    readResult := sd.startReadHandle(openHandle, @asyncBuf, 16)
+    waitQueued(cogid(), WAIT_QUEUE_MS)
+    killWorker()
+    t0 := getct()
+    repeat
+        bDone := sd.isComplete()
+        dt := getct() - t0
+        if bDone or dt >= clkfreq / 100
+            quit
+    resultAfterKill := sd.getResult()
+    post(0, ACT_COLLECT, 0, 0, 0)
+    waitDone(0, WAIT_CALL_MS)
+    utils.startTest(@"isComplete() reads TRUE within 2 ms once the worker has stopped, and getResult() returns E_NOT_MOUNTED")
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubValue(readResult, @"startReadHandle()", sd.PENDING)
+    utils.evaluateSubBool(bDone and dt < clkfreq / 500, @"isComplete() TRUE within 2 ms of the COGSTOP", true)
+    utils.evaluateSubValue(resultAfterKill, @"getResult()", sd.E_NOT_MOUNTED)
+    utils.showSubTestResults()
+
+PRI writeOwnerFiles() : bOk | idx, pPath, len, createdHandle
+' The owners' three files (owner i: OWNER_BASE_LEN + 12 * i bytes of OWNER_FILL + i) and the
+' refusals test's REFUSE_BYTES file of the pattern from REFUSE_SEED.
+
+    bOk := true
+    repeat idx from 0 to OWNER_FILES - 1
+        pPath := (idx == 0) ? @ownerFile0 : (idx == 1) ? @ownerFile1 : @ownerFile2
+        len := OWNER_BASE_LEN + 12 * idx
+        utils.fillBufferWithValue(@owner_buf, 64, OWNER_FILL + idx)
+        sd.deleteFile(pPath)
+        createdHandle := sd.createFileNew(pPath)
+        if createdHandle < 0
+            return false
+        if sd.writeHandle(createdHandle, @owner_buf, len) <> len
+            bOk := false
+        if sd.closeFileHandle(createdHandle) <> sd.SUCCESS
+            bOk := false
+    utils.fillBufferWithPattern(@refuse_buf, REFUSE_BYTES, REFUSE_SEED)
+    sd.deleteFile(@refuseFile)
+    createdHandle := sd.createFileNew(@refuseFile)
+    if createdHandle < 0
+        return false
+    if sd.writeHandle(createdHandle, @refuse_buf, REFUSE_BYTES) <> REFUSE_BYTES
+        bOk := false
+    if sd.closeFileHandle(createdHandle) <> sd.SUCCESS
+        bOk := false
+
+PRI actorRefusals(idx) : startResult | handle, pBuf, readCount, me, pq, t0, bInFlight
+' The refused-calls sequence on its own cog: start the async read (queued behind a hold), make
+' the three calls; wait until the read is being served and make them again; wait until it is
+' answered, let the idle worker sweep for 5 ms, and make them a third time; then collect it.
+' The calls' results go to refuse_res, the collected count to act_aux.
+'
+' @param idx - The caller's slot (p0 the handle, p1 the buffer, p2 the count)
+' @returns startResult - The startReadHandle() result
+' @local me - This cog's id
+' @local pq - The worker's arrival-queue block
+' @local bInFlight - The slot's state
+
+    handle := act_p0[idx]
+    pBuf := act_p1[idx]
+    readCount := act_p2[idx]
+    me := cogid()
+    pq := sd.workerQueue()
+    startResult := sd.startReadHandle(handle, pBuf, readCount)
+    refuseThree(handle, 0)
+    t0 := getct()
+    repeat until LONG[pq][2] == me and LONG[pq][3] == sd.CMD_READ_H
+        if (getct() - t0) >= clkfreq / 1000 * WAIT_CALL_MS
+            quit
+    refuseThree(handle, 3)
+    if LONG[pq][2] == me and LONG[pq][3] == sd.CMD_READ_H
+        refuse_served := true                           ' still in service after the three calls
+    t0 := getct()
+    repeat
+        bInFlight, _, _ := sd.debugCogSlotState(me)
+        if not bInFlight or (getct() - t0) >= clkfreq / 1000 * WAIT_CALL_MS
+            quit
+    pauseMs(5)                                          ' the idle worker sweeps about once a millisecond
+    refuseThree(handle, 6)
+    act_aux[idx] := sd.getResult()
+
+PRI refuseThree(handle, base)
+' The three calls the owner of an async read must be refused: readHandle(), fileSizeHandle()
+' and readSectorsRaw(), each into its own scratch.
+
+    refuse_res[base] := sd.readHandle(handle, @refuse_scratch, 4)
+    refuse_res[base + 1] := sd.fileSizeHandle(handle)
+    refuse_res[base + 2] := sd.readSectorsRaw(0, 1, @refuse_scratch)
+
+' ---- The per-cog async group's callers ----
+
+PRI actor(idx) | cmd
+' A helper caller. It waits for an action in its slot, makes the driver call, and records the
+' result and the GETCT() before and after. It prints nothing.
+'
+' @param idx - Its slot
+' @local cmd - The action taken
+
+    repeat
+        repeat
+            cmd := act_cmd[idx]
+        until cmd <> ACT_NONE
+        act_cmd[idx] := ACT_NONE
+        if cmd == ACT_QUIT
+            act_seq[idx]++
+            return
+        act_t0[idx] := getct()
+        act_result[idx] := actorCall(idx, cmd)
+        act_t1[idx] := getct()
+        act_seq[idx]++
+
+PRI actorCall(idx, cmd) : callResult
+' The driver call for one action.
+
+    case cmd
+        ACT_HOLD:           callResult := sd.startTestHold(act_p0[idx])
+        ACT_COLLECT:        callResult := sd.getResult()
+        ACT_TELL:           callResult := sd.tellHandle(BAD_HANDLE)
+        ACT_READ_ASYNC:     callResult := sd.startReadHandle(act_p0[idx], act_p1[idx], act_p2[idx])
+        ACT_READ:           callResult := sd.readHandle(act_p0[idx], act_p1[idx], act_p2[idx])
+        ACT_COLLECT_LATER:
+            pauseMs(act_p0[idx])
+            callResult := sd.getResult()
+        ACT_REFUSALS:       callResult := actorRefusals(idx)
+        other:              callResult := NO_RESULT
+
+PRI prepActorStacks() | idx
+' Fill each caller's stack with the measurement sentinel and write its guard long, at the stride
+' utils.workerStack() and utils.reportWorkerStacks() use.
+
+    repeat idx from 0 to ACTOR_COUNT - 1
+        stk.prepStackForCheck(utils.workerStack(@act_stacks, idx, ACTOR_STACK_LONGS), ACTOR_STACK_LONGS)
+
+PRI startActors(callerCount) : bOk | idx, cog
+' Start callers 0 .. callerCount-1, caller idx on cog ACTOR_FIRST_COG + idx, each behind
+' cogFreeForLaunch().
+
+    bOk := true
+    repeat idx from 0 to callerCount - 1
+        cog := ACTOR_FIRST_COG + idx
+        act_cog[idx] := -1
+        act_cmd[idx] := ACT_NONE
+        act_posted[idx] := -1
+        act_seq[idx] := 0
+        act_result[idx] := NO_RESULT
+        if utils.cogFreeForLaunch(cog, @"async test caller")
+            act_cog[idx] := cogspin(cog, actor(idx), utils.workerStack(@act_stacks, idx, ACTOR_STACK_LONGS))
+        if act_cog[idx] < 0
+            bOk := false
+
+PRI post(idx, cmd, p0, p1, p2)
+' Post an action to caller idx.
+
+    act_p0[idx] := p0
+    act_p1[idx] := p1
+    act_p2[idx] := p2
+    act_aux[idx] := 0
+    act_result[idx] := NO_RESULT
+    act_posted[idx] := act_seq[idx]
+    act_cmd[idx] := cmd
+
+PRI waitDone(idx, ms) : bDone | t0, elapsed
+' Wait until caller idx has finished its last action, at most ms, counted one millisecond at a
+' time so any length is exact.
+
+    t0 := getct()
+    repeat while act_seq[idx] == act_posted[idx]
+        if (getct() - t0) >= clkfreq / 1000
+            t0 += clkfreq / 1000
+            if ++elapsed >= ms
+                return false
+    bDone := true
+
+PRI endOwnSlotTest() : bOk | idx, cog, wkCog
+' Leave the driver as the next test needs it: every caller stopped (one still inside a driver
+' call is released first by stopping the worker, so its wait answers itself), the session
+' stopped and a new one mounted.
+'
+' @returns bOk - FALSE when the mount failed (a scored setup failure)
+
+    repeat idx from 0 to ACTOR_COUNT - 1
+        cog := act_cog[idx]
+        if cog >= 0
+            if cogchk(cog)
+                ifnot waitDone(idx, WAIT_CALL_MS)
+                    wkCog := workerCog()
+                    if wkCog >= 0
+                        cogstop(wkCog)
+                    waitDone(idx, WAIT_CALL_MS)
+                act_posted[idx] := act_seq[idx]
+                act_cmd[idx] := ACT_QUIT
+                ifnot waitCogStopped(cog, 100)
+                    cogstop(cog)
+            act_cog[idx] := -1
+    sd.testFlagsClear()
+    sd.stop()
+    bOk := utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: mount again after the async-slot test")
+
+PRI workerCog() : wkCog
+' The published worker's cog, or -1.
+
+    _, _, _, wkCog := sd.debugQueueState()
+
+PRI killWorker() : wkCog
+' Stop the published worker with COGSTOP, so every wait on it answers itself.
+
+    wkCog := workerCog()
+    if wkCog >= 0
+        cogstop(wkCog)
+
+PRI ringCount(cog) : count | entryCount, idx
+' How many entries cog has in the arrival queue.
+
+    entryCount := sd.debugQueueEntries(@q_entries)
+    repeat idx from 0 to 7
+        if idx < entryCount and q_entries[idx] == cog
+            count++
+
+PRI waitQueued(cog, ms) : bOk | t0
+' Wait until cog has an entry in the arrival queue, at most ms.
+
+    t0 := getct()
+    repeat until ringCount(cog) > 0
+        if (getct() - t0) >= clkfreq / 1000 * ms
+            return false
+    bOk := true
+
+PRI waitServing(cog, cmd, ms) : bOk | t0, pq
+' Wait until the worker is serving cog's command cmd, at most ms.
+
+    pq := sd.workerQueue()
+    t0 := getct()
+    repeat until LONG[pq][2] == cog and LONG[pq][3] == cmd
+        if (getct() - t0) >= clkfreq / 1000 * ms
+            return false
+    bOk := true
+
+PRI waitAnswered(cog, ms) : bOk | t0, bInFlight
+' Wait until cog's slot is answered (not in flight), at most ms.
+
+    t0 := getct()
+    repeat
+        bInFlight, _, _ := sd.debugCogSlotState(cog)
+        if not bInFlight
+            return true
+        if (getct() - t0) >= clkfreq / 1000 * ms
+            return false
+
+PRI waitCogStopped(cog, ms) : bOk | t0
+' Wait until cog reads stopped, at most ms.
+
+    t0 := getct()
+    repeat while cogchk(cog)
+        if (getct() - t0) >= clkfreq / 1000 * ms
+            return false
+    bOk := true
+
+PRI pauseMs(ms) | t0
+' Pause ms, counted in GETCT() differences.
+
+    t0 := getct()
+    repeat until (getct() - t0) >= clkfreq / 1000 * ms
 
 con { license }
 
