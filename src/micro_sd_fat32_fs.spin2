@@ -505,12 +505,12 @@ CON ' error codes
   E_WRITE_REJECTED         = -5                                               ' Card rejected write operation
   E_CARD_BUSY              = -6                                               ' Card busy
   E_IO_ERROR               = -7                                               ' General I/O error during read/write
-  E_NO_CARD                = -8                                               ' No card detected in slot (MISO idle during CMD0 probe)
-  E_CARD_WEDGED            = -11                                              ' RESERVED, NOT CURRENTLY PRODUCED. Means: card PRESENT but no longer answering; only a power cycle clears it, and any volume on it may be inconsistent. Nothing returns it until presence can be detected soundly
+  E_NO_CARD                = -8                                               ' The card did not answer CMD0 and this driver session has no history of it answering and then going busy mid-write: an empty socket reads this way, and so does a card that has stopped answering for another reason
+  E_CARD_WEDGED            = -11                                              ' Returned INSTEAD of E_NO_CARD by mount() and initCardOnly() (and of the E_BAD_RESPONSE a CMD0 answered with anything but idle gets), and INSTEAD of E_TIMEOUT or E_BAD_RESPONSE by a read or write whose card gave no usable answer, in one state: a write ended with the card still busy past its timeout, and the card has not answered CMD0 with idle or completed a sector transfer since. The remedy is to POWER CYCLE the card (not to reseat it); treat the volume as possibly inconsistent and check it. Read from the driver's own session history, never from a pin level, so a card REMOVED during a write reads the same, and the remedy, power, is the same. The spec does not name this state: the card behaves as an Inactive card does (it ignores CMD0, the only software reset), and Physical Layer 4.2.1 and 6.4.1.5 (SD-bus-mode statements, applied by analogy: SPI mode has no CMD15) give a power cycle as the only way to a card in that condition. stop() ends the history
   E_BAD_PIN_CONFIG         = -9                                               ' A pin above 63, or SPI pins too far apart (SCK must be within +/-3 of MOSI and MISO)
   E_NOT_SUPPORTED          = -10                                              ' The card was ASKED and would not do it -- it refused the command, or took it and then misbehaved. Distinct from E_BAD_RESPONSE, which means the card answered WRONGLY rather than declined
   E_NOT_MOUNTED            = -20                                              ' Filesystem not mounted
-  E_INIT_FAILED            = -21                                              ' RESERVED, NOT CURRENTLY PRODUCED. Meant: card initialization failed, generically. Nothing returns it: initCard() records a SPECIFIC cause in last_init_error (E_NO_CARD, E_BAD_RESPONSE or E_TIMEOUT) and mount()/initCardOnly() return that instead. The specific causes replace it -- see DOCs/Reference/CARD-PRESENCE-DETECTION.md. The code and its meaning stand; do not document it as a possible return
+  E_INIT_FAILED            = -21                                              ' RESERVED, NOT CURRENTLY PRODUCED. Meant: card initialization failed, generically. Nothing returns it: initCard() records a SPECIFIC cause in last_init_error (E_NO_CARD, E_CARD_WEDGED, E_BAD_RESPONSE or E_TIMEOUT) and mount()/initCardOnly() return that instead. The specific causes replace it -- see DOCs/Reference/CARD-PRESENCE-DETECTION.md. The code and its meaning stand; do not document it as a possible return
   E_NOT_FAT32              = -22                                              ' Card not formatted as FAT32
   E_BAD_SECTOR_SIZE        = -23                                              ' Sector size not 512 bytes
   E_BAD_FSINFO             = -24                                              ' FSInfo sector signatures invalid (free-space hint cannot be updated)
@@ -811,7 +811,7 @@ CON ' targeted fault-injection modes [SD_INCLUDE_TEST_HOOKS]
   TF_STICKY            = %100                                                 ' Modifier: keep failing until cleared (default is one-shot)
 
 CON ' test-hook bookkeeping [SD_INCLUDE_TEST_HOOKS]
-  TEST_QUIET_LONGS     = 14                                                   ' Longs quietTestHooks() sets aside while the driver reads or writes FAT[1] for itself
+  TEST_QUIET_LONGS     = 15                                                ' Longs quietTestHooks() sets aside while the driver reads or writes FAT[1] for itself
 #endif
 
 CON ' Multi-file handle configuration
@@ -1444,8 +1444,16 @@ DAT  ' ---- Singleton Control ----
         cmd_crc_on                              BYTE    FALSE                    ' TRUE while CMD59(1) is in force -- the card is checking the CRC-7 on every frame we send AND the CRC-16 on every block we write. initCard() leaves it TRUE on a card that proved enforcement (enableCrcByDefault)
         cmd_crc_probe                           BYTE    CRCP_NOT_RUN             ' What probeCommandCrc() established about THIS card (CRCP_* codes)
         card_answered                           BYTE    FALSE                    ' TRUE from the first CMD0 reply of an init until stop() hands the card back: the card may be out of idle, so stop() sends it CMD0. start() and initCard() clear it
+        ' THE WEDGE HISTORY, owned by the worker and read from nowhere else. It is the driver's own
+        ' record of this session, never a pin level (an empty socket and a wedged card read alike
+        ' on MISO). start() clears the first two, so a session begins with no history. A write needs
+        ' a successful init in the session before it can happen at all, so "a card answered" is not
+        ' a separate term: a write that ends busy past its timeout is itself that history.
+        card_wedged                             BYTE    FALSE                    ' TRUE from a write that ended with the card busy past its timeout until CMD0 is answered idle or a sector transfer completes (and a new session starts clear)
+        card_no_answer                          BYTE    FALSE                    ' TRUE when the card gave no usable answer during the running command: an R1, start token or data response timed out, or the line was held low ($00) where a start token, data error token or data response was awaited (none of them can be $00). The worker clears it as each command starts (and the idle flush as each handle starts) and reads it as the command ends; a streamer expiry, a CRC refusal or a real error token never sets it
+        write_busy_expired                      BYTE    FALSE                  ' TRUE when a busy wait ran out; every write clears it on entry and reads it on exit, so a wait that is not a write's (the erase, stop()) is never taken for one
 #ifdef SD_INCLUDE_DEBUG
-        cmd13_pre_capture                       BYTE    0[7]                     ' MISO bytes received DURING CMD13 command transmission (full-duplex)
+        cmd13_pre_capture                      BYTE    0[7]                     ' MISO bytes received DURING CMD13 command transmission (full-duplex)
 #endif
         cmd13_capture                           BYTE    0[8]                     ' Raw bytes post-command: NCR gap $FFs, R1, STATUS, extra bytes
         cmd13_capture_len                       BYTE    0                        ' Bytes captured through R1 (R1's index + 1), or all that were captured when R1 came after byte 8 or never: at most 8
@@ -2112,6 +2120,15 @@ DAT  ' ---- Singleton Control ----
         ' delivers every transition. Touches nothing in the timeout path itself, so a bound
         ' that is inverted, dead, or never read still fails the test. One-shot.
         test_force_streamer_stall               LONG    0                        ' Flag: stall the next burst's streamer NCO, read or write (0 = disarmed)
+        ' Makes the next N busy waits read busy and run out at once: the card, healthy and idle in
+        ' fact, is reported as still programming past the write ceiling. The one way to reach a
+        ' write's busy timeout without a card that wedges. Counted down per wait.
+        test_force_busy_timeout                 LONG    0                        ' Busy waits still to be forced to time out (0 = disarmed)
+        ' Makes every command time out for its R1 at once, with the frame unsent: the card is
+        ' gone as far as the driver can tell. Sticky until clearTestErrors(), so a test that
+        ' wants the card back releases it. Not set aside by quietTestHooks(): a card that
+        ' has gone is gone for the driver's own transfers too.
+        test_force_no_answer                    LONG    0                        ' Mode: 0 = the card answers, 1 = no command is answered, 2 = the line is held low ($00 for every R1 and single-block start token)
         ' The transfer-level arming above, set aside while the driver reads or writes FAT[1]
         ' for itself (quietTestHooks()), so an armed fault lands on the transfer it was armed
         ' for and the call counters count only the operation's own transfers.
@@ -2401,7 +2418,9 @@ PUB start(_cs, _mosi, _miso, _sck) : workerCogId | bAlive, bStopped, gotCog, t0,
   serving_cog := NO_COG
   serving_cmd := CMD_NONE
   card_answered := FALSE                                ' a new worker has not spoken to the card
-  sec_in_buf := -1                                      ' buf holds no tagged sector: a stopped worker may have left it half written
+  card_wedged := FALSE                                  ' a session begins with no history: an empty socket at power-up is never called wedged
+  write_busy_expired := FALSE
+  sec_in_buf := -1                                     ' buf holds no tagged sector: a stopped worker may have left it half written
 #ifdef SD_INCLUDE_SPEED
   hs_reselect_target := 0                               ' a switch-back a stopped worker owed is not owed by this one
 #endif
@@ -2728,20 +2747,47 @@ PUB mount(_cs, _mosi, _miso, _sck) : status | data
 '' called, or an earlier mount set the default) keeps it running: unmount() and mount() do not
 '' change the date. stop() ends the session and its clock (see setDate()).
 ''
-'' *** KNOWN LIMITATION: a card that is PRESENT but has stopped answering reports
-'' E_NO_CARD (-8), the same as an empty socket. *** The two are not currently
-'' distinguishable. A card that goes busy mid-write and wedges walks
-'' -6 -> -3 -> -8, and only a power cycle clears it; if that happens, treat any volume
-'' on the card as POSSIBLY INCONSISTENT, because the write that caused it did not land.
+'' *** E_CARD_WEDGED (-11): A CARD THAT WENT BUSY MID-WRITE AND HAS NOT ANSWERED SINCE. ***
+'' A card that goes busy mid-write and never releases walks -6 (E_CARD_BUSY) -> -3 -> -8, and
+'' on a socket with no power control only a power cycle clears it. The driver recognizes that
+'' from its own session history, never from a pin level: a write ended with the card still busy
+'' past its timeout (a write is only possible after a mount() or initCardOnly() succeeded in
+'' the session), and the card has not answered CMD0 with idle, or completed a sector transfer,
+'' since. In that state a mount() that would have returned E_NO_CARD (the card silent), or
+'' E_BAD_RESPONSE (a CMD0 reply that was not idle), returns E_CARD_WEDGED, and so does
+'' initCardOnly(). So does a read or write (a raw sector call, or any call whose status would
+'' be E_TIMEOUT or E_BAD_RESPONSE) whose card gave no usable answer -- no R1, start token or
+'' data response, or the line held low where one was awaited, which is how the first read after
+'' the busy timeout meets a card still programming. It returns E_CARD_WEDGED instead, while the
+'' state stands, and error() agrees. A read or write that fails any other way, or a streamer
+'' expiry, keeps its own code, and so does readSectorsRaw() when the line is held low (it
+'' reports E_IO_ERROR). A file handle's handleError() follows the same rule.
+'' The state clears when CMD0 is answered idle or a sector transfer completes, and nothing else
+'' clears it: the retries and re-inits the driver makes on its own do not. stop() ends it: a
+'' new session starts with no history.
 ''
-'' E_CARD_WEDGED (-11) is reserved for that state and is not yet returned: a detection for
-'' it must not report an EMPTY socket as a wedged card, and none does that soundly yet.
+'' WHAT TO DO: POWER CYCLE THE CARD (not reseat it), then treat the volume as POSSIBLY
+'' INCONSISTENT and check it (the fsck utility), because the write that caused it did not land. A card
+'' REMOVED during a write produces the same report, and the remedy, power, is the same.
+''
+'' THE SPECIFICATION DOES NOT NAME THIS STATE. SD Physical Layer Simplified Specification 9.10
+'' 4.2.1 says CMD0 sets a card to Idle State regardless of its current state, except that "Cards
+'' in Inactive State are not affected by this command"; 6.4.1.5 says "Power cycle is also needed
+'' for accessing cards that are already in Inactive State". Both are SD-bus-mode statements
+'' (Inactive State is entered by CMD15, which SPI mode does not have), applied here by
+'' analogy. The wedged card behaves as an Inactive card does: it ignores CMD0, the only
+'' software reset the driver has, and its re-init and retries do not clear it. So the
+'' specification's only remaining reset is a power cycle. That is our reading of what was
+'' measured, and nothing stronger is claimed.
+''
+'' A mount with no such history is unchanged: a silent card at power-up, with no write behind
+'' it, still returns E_NO_CARD, so an empty socket is never called wedged.
 '' @param _cs - Chip select pin number
 '' @param _mosi - Master Out Slave In pin number
 '' @param _miso - Master In Slave Out pin number
 '' @param _sck - Serial clock pin number
 '' @returns status - SUCCESS (0) on success, and when a volume is already mounted on these
-''                   pins; negative error code on failure (E_NO_CARD, E_NOT_FAT32,
+''                   pins; negative error code on failure (E_NO_CARD, E_CARD_WEDGED, E_NOT_FAT32,
 ''                   E_BAD_SECTOR_SIZE, E_BAD_PIN_CONFIG, ...), including start()'s
 ''                   E_NO_LOCK (-64), E_NO_COG (-65) and E_DRIVER_BUSY (-66) when the
 ''                   worker is not running
@@ -5212,20 +5258,44 @@ PUB initCardOnly(_cs, _mosi, _miso, _sck) : status
 '' already in RAW mode, initCardOnly() returns SUCCESS and sends nothing to the card: the card
 '' keeps the state the first call left it in.
 ''
-'' *** KNOWN LIMITATION: a card that is PRESENT but has stopped answering reports
-'' E_NO_CARD (-8), the same as an empty socket. *** The two are not currently
-'' distinguishable. A card that goes busy mid-write and wedges walks
-'' -6 -> -3 -> -8, and only a power cycle clears it; if that happens, treat any volume
-'' on the card as POSSIBLY INCONSISTENT, because the write that caused it did not land.
+'' *** E_CARD_WEDGED (-11): A CARD THAT WENT BUSY MID-WRITE AND HAS NOT ANSWERED SINCE. ***
+'' A card that goes busy mid-write and never releases walks -6 (E_CARD_BUSY) -> -3 -> -8, and
+'' on a socket with no power control only a power cycle clears it. The driver recognizes that
+'' from its own session history, never from a pin level: a write ended with the card still
+'' busy past its timeout (a write is only possible after a mount() or initCardOnly() succeeded
+'' in the session), and the card has not answered CMD0 with idle, or completed a sector
+'' transfer, since. In that state an initCardOnly() that would have returned E_NO_CARD (the
+'' card silent), or E_BAD_RESPONSE (a CMD0 reply that was not idle), returns E_CARD_WEDGED, and
+'' so does mount(). So does a read or write whose card gave no usable answer, instead of
+'' E_TIMEOUT or E_BAD_RESPONSE, while the state stands (see mount()).
+'' The state clears when CMD0 is answered idle or a sector transfer completes, and nothing else
+'' clears it: the re-inits the driver makes on its own do not. stop() ends it: a new session
+'' starts with no history.
 ''
-'' E_CARD_WEDGED (-11) is reserved for that state and is not yet returned: a detection for
-'' it must not report an EMPTY socket as a wedged card, and none does that soundly yet.
+'' WHAT TO DO: POWER CYCLE THE CARD (not reseat it), then treat the volume as POSSIBLY
+'' INCONSISTENT and check it (the fsck utility), because the write that caused it did not
+'' land. A card REMOVED during a write produces the same report, and the remedy, power, is the
+'' same.
+''
+'' THE SPECIFICATION DOES NOT NAME THIS STATE. SD Physical Layer Simplified Specification 9.10
+'' 4.2.1 says CMD0 sets a card to Idle State regardless of its current state, except that "Cards
+'' in Inactive State are not affected by this command"; 6.4.1.5 says "Power cycle is also needed
+'' for accessing cards that are already in Inactive State". Both are SD-bus-mode statements
+'' (Inactive State is entered by CMD15, which SPI mode does not have), applied here by
+'' analogy. The wedged card behaves as an Inactive card does: it ignores CMD0, the only
+'' software reset the driver has, and its re-init and retries do not clear it. So the
+'' specification's only remaining reset is a power cycle. That is our reading of what was
+'' measured, and nothing stronger is claimed.
+''
+'' An init with no such history is unchanged: a silent card at power-up, with no write behind
+'' it, still returns E_NO_CARD, so an empty socket is never called wedged.
 '' @param _cs - Chip select pin number
 '' @param _mosi - Master Out Slave In pin number
 '' @param _miso - Master In Slave Out pin number
 '' @param _sck - Serial clock pin number
 '' @returns status - SUCCESS (0) on success, negative error code on failure.
 ''                   The card failure codes actually produced are E_NO_CARD (-8),
+''                   E_CARD_WEDGED (-11),
 ''                   E_BAD_RESPONSE (-3) and E_TIMEOUT (-1) -- initCard() records the
 ''                   specific cause in last_init_error and this returns that. Before
 ''                   the card is touched it can also return E_BAD_PIN_CONFIG (-9) for
@@ -7956,6 +8026,35 @@ PUB clearTestErrors()
   test_force_fc_fat_sector := -1
   test_force_short_clock := 0
   test_force_streamer_stall := 0
+  test_force_busy_timeout := 0
+  test_force_no_answer := 0
+
+PUB setTestForceBusyTimeout(count)
+'' TEST HOOK: make the next `count` busy waits run out at once, as if the card were still
+'' programming past the write ceiling. The wait reads one busy byte and its deadline is
+'' already past, so it takes the driver's own timeout branch and nothing else is simulated:
+'' what a write does with a busy timeout is what the test sees.
+''
+'' The card itself is healthy and finishes by itself, so a test that wants a card that has
+'' STOPPED answering as well pairs this with setTestForceNoAnswer(). The writes the driver
+'' makes for FAT[1] on its own account (the session's mark) are not counted against `count`.
+''
+'' @param count - busy waits to time out (0 disarms)
+
+  test_force_busy_timeout := count #> 0
+
+PUB setTestForceNoAnswer(mode)
+'' TEST HOOK: from now until cleared, the card gives no usable answer. clearTestErrors()
+'' releases it.
+''   Mode 1 (or TRUE): a silent card. Each command's frame is not sent and its R1 wait ends at
+''   once as a timeout, the outcome of a card that has gone as far as the driver can tell.
+''   Mode 2: a card holding its line low. Each command's frame is not sent and its R1 reads
+''   $00; the start-token wait of a single-block read reads $00 too. That is the $00 a card still
+''   programming gives, and it is no start token, error token or data response.
+''
+'' @param mode - 1 (or TRUE) silent, 2 held low, 0 (or FALSE) to let the card answer again
+
+  test_force_no_answer := (mode == 2) ? 2 : ((mode <> 0) ? 1 : 0)
 
 CON ' ---- Request-protocol and lifecycle test hooks [SD_INCLUDE_TEST_HOOKS] ----
   TEST_FLAG_WAIT_MS        = 2_000                                            ' Longest a hook waits on a flag; an expiry is counted
@@ -9180,6 +9279,7 @@ PRI fs_worker(aliveLock, sess) | head, t0, bMine, caller, cur_cmd, wr_status, sl
     wk_req := LONG[@cog_req][caller]
     wk_status := SUCCESS
     wk_data := 0
+    card_no_answer := FALSE                                                        ' this command has heard nothing from the card yet
     ifnot COGCHK(caller)                                                        ' checked after the copy
       answer(caller, E_NOT_MOUNTED, E_NOT_MOUNTED, FALSE)                       ' a caller that stopped: its command is not run
       releaseCog(caller)
@@ -9236,7 +9336,7 @@ PRI fs_worker(aliveLock, sess) | head, t0, bMine, caller, cur_cmd, wr_status, sl
         ' is closed before it is drained, the session ends (cog_id := -1) before the stopper
         ' is answered, and the stopper is answered before the alive lock is released.
         if flags & F_MOUNTED
-          wk_status := do_unmount()                                             ' the final unmount; it sets MODE_NONE
+          wk_status := wedgedStatus(do_unmount())                               ' the final unmount; it sets MODE_NONE. Mapped here, before the hand-back's own traffic can set card_no_answer, because this arm publishes below and never reaches the finalization
           if wk_status <> SUCCESS
             DEBUG[CH_API]("  [fs_worker] Final unmount FAILED: ", sdec_(wk_status))
         ' Hand the card back in its power-up CRC mode -- AFTER the unmount (its last writes
@@ -9691,6 +9791,22 @@ PRI fs_worker(aliveLock, sess) | head, t0, bMine, caller, cur_cmd, wr_status, sl
     ' is latched by setHandleError(), and one the unmount itself meets by do_unmount().
     if wk_status == E_BAD_CHAIN
       vol_corrupt := TRUE
+
+    ' A COMMAND THAT ENDS E_TIMEOUT OR E_BAD_RESPONSE WHILE THE WEDGE HISTORY STANDS AND THE
+    ' CARD GAVE NO USABLE ANSWER IS E_CARD_WEDGED (wedgedStatus() holds the rule). Finalized
+    ' here for every command that publishes through this point, so no timeout site is edited;
+    ' CMD_STOP publishes in its own arm and applies the same rule there. All three terms are needed:
+    '   E_TIMEOUT or E_BAD_RESPONSE - the two codes a missing answer ends as; any other code is
+    '                    the card answering (a CRC refusal, a rejection) and is kept.
+    '   card_wedged    - a write ended busy past its timeout and nothing valid has come back
+    '                    since. Without it no code changes, so an unarmed session keeps every
+    '                    contract.
+    '   card_no_answer - an R1, a start token or a data response timed out, or the line was held
+    '                    low, during THIS command. A streamer expiry ends E_TIMEOUT with a card
+    '                    that answered, never sets it, and is kept as E_TIMEOUT.
+    ' The status only is replaced; the history is not touched, and a transfer that completes
+    ' still clears it where it completes.
+    wk_status := wedgedStatus(wk_status)
 
     ' DELIVER THE ENTRY TO THE CALLER'S OWN COPY, BEFORE THE CALLER IS WOKEN. A listing, an
     ' open and a create leave the entry they returned, opened or made in entry_buffer, which
@@ -10788,6 +10904,25 @@ PRI freeHandle(handle)
   h_prealloc_end[handle] := 0                           ' A slot released with a contiguous file open must not hand its reservation to the next file
 #endif
 
+PRI wedgedStatus(code) : mapped
+' The ONE rule that turns a missing answer into E_CARD_WEDGED, shared by the worker's
+' finalization of a command's status and by setHandleError(), so the two cannot drift apart.
+' E_TIMEOUT and E_BAD_RESPONSE become E_CARD_WEDGED when the wedge history stands
+' (card_wedged) and the card gave no usable answer during the running command
+' (card_no_answer: an R1, start token or data response timed out, or the line was held low
+' where one was awaited). E_BAD_RESPONSE is in the rule because a card still programming
+' holds its line low, and a read then takes the $00 for a bad token: that is the -3 between
+' the -6 and the -8 of the measured walk. Every other code, and either of these in a session
+' without the history or from a card that did answer, comes back unchanged. Reads DAT
+' only, and changes none of it.
+'
+' @param code - A status or a handle's reason
+' @returns mapped - code, or E_CARD_WEDGED
+
+  mapped := code
+  if (code == E_TIMEOUT OR code == E_BAD_RESPONSE) AND card_wedged AND card_no_answer
+    mapped := E_CARD_WEDGED
+
 PRI setHandleError(handle, code)
 ' Record the reason for a handle operation's outcome in BOTH slots that need it.
 '
@@ -10827,6 +10962,7 @@ PRI setHandleError(handle, code)
 ' @param handle - Slot of an open handle; caller has already validated it
 ' @param code - The reason: SUCCESS, or a negative error code
 
+  code := wedgedStatus(code)                            ' a read or write the silent card left unanswered reads E_CARD_WEDGED here too, as the command's own status does
   h_error[handle] := code
   if code < 0
     if h_first_error[handle] == SUCCESS
@@ -12800,8 +12936,9 @@ PRI flushHandleBuffer(handle) : status | p_buf, wr_status
       ' ONLY THE STICKY SLOT, DELIBERATELY. h_error means "how did the last read/write API
       ' call go?" and belongs to the paths that manage it; a background idle flush has no
       ' caller and must not answer that question on someone's behalf. Written inline
-      ' rather than through setHandleError() for both reasons -- and because a call here
-      ' would deepen the worst-case chain in the one place we are already short of stack.
+      ' rather than through setHandleError() for that reason: the one call made here,
+      ' wedgedStatus(), is a leaf that reads three DAT bytes, so it adds one shallow frame
+      ' where a setHandleError() would have added a deeper one in a place short of stack.
       ' *** LATCH THE CODE, NOT A SUBSTITUTE. *** Latching a literal E_IO_ERROR while
       ' `wr_status` holds what the card actually said would make closeFileHandle() report
       ' "the card failed" for a rejection (E_WRITE_REJECTED), a busy timeout (E_CARD_BUSY),
@@ -12809,7 +12946,7 @@ PRI flushHandleBuffer(handle) : status | p_buf, wr_status
       ' failed flush would read as -5 through lastFlushError() and as -7 through
       ' closeFileHandle().
       if h_first_error[handle] == SUCCESS
-        h_first_error[handle] := wr_status
+        h_first_error[handle] := wedgedStatus(wr_status)  ' a wedged card's silence is latched as E_CARD_WEDGED, as setHandleError() latches it
     else
       h_flags[handle] &= !HF_DIRTY
 
@@ -12856,7 +12993,7 @@ PRI do_sync_h(handle) : status | wr_status, rd_status
         DEBUG[CH_FILE]("  [do_sync_h] Directory read FAILED for sector ", udec_(h_dir_sector[handle]))
         status := rd_status
         if h_first_error[handle] == SUCCESS             ' Latched as the data flush latches: first failure wins, and a later retry that lands does not erase it
-          h_first_error[handle] := rd_status
+          h_first_error[handle] := wedgedStatus(rd_status)
       else
         LONG[@dir_buf + h_dir_offset[handle] + DE_FILESIZE_OFFSET] := h_size[handle]
         LONG[@dir_buf + h_dir_offset[handle] + DE_WRT_TIME_OFFSET] := date_stamp  ' Update modification timestamp
@@ -12874,7 +13011,7 @@ PRI do_sync_h(handle) : status | wr_status, rd_status
           DEBUG[CH_FILE]("  [do_sync_h] Directory write FAILED for sector ", udec_(h_dir_sector[handle]))
           status := wr_status
           if h_first_error[handle] == SUCCESS           ' Latched as the data flush latches: first failure wins, and a later retry that lands does not erase it
-            h_first_error[handle] := wr_status
+            h_first_error[handle] := wedgedStatus(wr_status)
       ' Track the directory entry's staleness in its OWN flag: re-arming
       ' HF_DIRTY here would be cancelled by any intervening buffer-evicting
       ' flush (seek, read), silently dropping the background retry.
@@ -12956,6 +13093,7 @@ PRI do_idle_flush() | idx, bAborted, status
       bAborted := true                                  ' Command arrived, abort flush
       quit
     if h_flags[idx] & (HF_DIRTY | HF_DIRSTALE)
+      card_no_answer := FALSE                           ' each handle's sync is its own exchange with the card: silence met by an earlier command or handle does not count for this one
       status := do_sync_h(idx)
       if status <> SUCCESS
         DEBUG[CH_FILE]("  [do_idle_flush] Background sync FAILED on handle ", udec_(idx), ": ", sdec_(status))
@@ -12963,6 +13101,7 @@ PRI do_idle_flush() | idx, bAborted, status
   if fifo_tail <> fifo_head
     bAborted := true                                    ' a command arrived during the last sync: the FSInfo update waits too
   if NOT bAborted
+    card_no_answer := FALSE                             ' and so is the FSInfo update
     updateFSInfo()
     ' updateFSInfo()'s FALSE also means "nothing to update", so the companion field is
     ' what says whether an attempted update actually failed.
@@ -12983,7 +13122,7 @@ PRI recordFlushError(status)
 ' @param status - Non-SUCCESS code to record
 
   if flush_error == SUCCESS
-    flush_error := status
+    flush_error := wedgedStatus(status)                 ' lastFlushError() names a wedged card as E_CARD_WEDGED, as every other report does
 
 PRI do_sync_all() : status | idx, sync_status
 ' Sync all open write handles - flushes all write handles to disk.
@@ -14498,7 +14637,7 @@ PRI do_init_card_only() : status
 ' Sets driver_mode to MODE_RAW without filesystem parsing.
 '
 ' @returns status - SUCCESS on success, else last_init_error -- the SPECIFIC cause
-'                   recorded by initCard(): E_NO_CARD, E_BAD_RESPONSE or E_TIMEOUT.
+'                   recorded by initCard(): E_NO_CARD, E_CARD_WEDGED, E_BAD_RESPONSE or E_TIMEOUT.
 '                   *** NOT E_INIT_FAILED. *** That code is reserved and unproduced;
 '                   Callers must not test for it.
 
@@ -16090,6 +16229,7 @@ PRI quietTestHooks()
   test_quiet_save[11] := test_force_dresp
   test_quiet_save[12] := test_force_dresp_skip
   test_quiet_save[13] := test_force_cmd13_count
+  test_quiet_save[14] := test_force_busy_timeout
   test_fail_sector := -1
   test_fail_mode := TF_OFF
   test_fail_write_after := 0
@@ -16102,6 +16242,7 @@ PRI quietTestHooks()
   test_force_dresp := -1
   test_force_dresp_skip := 0
   test_force_cmd13_count := 0
+  test_force_busy_timeout := 0
 
 PRI wakeTestHooks()
 ' Put back the arming quietTestHooks() set aside, call counts included, so the FAT[1]
@@ -16121,6 +16262,7 @@ PRI wakeTestHooks()
   test_force_dresp := test_quiet_save[11]
   test_force_dresp_skip := test_quiet_save[12]
   test_force_cmd13_count := test_quiet_save[13]
+  test_force_busy_timeout := test_quiet_save[14]
 #endif
 
 PRI clearCluster(cluster) : status | wr_status
@@ -17818,8 +17960,14 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
   diag_init_got_response := got_response ? 1 : 0                                '  for getLastInitProbe()
 #endif
   card_answered := got_response                                                 '  a card that answered CMD0 is one stop() must put back to idle, whether or not the rest of this init succeeds
+  ' *** ONLY AN IDLE R1 TO CMD0 CLEARS THE WEDGE, AND NOTHING ELSE IN THIS INIT DOES. *** Idle is
+  ' the one correct answer to CMD0 (7.2.1), so a card that gives it is answering. No R1, or an R1
+  ' of any other value, is the card failing to answer CMD0, and the retries above are re-inits the
+  ' driver always makes: neither is a valid answer, so neither clears the state.
+  if resp == R1_IN_IDLE
+    card_wedged := FALSE
 
-  bSuccess := true                                                              '  optimistic - set false on any failure
+  bSuccess := true                                                            '  optimistic - set false on any failure
 
   if resp <> $01
     if NOT got_response
@@ -17854,13 +18002,22 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
       ' orders of magnitude, no overlap) -- the leading candidate, NOT adopted here,
       ' because it rests on one card against one empty socket with no mechanism
       ' established, and a discriminator adopted on reasoning can measure out backwards.
+      '
+      ' THE ONE DISCRIMINATOR THIS PATH HAS IS THE SESSION'S OWN HISTORY, NOT A PIN. If this
+      ' session had a card that answered, a write then ended with that card busy past its
+      ' timeout (card_wedged), and no CMD0 has been answered idle since, the silence is that
+      ' card's and the answer is E_CARD_WEDGED. With no such history it stays E_NO_CARD, so an
+      ' empty socket at power-up is never called wedged.
       DEBUG[CH_INIT]("    [initCard] No card detected (MISO idle across all CMD0 attempts)")
       bSuccess := false
-      last_init_error := E_NO_CARD
+      last_init_error := card_wedged ? E_CARD_WEDGED : E_NO_CARD
     else
+      ' An R1 arrived and it was not idle. The measured sequence on the wedging card has this
+      ' E_BAD_RESPONSE between its busy timeout and its silence, and a reply to CMD0 that is no
+      ' answer to it is, with the history above, the same state as the silence that follows.
       DEBUG[CH_INIT]("    [initCard] Card responded but CMD0 failed: ", uhex_(resp))
       bSuccess := false
-      last_init_error := E_BAD_RESPONSE
+      last_init_error := card_wedged ? E_CARD_WEDGED : E_BAD_RESPONSE
 
   if bSuccess
     DEBUG[CH_INIT]("    [initCard] CMD0 OK - card in idle state")
@@ -18224,6 +18381,26 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms,
     test_error_count++
 #endif
   timed_out := false                                                                '  a forged reply never times out; the shared tail below reads this either way
+#ifdef SD_INCLUDE_TEST_HOOKS
+  ' TEST HOOK: a card that answers nothing. The frame is not sent, and the outcome is the
+  ' one a real R1 timeout leaves -- CS raised, the response false, cmd_r1_ms the -1 marker --
+  ' reached at once instead of after the 1 s wait. It follows the forged-R1 block, so it wins
+  ' over it; everything downstream (the post-R1 tail, the callers' cmd_r1_ms checks) runs as
+  ' for a real timeout. Mode 2 is a line held low instead: nothing is sent, and the R1 reads as
+  ' the $00 a held-low line gives (an R1 that arrived, clean), with CS left low for the
+  ' token wait that follows, which the same mode reads as $00 (see readSector()).
+  if test_force_no_answer == 1
+    bForged := true                                                                 '  nothing is sent
+    pinh(cs)
+    response := false
+    timed_out := true
+    cmd_r1_ms := -1
+    card_no_answer := TRUE                                                             '  as a real R1 timeout records it
+  elseif test_force_no_answer == 2
+    bForged := true                                                                 '  nothing is sent
+    response := 0
+    cmd_r1_ms := 0
+#endif
   ifnot bForged
     sp_transfer($40 | op,8)
     sp_transfer(parm,32)
@@ -18251,6 +18428,7 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms,
         response := false
         timed_out := true
         cmd_r1_ms := -1                                                        '  marker for timeout
+        card_no_answer := TRUE                                                         '  the card gave no R1: see the finalization in fs_worker()
         quit
 #ifdef SD_INCLUDE_DEBUG
   ' The R1 this call is about to act on, latched HERE: after the poll loop has exited (or
@@ -18498,6 +18676,10 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
             next                                                                ' the hook: this pass clocks nothing
 #endif
         rxByte := sp_transfer_8($FF)
+#ifdef SD_INCLUDE_TEST_HOOKS
+        if test_force_no_answer == 2
+          rxByte := 0                                                           ' the hook: the line is held low, as a card still programming holds it
+#endif
         loop_ctr++
         if rxByte == $FE
           quit                                                                  ' Got start token
@@ -18510,6 +18692,12 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
           else
             ' Data error token (SD spec 7.3.3.3): low 4 bits = R2 error bits.
             ' The card is telling us exactly why it could not deliver data.
+            ' *** AT LEAST ONE OF THOSE BITS IS SET IN A REAL TOKEN. *** $00 is no token: it is the
+            ' line held low, as a card still programming holds it. It is recorded as no answer
+            ' (the status stays E_BAD_RESPONSE) so that, with the wedge history, the call reads
+            ' E_CARD_WEDGED; without the history nothing changes.
+            if rxByte == 0
+              card_no_answer := TRUE
             DEBUG[CH_SECTOR]("  [readSector] DATA ERROR TOKEN ", uhex_byte_(rxByte), " - error=", udec_(rxByte & 1), " ccErr=", udec_((rxByte >> 1) & 1), " eccFail=", udec_((rxByte >> 2) & 1), " outOfRange=", udec_((rxByte >> 3) & 1))
           pinh(cs)
           status := E_BAD_RESPONSE
@@ -18519,6 +18707,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
           diag_last_token := rxByte                                               '  card stayed silent ($FF); record it rather than leaving it stale
 #endif
           DEBUG[CH_SECTOR]("  [readSector] TIMEOUT waiting for start token")
+          card_no_answer := TRUE                                                   ' no start token: the card gave no answer
           pinh(cs)
           status := E_TIMEOUT
           quit
@@ -18796,6 +18985,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
     ' valid tag on a buffer the card never filled.
     if status == 0
       LONG[p_cache] := sector
+      card_wedged := FALSE                                                      ' the card delivered a sector that passed its checks: a valid response
     else
       noteIoFailure(sector)                                                     ' after the retries: FAT[1]'s hard-error bit goes to 0 at the next FAT[1] write
   ' else: cache hit - status stays 0 (success)
@@ -19052,6 +19242,8 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
 
       ' Capture sectors actually read before CMD12/CMD13 might zero the count
       last_cmd18_sread := sectors_read
+      if sectors_read > 0
+        card_wedged := FALSE                                                    ' the card delivered sectors that passed their data CRC: a valid response (set here, past the stream, never inside it)
 
       if last_cmd23_used
         if sectors_read <> count
@@ -19451,6 +19643,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 
   ' Invalidate cache for this buffer type after write
   LONG[p_cache] := -1
+  write_busy_expired := FALSE                                                   ' this write's own busy waits are the only ones the verdict at the end may read
 
   if pastCardEnd(sector, 1)                                                     '  refused before CMD24; the tag is already cleared, since the caller may have changed the buffer
     DEBUG[CH_SECTOR]("  [writeSector] REFUSING sector ", udec_(sector), " past the card's end (", udec_(card_sector_count), " sectors)")
@@ -20110,9 +20303,18 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
   ' failure what the card holds is not known, and storeSector() reads those
   ' buffers from the card again.
   if status == SUCCESS
+    card_wedged := FALSE                                                        ' the card took the block and finished programming it: a valid response
     refreshHandleBuffers(sector, sector, p_buf)
   else
     noteIoFailure(sector)                                                       ' after the retries: FAT[1]'s hard-error bit goes to 0 at the next FAT[1] write
+    ' *** A WRITE THAT ENDED WITH THE CARD STILL BUSY PAST ITS TIMEOUT IS THE START OF THE
+    ' WEDGE HISTORY. *** The busy wait ran out at the block's own wait (E_CARD_BUSY), after a
+    ' rejected or an expired block, or on a re-send. A write is possible only in a session whose
+    ' init succeeded, so no separate "the card once answered" term is kept. Every other failure
+    ' here is the card answering, wrongly or late, and is not this state. The state is only
+    ' recorded: the status this write returns is unchanged.
+    if write_busy_expired
+      card_wedged := TRUE
 #ifdef SD_WRITE_TRACE
   wtFinish(attempt, xfi_late)                                                   ' last: CS is high and no command follows
 #endif
@@ -20236,6 +20438,7 @@ PRI reinitForResend() : status | resp, deadline, acmd41_arg, bReady
   else
     hs_mode_active := false
     cmd_crc_on := FALSE
+    card_wedged := FALSE                                ' the card answered CMD0 idle: a valid response, whatever the steps below come to
 
   ' 3. CMD8, which must come before the first ACMD41. Its echo decides the HCS bit, as in
   '    initCard(); a card that answers illegal command is a Ver 1.x card. cmd() reads the
@@ -20407,6 +20610,7 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
   last_cmd25_dresp := 0
   last_cmd25_written := 0
   last_cmd25_sector := -1
+  write_busy_expired := FALSE                                                   ' this transfer's own busy waits are the only ones the verdict below may read
 
   ' *** THE SAME METADATA-REGION FLOOR AS storeSector(), AND IT MUST BE HERE TOO. ***
   ' This method has exactly one
@@ -20753,6 +20957,16 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
 
   last_cmd25_written := sectors_written                                         ' The truth, published -- debug reports it below rather than owning it
 
+  ' The wedge history, as writeSector() keeps it: a block the card accepted and finished
+  ' programming is a valid response; a busy wait that ran out anywhere in this transfer
+  ' (a block's own, a rejected or expired block's, or the one after the $FD stop) is the
+  ' start of the history, and it is read AFTER the clear so a transfer that did both ends
+  ' in the state the card was last seen in.
+  if sectors_written > 0
+    card_wedged := FALSE
+  if write_busy_expired
+    card_wedged := TRUE
+
   ' Per-handle coherence, from that count (see refreshHandleBuffers()). The blocks it
   ' counts hold the caller's bytes, sector N at p_buffer + (N - start_sector) * 512, and
   ' every clean handle buffer tagged with one of them is given its bytes. What the card
@@ -20967,11 +21181,14 @@ PRI waitDataToken() : status | timeout, resp
     if resp <> $FF AND resp <> RX_EXPIRED                                       ' Error token (not $FF, not $FE, not an expired receive)
       last_cmd18_token := resp
       last_cmd18_result := 2                                                    ' Error token
+      if resp == 0
+        card_no_answer := TRUE                                                  ' $00 is no data error token (7.3.3.3: a real one has an error bit set): the line is held low
       DEBUG[CH_RECOVER]("  [waitDataToken] ERROR token: ", uhex_byte_(resp))
       status := E_BAD_RESPONSE
       quit
     if GETMS() - timeout > 0
       DEBUG[CH_RECOVER]("  [waitDataToken] TIMEOUT")
+      card_no_answer := TRUE                                                       ' no start token: the card gave no answer
       quit
 
 #ifdef SD_WRITE_TRACE
@@ -20997,8 +21214,10 @@ PRI waitDataResponse() : response | timeout, resp
   repeat
     resp := sp_transfer_8($FF)
     if resp <> $FF
+      if resp == 0
+        card_no_answer := TRUE                          ' $00 is no data response (7.3.3.1: xxx0sss1 ends in a 1): the line is held low
 #ifdef SD_WRITE_TRACE
-      if wt_n < WT_KEEP                                 ' the first WT_KEEP bytes that are not $FF, wherever they fall
+      if wt_n < WT_KEEP                                ' the first WT_KEEP bytes that are not $FF, wherever they fall
         LONG[trace_rec][WT_DR_ENTRY + wt_n] := resp     ' as read: an expired receive is RX_EXPIRED
         LONG[trace_rec][WT_DR_IDX + wt_n] := wt_i       ' wt_i is this byte's 0-based index
         wt_n++
@@ -21010,6 +21229,7 @@ PRI waitDataResponse() : response | timeout, resp
     ' Not a valid response format, keep polling (might be noise)
     if GETMS() - timeout > 0
       DEBUG[CH_RECOVER]("  [waitDataResponse] TIMEOUT")
+      card_no_answer := TRUE                                                       ' no data response: the card gave no answer
       quit
 #ifdef SD_WRITE_TRACE
     wt_i++
@@ -21046,6 +21266,8 @@ PRI waitBusyComplete() : status | timeout, resp, started, polls, started_ct
 ' Wait for card to finish programming - polls until MISO returns $FF (not busy).
 ' Timeout: card_write_timeout_ms, WRITE_TIMEOUT_MS (1000) for every card class.
 ' See getWriteTimeout() and parseTimeouts().
+' A timeout sets write_busy_expired; writeSector() and writeSectors() read it when they end
+' (the wedge history) and no other caller does.
 ' CRITICAL: Must keep clocking and CS LOW during busy period!
 '
 ' @returns status - 0 on success, negative error code on timeout
@@ -21115,6 +21337,13 @@ PRI waitBusyComplete() : status | timeout, resp, started, polls, started_ct
       WORD[trace_rec + (WT_BUSY_BYTES << 2)][wt_i] := resp                      ' an expired receive reads $FFFF
     wt_i++
 #endif
+#ifdef SD_INCLUDE_TEST_HOOKS
+    if test_force_busy_timeout > 0
+      test_force_busy_timeout--
+      test_error_count++
+      resp := 0                                                                 ' the hook: the card reads busy ...
+      timeout := GETMS() - 1                                                    ' ... and the ceiling is already past, so the real timeout branch below runs
+#endif
     if resp == $FF                                                              ' Card released MISO = done
       status := 0
       quit
@@ -21122,6 +21351,7 @@ PRI waitBusyComplete() : status | timeout, resp, started, polls, started_ct
 #ifdef SD_INCLUDE_HEALTH
       last_busy_timed_out := 1
 #endif
+      write_busy_expired := TRUE                                                ' a write reads this when it ends (see writeSector()); no other caller looks
       DEBUG[CH_RECOVER]("  [waitBusyComplete] TIMEOUT - card still busy")
       quit
     ' DIAGNOSTIC ABANDONMENT. Default 0 leaves this unreachable, so shipped
@@ -21131,6 +21361,7 @@ PRI waitBusyComplete() : status | timeout, resp, started, polls, started_ct
 #ifdef SD_INCLUDE_INSTRUMENT
     if busy_poll_limit > 0 and polls >= busy_poll_limit
       last_busy_timed_out := 1
+      write_busy_expired := TRUE                                                ' the abandonment is the timeout's twin, and a write reads it the same way
       DEBUG[CH_RECOVER]("  [waitBusyComplete] POLL LIMIT - abandoning at ", udec_(polls), " polls (diagnostic)")
       quit
 #endif

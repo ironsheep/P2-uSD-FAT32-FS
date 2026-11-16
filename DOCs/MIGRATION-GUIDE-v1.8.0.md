@@ -842,6 +842,43 @@ application that must know can ask. On a card whose CMD13 works it reads `SU_NON
 
 ---
 
+## 23. `E_CARD_WEDGED` (-11) is returned: a card that went busy mid-write and has not answered since
+
+Before, a card that went busy in the middle of a write and never released walked
+`E_CARD_BUSY` (-6) → `E_BAD_RESPONSE` (-3) → `E_NO_CARD` (-8) → `E_NO_CARD`, the same code an empty
+socket gives. `E_CARD_WEDGED` was defined and never returned. It is returned now, by `mount()` and
+`initCardOnly()`, **instead of** `E_NO_CARD` (and of the `E_BAD_RESPONSE` a CMD0 answered with
+anything but idle gets), in exactly one state: a write ended with the card still busy past its
+timeout (a write is only possible after a mount or `initCardOnly()` succeeded in the session), and
+the card has not answered CMD0 with idle, or completed a sector transfer, since. `error()`
+agrees. In the same state a read or write whose card gives no usable answer (no R1, start token or
+data response, or the line held low where one was awaited) returns `E_CARD_WEDGED` instead of
+`E_TIMEOUT` or `E_BAD_RESPONSE`. The first call after the busy timeout is often a read that meets
+the held-low line and would have returned `E_BAD_RESPONSE`. With no such history both codes are
+unchanged.
+
+It is read from the driver's own session history and never from a pin level, so a fresh mount
+with no such history still returns `E_NO_CARD`: an empty socket at power-up is never called wedged.
+The state clears when CMD0 is answered idle or a sector transfer completes, and `stop()` ends it.
+
+**What to do when you see it: power cycle the card (do not reseat it), then treat the volume as
+possibly inconsistent and check it with the fsck utility**, because the write that caused it did not
+land. A card removed during a write produces the same report, and the remedy, power, is the same.
+
+**What the specification says, and does not.** SD Physical Layer Simplified Specification 9.10 §4.2.1:
+CMD0 sets every card to Idle State, but "Cards in Inactive State are not affected by this
+command"; §6.4.1.5: "Power cycle is also needed for accessing cards that are already in
+Inactive State". Both are SD-bus-mode statements (Inactive State is entered by CMD15, which SPI
+mode does not have), applied here by analogy. The specification does not name this state as
+Inactive. The wedged card behaves as an Inactive card does: it ignores CMD0, the only software
+reset the driver has, and its re-init and retries do not clear it. So the specification's only
+remaining reset is a power cycle.
+
+**What to change:** code that took `E_NO_CARD` to mean "look at the socket" should, after a failed
+write, also handle `E_CARD_WEDGED` as "remove power from the card".
+
+---
+
 ## Summary: what actually breaks
 
 1. Any comparison of `readSectorsRaw()`/`writeSectorsRaw()`'s return against the requested
@@ -919,6 +956,10 @@ application that must know can ask. On a card whose CMD13 works it reads `SU_NON
     volume, a leak test, a timing of the scan): call `freeSpaceExact()`. Code that treated a
     `SUCCESS` from `writeSectorsRaw()` with a full `lastRawSectorCount()` as proof the card
     reported no fault: it can now see `E_IO_ERROR`; see section 22.
+27. Code that treated `E_NO_CARD` from `mount()` or `initCardOnly()` as "check the socket":
+    after a write that ended with the card busy past its timeout, in a session whose init had
+    succeeded, the same silence now returns `E_CARD_WEDGED`; see section 23. Power cycle the
+    card, do not reseat it.
 
 Everything else about these two methods -- their parameters, and the shape of a partial
 transfer -- is unchanged.

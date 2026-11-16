@@ -507,10 +507,10 @@ Codes are grouped in tiers so a range test tells you what kind of problem you ha
 | -5 | `E_WRITE_REJECTED` | Card rejected write operation. A single-block write the card refused for a bad CRC -- on the data block or on the write command itself -- has already been sent again (up to 3 attempts) before you see it |
 | -6 | `E_CARD_BUSY` | Card busy |
 | -7 | `E_IO_ERROR` | General I/O error during read or write |
-| -8 | `E_NO_CARD` | No card detected in slot |
+| -8 | `E_NO_CARD` | The card did not answer CMD0, and this driver session has no history of a write that ended with the card busy (see `E_CARD_WEDGED`). An empty socket reads this way; so does a card that stopped answering for any other reason |
 | -9 | `E_BAD_PIN_CONFIG` | A pin number above 63, or SPI pins too far apart |
 | -10 | `E_NOT_SUPPORTED` | The card was asked and would not do it: it refused the command, or took it and then misbehaved. Distinct from `E_BAD_RESPONSE`, which means the card answered wrongly rather than declined |
-| -11 | `E_CARD_WEDGED` | **Reserved — never produced.** Means a card that is present but no longer answering, which only a power cycle clears; any volume on it may be inconsistent. Nothing returns it until presence can be detected soundly |
+| -11 | `E_CARD_WEDGED` | A card that went busy mid-write and has not answered since. `mount()` and `initCardOnly()` return it **instead of** `E_NO_CARD` (and of the `E_BAD_RESPONSE` a CMD0 answered with anything but idle gets), and a read or write whose card gives no answer returns it instead of `E_TIMEOUT`, when this driver session had a card that answered (a mount or `initCardOnly()` succeeded), a write then ended with the card still busy past its timeout, and the card has not answered CMD0 with idle, or delivered a sector, since. **What to do: power cycle the card (not reseat it), then treat the volume as possibly inconsistent and check it (the fsck utility)**, because the write that caused it did not land. See *When a card wedges* below |
 
 ### Filesystem level (-20 … -26)
 
@@ -518,7 +518,7 @@ Codes are grouped in tiers so a range test tells you what kind of problem you ha
 |---|---|---|
 | -20 | `E_NOT_MOUNTED` | Filesystem not mounted; also any queued call made with no driver session running, such as `setDate()` before `start()` or after `stop()` (it sets nothing) |
 | -49 | `E_DIR_FULL` | Directory has no free entry slot and is at its size limit (65,536 entries), so it cannot grow. A full directory below the limit grows when a create needs room; one that needs a cluster the volume lacks returns `E_DISK_FULL`. **The path is valid** — there is simply nowhere to put the new entry. Distinct from `E_FILE_NOT_FOUND`, which means the path was not found. `setVolumeLabel()` returns it when the root has no label entry and is full at its size limit. |
-| -21 | `E_INIT_FAILED` | **Reserved — never returned.** Was the generic init failure; `mount()` and `initCardOnly()` now return the specific cause instead (`E_NO_CARD`, `E_BAD_RESPONSE`, `E_TIMEOUT`). Testing for it will never match. |
+| -21 | `E_INIT_FAILED` | **Reserved — never returned.** Was the generic init failure; `mount()` and `initCardOnly()` now return the specific cause instead (`E_NO_CARD`, `E_CARD_WEDGED`, `E_BAD_RESPONSE`, `E_TIMEOUT`). Testing for it will never match. |
 | -22 | `E_NOT_FAT32` | Card not formatted as FAT32, or the volume's boot sector describes a geometry the driver cannot mount: a FAT count other than 2, a sectors-per-cluster that is not a nonzero power of 2, **a root directory cluster that is not a cluster of the volume, or whose FAT entry is free, marked bad or links outside the volume** (a root may start at any cluster of the volume, not only 2), a total sector count larger than the MBR partition the volume sits in, or one that leaves no data cluster or describes more clusters than the FAT has cells for, or a boot sector that breaks a FAT32 rule: a reserved sector count of 0, a boot signature other than $55,$AA at bytes 510/511, a filesystem version other than 0:0, a nonzero root entry count, 16-bit total sector count or 16-bit FAT size, or `BPB_ExtFlags` bit 7 set (FAT mirroring disabled, one FAT live) |
 | -23 | `E_BAD_SECTOR_SIZE` | Sector size not 512 bytes |
 | -24 | `E_BAD_FSINFO` | FSInfo signatures invalid; the free-space hint cannot be updated |
@@ -528,6 +528,51 @@ Codes are grouped in tiers so a range test tells you what kind of problem you ha
 
 `E_BAD_CHAIN` and `E_STACK_OVERFLOW` both mean *the driver's own state is wrong*, not that
 the card failed. Treat them as reasons to stop and investigate, not to retry.
+
+#### When a card wedges (`E_CARD_WEDGED`, -11)
+
+A card that goes busy in the middle of a write and never releases walks
+`-6 E_CARD_BUSY` → `-3 E_BAD_RESPONSE` → `-8 E_NO_CARD` → `-8 …`, and on a socket with no power
+control only a power cycle clears it. That cannot be repaired from software, so the driver
+**recognizes it and says so**.
+
+- **How it is recognized.** From the driver's own session history, never from a pin level (an
+  empty socket and a wedged card read alike on the MISO line, and a pin-level detector measured
+  backwards): a write ended with the card still busy past its timeout (a write is only possible
+  after a `mount()` or `initCardOnly()` succeeded in the session), and the card has not answered
+  CMD0 with idle, or completed a sector transfer, since.
+- **What changes.** In that state `mount()` and `initCardOnly()` return `E_CARD_WEDGED` where
+  they would return `E_NO_CARD` (the card silent) or `E_BAD_RESPONSE` (a CMD0 reply that was not
+  idle). `error()` agrees. The state clears when CMD0 is answered idle or a sector transfer
+  completes, and nothing else clears it (a retry or a re-init that gets no idle answer does
+  not). `stop()` ends it: a new session starts with no history, so an empty socket at power-up
+  is never called wedged and a silent card with no write behind it is still `E_NO_CARD`.
+- **What to do.** **Power cycle the card, do not reseat it.** Then treat the volume as possibly
+  inconsistent and check it with the fsck utility, because the write that caused it did not land.
+- **A card removed during a write reads the same**, and the remedy, power, is the same.
+- **What the specification says, and does not.** SD Physical Layer Simplified Specification 9.10
+  §4.2.1: CMD0 sets a card to Idle State regardless of its current state, but "Cards in Inactive
+  State are not affected by this command". §6.4.1.5: "Power cycle is also needed for accessing
+  cards that are already in Inactive State". Both are SD-bus-mode statements (Inactive State is
+  entered by CMD15, which SPI mode does not have), applied here by analogy. The specification
+  does not name this state as Inactive. The wedged card behaves as an Inactive card does: it
+  ignores CMD0, the only software reset the driver has, and its re-init and retries do not clear
+  it. So the specification's only remaining reset is a power cycle. That is our reading of the
+  measurement, and nothing stronger is claimed.
+- **A read or write in this state.** While the state stands, a read or write whose card gives no
+  usable answer (no R1, start token or data response, or the line held low where one was awaited)
+  returns `E_CARD_WEDGED` instead of `E_TIMEOUT` or `E_BAD_RESPONSE`, and `error()` agrees. The
+  first call after the busy timeout is often a read that meets the held-low line and would have
+  returned `E_BAD_RESPONSE` (-3). Only that case changes: a session without the history keeps
+  both codes, and a failure where the card did answer (a CRC refusal, a rejected block, a real
+  error token) or a streamer expiry keeps its own code. `readSectorsRaw()` is not covered for the
+  held-low case: it reports it as `E_IO_ERROR`. A completed transfer clears the state. The same rule applies to a file handle: a `readHandle()` or `writeHandle()` the silent
+  card left unanswered latches `E_CARD_WEDGED` in `handleError()` (and in the handle's first-failure
+  record that `closeFileHandle()` reports), and a read that transferred nothing returns it. A
+  flush the driver makes on its own, the background idle flush included, records the same code
+  for `lastFlushError()` and for the handle's close.
+- **What does not start it.** A busy timeout during a read, an erase, or any command that is not
+  a write is not this state.
 
 `E_METADATA_PROTECTED` is different from both: **nothing is wrong.** The card is fine, the
 driver is fine, and the call you made is a supported one. It means only that a filesystem is

@@ -108,8 +108,8 @@ This creates a definitive electrical signal:
 
 The driver sends CMD0 up to 5 times, tracking whether any attempt received a non-timeout response. After the retry loop:
 
-- **All timeouts** (MISO never driven): `E_NO_CARD` -- no card is physically present
-- **At least one response but not $01**: `E_BAD_RESPONSE` -- card present but not initializing
+- **All timeouts** (no reply to any CMD0): `E_NO_CARD` -- the card did not answer. An empty socket reads this way, and so does a card that stopped answering for another reason. The one exception is a session with a history: if a mount or `initCardOnly()` had succeeded, a write then ended with the card still busy past its timeout, and no CMD0 has been answered idle since, the result is `E_CARD_WEDGED` (power cycle the card; see the Error Handling Guide). Presence is never read off a pin
+- **At least one response but not $01**: `E_BAD_RESPONSE` -- card present but not initializing. The wedge exception applies here too: with the busy-write history of `E_CARD_WEDGED` and no CMD0 answered idle since, this is `E_CARD_WEDGED`
 - **Got $01**: card is present and idle, initialization continues
 
 The pull-up is automatically cleared when the SPI smart pins are configured for normal operation.
@@ -1566,10 +1566,11 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `E_WRITE_REJECTED` | -5 | Card rejected write operation |
 | `E_CARD_BUSY` | -6 | Card busy timeout |
 | `E_IO_ERROR` | -7 | General I/O error |
-| `E_NO_CARD` | -8 | No card detected in slot |
+| `E_NO_CARD` | -8 | The card did not answer CMD0 and the session has no busy-write history (an empty socket reads this way) |
+| `E_CARD_WEDGED` | -11 | A card that went busy mid-write and has not answered since, recognized from the session's history, never a pin level. Power cycle the card (not reseat it) and check the volume |
 | `E_NOT_MOUNTED` | -20 | Filesystem not mounted |
 | `E_DIR_FULL` | -49 | Directory full and at its size limit (65,536 entries), so it cannot grow. The path IS valid. A full directory below the limit grows when a create needs room. |
-| `E_INIT_FAILED` | -21 | **Reserved — never returned.** Superseded by specific init causes (`E_NO_CARD`, `E_BAD_RESPONSE`, `E_TIMEOUT`). |
+| `E_INIT_FAILED` | -21 | **Reserved — never returned.** Superseded by specific init causes (`E_NO_CARD`, `E_CARD_WEDGED`, `E_BAD_RESPONSE`, `E_TIMEOUT`). |
 | `E_NOT_FAT32` | -22 | Card not formatted as FAT32, or its boot sector describes a volume the driver will not mount (see Mount Validation) |
 | `E_BAD_SECTOR_SIZE` | -23 | Sector size not 512 bytes |
 | `E_BAD_FSINFO` | -24 | FSInfo sector signatures invalid (free-space hint cannot be updated) |

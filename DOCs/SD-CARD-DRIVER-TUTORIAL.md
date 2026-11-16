@@ -1208,9 +1208,11 @@ Returns the error code from the most recent operation. Thread-safe (each cog has
 | -4 | `E_CRC_ERROR` | Data CRC mismatch |
 | -5 | `E_WRITE_REJECTED` | Card rejected write operation |
 | -6 | `E_CARD_BUSY` | Card busy |
+| -8 | `E_NO_CARD` | The card did not answer CMD0 and the session has no busy-write history (an empty socket reads this way) |
+| -11 | `E_CARD_WEDGED` | A card that went busy mid-write and has not answered since, recognized from the session's history. `mount()` and `initCardOnly()` return it instead of `E_NO_CARD`, and a read or write whose card gives no answer returns it instead of `E_TIMEOUT`. Power cycle the card (not reseat it) and check the volume |
 | -20 | `E_NOT_MOUNTED` | Filesystem not mounted |
 | -49 | `E_DIR_FULL` | Directory full and at its size limit (65,536 entries), so it cannot grow. The path IS valid. A full directory below the limit grows when a create needs room. |
-| -21 | `E_INIT_FAILED` | **Reserved — never returned.** Superseded by specific init causes (`E_NO_CARD`, `E_BAD_RESPONSE`, `E_TIMEOUT`). |
+| -21 | `E_INIT_FAILED` | **Reserved — never returned.** Superseded by specific init causes (`E_NO_CARD`, `E_CARD_WEDGED`, `E_BAD_RESPONSE`, `E_TIMEOUT`). |
 | -22 | `E_NOT_FAT32` | Card not formatted as FAT32, or its boot sector describes a volume the driver will not mount (for example a root directory cluster the volume does not have) |
 | -23 | `E_BAD_SECTOR_SIZE` | Sector size not 512 bytes |
 | -24 | `E_BAD_FSINFO` | FSInfo sector signatures invalid (free-space hint cannot be updated) |

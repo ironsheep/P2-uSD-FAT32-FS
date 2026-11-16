@@ -43,6 +43,9 @@
 ''     computed a status and then discarded it; all three now report)
 ''   - Directory Extend Reports The True Code (a create that must grow the directory
 ''     by a cluster reports the allocator's real code, not a blanket E_DISK_FULL)
+''   - A Card That Went Busy Mid-Write And Stopped Answering Is Wedged (a write's busy
+''     timeout, then silence, is E_CARD_WEDGED; the same silence is E_NO_CARD once the card
+''     has answered again and in a new session)
 ''
 '' SLOW-RUNNING: the background-flush group waits out the driver's 200ms idle window
 '' several times. Those waits are the condition under test and cannot be shortened.
@@ -280,7 +283,7 @@ PRI runSuiteBody() | status
     utils.showSubTestResults()
     suite_done := 1
 
-PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, mismatchBefore, mismatchAfter, retryBefore, retryAfter, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr, extFatSector, firstErr, closeStatus, mbReadStatus, mbCmd12R1, mbCmd12Result, mbRecoverStatus, mbWriteStatus, mbCmd25Stop, mbRecoverReadStatus, mbRecoverWriteStatus, bCrcWasOn, stallWriteStatus, stallWritten, stallFailPath, stallStop, stallCmd13Err, stallReadStatus, stallReadBack, stallCrcOn, stallDresp, freeAtStart, freeAtChain, chainHead, chainTail, freeAtDir, dirOrphan, freeAtExtend, extCluster, extNext, extCell1, extCell2, bExtMade, bExtArmed, freeCached, errCachedCount, cachedErr, exactErr, knownCount, knownErr, knownFired
+PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, mismatchBefore, mismatchAfter, retryBefore, retryAfter, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr, extFatSector, firstErr, closeStatus, mbReadStatus, mbCmd12R1, mbCmd12Result, mbRecoverStatus, mbWriteStatus, mbCmd25Stop, mbRecoverReadStatus, mbRecoverWriteStatus, bCrcWasOn, stallWriteStatus, stallWritten, stallFailPath, stallStop, stallCmd13Err, stallReadStatus, stallReadBack, stallCrcOn, stallDresp, freeAtStart, freeAtChain, chainHead, chainTail, freeAtDir, dirOrphan, freeAtExtend, extCluster, extNext, extCell1, extCell2, bExtMade, bExtArmed, freeCached, errCachedCount, cachedErr, exactErr, knownCount, knownErr, knownFired, wedgeStatus, wedgeError, wedgeHandle
 '' Main entry point for fault-injection facility regression tests
 
     debug(" ")
@@ -2044,6 +2047,217 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' Every stall and misaligned transfer of the groups above landed in spanBuffer, so its
     ' guard is the one place an overrun by any of them shows.
     utils.evaluateSubBool(utils.checkGuard(@spanBuffer_guard, @"spanBuffer guard"), @"spanBuffer guard intact after the stall and misaligned groups", true)
+    utils.showSubTestResults()
+
+    ' ======================================================================
+    ' TEST GROUP: A Card That Went Busy Mid-Write And Stopped Answering Is Wedged
+    ' ======================================================================
+    ' The driver recognizes the state from its own session history, never from a pin level:
+    ' a session whose init succeeded, then a write that ended with the card busy past its
+    ' timeout, then a card that does not answer CMD0 with idle. In that state a mount or an
+    ' initCardOnly() returns E_CARD_WEDGED where it would return E_NO_CARD (a silent card)
+    ' or E_BAD_RESPONSE (a CMD0 reply that was not idle). The card here is healthy:
+    ' setTestForceBusyTimeout() reports one busy wait as run out, and setTestForceNoAnswer()
+    ' makes every command time out for its R1 at once, with the frame unsent.
+    '
+    ' *** EVERY LIMB HAS ITS CONTROL. *** The unwedged limbs show the same silence is
+    ' E_NO_CARD when there is no write behind it: after the card has answered again, and in
+    ' a new session. A driver that said E_CARD_WEDGED for any silence would pass the first
+    ' test's wedged limbs and fail those.
+    '
+    ' Raw writes land on the scratch sector with its own baseline bytes, as everywhere in this
+    ' suite. FAT[1] is planted again by remountTrusted(), which also brings the driver back.
+    utils.startTestGroup(@"A Card That Went Busy Mid-Write And Stopped Answering Is Wedged")
+
+    utils.startTest(@"busy timeout then silence is E_CARD_WEDGED, a valid answer clears it, and silence alone is E_NO_CARD")
+    utils.setCheckCountPerTest(18)
+    sd.clearTestErrors()
+
+    ' A one-sector file, closed and then opened for reading, so the read in limb 3 has a handle
+    ' whose buffer is empty and must reach the card. Its name is removed by the suite's cleanup.
+    sd.deleteFile(@injFile)
+    utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $5A)
+    wedgeHandle := sd.createFileNew(@injFile)
+    if wedgeHandle >= 0
+        sd.writeHandle(wedgeHandle, @writeBuffer, BUFFER_SIZE)
+        sd.closeFileHandle(wedgeHandle)
+    wedgeHandle := sd.openFileRead(@injFile)
+    utils.evaluateSubBool(wedgeHandle >= 0, @"setup: the fixture file is open for reading", true)
+    sd.sync()                                                                   ' nothing left for the idle flush to write against the arming below
+
+    ' LIMB 1 -- the control write: the write path is healthy before anything is armed. The
+    ' session's volume mark was made by the fixture's writes above, and the busy-timeout arming
+    ' is set aside for the driver's own FAT[1] writes in any case, so the armed write below is
+    ' the only write the arming meets.
+    wedgeStatus := sd.writeSectorRaw(testSector, @sectorBuffer)
+    utils.evaluateSubValue(wedgeStatus, @"control: the write lands before anything is armed", sd.SUCCESS)
+
+    ' LIMB 2 -- the write that ends with the card busy past its timeout.
+    sd.setTestForceBusyTimeout(1)
+    wedgeStatus := sd.writeSectorRaw(testSector, @sectorBuffer)
+    utils.evaluateSubValue(wedgeStatus, @"armed: the write's busy wait runs out, E_CARD_BUSY", sd.E_CARD_BUSY)
+    sd.setTestForceBusyTimeout(0)
+
+    ' LIMB 3 -- and the card then answers nothing. The unmount's own writes fail against
+    ' the silent card, as they would against a wedged one; it always completes.
+    sd.setTestForceNoAnswer(TRUE)
+
+    ' The first sign of a wedge is usually a read or a write: while the history stands, a
+    ' transfer whose card gives no R1 is E_CARD_WEDGED, not E_TIMEOUT. The raw read is
+    ' not a cache hit (the armed write dropped the sector's tag).
+    wedgeStatus := sd.readSectorRaw(testSector, @readBuffer)
+    wedgeError := sd.error()
+    utils.evaluateSubValue(wedgeStatus, @"wedged: readSectorRaw() returns E_CARD_WEDGED, not E_TIMEOUT", sd.E_CARD_WEDGED)
+    utils.evaluateSubValue(wedgeError, @"wedged: error() agrees with the readSectorRaw() status", sd.E_CARD_WEDGED)
+    wedgeStatus := sd.writeSectorRaw(testSector, @sectorBuffer)
+    wedgeError := sd.error()
+    utils.evaluateSubValue(wedgeStatus, @"wedged: writeSectorRaw() returns E_CARD_WEDGED, not E_TIMEOUT", sd.E_CARD_WEDGED)
+    utils.evaluateSubValue(wedgeError, @"wedged: error() agrees with the writeSectorRaw() status", sd.E_CARD_WEDGED)
+
+    ' The file handle surface: a read that must reach the silent card reports the wedge through
+    ' the handle's own error, and through the byte count's negative return, like the call status.
+    bytesRead := sd.readHandle(wedgeHandle, @readBuffer, BUFFER_SIZE)
+    utils.evaluateSubValue(bytesRead, @"wedged: readHandle() returns E_CARD_WEDGED, nothing was read", sd.E_CARD_WEDGED)
+    utils.evaluateSubValue(sd.handleError(wedgeHandle), @"wedged: handleError() is E_CARD_WEDGED, not E_TIMEOUT", sd.E_CARD_WEDGED)
+
+    sd.unmount()
+    wedgeStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    wedgeError := sd.error()
+    utils.evaluateSubValue(wedgeStatus, @"wedged: mount() returns E_CARD_WEDGED", sd.E_CARD_WEDGED)
+    utils.evaluateSubValue(wedgeError, @"wedged: error() agrees with the mount() status", sd.E_CARD_WEDGED)
+
+    ' The driver's own retries are not an answer: a second mount is the same state.
+    wedgeStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(wedgeStatus, @"a second mount() is still E_CARD_WEDGED: re-inits clear nothing", sd.E_CARD_WEDGED)
+
+    wedgeStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    wedgeError := sd.error()
+    utils.evaluateSubValue(wedgeStatus, @"wedged: initCardOnly() returns E_CARD_WEDGED", sd.E_CARD_WEDGED)
+    utils.evaluateSubValue(wedgeError, @"wedged: error() agrees with the initCardOnly() status", sd.E_CARD_WEDGED)
+
+    ' LIMB 4 -- the E_BAD_RESPONSE on the way there. A CMD0 that was answered with an R1 that
+    ' is not idle is no answer to it, so the card is still not heard from.
+    sd.setTestForceNoAnswer(FALSE)
+    sd.setTestForceR1(sd.CMD0, $00, sd.CMD0_MAX_RETRIES)
+    wedgeStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(wedgeStatus, @"wedged: a CMD0 answered $00 is E_CARD_WEDGED, not E_BAD_RESPONSE", sd.E_CARD_WEDGED)
+
+    ' LIMB 5 -- the hooks are released and the card answers: the state clears and the init works.
+    ' initCardOnly() and not mount(), on purpose: a mount reads a sector, which clears the state
+    ' as well, and this limb is for the CMD0 answer alone.
+    sd.clearTestErrors()
+    wedgeStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(wedgeStatus, @"released: the card answers CMD0 idle and initCardOnly() succeeds", sd.SUCCESS)
+
+    ' LIMB 6 -- the falsifier of the clear. The same silence, with no write behind it since
+    ' the card answered, is an absent card again.
+    sd.unmount()                                                                ' ends the raw session: the next init runs in full
+    sd.setTestForceNoAnswer(TRUE)
+    wedgeStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    wedgeError := sd.error()
+    utils.evaluateSubValue(wedgeStatus, @"cleared: silence alone is E_NO_CARD, not E_CARD_WEDGED", sd.E_NO_CARD)
+    utils.evaluateSubValue(wedgeError, @"cleared: error() agrees with the initCardOnly() status", sd.E_NO_CARD)
+    sd.clearTestErrors()
+    utils.showSubTestResults()
+
+    utils.startTest(@"a new session has no history: stop() ends the wedge, and silence at mount is E_NO_CARD")
+    utils.setCheckCountPerTest(6)
+    utils.evaluateSubValue(remountTrusted(), @"setup: the driver is mounted again on a clean volume", sd.SUCCESS)
+    sd.sync()
+    wedgeStatus := sd.writeSectorRaw(testSector, @sectorBuffer)
+    utils.evaluateSubValue(wedgeStatus, @"control: the write lands before anything is armed", sd.SUCCESS)
+    sd.setTestForceBusyTimeout(1)
+    wedgeStatus := sd.writeSectorRaw(testSector, @sectorBuffer)
+    utils.evaluateSubValue(wedgeStatus, @"armed: the write's busy wait runs out, E_CARD_BUSY", sd.E_CARD_BUSY)
+    sd.setTestForceBusyTimeout(0)
+
+    ' The history is real in this session: the same silence reads wedged.
+    sd.setTestForceNoAnswer(TRUE)
+    sd.unmount()
+    wedgeStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(wedgeStatus, @"precondition: this session is wedged", sd.E_CARD_WEDGED)
+
+    ' The session ends, and the next begins with nothing behind it. The silence is the
+    ' same, and the write that preceded it belonged to the session that ended.
+    sd.stop()
+    wedgeStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    wedgeError := sd.error()
+    utils.evaluateSubValue(wedgeStatus, @"new session: silence at mount is E_NO_CARD, not E_CARD_WEDGED", sd.E_NO_CARD)
+    utils.evaluateSubValue(wedgeError, @"new session: error() agrees with the mount() status", sd.E_NO_CARD)
+    sd.clearTestErrors()
+    wedgeStatus := remountTrusted()                                             ' the driver and FAT[1] as the next group expects them
+    debug("  restoring remount after the wedge group returned ", sdec_(wedgeStatus))
+    utils.showSubTestResults()
+
+    ' ------------------------------------------------------------------
+    ' The guards of the rule, each made falsifiable. The first test's wedged limbs would
+    ' also pass a driver that mapped EVERY silence, or one that never cleared the state.
+    ' ------------------------------------------------------------------
+    utils.startTest(@"outside the wedge history the same silence keeps E_TIMEOUT, and a held-low line keeps E_BAD_RESPONSE")
+    utils.setCheckCountPerTest(5)
+    sd.clearTestErrors()
+    sd.sync()
+    wedgeStatus := sd.writeSectorRaw(testSector, @sectorBuffer)
+    utils.evaluateSubValue(wedgeStatus, @"control: the write lands, nothing is armed", sd.SUCCESS)
+
+    ' No write has ended busy in this session, so no card is called wedged: a read or write the
+    ' silent card leaves unanswered is E_TIMEOUT, as it always was.
+    sd.setTestForceNoAnswer(TRUE)
+    wedgeStatus := sd.readSectorRaw(testSector, @readBuffer)
+    utils.evaluateSubValue(wedgeStatus, @"no history: a silent card's read is E_TIMEOUT, not E_CARD_WEDGED", sd.E_TIMEOUT)
+    wedgeStatus := sd.writeSectorRaw(testSector, @sectorBuffer)
+    utils.evaluateSubValue(wedgeStatus, @"no history: a silent card's write is E_TIMEOUT, not E_CARD_WEDGED", sd.E_TIMEOUT)
+
+    ' ... and a line held low, which a read takes for a bad token, is E_BAD_RESPONSE.
+    sd.setTestForceNoAnswer(2)
+    wedgeStatus := sd.readSectorRaw(testSector, @readBuffer)
+    utils.evaluateSubValue(wedgeStatus, @"no history: a held-low line's read is E_BAD_RESPONSE, not E_CARD_WEDGED", sd.E_BAD_RESPONSE)
+    sd.clearTestErrors()
+    wedgeStatus := sd.readSectorRaw(testSector, @readBuffer)
+    utils.evaluateSubValue(wedgeStatus, @"released: the card reads again", sd.SUCCESS)
+    utils.showSubTestResults()
+
+    ' A raw session throughout, so that no unmount or volume mark writes to the card between the
+    ' step under test and the init that reads the state.
+    utils.startTest(@"a completed read clears the wedge, a multi-block write arms it, and a held-low line reads E_CARD_WEDGED once armed")
+    utils.setCheckCountPerTest(10)
+    sd.unmount()
+    utils.evaluateSubValue(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"setup: a raw session, no volume mounted", sd.SUCCESS)
+
+    ' (b) Armed by a single-block write, then a read the card completes: that clears it.
+    sd.setTestForceBusyTimeout(1)
+    wedgeStatus := sd.writeSectorRaw(testSector, @sectorBuffer)
+    utils.evaluateSubValue(wedgeStatus, @"armed by a single-block write: E_CARD_BUSY", sd.E_CARD_BUSY)
+    sd.setTestForceBusyTimeout(0)
+    wedgeStatus := sd.readSectorRaw(testSector, @readBuffer)
+    utils.evaluateSubValue(wedgeStatus, @"the card completes a read after the busy timeout", sd.SUCCESS)
+    sd.unmount()                                                                ' ends the raw session; no card traffic
+    sd.setTestForceNoAnswer(TRUE)
+    wedgeStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(wedgeStatus, @"a completed read cleared the state: silence is E_NO_CARD", sd.E_NO_CARD)
+    sd.clearTestErrors()
+    utils.evaluateSubValue(sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"released: a raw session again", sd.SUCCESS)
+
+    ' (c) Armed by a multi-block write instead.
+    sd.setTestForceBusyTimeout(1)
+    wedgeStatus := sd.writeSectorsRaw(testSector, 1, @sectorBuffer)
+    utils.evaluateSubValue(wedgeStatus, @"armed by a multi-block write: E_CARD_BUSY", sd.E_CARD_BUSY)
+    sd.setTestForceBusyTimeout(0)
+
+    ' (d) The line held low: what a read takes for a bad token, and what the first call after the
+    ' busy timeout of a real wedging card meets. Armed, it reads E_CARD_WEDGED.
+    sd.setTestForceNoAnswer(2)
+    wedgeStatus := sd.readSectorRaw(testSector, @readBuffer)
+    wedgeError := sd.error()
+    utils.evaluateSubValue(wedgeStatus, @"armed: a held-low line's read is E_CARD_WEDGED, not E_BAD_RESPONSE", sd.E_CARD_WEDGED)
+    utils.evaluateSubValue(wedgeError, @"armed: error() agrees with the held-low read", sd.E_CARD_WEDGED)
+
+    sd.unmount()
+    sd.setTestForceNoAnswer(TRUE)
+    wedgeStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(wedgeStatus, @"armed by the multi-block write: silent init is E_CARD_WEDGED", sd.E_CARD_WEDGED)
+    sd.clearTestErrors()
+    utils.evaluateSubValue(remountTrusted(), @"the driver and FAT[1] are back for the next group", sd.SUCCESS)
     utils.showSubTestResults()
 
     ' ======================================================================

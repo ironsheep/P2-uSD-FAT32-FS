@@ -13,6 +13,22 @@ behave alike, and high-speed mode can be left without stranding the card.
 
 ### Bug Fixes
 
+- **A card that went busy mid-write and stopped answering was reported as an empty socket.**
+  It walked `E_CARD_BUSY` → `E_BAD_RESPONSE` → `E_NO_CARD`, and a user seeing `E_NO_CARD` checks
+  the socket while the card is present and needs power removed. `E_CARD_WEDGED` (-11), defined
+  and never returned until now, is returned by `mount()` and `initCardOnly()` instead of
+  `E_NO_CARD` (and of the `E_BAD_RESPONSE` a CMD0 answered with anything but idle gets) when the
+  a write ended with the card busy past its timeout and the card has not answered CMD0 with
+  idle, or completed a sector transfer, since. It comes from the driver's own session history,
+  never from a pin level, so a mount with no such history still returns `E_NO_CARD`. A read or
+  write whose card gives no usable answer in that state (the first one often meets the held-low
+  line and would have returned `E_BAD_RESPONSE`) returns `E_CARD_WEDGED` instead of `E_TIMEOUT` or
+  `E_BAD_RESPONSE`. Power cycle the card (not reseat it) and check the volume. A card
+  removed during a write reads the same. The specification does not name this state: the card
+  behaves as an Inactive card does (it ignores CMD0), and §4.2.1 and §6.4.1.5 of the Physical Layer
+  Simplified Specification 9.10, which are SD-bus-mode statements (Inactive State is entered by
+  CMD15, which SPI mode does not have) applied here by analogy, give a power cycle as the only
+  way to reach such a card.
 - **A card with no data CRC could mount at a clock rate nothing had validated.** The SCK
   ceiling probe, which runs only on such cards, left SCK at the unprobed target when its
   reference read found no start token, and at the last rate it had just rejected when every
