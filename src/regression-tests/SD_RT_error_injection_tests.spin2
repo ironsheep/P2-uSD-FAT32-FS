@@ -2102,6 +2102,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     wedgeStatus := sd.writeSectorRaw(testSector, @sectorBuffer)
     utils.evaluateSubValue(wedgeStatus, @"armed: the write's busy wait runs out, E_CARD_BUSY", sd.E_CARD_BUSY)
     sd.setTestForceBusyTimeout(0)
+    letCardFinishProgramming()
 
     ' LIMB 3 -- and the card then answers nothing. The unmount's own writes fail against
     ' the silent card, as they would against a wedged one; it always completes.
@@ -2175,6 +2176,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     wedgeStatus := sd.writeSectorRaw(testSector, @sectorBuffer)
     utils.evaluateSubValue(wedgeStatus, @"armed: the write's busy wait runs out, E_CARD_BUSY", sd.E_CARD_BUSY)
     sd.setTestForceBusyTimeout(0)
+    letCardFinishProgramming()
 
     ' The history is real in this session: the same silence reads wedged.
     sd.setTestForceNoAnswer(TRUE)
@@ -2234,8 +2236,9 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     wedgeStatus := sd.writeSectorRaw(testSector, @sectorBuffer)
     utils.evaluateSubValue(wedgeStatus, @"armed by a single-block write: E_CARD_BUSY", sd.E_CARD_BUSY)
     sd.setTestForceBusyTimeout(0)
+    letCardFinishProgramming()
     wedgeStatus := sd.readSectorRaw(testSector, @readBuffer)
-    utils.evaluateSubValue(wedgeStatus, @"the card completes a read after the busy timeout", sd.SUCCESS)
+    utils.evaluateSubValue(wedgeStatus, @"the card completes a read once it has finished programming", sd.SUCCESS)
     sd.unmount()                                                                ' ends the raw session; no card traffic
     sd.setTestForceNoAnswer(TRUE)
     wedgeStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
@@ -2248,6 +2251,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     wedgeStatus := sd.writeSectorsRaw(testSector, 1, @sectorBuffer)
     utils.evaluateSubValue(wedgeStatus, @"armed by a multi-block write: E_CARD_BUSY", sd.E_CARD_BUSY)
     sd.setTestForceBusyTimeout(0)
+    letCardFinishProgramming()
 
     ' (d) The line held low: what a read takes for a bad token, and what the first call after the
     ' busy timeout of a real wedging card meets. Armed, it reads E_CARD_WEDGED.
@@ -2393,6 +2397,17 @@ PRI restoreFatFlags(fatCopy, value) : status | sector
   if status == sd.SUCCESS
     long[@fatScratch + sd.FAT1_CELL_OFFSET] := value
     status := sd.writeSectorRaw(sector, @fatScratch)
+
+PRI letCardFinishProgramming()
+' setTestForceBusyTimeout() ends the driver's busy wait at once, but the card is healthy and is
+' still programming the write the wait was cut short on. That card holds its data line low, and
+' a command sent then meets a busy card, not the state under test. So after every forced busy
+' timeout the card is given the driver's own write ceiling, the longest a write may take, to
+' finish. No command is sent in the meantime: every later step then meets a card that has
+' finished, and only the hooks decide what the driver sees. This sets up the scenario; it does
+' not wait out anything the driver does.
+
+    waitms(sd.WRITE_TIMEOUT_MS)
 
 PRI remountTrusted() : status | statusPlant, statusMount
 ' Unmount and mount again so that the new session's free count is the card's own. An injected

@@ -885,9 +885,12 @@ SUITES+=(
     # every suite below would then be testing against a surface that does not hold.
     "SD_RT_v180_contract_tests.spin2:120"
     "SD_RT_error_handling_tests.spin2:120"
-    # 4 freeSpace() scans, a full two-FAT compare and ~25 remounts: 64-81 s measured on the
-    # 8 GB and 64 GB cards
-    "SD_RT_error_injection_tests.spin2:180"
+    # Whole-FAT scans (freeSpaceExact() and the free-count tests), a full two-FAT compare
+    # (12.5 s measured) and ~25 remounts. On the 8 GB at 8 sectors per cluster (1.9M clusters)
+    # the suite reached its next-to-last test at 176 s, 164 s of it in the six tests that scan
+    # the FAT, and the wedge tests now add ~4 s of programming time: about 200 s, and 600 s is
+    # 3x that
+    "SD_RT_error_injection_tests.spin2:600"
     "SD_RT_recovery_tests.spin2:120"
     # Fault injection against the three chain-safety guards, each provoked through its
     # real code path with a paired disarmed control. Layer 4 because a guard that does

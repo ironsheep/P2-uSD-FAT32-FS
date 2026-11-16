@@ -18,12 +18,13 @@
 ''   - driverVersion() and driverVersionString() report the release this suite names
 ''   - null() and compiledFeatures() are pure, and compiledFeatures() names exactly the features
 ''     this build compiled
-''   - start() refuses every clause of a bad pin geometry, a lock pool with no free lock and a
+''   - start() refuses every clause of a bad pin geometry, a lock pool with no free lock or with
+''     only one (giving that one back), and a
 ''     chip with no free cog, each with its own code, and launches no worker; a data pin exactly
 ''     3 from SCK, on either side, is accepted, and one 4 from it is refused
-''   - start() from a stopped driver launches the worker on its mapped cog and takes one lock;
+''   - start() from a stopped driver launches the worker on its mapped cog and takes two locks;
 ''     start() on a running driver returns the worker's cog without checking the pins again
-''   - stop() with nothing started returns SUCCESS; stop() halts the worker, gives back its lock
+''   - stop() with nothing started returns SUCCESS; stop() halts the worker, gives back its locks
 ''     and clears the driver's state, so the next initCardOnly() starts a new worker; stop() of a
 ''     raw session returns SUCCESS and not the result of the CMD59(0) that hands the card back,
 ''     and when the card takes that CMD59(0), commandCRCChecking() reads FALSE afterwards
@@ -327,6 +328,7 @@ PRI runTests() | vMajor, vMinor, vPatch, status
     startBadPins()
     startReachBoundaryAccepted()
     startNoLock()
+    startOneLockFree()
     startNoCog()
     stopNothingStarted()
 
@@ -486,9 +488,40 @@ PRI startNoLock() | armErr, held, status, errCode
     utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is running (0 = stopped)", 0)
     utils.showSubTestResults()
 
+PRI startOneLockFree() | armErr, held, freeBefore, freeAfter, status, errCode
+' One test: with exactly one hardware lock free, start() takes it, cannot take its second,
+' returns E_NO_LOCK, ERROR() says the same, and the lock it took is given back: one lock is free
+' after the refusal, as before it, and no worker is launched. A refused start() first leaves
+' E_BAD_PIN_CONFIG in ERROR(), and that is checked, so the E_NO_LOCK read afterwards was written
+' by this call. A start() that launched one anyway is stopped, and the locks are given back,
+' before anything is scored.
+
+    utils.startTest(@"start() returns E_NO_LOCK with one lock free, gives that lock back, and launches no worker")
+    utils.setCheckCountPerTest(6)
+    sd.start(FREE_CS, FREE_FAR, FREE_MISO, FREE_SCK)
+    armErr := sd.ERROR()
+    held := holdAllLocks()
+    if held > 0
+        held--
+        lockret(heldLocks[held])                        ' leave exactly one lock free
+    freeBefore := countFreeLocks()
+    status := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    errCode := sd.ERROR()
+    freeAfter := countFreeLocks()
+    if status >= 0
+        sd.stop()
+    releaseLocks(held)
+    utils.evaluateSubValue(armErr, @"a refused start() left E_BAD_PIN_CONFIG in ERROR() (precondition)", sd.E_BAD_PIN_CONFIG)
+    utils.evaluateSubValue(freeBefore, @"exactly one lock was free at the call (precondition)", 1)
+    utils.evaluateSubValue(status, @"start() with one lock free", sd.E_NO_LOCK)
+    utils.evaluateSubValue(errCode, @"ERROR() after it", sd.E_NO_LOCK)
+    utils.evaluateSubValue(freeAfter, @"free locks after the refusal: the lock it took was given back", freeBefore)
+    utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is running (0 = stopped)", 0)
+    utils.showSubTestResults()
+
 PRI startNoCog() | armErr, occupied, freeBefore, freeAfter, status, errCode, bAllBusy, cogNum
 ' One test: with every cog occupied, start() returns E_NO_COG, ERROR() says the same, and the
-' lock it took is given back: as many locks are free after the refusal as before it. A refused
+' locks it took are given back: as many locks are free after the refusal as before it. A refused
 ' start() first leaves E_BAD_PIN_CONFIG in ERROR(), and that is checked, so the E_NO_COG read
 ' afterwards was written by this call. A start() that launched a worker anyway is stopped, and
 ' the occupiers are stopped, before anything is scored.
@@ -514,7 +547,7 @@ PRI startNoCog() | armErr, occupied, freeBefore, freeAfter, status, errCode, bAl
     utils.evaluateSubBool(bAllBusy, @"every cog was running at the call (precondition)", true)
     utils.evaluateSubValue(status, @"start() with no cog free", sd.E_NO_COG)
     utils.evaluateSubValue(errCode, @"ERROR() after it", sd.E_NO_COG)
-    utils.evaluateSubValue(freeAfter, @"free locks after the refusal: the lock was given back", freeBefore)
+    utils.evaluateSubValue(freeAfter, @"free locks after the refusal: the locks were given back", freeBefore)
     utils.showSubTestResults()
 
 PRI stopNothingStarted() | setupErr, status
@@ -534,7 +567,7 @@ PRI stopNothingStarted() | setupErr, status
 
 PRI startFromStopped() | setupErr, freeBefore, freeAfter, workerCog, errCode, status
 ' One test: start() from a stopped driver with good pins launches the worker on the cog the map
-' gives it, returns that cog, writes SUCCESS to ERROR() and takes exactly one lock. A refused
+' gives it, returns that cog, writes SUCCESS to ERROR() and takes exactly two locks. A refused
 ' start() first leaves E_BAD_PIN_CONFIG in ERROR(), and that is checked. The worker is stopped
 ' afterwards, as cleanup.
 '
@@ -545,7 +578,7 @@ PRI startFromStopped() | setupErr, freeBefore, freeAfter, workerCog, errCode, st
 ' @local workerCog - start()'s return
 ' @local errCode - ERROR() straight after it
 
-    utils.startTest(@"start() from a stopped driver launches the worker on its mapped cog, takes one lock and writes SUCCESS")
+    utils.startTest(@"start() from a stopped driver launches the worker on its mapped cog, takes two locks and writes SUCCESS")
     utils.setCheckCountPerTest(5)
     sd.start(FREE_CS, FREE_FAR, FREE_MISO, FREE_SCK)
     setupErr := sd.ERROR()
@@ -558,7 +591,7 @@ PRI startFromStopped() | setupErr, freeBefore, freeAfter, workerCog, errCode, st
     utils.evaluateSubValue(workerCog, @"start(): the worker's cog", utils.COG_WORKER)
     utils.evaluateSubValue(errCode, @"ERROR() after it", sd.SUCCESS)
     utils.evaluateSubBool(cogchk(utils.COG_WORKER) <> 0, @"the worker's cog is running", true)
-    utils.evaluateSubValue(freeAfter, @"free locks after start(): one fewer than before", freeBefore - 1)
+    utils.evaluateSubValue(freeAfter, @"free locks after start(): two fewer than before", freeBefore - 2)
     utils.showSubTestResults()
     status := sd.stop()
     utils.requireSetup(status == sd.SUCCESS AND cogchk(utils.COG_WORKER) == 0, @"CLEANUP: stop() the worker start() launched")
@@ -583,18 +616,18 @@ PRI startWhileRunning() | setupErr, workerCog
 
 PRI stopReleases() | freeRunning, status
 ' One test: stop() on a raw session returns SUCCESS, halts the worker's cog, gives back its
-' lock (one more lock is free than while it ran), and leaves no worker, so a raw read and the
+' two locks (two more locks are free than while it ran), and leaves no worker, so a raw read and the
 ' card-size query refuse, as before any start. Before the card-size query a refused start()
 ' leaves E_BAD_PIN_CONFIG in ERROR(), and that is checked, so the E_NOT_MOUNTED read after the
 ' query was written by it and not left by the raw read.
 
-    utils.startTest(@"stop() halts the worker, gives back its lock and leaves no worker to ask")
+    utils.startTest(@"stop() halts the worker, gives back its locks and leaves no worker to ask")
     utils.setCheckCountPerTest(7)
     freeRunning := countFreeLocks()
     status := sd.stop()
     utils.evaluateSubValue(status, @"stop() of a raw session", sd.SUCCESS)
     utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is running (0 = stopped)", 0)
-    utils.evaluateSubValue(countFreeLocks(), @"free locks after stop(): one more than while it ran", freeRunning + 1)
+    utils.evaluateSubValue(countFreeLocks(), @"free locks after stop(): two more than while it ran", freeRunning + 2)
     utils.initGuard(@sectorBuffer_guard)
     utils.evaluateSubValue(sd.readSectorRaw(0, @sectorBuffer), @"readSectorRaw() after stop()", sd.E_NOT_MOUNTED)
     utils.checkGuard(@sectorBuffer_guard, @"sectorBuffer guard")
