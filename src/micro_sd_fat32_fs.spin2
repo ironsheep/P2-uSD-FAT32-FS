@@ -427,11 +427,13 @@ CON ' command codes for worker cog
   CMD_TEST_HOLD            = 91                                               ' TEST: Hold the worker: param0=milliseconds, counted in GETCT() differences
   CMD_TEST_SELF_POST       = 92                                               ' TEST: The worker calls its own API: param0=0 calls tellHandle(0), 1 calls driverReady()
   CMD_TEST_LONG_SCAN       = 93                                               ' TEST: Repeat the free-space FAT scan until param0 milliseconds have passed, returns data0=the last scan's free count
+  CMD_TEST_CLOCK           = 95                                               ' TEST: The clock now, as the worker computes it (debugClockState()): param0=hub address of four longs for the rate, day, second of the day and clocks past it; accepted in every mode
 #endif
 
   CMD_SET_CMD_CRC          = 52                                               ' Send CMD59 (CRC_ON_OFF): param0=1 turns the card's CRC checking on (command CRC-7 AND write-data CRC-16), 0 turns it off
   CMD_STOP                 = 89                                               ' The orderly stop (stop() only): final unmount, CRC restore, card hand-back, the queue closed and drained, the session ended; accepted in every mode
   CMD_SET_DATE             = 90                                               ' Set the clock (setDate() only): param0=days since 1980-01-01, param1=seconds of the day, param2=the caller's GETCT() at its call; accepted in every mode
+  CMD_GET_DATE             = 94                                               ' Read the clock (getDate() only): returns data0=the packed FAT stamp of the instant the worker serves it, the mount default when the session has no date; accepted in every mode
 
   CMD_READ_SECTOR_RAW      = 20                                               ' Raw single sector read: param0=sector, param1=buffer ptr (infrastructure - used across multiple feature flags)
 
@@ -957,17 +959,6 @@ CON ' ---- MBR/VBR Structure Constants ----
   MAX_FAT_DAY            = 46_750                                             ' Days from 1980-01-01 to 2107-12-31, the last day a FAT timestamp holds: the clock stops there
   DATE_DEFAULT_STAMP     = $3A3B_3800                                         ' 2009-01-27 07:00:00 as a packed FAT stamp: the clock outside a session, and in one no date has been set in
   TB_CHAIN_CLOCKS        = $4000_0000                                         ' A quarter of a lower-long wrap (3.36 s at 320 MHz): the worker reads the counter again once this many clocks have passed since its last reading, at every dispatch and, before the clock settles, at the card commands, the blocks of a multi-block transfer and each millisecond of a test hold
-  CLK_REC_LONGS          = 10                                                 ' Longs of the clock record a reader copies: clk_active .. tb_settled
-  REC_ACTIVE             = 0                                                  ' Clock record index: clk_active
-  REC_DAY                = 1                                                  ' Clock record index: clk_day
-  REC_SOD                = 2                                                  ' Clock record index: clk_sod
-  REC_FRAC               = 3                                                  ' Clock record index: clk_frac
-  REC_HZ                 = 4                                                  ' Clock record index: clk_hz
-  REC_A_LO               = 5                                                  ' Clock record index: clk_a_lo
-  REC_A_HI               = 6                                                  ' Clock record index: clk_a_hi
-  REC_TB_LO              = 7                                                  ' Clock record index: tb_lo
-  REC_TB_HI              = 8                                                  ' Clock record index: tb_hi
-  REC_SETTLED            = 9                                                  ' Clock record index: tb_settled
   EXT_BOOT_SIGNATURE     = $29                                                ' BS_BootSig value that says BS_VolID, BS_VolLab and BS_FilSysType are present
 
 CON ' FSInfo sector signatures
@@ -1203,7 +1194,7 @@ CON ' Card initialization timing
   ' The per-cog request protocol and the driver's lifecycle
   STOP_SERVED              = 1                                                ' CMD_STOP's data result for the stop() whose command ran
   STOP_DRAINED             = 2                                                ' CMD_STOP's data result for a stop() queued behind the one that ran
-  STACK_LAUNCHING          = 8                                                ' stack_cog while start() launches a worker: not a cog id
+  STACK_LAUNCHING          = 8                                                ' stack_cog while start() launches a worker, and after a launch whose worker never showed: not a cog id
   WAIT_SLICE_SHIFT         = 10                                               ' A waiting caller checks the worker every clkfreq >> 10 clocks (about 1 ms)
   WAIT_MIN_CLOCKS          = 1_000                                            ' The shortest timed attention wait, far above the few clocks between its GETCT and its WAITATN
   WORKER_GRACE_MS          = 500                                              ' How long a new worker waits to take its alive lock and to be published
@@ -1506,7 +1497,7 @@ DAT  ' ---- Singleton Control ----
         alive_lock                              LONG    -1                       ' This session's alive lock: held by the worker for its whole life, so it reads held exactly while a worker runs
         drv_session                             LONG    0                        ' Session number (0..255): start() advances it before it writes the two lock numbers
         worker_done                             LONG    0                        ' The session number of the last worker that finished: its last shared write
-        stack_cog                               LONG    -1                       ' The cog last launched on cog_stack, STACK_LAUNCHING while a launch is under way, or -1 once that cog has been seen stopped
+        stack_cog                               LONG    -1                       ' The cog last launched on cog_stack, STACK_LAUNCHING while a launch is under way (and after one whose worker never showed, until stackFree() clears it), or -1 once that cog has been seen stopped
 
         ' THE ARRIVAL QUEUE: a ring of cog ids in the order the cogs asked. fifo_head through
         ' serving_cmd are four contiguous longs in this order, the block workerQueue() names.
@@ -1638,14 +1629,12 @@ DAT  ' ---- Singleton Control ----
         ' 1980-01-01, the seconds of that day and a sub-second phase in clocks), the worker's
         ' true 64-bit counter at that instant, and the clkfreq then. The time at any instant is
         ' the anchor's date plus the clocks since the anchor, at that rate (clockAt()), computed
-        ' by whoever needs it: the worker for a directory entry's stamp, the calling cog for
-        ' getDate(). The record below is written by the worker only, between the two halves of
-        ' the sequence count clk_seq (odd while it is being written), so a reader on another cog
-        ' copies it whole between two equal even reads. A recovery of a session whose worker has
-        ' stopped is the one other writer: it clears clk_active.
+        ' on the worker, at the instant it is needed: a directory entry's stamp, and the answer to
+        ' getDate(), which is a request like any other. The worker is the only cog that writes
+        ' this state and the only one that computes a time from it. A test build's debug getters
+        ' read some of it as plain reads (debugClockBase(), debugClockAnchor()).
                                                 ALIGNL
-        clk_seq                                 LONG    0                        ' Even while the record is whole, odd while the worker writes it
-        clk_active                              LONG    FALSE                    ' TRUE once this session has a date, from setDate() or the mount default
+        clk_active                              LONG    FALSE                    ' TRUE once this session has a date, from setDate() or the mount default; tbStart() clears it when a session begins
         clk_day                                 LONG    0                        ' The anchor's day number: days since 1980-01-01 (0 .. MAX_FAT_DAY)
         clk_sod                                 LONG    0                        ' The anchor's seconds of that day (0 .. 86_399)
         clk_frac                                LONG    0                        ' Clocks past the anchor's whole second at the anchor instant (0 .. clk_hz - 1)
@@ -1653,7 +1642,7 @@ DAT  ' ---- Singleton Control ----
         clk_a_lo                                LONG    0                        ' The worker's 64-bit counter at the anchor instant, lower long ...
         clk_a_hi                                LONG    0                        ' ... and upper long (the true frame after settle, the start's frame before it)
         tb_lo                                   LONG    0                        ' The worker's last reading of the counter, made true, lower long ...
-        tb_hi                                   LONG    0                        ' ... and upper long, published at every reading
+        tb_hi                                   LONG    0                        ' ... and upper long, written at every reading
         tb_settled                              LONG    FALSE                    ' TRUE once the worker has taken its first honest reading
         tb_hi0                                  LONG    0                        ' The worker's raw upper long at its start: it is settled at the first reading whose upper long differs
         clk_date_day                            LONG    -1                       ' The day clk_date_hi was built for; -1 forces the calendar walk
@@ -2320,7 +2309,7 @@ PUB driverVersionString() : p_version
 
   p_version := @str_driver_version
 
-PUB start(_cs, _mosi, _miso, _sck) : workerCogId | bAlive, bStopped, gotCog, t0, sess, lq, la, sLo, sHi
+PUB start(_cs, _mosi, _miso, _sck) : workerCogId | bAlive, bStopped, gotCog, wCog, t0, sess, lq, la, sLo, sHi
 '' Start worker cog (singleton) - initialize SD card driver and launch dedicated worker cog.
 ''
 '' ON A DRIVER ALREADY RUNNING, start() STARTS NOTHING AND IGNORES THE PINS PASSED. It returns
@@ -2350,6 +2339,16 @@ PUB start(_cs, _mosi, _miso, _sck) : workerCogId | bAlive, bStopped, gotCog, t0,
 '' another program starts on the driver's worker cog after that worker was stopped some other
 '' way than stop(), the next start() or stop() can take up to 0.7 s longer.
 ''
+'' THE COG RETURNED IS THE ONE THE WORKER REPORTS RUNNING ON. The worker is started on the lowest
+'' free cog, and its first act names its own cog; start() returns that cog once the worker holds
+'' its alive lock, not the value the launch itself returned. With every cog running, start()
+'' returns E_NO_COG at once and launches nothing. If the launched worker has not named its cog
+'' and taken the alive lock within HANDSHAKE_MS (100 ms), start() returns E_NO_COG: a worker
+'' that named its cog is stopped, and one that never showed is not stopped (no cog is known to
+'' be it) and leaves by itself if it starts later, so the next start() may wait up to
+'' ALIVE_DROP_MS (700 ms) for cog_stack to come free. That case needs another program to take
+'' the last free cog between this call's check and its launch.
+''
 '' @param _cs - Chip select pin number
 '' @param _mosi - Master Out Slave In pin number
 '' @param _miso - Master In Slave Out pin number
@@ -2362,7 +2361,8 @@ PUB start(_cs, _mosi, _miso, _sck) : workerCogId | bAlive, bStopped, gotCog, t0,
 ''   On a driver already running, always the running worker's cog
 '' @local bAlive - aliveHeld() as read before cog_id: a worker holds the alive lock
 '' @local bStopped - TRUE once this call has recovered a session whose worker was stopped some other way
-'' @local gotCog - COGSPIN()'s result, stored in cog_id only when it is a cog
+'' @local gotCog - COGSPIN()'s result: printed when it differs from the worker's own cog, never stored or acted on
+'' @local wCog - The worker's own cog, as its first act wrote it into stack_cog
 '' @local t0 - GETCT() at the start of a bounded wait
 '' @local sess - The new session's number
 '' @local lq - The new queue lock, stored in queue_lock only once both locks are allocated
@@ -2482,43 +2482,70 @@ PUB start(_cs, _mosi, _miso, _sck) : workerCogId | bAlive, bStopped, gotCog, t0,
   stack_prepped := 1
 #endif
 
-  ' Launch worker cog. A refused COGSPIN(NEWCOG, ...) also returns a value with bit 31
-  ' set rather than -1, so the test is the sign, made on a local: cog_id never holds the
-  ' failure value and stays -1, which every other method reads as "not started".
+  ' NO COG FREE IS REFUSED HERE, AT ONCE, AND NOTHING IS LAUNCHED. With all eight cogs
+  ' running a launch can only be refused, so the answer needs no launch and no wait. A cog
+  ' started by another program between this test and the launch is the one case left to the
+  ' handshake below, which then ends in E_NO_COG after HANDSHAKE_MS.
+  ifnot anyCogFree()
+    returnPair(TRUE)                                    ' no worker was launched
+    DEBUG[CH_API]("  [start] FAIL: Could not start worker cog")
+    return set_error(E_NO_COG)                          ' The locks were fine -- there was no cog free. Different condition, different remedy.
+
+  ' THE WORKER'S COG IS TAKEN FROM THE WORKER, NEVER FROM COGSPIN()'S RETURN. Its identity
+  ' rests on what the worker itself writes and holds, so it does not depend on the launch's
+  ' return being right, of either sign: the return names no cog to publish, and a negative one
+  ' is not taken to prove that nothing was started. What names the worker is the worker itself:
+  '   - its first act is stack_cog := COGID(). stack_cog holds STACK_LAUNCHING from the line
+  '     below until then, and stackFree() above has shown that no earlier worker still runs on
+  '     cog_stack, so a cog id in stack_cog now was written by this launch's worker;
+  '   - its next act is to take this session's alive lock, la, and LOCKCHK names the holder's
+  '     cog in bits 3:0. This start() never holds la, so its LOCKCHK only reads.
+  ' The handshake passes when the two agree: la held, by the cog stack_cog names. That cog is
+  ' published, whatever the launch returned.
   stack_cog := STACK_LAUNCHING                          ' a launch is under way; the worker writes its own id first
   sLo, sHi := ct64()                                    ' this cog's 64-bit reading, immediately before the launch: the worker takes the larger of it and its own
 #ifdef SD_INCLUDE_TEST_HOOKS
   if test_start_stale
-    sHi -= test_start_stale                             ' simulated erratum E3 on this cog: the upper long reads that many wraps behind, once
+    sHi -= test_start_stale                             ' simulated erratum E3 on this cog: the upper long reads that many wraps behind, once (see testStartStale() for its precondition)
     test_start_stale := 0
 #endif
   gotCog := cogspin(NEWCOG, fs_worker(la, sess, sLo, sHi), @cog_stack)
-  if gotCog < 0
-    stack_cog := -1                                     ' no worker was launched
-    returnPair(TRUE)
-    DEBUG[CH_API]("  [start] FAIL: Could not start worker cog")
-    return set_error(E_NO_COG)                          ' The locks were fine -- there was no cog free. Different condition, different remedy.
 
-  ' The handshake: the worker takes its alive lock as its first act. This start() reads its
-  ' own number from its local, and never holds it, so its LOCKCHK only reads.
+  ' The handshake, bounded by HANDSHAKE_MS for a return of either sign. On the timeout only a
+  ' cog that stack_cog names is stopped: the worker of this launch, still inside its bounded
+  ' take. A cog named only by the return is never stopped, as it may be another program's.
+  ' With no worker seen, nothing is stopped and stack_cog is left at STACK_LAUNCHING: a worker
+  ' that starts later still finds its pair returned (alive_lock changed) and leaves by itself,
+  ' and the next stackFree() waits for its first act, and then for it to stop, before cog_stack
+  ' is used again (up to ALIVE_DROP_MS when no worker ever shows).
   t0 := GETCT()
-  repeat until LOCKCHK(la) == (LOCK_HELD | gotCog)
+  repeat
+    wCog := stack_cog
+    if wCog +< STACK_LAUNCHING                          ' a cog id, 0-7: never STACK_LAUNCHING (8), never -1
+      if LOCKCHK(la) == (LOCK_HELD | wCog)
+        quit                                            ' the worker holds its alive lock
     if (GETCT() - t0) >= clkfreq / 1000 * HANDSHAKE_MS
-      COGSTOP(gotCog)                                   ' its own worker, still inside its bounded take
-      stack_cog := -1                                   ' that cog is stopped: COGSTOP is immediate
+      wCog := stack_cog                                 ' read again: a worker that has written it since is stopped too
+      if wCog +< STACK_LAUNCHING
+        if LOCKCHK(la) == (LOCK_HELD | wCog)
+          quit                                          ' it took its lock in the instant since the last test: a healthy worker, published below
+        COGSTOP(wCog)                                   ' this launch's worker, named by its own first act
+        stack_cog := -1                                 ' that cog is stopped: COGSTOP is immediate
       returnPair(TRUE)
-      DEBUG[CH_API]("  [start] FAIL: the worker cog did not start")
+      DEBUG[CH_API]("  [start] FAIL: the worker cog did not start (COGSPIN returned ", sdec_(gotCog), ")")
       return set_error(E_NO_COG)
+  if gotCog <> wCog
+    DEBUG[CH_API]("  [start] COGSPIN returned ", sdec_(gotCog), "; the worker runs on cog ", udec_(wCog))
 #ifdef SD_INCLUDE_TEST_HOOKS
   testPause(test_start_pause_launch_ms)
   if test_start_orphan
-    workerCogId := gotCog                               ' unpublished: the worker leaves by itself
+    workerCogId := wCog                                 ' unpublished: the worker leaves by itself
     set_error(SUCCESS)
     return
-  lockLog(LK_ST_PUB, gotCog)
+  lockLog(LK_ST_PUB, wCog)
   test_pub_seen := 1
 #endif
-  cog_id := gotCog                                      ' publish last: the worker touches nothing until it is named here
+  cog_id := wCog                                        ' publish last: the worker touches nothing until it is named here
   DEBUG[CH_API]("  [start] Worker cog ", udec_(cog_id), " started, locks ", udec_(lq), " and ", udec_(la))
   workerCogId := cog_id
   set_error(SUCCESS)                                    ' write-on-exit: start() never reaches send_command()
@@ -4112,27 +4139,41 @@ PUB setDate(year, month, day, hour, minute, second) : status | ctRef
   ctRef := GETCT()                                      ' the counter's lower long
   status, _ := send_command(CMD_SET_DATE, dateToDay(year, month, day), hour * 3_600 + minute * 60 + second, ctRef)
 
-PUB getDate() : year, month, day, hour, minute, second | stamp
+PUB getDate() : year, month, day, hour, minute, second | status, stamp
 '' Get the driver's clock: the date and time the next new or changed file is stamped with.
 ''
-'' Outside a driver session (before the first start(), and after stop()), and inside one
-'' before mount() or setDate(), it returns the mount default, 2009-01-27 07:00:00. It
-'' computes the time of its own instant on the calling cog, from the clock record the worker
-'' publishes, so it never waits for the worker and is exact during a long command too, and each
-'' stamp a command writes carries the instant it was written. The six values always belong to
-'' one instant. One case is not exact: if the worker dies before its clock has settled (in the
-'' first counter wrap of a session), getDate() reads one counter wrap (13.4 s at 320 MHz) short
-'' for each wrap since its last reading, until the next stop() or start() ends the session.
+'' IT IS A QUEUED REQUEST, SERVED BY THE WORKER LIKE ANY CALL. The worker reads its counter when
+'' it serves the request and answers with the time of that instant, computed exactly as the
+'' stamp of a directory entry written then would be, so the six values always belong to one
+'' instant. The call takes its turn behind the calls other cogs made before it and behind the
+'' command the worker is running: a getDate() made during a long command (a free-space scan of
+'' a large card, a long multi-block transfer) returns when that command ends, with the time
+'' then. The time is exact whatever the call waited, and wherever the calling cog runs.
 ''
-'' @returns year - Year (1980-2107)
-'' @returns month - Month (1-12)
-'' @returns day - Day (1-31)
+'' Outside a driver session (before the first start(), after stop(), or while a stop() is
+'' ending the session) no worker answers: it returns the mount default, 2009-01-27 07:00:00,
+'' and ERROR() reads E_NOT_MOUNTED. Inside a session, before mount() or setDate(), the worker
+'' answers with the same default and ERROR() reads SUCCESS.
+''
+'' A COG WHOSE OWN ASYNC OPERATION IS OUTSTANDING IS REFUSED, as every blocking call is: all
+'' six values are 0 and ERROR() reads E_ASYNC_BUSY. Collect the operation with getResult(), or
+'' cancel it with cancelAsync(), first. A worker found to have written past its stack is not
+'' believed either: all six values are 0 and ERROR() reads E_STACK_OVERFLOW.
+''
+'' @returns year - Year (1980-2107), or 0 when refused
+'' @returns month - Month (1-12), or 0 when refused
+'' @returns day - Day (1-31), or 0 when refused
 '' @returns hour - Hour (0-23)
 '' @returns minute - Minute (0-59)
 '' @returns second - Second (0-58, even values only: FAT holds seconds in 2-second units)
-'' @local stamp - The packed FAT stamp of this instant
+'' @local status - The request's status: SUCCESS, E_NOT_MOUNTED when no session answered, or a refusal
+'' @local stamp - The packed FAT stamp the worker answered with
 
-  stamp := clockStampCaller()                           ' this instant, computed on this cog
+  status, stamp := send_command(CMD_GET_DATE, 0, 0, 0)  ' writes ERROR() on every path (write-on-exit)
+  if status == E_NOT_MOUNTED
+    stamp := DATE_DEFAULT_STAMP                         ' no session answered: the clock outside a session is the mount default
+  elseif status <> SUCCESS
+    return                                              ' E_ASYNC_BUSY or E_STACK_OVERFLOW: all six values 0
   year   := (stamp >> 25) + FAT_EPOCH_YEAR              ' >> is a logical shift, so the years from 2044 read right
   month  := (stamp >> 21) & $0F
   day    := (stamp >> 16) & $1F
@@ -4788,8 +4829,9 @@ PUB ERROR() : status
 ''
 '' Pure accessors -- methods that only read already-known state and perform no
 '' operation -- deliberately do NOT touch the slot. Among them: fileName(), fileSize(),
-'' attributes(), volumeLabel(), sectorsPerCluster(), clusterBytes(), getDate(),
-'' isComplete(), handleError(), isHandleError(), lastFlushError() and ERROR() itself.
+'' attributes(), volumeLabel(), sectorsPerCluster(), clusterBytes(), isComplete(),
+'' handleError(), isHandleError(), lastFlushError() and ERROR() itself. getDate() is not one: it
+'' is a request the worker serves, and it writes its outcome here like every other request.
 '' Without that carve-out a diagnostic call would erase the error being diagnosed --
 '' debug(sd.fileName()) between a failed openFileRead() and the ERROR() check would store
 '' SUCCESS over it.
@@ -8426,6 +8468,13 @@ PUB testTbStaleStart(wraps)
 '' its first upper long, and every later one until its raw upper long really changes, reads
 '' that many wraps behind.
 ''
+'' PRECONDITION: the true upper long is at least wraps when the worker starts (at 320 MHz, at
+'' least wraps x 13.4 s after reset). The simulation subtracts wraps from the true upper long and
+'' does not clamp: below that, the value wraps below zero to a number far ahead of the true one,
+'' which no real E3 reading can be (a cog cannot miss more rollovers than have happened), and the
+'' clock's start and settle are then not what they would be on silicon. The caller waits for the
+'' precondition; the driver does not check it.
+''
 '' @param wraps - Wraps behind; 0 turns the hook off
 
   test_tb_stale_start := wraps
@@ -8433,6 +8482,9 @@ PUB testTbStaleStart(wraps)
 PUB testTbStaleNow(wraps)
 '' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: From the worker's next reading, the same simulation, in a
 '' clock that has already settled.
+''
+'' PRECONDITION: the true upper long is at least wraps at that reading, for the reason given in
+'' testTbStaleStart(). The caller waits for it; the driver does not check it.
 ''
 '' @param wraps - Wraps behind; 0 turns the hook off
 
@@ -8442,13 +8494,17 @@ PUB testStartStale(wraps)
 '' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: The next start() passes an upper long that many wraps
 '' behind, as a starting cog in its own erratum E3 window would.
 ''
+'' PRECONDITION: the true upper long is at least wraps when start() takes its reading, for the
+'' reason given in testTbStaleStart(). The caller waits for it; the driver does not check it.
+''
 '' @param wraps - Wraps behind; 0 turns the hook off
 
   test_start_stale := wraps
 
 PUB testClkWritePauseMs(ms)
-'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: Once, clockSet() pauses ms inside its record write, with
-'' the date written and the anchor not and the record's sequence count odd.
+'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: Once, clockSet() pauses ms inside its write of the clock,
+'' with the date written and the anchor not. A request queued meanwhile, getDate() among them,
+'' waits for the whole write, as it waits for any command.
 ''
 '' @param ms - Pause in milliseconds; 0 turns the hook off
 
@@ -8525,46 +8581,54 @@ PUB debugDateToDay(year, month, day) : dayNum
 
   dayNum := dateToDay(year, month, day)
 
-PUB debugClockState() : hz, day, sod, fracClocks | rec[CLK_REC_LONGS], bActive
-'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: The clock now, computed on the calling cog exactly as
-'' getDate() computes it. Outside a session, and in one with no date, it is the mount default.
+PUB debugClockState() : hz, day, sod, fracClocks | status, rec[4]
+'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: The clock now, with its sub-second part, as the worker
+'' computes it for getDate(). It is a request (CMD_TEST_CLOCK) served in turn like getDate(), so
+'' it waits behind the command the worker is running, and the values are those of the instant
+'' the worker served it. Like every request it makes the worker follow a clkfreq change, so the
+'' rate it returns is the rate in force; debugClockAnchor() reads the rate without a request.
+'' Outside a session, in one with no date, and when the request is refused, it is the mount
+'' default with a rate of 0.
 ''
-'' @returns hz - The rate the clocks since the anchor are counted at
+'' @returns hz - The rate the clocks since the anchor are counted at; 0 with no date
 '' @returns day - Days since 1980-01-01
 '' @returns sod - Seconds of that day
 '' @returns fracClocks - Clocks past that second, at hz
-'' @local rec - A copy of the clock record
-'' @local bActive - TRUE when there was a date to compute from
+'' @local status - The request's status
+'' @local rec - The four longs the worker answers into: hz, day, sod, fracClocks
 
-  bActive, day, sod, fracClocks := clockNowCaller(@rec)
-  if bActive
-    hz := rec[REC_HZ]
+  status, _ := send_command(CMD_TEST_CLOCK, @rec, 0, 0)
+  if status == SUCCESS
+    hz, day, sod, fracClocks := rec[0], rec[1], rec[2], rec[3]
   else
-    hz := 0                                                             ' no whole record was copied: the buffer holds nothing to report
-    day, sod, fracClocks := dateToDay(2009, 1, 27), 7 * 3_600, 0        ' the mount default, as getDate() reads it
+    hz, day, sod, fracClocks := 0, dateToDay(2009, 1, 27), 7 * 3_600, 0 ' the mount default, as getDate() reads it
 
-PUB debugClockAnchor() : hz, day, sod, fracClocks | seq, t0
-'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: The clock record's anchor fields, copied between two equal,
-'' even reads of the record's sequence count. They are constant between re-anchors. The retry is
-'' bounded to one wait slice; a record that is never whole in that time reads as zeros.
+PUB debugClockAnchor() : hz, day, sod, fracClocks | t0, hz2, day2, sod2, frac2
+'' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: The clock's anchor fields, as plain reads of the worker's
+'' state: no request is made, so the call never waits for the worker and never makes it follow
+'' a clkfreq change (its rate is the one the worker has followed so far). The fields are read
+'' until two consecutive reads of all four agree. They change only when the worker re-anchors
+'' (setDate(), a clkfreq change it has followed, the mount default), and the four belong to one
+'' anchor only when no re-anchor is being written: the worker stores the day, the second and the
+'' clocks first and the rate last, so two reads made inside that write can agree on the new
+'' date with the old rate. Read the rate alone to detect a re-anchor (it is written last); read
+'' the four together only while the worker is not re-anchoring. The retry is bounded to one wait
+'' slice; fields that never agree in that time read as zeros.
 ''
 '' @returns hz - The rate the clocks since the anchor ran at
 '' @returns day - The anchor's day number
 '' @returns sod - The anchor's seconds of that day
 '' @returns fracClocks - The anchor's clocks past that second
-'' @local seq - The sequence count read before the copy
 '' @local t0 - GETCT() at the start of the retry bound
+'' @local hz2 - The second read of the rate (and day2, sod2, frac2)
 
   t0 := GETCT()
+  hz, day, sod, fracClocks := clk_hz, clk_day, clk_sod, clk_frac
   repeat
-    seq := clk_seq
-    if (seq & 1) == 0
-      hz := clk_hz
-      day := clk_day
-      sod := clk_sod
-      fracClocks := clk_frac
-      if clk_seq == seq
-        quit
+    hz2, day2, sod2, frac2 := clk_hz, clk_day, clk_sod, clk_frac
+    if hz2 == hz AND day2 == day AND sod2 == sod AND frac2 == fracClocks
+      quit
+    hz, day, sod, fracClocks := hz2, day2, sod2, frac2
     if (GETCT() - t0) +>= clkfreq >> WAIT_SLICE_SHIFT
       hz, day, sod, fracClocks := 0, 0, 0, 0
       quit
@@ -9276,8 +9340,9 @@ PRI fs_worker(aliveLock, sess, sLo, sHi) | head, t0, bMine, caller, cur_cmd, wr_
 ' Worker cog main loop - runs in the dedicated worker cog.
 ' Owns the SPI pins and handles all filesystem operations.
 '
-' THE SESSION. The worker's first act names its cog as the one on cog_stack. It then takes
-' its alive lock, within WORKER_GRACE_MS, checking that the number and the session are still
+' THE SESSION. The worker's first act names its cog as the one on cog_stack; start() publishes
+' the cog this names, once that cog holds the alive lock, and never the launch's return. It then
+' takes its alive lock, within WORKER_GRACE_MS, checking that the number and the session are still
 ' its own (a later start() or a returned pair ends it at once), and waits, within the same
 ' bound, to be published in cog_id. Only then does it touch the pins, the queue or the card,
 ' so an unpublished worker never dispatches and leaves by itself. It holds the alive lock for
@@ -9306,7 +9371,7 @@ PRI fs_worker(aliveLock, sess, sLo, sHi) | head, t0, bMine, caller, cur_cmd, wr_
 ' and its own, the second act) are kept in locals and become the session's time base in
 ' tbStart(), after the publish gate. The worker reads the counter again at each dispatch once a
 ' quarter of a lower-long wrap has passed, at each idle duty pass, and wherever a time is needed
-' (a stamp, setDate()); until the first honest reading (settle), the card commands carry the
+' (a stamp, getDate()'s answer, setDate()); until the first honest reading (settle), the card commands carry the
 ' chain check as well. A clkfreq change is followed at the next dispatch or duty pass.
 '
 ' @param aliveLock - This session's alive lock, as start() allocated it
@@ -9549,9 +9614,6 @@ PRI fs_worker(aliveLock, sess, sLo, sHi) | head, t0, bMine, caller, cur_cmd, wr_
         driver_mode := MODE_NONE
         flags := 0
         sec_in_buf := -1
-        clk_seq |= 1                                                            ' the clock is session state: it ends here, and getDate() between sessions reads the mount default
-        clk_active := FALSE
-        clk_seq++
 #ifdef SD_INCLUDE_SPEED
         hs_reselect_target := 0                                                 ' no switch-back is owed to a released card
 #endif
@@ -9606,6 +9668,9 @@ PRI fs_worker(aliveLock, sess, sLo, sHi) | head, t0, bMine, caller, cur_cmd, wr_
 
       CMD_SET_DATE:
         serveSetDate(caller)                                                    ' accepted in every mode: the clock needs no volume
+
+      CMD_GET_DATE:
+        wk_data := stampNow()                                                   ' accepted in every mode: the time of this instant, as a stamp written now would carry it
 
       CMD_UNMOUNT:
         wk_status := do_unmount()
@@ -9733,6 +9798,10 @@ PRI fs_worker(aliveLock, sess, sLo, sHi) | head, t0, bMine, caller, cur_cmd, wr_
           wk_data := tellHandle(0)
         else
           wk_data := driverReady()
+
+      CMD_TEST_CLOCK:
+        ' TEST: see debugClockState() for the contract. Accepted in every mode.
+        serveTestClock(cmd_param0)
 #endif
 
       CMD_READ_SECTOR_RAW:
@@ -10044,8 +10113,13 @@ PRI fs_worker(aliveLock, sess, sLo, sHi) | head, t0, bMine, caller, cur_cmd, wr_
     serving_cmd := CMD_NONE
     ifnot COGCHK(caller)
       releaseCog(caller)                                                        ' the caller stopped while its command ran
-    idle_timer := GETCT()
-    flush_done := NOT (flags & F_MOUNTED)
+#ifdef SD_INCLUDE_TEST_HOOKS
+    if cur_cmd <> CMD_GET_DATE AND cur_cmd <> CMD_TEST_CLOCK
+#else
+    if cur_cmd <> CMD_GET_DATE
+#endif
+      idle_timer := GETCT()                                                     ' a read of the clock changes nothing on the card, so it neither defers nor arms the idle flush
+      flush_done := NOT (flags & F_MOUNTED)
 
 PRI serveSetDate(caller) | age, age2, refCt, lagCt, lagWraps
 ' CMD_SET_DATE, on the worker: anchor the clock at the caller's call.
@@ -10181,7 +10255,7 @@ PRI tbStart(sLo, sHi, wLo, wHi) | est
 ' worker's instant, and the worker's own. Neither reading is ever ahead of the true counter, and
 ' they share wLo, so the estimate is the true value less a whole number of wraps, which is zero
 ' whenever either reading was true. Run after the publish gate: an unpublished worker must not
-' overwrite the record of a session that a later start() opened. The session has no date yet, and
+' overwrite the clock state of a session that a later start() opened. The session has no date yet, and
 ' the clock is unsettled until the first reading whose upper long differs from the worker's own
 ' at start (tbRead()).
 '
@@ -10206,19 +10280,18 @@ PRI tbStart(sLo, sHi, wLo, wHi) | est
     est++                                               ' start()'s reading carried to the worker's instant
   if wHi +> est
     est := wHi                                          ' the larger
-  clk_seq |= 1
   clk_active := FALSE                                   ' this session has no date yet
   clk_frac := 0
   clk_hz := clkfreq
   tb_lo := wLo
   tb_hi := est
   tb_settled := FALSE
-  clk_seq++
-  tb_hi0 := wHi                                         ' the raw upper long at start: settle is the first reading that differs
+  tb_hi0 := wHi                                        ' the raw upper long at start: settle is the first reading that differs
   clk_date_day := -1                                    ' force the calendar walk at the next stamp
 
 PRI tbRead() : lo, hi | dh, shift, hi2
-' The worker's reading of the counter, made true, and published. Worker cog only.
+' The worker's reading of the counter, made true, and kept as the worker's last reading (tb_lo,
+' tb_hi). Worker cog only.
 '
 ' dh is the carried value: the last reading plus the lower long's advance, exact whenever the
 ' interval since that reading is under one wrap. Neither it nor the raw upper long is ever ahead
@@ -10259,7 +10332,6 @@ PRI tbRead() : lo, hi | dh, shift, hi2
   dh := tb_hi
   if lo +< tb_lo
     dh++                                                ' the carried value: the last reading plus the lower long's advance
-  clk_seq |= 1
   if tb_settled
     if dh +> hi
       hi := dh                                          ' the raw upper long is stale: the carried value is exact
@@ -10283,7 +10355,6 @@ PRI tbRead() : lo, hi | dh, shift, hi2
 #endif
   tb_lo := lo
   tb_hi := hi
-  clk_seq++
 
 PRI tbKeep()
 ' The chain check, before settle: read the counter once TB_CHAIN_CLOCKS have passed since the
@@ -10301,32 +10372,30 @@ PRI tbStraddle()
   repeat while GETCT() < 0                              ' the top half of the lower long: not rolled yet
   tbRead()
 
-PRI clockAt(pRec, lo, hi) : dayNum, sod, rem | eLo, eHi, secs
-' The date at the counter value {hi, lo}, from a clock record (@clk_active, or a reader's copy of
-' it): the anchor's date plus the clocks since the anchor, at the anchor's rate. Any cog.
-' Past 2107-12-31 the clock reads 2107-12-31 23:59:58 for good, never a year the 7-bit field
-' would wrap to 1980.
+PRI clockAt(lo, hi) : dayNum, sod, rem | eLo, eHi, secs
+' The date at the worker's counter value {hi, lo}: the anchor's date plus the clocks since the
+' anchor, at the anchor's rate. Past 2107-12-31 the clock reads 2107-12-31 23:59:58 for good,
+' never a year the 7-bit field would wrap to 1980. Worker cog only.
 '
-' @param pRec - Hub address of a clock record (CLK_REC_LONGS longs)
 ' @param lo - The counter's lower long
-' @param hi - Its upper long, true
+' @param hi - Its upper long, made true
 ' @returns dayNum - Days since 1980-01-01
 ' @returns sod - Seconds of that day
-' @returns rem - Clocks past that whole second, at the record's rate
+' @returns rem - Clocks past that whole second, at the anchor's rate (clk_hz)
 ' @local eLo - The clocks since the anchor, lower long
 ' @local eHi - ... and upper long
 ' @local secs - Whole seconds since the anchor
 
-  eLo := lo - LONG[pRec][REC_A_LO]
-  eHi := hi - LONG[pRec][REC_A_HI]
-  if lo +< LONG[pRec][REC_A_LO]
+  eLo := lo - clk_a_lo
+  eHi := hi - clk_a_hi
+  if lo +< clk_a_lo
     eHi--                                               ' borrow
-  eLo += LONG[pRec][REC_FRAC]                           ' the anchor's sub-second phase
-  if eLo +< LONG[pRec][REC_FRAC]
+  eLo += clk_frac                                       ' the anchor's sub-second phase
+  if eLo +< clk_frac
     eHi++                                               ' carry
-  secs, rem := div64(eHi, eLo, LONG[pRec][REC_HZ])      ' eHi is below the rate for any interval under 2^32 s (136 years)
-  dayNum := LONG[pRec][REC_DAY] + (secs +/ 86_400)
-  sod := LONG[pRec][REC_SOD] + (secs +// 86_400)
+  secs, rem := div64(eHi, eLo, clk_hz)                  ' eHi is below the rate for any interval under 2^32 s (136 years)
+  dayNum := clk_day + (secs +/ 86_400)
+  sod := clk_sod + (secs +// 86_400)
   if sod >= 86_400
     sod -= 86_400
     dayNum++
@@ -10335,32 +10404,26 @@ PRI clockAt(pRec, lo, hi) : dayNum, sod, rem | eLo, eHi, secs
     sod := 86_399
     rem := 0
 
-PRI packStamp(dayNum, sod, bCache) : stamp | yearNum, mo, dayOfMonth, dateHi, bWalk
+PRI packStamp(dayNum, sod) : stamp | yearNum, mo, dayOfMonth, dateHi
 ' The packed FAT stamp of (dayNum, sod): year - 1980 [31..25], month [24..21], day [20..16], hour
-' [15..11], minute [10..5], seconds / 2 [4..0]. The worker passes bCache TRUE and walks the
-' calendar only when the day has changed; any other cog passes FALSE and walks.
+' [15..11], minute [10..5], seconds / 2 [4..0]. The calendar is walked only when the day has
+' changed since the last stamp; the last day's date half is kept. Worker cog only.
 '
 ' @param dayNum - Days since 1980-01-01 (0 .. MAX_FAT_DAY)
 ' @param sod - Seconds of that day
-' @param bCache - TRUE on the worker, which keeps the last day's date half
 ' @returns stamp - The packed stamp
 ' @local yearNum - Year
 ' @local mo - Month
 ' @local dayOfMonth - Day
 ' @local dateHi - The date half of the stamp
-' @local bWalk - TRUE when the calendar must be walked
 
-  bWalk := TRUE
-  if bCache
-    if dayNum == clk_date_day
-      bWalk := FALSE
-      dateHi := clk_date_hi
-  if bWalk
+  if dayNum == clk_date_day
+    dateHi := clk_date_hi
+  else
     yearNum, mo, dayOfMonth := dayToDate(dayNum)
     dateHi := ((yearNum - FAT_EPOCH_YEAR) << 25) | (mo << 21) | (dayOfMonth << 16)
-    if bCache
-      clk_date_day := dayNum
-      clk_date_hi := dateHi
+    clk_date_day := dayNum
+    clk_date_hi := dateHi
   stamp := dateHi | ((sod / 3_600) << 11) | (((sod // 3_600) / 60) << 5) | ((sod // 60) >> 1)
 
 PRI clockFollow(lo, hi) | dayNum, sod, rem
@@ -10385,16 +10448,14 @@ PRI clockFollow(lo, hi) | dayNum, sod, rem
 #endif
   idle_duty_clocks := clkfreq / 1000 * IDLE_WAKE_MS     ' the idle timers follow the new rate from here
   idle_flush_clocks := clkfreq / 1000 * IDLE_FLUSH_MS
-  clk_seq |= 1
   if clk_active
-    dayNum, sod, rem := clockAt(@clk_active, lo, hi)
+    dayNum, sod, rem := clockAt(lo, hi)
     clk_day := dayNum
     clk_sod := sod
     clk_frac := MULDIV64(rem, clkfreq, clk_hz)          ' below the new rate: nothing truncated
     clk_a_lo := lo
     clk_a_hi := hi
   clk_hz := clkfreq
-  clk_seq++
 
 PRI clockCheck() | lo, hi
 ' A dispatch or a recompute on the worker found clkfreq changed: read the counter, and follow.
@@ -10427,13 +10488,12 @@ PRI clockSet(dayNum, sod, lagHi, lagLo, refCt) | lo, hi, sinceRef
   lagLo += sinceRef
   if lagLo +< sinceRef
     lagHi++                                             ' carry
-  clk_seq |= 1
   clk_day := dayNum
   clk_sod := sod
   clk_frac := 0
 #ifdef SD_INCLUDE_TEST_HOOKS
   if test_clk_write_pause_ms
-    testPause(test_clk_write_pause_ms)                  ' the date written and the anchor not, the sequence count odd
+    testPause(test_clk_write_pause_ms)                  ' the date written and the anchor not: a request queued meanwhile waits for the whole write
     test_clk_write_pause_ms := 0
 #endif
   clk_a_lo := lo - lagLo
@@ -10442,12 +10502,13 @@ PRI clockSet(dayNum, sod, lagHi, lagLo, refCt) | lo, hi, sinceRef
     clk_a_hi--                                          ' borrow
   clk_hz := clkfreq
   clk_active := TRUE
-  clk_seq++
   clk_date_day := -1                                    ' force the calendar walk
 
 PRI stampNow() : stamp | lo, hi, dayNum, sod
-' The FAT stamp of this instant, for a directory entry: the mount default when the session has no
-' date. Worker cog only.
+' The FAT stamp of this instant: the stamp of a directory entry, and the answer to getDate()
+' (CMD_GET_DATE). The mount default when the session has no date. Worker cog only: the worker is
+' the one cog that computes a time, from its own reading, so every time the driver hands out is
+' a reading of the same counter, made true by the same rules (tbRead()).
 '
 ' @returns stamp - The packed stamp
 ' @local lo - The counter's lower long now
@@ -10459,79 +10520,40 @@ PRI stampNow() : stamp | lo, hi, dayNum, sod
   if clk_active
     lo, hi := tbRead()
     clockFollow(lo, hi)
-    dayNum, sod, _ := clockAt(@clk_active, lo, hi)
-    stamp := packStamp(dayNum, sod, TRUE)
+    dayNum, sod, _ := clockAt(lo, hi)
+    stamp := packStamp(dayNum, sod)
 
-PRI clockNowCaller(pRec) : bActive, dayNum, sod, rem | seq, t0, lo, hi, dh
-' The clock at this instant, computed on any cog from the worker's clock record, which is copied
-' into the caller's buffer at pRec. The copy is taken between two equal, even reads of clk_seq,
-' for at most one wait slice; a record that is never whole in that time (a worker stopped inside
-' a write, before its recovery) reads as no date.
+#ifdef SD_INCLUDE_TEST_HOOKS
+PRI serveTestClock(pOut) | lo, hi, dayNum, sod, rem
+' CMD_TEST_CLOCK, on the worker: the clock now, as stampNow() computes it, with its rate and its
+' sub-second part, into the caller's four longs at pOut (debugClockState()). With no date in the
+' session: a rate of 0 and the mount default. The caller waits on its answer, so its longs are
+' not touched by anything else meanwhile.
 '
-' The caller's own counter reading carries the worker's last published reading to this instant.
-' Before settle the carried value alone is used, as the anchor is in the start's frame. It is
-' exact while the worker's last reading is under a counter wrap old: before settle the worker
-' reads at the dispatch once a quarter wrap has passed, and the chain check at its card commands,
-' block loops and holds adds at most the longest stretch between two of them, so a reading is
-' at most about 9.8 s old at 320 MHz, against a 13.4 s wrap. After settle the larger of the
-' caller's raw reading and the carried one is used, as this cog's own upper long may be behind
-' (erratum E3). If the worker dies before it settles, nothing refreshes the reading and the
-' carried value falls one wrap short for each wrap since.
-'
-' @param pRec - Hub address of CLK_REC_LONGS longs to receive the record
-' @returns bActive - FALSE when there is no date to compute from (no session, or none set)
-' @returns dayNum - Days since 1980-01-01
-' @returns sod - Seconds of that day
-' @returns rem - Clocks past that second, at the record's rate
-' @local seq - clk_seq as read before the copy
-' @local t0 - GETCT() at the start of the copy's bound
-' @local lo - This cog's counter, lower long
-' @local hi - ... and upper long
-' @local dh - The worker's last reading carried to this instant
-
-  bActive := FALSE
-  t0 := GETCT()
-  repeat
-    seq := clk_seq
-    if (seq & 1) == 0
-      longmove(pRec, @clk_active, CLK_REC_LONGS)
-      if clk_seq == seq
-        quit                                            ' a whole record: no write began or ended during the copy
-    if (GETCT() - t0) +>= clkfreq >> WAIT_SLICE_SHIFT
-      return                                            ' never whole: a worker stopped inside a write, until its recovery
-  ifnot LONG[pRec][REC_ACTIVE]
-    return                                              ' no date in this session, or no session
-  lo, hi := ct64()
-  dh := LONG[pRec][REC_TB_HI]
-  if lo +< LONG[pRec][REC_TB_LO]
-    dh++                                                ' the worker's last reading, carried to this instant
-  if LONG[pRec][REC_SETTLED]
-    if dh +> hi
-      hi := dh                                          ' the larger: this cog's own upper long may be stale
-  else
-    hi := dh                                            ' before settle: the start's frame, the anchor's own
-  dayNum, sod, rem := clockAt(pRec, lo, hi)
-  bActive := TRUE
-
-PRI clockStampCaller() : stamp | rec[CLK_REC_LONGS], bActive, dayNum, sod
-' The FAT stamp of this instant, computed on the calling cog from the worker's clock record: the
-' mount default when there is no date.
-'
-' @returns stamp - The packed stamp
-' @local rec - A copy of the clock record
-' @local bActive - TRUE when there was a date to compute from
+' @param pOut - Hub address of four longs: rate, day, second of the day, clocks past it
+' @local lo - The counter's lower long now
+' @local hi - Its upper long, made true
 ' @local dayNum - Days since 1980-01-01
 ' @local sod - Seconds of that day
+' @local rem - Clocks past that second, at clk_hz
 
-  stamp := DATE_DEFAULT_STAMP
-  bActive, dayNum, sod, _ := clockNowCaller(@rec)
-  if bActive
-    stamp := packStamp(dayNum, sod, FALSE)
+  if clk_active
+    lo, hi := tbRead()
+    clockFollow(lo, hi)
+    dayNum, sod, rem := clockAt(lo, hi)
+    LONG[pOut][0] := clk_hz                             ' after the follow: the rate the remainder is counted at
+  else
+    dayNum, sod, rem := dateToDay(2009, 1, 27), 7 * 3_600, 0 ' the mount default, as getDate() reads it, with a rate of 0
+    LONG[pOut][0] := 0
+  LONG[pOut][1] := dayNum
+  LONG[pOut][2] := sod
+  LONG[pOut][3] := rem
+#endif
 
 PRI idleDuties() | lo, hi
 ' The idle worker's timed duties, about once per IDLE_WAKE_MS: the clock's reading (the per-reading
-' check, and the published reading getDate() carries from), a clkfreq change made while idle, the
-' sweep of stopped cogs, and the orphan check. Worker cog only.
+' check, which keeps consecutive readings under a counter wrap apart while idle), a clkfreq change
+' made while idle, the sweep of stopped cogs, and the orphan check. Worker cog only.
 '
 ' @local lo - The counter's lower long
 ' @local hi - Its upper long, made true
@@ -11000,8 +11022,9 @@ PRI returnPair(bStopped) : bDone | sess, lq, la, t0, cogIdx, me
 '
 ' @param bStopped - TRUE when the caller knows the session's worker was stopped some other way
 '                   (it read the alive lock free and then cog_id still set, and recovered),
-'                   never ran (a failed COGSPIN), or was stopped by start()'s own COGSTOP: no
-'                   worker_done write will come, so none is waited for
+'                   never ran (no cog free, or no worker showed itself to start()'s handshake),
+'                   or was stopped by start()'s own COGSTOP: no worker_done write will come, so
+'                   none is waited for
 ' @returns bDone - FALSE only if a bound ran out (the pair is left for the next stop() or start())
 ' @local sess - drv_session as read first
 ' @local lq - queue_lock as read
@@ -11095,8 +11118,10 @@ PRI returnPair(bStopped) : bDone | sess, lq, la, t0, cogIdx, me
 PRI reclaimDeadSession() : bDone | idx, t0, lq, bAlive
 ' With cog_id <> -1 and the worker gone (stopped by a COGSTOP, or by a COGINIT over its cog):
 ' answer every in-flight slot E_NOT_MOUNTED, clear the async flag of every stopped cog, reset
-' the mode, the clock (the session's clock ends with it) and the serving fields, and close the
-' session. Run by start() and by stop(), under the queue lock, and idempotent.
+' the mode and the serving fields, and close the session. The session's clock ends with it: with
+' no worker, getDate() is answered by no one and reads the mount default, and the next worker's
+' tbStart() begins its session with no date. Run by start() and by stop(), under the queue lock,
+' and idempotent.
 '
 ' WHY LIVENESS IS READ BEFORE cog_id, HERE AND IN EVERY CALLER. A worker that finishes its own
 ' CMD_STOP writes cog_id := -1 before it releases its alive lock. So the alive lock read free
@@ -11132,9 +11157,6 @@ PRI reclaimDeadSession() : bDone | idx, t0, lq, bAlive
           LONG[@cog_async][idx] := 0
       driver_mode := MODE_NONE
       flags := 0
-      clk_seq |= 1                                      ' the dead session's clock ends with it: no worker writes it now, and this also
-      clk_active := FALSE                               ' completes a record write the dead worker left half done
-      clk_seq++
       serving_cog := NO_COG
       serving_cmd := CMD_NONE
       cog_id := -1
@@ -11164,6 +11186,21 @@ PRI finishStopped() | t0, bAlive, bStopped
   returnPair(bStopped)
   stackFree()                                           ' normally microseconds: the worker's own return
 
+PRI anyCogFree() : bFree | cogIdx
+' TRUE when at least one of the eight cogs is stopped, so that a COGSPIN(NEWCOG, ...) can find a
+' cog. All eight running is the one state in which a launch must be refused. Any cog.
+'
+' @returns bFree - TRUE when a cog is free
+' @local cogIdx - Cog being checked
+'
+' A cog that is just stopping reads free and one that is just starting reads running; either
+' way the launch that follows decides, and start()'s handshake judges its outcome.
+
+  bFree := FALSE
+  repeat cogIdx from 0 to 7
+    ifnot COGCHK(cogIdx)
+      return TRUE
+
 PRI stackFree() | stackCog, t0
 ' Return once no earlier worker can still be running on cog_stack. Every session's worker
 ' runs on the one cog_stack, and a finished worker still executes its return there after its
@@ -11177,7 +11214,7 @@ PRI stackFree() | stackCog, t0
   t0 := GETCT()
   repeat while stack_cog == STACK_LAUNCHING             ' a launched worker writes its own id as its first act
     if (GETCT() - t0) >= clkfreq / 1000 * ALIVE_DROP_MS
-      quit                                              ' no worker was launched: the launching cog stopped before COGSPIN
+      quit                                              ' no worker was launched: the launching cog stopped before COGSPIN, or start() saw no worker from its launch
   stackCog := stack_cog
   if stackCog == -1
     return                                              ' already seen stopped

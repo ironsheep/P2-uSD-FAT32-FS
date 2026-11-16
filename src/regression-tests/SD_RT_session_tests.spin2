@@ -207,7 +207,7 @@ PUB go() | suiteCog
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.prepWorkerStacks(@act_stacks, ACTOR_COUNT, ACTOR_STACK_LONGS)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
-        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
 
     utils.reportWorkerStacks(@act_stacks, ACTOR_COUNT, ACTOR_STACK_LONGS)
@@ -919,7 +919,7 @@ PRI t48_PerCogScanTimer() | stuckCog, lateCog, bDied, lq, status, iFlag, iRet
     if bDied
         act_cog[0] := -1
         if utils.cogFreeForLaunch(stuckCog, @"spinner on a stopped caller's id")
-            spin_cog := cogspin(stuckCog, spinner(), @spin_stack)
+            spin_cog := utils.launchedOn(stuckCog, cogspin(stuckCog, spinner(), @spin_stack))
     lq, _, _, _ := sd.debugPairState()
     sd.testAppendGate(lateCog, sd.testFlagAddr(sd.TF_SCAN_STARTED), 12)
     post(1, ACT_TELL, 0, 0, 0)
@@ -1022,7 +1022,7 @@ PRI t07c_RestartInPlace() | wkCog, tKill, bA, bB, mountResult, tell, status
     holdAndQueue(2)
     wkCog := workerCog()
     tKill := getct()
-    spin_cog := cogspin(wkCog, spinner(), @spin_stack)
+    spin_cog := utils.launchedOn(wkCog, cogspin(wkCog, spinner(), @spin_stack))
     bA := answeredWithin(1, tKill, sd.E_NOT_MOUNTED, 10)
     bB := answeredWithin(2, tKill, sd.E_NOT_MOUNTED, 10)
     if not (bA and bB)
@@ -1054,7 +1054,7 @@ PRI t07d_IdReused() | wkCog, tKill, bA, bB
     tKill := getct()
     cogstop(wkCog)
     if utils.cogFreeForLaunch(wkCog, @"spinner on the stopped worker's id")
-        spin_cog := cogspin(wkCog, spinner(), @spin_stack)
+        spin_cog := utils.launchedOn(wkCog, cogspin(wkCog, spinner(), @spin_stack))
     bA := answeredWithin(1, tKill, sd.E_NOT_MOUNTED, 10)
     bB := answeredWithin(2, tKill, sd.E_NOT_MOUNTED, 10)
     if not (bA and bB)
@@ -1687,7 +1687,7 @@ PRI startActor(idx, cog) : bOk
     act_result[idx] := NO_RESULT
     ifnot utils.cogFreeForLaunch(cog, @"session test caller")
         return false
-    act_cog[idx] := cogspin(cog, actor(idx), utils.workerStack(@act_stacks, idx, ACTOR_STACK_LONGS))
+    act_cog[idx] := utils.launchedOn(cog, cogspin(cog, actor(idx), utils.workerStack(@act_stacks, idx, ACTOR_STACK_LONGS)))
     bOk := act_cog[idx] >= 0
 
 PRI startActors(callerCount) : bOk | idx
@@ -1701,6 +1701,7 @@ PRI startActors(callerCount) : bOk | idx
     repeat idx from 0 to callerCount - 1
         ifnot startActor(idx, ACTOR_FIRST_COG + idx)
             bOk := false
+    utils.requireSetup(bOk, @"SETUP: every caller cog of the session test started")
 
 PRI post(idx, cmd, p0, p1, p2)
 ' Post an action to caller idx, with no start condition.
@@ -1784,8 +1785,24 @@ PRI endTest() : bOk | idx
     if spin_cog >= 0
         cogstop(spin_cog)
         spin_cog := -1
+    stopLeftoverCallers()
     sd.stop()
     bOk := utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: mount again after the test")
+
+PRI stopLeftoverCallers() | cog, wkCog
+' After the callers are ended, no caller cog (ACTOR_FIRST_COG up through the last caller) may still
+' run. One that does is stopped and scored as a failure naming its cog: a leftover is a defect of
+' the test it came from, and would refuse the next test's launch there.
+'
+' @local cog - The caller cog being checked
+' @local wkCog - The worker's cog, never stopped here
+
+    wkCog := workerCog()
+    repeat cog from ACTOR_FIRST_COG to ACTOR_FIRST_COG + ACTOR_COUNT - 1
+        if cog <> wkCog and cogchk(cog)
+            cogstop(cog)
+            utils.requireSetup(false, @"A caller cog was still running when its test ended")
+            utils.noteValue(@"   cog %u was left running and has been stopped", cog)
 
 PRI hooksOff()
 ' Every request-protocol and lifecycle hook off, and the driver's flags and logs cleared.

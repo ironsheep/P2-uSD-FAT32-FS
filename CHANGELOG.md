@@ -47,6 +47,15 @@ behave alike, and high-speed mode can be left without stranding the card.
   Simplified Specification 9.10, which are SD-bus-mode statements (Inactive State is entered by
   CMD15, which SPI mode does not have) applied here by analogy, give a power cycle as the only
   way to reach such a card.
+- **`start()` names the worker by the cog the worker reports, not by the launch's return.**
+  The worker's first act names its own cog, and `start()` publishes that cog once it holds the
+  driver's alive lock; the value the launch returned is no longer stored or acted on, so a
+  return that did not name the cog started cannot misdirect the driver. With every cog
+  running, `start()` returns `E_NO_COG` at once and launches nothing. A launched worker that has
+  not shown itself within 100 ms makes `start()` return `E_NO_COG`; only a cog that named itself
+  as the worker is ever stopped, and a worker that never showed leaves by itself, so the next
+  `start()` may wait up to 700 ms. That case needs another program to take the last free cog
+  during the call.
 - **A card with no data CRC could mount at a clock rate nothing had validated.** The SCK
   ceiling probe, which runs only on such cards, left SCK at the unprobed target when its
   reference read found no start token, and at the last rate it had just rejected when every
@@ -162,14 +171,14 @@ behave alike, and high-speed mode can be left without stranding the card.
   counter: `setDate()` records the date, the worker's counter at that instant and the clock
   rate, and the time at any later instant is the date plus the clocks since, so no command,
   however long, loses time, and each stamp a command writes carries the instant it was written.
-  No worker loop carries clock code. `getDate()` computes the time of its own instant on the
-  calling cog from a record the worker publishes, so it never waits for the worker, and a
-  single time base is right in any cog layout (the counter's upper long can read behind in a
-  cog group that had no running cog at a wrap, erratum E3; the driver meets this with readings,
-  not waiting, and `mount()` waits for nothing). It follows a change of `clkfreq` at the next
-  driver call, or at the idle worker's next timed wake (make the change while the driver is
-  idle, then `unmount()` and `mount()`), and the six results of `getDate()` always belong to one
-  instant. Four behaviours change (the migration guide, section 21, says what to do for each):
+  No worker loop carries clock code. The worker is the one cog that computes a time, from its
+  own reading of the counter, for a stamp and for `getDate()` alike, so a single time base is
+  right in any cog layout (the counter's upper long can read behind in a cog group that had no
+  running cog at a wrap, erratum E3; the driver meets this with readings, not waiting, and
+  `mount()` waits for nothing). It follows a change of `clkfreq` at the next driver call, or at
+  the idle worker's next timed wake (make the change while the driver is idle, then `unmount()`
+  and `mount()`), and the six results of `getDate()` always belong to one instant. Five
+  behaviours change (the migration guide, section 21, says what to do for each):
   - **A date no longer survives `stop()` and `start()`.** The clock belongs to the driver
     session: `unmount()` and `mount()` keep it running, `stop()` ends it, and the next session
     starts at the mount default, 2009-01-27 07:00:00. Before, the old date carried into the new
@@ -180,6 +189,12 @@ behave alike, and high-speed mode can be left without stranding the card.
     sets is still exactly the time of the call. From a cog whose own async operation is
     outstanding it returns `E_ASYNC_BUSY`; before, it returned at once and never refused.
     Collect or cancel the async operation first.
+  - **`getDate()` is a queued request too.** The worker answers it with the time of the moment
+    it serves it, so it waits behind other cogs' calls and behind the command the worker is
+    running: during a long command it returns when that command ends. From a cog whose own async
+    operation is outstanding it is refused (all six values 0, `ERROR()` `E_ASYNC_BUSY`), and it
+    now writes `ERROR()` like every request (`E_NOT_MOUNTED` outside a session, where it still
+    returns the mount default). Before, it returned at once and left `ERROR()` untouched.
   - **The demo shell's `date` command** sets the clock for the current driver session only.
     `format`, `audit` and `fsck` stop the driver when no volume is mounted (with one mounted they
     unmount, which keeps the session), and `card` and `bench` stop it only when they started it,

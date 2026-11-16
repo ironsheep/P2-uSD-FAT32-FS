@@ -65,8 +65,12 @@ the slot, and a program checking `ERROR()` after a successful call would act on 
 never touch the slot:
 
 `fileName()`, `fileSize()`, `attributes()`, `volumeLabel()`, `sectorsPerCluster()`,
-`clusterBytes()`, `getDate()`, `isComplete()`, `handleError()`, `lastFlushError()`, and
-`ERROR()` itself.
+`clusterBytes()`, `isComplete()`, `handleError()`, `lastFlushError()`, and `ERROR()` itself.
+
+`getDate()` is not one of them: it is a request the worker serves, and it writes its outcome
+to the slot like every other request (`SUCCESS`; `E_NOT_MOUNTED` outside a session, where it
+still returns the mount default; `E_ASYNC_BUSY` from a cog whose own async operation is
+outstanding).
 
 Without that carve-out, diagnosing an error would erase it — a `debug(sd.fileName())`
 between a failed `openFileRead()` and the `ERROR()` check would store `SUCCESS` over the
@@ -476,10 +480,13 @@ status when it is negative, as `getResult()` does; only the count is discarded.
 An operation the worker never answered, because it was queued behind a `stop()` or the worker
 was stopped some other way, is answered `E_NOT_MOUNTED`.
 
-`setDate()` is a queued command like the others, so the same rules reach it: from a cog whose
-own async operation is outstanding it returns `E_ASYNC_BUSY` and sets nothing, and with no
-driver session running (before `start()`, after `stop()`) it returns `E_NOT_MOUNTED` and sets
-nothing. An out-of-range field is refused with `E_INVALID_PARAM` before anything is queued.
+`setDate()` and `getDate()` are queued commands like the others, so the same rules reach them.
+From a cog whose own async operation is outstanding, `setDate()` returns `E_ASYNC_BUSY` and sets
+nothing, and `getDate()` returns six zeros with `ERROR()` reading `E_ASYNC_BUSY`. With no
+driver session running (before `start()`, after `stop()`), `setDate()` returns `E_NOT_MOUNTED`
+and sets nothing, and `getDate()` returns the mount default with `ERROR()` reading
+`E_NOT_MOUNTED`. An out-of-range `setDate()` field is refused with `E_INVALID_PARAM` before
+anything is queued.
 
 ## Lifecycle calls that find the driver busy
 
@@ -516,7 +523,7 @@ Codes are grouped in tiers so a range test tells you what kind of problem you ha
 
 | Code | Constant | Meaning |
 |---|---|---|
-| -20 | `E_NOT_MOUNTED` | Filesystem not mounted; also any queued call made with no driver session running, such as `setDate()` before `start()` or after `stop()` (it sets nothing) |
+| -20 | `E_NOT_MOUNTED` | Filesystem not mounted; also any queued call made with no driver session running, such as `setDate()` before `start()` or after `stop()` (it sets nothing), or `getDate()` then (it returns the mount default) |
 | -49 | `E_DIR_FULL` | Directory has no free entry slot and is at its size limit (65,536 entries), so it cannot grow. A full directory below the limit grows when a create needs room; one that needs a cluster the volume lacks returns `E_DISK_FULL`. **The path is valid** — there is simply nowhere to put the new entry. Distinct from `E_FILE_NOT_FOUND`, which means the path was not found. `setVolumeLabel()` returns it when the root has no label entry and is full at its size limit. |
 | -21 | `E_INIT_FAILED` | **Reserved — never returned.** Was the generic init failure; `mount()` and `initCardOnly()` now return the specific cause instead (`E_NO_CARD`, `E_CARD_WEDGED`, `E_BAD_RESPONSE`, `E_TIMEOUT`). Testing for it will never match. |
 | -22 | `E_NOT_FAT32` | Card not formatted as FAT32, or the volume's boot sector describes a geometry the driver cannot mount: a FAT count other than 2, a sectors-per-cluster that is not a nonzero power of 2, **a root directory cluster that is not a cluster of the volume, or whose FAT entry is free, marked bad or links outside the volume** (a root may start at any cluster of the volume, not only 2), a total sector count larger than the MBR partition the volume sits in, or one that leaves no data cluster or describes more clusters than the FAT has cells for, or a boot sector that breaks a FAT32 rule: a reserved sector count of 0, a boot signature other than $55,$AA at bytes 510/511, a filesystem version other than 0:0, a nonzero root entry count, 16-bit total sector count or 16-bit FAT size, or `BPB_ExtFlags` bit 7 set (FAT mirroring disabled, one FAT live) |

@@ -780,12 +780,12 @@ driver from the calling cog and returned at once; and the date survived `stop()`
 **Now:** the clock is an anchor on the P2's 64-bit system counter: `setDate()` records the date,
 the worker's counter at that instant and the clock rate, and the time at any later instant is the
 date plus the clocks since. No command, however long, loses time; each stamp carries the instant
-it was written, and `getDate()` computes the time of its own instant on the calling cog and never
-waits for the worker. A change of `clkfreq` is followed at the next driver call, or with no call
+it was written, and `getDate()` is a queued request the worker answers with the time of the moment
+it serves it. A change of `clkfreq` is followed at the next driver call, or with no call
 at the idle worker's next timed wake (about a second later; a lower clock leaves the clock slow
 by up to a second times the ratio of the old rate to the new, less one, 2.2 s for 320 to 100 MHz,
 and a higher clock fast by under a second): make the change while the driver is idle, then call
-`unmount()` and `mount()` at once. Four behaviours differ from v1.7.0:
+`unmount()` and `mount()` at once. Five behaviours differ from v1.7.0:
 
 1. **A date no longer survives `stop()` and `start()`.** The clock belongs to the driver
    session: `unmount()` and `mount()` keep it running, `stop()` ends it, and the next session
@@ -801,16 +801,26 @@ and a higher clock fast by under a second): make the change while the driver is 
    outstanding it returns `E_ASYNC_BUSY` and sets nothing; v1.7.0's returned at once and never
    refused.
    *What to change:* collect or cancel the async operation first.
-4. **The demo shell's `date` command** (`src/DEMO/SD_demo_shell.spin2`) sets the clock for the
+4. **`getDate()` is a queued request too.** The worker answers it, so it waits behind other
+   cogs' calls and behind the command the worker is running: a `getDate()` made during a long
+   command (a free-space scan of a large card, a long multi-block transfer) returns when that
+   command ends, with the time then. From a cog whose own async operation is outstanding it is
+   refused: all six values are 0 and `ERROR()` reads `E_ASYNC_BUSY`. It now writes `ERROR()`
+   like every request (`SUCCESS`, or `E_NOT_MOUNTED` outside a session, where it still returns
+   the mount default); v1.7.0's left `ERROR()` untouched.
+   *What to change:* do not call `getDate()` from a time-critical loop that must not wait;
+   collect or cancel this cog's async operation before calling it; read `ERROR()` before
+   `getDate()` when you want an earlier call's outcome.
+5. **The demo shell's `date` command** (`src/DEMO/SD_demo_shell.spin2`) sets the clock for the
    current driver session only. `format`, `audit` and `fsck` stop the driver when no volume is
    mounted (with one mounted they unmount, which keeps the date), and `card` and `bench` stop it
    only when they started it, that is, when no volume was mounted on entry. A stop ends the
    date, and the clock then reads the mount default until `date` is entered again. The shell's
    help says so.
 
-`getDate()` now computes one instant on the calling cog, so its six results always belong to
-one instant. Before the first `start()` it returns the mount default; before, it returned a
-zero stamp (year 1980, month and day 0) until the first mount.
+`getDate()`'s six results always belong to one instant: the worker computes them together. Before
+the first `start()` it returns the mount default; before, it returned a zero stamp (year 1980,
+month and day 0) until the first mount.
 
 **The idle worker sleeps.** With no calls it wakes about once a second instead of polling, so
 three windows that were about a millisecond are now about a second (`IDLE_WAKE_MS`): a new program

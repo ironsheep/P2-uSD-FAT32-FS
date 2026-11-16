@@ -796,7 +796,8 @@ What to know about the clock:
 
 - **It belongs to the driver session.** `unmount()` and `mount()` keep it running. `stop()` ends it, and the next session starts at the mount default, 2009-01-27 07:00:00, until `setDate()` is called again. Between a `stop()` and the next `start()`, `getDate()` reads that default.
 - **`setDate()` is a queued command.** It is served in turn with every other cog's commands, and the time it sets is the time of the call, however long it waited. Before `start()` it returns `E_NOT_MOUNTED` and sets nothing; from a cog whose own async operation is outstanding it returns `E_ASYNC_BUSY`.
-- **Two seconds is FAT's storage resolution**, so `getDate()` and the stamps read back even seconds. `getDate()` computes the time of its own instant on the calling cog and never waits for the worker, during a long command too, and each stamp a command writes carries the instant it was written.
+- **Two seconds is FAT's storage resolution**, so `getDate()` and the stamps read back even seconds. Each stamp a command writes carries the instant it was written.
+- **`getDate()` is a queued request, like `setDate()`.** The worker answers it with the time of the moment it serves it, so a `getDate()` made during a long command (a free-space scan of a large card, a long multi-block transfer) returns when that command ends, with the time then. From a cog whose own async operation is outstanding it is refused: all six values are 0 and `ERROR()` reads `E_ASYNC_BUSY`.
 - **The range is 1980–2107.** At 2107-12-31 23:59:58 the clock stops rather than wrapping to 1980.
 - **It is not battery-backed.** A reset loses it, so a program sets it at the start of every session.
 - **Change `clkfreq` only while the driver is idle, then call `unmount()` and `mount()` at once.** The driver cannot see the change itself: the clock counts at the old rate until the worker notices it, which is at the next driver call, or with no call at the idle worker's next timed wake (about `IDLE_WAKE_MS`, one second, later). A lower clock leaves the clock slow by up to `IDLE_WAKE_MS` x (old rate / new rate - 1) (2.2 s for 320 to 100 MHz, 15 s for 320 to 20 MHz) and a higher clock fast by under a second. The rest of a command that is running across the change is counted at the old rate.
@@ -835,7 +836,12 @@ sd.closeFileHandle(handle)
 PUB getDate() : year, month, day, hour, minute, second
 ```
 
-Returns the clock: the date and time the next new or changed file is stamped with. Outside a driver session (before the first `start()`, and after `stop()`), and inside one before `mount()` or `setDate()`, it returns the mount default, 2009-01-27 07:00:00. It copies the clock record the worker publishes (read under a sequence count, so the copy is whole) and computes the time of its own instant on the calling cog, so the six results always belong to one instant, and it never waits for the worker. If the worker dies in the first counter wrap of a session, before its clock has settled, it reads one wrap (13.4 s at 320 MHz) short for each wrap since the worker's last reading, until the next `stop()` or `start()`. Seconds are even values only (FAT32 stores seconds / 2).
+Returns the clock: the date and time the next new or changed file is stamped with. It is a queued request: the worker computes the time from its own reading of the system counter when it serves the call, exactly as it computes a directory entry's stamp, so the six results always belong to one instant, whichever cog calls. The call waits its turn behind other cogs' calls and behind the command the worker is running, and returns the time of the moment it was served.
+
+- Outside a driver session (before the first `start()`, and after `stop()`) no worker answers: it returns the mount default, 2009-01-27 07:00:00, and `ERROR()` reads `E_NOT_MOUNTED`. Inside a session, before `mount()` or `setDate()`, the worker answers with the same default and `ERROR()` reads `SUCCESS`.
+- From a cog whose own async operation is outstanding it is refused, as every blocking call is: all six values are 0 and `ERROR()` reads `E_ASYNC_BUSY`. Collect the operation with `getResult()`, or cancel it, first.
+
+Seconds are even values only (FAT32 stores seconds / 2).
 
 ```spin2
 ' Read current driver clock

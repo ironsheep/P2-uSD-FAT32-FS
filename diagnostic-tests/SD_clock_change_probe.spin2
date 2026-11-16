@@ -29,10 +29,12 @@
 ''     return;
 ''   - change UNANNOUNCED_CHANGE (a decrease, 320 -> 100 MHz) is followed by no call: the idle
 ''     worker's timed duties notice it. Its t is measured too: from the clkset() to the first
-''     debugClockState() whose rate equals the new clkfreq, polled every millisecond of this
-''     cog's own slices. It must be at most IDLE_WAKE_MS x f_old / f_new + 50 ms (3.25 s here: the
-''     sleep in progress counted in clocks of the old rate). The next change is made only after
-''     the detection, since that bound is longer than CHANGE_GAP_MS.
+''     debugClockAnchor() whose rate equals the new clkfreq, polled every millisecond of this
+''     cog's own slices. That getter is plain reads and makes no request: every request makes
+''     the worker follow a clkfreq change at its dispatch, so a poll by request would itself
+''     follow the change and measure nothing. It must be at most IDLE_WAKE_MS x f_old / f_new +
+''     50 ms (3.25 s here: the sleep in progress counted in clocks of the old rate). The next change
+''     is made only after the detection, since that bound is longer than CHANGE_GAP_MS.
 ''
 '' THE PROBE'S OWN COUNT. This cog counts the time since setDate() itself: every stretch between
 '' two changes is a GETCT() difference converted at the clkfreq in force during it, and each
@@ -41,11 +43,15 @@
 '' hundred microseconds per change. The count in clocks is printed per stretch, because the sum of
 '' twelve stretches at two rates does not fit one long.
 ''
-'' THE DECISIVE PRINTOUT, for every change: clkfreq before and after; the clock now
-'' (debugClockState(): the rate, the day, the second of the day, the clocks past it) and the
-'' anchor (debugClockAnchor(): the same four fields) before the change and after it was followed;
-'' the stretch's count in clocks and the elapsed count in seconds; the measured t where there is
-'' one; and getDate(). At the end of each arm: the clock's advance against the probe's count.
+'' THE DECISIVE PRINTOUT, for every change: clkfreq before and after; the anchor
+'' (debugClockAnchor(): the rate, the day, the second of the day, the clocks past it, plain
+'' reads) and the clock now (debugClockState(): the same four fields, a request the worker
+'' serves) before the change and after it was followed, the anchor read first; the stretch's
+'' count in clocks and the elapsed count in seconds; the measured t where there is one; and
+'' getDate(). Whether a change was followed when its call returned is read from the anchor's
+'' rate, before any other request. The busy change's "before" clock is not read, as the request
+'' would wait for the hold and move the change past it: its fields print as 0. At the end of each
+'' arm: the clock's advance against the probe's count.
 ''
 ''   ARM 1 (the clock follows): the clock's advance, with the two errors added back (each
 ''     t x (f_new / f_old - 1) with its own measured t), equals the probe's count within 2 s.
@@ -209,7 +215,7 @@ PUB go() | suiteCog
     utils.prepWorkerStacks(@h0_stack, 1, H0_STACK_LONGS)
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
-        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
 
     utils.reportWorkerStacks(@h0_stack, 1, H0_STACK_LONGS)
@@ -375,10 +381,10 @@ PRI runArm(bControl) | arm, idx, kind, segStart, stretchClocks, ctBefore, ctAfte
         case kind
             KIND_ANNOUNCED:
                 ann_count[arm]++
-                if snap_after[0] == clkfreq
+                if snap_after[4] == clkfreq                ' the anchor's rate, read before the snapshot's own request
                     ann_followed[arm]++
             KIND_BUSY:
-                if snap_after[0] == clkfreq
+                if snap_after[4] == clkfreq
                     busy_followed[arm] := 1
         debug(" ")
         debug("  change ", udec_(idx), ", ", zstr_(kindText(kind)), ": clkfreq ", udec_(fBefore), " -> ", udec_(clkfreq), "; debugOnClockChange() ", sdec_(status))
@@ -476,21 +482,27 @@ PRI errorUs(tUs, fOld, fNew) : errUs
         errUs := -MULDIV64(tUs, fOld - fNew, fOld)
 
 PRI takeSnapshot(pSnap) | hz, dayNum, sod, fracClocks
-' The clock now (debugClockState()) and the anchor (debugClockAnchor()) into SNAP_LONGS longs.
+' The anchor (debugClockAnchor(), plain reads) and then the clock now (debugClockState(), a
+' request) into SNAP_LONGS longs: the clock now in longs 0-3, the anchor in 4-7. The anchor is
+' read first, so its rate says what the worker had followed before this snapshot's own request
+' made it follow anything. While the holder's hold runs the clock now is not read, as the
+' request would wait for the hold: longs 0-3 are 0.
 '
 ' @param pSnap - Hub address of SNAP_LONGS longs
 ' @local hz - A rate (and dayNum, sod, fracClocks)
 
-    hz, dayNum, sod, fracClocks := readClockState()
-    LONG[pSnap][0] := hz
-    LONG[pSnap][1] := dayNum
-    LONG[pSnap][2] := sod
-    LONG[pSnap][3] := fracClocks
     hz, dayNum, sod, fracClocks := sd.debugClockAnchor()
     LONG[pSnap][4] := hz
     LONG[pSnap][5] := dayNum
     LONG[pSnap][6] := sod
     LONG[pSnap][7] := fracClocks
+    hz, dayNum, sod, fracClocks := 0, 0, 0, 0
+    if h0_cmd == H0_IDLE
+        hz, dayNum, sod, fracClocks := readClockState()
+    LONG[pSnap][0] := hz
+    LONG[pSnap][1] := dayNum
+    LONG[pSnap][2] := sod
+    LONG[pSnap][3] := fracClocks
 
 PRI printSnapshot(pTag, pSnap)
 ' Print one snapshot on a line.
@@ -520,7 +532,9 @@ PRI readClockState() : hz, day, sod, fracClocks | dayA, sodA, dayC, sodC
 
 PRI waitFollow(fNew, maxMs) : bFound, ctDetect | tb, count, clkMs, hz
 ' Poll, once per millisecond of this cog's own slices at the clkfreq in force, until the rate the
-' clock counts at equals fNew, for at most maxMs.
+' clock counts at equals fNew, for at most maxMs. The rate is the anchor's, from
+' debugClockAnchor(), which makes no request: a request would make the worker follow the change
+' at its dispatch, and the poll would measure itself instead of the idle worker's timed duties.
 '
 ' @param fNew - The rate to wait for
 ' @param maxMs - The longest poll, in ms
@@ -538,7 +552,7 @@ PRI waitFollow(fNew, maxMs) : bFound, ctDetect | tb, count, clkMs, hz
         if (GETCT() - tb) +>= clkMs
             tb += clkMs
             count++
-            hz, _, _, _ := sd.debugClockState()
+            hz, _, _, _ := sd.debugClockAnchor()
             if hz == fNew
                 ctDetect := GETCT()
                 bFound := TRUE
@@ -577,7 +591,7 @@ PRI startHolder()
 
     if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"holder")
         h0_cmd := H0_IDLE
-        h0_cog := cogspin(utils.COG_HELPER_BASE, holderMain(), utils.workerStack(@h0_stack, 0, H0_STACK_LONGS))
+        h0_cog := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, holderMain(), utils.workerStack(@h0_stack, 0, H0_STACK_LONGS)))
 
 PRI stopHolder() | t0
 ' Tell the holder to leave and wait, bounded, for its cog to stop. Safe when it never ran.

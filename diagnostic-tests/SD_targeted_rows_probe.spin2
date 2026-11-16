@@ -1,0 +1,1671 @@
+{Spin2_v46}
+'' =================================================================================================
+''
+''   File....... SD_targeted_rows_probe.spin2
+''   Purpose.... Repeats the driver's read, write, append, chain-restore, hint and file-date paths,
+''               each judged by raw read-back of the card's own bytes, and prints the records each
+''               verdict rests on. A wrong result is a scored failure.
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... 16 NOV 2026
+''
+'' =================================================================================================
+''
+'' RUN IT.   cd tools && ./run_test.sh ../diagnostic-tests/SD_targeted_rows_probe.spin2 -t 240
+'' RUNTIME.  About 90 s on an 8 GB card at 320 MHz (estimated from the work done, not measured).
+'' THE CARD. Any FAT32 card behind an MBR with a few megabytes free; the regression card as it
+''           stands is the intended state. Nothing is formatted. Every file it makes is in the
+''           root, is named RP<something>.BIN, and is deleted before the program ends. The raw
+''           writes touch only FAT sectors, one directory sector, FSInfo and, once, the first
+''           sector past the last cluster's FAT cell, each saved first and written back as found.
+''           A plant is put back only from an image that was read, on every path the program itself
+''           completes. A run that hangs or is cut by the harness between a plant and its put-back
+''           leaves that plant: the FSInfo and FAT[1] plants carry a mark the next run reports, and a
+''           planted chain leaves its file, which the next run cannot delete and reports. Either is
+''           repaired by fsck or a format.
+''
+'' THE JUDGE. The raw-read oracle isp_rt_filemap, which reads the card's own sectors through the
+'' driver's raw reads and takes the geometry, chains and entries from them. Every verdict below
+'' is what that raw reading shows, set against the bytes the program computed for itself; the
+'' driver's own answers are printed beside it and judged the same way. The run opens with the
+'' oracle's known answers ("instrument ok" or "instrument BROKEN") and the card's records.
+''
+'' STARTUP. FSInfo is read first. If it carries this probe's plant mark in FSI_Reserved2, an
+'' earlier run of this probe died between a plant and its put-back: that is a scored failure,
+'' FSInfo is not taken to be as found, and the groups that plant are NOT RUN until the card is
+'' repaired. FAT[0] and FAT[1] of both FATs are then read once, before any plant or any call
+'' across a planted link, and are written back raw after the final unmount on every path, read
+'' back, and the restore is scored. This matters because a driver call that crosses a bad link
+'' leaves the volume flagged, and the next unmount would otherwise write that flag into FAT[1].
+''
+'' THE GROUPS, in order, each repeated for the laps named by the constants below:
+''   STAMPED FILE. A file of RW_BYTES written with the position pattern, closed and synced: in
+''       aligned 2048-byte calls in the first two laps, in calls of mixed lengths in the last.
+''       The card's bytes are checked raw against the pattern, then read back through the driver
+''       in calls of other mixed lengths, the read buffer filled before every read with the
+''       complement of the expected bytes so an untouched byte cannot pass as data. At six fixed
+''       offsets spread across the file, the card's byte, the driver's byte and the expected byte
+''       are printed whether or not they agree, BEFORE the file is deleted, and the whole 2048-byte
+''       block of each is seeked to and read and judged. Every mismatch prints its offset, the
+''       byte the driver returned, the byte the card holds and the byte expected, the expected
+''       byte taken by two routes, and names which of the three is the odd one. The three routes
+''       to the expected byte (patternByte(), a byte of patternLong(), a byte of patternFill())
+''       all pass through the oracle's one pattern function, so they would catch an indexing or
+''       byte-lane error on this cog, not an error in the pattern function; they are compared at
+''       those offsets and at a spread of others.
+''   APPEND. A file is created with 100 bytes, closed, opened again for writing and 50 bytes are
+''       appended in the middle of the first sector, closed, with NO sync(). The file is read back
+''       through the driver, then its first sector is read raw, with the status of that read
+''       printed: the card must hold the 100 bytes and the 50 after them.
+''   CHAIN RESTORE, MOUNTED. A file of two clusters is made.
+''       With the volume mounted, FAT sector 0 of both FATs, the sectors holding its first
+''       cluster's cell in both FATs and its entry's sector are saved; a bad link is planted in
+''       FAT1 only (a different link value each lap) and read back. The driver is then asked to
+''       cross the link: a write handle opened and parked BEFORE the plant is written across it,
+''       and a read handle is opened after the plant and read across it and seeked past it. Each
+''       call is named on a line BEFORE it runs, so a call that never returns is named by the last
+''       line, and any step over STEP_SLOW_MS is a failure. Each crossing must return E_BAD_CHAIN
+''       after every sector before the link was read or written, FAT2 must be untouched, and the
+''       sector the link would name must be unchanged. The saved images are then written back and
+''       read back byte for byte, the file is read through the driver and deleted, and its cells
+''       must read free in both FATs. Every link value planted lies past the last cluster, so it
+''       names no sector inside the volume: the "named sector unchanged" check then has nothing to
+''       compare and passes, and the program never writes outside the volume (its write guard
+''       refuses it). The raw writes are made mounted, with no
+''       handle holding unwritten data at a plant or a restore; each write is read back at once,
+''       and the crossings and the read after the restore show whether the driver served the
+''       sectors that were written. The restore is preceded by a sync() in lap 1 only, so a
+''       race with the driver's own writes is not hidden by it.
+''   HINT PLANT. Two laps. The first: with the driver unmounted (raw mode), FSInfo is planted
+''       with a next-free hint naming the first cell PAST the last cluster, and that cell is made
+''       free in the FAT1 padding sector (FAT1 only), each read back; the volume is mounted, a
+''       one-byte file is written, and the first cluster it was given is read raw and must lie in
+''       2 .. last cluster; the file is deleted; the padding sectors and then FSInfo are written
+''       back as found. The driver ignores a hint past the last cluster, so this lap guards
+''       against a regression and does not reproduce a known failure. The second lap writes
+''       FSInfo (with the mark) first, then plants FAT[1] of both FATs with a free count and a
+''       hint naming a free cluster inside the volume; the file's first cluster must be that
+''       cluster, never 0, and deleteFile() must succeed. If any put-back fails the plant groups
+''       are disabled for the rest of the run, so no later lap takes a planted card as found.
+''   DATED FILE. The first lap is setDate(2000,1,1,0,0,0), a file created, written and closed,
+''       NO sync(). Later laps set 12:00:00 and do sync(). The
+''       handle createFileNew() returned, the driver's directory listing, and the entry read raw
+''       (found, creation and modification dates and time) are all printed and judged: the
+''       listing must hold the name once, both dates must be $2821, and the time must be the one
+''       set, within the clock's one 2-second tick.
+''
+'' NOT TESTED. A hang with no step to name, and a harness budget. The directory miss has its own
+'' program (SD_dir_name_loop_probe).
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' The observer (cog 0) and the probe body (cog 1) print; the driver's worker (cog 2) never does.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debug channels: the one set every suite and isp_rt_utilities share, chosen by -D VERBOSE_DIAG.
+     DEBUG_MASK      = utils.RT_DEBUG_MASK
+
+     ' The debugger's receive pin, moved off P63 as every suite moves it.
+     DEBUG_PIN_RX    = 54
+
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+#else
+     SD_CS   = 60
+     SD_MOSI = 59
+     SD_MISO = 58
+     SD_SCK  = 61
+#endif
+
+     SUITE_STACK_LONGS = 1024
+
+     CK_WORK_LONGS   = map.SELF_CHECK_WORK_BYTES / 4    ' the scratch the oracle's self-check needs
+     SECTOR_BYTES    = map.SECTOR_BYTES
+     SECTOR_LONGS    = SECTOR_BYTES / 4
+     CELLS           = map.CELLS_PER_SECTOR
+     CELL_MASK       = map.CELL_MASK
+     CELL_BAD        = map.CELL_BAD
+     NIBBLE_MASK     = $F000_0000                       ' the reserved high 4 bits of a FAT cell
+     FSI_RESERVED2_OFS = 496                            ' FSI_Reserved2: 12 bytes the specification keeps 0
+     FSI_PLANT_MARK  = $5250_5442                       ' the probe's mark in FSI_Reserved2 while a plant is on the card
+     DE_CRT_TIME     = 14                               ' WORD: an entry's creation time
+     DE_CRT_DATE     = 16                               ' WORD: its creation date
+     DE_WRT_TIME     = 22                               ' WORD: its modification time
+     DE_WRT_DATE     = 24                               ' WORD: its modification date
+     STAMP_DATE      = (2000 - 1980) << 9 | 1 << 5 | 1  ' 2000-01-01 as a FAT date: $2821
+     UNSET           = -9999                            ' a result no step produced
+
+     ' How many times each group repeats, and the sizes it works at
+     RW_LAPS         = 3
+     RESTORE_LAPS    = 3                                ' one planted link value per lap: the bad mark, past the volume, 1
+     HINT_LAPS       = 2                                ' lap 0 the padding case, lap 1 the in-volume case
+     DATE_LAPS       = 3                                ' lap 0 midnight with no sync, the others 12:00 with a sync
+     BLOCK_BYTES     = 2048                             ' the aligned call and block length
+     RW_BYTES        = 133 * BLOCK_BYTES                ' 272_384: whole blocks, reaching past the last probe offset
+     RW_BUF_BYTES    = 4096
+     LEAD_BYTES      = 100                              ' the append group: written first
+     APPEND_BYTES    = 50                               ' ... and appended after it
+     LEAD_FILL       = $B1
+     APPEND_FILL     = $C2
+     APPEND_LAPS     = 3
+     CHUNK_COUNT     = 6                                ' entries of chunkTab
+     READ_COUNT      = 5                                ' entries of readTab
+     PROBE_COUNT     = 6                                ' entries of probeTab
+     ARITH_SPREAD    = 64                               ' further offsets the expected byte is taken by three routes
+     MISMATCH_MAX    = 8                                ' mismatch records printed per run
+     CHAIN_MAX       = 8
+     STEP_SLOW_MS    = 3_000                            ' a step longer than this is a failure
+     SALT_RW         = 40                               ' pattern salts: one per group, plus the lap
+     SALT_CHAIN      = 60
+     SALT_HINT       = 80
+
+' Raw access for the oracle and the plants, and the worker-stack check every driver suite builds
+#pragma exportdef SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+    map   : "isp_rt_filemap"                    ' the raw-read oracle
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+DAT { probe cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack: it is isp_stack_check's guard long.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+DAT { buffers }
+
+    ckWork          LONG    0[CK_WORK_LONGS]                ' the oracle self-check's scratch
+    wBuf            LONG    0[RW_BUF_BYTES / 4]             ' bytes written through the driver
+    rBuf            LONG    0[RW_BUF_BYTES / 4]             ' bytes read back through the driver
+    ioBuf           LONG    0[SECTOR_LONGS]                 ' one sector read or built raw
+    planBuf         LONG    0[SECTOR_LONGS]                 ' a second sector built raw
+    chkBuf          LONG    0[SECTOR_LONGS]                 ' one sector read back
+    fat1Img         LONG    0[SECTOR_LONGS]                 ' FAT1's sector of the first cluster's cell, as found
+    fat2Img         LONG    0[SECTOR_LONGS]                 ' FAT2's, as found
+    fat0Img         LONG    0[2 * SECTOR_LONGS]             ' each FAT's sector 0, as found
+    dirImg          LONG    0[SECTOR_LONGS]                 ' the entry's directory sector, as found
+    fsiImg          LONG    0[SECTOR_LONGS]                 ' FSInfo as found
+    pad1Img         LONG    0[SECTOR_LONGS]                 ' FAT1's padding sector as found
+    pad2Img         LONG    0[SECTOR_LONGS]                 ' FAT2's
+    wildImg         LONG    0[SECTOR_LONGS]                 ' the sector a planted link would name
+    entBuf          LONG    0[8]                            ' one directory slot read raw
+    chainSaved      LONG    0[CHAIN_MAX]                    ' the chain file's clusters
+    oneBuf          BYTE    0[8]                            ' one byte read raw
+    arithBuf        BYTE    0[8]                            ' one pattern long, built by patternFill()
+
+    ' Call lengths: writes and reads never share a rhythm, so the sector boundaries fall at different places
+    chunkTab        WORD    4096, 1000, 512, 33, 2048, 7
+    readTab         WORD    512, 4096, 1000, 4, 2048
+
+    ' Offsets judged at every lap: spread across the file, in different sectors, 2 KB blocks and 64 KB stretches
+    probeTab        LONG    3_156, 44_141, 60_581, 99_695, 118_397, 261_900
+
+DAT { names }
+
+    name83Stamp     BYTE    "RPSTAMP BIN"
+    pathStamp       BYTE    "RPSTAMP.BIN", 0
+    name83Chain     BYTE    "RPCHAIN BIN"
+    pathChain       BYTE    "RPCHAIN.BIN", 0
+    name83Hint      BYTE    "RPHINT  BIN"
+    pathHint        BYTE    "RPHINT.BIN", 0
+    name83Date      BYTE    "RPDATE  BIN"
+    pathDate        BYTE    "RPDATE.BIN", 0
+    name83First     BYTE    "RPAPEND BIN"
+    pathFirst       BYTE    "RPAPEND.BIN", 0
+    pathDot         BYTE    ".", 0
+
+DAT { the card and the state of the run }
+
+    clusBytes       LONG    0
+    nClusters       LONG    0
+    lastClus        LONG    0
+    fatSec          LONG    0[2]
+    fsiSec          LONG    -1
+    dataEnd         LONG    0                               ' the sector after the volume's last cluster
+    bTwoFats        LONG    FALSE
+    bHintOk         LONG    FALSE                           ' two FATs, a FSInfo sector of the reserved area with valid signatures, and no plant mark left
+    bRawNow         LONG    FALSE                           ' endSession() put the card in raw mode
+    curFirst        LONG    0                               ' the first cluster of the file the mismatch records read
+    mismatchShown   LONG    0
+    startCells      LONG    0[4]                            ' FAT1's FAT[0], FAT[1], then FAT2's, read at the start
+    bStartCap       LONG    FALSE                           ' all four were read before any plant
+    stepNo          LONG    0
+    stepMs          LONG    0
+    slowSteps       LONG    0
+    failedSteps     LONG    0
+
+PUB go() | suiteCog
+'' Probe entry point: cog 0 launches the body on cog 1, watches it, prints the totals and
+'' END_SESSION, exactly as a suite does.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody() | status, bBack
+' Runs on cog 1. The groups leave the volume mounted, so this unmounts it, writes FAT[0] and
+' FAT[1] of both FATs back raw as they were read at the start (the last unmount may have written
+' a flag a planted link raised), scores that, stops the worker as every suite does, then sets the
+' done flag.
+'
+' @local status - unmount()'s status
+' @local bBack - FAT[0] and FAT[1] of both FATs read back as at the start
+
+    runTests()
+    status := sd.unmount()
+    utils.startTest(@"FAT[0] and FAT[1] of both FATs are written back as they were at the start, after the final unmount, and read back so")
+    if bStartCap
+        stepNo := 0
+        bRawNow := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+        bBack := bRawNow
+        if bRawNow
+            bBack := backFat(0, TRUE)
+            bBack := backFat(1, TRUE) AND bBack
+        utils.evaluateBool(bBack, @"both FATs' FAT[0] and FAT[1] read back as at the start", TRUE)
+    else
+        utils.recordNotRun(@"FAT[0] and FAT[1] were not read at the start, so nothing was planted")
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
+    suite_done := 1
+
+PRI runTests() | status, lap
+' The groups, in the order the header lists them. Every group starts and ends mounted.
+'
+' @local status - mount()'s status
+' @local lap - The lap of a group
+
+    debug(" ")
+    debug("  SD Targeted Rows Probe")
+
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount SD card")
+        return
+
+    utils.startTest(@"Driver worker runs on its mapped cog")
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+    ifnot oracleReady()
+        return
+    ifnot cleanSlate()
+        return
+
+    repeat lap from 0 to RW_LAPS - 1
+        stampLap(lap)
+    repeat lap from 0 to APPEND_LAPS - 1
+        appendLap(lap)
+    repeat lap from 0 to RESTORE_LAPS - 1
+        restoreLap(lap)
+    repeat lap from 0 to HINT_LAPS - 1
+        if lap == 0
+            padHintLap()
+        else
+            hintLap(lap)
+    repeat lap from 0 to DATE_LAPS - 1
+        dateLap(lap)
+    cleanup()
+
+PRI oracleReady() : bReady | mask, cardMask, status, vbr
+' The oracle's known answers, printed as one instrument verdict, then its reading of the card's
+' geometry and of the card's own records, then the startup check of FSInfo's plant mark.
+'
+' @returns bReady - TRUE when the self-check holds, the geometry loaded and the card's records agree
+' @local mask - selfCheck()'s failing check groups
+' @local cardMask - cardCheck()'s failing checks
+' @local status - fsInfo()'s status
+' @local vbr - The boot record's sector
+
+    utils.startTestGroup(@"The raw oracle's known answers")
+
+    utils.startTest(@"selfCheck(): every oracle method gives the answer worked out for the synthetic volume and its damaged variants")
+    mask := map.selfCheck(@ckWork)
+    if mask == 0
+        debug("  instrument ok")
+    else
+        debug("  instrument BROKEN: ", zstr_(map.selfCheckName(mask)), " (mask ", uhex_(mask), ")")
+    utils.evaluateSingleValueHex(mask, @"failing check groups", 0)
+
+    bReady := FALSE
+    if mask == 0
+        bReady := map.loadVolume() == sd.SUCCESS
+    bReady := utils.requireSetup(bReady, @"SETUP: the oracle is sound and reads the card's geometry: 512-byte sectors, FAT32")
+    if bReady
+        cardMask := map.cardCheck() & !(map.CARD_NO_BACKUP | map.CARD_FSINFO)
+        if cardMask <> 0
+            debug("  cardCheck: ", zstr_(map.cardCheckName(cardMask)), " (mask ", uhex_(cardMask), ")")
+        bReady := utils.requireSetup(cardMask == 0, @"SETUP: the card's own records agree (cardCheck)")
+    ifnot bReady
+        return
+
+    clusBytes := map.clusterBytes()
+    nClusters := map.clusterCount()
+    lastClus := map.lastCluster()
+    fatSec[0] := map.fatStart(0)
+    fatSec[1] := map.fatStart(1)
+    fsiSec := map.fsInfoSector()
+    dataEnd := map.dataStart() + nClusters * map.secPerClus()
+    vbr := map.vbrSector()
+    _, _, status := map.fsInfo()
+    bTwoFats := map.fatCount() == 2
+    bHintOk := bTwoFats AND fsiSec <> -1 AND status == sd.SUCCESS AND fsiSec <> vbr AND fsiSec - vbr +< fatSec[0] - vbr
+    utils.noteValues4(@"  volume: %u sectors per cluster, %u clusters, %u FATs, FSInfo at %d", map.secPerClus(), nClusters, map.fatCount(), fsiSec)
+
+    ' FAT[0] and FAT[1] of both FATs as found, before any plant or any call across a planted link
+    bStartCap := FALSE
+    if bTwoFats
+        bStartCap := sd.readSectorRaw(fatSec[0], @fat0Img) == sd.SUCCESS
+        if bStartCap
+            bStartCap := sd.readSectorRaw(fatSec[1], @fat0Img + SECTOR_BYTES) == sd.SUCCESS
+        if bStartCap
+            startCells[0] := LONG[@fat0Img][0]
+            startCells[1] := LONG[@fat0Img][1]
+            startCells[2] := LONG[@fat0Img][SECTOR_LONGS]
+            startCells[3] := LONG[@fat0Img][SECTOR_LONGS + 1]
+            utils.noteValues4(@"  FAT[0] and FAT[1] at the start: FAT1 %x %x, FAT2 %x %x", startCells[0], startCells[1], startCells[2], startCells[3])
+
+    ' A plant mark on the card means an earlier run died between a plant and its put-back
+    if bHintOk
+        if sd.readSectorRaw(fsiSec, @ioBuf) == sd.SUCCESS
+            if utils.rd32(@ioBuf, FSI_RESERVED2_OFS) == FSI_PLANT_MARK
+                bHintOk := FALSE
+                utils.requireSetup(FALSE, @"SETUP: FSInfo carries no plant mark of this probe (an earlier run died mid-plant: FSInfo and FAT[1] are not as found; run fsck or format the card before the plant groups can run)")
+
+PRI cleanSlate() : bOk | idx, status, pPath
+' Deletes, through the driver, what an earlier run of this probe left, so every group starts from
+' an absent name.
+'
+' @returns bOk - TRUE when every name is absent and a sync() landed
+' @local idx - A name
+' @local status - A delete's status
+' @local pPath - Its path
+
+    bOk := TRUE
+    repeat idx from 0 to 4
+        pPath := pathOf(idx)
+        status := sd.deleteFile(pPath)
+        if status <> sd.SUCCESS AND status <> sd.E_FILE_NOT_FOUND
+            utils.noteValue(@"  an earlier run's %s could not be deleted: run fsck or format the card", pPath)
+            bOk := FALSE
+        elseif status == sd.SUCCESS
+            utils.noteValue(@"  an earlier run left %s: deleted", pPath)
+    bOk := bOk AND sd.sync() == sd.SUCCESS
+    bOk := utils.requireSetup(bOk, @"SETUP: no file of an earlier run is left in the root")
+
+' =================================================================================================
+' The stamped file
+' =================================================================================================
+
+PRI stampLap(lap) | salt, handle, pos, chunk, written, idx, wStatus, closeStatus, syncStatus, entStatus, entSec, entOfs, first, rawSize, rawBad, rawStatus, nDrvBad, drvTotal, got, sizeNow, nArith, nProbeBad, delStatus, absentStatus, createHandle, openHandle, blockStart, seekStatus, nBlockBad, sector, rawOne, drvOne, expOne, bytesOut
+' One lap: write the stamped file, judge it raw, read it back through the driver, print the card's,
+' the driver's and the expected byte at the fixed offsets and read their whole 2 KB blocks, then
+' delete the file.
+'
+' @param lap - The lap, 0 up
+' @local salt - The lap's pattern salt
+' @local handle - A handle
+' @local pos - Bytes written, then read
+' @local chunk - A call's length
+' @local written - writeHandle()'s count
+' @local idx - A call or an offset
+' @local wStatus - The write loop's status
+' @local closeStatus - The close's status
+' @local syncStatus - The sync's status
+' @local entStatus - The oracle's lookup of the entry
+' @local entSec - The entry's sector
+' @local entOfs - Its offset
+' @local first - Its first cluster
+' @local rawSize - Its size, read raw
+' @local rawBad - The first offset the card's bytes differ from the pattern at, -1 for none
+' @local rawStatus - That check's status
+' @local nDrvBad - Bytes the driver returned that differ from the pattern
+' @local drvTotal - Bytes the driver returned
+' @local got - A read's count
+' @local sizeNow - fileSizeHandle()
+' @local nArith - Offsets where the three routes to the expected byte disagree
+' @local nProbeBad - Fixed offsets where the card or the driver differs from the expected byte
+' @local delStatus - The delete's status
+' @local absentStatus - The oracle's lookup after the delete
+' @local createHandle - createFileNew()'s return
+' @local openHandle - openFileRead()'s return
+' @local blockStart - The 2048-byte block an offset lies in
+' @local seekStatus - The seek to it
+' @local nBlockBad - Bytes of those blocks that differ from the pattern, and blocks not read whole
+' @local sector - A sector
+' @local rawOne - The card's byte at an offset
+' @local drvOne - The driver's
+' @local expOne - The expected
+' @local bytesOut - Bytes writeHandle() took in all
+
+    salt := SALT_RW + lap
+    utils.noteValues3(@"  stamped-file lap %u: %u bytes, pattern salt %u", lap, RW_BYTES, salt)
+    wStatus := UNSET
+    closeStatus := UNSET
+    syncStatus := UNSET
+    pos := 0
+    bytesOut := 0
+    createHandle := sd.createFileNew(@pathStamp)
+    if createHandle >= 0
+        wStatus := sd.SUCCESS
+        idx := 0
+        repeat while pos < RW_BYTES
+            if lap < 2
+                chunk := BLOCK_BYTES                            ' aligned 2048-byte calls
+            else
+                chunk := WORD[@chunkTab][idx // CHUNK_COUNT] <# (RW_BYTES - pos)
+            idx++
+            map.patternFill(@wBuf, chunk, salt, pos)
+            written := sd.writeHandle(createHandle, @wBuf, chunk)
+            if written <> chunk
+                wStatus := (written < 0) ? written : sd.handleError(createHandle)
+                quit
+            pos += chunk
+        bytesOut := pos
+        closeStatus := sd.closeFileHandle(createHandle)
+        syncStatus := sd.sync()
+
+    ' The card's own bytes: the entry, then every byte of the file through its chain
+    entStatus, entSec, entOfs := map.findEntry83(map.ROOT_DIR, @name83Stamp)
+    first := 0
+    rawSize := UNSET
+    if entStatus == sd.SUCCESS
+        if map.readEntry(entSec, entOfs, @entBuf) == sd.SUCCESS
+            first := map.entryCluster(@entBuf)
+            rawSize := map.entrySize(@entBuf)
+    curFirst := first
+    rawBad := UNSET
+    rawStatus := UNSET
+    if rawSize == RW_BYTES
+        rawBad, rawStatus := map.verifyFilePattern(first, 0, RW_BYTES, salt)
+    utils.noteValues5(@"  card: entry status %d, first cluster %u, size %d, raw pattern check status %d, first bad offset %d", entStatus, first, rawSize, rawStatus, rawBad)
+
+    ' The driver's read-back, in calls of other lengths
+    nDrvBad := 0
+    drvTotal := 0
+    sizeNow := UNSET
+    nBlockBad := 0
+    nProbeBad := 0
+    nArith := arithDisagreements(salt)
+    openHandle := sd.openFileRead(@pathStamp)
+    if openHandle >= 0
+        idx := 0
+        repeat while drvTotal < RW_BYTES
+            chunk := WORD[@readTab][idx // READ_COUNT] <# (RW_BYTES - drvTotal)
+            idx++
+            sentinelFill(@rBuf, chunk, salt, drvTotal)
+            got := sd.readHandle(openHandle, @rBuf, chunk)
+            if got > 0
+                if map.patternCheck(@rBuf, got, salt, drvTotal) <> -1
+                    nDrvBad += scanChunk(@rBuf, got, salt, drvTotal)
+                drvTotal += got
+            if got <> chunk
+                quit
+        sizeNow := sd.fileSizeHandle(openHandle)
+
+        ' The card's, the driver's and the expected byte at each fixed offset, before the delete. The
+        ' driver's byte comes from a seek to the offset's 2048-byte block and a read of the block
+        ' into a buffer filled with the complement of the expected bytes; the whole block is judged
+        repeat idx from 0 to PROBE_COUNT - 1
+            pos := LONG[@probeTab][idx]
+            blockStart := pos & !(BLOCK_BYTES - 1)
+            expOne := map.patternByte(salt, pos)
+            rawOne := cardByte(first, pos)
+            drvOne := UNSET
+            sentinelFill(@rBuf, BLOCK_BYTES, salt, blockStart)
+            seekStatus := sd.seekHandle(openHandle, blockStart)
+            got := UNSET
+            if seekStatus == sd.SUCCESS
+                got := sd.readHandle(openHandle, @rBuf, BLOCK_BYTES)
+                if got == BLOCK_BYTES
+                    drvOne := BYTE[@rBuf][pos - blockStart]
+                    nBlockBad += scanChunk(@rBuf, BLOCK_BYTES, salt, blockStart)
+            sector, _ := map.fileSector(first, pos)
+            utils.noteValues5(@"  offset %u (sector %u): card %d, driver %d, expected %d", pos, sector, rawOne, drvOne, expOne)
+            if got <> BLOCK_BYTES
+                utils.noteValues3(@"    block at %u: seek status %d, read returned %d", blockStart, seekStatus, got)
+                nBlockBad++
+            if rawOne <> expOne OR drvOne <> expOne
+                nProbeBad++
+        sd.closeFileHandle(openHandle)
+
+    delStatus := sd.deleteFile(@pathStamp)
+    if delStatus == sd.SUCCESS
+        delStatus := sd.sync()
+    absentStatus, _, _ := map.findEntry83(map.ROOT_DIR, @name83Stamp)
+
+    utils.startTest(@"A stamped file's bytes on the card, and as the driver returns them, are the pattern written")
+    utils.setCheckCountPerTest(17)
+    utils.evaluateSubBool(createHandle >= 0, @"createFileNew() returned a handle", TRUE)
+    utils.evaluateSubValue(wStatus, @"every writeHandle() wrote its whole call", sd.SUCCESS)
+    utils.evaluateSubValue(bytesOut, @"bytes writeHandle() took in all", RW_BYTES)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+    utils.evaluateSubValue(syncStatus, @"sync()", sd.SUCCESS)
+    utils.evaluateSubValue(entStatus, @"oracle: one live entry in the root", sd.SUCCESS)
+    utils.evaluateSubValue(rawSize, @"oracle: DIR_FileSize", RW_BYTES)
+    utils.evaluateSubValue(rawStatus, @"oracle: every byte read raw through the chain", sd.SUCCESS)
+    utils.evaluateSubValue(rawBad, @"oracle: first card byte that differs from the pattern (-1 for none)", -1)
+    utils.evaluateSubBool(openHandle >= 0, @"openFileRead() returned a handle", TRUE)
+    utils.evaluateSubValue(drvTotal, @"bytes the driver returned", RW_BYTES)
+    utils.evaluateSubValue(nDrvBad, @"driver bytes that differ from the pattern", 0)
+    utils.evaluateSubValue(sizeNow, @"fileSizeHandle()", RW_BYTES)
+    utils.evaluateSubValue(nProbeBad, @"fixed offsets where the card or the driver differs from the expected byte", 0)
+    utils.evaluateSubValue(nArith, @"offsets where the three routes to the expected byte disagree", 0)
+    utils.evaluateSubValue(nBlockBad, @"bytes of the 2048-byte blocks at the fixed offsets that differ from the pattern, and blocks not read whole", 0)
+    utils.evaluateSubValue(delStatus, @"deleteFile() and sync()", sd.SUCCESS)
+    utils.showSubTestResults()
+    utils.startTest(@"After the delete the root holds no entry of the stamped file")
+    utils.evaluateSingleValue(absentStatus, @"oracle: findEntry83()", sd.E_FILE_NOT_FOUND)
+
+PRI scanChunk(pBuf, nBytes, salt, position) : nBad | idx, expected, drvByte
+' Counts the bytes of a read that differ from the pattern, and prints a record for each of the
+' first MISMATCH_MAX of the run: the byte the driver returned, the byte the card holds, the byte
+' expected taken two ways, and which of the three is the odd one.
+'
+' @param pBuf - The bytes the driver returned
+' @param nBytes - How many
+' @param salt - The file's salt
+' @param position - The file offset of the first byte
+' @returns nBad - Bytes that differ
+' @local idx - A byte
+' @local expected - The expected byte
+' @local drvByte - The driver's byte
+
+    nBad := 0
+    repeat idx from 0 to nBytes - 1
+        expected := map.patternByte(salt, position + idx)
+        drvByte := BYTE[pBuf][idx]
+        if drvByte <> expected
+            nBad++
+            if mismatchShown < MISMATCH_MAX
+                mismatchShown++
+                mismatchRecord(salt, position + idx, drvByte)
+
+PRI mismatchRecord(salt, offset, drvByte) | rawByte, expected, expectedLong, sector
+' One mismatch: the offset, the sector holding it, and the byte the driver returned, the card holds
+' and was expected, the expected byte taken from patternByte() and again from patternLong().
+' A line then names the odd one out.
+'
+' @param salt - The file's salt
+' @param offset - The file offset
+' @param drvByte - The byte the driver returned
+' @local rawByte - The card's byte there, read raw
+' @local expected - patternByte()
+' @local expectedLong - The same byte taken from patternLong()
+' @local sector - The sector holding the offset
+
+    rawByte := cardByte(curFirst, offset)
+    sector, _ := map.fileSector(curFirst, offset)
+    expected := map.patternByte(salt, offset)
+    expectedLong := (map.patternLong(salt, offset & !3) >> ((offset & 3) << 3)) & $FF
+    utils.noteValues6(@"  MISMATCH offset %u (sector %u): driver %d, card %d, expected %d, expected from the long %d", offset, sector, drvByte, rawByte, expected, expectedLong)
+    if expected <> expectedLong
+        utils.note(@"    the expected byte is taken two ways and they differ: the indexing on this cog is wrong")
+    elseif rawByte == expected
+        utils.note(@"    the card holds the expected byte: the driver returned a wrong one (read path)")
+    elseif rawByte == drvByte
+        utils.note(@"    the card holds the byte the driver returned: the wrong byte reached the card (write path)")
+    else
+        utils.note(@"    the card, the driver and the expected byte all differ")
+
+PRI cardByte(firstClus, offset) : value | got, status
+' The byte the card holds at a file offset, read raw through the file's chain.
+'
+' @param firstClus - The file's first cluster
+' @param offset - The file offset
+' @returns value - The byte, or UNSET when it could not be read
+' @local got - Bytes read
+' @local status - The read's status
+
+    value := UNSET
+    got, status := map.readFileBytes(firstClus, offset, @oneBuf, 1)
+    if status == sd.SUCCESS AND got == 1
+        value := BYTE[@oneBuf]
+
+PRI arithDisagreements(salt) : nBad | idx, offset
+' The expected byte taken by three routes (patternByte(), a byte of patternLong(), a byte of
+' patternFill()) at the fixed offsets and at ARITH_SPREAD others, odd ones among them.
+'
+' @param salt - The salt
+' @returns nBad - Offsets where the three do not agree
+' @local idx - An offset
+' @local offset - The file offset
+
+    nBad := 0
+    repeat idx from 0 to PROBE_COUNT + ARITH_SPREAD - 1
+        if idx < PROBE_COUNT
+            offset := LONG[@probeTab][idx]
+        else
+            offset := (idx - PROBE_COUNT) * (RW_BYTES / ARITH_SPREAD) + idx
+        ifnot threeWaysAgree(salt, offset)
+            nBad++
+            utils.noteValue(@"  the expected byte at offset %u is not the same by all three routes", offset)
+
+PRI threeWaysAgree(salt, offset) : bAgree | a, b, c
+' @param salt - The salt
+' @param offset - The file offset
+' @returns bAgree - TRUE when the three routes to the expected byte there are equal
+' @local a - patternByte()
+' @local b - A byte of patternLong()
+' @local c - A byte of patternFill()
+
+    a := map.patternByte(salt, offset)
+    b := (map.patternLong(salt, offset & !3) >> ((offset & 3) << 3)) & $FF
+    map.patternFill(@arithBuf, 4, salt, offset & !3)
+    c := BYTE[@arithBuf][offset & 3]
+    bAgree := a == b AND b == c
+
+PRI sentinelFill(pBuf, nBytes, salt, position) | idx
+' Fills a read buffer with the complement of the bytes the read is expected to return, so a byte
+' the read never touched can never equal the byte expected there.
+'
+' @param pBuf - The buffer
+' @param nBytes - Bytes to fill
+' @param salt - The file's salt
+' @param position - The file offset of the first byte
+' @local idx - A byte
+
+    map.patternFill(pBuf, nBytes, salt, position)
+    repeat idx from 0 to nBytes - 1
+        BYTE[pBuf][idx] := !BYTE[pBuf][idx]
+
+' =================================================================================================
+' The append
+' =================================================================================================
+
+PRI appendLap(lap) | handle, setupOk, bytesRead, leadingOk, appendOk, entStatus, entSec, entOfs, first, rawStatus, rawFirstOk, delStatus, absentStatus
+' One lap: a file of LEAD_BYTES, closed; opened for writing and APPEND_BYTES appended mid-sector,
+' closed; no sync(). The file is read back through the driver, and its first sector is read raw
+' with the status of that read printed.
+'
+' @param lap - The lap, 0 up
+' @local handle - A handle
+' @local setupOk - Both writes landed
+' @local bytesRead - The read-back's count
+' @local leadingOk - The first LEAD_BYTES read back as written
+' @local appendOk - The next APPEND_BYTES read back as appended
+' @local entStatus - The oracle's lookup of the entry
+' @local entSec - Its sector
+' @local entOfs - Its offset
+' @local first - Its first cluster
+' @local rawStatus - The raw read of the first sector
+' @local rawFirstOk - That sector holds the lead bytes and then the appended ones
+' @local delStatus - The delete's status
+' @local absentStatus - The oracle's lookup after the delete
+
+    utils.noteValue(@"  append lap %u: 100 bytes, 50 appended in the first sector, no sync()", lap)
+    sd.deleteFile(@pathFirst)
+    setupOk := FALSE
+    handle := sd.createFileNew(@pathFirst)
+    if handle >= 0
+        utils.fillBufferWithValue(@wBuf, LEAD_BYTES, LEAD_FILL)
+        setupOk := sd.writeHandle(handle, @wBuf, LEAD_BYTES) == LEAD_BYTES
+        sd.closeFileHandle(handle)
+    handle := sd.openFileWrite(@pathFirst)
+    if handle >= 0
+        utils.fillBufferWithValue(@wBuf, APPEND_BYTES, APPEND_FILL)
+        if sd.writeHandle(handle, @wBuf, APPEND_BYTES) <> APPEND_BYTES
+            setupOk := FALSE
+        sd.closeFileHandle(handle)
+    else
+        setupOk := FALSE
+
+    bytesRead := UNSET
+    leadingOk := FALSE
+    appendOk := FALSE
+    handle := sd.openFileRead(@pathFirst)
+    if handle >= 0
+        utils.fillBufferWithValue(@rBuf, LEAD_BYTES + APPEND_BYTES, $5A)
+        bytesRead := sd.readHandle(handle, @rBuf, LEAD_BYTES + APPEND_BYTES)
+        leadingOk := bytesRead == LEAD_BYTES + APPEND_BYTES AND utils.verifyBufferValue(@rBuf, LEAD_BYTES, LEAD_FILL)
+        appendOk := utils.verifyBufferValue(@rBuf + LEAD_BYTES, APPEND_BYTES, APPEND_FILL)
+        sd.closeFileHandle(handle)
+
+    ' The first sector straight from the card, with no sync() before it
+    entStatus, entSec, entOfs := map.findEntry83(map.ROOT_DIR, @name83First)
+    first := 0
+    if entStatus == sd.SUCCESS
+        if map.readEntry(entSec, entOfs, @entBuf) == sd.SUCCESS
+            first := map.entryCluster(@entBuf)
+    rawStatus := UNSET
+    rawFirstOk := FALSE
+    if map.isDataCluster(first)
+        utils.fillBufferWithValue(@ioBuf, SECTOR_BYTES, $5A)
+        rawStatus := sd.readSectorRaw(map.clusterSector(first), @ioBuf)
+        rawFirstOk := rawStatus == sd.SUCCESS AND utils.verifyBufferValue(@ioBuf, LEAD_BYTES, LEAD_FILL) AND utils.verifyBufferValue(@ioBuf + LEAD_BYTES, APPEND_BYTES, APPEND_FILL)
+    utils.noteValues4(@"  first sector on the card, cluster %u: raw read status %d, byte 0 %b (expected %b)", first, rawStatus, BYTE[@ioBuf], LEAD_FILL)
+    utils.noteValues3(@"  byte 100 of that sector: %b (expected %b), byte 149: %b", BYTE[@ioBuf][LEAD_BYTES], APPEND_FILL, BYTE[@ioBuf][LEAD_BYTES + APPEND_BYTES - 1])
+
+    delStatus := sd.deleteFile(@pathFirst)
+    if delStatus == sd.SUCCESS
+        delStatus := sd.sync()
+    absentStatus, _, _ := map.findEntry83(map.ROOT_DIR, @name83First)
+
+    utils.startTest(@"An append in the middle of a first sector keeps the leading bytes, and the first sector on the card holds the lead and the appended bytes")
+    utils.setCheckCountPerTest(8)
+    utils.evaluateSubBool(setupOk, @"the lead and the appended bytes were written", TRUE)
+    utils.evaluateSubBool(leadingOk, @"driver: the leading 100 bytes read back intact", TRUE)
+    utils.evaluateSubBool(appendOk, @"driver: the appended 50 bytes read back", TRUE)
+    utils.evaluateSubValue(entStatus, @"oracle: one live entry in the root, without a sync()", sd.SUCCESS)
+    utils.evaluateSubValue(rawStatus, @"readSectorRaw() of the file's first sector", sd.SUCCESS)
+    utils.evaluateSubBool(rawFirstOk, @"the first sector on the card holds the 100 and the 50", TRUE)
+    utils.evaluateSubValue(delStatus, @"deleteFile() and sync()", sd.SUCCESS)
+    utils.evaluateSubValue(absentStatus, @"oracle: no entry after the delete", sd.E_FILE_NOT_FOUND)
+    utils.showSubTestResults()
+
+' =================================================================================================
+' The chain restore, mounted
+' =================================================================================================
+
+PRI restoreLap(lap) | salt, fileBytes, secPer, wStatus, entStatus, entSec, entOfs, first, length, listLen, listStatus, status, secOne, secTwo, cellIdx, plantValue, wildSec, bWildReadable, bWildSame, bWildNamed, bWildBack, bCap, bPlant, bGo, detectStatus, faultCode, faultClus, hW, hR, bGoodRead, readCross, seekCross, bGoodWrite, writeCross, secIdx, written, bKept, bRestored, syncStatus, postStatus, postLength, postSize, total, nBad, got, delStatus, bFree, idx, cellOne, cellTwo, statusOne, statusTwo, cap0a, cap0b, cap1, cap2, capDir
+' One lap of the mounted restore: a file of two clusters; its FAT sectors and entry sector saved;
+' a bad link planted in FAT1; the driver asked to write across it, read across it and seek past it;
+' the images written back and read back; the file read, deleted and its cells checked free.
+'
+' @param lap - The lap, 0 up
+' @local salt - The pattern salt
+' @local fileBytes - The file's size
+' @local secPer - Sectors per cluster
+' @local wStatus - The file's write status
+' @local entStatus - The oracle's lookup of the entry
+' @local entSec - The entry's sector
+' @local entOfs - Its offset
+' @local first - Its first cluster
+' @local length - Clusters in the chain before the plant
+' @local listLen - Clusters chainList() kept
+' @local listStatus - Its status
+' @local status - A step's status
+' @local secOne - FAT1's sector of the first cluster's cell
+' @local secTwo - FAT2's
+' @local cellIdx - The cell's index in its sector
+' @local plantValue - The link planted
+' @local wildSec - The sector the planted link would name
+' @local bWildReadable - The card has that sector
+' @local bWildSame - It reads as before after the crossings
+' @local bWildNamed - The link's sector number fits in 32 bits
+' @local bWildBack - It needed no put-back, or was put back and reads as saved
+' @local bCap - Every image was read
+' @local bPlant - The bad link was written and reads back
+' @local bGo - The fixture is as planned
+' @local detectStatus - What the oracle's chain walk said of the planted chain
+' @local faultCode - The fault it named
+' @local faultClus - The cluster it named it at
+' @local hW - The write handle, opened before the plant
+' @local hR - A read handle
+' @local bGoodRead - Every sector before the link read as the pattern
+' @local readCross - The read that crosses the link
+' @local seekCross - The seek past it
+' @local bGoodWrite - Every sector before the link was written
+' @local writeCross - The write that crosses the link
+' @local secIdx - A sector of the first cluster
+' @local written - A write's count
+' @local bKept - FAT1 holds the plant and FAT2 is untouched
+' @local bRestored - Every image was written back and reads back as saved
+' @local syncStatus - The sync before the restore
+' @local postStatus - The chain walk after the restore
+' @local postLength - Its length
+' @local postSize - The entry's size after the restore
+' @local total - Bytes read through the driver after the restore
+' @local nBad - Reads that differ from the pattern
+' @local got - A read's count
+' @local delStatus - The delete's status
+' @local bFree - Every cell of the chain reads free in both FATs
+' @local idx - A cluster
+' @local cellOne - A FAT1 cell
+' @local cellTwo - A FAT2 cell
+' @local statusOne - FAT1 read status
+' @local statusTwo - FAT2 read status
+' @local cap0a - FAT1's sector 0 was read
+' @local cap0b - FAT2's
+' @local cap1 - FAT1's sector of the cell
+' @local cap2 - FAT2's
+' @local capDir - The entry's sector
+
+    utils.noteValue(@"  restore lap %u: a bad link planted and crossed, mounted", lap)
+    utils.startTest(@"A bad link planted in a chain is refused by every driver call that crosses it, and the saved FAT and entry sectors put back read as found")
+    ifnot bTwoFats
+        utils.recordNotRun(@"the volume has one FAT: the FAT2 mirror the chain is judged by is absent")
+        return
+    ifnot bStartCap                                     ' a crossing leaves the volume flagged, and only the start image puts FAT[1] back
+        utils.recordNotRun(@"FAT[0] and FAT[1] were not read at the start, so no link is planted and crossed")
+        return
+    salt := SALT_CHAIN + lap
+    secPer := map.secPerClus()
+    fileBytes := clusBytes + SECTOR_BYTES
+    plantValue := plantFor(lap)
+    stepNo := 0
+    slowSteps := 0
+    failedSteps := 0
+    entStatus := UNSET
+    length := UNSET
+    listLen := 0
+    listStatus := UNSET
+    first := 0
+    bCap := FALSE
+    bPlant := FALSE
+    bGo := FALSE
+    detectStatus := UNSET
+    hW := -1
+    bGoodRead := FALSE
+    readCross := UNSET
+    seekCross := UNSET
+    bGoodWrite := FALSE
+    writeCross := UNSET
+    bKept := FALSE
+    bWildReadable := FALSE
+    bWildSame := TRUE
+    bWildNamed := FALSE
+    bWildBack := TRUE
+    wildSec := 0
+    bRestored := FALSE
+    syncStatus := sd.SUCCESS
+    postStatus := UNSET
+    postLength := UNSET
+    postSize := UNSET
+    total := 0
+    nBad := 0
+    delStatus := UNSET
+    bFree := FALSE
+    entSec := 0
+    entOfs := 0
+    secOne := 0
+    secTwo := 0
+    cap0a := FALSE
+    cap0b := FALSE
+    cap1 := FALSE
+    cap2 := FALSE
+    capDir := FALSE
+
+    wStatus := writeFile(@pathChain, fileBytes, salt)
+    if wStatus == sd.SUCCESS
+        entStatus, entSec, entOfs := map.findEntry83(map.ROOT_DIR, @name83Chain)
+        if entStatus == sd.SUCCESS AND map.readEntry(entSec, entOfs, @entBuf) == sd.SUCCESS
+            first := map.entryCluster(@entBuf)
+        length, _, status := map.chainWalk(first, CHAIN_MAX, map.CHECK_FAT2)
+        listLen, listStatus := map.chainList(first, @chainSaved, CHAIN_MAX)
+        bGo := status == sd.SUCCESS AND length == 2 AND listStatus == sd.SUCCESS AND listLen == 2
+    if bGo
+        cellIdx := first & (CELLS - 1)
+        secOne := fatSec[0] + first >> 7
+        secTwo := fatSec[1] + first >> 7
+
+        ' The images, read while mounted, each with its own flag
+        cap0a := rawRead(@"save FAT1 sector 0", fatSec[0], @fat0Img) == sd.SUCCESS
+        cap0b := rawRead(@"save FAT2 sector 0", fatSec[1], @fat0Img + SECTOR_BYTES) == sd.SUCCESS
+        cap1 := rawRead(@"save FAT1 sector of the first cluster's cell", secOne, @fat1Img) == sd.SUCCESS
+        cap2 := rawRead(@"save FAT2 sector of the first cluster's cell", secTwo, @fat2Img) == sd.SUCCESS
+        capDir := rawRead(@"save the entry's directory sector", entSec, @dirImg) == sd.SUCCESS
+        bCap := cap0a AND cap0b AND cap1 AND cap2 AND capDir
+
+        ' The sector the planted link would name, read before anything is planted
+        ' A link whose sector number does not fit in 32 bits names no sector: nothing is read or compared
+        wildSec := map.dataStart() + (plantValue - map.FIRST_DATA_CLUSTER) * secPer
+        bWildNamed := (plantValue - map.FIRST_DATA_CLUSTER) +<= ($FFFF_FFFF - map.dataStart()) +/ secPer
+        if bWildNamed
+            bWildReadable := sd.readSectorRaw(wildSec, @wildImg) == sd.SUCCESS      ' a refusal past the card's end is an answer, not a failed step
+        utils.noteValues4(@"  link value %x: names a 32-bit sector %u, sector %u, the card has it: %u", plantValue, bWildNamed <> 0, wildSec, bWildReadable <> 0)
+
+        ' A write handle is opened (the open walks the chain) and parked at the start BEFORE the link is planted
+        stepBegin(@"open for write and seek to 0, before the plant", first)
+        hW := sd.openFileWrite(@pathChain)
+        if hW >= 0
+            sd.seekHandle(hW, 0)
+        stepEnd(sd.SUCCESS)
+        utils.noteValue(@"  openFileWrite() returned %d", hW)
+
+        if bCap
+            bytemove(@ioBuf, @fat1Img, SECTOR_BYTES)
+            ioBuf[cellIdx] := (ioBuf[cellIdx] & NIBBLE_MASK) | plantValue
+            bPlant := writeVerify(@"plant the bad link in FAT1", secOne, @ioBuf)
+        utils.noteValue(@"  bad link planted and read back: %u", bPlant <> 0)
+        _, _, detectStatus := map.chainWalk(first, CHAIN_MAX, 0)
+        faultCode, faultClus := map.chainFault()
+        utils.noteValues3(@"  the oracle's walk of the planted chain: status %d, fault %d at cluster %u", detectStatus, faultCode, faultClus)
+
+        ' Write across the link on the handle opened before the plant
+        if hW >= 0
+            bGoodWrite := TRUE
+            stepBegin(@"write the sectors before the link", first)
+            repeat secIdx from 0 to secPer - 1
+                map.patternFill(@wBuf, SECTOR_BYTES, salt, secIdx * SECTOR_BYTES)
+                written := sd.writeHandle(hW, @wBuf, SECTOR_BYTES)
+                if written <> SECTOR_BYTES
+                    bGoodWrite := FALSE
+                    quit
+            stepEnd(sd.SUCCESS)
+            stepBegin(@"write the sector that crosses the link", first)
+            map.patternFill(@wBuf, SECTOR_BYTES, salt, clusBytes)
+            writeCross := sd.writeHandle(hW, @wBuf, SECTOR_BYTES)
+            stepEnd(sd.SUCCESS)
+            stepBegin(@"close the write handle", first)
+            sd.closeFileHandle(hW)
+            stepEnd(sd.SUCCESS)
+            utils.noteValue(@"  the write that crosses the link returned %d", writeCross)
+
+        ' Read across the link, on a handle opened after the plant
+        stepBegin(@"open for read across the planted link", first)
+        hR := sd.openFileRead(@pathChain)
+        stepEnd(sd.SUCCESS)
+        if hR >= 0
+            bGoodRead := TRUE
+            stepBegin(@"read the sectors before the link", first)
+            repeat secIdx from 0 to secPer - 1
+                got := sd.readHandle(hR, @rBuf, SECTOR_BYTES)
+                if got <> SECTOR_BYTES OR map.patternCheck(@rBuf, SECTOR_BYTES, salt, secIdx * SECTOR_BYTES) <> -1
+                    bGoodRead := FALSE
+                    quit
+            stepEnd(sd.SUCCESS)
+            stepBegin(@"read the sector that crosses the link", first)
+            readCross := sd.readHandle(hR, @rBuf, SECTOR_BYTES)
+            stepEnd(sd.SUCCESS)
+            stepBegin(@"close the read handle", first)
+            sd.closeFileHandle(hR)
+            stepEnd(sd.SUCCESS)
+            utils.noteValue(@"  the read that crosses the link returned %d", readCross)
+
+        ' Seek past the link
+        stepBegin(@"open for read and seek past the link", first)
+        hR := sd.openFileRead(@pathChain)
+        if hR >= 0
+            seekCross := sd.seekHandle(hR, clusBytes + 1)
+            sd.closeFileHandle(hR)
+        stepEnd(sd.SUCCESS)
+        utils.noteValue(@"  the seek past the link returned %d", seekCross)
+
+        ' FAT1 holds the plant, FAT2 is untouched, the sector the link names is unchanged
+        bKept := rawRead(@"read FAT1's planted sector", secOne, @chkBuf) == sd.SUCCESS AND utils.bytesEqual(@ioBuf, @chkBuf, SECTOR_BYTES)
+        bKept := bKept AND rawRead(@"read FAT2's sector, never written", secTwo, @chkBuf) == sd.SUCCESS AND utils.bytesEqual(@fat2Img, @chkBuf, SECTOR_BYTES)
+        if bWildReadable
+            bWildSame := sd.readSectorRaw(wildSec, @chkBuf) == sd.SUCCESS AND utils.bytesEqual(@wildImg, @chkBuf, SECTOR_BYTES)
+
+        ' Put back every image that was read, mounted, then read each back
+        if lap == 1                                             ' one lap syncs first, the others do not
+            stepBegin(@"sync before the restore", first)
+            syncStatus := sd.sync()
+            stepEnd(sd.SUCCESS)
+            utils.noteValue(@"  sync() before the restore returned %d", syncStatus)
+        bWildBack := TRUE
+        if bWildReadable AND NOT bWildSame
+            bWildBack := putBack(@"put the sector the link names back", wildSec, @wildImg, TRUE)
+        bRestored := bWildBack
+        bRestored := putBack(@"restore FAT1 sector 0", fatSec[0], @fat0Img, cap0a) AND bRestored
+        bRestored := putBack(@"restore FAT2 sector 0", fatSec[1], @fat0Img + SECTOR_BYTES, cap0b) AND bRestored
+        bRestored := putBack(@"restore FAT1 sector of the cell", secOne, @fat1Img, cap1) AND bRestored
+        bRestored := putBack(@"restore FAT2 sector of the cell", secTwo, @fat2Img, cap2) AND bRestored
+        bRestored := putBack(@"restore the entry's directory sector", entSec, @dirImg, capDir) AND bRestored
+        sd.sync()
+
+        ' The file as the card and the driver now see it
+        postLength, _, postStatus := map.chainWalk(first, CHAIN_MAX, map.CHECK_FAT2)
+        if map.readEntry(entSec, entOfs, @entBuf) == sd.SUCCESS
+            postSize := map.entrySize(@entBuf)
+        hR := sd.openFileRead(@pathChain)
+        if hR >= 0
+            repeat while total < fileBytes
+                got := sd.readHandle(hR, @rBuf, RW_BUF_BYTES <# (fileBytes - total))
+                if got <= 0
+                    quit
+                if map.patternCheck(@rBuf, got, salt, total) <> -1
+                    nBad++
+                total += got
+            sd.closeFileHandle(hR)
+
+    ' The delete, and the cells it must have freed
+    if wStatus == sd.SUCCESS
+        delStatus := sd.deleteFile(@pathChain)
+        if delStatus == sd.SUCCESS
+            delStatus := sd.sync()
+        bFree := listLen == 2
+        if listLen > 0                                          ' a repeat from 0 to -1 would count down
+            repeat idx from 0 to listLen - 1
+                cellOne, statusOne := map.fatCell(0, chainSaved[idx])
+                cellTwo, statusTwo := map.fatCell(1, chainSaved[idx])
+                if statusOne <> sd.SUCCESS OR statusTwo <> sd.SUCCESS OR cellOne & CELL_MASK <> 0 OR cellTwo & CELL_MASK <> 0
+                    bFree := FALSE
+    utils.noteValues4(@"  steps this lap: %u, failed %u, slower than the limit %u; file %u bytes", stepNo, failedSteps, slowSteps, fileBytes)
+
+    utils.setCheckCountPerTest(21)
+    utils.evaluateSubValue(wStatus, @"the file was created, written, closed and synced", sd.SUCCESS)
+    utils.evaluateSubValue(entStatus, @"oracle: one live entry in the root", sd.SUCCESS)
+    utils.evaluateSubValue(length, @"oracle: clusters in the chain, FAT2 equal to FAT1", 2)
+    utils.evaluateSubBool(bCap, @"every FAT sector and the entry's sector was read before the plant", TRUE)
+    utils.evaluateSubBool(bPlant, @"the bad link was written and reads back as written", TRUE)
+    utils.evaluateSubValue(detectStatus, @"oracle: the planted chain is refused", sd.E_BAD_CHAIN)
+    utils.evaluateSubBool(bGoodWrite, @"every sector before the link was written", TRUE)
+    utils.evaluateSubValue(writeCross, @"the write across the link returns E_BAD_CHAIN", sd.E_BAD_CHAIN)
+    utils.evaluateSubBool(bGoodRead, @"every sector before the link was read as the pattern", TRUE)
+    utils.evaluateSubValue(readCross, @"the read across the link returns E_BAD_CHAIN", sd.E_BAD_CHAIN)
+    utils.evaluateSubValue(seekCross, @"the seek past the link returns E_BAD_CHAIN", sd.E_BAD_CHAIN)
+    utils.evaluateSubBool(bKept, @"FAT1 holds the planted sector, FAT2 is untouched", TRUE)
+    utils.evaluateSubBool(bWildSame, @"the sector the link names is unchanged", TRUE)
+    utils.evaluateSubBool(bRestored, @"every saved sector was written back and reads back byte for byte as saved", TRUE)
+    utils.evaluateSubValue(postStatus, @"oracle: the restored chain walks cleanly, FAT2 equal to FAT1", sd.SUCCESS)
+    utils.evaluateSubValue(postLength, @"oracle: clusters in the restored chain", 2)
+    utils.evaluateSubValue(postSize, @"oracle: DIR_FileSize after the restore", fileBytes)
+    utils.evaluateSubValue(nBad + (fileBytes - total), @"driver: bytes missing or reads that differ from the pattern after the restore", 0)
+    utils.evaluateSubValue(delStatus, @"deleteFile() and sync()", sd.SUCCESS)
+    utils.evaluateSubBool(bFree, @"every cell of the chain reads free in FAT1 and FAT2", TRUE)
+    utils.evaluateSubValue(failedSteps + slowSteps, @"steps that failed or ran over STEP_SLOW_MS", 0)
+    utils.showSubTestResults()
+
+PRI plantFor(lap) : value
+' The link planted in a lap.
+'
+' @param lap - The lap
+' @returns value - The bad-cluster mark, then a cluster past the volume, then the reserved value 1
+
+    case lap
+        0: value := CELL_BAD
+        1: value := lastClus + 10
+        other: value := 1
+
+' =================================================================================================
+' The hint plant
+' =================================================================================================
+
+PRI padHintLap() | padCell, padSec, padSec2, padOfs, bRawStart, bCapFsi, bCapPad, bCapPad2, bPlant, bMount, wStatus, entStatus, entSec, entOfs, first, delStatus, bBack, bRemount
+' The padding case: FSInfo planted with a hint naming the first cell past the last cluster, and
+' that cell made free in FAT1's padding sector. A file is written; its first cluster must lie in
+' 2 .. last cluster. Everything planted is put back from the images that were read.
+'
+' @local padCell - The first FAT cell past the last cluster
+' @local padSec - FAT1's sector holding it
+' @local padSec2 - FAT2's
+' @local padOfs - Its index in the sector
+' @local bRawStart - The card started in raw mode
+' @local bCapFsi - FSInfo was read
+' @local bCapPad - FAT1's padding sector was read
+' @local bCapPad2 - FAT2's was
+' @local bPlant - Both plants were written and read back
+' @local bMount - The volume mounted on the plants
+' @local wStatus - The file's write status
+' @local entStatus - The oracle's lookup of the file
+' @local entSec - Its sector
+' @local entOfs - Its offset
+' @local first - Its first cluster
+' @local delStatus - The delete's status
+' @local bBack - Every plant was put back and reads as saved
+' @local bRemount - The volume mounted again
+
+    utils.startTest(@"A next-free hint past the last cluster, with a free cell there, still gives a file a cluster inside the volume; the plants are put back as found")
+    ifnot bHintOk
+        utils.recordNotRun(@"the volume has one FAT, names no FSInfo sector of its reserved area with valid signatures, or FSInfo carries a plant mark an earlier run left")
+        return
+    padCell := lastClus + 1
+    if map.sectorsPerFat() * CELLS - padCell < 1
+        utils.recordNotRun(@"the FAT has no cell past the last cluster to plant a hint on")
+        return
+    padSec := fatSec[0] + padCell >> 7
+    padSec2 := fatSec[1] + padCell >> 7
+    padOfs := padCell & (CELLS - 1)
+    stepNo := 0
+    slowSteps := 0
+    failedSteps := 0
+    bCapFsi := FALSE
+    bCapPad := FALSE
+    bCapPad2 := FALSE
+    bPlant := FALSE
+    bMount := FALSE
+    wStatus := UNSET
+    entStatus := UNSET
+    first := 0
+    delStatus := UNSET
+    bBack := FALSE
+    utils.note(@"  hint plant, padding case")
+
+    endSession()
+    bRawStart := bRawNow
+    if bRawStart
+        bCapFsi := rawRead(@"save FSInfo as found", fsiSec, @fsiImg) == sd.SUCCESS
+        bCapPad := rawRead(@"save FAT1's padding sector as found", padSec, @pad1Img) == sd.SUCCESS
+        bCapPad2 := rawRead(@"save FAT2's padding sector as found", padSec2, @pad2Img) == sd.SUCCESS
+        if bCapFsi AND bCapPad AND bCapPad2
+            buildFsi(@ioBuf, nClusters / 2, padCell)
+            bytemove(@planBuf, @pad1Img, SECTOR_BYTES)
+            planBuf[padOfs] := 0
+            bPlant := writeVerify(@"plant FSInfo: count and a hint past the last cluster", fsiSec, @ioBuf)
+            bPlant := writeVerify(@"plant the padding cell free in FAT1", padSec, @planBuf) AND bPlant
+            utils.noteValues2(@"  planted: hint %u (the last cluster is %u)", padCell, lastClus)
+            if bPlant
+                bMount := mountOnly()
+                utils.noteValue(@"  mount() on the plant: %u", bMount <> 0)
+                if bMount
+                    wStatus := writeFile(@pathHint, 1, SALT_HINT)
+                    entStatus, entSec, entOfs := map.findEntry83(map.ROOT_DIR, @name83Hint)
+                    if entStatus == sd.SUCCESS AND map.readEntry(entSec, entOfs, @entBuf) == sd.SUCCESS
+                        first := map.entryCluster(@entBuf)
+                    utils.noteValues3(@"  first cluster allocated: %u; last real cluster: %u; hint planted: %u", first, lastClus, padCell)
+                    delStatus := sd.deleteFile(@pathHint)
+                    if delStatus == sd.SUCCESS
+                        delStatus := sd.sync()
+        endSession()
+        ' FSInfo carries the mark, so it goes back last and only when the rest is back: a card whose
+        ' padding sectors could not be put back keeps the mark, and the next run reports it
+        bBack := putBack(@"put FAT1's padding sector back as found", padSec, @pad1Img, bCapPad)
+        bBack := putBack(@"put FAT2's padding sector back as found", padSec2, @pad2Img, bCapPad2) AND bBack
+        if bBack
+            bBack := putBack(@"put FSInfo back as found", fsiSec, @fsiImg, bCapFsi)
+        else
+            utils.note(@"  FSInfo keeps the plant mark: a padding sector was not put back")
+        ifnot bBack
+            bHintOk := FALSE                                    ' no later lap may take a planted card as found
+            utils.note(@"  a put-back failed: the plant groups are disabled for the rest of the run")
+    bRemount := mountOnly()
+    utils.noteValues4(@"  steps this lap: %u, failed %u, slower than the limit %u; mounted again %u", stepNo, failedSteps, slowSteps, bRemount <> 0)
+
+    utils.setCheckCountPerTest(11)
+    utils.evaluateSubBool(bRawStart, @"the card started in raw mode", TRUE)
+    utils.evaluateSubBool(bCapFsi AND bCapPad AND bCapPad2, @"FSInfo and both padding sectors were read before the plant", TRUE)
+    utils.evaluateSubBool(bPlant, @"FSInfo and the padding cell were planted and read back as written", TRUE)
+    utils.evaluateSubBool(bMount, @"mount() accepted the plant", TRUE)
+    utils.evaluateSubValue(wStatus, @"the file was created, written, closed and synced", sd.SUCCESS)
+    utils.evaluateSubValue(entStatus, @"oracle: one live entry of the file in the root", sd.SUCCESS)
+    utils.evaluateSubBool(first +>= 2 AND first +<= lastClus, @"the first cluster allocated lies within 2 to the last cluster", TRUE)
+    utils.evaluateSubValue(delStatus, @"deleteFile() of the one-byte file, and sync()", sd.SUCCESS)
+    utils.evaluateSubBool(bBack, @"FSInfo and both padding sectors were put back and read back as found", TRUE)
+    utils.evaluateSubBool(bRemount, @"the volume mounted again", TRUE)
+    utils.evaluateSubValue(failedSteps + slowSteps, @"steps that failed or ran over STEP_SLOW_MS", 0)
+    utils.showSubTestResults()
+
+PRI hintLap(lap) | wStatus, hint, status, copyIdx, cleanCell, bPlantFat, bPlantFsi, bMount, entStatus, entSec, entOfs, first, delStatus, bBackFat, bBackFsi, bFree, cellOne, cellTwo, statusOne, statusTwo, fsiCount, bRemount, findStatus, bRawStart, bCapFat0, bCapFat1, bCapFsi
+' The in-volume case: FAT[1] of both FATs and FSInfo planted in raw mode (a free count and a hint
+' naming a free cluster), each read back; the volume mounted; a file written and its first cluster
+' read raw; the file deleted; FAT[0], FAT[1] and FSInfo written back from the images that were read.
+'
+' @param lap - The lap, 0 up
+' @local wStatus - The file's write status
+' @local hint - The cluster FSInfo's hint names
+' @local status - A step's status
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+' @local cleanCell - FAT[1] as found with both state bits set
+' @local bPlantFat - Both FAT[1] plants landed and read back
+' @local bPlantFsi - The FSInfo plant landed and reads back
+' @local bMount - mount() succeeded on the plant
+' @local entStatus - The oracle's lookup of the file
+' @local entSec - Its sector
+' @local entOfs - Its offset
+' @local first - Its first cluster
+' @local delStatus - deleteFile()'s status
+' @local bBackFat - Both FATs' first sectors were put back and read back as found
+' @local bBackFsi - FSInfo was put back and reads back byte for byte as found
+' @local bFree - The hint's cell reads free in both FATs after the delete
+' @local cellOne - A FAT1 cell
+' @local cellTwo - A FAT2 cell
+' @local statusOne - FAT1 read status
+' @local statusTwo - FAT2 read status
+' @local fsiCount - The count FSInfo was planted with
+' @local bRemount - The volume mounted again at the end
+' @local findStatus - The free cluster search's status
+' @local bRawStart - The card started in raw mode
+' @local bCapFat0 - FAT1's first sector was read
+' @local bCapFat1 - FAT2's was
+' @local bCapFsi - FSInfo was read
+
+    utils.noteValue(@"  hint plant, in-volume case, lap %u", lap)
+    utils.startTest(@"FAT[1] and FSInfo planted raw, the volume mounted on them: a file takes the hinted cluster and deletes, and the plants are put back as found")
+    ifnot bHintOk
+        utils.recordNotRun(@"the volume has one FAT, names no FSInfo sector of its reserved area with valid signatures, or FSInfo carries a plant mark an earlier run left")
+        return
+    stepNo := 0
+    slowSteps := 0
+    failedSteps := 0
+    bPlantFat := FALSE
+    bPlantFsi := FALSE
+    bMount := FALSE
+    entStatus := UNSET
+    first := 0
+    delStatus := UNSET
+    bBackFat := FALSE
+    bBackFsi := FALSE
+    bFree := FALSE
+    wStatus := UNSET
+    hint := 0
+    findStatus := UNSET
+    bCapFat0 := FALSE
+    bCapFat1 := FALSE
+    bCapFsi := FALSE
+    endSession()
+    bRawStart := bRawNow
+    if bRawStart
+        ' As found
+        bCapFat0 := rawRead(@"read FAT1's first sector as found", fatSec[0], @fat0Img) == sd.SUCCESS
+        bCapFat1 := rawRead(@"read FAT2's first sector as found", fatSec[1], @fat0Img + SECTOR_BYTES) == sd.SUCCESS
+        bCapFsi := rawRead(@"read FSInfo as found", fsiSec, @fsiImg) == sd.SUCCESS
+        hint, findStatus := map.findFreeCluster(lastClus / 2 + lap * 4_096, lastClus, TRUE)
+        if bCapFat0 AND bCapFat1 AND bCapFsi AND bStartCap AND findStatus == sd.SUCCESS
+            ' The plants: FSInfo first (it carries the mark, so a run that dies after any plant is
+            ' found by the next one), then FAT[1] clean in both FATs. FAT[1] as found is the
+            ' cell read at the start of the run, not the one this lap read
+            fsiCount := nClusters / 2
+            buildFsi(@ioBuf, fsiCount, hint)
+            bPlantFsi := writeVerify(@"plant FSInfo: count and hint", fsiSec, @ioBuf)
+            bPlantFat := TRUE
+            repeat copyIdx from 0 to 1
+                cleanCell := startCells[copyIdx * 2 + 1] | sd.FAT1_CLEAN_SHUTDOWN | sd.FAT1_NO_DISK_ERROR
+                bytemove(@ioBuf, @fat0Img + copyIdx * SECTOR_BYTES, SECTOR_BYTES)
+                ioBuf[1] := cleanCell
+                bPlantFat := writeVerify(@"plant FAT[1] clean", fatSec[copyIdx], @ioBuf) AND bPlantFat
+            utils.noteValues2(@"  planted: hint %u, free count %u", hint, fsiCount)
+            if bPlantFat AND bPlantFsi
+                bMount := mountOnly()
+                utils.noteValue(@"  mount() on the plant: %u", bMount <> 0)
+                if bMount
+                    wStatus := writeFile(@pathHint, SECTOR_BYTES, SALT_HINT + lap)
+                    entStatus, entSec, entOfs := map.findEntry83(map.ROOT_DIR, @name83Hint)
+                    if entStatus == sd.SUCCESS AND map.readEntry(entSec, entOfs, @entBuf) == sd.SUCCESS
+                        first := map.entryCluster(@entBuf)
+                    utils.noteValues3(@"  the file's first cluster read raw: %u (the hint was %u), write status %d", first, hint, wStatus)
+                    delStatus := sd.deleteFile(@pathHint)
+                    if delStatus == sd.SUCCESS
+                        delStatus := sd.sync()
+                    utils.noteValue(@"  deleteFile() on the planted volume: %d", delStatus)
+        endSession()
+
+        ' Put back from the images that were read, whether or not the plants landed. FAT[0] and
+        ' FAT[1] only: the driver's own session may have changed no other cell of the first sector
+        bBackFat := backFat(0, bCapFat0)
+        bBackFat := backFat(1, bCapFat1) AND bBackFat
+        if bBackFat                                     ' FSInfo carries the mark: it is cleared only when FAT[0] and FAT[1] are back
+            bBackFsi := putBack(@"put FSInfo back as found", fsiSec, @fsiImg, bCapFsi)
+        else
+            bBackFsi := FALSE
+            utils.note(@"  FSInfo keeps the plant mark: FAT[0] or FAT[1] was not put back")
+        ifnot bBackFat AND bBackFsi
+            bHintOk := FALSE                                    ' no later lap may take a planted card as found
+            utils.note(@"  a put-back failed: the plant groups are disabled for the rest of the run")
+        if hint <> 0
+            cellOne, statusOne := map.fatCell(0, hint)
+            cellTwo, statusTwo := map.fatCell(1, hint)
+            bFree := statusOne == sd.SUCCESS AND statusTwo == sd.SUCCESS AND cellOne & CELL_MASK == 0 AND cellTwo & CELL_MASK == 0
+    bRemount := mountOnly()
+    utils.noteValues4(@"  steps this lap: %u, failed %u, slower than the limit %u; mounted again %u", stepNo, failedSteps, slowSteps, bRemount <> 0)
+
+    utils.setCheckCountPerTest(16)
+    utils.evaluateSubBool(bRawStart, @"the card started in raw mode", TRUE)
+    utils.evaluateSubBool(bCapFat0 AND bCapFat1 AND bCapFsi, @"both FATs' first sectors and FSInfo were read before the plants", TRUE)
+    utils.evaluateSubValue(findStatus, @"oracle: a free cluster to name as the hint", sd.SUCCESS)
+    utils.evaluateSubBool(bPlantFat, @"FAT[1] of both FATs was planted and reads back", TRUE)
+    utils.evaluateSubBool(bPlantFsi, @"FSInfo was planted and reads back byte for byte", TRUE)
+    utils.evaluateSubBool(bMount, @"mount() accepted the plant", TRUE)
+    utils.evaluateSubValue(wStatus, @"the file was created, written, closed and synced", sd.SUCCESS)
+    utils.evaluateSubValue(entStatus, @"oracle: one live entry of the file in the root", sd.SUCCESS)
+    utils.evaluateSubBool(first <> 0, @"the file's first cluster read raw is not 0", TRUE)
+    utils.evaluateSubValue(first, @"the file's first cluster is the cluster the hint named", hint)
+    utils.evaluateSubValue(delStatus, @"deleteFile() on the planted volume, and sync()", sd.SUCCESS)
+    utils.evaluateSubBool(bBackFat, @"FAT[0] and FAT[1] of both FATs were put back as found and read back", TRUE)
+    utils.evaluateSubBool(bBackFsi, @"FSInfo was put back and reads back byte for byte as found", TRUE)
+    utils.evaluateSubBool(bFree, @"the hinted cluster's cell reads free in both FATs", TRUE)
+    utils.evaluateSubBool(bRemount, @"the volume mounted again", TRUE)
+    utils.evaluateSubValue(failedSteps + slowSteps, @"steps that failed or ran over STEP_SLOW_MS", 0)
+    utils.showSubTestResults()
+
+PRI buildFsi(pDst, count, hint)
+' Builds the planted FSInfo sector from the image that was read: all three signatures, the count and
+' the hint given, and the probe's mark in FSI_Reserved2.
+'
+' @param pDst - 512 bytes to build into
+' @param count - FSI_Free_Count
+' @param hint - FSI_Nxt_Free
+
+    bytemove(pDst, @fsiImg, SECTOR_BYTES)
+    utils.wr32(pDst, map.FSI_LEAD_SIG_OFS, map.FSI_LEAD_SIG)
+    utils.wr32(pDst, map.FSI_STRUC_SIG_OFS, map.FSI_STRUC_SIG)
+    utils.wr32(pDst, map.FSI_FREE_COUNT_OFS, count)
+    utils.wr32(pDst, map.FSI_NXT_FREE_OFS, hint)
+    utils.wr32(pDst, map.FSI_TRAIL_SIG_OFS, map.FSI_TRAIL_SIG)
+    utils.wr32(pDst, FSI_RESERVED2_OFS, FSI_PLANT_MARK)
+
+PRI backFat(copyIdx, bCaptured) : bOk
+' Puts a FAT's FAT[0] and FAT[1] back as they were at the start of the run (startCells, read before
+' any plant), the rest of the sector as it now is, and reads them back. Nothing is written when
+' the start image was not read.
+'
+' @param copyIdx - 0 for FAT1, 1 for FAT2
+' @param bCaptured - The start image exists
+' @returns bOk - TRUE when both cells read back as at the start
+
+    bOk := FALSE
+    ifnot bCaptured AND bStartCap
+        return
+    if rawRead(@"read FAT[1]'s sector before it is put back", fatSec[copyIdx], @chkBuf) == sd.SUCCESS
+        chkBuf[0] := startCells[copyIdx * 2]
+        chkBuf[1] := startCells[copyIdx * 2 + 1]
+        if rawWrite(@"put FAT[0] and FAT[1] back as at the start", fatSec[copyIdx], @chkBuf) == sd.SUCCESS
+            if rawRead(@"read the put-back sector", fatSec[copyIdx], @chkBuf) == sd.SUCCESS
+                bOk := chkBuf[0] == startCells[copyIdx * 2] AND chkBuf[1] == startCells[copyIdx * 2 + 1]
+
+' =================================================================================================
+' The dated file
+' =================================================================================================
+
+PRI dateLap(lap) | hour, expTime, bSync, dateStatus, createHandle, wStatus, written, closeStatus, syncStatus, dirHandle, pEntry, nListed, nMatch, listErr, entStatus, entSec, entOfs, crtDate, wrtDate, wrtTime, delStatus, absentStatus, pName
+' One lap: the clock set, a file created, written and closed (and synced in the later laps); what
+' createFileNew() returned, what the driver's listing holds and what the entry reads raw are
+' printed and judged. Lap 0 is midnight with no sync(), as the volume suite did it.
+'
+' @param lap - The lap, 0 up
+' @local hour - The hour set
+' @local expTime - The FAT time that hour names
+' @local bSync - The lap syncs after the close
+' @local dateStatus - setDate()'s status
+' @local createHandle - createFileNew()'s return
+' @local wStatus - The write's status
+' @local written - writeHandle()'s count
+' @local closeStatus - The close's status
+' @local syncStatus - The sync's status
+' @local dirHandle - openDirectory()'s return
+' @local pEntry - The listing's entry
+' @local nListed - Entries the listing served
+' @local nMatch - Of them, entries named as the file
+' @local listErr - ERROR() after the listing ended
+' @local entStatus - The oracle's lookup of the entry
+' @local entSec - Its sector
+' @local entOfs - Its offset
+' @local crtDate - Its creation date
+' @local wrtDate - Its modification date
+' @local wrtTime - Its modification time
+' @local delStatus - The delete's status
+' @local absentStatus - The oracle's lookup after the delete
+' @local pName - A listing entry's name
+
+    hour := (lap == 0) ? 0 : 12
+    bSync := lap > 0
+    expTime := hour << 11
+    utils.noteValues3(@"  dated-file lap %u: 2000-01-01 %u:00:00, sync after the close %u", lap, hour, bSync <> 0)
+    dateStatus := sd.setDate(2000, 1, 1, hour, 0, 0)
+    createHandle := sd.createFileNew(@pathDate)
+    wStatus := UNSET
+    closeStatus := UNSET
+    syncStatus := sd.SUCCESS
+    if createHandle >= 0
+        map.patternFill(@wBuf, 10, SALT_RW, lap)
+        written := sd.writeHandle(createHandle, @wBuf, 10)
+        wStatus := (written == 10) ? sd.SUCCESS : ((written < 0) ? written : sd.E_IO_ERROR)
+        closeStatus := sd.closeFileHandle(createHandle)
+        if bSync
+            syncStatus := sd.sync()
+
+    ' The entry as the card holds it, read raw before anything else is asked
+    entStatus, entSec, entOfs := map.findEntry83(map.ROOT_DIR, @name83Date)
+    crtDate := UNSET
+    wrtDate := UNSET
+    wrtTime := UNSET
+    if entStatus == sd.SUCCESS
+        if map.readEntry(entSec, entOfs, @entBuf) == sd.SUCCESS
+            crtDate := utils.rd16(@entBuf, DE_CRT_DATE)
+            wrtDate := utils.rd16(@entBuf, DE_WRT_DATE)
+            wrtTime := utils.rd16(@entBuf, DE_WRT_TIME)
+
+    ' The driver's listing of the root
+    nListed := 0
+    nMatch := 0
+    listErr := UNSET
+    dirHandle := sd.openDirectory(@pathDot)
+    if dirHandle >= 0
+        repeat
+            pEntry := sd.readDirectoryHandle(dirHandle)
+            if pEntry == 0
+                quit
+            nListed++
+            pName := sd.fileName()
+            if strcomp(pName, @pathDate)
+                nMatch++
+        listErr := sd.ERROR()
+        sd.closeDirectoryHandle(dirHandle)
+    utils.noteValues4(@"  createFileNew() returned %d; listing: %u entries, %u named as the file, ended with %d", createHandle, nListed, nMatch, listErr)
+    utils.noteValues5(@"  card: lookup status %d at sector %d offset %d, creation date %w, modification date %w", entStatus, entSec, entOfs, crtDate, wrtDate)
+    utils.noteValue(@"  card: modification time %w", wrtTime)
+
+    delStatus := sd.deleteFile(@pathDate)
+    if delStatus == sd.SUCCESS
+        delStatus := sd.sync()
+    absentStatus, _, _ := map.findEntry83(map.ROOT_DIR, @name83Date)
+
+    utils.startTest(@"A created, written and closed file is returned by createFileNew(), listed once, and found raw with the date and time the clock held")
+    utils.setCheckCountPerTest(15)
+    utils.evaluateSubValue(dateStatus, @"setDate()", sd.SUCCESS)
+    utils.evaluateSubBool(createHandle >= 0, @"createFileNew() returned a handle", TRUE)
+    utils.evaluateSubValue(wStatus, @"writeHandle() wrote its 10 bytes", sd.SUCCESS)
+    utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+    utils.evaluateSubValue(syncStatus, @"sync() after the close (none in the first lap)", sd.SUCCESS)
+    utils.evaluateSubBool(dirHandle >= 0, @"openDirectory() returned a handle", TRUE)
+    utils.evaluateSubValue(nMatch, @"driver: listed entries named as the file", 1)
+    utils.evaluateSubValue(listErr, @"driver: the listing's clean end (E_FILE_NOT_FOUND)", sd.E_FILE_NOT_FOUND)
+    utils.evaluateSubValue(entStatus, @"oracle: one live entry in the root", sd.SUCCESS)
+    utils.evaluateSubValueHex(crtDate, @"oracle: DIR_CrtDate", STAMP_DATE)
+    utils.evaluateSubValueHex(wrtDate, @"oracle: DIR_WrtDate", STAMP_DATE)
+    utils.evaluateSubBool((wrtTime - expTime) +<= 1, @"oracle: DIR_WrtTime is the time set, within the clock's one 2-second tick", TRUE)
+    utils.evaluateSubValue(delStatus, @"deleteFile() and sync()", sd.SUCCESS)
+    utils.evaluateSubValue(absentStatus, @"oracle: no entry after the delete", sd.E_FILE_NOT_FOUND)
+    utils.evaluateSubBool(nListed > 0, @"driver: the listing served entries", TRUE)
+    utils.showSubTestResults()
+
+' =================================================================================================
+' The end of the run
+' =================================================================================================
+
+PRI cleanup() | idx, status, bOk, entStatus, pPath
+' Removes what the groups made, scored once as clean-up: every name deleted through the driver,
+' and then absent when the oracle looks for it.
+'
+' @local idx - A name
+' @local status - A delete's status
+' @local bOk - Every name is absent
+' @local entStatus - The oracle's lookup
+' @local pPath - A name's path
+
+    bOk := TRUE
+    repeat idx from 0 to 4
+        pPath := pathOf(idx)
+        status := sd.deleteFile(pPath)
+        bOk := bOk AND (status == sd.SUCCESS OR status == sd.E_FILE_NOT_FOUND)
+    bOk := bOk AND sd.sync() == sd.SUCCESS
+    repeat idx from 0 to 4
+        entStatus, _, _ := map.findEntry83(map.ROOT_DIR, name83Of(idx))
+        bOk := bOk AND entStatus == sd.E_FILE_NOT_FOUND
+    utils.startTest(@"CLEAN-UP: every file the probe made is deleted, no entry of its names is left in the root, and sync() lands")
+    utils.evaluateBool(bOk, @"every delete, every lookup and the sync", TRUE)
+
+' =================================================================================================
+' Helpers
+' =================================================================================================
+
+PRI pathOf(idx) : pPath
+' @param idx - 0 the stamped file, 1 the chain file, 2 the hint file, 3 the dated file, 4 the append file
+' @returns pPath - Its path
+
+    case idx
+        0: pPath := @pathStamp
+        1: pPath := @pathChain
+        2: pPath := @pathHint
+        3: pPath := @pathDate
+        other: pPath := @pathFirst
+
+PRI name83Of(idx) : pName
+' @param idx - As pathOf()
+' @returns pName - The file's 11 name bytes as its entry stores them
+
+    case idx
+        0: pName := @name83Stamp
+        1: pName := @name83Chain
+        2: pName := @name83Hint
+        3: pName := @name83Date
+        other: pName := @name83First
+
+PRI writeFile(pPath, nBytes, salt) : status | handle, pos, chunk, written, closeStatus
+' While mounted: create a file, write nBytes of the position pattern in calls of RW_BUF_BYTES, close
+' it and sync.
+'
+' @param pPath - The file's path
+' @param nBytes - Its size
+' @param salt - The pattern salt
+' @returns status - SUCCESS, the create's code, the short write's reason, the close's or the sync's
+' @local handle - The handle
+' @local pos - Bytes written
+' @local chunk - A call's length
+' @local written - A write's count
+' @local closeStatus - The close's status
+
+    handle := sd.createFileNew(pPath)
+    if handle < 0
+        return handle
+    status := sd.SUCCESS
+    pos := 0
+    repeat while pos < nBytes
+        chunk := RW_BUF_BYTES <# (nBytes - pos)
+        map.patternFill(@wBuf, chunk, salt, pos)
+        written := sd.writeHandle(handle, @wBuf, chunk)
+        if written <> chunk
+            status := (written < 0) ? written : sd.handleError(handle)
+            if status == sd.SUCCESS
+                status := sd.E_IO_ERROR
+            quit
+        pos += chunk
+    closeStatus := sd.closeFileHandle(handle)
+    if status == sd.SUCCESS
+        status := closeStatus
+    if status == sd.SUCCESS
+        status := sd.sync()
+
+PRI endSession() : uStatus
+' Unmounts, and starts the card in raw mode.
+'
+' @returns uStatus - The unmount's status
+
+    uStatus := sd.unmount()
+    bRawNow := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+
+PRI mountOnly() : bOk
+' Mounts the volume.
+'
+' @returns bOk - TRUE when mount() returned SUCCESS
+
+    bOk := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    bRawNow := FALSE
+
+PRI writeVerify(pText, sector, pImage) : bOk
+' One raw write of an image and a raw read of it back, compared byte for byte.
+'
+' @param pText - The step's name
+' @param sector - The sector
+' @param pImage - The 512 bytes to write
+' @returns bOk - TRUE when the write and the read-back succeeded and the sector reads as written
+
+    bOk := rawWrite(pText, sector, pImage) == sd.SUCCESS
+    if bOk
+        bOk := rawRead(@"read the written sector back", sector, @chkBuf) == sd.SUCCESS AND utils.bytesEqual(pImage, @chkBuf, SECTOR_BYTES)
+
+PRI putBack(pText, sector, pImage, bCaptured) : bOk
+' Writes a saved image back and reads it back. Nothing is written when the image was never read:
+' an image that was not captured holds zeros, and writing it would destroy the sector.
+'
+' @param pText - The step's name
+' @param sector - The sector
+' @param pImage - The saved 512 bytes
+' @param bCaptured - The image was read from the card
+' @returns bOk - TRUE when the image was read, written back, and reads back as saved
+
+    bOk := FALSE
+    if bCaptured
+        bOk := writeVerify(pText, sector, pImage)
+
+PRI stepBegin(pText, sector)
+' Prints the step's name and sector BEFORE it runs, so a step that never returns is named by the
+' last line of the log, and starts its clock.
+'
+' @param pText - The step's name
+' @param sector - Its sector, or the cluster a driver call works at
+
+    stepNo++
+    utils.noteValues3(@"  step %u: %s, at %u", stepNo, pText, sector)
+    stepMs := getms()
+
+PRI stepEnd(status) | ms
+' Prints a step's status and time when the step failed or ran over STEP_SLOW_MS, and counts it. A
+' driver call whose result is judged elsewhere passes SUCCESS: only its time is judged here.
+'
+' @param status - The step's status
+' @local ms - How long it took
+
+    ms := getms() - stepMs
+    if status <> sd.SUCCESS
+        failedSteps++
+    if ms > STEP_SLOW_MS
+        slowSteps++
+    if status <> sd.SUCCESS OR ms > STEP_SLOW_MS
+        utils.noteValues3(@"  step %u: status %d, took %u ms", stepNo, status, ms)
+
+PRI rawRead(pText, sector, pBuf) : status
+' One raw read, named before it runs and timed.
+'
+' @param pText - The step's name
+' @param sector - The sector
+' @param pBuf - 512 bytes
+' @returns status - The read's status
+
+    stepBegin(pText, sector)
+    status := sd.readSectorRaw(sector, pBuf)
+    stepEnd(status)
+
+PRI rawWrite(pText, sector, pBuf) : status
+' One raw write, named before it runs and timed. A sector that is neither FSInfo nor one of the
+' FATs and the data region is refused and not written.
+'
+' @param pText - The step's name
+' @param sector - The sector
+' @param pBuf - 512 bytes
+' @returns status - The write's status, or E_INVALID_PARAM for a refused sector
+
+    stepBegin(pText, sector)
+    if dataEnd <> 0 AND (sector == fsiSec OR (sector +>= fatSec[0] AND sector +< dataEnd))
+        status := sd.writeSectorRaw(sector, pBuf)
+    else
+        utils.noteValue(@"  raw write refused, nothing written: sector %u is outside the FATs, the data region and FSInfo", sector)
+        status := sd.E_INVALID_PARAM
+    stepEnd(status)
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

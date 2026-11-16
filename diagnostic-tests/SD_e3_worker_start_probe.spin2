@@ -68,16 +68,22 @@
 ''
 '' THE CLOCK AGAINST THE COUNT. Every wait is counted in GETCT() slices on cog 1, never waitms()
 '' or getms(). The count starts at the lower long the starter took just before setDate(), so
-'' the anchor and the count share an instant. The clock (debugClockState(), computed on cog 1) is
-'' compared with the count 1 s after the start (before settle), 200 ms after every rollover this
-'' cog sees, and at the end: each within 2 s. The lines also carry the worker's wake count
-'' (debugWorkerWakes(), about one per second while it sleeps) and debugClockStaleSeen() (readings
-'' after settle that found the raw upper long behind the carried one).
+'' the anchor and the count share an instant. The clock (debugClockState(), a request the worker
+'' serves, answered with the time of the moment it served it) is compared with the count 1 s
+'' after the start (before settle), 200 ms after every rollover this cog sees, and at the end:
+'' each within 2 s. While the holder's hold or scan holds the worker, a reading that falls due
+'' is taken as soon as the holder has collected it: the request would wait behind the command
+'' anyway, and this cog's monitor must keep running meanwhile. The lines also carry the worker's
+'' wake count (debugWorkerWakes(), about one per second while it sleeps) and
+'' debugClockStaleSeen() (readings after settle that found the raw upper long behind the carried
+'' one).
 ''
-'' VERDICTS. Each line reads CONFIRMED, REFUTED or NOT RUN, with the raw readings above it. The
-'' scored tests say only that each measurement was valid (the starter returned its results, the
-'' worker landed in the layout's group with nothing else in cogs 4-7, no rollover fell inside the
-'' start, the wait or the hold completed).
+'' VERDICTS. Each line reads CONFIRMED, REFUTED or NOT RUN, with the raw readings above it, and
+'' the summary prints n/a for a question a layout does not ask (the scan outside (e), "across"
+'' and "asleep" in (c) and (e), the lag in the control (d)). The scored tests say only that each
+'' measurement was valid (the starter returned its results, the worker landed in the layout's
+'' group with nothing else in cogs 4-7, no rollover fell inside the start, the wait or the hold
+'' completed).
 ''
 '' RUN TIME, AT 320 MHz (one rollover period is 13.42 s). The first start waits to 28 s after
 '' reset; a and d run 40 s each, b 40 s, c and e about 20 s each, and each restart waits up to
@@ -142,6 +148,7 @@ CON
      R_NOT_RUN          = 0
      R_CONFIRMED        = 1
      R_REFUTED          = 2
+     R_NA               = 3                     ' a question the layout does not ask
 
      ' Phase shape
      SETUP_MIN_WRAPS    = 2                     ' rollovers before the first start (more than 30 s at 320 MHz is 2.2)
@@ -290,7 +297,7 @@ PUB go() | suiteCog
     utils.prepWorkerStacks(@caller_stacks, 2, CALLER_STACK_LONGS)
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
-        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
 
     utils.reportWorkerStacks(@caller_stacks, 2, CALLER_STACK_LONGS)
@@ -329,9 +336,9 @@ PRI runProbe() | bOk
 
     if utils.cogFreeForLaunch(HOLDER_COG, @"holder (occupies group 0-3)")
         h0_cmd := H0_IDLE
-        h0_cog := cogspin(HOLDER_COG, holderMain(), utils.workerStack(@caller_stacks, 0, CALLER_STACK_LONGS))
+        h0_cog := utils.launchedOn(HOLDER_COG, cogspin(HOLDER_COG, holderMain(), utils.workerStack(@caller_stacks, 0, CALLER_STACK_LONGS)))
     if utils.cogFreeForLaunch(STUB_COG, @"idle stub (occupies group 0-3)")
-        stub_id := cogspin(STUB_COG, idleStub(), @stub_stack)
+        stub_id := utils.launchedOn(STUB_COG, cogspin(STUB_COG, idleStub(), @stub_stack))
     bOk := h0_cog == HOLDER_COG AND stub_id == STUB_COG AND groupBRunning(FIRST_COG_OF_GROUP_B) == 0
     printCogMap(@"with group 0-3 occupied")
     ifnot utils.requireSetup(bOk, @"SETUP: the holder and the stub hold cogs 2 and 3 and cogs 4-7 are stopped")
@@ -356,6 +363,7 @@ PRI runLayout(id) | bOk
 
     debug(" ")
     debug("--- LAYOUT ", zstr_(layoutName(id)), ": ", zstr_(layoutText(id)), " ---")
+    markUnasked(id)
     if id == L_D
         stopStub()
         waitCogStopped(STUB_COG, STOP_WAIT_MS)
@@ -439,7 +447,7 @@ PRI startLayout(id) | tb, count, clkMs
     ref_pre_lo, ref_pre_hi := readPair()
     if id == L_B OR id == L_C OR id == L_E
         if utils.cogFreeForLaunch(STARTER_COG, @"starter helper (calls start() from group 4-7)")
-            cogspin(STARTER_COG, starterMain(), utils.workerStack(@caller_stacks, 1, CALLER_STACK_LONGS))
+            utils.launchedOn(STARTER_COG, cogspin(STARTER_COG, starterMain(), utils.workerStack(@caller_stacks, 1, CALLER_STACK_LONGS)))
             clkMs := clkfreq / 1000
             tb := GETCT()
             repeat until s_done OR count >= STARTER_WAIT_MS
@@ -573,7 +581,10 @@ PRI monitorReset()
 PRI monitorStep() : ms | nowLo, tbLo, tbHi, hi0, bSettled
 ' One pass of the monitor: advance the stopwatch, note a rollover of the lower long, and once per
 ' millisecond look for the clock settling and for the hold or scan being collected, and take a
-' clock reading when one is due. Called in a tight loop, so no rollover passes unseen.
+' clock reading when one is due. Called in a tight loop, so no rollover passes unseen. A reading
+' is a request the worker serves, so while the holder's hold or scan is out it would wait for the
+' command and stall this loop across rollovers: a reading that falls due then is taken as soon as
+' the holder is idle again. debugClockBase() is plain reads and never waits.
 '
 ' @returns ms - The stopwatch, in ms
 ' @local nowLo - GETCT() now
@@ -600,7 +611,7 @@ PRI monitorStep() : ms | nowLo, tbLo, tbHi, hi0, bSettled
                 settle_seen_roll := mon_roll_n
         if hold_seen_ms < 0 AND h0_cmd == H0_IDLE AND h0_done
             hold_seen_ms := ms
-        if mon_sample_due >= 0 AND ms >= mon_sample_due
+        if mon_sample_due >= 0 AND ms >= mon_sample_due AND h0_cmd == H0_IDLE
             mon_sample_due := -1
             sampleClock()
 
@@ -705,8 +716,8 @@ PRI judgeLayout(id) | bSet, expShift, bInside, bLoOk, bJustAfter, roll0Ms, delay
     if r_read_ok[id] AND id <> L_D AND r_lag[id] < 1
         debug("  ", zstr_(layoutName(id)), " NOTE: the lag is 0, so this run proves nothing about E3 for this layout")
 
-    ' the lag matches the rollovers the group sat idle across
-    v_lag[id] := R_NOT_RUN
+    ' the lag matches the rollovers the group sat idle across (not asked in the control)
+    v_lag[id] := id == L_D ? R_NA : R_NOT_RUN
     if r_read_ok[id] AND id <> L_D
         if id == L_A
             v_lag[id] := r_lag[id] >= SETUP_MIN_WRAPS ? R_CONFIRMED : R_REFUTED
@@ -766,9 +777,13 @@ PRI judgeLayout(id) | bSet, expShift, bInside, bLoOk, bJustAfter, roll0Ms, delay
             v_asleep[id] := r_wakes[id] >= wakesMin AND r_wakes[id] <= wakesMax ? R_CONFIRMED : R_REFUTED
         debug("  ", zstr_(layoutName(id)), " the idle worker sleeps between its timed duties (about one wake a second): ", zstr_(verdictText(v_asleep[id])), " (", udec_(r_wakes[id]), " wakes in ", udec_(r_secs[id]), " s, accepted ", udec_(wakesMin), " to ", udec_(wakesMax), "; readings after settle that found the raw upper long behind: ", udec_(r_stale[id]), ")")
     else
+        v_across[id] := R_NA                            ' a hold or scan holds the worker: neither question is asked
+        v_asleep[id] := R_NA
         debug("  ", zstr_(layoutName(id)), " (readings after settle that found the raw upper long behind: ", udec_(r_stale[id]), ")")
 
-    if id == L_E
+    if id <> L_E
+        v_scan[id] := R_NA                              ' only (e) runs a scan
+    else
         v_scan[id] := R_NOT_RUN
         if r_wait_ok[id]
             if r_scan_result[id] == sd.E_TIMEOUT
@@ -776,6 +791,21 @@ PRI judgeLayout(id) | bSet, expShift, bInside, bLoOk, bJustAfter, roll0Ms, delay
             elseif r_scan_result[id] >= 0
                 v_scan[id] := R_CONFIRMED
         debug("  ", zstr_(layoutName(id)), " the scan across the group's closing rollover returns no E_TIMEOUT: ", zstr_(verdictText(v_scan[id])), " (result ", sdec_(r_scan_result[id]), ", ", udec_(r_scan_passes[id]), " FAT passes", zstr_(r_scan_result[id] < 0 AND r_scan_result[id] <> sd.E_TIMEOUT ? @"; the scan failed for another reason, so the question is NOT RUN" : @"; it ended without a timeout"), ")")
+
+PRI markUnasked(id)
+' Mark the questions this layout does not ask as n/a before it runs, so the summary says n/a for
+' them even when the layout's start fails: the scan outside (e), "across" and "asleep" in (c) and
+' (e), whose worker is held by a hold or a scan, and the lag in the control (d).
+'
+' @param id - The layout
+
+    if id <> L_E
+        v_scan[id] := R_NA
+    if id == L_C OR id == L_E
+        v_across[id] := R_NA
+        v_asleep[id] := R_NA
+    if id == L_D
+        v_lag[id] := R_NA
 
 PRI scoreLayout(id)
 ' The layout's scored test: it asserts only that each measurement was valid.
@@ -1084,12 +1114,13 @@ PRI layoutTitle(id) : pText
 PRI verdictText(code) : pText
 ' Say a verdict code in words.
 '
-' @param code - R_NOT_RUN, R_CONFIRMED or R_REFUTED
+' @param code - R_NOT_RUN, R_CONFIRMED, R_REFUTED or R_NA
 ' @returns pText - Pointer to the words
 
     case code
         R_CONFIRMED: pText := @"CONFIRMED"
         R_REFUTED:   pText := @"REFUTED"
+        R_NA:        pText := @"n/a"
         other:       pText := @"NOT RUN"
 
 con { license }

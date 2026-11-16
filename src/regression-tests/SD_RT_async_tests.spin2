@@ -224,7 +224,7 @@ PUB go() | suiteCog
     utils.prepWorkerStacks(@helper_stack, 1, STACK_SIZE)
     prepActorStacks()
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
-        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
 
     utils.reportWorkerStacks(@helper_stack, 1, STACK_SIZE)
@@ -565,7 +565,7 @@ PRI runTest5_AsyncInterleave() | hMain, hHelper, status, bytesMain, contentLen, 
         sync_barrier := 0
         helper_cogid := -1                                      ' a refused launch takes the branch below and never reaches cogstop
         if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"async helper cog")
-            helper_cogid := cogspin(utils.COG_HELPER_BASE, helper_blocking_read(hHelper), utils.workerStack(@helper_stack, 0, STACK_SIZE))
+            helper_cogid := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, helper_blocking_read(hHelper), utils.workerStack(@helper_stack, 0, STACK_SIZE)))
         if helper_cogid == -1
             ' No cog free: a named failure, not a hang -- the wait below would
             ' spin forever on a status no cog will ever set.
@@ -660,7 +660,7 @@ PRI runTest7_ForeignCogRejected() | handle, status, bytesMain, contentLen
         foreign_cancel := 0
         helper_cogid := -1                                      ' a refused launch takes the branch below and never reaches cogstop
         if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"async helper cog")
-            helper_cogid := cogspin(utils.COG_HELPER_BASE, helper_foreign_collect(), utils.workerStack(@helper_stack, 0, STACK_SIZE))
+            helper_cogid := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, helper_foreign_collect(), utils.workerStack(@helper_stack, 0, STACK_SIZE)))
         if helper_cogid == -1
             ' No cog free: named failures, not a hang -- the wait below would
             ' spin forever on a status no cog will ever set.
@@ -758,7 +758,7 @@ PRI runTest8_SameCogAsyncBusy() | handle, contentLen
         samecog_collect := -99
         helper_cogid := -1                                      ' a refused launch takes the branch below and never reaches cogstop
         if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"async helper cog")
-            helper_cogid := cogspin(utils.COG_HELPER_BASE, helper_samecog_busy(handle), utils.workerStack(@helper_stack, 0, STACK_SIZE))
+            helper_cogid := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, helper_samecog_busy(handle), utils.workerStack(@helper_stack, 0, STACK_SIZE)))
         if helper_cogid == -1
             ' No cog free: named failures, not a hang
             utils.evaluateSubBool(false, @"own async started PENDING", true)
@@ -963,7 +963,7 @@ PRI runTest14_StoppedOwnerEndsOp() | hOrphan, hReuse, hMain, status, bytesMain, 
     sync_barrier := 0
     helper_cogid := -1
     if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"async helper cog")
-        helper_cogid := cogspin(utils.COG_HELPER_BASE, helper_reused_id(hReuse), utils.workerStack(@helper_stack, 0, STACK_SIZE))
+        helper_cogid := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, helper_reused_id(hReuse), utils.workerStack(@helper_stack, 0, STACK_SIZE)))
     if helper_cogid <> -1
         sync_barrier := 1
         waitHelperDone()
@@ -1012,7 +1012,7 @@ PRI orphanAsyncOp(handle) : bIdle | deadline, bInFlight, bAsync, cmd
     sync_barrier := 0
     helper_cogid := -1
     if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"async helper cog")
-        helper_cogid := cogspin(utils.COG_HELPER_BASE, helper_orphan_start(handle), utils.workerStack(@helper_stack, 0, STACK_SIZE))
+        helper_cogid := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, helper_orphan_start(handle), utils.workerStack(@helper_stack, 0, STACK_SIZE)))
     if helper_cogid <> -1
         sync_barrier := 1
         waitHelperDone()
@@ -1254,7 +1254,7 @@ PRI t02_AtMostOnce() | openHandle, len, actorCog, first, second, fast2, inRingNo
     utils.evaluateSubValue(served, @"times the service log shows A", 1)
     utils.showSubTestResults()
 
-PRI t03_BusyInEveryPhase() | openHandle, len, actorCog, rq, fq, sq, rs, fs, ss, ru, fu, su, gotQ, gotU
+PRI t03_BusyInEveryPhase() | openHandle, len, actorCog, rq, fq, sq, rs, fs, ss, ru, fu, su, gotQ, gotU, seekStatus
 ' The owner of an async operation is refused E_ASYNC_BUSY promptly in each phase -- queued
 ' (behind H0's hold), in service (A's own hold) and answered but uncollected -- while another
 ' cog's blocking call completes. The uncollected phase is read after the suite's own call has
@@ -1295,7 +1295,9 @@ PRI t03_BusyInEveryPhase() | openHandle, len, actorCog, rq, fq, sq, rs, fs, ss, 
     ss := sd.tellHandle(BAD_HANDLE)
     post(1, ACT_COLLECT, 0, 0, 0)
     waitDone(1, WAIT_CALL_MS)
-    ' answered, uncollected
+    ' answered, uncollected: the queued phase's read left the handle at the end of the file, so it
+    ' goes back to the start and this read has the whole file to return again
+    seekStatus := sd.seekHandle(openHandle, 0)
     post(1, ACT_READ_ASYNC, openHandle, @asyncBuf, len)
     waitDone(1, WAIT_CALL_MS)
     waitAnswered(actorCog, WAIT_QUEUE_MS)
@@ -1310,7 +1312,8 @@ PRI t03_BusyInEveryPhase() | openHandle, len, actorCog, rq, fq, sq, rs, fs, ss, 
     if openHandle >= 0
         sd.closeFileHandle(openHandle)
     utils.startTest(@"An async owner is refused at once while its operation is queued, served or uncollected; other cogs are not")
-    utils.setCheckCountPerTest(11)
+    utils.setCheckCountPerTest(12)
+    utils.evaluateSubValue(seekStatus, @"setup: the handle goes back to the start for the uncollected read", sd.SUCCESS)
     utils.evaluateSubValue(rq, @"queued: the owner's call", sd.E_ASYNC_BUSY)
     utils.evaluateSubBool(fq, @"queued: refused in under 1 ms", true)
     utils.evaluateSubValue(sq, @"queued: another cog's call", sd.E_INVALID_HANDLE)
@@ -1616,9 +1619,10 @@ PRI startActors(callerCount) : bOk | idx, cog
         act_seq[idx] := 0
         act_result[idx] := NO_RESULT
         if utils.cogFreeForLaunch(cog, @"async test caller")
-            act_cog[idx] := cogspin(cog, actor(idx), utils.workerStack(@act_stacks, idx, ACTOR_STACK_LONGS))
+            act_cog[idx] := utils.launchedOn(cog, cogspin(cog, actor(idx), utils.workerStack(@act_stacks, idx, ACTOR_STACK_LONGS)))
         if act_cog[idx] < 0
             bOk := false
+    utils.requireSetup(bOk, @"SETUP: every caller cog of the async-slot test started")
 
 PRI post(idx, cmd, p0, p1, p2)
 ' Post an action to caller idx.
@@ -1664,9 +1668,22 @@ PRI endOwnSlotTest() : bOk | idx, cog, wkCog
                 ifnot waitCogStopped(cog, 100)
                     cogstop(cog)
             act_cog[idx] := -1
+    stopLeftoverCallers()
     sd.testFlagsClear()
     sd.stop()
     bOk := utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: mount again after the async-slot test")
+
+PRI stopLeftoverCallers() | cog, wkCog
+' After the callers are ended, no caller cog (ACTOR_FIRST_COG up through the last caller) may still
+' run. One that does is stopped and scored as a failure naming its cog: a leftover is a defect of
+' the test it came from, and would refuse the next test's launch there.
+
+    wkCog := workerCog()
+    repeat cog from ACTOR_FIRST_COG to ACTOR_FIRST_COG + ACTOR_COUNT - 1
+        if cog <> wkCog and cogchk(cog)
+            cogstop(cog)
+            utils.requireSetup(false, @"A caller cog was still running when its async-slot test ended")
+            utils.noteValue(@"   cog %u was left running and has been stopped", cog)
 
 PRI workerCog() : wkCog
 ' The published worker's cog, or -1.

@@ -226,7 +226,7 @@ PUB go() | suiteCog
     utils.prepWorkerStacks(@worker_stacks, NUM_WORKER_COGS, STACK_SIZE)
     prepActorStacks()
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
-        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
 
     utils.reportWorkerStacks(@worker_stacks, NUM_WORKER_COGS, STACK_SIZE)
@@ -1033,7 +1033,7 @@ PRI launchWorker0()
 
     launched_cogs[0] := -1
     if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"cogcwd test worker")
-        launched_cogs[0] := cogspin(utils.COG_HELPER_BASE, workerTestDispatch(0), utils.workerStack(@worker_stacks, 0, STACK_SIZE))
+        launched_cogs[0] := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, workerTestDispatch(0), utils.workerStack(@worker_stacks, 0, STACK_SIZE)))
     else
         worker_status[0] := STATUS_FAIL
 
@@ -1380,7 +1380,7 @@ PRI startActor(idx, cog) : bOk
     act_result[idx] := NO_RESULT
     ifnot utils.cogFreeForLaunch(cog, @"stopped-caller test caller")
         return false
-    act_cog[idx] := cogspin(cog, actor(idx), utils.workerStack(@act_stacks, idx, ACTOR_STACK_LONGS))
+    act_cog[idx] := utils.launchedOn(cog, cogspin(cog, actor(idx), utils.workerStack(@act_stacks, idx, ACTOR_STACK_LONGS)))
     bOk := act_cog[idx] >= 0
 
 PRI startActors(callerCount) : bOk | idx
@@ -1390,6 +1390,7 @@ PRI startActors(callerCount) : bOk | idx
     repeat idx from 0 to callerCount - 1
         ifnot startActor(idx, ACTOR_FIRST_COG + idx)
             bOk := false
+    utils.requireSetup(bOk, @"SETUP: every caller cog of the stopped-caller test started")
 
 PRI post(idx, cmd, p0)
 ' Post an action to caller idx.
@@ -1435,8 +1436,21 @@ PRI endCallerTest() : bOk | idx, cog, wkCog
                 ifnot waitCogStopped(cog, 100)
                     cogstop(cog)
             act_cog[idx] := -1
+    stopLeftoverCallers()
     sd.stop()
     bOk := utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: mount again after the stopped-caller test")
+
+PRI stopLeftoverCallers() | cog, wkCog
+' After the callers are ended, no caller cog (ACTOR_FIRST_COG up through the last caller) may still
+' run. One that does is stopped and scored as a failure naming its cog: a leftover is a defect of
+' the test it came from, and would refuse the next test's launch there.
+
+    _, _, _, wkCog := sd.debugQueueState()
+    repeat cog from ACTOR_FIRST_COG to ACTOR_FIRST_COG + ACTOR_COUNT - 1
+        if cog <> wkCog and cogchk(cog)
+            cogstop(cog)
+            utils.requireSetup(false, @"A caller cog was still running when its stopped-caller test ended")
+            utils.noteValue(@"   cog %u was left running and has been stopped", cog)
 
 PRI inRing(cog) : bIn | entryCount, idx
 ' TRUE when cog has an entry in the arrival queue.

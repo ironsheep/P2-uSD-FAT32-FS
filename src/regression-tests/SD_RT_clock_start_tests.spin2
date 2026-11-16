@@ -6,29 +6,38 @@
 ''               the starter's and the worker's 64-bit readings, the settle rule and its measured
 ''               shift, the rollover straddle and the per-reading check after settle (all under
 ''               simulated erratum E3), and the idle worker's wake rate, wake latency and absence
-''               of a lost wake-up. It also holds the one test that runs erratum E3 for real,
+''               of a lost wake-up. It also holds the two tests that run erratum E3 for real,
 ''               not simulated: a worker started alone in cogs 4-7 whose group missed a
-''               rollover, with a card busy wait held across the group's closing rollover.
+''               rollover, with a card busy wait held across the group's closing rollover, and a
+''               getDate() from a cog newly started in such a group.
 ''               The anchor clock, setDate's lag and the stamps are in SD_RT_timestamp_tests.
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 15 NOV 2026
+''   Updated.... 16 NOV 2026
 ''
 '' =================================================================================================
 ''
 ''     cd tools && ./run_test.sh ../src/regression-tests/SD_RT_clock_start_tests.spin2 -t 600
 ''
-'' RUN TIME, AT 320 MHz (one counter wrap is 13.42 s). The idle settle (up to 16.5 s, 10 s on
+'' getDate() IS A REQUEST THE WORKER SERVES. The sampler's readings wait behind the command the
+'' worker is running, so each is judged against the sampler's count at the moment its answer came
+'' back, a 64-bit count that is exact however long the call waited.
+''
+'' RUN TIME, AT 320 MHz (one counter wrap is 13.42 s). The first simulated start waits until
+'' three wraps have passed since reset (40.3 s after it; the simulation subtracts three wraps
+'' from the true upper long, so it needs one of at least 3). The idle settle (up to 16.5 s, 10 s on
 '' average), the settle across a FAT scan and across a hold (one wrap and 3 s, then 3 s each, the
 '' scan up to one more FAT scan of a large card), the larger-reading test (two settles, 20 s on
 '' average), the straddle test (7 s on average), the per-reading check (two wraps, 30 s), the 10 s
 '' of silence, 20 wake-latency rounds of about 1.3 s and the contention rounds, and the deadline
 '' test (up to one wrap to see a rollover with cogs 4-7 stopped, then up to one wrap to the closing
 '' rollover: 30 s on average, 85 s with its two retries, and then the settle of the restarted
-'' session, 7 s on average, up to 16 s). About 200 s on an
-'' 8 GB card and 210 s on a 64 GB card; up to about 360 s with the slowest settles and the settle
+'' session, 7 s on average, up to 16 s), and the stale-group getDate() (up to one wrap to see a
+'' rollover with cogs 4-7 stopped, 7 s on average, up to 40 s with its two retries). With the
+'' first start's wait (about 38 s when the suite begins just after reset), about 250 s on an
+'' 8 GB card and 260 s on a 64 GB card; up to about 440 s with the slowest settles and the settle
 '' retries (a start whose clock had settled before its setDate() is made again, about 2 s each, at
 '' most twice per test). The limit is 600 s.
 ''
@@ -105,6 +114,7 @@ CON
      DEADLINE_HOLD_MS     = 600                 ' the busy wait reads busy this long, under the 1 s ceiling
      DEADLINE_LEAD_MS     = 300                 ' ... and is armed when the rollover is this far away, so it falls mid-hold
      DEADLINE_TRIES       = 3                   ' a run that did not reproduce the stale group, or missed its arming window, is made again this often
+     STALE_WRAPS          = 3                   ' the lag the simulated starts stage on both readings
 
      ' The sampler: a helper cog that reads getDate() every sp_period ms and records each
      ' reading with its own elapsed count in ms. It never prints.
@@ -187,13 +197,16 @@ DAT { the helper cogs }
     h0_stack        LONG    0[HELPER_STACKS * (H0_STACK_LONGS + 1)]
 
 ' The sampler reads getDate() every sp_period ms from the suite's mark and records each reading
-' (as seconds since 1980-01-01 00:00:00) with its own elapsed count in ms, counted in GETCT()
-' slices, so a reading can be judged against the time the suite set plus the time that has
-' passed, over any number of counter wraps.
+' (as seconds since 1980-01-01 00:00:00) with its own elapsed count in ms at the moment the
+' answer came back, so a reading can be judged against the time the suite set plus the time that
+' has passed. The count is a 64-bit difference of the counter, exact however long a call waits
+' and over any number of counter wraps: the sampler runs on cog 3, in group 0-3, whose upper
+' long is true because cogs 0 and 1 run at every rollover.
     sp_cog          LONG    -1                              ' the sampler's cog; -1 until launched
     sp_cmd          LONG    SP_IDLE
     sp_period       LONG    0                               ' ms between readings
-    sp_base         LONG    0                               ' GETCT() at the mark the elapsed count runs from
+    sp_base_lo      LONG    0                               ' the 64-bit counter at the mark the elapsed count runs from, lower long ...
+    sp_base_hi      LONG    0                               ' ... and upper long, read on the suite cog (group 0-3: true)
     sp_busy         LONG    0                               ' 1 while the sampler is inside a run
     rnd_state       LONG    $2545_F491                      ' the wake-latency rounds' pseudo-random phases
     sp_n            LONG    0                               ' readings kept
@@ -208,6 +221,13 @@ DAT { the helper cogs }
     cl_worst_ms     LONG    0[CALLER_COUNT]
     cl_bad          LONG    0[CALLER_COUNT]                 ' calls that did not return the refusal they should
 
+' The stale-group reader: started in cog 4 after group 4-7 sat idle across a rollover, it reads
+' its own upper long, then getDate() once, and returns.
+    rd_done         LONG    0                               ' 1 once the reader has its answer
+    rd_hi           LONG    0                               ' the reader's own upper long, its first act
+    rd_err          LONG    0                               ' ERROR() just after its getDate()
+    rd_secs         LONG    0                               ' its getDate(), as seconds since 1980-01-01 00:00:00
+
 PUB go() | suiteCog
 '' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
 ''
@@ -220,7 +240,7 @@ PUB go() | suiteCog
     utils.prepWorkerStacks(@h0_stack, HELPER_STACKS, H0_STACK_LONGS)
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
-        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
 
     utils.reportWorkerStacks(@h0_stack, HELPER_STACKS, H0_STACK_LONGS)
@@ -286,6 +306,12 @@ PRI runTests() | status
     testDeadlineAcrossGroupClose()
 
     ' ----------------------------------
+    ' TEST GROUP: getDate() from a cog of an idle cog group (real silicon)
+    ' ----------------------------------
+    utils.startTestGroup(@"getDate() is served by the worker: a caller in cogs 4-7")
+    testGetDateFromStaleGroup()
+
+    ' ----------------------------------
     ' TEST GROUP: the idle worker sleeps
     ' ----------------------------------
     utils.startTestGroup(@"The idle worker sleeps")
@@ -303,21 +329,26 @@ PRI runTests() | status
 ' TEST METHODS
 ' ═══════════════════════════════════════════════════════════════════════════
 
-PRI testStaleStartIdle() | attempt, bUp, bUnsettled, bSettled, baseSecs, nBad, nBack, shift, settleLo, clockElapsed, realElapsed, year, month, day, hour, minute, second
+PRI testStaleStartIdle() | attempt, bUp, bStaged, bUnsettled, bSettled, baseSecs, nBad, nBack, shift, settleLo, clockElapsed, realElapsed, year, month, day, hour, minute, second
 ' Simulated erratum E3 at the worker's start, for a lag of 3 wraps on both readings: the
 ' starting cog's reading (testStartStale) and the worker's own (testTbStaleStart) read 3 wraps
-' behind, as two cogs of a group that missed three rollovers would. The driver is stopped and
-' started afresh, mounted, and setDate(2030-06-15 12:00:00) is called at once, inside the
-' pre-settle window (the run is made again if the clock had settled by then). The worker is
-' then idle across its first rollover. The clock settles at the rollover, by the straddle, and
-' the shift it measures is 3 wraps exactly. The sampler's getDate() every 500 ms throughout
-' never steps back and never jumps, and the clock moved on by this cog's count within 2 s.
+' behind, as two cogs of a group that missed three rollovers would. The simulation needs a true
+' upper long of at least 3 (a cog cannot miss more rollovers than have happened), so the run
+' waits for it first, and the staged upper long is checked: the worker's raw upper long at its
+' start is the true one less 3. The driver is stopped and started afresh, mounted, and
+' setDate(2030-06-15 12:00:00) is called at once, inside the pre-settle window (the run is made
+' again if the clock had settled by then). The worker then takes no command but the sampler's
+' getDate() requests across its first rollover. The clock settles at the first reading after the
+' rollover (the straddle's, or a request's), and the shift it measures is 3 wraps exactly. The
+' sampler's getDate() every 500 ms throughout never steps back and never jumps, and the clock
+' moved on by this cog's count within 2 s. The stopwatch is polled through the settle wait.
 '
 ' With the settle shift dropped, the date set before settle stays in the start's frame, 3 wraps
 ' (40 s) early after settle, and getDate() jumps 40 s forward at the rollover.
 '
 ' @local attempt - The run being made
 ' @local bUp - The session started and mounted
+' @local bStaged - The worker's raw upper long at its start was the true one less 3
 ' @local bUnsettled - The clock was unsettled when setDate() returned
 ' @local bSettled - The clock settled within one wrap and SETTLE_EXTRA_MS
 ' @local baseSecs - The set time as seconds since 1980-01-01
@@ -330,13 +361,10 @@ PRI testStaleStartIdle() | attempt, bUp, bUnsettled, bSettled, baseSecs, nBad, n
 ' @local year - getDate() year (and month, day, hour, minute, second)
 
     utils.startTest(@"A clock started 3 wraps behind on both readings settles at its first rollover with a shift of exactly 3, and getDate() never steps or jumps (simulated erratum E3)")
-    utils.setCheckCountPerTest(7)
+    utils.setCheckCountPerTest(8)
     baseSecs := sd.debugDateToDay(2030, 6, 15) * SECONDS_PER_DAY + 12 * SECONDS_PER_HOUR
     repeat attempt from 1 to SETTLE_TRIES
-        sd.stop()
-        sd.testTbStaleStart(3)
-        sd.testStartStale(3)
-        bUp := startSession()
+        bUp, bStaged := startStaleSession(STALE_WRAPS, STALE_WRAPS)
         swStart()
         sd.setDate(2030, 6, 15, 12, 0, 0)
         samplerRun(SAMPLE_PERIOD_MS)
@@ -346,7 +374,7 @@ PRI testStaleStartIdle() | attempt, bUp, bUnsettled, bSettled, baseSecs, nBad, n
             quit
         samplerStopRun()
     bSettled := waitSettled()
-    waitSlicesMs(POST_COMMAND_WAIT_MS)
+    swWaitMs(POST_COMMAND_WAIT_MS)
     samplerStopRun()
     shift, settleLo := sd.debugClockSettle()
     year, month, day, hour, minute, second := sd.getDate()
@@ -356,6 +384,7 @@ PRI testStaleStartIdle() | attempt, bUp, bUnsettled, bSettled, baseSecs, nBad, n
     nBack := samplesStepBack()
     debug[utils.CH_DETAIL]("  settle shift ", udec_(shift), " at lower long ", udec_(settleLo), "; clock elapsed ", sdec_(clockElapsed), " s, counted ", sdec_(realElapsed), " s; ", udec_(sp_n), " readings, ", udec_(nBad), " off by more than 2 s, ", udec_(nBack), " stepped back")
     utils.evaluateSubBool(bUp, @"STAGING: the session started and mounted", true)
+    utils.evaluateSubBool(bStaged, @"STAGING: the worker's raw upper long at its start was the true one less 3", true)
     utils.evaluateSubBool(bUnsettled, @"STAGING: the clock was unsettled when setDate() returned", true)
     utils.evaluateSubBool(bSettled, @"the clock settled within one wrap and 2 s", true)
     utils.evaluateSubValue(shift, @"the settle shift, in wraps", 3)
@@ -365,18 +394,20 @@ PRI testStaleStartIdle() | attempt, bUp, bUnsettled, bSettled, baseSecs, nBad, n
     utils.showSubTestResults()
     sd.setDate(2026, 3, 15, 14, 30, 0)                  ' restore a mid-range date for anything after us
 
-PRI testStaleStartAcrossScan() | attempt, bUp, bUnsettled, bSettled, scanMs, baseSecs, status, freeCount, nBad, nBack, shift, settleLo, clockElapsed, realElapsed, year, month, day, hour, minute, second
+PRI testStaleStartAcrossScan() | attempt, bUp, bStaged, bUnsettled, bSettled, scanMs, baseSecs, status, freeCount, nBad, nBack, shift, settleLo, clockElapsed, realElapsed, year, month, day, hour, minute, second
 ' As the idle case, but a command of real card I/O spans the settle rollover: right after
 ' setDate(), a CMD_TEST_LONG_SCAN of one wrap and 3 s is posted, so the worker is inside card
 ' commands, each with its R1 and token waits armed, when its group closes. Before settle every
 ' card command carries the chain check, so the worker's readings stay under a wrap apart and
-' the settle shift is exactly 3.
+' the settle shift is exactly 3. The sampler's getDate() made during the scan waits for it and
+' is answered after it, with the time then.
 '
 ' With the chain check dropped from cmdWithCRC(), the scan issues no reading for more than a
 ' wrap, the settle shift reads 4, and the clock is one wrap (13.42 s) late.
 '
 ' @local attempt - The run being made
 ' @local bUp - The session started and mounted
+' @local bStaged - The worker's raw upper long at its start was the true one less 3
 ' @local bUnsettled - The clock was unsettled when setDate() returned
 ' @local bSettled - The clock had settled by the end of the scan
 ' @local scanMs - The scan's requested length: one wrap and 3 s
@@ -392,14 +423,11 @@ PRI testStaleStartAcrossScan() | attempt, bUp, bUnsettled, bSettled, scanMs, bas
 ' @local year - getDate() year (and month, day, hour, minute, second)
 
     utils.startTest(@"A clock started 3 wraps behind with a FAT scan across its settle rollover settles with a shift of exactly 3 and loses no time (simulated erratum E3)")
-    utils.setCheckCountPerTest(7)
+    utils.setCheckCountPerTest(8)
     scanMs := (($FFFF_FFFF +/ clkfreq) + 3) * MS_PER_SECOND
     baseSecs := sd.debugDateToDay(2030, 6, 15) * SECONDS_PER_DAY + 12 * SECONDS_PER_HOUR
     repeat attempt from 1 to SETTLE_TRIES
-        sd.stop()
-        sd.testTbStaleStart(3)
-        sd.testStartStale(3)
-        bUp := startSession()
+        bUp, bStaged := startStaleSession(STALE_WRAPS, STALE_WRAPS)
         swStart()
         sd.setDate(2030, 6, 15, 12, 0, 0)
         samplerRun(SAMPLE_PERIOD_MS)
@@ -413,7 +441,7 @@ PRI testStaleStartAcrossScan() | attempt, bUp, bUnsettled, bSettled, scanMs, bas
         repeat until sd.isComplete() OR swPoll() > scanMs + SCAN_SLACK_MS
     freeCount := sd.getResult()
     _, _, _, bSettled := sd.debugClockBase()
-    waitSlicesMs(POST_COMMAND_WAIT_MS)
+    swWaitMs(POST_COMMAND_WAIT_MS)
     samplerStopRun()
     shift, settleLo := sd.debugClockSettle()
     year, month, day, hour, minute, second := sd.getDate()
@@ -423,6 +451,7 @@ PRI testStaleStartAcrossScan() | attempt, bUp, bUnsettled, bSettled, scanMs, bas
     nBack := samplesStepBack()
     debug[utils.CH_DETAIL]("  scan ", udec_(scanMs), " ms, result ", sdec_(freeCount), "; settled ", udec_(bSettled), ", shift ", udec_(shift), " at lower long ", udec_(settleLo), "; clock elapsed ", sdec_(clockElapsed), " s, counted ", sdec_(realElapsed), " s; ", udec_(sp_n), " readings, ", udec_(nBad), " off by more than 2 s, ", udec_(nBack), " stepped back")
     utils.evaluateSubBool(bUp, @"STAGING: the session started and mounted", true)
+    utils.evaluateSubBool(bStaged, @"STAGING: the worker's raw upper long at its start was the true one less 3", true)
     utils.evaluateSubBool(bUnsettled, @"STAGING: the clock was unsettled when setDate() returned", true)
     utils.evaluateSubBool(status == sd.PENDING AND freeCount >= 0 AND bSettled, @"the scan completed and the clock settled by its end", true)
     utils.evaluateSubValue(shift, @"the settle shift, in wraps", 3)
@@ -432,11 +461,12 @@ PRI testStaleStartAcrossScan() | attempt, bUp, bUnsettled, bSettled, scanMs, bas
     utils.showSubTestResults()
     sd.setDate(2026, 3, 15, 14, 30, 0)                  ' restore a mid-range date for anything after us
 
-PRI testStaleStartAcrossHold() | attempt, bUp, bUnsettled, bSettled, holdMs, baseSecs, status, holdResult, nBad, nBack, shift, settleLo, clockElapsed, realElapsed, year, month, day, hour, minute, second
+PRI testStaleStartAcrossHold() | attempt, bUp, bStaged, bUnsettled, bSettled, holdMs, baseSecs, status, holdResult, nBad, nBack, shift, settleLo, clockElapsed, realElapsed, year, month, day, hour, minute, second
 ' As the scan case, but the command that spans the settle rollover is a hold, which makes no
 ' card command: right after setDate(), a CMD_TEST_HOLD of one wrap and 3 s is posted. Before
 ' settle the hold carries the chain check itself, once a millisecond, so the worker's readings
-' stay under a wrap apart and the settle shift is exactly 3.
+' stay under a wrap apart and the settle shift is exactly 3. The sampler's getDate() made during
+' the hold waits for it and is answered after it, with the time then.
 '
 ' With the hold's chain check dropped, the hold issues no reading for more than a wrap, the
 ' settle shift reads 4, and the clock is one wrap (13.42 s) late. The hold test of the
@@ -444,6 +474,7 @@ PRI testStaleStartAcrossHold() | attempt, bUp, bUnsettled, bSettled, holdMs, bas
 '
 ' @local attempt - The run being made
 ' @local bUp - The session started and mounted
+' @local bStaged - The worker's raw upper long at its start was the true one less 3
 ' @local bUnsettled - The clock was unsettled when setDate() returned
 ' @local bSettled - The clock had settled by the end of the hold
 ' @local holdMs - The hold: one wrap and 3 s
@@ -459,14 +490,11 @@ PRI testStaleStartAcrossHold() | attempt, bUp, bUnsettled, bSettled, holdMs, bas
 ' @local year - getDate() year (and month, day, hour, minute, second)
 
     utils.startTest(@"A clock started 3 wraps behind with a hold across its settle rollover settles with a shift of exactly 3 and loses no time (simulated erratum E3)")
-    utils.setCheckCountPerTest(7)
+    utils.setCheckCountPerTest(8)
     holdMs := (($FFFF_FFFF +/ clkfreq) + 3) * MS_PER_SECOND
     baseSecs := sd.debugDateToDay(2030, 6, 15) * SECONDS_PER_DAY + 12 * SECONDS_PER_HOUR
     repeat attempt from 1 to SETTLE_TRIES
-        sd.stop()
-        sd.testTbStaleStart(3)
-        sd.testStartStale(3)
-        bUp := startSession()
+        bUp, bStaged := startStaleSession(STALE_WRAPS, STALE_WRAPS)
         swStart()
         sd.setDate(2030, 6, 15, 12, 0, 0)
         samplerRun(SAMPLE_PERIOD_MS)
@@ -480,7 +508,7 @@ PRI testStaleStartAcrossHold() | attempt, bUp, bUnsettled, bSettled, holdMs, bas
         repeat until sd.isComplete() OR swPoll() > holdMs + HOLD_SLACK_MS
     holdResult := sd.getResult()
     _, _, _, bSettled := sd.debugClockBase()
-    waitSlicesMs(POST_COMMAND_WAIT_MS)
+    swWaitMs(POST_COMMAND_WAIT_MS)
     samplerStopRun()
     shift, settleLo := sd.debugClockSettle()
     year, month, day, hour, minute, second := sd.getDate()
@@ -490,6 +518,7 @@ PRI testStaleStartAcrossHold() | attempt, bUp, bUnsettled, bSettled, holdMs, bas
     nBack := samplesStepBack()
     debug[utils.CH_DETAIL]("  hold ", udec_(holdMs), " ms, result ", sdec_(holdResult), "; settled ", udec_(bSettled), ", shift ", udec_(shift), " at lower long ", udec_(settleLo), "; clock elapsed ", sdec_(clockElapsed), " s, counted ", sdec_(realElapsed), " s; ", udec_(sp_n), " readings, ", udec_(nBad), " off by more than 2 s, ", udec_(nBack), " stepped back")
     utils.evaluateSubBool(bUp, @"STAGING: the session started and mounted", true)
+    utils.evaluateSubBool(bStaged, @"STAGING: the worker's raw upper long at its start was the true one less 3", true)
     utils.evaluateSubBool(bUnsettled, @"STAGING: the clock was unsettled when setDate() returned", true)
     utils.evaluateSubBool(status == sd.PENDING AND holdResult >= 0 AND bSettled, @"the hold completed and the clock settled by its end", true)
     utils.evaluateSubValue(shift, @"the settle shift, in wraps", 3)
@@ -524,25 +553,27 @@ PRI testLargerReading() | bUpS, bUpW, bSettledS, bSettledW, shiftS, shiftW, loS,
 
     utils.startTest(@"The clock takes the larger of start()'s reading and the worker's own: either one 3 wraps behind leaves a settle shift of 0, and the clock is right (simulated erratum E3)")
     utils.setCheckCountPerTest(6)
+    waitUpperAtLeast(STALE_WRAPS)                       ' the simulation's precondition (testStartStale())
     sd.stop()
-    sd.testStartStale(3)
+    sd.testStartStale(STALE_WRAPS)
     bUpS := (sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK) >= 0)
     bSettledS := waitSettled()
     shiftS, loS := sd.debugClockSettle()
     swStart()
     sd.setDate(2030, 6, 15, 12, 0, 0)
-    waitSlicesMs(POST_COMMAND_WAIT_MS)
+    swWaitMs(POST_COMMAND_WAIT_MS)
     year, month, day, hour, minute, second := sd.getDate()
     elapsedS := (hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second - 12 * SECONDS_PER_HOUR) - swPoll() / MS_PER_SECOND
 
+    waitUpperAtLeast(STALE_WRAPS)                       ' the simulation's precondition (testTbStaleStart())
     sd.stop()
-    sd.testTbStaleStart(3)
+    sd.testTbStaleStart(STALE_WRAPS)
     bUpW := (sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK) >= 0)
     bSettledW := waitSettled()
     shiftW, loW := sd.debugClockSettle()
     swStart()
     sd.setDate(2030, 6, 15, 12, 0, 0)
-    waitSlicesMs(POST_COMMAND_WAIT_MS)
+    swWaitMs(POST_COMMAND_WAIT_MS)
     year, month, day, hour, minute, second := sd.getDate()
     elapsedW := (hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second - 12 * SECONDS_PER_HOUR) - swPoll() / MS_PER_SECOND
     debug[utils.CH_DETAIL]("  (i) starter 3 wraps behind: settled ", udec_(bSettledS), ", shift ", udec_(shiftS), " at ", udec_(loS), ", clock off by ", sdec_(elapsedS), " s; (ii) worker 3 wraps behind: settled ", udec_(bSettledW), ", shift ", udec_(shiftW), " at ", udec_(loW), ", clock off by ", sdec_(elapsedW), " s")
@@ -572,6 +603,7 @@ PRI testStraddle() | bUp, bSettled, shift, settleLo
 
     utils.startTest(@"An idle worker settles its clock by running through its first rollover: the settling reading is within one wait slice after it (simulated erratum E3)")
     utils.setCheckCountPerTest(4)
+    waitUpperAtLeast(1)                                 ' the simulation's precondition (testTbStaleStart())
     sd.stop()
     sd.testTbStaleStart(1)
     bUp := startSession()
@@ -593,8 +625,8 @@ PRI testStaleAfterSettle() | bSettled, baseSecs, staleBefore, staleAfter, nStamp
 ' carried one and kept the carried value.
 '
 ' A worker that took the raw upper long after settle would stamp the files 2 wraps (26.8 s)
-' early until the raw value changed. The callers' getDate() would not show it, as each takes
-' the larger of its own true reading and the worker's.
+' early until the raw value changed, and its getDate() answers would read as early: both are
+' the worker's own computation from the same reading.
 '
 ' @local bSettled - The clock was settled before the test began
 ' @local baseSecs - The set time as seconds since 1980-01-01
@@ -618,6 +650,7 @@ PRI testStaleAfterSettle() | bSettled, baseSecs, staleBefore, staleAfter, nStamp
     bSettled := waitSettled()
     wrapMs := 2 * ((($FFFF_FFFF +/ clkfreq) + 1) * MS_PER_SECOND)
     baseSecs := sd.debugDateToDay(2026, 3, 15) * SECONDS_PER_DAY + LONG_TEST_HOUR * SECONDS_PER_HOUR
+    waitUpperAtLeast(2)                                 ' the simulation's precondition (testTbStaleNow())
     swStart()
     sd.setDate(2026, 3, 15, LONG_TEST_HOUR, 0, 0)
     samplerRun(SAMPLE_PERIOD_MS)
@@ -695,7 +728,8 @@ PRI testDeadlineAcrossGroupClose() | attempt, bParked, parkCog, bUp, bStale, bUn
     parkCog := -1
     bParked := utils.cogFreeForLaunch(utils.COG_WORKER, @"parked cog (the worker's usual cog)")
     if bParked
-        parkCog := cogspin(utils.COG_WORKER, parkedMain(), utils.workerStack(@h0_stack, 1, H0_STACK_LONGS))
+        parkCog := utils.launchedOn(utils.COG_WORKER, cogspin(utils.COG_WORKER, parkedMain(), utils.workerStack(@h0_stack, 1, H0_STACK_LONGS)))
+        bParked := (parkCog == utils.COG_WORKER)
     repeat attempt from 1 to DEADLINE_TRIES
         bUp := FALSE
         bStale := FALSE
@@ -748,6 +782,87 @@ PRI testDeadlineAcrossGroupClose() | attempt, bParked, parkCog, bUp, bStale, bUn
     utils.evaluateSubValue(written, @"the byte was written to the handle", 1)
     utils.evaluateSubValue(syncStatus, @"syncHandle() returns SUCCESS: the busy ceiling did not expire across the rollover", sd.SUCCESS)
     utils.showSubTestResults()
+
+PRI testGetDateFromStaleGroup() | attempt, bSettled, bFree, bLaunched, bStale, bAnswered, rdCog, trueHi, baseSecs, ms, offSecs, t0
+' getDate() is served by the worker, so the caller's own cog group does not enter it. The clock
+' is settled and set, then cogs 4-7 stay stopped through a rollover of the lower long, so that
+' group's upper long reads a wrap behind until its next rollover with a cog executing. A reader
+' is then started on cog 4: its first act reads its own upper long, which must be behind the
+' true one (the setup reproduced erratum E3 on silicon), and its next is one getDate(), which
+' must read SUCCESS in ERROR() and the time this cog counted since setDate(), within 2 s. A run
+' whose reader did not read a stale upper long is made again, up to DEADLINE_TRIES times. This
+' cog's stopwatch is polled through the rollover wait.
+'
+' The time is the worker's: a getDate() that computed it on the calling cog from that cog's own
+' upper long, with nothing to correct it, would read one wrap (13.42 s) early here. One computed
+' on the calling cog that took the larger of its own reading and the worker's last one would
+' pass as well: the test guards the property, and does not tell those two designs apart.
+'
+' @local attempt - The run being made
+' @local bSettled - The clock was settled before the test began
+' @local bFree - Cogs 4-7 were all stopped before the rollover wait
+' @local bLaunched - The reader started on cog 4
+' @local bStale - The reader's upper long was behind this cog's
+' @local bAnswered - The reader finished within HELPER_WAIT_MS
+' @local rdCog - The reader's cog, from launchedOn()
+' @local trueHi - This cog's upper long when the reader started (group 0-3: true)
+' @local baseSecs - The set time as seconds since 1980-01-01
+' @local ms - This cog's stopwatch when the reader's answer was seen
+' @local offSecs - The reader's getDate() minus the set time plus the count, in seconds
+' @local t0 - GETCT() when the wait for the reader began
+
+    utils.startTest(@"getDate() from a cog newly started in cogs 4-7, whose group sat idle across a rollover, returns the time within 2 s (erratum E3 on real silicon)")
+    utils.setCheckCountPerTest(6)
+    bSettled := waitSettled()
+    baseSecs := sd.debugDateToDay(2026, 3, 15) * SECONDS_PER_DAY + LONG_TEST_HOUR * SECONDS_PER_HOUR
+    repeat attempt from 1 to DEADLINE_TRIES
+        bLaunched := FALSE
+        bStale := FALSE
+        bAnswered := FALSE
+        bFree := (groupHighRunning() == 0)
+        swStart()
+        sd.setDate(2026, 3, 15, LONG_TEST_HOUR, 0, 0)
+        waitRollover()                                  ' cogs 4-7 stopped through it: their group is now a wrap behind
+        rd_done := 0
+        rd_hi := 0
+        rd_err := sd.E_NOT_MOUNTED
+        rd_secs := 0
+        rdCog := -1
+        if utils.cogFreeForLaunch(GROUP_HIGH_FIRST, @"stale-group reader")
+            rdCog := utils.launchedOn(GROUP_HIGH_FIRST, cogspin(GROUP_HIGH_FIRST, staleReaderMain(), utils.workerStack(@h0_stack, 1, H0_STACK_LONGS)))
+        trueHi := upperLong()
+        bLaunched := (rdCog == GROUP_HIGH_FIRST)
+        t0 := GETCT()
+        repeat until rd_done OR msSince(t0) >= HELPER_WAIT_MS
+            swPoll()
+        ms := swPoll()
+        bAnswered := (rd_done <> 0)
+        bStale := bAnswered AND (rd_hi <> trueHi)
+        waitCogStoppedMs(GROUP_HIGH_FIRST, HELPER_WAIT_MS)
+        if bStale OR NOT (bFree AND bLaunched)
+            quit
+    offSecs := rd_secs - (baseSecs + ms / MS_PER_SECOND)
+    debug[utils.CH_DETAIL]("  reader on cog ", sdec_(rdCog), ": its upper long ", udec_(rd_hi), " against ", udec_(trueHi), "; getDate() ", sdec_(offSecs), " s from the count, ERROR() ", sdec_(rd_err))
+    utils.evaluateSubBool(bSettled AND bFree, @"STAGING: the clock settled and cogs 4-7 were stopped through the rollover", true)
+    utils.evaluateSubBool(bLaunched, @"STAGING: the reader started on cog 4", true)
+    utils.evaluateSubBool(bAnswered, @"STAGING: the reader made its getDate() and finished", true)
+    utils.evaluateSubBool(bStale, @"STAGING: the reader's own upper long was behind the true one (its group missed the rollover)", true)
+    utils.evaluateSubValue(rd_err, @"ERROR() after the reader's getDate()", sd.SUCCESS)
+    utils.evaluateSubBool(bAnswered AND (ABS offSecs) <= CLOCK_TOLERANCE_SEC, @"the reader's getDate() is within 2 s of the time counted since setDate()", true)
+    utils.showSubTestResults()
+    sd.setDate(2026, 3, 15, 14, 30, 0)                  ' restore a mid-range date for anything after us
+
+PRI staleReaderMain() | year, month, day, hour, minute, second
+' Runs on the reader cog in cogs 4-7: its own upper long first, before its group can run through a
+' rollover, then one getDate() and its ERROR(); returning ends the cog. It prints nothing.
+'
+' @local year - getDate() year (and month, day, hour, minute, second)
+
+    rd_hi := upperLong()
+    year, month, day, hour, minute, second := sd.getDate()
+    rd_err := sd.ERROR()
+    rd_secs := sd.debugDateToDay(year, month, day) * SECONDS_PER_DAY + hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second
+    rd_done := 1
 
 PRI testWorkerSleeps() | bSettled, handle, w0, w1, wakes, tWrite, wk0, wk1, dtUs, wakes1s, tb, count, bWritten
 ' The idle worker sleeps. After the clock has settled and the last call's flush has run, no
@@ -912,7 +1027,7 @@ PRI testNoLostWakeup() | bSettled, bArmed, tUs, status, result, t0, idx, bUp, tb
         cl_bad[idx] := 0
         cl_cog[idx] := -1
         if utils.cogFreeForLaunch(CALLER_FIRST_COG + idx, @"contention caller")
-            cl_cog[idx] := cogspin(CALLER_FIRST_COG + idx, callerMain(idx), utils.workerStack(@h0_stack, 1 + idx, H0_STACK_LONGS))
+            cl_cog[idx] := utils.launchedOn(CALLER_FIRST_COG + idx, cogspin(CALLER_FIRST_COG + idx, callerMain(idx), utils.workerStack(@h0_stack, 1 + idx, H0_STACK_LONGS)))
         if cl_cog[idx] < 0
             bUp := FALSE
     swStart()
@@ -965,7 +1080,7 @@ PRI startSampler()
     if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"sampler")
         sp_cmd := SP_IDLE
         sp_busy := 0
-        sp_cog := cogspin(utils.COG_HELPER_BASE, samplerMain(), utils.workerStack(@h0_stack, 0, H0_STACK_LONGS))
+        sp_cog := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, samplerMain(), utils.workerStack(@h0_stack, 0, H0_STACK_LONGS)))
 
 PRI stopSampler() | t0
 ' Tell the sampler to leave and wait, bounded, for its cog to stop. Safe when it never ran.
@@ -982,61 +1097,95 @@ PRI stopSampler() | t0
         cogstop(sp_cog)
     sp_cog := -1
 
-PRI samplerMain() | clkMs, tb, ms, nextAt, year, month, day, hour, minute, second
-' Runs on the sampler cog. While sp_cmd is SP_RUN it counts whole milliseconds from sp_base in
-' GETCT() slices (catching up first, for a base in the past) and, every sp_period ms, reads
-' getDate() and keeps the reading with its count. SP_QUIT returns, which ends the cog.
+PRI samplerMain() | ms, nextAt, year, month, day, hour, minute, second
+' Runs on the sampler cog. While sp_cmd is SP_RUN it reads its elapsed count from the mark
+' (elapsedMs(), a 64-bit difference) and, every sp_period ms, reads getDate() and keeps the
+' reading with the count taken when the answer came back: the call waits behind whatever command
+' the worker is running, and the answer is the time of the moment the worker served it. Readings
+' due while a call waited are not made up afterwards; the next is the first one due after the
+' answer. SP_QUIT returns, which ends the cog.
 '
-' @local clkMs - Clocks in one millisecond
-' @local tb - GETCT() at the start of the slice being counted
-' @local ms - Whole milliseconds counted from sp_base
+' @local ms - Whole milliseconds since the mark
 ' @local nextAt - The count at which the next reading is due
 ' @local year - getDate() year (and month, day, hour, minute, second)
 
-    clkMs := clkfreq / 1000
     repeat
         if sp_cmd == SP_QUIT
             quit
         if sp_cmd == SP_RUN
-            ms := (GETCT() - sp_base) +/ clkMs
-            tb := sp_base + ms * clkMs
-            nextAt := ms
+            nextAt := elapsedMs(sp_base_lo, sp_base_hi)
             sp_busy := 1
             repeat while sp_cmd == SP_RUN
-                repeat while (GETCT() - tb) +>= clkMs
-                    tb += clkMs
-                    ms++
+                ms := elapsedMs(sp_base_lo, sp_base_hi)
                 if ms >= nextAt
                     if sp_n < SAMPLE_MAX
                         year, month, day, hour, minute, second := sd.getDate()
+                        ms := elapsedMs(sp_base_lo, sp_base_hi)         ' when the answer came back
                         sp_secs[sp_n] := sd.debugDateToDay(year, month, day) * SECONDS_PER_DAY + hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second
                         sp_ms[sp_n] := ms
                         sp_n++
-                    nextAt += sp_period
+                    repeat while nextAt <= ms
+                        nextAt += sp_period
             sp_busy := 0
 
-PRI samplerRun(periodMs)
-' Have the sampler start reading getDate() every periodMs, its count running from now.
+PRI samplerRun(periodMs) | t0
+' Have the sampler start reading getDate() every periodMs, its count running from now. Returns
+' once the sampler is reading.
 '
-' @param periodMs - The period, in ms
-
-    samplerRunFrom(GETCT(), periodMs)
-
-PRI samplerRunFrom(baseCt, periodMs) | t0
-' Have the sampler start reading getDate() every periodMs, its count running from baseCt (a
-' GETCT() reading less than one counter wrap ago). Returns once the sampler is reading.
-'
-' @param baseCt - The GETCT() reading the count runs from
 ' @param periodMs - The period, in ms
 ' @local t0 - GETCT() when the run was asked for
 
     samplerStopRun()
     sp_n := 0
     sp_period := periodMs
-    sp_base := baseCt
+    sp_base_lo, sp_base_hi := counterNow()              ' on this cog, in group 0-3: true
     sp_cmd := SP_RUN
     t0 := GETCT()
     repeat until sp_busy OR msSince(t0) >= HELPER_WAIT_MS
+
+PRI counterNow() : lo, hi | hi2
+' This cog's reading of the 64-bit counter: the upper long, the lower, and the upper again, read
+' again when it moved in between. On a cog of group 0-3, which cogs 0 and 1 keep running at
+' every rollover, it is the true counter.
+'
+' @returns lo - The lower long
+' @returns hi - The upper long
+' @local hi2 - The second read of the upper long
+
+    org
+.again      getct   hi      wc
+            getct   lo
+            getct   hi2     wc
+            cmp     hi, hi2 wz
+    if_nz   jmp     #.again
+    end
+
+PRI elapsedMs(baseLo, baseHi) : ms | lo, hi, hi2, clkMs
+' Whole milliseconds since the 64-bit counter reading {baseHi, baseLo}, from this cog's own
+' 64-bit reading: exact over any number of counter wraps on a cog of group 0-3 (see
+' counterNow()). The quotient fits 32 bits for any interval under 2^32 ms (49 days).
+'
+' @param baseLo - The earlier reading, lower long
+' @param baseHi - ... and upper long
+' @returns ms - Whole milliseconds since it
+' @local lo - This reading, lower long (then the difference's)
+' @local hi - ... and upper long
+' @local hi2 - The second read of the upper long
+' @local clkMs - Clocks in one millisecond
+
+    clkMs := clkfreq / 1000
+    org
+.again      getct   hi      wc
+            getct   lo
+            getct   hi2     wc
+            cmp     hi, hi2 wz
+    if_nz   jmp     #.again
+            sub     lo, baseLo      wc
+            subx    hi, baseHi
+            setq    hi
+            qdiv    lo, clkMs
+            getqx   ms
+    end
 
 PRI samplerStopRun() | t0
 ' End the sampler's run and wait, bounded, for it to have left it. Its readings stay in the log.
@@ -1110,15 +1259,81 @@ PRI startSession() : bOk | workerCog, status
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     bOk := (workerCog >= 0 AND status == sd.SUCCESS)
 
+PRI startStaleSession(workerWraps, starterWraps) : bUp, bStaged | lag, hiBefore, hiAfter, hi0
+' Start a session whose start simulates erratum E3: the worker's own reading workerWraps behind
+' (testTbStaleStart()) and start()'s reading starterWraps behind (testStartStale()). First wait
+' for the hooks' precondition, a true upper long of at least the larger lag, so that the staged
+' value is the true one less the lag and never wraps below zero. Then stop() the driver, arm
+' both hooks, start() and mount(), and read the worker's raw upper long at its start: it must
+' be the true one, read just before and just after the start, less workerWraps.
+'
+' @param workerWraps - The worker's lag, in wraps (0 for none)
+' @param starterWraps - start()'s lag, in wraps (0 for none)
+' @returns bUp - The worker started and the volume mounted
+' @returns bStaged - The worker's raw upper long at its start was the true one less workerWraps
+' @local lag - The larger lag
+' @local hiBefore - This cog's upper long just before the start (true: group 0-3)
+' @local hiAfter - ... and just after it
+' @local hi0 - debugClockBase(): the worker's raw upper long at its start, as staged
+
+    lag := workerWraps #> starterWraps
+    waitUpperAtLeast(lag)
+    sd.stop()
+    sd.testTbStaleStart(workerWraps)
+    sd.testStartStale(starterWraps)
+    hiBefore := upperLong()
+    bUp := startSession()
+    hiAfter := upperLong()
+    _, _, hi0, _ := sd.debugClockBase()
+    bStaged := (hi0 + workerWraps +>= hiBefore) AND (hi0 + workerWraps +<= hiAfter)
+    ifnot bStaged
+        utils.noteValues4(@"  STAGED: the worker's raw upper long at its start %u, lag %u; the true one %u before the start and %u after", hi0, workerWraps, hiBefore, hiAfter)
+
+PRI waitUpperAtLeast(wraps) | bWaited
+' Wait, if need be, until this cog's upper long (true: group 0-3) is at least wraps: the
+' precondition of the driver's E3 simulation hooks, which subtract that many wraps from the true
+' upper long. At most wraps counter wraps after reset (40.3 s for 3 at 320 MHz).
+'
+' @param wraps - The lag about to be simulated
+' @local bWaited - A wait was needed, and is noted
+
+    bWaited := (upperLong() +< wraps)
+    if bWaited
+        utils.noteValue(@"  waiting for the counter's upper long to reach %u, the simulated lag", wraps)
+    repeat while upperLong() +< wraps
+
+PRI groupHighRunning() : nRunning | cogNum
+' How many of cogs 4-7 read running.
+'
+' @returns nRunning - The count
+' @local cogNum - The cog being read
+
+    repeat cogNum from GROUP_HIGH_FIRST to 7
+        if cogchk(cogNum)
+            nRunning++
+
+PRI waitCogStoppedMs(cogNum, limitMs) | t0
+' Wait, bounded, for a cog to read stopped, polling this cog's stopwatch meanwhile.
+'
+' @param cogNum - The cog
+' @param limitMs - The longest wait, in ms
+' @local t0 - GETCT() when the wait began
+
+    t0 := GETCT()
+    repeat while cogchk(cogNum) AND msSince(t0) < limitMs
+        swPoll()
+
 PRI waitRollover() | prev, cur
 ' Spin until this cog's GETCT() has rolled over, at most one counter wrap. The cogs of group 4-7
-' must be stopped, so the group has no running cog at the rollover this waits for.
+' must be stopped, so the group has no running cog at the rollover this waits for. This cog's
+' stopwatch is polled throughout, so it stays exact across the wait.
 '
 ' @local prev - The last reading
 ' @local cur - This reading
 
     prev := GETCT()
     repeat
+        swPoll()
         cur := GETCT()
         if cur +< prev
             quit
@@ -1142,7 +1357,8 @@ PRI parkedMain()
 PRI waitSettled() : bSettled | tb, count, clkMs, tbLo, tbHi, hi0, limitMs
 ' Poll debugClockBase() until the worker's clock reads settled, counted in GETCT() slices, for
 ' at most one counter wrap and SETTLE_EXTRA_MS. An idle worker settles by its straddle at its
-' group's first rollover.
+' group's first rollover. The wait can be longer than a wrap, so this cog's stopwatch is polled
+' throughout: swPoll()'s difference holds only within one wrap of the last poll.
 '
 ' @returns bSettled - TRUE when it settled in time
 ' @local tb - GETCT() at the start of the slice being counted
@@ -1155,6 +1371,7 @@ PRI waitSettled() : bSettled | tb, count, clkMs, tbLo, tbHi, hi0, limitMs
     limitMs := (($FFFF_FFFF +/ clkfreq) + 1) * MS_PER_SECOND + SETTLE_EXTRA_MS
     tb := GETCT()
     repeat
+        swPoll()
         tbLo, tbHi, hi0, bSettled := sd.debugClockBase()
         if bSettled OR count >= limitMs
             quit
