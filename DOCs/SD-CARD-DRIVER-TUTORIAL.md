@@ -790,16 +790,17 @@ debug("Free space: ", udec(free_sectors >> 11), " MB")  ' sectors / 2048 = MB
 
 ### Date and Time
 
-The driver keeps a clock for file timestamps. Call `setDate()` once per driver session, after `start()` or the first `mount()` (and again after every `stop()` and `start()`): from then on the clock keeps time by itself, measured from the P2's system counter, including while the driver is busy with a long command. Files created or modified after `setDate()` receive accurate timestamps without further calls.
+The driver keeps a clock for file timestamps. Call `setDate()` once per driver session, after `start()` or the first `mount()` (and again after every `stop()` and `start()`): from then on the clock keeps time by itself: it is an anchor (your date, the P2's 64-bit system counter at that instant, and the clock rate), and the time at any later instant is computed from it, so no command, however long, loses time. Files created or modified after `setDate()` receive accurate timestamps without further calls.
 
 What to know about the clock:
 
 - **It belongs to the driver session.** `unmount()` and `mount()` keep it running. `stop()` ends it, and the next session starts at the mount default, 2009-01-27 07:00:00, until `setDate()` is called again. Between a `stop()` and the next `start()`, `getDate()` reads that default.
 - **`setDate()` is a queued command.** It is served in turn with every other cog's commands, and the time it sets is the time of the call, however long it waited. Before `start()` it returns `E_NOT_MOUNTED` and sets nothing; from a cog whose own async operation is outstanding it returns `E_ASYNC_BUSY`.
-- **Two seconds is FAT's storage resolution**, so `getDate()` and the stamps read back even seconds. During a long command, `getDate()` and the stamps the command writes are within about 1.7 s of real time.
+- **Two seconds is FAT's storage resolution**, so `getDate()` and the stamps read back even seconds. `getDate()` computes the time of its own instant on the calling cog and never waits for the worker, during a long command too, and each stamp a command writes carries the instant it was written.
 - **The range is 1980–2107.** At 2107-12-31 23:59:58 the clock stops rather than wrapping to 1980.
 - **It is not battery-backed.** A reset loses it, so a program sets it at the start of every session.
-- **Change `clkfreq` only while the driver is idle.** The clock follows a change at its next count; clocks counted while a long command runs across the change are counted at the old rate.
+- **Change `clkfreq` only while the driver is idle, then call `unmount()` and `mount()` at once.** The driver cannot see the change itself: the clock counts at the old rate until the worker notices it, which is at the next driver call, or with no call at the idle worker's next timed wake (about `IDLE_WAKE_MS`, one second, later). A lower clock leaves the clock slow by up to `IDLE_WAKE_MS` x (old rate / new rate - 1) (2.2 s for 320 to 100 MHz, 15 s for 320 to 20 MHz) and a higher clock fast by under a second. The rest of a command that is running across the change is counted at the old rate.
+- **With no calls the worker sleeps.** It wakes for each call and otherwise about once a second for a few microseconds of housekeeping, so the idle driver draws almost nothing. While a cog waits inside a driver call, the driver consumes that cog's attention flag (`COGATN` to it); a `COGATN` sent to the worker cog only wakes it early.
 
 **Setting the Clock:**
 
@@ -834,7 +835,7 @@ sd.closeFileHandle(handle)
 PUB getDate() : year, month, day, hour, minute, second
 ```
 
-Returns the clock: the date and time the next new or changed file is stamped with. Outside a driver session (before the first `start()`, and after `stop()`), and inside one before `mount()` or `setDate()`, it returns the mount default, 2009-01-27 07:00:00. It reads one value the worker writes whole, so the six results always belong to one instant, and it never waits for the worker. Seconds are even values only (FAT32 stores seconds / 2).
+Returns the clock: the date and time the next new or changed file is stamped with. Outside a driver session (before the first `start()`, and after `stop()`), and inside one before `mount()` or `setDate()`, it returns the mount default, 2009-01-27 07:00:00. It copies the clock record the worker publishes (read under a sequence count, so the copy is whole) and computes the time of its own instant on the calling cog, so the six results always belong to one instant, and it never waits for the worker. If the worker dies in the first counter wrap of a session, before its clock has settled, it reads one wrap (13.4 s at 320 MHz) short for each wrap since the worker's last reading, until the next `stop()` or `start()`. Seconds are even values only (FAT32 stores seconds / 2).
 
 ```spin2
 ' Read current driver clock
@@ -901,7 +902,7 @@ The P2 has 8 cogs, and the SD driver is designed for safe concurrent access from
 ### What Each Cog Gets
 
 - **Its own current working directory (CWD)** — cog A can navigate to `/LOGS` while cog B works in `/DATA`. Every cog starts at the root when the volume is mounted
-- **State that ends with the cog** — when a cog stops, the driver releases what it kept for it: its CWD goes back to the root, its error slot and entry copy are cleared, and an async operation it left uncollected ends. This happens at the next command any cog sends, or within about a millisecond while the worker is idle. The driver sees only whether a cog id is running, so a task started on that id before either comes (the worker busy without a break since the stop) can still find the stopped task's state; a task that uses relative paths and may start that way on a reused cog id calls `changeDirectory(@"/")` first
+- **State that ends with the cog** — when a cog stops, the driver releases what it kept for it: its CWD goes back to the root, its error slot and entry copy are cleared, and an async operation it left uncollected ends. This happens at the next command any cog sends, or within about a second while the worker is idle. The driver sees only whether a cog id is running, so a task started on that id before either comes (the worker busy without a break since the stop, or the driver idle for under a second) can still find the stopped task's state; a task that uses relative paths and may start that way on a reused cog id calls `changeDirectory(@"/")` first
 - **⚠ A request of a cog that has stopped can still run, with the stopped program's buffer pointers**, when a new program starts on the same cog id before the worker reaches that request (NEWCOG takes the lowest free cog, so reuse is likely). Never stop a cog that is inside a driver call, or that has an async operation outstanding, and then start another program before the driver has seen the stop: cancel or collect first
 - **Its own async operation** — each cog may have one async operation outstanding, and several cogs may have one at once. While a cog's is outstanding, that cog's other calls return `E_ASYNC_BUSY` at once (except `isComplete()`, `getResult()`, `cancelAsync()` and `stop()`); other cogs are never blocked by it
 - **Its own error slot** — `error()` returns the last error for the calling cog only

@@ -2,8 +2,9 @@
 ''
 ''   File....... SD_clock_change_probe.spin2
 ''   Purpose.... Measure the driver's clock across twelve clkfreq changes between 320 MHz and
-''               100 MHz, one of them made while a command holds the worker, and prove the
-''               measurement can see a clock that does not follow a change
+''               100 MHz, among them a change made on a busy worker and a decrease the driver is
+''               never told about, and prove the measurement can see a clock that does not follow
+''               a change
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
@@ -12,39 +13,60 @@
 ''
 ''     cd tools && ./run_test.sh ../diagnostic-tests/SD_clock_change_probe.spin2 -t 180
 ''
-'' WHAT IT MEASURES. The driver's clock counts the clocks between two of its counts at the rate
-'' that was in force at the earlier count, then follows a clkfreq change, converting its
-'' sub-second remainder to the new rate. This probe sets the clock, then makes twelve changes,
-'' alternating 320 MHz -> 100 MHz -> 320 MHz, each one CHANGE_GAP_MS after the last, so every
-'' change lands at a different fractional-second phase. Each change is followed by
-'' debugOnClockChange(). The change at BUSY_CHANGE is made while the holder cog's 3 s
-'' CMD_TEST_HOLD is running, so it lands on a busy worker; its debugOnClockChange() then waits
-'' behind the hold.
+'' WHAT IT MEASURES. The driver's clock is an anchor (a date, the worker's 64-bit counter at that
+'' instant and the rate). At a clkfreq change it re-anchors: the date at that reading is computed
+'' with the clocks since the anchor counted at the rate they ran at, and the sub-second remainder
+'' is converted to the new rate. The driver cannot see the clkset() itself, so the clocks from the
+'' change to the moment it notices are counted at the old rate, an error of t x (f_new / f_old - 1)
+'' for t seconds: positive after an increase, negative after a decrease. This probe sets the clock,
+'' then makes twelve changes, alternating 320 MHz -> 100 MHz -> 320 MHz, each one CHANGE_GAP_MS of
+'' its own slices after the last (and after the previous change was followed), so every change
+'' lands at a different fractional-second phase. Three kinds:
+''   - ten changes are followed at once, by debugOnClockChange() right after the clkset();
+''   - change BUSY_CHANGE is made while the holder cog's 3 s CMD_TEST_HOLD is running; its
+''     debugOnClockChange() waits behind the hold, so the worker follows it at the dispatch after
+''     the hold. Its t is measured, never assumed: from the clkset() to the holder's getResult()
+''     return;
+''   - change UNANNOUNCED_CHANGE (a decrease, 320 -> 100 MHz) is followed by no call: the idle
+''     worker's timed duties notice it. Its t is measured too: from the clkset() to the first
+''     debugClockState() whose rate equals the new clkfreq, polled every millisecond of this
+''     cog's own slices. It must be at most IDLE_WAKE_MS x f_old / f_new + 50 ms (3.25 s here: the
+''     sleep in progress counted in clocks of the old rate). The next change is made only after
+''     the detection, since that bound is longer than CHANGE_GAP_MS.
 ''
 '' THE PROBE'S OWN COUNT. This cog counts the time since setDate() itself: every stretch between
 '' two changes is a GETCT() difference converted at the clkfreq in force during it, and each
 '' clkset() itself, which runs through RCFAST for about 10 ms while clkfreq reads 20 MHz, is
 '' converted at 20 MHz. RCFAST's real rate differs from that figure by a few percent, a few
-'' hundred microseconds per change.
+'' hundred microseconds per change. The count in clocks is printed per stretch, because the sum of
+'' twelve stretches at two rates does not fit one long.
 ''
-'' THE DECISIVE PRINTOUT, for every change: clkfreq before and after, the clock's rate (clk_hz)
-'' before and after, the clock's day number, second of the day and sub-second clocks after the
-'' change was followed, the probe's own elapsed count in microseconds and seconds, and
-'' getDate(). At the end: the clock's advance against the probe's count.
+'' THE DECISIVE PRINTOUT, for every change: clkfreq before and after; the clock now
+'' (debugClockState(): the rate, the day, the second of the day, the clocks past it) and the
+'' anchor (debugClockAnchor(): the same four fields) before the change and after it was followed;
+'' the stretch's count in clocks and the elapsed count in seconds; the measured t where there is
+'' one; and getDate(). At the end of each arm: the clock's advance against the probe's count.
 ''
-''   ARM 1 (the clock follows): the advance equals the probe's count within 2 s.
+''   ARM 1 (the clock follows): the clock's advance, with the two errors added back (each
+''     t x (f_new / f_old - 1) with its own measured t), equals the probe's count within 2 s.
 ''   ARM 2 (the negative control, testRateFollowOff(1)): the clock never follows a change, so
 ''     every 100 MHz stretch is counted at 320 MHz, 31 % of its length: over the six 100 MHz
 ''     stretches (about 14 s) it loses about 10 s. The advance must differ from the probe's
-''     count by more than 5 s, or the run proves nothing about arm 1.
+''     count by more than 5 s, or the run proves nothing about arm 1. Nothing can be detected
+''     in this arm, so every change in it is announced.
+''
+'' VERDICTS. Each line reads CONFIRMED, REFUTED or NOT RUN, with the raw readings above it. The
+'' scored tests say only that each measurement was valid (the clock was set, all twelve changes
+'' were made, the busy change landed on a running hold, the unannounced change on an idle worker).
 ''
 '' THE OBSERVER'S ms READINGS JUMP. Cog 0's observer times its progress lines with getms(),
 '' which divides the whole counter by the current clkfreq, so each change rescales its reading.
 '' Its tick lines and any SUITE STALL note during the run are not timings; the run is bounded
 '' by the harness timeout.
 ''
-'' RUN TIME, AT 320 MHz. Each arm is twelve gaps of 2.37 s plus the changes and the hold, about
-'' 32 s; the mount and the two arms take about 70 s. Use -t 180.
+'' RUN TIME, AT 320 MHz. Each arm is twelve gaps of 2.37 s plus the changes, the hold's tail and
+'' (arm 1) the unannounced change's detection of up to 3.25 s, about 34 s; the mount and the two
+'' arms take about 75 s. Use -t 180.
 ''
 '' Build: SD_INCLUDE_ALL (its INSTRUMENT part has debugOnClockChange()), SD_INCLUDE_TEST_HOOKS and
 '' SD_INCLUDE_STACK_CHECK.
@@ -87,16 +109,20 @@ CON
 
      CHANGES            = 12
      CHANGE_GAP_MS      = 2_370                 ' between changes: a fractional second, so each lands at a new phase
-     BUSY_CHANGE        = 5                     ' this change is made while the holder's hold runs
+     BUSY_CHANGE        = 5                     ' this change is made while the holder's hold runs (a decrease)
+     UNANNOUNCED_CHANGE = 9                     ' this change is followed by no call (a decrease)
      BUSY_HOLD_MS       = 3_000                 ' longer than CHANGE_GAP_MS, so the change lands inside it
+     DETECT_SLACK_MS    = 50                    ' the unannounced change's detection bound, past IDLE_WAKE_MS x f_old / f_new
+     DETECT_MAX_MS      = 10_000                ' the poll for the unannounced change gives up after this long
      HELPER_WAIT_MS     = 1_000
      HOLD_SLACK_MS      = 10_000
      H0_STOP_MS         = 1_000
-     FOLLOW_TOLERANCE_MS = 2_000                ' arm 1: the advance against the count
+     FOLLOW_TOLERANCE_MS = 2_000                ' arm 1: the adjusted advance against the count
      CONTROL_MIN_MS     = 5_000                 ' arm 2: the advance must miss the count by more than this
 
      MS_PER_SECOND      = 1000
      US_PER_SECOND      = 1_000_000
+     US_PER_MS          = 1000
      SECONDS_PER_HOUR   = 3600
      SECONDS_PER_DAY    = 86_400
      CLOCK_SET_HOUR     = 10                    ' the hour each arm sets the clock to
@@ -104,6 +130,18 @@ CON
      H0_IDLE            = 0
      H0_HOLD            = 1
      H0_QUIT            = 2
+
+     ' How a change is followed
+     KIND_ANNOUNCED     = 0                     ' debugOnClockChange() right after the clkset()
+     KIND_BUSY          = 1                     ' debugOnClockChange() queued behind a running hold
+     KIND_UNANNOUNCED   = 2                     ' no call: the idle worker's timed duties notice it
+
+     ' Verdict codes
+     R_NOT_RUN          = 0
+     R_CONFIRMED        = 1
+     R_REFUTED          = 2
+
+     SNAP_LONGS         = 8                     ' rate, day, second, clocks of the clock now; the same of the anchor
 
 #pragma exportdef SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
@@ -121,18 +159,46 @@ DAT
     suite_guard     LONG    0
     suite_done      LONG    0
 
-' The holder posts the busy change's hold as its own async request, so the probe body holds
-' nothing and its debugOnClockChange() simply waits behind the hold. Its stack is laid out by
-' prepWorkerStacks(): the stack, then its guard long.
+' The holder posts the busy change's hold as its own async request and collects it at once,
+' stamping the instant the hold ended. Its stack is laid out by prepWorkerStacks(): the stack,
+' then its guard long.
     h0_stack        LONG    0[H0_STACK_LONGS + 1]
     h0_cog          LONG    -1
     h0_cmd          LONG    H0_IDLE
     h0_arg          LONG    0
     h0_posted       LONG    0
     h0_post_status  LONG    0
-    h0_release      LONG    0
     h0_done         LONG    0
     h0_result       LONG    0
+    h0_end_ct       LONG    0                   ' GETCT() on the holder cog when getResult() returned
+
+' The clock now and the anchor, before a change and after it was followed
+    snap_before     LONG    0[SNAP_LONGS]
+    snap_after      LONG    0[SNAP_LONGS]
+
+' One entry per arm (0: the clock follows, 1: the negative control)
+    arm_set_status  LONG    0[2]                ' setDate()'s status
+    arm_changes     LONG    0[2]                ' changes made
+    arm_total_us    LONG    0[2]                ' the probe's count since setDate(), in us
+    arm_clock_us    LONG    0[2]                ' the clock's advance since setDate(), in us
+    arm_off_us      LONG    0[2]                ' the clock's advance minus the probe's count
+    arm_adj_us      LONG    0[2]                ' ... with the measured errors added back
+    arm_ran         LONG    0[2]                ' the arm ran to its end
+
+' The per-kind readings, one entry per arm (only arm 1 has an unannounced change)
+    ann_count       LONG    0[2]                ' announced changes made
+    ann_followed    LONG    0[2]                ' ... whose clock rate equalled the new clkfreq when debugOnClockChange() returned
+    busy_made       LONG    0[2]                ' the busy change was made
+    busy_on_hold    LONG    0[2]                ' ... with the hold still running
+    busy_followed   LONG    0[2]                ' ... and followed when debugOnClockChange() returned
+    busy_t_us       LONG    0[2]                ' the busy change's measured t
+    busy_err_us     LONG    0[2]                ' ... and its error, t x (f_new / f_old - 1)
+    una_made        LONG    0[2]                ' the unannounced change was made
+    una_on_idle     LONG    0[2]                ' ... on an idle worker (the hold collected)
+    una_found       LONG    0[2]                ' ... and detected within DETECT_MAX_MS
+    una_t_us        LONG    0[2]                ' its measured t
+    una_bound_ms    LONG    0[2]                ' the bound on t
+    una_err_us      LONG    0[2]                ' its error, t x (f_new / f_old - 1)
 
 PUB go() | suiteCog
 '' Entry point. Cog 0 launches the probe on cog 1 through the cog-map guard, watches it,
@@ -172,12 +238,10 @@ PRI runSuiteBody() | status
     stopHolder()
     suite_done := 1
 
-PRI runProbe() | status, followMs, controlMs
-' Mount, start the holder, and run the two arms.
+PRI runProbe() | status
+' Mount, start the holder, run the two arms and print the verdicts.
 '
 ' @local status - mount()'s result
-' @local followMs - Arm 1: the clock's advance minus the probe's count, in ms
-' @local controlMs - Arm 2: the same, with the rate not followed
 
     debug(" ")
     debug("==============================================")
@@ -186,6 +250,7 @@ PRI runProbe() | status, followMs, controlMs
 
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount SD card")
+        printVerdicts()
         return
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
@@ -193,72 +258,247 @@ PRI runProbe() | status, followMs, controlMs
 
     debug(" ")
     debug("--- ARM 1: the clock follows each change ---")
-    followMs := runArm(FALSE)
-    utils.startTest(@"Across 12 clkfreq changes between 320 and 100 MHz, one on a busy worker, the clock advances by the probe's own count within 2 s")
-    utils.evaluateSingleValue((ABS followMs) <= FOLLOW_TOLERANCE_MS, @"the clock's advance minus the probe's count within 2 s", true)
+    runArm(FALSE)
+    utils.startTest(@"Arm 1 measurement valid: the clock was set, all 12 changes were made, the busy one on a running hold and the unannounced one on an idle worker")
+    utils.setCheckCountPerTest(4)
+    utils.evaluateSubValue(arm_set_status[0], @"setDate()", sd.SUCCESS)
+    utils.evaluateSubValue(arm_changes[0], @"changes made", CHANGES)
+    utils.evaluateSubBool(busy_on_hold[0] <> 0, @"the busy change was made while the hold was running", true)
+    utils.evaluateSubBool(una_on_idle[0] <> 0, @"the unannounced change was made on an idle worker", true)
+    utils.showSubTestResults()
 
     debug(" ")
     debug("--- ARM 2: the negative control, testRateFollowOff(1) ---")
-    controlMs := runArm(TRUE)
-    utils.startTest(@"The negative control: with the rate not followed, the clock misses the probe's count by more than 5 s")
-    utils.evaluateSingleValue((ABS controlMs) > CONTROL_MIN_MS, @"the clock's advance misses the probe's count by more than 5 s", true)
-    debug("  arm 1 off by ", sdec_(followMs), " ms; arm 2 off by ", sdec_(controlMs), " ms")
+    runArm(TRUE)
+    utils.startTest(@"Arm 2 measurement valid: the clock was set and all 12 changes were made")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(arm_set_status[1], @"setDate()", sd.SUCCESS)
+    utils.evaluateSubValue(arm_changes[1], @"changes made", CHANGES)
+    utils.showSubTestResults()
 
-PRI runArm(bControl) : offMs | idx, segStart, ctBefore, ctAfter, totalUs, fBefore, hzB, dayB, sodB, fracB, hzA, dayA, sodA, fracA, year, month, day, hour, minute, second, status, bHeld, setDay, clockMs
-' One arm: set the clock, make CHANGES changes CHANGE_GAP_MS apart, printing each, and return
-' the clock's advance minus the probe's own count.
+    printVerdicts()
+
+PRI runArm(bControl) | arm, idx, kind, segStart, stretchClocks, ctBefore, ctAfter, ctDetect, totalUs, rcfastUs, fBefore, status, bHeld, bFound, setDay, tUs, year, month, day, hour, minute, second, hz, dayNum, sod, fracClocks
+' One arm: set the clock, make CHANGES changes, printing each, and store the clock's advance
+' against the probe's own count.
 '
 ' @param bControl - TRUE for the negative control: the clock does not follow a change
-' @returns offMs - The clock's advance since setDate() minus the probe's count, in ms
+' @local arm - 0 for the arm that follows, 1 for the control
 ' @local idx - The change being made
+' @local kind - How this change is followed (KIND_ANNOUNCED, KIND_BUSY or KIND_UNANNOUNCED)
 ' @local segStart - GETCT() at the start of the stretch being counted
+' @local stretchClocks - The clocks in the stretch that ended at this change
 ' @local ctBefore - GETCT() just before a clkset()
 ' @local ctAfter - GETCT() just after it
+' @local ctDetect - GETCT() when the unannounced change was seen followed
 ' @local totalUs - The probe's count since setDate(), in microseconds
+' @local rcfastUs - The clkset() itself, converted at RCFAST_HZ, in microseconds
 ' @local fBefore - clkfreq before the change
-' @local hzB - The clock's rate before the change (and dayB, sodB, fracB)
-' @local hzA - The clock's rate after the change was followed (and dayA, sodA, fracA)
-' @local year - getDate() year (and month, day, hour, minute, second)
-' @local status - debugOnClockChange()'s result
+' @local status - debugOnClockChange()'s result, or 0 when none was made
 ' @local bHeld - The busy change's hold was posted and taken by the worker
+' @local bFound - The unannounced change was seen followed
 ' @local setDay - The day number the clock was set to
-' @local clockMs - The clock's advance since setDate(), in ms
+' @local tUs - The measured time from the clkset() to the worker following it, or -1
+' @local year - getDate() year (and month, day, hour, minute, second)
+' @local hz - debugClockState() rate (and dayNum, sod, fracClocks)
 
+    arm := bControl ? 1 : 0
+    arm_changes[arm] := 0
+    arm_ran[arm] := 0
+    ann_count[arm] := 0
+    ann_followed[arm] := 0
+    busy_made[arm] := 0
+    busy_on_hold[arm] := 0
+    busy_followed[arm] := 0
+    busy_t_us[arm] := 0
+    busy_err_us[arm] := 0
+    una_made[arm] := 0
+    una_on_idle[arm] := 0
+    una_found[arm] := 0
+    una_t_us[arm] := 0
+    una_bound_ms[arm] := 0
+    una_err_us[arm] := 0
+    bHeld := FALSE
     sd.testRateFollowOff(bControl ? 1 : 0)
     setDay := sd.debugDateToDay(2026, 3, 15)
     segStart := GETCT()
-    sd.setDate(2026, 3, 15, CLOCK_SET_HOUR, 0, 0)
+    arm_set_status[arm] := sd.setDate(2026, 3, 15, CLOCK_SET_HOUR, 0, 0)
     totalUs := 0
-    bHeld := FALSE
     repeat idx from 1 to CHANGES
+        kind := KIND_ANNOUNCED
         if idx == BUSY_CHANGE
+            kind := KIND_BUSY
             bHeld := holdPost(BUSY_HOLD_MS)
+        elseif idx == UNANNOUNCED_CHANGE AND NOT bControl
+            kind := KIND_UNANNOUNCED
         waitSlicesMs(CHANGE_GAP_MS)
+        takeSnapshot(@snap_before)
         ctBefore := GETCT()
-        totalUs += MULDIV64(ctBefore - segStart, US_PER_SECOND, clkfreq)
+        stretchClocks := ctBefore - segStart
+        totalUs += MULDIV64(stretchClocks, US_PER_SECOND, clkfreq)
         fBefore := clkfreq
-        hzB, dayB, sodB, fracB := readClockState()
         if clkfreq == LOW_HZ
             clkset(clkmode_, clkfreq_)
         else
             clkset(LOW_MODE, LOW_HZ)
         ctAfter := GETCT()
-        totalUs += MULDIV64(ctAfter - ctBefore, US_PER_SECOND, RCFAST_HZ)
+        rcfastUs := MULDIV64(ctAfter - ctBefore, US_PER_SECOND, RCFAST_HZ)
+        totalUs += rcfastUs
         segStart := ctAfter
-        status := sd.debugOnClockChange()               ' waits behind the hold at the busy change
-        hzA, dayA, sodA, fracA := readClockState()
+        arm_changes[arm]++
+        tUs := -1
+        status := 0
+        case kind
+            KIND_UNANNOUNCED:
+                una_made[arm] := 1
+                una_on_idle[arm] := h0_done
+                una_bound_ms[arm] := MULDIV64(sd.IDLE_WAKE_MS, fBefore, clkfreq) + DETECT_SLACK_MS
+                bFound, ctDetect := waitFollow(clkfreq, DETECT_MAX_MS)
+                una_found[arm] := bFound ? 1 : 0
+                if bFound
+                    tUs := rcfastUs + MULDIV64(ctDetect - ctAfter, US_PER_SECOND, clkfreq)
+                    una_t_us[arm] := tUs
+                    una_err_us[arm] := errorUs(tUs, fBefore, clkfreq)
+            KIND_BUSY:
+                busy_made[arm] := 1
+                busy_on_hold[arm] := h0_done == 0 ? 1 : 0
+                status := sd.debugOnClockChange()
+                holdWait(HOLD_SLACK_MS)
+                if busy_on_hold[arm]
+                    tUs := rcfastUs + MULDIV64(h0_end_ct - ctAfter, US_PER_SECOND, clkfreq)
+                    busy_t_us[arm] := tUs
+                    busy_err_us[arm] := errorUs(tUs, fBefore, clkfreq)
+            other:
+                status := sd.debugOnClockChange()
+        takeSnapshot(@snap_after)
         year, month, day, hour, minute, second := sd.getDate()
-        debug("  change ", udec_(idx), zstr_(idx == BUSY_CHANGE ? @" (during a 3 s hold)" : @" (idle worker)"), ": clkfreq ", udec_(fBefore), " -> ", udec_(clkfreq), ", clock rate ", udec_(hzB), " -> ", udec_(hzA), "; debugOnClockChange() ", sdec_(status))
-        debug("    after: day ", udec_(dayA), " sod ", udec_(sodA), " clocks ", udec_(fracA), "; probe count ", udec_(totalUs), " us (", udec_(totalUs / US_PER_SECOND), " s); getDate() ", udec_(hour), ":", udec_(minute), ":", udec_(second))
-        if idx == BUSY_CHANGE
-            debug("    the hold: posted and taken ", zstr_(bHeld ? @"yes" : @"no"), ", collected with ", sdec_(holdCollect(HOLD_SLACK_MS)))
+        case kind
+            KIND_ANNOUNCED:
+                ann_count[arm]++
+                if snap_after[0] == clkfreq
+                    ann_followed[arm]++
+            KIND_BUSY:
+                if snap_after[0] == clkfreq
+                    busy_followed[arm] := 1
+        debug(" ")
+        debug("  change ", udec_(idx), ", ", zstr_(kindText(kind)), ": clkfreq ", udec_(fBefore), " -> ", udec_(clkfreq), "; debugOnClockChange() ", sdec_(status))
+        printSnapshot(@"before", @snap_before)
+        printSnapshot(@"after ", @snap_after)
+        debug("    count: this stretch ", udec_(stretchClocks), " clocks at ", udec_(fBefore), " Hz, elapsed since setDate() ", udec_(totalUs), " us (", udec_(totalUs / US_PER_SECOND), " s); getDate() ", udec_(hour), ":", udec_(minute), ":", udec_(second))
+        case kind
+            KIND_UNANNOUNCED:
+                debug("    t (clkset() to the clock following it): ", zstr_(bFound ? @"measured " : @"NOT SEEN within the poll limit "), sdec_(tUs / US_PER_MS), " ms; bound ", udec_(una_bound_ms[arm]), " ms; error ", sdec_(una_err_us[arm] / US_PER_MS), " ms")
+            KIND_BUSY:
+                debug("    t (clkset() to the hold's getResult() return): hold posted and taken ", zstr_(bHeld ? @"yes" : @"no"), ", still running at the change ", zstr_(busy_on_hold[arm] ? @"yes" : @"no"), ", ", sdec_(tUs / US_PER_MS), " ms; error ", sdec_(busy_err_us[arm] / US_PER_MS), " ms")
+
     ctAfter := GETCT()
     totalUs += MULDIV64(ctAfter - segStart, US_PER_SECOND, clkfreq)
-    hzA, dayA, sodA, fracA := readClockState()
-    clockMs := ((dayA - setDay) * SECONDS_PER_DAY + sodA - CLOCK_SET_HOUR * SECONDS_PER_HOUR) * MS_PER_SECOND + fracA +/ (hzA / 1000)
-    offMs := clockMs - totalUs / 1000
-    debug("  end of arm: clock advanced ", udec_(clockMs), " ms, the probe counted ", udec_(totalUs / 1000), " ms, difference ", sdec_(offMs), " ms; the busy change's hold posted ", zstr_(bHeld ? @"yes" : @"no"))
+    hz, dayNum, sod, fracClocks := readClockState()
+    arm_total_us[arm] := totalUs
+    arm_clock_us[arm] := ((dayNum - setDay) * SECONDS_PER_DAY + sod - CLOCK_SET_HOUR * SECONDS_PER_HOUR) * US_PER_SECOND + MULDIV64(fracClocks, US_PER_SECOND, hz)
+    arm_off_us[arm] := arm_clock_us[arm] - totalUs
+    arm_adj_us[arm] := arm_off_us[arm] - busy_err_us[arm] - una_err_us[arm]
+    arm_ran[arm] := 1
+    debug(" ")
+    debug("  end of arm: clock advanced ", udec_(arm_clock_us[arm] / US_PER_MS), " ms, the probe counted ", udec_(totalUs / US_PER_MS), " ms, difference ", sdec_(arm_off_us[arm] / US_PER_MS), " ms")
+    if NOT bControl
+        debug("  errors added back: busy change ", sdec_(busy_err_us[arm] / US_PER_MS), " ms, unannounced change ", sdec_(una_err_us[arm] / US_PER_MS), " ms; the difference after them ", sdec_(arm_adj_us[arm] / US_PER_MS), " ms")
     sd.testRateFollowOff(0)
+
+PRI printVerdicts() | code
+' Print the verdict lines, each with the readings behind it.
+'
+' @local code - The verdict being decided
+
+    debug(" ")
+    debug("--- Verdicts ---")
+
+    code := R_NOT_RUN
+    if una_made[0]
+        code := una_found[0] AND una_t_us[0] / US_PER_MS <= una_bound_ms[0] ? R_CONFIRMED : R_REFUTED
+    debug("T55 the unannounced decrease is followed by the idle worker within IDLE_WAKE_MS x f_old / f_new + 50 ms: ", zstr_(verdictText(code)), " (", zstr_(una_found[0] ? @"seen" : @"not seen"), ", t ", sdec_(una_t_us[0] / US_PER_MS), " ms, bound ", udec_(una_bound_ms[0]), " ms)")
+
+    code := R_NOT_RUN
+    if ann_count[0]
+        code := ann_followed[0] == ann_count[0] ? R_CONFIRMED : R_REFUTED
+    debug("T55 every change followed by a call is followed when the call returns: ", zstr_(verdictText(code)), " (", udec_(ann_followed[0]), " of ", udec_(ann_count[0]), ")")
+
+    code := R_NOT_RUN
+    if busy_on_hold[0]
+        code := busy_followed[0] ? R_CONFIRMED : R_REFUTED
+    debug("T55 the change made on a busy worker is followed at the dispatch after the hold: ", zstr_(verdictText(code)), " (t ", sdec_(busy_t_us[0] / US_PER_MS), " ms)")
+
+    code := R_NOT_RUN
+    if arm_ran[0]
+        code := (ABS (arm_adj_us[0] / US_PER_MS)) <= FOLLOW_TOLERANCE_MS ? R_CONFIRMED : R_REFUTED
+    debug("T55 the clock's advance, with the two errors added back, equals the probe's count within 2 s: ", zstr_(verdictText(code)), " (", sdec_(arm_adj_us[0] / US_PER_MS), " ms; without them ", sdec_(arm_off_us[0] / US_PER_MS), " ms)")
+
+    code := R_NOT_RUN
+    if arm_ran[1]
+        code := (ABS (arm_off_us[1] / US_PER_MS)) > CONTROL_MIN_MS ? R_CONFIRMED : R_REFUTED
+    debug("T55 the negative control (rate not followed) misses the count by more than 5 s, so the measurement can see an unfollowed rate: ", zstr_(verdictText(code)), " (", sdec_(arm_off_us[1] / US_PER_MS), " ms)")
+
+PRI verdictText(code) : pText
+' Say a verdict code in words.
+'
+' @param code - R_NOT_RUN, R_CONFIRMED or R_REFUTED
+' @returns pText - Pointer to the words
+
+    case code
+        R_CONFIRMED: pText := @"CONFIRMED"
+        R_REFUTED:   pText := @"REFUTED"
+        other:       pText := @"NOT RUN"
+
+PRI kindText(kind) : pText
+' Say how a change is followed.
+'
+' @param kind - KIND_ANNOUNCED, KIND_BUSY or KIND_UNANNOUNCED
+' @returns pText - Pointer to the words
+
+    case kind
+        KIND_BUSY:        pText := @"made during the 3 s hold"
+        KIND_UNANNOUNCED: pText := @"followed by no call"
+        other:            pText := @"followed at once"
+
+PRI errorUs(tUs, fOld, fNew) : errUs
+' The error a clock change leaves in the driver's clock: the t microseconds from the change to
+' its being followed are counted at the old rate, so the clock reads t x (f_new / f_old - 1)
+' too much, which is negative after a decrease.
+'
+' @param tUs - The time from the change to its being followed, in microseconds
+' @param fOld - clkfreq before the change
+' @param fNew - clkfreq after it
+' @returns errUs - The clock's error, in microseconds, signed
+
+    if fNew >= fOld
+        errUs := MULDIV64(tUs, fNew - fOld, fOld)
+    else
+        errUs := -MULDIV64(tUs, fOld - fNew, fOld)
+
+PRI takeSnapshot(pSnap) | hz, dayNum, sod, fracClocks
+' The clock now (debugClockState()) and the anchor (debugClockAnchor()) into SNAP_LONGS longs.
+'
+' @param pSnap - Hub address of SNAP_LONGS longs
+' @local hz - A rate (and dayNum, sod, fracClocks)
+
+    hz, dayNum, sod, fracClocks := readClockState()
+    LONG[pSnap][0] := hz
+    LONG[pSnap][1] := dayNum
+    LONG[pSnap][2] := sod
+    LONG[pSnap][3] := fracClocks
+    hz, dayNum, sod, fracClocks := sd.debugClockAnchor()
+    LONG[pSnap][4] := hz
+    LONG[pSnap][5] := dayNum
+    LONG[pSnap][6] := sod
+    LONG[pSnap][7] := fracClocks
+
+PRI printSnapshot(pTag, pSnap)
+' Print one snapshot on a line.
+'
+' @param pTag - Pointer to the line's tag
+' @param pSnap - Hub address of the snapshot
+
+    debug("    ", zstr_(pTag), ": clock rate ", udec_(LONG[pSnap][0]), " Hz, day ", udec_(LONG[pSnap][1]), " sod ", udec_(LONG[pSnap][2]), " clocks ", udec_(LONG[pSnap][3]), "; anchor rate ", udec_(LONG[pSnap][4]), " Hz, day ", udec_(LONG[pSnap][5]), " sod ", udec_(LONG[pSnap][6]), " clocks ", udec_(LONG[pSnap][7]))
 
 PRI readClockState() : hz, day, sod, fracClocks | dayA, sodA, dayC, sodC
 ' debugClockState() as one consistent reading. A reading is taken between two others; when
@@ -277,6 +517,32 @@ PRI readClockState() : hz, day, sod, fracClocks | dayA, sodA, dayC, sodC
         hz, day, sod, fracClocks := sd.debugClockState()
         _, dayC, sodC, _ := sd.debugClockState()
     until dayA == dayC AND sodA == sodC
+
+PRI waitFollow(fNew, maxMs) : bFound, ctDetect | tb, count, clkMs, hz
+' Poll, once per millisecond of this cog's own slices at the clkfreq in force, until the rate the
+' clock counts at equals fNew, for at most maxMs.
+'
+' @param fNew - The rate to wait for
+' @param maxMs - The longest poll, in ms
+' @returns bFound - TRUE when the clock's rate reached fNew
+' @returns ctDetect - GETCT() at the reading that saw it
+' @local tb - GETCT() at the start of the slice being counted
+' @local count - Slices counted
+' @local clkMs - Clocks in one millisecond
+' @local hz - The clock's rate as read
+
+    bFound := FALSE
+    clkMs := clkfreq / 1000
+    tb := GETCT()
+    repeat while count < maxMs
+        if (GETCT() - tb) +>= clkMs
+            tb += clkMs
+            count++
+            hz, _, _, _ := sd.debugClockState()
+            if hz == fNew
+                ctDetect := GETCT()
+                bFound := TRUE
+                quit
 
 PRI waitSlicesMs(ms) | tb, count, clkMs
 ' Wait ms milliseconds, counted in GETCT() slices of one millisecond at the clkfreq in force.
@@ -320,7 +586,6 @@ PRI stopHolder() | t0
 
     if h0_cog < 0
         return
-    h0_release := 1
     h0_cmd := H0_QUIT
     t0 := GETCT()
     repeat while cogchk(h0_cog) AND msSince(t0) < H0_STOP_MS
@@ -329,8 +594,9 @@ PRI stopHolder() | t0
     h0_cog := -1
 
 PRI holderMain()
-' Runs on the holder cog. H0_HOLD posts startTestHold(h0_arg) as this cog's own async request
-' and collects it once the probe releases it; H0_QUIT returns, which ends the cog.
+' Runs on the holder cog. H0_HOLD posts startTestHold(h0_arg) as this cog's own async request,
+' collects it at once and stamps the instant getResult() returned; H0_QUIT returns, which ends
+' the cog.
 
     repeat
         if h0_cmd == H0_QUIT
@@ -339,8 +605,8 @@ PRI holderMain()
             h0_post_status := sd.startTestHold(h0_arg)
             h0_posted := 1
             if h0_post_status == sd.PENDING
-                repeat until h0_release
                 h0_result := sd.getResult()
+                h0_end_ct := GETCT()
             h0_cmd := H0_IDLE
             h0_done := 1
 
@@ -354,7 +620,6 @@ PRI holdPost(ms) : bOk | t0, pQueue
 
     h0_done := 0
     h0_posted := 0
-    h0_release := 0
     h0_result := 0
     h0_arg := ms
     h0_cmd := H0_HOLD
@@ -369,27 +634,20 @@ PRI holdPost(ms) : bOk | t0, pQueue
         if msSince(t0) >= HELPER_WAIT_MS
             return FALSE
 
-PRI holdCollect(limitMs) : holdResult | tb, count, clkMs
-' Release the holder and wait, counting in GETCT() slices for at most limitMs, until it has
-' collected its hold.
+PRI holdWait(limitMs) | tb, count, clkMs
+' Wait, counting in GETCT() slices for at most limitMs, until the holder has collected its hold.
 '
 ' @param limitMs - The longest wait, in ms
-' @returns holdResult - The hold's result, or E_NOT_MOUNTED when the holder did not finish in time
 ' @local tb - GETCT() at the start of the slice being counted
 ' @local count - Slices counted
 ' @local clkMs - Clocks in one millisecond
 
-    h0_release := 1
     clkMs := clkfreq / 1000
     tb := GETCT()
     repeat until h0_done OR count >= limitMs
         if (GETCT() - tb) +>= clkMs
             tb += clkMs
             count++
-    if h0_done
-        holdResult := h0_result
-    else
-        holdResult := sd.E_NOT_MOUNTED
 
 con { license }
 

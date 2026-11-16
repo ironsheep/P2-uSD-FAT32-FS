@@ -1,0 +1,1209 @@
+'' =================================================================================================
+''
+''   File....... SD_RT_clock_start_tests.spin2
+''   Purpose.... This object tests the clock's start and the sleeping idle worker: the larger of
+''               the starter's and the worker's 64-bit readings, the settle rule and its measured
+''               shift, the rollover straddle and the per-reading check after settle (all under
+''               simulated erratum E3), and the idle worker's wake rate, wake latency and absence
+''               of a lost wake-up. The anchor clock, setDate's lag and the stamps are in
+''               SD_RT_timestamp_tests.
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... NOV 2026
+''   Updated.... 15 NOV 2026
+''
+'' =================================================================================================
+''
+''     cd tools && ./run_test.sh ../src/regression-tests/SD_RT_clock_start_tests.spin2 -t 600
+''
+'' RUN TIME, AT 320 MHz (one counter wrap is 13.42 s). The idle settle (up to 16.5 s, 10 s on
+'' average), the settle across a FAT scan and across a hold (one wrap and 3 s, then 3 s each, the
+'' scan up to one more FAT scan of a large card), the larger-reading test (two settles, 20 s on
+'' average), the straddle test (7 s on average), the per-reading check (two wraps, 30 s), the 10 s
+'' of silence, 20 wake-latency rounds of about 1.3 s and the contention rounds. About 160 s on an
+'' 8 GB card and 170 s on a 64 GB card; up to about 250 s with the slowest settles and the settle
+'' retries (a start whose clock had settled before its setDate() is made again, about 2 s each, at
+'' most twice per test). The limit is 600 s.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' Per-cog debug-INTERRUPT enable, one bit per cog. This suite's printing cogs are the
+     ' observer (cog 0) and the suite (cog 1); its helpers print nothing and the driver's worker
+     ' (cog 2) is never in the mask. Cog map: isp_rt_utilities COG_*.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin, moved off the bus monitor's SCK lane.
+     DEBUG_PIN_RX    = 54
+
+     ' SD card pin assignments
+     ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
+     ' to use the external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+#else
+     SD_CS   = 60
+     SD_MOSI = 59
+     SD_MISO = 58
+     SD_SCK  = 61
+#endif
+     ' FAT32 directory entry offsets
+     DE_WRT_TIME  = 22    ' Modification time (WORD)
+     DE_WRT_DATE  = 24    ' Modification date (WORD)
+
+     ' Volume fields the suite reads from the card itself to find the root directory.
+     BPB_SEC_PER_CLUS   = $0D                   ' sectors per cluster (byte)
+     BPB_RESERVED_SECS  = $0E                   ' reserved sectors before the first FAT (word)
+     BPB_SEC_PER_FAT32  = $24                   ' sectors per FAT (long)
+     BPB_ROOT_CLUS      = $2C                   ' first cluster of the root directory (long)
+     NAME83_LEN         = 11                    ' bytes in a directory entry's 8.3 name
+
+     ' FAT time field: hour in bits 15..11, minute in bits 10..5, seconds / 2 in bits 4..0
+     TIME_HOUR_SHIFT    = 11
+     TIME_MINUTE_SHIFT  = 5
+     TIME_MINUTE_MASK   = $3F
+     TIME_SECOND_MASK   = $1F
+     UNITS_PER_MINUTE   = 30                    ' 2-second units in a minute
+     UNITS_PER_HOUR     = 1800                  ' 2-second units in an hour
+
+     ' Clock comparisons: a clock read with getDate() is compared with this cog's own count of
+     ' GETCT() slices within CLOCK_TOLERANCE_SEC (getDate() reads even seconds).
+     POST_COMMAND_WAIT_MS = 3_000
+     CLOCK_TOLERANCE_SEC  = 2
+     US_PER_MS            = 1000
+     MS_PER_SECOND        = 1000
+     SECONDS_PER_HOUR     = 3600
+     SECONDS_PER_MINUTE   = 60
+     SECONDS_PER_DAY      = 86_400
+     LONG_TEST_HOUR       = 10                  ' the hour the per-reading check sets the clock to
+
+     HELPER_WAIT_MS       = 1_000               ' the sampler starts and stops within this
+     SCAN_SLACK_MS        = 120_000             ' a scan request ends within its length and this (one more full scan of a large card)
+     HOLD_SLACK_MS        = 5_000               ' a hold is collected within its length and this
+     SETTLE_EXTRA_MS      = 2_000               ' the clock settles within one counter wrap and this, an idle worker by its straddle
+     SETTLE_TRIES         = 3                   ' a start whose clock settled before its setDate() is made again this often
+
+     ' The sampler: a helper cog that reads getDate() every sp_period ms and records each
+     ' reading with its own elapsed count in ms. It never prints.
+     SP_IDLE              = 0
+     SP_RUN               = 1
+     SP_QUIT              = 2
+     SP_STOP_MS           = 1_000
+     SAMPLE_MAX           = 400                 ' readings it keeps
+     SAMPLE_PERIOD_MS     = 500                 ' the period of the sampling tests
+
+     ' Helper stacks: the sampler, then the five contention callers
+     H0_STACK_LONGS       = 256                 ' every helper's stack is this long
+     HELPER_STACKS        = 6
+
+     ' The callers of the contention test: cogs 3 to 7, each making cheap calls back to back
+     CALLER_COUNT         = 5
+     CALLER_FIRST_COG     = 3
+     CALL_ROUNDS          = 200                 ' calls each caller (and the suite) makes
+     CALL_LIMIT_MS        = 50                  ' no call takes longer
+     CALL_TOTAL_MS        = 10_000              ' all of them finish within this
+     BAD_HANDLE           = $FF                 ' a token for a slot past the handle table: refused by the worker with no card I/O
+
+     ' The sleeping worker's tests
+     SLEEP_QUIET_MS       = 10_000              ' the silence of the wake-rate test
+     WAKES_MIN            = 8                   ' wakes in it, at least (one a second, less the first partial second)
+     WAKES_MAX            = 13                  ' ... and at most (the straddle and the slack)
+     FLUSH_WAKE_MIN_MS    = 190                 ' after a write, the flush deadline's wake comes between these (the deadline, 200 ms, is counted from the worker's completion, a little before the write returned) ...
+     FLUSH_WAKE_MAX_MS    = 260                 ' ... after the write returned
+     LATENCY_ROUNDS       = 20                  ' wake-latency rounds
+     LATENCY_LIMIT_MS     = 20                  ' each round trip is under this (the debugger's lock can hold a dispatch's trace line)
+     GAP_HOLD_MS          = 50                  ' the lost-wake-up gap
+     GAP_WAIT_MS          = 1_500               ' the gap is armed within IDLE_WAKE_MS and this
+
+' Enable all features for testing
+#pragma exportdef SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+DAT
+
+tsTestFile4     BYTE    "TSTEST4.TXT", 0
+tsContent       BYTE    "Timestamp test data", 0
+tsName4Entry    BYTE    "TSTEST4 TXT"                   ' the same name as a directory entry holds it
+
+' Where the root directory is, read from the card's own MBR and VBR
+rawSector       BYTE    0[sd.SECTOR_SIZE]
+                ALIGNL
+rootSector      LONG    0                               ' first sector of the root directory; 0 when it could not be read
+rootSecPerClus  LONG    0                               ' sectors in the root's first cluster
+
+' This cog's stopwatch: whole milliseconds counted in GETCT() slices since swStart()
+sw_tb           LONG    0                               ' GETCT() at the start of the slice being counted
+sw_ms           LONG    0                               ' whole slices counted
+
+CON { suite cog }
+
+  ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
+  ' is the measurement, and a stack sized before anyone has measured one would report
+  ' saturation (a floor) rather than a peak.
+  SUITE_STACK_LONGS = 1024
+
+DAT { suite cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
+' memory, not ours: prepStackForCheck() writes its sentinel one long past the end of the
+' stack, and that is how an overflow is detected at all.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+DAT { the helper cogs }
+
+' The helper stacks are laid out by prepWorkerStacks(): HELPER_STACKS stacks of H0_STACK_LONGS
+' longs, each followed by its guard long. The sampler's is the first, the callers' the rest.
+    h0_stack        LONG    0[HELPER_STACKS * (H0_STACK_LONGS + 1)]
+
+' The sampler reads getDate() every sp_period ms from the suite's mark and records each reading
+' (as seconds since 1980-01-01 00:00:00) with its own elapsed count in ms, counted in GETCT()
+' slices, so a reading can be judged against the time the suite set plus the time that has
+' passed, over any number of counter wraps.
+    sp_cog          LONG    -1                              ' the sampler's cog; -1 until launched
+    sp_cmd          LONG    SP_IDLE
+    sp_period       LONG    0                               ' ms between readings
+    sp_base         LONG    0                               ' GETCT() at the mark the elapsed count runs from
+    sp_busy         LONG    0                               ' 1 while the sampler is inside a run
+    rnd_state       LONG    $2545_F491                      ' the wake-latency rounds' pseudo-random phases
+    sp_n            LONG    0                               ' readings kept
+    sp_secs         LONG    0[SAMPLE_MAX]                   ' each reading, seconds since 1980-01-01 00:00:00
+    sp_ms           LONG    0[SAMPLE_MAX]                   ' the sampler's elapsed ms at the reading
+
+' The contention callers: each makes CALL_ROUNDS cheap calls back to back and records its longest
+' call, in ms.
+    cl_cog          LONG    -1[CALLER_COUNT]
+    cl_go           LONG    0
+    cl_done         LONG    0[CALLER_COUNT]
+    cl_worst_ms     LONG    0[CALLER_COUNT]
+    cl_bad          LONG    0[CALLER_COUNT]                 ' calls that did not return the refusal they should
+
+PUB go() | suiteCog
+'' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
+''
+'' The tests run on a cog whose stack we allocated, sentinel-filled and guarded, so the
+'' depth they reach is measurable and running off the end is a reported failure rather than
+'' silent corruption of whatever lay beyond. Cog 0 stays shallow and touches no SD hardware.
+''
+'' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
+
+    utils.prepWorkerStacks(@h0_stack, HELPER_STACKS, H0_STACK_LONGS)
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+
+    utils.reportWorkerStacks(@h0_stack, HELPER_STACKS, H0_STACK_LONGS)
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody() | status
+' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
+' so that an early return inside the body still tells the observer the suite finished.
+'
+' @local status - unmount()'s result
+
+    runTests()
+    status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
+
+    stopSampler()
+    suite_done := 1
+
+PRI runTests() | status
+'' Main entry point -- runs the clock start and idle worker tests.
+
+    debug(" ")
+    debug("==============================================")
+    debug("  SD Card Driver - Clock Start and Idle Worker Tests")
+    debug("==============================================")
+    debug(" ")
+
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
+        debug("ERROR: Could not mount SD card - aborting clock start tests!")
+        return
+
+    utils.startTest(@"Driver worker runs on its mapped cog")
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+    status := loadRootGeometry()
+    if status <> sd.SUCCESS
+        debug("  root directory not located on the card, raw read returned ", sdec_(status))
+    sd.deleteFile(@tsTestFile4)
+    startSampler()
+
+    ' ----------------------------------
+    ' TEST GROUP: erratum E3 at the worker's start, simulated (each test restarts the driver)
+    ' ----------------------------------
+    utils.startTestGroup(@"The clock's start: the larger reading, the settle rule and the straddle")
+    testStaleStartIdle()
+    testStaleStartAcrossScan()
+    testStaleStartAcrossHold()
+    testLargerReading()
+    testStraddle()
+    testStaleAfterSettle()
+
+    ' ----------------------------------
+    ' TEST GROUP: the idle worker sleeps
+    ' ----------------------------------
+    utils.startTestGroup(@"The idle worker sleeps")
+    testWorkerSleeps()
+    testWakeLatency()
+    testNoLostWakeup()
+
+    sd.deleteFile(@tsTestFile4)
+
+    debug(" ")
+    debug("* Clock Start Tests Complete")
+
+
+' ═══════════════════════════════════════════════════════════════════════════
+' TEST METHODS
+' ═══════════════════════════════════════════════════════════════════════════
+
+PRI testStaleStartIdle() | attempt, bUp, bUnsettled, bSettled, baseSecs, nBad, nBack, shift, settleLo, clockElapsed, realElapsed, year, month, day, hour, minute, second
+' Simulated erratum E3 at the worker's start, for a lag of 3 wraps on both readings: the
+' starting cog's reading (testStartStale) and the worker's own (testTbStaleStart) read 3 wraps
+' behind, as two cogs of a group that missed three rollovers would. The driver is stopped and
+' started afresh, mounted, and setDate(2030-06-15 12:00:00) is called at once, inside the
+' pre-settle window (the run is made again if the clock had settled by then). The worker is
+' then idle across its first rollover. The clock settles at the rollover, by the straddle, and
+' the shift it measures is 3 wraps exactly. The sampler's getDate() every 500 ms throughout
+' never steps back and never jumps, and the clock moved on by this cog's count within 2 s.
+'
+' With the settle shift dropped, the date set before settle stays in the start's frame, 3 wraps
+' (40 s) early after settle, and getDate() jumps 40 s forward at the rollover.
+'
+' @local attempt - The run being made
+' @local bUp - The session started and mounted
+' @local bUnsettled - The clock was unsettled when setDate() returned
+' @local bSettled - The clock settled within one wrap and SETTLE_EXTRA_MS
+' @local baseSecs - The set time as seconds since 1980-01-01
+' @local nBad - Sampler readings more than 2 s from the counted time
+' @local nBack - Sampler readings earlier than the one before
+' @local shift - debugClockSettle(): the settle shift
+' @local settleLo - ... and the settling reading's lower long
+' @local clockElapsed - Seconds the clock moved on since setDate()
+' @local realElapsed - Seconds this cog counted since setDate()
+' @local year - getDate() year (and month, day, hour, minute, second)
+
+    utils.startTest(@"A clock started 3 wraps behind on both readings settles at its first rollover with a shift of exactly 3, and getDate() never steps or jumps (simulated erratum E3)")
+    utils.setCheckCountPerTest(7)
+    baseSecs := sd.debugDateToDay(2030, 6, 15) * SECONDS_PER_DAY + 12 * SECONDS_PER_HOUR
+    repeat attempt from 1 to SETTLE_TRIES
+        sd.stop()
+        sd.testTbStaleStart(3)
+        sd.testStartStale(3)
+        bUp := startSession()
+        swStart()
+        sd.setDate(2030, 6, 15, 12, 0, 0)
+        samplerRun(SAMPLE_PERIOD_MS)
+        _, _, _, bSettled := sd.debugClockBase()
+        bUnsettled := NOT bSettled
+        if bUnsettled OR NOT bUp
+            quit
+        samplerStopRun()
+    bSettled := waitSettled()
+    waitSlicesMs(POST_COMMAND_WAIT_MS)
+    samplerStopRun()
+    shift, settleLo := sd.debugClockSettle()
+    year, month, day, hour, minute, second := sd.getDate()
+    clockElapsed := hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second - 12 * SECONDS_PER_HOUR
+    realElapsed := swPoll() / MS_PER_SECOND
+    nBad := samplesOutside(baseSecs, CLOCK_TOLERANCE_SEC)
+    nBack := samplesStepBack()
+    debug("  settle shift ", udec_(shift), " at lower long ", udec_(settleLo), "; clock elapsed ", sdec_(clockElapsed), " s, counted ", sdec_(realElapsed), " s; ", udec_(sp_n), " readings, ", udec_(nBad), " off by more than 2 s, ", udec_(nBack), " stepped back")
+    utils.evaluateSubBool(bUp, @"STAGING: the session started and mounted", true)
+    utils.evaluateSubBool(bUnsettled, @"STAGING: the clock was unsettled when setDate() returned", true)
+    utils.evaluateSubBool(bSettled, @"the clock settled within one wrap and 2 s", true)
+    utils.evaluateSubValue(shift, @"the settle shift, in wraps", 3)
+    utils.evaluateSubBool(clockElapsed >= realElapsed - CLOCK_TOLERANCE_SEC AND clockElapsed <= realElapsed + CLOCK_TOLERANCE_SEC, @"clock elapsed time matches the counted time within 2 s", true)
+    utils.evaluateSubValue(nBad, @"getDate() readings more than 2 s from the counted time, across the settle", 0)
+    utils.evaluateSubValue(nBack, @"getDate() readings earlier than the one before", 0)
+    utils.showSubTestResults()
+    sd.setDate(2026, 3, 15, 14, 30, 0)                  ' restore a mid-range date for anything after us
+
+PRI testStaleStartAcrossScan() | attempt, bUp, bUnsettled, bSettled, scanMs, baseSecs, status, freeCount, nBad, nBack, shift, settleLo, clockElapsed, realElapsed, year, month, day, hour, minute, second
+' As the idle case, but a command of real card I/O spans the settle rollover: right after
+' setDate(), a CMD_TEST_LONG_SCAN of one wrap and 3 s is posted, so the worker is inside card
+' commands, each with its R1 and token waits armed, when its group closes. Before settle every
+' card command carries the chain check, so the worker's readings stay under a wrap apart and
+' the settle shift is exactly 3.
+'
+' With the chain check dropped from cmdWithCRC(), the scan issues no reading for more than a
+' wrap, the settle shift reads 4, and the clock is one wrap (13.42 s) late.
+'
+' @local attempt - The run being made
+' @local bUp - The session started and mounted
+' @local bUnsettled - The clock was unsettled when setDate() returned
+' @local bSettled - The clock had settled by the end of the scan
+' @local scanMs - The scan's requested length: one wrap and 3 s
+' @local baseSecs - The set time as seconds since 1980-01-01
+' @local status - startTestLongScan()'s result
+' @local freeCount - The scan's result
+' @local nBad - Sampler readings more than 2 s from the counted time
+' @local nBack - Sampler readings earlier than the one before
+' @local shift - debugClockSettle(): the settle shift
+' @local settleLo - ... and the settling reading's lower long
+' @local clockElapsed - Seconds the clock moved on since setDate()
+' @local realElapsed - Seconds this cog counted since setDate()
+' @local year - getDate() year (and month, day, hour, minute, second)
+
+    utils.startTest(@"A clock started 3 wraps behind with a FAT scan across its settle rollover settles with a shift of exactly 3 and loses no time (simulated erratum E3)")
+    utils.setCheckCountPerTest(7)
+    scanMs := (($FFFF_FFFF +/ clkfreq) + 3) * MS_PER_SECOND
+    baseSecs := sd.debugDateToDay(2030, 6, 15) * SECONDS_PER_DAY + 12 * SECONDS_PER_HOUR
+    repeat attempt from 1 to SETTLE_TRIES
+        sd.stop()
+        sd.testTbStaleStart(3)
+        sd.testStartStale(3)
+        bUp := startSession()
+        swStart()
+        sd.setDate(2030, 6, 15, 12, 0, 0)
+        samplerRun(SAMPLE_PERIOD_MS)
+        _, _, _, bSettled := sd.debugClockBase()
+        bUnsettled := NOT bSettled
+        if bUnsettled OR NOT bUp
+            quit
+        samplerStopRun()
+    status := sd.startTestLongScan(scanMs)
+    if status == sd.PENDING
+        repeat until sd.isComplete() OR swPoll() > scanMs + SCAN_SLACK_MS
+    freeCount := sd.getResult()
+    _, _, _, bSettled := sd.debugClockBase()
+    waitSlicesMs(POST_COMMAND_WAIT_MS)
+    samplerStopRun()
+    shift, settleLo := sd.debugClockSettle()
+    year, month, day, hour, minute, second := sd.getDate()
+    clockElapsed := hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second - 12 * SECONDS_PER_HOUR
+    realElapsed := swPoll() / MS_PER_SECOND
+    nBad := samplesOutside(baseSecs, CLOCK_TOLERANCE_SEC)
+    nBack := samplesStepBack()
+    debug("  scan ", udec_(scanMs), " ms, result ", sdec_(freeCount), "; settled ", udec_(bSettled), ", shift ", udec_(shift), " at lower long ", udec_(settleLo), "; clock elapsed ", sdec_(clockElapsed), " s, counted ", sdec_(realElapsed), " s; ", udec_(sp_n), " readings, ", udec_(nBad), " off by more than 2 s, ", udec_(nBack), " stepped back")
+    utils.evaluateSubBool(bUp, @"STAGING: the session started and mounted", true)
+    utils.evaluateSubBool(bUnsettled, @"STAGING: the clock was unsettled when setDate() returned", true)
+    utils.evaluateSubBool(status == sd.PENDING AND freeCount >= 0 AND bSettled, @"the scan completed and the clock settled by its end", true)
+    utils.evaluateSubValue(shift, @"the settle shift, in wraps", 3)
+    utils.evaluateSubBool(clockElapsed >= realElapsed - CLOCK_TOLERANCE_SEC AND clockElapsed <= realElapsed + CLOCK_TOLERANCE_SEC, @"clock elapsed time matches the counted time within 2 s", true)
+    utils.evaluateSubValue(nBad, @"getDate() readings more than 2 s from the counted time, across the settle", 0)
+    utils.evaluateSubValue(nBack, @"getDate() readings earlier than the one before", 0)
+    utils.showSubTestResults()
+    sd.setDate(2026, 3, 15, 14, 30, 0)                  ' restore a mid-range date for anything after us
+
+PRI testStaleStartAcrossHold() | attempt, bUp, bUnsettled, bSettled, holdMs, baseSecs, status, holdResult, nBad, nBack, shift, settleLo, clockElapsed, realElapsed, year, month, day, hour, minute, second
+' As the scan case, but the command that spans the settle rollover is a hold, which makes no
+' card command: right after setDate(), a CMD_TEST_HOLD of one wrap and 3 s is posted. Before
+' settle the hold carries the chain check itself, once a millisecond, so the worker's readings
+' stay under a wrap apart and the settle shift is exactly 3.
+'
+' With the hold's chain check dropped, the hold issues no reading for more than a wrap, the
+' settle shift reads 4, and the clock is one wrap (13.42 s) late. The hold test of the
+' timestamp suite cannot see this site, as it settles the clock first.
+'
+' @local attempt - The run being made
+' @local bUp - The session started and mounted
+' @local bUnsettled - The clock was unsettled when setDate() returned
+' @local bSettled - The clock had settled by the end of the hold
+' @local holdMs - The hold: one wrap and 3 s
+' @local baseSecs - The set time as seconds since 1980-01-01
+' @local status - startTestHold()'s result
+' @local holdResult - The hold's result
+' @local nBad - Sampler readings more than 2 s from the counted time
+' @local nBack - Sampler readings earlier than the one before
+' @local shift - debugClockSettle(): the settle shift
+' @local settleLo - ... and the settling reading's lower long
+' @local clockElapsed - Seconds the clock moved on since setDate()
+' @local realElapsed - Seconds this cog counted since setDate()
+' @local year - getDate() year (and month, day, hour, minute, second)
+
+    utils.startTest(@"A clock started 3 wraps behind with a hold across its settle rollover settles with a shift of exactly 3 and loses no time (simulated erratum E3)")
+    utils.setCheckCountPerTest(7)
+    holdMs := (($FFFF_FFFF +/ clkfreq) + 3) * MS_PER_SECOND
+    baseSecs := sd.debugDateToDay(2030, 6, 15) * SECONDS_PER_DAY + 12 * SECONDS_PER_HOUR
+    repeat attempt from 1 to SETTLE_TRIES
+        sd.stop()
+        sd.testTbStaleStart(3)
+        sd.testStartStale(3)
+        bUp := startSession()
+        swStart()
+        sd.setDate(2030, 6, 15, 12, 0, 0)
+        samplerRun(SAMPLE_PERIOD_MS)
+        _, _, _, bSettled := sd.debugClockBase()
+        bUnsettled := NOT bSettled
+        if bUnsettled OR NOT bUp
+            quit
+        samplerStopRun()
+    status := sd.startTestHold(holdMs)
+    if status == sd.PENDING
+        repeat until sd.isComplete() OR swPoll() > holdMs + HOLD_SLACK_MS
+    holdResult := sd.getResult()
+    _, _, _, bSettled := sd.debugClockBase()
+    waitSlicesMs(POST_COMMAND_WAIT_MS)
+    samplerStopRun()
+    shift, settleLo := sd.debugClockSettle()
+    year, month, day, hour, minute, second := sd.getDate()
+    clockElapsed := hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second - 12 * SECONDS_PER_HOUR
+    realElapsed := swPoll() / MS_PER_SECOND
+    nBad := samplesOutside(baseSecs, CLOCK_TOLERANCE_SEC)
+    nBack := samplesStepBack()
+    debug("  hold ", udec_(holdMs), " ms, result ", sdec_(holdResult), "; settled ", udec_(bSettled), ", shift ", udec_(shift), " at lower long ", udec_(settleLo), "; clock elapsed ", sdec_(clockElapsed), " s, counted ", sdec_(realElapsed), " s; ", udec_(sp_n), " readings, ", udec_(nBad), " off by more than 2 s, ", udec_(nBack), " stepped back")
+    utils.evaluateSubBool(bUp, @"STAGING: the session started and mounted", true)
+    utils.evaluateSubBool(bUnsettled, @"STAGING: the clock was unsettled when setDate() returned", true)
+    utils.evaluateSubBool(status == sd.PENDING AND holdResult >= 0 AND bSettled, @"the hold completed and the clock settled by its end", true)
+    utils.evaluateSubValue(shift, @"the settle shift, in wraps", 3)
+    utils.evaluateSubBool(clockElapsed >= realElapsed - CLOCK_TOLERANCE_SEC AND clockElapsed <= realElapsed + CLOCK_TOLERANCE_SEC, @"clock elapsed time matches the counted time within 2 s", true)
+    utils.evaluateSubValue(nBad, @"getDate() readings more than 2 s from the counted time, across the settle", 0)
+    utils.evaluateSubValue(nBack, @"getDate() readings earlier than the one before", 0)
+    utils.showSubTestResults()
+    sd.setDate(2026, 3, 15, 14, 30, 0)                  ' restore a mid-range date for anything after us
+
+PRI testLargerReading() | bUpS, bUpW, bSettledS, bSettledW, shiftS, shiftW, loS, loW, elapsedS, elapsedW, year, month, day, hour, minute, second
+' The worker takes the larger of start()'s reading, carried to its own instant, and its own.
+' (i) Only the starting cog is 3 wraps behind (testStartStale): the worker's own reading is true,
+' so the larger is true and the settle shift reads 0. (ii) Only the worker is 3 wraps behind
+' (testTbStaleStart): the starter's reading is true, so again the shift reads 0. In both,
+' setDate() after the settle and 3 s more gives a getDate() within 2 s of this cog's count.
+'
+' A worker that took its own reading alone would read a shift of 3 in (ii); one that took the
+' starter's alone, in (i). The clock itself would still be right, by the settle shift, which
+' is why the shift is the observable.
+'
+' @local bUpS - (i) the session started
+' @local bUpW - (ii) the session started
+' @local bSettledS - (i) the clock settled within one wrap and 2 s
+' @local bSettledW - (ii) the same
+' @local shiftS - (i) the settle shift
+' @local shiftW - (ii) the settle shift
+' @local loS - (i) the settling reading's lower long
+' @local loW - (ii) the same
+' @local elapsedS - (i) the clock's advance less this cog's count, in seconds
+' @local elapsedW - (ii) the same
+' @local year - getDate() year (and month, day, hour, minute, second)
+
+    utils.startTest(@"The clock takes the larger of start()'s reading and the worker's own: either one 3 wraps behind leaves a settle shift of 0, and the clock is right (simulated erratum E3)")
+    utils.setCheckCountPerTest(6)
+    sd.stop()
+    sd.testStartStale(3)
+    bUpS := (sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK) >= 0)
+    bSettledS := waitSettled()
+    shiftS, loS := sd.debugClockSettle()
+    swStart()
+    sd.setDate(2030, 6, 15, 12, 0, 0)
+    waitSlicesMs(POST_COMMAND_WAIT_MS)
+    year, month, day, hour, minute, second := sd.getDate()
+    elapsedS := (hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second - 12 * SECONDS_PER_HOUR) - swPoll() / MS_PER_SECOND
+
+    sd.stop()
+    sd.testTbStaleStart(3)
+    bUpW := (sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK) >= 0)
+    bSettledW := waitSettled()
+    shiftW, loW := sd.debugClockSettle()
+    swStart()
+    sd.setDate(2030, 6, 15, 12, 0, 0)
+    waitSlicesMs(POST_COMMAND_WAIT_MS)
+    year, month, day, hour, minute, second := sd.getDate()
+    elapsedW := (hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second - 12 * SECONDS_PER_HOUR) - swPoll() / MS_PER_SECOND
+    debug("  (i) starter 3 wraps behind: settled ", udec_(bSettledS), ", shift ", udec_(shiftS), " at ", udec_(loS), ", clock off by ", sdec_(elapsedS), " s; (ii) worker 3 wraps behind: settled ", udec_(bSettledW), ", shift ", udec_(shiftW), " at ", udec_(loW), ", clock off by ", sdec_(elapsedW), " s")
+    utils.evaluateSubBool(bUpS AND bUpW, @"STAGING: both sessions started", true)
+    utils.evaluateSubBool(bSettledS AND bSettledW, @"both clocks settled within one wrap and 2 s", true)
+    utils.evaluateSubValue(shiftS, @"(i) only the starter behind: the settle shift", 0)
+    utils.evaluateSubValue(shiftW, @"(ii) only the worker behind: the settle shift", 0)
+    utils.evaluateSubBool((ABS elapsedS) <= CLOCK_TOLERANCE_SEC, @"(i) getDate() 3 s after setDate() is within 2 s of this cog's count", true)
+    utils.evaluateSubBool((ABS elapsedW) <= CLOCK_TOLERANCE_SEC, @"(ii) getDate() 3 s after setDate() is within 2 s of this cog's count", true)
+    utils.showSubTestResults()
+    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    sd.setDate(2026, 3, 15, 14, 30, 0)                  ' restore a mid-range date for anything after us
+
+PRI testStraddle() | bUp, bSettled, shift, settleLo
+' Before the clock settles, the idle worker runs through the lower long's next rollover and
+' reads right after it: the worker, 1 wrap behind (testTbStaleStart), is started and mounted,
+' and no call is made. When the clock reads settled, its settling reading lies within one wait
+' slice after the rollover: its lower long is below clkfreq >> 10.
+'
+' Without the straddle the settling reading is the first timed wake after the rollover, up to
+' IDLE_WAKE_MS later.
+'
+' @local bUp - The session started and mounted
+' @local bSettled - The clock settled within one wrap and 2 s
+' @local shift - debugClockSettle(): the settle shift
+' @local settleLo - ... and the settling reading's lower long
+
+    utils.startTest(@"An idle worker settles its clock by running through its first rollover: the settling reading is within one wait slice after it (simulated erratum E3)")
+    utils.setCheckCountPerTest(4)
+    sd.stop()
+    sd.testTbStaleStart(1)
+    bUp := startSession()
+    bSettled := waitSettled()
+    shift, settleLo := sd.debugClockSettle()
+    debug("  settled ", udec_(bSettled), ", shift ", udec_(shift), ", the settling reading's lower long ", udec_(settleLo), " (a slice is ", udec_(clkfreq >> sd.WAIT_SLICE_SHIFT), " clocks)")
+    utils.evaluateSubBool(bUp, @"STAGING: the session started and mounted", true)
+    utils.evaluateSubBool(bSettled, @"the clock settled within one wrap and 2 s", true)
+    utils.evaluateSubValue(shift, @"the settle shift, in wraps", 0)
+    utils.evaluateSubBool(settleLo +< (clkfreq >> sd.WAIT_SLICE_SHIFT), @"the settling reading's lower long is below one wait slice", true)
+    utils.showSubTestResults()
+
+PRI testStaleAfterSettle() | bSettled, baseSecs, staleBefore, staleAfter, nStamps, nStampBad, nBad, elapsed, expected, bFound, wrtDate, wrtTime, handle, bUp, wrapMs
+' The per-reading check after settle. The clock is settled and a date is set; the worker's raw
+' upper long then reads 2 wraps behind (testTbStaleNow) until the real one changes at the next
+' rollover. For two wraps, the sampler reads getDate() every 500 ms and this cog makes a file
+' every 2 s: every reading and every stamp is within 2 s of this cog's count, and
+' debugClockStaleSeen() advances, because the worker found its raw upper long behind the
+' carried one and kept the carried value.
+'
+' A worker that took the raw upper long after settle would stamp the files 2 wraps (26.8 s)
+' early until the raw value changed. The callers' getDate() would not show it, as each takes
+' the larger of its own true reading and the worker's.
+'
+' @local bSettled - The clock was settled before the test began
+' @local baseSecs - The set time as seconds since 1980-01-01
+' @local staleBefore - debugClockStaleSeen() before
+' @local staleAfter - ... and after
+' @local nStamps - Files made
+' @local nStampBad - Stamps more than 2 s from the counted time
+' @local nBad - Sampler readings more than 2 s from the counted time
+' @local elapsed - Seconds this cog counted since setDate()
+' @local expected - A stamp's expected time of day, in seconds
+' @local bFound - A file's entry was found on the card
+' @local wrtDate - Its write date field
+' @local wrtTime - Its write time field
+' @local handle - The file's handle
+' @local bUp - The volume was mounted
+' @local wrapMs - Two wraps, in ms
+
+    utils.startTest(@"After settle, a worker whose raw upper long reads 2 wraps behind keeps the carried value: stamps and getDate() stay within 2 s for two wraps (simulated erratum E3)")
+    utils.setCheckCountPerTest(6)
+    bUp := (sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS)
+    bSettled := waitSettled()
+    wrapMs := 2 * ((($FFFF_FFFF +/ clkfreq) + 1) * MS_PER_SECOND)
+    baseSecs := sd.debugDateToDay(2026, 3, 15) * SECONDS_PER_DAY + LONG_TEST_HOUR * SECONDS_PER_HOUR
+    swStart()
+    sd.setDate(2026, 3, 15, LONG_TEST_HOUR, 0, 0)
+    samplerRun(SAMPLE_PERIOD_MS)
+    staleBefore := sd.debugClockStaleSeen()
+    sd.testTbStaleNow(2)
+    repeat until swPoll() >= wrapMs
+        swWaitMs(2 * MS_PER_SECOND - (swPoll() // (2 * MS_PER_SECOND)))
+        sd.deleteFile(@tsTestFile4)
+        handle := sd.createFileNew(@tsTestFile4)
+        if handle >= 0
+            sd.closeFileHandle(handle)
+        elapsed := swPoll() / MS_PER_SECOND
+        bFound, wrtDate, wrtTime := readEntryStamp(@tsName4Entry)
+        expected := LONG_TEST_HOUR * SECONDS_PER_HOUR + elapsed
+        nStamps++
+        if NOT bFound OR (ABS (stampSecs(wrtTime) - expected)) > CLOCK_TOLERANCE_SEC
+            nStampBad++
+            debug("  a stamp ", sdec_(stampSecs(wrtTime) - expected), " s from the counted time at ", udec_(elapsed), " s")
+    samplerStopRun()
+    sd.deleteFile(@tsTestFile4)
+    staleAfter := sd.debugClockStaleSeen()
+    nBad := samplesOutside(baseSecs, CLOCK_TOLERANCE_SEC)
+    debug("  ", udec_(nStamps), " files, ", udec_(nStampBad), " stamps off by more than 2 s; ", udec_(sp_n), " readings, ", udec_(nBad), " off by more than 2 s; stale readings seen ", udec_(staleBefore), " -> ", udec_(staleAfter))
+    utils.evaluateSubBool(bUp AND bSettled, @"STAGING: the session is mounted and the clock settled", true)
+    utils.evaluateSubBool(nStamps >= 10, @"STAGING: a file was made every 2 s for two wraps", true)
+    utils.evaluateSubBool(staleAfter > staleBefore, @"the worker found its raw upper long behind the carried one (debugClockStaleSeen advanced)", true)
+    utils.evaluateSubValue(nStampBad, @"stamps more than 2 s from the counted time", 0)
+    utils.evaluateSubValue(nBad, @"getDate() readings more than 2 s from the counted time", 0)
+    utils.evaluateSubBool(sp_n >= nStamps, @"STAGING: the sampler read getDate() twice a second through it", true)
+    utils.showSubTestResults()
+    sd.setDate(2026, 3, 15, 14, 30, 0)                  ' restore a mid-range date for anything after us
+
+PRI testWorkerSleeps() | bSettled, handle, w0, w1, wakes, tWrite, wk0, wk1, dtUs, wakes1s, tb, count, bWritten
+' The idle worker sleeps. After the clock has settled and the last call's flush has run, no
+' call is made for SLEEP_QUIET_MS: the worker wakes about once a second (WAKES_MIN to
+' WAKES_MAX wakes; the upper bound is also the detector for an attention flag set by anything
+' but an append). Then, just after a wake, a byte is written to an open handle: the next wake
+' comes FLUSH_WAKE_MIN_MS to FLUSH_WAKE_MAX_MS after the write returned (the idle flush's own
+' deadline), and within a second the count has advanced by at most 3.
+'
+' A worker that polled would count millions of wakes. One whose sleep ignored the flush
+' deadline would wake for the flush only at its next timed duty, about a second after the write.
+'
+' @local bSettled - The clock was settled before the test began
+' @local handle - The open file's handle
+' @local w0 - Wakes at the start of the silence
+' @local w1 - ... and at its end
+' @local wakes - Wakes in the silence
+' @local tWrite - GETCT() when the write returned
+' @local wk0 - Wakes at that instant
+' @local wk1 - Wakes a second later
+' @local dtUs - Microseconds from the write's return to the next wake
+' @local wakes1s - Wakes in the second after the write
+' @local tb - GETCT() at the start of the slice being counted
+' @local count - Slices counted
+' @local bWritten - The byte was accepted
+
+    utils.startTest(@"The idle worker sleeps: about one wake a second with no calls, and the first wake after a write is the flush deadline's, 200 to 260 ms later")
+    utils.setCheckCountPerTest(6)
+    bSettled := waitSettled()
+    sd.deleteFile(@tsTestFile4)
+    handle := sd.createFileNew(@tsTestFile4)
+    waitSlicesMs(sd.IDLE_FLUSH_MS + 300)                ' the flush owed after the create has run
+    w0 := sd.debugWorkerWakes()
+    waitSlicesMs(SLEEP_QUIET_MS)
+    w1 := sd.debugWorkerWakes()
+    wakes := w1 - w0
+    waitWakeAdvance(sd.IDLE_WAKE_MS + 500)              ' just after a wake: the next timed duty is about a second away
+    bWritten := (sd.writeHandle(handle, @tsContent, 1) == 1)
+    tWrite := GETCT()
+    wk0 := sd.debugWorkerWakes()
+    count := 0
+    tb := GETCT()
+    repeat until sd.debugWorkerWakes() <> wk0 OR count >= MS_PER_SECOND
+        if (GETCT() - tb) +>= clkfreq / 1000
+            tb += clkfreq / 1000
+            count++
+    dtUs := (GETCT() - tWrite) +/ (clkfreq / 1_000_000)
+    repeat while msSince(tWrite) < MS_PER_SECOND
+    wk1 := sd.debugWorkerWakes()
+    wakes1s := wk1 - wk0
+    sd.closeFileHandle(handle)
+    sd.deleteFile(@tsTestFile4)
+    debug("  ", udec_(wakes), " wakes in ", udec_(SLEEP_QUIET_MS), " ms; after the write the next wake came ", udec_(dtUs), " us later, and ", udec_(wakes1s), " wakes in the second after it")
+    utils.evaluateSubBool(bSettled, @"STAGING: the clock settled before the silence", true)
+    utils.evaluateSubBool(wakes >= WAKES_MIN, @"the silence has at least 8 wakes", true)
+    utils.evaluateSubBool(wakes <= WAKES_MAX, @"the silence has at most 13 wakes", true)
+    utils.evaluateSubBool(bWritten, @"the byte was written to the open handle", true)
+    utils.evaluateSubBool(dtUs +>= FLUSH_WAKE_MIN_MS * US_PER_MS AND dtUs +<= FLUSH_WAKE_MAX_MS * US_PER_MS, @"the first wake after the write is the flush deadline's, 200 to 260 ms later", true)
+    utils.evaluateSubBool(wakes1s <= 3, @"at most 3 wakes in the second after the write", true)
+    utils.showSubTestResults()
+
+PRI testWakeLatency() | bSettled, roundNo, tUs, worstUs, nOver, delayMs, status, result, t0
+' Wake latency. The clock has settled and the worker is synced and more than IDLE_FLUSH_MS
+' idle at the start of every round, so no straddle or flush deadline is pending and every wake is
+' a timed duty. LATENCY_ROUNDS times, at a pseudo-random phase of the worker's sleep (the round
+' waits for a wake to have just happened, then 0 to 900 ms more), a cheap call is made
+' (startTestHold(0), collected at once): each round trip is under LATENCY_LIMIT_MS, and the
+' longest is printed. The bound is 20 ms, not 2 ms, because the worker's dispatch writes a
+' debug line that can wait for the debugger's lock behind another cog's output; no other cog of
+' this suite prints during a round.
+'
+' An append without its wake would leave each call waiting for the worker's next timed wake,
+' 100 to 1000 ms after the call.
+'
+' @local bSettled - The clock was settled before the test began
+' @local roundNo - The round being made
+' @local tUs - A round trip, in microseconds
+' @local worstUs - The longest round trip
+' @local nOver - Rounds over the limit
+' @local delayMs - A round's delay after the wake
+' @local status - startTestHold()'s result
+' @local result - getResult()'s result
+' @local t0 - GETCT() before the call
+
+    utils.startTest(@"A call made to a sleeping worker is served within 20 ms: 20 rounds at random phases of its sleep")
+    utils.setCheckCountPerTest(4)
+    bSettled := waitSettled()
+    repeat roundNo from 1 to LATENCY_ROUNDS
+        waitSlicesMs(sd.IDLE_FLUSH_MS + 100)            ' the flush the last call owed has run
+        waitWakeAdvance(sd.IDLE_WAKE_MS + 500)          ' a timed duty has just run
+        rnd_state := rnd_state * 1_103_515_245 + 12_345
+        delayMs := ((rnd_state >> 16) & $7FFF) // 901
+        waitSlicesMs(delayMs)
+        t0 := GETCT()
+        status := sd.startTestHold(0)
+        result := sd.getResult()
+        tUs := (GETCT() - t0) +/ (clkfreq / 1_000_000)
+        if tUs +> worstUs
+            worstUs := tUs
+        if tUs +>= LATENCY_LIMIT_MS * US_PER_MS
+            nOver++
+        if status <> sd.PENDING OR result < 0
+            nOver++
+    debug("  ", udec_(LATENCY_ROUNDS), " rounds; the longest round trip ", udec_(worstUs), " us; ", udec_(nOver), " over ", udec_(LATENCY_LIMIT_MS), " ms")
+    utils.evaluateSubBool(bSettled, @"STAGING: the clock settled before the rounds", true)
+    utils.evaluateSubValue(nOver, @"rounds over 20 ms (or refused)", 0)
+    utils.evaluateSubBool(worstUs > 0, @"the longest round trip was measured", true)
+    utils.evaluateSubBool(worstUs +< LATENCY_LIMIT_MS * US_PER_MS, @"the longest round trip is under 20 ms", true)
+    utils.showSubTestResults()
+
+PRI testNoLostWakeup() | bSettled, bArmed, tUs, status, result, t0, idx, bUp, tb, count, bAllDone, nBad, worstMs, callNo, callRes, ms, totalMs
+' No lost wake-up. (i) The clock is settled and the worker synced and idle. The gap hook pauses
+' the worker GAP_HOLD_MS between its queue test and its wait, on the next pass that has just run
+' its timed duties, so the wait after it has its full IDLE_WAKE_MS ahead. This cog waits for
+' TF_IDLE_GAP, then calls: the append lands inside the gap and its wake must not be lost. The
+' call returns within the gap and LATENCY_LIMIT_MS. (ii) Contention: five helper cogs and this
+' one each make CALL_ROUNDS cheap calls back to back; no call takes longer than CALL_LIMIT_MS
+' and all finish within CALL_TOTAL_MS.
+'
+' An attention cleared just before the wait (a POLLATN() added there) loses the wake: the call
+' returns about IDLE_WAKE_MS - 50 ms later, and in (ii) calls stall for whole wake periods.
+' Part (i) is the lost-wake detector: it forces the window. Part (ii) is a load test: it makes
+' the window likely under contention, and can only fail if a wake is lost often enough to hit.
+'
+' @local bSettled - The clock was settled before the test began
+' @local bArmed - The gap was entered within GAP_WAIT_MS
+' @local tUs - (i) the call's round trip, in microseconds
+' @local status - startTestHold()'s result
+' @local result - getResult()'s result
+' @local t0 - GETCT() before a call
+' @local idx - Caller being launched or read
+' @local bUp - The callers were launched
+' @local tb - GETCT() at the start of the slice being counted
+' @local count - Slices counted
+' @local bAllDone - Every caller finished
+' @local nBad - Calls that did not return the refusal they should
+' @local worstMs - The longest call of the callers and of this cog
+' @local callNo - This cog's call being made
+' @local callRes - A call's result
+' @local ms - A call's length, in ms
+' @local totalMs - How long the contention took
+
+    utils.startTest(@"A call that lands between a sleeping worker's queue test and its wait is not lost: it returns within the gap, and under contention no call stalls for a wake period")
+    utils.setCheckCountPerTest(8)
+    bSettled := waitSettled()
+    waitSlicesMs(sd.IDLE_FLUSH_MS + 100)                ' synced and idle: the flush the last call owed has run
+    sd.testIdleGapMs(GAP_HOLD_MS)
+    bArmed := waitFlag(sd.testFlagAddr(sd.TF_IDLE_GAP), sd.IDLE_WAKE_MS + GAP_WAIT_MS)
+    t0 := GETCT()
+    status := sd.startTestHold(0)
+    result := sd.getResult()
+    tUs := (GETCT() - t0) +/ (clkfreq / 1_000_000)
+    sd.testIdleGapMs(0)
+    debug("  the gap was entered ", udec_(bArmed), "; the call made inside it returned after ", udec_(tUs), " us")
+
+    stopSampler()                                       ' free cogs 3 to 7 for the callers
+    bUp := TRUE
+    cl_go := 0
+    repeat idx from 0 to CALLER_COUNT - 1
+        cl_done[idx] := 0
+        cl_worst_ms[idx] := 0
+        cl_bad[idx] := 0
+        cl_cog[idx] := -1
+        if utils.cogFreeForLaunch(CALLER_FIRST_COG + idx, @"contention caller")
+            cl_cog[idx] := cogspin(CALLER_FIRST_COG + idx, callerMain(idx), utils.workerStack(@h0_stack, 1 + idx, H0_STACK_LONGS))
+        if cl_cog[idx] < 0
+            bUp := FALSE
+    swStart()
+    cl_go := 1
+    repeat callNo from 1 to CALL_ROUNDS
+        t0 := GETCT()
+        callRes := sd.tellHandle(BAD_HANDLE)
+        ms := (GETCT() - t0) +/ (clkfreq / 1000)
+        if ms > worstMs
+            worstMs := ms
+        if callRes <> sd.E_INVALID_HANDLE
+            nBad++
+    tb := GETCT()
+    bAllDone := FALSE
+    repeat until bAllDone OR count >= CALL_TOTAL_MS
+        bAllDone := TRUE
+        repeat idx from 0 to CALLER_COUNT - 1
+            if cl_done[idx] == 0
+                bAllDone := FALSE
+        if (GETCT() - tb) +>= clkfreq / 1000
+            tb += clkfreq / 1000
+            count++
+    totalMs := swPoll()
+    repeat idx from 0 to CALLER_COUNT - 1
+        if cl_cog[idx] >= 0
+            if cl_worst_ms[idx] > worstMs
+                worstMs := cl_worst_ms[idx]
+            nBad += cl_bad[idx]
+            cogstop(cl_cog[idx])
+            cl_cog[idx] := -1
+    debug("  contention: ", udec_(CALLER_COUNT + 1), " cogs x ", udec_(CALL_ROUNDS), " calls in ", udec_(totalMs), " ms; the longest call ", udec_(worstMs), " ms; ", udec_(nBad), " refused wrongly")
+    utils.evaluateSubBool(bSettled, @"STAGING: the clock settled before the gap", true)
+    utils.evaluateSubBool(bArmed, @"STAGING: the worker entered its idle gap", true)
+    utils.evaluateSubBool(status == sd.PENDING AND result >= 0, @"(i) the call made inside the gap was accepted and answered", true)
+    utils.evaluateSubBool(tUs +< (GAP_HOLD_MS + LATENCY_LIMIT_MS) * US_PER_MS, @"(i) it returned within the gap and 20 ms", true)
+    utils.evaluateSubBool(bUp, @"STAGING: the five callers were launched", true)
+    utils.evaluateSubBool(bAllDone, @"(ii) every caller finished its calls", true)
+    utils.evaluateSubBool(worstMs <= CALL_LIMIT_MS, @"(ii) no call took longer than 50 ms", true)
+    utils.evaluateSubBool(nBad == 0 AND totalMs < CALL_TOTAL_MS, @"(ii) every call returned the refusal, and all finished within 10 s", true)
+    utils.showSubTestResults()
+
+' ═══════════════════════════════════════════════════════════════════════════
+' THE SAMPLER AND THE CALLERS
+' ═══════════════════════════════════════════════════════════════════════════
+
+PRI startSampler()
+' Launch the sampler on the first helper cog, behind the cog-map guard. A refused launch is
+' scored by the guard; every sampler test then reports itself without readings.
+
+    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"sampler")
+        sp_cmd := SP_IDLE
+        sp_busy := 0
+        sp_cog := cogspin(utils.COG_HELPER_BASE, samplerMain(), utils.workerStack(@h0_stack, 0, H0_STACK_LONGS))
+
+PRI stopSampler() | t0
+' Tell the sampler to leave and wait, bounded, for its cog to stop. Safe when it never ran.
+'
+' @local t0 - GETCT() when the stop was asked for
+
+    if sp_cog < 0
+        return
+    sp_cmd := SP_QUIT
+    t0 := GETCT()
+    repeat while cogchk(sp_cog) AND msSince(t0) < SP_STOP_MS
+    if cogchk(sp_cog)
+        debug("  the sampler on cog ", udec_(sp_cog), " did not leave within ", udec_(SP_STOP_MS), " ms: stopped")
+        cogstop(sp_cog)
+    sp_cog := -1
+
+PRI samplerMain() | clkMs, tb, ms, nextAt, year, month, day, hour, minute, second
+' Runs on the sampler cog. While sp_cmd is SP_RUN it counts whole milliseconds from sp_base in
+' GETCT() slices (catching up first, for a base in the past) and, every sp_period ms, reads
+' getDate() and keeps the reading with its count. SP_QUIT returns, which ends the cog.
+'
+' @local clkMs - Clocks in one millisecond
+' @local tb - GETCT() at the start of the slice being counted
+' @local ms - Whole milliseconds counted from sp_base
+' @local nextAt - The count at which the next reading is due
+' @local year - getDate() year (and month, day, hour, minute, second)
+
+    clkMs := clkfreq / 1000
+    repeat
+        if sp_cmd == SP_QUIT
+            quit
+        if sp_cmd == SP_RUN
+            ms := (GETCT() - sp_base) +/ clkMs
+            tb := sp_base + ms * clkMs
+            nextAt := ms
+            sp_busy := 1
+            repeat while sp_cmd == SP_RUN
+                repeat while (GETCT() - tb) +>= clkMs
+                    tb += clkMs
+                    ms++
+                if ms >= nextAt
+                    if sp_n < SAMPLE_MAX
+                        year, month, day, hour, minute, second := sd.getDate()
+                        sp_secs[sp_n] := sd.debugDateToDay(year, month, day) * SECONDS_PER_DAY + hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second
+                        sp_ms[sp_n] := ms
+                        sp_n++
+                    nextAt += sp_period
+            sp_busy := 0
+
+PRI samplerRun(periodMs)
+' Have the sampler start reading getDate() every periodMs, its count running from now.
+'
+' @param periodMs - The period, in ms
+
+    samplerRunFrom(GETCT(), periodMs)
+
+PRI samplerRunFrom(baseCt, periodMs) | t0
+' Have the sampler start reading getDate() every periodMs, its count running from baseCt (a
+' GETCT() reading less than one counter wrap ago). Returns once the sampler is reading.
+'
+' @param baseCt - The GETCT() reading the count runs from
+' @param periodMs - The period, in ms
+' @local t0 - GETCT() when the run was asked for
+
+    samplerStopRun()
+    sp_n := 0
+    sp_period := periodMs
+    sp_base := baseCt
+    sp_cmd := SP_RUN
+    t0 := GETCT()
+    repeat until sp_busy OR msSince(t0) >= HELPER_WAIT_MS
+
+PRI samplerStopRun() | t0
+' End the sampler's run and wait, bounded, for it to have left it. Its readings stay in the log.
+'
+' @local t0 - GETCT() when the stop was asked for
+
+    if sp_cmd == SP_RUN
+        sp_cmd := SP_IDLE
+    t0 := GETCT()
+    repeat while sp_busy AND msSince(t0) < HELPER_WAIT_MS
+
+PRI samplesOutside(baseSecs, tolSecs) : nBad | idx
+' How many of the sampler's readings are more than tolSecs from baseSecs plus the sampler's own
+' count at the reading.
+'
+' @param baseSecs - The time the count started from, as seconds since 1980-01-01
+' @param tolSecs - The allowance, in seconds
+' @returns nBad - The readings outside it
+' @local idx - Reading being judged
+
+    if sp_n > 0
+        repeat idx from 0 to sp_n - 1
+            if (ABS (sp_secs[idx] - (baseSecs + sp_ms[idx] / MS_PER_SECOND))) > tolSecs
+                nBad++
+
+PRI samplesStepBack() : nBack | idx
+' How many of the sampler's readings are earlier than the one before.
+'
+' @returns nBack - The readings that stepped back
+' @local idx - Reading being judged
+
+    if sp_n > 1
+        repeat idx from 1 to sp_n - 1
+            if sp_secs[idx] < sp_secs[idx - 1]
+                nBack++
+
+PRI callerMain(idx) | callNo, t0, worstClocks, callRes
+' Runs on a contention caller's cog: once cl_go is set, CALL_ROUNDS cheap calls back to back
+' (tellHandle() of a token the worker refuses with no card I/O), keeping the longest call.
+'
+' @param idx - The caller's slot
+' @local callNo - The call being made
+' @local t0 - GETCT() before it
+' @local worstClocks - The longest call so far, in clocks
+' @local callRes - A call's result
+
+    repeat until cl_go
+    repeat callNo from 1 to CALL_ROUNDS
+        t0 := GETCT()
+        callRes := sd.tellHandle(BAD_HANDLE)
+        t0 := GETCT() - t0
+        if t0 +> worstClocks
+            worstClocks := t0
+        if callRes <> sd.E_INVALID_HANDLE
+            cl_bad[idx]++
+    cl_worst_ms[idx] := worstClocks +/ (clkfreq / 1000)
+    cl_done[idx] := 1
+
+' ═══════════════════════════════════════════════════════════════════════════
+' HELPERS
+' ═══════════════════════════════════════════════════════════════════════════
+
+PRI startSession() : bOk | workerCog, status
+' Start a driver session: start(), then mount(). The pins and cogs are the suite's.
+'
+' @returns bOk - TRUE when the worker started and the volume mounted
+' @local workerCog - start()'s result
+' @local status - mount()'s result
+
+    workerCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    bOk := (workerCog >= 0 AND status == sd.SUCCESS)
+
+PRI waitSettled() : bSettled | tb, count, clkMs, tbLo, tbHi, hi0, limitMs
+' Poll debugClockBase() until the worker's clock reads settled, counted in GETCT() slices, for
+' at most one counter wrap and SETTLE_EXTRA_MS. An idle worker settles by its straddle at its
+' group's first rollover.
+'
+' @returns bSettled - TRUE when it settled in time
+' @local tb - GETCT() at the start of the slice being counted
+' @local count - Slices counted
+' @local clkMs - Clocks in one millisecond
+' @local tbLo - debugClockBase(): the worker's last reading (and tbHi, hi0)
+' @local limitMs - The longest wait
+
+    clkMs := clkfreq / 1000
+    limitMs := (($FFFF_FFFF +/ clkfreq) + 1) * MS_PER_SECOND + SETTLE_EXTRA_MS
+    tb := GETCT()
+    repeat
+        tbLo, tbHi, hi0, bSettled := sd.debugClockBase()
+        if bSettled OR count >= limitMs
+            quit
+        if (GETCT() - tb) +>= clkMs
+            tb += clkMs
+            count++
+
+PRI waitWakeAdvance(limitMs) : bAdvanced | wakes0, tb, count, clkMs
+' Wait until the idle worker's wake count has advanced past its value now: a wake has just
+' happened. Counted in GETCT() slices, at most limitMs.
+'
+' @param limitMs - The longest wait, in ms
+' @returns bAdvanced - TRUE when a wake was seen
+' @local wakes0 - The wake count when the wait began
+' @local tb - GETCT() at the start of the slice being counted
+' @local count - Slices counted
+' @local clkMs - Clocks in one millisecond
+
+    clkMs := clkfreq / 1000
+    wakes0 := sd.debugWorkerWakes()
+    tb := GETCT()
+    repeat until sd.debugWorkerWakes() <> wakes0
+        if (GETCT() - tb) +>= clkMs
+            tb += clkMs
+            if ++count >= limitMs
+                return FALSE
+    bAdvanced := TRUE
+
+PRI waitFlag(pFlag, limitMs) : bSet | tb, count, clkMs
+' Wait until the long at pFlag reads non-zero, counted in GETCT() slices, at most limitMs.
+'
+' @param pFlag - Hub address of the flag
+' @param limitMs - The longest wait, in ms
+' @returns bSet - TRUE when the flag was seen set
+' @local tb - GETCT() at the start of the slice being counted
+' @local count - Slices counted
+' @local clkMs - Clocks in one millisecond
+
+    clkMs := clkfreq / 1000
+    tb := GETCT()
+    repeat until LONG[pFlag]
+        if (GETCT() - tb) +>= clkMs
+            tb += clkMs
+            if ++count >= limitMs
+                return FALSE
+    bSet := TRUE
+
+PRI stampSecs(fatTime) : secs
+' A FAT time field as seconds since midnight (even: the field holds 2-second units).
+'
+' @param fatTime - FAT time field: hour, minute and seconds / 2
+' @returns secs - Seconds since midnight
+
+    secs := timeUnits(fatTime) * 2
+
+PRI swStart()
+' Start this cog's stopwatch at this instant.
+
+    sw_tb := GETCT()
+    sw_ms := 0
+
+PRI swPoll() : ms | clkMs
+' Count the whole milliseconds since the last poll into the stopwatch, and return its total.
+' The difference is read unsigned, so a poll may come up to one counter wrap after the last.
+'
+' @returns ms - Whole milliseconds since swStart()
+' @local clkMs - Clocks in one millisecond
+
+    clkMs := clkfreq / 1000
+    repeat while (GETCT() - sw_tb) +>= clkMs
+        sw_tb += clkMs
+        sw_ms++
+    ms := sw_ms
+
+PRI swWaitMs(ms) | target
+' Wait ms milliseconds on the stopwatch.
+'
+' @param ms - The wait, in ms
+' @local target - The stopwatch reading the wait ends at
+
+    target := swPoll() + ms
+    repeat until swPoll() >= target
+
+PRI waitSlicesMs(ms) | tb, count, clkMs
+' Wait ms milliseconds, counted in GETCT() slices of one millisecond: never waitms(), which
+' returns at once past about 6.1 s at 320 MHz.
+'
+' @param ms - The wait, in ms
+' @local tb - GETCT() at the start of the slice being counted
+' @local count - Slices counted
+' @local clkMs - Clocks in one millisecond
+
+    clkMs := clkfreq / 1000
+    tb := GETCT()
+    repeat while count < ms
+        if (GETCT() - tb) +>= clkMs
+            tb += clkMs
+            count++
+
+PRI msSince(ct) : ms
+' Whole milliseconds since a GETCT() reading, for an interval under one counter wrap.
+'
+' @param ct - The earlier GETCT() reading
+' @returns ms - Milliseconds since it
+
+    ms := (GETCT() - ct) +/ (clkfreq / 1000)
+
+PRI loadRootGeometry() : status | vbrSec, reservedSecs, secPerFat, rootClus
+' Find the root directory from the card itself: the MBR names the VBR, and the VBR's BPB
+' gives the FAT size and the root's first cluster. Leaves rootSector 0 unless every read
+' succeeded, so no later raw read is aimed at a sector this did not derive.
+'
+' @returns status - SUCCESS, or the failing raw read's code
+' @local vbrSec - First sector of the volume
+' @local reservedSecs - Reserved sectors before the first FAT
+' @local secPerFat - Sectors in one FAT
+' @local rootClus - First cluster of the root directory
+
+    rootSector := 0
+    rootSecPerClus := 0
+    status := sd.readSectorRaw(0, @rawSector)
+    if status == sd.SUCCESS
+        vbrSec := utils.rd32(@rawSector, sd.MBR_PART_LBA_OFFSET)
+        status := sd.readSectorRaw(vbrSec, @rawSector)
+    if status == sd.SUCCESS
+        rootSecPerClus := rawSector[BPB_SEC_PER_CLUS]
+        reservedSecs := utils.rd16(@rawSector, BPB_RESERVED_SECS)
+        secPerFat := utils.rd32(@rawSector, BPB_SEC_PER_FAT32)
+        rootClus := utils.rd32(@rawSector, BPB_ROOT_CLUS)
+        rootSector := vbrSec + reservedSecs + 2 * secPerFat + (rootClus - sd.ROOT_CLUSTER) * rootSecPerClus
+
+PRI readEntryStamp(pName83) : bFound, entryDate, entryTime | secIdx, entIdx, entOfs, bEnd
+' Read a file's write date and time from its directory entry, straight from the card. Scans
+' the first cluster of the root directory, which holds every entry this suite creates, and
+' stops at the directory's end marker.
+'
+' @param pName83 - Pointer to the 11-byte name as a directory entry holds it
+' @returns bFound - TRUE when a live entry has that name
+' @returns entryDate - The entry's write date field, 0 when not found
+' @returns entryTime - The entry's write time field, 0 when not found
+' @local secIdx - Sector index within the root cluster
+' @local entIdx - Entry index within the sector
+' @local entOfs - Byte offset of that entry
+' @local bEnd - The scan is over
+
+    bFound := false
+    entryDate := 0
+    entryTime := 0
+    bEnd := (rootSector == 0)
+    secIdx := 0
+    repeat until bEnd OR secIdx >= rootSecPerClus
+        if sd.readSectorRaw(rootSector + secIdx, @rawSector) <> sd.SUCCESS
+            quit
+        repeat entIdx from 0 to sd.DIR_ENTRIES_PER_SECTOR - 1
+            entOfs := entIdx * sd.DIR_ENTRY_SIZE
+            if rawSector[entOfs] == 0
+                bEnd := true                            ' no entry follows
+                quit
+            if rawSector[entOfs] <> sd.DIR_ENTRY_DELETED AND utils.bytesEqual(@rawSector + entOfs, pName83, NAME83_LEN)
+                bFound := true
+                entryDate := utils.rd16(@rawSector, entOfs + DE_WRT_DATE)
+                entryTime := utils.rd16(@rawSector, entOfs + DE_WRT_TIME)
+                bEnd := true
+                quit
+        secIdx++
+
+PRI timeUnits(fatTime) : units
+' A FAT time field as a count of 2-second units since midnight.
+'
+' @param fatTime - FAT time field: hour, minute and seconds / 2
+' @returns units - 2-second units since midnight
+
+    units := (fatTime >> TIME_HOUR_SHIFT) * UNITS_PER_HOUR + ((fatTime >> TIME_MINUTE_SHIFT) & TIME_MINUTE_MASK) * UNITS_PER_MINUTE + (fatTime & TIME_SECOND_MASK)
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

@@ -169,7 +169,7 @@ Recomputes host-side sysclk-dependent state after a caller-initiated `clkset()` 
 - `miso_wxpin` (sample mode reflects new hp)
 - `WXPIN(miso, miso_wxpin)` so MISO uses the new sample mode
 - `idle_flush_clocks` (auto-flush threshold in new sysclks)
-- `ct_tick_clocks` (clock-tick threshold in new sysclks)
+- `idle_duty_clocks` (the idle worker's timed-duty period in new sysclks) and, as the clock's first step, the clock's re-anchor at the new `clkfreq` (the clocks before the change counted at the old rate)
 
 Does NOT re-initialize the card. The card's internal state and register caches are preserved.
 

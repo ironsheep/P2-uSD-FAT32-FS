@@ -754,8 +754,8 @@ PRI workerTestDispatch(workerIdx) | rootStatus
     ' Worker cog dispatcher -- routes to correct test based on test_phase
     '
     ' The driver keeps one working directory per cog id. It puts a stopped cog's directory
-    ' back at the root at the next command any cog sends, or within about a millisecond while
-    ' its worker is idle, so a cog started again on this id before then could begin in the
+    ' back at the root at the next command any cog sends, or within about a second
+    ' (IDLE_WAKE_MS) while its worker is idle, so a cog started again on this id before then could begin in the
     ' directory its previous launch left it in, and a
     ' relative changeDirectory() to a directory name would look for that name inside that
     ' directory. Every worker except test 7's second launch starts by changing to the root, so
@@ -1247,13 +1247,16 @@ PRI t06_StoppedCallerNotRun() | stoppedCog, answers, bExists
     utils.evaluateSubValue(answers, @"answers the worker published for the stopped caller", 1)
     utils.showSubTestResults()
 
-PRI t30_DeathInsideAppend() | appenderCog, bDied, bInFlight, replyResult
+PRI t30_DeathInsideAppend() | appenderCog, bDied, bInFlight, replyResult, tRetry
 ' V stops itself inside its append, between its cog_req write and its tail write, holding the
 ' queue lock (testAppendDie): its slot is in flight with no queue entry. The idle orphan check
-' is held off until a new program has started on V's id, then allowed again; that program's
-' first call, made 5 ms later, is served. Fails if the orphan check is skipped, or checks only
-' the slots of stopped cogs (V's id runs again): the slot stays in flight and every call from
-' the new program is refused E_ASYNC_BUSY.
+' is held off until a new program has started on V's id, then allowed again. The orphan check
+' runs only in the idle worker's timed duties, so that program's first call is refused
+' E_ASYNC_BUSY until the next one: it retries every 10 ms, for at most IDLE_WAKE_MS + 200 ms,
+' and is then served. A refused post makes no append, so the retries do not wake the worker or
+' change the case. Fails if the orphan check is skipped, or checks only the slots of stopped
+' cogs (V's id runs again): the slot stays in flight and every call from the new program is
+' refused E_ASYNC_BUSY.
 
     startActors(1)
     appenderCog := act_cog[0]
@@ -1265,10 +1268,16 @@ PRI t30_DeathInsideAppend() | appenderCog, bDied, bInFlight, replyResult
     bInFlight, _, _ := sd.debugCogSlotState(appenderCog)
     startActor(0, appenderCog)                          ' a new program on V's id
     sd.testOrphanCheckOff(0)
-    pauseMs(5)
-    post(0, ACT_TELL, 0)
-    waitDone(0, WAIT_CALL_MS)
-    replyResult := act_result[0]
+    tRetry := getct()
+    repeat
+        post(0, ACT_TELL, 0)
+        waitDone(0, WAIT_CALL_MS)
+        replyResult := act_result[0]
+        if replyResult <> sd.E_ASYNC_BUSY
+            quit
+        if (getct() - tRetry) >= clkfreq / 1000 * (sd.IDLE_WAKE_MS + 200)
+            quit
+        pauseMs(10)
     utils.startTest(@"A caller that stopped inside its append leaves no stuck slot: a new program on its id is served")
     utils.setCheckCountPerTest(3)
     utils.evaluateSubBool(bDied, @"STAGING: V stopped itself inside its append", true)

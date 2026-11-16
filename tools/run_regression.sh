@@ -364,7 +364,7 @@ while [[ $# -gt 0 ]]; do
             echo "                           crc_validation register speed test_hooks (and format,"
             echo "                           still only with --include-format)"
             echo "                       L1  single-file filesystem: file_write read_write"
-            echo "                           file_ops seek timestamp fatchain directory subdir_ops"
+            echo "                           file_ops seek timestamp clock_start fatchain directory subdir_ops"
             echo "                           dirhandle volume error_handling"
             echo "                       L2  multi-handle, faults and recovery: multihandle"
             echo "                           recovery error_injection guard_limb defrag v180_contract"
@@ -998,7 +998,8 @@ SUITES+=(
     "SD_RT_fifo_tests.spin2:120"
     "SD_RT_multicog_tests.spin2:120"
     "SD_RT_cogcwd_tests.spin2:120"
-    "SD_RT_timestamp_tests.spin2:360"            # ~170 s at 320 MHz, up to ~240 s with retries: several holds and scans of one counter wrap (13.4 s) plus margin
+    "SD_RT_timestamp_tests.spin2:600"            # ~160 s (8 GB) to ~170 s (64 GB) at 320 MHz, up to ~230 s with the wrap-phase retries: the calendar and session tests (35 s), a hold and a scan of more than one counter wrap (13.4 s) and four date requests behind holds (3 s to 32 s)
+    "SD_RT_clock_start_tests.spin2:600"          # ~160 s (8 GB) to ~170 s (64 GB) at 320 MHz, up to ~250 s with the settle retries: restarts that settle across a rollover (7 to 16 s each, one across a 17 s FAT scan, one across a 17 s hold), the two-wrap per-reading check (30 s), 10 s of silence, 20 wake-latency rounds (~26 s) and the contention rounds
     "SD_RT_stress_tests.spin2:120"
     "SD_RT_async_tests.spin2:120"
     "SD_RT_session_tests.spin2:240"              # start, stop, the worker's death and the lock pair's return, about 30 tests that stop and restart the worker
@@ -1093,7 +1094,7 @@ _suite_layer() {   # _suite_layer <suite basename> -> L0..L4, or empty when outs
         SD_RT_register_tests|SD_RT_speed_tests|SD_RT_format_tests|SD_RT_test_hooks_tests)
             echo "L0" ;;
         SD_RT_file_write_tests|SD_RT_read_write_tests|SD_RT_file_ops_tests|SD_RT_seek_tests|\
-        SD_RT_timestamp_tests|SD_RT_fatchain_tests|SD_RT_directory_tests|SD_RT_subdir_ops_tests|\
+        SD_RT_timestamp_tests|SD_RT_clock_start_tests|SD_RT_fatchain_tests|SD_RT_directory_tests|SD_RT_subdir_ops_tests|\
         SD_RT_dirhandle_tests|SD_RT_volume_tests|SD_RT_error_handling_tests)
             echo "L1" ;;
         SD_RT_multihandle_tests|SD_RT_recovery_tests|SD_RT_error_injection_tests|\

@@ -926,8 +926,9 @@ PRI runTest14_StoppedOwnerEndsOp() | hOrphan, hReuse, hMain, status, bytesMain, 
 ' An async operation whose owner stops uncollected ends with its owner (the state the driver
 ' keeps for a caller cog ends when that cog stops). A helper starts an async read, the worker
 ' finishes it, and the helper is stopped without collecting. Then:
-'   - within 50 ms of the cogstop the driver has released the stopped helper's slot (it
-'     reads idle: no request in flight, no async operation);
+'   - within about a second (IDLE_WAKE_MS) of the cogstop, with no driver call made meanwhile,
+'     the driver has released the stopped helper's slot (it reads idle: no request in flight,
+'     no async operation): this is the one test of the idle worker's timed sweep;
 '   - a helper started again on the same explicit cog id is not the owner: its getResult()
 '     is E_NO_ASYNC_OP, and its blocking read works;
 '   - this cog's own startReadHandle() is not refused, and its result is its own;
@@ -950,7 +951,7 @@ PRI runTest14_StoppedOwnerEndsOp() | hOrphan, hReuse, hMain, status, bytesMain, 
     ' The first orphan, then a helper on the same id
     status := orphanAsyncOp(hOrphan)
     utils.evaluateSubValue(orphan_start, @"stopped helper had started its async read", sd.PENDING)
-    utils.evaluateSubBool(status, @"stopped helper's slot reads idle within 50 ms", true)
+    utils.evaluateSubBool(status, @"stopped helper's slot reads idle within about a second (IDLE_WAKE_MS)", true)
     reused_collect := -99
     reused_read := -99
     helper_status := STATUS_RUNNING
@@ -989,11 +990,13 @@ PRI runTest14_StoppedOwnerEndsOp() | hOrphan, hReuse, hMain, status, bytesMain, 
 PRI orphanAsyncOp(handle) : bIdle | deadline, bInFlight, bAsync, cmd
 ' Have a helper start an async read through handle, wait for the worker to finish it, and
 ' stop the helper without collecting. orphan_start records what the start returned. Then
-' wait at most 50 ms for the driver to release the stopped helper's slot.
+' wait at most IDLE_WAKE_MS + 200 ms for the driver to release the stopped helper's slot: the
+' idle worker sweeps in its timed duties, at most IDLE_WAKE_MS after the last time it ran, and
+' no call is made meanwhile to wake it into the dispatch sweep.
 '
 ' @param handle - Read handle for the helper's operation
 ' @returns bIdle - TRUE when the stopped helper's slot read idle (no request in flight, no
-'                  async operation) within 50 ms of the cogstop
+'                  async operation) within IDLE_WAKE_MS + 200 ms of the cogstop
 ' @local deadline - GETMS() value after which a wait gives up
 ' @local bInFlight - The helper's slot: request queued or running
 ' @local bAsync - The helper's slot: async operation outstanding
@@ -1014,8 +1017,8 @@ PRI orphanAsyncOp(handle) : bIdle | deadline, bInFlight, bAsync, cmd
             if not bInFlight or GETMS() - deadline > 0
                 quit
         cogstop(helper_cogid)
-        deadline := GETMS() + 50
-        repeat                                                              ' the driver releases a stopped cog's state within about a millisecond of idle
+        deadline := GETMS() + sd.IDLE_WAKE_MS + 200
+        repeat                                                              ' the idle worker releases a stopped cog's state within about IDLE_WAKE_MS
             bInFlight, bAsync, cmd := sd.debugCogSlotState(helper_cogid)
             bIdle := not bInFlight and not bAsync
             if bIdle or GETMS() - deadline > 0
@@ -1249,8 +1252,9 @@ PRI t02_AtMostOnce() | openHandle, len, actorCog, first, second, fast2, inRingNo
 PRI t03_BusyInEveryPhase() | openHandle, len, actorCog, rq, fq, sq, rs, fs, ss, ru, fu, su, gotQ, gotU
 ' The owner of an async operation is refused E_ASYNC_BUSY promptly in each phase -- queued
 ' (behind H0's hold), in service (A's own hold) and answered but uncollected -- while another
-' cog's blocking call completes. The uncollected phase is read after the idle worker has
-' swept for 5 ms. Fails if postRequest() skips its own-slot busy checks: the owner is
+' cog's blocking call completes. The uncollected phase is read after the suite's own call has
+' woken the worker into its dispatch sweep (a dispatch runs the sweep before it takes its
+' entry, so exactly one sweep runs between A's answer and A's refusals). Fails if postRequest() skips its own-slot busy checks: the owner is
 ' accepted. Fails if the sweep clears cog_async of a running cog: in the uncollected phase
 ' the owner's call is accepted.
 
@@ -1290,12 +1294,11 @@ PRI t03_BusyInEveryPhase() | openHandle, len, actorCog, rq, fq, sq, rs, fs, ss, 
     post(1, ACT_READ_ASYNC, openHandle, @asyncBuf, len)
     waitDone(1, WAIT_CALL_MS)
     waitAnswered(actorCog, WAIT_QUEUE_MS)
-    pauseMs(5)                                          ' the idle worker sweeps about once a millisecond
+    su := sd.tellHandle(BAD_HANDLE)                     ' a worker command: its dispatch runs the sweep before its pop, so exactly one sweep has run between A's answer and A's refusals
     post(1, ACT_TELL, 0, 0, 0)
     waitDone(1, WAIT_CALL_MS)
     ru := act_result[1]
     fu := (act_t1[1] - act_t0[1]) < clkfreq / 1000
-    su := sd.tellHandle(BAD_HANDLE)
     post(1, ACT_COLLECT, 0, 0, 0)
     waitDone(1, WAIT_CALL_MS)
     gotU := act_result[1]
@@ -1320,8 +1323,8 @@ PRI t27_RefusalsKeepResult() | openHandle, bAllBusy, idx
 ' A's async read of REFUSE_BYTES (sixteen sectors). While it is queued behind H0's hold, while
 ' it is in service and once it is answered and uncollected, readHandle(), fileSizeHandle() and
 ' readSectorsRaw() from A are each refused E_ASYNC_BUSY; getResult() then returns the full
-' count and the buffer holds the file's bytes. The uncollected phase is read after the idle
-' worker has swept for 5 ms. Fails if a refusal writes cog_result: getResult() returns
+' count and the buffer holds the file's bytes. The uncollected phase is read after the actor
+' has waited IDLE_WAKE_MS + 200 ms, so at least one idle sweep has run. Fails if a refusal writes cog_result: getResult() returns
 ' E_ASYNC_BUSY. Fails if the sweep clears cog_async of a running cog: the uncollected refusals
 ' are accepted and getResult() returns E_NO_ASYNC_OP.
 
@@ -1510,7 +1513,8 @@ PRI writeOwnerFiles() : bOk | idx, pPath, len, createdHandle
 PRI actorRefusals(idx) : startResult | handle, pBuf, readCount, me, pq, t0, bInFlight
 ' The refused-calls sequence on its own cog: start the async read (queued behind a hold), make
 ' the three calls; wait until the read is being served and make them again; wait until it is
-' answered, let the idle worker sweep for 5 ms, and make them a third time; then collect it.
+' answered, wait IDLE_WAKE_MS + 200 ms so that at least one idle sweep has run, and make them a
+' third time; then collect it.
 ' The calls' results go to refuse_res, the collected count to act_aux.
 '
 ' @param idx - The caller's slot (p0 the handle, p1 the buffer, p2 the count)
@@ -1538,7 +1542,7 @@ PRI actorRefusals(idx) : startResult | handle, pBuf, readCount, me, pq, t0, bInF
         bInFlight, _, _ := sd.debugCogSlotState(me)
         if not bInFlight or (getct() - t0) >= clkfreq / 1000 * WAIT_CALL_MS
             quit
-    pauseMs(5)                                          ' the idle worker sweeps about once a millisecond
+    pauseMs(sd.IDLE_WAKE_MS + 200)                      ' the owner is the only cog in this step and every call it could make is refused before its append: only the idle worker's timed sweep can run meanwhile
     refuseThree(handle, 6)
     act_aux[idx] := sd.getResult()
 

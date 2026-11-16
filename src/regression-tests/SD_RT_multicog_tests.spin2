@@ -112,7 +112,8 @@ CON
      ' Bounds and holds, in ms
      WAIT_CALL_MS       = 3_000                 ' a call that must return
      WAIT_QUEUE_MS      = 500                   ' a post that must reach the queue
-     WAIT_GATE_MS       = 2_000                 ' a caller's wait for its start condition
+     WAIT_GATE_MS       = 2_000                 ' a caller's wait for its start condition: at least IDLE_WAKE_MS + 500, so a gate on the idle orphan check's pause (T33) is reached
+     IDLE_HELD_WAIT_MS  = 100                   ' the sleeping worker takes the idle hold within this
      QUEUE_HOLD_MS      = 300                   ' a hold the callers queue behind
      HAMMER_MS          = 5_000                 ' longest a hammering caller runs
      WRAP_ROUNDS        = 10                    ' FIFO rounds of six appends: the ring of eight wraps many times
@@ -283,7 +284,7 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, gapMs, overruns
+PRI runSuiteBody() | status
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
@@ -304,15 +305,6 @@ PRI runSuiteBody() | status, gapMs, overruns
     utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
     utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
     utils.showSubTestResults()
-    ' The longest interval is read after stop(), so it covers every session the suite ran.
-    gapMs := sd.debugClockMaxGapMs()
-    overruns := sd.debugClockGapOverruns()
-    utils.startTest(@"The clock was counted at least every 2.5 s, and its count advanced, in every session this suite ran")
-    utils.setCheckCountPerTest(3)
-    utils.evaluateSubBool(gapMs < sd.CLOCK_GAP_LIMIT_MS, @"longest interval below CLOCK_GAP_LIMIT_MS", true)
-    utils.evaluateSubBool(gapMs > 0, @"longest interval above zero (the counter accumulated)", true)
-    utils.evaluateSubValue(overruns, @"intervals of half a counter wrap or more", 0)
-    utils.showSubTestResults()
     suite_done := 1
 
 PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, singleReads, handle, got, freeBefore, freeAfter, pairLq, pairLa
@@ -325,10 +317,6 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, single
     debug(" ")
     debug("  Testing singleton pattern, concurrent access,")
     debug("  and the driver's arrival queue with ", udec_(NUM_WORKER_COGS), " worker cogs")
-
-    ' The interval counters accumulate across sessions and are zeroed only here. No worker
-    ' runs yet, so nothing is counting while they are zeroed.
-    sd.debugClockGapReset()
 
     ' Initialize worker status
     repeat idx from 0 to NUM_WORKER_COGS - 1
@@ -1656,11 +1644,12 @@ PRI t01_FifoOrder() | bAnswered, bOrder
     utils.showSubTestResults()
     showServiceLogUnless(bOrder)
 
-PRI t17_RingKeepsEntries() | pass, bAnswered, bOrder, bWrap, pq, tail, idx, entryCount, bEntries, bAll, bServed
+PRI t17_RingKeepsEntries() | pass, bAnswered, bOrder, bWrap, pq, tail, idx, entryCount, bEntries, bAll, bServed, bHeld
 ' The ring of eight places keeps every entry. Ten rounds of the FIFO test (six appends each)
 ' wrap it many times, each round served in order. Then, with the worker held idle
-' (testIdleHoldMs), all six callers queue at once: the ring holds the six entries in arrival
-' order, and they are served in that order. Fails if the ring index is masked with & 3: the
+' (testIdleHoldMs, which wakes the sleeping worker into the hold; the test waits for
+' TF_IDLE_HELD before its first append), all six callers queue at once: the ring holds the six
+' entries in arrival order, and they are served in that order. Fails if the ring index is masked with & 3: the
 ' fifth append lands on the first's place, entries are lost, and a caller is never served or
 ' is served out of order.
 
@@ -1674,8 +1663,8 @@ PRI t17_RingKeepsEntries() | pass, bAnswered, bOrder, bWrap, pq, tail, idx, entr
 
     sd.testFlagsClear()
     pq := sd.workerQueue()
-    sd.testIdleHoldMs(300)
-    pauseMs(2)                                          ' the worker is inside its idle hold
+    sd.testIdleHoldMs(300)                              ' wakes the sleeping worker; it takes the hold at its next pass, before its queue test
+    bHeld := waitLong(sd.testFlagAddr(sd.TF_IDLE_HELD), 1, IDLE_HELD_WAIT_MS)       ' the worker is held in its idle loop: every append from here is queued, not served
     tail := LONG[pq][1]
     sd.startTestHold(0)
     tail := (tail + 1) & 7
@@ -1702,8 +1691,9 @@ PRI t17_RingKeepsEntries() | pass, bAnswered, bOrder, bWrap, pq, tail, idx, entr
         if svc_log[1 + idx] <> act_cog[ACTOR_COUNT - 1 - idx]
             bServed := false
     utils.startTest(@"The ring keeps every entry: ten FIFO rounds wrap it, and six callers queued at once are served in order")
-    utils.setCheckCountPerTest(4)
+    utils.setCheckCountPerTest(5)
     utils.evaluateSubBool(bWrap, @"ten rounds of six appends, each answered and served in order", true)
+    utils.evaluateSubBool(bHeld, @"STAGING: the worker is held in its idle loop", true)
     utils.evaluateSubBool(bEntries, @"six entries queued during the idle hold, in arrival order", true)
     utils.evaluateSubBool(bAll, @"every caller's call was answered (E_INVALID_HANDLE)", true)
     utils.evaluateSubBool(bServed, @"the six served in arrival order", true)

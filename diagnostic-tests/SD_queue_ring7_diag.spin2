@@ -62,6 +62,7 @@ CON
      WORKER_COG         = 1
 
      IDLE_HOLD_MS       = 300                   ' how long the worker is held idle while the seven queue
+     IDLE_HELD_WAIT_MS  = 100                   ' the sleeping worker takes the idle hold within this
      WAIT_CALL_MS       = 3_000                 ' a call that must return
      WAIT_QUEUE_MS      = 500                   ' an append that must reach the tail
 
@@ -86,7 +87,7 @@ caller_cog      LONG    -1[CALLER_COUNT]
 q_entries       LONG    0[8]
 svc_log         LONG    0[sd.SERVICE_LOG_LEN]
 
-PUB go() | status, idx, pq, tail, entryCount, bEntries, bAll, bServed, bLaunched, bWorker, workerId
+PUB go() | status, idx, pq, tail, entryCount, bEntries, bAll, bServed, bLaunched, bWorker, workerId, bHeld
 
     debug(" ")
     debug("==============================================")
@@ -111,8 +112,8 @@ PUB go() | status, idx, pq, tail, entryCount, bEntries, bAll, bServed, bLaunched
 
     sd.testFlagsClear()
     pq := sd.workerQueue()
-    sd.testIdleHoldMs(IDLE_HOLD_MS)
-    pauseMs(2)                                          ' the worker is inside its idle hold
+    sd.testIdleHoldMs(IDLE_HOLD_MS)                     ' wakes the sleeping worker; it takes the hold at its next pass, before its queue test
+    bHeld := waitLong(sd.testFlagAddr(sd.TF_IDLE_HELD), 1, IDLE_HELD_WAIT_MS)   ' the worker is held in its idle loop: every append from here is queued, not served
     tail := LONG[pq][1]
     sd.startTestHold(0)                                 ' cog 0's own request, async so cog 0 can go on
     tail := (tail + 1) & 7
@@ -134,8 +135,9 @@ PUB go() | status, idx, pq, tail, entryCount, bEntries, bAll, bServed, bLaunched
     bServed := orderIs(@svc_log, entryCount)
 
     utils.startTest(@"Seven callers queued at once are held in the ring and served in arrival order")
-    utils.setCheckCountPerTest(5)
+    utils.setCheckCountPerTest(6)
     utils.evaluateSubBool(bWorker and bLaunched, @"STAGING: the worker on cog 1 and six callers on cogs 2-7", true)
+    utils.evaluateSubBool(bHeld, @"STAGING: the worker is held in its idle loop", true)
     utils.evaluateSubBool(bEntries, @"the ring holds cog 0, then cogs 7 down to 2", true)
     utils.evaluateSubBool(bAll, @"every caller's call was answered (E_INVALID_HANDLE)", true)
     utils.evaluateSubBool(bServed, @"the service log reads cog 0, then cogs 7 down to 2", true)

@@ -1,0 +1,1122 @@
+'' =================================================================================================
+''
+''   File....... SD_e3_worker_start_probe.spin2
+''   Purpose.... Measure the driver's clock with its worker started in the idle group of four
+''               cogs (4-7), after that group has missed counter rollovers (erratum E3): that the
+''               worker really starts with a stale upper counter long, that the clock settles at
+''               the group's first rollover with the shift the start measured, and that the clock
+''               stays exact across the settle and across later rollovers with the worker asleep
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''
+'' =================================================================================================
+''
+''     cd tools && ./run_test.sh ../diagnostic-tests/SD_e3_worker_start_probe.spin2 -t 420
+''
+'' Build it plain: no -D RT_WATCH and no -D RT_MEM_WATCH, which would start a helper cog of their
+'' own in cogs 4-7. Build: SD_INCLUDE_ALL, SD_INCLUDE_TEST_HOOKS (the hold, the scan and the clock
+'' getters) and SD_INCLUDE_STACK_CHECK. It needs a card: the scan reads the FAT.
+''
+'' THE ERRATUM (P2KB p2kbPasm2Getct). The counter is 64 bits and its lower long wraps (a
+'' "rollover") every 2^32 clocks: 13.42 s at 320 MHz. In a cog whose group of four (cogs 0-3 or
+'' 4-7) had no running cog at a rollover, GETCT WC reads an upper long behind by one per missed
+'' rollover, until the group runs through its next rollover. The lower long is never affected.
+'' The driver's clock is an anchor on the worker's 64-bit counter, so a worker that starts with a
+'' stale upper long is a start the clock must correct: start() passes its own reading, the worker
+'' takes the larger of that and its own, and the first reading whose upper long has changed
+'' settles the clock, adding the measured shift to the start's frame.
+''
+'' THE LAYOUTS (the order they run in is a, b, c, e, d). Cog 0 observes, cog 1 runs the probe body,
+'' cog 2 holds the worker, cog 3 is an idle stub, so group 0-3 is full and the worker lands in
+'' group 4-7, which has no running cog:
+''   a  The probe body calls start(), mount() and setDate(). The worker is stale, the starter
+''      (cog 1, in group 0-3, which cog 0 keeps running at every rollover) is true: the expected
+''      case. 40 s idle.
+''   b  A helper cog started in cogs 4-7 calls start(), mount() and setDate() at once, so the
+''      starter and the worker are both stale: the settle path measures the shift. 40 s idle.
+''   c  As b, with a CMD_TEST_HOLD of one rollover period and 3 s posted at once, so one command
+''      spans the settle rollover.
+''   e  As b, with CMD_TEST_LONG_SCAN of the same length posted at once instead of the hold, so
+''      card commands with their R1 and token deadlines armed run across the group's closing
+''      rollover. The scan must not return E_TIMEOUT (its own GETMS() length may end it early at
+''      the rollover, which is not a failure).
+''   d  The control: the stub is stopped, so the worker lands in group 0-3. 40 s idle.
+'' Layout a waits until the counter has rolled over twice since reset, then until the lower long
+'' reads START_LO_MIN_MS to START_LO_MAX_MS past a rollover. The other layouts in group 4-7 wait
+'' for one rollover after the previous worker was stopped, with the same lower-long window, so
+'' the group has missed exactly that rollover and the start has time to finish before the next.
+''
+'' WHAT IS READ, AND HOW IT PROVES THE SETUP. The probe body (cog 1) reads the true counter with
+'' ct64-style reads before and after the start (they must agree on the upper long, or a rollover
+'' fell inside the start and the lag is undefined). After the start, debugClockBase() gives
+'' tb_hi0, the worker's raw upper long at its start, and tb_hi, the start's estimate of the true
+'' upper long. The LAG is the true upper long minus tb_hi0, in whole rollovers:
+''   - lag >= 1 proves the worker started stale (E3 reproduced); lag 0 means the run proves
+''     nothing about E3, and the line says so;
+''   - in layout a the estimate equals the true value (the starter was true); in b, c and e it
+''     equals tb_hi0 (both stale), which is the layout's own proof of which cog read what;
+''   - the lag is compared with the rollovers the group sat idle across (the true upper long at
+''     the previous stop() against the start's); in layout a, where the group is idle since
+''     reset, it must be at least 2;
+''   - cogs 4-7 are counted running at the start and at the end: exactly one, the worker.
+'' After settle, debugClockSettle() gives the shift (0 in a and d, the lag in b, c and e) and the
+'' settle reading's lower long (within one wait slice after the rollover in a, b and d; in c and
+'' e inside the hold or scan, or within IDLE_WAKE_MS + 200 ms after it). This cog polls
+'' debugClockBase() every millisecond and reports when it first saw the clock settled, against
+'' the rollover it saw.
+''
+'' THE CLOCK AGAINST THE COUNT. Every wait is counted in GETCT() slices on cog 1, never waitms()
+'' or getms(). The count starts at the lower long the starter took just before setDate(), so
+'' the anchor and the count share an instant. The clock (debugClockState(), computed on cog 1) is
+'' compared with the count 1 s after the start (before settle), 200 ms after every rollover this
+'' cog sees, and at the end: each within 2 s. The lines also carry the worker's wake count
+'' (debugWorkerWakes(), about one per second while it sleeps) and debugClockStaleSeen() (readings
+'' after settle that found the raw upper long behind the carried one).
+''
+'' VERDICTS. Each line reads CONFIRMED, REFUTED or NOT RUN, with the raw readings above it. The
+'' scored tests say only that each measurement was valid (the starter returned its results, the
+'' worker landed in the layout's group with nothing else in cogs 4-7, no rollover fell inside the
+'' start, the wait or the hold completed).
+''
+'' RUN TIME, AT 320 MHz (one rollover period is 13.42 s). The first start waits to 28 s after
+'' reset; a and d run 40 s each, b 40 s, c and e about 20 s each, and each restart waits up to
+'' about 15 s for its start point; about 270 s. A scan pass over a large card can outlast the
+'' scan's length; the wait for it is bounded at SCAN_SLACK_MS past it. Use -t 420.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' Per-cog debug-INTERRUPT enable, one bit per cog. The printing cogs are the observer
+     ' (cog 0) and the probe body (cog 1). The holder, the stub, the starter and the driver's
+     ' worker never print and are not in the mask.
+     DEBUG_COGS      = %0000_0011
+
+     ' SD card pin assignments
+     ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
+     ' to use the external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+#else
+     SD_CS   = 60
+     SD_MOSI = 59
+     SD_MISO = 58
+     SD_SCK  = 61
+#endif
+
+     SUITE_STACK_LONGS  = 1024
+     CALLER_STACK_LONGS = 512                   ' the holder's and the starter's stacks
+     STUB_STACK_LONGS   = 32                    ' the stub makes no call
+
+     HOLDER_COG         = 2                     ' the holder occupies the worker's usual cog
+     STUB_COG           = 3
+     STARTER_COG        = 4                     ' the helper that calls start() in layouts b, c and e
+     FIRST_COG_OF_GROUP_B = 4                   ' cogs 4-7 are the second group of four
+     LAST_COG           = 7
+
+     ' The layouts, in the order of the specification
+     L_A                = 0
+     L_B                = 1
+     L_C                = 2
+     L_D                = 3
+     L_E                = 4
+     LAYOUTS            = 5
+
+     ' What a layout does after the start
+     W_IDLE             = 0                     ' 40 s of nothing
+     W_HOLD             = 1                     ' a CMD_TEST_HOLD of one rollover period and 3 s
+     W_SCAN             = 2                     ' a CMD_TEST_LONG_SCAN of the same length
+
+     H0_IDLE            = 0
+     H0_HOLD            = 1
+     H0_SCAN            = 2
+     H0_QUIT            = 3
+
+     ' Verdict codes
+     R_NOT_RUN          = 0
+     R_CONFIRMED        = 1
+     R_REFUTED          = 2
+
+     ' Phase shape
+     SETUP_MIN_WRAPS    = 2                     ' rollovers before the first start (more than 30 s at 320 MHz is 2.2)
+     START_LO_MIN_MS    = 1_500                 ' a start is made when the lower long reads this long past a rollover, at least
+     START_LO_MAX_MS    = 5_000                 ' and at most this long
+     START_WAIT_MS      = 60_000                ' the wait for a start point gives up after this long
+     IDLE_WAIT_MS       = 40_000                ' the idle layouts' wait
+     HOLD_EXTRA_MS      = 3_000                 ' the hold and the scan are one rollover period and this long
+     AFTER_HOLD_MS      = 3_000                 ' the clock is read this long after the hold or scan
+     HOLD_SLACK_MS      = 10_000                ' the wait for a hold past its length
+     SCAN_SLACK_MS      = 60_000                ' the wait for a scan past its length (one pass can outlast it)
+     STARTER_WAIT_MS    = 12_000                ' the helper's start(), mount() and setDate()
+     STOP_WAIT_MS       = 2_000                 ' the wait for a stopped cog to read stopped
+     HELPER_WAIT_MS     = 1_000
+     SAMPLE_DELAY_MS    = 200                   ' the clock is read this long after a rollover
+     PRE_SETTLE_MS      = 1_000                 ' and this long after the start, before the settle
+     CLOCK_TOLERANCE_MS = 2_000
+     WAKE_SLACK         = 4                     ' the worker's wake count may exceed 2 per second by this much
+     SETTLE_AFTER_MS    = 200                   ' c and e: the settle is seen within IDLE_WAKE_MS and this long after the hold
+     MAX_ROLLS          = 6
+     MAX_SAMPLES        = 12
+
+     MS_PER_SECOND      = 1000
+     US_PER_SECOND      = 1_000_000
+     US_PER_MS          = 1000
+     SECONDS_PER_HOUR   = 3600
+     SECONDS_PER_DAY    = 86_400
+     CLOCK_SET_HOUR     = 10                    ' the hour each layout sets the clock to
+
+#pragma exportdef SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+
+DAT
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
+' memory, not ours: the sentinel is written one long past the end of the stack.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+    stub_stack      LONG    0[STUB_STACK_LONGS]
+    stub_id         LONG    -1
+
+' The holder (index 0) and the starter (index 1) stacks are laid out by prepWorkerStacks(): each
+' stack, then its guard long.
+    caller_stacks   LONG    0[2 * (CALLER_STACK_LONGS + 1)]
+
+' The holder posts each hold or scan as its own async request and collects it at once, stamping
+' the instant it ended
+    h0_cog          LONG    -1
+    h0_cmd          LONG    H0_IDLE
+    h0_arg          LONG    0
+    h0_posted       LONG    0
+    h0_post_status  LONG    0
+    h0_done         LONG    0
+    h0_result       LONG    0
+    h0_end_ct       LONG    0
+
+' The starter's results: whichever cog calls start(), mount() and setDate()
+    s_done          LONG    0
+    s_worker        LONG    -1
+    s_mount         LONG    0
+    s_set           LONG    0
+    s_ct            LONG    0                   ' GETCT() just before setDate(): the count's zero
+
+' This cog's stopwatch: whole milliseconds counted in GETCT() slices since swStart()
+    sw_tb           LONG    0
+    sw_ms           LONG    0
+
+' The reference readings of the true counter (cog 1, group 0-3), around the start
+    ref_pre_lo      LONG    0
+    ref_pre_hi      LONG    0
+    ref_post_lo     LONG    0
+    ref_post_hi     LONG    0
+
+' The upper long of the counter when the previous worker was stopped, read before and after stop()
+    empty_hi_before LONG    0
+    empty_hi_after  LONG    0
+
+' The monitor's state for the layout being measured
+    mon_prev_lo     LONG    0
+    mon_last_ms     LONG    0
+    mon_roll_n      LONG    0                   ' rollovers this cog saw
+    mon_roll_ms     LONG    0[MAX_ROLLS]        ' the stopwatch at each
+    mon_roll_post   LONG    0[MAX_ROLLS]        ' 1 when the clock had been seen settled before it
+    mon_sample_due  LONG    -1                  ' the stopwatch reading the next clock sample is due at, or -1
+    smp_n           LONG    0
+    smp_ms          LONG    0[MAX_SAMPLES]
+    smp_off_us      LONG    0[MAX_SAMPLES]     ' the clock's advance minus the count
+    smp_post        LONG    0[MAX_SAMPLES]     ' 1 when the clock had been seen settled
+    settle_seen_ms  LONG    -1                  ' the stopwatch when this cog first read the clock settled, or -1
+    settle_seen_roll LONG   0                   ' rollovers this cog had seen by then
+    hold_seen_ms    LONG    -1                  ' the stopwatch when this cog first saw the hold or scan collected, or -1
+    set_day         LONG    0                   ' the day number the layout set the clock to
+    cog_map_text    BYTE    0[LAST_COG + 2]     ' one character per cog, then the terminator
+
+' One entry per layout
+    r_ran           LONG    0[LAYOUTS]          ' the layout reached its wait
+    r_start_ok      LONG    0[LAYOUTS]          ' the starter returned a cog, mount() SUCCESS and setDate() SUCCESS in time
+    r_group_ok      LONG    0[LAYOUTS]          ' the worker is in the layout's group and (group 4-7) alone there, at the start and at the end
+    r_read_ok       LONG    0[LAYOUTS]          ' no rollover fell inside the start, and the clock was read before settle
+    r_wait_ok       LONG    0[LAYOUTS]          ' the wait ran to its end; a hold or scan was posted, taken and collected
+    r_cog           LONG    0[LAYOUTS]
+    r_ref_hi        LONG    0[LAYOUTS]          ' the true upper long at the start
+    r_hi0           LONG    0[LAYOUTS]          ' the worker's raw upper long at its start
+    r_tbhi          LONG    0[LAYOUTS]          ' the start's estimate of the true upper long
+    r_lag           LONG    0[LAYOUTS]
+    r_exp_min       LONG    0[LAYOUTS]          ' the rollovers the group sat idle across, least
+    r_exp_max       LONG    0[LAYOUTS]          ' ... and most
+    r_shift         LONG    0[LAYOUTS]
+    r_settle_lo     LONG    0[LAYOUTS]
+    r_settled       LONG    0[LAYOUTS]
+    r_wakes         LONG    0[LAYOUTS]
+    r_secs          LONG    0[LAYOUTS]
+    r_stale         LONG    0[LAYOUTS]
+    r_rolls         LONG    0[LAYOUTS]
+    r_post_rolls    LONG    0[LAYOUTS]          ' rollovers crossed after the clock was seen settled
+    r_final_off_us  LONG    0[LAYOUTS]
+    r_max_off_us    LONG    0[LAYOUTS]          ' the largest |offset| over every sample
+    r_max_post_us   LONG    0[LAYOUTS]          ' ... over the samples after the settle was seen
+    r_post_samples  LONG    0[LAYOUTS]
+    r_scan_result   LONG    0[LAYOUTS]
+    r_scan_passes   LONG    0[LAYOUTS]
+    v_group         LONG    0[LAYOUTS]
+    v_e3            LONG    0[LAYOUTS]
+    v_lag           LONG    0[LAYOUTS]
+    v_frame         LONG    0[LAYOUTS]
+    v_shift         LONG    0[LAYOUTS]
+    v_settle        LONG    0[LAYOUTS]
+    v_exact         LONG    0[LAYOUTS]
+    v_across        LONG    0[LAYOUTS]
+    v_asleep        LONG    0[LAYOUTS]
+    v_scan          LONG    0[LAYOUTS]
+
+PUB go() | suiteCog
+'' Entry point. Cog 0 launches the probe on cog 1 through the cog-map guard, watches it,
+'' reports, and emits END_SESSION. It touches no SD hardware.
+''
+'' @local suiteCog - The cog the probe body was launched on
+
+    utils.prepWorkerStacks(@caller_stacks, 2, CALLER_STACK_LONGS)
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+
+    utils.reportWorkerStacks(@caller_stacks, 2, CALLER_STACK_LONGS)
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody() | status
+' Runs on the launched cog. The done flag is set here so that an early return from the probe
+' still tells the observer it finished. Every cog the probe started is stopped before it.
+'
+' @local status - unmount()'s result
+
+    runProbe()
+    status := sd.unmount()
+    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.showSubTestResults()
+    stopHolder()
+    stopStub()
+    suite_done := 1
+
+PRI runProbe() | bOk
+' Occupy group 0-3, run layouts a, b, c and e with the worker in group 4-7, then free cog 3 and
+' run layout d with the worker in group 0-3, and print the summary.
+'
+' @local bOk - The cogs were launched and cogs 4-7 read stopped
+
+    debug(" ")
+    debug("==============================================")
+    debug("  E3 worker-start probe - the driver's clock with its worker started in cogs 4-7")
+    debug("==============================================")
+    debug("  clkfreq ", udec_(clkfreq), " Hz; one rollover of the lower long is ", udec_(wrapMs()), " ms")
+
+    if utils.cogFreeForLaunch(HOLDER_COG, @"holder (occupies group 0-3)")
+        h0_cmd := H0_IDLE
+        h0_cog := cogspin(HOLDER_COG, holderMain(), utils.workerStack(@caller_stacks, 0, CALLER_STACK_LONGS))
+    if utils.cogFreeForLaunch(STUB_COG, @"idle stub (occupies group 0-3)")
+        stub_id := cogspin(STUB_COG, idleStub(), @stub_stack)
+    bOk := h0_cog == HOLDER_COG AND stub_id == STUB_COG AND groupBRunning(FIRST_COG_OF_GROUP_B) == 0
+    printCogMap(@"with group 0-3 occupied")
+    ifnot utils.requireSetup(bOk, @"SETUP: the holder and the stub hold cogs 2 and 3 and cogs 4-7 are stopped")
+        printSummary()
+        return
+
+    empty_hi_before := 0
+    empty_hi_after := 0
+    runLayout(L_A)
+    runLayout(L_B)
+    runLayout(L_C)
+    runLayout(L_E)
+    runLayout(L_D)
+    printSummary()
+
+PRI runLayout(id) | bOk
+' One layout from its start point to its verdicts. A layout whose setup fails says so and the
+' rest go on.
+'
+' @param id - L_A .. L_E
+' @local bOk - A step succeeded
+
+    debug(" ")
+    debug("--- LAYOUT ", zstr_(layoutName(id)), ": ", zstr_(layoutText(id)), " ---")
+    if id == L_D
+        stopStub()
+        waitCogStopped(STUB_COG, STOP_WAIT_MS)
+    bOk := prepareStart(id)
+    if bOk
+        startLayout(id)
+        readStart(id)
+        if r_start_ok[id]
+            measureLayout(id)
+            judgeLayout(id)
+        else
+            debug("  the start did not complete: this layout's verdicts are NOT RUN")
+        scoreLayout(id)
+    endLayout(id)
+
+PRI prepareStart(id) : bOk | sinceHi, minWraps
+' Wait for the layout's start point and check that cogs 4-7 are stopped where the layout needs
+' that.
+'
+' @param id - The layout
+' @returns bOk - TRUE when the start may be made
+' @local sinceHi - The upper long the group's idle rollovers are counted from
+' @local minWraps - How many rollovers the group must have sat idle across
+
+    sinceHi := empty_hi_after
+    minWraps := 1
+    if id == L_A
+        sinceHi := 0
+        minWraps := SETUP_MIN_WRAPS
+    elseif id == L_D
+        minWraps := 0
+    bOk := waitStartPoint(sinceHi, minWraps)
+    ifnot utils.requireSetup(bOk, @"SETUP: the start point was reached")
+        return FALSE
+    if id <> L_D
+        bOk := groupBRunning(FIRST_COG_OF_GROUP_B) == 0
+        ifnot utils.requireSetup(bOk, @"SETUP: cogs 4-7 are stopped before the start")
+
+PRI waitStartPoint(sinceHi, minWraps) : bOk | tb, count, clkMs, lo, hi
+' Wait, in one-millisecond GETCT() slices for at most START_WAIT_MS, until the true upper long is
+' at least minWraps past sinceHi and the lower long reads START_LO_MIN_MS to START_LO_MAX_MS: a
+' start there has the group's missed rollovers behind it and the next one far enough ahead.
+'
+' @param sinceHi - The upper long the idle rollovers are counted from
+' @param minWraps - The rollovers the group must have sat idle across
+' @returns bOk - TRUE when the point was reached
+' @local tb - GETCT() at the start of the slice being counted
+' @local count - Slices counted
+' @local clkMs - Clocks in one millisecond
+' @local lo - The reference reading, lower long
+' @local hi - ... and upper long
+
+    bOk := FALSE
+    clkMs := clkfreq / 1000
+    tb := GETCT()
+    repeat while count < START_WAIT_MS
+        if (GETCT() - tb) +>= clkMs
+            tb += clkMs
+            count++
+            lo, hi := readPair()
+            if hi - sinceHi >= minWraps AND lo +>= clkMs * START_LO_MIN_MS AND lo +<= clkMs * START_LO_MAX_MS
+                bOk := TRUE
+                quit
+    debug("  start point ", zstr_(bOk ? @"reached" : @"NOT reached"), " after ", udec_(count), " ms: upper long ", udec_(hi), ", lower long ", udec_(lo), " (", udec_(lo +/ clkMs), " ms past a rollover)")
+
+PRI startLayout(id) | tb, count, clkMs
+' Take the reference reading, have the layout's starter call start(), mount() and setDate(), and
+' take the reference again. The group 4-7 layouts that start from a helper cog launch it in cog 4.
+'
+' @param id - The layout
+' @local tb - GETCT() at the start of the slice being counted
+' @local count - Slices counted
+' @local clkMs - Clocks in one millisecond
+
+    h0_done := 0
+    s_done := 0
+    s_worker := -1
+    s_mount := -999
+    s_set := -999
+    s_ct := 0
+    ref_pre_lo, ref_pre_hi := readPair()
+    if id == L_B OR id == L_C OR id == L_E
+        if utils.cogFreeForLaunch(STARTER_COG, @"starter helper (calls start() from group 4-7)")
+            cogspin(STARTER_COG, starterMain(), utils.workerStack(@caller_stacks, 1, CALLER_STACK_LONGS))
+            clkMs := clkfreq / 1000
+            tb := GETCT()
+            repeat until s_done OR count >= STARTER_WAIT_MS
+                if (GETCT() - tb) +>= clkMs
+                    tb += clkMs
+                    count++
+            waitCogStopped(STARTER_COG, STOP_WAIT_MS)
+    else
+        startAndSet()
+    ref_post_lo, ref_post_hi := readPair()
+    r_start_ok[id] := s_done <> 0 AND s_worker >= 0 AND s_mount == sd.SUCCESS AND s_set == sd.SUCCESS ? 1 : 0
+
+PRI readStart(id) | tbLo, tbHi, hi0, bSettled, nGroupB, cogNum
+' Read the worker's time base before its clock settles, and judge where the worker runs: in the
+' layout's group, and in group 4-7 alone there.
+'
+' @param id - The layout
+' @local tbLo - The worker's last reading, lower long
+' @local tbHi - ... and upper long (the start's estimate)
+' @local hi0 - The worker's raw upper long at its start
+' @local bSettled - TRUE when the clock had already settled
+' @local nGroupB - Cogs of group 4-7 reading running
+' @local cogNum - The worker's cog
+
+    tbLo, tbHi, hi0, bSettled := sd.debugClockBase()
+    cogNum := s_worker
+    nGroupB := groupBRunning(FIRST_COG_OF_GROUP_B)
+    r_cog[id] := cogNum
+    r_ref_hi[id] := ref_pre_hi
+    r_hi0[id] := hi0
+    r_tbhi[id] := tbHi
+    r_lag[id] := ref_pre_hi - hi0
+    r_read_ok[id] := ref_pre_hi == ref_post_hi AND NOT bSettled ? 1 : 0
+    if id == L_D
+        r_group_ok[id] := cogNum >= 0 AND cogNum < FIRST_COG_OF_GROUP_B AND nGroupB == 0 ? 1 : 0
+    else
+        r_group_ok[id] := cogNum >= FIRST_COG_OF_GROUP_B AND cogNum <= LAST_COG AND nGroupB == 1 AND cogchk(cogNum) <> 0 ? 1 : 0
+    r_exp_min[id] := ref_pre_hi - empty_hi_after
+    r_exp_max[id] := ref_pre_hi - empty_hi_before
+    printCogMap(@"after the start")
+    debug("  starter: start() returned cog ", sdec_(s_worker), ", mount() ", sdec_(s_mount), ", setDate() ", sdec_(s_set), "; cogs running in 4-7: ", udec_(nGroupB))
+    debug("  reference (cog 1, true) upper long before the start ", udec_(ref_pre_hi), ", after ", udec_(ref_post_hi))
+    if ref_pre_hi <> ref_post_hi
+        debug("  a rollover fell inside the start: the lag is undefined")
+    debug("  worker: raw upper long at its start (tb_hi0) ", udec_(hi0), "; the start's estimate (tb_hi) ", udec_(tbHi), "; last reading's lower long ", udec_(tbLo), "; clock settled yet ", zstr_(bSettled ? @"YES" : @"no"))
+    debug("  lag = reference - tb_hi0 = ", sdec_(r_lag[id]), " rollover(s)", zstr_(id == L_D ? @" (the control: expected 0)" : @" (expected at least 1)"))
+    if id <> L_A AND id <> L_D
+        debug("  the group sat idle across ", udec_(r_exp_min[id]), " to ", udec_(r_exp_max[id]), " rollover(s) since the previous worker was stopped")
+
+PRI measureLayout(id) | holdMs, bHeld, ms, limitMs, afterMs, wakes0, kind, shift, settleLo, tbLo, tbHi, hi0, bSettled
+' The wait: the stopwatch starts at the starter's setDate() instant; a hold or scan is posted at
+' once where the layout has one. This cog watches for rollovers and for the clock settling, and
+' reads the clock against the count at its sampling instants.
+'
+' @param id - The layout
+' @local holdMs - The hold or scan length, in ms
+' @local bHeld - The hold or scan was posted and taken by the worker
+' @local ms - The stopwatch
+' @local limitMs - The stopwatch reading the wait gives up at
+' @local afterMs - The stopwatch reading the wait ends at after a hold or scan
+' @local wakes0 - The worker's wake count at the start
+' @local kind - What the layout does after the start (W_IDLE, W_HOLD or W_SCAN)
+' @local shift - The settle's shift, in rollovers
+' @local settleLo - The settle reading's lower long
+' @local tbLo - The worker's last reading, lower long
+' @local tbHi - ... and upper long
+' @local hi0 - The worker's raw upper long at its start
+' @local bSettled - TRUE once the worker has settled
+
+    kind := layoutWait(id)
+    set_day := sd.debugDateToDay(2026, 3, 15)
+    swStart(s_ct)
+    monitorReset()
+    wakes0 := sd.debugWorkerWakes()
+    bHeld := TRUE
+    holdMs := wrapMs() + HOLD_EXTRA_MS
+    if kind <> W_IDLE
+        bHeld := holdPost(kind, holdMs)
+        debug("  ", zstr_(kind == W_HOLD ? @"hold" : @"scan"), " of ", udec_(holdMs), " ms: posted and taken ", zstr_(bHeld ? @"yes" : @"no"))
+    r_wait_ok[id] := 0
+    if kind == W_IDLE
+        limitMs := IDLE_WAIT_MS
+        repeat
+            ms := monitorStep()
+            if ms >= limitMs
+                quit
+        r_wait_ok[id] := 1
+    else
+        limitMs := holdMs + (kind == W_SCAN ? SCAN_SLACK_MS : HOLD_SLACK_MS)
+        repeat
+            ms := monitorStep()
+            if h0_done OR ms >= limitMs
+                quit
+        afterMs := ms + AFTER_HOLD_MS
+        repeat
+            ms := monitorStep()
+            if ms >= afterMs
+                quit
+        r_wait_ok[id] := bHeld AND h0_done <> 0 ? 1 : 0
+        r_scan_result[id] := h0_result
+        if kind == W_SCAN
+            r_scan_passes[id] := sd.debugLongScanPasses()
+    sampleClock()
+    r_ran[id] := 1
+    r_wakes[id] := sd.debugWorkerWakes() - wakes0
+    r_secs[id] := ms / MS_PER_SECOND
+    r_stale[id] := sd.debugClockStaleSeen()
+    shift, settleLo := sd.debugClockSettle()
+    tbLo, tbHi, hi0, bSettled := sd.debugClockBase()
+    r_shift[id] := shift
+    r_settle_lo[id] := settleLo
+    r_settled[id] := bSettled ? 1 : 0
+    r_rolls[id] := mon_roll_n
+    collectSamples(id)
+    r_group_ok[id] := r_group_ok[id] <> 0 AND groupBRunning(FIRST_COG_OF_GROUP_B) == (id == L_D ? 0 : 1) ? 1 : 0
+    printCogMap(@"at the end of the wait")
+
+PRI monitorReset()
+' Clear the monitor for a new layout: the rollovers seen, the samples taken and the two events
+' watched for. The first clock reading is due PRE_SETTLE_MS after the start.
+
+    mon_prev_lo := GETCT()
+    mon_last_ms := -1
+    mon_roll_n := 0
+    mon_sample_due := PRE_SETTLE_MS
+    smp_n := 0
+    settle_seen_ms := -1
+    settle_seen_roll := 0
+    hold_seen_ms := -1
+
+PRI monitorStep() : ms | nowLo, tbLo, tbHi, hi0, bSettled
+' One pass of the monitor: advance the stopwatch, note a rollover of the lower long, and once per
+' millisecond look for the clock settling and for the hold or scan being collected, and take a
+' clock reading when one is due. Called in a tight loop, so no rollover passes unseen.
+'
+' @returns ms - The stopwatch, in ms
+' @local nowLo - GETCT() now
+' @local tbLo - The worker's last reading, lower long
+' @local tbHi - ... and upper long
+' @local hi0 - The worker's raw upper long at its start
+' @local bSettled - TRUE once the worker has settled
+
+    nowLo := GETCT()
+    ms := swPoll()
+    if nowLo +< mon_prev_lo
+        if mon_roll_n < MAX_ROLLS
+            mon_roll_ms[mon_roll_n] := ms
+            mon_roll_post[mon_roll_n] := settle_seen_ms >= 0 ? 1 : 0
+        mon_roll_n++
+        mon_sample_due := ms + SAMPLE_DELAY_MS
+    mon_prev_lo := nowLo
+    if ms <> mon_last_ms
+        mon_last_ms := ms
+        if settle_seen_ms < 0
+            tbLo, tbHi, hi0, bSettled := sd.debugClockBase()
+            if bSettled
+                settle_seen_ms := ms
+                settle_seen_roll := mon_roll_n
+        if hold_seen_ms < 0 AND h0_cmd == H0_IDLE AND h0_done
+            hold_seen_ms := ms
+        if mon_sample_due >= 0 AND ms >= mon_sample_due
+            mon_sample_due := -1
+            sampleClock()
+
+PRI sampleClock() | offUs, ms
+' Read the clock against the count and keep the reading, with whether the clock had been seen
+' settled.
+'
+' @local offUs - The clock's advance minus the count, in us
+' @local ms - The stopwatch, in ms
+
+    offUs, ms := clockOffsetUs()
+    if smp_n < MAX_SAMPLES
+        smp_ms[smp_n] := ms
+        smp_off_us[smp_n] := offUs
+        smp_post[smp_n] := settle_seen_ms >= 0 ? 1 : 0
+    smp_n++
+    debug("  clock reading at ", udec_(ms), " ms: the clock is ", sdec_(offUs), " us from the count (", zstr_(settle_seen_ms >= 0 ? @"after" : @"before"), " the settle was seen)")
+
+PRI clockOffsetUs() : offUs, ms | hz, dayNum, sod, fracClocks, countUs, clockUs
+' The clock's advance since setDate() minus the count since the same instant.
+'
+' @returns offUs - The difference, in us
+' @returns ms - The stopwatch, in ms
+' @local hz - debugClockState() rate (and dayNum, sod, fracClocks)
+' @local countUs - The count since setDate(), in us
+' @local clockUs - The clock's advance since setDate(), in us
+
+    hz, dayNum, sod, fracClocks := sd.debugClockState()
+    ms := swPoll()
+    countUs := ms * US_PER_MS + MULDIV64(GETCT() - sw_tb, US_PER_SECOND, clkfreq)
+    if hz == 0
+        hz := clkfreq
+    clockUs := ((dayNum - set_day) * SECONDS_PER_DAY + sod - CLOCK_SET_HOUR * SECONDS_PER_HOUR) * US_PER_SECOND + MULDIV64(fracClocks, US_PER_SECOND, hz)
+    offUs := clockUs - countUs
+
+PRI collectSamples(id) | idx, nSamples, nRolls, offAbs, maxUs, maxPostUs, nPost, nRollPost
+' Reduce the samples and rollovers to the layout's figures.
+'
+' @param id - The layout
+' @local idx - The entry being read
+' @local nSamples - Samples kept
+' @local nRolls - Rollovers kept
+' @local offAbs - One sample's |offset|, in us
+' @local maxUs - The largest |offset|, in us
+' @local maxPostUs - ... over the samples taken after the settle was seen
+' @local nPost - Samples taken after the settle was seen
+' @local nRollPost - Rollovers seen after the settle was seen
+
+    maxUs := 0
+    maxPostUs := 0
+    nPost := 0
+    nRollPost := 0
+    nSamples := smp_n <# MAX_SAMPLES
+    nRolls := mon_roll_n <# MAX_ROLLS
+    if nSamples > 0
+        repeat idx from 0 to nSamples - 1
+            offAbs := ABS smp_off_us[idx]
+            maxUs #>= offAbs
+            if smp_post[idx]
+                nPost++
+                maxPostUs #>= offAbs
+        r_final_off_us[id] := smp_off_us[nSamples - 1]
+    if nRolls > 0
+        repeat idx from 0 to nRolls - 1
+            if mon_roll_post[idx]
+                nRollPost++
+    r_max_off_us[id] := maxUs
+    r_max_post_us[id] := maxPostUs
+    r_post_samples[id] := nPost
+    r_post_rolls[id] := nRollPost
+
+PRI judgeLayout(id) | bSet, expShift, bInside, bLoOk, bJustAfter, roll0Ms, delayMs, wakesMax, wakesMin
+' Decide and print the layout's verdicts, each with the readings behind it.
+'
+' @param id - The layout
+' @local bSet - The clock settled
+' @local roll0Ms - The stopwatch when this cog saw the first rollover, or -1
+' @local expShift - The shift the layout predicts
+' @local bInside - The settle was seen no later than the hold or scan's end
+' @local bLoOk - The settle reading's lower long is within a quarter wrap of the rollover
+' @local bJustAfter - The settle was seen within IDLE_WAKE_MS and SETTLE_AFTER_MS after the hold or scan
+' @local delayMs - From the first rollover this cog saw to the settle being seen
+' @local wakesMax - The most wakes a sleeping worker makes in the wait
+' @local wakesMin - The fewest
+
+    bSet := r_settled[id] <> 0
+    debug(" ")
+    debug("  results, layout ", zstr_(layoutName(id)))
+
+    ' the worker's group, alone there
+    v_group[id] := r_group_ok[id] ? R_CONFIRMED : R_REFUTED
+    debug("  ", zstr_(layoutName(id)), " the worker runs in ", zstr_(id == L_D ? @"cogs 0-3" : @"cogs 4-7, alone there, at the start and at the end"), " (cog ", sdec_(r_cog[id]), "): ", zstr_(verdictText(v_group[id])))
+
+    ' the setup reproduces E3 (or, in the control, reads true)
+    if r_read_ok[id] == 0
+        v_e3[id] := R_NOT_RUN
+    elseif id == L_D
+        v_e3[id] := r_lag[id] == 0 ? R_CONFIRMED : R_REFUTED
+    else
+        v_e3[id] := r_lag[id] >= 1 ? R_CONFIRMED : R_REFUTED
+    debug("  ", zstr_(layoutName(id)), " the worker's raw upper long at its start ", zstr_(id == L_D ? @"is true (lag 0)" : @"is behind the true one (E3 reproduced)"), ": ", zstr_(verdictText(v_e3[id])), " (tb_hi0 ", udec_(r_hi0[id]), ", true ", udec_(r_ref_hi[id]), ", lag ", sdec_(r_lag[id]), ")")
+    if r_read_ok[id] AND id <> L_D AND r_lag[id] < 1
+        debug("  ", zstr_(layoutName(id)), " NOTE: the lag is 0, so this run proves nothing about E3 for this layout")
+
+    ' the lag matches the rollovers the group sat idle across
+    v_lag[id] := R_NOT_RUN
+    if r_read_ok[id] AND id <> L_D
+        if id == L_A
+            v_lag[id] := r_lag[id] >= SETUP_MIN_WRAPS ? R_CONFIRMED : R_REFUTED
+        else
+            v_lag[id] := r_lag[id] >= r_exp_min[id] AND r_lag[id] <= r_exp_max[id] ? R_CONFIRMED : R_REFUTED
+        debug("  ", zstr_(layoutName(id)), " the lag equals the rollovers the group sat idle across", zstr_(id == L_A ? @" (at least 2 since reset)" : @" (since the previous stop())"), ": ", zstr_(verdictText(v_lag[id])), " (lag ", sdec_(r_lag[id]), ", idle across ", udec_(r_exp_min[id]), " to ", udec_(r_exp_max[id]), ")")
+
+    ' the start's estimate: true when the starter was true, the worker's own when both were stale
+    v_frame[id] := R_NOT_RUN
+    if r_read_ok[id]
+        if id == L_A OR id == L_D
+            v_frame[id] := r_tbhi[id] == r_ref_hi[id] ? R_CONFIRMED : R_REFUTED
+        else
+            v_frame[id] := r_tbhi[id] == r_hi0[id] ? R_CONFIRMED : R_REFUTED
+        debug("  ", zstr_(layoutName(id)), " the start's estimate tb_hi ", zstr_(id == L_A OR id == L_D ? @"is the true upper long (the starter read true)" : @"is the worker's own stale one (the starter was stale too)"), ": ", zstr_(verdictText(v_frame[id])), " (tb_hi ", udec_(r_tbhi[id]), ")")
+
+    ' the settle's shift
+    expShift := 0
+    if id <> L_A AND id <> L_D
+        expShift := r_lag[id]
+    v_shift[id] := R_NOT_RUN
+    if r_read_ok[id]
+        v_shift[id] := bSet AND r_shift[id] == expShift ? R_CONFIRMED : R_REFUTED
+    debug("  ", zstr_(layoutName(id)), " the settle's measured shift is ", zstr_(id == L_A OR id == L_D ? @"0" : @"the lag"), ": ", zstr_(verdictText(v_shift[id])), " (shift ", sdec_(r_shift[id]), ", expected ", sdec_(expShift), ", settled ", zstr_(bSet ? @"yes" : @"NO"), ")")
+
+    ' the settle reading's place
+    roll0Ms := -1
+    if mon_roll_n > 0
+        roll0Ms := mon_roll_ms[0]
+    delayMs := settle_seen_ms - roll0Ms
+    if id == L_C OR id == L_E
+        bInside := settle_seen_ms >= 0 AND hold_seen_ms >= 0 AND settle_seen_ms <= hold_seen_ms
+        bLoOk := r_settle_lo[id] +<= sd.TB_CHAIN_CLOCKS + (clkfreq >> sd.WAIT_SLICE_SHIFT)
+        bJustAfter := settle_seen_ms >= 0 AND hold_seen_ms >= 0 AND settle_seen_ms <= hold_seen_ms + sd.IDLE_WAKE_MS + SETTLE_AFTER_MS
+        v_settle[id] := bSet AND ((bInside AND bLoOk) OR (NOT bInside AND bJustAfter)) ? R_CONFIRMED : R_REFUTED
+        debug("  ", zstr_(layoutName(id)), " the settle reading falls inside the ", zstr_(id == L_C ? @"hold" : @"scan"), " or just after it: ", zstr_(verdictText(v_settle[id])), " (settle seen at ", sdec_(settle_seen_ms), " ms, ", zstr_(id == L_C ? @"hold" : @"scan"), " collected at ", sdec_(hold_seen_ms), " ms, ", zstr_(bInside ? @"inside" : @"after"), "; reading's lower long ", udec_(r_settle_lo[id]), " clocks past the rollover)")
+    else
+        v_settle[id] := bSet AND r_settle_lo[id] +<= (clkfreq >> sd.WAIT_SLICE_SHIFT) ? R_CONFIRMED : R_REFUTED
+        debug("  ", zstr_(layoutName(id)), " the settle reading is taken within one wait slice after the rollover: ", zstr_(verdictText(v_settle[id])), " (reading's lower long ", udec_(r_settle_lo[id]), " clocks, ", udec_(r_settle_lo[id] / (clkfreq / US_PER_SECOND)), " us; slice ", udec_(clkfreq >> sd.WAIT_SLICE_SHIFT), " clocks; this cog saw the rollover at ", sdec_(roll0Ms), " ms and the settle at ", sdec_(settle_seen_ms), " ms, ", sdec_(delayMs), " ms later)")
+
+    ' the clock against the count
+    if r_wait_ok[id] == 0 OR smp_n == 0
+        v_exact[id] := R_NOT_RUN
+    else
+        v_exact[id] := (r_max_off_us[id] / US_PER_MS) <= CLOCK_TOLERANCE_MS ? R_CONFIRMED : R_REFUTED
+    debug("  ", zstr_(layoutName(id)), " the clock stays within 2 s of the count at every reading, before and after the settle and at the end: ", zstr_(verdictText(v_exact[id])), " (", udec_(smp_n), " readings, the largest ", udec_(r_max_off_us[id] / US_PER_MS), " ms, the last ", sdec_(r_final_off_us[id] / US_PER_MS), " ms)")
+
+    if id <> L_C AND id <> L_E
+        v_across[id] := R_NOT_RUN
+        if r_wait_ok[id] AND r_post_rolls[id] > 0 AND r_post_samples[id] > 0
+            v_across[id] := (r_max_post_us[id] / US_PER_MS) <= CLOCK_TOLERANCE_MS ? R_CONFIRMED : R_REFUTED
+        debug("  ", zstr_(layoutName(id)), " the clock stays exact across ", udec_(r_post_rolls[id]), " rollover(s) after the settle with the worker asleep: ", zstr_(verdictText(v_across[id])), " (", udec_(r_post_samples[id]), " readings after the settle, the largest ", udec_(r_max_post_us[id] / US_PER_MS), " ms)")
+        wakesMin := r_secs[id] / 2
+        wakesMax := r_secs[id] * 2 + WAKE_SLACK
+        v_asleep[id] := R_NOT_RUN
+        if r_wait_ok[id]
+            v_asleep[id] := r_wakes[id] >= wakesMin AND r_wakes[id] <= wakesMax ? R_CONFIRMED : R_REFUTED
+        debug("  ", zstr_(layoutName(id)), " the idle worker sleeps between its timed duties (about one wake a second): ", zstr_(verdictText(v_asleep[id])), " (", udec_(r_wakes[id]), " wakes in ", udec_(r_secs[id]), " s, accepted ", udec_(wakesMin), " to ", udec_(wakesMax), "; readings after settle that found the raw upper long behind: ", udec_(r_stale[id]), ")")
+    else
+        debug("  ", zstr_(layoutName(id)), " (readings after settle that found the raw upper long behind: ", udec_(r_stale[id]), ")")
+
+    if id == L_E
+        v_scan[id] := R_NOT_RUN
+        if r_wait_ok[id]
+            if r_scan_result[id] == sd.E_TIMEOUT
+                v_scan[id] := R_REFUTED
+            elseif r_scan_result[id] >= 0
+                v_scan[id] := R_CONFIRMED
+        debug("  ", zstr_(layoutName(id)), " the scan across the group's closing rollover returns no E_TIMEOUT: ", zstr_(verdictText(v_scan[id])), " (result ", sdec_(r_scan_result[id]), ", ", udec_(r_scan_passes[id]), " FAT passes", zstr_(r_scan_result[id] < 0 AND r_scan_result[id] <> sd.E_TIMEOUT ? @"; the scan failed for another reason, so the question is NOT RUN" : @"; it ended without a timeout"), ")")
+
+PRI scoreLayout(id)
+' The layout's scored test: it asserts only that each measurement was valid.
+'
+' @param id - The layout
+
+    utils.startTest(layoutTitle(id))
+    utils.setCheckCountPerTest(4)
+    utils.evaluateSubBool(r_start_ok[id] <> 0, @"the starter returned a worker cog, mount() SUCCESS and setDate() SUCCESS in time", true)
+    utils.evaluateSubBool(r_group_ok[id] <> 0, @"the worker ran in the layout's group, and in group 4-7 alone there, at the start and at the end", true)
+    utils.evaluateSubBool(r_read_ok[id] <> 0, @"no rollover fell inside the start and the clock was read before it settled", true)
+    utils.evaluateSubBool(r_wait_ok[id] <> 0, @"the wait ran to its end, and a hold or scan was posted, taken and collected", true)
+    utils.showSubTestResults()
+
+PRI endLayout(id) | status
+' Stop the worker, note the counter's upper long around the stop (the group is idle from there),
+' and wait, bounded, for cogs 4-7 to read stopped.
+'
+' @param id - The layout just run
+' @local status - stop()'s result
+
+    stopHolderJob()
+    status := 0
+    if id <> L_D
+        empty_hi_before := trueHi()
+        status := sd.stop()
+        empty_hi_after := trueHi()
+        waitGroupBStopped(STOP_WAIT_MS)
+    debug("  layout ", zstr_(layoutName(id)), " ended: stop() ", sdec_(status), "; upper long around the stop ", udec_(empty_hi_before), " .. ", udec_(empty_hi_after))
+    if id == L_D
+        debug("  (the final unmount() and stop() close the session)")
+
+PRI printSummary() | id
+' One line per layout: the verdict codes, in the order the lines above print them.
+'
+' @local id - The layout
+
+    debug(" ")
+    debug("--- Summary: group, E3, lag, frame, shift, settle, exact, across, asleep, scan ---")
+    repeat id from 0 to LAYOUTS - 1
+        debug("  ", zstr_(layoutName(id)), ": ", zstr_(verdictText(v_group[id])), ", ", zstr_(verdictText(v_e3[id])), ", ", zstr_(verdictText(v_lag[id])), ", ", zstr_(verdictText(v_frame[id])), ", ", zstr_(verdictText(v_shift[id])), ", ", zstr_(verdictText(v_settle[id])), ", ", zstr_(verdictText(v_exact[id])), ", ", zstr_(verdictText(v_across[id])), ", ", zstr_(verdictText(v_asleep[id])), ", ", zstr_(verdictText(v_scan[id])))
+    printCogMap(@"at the end")
+
+' ---------------------------------------------------------------------------------------------
+' The starter, the stub and the holder
+' ---------------------------------------------------------------------------------------------
+
+PRI startAndSet()
+' Runs on whichever cog starts the driver for a layout: start(), mount(), then setDate() at once,
+' with the count's zero taken just before it. The done flag is raised last.
+
+    s_worker := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    s_mount := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    s_ct := GETCT()
+    s_set := sd.setDate(2026, 3, 15, CLOCK_SET_HOUR, 0, 0)
+    s_done := 1
+
+PRI starterMain()
+' Runs on the helper cog started in group 4-7. It starts the driver and returns, which ends the
+' cog, so only the worker is left running there.
+
+    startAndSet()
+
+PRI idleStub()
+' Runs on a cog that only has to be running. A cog waiting for an attention that never comes
+' is running, which is what keeps its group occupied.
+
+    repeat
+        waitatn()
+
+PRI stopStub()
+' Stop the idle stub. Safe when it never ran.
+
+    if stub_id >= 0
+        cogstop(stub_id)
+        stub_id := -1
+
+PRI holderMain()
+' Runs on the holder cog. H0_HOLD posts startTestHold(h0_arg) and H0_SCAN posts
+' startTestLongScan(h0_arg), each as this cog's own async request; it collects the request at
+' once and stamps the instant getResult() returned. H0_QUIT returns, which ends the cog.
+
+    repeat
+        if h0_cmd == H0_QUIT
+            quit
+        if h0_cmd == H0_HOLD OR h0_cmd == H0_SCAN
+            if h0_cmd == H0_HOLD
+                h0_post_status := sd.startTestHold(h0_arg)
+            else
+                h0_post_status := sd.startTestLongScan(h0_arg)
+            h0_posted := 1
+            if h0_post_status == sd.PENDING
+                h0_result := sd.getResult()
+                h0_end_ct := GETCT()
+            h0_cmd := H0_IDLE
+            h0_done := 1
+
+PRI holdPost(kind, ms) : bOk | t0, pQueue, cmdWanted
+' Have the holder post a hold or a scan of ms milliseconds, and return once the worker is
+' serving it.
+'
+' @param kind - W_HOLD or W_SCAN
+' @param ms - The length, in ms
+' @returns bOk - TRUE when it was queued and the worker took it within HELPER_WAIT_MS
+' @local t0 - GETCT() when it was asked for
+' @local pQueue - The worker's queue block: head, tail, serving cog, serving command
+' @local cmdWanted - The command the worker should be serving
+
+    h0_done := 0
+    h0_posted := 0
+    h0_result := 0
+    h0_arg := ms
+    cmdWanted := kind == W_HOLD ? sd.CMD_TEST_HOLD : sd.CMD_TEST_LONG_SCAN
+    h0_cmd := kind == W_HOLD ? H0_HOLD : H0_SCAN
+    t0 := GETCT()
+    repeat until h0_posted OR msSince(t0) >= HELPER_WAIT_MS
+    if h0_posted == 0 OR h0_post_status <> sd.PENDING
+        return FALSE
+    pQueue := sd.workerQueue()
+    repeat
+        if LONG[pQueue][2] == HOLDER_COG AND LONG[pQueue][3] == cmdWanted
+            return TRUE
+        if msSince(t0) >= HELPER_WAIT_MS
+            return FALSE
+
+PRI stopHolderJob() | t0
+' Make sure no hold or scan is left in the holder's hand: wait, bounded, for the holder to
+' return to idle. A hold or scan that is still running ends with the worker's stop().
+'
+' @local t0 - GETCT() when the wait began
+
+    t0 := GETCT()
+    repeat while h0_cmd <> H0_IDLE AND h0_cmd <> H0_QUIT AND msSince(t0) < HELPER_WAIT_MS
+
+PRI stopHolder() | t0
+' Tell the holder to leave and wait, bounded, for its cog to stop. Safe when it never ran.
+'
+' @local t0 - GETCT() when the stop was asked for
+
+    if h0_cog < 0
+        return
+    h0_cmd := H0_QUIT
+    t0 := GETCT()
+    repeat while cogchk(h0_cog) AND msSince(t0) < STOP_WAIT_MS
+    if cogchk(h0_cog)
+        cogstop(h0_cog)
+    h0_cog := -1
+
+' ---------------------------------------------------------------------------------------------
+' Readings and waits
+' ---------------------------------------------------------------------------------------------
+
+PRI readPair() : lo, hi | hi2
+' Read the 64-bit counter as the driver's reading does: GETCT WC for the upper long, GETCT for the
+' lower, the upper long again, and a read again when it moved in between. On cog 1, in group
+' 0-3, which cog 0 keeps running at every rollover, the pair is the true one.
+'
+' @returns lo - The lower long
+' @returns hi - The upper long
+' @local hi2 - The second read of the upper long
+
+    org
+.again      getct   hi wc
+            getct   lo
+            getct   hi2 wc
+            cmp     hi, hi2 wz
+    if_nz   jmp     #.again
+    end
+
+PRI trueHi() : hi | lo
+' The upper long of the counter on this cog, which is true (see readPair()).
+'
+' @returns hi - The upper long
+' @local lo - The lower long, not used
+
+    lo, hi := readPair()
+
+PRI swStart(ct)
+' Start this cog's stopwatch at a GETCT() reading taken earlier, on any cog. The reading must
+' be less than one rollover old.
+'
+' @param ct - The lower long the count starts from
+
+    sw_tb := ct
+    sw_ms := 0
+
+PRI swPoll() : ms | clkMs
+' Count the whole milliseconds since the last poll into the stopwatch, and return its total.
+'
+' @returns ms - Whole milliseconds since swStart()
+' @local clkMs - Clocks in one millisecond
+
+    clkMs := clkfreq / 1000
+    repeat while (GETCT() - sw_tb) +>= clkMs
+        sw_tb += clkMs
+        sw_ms++
+    ms := sw_ms
+
+PRI msSince(ct) : ms
+' Whole milliseconds since a GETCT() reading, for an interval under one counter wrap.
+'
+' @param ct - The earlier GETCT() reading
+' @returns ms - Milliseconds since it
+
+    ms := (GETCT() - ct) +/ (clkfreq / 1000)
+
+PRI wrapMs() : ms
+' One wrap of the counter's lower long, 2^32 clocks, in whole ms at clkfreq.
+'
+' @returns ms - The wrap in ms
+
+    ms := $FFFF_FFFF +/ (clkfreq / 1000)
+
+PRI groupBRunning(firstCog) : nRunning | cogNum
+' Count the cogs from firstCog to the last that read running.
+'
+' @param firstCog - The first cog counted
+' @returns nRunning - How many
+' @local cogNum - The cog being read
+
+    nRunning := 0
+    repeat cogNum from firstCog to LAST_COG
+        if cogchk(cogNum) <> 0
+            nRunning++
+
+PRI waitCogStopped(cogNum, limitMs) | t0
+' Wait, bounded, for a cog to read stopped.
+'
+' @param cogNum - The cog
+' @param limitMs - The longest wait, in ms
+' @local t0 - GETCT() when the wait began
+
+    t0 := GETCT()
+    repeat while cogchk(cogNum) <> 0 AND msSince(t0) < limitMs
+
+PRI waitGroupBStopped(limitMs) | t0
+' Wait, bounded, for cogs 4-7 to read stopped.
+'
+' @param limitMs - The longest wait, in ms
+' @local t0 - GETCT() when the wait began
+
+    t0 := GETCT()
+    repeat while groupBRunning(FIRST_COG_OF_GROUP_B) <> 0 AND msSince(t0) < limitMs
+
+PRI printCogMap(pWhen) | cogNum
+' Print which cogs are running: one character per cog, 1 for running and . for stopped.
+'
+' @param pWhen - Pointer to when this is read, for the line
+' @local cogNum - The cog being read
+
+    repeat cogNum from 0 to LAST_COG
+        cog_map_text[cogNum] := cogchk(cogNum) <> 0 ? "1" : "."
+    cog_map_text[LAST_COG + 1] := 0
+    debug("  cogs 0..7 running ", zstr_(pWhen), ": ", zstr_(@cog_map_text))
+
+PRI layoutWait(id) : kind
+' What a layout does after its start.
+'
+' @param id - The layout
+' @returns kind - W_IDLE, W_HOLD or W_SCAN
+
+    case id
+        L_C: kind := W_HOLD
+        L_E: kind := W_SCAN
+        other: kind := W_IDLE
+
+PRI layoutName(id) : pText
+' The layout's letter, in the specification's order.
+'
+' @param id - The layout
+' @returns pText - Pointer to the name
+
+    case id
+        L_A: pText := @"(a)"
+        L_B: pText := @"(b)"
+        L_C: pText := @"(c)"
+        L_D: pText := @"(d)"
+        other: pText := @"(e)"
+
+PRI layoutText(id) : pText
+' One line saying what the layout does.
+'
+' @param id - The layout
+' @returns pText - Pointer to the words
+
+    case id
+        L_A: pText := @"start() from cog 1, the worker in cogs 4-7 (worker stale, starter true), 40 s idle"
+        L_B: pText := @"a helper in cogs 4-7 calls start(), the worker in cogs 4-7 too (both stale), setDate() at once, 40 s idle"
+        L_C: pText := @"as (b), with a hold of one rollover period and 3 s posted at once"
+        L_D: pText := @"control: the worker in cogs 0-3, 40 s idle"
+        other: pText := @"as (b), with a long FAT scan of one rollover period and 3 s posted at once"
+
+PRI layoutTitle(id) : pText
+' The layout's scored test title.
+'
+' @param id - The layout
+' @returns pText - Pointer to the title
+
+    case id
+        L_A: pText := @"(a) measurement valid: start() from cog 1 put the worker in cogs 4-7 alone, no rollover fell inside the start, the 40 s wait ran"
+        L_B: pText := @"(b) measurement valid: a helper's start() put the worker in cogs 4-7 alone, no rollover fell inside the start, the 40 s wait ran"
+        L_C: pText := @"(c) measurement valid: a helper's start() put the worker in cogs 4-7 alone, no rollover fell inside the start, the hold was collected"
+        L_D: pText := @"(d) measurement valid: start() put the worker in cogs 0-3 and nothing in cogs 4-7, no rollover fell inside the start, the 40 s wait ran"
+        other: pText := @"(e) measurement valid: a helper's start() put the worker in cogs 4-7 alone, no rollover fell inside the start, the scan was collected"
+
+PRI verdictText(code) : pText
+' Say a verdict code in words.
+'
+' @param code - R_NOT_RUN, R_CONFIRMED or R_REFUTED
+' @returns pText - Pointer to the words
+
+    case code
+        R_CONFIRMED: pText := @"CONFIRMED"
+        R_REFUTED:   pText := @"REFUTED"
+        other:       pText := @"NOT RUN"
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

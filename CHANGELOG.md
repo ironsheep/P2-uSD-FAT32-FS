@@ -102,7 +102,7 @@ behave alike, and high-speed mode can be left without stranding the card.
   - **The state the driver keeps for a cog ends when the cog stops.** Its working directory
     goes back to the root, and its copy of a directory entry, its `error()` slot, its
     `lastRawSectorCount()` and its async flag are cleared, at the next command any cog sends or
-    within about a millisecond while the worker is idle, whichever comes first. So a task
+    within about a second while the worker is idle, whichever comes first. So a task
     started later on that cog id begins at the root rather than in the directory the stopped
     task left. One gap remains: a task started on the id before either comes (the worker busy
     without a break since the stop, one command after another or one long command) still finds
@@ -140,13 +140,18 @@ behave alike, and high-speed mode can be left without stranding the card.
 - **The clock loses no time during a long command.** The worker advanced the clock by a
   2-second tick it counted only while idle, so a command that held the worker for seconds (a
   free-space scan of a large card, a long multi-block transfer) lost that time, and a gap of a
-  counter wrap or more was miscounted. The clock is now measured from the system counter's
-  lower 32 bits at every command, on every idle pass and inside every wait that can run for a
-  second or more, so no command loses time, and the stamps a long command writes are within
-  about 1.7 s of real time rather than its start time. It is right in any cog layout, follows a
-  change of `clkfreq` (make one while the driver is idle), and `getDate()` reads one value the
-  worker writes whole, so its six results always belong to one instant. Four behaviours change
-  (the migration guide, section 21, says what to do for each):
+  counter wrap or more was miscounted. The clock is now an anchor on the P2's 64-bit system
+  counter: `setDate()` records the date, the worker's counter at that instant and the clock
+  rate, and the time at any later instant is the date plus the clocks since, so no command,
+  however long, loses time, and each stamp a command writes carries the instant it was written.
+  No worker loop carries clock code. `getDate()` computes the time of its own instant on the
+  calling cog from a record the worker publishes, so it never waits for the worker, and a
+  single time base is right in any cog layout (the counter's upper long can read behind in a
+  cog group that had no running cog at a wrap, erratum E3; the driver meets this with readings,
+  not waiting, and `mount()` waits for nothing). It follows a change of `clkfreq` at the next
+  driver call, or at the idle worker's next timed wake (make the change while the driver is
+  idle, then `unmount()` and `mount()`), and the six results of `getDate()` always belong to one
+  instant. Four behaviours change (the migration guide, section 21, says what to do for each):
   - **A date no longer survives `stop()` and `start()`.** The clock belongs to the driver
     session: `unmount()` and `mount()` keep it running, `stop()` ends it, and the next session
     starts at the mount default, 2009-01-27 07:00:00. Before, the old date carried into the new
@@ -164,8 +169,23 @@ behave alike, and high-speed mode can be left without stranding the card.
     mount default until `date` is entered again.
   `getDate()` outside a session (before the first `start()`, after `stop()`) and before the first
   `mount()` or `setDate()` of one reads the mount default; before, it read a zero stamp until the
-  first mount. Diagnostic API added: `debugClockMaxGapMs()`, `debugClockGapOverruns()` and
-  `debugClockGapReset()` (`SD_INCLUDE_DEBUG`).
+  first mount. `getDate()` changes its wording (it reads the mount default outside a session)
+  and not its range: 1980-01-01 to 2107-12-31, clamped at the top, in 2-second units.
+- **The idle worker sleeps.** With no calls the worker cog stalls on its own attention flag
+  instead of polling its queue: every call wakes it, and otherwise it wakes about once a second
+  (`IDLE_WAKE_MS`) for the clock's reading, a `clkfreq` change made while idle, the sweep of
+  stopped cogs and the orphan check, and at the idle flush's deadline while a flush is owed. The
+  idle driver now executes about 0.003 % of the time. Three user-visible windows are now about a
+  second instead of about a millisecond: a program that stops a cog and starts another on its
+  id while the driver is idle can find the stopped program's per-cog state (see
+  `changeDirectory()`), a reused id stays refused for that long after a cog died inside its
+  append, and an unannounced `clkset()` is counted at the old rate until the worker's next timed
+  wake (a lower clock leaves the clock slow by up to `IDLE_WAKE_MS x (f_old / f_new - 1)`: 2.2 s
+  for 320 to 100 MHz; a higher clock fast by under a second). The driver consumes the attention
+  flag of a cog that waits inside a call, and a `COGATN` sent to the worker only wakes it early.
+  Removed (`SD_INCLUDE_DEBUG`): `debugClockMaxGapMs()`, `debugClockGapOverruns()` and
+  `debugClockGapReset()`, which bounded the interval between counts of a clock that no longer
+  counts.
 - **`closeFileHandle()` now reports a failed directory-entry write.** The per-handle record of
   the first failure, which a close returns when nothing in the close itself fails, was kept
   only for the write of a data sector. A failed read or write of the file's directory entry

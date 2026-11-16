@@ -742,7 +742,7 @@ expected `fileFragments()` to count an empty file's chain gets 0.
 - A cog stopped in the middle of a driver call no longer disturbs the next cog's call.
 - The state the driver keeps for a cog (its working directory, its async operation, its entry
   copy, its `error()` slot, its `lastRawSectorCount()`) ends when the cog stops. It is released
-  at the next command any cog sends, or within about a millisecond while the worker is idle. A
+  at the next command any cog sends, or within about a second while the worker is idle. A
   task started on that cog id before either comes can still find the old state, and a request
   the stopped cog left queued can still run, with its buffer pointers.
 - Once the worker runs, two cogs calling `mount()` at once mount the volume once; the second
@@ -771,16 +771,21 @@ failure does not retry it; `stop()` cannot return `E_DRIVER_BUSY`. Code that use
 `debugCogSlotState()` or `workerQueue()`. A task that uses relative paths on a cog id another
 task may have just left calls `changeDirectory(@"/")` first. Nothing else.
 
-## 21. The clock: measured, owned by the driver session, set by a queued `setDate()`
+## 21. The clock: an anchor on the 64-bit counter, owned by the driver session, set by a queued `setDate()`
 
 **Before:** the worker advanced the clock by a 2-second tick it counted while idle, so a command
 that held the worker for seconds lost that time; `setDate()` wrote the date straight into the
 driver from the calling cog and returned at once; and the date survived `stop()` and `start()`.
 
-**Now:** the clock is measured from the P2's system counter (its lower 32 bits) at every
-command, on every idle pass and inside every long wait, so no command, however long, loses
-time, and the stamps a long command writes are within about 1.7 s of real time. A change of
-`clkfreq` is followed; make it while the driver is idle. Four behaviours differ from v1.7.0:
+**Now:** the clock is an anchor on the P2's 64-bit system counter: `setDate()` records the date,
+the worker's counter at that instant and the clock rate, and the time at any later instant is the
+date plus the clocks since. No command, however long, loses time; each stamp carries the instant
+it was written, and `getDate()` computes the time of its own instant on the calling cog and never
+waits for the worker. A change of `clkfreq` is followed at the next driver call, or with no call
+at the idle worker's next timed wake (about a second later; a lower clock leaves the clock slow
+by up to a second times the ratio of the old rate to the new, less one, 2.2 s for 320 to 100 MHz,
+and a higher clock fast by under a second): make the change while the driver is idle, then call
+`unmount()` and `mount()` at once. Four behaviours differ from v1.7.0:
 
 1. **A date no longer survives `stop()` and `start()`.** The clock belongs to the driver
    session: `unmount()` and `mount()` keep it running, `stop()` ends it, and the next session
@@ -803,9 +808,19 @@ time, and the stamps a long command writes are within about 1.7 s of real time. 
    date, and the clock then reads the mount default until `date` is entered again. The shell's
    help says so.
 
-`getDate()` now reads one value the worker writes whole, so its six results always belong to
+`getDate()` now computes one instant on the calling cog, so its six results always belong to
 one instant. Before the first `start()` it returns the mount default; before, it returned a
 zero stamp (year 1980, month and day 0) until the first mount.
+
+**The idle worker sleeps.** With no calls it wakes about once a second instead of polling, so
+three windows that were about a millisecond are now about a second (`IDLE_WAKE_MS`): a new program
+started on a stopped cog's id can find the stopped program's per-cog state (working directory,
+error slot), a reused id stays refused after a cog died inside its append, and a `clkset()` with
+no driver call after it is counted at the old rate until the next wake. *What to change:* a task
+that starts on a cog id another task left within a second and uses relative paths calls
+`changeDirectory(@"/")` first; `debugClockMaxGapMs()`, `debugClockGapOverruns()` and
+`debugClockGapReset()` (`SD_INCLUDE_DEBUG`) are removed, as the interval they bounded no longer
+exists.
 
 ---
 
