@@ -1,3 +1,4 @@
+{Spin2_v46}
 '' =================================================================================================
 ''
 ''   File....... SD_RT_stress_tests.spin2
@@ -25,6 +26,10 @@ CON
      ' COG_HELPER_BASE); the driver's worker (cog 2) is never in the mask. Cog map:
      ' isp_rt_utilities COG_*.
      DEBUG_COGS      = %0000_1011
+
+     ' The debug channels this suite compiles: the one set every suite and isp_rt_utilities
+     ' share, chosen by -D VERBOSE_DIAG (see RT_DEBUG_MASK there).
+     DEBUG_MASK      = utils.RT_DEBUG_MASK
 
      ' The debugger's receive pin, and the pin it holds the clock frequency on between debug
      ' interrupts. The default (P63) is the bus monitor's SCK lane, so it moves to P54. P54 must
@@ -60,7 +65,7 @@ CON
 
      ' Multi-cog configuration
      NUM_WORKER_COGS = 1
-     STACK_SIZE      = 128
+     STACK_SIZE      = 160           ' the worker's deepest call chain, which ends in the note formatter, plus 32 longs of headroom
 
      ' Hang-proofing budget: bounded wait gives up, records, and reaps instead
      ' of hanging the harness (see waitForWorkers)
@@ -278,7 +283,7 @@ PRI runTests() | status, secPerClus, cBytes, freeSec, freeClus, needClus
 #ifdef ST_ARM_ATN_PROBE
     ' Printed HERE, after mount and before any other caller cog exists, so the reading
     ' survives a later stall -- and no timed path is running for it to perturb.
-    debug("  [atn probe] suite cog ", udec_(COGID()), ": ATN pending at entry=", sdec_(atn_entry[ATN_ROLE_SUITE]), " before first driver call=", sdec_(atn_precall[ATN_ROLE_SUITE]), " (non-clearing peek); mount status=", sdec_(status))
+    debug[utils.CH_DETAIL]("  [atn probe] suite cog ", udec_(COGID()), ": ATN pending at entry=", sdec_(atn_entry[ATN_ROLE_SUITE]), " before first driver call=", sdec_(atn_precall[ATN_ROLE_SUITE]), " (non-clearing peek); mount status=", sdec_(status))
 #endif
     ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
         debug("ERROR: Could not mount SD card - aborting stress tests!")
@@ -286,7 +291,7 @@ PRI runTests() | status, secPerClus, cBytes, freeSec, freeClus, needClus
 
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
-    debug("* SPI SAMPLING: hp=", udec_(sd.debugGetCurrentHp()), " miso_wxpin=", ubin_byte_(sd.debugGetEffectiveSampleMode()), " (%1_00111 on-edge, %0_00111 pre-edge)")
+    debug[utils.CH_DETAIL]("* SPI SAMPLING: hp=", udec_(sd.debugGetCurrentHp()), " miso_wxpin=", ubin_byte_(sd.debugGetEffectiveSampleMode()), " (%1_00111 on-edge, %0_00111 pre-edge)")
 
     ' ------------------------------------------------------------------
     ' Precondition gate -- geometry + free space.  Local-first idiom: resolve
@@ -301,20 +306,20 @@ PRI runTests() | status, secPerClus, cBytes, freeSec, freeClus, needClus
         freeClus := freeSec / secPerClus
     needClus := utils.clustersForBytes(PEAK_BYTES, cBytes) + 1
 
-    debug("* Geometry: ", udec(secPerClus), " sec/clus, ", udec(cBytes), " bytes/clus, ", udec(freeClus), " free clusters")
+    debug[utils.CH_DETAIL]("* Geometry: ", udec(secPerClus), " sec/clus, ", udec(cBytes), " bytes/clus, ", udec(freeClus), " free clusters")
 
     ' Scored, not just printed: on the dedicated regression card (freshly
     ' formatted, ample space) a failed space check means something real broke,
     ' so it must not read as a green 0-fail run.
     ifnot utils.requireSetup(cBytes <> 0 and utils.assertFreeSpace(freeClus, needClus), @"SETUP: free space for stress fixtures")
-        debug("  *** SETUP NOT MET: need ", udec_(needClus), " free clusters, have ", udec_(freeClus), " (cBytes=", udec_(cBytes), ") -- stress tests NOT run ***")
+        utils.noteValues3(@"  *** SETUP NOT MET: need %u free clusters, have %u (cBytes=%u) -- stress tests NOT run ***", needClus, freeClus, cBytes)
         sd.unmount()
         return
 
     ' Create test files -- a setup failure here must be reported as a setup
     ' failure, not left to cascade into four opaque test failures below.
     ifnot utils.requireSetup(createStressFiles(), @"SETUP: create stress fixtures")
-        debug("  *** SETUP NOT MET: could not create stress fixtures -- stress tests NOT run ***")
+        utils.note(@"  *** SETUP NOT MET: could not create stress fixtures -- stress tests NOT run ***")
         cleanupStressFiles()
         sd.unmount()
         return
@@ -365,7 +370,7 @@ PRI runTest6_ReaderIntegrity() | handle_r, bytesRead, iter, sector_idx, expected
     ' Main cog: open read file
     handle_r := sd.openFileRead(@stressReadFile)
     if handle_r < 0
-        debug("  ERROR: Could not open STRESS_R.TXT for read: ", sdec_(handle_r))
+        utils.noteValue(@"  ERROR: Could not open STRESS_R.TXT for read: %d", handle_r)
         utils.evaluateSubBool(false, @"reader open", true)
         utils.evaluateSubBool(false, @"zero mismatches", true)
         utils.evaluateSubBool(false, @"worker zero errs", true)
@@ -405,7 +410,7 @@ PRI runTest6_ReaderIntegrity() | handle_r, bytesRead, iter, sector_idx, expected
 
     utils.showSubTestResults()
     stopWorkerCogs()
-    debug("  Reader: ", udec_(STRESS_ITERATIONS), " iters x ", udec_(NUM_SECTORS), " sectors, ", udec_(sector_errors), " errors")
+    debug[utils.CH_DETAIL]("  Reader: ", udec_(STRESS_ITERATIONS), " iters x ", udec_(NUM_SECTORS), " sectors, ", udec_(sector_errors), " errors")
 
 
 PRI runTest7_WriterIntegrity() | handle, fileSize, expectedSize, bytesRead, chunk, startVal, bMatch
@@ -424,12 +429,12 @@ PRI runTest7_WriterIntegrity() | handle, fileSize, expectedSize, bytesRead, chun
     ' What separates a concurrent-write defect from a symptom of a wedge is whether the
     ' writer was still running when we looked, so the artifact records it. It costs two
     ' reads.
-    debug("  WRITER STATE AT READBACK: status ", sdec_(worker_status[0]), " cog ", sdec_(launched_cogs[0]), " ", zstr_(writerAliveText()))
+    utils.noteValues3(@"  WRITER STATE AT READBACK: status %d cog %d %s", worker_status[0], launched_cogs[0], writerAliveText())
 
     handle := sd.openFileRead(@stressWriteFile)
     if handle < 0
-        debug("  ERROR: Could not open STRESS_W.TXT for read: ", sdec_(handle))
-        debug("  WRITER STATE AT FAILED OPEN: status ", sdec_(worker_status[0]), " cog ", sdec_(launched_cogs[0]), " ", zstr_(writerAliveText()))
+        utils.noteValue(@"  ERROR: Could not open STRESS_W.TXT for read: %d", handle)
+        utils.noteValues3(@"  WRITER STATE AT FAILED OPEN: status %d cog %d %s", worker_status[0], launched_cogs[0], writerAliveText())
         utils.evaluateSubBool(false, @"file size", true)
         utils.evaluateSubBool(false, @"data pattern", true)
         utils.showSubTestResults()
@@ -447,11 +452,11 @@ PRI runTest7_WriterIntegrity() | handle, fileSize, expectedSize, bytesRead, chun
             startVal := chunk & $FF
             if not utils.verifyBufferPattern(@main_read_buf, WRITE_SIZE, startVal)
                 bMatch := false
-                debug("  Mismatch at chunk ", udec_(chunk))
+                utils.noteValue(@"  Mismatch at chunk %u", chunk)
                 quit
         else
             bMatch := false
-            debug("  Short read at chunk ", udec_(chunk), ": ", sdec_(bytesRead))
+            utils.noteValues2(@"  Short read at chunk %u: %d", chunk, bytesRead)
             quit
 
     utils.evaluateSubBool(bMatch, @"data pattern OK", true)
@@ -477,7 +482,7 @@ PRI runTest8_DualReaderSameFile() | handle_m, iter, sector_idx, seekPos, bytesRe
     ' Main cog: open STRESS_R.TXT for read
     handle_m := sd.openFileRead(@stressReadFile)
     if handle_m < 0
-        debug("  ERROR: main could not open for read: ", sdec_(handle_m))
+        utils.noteValue(@"  ERROR: main could not open for read: %d", handle_m)
         utils.evaluateSubBool(false, @"main open", true)
         utils.evaluateSubBool(false, @"main 0 mismatches", true)
         utils.evaluateSubBool(false, @"worker 0 mismatches", true)
@@ -600,7 +605,7 @@ PRI workerDispatch(worker_id)
     ' call never gets here; waitForWorkers()'s timeout branch prints its record instead.
     atn_exit[ATN_ROLE_WORKER] := atnPeek()
     atn_exit_poll[ATN_ROLE_WORKER] := (POLLATN() <> 0) ? 1 : 0                  ' clears -- harmless now, the run is over
-    debug("  [atn probe] caller cog ", udec_(COGID()), " (test ", udec_(test_phase), "): ATN pending at entry=", sdec_(atn_entry[ATN_ROLE_WORKER]), " before first driver call=", sdec_(atn_precall[ATN_ROLE_WORKER]), " after last call=", sdec_(atn_exit[ATN_ROLE_WORKER]), " then POLLATN=", sdec_(atn_exit_poll[ATN_ROLE_WORKER]))
+    debug[utils.CH_DETAIL]("  [atn probe] caller cog ", udec_(COGID()), " (test ", udec_(test_phase), "): ATN pending at entry=", sdec_(atn_entry[ATN_ROLE_WORKER]), " before first driver call=", sdec_(atn_precall[ATN_ROLE_WORKER]), " after last call=", sdec_(atn_exit[ATN_ROLE_WORKER]), " then POLLATN=", sdec_(atn_exit_poll[ATN_ROLE_WORKER]))
 #endif
 
 
@@ -761,7 +766,7 @@ PRI waitForWorkers()
     ' (a write and then its close) stops part-way. It is left to finish on its own, which it
     ' always does, because every wait under the driver's worker is bounded.
     worker_status[0] := STATUS_FAIL
-    debug("  WORKER 0 cog ", sdec_(launched_cogs[0]), " still in a driver call -- left running")
+    utils.noteValue(@"  WORKER 0 cog %d still in a driver call -- left running", launched_cogs[0])
 #ifdef ST_ARM_ATN_PROBE
     ' The hung worker cannot print its own record, so its entry and pre-call samples are
     ' printed from here. after-last-call reads -1 (never sampled) because it never returned.
@@ -795,7 +800,7 @@ PRI createStressFiles() : bOk | handle, sector_idx, fill_byte, bytesWritten
     '                FALSE lets the caller report SETUP NOT MET instead of
     '                running four tests against missing/short files.
 
-    debug("  Creating stress test files...")
+    debug[utils.CH_TRACE]("  Creating stress test files...")
     bOk := true
 
     ' Clean up any leftovers
@@ -805,7 +810,7 @@ PRI createStressFiles() : bOk | handle, sector_idx, fill_byte, bytesWritten
     ' Create STRESS_R.TXT: 10 sectors, each filled with sector_idx * $11
     handle := sd.createFileNew(@stressReadFile)
     if handle < 0
-        debug("  ERROR: Could not create STRESS_R.TXT: ", sdec_(handle))
+        utils.noteValue(@"  ERROR: Could not create STRESS_R.TXT: %d", handle)
         return false
 
     repeat sector_idx from 0 to NUM_SECTORS - 1
@@ -813,19 +818,19 @@ PRI createStressFiles() : bOk | handle, sector_idx, fill_byte, bytesWritten
         bytefill(@setup_buf, fill_byte, READ_SIZE)
         bytesWritten := sd.writeHandle(handle, @setup_buf, READ_SIZE)
         if bytesWritten <> READ_SIZE
-            debug("  ERROR: short write to STRESS_R.TXT at sector ", udec_(sector_idx), ": ", sdec_(bytesWritten))
+            utils.noteValues2(@"  ERROR: short write to STRESS_R.TXT at sector %u: %d", sector_idx, bytesWritten)
             bOk := false
 
     sd.closeFileHandle(handle)
-    debug("    Created STRESS_R.TXT (", udec_(NUM_SECTORS * READ_SIZE), " bytes)")
+    debug[utils.CH_TRACE]("    Created STRESS_R.TXT (", udec_(NUM_SECTORS * READ_SIZE), " bytes)")
 
     ' Create STRESS_W.TXT as empty file
     handle := sd.createFileNew(@stressWriteFile)
     if handle >= 0
         sd.closeFileHandle(handle)
-        debug("    Created STRESS_W.TXT (empty)")
+        debug[utils.CH_TRACE]("    Created STRESS_W.TXT (empty)")
     else
-        debug("  ERROR: Could not create STRESS_W.TXT: ", sdec_(handle))
+        utils.noteValue(@"  ERROR: Could not create STRESS_W.TXT: %d", handle)
         bOk := false
 
 
@@ -834,7 +839,7 @@ PRI cleanupStressFiles()
 
     sd.deleteFile(@stressReadFile)
     sd.deleteFile(@stressWriteFile)
-    debug("  Stress test files cleaned up")
+    debug[utils.CH_TRACE]("  Stress test files cleaned up")
 
 #ifdef ST_ARM_ATN_PROBE
 
@@ -882,8 +887,8 @@ PRI reportSuiteAtnExit() | controlPeek, controlPoll, controlAfter
     controlPoll := (POLLATN() <> 0) ? 1 : 0
     controlAfter := atnPeek()
 
-    debug("  [atn probe] suite cog ", udec_(COGID()), " after its last driver call: ATN pending=", sdec_(atn_exit[ATN_ROLE_SUITE]), " then POLLATN=", sdec_(atn_exit_poll[ATN_ROLE_SUITE]))
-    debug("  [atn probe] CONTROL, COGATN to self: peek=", udec_(controlPeek), " POLLATN=", udec_(controlPoll), " peek after=", udec_(controlAfter), " -- must read 1 1 0, or every peek above is void")
+    debug[utils.CH_DETAIL]("  [atn probe] suite cog ", udec_(COGID()), " after its last driver call: ATN pending=", sdec_(atn_exit[ATN_ROLE_SUITE]), " then POLLATN=", sdec_(atn_exit_poll[ATN_ROLE_SUITE]))
+    debug[utils.CH_DETAIL]("  [atn probe] CONTROL, COGATN to self: peek=", udec_(controlPeek), " POLLATN=", udec_(controlPoll), " peek after=", udec_(controlAfter), " -- must read 1 1 0, or every peek above is void")
 #endif
 
 con { license }

@@ -515,6 +515,30 @@ later launch on the same cog id would inherit the outstanding request (`E_ASYNC_
 the worker reaches it. The suites instead score the timeout as a failure and leave the cog
 running, clearing its slot in the launched-cog roster (`-1`) without stopping it.
 
+### Keeping the DEBUG data under the cap
+
+The P2 debugger holds every `debug()` format string of a program in one 16 KB table, and a
+program whose table is too large prints nothing, which looks like a dead board.
+`tools/check_debug_cap.sh` holds each suite's **default build to 6,000 bytes** and its
+`-D VERBOSE_DIAG` build to the 12,000-byte gate (`--suites`), and `--changed` fails any program a
+changed file reaches if its DEBUG data grew against HEAD. A suite stays under the target by, in
+this order:
+
+1. **Channels.** `isp_rt_utilities` defines three compile-time channels and the mask every suite
+   takes (`DEBUG_MASK = utils.RT_DEBUG_MASK`, with `{Spin2_v46}` as the file's first line):
+   `CH_DETAIL` (supplementary values printed beside a check) and `CH_TRACE` (progress and step
+   narration). Write `debug[utils.CH_DETAIL](...)`. The default build compiles neither;
+   `-D VERBOSE_DIAG` compiles both. What a failure path prints goes through `note`/`noteValueN`,
+   never behind a channel, and no driver call that issues a command may sit in a channel
+   statement's argument list (the call would vanish from the default build). A clear channel
+   costs no record and no byte.
+2. **Text in DAT.** `utils.note(@"text")` and `utils.noteValue(@"label %u", v)` to
+   `utils.noteValues12(...)` print a line whose text is `@"..."` data at the call site, through one
+   shared `debug()` record. Fields: `%d` signed, `%u` unsigned, `%x` a long in hex, `%w` a word,
+   `%b` a byte, `%s` a string pointer, `%%` a percent sign.
+3. **Plain `debug()`** only for lines a tool parses (keep them byte-identical), banners, totals and
+   failure reasons.
+
 ---
 
 ## Hardware Configuration

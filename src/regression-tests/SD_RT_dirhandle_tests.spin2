@@ -1,3 +1,4 @@
+{Spin2_v46}
 '' =================================================================================================
 ''
 ''   File....... SD_RT_dirhandle_tests.spin2
@@ -106,6 +107,10 @@ CON
      ' cogs are the observer (cog 0) and the suite (cog 1); it starts no helper cog, and the
      ' driver's worker (cog 2) is never in the mask. Cog map: isp_rt_utilities COG_*.
      DEBUG_COGS      = %0000_0011
+
+     ' The debug channels this suite compiles: the one set every suite and isp_rt_utilities
+     ' share, chosen by -D VERBOSE_DIAG (see RT_DEBUG_MASK there).
+     DEBUG_MASK      = utils.RT_DEBUG_MASK
 
      ' The debugger's receive pin, and the pin it holds the clock frequency on between debug
      ' interrupts. The default (P63) is the bus monitor's SCK lane, so it moves to P54. P54 must
@@ -420,7 +425,7 @@ PRI oracleReady() : bReady | mask, cardMask
     utils.startTest(@"selfCheck(): every oracle method gives the answer worked out for the synthetic volume and its damaged variants")
     mask := map.selfCheck(@ckWork)
     if mask == 0
-        debug("  instrument ok")
+        debug[utils.CH_TRACE]("  instrument ok")
     else
         debug("  instrument BROKEN: ", zstr_(map.selfCheckName(mask)), " (mask ", uhex_(mask), ")")
     utils.evaluateSingleValueHex(mask, @"failing check groups", 0)
@@ -454,8 +459,8 @@ PRI showCard() | status, index
     bytefill(@cidBuf, 0, 16)
     status := sd.readCIDRaw(@cidBuf)
     index := cards.findCard(@cidBuf)
-    debug("  card: ", zstr_(cards.cardName(index)), " (CID read ", sdec_(status), "), ", udec_(sd.cardSizeSectors()), " sectors")
-    debug("  volume: ", udec_(spc), " sectors per cluster, ", udec_(map.clusterCount()), " clusters, root cluster ", udec_(rootClus), ", data from sector ", udec_(map.dataStart()))
+    utils.noteValues3(@"  card: %s (CID read %d), %u sectors", cards.cardName(index), status, sd.cardSizeSectors())
+    debug[utils.CH_DETAIL]("  volume: ", udec_(spc), " sectors per cluster, ", udec_(map.clusterCount()), " clusters, root cluster ", udec_(rootClus), ", data from sector ", udec_(map.dataStart()))
 
 PRI prepare() : bOk | status, freeCount, hint, fsiStatus, rootStatus
 ' Clear raw what an earlier run left planted, remove what it left, then take FSInfo's free count
@@ -535,7 +540,7 @@ PRI writeFile(pPath, size, salt) : bOk | handle, done, thisLen, count, status
     bOk := FALSE
     handle := sd.createFileNew(pPath)
     if handle < 0
-        debug("  fixture ", zstr_(pPath), ": createFileNew() ", sdec_(handle))
+        utils.noteValues2(@"  fixture %s: createFileNew() %d", pPath, handle)
         return
     done := 0
     repeat while done < size
@@ -596,7 +601,7 @@ PRI makeEmpty() : bOk | status, cell
         bOk := dotsAre(emptyClus, 0) AND oneClusterZero(emptyClus)
     if bOk
         cell, status := map.fatCell(0, emptyClus + 1)
-        debug("  DHTEMPTY at cluster ", udec_(emptyClus), "; the next cluster's FAT1 cell ", uhex_long_(cell), " (status ", sdec_(status), ")")
+        debug[utils.CH_DETAIL]("  DHTEMPTY at cluster ", udec_(emptyClus), "; the next cluster's FAT1 cell ", uhex_long_(cell), " (status ", sdec_(status), ")")
 
 PRI dotsAre(dirClus, parentClus) : bOk | dotClus, dotDotClus, status
 ' Whether a directory's "." names itself and its ".." its parent, read raw.
@@ -675,7 +680,7 @@ PRI plantDirectory() : bOk | status, sec0, sec2, secIdx, count
     if status <> sd.SUCCESS
         plant2Clus, status := map.findFreeCluster(2, lastClus, TRUE)
     if status <> sd.SUCCESS
-        debug("  DHPLANT: no free cluster in both FATs: ", sdec_(status))
+        utils.noteValue(@"  DHPLANT: no free cluster in both FATs: %d", status)
         return
     sec2 := map.clusterSector(plant2Clus)
     bDirPlanted := TRUE                                 ' from the first write on, the clean-up puts DHPLANT back
@@ -735,12 +740,12 @@ PRI plantDirectory() : bOk | status, sec0, sec2, secIdx, count
         status := setCell(1, plantClus, plant2Clus)
     sd.setTestInvalidateCaches()
     if status <> sd.SUCCESS
-        debug("  DHPLANT: a raw write failed: ", sdec_(status))
+        utils.noteValue(@"  DHPLANT: a raw write failed: %d", status)
         return
     count := countVisible(plantClus)
     bOk := chainIs(plantClus, 2) AND dotsAre(plantClus, 0) AND count == PLANT_VISIBLE + ((spc > 1) ? 2 : 0)
     ifnot bOk
-        debug("  DHPLANT: the raw scan lists ", sdec_(count), " entries")
+        utils.noteValue(@"  DHPLANT: the raw scan lists %d entries", count)
 
 PRI plantShort(slot, pSfn, attr, firstClus, size)
 ' Build a short entry into a slot of planBuf.
@@ -1546,7 +1551,7 @@ PRI cycleTest() | maxDir, laps, bound, bPlanted, handle, served, bServed, pEntry
         openStatus := sd.openDirectory(@"/DHTEMPTY/NOSUCHD")
         closeIfOpen(openStatus)
     closeStatus := closeIfOpen(handle)
-    debug("  cycle: ", udec_(served), " entries in ", udec_(elapsed), " ms; ", udec_(laps), " laps of three expected")
+    debug[utils.CH_DETAIL]("  cycle: ", udec_(served), " entries in ", udec_(elapsed), " ms; ", udec_(laps), " laps of three expected")
     scoreSnapInto()
     bBack := putBack()
     utils.evaluateSubBool(bPlanted, @"DHTEMPTY holds CYCLIVE.TXT after its dots and deleted entries after it, and its FAT1 cell names itself (raw plant)", TRUE)
@@ -1575,7 +1580,7 @@ PRI plantEmpty(form) : bOk | sector, first, status, secIdx
 
     bOk := FALSE
     if bDamage
-        debug("  plant refused: an earlier put-back failed")
+        utils.note(@"  plant refused: an earlier put-back failed")
         return
     first, status := map.clusterZeroFrom(emptyClus, 2 * ENTRY_BYTES)
     if status <> sd.SUCCESS OR first <> -1
@@ -1934,7 +1939,7 @@ PRI cleanup() | bUnplanted, bBack, bAbsent, syncStatus, freeCount, hint, status,
     utils.evaluateSubValue(flushError, @"lastFlushError()", sd.SUCCESS)
     utils.showSubTestResults()
     if bStartKnown AND freeCount <> wantFree
-        debug("  FSInfo free count ", udec_(freeCount), ", at the start ", udec_(fsiStartFree), ", root clusters ", udec_(rootStartLen), " -> ", udec_(rootLen))
+        utils.noteValues4(@"  FSInfo free count %u, at the start %u, root clusters %u -> %u", freeCount, fsiStartFree, rootStartLen, rootLen)
 
 PRI removeTree()
 ' Delete every file and directory the suite makes, deepest first, through the driver. A name not
@@ -2012,10 +2017,10 @@ PRI scrubDir(pSfn) | status, sector, ofs, clus, cellA, cellB, nextClus, nextCell
             setCell(1, nextClus, 0)
             setCell(0, clus, END_MARK)
             setCell(1, clus, END_MARK)
-            debug("  leftover: a planted second cluster unlinked raw")
+            utils.note(@"  leftover: a planted second cluster unlinked raw")
     elseif cellA <> cellB
         setCell(0, clus, cellB)
-        debug("  leftover: a planted FAT1 cell set back to FAT2's")
+        utils.note(@"  leftover: a planted FAT1 cell set back to FAT2's")
     sector := map.clusterSector(clus)
     if sd.readSectorRaw(sector, @ioBuf) == sd.SUCCESS
         bytefill(@ioBuf + 2 * ENTRY_BYTES, 0, SECTOR_BYTES - 2 * ENTRY_BYTES)
@@ -2056,14 +2061,14 @@ PRI entryMatches(pEntry) : bOk | pName, attr, size
     bOk := FALSE
     map.entryNameText(@rawEnt, @nameText)
     if pEntry == 0
-        debug("  listing returned 0, ERROR() ", sdec_(sd.ERROR()), ", where the raw scan shows ", zstr_(@nameText))
+        utils.noteValues2(@"  listing returned 0, ERROR() %d, where the raw scan shows %s", sd.ERROR(), @nameText)
         return
     pName := sd.fileName()
     attr := sd.attributes()
     size := sd.fileSize()
     bOk := utils.bytesEqual(pEntry, @rawEnt, ENTRY_BYTES) AND strcomp(pName, @nameText) AND attr == map.entryAttr(@rawEnt) AND size == map.entrySize(@rawEnt)
     ifnot bOk
-        debug("  listed ", zstr_(pName), " attr ", uhex_byte_(attr), " size ", uhex_long_(size), "; the raw scan shows ", zstr_(@nameText), " attr ", uhex_byte_(map.entryAttr(@rawEnt)), " size ", uhex_long_(map.entrySize(@rawEnt)))
+        utils.noteValues6(@"  listed %s attr %b size %x; the raw scan shows %s attr %b size %x", pName, attr, size, @nameText, map.entryAttr(@rawEnt), map.entrySize(@rawEnt))
 
 PRI listDir(handle, dirClus) : bOk
 ' Judge a whole listing by handle against the raw scan of the directory.
@@ -2096,7 +2101,7 @@ PRI listRest(handle) : bOk | status, served, want, pEntry, why
         if status <> sd.SUCCESS
             quit
         ifnot entryMatches(sd.readDirectoryHandle(handle))
-            debug("  listing entry ", udec_(served), " differs from the raw scan")
+            utils.noteValue(@"  listing entry %u differs from the raw scan", served)
             return
         served++
     want := status
@@ -2106,7 +2111,7 @@ PRI listRest(handle) : bOk | status, served, want, pEntry, why
     why := sd.ERROR()
     bOk := pEntry == 0 AND why == want
     ifnot bOk
-        debug("  after ", udec_(served), " entries the raw scan ends with ", sdec_(status), "; the listing answered ", uhex_long_(pEntry), " with ERROR() ", sdec_(why))
+        utils.noteValues4(@"  after %u entries the raw scan ends with %d; the listing answered %x with ERROR() %d", served, status, pEntry, why)
 
 PRI listIndexed(dirClus, maxEntries) : bOk | status, idx, want, pEntry, why
 ' Judge readDirectory(0), readDirectory(1) ... in the working directory against the raw scan of
@@ -2133,10 +2138,10 @@ PRI listIndexed(dirClus, maxEntries) : bOk | status, idx, want, pEntry, why
         if status <> sd.SUCCESS
             quit
         if maxEntries > 0 AND idx == maxEntries
-            debug("  readDirectory() judged on the first ", udec_(idx), " entries; the directory lists more")
+            utils.noteValue(@"  readDirectory() judged on the first %u entries; the directory lists more", idx)
             return TRUE
         ifnot entryMatches(sd.readDirectory(idx))
-            debug("  readDirectory(", udec_(idx), ") differs from the raw scan")
+            utils.noteValue(@"  readDirectory(%u) differs from the raw scan", idx)
             return
         idx++
     want := status
@@ -2146,7 +2151,7 @@ PRI listIndexed(dirClus, maxEntries) : bOk | status, idx, want, pEntry, why
     why := sd.ERROR()
     bOk := pEntry == 0 AND why == want
     ifnot bOk
-        debug("  readDirectory(", udec_(idx), ") past the raw scan's last: ", uhex_long_(pEntry), " with ERROR() ", sdec_(why))
+        utils.noteValues3(@"  readDirectory(%u) past the raw scan's last: %x with ERROR() %d", idx, pEntry, why)
 
 PRI countVisible(dirClus) : count | status
 ' The entries the raw scan of a directory says a listing serves.
@@ -2251,7 +2256,7 @@ PRI snapFits(dirClusters) : bFits | rows
     rows := 3 + rootRowCount + dirClusters * (spc + 2)
     bFits := rows +<= SNAP_CAP
     ifnot bFits
-        debug("  snapshot needs ", udec_(rows), " rows, SNAP_CAP is ", udec_(SNAP_CAP))
+        utils.noteValues2(@"  snapshot needs %u rows, SNAP_CAP is %u", rows, SNAP_CAP)
         utils.recordNotRun(@"the snapshot of the root and the directories this test lists needs more rows than SNAP_CAP: the card's root is too long")
 
 PRI snapBase() : status | fsiSec
@@ -2290,7 +2295,7 @@ PRI snapFor(firstClus, secondClus) | status
         status := snapChain(secondClus)
     bSnapReady := status == sd.SUCCESS
     ifnot bSnapReady
-        debug("  snapshot not taken: ", sdec_(status))
+        utils.noteValue(@"  snapshot not taken: %d", status)
 
 PRI snapForCluster(clus) | status
 ' snapBase(), then one cluster and the FAT sectors of its cell: for a directory whose chain is
@@ -2306,7 +2311,7 @@ PRI snapForCluster(clus) | status
         status := map.snapAddFat(@snapTab, clus, clus)
     bSnapReady := status == sd.SUCCESS
     ifnot bSnapReady
-        debug("  snapshot not taken: ", sdec_(status))
+        utils.noteValue(@"  snapshot not taken: %d", status)
 
 PRI snapChain(clus) : status | length, idx
 ' Add every cluster of a directory's chain and the FAT sectors of their cells.
@@ -2341,7 +2346,7 @@ PRI snapCheck() : nUnexpected | nChanged, status, first
     if status == sd.SUCCESS
         status, nUnexpected, first := map.snapUnexpected(@snapTab, @allowList, 0)
     if nUnexpected <> 0
-        debug("  snapshot: ", udec_(nUnexpected), " sector(s) changed, the first ", sdec_(first), " (status ", sdec_(status), ")")
+        utils.noteValues3(@"  snapshot: %u sector(s) changed, the first %d (status %d)", nUnexpected, first, status)
 
 PRI scoreSnap()
 ' Score, as one sub-check, that no sector of the snapshot changed.
@@ -2408,7 +2413,7 @@ PRI putBack() : bOk | idx, secIdx, status, first
     sd.setTestInvalidateCaches()
     ifnot bOk
         bDamage := TRUE
-        debug("  put-back FAILED: later plants are refused")
+        utils.note(@"  put-back FAILED: later plants are refused")
 
 PRI setCell(fatCopy, clus, value) : status | sector, idx
 ' Write the low 28 bits of a cluster's cell in one FAT raw, keeping its high 4.
@@ -2438,7 +2443,7 @@ PRI writeGuarded(sector, pBuf) : status
         status := sd.writeSectorRaw(sector, pBuf)
     else
         status := sd.E_INVALID_PARAM
-        debug("  GUARD: raw write refused outside the volume's FATs and data, sector ", udec_(sector))
+        utils.noteValue(@"  GUARD: raw write refused outside the volume's FATs and data, sector %u", sector)
 
 PRI plantFat1Clean() : bOk | copyIdx, cell, status
 ' In raw mode: set FAT[1]'s clean-shutdown and no-disk-error bits in the first sector of both
@@ -2496,7 +2501,7 @@ PRI restoreFat1() : bRestored | copyIdx
         if sd.readSectorRaw(fat1Sec[copyIdx], @ioBuf) <> sd.SUCCESS
             bRestored := FALSE
         elseif ioBuf[FAT1_CELL] <> fat1Found[copyIdx]
-            debug("  FAT", udec_(copyIdx + 1), "[1] after the last unmount ", uhex_long_(ioBuf[FAT1_CELL]), ", as found ", uhex_long_(fat1Found[copyIdx]))
+            utils.noteValues3(@"  FAT%u[1] after the last unmount %x, as found %x", copyIdx + 1, ioBuf[FAT1_CELL], fat1Found[copyIdx])
             ioBuf[FAT1_CELL] := fat1Found[copyIdx]
             if sd.writeSectorRaw(fat1Sec[copyIdx], @ioBuf) <> sd.SUCCESS
                 bRestored := FALSE

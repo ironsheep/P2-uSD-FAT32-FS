@@ -1,3 +1,4 @@
+{Spin2_v46}
 '' =================================================================================================
 ''
 ''   File....... SD_RT_directory_tests.spin2
@@ -124,6 +125,10 @@ CON
      ' cogs are the observer (cog 0) and the suite (cog 1); it starts no helper cog, and the
      ' driver's worker (cog 2) is never in the mask. Cog map: isp_rt_utilities COG_*.
      DEBUG_COGS      = %0000_0011
+
+     ' The debug channels this suite compiles: the one set every suite and isp_rt_utilities
+     ' share, chosen by -D VERBOSE_DIAG (see RT_DEBUG_MASK there).
+     DEBUG_MASK      = utils.RT_DEBUG_MASK
 
      ' The debugger's receive pin, and the pin it holds the clock frequency on between debug
      ' interrupts. The default (P63) is the bus monitor's SCK lane, so it moves to P54. P54 must
@@ -662,9 +667,9 @@ PRI showCard() | status, index
     bytefill(@cidBuf, 0, 16)
     status := sd.readCIDRaw(@cidBuf)
     index := cards.findCard(@cidBuf)
-    debug("  card: ", zstr_(cards.cardName(index)), " (CID read ", sdec_(status), "), ", udec_(sd.cardSizeSectors()), " sectors")
-    debug("  volume: ", udec_(map.secPerClus()), " sectors per cluster, ", udec_(map.clusterCount()), " clusters, root cluster ", udec_(map.rootCluster()), ", data from sector ", udec_(map.dataStart()))
-    debug("  CRC checking ", sdec_(sd.commandCRCChecking()), ", card capabilities ", uhex_(sd.cardCapabilities()))
+    utils.noteValues3(@"  card: %s (CID read %d), %u sectors", cards.cardName(index), status, sd.cardSizeSectors())
+    debug[utils.CH_DETAIL]("  volume: ", udec_(map.secPerClus()), " sectors per cluster, ", udec_(map.clusterCount()), " clusters, root cluster ", udec_(map.rootCluster()), ", data from sector ", udec_(map.dataStart()))
+    debug[utils.CH_DETAIL]("  CRC checking ", sdec_(sd.commandCRCChecking()), ", card capabilities ", uhex_(sd.cardCapabilities()))
 
 PRI fixturesReady() : bOk | status, freeCount, fsiStatus, rootStatus
 ' Remove what an earlier run left, then take FSInfo's free count after a sync() as the count the
@@ -1776,7 +1781,7 @@ PRI lastSlotCases() | bOk, clus, handle, closeStatus, writes, clusB, eStatus, eS
         writes := sd.getTestWriteCallCount()
         closeStatus := closeOrFail(handle)
         lastWrites := writes
-        debug("  the growing create made ", udec_(writes), " writes")
+        debug[utils.CH_DETAIL]("  the growing create made ", udec_(writes), " writes")
         utils.startTest(@"A create into the last slot of a directory's last cluster takes that slot and grows the directory by one zeroed cluster that was free, linked after it in both FATs; FSInfo one lower after sync() (raw)")
         utils.setCheckCountPerTest(CG_BASE_CHECKS + growChecks(GROW_LAST))
         judgeCreate(clus, @sfXclast, GROW_LAST, 1, handle, closeStatus)
@@ -1832,7 +1837,7 @@ PRI demandCase() | bOk, clus, handle, closeStatus, writes
     writes := sd.getTestWriteCallCount()
     closeStatus := closeOrFail(handle)
     demandWrites := writes
-    debug("  the create into the full directory made ", udec_(writes), " writes")
+    debug[utils.CH_DETAIL]("  the create into the full directory made ", udec_(writes), " writes")
     utils.startTest(@"A create into a full directory on a volume with room grows it on demand: the entry takes the first slot of a new zeroed cluster that was free, linked after the last in both FATs; FSInfo one lower after sync() (raw)")
     utils.setCheckCountPerTest(CG_BASE_CHECKS + growChecks(GROW_DEMAND))
     judgeCreate(clus, @sfXdnew, GROW_DEMAND, 1, handle, closeStatus)
@@ -1860,7 +1865,7 @@ PRI demandNewDirCases() | bOk, clus, status, subClus, writes
         writes := sd.getTestWriteCallCount()
         if status == sd.SUCCESS
             ndDemandWrites := writes
-        debug("  the newDirectory() into the full directory made ", udec_(writes), " writes")
+        debug[utils.CH_DETAIL]("  the newDirectory() into the full directory made ", udec_(writes), " writes")
         utils.startTest(@"newDirectory() into a full directory grows the parent on demand: its entry takes the first slot of the parent's new cluster, it takes a cluster of its own, and its .. names the parent's first cluster; FSInfo two lower after sync() (raw)")
         utils.setCheckCountPerTest(ND_BASE_CHECKS + growChecks(GROW_DEMAND))
         judgeNewDir(clus, @dsDotsub, clus, GROW_DEMAND, 2, status)
@@ -2031,7 +2036,7 @@ PRI partialCase(pTitle, pNextTitle, idx, bWriteFails) | bOk, clus, grown, leakCl
         ifnot utils.requireSetup(lowStatus == sd.SUCCESS, @"SETUP: the free clusters below the one the growth takes found, FAT1 read raw")
             sd.changeDirectory(@"/")
             return
-        debug("  free clusters below the growth: ", udec_(nHoles), " (the test marks up to ", udec_(HOLE_MAX), ")")
+        debug[utils.CH_DETAIL]("  free clusters below the growth: ", udec_(nHoles), " (the test marks up to ", udec_(HOLE_MAX), ")")
         if nHoles > HOLE_MAX
             utils.startTest(pTitle)
             utils.recordNotRun(@"more than 256 free clusters lie below the growth, so the test cannot mark them all allocated")
@@ -2148,9 +2153,9 @@ PRI rootSecondClusterCase() | rootClus, firstSec, bOk, bFilled, bFull, status, c
     ifnot utils.requireSetup(bOk, @"SETUP: the root's chain, its last cell in both FATs and FSInfo's count read raw, its sectors snapshotted, and its first cluster read (raw)")
         return
     if rootOrigLen == 1
-        debug("  the root is one cluster: its free slots are filled raw and the new directory's entry grows it")
+        debug[utils.CH_DETAIL]("  the root is one cluster: its free slots are filled raw and the new directory's entry grows it")
     else
-        debug("  the root already spans ", udec_(rootOrigLen), " clusters: its layout is used, and only its first cluster's free slots are filled raw")
+        debug[utils.CH_DETAIL]("  the root already spans ", udec_(rootOrigLen), " clusters: its layout is used, and only its first cluster's free slots are filled raw")
 
     bRootTouched := TRUE
     bFilled := fillRootFree()
@@ -2284,14 +2289,14 @@ PRI cutRootBack() | rootClus, status, eStatus, bGone, bEmpty, bSteps, len, idx, 
     status, nChanged, firstBad := map.snapUnexpected(@rootSnap, @allowList, 0)
     bClean := status == sd.SUCCESS AND nChanged == 0
     ifnot bClean
-        debug("  root snapshot: status ", sdec_(status), ", ", sdec_(nChanged), " sectors changed, first ", sdec_(firstBad))
+        utils.noteValues3(@"  root snapshot: status %d, %d sectors changed, first %d", status, nChanged, firstBad)
     if bRootSnapPart
-        debug("  the root's chain is over ", udec_(ROOT_SNAP_CAP), " sectors: the CRC check covers its first cluster only")
+        debug[utils.CH_DETAIL]("  the root's chain is over ", udec_(ROOT_SNAP_CAP), " sectors: the CRC check covers its first cluster only")
     bFsi := sd.sync() == sd.SUCCESS
     freeNow, hintNow, status := map.fsInfo()
     bFsi := bFsi AND status == sd.SUCCESS AND freeNow == rootFreeBefore AND map.isDataCluster(hintNow)
     ifnot bFsi
-        debug("  FSInfo: free ", udec_(rootFreeBefore), " -> ", udec_(freeNow), ", hint ", udec_(hintNow))
+        utils.noteValues3(@"  FSInfo: free %u -> %u, hint %u", rootFreeBefore, freeNow, hintNow)
 
     utils.startTest(@"CLEAN-UP: the root is cut back to how it was: ROOT2ND deleted, the filled slots written back, the clusters it gained cut from its chain and freed in both FATs, its sectors, FAT window cells and FSInfo's free count as found (raw)")
     utils.setCheckCountPerTest(ROOT_CLEAN_CHECKS)
@@ -2867,7 +2872,7 @@ PRI past4GiBGroup() | spc, firstHigh, highClus, lowerSec, pLowerWhy, tries, next
         bOk := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS AND bOk
     ifnot utils.requireSetup(bOk, @"SETUP: the hint found before the suite's first write is known, the sectors 4 GiB below the cluster snapshotted where the check runs, then unmounted, the hint planted raw past LBA 8,388,608 and FAT[1] planted clean, and mounted again (raw)")
         return
-    debug("  the hint is planted at cluster ", udec_(highClus), ", sector ", udec_(map.clusterSector(highClus)))
+    debug[utils.CH_DETAIL]("  the hint is planted at cluster ", udec_(highClus), ", sector ", udec_(map.clusterSector(highClus)))
 
     status := sd.newDirectory(@"HIGHDIR")
     eStatus, eSec, eOfs := map.findEntry83(map.ROOT_DIR, @dsHighdir)
@@ -2956,7 +2961,7 @@ PRI cleanup() | bAbsent, syncStatus, freeCount, hint, status, flushError, rootLe
     utils.evaluateSubValue(flushError, @"lastFlushError()", sd.SUCCESS)
     utils.showSubTestResults()
     if freeCount <> fsiStartFree
-        debug("  FSInfo free count ", udec_(freeCount), ", at the start ", udec_(fsiStartFree), ", root clusters ", udec_(rootStartLen), " -> ", udec_(rootLen))
+        utils.noteValues4(@"  FSInfo free count %u, at the start %u, root clusters %u -> %u", freeCount, fsiStartFree, rootStartLen, rootLen)
 
 PRI removeAll() | idx, pPath, clus, status
 ' Delete the files that hold clusters, by path; then, deepest first, wipe each of the suite's
@@ -3078,7 +3083,7 @@ PRI judgeNewDir(parentClus, pSfn, dotDotWant, growth, fsiDelta, callStatus) | eS
     utils.evaluateSubBool(status == sd.SUCCESS AND nUnexp == 0, @"no other FAT cell changed, in FAT1 and FAT2, in the FAT sectors held (raw)", TRUE)
     utils.evaluateSubBool(snapClean(), @"no other sector changed: the parent directory, both boot records and the data windows (raw snapshot)", TRUE)
     utils.evaluateSubBool(fsiDropped(fsiDelta, FALSE), @"after sync(), FSInfo's free count is lower by the clusters taken, and its next-free hint names a data cluster (raw)", TRUE)
-    debug("  ND: entry ", sdec_(eStatus), ", cluster ", udec_(clus), ", dots ", udec_(dotClus), " ", udec_(dotDotClus), ", grown ", udec_(gGrown), ", FAT cells ", sdec_(nUnexp), " (first ", sdec_(firstBad), ")")
+    debug[utils.CH_DETAIL]("  ND: entry ", sdec_(eStatus), ", cluster ", udec_(clus), ", dots ", udec_(dotClus), " ", udec_(dotDotClus), ", grown ", udec_(gGrown), ", FAT cells ", sdec_(nUnexp), " (first ", sdec_(firstBad), ")")
 
 PRI judgeCreate(dirClus, pSfn, growth, fsiDelta, handle, closeStatus) | eStatus, eSec, eOfs, diff, nUnexp, firstBad, status
 ' The verdict on a create that must have succeeded, for what it does to its directory:
@@ -3114,7 +3119,7 @@ PRI judgeCreate(dirClus, pSfn, growth, fsiDelta, handle, closeStatus) | eStatus,
     utils.evaluateSubBool(status == sd.SUCCESS AND nUnexp == 0, @"no other FAT cell changed, in FAT1 and FAT2, in the FAT sectors held (raw)", TRUE)
     utils.evaluateSubBool(snapClean(), @"no other sector changed: the directory, both boot records and the data windows (raw snapshot)", TRUE)
     utils.evaluateSubBool(fsiDropped(fsiDelta, FALSE), @"after sync(), FSInfo's free count is lower by the clusters taken, and its next-free hint names a data cluster (raw)", TRUE)
-    debug("  CG: entry ", sdec_(eStatus), " at sector ", udec_(eSec), " offset ", udec_(eOfs), ", grown ", udec_(gGrown), ", FAT cells ", sdec_(nUnexp), " (first ", sdec_(firstBad), ")")
+    debug[utils.CH_DETAIL]("  CG: entry ", sdec_(eStatus), " at sector ", udec_(eSec), " offset ", udec_(eOfs), ", grown ", udec_(gGrown), ", FAT cells ", sdec_(nUnexp), " (first ", sdec_(firstBad), ")")
 
 PRI judgeGrowth(dirClus, growth, eStatus, eSec, eOfs) | len, lastCell, status, grown, zeroAt, bChain, bLoc
 ' The growth sub-checks, growChecks(growth) of them: the directory's chain as before, or one
@@ -3733,7 +3738,7 @@ PRI snapClean() : bClean | status, nUnexp, firstSec
     status, nUnexp, firstSec := map.snapUnexpected(@snapTab, @allowList, allowCount)
     bClean := status == sd.SUCCESS AND nUnexp == 0
     ifnot bClean
-        debug("  snapshot: status ", sdec_(status), ", ", sdec_(nUnexp), " sectors changed outside the allowed, first ", sdec_(firstSec))
+        utils.noteValues3(@"  snapshot: status %d, %d sectors changed outside the allowed, first %d", status, nUnexp, firstSec)
 
 PRI fsiDropped(delta, bHintKept) : bOk | status, freeNow, hintNow
 ' sync(), then whether FSInfo's free count fell by delta from the before-state, with its hint as
@@ -3754,7 +3759,7 @@ PRI fsiDropped(delta, bHintKept) : bOk | status, freeNow, hintNow
     else
         bOk := bOk AND map.isDataCluster(hintNow)
     ifnot bOk
-        debug("  FSInfo: free ", udec_(fsiFreeBefore), " -> ", udec_(freeNow), ", hint ", udec_(fsiHintBefore), " -> ", udec_(hintNow), ", fall expected ", udec_(delta))
+        utils.noteValues5(@"  FSInfo: free %u -> %u, hint %u -> %u, fall expected %u", fsiFreeBefore, freeNow, fsiHintBefore, hintNow, delta)
 
 PRI fsiUnknown(bHintKept) : bOk | status, freeNow, hintNow
 ' sync(), then whether FSInfo's free count reads $FFFF_FFFF, "not known": the driver gave up its
@@ -3775,7 +3780,7 @@ PRI fsiUnknown(bHintKept) : bOk | status, freeNow, hintNow
     else
         bOk := bOk AND map.isDataCluster(hintNow)
     ifnot bOk
-        debug("  FSInfo: free ", udec_(fsiFreeBefore), " -> ", udec_(freeNow), " (unknown expected), hint ", udec_(fsiHintBefore), " -> ", udec_(hintNow))
+        utils.noteValues4(@"  FSInfo: free %u -> %u (unknown expected), hint %u -> %u", fsiFreeBefore, freeNow, fsiHintBefore, hintNow)
 
 PRI fsiReseeded(bHintKept) : bOk | status, exactSectors, rawFree, rawStatus, freeNow, hintNow
 ' freeSpaceExact(), then sync(), then whether FSInfo's free count is the count of free cells in
@@ -3802,7 +3807,7 @@ PRI fsiReseeded(bHintKept) : bOk | status, exactSectors, rawFree, rawStatus, fre
     else
         bOk := bOk AND map.isDataCluster(hintNow)
     ifnot bOk
-        debug("  FSInfo: free ", udec_(freeNow), ", raw free cells ", udec_(rawFree), " (", sdec_(rawStatus), "), freeSpaceExact() ", udec_(exactSectors), " sectors, hint ", udec_(hintNow), " (was ", udec_(fsiHintBefore), ")")
+        utils.noteValues6(@"  FSInfo: free %u, raw free cells %u (%d), freeSpaceExact() %u sectors, hint %u (was %u)", freeNow, rawFree, rawStatus, exactSectors, hintNow, fsiHintBefore)
 
 PRI allowReset()
 ' Empty the lists of sectors and FAT cells a call may change.

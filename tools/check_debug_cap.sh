@@ -28,13 +28,42 @@
 # contributes nothing -- measured: a bare vehicle and a vehicle including the whole driver
 # both measure 2_945 bytes, which is fixed subsystem overhead.
 #
+# *** THE REGRESSION SUITES HAVE A TIGHTER TARGET: 6_000 BYTES IN THE DEFAULT BUILD. ***
+# Every src/regression-tests/SD_RT_* suite shares the same ~4_500 bytes (the fixed subsystem
+# overhead plus isp_rt_utilities), so the 12_000 gate left a suite room to grow by hundreds of
+# statements before anything said so. A suite's default build must measure at or below
+# SUITE_CAP; the same suite built with -D VERBOSE_DIAG (every debug channel on) must stay under
+# the 12_000 gate. Above its target a suite FAILS, whatever its headroom to the gate.
+#
+# HOW A SUITE STAYS UNDER IT, in this order:
+#  1. Compile-time channels. A statement written debug[utils.CH_DETAIL](...) is compiled only
+#     when its bit is set in the DEBUG_MASK of the object that holds it; a clear channel costs
+#     no record and no byte. The two channels (CH_DETAIL supplementary values, CH_TRACE
+#     narration) and the default mask live in isp_rt_utilities (RT_DEBUG_MASK); every suite
+#     sets DEBUG_MASK = utils.RT_DEBUG_MASK. Default: neither channel (failure detail is a note
+#     line, never a channel). No driver call that issues a command may sit in a channel
+#     statement's argument list.
+#     -D VERBOSE_DIAG compiles all three.
+#  2. Text in DAT. The cap counts debug() FORMAT STRINGS; it does not count DAT strings. A line
+#     written utils.note(@"text") or utils.noteValues3(@"label %u %x %s", a, b, c) is data at
+#     the call site and one shared debug(zstr_(...)) record in isp_rt_utilities, whatever the
+#     number of call sites. The same holds for debug(zstr_(@txtName)) with the text in DAT.
+#  3. Plain debug() only for the lines a tool parses, banners, totals and failure reasons.
+# Never delete a diagnostic to make room: gate it behind a channel or move its text to DAT.
+#
+# NOTE ON "records": the count below is taken from pnut-ts's preprocessed text, so it counts every
+# debug( and debug[N]( statement in the source, including those of a channel the mask clears. It
+# is therefore an upper bound on the compiled records, which is the safe direction.
+#
 # Usage:
 #   ./check_debug_cap.sh                       # every vehicle in the built-in roster
 #   ./check_debug_cap.sh <file.spin2> [arm...] # one file, optionally specific -D arms
-#   ./check_debug_cap.sh --suites              # every regression suite, found by name
+#   ./check_debug_cap.sh --suites              # every regression suite, default and VERBOSE_DIAG
+#   ./check_debug_cap.sh --changed             # every program reached by a file changed against
+#                                              # HEAD, measured now and at HEAD; FAILS on growth
 #   ./check_debug_cap.sh --all                 # every buildable program (slow)
 #
-# Exit 0 = every arm under the cap.  Exit 1 = at least one arm over.
+# Exit 0 = every arm under its cap.  Exit 1 = at least one arm over (or, with --changed, grown).
 
 set -u
 # Capture the tools/ directory BEFORE the cd, or a later source resolves against the repo
@@ -52,7 +81,9 @@ cd "$(dirname "$0")/.." || exit 1
 # A dropped intermediate must not be able to poison a different tool, so clean on every exit
 # path rather than only the happy one.
 cleanup_pre() { find . -name '*__pre.spin2' -not -path './.git/*' -delete 2>/dev/null || true; }
-trap cleanup_pre EXIT INT TERM
+trap cleanup_pre EXIT
+trap 'cleanup_pre; exit 130' INT
+trap 'cleanup_pre; exit 143' TERM
 
 # ⛔⛔ 16_384 IS THE DOCUMENTED CAP AND IT IS NOT THE USABLE ONE. On hardware, completion
 # tracks headroom exactly:
@@ -72,6 +103,10 @@ trap cleanup_pre EXIT INT TERM
 # the limit, and that wastes more time than the margin costs. Raising this without a hardware
 # run that completes is how the last false green happened.
 CAP=12000
+# The regression suites' default-build target (see the header). Their -D VERBOSE_DIAG build is
+# held to CAP above.
+SUITE_CAP=6000
+SUITE_WARN_MARGIN=300
 # ⛔ macOS has no `timeout`(1). Calling it unconditionally made EVERY compile score
 # COMPILE_FAIL on macOS, so this gate failed 100% of the time and reported nothing
 # about the cap -- a gate that always fails teaches people to ignore it, which is the
@@ -127,6 +162,27 @@ count_records() {                  # count_records <file> <arm-defines...>
     echo "$n"
 }
 
+is_suite() {                       # is_suite <file> -> 0 for a regression suite
+    case "$1" in src/regression-tests/SD_RT_*) return 0;; esac
+    return 1
+}
+
+cap_for() {                        # cap_for <file> <arm> -> the byte cap that build is held to
+    if is_suite "$1"; then
+        case "$2" in *VERBOSE_DIAG*) echo "$CAP"; return;; esac
+        echo "$SUITE_CAP"; return
+    fi
+    echo "$CAP"
+}
+
+margin_for() {                     # margin_for <file> <arm> -> headroom below which a row is THIN
+    if is_suite "$1"; then
+        case "$2" in *VERBOSE_DIAG*) echo "$WARN_MARGIN"; return;; esac
+        echo "$SUITE_WARN_MARGIN"; return
+    fi
+    echo "$WARN_MARGIN"
+}
+
 check_file() {                     # check_file <file> [arms...]
     local f="$1"; shift
     local arms=("$@")
@@ -136,17 +192,23 @@ check_file() {                     # check_file <file> [arms...]
         local label="${a:-(no define)}"
         local dbg; dbg=$(measure "$f" $a)
         local recs; recs=$(count_records "$f" $a)
+        local cap; cap=$(cap_for "$f" "$a")
+        local margin; margin=$(margin_for "$f" "$a")
         if [ "$dbg" = "COMPILE_FAIL" ]; then
             printf "   %-34s COMPILE FAILED\n" "$label"; fail=1; broke=1; continue
         fi
-        if [ "$dbg" -gt "$CAP" ]; then
-            printf "   %-34s %6s  OVER THE GATE by %s -- past the limit a build fails silently on the board\n" "$label" "$dbg" "$((dbg-CAP))"
+        if [ "$dbg" -gt "$cap" ]; then
+            if [ "$cap" -eq "$SUITE_CAP" ]; then
+                printf "   %-34s %6s  OVER THE SUITE TARGET of %s by %s\n" "$label" "$dbg" "$cap" "$((dbg-cap))"
+            else
+                printf "   %-34s %6s  OVER THE GATE by %s -- past the limit a build fails silently on the board\n" "$label" "$dbg" "$((dbg-cap))"
+            fi
             fail=1
-        elif [ $((CAP-dbg)) -lt "$WARN_MARGIN" ]; then
-            printf "   %-34s %6s  ok but THIN -- only %s bytes of headroom\n" "$label" "$dbg" "$((CAP-dbg))"
+        elif [ $((cap-dbg)) -lt "$margin" ]; then
+            printf "   %-34s %6s  ok but THIN -- only %s bytes of headroom to %s\n" "$label" "$dbg" "$((cap-dbg))" "$cap"
             thin=1
         else
-            printf "   %-34s %6s  ok (%s free)" "$label" "$dbg" "$((CAP-dbg))"
+            printf "   %-34s %6s  ok (%s free of %s)" "$label" "$dbg" "$((cap-dbg))" "$cap"
         fi
         # second ceiling, reported on the same row
         if [ "${recs:-0}" -gt "$REC_CAP" ]; then
@@ -195,9 +257,137 @@ if [ "${1:-}" = "--all" ]; then
         check_file "${f#$ROOT/}" ""
     done
 elif [ "${1:-}" = "--suites" ]; then
+    # Each suite twice: the default build, held to SUITE_CAP, and the build with every debug
+    # channel on, held to the 12_000 gate.
     for f in src/regression-tests/SD_RT_*_tests.spin2; do
         [ -f "$f" ] || continue
-        check_file "$f" ""
+        check_file "$f" "" "-D VERBOSE_DIAG"
+    done
+elif [ "${1:-}" = "--changed" ]; then
+    # *** THE PER-CHANGE AUDIT: A FILE THAT CHANGED MUST NOT GROW ANY PROGRAM'S DEBUG DATA. ***
+    # Every program that reaches a .spin2 changed against HEAD (staged, unstaged or new) is
+    # measured now and at HEAD, default build. FAIL on any growth in bytes or statements, and
+    # on a suite above SUITE_CAP / any program above CAP. HEAD is read with `git archive` into
+    # a temporary tree that is removed on every exit path: nothing is stashed, checked out or
+    # left behind, and the working tree is never touched.
+    #
+    # REACHABILITY is by the OBJ sections, as compile_one.sh finds it: an entry of the form
+    #   name : "file"
+    # names a child, a program is a .spin2 that no OBJ entry names, and a program reaches a
+    # file when the file is the program or any object below it. A loose match can only add a
+    # program to the set. No associative arrays: bash 3.2.
+    TMPROOT="$(mktemp -d "${TMPDIR:-/tmp}/debugcap.XXXXXX")" || { echo "cannot make a temp dir" >&2; exit 2; }
+    cleanup_all() { rm -rf "$TMPROOT"; cleanup_pre; }
+    trap cleanup_all EXIT
+    trap 'cleanup_all; exit 130' INT
+    trap 'cleanup_all; exit 143' TERM
+    CHANGED_LIST="$TMPROOT/changed"
+    ALL_LIST="$TMPROOT/all"
+    CHILD_DIR="$TMPROOT/children"
+    mkdir -p "$CHILD_DIR"
+    { git diff --name-only HEAD -- '*.spin2'; git ls-files --others --exclude-standard -- '*.spin2'; } 2>/dev/null \
+        | grep -v '__pre\.spin2$' | sort -u > "$CHANGED_LIST"
+    git ls-files --cached --others --exclude-standard -- '*.spin2' | grep -v '__pre\.spin2$' | sort -u > "$ALL_LIST"
+    if [ ! -s "$CHANGED_LIST" ]; then
+        echo "No .spin2 file differs from HEAD. Nothing to measure."
+        exit 0
+    fi
+    # the OBJ children of every source, one file of basenames per source
+    OBJ_RE='^[[:space:]]*[A-Za-z_0-9]+(\[[^]]*\])?[[:space:]]*:[[:space:]]*"[^"]+"'
+    while IFS= read -r src; do
+        [ -f "$src" ] || continue
+        b="$(basename "$src" .spin2)"
+        grep -oE "$OBJ_RE" "$src" 2>/dev/null | sed -E 's/.*"([^"]+)".*/\1/' | sed -E 's/\.spin2$//' | sort -u > "$CHILD_DIR/$b"
+    done < "$ALL_LIST"
+    # programs: sources whose basename no other source names
+    cat "$CHILD_DIR"/* 2>/dev/null | sort -u > "$TMPROOT/named"
+    closure_has_changed() {        # closure_has_changed <program-basename> -> 0 when it reaches a changed file
+        local seen=" " todo="$1" cur kid
+        while [ -n "$todo" ]; do
+            cur="${todo%% *}"
+            if [ "$todo" = "$cur" ]; then todo=""; else todo="${todo#* }"; fi
+            case "$seen" in *" $cur "*) continue;; esac
+            seen="$seen$cur "
+            if grep -q -E "(^|/)${cur}\.spin2\$" "$CHANGED_LIST"; then return 0; fi
+            [ -f "$CHILD_DIR/$cur" ] || continue
+            for kid in $(cat "$CHILD_DIR/$cur"); do todo="$todo $kid"; done
+        done
+        return 1
+    }
+    PROGRAMS="$TMPROOT/programs"
+    : > "$PROGRAMS"
+    while IFS= read -r src; do
+        [ -f "$src" ] || continue
+        b="$(basename "$src" .spin2)"
+        # a regression suite is always a program, although a diagnostic names some as objects
+        case "$b" in
+            SD_RT_*_tests) ;;
+            *) grep -qx "$b" "$TMPROOT/named" && continue;;
+        esac
+        # a program must be a place a vehicle lives; skip tools-side fixtures and scratch
+        case "$src" in tools/*|*/archive/*) continue;; esac
+        if closure_has_changed "$b"; then echo "$src" >> "$PROGRAMS"; fi
+    done < "$ALL_LIST"
+    if [ ! -s "$PROGRAMS" ]; then
+        echo "The changed files reach no program. Nothing to measure."
+        exit 0
+    fi
+    HEADTREE="$TMPROOT/head"
+    mkdir -p "$HEADTREE"
+    # A baseline that could not be read must never be taken for "every program is new": both
+    # halves of the pipe are checked, and so is the tree they should have produced.
+    git archive HEAD -- src diagnostic-tests 2>"$TMPROOT/archive.err" | tar -x -C "$HEADTREE" 2>>"$TMPROOT/archive.err"
+    archive_status=("${PIPESTATUS[@]}")
+    if [ "${archive_status[0]}" -ne 0 ] || [ "${archive_status[1]}" -ne 0 ] || [ ! -d "$HEADTREE/src" ]; then
+        echo "RESULT: FAIL -- the HEAD baseline could not be read (git archive exit ${archive_status[0]}, tar exit ${archive_status[1]}):" >&2
+        sed 's/^/        /' "$TMPROOT/archive.err" >&2
+        echo "        Nothing was compared; this is not a statement about DEBUG growth." >&2
+        exit 1
+    fi
+    echo "Changed against HEAD:"; sed 's/^/   /' "$CHANGED_LIST"
+    echo
+    echo "Statement counts (the last column) count every debug( and debug[N]( statement in the source,"
+    echo "including those of a debug channel the mask clears, so they bound the compiled records from above."
+    echo "A regression suite is also built with -D VERBOSE_DIAG (every channel on): it must stay at or"
+    echo "below ${CAP} bytes. The default build must not grow against HEAD."
+    echo
+    printf "%-52s %9s %9s %7s %9s   %s\n" "program" "HEAD" "now" "change" "verbose" "statements HEAD -> now"
+    for prog in $(cat "$PROGRAMS"); do
+        now=$(measure "$prog")
+        nrec=$(count_records "$prog")
+        if [ "$now" = "COMPILE_FAIL" ]; then
+            printf "%-52s %9s %9s %7s %9s   COMPILE FAILED\n" "$prog" "-" "-" "-" "-"; fail=1; broke=1; continue
+        fi
+        was="-"; wrec="-"; verdict="ok"
+        if [ -f "$HEADTREE/$prog" ]; then
+            was=$( cd "$HEADTREE" && measure "$prog" )
+            wrec=$( cd "$HEADTREE" && count_records "$prog" )
+            if [ "$was" = "COMPILE_FAIL" ]; then
+                was="-"; wrec="-"; verdict="HEAD did not compile (no baseline)"
+            fi
+        fi
+        delta="new"
+        if [ "$was" != "-" ]; then
+            delta=$((now - was))
+            [ "$now" -gt "$was" ] && { verdict="GREW by $((now-was)) bytes"; fail=1; }
+            if [ "$wrec" != "-" ] && [ "$nrec" -gt "$wrec" ]; then
+                verdict="$verdict; $((nrec-wrec)) more statements"; fail=1
+            fi
+        fi
+        cap=$(cap_for "$prog" "")
+        if [ "$now" -gt "$cap" ]; then
+            verdict="$verdict; OVER ${cap}"; fail=1
+        fi
+        verbose="-"
+        if is_suite "$prog"; then
+            verbose=$(measure "$prog" -D VERBOSE_DIAG)
+            if [ "$verbose" = "COMPILE_FAIL" ]; then
+                verdict="$verdict; VERBOSE_DIAG BUILD FAILED"; fail=1; broke=1; verbose="-"
+            elif [ "$verbose" -gt "$CAP" ]; then
+                verdict="$verdict; VERBOSE_DIAG OVER ${CAP}"; fail=1
+            fi
+        fi
+        printf "%-52s %9s %9s %7s %9s   %s -> %s   %s\n" "$prog" "$was" "$now" "$delta" "$verbose" "$wrec" "$nrec" "$verdict"
     done
 elif [ $# -ge 1 ]; then
     f="$1"; shift
@@ -268,10 +458,12 @@ if [ "$broke" -ne 0 ]; then
     exit 1
 fi
 if [ "$fail" -ne 0 ]; then
-    echo "RESULT: FAIL -- at least one arm exceeds the ${CAP}-byte DEBUG cap."
-    echo "        Such a build produces NO debug output at all, which on hardware"
-    echo "        looks exactly like a dead board. Gate debug call sites behind the"
-    echo "        arm that needs them; do not delete diagnostics."
+    echo "RESULT: FAIL -- at least one arm exceeds its DEBUG cap (${CAP} bytes; ${SUITE_CAP} for a"
+    echo "        regression suite's default build) or, with --changed, grew against HEAD."
+    echo "        Past the ${CAP}-byte gate a build produces NO debug output at all, which on"
+    echo "        hardware looks exactly like a dead board. Move a line's text to DAT"
+    echo "        (utils.noteValues3(@\"label %u\", ...)) or gate it behind a debug[N] channel"
+    echo "        (utils.CH_DETAIL); do not delete diagnostics."
     exit 1
 fi
 [ "$thin" -ne 0 ] && echo "RESULT: PASS, with thin margins noted above."

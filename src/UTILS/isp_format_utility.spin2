@@ -105,6 +105,11 @@ CON
     FMT_GUARD_LONGS   = 4
     FMT_GUARD_BYTE    = $CC
 
+    ' The longest diagnostic line sayFmt1() to sayFmt8() build, in bytes with its end mark (a
+    ' multiple of 4), and the room kept below it for the longest number
+    FMT_LINE_MAX      = 160
+    FMT_LINE_SLACK    = 20
+
 OBJ
 
     sd   : "micro_sd_fat32_fs"           ' SD card driver (smart pins + streamer)
@@ -571,11 +576,11 @@ PRI doFormat() : bSuccess | ok, rdStatus
 
     bSuccess := false
 
-    debug("==============================================")
-    debug("  SD Card FAT32 Formatter")
-    debug("  Volume Label: [", zstr_(@volumeLabel), "]")
-    debug("==============================================")
-    debug(" ")
+    say(@"==============================================")
+    say(@"  SD Card FAT32 Formatter")
+    sayFmt1(@"  Volume Label: [%s]", @volumeLabel)
+    say(@"==============================================")
+    say(@" ")
 
     ' A label with a character a FAT name may not hold is refused before the card is touched
     ok := (labelStatus == sd.SUCCESS)
@@ -583,134 +588,116 @@ PRI doFormat() : bSuccess | ok, rdStatus
         if labelBad <> 0
             debug("ERROR: Volume label holds ", uhex_byte_(labelBad), ", which a FAT name may not contain -- nothing was written")
         else
-            debug("ERROR: Volume label starts with a space, which a FAT name may not -- nothing was written")
+            say(@"ERROR: Volume label starts with a space, which a FAT name may not -- nothing was written")
 
     ' Initialize card (low-level, no filesystem mount)
     if ok
-        debug("* Initializing SD card...")
+        say(@"* Initializing SD card...")
         ok := (sd.initCardOnly(pinCS, pinMOSI, pinMISO, pinSCK) >= 0)
         if not ok
-            debug("ERROR: Could not initialize SD card!")
+            say(@"ERROR: Could not initialize SD card!")
 
     ' Get card size
     if ok
-        debug("* Reading card size...")
+        say(@"* Reading card size...")
         totalSectors := sd.cardSizeSectors()
         ok := (totalSectors <> 0)
         if not ok
-            debug("ERROR: Could not read card size!")
+            say(@"ERROR: Could not read card size!")
 
     if ok
-        debug("  Total sectors: ", udec_(totalSectors))
-        debug("  Card size: ", udec_(totalSectors +/ 2048), " MB")
+        sayValue(@"  Total sectors:", totalSectors)
+        sayFmt1(@"  Card size: %u MB", totalSectors +/ 2048)
 
         ' Calculate filesystem parameters
-        debug("* Calculating filesystem parameters...")
+        say(@"* Calculating filesystem parameters...")
         ok := calculateParameters()
         if not ok
-            debug("ERROR: Card too small for FAT32!")
+            say(@"ERROR: Card too small for FAT32!")
 
     if ok
-        debug("  Sectors/cluster: ", udec_(sectorsPerCluster))
-        debug("  Sectors/FAT: ", udec_(sectorsPerFat))
-        debug("  Total clusters: ", udec_(totalClusters))
-        debug("  Partition start: ", udec_(partitionStart))
-        debug("  FAT1 start: ", udec_(fat1Start))
-        debug("  FAT2 start: ", udec_(fat2Start))
-        debug("  Data start: ", udec_(dataStart))
+        sayValue(@"  Sectors/cluster:", sectorsPerCluster)
+        sayValue(@"  Sectors/FAT:", sectorsPerFat)
+        sayValue(@"  Total clusters:", totalClusters)
+        sayValue(@"  Partition start:", partitionStart)
+        sayValue(@"  FAT1 start:", fat1Start)
+        sayValue(@"  FAT2 start:", fat2Start)
+        sayValue(@"  Data start:", dataStart)
 
         ' Write MBR
-        debug(" ")
-        debug("* Writing MBR...")
+        say(@" ")
+        say(@"* Writing MBR...")
         ok := writeMBR()
         if not ok
-            debug("ERROR: Failed to write MBR!")
+            say(@"ERROR: Failed to write MBR!")
             showWriteDiag()
 
     if ok
         ' Verify MBR read-back
         rdStatus := sd.readSectorRaw(0, @verifyBuf)
-        debug("  MBR read status: ", sdec_(rdStatus))
-#ifdef __FLEXSPIN__
-        debug("  MBR readback: sig=", uhex_word_(WORD[@verifyBuf + sd.BOOT_SIG_OFFSET]), " type=", uhex_byte_(verifyBuf[sd.MBR_PART_TYPE_OFFSET]), " start=", udec_(LONG[@verifyBuf + sd.MBR_PART_LBA_OFFSET]))
-        debug("  MBR read[0..7]: ", uhex_byte_(verifyBuf[0]), " ", uhex_byte_(verifyBuf[1]), " ", uhex_byte_(verifyBuf[2]), " ", uhex_byte_(verifyBuf[3]), " ", uhex_byte_(verifyBuf[4]), " ", uhex_byte_(verifyBuf[5]), " ", uhex_byte_(verifyBuf[6]), " ", uhex_byte_(verifyBuf[7]))
-#else
-        debug("  MBR readback: sig=", uhex_word_(WORD[@verifyBuf + sd.BOOT_SIG_OFFSET]), ...
-          " type=", uhex_byte_(verifyBuf[sd.MBR_PART_TYPE_OFFSET]), ...
-          " start=", udec_(LONG[@verifyBuf + sd.MBR_PART_LBA_OFFSET]))
-        debug("  MBR read[0..7]: ", uhex_byte_(verifyBuf[0]), " ", uhex_byte_(verifyBuf[1]), ...
-          " ", uhex_byte_(verifyBuf[2]), " ", uhex_byte_(verifyBuf[3]), ...
-          " ", uhex_byte_(verifyBuf[4]), " ", uhex_byte_(verifyBuf[5]), ...
-          " ", uhex_byte_(verifyBuf[6]), " ", uhex_byte_(verifyBuf[7]))
-#endif
-        debug("  verify buf addr: ", uhex_long_(@verifyBuf))
+        saySigned(@"  MBR read status:", rdStatus)
+        sayFmt3(@"  MBR readback: sig=%w type=%b start=%u", WORD[@verifyBuf + sd.BOOT_SIG_OFFSET], verifyBuf[sd.MBR_PART_TYPE_OFFSET], LONG[@verifyBuf + sd.MBR_PART_LBA_OFFSET])
+        sayFmt8(@"  MBR read[0..7]: %b %b %b %b %b %b %b %b", verifyBuf[0], verifyBuf[1], verifyBuf[2], verifyBuf[3], verifyBuf[4], verifyBuf[5], verifyBuf[6], verifyBuf[7])
+        sayFmt1(@"  verify buf addr: %x", @verifyBuf)
         if WORD[@verifyBuf + sd.BOOT_SIG_OFFSET] <> sd.BOOT_SIGNATURE
-            debug("  *** MBR READBACK MISMATCH! Written data not on card ***")
+            say(@"  *** MBR READBACK MISMATCH! Written data not on card ***")
 
         ' Write VBR (Volume Boot Record)
-        debug("* Writing VBR...")
+        say(@"* Writing VBR...")
         ok := writeVBR()
         if not ok
-            debug("ERROR: Failed to write VBR!")
+            say(@"ERROR: Failed to write VBR!")
             showWriteDiag()
 
     if ok
         ' Verify VBR read-back
         rdStatus := sd.readSectorRaw(partitionStart, @verifyBuf)
-        debug("  VBR read status: ", sdec_(rdStatus))
-#ifdef __FLEXSPIN__
-        debug("  VBR readback: jump=", uhex_byte_(verifyBuf[0]), " OEM=", uhex_byte_(verifyBuf[BPB_OEM_NAME]), " ", uhex_byte_(verifyBuf[BPB_OEM_NAME + 1]), " bps=", udec_(WORD[@verifyBuf + BPB_BYTES_PER_SEC]), " spc=", udec_(verifyBuf[BPB_SEC_PER_CLUS]), " sig=", uhex_word_(WORD[@verifyBuf + sd.BOOT_SIG_OFFSET]))
-#else
-        debug("  VBR readback: jump=", uhex_byte_(verifyBuf[0]), ...
-          " OEM=", uhex_byte_(verifyBuf[BPB_OEM_NAME]), " ", uhex_byte_(verifyBuf[BPB_OEM_NAME + 1]), ...
-          " bps=", udec_(WORD[@verifyBuf + BPB_BYTES_PER_SEC]), ...
-          " spc=", udec_(verifyBuf[BPB_SEC_PER_CLUS]), ...
-          " sig=", uhex_word_(WORD[@verifyBuf + sd.BOOT_SIG_OFFSET]))
-#endif
+        saySigned(@"  VBR read status:", rdStatus)
+        sayFmt6(@"  VBR readback: jump=%b OEM=%b %b bps=%u spc=%u sig=%w", verifyBuf[0], verifyBuf[BPB_OEM_NAME], verifyBuf[BPB_OEM_NAME + 1], WORD[@verifyBuf + BPB_BYTES_PER_SEC], verifyBuf[BPB_SEC_PER_CLUS], WORD[@verifyBuf + sd.BOOT_SIG_OFFSET])
         if verifyBuf[0] <> VBR_JUMP_BYTE0
-            debug("  *** VBR READBACK MISMATCH! Expected $EB got ", uhex_byte_(verifyBuf[0]), " ***")
+            sayFmt1(@"  *** VBR READBACK MISMATCH! Expected $EB got %b ***", verifyBuf[0])
 
         ' Write FSInfo sector
-        debug("* Writing FSInfo...")
+        say(@"* Writing FSInfo...")
         ok := writeFSInfo()
         if not ok
-            debug("ERROR: Failed to write FSInfo!")
+            say(@"ERROR: Failed to write FSInfo!")
 
     if ok
         ' Write backup boot sector
-        debug("* Writing backup boot sector...")
+        say(@"* Writing backup boot sector...")
         ok := writeBackupBoot()
         if not ok
-            debug("ERROR: Failed to write backup boot!")
+            say(@"ERROR: Failed to write backup boot!")
 
     if ok
         ' Initialize FAT tables
-        debug("* Initializing FAT1...")
+        say(@"* Initializing FAT1...")
         ok := initFAT(fat1Start)
         if not ok
-            debug("ERROR: Failed to initialize FAT1!")
+            say(@"ERROR: Failed to initialize FAT1!")
 
     if ok
-        debug("* Initializing FAT2...")
+        say(@"* Initializing FAT2...")
         ok := initFAT(fat2Start)
         if not ok
-            debug("ERROR: Failed to initialize FAT2!")
+            say(@"ERROR: Failed to initialize FAT2!")
 
     if ok
         ' Initialize root directory
-        debug("* Initializing root directory...")
+        say(@"* Initializing root directory...")
         ok := initRootDirectory()
         if not ok
-            debug("ERROR: Failed to initialize root directory!")
+            say(@"ERROR: Failed to initialize root directory!")
 
     if ok
-        debug(" ")
-        debug("==============================================")
-        debug("  FORMAT COMPLETE")
-        debug("  Volume: [", zstr_(@volumeLabel), "]")
-        debug("  Size: ", udec_(totalSectors +/ 2048), " MB")
-        debug("  Clusters: ", udec_(totalClusters))
-        debug("==============================================")
+        say(@" ")
+        say(@"==============================================")
+        say(@"  FORMAT COMPLETE")
+        sayFmt1(@"  Volume: [%s]", @volumeLabel)
+        sayFmt1(@"  Size: %u MB", totalSectors +/ 2048)
+        sayValue(@"  Clusters:", totalClusters)
+        say(@"==============================================")
         bSuccess := true
 
 PRI calculateParameters() : bFitsFat32
@@ -840,19 +827,9 @@ PRI writeMBR() : bWritten | partitionSectors
     WORD[@buf + sd.BOOT_SIG_OFFSET] := sd.BOOT_SIGNATURE
 
     ' Diagnostic: dump write buffer before writing
-#ifdef __FLEXSPIN__
-    debug("  MBR write buf: sig=", uhex_word_(WORD[@buf + sd.BOOT_SIG_OFFSET]), " type=", uhex_byte_(buf[sd.MBR_PART_TYPE_OFFSET]), " start=", udec_(LONG[@buf + sd.MBR_PART_LBA_OFFSET]))
-    debug("  MBR buf[0..7]: ", uhex_byte_(buf[0]), " ", uhex_byte_(buf[1]), " ", uhex_byte_(buf[2]), " ", uhex_byte_(buf[3]), " ", uhex_byte_(buf[4]), " ", uhex_byte_(buf[5]), " ", uhex_byte_(buf[6]), " ", uhex_byte_(buf[7]))
-#else
-    debug("  MBR write buf: sig=", uhex_word_(WORD[@buf + sd.BOOT_SIG_OFFSET]), ...
-      " type=", uhex_byte_(buf[sd.MBR_PART_TYPE_OFFSET]), ...
-      " start=", udec_(LONG[@buf + sd.MBR_PART_LBA_OFFSET]))
-    debug("  MBR buf[0..7]: ", uhex_byte_(buf[0]), " ", uhex_byte_(buf[1]), ...
-      " ", uhex_byte_(buf[2]), " ", uhex_byte_(buf[3]), ...
-      " ", uhex_byte_(buf[4]), " ", uhex_byte_(buf[5]), ...
-      " ", uhex_byte_(buf[6]), " ", uhex_byte_(buf[7]))
-#endif
-    debug("  MBR buf addr: ", uhex_long_(@buf))
+    sayFmt3(@"  MBR write buf: sig=%w type=%b start=%u", WORD[@buf + sd.BOOT_SIG_OFFSET], buf[sd.MBR_PART_TYPE_OFFSET], LONG[@buf + sd.MBR_PART_LBA_OFFSET])
+    sayFmt8(@"  MBR buf[0..7]: %b %b %b %b %b %b %b %b", buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7])
+    sayFmt1(@"  MBR buf addr: %x", @buf)
 
     ' Write MBR to sector 0
     bWritten := (sd.writeSectorRaw(0, @buf) == sd.SUCCESS)
@@ -993,12 +970,12 @@ PRI initFAT(fatStart) : bWritten | ok, sector, remaining, batch, writeStatus, ba
             batch := remaining <# MULTI_BATCH_SIZE                               ' Clamp to 64 or remainder
             writeStatus := sd.writeSectorsRaw(fatStart + sector, batch, @zeroBuf)   ' status, not count (v1.8.0) -- SUCCESS (0) or negative
             if writeStatus <> 0
-                debug("  FAT batch write FAILED at sector ", udec_(sector), " status ", sdec_(writeStatus), " wrote ", udec_(sd.lastRawSectorCount()), "/", udec_(batch))
+                sayFmt4(@"  FAT batch write FAILED at sector %u status %d wrote %u/%u", sector, writeStatus, sd.lastRawSectorCount(), batch)
                 ok := false
                 quit
             batchCt++
             if (batchCt // PROGRESS_BATCH_INTERVAL) == 0 or remaining <= batch
-                debug("  Progress: ", udec_(sector + batch), "/", udec_(sectorsPerFat))
+                sayFmt2(@"  Progress: %u/%u", sector + batch, sectorsPerFat)
             sector += batch
             remaining -= batch
         bWritten := ok
@@ -1042,7 +1019,7 @@ PRI initRootDirectory() : bWritten | writeStatus
             if writeStatus == 0
                 bWritten := true
             else
-                debug("  Root dir batch write FAILED: status ", sdec_(writeStatus), " wrote ", udec_(sd.lastRawSectorCount()), "/", udec_(sectorsPerCluster - 1))
+                sayFmt3(@"  Root dir batch write FAILED: status %d wrote %u/%u", writeStatus, sd.lastRawSectorCount(), sectorsPerCluster - 1)
         else
             bWritten := true
 
@@ -1050,8 +1027,192 @@ PRI showWriteDiag() | wResult, wR1, wDresp, wSector
 ' Display write diagnostic info from driver after a write failure.
 
     wResult, wR1, wDresp, wSector := sd.getWriteDiag()
-    debug("  DIAG: result=", udec_(wResult), " R1=", uhex_byte_(wR1), " dresp=", uhex_byte_(wDresp), " sector=", udec_(wSector))
-    debug("  (1=CMD24fatal 2=drespTimeout 3=CRCreject 4=writeErr 5=unknownReject 6=busyTimeout 7=OK)")
+    sayFmt4(@"  DIAG: result=%u R1=%b dresp=%b sector=%u", wResult, wR1, wDresp, wSector)
+    say(@"  (1=CMD24fatal 2=drespTimeout 3=CRCreject 4=writeErr 5=unknownReject 6=busyTimeout 7=OK)")
+
+PRI say(pText)
+' Print one line of text held outside debug().
+'
+' The format strings of every debug() in a program share one 16 KB table on the chip, and a
+' program whose table is too large prints nothing. A line written as @"..." at the call site is
+' data and costs nothing against that table; this one statement prints it whole.
+'
+' @param pText - Pointer to the zero-ended line
+
+    debug(zstr_(pText))
+
+PRI sayValue(pLabel, value)
+' Print a label and an unsigned decimal value on one line, a space between them.
+'
+' @param pLabel - Pointer to the label text, without a trailing space
+' @param value - The value, printed unsigned and grouped by underscores as debug() groups it
+
+    debug(zstr_(pLabel), " ", udec_(value))
+
+PRI saySigned(pLabel, value)
+' Print a label and a signed decimal value on one line, a space between them.
+'
+' @param pLabel - Pointer to the label text, without a trailing space
+' @param value - The value, printed signed
+
+    debug(zstr_(pLabel), " ", sdec_(value))
+
+PRI sayFmt1(pFormat, a1) | v[1]
+' Format one value into a line and print it, the way debug() prints it.
+'
+' @param pFormat - Pointer to the format text. A % in it is replaced by the next value: %d signed
+'                  decimal, %u unsigned decimal (both grouped by underscores from four digits up,
+'                  as debug() groups them), %x a long in hex ($XXXX_XXXX), %w a word ($XXXX),
+'                  %b a byte ($XX), %s the zero-ended text a value points to, %% a percent sign
+' @param a1 - The value for the first field
+
+    v[0] := a1
+    sayArgs(pFormat, @v)
+
+PRI sayFmt2(pFormat, a1, a2) | v[2]
+' Format two values into a line and print it (see sayFmt1()).
+
+    v[0] := a1
+    v[1] := a2
+    sayArgs(pFormat, @v)
+
+PRI sayFmt3(pFormat, a1, a2, a3) | v[3]
+' Format three values into a line and print it (see sayFmt1()).
+
+    v[0] := a1
+    v[1] := a2
+    v[2] := a3
+    sayArgs(pFormat, @v)
+
+PRI sayFmt4(pFormat, a1, a2, a3, a4) | v[4]
+' Format four values into a line and print it (see sayFmt1()).
+
+    v[0] := a1
+    v[1] := a2
+    v[2] := a3
+    v[3] := a4
+    sayArgs(pFormat, @v)
+
+PRI sayFmt6(pFormat, a1, a2, a3, a4, a5, a6) | v[6]
+' Format six values into a line and print it (see sayFmt1()).
+
+    v[0] := a1
+    v[1] := a2
+    v[2] := a3
+    v[3] := a4
+    v[4] := a5
+    v[5] := a6
+    sayArgs(pFormat, @v)
+
+PRI sayFmt8(pFormat, a1, a2, a3, a4, a5, a6, a7, a8) | v[8]
+' Format eight values into a line and print it (see sayFmt1()).
+
+    v[0] := a1
+    v[1] := a2
+    v[2] := a3
+    v[3] := a4
+    v[4] := a5
+    v[5] := a6
+    v[6] := a7
+    v[7] := a8
+    sayArgs(pFormat, @v)
+
+PRI sayArgs(pFormat, pValues) | pOut, pLimit, ch, nextArg, value, pText, bDone
+' Build one line from a format and the values it names (see sayFmt1()), then print it. The line
+' is built in a buffer of the object's own, so a line is one debug() statement whatever its
+' values, and the only formatting is the grouping and the hex form debug() uses. A line that
+' fills the buffer is cut there and ends in a tilde.
+
+    pOut := @fmtLine
+    pLimit := @fmtLine + FMT_LINE_MAX - FMT_LINE_SLACK
+    nextArg := 0
+    bDone := false
+    repeat while pOut < pLimit
+        ch := BYTE[pFormat]
+        pFormat++
+        if ch == 0
+            bDone := true
+            quit
+        if ch <> "%"
+            BYTE[pOut] := ch
+            pOut++
+            next
+        ch := BYTE[pFormat]
+        if ch == 0
+            bDone := true
+            quit
+        pFormat++
+        if ch == "%"
+            BYTE[pOut] := "%"
+            pOut++
+            next
+        value := LONG[pValues][nextArg]
+        nextArg++
+        case ch
+            "d":
+                pOut := putDecimal(pOut, value, true)
+            "u":
+                pOut := putDecimal(pOut, value, false)
+            "x":
+                pOut := putHex(pOut, value, 8)
+            "w":
+                pOut := putHex(pOut, value, 4)
+            "b":
+                pOut := putHex(pOut, value, 2)
+            "s":
+                repeat while BYTE[value] <> 0 and pOut < pLimit
+                    BYTE[pOut] := BYTE[value]
+                    pOut++
+                    value++
+            other:
+                BYTE[pOut] := "%"
+                BYTE[pOut + 1] := ch
+                pOut += 2
+    if not bDone and BYTE[pFormat] <> 0
+        BYTE[pOut] := "~"
+        pOut++
+    BYTE[pOut] := 0
+    say(@fmtLine)
+
+PRI putDecimal(pOut, value, bSigned) : pNew | count, idx, digits[3]
+' Write a decimal number at pOut, grouped by underscores from four digits up; returns where the next character goes
+
+    pNew := pOut
+    if bSigned and value < 0
+        BYTE[pNew] := "-"
+        pNew++
+        value := -value                         ' $8000_0000 stays itself and reads as 2_147_483_648 below
+    count := 0
+    repeat
+        BYTE[@digits][count] := "0" + (value +// 10)
+        count++
+        value := value +/ 10
+        if value == 0
+            quit
+    repeat idx from count - 1 to 0
+        BYTE[pNew] := BYTE[@digits][idx]
+        pNew++
+        if idx > 0 and (idx +// 3) == 0
+            BYTE[pNew] := "_"
+            pNew++
+
+PRI putHex(pOut, value, nDigits) : pNew | idx, nibble
+' Write $ and nDigits hex digits at pOut, a long (8 digits) as $XXXX_XXXX; returns where the next character goes
+
+    pNew := pOut
+    BYTE[pNew] := "$"
+    pNew++
+    repeat idx from nDigits - 1 to 0
+        nibble := (value >> (idx * 4)) & $F
+        BYTE[pNew] := nibble < 10 ? "0" + nibble : "A" + nibble - 10
+        pNew++
+        if nDigits == 8 and idx == 4
+            BYTE[pNew] := "_"
+            pNew++
+
+DAT { the line sayArgs() builds -- the formatter runs on one cog at a time, as the utility does }
+
+    fmtLine         BYTE    0[FMT_LINE_MAX]
 
 CON { license }
 
