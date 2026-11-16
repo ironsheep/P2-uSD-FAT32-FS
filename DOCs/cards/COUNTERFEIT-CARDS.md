@@ -71,7 +71,7 @@ Because such a card has lost its corruption detector, the driver also runs `prob
 1. Reads sector 0 byte-by-byte at 1 MHz to capture ground truth.
 2. If the normal clock landed exactly on the 25 MHz target, with no rounding margin, it steps one half-period slower first.
 3. Walks to slower clocks (larger SCK half-period, up to 32 system clocks) until a streamer read matches the ground truth on **every one of `PROBE_SCK_SAMPLES` (8)** consecutive reads; the first mismatch rejects that clock.
-4. If no clock is clean, the driver is left running at the slowest step and drops its cached copy of sector 0, so mount reads the card again.
+4. If no clock is clean (or the reference read in step 1 gets no start token), the driver sets SCK to the 400 kHz identification rate, the one rate this card was identified at, and sets `CW_SPI_UNVALIDATED` ($20) in `cardWarnings()`. It also drops its cached copy of sector 0, so mount reads the card again. On such a card `attemptHighSpeed()` declines and `setSPISpeed()` is held to 400 kHz.
 
 Checked consequences of `CW_NO_DATA_CRC`:
 

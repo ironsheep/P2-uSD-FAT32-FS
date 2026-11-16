@@ -31,6 +31,10 @@
 ''     This shows that a CMD0 reached the card in between, and nothing about the pins or clocks
 ''   - unmount() in RAW mode returns SUCCESS and writes nothing
 ''
+''   - the demo's serial object takes one hardware lock for as long as any start is outstanding
+''     and gives it back at the last stop(): twenty start and stop pairs leave the free lock count
+''     unchanged, and with two users the first stop leaves the lock in place
+''
 '' stop()'s other clause, that it returns the status of its final unmount, needs a mounted volume
 '' and is the mount suite's (SD_RT_mount_tests.spin2), and so is the refusal of a
 '' filesystem call after a RAW-mode unmount.
@@ -101,6 +105,11 @@ CON
      OCCUPIER_LAST_COG        = 7
      OCCUPIER_COGS            = OCCUPIER_LAST_COG - OCCUPIER_FIRST_COG + 1
      OCCUPIER_STACK_LONGS     = 32
+
+     ' The serial object's start and stop pairs, and the baud rate it is started at on the
+     ' unattached pins
+     SERIAL_CYCLES            = 20
+     SERIAL_BAUD              = 115_200
 
      ' A pin number above 63: refused as a pin geometry
      PIN_PAST_LAST            = 64
@@ -198,6 +207,7 @@ OBJ
     utils : "isp_rt_utilities"
     cards : "isp_rt_cards"                      ' what each catalog card is known to support, by CID
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+    serial : "isp_serial_singleton"             ' the demo's serial object: only its start and stop are run, on unattached pins
 
 DAT
 
@@ -314,6 +324,13 @@ PRI runTests() | vMajor, vMinor, vPatch, status
     startNoLock()
     startNoCog()
     stopNothingStarted()
+
+    ' ----------------------------------
+    ' The serial object's lock
+    ' ----------------------------------
+    utils.startTestGroup(@"The serial object's lock")
+    serialLockBalanced()
+    serialLockShared()
 
     ' ----------------------------------
     ' A running driver, and stop()
@@ -853,6 +870,49 @@ PRI watchedUnchanged(idx, bComparable) : bSame
     if bComparable
         if sd.readSectorRaw(watchedLba[idx], @sectorBuffer) == sd.SUCCESS
             bSame := utils.bytesEqual(@sectorBuffer, @watchedSaved + idx * sd.SECTOR_SIZE, sd.SECTOR_SIZE)
+
+PRI serialLockBalanced() | freeBefore, freeDuring, freeAfter, cycle, bAllSerialized
+' Twenty start and stop pairs of the serial object, on the unattached pin group, leave the free
+' lock count as it was; one start takes exactly one lock.
+
+    utils.startTest(@"the serial object's start() and stop(), 20 times over, leave the free lock count unchanged")
+    utils.setCheckCountPerTest(3)
+    freeBefore := countFreeLocks()
+    bAllSerialized := TRUE
+    repeat cycle from 1 to SERIAL_CYCLES
+        ifnot serial.startx(FREE_MISO, FREE_MOSI, SERIAL_BAUD, serial.PU_NONE)
+            bAllSerialized := FALSE
+        if cycle == 1
+            freeDuring := countFreeLocks()
+        serial.stop()
+    freeAfter := countFreeLocks()
+    pinclear(FREE_MISO)
+    pinclear(FREE_MOSI)
+    utils.evaluateSubValue(freeDuring, @"free locks while the serial object runs: one fewer", freeBefore - 1)
+    utils.evaluateSubValue(bAllSerialized, @"every start reported a serialized object", TRUE)
+    utils.evaluateSubValue(freeAfter, @"free locks after the last stop", freeBefore)
+    utils.showSubTestResults()
+
+PRI serialLockShared() | freeBefore, freeAfterFirstStop, freeAfterLastStop
+' The object is shared: a second start takes no second lock, the first stop leaves the lock to
+' the other user, and the last stop returns it.
+
+    utils.startTest(@"the serial object's lock stays until the last of two starts is stopped")
+    utils.setCheckCountPerTest(3)
+    freeBefore := countFreeLocks()
+    serial.startx(FREE_MISO, FREE_MOSI, SERIAL_BAUD, serial.PU_NONE)
+    serial.startx(FREE_MISO, FREE_MOSI, SERIAL_BAUD, serial.PU_NONE)
+    utils.evaluateSubValue(countFreeLocks(), @"free locks with two starts outstanding: one fewer", freeBefore - 1)
+    serial.stop()
+    freeAfterFirstStop := countFreeLocks()
+    serial.stop()
+    freeAfterLastStop := countFreeLocks()
+    serial.stop()                                       ' unmatched: nothing to give back
+    pinclear(FREE_MISO)
+    pinclear(FREE_MOSI)
+    utils.evaluateSubValue(freeAfterFirstStop, @"free locks after the first stop: still one fewer", freeBefore - 1)
+    utils.evaluateSubValue(freeAfterLastStop, @"free locks after the last stop", freeBefore)
+    utils.showSubTestResults()
 
 PRI holdAllLocks() : held | lockId
 ' Take every free hardware lock into heldLocks[]; returns how many were taken.

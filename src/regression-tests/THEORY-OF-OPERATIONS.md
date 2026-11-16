@@ -181,7 +181,7 @@ Tests the full initialization sequence from `start()` through `mount()`.
 | mount() succeeds | `mount()` | Returns true | Card init + filesystem parse works |
 | Card size is reasonable | `cardSizeSectors()` | > 0 | CSD register read and capacity calculation |
 | Volume label readable | `volumeLabel()` | Non-null pointer | FAT32 root directory parsed |
-| Free space available | `freeSpace()` | > 0 | FAT scanned for free clusters |
+| Free space available | `freeSpaceExact()` | > 0 | FAT scanned for free clusters (`freeSpace()` returns the driver's maintained count) |
 | SPI frequency correct | `getSPIFrequency()` | ~25 MHz | Smart pin clock configuration |
 
 **Group 3: Unmount and Remount**

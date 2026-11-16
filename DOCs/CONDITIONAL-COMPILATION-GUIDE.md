@@ -189,8 +189,9 @@ With no feature flags, the driver provides all standard filesystem operations:
 - `closeFileHandle()` / `syncHandle()`
 - `deleteFile()` / `renameFile()` / `moveFile()`
 - `makeDirectory()` / `changeDirectory()` / `readDirectory()`
-- `fileSize()` / `freeSpace()` / `sectorsPerCluster()` / `error()`
+- `fileSize()` / `freeSpace()` / `freeSpaceExact()` / `sectorsPerCluster()` / `error()`
 - `cardWarnings()` / `cardCapabilities()` — what the init-time probes found out about this card
+- `lastStatusUnverified()` — which transfers ended without the card's status being checked (core: the sites that skip the check record it in every build)
 - `setCommandCRCChecking()` / `commandCRCChecking()` — CMD59, the card-side check of the CRC-7 we send with every command **and of the CRC-16 we send with every block of write data**. Core rather than gated because the thing it controls is core: `cmd()` builds every command frame in every build, the capability probe that decides whether the card can be asked runs in every init beside the CMD13 and CMD23 probes, and every build leaves the checking **on** at mount for a card that proves it enforces it. The single-block write retry that a refused block triggers, and its recovery ladder (a CMD13 status check, then a light re-initialisation of the card), are core for the same reason; only their readings, `getWriteCRCRetryCount()` and `getWriteRecovery()`, are `SD_INCLUDE_HEALTH`
 - `driverVersion()` / `driverVersionString()` — present in every build, including this one, so a core-only driver can still identify itself
 

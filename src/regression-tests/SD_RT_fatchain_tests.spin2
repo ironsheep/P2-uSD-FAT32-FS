@@ -1150,11 +1150,16 @@ PRI othersKept(secIdx) : bSame | sectorIdx, cellIdx, clus
             if chkBuf[cellIdx] <> fatBefore[sectorIdx * CELLS + cellIdx]
                 return FALSE
 
-PRI partialCase(bFat2) | bReady, bOk, idx, status, syncStatus, countBefore, hintBefore, countAfter, hintAfter, fsiStatus, bEntry, bFirst, bRest, bClean, built1[A_CLUSTERS], built2[A_CLUSTERS], cellOne, cellTwo, statusOne, statusTwo, secIdx, failSector, bGo
+PRI partialCase(bFat2) | bReady, bOk, idx, status, syncStatus, countBefore, hintBefore, countAfter, hintAfter, fsiStatus, bEntry, bFirst, bRest, bClean, built1[A_CLUSTERS], built2[A_CLUSTERS], cellOne, cellTwo, statusOne, statusTwo, secIdx, failSector, bGo, exactSectors, seedSync, countSeed, hintSeed, seedStatus, rawFree, rawStatus
 ' One session: the four-cluster file written again from the hint at hCross, then deleted with one
 ' FAT write refused: FAT1's second sector (the chain's last three cells), or FAT2's first sector
 ' (its first cell). The free stops there. Afterwards the clusters left allocated are freed with
 ' debugFreeLostCluster() and a FAT2 cell left behind is written raw, as FAT1 holds it.
+'
+' With FAT2's write refused every FAT1 write landed, so the count is exact: FSInfo is one higher.
+' With FAT1's write refused that write may have landed, so the driver's count is unknown: after
+' sync() FSInfo reads $FFFF_FFFF, and after freeSpaceExact() and a second sync() it reads the free
+' cells of FAT1 counted raw, taken before the clusters left allocated are freed.
 '
 ' @param bFat2 - TRUE to refuse FAT2's first sector, FALSE FAT1's second
 ' @local bReady - The run is free again and nothing planted is left
@@ -1180,6 +1185,13 @@ PRI partialCase(bFat2) | bReady, bOk, idx, status, syncStatus, countBefore, hint
 ' @local secIdx - The first cell's FAT sector, counted from the FAT's start
 ' @local failSector - The sector whose write is refused
 ' @local bGo - The test runs
+' @local exactSectors - freeSpaceExact()'s answer after FAT1's write was refused
+' @local seedSync - The sync() after it
+' @local countSeed - FSInfo's count then
+' @local hintSeed - Its hint then
+' @local seedStatus - fsInfo()'s status then
+' @local rawFree - The free cells of FAT1 counted raw
+' @local rawStatus - That count's status
 
     bReady := bCapable AND NOT bDamage AND hCross <> 0
     if bReady
@@ -1194,6 +1206,13 @@ PRI partialCase(bFat2) | bReady, bOk, idx, status, syncStatus, countBefore, hint
     hintBefore := 0
     countAfter := 0
     hintAfter := -1
+    exactSectors := 0
+    seedSync := sd.E_INVALID_PARAM
+    countSeed := 0
+    hintSeed := -1
+    seedStatus := sd.E_INVALID_PARAM
+    rawFree := -1
+    rawStatus := sd.E_INVALID_PARAM
     if bOk
         bOk := fsiSession(0, plantCount, hCross)
     if bOk
@@ -1217,6 +1236,11 @@ PRI partialCase(bFat2) | bReady, bOk, idx, status, syncStatus, countBefore, hint
         sd.setTestFailSector(-1, sd.TF_OFF)
         syncStatus := sd.sync()
         countAfter, hintAfter, fsiStatus := map.fsInfo()
+        ifnot bFat2
+            exactSectors := sd.freeSpaceExact()
+            seedSync := sd.sync()
+            countSeed, hintSeed, seedStatus := map.fsInfo()
+            rawFree, rawStatus := map.countFree(0, lastClus)
         bEntry := map.readEntry(aEntSec, aEntOfs, @entBuf) == sd.SUCCESS AND BYTE[@entBuf][0] == map.NAME_DELETED
         cellOne, statusOne := map.fatCell(0, aClus[0])
         cellTwo, statusTwo := map.fatCell(1, aClus[0])
@@ -1243,14 +1267,18 @@ PRI partialCase(bFat2) | bReady, bOk, idx, status, syncStatus, countBefore, hint
     if bFat2
         bGo := begin(@"deleteFile() with FAT2's write of the chain's first FAT sector refused returns that code: FAT1 holds the first cell free and FAT2 its link, the rest still allocated, FSInfo one higher, nothing else changed (raw)", 7, bReady, noCross())
     else
-        bGo := begin(@"deleteFile() with FAT1's write of the chain's second FAT sector refused returns that code: the entry $E5, the first cell free in both FATs, the rest still allocated and reached by no entry, FSInfo one higher, nothing else changed (raw)", 7, bReady, noCross())
+        bGo := begin(@"deleteFile() with FAT1's write of the chain's second FAT sector refused returns that code: the entry $E5, the first cell free in both FATs, the rest still allocated, FSInfo's count unknown, then the FAT's after freeSpaceExact() (raw)", 8, bReady, noCross())
     if bGo
         utils.evaluateSubBool(bOk, @"SETUP: the file written again as the planned run, mounted, the before-state read (raw)", TRUE)
         utils.evaluateSubValue(status, @"deleteFile() returns the refused write's code", sd.E_WRITE_REJECTED)
         utils.evaluateSubBool(bEntry, @"the entry reads $E5: it was marked before the chain was freed (raw)", TRUE)
         utils.evaluateSubBool(bFirst, @"the first cell is free in FAT1, and in FAT2 only when FAT2's write landed (raw)", TRUE)
         utils.evaluateSubBool(bRest, @"the other three cells are as written, in both FATs (raw)", TRUE)
-        utils.evaluateSubBool(countAfter == countBefore + 1 AND hintAfter == hintBefore, @"after sync() FSInfo's count is one higher and its hint unchanged (raw)", TRUE)
+        if bFat2
+            utils.evaluateSubBool(countAfter == countBefore + 1 AND hintAfter == hintBefore, @"after sync() FSInfo's count is one higher and its hint unchanged (raw)", TRUE)
+        else
+            utils.evaluateSubBool(fsiStatus == sd.SUCCESS AND countAfter == FSI_UNKNOWN AND hintAfter == hintBefore, @"after sync() FSInfo's count is unknown, $FFFF_FFFF, because a FAT1 write failed, and its hint unchanged (raw)", TRUE)
+            utils.evaluateSubBool(seedSync == sd.SUCCESS AND seedStatus == sd.SUCCESS AND rawStatus == sd.SUCCESS AND exactSectors == rawFree * spc AND countSeed == rawFree AND hintSeed == hintBefore, @"after freeSpaceExact() and a second sync() FSInfo's count is the free cells of FAT1 counted raw, and its hint unchanged (raw)", TRUE)
         utils.evaluateSubBool(bClean, @"nothing else changed: only the sectors whose writes landed, the entry's sector and FSInfo (raw)", TRUE)
         utils.showSubTestResults()
 
@@ -1667,11 +1695,15 @@ PRI fat2FailTest() | bOk, freeClus, nextFree, status, found1, found2, handle, wS
         utils.evaluateSubBool(countTwo == plantCount - 2 AND hintTwo == expHint, @"after the second sync() FSInfo's count is two lower and its hint the cluster after the one taken (raw)", TRUE)
         utils.showSubTestResults()
 
-PRI linkFailTest() | bReady, bOk, newClus, status, found1, found2, statusOne, statusTwo, syncStatus, countBefore, hintBefore, handle, wStatus, errStatus, countAfter, hintAfter, cellOne, cellTwo, len, cStatus, closeStatus
+PRI linkFailTest() | bReady, bOk, newClus, status, found1, found2, statusOne, statusTwo, syncStatus, countBefore, hintBefore, handle, wStatus, errStatus, countAfter, hintAfter, cellOne, cellTwo, len, cStatus, closeStatus, exactSectors, seedSync, countSeed, hintSeed, seedStatus, rawFree, rawStatus
 ' One session with the hint at hCross, the last cell of a FAT sector: a one-cluster file is written
 ' there, so the cluster its next write takes lies in the next FAT sector. That write is made with
 ' FAT1's sector of the file's cluster refused, so the new cluster is allocated and its link is not
 ' written. Afterwards the new cluster is freed with debugFreeLostCluster().
+'
+' The refused link write is a FAT1 write that failed, and it may have landed, so the driver's
+' count is unknown: after sync() FSInfo reads $FFFF_FFFF, and after freeSpaceExact() and a second
+' sync() it reads the free cells of FAT1 counted raw, taken while the new cluster is still allocated.
 '
 ' @local bReady - hCross and the cell after it are free, and nothing planted is left
 ' @local bOk - Every setup step succeeded
@@ -1694,11 +1726,18 @@ PRI linkFailTest() | bReady, bOk, newClus, status, found1, found2, statusOne, st
 ' @local len - The file's chain's length after
 ' @local cStatus - That walk's status
 ' @local closeStatus - The close's status
+' @local exactSectors - freeSpaceExact()'s answer after the link write was refused
+' @local seedSync - The sync() after it
+' @local countSeed - FSInfo's count then
+' @local hintSeed - Its hint then
+' @local seedStatus - fsInfo()'s status then
+' @local rawFree - The free cells of FAT1 counted raw
+' @local rawStatus - That count's status
 
     bReady := FALSE
     if bCapable AND hCross <> 0
         bReady := cellsFree(hCross, 2)
-    if begin(@"An allocation whose link write is refused returns that write's code: the new cluster allocated in both FATs and reached by no chain, the file's chain as it was, FSInfo one lower with the hint unchanged (raw)", 6, bReady AND NOT bDamage, noCross())
+    if begin(@"An allocation whose link write is refused returns that write's code: the new cluster allocated in both FATs and reached by no chain, the file's chain as it was, FSInfo's count unknown, then the FAT's after freeSpaceExact() (raw)", 7, bReady AND NOT bDamage, noCross())
         countBefore := 0
         hintBefore := 0
         newClus, status := map.findFreeCluster(hCross + 1, lastClus, FALSE)
@@ -1728,6 +1767,13 @@ PRI linkFailTest() | bReady, bOk, newClus, status, found1, found2, statusOne, st
         cellTwo := 0
         cStatus := sd.E_INVALID_PARAM
         len := 0
+        exactSectors := 0
+        seedSync := sd.E_INVALID_PARAM
+        countSeed := 0
+        hintSeed := -1
+        seedStatus := sd.E_INVALID_PARAM
+        rawFree := -1
+        rawStatus := sd.E_INVALID_PARAM
         if bOk
             sd.setTestFailSector(fatSec[0] + hCross >> 7, sd.TF_WRITE)
             wStatus := sd.writeHandle(handle, @dataBuf, 1)
@@ -1736,6 +1782,10 @@ PRI linkFailTest() | bReady, bOk, newClus, status, found1, found2, statusOne, st
             syncStatus := sd.sync()
             countAfter, hintAfter, statusOne := map.fsInfo()
             bOk := syncStatus == sd.SUCCESS AND statusOne == sd.SUCCESS
+            exactSectors := sd.freeSpaceExact()
+            seedSync := sd.sync()
+            countSeed, hintSeed, seedStatus := map.fsInfo()
+            rawFree, rawStatus := map.countFree(0, lastClus)
             cellOne, statusOne := map.fatCell(0, newClus)
             cellTwo, statusTwo := map.fatCell(1, newClus)
             len, _, cStatus := map.chainWalk(hCross, 1, map.CHECK_FAT2)
@@ -1748,7 +1798,8 @@ PRI linkFailTest() | bReady, bOk, newClus, status, found1, found2, statusOne, st
         utils.evaluateSubBool(wStatus == sd.E_WRITE_REJECTED AND errStatus == sd.E_WRITE_REJECTED, @"the write returns the refused write's code, and so does handleError()", TRUE)
         utils.evaluateSubBool(statusOne == sd.SUCCESS AND statusTwo == sd.SUCCESS AND cellOne & CELL_MASK == END_MARK AND cellTwo & CELL_MASK == END_MARK, @"the new cluster's cell holds an end mark in FAT1 and in FAT2 (raw)", TRUE)
         utils.evaluateSubBool(cStatus == sd.SUCCESS AND len == 1, @"the file's chain is still its one cluster and an end mark, FAT1 and FAT2 equal: no chain reaches the new cluster (raw)", TRUE)
-        utils.evaluateSubBool(countAfter == countBefore - 1 AND hintAfter == hintBefore, @"after sync() FSInfo's count is one lower and its hint unchanged (raw)", TRUE)
+        utils.evaluateSubBool(countAfter == FSI_UNKNOWN AND hintAfter == hintBefore, @"after sync() FSInfo's count is unknown, $FFFF_FFFF, because a FAT1 write failed, and its hint unchanged (raw)", TRUE)
+        utils.evaluateSubBool(seedSync == sd.SUCCESS AND seedStatus == sd.SUCCESS AND rawStatus == sd.SUCCESS AND exactSectors == rawFree * spc AND countSeed == rawFree AND hintSeed == hintBefore, @"after freeSpaceExact() and a second sync() FSInfo's count is the free cells of FAT1 counted raw, and its hint unchanged (raw)", TRUE)
         utils.evaluateSubValue(closeStatus, @"the close reports the failure", sd.E_WRITE_REJECTED)
         utils.showSubTestResults()
 

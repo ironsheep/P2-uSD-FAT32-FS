@@ -13,6 +13,18 @@ behave alike, and high-speed mode can be left without stranding the card.
 
 ### Bug Fixes
 
+- **A card with no data CRC could mount at a clock rate nothing had validated.** The SCK
+  ceiling probe, which runs only on such cards, left SCK at the unprobed target when its
+  reference read found no start token, and at the last rate it had just rejected when every
+  rate failed. With no data CRC to catch a bad rate, reads could then return corrupt data as
+  success. Both exits now set SCK to the 400 kHz identification rate and set the new
+  `CW_SPI_UNVALIDATED` warning, which `cardWarnings()` returns. On such a card
+  `attemptHighSpeed()` (and so `HS_ALWAYS` at mount) declines without asking the card,
+  and `setSPISpeed()` is limited to 400 kHz.
+- **A multi-block write the card flagged in its status returned `SUCCESS`.** After the last
+  block `writeSectorsRaw()` asks the card for its status (CMD13), and a fault the card reported
+  there left the count full, so the worker answered `SUCCESS` and stored `SUCCESS` in `ERROR()`.
+  It now returns `E_IO_ERROR`, with `lastRawSectorCount()` still the full count.
 - **Several cogs calling the driver at once each get their own results.** Each of these
   could hand one cog another cog's result, or leave a cog stranded:
   - **The value a call returns** (a handle, a byte count, a size, a position, a free-space or
@@ -816,7 +828,7 @@ behave alike, and high-speed mode can be left without stranding the card.
   is active. Requests above the bound return the clamped frequency rather than the
   request. Above-spec operation was measured producing silent whole-sector write
   corruption on some cards, and is now reserved for characterization tools via
-  `debugSetOverspeedAllowed()` under `SD_INCLUDE_DEBUG`.
+  `debugSetOverspeedAllowed()` under `SD_INCLUDE_INSTRUMENT`.
 
 - **Every card now receives a calculated CRC with written data.** Cards that report a
   placeholder data CRC — the ones `cardWarnings()` flags as `CW_NO_DATA_CRC`, chiefly
@@ -1030,6 +1042,22 @@ behave alike, and high-speed mode can be left without stranding the card.
 
 ### New Features
 
+- **`freeSpaceExact()` counts the FAT; `freeSpace()` returns at once.** `freeSpace()` read
+  every FAT sector on every call, about ten seconds on a 64 GB card, while the driver already
+  kept the answer to write back to the volume. It now returns the count the driver maintains
+  (taken from the FSInfo sector at mount and moved by each allocation and release), a hint that
+  can be wrong if another system changed the volume. A FAT write that fails makes the count
+  unknown (the write may have landed), and the next `freeSpace()` counts the FAT. A completed
+  scan replaces the driver's count whether or not it held one.
+  `freeSpaceExact()` is the old behaviour: it always counts the FAT. `freeSpace()` still counts
+  the FAT while the driver holds no trustworthy count (the volume was not closed cleanly, or its
+  FSInfo sector is missing or invalid). See the migration guide, section 22.
+- **`lastStatusUnverified()` reports a skipped status check.** On a card whose CMD13 is
+  unreliable (`CW_CMD13_UNRELIABLE`) the driver sends no CMD13 after a transfer, and that check
+  is the only one the specification names for errors found while programming. The check used to
+  report `SUCCESS` as though the card had been asked. It now reports that it did not look, and
+  the new accessor returns which transfer kinds (`SU_*` bits) last went unverified. No transfer
+  fails because of a skip.
 - **A program can now ask the driver which build of it is linked.**
   `compiledFeatures()` returns a bitmask of `SD_FEAT_*` constants — one bit per
   optional feature, reporting what was actually compiled in. It is the companion
@@ -1098,7 +1126,7 @@ behave alike, and high-speed mode can be left without stranding the card.
   cluster count; valid cluster numbers run from 2 to that count plus 1.
 
 - **`debugSetOverspeedAllowed()`** and **`debugSetAlignFloorRuleEnabled()`**
-  (`SD_INCLUDE_DEBUG`) lift the two production guards described above for
+  (`SD_INCLUDE_INSTRUMENT`) lift the two production guards described above for
   characterization work. Documented in `DOCs/SPI-PHASE-MARGIN-API.md`. Production
   applications should not call either.
 

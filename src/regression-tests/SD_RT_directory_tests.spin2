@@ -210,7 +210,8 @@ CON
      LEAK_CHECKS     = 7                                ' judgeLeak()
      PARTIAL_CHECKS  = 8                                ' judgePartial()
      UNDO_CHECKS     = 7                                ' judgeUndo()
-     CD_CHECKS       = 4                                ' cdCase()
+     LOST_CHECKS     = 1                                ' judgeRefusal() and judgeUndo() when a FAT1 write failed: the count is scored as two checks, unknown and then re-seeded, in place of one
+     CD_CHECKS      = 4                                ' cdCase()
      CDR_CHECKS      = 3                                ' cdRefusal()
      BAD_NAME_COUNT  = 25                               ' the names badName() lists
 
@@ -1245,7 +1246,7 @@ PRI existsCase() | handle, status, count, cStatus, bFile
         utils.setCheckCountPerTest(2 + REFUSAL_CHECKS)
         utils.evaluateSubValue(status, @"newDirectory(RTDIR1)", sd.E_FILE_EXISTS)
         utils.evaluateSubBool(cStatus == sd.SUCCESS AND count == 1, @"the root holds one live RTDIR1 entry (raw)", TRUE)
-        judgeRefusal(map.rootCluster(), TRUE)
+        judgeRefusal(map.rootCluster(), TRUE, FALSE)
         utils.showSubTestResults()
 
     handle := sd.createFileNew(@nmNdfile)
@@ -1259,7 +1260,7 @@ PRI existsCase() | handle, status, count, cStatus, bFile
             utils.setCheckCountPerTest(2 + REFUSAL_CHECKS)
             utils.evaluateSubValue(status, @"newDirectory(NDFILE.TXT)", sd.E_FILE_EXISTS)
             utils.evaluateSubBool(cStatus == sd.SUCCESS AND count == 1, @"the root holds one live NDFILE.TXT entry (raw)", TRUE)
-            judgeRefusal(map.rootCluster(), TRUE)
+            judgeRefusal(map.rootCluster(), TRUE, FALSE)
             utils.showSubTestResults()
 
 PRI badNamesCase() | idx, status
@@ -1278,7 +1279,7 @@ PRI badNamesCase() | idx, status
     repeat idx from 0 to BAD_NAME_COUNT - 1
         status := sd.newDirectory(badName(idx))
         utils.evaluateSubValue(status, @"newDirectory() of a name that is not a file name", sd.E_INVALID_PARAM)
-    judgeRefusal(map.rootCluster(), TRUE)
+    judgeRefusal(map.rootCluster(), TRUE, FALSE)
     utils.showSubTestResults()
 
 PRI missingParentCase() | first, second
@@ -1301,7 +1302,7 @@ PRI missingParentCase() | first, second
     utils.setCheckCountPerTest(2 + REFUSAL_CHECKS)
     utils.evaluateSubValue(first, @"newDirectory(NOPARENT/CHILD)", sd.E_FILE_NOT_FOUND)
     utils.evaluateSubValue(second, @"newDirectory(/RTDIR1/NOPE/CHILD)", sd.E_FILE_NOT_FOUND)
-    judgeRefusal(map.rootCluster(), TRUE)
+    judgeRefusal(map.rootCluster(), TRUE, FALSE)
     utils.showSubTestResults()
 
 PRI fullVolumeCase() | bOk, clus, status, found
@@ -1326,7 +1327,7 @@ PRI fullVolumeCase() | bOk, clus, status, found
     utils.setCheckCountPerTest(2 + REFUSAL_CHECKS)
     utils.evaluateSubValue(status, @"newDirectory(NEWSUB)", sd.E_DISK_FULL)
     utils.evaluateSubValue(found, @"the raw lookup of NEWSUB in the parent", sd.E_FILE_NOT_FOUND)
-    judgeRefusal(clus, TRUE)
+    judgeRefusal(clus, TRUE, FALSE)
     utils.showSubTestResults()
     sd.changeDirectory(@"/")
 
@@ -1351,7 +1352,7 @@ PRI sizeLimitCases() | bOk, clus, status, found
         utils.setCheckCountPerTest(2 + REFUSAL_CHECKS)
         utils.evaluateSubValue(status, @"newDirectory(NEWSUB)", sd.E_DIR_FULL)
         utils.evaluateSubValue(found, @"the raw lookup of NEWSUB in the parent", sd.E_FILE_NOT_FOUND)
-        judgeRefusal(clus, TRUE)
+        judgeRefusal(clus, TRUE, FALSE)
         utils.showSubTestResults()
     if prepareOrFail(clus)
         sd.setTestMaxClusters(sd.ROOT_CLUSTER)
@@ -1362,7 +1363,7 @@ PRI sizeLimitCases() | bOk, clus, status, found
         utils.setCheckCountPerTest(2 + REFUSAL_CHECKS)
         utils.evaluateSubValue(status, @"newDirectory(NEWSUB)", sd.E_DISK_FULL)
         utils.evaluateSubValue(found, @"the raw lookup of NEWSUB in the parent", sd.E_FILE_NOT_FOUND)
-        judgeRefusal(clus, TRUE)
+        judgeRefusal(clus, TRUE, FALSE)
         utils.showSubTestResults()
     sd.changeDirectory(@"/")
 
@@ -1470,12 +1471,12 @@ PRI ownAllocFailCase() | parClus, newClus, status, found, injected
     sd.clearTestErrors()
     found, _, _ := map.findEntry83(parClus, @dsNdfail)
     utils.startTest(@"newDirectory() whose allocation of its own cluster the card refuses at the FAT1 write returns E_WRITE_REJECTED and writes nothing: the cluster stays free and the next-free hint where it was (raw)")
-    utils.setCheckCountPerTest(4 + REFUSAL_CHECKS)
+    utils.setCheckCountPerTest(4 + REFUSAL_CHECKS + LOST_CHECKS)
     utils.evaluateSubValue(status, @"newDirectory(NDFAIL)", sd.E_WRITE_REJECTED)
     utils.evaluateSubValue(injected, @"injected write failures that fired", 1)
     utils.evaluateSubValue(found, @"the raw lookup of NDFAIL in the parent", sd.E_FILE_NOT_FOUND)
     utils.evaluateSubBool(clusterReadsFree(newClus), @"the cluster it would have taken reads free in both FATs (raw)", TRUE)
-    judgeRefusal(parClus, TRUE)
+    judgeRefusal(parClus, TRUE, TRUE)
     utils.showSubTestResults()
     sd.changeDirectory(@"/")
 
@@ -2539,7 +2540,7 @@ PRI fullVolumeCases() | bOk, clus, handle, closeStatus, found
         utils.setCheckCountPerTest(2 + REFUSAL_CHECKS)
         utils.evaluateSubValue(handle, @"createFileNew(XUNEXT.TXT)", sd.E_DISK_FULL)
         utils.evaluateSubValue(found, @"the raw lookup of XUNEXT.TXT", sd.E_FILE_NOT_FOUND)
-        judgeRefusal(clus, TRUE)
+        judgeRefusal(clus, TRUE, FALSE)
         utils.showSubTestResults()
     if readyFor(clus, GROW_DEMAND)
         handle := sd.createFileNew(@nmXunext)
@@ -2667,8 +2668,8 @@ PRI growFailCase(pTitle, pRetryTitle, idx, fill, kind) | bOk, clus, measured, ha
     sd.clearTestErrors()
     closeIfOpen(handle)
     utils.startTest(pTitle)
-    utils.setCheckCountPerTest(UNDO_CHECKS)
-    judgeUndo(clus, @sfGrow, handle, injected)
+    utils.setCheckCountPerTest(UNDO_CHECKS + ((kind == FAIL_ALLOC) ? LOST_CHECKS : 0))
+    judgeUndo(clus, @sfGrow, handle, injected, kind == FAIL_ALLOC)
     utils.showSubTestResults()
 
     if readyFor(clus, growth)
@@ -3177,11 +3178,16 @@ PRI judgeGrowth(dirClus, growth, eStatus, eSec, eOfs) | len, lastCell, status, g
         bLoc := eStatus == sd.SUCCESS AND map.isDataCluster(grown) AND eSec == map.clusterSector(grown) AND eOfs == 0
         utils.evaluateSubBool(bLoc, @"the entry is the first slot of the cluster added (raw)", TRUE)
 
-PRI judgeRefusal(dirClus, bHintKept) | len, status, nUnexp, firstBad, fStatus
-' The verdict that a refused call changed nothing: REFUSAL_CHECKS sub-checks of the open test.
+PRI judgeRefusal(dirClus, bHintKept, bCountLost) | len, status, nUnexp, firstBad, fStatus
+' The verdict that a refused call changed nothing: REFUSAL_CHECKS sub-checks of the open test,
+' LOST_CHECKS more when a FAT1 write failed. A FAT1 write that fails may still have landed, so
+' the driver's free count becomes unknown: after sync() FSInfo's count reads $FFFF_FFFF, and
+' after freeSpaceExact() and a second sync() it reads the count of free cells in FAT1 counted
+' raw. When no FAT1 write failed, the count is exact and FSInfo's is as before.
 '
 ' @param dirClus - The directory the call was refused in
 ' @param bHintKept - TRUE when FSInfo's next-free hint must be as found too (every refusal: a refused growth restores it)
+' @param bCountLost - TRUE when the call's refusal was a failed FAT1 write
 ' @local len - The directory's chain length now
 ' @local status - Its walk's status
 ' @local nUnexp - FAT cells changed
@@ -3196,7 +3202,11 @@ PRI judgeRefusal(dirClus, bHintKept) | len, status, nUnexp, firstBad, fStatus
         debug("  FAT cell changed: ", sdec_(firstBad))
     utils.evaluateSubBool(fStatus == sd.SUCCESS AND nUnexp == 0, @"no FAT cell changed, in FAT1 and FAT2, in the FAT sectors held (raw)", TRUE)
     utils.evaluateSubBool(snapClean(), @"no sector changed: the directory, both boot records and the data windows (raw snapshot)", TRUE)
-    utils.evaluateSubBool(fsiDropped(0, bHintKept), @"after sync(), FSInfo's free count is as before, and its hint too (raw)", TRUE)
+    if bCountLost
+        utils.evaluateSubBool(fsiUnknown(bHintKept), @"after sync(), FSInfo's free count is unknown, $FFFF_FFFF, because a FAT1 write failed, and its hint as before (raw)", TRUE)
+        utils.evaluateSubBool(fsiReseeded(bHintKept), @"after freeSpaceExact() and sync(), FSInfo's free count is the free cells of FAT1 counted raw, and its hint as before (raw)", TRUE)
+    else
+        utils.evaluateSubBool(fsiDropped(0, bHintKept), @"after sync(), FSInfo's free count is as before, and its hint too (raw)", TRUE)
 
 PRI judgeLeak(parClus, newClus, pSfn, expected, callStatus) | found, len, status, diffOfs, nUnexp, firstBad, fStatus
 ' The verdict on a newDirectory() the card failed after it took its own cluster: LEAK_CHECKS
@@ -3295,15 +3305,19 @@ PRI judgePartial(dirClus, grown, leakClus, expected, callStatus) | found, len, l
         freeLeak(leakClus)
     utils.evaluateSubBool(fsiDropped(1, FALSE), @"after sync(), with the directory's own cluster freed, FSInfo's free count is one lower: the cluster the parent kept (raw)", TRUE)
 
-PRI judgeUndo(dirClus, pSfn, handle, injected) | found, len, status, nUnexp, firstBad, fStatus
-' The verdict on a create whose growth failed: UNDO_CHECKS sub-checks of the open test. The card
-' must be as before the call, but for the sectors of the cluster the growth took, which the
-' zeroing may have written.
+PRI judgeUndo(dirClus, pSfn, handle, injected, bCountLost) | found, len, status, nUnexp, firstBad, fStatus
+' The verdict on a create whose growth failed: UNDO_CHECKS sub-checks of the open test, and
+' LOST_CHECKS more when a FAT1 write failed. The card must be as before the call, but for the
+' sectors of the cluster the growth took, which the zeroing may have written. When a FAT1 write
+' failed the driver's free count is unknown (see judgeRefusal()): FSInfo reads $FFFF_FFFF after
+' sync(), and the free cells of FAT1 counted raw after freeSpaceExact() and a second sync().
+' Otherwise the count is exact and FSInfo's is as before.
 '
 ' @param dirClus - The directory's first cluster
 ' @param pSfn - The file's stored name
 ' @param handle - The create's answer
 ' @param injected - The injected failures that fired
+' @param bCountLost - TRUE when the failure was a FAT1 write
 ' @local found - The raw lookup of the file
 ' @local len - The chain's length now
 ' @local status - A step's status
@@ -3324,7 +3338,11 @@ PRI judgeUndo(dirClus, pSfn, handle, injected) | found, len, status, nUnexp, fir
         debug("  FAT cell changed: ", sdec_(firstBad))
     utils.evaluateSubBool(fStatus == sd.SUCCESS AND nUnexp == 0, @"every FAT cell is as before, the cluster the growth took free again, in FAT1 and FAT2 (raw)", TRUE)
     utils.evaluateSubBool(snapClean(), @"no sector changed but the cluster the growth took (raw snapshot)", TRUE)
-    utils.evaluateSubBool(fsiDropped(0, FALSE), @"after sync(), FSInfo's free count is as before (raw)", TRUE)
+    if bCountLost
+        utils.evaluateSubBool(fsiUnknown(FALSE), @"after sync(), FSInfo's free count is unknown, $FFFF_FFFF, because a FAT1 write failed (raw)", TRUE)
+        utils.evaluateSubBool(fsiReseeded(FALSE), @"after freeSpaceExact() and sync(), FSInfo's free count is the free cells of FAT1 counted raw (raw)", TRUE)
+    else
+        utils.evaluateSubBool(fsiDropped(0, FALSE), @"after sync(), FSInfo's free count is as before (raw)", TRUE)
 
 PRI growChecks(growth) : count
 ' The sub-checks judgeGrowth() scores for a kind of growth.
@@ -3752,6 +3770,54 @@ PRI fsiDropped(delta, bHintKept) : bOk | status, freeNow, hintNow
         bOk := bOk AND map.isDataCluster(hintNow)
     ifnot bOk
         debug("  FSInfo: free ", udec_(fsiFreeBefore), " -> ", udec_(freeNow), ", hint ", udec_(fsiHintBefore), " -> ", udec_(hintNow), ", fall expected ", udec_(delta))
+
+PRI fsiUnknown(bHintKept) : bOk | status, freeNow, hintNow
+' sync(), then whether FSInfo's free count reads $FFFF_FFFF, "not known": the driver gave up its
+' count when a FAT1 write failed, because the write may have landed, and sync() published that.
+' Its hint is as found (bHintKept) or names a data cluster.
+'
+' @param bHintKept - TRUE when the hint must be as found
+' @returns bOk - TRUE when the sync succeeded and FSInfo reads so
+' @local status - A step's status
+' @local freeNow - FSInfo's free count now
+' @local hintNow - Its hint now
+
+    bOk := sd.sync() == sd.SUCCESS
+    freeNow, hintNow, status := map.fsInfo()
+    bOk := bOk AND status == sd.SUCCESS AND freeNow == FSI_UNKNOWN
+    if bHintKept
+        bOk := bOk AND hintNow == fsiHintBefore
+    else
+        bOk := bOk AND map.isDataCluster(hintNow)
+    ifnot bOk
+        debug("  FSInfo: free ", udec_(fsiFreeBefore), " -> ", udec_(freeNow), " (unknown expected), hint ", udec_(fsiHintBefore), " -> ", udec_(hintNow))
+
+PRI fsiReseeded(bHintKept) : bOk | status, exactSectors, rawFree, rawStatus, freeNow, hintNow
+' freeSpaceExact(), then sync(), then whether FSInfo's free count is the count of free cells in
+' FAT1 counted raw, freeSpaceExact()'s answer is that count in sectors, and the hint is as found
+' (bHintKept) or names a data cluster. Leaves the driver with a known count again, so what
+' follows starts from a count FSInfo holds.
+'
+' @param bHintKept - TRUE when the hint must be as found
+' @returns bOk - TRUE when the scan, the sync and the raw count succeeded and all three agree
+' @local status - fsInfo()'s status
+' @local exactSectors - freeSpaceExact()'s answer
+' @local rawFree - Free cells of FAT1, counted raw
+' @local rawStatus - That count's status
+' @local freeNow - FSInfo's free count now
+' @local hintNow - Its hint now
+
+    exactSectors := sd.freeSpaceExact()
+    bOk := sd.sync() == sd.SUCCESS
+    freeNow, hintNow, status := map.fsInfo()
+    rawFree, rawStatus := map.countFree(0, map.lastCluster())
+    bOk := bOk AND status == sd.SUCCESS AND rawStatus == sd.SUCCESS AND freeNow == rawFree AND exactSectors == rawFree * map.secPerClus()
+    if bHintKept
+        bOk := bOk AND hintNow == fsiHintBefore
+    else
+        bOk := bOk AND map.isDataCluster(hintNow)
+    ifnot bOk
+        debug("  FSInfo: free ", udec_(freeNow), ", raw free cells ", udec_(rawFree), " (", sdec_(rawStatus), "), freeSpaceExact() ", udec_(exactSectors), " sectors, hint ", udec_(hintNow), " (was ", udec_(fsiHintBefore), ")")
 
 PRI allowReset()
 ' Empty the lists of sectors and FAT cells a call may change.

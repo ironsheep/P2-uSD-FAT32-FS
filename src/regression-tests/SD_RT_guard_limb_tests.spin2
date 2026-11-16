@@ -367,6 +367,7 @@ PRI guard1fsGroup() | handle, status, refusedBefore, orphan, freeBefore, bLeaked
     ' createFileNew() is about to take.
     bLeaked := false
     refusedBefore := sd.debugGetWriteRefusedCount()
+    sd.freeSpaceExact()                                                         ' settles the count: known and exact, whatever an earlier group did to it
     sd.sync()
     orphan := nextAllocation()
     handle := sd.createFileNew(@fsChainFileA)
@@ -380,7 +381,12 @@ PRI guard1fsGroup() | handle, status, refusedBefore, orphan, freeBefore, bLeaked
         sd.sync()
         freeBefore := fsInfoLong(FSI_FREE_COUNT_OFFSET)
 
-        sd.setTestForceFreeChainFatSector(0)                                    ' one-shot: next mid-walk FAT sector write targets LBA 0
+        ' A count that reads unknown here would make the check after the refusal pass or fail for
+        ' the wrong reason, so it is asserted known first.
+        utils.startTest(@"The free count is known before the refused delete")
+        utils.evaluateSingleValue(freeBefore <> $FFFF_FFFF, @"FSInfo free count is a count, not $FFFF_FFFF", true)
+
+        sd.setTestForceFreeChainFatSector(0)                                   ' one-shot: next mid-walk FAT sector write targets LBA 0
         status := sd.deleteFile(@fsChainFileA)
 
         ' *** THIS MUST NOT ASSERT E_IO_ERROR. *** A filesystem-tier caller of
@@ -412,9 +418,10 @@ PRI guard1fsGroup() | handle, status, refusedBefore, orphan, freeBefore, bLeaked
         ' write, and that zero never reached the card -- so the free count must not have
         ' counted it.
         utils.startTest(@"Refused delete leaves the free count where it was")
-        utils.setCheckCountPerTest(2)
+        utils.setCheckCountPerTest(3)
         utils.evaluateSubValue(sd.sync(), @"sync() publishes the driver's count", sd.SUCCESS)
         utils.evaluateSubValue(fsInfoLong(FSI_FREE_COUNT_OFFSET), @"FSInfo free count", freeBefore)
+        utils.evaluateSubBool(fsInfoLong(FSI_FREE_COUNT_OFFSET) <> $FFFF_FFFF, @"and it is still a count: a refusal before the card was addressed does not make it unknown", true)
         utils.showSubTestResults()
         bLeaked := true
 

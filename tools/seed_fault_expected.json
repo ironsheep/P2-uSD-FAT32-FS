@@ -581,9 +581,9 @@
     {
       "name": "commit-count-before-fat1",
       "helper": "commitFatSector",
-      "edit": "the free count moves before the FAT1 write, so a FAT1 write that is refused or fails still changes the count",
-      "target": "  if (status := storeSector(fat_sec + fat_sector, BUF_FAT)) < 0\n    DEBUG[CH_SECTOR](\"  [commitFatSector] FAT1 write FAILED at sector \", udec_(fat_sector))\n    return\n  if fsi_free_count <> $FFFF_FFFF\n    fsi_free_count += free_delta\n    if fsi_free_count < 0 OR fsi_free_count > total_clusters\n      fsi_free_count := $FFFF_FFFF\n",
-      "replacement": "  if fsi_free_count <> $FFFF_FFFF\n    fsi_free_count += free_delta\n    if fsi_free_count < 0 OR fsi_free_count > total_clusters\n      fsi_free_count := $FFFF_FFFF\n  if (status := storeSector(fat_sec + fat_sector, BUF_FAT)) < 0\n    DEBUG[CH_SECTOR](\"  [commitFatSector] FAT1 write FAILED at sector \", udec_(fat_sector))\n    return\n",
+      "edit": "the free count moves on a FAT1 write that is refused or fails, as though it had landed: a failed write no longer makes the count unknown, and a refusal before the card is addressed moves it",
+      "target": "    if status <> E_BAD_CHAIN\n      if fsi_free_count <> $FFFF_FFFF\n        fsi_free_count := $FFFF_FFFF\n        fsi_count_dropped := TRUE                       '  the card may still hold the in-range count this write has made wrong\n      elseif fsi_card_count +<= total_clusters\n        fsi_count_dropped := TRUE                       '  as below: the card's copy is no longer right\n    return\n",
+      "replacement": "    if fsi_free_count <> $FFFF_FFFF\n      fsi_free_count += free_delta\n    return\n",
       "suites": {
         "SD_RT_guard_limb_tests": {
           "must_fail": [
@@ -592,7 +592,7 @@
         },
         "SD_RT_fatchain_tests": {
           "must_fail": [
-            "deleteFile() with FAT1's write of the chain's second FAT sector refused returns that code: the entry $E5, the first cell free in both FATs, the rest still allocated and reached by no entry, FSInfo one higher, nothing else changed (raw)"
+            "deleteFile() with FAT1's write of the chain's second FAT sector refused returns that code: the entry $E5, the first cell free in both FATs, the rest still allocated, FSInfo's count unknown, then the FAT's after freeSpaceExact() (raw)"
           ]
         }
       }
@@ -907,7 +907,7 @@
       "name": "freespace-count-not-adopted",
       "helper": "do_freespace (unknown FSInfo count)",
       "edit": "a complete freeSpace() scan does not give the driver the exact count it found, so the count stays unknown and the FSInfo sector is never repaired",
-      "target": "    if freespace_error == SUCCESS AND fsi_valid AND fsi_free_count == $FFFF_FFFF\n",
+      "target": "    if freespace_error == SUCCESS AND fsi_valid AND fsi_free_count <> sectorCount\n",
       "replacement": "    if FALSE\n",
       "note": "The volume test named below needs an FSInfo sector in the volume's reserved area (BPB_FSInfo not 0 and below BPB_RsvdSecCnt). On a card without one it is NOT RUN, and this edit survives there.",
       "suites": {
@@ -920,8 +920,8 @@
       "name": "freespace-adopts-count-without-valid-fsinfo",
       "helper": "do_freespace (unknown FSInfo count)",
       "edit": "freeSpace() gives the driver a count even when the mount found no valid FSInfo sector, so the next unmount tries to write one",
-      "target": " AND fsi_valid AND fsi_free_count == $FFFF_FFFF",
-      "replacement": " AND fsi_free_count == $FFFF_FFFF",
+      "target": " AND fsi_valid AND fsi_free_count <> sectorCount",
+      "replacement": " AND fsi_free_count <> sectorCount",
       "note": "The volume test named below needs an FSInfo sector in the volume's reserved area (BPB_FSInfo not 0 and below BPB_RsvdSecCnt). On a card without one it is NOT RUN, and this edit survives there.",
       "suites": {
         "SD_RT_volume_tests": {
@@ -933,8 +933,8 @@
       "name": "freespace-adopts-partial-scan",
       "helper": "do_freespace (unknown FSInfo count)",
       "edit": "a freeSpace() scan that stopped on a read error still gives the driver the partial count",
-      "target": "    if freespace_error == SUCCESS AND fsi_valid AND fsi_free_count == $FFFF_FFFF\n",
-      "replacement": "    if fsi_valid AND fsi_free_count == $FFFF_FFFF\n",
+      "target": "    if freespace_error == SUCCESS AND fsi_valid AND fsi_free_count <> sectorCount\n",
+      "replacement": "    if fsi_valid AND fsi_free_count <> sectorCount\n",
       "note": "The volume test named below needs an FSInfo sector in the volume's reserved area (BPB_FSInfo not 0 and below BPB_RsvdSecCnt). On a card without one it is NOT RUN, and this edit survives there.",
       "suites": {
         "SD_RT_volume_tests": {
@@ -3625,7 +3625,7 @@
       "note": "The test refuses FAT1's write of the file's own cluster's sector (the last cell of a FAT sector), so the new cluster, in the next FAT sector, is allocated in both FATs and the link is not written. Under the edit the allocation returns the cluster, the hint moves to the cluster after it and the write is accepted into a cluster no chain reaches: the write returns 1, not E_WRITE_REJECTED, handleError() is SUCCESS and FSInfo's hint after sync() is not the one before. NOT RUN, and so a survivor, on a card with no free run of four clusters from the last cell of a FAT sector.",
       "suites": {
         "SD_RT_fatchain_tests": {
-          "must_fail": ["An allocation whose link write is refused returns that write's code: the new cluster allocated in both FATs and reached by no chain, the file's chain as it was, FSInfo one lower with the hint unchanged (raw)"]
+          "must_fail": ["An allocation whose link write is refused returns that write's code: the new cluster allocated in both FATs and reached by no chain, the file's chain as it was, FSInfo's count unknown, then the FAT's after freeSpaceExact() (raw)"]
         }
       }
     },
@@ -4689,6 +4689,63 @@
           "must_fail": [
             "initCard()'s ACMD41 loop held 3 s keeps the clock counted at least every 2.5 s",
             "The clock was counted at least every 2.5 s in every session this suite ran"
+          ]
+        }
+      }
+    },
+    {
+      "name": "cmd25-status-no-clean-arm",
+      "helper": "cmd25FailStatus (the no-failure arm)",
+      "edit": "the translator has no arm for 'nothing went wrong', so every clean multi-sector write falls to the unrecorded-path arm and returns E_IO_ERROR",
+      "target": "  case last_cmd25_fail\n    0: status := SUCCESS                                                        ' nothing went wrong\n    1: status := E_TIMEOUT",
+      "replacement": "  case last_cmd25_fail\n    1: status := E_TIMEOUT",
+      "suites": {
+        "SD_RT_multiblock_tests": {
+          "must_fail": [
+            "Round-trip multi-block (8 sectors)",
+            "Post-transfer CMD13 fault after a multi-block write keeps the count and reports the reason"
+          ]
+        }
+      }
+    },
+    {
+      "name": "commit-poisons-on-refusal-before-card",
+      "helper": "commitFatSector (the refusal exemption)",
+      "edit": "a FAT1 write refused before the card was addressed (E_BAD_CHAIN) makes the free count unknown like a write that was sent",
+      "target": "    if status <> E_BAD_CHAIN\n",
+      "replacement": "    if TRUE\n",
+      "suites": {
+        "SD_RT_guard_limb_tests": {
+          "must_fail": [
+            "Refused delete leaves the free count where it was"
+          ]
+        }
+      }
+    },
+    {
+      "name": "probe-exhausted-keeps-rejected-rate",
+      "helper": "probeSpiCeiling (the exhausted-ladder exit)",
+      "edit": "when every rate is rejected the clock is left at the last rate the probe rejected, as before the fallback",
+      "target": "    applySPISpeed(INIT_SPI_FREQ)                                                ' the ladder's last rung was itself rejected: back to the rate the card was identified at\n",
+      "replacement": "    ' (fallback to the identification rate removed)\n",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "must_fail": [
+            "An exhausted SPI-ceiling probe leaves SCK at the identification rate and says so in cardWarnings()"
+          ]
+        }
+      }
+    },
+    {
+      "name": "clamp-ignores-unvalidated-rate",
+      "helper": "clampUserSpeed (the unvalidated-card cap)",
+      "edit": "setSPISpeed() on a card with CW_SPI_UNVALIDATED is bounded only by the card's declared ceiling, so a hand-set rate lifts it off the fallback",
+      "target": "  if card_warning_flags & CW_SPI_UNVALIDATED\n    hz := hz <# INIT_SPI_FREQ\n",
+      "replacement": "  if FALSE\n    hz := hz <# INIT_SPI_FREQ\n",
+      "suites": {
+        "SD_RT_mount_tests": {
+          "must_fail": [
+            "An exhausted SPI-ceiling probe leaves SCK at the identification rate and says so in cardWarnings()"
           ]
         }
       }

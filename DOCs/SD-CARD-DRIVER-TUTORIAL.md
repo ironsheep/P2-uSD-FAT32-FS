@@ -268,7 +268,7 @@ Always unmount cleanly to ensure data integrity:
 sd.unmount()
 ```
 
-This flushes any pending writes and writes the FSInfo sector with the current free cluster count when the count or the next-free hint changed. A volume that an earlier session left marked in use mounts with an unknown count and stays flagged until fsck repairs it, so its FSInfo count is written only after a `freeSpace()` scan has completed in the session.
+This flushes any pending writes and writes the FSInfo sector with the current free cluster count when the count or the next-free hint changed. A volume that an earlier session left marked in use mounts with an unknown count and stays flagged until fsck repairs it, so its FSInfo count is written only after a scan has completed in the session (`freeSpaceExact()`, or `freeSpace()` while the count is unknown).
 
 ---
 
@@ -785,6 +785,8 @@ debug("Free space: ", udec(free_sectors >> 11), " MB")  ' sectors / 2048 = MB
 ```
 
 `freeSpace()` counts only the volume's own clusters. The spare cells that pad out the end of the FAT read as free on disk but are not clusters, and are not counted.
+
+`freeSpace()` returns at once: it answers from the free count the driver maintains, which the mount takes from the FSInfo sector and every allocation and release moves. That number is a hint. It follows this driver's own files exactly, but it cannot know that another system changed the volume, and a FAT write that fails makes it unknown, so the next call counts the FAT. When the answer must be measured, call `freeSpaceExact()`, which counts every free cluster of the FAT and takes about ten seconds on a 64 GB card. If the driver has no trustworthy count (the volume was not closed cleanly, or its FSInfo sector is missing or invalid), `freeSpace()` counts the FAT itself, as `freeSpaceExact()` does.
 
 ### Date and Time
 
@@ -1546,7 +1548,8 @@ These methods are always available in the core driver (no feature flags required
 | `attributes()` | Attributes of that entry |
 | `volumeLabel()` | Card volume label |
 | `setVolumeLabel(label)` | Set volume label |
-| `freeSpace()` | Free sectors on card |
+| `freeSpace()` | Free sectors on card, from the driver's maintained count (instant; a hint) |
+| `freeSpaceExact()` | Free sectors on card, counted from the whole FAT (slow on a large card) |
 | `sectorsPerCluster()` | Sectors per cluster (power of 2: 1..128) |
 | `setDate(y,m,d,h,mi,s)` | Set the clock for this driver session (a queued command; `E_NOT_MOUNTED` before `start()`); `stop()` ends it |
 | `getDate()` | Get current clock (returns year, month, day, hour, minute, second); the mount default 2009-01-27 07:00:00 outside a session |

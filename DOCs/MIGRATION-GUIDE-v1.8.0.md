@@ -603,12 +603,12 @@ whenever it was in range, even on a volume the last session left marked in use.
   except the `$FFFF_FFFF` a session writes when its own FAT changes took a known count out of
   range, or changed the FAT under a count the mount distrusted (the card still holds that
   count, which those changes make wrong). A session that neither changes the FAT nor adopts a
-  count with `freeSpace()` writes no FSInfo sector. A `freeSpace()` scan that completes
-  replaces the unknown count with the exact one it counted, and the next `sync()`, idle flush
+  count with `freeSpace()` or `freeSpaceExact()` writes no FSInfo sector. A scan that completes
+  (`freeSpaceExact()`, or `freeSpace()` while the count is unknown) replaces the unknown count with the exact one it counted, and the next `sync()`, idle flush
   or `unmount()` writes it, even in a session that changed no FAT (nothing is written when the
   sector already holds that count and the same next-free hint). A volume found unclean
   stays flagged until fsck repairs it (the unmount sets the clean-shutdown bit only when it was
-  set at mount), so every later session mounts with an unknown count until its `freeSpace()` has
+  set at mount), so every later session mounts with an unknown count until a scan has
   run. An FSInfo sector that failed the mount is never written and never reports
   `E_BAD_FSINFO`; that code is for a sector that passed the mount and was changed afterwards.
 - The FSInfo sector is written only when the free count or the next-free hint changed since the
@@ -809,6 +809,39 @@ zero stamp (year 1980, month and day 0) until the first mount.
 
 ---
 
+## 22. Free space: `freeSpace()` is instant, `freeSpaceExact()` counts the FAT; a card status fault fails a multi-block write
+
+**`freeSpace()` no longer reads the FAT when the driver holds a free count.** Before, every
+call read every FAT sector (about ten seconds on a 64 GB card). It now returns the count the
+driver maintains: the mount takes it from the FSInfo sector, and each allocation and release
+moves it. That number is a hint, not a measurement. It follows this driver's own files exactly,
+and it can be wrong if another system changed the volume. A FAT write that fails makes the count
+unknown, because the write may have landed. When the driver has no trustworthy count (the
+volume was not closed cleanly, its hard-error bit was clear, its FSInfo sector is missing or
+invalid, or a FAT write failed) `freeSpace()` counts the FAT, as before, and the count it finds
+becomes the driver's count. A completed `freeSpaceExact()` does the same, whether or not the
+driver held a count.
+
+**`freeSpaceExact()` is new, and it is the old `freeSpace()`.** It always counts every free
+cluster of the FAT, with the same return rules: unsigned sectors, 0 with the reason in `ERROR()`
+when the scan could not finish.
+
+**What to change:** nothing, if a fast hint is enough. Code that needs the measured figure, such
+as a check before filling the card or after a failed write, calls `freeSpaceExact()`.
+
+**A multi-block write that the card flagged in its status now fails.** `writeSectorsRaw()` sends
+CMD13 after the last block, and a fault the card reports there used to come back as `SUCCESS`
+with a full `lastRawSectorCount()`. It now returns `E_IO_ERROR`, with `ERROR()` set to match and
+`lastRawSectorCount()` still the full count (every block reached the card). Code that handled any
+nonzero return needs no change.
+
+**A skipped status check is reported.** On a card with `CW_CMD13_UNRELIABLE` the driver sends no
+CMD13 after a transfer. The transfer still returns what it returned, but `lastStatusUnverified()`
+now names the kinds of transfer (`SU_*` bits) whose latest call went unverified, so an
+application that must know can ask. On a card whose CMD13 works it reads `SU_NONE`.
+
+---
+
 ## Summary: what actually breaks
 
 1. Any comparison of `readSectorsRaw()`/`writeSectorsRaw()`'s return against the requested
@@ -865,7 +898,7 @@ zero stamp (year 1980, month and day 0) until the first mount.
 22. Code that reads `volumeLabel()` after `unmount()` or `stop()`: it is now an empty string,
     not the departed card's label (section 18). Code that reads the FSInfo sector raw: after a
     session on a volume found unclean it still holds the count the previous session left until
-    a `freeSpace()` scan has completed and the next `sync()` or `unmount()` has written it, and
+    a scan has completed and the next `sync()` or `unmount()` has written it, and
     after a session that changed neither the count nor the hint it is not rewritten at all.
 23. Code that relied on `deleteFile()` of an empty file to free the clusters its entry named
     (it frees none), on `seekHandle()` returning `E_END_OF_FILE` for a short chain (it returns
@@ -882,6 +915,10 @@ zero stamp (year 1980, month and day 0) until the first mount.
     `stop()` and `start()`: the date is now set only in a running session and ends with it, so
     call `setDate()` after each `start()` or first `mount()`. A `setDate()` from a cog with its
     own async operation outstanding returns `E_ASYNC_BUSY`; see section 21.
+26. Code that called `freeSpace()` expecting the FAT to be counted (a check against the
+    volume, a leak test, a timing of the scan): call `freeSpaceExact()`. Code that treated a
+    `SUCCESS` from `writeSectorsRaw()` with a full `lastRawSectorCount()` as proof the card
+    reported no fault: it can now see `E_IO_ERROR`; see section 22.
 
 Everything else about these two methods -- their parameters, and the shape of a partial
 transfer -- is unchanged.

@@ -863,9 +863,11 @@ SUITES=(
 
 # Tier 1, first silo: mount and volume (format joins it under --include-format)
 SUITES+=(
-    # 450 s: 124 s measured on the 8 GB card before the tier reshape, plus two added whole-volume
-    # raw free counts (about 14 s each), times 3
-    "SD_RT_mount_tests.spin2:450"
+    # 600 s, the bench's cap on one call: 124 s measured on the 8 GB card before the tier reshape,
+    # plus seven added whole-volume passes of about 14 s each (two raw free counts, then three in
+    # the maintained-count test and two in the re-seed test), plus about 8 s for the forced-ceiling
+    # mount and its 400 kHz reads: about 230 s expected, 2.6 times that
+    "SD_RT_mount_tests.spin2:600"
 )
 
 # Tier 0, the test hooks the file and directory silos use as fixtures. They act on a mounted

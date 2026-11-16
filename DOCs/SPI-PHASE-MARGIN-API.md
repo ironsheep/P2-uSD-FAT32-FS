@@ -3,7 +3,7 @@
 **Part of:** P2-uSD-FAT32-FS driver, v1.7.0
 **Audience:** Driver maintainers and authors of diagnostic tools
 
-> **All methods documented here are DIAGNOSTIC ONLY**, gated behind `#ifdef SD_INCLUDE_DEBUG`. Production applications must NOT call them. The driver internally computes the right phase-margin tuning based on hp; these knobs exist only to let diagnostic tools walk the parameter grid for marginal-card triage. The runtime knobs are subject to change without notice as the production driver bakes in the right defaults from empirical sweep data.
+> **All methods documented here are DIAGNOSTIC ONLY**, gated behind `#ifdef SD_INCLUDE_INSTRUMENT` (the setters; `SD_INCLUDE_ALL` includes it, `SD_INCLUDE_DEBUG` alone does not). Production applications must NOT call them. The driver internally computes the right phase-margin tuning based on hp; these knobs exist only to let diagnostic tools walk the parameter grid for marginal-card triage. The runtime knobs are subject to change without notice as the production driver bakes in the right defaults from empirical sweep data.
 
 ---
 
@@ -25,7 +25,7 @@ Cards with tight timing margins (notably old SDSC cards with long `t_OD`) may ne
 To call any of these methods from a consumer file, the consumer must export the diagnostic flag *before* the OBJ declaration:
 
 ```spin2
-#pragma exportdef SD_INCLUDE_DEBUG          ' or #pragma exportdef SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_INSTRUMENT     ' or #pragma exportdef SD_INCLUDE_ALL
 
 OBJ
     sd : "micro_sd_fat32_fs"
@@ -208,7 +208,7 @@ For full per-cell + margin-summary output, see `diagnostic-tests/SD_phase_sweep_
 
 ## Default behavior summary
 
-At default settings (consumer does NOT export `SD_INCLUDE_DEBUG`, or does export it but does not call any `debug*` setters):
+At default settings (consumer does NOT export `SD_INCLUDE_INSTRUMENT`, or does export it but does not call any `debug*` setters):
 
 - Path A: MISO `WXPIN[5]` auto-by-hp with threshold=5 → on-edge for hp ≥ 6, pre-edge for hp ≤ 5
 - Path B reads: `align_delay = spi_period + 5` (offset=+5, the measured band centre) — **except at hp=4**, where the floor-cell rule keeps `align_delay = spi_period`

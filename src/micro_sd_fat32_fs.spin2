@@ -686,6 +686,7 @@ CON ' card WARNING flags -- things that are WRONG or DEGRADED about this card
   CW_CMD13_UNRELIABLE  = $01                                                  ' CMD13 probe failed at init; status checks disabled for this card
   CW_NO_DATA_CRC       = $04                                                  ' Card returns a dummy data-block CRC; read-CRC validation disabled for this card, and CMD59 is never turned on for it by default
   CW_NO_CMD_CRC        = $10                                                  ' Card took CMD59 and then failed a known-good frame; CRC checking (CMD59) is refused for this card and never turned on by default
+  CW_SPI_UNVALIDATED   = $20                                                  ' Card returns no data CRC and the SCK ceiling probe found no rate it could validate; the card runs at the 400 kHz identification rate
 
 CON ' high-speed negotiation policy [SD_INCLUDE_SPEED]
   {Spin2_Doc_CON}
@@ -710,7 +711,7 @@ CON ' card CAPABILITY flags -- things this card CAN do
   ' Masks that split the internal store. Kept adjacent to the flags so adding a flag
   ' and forgetting to classify it is a visible omission rather than a silent one:
   ' an unclassified bit would be returned by NEITHER accessor.
-  CW_WARNING_MASK      = CW_CMD13_UNRELIABLE | CW_NO_DATA_CRC | CW_NO_CMD_CRC
+  CW_WARNING_MASK      = CW_CMD13_UNRELIABLE | CW_NO_DATA_CRC | CW_NO_CMD_CRC | CW_SPI_UNVALIDATED
   CC_CAPABILITY_MASK   = CC_CMD23_SUPPORTED | CC_CRC_SUPPORTED
 
 CON ' volume flags -- what FAT[1] said about the volume when it was mounted
@@ -756,6 +757,29 @@ CON ' command-CRC probe outcomes -- WHAT probeCommandCrc() ACTUALLY ESTABLISHED
 ' Paths 1-7 are card-side and are written as bare integers at their sites. Path 8 is named
 ' because, like WS_FAIL_METADATA_FLOOR, it refuses before the card is addressed at all.
   RS_FAIL_PAST_CARD_END  = 8                                                  ' Refused because the range reaches past the card's last sector -- see pastCardEnd(); nothing was sent
+
+' WHAT checkCardStatus() RETURNS WHEN IT DID NOT ASK. SUCCESS means the card was asked and
+' reported nothing wrong; a negative code means it was asked and something was wrong. A
+' check that was skipped (CMD13 unreliable on this card) is neither, so it has a value of
+' its own, and no caller can read it as "checked and fine". It is positive on purpose: a
+' skipped check is not a failure, so every `< 0` test still passes it, and each call site
+' decides what a skip means for what ITS caller is told.
+  CSTAT_NOT_CHECKED      = 1                                                  ' checkCardStatus() sent no CMD13: the card's status is unknown
+
+CON ' status-check skip flags -- which transfers were not verified by the card's status
+  {Spin2_Doc_CON}
+  ' Read with lastStatusUnverified(). A set bit is bad news of one kind: the transfer was
+  ' accepted by the card, and the check the specification names for errors found only
+  ' while programming (CMD13) was not made, because this card's CMD13 is unreliable
+  ' (CW_CMD13_UNRELIABLE). A bit is set by the call that skipped its check and cleared by the
+  ' next call at the same site that made it.
+  SU_NONE              = $00                                                  ' No transfer is known to have skipped its status check
+  SU_READ_SECTOR       = $01                                                  ' The last single-sector read from the card skipped its status check
+  SU_READ_SECTORS      = $02                                                  ' The last multi-sector read skipped its status check
+  SU_WRITE_SECTOR      = $04                                                  ' The last single-sector write was accepted but its status check was skipped
+  SU_WRITE_SECTORS     = $08                                                  ' The last multi-sector write was accepted but its status check was skipped
+  SU_WRITE_REJECTED    = $10                                                  ' A rejected single-sector write skipped the status check that names the cause (the rejection is still reported)
+  SU_WRITE_RESEND      = $20                                                  ' A single-sector write refused for its CRC skipped the status check before its re-send
 
 ' Paths 10-13 are named because they share one cause -- a data burst whose streamer did
 ' not finish inside XFI_POLL_LIMIT -- and differ in what the card did about it, which is
@@ -1379,7 +1403,8 @@ DAT  ' ---- Singleton Control ----
         last_cmd18_result                       BYTE    0                        ' Last waitDataToken() result: 0=ok, 1=timeout, 2=error token
         last_cmd18_fail                         BYTE    0                        ' Failure path: 0=none, 1=R1 reject, 2=data token, 3=CMD12 incomplete, 4=CMD13, 5=CMD12 tolerated, 6=R1 timeout, 7=data CRC mismatch, 8=past the card's end (RS_FAIL_PAST_CARD_END)
         last_cmd18_sread                        BYTE    0                        ' sectors_read at end of loop (before CMD12/CMD13)
-        last_cmd18_cmd13_err                    LONG    0                        ' checkCardStatus() return from the post-transfer CMD13 (0 = card OK)
+        last_cmd18_cmd13_err                    LONG    0                        ' checkCardStatus() return from the post-transfer CMD13 (0 = card OK, CSTAT_NOT_CHECKED = no CMD13 was sent, a negative code = the check failed)
+        status_unverified                       LONG    0                        ' SU_* bits: the transfer sites whose last status check was skipped (CORE state, read by lastStatusUnverified(); see noteStatusCheck())
 
         ' CMD25 MULTI-BLOCK WRITE STAGING -- the write-side twin of the last_cmd18_* set.
         ' *** THESE ARE DAT, NOT METHOD LOCALS, SO THAT A CALLER CAN READ FOUR FACTS. *** As
@@ -1735,7 +1760,7 @@ DAT  ' ---- Singleton Control ----
         ' PRODUCTION SPEED BOUND (above-ceiling SPI is
         ' "diagnostic / developer only"). Consumed by clampUserSpeed at the
         ' CMD_SET_SPI_SPEED handler; set ONLY by debugSetOverspeedAllowed
-        ' [SD_INCLUDE_DEBUG]. Zero = production behavior (clamped).
+        ' [SD_INCLUDE_INSTRUMENT]. Zero = production behavior (clamped).
 #ifdef SD_INCLUDE_INSTRUMENT
         overspeed_allowed                       BYTE    0                        ' 1 = diagnostics may exceed the card ceiling
         BYTE    0[3]                                                             ' keep the long grid identical in both configurations
@@ -2674,15 +2699,16 @@ PUB mount(_cs, _mosi, _miso, _sck) : status | data
 '' that a session whose own FAT changes took a known count out of range, or changed the FAT
 '' under a count the mount distrusted (the card then still holds that count), writes
 '' $FFFF_FFFF, so the card does not keep a count those changes made wrong; a session that
-'' neither changes the FAT nor adopts a count with freeSpace() writes no FSInfo sector. A
-'' complete freeSpace() scan
-'' counts the FAT, and the exact count it finds replaces the unknown one (when the FSInfo
-'' sector passed the mount), so the next sync(), idle flush or unmount() writes a right count
-'' (the adopted count is written even in a session that changed no FAT, unless the sector
-'' already holds that count and the same next-free hint, when nothing is written).
+'' neither changes the FAT nor adopts a count with freeSpace() or freeSpaceExact() writes no
+'' FSInfo sector. A complete scan (freeSpaceExact(), or freeSpace() while the count is unknown)
+'' counts the FAT, and the exact count it finds replaces the driver's count, unknown or known
+'' and different (when the FSInfo sector passed the mount), so the next sync(), idle flush or
+'' unmount() writes a right count (the re-seeded count is written even in a session that
+'' changed no FAT, unless the sector already holds that count and the same next-free hint,
+'' when nothing is written).
 '' A volume found unclean stays flagged: the unmount does not set the clean-shutdown bit again
 '' (only fsck's repair does), so every later session mounts with an unknown count until its
-'' freeSpace() has run.
+'' a scan has run.
 '' The next-free hint is read as it is and used only if it names a cluster of the volume.
 '' A BPB_BkBootSec that is not a sector of the reserved area (or is the boot record's or the
 '' FSInfo sector) means the volume has no backup boot record. The boot record's volume
@@ -3833,8 +3859,59 @@ PUB moveFile(name_ptr, dest_folder) : status
   status, _ := send_command(CMD_MOVEFILE, name_ptr, dest_folder, 0)
 
 PUB freeSpace() : sectorCount | status, data
-'' Get free space in sectors (multi-cog safe).
-'' This may take a while on large cards.
+'' Get free space in sectors (multi-cog safe), from the count the driver maintains. It reads
+'' no FAT sector, so it returns at once on any card; freeSpaceExact() is the call that counts
+'' the FAT, and takes about ten seconds on a 64 GB card.
+''
+'' *** THE NUMBER IS THE DRIVER'S RUNNING COUNT, A HINT RATHER THAN A MEASUREMENT. *** The
+'' mount takes it from the FSInfo free count (FSI_Free_Count), and every allocation and every
+'' release the driver makes moves it as the FAT1 write that makes the change lands, so it
+'' follows this session's own files exactly. A FAT1 write that fails makes the count unknown,
+'' because the write may have landed; the next call then counts the FAT. The count can still
+'' be wrong when something other than this driver changed the volume, and a raw write of a
+'' FAT sector through writeSectorRaw() or writeSectorsRaw() is such a change. An application
+'' that must be sure of room, such as one about to fill the card, calls freeSpaceExact().
+''
+'' WHEN THE COUNT IS TRUSTED, AND WHEN THIS CALL COUNTS THE FAT ITSELF. The driver keeps the
+'' FSInfo count only if all of these held at mount: the FSInfo sector was readable and its
+'' three signatures were valid, the count is not $FFFF_FFFF ("unknown") and is no more than the
+'' volume's clusters, and the previous session left the volume clean (FAT[1]'s clean-shutdown
+'' bit set and its hard-error bit set, see volumeFlagsAtMount()). In any other case, or when a
+'' session's changes took the count out of range or a FAT1 write failed, the count is unknown
+'' and this call falls back to counting the FAT, exactly as freeSpaceExact() does, because
+'' there is no maintained number to return. When that scan completes on a volume whose FSInfo
+'' sector passed the mount, the count it found becomes the driver's count, the next call is
+'' fast, and the next sync(), the idle flush or unmount() writes it to the FSInfo sector
+'' (unless the sector already holds that count and the same next-free hint, when nothing is
+'' written). A volume whose FSInfo sector failed the mount (a signature wrong, or the sector
+'' unreadable or missing) keeps no count, so every call counts the FAT.
+''
+'' *** THE COUNT IS UNSIGNED. *** A FAT32 volume has fewer than 2^32 sectors, so the count
+'' always fits in 32 bits, but with 1 TB or more free it is 2^31 or more, which is negative as
+'' a signed long. Divide it with +/ and compare it with +< and +>, as cardSizeSectors()'s
+'' result is handled. A failure is never a negative value: it is 0, with the reason in ERROR().
+'' A failure can come only from the fallback scan; the maintained count cannot fail.
+''
+'' With no volume mounted -- no worker running, after unmount(), after a refused mount(), or in
+'' the raw mode initCardOnly() leaves -- there is nothing to count: it returns 0 and ERROR()
+'' reads E_NOT_MOUNTED.
+''
+'' @returns sectorCount - Number of free sectors on the card (unsigned): the driver's maintained
+''                        count, or the FAT's when the driver holds none; 0 if that scan failed
+''                        or no volume is mounted (the reason in ERROR())
+'' @local status - The command's status
+'' @local data - The command's data result: the free count
+
+  status, data := send_command(CMD_FREESPACE, 0, 0, 0)
+  if status == SUCCESS
+    sectorCount := data
+
+PUB freeSpaceExact() : sectorCount | status, data
+'' Get free space in sectors by counting every free cluster of the FAT (multi-cog safe). This
+'' reads the whole FAT and takes about ten seconds on a 64 GB card; freeSpace() returns the
+'' driver's maintained count at once and is the call to make often. Use this one when the
+'' answer must be measured: before filling the card, after a write failed part-way, after another
+'' system may have changed the volume, or to check the maintained count against the FAT.
 ''
 '' Returns 0 if the FAT scan could not be completed, with the reason in ERROR(). A count
 '' is only meaningful when the whole FAT was read: a scan that stopped part-way would
@@ -3849,12 +3926,15 @@ PUB freeSpace() : sectorCount | status, data
 '' count the scan found becomes the driver's count, and the next sync(), the idle flush or
 '' unmount() writes it to the FSInfo sector (unless the sector already holds that count and
 '' the same next-free hint, when nothing is written). A volume whose FSInfo sector failed the mount
-'' (a signature wrong or the sector unreadable) is not repaired this way.
+'' (a signature wrong or the sector unreadable) is not repaired this way. A completed scan
+'' also replaces a count the driver already holds when the two differ, so freeSpace() returns
+'' the scan's figure from then on. The FSInfo sector is written only if the number changed.
+'' One exception: on a card with CW_NO_DATA_CRC (its FAT reads are not validated) a scan fills
+'' in an unknown count but never replaces a known one, so freeSpace() and freeSpaceExact() can
+'' differ there, and the scan's figure is the one to trust only as far as the card's reads are.
 ''
-'' *** THE COUNT IS UNSIGNED. *** A FAT32 volume has fewer than 2^32 sectors, so the count
-'' always fits in 32 bits, but with 1 TB or more free it is 2^31 or more, which is negative as
-'' a signed long. Divide it with +/ and compare it with +< and +>, as cardSizeSectors()'s
-'' result is handled. A failure is never a negative value: it is 0, with the reason in ERROR().
+'' *** THE COUNT IS UNSIGNED. *** See freeSpace(): divide it with +/ and compare it with +< and
+'' +>. A failure is never a negative value: it is 0, with the reason in ERROR().
 ''
 '' With no volume mounted -- no worker running, after unmount(), after a refused mount(), or in
 '' the raw mode initCardOnly() leaves -- there is nothing to count: it returns 0 and ERROR()
@@ -3865,7 +3945,7 @@ PUB freeSpace() : sectorCount | status, data
 '' @local status - The command's status
 '' @local data - The command's data result: the free count
 
-  status, data := send_command(CMD_FREESPACE, 0, 0, 0)
+  status, data := send_command(CMD_FREESPACE, TRUE, 0, 0)
   if status == SUCCESS
     sectorCount := data
 
@@ -4731,6 +4811,15 @@ PUB cardWarnings() : warning_flags
 ''                               command frame. CRC checking is left OFF at mount, and
 ''                               setCommandCRCChecking(TRUE) is refused on this card rather
 ''                               than repeating what broke it
+''   CW_SPI_UNVALIDATED  ($20) - the card has no data CRC (CW_NO_DATA_CRC) and the SCK ceiling
+''                               probe could not validate any rate for it: it found no start
+''                               token for its reference read, or rejected every rate it tried.
+''                               The driver runs the card at the 400 kHz identification rate,
+''                               so it is slow, rather than at a rate nothing vouched for, and
+''                               keeps it there: attemptHighSpeed() declines (ERROR() stays
+''                               SUCCESS, no command is sent), setSPISpeed() is limited to
+''                               400 kHz, and a re-initialisation after a write restores it.
+''                               debugSetOverspeedAllowed() [SD_INCLUDE_INSTRUMENT] lifts the limit
 ''
 '' *** CHANGED IN v1.8.0: this no longer reports CMD23 support. *** It used to return one
 '' bitmask of warnings AND capabilities, so CW_CMD23_SUPPORTED -- which is GOOD news --
@@ -4746,6 +4835,37 @@ PUB cardWarnings() : warning_flags
 '' @returns warning_flags - Bitmask of CW_* constants (CW_NONE if the card is clean)
 
   warning_flags := card_warning_flags & CW_WARNING_MASK
+
+PUB lastStatusUnverified() : sites
+'' Which transfers ended without the card's status being checked. On a card whose CMD13 is
+'' unreliable (CW_CMD13_UNRELIABLE in cardWarnings()) the driver sends no CMD13 after a
+'' transfer, and that check is the only one the SD specification names for errors the card finds
+'' while programming (Physical Layer 7.2.4: address out of range, write protect violation).
+'' Such a transfer returns SUCCESS, because the card reported nothing wrong, but it was not
+'' verified; this says so.
+''
+''   SU_READ_SECTOR    ($01) - the last single-sector read from the card
+''   SU_READ_SECTORS   ($02) - the last multi-sector read
+''   SU_WRITE_SECTOR   ($04) - the last single-sector write
+''   SU_WRITE_SECTORS  ($08) - the last multi-sector write
+''   SU_WRITE_REJECTED ($10) - a rejected single-sector write, whose cause was not asked for
+''   SU_WRITE_RESEND   ($20) - a single-sector write refused for its CRC and sent again
+''
+'' A bit is set by a call at that site that skipped its check, and cleared by the next call at
+'' that site that made it, so it describes the latest transfer of that kind. The bits are
+'' cleared when mount() or initCardOnly() starts to initialise the card, before the CMD13 probe
+'' decides whether this card's CMD13 works. On a card whose CMD13 works this reads SU_NONE ($00)
+'' always. On a card with CW_CMD13_UNRELIABLE the sector reads the mount makes itself (the
+'' boot-record reads and the SCK ceiling probe's reads) skip their check too, so straight after
+'' a mount SU_READ_SECTOR is already set there: it describes those reads, not a read of yours.
+''
+'' A pure accessor: it issues no command and leaves ERROR() as it was. It reports the driver as a
+'' whole, not the calling cog, so with several cogs using the driver read it straight after the
+'' call it describes.
+''
+'' @returns sites - Bitmask of SU_* constants (SU_NONE if no latest transfer was unverified)
+
+  sites := status_unverified
 
 PUB cardCapabilities() : capability_flags
 '' Get card CAPABILITY flags discovered during init -- things this card CAN do.
@@ -5632,9 +5752,9 @@ PUB attemptHighSpeed() : bHsActive | status, data
 '' so read getSPIFrequency() for the clock and isHighSpeedActive() for the mode.
 ''
 '' THE FALSE OUTCOMES, BY WHAT ERROR() HOLDS AFTERWARDS:
-''   SUCCESS       - the card answered that it does not offer high speed, or HS_NEVER is set
-''                   (then the card is not asked at all: no command is sent). The clock is
-''                   left where it was.
+''   SUCCESS       - the card answered that it does not offer high speed, or HS_NEVER is set,
+''                   or the card has CW_SPI_UNVALIDATED (then the card is not asked at all:
+''                   no command is sent). The clock is left where it was.
 ''   E_IO_ERROR    - the card could not be asked (its SCR or CMD6 query failed, the CMD55
 ''                   prefix included), the switch failed, or the 50 MHz verify read back
 ''                   different data. A failed query leaves the clock where it was; after a
@@ -5714,7 +5834,9 @@ PUB setSPISpeed(freq) : actual_hz | status, data
 '' active). Above-ceiling operation is diagnostic-only -- characterized silent
 '' write corruption exists above spec -- and the returned actual_hz reports the
 '' clamped truth. Diagnostic tools may lift the bound via
-'' debugSetOverspeedAllowed() [SD_INCLUDE_DEBUG].
+'' debugSetOverspeedAllowed() [SD_INCLUDE_INSTRUMENT]. On a card with CW_SPI_UNVALIDATED (see
+'' cardWarnings()) the bound is 400 kHz, the rate the driver holds it to, because no higher
+'' rate was validated for that card.
 ''
 '' Setting a speed while the card is in high-speed mode takes the card out of it
 '' (isHighSpeedActive() then reads FALSE). With no worker cog running nothing is set: the call
@@ -6259,9 +6381,11 @@ PUB getLastCMD18CMD13Error() : code
 '' Get the CMD13 outcome from the status check that follows a multi-block read.
 '' Meaningful when getLastCMD18FailPath() reports 4; 0 means the card reported itself OK,
 '' or reported only the OUT_OF_RANGE that a read ending on the card's last sector may raise,
-'' which the SD specification says the host ignores (v9.10 4.3.3).
+'' which the SD specification says the host ignores (v9.10 4.3.3). A 1 (CSTAT_NOT_CHECKED)
+'' means no CMD13 was sent because this card's CMD13 is unreliable (CW_CMD13_UNRELIABLE): the
+'' card's status is unknown, which is not the same as OK.
 ''
-'' @returns code - 0, or the negative code checkCardStatus() returned (E_TIMEOUT/E_IO_ERROR)
+'' @returns code - 0, 1 (CSTAT_NOT_CHECKED), or the negative code checkCardStatus() returned (E_TIMEOUT/E_IO_ERROR)
 
   code := last_cmd18_cmd13_err
 
@@ -6738,7 +6862,9 @@ PUB debugGetStatusChecksSkipped() : count
 '' success WITHOUT the spec-designated verification behind them.
 ''
 '' This getter does not replace the check -- a read-back compare would be expensive. It
-'' makes the skip COUNTABLE instead of invisible.
+'' makes the skip COUNTABLE instead of invisible. The skip is also visible without the
+'' HEALTH tier: checkCardStatus() returns CSTAT_NOT_CHECKED rather than SUCCESS, and the
+'' application reads which transfers were affected through lastStatusUnverified().
 ''
 '' @returns count - skipped verifications since the last mount/initCardOnly
 
@@ -7204,6 +7330,19 @@ PUB setTestMaxDirEntries(maxEntries)
 
   test_max_dir_entries := maxEntries
 
+PUB setTestFreeCount(clusters)
+'' Set the free cluster count the driver maintains (the one freeSpace() returns) to a chosen
+'' number, so a test can plant a count that is wrong and show what repairs it. It writes driver
+'' state directly and needs no worker cog, so call it with the volume idle. A completed
+'' freeSpaceExact() replaces the planted count with the true one; a sync(), the idle flush or
+'' unmount() before that writes the planted number to the FSInfo sector. It does nothing on a
+'' volume whose FSInfo sector failed the mount, which keeps no count.
+''
+'' @param clusters - Free clusters to plant ($FFFF_FFFF plants "unknown")
+
+  if fsi_valid
+    fsi_free_count := clusters
+
 PUB setTestFailSector(sector, mode)
 '' Arm a targeted sector-I/O failure at one LBA. Unlike the untargeted CRC
 '' hooks above, this names the sector that must fail, so a specific write
@@ -7376,7 +7515,8 @@ PUB setTestForceSpiCeilingFail(enabled)
 '' leaves behind is served to the MBR read.
 ''
 '' ARM THIS BEFORE mount(), and expect that mount to be slow: the ladder walks every
-'' half-period to 32 and the driver is left at the bottom of it. One-shot.
+'' half-period to 32, then the driver falls back to the 400 kHz identification rate (and
+'' cardWarnings() reads CW_SPI_UNVALIDATED). One-shot.
 ''
 '' @param enabled - Non-zero to arm for the next init
 
@@ -8192,7 +8332,7 @@ PUB debugLongScanPasses() : count
 
 PUB testLongScan(ms) : status, freeCount
 '' TEST HOOK [SD_INCLUDE_TEST_HOOKS]: Hold the worker for at least ms milliseconds with real
-'' work: it repeats the free-space scan of the whole FAT (freeSpace()'s) until ms have passed.
+'' work: it repeats the free-space scan of the whole FAT (freeSpaceExact()'s) until ms have passed.
 '' The scan adds nothing of its own to keep the clock; every count during it is made by the
 '' card I/O path the scan uses.
 ''
@@ -9192,8 +9332,15 @@ PRI fs_worker(aliveLock, sess) | head, t0, bMine, caller, cur_cmd, wr_status, sl
         wk_data := entrySize()                                                  ' the worker's entry, not the caller's copy
 
       CMD_FREESPACE:
-        wk_data := do_freespace()
-        wk_status := freespace_error                    ' An incomplete scan is not a free-space answer
+        ' param0 = 0 asks for the driver's maintained count (freeSpace()), nonzero for the full
+        ' scan (freeSpaceExact()). The maintained count answers when the driver holds one; an
+        ' unknown count ($FFFF_FFFF) falls through to the scan, which then replaces it.
+        if cmd_param0 == 0 AND (flags & F_MOUNTED) AND fsi_free_count <> $FFFF_FFFF
+          wk_data := fsi_free_count * sec_per_clus      ' clusters to sectors: no FAT sector is read
+          wk_status := SUCCESS
+        else
+          wk_data := do_freespace()
+          wk_status := freespace_error                  ' An incomplete scan is not a free-space answer
 
       CMD_SYNC:
         wk_status := do_sync()
@@ -9320,7 +9467,7 @@ PRI fs_worker(aliveLock, sess) | head, t0, bMine, caller, cur_cmd, wr_status, sl
         if wk_status == SUCCESS AND wk_data <> cmd_param1
           wk_status := E_IO_ERROR                                               ' short count with no recorded path -- still a failure
         if wk_status < 0 AND last_cmd18_fail <> RS_FAIL_PAST_CARD_END             ' a refused range is the caller's mistake, not a failed transfer of the volume
-          noteIoFailure(cmd_param0 + wk_data)                                   ' the first sector that did not validate
+          noteIoFailure(cmd_param0 + (wk_data <# ((cmd_param1 - 1) #> 0)))     ' the first sector that did not validate; when the count is full (a status fault after every sector validated), the range's last sector, never one past it
 
       CMD_WRITE_SECTORS:
         ' *** THIS ARM MUST NOT HARDCODE SUCCESS FOR A MULTI-BLOCK WRITE. *** send_command
@@ -9332,12 +9479,15 @@ PRI fs_worker(aliveLock, sess) | head, t0, bMine, caller, cur_cmd, wr_status, sl
         ' mechanism: converting a detectable failure into a reported success.
         wk_data := writeSectors(cmd_param0, cmd_param1, cmd_param2)
         noteRawFsInfoWrite(cmd_param0, cmd_param1)                              ' the FSInfo sector may be in the range: the change gate must not trust what it last saw
-        if wk_data == cmd_param1
-          wk_status := SUCCESS
-        else
-          wk_status := cmd25FailStatus()
-          if last_cmd25_fail <> WS_FAIL_PAST_CARD_END                           ' a refused range is the caller's mistake, not a failed transfer of the volume
-            noteIoFailure(cmd_param0 + wk_data)                                ' the first sector not written; a refusal below the volume is not one of its sectors
+        ' *** THE STATUS COMES FROM THE FAILURE PATH, NOT FROM THE COUNT. *** The post-loop
+        ' CMD13 check (path 7) reports a fault AFTER every block was acknowledged, so the
+        ' count is full and the transfer still failed; a count comparison would answer SUCCESS
+        ' for it. The path is consulted on every transfer, as the read arm above consults its own.
+        wk_status := cmd25FailStatus()
+        if wk_status == SUCCESS AND wk_data <> cmd_param1
+          wk_status := E_IO_ERROR                                               ' short count with no recorded path -- still a failure
+        if wk_status < 0 AND last_cmd25_fail <> WS_FAIL_PAST_CARD_END           ' a refused range is the caller's mistake, not a failed transfer of the volume
+          noteIoFailure(cmd_param0 + (wk_data <# ((cmd_param1 - 1) #> 0)))     ' the first sector not written; when the count is full, the range's last sector, whose programming the card faulted. A refusal below the volume is not one of its sectors
 
       CMD_WRITE_SECTOR_RAW:
         sec_in_buf := -1                                                        ' buf stops holding the tagged sector here, whether or not the write below is refused
@@ -11352,7 +11502,7 @@ PRI do_mount() : status | reserved, pPart, pVBR, pFSI, p_entry, next_cluster, rd
                   ' recorded a disk error (hard-error bit clear) may have changed after the count
                   ' was written, so the count is a hint that may be wrong (fatgen103). It is
                   ' treated as unknown too; freeSpace() counts the FAT and the count it finds
-                  ' replaces the unknown one. The card keeps the count it holds
+                  ' becomes the driver's count. The card keeps the count it holds
                   ' (fsi_card_count) until this session changes the FAT, when the next FSInfo
                   ' update writes "unknown" over it (see commitFatSector()); a session that
                   ' changes nothing writes nothing.
@@ -13714,9 +13864,11 @@ PRI do_freespace() : sectorCount | cluster, fat_sector, first_cell, last_cell, r
 ' The companion field freespace_error says whether the scan completed; do_freespace
 ' still returns the partial count so a diagnostic caller can see how far it got.
 '
-' A COMPLETE SCAN REPAIRS AN UNKNOWN FSINFO COUNT. When fsi_free_count is unknown and the mount
-' found a valid FSInfo sector (fsi_valid), the count the scan computed becomes the driver's
-' count, so the next FSInfo update writes a count that is right. A partial scan changes nothing.
+' A COMPLETE SCAN RE-SEEDS THE FSINFO COUNT. When the mount found a valid FSInfo sector
+' (fsi_valid), the count the scan computed becomes the driver's count whether the old one was
+' unknown or known and different, so the next FSInfo update writes a count that is right
+' (and nothing, when the number did not change), except that on a CW_NO_DATA_CRC card a scan
+' only fills in an unknown count. A partial scan changes nothing.
 '
 ' @returns sectorCount - Number of free sectors (partial if freespace_error is set)
 ' @local cluster - Cell index within the FAT sector being scanned
@@ -13748,14 +13900,21 @@ PRI do_freespace() : sectorCount | cluster, fat_sector, first_cell, last_cell, r
         if (LONG[@fat_buf + cluster << 2] & FAT32_ENTRY_MASK) == 0
           sectorCount++
     ' A scan that read the whole FAT has counted every free cluster of the volume, so the
-    ' count is exact. When the driver's own count is unknown (the FSInfo sector it read was
-    ' not trusted, or this session took the count out of range) and the volume has an
-    ' FSInfo sector that passed the mount, the exact count replaces it: the next FSInfo
-    ' update writes it, and the incremental updates build on it from here.
-    if freespace_error == SUCCESS AND fsi_valid AND fsi_free_count == $FFFF_FFFF
-      fsi_free_count := sectorCount
-      fsi_count_dropped := FALSE
-      DEBUG[CH_MOUNT]("  [do_freespace] FSInfo count adopted from the scan: ", udec(fsi_free_count))
+    ' count is exact. On a volume whose FSInfo sector passed the mount it becomes the driver's
+    ' count whether the driver's own count was unknown (the FSInfo sector it read was not
+    ' trusted, or a change or failed write took the count out of range) or known and
+    ' different: the incremental updates build on it from here. The FSInfo sector is marked
+    ' for writing only if the number changed; updateFSInfo() writes only when the count or
+    ' the hint differs from what the card holds, so a scan that agrees with the count writes nothing.
+    '
+    ' EXCEPT ON A CARD WITH NO DATA CRC. Its FAT reads are not validated (CW_NO_DATA_CRC), so a
+    ' scan can be wrong, and a wrong scan must not replace a count the driver already knows.
+    ' Such a scan may still fill in an unknown count, which is a number better than none.
+    if freespace_error == SUCCESS AND fsi_valid AND fsi_free_count <> sectorCount
+      if fsi_free_count == $FFFF_FFFF OR NOT (card_warning_flags & CW_NO_DATA_CRC)
+        fsi_free_count := sectorCount
+        fsi_count_dropped := FALSE
+        DEBUG[CH_MOUNT]("  [do_freespace] FSInfo count set from the scan: ", udec(fsi_free_count))
     sectorCount := sectorCount * sec_per_clus
 
 PRI do_sync() : status
@@ -14464,7 +14623,9 @@ PRI clampUserSpeed(freq) : hz
 ' so sysclk 201..250 MHz reaches hp=5 at the ordinary 25 MHz ceiling. The
 ' clamp is still correct and still wanted -- it just never protected against
 ' this. effectiveTxAlignDelay() does. Characterization tools re-enable the
-' full range via debugSetOverspeedAllowed() [SD_INCLUDE_DEBUG].
+' full range via debugSetOverspeedAllowed() [SD_INCLUDE_INSTRUMENT].
+'
+' On a card with CW_SPI_UNVALIDATED the ceiling is INIT_SPI_FREQ, whatever the card declares.
 '
 ' @param freq - Requested SPI frequency in Hz
 ' @returns hz - The request, clamped to the production ceiling unless overridden
@@ -14480,6 +14641,10 @@ PRI clampUserSpeed(freq) : hz
     hz := hz <# (card_max_speed_hz <# 25_000_000)
   else
     hz := hz <# 25_000_000                              ' Card not identified yet: SPI-mode ceiling
+  ' A card the SCK ceiling probe could validate no rate for runs at the identification rate and
+  ' no faster: the declared ceiling above is what the card says, and nothing has shown it holds.
+  if card_warning_flags & CW_SPI_UNVALIDATED
+    hz := hz <# INIT_SPI_FREQ
 
 PRI do_attempt_high_speed() : hs_ok | idx, mismatch, rd_status
 ' Internal attempt high-speed mode - queries, switches, and verifies at 50 MHz.
@@ -14501,7 +14666,13 @@ PRI do_attempt_high_speed() : hs_ok | idx, mismatch, rd_status
   DEBUG[CH_HSPEED]("  [do_attempt_high_speed] Attempting high-speed mode...")
   hs_query_error := SUCCESS
 
-  if probeHighSpeed() <> SUCCESS
+  if card_warning_flags & CW_SPI_UNVALIDATED
+    ' The SCK ceiling probe validated no rate for this card, so it runs at the identification
+    ' rate and is not taken faster. Reported as the card declining (ERROR() stays SUCCESS,
+    ' as for HS_NEVER): nothing went wrong, high speed is not going to happen. The card is not
+    ' asked and no command is sent.
+    DEBUG[CH_HSPEED]("  [do_attempt_high_speed] SCK rate unvalidated for this card -- not asking for high speed")
+  elseif probeHighSpeed() <> SUCCESS
     ' The card could not be asked -- distinct from a card that answered "no". Only THIS
     ' branch is an error: a card that genuinely lacks the feature is a normal outcome.
     DEBUG[CH_HSPEED]("  [do_attempt_high_speed] Could not determine high-speed support")
@@ -15619,9 +15790,9 @@ PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat
         clstrNum := fat_idx >> 2                                                   '  store cluster number in clstrNum
         if (wr_status := commitFatSector(clstrNum >> 7, -1)) < 0                 '  FAT1, count the cluster in use, FAT2 mirror
           DEBUG[CH_SECTOR]("  [allocateCluster] FAT write FAILED for cluster ", udec_(clstrNum))
-          clstrNum := wr_status                                                   '   FAT1 failed: nothing landed, the card still shows this cluster
-          quit                                                                   '   free, so it must NOT be handed out. FAT2 failed: see HALF-WRITTEN
-                                                                                 '   STATE above, the cluster leaks. Neither hands it out.
+          clstrNum := wr_status                                                   '   FAT1 failed: the write may have landed, so the cluster is not handed out
+          quit                                                                   '   and the free count is now unknown (commitFatSector()). FAT2 failed: see
+                                                                                 '   HALF-WRITTEN STATE above, the cluster leaks. Neither hands it out.
         if cluster <> 0                                                          '  if allocateCluster was called with a non-zero cluster parameter
           if (rd_status := readSector(fat_sec + cluster >> 7, BUF_FAT)) < 0                     '   read FAT sector containing cluster cell
             DEBUG[CH_SECTOR]("  [allocateCluster] FAT chain-link read FAILED - cluster orphaned")
@@ -15657,8 +15828,16 @@ PRI commitFatSector(fat_sector, free_delta) : status
 '
 ' *** THE FREE COUNT MOVES WITH FAT1. *** FAT1 is the copy this driver reads for every
 ' allocation and chain walk, so the count changes the moment its write lands and stays
-' changed whether or not the FAT2 write that follows lands. A FAT1 failure returns before
-' the count is touched. A count of $FFFF_FFFF means no count is tracked and is left alone.
+' changed whether or not the FAT2 write that follows lands. A count of $FFFF_FFFF means no
+' count is tracked and is left alone.
+'
+' *** A FAT1 WRITE THAT FAILS MAKES THE COUNT UNKNOWN. *** The write may have landed, so FAT1's
+' sector is as unknown as the count that depends on it (unless the write was refused before
+' the card was addressed, E_BAD_CHAIN, which changes nothing). The count becomes $FFFF_FFFF and
+' fsi_count_dropped is set, exactly as for a count taken out of range, so the card is told
+' "unknown" as well and the next freeSpace() counts the FAT. This is the only place the count
+' moves (every allocation, release, link and undo that changes the FAT is a call here), so
+' it is the only place that can leave it wrong after a failed write.
 '
 ' *** A COUNT THE CHANGE WOULD TAKE OUT OF RANGE BECOMES UNKNOWN. *** The count started from
 ' the FSInfo sector, which is only the last count the previous driver knew (fatgen103: "not
@@ -15685,6 +15864,23 @@ PRI commitFatSector(fat_sector, free_delta) : status
 
   if (status := storeSector(fat_sec + fat_sector, BUF_FAT)) < 0
     DEBUG[CH_SECTOR]("  [commitFatSector] FAT1 write FAILED at sector ", udec_(fat_sector))
+    ' A failed write does not say the sector is unchanged: the write may have landed, so what
+    ' FAT1 holds here is unknown, and so is the number of free clusters. The count becomes
+    ' unknown, handled as the out-of-range case is, and the next freeSpace() counts the FAT.
+    '
+    ' EXCEPT A REFUSAL THAT NEVER REACHED THE CARD. A filesystem-tier write returns E_BAD_CHAIN
+    ' only from the two checks that run before the card is addressed: the metadata-region floor
+    ' and the past-the-card's-end refusal (storeSector(), and writeSector()'s own). Nothing was
+    ' sent, FAT1's sector is exactly as it was, and the count is still right, so it stays known.
+    ' (The raw tier's E_METADATA_PROTECTED and E_INVALID_PARAM cannot arrive here: only the raw
+    ' dispatch sets raw_write_tier.) Every other code, an injected E_WRITE_REJECTED included,
+    ' is a write that was sent or may have been, and poisons.
+    if status <> E_BAD_CHAIN
+      if fsi_free_count <> $FFFF_FFFF
+        fsi_free_count := $FFFF_FFFF
+        fsi_count_dropped := TRUE                       '  the card may still hold the in-range count this write has made wrong
+      elseif fsi_card_count +<= total_clusters
+        fsi_count_dropped := TRUE                       '  as below: the card's copy is no longer right
     return
   if fsi_free_count <> $FFFF_FFFF
     fsi_free_count += free_delta
@@ -16103,8 +16299,8 @@ PRI updateFSInfo() : bSuccess | pFSI, wr_status, rd_status, mark_was_pending, hi
       '
       ' NOT A WRITE THAT MARKS THE VOLUME IN USE. The count and the hint change only with a
       ' FAT write, and the first of those has already cleared the clean-shutdown bit or
-      ' tried to (markVolumeDirty()); the one change that is not a FAT write, the count
-      ' freeSpace() adopts, is written back to a sector the mount read. So a session that
+      ' tried to (markVolumeDirty()); the one change that is not a FAT write, the count a
+      ' completed scan sets, is written back to a sector the mount read. So a session that
       ' only reads is not marked by this write.
       mark_was_pending := vol_mark_pending
       vol_mark_pending := FALSE
@@ -17401,6 +17597,7 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
   sec_in_buf := -1
   fat_sec_in_buf := -1
   card_warning_flags := CW_NONE
+  status_unverified := SU_NONE                                                  ' with the rest of the card's state, so an init that fails early keeps nothing of the last card's
   cmd23_supported := FALSE
   cmd_crc_on := FALSE                                                           ' the SPI interface powers up in CRC OFF mode (spec 7.2.2); the probe and enableCrcByDefault() below decide what this card ends at
   cmd_crc_probe := CRCP_NOT_RUN
@@ -17855,7 +18052,7 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
     ' ============================================
     cmd13_reliable := TRUE
 #ifdef SD_INCLUDE_HEALTH
-    status_checks_skipped := 0                                                  ' per-card, cleared with the probe that decides it
+    status_checks_skipped := 0                                                 ' per-card, cleared with the probe that decides it
 #endif
 #ifdef SD_INCLUDE_INSTRUMENT
     busy_poll_limit := 0                                                        ' diagnostic knob never survives an init
@@ -18588,7 +18785,10 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
 
     ' CMD13: Verify card internal state after read
     ' CRC validates wire integrity; CMD13 validates card-internal state (ECC, address, etc.)
-    if status == 0 AND checkCardStatus(@"readSector") < 0
+    ' A check the card's CMD13 made unavailable (CSTAT_NOT_CHECKED) is no fault: the sector
+    ' arrived and passed its own CRC, so the read stands, and the skip is recorded for
+    ' lastStatusUnverified().
+    if status == 0 AND noteStatusCheck(SU_READ_SECTOR, checkCardStatus(@"readSector")) < 0
       status := E_IO_ERROR
 
     ' The ONLY tag commit. Every accept check (CRC or its sanctioned skip, then
@@ -18889,7 +19089,7 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
           DEBUG[CH_SECTOR]("  [readSectors] CMD23 path: ", udec_(sectors_read), " sectors, no CMD12 needed")
 
           ' CMD13: Verify card internal state after multi-block read
-          last_cmd18_cmd13_err := checkCardStatus(@"readSectors")
+          last_cmd18_cmd13_err := noteStatusCheck(SU_READ_SECTORS, checkCardStatus(@"readSectors")) ' CSTAT_NOT_CHECKED is kept as it is: not a fault (the test below is < 0), and not "card OK" either
           if last_cmd18_cmd13_err < 0 AND NOT lastBlockOutOfRange(start_sector, count)
             last_cmd18_fail := 4                                                ' Path 4: CMD13 fail
             ' *** THE COUNT STANDS, so the user knows the read succeeded. *** Every sector
@@ -18924,7 +19124,7 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
           pinh(cs)                                                              ' Deselect card
 
           ' CMD13: Verify card internal state after multi-block read
-          last_cmd18_cmd13_err := checkCardStatus(@"readSectors")
+          last_cmd18_cmd13_err := noteStatusCheck(SU_READ_SECTORS, checkCardStatus(@"readSectors")) ' CSTAT_NOT_CHECKED is kept as it is: not a fault (the test below is < 0), and not "card OK" either
           if last_cmd18_cmd13_err < 0 AND NOT lastBlockOutOfRange(start_sector, count)
             ' *** THE COUNT STANDS -- same reasoning as the CMD23 arm above. ***
             '
@@ -19332,7 +19532,8 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
   '     for a write error). The ladder makes the refusal path take the same step an accepted
   '     write takes, so the card is never addressed with a CMD24 straight after a refusal.
   '     The check's result is recorded and never decides anything: the re-send is the test.
-  '     On a card flagged CW_CMD13_UNRELIABLE checkCardStatus() sends no CMD13 (it counts the
+  '     On a card flagged CW_CMD13_UNRELIABLE checkCardStatus() sends no CMD13 (it returns
+  '     CSTAT_NOT_CHECKED, which noteStatusCheck() records as SU_WRITE_RESEND, and counts the
   '     skip in status_checks_skipped), so there rung 1 is the re-send alone; the write is
   '     still reported as rung 1 (getWriteRecovery()).
   '   Rung 2 (WR_RUNG_REINIT): when the re-send made after rung 1 gets no data response
@@ -19805,7 +20006,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 #ifdef SD_WRITE_TRACE
             trace_rec := @trace_idle                                            ' this attempt's record is complete; the CMD13 below stores its bytes elsewhere
 #endif
-            post_status := checkCardStatus(@"writeSector rejected")
+            post_status := noteStatusCheck(SU_WRITE_REJECTED, checkCardStatus(@"writeSector rejected")) ' CSTAT_NOT_CHECKED reads 1 below: the cause was not asked for
             DEBUG[CH_SECTOR]("  [writeSector] post-rejection CMD13 status ", sdec_(post_status))
 
           ' THE RE-SEND, after rung 1. The card discarded the block, it is idle, and
@@ -19817,7 +20018,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 #ifdef SD_WRITE_TRACE
             trace_rec := @trace_idle                                            ' this attempt's record is complete; the CMD13 below stores its bytes elsewhere
 #endif
-            post_status := checkCardStatus(@"writeSector CRC refusal")
+            post_status := noteStatusCheck(SU_WRITE_RESEND, checkCardStatus(@"writeSector CRC refusal")) ' CSTAT_NOT_CHECKED reads 1 below; the re-send is the test either way
             DEBUG[CH_SECTOR]("  [writeSector] re-sending sector ", udec_(sector), " after a CRC rejection and a status check (CMD13 status ", sdec_(post_status), ")")
             if rung == WR_RUNG_NONE
               rung := WR_RUNG_CMD13
@@ -19882,8 +20083,12 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 #endif
 
     ' CMD13: Verify card internal state after write
-    ' Data response $05 confirms wire-level acceptance; CMD13 validates card-internal state
-    if checkCardStatus(@"writeSector") < 0
+    ' Data response $05 confirms wire-level acceptance; CMD13 validates card-internal state.
+    ' A check the card's CMD13 made unavailable (CSTAT_NOT_CHECKED) is not a fault the card
+    ' reported: the block was accepted and its busy period ended, so the write stands as it
+    ' always did on such a card (failing every write there would make the card unusable), and
+    ' the skip is recorded for lastStatusUnverified().
+    if noteStatusCheck(SU_WRITE_SECTOR, checkCardStatus(@"writeSector")) < 0
       status := E_IO_ERROR
 
 #ifdef SD_INCLUDE_HEALTH
@@ -20119,7 +20324,10 @@ PRI reinitForResend() : status | resp, deadline, acmd41_arg, bReady
   '    A card whose CMD0 never answered idle may still be in high-speed mode (hs_mode_active
   '    is still TRUE), and gets its clock back as it was.
 #ifdef SD_INCLUDE_SPEED
-  if reinit_hs AND NOT hs_mode_active
+  ' A card with CW_SPI_UNVALIDATED is never taken into high-speed mode (attemptHighSpeed()
+  ' declines it), so it never reaches this branch; the test keeps setOptimalSpeed()'s rate
+  ' from ever replacing the fallback rate, which applySPISpeed(reinit_target) gives back.
+  if reinit_hs AND NOT hs_mode_active AND NOT (card_warning_flags & CW_SPI_UNVALIDATED)
     setOptimalSpeed()
     if status == SUCCESS
       hs_reselect_target := reinit_target
@@ -20151,7 +20359,10 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
 ' @param count - Number of sectors to write (0 returns immediately)
 ' @param p_buffer - Pointer to source data (must be at least count * 512 bytes)
 ' @returns sectors_written - Sectors the card ACCEPTED AND PROGRAMMED; short of count means the
-'                            transfer failed, and last_cmd25_fail names where
+'                            transfer failed, and last_cmd25_fail names where. A FULL count is
+'                            not proof of success: the status check after the last block
+'                            (path 7) can fail with every block acknowledged, so the caller
+'                            reads last_cmd25_fail through cmd25FailStatus() on every transfer
 '
 ' *** A SHORT COUNT IS THE ANSWER, NOT A PLACEHOLDER FOR ONE. *** Forcing the return to 0 on
 ' every failure path would tell a caller the range was untouched when
@@ -20528,9 +20739,11 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
           pinh(cs)                                                              ' Deselect card
 
           ' CMD13: Verify card internal state after multi-block write
-          if checkCardStatus(@"writeSectors") < 0
+          ' A skipped check (CSTAT_NOT_CHECKED) is not path 7: no fault was reported, so the
+          ' transfer stands, and the skip is recorded for lastStatusUnverified().
+          if noteStatusCheck(SU_WRITE_SECTORS, checkCardStatus(@"writeSectors")) < 0
             postloop_msg_ptr := @msg_ws_cmd13_failed
-            setPostLoopFail(7)                                                  ' Card reports an error -- the dispatch turns this into E_IO_ERROR
+            setPostLoopFail(7)                                                  ' Card reports an error after every block was acknowledged: the count stays full, and the dispatch reads this path (cmd25FailStatus()) to return E_IO_ERROR
 
       ' Path 2 (clean per-block rejection) needs NO count adjustment: the rejected block
       ' and everything after it were never counted, and spec 4.3.4 says the card discards
@@ -20681,7 +20894,8 @@ PRI cmd18FailStatus() : status
 
 PRI cmd25FailStatus() : status
 ' Translate the CMD25 failure path into the error code ERROR() will carry.
-' Called only when writeSectors() returned short of the requested count.
+' Called after every writeSectors(), not only a short one: path 7 (CMD13 reported an error
+' after the transfer) leaves the count full.
 '
 ' The rejection path splits on the DATA RESPONSE TOKEN rather than lumping both
 ' rejections together, because they are different faults with different remedies: $0B is
@@ -20696,9 +20910,11 @@ PRI cmd25FailStatus() : status
 ' set says "the sector now holds unknown data"; E_IO_ERROR is the general data-path fault,
 ' and getLastCMD25FailPath() and getLastCMD25Sector() say which sector and why.
 '
-' @returns status - Negative error code describing where the multi-block write stopped
+' @returns status - SUCCESS when no failure path was recorded, else the negative error code
+'                   describing where the multi-block write stopped
 
   case last_cmd25_fail
+    0: status := SUCCESS                                                        ' nothing went wrong
     1: status := E_TIMEOUT                                                      ' CMD25 R1 never arrived
     2: status := E_WRITE_REJECTED                                               ' CMD25 refused outright
     3: status := E_TIMEOUT                                                      ' no data response for a block
@@ -21711,7 +21927,17 @@ PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc,
 ' was one this probe REJECTED, so the tag is dropped and mount reads the card.
 ' fat_buf was used as scratch and is invalidated either way.
 '
-' @local saved_target_hz - Original setOptimalSpeed target (for fallback if probe fails)
+' *** NO VALIDATED RATE MEANS NO UNVALIDATED RATE. *** The probe ends without a clean rate in
+' two ways: the ground-truth read finds no start token (nothing was probed), and every rung
+' of the ladder is rejected. This card has no data CRC to catch a bad rate afterwards, so
+' neither exit leaves SCK where the probe stopped. Both set SCK to INIT_SPI_FREQ, the rate
+' the card was identified at: it is in-spec for every card, the one rate at which this card's
+' CID and CSD were read and their CRCs checked, and independent of sysclk. No rung validated,
+' so "the last rung that validated" does not exist; the ground-truth rate (1 MHz) is a
+' reference for the comparison, not a rate the streamer has been shown to read at. Both exits
+' also set CW_SPI_UNVALIDATED, so cardWarnings() tells the caller why the card is slow.
+'
+' @local saved_target_hz - Original setOptimalSpeed target, put back after the 1 MHz ground-truth read (a failed probe does not fall back to it)
 ' @local default_hp - Half-period chosen by setOptimalSpeed
 ' @local hp - Current candidate half-period
 ' @local idx - Byte loop counter for slow read
@@ -21760,7 +21986,8 @@ PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc,
   if NOT got_token
     DEBUG[CH_INIT]("    [probeSpiCeiling] ground-truth read FAILED (no start token, got ", uhex_byte_(rxByte), "); aborting probe")
     pinh(cs)
-    applySPISpeed(saved_target_hz)
+    applySPISpeed(INIT_SPI_FREQ)                                                ' no rate was validated: the one the card was identified at, not the unprobed target
+    card_warning_flags |= CW_SPI_UNVALIDATED
     return
 
   repeat idx from 0 TO SECTOR_SIZE - 1
@@ -21843,7 +22070,9 @@ PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc,
     DEBUG[CH_INIT]("    [probeSpiCeiling] DONE: operating SPI = ", udec_(spi_freq / 1_000_000), " MHz, hp = ", udec_(operating_hp), " (default was ", udec_(default_hp), ", backoff ", udec_(operating_hp - default_hp), " steps)")
   else
     sec_in_buf := -1                                                            ' buf holds the bytes this probe REJECTED -- must not stay cached as valid
-    DEBUG[CH_INIT]("    [probeSpiCeiling] WARNING: exhausted hp ladder, no clean rate found; operating at hp=32 (sector 0 cache dropped)")
+    applySPISpeed(INIT_SPI_FREQ)                                                ' the ladder's last rung was itself rejected: back to the rate the card was identified at
+    card_warning_flags |= CW_SPI_UNVALIDATED
+    DEBUG[CH_INIT]("    [probeSpiCeiling] WARNING: exhausted hp ladder, no clean rate found; operating at the identification rate, ", udec_(INIT_SPI_FREQ / 1000), " kHz (sector 0 cache dropped)")
 
 PRI checkCardStatus(caller) : status | r1, cmd_status, cmd13_do_check
 ' Send CMD13 to verify card status after operation - checks R2 response for errors.
@@ -21851,8 +22080,15 @@ PRI checkCardStatus(caller) : status | r1, cmd_status, cmd13_do_check
 ' Call this after every write operation and after CMD12.
 ' Skipped on cards where CMD13 was found unreliable at init (unless test_force_cmd13 is set).
 '
+' *** A SKIPPED CHECK IS NOT A PASSED ONE, AND IT DOES NOT RETURN SUCCESS. *** SUCCESS is
+' a claim that the card was asked and reported nothing wrong; a skip makes no such claim, so
+' it returns CSTAT_NOT_CHECKED. It is positive, so a `< 0` test treats it as "no failure
+' found" and a caller that meant to fail only on a reported fault is unchanged; every caller
+' hands the result to noteStatusCheck(), which makes the skip visible to the application
+' (lastStatusUnverified()).
+'
 ' @param caller - String identifying the calling function (for debug)
-' @returns status - 0 on success (card OK), negative error code on error
+' @returns status - 0 when the card was asked and is OK, CSTAT_NOT_CHECKED when no CMD13 was sent, negative error code on error
 ' @local r1 - R1 response byte
 ' @local cmd_status - Status byte (second byte of R2)
 
@@ -21868,14 +22104,15 @@ PRI checkCardStatus(caller) : status | r1, cmd_status, cmd13_do_check
 #endif
 
   ifnot cmd13_do_check
-    ' *** THE SKIP IS COUNTED AND ANNOUNCED, NOT SILENT. ***
-    ' Returning SUCCESS here is a claim we did not verify. The contract does not
-    ' change (that is a decision of its own), but the skip is visible.
+    ' *** THE SKIP IS REPORTED AS AN ABSENCE, NOT AS SUCCESS. ***
+    ' SUCCESS would be a claim we did not verify. The caller gets a value of its own, and
+    ' the skip is also counted and announced.
+    status := CSTAT_NOT_CHECKED
 #ifdef SD_INCLUDE_HEALTH
     status_checks_skipped++
 #endif
 #ifdef SD_INCLUDE_HEALTH
-    DEBUG[CH_STATUS]("  [checkCardStatus] ", zstr_(caller), ": *** SKIPPED -- CMD13 unreliable on this card. Returning SUCCESS UNVERIFIED (skip #", udec_(status_checks_skipped), ")")
+    DEBUG[CH_STATUS]("  [checkCardStatus] ", zstr_(caller), ": *** SKIPPED -- CMD13 unreliable on this card. Returning NOT CHECKED (skip #", udec_(status_checks_skipped), ")")
 #endif
 
   if cmd13_do_check
@@ -21914,6 +22151,25 @@ PRI checkCardStatus(caller) : status | r1, cmd_status, cmd13_do_check
       if cmd_status & CSR_CARD_IS_LOCKED
         DEBUG[CH_STATUS]("    -> CARD_IS_LOCKED")
       status := E_IO_ERROR
+
+PRI noteStatusCheck(site, result) : checkResult
+' Record whether the status check a transfer site made was skipped, and return the result
+' unchanged. Every caller of checkCardStatus() passes its result through here, so no site can
+' read a skip as "checked and fine" without the application being able to see that it was
+' not: the site's SU_* bit is set when the check was skipped and cleared when it was made.
+' What the skip means for the site's own return is decided at the site, by what its caller is
+' told: the transfer already succeeded or was already refused, and a check that was not made
+' is not a fault the card reported, so none of the sites turns a skip into a failure.
+'
+' @param site - The SU_* bit of the calling site
+' @param result - What checkCardStatus() returned
+' @returns checkResult - result, unchanged
+
+  if result == CSTAT_NOT_CHECKED
+    status_unverified |= site
+  else
+    status_unverified &= !site
+  checkResult := result
 
 PRI transfer(txData,bits) : rxData | _cs, _mosi, _miso, _sck, delay
 ' Transfer data to/from SD card - bit-bang fallback for unsupported sizes.

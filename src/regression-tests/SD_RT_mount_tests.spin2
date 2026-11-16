@@ -223,6 +223,7 @@ OBJ
 DAT
 
 testfile1      BYTE    "TEST1.TXT", 0
+missingName    BYTE    "ZZNOFILE.ZZZ", 0                ' a name no file has: openFileRead() of it leaves E_FILE_NOT_FOUND in ERROR()
 fsiProbeFile   BYTE    "FSIPROBE.TMP", 0                ' the file whose cluster is taken and given back to move the next-free hint
 sectorBuffer   BYTE    0[512]
 sectorBuffer_guard BYTE 0[16]
@@ -636,7 +637,7 @@ PRI runTests() | result, pLabel, freeSpace, handle, vbrSec, sckIn, sckZ, misoZ, 
     repeat cycle from 1 to 3
         utils.evaluateSubValue(sd.unmount(), @"unmount() in a cycle", sd.SUCCESS)
         utils.evaluateSubValue(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"mount() in a cycle", sd.SUCCESS)
-    freeSpace := sd.freeSpace()
+    freeSpace := sd.freeSpaceExact()
     if bRawFreeKnown
         utils.evaluateSubValue(freeSpace, @"freeSpace() after the cycles equals the raw free-cell count", rawFreeSectors)
     else
@@ -715,11 +716,24 @@ PRI runTests() | result, pLabel, freeSpace, handle, vbrSec, sckIn, sckZ, misoZ, 
     result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.evaluateSubValue(result, @"mount() again", sd.SUCCESS)
     if bRawFreeKnown
-        utils.evaluateSubValue(sd.freeSpace(), @"freeSpace() equals the raw free-cell count", rawFreeSectors)
+        utils.evaluateSubValue(sd.freeSpaceExact(), @"freeSpace() equals the raw free-cell count", rawFreeSectors)
     else
-        debug("  the raw free count could not be taken (its setup failure is scored), so freeSpace() ", udec_(sd.freeSpace()), " is not compared")
+        debug("  the raw free count could not be taken (its setup failure is scored), so freeSpace() ", udec_(sd.freeSpaceExact()), " is not compared")
     utils.showSubTestResults()
     utils.setCheckCountPerTest(1)
+
+    ' ----------------------------------
+    ' TEST GROUP: The maintained free count
+    ' ----------------------------------
+    utils.startTestGroup(@"Free space: the maintained count and the full scan")
+    freeSpaceFollowsWrites()
+    freeSpaceReseeds()
+
+    ' ----------------------------------
+    ' TEST GROUP: A card no SCK rate could be validated for
+    ' ----------------------------------
+    utils.startTestGroup(@"SPI ceiling probe finds no clean rate")
+    spiCeilingFallback()
 
 #ifdef SD_INCLUDE_STACK_CHECK
     debug(" ")
@@ -991,7 +1005,7 @@ PRI rawModeGroup() | result, handle, bCounted, rawFree, pSource, freeAfter
     utils.setCheckCountPerTest(3)
     result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.evaluateSubValue(result, @"mount() upgrades from RAW", sd.SUCCESS)
-    freeAfter := sd.freeSpace()
+    freeAfter := sd.freeSpaceExact()
     showInputs(@"free cells counted raw (0 = no), raw free sectors, freeSpace()", bCounted, rawFree, freeAfter)
     utils.evaluateSubBool(bCounted AND freeAfter == rawFree, @"freeSpace() after the upgrade equals the free FAT1 cells counted raw", true)
     if pSource <> 0
@@ -1916,7 +1930,7 @@ PRI clusterFloorCase(pTitle, vbrLba, wantClusters, expectedCode) | status, reser
     utils.evaluateSubValue(status, @"mount returns the specific code", expectedCode)
     if expectedCode == sd.SUCCESS
         bCounted, rawFree := countFreeSectorsRaw()      ' the patched boot sector on the card describes the floor volume
-        freeNow := sd.freeSpace()
+        freeNow := sd.freeSpaceExact()
         showInputs(@"mount() status, raw free sectors (counted), freeSpace()", status, bCounted ? rawFree : -1, freeNow)
         utils.evaluateSubBool(status == sd.SUCCESS AND bCounted AND freeNow == rawFree, @"freeSpace() equals the free cells of the floor volume's clusters, counted raw", true)
     else
@@ -2051,6 +2065,245 @@ PRI sectorFilledWith(lba, fillValue) : bFilled | idx
             if sectorBuffer[idx] <> fillValue
                 bFilled := false
                 quit
+
+PRI freeSpaceFollowsWrites() | spc, clusBytes, fileBytes, held, chunks, idx, handle, bWrote, bClosed, bDeleted, bRaw0, raw0, cached0, exact0, cached1, bRaw2, raw2, cached2
+' freeSpace() returns the count the driver maintains and freeSpaceExact() counts the FAT. Three
+' full-FAT passes in all: a raw count of FAT1's free cells (the oracle) with a freeSpaceExact()
+' that must equal it, so the maintained count starts known and exact, and one more raw count at
+' the end. Between them nothing scans: a file of nearly two clusters is written and closed, and
+' freeSpace() must have fallen by exactly the clusters the file holds (worked out from its size
+' and the cluster size); the file is deleted, and freeSpace() must be what it was; the final raw
+' count must equal it. So a maintained count that stopped following allocations or releases fails
+' its own line, and so does a scan that stopped counting the FAT. The file is a sector short of
+' two clusters, so its size does not sit on a cluster boundary.
+'
+' @local spc - Sectors per cluster
+' @local clusBytes - Bytes per cluster
+' @local fileBytes - The file's size
+' @local held - Clusters that size needs
+' @local chunks - Sector writes that make the file
+' @local idx - Write counter
+' @local handle - The probe file's handle, or the refusal create returned
+' @local bWrote - The create succeeded and every write took the whole sector
+' @local bClosed - The close succeeded
+' @local bDeleted - The delete succeeded
+' @local bRaw0 - The first raw count was taken
+' @local raw0 - Raw free sectors, first count
+' @local cached0 - freeSpace() before the file
+' @local exact0 - freeSpaceExact() before the file
+' @local cached1 - freeSpace() with the file written
+' @local bRaw2 - The last raw count was taken
+' @local raw2 - Raw free sectors, last count
+' @local cached2 - freeSpace() after the delete
+
+    utils.startTest(@"freeSpace() and freeSpaceExact() agree with the raw count before, after a file is written, and after it is deleted")
+    utils.setCheckCountPerTest(7)
+
+    spc := sd.sectorsPerCluster()
+    clusBytes := sd.clusterBytes()
+    chunks := (2 * clusBytes) / sd.SECTOR_SIZE - 1
+    fileBytes := chunks * sd.SECTOR_SIZE
+    held := (fileBytes + clusBytes - 1) / clusBytes
+    utils.initGuard(@scratchBuffer_guard)
+    sd.deleteFile(@fsiProbeFile)                        ' a file an aborted run left would make the create fail: its status is not the point, absence is
+
+    bRaw0, raw0 := countFreeSectorsRaw()                ' full-FAT pass 1
+    exact0 := sd.freeSpaceExact()                       ' full-FAT pass 2: the count is exact from here
+    cached0 := sd.freeSpace()
+
+    bWrote := FALSE
+    bClosed := FALSE
+    handle := sd.createFileNew(@fsiProbeFile)
+    if handle >= 0
+        bWrote := TRUE
+        bytefill(@scratchBuffer, "F", sd.SECTOR_SIZE)
+        repeat idx from 1 to chunks
+            bWrote := sd.writeHandle(handle, @scratchBuffer, sd.SECTOR_SIZE) == sd.SECTOR_SIZE AND bWrote
+        bClosed := sd.closeFileHandle(handle) == sd.SUCCESS
+    cached1 := sd.freeSpace()
+
+    bDeleted := sd.deleteFile(@fsiProbeFile) == sd.SUCCESS
+    cached2 := sd.freeSpace()
+    bRaw2, raw2 := countFreeSectorsRaw()                ' full-FAT pass 3
+    utils.checkGuard(@scratchBuffer_guard, @"scratchBuffer guard")
+
+    debug("  free sectors: raw before ", udec_(raw0), ", freeSpaceExact() ", udec_(exact0), ", freeSpace() before/written/deleted ", udec_(cached0), "/", udec_(cached1), "/", udec_(cached2), ", raw after ", udec_(raw2), "; the file holds ", udec_(held), " clusters of ", udec_(spc), " sectors")
+    utils.evaluateSubBool(bRaw0 AND bRaw2 AND bWrote AND bClosed AND bDeleted, @"precondition: both raw counts were taken and the file was created, written, closed and deleted", true)
+    utils.evaluateSubValue(exact0, @"freeSpaceExact() before the writes is the raw count", raw0)
+    utils.evaluateSubValue(cached0, @"freeSpace() before the writes is the raw count", raw0)
+    utils.evaluateSubValue(cached0 - cached1, @"freeSpace() with the file written fell by exactly the clusters the file holds, in sectors", held * spc)
+    utils.evaluateSubValue(cached2, @"freeSpace() with the file deleted is what it was before", cached0)
+    utils.evaluateSubValue(raw2, @"precondition: the delete gave back everything the file took (raw count as before)", raw0)
+    utils.evaluateSubValue(cached2, @"freeSpace() with the file deleted is the final raw count", raw2)
+    utils.showSubTestResults()
+
+PRI freeSpaceReseeds() | spc, bRaw, raw, planted, plantedSectors, cachedWrong, exactNow, cachedAfter
+' A completed freeSpaceExact() re-seeds the maintained count whenever the FSInfo sector passed
+' the mount, whether or not a count was already known. A wrong count is planted
+' (setTestFreeCount()) one cluster above the true one, which the raw count of FAT1's free cells
+' gives; freeSpace() is shown to return the planted number, freeSpaceExact() to return the true
+' one, and freeSpace() afterwards to return the true one too. The planted number is gone by the
+' end, so the unmount writes the true count.
+'
+' @local spc - Sectors per cluster
+' @local bRaw - The raw count was taken
+' @local raw - Raw free sectors
+' @local planted - The planted count, in clusters
+' @local plantedSectors - What freeSpace() must return for it, in sectors
+' @local cachedWrong - freeSpace() with the wrong count planted
+' @local exactNow - freeSpaceExact()
+' @local cachedAfter - freeSpace() after the exact scan
+
+    utils.startTest(@"A completed freeSpaceExact() replaces a wrong known count: freeSpaceExact() is the true count and freeSpace() then returns it")
+    utils.setCheckCountPerTest(4)
+
+    ' On a card with no data CRC a scan only fills in an unknown count (its FAT reads are not
+    ' validated), so there is no replacement of a planted known count to see.
+    if (sd.cardWarnings() & sd.CW_NO_DATA_CRC) <> 0
+        utils.recordNotRun(@"the card has CW_NO_DATA_CRC: a scan fills in an unknown count only, never replaces a known one")
+        return
+
+    spc := sd.sectorsPerCluster()
+    bRaw, raw := countFreeSectorsRaw()
+    planted := raw / spc + 1
+    plantedSectors := planted * spc
+    sd.setTestFreeCount(planted)
+    cachedWrong := sd.freeSpace()
+    exactNow := sd.freeSpaceExact()
+    cachedAfter := sd.freeSpace()
+    if exactNow == 0                                    ' the scan failed, so the planted number is still the driver's: unknown, so that no unmount writes it to the card
+        sd.setTestFreeCount($FFFF_FFFF)
+    debug("  free sectors raw ", udec_(raw), ", planted ", udec_(plantedSectors), ": freeSpace() ", udec_(cachedWrong), ", freeSpaceExact() ", udec_(exactNow), ", freeSpace() after ", udec_(cachedAfter))
+
+    utils.evaluateSubBool(bRaw, @"precondition: the raw count was taken", true)
+    utils.evaluateSubValue(cachedWrong, @"precondition: freeSpace() returns the planted count", plantedSectors)
+    utils.evaluateSubValue(exactNow, @"freeSpaceExact() returns the true count", raw)
+    utils.evaluateSubValue(cachedAfter, @"freeSpace() afterwards returns the true count", raw)
+    utils.showSubTestResults()
+
+PRI spiCeilingFallback() | status, restoreStatus, errCount, hp, expectHz, freqNow, warnNow, scratchLba, vbrLba, bRef, vbrStatus, vbrDiff, wrStatus, rdStatus, patDiff, idx, hsActive, hsErr, slotErr, speedActual, freqAfter, rateBefore, rateRestored, warnRestored
+' The SCK ceiling probe runs only on a card with no data CRC, and when it finds no rate it can
+' validate it must not leave SCK at one that nothing vouched for. setTestForceSpiCeilingFail()
+' makes the probe run on this card and reject every rate, so the ladder is exhausted; the mount
+' must still succeed, SCK must read the 400 kHz identification rate (INIT_SPI_FREQ, worked out
+' here from sysclk by the same ceiling division the driver uses), and cardWarnings() must say
+' why. The hook is one-shot: the next mount, made at the end to leave the card as it was, is
+' unaffected. Expect the forced mount to be slow (the ladder is walked in full).
+'
+' AT THAT RATE THE STREAMER MUST STILL CARRY SECTORS, which nothing had measured at 400 kHz.
+' Two checks: the boot sector read through the normal path (readSectorRaw(), the streamer)
+' must equal the same sector read BEFORE the mount at the ordinary rate, and a known pattern
+' written to a scratch sector and read back must come back byte for byte. attemptHighSpeed()
+' must decline (FALSE, ERROR() SUCCESS: the card said no) and setSPISpeed(25 MHz) must leave SCK
+' where it is.
+'
+' The ground-truth abort exit, the probe's other way out without a rate, has no hook: it needs
+' a card that misses the reference read's start token.
+'
+' @local status - mount()'s status with the hook armed
+' @local restoreStatus - mount()'s status afterwards, hook spent
+' @local errCount - Rejected samples the probe counted (the proof that it ran)
+' @local hp - Half-period 400 kHz needs at this sysclk
+' @local expectHz - The rate that half-period gives, rounded up to a whole Hz as getSPIFrequency() is
+' @local freqNow - getSPIFrequency() after the forced mount
+' @local warnNow - cardWarnings() after the forced mount
+' @local scratchLba - A scratch sector the suite may overwrite (scratchSector())
+' @local vbrLba - The boot sector's LBA, from the MBR
+' @local bRef - The boot sector, the MBR and the scratch sector were found at the ordinary rate
+' @local vbrStatus - readSectorRaw() of the boot sector at the fallback rate
+' @local vbrDiff - First byte where that differs from the ordinary-rate read (-1 = none)
+' @local wrStatus - writeSectorRaw() of the pattern at the fallback rate
+' @local rdStatus - readSectorRaw() of it
+' @local patDiff - First byte where it differs from the pattern (-1 = none)
+' @local idx - Pattern byte index
+' @local hsActive - attemptHighSpeed()'s return
+' @local hsErr - ERROR() straight after it
+' @local slotErr - ERROR() before it, left as a refusal's code so the next read is its own
+' @local speedActual - setSPISpeed(25 MHz)'s return
+' @local freqAfter - getSPIFrequency() after it
+' @local rateBefore - getSPIFrequency() of the ordinary mount the suite was running on, before the test
+' @local rateRestored - getSPIFrequency() after the restoring unmount and mount
+' @local warnRestored - cardWarnings() after them
+
+    utils.startTest(@"An exhausted SPI-ceiling probe leaves SCK at the identification rate and says so in cardWarnings()")
+    utils.setCheckCountPerTest(16)
+
+    rateBefore := sd.getSPIFrequency()                  ' the rate the suite runs at, which the restoring mount must give back
+    ' The ordinary-rate reference, taken before the forced mount: the boot sector into saveBuffer
+    ' (scratchSector() uses saveBuffer as scratch, so it comes first).
+    scratchLba := scratchSector()
+    utils.initGuard(@sectorBuffer_guard)
+    utils.initGuard(@saveBuffer_guard)
+    bRef := scratchLba > 0 AND sd.readSectorRaw(0, @sectorBuffer) == sd.SUCCESS
+    if bRef
+        vbrLba := utils.rd32(@sectorBuffer, MBR_START_LBA)
+        bRef := sd.readSectorRaw(vbrLba, @saveBuffer) == sd.SUCCESS
+    repeat idx from 0 to sd.SECTOR_SIZE - 1
+        scratchBuffer[idx] := (idx * 7 + 13) & $FF                              ' not constant, not periodic in 256: a mis-clocked byte shows
+
+    sd.unmount()
+    sd.clearTestErrors()                                ' also disarms the one-shot flags, so it comes before the arming
+    sd.setTestForceSpiCeilingFail(TRUE)
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    errCount := sd.getTestErrorCount()
+    freqNow := sd.getSPIFrequency()
+    warnNow := sd.cardWarnings()
+    hp := (clkfreq + 799_999) / 800_000
+    expectHz := (clkfreq + 2 * hp - 1) / (2 * hp)
+    sd.clearTestErrors()
+
+    ' The streamer at the fallback rate, read: the boot sector must be the one read before.
+    vbrStatus := sd.readSectorRaw(vbrLba, @sectorBuffer)
+    vbrDiff := (vbrStatus == sd.SUCCESS) ? firstDifference(@sectorBuffer, @saveBuffer, sd.SECTOR_SIZE) : -2
+    ' ... and written and read back.
+    utils.initGuard(@scratchBuffer_guard)
+    utils.initGuard(@bkSaveBuffer_guard)
+    wrStatus := -2                                      ' no scratch sector: nothing written, and the precondition has failed
+    rdStatus := -2
+    if bRef
+        wrStatus := sd.writeSectorRaw(scratchLba, @scratchBuffer)
+        rdStatus := sd.readSectorRaw(scratchLba, @bkSaveBuffer)
+    patDiff := (wrStatus == sd.SUCCESS AND rdStatus == sd.SUCCESS) ? firstDifference(@bkSaveBuffer, @scratchBuffer, sd.SECTOR_SIZE) : -2
+    utils.checkGuard(@sectorBuffer_guard, @"sectorBuffer guard")
+    utils.checkGuard(@saveBuffer_guard, @"saveBuffer guard")
+    utils.checkGuard(@scratchBuffer_guard, @"scratchBuffer guard")
+    utils.checkGuard(@bkSaveBuffer_guard, @"bkSaveBuffer guard")
+
+    ' High speed is declined, as a card saying no; the slot is first left holding a refusal's code
+    ' so the SUCCESS read afterwards is attemptHighSpeed()'s own.
+    sd.openFileRead(@missingName)
+    slotErr := sd.ERROR()
+    hsActive := sd.attemptHighSpeed()
+    hsErr := sd.ERROR()
+
+    ' A hand-set 25 MHz is held at the fallback rate.
+    speedActual := sd.setSPISpeed(25_000_000)
+    freqAfter := sd.getSPIFrequency()
+
+    sd.unmount()
+    restoreStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    rateRestored := sd.getSPIFrequency()
+    warnRestored := sd.cardWarnings()
+    debug("  forced mount status=", sdec_(status), " rejected samples=", udec_(errCount), " SCK=", udec_(freqNow), " Hz (expected ", udec_(expectHz), ") warnings=", uhex_byte_(warnNow))
+    debug("  at that rate: boot sector read ", sdec_(vbrStatus), " differs at ", sdec_(vbrDiff), "; pattern write ", sdec_(wrStatus), " read ", sdec_(rdStatus), " differs at ", sdec_(patDiff), "; attemptHighSpeed ", sdec_(hsActive), " ERROR() ", sdec_(hsErr), "; setSPISpeed(25 MHz) ", udec_(speedActual), " -> SCK ", udec_(freqAfter), " Hz")
+
+    utils.evaluateSubBool(errCount > 0, @"the probe ran and rejected samples", true)
+    utils.evaluateSubValue(status, @"mount succeeds", sd.SUCCESS)
+    utils.evaluateSubValue(freqNow, @"getSPIFrequency() is the identification rate", expectHz)
+    utils.evaluateSubBool((warnNow & sd.CW_SPI_UNVALIDATED) <> 0, @"cardWarnings() carries CW_SPI_UNVALIDATED", true)
+    utils.evaluateSubBool(bRef, @"precondition: a scratch sector and the boot sector were read at the ordinary rate", true)
+    utils.evaluateSubValue(vbrStatus, @"the boot sector reads through the streamer at the fallback rate", sd.SUCCESS)
+    utils.evaluateSubValue(vbrDiff, @"and equals the ordinary-rate read (first differing byte, -1 = none)", -1)
+    utils.evaluateSubValue(wrStatus, @"a pattern written to the scratch sector at the fallback rate is accepted", sd.SUCCESS)
+    utils.evaluateSubValue(rdStatus, @"and reads back", sd.SUCCESS)
+    utils.evaluateSubValue(patDiff, @"byte for byte (first differing byte, -1 = none)", -1)
+    utils.evaluateSubBool(slotErr <> sd.SUCCESS AND NOT hsActive AND hsErr == sd.SUCCESS, @"attemptHighSpeed() returns FALSE with ERROR() SUCCESS: the card said no", true)
+    utils.evaluateSubValue(freqAfter, @"setSPISpeed(25 MHz) leaves getSPIFrequency() at the fallback rate", expectHz)
+    utils.evaluateSubValue(speedActual, @"and returns that rate", expectHz)
+    utils.evaluateSubValue(restoreStatus, @"the next mount, with the hook spent, succeeds", sd.SUCCESS)
+    utils.evaluateSubValue(rateRestored, @"and runs at the rate the suite ran at before the test", rateBefore)
+    utils.evaluateSubBool((warnRestored & sd.CW_SPI_UNVALIDATED) == 0, @"and cardWarnings() no longer carries CW_SPI_UNVALIDATED", true)
+    utils.showSubTestResults()
 
 PRI stageFsInfoChange() : bStaged | handle, bWritten, bClosed, bDeleted
 ' With a volume mounted, take a cluster and give it back: create a file, write one sector to it,
@@ -2459,7 +2712,7 @@ PRI relocatedRootChecks() | status, pLabel, bCounted, rawFree, freeNow
         debug("  label branch: the root's label entry found, it is the label expected")
     debug("  label expected [", zstr_(@expectedLabel), "]; volumeLabel() holds [", zstr_(sd.volumeLabel()), "]")
     utils.evaluateSubValue(firstDifference(sd.volumeLabel(), @expectedLabel, sd.SFN_TOTAL_LEN), @"volumeLabel() is the moved root's label entry (first differing byte, -1 = none)", -1)
-    freeNow := sd.freeSpace()
+    freeNow := sd.freeSpaceExact()
     showInputs(@"mount() status, raw free sectors after the move (-1 = not counted), freeSpace()", status, bCounted ? rawFree : -1, freeNow)
     utils.evaluateSubBool(status == sd.SUCCESS AND bCounted AND freeNow == rawFree, @"freeSpace() equals the free FAT1 cells counted raw after the move", true)
     utils.evaluateSubValue(sd.unmount(), @"unmount() of the moved-root volume", sd.SUCCESS)
@@ -2671,7 +2924,7 @@ PRI freeSpaceMatchesRaw(pTitle, pMessage) : observed
 ' @param pMessage - Name of the value in the printed line
 ' @returns observed - What freeSpace() returned (unsigned)
 
-    observed := sd.freeSpace()
+    observed := sd.freeSpaceExact()                                             ' the FAT counted by the driver: what the raw count is the oracle for
     if bRawFreeKnown
         utils.startTest(pTitle)
         utils.evaluateSingleValue(observed, pMessage, rawFreeSectors)

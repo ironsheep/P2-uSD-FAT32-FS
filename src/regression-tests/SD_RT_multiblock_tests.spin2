@@ -250,6 +250,8 @@ DAT { report text held outside debug() }
     mMidStream          BYTE    "  [mid-stream] writeStatus", 0
     mLastRawSectorCount BYTE    "lastRawSectorCount", 0
     mCmd13Fault         BYTE    "  [cmd13-fault] readStatus", 0
+    mCmd25Cmd13Fault    BYTE    "  [cmd25-cmd13-fault] writeStatus", 0
+    mStatusSkip         BYTE    "  [status-skip] lastStatusUnverified()", 0
     mGateMbr            BYTE    "  scratch gate: the MBR could not be read", 0
     mGateBootAt         BYTE    "  scratch gate: the boot sector at", 0
     mCouldNotBeRead     BYTE    "could not be read", 0
@@ -398,6 +400,18 @@ PRI runTests() | result, cardSectors
     ' ========================================
     utils.startTestGroup(@"CMD18 Post-Transfer Status")
     testCmd18Cmd13Fault()
+
+    ' ========================================
+    ' TEST 7b: the same fault after a multi-block WRITE keeps the count AND reports the reason
+    ' ========================================
+    utils.startTestGroup(@"CMD25 Post-Transfer Status")
+    testCmd25Cmd13Fault()
+
+    ' ========================================
+    ' TEST 7c: a skipped status check is reported by every site that makes one
+    ' ========================================
+    utils.startTestGroup(@"Skipped Status Check")
+    testStatusCheckSkipped()
 
     ' ========================================
     ' TEST 8: a read cut short with no recorded cause is still a failure
@@ -1220,6 +1234,151 @@ PRI testCmd18Cmd13Fault() | sector, writeStatus, readStatus, errCount, reportedE
         utils.evaluateSubValue(reportedErr, @"ERROR() names the fault (E_IO_ERROR)", sd.E_IO_ERROR)
         utils.evaluateSubValue(failPath, @"the failure is named as the CMD13 path", 4)
         utils.showSubTestResults()
+
+PRI testCmd25Cmd13Fault() | sector, writeStatus, errCount, reportedErr, failPath, movedCount, cleanStatus
+' Every block was acknowledged and programmed, and THEN the card's status check reported a
+' fault about the write.
+'
+' *** THE COUNT IS FULL, SO ONLY THE FAILURE PATH CAN SAY THE WRITE FAILED. *** The worker
+' dispatch used to answer SUCCESS whenever the count equalled the count asked for, so a
+' write the card flagged in its status (path 7) came back clean and ERROR() was stored as
+' SUCCESS. It is the write-side twin of the read test above. The count assertion is kept as
+' well: the blocks did reach the card, and lastRawSectorCount() must say so.
+'
+' The check is forced to RUN (setForceCmd13) so the test does not depend on the card's
+' CMD13 verdict, and one CMD13 transaction is forced to report an R1 error bit. A control
+' write straight after, with nothing armed, must return SUCCESS: the failure path is
+' cleared by every transfer, so a stale path 7 cannot fail the next write.
+'
+' @local sector - Base sector for the transfer
+' @local writeStatus - Status from the forced-fault writeSectorsRaw()
+' @local errCount - Injection counter, the precondition
+' @local reportedErr - ERROR() immediately after the write
+' @local failPath - getLastCMD25FailPath(), naming WHICH failure this was
+' @local movedCount - lastRawSectorCount() after the write
+' @local cleanStatus - Status of the control write with nothing armed
+
+    sector := scratchBase + OFF_CMD13
+    fillSectors(@write_buf, OFF_CMD13, SMALL_COUNT, 0)
+
+    utils.startTest(@"Post-transfer CMD13 fault after a multi-block write keeps the count and reports the reason")
+    utils.setCheckCountPerTest(7)
+
+    sd.clearTestErrors()
+    sd.setForceCmd13(TRUE)                                                      ' clearTestErrors() resets the override
+    sd.debugForceCMD13Response($04, $00, 1)                                     ' one CMD13: R1 with an error bit, card "unwell"
+    writeStatus := sd.writeSectorsRaw(sector, SMALL_COUNT, @write_buf)
+    reportedErr := sd.ERROR()                                                   ' read BEFORE anything else touches the slot
+    movedCount := sd.lastRawSectorCount()
+    failPath := sd.getLastCMD25FailPath()
+    errCount := sd.getTestErrorCount()
+    sd.clearTestErrors()
+    sd.setForceCmd13(FALSE)
+
+    cleanStatus := sd.writeSectorsRaw(sector, SMALL_COUNT, @write_buf)
+
+    debug(zstr_(@mCmd25Cmd13Fault), "=", sdec_(writeStatus), " ", zstr_(@mLastRawSectorCount), "=", udec_(movedCount), " ERROR()=", sdec_(reportedErr), " failPath=", udec_(failPath), " errCount=", udec_(errCount), " control=", sdec_(cleanStatus))
+    utils.evaluateSubValue(errCount, @"the CMD13 injection fired exactly once", 1)
+    utils.evaluateSubValue(movedCount, @"every block is still reported as written", SMALL_COUNT)
+    utils.evaluateSubValue(writeStatus, @"writeSectorsRaw() returns the card's reported fault (E_IO_ERROR)", sd.E_IO_ERROR)
+    utils.evaluateSubValue(reportedErr, @"ERROR() names the fault (E_IO_ERROR), not SUCCESS", sd.E_IO_ERROR)
+    utils.evaluateSubValue(failPath, @"the failure is named as the CMD13 path", 7)
+    utils.evaluateSubValue(cleanStatus, @"the next write, with nothing armed, returns SUCCESS", sd.SUCCESS)
+    utils.evaluateSubValue(sd.getLastCMD25FailPath(), @"and its failure path reads clear", 0)
+    utils.showSubTestResults()
+
+PRI testStatusCheckSkipped() | sector, ctlWrite, ctlRead, ctlWriteMulti, ctlReadMulti, ctlMask, skWrite, skWriteMask, skRead, skReadMask, skWriteMulti, skWriteMultiMask, skReadMulti, skReadMultiMask, cmd13Err, rejStatus, rejMask, resendStatus, resendMask
+' On a card whose CMD13 is unreliable the driver sends no CMD13 after a transfer, and the
+' check it skipped used to return SUCCESS as though the card had been asked. It now returns a
+' value of its own, and every site that makes the check records the skip, which
+' lastStatusUnverified() reports. None of the sites turns a skip into a failure: the
+' transfer was accepted and the card reported nothing wrong, so each call still returns
+' SUCCESS (failing every transfer on such a card would make it unusable).
+'
+' The skip is forced (debugSetCmd13Reliable(FALSE)) so the test does not depend on the card in
+' the socket. Phase 1 forces the check ON and runs the four transfers: nothing is unverified,
+' which also shows a site clears its own bit. Phase 2 forces the skip and runs them again,
+' and the mask grows by exactly the bit of the site just run, in order, so a site that
+' records another site's bit, or none, fails its own line. Phase 3 and 4 reach the two checks
+' inside a single-sector write's refusal: a forged write-error token ($0D) skips the check
+' that names the cause, and a forged CRC-refusal token ($0B) skips the check before the re-send.
+'
+' @local sector - Base sector for the transfers
+' @local ctlWrite - Phase 1: writeSectorRaw() status
+' @local ctlRead - Phase 1: readSectorRaw() status
+' @local ctlWriteMulti - Phase 1: writeSectorsRaw() status
+' @local ctlReadMulti - Phase 1: readSectorsRaw() status
+' @local ctlMask - Phase 1: lastStatusUnverified() after the four transfers
+' @local skWrite - Phase 2: writeSectorRaw() status
+' @local skWriteMask - lastStatusUnverified() straight after it
+' @local skRead - Phase 2: readSectorRaw() status
+' @local skReadMask - lastStatusUnverified() straight after it
+' @local skWriteMulti - Phase 2: writeSectorsRaw() status
+' @local skWriteMultiMask - lastStatusUnverified() straight after it
+' @local skReadMulti - Phase 2: readSectorsRaw() status
+' @local skReadMultiMask - lastStatusUnverified() straight after it
+' @local cmd13Err - getLastCMD18CMD13Error() after the multi-sector read
+' @local rejStatus - Phase 3: writeSectorRaw() status with a forged write-error token
+' @local rejMask - lastStatusUnverified() straight after it
+' @local resendStatus - Phase 4: writeSectorRaw() status with a forged CRC-refusal token
+' @local resendMask - lastStatusUnverified() straight after it
+
+    sector := scratchBase + OFF_CMD13
+    fillSectors(@write_buf, OFF_CMD13, SMALL_COUNT, 0)
+
+    utils.startTest(@"A skipped status check is reported by every site that makes one, and fails no transfer")
+    utils.setCheckCountPerTest(16)
+
+    ' Phase 1: the check runs, so no site has anything to report.
+    sd.clearTestErrors()
+    sd.setForceCmd13(TRUE)                                                      ' clearTestErrors() resets the override
+    ctlWrite := sd.writeSectorRaw(sector, @write_buf)
+    ctlRead := sd.readSectorRaw(sector, @read_buf)
+    ctlWriteMulti := sd.writeSectorsRaw(sector, SMALL_COUNT, @write_buf)
+    ctlReadMulti := sd.readSectorsRaw(sector, SMALL_COUNT, @read_buf)
+    ctlMask := sd.lastStatusUnverified()
+
+    ' Phase 2: the check is skipped at each site in turn.
+    sd.debugSetCmd13Reliable(FALSE)
+    skWrite := sd.writeSectorRaw(sector, @write_buf)
+    skWriteMask := sd.lastStatusUnverified()
+    skRead := sd.readSectorRaw(sector, @read_buf)
+    skReadMask := sd.lastStatusUnverified()
+    skWriteMulti := sd.writeSectorsRaw(sector, SMALL_COUNT, @write_buf)
+    skWriteMultiMask := sd.lastStatusUnverified()
+    skReadMulti := sd.readSectorsRaw(sector, SMALL_COUNT, @read_buf)
+    skReadMultiMask := sd.lastStatusUnverified()
+    cmd13Err := sd.getLastCMD18CMD13Error()
+
+    ' Phase 3: a write the card is told was rejected for a write error, with the check skipped.
+    sd.setTestForceDataResponse($0D)
+    rejStatus := sd.writeSectorRaw(sector, @write_buf)
+    rejMask := sd.lastStatusUnverified()
+
+    ' Phase 4: a write refused for its CRC, re-sent, with the check before the re-send skipped.
+    sd.setTestForceDataResponse($0B)
+    resendStatus := sd.writeSectorRaw(sector, @write_buf)
+    resendMask := sd.lastStatusUnverified()
+    sd.clearTestErrors()
+
+    debug(zstr_(@mStatusSkip), " control=", uhex_byte_(ctlMask), " write=", uhex_byte_(skWriteMask), " read=", uhex_byte_(skReadMask), " writeMulti=", uhex_byte_(skWriteMultiMask), " readMulti=", uhex_byte_(skReadMultiMask), " rejected=", uhex_byte_(rejMask), " resend=", uhex_byte_(resendMask), " cmd13Err=", sdec_(cmd13Err))
+    utils.evaluateSubValue(ctlWrite + ctlRead + ctlWriteMulti + ctlReadMulti, @"precondition: the four transfers with the check forced on all return SUCCESS", sd.SUCCESS)
+    utils.evaluateSubValueHex(ctlMask, @"with the check made, no site reports a skip", sd.SU_NONE)
+    utils.evaluateSubValue(skWrite, @"single-sector write with the check skipped still returns SUCCESS", sd.SUCCESS)
+    utils.evaluateSubValueHex(skWriteMask, @"single-sector write reports its skip", sd.SU_WRITE_SECTOR)
+    utils.evaluateSubValue(skRead, @"single-sector read with the check skipped still returns SUCCESS", sd.SUCCESS)
+    utils.evaluateSubValueHex(skReadMask, @"single-sector read reports its skip", sd.SU_WRITE_SECTOR | sd.SU_READ_SECTOR)
+    utils.evaluateSubValue(skWriteMulti, @"multi-sector write with the check skipped still returns SUCCESS", sd.SUCCESS)
+    utils.evaluateSubValueHex(skWriteMultiMask, @"multi-sector write reports its skip", sd.SU_WRITE_SECTOR | sd.SU_READ_SECTOR | sd.SU_WRITE_SECTORS)
+    utils.evaluateSubValue(skReadMulti, @"multi-sector read with the check skipped still returns SUCCESS", sd.SUCCESS)
+    utils.evaluateSubValueHex(skReadMultiMask, @"multi-sector read reports its skip", sd.SU_WRITE_SECTOR | sd.SU_READ_SECTOR | sd.SU_WRITE_SECTORS | sd.SU_READ_SECTORS)
+    utils.evaluateSubValue(cmd13Err, @"the multi-sector read's CMD13 outcome reads CSTAT_NOT_CHECKED, not 0 (card OK)", sd.CSTAT_NOT_CHECKED)
+    utils.evaluateSubValue(rejStatus, @"a forged write-error token still returns E_WRITE_REJECTED: a skipped check does not change the refusal", sd.E_WRITE_REJECTED)
+    utils.evaluateSubValueHex(rejMask, @"the refusal reports that the cause was not asked for", sd.SU_WRITE_SECTOR | sd.SU_READ_SECTOR | sd.SU_WRITE_SECTORS | sd.SU_READ_SECTORS | sd.SU_WRITE_REJECTED)
+    utils.evaluateSubValue(resendStatus, @"a forged CRC-refusal token is re-sent and the write returns SUCCESS", sd.SUCCESS)
+    utils.evaluateSubValueHex(resendMask, @"the re-send reports the check it skipped", sd.SU_WRITE_SECTOR | sd.SU_READ_SECTOR | sd.SU_WRITE_SECTORS | sd.SU_READ_SECTORS | sd.SU_WRITE_REJECTED | sd.SU_WRITE_RESEND)
+    utils.evaluateSubValue(sd.ERROR(), @"ERROR() after the last write reads SUCCESS", sd.SUCCESS)
+    utils.showSubTestResults()
 
 PRI testReadEndsOnLastSector(cardSectors) | idx, singleStatus, bSame
 ' TEST 12a: a multi-block read of the card's last END_SPAN sectors is an ordinary read. The SD

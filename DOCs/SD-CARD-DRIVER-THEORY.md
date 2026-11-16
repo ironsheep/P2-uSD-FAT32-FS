@@ -72,7 +72,7 @@ Filesystem commands are rejected with `E_NOT_MOUNTED` when not in `MODE_FILESYST
 
 ### Mount Validation
 
-`mount()` validates the volume's structure before accepting it, first failure wins: the MBR partition-type byte must name a FAT32 partition (`E_NOT_FAT32`), the VBR's bytes-per-sector must be 512 (`E_BAD_SECTOR_SIZE`), sectors-per-cluster must be a power of two and **nonzero** (`E_NOT_FAT32` -- zero is rejected rather than dividing by zero in the worker), the FAT count must be 2 (`E_NOT_FAT32`), the volume's total sector count must fit inside its MBR partition (`E_NOT_FAT32`), the sector counts must describe a real data region (`E_NOT_FAT32`), and the root directory's first cluster must be a cluster of the volume whose FAT entry holds a link or an end-of-chain mark (`E_NOT_FAT32`). The data-region check is where the volume's **cluster count** is worked out: the sectors left after the reserved area and both FATs, divided into whole clusters, refused when there is no data region, when the FAT is larger than a 28-bit cell number can fill, or when the count is more than the FAT has cells for or more than FAT32 can number. The allocator, `freeSpace()` and every chain walk stay inside that count. A structurally corrupt card therefore fails the mount with a specific code instead of hanging. A bad FSInfo sector is deliberately **tolerated** at mount -- the driver has no free count then, and never writes that sector, so it never surfaces as `E_BAD_FSINFO`. That code is for a sector that passed the mount and whose signatures were changed afterwards (a raw write, for one): the update at sync/unmount time reads it back and refuses to write. A free count from a volume that was not closed cleanly is treated as unknown too, and `freeSpace()` replaces an unknown count with the one it counts. Such a volume stays flagged until fsck repairs it, so every later session mounts with an unknown count until its `freeSpace()` has run.
+`mount()` validates the volume's structure before accepting it, first failure wins: the MBR partition-type byte must name a FAT32 partition (`E_NOT_FAT32`), the VBR's bytes-per-sector must be 512 (`E_BAD_SECTOR_SIZE`), sectors-per-cluster must be a power of two and **nonzero** (`E_NOT_FAT32` -- zero is rejected rather than dividing by zero in the worker), the FAT count must be 2 (`E_NOT_FAT32`), the volume's total sector count must fit inside its MBR partition (`E_NOT_FAT32`), the sector counts must describe a real data region (`E_NOT_FAT32`), and the root directory's first cluster must be a cluster of the volume whose FAT entry holds a link or an end-of-chain mark (`E_NOT_FAT32`). The data-region check is where the volume's **cluster count** is worked out: the sectors left after the reserved area and both FATs, divided into whole clusters, refused when there is no data region, when the FAT is larger than a 28-bit cell number can fill, or when the count is more than the FAT has cells for or more than FAT32 can number. The allocator, `freeSpace()` and every chain walk stay inside that count. A structurally corrupt card therefore fails the mount with a specific code instead of hanging. A bad FSInfo sector is deliberately **tolerated** at mount -- the driver has no free count then, and never writes that sector, so it never surfaces as `E_BAD_FSINFO`. That code is for a sector that passed the mount and whose signatures were changed afterwards (a raw write, for one): the update at sync/unmount time reads it back and refuses to write. A free count from a volume that was not closed cleanly is treated as unknown too, and a completed scan (`freeSpaceExact()`, or `freeSpace()` while the count is unknown) replaces an unknown count with the one it counts. Such a volume stays flagged until fsck repairs it, so every later session mounts with an unknown count until a scan has run.
 
 ### Where the Root Directory Is
 
@@ -592,11 +592,12 @@ a driver defect — each is a documented property of the card in the socket.
 
 | Flag | Meaning | Driver response |
 |------|---------|-----------------|
-| `CW_CMD13_UNRELIABLE` ($01) | CMD13 probe failed at init | Runtime status checks disabled for this card |
+| `CW_CMD13_UNRELIABLE` ($01) | CMD13 probe failed at init | Runtime status checks disabled for this card. A transfer that skipped its check still returns what the transfer returned, and `lastStatusUnverified()` names the kinds of transfer (`SU_*` bits) whose latest call did so |
 | `CC_CMD23_SUPPORTED` ($02) | CMD23 (SET_BLOCK_COUNT) confirmed working in SPI mode | Used for multi-block transfers |
 | `CW_NO_DATA_CRC` ($04) | Card returns a placeholder data-block CRC | Read-side CRC validation disabled **for this card only**, and the card's own CRC checking is left off at mount |
 | `CC_CRC_SUPPORTED` ($08) | Card rejected a deliberately wrong command CRC-7 | Mount leaves the card's CRC checking **on** (commands and write data), unless `CW_NO_CMD_CRC` or `CW_NO_DATA_CRC` is also set |
 | `CW_NO_CMD_CRC` ($10) | Card took CMD59 and then failed a known-good frame | Checking left off at mount, and `setCommandCRCChecking(TRUE)` refused for this card |
+| `CW_SPI_UNVALIDATED` ($20) | A `CW_NO_DATA_CRC` card whose SCK ceiling probe found no rate it could validate (no start token for its reference read, or every rate rejected) | SCK is held at the 400 kHz identification rate instead of a rate nothing vouched for: `attemptHighSpeed()` declines (`ERROR()` stays `SUCCESS`, no command sent), `setSPISpeed()` is limited to 400 kHz, and the re-initialisation after a refused write restores that rate |
 
 The `CC_*` half is read with `cardCapabilities()` and the `CW_*` half with
 `cardWarnings()`; the two share one internal store and one bit assignment, so no
@@ -994,7 +995,7 @@ terminates one that failed.
 
 | path | situation | what the driver sends |
 |---|---|---|
-| 0 | every block accepted | `$FD` Stop Tran, then busy wait, then CMD13 |
+| 0 | every block accepted | `$FD` Stop Tran, then busy wait, then CMD13. A CMD13 that reports a fault leaves the count full and still fails the write (`E_IO_ERROR`) |
 | 1 | no data response arrived | no stop at all -- the card's state is unknown -- straight to `recoverToIdle()` |
 | 2 | a block cleanly rejected by its data-response token | wait for the card to release busy, then `$FD`, busy wait, CMD13 |
 | 3 | card stuck busy | no stop (`$FD` against a busy card is undefined) -- straight to `recoverToIdle()` |
@@ -1355,7 +1356,7 @@ The driver uses a next-fit allocator rather than first-fit. After each allocatio
 
 The driver maintains `fsi_free_count` and `fsi_nxt_free` incrementally during operation (rather than scanning the entire FAT). Both are persisted to the FSInfo sector at unmount, by `sync()`, and by the idle flush. The idle flush runs after every command once the worker has been idle for the flush period, whether or not a handle was dirty; it syncs the dirty handles first and then offers the FSInfo update (see *Auto-Flush on Idle*). **The sector is written only when the count or the hint differs from what the card holds**, that is, from what the mount read or the driver last wrote there: a session that allocates nothing and frees nothing writes no FSInfo sector. Nothing else writes it: `syncHandle()`, `syncAllHandles()` and `closeFileHandle()` write the file's data and directory entry and no FSInfo sector.
 
-The count is a hint and the mount trusts it only when it can. A count above the volume's cluster count, a count from a volume whose FAT[1] says it was not closed cleanly or recorded a disk error, and the count of an FSInfo sector that failed the mount (a wrong signature, unreadable) are all treated as unknown (`$FFFF_FFFF`), and while the count is unknown the driver writes no FSInfo sector, except the `$FFFF_FFFF` a session writes when its own FAT changes took a known count out of range (the card's in-range count is then wrong). A raw write whose range includes the FSInfo sector makes the next update write it from the driver's count and hint. A complete `freeSpace()` scan counts the FAT; when the count is unknown and the FSInfo sector passed the mount, the exact count it found replaces it and the next FSInfo update writes it. A hint that names no cluster of the volume is written as `$FFFF_FFFF` (unknown).
+The count is a hint and the mount trusts it only when it can. A count above the volume's cluster count, a count from a volume whose FAT[1] says it was not closed cleanly or recorded a disk error, and the count of an FSInfo sector that failed the mount (a wrong signature, unreadable) are all treated as unknown (`$FFFF_FFFF`), and while the count is unknown the driver writes no FSInfo sector, except the `$FFFF_FFFF` a session writes when its own FAT changes took a known count out of range (the card's in-range count is then wrong). A raw write whose range includes the FSInfo sector makes the next update write it from the driver's count and hint. `freeSpace()` returns the driver's count when it holds one, reading no FAT sector, so it is a hint: it follows this driver's allocations and releases exactly and cannot know that another system changed the volume; a FAT1 write that fails makes the count unknown (the write may have landed), written to the card as `$FFFF_FFFF` like an out-of-range count. `freeSpaceExact()` always counts the FAT, and `freeSpace()` falls back to the same scan while the count is unknown. A complete scan counts the FAT; when the FSInfo sector passed the mount, the exact count it found replaces the driver's count, known or not, and the next FSInfo update writes it only if the number changed. On a `CW_NO_DATA_CRC` card, whose FAT reads are not validated, a scan only fills in an unknown count and never replaces a known one. A hint that names no cluster of the volume is written as `$FFFF_FFFF` (unknown).
 
 ## Write Path — Follow or Allocate
 
@@ -1656,7 +1657,8 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 
 | Method | Description |
 |--------|-------------|
-| `freeSpace() : sectors` | Free space in 512-byte sectors |
+| `freeSpace() : sectors` | Free space in 512-byte sectors, from the driver's maintained count (a hint; counts the FAT only while the count is unknown) |
+| `freeSpaceExact() : sectors` | Free space in 512-byte sectors, counted from the whole FAT |
 | `sectorsPerCluster() : count` | Sectors per cluster (power of 2: 1..128), 0 if not mounted |
 | `volumeLabel() : pStr` | Pointer to volume label string |
 | `setVolumeLabel(pLabel) : result` | Set volume label |
@@ -1665,6 +1667,7 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `attributes() : attr` | Attributes from that entry |
 | `setDate(y,m,d,h,mi,s)` | Set the clock new and changed files are stamped with, for this driver session (a queued command, exact however long it waits) |
 | `cardWarnings() : flags` | `CW_*` bitmask -- what this card cannot do properly |
+| `lastStatusUnverified() : sites` | `SU_*` bitmask -- which transfer kinds last ended without the card's status being checked (only on a card with `CW_CMD13_UNRELIABLE`) |
 | `cardCapabilities() : flags` | `CC_*` bitmask -- what this card was proved to do |
 | `setCommandCRCChecking(enabled) : status` | CMD59. Turn the card's own CRC checking on or off -- of our command frames **and of our write data**. **Default on** for a card that proves it enforces (`CC_CRC_SUPPORTED` without `CW_NO_CMD_CRC`/`CW_NO_DATA_CRC`), off for every other card |
 | `commandCRCChecking() : bool` | Whether CMD59(1) is in force right now |

@@ -280,7 +280,7 @@ PRI runSuiteBody() | status
     utils.showSubTestResults()
     suite_done := 1
 
-PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, mismatchBefore, mismatchAfter, retryBefore, retryAfter, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr, extFatSector, firstErr, closeStatus, mbReadStatus, mbCmd12R1, mbCmd12Result, mbRecoverStatus, mbWriteStatus, mbCmd25Stop, mbRecoverReadStatus, mbRecoverWriteStatus, bCrcWasOn, stallWriteStatus, stallWritten, stallFailPath, stallStop, stallCmd13Err, stallReadStatus, stallReadBack, stallCrcOn, stallDresp, freeAtStart, freeAtChain, chainHead, chainTail, freeAtDir, dirOrphan, freeAtExtend, extCluster, extNext, extCell1, extCell2, bExtMade, bExtArmed
+PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, mismatchBefore, mismatchAfter, retryBefore, retryAfter, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr, extFatSector, firstErr, closeStatus, mbReadStatus, mbCmd12R1, mbCmd12Result, mbRecoverStatus, mbWriteStatus, mbCmd25Stop, mbRecoverReadStatus, mbRecoverWriteStatus, bCrcWasOn, stallWriteStatus, stallWritten, stallFailPath, stallStop, stallCmd13Err, stallReadStatus, stallReadBack, stallCrcOn, stallDresp, freeAtStart, freeAtChain, chainHead, chainTail, freeAtDir, dirOrphan, freeAtExtend, extCluster, extNext, extCell1, extCell2, bExtMade, bExtArmed, freeCached, errCachedCount, cachedErr, exactErr, knownCount, knownErr, knownFired
 '' Main entry point for fault-injection facility regression tests
 
     debug(" ")
@@ -334,8 +334,9 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     cleanupTestItems()
 
     ' The free count the card carries now is the one it must carry when the suite ends.
-    sd.sync()
-    freeAtStart := fsInfoLong(FSI_FREE_COUNT_OFFSET)
+    ' The baseline: an earlier suite's FAT1 failure may have left the card's count unknown, so
+    ' this one reading may settle it by a scan. Every later site must find it known.
+    freeAtStart := settledFreeCount(TRUE, 0)
     debug("   Free clusters at start: ", udec(freeAtStart))
 
     ' ======================================================================
@@ -587,8 +588,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' chain can be asserted after. sync() publishes the driver's next-free hint, which
     ' names the cluster createFileNew() is about to take, and the free count the card must
     ' carry again once the file is deleted.
-    sd.sync()
-    freeAtChain := fsInfoLong(FSI_FREE_COUNT_OFFSET)
+    freeAtChain := settledFreeCount(FALSE, @"SETUP: the free count is known before the failed-read delete (no FAT1 write has failed since the baseline)")
     chainHead := nextAllocation()
     utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $30)
     handle := sd.createFileNew(@injFile)
@@ -603,13 +603,13 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     remountTrusted()
     chainTail := fatCell(1, chainHead)                 ' read raw, so the FAT cache stays cold for the injection
     debug("  test file's chain: ", udec_(chainHead), " -> ", udec_(chainTail))
-    freeBefore := sd.freeSpace()
+    freeBefore := sd.freeSpaceExact()
     sd.setTestFailSector(sd.debugGetFatSec() + (chainHead >> 7), sd.TF_READ | sd.TF_STICKY)
     sd.setTestInvalidateCaches()                        ' the scan above left a FAT sector cached; the walk must read the card
     status := sd.deleteFile(@injFile)
     errCount := sd.getTestErrorCount()
     sd.clearTestErrors()
-    freeAfter := sd.freeSpace()
+    freeAfter := sd.freeSpaceExact()
 
     utils.evaluateSubBool(errCount > 0, @"FAT read injection actually fired", true)
     utils.evaluateSubValue(status, @"deleteFile reports the read's own code", sd.E_CRC_ERROR)
@@ -635,7 +635,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.showSubTestResults()
     utils.startTest(@"The same delete with nothing armed succeeds")
     utils.evaluateSingleValue(sd.deleteFile(@injFile), @"deleteFile()", sd.SUCCESS)
-    checkFreeCount(@"Deleting the file brings the free count back", freeAtChain)
+    checkFreeCount(@"Deleting the file brings the free count back", freeAtChain, FALSE)
 
     ' Test 14: the same failure reached through a different caller. A fragment count
     ' derived from a garbage chain is a number with no meaning, so it must not be
@@ -818,7 +818,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' The failure leaves the new directory's cluster lost: allocated, cleared, and named
     ' by no entry. The sync() above published the driver's next-free hint, which names the
     ' cluster newDirectory() is about to take, and the free count to come back to.
-    freeAtDir := fsInfoLong(FSI_FREE_COUNT_OFFSET)
+    freeAtDir := settledFreeCount(TRUE, 0)              ' the test above (a refused FAT1 write) left the count unknown
     dirOrphan := nextAllocation()
     sd.clearTestErrors()
     sd.setTestFailWriteAfter(writeCalls - 1)            ' The ./.. write, not the parent entry
@@ -836,7 +836,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     sd.changeDirectory(@rootPath)
 
     reclaimLostCluster(@"Failed ./.. write left exactly the new directory's cluster allocated", dirOrphan, sd.FAT32_EOC_MARK)
-    checkFreeCount(@"Returning it brings the free count back", freeAtDir)
+    checkFreeCount(@"Returning it brings the free count back", freeAtDir, FALSE)
 
     ' Test 19 (2.5): the rewritten 8.3 entry IS the whole product of a rename. If it
     ' does not land, the file keeps its old name -- so success must not be reported.
@@ -1315,7 +1315,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.setCheckCountPerTest(3)
     sd.clearTestErrors()
     remountTrusted()
-    freeBefore := sd.freeSpace()                        ' The true figure, measured cleanly
+    freeBefore := sd.freeSpaceExact()                        ' The true figure, measured cleanly
     utils.evaluateSubBool(freeBefore > 0, @"a healthy scan returns a real count", true)
 
     remountTrusted()
@@ -1324,7 +1324,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' and must still report the error rather than the number.
     sd.setTestFailSector(sd.debugGetFatSec() + ((sd.debugGetTotalClusters() + 1) >> 7), sd.TF_READ | sd.TF_STICKY)
     sd.setTestInvalidateCaches()                        ' the mount leaves the FAT's first sector cached
-    freeAfter := sd.freeSpace()
+    freeAfter := sd.freeSpaceExact()
     status := sd.ERROR()
     errCount := sd.getTestErrorCount()
     sd.clearTestErrors()
@@ -1333,6 +1333,83 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' Zero-with-an-error cannot be mistaken for "the volume is nearly full".
     utils.evaluateSubBool(freeAfter == 0 AND status == sd.E_CRC_ERROR, @"failed scan returns 0 AND reports the FAT read's own code", true)
     utils.showSubTestResults()
+
+    ' Test 33b: freeSpace() is the driver's maintained count and reads no FAT sector, so the
+    ' same failing FAT read that stops freeSpaceExact() does not touch it. The scan runs first on
+    ' a healthy volume, which gives the driver a count if the mount left it unknown. The injection
+    ' is sticky on the sector the scan reaches last, so a call that read the FAT at all would fire
+    ' it: the injection counter after freeSpace() is the proof that no read happened, and the
+    ' count it returns is the one the scan found.
+    utils.startTest(@"freeSpace() answers from the maintained count and reads no FAT sector; freeSpaceExact() reports the failed read")
+    utils.setCheckCountPerTest(6)
+    sd.clearTestErrors()
+    remountTrusted()
+    freeBefore := sd.freeSpaceExact()                   ' counts the FAT; a count the mount left unknown becomes the driver's
+    sd.setTestFailSector(sd.debugGetFatSec() + ((sd.debugGetTotalClusters() + 1) >> 7), sd.TF_READ | sd.TF_STICKY)
+    sd.setTestInvalidateCaches()                        ' the scan above left a FAT sector cached
+    freeCached := sd.freeSpace()
+    cachedErr := sd.ERROR()
+    errCachedCount := sd.getTestErrorCount()
+    freeAfter := sd.freeSpaceExact()
+    exactErr := sd.ERROR()
+    errCount := sd.getTestErrorCount()
+    sd.clearTestErrors()
+
+    utils.evaluateSubBool(freeBefore > 0, @"a healthy scan returns a real count", true)
+    utils.evaluateSubValue(errCachedCount, @"freeSpace() fired no FAT read injection: it read no FAT sector", 0)
+    utils.evaluateSubValue(freeCached, @"freeSpace() returns the count the scan found", freeBefore)
+    utils.evaluateSubValue(cachedErr, @"ERROR() after freeSpace() reads SUCCESS", sd.SUCCESS)
+    utils.evaluateSubBool(errCount > 0, @"freeSpaceExact() read the FAT and fired the injection", true)
+    utils.evaluateSubBool(freeAfter == 0 AND exactErr == sd.E_CRC_ERROR, @"freeSpaceExact() returns 0 AND reports the FAT read's own code", true)
+    utils.showSubTestResults()
+
+    ' Test 33c: a FAT1 write that fails makes the maintained count unknown. The write may have
+    ' landed, so the count cannot be trusted either way, and the next freeSpace() must count the
+    ' FAT instead of returning a number that may read high. The count is made known first
+    ' (freeSpaceExact()), then a file's first cluster allocation has its FAT1 write refused. A
+    ' sticky read fault on the FAT's last sector then tells the two answers apart: a call that
+    ' still returned the maintained count would read no FAT sector and succeed, and one that
+    ' counts the FAT fails with the fault's own code.
+    utils.startTest(@"A failed FAT1 write makes the free count unknown: the next freeSpace() counts the FAT")
+    utils.setCheckCountPerTest(5)
+    sd.clearTestErrors()
+    sd.deleteFile(@injFile)
+    remountTrusted()
+    freeBefore := sd.freeSpaceExact()                   ' the count is known and exact from here
+    sd.sync()
+    chainHead := nextAllocation()                       ' the cluster the file's first write takes
+    utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $33)
+    ' The count is KNOWN before the failure: with the FAT's last sector faulted, freeSpace() still
+    ' answers the exact number and fires nothing, because it scans nothing. Without this the
+    ' later "it scanned" could be a count that was never known.
+    sd.setTestFailSector(sd.debugGetFatSec() + ((sd.debugGetTotalClusters() + 1) >> 7), sd.TF_READ | sd.TF_STICKY)
+    sd.setTestInvalidateCaches()
+    knownCount := sd.freeSpace()
+    knownErr := sd.ERROR()
+    knownFired := sd.getTestErrorCount()
+    sd.clearTestErrors()
+    handle := sd.createFileNew(@injFile)
+    sd.setTestFailSector(sd.debugGetFatSec() + (chainHead >> 7), sd.TF_WRITE)
+    if handle >= 0
+        sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
+        sd.closeFileHandle(handle)
+    errCount := sd.getTestErrorCount()                  ' the refused FAT1 write, counted
+    sd.clearTestErrors()
+    sd.setTestFailSector(sd.debugGetFatSec() + ((sd.debugGetTotalClusters() + 1) >> 7), sd.TF_READ | sd.TF_STICKY)
+    sd.setTestInvalidateCaches()
+    freeCached := sd.freeSpace()
+    cachedErr := sd.ERROR()
+    errCachedCount := sd.getTestErrorCount()
+    sd.clearTestErrors()
+
+    utils.evaluateSubBool(freeBefore > 0, @"a healthy scan returns a real count", true)
+    utils.evaluateSubBool(knownFired == 0 AND knownErr == sd.SUCCESS AND knownCount == freeBefore, @"precondition: the count was known before the failure: with the FAT read faulted freeSpace() returned the exact count, fired nothing, ERROR() SUCCESS", true)
+    utils.evaluateSubBool(errCount > 0, @"the FAT1 write injection actually fired", true)
+    utils.evaluateSubBool(errCachedCount > 0, @"freeSpace() read the FAT: the count was unknown", true)
+    utils.evaluateSubBool(freeCached == 0 AND cachedErr == sd.E_CRC_ERROR, @"freeSpace() returned 0 AND the FAT read's own code, not a maintained count", true)
+    utils.showSubTestResults()
+    sd.deleteFile(@injFile)                             ' leftovers are not this suite's to keep
+    sd.freeSpaceExact()                                 ' the count is known again for what follows
 
     ' Test 34: an aborted move must STAY aborted. moveFile stages the
     ' destination entry (F_NEWDIR) before deleting the source; if the re-read of the
@@ -1445,8 +1522,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
 
         ' The free count the teardown below must come back to.
         bExtArmed := false
-        sd.sync()
-        freeAtExtend := fsInfoLong(FSI_FREE_COUNT_OFFSET)
+        freeAtExtend := settledFreeCount(FALSE, @"SETUP: the free count is known before the directory-extend group (33c ends by counting the FAT)")
 
         status := sd.newDirectory(@extDirName)
         bExtMade := status == 0
@@ -1543,7 +1619,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
             utils.evaluateSubValue(sd.changeDirectory(@extDirName), @"the directory is gone", sd.E_FILE_NOT_FOUND)
             sd.changeDirectory(@rootPath)
             utils.evaluateSubValue(sd.sync(), @"sync() publishes the driver's count", sd.SUCCESS)
-            utils.evaluateSubValue(fsInfoLong(FSI_FREE_COUNT_OFFSET), @"FSInfo free count", freeAtExtend)
+            utils.evaluateSubValue(settledFreeCount(TRUE, 0), @"FSInfo free count", freeAtExtend)    ' the armed extend refused a FAT1 write
             utils.showSubTestResults()
 
     ' ======================================================================
@@ -2019,7 +2095,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
 
     ' Every cluster a test allocated has been freed again, by a delete or by returning
     ' what an injected failure left lost, so the count is the one the suite started with.
-    checkFreeCount(@"Free count is what it was when the suite began", freeAtStart)
+    checkFreeCount(@"Free count is what it was when the suite began", freeAtStart, FALSE)
 
     debug(" ")
 
@@ -2132,6 +2208,30 @@ PRI fsInfoLong(offset) : value
     return -1
   value := long[@fatScratch + offset]
 
+PRI settledFreeCount(bFat1Failed, pSetupName) : value
+' The free count FSInfo carries after a sync(). A FAT1 write that failed (every injected
+' write failure on a FAT sector is one) makes the driver's count unknown, and an unknown count
+' is published as $FFFF_FFFF. Only a site whose operation had a FAT1 write fail may then settle
+' it: freeSpaceExact() counts the FAT and makes the count known again, and a second sync()
+' publishes it. At every other site an unknown count is WRONG POISONING, not something to
+' repair, so it is returned as it is (a check against a known count fails on it) and, for a
+' capture site that names itself, scored as a setup failure. A count that was never lost is
+' returned as the driver kept it, so the incremental tracking is still what is compared.
+'
+' @param bFat1Failed - TRUE when a FAT1 write failed since the count was last known (or the site is the suite's baseline, where an earlier suite may have left it unknown)
+' @param pSetupName - Name for the setup failure a capture site scores when the count reads unknown and may not; 0 for a site that compares instead
+' @returns value - FSInfo's free count, or -1 when the sector cannot be read
+
+  sd.sync()
+  value := fsInfoLong(FSI_FREE_COUNT_OFFSET)
+  if value == $FFFF_FFFF
+    if bFat1Failed
+      sd.freeSpaceExact()
+      sd.sync()
+      value := fsInfoLong(FSI_FREE_COUNT_OFFSET)
+    elseif pSetupName <> 0
+      utils.requireSetup(false, pSetupName)
+
 PRI nextFreeCluster(fromCluster) : cluster | limit
 ' The first cluster at or after fromCluster whose FAT1 cell reads free on the card.
 '
@@ -2194,17 +2294,18 @@ PRI reclaimLostCluster(pWhat, cluster, expectedCell)
   utils.evaluateSubValueHex(fatCell(2, cluster), @"FAT2 cell", 0)
   utils.showSubTestResults()
 
-PRI checkFreeCount(pWhat, expected)
+PRI checkFreeCount(pWhat, expected, bFat1Failed)
 ' One scored test: sync() publishes the driver's free count to FSInfo, and FSInfo, read
 ' from the card, must hold the expected count.
 '
 ' @param pWhat - The test's name
 ' @param expected - The free count the card must carry
+' @param bFat1Failed - TRUE when a FAT1 write failed since the count was last known, so an unknown count may be settled by a scan; FALSE when it may not, and unknown fails
 
   utils.startTest(pWhat)
   utils.setCheckCountPerTest(2)
   utils.evaluateSubValue(sd.sync(), @"sync() publishes the driver's count", sd.SUCCESS)
-  utils.evaluateSubValue(fsInfoLong(FSI_FREE_COUNT_OFFSET), @"FSInfo free count", expected)
+  utils.evaluateSubValue(settledFreeCount(bFat1Failed, 0), @"FSInfo free count", expected)
   utils.showSubTestResults()
 
 PRI fatCopiesFirstDiff() : firstDiff | sectorIdx, count, longIdx, startMs

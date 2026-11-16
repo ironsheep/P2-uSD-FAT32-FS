@@ -80,7 +80,8 @@ baud            long  0
 byteMask        long  0
 byteExtraBits   long  0
 
-sLock           long  -1                                       ' hardware lock for format() serialization
+sLock           long  -1                                       ' hardware lock for format() serialization, -1 when none is held
+users           long  0                                        ' starts not yet matched by a stop(); the lock is returned when this reaches 0
 
 PUB null()
 '' This is not a top level object
@@ -88,20 +89,22 @@ PUB null()
     ' no code
 
 
-PUB start(baudrate)
+PUB start(baudrate) : serialized
 '' Start simple serial coms on default pins at baudrate
 ''
 '' @param baudrate - baud rate for serial communication
+'' @returns serialized - TRUE when format() output is serialized by a hardware lock, FALSE when no lock was free
 
-  startx(RX1, TX1, baudrate, PU_NONE)                            ' use programming port
+  serialized := startx(RX1, TX1, baudrate, PU_NONE)              ' use programming port
 
 
-PUB startDebugShared(baudrate)
+PUB startDebugShared(baudrate) : serialized
 '' Start serial coms using pins already configured by the debug system.
 '' Only initializes data variables and lock - does NOT reconfigure pins.
 '' Use when sharing pin 62/63 with debug output on the programming port.
 ''
 '' @param baudrate - baud rate for serial communication (must match debug baud rate)
+'' @returns serialized - TRUE when format() output is serialized by a hardware lock, FALSE when no lock was free
 
   rxp := RX1
   txp := TX1
@@ -115,18 +118,17 @@ PUB startDebugShared(baudrate)
   if (STOP_BITS == 2)
     byteExtraBits |= $100
 
-  sLock := locknew()                                             ' allocate hardware lock for serial output
-  if sLock < 0                                                   ' none free: LOCKNEW returns bit 31 set, not -1
-    sLock := -1                                                  ' -1 = no lock; output then goes unserialized
+  serialized := takeLock()
 
 
-PUB startx(rxpin, txpin, baudrate, txPullup) | bitperiod, txbitmode, rxbitmode, databits
+PUB startx(rxpin, txpin, baudrate, txPullup) : serialized | bitperiod, txbitmode, rxbitmode, databits
 '' Start simple serial coms on rxpin and txpin at baud
 ''
 '' @param rxpin - receive pin number
 '' @param txpin - transmit pin number
 '' @param baudrate - baud rate for serial communication
 '' @param txPullup - drive option for tx pin (PU_NONE, PU_1K5, PU_3K3, PU_15K)
+'' @returns serialized - TRUE when format() output is serialized by a hardware lock, FALSE when no lock was free
 ' @local bitperiod - calculated bit period
 ' @local txbitmode - smart pin TX bit mode (data bits only; the extra stop bit is added by tx())
 ' @local rxbitmode - smart pin RX bit mode (data bits only)
@@ -167,9 +169,31 @@ PUB startx(rxpin, txpin, baudrate, txPullup) | bitperiod, txbitmode, rxbitmode, 
   wxpin(rxp, rxbitmode)
   pinl(rxp)
 
-  sLock := locknew()                                             ' allocate hardware lock for serial output
-  if sLock < 0                                                   ' none free: LOCKNEW returns bit 31 set, not -1
-    sLock := -1                                                  ' -1 = no lock; output then goes unserialized
+  serialized := takeLock()
+
+
+PUB stop()
+'' End one start(), startx() or startDebugShared().
+'' This object is shared by every object that declares it, so the hardware lock is returned only
+'' when every start has been matched by a stop(). Pins are left as the start left them.
+'' A stop() with no start outstanding does nothing.
+''
+'' *** DO NOT CALL THE STOP THAT ENDS THE LAST START WHILE ANOTHER COG MAY BE INSIDE format() OR
+'' ANY fstr*() CALL. *** That stop returns the hardware lock, and a cog that is inside format() has
+'' taken it and will release it afterwards: the lock would be given back under the cog that holds
+'' it, and its lockrel would then release a lock that may have been handed to another object.
+'' format() reads the lock once at entry so it never mixes two locks, but it cannot hold the lock
+'' open against a stop(); the caller must have every cog's output finished first. No code change
+'' makes this safe without making stop() wait on a cog that may never return, so it is a rule.
+
+  if users == 0
+    return
+
+  users--
+  if users == 0 and sLock <> -1
+    lockret(sLock)                                               ' give the hardware lock back
+    sLock := -1                                                  ' format() then runs unserialized until the next start
+
 
 PUB getBaudrate() : baudrate
 '' Return the configured baud rate
@@ -446,7 +470,7 @@ PUB fstr7(p_str, arg1, arg2, arg3, arg4, arg5, arg6, arg7)
   format(p_str, @arg1)
 
 
-PUB format(p_str, p_args) | idx, chr, asc, fld, digits
+PUB format(p_str, p_args) | idx, chr, asc, fld, digits, lockId
 '' Emit formatted string with escape sequences and embedded values
 ''
 '' @param p_str - pointer to the format control string
@@ -456,10 +480,12 @@ PUB format(p_str, p_args) | idx, chr, asc, fld, digits
 ' @local asc - ASCII value for escape sequences
 ' @local fld - field width
 ' @local digits - precision digits
+' @local lockId - the serialization lock as it stood at entry, taken once: sLock can change under a stop() on another cog, and the lock taken here must be the lock released here
 debug("FMT: [", zstr_(p_str), "]")
 
-  if sLock <> -1
-    repeat until locktry(sLock)
+  lockId := sLock                                              ' read sLock once; every lock call below uses this copy
+  if lockId <> -1
+    repeat until locktry(lockId)
 
   idx := 0                                                     ' value index
 
@@ -515,8 +541,8 @@ debug("FMT: [", zstr_(p_str), "]")
     else
       tx(chr)
 
-  if sLock <> -1
-    lockrel(sLock)
+  if lockId <> -1
+    lockrel(lockId)
 
   debug("FMT: done")
 
@@ -720,6 +746,18 @@ PUB memDump(pBytes, lenBytes, pMessage) | rowCount, pCurrByte, lastRowByteCount,
     if  bytesSoFar < lenBytes
         ' emit last line
         memDumpRow(pCurrByte, lastRowByteCount)
+
+PRI takeLock() : serialized
+' Count this start and make sure the shared hardware lock is held. One lock serves the object
+' for as long as any start is outstanding, so a start while the lock is held allocates nothing.
+' Returns TRUE when a lock is held, FALSE when none was free (output then goes unserialized).
+
+  users++
+  if sLock == -1
+    sLock := locknew()                                           ' allocate hardware lock for serial output
+    if sLock < 0                                                 ' none free: LOCKNEW returns bit 31 set, not -1
+      sLock := -1                                                ' -1 = no lock; output then goes unserialized
+  serialized := sLock <> -1
 
 PRI memDumpRow(pBytes, lenBytes) | bytIndex
 ' Emit a single row of hex dump with address prefix

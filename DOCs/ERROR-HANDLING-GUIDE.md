@@ -88,7 +88,8 @@ failure. Each has a designated second question:
 | `readDirectory()` | `0` — no such entry *or* a failed read | `ERROR()` |
 | `readSectorsRaw()` | returns a **status**, not a count — see below | `lastRawSectorCount()` |
 | `writeSectorsRaw()` | returns a **status**, not a count — see below | `lastRawSectorCount()` |
-| `freeSpace()` | `0` — genuinely full *or* an incomplete scan | `ERROR()` |
+| `freeSpace()` | `0` — genuinely full *or* an incomplete scan (the scan runs only while the driver holds no count) | `ERROR()` |
+| `freeSpaceExact()` | `0` — genuinely full *or* an incomplete scan | `ERROR()` |
 | `eofHandle()` | `TRUE` — at EOF *or* the query failed | `ERROR()` |
 | `isFileContiguous()` | `FALSE` — fragmented *or* the query failed | `ERROR()` |
 | `attemptHighSpeed()` | `FALSE` — card declined *or* could not be asked | `ERROR()` |
@@ -354,7 +355,7 @@ leaves behind:
 | `syncHandle()` | the handle stays dirty; the data is still recoverable |
 | `closeFileHandle()` | the handle stays open and dirty; close it again to retry |
 | `unmount()` / `stop()` | reports the failure; the shutdown still completes, and every handle is released, so data that could not be written is lost |
-| `freeSpace()` | returns 0 rather than a plausible-but-wrong count |
+| `freeSpace()` / `freeSpaceExact()` | a scan that stopped part-way returns 0 rather than a plausible-but-wrong count |
 | `deleteFile()` | the file is left **intact** rather than half-deleted |
 | `rename()` / `moveFile()` | the original is left in place; the file never exists in two directories |
 | `createFileNew()` | the entry names first cluster 0 until the first write allocates one; a first write that cannot allocate leaves it at 0 |
@@ -392,7 +393,7 @@ exposed is the tail, not the whole write.
 | After writes, before any sync or close, and less than 200 ms after the last driver call | The buffered tail is lost. The file shows its **old size** — 0 bytes for a file created this session. Sectors already written are on the card inside the file's cluster chain but beyond the recorded size, so no normal reader sees them |
 | 200 ms or more after the last driver call, when the idle flush has run | Nothing lost, provided the flush **succeeded**. It runs on its own, with no caller to return a failure to — poll `lastFlushError()` |
 | After `syncHandle()` / `sync()` | Nothing lost for the synced handles |
-| After `closeFileHandle()` | The file is complete. Only the FSInfo free-space count may be stale. The next mount finds the volume marked in use (`VF_NOT_CLEAN`) and takes the count as unknown; a `freeSpace()` scan that completes gives the driver the exact count, and the next `sync()` or `unmount()` writes it. The volume stays flagged until fsck repairs it, so each later session mounts with an unknown count until its `freeSpace()` has run |
+| After `closeFileHandle()` | The file is complete. Only the FSInfo free-space count may be stale. The next mount finds the volume marked in use (`VF_NOT_CLEAN`) and takes the count as unknown; a scan that completes (`freeSpaceExact()`, or `freeSpace()` while the count is unknown) gives the driver the exact count, and the next `sync()` or `unmount()` writes it. The volume stays flagged until fsck repairs it, so each later session mounts with an unknown count until a scan has run |
 | After `unmount()` or `stop()` | Nothing lost, provided it returned `SUCCESS`; the card is released and may be removed or swapped. On a failure, the data that could not be written was discarded with its handle |
 | During a sector write | That sector may be partly programmed. No software can prevent this, and the driver has no journal to roll it back |
 
@@ -625,7 +626,10 @@ will ever tell you a background flush failed.
 **Writing records that must all land.** Compare `writeHandle()`'s return against what you
 asked for, not against zero. Check `handleError()` on any shortfall.
 
-**Sizing a write against free space.** `freeSpace()` returns 0 with an error rather than a
+**Sizing a write against free space.** `freeSpace()` answers from the driver's maintained
+count, which is a hint: a FAT write that failed makes it unknown (the next call counts the
+FAT), but it cannot know that another system changed the volume. To be sure of room before filling the card, call `freeSpaceExact()`. When
+either one has to count the FAT and cannot finish, it returns 0 with an error rather than a
 partial count, so treat 0 as "ask why" rather than "the card is full."
 
 **Enumerating a directory.** Check `ERROR()` after the loop — `0` ends the loop for both
