@@ -822,6 +822,22 @@ that starts on a cog id another task left within a second and uses relative path
 `debugClockGapReset()` (`SD_INCLUDE_DEBUG`) are removed, as the interval they bounded no longer
 exists.
 
+**Card deadlines no longer read the counter's upper long.** v1.7.0 timed every card wait with
+`GETMS()`. On a P2 whose worker cog lands in cogs 4-7 with that group of four having missed a
+counter wrap (erratum E3), `GETMS()` runs short and then jumps forward at the group's next wrap,
+which expired a wait that was running at that instant, once per driver start, as a false
+`E_TIMEOUT` from a healthy card. The waits are now differences of the lower long, exact in any
+cog layout. A wait now ends at its stated length exactly, where the old test fired between that
+length and a millisecond after it, so each is up to 1 ms shorter. `getCmdR1Diag()`'s `r1_ms` and
+`debugGetLastBusyMs()` count whole elapsed milliseconds (up to 1 ms below the true time); after a
+forced busy timeout `debugGetLastBusyMs()` reads the ceiling; and in an instrumented build whose
+raised write ceiling exceeds `GETCT_SAFE_SYSCLKS / (clkfreq / 1000)` milliseconds,
+`debugGetLastBusyTicks()` reads -1. *What to change:* nothing, unless a test compares those
+diagnostics to the millisecond. A program that uses `GETMS()` or `GETSEC()` for its own
+deadlines in a cog of a group that may have missed a wrap has the same exposure: time those with
+a `GETCT()` difference (exact for under one wrap, 13.4 s at 320 MHz), as
+`DOCs/P2-HAZARD-REGISTER.md` (TIM-9) says.
+
 ---
 
 ## 22. Free space: `freeSpace()` is instant, `freeSpaceExact()` counts the FAT; a card status fault fails a multi-block write

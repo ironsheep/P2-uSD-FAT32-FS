@@ -999,7 +999,7 @@ SUITES+=(
     "SD_RT_multicog_tests.spin2:120"
     "SD_RT_cogcwd_tests.spin2:120"
     "SD_RT_timestamp_tests.spin2:600"            # ~160 s (8 GB) to ~170 s (64 GB) at 320 MHz, up to ~230 s with the wrap-phase retries: the calendar and session tests (35 s), a hold and a scan of more than one counter wrap (13.4 s) and four date requests behind holds (3 s to 32 s)
-    "SD_RT_clock_start_tests.spin2:600"          # ~160 s (8 GB) to ~170 s (64 GB) at 320 MHz, up to ~250 s with the settle retries: restarts that settle across a rollover (7 to 16 s each, one across a 17 s FAT scan, one across a 17 s hold), the two-wrap per-reading check (30 s), 10 s of silence, 20 wake-latency rounds (~26 s) and the contention rounds
+    "SD_RT_clock_start_tests.spin2:600"          # ~200 s (8 GB) to ~210 s (64 GB) at 320 MHz, up to ~360 s with the settle retries: restarts that settle across a rollover (7 to 16 s each, one across a 17 s FAT scan, one across a 17 s hold), the two-wrap per-reading check (30 s), the deadline test across a real group rollover (30 s, 85 s with its two retries, plus a settle), 10 s of silence, 20 wake-latency rounds (~26 s) and the contention rounds
     "SD_RT_stress_tests.spin2:120"
     "SD_RT_async_tests.spin2:120"
     "SD_RT_session_tests.spin2:240"              # start, stop, the worker's death and the lock pair's return, about 30 tests that stop and restart the worker

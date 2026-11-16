@@ -13,6 +13,24 @@ behave alike, and high-speed mode can be left without stranding the card.
 
 ### Bug Fixes
 
+- **A healthy card could return a spurious `E_TIMEOUT` once per driver start when the worker
+  landed in cogs 4-7.** Every card wait on the worker (the R1 poll, the start-token and
+  data-response waits, the write busy wait, the ACMD41 loop at mount, the register reads) was
+  timed with `GETMS()`, which reads the system counter's upper long. On a P2 a cog group of four
+  that had no running cog at a counter wrap (every 13.4 s at 320 MHz) reads that long short until
+  the group's next wrap, and then it jumps forward in one step (erratum E3). A driver started
+  from a program that left cogs 1-3 busy, more than one wrap after boot, put its worker in the
+  stale group, and a wait that was running at the closing wrap expired at once. Every such wait is
+  now a difference of the counter's lower long, which is exact in any cog layout. The write busy
+  wait, whose ceiling an instrumented build can set up to 30 s, counts whole milliseconds from
+  those differences, so any ceiling is exact. A wait now ends
+  at its stated length exactly, where the millisecond-clock test fired between that length and
+  a millisecond after it, so each is up to 1 ms shorter than before. `cmd_r1_ms`
+  (`getCmdR1Diag()`) and `last_busy_ms` (`debugGetLastBusyMs()`) now count whole elapsed
+  milliseconds from the lower long, up to 1 ms below the true time; after a forced busy timeout
+  `last_busy_ms` reads the ceiling; and in an instrumented build whose raised ceiling exceeds
+  `GETCT_SAFE_SYSCLKS / (clkfreq / 1000)` milliseconds, `last_busy_ticks`
+  (`debugGetLastBusyTicks()`) reads -1.
 - **A card that went busy mid-write and stopped answering was reported as an empty socket.**
   It walked `E_CARD_BUSY` → `E_BAD_RESPONSE` → `E_NO_CARD`, and a user seeing `E_NO_CARD` checks
   the socket while the card is present and needs power removed. `E_CARD_WEDGED` (-11), defined

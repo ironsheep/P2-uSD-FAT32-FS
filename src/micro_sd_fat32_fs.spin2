@@ -623,7 +623,7 @@ CON ' card WARNING flags -- things that are WRONG or DEGRADED about this card
   ' WAITXFI is not reached until the driver gets as far as reading a sector.
   '
   ' *** THE BOUND IS ALL THAT IS NEEDED. *** Every wait ABOVE this one already carries a
-  ' GETMS deadline and already returns a code; bounding the primitive underneath does not
+  ' deadline and already returns a code; bounding the primitive underneath does not
   ' add an error path, it lets the error paths that already exist do their job.
   '
   ' Sizing: the loop is TESTP + a not-taken branch + DJNZ: 2 + 2 + 4 = 8 sysclks a pass (a
@@ -811,7 +811,7 @@ CON ' targeted fault-injection modes [SD_INCLUDE_TEST_HOOKS]
   TF_STICKY            = %100                                                 ' Modifier: keep failing until cleared (default is one-shot)
 
 CON ' test-hook bookkeeping [SD_INCLUDE_TEST_HOOKS]
-  TEST_QUIET_LONGS     = 15                                                ' Longs quietTestHooks() sets aside while the driver reads or writes FAT[1] for itself
+  TEST_QUIET_LONGS     = 16                                               ' Longs quietTestHooks() sets aside while the driver reads or writes FAT[1] for itself
 #endif
 
 CON ' Multi-file handle configuration
@@ -1880,7 +1880,7 @@ DAT  ' ---- Singleton Control ----
 #endif
         ' BUSY-DURATION HIGH-RESOLUTION. One LONG, ZERO bus
         ' time -- a GETCT bracket around the SAME poll loop last_busy_ms already
-        ' watches, at sysclk resolution instead of last_busy_ms's 1ms GETMS floor.
+        ' watches, at sysclk resolution instead of last_busy_ms's whole-millisecond count.
         ' This is the busy onset and busy release timing, supplied driver-side: the driver
         ' already polls busy, so it can time its own poll and needs no capture.
 #ifdef SD_INCLUDE_HEALTH
@@ -2057,7 +2057,7 @@ DAT  ' ---- Singleton Control ----
         ' discriminator read across initCard/readSector/readSectors/writeSector/
         ' writeSectors/probeCmd23/fetchSCR/fetchSDStatus. Renamed off the diag_
         ' prefix on purpose -- do NOT gate it behind DEBUG_MASK or SD_INCLUDE_DEBUG.
-        cmd_r1_ms                               LONG    0                        ' Elapsed ms in last cmd() between command-end and R1-received (-1 if timed out)
+        cmd_r1_ms                               LONG    0                        ' Whole elapsed ms (lower-long counter differences) in last cmd() between command-end and R1-received (-1 if timed out)
 #ifdef SD_INCLUDE_DEBUG
         diag_cmd_r1_polls                       LONG    0                        ' Bytes polled in last cmd() before R1 arrived (or timeout)
         diag_cmd_last_op                        LONG    0                        ' Op code of last cmd() call (for context)
@@ -2151,6 +2151,13 @@ DAT  ' ---- Singleton Control ----
         ' wants the card back releases it. Not set aside by quietTestHooks(): a card that
         ' has gone is gone for the driver's own transfers too.
         test_force_no_answer                    LONG    0                        ' Mode: 0 = the card answers, 1 = no command is answered, 2 = the line is held low ($00 for every R1 and single-block start token)
+        ' The next write busy wait reads busy for this many milliseconds with its ceiling armed,
+        ' so a test can make a deadline span a counter rollover. One-shot; the clocks left to the
+        ' next rollover of the lower long when the hold began are kept for the test to read.
+        ' Set aside by quietTestHooks() with the other transfer-level arming, so the driver's
+        ' own FAT[1] writes never take it.
+        test_busy_hold_ms                       LONG    0                        ' Milliseconds the next busy wait is held (0 = disarmed)
+        test_busy_hold_lead                     LONG    0                        ' Clocks from the start of the last hold to the next rollover of the lower long (0 = no hold yet)
         ' The transfer-level arming above, set aside while the driver reads or writes FAT[1]
         ' for itself (quietTestHooks()), so an armed fault lands on the transfer it was armed
         ' for and the call counters count only the operation's own transfers.
@@ -5857,6 +5864,11 @@ PUB attemptHighSpeed() : bHsActive | status, data
 '' Nothing is written to the card at the unverified speed.
 '' Safe to call - will not break operation on failure (falls back to 25 MHz).
 ''
+'' HEAT AND WEAR ARE NOT CHARACTERIZED. The verification proves data correctness at the high
+'' clock; it says nothing about whether a card sustains it as it warms under continuous traffic,
+'' or about its life. Before shipping a product that calls this, run a sustained workload on the
+'' cards you will ship (see DOCs/SD-CARD-PERFORMANCE.md, Key Observations).
+''
 '' RETURNS AN HONEST BOOLEAN -- TRUE means 50 MHz is active, FALSE means it is not, and
 '' that is all. "The card does not offer high speed" and "the card could not be asked" are
 '' both FALSE here, but they call for completely different responses, so which one it was
@@ -6257,7 +6269,7 @@ PUB getCmdR1Diag() : r1_ms, polls, op
 '' promptly to a command word, or whether it stalls (returning $FF on MISO
 '' for many polls before producing a valid R1 with bit 7 = 0).
 ''
-'' @returns r1_ms - Elapsed ms from R1-polling start to R1-received (-1 if timed out at 1s)
+'' @returns r1_ms - Whole elapsed ms from R1-polling start to R1-received, counted from lower-long counter differences (so up to 1 ms below the true time); -1 if timed out at 1s
 '' @returns polls - Number of byte polls executed before R1 (or timeout)
 '' @returns op    - CMD opcode of the last cmd() call (which command this is for)
 
@@ -6996,7 +7008,12 @@ PUB debugGetLastBusyMs() : ms
 '' asking, so the card's real duration is unknown and strictly greater. Reporting
 '' it as a busy time would be the exact error this instrumentation exists to end.
 ''
-'' @returns ms - duration in milliseconds
+'' It counts whole elapsed milliseconds from lower-long counter differences, so it reads up to
+'' 1 ms below the true time (it was a difference of the millisecond clock, which could read
+'' up to 1 ms either way). After a forced busy timeout (setTestForceBusyTimeout()) it reads
+'' the ceiling, not the real time of the wait.
+''
+'' @returns ms - duration in whole milliseconds
 
   ms := last_busy_ms
 
@@ -7028,7 +7045,8 @@ PUB debugGetLastBusyTimedOut() : timedOut
 PUB debugGetLastBusyTicks() : ticks
 '' DIAGNOSTIC ONLY: sysclks the most recent write busy period lasted.
 ''
-'' Same bracket as debugGetLastBusyMs(), read with GETCT instead of GETMS --
+'' Same bracket as debugGetLastBusyMs(), read as one GETCT difference instead of a
+'' count of whole milliseconds --
 '' sysclk resolution instead of a 1ms floor, for comparing programming times
 '' across cards at sysclk resolution.
 ''
@@ -7040,8 +7058,10 @@ PUB debugGetLastBusyTicks() : ticks
 '' The counter wraps every 2^32 sysclks and this is a signed LONG, so anything
 '' past ~6.7s at 320MHz cannot be reported honestly. debugSetWriteTimeout() invites
 '' exactly that case ("1 s, 5 s, 30 s"), so the reading declines rather than
-'' returning a wrapped value that would look plausible. Use debugGetLastBusyMs()
-'' there -- GETMS is good for 49.7 days.
+'' returning a wrapped value that would look plausible. In an INSTRUMENT build whose
+'' ceiling exceeds GETCT_SAFE_SYSCLKS / (clkfreq / 1000) milliseconds, a period that runs
+'' to the ceiling always reads -1. Use debugGetLastBusyMs()
+'' there -- it is counted in milliseconds and is exact for any ceiling.
 ''
 '' @returns ticks - duration in sysclks (GETCT units), or -1 if not representable
 
@@ -7050,7 +7070,7 @@ PUB debugGetLastBusyTicks() : ticks
 PUB debugGetLastBusyTicksMs() : ms
 '' DIAGNOSTIC ONLY: milliseconds the most recent write busy period lasted,
 '' computed from debugGetLastBusyTicks() via clkfreq -- correct at any system
-'' clock, unlike debugGetLastBusyMs() which is a direct GETMS reading (and
+'' clock, unlike debugGetLastBusyMs() which is a count of whole milliseconds (and
 '' therefore floored to 1ms). Same underlying bracket, reported in the other
 '' unit, derived from the same sysclk count.
 ''
@@ -8076,6 +8096,29 @@ PUB clearTestErrors()
   test_force_streamer_stall := 0
   test_force_busy_timeout := 0
   test_force_no_answer := 0
+  test_busy_hold_ms := 0
+
+PUB setTestBusyHold(ms)
+'' TEST HOOK: the next write busy wait reads busy for ms milliseconds, counted from its first
+'' poll, while its ceiling (WRITE_TIMEOUT_MS) is already running, and then polls the card as
+'' usual. Nothing else is simulated: a ceiling that measures its wait in lower-long clock
+'' differences is not affected by the hold, whatever the counter's upper long does meanwhile.
+'' A test uses it to make that wait span a counter rollover. ms must stay under the ceiling.
+'' One-shot; clearTestErrors() disarms it. testBusyHoldLead() reports where the rollover fell.
+''
+'' @param ms - Milliseconds to hold the next busy wait (0 disarms)
+
+  test_busy_hold_lead := 0
+  test_busy_hold_ms := ms #> 0
+
+PUB testBusyHoldLead() : clocks
+'' TEST HOOK: the clocks from the start of the last busy-wait hold to the next rollover of the
+'' counter's lower long, 0 when no hold has run since setTestBusyHold(). The hold spanned the
+'' rollover when this is less than the hold's length in clocks.
+''
+'' @returns clocks - Clocks to the rollover when the hold began
+
+  clocks := test_busy_hold_lead
 
 PUB setTestForceBusyTimeout(count)
 '' TEST HOOK: make the next `count` busy waits run out at once, as if the card were still
@@ -16650,8 +16693,9 @@ PRI quietTestHooks()
 ' Set aside the test hooks' transfer-level arming while the driver reads or writes FAT[1]
 ' for itself (writeVolumeFlags()), and disarm it. wakeTestHooks() puts it back. The
 ' failure counters (fail the nth read or write) and their call counts, the targeted sector,
-' the forced CRC errors, short clocks, streamer stalls, forced R1s, data responses and
-' CMD13 responses all act on "the next transfer", and a FAT[1] write that a write of the
+' the forced CRC errors, short clocks, streamer stalls, forced R1s, data responses,
+' CMD13 responses, forced busy timeouts and the busy-wait hold all act on "the next
+' transfer", and a FAT[1] write that a write of the
 ' session makes in passing (markVolumeDirty()) must not be that transfer.
 
   test_quiet_save[0] := test_fail_sector
@@ -16669,6 +16713,7 @@ PRI quietTestHooks()
   test_quiet_save[12] := test_force_dresp_skip
   test_quiet_save[13] := test_force_cmd13_count
   test_quiet_save[14] := test_force_busy_timeout
+  test_quiet_save[15] := test_busy_hold_ms
   test_fail_sector := -1
   test_fail_mode := TF_OFF
   test_fail_write_after := 0
@@ -16682,6 +16727,7 @@ PRI quietTestHooks()
   test_force_dresp_skip := 0
   test_force_cmd13_count := 0
   test_force_busy_timeout := 0
+  test_busy_hold_ms := 0
 
 PRI wakeTestHooks()
 ' Put back the arming quietTestHooks() set aside, call counts included, so the FAT[1]
@@ -16702,6 +16748,7 @@ PRI wakeTestHooks()
   test_force_dresp_skip := test_quiet_save[12]
   test_force_cmd13_count := test_quiet_save[13]
   test_force_busy_timeout := test_quiet_save[14]
+  test_busy_hold_ms := test_quiet_save[15]
 #endif
 
 PRI clearCluster(cluster) : status | wr_status
@@ -18120,7 +18167,7 @@ PRI initReplyByte(response) : replyByte
   replyByte := (cmd_r1_ms >= 0) ? (response & $FF) : $FF
 #endif
 
-PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_response, flush_extra, cmd16_msg_ptr, card_holds_miso
+PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_response, flush_extra, cmd16_msg_ptr, card_holds_miso, span
 ' Initialize SD card - performs complete card initialization sequence per SD spec.
 ' Steps: power-on delay, SPI setup, card presence detection, CMD0, CMD8, ACMD41 loop, CMD58.
 '
@@ -18173,7 +18220,7 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
   diag_stall1_miso_z := -1
 #endif
   DEBUG[CH_INIT]("    [initCard] Starting card init...")
-  DEBUG[CH_INIT]("    [initCard] Reference: SPI_SD_Implementation_Reference.md")
+  DEBUG[CH_INIT]("    [initCard] Reference: SD Physical Layer Simplified Spec 9.10, 7.2.1")
 
   ' Reset per-card discovered state so a failed init does not leak the prior
   ' card's properties into the next mount attempt. Each init must redetect
@@ -18522,8 +18569,11 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
     ' Expected R1: 0x00 when ready, 0x01 while initializing
     ' ============================================
     DEBUG[CH_INIT]("    [initCard] Step 6: ACMD41 init loop (arg=", uhex_long(acmd41_arg), ")...")
-    ' GETMS-based deadline, consistent with the other timeout sites
-    timeout := GETMS() + ACMD41_TIMEOUT_SECS * 1000                             '  2 second timeout
+    ' Lower-long deadline: a GETCT() difference is exact in any cog layout, where GETMS() reads
+    ' the upper long, which erratum E3 can leave whole wraps behind. This wait is 2 s, under one
+    ' counter wrap at 320 MHz.
+    timeout := GETCT()                                                          '  the wait's start
+    span := clkfreq / 1000 * ACMD41_TIMEOUT_SECS * 1000                         '  2 second timeout, in clocks
 
     repeat
       resp := cmd(CMD55, 0)                                                     '  APP_CMD prefix
@@ -18545,7 +18595,7 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
         else
           DEBUG[CH_INIT]("    [initCard] ACMD41 unexpected response: ", uhex_(resp))
 
-      if GETMS() - timeout > 0
+      if (GETCT() - timeout) +>= span
         DEBUG[CH_INIT]("    [initCard] FAIL: ACMD41 timeout after 2 seconds")
         DEBUG[CH_INIT]("    [initCard] Last response: ", uhex_(resp))
         bSuccess := false
@@ -18711,7 +18761,7 @@ PRI cmd(op, parm) : response
 
   response := cmdWithCRC(op, parm, calcCommandCRC(op, parm))
 
-PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms, bForged, tail_expired
+PRI cmdWithCRC(op, parm, crc_byte) : response | span, timed_out, r1_start_ct, bForged, tail_expired
 
 ' Send a SPI command using smart pins - sends command byte, argument, and the CRC
 ' byte it is GIVEN. Handles R1, R3, and R7 response formats based on command type.
@@ -18737,9 +18787,9 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms,
 ' @returns response - R1 response, or R3/R7 32-bit value for CMD8/CMD58.
 '                     Returns 0 (false) on R1 timeout; check cmd_r1_ms < 0
 '                     to disambiguate from a clean R1=$00 result.
-' @local timeout - Timeout deadline
+' @local span - The R1 wait (1 s) in clocks
 ' @local timed_out - TRUE if response polling timed out
-' @local r1_start_ms - GETMS() at start of R1 polling loop (for cmd_r1_ms)
+' @local r1_start_ct - GETCT() at start of R1 polling loop (the deadline's start, and cmd_r1_ms's)
 
   ' The chain check, before the clock settles: every card command passes here, so the worker's
   ' readings stay under a counter wrap apart.
@@ -18846,22 +18896,24 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms,
     sp_transfer(crc_byte,8)                                                         '  the CRC-7 this frame is to carry -- cmd() computes it, probeCommandCrc() chooses it
     if op == CMD0
       DEBUG[CH_INIT]("      [cmd] After CMD0 sent, MISO=", udec_(pinr(miso)))
-    ' GETMS-based deadline (a GETCT-based one overflows at low sysclk)
-    r1_start_ms := GETMS()
-    timeout := r1_start_ms + 1000                                                 '  1s timeout
+    ' Lower-long deadline: a GETCT() difference is exact in any cog layout, where GETMS() reads
+    ' the upper long, which erratum E3 can leave whole wraps behind. This wait is at most 1 s,
+    ' under one counter wrap at 320 MHz.
+    r1_start_ct := GETCT()                                                        '  the wait's start
+    span := clkfreq / 1000 * 1000                                                 '  1s timeout, in clocks
     repeat
       response := sp_transfer(-1,8)                                                 '  read 1st byte of reply
 #ifdef SD_INCLUDE_DEBUG
       diag_cmd_r1_polls++
 #endif
       if (response & $80) == 0                                                      '  valid R1 has bit 7 = 0 (SD spec 7.3.2.1)
-        cmd_r1_ms := GETMS() - r1_start_ms
+        cmd_r1_ms := (GETCT() - r1_start_ct) +/ (clkfreq / 1000)                   '  the poll's length in whole milliseconds
 #ifdef SD_WRITE_TRACE
         LONG[trace_rec][WT_R1] := response                                          '  the valid R1, before the CMD8/CMD58 tail can widen `response`; a timeout stores nothing, so the field keeps WT_NONE
 #endif
         quit
-      if GETMS() - timeout > 0                                                      '  check timeout
-        pinh(cs)                                                                    '  CS HIGH = deselected (standard active-LOW)
+      if (GETCT() - r1_start_ct) +>= span                                           '  check timeout
+        pinh(cs)                                                                  '  CS HIGH = deselected (standard active-LOW)
         response := false
         timed_out := true
         cmd_r1_ms := -1                                                        '  marker for timeout
@@ -18962,7 +19014,7 @@ PRI probeInvalidateRange(tag, first_sector, last_sector) : cleared
   invalidateAllCaches()
 #endif
 
-PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count, xfrq, init_phase, p_buf, align_delay, xfi_wait, xfi_late, rxByte, loop_ctr, timeout, p_cache, attempt, inject_fail, resp
+PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count, xfrq, init_phase, p_buf, align_delay, xfi_wait, xfi_late, rxByte, loop_ctr, timeout, p_cache, attempt, inject_fail, resp, span
 ' Read a sector into buffer using P2 streamer - hardware DMA for bulk 512-byte transfer.
 ' Reference: flash_loader.spin2 pattern for SPI reads
 '
@@ -18980,7 +19032,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
 ' @local _miso - Local copy of MISO pin
 ' @local rxByte - Received data/token
 ' @local loop_ctr - Token polling counter
-' @local timeout - Timeout deadline
+' @local timeout - GETCT() at the start of the start-token wait
 ' @local stream_mode - Streamer mode word
 ' @local clk_count - Number of clock transitions
 ' @local xfrq - Streamer NCO frequency
@@ -18990,6 +19042,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
 ' @local p_cache - Pointer to cache variable
 ' @local attempt - CRC retry loop counter
 ' @local inject_fail - Targeted fault injection armed for this sector (test hooks only)
+' @local span - The start-token wait in clocks
 
 ' Select buffer and cache based on type
 
@@ -19097,9 +19150,12 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
         quit
 
       ' Wait for start token ($FE) - use sp_transfer_8 for token polling
-      ' GETMS-based deadline (a GETCT-based one overflows at low sysclk).
+      ' Lower-long deadline: a GETCT() difference is exact in any cog layout, where GETMS() reads
+      ' the upper long, which erratum E3 can leave whole wraps behind. This wait is at most 5 s,
+      ' under one counter wrap at 320 MHz.
       ' card_read_timeout_ms already includes 100x safety factor from parseTimeouts.
-      timeout := GETMS() + card_read_timeout_ms                                 ' CSD-based timeout (ms)
+      timeout := GETCT()                                                        ' the wait's start
+      span := clkfreq / 1000 * card_read_timeout_ms                             ' CSD-based timeout (ms), in clocks
       loop_ctr := 0
       repeat
         rxByte := sp_transfer_8($FF)
@@ -19129,7 +19185,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
           pinh(cs)
           status := E_BAD_RESPONSE
           quit
-        if GETMS() - timeout > 0
+        if (GETCT() - timeout) +>= span
 #ifdef SD_INCLUDE_DEBUG
           diag_last_token := rxByte                                               '  card stayed silent ($FF); record it rather than leaving it stale
 #endif
@@ -20833,7 +20889,7 @@ PRI reinitForResend() : status | resp, deadline, acmd41_arg, bReady
 '                   E_NOT_SUPPORTED when checking was on and the card is CW_NO_CMD_CRC;
 '                   E_IO_ERROR when the card refused CMD59(1)
 ' @local resp - The last command's reply
-' @local deadline - ACMD41 deadline (GETMS)
+' @local deadline - ACMD41 deadline (GETCT() start)
 ' @local acmd41_arg - ACMD41's argument: ACMD41_HCS_BIT when CMD8 echoed, else 0
 ' @local bReady - TRUE once ACMD41 completed, so a later failure puts the card back to idle
 '
@@ -20890,7 +20946,11 @@ PRI reinitForResend() : status | resp, deadline, acmd41_arg, bReady
   '    the gaps between frames are far below the 50 ms the spec allows a stopped clock.
   if status == SUCCESS
     status := E_TIMEOUT
-    deadline := GETMS() + ACMD41_TIMEOUT_SECS * 1000
+    ' Lower-long deadline: a GETCT() difference is exact in any cog layout, where GETMS() reads
+    ' the upper long, which erratum E3 can leave whole wraps behind. This wait is 2 s, under one
+    ' counter wrap at 320 MHz. Its length is computed where it is tested, so this deepest method
+    ' of the worker's stack carries no local for it.
+    deadline := GETCT()                                 ' the wait's start
     repeat
       resp := cmd(CMD55, 0)
       if cmd_r1_ms >= 0 AND resp <= R1_IN_IDLE
@@ -20899,7 +20959,7 @@ PRI reinitForResend() : status | resp, deadline, acmd41_arg, bReady
           status := SUCCESS
           bReady := TRUE
           quit
-      if GETMS() - deadline > 0
+      if (GETCT() - deadline) +>= clkfreq / 1000 * ACMD41_TIMEOUT_SECS * 1000
         quit
 
   ' 5. CMD58: the OCR's CCS bit must give the addressing the driver already uses (hcs). A card
@@ -21582,21 +21642,25 @@ PRI cmd25FailStatus() : status
     other: status := E_IO_ERROR                                                 ' short count with no recorded path -- still a failure
 #endif
 
-PRI waitDataToken() : status | timeout, resp
+PRI waitDataToken() : status | timeout, resp, span
 ' Wait for data start token ($FE) - polls for data token before sector data.
 ' Error tokens: $01-$0F indicate read errors.
 ' Timeout: Uses card_read_timeout_ms from CSD (minimum 100ms, with 10x safety factor)
 '
 ' @returns status - 0 on success (got $FE), negative error code on timeout or error token
-' @local timeout - Timeout deadline
+' @local timeout - GETCT() at the start of the wait
 ' @local resp - Received byte
+' @local span - The wait in clocks
 
-  ' GETMS-based deadline (a GETCT-based one overflows at low sysclk).
+  ' Lower-long deadline: a GETCT() difference is exact in any cog layout, where GETMS() reads
+  ' the upper long, which erratum E3 can leave whole wraps behind. This wait is at most 5 s,
+  ' under one counter wrap at 320 MHz.
   ' card_read_timeout_ms already includes 100x safety factor from parseTimeouts.
   status := E_TIMEOUT                                                           '  default: timeout
   last_cmd18_token := $FF                                                       ' Default: no token received
   last_cmd18_result := 1                                                        ' Default: timeout
-  timeout := GETMS() + card_read_timeout_ms                                     ' CSD-based timeout (ms)
+  timeout := GETCT()                                                            ' the wait's start
+  span := clkfreq / 1000 * card_read_timeout_ms                                 ' CSD-based timeout (ms), in clocks
   repeat
     resp := sp_transfer_8($FF)
     if resp == TOKEN_START_BLOCK                                                ' $FE = data coming
@@ -21612,31 +21676,35 @@ PRI waitDataToken() : status | timeout, resp
       DEBUG[CH_RECOVER]("  [waitDataToken] ERROR token: ", uhex_byte_(resp))
       status := E_BAD_RESPONSE
       quit
-    if GETMS() - timeout > 0
+    if (GETCT() - timeout) +>= span
       DEBUG[CH_RECOVER]("  [waitDataToken] TIMEOUT")
       card_no_answer := TRUE                                                       ' no start token: the card gave no answer
       quit
 
 #ifdef SD_WRITE_TRACE
-PRI waitDataResponse() : response | timeout, resp, wt_i, wt_n
+PRI waitDataResponse() : response | timeout, resp, span, wt_i, wt_n
 #else
-PRI waitDataResponse() : response | timeout, resp
+PRI waitDataResponse() : response | timeout, resp, span
 #endif
 ' Wait for data response token after write - polls for data response after sending a block.
 ' Response format: xxx0sss1 where sss = 010 (accepted), 101 (CRC err), 110 (write err)
 ' Timeout: 100ms
 '
 ' @returns response - Response status on success, negative error code on timeout
-' @local timeout - Timeout deadline
+' @local timeout - GETCT() at the start of the wait
 ' @local resp - Received byte
+' @local span - The wait (100 ms) in clocks
 #ifdef SD_WRITE_TRACE
 ' @local wt_i - Index of the byte being read, 0-based; after the loop, the last byte's index
 ' @local wt_n - Bytes other than $FF kept for the trace so far
 #endif
 
-  ' GETMS-based deadline (a GETCT-based one overflows at low sysclk)
+  ' Lower-long deadline: a GETCT() difference is exact in any cog layout, where GETMS() reads
+  ' the upper long, which erratum E3 can leave whole wraps behind. This wait is 100 ms, under
+  ' one counter wrap at 320 MHz.
   response := E_TIMEOUT                                 '  default: timeout
-  timeout := GETMS() + 100                              ' 100ms timeout
+  timeout := GETCT()                                    ' the wait's start
+  span := clkfreq / 1000 * 100                          ' 100ms timeout, in clocks
   repeat
     resp := sp_transfer_8($FF)
     if resp <> $FF
@@ -21653,7 +21721,7 @@ PRI waitDataResponse() : response | timeout, resp
         response := resp & DATA_RESPONSE_MASK           ' Lower 5 bits
         quit
     ' Not a valid response format, keep polling (might be noise)
-    if GETMS() - timeout > 0
+    if (GETCT() - timeout) +>= span
       DEBUG[CH_RECOVER]("  [waitDataResponse] TIMEOUT")
       card_no_answer := TRUE                                                       ' no data response: the card gave no answer
       quit
@@ -21685,9 +21753,9 @@ PRI waitDataResponse() : response | timeout, resp
 #endif
 
 #ifdef SD_WRITE_TRACE
-PRI waitBusyComplete() : status | timeout, resp, started, polls, started_ct, wt_i
+PRI waitBusyComplete() : status | timeout, resp, waited, polls, started_ct, wt_i
 #else
-PRI waitBusyComplete() : status | timeout, resp, started, polls, started_ct
+PRI waitBusyComplete() : status | timeout, resp, waited, polls, started_ct
 #endif
 ' Wait for card to finish programming - polls until MISO returns $FF (not busy).
 ' Timeout: card_write_timeout_ms, WRITE_TIMEOUT_MS (1000) for every card class.
@@ -21697,24 +21765,25 @@ PRI waitBusyComplete() : status | timeout, resp, started, polls, started_ct
 ' CRITICAL: Must keep clocking and CS LOW during busy period!
 '
 ' @returns status - 0 on success, negative error code on timeout
-' @local timeout - Timeout deadline
+' @local timeout - GETCT() at the last whole millisecond counted
 ' @local resp - Received byte
+' @local waited - Whole milliseconds waited so far, counted from the lower long
 ' @local started_ct - GETCT() bracket onset -- see last_busy_ticks below
 #ifdef SD_WRITE_TRACE
 ' @local wt_i - Bytes read so far
 #endif
 
-  ' GETMS-based deadline (a GETCT-based one overflows at low sysclk
-  ' for SDSC's spec'd long write timeouts up to 30s)
+  ' Lower-long deadline, counted in whole milliseconds: a GETCT() difference is exact in any
+  ' cog layout, where GETMS() reads the upper long, which erratum E3 can leave whole wraps
+  ' behind. Each poll adds the milliseconds that have passed since the last one was counted
+  ' (a poll is at most RX_POLL_LIMIT passes of 8 clocks: 100 ms at 320 MHz, longer at a lower
+  ' clock, 400 ms at 80 MHz, and always far under one counter wrap), so the count, and so any
+  ' ceiling, is exact however long. The ceiling is reached when the count equals it, so it
+  ' fires at the ceiling exactly, up to 1 ms sooner than a deadline read from the
+  ' millisecond clock, which fired between the ceiling and a millisecond after it.
   status := E_TIMEOUT                                                           '  default: timeout
-  started := GETMS()
-#ifdef SD_INCLUDE_INSTRUMENT
-  timeout := started + card_write_timeout_ms                                    ' overridable ceiling (ms)
-#else
-  timeout := started + WRITE_TIMEOUT_MS                                         ' one ceiling for every card class
-#endif
 #ifdef SD_INCLUDE_HEALTH
-  polls := 0                                                                    ' poll count and the GETCT bracket below feed only the HEALTH record
+  polls := 0                                                                   ' poll count and the GETCT bracket below feed only the HEALTH record
   last_busy_timed_out := 0
 #endif
   ' sysclk-resolution bracket around the SAME poll loop
@@ -21736,15 +21805,17 @@ PRI waitBusyComplete() : status | timeout, resp, started, polls, started_ct
   ' entirely plausible. A wrong busy time is worse than none in exactly the
   ' investigation this knob serves.
   '
-  ' So the ticks reading is discarded when last_busy_ms -- GETMS-based, good for
-  ' 49.7 days -- says the interval was longer than GETCT can represent. This is
-  ' the same failure a GETCT-based deadline has (see the GETMS note above), arriving
-  ' on the diagnostic rather than on the deadline: a GETCT deadline PRE-COMPUTED for
-  ' a 30s ceiling overflows. Subtracting after the fact avoids forming the oversized
-  ' quantity, but it does not make an oversized INTERVAL measurable.
+  ' So the ticks reading is discarded when last_busy_ms -- counted in milliseconds from
+  ' the lower long, exact for any ceiling -- says the interval was longer than GETCT can
+  ' represent. A single GETCT difference cannot measure an interval past one wrap, which
+  ' is why the deadline above is a millisecond count and not one pre-computed span of
+  ' clocks: a span for a 30s ceiling overflows 32 bits. Subtracting after the fact avoids
+  ' forming the oversized quantity, but it does not make an oversized INTERVAL measurable.
 #ifdef SD_INCLUDE_HEALTH
   started_ct := GETCT()
 #endif
+  timeout := GETCT()                                                            ' the wait's start
+  waited := 0
   repeat
     resp := sp_transfer_8($FF)
 #ifdef SD_INCLUDE_HEALTH
@@ -21756,16 +21827,34 @@ PRI waitBusyComplete() : status | timeout, resp, started, polls, started_ct
     wt_i++
 #endif
 #ifdef SD_INCLUDE_TEST_HOOKS
+    if test_busy_hold_ms > 0
+      resp := 0                                                                 ' the hook: the card reads busy ...
+      test_busy_hold_lead := 0 - GETCT()                                        ' ... the clocks from here to the lower long's next rollover are kept ...
+      testPause(test_busy_hold_ms)                                              ' ... for this long, the ceiling running, and the wait goes on as usual
+      test_busy_hold_ms := 0
+#endif
+    repeat while (GETCT() - timeout) +>= clkfreq / 1000                         ' whole milliseconds since the last one counted
+      timeout += clkfreq / 1000
+      waited++
+#ifdef SD_INCLUDE_TEST_HOOKS
     if test_force_busy_timeout > 0
       test_force_busy_timeout--
       test_error_count++
       resp := 0                                                                 ' the hook: the card reads busy ...
-      timeout := GETMS() - 1                                                    ' ... and the ceiling is already past, so the real timeout branch below runs
+#ifdef SD_INCLUDE_INSTRUMENT
+      waited #>= card_write_timeout_ms                                          ' ... and the ceiling is already reached, so the real timeout branch below runs
+#else
+      waited #>= WRITE_TIMEOUT_MS                                               ' ... and the ceiling is already reached, so the real timeout branch below runs
+#endif
 #endif
     if resp == $FF                                                              ' Card released MISO = done
       status := 0
       quit
-    if GETMS() - timeout > 0
+#ifdef SD_INCLUDE_INSTRUMENT
+    if waited >= card_write_timeout_ms                                          ' overridable ceiling (ms)
+#else
+    if waited >= WRITE_TIMEOUT_MS                                               ' one ceiling for every card class
+#endif
 #ifdef SD_INCLUDE_HEALTH
       last_busy_timed_out := 1
 #endif
@@ -21795,7 +21884,7 @@ PRI waitBusyComplete() : status | timeout, resp, started, polls, started_ct
   ' not the card's busy time, because we stopped asking. Widening that ceiling
   ' (debugSetWriteTimeout) is how to find out.
 #ifdef SD_INCLUDE_HEALTH
-  last_busy_ms    := GETMS() - started
+  last_busy_ms    := waited
   last_busy_polls := polls
   if last_busy_ms > (GETCT_SAFE_SYSCLKS / (clkfreq / 1000))                     ' longer than GETCT can represent -- see the note above
     last_busy_ticks := -1                                                       '   say so, rather than report a wrapped value that looks plausible
@@ -21860,7 +21949,7 @@ PRI sendStopTransmission() : status | resp, idx, timeout
 ' @returns status - 0 on success, negative error code on error
 ' @local resp - Response byte
 ' @local idx - Capture buffer index
-' @local timeout - Timeout deadline
+' @local timeout - GETCT() at the start of the R1 wait
 
   ' Send the CMD12 frame and its stuff byte. Both arms put the same seven bytes on the wire;
   ' a DEBUG build also keeps the MISO bytes received during them (full-duplex: the card
@@ -21889,8 +21978,11 @@ PRI sendStopTransmission() : status | resp, idx, timeout
   last_cmd12_r1 := -1                                   ' Default: no response
   last_cmd12_busy := 1                                  ' Default: timeout
 
-  ' GETMS-based deadline (a GETCT-based one overflows at low sysclk)
-  timeout := GETMS() + 100                              ' 100ms timeout
+  ' Lower-long deadline: a GETCT() difference is exact in any cog layout, where GETMS() reads
+  ' the upper long, which erratum E3 can leave whole wraps behind. This wait is 100 ms, under
+  ' one counter wrap at 320 MHz. Its length is computed where it is tested, so this method
+  ' carries no local for it.
+  timeout := GETCT()                                    ' the wait's start
   idx := 0
   repeat
     resp := sp_transfer_8($FF)
@@ -21901,7 +21993,7 @@ PRI sendStopTransmission() : status | resp, idx, timeout
       cmd12_capture_len := idx                          ' Bytes received through R1
       last_cmd12_r1 := resp
       quit
-    if GETMS() - timeout > 0
+    if (GETCT() - timeout) +>= clkfreq / 1000 * 100     ' 100ms timeout
       cmd12_capture_len := idx
       DEBUG[CH_RECOVER]("  [sendStopTransmission] TIMEOUT waiting for R1")
       status := E_TIMEOUT
@@ -21981,7 +22073,7 @@ PRI sendCmd13Transaction() : r1, status | idx, resp, timeout
 ' @returns status - STATUS byte (second byte of R2 response), 0 if timeout
 ' @local idx - Capture buffer index
 ' @local resp - Received byte
-' @local timeout - Timeout deadline
+' @local timeout - GETCT() at the start of the R1 wait
 
 ' Initialize capture buffers
 
@@ -22017,8 +22109,11 @@ PRI sendCmd13Transaction() : r1, status | idx, resp, timeout
 #endif
 
   ' Capture raw byte stream and find R1 - skip bytes with bit 7 set (SD spec 7.3.2.1)
-  ' GETMS-based deadline (a GETCT-based one overflows at low sysclk)
-  timeout := GETMS() + 100                              '  100ms timeout
+  ' Lower-long deadline: a GETCT() difference is exact in any cog layout, where GETMS() reads
+  ' the upper long, which erratum E3 can leave whole wraps behind. This wait is 100 ms, under
+  ' one counter wrap at 320 MHz. Its length is computed where it is tested, so this method
+  ' carries no local for it.
+  timeout := GETCT()                                    '  the wait's start
   idx := 0
   r1 := -1
   repeat
@@ -22030,7 +22125,7 @@ PRI sendCmd13Transaction() : r1, status | idx, resp, timeout
       cmd13_capture_len := idx
       r1 := resp
       quit
-    if GETMS() - timeout > 0
+    if (GETCT() - timeout) +>= clkfreq / 1000 * 100     '  100ms timeout
       cmd13_capture_len := idx
       last_cmd13_r1 := $FF
       quit                                              '  r1 stays -1, status stays 0
@@ -22450,7 +22545,7 @@ PRI enableCrcByDefault() | status
   else
     DEBUG[CH_INIT]("    [initCard] Step 13: CRC checking left as the probe ended it (cmd_crc_on=", uhex_byte_(cmd_crc_on), ") -- card not eligible, flags=", uhex_byte_(card_warning_flags))
 
-PRI probeDataCrc() | rxByte, idx, timeout, recv_crc, calc_crc, got_token
+PRI probeDataCrc() | rxByte, idx, timeout, recv_crc, calc_crc, got_token, span
 ' Probe the card's data-block CRC behavior at init time.
 ' Some cards -- older SDSC and counterfeit media especially -- do not compute
 ' a real CRC-16 for the data blocks they return on a read; they transmit a
@@ -22467,22 +22562,27 @@ PRI probeDataCrc() | rxByte, idx, timeout, recv_crc, calc_crc, got_token
 '
 ' @local rxByte - Received byte / start token
 ' @local idx - Data byte loop counter
-' @local timeout - Token-wait deadline (ms)
+' @local timeout - GETCT() at the start of the token wait
 ' @local recv_crc - 16-bit CRC read from the card
 ' @local calc_crc - 16-bit CRC computed over the received data
 ' @local got_token - TRUE once the $FE start token is seen
+' @local span - The token wait in clocks
 
   cmd(CMD17, 0)                                                                 ' READ_SINGLE_BLOCK, sector 0 (return ignored, mirrors readSector)
 
   ' Wait for the $FE start token
+  ' Lower-long deadline: a GETCT() difference is exact in any cog layout, where GETMS() reads
+  ' the upper long, which erratum E3 can leave whole wraps behind. This wait is at most 5 s,
+  ' under one counter wrap at 320 MHz.
   got_token := FALSE
-  timeout := GETMS() + card_read_timeout_ms
+  timeout := GETCT()                                                            ' the wait's start
+  span := clkfreq / 1000 * card_read_timeout_ms                                 ' in clocks
   repeat
     rxByte := sp_transfer_8($FF)
     if rxByte == $FE
       got_token := TRUE
       quit
-    if (rxByte <> $FF AND rxByte <> RX_EXPIRED) OR GETMS() - timeout > 0
+    if (rxByte <> $FF AND rxByte <> RX_EXPIRED) OR (GETCT() - timeout) +>= span
       quit                                                                      ' error token or timeout (an expired receive is neither)
 
   if NOT got_token
@@ -22534,7 +22634,7 @@ PRI probeDataCrc() | rxByte, idx, timeout, recv_crc, calc_crc, got_token
       sec_in_buf := -1                                                          ' NOT validated - force mount to re-read sector 0 through readSector's retry loop
       DEBUG[CH_INIT]("    [probeDataCrc] data CRC MISMATCH recv=", uhex_word_(recv_crc), " calc=", uhex_word_(calc_crc), " (not a dummy value) - sector 0 NOT cached, validation stays ON")
 
-PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc, cand_crc, freq_for_hp, rxByte, timeout, got_token, operating_hp, sample, hp_is_clean, bForceCeilingFail
+PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc, cand_crc, freq_for_hp, rxByte, timeout, got_token, operating_hp, sample, hp_is_clean, bForceCeilingFail, span
 ' Empirically find the highest streamer-read SCK that this card can sustain.
 '
 ' Runs ONLY on cards flagged CW_NO_DATA_CRC by probeDataCrc. Real-CRC cards
@@ -22591,10 +22691,11 @@ PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc,
 ' @local cand_crc - CRC of candidate streamer read
 ' @local freq_for_hp - Frequency that lands applySPISpeed at the target hp
 ' @local rxByte - Received byte during slow read
-' @local timeout - Token-wait deadline
+' @local timeout - GETCT() at the start of the token wait
 ' @local got_token - TRUE once $FE start token is seen
 ' @local operating_hp - The hp at which reads were clean (or -1 if exhausted)
 ' @local bForceCeilingFail - Test builds only: this probe must run and reject every sample
+' @local span - The token wait in clocks
 
   bForceCeilingFail := FALSE
 #ifdef SD_INCLUDE_TEST_HOOKS
@@ -22616,14 +22717,18 @@ PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc,
   ' ---- Step 1: ground truth via byte-by-byte read at 1 MHz SCK ----
   applySPISpeed(1_000_000)
   cmd(CMD17, 0)
+  ' Lower-long deadline: a GETCT() difference is exact in any cog layout, where GETMS() reads
+  ' the upper long, which erratum E3 can leave whole wraps behind. This wait is at most 5 s,
+  ' under one counter wrap at 320 MHz.
   got_token := FALSE
-  timeout := GETMS() + card_read_timeout_ms
+  timeout := GETCT()                                                            ' the wait's start
+  span := clkfreq / 1000 * card_read_timeout_ms                                 ' in clocks
   repeat
     rxByte := sp_transfer_8($FF)
     if rxByte == $FE
       got_token := TRUE
       quit
-    if (rxByte <> $FF AND rxByte <> RX_EXPIRED) OR GETMS() - timeout > 0     ' an expired receive is no byte: keep waiting
+    if (rxByte <> $FF AND rxByte <> RX_EXPIRED) OR (GETCT() - timeout) +>= span     ' an expired receive is no byte: keep waiting
       quit
 
   if NOT got_token
@@ -22933,7 +23038,7 @@ PRI fetchDataRegisterOnce(cmd_num, arg, p_buf, byte_count) : status | timeout, i
 ' @returns status - SUCCESS (0); E_TIMEOUT if no R1 or no data token arrived;
 '                   E_BAD_RESPONSE if the card answered R1 with an error;
 '                   E_CRC_ERROR if the register block's CRC did not validate
-' @local timeout - Timeout deadline
+' @local timeout - GETCT() at the start of the wait in progress
 ' @local idx - Loop counter
 ' @local resp - SPI response byte
 ' @local recv_crc - 16-bit CRC the card sent after the register bytes
@@ -22946,13 +23051,16 @@ PRI fetchDataRegisterOnce(cmd_num, arg, p_buf, byte_count) : status | timeout, i
   sp_transfer_8(calcCommandCRC(cmd_num, arg))           '  CRC-7 of this exact frame
 
   ' Wait for R1 response - skip bytes with bit 7 set (SD spec 7.3.2.1)
-  ' GETMS-based deadlines (GETCT-based ones overflow at low sysclk)
-  timeout := GETMS() + 1000                             '  1s timeout
+  ' Lower-long deadlines: a GETCT() difference is exact in any cog layout, where GETMS() reads
+  ' the upper long, which erratum E3 can leave whole wraps behind. Each wait is 1 s, under one
+  ' counter wrap at 320 MHz. Its length is computed where it is tested, so this method carries
+  ' no local for it.
+  timeout := GETCT()                                    '  the wait's start
   repeat
     resp := sp_transfer_8($FF)
     if (resp & $80) == 0                                '  valid R1 has bit 7 = 0
       quit
-    if GETMS() - timeout > 0
+    if (GETCT() - timeout) +>= clkfreq / 1000 * 1000    '  1s timeout
       quit
 
   if resp <> $00
@@ -22962,12 +23070,12 @@ PRI fetchDataRegisterOnce(cmd_num, arg, p_buf, byte_count) : status | timeout, i
   else
     ' Wait for data token ($FE)
     status := E_TIMEOUT                                 ' Until the token arrives, that is what happened
-    timeout := GETMS() + 1000                           '  1s timeout
+    timeout := GETCT()                                  '  the wait's start
     repeat
       resp := sp_transfer_8($FF)
       if resp == TOKEN_START_BLOCK                      '  $FE = data coming
         quit
-      if GETMS() - timeout > 0
+      if (GETCT() - timeout) +>= clkfreq / 1000 * 1000  '  1s timeout
         quit
 
     if resp == TOKEN_START_BLOCK
@@ -23560,7 +23668,7 @@ PRI fetchSDStatus(p_buf) : status
 
 #ifdef SD_INCLUDE_DEBUG
 
-PRI readSectorSlow(sector, p_buffer) : status | rxByte, idx, timeout
+PRI readSectorSlow(sector, p_buffer) : status | rxByte, idx, timeout, span
 ' DEBUG: Read sector byte-by-byte (no streamer) - for streamer debugging.
 ' This is SLOW (~50x slower than streamer) but helps isolate timing issues.
 '
@@ -23569,17 +23677,21 @@ PRI readSectorSlow(sector, p_buffer) : status | rxByte, idx, timeout
 ' @returns status - 0 on success, negative error code on failure
 ' @local rxByte - Received byte/token
 ' @local idx - Loop counter
-' @local timeout - Timeout deadline
+' @local timeout - GETCT() at the start of the token wait
+' @local span - The token wait in clocks
 
 ' Send CMD17 (READ_SINGLE_BLOCK)
 
   cmd(CMD17, sector << hcs)
 
   ' Wait for start token ($FE)
-  ' GETMS-based deadline (a GETCT-based one overflows at low sysclk).
+  ' Lower-long deadline: a GETCT() difference is exact in any cog layout, where GETMS() reads
+  ' the upper long, which erratum E3 can leave whole wraps behind. This wait is at most 5 s,
+  ' under one counter wrap at 320 MHz.
   ' card_read_timeout_ms already includes 100x safety factor from parseTimeouts.
   status := E_TIMEOUT                                   '  assume failure
-  timeout := GETMS() + card_read_timeout_ms
+  timeout := GETCT()                                    '  the wait's start
+  span := clkfreq / 1000 * card_read_timeout_ms         '  in clocks
   repeat
     rxByte := sp_transfer_8($FF)
     if rxByte == $FE
@@ -23588,7 +23700,7 @@ PRI readSectorSlow(sector, p_buffer) : status | rxByte, idx, timeout
     if rxByte <> $FF AND rxByte <> RX_EXPIRED           '  an expired receive is no byte: keep waiting
       status := E_BAD_RESPONSE
       quit                                              '  error token
-    if GETMS() - timeout > 0
+    if (GETCT() - timeout) +>= span
       quit                                              '  timeout
 
   if status == 0
@@ -23630,7 +23742,7 @@ PRI do_erase_block(start_sector) : status | resp, end_sector, timeout, failed_cm
 ' @returns status - 0 on success, negative error code on timeout/IO error
 ' @local resp - R1 response from card
 ' @local end_sector - Last sector address in the range
-' @local timeout - Timeout deadline
+' @local timeout - GETCT() at the start of the busy wait
 ' @local failed_cmd - CMD number that failed (32, 33, 38, 0=none)
 ' @local failed_r1 - R1 byte captured on fatal-R1 failure
 ' @local failed_msg_ptr - DAT pointer to the captured failure-kind label (0 = no failure)
@@ -23696,14 +23808,16 @@ PRI do_erase_block(start_sector) : status | resp, end_sector, timeout, failed_cm
         ' 7.2.4 says a card deselected while it programs a write releases DataOut
         ' (:27717-27719). Polling the erase with CS low follows that write discipline; the spec
         ' does not state it for an erase.
-        ' GETMS-based deadline (a GETCT-based one overflows at low sysclk)
+        ' Lower-long deadline: a GETCT() difference is exact in any cog layout, where GETMS() reads
+        ' the upper long, which erratum E3 can leave whole wraps behind. This wait is
+        ' WRITE_TIMEOUT_MS (1 s), under one counter wrap at 320 MHz.
         status := E_TIMEOUT
-        timeout := GETMS() + WRITE_TIMEOUT_MS
+        timeout := GETCT()                                                      ' the wait's start
         repeat
           if sp_transfer_8($FF) == $FF
             status := 0
             quit
-          if GETMS() - timeout > 0
+          if (GETCT() - timeout) +>= clkfreq / 1000 * WRITE_TIMEOUT_MS
             failed_cmd := 38
             failed_msg_ptr := @msg_erase_busy
             quit

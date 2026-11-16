@@ -5,8 +5,10 @@
 ''               the starter's and the worker's 64-bit readings, the settle rule and its measured
 ''               shift, the rollover straddle and the per-reading check after settle (all under
 ''               simulated erratum E3), and the idle worker's wake rate, wake latency and absence
-''               of a lost wake-up. The anchor clock, setDate's lag and the stamps are in
-''               SD_RT_timestamp_tests.
+''               of a lost wake-up. It also holds the one test that runs erratum E3 for real,
+''               not simulated: a worker started alone in cogs 4-7 whose group missed a
+''               rollover, with a card busy wait held across the group's closing rollover.
+''               The anchor clock, setDate's lag and the stamps are in SD_RT_timestamp_tests.
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
@@ -21,8 +23,11 @@
 '' average), the settle across a FAT scan and across a hold (one wrap and 3 s, then 3 s each, the
 '' scan up to one more FAT scan of a large card), the larger-reading test (two settles, 20 s on
 '' average), the straddle test (7 s on average), the per-reading check (two wraps, 30 s), the 10 s
-'' of silence, 20 wake-latency rounds of about 1.3 s and the contention rounds. About 160 s on an
-'' 8 GB card and 170 s on a 64 GB card; up to about 250 s with the slowest settles and the settle
+'' of silence, 20 wake-latency rounds of about 1.3 s and the contention rounds, and the deadline
+'' test (up to one wrap to see a rollover with cogs 4-7 stopped, then up to one wrap to the closing
+'' rollover: 30 s on average, 85 s with its two retries, and then the settle of the restarted
+'' session, 7 s on average, up to 16 s). About 200 s on an
+'' 8 GB card and 210 s on a 64 GB card; up to about 360 s with the slowest settles and the settle
 '' retries (a start whose clock had settled before its setDate() is made again, about 2 s each, at
 '' most twice per test). The limit is 600 s.
 ''
@@ -89,6 +94,12 @@ CON
      HOLD_SLACK_MS        = 5_000               ' a hold is collected within its length and this
      SETTLE_EXTRA_MS      = 2_000               ' the clock settles within one counter wrap and this, an idle worker by its straddle
      SETTLE_TRIES         = 3                   ' a start whose clock settled before its setDate() is made again this often
+
+     ' The deadline test: a worker in group 4-7, a busy wait held across the group's closing rollover
+     GROUP_HIGH_FIRST     = 4                   ' the first cog of the group that holds no suite cog
+     DEADLINE_HOLD_MS     = 600                 ' the busy wait reads busy this long, under the 1 s ceiling
+     DEADLINE_LEAD_MS     = 300                 ' ... and is armed when the rollover is this far away, so it falls mid-hold
+     DEADLINE_TRIES       = 3                   ' a run that did not reproduce the stale group, or missed its arming window, is made again this often
 
      ' The sampler: a helper cog that reads getDate() every sp_period ms and records each
      ' reading with its own elapsed count in ms. It never prints.
@@ -262,6 +273,12 @@ PRI runTests() | status
     testLargerReading()
     testStraddle()
     testStaleAfterSettle()
+
+    ' ----------------------------------
+    ' TEST GROUP: a card deadline across the closing rollover of an idle cog group (real silicon)
+    ' ----------------------------------
+    utils.startTestGroup(@"Card deadlines are lower-long differences: a worker in cogs 4-7")
+    testDeadlineAcrossGroupClose()
 
     ' ----------------------------------
     ' TEST GROUP: the idle worker sleeps
@@ -628,6 +645,105 @@ PRI testStaleAfterSettle() | bSettled, baseSecs, staleBefore, staleAfter, nStamp
     utils.showSubTestResults()
     sd.setDate(2026, 3, 15, 14, 30, 0)                  ' restore a mid-range date for anything after us
 
+PRI testDeadlineAcrossGroupClose() | attempt, bParked, parkCog, bUp, bStale, bUnsettled, workerCog, status, hi0, trueHi, handle, written, syncStatus, lead, holdClocks, bSpanned, bSettled, bUpAgain
+' A card deadline on real silicon, with erratum E3 not simulated. Cogs 0-3 are taken (the
+' observer, this suite, a parked cog and the sampler), so the worker starts in cog 4, alone in
+' group 4-7. That group has had no running cog through a rollover of the lower long (the test
+' waits for one with cogs 4-7 stopped), so the worker's upper long reads a wrap behind until the
+' group's next rollover with a cog executing, and then jumps forward one wrap in a single step.
+'
+' Once the session is mounted, the test waits until that closing rollover is about 300 ms away,
+' then arms setTestBusyHold(600) and writes and syncs one byte: the first write's busy wait reads
+' busy for 600 ms, the ceiling (1000 ms) running, so the deadline is armed before the rollover
+' and tested after it. The sync must return SUCCESS.
+'
+' A busy ceiling read with GETMS() sees the jump at the rollover, takes the 13 s for time that
+' did not pass and expires at once, and the sync returns an error.
+'
+' @local attempt - The run being made
+' @local bParked - This cog's neighbour, cog 2, was free and now holds the parked cog
+' @local parkCog - The parked cog's id
+' @local bUp - The worker started and the volume mounted
+' @local bStale - The worker is in cogs 4-7 and its upper long at start was behind this cog's
+' @local bUnsettled - The group's closing rollover was still ahead when the hold was armed
+' @local workerCog - start()'s result
+' @local status - mount()'s result
+' @local hi0 - debugClockBase(): the worker's raw upper long at its start
+' @local trueHi - This cog's upper long
+' @local handle - The test file's handle
+' @local written - writeHandle()'s result
+' @local syncStatus - syncHandle()'s result
+' @local lead - testBusyHoldLead(): clocks from the hold's start to the rollover
+' @local holdClocks - The hold's length in clocks
+' @local bSpanned - The hold began before the rollover and ended after it
+' @local bSettled - The worker's clock reads settled (the closing rollover has passed)
+' @local bUpAgain - The session restarted on the usual cog at the end
+'
+' A run is made again, up to DEADLINE_TRIES times, when its group was not stale, when the closing
+' rollover came before the hold could be armed, or when the hold did not span it.
+
+    utils.startTest(@"A card deadline armed before the closing rollover of an idle cog group and tested after it does not expire early (worker in cogs 4-7, erratum E3 on real silicon)")
+    utils.setCheckCountPerTest(7)
+    holdClocks := clkfreq / 1000 * DEADLINE_HOLD_MS
+    sd.stop()
+    sd.deleteFile(@tsTestFile4)
+    parkCog := -1
+    bParked := utils.cogFreeForLaunch(utils.COG_WORKER, @"parked cog (the worker's usual cog)")
+    if bParked
+        parkCog := cogspin(utils.COG_WORKER, parkedMain(), utils.workerStack(@h0_stack, 1, H0_STACK_LONGS))
+    repeat attempt from 1 to DEADLINE_TRIES
+        bUp := FALSE
+        bStale := FALSE
+        bUnsettled := FALSE
+        bSpanned := FALSE
+        lead := 0
+        written := 0
+        syncStatus := 0
+        sd.stop()
+        sd.deleteFile(@tsTestFile4)
+        waitRollover()                                  ' cogs 4-7 are stopped through a rollover: their group is a wrap behind
+        workerCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        bUp := (workerCog >= 0 AND status == sd.SUCCESS)
+        _, _, hi0, bSettled := sd.debugClockBase()
+        trueHi := upperLong()
+        bStale := (workerCog >= GROUP_HIGH_FIRST AND trueHi <> hi0)
+        if NOT (bUp AND bStale) OR bSettled
+            next                                        ' not stale, or the closing rollover came during the start: again
+        handle := sd.createFileNew(@tsTestFile4)
+        written := sd.writeHandle(handle, @tsContent, 1)
+        syncStatus := sd.syncHandle(handle)             ' the file, its first byte and the session's mark are on the card
+        repeat until (0 - GETCT()) +<= clkfreq / 1000 * DEADLINE_LEAD_MS
+        _, _, _, bSettled := sd.debugClockBase()
+        bUnsettled := NOT bSettled
+        if bUnsettled
+            sd.setTestBusyHold(DEADLINE_HOLD_MS)
+            written := sd.writeHandle(handle, @tsContent, 1)
+            syncStatus := sd.syncHandle(handle)
+            lead := sd.testBusyHoldLead()
+            bSpanned := (lead <> 0 AND lead +< holdClocks)
+        sd.clearTestErrors()
+        sd.closeFileHandle(handle)
+        if bUnsettled AND bSpanned
+            quit                                        ' the hold spanned the closing rollover: judged; otherwise the arming window was missed: again
+    debug("  worker cog ", sdec_(workerCog), ", raw upper long at start ", udec_(hi0), " against ", udec_(trueHi), "; hold began ", udec_(lead), " clocks before the rollover (a hold is ", udec_(holdClocks), " clocks); write ", sdec_(written), ", sync ", sdec_(syncStatus))
+    sd.deleteFile(@tsTestFile4)
+    sd.clearTestErrors()
+    sd.stop()
+    if parkCog >= 0
+        cogstop(parkCog)
+    bUpAgain := startSession()                          ' the next tests find a mounted session, the worker back on its usual cog ...
+    bSettled := waitSettled()                           ' ... settled ...
+    sd.setDate(2026, 3, 15, 14, 30, 0)                  ' ... with a mid-range date for anything after us
+    utils.evaluateSubBool(bUpAgain AND bSettled, @"STAGING: the session is restarted on its usual cog and its clock settled", true)
+    utils.evaluateSubBool(bParked AND workerCog >= GROUP_HIGH_FIRST, @"STAGING: the worker started in cogs 4-7", true)
+    utils.evaluateSubBool(bStale, @"STAGING: the worker's upper long at start was behind the true one (the group missed a rollover)", true)
+    utils.evaluateSubBool(bUnsettled, @"STAGING: the group's closing rollover was still ahead when the hold was armed", true)
+    utils.evaluateSubBool(bSpanned, @"STAGING: the busy wait's hold began before the rollover and ended after it", true)
+    utils.evaluateSubValue(written, @"the byte was written to the handle", 1)
+    utils.evaluateSubValue(syncStatus, @"syncHandle() returns SUCCESS: the busy ceiling did not expire across the rollover", sd.SUCCESS)
+    utils.showSubTestResults()
+
 PRI testWorkerSleeps() | bSettled, handle, w0, w1, wakes, tWrite, wk0, wk1, dtUs, wakes1s, tb, count, bWritten
 ' The idle worker sleeps. After the clock has settled and the last call's flush has run, no
 ' call is made for SLEEP_QUIET_MS: the worker wakes about once a second (WAKES_MIN to
@@ -988,6 +1104,35 @@ PRI startSession() : bOk | workerCog, status
     workerCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     bOk := (workerCog >= 0 AND status == sd.SUCCESS)
+
+PRI waitRollover() | prev, cur
+' Spin until this cog's GETCT() has rolled over, at most one counter wrap. The cogs of group 4-7
+' must be stopped, so the group has no running cog at the rollover this waits for.
+'
+' @local prev - The last reading
+' @local cur - This reading
+
+    prev := GETCT()
+    repeat
+        cur := GETCT()
+        if cur +< prev
+            quit
+        prev := cur
+
+PRI upperLong() : hi
+' This cog's upper long of the 64-bit counter. Cogs 0-3 always have a running cog (the observer
+' and this suite), so it is the true one.
+'
+' @returns hi - The counter's upper 32 bits
+
+    org
+        getct   hi      wc
+    end
+
+PRI parkedMain()
+' Runs on the parked cog: executes for ever, so cog 2 is taken and the worker starts in cogs 4-7.
+
+    repeat
 
 PRI waitSettled() : bSettled | tb, count, clkMs, tbLo, tbHi, hi0, limitMs
 ' Poll debugClockBase() until the worker's clock reads settled, counted in GETCT() slices, for

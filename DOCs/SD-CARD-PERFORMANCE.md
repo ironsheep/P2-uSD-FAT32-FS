@@ -101,6 +101,10 @@ The safest approach is to choose a card already tested in this document. If your
 
 Based on 15 cards benchmarked at both 350 MHz and 250 MHz:
 
+> **The driver's documented maximum system clock is 320 MHz.** These benchmarks were run at 350 MHz
+> and 250 MHz before that maximum was set, and both produce the same 25 MHz SPI clock. At 320 MHz,
+> expect file throughput between the two columns. Do not run the driver above 320 MHz.
+
 - **Top tier (score 88–99):** Four cards score 88 or above — Amazon Basics 64GB, Samsung PRO Endurance 128GB, Lexar PLAY 128GB, and Lexar V30 64GB. These deliver 1,200–1,444 KB/s file reads and 400–774 KB/s file writes.
 - **Mid tier (score 74–81):** Seven cards cluster between 74 and 81 — five SanDisk models, WD Purple, and Gigastone Camera Plus. File reads 990–1,103 KB/s, file writes 293–445 KB/s. Adequate for most embedded workloads.
 - **Bottom tier (score 52–70):** Four cards score below 74 — Samsung EVO Select, SanDisk Industrial, Gigastone High Endurance, and PNY. File writes below 323 KB/s; PNY single-sector writes are 17x slower than the best card.
@@ -376,7 +380,7 @@ Multi-sector operations carry 40% combined weight to reflect real embedded workl
 
   | | Result |
   |---|---|
-  | Clock reached | **43.75 MHz** at 350 MHz sysclk — not 50 MHz. The SPI clock is `sysclk / (2 x hp)`, and no integer divisor lands on 50 |
+  | Clock reached | **40 MHz** at 320 MHz sysclk, the documented maximum — not 50 MHz. The SPI clock is `sysclk / (2 x hp)`, and no integer divisor lands on 50. (The measurements below were taken at 350 MHz sysclk, 43.75 MHz SPI, before the maximum was set at 320 MHz) |
   | Sequential reads | **Up to +47%** — measured on multi-block reads across three cards |
   | Single-sector reads | Little or no gain. Card seek latency dominates, and the bus was never the limit |
   | Writes | **Correct, and no confirmed loss.** Every write verified byte-for-byte at high speed across three cards. **All three measured write regressions have since been withdrawn** — see the correction below. Gains vary by card; do not assume writes benefit, but do not expect a penalty either |
@@ -400,10 +404,17 @@ Multi-sector operations carry 40% combined weight to reflect real embedded workl
 
   **It is opt-in.** `attemptHighSpeed()` is gated behind `SD_INCLUDE_SPEED` and
   the driver does not negotiate high speed on its own; the production speed bound
-  remains 25 MHz. Correctness at 43.75 MHz is established — writes verify clean
-  and the write-path phase pad was measured safe there — so what stands between
-  this and an automatic mode is a product decision about read/write asymmetry,
-  not a safety one.
+  remains 25 MHz. Data correctness at high speed was measured on the cards above:
+  writes verify clean, and the write-path phase pad was measured safe there.
+
+  **What has NOT been measured: heat and long-term wear.** Running a card above the
+  25 MHz SPI baseline under sustained, back-to-back traffic does more work per second,
+  and no one has measured whether a card's behaviour drifts as it warms, or whether
+  its life is shortened. These measurements belong to the card, not the driver, and
+  they have not been made for any card in this library. So before shipping a product
+  that opts in, run your own sustained workload on the cards you will ship, long enough
+  to reach a steady temperature, and check that throughput and error counts hold. If
+  your product does not need the extra read speed, leave high speed off.
 
   `setHighSpeedNegotiation()` chooses how the driver treats high speed for a mount:
   `HS_AUTO` (the default) attempts nothing at mount, `HS_ALWAYS` makes `mount()`
