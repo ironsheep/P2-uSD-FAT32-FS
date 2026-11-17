@@ -668,9 +668,9 @@ So 320 MHz drives a card *slower* than 300 MHz, and a marginal card can fail at 
 340 MHz while reading cleanly at 270 or 320 MHz because its bus is genuinely being
 clocked faster there.
 
-The documented maximum system clock is 320 MHz (Parallax's documented PLL maximum), and
-the driver runs at any system clock that supports the 25 MHz SPI rate, up to that ceiling.
-Tested clean to 340 MHz on two P2 boards; at 350 MHz one of the two boards' hub RAM
+Formal driver support is up to 320 MHz (Parallax's documented PLL maximum): the driver
+runs at any system clock that supports the 25 MHz SPI rate, up to that ceiling. The
+project's internal testing goes up to 340 MHz, tested clean on two P2 boards; at 350 MHz one of the two boards' hub RAM
 returned wrong bits, so 350 MHz is not supported. Where the clock lands exactly on the target there is no rounding
 margin, which is why the dummy-CRC clock probe starts one step slower in that case (see
 *Card Compatibility Handling*).

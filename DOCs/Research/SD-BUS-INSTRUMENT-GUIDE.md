@@ -16,6 +16,15 @@ technique to another socket.
 > measured results belong, is deliberately empty. **No number anywhere in this document is a
 > reading taken with this rig**; the one measured figure quoted (§2.3) is called out as coming
 > from archived captures made with an earlier, one-wire version of the same technique.
+>
+> **Update — 17 November 2026.** The **nearest-neighbour form** (no harness wires: monitor pins routed inside the P2,
+> as the bus recorder `src/regression-tests/isp_bus_monitor.spin2` uses it) is **certified in use**:
+> - `SD_recorder_window_proof` proved it against CS and SCK edges on a known schedule, across ring wraps and
+>   multi-segment sessions, on both regression cards (crossings 119 and 129–132);
+> - crossing 119's capture caused the 8 GB card's half-rate output after a CRC refusal, with the wire decode agreeing
+>   with the driver at every MISO sample point and the second card as the control.
+>
+> The **landed-pad harness** described in Parts 1 and 3 is still uncertified: its gates have not run.
 
 ---
 
