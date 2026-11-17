@@ -1,0 +1,239 @@
+'' =================================================================================================
+''
+''   File....... SD_cogspin_return_probe.spin2
+''   Purpose.... Measure what COGSPIN() returns when its launch takes the last free cog, for a
+''               launch by NEWCOG and for a launch onto a named cog, against the same launches
+''               made with two cogs free.
+''
+''   WHY. A launch onto a named cog that took the last free cog has been seen to return the cog's
+''   id with bit 31 set, so the value reads negative although the cog started. The driver's
+''   start() launches its worker with NEWCOG; whether a NEWCOG launch that takes the last free
+''   cog comes back the same way decides whether a program that left exactly one cog free could
+''   see start() report E_NO_COG while its worker ran. This program loads no driver and needs no
+''   SD card.
+''
+''   WHAT IT DOES. Cog 0 observes; the probe body runs on cog 1. It parks a helper on each of
+''   cogs 2-6, so cog 7 alone is free, and then makes four launches, each of a parked method:
+''     Q1  NEWCOG, with cog 7 the only free cog;
+''     Q2  NEWCOG, with cogs 6 and 7 free (cog 6's helper stopped first): the control;
+''     Q3  onto cog 7 by its id, with cog 7 the only free cog;
+''     Q4  onto cog 6 by its id, with cogs 6 and 7 free: the control.
+''   Each prints the raw return in hex, which cog COGCHK shows running, and whether bit 31 is
+''   set. Every cog it started is stopped before the end.
+''
+''   VERDICTS. The scored tests say only that each measurement was valid (every launch started a
+''   cog, and the cog map was as planned). Which way each answer goes is data: the RESULT lines.
+''
+''   RUN IT.   cd tools && ./run_test.sh ../diagnostic-tests/SD_cogspin_return_probe.spin2 -t 60
+''   About 5 s.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' Per-cog debug-INTERRUPT enable: the observer (cog 0) and the probe body (cog 1) print.
+     DEBUG_COGS      = %0000_0011
+
+     SUITE_STACK_LONGS  = 1024
+     PARK_STACK_LONGS   = 32                    ' a parked helper only waits
+
+     FIRST_HELPER_COG   = 2
+     LAST_HELPER_COG    = 6
+     LAST_COG           = 7
+     HELPER_COUNT       = LAST_HELPER_COG - FIRST_HELPER_COG + 1
+     EXTRA_SLOTS        = 2                     ' stacks for the launches under test
+
+     SETTLE_MS          = 20                    ' a started or stopped cog's state is read this long after
+
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+
+OBJ
+    utils : "isp_rt_utilities"
+
+DAT
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
+' memory, not ours: the sentinel is written one long past the end of the stack.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+    park_stacks     LONG    0[(HELPER_COUNT + EXTRA_SLOTS) * PARK_STACK_LONGS]
+    helper_cog      LONG    -1[HELPER_COUNT]    ' the cog each helper runs on, or -1
+
+PUB go() | suiteCog
+'' Entry point. Cog 0 launches the probe body on cog 1 through the cog-map guard, watches it,
+'' reports, and emits END_SESSION. It starts no driver.
+''
+'' @local suiteCog - The cog the probe body was launched on
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)    ' 0: no driver
+
+    utils.ShowTestEndCounts(0, 0)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody()
+' Runs on the launched cog. Every cog it started is stopped before the done flag is set.
+
+    runProbe()
+    stopHelpers()
+    suite_done := 1
+
+PRI runProbe() | bMap, launchRet, cog
+' The four launches, in order.
+'
+' @local bMap - The cog map was as planned for the launch
+' @local launchRet - COGSPIN()'s raw return
+' @local cog - The cog COGCHK shows the launch started (-1 when none)
+
+    utils.startTestGroup(@"What COGSPIN returns when its launch takes the last free cog")
+
+    ' Q1: NEWCOG, cog 7 the only free cog
+    bMap := parkHelpers() AND onlyFree(LAST_COG)
+    launchRet := cogspin(NEWCOG, park(), stackFor(HELPER_COUNT))
+    cog := startedAmong(LAST_COG, LAST_COG)
+    report(@"Q1 NEWCOG, cog 7 the only free cog", bMap, launchRet, cog)
+    stopCog(cog)
+
+    ' Q2: NEWCOG, cogs 6 and 7 free
+    stopHelper(LAST_HELPER_COG)
+    bMap := onlyFree2(LAST_HELPER_COG, LAST_COG)
+    launchRet := cogspin(NEWCOG, park(), stackFor(HELPER_COUNT))
+    cog := startedAmong(LAST_HELPER_COG, LAST_COG)
+    report(@"Q2 NEWCOG, cogs 6 and 7 free (control)", bMap, launchRet, cog)
+    stopCog(cog)
+
+    ' Q3: onto cog 7 by id, cog 7 the only free cog
+    bMap := parkHelpers() AND onlyFree(LAST_COG)
+    launchRet := cogspin(LAST_COG, park(), stackFor(HELPER_COUNT))
+    cog := startedAmong(LAST_COG, LAST_COG)
+    report(@"Q3 onto cog 7 by id, cog 7 the only free cog", bMap, launchRet, cog)
+    stopCog(cog)
+
+    ' Q4: onto cog 6 by id, cogs 6 and 7 free
+    stopHelper(LAST_HELPER_COG)
+    bMap := onlyFree2(LAST_HELPER_COG, LAST_COG)
+    launchRet := cogspin(LAST_HELPER_COG, park(), stackFor(HELPER_COUNT + 1))
+    cog := startedAmong(LAST_HELPER_COG, LAST_HELPER_COG)
+    report(@"Q4 onto cog 6 by id, cogs 6 and 7 free (control)", bMap, launchRet, cog)
+    stopCog(cog)
+
+PRI report(pWhat, bMap, launchRet, cog)
+' One launch's RESULT line and its validity test.
+'
+' @param pWhat - The launch's name
+' @param bMap - The cog map was as planned
+' @param launchRet - COGSPIN()'s raw return
+' @param cog - The cog the launch started, or -1
+
+    utils.noteValues4(@"  RESULT %s: COGSPIN returned %x; cog started %d; bit 31 set %d", pWhat, launchRet, cog, (launchRet < 0) & 1)
+    utils.startTest(pWhat)
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubBool(bMap, @"STAGING: the cogs free at the launch were the ones planned", true)
+    utils.evaluateSubBool(cog >= 0, @"STAGING: the launch started a cog", true)
+    utils.showSubTestResults()
+
+PRI parkHelpers() : bOk | idx, cogNum
+' Park a helper on every one of cogs 2-6 that is not already running one.
+'
+' @returns bOk - Every helper cog is running
+' @local idx - Helper slot
+' @local cogNum - Its cog
+
+    bOk := true
+    repeat idx from 0 to HELPER_COUNT - 1
+        cogNum := FIRST_HELPER_COG + idx
+        if helper_cog[idx] < 0
+            if utils.cogFreeForLaunch(cogNum, @"parked helper")
+                helper_cog[idx] := utils.launchedOn(cogNum, cogspin(cogNum, park(), stackFor(idx)))
+        if helper_cog[idx] < 0
+            bOk := false
+    waitms(SETTLE_MS)
+
+PRI onlyFree(cogNum) : bOk | idx
+' TRUE when cogNum is the only cog not running.
+'
+' @param cogNum - The cog that should be free
+' @local idx - Cog being read
+
+    bOk := true
+    repeat idx from 0 to LAST_COG
+        if (cogchk(idx) == 0) <> (idx == cogNum)
+            bOk := false
+
+PRI onlyFree2(cogA, cogB) : bOk | idx
+' TRUE when cogA and cogB are the only cogs not running.
+'
+' @param cogA - One cog that should be free
+' @param cogB - The other
+' @local idx - Cog being read
+
+    bOk := true
+    repeat idx from 0 to LAST_COG
+        if (cogchk(idx) == 0) <> (idx == cogA OR idx == cogB)
+            bOk := false
+
+PRI startedAmong(firstCog, lastCog) : cog | idx
+' The lowest cog of firstCog..lastCog running after the launch, or -1. Called right after a
+' launch into a range that was free.
+'
+' @param firstCog - The first cog the launch could take
+' @param lastCog - The last
+' @local idx - Cog being read
+
+    waitms(SETTLE_MS)
+    cog := -1
+    repeat idx from firstCog to lastCog
+        if cog < 0 AND cogchk(idx)
+            cog := idx
+
+PRI stopHelper(cogNum) | idx
+' Stop the helper on cogNum.
+'
+' @param cogNum - Its cog
+' @local idx - Its slot
+
+    idx := cogNum - FIRST_HELPER_COG
+    if helper_cog[idx] >= 0
+        cogstop(helper_cog[idx])
+        helper_cog[idx] := -1
+    waitms(SETTLE_MS)
+
+PRI stopHelpers() | idx
+' Stop every helper still running.
+'
+' @local idx - Helper slot
+
+    repeat idx from 0 to HELPER_COUNT - 1
+        if helper_cog[idx] >= 0
+            cogstop(helper_cog[idx])
+            helper_cog[idx] := -1
+
+PRI stopCog(cog)
+' Stop a cog this program started under test, when there is one.
+'
+' @param cog - The cog, or -1
+
+    if cog >= 0
+        cogstop(cog)
+    waitms(SETTLE_MS)
+
+PRI stackFor(slot) : pStack
+' The parked-cog stack for slot.
+'
+' @param slot - 0 .. HELPER_COUNT + EXTRA_SLOTS - 1
+' @returns pStack - Its hub address
+
+    pStack := @park_stacks[slot * PARK_STACK_LONGS]
+
+PRI park()
+' A parked cog: it waits until it is stopped.
+
+    repeat
+        waitms(1000)
