@@ -180,6 +180,13 @@ DAT
   ' SD spec version string buffer
   sd_spec_str         BYTE    0[8]        ' e.g., "3.x", "4.x", "5.x"
 
+  ' One register as text for the raw display: up to 16 bytes as "$XX " each, zero-ended
+  hex_line            BYTE    0[16 * 4 + 1]
+
+  ' The optional pieces of the designator's second line, each zero-ended and empty when absent
+  app_part            BYTE    0[6]        ' ", A1" or ", A2"
+  oem_part            BYTE    0[14]       ' "  [" + up to 8 OEM characters + "]"
+
   ' Manufacturer lookup table (ID, Name)
   mfr_table     BYTE    $00, "Budget OEM", 0
                 BYTE    $01, "Panasonic", 0
@@ -436,7 +443,7 @@ PRI displayCID() | p_mfr, oid_c1, oid_c2
 
   debug(" ")
   debug("======== CID REGISTER (Card Identification) ========")
-  debug("[USED] = Field used by V3 driver")
+  debug("[USED] = Field used by the driver")
   debug("[INFO] = Informational only")
   debug(" ")
 
@@ -903,17 +910,32 @@ PRI displayRawRegisters()
   debug("======== RAW REGISTER DATA ========")
   debug(" ")
 
-  ' CID (16 bytes)
-  debug("CID: ", uhex_byte_(cid_buf[0]), " ", uhex_byte_(cid_buf[1]), " ", uhex_byte_(cid_buf[2]), " ", uhex_byte_(cid_buf[3]), " ", uhex_byte_(cid_buf[4]), " ", uhex_byte_(cid_buf[5]), " ", uhex_byte_(cid_buf[6]), " ", uhex_byte_(cid_buf[7]), " ", uhex_byte_(cid_buf[8]), " ", uhex_byte_(cid_buf[9]), " ", uhex_byte_(cid_buf[10]), " ", uhex_byte_(cid_buf[11]), " ", uhex_byte_(cid_buf[12]), " ", uhex_byte_(cid_buf[13]), " ", uhex_byte_(cid_buf[14]), " ", uhex_byte_(cid_buf[15]))
-
-  ' CSD (16 bytes)
-  debug("CSD: ", uhex_byte_(csd_buf[0]), " ", uhex_byte_(csd_buf[1]), " ", uhex_byte_(csd_buf[2]), " ", uhex_byte_(csd_buf[3]), " ", uhex_byte_(csd_buf[4]), " ", uhex_byte_(csd_buf[5]), " ", uhex_byte_(csd_buf[6]), " ", uhex_byte_(csd_buf[7]), " ", uhex_byte_(csd_buf[8]), " ", uhex_byte_(csd_buf[9]), " ", uhex_byte_(csd_buf[10]), " ", uhex_byte_(csd_buf[11]), " ", uhex_byte_(csd_buf[12]), " ", uhex_byte_(csd_buf[13]), " ", uhex_byte_(csd_buf[14]), " ", uhex_byte_(csd_buf[15]))
-
-  ' OCR (4 bytes)
+  ' CID (16 bytes), CSD (16 bytes), OCR (4 bytes), SCR (8 bytes)
+  showRegister(@"CID: ", @cid_buf, 16)
+  showRegister(@"CSD: ", @csd_buf, 16)
   debug("OCR: ", uhex_long_(ocr_val))
+  showRegister(@"SCR: ", @scr_buf, 8)
 
-  ' SCR (8 bytes)
-  debug("SCR: ", uhex_byte_(scr_buf[0]), " ", uhex_byte_(scr_buf[1]), " ", uhex_byte_(scr_buf[2]), " ", uhex_byte_(scr_buf[3]), " ", uhex_byte_(scr_buf[4]), " ", uhex_byte_(scr_buf[5]), " ", uhex_byte_(scr_buf[6]), " ", uhex_byte_(scr_buf[7]))
+PRI showRegister(pLabel, pBytes, count) | idx, pDst, val, nib
+' Print one register's bytes on one line, each as "$XX" separated by a space, after its label.
+' The text is built here and printed by one debug() record, which keeps the program's DEBUG data
+' small; the line reads the same as one uhex_byte_ field per byte would print it.
+'
+' @param pLabel - Pointer to the zero-ended label, e.g. "CID: "
+' @param pBytes - Pointer to the register's bytes, most significant first
+' @param count - Number of bytes to print, 1 to 16
+
+  pDst := @hex_line
+  repeat idx from 0 to count - 1
+    val := BYTE[pBytes][idx]
+    BYTE[pDst++] := "$"
+    nib := val >> 4
+    BYTE[pDst++] := nib < 10 ? "0" + nib : "A" + nib - 10
+    nib := val & $0F
+    BYTE[pDst++] := nib < 10 ? "0" + nib : "A" + nib - 10
+    BYTE[pDst++] := " "
+  BYTE[pDst - 1] := 0
+  debug(zstr_(pLabel), zstr_(@hex_line))
 
 ' ============================================================
 ' VBR/FILESYSTEM PARSING AND DISPLAY
@@ -1196,16 +1218,18 @@ PRI displayCardDesignator() | spi_mhz, p_mfr, p_type, p_fs, speedVal
   ' Line 2
   if sdst_valid
     speedVal := decodeSpeedClass(sdst_speed_class)
+    ' One record for the four shapes: the A field appears only when the card reports an
+    ' application performance class, and the OEM name only when the VBR carries one.
+    bytefill(@app_part, 0, 6)
     if sdst_app_perf_class > 0
-      if vbr_oem_name[0] <> 0 and vbr_oem_name[0] <> " "
-        debug("Class ", udec_(speedVal), ", U", udec_(sdst_uhs_grade), ", A", udec_(sdst_app_perf_class), ", V", udec_(sdst_video_class), ", SPI ", udec_(spi_mhz), " MHz  [", zstr_(@vbr_oem_name), "]")
-      else
-        debug("Class ", udec_(speedVal), ", U", udec_(sdst_uhs_grade), ", A", udec_(sdst_app_perf_class), ", V", udec_(sdst_video_class), ", SPI ", udec_(spi_mhz), " MHz")
-    else
-      if vbr_oem_name[0] <> 0 and vbr_oem_name[0] <> " "
-        debug("Class ", udec_(speedVal), ", U", udec_(sdst_uhs_grade), ", V", udec_(sdst_video_class), ", SPI ", udec_(spi_mhz), " MHz  [", zstr_(@vbr_oem_name), "]")
-      else
-        debug("Class ", udec_(speedVal), ", U", udec_(sdst_uhs_grade), ", V", udec_(sdst_video_class), ", SPI ", udec_(spi_mhz), " MHz")
+      bytemove(@app_part, @", A", 3)
+      app_part[3] := "0" + (sdst_app_perf_class // 10)
+    bytefill(@oem_part, 0, 14)
+    if vbr_oem_name[0] <> 0 and vbr_oem_name[0] <> " "
+      bytemove(@oem_part, @"  [", 3)
+      bytemove(@oem_part + 3, @vbr_oem_name, strsize(@vbr_oem_name))
+      oem_part[3 + strsize(@vbr_oem_name)] := "]"
+    debug("Class ", udec_(speedVal), ", U", udec_(sdst_uhs_grade), zstr_(@app_part), ", V", udec_(sdst_video_class), ", SPI ", udec_(spi_mhz), " MHz", zstr_(@oem_part))
   else
     if vbr_oem_name[0] <> 0 and vbr_oem_name[0] <> " "
       debug("SPI ", udec_(spi_mhz), " MHz  [", zstr_(@vbr_oem_name), "]  (ACMD13 unavailable)")
@@ -1285,26 +1309,36 @@ PRI displayDriverUsage()
 ' Display summary of which register fields are used by the driver.
 
   debug(" ")
-  debug("======== V3 DRIVER USAGE SUMMARY ========")
+  ' The legend goes through say(), so its text is an ordinary string in the program and the
+  ' DEBUG data holds one record for all of it.
+  say(@"======== DRIVER USAGE SUMMARY ========")
   debug(" ")
-  debug("Fields marked [USED] are actively used by the driver:")
+  say(@"Fields marked [USED] are actively used by the driver:")
   debug(" ")
-  debug("CID Register:")
-  debug("  - MID: Read for identification only - no effect on SPI speed or any driver behavior")
+  say(@"CID Register:")
+  say(@"  - MID: Read for identification only - no effect on SPI speed or any driver behavior")
   debug(" ")
-  debug("CSD Register:")
-  debug("  - CSD_STRUCTURE: Determines SDSC vs SDHC/SDXC formulas")
-  debug("  - TRAN_SPEED: Calculates maximum SPI clock frequency")
-  debug("  - TAAC/NSAC/R2W_FACTOR: Calculates timeouts (SDSC only)")
-  debug("  - C_SIZE + multipliers: Calculates card capacity")
+  say(@"CSD Register:")
+  say(@"  - CSD_STRUCTURE: Determines SDSC vs SDHC/SDXC formulas")
+  say(@"  - TRAN_SPEED: Calculates maximum SPI clock frequency")
+  say(@"  - TAAC/NSAC/R2W_FACTOR: Calculates timeouts (SDSC only)")
+  say(@"  - C_SIZE + multipliers: Calculates card capacity")
   debug(" ")
-  debug("SCR Register:")
-  debug("  - SD_SPEC: Determines CMD6 (High Speed) support")
+  say(@"SCR Register:")
+  say(@"  - SD_SPEC: Determines CMD6 (High Speed) support")
   debug(" ")
-  debug("OCR Register:")
-  debug("  - CCS bit: CRITICAL - determines addressing mode")
-  debug("    CCS=0: SDSC byte addressing (sector << 9)")
-  debug("    CCS=1: SDHC/SDXC block addressing (sector)")
+  say(@"OCR Register:")
+  say(@"  - CCS bit: CRITICAL - determines addressing mode")
+  say(@"    CCS=0: SDSC byte addressing (sector << 9)")
+  say(@"    CCS=1: SDHC/SDXC block addressing (sector)")
+
+PRI say(pText)
+' Print one line of fixed text. The text is passed by address, so it is held with the program's
+' other strings and only this one debug() record is DEBUG data.
+'
+' @param pText - Pointer to the zero-ended text
+
+  debug(zstr_(pText))
 
 con { license }
 

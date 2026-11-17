@@ -147,7 +147,7 @@ Card initialized successfully.
   SD Status: OK (64 bytes)
 
 ======== CID REGISTER (Card Identification) ========
-[USED] = Field used by V3 driver
+[USED] = Field used by the driver
 [INFO] = Informational only
 
 [USED] MID (Manufacturer ID):     $9F (Shared OEM)
