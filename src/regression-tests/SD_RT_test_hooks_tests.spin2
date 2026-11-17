@@ -43,7 +43,19 @@
 ''      reserved high bits kept, nothing else changed, the cell put back, and the refusals;
 ''  10. debugEraseBlock(): an erase block wholly inside free clusters, seeded at its first and
 ''      last sectors and in each quarter, erased, the card idle on return, and the sectors
-''      around it untouched.
+''      around it untouched;
+''  11. setTestCmd13CaptureOffset(): a raw read's CMD13 with R1 moved to the capture's last
+''      byte, so its STATUS is read from the next byte on the wire, and one byte further, so
+''      the capture holds no R1 at all.
+''
+'' THE CMD13 CAPTURE OFFSET. The CMD13 after a read stores what it receives in an 8-byte
+'' capture, and takes STATUS from the byte after R1 there; when R1 is the capture's last
+'' byte, STATUS is the next byte on the wire instead. A card that answers on the first or
+'' second byte never reaches that branch, so the hook starts the capture later, as if that
+'' many $FF bytes had already arrived. The offset is worked out from where R1 falls on this
+'' card, unarmed, in the same transaction (a raw read of the root's first sector): 8 minus
+'' that position puts R1 in the last byte, and one more puts it past the capture. Both runs
+'' use the card's real R1 and STATUS; nothing extra is clocked.
 ''
 '' THE VOLUME'S LAST CLUSTER. debugFreeLostCluster() on the
 '' volume's last cluster is not tried: the driver counts a cluster free when it frees one, and
@@ -142,6 +154,10 @@ CON
      PRE_BYTES       = 6
      IDLE_BYTE       = $FF
 
+     ' getLastCMD13Capture()'s buffer: the bytes the CMD13 after a read received, R1 among them
+     CMD13_CAP_BYTES = 8
+     R1_START_BIT    = $80                              ' an R1 byte has bit 7 clear (Physical Layer 9.10, 7.3.2.1)
+
      ' The erase block's surroundings: PAD_SECTORS sectors on each side of it, in free clusters,
      ' are seeded and must keep their seed. ERASE_CANDIDATES aligned blocks are tried, from the
      ' top of the volume down.
@@ -223,6 +239,7 @@ DAT { buffers }
     entBuf          BYTE    0[ENTRY_BYTES]
     scrReg          BYTE    0[SCR_BYTES]
     preCap          BYTE    0[8]                            ' getLastCMD13PreCapture() writes 7
+    cmd13Cap        BYTE    0[CMD13_CAP_BYTES]              ' getLastCMD13Capture() writes 8
 
 DAT { names }
 
@@ -353,6 +370,7 @@ PRI runTests() | status
     maxDirEntriesGroup()
     lostClusterGroup()
     eraseGroup()
+    cmd13OffsetGroup()
     cleanup()
 
 PRI oracleReady() : bReady | mask
@@ -1482,11 +1500,12 @@ PRI maxDirEntriesBoundary(thirdClus, spc) | status, handle, handle2, fourthClus,
 
     handle2 := -1
     bGrownEnd := FALSE
-    if bKept AND sd.deleteFile(@hkLastName) == sd.SUCCESS
-        sd.setTestMaxDirEntries(4 * spc * sd.DIR_ENTRIES_PER_SECTOR)
-        handle2 := sd.createFileNew(@hkLastName)
-        closeIfOpen(handle2)
-        bGrownEnd := handle2 >= 0 AND cellLow(0, thirdClus) == fourthClus AND cellLow(1, thirdClus) == fourthClus
+    if bKept                                                ' two ifs: Spin2's AND evaluates both sides, and the delete must not run unless the entry was kept
+        if sd.deleteFile(@hkLastName) == sd.SUCCESS
+            sd.setTestMaxDirEntries(4 * spc * sd.DIR_ENTRIES_PER_SECTOR)
+            handle2 := sd.createFileNew(@hkLastName)
+            closeIfOpen(handle2)
+            bGrownEnd := handle2 >= 0 AND cellLow(0, thirdClus) == fourthClus AND cellLow(1, thirdClus) == fourthClus
     utils.evaluateSubBool(bGrownEnd, @"with the limit exactly that size, the create into the last slot grows HKFULL into the fourth cluster, linked in both FATs (raw)", TRUE)
     utils.showSubTestResults()
 
@@ -1764,6 +1783,71 @@ PRI eraseAndProbe(blockStart, seedSec, erasedByte) : bErased | status, r2, bIdle
     utils.evaluateSubBool(bIdle, @"the six bytes the card drove during the CMD13 frame are $FF", TRUE)
     utils.evaluateSubValue(readStatus, @"raw read of the seeded sector right after it", sd.SUCCESS)
     utils.evaluateSubBool(bValue, @"every byte is the erased value the SCR names", TRUE)
+    utils.showSubTestResults()
+
+PRI cmd13OffsetGroup() | status, status2, nBase, nArmed, nAfter, bBase, bLeadIdle, bNoR1
+' setTestCmd13CaptureOffset() on the CMD13 that a raw read of the root's first sector sends.
+' An unarmed read first finds where R1 falls in the capture on this card; the offset that puts
+' R1 in the capture's last byte, and the one past it, are worked out from that position. Every
+' read is of the same sector, so each CMD13 follows the same transfer.
+'
+' @local status - An armed raw read's status
+' @local status2 - The status of the read after the arming was spent
+' @local nBase - Bytes captured through R1 by the unarmed read: R1's position in the capture
+' @local nArmed - Bytes captured through R1 by an armed read
+' @local nAfter - Bytes captured through R1 by the read after the arming was spent
+' @local bBase - The unarmed read and its CMD13 are clean, with R1 inside the capture
+' @local bLeadIdle - Every captured byte before the last is $FF
+' @local bNoR1 - Every captured byte is $FF: no R1 is in the capture
+
+    utils.startTestGroup(@"setTestCmd13CaptureOffset()")
+    sd.clearTestErrors()
+    if sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE
+        utils.startTest(@"With the CMD13 capture offset at 8 minus R1's unarmed position, a raw read's CMD13 captures 8 bytes with R1 the last, reads STATUS $00 from the wire after it, and the read succeeds")
+        utils.recordNotRun(@"this card's CMD13 was found unreliable at mount, so a read sends none")
+        utils.startTest(@"With the offset one byte further, R1 lands past the capture: 8 bytes captured and every one $FF, STATUS $00 still read from the wire, the read succeeds, and the next read is unarmed")
+        utils.recordNotRun(@"this card's CMD13 was found unreliable at mount, so a read sends none")
+        return
+
+    status := sd.readSectorRaw(rootSec, @ioBuf)
+    nBase := sd.getLastCMD13Capture(@cmd13Cap)
+    bBase := FALSE
+    if status == sd.SUCCESS AND sd.getLastCMD13() == R2_CLEAN
+        if nBase >= 1 AND nBase <= CMD13_CAP_BYTES
+            bBase := (cmd13Cap[nBase - 1] & R1_START_BIT) == 0
+    utils.noteValue(@"  unarmed: R1 is capture byte %d of 8", nBase)
+    ifnot utils.requireSetup(bBase, @"SETUP: an unarmed raw read of the root's first sector succeeds, and its CMD13 answers R2 $0000 with R1 inside the 8-byte capture")
+        return
+
+    utils.startTest(@"With the CMD13 capture offset at 8 minus R1's unarmed position, a raw read's CMD13 captures 8 bytes with R1 the last, reads STATUS $00 from the wire after it, and the read succeeds")
+    utils.setCheckCountPerTest(5)
+    bytefill(@cmd13Cap, 0, CMD13_CAP_BYTES)
+    sd.setTestCmd13CaptureOffset(CMD13_CAP_BYTES - nBase)
+    status := sd.readSectorRaw(rootSec, @ioBuf)
+    nArmed := sd.getLastCMD13Capture(@cmd13Cap)
+    bLeadIdle := utils.verifyBufferValue(@cmd13Cap, CMD13_CAP_BYTES - 1, IDLE_BYTE)
+    utils.evaluateSubValue(status, @"the raw read", sd.SUCCESS)
+    utils.evaluateSubValue(nArmed, @"bytes captured through R1", CMD13_CAP_BYTES)
+    utils.evaluateSubBool(bLeadIdle, @"the seven bytes before R1 are $FF", TRUE)
+    utils.evaluateSubValueHex(cmd13Cap[CMD13_CAP_BYTES - 1], @"the capture's last byte: a clean R1", $00)
+    utils.evaluateSubValueHex(sd.getLastCMD13(), @"R1 and STATUS, the STATUS read from the wire after the capture", R2_CLEAN)
+    utils.showSubTestResults()
+
+    utils.startTest(@"With the offset one byte further, R1 lands past the capture: 8 bytes captured and every one $FF, STATUS $00 still read from the wire, the read succeeds, and the next read is unarmed")
+    utils.setCheckCountPerTest(6)
+    bytefill(@cmd13Cap, 0, CMD13_CAP_BYTES)
+    sd.setTestCmd13CaptureOffset(CMD13_CAP_BYTES + 1 - nBase)
+    status := sd.readSectorRaw(rootSec, @ioBuf)
+    nArmed := sd.getLastCMD13Capture(@cmd13Cap)
+    bNoR1 := utils.verifyBufferValue(@cmd13Cap, CMD13_CAP_BYTES, IDLE_BYTE)
+    utils.evaluateSubValue(status, @"the raw read", sd.SUCCESS)
+    utils.evaluateSubValue(nArmed, @"bytes captured through R1", CMD13_CAP_BYTES)
+    utils.evaluateSubBool(bNoR1, @"all eight captured bytes are $FF: R1 is not among them", TRUE)
+    utils.evaluateSubValueHex(sd.getLastCMD13(), @"R1 and STATUS, the STATUS read from the wire after R1", R2_CLEAN)
+    status2 := sd.readSectorRaw(rootSec, @ioBuf)
+    nAfter := sd.getLastCMD13Capture(@cmd13Cap)
+    utils.evaluateSubValue(status2, @"the next raw read", sd.SUCCESS)
+    utils.evaluateSubValue(nAfter,@"the next read's CMD13, unarmed: R1 at its own position again", nBase)
     utils.showSubTestResults()
 
 PRI cleanup() | bOk, status, freeEnd, fsStatus

@@ -299,6 +299,11 @@ CALL_PATTERNS = [
     # only place CMD8 and CMD58 are now named. Without this pattern the inventory
     # loses both, and the roster below is the only thing that notices.
     (re.compile(r"(?<![A-Za-z_])readR3R7\(\s*(A?CMD\d+)\s*,\s*([^)]*)\)"), 1, 2, "readR3R7()"),
+    # CMD12 and CMD13 are hand-built frames whose CRC byte is a named constant,
+    # CMD12_CRC and CMD13_CRC. Their argument is 0, sent by the sp_transfer_32(0)
+    # on the line before, so the pattern has no argument group; main() pins that
+    # three-transfer shape.
+    (re.compile(r"(?<![A-Za-z_])sp_transfer_8\(\s*(A?CMD\d+)_CRC\s*\)"), 1, None, "constant-CRC frame"),
 ]
 
 
@@ -329,7 +334,7 @@ def command_inventory(source):
                 name = match.group(op_group)
                 if name not in opcodes:
                     continue
-                arg_text = match.group(arg_group)
+                arg_text = match.group(arg_group) if arg_group else "0"
                 out.append((name, opcodes[name], arg_text.strip(),
                             literal_argument(arg_text, symbols), site))
     return out
@@ -460,9 +465,10 @@ def main():
           not re.search(r"(?<![A-Za-z_])CRC_(A?CMD\d+|NONE)(?![A-Za-z_])",
                         strip_comments(source)),
           "a CRC_CMDnn / CRC_NONE reference survives in code")
-    # The driver shifts a command's CRC byte out in exactly four places. Each is
-    # named here, so adding a fifth without routing it through calcCommandCRC
-    # fails this rather than passing unnoticed.
+    # The driver shifts a computed command CRC byte out in exactly two places. Each
+    # is named here, so adding a third without routing it through calcCommandCRC
+    # fails this rather than passing unnoticed. The two frames that send a constant
+    # byte instead, CMD12 and CMD13, are checked on their own below.
     #
     # THE FIRST ONE'S SHAPE MATTERS. The general
     # frame builder TAKES the byte instead of computing it, because
@@ -473,8 +479,6 @@ def main():
     # assembled, and the byte it carries comes from calcCommandCRC.
     frame_builders = [
         "sp_transfer(crc_byte,8)",
-        "cmd12_pre_capture[5] := sp_transfer_8(calcCommandCRC(CMD12, 0))",
-        "cmd13_pre_capture[5] := sp_transfer_8(calcCommandCRC(CMD13, 0))",
         "sp_transfer_8(calcCommandCRC(cmd_num, arg))"]
     for builder in frame_builders:
         check("frame builder shifts out a routed CRC: %s" % builder.split("(")[0],
@@ -485,14 +489,57 @@ def main():
     expected_calls = sorted([
         "crcByte := calcCommandCRC(op, arg)",
         "response := cmdWithCRC(op, parm, calcCommandCRC(op, parm))",
-        "cmd12_pre_capture[5] := sp_transfer_8(calcCommandCRC(CMD12, 0))",
-        "cmd13_pre_capture[5] := sp_transfer_8(calcCommandCRC(CMD13, 0))",
-        "sp_transfer_8(calcCommandCRC(CMD12, 0))",
-        "sp_transfer_8(calcCommandCRC(CMD13, 0))",
         "resp := cmdWithCRC(CMD16, SECTOR_SIZE, calcCommandCRC(CMD16, SECTOR_SIZE) ^ CRC7_ONE_BIT_ERROR)",
         "sp_transfer_8(calcCommandCRC(cmd_num, arg))"])
     check("exactly the known call sites compute a command CRC",
           calls == expected_calls, "found %d calls: %s" % (len(calls), calls))
+
+    # --- the two constant CRC bytes: CMD12_CRC and CMD13_CRC ----------------
+    # CMD12 and CMD13 are each sent with argument 0 by one hand-built frame on the
+    # per-transfer path, and that frame sends a constant CRC byte rather than
+    # calling calcCommandCRC. A constant is the seam the CON block's comment warns
+    # of, so each is held to three things here: it is the decoder's byte for its
+    # frame (the decoder pinned to $95 for CMD0 and $87 for CMD8 by the published
+    # vectors above), it is the byte the shipped PASM computes for the same frame,
+    # and it is sent only as the last transfer of its own command's frame, so no
+    # builder can send the wrong command's constant.
+    const_crcs = {}
+    for line in source.splitlines():
+        body = line.split("'", 1)[0]
+        match = re.match(r"\s+(A?CMD\d+)_CRC\s*=\s*([$%\w]+)\s*$", body)
+        if match:
+            const_crcs[match.group(1)] = spin_number(match.group(2))
+    check("the constant command CRC bytes are CMD12's and CMD13's, and no others",
+          sorted(const_crcs) == ["CMD12", "CMD13"], "found %s" % sorted(const_crcs))
+    for name, value in sorted(const_crcs.items()):
+        op = opcodes.get(name)
+        want = reference_crc(op, 0) if op is not None else None
+        check("%s_CRC is the decoder's byte for %s with argument 0" % (name, name),
+              want is not None and value == want,
+              "%s_CRC=%02X, decoder says %s" % (name, value,
+                                                "%02X" % want if want is not None else "no opcode"))
+        got = driver_crc(op, 0) if op is not None else None
+        check("%s_CRC is the byte the shipped PASM computes for that frame" % name,
+              got is not None and value == got,
+              "%s_CRC=%02X, calcCommandCRC gives %s" % (name, value,
+                                                       "%02X" % got if got is not None else "no opcode"))
+    code_lines = [l.strip() for l in strip_comments(source).splitlines() if l.strip()]
+    const_uses = 0
+    off_shape = []
+    for idx, line in enumerate(code_lines):
+        match = re.search(r"(?<![A-Za-z_])(A?CMD\d+)_CRC(?![A-Za-z0-9_])", line)
+        if not match or re.match(r"A?CMD\d+_CRC\s*=", line):
+            continue
+        const_uses += 1
+        name = match.group(1)
+        if not (line.endswith("sp_transfer_8(%s_CRC)" % name) and idx >= 2
+                and code_lines[idx - 1].endswith("sp_transfer_32(0)")
+                and code_lines[idx - 2].endswith("sp_transfer_8($40 | %s)" % name)):
+            off_shape.append(line)
+    check("each constant CRC byte is sent only as the last transfer of its own "
+          "command's frame: $40 | op, sp_transfer_32(0), then the constant",
+          const_uses >= 4 and not off_shape,
+          "%d uses; off the frame shape: %s" % (const_uses, off_shape))
     check("cmd() supplies the CRC of the frame it is building",
           "response := cmdWithCRC(op, parm, calcCommandCRC(op, parm))" in source)
     check("there is exactly ONE general frame builder",

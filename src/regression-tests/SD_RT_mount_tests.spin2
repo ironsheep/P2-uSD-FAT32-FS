@@ -846,8 +846,9 @@ PRI structuralCorruptionCases(vbrSec) | result, fsiSec, pLabel, bFsiSaved, bClea
     utils.setCheckCountPerTest(9)
     ' FSInfo LBA parsed from the VBR (WORD at $30, relative to the VBR)
     fsiSec := 0
-    if vbrSec > 0 AND sd.readSectorRaw(vbrSec, @sectorBuffer) == 0
-        fsiSec := vbrSec + utils.rd16(@sectorBuffer, BPB_FSINFO_OFFSET)
+    if vbrSec > 0                               ' two ifs: Spin2's AND evaluates both sides, so no read is made unless the VBR was found
+        if sd.readSectorRaw(vbrSec, @sectorBuffer) == 0
+            fsiSec := vbrSec + utils.rd16(@sectorBuffer, BPB_FSINFO_OFFSET)
     utils.evaluateSubBool(fsiSec > vbrSec, @"FSInfo sector located", true)
 
     ' PRECONDITION -- PLANTED, NOT ASSUMED.
@@ -1832,7 +1833,13 @@ PRI clusterCeilingCase(pTitle, vbrLba, clustersPastCeiling, expectedCode, expect
         status := sd.readSectorRaw(vbrLba, @sectorBuffer)
     if status == sd.SUCCESS
         bPlanted := utils.rd32(@sectorBuffer, BPB_TOTAL_SEC32_OFFSET) == ceilingTotal AND utils.rd32(@sectorBuffer, BPB_SEC_PER_FAT32_OFFSET) == FAT32_LARGEST_FAT AND sectorBuffer[BPB_SEC_PER_CLUS_OFFSET] == 1
-        bPlanted := bPlanted AND sd.readSectorRaw(0, @sectorBuffer) == sd.SUCCESS AND utils.rd32(@sectorBuffer, MBR_PART_SIZE) == ceilingTotal
+        ' The partition entry is read back whether or not the boot sector held, and on purpose:
+        ' the line below prints its size when the plant did not land. Written as its own if,
+        ' because Spin2's AND evaluates both sides and so cannot say whether the read is meant.
+        if sd.readSectorRaw(0, @sectorBuffer) == sd.SUCCESS
+            bPlanted := bPlanted AND utils.rd32(@sectorBuffer, MBR_PART_SIZE) == ceilingTotal
+        else
+            bPlanted := false
     ifnot bPlanted
         showInputs(@"raw-I/O status, partition size read back, total sectors planted", status, utils.rd32(@sectorBuffer, MBR_PART_SIZE), ceilingTotal)
     utils.evaluateSubBool(bPlanted, @"a volume of the ceiling's cluster count planted in the partition entry and the boot sector", true)
@@ -2227,7 +2234,9 @@ PRI spiCeilingFallback() | status, restoreStatus, errCount, hp, expectHz, freqNo
     scratchLba := scratchSector()
     utils.initGuard(@sectorBuffer_guard)
     utils.initGuard(@saveBuffer_guard)
-    bRef := scratchLba > 0 AND sd.readSectorRaw(0, @sectorBuffer) == sd.SUCCESS
+    bRef := FALSE
+    if scratchLba > 0                                   ' two ifs: Spin2's AND evaluates both sides, so no read is made without a scratch sector
+        bRef := sd.readSectorRaw(0, @sectorBuffer) == sd.SUCCESS
     if bRef
         vbrLba := utils.rd32(@sectorBuffer, MBR_START_LBA)
         bRef := sd.readSectorRaw(vbrLba, @saveBuffer) == sd.SUCCESS

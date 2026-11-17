@@ -902,7 +902,10 @@ If CID or CSD reads fail (rare but possible on marginal cards), the driver uses 
    cannot be asked to resend one block, so there is no per-sector retry here the way
    there is in `readSector()` -- the caller retries the range, or falls back to
    single-block reads, which do retry.
-4. Send CMD12 (STOP_TRANSMISSION) to end the transfer
+4. Send CMD12 (STOP_TRANSMISSION) to end the transfer. On this path the last block's
+   CRC is checked after CMD12 has gone out and CS has risen, not before: the card has
+   nothing more to send by then, so the check no longer holds the stop back. The outcome
+   is the one step 3 describes -- a last block that fails is not counted, path 7.
 5. Verify card status with CMD13
 
 #### Stopping a multi-block read: CMD12 and the read-ahead race
@@ -1111,15 +1114,24 @@ before it — `[$40 | op]` and the 32-bit argument — shifted up one place with
 frame's end bit in bit 0. The polynomial is x⁷ + x³ + 1, MSB-first, initial value
 zero, no final inversion.
 
-`calcCommandCRC(op, arg)` computes it, in inline PASM2, and **every frame builder
-in the driver calls it** — `cmd()`, the two hand-built frames in
-`sendStopTransmission()` and the CMD13 capture path, and `fetchDataRegisterOnce()`.
-There is deliberately no table of per-command literals. Half the commands the
-driver issues carry an argument that changes on every call (CMD17, CMD18, CMD23,
-CMD24, CMD25, CMD32, CMD33), so no table could cover them, and those are the
-commands that carry the traffic. A table would save work only on the
-initialization path, where it is not needed, while leaving a seam between the
-table and the frame builders on the path where it is.
+`calcCommandCRC(op, arg)` computes it, in inline PASM2, and **the general frame
+builders call it** — `cmd()` and `fetchDataRegisterOnce()`. There is deliberately
+no table of per-command literals. Half the commands the driver issues carry an
+argument that changes on every call (CMD17, CMD18, CMD23, CMD24, CMD25, CMD32,
+CMD33), so no table could cover them, and those are the commands that carry the
+traffic. A table would save work only on the initialization path, where it is not
+needed, while leaving a seam between the table and the frame builders on the path
+where it is.
+
+The two exceptions are the hand-built frames of CMD12 (`sendStopTransmission()`)
+and CMD13 (`sendCmd13Transaction()`). Each is sent with argument 0, and each runs
+after data transfers — CMD13 after every single-block read and write, CMD12 at the
+end of every multi-block read — so computing the byte there cost about 2,500
+sysclks every time. Each sends a named constant, `CMD12_CRC` (`$61`) and `CMD13_CRC`
+(`$0D`), as the last transfer of its own frame. `tools/test_cmd_crc.py` holds each
+constant to the decoder's byte and to the byte `calcCommandCRC()` computes for the
+same frame, and pins each to its own command's frame, so the seam is checked rather
+than trusted.
 
 That seam is not hypothetical. A driver that sent `CRC_CMD8 = $87` — the correct byte
 for CMD8 with argument `$1AA` and for no other frame — as the CRC byte of every command

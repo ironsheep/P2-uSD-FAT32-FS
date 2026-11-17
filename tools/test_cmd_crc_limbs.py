@@ -69,6 +69,15 @@ MUTATIONS = [
                 .replace("        cmd_crc_probe := CRCP_ODD_REJECT",
                          "        cmd_crc_probe := CRCP_ODD_REJECT\n"
                          "        card_warning_flags &= !CC_CRC_SUPPORTED", 1)),
+
+    ("a constant CRC byte holds another frame's value",
+     "CMD13_CRC is the decoder's byte for CMD13 with argument 0",
+     lambda s: s.replace("CMD13_CRC      = $0D", "CMD13_CRC      = $87", 1)),
+
+    ("a frame sends the other command's constant",
+     "each constant CRC byte is sent only as the last transfer of its own "
+     "command's frame: $40 | op, sp_transfer_32(0), then the constant",
+     lambda s: s.replace("sp_transfer_8(CMD13_CRC)", "sp_transfer_8(CMD12_CRC)", 1)),
 ]
 
 

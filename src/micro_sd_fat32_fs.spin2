@@ -644,7 +644,8 @@ CON ' card WARNING flags -- things that are WRONG or DEGRADED about this card
   ' three thousand times over.
   RX_POLL_LIMIT        = 4_000_000
 
-  ' What sp_transfer_8 returns when no byte arrived inside RX_POLL_LIMIT.
+  ' What sp_transfer_8 returns when no byte arrived inside RX_POLL_LIMIT, and what
+  ' sp_poll_ff returns as its byte when one of its bytes did not.
   '
   ' *** OUTSIDE 0..255 ON PURPOSE, AND NEITHER $FF NOR $00. *** Both in-range candidates
   ' impersonate a real reply somewhere: $00 has bit 7 clear, so every R1 poll would take it
@@ -654,6 +655,18 @@ CON ' card WARNING flags -- things that are WRONG or DEGRADED about this card
   ' is assembled into mismatch -- so every caller keeps waiting or fails, and none succeeds.
   ' Callers that end a wait on "anything but $FF" must exclude it by name.
   RX_EXPIRED           = -1
+
+  ' How many bytes waitDataToken() clocks per sp_poll_ff() call before it reads its deadline.
+  '
+  ' Sized so the deadline is read at least once every 100 us at the slowest SPI clock a
+  ' multi-block read runs at: INIT_SPI_FREQ, the rate a card the SCK ceiling probe could not
+  ' validate is held to. A byte there is 8 clocks of 2.5 us, 20 us, plus up to one half-period
+  ' (1.25 us) before the clock pin's first edge and the loop's few dozen sysclks: under
+  ' 21.5 us. Four bytes are under 86 us. One pass of the Spin2 loop between calls costs about
+  ' what one sp_transfer_8 call costs on the bus, about 1,500 sysclks: 7.5 us at a 200 MHz
+  ' system clock, the lowest that reaches a 25 MHz SPI clock. Under 94 us in all; five bytes
+  ' would not fit. At the production SPI clock the same four bytes take under 2 us.
+  TOKEN_POLL_BATCH     = 4
 
   ' *** THE STALL-SLOT ENCODING: A BARE OPCODE CANNOT SPEAK. ***
   ' Packing the raw opcode with an OR fails for CMD0, whose opcode is 0: packing a CMD0
@@ -813,7 +826,7 @@ CON ' targeted fault-injection modes [SD_INCLUDE_TEST_HOOKS]
   TF_STICKY            = %100                                                 ' Modifier: keep failing until cleared (default is one-shot)
 
 CON ' test-hook bookkeeping [SD_INCLUDE_TEST_HOOKS]
-  TEST_QUIET_LONGS     = 16                                               ' Longs quietTestHooks() sets aside while the driver reads or writes FAT[1] for itself
+  TEST_QUIET_LONGS     = 17                                               ' Longs quietTestHooks() sets aside while the driver reads or writes FAT[1] for itself
 #endif
 
 CON ' Multi-file handle configuration
@@ -1131,17 +1144,27 @@ CON ' Data response token mask
   DATA_RESPONSE_MASK  = $1F
 
 CON ' Command CRC-7
-  ' Every command frame's CRC byte is computed by calcCommandCRC(op, arg). There
-  ' is deliberately NO table of per-command literals here. A literal is only ever
-  ' right for one argument, and the commands that carry most of the traffic -
-  ' CMD17, CMD18, CMD23, CMD24, CMD25, CMD32, CMD33 - carry an LBA that changes
-  ' on every call, so half the table could never exist. A table for only the
-  ' fixed-argument half would sit beside the frame builders and invite them to send
-  ' the wrong command's byte, because nothing forces them to consult it. One
-  ' computation, called from every frame builder, has no such seam.
+  ' Every command frame's CRC byte is computed by calcCommandCRC(op, arg), with two
+  ' exceptions named below. There is deliberately NO general table of per-command
+  ' literals here. A literal is only ever right for one argument, and the commands
+  ' that carry most of the traffic - CMD17, CMD18, CMD23, CMD24, CMD25, CMD32, CMD33 -
+  ' carry an LBA that changes on every call, so half the table could never exist. A
+  ' table for only the fixed-argument half would sit beside the frame builders and
+  ' invite them to send the wrong command's byte, because nothing forces them to
+  ' consult it. One computation, called from every frame builder, has no such seam.
+  '
+  ' THE TWO EXCEPTIONS: CMD12 and CMD13. Each is sent with argument 0 by one hand-built
+  ' frame, and each sits on a path that runs after every data transfer (CMD13 after
+  ' every single-block read and write, CMD12 at the end of every multi-block read), so
+  ' computing the byte there costs the frame about 2,500 sysclks every time. Each
+  ' constant is named after its command and is used only by that command's frame
+  ' builder. Each value is the byte calcCommandCRC(op, 0) produces for that frame:
+  ' $4C 00 00 00 00 gives $61, and $4D 00 00 00 00 gives $0D.
   CRC7_POLY_MSB  = $09                                                        ' x^7 + x^3 + 1, MSB-first, the x^7 term implicit
   CRC7_FRAME_BITS = 40                                                        ' 5 frame bytes: $40|op, then the 32-bit argument
   CRC7_ONE_BIT_ERROR  = $02                                                   ' XOR mask that makes a command CRC DELIBERATELY wrong. One bit, and not bit 0: the frame's end bit stays 1 so the card sees a correctly framed command with a bad CRC, which is the only thing probeCommandCrc() wants it to notice
+  CMD12_CRC      = $61                                                        ' The CRC byte of CMD12 with argument 0: (CRC-7 << 1) | end bit
+  CMD13_CRC      = $0D                                                        ' The CRC byte of CMD13 with argument 0: (CRC-7 << 1) | end bit
 
 CON ' CMD8 / ACMD41 / OCR constants
   CMD8_CHECK_PATTERN  = $000001AA                                             ' VHS=1, pattern=$AA
@@ -1408,7 +1431,7 @@ DAT  ' ---- Singleton Control ----
         last_cmd18_token                        BYTE    0                        ' Last data token or error token from CMD18 waitDataToken()
         last_cmd18_result                       BYTE    0                        ' Last waitDataToken() result: 0=ok, 1=timeout, 2=error token
         last_cmd18_fail                         BYTE    0                        ' Failure path: 0=none, 1=R1 reject, 2=data token, 3=CMD12 incomplete, 4=CMD13, 5=CMD12 tolerated, 6=R1 timeout, 7=data CRC mismatch, 8=past the card's end (RS_FAIL_PAST_CARD_END)
-        last_cmd18_sread                        BYTE    0                        ' sectors_read at end of loop (before CMD12/CMD13)
+        last_cmd18_sread                        BYTE    0                        ' sectors_read once every block's data CRC is checked (the last block's after CMD12 on the CMD12 path), before the CMD12 and CMD13 outcomes are recorded
         last_cmd18_cmd13_err                    LONG    0                        ' checkCardStatus() return from the post-transfer CMD13 (0 = card OK, CSTAT_NOT_CHECKED = no CMD13 was sent, a negative code = the check failed)
         status_unverified                       LONG    0                        ' SU_* bits: the transfer sites whose last status check was skipped (CORE state, read by lastStatusUnverified(); see noteStatusCheck())
 
@@ -2106,6 +2129,7 @@ DAT  ' ---- Singleton Control ----
         test_force_cmd13_r1                     LONG    -1                       ' Substitute the R1 of the post-transfer CMD13 -- sendCmd13Transaction() hand-rolls its wire transaction, so the ordinary R1 hook cannot reach it (-1 = disarmed)
         test_force_cmd13_status                 LONG    0                        ' The STATUS byte to substitute alongside it
         test_force_cmd13_count                  LONG    0                        ' How many more CMD13 transactions to substitute on
+        test_cmd13_capture_offset               LONG    0                        ' The index the next CMD13 starts filling cmd13_capture at, as if that many $FF bytes had already arrived (0 = disarmed; one-shot)
 
         ' GUARD-LIMB HOOKS: substitute a value at the exact point a real
         ' chain-walk defect would have introduced it, so each safety guard's FAILING
@@ -5873,6 +5897,13 @@ PUB setHighSpeedNegotiation(mode) : status
 '' at mount today; an application that must stay on the default clock whatever HS_AUTO
 '' comes to mean sets HS_NEVER, and needs no code edit beyond that one call.
 ''
+'' HEAT AND WEAR ARE NOT CHARACTERIZED. HS_ALWAYS makes every mount attempt high speed
+'' through attemptHighSpeed(), whose verification proves data correctness at the high
+'' clock; it says nothing about whether a card sustains it as it warms under continuous
+'' traffic, or about its life. Before shipping a product that sets HS_ALWAYS, run a
+'' sustained workload on the cards you will ship (see DOCs/SD-CARD-PERFORMANCE.md, Key
+'' Observations).
+''
 '' An accepted mode does not write ERROR(): the code the last command left there stays. A
 '' refused mode stores E_INVALID_PARAM in ERROR().
 ''
@@ -7784,6 +7815,27 @@ PUB debugForceCMD13Response(r1Value, statusValue, count)
   test_force_cmd13_status := statusValue & $FF
   test_force_cmd13_count := count #> 0
 
+PUB setTestCmd13CaptureOffset(offset)
+'' TEST HOOK: the next CMD13 transaction starts filling its capture (getLastCMD13Capture())
+'' at index `offset`, as if `offset` bytes of $FF had already been received. One-shot.
+''
+'' *** NOTHING EXTRA IS CLOCKED, AND NOTHING THE CARD SENDS IS REPLACED. *** Only where the
+'' received bytes are stored moves. The R1 wait, the STATUS read and the result are the
+'' transaction's own, on the card's real bytes.
+''
+'' WHY IT EXISTS. When R1 is the capture's last byte (an NCR gap of seven bytes or more),
+'' STATUS is not in the capture and the transaction reads it as the next byte on the wire.
+'' A card that answers on the first or second byte never reaches that branch. With the
+'' offset set to 8 minus the R1 position a card shows without it, R1 lands in the capture's
+'' last byte, so the branch runs on the card's real R1 and its real STATUS. One more puts R1
+'' past the capture: the capture then holds no R1, and STATUS still comes from the wire.
+''
+'' The capture holds 8 bytes, so the offset is held to 0..8; 0 disarms.
+''
+'' @param offset - the capture index the next CMD13 starts at (0..8; 0 = disarmed)
+
+  test_cmd13_capture_offset := (offset #> 0) <# 8
+
 
 PUB setTestForceShortClock(transitions)
 '' TEST HOOK: withhold `transitions` SCK edges from every streamer burst of the next
@@ -8130,6 +8182,7 @@ PUB clearTestErrors()
   test_force_cmd13_r1 := -1
   test_force_cmd13_status := 0
   test_force_cmd13_count := 0
+  test_cmd13_capture_offset := 0
   test_force_write_sector := -1
   test_force_bad_fat_link := -1
   test_force_cyclic_chain := 0
@@ -16731,8 +16784,8 @@ PRI quietTestHooks()
 ' for itself (writeVolumeFlags()), and disarm it. wakeTestHooks() puts it back. The
 ' failure counters (fail the nth read or write) and their call counts, the targeted sector,
 ' the forced CRC errors, short clocks, streamer stalls, forced R1s, data responses,
-' CMD13 responses, forced busy timeouts and the busy-wait hold all act on "the next
-' transfer", and a FAT[1] write that a write of the
+' CMD13 responses, the CMD13 capture offset, forced busy timeouts and the busy-wait hold
+' all act on "the next transfer", and a FAT[1] write that a write of the
 ' session makes in passing (markVolumeDirty()) must not be that transfer.
 
   test_quiet_save[0] := test_fail_sector
@@ -16751,6 +16804,7 @@ PRI quietTestHooks()
   test_quiet_save[13] := test_force_cmd13_count
   test_quiet_save[14] := test_force_busy_timeout
   test_quiet_save[15] := test_busy_hold_ms
+  test_quiet_save[16] := test_cmd13_capture_offset
   test_fail_sector := -1
   test_fail_mode := TF_OFF
   test_fail_write_after := 0
@@ -16765,6 +16819,7 @@ PRI quietTestHooks()
   test_force_cmd13_count := 0
   test_force_busy_timeout := 0
   test_busy_hold_ms := 0
+  test_cmd13_capture_offset := 0
 
 PRI wakeTestHooks()
 ' Put back the arming quietTestHooks() set aside, call counts included, so the FAT[1]
@@ -16786,6 +16841,7 @@ PRI wakeTestHooks()
   test_force_cmd13_count := test_quiet_save[13]
   test_force_busy_timeout := test_quiet_save[14]
   test_busy_hold_ms := test_quiet_save[15]
+  test_cmd13_capture_offset := test_quiet_save[16]
 #endif
 
 PRI clearCluster(cluster) : status | wr_status
@@ -17880,9 +17936,15 @@ PRI calcCRC16(pData, len) : crc | idx, byteVal
 ' carries no precomputed constant, so there is nothing about it that can be
 ' right at one length and wrong at another.
 '
-' Speed is not a consideration here: the only callers read at most 64 bytes,
-' once each, during card initialization. The sector data path is untouched and
-' still uses the hardware instruction.
+' Its callers are the register reads, through checkRegisterCRC(), and each checks
+' at most 64 bytes (debugCalcCRC16() also calls it, to pin it to a known vector).
+' Most register reads run once, during card initialization, but not all: the SD
+' Status read (readSDStatusRaw()), the CMD6 query and switch in attemptHighSpeed(),
+' and each speed change that re-issues CMD6 while high-speed mode is active also run
+' it after init. The register read keeps CS low while this bit-by-bit loop runs, so
+' a 64-byte block holds the bus, with no clock, for roughly 0.6 ms at a 320 MHz
+' system clock. That cost is confined to those register reads; no sector transfer
+' calls this routine, and the sector data path still uses the hardware instruction.
 '
 ' Reference value, from the SD spec and already cited at the write path: 512
 ' bytes of $FF produce $7FA1.
@@ -18190,6 +18252,233 @@ PRI sp_transfer_32(txLong) : rxLong, bExpired | _sck, _mosi, _miso, tx_data, rx_
       diag_rx_stall_seq |= (diag_rx_calls <# $FF) << ((diag_rx_timeouts - 1) << 3)
       diag_rx_stall_ops |= (RX_SLOT_OCCUPIED | RX_SLOT_IS32 | (diag_cmd_in_flight & $3F)) << ((diag_rx_timeouts - 1) << 3)
 #endif
+#endif
+
+#ifdef SD_INCLUDE_DEBUG
+PRI sp_read_ff(p_dst, count) : got | _sck, _mosi, _miso, tx_data, rx_byte, rx_wait, rx_late, pin_sck_in, pin_sck_z, pin_miso_z
+#else
+PRI sp_read_ff(p_dst, count) : got | _sck, _mosi, _miso, tx_data, rx_byte, rx_wait, rx_late
+#endif
+' Clock `count` bytes of $FF and keep what arrives: count calls of sp_transfer_8($FF) done in
+' one inline-PASM block. Each received byte is stored at p_dst + i, or discarded when p_dst is 0.
+'
+' *** EACH BYTE IS sp_transfer_8($FF)'s SEQUENCE, ON THE SAME PINS IN THE SAME MODES. *** MOSI
+' WXPIN/WYPIN/DRVL, MISO WXPIN/AKPIN/DIRH, WYPIN #16 to SCK, the wait on MISO's IN bounded
+' by RX_POLL_LIMIT, then RDPIN/REV/ZEROX. Only the transmit word is prepared once, because it
+' is the same $FF for every byte.
+'
+' *** BETWEEN BYTES IT WAITS FOR SCK TO FINISH. *** MISO's IN rises at the eighth rising
+' edge, transition 15 of the 16, so one half-period of the clock is still to run when a
+' byte is read. sp_transfer_8 never meets that half-period: the Spin2 between two calls is
+' far longer than it. Inside one PASM loop the next WYPIN #16 could reach SCK while it is
+' still running, at the slow identification clock above all. So before the next byte the
+' loop waits for SCK's IN, which P_TRANSITION raises when its transitions are done and the
+' next WYPIN acknowledges. It is the same bounded TESTP wait as MISO's and only reads the
+' pin. At the production clock the half-period is a few sysclks, shorter than the
+' instructions between the RDPIN and the wait, so the wait normally finds SCK done.
+'
+' *** ON AN EXPIRY IT TEARS DOWN AS sp_transfer_8 DOES, AND STOPS. *** A byte whose receive
+' does not complete inside RX_POLL_LIMIT, or whose SCK does not finish, ends the call: MISO is
+' reset with DIRL and not read, nothing more is clocked, and `got` is short of `count`. A
+' caller treats a short `got` as it treats an RX_EXPIRED from sp_transfer_8. The bytes not
+' received are not written, so a buffer filled with $FF beforehand keeps $FF there, as an
+' expired byte stored from sp_transfer_8 reads.
+'
+' The counters read as they would for the same bytes through sp_transfer_8: each byte
+' clocked, and the expired one, is one call in getRxCallCount(); an expiry is one
+' getRxTimeoutCount() and is recorded in the stall slots as an 8-bit stall.
+'
+' @param p_dst - Hub address the first received byte is stored at, or 0 to discard them all
+' @param count - Bytes to clock (0 or less clocks nothing and returns 0)
+' @returns got - Bytes received, count unless a byte expired
+' @local _sck - Local copy of SCK pin number
+' @local _mosi - Local copy of MOSI pin number
+' @local _miso - Local copy of MISO pin number
+' @local tx_data - The prepared $FF transmit word
+' @local rx_byte - The byte just received
+' @local rx_wait - The bounded wait's remaining passes
+' @local rx_late - 1 when a byte expired
+' @local pin_sck_in - SD_INCLUDE_DEBUG only: SCK IN flag sampled on the expiry path
+' @local pin_sck_z - SD_INCLUDE_DEBUG only: SCK smart-pin Z result sampled on the expiry path
+' @local pin_miso_z - SD_INCLUDE_DEBUG only: MISO smart-pin Z result sampled on the expiry path
+
+  _sck := sck
+  _mosi := mosi
+  _miso := miso
+  ORG
+              MOV       got, #0
+              MOV       rx_late, #0
+              CMPS      count, #1               wc      ' C = nothing to clock
+        if_c  JMP       #.rxexit
+              MOV       tx_data, #$FF                   ' the $FF transmit word, prepared as sp_transfer_8 prepares it
+              SHL       tx_data, #24
+              REV       tx_data
+.nextByte
+              WXPIN     #$27, _mosi                     ' 8 bits, start-stop mode (%1_00111)
+              WYPIN     tx_data, _mosi
+              DRVL      _mosi                           ' Enable TX smart pin
+              WXPIN     #$27, _miso                     ' 8 bits, start-stop mode
+              AKPIN     _miso                           ' Clear any pending IN flag
+              DIRH      _miso                           ' Enable smart pin
+              WYPIN     #16, _sck                       ' 16 transitions = 8 clock cycles
+              NOP
+              MOV       rx_wait, ##RX_POLL_LIMIT
+.waitRx       TESTP     _miso   wz                      ' Z=IN, so Z=1 means receive complete
+        if_z  JMP       #.rxdone
+              DJNZ      rx_wait, #.waitRx               '  bounded by COUNT, as in sp_transfer_8
+.expired
+#ifdef SD_INCLUDE_DEBUG
+              '  The pins, read before the teardown destroys them, as sp_transfer_8 reads them.
+              MOV       pin_sck_in, #0
+              TESTP     _sck    wc                      '  C = SCK IN flag: raised when the transitions complete
+              BITC      pin_sck_in, #0
+              RQPIN     pin_sck_z, _sck                 '  no acknowledge
+              RQPIN     pin_miso_z, _miso               '  no acknowledge
+#endif
+              DIRL      _miso                           '  reset the receiver, and never read it
+              MOV       rx_late, #1
+              JMP       #.rxexit
+.rxdone
+              RDPIN     rx_byte, _miso
+              REV       rx_byte                         ' Reverse for MSB-first
+              ZEROX     rx_byte, #7                     ' Limit to 8 bits
+              CMP       p_dst, #0               wz
+        if_nz WRBYTE    rx_byte, p_dst
+        if_nz ADD       p_dst, #1
+              ADD       got, #1
+              CMP       got, count              wz
+        if_z  JMP       #.rxexit
+              MOV       rx_wait, ##RX_POLL_LIMIT        '  the next byte starts only once SCK has finished this one
+.waitSck      TESTP     _sck    wz                      ' Z=IN, so Z=1 means the 16 transitions are done
+        if_z  JMP       #.nextByte
+              DJNZ      rx_wait, #.waitSck
+              JMP       #.expired
+.rxexit
+  END
+#ifdef SD_INCLUDE_DEBUG
+  diag_rx_calls += got + rx_late                        ' one per byte, the expired one included, as sp_transfer_8 counts
+#endif
+#ifdef SD_INCLUDE_HEALTH
+  if rx_late
+#ifdef SD_INCLUDE_DEBUG
+    noteByteStall(pin_sck_in, pin_sck_z, pin_miso_z)
+#else
+    diag_rx_timeouts++
+#endif
+#endif
+
+#ifdef SD_INCLUDE_DEBUG
+PRI sp_poll_ff(max_bytes) : rx_byte, polled | _sck, _mosi, _miso, tx_data, rx_wait, rx_late, pin_sck_in, pin_sck_z, pin_miso_z
+#else
+PRI sp_poll_ff(max_bytes) : rx_byte, polled | _sck, _mosi, _miso, tx_data, rx_wait, rx_late
+#endif
+' Clock up to `max_bytes` bytes of $FF and stop at the first received byte that is not $FF:
+' a poll of up to max_bytes calls of sp_transfer_8($FF), done in one inline-PASM block.
+'
+' Each byte is sp_transfer_8($FF)'s sequence, with the wait for SCK to finish between bytes
+' and the expiry teardown described at sp_read_ff(). An expired byte ends the call with
+' rx_byte = RX_EXPIRED, which a caller treats as it treats RX_EXPIRED from sp_transfer_8.
+' The counters read as they would for the same bytes through sp_transfer_8.
+'
+' @param max_bytes - The most bytes to clock (0 or less clocks nothing and returns $FF)
+' @returns rx_byte - The first byte that was not $FF; $FF when every byte was; RX_EXPIRED when a byte expired
+' @returns polled - Byte transfers made, the expired one included
+' @local _sck - Local copy of SCK pin number
+' @local _mosi - Local copy of MOSI pin number
+' @local _miso - Local copy of MISO pin number
+' @local tx_data - The prepared $FF transmit word
+' @local rx_wait - The bounded wait's remaining passes
+' @local rx_late - 1 when a byte expired
+' @local pin_sck_in - SD_INCLUDE_DEBUG only: SCK IN flag sampled on the expiry path
+' @local pin_sck_z - SD_INCLUDE_DEBUG only: SCK smart-pin Z result sampled on the expiry path
+' @local pin_miso_z - SD_INCLUDE_DEBUG only: MISO smart-pin Z result sampled on the expiry path
+
+  _sck := sck
+  _mosi := mosi
+  _miso := miso
+  ORG
+              MOV       polled, #0
+              MOV       rx_late, #0
+              MOV       rx_byte, #$FF
+              CMPS      max_bytes, #1           wc      ' C = nothing to clock
+        if_c  JMP       #.rxexit
+              MOV       tx_data, #$FF                   ' the $FF transmit word, prepared as sp_transfer_8 prepares it
+              SHL       tx_data, #24
+              REV       tx_data
+.nextByte
+              WXPIN     #$27, _mosi                     ' 8 bits, start-stop mode (%1_00111)
+              WYPIN     tx_data, _mosi
+              DRVL      _mosi                           ' Enable TX smart pin
+              WXPIN     #$27, _miso                     ' 8 bits, start-stop mode
+              AKPIN     _miso                           ' Clear any pending IN flag
+              DIRH      _miso                           ' Enable smart pin
+              WYPIN     #16, _sck                       ' 16 transitions = 8 clock cycles
+              NOP
+              MOV       rx_wait, ##RX_POLL_LIMIT
+.waitRx       TESTP     _miso   wz                      ' Z=IN, so Z=1 means receive complete
+        if_z  JMP       #.rxdone
+              DJNZ      rx_wait, #.waitRx               '  bounded by COUNT, as in sp_transfer_8
+.expired
+#ifdef SD_INCLUDE_DEBUG
+              '  The pins, read before the teardown destroys them, as sp_transfer_8 reads them.
+              MOV       pin_sck_in, #0
+              TESTP     _sck    wc                      '  C = SCK IN flag: raised when the transitions complete
+              BITC      pin_sck_in, #0
+              RQPIN     pin_sck_z, _sck                 '  no acknowledge
+              RQPIN     pin_miso_z, _miso               '  no acknowledge
+#endif
+              DIRL      _miso                           '  reset the receiver, and never read it
+              MOV       rx_late, #1
+              ADD       polled, #1
+              MOV       rx_byte, ##RX_EXPIRED
+              JMP       #.rxexit
+.rxdone
+              RDPIN     rx_byte, _miso
+              REV       rx_byte                         ' Reverse for MSB-first
+              ZEROX     rx_byte, #7                     ' Limit to 8 bits
+              ADD       polled, #1
+              CMP       rx_byte, #$FF           wz
+        if_nz JMP       #.rxexit                        ' the first byte that is not $FF ends the poll
+              CMP       polled, max_bytes       wz
+        if_z  JMP       #.rxexit
+              MOV       rx_wait, ##RX_POLL_LIMIT        '  the next byte starts only once SCK has finished this one
+.waitSck      TESTP     _sck    wz                      ' Z=IN, so Z=1 means the 16 transitions are done
+        if_z  JMP       #.nextByte
+              DJNZ      rx_wait, #.waitSck
+              JMP       #.expired
+.rxexit
+  END
+#ifdef SD_INCLUDE_DEBUG
+  diag_rx_calls += polled                               ' one per byte, the expired one included, as sp_transfer_8 counts
+#endif
+#ifdef SD_INCLUDE_HEALTH
+  if rx_late
+#ifdef SD_INCLUDE_DEBUG
+    noteByteStall(pin_sck_in, pin_sck_z, pin_miso_z)
+#else
+    diag_rx_timeouts++
+#endif
+#endif
+
+#ifdef SD_INCLUDE_DEBUG
+PRI noteByteStall(sckIn, sckZ, misoZ)
+' Count and record one expired byte of sp_read_ff() or sp_poll_ff() exactly as sp_transfer_8
+' records its own: the timeout count, the stall's ordinal and its slot for the first four (the
+' WIDTH bit clear, as for any 8-bit stall), and the pins for the first stall only. Called only
+' on the expiry path, after diag_rx_calls has counted the expired byte.
+'
+' @param sckIn - SCK IN flag sampled on the expiry path
+' @param sckZ - SCK smart-pin Z result sampled on the expiry path
+' @param misoZ - MISO smart-pin Z result sampled on the expiry path
+
+  diag_rx_timeouts++
+  if diag_rx_timeouts <= 4
+    diag_rx_stall_seq |= (diag_rx_calls <# $FF) << ((diag_rx_timeouts - 1) << 3)
+    diag_rx_stall_ops |= (RX_SLOT_OCCUPIED | (diag_cmd_in_flight & $3F)) << ((diag_rx_timeouts - 1) << 3)
+  if diag_rx_timeouts == 1
+    diag_stall1_sck_in := sckIn
+    diag_stall1_sck_z := sckZ
+    diag_stall1_miso_z := misoZ
 #endif
 
 #ifdef SD_INCLUDE_HEALTH
@@ -19401,8 +19690,8 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
         ' below: a mid-loop `return E_TIMEOUT` would skip that point, so a read that
         ' retried once and then hit a streamer timeout would bank no retry at all. Every
         ' downstream test reads `status`, so the caller-visible outcome is the same as a
-        ' return -- CMD13 is skipped (status <> 0) and the cache tag is not committed
-        ' (status <> 0).
+        ' return: no CMD13 is sent, because the status check below is reached only inside
+        ' its own `if status == 0`, and the cache tag is not committed (status <> 0).
         status := E_TIMEOUT
         quit
 
@@ -19497,8 +19786,14 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
     ' A check the card's CMD13 made unavailable (CSTAT_NOT_CHECKED) is no fault: the sector
     ' arrived and passed its own CRC, so the read stands, and the skip is recorded for
     ' lastStatusUnverified().
-    if status == 0 AND noteStatusCheck(SU_READ_SECTOR, checkCardStatus(@"readSector")) < 0
-      status := E_IO_ERROR
+    '
+    ' *** TWO IFS, NOT ONE `AND`. *** Spin2's AND evaluates both of its sides, so
+    ' `status == 0 AND noteStatusCheck(...)` would send the CMD13 after a failed read too,
+    ' and record a status check for a read that never needed one. Only a read that has
+    ' succeeded so far is checked.
+    if status == 0
+      if noteStatusCheck(SU_READ_SECTOR, checkCardStatus(@"readSector")) < 0
+        status := E_IO_ERROR
 
     ' The ONLY tag commit. Every accept check (CRC or its sanctioned skip, then
     ' CMD13) has passed; no failure exit can reach here, so no exit can leave a
@@ -19510,7 +19805,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
       noteIoFailure(sector)                                                     ' after the retries: FAT[1]'s hard-error bit goes to 0 at the next FAT[1] write
   ' else: cache hit - status stays 0 (success)
 
-PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_buf, stream_mode, clk_count, xfrq, init_phase, align_delay, xfi_wait, xfi_late, resp, inject_fail, bUseCmd23
+PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_buf, stream_mode, clk_count, xfrq, init_phase, align_delay, xfi_wait, xfi_late, resp, inject_fail, bUseCmd23, stop_status, bCrcDeferred
 ' Read multiple consecutive sectors using CMD18 (READ_MULTIPLE_BLOCK).
 ' More efficient than individual readSector() calls because:
 ' - Only one CMD18 command instead of N CMD17 commands
@@ -19518,6 +19813,15 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
 ' - Card can pre-fetch ahead for sequential access
 '
 ' Protocol: CMD18 -> (wait $FE -> read 512 bytes -> CRC) x N -> CMD12
+'
+' On the CMD12 path the last block's data CRC is checked after CMD12 has gone out and CS has
+' risen, not before: the card has nothing more to send by then, so the check no longer holds
+' the stop back. Every earlier block is checked as it arrives, before the next token is
+' polled. The outcome is the same either way: a last block that fails its check is not
+' counted, and the failure is path 7.
+'
+' *** THE LOCALS PAST bUseCmd23 ARE SPIN2-ONLY. *** The streamer's inline PASM reaches only
+' the method's first 16 longs, and every name it uses is at or before xfi_late.
 '
 ' @param start_sector - First sector to read
 ' @param count - Number of sectors to read (0 returns immediately)
@@ -19533,6 +19837,9 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
 ' @local align_delay - Alignment delay before streamer
 ' @local resp - Command response
 ' @local inject_fail - Targeted fault injection armed for this sector (test hooks only)
+' @local bUseCmd23 - TRUE when this read sends CMD23 ahead of CMD18
+' @local stop_status - sendStopTransmission()'s status on the CMD12 path
+' @local bCrcDeferred - TRUE when the last block's data CRC is still to be checked after CMD12
 
   last_cmd18_fail := 0                                                          ' Clear failure path, so a count of 0 cannot report the last transfer's failure
   if count > 0 AND pastCardEnd(start_sector, count)                             ' refused before CMD18: nothing is read, p_buffer is not written
@@ -19595,6 +19902,7 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
     else
       ' Read each sector
       sectors_read := 0
+      bCrcDeferred := FALSE
       repeat count
         ' The chain check, before the clock settles: one CMD18 moves any number of blocks. No test
         ' reaches it: a read must outlast a quarter counter wrap (3.4 s at 320 MHz, tens of MB at
@@ -19713,6 +20021,16 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
         inject_fail := testFailArmedFor(start_sector + sectors_read, TF_READ)
 #endif
         if (crc_enabled AND NOT (card_warning_flags & CW_NO_DATA_CRC)) OR inject_fail
+          ' THE LAST BLOCK OF A CMD12-TERMINATED READ IS CHECKED AFTER THE STOP. Its CRC
+          ' bytes are in, the card has nothing more to send, and the check below would only
+          ' hold CMD12 back. So the loop leaves here with the block not yet counted, and the
+          ' stop handling after the loop checks it once CMD12 has gone out and CS has risen,
+          ' with the same crc_recv, the same buffer and the same injection, and counts it or
+          ' records path 7 exactly as this site would have. A CMD23 read is checked here:
+          ' whether it sends a CMD12 at all is decided from the count.
+          if sectors_read == count - 1 AND NOT last_cmd23_used
+            bCrcDeferred := TRUE
+            quit
           crc_calc := calcDataCRC(p_buf, SECTOR_SIZE)
 #ifdef SD_INCLUDE_TEST_HOOKS
           if inject_fail
@@ -19734,11 +20052,36 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
             ' restarting it, which is readSector()'s job and is done better
             ' one sector at a time. Stopping here hands the caller a short
             ' count and the choice of what to do with it.
-            last_cmd18_fail := 7                                                ' Path 7: data CRC mismatch inside the stream
-            DEBUG[CH_SECTOR]("  [readSectors] CRC MISMATCH sec ", udec_(start_sector + sectors_read), " recv=", uhex_(crc_recv), " calc=", uhex_(crc_calc), " - stopping transfer")
+            noteCmd18CrcMismatch(start_sector + sectors_read)                   ' Path 7: data CRC mismatch inside the stream
             quit                                                                ' Leave sectors_read at the count actually validated
 
         sectors_read++
+
+      ' THE STOP OF A CMD12-TERMINATED READ GOES OUT FIRST, THEN THE LAST BLOCK IS CHECKED.
+      ' CMD12 is sent with CS still low, as every stop of this method is (spec 7.2: a bus
+      ' transaction starts with CS asserted), then a failed stop is recovered and a clean
+      ' one deselects, both exactly as before. Only then does the last block's deferred CRC
+      ' check run, so it adds nothing to the time the card waits for its stop. Everything
+      ' the check decides -- the count and path 7 -- is settled here, before the HEALTH
+      ' counters, last_cmd18_sread and card_wedged read them below, and before the CMD12
+      ' and CMD13 outcomes below can overwrite the path code. None of those three readings
+      ' is touched by the stop itself.
+      ifnot last_cmd23_used
+        stop_status := sendStopTransmission()
+        if stop_status < 0
+          recoverToIdle()                                                       ' Force card back to idle
+        else
+          pinh(cs)                                                              ' Deselect card
+        if bCrcDeferred
+          crc_calc := calcDataCRC(p_buf, SECTOR_SIZE)
+#ifdef SD_INCLUDE_TEST_HOOKS
+          if inject_fail
+            crc_calc := crc_recv ^ $FFFF                                        '  guaranteed mismatch on any card
+#endif
+          if crc_calc <> crc_recv
+            noteCmd18CrcMismatch(start_sector + sectors_read)                   ' Path 7, as in the stream: the last block is not counted
+          else
+            sectors_read++
 
 #ifdef SD_INCLUDE_HEALTH
       ' HEALTH counters DERIVED at the loop's convergence point. Per-sector increments
@@ -19750,10 +20093,12 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
       '  - MATCHES: validation is loop-invariant (neither predicate term changes during
       '    a stream), and a sector reaches sectors_read++ only after passing it. Every
       '    early quit -- token timeout, streamer timeout, mismatch -- leaves the count
-      '    at the sectors that DID pass. So when validation is on, matches == the count.
-      '  - MISMATCHES: a mismatch quits the stream immediately, so there is at most one
-      '    per call, and path 7 is written at that one site and nowhere else. Read here
-      '    because the CMD12/CMD13 handling below can overwrite the path code.
+      '    at the sectors that DID pass, and the last block's deferred check above has
+      '    already counted it or not. So when validation is on, matches == the count.
+      '  - MISMATCHES: a mismatch ends the transfer, in the stream or at the deferred
+      '    check, so there is at most one per call, and path 7 is written only by
+      '    noteCmd18CrcMismatch(). Read here because the CMD12/CMD13 handling below can
+      '    overwrite the path code.
       '
       ' A test-hook injection can force a mismatch on a card whose validation is off;
       ' that path sets 7 too and adds nothing to matches.
@@ -19763,7 +20108,7 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
         diag_crc_mismatches++
 #endif
 
-      ' Capture sectors actually read before CMD12/CMD13 might zero the count
+      ' Capture the sectors that passed their data CRC, before the CMD12 and CMD13 outcomes below
       last_cmd18_sread := sectors_read
       if sectors_read > 0
         card_wedged := FALSE                                                    ' the card delivered sectors that passed their data CRC: a valid response (set here, past the stream, never inside it)
@@ -19816,12 +20161,11 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
             ' in ERROR() instead, which is what the error guide tells a caller to consult.
             DEBUG[CH_SECTOR]("  [readSectors] CMD13 FAILED, count stands at ", udec_(sectors_read))
       else
-        ' CMD12 path: send CMD12 to stop transmission
-        if sendStopTransmission() < 0
+        ' CMD12 path: CMD12 was sent above, and the card recovered or deselected there
+        if stop_status < 0
           ' CMD12 failed - but if all requested sectors arrived with valid CRC,
           ' the data is trustworthy. Some cards (SP Elite) return garbled R1 from
           ' CMD12 while data transfer is perfect.
-          recoverToIdle()                                                       ' Force card back to idle
           if sectors_read == count
             last_cmd18_fail := 5                                                ' Path 5: CMD12 fail, tolerated
             DEBUG[CH_SECTOR]("  [readSectors] CMD12 R1 error (tolerated, all ", udec_(count), " sectors received)")
@@ -19836,8 +20180,6 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
             ' method reporting the same event differently.
             DEBUG[CH_SECTOR]("  [readSectors] CMD12 failed - incomplete read at ", udec_(sectors_read), " of ", udec_(count), ", recovering")
         else
-          pinh(cs)                                                              ' Deselect card
-
           ' CMD13: Verify card internal state after multi-block read
           last_cmd18_cmd13_err := noteStatusCheck(SU_READ_SECTORS, checkCardStatus(@"readSectors")) ' CSTAT_NOT_CHECKED is kept as it is: not a fault (the test below is < 0), and not "card OK" either
           if last_cmd18_cmd13_err < 0 AND NOT lastBlockOutOfRange(start_sector, count)
@@ -19853,6 +20195,16 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
             if last_cmd18_fail == 0
               last_cmd18_fail := 4                                              ' Path 4: CMD13 fail
             DEBUG[CH_SECTOR]("  [readSectors] CMD13 FAILED, count stands at ", udec_(sectors_read))
+
+PRI noteCmd18CrcMismatch(sector)
+' Record a multi-block read's data CRC mismatch as path 7, the one way readSectors() records
+' it. Both of its CRC checks call this -- the one in the stream and the last block's after
+' CMD12 -- so the two report a mismatch identically. Reached only on a mismatch.
+'
+' @param sector - The LBA of the block that failed its check (for the debug line)
+
+  last_cmd18_fail := 7                                                          ' Path 7: data CRC mismatch
+  DEBUG[CH_SECTOR]("  [readSectors] CRC MISMATCH sec ", udec_(sector), " recv=", uhex_(crc_recv), " calc=", uhex_(crc_calc), " - stopping transfer")
 
 PRI lastBlockOutOfRange(start_sector, count) : bTolerate
 ' Whether the CMD13 after a multi-block read reported only the OUT_OF_RANGE that reading the
@@ -21698,8 +22050,14 @@ PRI waitDataToken() : status | timeout, resp, span
   last_cmd18_result := 1                                                        ' Default: timeout
   timeout := GETCT()                                                            ' the wait's start
   span := clkfreq / 1000 * card_read_timeout_ms                                 ' CSD-based timeout (ms), in clocks
+  ' Polled TOKEN_POLL_BATCH bytes per call: sp_poll_ff() stops at the first byte that is not
+  ' $FF and returns it, so the tests below see exactly the byte a poll of single calls would
+  ' have seen. A returned $FF means the whole batch was $FF: the deadline is read and the
+  ' poll goes on. Between the blocks of a multi-block read a card can send the next token
+  ' after a number of clocks rather than after a time, and then every sysclk spent between
+  ' polls is time the card spends waiting; a card that keeps time loses nothing by it.
   repeat
-    resp := sp_transfer_8($FF)
+    resp, _ := sp_poll_ff(TOKEN_POLL_BATCH)
     if resp == TOKEN_START_BLOCK                                                ' $FE = data coming
       last_cmd18_token := resp
       last_cmd18_result := 0                                                    ' Success
@@ -21978,34 +22336,50 @@ PRI wtFinish(attempts, xfiLate) | idx, rec, last
     idx++
 #endif
 
+#ifdef SD_INCLUDE_DEBUG
+PRI sendStopTransmission() : status | resp, idx, timeout, pre_long, pre_late
+#else
 PRI sendStopTransmission() : status | resp, idx, timeout
+#endif
 ' Send CMD12 to stop multi-block operation - terminates multi-block read/write.
 ' Note: CMD12 has a "stuff byte" before the response - we handle this by polling.
 ' Captures the first 16 bytes after the stuff byte into cmd12_capture[] for framing analysis.
+'
+' The frame goes out as the data commands' frames do in cmdWithCRC(): the command byte, the
+' 32-bit argument in one transfer, then the CRC byte, which for this fixed frame is the
+' constant CMD12_CRC. The capture after R1 is one sp_read_ff() call.
 '
 ' @returns status - 0 on success, negative error code on error
 ' @local resp - Response byte
 ' @local idx - Capture buffer index
 ' @local timeout - GETCT() at the start of the R1 wait
+#ifdef SD_INCLUDE_DEBUG
+' @local pre_long - SD_INCLUDE_DEBUG only: the MISO bytes received during the 32-bit argument
+' @local pre_late - SD_INCLUDE_DEBUG only: the argument transfer expired
+#endif
 
   ' Send the CMD12 frame and its stuff byte. Both arms put the same seven bytes on the wire;
   ' a DEBUG build also keeps the MISO bytes received during them (full-duplex: the card
-  ' outputs while we send) for getLastCMD12PreCapture().
+  ' outputs while we send) for getLastCMD12PreCapture(): byte 0 during the command byte,
+  ' bytes 1 to 4 during the argument (most significant first), byte 5 during the CRC byte
+  ' and byte 6 during the stuff byte. An argument transfer that expired leaves bytes 1 to 4
+  ' $FF, as an expired byte has always read here.
 #ifdef SD_INCLUDE_DEBUG
   cmd12_pre_capture[0] := sp_transfer_8($40 | CMD12)    ' Command byte: 0x40 | 12 = 0x4C
-  cmd12_pre_capture[1] := sp_transfer_8($00)            ' Argument bytes (ignored for CMD12)
-  cmd12_pre_capture[2] := sp_transfer_8($00)
-  cmd12_pre_capture[3] := sp_transfer_8($00)
-  cmd12_pre_capture[4] := sp_transfer_8($00)
-  cmd12_pre_capture[5] := sp_transfer_8(calcCommandCRC(CMD12, 0))  ' CRC7 + stop bit for CMD12
+  pre_long, pre_late := sp_transfer_32(0)               ' Argument (ignored for CMD12)
+  cmd12_pre_capture[5] := sp_transfer_8(CMD12_CRC)      ' CRC7 + stop bit for CMD12
   cmd12_pre_capture[6] := sp_transfer_8($FF)            ' Stuff byte (required by spec)
+  if pre_late
+    bytefill(@cmd12_pre_capture + 1, $FF, 4)
+  else
+    cmd12_pre_capture[1] := pre_long >> 24
+    cmd12_pre_capture[2] := pre_long >> 16
+    cmd12_pre_capture[3] := pre_long >> 8
+    cmd12_pre_capture[4] := pre_long
 #else
   sp_transfer_8($40 | CMD12)                            ' Command byte: 0x40 | 12 = 0x4C
-  sp_transfer_8($00)                                    ' Argument bytes (ignored for CMD12)
-  sp_transfer_8($00)
-  sp_transfer_8($00)
-  sp_transfer_8($00)
-  sp_transfer_8(calcCommandCRC(CMD12, 0))               ' CRC7 + stop bit for CMD12
+  sp_transfer_32(0)                                     ' Argument (ignored for CMD12)
+  sp_transfer_8(CMD12_CRC)                              ' CRC7 + stop bit for CMD12
   sp_transfer_8($FF)                                    ' Stuff byte (required by spec)
 #endif
 
@@ -22037,10 +22411,10 @@ PRI sendStopTransmission() : status | resp, idx, timeout
       quit
 
   if status == 0
-    ' Capture remaining bytes after R1 (for post-R1 framing analysis)
-    repeat while idx < 16
-      cmd12_capture[idx] := sp_transfer_8($FF)
-      idx++
+    ' Capture remaining bytes after R1 (for post-R1 framing analysis). A byte that expires
+    ' ends the capture early, and the bytes it did not reach stay $FF.
+    if idx < 16
+      sp_read_ff(@cmd12_capture + idx, 16 - idx)
 
     ' Evaluate R1 response
     if last_cmd12_r1 <> $00
@@ -22098,7 +22472,11 @@ PRI recoverToIdle() : status
       DEBUG[CH_RECOVER]("  [recoverToIdle] FAILED: card holding MISO low after 240 clocks")
       status := E_IO_ERROR                              ' Card stuck - caller must handle
 
+#ifdef SD_INCLUDE_DEBUG
+PRI sendCmd13Transaction() : r1, status | idx, resp, timeout, pre_long, pre_late
+#else
 PRI sendCmd13Transaction() : r1, status | idx, resp, timeout
+#endif
 ' Send CMD13 with full-duplex MISO capture - shared wire transaction for probeCmd13
 ' and checkCardStatus. Sends dummy clocks with CS HIGH for recovery, then CMD13 with
 ' full-duplex capture of both pre-command MISO bytes and post-command response stream.
@@ -22106,11 +22484,20 @@ PRI sendCmd13Transaction() : r1, status | idx, resp, timeout
 ' cmd13_pre_capture[]) for diagnostic inspection. Stages last_cmd13_r1,
 ' last_cmd13_status, last_cmd13_error.
 '
+' The frame goes out as the data commands' frames do in cmdWithCRC(): the command byte, the
+' 32-bit argument in one transfer, then the CRC byte, which for this fixed frame is the
+' constant CMD13_CRC. The clocks with CS high before it and the capture after R1 are each
+' one sp_read_ff() call.
+'
 ' @returns r1 - R1 response byte (-1 if timeout)
 ' @returns status - STATUS byte (second byte of R2 response), 0 if timeout
 ' @local idx - Capture buffer index
 ' @local resp - Received byte
 ' @local timeout - GETCT() at the start of the R1 wait
+#ifdef SD_INCLUDE_DEBUG
+' @local pre_long - SD_INCLUDE_DEBUG only: the MISO bytes received during the 32-bit argument
+' @local pre_late - SD_INCLUDE_DEBUG only: the argument transfer expired
+#endif
 
 ' Initialize capture buffers
 
@@ -22119,30 +22506,40 @@ PRI sendCmd13Transaction() : r1, status | idx, resp, timeout
 #endif
   bytefill(@cmd13_capture, $FF, 8)
   cmd13_capture_len := 0
+  idx := 0
+#ifdef SD_INCLUDE_TEST_HOOKS
+  ' TEST HOOK: start the capture at a later index, as if that many $FF bytes had already
+  ' arrived, so a card that answers early still reaches the branch below where R1 is the
+  ' capture's last byte. Nothing extra is clocked. Read here, before CS falls, so the frame
+  ' and the R1 wait run exactly as they do unarmed. See setTestCmd13CaptureOffset().
+  if test_cmd13_capture_offset > 0
+    idx := test_cmd13_capture_offset
+    test_cmd13_capture_offset := 0                      '  one-shot
+#endif
 
   ' Send dummy clocks with CS HIGH (card recovery time)
   pinh(cs)
-  sp_transfer_8($FF)
-  sp_transfer_8($FF)
+  sp_read_ff(0, 2)
 
   ' Send CMD13. Both arms put the same six bytes on the wire; a DEBUG build also keeps the
   ' MISO bytes received during them (the card may still be outputting) for
-  ' getLastCMD13PreCapture().
+  ' getLastCMD13PreCapture(): byte 0 during the command byte, bytes 1 to 4 during the
+  ' argument (most significant first), byte 5 during the CRC byte. A transfer that expired
+  ' leaves its bytes $FF, as an expired byte has always read here.
   pinl(cs)
 #ifdef SD_INCLUDE_DEBUG
   cmd13_pre_capture[0] := sp_transfer_8($40 | CMD13)    '  command byte
-  cmd13_pre_capture[1] := sp_transfer_8($00)            '  argument bytes
-  cmd13_pre_capture[2] := sp_transfer_8($00)
-  cmd13_pre_capture[3] := sp_transfer_8($00)
-  cmd13_pre_capture[4] := sp_transfer_8($00)
-  cmd13_pre_capture[5] := sp_transfer_8(calcCommandCRC(CMD13, 0))  '  CRC7 + stop bit for CMD13
+  pre_long, pre_late := sp_transfer_32(0)               '  argument (ignored for CMD13)
+  cmd13_pre_capture[5] := sp_transfer_8(CMD13_CRC)      '  CRC7 + stop bit for CMD13
+  ifnot pre_late
+    cmd13_pre_capture[1] := pre_long >> 24
+    cmd13_pre_capture[2] := pre_long >> 16
+    cmd13_pre_capture[3] := pre_long >> 8
+    cmd13_pre_capture[4] := pre_long
 #else
   sp_transfer_8($40 | CMD13)                            '  command byte
-  sp_transfer_8($00)                                    '  argument bytes
-  sp_transfer_8($00)
-  sp_transfer_8($00)
-  sp_transfer_8($00)
-  sp_transfer_8(calcCommandCRC(CMD13, 0))               '  CRC7 + stop bit for CMD13
+  sp_transfer_32(0)                                     '  argument (ignored for CMD13)
+  sp_transfer_8(CMD13_CRC)                              '  CRC7 + stop bit for CMD13
 #endif
 
   ' Capture raw byte stream and find R1 - skip bytes with bit 7 set (SD spec 7.3.2.1)
@@ -22151,7 +22548,6 @@ PRI sendCmd13Transaction() : r1, status | idx, resp, timeout
   ' one counter wrap at 320 MHz. Its length is computed where it is tested, so this method
   ' carries no local for it.
   timeout := GETCT()                                    '  the wait's start
-  idx := 0
   r1 := -1
   repeat
     resp := sp_transfer_8($FF)
@@ -22168,10 +22564,10 @@ PRI sendCmd13Transaction() : r1, status | idx, resp, timeout
       quit                                              '  r1 stays -1, status stays 0
 
   if r1 >= 0
-    ' Capture remaining bytes after R1 (STATUS byte + extra for analysis)
-    repeat while idx < 8
-      cmd13_capture[idx] := sp_transfer_8($FF)
-      idx++
+    ' Capture remaining bytes after R1 (STATUS byte + extra for analysis). A byte that
+    ' expires ends the capture early, and the bytes it did not reach stay $FF.
+    if idx < 8
+      sp_read_ff(@cmd13_capture + idx, 8 - idx)
 
     ' STATUS byte is immediately after R1. When R1 was the capture's last byte (an NCR gap of
     ' 7 or more), STATUS is not in the capture: it is the next byte on the wire.
