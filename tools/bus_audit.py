@@ -1,0 +1,1786 @@
+#!/usr/bin/env python3
+"""The analysis pass of the bus-transaction audit: gaps, owners, throughput, tiers.
+
+WHAT IT READS
+-------------
+Transcript logs (or directories of them) from the audit's capture runs. It hands every capture
+to capture_inventory's own checks and analyses ONLY the ones graded VALID. A capture that is not
+VALID is listed with the first failed check and is not analysed. Two kinds are read:
+  * recorder captures (SD_bus_transaction_audit): every segment of the ring, decoded;
+  * one-shot captures (SD_bus_capture, one [[CAP-BEGIN]] block each).
+
+WHAT IT MEASURES, PER TRANSACTION (one CS-low envelope, one instance)
+---------------------------------------------------------------------
+Every byte of the envelope is given a role from the wire alone (pre-select, command byte 0..5,
+R1 poll, R1, response tail, token poll, data token, payload, CRC, write start, data-response
+poll, data response, busy, busy release, trailing, and the same again for a command that
+continues the envelope, such as ACMD41 after CMD55). Each pair of neighbouring bytes then gives
+one gap, named by the stages it joins. The gap is the idle between the last SCK rise of one
+byte and the first of the next, less one SCK period, so a streamer burst reads 0. The SCK
+period is read off the wire (the modal rise-to-rise interval), never taken from a header: a
+header written by a tool that rounds the half-period down would put every gap wrong by the
+difference.
+
+Besides byte-to-byte gaps there are: the CS fall to the first SCK rise, the last SCK rise to the
+CS rise (less one SCK period), the card-wait spans (first poll byte to the byte that ends the
+wait), and the CS-high gap between two transactions of one segment.
+
+OWNER, BY TWO-CLOCK ARITHMETIC
+------------------------------
+The same gap is taken from captures at two system clocks. A gap that is a fixed number of
+instructions is constant in sysclks; a gap the card spends is constant in microseconds. See
+classify() for the tests and the stated tolerances. A gap seen at one clock only is never given
+an owner.
+The cross-clock DRIVER test is |a - b| <= max(8 + 2 x hp_max, 3% of the larger) sysclks, where
+8 is the hub-slot spread between repeats at one clock and 2 x hp_max (14 sysclks at half-period
+7) is the byte-boundary alignment a driver gap picks up at each clock, since the smart pin starts
+the next byte on its own period boundary. A card gap moves 22% in sysclks between 320 and 250
+MHz, a driver gap at most 3%, so the two tests do not overlap on a measurable gap.
+
+THROUGHPUT, DEFINED
+-------------------
+For one transaction with CS-low time T (CS fall to CS rise):
+  wire time       clocks x SCK period (every clocked byte, 8 clocks each);
+  card-owned      the card-wait spans (wire and polling gaps alike) plus the gaps owned by the
+                  card; a wait the card holds the bus in is the card's time whoever polls it;
+  driver-owned    the gaps owned by the driver that are NOT inside a card-wait span;
+  overlap         the driver-owned gaps inside a card-wait span (the poll cadence): driver work
+                  done while the card is busy anyway. It is a part of card-owned time and is
+                  counted there only;
+  unattributed    the gaps whose owner is MIXED or UNCLASSIFIED;
+  driver share    driver-owned / T, as a percentage.
+Wire (outside the waits) + card + driver + unattributed = T exactly; the residual is carried in
+the JSON. A transaction whose CS fall or CS rise lies outside the capture window has no T and is
+left out of the throughput figures.
+Per sector: a single-block read or write is one transaction's T; the cycle also carries the CMD13
+that follows it, from the data command's CS fall to the CMD13's CS rise. In a multi-block
+transfer the per-block figure is T / blocks, and the block period is the time between the ends
+of the CRC of consecutive blocks.
+
+TIERS (the audit's acceptance rule, as a classification of what the wire shows)
+-------------------------------------------------------------------------------
+  tier 1  correctness on any path: bytes whole from the CS fall, no SCK while CS is high outside
+          whole-byte bursts, CRC-7 and CRC-16 right, the clocks the specification requires after
+          a block, and the bytes between CMD55's R1 and ACMD41's start bit whole;
+  tier 2  hot-path driver-owned gaps, ranked by cost x frequency;
+  tier 3  driver work inside card time;
+  tier 4  cold-path driver gaps, recorded.
+Hot paths: CMD17, CMD18, CMD24, CMD25, the CMD13 after each, the busy poll, the per-block gaps.
+
+This tool describes. It names no change and ranks nothing as worth doing.
+
+Run:  python3 tools/bus_audit.py tools/logs/SD_bus_transaction_audit_*.log tools/logs/SD_bus_capture_*.log
+      python3 tools/bus_audit.py DIR [DIR ...] --json
+Exit: 0 report produced, 1 a tier-1 check or a no-idle burst check FAILED, 2 bad usage or no
+VALID capture.
+"""
+
+import argparse
+import bisect
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import cap_decode  # noqa: E402
+import cap_extract  # noqa: E402
+import cap_measure  # noqa: E402
+import cap_synth  # noqa: E402
+import capture_inventory as ci  # noqa: E402
+import rec_extract  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# Tolerances. Every one is printed in the report header.
+# ---------------------------------------------------------------------------
+# Hub-slot jitter: the audit plan's figure, and the largest difference two clean repeats of one
+# gap showed (a 7-sysclk quantum, the half-period-7 grid phase).
+HUB_JITTER_SYSCLKS = 8
+# The cross-clock DRIVER test has its own tolerance. The 8 above is the spread between repeats at
+# one clock. Between two clocks a driver gap also moves by up to one SCK period at each byte
+# boundary, because the smart pin starts the next byte on its own period boundary (half-period 7
+# at 320 MHz, 5 at 250), so: DRIVER when |a - b| <= max(8 + 2 x hp_max, 3% of the larger), 22
+# sysclks or 3% at hp_max 7. A card gap moves 22% in sysclks between 320 and 250 MHz and a
+# driver gap at most 3%, so with the card test below the two cannot overlap on a gap long
+# enough to measure; a gap passing both stays UNCLASSIFIED.
+DRIVER_REL_TOL = 0.03
+# A card gap is constant in microseconds. A driver gap of any length reads 1.28 times longer in
+# microseconds at 250 MHz than at 320 MHz, so the two hypotheses differ by 28% of the value at
+# every length. The card side is allowed 10%: more than ten times the 0.9% the card's own token
+# latency varied between runs, and well under the 28% a driver gap shows.
+CARD_REL_TOL = 0.10
+# Below this the relative test cannot be resolved (about 16 sysclks at 320 MHz); a gap that
+# short at both clocks passes the driver test as well and is reported ambiguous.
+CARD_ABS_TOL_US = 0.05
+# A rise-to-rise interval longer than this many SCK periods ends a run of clocks. A run must end
+# on an 8-clock boundary counted from the CS fall.
+SPLIT_FACTOR = 1.5
+# Inside a bulk payload every rise-to-rise interval must equal the SCK period exactly: the
+# period is an even number of sysclks and the SCK is generated by the smart pin, so a one-sample
+# difference is an idle sample, not quantisation.
+BURST_TOL_SAMPLES = 0
+# Clocks issued with CS high are grouped into one burst while neighbouring rises are within this
+# many microseconds (the interpreter's byte-to-byte gap is about 5 us).
+BURST_GAP_US = 12.0
+# A CS-high burst whose rises are this far apart is the bit-banged power-up flush (20 us per
+# clock). It is recorded and not tested for whole bytes.
+BITBANG_PITCH_US = 15.0
+
+HOT_COMMANDS = (17, 18, 24, 25, 13)
+REG_LEN = {9: 16, 10: 16, 51: 8, 13: 64, 6: 64}
+DATA_COMMANDS = (17, 18, 24, 25)
+
+KIND_NAMES = {
+    0: "CMD0 go idle (I4)", 8: "CMD8 interface condition (I5)", 12: "CMD12 stop (I3/S2)",
+    13: "CMD13 status (S1)", 17: "CMD17 single-block read (R1)",
+    18: "CMD18 multi-block read (R2)", 23: "CMD23 block count",
+    24: "CMD24 single-block write (W1)", 25: "CMD25 multi-block write (W2)",
+    55: "CMD55 app prefix (I6/APP)", 58: "CMD58 read OCR (I7)", 59: "CMD59 CRC on/off (I16/LC1)",
+    9: "CMD9 CSD (G1)", 10: "CMD10 CID (G1)", 51: "ACMD51 SCR (G1)", 6: "CMD6 switch (SP1-3)",
+}
+
+PASS, FAIL, NOT_CHECKED, NA = "PASS", "FAIL", "NOT CHECKED", "N/A"
+DRIVER, CARD, MIXED, UNCLASSIFIED, NONE = "DRIVER", "CARD", "MIXED", "UNCLASSIFIED", "NONE"
+
+# role (after any 'n:' continuation prefix) -> stage
+STAGE_OF = {
+    "pre": "pre-select", "ncr": "R1 wait", "r1": "R1 wait", "tail": "response tail",
+    "tpoll": "token wait", "token": "token wait", "etok": "token wait", "payload": "payload",
+    "data": "register data", "crc": "CRC", "wpre": "write start", "stok": "write start",
+    "dpoll": "data-response wait", "dresp": "data-response wait", "busy": "busy wait",
+    "brel": "busy wait", "spre": "stop prefix", "stop": "stop token", "trail": "trailing",
+    "unk": "unframed",
+}
+WAIT_STAGES = ("R1 wait", "token wait", "data-response wait", "busy wait")
+TERMINATORS = {"R1 wait": "r1", "token wait": "token", "data-response wait": "dresp",
+               "busy wait": "brel"}
+BLOCK_STAGES = ("token wait", "payload", "CRC", "write start", "data-response wait",
+                "busy wait")
+CRC_STAGE_REG = "register data"
+
+
+def median(values):
+    ordered = sorted(values)
+    n = len(ordered)
+    if not n:
+        return None
+    if n % 2:
+        return ordered[n // 2]
+    return (ordered[n // 2 - 1] + ordered[n // 2]) / 2.0
+
+
+def modal(values):
+    counts = {}
+    for v in values:
+        counts[v] = counts.get(v, 0) + 1
+    if not counts:
+        return None
+    return max(counts.items(), key=lambda kv: (kv[1], -kv[0]))[0]
+
+
+def stats_of(values):
+    if not values:
+        return None
+    return {"n": len(values), "median": median(values), "min": min(values),
+            "max": max(values), "spread": max(values) - min(values)}
+
+
+def num(v):
+    if v is None:
+        return "-"
+    if isinstance(v, float) and v != int(v):
+        return "%.1f" % v
+    return "{:,}".format(int(v))
+
+
+def us_of(sysclks, mhz):
+    return None if sysclks is None or not mhz else sysclks / float(mhz)
+
+
+def usf(v):
+    return "-" if v is None else "%.2f" % v
+
+
+# ---------------------------------------------------------------------------
+# The SCK period, read off the wire
+# ---------------------------------------------------------------------------
+def rises_between(rises, lo, hi):
+    a = bisect.bisect_left(rises, lo)
+    b = len(rises) if hi is None else bisect.bisect_left(rises, hi)
+    return rises[a:b]
+
+
+def period_from_rises(rises):
+    """The modal rise-to-rise interval, in samples: seven of every eight intervals in a byte are
+    one SCK period, whatever the gaps between bytes."""
+    return modal([b - a for a, b in zip(rises, rises[1:]) if b > a])
+
+
+def wire_period(capture):
+    """The SCK period of a loaded capture in samples, from the CS-low rises, or None."""
+    rises, _ = cap_decode.signal_edges(capture.samples, capture.chan.sck)
+    deltas = []
+    for env in cap_decode.cs_envelopes(capture):
+        inside = rises_between(rises, env.cs_fall, env.cs_rise)
+        deltas += [b - a for a, b in zip(inside, inside[1:]) if b > a]
+    return modal(deltas)
+
+
+# ---------------------------------------------------------------------------
+# Giving every byte of an envelope a role
+# ---------------------------------------------------------------------------
+class Shape(object):
+    def __init__(self, n):
+        self.roles = ["unk"] * n
+        self.blk = [0] * n
+        self.frames = []
+        self.blocks = []
+        self.nblocks = 0
+        self.truncated = False
+
+
+def _put(sh, k, role, blk=0):
+    sh.roles[k] = role
+    sh.blk[k] = blk
+
+
+def _looks_like_cmd(b, k):
+    return len(b) - k >= 6 and (b[k].mosi & 0xC0) == 0x40 and (b[k + 5].mosi & 1) == 1
+
+
+def _crc7_ok(frame):
+    return frame[5] == ((cap_synth.crc7_command(frame[:5]) << 1) | 1)
+
+
+def _find_valid_frame(b, lo, hi):
+    for k in range(lo, hi - 5):
+        if _looks_like_cmd(b, k) and _crc7_ok(bytes(x.mosi for x in b[k:k + 6])):
+            return k
+    return None
+
+
+def _register_follows(b, i):
+    n = len(b)
+    for j in range(i, n):
+        if b[j].miso == 0xFE and n - j - 1 >= 66:
+            return True
+    return False
+
+
+def _record_block(sh, kind, blk, b, first, last, crc_first, lane, pre):
+    payload = bytes(getattr(b[k], lane) for k in range(first, last + 1))
+    seen = (getattr(b[crc_first], lane) << 8) | getattr(b[crc_first + 1], lane)
+    want = cap_synth.crc16_ccitt_zero(payload)
+    sh.blocks.append({"kind": kind, "blk": blk, "first": first, "last": last,
+                      "crc_first": crc_first, "crc_seen": seen, "crc_expected": want,
+                      "crc_ok": seen == want})
+
+
+def _scan_read(sh, b, i, n, cmd, pre):
+    blocks = 0
+    while True:
+        j = i
+        while j < n and b[j].miso == 0xFF:
+            j += 1
+        if j >= n:
+            for k in range(i, n):
+                _put(sh, k, "trail" if blocks else pre + "tpoll", 0 if blocks else blocks + 1)
+            return n
+        for k in range(i, j):
+            _put(sh, k, pre + "tpoll", blocks + 1)
+        if b[j].miso != 0xFE:
+            _put(sh, j, pre + "etok", blocks + 1)
+            return j + 1
+        blocks += 1
+        sh.nblocks = max(sh.nblocks, blocks)
+        _put(sh, j, pre + "token", blocks)
+        if j + 1 + 514 <= n:
+            for k in range(j + 1, j + 513):
+                _put(sh, k, pre + "payload", blocks)
+            _put(sh, j + 513, pre + "crc", blocks)
+            _put(sh, j + 514, pre + "crc", blocks)
+            _record_block(sh, "read", blocks, b, j + 1, j + 512, j + 513, "miso", pre)
+            i = j + 515
+            if cmd == 17:
+                return i
+            continue
+        stop = _find_valid_frame(b, j + 1, n)
+        end = stop if stop is not None else n
+        for k in range(j + 1, end):
+            _put(sh, k, pre + "payload", blocks)
+        sh.truncated = True
+        return end
+
+
+def _scan_busy_tail(sh, b, k, n, pre, blk):
+    """Busy bytes (MISO low) then the release byte, from index k. Returns the next index."""
+    z = k
+    while z < n and b[z].miso == 0x00:
+        _put(sh, z, pre + "busy", blk)
+        z += 1
+    if z < n and z > k:
+        _put(sh, z, pre + "brel", blk)
+        z += 1
+    return z
+
+
+def _scan_write(sh, b, i, n, cmd, pre):
+    blocks = 0
+    while True:
+        j = i
+        while j < n and b[j].mosi == 0xFF:
+            j += 1
+        if j >= n:
+            for k in range(i, n):
+                _put(sh, k, "trail" if blocks else pre + "wpre", 0 if blocks else 1)
+            return n
+        tok = b[j].mosi
+        if tok == 0xFD:
+            for k in range(i, j):
+                _put(sh, k, pre + "wpre", 0)
+            _put(sh, j, pre + "stop", 0)
+            s = j + 1
+            while s < n and b[s].miso != 0 and s - (j + 1) < 2:
+                _put(sh, s, pre + "spre", 0)
+                s += 1
+            return _scan_busy_tail(sh, b, s, n, pre, 0)
+        if tok not in (0xFE, 0xFC):
+            for k in range(i, n):
+                _put(sh, k, "unk")
+            return n
+        blocks += 1
+        sh.nblocks = max(sh.nblocks, blocks)
+        for k in range(i, j):
+            _put(sh, k, pre + "wpre", blocks)
+        _put(sh, j, pre + "stok", blocks)
+        if j + 1 + 514 > n:
+            for k in range(j + 1, n):
+                _put(sh, k, pre + "payload", blocks)
+            sh.truncated = True
+            return n
+        for k in range(j + 1, j + 513):
+            _put(sh, k, pre + "payload", blocks)
+        _put(sh, j + 513, pre + "crc", blocks)
+        _put(sh, j + 514, pre + "crc", blocks)
+        _record_block(sh, "write", blocks, b, j + 1, j + 512, j + 513, "mosi", pre)
+        k = j + 515
+        d = k
+        while d < n and (b[d].miso & 0x11) != 0x01:
+            d += 1
+        for x in range(k, d):
+            _put(sh, x, pre + "dpoll", blocks)
+        if d >= n:
+            return n
+        _put(sh, d, pre + "dresp", blocks)
+        i = _scan_busy_tail(sh, b, d + 1, n, pre, blocks)
+        if cmd == 24:
+            return i
+
+
+def _scan_reg(sh, b, i, n, cmd, pre):
+    want = REG_LEN[cmd]
+    j = i
+    while j < n and b[j].miso == 0xFF:
+        j += 1
+    for k in range(i, min(j, n)):
+        _put(sh, k, pre + "tpoll", 1)
+    if j >= n or b[j].miso != 0xFE:
+        if j < n:
+            _put(sh, j, pre + "etok", 1)
+            return j + 1
+        return n
+    _put(sh, j, pre + "token", 1)
+    if j + 1 + want + 2 > n:
+        for k in range(j + 1, n):
+            _put(sh, k, pre + "data", 1)
+        sh.truncated = True
+        return n
+    for k in range(j + 1, j + 1 + want):
+        _put(sh, k, pre + "data", 1)
+    _put(sh, j + 1 + want, pre + "crc", 1)
+    _put(sh, j + 2 + want, pre + "crc", 1)
+    _record_block(sh, "register", 1, b, j + 1, j + want, j + 1 + want, "miso", pre)
+    return j + 3 + want
+
+
+def _scan_frame(sh, b, s, pre):
+    n = len(b)
+    frame = bytes(x.mosi for x in b[s:s + 6])
+    cmd = frame[0] & 0x3F
+    rec = {"cmd": cmd, "first": s, "continuation": bool(pre), "crc7_ok": _crc7_ok(frame),
+           "arg": int.from_bytes(frame[1:5], "big"), "r1": None, "r1_byte": None}
+    sh.frames.append(rec)
+    for k in range(6):
+        _put(sh, s + k, "%scmd%d" % (pre, k))
+    i = s + 6
+    while i < n and (b[i].miso & 0x80):
+        _put(sh, i, pre + "ncr")
+        i += 1
+    if i >= n:
+        return n
+    _put(sh, i, pre + "r1")
+    rec["r1"], rec["r1_byte"] = b[i].miso, i
+    i += 1
+    extra = 4 if cmd in (8, 58) else 0
+    if cmd == 13 and not _register_follows(b, i):
+        extra = 1
+    for _ in range(extra):
+        if i < n:
+            _put(sh, i, pre + "tail")
+            i += 1
+    if cmd in (17, 18):
+        return _scan_read(sh, b, i, n, cmd, pre)
+    if cmd in (24, 25):
+        return _scan_write(sh, b, i, n, cmd, pre)
+    if cmd in REG_LEN and (cmd != 13 or _register_follows(b, i)):
+        return _scan_reg(sh, b, i, n, cmd, pre)
+    return _scan_busy_tail(sh, b, i, n, pre, 0)
+
+
+def shape_envelope(txn):
+    """Roles for every byte of a transaction's envelope, found from the wire alone."""
+    b = txn.bytes
+    n = len(b)
+    sh = Shape(n)
+    i = 0
+    while i < n and b[i].mosi == 0xFF:
+        _put(sh, i, "pre")
+        i += 1
+    pre = ""
+    count = 0
+    while i < n:
+        if not _looks_like_cmd(b, i):
+            for k in range(i, n):
+                _put(sh, k, "unk")
+            break
+        i = _scan_frame(sh, b, i, pre)
+        count += 1
+        pre = "n:"
+        k = i
+        while k < n and b[k].mosi == 0xFF:
+            k += 1
+        if k < n and _looks_like_cmd(b, k):
+            for x in range(i, k):
+                _put(sh, x, "n:pre")
+            i = k
+            continue
+        for x in range(i, k):
+            _put(sh, x, "trail")
+        for x in range(k, n):
+            _put(sh, x, "unk")
+        break
+    return sh
+
+
+def base_of(role):
+    return role[2:] if role.startswith("n:") else role
+
+
+def stage_label(sh, k):
+    role = sh.roles[k]
+    base = base_of(role)
+    if base.startswith("cmd"):
+        stage = "cmd byte %s" % base[3:]
+    else:
+        stage = STAGE_OF.get(base, base)
+    if role.startswith("n:"):
+        stage = "next " + stage
+    if sh.nblocks > 1 and sh.blk[k] and (base in ("tpoll", "token", "etok", "payload", "crc",
+                                                  "wpre", "stok", "dpoll", "dresp", "busy",
+                                                  "brel")):
+        stage = "blk%d %s" % (sh.blk[k], stage)
+    return stage
+
+
+def plain_stage(label):
+    parts = label.split(" ")
+    if parts and parts[0].startswith("blk") and parts[0][3:].isdigit():
+        parts = parts[1:]
+    if parts and parts[0] == "next":
+        parts = parts[1:]
+    return " ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Observations of one transaction
+# ---------------------------------------------------------------------------
+class Obs(object):
+    __slots__ = ("name", "kind", "values", "order")
+
+    def __init__(self, name, kind, order):
+        self.name = name
+        self.kind = kind            # gap | cadence | span | lead | tail | burstmax
+        self.values = []
+        self.order = order
+
+    def scalar(self):
+        return max(self.values) if self.kind == "burstmax" else median(self.values)
+
+
+class Instance(object):
+    """One CS-low envelope (or one CS-high gap) as measured."""
+
+    def __init__(self):
+        self.source = ""
+        self.cls = ""
+        self.kind = ""
+        self.cmd = None
+        self.hot = False
+        self.clk = 0
+        self.speed = "default"
+        self.hp_sys = None
+        self.sps = 1
+        self.nbytes = 0
+        self.blocks = 0
+        self.cs_low = None
+        self.wire = None
+        self.wait_wire = 0
+        self.obs = {}
+        self.checks = []
+        self.bursts = []
+        self.cycle = None
+        self.covers = 1
+        self.block_periods = []
+        self.boundary = False
+        self.notes = []
+        self.index = 0
+
+    def add(self, name, kind, value):
+        o = self.obs.get(name)
+        if o is None:
+            o = self.obs[name] = Obs(name, kind, len(self.obs))
+        o.values.append(value)
+
+    def scalars(self):
+        return dict((n, o.scalar()) for n, o in self.obs.items())
+
+    def check(self, name, status, where=""):
+        self.checks.append({"check": name, "status": status, "where": where})
+
+
+def kind_label(sh):
+    if not sh.frames:
+        return "fragment (window opened mid-transaction)"
+    first = sh.frames[0]["cmd"]
+    conts = [f["cmd"] for f in sh.frames[1:]]
+    if first == 55 and 41 in conts:
+        return "CMD55+ACMD41 (I6)"
+    name = KIND_NAMES.get(first, "CMD%d" % first)
+    if first == 13 and any(bl["kind"] == "register" for bl in sh.blocks):
+        name = "ACMD13 SD status (G1)"
+    if conts:
+        name += " + " + "+".join("CMD%d" % c for c in conts)
+    return name
+
+
+def alignment_problems(rises, period, check_end):
+    """Where a run of clocks ends off an 8-clock boundary counted from the first rise."""
+    probs = []
+    for i in range(1, len(rises)):
+        if rises[i] - rises[i - 1] > SPLIT_FACTOR * period and i % 8:
+            probs.append({"clock": i, "byte": i // 8, "bit": i % 8, "sample": rises[i],
+                          "what": "a run of clocks ends %d clock(s) into a byte" % (i % 8)})
+    if check_end and len(rises) % 8:
+        probs.append({"clock": len(rises), "byte": len(rises) // 8, "bit": len(rises) % 8,
+                      "sample": rises[-1] if rises else 0,
+                      "what": "the envelope ends %d clock(s) into a byte" % (len(rises) % 8)})
+    return probs
+
+
+def check_burst(txn, blk, period, tol):
+    """No idle between the rises of a payload: every interval equals the SCK period."""
+    rises = [r for k in range(blk["first"], blk["last"] + 1) for r in txn.bytes[k].rises]
+    bad = []
+    for idx in range(1, len(rises)):
+        d = rises[idx] - rises[idx - 1]
+        if abs(d - period) > tol:
+            bad.append((idx, d))
+    out = {"blk": blk["blk"], "clocks": len(rises), "period_samples": period,
+           "status": PASS if not bad else FAIL, "idle_events": len(bad)}
+    if bad:
+        idx, d = bad[0]
+        out["first"] = {"clock": idx, "byte": idx // 8, "bit": idx % 8,
+                        "sample": rises[idx], "excess_samples": d - period}
+    return out
+
+
+def analyse_envelope(ctx, txn, index, prev_txn):
+    """The Instance for one envelope. ctx supplies the capture meta and the whole rise list."""
+    env = txn.envelope
+    cap = ctx.result.capture
+    sps = cap.sample_sysclks
+    rises = rises_between(ctx.rises, env.cs_fall, env.cs_rise)
+    period = period_from_rises(rises) or ctx.period
+    inst = Instance()
+    inst.source, inst.cls, inst.clk = ctx.source, ctx.cls, ctx.clk
+    inst.sps, inst.index = sps, index
+    inst.nbytes = len(txn.bytes)
+    sh = shape_envelope(txn)
+    inst.kind = kind_label(sh)
+    inst.cmd = sh.frames[0]["cmd"] if sh.frames else None
+    inst.hot = inst.cmd in HOT_COMMANDS
+    inst.blocks = sh.nblocks
+    inst.hp_sys = None if not period else period * sps / 2.0
+    if inst.hp_sys:
+        nominal = rec_extract.driver_hp(ctx.clk * 1_000_000)
+        inst.speed = ("identify" if inst.hp_sys >= 3 * nominal
+                      else "high" if inst.hp_sys < nominal else "default")
+    b = txn.bytes
+    if not b or not period:
+        inst.notes.append("no complete byte")
+        inst.check("bytes whole from the CS fall", NOT_CHECKED, "no complete byte")
+        return inst, sh
+
+    # --- timeline ---------------------------------------------------------------
+    started_in_window = env.complete
+    if started_in_window:
+        inst.add("CS fall → first SCK", "lead", (b[0].first_rise - env.cs_fall) * sps)
+    labels = [stage_label(sh, k) for k in range(len(b))]
+    for k in range(1, len(b)):
+        gap = (b[k].first_rise - b[k - 1].last_rise - period) * sps
+        a, c = labels[k - 1], labels[k]
+        if a == c:
+            pa = plain_stage(a)
+            if pa in WAIT_STAGES:
+                inst.add("%s poll cadence" % a, "cadence", gap)
+            elif pa == "payload":
+                inst.add("%s inter-byte (largest)" % a, "burstmax", gap)
+            else:
+                inst.add("%s inter-byte" % a, "gap", gap)
+        else:
+            inst.add("%s → %s" % (a, c), "gap", gap)
+    if env.cs_rise is not None:
+        inst.add("last SCK → CS rise (less one SCK period)", "tail",
+                 (env.cs_rise - b[-1].last_rise - period) * sps)
+
+    # --- card-wait spans ----------------------------------------------------------
+    k = 0
+    while k < len(b):
+        pa = plain_stage(labels[k])
+        if pa not in WAIT_STAGES:
+            k += 1
+            continue
+        e = k
+        while e + 1 < len(b) and labels[e + 1] == labels[k]:
+            e += 1
+        last_role = base_of(sh.roles[e])
+        if last_role == TERMINATORS[pa] or (pa == "token wait" and last_role == "etok"):
+            span = (b[e].first_rise - b[k].first_rise) * sps
+            inst.add("%s span" % labels[k], "span", span)
+            inst.wait_wire += (e - k) * 8 * period * sps
+        elif env.cs_rise is not None:
+            span = (b[e].last_rise + period - b[k].first_rise) * sps
+            inst.add("%s span (ended by the CS rise)" % labels[k], "span", span)
+            inst.wait_wire += (e - k + 1) * 8 * period * sps
+        k = e + 1
+
+    inst.wire = len(b) * 8 * period * sps
+    if env.complete and env.cs_rise is not None:
+        inst.cs_low = (env.cs_rise - env.cs_fall) * sps
+
+    # --- block periods (end of CRC to end of CRC) --------------------------------
+    ends = [b[bl["crc_first"] + 1].last_rise for bl in sh.blocks if bl["kind"] != "register"]
+    inst.block_periods = [(y - x) * sps for x, y in zip(ends, ends[1:])]
+
+    # --- tier 1 -------------------------------------------------------------------
+    checkable = env.complete or (sh.frames and sh.frames[0]["crc7_ok"])
+    if checkable:
+        probs = alignment_problems(rises, period, env.cs_rise is not None)
+        if probs:
+            p = probs[0]
+            inst.check("bytes whole from the CS fall", FAIL,
+                       "%s: clock %d (byte %d, bit %d), sample %d" % (
+                           p["what"], p["clock"], p["byte"], p["bit"], p["sample"]))
+        else:
+            inst.check("bytes whole from the CS fall", PASS,
+                       "%d clocks, %d bytes" % (len(rises), len(rises) // 8))
+    else:
+        probs = []
+        inst.check("bytes whole from the CS fall", NOT_CHECKED,
+                   "the window opened inside this transaction; its CS fall is not in the capture")
+    if sh.frames:
+        bad = [f for f in sh.frames if not f["crc7_ok"]]
+        if bad:
+            inst.check("CRC-7 of every command frame", FAIL,
+                       "CMD%d frame at byte %d" % (bad[0]["cmd"], bad[0]["first"]))
+        else:
+            inst.check("CRC-7 of every command frame", PASS, "%d frame(s)" % len(sh.frames))
+    for bl in sh.blocks:
+        if not bl["crc_ok"]:
+            inst.check("CRC-16 of every data block", FAIL,
+                       "%s block %d: wire $%04X, computed $%04X" % (
+                           bl["kind"], bl["blk"], bl["crc_seen"], bl["crc_expected"]))
+            break
+    else:
+        if sh.blocks:
+            inst.check("CRC-16 of every data block", PASS, "%d block(s)" % len(sh.blocks))
+    # required clocks after a block (read: after the payload; write: after the response)
+    if inst.cmd in (17, 18) and sh.blocks:
+        after = len(b) - 1 - sh.blocks[-1]["last"]
+        inst.check("at least 8 clocks after the last data block", PASS if after >= 1 else FAIL,
+                   "%d clocks after the payload" % (8 * after))
+    if inst.cmd in (24, 25):
+        resp = [k for k in range(len(b)) if base_of(sh.roles[k]) == "dresp"]
+        if resp and env.cs_rise is not None:
+            after = len(b) - 1 - resp[-1]
+            inst.check("at least 8 clocks after the data response",
+                       PASS if after >= 1 else FAIL,
+                       "%d clocks after the response token" % (8 * after))
+        elif resp:
+            inst.check("at least 8 clocks after the data response", NOT_CHECKED,
+                       "the capture ended before the CS rise")
+    # the bytes between CMD55's R1 and ACMD41's start bit
+    if inst.cmd == 55:
+        acmd = [f for f in sh.frames[1:] if f["cmd"] == 41]
+        r1 = sh.frames[0]["r1_byte"]
+        if r1 is not None and checkable:
+            lo = b[r1].last_rise
+            hi = b[acmd[0]["first"]].first_rise if acmd else (rises[-1] if rises else lo)
+            bad = [p for p in alignment_problems(rises, period, env.cs_rise is not None)
+                   if lo <= p["sample"] <= hi + 1]
+            gap_bytes = (acmd[0]["first"] - r1 - 1) if acmd else None
+            if bad:
+                p = bad[0]
+                inst.check("O2: every byte between CMD55's R1 and ACMD41's start bit is whole",
+                           FAIL, "%s: clock %d (byte %d, bit %d), sample %d" % (
+                               p["what"], p["clock"], p["byte"], p["bit"], p["sample"]))
+            elif acmd:
+                inst.check("O2: every byte between CMD55's R1 and ACMD41's start bit is whole",
+                           PASS, "%d byte(s) between R1 and the ACMD41 start byte" % gap_bytes)
+            else:
+                inst.check("O2: every byte between CMD55's R1 and ACMD41's start bit is whole",
+                           NA, "no ACMD41 in this envelope")
+
+    # --- the no-idle check on every bulk payload -----------------------------------
+    for bl in sh.blocks:
+        if bl["kind"] in ("read", "write"):
+            res = check_burst(txn, bl, period, ctx.burst_tol)
+            res["source"] = ctx.source
+            res["kind"] = inst.kind
+            res["clk"] = ctx.clk
+            res["direction"] = bl["kind"]
+            inst.bursts.append(res)
+    if "unframed" in " ".join(set(labels)):
+        inst.notes.append("bytes the wire shape does not name")
+    return inst, sh
+
+
+# ---------------------------------------------------------------------------
+# One decoded result: its envelopes, the gaps between them, the CS-high clocks
+# ---------------------------------------------------------------------------
+class ResultCtx(object):
+    def __init__(self, result, cap, burst_tol):
+        self.result = result
+        self.cap = cap
+        self.source = cap.ident
+        self.cls = cap.cls
+        self.clk = cap.clk
+        self.burst_tol = burst_tol
+        c = result.capture
+        self.rises, _ = cap_decode.signal_edges(c.samples, c.chan.sck)
+        self.period = self._period(result)
+
+    def _period(self, result):
+        deltas = []
+        for txn in result.transactions:
+            ins = rises_between(self.rises, txn.envelope.cs_fall, txn.envelope.cs_rise)
+            deltas += [b - a for a, b in zip(ins, ins[1:]) if b > a]
+        p = modal(deltas)
+        if p:
+            return p
+        hp = result.capture.hp_samples
+        return int(round(2 * hp)) if hp else None
+
+
+def cs_high_bursts(ctx):
+    """The SCK rises outside every CS-low envelope, grouped into bursts and judged."""
+    result = ctx.result
+    cap = result.capture
+    sps = cap.sample_sysclks
+    envs = sorted((t.envelope for t in result.transactions), key=lambda e: e.cs_fall)
+    falls = [e.cs_fall for e in envs]
+    outside = []
+    for r in ctx.rises:
+        pos = bisect.bisect_right(falls, r) - 1
+        if pos < 0 or not envs[pos].contains(r):
+            outside.append(r)
+    to_samples = lambda us: us * 1e-6 * (ctx.clk * 1_000_000) / sps
+    groups = []
+    for r in outside:
+        if groups and r - groups[-1][-1] <= to_samples(BURST_GAP_US):
+            groups[-1].append(r)
+        else:
+            groups.append([r])
+    out = []
+    nsamples = len(cap.samples)
+    for g in groups:
+        pitch = median([b - a for a, b in zip(g, g[1:])]) if len(g) > 1 else None
+        pitch_us = None if pitch is None else pitch * sps / float(ctx.clk)
+        item = {"source": ctx.source, "clk": ctx.clk, "first_sample": g[0], "clocks": len(g),
+                "bytes": len(g) / 8.0, "pitch_us": pitch_us}
+        if len(g) == 1 or (pitch_us is not None and pitch_us >= BITBANG_PITCH_US):
+            item.update(status=NA, what="bit-banged clocks (the power-up flush); not byte-framed")
+        elif len(g) % 8 == 0:
+            item.update(status=PASS, what="%d whole byte(s)" % (len(g) // 8))
+        elif len(g) % 8 == 7 and ctx.period and g[0] <= ctx.period + 2:
+            item.update(status=PASS, what="%d clocks: the window opened on the burst's first "
+                        "rise, so one clock of a whole %d-byte run is outside the capture" % (
+                            len(g), (len(g) + 1) // 8))
+        elif ctx.period and nsamples - g[-1] <= 2 * ctx.period:
+            item.update(status=NOT_CHECKED, what="%d clocks: the window ended inside the burst"
+                        % len(g))
+        else:
+            item.update(status=FAIL, what="%d clocks is not a whole number of bytes" % len(g))
+        out.append(item)
+    return out
+
+
+def analyse_result(cap, result, gap_before, seg_index, burst_tol, first_segment):
+    ctx = ResultCtx(result, cap, burst_tol)
+    insts = []
+    prev = None
+    txns = result.transactions
+    shapes = []
+    for i, txn in enumerate(txns):
+        inst, sh = analyse_envelope(ctx, txn, i, prev)
+        shapes.append(sh)
+        insts.append(inst)
+        prev = txn
+    # sequence: the CMD13 cycle after a data command, and the CS-high gaps between envelopes
+    betweens = []
+    guard = cap.guard and first_segment
+    for i in range(len(insts) - 1):
+        a, c = insts[i], insts[i + 1]
+        ea, ec = txns[i].envelope, txns[i + 1].envelope
+        if ea.cs_rise is None or not ec.complete:
+            continue
+        sps = result.capture.sample_sysclks
+        if a.cmd in DATA_COMMANDS and c.cmd == 13 and ea.complete and ec.cs_rise is not None:
+            a.cycle = (ec.cs_rise - ea.cs_fall) * sps
+            c.covers = max(1, a.blocks)
+        bt = Instance()
+        bt.source, bt.cls, bt.clk, bt.sps = ctx.source, ctx.cls, ctx.clk, sps
+        bt.kind = "between: %s → %s" % (a.kind, c.kind)
+        bt.cmd = ("between", a.cmd, c.cmd)
+        bt.hot = (a.cmd in HOT_COMMANDS or c.cmd in HOT_COMMANDS)
+        bt.speed = c.speed
+        bt.boundary = bool(guard and i == 0 and a.cmd == 13)
+        if bt.boundary:
+            bt.kind = "between (API boundary, not bus time): %s → %s" % (a.kind, c.kind)
+            bt.hot = False
+        bt.add("CS high", "gap", (ec.cs_fall - ea.cs_rise) * sps)
+        betweens.append(bt)
+    bursts = cs_high_bursts(ctx)
+    return insts, betweens, bursts, ctx
+
+
+# ---------------------------------------------------------------------------
+# Captures: loading only what the inventory graded VALID
+# ---------------------------------------------------------------------------
+class Cap(object):
+    """One VALID capture: its decoded segments and what it is."""
+
+    def __init__(self, ident, kind, cls, clk, source, sid="", win="", rep=0, speed="",
+                 guard=False):
+        self.ident = ident
+        self.kind = kind            # rec | oneshot
+        self.cls = cls
+        self.clk = clk
+        self.source = source
+        self.sid = sid
+        self.win = win
+        self.rep = rep
+        self.speed = speed
+        self.guard = guard
+        self.segments = []          # (DecodeResult, gap_before_sysclks, segment index)
+        self.premeasure = None
+
+    def meta(self):
+        return {"ident": self.ident, "kind": self.kind, "class": self.cls, "clock_mhz": self.clk,
+                "scenario": self.sid, "window": self.win, "repeat": self.rep,
+                "source": self.source, "segments": len(self.segments)}
+
+
+def cap_from_result(result, ident="synthetic", cls="synthetic", clk=None, kind="oneshot",
+                    guard=False, **kw):
+    """A Cap around an already decoded result (the tests build their captures this way)."""
+    clk = clk or result.capture.sysclk // 1_000_000
+    cap = Cap(ident, kind, cls, clk, ident, guard=guard, **kw)
+    cap.segments.append((result, None, 0))
+    return cap
+
+
+def oneshot_result(block):
+    """Decode a one-shot block with the half-period read off the wire. The header's hp can be
+    wrong (it is a rounded quotient); the wire's period is what the bytes were clocked at."""
+    header = dict(block["header"])
+    payload = cap_extract.verify_block(block)
+    if header.get("payload") == cap_extract.CAP_PAYLOAD_EVENTS:
+        payload = cap_decode.Capture.expand_events(payload, int(header["samples"]))
+    capture = cap_decode.Capture(block.get("name", "capture"), header, payload)
+    period = wire_period(capture)
+    if period:
+        capture.hp = int(round(period * capture.sample_sysclks / 2.0))
+        capture.hp_samples = period / 2.0
+    return cap_decode.decode(capture)
+
+
+def load_captures(files, table, measure=True):
+    """([Cap], skipped, unmatched): the VALID captures, and why each other one was not used."""
+    rows = ci.expected_rows(table, include_extra=True, oneshot=False) if table else []
+    row_by_key = dict((r.key(), r) for r in rows if r.kind == "rec")
+    caps, skipped, unmatched = [], [], []
+    for path in files:
+        scan = ci.LogScan(path)
+        name = scan.name
+        for label, chunk in scan.recorder:
+            mhz = label["clk"] // 1_000_000 if isinstance(label.get("clk"), int) else None
+            key = (label.get("arm"), mhz, label.get("id"), label.get("win"), label.get("rep"))
+            what = "%s %s/%s rep %s @%s MHz" % (name, label.get("id"), label.get("win"),
+                                                label.get("rep"), mhz)
+            row = row_by_key.get(key)
+            if row is None:
+                unmatched.append({"capture": what, "why": "no expected row has this label"})
+                continue
+            status, reason = ci.check_recorder(table, row, label, chunk, scan.setup)
+            if status != ci.VALID:
+                skipped.append({"capture": what, "status": status, "reason": reason})
+                continue
+            dumps = rec_extract.parse_dumps(chunk)
+            meta, ring, segs, _ = rec_extract.build(dumps, label.get("hp"))
+            rec_extract.decode_segments(meta, segs, rec_extract.layout_for(meta))
+            cap = Cap("%s#%s" % (name, label.get("seq")), "rec", "recorder " + str(label["arm"]),
+                      mhz, name, sid=label.get("id"), win=label.get("win"),
+                      rep=label.get("rep"), speed=label.get("speed", ""),
+                      guard=label.get("id") not in ci.NO_GUARD)
+            for seg in segs:
+                if seg.decoded is not None:
+                    gap = None if seg.gap_before is None else seg.gap_before
+                    cap.segments.append((seg.decoded, gap, seg.index))
+            caps.append(cap)
+        blocks = [(blk, False) for blk in scan.blocks] + [(blk, True) for blk in scan.truncated]
+        for n, (block, truncated) in enumerate(blocks):
+            spec, mhz = ci.oneshot_arm_for(block["header"], scan.hs_state)
+            sysclk = block["header"].get("sysclk", "0")
+            what = "%s one-shot #%d arm=%s @%s MHz" % (
+                name, n, block["header"].get("arm"),
+                int(sysclk) // 1_000_000 if sysclk.isdigit() else sysclk)
+            if spec is None:
+                unmatched.append({"capture": what, "why": mhz})
+                continue
+            status, reason = ci.check_oneshot(spec, block, scan.hs_state, truncated)
+            if status != ci.VALID:
+                skipped.append({"capture": what, "status": status, "reason": reason})
+                continue
+            result = oneshot_result(block)
+            cap = Cap("%s#%d" % (name, n), "oneshot", "one-shot " + spec.name, mhz, name,
+                      sid=spec.name, speed="high" if spec.hs else "default")
+            cap.segments.append((result, None, 0))
+            if measure:
+                cap.premeasure = premeasure(result)
+            caps.append(cap)
+    return caps, skipped, unmatched
+
+
+def missing_rows(table, caps):
+    """The expected rows (scenario table and one-shot arm list) that have no VALID capture."""
+    have = set()
+    shots = {}
+    for c in caps:
+        if c.kind == "rec":
+            have.add((c.cls.split(" ", 1)[1], c.clk, c.sid, c.win, c.rep))
+        else:
+            shots[(c.sid, c.clk)] = shots.get((c.sid, c.clk), 0) + 1
+    out = []
+    seen = {}
+    for r in ci.expected_rows(table):
+        if r.kind == "rec" and r.key() not in have:
+            out.append("%s %s/%s rep %s @%s MHz" % (r.arm, r.sid, r.win, r.rep, r.clk))
+        elif r.kind == "oneshot":
+            k = (r.sid, r.clk)
+            seen[k] = seen.get(k, 0) + 1
+            if seen[k] > shots.get(k, 0):
+                out.append("one-shot %s rep %s @%s MHz" % (r.sid, r.rep, r.clk))
+    return out
+
+
+def premeasure(result):
+    """The pre-registered edge measurements of cap_measure, on a decode carrying the wire's
+    half-period. A row that cannot be taken says so."""
+    try:
+        results, _ = cap_measure.measure(result)
+    except Exception as exc:  # a measurement that fails is reported, not hidden
+        return {"error": "%s: %s" % (type(exc).__name__, exc)}
+    return [{"id": r.id, "value": r.value, "units": r.units, "verdict": r.verdict}
+            for r in results if r.value is not None]
+
+
+# ---------------------------------------------------------------------------
+# Owners, by two-clock arithmetic
+# ---------------------------------------------------------------------------
+def classify(hi, lo, clk_hi, clk_lo, period_hi=None, period_lo=None):
+    """Owner of one gap seen at two clocks. hi and lo are the gap's stats at the higher and the
+    lower clock (sysclks), clk_* in MHz, period_* the SCK period in sysclks at each (used only to
+    state the gap in SCK periods). Returns (owner, detail).
+
+      NONE         both medians within the hub-jitter tolerance of zero: no gap;
+      DRIVER       the medians differ by no more than max(8 + 2 x hp_max, 3% of the larger)
+                   sysclks, hp_max the larger wire half-period (constant in sysclks, allowing
+                   one SCK period of byte-boundary alignment at each clock);
+      CARD         the same gap in microseconds differs by no more than
+                   max(CARD_ABS_TOL_US, CARD_REL_TOL x the larger);
+      UNCLASSIFIED both tests pass (the gap is too short to tell the two apart), or neither
+                   passes and the two-term fit below is not significant;
+      MIXED        neither passes, and gap = D sysclks + C microseconds fits both medians with
+                   D above the hub-jitter tolerance and C's share of the lower-clock gap at
+                   least the card tolerance (an exact two-point fit: a description, not a
+                   proof).
+    """
+    if hi is None or lo is None:
+        seen = clk_hi if hi is not None else clk_lo
+        return UNCLASSIFIED, {"reason": "seen at one clock only (%s MHz)" % seen}
+    m1, m2 = hi["median"], lo["median"]
+    u1, u2 = m1 / float(clk_hi), m2 / float(clk_lo)
+    detail = {"sysclks": {clk_hi: m1, clk_lo: m2}, "us": {clk_hi: u1, clk_lo: u2},
+              "delta_sysclks": m1 - m2, "delta_us": u1 - u2}
+    if period_hi and period_lo:
+        detail["sck_periods"] = {clk_hi: m1 / float(period_hi), clk_lo: m2 / float(period_lo)}
+    if abs(m1) <= HUB_JITTER_SYSCLKS and abs(m2) <= HUB_JITTER_SYSCLKS:
+        return NONE, detail
+    hp_max = max(period_hi or 0, period_lo or 0) / 2.0
+    tol_sys = max(HUB_JITTER_SYSCLKS + 2 * hp_max, DRIVER_REL_TOL * max(abs(m1), abs(m2)))
+    detail["driver_tolerance_sysclks"] = tol_sys
+    d_ok = abs(m1 - m2) <= tol_sys
+    tol_us = max(CARD_ABS_TOL_US, CARD_REL_TOL * max(abs(u1), abs(u2)))
+    c_ok = abs(u1 - u2) <= tol_us
+    detail["card_tolerance_us"] = tol_us
+    if d_ok and c_ok:
+        detail["reason"] = "both the sysclk test and the microsecond test pass; the gap is too " \
+                           "short to separate them"
+        return UNCLASSIFIED, detail
+    if d_ok:
+        return DRIVER, detail
+    if c_ok:
+        return CARD, detail
+    c_term = (m1 - m2) / float(clk_hi - clk_lo)
+    d_term = m1 - c_term * clk_hi
+    detail["fit_driver_sysclks"], detail["fit_card_us"] = d_term, c_term
+    if d_term > HUB_JITTER_SYSCLKS and c_term * clk_lo >= CARD_REL_TOL * abs(m2) and \
+            c_term > CARD_ABS_TOL_US:
+        return MIXED, detail
+    rel_sys = abs(m1 - m2) / max(abs(m1), abs(m2))
+    rel_us = abs(u1 - u2) / max(abs(u1), abs(u2))
+    detail["reason"] = (
+        "differs by %+.0f sysclks and %+.2f us between %d and %d MHz (limits %d sysclks, %.2f "
+        "us); %.1f%% of the gap in sysclks, %.1f%% in us, so it is nearer constant in %s" % (
+            m1 - m2, u1 - u2, clk_hi, clk_lo, round(tol_sys), tol_us, 100 * rel_sys,
+            100 * rel_us, "sysclks" if rel_sys < rel_us else "microseconds"))
+    return UNCLASSIFIED, detail
+
+
+def explain_spread(stats, clk, owner, name):
+    """Reasons a gap is UNEXPLAINED: a spread across repeats over the hub-jitter tolerance (a
+    card gap may vary by the card tolerance instead), or bytes the shape did not name."""
+    reasons = []
+    if "unframed" in name:
+        reasons.append("it joins bytes the wire shape does not name")
+    if stats is not None and stats["n"] > 1:
+        if owner == CARD:
+            us = stats["spread"] / float(clk)
+            if us > CARD_REL_TOL * max(1e-9, abs(stats["median"]) / float(clk)) + CARD_ABS_TOL_US:
+                reasons.append("card gap varies by %.2f us across %d repeats at %d MHz" % (
+                    us, stats["n"], clk))
+        elif stats["spread"] > HUB_JITTER_SYSCLKS:
+            reasons.append("spread %s sysclks across %d repeats at %d MHz (limit %d)" % (
+                num(stats["spread"]), stats["n"], clk, HUB_JITTER_SYSCLKS))
+    return reasons
+
+
+class Pair(object):
+    """Every instance of one kind in one class of capture at one speed, by clock."""
+
+    def __init__(self, cls, kind, speed):
+        self.cls, self.kind, self.speed = cls, kind, speed
+        self.groups = {}            # clk -> [Instance]
+        self.gaps = {}              # name -> dict
+        self.hot = False
+
+    def clocks(self):
+        return sorted(self.groups, reverse=True)
+
+    def period_sys(self, clk):
+        """The SCK period in sysclks at one clock (median over its instances)."""
+        return median([2 * i.hp_sys for i in self.groups[clk] if i.hp_sys])
+
+    def build(self):
+        clks = self.clocks()
+        order = {}
+        kinds = {}
+        for clk in clks:
+            for inst in self.groups[clk]:
+                for name, o in inst.obs.items():
+                    order.setdefault(name, []).append(o.order)
+                    kinds[name] = o.kind
+        for name in sorted(order, key=lambda n: sum(order[n]) / float(len(order[n]))):
+            per = {}
+            for clk in clks:
+                vals = [inst.obs[name].scalar() for inst in self.groups[clk] if name in inst.obs]
+                evs = [len(inst.obs[name].values) for inst in self.groups[clk]
+                       if name in inst.obs]
+                st = stats_of(vals)
+                if st:
+                    st["events"] = median(evs)
+                per[clk] = st
+            hi, lo = clks[0], clks[-1]
+            if len(clks) > 1:
+                owner, detail = classify(per[hi], per[lo], hi, lo,
+                                         self.period_sys(hi), self.period_sys(lo))
+            else:
+                owner, detail = UNCLASSIFIED, {"reason": "seen at one clock only (%s MHz)" % hi}
+            unexplained = []
+            for clk in clks:
+                unexplained += explain_spread(per[clk], clk, owner, name)
+            self.gaps[name] = {"kind": kinds[name], "per_clock": per, "owner": owner,
+                               "detail": detail, "unexplained": unexplained}
+
+    def owner(self, name):
+        g = self.gaps.get(name)
+        return g["owner"] if g else UNCLASSIFIED
+
+
+def partition(inst, pair):
+    """Split one instance's CS-low time by owner. Returns a dict in sysclks, or None."""
+    if inst.cs_low is None or inst.wire is None:
+        return None
+    wire_useful = inst.wire - inst.wait_wire
+    card = float(inst.wait_wire)
+    driver = overlap = unattr = 0.0
+    for name, o in inst.obs.items():
+        if o.kind == "span" or o.kind == "burstmax":
+            continue
+        total = sum(o.values)
+        owner = pair.owner(name)
+        if o.kind == "cadence":
+            card += total
+            if owner == DRIVER:
+                overlap += total
+        elif owner in (DRIVER, NONE):
+            driver += total
+        elif owner == CARD:
+            card += total
+        else:
+            unattr += total
+    resid = inst.cs_low - (wire_useful + card + driver + unattr)
+    return {"cs_low": inst.cs_low, "wire": inst.wire, "wire_useful": wire_useful,
+            "card": card, "driver": driver, "overlap": overlap, "unattributed": unattr,
+            "residual": resid,
+            "driver_share_pct": 100.0 * driver / inst.cs_low if inst.cs_low else None}
+
+
+# ---------------------------------------------------------------------------
+# The analysis
+# ---------------------------------------------------------------------------
+class Analysis(object):
+    def __init__(self):
+        self.caps = []
+        self.pairs = {}
+        self.cs_high = []
+        self.bursts = []
+        self.instances = []
+        self.skipped = []
+        self.unmatched = []
+        self.not_analysed = []
+        self.premeasure = []
+
+
+def analyse(caps, burst_tol=BURST_TOL_SAMPLES):
+    an = Analysis()
+    an.caps = caps
+    for cap in caps:
+        first = True
+        for result, gap_before, seg_index in cap.segments:
+            insts, betweens, bursts, ctx = analyse_result(cap, result, gap_before, seg_index,
+                                                          burst_tol, first)
+            first = False
+            for inst in insts + betweens:
+                key = (inst.cls, inst.kind, inst.speed)
+                pair = an.pairs.get(key)
+                if pair is None:
+                    pair = an.pairs[key] = Pair(*key)
+                pair.groups.setdefault(inst.clk, []).append(inst)
+                pair.hot = pair.hot or inst.hot
+                an.instances.append(inst)
+                for b in inst.bursts:
+                    an.bursts.append(b)
+            for item in bursts:
+                item["capture"] = cap.ident
+                an.cs_high.append(item)
+        if cap.premeasure is not None:
+            an.premeasure.append({"capture": cap.ident, "class": cap.cls, "clock_mhz": cap.clk,
+                                  "rows": cap.premeasure})
+    for pair in an.pairs.values():
+        pair.build()
+    for pair in an.pairs.values():
+        for clk, group in pair.groups.items():
+            for inst in group:
+                inst.part = partition(inst, pair)
+    return an
+
+
+# ---------------------------------------------------------------------------
+# The report
+# ---------------------------------------------------------------------------
+def tier1_rows(an):
+    """[(kind, clock, check, pass, fail, not_checked, na, first failure)] over all instances."""
+    agg = {}
+    for inst in an.instances:
+        for c in inst.checks:
+            key = (inst.cls, inst.kind, inst.clk, c["check"])
+            row = agg.setdefault(key, {PASS: 0, FAIL: 0, NOT_CHECKED: 0, NA: 0, "where": []})
+            row[c["status"]] += 1
+            if c["status"] in (FAIL, NOT_CHECKED) and len(row["where"]) < 3:
+                row["where"].append("%s: %s" % (inst.source, c["where"]))
+    return agg
+
+
+def tier1_failures(an):
+    n = sum(1 for inst in an.instances for c in inst.checks if c["status"] == FAIL)
+    n += sum(1 for item in an.cs_high if item["status"] == FAIL)
+    return n
+
+
+def burst_failures(an):
+    return sum(1 for b in an.bursts if b["status"] == FAIL)
+
+
+def hot_rank(an):
+    """Tier 2: hot-path driver-owned gaps outside card waits, ranked by cost x frequency."""
+    rows = []
+    for pair in an.pairs.values():
+        if not pair.hot:
+            continue
+        for clk in pair.clocks():
+            group = pair.groups[clk]
+            cs_low = median([i.cs_low for i in group if i.cs_low is not None])
+            card = median([i.part["card"] for i in group if getattr(i, "part", None)])
+            sectors = median([max(1, i.blocks) if i.cmd in DATA_COMMANDS else i.covers
+                              for i in group])
+            for name, g in pair.gaps.items():
+                if g["owner"] != DRIVER or g["kind"] in ("cadence", "span", "burstmax"):
+                    continue
+                st = g["per_clock"][clk]
+                if not st:
+                    continue
+                per_txn = st["median"] * st["events"]
+                us = per_txn / float(clk)
+                rows.append({"class": pair.cls, "kind": pair.kind, "speed": pair.speed,
+                             "clock_mhz": clk, "gap": name, "median_sysclks": st["median"],
+                             "events_per_txn": st["events"], "us_per_txn": us,
+                             "us_per_sector": us / max(1, sectors),
+                             "pct_of_cs_low": (100.0 * per_txn / cs_low) if cs_low else None,
+                             "card_us_in_txn": (card / float(clk)) if card is not None else None})
+    rows.sort(key=lambda r: -r["us_per_sector"])
+    return rows
+
+
+def hidden_rank(an):
+    """Tier 3: driver-owned poll cadence inside a card-wait span."""
+    rows = []
+    for pair in an.pairs.values():
+        if not pair.hot:
+            continue
+        for clk in pair.clocks():
+            for name, g in pair.gaps.items():
+                if g["kind"] != "cadence":
+                    continue
+                st = g["per_clock"][clk]
+                if not st:
+                    continue
+                stage = name[:-len(" poll cadence")]
+                span = pair.gaps.get(stage + " span") or pair.gaps.get(
+                    stage + " span (ended by the CS rise)")
+                span_st = span["per_clock"][clk] if span else None
+                rows.append({"class": pair.cls, "kind": pair.kind, "speed": pair.speed,
+                             "clock_mhz": clk, "gap": name, "owner": g["owner"],
+                             "median_sysclks": st["median"],
+                             "us": st["median"] / float(clk), "polls_per_txn": st["events"],
+                             "hidden_us_per_txn": st["median"] * st["events"] / float(clk),
+                             "wait_span_us": (span_st["median"] / float(clk)) if span_st else None})
+    rows.sort(key=lambda r: -r["hidden_us_per_txn"])
+    return rows
+
+
+def cold_rows(an):
+    """Tier 4: driver-owned gaps in kinds that are not hot, outside card waits."""
+    rows = []
+    for pair in an.pairs.values():
+        if pair.hot:
+            continue
+        for clk in pair.clocks():
+            for name, g in pair.gaps.items():
+                if g["owner"] != DRIVER or g["kind"] in ("cadence", "span", "burstmax"):
+                    continue
+                st = g["per_clock"][clk]
+                if st:
+                    rows.append({"class": pair.cls, "kind": pair.kind, "speed": pair.speed,
+                                 "clock_mhz": clk, "gap": name, "median_sysclks": st["median"],
+                                 "us": st["median"] * st["events"] / float(clk),
+                                 "n": st["n"]})
+    rows.sort(key=lambda r: (r["class"], r["kind"], -r["us"]))
+    return rows
+
+
+def unexplained_rows(an):
+    rows = []
+    for pair in an.pairs.values():
+        for name, g in pair.gaps.items():
+            if g["unexplained"]:
+                rows.append({"class": pair.cls, "kind": pair.kind, "speed": pair.speed,
+                             "gap": name, "owner": g["owner"], "reasons": g["unexplained"]})
+    for b in an.bursts:
+        if b["status"] == FAIL:
+            rows.append({"class": "bulk payload", "kind": b["kind"], "speed": "-",
+                         "gap": "idle inside a payload burst", "owner": "-",
+                         "reasons": ["%s: clock %d (byte %d, bit %d), %d sample(s) over the "
+                                     "period" % (b["source"], b["first"]["clock"],
+                                                 b["first"]["byte"], b["first"]["bit"],
+                                                 b["first"]["excess_samples"])]})
+    rows.sort(key=lambda r: (r["class"], r["kind"], r["gap"]))
+    return rows
+
+
+def throughput_rows(an):
+    rows = []
+    for key in sorted(an.pairs):
+        pair = an.pairs[key]
+        if pair.kind.startswith("between"):
+            continue
+        attributed = len(pair.clocks()) > 1
+        for clk in pair.clocks():
+            parts = [i.part for i in pair.groups[clk] if getattr(i, "part", None)]
+            if not parts:
+                continue
+            row = {"class": pair.cls, "kind": pair.kind, "speed": pair.speed, "clock_mhz": clk,
+                   "n": len(parts), "attributed": attributed}
+            for f in ("cs_low", "wire", "wire_useful", "card", "driver", "overlap",
+                      "unattributed", "residual", "driver_share_pct"):
+                row[f] = median([p[f] for p in parts if p[f] is not None])
+            group = pair.groups[clk]
+            single = [i.cs_low for i in group if i.cs_low is not None and i.blocks <= 1
+                      and i.cmd in DATA_COMMANDS]
+            row["per_sector_us"] = (median(single) / float(clk)) if single else None
+            multi = [i.cs_low / float(i.blocks) for i in group
+                     if i.cs_low is not None and i.blocks > 1]
+            row["per_block_us"] = (median(multi) / float(clk)) if multi else None
+            periods = [p for i in group for p in i.block_periods]
+            row["block_period_us"] = (median(periods) / float(clk)) if periods else None
+            cyc = [i.cycle / float(max(1, i.blocks)) for i in group if i.cycle is not None]
+            row["cycle_per_sector_us"] = (median(cyc) / float(clk)) if cyc else None
+            rows.append(row)
+    return rows
+
+
+def render(an, inputs, burst_tol):
+    L = []
+    w = L.append
+    w("# Bus-transaction audit: analysis")
+    w("")
+    w("This report describes what the captures show. It names no change and ranks nothing as worth "
+      "doing.")
+    w("")
+    w("## 1. Inputs, tolerances and definitions")
+    w("")
+    w("**Inputs:** %s." % (", ".join(inputs) if inputs else "none"))
+    w("")
+    w("**Captures analysed (VALID by `capture_inventory`):** %d (%d recorder, %d one-shot), "
+      "%d transactions measured." % (
+          len(an.caps), sum(1 for c in an.caps if c.kind == "rec"),
+          sum(1 for c in an.caps if c.kind == "oneshot"),
+          sum(1 for i in an.instances if not i.kind.startswith("between"))))
+    w("")
+    if an.skipped:
+        w("**Not analysed, graded not VALID:**")
+        for s in an.skipped:
+            w("- %s: %s: %s" % (s["capture"], s["status"], s["reason"]))
+        w("")
+    if an.unmatched:
+        w("**Not analysed, matching no expected row or arm:**")
+        for s in an.unmatched:
+            w("- %s: %s" % (s["capture"], s["why"]))
+        w("")
+    if an.not_analysed:
+        w("**Expected rows with no VALID capture (%d):** %s%s." % (
+            len(an.not_analysed), "; ".join(an.not_analysed[:12]),
+            "; ..." if len(an.not_analysed) > 12 else ""))
+        w("")
+    w("**Tolerances** (every figure is a constant of this tool):")
+    w("")
+    w("| Tolerance | Value | Why |")
+    w("|---|---|---|")
+    w("| Hub-slot jitter | %d sysclks | The plan's figure; a clean repeat differed by one 7-sysclk "
+      "quantum at most. Used for: NONE (both medians within it of zero) and the spread across "
+      "repeats at one clock before a gap is UNEXPLAINED. |" % HUB_JITTER_SYSCLKS)
+    w("| Driver gap, across the two clocks | max(%d + 2 x hp_max, %d%% of the larger) sysclks "
+      "(22 sysclks or 3%% at hp_max 7) | The 8 above is the spread between repeats at one clock. "
+      "Between clocks a driver gap also moves by up to one SCK period at each byte boundary, "
+      "because the smart pin starts the next byte on its own period boundary (half-period 7 at "
+      "320 MHz, 5 at 250). A card gap moves 22%% in sysclks between the clocks and a driver gap "
+      "at most 3%%, so the two tests do not overlap on a gap long enough to measure; a gap "
+      "passing both is UNCLASSIFIED. |" % (HUB_JITTER_SYSCLKS, int(DRIVER_REL_TOL * 100)))
+    w("| Card gap, microseconds | max(%.2f us, %d%% of the larger) | A driver gap of any length is "
+      "28%% longer in microseconds at 250 MHz than at 320, and a card gap is 0%% longer; the card "
+      "token latency varied 0.9%% between runs. 10%% leaves ten times the observed card variation "
+      "and sits well under the driver's 28%%. The floor is the resolution below which the "
+      "relative test cannot separate them (about 16 sysclks at 320 MHz). |" % (
+          CARD_ABS_TOL_US, int(CARD_REL_TOL * 100)))
+    w("| Run split | %.1f SCK periods | A rise-to-rise interval longer than this ends a run of "
+      "clocks; a run must end on an 8-clock boundary counted from the CS fall. |" % SPLIT_FACTOR)
+    w("| Idle inside a payload | %d sample(s) | The SCK period is an even number of sysclks and "
+      "is made by the smart pin, so any interval other than the period is an idle or a short "
+      "clock, not quantisation. |" % burst_tol)
+    w("| CS-high burst grouping | %.0f us | Neighbouring rises within this are one burst (the "
+      "byte-to-byte gap is about 5 us). A burst with rises %.0f us or more apart is the "
+      "bit-banged flush and is recorded, not byte-tested. |" % (BURST_GAP_US, BITBANG_PITCH_US))
+    w("")
+    w("**Definitions.** Gap: idle between the last SCK rise of one byte and the first of the next, "
+      "less one SCK period (a streamer burst reads 0). The SCK period is the modal rise-to-rise "
+      "interval of the envelope, read off the wire. CS fall to first SCK is measured from the "
+      "CS fall to the first rise, and only where the CS fall is inside the capture window. Last "
+      "SCK to CS rise is measured less one SCK period, so the last clock's own period counts as "
+      "wire time.")
+    w("")
+    w("Per transaction, with T the CS-low time: **wire** = clocks x period; **card-owned** = the "
+      "card-wait spans (R1 wait, token wait, data-response wait, busy wait: wire and polling gaps "
+      "together) plus the gaps classed CARD; **driver-owned** = the gaps classed DRIVER (or NONE) "
+      "outside a card-wait span; **overlap** = the driver-owned poll cadence inside a card-wait "
+      "span, which is a part of card-owned time and counted there only; **unattributed** = the "
+      "gaps classed MIXED or UNCLASSIFIED; **driver share** = driver-owned / T. Wire outside the "
+      "waits + card + driver + unattributed = T; the residual is printed. A transaction whose CS "
+      "fall or rise is outside the window has no T and is left out. **Per sector:** a "
+      "single-block read or write is one T; the *cycle* adds the CMD13 that follows, from the "
+      "data command's CS fall to that CMD13's CS rise. In a multi-block transfer, per block = "
+      "T / blocks, and the block period runs from the end of one block's CRC to the next's.")
+    w("")
+    w("**Owner.** DRIVER: constant in sysclks across 320 and 250 MHz. CARD: constant in "
+      "microseconds. MIXED: a positive sysclk term and a positive microsecond term fit the two "
+      "medians exactly. UNCLASSIFIED: seen at one clock only, or too short to separate, or no "
+      "positive fit; the reason is given. A gap is **UNEXPLAINED** when its spread across "
+      "repeats exceeds the hub-jitter tolerance (a card gap: the card tolerance) or it joins "
+      "bytes the wire shape does not name. Windows of one scenario overlap, so a transaction can "
+      "be counted from more than one window; n is a count of instances, not of independent "
+      "repeats.")
+    w("")
+
+    # ---- summary
+    t1 = tier1_failures(an)
+    bf = burst_failures(an)
+    un = unexplained_rows(an)
+    w("## 2. Summary")
+    w("")
+    w("- Tier-1 checks FAILED: **%d**." % t1)
+    w("- Payload bursts with idle inside: **%d** of %d." % (bf, len(an.bursts)))
+    w("- UNEXPLAINED gaps: **%d**." % len(un))
+    w("- Kinds of transaction: %d; of those on a hot path: %d." % (
+        len(set(p.kind for p in an.pairs.values() if not p.kind.startswith("between"))),
+        len(set(p.kind for p in an.pairs.values()
+                if p.hot and not p.kind.startswith("between")))))
+    w("")
+
+    # ---- tier 1
+    w("## 3. Tier 1: correctness checks, every path")
+    w("")
+    w("Spec reference: SD Physical Layer 9.10 section 7.2 (byte alignment counted from the CS "
+      "assertion) and the sections for the command CRC-7 and the data CRC-16.")
+    w("")
+    agg = tier1_rows(an)
+    w("| Class | Transaction | MHz | Check | PASS | FAIL | NOT CHECKED | N/A | Where |")
+    w("|---|---|---|---|---|---|---|---|---|")
+    for key in sorted(agg):
+        r = agg[key]
+        w("| %s | %s | %s | %s | %d | %d | %d | %d | %s |" % (
+            key[0], key[1], key[2], key[3], r[PASS], r[FAIL], r[NOT_CHECKED], r[NA],
+            "; ".join(r["where"]) if r["where"] else ""))
+    w("")
+    w("**Clocks with CS high** (whole bytes expected; the flush is bit-banged and not byte-framed):")
+    w("")
+    w("| Capture | MHz | First sample | Clocks | Result | Note |")
+    w("|---|---|---|---|---|---|")
+    for item in an.cs_high:
+        w("| %s | %s | %d | %d | %s | %s |" % (item["capture"], item["clk"], item["first_sample"],
+                                              item["clocks"], item["status"], item["what"]))
+    w("")
+
+    # ---- bursts
+    w("## 4. No idle inside a bulk payload")
+    w("")
+    w("| Capture | Transaction | MHz | Block | Clocks | Result | Where |")
+    w("|---|---|---|---|---|---|---|")
+    for b in an.bursts:
+        where = ""
+        if b["status"] == FAIL:
+            f = b["first"]
+            where = ("first idle before clock %d (byte %d, bit %d, sample %d), %d sample(s) over "
+                     "the period; %d event(s)" % (f["clock"], f["byte"], f["bit"], f["sample"],
+                                                  f["excess_samples"], b["idle_events"]))
+        w("| %s | %s | %s | %s | %d | %s | %s |" % (b["source"], b["kind"], b["clk"], b["blk"],
+                                                  b["clocks"], b["status"], where))
+    w("")
+
+    # ---- timelines
+    w("## 5. Phase timelines and owners")
+    w("")
+    tp = dict(((r["class"], r["kind"], r["speed"], r["clock_mhz"]), r)
+              for r in throughput_rows(an))
+    for key in sorted(an.pairs):
+        pair = an.pairs[key]
+        clks = pair.clocks()
+        n_inst = ", ".join("%d MHz n=%d" % (c, len(pair.groups[c])) for c in clks)
+        w("### %s: %s, %s speed" % (pair.cls, pair.kind, pair.speed))
+        w("")
+        w("Instances: %s. Hot path: %s." % (n_inst, "yes" if pair.hot else "no"))
+        w("")
+        head = "| Gap |" + "".join(" %d MHz: median sysclks (us) [min..max] n |" % c for c in clks)
+        w(head + " Owner | Note |")
+        w("|---|" + "---|" * len(clks) + "---|---|")
+        for name, g in pair.gaps.items():
+            cells = []
+            for c in clks:
+                st = g["per_clock"][c]
+                if st is None:
+                    cells.append(" - |")
+                else:
+                    cells.append(" %s (%s) [%s..%s] n=%d |" % (
+                        num(st["median"]), usf(st["median"] / float(c)), num(st["min"]),
+                        num(st["max"]), st["n"]))
+            note = g["detail"].get("reason", "")
+            if g["owner"] == MIXED:
+                note = "fit: %.0f sysclks + %.2f us" % (g["detail"]["fit_driver_sysclks"],
+                                                        g["detail"]["fit_card_us"])
+            if g["owner"] in (MIXED, UNCLASSIFIED) and g["detail"].get("sck_periods"):
+                note += ("; " if note else "") + "in SCK periods: " + ", ".join(
+                    "%.2f at %d MHz" % (v, c) for c, v in sorted(g["detail"]["sck_periods"].items(),
+                                                                reverse=True))
+            if g["unexplained"]:
+                note = ("UNEXPLAINED: " + "; ".join(g["unexplained"]) +
+                        ("; " + note if note else ""))
+            w("| %s |%s %s | %s |" % (name, "".join(cells), g["owner"], note))
+        w("")
+        rows = [tp[(pair.cls, pair.kind, pair.speed, c)] for c in clks
+                if (pair.cls, pair.kind, pair.speed, c) in tp]
+        if rows:
+            w("Throughput (median over %s complete transactions; sysclks, us in brackets):" %
+              "/".join(str(r["n"]) for r in rows))
+            w("")
+            w("| Measure |" + "".join(" %d MHz |" % r["clock_mhz"] for r in rows))
+            w("|---|" + "---|" * len(rows))
+
+            def line(label, field, scale=True):
+                cells = ""
+                for r in rows:
+                    v = r[field]
+                    cells += " %s |" % ("-" if v is None else
+                                        "%s (%s)" % (num(v), usf(v / float(r["clock_mhz"]))))
+                w("| %s |%s" % (label, cells))
+            line("CS-low time T", "cs_low")
+            line("wire time (clocks x period), all", "wire")
+            line("card-owned", "card")
+            line("driver-owned", "driver")
+            line("  of card-owned, overlap (driver work inside a card wait)", "overlap")
+            line("unattributed (MIXED / UNCLASSIFIED)", "unattributed")
+            cells = ""
+            for r in rows:
+                v = r["driver_share_pct"]
+                cells += " %s |" % ("n/a (one clock)" if not r["attributed"]
+                                    else ("-" if v is None else "%.1f%%" % v))
+            w("| driver share of T |%s" % cells)
+            line("residual (T less the parts)", "residual")
+            for label, field in (("single-block sector time (us)", "per_sector_us"),
+                                 ("sector cycle with the CMD13 that follows (us)",
+                                  "cycle_per_sector_us"),
+                                 ("per block within multi-block (us)", "per_block_us"),
+                                 ("block period, CRC end to CRC end (us)", "block_period_us")):
+                if any(r[field] is not None for r in rows):
+                    w("| %s |%s" % (label, "".join(
+                        " %s |" % usf(r[field]) if r[field] is not None else " - |"
+                        for r in rows)))
+            w("")
+        elif not pair.kind.startswith("between"):
+            w("Throughput is not computed for this group: no transaction in it has both its CS "
+              "fall and its CS rise inside the capture window.")
+            w("")
+
+    # ---- tier 2/3/4
+    w("## 6. Tier 2: hot-path driver-owned gaps, by cost x frequency")
+    w("")
+    w("Cost = the gap's median; frequency = how many times it occurs in one transaction. Per "
+      "sector divides a multi-block transaction by its blocks, and a CMD13 by the blocks of the "
+      "data command it follows. Gaps inside a card wait are tier 3.")
+    w("")
+    w("| Class | Transaction | Speed | MHz | Gap | Median sysclks | Per txn | us per txn | us per "
+      "sector | % of T | Card us in txn |")
+    w("|---|---|---|---|---|---|---|---|---|---|---|")
+    for r in hot_rank(an):
+        w("| %s | %s | %s | %d | %s | %s | x%s | %s | %s | %s | %s |" % (
+            r["class"], r["kind"], r["speed"], r["clock_mhz"], r["gap"],
+            num(r["median_sysclks"]), num(r["events_per_txn"]), usf(r["us_per_txn"]),
+            usf(r["us_per_sector"]),
+            "-" if r["pct_of_cs_low"] is None else "%.1f%%" % r["pct_of_cs_low"],
+            usf(r["card_us_in_txn"])))
+    w("")
+    unc = []
+    for pair in an.pairs.values():
+        if pair.hot and not pair.kind.startswith("between (API"):
+            for name, g in pair.gaps.items():
+                if g["owner"] in (UNCLASSIFIED, MIXED) and g["kind"] not in ("span", "burstmax"):
+                    nums = ", ".join("%s sysclks (%s us) at %d MHz" % (
+                        num(v), usf(g["detail"]["us"][c]), c)
+                        for c, v in sorted(g["detail"].get("sysclks", {}).items(),
+                                           reverse=True))
+                    unc.append("%s / %s / %s: %s: %s%s%s" % (
+                        pair.cls, pair.kind, pair.speed, name, g["owner"],
+                        (" [" + nums + "]") if nums else "",
+                        (" (" + g["detail"].get("reason", "") + ")") if g["detail"].get(
+                            "reason") else ""))
+    if unc:
+        w("Hot-path gaps with no owner (not ranked):")
+        w("")
+        for u in sorted(unc):
+            w("- " + u)
+        w("")
+    w("## 7. Tier 3: driver work inside card time")
+    w("")
+    w("Every poll gap on a hot path, with its owner. Only a gap classed DRIVER is driver work "
+      "proper; the others are listed so that a poll gap that missed the sysclk tolerance by a "
+      "few sysclks is still visible.")
+    w("")
+    w("| Class | Transaction | Speed | MHz | Poll gap | Owner | Median sysclks | us | Polls per "
+      "txn | Hidden us per txn | Card wait span us |")
+    w("|---|---|---|---|---|---|---|---|---|---|---|")
+    for r in hidden_rank(an):
+        w("| %s | %s | %s | %d | %s | %s | %s | %s | %s | %s | %s |" % (
+            r["class"], r["kind"], r["speed"], r["clock_mhz"], r["gap"], r["owner"],
+            num(r["median_sysclks"]), usf(r["us"]), num(r["polls_per_txn"]),
+            usf(r["hidden_us_per_txn"]), usf(r["wait_span_us"])))
+    w("")
+    w("## 8. Tier 4: cold-path driver-owned gaps, recorded")
+    w("")
+    w("| Class | Transaction | Speed | MHz | Gap | Median sysclks | us per txn | n |")
+    w("|---|---|---|---|---|---|---|---|")
+    for r in cold_rows(an):
+        w("| %s | %s | %s | %d | %s | %s | %s | %d |" % (
+            r["class"], r["kind"], r["speed"], r["clock_mhz"], r["gap"], num(r["median_sysclks"]),
+            usf(r["us"]), r["n"]))
+    w("")
+    w("## 9. Unexplained gaps")
+    w("")
+    if not un:
+        w("None.")
+    for r in un:
+        w("- %s / %s / %s: **%s** (%s): %s" % (r["class"], r["kind"], r["speed"], r["gap"],
+                                               r["owner"], "; ".join(r["reasons"])))
+    w("")
+    if an.premeasure:
+        w("## 10. The pre-registered edge measurements on one-shot captures")
+        w("")
+        w("From `cap_measure`, on a decode that carries the wire's own half-period. Rows with no "
+          "value are omitted.")
+        w("")
+        for item in an.premeasure:
+            rows = item["rows"]
+            w("**%s** (%s MHz):" % (item["capture"], item["clock_mhz"]))
+            if isinstance(rows, dict):
+                w("- measurement error: %s" % rows["error"])
+            elif not rows:
+                w("- no row has a value on this capture (it holds no single-block read or write)")
+            else:
+                w("- " + "; ".join("%s=%s %s" % (r["id"], r["value"], r["verdict"])
+                                   for r in rows))
+            w("")
+    return "\n".join(L)
+
+
+def as_json(an, inputs, burst_tol):
+    gaps = []
+    for key in sorted(an.pairs):
+        pair = an.pairs[key]
+        entry = {"class": pair.cls, "kind": pair.kind, "speed": pair.speed, "hot": pair.hot,
+                 "instances": dict((str(c), len(pair.groups[c])) for c in pair.clocks()),
+                 "gaps": []}
+        for name, g in pair.gaps.items():
+            entry["gaps"].append({
+                "gap": name, "type": g["kind"], "owner": g["owner"],
+                "per_clock": dict((str(c), g["per_clock"][c]) for c in pair.clocks()),
+                "detail": json_safe(g["detail"]), "unexplained": g["unexplained"]})
+        gaps.append(entry)
+    return {
+        "inputs": inputs,
+        "tolerances": {"hub_jitter_sysclks": HUB_JITTER_SYSCLKS,
+                       "driver_rel_tol": DRIVER_REL_TOL,
+                       "card_rel_tol": CARD_REL_TOL, "card_abs_tol_us": CARD_ABS_TOL_US,
+                       "split_factor": SPLIT_FACTOR, "burst_tol_samples": burst_tol,
+                       "burst_gap_us": BURST_GAP_US, "bitbang_pitch_us": BITBANG_PITCH_US},
+        "captures": [c.meta() for c in an.caps],
+        "skipped": an.skipped, "unmatched": an.unmatched, "not_analysed": an.not_analysed,
+        "summary": {"tier1_failures": tier1_failures(an),
+                    "burst_failures": burst_failures(an),
+                    "unexplained": len(unexplained_rows(an))},
+        "timelines": gaps,
+        "throughput": throughput_rows(an),
+        "tier1": [{"class": k[0], "kind": k[1], "clock_mhz": k[2], "check": k[3],
+                   "pass": v[PASS], "fail": v[FAIL], "not_checked": v[NOT_CHECKED],
+                   "n_a": v[NA], "where": v["where"]} for k, v in sorted(tier1_rows(an).items())],
+        "cs_high": an.cs_high, "bursts": an.bursts,
+        "tier2": hot_rank(an), "tier3": hidden_rank(an), "tier4": cold_rows(an),
+        "unexplained": unexplained_rows(an), "premeasure": an.premeasure,
+    }
+
+
+def json_safe(obj):
+    if isinstance(obj, dict):
+        return dict((str(k), json_safe(v)) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)):
+        return [json_safe(v) for v in obj]
+    return obj
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Analyse VALID bus captures: gaps, owners, throughput, tiers.")
+    parser.add_argument("inputs", nargs="+", help="transcript logs, or directories of *.log")
+    parser.add_argument("--scenarios", default=ci.DEFAULT_TABLE, help="the scenario table")
+    parser.add_argument("--json", action="store_true", help="machine-readable output")
+    parser.add_argument("--no-measure", action="store_true",
+                        help="skip the cap_measure rows on one-shot captures")
+    parser.add_argument("--burst-tol-samples", type=int, default=BURST_TOL_SAMPLES,
+                        help="allowed difference between a payload interval and the SCK period")
+    args = parser.parse_args(argv)
+    try:
+        table = ci.parse_scenarios(args.scenarios)
+    except (ci.TableError, OSError) as exc:
+        print("bus_audit: cannot read the scenario table: %s" % exc, file=sys.stderr)
+        return 2
+    files = ci.gather_files(args.inputs)
+    missing = [f for f in files if not os.path.isfile(f)]
+    if missing or not files:
+        print("bus_audit: no such transcript: %s" % (missing or args.inputs), file=sys.stderr)
+        return 2
+    caps, skipped, unmatched = load_captures(files, table, measure=not args.no_measure)
+    if not caps:
+        print("bus_audit: none of the %d transcript(s) holds a VALID capture" % len(files),
+              file=sys.stderr)
+        for s in skipped + unmatched:
+            print("  %s: %s" % (s["capture"], s.get("reason", s.get("why"))), file=sys.stderr)
+        return 2
+    an = analyse(caps, args.burst_tol_samples)
+    an.skipped, an.unmatched = skipped, unmatched
+    an.not_analysed = missing_rows(table, caps)
+    if args.json:
+        print(json.dumps(as_json(an, args.inputs, args.burst_tol_samples), indent=2,
+                         default=str))
+    else:
+        print(render(an, args.inputs, args.burst_tol_samples))
+    return 1 if (tier1_failures(an) or burst_failures(an)) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
