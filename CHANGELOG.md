@@ -1213,6 +1213,16 @@ behave alike, and high-speed mode can be left without stranding the card.
   driver still does not negotiate high speed on its own — `attemptHighSpeed()`
   remains opt-in.
 
+- **High speed is opt-in, and heat and card wear at it are not characterized.** Running
+  the bus at 50 MHz does more work per second, which is a thermal cost to the whole system
+  whose weight depends on the application, so the driver never chooses it for you: call
+  `attemptHighSpeed()`, or `setHighSpeedNegotiation(HS_ALWAYS)` before `mount()`. Its
+  verification proves the data is correct at the high clock. It says nothing about whether a
+  card holds that clock as it warms under sustained traffic, or about the card's life, and
+  neither has been measured for any card. Before shipping a product that uses high speed, run
+  a sustained workload on the cards you will ship (`SD-CARD-PERFORMANCE.md`, Key
+  Observations).
+
 ## [1.7.0] - 2026-08-14
 
 Data-losing file operations are fixed, failures the driver detected but discarded are now reported, and files a PC wrote behave correctly.

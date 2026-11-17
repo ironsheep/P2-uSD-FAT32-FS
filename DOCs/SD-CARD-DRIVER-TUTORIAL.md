@@ -1682,6 +1682,14 @@ sd.setHighSpeedNegotiation(sd.HS_ALWAYS)
 status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
 ```
 
+**Heat and card wear at high speed are not characterized.** High speed is opt-in because a card
+running at 50 MHz does more work per second, a thermal cost to your whole system that only your
+application can weigh. The verification `attemptHighSpeed()` runs proves the data is correct at
+the high clock. It does not show whether a card holds that clock as it warms under sustained
+traffic, or whether the card's life is shortened; neither has been measured for any card. Before
+shipping a product that uses high speed, run a sustained workload on the cards you will ship (see
+`SD-CARD-PERFORMANCE.md`, Key Observations).
+
 ### SD_INCLUDE_DEBUG - Diagnostic Methods
 
 For driver development, debugging, and regression testing. Includes CRC diagnostic getters, internal state inspection, and display utilities.
