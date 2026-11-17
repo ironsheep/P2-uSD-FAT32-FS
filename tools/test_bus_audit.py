@@ -561,6 +561,26 @@ def _run(tmp):
     check("the stop frame's R1 and its tail are not a 'trailing' or a token",
           "trailing" not in labels and "blk3 etok" not in labels and sh.roles[-1] == "trail",
           str(labels[-20:]))
+    # --- a block the capture cuts off keeps 512 payload bytes, and its CRC is a CRC --------
+    mw = multi_write().bytes
+    # the data holds $FC and $FE bytes, so block 2's token is found from block 1's: token, 512
+    # data, 2 CRC, 2 response, 4 busy, release, 1 idle (write); token, 512, 2 CRC, 3 polls (read)
+    tok2 = [k for k, x in enumerate(mw) if x.mosi == 0xFC][0] + 523
+    for extra, want_crc in ((513, 1), (512, 0), (100, 0)):
+        shc = ba.shape_envelope(FakeTxn(mw[:tok2 + 1 + extra]), cut=True)
+        labels = [ba.stage_label(shc, k) for k in range(tok2 + 1, tok2 + 1 + extra)]
+        check("a write cut %d bytes after block 2's token: %d payload bytes, %d CRC byte(s), "
+              "truncated" % (extra, min(extra, 512), want_crc),
+              labels.count("blk2 payload") == min(extra, 512)
+              and labels.count("blk2 CRC") == want_crc and shc.truncated,
+              str(sorted(set(labels))))
+    mr = multi_read().bytes
+    rtok2 = [k for k, x in enumerate(mr) if x.miso == 0xFE][0] + 518
+    shr = ba.shape_envelope(FakeTxn(mr[:rtok2 + 1 + 513]), cut=True)
+    labels = [ba.stage_label(shr, k) for k in range(rtok2 + 1, rtok2 + 514)]
+    check("a read cut one byte into block 2's CRC: 512 payload bytes and 1 CRC byte",
+          labels.count("blk2 payload") == 512 and labels.count("blk2 CRC") == 1,
+          str(sorted(set(labels))))
     sh2 = ba.shape_envelope(multi_read(stop=False))
     check("a two-block read with no stop frame in the envelope is shaped as before",
           [f["cmd"] for f in sh2.frames] == [18] and sh2.stop_first is None
@@ -573,25 +593,82 @@ def _run(tmp):
           not ba.explain_spread(span_stats, 320, ba.UNCLASSIFIED, "token wait span", "span"))
     check("the same spread on a driver gap of that size is UNEXPLAINED",
           ba.explain_spread(span_stats, 320, ba.UNCLASSIFIED, "x", "gap"))
-    check("a span varying past the card tolerance is UNEXPLAINED, as a card gap",
-          any("card gap varies" in r for r in ba.explain_spread(
-              {"n": 3, "median": 32000, "spread": 8000}, 320, ba.UNCLASSIFIED, "x span", "span")))
+    check("a span varying past the card tolerance is still not UNEXPLAINED: its length is the "
+          "card's choice, reported with its range",
+          not ba.explain_spread({"n": 3, "median": 32000, "spread": 8000}, 320, ba.UNCLASSIFIED,
+                                "x span", "span")
+          and not ba.explain_spread({"n": 3, "median": 32000, "spread": 8000}, 320, ba.CARD,
+                                    "x span", "span"))
 
-    # --- jitter over the hub-jitter tolerance is UNEXPLAINED -----------------------------
-    jit = []
-    for clk in (320, 250):
-        for rep, gap in enumerate((1500, 1506, 1512)):
-            _, c = write_cap(clk, byte_gap=gap)
-            c.ident = "j%d.%d" % (clk, rep)
-            jit.append(c)
-    anj = ba.analyse(jit)
-    jg = kind_pair(anj).gaps["cmd byte 0 → cmd byte 1"]
-    check("a gap spreading 12 sysclks over three repeats is UNEXPLAINED at both clocks, though "
-          "its medians still read DRIVER", jg["owner"] == ba.DRIVER and len(jg["unexplained"]) == 2
-          and "spread 12 sysclks across 3 repeats" in jg["unexplained"][0], str(jg))
-    check("a spread of exactly 8 is within the tolerance",
+    # --- jitter over the spread limit, inside one build, is UNEXPLAINED ------------------
+    # The synthetic SCK period is 14 sysclks, so a byte gap may spread 8 + 14 = 22.
+    def jitter_caps(values_by_build):
+        caps = []
+        for clk in (320, 250):
+            for build, values in values_by_build:
+                for rep, gap in enumerate(values):
+                    _, c = write_cap(clk, byte_gap=gap)
+                    c.ident = "j%d.%s.%d" % (clk, build, rep)
+                    c.layout = build
+                    caps.append(c)
+        return caps
+    jg = kind_pair(ba.analyse(jitter_caps([("b1", (1500, 1510, 1524))]))).gaps[
+        "cmd byte 0 → cmd byte 1"]
+    check("a gap spreading 24 sysclks over three repeats of one build is UNEXPLAINED at both "
+          "clocks (limit 8 + one 14-sysclk period), though its medians still read DRIVER",
+          jg["owner"] == ba.DRIVER and len(jg["unexplained"]) == 2
+          and "spread 24 sysclks across 3 repeats of one build" in jg["unexplained"][0]
+          and "(limit 22)" in jg["unexplained"][0], str(jg["unexplained"]))
+    jg = kind_pair(ba.analyse(jitter_caps([("b1", (1500, 1510, 1518))]))).gaps[
+        "cmd byte 0 → cmd byte 1"]
+    check("a spread of 18 is within the limit at both clocks (8 + 14 at 320, 8 + 10 at 250)",
+          not jg["unexplained"], str(jg["unexplained"]))
+    jg = kind_pair(ba.analyse(jitter_caps([("b1", (1500, 1512, 1522))]))).gaps[
+        "cmd byte 0 → cmd byte 1"]
+    check("a spread of 22 is within the limit at 320 and past it at 250, where the period is 10",
+          len(jg["unexplained"]) == 1 and "at 250 MHz (limit 18)" in jg["unexplained"][0],
+          str(jg["unexplained"]))
+    jg = kind_pair(ba.analyse(jitter_caps([("b1", (1500, 1500)), ("b2", (1540, 1540))]))).gaps[
+        "cmd byte 0 → cmd byte 1"]
+    check("two builds 40 sysclks apart, each steady, are not UNEXPLAINED: the difference is "
+          "reported as build medians, and the instances carry their build",
+          not jg["unexplained"] and jg["per_clock"][320]["builds"] == 2
+          and jg["per_clock"][320]["build_median_range"] == 40
+          and jg["per_clock"][320]["within_build_spread"] == 0
+          and set(i["build"] for i in jg["instances"][320]) == {"b1", "b2"}, str(jg["per_clock"]))
+    jg = kind_pair(ba.analyse(jitter_caps([("b1", (1500, 1530)), ("b2", (1540, 1540))]))).gaps[
+        "cmd byte 0 → cmd byte 1"]
+    check("but one of those builds spreading 30 on its own is UNEXPLAINED",
+          len(jg["unexplained"]) == 2, str(jg["unexplained"]))
+    check("with no period known the limit is the jitter alone: 8 passes, 9 is UNEXPLAINED",
           not ba.explain_spread({"n": 3, "median": 1500, "spread": 8}, 320, ba.DRIVER, "x")
           and ba.explain_spread({"n": 3, "median": 1500, "spread": 9}, 320, ba.DRIVER, "x"))
+    check("a CS-high gap has no SCK edge and gets the jitter alone, whatever the period",
+          ba.explain_spread({"n": 3, "median": 30000, "spread": 9}, 320, ba.DRIVER, "CS high",
+                            "gap", 14)
+          and not ba.explain_spread({"n": 3, "median": 1500, "spread": 22}, 320, ba.DRIVER,
+                                    "x", "gap", 14))
+
+    # --- the build is read from the transcript's start-up lines --------------------------
+    tmpd = tempfile.mkdtemp()
+    try:
+        logp = os.path.join(tmpd, "t.log")
+        with io.open(logp, "w", encoding="utf-8") as fh:
+            fh.write(u"[t] Cog0  INIT $0000_0000 $0000_0000 load\n"
+                     u"[t] Cog0  INIT $0000_0FA8 $0001_3DFC jump\n"
+                     u"[t] Cog1  INIT $0000_0FA8 $0000_1934 jump\n"
+                     u"[t] Cog1  REC S0 dataEnd=$0000_3DC1 varAt=$0001_3DE8 extent=x\n"
+                     u"[t] Cog2  INIT $0000_0FA8 $0009_9999 jump\n")
+        lay = ba.layout_of(logp)
+        check("layout_of names the build by each cog's first INIT jump and the recorder's REC S0",
+              lay == "cog0=0000_0FA8/0001_3DFC cog1=0000_0FA8/0000_1934 cog2=0000_0FA8/0009_9999 "
+                     "dataEnd=$0000_3DC1 varAt=$0001_3DE8", lay)
+        with io.open(logp, "w", encoding="utf-8") as fh:
+            fh.write(u"no layout here\n")
+        check("a transcript that prints no layout has build '' (pooled with the unknown)",
+              ba.layout_of(logp) == "" and ba.layout_of(os.path.join(tmpd, "absent")) == "")
+    finally:
+        shutil.rmtree(tmpd)
     check("a card gap may vary by the card tolerance, not by the sysclk one",
           not ba.explain_spread({"n": 3, "median": 32000, "spread": 800}, 320, ba.CARD, "x")
           and ba.explain_spread({"n": 3, "median": 32000, "spread": 8000}, 320, ba.CARD, "x"))

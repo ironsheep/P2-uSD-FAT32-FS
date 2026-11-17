@@ -78,7 +78,24 @@ What the tier-1 judgement does with the recorder's limits and the driver's own f
   * an envelope whose start the recorder overwrote is a fragment unless its first command frame
     has a valid CRC-7; a fragment names no command, is listed, and feeds no gap statistic;
   * statistics are kept per scenario (a recorder capture's class carries its scenario id), and the
-    JSON lists every instance behind a gap (capture, scenario, window, repeat, value).
+    JSON lists every instance behind a gap (capture, scenario, window, repeat, build, value).
+
+REPEATS, AND WHAT COUNTS AS ONE
+-------------------------------
+A repeat is the same call in the same BUILD: the same program layout. Spin2 timing follows the hub
+addresses of the code and data it touches, so two builds of one vehicle that differ only in a
+test's own code can put the same driver gap tens of sysclks apart, the same each time either runs.
+A build is named by the layout its transcript prints at start-up (layout_of): every cog's INIT
+addresses and, on the recorder, its REC S0 data end and VAR address. The spread across repeats
+that can make a gap UNEXPLAINED is taken inside one build. Between builds the medians are
+reported as the gap's layout sensitivity, which is a fact about placement, never a spread.
+Within one build a driver gap may spread by the hub-slot jitter plus one SCK period, because each
+byte starts on the smart pin's own period boundary, so a code path whose length moves by the
+jitter can cross one boundary. This is the same alignment the cross-clock test allows at each
+clock. The CS-high gap between transactions has no SCK edge and gets the jitter alone.
+A card-wait span (first poll byte to the byte that ends the wait) is a length the card chooses:
+it is reported with its range, and is never UNEXPLAINED for varying. The poll cadence inside it is
+a driver gap and is judged as one.
 
 This tool describes. It names no change and ranks nothing as worth doing.
 
@@ -90,8 +107,10 @@ VALID capture.
 
 import argparse
 import bisect
+import io
 import json
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -107,8 +126,11 @@ import rec_extract  # noqa: E402
 # Tolerances. Every one is printed in the report header.
 # ---------------------------------------------------------------------------
 # Hub-slot jitter: the audit plan's figure, and the largest difference two clean repeats of one
-# gap showed (a 7-sysclk quantum, the half-period-7 grid phase).
+# gap showed (a 7-sysclk quantum, the half-period-7 grid phase). Across repeats of one build a gap
+# with an SCK edge at either end may also cross one SCK period boundary (see REPEATS above), so its
+# spread limit is this plus one period; a gap with no SCK edge (GRID_FREE_GAPS) gets this alone.
 HUB_JITTER_SYSCLKS = 8
+GRID_FREE_GAPS = ("CS high",)
 # The cross-clock DRIVER test has its own tolerance. The 8 above is the spread between repeats at
 # one clock. Between two clocks a driver gap also moves by up to one SCK period at each byte
 # boundary, because the smart pin starts the next byte on its own period boundary (half-period 7
@@ -354,6 +376,18 @@ def _record_block(sh, kind, blk, b, first, last, crc_first, lane, pre):
                       "crc_ok": seen == want})
 
 
+def _put_cut_block(sh, tok, end, pre, blk):
+    """A block whose end the capture cut off, token at `tok`, bytes up to `end`: at most 512
+    payload bytes, then the CRC bytes that made it into the window. Labelling every byte after
+    the token as payload would turn the payload-to-CRC gap into an 'inter-byte' gap."""
+    pay_end = min(end, tok + 513)
+    for k in range(tok + 1, pay_end):
+        _put(sh, k, pre + "payload", blk)
+    for k in range(pay_end, min(end, tok + 515)):
+        _put(sh, k, pre + "crc", blk)
+    sh.truncated = True
+
+
 def _scan_read(sh, b, i, n, cmd, pre):
     blocks = 0
     while True:
@@ -394,9 +428,7 @@ def _scan_read(sh, b, i, n, cmd, pre):
             continue
         stop = _find_valid_frame(b, j + 1, n)
         end = stop if stop is not None else n
-        for k in range(j + 1, end):
-            _put(sh, k, pre + "payload", blocks)
-        sh.truncated = True
+        _put_cut_block(sh, j, end, pre, blocks)
         return end
 
 
@@ -442,9 +474,7 @@ def _scan_write(sh, b, i, n, cmd, pre):
             _put(sh, k, pre + "wpre", blocks)
         _put(sh, j, pre + "stok", blocks)
         if j + 1 + 514 > n:
-            for k in range(j + 1, n):
-                _put(sh, k, pre + "payload", blocks)
-            sh.truncated = True
+            _put_cut_block(sh, j, n, pre, blocks)
             return n
         for k in range(j + 1, j + 513):
             _put(sh, k, pre + "payload", blocks)
@@ -657,6 +687,7 @@ class Instance(object):
         self.win = ""
         self.rep = 0
         self.seg = 0
+        self.layout = ""            # the build of the capture it came from
 
     def add(self, name, kind, value):
         o = self.obs.get(name)
@@ -1075,8 +1106,9 @@ class Cap(object):
     """One VALID capture: its decoded segments and what it is."""
 
     def __init__(self, ident, kind, cls, clk, source, sid="", win="", rep=0, speed="",
-                 guard=False):
+                 guard=False, layout=""):
         self.ident = ident
+        self.layout = layout        # the build, as layout_of() names it; "" when not known
         self.kind = kind            # rec | oneshot
         self.cls = cls
         self.clk = clk
@@ -1092,7 +1124,37 @@ class Cap(object):
     def meta(self):
         return {"ident": self.ident, "kind": self.kind, "class": self.cls, "clock_mhz": self.clk,
                 "scenario": self.sid, "window": self.win, "repeat": self.rep,
-                "source": self.source, "segments": len(self.segments)}
+                "source": self.source, "build": self.layout, "segments": len(self.segments)}
+
+
+LAYOUT_SCAN_LINES = 400
+_COG_INIT = re.compile(r"Cog(\d)\s+INIT \$([0-9A-Fa-f_]+) \$([0-9A-Fa-f_]+) jump")
+_REC_S0 = re.compile(r"REC S0 dataEnd=(\S+) varAt=(\S+)")
+
+
+def layout_of(path):
+    """The build a transcript ran, named by the layout it prints at start-up: each cog's INIT
+    addresses (the first per cog) and the recorder's REC S0 data end and VAR address. Two builds
+    with one layout time alike; a different layout is a different build. "" when none is printed
+    in the first LAYOUT_SCAN_LINES lines, and then the capture is pooled with the others whose
+    build is not known."""
+    cogs, rec = {}, ""
+    try:
+        with io.open(path, encoding="utf-8", errors="replace") as fh:
+            for n, line in enumerate(fh):
+                if n >= LAYOUT_SCAN_LINES:
+                    break
+                m = _COG_INIT.search(line)
+                if m and m.group(1) not in cogs:
+                    cogs[m.group(1)] = "%s/%s" % (m.group(2), m.group(3))
+                m = _REC_S0.search(line)
+                if m and not rec:
+                    rec = " dataEnd=%s varAt=%s" % (m.group(1), m.group(2))
+    except (IOError, OSError):
+        return ""
+    if not cogs:
+        return ""
+    return " ".join("cog%s=%s" % (c, cogs[c]) for c in sorted(cogs)) + rec
 
 
 def cap_from_result(result, ident="synthetic", cls="synthetic", clk=None, kind="oneshot",
@@ -1127,6 +1189,7 @@ def load_captures(files, table, measure=True):
     for path in files:
         scan = ci.LogScan(path)
         name = scan.name
+        build = layout_of(path)
         for label, chunk in scan.recorder:
             mhz = label["clk"] // 1_000_000 if isinstance(label.get("clk"), int) else None
             key = (label.get("arm"), mhz, label.get("id"), label.get("win"), label.get("rep"))
@@ -1146,7 +1209,7 @@ def load_captures(files, table, measure=True):
             cap = Cap("%s#%s" % (name, label.get("seq")), "rec", "recorder " + str(label["arm"]),
                       mhz, name, sid=label.get("id"), win=label.get("win"),
                       rep=label.get("rep"), speed=label.get("speed", ""),
-                      guard=label.get("id") not in ci.NO_GUARD)
+                      guard=label.get("id") not in ci.NO_GUARD, layout=build)
             for seg in segs:
                 if seg.decoded is not None:
                     gap = None if seg.gap_before is None else seg.gap_before
@@ -1168,7 +1231,7 @@ def load_captures(files, table, measure=True):
                 continue
             result = oneshot_result(block)
             cap = Cap("%s#%d" % (name, n), "oneshot", "one-shot " + spec.name, mhz, name,
-                      sid=spec.name, speed="high" if spec.hs else "default")
+                      sid=spec.name, speed="high" if spec.hs else "default", layout=build)
             cap.segments.append((result, None, 0))
             if measure:
                 cap.premeasure = premeasure(result)
@@ -1272,25 +1335,50 @@ def classify(hi, lo, clk_hi, clk_lo, period_hi=None, period_lo=None):
     return UNCLASSIFIED, detail
 
 
-def explain_spread(stats, clk, owner, name, kind=None):
-    """Reasons a gap is UNEXPLAINED: a spread across repeats over the hub-jitter tolerance (a
-    card gap may vary by the card tolerance instead), or bytes the shape did not name. A card-wait
-    span (`kind` "span": the time from the first poll byte to the byte that ends the wait) is the
-    card's by the wire shape, so it is judged against the card tolerance whatever owner two-clock
-    arithmetic gave it, including none at all."""
+def spread_limit(name, period=None):
+    """The spread across repeats of one build a driver gap may show, in sysclks: the hub-slot
+    jitter, plus one SCK period when the gap has an SCK edge at either end (see REPEATS)."""
+    if name in GRID_FREE_GAPS or not period:
+        return HUB_JITTER_SYSCLKS
+    return HUB_JITTER_SYSCLKS + period
+
+
+def explain_spread(stats, clk, owner, name, kind=None, period=None):
+    """Reasons a gap is UNEXPLAINED: a spread across repeats of ONE build over spread_limit() (a
+    card gap may vary by the card tolerance instead), or bytes the shape did not name. `stats` is
+    the widest build's statistics, never a pool of builds. A card-wait span (`kind` "span": the
+    time from the first poll byte to the byte that ends the wait) is a length the card chooses: it
+    is reported with its range and is never UNEXPLAINED for varying. `period` is the SCK period in
+    sysclks at this clock."""
     reasons = []
     if "unframed" in name:
         reasons.append("it joins bytes the wire shape does not name")
-    if stats is not None and stats["n"] > 1:
-        if owner == CARD or kind == "span":
+    if stats is not None and stats["n"] > 1 and kind != "span":
+        if owner == CARD:
             us = stats["spread"] / float(clk)
             if us > CARD_REL_TOL * max(1e-9, abs(stats["median"]) / float(clk)) + CARD_ABS_TOL_US:
-                reasons.append("card gap varies by %.2f us across %d repeats at %d MHz" % (
-                    us, stats["n"], clk))
-        elif stats["spread"] > HUB_JITTER_SYSCLKS:
-            reasons.append("spread %s sysclks across %d repeats at %d MHz (limit %d)" % (
-                num(stats["spread"]), stats["n"], clk, HUB_JITTER_SYSCLKS))
+                reasons.append("card gap varies by %.2f us across %d repeats of one build at %d "
+                               "MHz" % (us, stats["n"], clk))
+        else:
+            limit = spread_limit(name, period)
+            if stats["spread"] > limit:
+                reasons.append("spread %s sysclks across %d repeats of one build at %d MHz "
+                               "(limit %s)" % (num(stats["spread"]), stats["n"], clk, num(limit)))
     return reasons
+
+
+def by_build(pairs):
+    """[(build, stats)] for (build, value) pairs, one entry per build, in build order."""
+    groups = {}
+    for build, value in pairs:
+        groups.setdefault(build, []).append(value)
+    return [(b, stats_of(groups[b])) for b in sorted(groups)]
+
+
+def widest_build(builds):
+    """The statistics of the build whose repeats spread most (n > 1), or None."""
+    multi = [st for _, st in builds if st and st["n"] > 1]
+    return max(multi, key=lambda st: st["spread"]) if multi else None
 
 
 class Pair(object):
@@ -1320,13 +1408,23 @@ class Pair(object):
                     kinds[name] = o.kind
         for name in sorted(order, key=lambda n: sum(order[n]) / float(len(order[n]))):
             per = {}
+            builds_at = {}
             for clk in clks:
                 vals = [inst.obs[name].scalar() for inst in self.groups[clk] if name in inst.obs]
                 evs = [len(inst.obs[name].values) for inst in self.groups[clk]
                        if name in inst.obs]
+                builds = by_build([(inst.layout, inst.obs[name].scalar())
+                                   for inst in self.groups[clk] if name in inst.obs])
+                builds_at[clk] = builds
                 st = stats_of(vals)
                 if st:
                     st["events"] = median(evs)
+                    st["builds"] = len(builds)
+                    meds = [b["median"] for _, b in builds]
+                    # how far apart the builds' medians sit: layout sensitivity, not spread
+                    st["build_median_range"] = max(meds) - min(meds) if len(meds) > 1 else 0
+                    wide = widest_build(builds)
+                    st["within_build_spread"] = wide["spread"] if wide else None
                 per[clk] = st
             hi, lo = clks[0], clks[-1]
             if len(clks) > 1:
@@ -1336,11 +1434,12 @@ class Pair(object):
                 owner, detail = UNCLASSIFIED, {"reason": "seen at one clock only (%s MHz)" % hi}
             unexplained = []
             for clk in clks:
-                unexplained += explain_spread(per[clk], clk, owner, name, kinds[name])
+                unexplained += explain_spread(widest_build(builds_at[clk]), clk, owner, name,
+                                              kinds[name], self.period_sys(clk))
             where = dict(
                 (clk, [{"capture": inst.ident, "scenario": inst.scen, "window": inst.win,
                         "repeat": inst.rep, "segment": inst.seg, "transaction": inst.index,
-                        "sysclks": inst.obs[name].scalar()}
+                        "build": inst.layout, "sysclks": inst.obs[name].scalar()}
                        for inst in self.groups[clk] if name in inst.obs]) for clk in clks)
             self.gaps[name] = {"kind": kinds[name], "per_clock": per, "owner": owner,
                                "detail": detail, "unexplained": unexplained,
@@ -1407,8 +1506,8 @@ def analyse(caps, burst_tol=BURST_TOL_SAMPLES):
                                                           burst_tol, first)
             first = False
             for inst in insts + betweens:
-                inst.ident, inst.scen, inst.win, inst.rep, inst.seg = (
-                    cap.ident, cap.sid, cap.win, cap.rep, seg_index)
+                inst.ident, inst.scen, inst.win, inst.rep, inst.seg, inst.layout = (
+                    cap.ident, cap.sid, cap.win, cap.rep, seg_index, cap.layout)
                 if inst.fragment:
                     # listed, and checked where it can be, but no gap of it is a statistic
                     if not inst.kind.startswith("between"):
@@ -1635,8 +1734,14 @@ def render(an, inputs, burst_tol):
     w("| Tolerance | Value | Why |")
     w("|---|---|---|")
     w("| Hub-slot jitter | %d sysclks | The plan's figure; a clean repeat differed by one 7-sysclk "
-      "quantum at most. Used for: NONE (both medians within it of zero) and the spread across "
-      "repeats at one clock before a gap is UNEXPLAINED. |" % HUB_JITTER_SYSCLKS)
+      "quantum at most. Used for: NONE (both medians within it of zero), and the spread across "
+      "repeats of one build before a CS-high gap is UNEXPLAINED. |" % HUB_JITTER_SYSCLKS)
+    w("| Driver gap, across repeats of one build | %d sysclks + one SCK period | A repeat is the "
+      "same build (the same layout, read from the transcript's start-up lines); between builds "
+      "the medians are layout sensitivity and are reported, never judged as spread. Each byte "
+      "starts on the smart pin's period boundary, so a path moving by the jitter can cross one "
+      "boundary: the same alignment the cross-clock test allows. A card-wait span is the card's "
+      "choice and is reported with its range, not judged. |" % HUB_JITTER_SYSCLKS)
     w("| Driver gap, across the two clocks | max(%d + 2 x hp_max, %d%% of the larger) sysclks "
       "(22 sysclks or 3%% at hp_max 7) | The 8 above is the spread between repeats at one clock. "
       "Between clocks a driver gap also moves by up to one SCK period at each byte boundary, "
@@ -1801,6 +1906,12 @@ def render(an, inputs, burst_tol):
                 note += ("; " if note else "") + "in SCK periods: " + ", ".join(
                     "%.2f at %d MHz" % (v, c) for c, v in sorted(g["detail"]["sck_periods"].items(),
                                                                 reverse=True))
+            layout = ["%s across %d builds at %d MHz" % (
+                num(g["per_clock"][c]["build_median_range"]), g["per_clock"][c]["builds"], c)
+                for c in clks if g["per_clock"][c] and g["per_clock"][c].get("builds", 1) > 1
+                and g["per_clock"][c]["build_median_range"]]
+            if layout:
+                note += ("; " if note else "") + "build medians differ by " + ", ".join(layout)
             if g["unexplained"]:
                 note = ("UNEXPLAINED: " + "; ".join(g["unexplained"]) +
                         ("; " + note if note else ""))
