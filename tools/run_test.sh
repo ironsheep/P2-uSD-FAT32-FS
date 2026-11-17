@@ -80,7 +80,7 @@ usage() {
     echo "  -u         - Pass -u to pnut-term-ts: dump USB-level TX/RX bytes for study"
     echo "  --cache-verify - Compile twice, cached and uncached, and FAIL if they differ."
     echo "                   AUTOMATIC below pnut-ts v1.55.5, which is where the cache"
-    echo "                   defect we reported on 2026-08-30 was fixed. At or above that"
+    echo "                   object-cache defect was fixed. At or above that"
     echo "                   version the guard is off and a plain --cache build is used."
     echo "                   This flag forces it on regardless of version."
     echo "                   Force off for one run with: CACHE_VERIFY=0 ./run_test.sh ..."

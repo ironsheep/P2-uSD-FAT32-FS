@@ -79,7 +79,9 @@
 ''      into a full directory that grows, into the last slot on a full volume, the refusals (same
 ''      directory, a directory as source, E_FILE_OPEN, no destination, a file as destination,
 ''      E_DISK_FULL, E_DIR_FULL, a directory read that fails), and the long-name pieces;
-''   5. the names newDirectory(), createFileContiguous() and rename() refuse whole.
+''   5. the names newDirectory(), createFileContiguous() and rename() refuse whole;
+''   6. createFileContiguous() into a directory with no free slot, which grows by one zeroed
+''      cluster for the entry.
 ''
 '' HELD ELSEWHERE. A delete's chain rules (every chain shape, E_BAD_CHAIN before any write, a FAT
 '' read or write that fails, the next-free hint) are the FAT-maintenance silo's
@@ -417,6 +419,9 @@ DAT { names }
     lnMl            BYTE    "A long name that moves", 0
     nmDir2          BYTE    "FOMDIR     "
 
+    ' createFileContiguous()
+    nmCc            BYTE    "FOCC    TXT"
+
     ' Names a create or rename must refuse whole. Each is NUL ended; a byte that cannot be typed
     ' in a string is written as a number.
     nmNr            BYTE    "FONR    TXT"
@@ -503,6 +508,7 @@ PRI runTests() | status
     renameGroup()
     moveGroup()
     nameGroup()
+    contigGroup()
 
 PRI oracleReady() : bReady | mask, cardMask, status, vbr
 ' The oracle's known answers, printed as one instrument verdict, then its reading of the card's
@@ -3827,6 +3833,66 @@ PRI nameGroup()
     nameTooLong()
     nameForbidden()
     nameControl()
+
+' =================================================================================================
+' Group 6: createFileContiguous() in a directory with no free slot
+' =================================================================================================
+
+PRI contigGroup()
+' createFileContiguous(): the directory it creates in grows when it has no free slot.
+
+    utils.startTestGroup(@"createFileContiguous()")
+    ccGrow()
+
+PRI ccGrow() | bOk, handle, closeStatus, predicted, length, lastCell, walkStatus, second, secondStatus, zeroAt, zeroStatus, bEntry
+' B's only cluster filled with fillers in every slot after its dot entries; a one-cluster file
+' created in it by createFileContiguous() and closed empty, which gives its reservation back.
+'
+' @local bOk - The fixture is as planned
+' @local handle - createFileContiguous()'s handle
+' @local closeStatus - closeFileHandle()'s status
+' @local predicted - The cluster B grows into
+' @local length - B's chain's length after
+' @local lastCell - Its end mark
+' @local walkStatus - The walk's status
+' @local second - B's second cluster
+' @local secondStatus - Its lookup's status
+' @local zeroAt - The first byte of the new cluster after its first slot that is not 0, or -1
+' @local zeroStatus - That check's status
+' @local bEntry - The new entry is the first slot of the new cluster and names no cluster
+
+    ifnot open(@"createFileContiguous() in a directory with no free slot grows it by one zeroed cluster linked after its last in both FATs: the entry takes the new cluster's first slot, and FSInfo's free count is one lower after sync() (raw)")
+        return
+    bOk := newSub(DIR_B)
+    if bOk
+        bOk := fillSlots(DIR_B, 2, slotsPerClus - 1, TRUE)
+    predicted := 0
+    if bOk
+        predicted := growPrediction(dirClus[DIR_B])
+        bOk := predicted <> 0
+    if bOk
+        bOk := snapStart(M_ALL, FALSE)
+    if fixture(bOk, 7)
+        handle := sd.createFileContiguous(pathInto(@pathBuf, DIR_B, @nmCc), 1)
+        closeStatus := sd.SUCCESS
+        if handle >= 0
+            closeStatus := sd.closeFileHandle(handle)
+        utils.evaluateSubBool(handle >= 0, @"createFileContiguous() into the full B returns a handle", TRUE)
+        utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+        length, lastCell, walkStatus := map.chainWalk(dirClus[DIR_B], 0, map.CHECK_FAT2)
+        second, secondStatus := map.chainCluster(dirClus[DIR_B], 1)
+        utils.evaluateSubBool(walkStatus == sd.SUCCESS AND length == 2 AND secondStatus == sd.SUCCESS AND second == predicted, @"B's chain is two clusters, the second the first free one after the first, FAT2 equal to FAT1 (raw)", TRUE)
+        bEntry := locate(DIR_B, @nmCc) AND fSec == map.clusterSector(predicted) AND fOfs == 0 AND fClus == 0
+        utils.evaluateSubBool(bEntry, @"the new cluster's first slot holds the file's entry, with size 0 and first cluster 0 (raw)", TRUE)
+        zeroAt, zeroStatus := map.clusterZeroFrom(predicted, ENTRY_BYTES)
+        utils.evaluateSubBool(zeroStatus == sd.SUCCESS AND zeroAt == -1, @"every other byte of the new cluster is 0 (raw)", TRUE)
+        utils.evaluateSubValue(fsiNow(), @"FSInfo's free count after sync() (raw)", fsiBefore - 1)
+        allowCell(dirClus[DIR_B])
+        allowCell(predicted)
+        allow(fsiSec)
+        utils.evaluateSubBool(snapOk(), @"no other sector changed: B's first cluster is as it was (raw snapshot)", TRUE)
+        closeTest()
+    dropSub(DIR_B)
 
 PRI createsRefused(pPath, pDirLabel, pContigLabel) | status, handle
 ' newDirectory() and createFileContiguous() of one path, each scored: E_INVALID_PARAM.

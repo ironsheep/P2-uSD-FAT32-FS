@@ -82,6 +82,7 @@ CON
      ACT_COLLECT        = 3                     ' getResult()
      ACT_TELL           = 4                     ' tellHandle(BAD_HANDLE): a command that touches no card
      ACT_DELETE         = 5                     ' deleteFile(p0)
+     ACT_CHDIR          = 6                     ' changeDirectory(p0), then stay running
 
      NO_RESULT          = $7EEE_0000            ' a caller's result before its call returned: no call returns it
      BAD_HANDLE         = $FF                   ' a token for slot 255: past the handle table below MAX_OPEN_FILES 256, a free slot at 256; tellHandle() of it is refused by the worker with no card I/O
@@ -189,6 +190,9 @@ q_entries       LONG    0[8]
 
 ' The file a stopped caller's delete must not remove
 t6File          BYTE    "T6.TXT", 0
+
+' The empty directory another running cog works in
+heldPath        BYTE    "/CWDHELD", 0
                 ALIGNL
 
 
@@ -323,6 +327,13 @@ PRI runTests() | status
     ' ----------------------------------
     utils.startTestGroup(@"A Stopped Caller's Request")
     ifnot runStoppedCallerTests()
+        return
+
+    ' ----------------------------------
+    ' TEST GROUP 5: Deleting Another Cog's Working Directory
+    ' ----------------------------------
+    utils.startTestGroup(@"Deleting Another Cog's Working Directory")
+    ifnot runHeldDirectoryTest()
         return
 
     ' ----------------------------------
@@ -1319,6 +1330,67 @@ PRI t30b_DeathInAppendAcrossStop() | appenderCog, bDied, stopResult, mountResult
     utils.evaluateSubValue(replyResult, @"the new program's first call in the new session", sd.E_INVALID_HANDLE)
     utils.showSubTestResults()
 
+PRI runHeldDirectoryTest() : bOk
+' The test for deleting a directory another running cog works in, then the same test's
+' leftovers: the callers stopped, a session mounted again, the suite at the root.
+'
+' @returns bOk - FALSE when a mount after the test failed (a scored setup failure)
+
+    sd.changeDirectory(@rootPath)
+    t_DeleteOfAnotherCogsDirectory()
+    sd.deleteFile(@heldPath)                            ' a no-op once the test deleted it
+    bOk := endCallerTest()
+
+PRI t_DeleteOfAnotherCogsDirectory() | bMade, cdStatus, refused, bKept, freed, bGone
+' Caller B changes into the empty directory /CWDHELD and stays running. This cog's deleteFile()
+' of /CWDHELD returns E_FILE_OPEN, and the directory is still on the card (an opened directory
+' handle finds it). Once B has stopped, the same delete returns SUCCESS (a stopped cog's working
+' directory does not block it) and the directory is gone. Fails if the delete compares the
+' directory with the calling cog's working directory only.
+'
+' @local bMade - /CWDHELD was created
+' @local cdStatus - B's changeDirectory() status
+' @local refused - The delete's status while B is in the directory
+' @local bKept - The directory still opens
+' @local freed - The delete's status after B stopped
+' @local bGone - The directory no longer opens
+
+    sd.deleteFile(@heldPath)
+    bMade := sd.newDirectory(@heldPath) == sd.SUCCESS
+    ifnot utils.requireSetup(bMade, @"SETUP: create the empty directory /CWDHELD")
+        return
+    ifnot startActors(1)
+        return
+    post(0, ACT_CHDIR, @heldPath)
+    ifnot utils.requireSetup(waitDone(0, WAIT_CALL_MS), @"SETUP: the caller's change of directory returned")
+        return
+    cdStatus := act_result[0]
+    refused := sd.deleteFile(@heldPath)
+    bKept := directoryOpens(@heldPath)
+    act_posted[0] := act_seq[0]
+    act_cmd[0] := ACT_QUIT                              ' B returns, which stops its cog
+    ifnot utils.requireSetup(waitCogStopped(act_cog[0], WAIT_CALL_MS), @"SETUP: the caller cog stopped")
+        return
+    act_cog[0] := -1
+    freed := sd.deleteFile(@heldPath)
+    bGone := NOT directoryOpens(@heldPath)
+    utils.startTest(@"deleteFile() of a directory another running cog works in returns E_FILE_OPEN and leaves it on the card; once that cog has stopped the same delete succeeds")
+    utils.setCheckCountPerTest(5)
+    utils.evaluateSubValue(cdStatus, @"the other cog's changeDirectory(/CWDHELD)", sd.SUCCESS)
+    utils.evaluateSubValue(refused, @"deleteFile(/CWDHELD) while it is that cog's directory", sd.E_FILE_OPEN)
+    utils.evaluateSubBool(bKept, @"/CWDHELD is still on the card", true)
+    utils.evaluateSubValue(freed, @"deleteFile(/CWDHELD) after that cog stopped", sd.SUCCESS)
+    utils.evaluateSubBool(bGone, @"/CWDHELD is gone", true)
+    utils.showSubTestResults()
+
+PRI directoryOpens(pPath) : bOpens | dirHandle
+' TRUE when pPath opens as a directory. The handle is closed again: an open one would refuse a delete.
+
+    dirHandle := sd.openDirectory(pPath)
+    if dirHandle >= 0
+        sd.closeDirectoryHandle(dirHandle)
+        bOpens := true
+
 PRI writeT6() : bOk | createdHandle
 ' Create T6.TXT afresh in the root, holding contentA.
 
@@ -1360,7 +1432,8 @@ PRI actor(idx) | cmd
             ACT_COLLECT:    act_result[idx] := sd.getResult()
             ACT_TELL:       act_result[idx] := sd.tellHandle(BAD_HANDLE)
             ACT_DELETE:     act_result[idx] := sd.deleteFile(act_p0[idx])
-            other:          act_result[idx] := NO_RESULT
+            ACT_CHDIR:      act_result[idx] := sd.changeDirectory(act_p0[idx])
+            other:         act_result[idx] := NO_RESULT
         act_seq[idx]++
 
 PRI prepActorStacks() | idx
