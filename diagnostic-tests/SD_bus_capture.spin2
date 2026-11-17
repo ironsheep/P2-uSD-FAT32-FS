@@ -1677,6 +1677,7 @@ CON ' ---- Capture control block, shared with the capture cog ----
     ' to state an expectation in the report -- nothing arms, triggers or refuses on it.
     INIT_DUMMY_BYTES   = 10
     INIT_DUMMY_CLOCKS  = INIT_DUMMY_BYTES * 8   ' 80, the spec's pre-CMD0 minimum
+    QUIESCE_PRE_CLOCKS = 8                      ' the CS-high byte the command framer clocks before the CMD12 quiesce
     ' The quiet run that says the recovery flush has ENDED. 40 us: 3.3x the flush's own
     ' waitus(10) inter-edge gap, and comfortably under BOTH settle values the driver can be
     ' built with -- 100 us shipping, 400 ms under -D SD_INIT_SETTLE_PROBE. Derived from
@@ -2408,11 +2409,14 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
 
     ' *** hp IS DERIVED, NEVER ASKED FOR. *** debugGetCurrentHp() lives behind SD_INCLUDE_DEBUG,
     ' and that gate puts thirteen statements inside the very windows this capture measures. The
-    ' driver computes spi_freq FROM half_period, so the inverse recovers it exactly. Assigned to
-    ' a local first: pnut-ts rejects a method call nested in another call's argument list.
+    ' driver computes spi_freq FROM half_period, rounded up (clkfreq / (2 * hp), to the next whole
+    ' Hz): 22_857_143 Hz for hp 7 at 320 MHz, a little above the true 22_857_142.86. Plain division
+    ' of clkfreq by twice that gives 6.99999, which truncates to 6, so the inverse is rounded to
+    ' the nearest whole half-period, which recovers hp at every clock. Assigned to a local first: pnut-ts rejects a method call
+    ' nested in another call's argument list.
     spiHz := sd.getSPIFrequency()
     if spiHz > 0
-        halfPeriod := clkfreq / (spiHz * 2)
+        halfPeriod := (clkfreq + spiHz) / (spiHz * 2)
     else
         halfPeriod := 0
     debug("  card up. hp=", udec_(halfPeriod), "  spi=", udec_(sd.getSPIFrequency() / 1000), " kHz")
@@ -5347,7 +5351,7 @@ PRI runInitClockCapture() : capUsable | status, capOk
     reportInitClocks()
 
 
-PRI reportInitClocks() | evtIdx, events, state, prev, sckRises, csLowAt, firstRise, secondRise, misoMoves, mosiMoves, cell
+PRI reportInitClocks() | evtIdx, events, state, prev, sckRises, csLowAt, firstRise, secondRise, misoMoves, mosiMoves, cell, preCsRises
 ' What the window actually holds, in the terms this arm was built to answer.
 '
 ' *** IT REPORTS THE STRUCTURE AND REFUSES TO RULE ON THE WAVEFORM. *** The waveform leaves
@@ -5363,12 +5367,15 @@ PRI reportInitClocks() | evtIdx, events, state, prev, sckRises, csLowAt, firstRi
     secondRise := -1
     misoMoves := 0
     mosiMoves := 0
+    preCsRises := 0
     if (prev & BIT_CS) == 0
         csLowAt := 0
     repeat evtIdx from 1 to events - 1
         state := eventState(evtIdx)
         if ((state & BIT_SCK) <> 0) and ((prev & BIT_SCK) == 0)
             sckRises++
+            if csLowAt < 0
+                preCsRises++
             if firstRise < 0
                 firstRise := eventIndex(evtIdx)
             elseif secondRise < 0
@@ -5384,9 +5391,13 @@ PRI reportInitClocks() | evtIdx, events, state, prev, sckRises, csLowAt, firstRi
     debug(zstr_(@pz206))
     ' *** 79 AND NOT 80, AND THE MISSING ONE IS OURS. *** The window opens ~20 sysclks after the
     ' arming rise, so that rise is not a transition inside the record. Cells 2..80 are.
-    debug("    SCK rises in window : ", udec_(sckRises), "   expected ", udec_(INIT_DUMMY_CLOCKS - 1), ...
-          " (", udec_(INIT_DUMMY_BYTES), " dummy bytes x 8 = ", udec_(INIT_DUMMY_CLOCKS), ...
-          ", less the arming rise)")
+    ' *** AND 8 MORE BEFORE CS FALLS, WHICH ARE THE DRIVER'S. *** After the dummy bytes initCard()
+    ' quiesces the card with CMD12 before CMD0, through the command framer, which clocks one byte
+    ' with CS still high before it asserts CS. So the rises before the first CS fall are the 79
+    ' above plus QUIESCE_PRE_CLOCKS; the rises after it belong to the CMD12 and are not the train.
+    debug("    SCK rises before CS falls : ", udec_(preCsRises), "   expected ", udec_(INIT_DUMMY_CLOCKS - 1 + QUIESCE_PRE_CLOCKS), ...
+          " (", udec_(INIT_DUMMY_BYTES), " dummy bytes x 8, less the arming rise, plus ", ...
+          udec_(QUIESCE_PRE_CLOCKS), " before the CMD12 quiesce); ", udec_(sckRises), " in the whole window")
     debug(zstr_(@pzcInit8), " ", udec_(misoMoves), "   ", zstr_(@pzcInit9), " ", udec_(mosiMoves), "   ", zstr_(@pzcInit10), " ", udec_(INIT_DUMMY_BYTES), ")")
 
     ' *** THE CELL IS THE TRIGGER'S OWN RECEIPT. *** The recovery flush clocks at waitus(10) a
@@ -5412,6 +5423,9 @@ PRI reportInitClocks() | evtIdx, events, state, prev, sckRises, csLowAt, firstRi
 
     if csLowAt < 0
         debug(zstr_(@pzcInit20))
+    elseif preCsRises >= INIT_DUMMY_CLOCKS - 1
+        ' The whole train came first, so this CS fall is the CMD12 quiesce that follows it.
+        debug("    CS falls at sample ", udec_(csLowAt), ", after the whole train: the CMD12 quiesce")
     else
         debug(zstr_(@pzcInit26), " ", udec_(csLowAt), " ", zstr_(@pzcInit27))
         debug(zstr_(@pz209))
