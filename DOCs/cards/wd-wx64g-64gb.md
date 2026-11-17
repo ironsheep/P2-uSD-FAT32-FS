@@ -101,9 +101,9 @@ SCR: $02 $45 $84 $87 $00 $00 $00 $00
 | EX_SECURITY | [46:43] | 0 | No extended security | [INFO] |
 | SD_SPEC4 | [42] | 1 | SD 4.0 support: Yes | [INFO] |
 | SD_SPECX | [41:38] | 2 | SD 5.x/6.x/7.x indicator | [INFO] |
-| CMD_SUPPORT | [33:32] | $00 | -- | [INFO] |
+| CMD_SUPPORT | [36:32] | $07 | CMD20 (bit 32) + CMD23 (bit 33) + CMD48/49 (bit 34) | [INFO] |
 
-**SD Version:** 6.x (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=2)
+**SD Version:** 6.xx (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=2)
 
 ### ACMD13 SD Status
 
@@ -132,6 +132,8 @@ Class 10, U1, A2, V10, SPI 25 MHz
 | Data Region Start | Sector 38,676 |
 | Total Clusters | 1,948,387 |
 
+> **This is the P2FMTER volume the card carried when the page was written, not its factory format** (the card shipped exFAT). The project formatter (`src/UTILS/isp_format_utility.spin2`, `calculateParameters()`) picks sectors per cluster from the volume's data sectors: up to 8 GB (16,777,216 sectors) 8, up to 16 GB 16, up to 32 GB 32, larger 64. For this card it picks **64 sectors per cluster (32 KB)**, the figure above.
+
 ### SPI Speed Characterization
 
 | Speed | Actual | Phase 1 (1K) | Phase 2 (10K) | Phase 3 (800 multi) | Result |
@@ -155,10 +157,11 @@ Class 10, U1, A2, V10, SPI 25 MHz
 > `$3354_9024` negotiates **43_750 kHz on the current driver `b868f7b`**, with all four
 > `E_IO_ERROR` exits traced and passing.
 >
-> **What is actually known about THIS card today: nothing about its high-speed capability.**
-> It has never been asked by a driver we still ship. The capability census
+> **What is known about THIS card today (capability census, 2026-08-24, driver v1.8.0, PSN
+> `$EEBAD6C0`):** the card was asked for high speed and **declined cleanly** (CMD6 answered
+> without a switch; error 0), as the other SanDisk silicon in the drawer does. The census
 > (`diagnostic-tests/SD_card_census.spin2`) measures the negotiation rather than reading a
-> CSD claim, and this record gets a real answer when the census sweep reaches it.
+> CSD claim.
 >
 > Note also that `TRAN_SPEED` in the CSD does not predict the answer: every Lexar in this
 > drawer declares 25 MHz and one of them negotiates 43_750 kHz anyway.
@@ -271,13 +274,13 @@ Class 10, U1, A2, V10, SPI 25 MHz
 - **Class 10** = Speed Class 10 (10 MB/s minimum write speed)
 - **SD 6.x** spec compliant (SD_SPEC4=1, SD_SPECX=2)
 - **SD_SECURITY = 4** -- SDXC Card security v3.xx (CPRM)
-- **CMD_SUPPORT $00** -- no CMD20 or CMD23 support
+- **CMD_SUPPORT $07** -- CMD20, CMD23 and CMD48/49 advertised in the SCR
 - **CCC $DB7** = Classes 0,1,2,4,5,7,8,10 (includes Class 10 switch, Class 2 block read)
 - **COPY flag = 1** -- indicates factory pre-loaded content or copy card
-- **CMD6 High Speed switch fails** -- despite CCC including Class 10 (switch), CMD6 returns failure at 27 MHz
+- **CMD6 High Speed:** the 27 MHz `CMD6 FAIL` row is a result of a driver that no longer exists (see the withdrawal above). The 2026-08-24 census on driver v1.8.0 records a clean decline (the card was asked and said no; error 0), not a failed switch
 - First Western Digital / WD Purple card in collection (card #20)
 - Manufactured March 2024
 - Originally shipped with exFAT, reformatted with P2FMTER for FAT32
-- **Slowest write performance in collection** -- single-sector write 333 KB/s (vs 617-680 KB/s for Samsung/Lexar), file write 362 KB/s at 32 KB (vs 616-758 KB/s). Surveillance cards optimize for sustained sequential write endurance, not random write speed.
+- **Low write performance** -- single-sector write 333 KB/s (vs 617-680 KB/s for Samsung/Lexar), file write 362 KB/s at 32 KB (vs 616-758 KB/s). Pre-v1.8.0 measurement (February 2026 benchmark); it compares this card with those four only, and the Gigastone 16 GB page records slower writes (105 KB/s file write at 32 KB), so this is not the slowest. Surveillance cards optimize for sustained sequential write endurance, not random write speed.
 - **Moderate read performance** -- file read 990 KB/s (vs best 1,444 KB/s Samsung PRO Endurance)
-- **Highest multi-sector gain: 60%** -- because single-sector overhead is so high (slow controller), batching provides the largest relative improvement of any card tested
+- **Multi-sector gain: 60%** -- because single-sector overhead is high (slow controller), batching gives a large relative improvement (pre-v1.8.0 measurement; the Gigastone 16 GB page records a larger one, 72%)

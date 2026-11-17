@@ -3,7 +3,7 @@
 **Label:** [`lexar-silver-plus-128gb`](CARD-LABELS.md#lexar-silver-plus-128gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `$AD_LX128_2.2_300ED10C_202602`
-**Physical mark:** violet (2nd of pair)
+**Physical mark:** violet (2nd of this Lexar Silver Plus pair, PSN `$300E_D10C`; it marks the unit within the pair and is not the daily violet card, the Gigastone Camera Plus 64 GB `$0000_0F14`)
 **Test Date:** 2026-08-24 (capability census)
 
 > **This record was bootstrapped from the 2026-08-24 whole-drawer capability
@@ -67,6 +67,8 @@ CID: $AD $4C $53 $4C $58 $31 $32 $38 $22 $30 $0E $D1 $0C $A1 $A2 $49
 CSD: $40 $0E $00 $32 $DB $79 $00 $03 $AE $07 $7F $80 $0A $40 $00 $27
 SCR: $02 $45 $84 $87 $00 $00 $00 $00
 ```
+
+**SCR decode** (SD 9.10 Tables 5-17 and 5-19): SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=2, so **SD 6.xx**; CMD_SUPPORT [36:32] = `$07` (CMD20, CMD23 and CMD48/49 advertised). **ACMD13 (SD status): no reading is recorded for this unit** (the capability census does not read it), so the label's speed and application classes are not checked against the card here.
 
 ## Still owed
 

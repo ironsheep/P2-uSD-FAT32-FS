@@ -101,9 +101,9 @@ SCR: $02 $45 $84 $43 $00 $00 $00 $00
 | EX_SECURITY | [46:43] | 0 | No extended security | [INFO] |
 | SD_SPEC4 | [42] | 1 | SD 4.0 support: Yes | [INFO] |
 | SD_SPECX | [41:38] | 1 | SD 5.x/6.x/7.x indicator | [INFO] |
-| CMD_SUPPORT | [33:32] | $00 | — | [INFO] |
+| CMD_SUPPORT | [36:32] | $03 | CMD20 (bit 32) + CMD23 (bit 33) | [INFO] |
 
-**SD Version:** 4.xx (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1)
+**SD Version:** 5.xx (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=1; SD 9.10 Table 5-19)
 
 ### Filesystem (Factory - exFAT)
 
@@ -133,10 +133,10 @@ SCR: $02 $45 $84 $43 $00 $00 $00 $00
 - **XC I** = SDXC UHS-I interface (up to 104 MB/s bus speed)
 - **V30** = Video Speed Class 30 (30 MB/s sustained sequential write)
 - **U3** = UHS Speed Class 3 (30 MB/s minimum write speed)
-- **A1** = Application Performance Class 1 (1500 read IOPS, 500 write IOPS)
+- **A1** = Application Performance Class 1 (1500 read IOPS, 500 write IOPS) -- **the label prints A1, but the ACMD13 reading recorded for this card (CARD-REFERENCE.md, re-characterization table) is Class 10, U3, V30 with no application class.** Both are recorded; neither is picked.
 - Product name "AGGCF" = internal SanDisk nomenclature
 - **CCC $5B5** - Standard classes only (no video stream class unlike Nintendo Switch edition)
-- **SD 4.xx spec** compliant (SD_SPEC4=1)
+- **SD 5.xx spec** (SD_SPEC4=1, SD_SPECX=1)
 - Factory formatted with exFAT (not FAT32)
 - Needs FAT32 reformat before use with P2 SD driver
 - SanDisk recommended for embedded SPI use
@@ -224,4 +224,4 @@ Both runs use identical 25 MHz SPI clock — differences are purely Spin2 inter-
 | File Read 256 KB | 1,103 | 987 | +12% |
 | File Write 32 KB | 445 | 418 | +6% |
 
-**Note:** Nearly identical to 64GB AGGCE sibling — same controller architecture. Zero-variance multi-sector reads at both speeds. Highest file write throughput (445 KB/s) of all tested cards. Single-sector read anomaly (842 vs 879 KB/s) likely due to initial cold-cache miss at 350 MHz; subsequent multi-sector reads show expected improvement.
+**Note:** Nearly identical to 64GB AGGCE sibling — same controller architecture. Zero-variance multi-sector reads at both speeds. File write throughput 445 KB/s (pre-v1.8.0 measurement; the Amazon Basics page records a higher file write, 774 KB/s, so this is not the highest). Single-sector read anomaly (842 vs 879 KB/s) likely due to initial cold-cache miss at 350 MHz; subsequent multi-sector reads show expected improvement.

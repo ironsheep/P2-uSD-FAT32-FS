@@ -111,10 +111,10 @@ SCR: $02 $45 $84 $87 $00 $00 $00 $00
 | SD_SPEC3 | [47] | 1 | SD 3.0 support: Yes | [INFO] |
 | EX_SECURITY | [46:43] | 0 | No extended security | [INFO] |
 | SD_SPEC4 | [42] | 1 | SD 4.0 support: Yes | [INFO] |
-| SD_SPECX | [41:38] | 2 | SD 5.x/6.x/7.x indicator | [INFO] |
-| CMD_SUPPORT | [33:32] | $00 | -- | [INFO] |
+| SD_SPECX | [41:38] | 2 | 2 = Version 6.XX | [INFO] |
+| CMD_SUPPORT | [36:32] | $07 | CMD20 (bit 32) + CMD23 (bit 33) + CMD48/49 (bit 34) | [INFO] |
 
-**SD Version:** 4.xx (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1)
+**SD Version:** 6.xx (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=2; SD 9.10 Table 5-19)
 
 ### Filesystem (FAT32 - formatted with P2FMTER)
 
@@ -137,6 +137,8 @@ SCR: $02 $45 $84 $87 $00 $00 $00 $00
 | Data Region Start | Sector 59,956 |
 | Total Clusters | 3,834,135 |
 
+> **This is the P2FMTER volume the card carried when the page was written, not its factory format** (the card shipped exFAT, as the Factory Format row says). The project formatter (`src/UTILS/isp_format_utility.spin2`, `calculateParameters()`) picks sectors per cluster from the volume's data sectors: up to 8 GB (16,777,216 sectors) 8, up to 16 GB 16, up to 32 GB 32, larger 64. For this card it picks **64 sectors per cluster (32 KB)**, the figure above.
+
 ### Test Results
 
 | Test | Status | Notes |
@@ -157,8 +159,8 @@ SCR: $02 $45 $84 $87 $00 $00 $00 $00
 - **Different MID**: $C9 vs $AD (Longsys/Lexar) - different fab or updated MID assignment
 - **Different OID**: "M`" ($4D $60) vs "LS" ($4C $53) - supports different manufacturer theory
 - **CCC $DB7** includes Class 1 (stream read) and Class 11 (video speed class) - video-optimized card
-- **SD 4.xx spec** compliant (SD_SPEC4=1)
-- **CMD_SUPPORT $00** - neither CMD20 nor CMD23 (unlike the 64GB Lexar which had both)
+- **SD 6.xx spec** (SD_SPEC4=1, SD_SPECX=2)
+- **CMD_SUPPORT $07** - CMD20, CMD23 and CMD48/49 advertised, the same as the Lexar 64GB (SCR byte 3 is $87 on both)
 - Factory formatted with exFAT (not FAT32)
 - Very recent manufacture (April 2025)
 - Needs FAT32 reformat before use with P2 SD driver
@@ -202,7 +204,7 @@ SCR: $02 $45 $84 $87 $00 $00 $00 $00
 | Sectors/second | 2,335 |
 | Latency per sector | 0.43 ms |
 
-**Performance Class:** HIGH - **Fastest card tested** (13% faster than Lexar 64GB at 1,059 KB/s, 27% faster than Gigastone Camera Plus at 944 KB/s).
+**Performance Class:** HIGH - the highest random-read figure among the cards measured this way in February 2026 (13% above Lexar 64GB at 1,059 KB/s, 27% above Gigastone Camera Plus at 944 KB/s). *Pre-v1.8.0 measurement (internal throughput of 10,000 single-sector reads, `SD_card_characterize`, 2026-02 driver); it ranks only the cards measured then and is not a current ranking. The catalog's Performance tables are being repopulated on v1.8.0 (CARD-CATALOG.md).*
 
 ### Benchmark Results (Smart Pin SPI + Multi-Sector)
 

@@ -101,9 +101,9 @@ SCR: $02 $45 $84 $87 $00 $00 $00 $00
 | EX_SECURITY | [46:43] | 0 | No extended security | [INFO] |
 | SD_SPEC4 | [42] | 1 | SD 4.0 support: Yes | [INFO] |
 | SD_SPECX | [41:38] | 2 | SD 5.x/6.x/7.x indicator | [INFO] |
-| CMD_SUPPORT | [33:32] | $00 | -- | [INFO] |
+| CMD_SUPPORT | [36:32] | $07 | CMD20 (bit 32) + CMD23 (bit 33) + CMD48/49 (bit 34) | [INFO] |
 
-**SD Version:** 6.x (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=2)
+**SD Version:** 6.xx (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=2)
 
 ### ACMD13 SD Status
 
@@ -132,6 +132,8 @@ Class 10, U3, A2, V30, SPI 25 MHz
 | Data Region Start | Sector 38,398 |
 | Total Clusters | 1,930,600 |
 
+> **This is the P2FMTER volume the card carried when the page was written, not its factory format** (the card shipped exFAT). The project formatter (`src/UTILS/isp_format_utility.spin2`, `calculateParameters()`) picks sectors per cluster from the volume's data sectors: up to 8 GB (16,777,216 sectors) 8, up to 16 GB 16, up to 32 GB 32, larger 64. For this card it picks **64 sectors per cluster (32 KB)**, the figure above.
+
 ### SPI Speed Characterization
 
 | Speed | Actual | Phase 1 (1K) | Phase 2 (10K) | Phase 3 (800 multi) | Result |
@@ -155,10 +157,12 @@ Class 10, U3, A2, V30, SPI 25 MHz
 > `$3354_9024` negotiates **43_750 kHz on the current driver `b868f7b`**, with all four
 > `E_IO_ERROR` exits traced and passing.
 >
-> **What is actually known about THIS card today: nothing about its high-speed capability.**
-> It has never been asked by a driver we still ship. The capability census
-> (`diagnostic-tests/SD_card_census.spin2`) measures the negotiation rather than reading a
-> CSD claim, and this record gets a real answer when the census sweep reaches it.
+> **What is known about THIS card today (capability census, 2026-08-24, driver v1.8.0, PSN
+> `$35841E2E`):** the card accepted CMD6 and switched to high speed, and the driver's 50 MHz
+> verify read then failed (**stage 4**, error -7, `crc_hs` 2/3 -- the same fingerprint as the
+> Lexar Silver Plus pair and the Lexar Blue). The census records that as a **driver-side
+> failure, not a card refusal**. The census (`diagnostic-tests/SD_card_census.spin2`) measures
+> the negotiation rather than reading a CSD claim.
 >
 > Note also that `TRAN_SPEED` in the CSD does not predict the answer: every Lexar in this
 > drawer declares 25 MHz and one of them negotiates 43_750 kHz anyway.
@@ -270,15 +274,15 @@ Class 10, U3, A2, V30, SPI 25 MHz
 - **Class 10** = Speed Class 10 (10 MB/s minimum write speed)
 - **SD 6.x** spec compliant (SD_SPEC4=1, SD_SPECX=2)
 - **SD_SECURITY = 4** -- SDXC Card security v3.xx (CPRM)
-- **CMD_SUPPORT $00** -- no CMD20 or CMD23 support
+- **CMD_SUPPORT $07** -- CMD20, CMD23 and CMD48/49 advertised in the SCR
 - **CCC $DB7** = Classes 0,1,2,4,5,7,8,10 (includes Class 10 switch, Class 2 block read)
 - **COPY flag = 0** -- original card (not copy/pre-loaded)
-- **CMD6 High Speed switch fails** -- despite CCC including Class 10 (switch), CMD6 returns failure at 27 MHz
+- **CMD6 High Speed:** the 27 MHz `CMD6 FAIL` row is a result of a driver that no longer exists (see the withdrawal above). The 2026-08-24 census on driver v1.8.0 records stage 4 -- the card switched and our 50 MHz verify read failed (error -7); it is not a CMD6 refusal
 - First Amazon Basics card in collection (card #21)
 - Manufactured July 2025
 - Originally shipped with exFAT, reformatted with P2FMTER for FAT32
-- **Top-tier performance** -- fastest file write in collection at 774 KB/s (32KB), second-fastest file read at 1,386 KB/s (256KB)
-- **Fastest single-sector write: 846 KB/s** -- significantly faster than most cards (vs 333-680 KB/s range for others)
-- **Very fast single-sector read: 1,245 KB/s** -- among the fastest in collection
+- **Top-tier performance** -- file write 774 KB/s (32KB) and file read 1,386 KB/s (256KB), the highest and second-highest file figures in the set benchmarked in February 2026 (pre-v1.8.0 driver; a ranking of those cards only, not a current one)
+- **Single-sector write: 846 KB/s** -- the highest in that February 2026 set (vs 333-680 KB/s for the others in it; the Gigastone 16 GB page records a lower figure, 3.6 ms per write)
+- **Single-sector read: 1,245 KB/s** -- among the highest in that set (pre-v1.8.0 measurement)
 - **U3/V30 rating shows** -- the higher speed class ratings correlate with better SPI write performance
 - **Moderate multi-sector gain (54%)** -- fast single-sector performance means less relative benefit from batching

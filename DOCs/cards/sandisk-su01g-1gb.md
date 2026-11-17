@@ -108,7 +108,7 @@ SCR: $02 $25 $00 $00 $00 $00 $00 $00
 | EX_SECURITY | [46:43] | 0 | No extended security | [INFO] |
 | SD_SPEC4 | [42] | 0 | SD 4.0 support: No | [INFO] |
 | SD_SPECX | [41:38] | 0 | — | [INFO] |
-| CMD_SUPPORT | [33:32] | $00 | No extended commands | [INFO] |
+| CMD_SUPPORT | [36:32] | $00 | None advertised | [INFO] |
 
 **SD Version:** 2.00 (SD_SPEC=2, SD_SPEC3=0)
 

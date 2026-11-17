@@ -106,7 +106,7 @@ SCR: $01 $85 $00 $00 $00 $00 $00 $00
 - DATA_STAT_AFTER_ERASE = 0
 - SD_SECURITY = 0 (no security)
 - SD_BUS_WIDTHS = $5 (1-bit + 4-bit supported)
-- CMD_SUPPORT = $00 (no CMD23 / CMD20 / extended bits) — consistent with all other catalog cards
+- CMD_SUPPORT = $00 (SCR bits [36:32] all clear: none of CMD20, CMD23, CMD48/49, CMD58/59, ACMD53/54 advertised); the Lerdisk twin, Kingston, both PNY cards, Maxell and SU01G also read $00
 
 ### Filesystem (as received)
 
@@ -117,6 +117,8 @@ Filesystem: FAT32
 Cluster size: 8 KB (16 sectors)
 Free space: ~960 MB (1,957,864 sectors)
 ```
+
+> **The cluster size above is the volume as this page recorded it; the page does not say who formatted it** (the volume label `P2-BENCH` is a project name, so it is probably not the factory format). The project formatter (`src/UTILS/isp_format_utility.spin2`, `calculateParameters()`) picks sectors per cluster from the volume's data sectors: up to 8 GB (16,777,216 sectors) 8, up to 16 GB 16, up to 32 GB 32, larger 64. This card's CSD (version 1.0: C_SIZE 3839, C_SIZE_MULT 7, READ_BL_LEN 10) gives 3,932,160 sectors of 512 bytes, so the formatter picks **8 sectors per cluster (4 KB)**, against the 16 recorded here.
 
 ### Counterfeit Classification
 

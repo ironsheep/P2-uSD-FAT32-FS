@@ -68,6 +68,8 @@ CSD: $00 $0E $00 $32 $5B $5A $83 $BF $DD $FF $FF $9F $0A $80 $40 $00
 SCR: $01 $85 $00 $00 $00 $00 $00 $00
 ```
 
+**SCR decode** (SD 9.10 Tables 5-17 and 5-19): SD_SPEC=1, SD_SPEC3=0, SD_SPEC4=0, SD_SPECX=0, so **SD 1.10**; CMD_SUPPORT [36:32] = `$00` (none advertised). **ACMD13 (SD status): no reading is recorded for this unit** (the capability census does not read it); the first Cloudisk unit `$0000_1680` has one, recorded in `cloudisk-asdfg-2gb.md`.
+
 ## Still owed
 
 - **Throughput.** Read-only census only; no write-tier figures exist for this unit.

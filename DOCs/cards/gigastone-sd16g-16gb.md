@@ -8,7 +8,7 @@
 ### Card Designator
 
 ```
-Budget OEM SD16G SDHC 14GB [FAT32] SD 3.x rev2.0 SN:000003FB 2025/02
+Budget OEM SD16G SDHC 14GB [FAT32] SD 5.x rev2.0 SN:000003FB 2025/02
 Class 10, U1, V10, SPI 25 MHz  [formatted by P2FMTER]
 ```
 
@@ -100,10 +100,10 @@ SCR: $02 $B5 $80 $43 $00 $00 $00 $00
 | SD_SPEC3 | [47] | 1 | SD 3.0 support: Yes | [INFO] |
 | EX_SECURITY | [46:43] | 0 | No extended security | [INFO] |
 | SD_SPEC4 | [42] | 0 | SD 4.0 support: No | [INFO] |
-| SD_SPECX | [41:38] | 1 | SD 5.x/6.x/7.x indicator | [INFO] |
-| CMD_SUPPORT | [33:32] | $00 | — | [INFO] |
+| SD_SPECX | [41:38] | 1 | 1 = Version 5.XX | [INFO] |
+| CMD_SUPPORT | [36:32] | $03 | CMD20 (bit 32) + CMD23 (bit 33) | [INFO] |
 
-**SD Version:** 3.0x (SD_SPEC=2, SD_SPEC3=1)
+**SD Version:** 5.xx (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=0, SD_SPECX=1; SD 9.10 Table 5-19). The demo shell's version label prints "SD 3.x" for this card because it stops at SD_SPEC4=0 and never reads SD_SPECX; the SCR decode here is the record.
 
 ### Filesystem (FAT32 - Factory)
 
@@ -124,6 +124,8 @@ SCR: $02 $B5 $80 $43 $00 $00 $00 $00
 | Total Sectors | 31,199,232 |
 | Data Region Start | Sector 8,192 |
 | Total Clusters | 487,360 |
+
+> **The table above is the card's factory format**, not what this project formats. The project formatter (`src/UTILS/isp_format_utility.spin2`, `calculateParameters()`) picks sectors per cluster from the volume's data sectors: up to 8 GB (16,777,216 sectors) 8, up to 16 GB 16, up to 32 GB 32, larger 64. This card has 31,199,232 data sectors, so the formatter picks **16 sectors per cluster (8 KB)**, against the factory 64 (32 KB).
 
 ### Speed Characterization Results
 
@@ -148,10 +150,10 @@ SCR: $02 $B5 $80 $43 $00 $00 $00 $00
 > `$3354_9024` negotiates **43_750 kHz on the current driver `b868f7b`**, with all four
 > `E_IO_ERROR` exits traced and passing.
 >
-> **What is actually known about THIS card today: nothing about its high-speed capability.**
-> It has never been asked by a driver we still ship. The capability census
-> (`diagnostic-tests/SD_card_census.spin2`) measures the negotiation rather than reading a
-> CSD claim, and this record gets a real answer when the census sweep reaches it.
+> **What is known about THIS card today (capability census, 2026-08-24, driver v1.8.0, PSN
+> `$000003FB`):** it negotiates high speed (43_750 kHz; CMD6 succeeded and a 32 KB read-only
+> verify passed). The census (`diagnostic-tests/SD_card_census.spin2`) measures the
+> negotiation rather than reading a CSD claim.
 >
 > Note also that `TRAN_SPEED` in the CSD does not predict the answer: every Lexar in this
 > drawer declares 25 MHz and one of them negotiates 43_750 kHz anyway.
@@ -192,8 +194,9 @@ SCR: $02 $B5 $80 $43 $00 $00 $00 $00
 - **HC I** = SDHC UHS-I interface
 - **U3** = UHS Speed Class 3 (30 MB/s minimum write)
 - **V30** = Video Speed Class 30 (30 MB/s sustained write)
+- **The label prints U3 and V30, but the ACMD13 reading recorded for this card (CARD-REFERENCE.md, re-characterization table) is Class 10, U1, V10.** Both are recorded; neither is picked. The designator's line 2 carries the ACMD13 reading.
 - **4K** = Suitable for 4K video recording
-- **SD 3.0x spec** (SD_SPEC3=1, SD_SPEC4=0) - older spec than some cards
+- **SD 5.xx spec** (SD_SPEC3=1, SD_SPEC4=0, SD_SPECX=1; a card may clear SD_SPEC4 when it supports no Version 4.XX function)
 - CCC $5B5 - standard command classes (no video class bits despite V30 marketing)
 - Factory formatted with blank OEM name and volume label
 - Very recent manufacture (February 2025)
@@ -201,7 +204,7 @@ SCR: $02 $B5 $80 $43 $00 $00 $00 $00
 - DATA_STAT_AFTER_ERASE=1 (erased data reads as 1s)
 - **MEDIUM throughput (368 KB/s)** - slower than premium cards but reliable
 - MLC flash may prioritize endurance over raw speed
-- **Benchmark data available** — see Benchmark Results section below; slowest card tested (file write 32 KB at 105 KB/s, raw single-sector write latency 3.6 ms)
+- **Benchmark data available** — see Benchmark Results section below; the lowest write figures among the cards benchmarked in February 2026 (file write 32 KB at 105 KB/s, raw single-sector write latency 3.6 ms; pre-v1.8.0 measurement, not a current ranking; the PNY 16 GB page records a lower random-read figure, 31.3 KB/s, from the 2026-02-02 characterization)
 
 ### Benchmark Results — Standard Protocol (350/250 MHz, 25 MHz SPI)
 
@@ -284,4 +287,4 @@ Both runs use identical 25 MHz SPI clock — differences are purely Spin2 inter-
 | File Read 256 KB | 659 | 617 | +7% |
 | File Write 32 KB | 109 | 108 | +1% |
 
-**Note:** Slowest card tested. File write 32 KB at 109 KB/s — budget OEM flash controller dominates latency. The 72% multi-sector improvement is the highest observed, because single-sector command overhead is proportionally larger on this slow card. Sysclk effect is muted for file writes (1%) since card controller latency dominates.
+**Note:** Lowest write figures among the cards benchmarked in February 2026 (pre-v1.8.0 measurement; not a current ranking). File write 32 KB at 109 KB/s — budget OEM flash controller dominates latency. The 72% multi-sector improvement is the highest recorded in the card pages (the WD page records 60%), because single-sector command overhead is proportionally larger on this slow card. Sysclk effect is muted for file writes (1%) since card controller latency dominates.

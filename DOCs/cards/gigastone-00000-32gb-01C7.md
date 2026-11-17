@@ -68,6 +68,10 @@ CSD: $40 $0E $00 $32 $5B $59 $00 $00 $E8 $F5 $7F $80 $0A $40 $00 $D1
 SCR: $02 $B5 $80 $83 $00 $00 $00 $00
 ```
 
+**SCR decode** (SD 9.10 Tables 5-17 and 5-19): SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=0, SD_SPECX=2, so **SD 6.xx**; CMD_SUPPORT [36:32] = `$03` (CMD20 and CMD23 advertised). **ACMD13 (SD status): no reading is recorded for this unit** (the capability census does not read it), so the label's speed and application classes are not checked against the card here.
+
+**The half-period-8 write failure.** This is the Gigastone unit that failed streamer writes at half-period 8 on 2026-03-09 (PSN `$0000_01C7` in `DOCs/Research/support/PNY-HP8-STREAMER-WRITE-ALIGNMENT.md`); the fix in that note's section 17 is verified on it. Its marked twin `$0000_01C9` is not the unit named there.
+
 ## Still owed
 
 - **Throughput.** Read-only census only; no write-tier figures exist for this unit.

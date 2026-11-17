@@ -84,7 +84,9 @@ This section documents ALL fields available from SD card registers and indicates
 | EX_SECURITY | [46:43] | 4 bits | [INFO] | Extended security support |
 | SD_SPEC4 | [42] | 1 bit | [INFO] | SD spec 4.0 support |
 | SD_SPECX | [41:38] | 4 bits | [INFO] | SD spec 5.x/6.x/7.x indicator |
-| CMD_SUPPORT | [33:32] | 2 bits | [INFO] | Command support bits |
+| CMD_SUPPORT | [36:32] | 5 bits | [INFO] | Command support bits (SD 9.10 Table 5-17): bit 32 CMD20 Speed Class Control, bit 33 CMD23 Set Block Count, bit 34 CMD48/49 Extension Register single block, bit 35 CMD58/59 Extension Register multi-block, bit 36 ACMD53/54 Secure Receive / Secure Send (Table 5-23) |
+
+**Reading the version.** The Physical Layer version is the combination SD_SPEC / SD_SPEC3 / SD_SPEC4 / SD_SPECX (SD 9.10 Table 5-19): 0/0/0/0 is 1.01, 1/0/0/0 is 1.10, 2/0/0/0 is 2.00, 2/1/0/0 is 3.0X, 2/1/1/0 is 4.XX, and 2/1/0-or-1/1 is 5.XX, with SD_SPECX 2 giving 6.XX. A card that supports no Version 4.XX function may clear SD_SPEC4 while setting SD_SPECX, so SD_SPEC4 = 0 does not mean the version is below 4. The demo shell's version label (`getSDSpecVersion` in `SD_demo_shell.spin2`) stops at SD_SPEC4 = 0 and prints "SD 3.x" for such a card; the SCR decode is the record.
 
 **Driver Usage:** SD_SPEC determines High Speed (CMD6) support availability.
 
@@ -130,6 +132,8 @@ This section documents ALL fields available from SD card registers and indicates
 - **A** = Video-optimized (CCC=$DB7 with Classes 1+11 for sustained writes)
 - **B** = Fast (Premium brand, SD 4.xx spec, 25 MHz)
 - **C** = Standard (SD 3.0x spec, 25 MHz)
+
+> **The A to E letters were assigned before the SCR versions were re-decoded** (2026-11-16, SD 9.10 Table 5-19) and have not been re-derived. Several cards rated B and C carry a newer version than the key names: the SanDisk Extreme PRO pair and the SanDisk Industrial are 5.xx (rated B), the Gigastone Camera Plus 64 GB is 6.xx (rated B), and the Gigastone 8 GB and 16 GB are 5.xx and the Gigastone 32 GB is 6.xx (rated C). The letters are historical ratings, not a version ranking.
 - **D** = Limited (markedly low *measured* internal throughput, e.g. < 100 KB/s; runs at 25 MHz like every card — the card's own controller, not the SPI bus, is the bottleneck)
 - **E** = SDSC class (CSD v1.0, pre-2010 architecture, recommend ≤ 12.5 MHz)
 
@@ -139,7 +143,7 @@ This section documents ALL fields available from SD card registers and indicates
 |---------|-------------------------------------|-------------|---------|----------|:-----:|-------------|
 | SanDisk_SN64G_8.6_7E650771_202211 | SanDisk Extreme 64GB U3 A2 microSD XC I V30 | SanDisk ($03) | SN64G | 64 GB | **A** | PASS |
 | SanDisk_SN128_8.0_F79E34F6_201912 | SanDisk 128GB Nintendo Switch microSD XC I | SanDisk ($03) | SN128 | 128 GB | **A** | PASS |
-| Longsys/Lexar_MSSD0_6.1_33549024_202411 | Lexar A1 V30 U3 64GB microSD XC (Red card) | Lexar (Longsys $AD) | MSSD0 | 64 GB | **A** | PASS |
+| Longsys/Lexar_MSSD0_6.1_33549024_202411 | Lexar A1 V30 U3 64GB microSD XC (Red card) | Lexar (Longsys $AD) | MSSD0 | 64 GB | **A** | PASS — **unit `$33549024` is RETIRED** (unreadable since 2026-10-29, `initCardOnly()` error -1); the unit in service is `$31899471`, which **owes a census row** (the designator and registers recorded for this row were read from the retired unit) |
 | $C9_MSSD0_6.1_34490F1E_202504 | Lexar PLAY A2 128GB microSD XC (Blue card) | **$C9 — NOT Longsys** (suspected BIWIN; measured, not decoded to a name) | MSSD0 | 128 GB | **A** | PASS |
 | Samsung_JD1Y7_3.0_D27654A6_202512 | Samsung Pro Endurance microSD XC I U3 V30 | Samsung ($1B) | JD1Y7 | 128 GB | **A** | PASS |
 | Samsung_GD4QT_3.0_C0305565_201805 | Samsung EVO Select microSD XC I U3 | Samsung ($1B) | GD4QT | 128 GB | **B** | PASS |
@@ -169,11 +173,18 @@ This section documents ALL fields available from SD card registers and indicates
 **Added 2026-08-24 from the whole-drawer capability census.** Speed rating is `—` because the census is read-only: these units have **no throughput measurement** and a rating would be a claim we cannot support.
 
 | $AD_LX128_2.2_300ED3B0_202602 | Lexar Silver Plus 128GB | Lexar (Longsys $AD) | LX128 | 117 GB | — | **stage 4** on high speed — a DRIVER-side verify failure, not a card fault. Census 2026-08-24, read-only; no throughput yet. |
-| $AD_LX128_2.2_300ED10C_202602 | Lexar Silver Plus 128GB | Lexar (Longsys $AD) | LX128 | 117 GB | — | Second unit of the pair (violet). **stage 4**, identical `crc_hs 2/3` fingerprint to its twin. |
+| $AD_LX128_2.2_300ED10C_202602 | Lexar Silver Plus 128GB | Lexar (Longsys $AD) | LX128 | 117 GB | — | Second unit of the pair; it carries the pair's violet mark (a mark within this pair, not the daily violet card `$0000_0F14`). **stage 4**, identical `crc_hs 2/3` fingerprint to its twin. |
 | $89_NCard_1.0_0000058F_201008 | Maxell microSD HC 4GB C2 | Silicon Motion NCard ($89) | NCard | 3 GB | — | **Brand is MAXELL, not Maxwell** — corrected 2026-08-24. **No recognised filesystem** (`[???]`, 3 GB against a 4 GB label): raw-only in its current state. Negotiates high speed. |
 | $1B_GB1QT_3.0_55976740_202003 | Samsung 32GB EVO Select microSD HC I U3 | Samsung ($1B) | GB1QT | 29 GB | — | Negotiates high speed at 43_750 kHz. |
 | $03_SL32G_8.0_43694009_201611 | SanDisk Ultra 32GB microSD HC I C10 | SanDisk ($03) | SL32G | 29 GB | — | Declines CMD6 cleanly, consistent with the other SanDisk silicon here. |
 | $00__0.0_00000000_200000 | Samsung EVO 64GB | unreadable — card is dead | — | — | — | **FAULTY.** All-zero identity, fails at stage 1 on the SCR read; four attempts, two sockets, cleaned contacts, power cycle, byte- and microsecond-identical. The card was worked on separately from the driver; the driver did not touch it. |
+
+**Added 2026-11-16: census units that had a card page and no catalog row.** Same rule as above: no throughput measurement, so no rating.
+
+| $74_00000_0.0_000001C7_202307 | Gigastone 32GB microSD HC I A1 U1 (10) | Gigastone (Transcend $74) | 00000 | 32 GB | — | Unmarked twin of `$000001C9`. Negotiates high speed at 43_750 kHz. The unit that failed streamer writes at half-period 8 before the fix (research note `PNY-HP8-STREAMER-WRITE-ALIGNMENT.md`). Page: gigastone-00000-32gb-01C7.md. |
+| $1B_GD4QT_3.0_4AC85F42_201805 | Samsung EVO Select microSD XC I U3 | Samsung ($1B) | GD4QT | 128 GB | — | Twin of `$C0305565` (rated B above). Negotiates high speed at 43_750 kHz. Serial discrepancy against `samsung-gd4qt-128gb.md` is open (CARD-LABELS.md). Page: samsung-gd4qt-128gb-5F42.md. |
+| $01_SD16G_6.0_DADBEF2C_201808 | PNY 16GB microSD HC I | Panasonic ($01), sold as PNY | SD16G | 16 GB | — | Second PNY unit, different silicon from the Phison `$27` unit (rated D above). Violet mark within the PNY pair. Negotiates high speed at 43_750 kHz. Page: pny-sd16g-16gb-EF2C.md. |
+| $05_asdfg_2.2_00019B39_202511 | microSD 2GB Class 4 — "Cloudisk" | **CONFIRMED COUNTERFEIT** — MID $05 unknown, PNM "asdfg"; second unit, twin of `$00001680` | asdfg | 2 GB | — | Pre-2.0 (SD_SPEC 1), so CMD6 was never asked. Dummy data-block CRC (`cardWarnings()=$04`). Page: cloudisk-asdfg-2gb-9B39.md. |
 
 ## Card Quirks — Non-Standard Behaviors
 
@@ -359,6 +370,7 @@ Class 10, U3, A2, V30, SPI 25 MHz  [P2FMTER]
 Lexar MSSD0 SDXC 58GB [FAT32] SD 6.x rev6.1 SN:33549024 2024/11
 Class 10, U3, A2, V30, SPI 25 MHz  [P2FMTER]
 ```
+> Unit `$33549024` is **retired** (unreadable since 2026-10-29); the unit in service is `$31899471`, which owes a census row.
 
 **Lexar PLAY A2 128GB SDXC** — [lexar-mssd0-128gb.md](lexar-mssd0-128gb.md)
 ```
@@ -432,19 +444,19 @@ Class 10, U1, V10, SPI 25 MHz
 
 **Gigastone 32GB SDHC** — [gigastone-00000-32gb.md](gigastone-00000-32gb.md)
 ```
-Gigastone 00000 SDHC 29GB [FAT32] SD 3.x rev0.0 SN:000001C9 2023/07
+Gigastone 00000 SDHC 29GB [FAT32] SD 6.x rev0.0 SN:000001C9 2023/07
 Class 10, U1, V10, SPI 25 MHz  [formatted by P2FMTER]
 ```
 
 **Gigastone "High Endurance" 8GB SDHC MLC** — [gigastone-00000-8gb.md](gigastone-00000-8gb.md)
 ```
-Gigastone 00000 SDHC 7GB [FAT32] SD 3.x rev0.0 SN:0001B9D5 2021/09
+Gigastone 00000 SDHC 7GB [FAT32] SD 5.x rev0.0 SN:0001B9D5 2021/09
 Class 10, U1, V10, SPI 25 MHz  [formatted by P2FMTER]
 ```
 
 **Gigastone "High Endurance" 16GB SDHC MLC** — [gigastone-sd16g-16gb.md](gigastone-sd16g-16gb.md)
 ```
-Budget OEM SD16G SDHC 14GB [FAT32] SD 3.x rev2.0 SN:000003FB 2025/02
+Budget OEM SD16G SDHC 14GB [FAT32] SD 5.x rev2.0 SN:000003FB 2025/02
 Class 10, U1, V10, SPI 25 MHz  [formatted by P2FMTER]
 ```
 
@@ -589,5 +601,5 @@ SCR: [8 bytes hex]
 ---
 
 *Catalog created: 2026-01-20*
-*Last updated: 2026-08-19*
-*Cards cataloged: 26 (individual card pages in [DOCs/cards/](cards/))*
+*Last updated: 2026-11-16*
+*Cards cataloged: 36 summary rows: the 35 units of the 2026-08-24 census (CARD-STATE.md) plus SanDisk SU01G, which is not in our possession (individual card pages in [DOCs/cards/](cards/)). The Lexar Red unit in service, `$31899471`, is not one of them and owes a census row.*

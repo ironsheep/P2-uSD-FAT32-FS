@@ -2,6 +2,7 @@
 
 **Label:** [`lexar-a1-v30-u3-64gb`](CARD-LABELS.md#lexar-a1-v30-u3-64gb) — printed text is mastered there, not here
 **Disposition:** `retained`
+**Unit status:** the unit in service is PSN `$31899471` (back in service 2026-10-29); it has no census row yet and owes one. Unit PSN `$33549024` is **RETIRED** as of 2026-10-29 (unreadable, `initCardOnly()` error -1; see the note under the designator). The designator and the registers on this page were read from the retired `$33549024` unit (per the note under the designator).
 **Unique ID:** `Longsys/Lexar_MSSD0_6.1_31899471_202411`
 **Test Date:** 2026-02-17 (full re-characterization)
 
@@ -103,7 +104,7 @@ SCR: $02 $45 $84 $87 $33 $33 $30 $39
 | EX_SECURITY | [46:43] | 0 | No extended security | [INFO] |
 | SD_SPEC4 | [42] | 1 | SD 4.0 support: Yes | [INFO] |
 | SD_SPECX | [41:38] | 2 | SD 5.x/6.x/7.x indicator | [INFO] |
-| CMD_SUPPORT | [33:32] | $03 | CMD20+CMD23 advertised (CMD23 rejected in SPI mode) | [INFO] |
+| CMD_SUPPORT | [36:32] | $07 | CMD20 (bit 32) + CMD23 (bit 33) + CMD48/49 (bit 34) advertised (CMD23 rejected in SPI mode) | [INFO] |
 
 **SD Version:** 6.x (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=2)
 
@@ -127,6 +128,8 @@ SCR: $02 $45 $84 $87 $33 $33 $30 $39
 | Total Sectors | 122,257,408 |
 | Data Region Start | Sector 29,880 |
 | Total Clusters | 1,909,805 |
+
+> **This is the P2FMTER volume the card carried when the page was written, not its factory format** (the card shipped exFAT, as the Factory Format row says). The project formatter (`src/UTILS/isp_format_utility.spin2`, `calculateParameters()`) picks sectors per cluster from the volume's data sectors: up to 8 GB (16,777,216 sectors) 8, up to 16 GB 16, up to 32 GB 32, larger 64. For this card it picks **64 sectors per cluster (32 KB)**, the figure above.
 
 ### Test Results
 
@@ -154,7 +157,7 @@ SCR: $02 $45 $84 $87 $33 $33 $30 $39
 - **100 MB/s*** = Maximum read speed (asterisk indicates "up to")
 - **SD 6.x** spec compliant (SD_SPEC4=1, SD_SPECX=2) — newest spec generation
 - **A2** = Application Performance Class 2 (confirmed by ACMD13 SD Status register)
-- **CMD23 advertised but rejected in SPI mode** - SCR CMD_SUPPORT=$03 advertises CMD23 (SET_BLOCK_COUNT), but CMD23 returns R1=$04 (Illegal Command) in SPI mode. The CMD_SUPPORT field applies to the SD 4-bit bus interface, not SPI. Verified 2026-03-06
+- **CMD23 advertised but rejected in SPI mode** - SCR CMD_SUPPORT=$07 advertises CMD23 (SET_BLOCK_COUNT), but CMD23 returns R1=$04 (Illegal Command) in SPI mode. The CMD_SUPPORT field applies to the SD 4-bit bus interface, not SPI. Verified 2026-03-06
 - Factory formatted with exFAT — reformatted to FAT32 with P2FMTER
 - Very recent manufacture (November 2024)
 - DATA_STAT_AFTER_ERASE=0 (erased data reads as 0s)
@@ -181,11 +184,11 @@ SCR: $02 $45 $84 $87 $33 $33 $30 $39
 | 25 MHz | 4 clocks | 25.0 MHz | +0.0% | 1,000 OK | 10,000 OK | 800 OK | **0.000%** |
 | 27 MHz | 4 clocks | 25.0 MHz | -7.4% | timeout* | — | — | **100%** |
 
-*At 27 MHz, CMD6 High Speed switch failed; card became unresponsive during Phase 1.
+*At 27 MHz, CMD6 High Speed switch failed; card became unresponsive during Phase 1 (2026-02-02 driver; the 2026-08-24 census records this card negotiating high speed, see the Summary below).
 
 **Summary:**
 - **Maximum Reliable Speed: 25 MHz** (47,200 total sector reads at 0% failure rate)
-- CMD6 High Speed mode: Switch **failed** at 27 MHz, card became unresponsive
+- CMD6 High Speed mode: Switch **failed** at 27 MHz, card became unresponsive. *This is the 2026-02-02 driver's result. The 2026-08-24 capability census on driver v1.8.0 records this card (PSN `$33549024`) negotiating high speed (43_750 kHz; CMD6 succeeded and a 32 KB read-only verify passed), so the failure above is not a card property.*
 
 ### Internal Throughput (measured at 25 MHz SPI)
 
@@ -196,7 +199,7 @@ SCR: $02 $45 $84 $87 $33 $33 $30 $39
 | Sectors/second | 2,068 |
 | Latency per sector | 0.48 ms |
 
-**Performance Class:** HIGH - **Fastest card tested** (12% faster than Gigastone Camera Plus, 35% faster than Samsung/SanDisk).
+**Performance Class:** HIGH - the highest random-read figure in the February 2026 characterization set (12% above Gigastone Camera Plus, 35% above Samsung/SanDisk). *Pre-v1.8.0 measurement (`SD_card_characterize`, 2026-02-02 driver); it ranks only the cards measured then and is not a current ranking. The Lexar Blue 128 GB page measured 1,196 KB/s the same way, above this card's 1,059 KB/s.*
 
 ### Benchmark Results (Smart Pin SPI + Multi-Sector)
 

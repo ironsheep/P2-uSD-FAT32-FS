@@ -101,9 +101,9 @@ SCR: $02 $35 $80 $03 $00 $00 $00 $00
 | EX_SECURITY | [46:43] | 0 | No extended security | [INFO] |
 | SD_SPEC4 | [42] | 0 | SD 4.0 support: No | [INFO] |
 | SD_SPECX | [41:38] | 0 | — | [INFO] |
-| CMD_SUPPORT | [33:32] | $00 | — | [INFO] |
+| CMD_SUPPORT | [36:32] | $03 | CMD20 (bit 32) + CMD23 (bit 33) | [INFO] |
 
-**SD Version:** 3.0x (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=0)
+**SD Version:** 3.0x (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=0, SD_SPECX=0; SD 9.10 Table 5-19)
 
 ### Filesystem (Current State)
 
@@ -133,7 +133,8 @@ SCR: $02 $35 $80 $03 $00 $00 $00 $00
 - **OEM/Generic card** - Product name "00000" suggests internal/OEM variant without retail naming
 - Unlabeled physical card - Chinese text, no brand markings visible
 - **SDHC** - High Capacity (8GB class, ~7GB usable)
-- **SD 3.0x spec** compliant (SD_SPEC3=1, but SD_SPEC4=0)
+- **SD 3.0x spec** (SD_SPEC3=1, SD_SPEC4=0, SD_SPECX=0)
+- **CMD20 and CMD23 advertised** - SCR CMD_SUPPORT is $03
 - **COPY=0** - Original card (not a copy)
 - Manufactured August 2014 (older card)
 - Partition type $0E is unusual - may be FAT16 LBA or custom partition scheme

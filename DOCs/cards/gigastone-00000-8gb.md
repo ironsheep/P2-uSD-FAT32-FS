@@ -8,7 +8,7 @@
 ### Card Designator
 
 ```
-Gigastone 00000 SDHC 7GB [FAT32] SD 3.x rev0.0 SN:0001B9D5 2021/09
+Gigastone 00000 SDHC 7GB [FAT32] SD 5.x rev0.0 SN:0001B9D5 2021/09
 Class 10, U1, V10, SPI 25 MHz  [formatted by P2FMTER]
 ```
 
@@ -100,10 +100,10 @@ SCR: $02 $B5 $80 $43 $00 $00 $00 $00
 | SD_SPEC3 | [47] | 1 | SD 3.0 support: Yes | [INFO] |
 | EX_SECURITY | [46:43] | 0 | No extended security | [INFO] |
 | SD_SPEC4 | [42] | 0 | SD 4.0 support: No | [INFO] |
-| SD_SPECX | [41:38] | 1 | SD 5.x/6.x/7.x indicator | [INFO] |
-| CMD_SUPPORT | [33:32] | $00 | — | [INFO] |
+| SD_SPECX | [41:38] | 1 | 1 = Version 5.XX | [INFO] |
+| CMD_SUPPORT | [36:32] | $03 | CMD20 (bit 32) + CMD23 (bit 33) | [INFO] |
 
-**SD Version:** 3.0x
+**SD Version:** 5.xx (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=0, SD_SPECX=1; SD 9.10 Table 5-19). The demo shell's version label prints "SD 3.x" for this card because it stops at SD_SPEC4=0 and never reads SD_SPECX; the SCR decode here is the record.
 
 ### Filesystem (FAT32)
 
@@ -124,6 +124,8 @@ SCR: $02 $B5 $80 $43 $00 $00 $00 $00
 | Total Sectors | 15,210,496 |
 | Data Region Start | Sector 29,740 |
 | Total Clusters | 1,897,594 |
+
+> **This is the P2FMTER volume the card carried when the page was written, not its factory format** (the factory cluster size was not recorded). The project formatter (`src/UTILS/isp_format_utility.spin2`, `calculateParameters()`) picks sectors per cluster from the volume's data sectors: up to 8 GB (16,777,216 sectors) 8, up to 16 GB 16, up to 32 GB 32, larger 64. For this card it picks **8 sectors per cluster (4 KB)**, the figure above.
 
 ### Test Results
 
@@ -156,6 +158,6 @@ SCR: $02 $B5 $80 $43 $00 $00 $00 $00
   got neither of the refusals the SD specification describes, an R1 error bit or a data error
   token, and the driver of the time gave up with E_TIMEOUT
   (`tools/logs/SD_RT_raw_sector_tests_261110-115049.log`, 2026-11-10, 320 MHz). The violet
-  Gigastone 64GB refuses the same read with an R1 error at once. The driver now refuses a
+  Gigastone 64GB (`$0000_0F14`) refuses the same read with an R1 error at once. The driver now refuses a
   sector past the card's end itself, before anything is sent, so this card's behaviour no
   longer reaches a caller.

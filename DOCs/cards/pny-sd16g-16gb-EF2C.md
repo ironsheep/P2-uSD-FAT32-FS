@@ -3,7 +3,7 @@
 **Label:** [`pny-microsd-hc-16gb`](CARD-LABELS.md#pny-microsd-hc-16gb) — printed text is mastered there, not here
 **Disposition:** `retained`
 **Unique ID:** `$01_SD16G_6.0_DADBEF2C_201808`
-**Physical mark:** violet (2nd of pair)
+**Physical mark:** violet (2nd of the PNY pair, PSN `$DADB_EF2C`; it marks the unit within the pair and is not the daily violet card, the Gigastone Camera Plus 64 GB `$0000_0F14`)
 **Test Date:** 2026-08-24 (capability census)
 
 > **This record was bootstrapped from the 2026-08-24 whole-drawer capability
@@ -67,6 +67,8 @@ CID: $01 $50 $41 $53 $44 $31 $36 $47 $60 $DA $DB $EF $2C $01 $28 $CB
 CSD: $40 $0E $00 $32 $5B $59 $00 $00 $73 $67 $7F $80 $0A $40 $00 $F1
 SCR: $02 $05 $80 $80 $01 $00 $00 $00
 ```
+
+**SCR decode** (SD 9.10 Tables 5-17 and 5-19): SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=0, SD_SPECX=2, so **SD 6.xx** (the demo shell's label stops at SD_SPEC4=0 and would print "SD 3.x"); CMD_SUPPORT [36:32] = `$00` (none advertised). SCR byte 4 is `$01`, in the manufacturer-usage bits [31:0]. **ACMD13 (SD status): no reading is recorded for this unit** (the capability census does not read it), so the label's speed class is not checked against the card here.
 
 ## Still owed
 

@@ -2,7 +2,7 @@
 
 **Label:** [`gigastone-camera-plus-64gb`](CARD-LABELS.md#gigastone-camera-plus-64gb) — printed text is mastered there, not here
 **Disposition:** `retained`
-**Physical mark:** `violet` — permanent marker, following the same convention as the 32 GB pair (applied 2026-08-19 in green highlighter, re-marked in violet 2026-08-20 after the highlighter proved wipeable). Its unmarked twin is also retained and has no record yet.
+**Physical mark:** `violet` — permanent marker, following the same convention as the 32 GB pair (applied 2026-08-19 in green highlighter, re-marked in violet 2026-08-20 after the highlighter proved wipeable). Its unmarked twin is also retained and has no record yet. **This is the daily violet card, PSN `$0000_0F14`.** The other violet marks in the catalog (Gigastone 32 GB `$0000_01C9`, Lexar Silver Plus `$300E_D10C`, PNY Panasonic `$DADB_EF2C`) disambiguate the units of their own pairs only; a mark names a card by product and PSN together, never by colour alone.
 **Unique ID:** `GigastoneOEM_ASTC_2.0_00000F14_202306`
 **Test Date:** 2026-02-25 (characterization + benchmark)
 
@@ -125,10 +125,10 @@ SCR: $02 $C5 $84 $83 $00 $00 $00 $00
 | SD_SPEC3 | [47] | 1 | SD 3.0 support: Yes | [INFO] |
 | EX_SECURITY | [46:43] | 0 | No extended security | [INFO] |
 | SD_SPEC4 | [42] | 1 | SD 4.0 support: Yes | [INFO] |
-| SD_SPECX | [41:38] | 2 | SD 5.x/6.x/7.x indicator | [INFO] |
-| CMD_SUPPORT | [33:32] | $00 | — | [INFO] |
+| SD_SPECX | [41:38] | 2 | 2 = Version 6.XX | [INFO] |
+| CMD_SUPPORT | [36:32] | $03 | CMD20 (bit 32) + CMD23 (bit 33) | [INFO] |
 
-**SD Version:** 4.xx (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1)
+**SD Version:** 6.xx (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=2; SD 9.10 Table 5-19)
 
 ### Filesystem (FAT32 - formatted with P2FMTER)
 
@@ -150,6 +150,8 @@ SCR: $02 $C5 $84 $83 $00 $00 $00 $00
 | Data Region Start | Sector 29,850 |
 | Total Clusters | 1,907,821 |
 
+> **This is the P2FMTER volume the card carried when the page was written, not its factory format** (the factory cluster size was not recorded). The project formatter (`src/UTILS/isp_format_utility.spin2`, `calculateParameters()`) picks sectors per cluster from the volume's data sectors: up to 8 GB (16,777,216 sectors) 8, up to 16 GB 16, up to 32 GB 32, larger 64. For this card it picks **64 sectors per cluster (32 KB)**, the figure above.
+
 ### Test Results
 
 | Test | Status | Notes |
@@ -170,10 +172,10 @@ SCR: $02 $C5 $84 $83 $00 $00 $00 $00
 - MID $12 = Gigastone OEM (Patriot-related OEM in some databases)
 - **"Camera Plus"** product line marketed for action cameras and drones
 - **XC I** = SDXC UHS-I interface (up to 104 MB/s bus speed)
-- **A1** = Application Performance Class 1 (1500 read IOPS, 500 write IOPS)
+- **A1** = Application Performance Class 1 (1500 read IOPS, 500 write IOPS) -- **the label prints A1, but the ACMD13 reading recorded for this card (CARD-REFERENCE.md, re-characterization table) is Class 10, U3, V30 with no application class.** Both are recorded; neither is picked.
 - **V30** = Video Speed Class 30 (30 MB/s sustained sequential write)
 - **U3** = UHS Speed Class 3 (30 MB/s minimum write speed)
-- **SD 4.xx spec** compliant (SD_SPEC4=1)
+- **SD 6.xx spec** (SD_SPEC4=1, SD_SPECX=2)
 - CCC $5B5 - standard command classes (no video class bits despite V30 marketing)
 - DATA_STAT_AFTER_ERASE=1 (erased data reads as 1s)
 - Formatted with P2FMTER (P2 Flash Filesystem Formatter)
@@ -250,7 +252,7 @@ SCR: $02 $C5 $84 $83 $00 $00 $00 $00
 | Sectors/second | 1,845 |
 | Latency per sector | 0.54 ms |
 
-**Performance Class:** HIGH - Fastest card tested so far (21% faster than SanDisk Nintendo Switch).
+**Performance Class:** HIGH - 944 KB/s random read, 21% above the SanDisk Nintendo Switch in the same set. *Pre-v1.8.0 measurement (this page's February 2026 characterization, test date 2026-02-25); the Lexar 64 GB (1,059 KB/s) and Lexar Blue 128 GB (1,196 KB/s) pages record higher figures from the same kind of measurement, so this card is not the fastest. Not a current ranking.*
 
 ### Benchmark Results — Standard Protocol (350/250 MHz, 25 MHz SPI)
 

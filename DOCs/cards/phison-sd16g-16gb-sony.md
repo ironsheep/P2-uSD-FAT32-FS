@@ -101,9 +101,9 @@ SCR: $02 $35 $84 $02 $01 $00 $00 $00
 | EX_SECURITY | [46:43] | 0 | No extended security | [INFO] |
 | SD_SPEC4 | [42] | 1 | SD 4.0 support: Yes | [INFO] |
 | SD_SPECX | [41:38] | 0 | -- | [INFO] |
-| CMD_SUPPORT | [33:32] | $01 | CMD20 Speed Class supported | [INFO] |
+| CMD_SUPPORT | [36:32] | $02 | CMD23 (bit 33) advertised; CMD20 (bit 32) not | [INFO] |
 
-**SD Version:** 4.xx (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1)
+**SD Version:** 4.xx (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=0; SD 9.10 Table 5-19)
 
 ### ACMD13 SD Status
 
@@ -133,6 +133,8 @@ SCR: $02 $35 $84 $02 $01 $00 $00 $00
 | Root Cluster | 2 |
 | Total Sectors | 31,285,248 |
 | Total Clusters | 488,704 |
+
+> **The table above is the card's factory format** (OEM name `MSWIN4.1`), not what this project formats. The project formatter (`src/UTILS/isp_format_utility.spin2`, `calculateParameters()`) picks sectors per cluster from the volume's data sectors: up to 8 GB (16,777,216 sectors) 8, up to 16 GB 16, up to 32 GB 32, larger 64. This card has 31,285,248 data sectors, so the formatter picks **16 sectors per cluster (8 KB)**, against the factory 64 (32 KB).
 
 ### Test Results
 
@@ -230,7 +232,8 @@ SCR: $02 $35 $84 $02 $01 $00 $00 $00
 - **Sony-branded, Phison controller** - MID $27 = Phison Electronics, same as PNY cards
 - **OID "PH"** - Phison OEM identifier
 - **Label says U3** but ACMD13 reports UHS_SPEED_GRADE=U0 — label may refer to bus-mode rating not SPI-mode performance
-- **SD 4.xx spec** compliant (SD_SPEC3=1, SD_SPEC4=1)
+- **SD 4.xx spec** (SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=0)
+- **CMD23 advertised** - SCR CMD_SUPPORT is $02 (bit 33); CMD20 is not
 - **High per-operation latency** - File open averages 421 us (vs ~140-212 us for SanDisk cards)
 - **Occasional controller stalls** - 256KB file read Max=1,002 ms (vs ~344 ms for SanDisk SS08G)
 - **Phison controllers consistently slow in SPI mode** - this card and PNY SD16G share MID $27 and similar performance characteristics

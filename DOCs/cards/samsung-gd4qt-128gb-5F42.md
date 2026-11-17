@@ -68,6 +68,8 @@ CSD: $40 $0E $00 $32 $5B $59 $00 $03 $B9 $FF $7F $80 $0A $40 $40 $AB
 SCR: $02 $C5 $80 $03 $00 $00 $00 $00
 ```
 
+**SCR decode** (SD 9.10 Tables 5-17 and 5-19): SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=0, SD_SPECX=0, so **SD 3.0x**; CMD_SUPPORT [36:32] = `$03` (CMD20 and CMD23 advertised). **ACMD13 (SD status): no reading is recorded for this unit** (the capability census does not read it); CARD-REFERENCE.md attributes the ACMD13 reading (Class 10, U3, V0) to this PSN `$4AC85F42`, while `samsung-gd4qt-128gb.md` carries the registers and unique ID of its twin `$C0305565` and its designator names `$4AC85F42`; which unit the reading came from is an open discrepancy (CARD-LABELS.md, `samsung-evo-select-128gb`).
+
 ## Still owed
 
 - **Throughput.** Read-only census only; no write-tier figures exist for this unit.

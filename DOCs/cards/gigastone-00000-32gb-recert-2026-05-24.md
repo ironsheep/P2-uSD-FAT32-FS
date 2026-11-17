@@ -28,6 +28,9 @@ L3: CSD claims TRAN_SPEED = 25 MHz; cardWarnings() = $00
 ```
 
 **Notes:**
+- L1 is the identify tool's output as printed on 2026-05-24, kept verbatim. Its "SD 3.x" is the
+  tool's coarse label (it stops at SD_SPEC4=0 and never reads SD_SPECX); this card's SCR
+  (`$02 $B5 $80 $83`) decodes to SD 6.xx (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=0, SD_SPECX=2).
 - L1 brand reads "Transcend" — MID $74 maps to Transcend OEM silicon
   (Gigastone uses Transcend controllers for this product). Label brand is
   Gigastone; CID brand is Transcend; the catalog tracks both.

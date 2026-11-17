@@ -101,9 +101,9 @@ SCR: $02 $35 $80 $01 $00 $00 $00 $00
 | EX_SECURITY | [46:43] | 0 | No extended security | [INFO] |
 | SD_SPEC4 | [42] | 0 | SD 4.0 support: No | [INFO] |
 | SD_SPECX | [41:38] | 0 | — | [INFO] |
-| CMD_SUPPORT | [33:32] | $00 | — | [INFO] |
+| CMD_SUPPORT | [36:32] | $01 | CMD20 (bit 32) advertised; CMD23 (bit 33) not | [INFO] |
 
-**SD Version:** 3.0x (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=0)
+**SD Version:** 3.0x (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=0, SD_SPECX=0; SD 9.10 Table 5-19)
 
 ### Filesystem (Corrupt FAT32)
 
@@ -140,7 +140,8 @@ SCR: $02 $35 $80 $01 $00 $00 $00 $00
   3. Recycled/refurbished SanDisk flash with new controller
 - **Very old** - manufactured October 2010 (15+ years old)
 - **COPY=1** - Card marked as a copy (not original)
-- **SD 3.0x spec** compliant (SD_SPEC3=1, but SD_SPEC4=0)
+- **SD 3.0x spec** (SD_SPEC3=1, SD_SPEC4=0, SD_SPECX=0)
+- **CMD20 advertised** - SCR CMD_SUPPORT is $01 (bit 32, Speed Class Control); CMD23 is not
 - Filesystem corrupt - needs FAT32 reformatting before use
 - **(4)** = Speed Class 4 (4 MB/s minimum write speed) - slowest class
 - DATA_STAT_AFTER_ERASE=0 (erased data reads as 0s)

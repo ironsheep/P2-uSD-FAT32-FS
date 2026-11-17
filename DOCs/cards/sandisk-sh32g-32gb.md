@@ -101,9 +101,9 @@ SCR: $02 $35 $84 $87 $00 $00 $00 $00
 | EX_SECURITY | [46:43] | 0 | No extended security | [INFO] |
 | SD_SPEC4 | [42] | 1 | SD 4.0 support: Yes | [INFO] |
 | SD_SPECX | [41:38] | 2 | SD 6.x indicator | [INFO] |
-| CMD_SUPPORT | [33:32] | $00 | — | [INFO] |
+| CMD_SUPPORT | [36:32] | $07 | CMD20 (bit 32) + CMD23 (bit 33) + CMD48/49 (bit 34) | [INFO] |
 
-**SD Version:** 6.x (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=2)
+**SD Version:** 6.xx (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=2)
 
 ### Filesystem (FAT32 - factory format)
 
@@ -124,6 +124,8 @@ SCR: $02 $35 $84 $87 $00 $00 $00 $00
 | Total Sectors | 62,325,760 |
 | Data Region Start | Sector 16,384 |
 | Total Clusters | 973,584 |
+
+> **The table above is the card's factory format**, not what this project formats. The project formatter (`src/UTILS/isp_format_utility.spin2`, `calculateParameters()`) picks sectors per cluster from the volume's data sectors: up to 8 GB (16,777,216 sectors) 8, up to 16 GB 16, up to 32 GB 32, larger 64. This card has 62,325,760 data sectors, so the formatter picks **32 sectors per cluster (16 KB)**, against the factory 64 (32 KB).
 
 ### Test Results
 

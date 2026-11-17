@@ -2,14 +2,14 @@
 
 **Label:** [`gigastone-microsd-hc-a1-u1-32gb`](CARD-LABELS.md#gigastone-microsd-hc-a1-u1-32gb) — printed text is mastered there, not here
 **Disposition:** `retained`
-**Physical mark:** `violet` — permanent marker on the card body (re-marked 2026-08-20; the earlier green highlighter rubbed off). PSN-confirmed as the marked unit across the socket campaign (its unmarked twin is PSN `$0000_01C7`, which has no record yet).
+**Physical mark:** `violet` — permanent marker on the card body (re-marked 2026-08-20; the earlier green highlighter rubbed off). PSN-confirmed as the marked unit across the socket campaign (its unmarked twin is PSN `$0000_01C7`, record: [gigastone-00000-32gb-01C7.md](gigastone-00000-32gb-01C7.md)). This is the violet mark of the 32 GB pair only; the mark disambiguates the units of one product and is not shared across products. The daily violet card is the Gigastone Camera Plus 64 GB `$0000_0F14`.
 **Unique ID:** `Transcend_00000_0.0_000001C9_202307`
 **Test Date:** 2026-02-02 (characterization)
 
 ### Card Designator
 
 ```
-Gigastone 00000 SDHC 29GB [FAT32] SD 3.x rev0.0 SN:000001C9 2023/07
+Gigastone 00000 SDHC 29GB [FAT32] SD 6.x rev0.0 SN:000001C9 2023/07
 Class 10, U1, V10, SPI 25 MHz  [formatted by P2FMTER]
 ```
 
@@ -101,10 +101,10 @@ SCR: $02 $B5 $80 $83 $00 $00 $00 $00
 | SD_SPEC3 | [47] | 1 | SD 3.0 support: Yes | [INFO] |
 | EX_SECURITY | [46:43] | 0 | No extended security | [INFO] |
 | SD_SPEC4 | [42] | 0 | SD 4.0 support: No | [INFO] |
-| SD_SPECX | [41:38] | 2 | SD 5.x/6.x/7.x indicator | [INFO] |
-| CMD_SUPPORT | [33:32] | $00 | — | [INFO] |
+| SD_SPECX | [41:38] | 2 | 2 = Version 6.XX | [INFO] |
+| CMD_SUPPORT | [36:32] | $03 | CMD20 (bit 32) + CMD23 (bit 33) | [INFO] |
 
-**SD Version:** 3.0x (SD_SPEC=2, SD_SPEC3=1)
+**SD Version:** 6.xx (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=0, SD_SPECX=2; SD 9.10 Table 5-19). The demo shell's version label prints "SD 3.x" for this card because it stops at SD_SPEC4=0 and never reads SD_SPECX; the SCR decode here is the record.
 
 ### Filesystem (FAT32 - reformatted with P2FMTER)
 
@@ -126,6 +126,8 @@ SCR: $02 $B5 $80 $83 $00 $00 $00 $00
 | Data Region Start | Sector 29,848 |
 | Total Clusters | 1,907,227 |
 
+> **This is the P2FMTER volume the card carried when the page was written, not its factory format** (the card shipped formatted by SD Card Formatter, `MSWIN4.1`; its factory cluster size was not recorded). The project formatter (`src/UTILS/isp_format_utility.spin2`, `calculateParameters()`) picks sectors per cluster from the volume's data sectors: up to 8 GB (16,777,216 sectors) 8, up to 16 GB 16, up to 32 GB 32, larger 64. For this card it picks **32 sectors per cluster (16 KB)**, the figure above.
+
 ### Test Results
 
 | Test | Status | Notes |
@@ -144,7 +146,7 @@ SCR: $02 $B5 $80 $83 $00 $00 $00 $00
 
 - **Gigastone-branded** card using **Transcend** flash/controller silicon (MID $74)
 - **HC I** = SDHC UHS-I interface (up to 104 MB/s bus speed)
-- **A1** = Application Performance Class 1 (1500 read IOPS, 500 write IOPS)
+- **A1** = Application Performance Class 1 (1500 read IOPS, 500 write IOPS) -- **the label prints A1, but the ACMD13 reading recorded for this card (CARD-REFERENCE.md, re-characterization table) is Class 10, U1, V10 with no application class.** Both are recorded; neither is picked.
 - **U1** = UHS Speed Class 1 (10 MB/s minimum write speed)
 - **(10)** = Speed Class 10 (10 MB/s minimum write speed)
 - Product name "00000" and revision "0.0" = OEM/white-label product

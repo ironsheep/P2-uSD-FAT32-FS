@@ -101,9 +101,9 @@ SCR: $02 $05 $84 $87 $00 $00 $00 $00
 | EX_SECURITY | [46:43] | 0 | No extended security | [INFO] |
 | SD_SPEC4 | [42] | 1 | SD 4.0 support: Yes | [INFO] |
 | SD_SPECX | [41:38] | 2 | SD 5.x/6.x/7.x indicator | [INFO] |
-| CMD_SUPPORT | [33:32] | $00 | — | [INFO] |
+| CMD_SUPPORT | [36:32] | $07 | CMD20 (bit 32) + CMD23 (bit 33) + CMD48/49 (bit 34) | [INFO] |
 
-**SD Version:** 6.x (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=2)
+**SD Version:** 6.xx (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=2)
 
 ### Filesystem (FAT32 - reformatted with P2FMTER)
 
@@ -126,6 +126,8 @@ SCR: $02 $05 $84 $87 $00 $00 $00 $00
 | Total Sectors | 250,347,520 |
 | Data Region Start | Sector 69,342 |
 | Total Clusters | 3,910,596 |
+
+> **This is the P2FMTER volume the card carried when the page was written, not its factory format** (the card shipped exFAT). The project formatter (`src/UTILS/isp_format_utility.spin2`, `calculateParameters()`) picks sectors per cluster from the volume's data sectors: up to 8 GB (16,777,216 sectors) 8, up to 16 GB 16, up to 32 GB 32, larger 64. For this card it picks **64 sectors per cluster (32 KB)**, the figure above.
 
 ### Test Results
 
@@ -231,7 +233,7 @@ SCR: $02 $05 $84 $87 $00 $00 $00 $00
 - Product name "JD1Y7" = Samsung internal product code
 - **SD 6.x** spec compliant (SD_SPEC4=1, SD_SPECX=2) — newest spec generation
 - **SD_SECURITY = 0** — unlike most Samsung cards, no CPRM security
-- **CMD_SUPPORT $00** — no CMD20 or CMD23 support
+- **CMD_SUPPORT $07** — CMD20, CMD23 and CMD48/49 advertised in the SCR
 - **COPY flag = 0** — original (no factory pre-loaded content)
 - Originally shipped with exFAT, reformatted with P2FMTER for FAT32
 - **CCC $DB7** = same command class set as Rating A cards (includes Class 10 switch)

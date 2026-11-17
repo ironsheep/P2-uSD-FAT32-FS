@@ -52,6 +52,8 @@ Lexar MSSD0 SDXC 58GB [FAT32] SD 6.x rev6.1 SN:33549024 2024/11
 Class 10, U3, A2, V30, SPI 25 MHz  [P2FMTER]
 ```
 
+> **Unit `$33549024` is RETIRED** (unreadable since 2026-10-29, `initCardOnly()` error -1; the designator above and the page's registers were read from it). The unit in service is `$31899471`, which owes a census row and has none.
+
 ### lexar-mssd0-128gb
 
 **Label:** Lexar PLAY A2 128GB microSD XC (Blue card)
@@ -155,7 +157,7 @@ SharedOEM SPCC SDXC 57GB [FAT32] SD 6.x rev0.7 SN:00940105 2025/07
 Class 10, U3, A1, V30, SPI 25 MHz  [P2FMTER]
 ```
 
-**STATUS: BLOCKED** — CMD18 multi-block read times out; mount fails. See [card file](siliconpower-spcc-64gb.md).
+**STATUS:** not blocked. The 2026-08-24 capability census (CARD-STATE.md, PSN `$00940105`) records the card negotiating high speed with its 32 KB read-only verify passing, error 0, and its [card file](siliconpower-spcc-64gb.md) records the mount passing and the CMD18 benchmark.
 
 ---
 
@@ -166,7 +168,7 @@ Class 10, U3, A1, V30, SPI 25 MHz  [P2FMTER]
 **Label:** Gigastone 32GB microSD HC I A1 U1 (10)
 
 ```
-Gigastone 00000 SDHC 29GB [FAT32] SD 3.x rev0.0 SN:000001C9 2023/07
+Gigastone 00000 SDHC 29GB [FAT32] SD 6.x rev0.0 SN:000001C9 2023/07
 Class 10, U1, V10, SPI 25 MHz  [formatted by P2FMTER]
 ```
 
@@ -175,7 +177,7 @@ Class 10, U1, V10, SPI 25 MHz  [formatted by P2FMTER]
 **Label:** Gigastone 10x High Endurance 8GB MLC microSD HC I U1
 
 ```
-Gigastone 00000 SDHC 7GB [FAT32] SD 3.x rev0.0 SN:0001B9D5 2021/09
+Gigastone 00000 SDHC 7GB [FAT32] SD 5.x rev0.0 SN:0001B9D5 2021/09
 Class 10, U1, V10, SPI 25 MHz  [formatted by P2FMTER]
 ```
 
@@ -184,7 +186,7 @@ Class 10, U1, V10, SPI 25 MHz  [formatted by P2FMTER]
 **Label:** Gigastone 10x High Endurance 16GB MLC microSD HC I U3 V30 4K
 
 ```
-Budget OEM SD16G SDHC 14GB [FAT32] SD 3.x rev2.0 SN:000003FB 2025/02
+Budget OEM SD16G SDHC 14GB [FAT32] SD 5.x rev2.0 SN:000003FB 2025/02
 Class 10, U1, V10, SPI 25 MHz  [formatted by P2FMTER]
 ```
 
@@ -299,14 +301,14 @@ Cards that need to be re-run through the updated `SD_card_characterize.spin2` to
 |------|:---:|---|:---:|
 | sandisk-sn64g-64gb | **verified** | ACMD13 (Class 10, U3, A2, V30) | 350+250 (re-run) |
 | sandisk-sn128-128gb | **verified** | ACMD13 (Class 10, U3, A2, V30) | 350+250 |
-| lexar-mssd0-64gb | **verified** | ACMD13 (Class 10, U3, A2, V30) — label says A1; different unit SN:33549024 | 350+250 |
+| lexar-mssd0-64gb | **verified** | ACMD13 (Class 10, U3, A2, V30) — label says A1; read from unit SN:33549024, now retired (in service: SN:31899471) | 350+250 |
 | lexar-mssd0-128gb | **verified** | ACMD13 (Class 10, U3, A2, V30) | 350+250 |
 | samsung-gd4qt-128gb | **verified** | ACMD13 (Class 10, U3, V0) — different unit SN:4AC85F42 | 350+250 |
-| sandisk-aggcf-128gb | **verified** | ACMD13 (Class 10, U3, V30) | 350+250 |
+| sandisk-aggcf-128gb | **verified** | ACMD13 (Class 10, U3, V30, no application class) — label prints A1 | 350+250 |
 | sandisk-aggce-64gb | **verified** | ACMD13 (Class 10, U3, V30) | 350+250 |
-| gigastone-astc-64gb | **verified** | ACMD13 (Class 10, U3, V30) | 350+250 |
+| gigastone-astc-64gb | **verified** | ACMD13 (Class 10, U3, V30, no application class) — label prints A1 | 350+250 |
 | sandisk-sa16g-16gb | **verified** | ACMD13 (Class 10, U1, V10) — V10 not on label | 350+250 |
-| gigastone-00000-32gb | **verified** | ACMD13 (Class 10, U1, V10) — V10 not on label | — |
+| gigastone-00000-32gb | **verified** | ACMD13 (Class 10, U1, V10, no application class) — V10 not on label; label prints A1 | — |
 | gigastone-00000-8gb | **verified** | ACMD13 (Class 10, U1, V10) — Class 10, V10 not on label | — |
 | gigastone-sd16g-16gb | **verified** | ACMD13 (Class 10, U1, V10) — label claims U3/V30! | 350+250 |
 | kingston-sd8gb-8gb | **verified** | ACMD13 (Class 10, U1, V0) — U1 not on label | — |
@@ -320,11 +322,14 @@ Cards that need to be re-run through the updated `SD_card_characterize.spin2` to
 | amazon-basics-usd00-64gb | **verified** | ACMD13 (Class 10, U3, A2, V30) | 350+250 |
 | sandisk-sh32g-32gb | **verified** | ACMD13 (Class 10, U3, A2, V30) | 350+250 |
 | lerdisk-asdfg-1gb | **verified** | ACMD13 (Class 10, U1, V0) — label claims Class 4; counterfeit class | 350@22M+250@21M |
+| phison-sd16g-16gb-sony | **verified** | ACMD13 (UHS grade U0) — label prints U3 | — |
+
+**Where the label and the ACMD13 reading disagree, both are recorded and neither is picked** (Lexar Red, SanDisk Extreme PRO 128 GB, Gigastone Camera Plus 64 GB, Gigastone 32 GB, Gigastone 16 GB, Silicon Power, Lerdisk, Sony). **No ACMD13 reading is recorded** for these units, because the capability census does not read it: Lexar Silver Plus `$300ED3B0` and `$300ED10C`, Maxell NCard, Samsung EVO Select 32 GB, SanDisk Ultra 32 GB, Samsung EVO Select 128 GB `$4AC85F42` (the reading above is attributed to it by this table but is an open discrepancy against its twin's page), Cloudisk `$00019B39`, Gigastone 32 GB `$000001C7`, PNY Panasonic `$DADBEF2C`.
 
 ---
 
 *Created: 2026-02-15*
-*Cards: 23*
+*Cards: 23 in the re-characterization table above; the uncharacterized section below adds the census-only cards, and the census (CARD-STATE.md) covers 35 units.*
 
 ## Uncharacterized — capability census only, no throughput rating
 
@@ -353,7 +358,7 @@ Lexar LX128 SDXC 117GB [FAT32] SD 6.x rev2.2 SN:$300E_D10C 2026/02
 **Label:** Maxell microSD HC 4GB C2
 
 ```
-Maxell NCard SDHC 3GB [???] rev1.0 SN:$0000_058F 2010/08
+Maxell NCard SDHC 3GB [???] SD 3.x rev1.0 SN:$0000_058F 2010/08
 ```
 
 ### samsung-gb1qt-32gb
@@ -369,8 +374,48 @@ Samsung GB1QT SDHC 29GB [FAT32] SD 6.x rev3.0 SN:$5597_6740 2020/03
 **Label:** SanDisk Ultra 32GB microSD HC I C10
 
 ```
-SanDisk SL32G SDHC 29GB [FAT32] rev8.0 SN:$4369_4009 2016/11
+SanDisk SL32G SDHC 29GB [FAT32] SD 3.x rev8.0 SN:$4369_4009 2016/11
 ```
+
+### gigastone-00000-32gb-01C7
+
+**Label:** Gigastone 32GB microSD HC I A1 U1 (10)
+
+```
+Gigastone 00000 SDHC 29GB SD 6.x rev0.0 SN:$0000_01C7 2023/07
+```
+
+*Unmarked twin of `$0000_01C9`; filesystem not recorded (census is read-only on identity and capability).*
+
+### samsung-gd4qt-128gb-5F42
+
+**Label:** Samsung EVO Select microSD XC I U3
+
+```
+Samsung GD4QT SDXC 119GB SD 3.x rev3.0 SN:$4AC8_5F42 2018/05
+```
+
+*Twin of `$C0305565`; filesystem not recorded here. See the open serial discrepancy in CARD-LABELS.md.*
+
+### pny-sd16g-16gb-EF2C
+
+**Label:** PNY 16GB microSD HC I
+
+```
+Panasonic SD16G SDHC 14GB SD 6.x rev6.0 SN:$DADB_EF2C 2018/08
+```
+
+*Second PNY unit, Panasonic silicon (MID `$01`), not the Phison `$27` unit `$01CD5CF5`; filesystem not recorded.*
+
+### cloudisk-asdfg-2gb-9B39
+
+**Label:** microSD 2GB Class 4 — "Cloudisk"
+
+```
+Unknown asdfg SDSC 1GB SD 1.x rev2.2 SN:$0001_9B39 2025/11
+```
+
+*Second Cloudisk unit (counterfeit, dummy data-block CRC, `cardWarnings() = $04`); filesystem not recorded.*
 
 ### samsung-evo-64gb-faulty
 

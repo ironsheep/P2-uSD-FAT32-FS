@@ -96,7 +96,7 @@ append a disambiguator when the second one is found.
 
 ### gigastone-microsd-hc-a1-u1-32gb
 - **Printed:** Gigastone 32GB microSD HC I A1 U1 (10)
-- **⚠ Second reading disagrees:** the bench's live read of `$0000_01C7` on 2026-08-24 gave *"Gigastone Camera Plus 32GB microSD HC U1 C10 I A1"* — different word order and a "Camera Plus" model name this transcription lacks. **Not overwritten**; needs a microscope pass. Covers both units of the pair, `$0000_01C7` (unmarked) and `$0000_01C9` (violet).
+- **⚠ Second reading disagrees:** the bench's live read of `$0000_01C7` on 2026-08-24 gave *"Gigastone Camera Plus 32GB microSD HC U1 C10 I A1"* — different word order and a "Camera Plus" model name this transcription lacks. **Not overwritten**; needs a microscope pass. Covers both units of the pair, `$0000_01C7` (unmarked) and `$0000_01C9` (violet, the mark of this pair only; the daily violet card is the Gigastone Camera Plus 64 GB `$0000_0F14`).
 - **Notes:** Referenced by two records — the card record and its 2026-05-24 recertification.
 
 ### kingston-microsd-hc-8gb
@@ -113,11 +113,11 @@ append a disambiguator when the second one is found.
 
 ### lexar-play-a2-128gb
 - **Printed:** Lexar PLAY A2 128GB microSD XC
-- **Notes:** Blue card body. "Blue card" is our disambiguator against the Lexar A1 64GB, not printed text. Fastest card measured to date.
+- **Notes:** Blue card body. "Blue card" is our disambiguator against the Lexar A1 64GB, not printed text. (Its February 2026 random-read figure, 1,196 KB/s in `lexar-mssd0-128gb.md`, was the highest in that pre-v1.8.0 set; it is not a current ranking.)
 
 ### lexar-silver-plus-128gb
 - **Printed:** Lexar Silver Plus 128GB
-- **Notes:** Two physical units, `$300E_D3B0` (unmarked, 1st) and `$300E_D10C` (violet, 2nd). Both bound on the tester's report during the census, **not** on a live PSN read — weaker evidence than the live-bound entries here. Both are stage-4 on high speed, which is a driver-side failure and not a property of this product.
+- **Notes:** Two physical units, `$300E_D3B0` (unmarked, 1st) and `$300E_D10C` (violet, 2nd; the mark of this pair only, not the daily violet card `$0000_0F14`). Both bound on the tester's report during the census, **not** on a live PSN read — weaker evidence than the live-bound entries here. Both are stage-4 on high speed, which is a driver-side failure and not a property of this product.
 
 ### maxell-ncard-4gb
 - **Printed:** Maxell microSD HC 4GB C2

@@ -101,9 +101,9 @@ SCR: $02 $45 $84 $43 $00 $00 $00 $00
 | EX_SECURITY | [46:43] | 0 | No extended security | [INFO] |
 | SD_SPEC4 | [42] | 1 | SD 4.0 support: Yes | [INFO] |
 | SD_SPECX | [41:38] | 1 | SD 5.x/6.x/7.x indicator | [INFO] |
-| CMD_SUPPORT | [33:32] | $00 | — | [INFO] |
+| CMD_SUPPORT | [36:32] | $03 | CMD20 (bit 32) + CMD23 (bit 33) | [INFO] |
 
-**SD Version:** 4.xx (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1)
+**SD Version:** 5.xx (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=1; SD 9.10 Table 5-19)
 
 ### Filesystem (Factory - exFAT)
 
@@ -137,10 +137,10 @@ SCR: $02 $45 $84 $43 $00 $00 $00 $00
 > `$3354_9024` negotiates **43_750 kHz on the current driver `b868f7b`**, with all four
 > `E_IO_ERROR` exits traced and passing.
 >
-> **What is actually known about THIS card today: nothing about its high-speed capability.**
-> It has never been asked by a driver we still ship. The capability census
-> (`diagnostic-tests/SD_card_census.spin2`) measures the negotiation rather than reading a
-> CSD claim, and this record gets a real answer when the census sweep reaches it.
+> **What is known about THIS card today (capability census, 2026-08-24, driver v1.8.0, PSN
+> `$DD1C1144`):** the card was asked for high speed and **declined cleanly** (error 0). The
+> census (`diagnostic-tests/SD_card_census.spin2`) measures the negotiation rather than
+> reading a CSD claim.
 >
 > Note also that `TRAN_SPEED` in the CSD does not predict the answer: every Lexar in this
 > drawer declares 25 MHz and one of them negotiates 43_750 kHz anyway.
@@ -178,7 +178,7 @@ SCR: $02 $45 $84 $43 $00 $00 $00 $00
 - Product name "AGGCE" = internal SanDisk nomenclature (64GB variant)
 - Related to AGGCF (128GB variant) - same product line, different capacity
 - **CCC $5B5** - Standard classes only (no video stream class)
-- **SD 4.xx spec** compliant (SD_SPEC4=1)
+- **SD 5.xx spec** (SD_SPEC4=1, SD_SPECX=1)
 - Factory formatted with exFAT (not FAT32)
 - Needs FAT32 reformat before use with P2 SD driver
 - **High throughput (866 KB/s)** - excellent for embedded applications
@@ -268,4 +268,4 @@ Both runs use identical 25 MHz SPI clock — differences are purely Spin2 inter-
 | File Read 256 KB | 1,101 | 983 | +12% |
 | File Write 32 KB | 437 | 414 | +6% |
 
-**Note:** Exceptional card — zero variance on raw single-sector reads (Min=Max=513 us at 350 MHz), and highest file write throughput (437 KB/s) of all tested cards. Near-zero multi-sector read variance indicates excellent controller design.
+**Note:** Exceptional card — zero variance on raw single-sector reads (Min=Max=513 us at 350 MHz), and file write throughput 437 KB/s (pre-v1.8.0 measurement; the Amazon Basics page records a higher file write, 774 KB/s, so this is not the highest). Near-zero multi-sector read variance indicates excellent controller design.

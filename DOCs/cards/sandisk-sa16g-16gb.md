@@ -101,9 +101,9 @@ SCR: $02 $35 $84 $43 $00 $00 $00 $00
 | EX_SECURITY | [46:43] | 0 | No extended security | [INFO] |
 | SD_SPEC4 | [42] | 1 | SD 4.0 support: Yes | [INFO] |
 | SD_SPECX | [41:38] | 1 | SD 5.x/6.x/7.x indicator | [INFO] |
-| CMD_SUPPORT | [33:32] | $00 | — | [INFO] |
+| CMD_SUPPORT | [36:32] | $03 | CMD20 (bit 32) + CMD23 (bit 33) | [INFO] |
 
-**SD Version:** 4.xx (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1)
+**SD Version:** 5.xx (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=1; SD 9.10 Table 5-19)
 
 ### Filesystem (FAT32)
 
@@ -123,6 +123,8 @@ SCR: $02 $35 $84 $43 $00 $00 $00 $00
 | Root Cluster | 2 |
 | Total Sectors | 31,108,096 |
 | Total Clusters | 485,936 |
+
+> **The table above is the card's factory format**, not what this project formats. The project formatter (`src/UTILS/isp_format_utility.spin2`, `calculateParameters()`) picks sectors per cluster from the volume's data sectors: up to 8 GB (16,777,216 sectors) 8, up to 16 GB 16, up to 32 GB 32, larger 64. This card has 31,108,096 data sectors, so the formatter picks **16 sectors per cluster (8 KB)**, against the factory 64 (32 KB).
 
 ### Test Results
 
@@ -144,7 +146,7 @@ SCR: $02 $35 $84 $43 $00 $00 $00 $00
 - **HC I** = SDHC UHS-I interface
 - **U1** = UHS Speed Class 1 (10 MB/s minimum write speed)
 - **C10** = Speed Class 10 (10 MB/s minimum write speed)
-- **SD 4.xx spec** compliant (SD_SPEC4=1, SD_SPECX=1)
+- **SD 5.xx spec** (SD_SPEC4=1, SD_SPECX=1)
 - CCC $5B5 - standard command classes including Class 10 (switch)
 - **COPY=1** - indicates card contents were copied during manufacturing
 - DATA_STAT_AFTER_ERASE=0 (erased data reads as 0s)

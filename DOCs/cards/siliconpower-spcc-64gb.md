@@ -103,9 +103,9 @@ SCR: $02 $45 $84 $8F $33 $33 $30 $39
 | EX_SECURITY | [46:43] | 0 | No extended security | [INFO] |
 | SD_SPEC4 | [42] | 1 | SD 4.0 support: Yes | [INFO] |
 | SD_SPECX | [41:38] | 2 | SD 5.x/6.x/7.x indicator | [INFO] |
-| CMD_SUPPORT | [33:32] | $03 | CMD20+CMD23 advertised (CMD23 rejected in SPI mode) | [INFO] |
+| CMD_SUPPORT | [36:32] | $0F | CMD20 (bit 32) + CMD23 (bit 33) + CMD48/49 (bit 34) + CMD58/59 (bit 35) advertised (CMD23 rejected in SPI mode) | [INFO] |
 
-**SD Version:** 6.x (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=2)
+**SD Version:** 6.xx (SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=2; SD 9.10 Table 5-19)
 
 ### Filesystem (FAT32 - formatted with P2FMTER)
 
@@ -127,6 +127,8 @@ SCR: $02 $45 $84 $8F $33 $33 $30 $39
 | Total Sectors | 121,524,224 |
 | Data Region Start | Sector 29,702 |
 | Total Clusters | 1,898,351 |
+
+> **This is the P2FMTER volume the card carried when the page was written, not its factory format** (the card shipped exFAT, as the Factory Format row says). The project formatter (`src/UTILS/isp_format_utility.spin2`, `calculateParameters()`) picks sectors per cluster from the volume's data sectors: up to 8 GB (16,777,216 sectors) 8, up to 16 GB 16, up to 32 GB 32, larger 64. For this card it picks **64 sectors per cluster (32 KB)**, the figure above.
 
 ### Test Results
 
@@ -232,7 +234,7 @@ SPI clock is identical (25,000 kHz) at both speeds. Differences show Spin2 inter
 - **PNM "SPCC"** — Silicon Power Computer Communications Corporation
 - **Label discrepancy**: Physical label says "UHS-I U1 (10)" but ACMD13 SD Status reports U3, A1, V30. The card may be marketed conservatively or the label may be for a different SKU in the same product line.
 - **CCC $DB5** includes Class 11 (video speed class) — consistent with V30 rating
-- **CMD23 advertised but rejected in SPI mode** — SCR CMD_SUPPORT=$03 advertises CMD23 (SET_BLOCK_COUNT), but CMD23 returns R1=$04 (Illegal Command) in SPI mode. The CMD_SUPPORT field applies to the SD 4-bit bus interface, not SPI. Verified 2026-03-06
+- **CMD23 advertised but rejected in SPI mode** — SCR CMD_SUPPORT=$0F advertises CMD23 (SET_BLOCK_COUNT), but CMD23 returns R1=$04 (Illegal Command) in SPI mode. The CMD_SUPPORT field applies to the SD 4-bit bus interface, not SPI. Verified 2026-03-06
 - **SD 6.x** spec compliant (SD_SPEC4=1, SD_SPECX=2) — newest spec version we've seen
 - **DATA_STAT_AFTER_ERASE=0** (erased data reads as 0s)
 - Very recent manufacture (July 2025)

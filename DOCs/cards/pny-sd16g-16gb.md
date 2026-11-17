@@ -101,7 +101,7 @@ SCR: $02 $35 $80 $00 $01 $00 $00 $00
 | EX_SECURITY | [46:43] | 0 | No extended security | [INFO] |
 | SD_SPEC4 | [42] | 0 | SD 4.0 support: No | [INFO] |
 | SD_SPECX | [41:38] | 0 | — | [INFO] |
-| CMD_SUPPORT | [33:32] | $01 | CMD20 (Speed Class) supported | [INFO] |
+| CMD_SUPPORT | [36:32] | $00 | None advertised (SCR byte 3 is $00) | [INFO] |
 
 **SD Version:** 3.0x (SD_SPEC=2, SD_SPEC3=1)
 
@@ -125,11 +125,13 @@ SCR: $02 $35 $80 $00 $01 $00 $00 $00
 | Data Region Start | Sector 29,760 |
 | Total Clusters | 1,900,732 |
 
+> **This is the P2FMTER volume the card carried when the page was written, not its factory format** (the factory cluster size was not recorded). The project formatter (`src/UTILS/isp_format_utility.spin2`, `calculateParameters()`) picks sectors per cluster from the volume's data sectors: up to 8 GB (16,777,216 sectors) 8, up to 16 GB 16, up to 32 GB 32, larger 64. For this card it picks **16 sectors per cluster (8 KB)**, the figure above.
+
 ### Test Results
 
 | Test | Status | Notes |
 |------|--------|-------|
-| Card Init | PASS | MID $27 triggers 20 MHz SPI limit |
+| Card Init | PASS | SPI clock is min(TRAN_SPEED, 25 MHz), as for every card; no MID-based cap exists |
 | CID Read | PASS | Worker cog routing |
 | CSD Read | PASS | Worker cog routing |
 | SCR Read | PASS | Worker cog routing |
@@ -143,10 +145,10 @@ SCR: $02 $35 $80 $00 $01 $00 $00 $00
 
 - **PNY-branded** card using **Phison** controller silicon (MID $27)
 - MID $27 + OID "PH" = Phison controller family (also used by Delkin, HP, Kingston, Lexar older, PNY)
-- **driver handles this card correctly** - MID $27 detected, SPI clock limited to 20 MHz
+- **driver handles this card correctly** - it runs at 25 MHz SPI like every card; the driver applies no manufacturer-specific behavior, and a MID `$27` 20 MHz cap was proposed in early 2026 but never implemented (see CARD-CATALOG.md, Driver Usage note; the driver source contains no such cap)
 - **HC I** = SDHC UHS-I interface
 - Older card (manufactured August 2018)
-- CMD20 (Speed Class) supported per SCR CMD_SUPPORT field
+- No extended commands advertised: SCR CMD_SUPPORT is $00 (the raw SCR above has byte 3 = $00)
 - 8 KB clusters (smaller than typical 32 KB) due to P2FMTER formatting
 - driver fixes resolved previous V2 unmount hang issue
 - **File open latency:** 177 us avg on empty directory (after format) — previously measured at 16.9 ms when directory contained many files, showing directory size strongly affects open time
@@ -177,12 +179,12 @@ SCR: $02 $35 $80 $00 $01 $00 $00 $00
 **Summary:**
 - **Maximum Reliable Speed: 25 MHz** (47,200 total sector reads at 0% failure rate)
 - **25 MHz PASSED all phases** - 11,800 reads with 0 CRC errors, 0 timeouts
-- CMD6 High Speed mode: Switch **failed** at 27 MHz, card became unresponsive (same behavior as SanDisk)
+- CMD6 High Speed mode: Switch **failed** at 27 MHz, card became unresponsive (same behavior as SanDisk). *This is the 2026-02-02 driver's result. The 2026-08-24 capability census on driver v1.8.0 records this card negotiating high speed (43_750 kHz; CMD6 succeeded and a 32 KB read-only verify passed).*
 - Card has significantly slower internal processing than SanDisk cards (~20x slower throughput)
 
-**Key Finding:** The 20 MHz limit for Phison/PNY cards is **overly conservative**. This card successfully ran at 25 MHz with **0 CRC errors across 47,200 reads** (4 speed levels x 11,800 reads each). The TRAN_SPEED register ($32 = 25 MHz) accurately reflects this card's capability.
+**Key Finding:** A 20 MHz limit for Phison/PNY cards was proposed in early 2026 and **never implemented**; this characterization is what showed it unnecessary. This card successfully ran at 25 MHz with **0 CRC errors across 47,200 reads** (4 speed levels x 11,800 reads each). The TRAN_SPEED register ($32 = 25 MHz) accurately reflects this card's capability.
 
-**Recommendation:** The driver's MID $27 -> 20 MHz limit should be reconsidered. This PNY/Phison card handles 25 MHz reliably. The failure mode at 27 MHz (after CMD6 switch attempt) is identical to SanDisk cards - the CMD6 High Speed switch fails and the card becomes unresponsive, not a gradual degradation from clock speed.
+**Outcome:** The MID `$27` -> 20 MHz limit was evaluated and deliberately not adopted (CARD-CATALOG.md, Driver Usage note). This PNY/Phison card handles 25 MHz reliably. The failure at 27 MHz (after a CMD6 switch attempt) was recorded on the 2026-02-02 driver and is not a gradual degradation from clock speed.
 
 ### Internal Throughput (measured at 25 MHz SPI)
 

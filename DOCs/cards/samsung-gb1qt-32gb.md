@@ -68,6 +68,8 @@ CSD: $40 $0E $00 $32 $5B $59 $00 $00 $EE $7F $7F $80 $0A $40 $40 $55
 SCR: $02 $85 $84 $82 $00 $00 $00 $00
 ```
 
+**SCR decode** (SD 9.10 Tables 5-17 and 5-19): SD_SPEC=2, SD_SPEC3=1, SD_SPEC4=1, SD_SPECX=2, so **SD 6.xx**; CMD_SUPPORT [36:32] = `$02` (CMD23 advertised; CMD20 not). **ACMD13 (SD status): no reading is recorded for this unit** (the capability census does not read it), so the label's speed classes are not checked against the card here.
+
 ## Still owed
 
 - **Throughput.** Read-only census only; no write-tier figures exist for this unit.
