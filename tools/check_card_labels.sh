@@ -83,7 +83,7 @@ REFERENCED=""
 N_RECORDS=0
 for f in DOCs/cards/*.md; do
     case "$(basename "$f")" in
-        CARD-CATALOG.md|CARD-REFERENCE.md|CATALOG-PROCEDURE.md|CARD-LABELS.md|CARD-STATE.md|COUNTERFEIT-CARDS.md|README.md) continue ;;   # topic documents, not card records
+        CARD-CATALOG.md|CARD-REFERENCE.md|CATALOG-PROCEDURE.md|CARD-LABELS.md|CARD-STATE.md|CARD-STATE-NOTES.md|COUNTERFEIT-CARDS.md|README.md) continue ;;   # topic documents, not card records
     esac
     N_RECORDS=$((N_RECORDS + 1))
 
@@ -134,7 +134,7 @@ fi
 VALID_DISPOSITIONS="retained dead deployed not-in-possession not-located"
 for f in DOCs/cards/*.md; do
     case "$(basename "$f")" in
-        CARD-CATALOG.md|CARD-REFERENCE.md|CATALOG-PROCEDURE.md|CARD-LABELS.md|CARD-STATE.md|COUNTERFEIT-CARDS.md|README.md) continue ;;   # topic documents, not card records
+        CARD-CATALOG.md|CARD-REFERENCE.md|CATALOG-PROCEDURE.md|CARD-LABELS.md|CARD-STATE.md|CARD-STATE-NOTES.md|COUNTERFEIT-CARDS.md|README.md) continue ;;   # topic documents, not card records
     esac
     dline=$(grep -m1 '^\*\*Disposition:\*\*' "$f")
     if [[ -z "$dline" ]]; then
