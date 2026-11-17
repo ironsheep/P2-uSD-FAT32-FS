@@ -131,6 +131,10 @@ import rec_extract  # noqa: E402
 # spread limit is this plus one period; a gap with no SCK edge (GRID_FREE_GAPS) gets this alone.
 HUB_JITTER_SYSCLKS = 8
 GRID_FREE_GAPS = ("CS high",)
+# The CS-high gap from the guard CMD13 to a scenario's first transaction spans the caller's code
+# between two API calls. Plan D3 rules the caller's time out as bus time: it is reported, never
+# judged for spread.
+API_BOUNDARY = "between (API boundary, not bus time):"
 # The cross-clock DRIVER test has its own tolerance. The 8 above is the spread between repeats at
 # one clock. Between two clocks a driver gap also moves by up to one SCK period at each byte
 # boundary, because the smart pin starts the next byte on its own period boundary (half-period 7
@@ -195,8 +199,8 @@ KIND_NAMES = {
     13: "CMD13 status (S1)", 17: "CMD17 single-block read (R1)",
     18: "CMD18 multi-block read (R2)", 23: "CMD23 block count",
     24: "CMD24 single-block write (W1)", 25: "CMD25 multi-block write (W2)",
-    55: "CMD55 app prefix (I6/APP)", 58: "CMD58 read OCR (I7)", 59: "CMD59 CRC on/off (I16/LC1)",
-    9: "CMD9 CSD (G1)", 10: "CMD10 CID (G1)", 51: "ACMD51 SCR (G1)", 6: "CMD6 switch (SP1-3)",
+    55: "CMD55 app prefix (I6/APP)", 58: "CMD58 read OCR (I7)", 59: "CMD59 CRC (I16/LC1)",
+    9: "CMD9 CSD (G1)", 10: "CMD10 CID (G1)", 51: "ACMD51 SCR (G1)", 6: "CMD6 (SP1-3)",
 }
 
 PASS, FAIL, NOT_CHECKED, NA = "PASS", "FAIL", "NOT CHECKED", "N/A"
@@ -712,6 +716,14 @@ def kind_label(sh):
     name = KIND_NAMES.get(first, "CMD%d" % first)
     if first == 13 and (sh.register or any(bl["kind"] == "register" for bl in sh.blocks)):
         name = "ACMD13 SD status (G1)"
+    # Two transactions with one command but different jobs are different kinds, so their gaps
+    # are never pooled: CMD59 turns CRC checking on or off (argument bit 0), and CMD6 checks or
+    # switches a function (argument bit 31). The argument comes from the wire.
+    arg = sh.frames[0].get("arg")
+    if first == 59 and arg is not None:
+        name += " [on]" if arg & 1 else " [off]"
+    elif first == 6 and arg is not None:
+        name += " [switch]" if arg & 0x80000000 else " [check]"
     if first == 18 and sh.stop_first is not None:
         conts = conts[1:]           # the stop command is part of the multi-block read
     if conts:
@@ -1091,7 +1103,7 @@ def analyse_result(cap, result, gap_before, seg_index, burst_tol, first_segment)
         bt.speed = c.speed
         bt.boundary = bool(guard and i == 0 and a.cmd == 13)
         if bt.boundary:
-            bt.kind = "between (API boundary, not bus time): %s → %s" % (a.kind, c.kind)
+            bt.kind = "%s %s → %s" % (API_BOUNDARY, a.kind, c.kind)
             bt.hot = False
         bt.add("CS high", "gap", (ec.cs_fall - ea.cs_rise) * sps)
         betweens.append(bt)
@@ -1433,9 +1445,15 @@ class Pair(object):
             else:
                 owner, detail = UNCLASSIFIED, {"reason": "seen at one clock only (%s MHz)" % hi}
             unexplained = []
-            for clk in clks:
-                unexplained += explain_spread(widest_build(builds_at[clk]), clk, owner, name,
-                                              kinds[name], self.period_sys(clk))
+            if self.kind.startswith(API_BOUNDARY):
+                # the caller's own code runs between two API calls: not bus time (plan D3), so it
+                # is reported with its range and never judged for spread
+                why = "API boundary: includes the caller's time, reported and not judged"
+                detail["reason"] = (detail["reason"] + "; " + why) if detail.get("reason") else why
+            else:
+                for clk in clks:
+                    unexplained += explain_spread(widest_build(builds_at[clk]), clk, owner, name,
+                                                  kinds[name], self.period_sys(clk))
             where = dict(
                 (clk, [{"capture": inst.ident, "scenario": inst.scen, "window": inst.win,
                         "repeat": inst.rep, "segment": inst.seg, "transaction": inst.index,

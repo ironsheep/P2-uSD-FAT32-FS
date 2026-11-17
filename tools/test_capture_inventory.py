@@ -238,9 +238,9 @@ def _run(tmp):
         for r in rows:
             if r.kind == "rec":
                 by_arm[r.arm] = by_arm.get(r.arm, 0) + 1
-        check("the real table expands to the run table's capture counts, A 46 B 46 C 46 D 26",
+        check("the real table expands to the run table's capture counts, A 48 B 48 C 46 D 28",
               (by_arm.get("A"), by_arm.get("B"), by_arm.get("C"), by_arm.get("D"))
-              == (46, 46, 46, 26), str(by_arm))
+              == (48, 48, 46, 28), str(by_arm))
         check("and C plus its extra paths to 56", by_arm.get("C", 0) + by_arm.get("C+", 0) == 56,
               str(by_arm))
         check("the run table and the rows agree", not ci.check_counts(table, rows),

@@ -540,6 +540,16 @@ def _run(tmp):
           ba.kind_label(plain) == "CMD13 status (S1)" and not plain.register,
           ba.kind_label(plain))
 
+    # --- one command with two jobs is two kinds, named from its argument on the wire -----
+    def frame_txn(cmd, arg):
+        out = [FakeByte(0xFF, 0xFF)] + [FakeByte(m, 0xFF) for m in command_frame(cmd, arg)]
+        return FakeTxn(out + [FakeByte(0xFF, 0xFF), FakeByte(0xFF, 0x00), FakeByte(0xFF, 0xFF)])
+    names = [ba.kind_label(ba.shape_envelope(frame_txn(c, a)))
+             for c, a in ((59, 1), (59, 0), (6, 0x80FFFFF1), (6, 0x00FFFFF1))]
+    check("CMD59 on and off, and CMD6 switch and check, are four different kinds",
+          names == ["CMD59 CRC (I16/LC1) [on]", "CMD59 CRC (I16/LC1) [off]",
+                    "CMD6 (SP1-3) [switch]", "CMD6 (SP1-3) [check]"], str(names))
+
     # --- the stop command in a CMD18 envelope -----------------------------------------------------
     sh = ba.shape_envelope(multi_read(stop=True))
     labels = [ba.stage_label(sh, k) for k in range(len(sh.roles))]
@@ -735,6 +745,23 @@ def _run(tmp):
           any(k[1].startswith("between (API boundary") for k in ang.pairs)
           and not any("API boundary" in r["kind"] for r in ba.hot_rank(ang)),
           str(sorted(k[1] for k in ang.pairs)))
+    def between_pair(kind, values):
+        p = ba.Pair("synthetic rec", kind, "default")
+        for v in values:
+            inst = ba.Instance()
+            inst.clk, inst.layout = 320, "b1"
+            inst.add("CS high", "gap", v)
+            p.groups.setdefault(320, []).append(inst)
+        p.build()
+        return p.gaps["CS high"]
+    bnd = between_pair(ba.API_BOUNDARY + " CMD13 status (S1) guard → CMD17", (30000, 30400))
+    inner = between_pair("between: CMD17 → CMD13 status (S1)", (3400, 3800))
+    check("an API-boundary gap whose repeats differ by 400 sysclks is reported with its range, not "
+          "UNEXPLAINED (it holds the caller's time); the same spread between two driver "
+          "transactions is UNEXPLAINED",
+          not bnd["unexplained"] and bnd["per_clock"][320]["spread"] == 400
+          and "caller" in bnd["detail"].get("reason", "") and inner["unexplained"],
+          str((bnd["unexplained"], bnd["detail"], inner["unexplained"])))
     check("the capture's guard status check is its own kind, not pooled with the call's own",
           any(k[1].endswith(" guard") for k in ang.pairs)
           and any(k[1].startswith("between (API boundary") and " guard " in k[1]
