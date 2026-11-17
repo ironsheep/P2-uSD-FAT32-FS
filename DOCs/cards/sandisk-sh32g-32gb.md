@@ -157,7 +157,9 @@ SCR: $02 $35 $84 $87 $00 $00 $00 $00
 | 27 MHz | 25.0 MHz | 4 | FAIL (0/1000 timeout) | — | — | **FAIL** |
 
 **Maximum Reliable SPI:** 25 MHz
-**CMD6 High Speed:** Failed (card unresponsive after switch attempt — typical SanDisk behavior)
+**CMD6 High Speed:** Failed (card unresponsive after switch attempt) on the 2026-02-02 driver. *The v1.8.0 capability
+census (`CARD-STATE.md`) records this card declining high speed cleanly; the old "typical SanDisk behavior" reading
+was the old driver's.*
 
 **Internal Throughput at 25 MHz:** ~951 KB/s (10,000 single-sector reads in ~5.25s)
 

@@ -81,7 +81,7 @@ Split here from the SCR, which the census captures for every card.
 | Samsung PRO Endurance 128GB SDXC | `$1B_JD1Y7_3.0` | `$D27654A6` | 2025/12 | **yes** | 0 | 5574 | 0/0 | $00/$00 | 0/0 | 0/0 |
 | Maxell NCard 4GB | `$89_NCard_1.0` | `$0000058F` | 2010/8 | **yes** | 0 | **65536+** | 0/0 | $00/$00 | 0/0 | 0/0 |
 | "Cloudisk" 2 GB SDSC (counterfeit twin of Lerdisk asdfg) | `$05_asdfg_2.2` | `$00001680` | 2025/11 | pre-2.0 | 0 | 1211 | 0/0 | $04/$00 | 0/0 | 0/0 |
-| Lexar Red MicroSD XC A1 V30 U3 64GB **(RETIRED 2026-10-29)** | `$AD_MSSD0_6.1` | `$33549024` | 2024/11 | **yes** | 0 | 0 | 0/0 | $00/$00 | 0/0 | 0/0 |
+| Lexar Red MicroSD XC A1 V30 U3 64GB (RETIRED 2026-10-29) | `$AD_MSSD0_6.1` | `$33549024` | 2024/11 | **yes** | 0 | 0 | 0/0 | $00/$00 | 0/0 | 0/0 |
 | "Chinese Made" #1 8GB SDHC (claims SanDisk) | `$03_SU08G_8.0` | `$0AA81F11` | 2010/10 | decline | 0 | **65536+** | 0/0 | $00/$00 | 0/0 | 0/0 |
 | "Chinese Made" #2 8GB SDHC (Samsung inside) | `$1B_00000_1.0` | `$D9FB539C` | 2014/8 | **yes** | 0 | **65536+** | 0/0 | $00/$00 | 0/0 | 0/0 |
 | Silicon Power Elite MicroSD XC 64GB | `$9F_SPCC_0.7` | `$00940105` | 2025/7 | **yes** | 0 | 1933 | 0/0 | $00/$00 | 0/0 | 0/0 |
@@ -102,15 +102,6 @@ is the printed label, which no driver can read.**
 
 | PSN | Silicon key | MDT | HS |
 |---|---|---|---|
-
-> **Hand-added 2026-11-16 (the generator has no retired-card or owed-row input, so a regeneration from
-> the census log drops this block and the two markers on the Lexar Red lines; `tools/build_card_state.sh`
-> needs them).**
->
-> | PSN | Silicon key | MDT | Status |
-> |---|---|---|---|
-> | `$31899471` | `$AD_MSSD0_6.1` | 2024/11 | **Owes a census row.** The Lexar Red unit in service since 2026-10-29; it was not in the 2026-08-24 census. No register values are recorded here for it (its page states the CSD, OCR and SCR equal the retired unit's; the CID differs). |
-> | `$33549024` | `$AD_MSSD0_6.1` | 2024/11 | **RETIRED 2026-10-29.** Unreadable (`initCardOnly()` error -1 in three powered identifies, nothing written to it). Its census row and raw registers below are historical. |
 
 ## Raw registers
 
@@ -397,3 +388,12 @@ CSD: $40 $0E $00 $32 $5B $59 $00 $00 $ED $C8 $7F $80 $0A $40 $40 $C3
 SCR: $02 $35 $80 $03 $00 $00 $00 $00
 ```
 
+## Status notes since the census
+
+Copied from `DOCs/cards/CARD-STATE-NOTES.md`, which is kept by hand: what happened to a unit after
+the census, which a transcript cannot record. Edit that file, not this section.
+
+| PSN | Silicon key | MDT | Status |
+|---|---|---|---|
+| `$31899471` | `$AD_MSSD0_6.1` | 2024/11 | **Owes a census row.** The Lexar Red unit in service since 2026-10-29; it was not in the 2026-08-24 census. No register values are recorded here for it (its page states the CSD, OCR and SCR equal the retired unit's; the CID differs). |
+| `$33549024` | `$AD_MSSD0_6.1` | 2024/11 | **RETIRED 2026-10-29.** Unreadable (`initCardOnly()` error -1 in three powered identifies, nothing written to it). Its census row and raw registers are historical. |

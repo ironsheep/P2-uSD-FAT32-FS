@@ -181,7 +181,8 @@ SCR: $02 $35 $84 $43 $00 $00 $00 $00
 
 **Summary:**
 - **Maximum Reliable Speed: 25 MHz** (47,200 total sector reads at 0% failure rate)
-- CMD6 High Speed mode: Switch **failed** at 27 MHz, card became unresponsive
+- CMD6 High Speed mode: Switch **failed** at 27 MHz, card became unresponsive. *That is the 2026-02-02 driver's
+  result. The v1.8.0 capability census (`CARD-STATE.md`) records this card declining high speed cleanly.*
 
 ### Internal Throughput (measured at 25 MHz SPI)
 

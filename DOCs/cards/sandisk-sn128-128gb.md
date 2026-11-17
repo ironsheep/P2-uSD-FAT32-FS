@@ -184,7 +184,8 @@ SCR: $02 $45 $84 $87 $00 $00 $00 $00
 
 **Summary:**
 - **Maximum Reliable Speed: 25 MHz** (47,200 total sector reads at 0% failure rate)
-- CMD6 High Speed mode: Supported (detected) but **switch failed**
+- CMD6 High Speed mode: Supported (detected) but **switch failed** on the 2026-02-02 driver. *The v1.8.0 capability
+  census (`CARD-STATE.md`) records this card declining high speed cleanly.*
 - Failure mode at 27 MHz: After failed CMD6 switch attempt, card became completely unresponsive (all 1,000 reads timed out)
 - At SYSCLK=200 MHz with minimum half_period=4 clocks, 25 MHz is the hardware maximum achievable SPI clock
 

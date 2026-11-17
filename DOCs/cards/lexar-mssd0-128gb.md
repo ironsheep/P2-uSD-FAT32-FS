@@ -192,8 +192,11 @@ SCR: $02 $45 $84 $87 $00 $00 $00 $00
 
 **Summary:**
 - **Maximum Reliable Speed: 25 MHz** (47,200 total sector reads at 0% failure rate)
-- CMD6 High Speed mode: Switch **failed** at 27 MHz, card became unresponsive
-- Identical behavior to Lexar 64GB sibling and all other cards tested
+- CMD6 High Speed mode: Switch **failed** at 27 MHz, card became unresponsive. *That is the 2026-02-02 driver's
+  result. The v1.8.0 capability census (`CARD-STATE.md`) records this card at stage 4: it switches, and the driver's own
+  verify read then fails. That is a driver-side failure, not a card property.*
+- At the time this read as the same behavior as the Lexar 64 GB sibling and the other cards tested; the census has
+  since told them apart.
 
 ### Internal Throughput (measured at 25 MHz SPI)
 

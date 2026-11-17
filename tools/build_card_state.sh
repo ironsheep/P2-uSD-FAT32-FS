@@ -238,3 +238,18 @@ END {
     }
 }
 ' "$LOG"
+
+# --- status notes the census cannot carry ------------------------------------------------
+# A census transcript records what each seated card answered on one day. It cannot record
+# what happened to a unit afterwards: a card retired as unreadable, or a replacement unit that
+# owes a census row. Those live in CARD-STATE-NOTES.md, written by hand and copied in verbatim
+# here, so a regeneration keeps them and CARD-STATE.md itself stays purely generated.
+NOTES="$CARD_DIR/CARD-STATE-NOTES.md"
+if [ -f "$NOTES" ]; then
+    echo "## Status notes since the census"
+    echo ""
+    echo "Copied from \`DOCs/cards/CARD-STATE-NOTES.md\`, which is kept by hand: what happened to a unit after"
+    echo "the census, which a transcript cannot record. Edit that file, not this section."
+    echo ""
+    cat "$NOTES"
+fi

@@ -210,7 +210,8 @@ SCR: $02 $C5 $84 $83 $00 $00 $00 $00
 - **Maximum Reliable Speed: 25 MHz** *at SYSCLK 200 MHz, on the 2026-02-02 driver*
   (47,200 total sector reads at 0% failure rate)
 - CMD6 High Speed mode: Switch **failed** at 27 MHz *under those same conditions*, card became
-  unresponsive
+  unresponsive. *That is the 2026-02-02 driver's result. The v1.8.0 capability census (`CARD-STATE.md`) records this
+  card negotiating high speed, and wide sweep W3 (crossing 140) ran green on it.*
 
 > ### ⚠ 2026-08-26 — THIS CARD NEGOTIATED CMD6 HIGH SPEED CLEANLY. THE TWO RESULTS ARE NOT IN CONFLICT.
 >
