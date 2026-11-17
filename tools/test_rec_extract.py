@@ -16,6 +16,7 @@ Run:  python3 tools/test_rec_extract.py
 """
 
 import io
+import json
 import os
 import shutil
 import struct
@@ -151,6 +152,29 @@ class RecorderModel(object):
         ctl[rec.CTL_STOPCT] = self.stop_ct
         return (struct.pack("<%dI" % rec.NOTE_LONGS, *notes)
                 + struct.pack("<%dI" % rec.CTL_LONGS, *ctl) + bytes(self.table))
+
+    def written_prefix(self):
+        """Bytes from the ring base to the newest segment's last edge plus the margin, rounded
+        up to a 16-byte row: what the audit vehicle dumps when the ring has not wrapped."""
+        newest = self.segments[-1]
+        return -(-newest["abs_end"] // 16) * 16
+
+    def labelled(self, label, ring_len=None, drop_ring_row=None):
+        """One capture as the audit vehicle prints it: the label line, then META and RING
+        headings that declare their lengths, and no HUB block."""
+        prefix = "[2026-01-01T00:00:00.000] "
+        meta = self.meta_bytes(0)[:rec.NOTE_LONGS * 4 + rec.CTL_LONGS * 4 + self.closed * 16]
+        ring_len = self.written_prefix() if ring_len is None else ring_len
+        lines = [prefix + "Cog1  REC CAPTURE " + label]
+        lines.append(prefix + "Cog1  REC ANSWER seq=1 status=0 expect=0 match=1")
+        lines += rec.render_dump("REC META #$%04X_%04X" % (len(meta) >> 16, len(meta) & 0xFFFF),
+                                 meta, cog=1)
+        ring_lines = rec.render_dump("REC RING #$%04X_%04X" % (ring_len >> 16, ring_len & 0xFFFF),
+                                     bytes(self.ring[:ring_len]), cog=1)
+        if drop_ring_row is not None:
+            del ring_lines[1 + drop_ring_row]
+        lines += ring_lines
+        return [line + "\n" for line in lines]
 
     def transcript(self, hub=b"\x5A" * 100, drop_ring_row=None, magic=rec.REC_MAGIC):
         lines = ["[2026-01-01T00:00:00.000] Cog0  * SUITE STACK: t=30s depth=90 of 948"]
@@ -331,6 +355,106 @@ def _run(tmp):
         FAILED.append(("a segment .cap it writes opens in cap_decode.py and decodes", str(exc)))
     with open(os.path.join(out_dir, "run.hub.bin"), "rb") as handle:
         check("the hub block is written out as bytes", handle.read() == bytes(range(256)) * 2)
+
+    # --- several labelled captures in one transcript --------------------------
+    first = RecorderModel()
+    first.burst(read.samples, gap=6_000)
+    second = RecorderModel()
+    second.burst(write.samples, gap=6_000)
+    second.burst(read.samples, gap=3_000)
+    label_a = ("seq=1 id=R1 row=R1 arm=DEFAULT clk=320_000_000 hp=7 speed=default rep=1 "
+               "win=FULL dt_us=0")
+    label_b = ("seq=2 id=W1 row=W1 arm=DEFAULT clk=320_000_000 hp=4 speed=high rep=2 "
+               "win=HEAD dt_us=1_200")
+    lines = (["[2026-01-01T00:00:00.000] Cog0  * SUITE STACK: t=5s depth=90 of 948\n"]
+             + first.labelled(label_a)
+             + ["[2026-01-01T00:00:00.000] Cog0  * SUITE STACK: t=10s depth=90 of 948\n"]
+             + second.labelled(label_b))
+    captures = rec.split_captures(lines)
+    check("a transcript with two label lines splits into two captures",
+          [c[0] and c[0].get("id") for c in captures] == ["R1", "W1"], str([c[0] for c in captures]))
+    check("label numbers lose their digit grouping and text stays text",
+          captures[0][0]["clk"] == 320_000_000 and captures[1][0]["dt_us"] == 1200
+          and captures[1][0]["speed"] == "high" and captures[0][0]["rep"] == 1,
+          str(captures[0][0]))
+    decoded = []
+    for label, chunk in captures:
+        dumps = rec.parse_dumps(chunk)
+        meta, ring, segs, frontier = rec.build(dumps, label.get("hp"))
+        rec.decode_segments(meta, segs, rec.layout_for(meta))
+        decoded.append((label, dumps, meta, segs))
+    check("each capture decodes from its own blocks only",
+          [commands(s) for s in decoded[0][3]] == [[17, 13]]
+          and [commands(s) for s in decoded[1][3]] == [[24, 13], [17, 13]],
+          str([[commands(s) for s in d[3]] for d in decoded]))
+    check("each capture's samples are exactly what its segments wrote",
+          all(s.samples == m.segments[s.index]["expect"]
+              for (_, _, _, segs), m in zip(decoded, (first, second)) for s in segs))
+    check("a ring dumped only as far as its segments wrote has no holes",
+          not decoded[0][1][rec.HEAD_RING].holes() and not decoded[1][1][rec.HEAD_RING].holes()
+          and decoded[0][1][rec.HEAD_RING].declared == first.written_prefix(),
+          str(decoded[0][1][rec.HEAD_RING].holes()))
+    check("a META dumped only through the closed segments' entries has no holes",
+          not decoded[1][1][rec.HEAD_META].holes() and decoded[1][2].segs_closed == 2,
+          str(decoded[1][1][rec.HEAD_META].holes()))
+    check("the label's hp is written into each segment's .cap header",
+          rec.segment_header(decoded[1][2], decoded[1][3][0], LAYOUT)["hp"] == "4"
+          and rec.segment_header(decoded[0][2], decoded[0][3][0], LAYOUT)["hp"] == "7")
+    check("without a label hp is the driver's for 25 MHz: 7 at 320 MHz, 5 at 250, 7 at 350",
+          rec.driver_hp(320_000_000) == 7 and rec.driver_hp(250_000_000) == 5
+          and rec.driver_hp(350_000_000) == 7 and rec.driver_hp(100_000_000) == 4)
+    check("a transcript with no label is one capture, as before",
+          len(rec.split_captures(model.transcript())) == 1
+          and rec.split_captures(model.transcript())[0][0] is None)
+
+    # --- a row lost inside the declared length is a hole; past it nothing is ---
+    lost = RecorderModel()
+    lost.burst(read.samples, gap=5_000)
+    lost.burst(write.samples, gap=5_000)
+    victim = (lost.segments[1]["abs_start"] + 300) // 16
+    chunk = rec.split_captures(lost.labelled(label_a, drop_ring_row=victim))[0][1]
+    dumps = rec.parse_dumps(chunk)
+    meta, ring, segs, frontier = rec.build(dumps, 7)
+    check("a row lost inside the declared ring length is reported as the one hole",
+          dumps[rec.HEAD_RING].holes() == [(victim * 16, 16)], str(dumps[rec.HEAD_RING].holes()))
+    check("the segment it touches is not decoded and the other one is",
+          segs[1].status == "ring rows lost" and segs[0].samples == lost.segments[0]["expect"],
+          str([(s.index, s.status) for s in segs]))
+    short = rec.split_captures(lost.labelled(label_a, ring_len=lost.segments[1]["abs_start"]))[0][1]
+    dumps = rec.parse_dumps(short)
+    meta, ring, segs, frontier = rec.build(dumps, 7)
+    check("a segment past the declared length is named as not dumped, never as a hole",
+          not dumps[rec.HEAD_RING].holes() and segs[1].status == "beyond the dumped range"
+          and segs[0].samples == lost.segments[0]["expect"],
+          str([(s.index, s.status) for s in segs]) + str(dumps[rec.HEAD_RING].holes()))
+
+    # --- the command line on a labelled transcript ------------------------------
+    path = os.path.join(tmp, "audit.log")
+    with open(path, "w") as handle:
+        handle.writelines(lines)
+    out_dir = os.path.join(tmp, "audit")
+    text = io.StringIO()
+    with redirect_stdout(text):
+        code = rec.main([path, "-o", out_dir])
+    check("the command line exits 0 on two clean labelled captures", code == 0,
+          text.getvalue()[-400:])
+    check("its report heads each capture with its label",
+          text.getvalue().count("=== capture") == 2 and "id=W1" in text.getvalue(),
+          text.getvalue()[:400])
+    check("each capture's files are named by its sequence, id, repeat and window",
+          os.path.exists(os.path.join(out_dir, "audit.2.W1.r2.HEAD.rec.0000.cap"))
+          and os.path.exists(os.path.join(out_dir, "audit.1.R1.r1.FULL.rec.json")),
+          str(sorted(os.listdir(out_dir))[:8]))
+    text = io.StringIO()
+    with redirect_stdout(text):
+        code = rec.main([path, "--json"])
+    try:
+        parsed = json.loads(text.getvalue())
+        check("--json on a labelled transcript lists every capture with its label",
+              code == 0 and [c["label"]["id"] for c in parsed["captures"]] == ["R1", "W1"])
+    except ValueError as exc:
+        FAILED.append(("--json on a labelled transcript lists every capture with its label",
+                       str(exc)))
 
 
 def main():

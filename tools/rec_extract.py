@@ -41,6 +41,29 @@ is where the streamer last stopped (CTL_STOPPTR / CTL_STOPCT). Everything older 
 CT is the low 32 bits of the system counter and wraps every 2^32 sysclks (13.4 s at
 320 MHz); every time this tool reports is modulo that.
 
+SEVERAL CAPTURES IN ONE TRANSCRIPT
+----------------------------------
+A program that arms, freezes and dumps the recorder many times
+(diagnostic-tests/SD_bus_transaction_audit.spin2) opens each capture with one label line,
+and the blocks that follow it, up to the next label, are that capture's:
+
+    REC CAPTURE seq=7 id=R1 row=R1 arm=DEFAULT clk=320_000_000 hp=7 ... rep=1 win=FULL ...
+
+The fields are `key=value` words. A value of digits and underscores is a number (the
+underscores are digit grouping); anything else is kept as text. Each capture is rebuilt,
+unrolled and decoded on its own, exactly as a whole transcript is. A transcript with no
+label line is one capture, read as before. Two fields change how a capture is read:
+`hp`, when present, is the SPI half-period written into each segment's .cap header (it
+is otherwise derived from the clock, as the driver derives it for 25 MHz); every other
+field is carried into the report and the JSON unchanged.
+
+A block heading may declare how many bytes were dumped: `** REC RING #$0001_2340:`. The
+block is then REC RING, its rows are offsets from 0 as always, and only bytes below the
+declared length are expected. A row missing inside that length is a hole; the bytes
+past it were not dumped, are never reported as holes, and a segment that reaches them is
+not decoded. The vehicle dumps only what its segments wrote this way, and a META block
+with only the table entries of the segments that closed.
+
 Run:  python3 tools/rec_extract.py transcript.log
       python3 tools/rec_extract.py transcript.log -o out/ --bytes
       python3 tools/rec_extract.py transcript.log --json
@@ -87,6 +110,19 @@ RE_HEAD = re.compile(r"Cog(?P<cog>\d)\s+\*\* (?P<head>.+?):\s*$")
 RE_ROW = re.compile(r"Cog(?P<cog>\d)\s+\$(?P<off>[0-9A-Fa-f]{4}_?[0-9A-Fa-f]{4}):\s*"
                     r"(?P<bytes>\$[0-9A-Fa-f]{2}(?:[\s,]+\$[0-9A-Fa-f]{2})*)\s*$")
 RE_BYTE = re.compile(r"\$([0-9A-Fa-f]{2})")
+# A heading that declares the bytes dumped, and a capture's label line.
+RE_DECLARED = re.compile(r"^(?P<name>.+?)\s+#\$(?P<len>[0-9A-Fa-f_]+)$")
+RE_LABEL = re.compile(r"Cog(?P<cog>\d)\s+REC CAPTURE\s+(?P<fields>.*?)\s*$")
+RE_NUMBER = re.compile(r"^-?[0-9][0-9_]*$")
+
+SPI_TARGET_HZ = 25_000_000
+HP_FLOOR = 4                                    # the driver never runs SCK below 4 sysclks a half
+
+
+def driver_hp(clkfreq, target_hz=SPI_TARGET_HZ):
+    """The half-period the driver's applySPISpeed() sets for a target: the ceiling of
+    clkfreq / (2 * target), never below 4 (7 at 320 MHz for 25 MHz, 5 at 250 MHz)."""
+    return max(HP_FLOOR, -(-clkfreq // (2 * target_hz)))
 
 
 def render_dump(heading, data, cog=0, prefix="[2026-01-01T00:00:00.000] "):
@@ -108,9 +144,10 @@ class RecError(Exception):
 class Dump(object):
     """One dbgMemDump block: bytes by offset, plus the holes where rows never arrived."""
 
-    def __init__(self, heading, cog):
+    def __init__(self, heading, cog, declared=None):
         self.heading = heading
         self.cog = cog
+        self.declared = declared                # bytes the heading says were dumped, or None
         self.data = bytearray()
         self.known = bytearray()                # 1 per byte that arrived
         self.rows = 0
@@ -135,32 +172,47 @@ class Dump(object):
             self.known.extend(b"\x00" * pad)
 
     def holes(self):
-        """[(offset, length)] of bytes that never arrived."""
+        """[(offset, length)] of bytes that never arrived, inside the declared length when
+        the heading declared one."""
         out = []
         start = None
-        for i, flag in enumerate(self.known):
+        known = self.known
+        if self.declared is not None:
+            known = known[:self.declared] + b"\x00" * max(0, self.declared - len(known))
+        for i, flag in enumerate(known):
             if not flag and start is None:
                 start = i
             elif flag and start is not None:
                 out.append((start, i - start))
                 start = None
         if start is not None:
-            out.append((start, len(self.known) - start))
+            out.append((start, len(known) - start))
         return out
 
     def all_known(self, lo, hi):
         return all(self.known[lo:hi])
 
+    def beyond_declared(self, offset):
+        """TRUE when the heading declared a length and offset lies past it: not dumped."""
+        return self.declared is not None and offset >= self.declared
+
 
 def parse_dumps(lines):
     """Every dbgMemDump block in a transcript, by heading. A heading seen twice keeps the
-    last; rows from a cog other than the heading's are ignored."""
+    last; rows from a cog other than the heading's are ignored. A heading of the form
+    `NAME #$len` is block NAME with `len` bytes declared dumped (see the module header)."""
     dumps = {}
     current = None
     for raw in lines:
         match = RE_HEAD.search(raw)
         if match:
-            current = Dump(match.group("head").strip(), match.group("cog"))
+            head = match.group("head").strip()
+            declared = None
+            sized = RE_DECLARED.match(head)
+            if sized:
+                head = sized.group("name").strip()
+                declared = int(sized.group("len").replace("_", ""), 16)
+            current = Dump(head, match.group("cog"), declared)
             dumps[current.heading] = current
             continue
         if current is None:
@@ -180,7 +232,7 @@ def longs(blob, offset, count):
 class Meta(object):
     """The notes, the control block and the segment table, read out of REC META."""
 
-    def __init__(self, dump):
+    def __init__(self, dump, hp=None):
         if len(dump.data) < NOTE_LONGS * 4 or not dump.all_known(0, NOTE_LONGS * 4):
             raise RecError("REC META does not carry its %d note longs" % NOTE_LONGS)
         self.note = longs(dump.data, 0, NOTE_LONGS)
@@ -207,6 +259,7 @@ class Meta(object):
         self.xfrq = xfrq
         self.sample_sysclks = XFRQ_FULL_RATE // xfrq if XFRQ_FULL_RATE % xfrq == 0 else 1
         self.segs_closed = self.ctl[CTL_SEGS]
+        self.hp = hp if hp else driver_hp(self.clkfreq)
 
     def entry(self, index):
         """Table entry for closed segment `index`, or None if its row never arrived."""
@@ -335,7 +388,10 @@ def unroll(meta, ring):
         n = seg.abs_end - seg.valid_from
         idx = [(lo + i) % size for i in range(n)]
         if not all(ring.known[i] for i in idx):
-            seg.status = "ring rows lost"
+            if any(ring.beyond_declared(i) for i in idx):
+                seg.status = "beyond the dumped range"
+            else:
+                seg.status = "ring rows lost"
             continue
         seg.samples = bytes(ring.data[i] for i in idx)
     return segs, frontier
@@ -343,7 +399,7 @@ def unroll(meta, ring):
 
 def segment_header(meta, seg, layout):
     """The .cap header for one segment, in the fields cap_decode.py reads."""
-    hp = int(round(meta.clkfreq / 25_000_000 / 2.0)) or 7
+    hp = meta.hp
     return {
         "capver": "1",
         "capseq": str(seg.index),
@@ -446,6 +502,9 @@ def report(meta, segs, dumps, show_bytes=False, stream=None):
           % (_us((meta.ctl[CTL_T1] - meta.ctl[CTL_T0]) % CT_MOD, meta) / 1000.0), file=stream)
     for head in (HEAD_META, HEAD_RING, HEAD_HUB):
         dump = dumps.get(head)
+        if dump is None and head == HEAD_HUB and meta.note[NOTE_HUB_BYTES] == 0:
+            print("  block %-9s not dumped (the notes declare none)" % head, file=stream)
+            continue
         if dump is None:
             print("  BLOCK %-9s MISSING from the transcript" % head, file=stream)
             continue
@@ -512,11 +571,50 @@ def load(transcript_path):
         return parse_dumps(handle.readlines())
 
 
-def build(dumps):
-    """(meta, ring_dump, segments, frontier) from parsed dumps."""
+def parse_label(text):
+    """The `key=value` words of a label line, numbers as ints (see the module header)."""
+    fields = {}
+    for word in text.split():
+        if "=" not in word:
+            continue
+        key, value = word.split("=", 1)
+        fields[key] = int(value.replace("_", "")) if RE_NUMBER.match(value) else value
+    return fields
+
+
+def split_captures(lines):
+    """[(label, lines)] for every capture in a transcript. A transcript with no label line
+    is one capture whose label is None. Lines before the first label belong to no capture."""
+    out = []
+    current = None
+    for raw in lines:
+        match = RE_LABEL.search(raw)
+        if match:
+            current = (parse_label(match.group("fields")), [])
+            out.append(current)
+            continue
+        if current is not None:
+            current[1].append(raw)
+    if not out:
+        return [(None, list(lines))]
+    return out
+
+
+def capture_stem(stem, label, ordinal):
+    """A file stem for one labelled capture: <stem>.<seq>.<id>.r<rep>.<win>."""
+    if label is None:
+        return stem
+    parts = [str(label.get("seq", ordinal)), str(label.get("id", "cap")),
+             "r%s" % label.get("rep", 0), str(label.get("win", "FULL"))]
+    return "%s.%s" % (stem, ".".join(re.sub(r"[^A-Za-z0-9_-]", "_", p) for p in parts))
+
+
+def build(dumps, hp=None):
+    """(meta, ring_dump, segments, frontier) from parsed dumps; hp, when given, is the
+    half-period written into each segment's .cap header."""
     if HEAD_META not in dumps:
         raise RecError("no '** %s:' block in the transcript" % HEAD_META)
-    meta = Meta(dumps[HEAD_META])
+    meta = Meta(dumps[HEAD_META], hp)
     ring = dumps.get(HEAD_RING)
     if ring is None:
         raise RecError("no '** %s:' block in the transcript" % HEAD_RING)
@@ -538,32 +636,59 @@ def main(argv=None):
                         help="list every decoded byte")
     args = parser.parse_args(argv)
 
-    dumps = load(args.transcript)
-    try:
-        meta, ring, segs, _ = build(dumps)
-        layout = layout_for(meta)
-    except RecError as exc:
-        print("  REFUSED: %s" % exc, file=sys.stderr)
-        return 2
-
-    stem = os.path.splitext(os.path.basename(args.transcript))[0]
+    with open(args.transcript, "r", errors="replace") as handle:
+        captures = split_captures(handle.readlines())
+    base_stem = os.path.splitext(os.path.basename(args.transcript))[0]
     if args.out_dir:
         os.makedirs(args.out_dir, exist_ok=True)
-        for head, name in ((HEAD_META, "meta"), (HEAD_RING, "ring"), (HEAD_HUB, "hub")):
-            if head in dumps:
-                with open(os.path.join(args.out_dir, "%s.%s.bin" % (stem, name)), "wb") as fh:
-                    fh.write(bytes(dumps[head].data))
-    decode_segments(meta, segs, layout, args.out_dir, stem)
+
+    refused = False
+    holes = False
+    results = []
+    for ordinal, (label, lines) in enumerate(captures):
+        dumps = parse_dumps(lines)
+        stem = capture_stem(base_stem, label, ordinal)
+        if label is not None and not args.json:
+            print("=== capture %s" % " ".join("%s=%s" % kv for kv in label.items()))
+        try:
+            meta, ring, segs, _ = build(dumps, label.get("hp") if label else None)
+            layout = layout_for(meta)
+        except RecError as exc:
+            print("  REFUSED: %s" % exc, file=sys.stderr)
+            if label is None:
+                return 2
+            if not args.json:
+                print("  REFUSED: %s" % exc)
+            refused = True
+            results.append({"label": label, "refused": str(exc)})
+            continue
+        if args.out_dir:
+            for head, name in ((HEAD_META, "meta"), (HEAD_RING, "ring"), (HEAD_HUB, "hub")):
+                if head in dumps:
+                    with open(os.path.join(args.out_dir, "%s.%s.bin" % (stem, name)), "wb") as fh:
+                        fh.write(bytes(dumps[head].data))
+        decode_segments(meta, segs, layout, args.out_dir, stem)
+        result = as_json(meta, segs)
+        if label is not None:
+            result["label"] = label
+        results.append(result)
+        if not args.json:
+            report(meta, segs, dumps, show_bytes=args.show_bytes)
+            if label is not None:
+                print("")
+        if args.out_dir:
+            with open(os.path.join(args.out_dir, "%s.rec.json" % stem), "w") as fh:
+                json.dump(result, fh, indent=2)
+        holes = holes or any(d.holes() for d in dumps.values()
+                             if d.heading in (HEAD_META, HEAD_RING, HEAD_HUB))
 
     if args.json:
-        print(json.dumps(as_json(meta, segs), indent=2))
-    else:
-        report(meta, segs, dumps, show_bytes=args.show_bytes)
-    if args.out_dir:
-        with open(os.path.join(args.out_dir, "%s.rec.json" % stem), "w") as fh:
-            json.dump(as_json(meta, segs), fh, indent=2)
-    holes = any(d.holes() for d in dumps.values()
-                if d.heading in (HEAD_META, HEAD_RING, HEAD_HUB))
+        if len(captures) == 1 and captures[0][0] is None:
+            print(json.dumps(results[0], indent=2))
+        else:
+            print(json.dumps({"captures": results}, indent=2))
+    if refused:
+        return 2
     return 1 if holes else 0
 
 

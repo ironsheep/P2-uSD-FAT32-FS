@@ -431,6 +431,12 @@ elif [ $# -ge 1 ]; then
     case "$f" in
         /*) echo "check_debug_cap.sh: give a repo-relative path, not $f" >&2; exit 2;;
     esac
+    # The script has already changed to the repo root, so a path written from tools/
+    # (../diagnostic-tests/x.spin2) names nothing here and every arm would read COMPILE FAILED.
+    if [ ! -f "$f" ]; then
+        echo "check_debug_cap.sh: $f is not a file from the repo root; give a repo-relative path (e.g. diagnostic-tests/x.spin2)" >&2
+        exit 2
+    fi
     check_file "$f" "$@"
 else
     # roster: the vehicles whose arms have actually bitten us, with every arm they carry
