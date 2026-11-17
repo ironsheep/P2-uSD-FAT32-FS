@@ -55,6 +55,17 @@
 # debug( and debug[N]( statement in the source, including those of a channel the mask clears. It
 # is therefore an upper bound on the compiled records, which is the safe direction.
 #
+# *** --changed JUDGES GROWTH BY THE COMPILER'S OWN DEBUG FIGURES, NOT BY THE SUBTRACTION. ***
+# The subtraction (the -d build's size less the plain build's) also moves with ordinary code: one
+# noteValues3() call, whose text is in DAT and holds no debug(), moved it by 4 bytes, and a driver
+# change whose only debug lines were on a channel its mask clears moved it by 4 more, while the
+# compiler's listing reported the same DEBUG data (1_270 bytes, 30 records) for all four builds
+# (measured 2026-11-17 on RT_stack_watermark_probe). A zero-growth rule on the subtraction therefore
+# fails changes that add no debug text. So --changed compares, against HEAD, the "DEBUG data:" bytes
+# and "DEBUG records:" count that `pnut-ts -d -l` writes in its listing: exactly the compiled debug
+# data, code layout excluded. The subtraction is still printed and still judges the absolute caps,
+# which are defined in its terms.
+#
 # Usage:
 #   ./check_debug_cap.sh                       # every vehicle in the built-in roster
 #   ./check_debug_cap.sh <file.spin2> [arm...] # one file, optionally specific -D arms
@@ -146,6 +157,23 @@ measure() {                        # measure <file> <arm-defines...>
     ( cd "$(dirname "$f")" && $TMO pnut-ts -q -d $arm $inc "$(basename "$f")" ) >/dev/null 2>&1 || { echo "COMPILE_FAIL"; return; }
     d=$(stat -c %s "$base.bin" 2>/dev/null || stat -f %z "$base.bin")
     echo $(( d - n ))
+}
+
+debug_listing() {                  # debug_listing <file> <arm-defines...> -> "<data bytes> <records>"
+    # The compiler's own figures for the compiled DEBUG data, from the listing `pnut-ts -d -l`
+    # writes beside the source: "DEBUG records: N of 255" and "DEBUG data: N of M bytes". They
+    # count only what compiled (a channel the mask clears adds nothing) and do not move with code
+    # layout. A program with no debug at all has no such lines and reads 0 0.
+    local f="$1"; shift
+    local d base inc lst bytes recs
+    d="$(dirname "$f")"; base="$(basename "${f%.spin2}")"; inc="$(rel_inc "$d")"
+    ( cd "$d" && rm -f "${base}.lst" && $TMO pnut-ts -q -d -l $* $inc "$(basename "$f")" ) >/dev/null 2>&1 || { echo "COMPILE_FAIL"; return; }
+    lst="$d/${base}.lst"
+    [ -f "$lst" ] || { echo "COMPILE_FAIL"; return; }
+    bytes=$(grep -m1 -E '^DEBUG data:' "$lst" | sed -E 's/^DEBUG data:[[:space:]]*([0-9_,]+).*/\1/' | tr -d '_,')
+    recs=$(grep -m1 -E '^DEBUG records:' "$lst" | sed -E 's/^DEBUG records:[[:space:]]*([0-9_,]+).*/\1/' | tr -d '_,')
+    rm -f "$lst"
+    echo "${bytes:-0} ${recs:-0}"
 }
 
 count_records() {                  # count_records <file> <arm-defines...>
@@ -266,8 +294,9 @@ elif [ "${1:-}" = "--suites" ]; then
 elif [ "${1:-}" = "--changed" ]; then
     # *** THE PER-CHANGE AUDIT: A FILE THAT CHANGED MUST NOT GROW ANY PROGRAM'S DEBUG DATA. ***
     # Every program that reaches a .spin2 changed against HEAD (staged, unstaged or new) is
-    # measured now and at HEAD, default build. FAIL on any growth in bytes or statements, and
-    # on a suite above SUITE_CAP / any program above CAP. HEAD is read with `git archive` into
+    # measured now and at HEAD, default build. FAIL on any growth of the compiler's DEBUG data
+    # bytes or compiled records (the listing's figures; see the header), and on a suite above
+    # SUITE_CAP / any program above CAP (the subtraction). HEAD is read with `git archive` into
     # a temporary tree that is removed on every exit path: nothing is stashed, checked out or
     # left behind, and the working tree is never touched.
     #
@@ -349,29 +378,36 @@ elif [ "${1:-}" = "--changed" ]; then
     echo "Statement counts (the last column) count every debug( and debug[N]( statement in the source,"
     echo "including those of a debug channel the mask clears, so they bound the compiled records from above."
     echo "A regression suite is also built with -D VERBOSE_DIAG (every channel on): it must stay at or"
-    echo "below ${CAP} bytes. The default build must not grow against HEAD."
+    echo "below ${CAP} bytes. The default build's compiled DEBUG data (the compiler's listing figures,"
+    echo "not the subtraction) must not grow against HEAD."
     echo
     printf "%-52s %9s %9s %7s %9s   %s\n" "program" "HEAD" "now" "change" "verbose" "statements HEAD -> now"
     for prog in $(cat "$PROGRAMS"); do
         now=$(measure "$prog")
         nrec=$(count_records "$prog")
-        if [ "$now" = "COMPILE_FAIL" ]; then
+        nowL=$(debug_listing "$prog")
+        if [ "$now" = "COMPILE_FAIL" ] || [ "$nowL" = "COMPILE_FAIL" ]; then
             printf "%-52s %9s %9s %7s %9s   COMPILE FAILED\n" "$prog" "-" "-" "-" "-"; fail=1; broke=1; continue
         fi
-        was="-"; wrec="-"; verdict="ok"
+        was="-"; wrec="-"; wasL="-"; verdict="ok"
         if [ -f "$HEADTREE/$prog" ]; then
             was=$( cd "$HEADTREE" && measure "$prog" )
             wrec=$( cd "$HEADTREE" && count_records "$prog" )
-            if [ "$was" = "COMPILE_FAIL" ]; then
-                was="-"; wrec="-"; verdict="HEAD did not compile (no baseline)"
+            wasL=$( cd "$HEADTREE" && debug_listing "$prog" )
+            if [ "$was" = "COMPILE_FAIL" ] || [ "$wasL" = "COMPILE_FAIL" ]; then
+                was="-"; wrec="-"; wasL="-"; verdict="HEAD did not compile (no baseline)"
             fi
         fi
         delta="new"
         if [ "$was" != "-" ]; then
             delta=$((now - was))
-            [ "$now" -gt "$was" ] && { verdict="GREW by $((now-was)) bytes"; fail=1; }
-            if [ "$wrec" != "-" ] && [ "$nrec" -gt "$wrec" ]; then
-                verdict="$verdict; $((nrec-wrec)) more statements"; fail=1
+            # Growth is judged by the compiler's DEBUG data and records (see the header), never by
+            # the subtraction, which moves with code layout.
+            read -r nowData nowRecs <<< "$nowL"
+            read -r wasData wasRecs <<< "$wasL"
+            [ "$nowData" -gt "$wasData" ] && { verdict="DEBUG data GREW by $((nowData-wasData)) bytes"; fail=1; }
+            if [ "$nowRecs" -gt "$wasRecs" ]; then
+                verdict="$verdict; $((nowRecs-wasRecs)) more compiled records"; fail=1
             fi
         fi
         cap=$(cap_for "$prog" "")
