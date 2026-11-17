@@ -321,6 +321,10 @@
 ''                      check: diagnostic-tests/cert_cap_export.py.
 ''   -D SYSCLK_200/250/300     sysclk axis (default 320). hp = 4/5/6/7 (25 MHz, 22.857 at 320).
 ''   -D FSPI_12M5/6M25/400K    f_spi axis at fixed sysclk. STRUCTURE ONLY -- see the lock.
+''   -D FSPI_HS         call attemptHighSpeed() after the card is up, so the captured transfer runs
+''                      in high-speed mode (half-period 4 at 320 MHz, 40 MHz). The line after it
+''                      says whether the card took it; a card that declines is captured at the
+''                      default speed and the line says so. Not with another FSPI_* arm.
 ''   -D ARM_CS2 / ARM_CS3      arm on the 2nd / 3rd CS fall instead of the 1st.
 ''   -D NO_WARMUP       do not discard a first read after init (reproduces the first-access
 ''                      stall: the first read after init runs many times longer than the next).
@@ -1048,6 +1052,17 @@ CON ' ---- Clock arms: the two axes of the scaling test ----
     ' the launch delay is 0.3% of the cell, so NOTHING FAILS -- which is exactly why margin
     ' cannot be read off them. Use them for index, ordering, framing and decode.
     FSPI_UNCHANGED = 0                          ' leave the driver's negotiated speed alone
+#ifdef FSPI_HS
+#ifdef FSPI_12M5
+#error "FSPI_HS and FSPI_12M5 both set the bus speed. Build them as separate runs."
+#endif
+#ifdef FSPI_6M25
+#error "FSPI_HS and FSPI_6M25 both set the bus speed. Build them as separate runs."
+#endif
+#ifdef FSPI_400K
+#error "FSPI_HS and FSPI_400K both set the bus speed. Build them as separate runs."
+#endif
+#endif
 #ifdef FSPI_12M5
     FSPI_TARGET = 12_500_000
 #elseifdef FSPI_6M25
@@ -2401,6 +2416,13 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     cardOpened := TRUE
     mark(MK_CARD_UP)
 
+#ifdef FSPI_HS
+    ' High speed is entered before the warm-up and the captured call, so both run at its clock.
+    if sd.attemptHighSpeed()
+        debug(zstr_(@pzHsOn), " ", udec_(sd.getSPIFrequency() / 1000))
+    else
+        debug(zstr_(@pzHsOff), " ", sdec_(sd.error()))
+#endif
     if FSPI_TARGET <> FSPI_UNCHANGED
         spiHz := sd.setSPISpeed(FSPI_TARGET)
         debug("  f_spi arm: requested ", udec_(FSPI_TARGET / 1000), " kHz, got ", udec_(spiHz / 1000), " kHz")
@@ -5395,9 +5417,7 @@ PRI reportInitClocks() | evtIdx, events, state, prev, sckRises, csLowAt, firstRi
     ' quiesces the card with CMD12 before CMD0, through the command framer, which clocks one byte
     ' with CS still high before it asserts CS. So the rises before the first CS fall are the 79
     ' above plus QUIESCE_PRE_CLOCKS; the rises after it belong to the CMD12 and are not the train.
-    debug("    SCK rises before CS falls : ", udec_(preCsRises), "   expected ", udec_(INIT_DUMMY_CLOCKS - 1 + QUIESCE_PRE_CLOCKS), ...
-          " (", udec_(INIT_DUMMY_BYTES), " dummy bytes x 8, less the arming rise, plus ", ...
-          udec_(QUIESCE_PRE_CLOCKS), " before the CMD12 quiesce); ", udec_(sckRises), " in the whole window")
+    debug(zstr_(@pzInitPre1), " ", udec_(preCsRises), " ", zstr_(@pzInitPre2), " ", udec_(INIT_DUMMY_CLOCKS - 1 + QUIESCE_PRE_CLOCKS), " ", zstr_(@pzInitPre3), " ", udec_(sckRises))
     debug(zstr_(@pzcInit8), " ", udec_(misoMoves), "   ", zstr_(@pzcInit9), " ", udec_(mosiMoves), "   ", zstr_(@pzcInit10), " ", udec_(INIT_DUMMY_BYTES), ")")
 
     ' *** THE CELL IS THE TRIGGER'S OWN RECEIPT. *** The recovery flush clocks at waitus(10) a
@@ -5425,7 +5445,7 @@ PRI reportInitClocks() | evtIdx, events, state, prev, sckRises, csLowAt, firstRi
         debug(zstr_(@pzcInit20))
     elseif preCsRises >= INIT_DUMMY_CLOCKS - 1
         ' The whole train came first, so this CS fall is the CMD12 quiesce that follows it.
-        debug("    CS falls at sample ", udec_(csLowAt), ", after the whole train: the CMD12 quiesce")
+        debug(zstr_(@pzInitQui), " ", udec_(csLowAt))
     else
         debug(zstr_(@pzcInit26), " ", udec_(csLowAt), " ", zstr_(@pzcInit27))
         debug(zstr_(@pz209))
@@ -8539,6 +8559,12 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
     pzcInit24     BYTE "cells; the train needs", 0
     pzcInit25     BYTE "plus per-byte gaps", 0
     pzcInit26     BYTE "    *** CS WENT LOW AT SAMPLE", 0
+    pzInitPre1    BYTE "    SCK rises before CS falls :", 0
+    pzInitPre2    BYTE "  expected (the dummy bytes x 8, less the arming rise, plus the CMD12 quiesce's CS-high byte)", 0
+    pzInitPre3    BYTE "; rises in the whole window", 0
+    pzInitQui     BYTE "    CS falls after the whole train (the CMD12 quiesce), at sample", 0
+    pzHsOn        BYTE "  high-speed arm: ACTIVE, spi kHz =", 0
+    pzHsOff       BYTE "  high-speed arm: DECLINED, the capture runs at the default speed; error =", 0
     pzcInit27     BYTE "-- INSIDE THE WINDOW. ***", 0
     pzcBr1        BYTE "  *** WINDOW OPENS ON THE BUSY RELEASE, not on the arming CS fall -- row W13. ***", 0
     pzcPs1        BYTE "  *** POSITION-STAMPED SECTOR WRITTEN to LBA", 0
