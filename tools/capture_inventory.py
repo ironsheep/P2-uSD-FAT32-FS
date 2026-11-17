@@ -337,11 +337,17 @@ class OneShot(object):
         self.min_dummy = min_dummy
 
 
+# The read seams are PROBE_STAMPED: they read LBA 100_000 with no write before it. A PATTERN_LBA
+# read follows its own stamp write, so the card is still programming and the window ends before
+# the data phase (at 320 MHz no token arrives inside it; at 250 the data phase is cut), and the vehicle
+# gives G1 no known answer. PROBE_STAMPED emits no fixstamp= field. The answer check (the decoded
+# payload equals the position stamp) proves the fixture from the wire, so it needs a write-seam
+# arm to have stamped the sector earlier in the visit.
 ONE_SHOT_ARMS = (
-    OneShot("read seam", "-D PATTERN_LBA", {"PATTERN_LBA"}, (320, 250), [17, 13],
-            gates=("G1", "G5"), payload="read", fixstamp=True),
-    OneShot("read seam, high speed", "-D PATTERN_LBA -D FSPI_HS", {"PATTERN_LBA"}, (320,),
-            [17, 13], gates=("G1", "G5"), hs=True, payload="read", fixstamp=True),
+    OneShot("read seam", "-D PROBE_STAMPED", {"PROBE_STAMPED"}, (320, 250), [17, 13],
+            gates=("G1", "G5"), payload="read"),
+    OneShot("read seam, high speed", "-D PROBE_STAMPED -D FSPI_HS", {"PROBE_STAMPED"}, (320,),
+            [17, 13], gates=("G1", "G5"), hs=True, payload="read"),
     OneShot("write seam", "-D PATTERN_LBA -D WRITE_CAPTURE", {"PATTERN_LBA", "WRITE_CAPTURE"},
             (320, 250), [24], gates=("G1", "G5"), payload="write", fixstamp=True),
     OneShot("write end", "-D PATTERN_LBA -D WRITE_CAPTURE -D ARM_AT_BUSY_RELEASE",
@@ -455,10 +461,17 @@ def is_slice(small, big):
     return any(big[i:i + len(small)] == small for i in range(len(big) - len(small) + 1))
 
 
-def commands_of(segments):
-    """The command indices of every command-bearing transaction, segment by segment."""
+def commands_of(segments, w_target=-1):
+    """The command indices of every command-bearing transaction, segment by segment.
+
+    A watcher window's expectation is about the segment the watcher froze in and those after
+    it (w_target is that segment's index); the ring also holds earlier segments, such as the
+    tail of a CMD12 quiesce, which are not part of the window. A FULL or caller window has
+    w_target -1 and reads the whole ring."""
     out = []
     for seg in segments:
+        if isinstance(w_target, int) and w_target >= 0 and seg.index < w_target:
+            continue
         if seg.decoded is None:
             continue
         for txn in seg.decoded.transactions:
@@ -594,6 +607,34 @@ def hp_problem(sdef, label):
     return None
 
 
+def window_outlives_segment(win, label, segs, reading):
+    """The reason a long watcher window could not exist, or None.
+
+    A window Lnnnn freezes nnnn us after the segment it watches opened. If that segment closes
+    first, the call returns and the caller freezes the ring, which then holds what FULL holds
+    (scenario table 6.2). That is NOT RUN BY DESIGN only when the capture proves it: the caller
+    froze it, and the last segment's whole span, from its start to its last edge, is shorter
+    than the window's position. Any other caller freeze of a watcher window is a watcher that
+    failed, and stays INVALID."""
+    m = re.match(r"^L(\d+)$", win or "")
+    if not m or reading.get("frozen_by") != "caller" or not segs:
+        return None
+    try:
+        clk = int(str(label.get("clk", "0")).replace("_", ""))
+    except ValueError:
+        return None
+    last = segs[-1]
+    if not clk or last.start_ct is None or last.last_ct is None:
+        return None
+    span_us = ((last.last_ct - last.start_ct) & 0xFFFFFFFF) / (clk / 1_000_000.0)
+    want_us = int(m.group(1))
+    if span_us >= want_us:
+        return None
+    return ("window %s: the segment it watches lasted %.0f us at %d MHz and closed before %d us, "
+            "so the call returned first and FULL holds the tail" % (
+                win, span_us, clk // 1_000_000, want_us))
+
+
 def check_recorder(table, row, label, chunk, setup):
     """(status, reason) for one recorder capture against its row."""
     sdef, win = row.sdef, row.win
@@ -649,6 +690,9 @@ def check_recorder(table, row, label, chunk, setup):
             health.get("guard_changed"), health.get("table_changed"), health.get("cog7_stack"))
     wanted_by = "caller" if win in CALLER_WINDOWS else "watcher"
     if reading.get("frozen_by") != wanted_by:
+        short = window_outlives_segment(win, label, segs, reading)
+        if short:
+            return NOT_RUN, short
         return INVALID, "health: window %s was frozen by %s, not the %s (it degraded to FULL)" % (
             win, reading.get("frozen_by"), wanted_by)
     if sdef.sid not in NO_GUARD and reading.get("guard_joined") != 1:
@@ -665,7 +709,8 @@ def check_recorder(table, row, label, chunk, setup):
             return INVALID, "decode: segment %d: %s" % (seg.index, seg.decode_error)
     # 4. order
     crc_on = setup.get("crc_checking") if setup else None
-    problem = order_problem(table, sdef, win, commands_of(segs), crc_on)
+    w_target = reading.get("w_target", -1) if wanted_by == "watcher" else -1
+    problem = order_problem(table, sdef, win, commands_of(segs, w_target), crc_on)
     if problem:
         return INVALID, "order: " + problem
     # 5. answer

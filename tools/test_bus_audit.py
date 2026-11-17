@@ -18,6 +18,12 @@ What is asserted:
     is not;
   * the roles of a multi-block read and write (block numbers, CRC-16 per block, the $FD stop
     and its busy) come out of the wire shape;
+  * a CS-high run that opens a segment is NOT CHECKED inside the blind spot and FAILs outside it,
+    and a final rise that is a pin release is not counted as a clock;
+  * a deliberately wrong CRC is EXPECTED only on the wire's own evidence, and a cut envelope is a
+    fragment that feeds no statistic;
+  * the stop command in a CMD18 envelope, a cut SD-status read, per-scenario statistics, the card
+    tolerance on card-wait spans and the per-instance JSON;
   * only VALID captures are analysed, and the rest are listed with the first failed check;
   * the report states its inputs and tolerances, never says fix, and its JSON parses;
   * the real crossing-141 write and init captures run end to end.
@@ -100,16 +106,27 @@ def pulse_clocks(b, first_rise, count, hp):
     return first_rise + count * 2 * hp
 
 
-def synth_acmd41(partial=0, csh_clocks=0, clk=320):
+def synth_acmd41(partial=0, csh_clocks=0, clk=320, csh_start=100, release=None):
     """CMD55, R1, one idle byte, ACMD41, R1, with `partial` stray clocks between R1 and the idle
-    byte, and `csh_clocks` clocks before the CS fall."""
+    byte, and `csh_clocks` clocks before the CS fall, the first rise at sample `csh_start`.
+    `release` = (samples after the last clock, whether MISO changes with it) adds one more SCK
+    rise to the CS-high run."""
     cfg = tre.small_cfg(hp=7, sysclk=clk * 1_000_000, byte_gap=300, cs_setup=200, cs_hold=60,
                         pre_idle=300, layout=synth.LAYOUT_BASE56)
     hp = cfg.hp
     b = synth._Builder(cfg)
+    csh_end = csh_start
     if csh_clocks:
-        pulse_clocks(b, 100, csh_clocks, hp)
-    cs_fall = 100 + csh_clocks * 2 * hp + 100
+        csh_end = pulse_clocks(b, csh_start, csh_clocks, hp)
+    if release:
+        r = csh_end - 2 * hp + release[0]
+        b.wf.set(r, "SCK", 1)
+        b.wf.set(r + hp, "SCK", 0)
+        if release[1]:
+            b.wf.set(r, "MISO", 0)
+            b.wf.set(r + hp, "MISO", 1)
+        csh_end = r + hp
+    cs_fall = csh_end + 100
     b.wf.set(cs_fall, "CS", 0)
     state = {"rise": cs_fall + cfg.cs_setup}
 
@@ -160,7 +177,7 @@ def crc_bytes(data):
     return bytes([c >> 8, c & 0xFF])
 
 
-def multi_read(bad_crc_block=None):
+def multi_read(bad_crc_block=None, stop=False):
     out = [FakeByte(0xFF, 0xFF)]
     out += [FakeByte(m, 0xFF) for m in command_frame(18, 1000)]
     out += [FakeByte(0xFF, 0xFF), FakeByte(0xFF, 0x00)]
@@ -170,6 +187,13 @@ def multi_read(bad_crc_block=None):
         out += [FakeByte(0xFF, d) for d in data]
         crc = crc_bytes(data if n != bad_crc_block else block(99))
         out += [FakeByte(0xFF, c) for c in crc]
+    if stop:
+        # the stop command after the last block: two idle bytes, the frame, the stuff byte, R1,
+        # then the 16-byte pad the driver clocks
+        out += [FakeByte(0xFF, 0xFF)] * 2
+        out += [FakeByte(m, 0xFF) for m in command_frame(12)]
+        out += [FakeByte(0xFF, 0xFF), FakeByte(0xFF, 0x00)] + [FakeByte(0xFF, 0xFF)] * 16
+        return FakeTxn(out)
     out += [FakeByte(0xFF, 0xFF)] * 2
     return FakeTxn(out)
 
@@ -359,6 +383,200 @@ def _run(tmp):
           any(c["status"] == ba.FAIL for c in only_check(anc, "CRC-7")),
           str(only_check(anc, "CRC-7")))
 
+    # --- a CS-high run that opens a segment loses clocks to the recorder's blind spot ---------
+    first = ba.analyse([synth_acmd41(csh_clocks=14, csh_start=10)])
+    check("a 14-clock CS-high run opening the segment (first rise inside the blind spot) is NOT "
+          "CHECKED, naming the blind spot, and is no FAIL",
+          [i["status"] for i in first.cs_high] == [ba.NOT_CHECKED]
+          and "blind spot" in first.cs_high[0]["what"] and ba.tier1_failures(first) == 0,
+          str(first.cs_high))
+    late = ba.analyse([synth_acmd41(csh_clocks=14, csh_start=60)])
+    check("the same 14 clocks starting past the blind spot are strictly judged: FAIL",
+          [i["status"] for i in late.cs_high] == [ba.FAIL], str(late.cs_high))
+    many = ba.analyse([synth_acmd41(csh_clocks=12, csh_start=10)])
+    check("a run short by more clocks than 29 sysclks can hold (4 at 14 sysclks a clock) is "
+          "still a FAIL, even at the segment's start",
+          [i["status"] for i in many.cs_high] == [ba.FAIL], str(many.cs_high))
+    whole = ba.analyse([synth_acmd41(csh_clocks=16, csh_start=10)])
+    check("a whole run at the segment's start still PASSes",
+          [i["status"] for i in whole.cs_high] == [ba.PASS], str(whole.cs_high))
+
+    # --- SCK floating high when its pin is released is not a clock ------------------------------
+    rel = ba.analyse([synth_acmd41(csh_clocks=16, release=(900, True))])
+    check("a 17th rise far off the burst's pitch, with MISO changing at it, is a pin release: the "
+          "16 clocks PASS and the report says so",
+          [i["status"] for i in rel.cs_high] == [ba.PASS] and rel.cs_high[0]["clocks"] == 16
+          and "pin release" in rel.cs_high[0]["what"] and ba.tier1_failures(rel) == 0,
+          str(rel.cs_high))
+    stray = ba.analyse([synth_acmd41(csh_clocks=16, release=(900, False))])
+    check("the same off-pitch rise with no other pin changing is not excused: FAIL",
+          [i["status"] for i in stray.cs_high] == [ba.FAIL] and stray.cs_high[0]["clocks"] == 17,
+          str(stray.cs_high))
+    near = ba.analyse([synth_acmd41(csh_clocks=16, release=(14, True))])
+    check("a 17th rise on the burst's pitch is a clock whatever else changes: FAIL",
+          [i["status"] for i in near.cs_high] == [ba.FAIL], str(near.cs_high))
+
+    # --- a deliberate bad CRC is EXPECTED only where the wire proves it was meant ----------------
+    def cmd16(crc_xor, r1, command=16):
+        good7 = command_frame(command, 0x0F14)[5]
+        cap = synth.synth_read(write_cfg(320, command=command, arg=0x0F14, r1=r1,
+                                         command_crc=good7 ^ crc_xor))
+        return ba.analyse([ba.cap_from_result(decode_synth(cap), ident="c16", cls="synthetic read",
+                                              clk=320)])
+    probe = cmd16(0x02, 0x08)
+    c7 = only_check(probe, "CRC-7")[:1]
+    check("a CMD16 whose CRC-7 is the correct one with bit 1 inverted, answered R1 $08, is "
+          "EXPECTED and no FAIL", len(c7) == 1 and c7[0]["status"] == ba.EXPECTED
+          and ba.tier1_failures(probe) == 0 and ba.tier1_expected(probe) == 1, str(c7))
+    check("and it is its own kind, not pooled with the ordinary frames of that command",
+          probe.instances[0].kind.endswith("(deliberate bad CRC-7)"),
+          probe.instances[0].kind)
+    check("the same frame with an R1 that has no CRC-error bit is a FAIL",
+          only_check(cmd16(0x02, 0x00), "CRC-7")[0]["status"] == ba.FAIL)
+    check("a different wrong bit with the CRC-error R1 is a FAIL",
+          only_check(cmd16(0x04, 0x08), "CRC-7")[0]["status"] == ba.FAIL)
+    check("the one-bit error on another command is a FAIL",
+          only_check(cmd16(0x02, 0x08, command=17), "CRC-7")[0]["status"] == ba.FAIL)
+
+    clean = synth.synth_write(write_cfg(320))
+    want16 = ba.shape_envelope(decode_synth(clean).transactions[0])
+    want16 = want16.blocks[0]["crc_expected"]
+
+    def forced_write(sid, crc=None, response=synth.DATA_CRC_ERROR):
+        cap = synth.synth_write(write_cfg(320, payload_crc=want16 ^ 0xFFFF if crc is None else crc,
+                                          data_response=response))
+        return ba.analyse([ba.cap_from_result(decode_synth(cap), ident="rv", cls="synthetic write",
+                                              clk=320, sid=sid)])
+    check("a write block sent with the inverted CRC-16 and rejected as a CRC error, in RV4, is "
+          "EXPECTED and no FAIL",
+          only_check(forced_write("RV4"), "CRC-16")[0]["status"] == ba.EXPECTED
+          and ba.tier1_failures(forced_write("RV4")) == 0)
+    check("and that write is its own kind, not pooled with the ordinary writes",
+          forced_write("RV4").instances[0].kind.endswith("(forced CRC-16 error)"),
+          forced_write("RV4").instances[0].kind)
+    check("the same wire in a scenario the table does not force it in is a FAIL",
+          only_check(forced_write("W1"), "CRC-16")[0]["status"] == ba.FAIL)
+    check("the inverted CRC with an accepting data response is a FAIL, even in RV4",
+          only_check(forced_write("RV4", response=synth.DATA_ACCEPTED), "CRC-16")[0]["status"]
+          == ba.FAIL)
+    check("a CRC that is wrong another way is a FAIL, even in RV4 with a rejection",
+          only_check(forced_write("RV4", crc=0x1234), "CRC-16")[0]["status"] == ba.FAIL)
+
+    # --- an envelope whose start was cut is a fragment, not a command --------------------------
+    phantom = synth.synth_write(write_cfg(320, command=63, command_crc=0xFF))
+    res = decode_synth(phantom)
+    env0 = res.transactions[0].envelope
+    env0.complete, env0.start_cut = False, True
+    res.capture.valid_from = 100
+    cutan = ba.analyse([ba.cap_from_result(res, ident="cut", cls="synthetic write", clk=320)])
+    check("an envelope whose start the recorder overwrote and whose first 'command' has a bad "
+          "CRC-7 is a fragment: no command kind, CRC-7 NOT CHECKED, no FAIL",
+          len(cutan.fragments) == 1 and cutan.fragments[0].kind.startswith("fragment")
+          and [c["status"] for c in only_check(cutan, "CRC-7")][:1] == [ba.NOT_CHECKED]
+          and ba.tier1_failures(cutan) == 0, str([i.kind for i in cutan.instances]))
+    check("and a fragment feeds no gap statistic",
+          not any(k[1].startswith("fragment") or k[1].startswith("CMD63") for k in cutan.pairs)
+          and not any("fragment" in p.kind for p in cutan.pairs.values()), str(list(cutan.pairs)))
+    res = decode_synth(phantom)
+    uncut = ba.analyse([ba.cap_from_result(res, ident="uncut", cls="synthetic write", clk=320)])
+    check("the same frame in an envelope that is not cut is a command with a bad CRC-7: FAIL",
+          [c["status"] for c in only_check(uncut, "CRC-7")][:1] == [ba.FAIL]
+          and not uncut.fragments,
+          str(only_check(uncut, "CRC-7")))
+    res = decode_synth(synth.synth_write(write_cfg(320)))
+    res.transactions[0].envelope.complete = False
+    res.transactions[0].envelope.start_cut = True
+    res.capture.valid_from = 100
+    ok_cut = ba.analyse([ba.cap_from_result(res, ident="okcut", cls="synthetic write", clk=320)])
+    check("a cut envelope whose first command has a valid CRC-7 is still a command",
+          not ok_cut.fragments and WRITE_KIND in [i.kind for i in ok_cut.instances],
+          str([i.kind for i in ok_cut.instances]))
+    cut_shape = ba.shape_envelope(FakeTxn([FakeByte(0xFF, 0xFF)] + [
+        FakeByte(m, 0xFF) for m in bytes([0x7F, 0, 0, 0, 0, 0xFF])] + [FakeByte(0xFF, 0xFF)] * 4),
+        cut=True)
+    check("shape_envelope: a frame-looking start with a bad CRC-7 is no frame when the start is "
+          "cut, and is one when it is not",
+          not cut_shape.frames and cut_shape.roles[1] == "unk" and ba.shape_envelope(FakeTxn(
+              [FakeByte(0xFF, 0xFF)] + [FakeByte(m, 0xFF) for m in bytes([0x7F, 0, 0, 0, 0, 0xFF])]
+              + [FakeByte(0xFF, 0xFF)] * 4)).frames[0]["cmd"] == 63)
+
+    # --- statistics are per scenario, and a register read is a register read when cut ------------
+    pool = []
+    for sid in ("R1", "S1"):
+        for clk in (320, 250):
+            _, c = write_cap(clk)
+            c.kind, c.sid, c.ident = "rec", sid, "%s.%d" % (sid, clk)
+            pool.append(c)
+    anp = ba.analyse(pool)
+    classes = sorted(set(k[0] for k in anp.pairs if not k[1].startswith("between")))
+    check("transactions of one kind in different scenarios are not pooled: a pair per scenario, "
+          "each with its own instances",
+          classes == ["synthetic write R1", "synthetic write S1"]
+          and all(len(p.groups[320]) == 1 for k, p in anp.pairs.items()
+                  if k[1] == WRITE_KIND), str(classes))
+
+    slow = []
+    for clk, hp in ((320, 80), (250, 64)):
+        _, c = write_cap(clk, hp=hp, pre_idle=4000, trailer_idle=4000)
+        c.ident = "slow%d" % clk
+        slow.append(c)
+    ans = ba.analyse(slow)
+    check("a clock that is neither the 400 kHz identification clock nor a hot-path one is labelled "
+          "by its frequency, the same at both system clocks (2000 kHz at hp 80 and hp 64)",
+          sorted(set(k[2] for k in ans.pairs)) == ["2000 kHz"], str(sorted(ans.pairs)))
+
+    def status_txn(token_bytes):
+        out = [FakeByte(0xFF, 0xFF)] + [FakeByte(m, 0xFF) for m in command_frame(13)]
+        out += [FakeByte(0xFF, 0xFF), FakeByte(0xFF, 0x00)] + token_bytes
+        return FakeTxn(out)
+    cut_reg = status_txn([FakeByte(0xFF, 0xFF)] * 3 + [FakeByte(0xFF, 0xFE)]
+                         + [FakeByte(0xFF, 0x5A)] * 10)
+    sh = ba.shape_envelope(cut_reg)
+    check("an SD-status read whose payload the window cut is still named a register read",
+          ba.kind_label(sh) == "ACMD13 SD status (G1)" and sh.register and sh.truncated
+          and count_roles(sh, "token") == 1 and count_roles(sh, "data") == 10, str(sh.roles))
+    plain = ba.shape_envelope(status_txn([FakeByte(0xFF, 0x00)] + [FakeByte(0xFF, 0xFF)] * 6))
+    check("a plain status check (a second status byte, no token) stays CMD13",
+          ba.kind_label(plain) == "CMD13 status (S1)" and not plain.register,
+          ba.kind_label(plain))
+
+    # --- the stop command in a CMD18 envelope -----------------------------------------------------
+    sh = ba.shape_envelope(multi_read(stop=True))
+    labels = [ba.stage_label(sh, k) for k in range(len(sh.roles))]
+    check("the CMD12 after a CMD18's last block is a frame of its own, not token polls",
+          [f["cmd"] for f in sh.frames] == [18, 12] and sh.frames[1]["crc7_ok"]
+          and "blk3 token wait" not in labels and ba.kind_label(sh) ==
+          "CMD18 multi-block read (R2)", str((labels[-30:], [f["cmd"] for f in sh.frames])))
+    gaps = []
+    for k in range(1, len(labels)):
+        if labels[k] != labels[k - 1] and "CMD12" in labels[k] + labels[k - 1] or \
+                labels[k - 1] == "blk2 CRC" and labels[k] != "blk2 CRC":
+            gaps.append("%s -> %s" % (labels[k - 1], labels[k]))
+    check("its gaps are named: last block CRC to the stop frame, the frame's bytes, the R1 wait, "
+          "and the tail",
+          "blk2 CRC -> CMD12 pre-select" in gaps and "CMD12 pre-select -> CMD12 cmd byte 0" in gaps
+          and "CMD12 cmd byte 4 -> CMD12 cmd byte 5" in gaps
+          and "CMD12 cmd byte 5 -> CMD12 R1 wait" in gaps
+          and "CMD12 R1 wait -> CMD12 tail" in gaps, str(gaps))
+    check("the stop frame's R1 and its tail are not a 'trailing' or a token",
+          "trailing" not in labels and "blk3 etok" not in labels and sh.roles[-1] == "trail",
+          str(labels[-20:]))
+    sh2 = ba.shape_envelope(multi_read(stop=False))
+    check("a two-block read with no stop frame in the envelope is shaped as before",
+          [f["cmd"] for f in sh2.frames] == [18] and sh2.stop_first is None
+          and sh2.roles[-1] == "trail")
+
+    # --- a card-wait span is judged against the card tolerance whatever owner it has --------------
+    span_stats = {"n": 3, "median": 32000, "spread": 800}
+    check("a card-wait span seen at one clock (UNCLASSIFIED) varying within the card tolerance "
+          "is not UNEXPLAINED",
+          not ba.explain_spread(span_stats, 320, ba.UNCLASSIFIED, "token wait span", "span"))
+    check("the same spread on a driver gap of that size is UNEXPLAINED",
+          ba.explain_spread(span_stats, 320, ba.UNCLASSIFIED, "x", "gap"))
+    check("a span varying past the card tolerance is UNEXPLAINED, as a card gap",
+          any("card gap varies" in r for r in ba.explain_spread(
+              {"n": 3, "median": 32000, "spread": 8000}, 320, ba.UNCLASSIFIED, "x span", "span")))
+
     # --- jitter over the hub-jitter tolerance is UNEXPLAINED -----------------------------
     jit = []
     for clk in (320, 250):
@@ -440,6 +658,10 @@ def _run(tmp):
           any(k[1].startswith("between (API boundary") for k in ang.pairs)
           and not any("API boundary" in r["kind"] for r in ba.hot_rank(ang)),
           str(sorted(k[1] for k in ang.pairs)))
+    check("the capture's guard status check is its own kind, not pooled with the call's own",
+          any(k[1].endswith(" guard") for k in ang.pairs)
+          and any(k[1].startswith("between (API boundary") and " guard " in k[1]
+                  for k in ang.pairs), str(sorted(k[1] for k in ang.pairs)))
     text = ba.render(anl, ["t1.log", "t2.log", "t3.log"], ba.BURST_TOL_SAMPLES)
     check("the report lists the captures it skipped, with their reason",
           "Not analysed, graded not VALID" in text and "integrity" in text and "digest" in text)
@@ -469,6 +691,32 @@ def _run(tmp):
     check("the JSON round-trips and carries the tolerances, timelines and throughput",
           again["tolerances"]["hub_jitter_sysclks"] == 8 and again["timelines"]
           and again["throughput"] and again["summary"]["tier1_failures"] == 0)
+
+    wcaps = []
+    for clk in (320, 250):
+        for rep in (1, 2):
+            cap, c = write_cap(clk)
+            c.kind, c.sid, c.win, c.rep, c.ident = "rec", "W1", "HEAD" if rep == 1 else "FULL", \
+                rep, "w%d.%d" % (clk, rep)
+            wcaps.append(c)
+    wdoc = json.loads(json.dumps(ba.as_json(ba.analyse(wcaps), ["a.log"], ba.BURST_TOL_SAMPLES),
+                                 default=str))
+    wgap = [g for t in wdoc["timelines"] for g in t["gaps"]
+            if g["gap"] == "cmd byte 0 → cmd byte 1"]
+    inst = wgap[0]["instances"]["320"] if wgap else []
+    check("the JSON carries every instance of a gap: capture, scenario, window, repeat and the "
+          "value in sysclks",
+          len(inst) == 2 and sorted(i["capture"] for i in inst) == ["w320.1", "w320.2"]
+          and sorted(i["window"] for i in inst) == ["FULL", "HEAD"]
+          and all(i["scenario"] == "W1" and i["sysclks"] == 1500 and "repeat" in i for i in inst),
+          str(inst))
+    check("the JSON carries the EXPECTED count and the fragments",
+          wdoc["summary"]["tier1_expected"] == 0 and "fragments" in wdoc
+          and wdoc["tier1"] and "expected" in wdoc["tier1"][0])
+    wtext = ba.render(ba.analyse(wcaps), ["a.log"], ba.BURST_TOL_SAMPLES)
+    check("the report has the EXPECTED column and says what makes a bad CRC expected",
+          "| EXPECTED |" in wtext and "Tier-1 checks EXPECTED" in wtext
+          and "forces a write CRC error" in wtext)
 
     # --- the command line -------------------------------------------------------------------
     with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):

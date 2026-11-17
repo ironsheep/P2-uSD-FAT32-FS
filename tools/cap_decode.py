@@ -226,6 +226,15 @@ class Capture(object):
         self.hp_samples = (self.hp / float(self.sample_sysclks)
                            if self.sample_sysclks != 1 else self.hp)
 
+        # Samples the recorder dropped from the front of this segment because later segments
+        # overwrote them (rec_extract writes it; any other capture says nothing and reads 0).
+        # Non-zero means an envelope open at sample 0 lost its start for certain, not merely
+        # because arming on the CS fall puts that edge a few sysclks ahead of sample 0.
+        try:
+            self.valid_from = int(header.get("rec_valid_from_sample", "0") or 0)
+        except ValueError:
+            self.valid_from = 0
+
     @staticmethod
     def expand_events(payload, n_samples):
         """Rebuild the sample stream from the instrument's reduced transition list.
@@ -385,11 +394,17 @@ def signal_edges(samples, bit):
 class Envelope(object):
     """One CS-asserted window. CS is active LOW."""
 
-    def __init__(self, index, cs_fall, cs_rise, complete):
+    def __init__(self, index, cs_fall, cs_rise, complete, start_cut=None):
         self.index = index
         self.cs_fall = cs_fall
         self.cs_rise = cs_rise
         self.complete = complete
+        # CS was already low at sample 0, so the envelope's start is not in the capture.
+        # `complete` is also False for an envelope still open at the END, which has its
+        # start; the two are different conditions and only this one makes the first bytes
+        # of the envelope untrustworthy as a command frame.
+        self.start_cut = (not complete and cs_rise is not None) if start_cut is None \
+            else start_cut
 
     def contains(self, index):
         if index < self.cs_fall:
@@ -419,10 +434,12 @@ def cs_envelopes(capture):
             open_at = index
             opened_partial = False
         elif level == 1 and open_at is not None:
-            out.append(Envelope(len(out), open_at, index, not opened_partial))
+            out.append(Envelope(len(out), open_at, index, not opened_partial,
+                                start_cut=opened_partial))
             open_at = None
+            opened_partial = False
     if open_at is not None:
-        out.append(Envelope(len(out), open_at, None, False))
+        out.append(Envelope(len(out), open_at, None, False, start_cut=opened_partial))
     return out
 
 
@@ -612,6 +629,7 @@ class Transaction(object):
         self.phases = []
         self.notes = []
         self.failures = []
+        self.partial_start = False      # the envelope's start was cut and no whole command found
         self.command = None             # command index, once framed
         self.kind = "unknown"           # "read" | "write" | "other"
         self.payload = None             # the 512 block bytes, once framed
@@ -677,6 +695,21 @@ def frame_protocol(capture, transaction):
         return transaction
 
     frame = bytes(b.mosi for b in byte_list[index:index + 6])
+    if transaction.envelope.start_cut and capture.valid_from > 0 and \
+            not _frame_crc7_valid(frame):
+        # The recorder overwrote the front of this envelope, so the first byte that is not
+        # $FF is wherever the surviving ring happens to begin: the tail of a data block, its
+        # CRC-16, a response. Bits 7:6 = %01 on such a byte is a one-in-four coincidence, not
+        # a command. Out of context the only evidence a frame is real is that it is whole and
+        # its CRC-7 validates -- this driver always sends a correct CRC-7, whether or not the
+        # card checks it. Anything less is a partial envelope, not a command.
+        transaction.partial_start = True
+        transaction.failures.append(
+            ParseFailure("CS envelope is partial -- the capture window cut it off, and the "
+                         "first non-idle byte ($%02X) is not a whole command frame with a "
+                         "valid CRC-7, so no command is named" % first,
+                         at_byte=index, at_sample=byte_list[index].first_rise))
+        return transaction
     command = frame[0] & 0x3F
     arg = int.from_bytes(frame[1:5], "big")
     want_crc = (crc7_command(frame[:5]) << 1) | 1
@@ -856,10 +889,14 @@ class DecodeResult(object):
         self.transactions = []
         self.deselected_runs = []
         self.notes = list(capture.notes)
+        self.cs_close_tail = False              # only the CS rise closing a previous envelope
+        self.cs_close_rise_sample = None        # its sample index in this capture
+        self.cs_hold_sysclks = None             # set by the caller that knows the time axis
 
     @property
     def ok(self):
-        return all(t.ok for t in self.transactions) and bool(self.transactions)
+        return all(t.ok for t in self.transactions) and (
+            bool(self.transactions) or self.cs_close_tail)
 
     def read_transactions(self):
         return [t for t in self.transactions if t.kind == "read"]
@@ -956,10 +993,52 @@ def verify_lane_evidence(capture, envelopes, sck_rises, framed):
                 % (capture.path, envelope.cs_fall, on_miso.hex(), chan.miso, chan.mosi))
 
 
-def decode(capture):
+def cs_close_tail(capture):
+    """Is this capture only the CS rise that closes an envelope opened before it?
+
+    Returns the sample index of the CS rise (0 when CS already reads high at sample 0, which is
+    how a segment opened by that very edge begins), or None when the capture is anything else.
+    The driver legitimately holds CS low with SCK silent after a register block, because it
+    computes the register CRC before deselecting; a recorder whose quiet period is shorter
+    closes the segment inside that hold, and the CS rise then opens a segment of its own.
+
+    Strict on purpose, because the zero-SCK refusal in verify_lane_evidence exists to catch a
+    wrong channel map. Accepted only when SCK never moves at all, MOSI and MISO never move,
+    CS never falls, CS rises at most once, and CS ends high. Anything else is not a tail.
+    """
+    samples = capture.samples
+    chan = capture.chan
+    if not samples:
+        return None
+    for bit in (chan.sck, chan.mosi, chan.miso):
+        rises, falls = signal_edges(samples, bit)
+        if rises or falls:
+            return None
+    cs_rises, cs_falls = signal_edges(samples, chan.cs)
+    if cs_falls or len(cs_rises) > 1:
+        return None
+    if not (samples[-1] >> chan.cs) & 1:
+        return None
+    return cs_rises[0] if cs_rises else 0
+
+
+def decode(capture, follows_open_envelope=False):
+    """Decode one capture. `follows_open_envelope` is the caller's statement that the capture
+    before this one ended with CS still low, which is what makes a zero-SCK capture a
+    continuation (see cs_close_tail) rather than a capture that contradicts its channel map."""
     envelopes = cs_envelopes(capture)
     result = DecodeResult(capture)
     sck_rises, _ = signal_edges(capture.samples, capture.chan.sck)
+    if not sck_rises and follows_open_envelope:
+        rise_at = cs_close_tail(capture)
+        if rise_at is not None:
+            result.cs_close_tail = True
+            result.cs_close_rise_sample = rise_at
+            result.notes.append(
+                "no SCK edge: the CS rise that closes an envelope the previous segment left "
+                "open (CS rises at sample %d)" % rise_at)
+            return result
+    result.deselected_runs = deselected_clock_runs(capture, envelopes, sck_rises)
     result.deselected_runs = deselected_clock_runs(capture, envelopes, sck_rises)
     if not envelopes:
         result.notes.append("CS never asserted anywhere in this capture")
@@ -981,7 +1060,7 @@ def decode(capture):
         # STRONGER test than the edge check it replaces, not a weaker one -- it interrogates the
         # payload instead of the frame around it, and a genuinely truncated capture still fails.
         frame_protocol(capture, transaction)
-        if not envelope.complete:
+        if not envelope.complete and not transaction.partial_start:
             if _envelope_intact_despite_open_start(transaction):
                 transaction.notes.append(
                     "CS envelope opened before sample 0 (arming on the CS fall); every field "

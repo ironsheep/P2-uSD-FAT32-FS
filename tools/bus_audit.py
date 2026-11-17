@@ -67,6 +67,19 @@ TIERS (the audit's acceptance rule, as a classification of what the wire shows)
   tier 4  cold-path driver gaps, recorded.
 Hot paths: CMD17, CMD18, CMD24, CMD25, the CMD13 after each, the busy poll, the per-block gaps.
 
+What the tier-1 judgement does with the recorder's limits and the driver's own faults:
+  * a CS-high run that opens a segment can lose clocks to the recorder's blind spot (the first
+    sample lands up to SEGMENT_BLIND_SPOT_SYSCLKS after the segment's opening edge): such a run is
+    NOT CHECKED, not a FAIL; runs elsewhere are judged strictly;
+  * a last rise in a CS-high burst that is off the burst's pitch while other pins change with it
+    is the SCK pin floating when the pins are released, and is not a clock;
+  * a CRC the driver corrupts on purpose is EXPECTED, never a FAIL, and only when the wire proves
+    it (crc7_deliberate, crc16_deliberate); any other wrong CRC is a FAIL;
+  * an envelope whose start the recorder overwrote is a fragment unless its first command frame
+    has a valid CRC-7; a fragment names no command, is listed, and feeds no gap statistic;
+  * statistics are kept per scenario (a recorder capture's class carries its scenario id), and the
+    JSON lists every instance behind a gap (capture, scenario, window, repeat, value).
+
 This tool describes. It names no change and ranks nothing as worth doing.
 
 Run:  python3 tools/bus_audit.py tools/logs/SD_bus_transaction_audit_*.log tools/logs/SD_bus_capture_*.log
@@ -125,6 +138,31 @@ BURST_GAP_US = 12.0
 # A CS-high burst whose rises are this far apart is the bit-banged power-up flush (20 us per
 # clock). It is recorded and not tested for whole bytes.
 BITBANG_PITCH_US = 15.0
+# The recorder's first sample of a segment lands 16 to 29 sysclks after the segment's opening edge
+# (the audit plan's blind-spot figure). SCK rises inside that span are not in the capture, so a run
+# of CS-high clocks that opens a segment can lose its first clocks. The bound is the larger figure.
+SEGMENT_BLIND_SPOT_SYSCLKS = 29
+# The card identification clock, and the step a slower clock's label is rounded to (the labels of
+# one frequency at two system clocks must agree for the pair to be classified).
+IDENTIFY_KHZ = 400
+IDENTIFY_KHZ_TOL = 40
+SLOW_KHZ_STEP = 100
+# A final rise in a CS-high burst counts as a pin release (SCK floating high when its pin is
+# cleared) rather than a clock when its interval from the previous rise differs from the burst's
+# pitch by more than the hub-jitter tolerance and another pin changes state within this many
+# samples of it.
+RELEASE_NEIGHBOUR_SAMPLES = 1
+
+# Deliberate wire faults the driver's own test hooks and probes produce. A tier-1 CRC failure is
+# classified EXPECTED only when the wire proves the fault was meant (see crc7_deliberate and
+# crc16_deliberate); the constants name the evidence.
+CRC7_ONE_BIT_ERROR = 0x02          # the driver's probe flips this bit of the command CRC-7
+CRC_PROBE_COMMAND = 16             # the command the probe sends
+R1_COM_CRC_ERROR = 0x08            # R1 bit 3: the card saw a bad command CRC
+CRC16_FORCED_MASK = 0xFFFF         # the driver's forced write error inverts every bit of the CRC-16
+DATA_RESPONSE_CRC_REJECT = 0b101   # data-response status bits 3:1: data rejected, CRC error
+# Scenarios the scenario table says force a write CRC error.
+FORCED_WRITE_CRC_SCENARIOS = ("RV4",)
 
 HOT_COMMANDS = (17, 18, 24, 25, 13)
 REG_LEN = {9: 16, 10: 16, 51: 8, 13: 64, 6: 64}
@@ -140,6 +178,7 @@ KIND_NAMES = {
 }
 
 PASS, FAIL, NOT_CHECKED, NA = "PASS", "FAIL", "NOT CHECKED", "N/A"
+EXPECTED = "EXPECTED"      # a deliberate fault the wire proves was meant (never counted as a FAIL)
 DRIVER, CARD, MIXED, UNCLASSIFIED, NONE = "DRIVER", "CARD", "MIXED", "UNCLASSIFIED", "NONE"
 
 # role (after any 'n:' continuation prefix) -> stage
@@ -237,6 +276,10 @@ class Shape(object):
         self.blocks = []
         self.nblocks = 0
         self.truncated = False
+        self.multi = False          # a multi-block command: its blocks are numbered even when
+        #                             the window cut the envelope after the first
+        self.register = False       # a register data token was seen (its payload may be cut)
+        self.stop_first = None      # first byte of the CMD12 sent in a CMD18 envelope
 
 
 def _put(sh, k, role, blk=0):
@@ -252,6 +295,26 @@ def _crc7_ok(frame):
     return frame[5] == ((cap_synth.crc7_command(frame[:5]) << 1) | 1)
 
 
+def crc7_deliberate(frame):
+    """True when a command frame's bad CRC-7 is the driver's probe: the command is the probe's, the
+    wire byte is the correct one with exactly the probe's bit inverted, and the card's R1 carries
+    the CRC-error bit. All three are on the wire; none is taken from the scenario."""
+    r1 = frame["r1"]
+    return (not frame["crc7_ok"] and frame["cmd"] == CRC_PROBE_COMMAND
+            and frame["crc7_seen"] ^ frame["crc7_expected"] == CRC7_ONE_BIT_ERROR
+            and r1 is not None and bool(r1 & R1_COM_CRC_ERROR))
+
+
+def crc16_deliberate(blk, scenario):
+    """True when a write block's bad CRC-16 is the driver's forced error: the sent CRC is the
+    computed one inverted, the card's data response rejected it with a CRC error, and the scenario
+    is one the table says forces a write CRC error."""
+    resp = blk.get("response")
+    return (not blk["crc_ok"] and blk["kind"] == "write" and scenario in FORCED_WRITE_CRC_SCENARIOS
+            and blk["crc_seen"] ^ blk["crc_expected"] == CRC16_FORCED_MASK
+            and resp is not None and (resp >> 1) & 0b111 == DATA_RESPONSE_CRC_REJECT)
+
+
 def _find_valid_frame(b, lo, hi):
     for k in range(lo, hi - 5):
         if _looks_like_cmd(b, k) and _crc7_ok(bytes(x.mosi for x in b[k:k + 6])):
@@ -260,11 +323,26 @@ def _find_valid_frame(b, lo, hi):
 
 
 def _register_follows(b, i):
+    """True when the first byte after the R1 that the card does not leave idle is a data token.
+    A CMD13 that carries a register (the SD status) polls for the token; a plain status check
+    sends its second status byte instead. The payload after the token may be cut by the window."""
     n = len(b)
-    for j in range(i, n):
-        if b[j].miso == 0xFE and n - j - 1 >= 66:
-            return True
-    return False
+    j = i
+    while j < n and b[j].miso == 0xFF:
+        j += 1
+    return j < n and b[j].miso == 0xFE
+
+
+def _stop_frame_at(b, i, n):
+    """Index of a CMD12 frame with a valid CRC-7 that follows the bytes from i with MOSI idle,
+    or None. A CMD18 envelope carries it after the last block."""
+    m = i
+    while m < n and b[m].mosi == 0xFF:
+        m += 1
+    if m + 6 <= n and _looks_like_cmd(b, m) and (b[m].mosi & 0x3F) == 12 and \
+            _crc7_ok(bytes(x.mosi for x in b[m:m + 6])):
+        return m
+    return None
 
 
 def _record_block(sh, kind, blk, b, first, last, crc_first, lane, pre):
@@ -279,6 +357,16 @@ def _record_block(sh, kind, blk, b, first, last, crc_first, lane, pre):
 def _scan_read(sh, b, i, n, cmd, pre):
     blocks = 0
     while True:
+        if cmd == 18:
+            # the stop command follows the last block in the same envelope: it ends this scan, and
+            # the envelope loop names its bytes as a continuation frame
+            m = _stop_frame_at(b, i, n)
+            if m is not None and not any(b[x].miso == 0xFE for x in range(i, m)):
+                if blocks:
+                    return i
+                for k in range(i, m):
+                    _put(sh, k, pre + "tpoll", 1)
+                return m
         j = i
         while j < n and b[j].miso == 0xFF:
             j += 1
@@ -372,6 +460,7 @@ def _scan_write(sh, b, i, n, cmd, pre):
         if d >= n:
             return n
         _put(sh, d, pre + "dresp", blocks)
+        sh.blocks[-1]["response"] = b[d].miso
         i = _scan_busy_tail(sh, b, d + 1, n, pre, blocks)
         if cmd == 24:
             return i
@@ -390,6 +479,7 @@ def _scan_reg(sh, b, i, n, cmd, pre):
             return j + 1
         return n
     _put(sh, j, pre + "token", 1)
+    sh.register = True
     if j + 1 + want + 2 > n:
         for k in range(j + 1, n):
             _put(sh, k, pre + "data", 1)
@@ -408,6 +498,7 @@ def _scan_frame(sh, b, s, pre):
     frame = bytes(x.mosi for x in b[s:s + 6])
     cmd = frame[0] & 0x3F
     rec = {"cmd": cmd, "first": s, "continuation": bool(pre), "crc7_ok": _crc7_ok(frame),
+           "crc7_seen": frame[5], "crc7_expected": (cap_synth.crc7_command(frame[:5]) << 1) | 1,
            "arg": int.from_bytes(frame[1:5], "big"), "r1": None, "r1_byte": None}
     sh.frames.append(rec)
     for k in range(6):
@@ -437,8 +528,10 @@ def _scan_frame(sh, b, s, pre):
     return _scan_busy_tail(sh, b, i, n, pre, 0)
 
 
-def shape_envelope(txn):
-    """Roles for every byte of a transaction's envelope, found from the wire alone."""
+def shape_envelope(txn, cut=False):
+    """Roles for every byte of a transaction's envelope, found from the wire alone. `cut` says the
+    envelope's start was overwritten (its first bytes are wherever the surviving ring begins), so
+    a first command frame is accepted only when its CRC-7 is valid; anything else is a fragment."""
     b = txn.bytes
     n = len(b)
     sh = Shape(n)
@@ -449,7 +542,8 @@ def shape_envelope(txn):
     pre = ""
     count = 0
     while i < n:
-        if not _looks_like_cmd(b, i):
+        if not _looks_like_cmd(b, i) or (
+                cut and count == 0 and not _crc7_ok(bytes(x.mosi for x in b[i:i + 6]))):
             for k in range(i, n):
                 _put(sh, k, "unk")
             break
@@ -460,6 +554,9 @@ def shape_envelope(txn):
         while k < n and b[k].mosi == 0xFF:
             k += 1
         if k < n and _looks_like_cmd(b, k):
+            if sh.stop_first is None and sh.frames[-1]["cmd"] == 18 and \
+                    (b[k].mosi & 0x3F) == 12 and _crc7_ok(bytes(x.mosi for x in b[k:k + 6])):
+                sh.stop_first = i
             for x in range(i, k):
                 _put(sh, x, "n:pre")
             i = k
@@ -469,6 +566,7 @@ def shape_envelope(txn):
         for x in range(k, n):
             _put(sh, x, "unk")
         break
+    sh.multi = bool(sh.frames) and sh.frames[0]["cmd"] in (18, 25)
     return sh
 
 
@@ -483,11 +581,17 @@ def stage_label(sh, k):
         stage = "cmd byte %s" % base[3:]
     else:
         stage = STAGE_OF.get(base, base)
-    if role.startswith("n:"):
+    if sh.stop_first is not None and k >= sh.stop_first:
+        # the CMD12 a CMD18 envelope carries after its last block, and what follows it
+        if role.startswith("n:"):
+            stage = "CMD12 " + stage
+        elif base == "trail":
+            stage = "CMD12 tail"
+    elif role.startswith("n:"):
         stage = "next " + stage
-    if sh.nblocks > 1 and sh.blk[k] and (base in ("tpoll", "token", "etok", "payload", "crc",
-                                                  "wpre", "stok", "dpoll", "dresp", "busy",
-                                                  "brel")):
+    if (sh.nblocks > 1 or sh.multi) and sh.blk[k] and (
+            base in ("tpoll", "token", "etok", "payload", "crc", "wpre", "stok", "dpoll",
+                     "dresp", "busy", "brel")):
         stage = "blk%d %s" % (sh.blk[k], stage)
     return stage
 
@@ -496,7 +600,7 @@ def plain_stage(label):
     parts = label.split(" ")
     if parts and parts[0].startswith("blk") and parts[0][3:].isdigit():
         parts = parts[1:]
-    if parts and parts[0] == "next":
+    if parts and parts[0] in ("next", "CMD12"):
         parts = parts[1:]
     return " ".join(parts)
 
@@ -544,6 +648,15 @@ class Instance(object):
         self.boundary = False
         self.notes = []
         self.index = 0
+        self.tier_cls = ""          # the capture class without the scenario, for the tier-1 table
+        self.fragment = False       # no command could be named: kept out of the gap statistics
+        self.fragment_reason = ""
+        self.end_cut = False        # the envelope runs past the end of the capture window
+        self.ident = ""             # which capture, scenario, window, repeat and segment
+        self.scen = ""
+        self.win = ""
+        self.rep = 0
+        self.seg = 0
 
     def add(self, name, kind, value):
         o = self.obs.get(name)
@@ -566,8 +679,10 @@ def kind_label(sh):
     if first == 55 and 41 in conts:
         return "CMD55+ACMD41 (I6)"
     name = KIND_NAMES.get(first, "CMD%d" % first)
-    if first == 13 and any(bl["kind"] == "register" for bl in sh.blocks):
+    if first == 13 and (sh.register or any(bl["kind"] == "register" for bl in sh.blocks)):
         name = "ACMD13 SD status (G1)"
+    if first == 18 and sh.stop_first is not None:
+        conts = conts[1:]           # the stop command is part of the multi-block read
     if conts:
         name += " + " + "+".join("CMD%d" % c for c in conts)
     return name
@@ -613,9 +728,17 @@ def analyse_envelope(ctx, txn, index, prev_txn):
     period = period_from_rises(rises) or ctx.period
     inst = Instance()
     inst.source, inst.cls, inst.clk = ctx.source, ctx.cls, ctx.clk
+    inst.tier_cls = ctx.cap.cls
     inst.sps, inst.index = sps, index
     inst.nbytes = len(txn.bytes)
-    sh = shape_envelope(txn)
+    cut = env.start_cut and cap.valid_from > 0
+    sh = shape_envelope(txn, cut=cut)
+    inst.end_cut = env.cs_rise is None
+    if not sh.frames:
+        inst.fragment = True
+        inst.fragment_reason = ("the window opened inside this transaction and its first command "
+                                "is not in the capture" if cut else
+                                "no command frame with a recognisable start")
     inst.kind = kind_label(sh)
     inst.cmd = sh.frames[0]["cmd"] if sh.frames else None
     inst.hot = inst.cmd in HOT_COMMANDS
@@ -623,8 +746,14 @@ def analyse_envelope(ctx, txn, index, prev_txn):
     inst.hp_sys = None if not period else period * sps / 2.0
     if inst.hp_sys:
         nominal = rec_extract.driver_hp(ctx.clk * 1_000_000)
-        inst.speed = ("identify" if inst.hp_sys >= 3 * nominal
-                      else "high" if inst.hp_sys < nominal else "default")
+        if inst.hp_sys >= 3 * nominal:
+            # a slow clock: the 400 kHz identification clock, or another one (the speed probe
+            # steps through several), which is kept apart by its frequency
+            khz = ctx.clk * 1000.0 / (2 * inst.hp_sys)
+            inst.speed = ("identify" if abs(khz - IDENTIFY_KHZ) <= IDENTIFY_KHZ_TOL
+                          else "%d kHz" % (SLOW_KHZ_STEP * round(khz / SLOW_KHZ_STEP)))
+        else:
+            inst.speed = "high" if inst.hp_sys < nominal else "default"
     b = txn.bytes
     if not b or not period:
         inst.notes.append("no complete byte")
@@ -700,20 +829,42 @@ def analyse_envelope(ctx, txn, index, prev_txn):
                    "the window opened inside this transaction; its CS fall is not in the capture")
     if sh.frames:
         bad = [f for f in sh.frames if not f["crc7_ok"]]
-        if bad:
+        wrong = [f for f in bad if not crc7_deliberate(f)]
+        if wrong:
             inst.check("CRC-7 of every command frame", FAIL,
-                       "CMD%d frame at byte %d" % (bad[0]["cmd"], bad[0]["first"]))
+                       "CMD%d frame at byte %d" % (wrong[0]["cmd"], wrong[0]["first"]))
+        elif bad:
+            f = bad[0]
+            inst.check("CRC-7 of every command frame", EXPECTED,
+                       "CMD%d frame at byte %d: CRC-7 $%02X is the correct $%02X with bit 1 "
+                       "inverted, and the card answered R1 $%02X (CRC error)" % (
+                           f["cmd"], f["first"], f["crc7_seen"], f["crc7_expected"], f["r1"]))
         else:
             inst.check("CRC-7 of every command frame", PASS, "%d frame(s)" % len(sh.frames))
-    for bl in sh.blocks:
-        if not bl["crc_ok"]:
-            inst.check("CRC-16 of every data block", FAIL,
-                       "%s block %d: wire $%04X, computed $%04X" % (
-                           bl["kind"], bl["blk"], bl["crc_seen"], bl["crc_expected"]))
-            break
-    else:
-        if sh.blocks:
-            inst.check("CRC-16 of every data block", PASS, "%d block(s)" % len(sh.blocks))
+    elif cut:
+        inst.check("CRC-7 of every command frame", NOT_CHECKED,
+                   "the envelope's start is cut: no command frame can be named")
+    bad = [bl for bl in sh.blocks if not bl["crc_ok"]]
+    if bad:
+        wrong = [bl for bl in bad if not crc16_deliberate(bl, ctx.cap.sid)]
+        shown = (wrong or bad)[0]
+        text = "%s block %d: wire $%04X, computed $%04X" % (
+            shown["kind"], shown["blk"], shown["crc_seen"], shown["crc_expected"])
+        if wrong:
+            inst.check("CRC-16 of every data block", FAIL, text)
+        else:
+            inst.check("CRC-16 of every data block", EXPECTED,
+                       "%s: the correct CRC inverted, and the card's data response $%02X rejected "
+                       "it (CRC error), in a scenario that forces a write CRC error" % (
+                           text, shown["response"]))
+    elif sh.blocks:
+        inst.check("CRC-16 of every data block", PASS, "%d block(s)" % len(sh.blocks))
+    # a transaction that carries a deliberate fault takes a different driver path from the
+    # ordinary one, so it is not pooled with it
+    if any(crc7_deliberate(f) for f in sh.frames):
+        inst.kind += " (deliberate bad CRC-7)"
+    if any(crc16_deliberate(bl, ctx.cap.sid) for bl in sh.blocks):
+        inst.kind += " (forced CRC-16 error)"
     # required clocks after a block (read: after the payload; write: after the response)
     if inst.cmd in (17, 18) and sh.blocks:
         after = len(b) - 1 - sh.blocks[-1]["last"]
@@ -773,7 +924,9 @@ class ResultCtx(object):
         self.result = result
         self.cap = cap
         self.source = cap.ident
-        self.cls = cap.cls
+        # Pair statistics are kept per scenario: a recorder capture's class carries its scenario id,
+        # so transactions of one kind reached by different paths are never pooled.
+        self.cls = "%s %s" % (cap.cls, cap.sid) if cap.kind == "rec" and cap.sid else cap.cls
         self.clk = cap.clk
         self.burst_tol = burst_tol
         c = result.capture
@@ -815,9 +968,17 @@ def cs_high_bursts(ctx):
     nsamples = len(cap.samples)
     for g in groups:
         pitch = median([b - a for a, b in zip(g, g[1:])]) if len(g) > 1 else None
+        release = None
+        if pin_release(cap, g, pitch):
+            release = g[-1]
+            g = g[:-1]
+            pitch = median([b - a for a, b in zip(g, g[1:])]) if len(g) > 1 else None
         pitch_us = None if pitch is None else pitch * sps / float(ctx.clk)
         item = {"source": ctx.source, "clk": ctx.clk, "first_sample": g[0], "clocks": len(g),
                 "bytes": len(g) / 8.0, "pitch_us": pitch_us}
+        if release is not None:
+            item["pin_release_sample"] = release
+        lost = (-len(g)) % 8
         if len(g) == 1 or (pitch_us is not None and pitch_us >= BITBANG_PITCH_US):
             item.update(status=NA, what="bit-banged clocks (the power-up flush); not byte-framed")
         elif len(g) % 8 == 0:
@@ -826,13 +987,39 @@ def cs_high_bursts(ctx):
             item.update(status=PASS, what="%d clocks: the window opened on the burst's first "
                         "rise, so one clock of a whole %d-byte run is outside the capture" % (
                             len(g), (len(g) + 1) // 8))
+        elif ctx.period and g[0] * sps <= SEGMENT_BLIND_SPOT_SYSCLKS and \
+                lost <= -(-SEGMENT_BLIND_SPOT_SYSCLKS // (ctx.period * sps)):
+            item.update(status=NOT_CHECKED, what="%d clocks: the run opens the segment, and the "
+                        "first %d clock(s) of a whole run fall in the recorder's %d-sysclk blind "
+                        "spot at a segment's start" % (len(g), lost, SEGMENT_BLIND_SPOT_SYSCLKS))
         elif ctx.period and nsamples - g[-1] <= 2 * ctx.period:
             item.update(status=NOT_CHECKED, what="%d clocks: the window ended inside the burst"
                         % len(g))
         else:
             item.update(status=FAIL, what="%d clocks is not a whole number of bytes" % len(g))
+        if release is not None:
+            item["what"] += "; a final rise at sample %d is a pin release, not a clock" % release
         out.append(item)
     return out
+
+
+def pin_release(cap, group, pitch):
+    """True when the last rise of a CS-high burst is the SCK pin floating high rather than a
+    clock: its interval from the previous rise is off the burst's pitch by more than the hub-jitter
+    tolerance, and another pin changes state in the same or a neighbouring sample (the pins are
+    released together). A rise that is off pitch with no other pin changing is not excused."""
+    if pitch is None or len(group) < 3:
+        return False
+    sps = cap.sample_sysclks
+    last = group[-1]
+    if abs((last - group[-2]) - pitch) * sps <= HUB_JITTER_SYSCLKS:
+        return False
+    keep = ~(1 << cap.chan.sck)
+    samples = cap.samples
+    for x in range(last - RELEASE_NEIGHBOUR_SAMPLES, last + RELEASE_NEIGHBOUR_SAMPLES + 1):
+        if 0 < x < len(samples) and (samples[x] ^ samples[x - 1]) & keep:
+            return True
+    return False
 
 
 def analyse_result(cap, result, gap_before, seg_index, burst_tol, first_segment):
@@ -846,9 +1033,14 @@ def analyse_result(cap, result, gap_before, seg_index, burst_tol, first_segment)
         shapes.append(sh)
         insts.append(inst)
         prev = txn
+    guard = cap.guard and first_segment
+    if guard and insts and txns[0].envelope.complete and not insts[0].fragment and \
+            insts[0].cmd == 13:
+        # the capture's own guard status check (testCMD13) is a different call path from the
+        # status check the audited call makes, so it is not pooled with it
+        insts[0].kind += " guard"
     # sequence: the CMD13 cycle after a data command, and the CS-high gaps between envelopes
     betweens = []
-    guard = cap.guard and first_segment
     for i in range(len(insts) - 1):
         a, c = insts[i], insts[i + 1]
         ea, ec = txns[i].envelope, txns[i + 1].envelope
@@ -860,6 +1052,8 @@ def analyse_result(cap, result, gap_before, seg_index, burst_tol, first_segment)
             c.covers = max(1, a.blocks)
         bt = Instance()
         bt.source, bt.cls, bt.clk, bt.sps = ctx.source, ctx.cls, ctx.clk, sps
+        bt.tier_cls = cap.cls
+        bt.fragment = a.fragment or c.fragment
         bt.kind = "between: %s → %s" % (a.kind, c.kind)
         bt.cmd = ("between", a.cmd, c.cmd)
         bt.hot = (a.cmd in HOT_COMMANDS or c.cmd in HOT_COMMANDS)
@@ -1078,14 +1272,17 @@ def classify(hi, lo, clk_hi, clk_lo, period_hi=None, period_lo=None):
     return UNCLASSIFIED, detail
 
 
-def explain_spread(stats, clk, owner, name):
+def explain_spread(stats, clk, owner, name, kind=None):
     """Reasons a gap is UNEXPLAINED: a spread across repeats over the hub-jitter tolerance (a
-    card gap may vary by the card tolerance instead), or bytes the shape did not name."""
+    card gap may vary by the card tolerance instead), or bytes the shape did not name. A card-wait
+    span (`kind` "span": the time from the first poll byte to the byte that ends the wait) is the
+    card's by the wire shape, so it is judged against the card tolerance whatever owner two-clock
+    arithmetic gave it, including none at all."""
     reasons = []
     if "unframed" in name:
         reasons.append("it joins bytes the wire shape does not name")
     if stats is not None and stats["n"] > 1:
-        if owner == CARD:
+        if owner == CARD or kind == "span":
             us = stats["spread"] / float(clk)
             if us > CARD_REL_TOL * max(1e-9, abs(stats["median"]) / float(clk)) + CARD_ABS_TOL_US:
                 reasons.append("card gap varies by %.2f us across %d repeats at %d MHz" % (
@@ -1139,9 +1336,15 @@ class Pair(object):
                 owner, detail = UNCLASSIFIED, {"reason": "seen at one clock only (%s MHz)" % hi}
             unexplained = []
             for clk in clks:
-                unexplained += explain_spread(per[clk], clk, owner, name)
+                unexplained += explain_spread(per[clk], clk, owner, name, kinds[name])
+            where = dict(
+                (clk, [{"capture": inst.ident, "scenario": inst.scen, "window": inst.win,
+                        "repeat": inst.rep, "segment": inst.seg, "transaction": inst.index,
+                        "sysclks": inst.obs[name].scalar()}
+                       for inst in self.groups[clk] if name in inst.obs]) for clk in clks)
             self.gaps[name] = {"kind": kinds[name], "per_clock": per, "owner": owner,
-                               "detail": detail, "unexplained": unexplained}
+                               "detail": detail, "unexplained": unexplained,
+                               "instances": where}
 
     def owner(self, name):
         g = self.gaps.get(name)
@@ -1187,6 +1390,7 @@ class Analysis(object):
         self.cs_high = []
         self.bursts = []
         self.instances = []
+        self.fragments = []         # instances kept out of the gap statistics
         self.skipped = []
         self.unmatched = []
         self.not_analysed = []
@@ -1203,6 +1407,14 @@ def analyse(caps, burst_tol=BURST_TOL_SAMPLES):
                                                           burst_tol, first)
             first = False
             for inst in insts + betweens:
+                inst.ident, inst.scen, inst.win, inst.rep, inst.seg = (
+                    cap.ident, cap.sid, cap.win, cap.rep, seg_index)
+                if inst.fragment:
+                    # listed, and checked where it can be, but no gap of it is a statistic
+                    if not inst.kind.startswith("between"):
+                        an.instances.append(inst)
+                        an.fragments.append(inst)
+                    continue
                 key = (inst.cls, inst.kind, inst.speed)
                 pair = an.pairs.get(key)
                 if pair is None:
@@ -1235,10 +1447,11 @@ def tier1_rows(an):
     agg = {}
     for inst in an.instances:
         for c in inst.checks:
-            key = (inst.cls, inst.kind, inst.clk, c["check"])
-            row = agg.setdefault(key, {PASS: 0, FAIL: 0, NOT_CHECKED: 0, NA: 0, "where": []})
+            key = (inst.tier_cls or inst.cls, inst.kind, inst.clk, c["check"])
+            row = agg.setdefault(key, {PASS: 0, FAIL: 0, EXPECTED: 0, NOT_CHECKED: 0, NA: 0,
+                                       "where": []})
             row[c["status"]] += 1
-            if c["status"] in (FAIL, NOT_CHECKED) and len(row["where"]) < 3:
+            if c["status"] in (FAIL, NOT_CHECKED, EXPECTED) and len(row["where"]) < 3:
                 row["where"].append("%s: %s" % (inst.source, c["where"]))
     return agg
 
@@ -1247,6 +1460,10 @@ def tier1_failures(an):
     n = sum(1 for inst in an.instances for c in inst.checks if c["status"] == FAIL)
     n += sum(1 for item in an.cs_high if item["status"] == FAIL)
     return n
+
+
+def tier1_expected(an):
+    return sum(1 for inst in an.instances for c in inst.checks if c["status"] == EXPECTED)
 
 
 def burst_failures(an):
@@ -1465,10 +1682,13 @@ def render(an, inputs, burst_tol):
       "microseconds. MIXED: a positive sysclk term and a positive microsecond term fit the two "
       "medians exactly. UNCLASSIFIED: seen at one clock only, or too short to separate, or no "
       "positive fit; the reason is given. A gap is **UNEXPLAINED** when its spread across "
-      "repeats exceeds the hub-jitter tolerance (a card gap: the card tolerance) or it joins "
-      "bytes the wire shape does not name. Windows of one scenario overlap, so a transaction can "
-      "be counted from more than one window; n is a count of instances, not of independent "
-      "repeats.")
+      "repeats exceeds the hub-jitter tolerance (a card gap, and any card-wait span: the card "
+      "tolerance) or it joins bytes the wire shape does not name. Statistics are kept per "
+      "scenario, so one kind of transaction reached by different paths is never pooled. Every "
+      "window of a scenario is a separate run of its call, with its own guard; n is a count of "
+      "transactions measured, and the JSON lists each one (capture, scenario, window, repeat, "
+      "value). Fragments (no command could be named) are listed and kept out of the gap "
+      "statistics.")
     w("")
 
     # ---- summary
@@ -1478,6 +1698,10 @@ def render(an, inputs, burst_tol):
     w("## 2. Summary")
     w("")
     w("- Tier-1 checks FAILED: **%d**." % t1)
+    w("- Tier-1 checks EXPECTED (a deliberate fault the wire proves was meant): **%d**." %
+      tier1_expected(an))
+    w("- Transactions listed as fragments and kept out of the gap statistics: **%d**." %
+      len(an.fragments))
     w("- Payload bursts with idle inside: **%d** of %d." % (bf, len(an.bursts)))
     w("- UNEXPLAINED gaps: **%d**." % len(un))
     w("- Kinds of transaction: %d; of those on a hot path: %d." % (
@@ -1493,14 +1717,31 @@ def render(an, inputs, burst_tol):
       "assertion) and the sections for the command CRC-7 and the data CRC-16.")
     w("")
     agg = tier1_rows(an)
-    w("| Class | Transaction | MHz | Check | PASS | FAIL | NOT CHECKED | N/A | Where |")
-    w("|---|---|---|---|---|---|---|---|---|")
+    w("A CRC that is wrong on the wire is EXPECTED, and not a FAIL, only where the wire itself "
+      "shows the fault was meant: a CMD%d whose CRC-7 is the correct one with bit 1 inverted and "
+      "whose R1 carries the CRC-error bit; a write block whose CRC-16 is the computed one "
+      "inverted, whose data response is a CRC rejection, in a scenario the table says forces a "
+      "write CRC error (%s). Any other wrong CRC is a FAIL." % (
+          CRC_PROBE_COMMAND, ", ".join(FORCED_WRITE_CRC_SCENARIOS)))
+    w("")
+    w("| Class | Transaction | MHz | Check | PASS | FAIL | EXPECTED | NOT CHECKED | N/A | Where |")
+    w("|---|---|---|---|---|---|---|---|---|---|")
     for key in sorted(agg):
         r = agg[key]
-        w("| %s | %s | %s | %s | %d | %d | %d | %d | %s |" % (
-            key[0], key[1], key[2], key[3], r[PASS], r[FAIL], r[NOT_CHECKED], r[NA],
+        w("| %s | %s | %s | %s | %d | %d | %d | %d | %d | %s |" % (
+            key[0], key[1], key[2], key[3], r[PASS], r[FAIL], r[EXPECTED], r[NOT_CHECKED], r[NA],
             "; ".join(r["where"]) if r["where"] else ""))
     w("")
+    if an.fragments:
+        w("**Fragments** (kept out of the gap statistics; the checks that can run on them are in "
+          "the table above):")
+        w("")
+        w("| Capture | Scenario | Window | MHz | Bytes | Why |")
+        w("|---|---|---|---|---|---|")
+        for f in an.fragments:
+            w("| %s | %s | %s | %s | %d | %s |" % (f.ident, f.scen, f.win, f.clk, f.nbytes,
+                                                 f.fragment_reason))
+        w("")
     w("**Clocks with CS high** (whole bytes expected; the flush is bit-banged and not byte-framed):")
     w("")
     w("| Capture | MHz | First sample | Clocks | Result | Note |")
@@ -1710,7 +1951,8 @@ def as_json(an, inputs, burst_tol):
             entry["gaps"].append({
                 "gap": name, "type": g["kind"], "owner": g["owner"],
                 "per_clock": dict((str(c), g["per_clock"][c]) for c in pair.clocks()),
-                "detail": json_safe(g["detail"]), "unexplained": g["unexplained"]})
+                "detail": json_safe(g["detail"]), "unexplained": g["unexplained"],
+                "instances": dict((str(c), v) for c, v in g["instances"].items())})
         gaps.append(entry)
     return {
         "inputs": inputs,
@@ -1721,13 +1963,19 @@ def as_json(an, inputs, burst_tol):
                        "burst_gap_us": BURST_GAP_US, "bitbang_pitch_us": BITBANG_PITCH_US},
         "captures": [c.meta() for c in an.caps],
         "skipped": an.skipped, "unmatched": an.unmatched, "not_analysed": an.not_analysed,
+        "fragments": [{"capture": f.ident, "scenario": f.scen, "window": f.win, "repeat": f.rep,
+                       "segment": f.seg, "transaction": f.index, "clock_mhz": f.clk,
+                       "bytes": f.nbytes, "why": f.fragment_reason} for f in an.fragments],
         "summary": {"tier1_failures": tier1_failures(an),
+                    "tier1_expected": tier1_expected(an),
+                    "fragments": len(an.fragments),
                     "burst_failures": burst_failures(an),
                     "unexplained": len(unexplained_rows(an))},
         "timelines": gaps,
         "throughput": throughput_rows(an),
         "tier1": [{"class": k[0], "kind": k[1], "clock_mhz": k[2], "check": k[3],
-                   "pass": v[PASS], "fail": v[FAIL], "not_checked": v[NOT_CHECKED],
+                   "pass": v[PASS], "fail": v[FAIL], "expected": v[EXPECTED],
+                   "not_checked": v[NOT_CHECKED],
                    "n_a": v[NA], "where": v["where"]} for k, v in sorted(tier1_rows(an).items())],
         "cs_high": an.cs_high, "bursts": an.bursts,
         "tier2": hot_rank(an), "tier3": hidden_rank(an), "tier4": cold_rows(an),

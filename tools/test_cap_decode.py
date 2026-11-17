@@ -312,6 +312,108 @@ def _run():
           str([str(f) for t in result.transactions for f in t.failures]
               + [n for t in result.transactions for n in getattr(t, "notes", [])]))
 
+    # --- a command is not conjured from the tail of a cut envelope ----------
+    # When the recorder overwrote the front of an envelope, the first byte that is not $FF is
+    # wherever the surviving ring begins: inside a write's data block, say, where one byte in
+    # four has bits 7:6 = %01. That is not a command. Cut a write at every eighth clock through
+    # its block: without the overwritten-bytes evidence the old reading stands (a command with
+    # a bad CRC-7 appears), and with it no cut yields a command that fails its CRC-7.
+    wsck = write_cap.ledger["sck_rises"]
+    bad_lenient = bad_strict = 0
+    for k in range(100, len(wsck) - 200, 8):
+        start = wsck[k] - 3
+        for extra, tally in (({}, "lenient"), ({"rec_valid_from_sample": "50"}, "strict")):
+            header = dict(write_cap.header, samples=str(len(write_cap.samples) - start), **extra)
+            cut = decode.Capture("cut", header, write_cap.samples[start:])
+            for t in decode.decode(cut).transactions:
+                if t.command is not None and not t.phase("command").detail["crc7_ok"]:
+                    if tally == "lenient":
+                        bad_lenient += 1
+                    else:
+                        bad_strict += 1
+    check("a cut with no overwrite evidence keeps the old reading (a bad-CRC command appears)",
+          bad_lenient > 0, str(bad_lenient))
+    check("a cut with overwritten bytes never yields a command that fails its CRC-7",
+          bad_strict == 0, str(bad_strict))
+    start = write_cap.ledger["cs_fall"] + 1
+    header = dict(write_cap.header, samples=str(len(write_cap.samples) - start),
+                  rec_valid_from_sample="50")
+    cut = decode.decode(decode.Capture("cut", header, write_cap.samples[start:]))
+    check("a whole command with a valid CRC-7 after a cut is still decoded",
+          cut.transactions and cut.transactions[0].command == 24
+          and cut.transactions[0].phase("command").detail["crc7_ok"], str(cut.transactions))
+    result = decode.decode(decode.Capture("cut", dict(write_cap.header,
+                                                      samples=str(len(write_cap.samples))),
+                                          write_cap.samples))
+    check("an envelope that is not cut is unaffected",
+          result.ok and result.write_transactions()[0].command == 24)
+    driver_like = synth.synth_write(synth.Config(command=synth.CMD24_WRITE_SINGLE,
+                                                 command_crc=0x87))
+    start = driver_like.ledger["cs_fall"]
+    header = dict(driver_like.header, samples=str(len(driver_like.samples) - start))
+    result = decode.decode(decode.Capture("atfall", header, driver_like.samples[start:]))
+    check("an envelope armed at the CS fall (nothing overwritten) still reports a bad CRC-7",
+          result.transactions and result.transactions[0].command == 24
+          and result.transactions[0].phase("command").detail["crc7_ok"] is False)
+
+    # --- a CS rise that closes an envelope the previous capture left open --
+    # The driver holds CS low with SCK silent after a register block, longer than the
+    # recorder's quiet period, so the recorder closes the segment inside the hold and the CS
+    # rise opens a segment of its own: CS high, nothing moving, no SCK edge at all.
+    idle = read_cap.samples[-1]
+    tail = bytes([idle]) * 300
+    tail_header = dict(read_cap.header, samples=str(len(tail)))
+    tail_cap = decode.Capture("tail", tail_header, tail)
+    try:
+        decode.decode(tail_cap)
+        refused_alone = False
+    except decode.DecodeError as exc:
+        refused_alone = "never rises" in str(exc)
+    check("a zero-SCK capture is refused when nothing says an envelope was left open",
+          refused_alone)
+    result = decode.decode(tail_cap, follows_open_envelope=True)
+    check("a zero-SCK capture after an open envelope is its close, not a decode failure",
+          result.cs_close_tail and result.cs_close_rise_sample == 0 and result.ok
+          and not result.transactions, str(result.notes))
+    chan = tail_cap.chan
+    low_then_rise = bytes([idle & ~(1 << chan.cs)]) * 100 + tail
+    result = decode.decode(decode.Capture("tail", dict(tail_header, samples=str(len(low_then_rise))),
+                                          low_then_rise), follows_open_envelope=True)
+    check("the CS rise inside a tail is located by its sample",
+          result.cs_close_tail and result.cs_close_rise_sample == 100)
+
+    def tail_variant(name, mutate):
+        samples = bytearray(tail)
+        mutate(samples)
+        cap = decode.Capture(name, dict(tail_header), bytes(samples))
+        try:
+            decode.decode(cap, follows_open_envelope=True)
+        except decode.DecodeError:
+            return True
+        return False
+
+    def cs_falls(s):
+        for i in range(100, 200):
+            s[i] &= ~(1 << chan.cs)
+
+    def mosi_moves(s):
+        s[50] ^= 1 << chan.mosi
+
+    def miso_moves(s):
+        s[50] ^= 1 << chan.miso
+
+    def cs_ends_low(s):
+        s[-1] &= ~(1 << chan.cs)
+
+    check("a zero-SCK capture where CS falls is still refused even after an open envelope",
+          tail_variant("cs_fall", cs_falls))
+    check("a zero-SCK capture with MOSI activity is still refused",
+          tail_variant("mosi", mosi_moves))
+    check("a zero-SCK capture with MISO activity is still refused",
+          tail_variant("miso", miso_moves))
+    check("a zero-SCK capture that ends with CS low is still refused",
+          tail_variant("cs_low", cs_ends_low))
+
     # --- the events payload expands to exactly the samples it came from ----
     # *** THE ONE PROPERTY THE WHOLE PAYLOAD RESTS ON. *** An events capture is the
     # instrument's reduced transition list rather than the sample stream, and every

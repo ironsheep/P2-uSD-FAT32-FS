@@ -244,6 +244,53 @@ def _run(tmp):
     check("another cog's row inside a block is not taken into it",
           not dumps[rec.HEAD_RING].holes() and not dumps[rec.HEAD_RING].disorder)
 
+    # --- CS held low past the quiet period: the CS rise is a segment of its own ------
+    cs_bit = LAYOUT.bits["CS"]
+    last_rise = max(i for i in range(1, len(read.samples))
+                    if (read.samples[i] >> cs_bit) & 1 and not (read.samples[i - 1] >> cs_bit) & 1)
+    open_samples = read.samples[:last_rise]             # ends with CS low: an open envelope
+    idle = bytes([read.samples[-1]]) * 200              # CS high, nothing moving, no SCK edge
+    model = RecorderModel()
+    model.burst(open_samples, gap=5_000)
+    model.burst(idle, gap=17_000)
+    dumps, meta, segs, frontier = run(model)
+    s0, s1 = segs[0], segs[1]
+    check("the segment before a CS-only tail ends with CS still low",
+          s0.decoded is not None and s0.decoded.transactions[-1].envelope.cs_rise is None)
+    check("a CS-only segment after an open envelope decodes as that envelope's close",
+          s1.decode_error is None and s1.decoded is not None and s1.decoded.cs_close_tail
+          and not s1.decoded.transactions, str(s1.decode_error))
+    check("the CS-low hold is the previous last edge to the CS rise, in sysclks",
+          s1.decoded is not None and s1.decoded.cs_hold_sysclks == 17_000 + model.quiet
+          == s1.gap_before, str(s1.decoded and s1.decoded.cs_hold_sysclks))
+    text = io.StringIO()
+    rec.report(meta, segs, dumps, stream=text)
+    check("the report names the close and its hold",
+          "closing the previous segment's open envelope" in text.getvalue(), text.getvalue()[-300:])
+
+    model = RecorderModel()
+    model.burst(read.samples, gap=5_000)                # envelope closed: nothing left open
+    model.burst(idle, gap=17_000)
+    dumps, meta, segs, frontier = run(model)
+    check("a zero-SCK segment after a CLOSED envelope is still refused",
+          segs[1].decoded is None and "never rises" in (segs[1].decode_error or ""),
+          str(segs[1].decode_error))
+
+    model = RecorderModel()
+    model.burst(idle, gap=5_000)                        # no segment before it at all
+    dumps, meta, segs, frontier = run(model)
+    check("a zero-SCK segment with no segment before it is refused",
+          segs[0].decoded is None and "never rises" in (segs[0].decode_error or ""))
+
+    moving = bytearray(idle)
+    moving[50] ^= 1 << LAYOUT.bits["MOSI"]
+    model = RecorderModel()
+    model.burst(open_samples, gap=5_000)
+    model.burst(bytes(moving), gap=17_000)
+    dumps, meta, segs, frontier = run(model)
+    check("a zero-SCK segment with MOSI activity after an open envelope is still refused",
+          segs[1].decoded is None and segs[1].decode_error is not None)
+
     # --- the ring wraps: old segments are overwritten -------------------------
     model = RecorderModel(ring_blocks=1024, seg_max=64)
     for k in range(9):

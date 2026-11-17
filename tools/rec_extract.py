@@ -428,8 +428,24 @@ def layout_for(meta):
     raise RecError("the mode word selects base P%d, for which no channel map is known" % base)
 
 
+def _ends_open(seg):
+    """Did this segment decode and end with a CS envelope still low?"""
+    if seg is None or seg.decoded is None or not seg.decoded.transactions:
+        return False
+    return seg.decoded.transactions[-1].envelope.cs_rise is None
+
+
 def decode_segments(meta, segs, layout, out_dir=None, stem="rec"):
+    """Decode every segment that has samples. A segment carrying no SCK edge is refused, as
+    cap_decode refuses it, unless the segment right before it ended with CS still low: the
+    driver holds CS low with SCK silent after a register block for longer than the recorder's
+    quiet period, so the recorder closes the segment inside the hold and the CS rise that ends
+    it opens a segment of its own. That segment is the envelope's close; its decode result
+    carries cs_close_tail and cs_hold_sysclks, the time from the previous segment's last edge
+    to the CS rise."""
+    prev = None
     for seg in segs:
+        previous, prev = prev, seg
         if seg.samples is None:
             continue
         header = segment_header(meta, seg, layout)
@@ -441,10 +457,16 @@ def decode_segments(meta, segs, layout, out_dir=None, stem="rec"):
                 handle.write(b"\n")
                 handle.write(seg.samples)
         capture = cap_decode.Capture("segment %d" % seg.index, header, seg.samples)
+        follows_open = (previous is not None and previous.index == seg.index - 1
+                        and _ends_open(previous))
         try:
-            seg.decoded = cap_decode.decode(capture)
+            seg.decoded = cap_decode.decode(capture, follows_open_envelope=follows_open)
         except cap_decode.DecodeError as exc:
             seg.decode_error = str(exc)
+            continue
+        if seg.decoded.cs_close_tail and seg.gap_before is not None:
+            seg.decoded.cs_hold_sysclks = (
+                seg.gap_before + seg.decoded.cs_close_rise_sample * capture.sample_sysclks)
 
 
 def _us(sysclks, meta):
@@ -533,6 +555,12 @@ def report(meta, segs, dumps, show_bytes=False, stream=None):
             print("         not decoded: %s" % seg.decode_error, file=stream)
             continue
         result = seg.decoded
+        if result.cs_close_tail:
+            hold = ("" if result.cs_hold_sysclks is None
+                    else ", CS held low %.3f us from the previous segment's last edge"
+                    % _us(result.cs_hold_sysclks, meta))
+            print("         CS rise closing the previous segment's open envelope%s" % hold,
+                  file=stream)
         for run in result.deselected_runs:
             print("         deselected clocks: %d" % len(run), file=stream)
         for txn in result.transactions:
@@ -562,6 +590,10 @@ def as_json(meta, segs):
                 item["decode_error"] = seg.decode_error
             elif seg.decoded is not None:
                 item["transactions"] = [t.as_dict() for t in seg.decoded.transactions]
+                if seg.decoded.cs_close_tail:
+                    item["cs_close_tail"] = {
+                        "rise_sample": seg.decoded.cs_close_rise_sample,
+                        "cs_hold_sysclks": seg.decoded.cs_hold_sysclks}
         out["segments"].append(item)
     return out
 

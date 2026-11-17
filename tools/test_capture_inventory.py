@@ -187,6 +187,49 @@ def _run(tmp):
     check("poll repeats of CMD55 and CMD0 collapse and other repeats do not",
           ci.collapse([55, 55, 0, 0, 17, 17]) == [55, 0, 17, 17])
 
+    # A watcher window's commands are the target segment's onward, not the whole ring's: at
+    # 250 MHz the ring also holds the tail of an earlier segment (a CMD12 quiesce).
+    class _Txn(object):
+        def __init__(self, command):
+            self.command = command
+
+    class _Seg(object):
+        def __init__(self, index, commands, decoded=True):
+            self.index = index
+            self.decoded = (type("R", (), {"transactions": [_Txn(c) for c in commands]})()
+                            if decoded else None)
+
+    ring = [_Seg(3, [12]), _Seg(4, [0, 8, 55]), _Seg(5, [None, 58]), _Seg(6, [], decoded=False)]
+    check("commands_of reads the whole ring for a FULL or caller window (w_target -1)",
+          ci.commands_of(ring) == [12, 0, 8, 55, 58] and ci.commands_of(ring, -1) == [12, 0, 8, 55, 58])
+    check("commands_of for a watcher window starts at the target segment",
+          ci.commands_of(ring, 4) == [0, 8, 55, 58] and ci.commands_of(ring, 5) == [58])
+    check("a CMD12 tail before the NEXT1 target no longer breaks the init prefix check",
+          ci.is_prefix(ci.collapse(ci.commands_of(ring, 4)), [0, 8, 55, 58])
+          and not ci.is_prefix(ci.collapse(ci.commands_of(ring)), [0, 8, 55, 58]))
+
+    class _Span(object):
+        def __init__(self, start_ct, last_ct):
+            self.start_ct = start_ct
+            self.last_ct = last_ct
+
+    lbl = {"clk": "320_000_000"}
+    caller = {"frozen_by": "caller"}
+    short_seg = [_Span(0, 5_685 * 320)]                 # a final init segment of 5,685 us at 320 MHz
+    long_seg = [_Span(0, 6_603 * 320)]
+    wrap_seg = [_Span(0xFFFF_FF00, (0xFFFF_FF00 + 5_685 * 320) & 0xFFFFFFFF)]
+    check("a long window whose segment closed before its position is NOT RUN BY DESIGN, with the span",
+          (ci.window_outlives_segment("L6200", lbl, short_seg, caller) or "").startswith(
+              "window L6200: the segment it watches lasted 5685 us"))
+    check("the same window over a segment that outlived its position stays a failed watcher",
+          ci.window_outlives_segment("L6200", lbl, long_seg, caller) is None)
+    check("the span is taken modulo 2^32, across a CT wrap",
+          ci.window_outlives_segment("L6200", lbl, wrap_seg, caller) is not None)
+    check("a HEAD/MID window or a watcher freeze is never excused",
+          ci.window_outlives_segment("HEAD", lbl, short_seg, caller) is None
+          and ci.window_outlives_segment("L6200", lbl, short_seg, {"frozen_by": "watcher"}) is None
+          and ci.window_outlives_segment("L6200", lbl, [], caller) is None)
+
     real = ci.DEFAULT_TABLE
     if os.path.exists(real):
         table = ci.parse_scenarios(real)
@@ -195,10 +238,10 @@ def _run(tmp):
         for r in rows:
             if r.kind == "rec":
                 by_arm[r.arm] = by_arm.get(r.arm, 0) + 1
-        check("the real table expands to the run table's capture counts, A 46 B 46 C 42 D 26",
+        check("the real table expands to the run table's capture counts, A 46 B 46 C 46 D 26",
               (by_arm.get("A"), by_arm.get("B"), by_arm.get("C"), by_arm.get("D"))
-              == (46, 46, 42, 26), str(by_arm))
-        check("and C plus its extra paths to 52", by_arm.get("C", 0) + by_arm.get("C+", 0) == 52,
+              == (46, 46, 46, 26), str(by_arm))
+        check("and C plus its extra paths to 56", by_arm.get("C", 0) + by_arm.get("C+", 0) == 56,
               str(by_arm))
         check("the run table and the rows agree", not ci.check_counts(table, rows),
               str(ci.check_counts(table, rows)))
@@ -328,7 +371,7 @@ def _run(tmp):
     check("a missing input is a usage error, exit 2", code == 2)
 
     # --- one-shot rows -------------------------------------------------------------
-    read_tok = "EXPORT_CAP+NEIGHBOUR_56+PATTERN_LBA"
+    read_tok = "EXPORT_CAP+NEIGHBOUR_56+PROBE_STAMPED"
     write_tok = "EXPORT_CAP+NEIGHBOUR_56+WRITE_CAPTURE+PATTERN_LBA"
     shots = [
         write_log(tmp, "o1.log", oneshot_lines("read", read_tok)),

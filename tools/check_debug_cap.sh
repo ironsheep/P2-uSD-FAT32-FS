@@ -475,7 +475,10 @@ else
         "-D EXPORT_CAP -D WRITE_CAPTURE -D PATTERN_LBA -D ARM_AT_BUSY_RELEASE -D MINIMAL" \
         "-D ARM_AT_INIT_CLOCKS" "-D ARM_AT_INIT_CLOCKS -D EXPORT_CAP" \
         "-D WRITE_CAPTURE -D PATTERN_LBA -D WRITE_STALL" \
-        "-D NEIGHBOUR_56 -D EXPORT_CAP -D WRITE_CAPTURE -D PATTERN_LBA -D WRITE_STALL"
+        "-D NEIGHBOUR_56 -D EXPORT_CAP -D WRITE_CAPTURE -D PATTERN_LBA -D WRITE_STALL" \
+        "-D NEIGHBOUR_56 -D EXPORT_CAP -D PATTERN_LBA" \
+        "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_STAMPED" \
+        "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_STAMPED -D FSPI_HS"
     # The two wire-view probes: each has a no-write dry-run arm that the bench runs first, so a
     # mute dry run would end a visit before any measurement.
     check_file diagnostic-tests/SD_write_after_resend_probe.spin2 "" "-D RESEND_DRY_RUN"
