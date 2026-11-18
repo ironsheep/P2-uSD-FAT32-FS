@@ -277,6 +277,44 @@
 ''                      WRITES (the pattern, then the stalled block, which a card checking write
 ''                      CRC refuses). G1 has no answer and G5 is N/A on it: the window is not on
 ''                      the CS fall. It reports the decoded teardown on its own line.
+''   -D STOP_FLUSH      Requires -D WRITE_STALL. Changes what the stalled write does after the
+''                      card refused the block: before the call it arms the driver's
+''                      setTestCmd25StopVariant(1, STOP_FLUSH_BYTES), so the teardown sends the
+''                      $FD and its stuff byte and then clocks STOP_FLUSH_BYTES (16) bytes of $FF
+''                      with CS still low, before the busy wait and the CMD13. The window is
+''                      WRITE_STALL's, so the capture holds the $FD, the flush bytes and the CMD13.
+''                      After the call ONE transcript line gives the stop the driver reports, the
+''                      path it stopped on, the data response, the last CMD13 error, and the
+''                      MISO bytes of the flush in hex. *** THE BUILD STILL WRITES. ***
+''   -D STOP_CMD12      Requires -D WRITE_STALL. As STOP_FLUSH, with variant 2: the teardown sends
+''                      CMD12 (sendStopTransmission()) in place of the $FD and its stuff byte.
+''                      The same window and the same line, which then also carries CMD12's R1 and
+''                      outcome. Exclusive with STOP_FLUSH: one stop per run.
+''   -D INIT_AFTER_STALL
+''                      Requires -D WRITE_STALL. Moves the capture from the stalled write to the
+''                      INIT THAT FOLLOWS IT. The stalled write runs first and is NOT captured
+''                      (STOP_FLUSH or STOP_CMD12 may be combined with it, and then the init
+''                      follows that stop); its line is printed, the raw session is ended with
+''                      sd.unmount() -- which sends the card nothing -- and the captured call is
+''                      initCardOnly(), which runs initCard() on the card the stall left. The
+''                      driver is NOT stopped: sd.stop() would end the debug channel (see the
+''                      note at the export), and unmount() in raw mode returns the driver to no
+''                      mode with the worker still running, so the next initCardOnly()
+''                      initialises the card for real.
+''                      *** THE WINDOW OPENS ON THE SECOND CS FALL OF THE INIT, WHICH IS THE FIRST
+''                      CMD0. *** initCard() sends the recovery flush and the ten dummy bytes with
+''                      CS high, then cmd(CMD12), whose CS fall is the first fall, then up to five
+''                      cmd(CMD0), the first of which is the second fall: cmd() raises CS after
+''                      both, so each is one fall. The monitor therefore counts two falls and
+''                      adds no delay (isp_bus_monitor.spin2, INIT_AFTER_STALL). The window opens
+''                      with the preselect byte, then the six frame bytes, then the R1 poll. At the
+''                      400 kHz init clock a byte is 8 * 2 * INIT_HP sysclks, so 229_376 samples
+''                      hold INIT_WINDOW_BYTES of them (35 at 320 MHz); the CMD0 frame and 16 poll
+''                      bytes need INIT_NEED_BYTES (23), and declareBuild() states both. *** A CARD
+''                      THAT ANSWERS AT ONCE ENDS ITS POLL AT THE R1 AND CS RISES, so only a card
+''                      that does not answer holds 16 poll bytes. *** One transcript line gives
+''                      initCardOnly()'s return and ERROR(); the decode line gives where the CMD0
+''                      frame lies, the MISO bytes during it and the poll bytes after it.
 ''   -D NEIGHBOUR_56    the NEAREST-NEIGHBOUR layout: capture at base 56 (P56..P63) through
 ''                      three monitors the capture cog configures -- P56 <- MOSI P59 (rel +3),
 ''                      P57 <- MISO P58 (rel +1), P63 <- SCK P61 (rel -2) -- plus CS read
@@ -377,6 +415,11 @@
 ''     ARM_AT_BUSY_RELEASE,           expiry bound. A second placement flag, or an ordinal that
 ''     ARM_AT_BURST, ARM_CS2 or       moves which fall the delay is counted from, would leave
 ''     ARM_CS3                        the build not saying where the window goes.
+''     STOP_FLUSH, STOP_CMD12 or      each arms a driver hook that exists only in the WRITE_STALL
+''     INIT_AFTER_STALL without       build, and INIT_AFTER_STALL is the init that follows that
+''     WRITE_STALL                    build's stalled write. Without it the flag arms nothing.
+''     STOP_FLUSH + STOP_CMD12        two different stops for the one refused block; the hook holds
+''                                    one variant, and the later arming would replace the first.
 ''     CERT_EXPORT + any measuring    the certification limb fills capBuf FROM ARITHMETIC so
 ''     arm                            the host can compare against content known BY
 ''                                    CONSTRUCTION. A build that also captured would overwrite
@@ -679,6 +722,50 @@
 #ifdef ARM_CS3
 #error "WRITE_STALL and ARM_CS3 are mutually exclusive: the expiry bound is counted from the CMD25's CS fall, which is the FIRST."
 #endif
+#endif
+
+' *** THE STOP AND INIT FLAGS RIDE ON WRITE_STALL, AND ONLY ONE STOP RIDES AT A TIME. *** The stop
+' variants are driver test hooks and the init capture follows the stalled write, so each exists
+' only in the build WRITE_STALL makes; asked for without it the flag arms nothing and the run
+' would still claim it. The two stop variants are two answers to one refused block. Combining
+' INIT_AFTER_STALL with a stop variant is allowed: the init then follows that stop. Every guard
+' below is reachable from a real build command.
+#ifdef STOP_FLUSH
+#ifndef WRITE_STALL
+#error "STOP_FLUSH needs WRITE_STALL: the flush follows the stop of a stalled write's refused block, and the driver hook that sends it is compiled in only by the WRITE_STALL build."
+#endif
+#endif
+#ifdef STOP_CMD12
+#ifndef WRITE_STALL
+#error "STOP_CMD12 needs WRITE_STALL: the CMD12 replaces the stop of a stalled write's refused block, and the driver hook that sends it is compiled in only by the WRITE_STALL build."
+#endif
+#endif
+#ifdef STOP_FLUSH
+#ifdef STOP_CMD12
+#error "STOP_FLUSH and STOP_CMD12 are mutually exclusive: they are two different stops for the one refused block, and the driver holds one variant at a time. Build them as separate runs."
+#endif
+#endif
+#ifdef INIT_AFTER_STALL
+#ifndef WRITE_STALL
+#error "INIT_AFTER_STALL needs WRITE_STALL: the init it captures is the one that follows a stalled write, and without the stall there is nothing for the card to have been left by."
+#endif
+#endif
+
+' STOP_VARIANT: a stop variant is armed, whichever one. Derived here, after the guards have
+' held that at most one is, so the code that arms and reports the variant tests one name.
+#ifdef STOP_FLUSH
+#define STOP_VARIANT
+#endif
+#ifdef STOP_CMD12
+#define STOP_VARIANT
+#endif
+' STOP_REPORT: the stalled write's stop is reported on its own line -- when a variant is armed,
+' and when the init after the stall follows an unaltered stop.
+#ifdef STOP_VARIANT
+#define STOP_REPORT
+#endif
+#ifdef INIT_AFTER_STALL
+#define STOP_REPORT
 #endif
 
 ' *** THE CERTIFICATION LIMB IS EXCLUSIVE WITH EVERY MEASURING ARM, AND THE REASON IS WHAT
@@ -1688,6 +1775,16 @@ CON ' ---- Capture control block, shared with the capture cog ----
     ' and below 400_000 at any sysclk that is not a multiple of 800 kHz. It is the .cap header's spi= field, and a header that carried the request instead
     ' of the result would disagree with the cell the same file reports two lines above it.
     INIT_SPI_ACTUAL_HZ = _CLKFREQ / (INIT_HP * 2)
+    ' -D INIT_AFTER_STALL: what the 229_376-sample window holds of the first CMD0's transaction.
+    ' A byte is 8 bit cells. The window opens on the CS fall, so it starts with the preselect
+    ' byte cmd() clocks after the fall, then the six bytes of the frame (opcode, four argument
+    ' bytes, CRC), then the R1 poll. Computed from the same predicted hp as INIT_CELL; the arm
+    ' states both numbers.
+    INIT_BYTE_SAMPLES  = INIT_CELL * 8
+    INIT_WINDOW_BYTES  = CAP_BUF_BYTES / INIT_BYTE_SAMPLES
+    INIT_POLL_WANTED   = 16                     ' poll bytes the arm wants in the window after the frame
+    INIT_NEED_BYTES    = 1 + 6 + INIT_POLL_WANTED   ' preselect, frame, poll
+    STOP_FLUSH_BYTES   = 16                     ' -D STOP_FLUSH: bytes of $FF clocked after the $FD and its stuff byte
     ' Mirrors the driver's INIT_DUMMY_BYTES. A mirrored constant can drift, so it is used ONLY
     ' to state an expectation in the report -- nothing arms, triggers or refuses on it.
     INIT_DUMMY_BYTES   = 10
@@ -2460,6 +2557,18 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
         return
     mark(MK_PATTERN_OK)
 
+#ifdef INIT_AFTER_STALL
+    ' *** THE STALLED WRITE RUNS HERE, UNCAPTURED, AND THE CAPTURED CALL IS THE INIT AFTER IT. ***
+    ' The window belongs to the init, so the write that leaves the card in whatever state it
+    ' leaves is done first, with no capture cog in existence. stalledWriteForInit() arms the
+    ' hooks, runs the write and prints its line. unmount() in raw mode ends the raw session
+    ' without sending the card anything (no volume is mounted, so it writes no sector) and
+    ' returns the driver to no mode with its worker still running; the initCardOnly() below
+    ' then initialises the card for real. sd.stop() is not used: it ends the debug channel.
+    stalledWriteForInit()
+    sd.unmount()
+#endif
+
 #ifdef OBSERVER_ARM
     ' *** THE STANDING OBSERVER GATE BRINGS UP HERE, BEFORE THE WINDOW IS ARMED. *** No bus
     ' access happens in startObservers() -- every counter resets to zero at bring-up -- so
@@ -2469,11 +2578,17 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
 #endif
 
 #ifdef WRITE_STALL
+#ifndef INIT_AFTER_STALL
     ' *** ARMED HERE, BEFORE THE CAPTURE COG EXISTS. *** The hook is a flag the next streamer
     ' burst consumes, and nothing between here and the captured write runs a burst -- arming
     ' the capture touches no bus -- so setting it outside the trigger-to-transaction interval
-    ' leaves that interval what it is on every other arm.
+    ' leaves that interval what it is on every other arm. The stop variant, when one is asked
+    ' for, is armed with it and is consumed by the teardown of the same write.
+#ifdef STOP_VARIANT
+    armStopVariant()
+#endif
     sd.setTestForceStreamerStall()
+#endif
 #endif
 
     ' ---- capture around one ordinary driver transaction ---------------------------------
@@ -2489,7 +2604,12 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     mark(MK_TRIGGERED)
 
     rdT0 := GETCT()
-#ifdef WRITE_STALL
+#ifdef INIT_AFTER_STALL
+    ' The init after the stalled write. Its return and ERROR() are the first thing the
+    ' transcript says about it, and a negative return is the case this arm exists to see:
+    ' the capture is exported on it as on a success.
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+#elseifdef WRITE_STALL
     ' ONE sector through CMD25: the first block's burst is the one that stalls, and the run
     ' stops there, so a longer run would add nothing but a larger buffer.
     status := sd.writeSectorsRaw(PROBE_SECTOR, 1, @secBuf)
@@ -2503,6 +2623,12 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
 
     capOk := waitCapture(CAP_WAIT_MS)
     mark(MK_CAP_DONE)
+#ifdef INIT_AFTER_STALL
+    reportInitAfterStall(status)
+#elseifdef STOP_VARIANT
+    ' After the window has closed: nothing is printed while the captured write is in flight.
+    reportStopVariant(status)
+#endif
 #ifdef OBSERVER_ARM
     ' *** THE WINDOW IS CLOSED, SO THIS IS THE FIRST SAFE POINT TO READ THE COUNTERS. ***
     ' Must precede WRITE_CAPTURE's post-window read-back sd.readSectorRaw() below, or that
@@ -2669,6 +2795,84 @@ PRI mark(stage)
     debug("  [mark] ", udec_(stage))
 
 
+#ifdef STOP_VARIANT
+PRI armStopVariant()
+' Arm the driver's one-shot choice of how the next refused multi-block write block is stopped:
+' -D STOP_FLUSH sends the $FD and its stuff byte and then STOP_FLUSH_BYTES bytes of $FF with CS
+' still low, -D STOP_CMD12 sends CMD12 in place of both. The stalled write's teardown consumes
+' it. The call touches no bus.
+
+#ifdef STOP_FLUSH
+    sd.setTestCmd25StopVariant(1, STOP_FLUSH_BYTES)
+#else
+    sd.setTestCmd25StopVariant(2, 0)
+#endif
+#endif
+
+
+#ifdef STOP_REPORT
+PRI reportStopVariant(writeStatus) | stopRep[2], flush[8], sent, path, dresp, cmd12r1, cmd12res, flen, c13
+' What the stalled write's stop left, as ONE transcript line, read straight after the call. The
+' values come from the driver's test-hook report, which exists in a build that carries neither
+' SD_INCLUDE_DEBUG nor SD_INCLUDE_HEALTH: this file exports neither, so that the teardown it
+' measures carries no more driver statements than the hooks alone put there.
+'
+' sent is the stop the driver took (0 none, 1 the $FD, 2 CMD12), path where the write stopped
+' (10 when an expired burst's block was refused, 11 when it was accepted), dresp the data response of the block,
+' the CMD12 R1 and outcome are those of the last CMD12 and mean something only when sent is 2,
+' c13 is the last non-zero CMD13 result ($0000 = none), and flush is the MISO bytes the
+' variant-1 flush received, in order. The flush is empty unless -D STOP_FLUSH ran.
+'
+' @param writeStatus - What the stalled write returned
+' @local stopRep - The driver's eight-byte stop report
+' @local flush - The flush bytes the driver kept (up to 32, in 8 longs)
+' @local sent - The stop the driver took
+' @local path - The path the write stopped on
+' @local dresp - The data response of the refused block ($FF = none came)
+' @local cmd12r1 - The R1 of the last CMD12
+' @local cmd12res - The outcome of the last CMD12
+' @local flen - Flush bytes received
+' @local c13 - The last non-zero CMD13 result
+
+    sd.getTestStopReport(@stopRep)
+    sent := byte[@stopRep][0]
+    path := byte[@stopRep][1]
+    dresp := byte[@stopRep][2]
+    cmd12r1 := byte[@stopRep][3]
+    cmd12res := byte[@stopRep][4]
+    c13 := (byte[@stopRep][6] << 8) | byte[@stopRep][7]
+    bytefill(@flush, $FF, 32)
+    flen := sd.getTestStopFlushCapture(@flush, 32)                              '  the same count as stopRep[5]; the bytes are what this adds
+    debug("  stalled write returned ", sdec_(writeStatus), ": stop sent ", udec_(sent), "  path ", udec_(path), "  data response ", uhex_byte_(dresp), "  last CMD13 error ", uhex_word_(c13), "  CMD12 R1 ", uhex_byte_(cmd12r1), " result ", udec_(cmd12res), "  flush ", udec_(flen), " bytes ", uhex_byte_array_(@flush, flen))
+#endif
+
+
+#ifdef INIT_AFTER_STALL
+PRI stalledWriteForInit() | st
+' The stalled write the init capture follows, run with no capture cog in existence: the hooks
+' are armed, the one-sector CMD25 runs and its stop is reported on its own line. What the card
+' is left in is the subject of the init that follows.
+'
+' @local st - What the stalled write returned
+
+#ifdef STOP_VARIANT
+    armStopVariant()
+#endif
+    sd.setTestForceStreamerStall()
+    st := sd.writeSectorsRaw(PROBE_SECTOR, 1, @secBuf)
+    reportStopVariant(st)
+
+
+PRI reportInitAfterStall(initStatus)
+' The captured init's outcome, as ONE transcript line. A negative return is the case this arm
+' exists to see, and is not a fault of the vehicle: the capture is exported on it as on a success.
+'
+' @param initStatus - What initCardOnly() returned
+
+    debug("  init after the stalled write: initCardOnly returned ", sdec_(initStatus), "  ERROR()=", sdec_(sd.error()))
+#endif
+
+
 PRI declareBuild()
 ' Print every build-selected constant. These arms change only CONSTANTS, so the binary size
 ' is identical across most of them and a flag that failed to take would otherwise be
@@ -2698,13 +2902,24 @@ PRI declareBuild()
 #ifdef WRITE_CAPTURE
     debug(zstr_(@pz016))
 #endif
-#ifdef WRITE_STALL
+#ifdef INIT_AFTER_STALL
+    ' The window is the init's, not the teardown's: the monitor adds no delay and counts two CS
+    ' falls, so the expiry-bound check below does not apply and is not printed.
+    debug(zstr_(@pzIas1))
+    debug("  init window: ", udec_(INIT_BYTE_SAMPLES), " samples per byte at ", udec_(INIT_SPI_ACTUAL_HZ / 1000), " kHz, ", udec_(INIT_WINDOW_BYTES), " bytes in the window; the preselect byte, the CMD0 frame and ", udec_(INIT_POLL_WANTED), " poll bytes need ", udec_(INIT_NEED_BYTES), zstr_((INIT_WINDOW_BYTES >= INIT_NEED_BYTES) ? @pzIas2 : @pzIas3))
+#elseifdef WRITE_STALL
     debug(zstr_(@pz233))
     ' *** THE DELAY IS STATED IN TWO OBJECTS, SO IT IS CHECKED HERE, WHERE BOTH ARE VISIBLE. ***
     ' The monitor cannot read the driver's constant. A window placed by a stale copy of it would
     ' open on dead air or after the teardown, and the decode below would report an absence as
     ' if it were the card's.
     debug(zstr_(@pzcWd1), " ", udec_(ARM_DELAY), " ", zstr_(@pzcWd2), " ", udec_(sd.XFI_POLL_LIMIT * XFI_POLL_PASS_SYSCLKS), " sysclks", zstr_((ARM_DELAY == sd.XFI_POLL_LIMIT * XFI_POLL_PASS_SYSCLKS) ? @pz235 : @pz236))
+#endif
+#ifdef STOP_FLUSH
+    debug(zstr_(@pzStop1), " ", udec_(STOP_FLUSH_BYTES), " ", zstr_(@pzStop2))
+#endif
+#ifdef STOP_CMD12
+    debug(zstr_(@pzStop3))
 #endif
 #ifdef ARM_AT_BUSY_RELEASE
     debug(zstr_(@pzcBr1))
@@ -4544,6 +4759,13 @@ PRI decodeTransaction() | nBytes, foundAt, opcode
     debug(zstr_(@pzcG5b))
     debug(zstr_(@pzcG5c))
 #endif
+#elseifdef INIT_AFTER_STALL
+    ' The window opens on the init's first CMD0, so the command frame IS in it -- but it is a
+    ' CMD0, not the CMD24 or CMD17 this gate expects, and the init is the subject, so G5 is
+    ' not applicable and the init's own transaction is decoded and reported here.
+    gateResult[GATE_G5] := G_NA
+    debug(zstr_(@pzIas4))
+    reportInitCmd0(nBytes)
 #elseifdef WRITE_STALL
     ' Same reason as the busy-release arm, and the same honest code: the window opens on the
     ' streamer expiry, 0.37 s after the CMD25 frame. What it holds instead is the subject of
@@ -4646,6 +4868,46 @@ PRI reportStallTeardown(nBytes) | lim, respAt, fdAt, c13At, r1, idx, c13Txt
           "  data response ", uhex_byte_(decMiso[respAt #> 0]), " at +", sdec_(respAt), ...
           "  $FD at +", sdec_(fdAt), "  CMD13 at +", sdec_(c13At), " R1 ", sdec_(r1), ...
           " [", zstr_(c13Txt), "]  (", udec_(nBytes), " bytes decoded)")
+#endif
+
+
+#ifdef INIT_AFTER_STALL
+PRI reportInitCmd0(nBytes) | lim, at, idx, pFrame, pPoll, nPoll
+' The init's first CMD0, read off the decoded bytes. ONE debug() record.
+'
+' The window opens on the CS fall that carries it, so the decode frames from that fall and the
+' bytes are, in order: the preselect byte cmd() clocks after the fall, the six bytes of the
+' frame ($40, four zero argument bytes, the CRC $95), then the R1 poll, one byte per eight
+' clocks, until a byte with bit 7 clear arrives or the second CS fall ends the selection. The
+' MISO bytes during the frame are what the card was outputting while the command went out; the
+' poll bytes are what the driver's byte-aligned reads see, so an R1 that arrives off the byte
+' grid shows here as the bytes that grid yields, not as the $01 the driver tests for.
+' -1 means "not in the decoded bytes". A card that answers at once ends its poll at the R1 and
+' CS rises, so fewer than INIT_POLL_WANTED poll bytes then follow the frame.
+'
+' @param nBytes - Bytes decodeStream() framed in the window
+' @local lim - How many decoded bytes are actually held
+' @local at - Index of the CMD0 opcode byte, or -1
+' @local idx - The walk position
+' @local pFrame - Address of the MISO bytes during the frame
+' @local pPoll - Address of the poll bytes
+' @local nPoll - Poll bytes held after the frame, at most INIT_POLL_WANTED
+
+    lim := nBytes <# DECODE_MAX
+    at := -1
+    idx := 0
+    repeat while idx + 5 < lim and at < 0
+        if decMosi[idx] == $40 and decMosi[idx + 1] == 0 and decMosi[idx + 2] == 0 and decMosi[idx + 3] == 0 and decMosi[idx + 4] == 0 and decMosi[idx + 5] == $95
+            at := idx
+        idx++
+    if at < 0
+        debug("    init CMD0: no CMD0 frame in the ", udec_(lim), " decoded bytes")
+        return
+    pFrame := @decMiso + at
+    pPoll := @decMiso + at + 6
+    nPoll := (lim - at - 6) #> 0
+    nPoll := nPoll <# INIT_POLL_WANTED
+    debug("    init CMD0: frame at +", udec_(at), "  MISO during the frame ", uhex_byte_array_(pFrame, 6), "  poll bytes after it (", udec_(nPoll), " held) ", uhex_byte_array_(pPoll, nPoll), "  (", udec_(nBytes), " bytes decoded)")
 #endif
 
 
@@ -6937,6 +7199,15 @@ PRI exportArmTokens()
 #ifdef WRITE_STALL
     capArmToken(@bsymWriteStall)
 #endif
+#ifdef STOP_FLUSH
+    capArmToken(@bsymStopFlush)
+#endif
+#ifdef STOP_CMD12
+    capArmToken(@bsymStopCmd12)
+#endif
+#ifdef INIT_AFTER_STALL
+    capArmToken(@bsymInitAfterStall)
+#endif
 #ifdef PATTERN_LBA
     capArmToken(@bsymPatternLba)
 #endif
@@ -8146,6 +8417,15 @@ DAT ' ---- report strings ----
     bsymNeighbour56  BYTE    "NEIGHBOUR_56", 0
     bsymWriteCapture BYTE    "WRITE_CAPTURE", 0
     bsymWriteStall   BYTE    "WRITE_STALL", 0
+#ifdef STOP_FLUSH
+    bsymStopFlush    BYTE    "STOP_FLUSH", 0
+#endif
+#ifdef STOP_CMD12
+    bsymStopCmd12    BYTE    "STOP_CMD12", 0
+#endif
+#ifdef INIT_AFTER_STALL
+    bsymInitAfterStall BYTE  "INIT_AFTER_STALL", 0
+#endif
     bsymPatternLba   BYTE    "PATTERN_LBA", 0
     bsymPatternAa    BYTE    "PATTERN_AA", 0
     bsymProbeStamped BYTE    "PROBE_STAMPED", 0
@@ -8514,6 +8794,23 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
              BYTE    "  *** are before it. G1 has no answer and G5 is N/A here. SD_INCLUDE_TEST_HOOKS is in.", 0
     pz234    BYTE    "    G5 N/A on this arm: the window opens on the streamer expiry, so the command frame", 13, 10
              BYTE    "    is outside it by construction. The teardown it does hold, decoded from the window:", 0
+#ifdef INIT_AFTER_STALL
+    pzIas1   BYTE    "  *** INIT_AFTER_STALL: a one-sector CMD25 is stalled and torn down UNCAPTURED, the raw", 13, 10
+             BYTE    "  *** session is ended with unmount() (nothing is sent to the card), and the captured", 13, 10
+             BYTE    "  *** call is initCardOnly(). The window opens on the init's SECOND CS fall, the first", 13, 10
+             BYTE    "  *** CMD0 (the first fall is its CMD12), with no delay. SD_INCLUDE_TEST_HOOKS is in.", 0
+    pzIas2   BYTE    " -- covered", 0
+    pzIas3   BYTE    " -- *** NOT COVERED: THE WINDOW ENDS BEFORE THE POLL DOES ***", 0
+    pzIas4   BYTE    "    G5 N/A on this arm: the captured transaction is the init's CMD0, not a CMD17 or CMD24.", 13, 10
+             BYTE    "    The init's first CMD0 and the bytes that follow it, decoded from the window:", 0
+#endif
+#ifdef STOP_FLUSH
+    pzStop1  BYTE    "  *** STOP_FLUSH: the refused block is stopped with the $FD and its stuff byte, then", 0
+    pzStop2  BYTE    "bytes of $FF are clocked with CS still low before the busy wait and the CMD13.", 0
+#endif
+#ifdef STOP_CMD12
+    pzStop3  BYTE    "  *** STOP_CMD12: the refused block is stopped with CMD12 in place of the $FD and its stuff byte.", 0
+#endif
     pz235    BYTE    " -- agree", 0
     pz236    BYTE    " -- *** DISAGREE: THE WINDOW IS MISPLACED, AND NOTHING THIS RUN DECODES IS THE TEARDOWN ***", 0
     pzcWeld1      BYTE "  *** RESOLUTION IS WELDED TO hp. This capture cannot zoom in on hp", 0

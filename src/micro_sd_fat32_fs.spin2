@@ -760,6 +760,7 @@ CON ' command-CRC probe outcomes -- WHAT probeCommandCrc() ACTUALLY ESTABLISHED
 ' that makes that choice observable, and testable, from outside the driver.
   WS_STOP_NONE         = 0                                                    ' No stop sent -- card state was unknown or busy, went straight to recovery
   WS_STOP_FD           = 1                                                    ' $FD Stop Tran token -- normal AND error termination (spec 7.2.4)
+  WS_STOP_CMD12        = 2                                                    ' CMD12 -- sent only when setTestCmd25StopVariant() asks for it [SD_INCLUDE_TEST_HOOKS]
 
 ' WHERE A MULTI-BLOCK WRITE STOPPED, as staged in last_cmd25_fail for cmd25FailStatus().
 ' Paths 1-7 are card-side and are written as bare integers at their sites; 8 is unused.
@@ -826,7 +827,8 @@ CON ' targeted fault-injection modes [SD_INCLUDE_TEST_HOOKS]
   TF_STICKY            = %100                                                 ' Modifier: keep failing until cleared (default is one-shot)
 
 CON ' test-hook bookkeeping [SD_INCLUDE_TEST_HOOKS]
-  TEST_QUIET_LONGS     = 17                                               ' Longs quietTestHooks() sets aside while the driver reads or writes FAT[1] for itself
+  TEST_QUIET_LONGS     = 18                                               ' Longs quietTestHooks() sets aside while the driver reads or writes FAT[1] for itself
+  TEST_STOP_FLUSH_MAX  = 32                                               ' Bytes setTestCmd25StopVariant() can have clocked after the stuff byte, and the size of their capture
 #endif
 
 CON ' Multi-file handle configuration
@@ -2174,6 +2176,15 @@ DAT  ' ---- Singleton Control ----
         ' own FAT[1] writes never take it.
         test_busy_hold_ms                       LONG    0                        ' Milliseconds the next busy wait is held (0 = disarmed)
         test_busy_hold_lead                     LONG    0                        ' Clocks from the start of the last hold to the next rollover of the lower long (0 = no hold yet)
+        ' How the next refused-block stop of a multi-block write is sent instead of the shipped
+        ' $FD and stuff byte (setTestCmd25StopVariant()): 0 = as shipped, 1 = $FD, stuff byte,
+        ' then flush bytes of $FF with CS still low, 2 = CMD12. One-shot; consumed by the first
+        ' writeSectors() teardown that takes the path-2 stop. Set aside by quietTestHooks().
+        test_cmd25_stop_variant                 LONG    0                        ' The variant armed (0 = disarmed)
+        test_cmd25_stop_flush                   LONG    0                        ' Variant 1: the bytes of $FF to clock after the stuff byte, 0..TEST_STOP_FLUSH_MAX
+        test_cmd25_stop_taken                   LONG    0                        ' The variant the last path-2 teardown used (0 = as shipped); read only by that teardown
+        test_stop_flush_len                     LONG    0                        ' Bytes the last variant-1 flush received (0 = none ran)
+        test_stop_flush_capture                 BYTE    0[TEST_STOP_FLUSH_MAX]   ' The MISO bytes of the last variant-1 flush, in arrival order
         ' The transfer-level arming above, set aside while the driver reads or writes FAT[1]
         ' for itself (quietTestHooks()), so an armed fault lands on the transfer it was armed
         ' for and the call counters count only the operation's own transfers.
@@ -8199,6 +8210,73 @@ PUB clearTestErrors()
   test_force_busy_timeout := 0
   test_force_no_answer := 0
   test_busy_hold_ms := 0
+  test_cmd25_stop_variant := 0
+  test_cmd25_stop_flush := 0
+
+PUB setTestCmd25StopVariant(variant, flushBytes)
+'' TEST HOOK: change how the next multi-block write stops after the card refused a block, so
+'' what the card does with each stop can be measured. Only the path that sends the $FD Stop
+'' Tran token after a refused block (getLastCMD25FailPath() 4, 10 or 11) takes it; a write
+'' that ends any other way leaves it armed.
+''
+''  0 - as shipped: $FD, one stuff byte, the busy wait, the deselect, CMD13.
+''  1 - $FD and the stuff byte, then flushBytes bytes of $FF clocked with CS still low, then
+''      the rest as shipped. The MISO bytes of those flush bytes are kept for
+''      getTestStopFlushCapture(). It shows what a card that has left its data phase, and
+''      read the $FD as the start of a command frame, sends while that frame runs out.
+''  2 - CMD12 through sendStopTransmission() in place of the $FD and the stuff byte: the
+''      command frame, its R1, and the busy wait that follows. The rest runs as shipped, so
+''      the busy wait is read once more (one byte when the card is idle), the card is deselected
+''      and CMD13 is sent. getLastCMD25Stop() reports WS_STOP_CMD12, and the CMD12 getters
+''      (getLastCMD12R1(), getLastCMD12Capture()) show the card's answer.
+''
+'' One-shot: the teardown that takes it disarms it. clearTestErrors() disarms it too.
+''
+'' @param variant - 0, 1 or 2 as above (0 disarms)
+'' @param flushBytes - Variant 1: bytes of $FF to clock after the stuff byte, held to 0..TEST_STOP_FLUSH_MAX
+
+  test_cmd25_stop_variant := (variant == 1 OR variant == 2) ? variant : 0
+  test_cmd25_stop_flush := (flushBytes #> 0) <# TEST_STOP_FLUSH_MAX
+  test_stop_flush_len := 0                                                      '  the last flush's bytes are not the next one's
+
+PUB getTestStopReport(p_dest)
+'' TEST HOOK: copy what the last multi-block write's stop left, as eight bytes, to the caller's
+'' buffer. It reads the same state getLastCMD25Stop(), getLastCMD25FailPath(),
+'' getLastCMD25DataResponse(), getLastCMD12R1(), getLastCMD12Result(), getLastCMD13Error() and
+'' getTestStopFlushCapture() read, in a build that has the test hooks and neither
+'' SD_INCLUDE_DEBUG nor SD_INCLUDE_HEALTH, whose statements in the teardown a measurement of it
+'' would rather not carry.
+''
+''   [0]    the stop the last CMD25 took (WS_STOP_NONE, WS_STOP_FD or WS_STOP_CMD12)
+''   [1]    where it stopped (getLastCMD25FailPath())
+''   [2]    the data response of the refused block ($FF = none came)
+''   [3]    the R1 of the last CMD12 ($FF = none arrived)
+''   [4]    the outcome of the last CMD12 (getLastCMD12Result())
+''   [5]    the bytes the last variant-1 flush received
+''   [6, 7] the last non-zero CMD13 result, most significant byte first
+''
+'' @param p_dest - Pointer to an 8-byte buffer
+
+  byte[p_dest][0] := last_cmd25_stop
+  byte[p_dest][1] := last_cmd25_fail
+  byte[p_dest][2] := last_cmd25_dresp
+  byte[p_dest][3] := last_cmd12_r1
+  byte[p_dest][4] := last_cmd12_busy
+  byte[p_dest][5] := test_stop_flush_len
+  byte[p_dest][6] := last_cmd13_error >> 8
+  byte[p_dest][7] := last_cmd13_error
+
+PUB getTestStopFlushCapture(p_dest, maxLen) : count
+'' TEST HOOK: copy the MISO bytes the last stop-variant-1 flush received (see
+'' setTestCmd25StopVariant()) to the caller's buffer, in arrival order.
+''
+'' @param p_dest - Pointer to a buffer of at least maxLen bytes
+'' @param maxLen - Bytes the buffer holds
+'' @returns count - Bytes copied: the bytes the flush received, at most maxLen and TEST_STOP_FLUSH_MAX (0 when no flush has run)
+
+  count := (test_stop_flush_len <# maxLen) <# TEST_STOP_FLUSH_MAX
+  if count > 0
+    bytemove(p_dest, @test_stop_flush_capture, count)
 
 PUB setTestBusyHold(ms)
 '' TEST HOOK: the next write busy wait reads busy for ms milliseconds, counted from its first
@@ -16812,6 +16890,7 @@ PRI quietTestHooks()
   test_quiet_save[14] := test_force_busy_timeout
   test_quiet_save[15] := test_busy_hold_ms
   test_quiet_save[16] := test_cmd13_capture_offset
+  test_quiet_save[17] := test_cmd25_stop_variant
   test_fail_sector := -1
   test_fail_mode := TF_OFF
   test_fail_write_after := 0
@@ -16827,6 +16906,7 @@ PRI quietTestHooks()
   test_force_busy_timeout := 0
   test_busy_hold_ms := 0
   test_cmd13_capture_offset := 0
+  test_cmd25_stop_variant := 0
 
 PRI wakeTestHooks()
 ' Put back the arming quietTestHooks() set aside, call counts included, so the FAT[1]
@@ -16849,6 +16929,7 @@ PRI wakeTestHooks()
   test_force_busy_timeout := test_quiet_save[14]
   test_busy_hold_ms := test_quiet_save[15]
   test_cmd13_capture_offset := test_quiet_save[16]
+  test_cmd25_stop_variant := test_quiet_save[17]
 #endif
 
 PRI clearCluster(cluster) : status | wr_status
@@ -21819,8 +21900,34 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
       else
         ' PATHS 0 AND 2 -- the $FD Stop Tran token. NOT CMD12; see above.
         last_cmd25_stop := WS_STOP_FD
+#ifdef SD_INCLUDE_TEST_HOOKS
+        ' A stop variant (setTestCmd25StopVariant()) is taken by a refused block's stop and by
+        ' no other: the normal end of a transfer is path 0 and keeps the shipped stop.
+        test_cmd25_stop_taken := 0
+        if failure_path == 2
+          test_cmd25_stop_taken := test_cmd25_stop_variant
+          test_cmd25_stop_variant := 0                                          '  one-shot
+        if test_cmd25_stop_taken == 2
+          ' CMD12 in place of the $FD and its stuff byte. sendStopTransmission() sends the
+          ' frame, reads R1 and waits out the busy that follows, so the card is left between
+          ' operations as a CMD12 leaves it. The sequence below then runs unchanged: its busy
+          ' wait reads one more byte (the card is idle after a completed CMD12, so $FF at once),
+          ' and a CMD12 that got no R1, or left the card busy, is reported by that wait and by
+          ' the CMD13 that follows, exactly as a stop that did not take is for the $FD.
+          last_cmd25_stop := WS_STOP_CMD12
+          sendStopTransmission()
+        else
+          sp_transfer_8(TOKEN_STOP_TRAN)                                        ' $FD
+          sp_transfer_8($FF)                                                    ' Stuff byte (NWR=1, required by spec)
+          if test_cmd25_stop_taken == 1
+            ' Bytes of $FF with CS still low, between the stuff byte and the busy wait: the
+            ' wire shows what the card sends while it runs out whatever frame the $FD started.
+            bytefill(@test_stop_flush_capture, $FF, TEST_STOP_FLUSH_MAX)
+            test_stop_flush_len := sp_read_ff(@test_stop_flush_capture, test_cmd25_stop_flush)
+#else
         sp_transfer_8(TOKEN_STOP_TRAN)                                          ' $FD
         sp_transfer_8($FF)                                                      ' Stuff byte (NWR=1, required by spec)
+#endif
 
         ' Wait for card to finish any final programming - card is in PROGRAMMING state
         if waitBusyComplete() < 0
