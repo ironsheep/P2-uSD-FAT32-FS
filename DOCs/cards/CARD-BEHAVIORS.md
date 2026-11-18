@@ -1,0 +1,153 @@
+# Card Behaviours — what specific cards do that the driver has to account for
+
+**This file owns the list of card-specific behaviours.** A card's own sheet links here for its behaviours rather
+than restating them. The per-card index (§3) is the view by card; the swap log (§4) records how often seating a card
+we had not run recently showed us something new.
+
+## Why it exists
+
+- **Knowing we handle it.** Each behaviour names the driver or test site that handles it, or the punch-list entry
+  that is still open for it.
+- **Knowing what a card can do.** A card that shows a behaviour once can show it again in a user's hands, and a new
+  card from the same family may share it.
+- **A voice of worry.** If every card we seat after a while shows something new, the driver has not met the card
+  population yet. §4 keeps that rate in front of us.
+
+## How it is kept
+
+1. **At every bench return**, each observation that is specific to one card or card family is either added here as
+   a new behaviour or added to an existing one's "seen on" list. A behaviour starts as `OPEN` and points at its
+   punch-list entry until the driver or the tests handle it.
+2. **At every bench visit that seats a card which has not run in the last few visits, or ever**, one row is added to
+   §4, saying whether the card showed something new. A "no" row counts as much as a "yes" row.
+3. **A driver defect first seen on one card is not a card behaviour.** It goes in §2, so it still counts in the swap
+   history but nobody reads it as the card's fault.
+
+Status words: `HANDLED` (the driver or the tests account for it, site named), `OPEN` (a punch-list entry is open),
+`EXCLUDED` (the card is kept off the bench, reason named), `RECORDED` (seen, and nothing in the driver depends on it).
+
+Sources harvested 2026-11-18 from the card sheets, `CARD-STATE.md`, `src/regression-tests/isp_rt_cards.spin2`, the
+punch list and its resolved archives, and the bench run notes and their archives. Line numbers are as of that date.
+
+---
+
+## 1. Card behaviours
+
+| ID | Behaviour | How it shows | Seen on | Status and where it is handled |
+|---|---|---|---|---|
+| B1 | **CMD23 advertised but refused in SPI mode.** The SCR lists CMD23, and a real CMD23 gets R1 `$04`. Compliant: SPI mode has no CMD23. | `CMD23: not supported in SPI mode`; capabilities bit `$02` clear; `REC SETUP cmd23=0` | violet `$0000_0F14`, Gigastone 8 GB `$0001_B9D5`, red Lexar `$3189_9471`, Silicon Power Elite `$0094_0105` | HANDLED. `probeCmd23()` sends a real CMD23 and sets support only on R1 `$00` (`micro_sd_fat32_fs.spin2:22657-22684`); tests `SD_RT_multiblock_tests`, `SD_RT_crc_validation_tests` against the card table |
+| B2 | **CMD23 accepted in SPI mode.** Multi-block reads take the CMD23 path: no CMD12 at the end. | `cmd23=1`; capabilities bit `$02` set | SanDisk Ultra 32 GB `$43694009`, MAX Endurance `$5BFECCD8`, Extreme 64 `$7E650771`, Industrial 16 `$93E9C0A1`, Nintendo Switch `$F79E34F6`, Extreme PRO 64 `$DD1C1144` and 128 `$E05C352B`, WD Purple `$EEBAD6C0`, Sony SR-16UY `$DA00094B` | HANDLED on reads (`readSectors()`, `:19887-19890`, `:20122-20155`). Only the SanDisk Ultra has run the regression; none of these cards is in the card table, so the CMD23 test limbs are NOT RUN on them |
+| B3 | **After a stalled multi-block write, the card stays in the write's data phase.** It answers neither CMD13 nor CMD18 afterwards. | no R1 to CMD13 (`last_cmd13_error=$0000`), fail path 7; recovery read fails | red Lexar `$3189_9471` (recovered by itself later). Not on the Gigastone 8 GB | HANDLED: the stalled block is finished with its CRC before the stop (fail paths 10–13, `:21660-21709`); error_injection #52, #55. Measured green after the fix on the 8 GB and violet |
+| B4 | **Misframed CMD13 reply after the same stalled write.** | `last_cmd13_error=$3308` (`$33` is no plausible R1) | Gigastone 8 GB `$0001_B9D5` (before the fix for B3) | HANDLED by B3's fix; not seen since |
+| B5 | **Stops answering after the stalled multi-block write test until power is cycled.** | error_injection #52–#62 red, then `initCardOnly()` error -8 | SanDisk Ultra 32 GB `$43694009`, 2026-11-18. Violet passes the same binary | **OPEN**: punch `CMD25-STALL-WEDGES-A-CMD23-CARD`. Not yet shown to be the card rather than the driver |
+| B6 | **Dummy data CRC.** The card sends a placeholder CRC-16 after read blocks; the data itself is good. | warning bit `$04` (`CW_NO_DATA_CRC`) | Lerdisk 1 GB `$0000_01F4`, Cloudisk 2 GB `$0001_9B39` and `$0000_1680` (the latter read `$00` once); suspected on SanDisk SU01G `$006CD5B2` | HANDLED: `probeDataCrc()` (`:22992-23079`) turns read-CRC checking off for that card; `probeSpiCeiling()` drops it to 400 kHz if no rate validates (`CW_SPI_UNVALIDATED`, `:704`). No dummy-CRC card is in the card table |
+| B7 | **Wedged by the P2 Edge's boot flash traffic** on the shared pins, on every start after the first. | mount #2 returns -8 | Lerdisk and Cloudisk (asdfg) cards, Edge socket only | HANDLED: an unconditional CMD12 before CMD0 at init (`:18710`). Partly a host-side cause |
+| B8 | **Declines high speed cleanly.** CMD6 is asked and the card says no. | `HS = decline` in `CARD-STATE.md` | 9 cards, every SanDisk among them (MAX Endurance, Extreme 64, Industrial 16, Nintendo Switch, Extreme PRO 64/128, Ultra 32), WD Purple, Chinese #1 | HANDLED: `attemptHighSpeed()` returns FALSE with no error. The card table's high-speed column is a baseline, not the card's CMD6 bytes (punch `CARD-TABLE-HS-COLUMN-NEEDS-RAW-CMD6`) |
+| B9 | **Pre-2.0 card: no CMD6 at all.** | SCR `SD_SPEC < 2` | the three asdfg cards | HANDLED: never asked; reported as "no high speed" |
+| B10 | **Recovery flush saturates at mount.** The init's flush loop reaches its 65,536-clock bound, about 1.3 s per mount; the card then works. | `flush_extra` 65536+ in `CARD-STATE.md` | MAX Endurance, Extreme 64, Nintendo Switch, PNY 16 GB `$01CD5CF5`, WD Purple, Maxell NCard, Chinese #1, Chinese #2 | **OPEN**, on the release acceptance list (punch, recovery flush). The bound is `RECOVERY_BUSY_TIMEOUT_CLKS` (`:1202`) |
+| B11 | **Silent on a read one sector past the end.** No R1 and no error token. | E_TIMEOUT from older builds | Gigastone 8 GB `$0001_B9D5`. Violet refuses at once with an R1 error | HANDLED: the driver refuses a past-end sector before sending it (`:19394`, `:19852`) |
+| B12 | **This unit reads but cannot write; multi-block fails; goes busy mid-write.** A unit fault: violet has the same silicon. | CMD24 → -6 → -3 → -8 → power cycle | unmarked Gigastone 64 GB `$0000_0E2F` | EXCLUDED from formatting (seat and read only); it is the on-demand reproducer for B13 |
+| B13 | **A card that goes busy mid-write and never comes back without a power cycle.** | silent CMD0s, `E_CARD_WEDGED` (-11) | shown by `$0000_0E2F`; not specific to one card by design | HANDLED: recognised and reported as `E_CARD_WEDGED` with power-cycle advice (ruled 2026-11-16); error_injection #56–#59 |
+| B14 | **A residual byte with bit 7 set before CMD13's R1.** | R1 `$C1`, STATUS `$3F`, E_IO_ERROR on the first MBR read | an external user's AData 16 GB | HANDLED: R1 bit-7 test in every R1 loop; `CW_CMD13_UNRELIABLE` backstop (`:701`) |
+| B15 | **Garbled R1 to CMD12 while the data is perfect.** | CMD12 R1 error with every sector received | Silicon Power Elite `$0094_0105` | HANDLED: tolerated when every sector arrived with good CRC (fail path 5, `:20175-20181`) |
+| B16 | **Tight write setup: streamer writes shift one bit at exact-division half-periods.** | consistent 1-bit left shift at hp 8 and 4 | PNY 16 GB `$01CD5CF5`, Gigastone 32 GB `$0000_01C7`; SP Elite immune | HANDLED (the write NCO is set one lower for exact divisions). The cause is P2 write timing; the card decides whether it shows |
+| B17 | **Streamer reads return all zeros** on an SDSC card. | all-`$00` sectors; CMD13 `CSR_CC_ERROR` | SanDisk SU01G `$006CD5B2` (a user's card, not held) | **OPEN**, unreproducible here: no genuine SDSC card is held (punch `SDSC-TIMEOUTS-UNEXERCISED`) |
+| B18 | **Never initialises and heats up when powered.** | no answer in either socket; warm | Kingston-labelled 2 GB | EXCLUDED: never seated |
+| B19 | **Dead card: all-zero CID.** | SCR read fails, -7 | Samsung EVO 64 GB marked faulty, CID `$00000000` | EXCLUDED from the certification set |
+| B20 | **This unit became unreadable.** | `initCardOnly()` -1 on five identifies | red Lexar `$3354_9024` | EXCLUDED: unit retired, replaced by `$3189_9471`; cause unknown |
+| B21 | **A mis-seated card reads all `$FF`.** | `mid=$FF` after an 8 s init retry ladder | red Lexar `$3354_9024` on first insertion | RECORDED: a contact failure, not the card. The identify tool printed a full record from it (a tool defect noted in the run notes) |
+| B22 | **Occasional controller stalls on large reads.** | a 256 KB read peaks at 1,002 ms against about 344 ms | Sony SR-16UY `$DA00094B`; the slowest PNY single-block | RECORDED: no handling needed |
+| B23 | **The first write run differs from later runs.** | violet 101 kB/s then 327, 396 | violet, `$0000_0E83` | RECORDED: the catalog procedure reports ranges and never a single write run |
+| B24 | **Arrives formatted exFAT.** | mount fails until formatted | Lexar Silver Plus, `$0000_0E83`, Lexar PLAY, SP Elite, Maxell NCard | HANDLED by procedure: identity is read through `initCardOnly()`; formatting only with permission |
+
+**Checked and found uniform, so not a behaviour:** command CRC-7 checking. All eight cards scanned on 2026-08-31
+enforce it, and no card carries `CW_NO_CMD_CRC`.
+
+---
+
+## 2. Driver defects first seen on one card
+
+These were ours, not the card's. They are listed because they are part of what a new card has shown us.
+
+| ID | Defect | First card | First seen | Status |
+|---|---|---|---|---|
+| D1 | The high-speed verify read fails after the card switched (`crc_hs=2/3`, -7): the "stage-4 group" | Lexar Silver Plus `$300ED3B0` and `$300ED10C`, Lexar Blue `$34490F1E`, Amazon Basics `$35841E2E` | 2026-08-24 | OPEN (`CARD-STATE.md`, the stage-4 group) |
+| D2 | `attemptHighSpeed()` returns -7 on a healthy card that already declared 25 MHz | Lexar Silver Plus | 2026-08-24 | OPEN |
+| D3 | Write-pad alignment at hp 8 / hp 4 (B16) | PNY, Gigastone 32 GB | 2026-03-09 | fixed |
+| D4 | The other data pin left in smart mode after a misaligned burst; the next program could not init the card | red Lexar `$3354_9024` | 2026-10-02 | fixed (`CLAUDE.md`, prohibition 5) |
+| D5 | After a stalled multi-block write, `$FD` sent while the card was mid-block (B3) | red Lexar `$3189_9471` | 2026-10-29 | fixed |
+| D6 | A residual byte taken as R1 (B14) | AData 16 GB | 2026-03-06 | fixed |
+| D7 | The benchmark needs `mount()`, so a card with no FAT32 volume loses its raw rows | `$0000_0E83` | 2026-08-21 | unknown whether fixed |
+| D8 | High-speed single-sector writes 52–55 % slow | Samsung EVO 128 `$4AC85F42` | 2026-08-18 | later fixed at the pad band; final attribution unknown |
+| D9 | A corrupt FAT[0] and a sector written to LBA 0 | violet `$0000_0F14` | 2026-08-28 | fixed |
+
+---
+
+## 3. By card
+
+| PSN | Card | Behaviours and defects |
+|---|---|---|
+| `$0000_0F14` | violet, Gigastone Camera Plus 64 GB | B1, B23, D9 |
+| `$0001_B9D5` | Gigastone High Endurance 8 GB | B1, B4, B11 |
+| `$0000_0E2F` | unmarked Gigastone Camera Plus 64 GB | B12, B13 |
+| `$0000_0E83` | Gigastone Camera Plus 64 GB, unit 3 | B23, B24, D7 |
+| `$0000_01C7` | Gigastone 32 GB | B16, D3 |
+| `$3189_9471` | red Lexar 64 GB, in service | B1, B3, D5 |
+| `$3354_9024` | red Lexar 64 GB, retired | B20, B21, D4 |
+| `$300E_D3B0`, `$300E_D10C` | Lexar Silver Plus 128 GB | B24, D1, D2 |
+| `$3449_0F1E` | Lexar Blue 128 GB | D1 |
+| `$3584_1E2E` | Amazon Basics 64 GB | D1 |
+| `$4369_4009` | SanDisk Ultra 32 GB | B2, **B5 (open)**, B8 |
+| `$5BFE_CCD8` | SanDisk MAX Endurance 32 GB | B2, B8, B10 |
+| `$7E65_0771` | SanDisk Extreme 64 GB | B2, B8, B10 |
+| `$93E9_C0A1` | SanDisk Industrial 16 GB | B2, B8 |
+| `$F79E_34F6` | SanDisk Nintendo Switch 128 GB | B2, B8, B10 |
+| `$DD1C_1144`, `$E05C_352B` | SanDisk Extreme PRO 64 / 128 GB | B2, B8 |
+| `$006C_D5B2` | SanDisk SU01G 1 GB (a user's card) | B6 (suspected), B17 |
+| `$EEBA_D6C0` | WD Purple 64 GB | B2, B8, B10 |
+| `$DA00_094B` | Sony SR-16UY 16 GB | B2, B22 |
+| `$01CD_5CF5` | PNY 16 GB (Phison) | B10, B16, D3 |
+| `$0094_0105` | Silicon Power Elite 64 GB | B1, B15, B24 |
+| `$0AA8_1F11` | "Chinese Made" #1 8 GB | B8, B10 |
+| `$D9FB_539C` | "Chinese Made" #2 8 GB (Samsung inside) | B10 |
+| `$0000_058F` | Maxell NCard 4 GB | B10, B24 |
+| `$0000_1680`, `$0001_9B39` | Cloudisk 2 GB | B6, B7, B9 |
+| `$0000_01F4` | Lerdisk 1 GB | B6, B7, B9 |
+| `$4AC8_5F42` | Samsung EVO Select 128 GB | D8 |
+| `$0000_0000` | Samsung EVO 64 GB, faulty | B19 |
+| — | Kingston-labelled 2 GB | B18 |
+| — | AData 16 GB (a user's card) | B14, D6 |
+
+---
+
+## 4. Card swaps — how often a card we had not run recently showed something new
+
+⚠ **As of 2026-11-18: 12 of 20 swap visits showed something new for certain (60 %), and one more possibly (R10b).**
+Three others are uncertain. The c106–c116 row stands for about seven swaps, one of which showed something new. The most
+recent case is the SanDisk Ultra 32 GB: in the drawer since the 2026-08-24 census, first put through the regression on
+2026-11-18, and it stopped answering. **What would ease the worry:** the rate falling as the regression reaches more of
+the drawer, and the certification set (`DOCs/Plans/V1.8.0-CERT-CARD-SET.md`) running every card through the same
+suites.
+
+| Date | Visit | Card seated | New? | What |
+|---|---|---|---|---|
+| 2026-08-17 | R2b | Cloudisk / Lerdisk | no | B7 reproduced |
+| 2026-08-18 | R9 | SanDisk MAX Endurance, Samsung EVO, red Lexar, PNY, the asdfg pair | yes | B8 |
+| 2026-08-18 | R10a | Kingston-labelled 2 GB | yes | B18 |
+| 2026-08-18 | R10b | Samsung EVO 128, PNY, Lexar | yes (uncertain) | D8 |
+| 2026-08-19 | R16 s1 | Amazon Basics | no (uncertain) | D1 came later |
+| 2026-08-21 | s8–10 | `$0000_0E2F` | yes | B12, B13 |
+| 2026-08-21 | s12 | MAX Endurance, then `$0000_0E83` | yes | D7, B23, B24 |
+| 2026-08-23 | s25 | Lexar Silver Plus | yes | D1, D2 (at s26e and s30b) |
+| 2026-08-24 | s36 | the whole drawer, 35 cards (census) | yes | B8, B9, B10, B19, D1 |
+| 2026-08-24 | s39 | Lexar Blue, Amazon Basics | yes | D1 on more cards |
+| 2026-08-25 | s47 | SanDisk Extreme | no | |
+| 2026-08-31 | round 18 | 8 cards, including Cloudisk and `$0000_0E2F` | yes (partial) | B6 on one of three, B21 |
+| 2026-09-05 | c23 | red Lexar `$3354_9024` | no | |
+| 2026-10-02 | c52–c60 | red Lexar `$3354_9024` | yes | D4 |
+| 2026-10-04 | c65–c66 | red Lexar, Gigastone 8 GB | no (uncertain) | rates attributed to the rig |
+| 2026-10-29 | c78 | red Lexar `$3189_9471`, Gigastone 8 GB | yes | B3, B4, B20 |
+| 2026-11-09 | c106–c116 | violet and the 8 GB, about 7 swaps | yes (one of seven) | B11 at c112 |
+| 2026-11-16 | c136 | Gigastone 8 GB | uncertain | three reds; attribution not recorded |
+| 2026-11-17 | c140 | violet | no | |
+| 2026-11-18 | c144 | SanDisk Ultra 32 GB | yes | B2 in the regression, B5 |
