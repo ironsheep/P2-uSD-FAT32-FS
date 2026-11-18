@@ -1216,7 +1216,7 @@ Returns the error code from the most recent operation. Thread-safe (each cog has
 | -5 | `E_WRITE_REJECTED` | Card rejected write operation |
 | -6 | `E_CARD_BUSY` | Card busy |
 | -8 | `E_NO_CARD` | The card did not answer CMD0 and the session has no busy-write history (an empty socket reads this way) |
-| -11 | `E_CARD_WEDGED` | A card that went busy mid-write and has not answered since, recognized from the session's history. `mount()` and `initCardOnly()` return it instead of `E_NO_CARD`, and a read or write whose card gives no answer returns it instead of `E_TIMEOUT`. Power cycle the card (not reseat it) and check the volume |
+| -11 | `E_CARD_WEDGED` | The driver could not bring the card back. After a fault that left the card's state unknown, the next call that may talk to the card runs the recovery ladder first; when no rung brings the card back, that call is not run and returns this. It also comes from the session's history: a card that went busy mid-write and has not answered since makes `mount()` and `initCardOnly()` return it instead of `E_NO_CARD`, and a read or write whose card gives no answer return it instead of `E_TIMEOUT`. Call again (later calls, and `unmount()` then `mount()` or `initCardOnly()`, run the ladder again); if it persists, power-cycle the card (not reseat it), then check the volume |
 | -20 | `E_NOT_MOUNTED` | Filesystem not mounted |
 | -49 | `E_DIR_FULL` | Directory full and at its size limit (65,536 entries), so it cannot grow. The path IS valid. A full directory below the limit grows when a create needs room. |
 | -21 | `E_INIT_FAILED` | **Reserved — never returned.** Superseded by specific init causes (`E_NO_CARD`, `E_CARD_WEDGED`, `E_BAD_RESPONSE`, `E_TIMEOUT`). |
@@ -1706,6 +1706,7 @@ For driver development, debugging, and regression testing. Includes CRC diagnost
 | `getCRCRetryCount()` | Count of CRC retries on reads |
 | `getWriteCRCRetryCount()` | Count of single-block write re-sends after the card refused a block's CRC or the write command's own CRC (`SD_INCLUDE_HEALTH`) |
 | `getWriteRecovery()` | What the write recovery ladder did after a refused block: the highest rung the last write ran (a status check, or a light re-initialisation of the card that keeps its known properties and clock), and how many writes each rung landed (`SD_INCLUDE_HEALTH`) |
+| `getCardRecovery()` | The card's state (`CS_READY`, `CS_UNKNOWN`, `CS_WEDGED`) and what the card recovery ladder did the last time it ran: the rung it reached, the rung that brought the card back (0 = none), how long it took, how many runs since the last init, what its watch of the line saw, and what its data-block rung did (`SD_INCLUDE_HEALTH`) |
 | `setCRCValidation(enabled)` | Enable/disable CRC checking |
 | `debugGetRootSec()` | Root directory sector number |
 | `debugGetDataSec()` | First sector of the data region (cluster 2) |

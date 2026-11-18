@@ -47,6 +47,9 @@
 ''   - A Card That Went Busy Mid-Write And Stopped Answering Is Wedged (a write's busy
 ''     timeout, then silence, is E_CARD_WEDGED; the same silence is E_NO_CARD once the card
 ''     has answered again and in a new session)
+''   - A Card Whose State Is Unknown Is Brought Back Before It Is Used (a healthy card forced
+''     to state unknown runs the recovery ladder at the next command, recovers at rung 1, gets
+''     its clock and CRC setting back, and reads and writes after it with no further ladder)
 ''
 '' SLOW-RUNNING: the background-flush group waits out the driver's 200ms idle window
 '' several times. Those waits are the condition under test and cannot be shortened.
@@ -2210,7 +2213,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' also pass a driver that mapped EVERY silence, or one that never cleared the state.
     ' ------------------------------------------------------------------
     utils.startTest(@"outside the wedge history the same silence keeps E_TIMEOUT, and a held-low line keeps E_BAD_RESPONSE")
-    utils.setCheckCountPerTest(5)
+    utils.setCheckCountPerTest(7)
     sd.clearTestErrors()
     sd.sync()
     wedgeStatus := sd.writeSectorRaw(testSector, @sectorBuffer)
@@ -2218,11 +2221,22 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
 
     ' No write has ended busy in this session, so no card is called wedged: a read or write the
     ' silent card leaves unanswered is E_TIMEOUT, as it always was.
+    '
+    ' EACH LIMB IS THE FIRST CALL AFTER A CARD IN A KNOWN STATE. A call the card leaves unanswered
+    ' also leaves the card's state unknown, so the call after it runs the recovery ladder first,
+    ' and against a card that still answers nothing the ladder fails and that call is
+    ' E_CARD_WEDGED. So between limbs the card is let answer and is read once, which the ladder
+    ' brings back; the limb after it then meets a ready card, as the first limb did.
     sd.setTestForceNoAnswer(TRUE)
     wedgeStatus := sd.readSectorRaw(testSector, @readBuffer)
     utils.evaluateSubValue(wedgeStatus, @"no history: a silent card's read is E_TIMEOUT, not E_CARD_WEDGED", sd.E_TIMEOUT)
+    sd.clearTestErrors()
+    utils.evaluateSubValue(sd.readSectorRaw(testSector, @readBuffer), @"between limbs: the card answers again, the recovery ladder brings it back, and it reads", sd.SUCCESS)
+    sd.setTestForceNoAnswer(TRUE)
     wedgeStatus := sd.writeSectorRaw(testSector, @sectorBuffer)
     utils.evaluateSubValue(wedgeStatus, @"no history: a silent card's write is E_TIMEOUT, not E_CARD_WEDGED", sd.E_TIMEOUT)
+    sd.clearTestErrors()
+    utils.evaluateSubValue(sd.readSectorRaw(testSector, @readBuffer), @"between limbs: the card is brought back again and reads", sd.SUCCESS)
 
     ' ... and a line held low, which a read takes for a bad token, is E_BAD_RESPONSE.
     sd.setTestForceNoAnswer(2)
@@ -2279,6 +2293,11 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.showSubTestResults()
 
     ' ======================================================================
+    ' TEST GROUP: A Card Whose State Is Unknown Is Brought Back Before It Is Used
+    ' ======================================================================
+    testRecoveryLadder(testSector)
+
+    ' ======================================================================
     ' Cleanup and Summary
     ' ======================================================================
     sd.clearFlushError()
@@ -2330,6 +2349,56 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     checkFreeCount(@"Free count is what it was when the suite began", freeAtStart, FALSE)
 
     debug(" ")
+
+PRI testRecoveryLadder(testSector) | status, state, reached, recovered, ms, runs, runsBefore, l2Seen, l5Block, bCrcBefore, hzBefore
+' The recovery ladder from a healthy card. setTestForceCardUnknown() makes the card's state
+' CS_UNKNOWN as the next command arrives, so that command -- a raw read -- runs the ladder
+' first on a card that is in fact where the driver left it. Rung 1 is CS high and 80 clocks;
+' for a healthy card between commands that ends nothing, and its proof passes: CMD0 answered
+' idle, the SPI-mode bring-up with the session's clock and CRC setting given back, CMD13 clean,
+' and sector 0 read with its CRC checked. So the read succeeds, rung 1 is both the rung reached
+' and the rung that recovered, the clock and the CRC checking are what they were, and a write and
+' a read after it run no ladder at all. A ladder that is not run, a proof that fails on a healthy
+' card, a rung started past the first, or a setting not given back each fails a limb.
+'
+' The write lands on the scratch sector with a pattern; the closing group writes its original
+' content back and checks it.
+'
+' @param testSector - The suite's scratch sector
+
+    utils.startTestGroup(@"A Card Whose State Is Unknown Is Brought Back Before It Is Used")
+
+    utils.startTest(@"a healthy card forced to state unknown is recovered at rung 1 and is used after it")
+    utils.setCheckCountPerTest(13)
+    sd.clearTestErrors()
+    sd.sync()                                                                   ' nothing left for the idle flush to write meanwhile
+    bCrcBefore := sd.commandCRCChecking()
+    hzBefore := sd.getSPIFrequency()
+    state, reached, recovered, ms, runsBefore, l2Seen, l5Block := sd.getCardRecovery()
+    utils.evaluateSubValue(state, @"precondition: the card's state is CS_READY", sd.CS_READY)
+
+    sd.setTestForceCardUnknown()
+    status := sd.readSectorRaw(testSector, @readBuffer)
+    utils.evaluateSubValue(status, @"the read that meets the unknown state runs the ladder first, and succeeds", sd.SUCCESS)
+    state, reached, recovered, ms, runs, l2Seen, l5Block := sd.getCardRecovery()
+    debug[utils.CH_DETAIL]("   ladder: reached ", udec_(reached), ", recovered ", udec_(recovered), ", ", udec_(ms), " ms, runs ", udec_(runs))
+    utils.evaluateSubValue(runs, @"the ladder ran once", runsBefore + 1)
+    utils.evaluateSubValue(recovered, @"rung 1 brought the card back", 1)
+    utils.evaluateSubValue(reached, @"no rung past the first was started", 1)
+    utils.evaluateSubValue(state, @"the card's state is CS_READY again", sd.CS_READY)
+    utils.evaluateSubBool(ms < sd.LADDER_BUDGET_MS, @"the run ended inside the ladder's budget", true)
+    utils.evaluateSubBool(sd.commandCRCChecking() == bCrcBefore, @"the CRC checking the session had is given back", true)
+    utils.evaluateSubValue(sd.getSPIFrequency(), @"the clock the session ran at is given back", hzBefore)
+
+    utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $C3)
+    utils.evaluateSubValue(sd.writeSectorRaw(testSector, @writeBuffer), @"a write after the recovery succeeds", sd.SUCCESS)
+    bytefill(@compareBuffer, 0, BUFFER_SIZE)
+    utils.evaluateSubValue(sd.readSectorRaw(testSector, @compareBuffer), @"a read after the recovery succeeds", sd.SUCCESS)
+    utils.evaluateSubBool(utils.bytesEqual(@compareBuffer, @writeBuffer, BUFFER_SIZE), @"the read-back matches what was written", true)
+    state, reached, recovered, ms, runs, l2Seen, l5Block := sd.getCardRecovery()
+    utils.evaluateSubValue(runs, @"the write and the read ran no ladder: the card was ready", runsBefore + 1)
+    sd.clearTestErrors()
+    utils.showSubTestResults()
 
 PRI readVolumeGeometry() : bOk | vbrSector, reservedSectors, fatCount
 ' Read the volume layout from the card itself: the MBR's first partition entry

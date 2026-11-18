@@ -315,7 +315,37 @@
 ''                      that does not answer holds 16 poll bytes. *** One transcript line gives
 ''                      initCardOnly()'s return and ERROR(); the decode line gives where the CMD0
 ''                      frame lies, the MISO bytes during it and the poll bytes after it.
-''   -D NEIGHBOUR_56    the NEAREST-NEIGHBOUR layout: capture at base 56 (P56..P63) through
+''   -D DEAD_STATE_RECOVERY
+''                      Requires -D WRITE_STALL. The DRIVER'S RECOVERY LADDER, run on the state
+''                      a refused multi-block write block leaves when its stop is the shipped
+''                      $FD and a read follows. Uncaptured, in order: the stalled one-sector CMD25
+''                      with the shipped stop (its line is printed as INIT_AFTER_STALL prints it),
+''                      then ONE raw single-sector read of the stalled sector sent with the
+''                      driver's state check skipped (setTestSkipCardCheck()) -- the read that
+''                      the measurement found makes such a card unreachable. The captured call is
+''                      a second raw read of the same sector, which meets the card's state as
+''                      unknown (or wedged) and runs the ladder first.
+''                      *** THE WINDOW OPENS ON THE FIRST CS FALL AFTER THE TRIGGER, WHICH IS THE
+''                      LADDER'S FIRST CMD0. *** Rung 1 sends its 80 clocks with CS high, so the
+''                      first fall is cmd(CMD0)'s, and the monitor adds no delay
+''                      (isp_bus_monitor.spin2, DEAD_STATE_RECOVERY). At the working clock a byte
+''                      is 8 * 2 * hp samples (112 at hp 7), so the 229_376-sample window holds
+''                      about 2_048 bytes: the preselect byte, the CMD0 frame and the R1 poll,
+''                      and on a card that answers, the start of the proof's re-initialisation.
+''                      One line gives the killer read's return, the captured read's return, and
+''                      the ladder's record (state, rung reached, rung recovered, milliseconds,
+''                      runs, what L2 saw, what L5 did); the decode line gives the CMD0 as
+''                      INIT_AFTER_STALL's does. THEN THE STABILITY CHECK, when a rung
+''                      recovered: STAB_CYCLES (100) cycles, each a single-block write of a
+''                      cycle-stamped pattern to PROBE_SECTOR and its read-back, a two-block
+''                      writeSectorsRaw() to PROBE_SECTOR and PROBE_SECTOR + 1 and its
+''                      readSectorsRaw() back, and a testCMD13(); ONE line gives the failures of
+''                      each kind and the ladder runs the cycles needed. *** THE BUILD WRITES
+''                      PROBE_SECTOR AND PROBE_SECTOR + 1. *** A ladder that fails on a card that
+''                      stays dead runs about 5 s, but one whose CMD0s answer while its proofs fail
+''                      can run to the driver's 45 s outer bound, so run the arm with
+''                      run_test.sh -t 120.
+''   -D NEIGHBOUR_56   the NEAREST-NEIGHBOUR layout: capture at base 56 (P56..P63) through
 ''                      three monitors the capture cog configures -- P56 <- MOSI P59 (rel +3),
 ''                      P57 <- MISO P58 (rel +1), P63 <- SCK P61 (rel -2) -- plus CS read
 ''                      directly on P60. chanmap=b0=MOSI,b1=MISO,b4=CS,b7=SCK; bits 2, 3, 5, 6
@@ -420,6 +450,10 @@
 ''     WRITE_STALL                    build's stalled write. Without it the flag arms nothing.
 ''     STOP_FLUSH + STOP_CMD12        two different stops for the one refused block; the hook holds
 ''                                    one variant, and the later arming would replace the first.
+''     DEAD_STATE_RECOVERY without    the dead state is made by a stalled write's SHIPPED stop,
+''     WRITE_STALL; with STOP_FLUSH,  so it needs the stall and no stop variant; and it moves the
+''     STOP_CMD12 or INIT_AFTER_STALL capture to the ladder, which INIT_AFTER_STALL moves to the
+''                                    init instead.
 ''     CERT_EXPORT + any measuring    the certification limb fills capBuf FROM ARITHMETIC so
 ''     arm                            the host can compare against content known BY
 ''                                    CONSTRUCTION. A build that also captured would overwrite
@@ -750,6 +784,24 @@
 #error "INIT_AFTER_STALL needs WRITE_STALL: the init it captures is the one that follows a stalled write, and without the stall there is nothing for the card to have been left by."
 #endif
 #endif
+' *** DEAD_STATE_RECOVERY RIDES ON WRITE_STALL AND TAKES THE SHIPPED STOP. *** The state it
+' measures the ladder on is the one a stalled write's refused block leaves after the shipped $FD
+' and a read, so a stop variant would make a different state, and INIT_AFTER_STALL would move the
+' window to an init the arm never runs. Every guard below is reachable from a real build command.
+#ifdef DEAD_STATE_RECOVERY
+#ifndef WRITE_STALL
+#error "DEAD_STATE_RECOVERY needs WRITE_STALL: the state the ladder is run on is made by a stalled write, and the driver hooks that make it are compiled in only by the WRITE_STALL build."
+#endif
+#ifdef STOP_FLUSH
+#error "DEAD_STATE_RECOVERY and STOP_FLUSH are mutually exclusive: the state is made by the shipped $FD stop, and a stop variant makes a different one."
+#endif
+#ifdef STOP_CMD12
+#error "DEAD_STATE_RECOVERY and STOP_CMD12 are mutually exclusive: the state is made by the shipped $FD stop, and a stop variant makes a different one."
+#endif
+#ifdef INIT_AFTER_STALL
+#error "DEAD_STATE_RECOVERY and INIT_AFTER_STALL are mutually exclusive: both move the window off the stalled write, one to the recovery ladder and one to an init. Build them as separate runs."
+#endif
+#endif
 
 ' STOP_VARIANT: a stop variant is armed, whichever one. Derived here, after the guards have
 ' held that at most one is, so the code that arms and reports the variant tests one name.
@@ -760,12 +812,23 @@
 #define STOP_VARIANT
 #endif
 ' STOP_REPORT: the stalled write's stop is reported on its own line -- when a variant is armed,
-' and when the init after the stall follows an unaltered stop.
+' and when the init after the stall, or the recovery ladder, follows an unaltered stop.
 #ifdef STOP_VARIANT
 #define STOP_REPORT
 #endif
 #ifdef INIT_AFTER_STALL
 #define STOP_REPORT
+#endif
+#ifdef DEAD_STATE_RECOVERY
+#define STOP_REPORT
+#endif
+' CMD0_WINDOW: the window opens on a CMD0's CS fall -- the init's first, or the ladder's first --
+' and the decode reports that CMD0 instead of the stalled write's teardown.
+#ifdef INIT_AFTER_STALL
+#define CMD0_WINDOW
+#endif
+#ifdef DEAD_STATE_RECOVERY
+#define CMD0_WINDOW
 #endif
 
 ' *** THE CERTIFICATION LIMB IS EXCLUSIVE WITH EVERY MEASURING ARM, AND THE REASON IS WHAT
@@ -1785,6 +1848,8 @@ CON ' ---- Capture control block, shared with the capture cog ----
     INIT_POLL_WANTED   = 16                     ' poll bytes the arm wants in the window after the frame
     INIT_NEED_BYTES    = 1 + 6 + INIT_POLL_WANTED   ' preselect, frame, poll
     STOP_FLUSH_BYTES   = 16                     ' -D STOP_FLUSH: bytes of $FF clocked after the $FD and its stuff byte
+    STAB_CYCLES        = 100                    ' -D DEAD_STATE_RECOVERY: cycles of the stability check after a recovery
+    LADDER_REC_LONGS   = 7                      ' -D DEAD_STATE_RECOVERY: the longs getTestCardRecovery() fills
     ' Mirrors the driver's INIT_DUMMY_BYTES. A mirrored constant can drift, so it is used ONLY
     ' to state an expectation in the report -- nothing arms, triggers or refuses on it.
     INIT_DUMMY_BYTES   = 10
@@ -2151,6 +2216,15 @@ DAT ' ---- capture target and the state shared with the capture cog ----
     capCtl      LONG    0[CTL_LONGS]
     capEvents   LONG    0[EVENT_MAX]
     secBuf     BYTE    0[SECTOR_BYTES]
+#ifdef DEAD_STATE_RECOVERY
+    ' -D DEAD_STATE_RECOVERY: what the uncaptured read returned, kept for the line after the
+    ' window (go() takes no new local); the ladder's record; the stability check's two sectors
+    ' out and two back.
+    deadKiller  LONG    0
+    ladderRec   LONG    0[LADDER_REC_LONGS]
+    stabOut     BYTE    0[SECTOR_BYTES * 2]
+    stabIn      BYTE    0[SECTOR_BYTES * 2]
+#endif
 
     rdT0        LONG    0                       ' caller: before the captured transaction
     rdT1        LONG    0                       ' caller: after it
@@ -2568,6 +2642,12 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     stalledWriteForInit()
     sd.unmount()
 #endif
+#ifdef DEAD_STATE_RECOVERY
+    ' *** THE DEAD STATE IS MADE HERE, UNCAPTURED, AND THE CAPTURED CALL IS THE READ THAT MEETS
+    ' *** IT. *** The stalled write with the shipped stop, then the one read the driver's own
+    ' state check would have held back. Nothing is captured until the window is armed below.
+    deadStateSetup()
+#endif
 
 #ifdef OBSERVER_ARM
     ' *** THE STANDING OBSERVER GATE BRINGS UP HERE, BEFORE THE WINDOW IS ARMED. *** No bus
@@ -2578,7 +2658,7 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
 #endif
 
 #ifdef WRITE_STALL
-#ifndef INIT_AFTER_STALL
+#ifndef CMD0_WINDOW
     ' *** ARMED HERE, BEFORE THE CAPTURE COG EXISTS. *** The hook is a flag the next streamer
     ' burst consumes, and nothing between here and the captured write runs a burst -- arming
     ' the capture touches no bus -- so setting it outside the trigger-to-transaction interval
@@ -2609,6 +2689,11 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     ' transcript says about it, and a negative return is the case this arm exists to see:
     ' the capture is exported on it as on a success.
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+#elseifdef DEAD_STATE_RECOVERY
+    ' The second read of the stalled sector. The card's state is unknown or wedged, so the driver
+    ' runs its recovery ladder before it sends the read, and the window opens on the ladder's
+    ' first CMD0.
+    status := sd.readSectorRaw(PROBE_SECTOR, @secBuf)
 #elseifdef WRITE_STALL
     ' ONE sector through CMD25: the first block's burst is the one that stalls, and the run
     ' stops there, so a longer run would add nothing but a larger buffer.
@@ -2625,6 +2710,10 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     mark(MK_CAP_DONE)
 #ifdef INIT_AFTER_STALL
     reportInitAfterStall(status)
+#elseifdef DEAD_STATE_RECOVERY
+    ' After the window has closed, and before any other card traffic: the ladder's record is the
+    ' captured call's.
+    reportLadder(status)
 #elseifdef STOP_VARIANT
     ' After the window has closed: nothing is printed while the captured write is in flight.
     reportStopVariant(status)
@@ -2634,6 +2723,11 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     ' Must precede WRITE_CAPTURE's post-window read-back sd.readSectorRaw() below, or that
     ' read-back's own edges would land in these counters.
     readObservers()
+#endif
+#ifdef DEAD_STATE_RECOVERY
+    ' The window is closed and the counters are read, so the card may be used: the stability
+    ' check, then the fixture written back for the read-back and the content view below.
+    stabilityCheck()
 #endif
     if not capOk
         reportStageStall()
@@ -2873,6 +2967,92 @@ PRI reportInitAfterStall(initStatus)
 #endif
 
 
+#ifdef DEAD_STATE_RECOVERY
+PRI deadStateSetup() | st
+' Make the measured dead state, with no capture cog in existence: the stalled one-sector CMD25
+' with the shipped $FD stop, its line, then one raw single-sector read of the stalled sector
+' sent with the driver's state check skipped, so the read reaches the card as it would have
+' before the driver kept the card's state. Its return is kept for reportLadder().
+'
+' @local st - What the stalled write returned
+
+    sd.setTestForceStreamerStall()
+    st := sd.writeSectorsRaw(PROBE_SECTOR, 1, @secBuf)
+    reportStopVariant(st)
+    sd.setTestSkipCardCheck()
+    deadKiller := sd.readSectorRaw(PROBE_SECTOR, @secBuf)
+
+
+PRI reportLadder(readStatus)
+' What the captured read met, as ONE transcript line: the uncaptured read's return, the
+' captured read's return and ERROR(), and the ladder's record from getTestCardRecovery() --
+' state (0 ready, 1 unknown, 2 wedged), rung reached, rung recovered (0 none), milliseconds,
+' runs, what L2 saw (the driver's LW_*), what L5 did (LB_*).
+'
+' @param readStatus - What the captured readSectorRaw() returned
+
+    sd.getTestCardRecovery(@ladderRec)
+    debug("  dead state: first read ", sdec_(deadKiller), ", second read ", sdec_(readStatus), " ERROR()=", sdec_(sd.error()), ", ladder ", udec_long_array_(@ladderRec, LADDER_REC_LONGS))
+
+
+PRI stabilityCheck() | cycle, idx, fSingle, fMulti, fStatus, runs0
+' After a recovery, STAB_CYCLES cycles of: a single-block write of a cycle-stamped pattern to
+' PROBE_SECTOR and its read-back compared, a two-block write to PROBE_SECTOR and the sector
+' after it and its two-block read-back compared, and a CMD13 through testCMD13(). ONE line
+' gives each kind's failures, the ladder runs the cycles needed and the card's state at the end.
+' A ladder that recovered nothing is not followed by the check: every call would run the
+' ladder again. The fixture is written back at the end.
+'
+' @local cycle - The cycle, 0..STAB_CYCLES - 1
+' @local idx - Long index into the patterns
+' @local fSingle - Single-block cycles that failed (write, read or compare)
+' @local fMulti - Two-block cycles that failed
+' @local fStatus - CMD13s that did not answer $0000
+' @local runs0 - Ladder runs before the first cycle
+
+    sd.getTestCardRecovery(@ladderRec)
+    if ladderRec[2] == 0
+        debug(zstr_(@pzDsrNoStab))
+        return
+    runs0 := ladderRec[4]
+    repeat cycle from 0 to STAB_CYCLES - 1
+        repeat idx from 0 to (SECTOR_BYTES * 2 / 4) - 1
+            long[@stabOut][idx] := (cycle << 24) ^ (idx * $0001_0203) ^ $A55A_C33C
+        longfill(@stabIn, 0, SECTOR_BYTES * 2 / 4)
+        if sd.writeSectorRaw(PROBE_SECTOR, @stabOut) <> sd.SUCCESS
+            fSingle++
+        elseif sd.readSectorRaw(PROBE_SECTOR, @stabIn) <> sd.SUCCESS
+            fSingle++
+        elseif not stabMatch(1)
+            fSingle++
+        longfill(@stabIn, 0, SECTOR_BYTES * 2 / 4)
+        if sd.writeSectorsRaw(PROBE_SECTOR, 2, @stabOut) <> sd.SUCCESS
+            fMulti++
+        elseif sd.readSectorsRaw(PROBE_SECTOR, 2, @stabIn) <> sd.SUCCESS
+            fMulti++
+        elseif not stabMatch(2)
+            fMulti++
+        if sd.testCMD13() <> 0
+            fStatus++
+    sd.getTestCardRecovery(@ladderRec)
+    debug("  stability: ", udec_(STAB_CYCLES), " cycles; failures single ", udec_(fSingle), ", two-block ", udec_(fMulti), ", CMD13 ", udec_(fStatus), "; ladder runs ", udec_(ladderRec[4] - runs0), ", state ", udec_(ladderRec[0]))
+    preparePattern()
+
+
+PRI stabMatch(nSectors) : bMatch | idx
+' Whether the first nSectors sectors read back equal what was written.
+'
+' @param nSectors - 1 or 2
+' @returns bMatch - TRUE when every long matches
+' @local idx - Long index
+
+    bMatch := TRUE
+    repeat idx from 0 to (nSectors * SECTOR_BYTES / 4) - 1
+        if long[@stabIn][idx] <> long[@stabOut][idx]
+            return FALSE
+#endif
+
+
 PRI declareBuild()
 ' Print every build-selected constant. These arms change only CONSTANTS, so the binary size
 ' is identical across most of them and a flag that failed to take would otherwise be
@@ -2907,6 +3087,10 @@ PRI declareBuild()
     ' falls, so the expiry-bound check below does not apply and is not printed.
     debug(zstr_(@pzIas1))
     debug("  init window: ", udec_(INIT_BYTE_SAMPLES), " samples per byte at ", udec_(INIT_SPI_ACTUAL_HZ / 1000), " kHz, ", udec_(INIT_WINDOW_BYTES), " bytes in the window; the preselect byte, the CMD0 frame and ", udec_(INIT_POLL_WANTED), " poll bytes need ", udec_(INIT_NEED_BYTES), zstr_((INIT_WINDOW_BYTES >= INIT_NEED_BYTES) ? @pzIas2 : @pzIas3))
+#elseifdef DEAD_STATE_RECOVERY
+    ' The window is the ladder's, not the teardown's: the monitor adds no delay and counts one CS
+    ' fall, so the expiry-bound check below does not apply and is not printed.
+    debug(zstr_(@pzDsr1))
 #elseifdef WRITE_STALL
     debug(zstr_(@pz233))
     ' *** THE DELAY IS STATED IN TWO OBJECTS, SO IT IS CHECKED HERE, WHERE BOTH ARE VISIBLE. ***
@@ -4766,6 +4950,13 @@ PRI decodeTransaction() | nBytes, foundAt, opcode
     gateResult[GATE_G5] := G_NA
     debug(zstr_(@pzIas4))
     reportInitCmd0(nBytes)
+#elseifdef DEAD_STATE_RECOVERY
+    ' The window opens on the recovery ladder's first CMD0, for the same reason: the command
+    ' frame in it is a CMD0, and the ladder is the subject, so G5 is not applicable and that
+    ' CMD0 is decoded and reported here by the init arm's reader.
+    gateResult[GATE_G5] := G_NA
+    debug(zstr_(@pzDsr2))
+    reportInitCmd0(nBytes)
 #elseifdef WRITE_STALL
     ' Same reason as the busy-release arm, and the same honest code: the window opens on the
     ' streamer expiry, 0.37 s after the CMD25 frame. What it holds instead is the subject of
@@ -4797,6 +4988,9 @@ PRI decodeTransaction() | nBytes, foundAt, opcode
 
 
 #ifdef WRITE_STALL
+#ifndef DEAD_STATE_RECOVERY
+' (Not compiled into -D DEAD_STATE_RECOVERY, whose decode reads the ladder's CMD0 instead: an
+' uncalled reporter's format string would still count against the DEBUG data cap.)
 PRI reportStallTeardown(nBytes) | lim, respAt, fdAt, c13At, r1, idx, c13Txt
 ' The stalled write's teardown, read off the decoded bytes. ONE debug() record.
 '
@@ -4869,11 +5063,14 @@ PRI reportStallTeardown(nBytes) | lim, respAt, fdAt, c13At, r1, idx, c13Txt
           "  $FD at +", sdec_(fdAt), "  CMD13 at +", sdec_(c13At), " R1 ", sdec_(r1), ...
           " [", zstr_(c13Txt), "]  (", udec_(nBytes), " bytes decoded)")
 #endif
+#endif
 
 
-#ifdef INIT_AFTER_STALL
+#ifdef CMD0_WINDOW
 PRI reportInitCmd0(nBytes) | lim, at, idx, pFrame, pPoll, nPoll
-' The init's first CMD0, read off the decoded bytes. ONE debug() record.
+' The init's first CMD0, read off the decoded bytes. ONE debug() record. -D DEAD_STATE_RECOVERY
+' reads the recovery ladder's first CMD0 with it: the same frame, the same poll, at the working
+' clock rather than the identification clock, and the line names the ladder instead.
 '
 ' The window opens on the CS fall that carries it, so the decode frames from that fall and the
 ' bytes are, in order: the preselect byte cmd() clocks after the fall, the six bytes of the
@@ -4901,13 +5098,21 @@ PRI reportInitCmd0(nBytes) | lim, at, idx, pFrame, pPoll, nPoll
             at := idx
         idx++
     if at < 0
+#ifdef INIT_AFTER_STALL
         debug("    init CMD0: no CMD0 frame in the ", udec_(lim), " decoded bytes")
+#else
+        debug("    ladder CMD0: no CMD0 frame in the ", udec_(lim), " decoded bytes")
+#endif
         return
     pFrame := @decMiso + at
     pPoll := @decMiso + at + 6
     nPoll := (lim - at - 6) #> 0
     nPoll := nPoll <# INIT_POLL_WANTED
+#ifdef INIT_AFTER_STALL
     debug("    init CMD0: frame at +", udec_(at), "  MISO during the frame ", uhex_byte_array_(pFrame, 6), "  poll bytes after it (", udec_(nPoll), " held) ", uhex_byte_array_(pPoll, nPoll), "  (", udec_(nBytes), " bytes decoded)")
+#else
+    debug("    ladder CMD0: frame at +", udec_(at), "  MISO during the frame ", uhex_byte_array_(pFrame, 6), "  poll bytes after it (", udec_(nPoll), " held) ", uhex_byte_array_(pPoll, nPoll), "  (", udec_(nBytes), " bytes decoded)")
+#endif
 #endif
 
 
@@ -7208,6 +7413,9 @@ PRI exportArmTokens()
 #ifdef INIT_AFTER_STALL
     capArmToken(@bsymInitAfterStall)
 #endif
+#ifdef DEAD_STATE_RECOVERY
+    capArmToken(@bsymDeadState)
+#endif
 #ifdef PATTERN_LBA
     capArmToken(@bsymPatternLba)
 #endif
@@ -8426,6 +8634,9 @@ DAT ' ---- report strings ----
 #ifdef INIT_AFTER_STALL
     bsymInitAfterStall BYTE  "INIT_AFTER_STALL", 0
 #endif
+#ifdef DEAD_STATE_RECOVERY
+    bsymDeadState    BYTE    "DEAD_STATE_RECOVERY", 0
+#endif
     bsymPatternLba   BYTE    "PATTERN_LBA", 0
     bsymPatternAa    BYTE    "PATTERN_AA", 0
     bsymProbeStamped BYTE    "PROBE_STAMPED", 0
@@ -8804,8 +9015,19 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
     pzIas4   BYTE    "    G5 N/A on this arm: the captured transaction is the init's CMD0, not a CMD17 or CMD24.", 13, 10
              BYTE    "    The init's first CMD0 and the bytes that follow it, decoded from the window:", 0
 #endif
+#ifdef DEAD_STATE_RECOVERY
+    pzDsr1   BYTE    "  *** DEAD_STATE_RECOVERY: a one-sector CMD25 is stalled and stopped with the shipped $FD,", 13, 10
+             BYTE    "  *** then ONE raw read of the sector is sent past the driver's state check, UNCAPTURED.", 13, 10
+             BYTE    "  *** The captured call is a second raw read, which runs the recovery ladder first. The", 13, 10
+             BYTE    "  *** window opens on the FIRST CS fall after the trigger, the ladder's first CMD0, with", 13, 10
+             BYTE    "  *** no delay. Then the stability check. WRITES PROBE_SECTOR AND PROBE_SECTOR + 1.", 13, 10
+             BYTE    "  *** SD_INCLUDE_TEST_HOOKS is in. A ladder can run to its 45 s outer bound: use -t 120.", 0
+    pzDsr2   BYTE    "    G5 N/A on this arm: the captured transaction is the recovery ladder's CMD0, not a CMD17.", 13, 10
+             BYTE    "    The ladder's first CMD0 and the bytes that follow it, decoded from the window:", 0
+    pzDsrNoStab BYTE "  stability: NOT RUN -- the ladder recovered no rung, and every call would run it again", 0
+#endif
 #ifdef STOP_FLUSH
-    pzStop1  BYTE    "  *** STOP_FLUSH: the refused block is stopped with the $FD and its stuff byte, then", 0
+    pzStop1 BYTE    "  *** STOP_FLUSH: the refused block is stopped with the $FD and its stuff byte, then", 0
     pzStop2  BYTE    "bytes of $FF are clocked with CS still low before the busy wait and the CMD13.", 0
 #endif
 #ifdef STOP_CMD12

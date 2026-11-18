@@ -902,9 +902,21 @@ It is read from the driver's own session history and never from a pin level, so 
 with no such history still returns `E_NO_CARD`: an empty socket at power-up is never called wedged.
 The state clears when CMD0 is answered idle or a sector transfer completes, and `stop()` ends it.
 
-**What to do when you see it: power cycle the card (do not reseat it), then treat the volume as
-possibly inconsistent and check it with the fsck utility**, because the write that caused it did not
-land. A card removed during a write produces the same report, and the remedy, power, is the same.
+**It is also returned when the recovery ladder did not bring the card back.** After a fault that
+leaves the card's state unknown (a busy timeout, a read or write command not answered in time, a
+transfer that could not be closed, a multi-block stop that was not confirmed, a status reply that
+cannot be true), the call that met it returns its own error, and the next call that may talk to
+the card first runs the driver's recovery ladder. When a rung brings the card back the call runs
+and the session goes on; when none does, the call is not run and returns `E_CARD_WEDGED`, and
+each later call runs the ladder again. `mount()` and `initCardOnly()` run the same rungs before
+they report a card that answers none of init's CMD0s. `getCardRecovery()` (`SD_INCLUDE_HEALTH`)
+says what the ladder did. See the Error Handling Guide, *When a card wedges*.
+
+**What to do when you see it: call again** -- later calls, and `unmount()` then `mount()` or
+`initCardOnly()`, run the ladder again -- **and if it persists, power-cycle the card (not reseat it),
+then treat the volume as possibly inconsistent and check it with the fsck utility**, because the
+write that caused it may not have landed. A card removed during a write produces the same report,
+and the remedy, power, is the same.
 
 **What the specification says, and does not.** SD Physical Layer Simplified Specification 9.10 §4.2.1:
 CMD0 sets every card to Idle State, but "Cards in Inactive State are not affected by this
@@ -916,7 +928,7 @@ reset the driver has, and its re-init and retries do not clear it. So the specif
 remaining reset is a power cycle.
 
 **What to change:** code that took `E_NO_CARD` to mean "look at the socket" should, after a failed
-write, also handle `E_CARD_WEDGED` as "remove power from the card".
+write, also handle `E_CARD_WEDGED` as "try again, then remove power from the card".
 
 ---
 
@@ -999,8 +1011,9 @@ write, also handle `E_CARD_WEDGED` as "remove power from the card".
     reported no fault: it can now see `E_IO_ERROR`; see section 22.
 27. Code that treated `E_NO_CARD` from `mount()` or `initCardOnly()` as "check the socket":
     after a write that ended with the card busy past its timeout, in a session whose init had
-    succeeded, the same silence now returns `E_CARD_WEDGED`; see section 23. Power cycle the
-    card, do not reseat it.
+    succeeded, the same silence now returns `E_CARD_WEDGED`, and so does any call after a fault
+    the driver's recovery ladder could not bring the card back from; see section 23. Call again,
+    then, if it persists, power-cycle the card (not reseat it).
 
 Everything else about these two methods -- their parameters, and the shape of a partial
 transfer -- is unchanged.

@@ -108,7 +108,7 @@ This creates a definitive electrical signal:
 
 The driver sends CMD0 up to 5 times, tracking whether any attempt received a non-timeout response. After the retry loop:
 
-- **All timeouts** (no reply to any CMD0): `E_NO_CARD` -- the card did not answer. An empty socket reads this way, and so does a card that stopped answering for another reason. The one exception is a session with a history: if a mount or `initCardOnly()` had succeeded, a write then ended with the card still busy past its timeout, and no CMD0 has been answered idle since, the result is `E_CARD_WEDGED` (power cycle the card; see the Error Handling Guide). Presence is never read off a pin
+- **All timeouts** (no reply to any CMD0): the driver first runs the card recovery ladder's seven rungs, each ending in a CMD0 (see the Error Handling Guide, *When a card wedges*); a rung's CMD0 answered idle and init continues as if this loop had got it. Otherwise `E_NO_CARD` -- the card did not answer. An empty socket reads this way, and so does a card that stopped answering for another reason. The one exception is a session with a history: if a mount or `initCardOnly()` had succeeded, a write then ended with the card still busy past its timeout, and no CMD0 has been answered idle since, the result is `E_CARD_WEDGED` (see the Error Handling Guide for what to do). Presence is never read off a pin
 - **At least one response but not $01**: `E_BAD_RESPONSE` -- card present but not initializing. The wedge exception applies here too: with the busy-write history of `E_CARD_WEDGED` and no CMD0 answered idle since, this is `E_CARD_WEDGED`
 - **Got $01**: card is present and idle, initialization continues
 
@@ -1609,7 +1609,7 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `E_CARD_BUSY` | -6 | Card busy timeout |
 | `E_IO_ERROR` | -7 | General I/O error |
 | `E_NO_CARD` | -8 | The card did not answer CMD0 and the session has no busy-write history (an empty socket reads this way) |
-| `E_CARD_WEDGED` | -11 | A card that went busy mid-write and has not answered since, recognized from the session's history, never a pin level. Power cycle the card (not reseat it) and check the volume |
+| `E_CARD_WEDGED` | -11 | The driver could not bring the card back: the recovery ladder that runs before a call to a card whose state became unknown brought no rung's proof to pass, and the call was not run; or, from the session's history, never a pin level, a card that went busy mid-write and has not answered since. Call again (later calls, and `unmount()` then `mount()` or `initCardOnly()`, run the ladder again); if it persists, power-cycle the card (not reseat it), then check the volume |
 | `E_NOT_MOUNTED` | -20 | Filesystem not mounted |
 | `E_DIR_FULL` | -49 | Directory full and at its size limit (65,536 entries), so it cannot grow. The path IS valid. A full directory below the limit grows when a create needs room. |
 | `E_INIT_FAILED` | -21 | **Reserved — never returned.** Superseded by specific init causes (`E_NO_CARD`, `E_CARD_WEDGED`, `E_BAD_RESPONSE`, `E_TIMEOUT`). |
@@ -1794,6 +1794,7 @@ diagnosing the wrong thing.
 | `getCRCRetryCount() : count` | CRC retry count |
 | `getWriteCRCRetryCount() : count` | Single-block write re-sends after the card refused a block's CRC or `CMD24`'s own CRC-7 (`SD_INCLUDE_HEALTH`) |
 | `getWriteRecovery() : lastRung, cmd13Landed, reinitLanded, failed, reinits` | The write recovery ladder after a `$0B` refusal: the highest rung the last write ran (`WR_RUNG_NONE`, `WR_RUNG_CMD13`, `WR_RUNG_REINIT`), the writes that landed with rung 1 or after rung 2, the writes it did not save, and the re-initialisations made (`SD_INCLUDE_HEALTH`) |
+| `getCardRecovery() : state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l5Block` | The card's state (`CS_READY`, `CS_UNKNOWN`, `CS_WEDGED`) and the card recovery ladder's last run: the rung reached and the rung whose proof passed (0 = none), milliseconds, runs since the last init, what rung 2 saw on MISO (`LW_*`), and what rung 5 did (`LB_*`) (`SD_INCLUDE_HEALTH`) |
 | `setCRCValidation(enabled)` | Enable/disable HOST-side checking of the CRC-16 the card sends with read data. **Not** `setCommandCRCChecking()`, which is the card checking the CRCs we send -- the CRC-7 with a command and the CRC-16 with write data |
 | `getCommandCRCProbe() : code` | `CRCP_*` -- what the init probe established about command-CRC checking on this card, including `CRCP_NO_ENFORCE` |
 | `getWriteDiag() : result_code, r1_resp, data_resp, sector_num` | Last write diagnostic data |

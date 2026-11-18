@@ -41,8 +41,12 @@ behave alike, and high-speed mode can be left without stranding the card.
   never from a pin level, so a mount with no such history still returns `E_NO_CARD`. A read or
   write whose card gives no usable answer in that state (the first one often meets the held-low
   line and would have returned `E_BAD_RESPONSE`) returns `E_CARD_WEDGED` instead of `E_TIMEOUT` or
-  `E_BAD_RESPONSE`. Power cycle the card (not reseat it) and check the volume. A card
-  removed during a write reads the same. The specification does not name this state: the card
+  `E_BAD_RESPONSE`. It is also returned by any call that meets a card the driver's recovery
+  ladder could not bring back: after a fault that leaves the card's state unknown, the next call
+  that may talk to the card runs the ladder first (`getCardRecovery()`, `SD_INCLUDE_HEALTH`, says
+  what it did), and init runs the same rungs before it reports a card that answers no CMD0. Call
+  again, and if it persists power-cycle the card (not reseat it), then check the volume. A
+  card removed during a write reads the same. The specification does not name this state: the card
   behaves as an Inactive card does (it ignores CMD0), and §4.2.1 and §6.4.1.5 of the Physical Layer
   Simplified Specification 9.10, which are SD-bus-mode statements (Inactive State is entered by
   CMD15, which SPI mode does not have) applied here by analogy, give a power cycle as the only

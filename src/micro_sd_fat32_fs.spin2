@@ -508,7 +508,7 @@ CON ' error codes
   E_CARD_BUSY              = -6                                               ' Card busy
   E_IO_ERROR               = -7                                               ' General I/O error during read/write
   E_NO_CARD                = -8                                               ' The card did not answer CMD0 and this driver session has no history of it answering and then going busy mid-write: an empty socket reads this way, and so does a card that has stopped answering for another reason
-  E_CARD_WEDGED            = -11                                              ' Returned INSTEAD of E_NO_CARD by mount() and initCardOnly() (and of the E_BAD_RESPONSE a CMD0 answered with anything but idle gets), and INSTEAD of E_TIMEOUT or E_BAD_RESPONSE by a read or write whose card gave no usable answer, in one state: a write ended with the card still busy past its timeout, and the card has not answered CMD0 with idle or completed a sector transfer since. The remedy is to POWER CYCLE the card (not to reseat it); treat the volume as possibly inconsistent and check it. Read from the driver's own session history, never from a pin level, so a card REMOVED during a write reads the same, and the remedy, power, is the same. The spec does not name this state: the card behaves as an Inactive card does (it ignores CMD0, the only software reset), and Physical Layer 4.2.1 and 6.4.1.5 (SD-bus-mode statements, applied by analogy: SPI mode has no CMD15) give a power cycle as the only way to a card in that condition. stop() ends the history
+  E_CARD_WEDGED            = -11                                              ' Returned by any call that may talk to the card when an earlier fault left the card's state unknown and the recovery ladder that runs before the call (recoverCard(); getCardRecovery()) brought no rung's proof to pass: the call is not run. Also returned INSTEAD of E_NO_CARD by mount() and initCardOnly() (and of the E_BAD_RESPONSE a CMD0 answered with anything but idle gets), and INSTEAD of E_TIMEOUT or E_BAD_RESPONSE by a read or write whose card gave no usable answer, in one state: a write ended with the card still busy past its timeout, and the card has not answered CMD0 with idle or completed a sector transfer since. The remedy is to call again (later calls, and unmount() then mount() or initCardOnly(), run the ladder again), and if it persists to POWER CYCLE the card (not to reseat it); treat the volume as possibly inconsistent and check it. Read from the driver's own session history, never from a pin level, so a card REMOVED during a write reads the same, and the remedy, power, is the same. The spec does not name this state: the card behaves as an Inactive card does (it ignores CMD0, the only software reset), and Physical Layer 4.2.1 and 6.4.1.5 (SD-bus-mode statements, applied by analogy: SPI mode has no CMD15) give a power cycle as the only way to a card in that condition. stop() ends the history
   E_BAD_PIN_CONFIG         = -9                                               ' A pin above 63, or SPI pins too far apart (SCK must be within +/-3 of MOSI and MISO)
   E_NOT_SUPPORTED          = -10                                              ' The card was ASKED and would not do it -- it refused the command, or took it and then misbehaved. Distinct from E_BAD_RESPONSE, which means the card answered WRONGLY rather than declined
   E_NOT_MOUNTED            = -20                                              ' Filesystem not mounted
@@ -781,6 +781,44 @@ CON ' command-CRC probe outcomes -- WHAT probeCommandCrc() ACTUALLY ESTABLISHED
 ' skipped check is not a failure, so every `< 0` test still passes it, and each call site
 ' decides what a skip means for what ITS caller is told.
   CSTAT_NOT_CHECKED      = 1                                                  ' checkCardStatus() sent no CMD13: the card's status is unknown
+
+CON ' the card's state, and the recovery ladder that brings a card back to a known one
+  {Spin2_Doc_CON}
+  ' Read with getCardRecovery() [SD_INCLUDE_HEALTH]. The driver keeps one of three states for
+  ' the card. A fault after which the card cannot be assumed to be where the driver left it --
+  ' a busy wait that ran out, a data command that got no answer in time, a transfer burst
+  ' that could not be closed, a stop that was not confirmed, a status reply that cannot be
+  ' true -- makes the state CS_UNKNOWN. The call that met the fault returns its own error.
+  ' The next call that may send the card a command first runs the recovery ladder
+  ' (recoverCard()); when a rung of it brings the card back the state is CS_READY again and
+  ' the call goes on, and when every rung fails the state is CS_WEDGED and the call returns
+  ' E_CARD_WEDGED. A call that meets CS_WEDGED runs the ladder again, so a card that has
+  ' come back is used again without the caller doing anything.
+  CS_READY             = 0                                                    ' The card is where the driver left it
+  CS_UNKNOWN           = 1                                                    ' A fault left the card's state unknown: the ladder runs before the next command
+  CS_WEDGED            = 2                                                    ' The ladder ran and no rung brought the card back
+
+  LADDER_RUNGS         = 7                                                    ' Rungs L1..L7, tried in order (see recoverCard())
+  LADDER_BUDGET_MS     = 25_000                                               ' No rung, CMD0 or proof is started once the ladder has run this long
+  LADDER_WATCH_MS      = 100                                                  ' L2 watches MISO this long for traffic before it calls the line idle
+  LADDER_BUSY_MS       = 500                                                  ' The longest the ladder waits for a busy card to release MISO
+  LADDER_GRID_STEPS    = 7                                                    ' L6 tries a CMD0 after 1..7 single clocks
+  LADDER_SLOW_TRIES    = 5                                                    ' L7 tries the identification-rate reset this many times
+  LADDER_SLOW_FLUSH    = 50                                                   ' L7's bytes with CS high: 400 clocks, 1 ms at 400 kHz
+  LADDER_NCR_POLLS     = 16                                                   ' A ladder CMD0's R1 wait, in bytes after the frame: twice NCR's 8, instead of cmd()'s 1 s
+
+  ' What L2 saw on MISO before anything else was sent (getCardRecovery()'s l2Seen)
+  LW_NOT_RUN           = 0                                                    ' The ladder ended before L2
+  LW_IDLE              = 1                                                    ' MISO idle ($FF) for the whole watch: no stream, no busy
+  LW_BUSY_ENDED        = 2                                                    ' MISO held low ($00), and the card released it inside LADDER_BUSY_MS
+  LW_BUSY_HELD         = 3                                                    ' MISO held low, still low after LADDER_BUSY_MS
+  LW_STREAM            = 4                                                    ' Other bytes on MISO: a read still streaming, and CMD12 was sent
+
+  ' What L5 did (getCardRecovery()'s l5Block)
+  LB_NOT_REACHED       = 0                                                    ' The ladder ended before L5
+  LB_SENT              = 1                                                    ' The deliberately wrong block was sent
+  LB_SKIP_CRC_OFF      = 2                                                    ' Skipped: the card is not checking write CRC, so it could have stored the block
+  LB_SKIP_NOT_WAITING  = 3                                                    ' Skipped: the card answered a command, or L2 saw traffic, so it is not waiting for a block
 
 CON ' status-check skip flags -- which transfers were not verified by the card's status
   {Spin2_Doc_CON}
@@ -1483,8 +1521,28 @@ DAT  ' ---- Singleton Control ----
         card_wedged                             BYTE    FALSE                    ' TRUE from a write that ended with the card busy past its timeout until CMD0 is answered idle or a sector transfer completes (and a new session starts clear)
         card_no_answer                          BYTE    FALSE                    ' TRUE when the card gave no usable answer during the running command: an R1, start token or data response timed out, or the line was held low ($00) where a start token, data error token or data response was awaited (none of them can be $00). The worker clears it as each command starts (and the idle flush as each handle starts) and reads it as the command ends; a streamer expiry, a CRC refusal or a real error token never sets it
         write_busy_expired                      BYTE    FALSE                  ' TRUE when a busy wait ran out; every write clears it on entry and reads it on exit, so a wait that is not a write's (the erase, stop()) is never taken for one
+        ' THE CARD'S STATE (CS_*), owned by the worker. A fault site sets CS_UNKNOWN; only the
+        ' recovery ladder sets CS_READY or CS_WEDGED after that, and a successful init and start()
+        ' set CS_READY. The worker reads it before every command that may talk to the card.
+        card_state                              BYTE    CS_READY
+        ' THE LADDER'S RECORD of its last run, for getCardRecovery(). Written only by the ladder,
+        ' between commands, never inside a transfer. start() and initCard() clear it.
+        ladder_runs                             LONG    0                        ' Ladder runs since the record was cleared
+        ladder_reached                          LONG    0                        ' The highest rung the last run started (0 = none)
+        ladder_recovered                        LONG    0                        ' The rung whose proof passed (0 = none did)
+        ladder_ms                               LONG    0                        ' How long the last run took, in milliseconds
+        ladder_l2                               LONG    LW_NOT_RUN               ' What L2 saw on MISO (LW_*)
+        ladder_l5                               LONG    LB_NOT_REACHED           ' What L5 did (LB_*)
+        ' The ladder's working state for one run. Held here rather than in locals: recoverCard()
+        ' calls reinitForResend(), and every long of its frame is stack the write path also needs.
+        ladder_t0_lo                            LONG    0                        ' tbRead() at the start of the run, lower long
+        ladder_t0_hi                            LONG    0                        ' ... and upper long
+        ladder_target                           LONG    0                        ' current_spi_target_hz when the run began: the clock the session ran at
+        ladder_crc_on                           LONG    0                        ' cmd_crc_on when the run began: the CRC checking the session had
+        ladder_hs                               LONG    0                        ' hs_mode_active when the run began
+        ladder_heard                            LONG    0                        ' TRUE once any CMD0 of the run got an R1 of any value
 #ifdef SD_INCLUDE_DEBUG
-        cmd13_pre_capture                      BYTE    0[7]                     ' MISO bytes received DURING CMD13 command transmission (full-duplex)
+        cmd13_pre_capture                     BYTE    0[7]                     ' MISO bytes received DURING CMD13 command transmission (full-duplex)
 #endif
         cmd13_capture                           BYTE    0[8]                     ' Raw bytes post-command: NCR gap $FFs, R1, STATUS, extra bytes
         cmd13_capture_len                       BYTE    0                        ' Bytes captured through R1 (R1's index + 1), or all that were captured when R1 came after byte 8 or never: at most 8
@@ -2015,6 +2073,7 @@ DAT  ' ---- Singleton Control ----
         reinit_target                           LONG    0                        ' current_spi_target_hz on entry: the SPI clock to set again
         reinit_crc_on                           LONG    0                        ' cmd_crc_on on entry: the CRC checking to set again with CMD59
         reinit_hs                               LONG    0                        ' hs_mode_active on entry: TRUE when the card must be switched back to high-speed mode
+        reinit_failed                           LONG    0                        ' TRUE when the last re-initialisation failed, so the three above hold the settings from before it; initCard() clears it
 
 #ifdef SD_WRITE_TRACE
         ' WRITE TRACE (SD_WRITE_TRACE). The worker cog fills the table while a write runs; the
@@ -2075,6 +2134,8 @@ DAT  ' ---- Singleton Control ----
         ' writeSectors/probeCmd23/fetchSCR/fetchSDStatus. Renamed off the diag_
         ' prefix on purpose -- do NOT gate it behind DEBUG_MASK or SD_INCLUDE_DEBUG.
         cmd_r1_ms                               LONG    0                        ' Whole elapsed ms (lower-long counter differences) in last cmd() between command-end and R1-received (-1 if timed out)
+        cmd_r1_polls_left                       LONG    0                        ' Non-zero: the next cmd()'s R1 wait ends after this many bytes instead of 1 s (ladderCmd0()); consumed by that wait
+
 #ifdef SD_INCLUDE_DEBUG
         diag_cmd_r1_polls                       LONG    0                        ' Bytes polled in last cmd() before R1 arrived (or timeout)
         diag_cmd_last_op                        LONG    0                        ' Op code of last cmd() call (for context)
@@ -2185,6 +2246,11 @@ DAT  ' ---- Singleton Control ----
         test_cmd25_stop_taken                   LONG    0                        ' The variant the last path-2 teardown used (0 = as shipped); read only by that teardown
         test_stop_flush_len                     LONG    0                        ' Bytes the last variant-1 flush received (0 = none ran)
         test_stop_flush_capture                 BYTE    0[TEST_STOP_FLUSH_MAX]   ' The MISO bytes of the last variant-1 flush, in arrival order
+        ' The card-state hooks, both consumed by the worker as a command arrives: the first makes
+        ' the card's state CS_UNKNOWN, so that command runs the recovery ladder on a healthy card;
+        ' the second lets the next command that would run the ladder go to the card without it.
+        test_force_card_unknown                 LONG    0                        ' Flag: set CS_UNKNOWN as the next command arrives (one-shot)
+        test_skip_card_check                    LONG    0                        ' Flag: the next command that would run the ladder is sent without it (one-shot)
         ' The transfer-level arming above, set aside while the driver reads or writes FAT[1]
         ' for itself (quietTestHooks()), so an armed fault lands on the transfer it was armed
         ' for and the call counters count only the operation's own transfers.
@@ -2496,7 +2562,9 @@ PUB start(_cs, _mosi, _miso, _sck) : workerCogId | bAlive, bStopped, gotCog, wCo
   card_answered := FALSE                                ' a new worker has not spoken to the card
   card_wedged := FALSE                                  ' a session begins with no history: an empty socket at power-up is never called wedged
   write_busy_expired := FALSE
-  sec_in_buf := -1                                     ' buf holds no tagged sector: a stopped worker may have left it half written
+  card_state := CS_READY                                ' and with nothing known against the card
+  ladderClearRecord()
+  sec_in_buf := -1                                    ' buf holds no tagged sector: a stopped worker may have left it half written
 #ifdef SD_INCLUDE_SPEED
   hs_reselect_target := 0                               ' a switch-back a stopped worker owed is not owed by this one
 #endif
@@ -2857,8 +2925,8 @@ PUB mount(_cs, _mosi, _miso, _sck) : status | data
 '' change the date. stop() ends the session and its clock (see setDate()).
 ''
 '' *** E_CARD_WEDGED (-11): A CARD THAT WENT BUSY MID-WRITE AND HAS NOT ANSWERED SINCE. ***
-'' A card that goes busy mid-write and never releases walks -6 (E_CARD_BUSY) -> -3 -> -8, and
-'' on a socket with no power control only a power cycle clears it. The driver recognizes that
+'' A card that goes busy mid-write and never releases walks -6 (E_CARD_BUSY) -> -3 -> -8; the
+'' card it was first measured on came back only when its power was cycled. The driver recognizes that
 '' from its own session history, never from a pin level: a write ended with the card still busy
 '' past its timeout (a write is only possible after a mount() or initCardOnly() succeeded in
 '' the session), and the card has not answered CMD0 with idle, or completed a sector transfer,
@@ -2875,19 +2943,30 @@ PUB mount(_cs, _mosi, _miso, _sck) : status | data
 '' clears it: the retries and re-inits the driver makes on its own do not. stop() ends it: a
 '' new session starts with no history.
 ''
-'' WHAT TO DO: POWER CYCLE THE CARD (not reseat it), then treat the volume as POSSIBLY
-'' INCONSISTENT and check it (the fsck utility), because the write that caused it did not land. A card
-'' REMOVED during a write produces the same report, and the remedy, power, is the same.
+'' E_CARD_WEDGED ALSO COMES FROM THE RECOVERY LADDER. A fault that leaves the card's state
+'' unknown (a busy timeout, a read or write command not answered in time, a transfer that could
+'' not be closed, a stop that was not confirmed) is followed, before the next call that may talk
+'' to the card, by the recovery ladder (see getCardRecovery()). When it brings the card back the
+'' call runs; when it does not, the call returns E_CARD_WEDGED without being run, and each later
+'' call runs the ladder again. unmount() is never refused this way: it ends the session either
+'' way. mount()'s init runs the same rungs before it reports a card that answers no CMD0, so a
+'' card the ladder can bring back mounts.
+''
+'' WHAT TO DO: CALL AGAIN -- every later call that may talk to the card runs the recovery ladder
+'' again, and unmount() then mount() or initCardOnly() initialises the card again with the ladder
+'' in its init. IF IT PERSISTS, POWER CYCLE THE CARD (not reseat it). Then treat the volume as
+'' POSSIBLY INCONSISTENT and check it (the
+'' fsck utility), because the write that caused it may not have landed. A card REMOVED during a
+'' write produces the same report, and the remedy, power, is the same.
 ''
 '' THE SPECIFICATION DOES NOT NAME THIS STATE. SD Physical Layer Simplified Specification 9.10
 '' 4.2.1 says CMD0 sets a card to Idle State regardless of its current state, except that "Cards
 '' in Inactive State are not affected by this command"; 6.4.1.5 says "Power cycle is also needed
 '' for accessing cards that are already in Inactive State". Both are SD-bus-mode statements
 '' (Inactive State is entered by CMD15, which SPI mode does not have), applied here by
-'' analogy. The wedged card behaves as an Inactive card does: it ignores CMD0, the only
-'' software reset the driver has, and its re-init and retries do not clear it. So the
-'' specification's only remaining reset is a power cycle. That is our reading of what was
-'' measured, and nothing stronger is claimed.
+'' analogy. A card the recovery ladder cannot bring back behaves as an Inactive card does: it
+'' ignores CMD0, the only software reset the driver has. So the specification's only remaining
+'' reset is a power cycle. That is our reading, and nothing stronger is claimed.
 ''
 '' A mount with no such history is unchanged: a silent card at power-up, with no write behind
 '' it, still returns E_NO_CARD, so an empty socket is never called wedged.
@@ -5393,9 +5472,9 @@ PUB initCardOnly(_cs, _mosi, _miso, _sck) : status
 '' keeps the state the first call left it in.
 ''
 '' *** E_CARD_WEDGED (-11): A CARD THAT WENT BUSY MID-WRITE AND HAS NOT ANSWERED SINCE. ***
-'' A card that goes busy mid-write and never releases walks -6 (E_CARD_BUSY) -> -3 -> -8, and
-'' on a socket with no power control only a power cycle clears it. The driver recognizes that
-'' from its own session history, never from a pin level: a write ended with the card still
+'' A card that goes busy mid-write and never releases walks -6 (E_CARD_BUSY) -> -3 -> -8; the
+'' card it was first measured on came back only when its power was cycled. The driver recognizes
+'' that from its own session history, never from a pin level: a write ended with the card still
 '' busy past its timeout (a write is only possible after a mount() or initCardOnly() succeeded
 '' in the session), and the card has not answered CMD0 with idle, or completed a sector
 '' transfer, since. In that state an initCardOnly() that would have returned E_NO_CARD (the
@@ -5404,22 +5483,23 @@ PUB initCardOnly(_cs, _mosi, _miso, _sck) : status
 '' E_TIMEOUT or E_BAD_RESPONSE, while the state stands (see mount()).
 '' The state clears when CMD0 is answered idle or a sector transfer completes, and nothing else
 '' clears it: the re-inits the driver makes on its own do not. stop() ends it: a new session
-'' starts with no history.
+'' starts with no history. A call that meets a card the recovery ladder could not bring back
+'' returns E_CARD_WEDGED too (see mount() and getCardRecovery()), and this init runs the
+'' ladder's rungs before it reports a card that answers no CMD0.
 ''
-'' WHAT TO DO: POWER CYCLE THE CARD (not reseat it), then treat the volume as POSSIBLY
-'' INCONSISTENT and check it (the fsck utility), because the write that caused it did not
-'' land. A card REMOVED during a write produces the same report, and the remedy, power, is the
-'' same.
+'' WHAT TO DO: CALL AGAIN (see mount()); IF IT PERSISTS, POWER CYCLE THE CARD (not reseat it).
+'' Then treat the volume as POSSIBLY INCONSISTENT and check it
+'' (the fsck utility), because the write that caused it may not have landed. A card REMOVED
+'' during a write produces the same report, and the remedy, power, is the same.
 ''
 '' THE SPECIFICATION DOES NOT NAME THIS STATE. SD Physical Layer Simplified Specification 9.10
 '' 4.2.1 says CMD0 sets a card to Idle State regardless of its current state, except that "Cards
 '' in Inactive State are not affected by this command"; 6.4.1.5 says "Power cycle is also needed
 '' for accessing cards that are already in Inactive State". Both are SD-bus-mode statements
 '' (Inactive State is entered by CMD15, which SPI mode does not have), applied here by
-'' analogy. The wedged card behaves as an Inactive card does: it ignores CMD0, the only
-'' software reset the driver has, and its re-init and retries do not clear it. So the
-'' specification's only remaining reset is a power cycle. That is our reading of what was
-'' measured, and nothing stronger is claimed.
+'' analogy. A card the recovery ladder cannot bring back behaves as an Inactive card does: it
+'' ignores CMD0, the only software reset the driver has. So the specification's only remaining
+'' reset is a power cycle. That is our reading, and nothing stronger is claimed.
 ''
 '' An init with no such history is unchanged: a silent card at power-up, with no write behind
 '' it, still returns E_NO_CARD, so an empty socket is never called wedged.
@@ -6280,8 +6360,9 @@ PUB getWriteRecovery() : lastRung, cmd13Landed, reinitLanded, failed, reinits
 '' the write fails, and what it leaves depends on where it stopped: a card that never
 '' answered CMD0 with the idle bit may be untouched, with the clock, CRC-checking and
 '' high-speed state as they were; a card that did is left in the idle state (it refuses
-'' reads and writes), with commandCRCChecking() FALSE and isHighSpeedActive() FALSE. The next
-'' command may fail; nothing re-initialises the card until mount() or initCardOnly().
+'' reads and writes), with commandCRCChecking() FALSE and isHighSpeedActive() FALSE. Either
+'' way the card's state is then unknown, and the next call that may talk to the card runs the
+'' recovery ladder first (getCardRecovery()).
 '' Rung 1 on a card flagged CW_CMD13_UNRELIABLE sends no CMD13 (the status check is skipped
 '' there) and is still reported as rung 1.
 ''
@@ -6308,6 +6389,42 @@ PUB getWriteRecovery() : lastRung, cmd13Landed, reinitLanded, failed, reinits
   reinitLanded := diag_write_rec_reinit
   failed := diag_write_rec_failed
   reinits := diag_write_reinits
+
+PUB getCardRecovery() : state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l5Block
+'' Get the card's state and what the recovery ladder did the last time it ran.
+''
+'' A fault that leaves the card's state unknown -- a busy wait that ran out, a read or write
+'' command that got no answer in time, a transfer burst that could not be closed, a stop of a
+'' multi-block transfer that was not confirmed, a status reply that cannot be true -- makes
+'' the state CS_UNKNOWN, and the call that met the fault returns its own error. The next call
+'' that may send the card a command first runs the ladder: seven rungs, each a different way
+'' of ending what the card may still be in the middle of, each followed by the same proof
+'' (CMD0 answered with the idle bit, the card's SPI-mode bring-up with the session's clock and
+'' CRC setting given back, CMD13 answered clean, sector 0 read and its CRC checked). The first
+'' rung whose proof passes makes the state CS_READY and the call goes on. When none does the
+'' state is CS_WEDGED and the call returns E_CARD_WEDGED; the next call runs the ladder again.
+'' init (mount(), initCardOnly()) runs the same rungs, with CMD0 alone as the proof, before it
+'' reports a card that does not answer.
+''
+'' The record describes the last run and counts the runs. start() and each init clear it, so
+'' after a mount() it counts only the runs of that card's session.
+''
+'' @returns state - CS_READY, CS_UNKNOWN or CS_WEDGED
+'' @returns rungReached - The highest rung the last run started, 1..LADDER_RUNGS (0 = no run yet)
+'' @returns rungRecovered - The rung whose proof passed (0 = none did)
+'' @returns elapsedMs - How long the last run took, in milliseconds
+'' @returns runs - Ladder runs since the record was cleared
+'' @returns l2Seen - What L2 saw on MISO before it sent anything (LW_*)
+'' @returns l5Block - What L5 did (LB_*): LB_SKIP_CRC_OFF when the card was not checking write
+''                    CRC, so the deliberately wrong block that rung sends was not sent
+
+  state := card_state
+  rungReached := ladder_reached
+  rungRecovered := ladder_recovered
+  elapsedMs := ladder_ms
+  runs := ladder_runs
+  l2Seen := ladder_l2
+  l5Block := ladder_l5
 #endif
 #ifdef SD_WRITE_TRACE
 
@@ -8212,6 +8329,8 @@ PUB clearTestErrors()
   test_busy_hold_ms := 0
   test_cmd25_stop_variant := 0
   test_cmd25_stop_flush := 0
+  test_force_card_unknown := 0
+  test_skip_card_check := 0
 
 PUB setTestCmd25StopVariant(variant, flushBytes)
 '' TEST HOOK: change how the next multi-block write stops after the card refused a block, so
@@ -8326,6 +8445,37 @@ PUB setTestForceNoAnswer(mode)
 '' @param mode - 1 (or TRUE) silent, 2 held low, 0 (or FALSE) to let the card answer again
 
   test_force_no_answer := (mode == 2) ? 2 : ((mode <> 0) ? 1 : 0)
+
+PUB setTestForceCardUnknown()
+'' TEST HOOK: make the card's state CS_UNKNOWN as the next command arrives at the worker, so
+'' that command, if it may talk to the card, runs the recovery ladder first on a card that is
+'' in fact healthy. getCardRecovery() then says which rung brought it back. One-shot: the
+'' next command consumes it whatever it is. clearTestErrors() disarms it.
+
+  test_force_card_unknown := 1
+
+PUB setTestSkipCardCheck()
+'' TEST HOOK: the next command that would run the recovery ladder (the card's state is not
+'' CS_READY and the command may talk to the card) is sent to the card without it, and the
+'' state is left as it was. It makes the measured fault -- a data command sent to a card whose
+'' last transfer was not closed -- on purpose, so that what the ladder can do about it can be
+'' measured. One-shot. clearTestErrors() disarms it.
+
+  test_skip_card_check := 1
+
+PUB getTestCardRecovery(p_dest)
+'' TEST HOOK: copy getCardRecovery()'s seven values, in its order, as seven longs to the
+'' caller's buffer, in a build that has the test hooks and not SD_INCLUDE_HEALTH.
+''
+'' @param p_dest - Pointer to a buffer of seven longs
+
+  long[p_dest][0] := card_state
+  long[p_dest][1] := ladder_reached
+  long[p_dest][2] := ladder_recovered
+  long[p_dest][3] := ladder_ms
+  long[p_dest][4] := ladder_runs
+  long[p_dest][5] := ladder_l2
+  long[p_dest][6] := ladder_l5
 
 CON ' ---- Request-protocol and lifecycle test hooks [SD_INCLUDE_TEST_HOOKS] ----
   TEST_FLAG_WAIT_MS        = 2_000                                            ' Longest a hook waits on a flag; an expiry is counted
@@ -9708,6 +9858,41 @@ PRI fs_worker(aliveLock, sess, sLo, sHi) | head, t0, bMine, caller, cur_cmd, wr_
         wk_data := E_NOT_MOUNTED
         cur_cmd := CMD_NONE
 
+' THE CARD'S STATE IS CHECKED BEFORE ANY COMMAND THAT MAY TALK TO THE CARD. A fault an earlier
+' command met may have left the card in a state the driver cannot see (card_state CS_UNKNOWN),
+' and a read or write sent to it then can finish it off: a card whose multi-block write was
+' left open is made unreachable until power is cycled by the first data command it gets. So
+' the recovery ladder runs first (recoverCard()), here, between commands. When it brings the
+' card back the command runs as it would have. When it does not, the command is not run and is
+' answered E_CARD_WEDGED, as a refused command is answered E_NOT_MOUNTED above, and a file
+' read or write latches the code on its handle as a failed transfer would. unmount() and stop()
+' are never refused: each runs the ladder first, then releases the session either way, so a
+' session on a card that does not come back can still be ended and mounted again.
+' Only a card some init has brought up is checked: with no mode in force there is no session
+' to protect, and mount() and initCardOnly() run init, which has the ladder in it.
+#ifdef SD_INCLUDE_TEST_HOOKS
+    if test_force_card_unknown
+      test_force_card_unknown := 0
+      card_state := CS_UNKNOWN
+#endif
+    if card_state <> CS_READY AND driver_mode <> MODE_NONE
+      if mayTalkToCard(cur_cmd)
+#ifdef SD_INCLUDE_TEST_HOOKS
+        if test_skip_card_check
+          test_skip_card_check := 0                                             ' sent without the ladder, the state left as it was
+        elseif recoverCard() <> SUCCESS
+#else
+        if recoverCard() <> SUCCESS
+#endif
+          if cur_cmd <> CMD_UNMOUNT AND cur_cmd <> CMD_STOP
+            DEBUG[CH_RECOVER]("  [fs_worker] REFUSED: the card did not come back, command ", udec_(cur_cmd))
+            if cur_cmd == CMD_READ_H OR cur_cmd == CMD_WRITE_H
+              if (slot := validateHandle(cmd_param0)) >= 0
+                setHandleError(slot, E_CARD_WEDGED)                             ' a transfer that could not be made, recorded as a failed one is
+            wk_status := E_CARD_WEDGED
+            wk_data := E_CARD_WEDGED
+            cur_cmd := CMD_NONE
+
     ' Dispatch command
     case cur_cmd
       CMD_NONE:
@@ -10484,6 +10669,7 @@ PRI tbRead() : lo, hi | dh, shift, hi2
       shift := hi - dh                                  ' the start frame's shortfall, measured
     if clk_active
       clk_a_hi += shift                                 ' a date set before settle moves into the true frame
+    ladder_t0_hi += shift                               ' and so does the recovery ladder's start reading, so a run that straddles the settle measures its own length
     if dh +> hi
       hi := dh                                          ' never below the carried value
     tb_settled := TRUE
@@ -11570,6 +11756,37 @@ PRI wedgedStatus(code) : mapped
   mapped := code
   if (code == E_TIMEOUT OR code == E_BAD_RESPONSE) AND card_wedged AND card_no_answer
     mapped := E_CARD_WEDGED
+
+PRI mayTalkToCard(cmdCode) : bMay
+' Whether a worker command may send the card a command, so that the worker runs the recovery
+' ladder before it when the card's state is not CS_READY. Decided by the command, not by what
+' it turns out to need: a file read that its handle's buffer can serve is still a file read.
+' The exceptions send the card nothing: the clock, the answers kept in the driver's own state
+' (a handle's position, size and end of file), the test hooks that hold the worker or drop a
+' cache tag, and the clock-state knob. mount() and initCardOnly() run init, which carries the
+' ladder itself. unmount() and stop() talk to the card only to end a mounted session.
+'
+' @param cmdCode - The CMD_* code the worker is about to dispatch
+' @returns bMay - TRUE when the command may send the card a command
+
+  bMay := TRUE
+  case cmdCode
+    CMD_NONE, CMD_MOUNT, CMD_SET_DATE, CMD_GET_DATE, CMD_FILESIZE, CMD_TELL_H, CMD_FILESIZE_H, CMD_EOF_H:
+      bMay := FALSE
+    CMD_UNMOUNT, CMD_STOP:
+      bMay := (flags & F_MOUNTED) <> 0
+#ifdef SD_INCLUDE_RAW
+    CMD_INIT_CARD_ONLY:
+      bMay := FALSE
+#endif
+#ifdef SD_INCLUDE_TEST_HOOKS
+    CMD_TEST_INVAL_CACHES, CMD_TEST_INVAL_RANGE, CMD_TEST_HOLD, CMD_TEST_SELF_POST, CMD_TEST_CLOCK:
+      bMay := FALSE
+#endif
+#ifdef SD_INCLUDE_INSTRUMENT
+    CMD_APPLY_CLOCK_STATE:
+      bMay := FALSE
+#endif
 
 PRI setHandleError(handle, code)
 ' Record the reason for a handle operation's outcome in BOTH slots that need it.
@@ -13734,6 +13951,15 @@ PRI do_idle_flush() | idx, bAborted, status
   ' FSInfo to update -- and the card may already be out of the slot. Disarms
   ' so a slipped-through arming does not re-fire every worker-loop pass.
   if NOT (flags & F_MOUNTED)
+    flush_done := true
+    return
+
+  ' A card whose state is not known is sent nothing from here. The recovery ladder belongs to
+  ' the next command, which runs it before it talks to the card (see fs_worker()) and arms
+  ' this flush again when it ends, so the dirty handles stay dirty until then and nothing is
+  ' recorded: nothing was attempted. The flush is marked done so the idle loop does not come
+  ' back to it on every pass.
+  if card_state <> CS_READY
     flush_done := true
     return
 
@@ -18647,6 +18873,8 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
   cmd_crc_on := FALSE                                                           ' the SPI interface powers up in CRC OFF mode (spec 7.2.2); the probe and enableCrcByDefault() below decide what this card ends at
   cmd_crc_probe := CRCP_NOT_RUN
   card_answered := FALSE                                                        ' this init has heard nothing from the card yet; the CMD0 loop below sets it
+  ladderClearRecord()                                                           ' the recovery ladder's record describes this card from here
+  reinit_failed := FALSE                                                        ' no re-initialisation of this card has failed
   hcs := 0
   ocr_value := 0
 
@@ -18860,7 +19088,20 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
 #ifdef SD_INCLUDE_HEALTH
   diag_init_got_response := got_response ? 1 : 0                                '  for getLastInitProbe()
 #endif
-  card_answered := got_response                                                 '  a card that answered CMD0 is one stop() must put back to idle, whether or not the rest of this init succeeds
+  ' *** A CARD THAT ANSWERED NO CMD0 GETS THE RECOVERY LADDER BEFORE IT IS CALLED ABSENT. ***
+  ' The flush, the CMD12 and the CMD0 retries above end a busy and a stray read stream, and
+  ' nothing else. A card still inside a write's data phase, or whose command parser has lost
+  ' the byte grid, does not answer them either. initLadder() runs the recovery ladder's rungs
+  ' with a CMD0 answered idle as the proof, and the init goes on from here as if this loop had
+  ' got that answer. An empty socket answers none of them, so the result below is unchanged
+  ' for it; the ladder adds its bounded time to that path (see recoverCard()). A card that
+  ' answered with something other than idle is not put through it: it is answering, and the
+  ' reply is reported as it is.
+  if NOT got_response
+    if initLadder()
+      resp := R1_IN_IDLE
+      got_response := true
+  card_answered := got_response                                                '  a card that answered CMD0 is one stop() must put back to idle, whether or not the rest of this init succeeds
   ' *** ONLY AN IDLE R1 TO CMD0 CLEARS THE WEDGE, AND NOTHING ELSE IN THIS INIT DOES. *** Idle is
   ' the one correct answer to CMD0 (7.2.1), so a card that gives it is answering. No R1, or an R1
   ' of any other value, is the card failing to answer CMD0, and the retries above are re-inits the
@@ -18874,11 +19115,11 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
     if NOT got_response
       ' Recovery on the bus has ALREADY been attempted by the time we get here, and this
       ' is the whole of it -- step 3 clocked the baseline flush and then up to
-      ' RECOVERY_BUSY_TIMEOUT_CLKS (~2 s) more while MISO was held low, and CMD0 has just
-      ' been retried CMD0_MAX_RETRIES times. Further init attempts and long bus-idle
-      ' quiet do not revive a wedged card, so there is no deeper rung to add here, and a
-      ' longer wait would only burn the caller's cog -- 45 s at 320 MHz is 14.4 billion
-      ' cycles.
+      ' RECOVERY_BUSY_TIMEOUT_CLKS (~2 s) more while MISO was held low, CMD0 has been
+      ' retried CMD0_MAX_RETRIES times, and the recovery ladder's seven rungs
+      ' (initLadder()) have each ended in a CMD0 that got no idle answer either. Further
+      ' init attempts and long bus-idle quiet do not revive a wedged card, and a longer
+      ' wait would only burn the caller's cog -- 45 s at 320 MHz is 14.4 billion cycles.
       ' *** DO NOT DISCRIMINATE ON THE MISO LEVEL HERE. IT IS INVERTED, NOT MERELY BLIND. ***
       '
       ' A discriminator reading `if card_holds_miso` at this point gets both limbs backwards:
@@ -19151,6 +19392,9 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
     DEBUG[CH_INIT]("    [initCard] measurement arm: CRC checking left OFF at init")
 #endif
 
+    ' The card has been brought up from CMD0, so its state is the one this init left it in,
+    ' whatever a probe's own reply on the way set: each probe judged and recorded its replies.
+    card_state := CS_READY
     DEBUG[CH_INIT]("    [initCard] === INIT SUCCESS ===")
 
 PRI cmd(op, parm) : response
@@ -19325,6 +19569,19 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | span, timed_out, r1_start_ct, bF
         LONG[trace_rec][WT_R1] := response                                          '  the valid R1, before the CMD8/CMD58 tail can widen `response`; a timeout stores nothing, so the field keeps WT_NONE
 #endif
         quit
+      ' A BOUNDED POLL, when a caller has asked for one (cmd_r1_polls_left, set by ladderCmd0()):
+      ' the R1 wait ends after that many bytes instead of after 1 s. R1 comes within NCR of the
+      ' frame: at most 8 bytes in the full specification's SPI timing tables, which the Simplified
+      ' Specification in DOCs/Specs leaves out (it names NCR, Part1PhysicalLayer.txt:27771, without
+      ' its value). A card that has not answered by then is not answering this frame, so the
+      ' caller asks for twice that (LADDER_NCR_POLLS). The limit is a DAT count, consumed
+      ' here, and not a parameter: this is the one frame builder, it sits at the bottom of the
+      ' deepest card path, and a parameter would add a long to its frame on every command. When
+      ' the count runs out the span becomes 0, so the timeout branch below takes it exactly as it
+      ' takes the 1 s timeout. With no count set, nothing changes but this one test per byte.
+      if cmd_r1_polls_left
+        if --cmd_r1_polls_left == 0
+          span := 0
       if (GETCT() - r1_start_ct) +>= span                                           '  check timeout
         pinh(cs)                                                                  '  CS HIGH = deselected (standard active-LOW)
         response := false
@@ -19531,6 +19788,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
       if cmd_r1_ms < 0
         DEBUG[CH_SECTOR]("  [readSector] CMD17 R1 NEVER ARRIVED (cmd() timed out) attempt ", udec_(attempt))
         pinh(cs)
+        card_state := CS_UNKNOWN                                              ' a data command the card did not answer: what it is doing is not known
         status := E_TIMEOUT
         quit                                                                  ' break retry loop
 
@@ -19604,6 +19862,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
 #endif
           DEBUG[CH_SECTOR]("  [readSector] TIMEOUT waiting for start token")
           card_no_answer := TRUE                                                   ' no start token: the card gave no answer
+          card_state := CS_UNKNOWN                                                 ' and what it is doing instead is not known
           pinh(cs)
           status := E_TIMEOUT
           quit
@@ -19762,8 +20021,9 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
         if xfi_late == XFI_LATE_SCK_DONE
           crc_recv := sp_transfer_8($FF) << 8                 '  the CRC's high byte, exactly as the success path reads it
           crc_recv |= sp_transfer_8($FF)                      '  ...and its low byte: the block is complete on the card's side
-#ifdef SD_INCLUDE_DEBUG
         else
+          card_state := CS_UNKNOWN                            '  the card may be mid-block, at a bit count nobody knows: the transfer could not be closed
+#ifdef SD_INCLUDE_DEBUG
           diag_xfi_mid_block++                                '  the card may be mid-block: nothing was clocked to finish it
 #endif
         pinh(cs)                                              '  deselect: the transfer is abandoned
@@ -19982,10 +20242,12 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
       last_cmd18_fail := 6                                                      ' Path 6: R1 timeout (CMD18 never acknowledged)
       DEBUG[CH_SECTOR]("  [readSectors] CMD18 R1 NEVER ARRIVED (cmd() timed out)")
       pinh(cs)
+      card_state := CS_UNKNOWN                                                  ' a data command the card did not answer
     elseif resp <> $00
       last_cmd18_fail := 1                                                      ' Path 1: R1 reject
       DEBUG[CH_SECTOR]("  [readSectors] CMD18 failed, R1=", uhex_byte_(resp))
       pinh(cs)
+      card_state := CS_UNKNOWN                                                  ' an in-range read refused: the R1 is no answer the card's state explains
     else
       ' Read each sector
       sectors_read := 0
@@ -20001,6 +20263,8 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
         ' Wait for data token ($FE) for this sector
         if waitDataToken() < 0
           last_cmd18_fail := 2                                                  ' Path 2: data token fail
+          if last_cmd18_result == 1
+            card_state := CS_UNKNOWN                                            ' no token in the card's read time: what it is doing instead is not known
           DEBUG[CH_SECTOR]("  [readSectors] No data token for sector ", udec_(start_sector + sectors_read))
           quit                                                                  ' Exit loop on error
 
@@ -20217,6 +20481,7 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
           ' the reason for the abort with its own.
           if sendStopTransmission() < 0
             recoverToIdle()
+            card_state := CS_UNKNOWN                                            ' the stop of a stream still running was not confirmed
           else
             pinh(cs)
           DEBUG[CH_SECTOR]("  [readSectors] CMD23 path: ABORTED at ", udec_(sectors_read), " of ", udec_(count), " - stream stopped deliberately, nothing inferred about CMD23")
@@ -20231,7 +20496,8 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
             cmd23_supported := FALSE
             card_warning_flags &= !CC_CMD23_SUPPORTED                           ' the published bit follows the flag, or it advertises what we no longer do
             last_cmd23_used := FALSE
-            sendStopTransmission()
+            if sendStopTransmission() < 0
+              card_state := CS_UNKNOWN                                          ' a card still sending after its count, and a stop that was not confirmed
           pinh(cs)                                                              ' Deselect card
           DEBUG[CH_SECTOR]("  [readSectors] CMD23 path: ", udec_(sectors_read), " sectors, no CMD12 needed")
 
@@ -20262,6 +20528,7 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
             DEBUG[CH_SECTOR]("  [readSectors] CMD12 R1 error (tolerated, all ", udec_(count), " sectors received)")
           else
             last_cmd18_fail := 3                                                ' Path 3: CMD12 fail, data incomplete
+            card_state := CS_UNKNOWN                                            ' a stream stopped short whose stop was not confirmed
             ' *** THE COUNT STANDS, as in the rest of the method. *** The CMD23 arm ten
             ' lines up meets the identical situation -- the stream stopped short -- and says
             ' "Leave sectors_read at the count actually validated". A failed CMD12 says the
@@ -20707,7 +20974,8 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
   '     and the call reports WR_RUNG_BUSY: the card is still busy and is not addressed. When
   '     the re-initialisation fails, the attempt's own status is returned, and the state it
   '     leaves (card, clock, CRC and high-speed flags) is the one reinitForResend() describes
-  '     for that failure; the next command may fail.
+  '     for that failure, and the card's state is unknown: the next command runs the recovery
+  '     ladder before it talks to the card.
   ' A write error ($0D) does not enter the ladder, and neither does a refused CMD24 (R1 bit
   ' 3), whose re-send needs no recovery: the card never executed it.
   '
@@ -21279,6 +21547,15 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
     ' recorded: the status this write returns is unchanged.
     if write_busy_expired
       card_wedged := TRUE
+    ' *** AND A WRITE THAT FAILED WITHOUT AN ANSWER LEAVES THE CARD'S STATE UNKNOWN. *** The
+    ' busy wait that ran out; the CMD24 or the data response that never came (E_TIMEOUT with
+    ' no expired burst); an expired burst the card did not answer, or that stopped before SCK
+    ' finished; and rung 2's re-initialisation, which failed or was followed by a re-send that
+    ' failed. The next command runs the recovery ladder before it talks to the card. A block
+    ' the card answered -- refused, rejected, or an expired one it refused or kept -- leaves the
+    ' card where it says it is, between commands.
+    if write_busy_expired OR rung == WR_RUNG_REINIT OR (status == E_TIMEOUT AND (xfi_late <> XFI_LATE_SCK_DONE OR resp < 0))
+      card_state := CS_UNKNOWN
 #ifdef SD_WRITE_TRACE
   wtFinish(attempt, xfi_late)                                                   ' last: CS is high and no command follows
 #endif
@@ -21352,7 +21629,10 @@ PRI reinitForResend() : status | resp, deadline, acmd41_arg, bReady
 ' waits in send_command() for all of it.
 '
 ' WHAT A FAILURE LEAVES. The write fails with the attempt's own status; the driver's mode
-' does not change, and nothing re-initialises the card until mount() or initCardOnly().
+' does not change. The write leaves the card's state unknown (card_state CS_UNKNOWN), so the
+' next command that may talk to the card runs the recovery ladder first (recoverCard()), which
+' calls this method again as part of its proof; reinit_failed tells it that the three settings
+' kept above, and not the flags, are the session's.
 '   - CMD0 never answered idle (E_TIMEOUT or E_BAD_RESPONSE): the card may not have been
 '     reset at all. cmd_crc_on and hs_mode_active keep their values, and the clock is given
 '     back as it was (the high-speed clock included). The next command may fail.
@@ -21506,6 +21786,7 @@ PRI reinitForResend() : status | resp, deadline, acmd41_arg, bReady
   applySPISpeed(reinit_target)
 #endif
 
+  reinit_failed := status <> SUCCESS                    ' the recovery ladder then takes the session's settings from reinit_target, reinit_crc_on and reinit_hs
 #ifdef SD_INCLUDE_HEALTH
   diag_write_reinits++
 #endif
@@ -21961,6 +22242,19 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
     card_wedged := FALSE
   if write_busy_expired
     card_wedged := TRUE
+
+  ' THE CARD'S STATE AFTER A TRANSFER THAT DID NOT END CLEANLY IS UNKNOWN, on every recorded
+  ' path but one. No R1 to CMD25, no data response to a block, a busy past its ceiling, or a
+  ' burst that could not be closed (paths 1, 3, 5, 12, 13) leave the card where nothing was
+  ' sent to stop it. A refused or
+  ' rejected block (4, 10, 11) is stopped with the $FD, and nothing confirms that the card took
+  ' it: a card that has already left the write's data phase by itself reads the $FD as the
+  ' start of a command, and its write stays open until CMD12 or CMD0. A busy after the stop (6)
+  ' and a status check after it that failed (7) say the card is not where the stop should have
+  ' left it. Only a CMD25 the card refused with an R1 (2) leaves it answering on the grid, with
+  ' no data phase begun. The next command runs the recovery ladder before it talks to the card.
+  if last_cmd25_fail <> 0 AND last_cmd25_fail <> 2
+    card_state := CS_UNKNOWN
 
   ' Per-handle coherence, from that count (see refreshHandleBuffers()). The blocks it
   ' counts hold the caller's bytes, sector N at p_buffer + (N - start_sector) * 512, and
@@ -22588,7 +22882,406 @@ PRI recoverToIdle() : status
       sp_transfer_8($FF)                                ' 160 more clocks - extended recovery
     if pinr(miso) == 0
       DEBUG[CH_RECOVER]("  [recoverToIdle] FAILED: card holding MISO low after 240 clocks")
+      card_state := CS_UNKNOWN                          ' the card did not let go: the next command runs the recovery ladder first
       status := E_IO_ERROR                              ' Card stuck - caller must handle
+
+PRI recoverCard() : status | rung
+' THE RECOVERY LADDER. Bring a card whose state is not known (card_state CS_UNKNOWN or
+' CS_WEDGED) back to a known one without power, or report that it could not be. Run by the
+' worker between commands, before a command that may talk to the card (fs_worker()).
+'
+' The rungs, in order. Each ends what a card may still be in the middle of, a different way,
+' and each is followed by the same proof:
+'   L1  CS high, 80 clocks: a command half received by a card that resets at CS.
+'   L2  CS low, MISO watched for LADDER_WATCH_MS before anything is sent: a constant $00 is a
+'       busy, waited out for up to LADDER_BUSY_MS; other bytes are a read still streaming,
+'       stopped with CMD12; $FF throughout is an idle line. What it saw decides L5.
+'   L3  CS low, $FF $FD $FF, and the busy waited out: the stop token a card still in a
+'       multi-block write's data phase is waiting for.
+'   L4  CS low, CMD12: a card whose write stays open until CMD12, and a read stream.
+'   L5  CS low, the multi-block start token $FC, 512 bytes of $FF and the CRC $FFFF, then L3
+'       and L4 again: a card that waits for a whole data block, given one it must refuse. The
+'       CRC-16 of 512 bytes of $FF is $7FA1 (Physical Layer 4.5), so $FFFF is wrong for the
+'       block, and the block is sent only to a card the session has checking write CRC
+'       (cmd_crc_on, and not CW_NO_DATA_CRC): a card that does not check it could store the
+'       block. It is sent only when L2 saw an idle line and no CMD0 of the run got any R1, the
+'       one observation of a card waiting for data; otherwise L5 is skipped and says why
+'       (ladder_l5).
+'   L6  For k = 1 to 7: CS low, k single clocks, then CMD0. A card that counts bytes on a grid
+'       our transfers have moved off is met on its own grid at one of the seven offsets.
+'   L7  At the 400 kHz identification clock, up to five times: 400 clocks with CS high, ten
+'       bytes with CS low, then CMD0 -- the start of init's own sequence, repeated last.
+' THE PROOF, the same after every rung: CMD0 answered with the idle bit (each rung's own CMD0),
+' then reinitForResend() -- CMD8, ACMD41, CMD58, CMD16 on SDSC, CMD59 as the session had it,
+' the session's clock, and a high-speed card switched back once the command ends -- then CMD13
+' answered clean (skipped on a CW_CMD13_UNRELIABLE card), then sector 0 read with its CRC
+' checked. The first rung whose proof passes makes the state CS_READY. When none does it is
+' CS_WEDGED; a later command runs the ladder again.
+'
+' WHAT IT KEEPS AND WHAT IT DROPS. The session stays: the mount, the handles, the geometry, the
+' open handles' buffers (a dirty one holds bytes the card has not been given, and its next
+' flush writes them). The three shared sector caches are dropped, whatever the outcome: they
+' hold only clean copies of card sectors, and the card's contents behind a state nobody could
+' see are not vouched for. The clock, the CRC checking and the high-speed mode the session ran
+' with are taken when the state first became unknown (ladderBegin()) and given back by the
+' proof. The worker's transfer-level test arming is set aside for the run, as for the driver's
+' own FAT[1] transfers, so a fault armed for the caller's transfer is not spent on the ladder's.
+'
+' HOW LONG IT CAN TAKE. Every wait is bounded. Each of the run's 17 CMD0s waits LADDER_NCR_POLLS
+' bytes for its R1 (ladderCmd0()), about 24 bytes in all with its frame: 0.5 ms at the 400 kHz
+' identification clock, microseconds at the working clock. So with every other wait at its bound
+' and no CMD0 ever answered idle, the rungs take about 5 s: L2 1.2 s (the 100 ms watch, then a
+' CMD12's 100 ms R1 wait and its busy wait of up to WRITE_TIMEOUT_MS), L3 0.5 s, L4 1.1 s,
+' L5 2.2 s, and L1, L6 and L7 a few milliseconds. A card that answers nothing and drives nothing
+' -- an empty socket -- takes about 0.2 s: the watch, and the CMD12's R1 wait. A proof that
+' starts can take about 19.5 s more (reinitForResend()'s 13 s, whose commands keep cmd()'s 1 s
+' wait and whose ACMD41 loop is where a card slow to initialise is waited for; the CMD13's 0.1 s;
+' a sector read's CMD17 and start-token waits). No rung, CMD0 of L6 or L7, or proof is started
+' once LADDER_BUDGET_MS (25 s) has passed, so a run ends within about 45 s, the budget plus one
+' proof begun just before it ran out; that outer bound is reached only by a card whose CMD0s
+' keep answering idle and whose proofs keep failing. The caller's cog waits in send_command()
+' for all of it.
+'
+' @returns status - SUCCESS when a rung's proof passed, E_CARD_WEDGED when none did
+' @local rung - The rung being tried, 1..LADDER_RUNGS
+
+#ifdef SD_INCLUDE_TEST_HOOKS
+  quietTestHooks()
+#endif
+  ladderBegin(FALSE)
+  status := E_CARD_WEDGED
+  repeat rung from 1 to LADDER_RUNGS
+    if ladderOverBudget()
+      quit
+    ladder_reached := rung
+    if ladderRung(rung)
+      ifnot ladderOverBudget()
+        if ladderProof()
+          ladder_recovered := rung
+          status := SUCCESS
+          quit
+  ladderEnd(status == SUCCESS)
+#ifdef SD_INCLUDE_TEST_HOOKS
+  wakeTestHooks()
+#endif
+  DEBUG[CH_RECOVER]("  [recoverCard] rung reached ", udec_(ladder_reached), ", recovered ", udec_(ladder_recovered), ", ", udec_(ladder_ms), " ms")
+
+PRI initLadder() : bIdle | rung
+' The recovery ladder inside init, for a card that answered none of init's CMD0s. The same
+' rungs as recoverCard(), with the proof cut to its first step, a CMD0 answered idle: the rest
+' of the proof is the init that follows, which learns everything about the card from scratch.
+' Nothing about the card is known yet, so the CRC checking is OFF (initCard() has just said so)
+' and L5 never sends its block. Bounded as recoverCard() is, without the proof: about 5 s with
+' every wait at its bound, about 0.2 s on an empty socket.
+'
+' @returns bIdle - TRUE when a rung's CMD0 was answered with the idle bit
+' @local rung - The rung being tried, 1..LADDER_RUNGS
+
+#ifdef SD_INCLUDE_TEST_HOOKS
+  quietTestHooks()
+#endif
+  ladderBegin(TRUE)
+  repeat rung from 1 to LADDER_RUNGS
+    if ladderOverBudget()
+      quit
+    ladder_reached := rung
+    if ladderRung(rung)
+      ladder_recovered := rung
+      bIdle := TRUE
+      quit
+  ladderEnd(bIdle)
+#ifdef SD_INCLUDE_TEST_HOOKS
+  wakeTestHooks()
+#endif
+  DEBUG[CH_RECOVER]("  [initLadder] rung reached ", udec_(ladder_reached), ", CMD0 answered idle at rung ", udec_(ladder_recovered), ", ", udec_(ladder_ms), " ms")
+
+PRI ladderClearRecord()
+' Clear the recovery ladder's record (getCardRecovery()): no run yet.
+
+  ladder_runs := 0
+  ladder_reached := 0
+  ladder_recovered := 0
+  ladder_ms := 0
+  ladder_l2 := LW_NOT_RUN
+  ladder_l5 := LB_NOT_REACHED
+
+PRI ladderBegin(bFresh)
+' Start one run of the ladder: its record, its clock, and the session's settings the proof
+' gives back. The settings are taken on the first run after the card's state became unknown,
+' and kept through the runs that follow a failed one (CS_WEDGED), whose flags a failed proof
+' may have changed. When the fault was a re-initialisation that failed, reinitForResend()'s own
+' record holds the settings from before it. init passes bFresh: its settings are its own.
+'
+' @param bFresh - TRUE to take the settings as they stand, whatever the card's state
+
+  ladder_runs++
+  ladder_reached := 0
+  ladder_recovered := 0
+  ladder_ms := 0
+  ladder_l2 := LW_NOT_RUN
+  ladder_l5 := LB_NOT_REACHED
+  ladder_heard := FALSE
+  if bFresh OR card_state <> CS_WEDGED
+    if reinit_failed AND NOT bFresh
+      ladder_target := reinit_target
+      ladder_crc_on := reinit_crc_on
+      ladder_hs := reinit_hs
+    else
+      ladder_target := current_spi_target_hz
+      ladder_crc_on := cmd_crc_on
+      ladder_hs := hs_mode_active
+  ladder_t0_lo, ladder_t0_hi := tbRead()
+
+PRI ladderEnd(bRecovered)
+' End one run of the ladder: how long it took, the card's state, and the shared caches dropped.
+'
+' @param bRecovered - TRUE when a rung's proof passed
+
+  ladder_ms := ladderElapsedMs()
+  card_state := bRecovered ? CS_READY : CS_WEDGED
+  if bRecovered
+    card_no_answer := FALSE                             ' the silence of a rung before the one that worked is not the command's own
+  invalidateAllCaches()
+  pinh(cs)
+
+PRI ladderElapsedMs() : ms | lo, hi, dhi
+' Milliseconds since ladderBegin(), from the worker's 64-bit reading of the counter: a run can
+' outlast a wrap of the lower long. Worker cog only.
+'
+' @returns ms - Whole milliseconds since the run began
+' @local lo - The counter's lower long now
+' @local hi - Its upper long, made true by tbRead()
+' @local dhi - Upper-long difference, less the borrow from the lower long
+
+  lo, hi := tbRead()
+  dhi := hi - ladder_t0_hi
+  if lo +< ladder_t0_lo
+    dhi--
+  ms, _ := div64(dhi, lo - ladder_t0_lo, clkfreq / 1000)
+
+PRI ladderOverBudget() : bOver
+' TRUE once the run has used LADDER_BUDGET_MS: no further rung, CMD0 or proof is started.
+
+  bOver := ladderElapsedMs() >= LADDER_BUDGET_MS
+
+PRI ladderRung(rung) : bIdle | attempt, saved_hz
+' One rung of the ladder: its action, then its CMD0 (several, on L6 and L7). See recoverCard()
+' for what each rung is for. CS is high when it returns.
+'
+' @param rung - 1..LADDER_RUNGS
+' @returns bIdle - TRUE when a CMD0 of this rung was answered with the idle bit
+' @local attempt - L6's single-clock count; L7's attempt
+' @local saved_hz - L7: the clock target to give back after the identification-rate attempts
+
+  case rung
+    1:
+      pinh(cs)
+      sp_read_ff(0, INIT_DUMMY_BYTES)                                           ' 80 clocks with CS high
+      bIdle := ladderCmd0()
+    2:
+      ladderWatch()
+      bIdle := ladderCmd0()
+    3:
+      ladderStopToken()
+      bIdle := ladderCmd0()
+    4:
+      ladderStop()
+      bIdle := ladderCmd0()
+    5:
+      if ladderBlock()
+        ladderStopToken()
+        ladderStop()
+        bIdle := ladderCmd0()
+    6:
+      repeat attempt from 1 to LADDER_GRID_STEPS
+        if ladderOverBudget()
+          quit
+        pinl(cs)
+        ladderSingleClocks(attempt)
+        if ladderCmd0()
+          bIdle := TRUE
+          quit
+    7:
+      saved_hz := current_spi_target_hz
+      applySPISpeed(INIT_SPI_FREQ)
+      repeat attempt from 1 to LADDER_SLOW_TRIES
+        if ladderOverBudget()
+          quit
+        pinh(cs)
+        sp_read_ff(0, LADDER_SLOW_FLUSH)                                        ' 1 ms of clocks with CS high
+        pinl(cs)
+        sp_read_ff(0, INIT_DUMMY_BYTES)                                         ' ten bytes with CS low
+        if ladderCmd0()
+          bIdle := TRUE
+          quit
+      applySPISpeed(saved_hz)
+  pinh(cs)
+
+PRI ladderCmd0() : bIdle | resp
+' The first step of the proof: CMD0. An idle answer is the one correct answer to it (7.2.1), so
+' it also ends the wedge history, as init's own CMD0 does. Any R1 at all is recorded as heard,
+' which tells L5 the card is not waiting for a data block.
+'
+' ITS R1 WAIT IS LADDER_NCR_POLLS BYTES, NOT cmd()'s 1 s. CMD0 is a reset: a card that takes it
+' answers within NCR, and a card that does not answer within NCR has not taken it, however long
+' the wait. A card that is merely slow to finish initialising is waited for by ACMD41's own
+' bounded loop in the proof's re-initialisation, not here. The bound goes through the one frame
+' builder (cmd() and cmdWithCRC(), see the bounded poll there), so this frame is built exactly
+' as every other command's is.
+'
+' @returns bIdle - TRUE when CMD0 was answered with exactly the idle bit
+' @local resp - CMD0's R1
+
+  cmd_r1_polls_left := LADDER_NCR_POLLS
+  resp := cmd(CMD0, 0)
+  cmd_r1_polls_left := 0                                                        ' an R1 that arrived first leaves the count standing; no later command may meet it
+  if cmd_r1_ms >= 0
+    ladder_heard := TRUE
+    if resp == R1_IN_IDLE
+      card_wedged := FALSE
+      bIdle := TRUE
+
+PRI ladderWatch() | t0, resp
+' L2: CS low, and MISO watched before anything is sent, for LADDER_WATCH_MS. A $00 is a card
+' holding the line busy, waited out for up to LADDER_BUSY_MS; any other byte that is not $FF is
+' a card still sending data, stopped with CMD12; $FF throughout is an idle line. The finding is
+' kept in ladder_l2. CS is high when it returns.
+'
+' @local t0 - GETCT() at the start of the watch
+' @local resp - The byte MISO gave
+
+  pinl(cs)
+  ladder_l2 := LW_IDLE
+  t0 := GETCT()                                                                 ' lower-long deadline: 100 ms, far under a wrap
+  repeat
+    resp := sp_transfer_8($FF)
+    if resp == $00
+      ladder_l2 := ladderBusyWait() ? LW_BUSY_ENDED : LW_BUSY_HELD
+      quit
+    if resp <> $FF AND resp <> RX_EXPIRED                                       ' an expired receive is no byte
+      ladder_l2 := LW_STREAM
+      sendStopTransmission()                                                    ' CS still low, as every stop of a stream is sent
+      quit
+    if (GETCT() - t0) +>= clkfreq / 1000 * LADDER_WATCH_MS
+      quit
+  pinh(cs)
+
+PRI ladderBusyWait() : bReleased | t0
+' Clock $FF with CS as the caller has it until MISO reads $FF, for up to LADDER_BUSY_MS.
+'
+' @returns bReleased - TRUE when MISO read $FF inside the bound
+' @local t0 - GETCT() at the start of the wait
+
+  t0 := GETCT()                                                                 ' lower-long deadline: 500 ms, far under a wrap
+  repeat
+    if sp_transfer_8($FF) == $FF
+      return TRUE
+    if (GETCT() - t0) +>= clkfreq / 1000 * LADDER_BUSY_MS
+      return FALSE
+
+PRI ladderStopToken()
+' L3: CS low, $FF, the Stop Tran token $FD, the stuff byte $FF, then the busy waited out. A card
+' in a multi-block write's data phase takes the $FD as the stop and goes busy while it closes
+' the write. CS is high when it returns.
+
+  pinl(cs)
+  sp_transfer_8($FF)
+  sp_transfer_8(TOKEN_STOP_TRAN)
+  sp_transfer_8($FF)
+  ladderBusyWait()
+  pinh(cs)
+
+PRI ladderStop()
+' L4: CS low, then CMD12 through sendStopTransmission(): the frame, its R1 and the busy after
+' it. CS is high when it returns.
+
+  pinl(cs)
+  sendStopTransmission()
+  pinh(cs)
+
+PRI ladderBlock() : bSent
+' L5: give a card that waits for a whole data block one it must refuse: CS low, the start token
+' $FC, 512 bytes of $FF, and the CRC $FFFF (the block's own CRC-16 is $7FA1), then its data
+' response and its busy. Sent only to a card the session has checking write CRC, and only when
+' L2 saw an idle line and no CMD0 of the run got any R1. Otherwise nothing is sent, and
+' ladder_l5 says which reason stopped it. CS is high when it returns.
+'
+' @returns bSent - TRUE when the block was sent
+
+  if NOT ladder_crc_on OR (card_warning_flags & CW_NO_DATA_CRC)
+    ladder_l5 := LB_SKIP_CRC_OFF                                                ' a card not checking write CRC could store the block
+    return FALSE
+  if ladder_l2 <> LW_IDLE OR ladder_heard
+    ladder_l5 := LB_SKIP_NOT_WAITING                                            ' the card answered, or the line was not idle: it is not waiting for a block
+    return FALSE
+  pinl(cs)
+  sp_transfer_8(TOKEN_START_MULTI_WRITE)
+  sp_read_ff(0, SECTOR_SIZE)                                                    ' the 512 data bytes, every one $FF
+  sp_transfer_8($FF)                                                            ' the CRC, $FFFF: wrong for this block
+  sp_transfer_8($FF)
+  if waitDataResponse() >= 0
+    ladderBusyWait()                                                            ' a refusal can be followed by a short busy
+  pinh(cs)
+  ladder_l5 := LB_SENT
+  bSent := TRUE
+
+PRI ladderSingleClocks(clocks) | t0
+' L6: single clocks on SCK with CS as the caller left it (low), MOSI held high. Both data pins
+' leave smart-pin mode for them and are rebuilt after, as at every streamer burst: SCK clocks
+' every sync-serial pin whose B-input it drives, and clocks that are not a whole byte would
+' leave MOSI's transmitter and MISO's receiver part-way through a word, misframing every later
+' transfer. SCK's own transition pin makes the clocks: Y transitions, two per clock, and its IN
+' rises when they are done.
+'
+' @param clocks - Clocks to send, 1..LADDER_GRID_STEPS
+' @local t0 - GETCT() at the start of the wait for SCK's IN
+
+  pinclear(miso)                                                                ' no receiver to be clocked part-way through a word: a floating input
+  pinclear(mosi)                                                                ' no transmitter either ...
+  pinh(mosi)                                                                    ' ... and DataIn held high, so the clocks carry no start bit
+  akpin(sck)
+  wypin(sck, clocks << 1)                                                       ' two transitions per clock
+  t0 := GETCT()                                                                 ' lower-long bound: 1 ms, far longer than 14 transitions at 400 kHz
+  repeat until pinr(sck) OR ((GETCT() - t0) +>= clkfreq / 1000)
+  pinfloat(mosi)                                                                ' FLTL - reset smart pin
+  WRPIN(mosi, spi_tx_mode)                                                      ' P_SYNC_TX | P_OE | B-input->SCK
+  WXPIN(mosi, %1_00111)                                                         ' Start-stop mode, 8 bits
+  pinh(mosi)                                                                    ' DIRH - enable smart pin
+  pinfloat(miso)                                                                ' FLTL - reset smart pin
+  WRPIN(miso, spi_rx_mode)                                                      ' P_SYNC_RX | B-input->SCK
+  WXPIN(miso, miso_wxpin)                                                       ' Adaptive sample mode
+  pinh(miso)                                                                    ' DIRH - enable smart pin
+
+PRI ladderProof() : bOk | r1, st, saved_reinits
+' The rest of the proof after a rung's CMD0 was answered idle: the card's SPI-mode bring-up with
+' the session's settings given back, CMD13 answered clean, and sector 0 read with its CRC
+' checked (readSector(), which also checks the card's status after the read).
+'
+' @returns bOk - TRUE when all three passed
+' @local r1 - reinitForResend()'s status, then CMD13's R1
+' @local st - CMD13's status byte
+' @local saved_reinits - SD_INCLUDE_HEALTH only: the write path's re-initialisation count, which the ladder's own does not add to
+
+  cmd_crc_on := ladder_crc_on                                                   ' what reinitForResend() takes as the session's, to give back
+  hs_mode_active := ladder_hs
+  current_spi_target_hz := ladder_target
+#ifdef SD_INCLUDE_HEALTH
+  saved_reinits := diag_write_reinits
+#endif
+  r1 := reinitForResend()
+#ifdef SD_INCLUDE_HEALTH
+  diag_write_reinits := saved_reinits                                           ' getWriteRecovery() counts the write path's re-initialisations only
+#endif
+  if r1 <> SUCCESS
+    return FALSE
+  ifnot (card_warning_flags & CW_CMD13_UNRELIABLE)
+    r1, st := sendCmd13Transaction()
+    if r1 <> 0 OR st <> 0
+      return FALSE
+  sec_in_buf := -1                                                              ' a read from the card, never the cache
+  if readSector(0, BUF_DATA) <> SUCCESS
+    return FALSE
+  bOk := TRUE
 
 #ifdef SD_INCLUDE_DEBUG
 PRI sendCmd13Transaction() : r1, status | idx, resp, timeout, pre_long, pre_late
@@ -22723,6 +23416,14 @@ PRI sendCmd13Transaction() : r1, status | idx, resp, timeout
     last_cmd13_status := status
     if r1 <> 0 OR status <> 0
       last_cmd13_error := (r1 << 8) | status
+
+  ' A REPLY THAT CANNOT BE TRUE LEAVES THE CARD'S STATE UNKNOWN. probeCmd13()'s rule, applied to
+  ' every CMD13 on a card whose CMD13 is relied on: no R1 within the wait, an R1 with bit 7 set,
+  ' or three or more error bits at once in the status byte. The command that asked goes on with
+  ' what it was told; the next command runs the recovery ladder before it talks to the card.
+  if cmd13_reliable
+    if r1 == -1 OR (r1 & $80) OR (r1 >= 0 AND ONES status >= 3)
+      card_state := CS_UNKNOWN
 
 PRI probeCmd13() | r1, status
 ' Probe CMD13 reliability at end of initCard().

@@ -114,6 +114,12 @@ Every method that can fail returns `SUCCESS` (0) or a negative error code — ne
 boolean, so compare against 0 rather than testing truthiness. See
 [ERROR-HANDLING-GUIDE.md](DOCs/ERROR-HANDLING-GUIDE.md).
 
+After a fault that leaves the card in a state the driver cannot see, the call that met it
+returns its own error, and the next call that talks to the card first runs the driver's recovery
+ladder. When the ladder cannot bring the card back, that call returns `E_CARD_WEDGED`: call again
+(later calls, and `unmount()` then `mount()`, run the ladder again), and if it persists power-cycle
+the card (not reseat it), then check the volume.
+
 ### Running the Demo Shell
 
 ```bash
