@@ -11,7 +11,7 @@
 
 The driver internally uses two distinct mechanisms to read MISO from the SD card:
 
-- **Path A — smart-pin direct (`sp_transfer_8`):** every single-byte transfer (command responses, register reads, CRC bytes, start-token polling). Sample mode is controlled by the MISO smart pin's `WXPIN[5]` bit, computed inside `applySPISpeed` as a function of half-period.
+- **Path A — smart-pin direct (`sp_transfer_8`, `sp_read_ff`, `sp_poll_ff`, `sp_transfer_32`):** every byte that is not sector data: command responses, register reads, CRC bytes and start-token polling. **Every byte is sampled on-edge, at every half-period.** Each primitive loads the on-edge `WXPIN` value into MISO before it receives. The driver also computes a separate value, `miso_wxpin`, inside `applySPISpeed` from the half-period: pre-edge at hp ≤ 5. It is written to MISO between transfers, but the next byte primitive replaces it, so it never sets how a byte is sampled. The Path A methods below change and report that computed value only.
 - **Path B — streamer DMA (`STREAM_RX_BASE`):** every 512-byte sector transfer. Sample timing is controlled by `align_delay`, the cog `WAITX` between starting SCK and starting the streamer.
 
 Cards with tight timing margins (notably old SDSC cards with long `t_OD`) may need the host-side sample point to be tuned away from the driver's defaults. The driver's *internal* logic adapts based on hp; the diagnostic API below lets diagnostic tooling probe the design space at runtime without recompiling.
@@ -39,25 +39,24 @@ Without that pragma, calling any `debug*` method here produces a compile error. 
 
 ### `debugSetSampleMode(mode)`
 
-Force MISO sample mode for the smart-pin direct path.
+Set the override that `miso_wxpin` is computed from. **It does not change how bytes are sampled.** The byte primitives load on-edge before every receive, so bytes stay on-edge in every mode. A sweep over this axis measures nothing.
 
-| Mode | Effect |
+| Mode | Value computed into `miso_wxpin` |
 |---|---|
-| `-1` | Auto-by-hp (default): pre-edge for hp ≤ `pre_edge_threshold`, on-edge otherwise |
+| `-1` | Auto-by-hp (default): pre-edge for hp ≤ `PRE_EDGE_HP_THRESH` (5), on-edge otherwise |
 | `0` | Force pre-edge (`%0_00111`): sample ~1 sysclk before SCK rising edge |
 | `1` | Force on-edge (`%1_00111`): sample ~2 sysclks past SCK rising edge |
 
-Out-of-range values are silently ignored. The change re-applies `WXPIN` to MISO immediately so subsequent transfers use the new value.
+Out-of-range values are silently ignored. The worker writes the new value to MISO between commands, and the next byte transfer replaces it with on-edge.
 
 ### `debugSetPreEdgeThreshold(hp_thresh)` — REMOVED in v1.8.0
 
-The auto-mode threshold is now the fixed constant `PRE_EDGE_HP_THRESH` (5): hp=4 and hp=5 use
-pre-edge, hp ≥ 6 uses on-edge. Nothing ever called this method — every sweep forced the edge
-directly with `debugSetSampleMode(0|1)`, which is unchanged and remains the way to do it.
+The auto-mode threshold is now the fixed constant `PRE_EDGE_HP_THRESH` (5): hp=4 and hp=5
+compute pre-edge into `miso_wxpin`, and hp ≥ 6 computes on-edge. Nothing ever called this method.
 
 ### `debugGetEffectiveSampleMode() : mode`
 
-Returns the actual `WXPIN[5]`-bit value currently in use on the MISO pin (`%1_00111` for on-edge, `%0_00111` for pre-edge).
+Returns `miso_wxpin`, the computed value (`%1_00111` for on-edge, `%0_00111` for pre-edge). It is not the edge bytes are sampled on, which is on-edge whatever this returns.
 
 ### `debugGetCurrentHp() : hp`
 
@@ -77,7 +76,7 @@ Set the signed integer offset added to `spi_period` (= hp) when computing the st
 - **Floor:** `align_delay` is clamped to ≥ 2 (cog needs 2 sysclks to execute `WAITX` before `XINIT`).
 - **Range:** caller may pass `[-8, +16]`; out-of-range silently ignored. The upper limit covers one full bit period (`2*hp` = 14 at the production hp=7) so a sweep can find the band's upper edge — the earlier `+8` limit left the band top unmeasured.
 
-Affects ONLY streamer-driven 512-byte sector transfers (Path B). Does NOT affect single-byte transfers — for Path A see `debugSetSampleMode`.
+Affects ONLY streamer-driven 512-byte sector transfers (Path B). Does NOT affect byte transfers, which are sampled on-edge at every hp.
 
 ### `debugGetEffectiveAlignDelay() : delay`
 
@@ -166,8 +165,8 @@ Recomputes host-side sysclk-dependent state after a caller-initiated `clkset()` 
 
 - `spi_period` (smart-pin half-period, derived from new `clkfreq`)
 - `WXPIN(sck, spi_period)` so the smart pin uses the new period
-- `miso_wxpin` (sample mode reflects new hp)
-- `WXPIN(miso, miso_wxpin)` so MISO uses the new sample mode
+- `miso_wxpin`, from the new hp
+- `WXPIN(miso, miso_wxpin)`. The byte primitives replace it with on-edge before each receive.
 - `idle_flush_clocks` (auto-flush threshold in new sysclks)
 - `idle_duty_clocks` (the idle worker's timed-duty period in new sysclks) and, as the clock's first step, the clock's re-anchor at the new `clkfreq` (the clocks before the change counted at the old rate)
 
@@ -210,7 +209,7 @@ For full per-cell + margin-summary output, see `diagnostic-tests/SD_phase_sweep_
 
 At default settings (consumer does NOT export `SD_INCLUDE_INSTRUMENT`, or does export it but does not call any `debug*` setters):
 
-- Path A: MISO `WXPIN[5]` auto-by-hp with threshold=5 → on-edge for hp ≥ 6, pre-edge for hp ≤ 5
+- Path A: every byte is sampled on-edge, at every hp
 - Path B reads: `align_delay = spi_period + 5` (offset=+5, the measured band centre) — **except at hp=4**, where the floor-cell rule keeps `align_delay = spi_period`
 - Path B writes: `tx_align_delay = 4` — **characterized, not a floor value.** See below.
 

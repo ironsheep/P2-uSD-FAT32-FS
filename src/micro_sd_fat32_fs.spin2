@@ -1724,13 +1724,16 @@ DAT  ' ---- Singleton Control ----
         spi_freq                                LONG    0                        ' Actual achieved SPI frequency (Hz)
         spi_event                               LONG    0                        ' Event config for waitse1 (%01_000000 | sck)
 
-        ' Adaptive Path A sample-mode tuning (WXPIN[5] for MISO)
-        ' miso_wxpin holds the current X value used at every MISO WXPIN call site.
+        ' MISO's smart-pin X value (WXPIN[5] selects the sample edge), set by applySPISpeed.
         ' sample_mode_override: -1=auto-by-hp (default), 0=force pre-edge, 1=force on-edge.
-        ' pre_edge_threshold: in auto mode, hp <= threshold uses pre-edge (%0_00111),
-        ' otherwise on-edge (%1_00111). Default 5 is conservative: only hp=4 and hp=5
-        ' use pre-edge, preserving on-edge behavior at hp >= 6 (sysclk >= 255 MHz at
-        ' 25 MHz target). Set by applySPISpeed; consumed by every WXPIN(_miso, ...) site.
+        ' In auto mode hp <= PRE_EDGE_HP_THRESH gives pre-edge (%0_00111), otherwise
+        ' on-edge (%1_00111).
+        ' *** IT DOES NOT SET HOW A BYTE IS SAMPLED. *** It is written to MISO by
+        ' initSPIPins, the clock-state command and the pin rebuild after each streamer
+        ' burst. But every byte primitive (sp_transfer_8, sp_read_ff, sp_poll_ff,
+        ' sp_transfer_32) loads its own on-edge X value before it receives, so every byte
+        ' is sampled on-edge at every half-period. Streamer bursts read MISO with its
+        ' smart pin cleared, so this value does not reach them either.
         miso_wxpin                              LONG    %1_00111                 ' X value for MISO WXPIN (default on-edge)
 #ifdef SD_INCLUDE_INSTRUMENT
         sample_mode_override                    LONG    -1                       ' -1 = auto-by-hp, 0 = pre-edge, 1 = on-edge
@@ -6189,8 +6192,9 @@ PUB debugOnClockChange() : status
 '' Recomputes:
 ''   - spi_period (smart-pin half-period, derived from new clkfreq)
 ''   - WXPIN(sck, spi_period) so the smart pin uses the new period (worker only)
-''   - miso_wxpin (sample mode reflects new hp)
-''   - WXPIN(miso, miso_wxpin) so MISO uses the new sample mode (worker only)
+''   - miso_wxpin, from the new hp
+''   - WXPIN(miso, miso_wxpin) (worker only). The byte primitives load their own on-edge
+''     value before each receive, so this does not change how a byte is sampled
 ''   - idle_flush_clocks (auto-flush threshold in new sysclks)
 ''   - the clock: re-anchored at the change, the clocks before it counted at the old rate (worker
 ''     only; with no worker there is no session clock to follow the change)
@@ -7002,9 +7006,11 @@ PUB debugCalcCommandCRC(op, arg) : crcByte
   crcByte := calcCommandCRC(op, arg)
 
 PUB debugGetEffectiveSampleMode() : mode
-'' DIAGNOSTIC ONLY: return the actual MISO WXPIN value currently in use (the X
-'' register value applied to the MISO smart pin). %1_00111 means on-edge,
-'' %0_00111 means pre-edge. Production applications must NOT call this.
+'' DIAGNOSTIC ONLY: return miso_wxpin, the MISO X value the driver computes from the
+'' half-period and the sample-mode override. %1_00111 means on-edge, %0_00111 means
+'' pre-edge. It is NOT the edge bytes are sampled on: every byte primitive loads its own
+'' on-edge value before it receives, so bytes are sampled on-edge at every half-period,
+'' whatever this returns. Production applications must NOT call this.
 ''
 '' @returns mode - the current miso_wxpin value (one of %1_00111 or %0_00111)
 
@@ -7208,19 +7214,20 @@ PUB setCmd23SupportOverride(mode)
   cmd23_support_override := mode
 
 PUB debugSetSampleMode(mode)
-'' DIAGNOSTIC ONLY: select MISO sample mode for the smart-pin direct (Path A)
-'' read path. This affects every sp_transfer_8 call and any byte-by-byte MISO
-'' read. For the streamer-DMA bulk path (Path B), see debugSetAlignDelayOffset.
+'' DIAGNOSTIC ONLY: set the sample-mode override that miso_wxpin is computed from.
 ''
-'' Production applications must NOT call this. The driver computes the right
-'' sample mode internally based on hp; this knob is exposed only for diagnostic
-'' tools (e.g., diagnostic-tests/SD_phase_sweep_test.spin2) that walk the
-'' parameter grid to characterize marginal cards.
+'' *** IT DOES NOT CHANGE HOW BYTES ARE SAMPLED. *** Every byte primitive
+'' (sp_transfer_8, sp_read_ff, sp_poll_ff, sp_transfer_32) loads its own on-edge X
+'' value into MISO before it receives, so bytes are sampled on-edge at every
+'' half-period whatever mode is set here; the streamer bulk path reads MISO with its
+'' smart pin cleared and is tuned by debugSetAlignDelayOffset instead. What this
+'' changes is the value miso_wxpin holds, which debugGetEffectiveSampleMode reports.
 ''
-'' Modes:
-''   -1 = auto-by-hp (default): pre-edge when hp <= pre_edge_threshold,
-''        else on-edge. The default threshold of 5 means hp=4 and hp=5 use
-''        pre-edge, hp >= 6 uses on-edge.
+'' Production applications must NOT call this.
+''
+'' Modes (the value computed into miso_wxpin):
+''   -1 = auto-by-hp (default): pre-edge when hp <= PRE_EDGE_HP_THRESH (5),
+''        else on-edge.
 ''    0 = force pre-edge (%0_00111): sample ~1 sysclk before SCK rising edge.
 ''        More tolerant of slow / older cards with long t_OD.
 ''    1 = force on-edge (%1_00111): sample ~2 sysclks past SCK rising edge.
@@ -7235,7 +7242,7 @@ PUB debugSetSampleMode(mode)
   if mode < -1 or mode > 1
     return                                                                  '  silently ignore invalid input
   sample_mode_override := mode
-  ' The worker recomputes miso_wxpin against the current half-period and applies it.
+  ' The worker recomputes miso_wxpin against the current half-period and writes it to MISO.
   if cog_id <> -1
     send_command(CMD_APPLY_CLOCK_STATE, 0, 0, 0)
 
@@ -7244,7 +7251,7 @@ PUB debugSetAlignDelayOffset(offset)
 '' to compute the streamer-DMA align_delay at every streamer-burst site.
 ''
 '' This affects ONLY streamer-driven 512-byte sector transfers (Path B). It
-'' does NOT affect single-byte transfers -- for Path A see debugSetSampleMode.
+'' does NOT affect byte transfers, which are sampled on-edge at every half-period.
 '' Production applications must NOT call this. The driver bakes in the
 '' characterized default (DAT align_delay_offset, 5).
 ''
@@ -17874,11 +17881,10 @@ PRI applySPISpeed(freq) | half_period, actual_freq
   spi_freq := actual_freq
   current_spi_target_hz := freq                                                 ' Cache target for debugOnClockChange()
 
-  ' Compute MISO WXPIN value based on hp and sample_mode_override.
-  ' This value is consumed by every WXPIN(_miso, ...) call site in the driver.
-  ' At default settings (sample_mode_override = -1, pre_edge_threshold = 5) and
-  ' hp >= 6, miso_wxpin = %1_00111 (on-edge), which is the case at
-  ' sysclk >= 255 MHz with 25 MHz SPI target.
+  ' Compute MISO's smart-pin X value from hp and sample_mode_override. It is what the
+  ' WXPIN(_miso, miso_wxpin) sites write, and the byte primitives replace it with their
+  ' own on-edge value before each receive, so it does not change how a byte is sampled
+  ' (see miso_wxpin in DAT).
 #ifdef SD_INCLUDE_INSTRUMENT
   case sample_mode_override
     0:                                                  ' Force pre-edge
@@ -18086,7 +18092,7 @@ PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx
 
               ' Configure MISO for 8-bit receive
               ' Note: wrpin already set from initSPIPins - don't use dirl which clears it!
-              WXPIN     #$27, _miso                     ' 8 bits, start-stop mode
+              WXPIN     #$27, _miso                     ' 8 bits, on-edge sample (%1_00111) at every half-period
               AKPIN     _miso                           ' Clear any pending IN flag
               DIRH      _miso                           ' Enable smart pin
 
@@ -18205,7 +18211,7 @@ PRI sp_transfer_32(txLong) : rxLong, bExpired | _sck, _mosi, _miso, tx_data, rx_
               DRVL      _mosi                           ' Enable TX smart pin
 
               ' Configure MISO for 32-bit receive
-              WXPIN     #$3F, _miso                     ' 32 bits, start-stop mode
+              WXPIN     #$3F, _miso                     ' 32 bits, on-edge sample (%1_11111) at every half-period
               DRVL      _miso                           ' Enable RX smart pin
 
               ' Start clock: 64 transitions = 32 clock cycles
@@ -18317,7 +18323,7 @@ PRI sp_read_ff(p_dst, count) : got | _sck, _mosi, _miso, tx_data, rx_byte, rx_wa
               WXPIN     #$27, _mosi                     ' 8 bits, start-stop mode (%1_00111)
               WYPIN     tx_data, _mosi
               DRVL      _mosi                           ' Enable TX smart pin
-              WXPIN     #$27, _miso                     ' 8 bits, start-stop mode
+              WXPIN     #$27, _miso                     ' 8 bits, on-edge sample (%1_00111) at every half-period
               AKPIN     _miso                           ' Clear any pending IN flag
               DIRH      _miso                           ' Enable smart pin
               WYPIN     #16, _sck                       ' 16 transitions = 8 clock cycles
@@ -18409,7 +18415,7 @@ PRI sp_poll_ff(max_bytes) : rx_byte, polled | _sck, _mosi, _miso, tx_data, rx_wa
               WXPIN     #$27, _mosi                     ' 8 bits, start-stop mode (%1_00111)
               WYPIN     tx_data, _mosi
               DRVL      _mosi                           ' Enable TX smart pin
-              WXPIN     #$27, _miso                     ' 8 bits, start-stop mode
+              WXPIN     #$27, _miso                     ' 8 bits, on-edge sample (%1_00111) at every half-period
               AKPIN     _miso                           ' Clear any pending IN flag
               DIRH      _miso                           ' Enable smart pin
               WYPIN     #16, _sck                       ' 16 transitions = 8 clock cycles
@@ -20150,16 +20156,20 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
 
           ' CMD13: Verify card internal state after multi-block read
           last_cmd18_cmd13_err := noteStatusCheck(SU_READ_SECTORS, checkCardStatus(@"readSectors")) ' CSTAT_NOT_CHECKED is kept as it is: not a fault (the test below is < 0), and not "card OK" either
-          if last_cmd18_cmd13_err < 0 AND NOT lastBlockOutOfRange(start_sector, count)
-            last_cmd18_fail := 4                                                ' Path 4: CMD13 fail
-            ' *** THE COUNT STANDS, so the user knows the read succeeded. *** Every sector
-            ' counted here arrived and matched its own data CRC, and this branch is reached
-            ' ONLY when the whole stream arrived. Zeroing would turn a fully delivered,
-            ' fully validated read into "0 sectors" because a FOLLOW-UP status transaction went wrong -- and two of
-            ' checkCardStatus()'s three failure limbs (E_TIMEOUT, and a non-zero R1) are
-            ' faults of that transaction, not statements about the data. The reason travels
-            ' in ERROR() instead, which is what the error guide tells a caller to consult.
-            DEBUG[CH_SECTOR]("  [readSectors] CMD13 FAILED, count stands at ", udec_(sectors_read))
+          ' Nested, never AND: Spin2's AND evaluates both sides, and lastBlockOutOfRange()
+          ' rewrites last_cmd18_cmd13_err -- after a check that did not fail it would turn
+          ' CSTAT_NOT_CHECKED into SUCCESS on an earlier CMD13's status bytes.
+          if last_cmd18_cmd13_err < 0
+            ifnot lastBlockOutOfRange(start_sector, count)
+              last_cmd18_fail := 4                                              ' Path 4: CMD13 fail
+              ' *** THE COUNT STANDS, so the user knows the read succeeded. *** Every sector
+              ' counted here arrived and matched its own data CRC, and this branch is reached
+              ' ONLY when the whole stream arrived. Zeroing would turn a fully delivered,
+              ' fully validated read into "0 sectors" because a FOLLOW-UP status transaction went wrong -- and two of
+              ' checkCardStatus()'s three failure limbs (E_TIMEOUT, and a non-zero R1) are
+              ' faults of that transaction, not statements about the data. The reason travels
+              ' in ERROR() instead, which is what the error guide tells a caller to consult.
+              DEBUG[CH_SECTOR]("  [readSectors] CMD13 FAILED, count stands at ", udec_(sectors_read))
       else
         ' CMD12 path: CMD12 was sent above, and the card recovered or deselected there
         if stop_status < 0
@@ -20182,19 +20192,20 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
         else
           ' CMD13: Verify card internal state after multi-block read
           last_cmd18_cmd13_err := noteStatusCheck(SU_READ_SECTORS, checkCardStatus(@"readSectors")) ' CSTAT_NOT_CHECKED is kept as it is: not a fault (the test below is < 0), and not "card OK" either
-          if last_cmd18_cmd13_err < 0 AND NOT lastBlockOutOfRange(start_sector, count)
-            ' *** THE COUNT STANDS -- same reasoning as the CMD23 arm above. ***
-            '
-            ' *** AND DO NOT OVERWRITE A REASON THE TRANSFER ALREADY RECORDED. *** The
-            ' CMD23 arm skips this check outright on a short count and says why: "the CMD13
-            ' check below would overwrite the reason for the abort with its own". This arm
-            ' does reach it, because a clean CMD12 leaves the card safe to interrogate, so
-            ' it guards instead. Without the guard a data CRC mismatch (path 7) followed by
-            ' a CMD13 hiccup would be reported as E_IO_ERROR, and the caller would lose the
-            ' one fact that distinguishes corrupt data from an unwell card.
-            if last_cmd18_fail == 0
-              last_cmd18_fail := 4                                              ' Path 4: CMD13 fail
-            DEBUG[CH_SECTOR]("  [readSectors] CMD13 FAILED, count stands at ", udec_(sectors_read))
+          if last_cmd18_cmd13_err < 0                                           ' nested, never AND -- see the CMD23 arm above
+            ifnot lastBlockOutOfRange(start_sector, count)
+              ' *** THE COUNT STANDS -- same reasoning as the CMD23 arm above. ***
+              '
+              ' *** AND DO NOT OVERWRITE A REASON THE TRANSFER ALREADY RECORDED. *** The
+              ' CMD23 arm skips this check outright on a short count and says why: "the CMD13
+              ' check below would overwrite the reason for the abort with its own". This arm
+              ' does reach it, because a clean CMD12 leaves the card safe to interrogate, so
+              ' it guards instead. Without the guard a data CRC mismatch (path 7) followed by
+              ' a CMD13 hiccup would be reported as E_IO_ERROR, and the caller would lose the
+              ' one fact that distinguishes corrupt data from an unwell card.
+              if last_cmd18_fail == 0
+                last_cmd18_fail := 4                                            ' Path 4: CMD13 fail
+              DEBUG[CH_SECTOR]("  [readSectors] CMD13 FAILED, count stands at ", udec_(sectors_read))
 
 PRI noteCmd18CrcMismatch(sector)
 ' Record a multi-block read's data CRC mismatch as path 7, the one way readSectors() records
@@ -20204,7 +20215,7 @@ PRI noteCmd18CrcMismatch(sector)
 ' @param sector - The LBA of the block that failed its check (for the debug line)
 
   last_cmd18_fail := 7                                                          ' Path 7: data CRC mismatch
-  DEBUG[CH_SECTOR]("  [readSectors] CRC MISMATCH sec ", udec_(sector), " recv=", uhex_(crc_recv), " calc=", uhex_(crc_calc), " - stopping transfer")
+  DEBUG[CH_SECTOR]("  [readSectors] CRC MISMATCH sec ", udec_(sector), " recv=", uhex_(crc_recv), " calc=", uhex_(crc_calc), " - the read fails")
 
 PRI lastBlockOutOfRange(start_sector, count) : bTolerate
 ' Whether the CMD13 after a multi-block read reported only the OUT_OF_RANGE that reading the

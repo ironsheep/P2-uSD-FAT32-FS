@@ -38,7 +38,7 @@ REAL = T.driver_source()
 # withdrawal that keeps that bit honest.
 MUTATIONS = [
     ("readR3R7 indirection goes unseen again",
-     "every command the driver issues is accounted for",
+     "initCard's CMD8 and CMD58 are seen at readR3R7()",
      lambda s: s.replace("resp := readR3R7(CMD8, CMD8_CHECK_PATTERN)",
                          "resp := readR3R7(op_cmd8_runtime, CMD8_CHECK_PATTERN)")),
 

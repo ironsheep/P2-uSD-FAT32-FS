@@ -432,6 +432,16 @@ def main():
           issued == sorted(expected_issued),
           "issued %s" % issued)
 
+    # The roster above is by NAME, and reinitForResend() also names CMD8 and
+    # CMD58 through cmd(). So a readR3R7() call the inventory stopped seeing
+    # would leave the roster unchanged. This check is by SITE: initCard's two
+    # R3/R7 commands must be seen at readR3R7() itself.
+    via_r3r7 = sorted({name for name, _, _, _, site in inventory
+                       if site == "readR3R7()"})
+    check("initCard's CMD8 and CMD58 are seen at readR3R7()",
+          via_r3r7 == ["CMD58", "CMD8"],
+          "readR3R7() sites name %s" % via_r3r7)
+
     mismatched = []
     for name, op, arg_text, value, site in inventory:
         if value is None:

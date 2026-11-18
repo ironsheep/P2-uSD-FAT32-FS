@@ -25,7 +25,7 @@ Feature flags are declared in your **top-level application file** (the file that
 | `SD_INCLUDE_REGISTERS` | Card register access: CID, CSD, SCR, SD Status | Utility | ~3 KB |
 | `SD_INCLUDE_HEALTH` | Card- and transfer-health readings a SHIPPED program may report: CRC match/mismatch/retry counts, the command-CRC probe verdict, last-command diagnostics, busy timings — **observation only, and shippable** | Utility | ~2 KB |
 | `SD_INCLUDE_DEBUG` | Debug/diagnostic methods and CRC error getters — **observation only**. Implies `SD_INCLUDE_HEALTH` | Diagnostic | ~8 KB |
-| `SD_INCLUDE_INSTRUMENT` | Characterization knobs: sample edge, streamer phase, busy limits, CMD13 policy, speed ceiling — **these change what the driver does** | Diagnostic | ~0.6 KB |
+| `SD_INCLUDE_INSTRUMENT` | Characterization knobs: streamer phase, busy limits, CMD13 policy, speed ceiling — **these change what the driver does** | Diagnostic | ~0.6 KB |
 | `SD_INCLUDE_TEST_HOOKS` | Fault injection (make a named sector's read or write fail on purpose) **and the destructive card operations**: `debugZeroRootSector()`, `debugEraseBlock()`, `debugFreeLostCluster()` | Test | ~1 KB |
 | `SD_INCLUDE_STACK_CHECK` | Worker cog stack depth measurement: a sentinel fill per `start()` and an end-mark check by the worker before each command. Adds `workerStackState()`, `workerStackEndMark()` and `workerQueue()` (the hub address of the worker's arrival-queue block -- head, tail, serving cog, serving command -- for an outside observer) | Diagnostic | ~1 KB |
 | `SD_INCLUDE_STACK_REPORT` | Measurement-build flag, normally given as a compile-line define (`-D SD_INCLUDE_STACK_REPORT`). Implies `SD_INCLUDE_STACK_CHECK` and enlarges the worker stack | Diagnostic | — |
@@ -68,9 +68,9 @@ axis, and the axis is *what a build carrying this flag is safe to do*:
 **Why the split is drawn at "alters", and not somewhere more convenient.** A debug build is a
 legitimate thing to ship, and the reason is stated above for `SD_INCLUDE_TEST_HOOKS`: fault
 injection has no place in a product. The instrument flag fails the same test by a quieter
-mechanism. `debugSetSampleMode` and `debugSetAlignDelayOffset` move the sampling edge and the
-streamer phase; a wrong value there does not raise an error, it produces **silent whole-sector
-corruption**. Fault injection at least announces itself. A mis-tuned phase does not. So the
+mechanism. `debugSetAlignDelayOffset` moves the streamer phase; a wrong value there does not raise
+an error, it produces **silent whole-sector corruption**. (`debugSetSampleMode` sits on the same
+flag, but bytes are sampled on-edge whatever it sets; see `SPI-PHASE-MARGIN-API.md`.) Fault injection at least announces itself. A mis-tuned phase does not. So the
 capability to alter belongs on a flag a product does not carry — and *observing* stays on the flag
 a product may.
 

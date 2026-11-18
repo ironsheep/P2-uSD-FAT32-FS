@@ -477,8 +477,9 @@ PRI chooseScratch() | status, start
         start := utils.scratchRegion(@ioBuf, @refBuf, sd.cardSizeSectors(), 2)
     if start >= 0
         status := sd.readSectorRaw(utils.scratchFatSector(), @ioBuf)
-        if status == sd.SUCCESS AND utils.scratchClustersFree(@ioBuf) == 0
-            scratchSec := start
+        if status == sd.SUCCESS                             ' its own if: Spin2's AND evaluates both sides, so the region check would print after a failed read
+            if utils.scratchClustersFree(@ioBuf) == 0
+                scratchSec := start
     bScratch := utils.requireSetup(scratchSec >= 0, @"SETUP: two scratch sectors in a free cluster at the top of the volume (raw)")
 
 PRI getterGroup() | status, startMs, suiteSec
@@ -552,7 +553,7 @@ PRI dirSecHelper() | startMs
     helperBack := sd.changeDirectory(@"/")
     helperStage := 2
 
-PRI invalidateGroup() | status, reads, writes, errBefore, nChanged, snapStatus, bDrop, bOneRead, handle, handle2, handle3, written, written2, nRead, nRead2, nRead3, reads2, reads3, err2, fileSec, clus, bContent1, bContent2, bContent3
+PRI invalidateGroup() | status, reads, writes, errBefore, nChanged, snapStatus, bDrop, bOneRead, handle, handle2, handle3, written, written2, nRead, nRead2, nRead3, reads2, reads3, err2, fileSec, clus, bContent1, bContent2, bContent3, bSetup
 ' setTestInvalidateCaches(), tier by tier. A search of HKDIR for an absent name reads HKDIR's
 ' first sector through the directory tier and stops at its end mark. A refused allocation under
 ' setTestMaxClusters(ROOT_CLUSTER) reads FAT sector 0 through the FAT tier and nothing else. A
@@ -737,7 +738,10 @@ PRI invalidateGroup() | status, reads, writes, errBefore, nChanged, snapStatus, 
         bytefill(@ioBuf, 0, PEEK_BYTES)
         nRead := sd.readHandle(handle, @ioBuf, PEEK_BYTES)
         handle2 := sd.openFileRead(@hktName)
-    if utils.requireSetup(nRead == PEEK_BYTES AND utils.verifyBufferNonce(@ioBuf, PEEK_BYTES, POS_FILE) AND handle2 >= 0, @"SETUP: HKT.BIN written with this run's pattern, a handle has read its first bytes, and a second handle is open")
+    bSetup := nRead == PEEK_BYTES
+    if bSetup                                               ' its own if: Spin2's AND evaluates both sides, so the pattern check would print after a short read
+        bSetup := utils.verifyBufferNonce(@ioBuf, PEEK_BYTES, POS_FILE)
+    if utils.requireSetup(bSetup AND handle2 >= 0,@"SETUP: HKT.BIN written with this run's pattern, a handle has read its first bytes, and a second handle is open")
         utils.startTest(@"With HKT.BIN's first sector cached, a second handle's first read makes no card read; after setTestInvalidateCaches() a handle's own buffered sector still reads with no card read, and a new handle's first read reads that sector from the card, once")
         if notRunUnless(bDrop, @"setTestInvalidateCaches() did not return SUCCESS")
             utils.setCheckCountPerTest(10)
@@ -829,7 +833,7 @@ PRI invalidateDirtyGroup() | status, handle, written, writes, closeStatus, clus,
     utils.showSubTestResults()
     sd.changeDirectory(@"/")
 
-PRI failSectorGroup() | status, errBefore, resultCode, diagSector, status2, bUnderStored, bBothLanded, bSpentLanded
+PRI failSectorGroup() | status, errBefore, resultCode, diagSector, status2, bUnderStored, bBothLanded, bSpentLanded, bSeeded
 ' setTestFailSector() on the two scratch sectors, through the raw calls, which always reach the
 ' card: a one-shot write failure, a sticky read failure, a sticky failure in both directions,
 ' a one-shot one in both directions, and a one-shot write failure a read of its sector passes.
@@ -847,7 +851,12 @@ PRI failSectorGroup() | status, errBefore, resultCode, diagSector, status2, bUnd
     chooseScratch()
     ifnot bScratch
         return
-    ifnot utils.requireSetup(sd.sync() == sd.SUCCESS AND seedSector(scratchSec, POS_SCR_A) AND seedSector(scratchSec + 1, POS_SCR_B), @"SETUP: sync(), and both scratch sectors seeded with this run's pattern (raw)")
+    bSeeded := sd.sync() == sd.SUCCESS
+    if bSeeded                                              ' its own if: Spin2's AND evaluates both sides, so the sectors would be written after a failed sync()
+        bSeeded := seedSector(scratchSec, POS_SCR_A)
+    if bSeeded                                              ' its own if: Spin2's AND evaluates both sides, so the second sector would be written after a failed first
+        bSeeded := seedSector(scratchSec + 1, POS_SCR_B)
+    ifnot utils.requireSetup(bSeeded, @"SETUP: sync(), and both scratch sectors seeded with this run's pattern (raw)")
         return
 
     utils.startTest(@"A one-shot TF_WRITE arming refuses the next write of its sector with E_WRITE_REJECTED and diagnostic code 3, leaves the sector as it was, spares the sector beside it, and is spent")
@@ -916,7 +925,9 @@ PRI failSectorGroup() | status, errBefore, resultCode, diagSector, status2, bUnd
         utils.fillBufferWithNonce(@ioBuf, SECTOR_BYTES, POS_BOTH_AFTER)
         status := sd.writeSectorRaw(scratchSec, @ioBuf)
         utils.evaluateSubValue(status, @"a write after the disarm", sd.SUCCESS)
-        bBothLanded := status == sd.SUCCESS AND holds(scratchSec, POS_BOTH_AFTER)
+        bBothLanded := FALSE
+        if status == sd.SUCCESS                             ' its own if: Spin2's AND evaluates both sides, so the sector would be read and checked after a failed write
+            bBothLanded := holds(scratchSec, POS_BOTH_AFTER)
         utils.evaluateSubBool(bBothLanded, @"it landed (raw)", TRUE)
         utils.showSubTestResults()
     sd.setTestFailSector(-1, sd.TF_OFF)
@@ -939,7 +950,9 @@ PRI failSectorGroup() | status, errBefore, resultCode, diagSector, status2, bUnd
         status := sd.writeSectorRaw(scratchSec, @ioBuf)
         utils.evaluateSubValue(status, @"the write after it: the arming was spent", sd.SUCCESS)
         utils.evaluateSubValue(sd.getTestErrorCount() - errBefore, @"injections fired in all", 1)
-        bSpentLanded := status == sd.SUCCESS AND holds(scratchSec, POS_SPENT)
+        bSpentLanded := FALSE
+        if status == sd.SUCCESS                             ' its own if: Spin2's AND evaluates both sides, so the sector would be read and checked after a failed write
+            bSpentLanded := holds(scratchSec, POS_SPENT)
         utils.evaluateSubBool(bSpentLanded, @"the write landed (raw)", TRUE)
         utils.showSubTestResults()
     sd.setTestFailSector(-1, sd.TF_OFF)
@@ -1774,7 +1787,9 @@ PRI eraseAndProbe(blockStart, seedSec, erasedByte) : bErased | status, r2, bIdle
     repeat idx from 0 to PRE_BYTES - 1
         if preCap[idx] <> IDLE_BYTE
             bIdle := FALSE
-    bValue := readStatus == sd.SUCCESS AND utils.verifyBufferValue(@ioBuf, SECTOR_BYTES, erasedByte)
+    bValue := FALSE
+    if readStatus == sd.SUCCESS                             ' its own if: Spin2's AND evaluates both sides, so the value check would print after a failed read
+        bValue := utils.verifyBufferValue(@ioBuf, SECTOR_BYTES, erasedByte)
     if readStatus == sd.SUCCESS AND NOT bValue
         debug("  erased value: the SCR names ", uhex_byte_(erasedByte), ", the read's first byte is ", uhex_byte_(ioBuf[0]))
     bErased := status == sd.SUCCESS

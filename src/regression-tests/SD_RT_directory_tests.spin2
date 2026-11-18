@@ -579,11 +579,15 @@ PRI runSuiteBody() | status, bRaw, bFat1, bHint
     if bFat1Found OR bHintPlanted
         bRaw := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
         if bFat1Found
-            bFat1 := bRaw AND restoreFat1()
+            bFat1 := FALSE
+            if bRaw                                         ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be written back when the card is not in raw mode
+                bFat1 := restoreFat1()
             utils.startTest(@"CLEAN-UP: FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)")
             utils.evaluateBool(bFat1, @"FAT[1] restored in FAT1 and FAT2", TRUE)
         if bHintPlanted
-            bHint := bRaw AND restoreHint()
+            bHint := FALSE
+            if bRaw                                         ' its own if: Spin2's AND evaluates both sides, so the hint would be written back when the card is not in raw mode
+                bHint := restoreHint()
             utils.startTest(@"CLEAN-UP: FSInfo's next-free hint is written back as the suite found it, and reads back so (raw)")
             utils.evaluateBool(bHint, @"next-free hint restored", TRUE)
     utils.startTest(@"unmount() and stop() return SUCCESS")
@@ -708,7 +712,7 @@ PRI newDirGroup()
     ndCase(@"newDirectory() of an absolute path from another directory makes the directory where the path names, whatever the working directory (raw)", D_DEEPC, @"/RTDIR2/SUBB/DEEPC", D_RTDIR1)
     reuseCase()
 
-PRI ndCase(pTitle, idx, pArg, cwdIdx) | pSfn, parent, parentClus, dotDotWant, status, writes, growth
+PRI ndCase(pTitle, idx, pArg, cwdIdx) | pSfn, parent, parentClus, dotDotWant, status, writes, growth, bEntered
 ' One newDirectory() that must succeed, judged by judgeNewDir() against the growth the parent's
 ' raw state calls for (a root found with its first free slot the last of its last cluster grows,
 ' for one). The writes of a call that grew nothing are kept for the write-failure tests.
@@ -728,7 +732,10 @@ PRI ndCase(pTitle, idx, pArg, cwdIdx) | pSfn, parent, parentClus, dotDotWant, st
     _, pSfn, parent := dirInfo(idx)
     parentClus := dirClusOrRoot(parent)
     dotDotWant := (parent < 0) ? 0 : parentClus
-    ifnot utils.requireSetup(parentClus > 0 AND enterIdx(cwdIdx), @"SETUP: the parent is on the card and the working directory is the test's (raw)")
+    bEntered := FALSE
+    if parentClus > 0                                       ' its own if: Spin2's AND evaluates both sides, so the working directory would change when the parent is not on the card
+        bEntered := enterIdx(cwdIdx)
+    ifnot utils.requireSetup(bEntered, @"SETUP: the parent is on the card and the working directory is the test's (raw)")
         return
     ifnot prepareOrFail(parentClus)
         return
@@ -763,9 +770,11 @@ PRI reuseCase() | bOk, clus, firstSec, status, eStatus, eSec, eOfs
         BYTE[@entBuf] := map.NAME_DELETED
         bOk := map.writeSlots(firstSec, DOTS_BYTES, @entBuf, 1) == sd.SUCCESS
         fillerEntry(@entBuf)
-        bOk := bOk AND map.writeSlots(firstSec, DOTS_BYTES + ENTRY_BYTES, @entBuf, 1) == sd.SUCCESS
+        if bOk                                              ' its own if: Spin2's AND evaluates both sides, so the second slot would be written after a failed first
+            bOk := map.writeSlots(firstSec, DOTS_BYTES + ENTRY_BYTES, @entBuf, 1) == sd.SUCCESS
         sd.setTestInvalidateCaches()
-        bOk := bOk AND enterIdx(D_NDREUSE)
+        if bOk                                              ' its own if: Spin2's AND evaluates both sides, so the working directory would change after a failed plant
+            bOk := enterIdx(D_NDREUSE)
     ifnot utils.requireSetup(bOk, @"SETUP: NDREUSE made, its slot 2 planted raw as a deleted entry and slot 3 as a live one, and entered (raw)")
         return
     ifnot prepareOrFail(clus)
@@ -816,7 +825,9 @@ PRI chdirRefusalGroup() | handle, rtClus, bOk, bPlanted
     utils.startTestGroup(@"changeDirectory() refusals")
     rtClus := dirClusOrRoot(D_RTDIR1)
     bPlanted := FALSE
-    bOk := rtClus > 0 AND enterIdx(D_RTDIR1)
+    bOk := FALSE
+    if rtClus > 0                                           ' its own if: Spin2's AND evaluates both sides, so the working directory would change when RTDIR1 is not on the card
+        bOk := enterIdx(D_RTDIR1)
     if bOk
         bPlanted := TRUE
         bOk := plantSizedFile(rtClus)
@@ -854,7 +865,10 @@ PRI plantSizedFile(dirClus) : bOk | status, hint
     cdSlotSec := 0
     cdCellsSet := 0
     cdClus := 0
-    bOk := sd.sync() == sd.SUCCESS AND copyFirstFree(dirClus) AND slotSec <> -1
+    bOk := sd.sync() == sd.SUCCESS
+    if bOk                                                  ' its own if: Spin2's AND evaluates both sides, so the directory's sector would be copied after a failed sync()
+        bOk := copyFirstFree(dirClus)
+    bOk := bOk AND slotSec <> -1
     if bOk
         _, hint, status := map.fsInfo()
         cdClus := freeFrom(hint)
@@ -889,7 +903,7 @@ PRI unplantSizedFile()
     cdSlotSec := 0
     cdCellsSet := 0
 
-PRI cdCase(pTitle, fromIdx, pArg, toIdx, otherIdx) | toClus, otherClus, status
+PRI cdCase(pTitle, fromIdx, pArg, toIdx, otherIdx) | toClus, otherClus, status, bEntered
 ' One changeDirectory() that must succeed: its status, then the working directory by its sector
 ' and by where a create lands (scoreCwd()).
 '
@@ -904,7 +918,10 @@ PRI cdCase(pTitle, fromIdx, pArg, toIdx, otherIdx) | toClus, otherClus, status
 
     toClus := dirClusOrRoot(toIdx)
     otherClus := dirClusOrRoot(otherIdx)
-    ifnot utils.requireSetup(toClus > 0 AND otherClus > 0 AND enterIdx(fromIdx), @"SETUP: the directories the test names are on the card and the working directory is its starting one (raw)")
+    bEntered := FALSE
+    if toClus > 0 AND otherClus > 0                         ' its own if: Spin2's AND evaluates both sides, so the working directory would change when a directory is not on the card
+        bEntered := enterIdx(fromIdx)
+    ifnot utils.requireSetup(bEntered, @"SETUP: the directories the test names are on the card and the working directory is its starting one (raw)")
         return
     status := sd.changeDirectory(pArg)
     utils.startTest(pTitle)
@@ -913,7 +930,7 @@ PRI cdCase(pTitle, fromIdx, pArg, toIdx, otherIdx) | toClus, otherClus, status
     scoreCwd(toClus, otherClus)
     utils.showSubTestResults()
 
-PRI cdRefusal(pTitle, fromIdx, pArg, expected) | fromClus, status
+PRI cdRefusal(pTitle, fromIdx, pArg, expected) | fromClus, status, bEntered
 ' One changeDirectory() that must be refused with its code, the working directory left where it
 ' was.
 '
@@ -925,7 +942,10 @@ PRI cdRefusal(pTitle, fromIdx, pArg, expected) | fromClus, status
 ' @local status - changeDirectory()'s status
 
     fromClus := dirClusOrRoot(fromIdx)
-    ifnot utils.requireSetup(fromClus > 0 AND enterIdx(fromIdx), @"SETUP: the working directory is the test's starting one (raw)")
+    bEntered := FALSE
+    if fromClus > 0                                         ' its own if: Spin2's AND evaluates both sides, so the working directory would change when it is not on the card
+        bEntered := enterIdx(fromIdx)
+    ifnot utils.requireSetup(bEntered, @"SETUP: the working directory is the test's starting one (raw)")
         return
     status := sd.changeDirectory(pArg)
     utils.startTest(pTitle)
@@ -961,7 +981,7 @@ PRI labelCase() | status, kind, bFound
         utils.startTest(@"changeDirectory() of the volume label's name returns E_FILE_NOT_FOUND: the label is no directory (raw)")
         utils.recordNotRun(@"the root holds no volume label entry")
 
-PRI readFailCase() | fromClus, fromSec, status
+PRI readFailCase() | fromClus, fromSec, status, bEntered
 ' changeDirectory() whose search cannot read the working directory's first sector returns the
 ' read's own code, and the working directory stays.
 '
@@ -970,9 +990,12 @@ PRI readFailCase() | fromClus, fromSec, status
 ' @local status - changeDirectory()'s status
 
     fromClus := dirClusOrRoot(D_RTDIR1)
-    ifnot utils.requireSetup(fromClus > 0 AND enterIdx(D_RTDIR1), @"SETUP: the working directory is RTDIR1 (raw)")
+    bEntered := FALSE
+    if fromClus > 0                                         ' its own if: Spin2's AND evaluates both sides, so the working directory would change when RTDIR1 is not on the card
+        bEntered := enterIdx(D_RTDIR1)
+    ifnot utils.requireSetup(bEntered, @"SETUP: the working directory is RTDIR1 (raw)")
         return
-    fromSec := map.clusterSector(fromClus)
+    fromSec :=map.clusterSector(fromClus)
     sd.setTestInvalidateCaches()
     sd.setTestFailSector(fromSec, sd.TF_READ | sd.TF_STICKY)
     status := sd.changeDirectory(@"SUBDIR01")
@@ -1008,7 +1031,9 @@ PRI zeroClusterDirCase() | bOk, parClus, dirClus, status, sector, ofs, cdStatus,
         bOk, dirClus := makeDir(D_ZCDIR)
     if bOk
         status, sector, ofs := map.findEntry83(parClus, @dsZcdir)
-        bOk := status == sd.SUCCESS AND map.readEntry(sector, ofs, @zcSave) == sd.SUCCESS
+        bOk := status == sd.SUCCESS
+        if bOk                                              ' its own if: Spin2's AND evaluates both sides, so zcSave would be read after a failed lookup
+            bOk := map.readEntry(sector, ofs, @zcSave) == sd.SUCCESS
         bSaved := bOk
     if bOk
         bytemove(@entBuf, @zcSave, ENTRY_BYTES)
@@ -1016,10 +1041,14 @@ PRI zeroClusterDirCase() | bOk, parClus, dirClus, status, sector, ofs, cdStatus,
         utils.wr16(@entBuf, map.DE_CLUS_LO, 0)
         bOk := map.writeSlots(sector, ofs, @entBuf, 1) == sd.SUCCESS
         sd.setTestInvalidateCaches()
-        bOk := bOk AND fileClusterIn(parClus, @dsZcdir) == 0 AND enterIdx(D_ZCPAR)
+        bOk := bOk AND fileClusterIn(parClus, @dsZcdir) == 0
+        if bOk                                              ' its own if: Spin2's AND evaluates both sides, so the working directory would change after a failed plant
+            bOk := enterIdx(D_ZCPAR)
     if bOk
         map.snapInit(@snapTab, SNAP_CAP)
-        bOk := map.snapAddDirectory(@snapTab, map.ROOT_DIR) == sd.SUCCESS AND map.snapAddDirectory(@snapTab, parClus) == sd.SUCCESS
+        bOk := map.snapAddDirectory(@snapTab, map.ROOT_DIR) == sd.SUCCESS
+        if bOk                                              ' its own if: Spin2's AND evaluates both sides, so ZCPAR would be added to the snapshot after a failed first add
+            bOk := map.snapAddDirectory(@snapTab, parClus) == sd.SUCCESS
     if utils.requireSetup(bOk, @"SETUP: ZCDIR made in ZCPAR, its entry planted raw to name cluster 0, the working directory ZCPAR, and the root and ZCPAR snapshotted (raw)")
         cdStatus := sd.changeDirectory(@"ZCDIR")
         getter := sd.debugGetDirSec()
@@ -1071,7 +1100,9 @@ PRI emptyFilePathCase() | bOk, bUnmounted, rtClus, cdStatus, ndStatus, getter, u
         bUnmounted := sd.unmount() == sd.SUCCESS
         bOk := bUnmounted
     if bOk
-        bOk := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS AND plantFat1Clean()
+        bOk := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+        if bOk                                              ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be planted after raw mode failed to start
+            bOk := plantFat1Clean()
     if bUnmounted
         bOk := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS AND bOk
     ifnot utils.requireSetup(bOk, @"SETUP: CDZERO.TXT in RTDIR1 is an empty file, FAT[1] was planted clean in both FATs in raw mode, and the volume is mounted again in a session of its own (raw)")
@@ -1425,7 +1456,7 @@ PRI cyclicParentCase() | bOk, clusA, clusB, handle, status, bClean, bFsi, bPlant
         sd.setTestInvalidateCaches()
     sd.changeDirectory(@"/")
 
-PRI leakFixture() : parClus
+PRI leakFixture() : parClus | bEntered
 ' The before-state for a newDirectory() of NDFAIL in RTDIR1 that the card fails part-way:
 ' RTDIR1 entered, the before-state taken, and RTDIR1's raw state calling for no growth, so the
 ' cluster the call takes is predNewClus.
@@ -1433,7 +1464,10 @@ PRI leakFixture() : parClus
 ' @returns parClus - RTDIR1's first cluster, or 0 when a step failed (scored as setup)
 
     parClus := dirClusOrRoot(D_RTDIR1)
-    ifnot utils.requireSetup(parClus > 0 AND enterIdx(D_RTDIR1), @"SETUP: the working directory is RTDIR1 (raw)")
+    bEntered := FALSE
+    if parClus > 0                                          ' its own if: Spin2's AND evaluates both sides, so the working directory would change when RTDIR1 is not on the card
+        bEntered := enterIdx(D_RTDIR1)
+    ifnot utils.requireSetup(bEntered, @"SETUP: the working directory is RTDIR1 (raw)")
         return 0
     ifnot prepareOrFail(parClus)
         return 0
@@ -1583,7 +1617,8 @@ PRI entryReadFailCase() | bOk, parClus, firstSec, newClus, status, reads, inject
 ' @local dStatus - dirDots()'s status
 
     bOk, parClus := makeDir(D_NDRD)
-    bOk := bOk AND enterIdx(D_NDRD)
+    if bOk                                                  ' its own if: Spin2's AND evaluates both sides, so the working directory would change after a failed makeDir()
+        bOk := enterIdx(D_NDRD)
     ifnot utils.requireSetup(bOk, @"SETUP: NDRD made and entered (raw)")
         return
     ifnot prepareOrFail(parClus)
@@ -1666,7 +1701,9 @@ PRI zeroGroup() | bOk, target, growth, status, idx, sector, eStatus, eSec, eOfs,
 ' @local newClus - The cluster its entry names
 
     utils.startTestGroup(@"newDirectory() zeroes the cluster it takes")
-    bOk := enterIdx(-1) AND beginState(map.rootCluster())
+    bOk := enterIdx(-1)
+    if bOk                                                  ' its own if: Spin2's AND evaluates both sides, so the before-state would be taken after a failed changeDirectory()
+        bOk := beginState(map.rootCluster())
     if bOk
         target := predNewClus
         bOk := map.isDataCluster(target)
@@ -1726,7 +1763,8 @@ PRI spanCase() | clus, firstSec, bOk, handle, closeStatus, eStatus, eSec, eOfs
             fillerEntry(@wrBuf + eOfs)
         bOk := sd.writeSectorRaw(firstSec, @wrBuf) == sd.SUCCESS
         sd.setTestInvalidateCaches()
-        bOk := bOk AND enterIdx(D_STALE)
+        if bOk                                              ' its own if: Spin2's AND evaluates both sides, so the working directory would change after a failed write
+            bOk := enterIdx(D_STALE)
     ifnot utils.requireSetup(bOk, @"SETUP: STALE's first sector filled raw after its . and .., and STALE entered (raw)")
         return
     ifnot prepareOrFail(clus)
@@ -2700,7 +2738,11 @@ PRI workingDirDeleteGroup() | bOk, clus, status, second, handle, getter, bClean,
         bOk := enterIdx(D_WDDIR)
     if bOk
         map.snapInit(@snapTab, SNAP_CAP)
-        bOk := map.snapAddDirectory(@snapTab, map.ROOT_DIR) == sd.SUCCESS AND map.snapAddCluster(@snapTab, clus) == sd.SUCCESS AND map.snapAddFat(@snapTab, clus, clus) == sd.SUCCESS
+        bOk := map.snapAddDirectory(@snapTab, map.ROOT_DIR) == sd.SUCCESS
+        if bOk                                              ' each add its own if: Spin2's AND evaluates both sides, so each would run after a failed add
+            bOk := map.snapAddCluster(@snapTab, clus) == sd.SUCCESS
+        if bOk
+            bOk := map.snapAddFat(@snapTab, clus, clus) == sd.SUCCESS
     if utils.requireSetup(bOk, @"SETUP: WDDIR made and entered, and the root, WDDIR and its FAT sectors snapshotted (raw)")
         status := sd.deleteFile(@dpWddir)
         getter := sd.debugGetDirSec()
@@ -2720,7 +2762,9 @@ PRI workingDirDeleteGroup() | bOk, clus, status, second, handle, getter, bClean,
         handle := sd.createFileNew(@nmWdfile)
         closeIfOpen(handle)
         found, _, _ := map.findEntry83(clus, @sfWdfile)
-        bOk := handle >= 0 AND found == sd.SUCCESS AND enterIdx(D_WDFULL)
+        bOk := handle >= 0 AND found == sd.SUCCESS
+        if bOk                                              ' its own if: Spin2's AND evaluates both sides, so the working directory would change after a failed fixture
+            bOk := enterIdx(D_WDFULL)
     if utils.requireSetup(bOk, @"SETUP: WDFULL made with WDFILE.TXT in it, and entered (raw)")
         status := sd.deleteFile(@dpWdfull)
         sd.changeDirectory(@"/")
@@ -2775,8 +2819,12 @@ PRI notMountedGroup() | unmountStatus, firstNd, firstCd, rawStatus, secondNd, se
     secondNd := sd.newDirectory(@"NMDIR")
     secondCd := sd.changeDirectory(@"RTDIR1")
     allowReset()
-    bClean := status == sd.SUCCESS AND snapClean()
-    bPlanted := bFat1Found AND plantFat1Clean()                 ' after the snapshot check, which includes the FATs' first sectors
+    bClean := FALSE
+    if status == sd.SUCCESS                                 ' its own if: Spin2's AND evaluates both sides, so the snapshot would be read and judged after a failed build
+        bClean := snapClean()
+    bPlanted := FALSE
+    if bFat1Found                                           ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be planted after a failed save; after the snapshot check, which includes the FATs' first sectors
+        bPlanted := plantFat1Clean()
     mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     getter := sd.debugGetDirSec()
     found, _, _ := map.findEntry83(map.ROOT_DIR, @dsNmdir)
@@ -2877,7 +2925,11 @@ PRI past4GiBGroup() | spc, firstHigh, highClus, lowerSec, pLowerWhy, tries, next
         bOk := sd.unmount() == sd.SUCCESS
     if bOk
         bHintPlanted := TRUE
-        bOk := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS AND writeHint(highClus) AND plantFat1Clean()
+        bOk := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+        if bOk                                              ' each write its own if: Spin2's AND evaluates both sides, so each would run after a failed step
+            bOk := writeHint(highClus)
+        if bOk
+            bOk := plantFat1Clean()
         bOk := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS AND bOk
     ifnot utils.requireSetup(bOk, @"SETUP: the hint found before the suite's first write is known, the sectors 4 GiB below the cluster snapshotted where the check runs, then unmounted, the hint planted raw past LBA 8,388,608 and FAT[1] planted clean, and mounted again (raw)")
         return

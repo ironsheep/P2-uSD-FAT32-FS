@@ -382,7 +382,9 @@ PRI runSuiteBody() | status, unmounted, rawMode, bRaw, bMarked, bRestored
         utils.evaluateBool(bMarked, @"clean-shutdown bit clear in FAT1 and FAT2 (raw)", TRUE)
 
     if bFat1Found
-        bRestored := bRaw AND restoreFat1()
+        bRestored := FALSE
+        if bRaw                                             ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be written back when the card is not in raw mode
+            bRestored := restoreFat1()
         utils.startTest(@"CLEAN-UP: FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)")
         utils.evaluateBool(bRestored, @"FAT[1] restored in FAT1 and FAT2", TRUE)
     utils.startTest(@"unmount() and stop() return SUCCESS")
@@ -413,8 +415,10 @@ PRI runTests() | status
     ifnot oracleReady()
         return
     saveFat1()
-    bPlantedClean := bFat1Found AND plantFat1Clean()
-    ifnot utils.requireSetup(bPlantedClean, @"SETUP: in raw mode, FAT[1] planted with its clean-shutdown and no-disk-error bits set in both FATs, and read back (raw)")
+    bPlantedClean := FALSE
+    if bFat1Found                                           ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be planted after a failed save
+        bPlantedClean := plantFat1Clean()
+    ifnot utils.requireSetup(bPlantedClean,@"SETUP: in raw mode, FAT[1] planted with its clean-shutdown and no-disk-error bits set in both FATs, and read back (raw)")
         return
     ifnot utils.requireSetup(toMounted(), @"SETUP: mount SD card")
         return
@@ -543,9 +547,13 @@ PRI dirFixtures() : bOk | status, idx
         status := sd.newDirectory(@nmSub)
     if status == sd.SUCCESS
         status := sd.newDirectory(@nmZero)
-    bOk := status == sd.SUCCESS AND makeFile(F_INDIR)
+    bOk := status == sd.SUCCESS
+    if bOk                                                  ' its own if: Spin2's AND evaluates both sides, so the file would be made after a failed directory step
+        bOk := makeFile(F_INDIR)
     if bOk
-        bOk := sd.changeDirectory(@nmSub) == sd.SUCCESS AND makeFile(F_NEST)
+        bOk := sd.changeDirectory(@nmSub) == sd.SUCCESS
+    if bOk                                                  ' its own if: Spin2's AND evaluates both sides, so the file would be made after a failed changeDirectory()
+        bOk := makeFile(F_NEST)
     sd.changeDirectory(@nmRootPath)
     if bOk
         bOk := sd.newDirectory(@nmScan) == sd.SUCCESS
@@ -587,7 +595,9 @@ PRI dirsConfirmed() : bOk | status, count
         scanClus, status := map.dirClusterOf(map.ROOT_DIR, @sfScan)
         bOk := status == sd.SUCCESS
     if bOk
-        bOk := confirmFile(F_INDIR) AND confirmFile(F_NEST)
+        bOk := confirmFile(F_INDIR)
+    if bOk                                                  ' its own if: Spin2's AND evaluates both sides, so the second fixture would be read and printed after a failed first
+        bOk := confirmFile(F_NEST)
     if bOk
         count, status := map.countLive(scanClus)
         bOk := status == sd.SUCCESS AND count == SCAN_FILES + 2
@@ -694,9 +704,15 @@ PRI partialLatchTest() | bRaw, bPlanted, bUp, handle, moved, nBad, got, pData, b
 
     utils.startTest(@"A session whose only E_BAD_CHAIN is a read's short count, its handle left open, ends with FAT[1]'s clean-shutdown bit clear in both FATs, and unmount() reports the handle's E_BAD_CHAIN (raw plant)")
     utils.setCheckCountPerTest(11)
-    bRaw := toRaw() AND plantFat1Clean()
-    bPlanted := bRaw AND plantLink(fxClus[F_LINK], 0)
-    bUp := bPlanted AND toMounted()
+    bRaw := toRaw()
+    if bRaw                                                 ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be planted when raw mode did not start
+        bRaw := plantFat1Clean()
+    bPlanted := FALSE
+    if bRaw                                                 ' its own if: Spin2's AND evaluates both sides, so the link would be planted after a failed plant
+        bPlanted := plantLink(fxClus[F_LINK], 0)
+    bUp := FALSE
+    if bPlanted                                             ' its own if: Spin2's AND evaluates both sides, so the volume would be mounted after a failed plant
+        bUp := toMounted()
     handle := sd.E_INVALID_HANDLE
     moved := 0
     nBad := 1
@@ -707,14 +723,22 @@ PRI partialLatchTest() | bRaw, bPlanted, bUp, handle, moved, nBad, got, pData, b
         handle := sd.openFileRead(@nmLink)
         moved, nBad := readRun(handle, F_LINK, 0, clusBytes - TAIL_ROOM, RUN_CALL)
         got, pData := readInto(handle, TAIL_ASK)
-        bSame := got == TAIL_ROOM AND cardSame(pData, got, F_LINK, clusBytes - TAIL_ROOM)
+        bSame := got == TAIL_ROOM
+        if bSame                                            ' its own if: Spin2's AND evaluates both sides, so cardSame() would read the card and print a mismatch after a wrong count
+            bSame := cardSame(pData, got, F_LINK, clusBytes - TAIL_ROOM)
         why := sd.handleError(handle)
     unmountStatus := sd.unmount()
     bRawAfter := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
     bMarked := bRawAfter AND markCleared()
-    bBack := bRawAfter AND unplant()
-    sessionUp := bRawAfter AND plantFat1Clean() AND toMounted()
-    utils.evaluateSubBool(bPlanted, @"in raw mode, FAT[1] planted clean and the first cluster's FAT1 cell planted to 0 (raw)", TRUE)
+    bBack := FALSE
+    if bRawAfter                                            ' its own if: Spin2's AND evaluates both sides, so the put-back would be written when raw mode did not start
+        bBack := unplant()
+    sessionUp := FALSE
+    if bRawAfter                                            ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be planted when raw mode did not start
+        sessionUp := plantFat1Clean()
+    if sessionUp                                            ' its own if: Spin2's AND evaluates both sides, so the volume would be mounted after a failed plant
+        sessionUp := toMounted()
+    utils.evaluateSubBool(bPlanted,@"in raw mode, FAT[1] planted clean and the first cluster's FAT1 cell planted to 0 (raw)", TRUE)
     utils.evaluateSubBool(bUp, @"mount()", TRUE)
     utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
     utils.evaluateSubBool(moved == clusBytes - TAIL_ROOM AND nBad == 0, @"the reads before the cluster's last 100 bytes return the card's bytes (raw)", TRUE)
@@ -733,9 +757,15 @@ PRI dispatchLatchTest() | bRaw, bPlanted, bUp, answer, unmountStatus, bRawAfter,
 
     utils.startTest(@"A session whose only E_BAD_CHAIN is openFileRead()'s refusal of an entry naming cluster 1 ends with FAT[1]'s clean-shutdown bit clear in both FATs, and unmount() returns SUCCESS (raw plant)")
     utils.setCheckCountPerTest(7)
-    bRaw := toRaw() AND plantFat1Clean()
-    bPlanted := bRaw AND plant(fxEntSec[F_PLANT], fxEntOfs[F_PLANT], PL_CLUS, 1)
-    bUp := bPlanted AND toMounted()
+    bRaw := toRaw()
+    if bRaw                                                 ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be planted when raw mode did not start
+        bRaw := plantFat1Clean()
+    bPlanted := FALSE
+    if bRaw                                                 ' its own if: Spin2's AND evaluates both sides, so the entry would be planted after a failed plant
+        bPlanted := plant(fxEntSec[F_PLANT], fxEntOfs[F_PLANT], PL_CLUS, 1)
+    bUp := FALSE
+    if bPlanted                                             ' its own if: Spin2's AND evaluates both sides, so the volume would be mounted after a failed plant
+        bUp := toMounted()
     answer := sd.E_INVALID_HANDLE
     if bUp
         answer := sd.openFileRead(@nmPlant)
@@ -743,8 +773,14 @@ PRI dispatchLatchTest() | bRaw, bPlanted, bUp, answer, unmountStatus, bRawAfter,
     unmountStatus := sd.unmount()
     bRawAfter := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
     bMarked := bRawAfter AND markCleared()
-    bBack := bRawAfter AND unplant()
-    sessionUp := bRawAfter AND plantFat1Clean() AND toMounted()
+    bBack := FALSE
+    if bRawAfter                                            ' its own if: Spin2's AND evaluates both sides, so the put-back would be written when raw mode did not start
+        bBack := unplant()
+    sessionUp := FALSE
+    if bRawAfter                                            ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be planted when raw mode did not start
+        sessionUp := plantFat1Clean()
+    if sessionUp                                            ' its own if: Spin2's AND evaluates both sides, so the volume would be mounted after a failed plant
+        sessionUp := toMounted()
     utils.evaluateSubBool(bPlanted AND bUp, @"in raw mode, FAT[1] planted clean and RDPLANT.BIN's first cluster planted to 1; then mount() (raw)", TRUE)
     utils.evaluateSubValue(answer, @"openFileRead(RDPLANT.BIN)", sd.E_BAD_CHAIN)
     utils.evaluateSubValue(unmountStatus, @"unmount(): no handle holds a failure", sd.SUCCESS)
@@ -782,7 +818,9 @@ PRI wholeReadTest() | handle, size, got, pData, bSame, bEof, eofError, gotEnd, w
     handle := sd.openFileRead(@nmSmall)
     size := sd.fileSizeHandle(handle)
     got, pData := readInto(handle, SMALL_BYTES)
-    bSame := got == SMALL_BYTES AND cardSame(pData, got, F_SMALL, 0)
+    bSame := got == SMALL_BYTES
+    if bSame                                                ' its own if: Spin2's AND evaluates both sides, so cardSame() would read the card and print a mismatch after a wrong count
+        bSame := cardSame(pData, got, F_SMALL, 0)
     bEof := sd.eofHandle(handle)
     eofError := sd.ERROR()
     gotEnd, _ := readInto(handle, 1)
@@ -814,7 +852,9 @@ PRI zeroCountTest() | handle, zeroAnswer, bUntouched, bEof, got, pData, bSame, c
     bUntouched := utils.verifyBufferValue(@rdArea, SMALL_BYTES, STALE_BYTE)
     bEof := sd.eofHandle(handle)
     got, pData := readInto(handle, SMALL_BYTES)
-    bSame := got == SMALL_BYTES AND cardSame(pData, got, F_SMALL, 0)
+    bSame := got == SMALL_BYTES
+    if bSame                                                ' its own if: Spin2's AND evaluates both sides, so cardSame() would read the card and print a mismatch after a wrong count
+        bSame := cardSame(pData, got, F_SMALL, 0)
     closeStatus := sd.closeFileHandle(handle)
     utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
     utils.evaluateSubValue(zeroAnswer, @"readHandle() of 0 bytes", 0)
@@ -836,7 +876,9 @@ PRI overReadTest() | handle, got, pData, bSame, bUntouched, why, gotEnd, whyEnd,
     snapFor(F_SMALL, -1, 0, 0)
     handle := sd.openFileRead(@nmSmall)
     got, pData := readInto(handle, OVER_ASK)
-    bSame := got == SMALL_BYTES AND cardSame(pData, got, F_SMALL, 0)
+    bSame := got == SMALL_BYTES
+    if bSame                                                ' its own if: Spin2's AND evaluates both sides, so cardSame() would read the card and print a mismatch after a wrong count
+        bSame := cardSame(pData, got, F_SMALL, 0)
     bUntouched := utils.verifyBufferValue(pData + SMALL_BYTES, OVER_ASK - SMALL_BYTES, STALE_BYTE)
     why := sd.handleError(handle)
     gotEnd, _ := readInto(handle, OVER_ASK)
@@ -864,7 +906,9 @@ PRI negativeCountTest() | handle, negAnswer, got, pData, bSame, closeStatus
     handle := sd.openFileRead(@nmSmall)
     negAnswer := sd.readHandle(handle, @rdArea, -1)
     got, pData := readInto(handle, SMALL_BYTES)
-    bSame := got == SMALL_BYTES AND cardSame(pData, got, F_SMALL, 0)
+    bSame := got == SMALL_BYTES
+    if bSame                                                ' its own if: Spin2's AND evaluates both sides, so cardSame() would read the card and print a mismatch after a wrong count
+        bSame := cardSame(pData, got, F_SMALL, 0)
     closeStatus := sd.closeFileHandle(handle)
     utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
     utils.evaluateSubValue(negAnswer, @"readHandle() of -1 bytes", sd.E_INVALID_PARAM)
@@ -884,7 +928,9 @@ PRI oneCallTest() | handle, got, pData, bSame, bEof, eofError, closeStatus
     snapFor(F_SECT, -1, 0, 0)
     handle := sd.openFileRead(@nmSect)
     got, pData := readInto(handle, SECT_BYTES)
-    bSame := got == SECT_BYTES AND cardSame(pData, got, F_SECT, 0)
+    bSame := got == SECT_BYTES
+    if bSame                                                ' its own if: Spin2's AND evaluates both sides, so cardSame() would read the card and print a mismatch after a wrong count
+        bSame := cardSame(pData, got, F_SECT, 0)
     bEof := sd.eofHandle(handle)
     eofError := sd.ERROR()
     closeStatus := sd.closeFileHandle(handle)
@@ -912,7 +958,9 @@ PRI sectorRunTest() | handle, bEof0, error0, moved, nBad, bEof1, got, pData, bSa
     moved, nBad := readRun(handle, F_SECT, 0, 2 * SECTOR_BYTES, SECTOR_BYTES)
     bEof1 := sd.eofHandle(handle)
     got, pData := readInto(handle, SECTOR_BYTES)
-    bSame := got == 1 AND cardSame(pData, got, F_SECT, 2 * SECTOR_BYTES)
+    bSame := got == 1
+    if bSame                                                ' its own if: Spin2's AND evaluates both sides, so cardSame() would read the card and print a mismatch after a wrong count
+        bSame := cardSame(pData, got, F_SECT, 2 * SECTOR_BYTES)
     bEof2 := sd.eofHandle(handle)
     error2 := sd.ERROR()
     gotEnd, _ := readInto(handle, SECTOR_BYTES)
@@ -946,7 +994,9 @@ PRI clusterRunTest() | handle, size, tail, moved, nBad, got, pData, bSame, why, 
     handle := sd.openFileRead(@nmClus)
     moved, nBad := readRun(handle, F_CLUS, 0, size - tail, CALL_ODD)
     got, pData := readInto(handle, CALL_ODD)
-    bSame := got == tail AND cardSame(pData, got, F_CLUS, size - tail)
+    bSame := got == tail
+    if bSame                                                ' its own if: Spin2's AND evaluates both sides, so cardSame() would read the card and print a mismatch after a wrong count
+        bSame := cardSame(pData, got, F_CLUS, size - tail)
     why := sd.handleError(handle)
     closeStatus := sd.closeFileHandle(handle)
     utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
@@ -1081,7 +1131,9 @@ PRI readOnlyTest() | bPlanted, handle, got, pData, bSame, closeStatus, bBack
     snapFor(F_PLANT, -1, 0, 0)
     handle := sd.openFileRead(@nmPlant)
     got, pData := readInto(handle, PLANT_BYTES)
-    bSame := got == PLANT_BYTES AND cardSame(pData, got, F_PLANT, 0)
+    bSame := got == PLANT_BYTES
+    if bSame                                                ' its own if: Spin2's AND evaluates both sides, so cardSame() would read the card and print a mismatch after a wrong count
+        bSame := cardSame(pData, got, F_PLANT, 0)
     closeStatus := sd.closeFileHandle(handle)
     scoreSnapInto()
     bBack := unplant()
@@ -1322,7 +1374,9 @@ PRI linkCase(pTitle, linkValue) | bPlanted, handle, moved, nBad, got, pData, bSa
     handle := sd.openFileRead(@nmLink)
     moved, nBad := readRun(handle, F_LINK, 0, clusBytes - TAIL_ROOM, RUN_CALL)
     got, pData := readInto(handle, TAIL_ASK)
-    bSame := got == TAIL_ROOM AND cardSame(pData, got, F_LINK, clusBytes - TAIL_ROOM)
+    bSame := got == TAIL_ROOM
+    if bSame                                                ' its own if: Spin2's AND evaluates both sides, so cardSame() would read the card and print a mismatch after a wrong count
+        bSame := cardSame(pData, got, F_LINK, clusBytes - TAIL_ROOM)
     why := sd.handleError(handle)
     again := sd.readHandle(handle, @ioBuf, TAIL_ASK)
     closeStatus := sd.closeFileHandle(handle)
@@ -1406,9 +1460,13 @@ PRI dataFailTest() | sector, status, handle, got, pData, bSame, why, again, got3
     again := sd.readHandle(handle, @ioBuf, OVER_ASK)
     sd.setTestFailSector(-1, sd.TF_OFF)
     sd.clearTestErrors()
-    bSame := got == FAIL_SECOND AND cardSame(pData, got, F_SECT, 0)
+    bSame := got == FAIL_SECOND
+    if bSame                                                ' its own if: Spin2's AND evaluates both sides, so cardSame() would read the card and print a mismatch after a wrong count
+        bSame := cardSame(pData, got, F_SECT, 0)
     got3, pData := readInto(handle, SECT_BYTES - FAIL_SECOND)
-    bSame3 := got3 == SECT_BYTES - FAIL_SECOND AND cardSame(pData, got3, F_SECT, FAIL_SECOND)
+    bSame3 := got3 == SECT_BYTES - FAIL_SECOND
+    if bSame3                                               ' its own if: Spin2's AND evaluates both sides, so cardSame() would read the card and print a mismatch after a wrong count
+        bSame3 := cardSame(pData, got3, F_SECT, FAIL_SECOND)
     closeStatus := sd.closeFileHandle(handle)
     utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
     utils.evaluateSubValue(status, @"the second sector found through the chain (raw)", sd.SUCCESS)
@@ -1440,9 +1498,13 @@ PRI fatFailTest() | handle, moved, nBad, sector, got, pData, bSame, why, got2, b
     why := sd.handleError(handle)
     sd.setTestFailSector(-1, sd.TF_OFF)
     sd.clearTestErrors()
-    bSame := got == TAIL_ROOM AND cardSame(pData, got, F_CLUS, clusBytes - TAIL_ROOM)
+    bSame := got == TAIL_ROOM
+    if bSame                                                ' its own if: Spin2's AND evaluates both sides, so cardSame() would read the card and print a mismatch after a wrong count
+        bSame := cardSame(pData, got, F_CLUS, clusBytes - TAIL_ROOM)
     got2, pData := readInto(handle, TAIL_ASK)
-    bSame2 := got2 == TAIL_ASK AND cardSame(pData, got2, F_CLUS, clusBytes)
+    bSame2 := got2 == TAIL_ASK
+    if bSame2                                               ' its own if: Spin2's AND evaluates both sides, so cardSame() would read the card and print a mismatch after a wrong count
+        bSame2 := cardSame(pData, got2, F_CLUS, clusBytes)
     closeStatus := sd.closeFileHandle(handle)
     utils.evaluateSubBool(handle >= 0, @"openFileRead() returns a handle", TRUE)
     utils.evaluateSubBool(moved == clusBytes - TAIL_ROOM AND nBad == 0, @"the reads before the cluster's last 100 bytes return the card's bytes (raw)", TRUE)
@@ -1479,11 +1541,15 @@ PRI absolutePathTest() | first, got1, pData, bSame1, close1, second, got2, bSame
     snapFor(F_INDIR, F_NEST, dirClus, subClus)
     first := sd.openFileRead(@pathInDir)
     got1, pData := readInto(first, DIR_FILE_BYTES)
-    bSame1 := got1 == DIR_FILE_BYTES AND cardSame(pData, got1, F_INDIR, 0)
+    bSame1 := got1 == DIR_FILE_BYTES
+    if bSame1                                               ' its own if: Spin2's AND evaluates both sides, so cardSame() would read the card and print a mismatch after a wrong count
+        bSame1 := cardSame(pData, got1, F_INDIR, 0)
     close1 := sd.closeFileHandle(first)
     second := sd.openFileRead(@pathNest)
     got2, pData := readInto(second, DIR_FILE_BYTES)
-    bSame2 := got2 == DIR_FILE_BYTES AND cardSame(pData, got2, F_NEST, 0)
+    bSame2 := got2 == DIR_FILE_BYTES
+    if bSame2                                               ' its own if: Spin2's AND evaluates both sides, so cardSame() would read the card and print a mismatch after a wrong count
+        bSame2 := cardSame(pData, got2, F_NEST, 0)
     close2 := sd.closeFileHandle(second)
     utils.evaluateSubBool(first >= 0, @"openFileRead(/RDDIR/RDINDIR.BIN) returns a handle", TRUE)
     utils.evaluateSubValue(got1, @"its readHandle(100)", DIR_FILE_BYTES)
@@ -1513,7 +1579,9 @@ PRI workingDirTest() | status, absHandle, absClose, relHandle, got, pData, bSame
     absClose := sd.closeFileHandle(absHandle)
     relHandle := sd.openFileRead(@nmInDir)
     got, pData := readInto(relHandle, DIR_FILE_BYTES)
-    bSame := got == DIR_FILE_BYTES AND cardSame(pData, got, F_INDIR, 0)
+    bSame := got == DIR_FILE_BYTES
+    if bSame                                                ' its own if: Spin2's AND evaluates both sides, so cardSame() would read the card and print a mismatch after a wrong count
+        bSame := cardSame(pData, got, F_INDIR, 0)
     relClose := sd.closeFileHandle(relHandle)
     rootAnswer := sd.openFileRead(@nmSmall)
     closeIfOpen(rootAnswer)
@@ -1658,7 +1726,9 @@ PRI closedTest() | first, firstClose, readAnswer, sizeAnswer, bEof, eofError, cl
     second := sd.openFileRead(@nmSect)
     readStale := sd.readHandle(first, @rdArea, SMALL_BYTES)
     got, pData := readInto(second, SMALL_BYTES)
-    bSame := got == SMALL_BYTES AND cardSame(pData, got, F_SECT, 0)
+    bSame := got == SMALL_BYTES
+    if bSame                                                ' its own if: Spin2's AND evaluates both sides, so cardSame() would read the card and print a mismatch after a wrong count
+        bSame := cardSame(pData, got, F_SECT, 0)
     secondClose := sd.closeFileHandle(second)
     utils.evaluateSubBool(first >= 0, @"openFileRead(RDSMALL.BIN) returns a handle", TRUE)
     utils.evaluateSubValue(firstClose, @"closeFileHandle()", sd.SUCCESS)
