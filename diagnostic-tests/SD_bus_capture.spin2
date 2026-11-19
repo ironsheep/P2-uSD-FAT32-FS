@@ -270,31 +270,44 @@
 ''                      driver's expiry path runs. The window opens the driver's expiry bound
 ''                      (busmon ARM_DELAY, checked at run time against XFI_POLL_LIMIT) after the
 ''                      CMD25 CS fall, so it holds what the expiry does: the two CRC bytes that
-''                      close the block, the card's data response, the busy, the $FD stop, the
-''                      busy after it, the CS rise and the CMD13 frame. The CMD25 frame and the
+''                      close the block, the card's data response, the busy, the stop (the
+''                      shipped stop is CMD12, listened to: the line held busy during its frame,
+''                      or an R1 on the grid after it), the busy after it, the CS rise and the
+''                      CMD13 frame. The CMD25 frame and the
 ''                      burst itself are 0.37 s earlier and are NOT in it. *** THIS BUILD CARRIES
 ''                      SD_INCLUDE_TEST_HOOKS, and no other build of this file does. *** It also
 ''                      WRITES (the pattern, then the stalled block, which a card checking write
 ''                      CRC refuses). G1 has no answer and G5 is N/A on it: the window is not on
 ''                      the CS fall. It reports the decoded teardown on its own line.
+''                      A WRITE_STALL build with no STOP_* flag runs the SHIPPED stop, and its
+''                      stop line (STOP_REPORT) is printed only when INIT_AFTER_STALL or
+''                      DEAD_STATE_RECOVERY asks for it; the decode line names the stop it found.
 ''   -D STOP_FLUSH      Requires -D WRITE_STALL. Changes what the stalled write does after the
 ''                      card refused the block: before the call it arms the driver's
 ''                      setTestCmd25StopVariant(1, STOP_FLUSH_BYTES), so the teardown sends the
-''                      $FD and its stuff byte and then clocks STOP_FLUSH_BYTES (16) bytes of $FF
-''                      with CS still low, before the busy wait and the CMD13. The window is
-''                      WRITE_STALL's, so the capture holds the $FD, the flush bytes and the CMD13.
-''                      After the call ONE transcript line gives the stop the driver reports, the
-''                      path it stopped on, the data response, the last CMD13 error, and the
-''                      MISO bytes of the flush in hex. *** THE BUILD STILL WRITES. ***
+''                      $FD and its stuff byte (the stop the driver no longer ships) and then
+''                      clocks STOP_FLUSH_BYTES (16) bytes of $FF with CS still low, before the
+''                      busy wait and the CMD13. The window is WRITE_STALL's, so the capture holds
+''                      the $FD, the flush bytes and the CMD13. After the call ONE transcript line
+''                      gives the stop the driver reports, the path it stopped on, the data
+''                      response, the last CMD13 error, what the card did with a shipped stop, and
+''                      the MISO bytes of the flush in hex. *** THE BUILD STILL WRITES. ***
 ''   -D STOP_CMD12      Requires -D WRITE_STALL. As STOP_FLUSH, with variant 2: the teardown sends
-''                      CMD12 (sendStopTransmission()) in place of the $FD and its stuff byte.
-''                      The same window and the same line, which then also carries CMD12's R1 and
-''                      outcome. Exclusive with STOP_FLUSH: one stop per run.
+''                      CMD12 through sendStopTransmission(), sent and read as a multi-block
+''                      read's stop is (a stuff byte, then any byte that is not $FF taken as the
+''                      reply), with no listening during the frame. The same window and the same
+''                      line, which then also carries CMD12's R1 and outcome. It is the bare CMD12
+''                      to set beside the shipped one, which listens.
+''   -D STOP_FD         Requires -D WRITE_STALL. As STOP_FLUSH, with variant 3: the teardown sends
+''                      the $FD Stop Tran token and its stuff byte, then the busy wait and the
+''                      CMD13 -- the stop the driver sent after a refused block before it
+''                      listened. The same window and the same line.
+''                      STOP_FLUSH, STOP_CMD12 and STOP_FD are exclusive: one stop per run.
 ''   -D INIT_AFTER_STALL
 ''                      Requires -D WRITE_STALL. Moves the capture from the stalled write to the
 ''                      INIT THAT FOLLOWS IT. The stalled write runs first and is NOT captured
-''                      (STOP_FLUSH or STOP_CMD12 may be combined with it, and then the init
-''                      follows that stop); its line is printed, the raw session is ended with
+''                      (STOP_FLUSH, STOP_CMD12 or STOP_FD may be combined with it, and then the
+''                      init follows that stop); its line is printed, the raw session is ended with
 ''                      sd.unmount() -- which sends the card nothing -- and the captured call is
 ''                      initCardOnly(), which runs initCard() on the card the stall left. The
 ''                      driver is NOT stopped: sd.stop() would end the debug channel (see the
@@ -317,12 +330,16 @@
 ''                      frame lies, the MISO bytes during it and the poll bytes after it.
 ''   -D DEAD_STATE_RECOVERY
 ''                      Requires -D WRITE_STALL. The DRIVER'S RECOVERY LADDER, run on the state
-''                      a refused multi-block write block leaves when its stop is the shipped
-''                      $FD and a read follows. Uncaptured, in order: the stalled one-sector CMD25
-''                      with the shipped stop (its line is printed as INIT_AFTER_STALL prints it),
-''                      then ONE raw single-sector read of the stalled sector sent with the
-''                      driver's state check skipped (setTestSkipCardCheck()) -- the read that
-''                      the measurement found makes such a card unreachable. The captured call is
+''                      a refused multi-block write block leaves when its stop is the $FD and a
+''                      read follows. Uncaptured, in order: the stalled one-sector CMD25 with the
+''                      $FD stop, armed as setTestCmd25StopVariant(3) (the stop the driver sent
+''                      before it listened; the shipped CMD12 stop does not leave the state), its
+''                      line printed as INIT_AFTER_STALL prints it, then ONE raw single-sector
+''                      read of the stalled sector sent with the driver's state check skipped
+''                      (setTestSkipCardCheck(), which also sends that read's commands whatever
+''                      the line shows) -- the read that the measurement found makes such a card
+''                      unreachable. It arms its own stop, so no STOP_* flag rides with it. The
+''                      captured call is
 ''                      a second raw read of the same sector, which meets the card's state as
 ''                      unknown (or wedged) and runs the ladder first.
 ''                      *** THE WINDOW OPENS ON THE FIRST CS FALL AFTER THE TRIGGER, WHICH IS THE
@@ -445,15 +462,15 @@
 ''     ARM_AT_BUSY_RELEASE,           expiry bound. A second placement flag, or an ordinal that
 ''     ARM_AT_BURST, ARM_CS2 or       moves which fall the delay is counted from, would leave
 ''     ARM_CS3                        the build not saying where the window goes.
-''     STOP_FLUSH, STOP_CMD12 or      each arms a driver hook that exists only in the WRITE_STALL
-''     INIT_AFTER_STALL without       build, and INIT_AFTER_STALL is the init that follows that
-''     WRITE_STALL                    build's stalled write. Without it the flag arms nothing.
-''     STOP_FLUSH + STOP_CMD12        two different stops for the one refused block; the hook holds
-''                                    one variant, and the later arming would replace the first.
-''     DEAD_STATE_RECOVERY without    the dead state is made by a stalled write's SHIPPED stop,
-''     WRITE_STALL; with STOP_FLUSH,  so it needs the stall and no stop variant; and it moves the
-''     STOP_CMD12 or INIT_AFTER_STALL capture to the ladder, which INIT_AFTER_STALL moves to the
-''                                    init instead.
+''     STOP_FLUSH, STOP_CMD12,        each arms a driver hook that exists only in the WRITE_STALL
+''     STOP_FD or INIT_AFTER_STALL    build, and INIT_AFTER_STALL is the init that follows that
+''     without WRITE_STALL            build's stalled write. Without it the flag arms nothing.
+''     any two of STOP_FLUSH,         two different stops for the one refused block; the hook holds
+''     STOP_CMD12 and STOP_FD         one variant, and the later arming would replace the first.
+''     DEAD_STATE_RECOVERY without    the dead state is made by a stalled write's $FD stop, which
+''     WRITE_STALL; with STOP_FLUSH,  the arm arms itself, so it needs the stall and no other stop
+''     STOP_CMD12, STOP_FD or         flag; and it moves the capture to the ladder, which
+''     INIT_AFTER_STALL               INIT_AFTER_STALL moves to the init instead.
 ''     CERT_EXPORT + any measuring    the certification limb fills capBuf FROM ARITHMETIC so
 ''     arm                            the host can compare against content known BY
 ''                                    CONSTRUCTION. A build that also captured would overwrite
@@ -761,7 +778,7 @@
 ' *** THE STOP AND INIT FLAGS RIDE ON WRITE_STALL, AND ONLY ONE STOP RIDES AT A TIME. *** The stop
 ' variants are driver test hooks and the init capture follows the stalled write, so each exists
 ' only in the build WRITE_STALL makes; asked for without it the flag arms nothing and the run
-' would still claim it. The two stop variants are two answers to one refused block. Combining
+' would still claim it. The three stop variants are three answers to one refused block. Combining
 ' INIT_AFTER_STALL with a stop variant is allowed: the init then follows that stop. Every guard
 ' below is reachable from a real build command.
 #ifdef STOP_FLUSH
@@ -774,9 +791,22 @@
 #error "STOP_CMD12 needs WRITE_STALL: the CMD12 replaces the stop of a stalled write's refused block, and the driver hook that sends it is compiled in only by the WRITE_STALL build."
 #endif
 #endif
+#ifdef STOP_FD
+#ifndef WRITE_STALL
+#error "STOP_FD needs WRITE_STALL: the $FD replaces the stop of a stalled write's refused block, and the driver hook that sends it is compiled in only by the WRITE_STALL build."
+#endif
+#endif
 #ifdef STOP_FLUSH
 #ifdef STOP_CMD12
 #error "STOP_FLUSH and STOP_CMD12 are mutually exclusive: they are two different stops for the one refused block, and the driver holds one variant at a time. Build them as separate runs."
+#endif
+#ifdef STOP_FD
+#error "STOP_FLUSH and STOP_FD are mutually exclusive: they are two different stops for the one refused block, and the driver holds one variant at a time. Build them as separate runs."
+#endif
+#endif
+#ifdef STOP_CMD12
+#ifdef STOP_FD
+#error "STOP_CMD12 and STOP_FD are mutually exclusive: they are two different stops for the one refused block, and the driver holds one variant at a time. Build them as separate runs."
 #endif
 #endif
 #ifdef INIT_AFTER_STALL
@@ -784,19 +814,24 @@
 #error "INIT_AFTER_STALL needs WRITE_STALL: the init it captures is the one that follows a stalled write, and without the stall there is nothing for the card to have been left by."
 #endif
 #endif
-' *** DEAD_STATE_RECOVERY RIDES ON WRITE_STALL AND TAKES THE SHIPPED STOP. *** The state it
-' measures the ladder on is the one a stalled write's refused block leaves after the shipped $FD
-' and a read, so a stop variant would make a different state, and INIT_AFTER_STALL would move the
-' window to an init the arm never runs. Every guard below is reachable from a real build command.
+' *** DEAD_STATE_RECOVERY RIDES ON WRITE_STALL AND ARMS THE $FD STOP ITSELF. *** The state it
+' measures the ladder on is the one a stalled write's refused block leaves after a $FD and a
+' read. The driver's shipped stop after a refused block is CMD12, which does not leave that state,
+' so the arm arms the $FD stop (variant 3) itself; another stop flag would make a different state,
+' and INIT_AFTER_STALL would move the window to an init the arm never runs. Every guard below is
+' reachable from a real build command.
 #ifdef DEAD_STATE_RECOVERY
 #ifndef WRITE_STALL
 #error "DEAD_STATE_RECOVERY needs WRITE_STALL: the state the ladder is run on is made by a stalled write, and the driver hooks that make it are compiled in only by the WRITE_STALL build."
 #endif
 #ifdef STOP_FLUSH
-#error "DEAD_STATE_RECOVERY and STOP_FLUSH are mutually exclusive: the state is made by the shipped $FD stop, and a stop variant makes a different one."
+#error "DEAD_STATE_RECOVERY and STOP_FLUSH are mutually exclusive: the state is made by the $FD stop the arm arms itself, and a flush variant makes a different one."
 #endif
 #ifdef STOP_CMD12
-#error "DEAD_STATE_RECOVERY and STOP_CMD12 are mutually exclusive: the state is made by the shipped $FD stop, and a stop variant makes a different one."
+#error "DEAD_STATE_RECOVERY and STOP_CMD12 are mutually exclusive: the state is made by the $FD stop the arm arms itself, and a CMD12 stop does not leave it."
+#endif
+#ifdef STOP_FD
+#error "DEAD_STATE_RECOVERY and STOP_FD are mutually exclusive: the arm arms the $FD stop itself, so the flag would arm it twice. Build DEAD_STATE_RECOVERY alone on WRITE_STALL."
 #endif
 #ifdef INIT_AFTER_STALL
 #error "DEAD_STATE_RECOVERY and INIT_AFTER_STALL are mutually exclusive: both move the window off the stalled write, one to the recovery ladder and one to an init. Build them as separate runs."
@@ -809,6 +844,9 @@
 #define STOP_VARIANT
 #endif
 #ifdef STOP_CMD12
+#define STOP_VARIANT
+#endif
+#ifdef STOP_FD
 #define STOP_VARIANT
 #endif
 ' STOP_REPORT: the stalled write's stop is reported on its own line -- when a variant is armed,
@@ -2644,7 +2682,7 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
 #endif
 #ifdef DEAD_STATE_RECOVERY
     ' *** THE DEAD STATE IS MADE HERE, UNCAPTURED, AND THE CAPTURED CALL IS THE READ THAT MEETS
-    ' *** IT. *** The stalled write with the shipped stop, then the one read the driver's own
+    ' *** IT. *** The stalled write with the $FD stop, then the one read the driver's own
     ' state check would have held back. Nothing is captured until the window is armed below.
     deadStateSetup()
 #endif
@@ -2891,21 +2929,24 @@ PRI mark(stage)
 
 #ifdef STOP_VARIANT
 PRI armStopVariant()
-' Arm the driver's one-shot choice of how the next refused multi-block write block is stopped:
-' -D STOP_FLUSH sends the $FD and its stuff byte and then STOP_FLUSH_BYTES bytes of $FF with CS
-' still low, -D STOP_CMD12 sends CMD12 in place of both. The stalled write's teardown consumes
-' it. The call touches no bus.
+' Arm the driver's one-shot choice of how the next refused multi-block write block is stopped
+' instead of the shipped CMD12, listened to: -D STOP_FLUSH sends the $FD and its stuff byte and
+' then STOP_FLUSH_BYTES bytes of $FF with CS still low, -D STOP_CMD12 sends CMD12 as a read's
+' stop is sent, -D STOP_FD sends the $FD and its stuff byte. The stalled write's teardown
+' consumes it. The call touches no bus.
 
 #ifdef STOP_FLUSH
     sd.setTestCmd25StopVariant(1, STOP_FLUSH_BYTES)
-#else
+#elseifdef STOP_CMD12
     sd.setTestCmd25StopVariant(2, 0)
+#else
+    sd.setTestCmd25StopVariant(3, 0)
 #endif
 #endif
 
 
 #ifdef STOP_REPORT
-PRI reportStopVariant(writeStatus) | stopRep[2], flush[8], sent, path, dresp, cmd12r1, cmd12res, flen, c13
+PRI reportStopVariant(writeStatus) | stopRep[3], flush[8], sent, path, dresp, cmd12r1, cmd12res, flen, c13, stopCase
 ' What the stalled write's stop left, as ONE transcript line, read straight after the call. The
 ' values come from the driver's test-hook report, which exists in a build that carries neither
 ' SD_INCLUDE_DEBUG nor SD_INCLUDE_HEALTH: this file exports neither, so that the teardown it
@@ -2914,11 +2955,13 @@ PRI reportStopVariant(writeStatus) | stopRep[2], flush[8], sent, path, dresp, cm
 ' sent is the stop the driver took (0 none, 1 the $FD, 2 CMD12), path where the write stopped
 ' (10 when an expired burst's block was refused, 11 when it was accepted), dresp the data response of the block,
 ' the CMD12 R1 and outcome are those of the last CMD12 and mean something only when sent is 2,
+' case is what the card did with the shipped CMD12 stop (1 an R1 on the grid, 2 the line held
+' busy, 3 not confirmed, 0 the stop was a variant or none),
 ' c13 is the last non-zero CMD13 result ($0000 = none), and flush is the MISO bytes the
 ' variant-1 flush received, in order. The flush is empty unless -D STOP_FLUSH ran.
 '
 ' @param writeStatus - What the stalled write returned
-' @local stopRep - The driver's eight-byte stop report
+' @local stopRep - The driver's nine-byte stop report (sd.TEST_STOP_REPORT_LEN), in three longs
 ' @local flush - The flush bytes the driver kept (up to 32, in 8 longs)
 ' @local sent - The stop the driver took
 ' @local path - The path the write stopped on
@@ -2927,6 +2970,7 @@ PRI reportStopVariant(writeStatus) | stopRep[2], flush[8], sent, path, dresp, cm
 ' @local cmd12res - The outcome of the last CMD12
 ' @local flen - Flush bytes received
 ' @local c13 - The last non-zero CMD13 result
+' @local stopCase - What the card did with the shipped CMD12 stop (the driver's WSC_*)
 
     sd.getTestStopReport(@stopRep)
     sent := byte[@stopRep][0]
@@ -2935,9 +2979,10 @@ PRI reportStopVariant(writeStatus) | stopRep[2], flush[8], sent, path, dresp, cm
     cmd12r1 := byte[@stopRep][3]
     cmd12res := byte[@stopRep][4]
     c13 := (byte[@stopRep][6] << 8) | byte[@stopRep][7]
+    stopCase := byte[@stopRep][8]
     bytefill(@flush, $FF, 32)
     flen := sd.getTestStopFlushCapture(@flush, 32)                              '  the same count as stopRep[5]; the bytes are what this adds
-    debug("  stalled write returned ", sdec_(writeStatus), ": stop sent ", udec_(sent), "  path ", udec_(path), "  data response ", uhex_byte_(dresp), "  last CMD13 error ", uhex_word_(c13), "  CMD12 R1 ", uhex_byte_(cmd12r1), " result ", udec_(cmd12res), "  flush ", udec_(flen), " bytes ", uhex_byte_array_(@flush, flen))
+    debug("  stalled write returned ", sdec_(writeStatus), ": stop sent ", udec_(sent), " case ", udec_(stopCase), "  path ", udec_(path), "  data response ", uhex_byte_(dresp), "  last CMD13 error ", uhex_word_(c13), "  CMD12 R1 ", uhex_byte_(cmd12r1), " result ", udec_(cmd12res), "  flush ", udec_(flen), " bytes ", uhex_byte_array_(@flush, flen))
 #endif
 
 
@@ -2970,12 +3015,15 @@ PRI reportInitAfterStall(initStatus)
 #ifdef DEAD_STATE_RECOVERY
 PRI deadStateSetup() | st
 ' Make the measured dead state, with no capture cog in existence: the stalled one-sector CMD25
-' with the shipped $FD stop, its line, then one raw single-sector read of the stalled sector
-' sent with the driver's state check skipped, so the read reaches the card as it would have
-' before the driver kept the card's state. Its return is kept for reportLadder().
+' with the $FD stop (variant 3, the stop the driver sent after a refused block before it
+' listened: the shipped CMD12 closes the write and leaves no dead state), its line, then one raw
+' single-sector read of the stalled sector sent with the driver's state check skipped and its
+' commands unjudged, so the read reaches the card as it would have before the driver kept the
+' card's state. Its return is kept for reportLadder().
 '
 ' @local st - What the stalled write returned
 
+    sd.setTestCmd25StopVariant(3, 0)
     sd.setTestForceStreamerStall()
     st := sd.writeSectorsRaw(PROBE_SECTOR, 1, @secBuf)
     reportStopVariant(st)
@@ -3104,6 +3152,9 @@ PRI declareBuild()
 #endif
 #ifdef STOP_CMD12
     debug(zstr_(@pzStop3))
+#endif
+#ifdef STOP_FD
+    debug(zstr_(@pzStop4))
 #endif
 #ifdef ARM_AT_BUSY_RELEASE
     debug(zstr_(@pzcBr1))
@@ -5001,8 +5052,11 @@ PRI reportStallTeardown(nBytes) | lim, respAt, fdAt, c13At, r1, idx, c13Txt
 '   +0, +1   the two CRC bytes, MOSI -- the CRC of the data it meant to send
 '   then     the card's data response on MISO, the first byte reading xxx0sss1:
 '            $x5 accepted, $xB CRC reject, $xD write error. No such byte = no response.
-'   then     any busy, and the $FD stop on MOSI -- only after a data response; a short clock
-'            or a missing response sends no stop and goes to recovery instead
+'   then     any busy, and the stop on MOSI -- only after a data response; a short clock
+'            or a missing response sends no stop and goes to recovery instead. The stop is the
+'            first MOSI byte that is CMD12's opcode byte ($4C, the shipped stop and STOP_CMD12)
+'            or the Stop Tran token ($FD, STOP_FD and STOP_FLUSH); the line names which, and the
+'            MISO byte during it, which on a card that took the frame as a token is already low
 '   then     CS rises, two clocks with CS high (not decoded), CS falls, and CMD13 ($4D) on
 '            MOSI, whose R1 is the first non-$FF MISO byte after its six-byte frame.
 ' -1 means "not in the decoded bytes", and a response printed beside index -1 is not one.
@@ -5011,7 +5065,7 @@ PRI reportStallTeardown(nBytes) | lim, respAt, fdAt, c13At, r1, idx, c13Txt
 ' @param nBytes - Bytes decodeStream() framed in the window
 ' @local lim - How many decoded bytes are actually held
 ' @local respAt - Index of the data response, or -1
-' @local fdAt - Index of the $FD stop token, or -1
+' @local fdAt - Index of the stop (the $4C of CMD12, or the $FD token), or -1
 ' @local c13At - Index of the CMD13 opcode byte, or -1
 ' @local r1 - CMD13's R1, or -1
 ' @local idx - The walk position
@@ -5029,7 +5083,7 @@ PRI reportStallTeardown(nBytes) | lim, respAt, fdAt, c13At, r1, idx, c13Txt
         idx++
     if respAt >= 0
         repeat while idx < lim and fdAt < 0
-            if decMosi[idx] == $FD
+            if decMosi[idx] == $FD or decMosi[idx] == $4C
                 fdAt := idx
             idx++
     ' The CMD13 is hunted from the last landmark found: with no data response there is no
@@ -5060,7 +5114,7 @@ PRI reportStallTeardown(nBytes) | lim, respAt, fdAt, c13At, r1, idx, c13Txt
         c13Txt := @pzCmd13Ok
     debug("    teardown: CRC sent ", uhex_word_((decMosi[0] << 8) | decMosi[1]), ...
           "  data response ", uhex_byte_(decMiso[respAt #> 0]), " at +", sdec_(respAt), ...
-          "  $FD at +", sdec_(fdAt), "  CMD13 at +", sdec_(c13At), " R1 ", sdec_(r1), ...
+          "  stop ", uhex_byte_(decMosi[fdAt #> 0]), " at +", sdec_(fdAt), " MISO ", uhex_byte_(decMiso[fdAt #> 0]), "  CMD13 at +", sdec_(c13At), " R1 ", sdec_(r1), ...
           " [", zstr_(c13Txt), "]  (", udec_(nBytes), " bytes decoded)")
 #endif
 #endif
@@ -7410,6 +7464,9 @@ PRI exportArmTokens()
 #ifdef STOP_CMD12
     capArmToken(@bsymStopCmd12)
 #endif
+#ifdef STOP_FD
+    capArmToken(@bsymStopFd)
+#endif
 #ifdef INIT_AFTER_STALL
     capArmToken(@bsymInitAfterStall)
 #endif
@@ -8631,6 +8688,9 @@ DAT ' ---- report strings ----
 #ifdef STOP_CMD12
     bsymStopCmd12    BYTE    "STOP_CMD12", 0
 #endif
+#ifdef STOP_FD
+    bsymStopFd       BYTE    "STOP_FD", 0
+#endif
 #ifdef INIT_AFTER_STALL
     bsymInitAfterStall BYTE  "INIT_AFTER_STALL", 0
 #endif
@@ -9001,8 +9061,8 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
     pz233    BYTE    "  *** WRITE_STALL: the captured call is a ONE-SECTOR writeSectorsRaw() (CMD25) with", 13, 10
              BYTE    "  *** setTestForceStreamerStall() armed, so its burst cannot finish. The window opens", 13, 10
              BYTE    "  *** the driver's expiry bound after the CMD25 CS fall and holds the TEARDOWN: CRC,", 13, 10
-             BYTE    "  *** data response, busy, $FD, busy, CS rise, CMD13. The CMD25 frame and the burst", 13, 10
-             BYTE    "  *** are before it. G1 has no answer and G5 is N/A here. SD_INCLUDE_TEST_HOOKS is in.", 0
+             BYTE    "  *** data response, busy, the stop (CMD12 shipped), busy, CS rise, CMD13. The CMD25", 13, 10
+             BYTE    "  *** frame and burst are before it. G1 has no answer, G5 is N/A. TEST_HOOKS is in.", 0
     pz234    BYTE    "    G5 N/A on this arm: the window opens on the streamer expiry, so the command frame", 13, 10
              BYTE    "    is outside it by construction. The teardown it does hold, decoded from the window:", 0
 #ifdef INIT_AFTER_STALL
@@ -9016,7 +9076,7 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
              BYTE    "    The init's first CMD0 and the bytes that follow it, decoded from the window:", 0
 #endif
 #ifdef DEAD_STATE_RECOVERY
-    pzDsr1   BYTE    "  *** DEAD_STATE_RECOVERY: a one-sector CMD25 is stalled and stopped with the shipped $FD,", 13, 10
+    pzDsr1   BYTE    "  *** DEAD_STATE_RECOVERY: a one-sector CMD25 is stalled and stopped with the $FD (variant 3),", 13, 10
              BYTE    "  *** then ONE raw read of the sector is sent past the driver's state check, UNCAPTURED.", 13, 10
              BYTE    "  *** The captured call is a second raw read, which runs the recovery ladder first. The", 13, 10
              BYTE    "  *** window opens on the FIRST CS fall after the trigger, the ladder's first CMD0, with", 13, 10
@@ -9027,11 +9087,14 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
     pzDsrNoStab BYTE "  stability: NOT RUN -- the ladder recovered no rung, and every call would run it again", 0
 #endif
 #ifdef STOP_FLUSH
-    pzStop1 BYTE    "  *** STOP_FLUSH: the refused block is stopped with the $FD and its stuff byte, then", 0
+    pzStop1 BYTE    "  *** STOP_FLUSH: the refused block is stopped with the $FD (the old stop) and its stuff byte, then", 0
     pzStop2  BYTE    "bytes of $FF are clocked with CS still low before the busy wait and the CMD13.", 0
 #endif
 #ifdef STOP_CMD12
-    pzStop3  BYTE    "  *** STOP_CMD12: the refused block is stopped with CMD12 in place of the $FD and its stuff byte.", 0
+    pzStop3  BYTE    "  *** STOP_CMD12: the refused block is stopped with CMD12 sent as a read's stop, unlistened.", 0
+#endif
+#ifdef STOP_FD
+    pzStop4  BYTE    "  *** STOP_FD: the refused block is stopped with the $FD and its stuff byte (the old stop).", 0
 #endif
     pz235    BYTE    " -- agree", 0
     pz236    BYTE    " -- *** DISAGREE: THE WINDOW IS MISPLACED, AND NOTHING THIS RUN DECODES IS THE TEARDOWN ***", 0

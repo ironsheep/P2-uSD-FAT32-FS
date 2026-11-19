@@ -509,7 +509,7 @@ Codes are grouped in tiers so a range test tells you what kind of problem you ha
 |---|---|---|
 | -1 | `E_TIMEOUT` | Card didn't respond in time |
 | -2 | `E_NO_RESPONSE` | **Reserved** — never produced; a card that does not answer reports `E_TIMEOUT` (-1) or `E_BAD_RESPONSE` (-3) |
-| -3 | `E_BAD_RESPONSE` | Unexpected response from card |
+| -3 | `E_BAD_RESPONSE` | Unexpected response from card. Includes a write answered with a byte that is no data response, which the driver judges out of step: the card's state is then unknown, and the next call runs the recovery ladder first (see *When a card wedges*) |
 | -4 | `E_CRC_ERROR` | Data CRC mismatch. A single-block read has already been retried before you see it; from `writeSectorsRaw()` it means the card refused a block's CRC mid-stream, and `lastRawSectorCount()` says how many landed |
 | -5 | `E_WRITE_REJECTED` | Card rejected write operation. A single-block write the card refused for a bad CRC -- on the data block or on the write command itself -- has already been sent again (up to 3 attempts) before you see it |
 | -6 | `E_CARD_BUSY` | Card busy |
@@ -545,8 +545,8 @@ the card busy.
 **The recovery ladder.** Some faults leave the card in a state the driver cannot see: a write
 whose busy wait ran out, a read or write command the card did not answer in time, a transfer
 burst that could not be closed, the stop of a multi-block read or write that was not confirmed,
-a status reply that cannot be true. The call that met the fault returns its own error, as it
-always did. The driver then records the card's state as unknown, and sends that card nothing
+a status reply that cannot be true, and every reply the driver judged out of step (below). The
+call that met the fault returns its own error, as it always did. The driver then records the card's state as unknown, and sends that card nothing
 more on its own (the background flush waits). The next call that may talk to the card first
 runs the recovery ladder: seven rungs, each a different way of ending what the card may still be
 in the middle of (clocks with CS high; a watch of the line, with a busy waited out or a read
@@ -573,6 +573,37 @@ read with its CRC checked.
   watch of the line saw, and whether the data-block rung was sent or skipped and why.
 - **How long it takes.** Every wait in it is bounded, and the ladder stops starting new steps
   once it has run 25 seconds (`LADDER_BUDGET_MS`). The calling cog waits for it.
+
+**Every reply is judged before it is used.** The driver keeps the bytes the card sends while
+the driver sends, and takes a reply only when it is on the byte grid, of the right form, and
+plausible in the card's state:
+- the byte before each command must show the line idle: a busy is waited out (up to 500 ms)
+  and the command then sent; a card sending anything else is not sent the command, and the call
+  fails as one whose command got no answer (`E_TIMEOUT`, or the call's own code for that);
+- the bytes the card sends while a command or a data token goes out must be idle;
+- an R1 is the first byte after the command that is not `$FF`, and it must have bit 7 clear;
+  a first byte with bit 7 set is not skipped over, and the call fails as one with no answer.
+  One card behaviour is learned: a card that sends one leading byte with bit 7 set before a
+  well-formed R1, and does so again after the driver has reset it, is marked
+  `CW_R1_LEADING_BYTE` in `cardWarnings()`, and that byte is passed over for it;
+- an R1 with the idle bit after the card has left idle, or illegal command for a command the
+  card already accepted, is returned as it came (the call fails on it) and is not believed;
+- a data start token must be `$FE` or an error token, a data response `xxx0sss1` with one of
+  the three defined statuses (a write answered otherwise fails `E_BAD_RESPONSE`), and a busy a
+  run of `$00`.
+
+Each failed judgement makes the card's state unknown, so the next call runs the recovery ladder
+first. `getLastReplyFault()` (`SD_INCLUDE_HEALTH`) reports the last one: which judgement, the
+command, the byte, and how many since the last init.
+
+**A multi-block write that ends in an error is stopped with CMD12, and the card must confirm
+it.** After a refused block or a write error, the driver waits for the card to let go of the
+line, sends CMD12, and listens: a card that took it as a command answers with an R1 on the
+byte grid, and a card still waiting for a data token takes its first bits as the stop token and
+holds the line busy. Either is the stop confirmed. Anything else leaves the card's state
+unknown, nothing more is sent to it, and the recovery ladder runs before the next call. The
+write itself returns its own error either way. A multi-block write whose every block was
+accepted ends with the `$FD` stop token, as before.
 
 **The session's history.** A card that goes busy in the middle of a write and never releases walks
 `-6 E_CARD_BUSY` → `-3 E_BAD_RESPONSE` → `-8 E_NO_CARD` → `-8 …`. The driver recognizes that from

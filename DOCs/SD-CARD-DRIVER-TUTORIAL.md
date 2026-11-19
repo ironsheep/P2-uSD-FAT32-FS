@@ -1707,6 +1707,7 @@ For driver development, debugging, and regression testing. Includes CRC diagnost
 | `getWriteCRCRetryCount()` | Count of single-block write re-sends after the card refused a block's CRC or the write command's own CRC (`SD_INCLUDE_HEALTH`) |
 | `getWriteRecovery()` | What the write recovery ladder did after a refused block: the highest rung the last write ran (a status check, or a light re-initialisation of the card that keeps its known properties and clock), and how many writes each rung landed (`SD_INCLUDE_HEALTH`) |
 | `getCardRecovery()` | The card's state (`CS_READY`, `CS_UNKNOWN`, `CS_WEDGED`) and what the card recovery ladder did the last time it ran: the rung it reached, the rung that brought the card back (0 = none), how long it took, how many runs since the last init, what its watch of the line saw, and what its data-block rung did (`SD_INCLUDE_HEALTH`) |
+| `getLastReplyFault()` | The last byte from the card the driver judged out of step -- the line not idle before a command, a byte while a command or token went out, a reply off the byte grid or one the card's state cannot explain, a token, data response or busy of the wrong form, a stop the card did not confirm -- with the command, the byte, how many since the last init, and how many commands waited for a busy line first (`SD_INCLUDE_HEALTH`) |
 | `setCRCValidation(enabled)` | Enable/disable CRC checking |
 | `debugGetRootSec()` | Root directory sector number |
 | `debugGetDataSec()` | First sector of the data region (cluster 2) |

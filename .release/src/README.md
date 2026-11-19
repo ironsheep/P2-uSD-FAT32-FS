@@ -70,8 +70,9 @@ byte count: `=< 0` ends the loop at both end of file and failure, and
 `handleError(handle)` says which it was. See `DOCs/ERROR-HANDLING-GUIDE.md`.
 
 After a fault that leaves the card in a state the driver cannot see (a write that stayed busy
-past its timeout, a command the card did not answer, a transfer that could not be closed), the
-call that met it returns its own error, and the next call that talks to the card first runs the
+past its timeout, a command the card did not answer, a transfer that could not be closed, a reply
+the driver judged out of step -- `getLastReplyFault()` says which), the call that met it returns
+its own error, and the next call that talks to the card first runs the
 driver's recovery ladder. When the ladder brings the card back, the call runs and the session
 goes on. When it cannot, the call returns `E_CARD_WEDGED`: call again (later calls, and
 `unmount()` then `mount()`, run the ladder again), and if it persists power-cycle the card (not

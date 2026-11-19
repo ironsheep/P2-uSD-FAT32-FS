@@ -932,6 +932,33 @@ write, also handle `E_CARD_WEDGED` as "try again, then remove power from the car
 
 ---
 
+### Replies the driver judges out of step, and the CMD12 stop after a refused block
+
+**What changed.** The driver now judges every reply before it uses it, and the bytes the card
+sends while the driver sends (Error Handling Guide, *Every reply is judged before it is used*). A
+reply that fails -- a byte with bit 7 set where an R1 was due, a byte that is no data response, a
+card talking in the byte before a command -- is not used: the call fails, and the next call runs
+the recovery ladder first. A multi-block write stopped by a refused block or a write error now
+ends with CMD12, not the `$FD` token, and the card must confirm it.
+
+**What you will see.**
+- `getLastCMD25Stop()` reports `WS_STOP_CMD12` after a refused block, where it reported
+  `WS_STOP_FD`; the normal end of a multi-block write still reports `WS_STOP_FD`.
+- A write whose block is answered with a byte that is no data response returns `E_BAD_RESPONSE`
+  (it used to keep reading until a byte of the right shape came, and could report that byte as a
+  rejection), with `getLastCMD25FailPath()` and `getWriteDiag()` code 15 (`WS_FAIL_BAD_DRESP`).
+  `getWriteDiag()` code 5 is no longer produced.
+- A card that sends a leading byte before its R1 gets `CW_R1_LEADING_BYTE` in `cardWarnings()`
+  once the driver has seen it twice with a reset between; until then its first such reply fails
+  and the next call recovers the card.
+- `getLastReplyFault()` (`SD_INCLUDE_HEALTH`) and `getLastCMD25StopCase()` (`SD_INCLUDE_DEBUG`)
+  are new.
+
+**What to change:** nothing, unless your code compared `getLastCMD25Stop()` against
+`WS_STOP_FD` after an error, or relied on `getWriteDiag()` code 5.
+
+---
+
 ## Summary: what actually breaks
 
 1. Any comparison of `readSectorsRaw()`/`writeSectorsRaw()`'s return against the requested

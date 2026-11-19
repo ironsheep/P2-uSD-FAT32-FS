@@ -22,8 +22,8 @@
 ''        count (E_INVALID_PARAM, refused before any command, nothing read or written)
 ''     5. Large transfer: 64 sectors (32KB) round-trip
 ''     6. Failure paths: a mid-stream rejection, a post-transfer CMD13 fault, a read cut short
-''        with no recorded cause, and the write that follows an error-stopped one, ended by the
-''        $FD Stop Tran token
+''        with no recorded cause, and the write that follows an error-stopped one, ended by
+''        CMD12 and the card's confirmation of it
 ''     7. testCMD13(): the card's R2 is the result, and the worker reports SUCCESS
 ''     8. CMD23: the init's verdict and the path a multi-block read takes are the card table's
 ''
@@ -978,36 +978,42 @@ PRI testCmd25MidStreamRejection() | writeStatus, errCount, sector, reportedErr, 
     checkFences(OFF_MID, 4)
     utils.showSubTestResults()
 
-PRI testWriteAfterErrorStop() | sector, writeStatus, errCount, stopUsed, followStatus, readStatus
+PRI testWriteAfterErrorStop() | sector, writeStatus, errCount, stopUsed, stopCase, followStatus, readStatus
 ' A multi-block write that ENDED IN AN ERROR must leave the card able to take the next write.
 '
-' *** A CARD SETTLES THIS WHERE READINGS OF THE SPEC DO NOT. ***
-' 7.3.3.1 says the host "shall stop the data transmission using CMD12" on an error, but a
-' CMD12 stop breaks the write that follows, deterministically. In SPI the card is in a
-' DATA phase during a multi-block write -- waiting for $FC or $FD, not for a command frame
-' whose first byte is $4C -- which is why 7.2.4 specifies the stop "by sending 'Stop Tran'
-' token instead of 'Start Block' token at the beginning of the next block".
+' *** THE STOP AFTER AN ERROR IS CMD12, AND THE DRIVER CONFIRMS IT FROM WHAT THE CARD SENDS. ***
+' 7.3.3.1 says the host "shall stop the data transmission using CMD12" on an error. Cards
+' differ in where an error leaves them. A card still in the write's data phase scans for a
+' token bit by bit: the idle byte before CMD12 and CMD12's first byte ($FF $4C) hold the Stop
+' Tran token $FD, so it takes the frame as the stop 7.2.4 describes and goes busy inside the
+' frame (getLastCMD25StopCase() WSC_TOKEN_BUSY). A card that has left the data phase takes
+' CMD12 as a command and answers with an R1 on the byte grid (WSC_R1_ON_GRID). Either way the
+' stop is confirmed. Here the block was refused by a forged token on a block the card in fact
+' accepted, so the card is in the data phase and the first kind of answer is the one expected
+' of a card that finds tokens bit by bit.
 '
 ' *** THE ORACLE IS THE NEXT WRITE, NOT THE ERRORED ONE. *** The blocks already accepted are
 ' unaffected whichever stop was sent, so the errored write's status and count are identical
-' either way and cannot tell the two apart (the mid-stream rejection test asserts them). What
-' a CMD12 stop breaks is the transfer AFTER it: the card is still in receive-data state, so
-' the next CMD25 is not a command to it. So the same four sectors are written again, at once,
-' with a different pattern, and read back raw. getLastCMD25Stop() must read WS_STOP_FD, the $FD
-' Stop Tran token its doc names for a transfer stopped by a rejected block; a driver that sent
-' CMD12 there, or sent no stop, reads otherwise. The fence sectors on either side must still hold
-' what was planted there, and the read-back of four sectors must stop at the end of its fourth: a
-' guard sits right after it in read_buf.
+' either way and cannot tell the two apart (the mid-stream rejection test asserts them). A stop
+' that did not land breaks the transfer AFTER it: a card still in receive-data state does not
+' see the next CMD25 as a command, and a card whose write is still open is lost to the first
+' data command. So the same four sectors are written again, at once, with a different pattern,
+' and read back raw. getLastCMD25Stop() must read WS_STOP_CMD12 and getLastCMD25StopCase() a
+' confirmed case; a driver that sent the $FD there, or sent no stop, or did not hear the card
+' confirm it, reads otherwise. The fence sectors on either side must still hold what was
+' planted there, and the read-back of four sectors must stop at the end of its fourth: a guard
+' sits right after it in read_buf.
 '
 ' @local sector - Base sector for the transfer
 ' @local writeStatus - Status from the errored writeSectorsRaw(), printed
 ' @local errCount - Injection counter, the precondition
 ' @local stopUsed - getLastCMD25Stop(): which mechanism terminated the errored transfer
+' @local stopCase - getLastCMD25StopCase(): what the card did with that stop
 ' @local followStatus - Status from the write that follows
 ' @local readStatus - Status from the raw read-back of what the following write stored
 
     utils.startTest(@"After an error-stopped multi-block write, the next one lands")
-    utils.setCheckCountPerTest(8)
+    utils.setCheckCountPerTest(9)
 
     sector := scratchBase + OFF_FOLLOW
     fillSectors(@write_buf, OFF_FOLLOW, 4, 0)
@@ -1020,6 +1026,7 @@ PRI testWriteAfterErrorStop() | sector, writeStatus, errCount, stopUsed, followS
     sd.setTestForceDataResponseAfter(sd.DATA_CRC_ERROR, 3)
     writeStatus := sd.writeSectorsRaw(sector, 4, @write_buf)                         ' status, not count (v1.8.0)
     stopUsed := sd.getLastCMD25Stop()
+    stopCase := sd.getLastCMD25StopCase()
     errCount := sd.getTestErrorCount()
     sd.clearTestErrors()
 
@@ -1033,9 +1040,10 @@ PRI testWriteAfterErrorStop() | sector, writeStatus, errCount, stopUsed, followS
     utils.checkGuard(@read_buf_guard, @"read_buf guard")
     utils.checkGuard(@read_buf + 4 * sd.SECTOR_SIZE, @"read_buf overrun probe (four-sector read)")
 
-    debug[utils.CH_DETAIL](zstr_(@mFollowWrite), "=", sdec_(writeStatus), " stop=", udec_(stopUsed), " errCount=", udec_(errCount), " ", zstr_(@mFollowRead), "=", sdec_(followStatus), " read-back=", sdec_(readStatus))
+    debug[utils.CH_DETAIL](zstr_(@mFollowWrite), "=", sdec_(writeStatus), " stop=", udec_(stopUsed), " case=", udec_(stopCase), " errCount=", udec_(errCount), " ", zstr_(@mFollowRead), "=", sdec_(followStatus), " read-back=", sdec_(readStatus))
     utils.evaluateSubValue(errCount, @"precondition: the rejection injection fired exactly once", 1)
-    utils.evaluateSubValue(stopUsed, @"the errored write was stopped with the $FD Stop Tran token (WS_STOP_FD)", sd.WS_STOP_FD)
+    utils.evaluateSubValue(stopUsed, @"the errored write was stopped with CMD12 (WS_STOP_CMD12)", sd.WS_STOP_CMD12)
+    utils.evaluateSubBool(stopCase == sd.WSC_R1_ON_GRID OR stopCase == sd.WSC_TOKEN_BUSY, @"the card confirmed the stop: an R1 on the grid, or the line held busy (WSC_R1_ON_GRID or WSC_TOKEN_BUSY)", true)
     utils.evaluateSubValue(followStatus, @"the write that follows succeeds", sd.SUCCESS)
     utils.evaluateSubValue(readStatus, @"its sectors read back", sd.SUCCESS)
     utils.evaluateSubValue(firstDifference(@read_buf, @write_buf, 4 * sd.SECTOR_SIZE), @"the card holds the following write (first differing byte, -1 = none)", -1)

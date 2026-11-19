@@ -177,7 +177,7 @@ requires. Gating them at `SD_INCLUDE_DEBUG` would be the inversion this section 
 | `waitBusyComplete()`'s MISO poll count and `GETCT` bracket, recorded after the busy loop (read back through `debugGetLastBusyPolls()` and `debugGetLastBusyTicks()`, which are `SD_INCLUDE_DEBUG` getters) | Recorded only in `SD_INCLUDE_HEALTH` builds and above |
 | The multi-block read and write failure statuses, and the sector count `readSectors()`/`writeSectors()` report | `SD_INCLUDE_RAW` builds only |
 
-A multi-block write ends with the `$FD` Stop Tran token on both the normal and the error path; `getLastCMD25Stop()` reports which stop ended the last one.
+A multi-block write ends with the `$FD` Stop Tran token on the normal path, and with CMD12 after the card refused a block or reported a write error; `getLastCMD25Stop()` reports which stop ended the last one, and `getLastCMD25StopCase()` what the card did with a CMD12 stop (both `SD_INCLUDE_DEBUG`).
 
 ### What the Core Driver Includes (No Flags)
 
@@ -538,7 +538,7 @@ marker text itself rather than by an invented number:
 | `Raw Sector Access [SD_INCLUDE_RAW]` | `SD_INCLUDE_RAW` | `initCardOnly()`, `readSectors()`, `writeSectors()`, `cardSizeSectors()` |
 | `Card Registers [SD_INCLUDE_REGISTERS]` | `SD_INCLUDE_REGISTERS` | `readCIDRaw()`, `readCSDRaw()`, `readSCRRaw()`, `readSDStatusRaw()`, `getReadTimeout()`, `getWriteTimeout()`, `getCardMaxSpeed()` |
 | `Speed Control [SD_INCLUDE_SPEED] + Card Info` | `SD_INCLUDE_SPEED` | `attemptHighSpeed()`, `checkHighSpeedCapability()`, `setSPISpeed()`, `isHighSpeedActive()` |
-| `Debug / Diagnostics [SD_INCLUDE_DEBUG]` | `SD_INCLUDE_DEBUG` for most; **`SD_INCLUDE_HEALTH`** for the field-health getters inside it | `SD_INCLUDE_DEBUG`: `getCmdR1Diag()`, `getCmdPreselectByte()`, `getCmd24PreselectByte()`, `getCmdLastR1()`, `debugReadSectorSlow()` (the last sits after the fault-injection block, under its own `SD_INCLUDE_DEBUG` gate). `SD_INCLUDE_HEALTH`: `getWriteDiag()`, `getWriteRecovery()`, `getCardRecovery()`, `getCommandCRCProbe()` -- so a HEALTH-only build, the tier a product ships, has both |
+| `Debug / Diagnostics [SD_INCLUDE_DEBUG]` | `SD_INCLUDE_DEBUG` for most; **`SD_INCLUDE_HEALTH`** for the field-health getters inside it | `SD_INCLUDE_DEBUG`: `getCmdR1Diag()`, `getCmdPreselectByte()`, `getCmd24PreselectByte()`, `getCmdLastR1()`, `debugReadSectorSlow()` (the last sits after the fault-injection block, under its own `SD_INCLUDE_DEBUG` gate). `SD_INCLUDE_HEALTH`: `getWriteDiag()`, `getWriteRecovery()`, `getCardRecovery()`, `getLastReplyFault()`, `getCommandCRCProbe()` -- so a HEALTH-only build, the tier a product ships, has both |
 | `Fault injection [SD_INCLUDE_TEST_HOOKS]` | `SD_INCLUDE_TEST_HOOKS` | `setTestFailSector()`, `setTestForceReadError()`, `setTestForceWriteError()`, `setTestForceCmdCrcR1()`, `clearTestErrors()` |
 | `Destructive card operations [SD_INCLUDE_TEST_HOOKS]` | `SD_INCLUDE_TEST_HOOKS` | `debugZeroRootSector()`, `debugEraseBlock()`, `debugFreeLostCluster()` |
 
@@ -613,7 +613,7 @@ If you need to see what the driver is doing internally (for deep debugging), set
 
 2. This is a **temporary diagnostic change** -- restore `DEBUG_MASK = 0` before committing.
 
-3. An alternative approach: use the `SD_INCLUDE_HEALTH` feature flag to access the driver's field-diagnostic getters (`getWriteDiag()`, `getWriteRecovery()`, `getCardRecovery()`, `getCRCMismatchCount()`, `getCRCRetryCount()`, `getWriteCRCRetryCount()`, `getCommandCRCProbe()`). These methods return internal diagnostic state through the normal API, without needing to enable the driver's debug output, and `SD_INCLUDE_HEALTH` is the tier a product may ship. This is the recommended approach for production debugging. `SD_INCLUDE_DEBUG` implies `SD_INCLUDE_HEALTH` and adds the developer getters (`getCmdR1Diag()`, `getCmdLastR1()`, ...).
+3. An alternative approach: use the `SD_INCLUDE_HEALTH` feature flag to access the driver's field-diagnostic getters (`getWriteDiag()`, `getWriteRecovery()`, `getCardRecovery()`, `getLastReplyFault()`, `getCRCMismatchCount()`, `getCRCRetryCount()`, `getWriteCRCRetryCount()`, `getCommandCRCProbe()`). These methods return internal diagnostic state through the normal API, without needing to enable the driver's debug output, and `SD_INCLUDE_HEALTH` is the tier a product may ship. This is the recommended approach for production debugging. `SD_INCLUDE_DEBUG` implies `SD_INCLUDE_HEALTH` and adds the developer getters (`getCmdR1Diag()`, `getCmdLastR1()`, ...).
 
 ### SD_INCLUDE_DEBUG vs DEBUG_MASK
 
