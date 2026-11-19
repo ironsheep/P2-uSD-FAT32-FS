@@ -29,8 +29,8 @@
 ''   programs' lines can be compared one for one.
 ''
 ''   If init succeeded, it then runs a stability check: 100 cycles of a single-sector write of a
-''   known pattern to one fixed sector, a read-back compare, and a CMD13 status check. ONE line
-''   gives the cycles and the failures.
+''   known pattern and its read-back compare, a two-sector write and read-back compare, and a
+''   CMD13 status check. ONE line gives each kind's failures, the ladder runs and the card's state.
 ''
 ''   WHEN TO USE IT
 ''
@@ -42,10 +42,10 @@
 ''   A ladder can run for tens of seconds, so allow the longer timeout. On a healthy card init
 ''   answers idle on its first CMD0, the ladder does not run, and the recovery line shows runs 0.
 ''
-''   DESTRUCTIVE: the stability check overwrites sector 100_000, a sector well inside any card
-''   large enough to hold a filesystem and past the boot and FAT areas of a freshly formatted
-''   card; it is the scratch sector the bus capture vehicle uses too. Do not run it against a
-''   card whose contents matter.
+''   DESTRUCTIVE: the stability check overwrites sectors 100_000 and 100_001, well inside any
+''   card large enough to hold a filesystem and past the boot and FAT areas of a freshly
+''   formatted card; the bus capture vehicle uses the same two for its own stability check. Do
+''   not run it against a card whose contents matter.
 ''
 '' =================================================================================================
 
@@ -95,8 +95,8 @@ OBJ
 
 DAT
 
-    stabOut       LONG    0[SECTOR_BYTES / 4]
-    stabIn        LONG    0[SECTOR_BYTES / 4]
+    stabOut       LONG    0[SECTOR_BYTES * 2 / 4]
+    stabIn        LONG    0[SECTOR_BYTES * 2 / 4]
 
 
 PUB go() | status, state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l5Block, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last, cause, op, value, faults, waits
@@ -124,38 +124,54 @@ PUB go() | status, state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l
     debug("END_SESSION")
 
 
-PRI stabilityCheck() | cycle, idx, fails
-' STAB_CYCLES cycles of: a single-sector write of a cycle-stamped pattern to PROBE_SECTOR, its
-' read-back compared, and a CMD13 through testCMD13() that must answer $0000. ONE line gives the
-' cycles and how many failed (a write, read, compare or status that was not clean).
+PRI stabilityCheck() | cycle, idx, fSingle, fMulti, fStatus, runs0, state
+' STAB_CYCLES cycles of: a single-block write of a cycle-stamped pattern to PROBE_SECTOR and its
+' read-back compared, a two-block write to PROBE_SECTOR and the sector after it and its two-block
+' read-back compared, and a CMD13 through testCMD13() that must answer $0000. ONE line, in the
+' form SD_bus_capture prints after its dead-state recovery, gives each kind's failures, the
+' ladder runs the cycles needed and the card's state at the end.
 '
 ' @local cycle - The cycle, 0..STAB_CYCLES - 1
-' @local idx - Long index into the pattern
-' @local fails - Cycles that failed
+' @local idx - Long index into the patterns
+' @local fSingle - Single-block cycles that failed (write, read or compare)
+' @local fMulti - Two-block cycles that failed
+' @local fStatus - CMD13s that did not answer $0000
+' @local runs0 - Ladder runs before the first cycle
+' @local state - The card's state after the last cycle
 
+    _, _, _, _, runs0, _, _ := sd.getCardRecovery()
     repeat cycle from 0 to STAB_CYCLES - 1
-        repeat idx from 0 to (SECTOR_BYTES / 4) - 1
+        repeat idx from 0 to (SECTOR_BYTES * 2 / 4) - 1
             long[@stabOut][idx] := (cycle << 24) ^ (idx * $0001_0203) ^ $A55A_C33C
-        longfill(@stabIn, 0, SECTOR_BYTES / 4)
+        longfill(@stabIn, 0, SECTOR_BYTES * 2 / 4)
         if sd.writeSectorRaw(PROBE_SECTOR, @stabOut) <> sd.SUCCESS
-            fails++
+            fSingle++
         elseif sd.readSectorRaw(PROBE_SECTOR, @stabIn) <> sd.SUCCESS
-            fails++
-        elseif not stabMatch()
-            fails++
-        elseif sd.testCMD13() <> 0
-            fails++
-    debug("  stability: ", udec_(STAB_CYCLES), " cycles, ", udec_(fails), " failures")
+            fSingle++
+        elseif not stabMatch(1)
+            fSingle++
+        longfill(@stabIn, 0, SECTOR_BYTES * 2 / 4)
+        if sd.writeSectorsRaw(PROBE_SECTOR, 2, @stabOut) <> sd.SUCCESS
+            fMulti++
+        elseif sd.readSectorsRaw(PROBE_SECTOR, 2, @stabIn) <> sd.SUCCESS
+            fMulti++
+        elseif not stabMatch(2)
+            fMulti++
+        if sd.testCMD13() <> 0
+            fStatus++
+    state, _, _, _, cycle, _, _ := sd.getCardRecovery()
+    debug("  stability: ", udec_(STAB_CYCLES), " cycles; failures single ", udec_(fSingle), ", two-block ", udec_(fMulti), ", CMD13 ", udec_(fStatus), "; ladder runs ", udec_(cycle - runs0), ", state ", udec_(state))
 
 
-PRI stabMatch() : bMatch | idx
-' Whether the sector read back equals what was written.
+PRI stabMatch(nSectors) : bMatch | idx
+' Whether the first nSectors sectors read back equal what was written.
 '
+' @param nSectors - 1 or 2
 ' @returns bMatch - TRUE when every long matches
 ' @local idx - Long index
 
     bMatch := TRUE
-    repeat idx from 0 to (SECTOR_BYTES / 4) - 1
+    repeat idx from 0 to (SECTOR_BYTES * nSectors / 4) - 1
         if long[@stabIn][idx] <> long[@stabOut][idx]
             bMatch := FALSE
             quit
