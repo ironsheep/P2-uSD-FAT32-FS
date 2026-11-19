@@ -46,7 +46,11 @@
 ''      around it untouched;
 ''  11. setTestCmd13CaptureOffset(): a raw read's CMD13 with R1 moved to the capture's last
 ''      byte, so its STATUS is read from the next byte on the wire, and one byte further, so
-''      the capture holds no R1 at all.
+''      the capture holds no R1 at all;
+''  12. setTestForceRxExpiry(): one byte transfer, then one 32-bit transfer, of a raw read is
+''      answered as an expired receive; the receive-timeout count takes one each time, the
+''      read still returns the card's bytes, and the arming is one-shot, skippable and cleared
+''      by clearTestErrors().
 ''
 '' THE CMD13 CAPTURE OFFSET. The CMD13 after a read stores what it receives in an 8-byte
 '' capture, and takes STATUS from the byte after R1 there; when R1 is the capture's last
@@ -371,6 +375,7 @@ PRI runTests() | status
     lostClusterGroup()
     eraseGroup()
     cmd13OffsetGroup()
+    rxExpiryGroup()
     cleanup()
 
 PRI oracleReady() : bReady | mask
@@ -1864,6 +1869,94 @@ PRI cmd13OffsetGroup() | status, status2, nBase, nArmed, nAfter, bBase, bLeadIdl
     utils.evaluateSubValue(status2, @"the next raw read", sd.SUCCESS)
     utils.evaluateSubValue(nAfter,@"the next read's CMD13, unarmed: R1 at its own position again", nBase)
     utils.showSubTestResults()
+
+PRI rxExpiryGroup() | status, bBase, nBefore, nAfter, nHook, nSkip
+' setTestForceRxExpiry(): one byte transfer, and one 32-bit transfer, of a raw read of the root's
+' first sector is answered as an expired receive. The first transfer of each width in a read is
+' the preselect byte and the command's argument, whose replies the driver discards when they
+' are not a reply, so the read still returns the card's own bytes; what the hook proves is that
+' the expiry path ran: the receive-timeout count takes exactly one and the hook's own count
+' says it fired once. A skip count beyond the read's transfers leaves the arming unspent, and
+' clearTestErrors() disarms it.
+'
+' @local status - A raw read's status
+' @local bBase - The unarmed read succeeded
+' @local nBefore - getRxTimeoutCount() before the armed read
+' @local nAfter - getRxTimeoutCount() after it
+' @local nHook - getTestErrorCount() after it
+' @local nSkip - Transfers a skipped arming lets through: far more than a read makes
+
+    utils.startTestGroup(@"setTestForceRxExpiry()")
+    sd.clearTestErrors()
+    nSkip := 100_000
+
+    status := sd.readSectorRaw(rootSec, @refBuf)
+    bBase := status == sd.SUCCESS
+    ifnot utils.requireSetup(bBase, @"SETUP: an unarmed raw read of the root's first sector succeeds")
+        return
+
+    utils.startTest(@"setTestForceRxExpiry(8, 0): the next byte transfer expires, once: the receive-timeout count takes one, the hook fires once, the read still returns the card's bytes, and the next read expires nothing")
+    utils.setCheckCountPerTest(6)
+    sd.clearTestErrors()
+    bytefill(@ioBuf, 0, SECTOR_BYTES)
+    nBefore := sd.getRxTimeoutCount()
+    sd.setTestForceRxExpiry(8, 0)
+    status := sd.readSectorRaw(rootSec, @ioBuf)
+    nAfter := sd.getRxTimeoutCount()
+    nHook := sd.getTestErrorCount()
+    utils.evaluateSubValue(status, @"the armed raw read", sd.SUCCESS)
+    utils.evaluateSubValue(nAfter - nBefore, @"receive timeouts the read counted", 1)
+    utils.evaluateSubValue(nHook, @"times the hook fired", 1)
+    utils.evaluateSubBool(sectorsMatch(@ioBuf, @refBuf), @"the sector read is the one the unarmed read returned", TRUE)
+    nBefore := nAfter
+    status := sd.readSectorRaw(rootSec, @ioBuf)
+    utils.evaluateSubValue(status, @"the next raw read", sd.SUCCESS)
+    utils.evaluateSubValue(sd.getRxTimeoutCount() - nBefore, @"receive timeouts the next read counted: the arming was one-shot", 0)
+    utils.showSubTestResults()
+
+    utils.startTest(@"setTestForceRxExpiry(32, 0): the next 32-bit transfer expires, once, and the read still returns the card's bytes")
+    utils.setCheckCountPerTest(4)
+    sd.clearTestErrors()
+    bytefill(@ioBuf, 0, SECTOR_BYTES)
+    nBefore := sd.getRxTimeoutCount()
+    sd.setTestForceRxExpiry(32, 0)
+    status := sd.readSectorRaw(rootSec, @ioBuf)
+    nAfter := sd.getRxTimeoutCount()
+    nHook := sd.getTestErrorCount()
+    utils.evaluateSubValue(status, @"the armed raw read", sd.SUCCESS)
+    utils.evaluateSubValue(nAfter - nBefore, @"receive timeouts the read counted", 1)
+    utils.evaluateSubValue(nHook, @"times the hook fired", 1)
+    utils.evaluateSubBool(sectorsMatch(@ioBuf, @refBuf), @"the sector read is the one the unarmed read returned", TRUE)
+    utils.showSubTestResults()
+
+    utils.startTest(@"An arming with a skip count past the read's transfers expires nothing, and clearTestErrors() disarms it")
+    utils.setCheckCountPerTest(5)
+    sd.clearTestErrors()
+    nBefore := sd.getRxTimeoutCount()
+    sd.setTestForceRxExpiry(8, nSkip)
+    status := sd.readSectorRaw(rootSec, @ioBuf)
+    utils.evaluateSubValue(status, @"the raw read under a skipped arming", sd.SUCCESS)
+    utils.evaluateSubValue(sd.getRxTimeoutCount() - nBefore, @"receive timeouts it counted", 0)
+    utils.evaluateSubValue(sd.getTestErrorCount(), @"times the hook fired", 0)
+    sd.clearTestErrors()
+    status := sd.readSectorRaw(rootSec, @ioBuf)
+    utils.evaluateSubValue(status, @"the raw read after clearTestErrors()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.getRxTimeoutCount() - nBefore, @"receive timeouts since the arming: still none", 0)
+    utils.showSubTestResults()
+
+PRI sectorsMatch(pFirst, pSecond) : bMatch | idx
+' Whether two sector buffers hold the same bytes.
+'
+' @param pFirst - First buffer (SECTOR_BYTES long)
+' @param pSecond - Second buffer (SECTOR_BYTES long)
+' @returns bMatch - TRUE when every byte is the same
+' @local idx - Byte index
+
+    bMatch := TRUE
+    repeat idx from 0 to SECTOR_BYTES - 1
+        if BYTE[pFirst + idx] <> BYTE[pSecond + idx]
+            bMatch := FALSE
+            quit
 
 PRI cleanup() | bOk, status, freeEnd, fsStatus
 ' Remove what the groups made, scored as clean-up, then compare FSInfo's free count with the one

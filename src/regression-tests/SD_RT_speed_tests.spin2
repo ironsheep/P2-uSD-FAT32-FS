@@ -91,6 +91,7 @@ CON
      POS_POST_HS         = 512
      POS_RESTORE         = 1024
      POS_NO_ASK          = 1536
+     POS_MISMATCH        = 2048
 
      ' Speeds the tests ask for
      SPEED_STANDARD      = 25_000_000       ' the SD SPI-mode default-speed ceiling
@@ -560,6 +561,7 @@ PRI runTests() | result, spiFreq, expectedHz, returnedHz, hsActive, cmd6Sup, hsC
     utils.evaluateSubValue(spiFreq, @"restored clock Hz", expectedHz)
 
     attemptCannotAsk(computedSpeed)
+    attemptVerifyMismatch(computedSpeed, expHighSpeed, cardIdx)
     negotiationSetting(computedSpeed)
 
     ' ======================================================================
@@ -852,6 +854,68 @@ PRI attemptCannotAsk(computedSpeed) | spiFreq, hsResult, errCode, writeStatus, r
         debug[utils.CH_DETAIL]("   round trip after the failed attempt: write status ", sdec(writeStatus), ", read status ", sdec(readStatus))
         utils.evaluateSubValue(writeStatus, @"raw write after the failed attempt", sd.SUCCESS)
         utils.evaluateSubBool(bMatch, @"raw read returns what was written after the failed attempt", true)
+    utils.showSubTestResults()
+
+PRI attemptVerifyMismatch(computedSpeed, expHighSpeed, cardIdx) | hsResult, errCode, hookCount, bActive, hz, hzBefore, tranSpeed, writeStatus, readStatus, bMatch
+' One test, on a card the card table records as switching to high speed: when the 50 MHz verify
+' read comes back with a wrong long (setTestForceHighSpeedMismatch()), attemptHighSpeed() returns
+' FALSE with E_IO_ERROR in ERROR() -- a corrupting link is not a card that said no -- leaves
+' high speed inactive, the clock back at exactly the rate it had before the attempt (the card's
+' own default-mode rate, never a fixed 25 MHz above a lower CSD ceiling) and the card in default speed
+' mode (TRAN_SPEED $32), and the link then carries a raw round trip (only when the scratch sector
+' was chosen). A second attempt, unarmed, switches the card: the mismatch left nothing behind.
+' The clock is put back at the driver's own rate at the end.
+'
+' @param computedSpeed - The driver's own clock after card init
+' @param expHighSpeed - What the card table records for this card's high speed
+' @param cardIdx - The card's index in the table
+' @local hsResult - attemptHighSpeed()'s answer
+' @local errCode - ERROR() right after the armed attempt
+' @local hookCount - Verify reads the hook corrupted
+' @local bActive - isHighSpeedActive() after the armed attempt
+' @local hz - The clock after the armed attempt
+' @local hzBefore - The clock just before it, at the driver's own rate
+' @local tranSpeed - The CSD's TRAN_SPEED after it
+' @local writeStatus - The round trip's raw write status
+' @local readStatus - The round trip's raw read status
+' @local bMatch - The round trip read back what it wrote
+
+    utils.startTest(@"attemptHighSpeed() reports E_IO_ERROR, not a decline, when the 50 MHz verify read differs from the baseline, and puts the card back in default speed mode")
+    if expHighSpeed == cards.EXPECT_NO
+        utils.recordNotRun(@"the card table records this card as not switching to high speed, so its attempt never reaches the verify read")
+        return
+    elseif expHighSpeed <> cards.EXPECT_YES
+        recordHighSpeedUnknown(cardIdx)
+        return
+    utils.setCheckCountPerTest(bScratchOk ? 11 : 9)
+    sd.setSPISpeed(computedSpeed)
+    hzBefore := sd.getSPIFrequency()
+    sd.clearTestErrors()
+    sd.setTestForceHighSpeedMismatch(1)
+    hsResult := sd.attemptHighSpeed()
+    errCode := sd.ERROR()
+    hookCount := sd.getTestErrorCount()
+    sd.clearTestErrors()
+    bActive := sd.isHighSpeedActive()
+    hz := sd.getSPIFrequency()
+    tranSpeed := readTranSpeed()
+    debug[utils.CH_DETAIL]("   attemptHighSpeed() with a wrong verify read: ", sdec_(hsResult), " ERROR(): ", sdec_(errCode), " hook fired ", udec_(hookCount), " time(s), clock ", udec_(hz), " Hz, TRAN_SPEED ", uhex_byte_(tranSpeed))
+    utils.evaluateSubValue(hookCount, @"the verify read was corrupted (precondition)", 1)
+    utils.evaluateSubBool(hsResult, @"attemptHighSpeed() answer", false)
+    utils.evaluateSubValue(errCode, @"ERROR(): the link did not carry the bytes", sd.E_IO_ERROR)
+    utils.evaluateSubBool(bActive, @"high speed active", false)
+    utils.evaluateSubValue(hz, @"clock back at the rate it had before the attempt", hzBefore)
+    utils.evaluateSubValueHex(tranSpeed, @"CSD TRAN_SPEED: the card is back in default speed mode", TRAN_SPEED_DEFAULT)
+    if bScratchOk
+        writeStatus, readStatus, bMatch := rawRoundTrip(POS_MISMATCH)
+        debug[utils.CH_DETAIL]("   round trip after the mismatch: write status ", sdec(writeStatus), ", read status ", sdec(readStatus))
+        utils.evaluateSubValue(writeStatus, @"raw write after the mismatch", sd.SUCCESS)
+        utils.evaluateSubBool(bMatch, @"raw read returns what was written after the mismatch", true)
+    hsResult := sd.attemptHighSpeed()
+    utils.evaluateSubBool(hsResult, @"an unarmed attempt after it switches the card", true)
+    utils.evaluateSubBool(sd.isHighSpeedActive(), @"high speed active after the unarmed attempt", true)
+    utils.evaluateSubValueHex(readTranSpeed(), @"CSD TRAN_SPEED while it is active", TRAN_SPEED_HIGH)
+    sd.setSPISpeed(computedSpeed)                                               ' leaves high-speed mode, as the exit test does
     utils.showSubTestResults()
 
 PRI negotiationSetting(computedSpeed) | status, spiFreq, hsResult, hookCount

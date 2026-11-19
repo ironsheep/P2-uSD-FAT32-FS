@@ -895,7 +895,7 @@ CON ' targeted fault-injection modes [SD_INCLUDE_TEST_HOOKS]
   TF_STICKY            = %100                                                 ' Modifier: keep failing until cleared (default is one-shot)
 
 CON ' test-hook bookkeeping [SD_INCLUDE_TEST_HOOKS]
-  TEST_QUIET_LONGS     = 20                                               ' Longs quietTestHooks() sets aside while the driver reads or writes FAT[1] for itself
+  TEST_QUIET_LONGS     = 22                                              ' Longs quietTestHooks() sets aside while the driver reads or writes FAT[1] for itself
   TEST_STOP_FLUSH_MAX  = 32                                               ' Bytes setTestCmd25StopVariant() can have clocked after the stuff byte, and the size of their capture
   TEST_STOP_REPORT_LEN = 9                                                ' Bytes getTestStopReport() writes
 #endif
@@ -2317,6 +2317,14 @@ DAT  ' ---- Singleton Control ----
         test_force_preselect_value              LONG    0                        ' The byte the judgement reads instead
         test_force_r1_lead_cmd                  LONG    -1                       ' Command whose reply gets a leading byte (-1 = disarmed; CMD13 reaches the status transaction)
         test_force_r1_lead_value                LONG    0                        ' The leading byte, bit 7 set
+        ' The high-speed verify hook: how many verify reads still come back with a wrong long. Read
+        ' by the worker in the high-speed attempt only.
+        test_force_hs_mismatch                  LONG    0                        ' Verify reads still to be corrupted (0 = disarmed)
+        ' The receive-expiry hook: the width of the transfer that is to expire (8 or 32; 0 =
+        ' disarmed) and how many transfers of that width pass first. Both are set aside by
+        ' quietTestHooks().
+        test_force_rx_width                     LONG    0                        ' Width in bits of the transfer to expire (0 = disarmed)
+        test_force_rx_skip                      LONG    0                        ' Transfers of that width to let through before it
         ' The transfer-level arming above, set aside while the driver reads or writes FAT[1]
         ' for itself (quietTestHooks()), so an armed fault lands on the transfer it was armed
         ' for and the call counters count only the operation's own transfers.
@@ -2940,7 +2948,8 @@ PUB mount(_cs, _mosi, _miso, _sck) : status | data
 '' E_NOT_FAT32 also refuses a card whose sector 0 (the MBR) has no $55,$AA signature at
 '' bytes 510/511, before its partition entry is trusted, and a card whose first partition
 '' entry has a type other than $0B or $0C -- including 0, an empty entry -- before its boot
-'' sector is read. It also refuses a boot sector whose BPB_NumFATs is not 2: 0, above 2, or
+'' sector is read, and a card whose FAT32 partition entry starts at sector 0 (the MBR's own
+'' sector, which no volume can occupy). It also refuses a boot sector whose BPB_NumFATs is not 2: 0, above 2, or
 '' 1, which the specification allows but this driver, which keeps two identical FATs, does
 '' not support.
 ''
@@ -6039,7 +6048,7 @@ PUB getOCR() : ocr
 '' @returns ocr - 32-bit OCR value, or 0 if card not initialized
 
   ocr := ocr_value
-  DEBUG[CH_IDENT]("  [getOCR] OCR = ", uhex_long(ocr))
+  DEBUG[CH_IDENT]("  [getOCR] OCR = ", uhex_long_(ocr))
 
 #endif
 
@@ -8484,6 +8493,9 @@ PUB clearTestErrors()
   test_skip_card_check := 0
   test_force_preselect_cmd := -1
   test_force_r1_lead_cmd := -1
+  test_force_hs_mismatch := 0
+  test_force_rx_width := 0
+  test_force_rx_skip := 0
 
 PUB setTestCmd25StopVariant(variant, flushBytes)
 '' TEST HOOK: change how the next multi-block write stops after the card refused a block, so
@@ -8674,6 +8686,40 @@ PUB setTestForceR1Lead(cmdIndex, leadByte)
 
   test_force_r1_lead_value := leadByte & $FF
   test_force_r1_lead_cmd := cmdIndex
+
+PUB setTestForceHighSpeedMismatch(count)
+'' TEST HOOK: the next `count` high-speed attempts that reach their 50 MHz verify read find the
+'' first long of what they read inverted, so the comparison against the baseline read at the
+'' known-good speed sees a mismatch. The read, its CRC check and the switch all run as they
+'' do unarmed; only the bytes handed to the comparison change. Meant for a card that does
+'' switch to high speed: an attempt that does not reach the verify read leaves it armed.
+''
+'' What the attempt does about the mismatch is what the test sees: it returns FALSE with
+'' E_IO_ERROR in ERROR(), puts the clock back to 25 MHz, the card back in default speed mode,
+'' and drops the data cache that holds the suspect bytes. clearTestErrors() disarms it.
+''
+'' @param count - Verify reads to corrupt (0 disarms)
+
+  test_force_hs_mismatch := count #> 0
+
+PUB setTestForceRxExpiry(width, passFirst)
+'' TEST HOOK: one byte or one 32-bit transfer expires: the transfer is clocked on the wire as
+'' ever and read as received, then discarded and answered as an expiry is -- the receiver is
+'' reset with DIRL, sp_transfer_8() returns RX_EXPIRED, sp_transfer_32() returns its expiry
+'' flag with the value 0, and the receive-timeout count (getRxTimeoutCount()) takes one. The
+'' wait for the receive is not shortened and no clock is left running, so the transfer after it
+'' meets an idle bus as it does after any other byte.
+''
+'' The bytes the driver clocks around the one that expires are the card's own, so what the
+'' expiry costs depends on which transfer of that width it falls on, counted from the call that
+'' armed it: `passFirst` transfers of that width go through first. One-shot; clearTestErrors()
+'' disarms it.
+''
+'' @param width - 8 for the next byte transfer, 32 for the next 32-bit transfer, 0 to disarm
+'' @param passFirst - Transfers of that width that complete normally before the one that expires
+
+  test_force_rx_skip := passFirst #> 0
+  test_force_rx_width := ((width == 8) OR (width == 32)) ? width : 0
 
 PUB getTestCardRecovery(p_dest)
 '' TEST HOOK: copy getCardRecovery()'s seven values, in its order, as seven longs to the
@@ -12580,7 +12626,12 @@ PRI do_mount() : status | reserved, pPart, pVBR, pFSI, p_entry, next_cluster, rd
         vbr_sec := partLbaStart(pPart)                                                           '  volume boot record sector number
         part_sectors := partLbaSize(pPart)                                                       '  the volume must fit inside its partition (read now: buf is reused for the VBR)
         DEBUG[CH_MOUNT]("  [do_mount] FAT32 detected, VBR at sector ", udec(vbr_sec))
-        if (rd_status := readSector(vbr_sec, BUF_DATA)) < 0                                                     '  read volume boot record
+        if vbr_sec == 0
+          ' A volume cannot start at sector 0: that is the MBR itself, and the metadata write
+          ' floor (vbr_sec) would be off for it.
+          DEBUG[CH_MOUNT]("  [do_mount] FAIL: partition starts at sector 0")
+          status := E_NOT_FAT32
+        elseif (rd_status := readSector(vbr_sec, BUF_DATA)) < 0                                                 '  read volume boot record
           DEBUG[CH_MOUNT]("  [do_mount] FAIL: VBR read error")
           status := rd_status
       else
@@ -12877,7 +12928,7 @@ PRI do_unmount() : status | sync_status, close_status, idx
   ' only be TRUE in such a build.)
   if hs_mode_active
     applyDefaultSpeedMode()
-    applySPISpeed(25_000_000)
+    setOptimalSpeed()                                   ' the card's own default-mode rate, never above its CSD ceiling
 
   ' The negotiation setting is per-MOUNT, not per-session: the next card to arrive is
   ' a different card and must not inherit a policy chosen for this one. Reset here, in
@@ -15971,11 +16022,20 @@ PRI do_attempt_high_speed() : hs_ok | idx, mismatch, rd_status
       bytefill(@buf, $AA, SECTOR_SIZE)                  ' Poison so a failed transfer cannot alias the baseline
       sec_in_buf := -1                                  ' Force a REAL 50 MHz read -- a cache hit would verify nothing
       if (rd_status := readSector(root_sec, BUF_DATA)) < 0             ' Re-read the baseline sector at 50 MHz
-        DEBUG[CH_HSPEED]("  [do_attempt_high_speed] Verify read FAILED at 50 MHz - falling back to 25 MHz")
+        DEBUG[CH_HSPEED]("  [do_attempt_high_speed] Verify read FAILED at 50 MHz - falling back to the default-mode rate")
         hs_query_error := rd_status
-        applySPISpeed(25_000_000)                       ' An unverified 50 MHz link must not stay active
+        setOptimalSpeed()                               ' An unverified 50 MHz link must not stay active: the card's own default-mode rate, never above its CSD ceiling
         applyDefaultSpeedMode()                         ' ...and neither may the CARD stay in high-speed mode
       else
+#ifdef SD_INCLUDE_TEST_HOOKS
+        ' TEST HOOK: the 50 MHz read comes back with its first long inverted, as a link that
+        ' does not carry the bytes returns it (setTestForceHighSpeedMismatch()). The read itself
+        ' ran and passed its CRC; only the bytes the comparison sees are changed.
+        if test_force_hs_mismatch > 0
+          LONG[@buf][0] := !LONG[@buf][0]
+          test_force_hs_mismatch--
+          test_error_count++
+#endif
         ' Compare dir_buf (safe-speed baseline) vs buf (50 MHz re-read) long-by-long
         mismatch := 0
         repeat idx from 0 TO FAT_ENTRIES_PER_SECTOR - 1
@@ -15984,7 +16044,7 @@ PRI do_attempt_high_speed() : hs_ok | idx, mismatch, rd_status
 
         if mismatch > 0
           DEBUG[CH_HSPEED]("  [do_attempt_high_speed] VERIFICATION FAILED - ", udec_(mismatch), " long mismatches")
-          DEBUG[CH_HSPEED]("  [do_attempt_high_speed] Falling back to 25 MHz")
+          DEBUG[CH_HSPEED]("  [do_attempt_high_speed] Falling back to the default-mode rate")
           ' A CORRUPTING LINK IS NOT A CARD SAYING NO.
           '
           ' Every failure exit here sets hs_query_error; were this one to skip it,
@@ -15998,7 +16058,7 @@ PRI do_attempt_high_speed() : hs_ok | idx, mismatch, rd_status
           ' failed and the verify read failed all report it, and a verify MISMATCH
           ' is the same class of fault -- the link did not carry the bytes.
           hs_query_error := E_IO_ERROR
-          applySPISpeed(25_000_000)
+          setOptimalSpeed()                             ' the card's own default-mode rate, never above its CSD ceiling
           applyDefaultSpeedMode()                       ' Card must not stay in high-speed mode either
           sec_in_buf := -1                              ' buf holds the suspect-speed bytes -- must not stay cached as valid
         else
@@ -17344,7 +17404,7 @@ PRI quietTestHooks()
 ' failure counters (fail the nth read or write) and their call counts, the targeted sector,
 ' the forced CRC errors, short clocks, streamer stalls, forced R1s, data responses,
 ' CMD13 responses, the CMD13 capture offset, forced busy timeouts, the busy-wait hold, the
-' stop variant, and the forced preselect and leading bytes all act on "the next transfer", and a FAT[1] write that a write of the
+' stop variant, the forced preselect and leading bytes, and the forced receive expiry all act on "the next transfer", and a FAT[1] write that a write of the
 ' session makes in passing (markVolumeDirty()) must not be that transfer.
 
   test_quiet_save[0] := test_fail_sector
@@ -17367,6 +17427,8 @@ PRI quietTestHooks()
   test_quiet_save[17] := test_cmd25_stop_variant
   test_quiet_save[18] := test_force_preselect_cmd
   test_quiet_save[19] := test_force_r1_lead_cmd
+  test_quiet_save[20] := test_force_rx_width
+  test_quiet_save[21] := test_force_rx_skip
   test_fail_sector := -1
   test_fail_mode := TF_OFF
   test_fail_write_after := 0
@@ -17385,6 +17447,8 @@ PRI quietTestHooks()
   test_cmd25_stop_variant := 0
   test_force_preselect_cmd := -1
   test_force_r1_lead_cmd := -1
+  test_force_rx_width := 0
+  test_force_rx_skip := 0
 
 PRI wakeTestHooks()
 ' Put back the arming quietTestHooks() set aside, call counts included, so the FAT[1]
@@ -17410,6 +17474,8 @@ PRI wakeTestHooks()
   test_cmd25_stop_variant := test_quiet_save[17]
   test_force_preselect_cmd := test_quiet_save[18]
   test_force_r1_lead_cmd := test_quiet_save[19]
+  test_force_rx_width := test_quiet_save[20]
+  test_force_rx_skip := test_quiet_save[21]
 #endif
 
 PRI clearCluster(cluster) : status | wr_status
@@ -18344,9 +18410,9 @@ PRI initSPIPins()
 
   DEBUG[CH_INIT]("    [initSPIPins] Setting up smart pins (ManAtWork pattern)...")
   DEBUG[CH_INIT]("    [initSPIPins] Mode values:")
-  DEBUG[CH_INIT]("    [initSPIPins]   spi_clk_mode=", uhex_long(spi_clk_mode), " (P_TRANSITION | P_OE, idle LOW)")
-  DEBUG[CH_INIT]("    [initSPIPins]   spi_tx_mode=", uhex_long(spi_tx_mode), " (P_SYNC_TX, SCK offset=", sdec_(sck - mosi), ")")
-  DEBUG[CH_INIT]("    [initSPIPins]   spi_rx_mode=", uhex_long(spi_rx_mode), " (P_SYNC_RX, SCK offset=", sdec_(sck - miso), ")")
+  DEBUG[CH_INIT]("    [initSPIPins]   spi_clk_mode=", uhex_long_(spi_clk_mode), " (P_TRANSITION | P_OE, idle LOW)")
+  DEBUG[CH_INIT]("    [initSPIPins]   spi_tx_mode=", uhex_long_(spi_tx_mode), " (P_SYNC_TX, SCK offset=", sdec_(sck - mosi), ")")
+  DEBUG[CH_INIT]("    [initSPIPins]   spi_rx_mode=", uhex_long_(spi_rx_mode), " (P_SYNC_RX, SCK offset=", sdec_(sck - miso), ")")
   DEBUG[CH_INIT]("    [initSPIPins]   SCK=P", udec_(sck), " MOSI=P", udec_(mosi), " MISO=P", udec_(miso))
 
   ' CS PIN: Standard GPIO
@@ -18641,6 +18707,18 @@ PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx
   _mosi := mosi
   _miso := miso
   tx_data := txByte
+#ifdef SD_INCLUDE_TEST_HOOKS
+  ' TEST HOOK: this transfer is to expire (setTestForceRxExpiry()). raw_result is free until the
+  ' receive completes, so it carries the decision into the PASM below.
+  raw_result := 0
+  if test_force_rx_width == 8
+    if test_force_rx_skip > 0
+      test_force_rx_skip--
+    else
+      test_force_rx_width := 0
+      test_error_count++
+      raw_result := 1
+#endif
   ORG
               ' Prepare TX data: shift to MSB position and reverse for LSB-first transmission
               SHL       tx_data, #24                    ' Move byte to bits [31:24]
@@ -18652,8 +18730,10 @@ PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx
               DRVL      _mosi                           ' Enable TX smart pin
 
               ' Configure MISO for 8-bit receive
-              ' Note: wrpin already set from initSPIPins - don't use dirl which clears it!
-              WXPIN     #$27, _miso                     ' 8 bits, on-edge sample (%1_00111) at every half-period
+              ' The pin's mode (WRPIN) was set once by initSPIPins and is not rewritten per
+              ' transfer: DIRL resets the pin's state but leaves the mode in place (only
+              ' WRPIN #0 clears it), so only the bit count is loaded here.
+              WXPIN     #$27, _miso                    ' 8 bits, on-edge sample (%1_00111) at every half-period
               AKPIN     _miso                           ' Clear any pending IN flag
               DIRH      _miso                           ' Enable smart pin
 
@@ -18674,6 +18754,9 @@ PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx
 .waitRx       TESTP     _miso   wz                      ' Z=IN, so Z=1 means receive complete
         if_z  JMP       #.rxdone
               DJNZ      rx_wait, #.waitRx                '  bounded by COUNT: no GETCT, no wrap, no CT resource
+#ifdef SD_INCLUDE_TEST_HOOKS
+.rxforced                                                       ' a forced expiry joins the teardown here, once the byte has been received
+#endif
               '  *** TEARDOWN. THE BOUND ALONE IS NOT ENOUGH. ***
               '  IN never rose, so this smart pin is STILL MID-TRANSFER, waiting on bits it
               '  will never be given. P2KB p2kbArchSmartPins is explicit: "Changing WXPIN on
@@ -18709,6 +18792,9 @@ PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx
               MOV       rxByte, ##RX_EXPIRED
               JMP       #.rxexit
 .rxdone
+#ifdef SD_INCLUDE_TEST_HOOKS
+              TJNZ      raw_result, #.rxforced          ' the byte arrived and is discarded: answered as an expiry
+#endif
               ' Read received data - keep raw value for debug
               RDPIN     raw_result, _miso
               MOV       rxByte, raw_result
@@ -18745,7 +18831,11 @@ PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx
 #endif
 #endif
 
+#ifdef SD_INCLUDE_TEST_HOOKS
+PRI sp_transfer_32(txLong) : rxLong, bExpired | _sck, _mosi, _miso, tx_data, rx_wait, rx_late, rx_force
+#else
 PRI sp_transfer_32(txLong) : rxLong, bExpired | _sck, _mosi, _miso, tx_data, rx_wait, rx_late
+#endif
 ' 32-bit smart pin SPI transfer - full-duplex 32-bit SPI transfer using smart pins.
 '
 ' @param txLong - 32-bit data to transmit
@@ -18757,11 +18847,22 @@ PRI sp_transfer_32(txLong) : rxLong, bExpired | _sck, _mosi, _miso, tx_data, rx_
 ' @local _mosi - Local copy of MOSI pin number
 ' @local _miso - Local copy of MISO pin number
 ' @local tx_data - Prepared transmit data
+' @local rx_force - SD_INCLUDE_TEST_HOOKS only: nonzero when this transfer is to expire (setTestForceRxExpiry())
 
   _sck := sck
   _mosi := mosi
   _miso := miso
   tx_data := txLong
+#ifdef SD_INCLUDE_TEST_HOOKS
+  rx_force := 0
+  if test_force_rx_width == 32
+    if test_force_rx_skip > 0
+      test_force_rx_skip--
+    else
+      test_force_rx_width := 0
+      test_error_count++
+      rx_force := 1
+#endif
   ORG
               ' Prepare TX data: reverse for LSB-first transmission
               REV       tx_data                         ' Reverse for MSB-first SPI
@@ -18788,6 +18889,9 @@ PRI sp_transfer_32(txLong) : rxLong, bExpired | _sck, _mosi, _miso, tx_data, rx_
 .waitRx       TESTP     _miso   wz                      ' Z=IN, so Z=1 means receive complete
         if_z  JMP       #.rxdone
               DJNZ      rx_wait, #.waitRx                '  bounded by COUNT: no GETCT, no wrap, no CT resource
+#ifdef SD_INCLUDE_TEST_HOOKS
+.rxforced                                                       ' a forced expiry joins the teardown here, once the reply has been received
+#endif
               '  *** TEARDOWN. THE BOUND ALONE IS NOT ENOUGH. *** See sp_transfer_8: the
               '  abandoned receive is still mid-transfer and would poison its successors.
               '  DIRL resets the smart pin, the documented way to put it back in a known state.
@@ -18798,6 +18902,9 @@ PRI sp_transfer_32(txLong) : rxLong, bExpired | _sck, _mosi, _miso, tx_data, rx_
               MOV       bExpired, ##-1
               JMP       #.rxexit
 .rxdone
+#ifdef SD_INCLUDE_TEST_HOOKS
+              TJNZ      rx_force, #.rxforced            ' the reply arrived and is discarded: answered as an expiry
+#endif
               ' Read received data
               RDPIN     rxLong, _miso
               REV       rxLong                          ' Reverse for MSB-first
@@ -19446,7 +19553,7 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
     ' ============================================
     DEBUG[CH_INIT]("    [initCard] Step 5: CMD8 (SEND_IF_COND, VHS=1, pattern=$AA)...")
     resp := readR3R7(CMD8, CMD8_CHECK_PATTERN)                                  '  send CMD8, get 32-bit echo (retries a CRC-refused frame)
-    DEBUG[CH_INIT]("    [initCard] CMD8 response (32-bit): ", uhex_long(resp))
+    DEBUG[CH_INIT]("    [initCard] CMD8 response (32-bit): ", uhex_long_(resp))
 
     card_version := 1                                                           '  assume v1.x until proven otherwise
     acmd41_arg := $00000000                                                     '  HCS=0 for v1.x cards
@@ -19484,7 +19591,7 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
       card_version := 2
       acmd41_arg := ACMD41_HCS_BIT                                              '  HCS=1 for v2.0+ (support SDHC/SDXC)
     else
-      DEBUG[CH_INIT]("    [initCard] CMD8 echo unexpected: ", uhex_long(resp & CMD8_ECHO_MASK), " expected $1AA")
+      DEBUG[CH_INIT]("    [initCard] CMD8 echo unexpected: ", uhex_long_(resp & CMD8_ECHO_MASK), " expected $1AA")
       DEBUG[CH_INIT]("    [initCard] Treating as Ver 1.x card")
       card_version := 1
       acmd41_arg := $00000000
@@ -19496,7 +19603,7 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
     ' ACMD41: 0x69 [arg] CRC
     ' Expected R1: 0x00 when ready, 0x01 while initializing
     ' ============================================
-    DEBUG[CH_INIT]("    [initCard] Step 6: ACMD41 init loop (arg=", uhex_long(acmd41_arg), ")...")
+    DEBUG[CH_INIT]("    [initCard] Step 6: ACMD41 init loop (arg=", uhex_long_(acmd41_arg), ")...")
     ' Lower-long deadline: a GETCT() difference is exact in any cog layout, where GETMS() reads
     ' the upper long, which erratum E3 can leave whole wraps behind. This wait is 2 s, under one
     ' counter wrap at 320 MHz.
@@ -19557,7 +19664,7 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
       last_init_error := E_BAD_RESPONSE
     else
       ocr_value := resp                                                         '  Cache OCR for later retrieval
-      DEBUG[CH_INIT]("    [initCard] OCR: ", uhex_long(resp))
+      DEBUG[CH_INIT]("    [initCard] OCR: ", uhex_long_(resp))
       DEBUG[CH_INIT]("    [initCard]   Bit 31 (ready): ", udec((resp >> 31) & 1))
       DEBUG[CH_INIT]("    [initCard]   Bit 30 (CCS):   ", udec((resp >> OCR_CCS_SHIFT) & 1))
 
