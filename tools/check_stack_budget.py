@@ -63,8 +63,11 @@ CALIBRATION = [
     {'label': 'worker, mount test #51 (CMD_MOUNT)',
      'build': 'src/regression-tests/SD_RT_mount_tests.spin2',
      'chain': ['fs_worker', 'do_mount', 'initCard', 'identifyCard', 'fetchCSD',
-               'fetchDataRegister', 'fetchDataRegisterOnce', 'sp_transfer', 'sp_transfer_32'],
-     'measured': 134, 'band': 2},
+               'fetchDataRegister', 'fetchDataRegisterOnce', 'sp_transfer_32'],
+     'measured': None, 'previous_measured': 134, 'band': 2},
+    # The 134 above was the board's figure when fetchDataRegisterOnce() reached sp_transfer_32()
+    # through sp_transfer(); the reply judgements made the call direct and added locals, so it
+    # describes the previous shape and awaits a board measurement of this one.
     # 'measured': None means no board figure exists for this chain as the code now stands: the
     # chain is computed and printed, it must still resolve, and it is held to no band. The 144
     # below was the board's figure for this path when the mark sat inside writeSector().

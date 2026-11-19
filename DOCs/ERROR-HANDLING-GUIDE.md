@@ -565,8 +565,10 @@ read with its CRC checked.
   doing anything. `unmount()` and `stop()` are never refused this way: they run the ladder and
   then end the session either way.
 - **init runs the same rungs.** `mount()` and `initCardOnly()` put a card that answers none of
-  init's CMD0s through the ladder's rungs before they report it, so a card the ladder can reach
-  mounts. An empty socket still returns `E_NO_CARD`.
+  init's CMD0s with idle (it is silent, or it answers with any other byte) through the ladder's
+  rungs before they report it, so a card the ladder can reach mounts. An empty socket still
+  returns `E_NO_CARD`, and a card that keeps answering CMD0 with a byte that is not idle returns
+  `E_BAD_RESPONSE`.
 - **What the ladder did** is reported by `getCardRecovery()` (`SD_INCLUDE_HEALTH`): the card's
   state (`CS_READY`, `CS_UNKNOWN`, `CS_WEDGED`), the rung it reached, the rung that brought the card
   back (0 for none), how long it took, how many times it has run since the last init, what its

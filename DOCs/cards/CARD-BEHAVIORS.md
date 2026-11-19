@@ -59,6 +59,8 @@ punch list and its resolved archives, and the bench run notes and their archives
 | B22 | **Occasional controller stalls on large reads.** | a 256 KB read peaks at 1,002 ms against about 344 ms | Sony SR-16UY `$DA00094B`; the slowest PNY single-block | RECORDED: no handling needed |
 | B23 | **The first write run differs from later runs.** | violet 101 kB/s then 327, 396 | violet, `$0000_0E83` | RECORDED: the catalog procedure reports ranges and never a single write run |
 | B24 | **Arrives formatted exFAT.** | mount fails until formatted | Lexar Silver Plus, `$0000_0E83`, Lexar PLAY, SP Elite, Maxell NCard | HANDLED by procedure: identity is read through `initCardOnly()`; formatting only with permission |
+| B25 | **A refused single-block write leaves the card unusable.** After a CMD24 block it refused with `$0B` (the streamer-expiry close), the next read returned success with `$00` where the old data stood, the next write timed out busy, and from then on the card answers CMD0 with a byte that is not idle, across new sessions. | error_injection #53 onwards, crossing 147 step 130; every later init `E_BAD_RESPONSE` | SanDisk MAX Endurance `$5BFE_CCD8` | **OPEN** (punch `MAX-ENDURANCE-CMD24-REFUSAL-WEDGE`). Init now runs the ladder for a reply that is not idle; whether a rung or only power brings it back is measured next |
+| B26 | **Long busy after the CMD12 stop of a refused block.** The busy starts 6 bits into the CMD12 frame (`MISO $FC`, case (b)) and outlasts the 229 KB capture window; the card answers afterwards. | crossing 147 step 125 teardown | red Lexar `$3189_9471` | HANDLED: the stop is confirmed as case (b) and the busy is waited out (error_injection #52 green) |
 
 **Checked and found uniform, so not a behaviour:** command CRC-7 checking. All eight cards scanned on 2026-08-31
 enforce it, and no card carries `CW_NO_CMD_CRC`.
@@ -80,6 +82,8 @@ These were ours, not the card's. They are listed because they are part of what a
 | D7 | The benchmark needs `mount()`, so a card with no FAT32 volume loses its raw rows | `$0000_0E83` | 2026-08-21 | unknown whether fixed |
 | D8 | High-speed single-sector writes 52–55 % slow | Samsung EVO 128 `$4AC85F42` | 2026-08-18 | later fixed at the pad band; final attribution unknown |
 | D9 | A corrupt FAT[0] and a sector written to LBA 0 | violet `$0000_0F14` | 2026-08-28 | fixed |
+| D10 | ACMD13's R2 status byte taken as the data token: every SD Status read failed, and its block was left owed on the bus | every card (violet and the SanDisk Ultra measured) | 2026-11-19 | fixed after `c30a702` |
+| D11 | A byte with bit 7 set before a CMD13 R1, learned as CW_R1_LEADING_BYTE at init by every card, so `$40` is reported for healthy cards | every card (five measured) | 2026-11-19 | OPEN (punch `T2-LEADING-BYTE-ON-EVERY-CARD`) |
 
 ---
 
@@ -92,13 +96,13 @@ These were ours, not the card's. They are listed because they are part of what a
 | `$0000_0E2F` | unmarked Gigastone Camera Plus 64 GB | B12, B13 |
 | `$0000_0E83` | Gigastone Camera Plus 64 GB, unit 3 | B23, B24, D7 |
 | `$0000_01C7` | Gigastone 32 GB | B16, D3 |
-| `$3189_9471` | red Lexar 64 GB, in service | B1, B3, D5 |
+| `$3189_9471` | red Lexar 64 GB, in service | B1, B3, B26, D5 |
 | `$3354_9024` | red Lexar 64 GB, retired | B20, B21, D4 |
 | `$300E_D3B0`, `$300E_D10C` | Lexar Silver Plus 128 GB | B24, D1, D2 |
 | `$3449_0F1E` | Lexar Blue 128 GB | D1 |
 | `$3584_1E2E` | Amazon Basics 64 GB | D1 |
 | `$4369_4009` | SanDisk Ultra 32 GB | B2, **B5 (open)**, B8 |
-| `$5BFE_CCD8` | SanDisk MAX Endurance 32 GB | B2, B8, B10 |
+| `$5BFE_CCD8` | SanDisk MAX Endurance 32 GB | B2, B8, B10, B25 |
 | `$7E65_0771` | SanDisk Extreme 64 GB | B2, B8, B10 |
 | `$93E9_C0A1` | SanDisk Industrial 16 GB | B2, B8 |
 | `$F79E_34F6` | SanDisk Nintendo Switch 128 GB | B2, B8, B10 |
@@ -122,7 +126,9 @@ These were ours, not the card's. They are listed because they are part of what a
 
 ## 4. Card swaps — how often a card we had not run recently showed something new
 
-⚠ **As of 2026-11-18: 12 of 20 swap visits showed something new for certain (60 %), and one more possibly (R10b).**
+⚠ **As of 2026-11-19: 14 of 24 swap visits showed something new for certain (58 %), and one more possibly (R10b).**
+Crossing 147 added four swaps; two cards new to the error_injection suite, the red Lexar and the MAX Endurance, each
+showed something new, and the MAX Endurance stopped answering.
 Three others are uncertain. The c106–c116 row stands for about seven swaps, one of which showed something new. The most
 recent case is the SanDisk Ultra 32 GB: in the drawer since the 2026-08-24 census, first put through the regression on
 2026-11-18, and it stopped answering. **What would ease the worry:** the rate falling as the regression reaches more of
@@ -151,5 +157,9 @@ suites.
 | 2026-11-16 | c136 | Gigastone 8 GB | uncertain | three reds; attribution not recorded |
 | 2026-11-17 | c140 | violet | no | |
 | 2026-11-18 | c144 | SanDisk Ultra 32 GB | yes | B2 in the regression, B5 |
+| 2026-11-19 | c147 | SanDisk Ultra 32 GB (again, after violet) | no | B5's dead state recovered without power three times |
+| 2026-11-19 | c147 | Gigastone 8 GB | no | |
+| 2026-11-19 | c147 | red Lexar `$3189_9471` | yes | B26, and FSInfo staleness inside error_injection (punch `LEXAR-ERRINJ-FSINFO-STALE`) |
+| 2026-11-19 | c147 | SanDisk MAX Endurance | yes | B25 |
 
 Crossing 145 (2026-11-18) kept the SanDisk seated, so it is not a swap. It reproduced B5 and ran 21 more suites green.
