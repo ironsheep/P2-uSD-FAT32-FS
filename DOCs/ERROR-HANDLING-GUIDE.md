@@ -570,9 +570,10 @@ read with its CRC checked.
   then end the session either way.
 - **init runs the same rungs.** `mount()` and `initCardOnly()` put a card that answers none of
   init's CMD0s through the ladder's rungs before they report it, so a card the ladder can reach
-  mounts. An empty socket still returns `E_NO_CARD`. A card that answers CMD0 with a byte that is
+  mounts. Init skips only the busy wait described next: before init there is no write of this
+  driver's that a card could still be programming. An empty socket still returns `E_NO_CARD`. A card that answers CMD0 with a byte that is
   not idle is reported as it answered (`E_BAD_RESPONSE`) and is not put through the ladder.
-- **Before its first CMD0 the ladder waits out a busy.** A card still programming the write that
+- **During a session, before its first CMD0 the ladder waits out a busy.** A card still programming the write that
   timed out is not reset in the middle of it: the ladder selects the card and, while the line
   shows a busy level, waits for it to let go, for up to 500 ms (`LADDER_BUSY_MS`).
 - **What the ladder did** is reported by `getCardRecovery()` (`SD_INCLUDE_HEALTH`): the card's
@@ -603,8 +604,11 @@ state in doubt: a data start token that is neither `$FE` nor an error token, a d
 is none of the three the specification defines (the write fails `E_IO_ERROR`, as an unknown
 rejection always did), a stop of a refused multi-block write block that the card did not
 confirm, and a status reply that cannot be true. The card's state becomes unknown only when
-the call that met the doubt **fails**. A call that succeeded, including one its own re-send
-rescued, leaves the card ready, and the recovery ladder does not run.
+the call that met the doubt **fails for a reason that names the card**: no answer, an answer
+that was not usable, a refusal, a CRC failure, a busy that did not end. A call that fails for a
+reason of the filesystem's own (for example `E_DISK_FULL` or `E_FILE_NOT_FOUND`) says nothing
+about the card and leaves it ready. So does a call that succeeded, including one its own re-send
+rescued; in both cases the recovery ladder does not run.
 
 **A multi-block write that ends on a refused block is stopped with CMD12, and the card must
 confirm it.** After a block the card answered `$0B` (CRC error) or `$0D` (write error), the

@@ -2441,7 +2441,7 @@ PRI testRecoveryLadder(testSector) | status, state, reached, recovered, ms, runs
     sd.clearTestErrors()
     utils.showSubTestResults()
 
-PRI testTrafficJudgement(testSector) | status, state, runs, runsBefore, cause, op, value, faults, faultsBefore, waits, waitsBefore, diagResult, diagR1, diagResp, diagSector, retriesBefore, injectedBefore
+PRI testTrafficJudgement(testSector) | status, state, runs, runsBefore, cause, op, value, faults, faultsBefore, waits, waitsBefore, diagResult, diagR1, diagResp, diagSector, retriesBefore, injectedBefore, handle, written
 ' What the driver notes in the card's traffic, and when it makes the card's state unknown,
 ' from a healthy card. Each test hook forges one byte a card out of step would send, at the
 ' point the driver reads it, and nothing else: what the driver does with the byte is what the
@@ -2568,14 +2568,65 @@ PRI testTrafficJudgement(testSector) | status, state, runs, runsBefore, cause, o
     utils.evaluateSubValue(sd.getWriteCRCRetryCount() - retriesBefore, @"one re-send was made", 1)
     utils.evaluateSubValue(sd.getTestErrorCount() - injectedBefore, @"both forgeries fired (the refusal and the status reply)", 2)
     cause, op, value, faults, _ := sd.getLastReplyFault()
-    utils.evaluateSubValue(faults, @"the impossible status reply was noted, so the doubt was raised", faultsBefore + 1)
-    utils.evaluateSubBool(cause == sd.RF_IMPLAUSIBLE AND op == sd.CMD13, @"... as an implausible reply to CMD13", true)
+    ' A card that sends a byte before an R1 (CARD-BEHAVIORS B14, D11) adds notes of its own after
+    ' the forged reply, and the last one names that byte; the forged reply is then known only by
+    ' the count having moved and by its forgery having fired.
+    utils.evaluateSubBool(faults > faultsBefore, @"the impossible status reply was noted, so the doubt was raised", true)
+    utils.evaluateSubBool(faults <> faultsBefore + 1 OR (cause == sd.RF_IMPLAUSIBLE AND op == sd.CMD13), @"... and when it is the only note, it is an implausible reply to CMD13", true)
     utils.evaluateSubValue(state, @"the card's state stays CS_READY: the call succeeded", sd.CS_READY)
     utils.evaluateSubValue(runs, @"no ladder ran", runsBefore)
     bytefill(@compareBuffer, 0, BUFFER_SIZE)
     utils.evaluateSubValue(sd.readSectorRaw(testSector, @compareBuffer), @"a read after it succeeds", sd.SUCCESS)
     utils.evaluateSubBool(utils.bytesEqual(@compareBuffer, @writeBuffer, BUFFER_SIZE), @"the read-back matches what the rescued write carried", true)
     sd.clearTestErrors()
+    utils.showSubTestResults()
+
+    utils.startTest(@"a doubt raised in a call that then fails for a reason of the filesystem's own (a full disk) leaves the card ready: no ladder runs")
+    if sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE
+        utils.recordNotRun(@"the card's status checks are off (CW_CMD13_UNRELIABLE), so no status reply can raise the doubt this test needs")
+        return
+    utils.setCheckCountPerTest(9)
+    sd.clearTestErrors()
+    sd.deleteFile(@injFile)
+    ' A file filled to the last byte of its first cluster leaves its last sector dirty in the
+    ' handle's buffer with the position on the cluster boundary. The next write flushes that
+    ' sector (the refused block, the impossible status reply, the re-send), and then fails to
+    ' take the next cluster: all in one call.
+    utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $5C)
+    written := 0
+    handle := sd.createFileNew(@injFile)
+    if handle >= 0
+        repeat sd.clusterBytes() / BUFFER_SIZE
+            written += sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
+    utils.evaluateSubValue(written, @"setup: the file's first cluster is filled, its last sector still in the handle's buffer", sd.clusterBytes())
+    state, _, _, _, runsBefore, _, _ := sd.getCardRecovery()
+    _, _, _, faultsBefore, _ := sd.getLastReplyFault()
+    retriesBefore := sd.getWriteCRCRetryCount()
+    injectedBefore := sd.getTestErrorCount()
+
+    sd.setTestMaxClusters(3)                                                    ' only the root's cluster lies below the cap: the next cluster cannot be taken
+    sd.setTestForceDataResponse($0B)                                            ' the flush of the cluster's last sector is refused first
+    sd.debugForceCMD13Response($00, $07, 1)                                     ' the status check before the re-send reports three error bits at once
+    status := sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
+    state, _, _, _, runs, _, _ := sd.getCardRecovery()
+    cause, op, value, faults, _ := sd.getLastReplyFault()
+    debug[utils.CH_DETAIL]("   full disk after a doubt: status ", sdec_(status), " state ", udec_(state), " retries ", udec_(sd.getWriteCRCRetryCount() - retriesBefore), " injected ", udec_(sd.getTestErrorCount() - injectedBefore), " faults ", udec_(faults - faultsBefore))
+    utils.evaluateSubValue(status, @"the write fails with the filesystem's own code: E_DISK_FULL", sd.E_DISK_FULL)
+    utils.evaluateSubValue(sd.getWriteCRCRetryCount() - retriesBefore, @"the flush before it was re-sent once", 1)
+    utils.evaluateSubValue(sd.getTestErrorCount() - injectedBefore, @"both forgeries fired inside that one call (the refusal and the status reply)", 2)
+    ' A card that sends a byte before an R1 adds notes of its own, so the count moving is the
+    ' proof, never its exact value or the last cause.
+    utils.evaluateSubBool(faults > faultsBefore, @"the impossible status reply was noted, so the doubt was raised", true)
+    utils.evaluateSubValue(state, @"the card's state stays CS_READY: E_DISK_FULL names no card fault", sd.CS_READY)
+    utils.evaluateSubValue(runs, @"no ladder ran", runsBefore)
+    sd.clearTestErrors()
+    status := sd.readSectorRaw(testSector, @readBuffer)
+    state, _, _, _, runs, _, _ := sd.getCardRecovery()
+    utils.evaluateSubValue(status, @"the next card call succeeds", sd.SUCCESS)
+    utils.evaluateSubValue(runs, @"... with no ladder run before it", runsBefore)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+    sd.deleteFile(@injFile)
     utils.showSubTestResults()
 
 PRI readVolumeGeometry() : bOk | vbrSector, reservedSectors, fatCount

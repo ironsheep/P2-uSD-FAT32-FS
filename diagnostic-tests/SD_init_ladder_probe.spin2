@@ -1,0 +1,161 @@
+{Spin2_v49}
+'' =================================================================================================
+''
+''   File....... SD_init_ladder_probe.spin2
+''   Purpose.... Measure whether init's recovery ladder brings a card that answers CMD0 non-idle to idle
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... NOV 2026
+''   Updated.... 19 NOV 2026
+''
+'' =================================================================================================
+''
+''   WHAT IT MEASURES
+''
+''   The driver's init sends CMD0 up to five times. If no CMD0 gets any R1 at all it runs the
+''   recovery ladder before it calls the card absent. If a CMD0 gets an R1 that is not idle
+''   ($01) the shipped init does not run the ladder: it reports that reply and fails.
+''
+''   This program arms a test hook (setTestInitLadderOnAnyAnswer) that lets init run the same
+''   ladder for such a card too, then initialises the card and prints:
+''
+''     init replies:  what the card answered to init's CMD12 and each CMD0
+''     init notes:    what the driver could not explain in the card's traffic during init
+''     recovery:      what the ladder did (state, runs, rung reached, rung that brought the card
+''                    to idle, milliseconds, what L2 saw, what L5 did)
+''
+''   Those three lines are printed in the same form as SD_card_identify prints them, so the two
+''   programs' lines can be compared one for one.
+''
+''   If init succeeded, it then runs a stability check: 100 cycles of a single-sector write of a
+''   known pattern to one fixed sector, a read-back compare, and a CMD13 status check. ONE line
+''   gives the cycles and the failures.
+''
+''   WHEN TO USE IT
+''
+''   Seat a card that answers CMD0 with something other than idle (SD_card_identify shows it as
+''   an init replies line whose CMD0 replies are not $01 and an initCardOnly() failure). Run:
+''
+''       ./run_test.sh ../diagnostic-tests/SD_init_ladder_probe.spin2 -t 120
+''
+''   A ladder can run for tens of seconds, so allow the longer timeout. On a healthy card init
+''   answers idle on its first CMD0, the ladder does not run, and the recovery line shows runs 0.
+''
+''   DESTRUCTIVE: the stability check overwrites sector 100_000, a sector well inside any card
+''   large enough to hold a filesystem and past the boot and FAT areas of a freshly formatted
+''   card; it is the scratch sector the bus capture vehicle uses too. Do not run it against a
+''   card whose contents matter.
+''
+'' =================================================================================================
+
+CON
+
+    _CLKFREQ        = 300_000_000
+
+    ' SD card pin assignments
+    ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
+    ' to use the external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+    SD_CS   = 20
+    SD_MOSI = 19
+    SD_MISO = 18
+    SD_SCK  = 21
+#else
+    SD_CS   = 60
+    SD_MOSI = 59
+    SD_MISO = 58
+    SD_SCK  = 61
+#endif
+
+    PROBE_SECTOR    = 100_000                   ' scratch sector the stability check overwrites
+    STAB_CYCLES     = 100                       ' write / read-back / status cycles
+    SECTOR_BYTES    = 512
+
+' Raw sector access, the init-reply and recovery getters, and the test hook.
+#ifdef __SPINTOOLS__
+#define SD_INCLUDE_RAW
+#define SD_INCLUDE_HEALTH
+#define SD_INCLUDE_TEST_HOOKS
+#elseifdef __FLEXSPIN__
+#define SD_INCLUDE_RAW
+#define SD_INCLUDE_HEALTH
+#define SD_INCLUDE_TEST_HOOKS
+#pragma exportdef SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_HEALTH
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+#else
+#pragma exportdef SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_HEALTH
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+#endif
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+
+DAT
+
+    stabOut       LONG    0[SECTOR_BYTES / 4]
+    stabIn        LONG    0[SECTOR_BYTES / 4]
+
+
+PUB go() | status, state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l5Block, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last, cause, op, value, faults, waits
+'' Arm the hook, initialise the card (no mount), print what init and its ladder did, and check
+'' the card's stability if init succeeded.
+
+    sd.setTestInitLadderOnAnyAnswer(TRUE)
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    debug("initCardOnly() status ", sdec_(status))
+    cmd12R1, cmd0Tries, cmd0R1s, cmd0Last := sd.getInitCmdReplies()
+    debug("init replies: CMD12 ", uhex_byte_(cmd12R1), ", CMD0 tries ", udec_(cmd0Tries), " replies ", uhex_long_(cmd0R1s), " last ", uhex_byte_(cmd0Last), ", probe ", uhex_long_(sd.getLastInitProbe()))
+    cause, op, value, faults, waits := sd.getLastReplyFault()
+    debug("init notes: count ", udec_(faults), ", last cause ", udec_(cause), " on CMD", sdec_(op), " byte ", uhex_byte_(value), ", busy waits before a command ", udec_(waits))
+    state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l5Block := sd.getCardRecovery()
+    debug("recovery: state ", udec_(state), " runs ", udec_(runs), " rung reached ", udec_(rungReached), " recovered at ", udec_(rungRecovered), " in ", udec_(elapsedMs), " ms, L2 saw ", udec_(l2Seen), ", L5 ", udec_(l5Block))
+    if status < 0
+        debug("initCardOnly() failed: error ", sdec_(status), " -- the card is not readable")
+    else
+        stabilityCheck()
+    sd.setTestInitLadderOnAnyAnswer(FALSE)
+    ' initCardOnly() starts the worker cog before it initializes the card, so it is stopped on
+    ' both paths; stop() is safe when the worker never started. Nothing is mounted here.
+    sd.stop()
+    waitms(300)
+    debug("END_SESSION")
+
+
+PRI stabilityCheck() | cycle, idx, fails
+' STAB_CYCLES cycles of: a single-sector write of a cycle-stamped pattern to PROBE_SECTOR, its
+' read-back compared, and a CMD13 through testCMD13() that must answer $0000. ONE line gives the
+' cycles and how many failed (a write, read, compare or status that was not clean).
+'
+' @local cycle - The cycle, 0..STAB_CYCLES - 1
+' @local idx - Long index into the pattern
+' @local fails - Cycles that failed
+
+    repeat cycle from 0 to STAB_CYCLES - 1
+        repeat idx from 0 to (SECTOR_BYTES / 4) - 1
+            long[@stabOut][idx] := (cycle << 24) ^ (idx * $0001_0203) ^ $A55A_C33C
+        longfill(@stabIn, 0, SECTOR_BYTES / 4)
+        if sd.writeSectorRaw(PROBE_SECTOR, @stabOut) <> sd.SUCCESS
+            fails++
+        elseif sd.readSectorRaw(PROBE_SECTOR, @stabIn) <> sd.SUCCESS
+            fails++
+        elseif not stabMatch()
+            fails++
+        elseif sd.testCMD13() <> 0
+            fails++
+    debug("  stability: ", udec_(STAB_CYCLES), " cycles, ", udec_(fails), " failures")
+
+
+PRI stabMatch() : bMatch | idx
+' Whether the sector read back equals what was written.
+'
+' @returns bMatch - TRUE when every long matches
+' @local idx - Long index
+
+    bMatch := TRUE
+    repeat idx from 0 to (SECTOR_BYTES / 4) - 1
+        if long[@stabIn][idx] <> long[@stabOut][idx]
+            bMatch := FALSE
+            quit
