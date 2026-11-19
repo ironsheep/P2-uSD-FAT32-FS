@@ -118,8 +118,10 @@ CON { FAT32 structure constants }
   ' Audit fail tracking
   MAX_FAIL_NAMES    = 16
 
-  ' Stack for cogspin'd cog
-  STACK_LONGS       = 512
+  ' Stack for cogspin'd cog. The directory walk calls itself once per level, down to
+  ' MAX_DIR_DEPTH, and a tree that deep needs about 700 longs (tools/check_stack_budget.sh
+  ' measures the worst chain); this is that, with the checker's 32-long headroom, rounded up.
+  STACK_LONGS       = 736
   STACK_GUARD_LONGS = 4
   STACK_GUARD_BYTE  = $CC
 
@@ -417,7 +419,25 @@ PRI run() | initStatus, cardSectors
     ' worker cog before it initializes the card, so a card that fails to initialize leaves
     ' the worker running. sd.stop() is safe when the worker never started.
     sd.stop()
+    ' A run that overran this cog's stack has written past it into whatever follows, so it is
+    ' reported as an error whatever the checks found.
+    if not cogGuardIntact()
+        fifo.put(@"ERROR: the fsck cog overran its stack")
+        v_errorCount++
     op_done := true
+
+
+PRI cogGuardIntact() : bIntact | idx
+' Whether every guard byte past the fsck cog's stack still holds its fill.
+'
+' @returns bIntact - TRUE if no guard byte was overwritten
+' @local idx - Guard byte index
+
+    bIntact := true
+    repeat idx from 0 to STACK_GUARD_LONGS * 4 - 1
+        if BYTE[@cog_guard][idx] <> STACK_GUARD_BYTE
+            bIntact := false
+            quit
 
 
 ' =========================================================================

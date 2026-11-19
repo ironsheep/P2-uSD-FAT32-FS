@@ -33,7 +33,17 @@ LARGE_LOCALS_LONGS = 16
 
 # Every recursion must be named here with its bound, or it is a FAIL. `entry_edge` is the edge
 # that begins a trip round the cycle; `max_entries` is how many such trips one chain may make.
-ALLOWED_CYCLES = []
+ALLOWED_CYCLES = [
+    # fsck's directory walk calls itself once per directory level. scanDepth counts the levels
+    # (the top call is level 1); a call at a level past MAX_DIR_DEPTH (16) reports the warning,
+    # marks the walk incomplete and returns without walking, so it makes no further call. So one
+    # chain takes the self-call at most MAX_DIR_DEPTH times: levels 2 to 17.
+    {'members': {'fsckscandir'}, 'object': 'isp_fsck_utility',
+     'entry_edge': ('fsckscandir', 'fsckscandir'), 'max_entries': 16,
+     'bound_text': 'at most 16 self-calls (MAX_DIR_DEPTH)',
+     'why': 'a call past MAX_DIR_DEPTH returns before it reads the directory',
+     'cites': 'src/UTILS/isp_fsck_utility.spin2 MAX_DIR_DEPTH, and the scanDepth test in fsckScanDir()'},
+]
 
 ROSTER = [
     'src/regression-tests/SD_RT_lifecycle_tests.spin2',
