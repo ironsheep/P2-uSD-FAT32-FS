@@ -177,7 +177,7 @@ requires. Gating them at `SD_INCLUDE_DEBUG` would be the inversion this section 
 | `waitBusyComplete()`'s MISO poll count and `GETCT` bracket, recorded after the busy loop (read back through `debugGetLastBusyPolls()` and `debugGetLastBusyTicks()`, which are `SD_INCLUDE_DEBUG` getters) | Recorded only in `SD_INCLUDE_HEALTH` builds and above |
 | The multi-block read and write failure statuses, and the sector count `readSectors()`/`writeSectors()` report | `SD_INCLUDE_RAW` builds only |
 
-A multi-block write ends with the `$FD` Stop Tran token on the normal path, and with CMD12 after the card refused a block or reported a write error; `getLastCMD25Stop()` reports which stop ended the last one, and `getLastCMD25StopCase()` what the card did with a CMD12 stop (both `SD_INCLUDE_DEBUG`).
+A multi-block write ends with the `$FD` Stop Tran token on the normal path, and with CMD12 after the card refused a block (`$0B`) or reported a write error (`$0D`); `getLastCMD25Stop()` reports which stop ended the last one, and `getLastCMD25StopCase()` what the card did with a CMD12 stop (both `SD_INCLUDE_DEBUG`).
 
 ### What the Core Driver Includes (No Flags)
 

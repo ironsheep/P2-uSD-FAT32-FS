@@ -924,28 +924,26 @@ set, which is not a valid R1.
 
 **Why the driver cannot find R1 by scanning.** As for every command (see *Finding R1*
 below), `sendStopTransmission()` takes the first byte after the stuff byte that is not
-`$FF` as CMD12's reply, and it is an R1 only with bit 7 clear and no idle bit. Scanning on
-to a later byte that looks valid would not help: during a stream a *data* byte can have
-any value, including one with bit 7 clear, so no byte-level rule can tell data from a
-response. SPI has no framing; position is the only evidence, and the displaced R1
-destroys position. The bytes the card sends *during* this frame are not judged, as they
-are for every other command: they are the stream's own data.
+`$FF` as CMD12's reply. Scanning on to a later byte that looks valid would not help:
+during a stream a *data* byte can have any value, including one with bit 7 clear, so no
+byte-level rule can tell data from a response. SPI has no framing; position is the only
+evidence, and the displaced R1 destroys position. The bytes the card sends *during* this
+frame are not recorded, as they are for every other command: they are the stream's own data.
 
 **What it does instead.** If CMD12's R1 is bad, `recoverToIdle()` deselects the card
 and clocks 80 times with CS high (160 more if MISO is still low afterwards). Chip select
 is the out-of-band reset the SD specification provides for an operation in progress, and
 it works whatever the pipeline depth. Then:
 
-- If every requested sector had already arrived and matched its own CRC-16, the card is
-  asked for its status (CMD13), because a garbled R1 is also what a card out of step sends.
-  When the status check finds the card clean, the read **stands**
-  (`getLastCMD18FailPath()`, under `SD_INCLUDE_HEALTH`, reports path 5, "CMD12 fail,
-  tolerated"): the data is trustworthy, and only the stop handshake was garbled. When the
-  check fails, the read reports what it found (path 4), and the card's state is unknown, so
-  the next call runs the recovery ladder first. A card whose CMD13 is unreliable cannot be
-  asked: the read stands, and the card's state is unknown.
+- If every requested sector had already arrived and matched its own CRC-16, the read
+  **stands** (`getLastCMD18FailPath()`, under `SD_INCLUDE_HEALTH`, reports path 5, "CMD12
+  fail, tolerated"): the data is trustworthy, and only the stop handshake was garbled. No
+  status command is sent after it, because a command sent while the card may still be sending
+  data can disturb the transfer (Physical Layer §7.2.8). The garbled stop reply is recorded
+  (`getLastReplyFault()`, `RF_READ_STOP`).
 - If sectors were missing, the call returns the count that did validate (path 3), and the
-  card's state is unknown.
+  card's state is in doubt: the call failed, so the state is unknown and the next call runs
+  the recovery ladder first.
 
 The tolerance code is unreachable on a card that answers CMD12 cleanly.
 
@@ -955,55 +953,52 @@ CMD12 is needed. Both cards in the original survey that advertised CMD23 in the 
 `CMD_SUPPORT` field refused it in SPI mode with R1 `$04` (illegal command), so the
 driver does not believe the SCR: `probeCmd23()` sends a real CMD23 at init and sets
 `CC_CMD23_SUPPORTED` only if the card accepts it. If a card that passed the probe later
-sends a byte after its count, the driver stops the stream with CMD12 and asks the card
-for its status: when the status check finds the card clean, it clears the flag and falls
-back to CMD12 for the rest of the session; when it does not, the card's state is unknown,
-the recovery ladder runs before the next call, and nothing is concluded about CMD23 until
-the byte comes again on a card in step.
+sends a byte after its count, the driver records it (`RF_CMD23_STRAY`), stops the stream
+with CMD12, clears the flag, and falls back to CMD12 for the rest of the session.
 
-#### Finding R1: the first byte that is not `$FF`, on the byte grid
+#### Finding R1: skip bytes with bit 7 set, and record them
 
-A valid R1 always has bit 7 clear (Physical Layer §7.3.2.1), and it is the first byte the
-card sends after the command frame. The driver takes the first byte after the frame that is
-not `$FF` as the reply, in `cmd()`, the CMD13 transaction and the register reads, and it
-must have bit 7 clear. **A first byte with bit 7 set is not skipped over to a later byte
-that looks valid**: it is a reply off the byte grid, the reply is not taken, and the card's
-state becomes unknown, so the next call runs the recovery ladder first. Skipping is how a
-misaligned reply used to be taken as an R1: a card whose replies have slipped by a few bits
-sends bytes that, read on the driver's grid, pass the bit-7 test by chance.
+A valid R1 always has bit 7 clear (Physical Layer §7.3.2.1). After a completed operation the
+bus can still carry residue -- a data token, CRC bytes, settling noise -- and much of it has
+bit 7 set. The driver's R1 scan (`cmd()`, the CMD13 transaction and the register reads)
+therefore passes over any byte with bit 7 set and latches the first byte with it clear.
+Taking the first byte that is not `$FF` instead is wrong: on an older 16 GB card (MID `$1D`)
+it reads a leftover `$C1` as R1, then the real R1 as the status byte, and reports a healthy
+card as failing every CMD13 with `STATUS=$3F` -- six error bits at once, which cannot happen.
+The card was never at fault. The CMD13 reliability probe (`CW_CMD13_UNRELIABLE`) remains as a
+safety net for a card that is still inconsistent after the correct scan.
 
-The R1 is also judged against the card's state. The idle bit is plausible only from a CMD0
-answered idle until ACMD41 answers `$00`; illegal command is implausible for a command the
-card has accepted since its last reset (CMD12 excepted, which is legal only while a
-transfer runs). An implausible R1 is returned to the caller as it came, and the card's state
-is unknown.
+**What is recorded, and what is not acted on.** Every byte passed over that is not `$FF` is
+recorded (`getLastReplyFault()`, `SD_INCLUDE_HEALTH`: `RF_OFF_GRID`, the command, the byte,
+and a count). The record is how the question "does this card send a byte before its R1, and
+on which commands" is answered by measurement; it changes nothing the driver does. The same
+record holds the other unusual things the driver sees, and none of them changes a call's
+result or the card's state by itself:
+- the byte clocked with CS low before a command frame: `$00`, or a busy that ends partway
+  through the byte, is a card still busy, and the command waits for it (bounded, 500 ms; a
+  selected busy card rejects every command, §7.2.4), then goes out; any other value is
+  recorded (`RF_PRESELECT`) and the command goes out; CMD0, the reset, and the CMD12 that
+  stops a read stream or opens init are not looked at, because they are sent precisely when
+  the line may carry anything;
+- the bytes the card sends during a frame or a `$FE`, `$FC` or `$FD` token (`RF_FRAME`);
+- an R1 the card's state cannot explain: the idle bit is plausible only from a CMD0 answered
+  idle until ACMD41 answers `$00`; illegal command is implausible for a command the card has
+  accepted since its last reset, CMD12 excepted (`RF_IMPLAUSIBLE`);
+- bytes passed over on the way to a data response, to a register read's token, or inside a
+  busy wait (`RF_DATA_RESPONSE`, `RF_TOKEN`, `RF_BUSY_FORM`).
 
-**One card behaviour is learned, never assumed.** An older 16 GB card (MID `$1D`) sends a
-byte with bit 7 set (`$C1`) before every CMD13 R1. Taking that byte as R1 reported a
-healthy card as failing every CMD13 with `STATUS=$3F` -- six error bits at once, which
-cannot happen -- and on the bytes alone such a card looks exactly like a reply out of step.
-So the driver allows one leading byte only for a card that has shown it twice on the same
-command with a reset in between (the recovery ladder's CMD0), or twice in a row on the CMD13
-init sends just after resetting the card. Such a card is marked `CW_R1_LEADING_BYTE` in
-`cardWarnings()`, and from then on one leading byte is passed over for that card. The CMD13
-reliability probe (`CW_CMD13_UNRELIABLE`) remains as a safety net for a card that is still
-inconsistent.
+**When a record becomes a doubt.** A few outcomes also put the card's state in doubt: a data
+start token that is neither `$FE` nor an error token, a data response that is none of the
+three defined (the write's unknown rejection), a stop of a refused multi-block write block
+the card did not confirm, a status reply that cannot be true (no R1, bit 7 set, or three or
+more error bits at once), and a data command the card did not answer in time. The state
+becomes unknown only if the call that met the doubt **fails**. A call that succeeds -- even
+by its own re-send or fallback -- leaves the card ready, and the recovery ladder runs only
+after a failure.
 
-**The line is judged while the driver sends, too.** The byte clocked with CS low before
-each command frame must read `$FF`: `$00`, or a busy that ends partway through the byte, is
-a card still busy, and the command waits for it (bounded, 500 ms); any other value is a card
-talking when it should be silent, and the command is not sent. The bytes the card sends
-during the frame, and during the `$FE`, `$FC` and `$FD` tokens, must all read `$FF`. CMD0,
-the reset, is not judged so, nor is the CMD12 that stops a read stream, nor init's CMD12
-ahead of its first CMD0: each is sent precisely when the line may carry anything. A data
-start token must be `$FE` or an error token (`0000xxxx`); a data response must be `xxx0sss1`
-with `sss` one of `010`, `101`, `110`; a busy must be a run of `$00`. Each failure makes the
-card's state unknown, and `getLastReplyFault()` (`SD_INCLUDE_HEALTH`) says which judgement
-failed, on which command, and the byte.
-
-The grid rule and the CS-deassert recovery above are complementary: the first finds R1
-on an idle or settling bus and refuses a reply out of step, the second terminates an active
-stream so the bus becomes idle.
+The bit-7 rule and the CS-deassert recovery above are complementary: the first finds R1
+on an idle or settling bus, the second terminates an active stream so the bus becomes
+idle.
 
 ### CMD25 (WRITE_MULTIPLE_BLOCK)
 
@@ -1016,7 +1011,7 @@ stream so the bus becomes idle.
 
 Multi-sector operations are significantly faster than single-sector loops because they eliminate per-sector command overhead and allow the card's internal controller to optimize flash writes for sequential access.
 
-#### Stopping a multi-block write: `$FD` normally, CMD12 on an error
+#### Stopping a multi-block write: `$FD` normally, CMD12 after a refused block
 
 Step 3 above is the **normal** termination. The error path is different, and the
 specification's wording around it is easy to misread, so the reasoning is recorded here.
@@ -1040,14 +1035,16 @@ terminates one that failed.
 | path | situation | what the driver sends |
 |---|---|---|
 | 0 | every block accepted | `$FD` Stop Tran, then busy wait, then CMD13. A CMD13 that reports a fault leaves the count full and still fails the write (`E_IO_ERROR`) |
-| 1 | no data response arrived, or the first byte after the CRC was no data response | no stop at all -- the card's state is unknown -- straight to `recoverToIdle()`; the recovery ladder runs before the next call |
-| 2 | a block cleanly rejected by its data-response token (CRC or write error) | wait for the card to release busy, then CMD12, listened to (below), its busy, CMD13 |
+| 1 | no data response arrived | no stop at all -- the card's state is in doubt -- straight to `recoverToIdle()`; the call fails, so the recovery ladder runs before the next call |
+| 2 | a block rejected by its data-response token: `$0B` (CRC) or `$0D` (write error) | wait for the card to release busy, then CMD12, listened to (below), its busy, CMD13 |
+| 2 | a block answered with a token that is none of the three defined, or an expired block the card accepted | wait for the card to release busy, then `$FD` Stop Tran, its busy, CMD13 -- the stop that always worked for these |
 | 3 | card stuck busy | no stop (a stop against a busy card is undefined) -- straight to `recoverToIdle()` |
 
 `getLastCMD25Stop()` reports which mechanism ended the last transfer: `WS_STOP_NONE` (paths 1
-and 3), `WS_STOP_FD` (path 0) or `WS_STOP_CMD12` (path 2).
+and 3), `WS_STOP_FD` (path 0, and path 2 for a block answered with anything but `$0B` or
+`$0D`) or `WS_STOP_CMD12` (path 2 for `$0B` or `$0D`).
 
-**Path 2 sends CMD12, and the card's answer says which kind of card it is.** The
+**Path 2 sends CMD12 for a refused block, and the card's answer says which kind of card it is.** The
 specification does not say whether a card stays in the write's data phase after it has
 refused a block, and cards differ. Both kinds have been measured on hardware:
 
@@ -1067,8 +1064,8 @@ sends during the frame and in the NCR bytes after it, and decides
 (`getLastCMD25StopCase()`): an R1 on the grid with the line idle during the frame
 (`WSC_R1_ON_GRID`), or the line falling during the frame or just after it and holding busy
 (`WSC_TOKEN_BUSY`), is the stop confirmed; anything else (`WSC_UNCONFIRMED`) is a stop not
-confirmed -- the driver sends the card nothing more, and the recovery ladder runs before the
-next call.
+confirmed -- the driver sends the card nothing more, the card's state is in doubt, and because
+the write fails the recovery ladder runs before the next call.
 
 **Path 2 waits for busy before the CMD12.** The next block begins only after the current
 block's busy period, and the card holds DataOut low while it programs. A stop sent into
@@ -1846,7 +1843,7 @@ diagnosing the wrong thing.
 | `getWriteCRCRetryCount() : count` | Single-block write re-sends after the card refused a block's CRC or `CMD24`'s own CRC-7 (`SD_INCLUDE_HEALTH`) |
 | `getWriteRecovery() : lastRung, cmd13Landed, reinitLanded, failed, reinits` | The write recovery ladder after a `$0B` refusal: the highest rung the last write ran (`WR_RUNG_NONE`, `WR_RUNG_CMD13`, `WR_RUNG_REINIT`), the writes that landed with rung 1 or after rung 2, the writes it did not save, and the re-initialisations made (`SD_INCLUDE_HEALTH`) |
 | `getCardRecovery() : state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l5Block` | The card's state (`CS_READY`, `CS_UNKNOWN`, `CS_WEDGED`) and the card recovery ladder's last run: the rung reached and the rung whose proof passed (0 = none), milliseconds, runs since the last init, what rung 2 saw on MISO (`LW_*`), and what rung 5 did (`LB_*`) (`SD_INCLUDE_HEALTH`) |
-| `getLastReplyFault() : cause, op, value, faults, preselectWaits` | The last reply, or byte sent while the driver sent, judged out of step (`RF_*`: the line not idle before a command, a byte during a frame or token, an R1 off the byte grid or implausible, a start token, data response or busy of the wrong form, an unconfirmed stop), the command, the byte, the count since the last init, and the commands that waited for a busy line before they were sent (`SD_INCLUDE_HEALTH`) |
+| `getLastReplyFault() : cause, op, value, faults, preselectWaits` | The last thing the driver noted in the card's traffic (`RF_*`: the line not idle before a command, a byte during a frame or token, an R1 off the byte grid or implausible, a start token, data response or busy of an unexpected form, an unconfirmed stop), the command, the byte, the count since the last init, and the commands that waited for a busy line before they were sent. A note by itself changes neither a call's result nor the card's state (`SD_INCLUDE_HEALTH`) |
 | `getLastCMD25StopCase() : stopCase` | What the card did with the CMD12 that stopped the last multi-block write after a refused block: `WSC_R1_ON_GRID`, `WSC_TOKEN_BUSY`, `WSC_UNCONFIRMED`, or `WSC_NONE` (`SD_INCLUDE_DEBUG`) |
 | `setCRCValidation(enabled)` | Enable/disable HOST-side checking of the CRC-16 the card sends with read data. **Not** `setCommandCRCChecking()`, which is the card checking the CRCs we send -- the CRC-7 with a command and the CRC-16 with write data |
 | `getCommandCRCProbe() : code` | `CRCP_*` -- what the init probe established about command-CRC checking on this card, including `CRCP_NO_ENFORCE` |

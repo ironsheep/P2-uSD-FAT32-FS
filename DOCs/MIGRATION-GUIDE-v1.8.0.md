@@ -903,10 +903,11 @@ with no such history still returns `E_NO_CARD`: an empty socket at power-up is n
 The state clears when CMD0 is answered idle or a sector transfer completes, and `stop()` ends it.
 
 **It is also returned when the recovery ladder did not bring the card back.** After a fault that
-leaves the card's state unknown (a busy timeout, a read or write command not answered in time, a
+leaves the card's state in doubt (a busy timeout, a read or write command not answered in time, a
 transfer that could not be closed, a multi-block stop that was not confirmed, a status reply that
-cannot be true), the call that met it returns its own error, and the next call that may talk to
-the card first runs the driver's recovery ladder. When a rung brings the card back the call runs
+cannot be true), the call that met it returns its own error, and if that call failed the next
+call that may talk to the card first runs the driver's recovery ladder. A call that met the same
+fault and succeeded leaves the card ready. When a rung brings the card back the call runs
 and the session goes on; when none does, the call is not run and returns `E_CARD_WEDGED`, and
 each later call runs the ladder again. `mount()` and `initCardOnly()` run the same rungs before
 they report a card that answers none of init's CMD0s. `getCardRecovery()` (`SD_INCLUDE_HEALTH`)
@@ -932,30 +933,29 @@ write, also handle `E_CARD_WEDGED` as "try again, then remove power from the car
 
 ---
 
-### Replies the driver judges out of step, and the CMD12 stop after a refused block
+### What the driver notes in the card's traffic, and the CMD12 stop after a refused block
 
-**What changed.** The driver now judges every reply before it uses it, and the bytes the card
-sends while the driver sends (Error Handling Guide, *Every reply is judged before it is used*). A
-reply that fails -- a byte with bit 7 set where an R1 was due, a byte that is no data response, a
-card talking in the byte before a command -- is not used: the call fails, and the next call runs
-the recovery ladder first. A multi-block write stopped by a refused block or a write error now
-ends with CMD12, not the `$FD` token, and the card must confirm it.
+**What changed.** The driver records what is unusual in the card's traffic -- the bytes the card
+sends while the driver sends, and replies that are off the byte grid or that the card's state
+cannot explain (Error Handling Guide, *What the driver notes in the card's traffic*) -- and takes
+the replies by the rules it has always used. A record changes neither what a call returns nor the
+card's state. A multi-block write that ends on a block the card answered `$0B` (refused) or `$0D`
+(write error) now stops with CMD12 instead of the `$FD` token, and the card must confirm it; a
+block answered with anything else keeps the `$FD` stop.
 
 **What you will see.**
-- `getLastCMD25Stop()` reports `WS_STOP_CMD12` after a refused block, where it reported
-  `WS_STOP_FD`; the normal end of a multi-block write still reports `WS_STOP_FD`.
-- A write whose block is answered with a byte that is no data response returns `E_BAD_RESPONSE`
-  (it used to keep reading until a byte of the right shape came, and could report that byte as a
-  rejection), with `getLastCMD25FailPath()` and `getWriteDiag()` code 15 (`WS_FAIL_BAD_DRESP`).
-  `getWriteDiag()` code 5 is no longer produced.
-- A card that sends a leading byte before its R1 gets `CW_R1_LEADING_BYTE` in `cardWarnings()`
-  once the driver has seen it twice with a reset between; until then its first such reply fails
-  and the next call recovers the card.
+- `getLastCMD25Stop()` reports `WS_STOP_CMD12` after a block answered `$0B` or `$0D`, where it
+  reported `WS_STOP_FD`; the normal end of a multi-block write still reports `WS_STOP_FD`.
+- A write whose block is answered with a token the specification does not define keeps its
+  result: `E_IO_ERROR` and `getWriteDiag()` code 5. The card's state is unknown afterwards only
+  because that write failed, and the next call recovers the card.
+- A card that sends a leading byte before its R1 needs nothing from you: the driver passes the
+  byte over, and `getLastReplyFault()` records it.
 - `getLastReplyFault()` (`SD_INCLUDE_HEALTH`) and `getLastCMD25StopCase()` (`SD_INCLUDE_DEBUG`)
   are new.
 
 **What to change:** nothing, unless your code compared `getLastCMD25Stop()` against
-`WS_STOP_FD` after an error, or relied on `getWriteDiag()` code 5.
+`WS_STOP_FD` after a refused block.
 
 ---
 

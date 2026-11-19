@@ -42,7 +42,7 @@ behave alike, and high-speed mode can be left without stranding the card.
   write whose card gives no usable answer in that state (the first one often meets the held-low
   line and would have returned `E_BAD_RESPONSE`) returns `E_CARD_WEDGED` instead of `E_TIMEOUT` or
   `E_BAD_RESPONSE`. It is also returned by any call that meets a card the driver's recovery
-  ladder could not bring back: after a fault that leaves the card's state unknown, the next call
+  ladder could not bring back: after a call failed with the card's state in doubt, the next call
   that may talk to the card runs the ladder first (`getCardRecovery()`, `SD_INCLUDE_HEALTH`, says
   what it did), and init runs the same rungs before it reports a card that answers no CMD0. Call
   again, and if it persists power-cycle the card (not reseat it), then check the volume. A
@@ -55,31 +55,28 @@ behave alike, and high-speed mode can be left without stranding the card.
   first read after it made the card unreachable until power was cycled.** The stop after a
   refused block or a write error was the `$FD` Stop Tran token. A card that leaves the write's
   data phase by itself after refusing a block reads the `$FD` as the start of a command, its
-  replies come off the byte grid, and its write stays open until CMD12 or CMD0. That stop is now
-  CMD12 (Physical Layer §7.3.3.1), and the driver listens while it sends it: a card that took it
-  as a command answers with an R1 on the grid, and a card still in the data phase takes its
-  first bits as the stop token and holds the line busy. A stop the card does not confirm leaves
-  its state unknown, and the recovery ladder runs before the next call. The normal end of a
-  multi-block write keeps the `$FD`. `getLastCMD25Stop()` now reports `WS_STOP_CMD12` for the
-  error stop, and `getLastCMD25StopCase()` (`SD_INCLUDE_DEBUG`) what the card did with it.
-- **Every reply is judged before it is used.** The driver kept none of the bytes a card sends
-  while the driver sends, and took the first byte of a reply that looked valid, so a card out of
-  step had its misaligned bytes read as answers (a half-byte slip once read as a block refusal).
-  Now the byte before each command must show the line idle (a busy is waited out, bounded; a
-  card talking is not sent the command), the bytes during a command frame or data token must be
-  idle, an R1 is the first byte after the frame that is not `$FF` and must have bit 7 clear and
-  be plausible in the card's state, a data start token must be `$FE` or an error token, a data
-  response must have one of the three defined statuses, and a busy must be a run of `$00`. A
-  byte that fails makes the card's state unknown, so the next call runs the recovery ladder
-  first; the call that met it fails as one that got no answer, or `E_BAD_RESPONSE` for a data
-  response of the wrong form (`getLastCMD25FailPath()` and `getWriteDiag()` code 15,
-  `WS_FAIL_BAD_DRESP`). `getLastReplyFault()` (`SD_INCLUDE_HEALTH`) reports the last judgement
-  that failed. The R1 skip over leading bytes with bit 7 set, added for a card that sends one
-  before every CMD13 R1, is now learned per card rather than applied to every card: a card that
-  shows it again after a reset is marked `CW_R1_LEADING_BYTE` in `cardWarnings()`, and the one
-  leading byte is passed over for it. A stray byte after a CMD23-counted read turns CMD23 off
-  for the session only when the status check after the stop finds the card clean, and the
-  tolerated garbled CMD12 R1 after a fully delivered multi-block read stands only when it does.
+  replies come off the byte grid, and its write stays open until CMD12 or CMD0. For a block the
+  card answered `$0B` or `$0D` that stop is now CMD12 (Physical Layer §7.3.3.1), and the driver
+  listens while it sends it: a card that took it as a command answers with an R1 on the grid,
+  and a card still in the data phase takes its first bits as the stop token and holds the line
+  busy. A stop the card does not confirm puts its state in doubt, and because the write fails,
+  the recovery ladder runs before the next call. The normal end of a multi-block write keeps the
+  `$FD`, and so does the stop after a block answered with anything but `$0B` or `$0D`.
+  `getLastCMD25Stop()` now reports `WS_STOP_CMD12` for the refused-block stop, and
+  `getLastCMD25StopCase()` (`SD_INCLUDE_DEBUG`) what the card did with it.
+- **The driver records what is unusual in the card's traffic, and makes the card's state unknown
+  only when a call that met a doubt about it fails.** The driver takes a card's replies by the
+  rules it has always used: the first byte with bit 7 clear is the R1, a data response is the
+  first byte of the form `xxx0sss1`, a busy is a wait for `$FF`. It now also records what a card
+  in step does not send: a byte passed over before an R1, a byte on the line before a command or
+  during its frame, an R1 the card's state cannot explain. `getLastReplyFault()`
+  (`SD_INCLUDE_HEALTH`) reports the last one, its command and byte, and a count, so what healthy
+  cards send where the specification is silent can be measured. A busy line before a command is
+  waited out (bounded, 500 ms) and the command is always sent, and the recovery ladder waits out
+  a busy before its first CMD0. A few outcomes put the card's state in doubt (an unknown data
+  response, a start token of the wrong form, an unconfirmed stop, a status reply that cannot be
+  true, a data command the card did not answer); the state becomes unknown only if the call
+  that met the doubt fails, so a write its own re-send rescued leaves the card ready.
 - **`start()` names the worker by the cog the worker reports, not by the launch's return.**
   The worker's first act names its own cog, and `start()` publishes that cog once it holds the
   driver's alive lock; the value the launch returned is no longer stored or acted on, so a

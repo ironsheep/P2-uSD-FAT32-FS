@@ -50,11 +50,12 @@
 ''   - A Card Whose State Is Unknown Is Brought Back Before It Is Used (a healthy card forced
 ''     to state unknown runs the recovery ladder at the next command, recovers at rung 1, gets
 ''     its clock and CRC setting back, and reads and writes after it with no further ladder)
-''   - Every Reply Is Judged Before It Is Used (setTestForceR1Lead(), setTestForcePreselect()
-''     and setTestForceDataResponse() forge one byte a card out of step sends: a reply off the
-''     byte grid, a line busy or talking before a command, a data response of the wrong form.
-''     Each makes the card's state unknown, the call fails, and the next call recovers it; a
-''     busy line is waited out instead, and a leading byte seen again after a reset is learned)
+''   - What The Driver Notes In The Card's Traffic, And When The Card Becomes Unknown
+''     (setTestForceR1Lead(), setTestForcePreselect() and setTestForceDataResponse() forge one
+''     byte a card out of step sends. A leading byte before an R1 and a byte before a command
+''     are recorded and the call succeeds with the card still ready; a busy line is waited
+''     out; an unknown data response fails the write and makes the card unknown, and the next
+''     call recovers it; a write that its own re-send rescued leaves the card ready)
 ''
 '' SLOW-RUNNING: the background-flush group waits out the driver's 200ms idle window
 '' several times. Those waits are the condition under test and cannot be shortened.
@@ -1851,15 +1852,18 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' LIMB 3 -- THE FALSIFIER. The card's own verdict on the expired block, as the driver
     ' recorded it. Before the block was finished there was no verdict to read: the stop token
     ' was taken as the CRC and the answer went unread. Then the stop the answer calls for:
-    ' CMD12, confirmed by the card.
+    ' CMD12, confirmed by the card, for a block answered $0B; the $FD token for a block the card
+    ' accepted ($05), which is no refusal.
     if stallCrcOn
         utils.evaluateSubValueHex(stallDresp, @"armed: the expired block was answered with the CRC-reject token $0B", sd.DATA_CRC_ERROR)
         utils.evaluateSubValue(stallFailPath, @"armed: fail path is WS_FAIL_XFI_REFUSED -- closed, refused, nothing written", sd.WS_FAIL_XFI_REFUSED)
+        utils.evaluateSubValue(stallStop, @"armed: the refused block's write is stopped with CMD12 (WS_STOP_CMD12)", sd.WS_STOP_CMD12)
+        utils.evaluateSubBool(stallStopCase == sd.WSC_R1_ON_GRID OR stallStopCase == sd.WSC_TOKEN_BUSY, @"armed: the card confirmed the stop -- an R1 on the grid, or the line held busy", true)
     else
         utils.evaluateSubValueHex(stallDresp, @"armed: the expired block was answered ACCEPTED ($05) -- card not checking write CRC", sd.DATA_ACCEPTED)
         utils.evaluateSubValue(stallFailPath, @"armed: fail path is WS_FAIL_XFI_PROGRAMMED -- the stored block is reported, not hidden", sd.WS_FAIL_XFI_PROGRAMMED)
-    utils.evaluateSubValue(stallStop, @"armed: the answered block's write is stopped with CMD12 (WS_STOP_CMD12)", sd.WS_STOP_CMD12)
-    utils.evaluateSubBool(stallStopCase == sd.WSC_R1_ON_GRID OR stallStopCase == sd.WSC_TOKEN_BUSY, @"armed: the card confirmed the stop -- an R1 on the grid, or the line held busy", true)
+        utils.evaluateSubValue(stallStop, @"armed: the accepted block's write is stopped with the $FD token (WS_STOP_FD)", sd.WS_STOP_FD)
+        utils.evaluateSubValue(stallStopCase, @"armed: no CMD12 stop was sent (WSC_NONE)", sd.WSC_NONE)
 
     ' LIMB 4 -- the user-facing recovery: dirty the receiving buffer with a DIFFERENT pattern so
     ' stale bytes cannot pass, then read the two sectors back.
@@ -2001,7 +2005,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.showSubTestResults()
 
     ' ======================================================================
-    ' TEST GROUP: Multi-Block Misaligned Write Is Judged Out Of Step And Recovered
+    ' TEST GROUP: Multi-Block Misaligned Write Stops With The $FD Token And The Card Is Recovered
     ' ======================================================================
     ' *** THIS IS NOT A TEST OF A STREAMER EXPIRY MID-CMD25, AND IT CANNOT BE ONE. ***
     ' As on the read side, setTestForceShortClock() never reaches the expiry (the streamer
@@ -2013,14 +2017,17 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' drives; the write-side expiry is reached by setTestForceStreamerStall(), in the
     ' "Multi-Block Streamer Stall On A Write Recovers" group above.
     '
-    ' What this group does measure: a block whose data response comes back off the byte grid
-    ' is judged out of step, not read as a rejection; no stop is sent into it; the card's state
-    ' is unknown; and the next command runs the recovery ladder first and the bus works after.
-    ' It is the hardware form of the forged malformed data response in the group of traffic
-    ' judgements below.
-    utils.startTestGroup(@"Multi-Block Misaligned Write Is Judged Out Of Step And Recovered")
+    ' What this group does measure: how the write path classifies and stops a block whose
+    ' response it reads through a half-byte misalignment, and whether the card is recovered.
+    ' The response taken is none of the three the specification defines, so the block is an
+    ' unknown rejection, and it is stopped with the $FD token (CMD12 is for a block answered
+    ' $0B or $0D only). The write fails with the card's state in doubt, so its state is
+    ' unknown, the next command runs the recovery ladder first, and the bus works after.
+    ' It is the hardware form of the forged unknown data response in the group of traffic
+    ' tests below.
+    utils.startTestGroup(@"Multi-Block Misaligned Write Stops With The $FD Token And The Card Is Recovered")
 
-    utils.startTest(@"CMD25 misaligned block: the data response off the grid is not taken, no stop is sent, and the card is recovered before the next command")
+    utils.startTest(@"CMD25 misaligned block: the $FD stop is sent, the failed write leaves the card unknown, and it is recovered before the next command")
     utils.setCheckCountPerTest(10)
     sd.clearTestErrors()
 
@@ -2030,37 +2037,47 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     mbWriteStatus := sd.writeSectorsRaw(testSector, MISALIGN_SPAN_SECTORS, @spanBuffer)
     utils.evaluateSubValue(mbWriteStatus, @"control: normal 2-sector CMD25 write succeeds", sd.SUCCESS)
 
-    ' LIMB 2 -- armed. PREDICTED FROM THE TRACE -- and the derivation rests on one premise,
-    ' named so a measurement can refute it: the card's tokens are byte-framed on ITS OWN clock
-    ' count (spec 7.2: bytes are aligned to CS), so each byte we read is the low nibble of one
-    ' card byte and the high nibble of the next. Then the first byte after the CRC that is not
-    ' $FF holds four idle bits and the token's high nibble: $Fx with bit 4 set, which no data
-    ' response is (7.3.3.1: xxx0sss1). That holds whether the card accepted the misframed block
-    ' or refused its CRC, since both tokens have a 0 in bit 4. waitDataResponse() takes the
-    ' first byte that is not $FF as the reply and does not skip on to a byte that looks right
-    ' (T3), so the block is judged out of step: path WS_FAIL_BAD_DRESP, E_BAD_RESPONSE, no stop
-    ' sent into a reply off the grid, and the card's state unknown.
-    ' The card's CRC checking is turned OFF for the armed write and the recovery limbs, and the
-    ' mount's choice restored afterwards, so the card ACCEPTS the misframed block and goes busy
-    ' programming it: the card the recovery has to bring back is a busy one.
+    ' LIMB 2 -- armed. PREDICTED FROM THE TRACE -- and the derivation rests on two
+    ' premises that are named so a measurement can refute them:
+    '   (1) the card is NOT checking data CRC. *** NOW TRUE BY CONSTRUCTION, NOT BY DEFAULT.
+    '       *** Init leaves CMD59 ON on a card that proves it enforces (a Lexar
+    '       does), and with it on the
+    '       misaligned block is a CRC refusal read through a half-byte misalignment, which
+    '       no trace here predicts. So this limb turns checking OFF for the armed write and
+    '       the two recovery limbs, and restores the mount's choice afterwards. With it off
+    '       the card ACCEPTS the misaligned block and goes busy programming it -- the
+    '       configuration that gives the expected outcome (zero written, $FD stop, card
+    '       recovered).
+    '   (2) the card's tokens are byte-framed on ITS OWN clock count (spec 7.2: bytes are
+    '       aligned to CS), so each byte we read is the low nibble of one card byte and the
+    '       high nibble of the next.
+    ' Then: the accepted token reads as $Fx then $50 -- bit 4 set, not a valid response
+    ' format -- the busy bytes read $00, and the byte straddling the end of busy reads
+    ' $0F. That passes waitDataResponse()'s format test ((resp & $11) == $01), and $0F is
+    ' not DATA_ACCEPTED, so the block is recorded as rejected (last_cmd25_fail := 4,
+    ' dresp $0F, failure_path 2) and the card's state is put in doubt. cmd25FailStatus() maps
+    ' a non-$0B rejection to E_WRITE_REJECTED. Were premise (1) false, the card would reject the
+    ' CRC, no valid token would be read at all, and the call would end E_TIMEOUT with no stop sent.
     bCrcWasOn := sd.commandCRCChecking()                                       ' the mount's choice for this card, restored after limb 5
-    status := sd.setCommandCRCChecking(false)                                   ' the configuration, by construction
+    status := sd.setCommandCRCChecking(false)                                   ' premise (1), by construction
     if status <> sd.SUCCESS
-        debug("  [misaligned-write] WARNING: setCommandCRCChecking(false) returned ", sdec_(status), " -- the card may refuse the misframed block instead, which limb 2 predicts the same")
+        debug("  [misaligned-write] WARNING: setCommandCRCChecking(false) returned ", sdec_(status), " -- premise (1) is NOT established, read limb 2 with that in mind")
     sd.setTestForceShortClock(MISALIGN_WITHHELD_TRANSITIONS)
     mbWriteStatus := sd.writeSectorsRaw(testSector, MISALIGN_SPAN_SECTORS, @spanBuffer)
     mbFailPath := sd.getLastCMD25FailPath()
     mbCmd25Stop := sd.getLastCMD25Stop()
     mbCardState, _, _, _, mbRunsBefore, _, _ := sd.getCardRecovery()
     debug[utils.CH_DETAIL]("  [misaligned-write] status=", sdec_(mbWriteStatus), " fail path=", udec_(mbFailPath), " stop=", udec_(mbCmd25Stop), " byte instead of a data response=", uhex_byte_(sd.getLastCMD25DataResponse()), " card state=", udec_(mbCardState))
-    utils.evaluateSubValue(mbWriteStatus, @"armed: the misaligned first block's reply is out of step: E_BAD_RESPONSE (predicted from the bus trace)", sd.E_BAD_RESPONSE)
+    utils.evaluateSubValue(mbWriteStatus, @"armed: misaligned first block fails E_WRITE_REJECTED (predicted from the bus trace)", sd.E_WRITE_REJECTED)
     utils.evaluateSubValue(sd.lastRawSectorCount(), @"armed: zero sectors written", 0)
 
-    ' LIMB 3 -- what the driver concluded: the path names the reply of the wrong form, no stop
-    ' was sent into it, and the card's state is unknown until the next command recovers it.
-    utils.evaluateSubValue(mbFailPath, @"armed: fail path is WS_FAIL_BAD_DRESP, not a rejection", sd.WS_FAIL_BAD_DRESP)
-    utils.evaluateSubValue(mbCmd25Stop, @"armed: no stop is sent into a reply off the grid (WS_STOP_NONE)", sd.WS_STOP_NONE)
-    utils.evaluateSubValue(mbCardState, @"armed: the card's state is unknown after it (CS_UNKNOWN)", sd.CS_UNKNOWN)
+    ' LIMB 3 -- what the driver concluded. getLastCMD25Stop() is the stop mechanism the
+    ' post-loop sent: a rejection is failure_path 2, and a response that is not $0B or $0D takes
+    ' the $FD Stop Tran token (spec 7.2.4), not CMD12. The write is unsuccessful and the card's
+    ' state is in doubt, so the worker leaves the state unknown until the next command recovers it.
+    utils.evaluateSubValue(mbFailPath, @"armed: fail path is 4, the block was rejected", 4)
+    utils.evaluateSubValue(mbCmd25Stop, @"post-rejection stop mechanism is WS_STOP_FD (not NONE or CMD12)", sd.WS_STOP_FD)
+    utils.evaluateSubValue(mbCardState, @"armed: the card's state is unknown after the failed write (CS_UNKNOWN)", sd.CS_UNKNOWN)
 
     ' LIMB 4 -- recovery: the next command runs the recovery ladder first, so a real multi-block
     ' read right after fully succeeds.
@@ -2317,7 +2334,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     testRecoveryLadder(testSector)
 
     ' ======================================================================
-    ' TEST GROUP: Every Reply Is Judged Before It Is Used
+    ' TEST GROUP: What The Driver Notes In The Card's Traffic, And When The Card Becomes Unknown
     ' ======================================================================
     testTrafficJudgement(testSector)
 
@@ -2424,65 +2441,56 @@ PRI testRecoveryLadder(testSector) | status, state, reached, recovered, ms, runs
     sd.clearTestErrors()
     utils.showSubTestResults()
 
-PRI testTrafficJudgement(testSector) | status, state, recovered, runs, runsBefore, cause, op, value, faults, waits, waitsBefore, diagResult, diagR1, diagResp, diagSector
-' The judgement of the card's traffic, from a healthy card. Each test hook forges one byte a
-' card out of step would send, at the point the driver reads it, and nothing else: what the
-' driver does with the byte is what the limbs see.
-'   - A reply off the byte grid (setTestForceR1Lead()): a byte with bit 7 set in front of the
-'     R1 of the status check after a read. It is no R1, so the reply is not taken: the read
-'     fails, the card's state is unknown, and the next call runs the recovery ladder first and
-'     succeeds. The same leading byte on the same command again, after the ladder has reset the
-'     card, is the card's own behaviour: it is learned (CW_R1_LEADING_BYTE) and the read
-'     succeeds.
+PRI testTrafficJudgement(testSector) | status, state, runs, runsBefore, cause, op, value, faults, faultsBefore, waits, waitsBefore, diagResult, diagR1, diagResp, diagSector, retriesBefore, injectedBefore
+' What the driver notes in the card's traffic, and when it makes the card's state unknown,
+' from a healthy card. Each test hook forges one byte a card out of step would send, at the
+' point the driver reads it, and nothing else: what the driver does with the byte is what the
+' limbs see. The driver records what is unusual (getLastReplyFault()) and takes the card's
+' replies by its usual rules; the card's state becomes unknown only when a call that met a
+' doubt about the card FAILS.
+'   - A leading byte before an R1 (setTestForceR1Lead()): a byte with bit 7 set in front of the
+'     R1 of the status check after a read. It is passed over and recorded; the read succeeds
+'     and the card's state stays ready, and no ladder runs.
 '   - The line before a command (setTestForcePreselect()): $00 is a card still busy, so the
 '     command waits for the release, which a healthy card has already given, and runs; any
-'     other byte is a card talking, so the command is not sent, the call fails, the card's
-'     state is unknown, and the next call recovers it.
-'   - A data response of the wrong form (setTestForceDataResponse() with $0F: bit 4 clear and
-'     bit 0 set, but a status, 111, the specification does not define): the write fails
-'     E_BAD_RESPONSE, the card's state is unknown, and the next call recovers it; a write and
-'     a read after that agree.
+'     other byte is recorded and the command is sent: the read succeeds and the state stays ready.
+'   - A data response the specification does not define (setTestForceDataResponse() with $0F):
+'     the unknown rejection. The write fails E_IO_ERROR (getWriteDiag() code 5), and because the
+'     call is unsuccessful while the card's state is in doubt, its state is unknown; the next call recovers it,
+'     and a write and a read after that agree.
+'   - A write its own re-send rescued (setTestForceDataResponse() with $0B, then a status check
+'     before the re-send that reports three error bits at once, which cannot be true of a card):
+'     the doubt is raised, the write succeeds, and the card's state stays ready with no ladder.
 ' The writes land on the scratch sector; the closing group writes its original content back.
-' The learned leading byte lasts until the next mount, which the closing group makes.
 '
 ' @param testSector - The suite's scratch sector
 
-    utils.startTestGroup(@"Every Reply Is Judged Before It Is Used")
+    utils.startTestGroup(@"What The Driver Notes In The Card's Traffic, And When The Card Becomes Unknown")
 
-    utils.startTest(@"a reply off the byte grid is not taken; the card is recovered before the next call; the same reply after a reset is learned")
-    utils.setCheckCountPerTest(12)
+    utils.startTest(@"a leading byte before an R1 is passed over and recorded; the read succeeds, the card stays ready, and no ladder runs")
+    utils.setCheckCountPerTest(8)
     sd.clearTestErrors()
     sd.sync()                                                                   ' nothing left for the idle flush to write meanwhile
     state, _, _, _, runsBefore, _, _ := sd.getCardRecovery()
+    cause, op, value, faultsBefore, waits := sd.getLastReplyFault()
     utils.evaluateSubValue(state, @"precondition: the card's state is CS_READY", sd.CS_READY)
 
     sd.setTestForceR1Lead(sd.CMD13, $C1)                                        ' the status check after the read
     status := sd.readSectorRaw(testSector, @readBuffer)
     state, _, _, _, runs, _, _ := sd.getCardRecovery()
     cause, op, value, faults, waits := sd.getLastReplyFault()
-    debug[utils.CH_DETAIL]("   off the grid: read ", sdec_(status), " state ", udec_(state), " cause ", udec_(cause), " op ", udec_(op), " byte ", uhex_byte_(value))
-    utils.evaluateSubValue(status, @"the read whose status reply came off the grid fails (E_IO_ERROR: the status check got no R1)", sd.E_IO_ERROR)
-    utils.evaluateSubValue(state, @"the card's state is unknown after it", sd.CS_UNKNOWN)
-    utils.evaluateSubValue(cause, @"getLastReplyFault() says a reply off the grid (RF_OFF_GRID)", sd.RF_OFF_GRID)
+    debug[utils.CH_DETAIL]("   leading byte: read ", sdec_(status), " state ", udec_(state), " cause ", udec_(cause), " op ", udec_(op), " byte ", uhex_byte_(value), " faults ", udec_(faults))
+    utils.evaluateSubValue(status, @"the read whose status reply came behind a leading byte succeeds", sd.SUCCESS)
+    utils.evaluateSubValue(state, @"the card's state stays CS_READY", sd.CS_READY)
+    utils.evaluateSubValue(cause, @"getLastReplyFault() records a byte passed over (RF_OFF_GRID)", sd.RF_OFF_GRID)
+    utils.evaluateSubValue(op, @"... on CMD13", sd.CMD13)
     utils.evaluateSubValueHex(value, @"... and names the leading byte", $C1)
-    utils.evaluateSubBool((sd.cardWarnings() & sd.CW_R1_LEADING_BYTE) == 0, @"one sighting teaches nothing: CW_R1_LEADING_BYTE is clear", true)
-
-    status := sd.readSectorRaw(testSector, @readBuffer)
-    state, _, recovered, _, runs, _, _ := sd.getCardRecovery()
-    utils.evaluateSubValue(status, @"the next read runs the recovery ladder first, and succeeds", sd.SUCCESS)
-    utils.evaluateSubValue(runs, @"the ladder ran once", runsBefore + 1)
-    utils.evaluateSubBool(recovered >= 1, @"a rung brought the card back", true)
-
-    sd.setTestForceR1Lead(sd.CMD13, $C1)                                        ' the same command, the same byte, after the ladder's reset
-    status := sd.readSectorRaw(testSector, @readBuffer)
-    state, _, _, _, runs, _, _ := sd.getCardRecovery()
-    utils.evaluateSubValue(status, @"the same leading byte after a reset is learned, and the read succeeds", sd.SUCCESS)
-    utils.evaluateSubBool((sd.cardWarnings() & sd.CW_R1_LEADING_BYTE) <> 0, @"cardWarnings() reports CW_R1_LEADING_BYTE", true)
-    utils.evaluateSubValue(runs, @"no ladder ran for the learned reply", runsBefore + 1)
+    utils.evaluateSubBool(faults > faultsBefore, @"... and counts it", true)
+    utils.evaluateSubValue(runs, @"no ladder ran", runsBefore)
     sd.clearTestErrors()
     utils.showSubTestResults()
 
-    utils.startTest(@"the line before a command: a busy is waited out and the command runs; a card talking is not sent the command, and is recovered")
+    utils.startTest(@"the line before a command: a busy is waited out and the command runs; a byte that is no busy level is recorded and the command is sent")
     utils.setCheckCountPerTest(9)
     sd.clearTestErrors()
     state, _, _, _, runsBefore, _, _ := sd.getCardRecovery()
@@ -2496,25 +2504,22 @@ PRI testTrafficJudgement(testSector) | status, state, recovered, runs, runsBefor
     utils.evaluateSubValue(waits, @"the wait is counted (getLastReplyFault() preselectWaits)", waitsBefore + 1)
     utils.evaluateSubValue(state, @"the card's state stays CS_READY", sd.CS_READY)
 
-    sd.setTestForcePreselect(sd.CMD17, $A5)                                     ' the card talking before the read's command
+    sd.setTestForcePreselect(sd.CMD17, $A5)                                     ' something that is no busy level before the read's command
     status := sd.readSectorRaw(testSector, @readBuffer)
     state, _, _, _, runs, _, _ := sd.getCardRecovery()
     cause, op, value, faults, waits := sd.getLastReplyFault()
     debug[utils.CH_DETAIL]("   preselect: read ", sdec_(status), " state ", udec_(state), " cause ", udec_(cause), " op ", udec_(op), " byte ", uhex_byte_(value))
-    utils.evaluateSubValue(status, @"a card talking before CMD17: the command is not sent, and the read fails as one with no R1 (E_TIMEOUT)", sd.E_TIMEOUT)
-    utils.evaluateSubValue(state, @"the card's state is unknown after it", sd.CS_UNKNOWN)
-    utils.evaluateSubValue(cause, @"getLastReplyFault() says the line was not idle before the command (RF_PRESELECT)", sd.RF_PRESELECT)
+    utils.evaluateSubValue(status, @"a byte before CMD17 that is no busy level: the command is sent, and the read succeeds", sd.SUCCESS)
+    utils.evaluateSubValue(state, @"the card's state stays CS_READY", sd.CS_READY)
+    utils.evaluateSubValue(cause, @"getLastReplyFault() records the byte before the command (RF_PRESELECT)", sd.RF_PRESELECT)
     utils.evaluateSubValue(op, @"... on CMD17", sd.CMD17)
-
-    status := sd.readSectorRaw(testSector, @readBuffer)
-    state, _, _, _, runs, _, _ := sd.getCardRecovery()
-    utils.evaluateSubValue(status, @"the next read runs the recovery ladder first, and succeeds", sd.SUCCESS)
-    utils.evaluateSubValue(runs, @"the ladder ran once", runsBefore + 1)
+    utils.evaluateSubValueHex(value, @"... and names the byte", $A5)
+    utils.evaluateSubValue(runs, @"no ladder ran", runsBefore)
     sd.clearTestErrors()
     utils.showSubTestResults()
 
-    utils.startTest(@"a data response of the wrong form fails the write, and the card is recovered before the next call")
-    utils.setCheckCountPerTest(8)
+    utils.startTest(@"an unknown data response fails the write, the failed call leaves the card unknown, and it is recovered before the next call")
+    utils.setCheckCountPerTest(9)
     sd.clearTestErrors()
     state, _, _, _, runsBefore, _, _ := sd.getCardRecovery()
 
@@ -2525,10 +2530,11 @@ PRI testTrafficJudgement(testSector) | status, state, recovered, runs, runsBefor
     cause, op, value, faults, waits := sd.getLastReplyFault()
     diagResult, diagR1, diagResp, diagSector := sd.getWriteDiag()
     debug[utils.CH_DETAIL]("   data response: write ", sdec_(status), " state ", udec_(state), " cause ", udec_(cause), " diag ", udec_(diagResult), " byte ", uhex_byte_(diagResp))
-    utils.evaluateSubValue(status, @"a write answered with a data response of the wrong form fails E_BAD_RESPONSE", sd.E_BAD_RESPONSE)
-    utils.evaluateSubValue(diagResult, @"getWriteDiag() code 15 (WS_FAIL_BAD_DRESP)", sd.WS_FAIL_BAD_DRESP)
-    utils.evaluateSubValue(state, @"the card's state is unknown after it", sd.CS_UNKNOWN)
-    utils.evaluateSubValue(cause, @"getLastReplyFault() says a data response of the wrong form (RF_DATA_RESPONSE)", sd.RF_DATA_RESPONSE)
+    utils.evaluateSubValue(status, @"a write answered with an undefined data response fails E_IO_ERROR (the unknown rejection)", sd.E_IO_ERROR)
+    utils.evaluateSubValue(diagResult, @"getWriteDiag() code 5 (unknown reject)", 5)
+    utils.evaluateSubValue(state, @"the card's state is unknown after the failed call", sd.CS_UNKNOWN)
+    utils.evaluateSubValue(cause, @"getLastReplyFault() records the data response (RF_DATA_RESPONSE)", sd.RF_DATA_RESPONSE)
+    utils.evaluateSubValueHex(value, @"... and names the response", $0F)
 
     utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $69)
     status := sd.writeSectorRaw(testSector, @writeBuffer)
@@ -2538,6 +2544,37 @@ PRI testTrafficJudgement(testSector) | status, state, recovered, runs, runsBefor
     bytefill(@compareBuffer, 0, BUFFER_SIZE)
     utils.evaluateSubValue(sd.readSectorRaw(testSector, @compareBuffer), @"a read after it succeeds", sd.SUCCESS)
     utils.evaluateSubBool(utils.bytesEqual(@compareBuffer, @writeBuffer, BUFFER_SIZE), @"the read-back matches what the recovered card was given", true)
+    sd.clearTestErrors()
+    utils.showSubTestResults()
+
+    utils.startTest(@"a write its own re-send rescued leaves the card ready: a doubt raised on the way is discarded and no ladder runs")
+    if sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE
+        utils.recordNotRun(@"the card's status checks are off (CW_CMD13_UNRELIABLE), so no status reply can raise the doubt this test needs")
+        return
+    utils.setCheckCountPerTest(9)
+    sd.clearTestErrors()
+    state, _, _, _, runsBefore, _, _ := sd.getCardRecovery()
+    _, _, _, faultsBefore, _ := sd.getLastReplyFault()
+    retriesBefore := sd.getWriteCRCRetryCount()
+    injectedBefore := sd.getTestErrorCount()
+
+    utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $5A)
+    sd.setTestForceDataResponse($0B)                                            ' the first attempt is refused
+    sd.debugForceCMD13Response($00, $07, 1)                                     ' the status check before the re-send reports three error bits at once: a reply that cannot be true
+    status := sd.writeSectorRaw(testSector, @writeBuffer)
+    state, _, _, _, runs, _, _ := sd.getCardRecovery()
+    debug[utils.CH_DETAIL]("   rescued write: status ", sdec_(status), " state ", udec_(state), " retries ", udec_(sd.getWriteCRCRetryCount() - retriesBefore), " injected ", udec_(sd.getTestErrorCount() - injectedBefore))
+    utils.evaluateSubValue(status, @"the write whose first attempt was refused is rescued by its re-send: SUCCESS", sd.SUCCESS)
+    utils.evaluateSubValue(sd.getWriteCRCRetryCount() - retriesBefore, @"one re-send was made", 1)
+    utils.evaluateSubValue(sd.getTestErrorCount() - injectedBefore, @"both forgeries fired (the refusal and the status reply)", 2)
+    cause, op, value, faults, _ := sd.getLastReplyFault()
+    utils.evaluateSubValue(faults, @"the impossible status reply was noted, so the doubt was raised", faultsBefore + 1)
+    utils.evaluateSubBool(cause == sd.RF_IMPLAUSIBLE AND op == sd.CMD13, @"... as an implausible reply to CMD13", true)
+    utils.evaluateSubValue(state, @"the card's state stays CS_READY: the call succeeded", sd.CS_READY)
+    utils.evaluateSubValue(runs, @"no ladder ran", runsBefore)
+    bytefill(@compareBuffer, 0, BUFFER_SIZE)
+    utils.evaluateSubValue(sd.readSectorRaw(testSector, @compareBuffer), @"a read after it succeeds", sd.SUCCESS)
+    utils.evaluateSubBool(utils.bytesEqual(@compareBuffer, @writeBuffer, BUFFER_SIZE), @"the read-back matches what the rescued write carried", true)
     sd.clearTestErrors()
     utils.showSubTestResults()
 
