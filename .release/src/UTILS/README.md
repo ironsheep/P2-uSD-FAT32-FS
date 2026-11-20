@@ -15,7 +15,7 @@ The characterization and benchmark utilities are for **evaluating untested cards
 | **SD_format_card.spin2** | FAT32 card formatter | Yes |
 | **SD_FAT32_audit.spin2** | Filesystem validator (read-only) | No |
 | **SD_FAT32_fsck.spin2** | Filesystem check & repair | Yes |
-| **SD_card_identify.spin2** | Two-line card identification | No |
+| **SD_card_identify.spin2** | Four-line card identification | No |
 | **SD_card_characterize.spin2** | Card register reader | No |
 | **SD_performance_benchmark.spin2** | Throughput measurement | Yes* |
 
@@ -101,7 +101,7 @@ END_SESSION
 
 ### 2. SD_card_identify.spin2
 
-**Purpose:** Quick two-line card identification for catalog entries and benchmarking.
+**Purpose:** Quick four-line card identification for catalog entries and benchmarking.
 
 **Compile and Run:**
 ```bash
@@ -328,7 +328,7 @@ the canonical, capture-stamped transcript for this utility.
 ```
 UTILS/
 ├── SD_format_card.spin2            # FAT32 card formatter
-├── SD_card_identify.spin2          # Two-line card identification
+├── SD_card_identify.spin2          # Four-line card identification
 ├── SD_card_characterize.spin2      # Card register reader
 ├── SD_performance_benchmark.spin2  # Throughput measurement
 ├── SD_FAT32_audit.spin2            # Filesystem validator
@@ -377,7 +377,7 @@ pnut-term-ts -r SD_FAT32_fsck.bin
 
 If you're working with a card model that hasn't been used with this driver before, identify it, then optionally run detailed characterization and benchmarking:
 
-1. **Identify** - Quick two-line card summary for catalog
+1. **Identify** - Quick four-line card summary for catalog
    ```bash
    pnut-ts -d -I .. SD_card_identify.spin2
    pnut-term-ts -r SD_card_identify.bin

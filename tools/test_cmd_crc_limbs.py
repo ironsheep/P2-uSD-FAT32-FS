@@ -44,8 +44,24 @@ MUTATIONS = [
 
     ("crc_byte leaks to a second consumer",
      "crc_byte exists only as the one frame builder's parameter",
-     lambda s: s.replace("    sp_transfer(crc_byte,8)",
-                         "    sp_transfer(crc_byte,8)\n    last_crc_byte := crc_byte", 1)),
+     lambda s: s.replace("    span &= sp_transfer_8(crc_byte)",
+                         "    span &= sp_transfer_8(crc_byte)\n    last_crc_byte := crc_byte", 1)),
+
+    ("the frame builder sends a literal, not its routed byte",
+     "frame builder shifts out a routed CRC: sp_transfer_8",
+     lambda s: s.replace("    span &= sp_transfer_8(crc_byte)",
+                         "    span &= sp_transfer_8($95)", 1)),
+
+    ("a second general frame builder appears",
+     "there is exactly ONE general frame builder",
+     lambda s: s + "\nPRI cmdWithCRC(op, parm, crc_byte) : response\n"
+                   "  response := sp_transfer_8(crc_byte)\n"),
+
+    ("a new site computes a command CRC",
+     "exactly the known call sites compute a command CRC",
+     lambda s: s.replace("  response := cmdWithCRC(op, parm, calcCommandCRC(op, parm))",
+                         "  response := cmdWithCRC(op, parm, calcCommandCRC(op, parm))\n"
+                         "  stray_crc := calcCommandCRC(op, parm)", 1)),
 
     ("the bit is granted from a second site",
      "the capability bit is granted in exactly one place",

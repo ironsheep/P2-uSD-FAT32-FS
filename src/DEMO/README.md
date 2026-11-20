@@ -14,15 +14,13 @@ An interactive command-line shell for exploring the P2 SD card filesystem driver
 The shell also uses `micro_sd_fat32_fs.spin2` and `isp_mem_strings.spin2` from the parent
 directory (included via `-I ..`), and `isp_fsck_utility.spin2` and `isp_format_utility.spin2`
 from `src/UTILS/` (included via `-I ../UTILS`) to back the `fsck`, `audit` and `format`
-commands. `isp_mem_strings.spin2` is shared with the utilities, so it lives at `src/` rather
-than here.
+commands. Those two libraries in turn use `isp_string_fifo.spin2` (also in `src/UTILS/`), the
+inter-cog string FIFO. `isp_mem_strings.spin2` is shared with the utilities, so it lives at
+`src/` rather than here.
 
 ## Building and Running
 
-### Prerequisites
-
-- **pnut-ts** and **pnut-term-ts** - See detailed installation instructions for **[macOS](https://github.com/ironsheep/P2-vscode-langserv-extension/blob/main/TASKS-User-macOS.md#installing-pnut-term-ts-on-macos)**, **[Windows](https://github.com/ironsheep/P2-vscode-langserv-extension/blob/main/TASKS-User-win.md#installing-pnut-term-ts-on-windows)**, and **[Linux/RPi](https://github.com/ironsheep/P2-vscode-langserv-extension/blob/main/TASKS-User-RPi.md#installing-pnut-term-ts-on-rpilinux)**
-- Parallax Propeller 2 (P2 Edge or P2 board with microSD add-on) connected via USB
+See [Prerequisites](../../README.md#prerequisites) for toolchain and hardware requirements.
 
 ### Compile and Run
 

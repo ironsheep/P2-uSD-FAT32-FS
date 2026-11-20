@@ -45,7 +45,7 @@ PUB main() | handle, buffer[128], bytes_read
     else
         repeat
             bytes_read := sd.readHandle(handle, @buffer, 512)
-            if bytes_read =< 0
+            if bytes_read <= 0
                 quit                          ' 0 is end of file; negative is a failure
             process(@buffer, bytes_read)
 
@@ -60,8 +60,9 @@ PUB main() | handle, buffer[128], bytes_read
 Every method that can fail returns `SUCCESS` (0) or a negative error code — never a
 boolean. `if not sd.mount(...)` is wrong: a successful mount returns 0, and `not 0`
 is TRUE in Spin2, so that test reports failure on success. Compare against 0 as
-above. `readHandle()` returns a byte count, so `=< 0` ends the loop at both end of
-file and failure, and `handleError()` says which it was.
+above. `readHandle()` returns a byte count, so `<= 0` ends the loop at both end of
+file and failure, and `handleError()` says which it was. See
+`DOCs/ERROR-HANDLING-GUIDE.md`.
 
 After a fault that leaves the card in a state the driver cannot see (a write that stayed busy
 past its timeout, a command the card did not answer, a transfer that could not be closed, a data
@@ -88,6 +89,19 @@ The driver builds in **minimal mode** by default (core file operations only). En
 #pragma exportdef SD_INCLUDE_ALL
 ```
 
+## EXAMPLES/
+
+Compilable, self-contained example programs demonstrating common SD card driver patterns.
+
+| File | Description |
+|------|-------------|
+| `SD_example_read_write.spin2` | Basic file create, write, read-back — start here |
+| `SD_example_data_logger.spin2` | Append-mode logging with periodic sync for power-fail safety |
+| `SD_example_directory_walk.spin2` | Directory listing, file delete, rename, subdirectory creation |
+| `SD_example_multicog.spin2` | Two cogs accessing different files concurrently |
+
+See [EXAMPLES/README.md](EXAMPLES/README.md) for build instructions.
+
 ## DEMO/
 
 Interactive terminal shell for exploring the SD card filesystem. Supports both DOS-style (`dir`, `type`, `del`) and Unix-style (`ls`, `cat`, `rm`) commands.
@@ -110,7 +124,7 @@ Standalone utility programs for preparing SD cards for embedded use, diagnosing 
 | **SD_format_card.spin2** | FAT32 card formatter | Yes |
 | **SD_FAT32_audit.spin2** | Filesystem validator (read-only) | No |
 | **SD_FAT32_fsck.spin2** | Filesystem check and repair | Yes |
-| **SD_card_identify.spin2** | Two-line card identification | No |
+| **SD_card_identify.spin2** | Four-line card identification | No |
 | **SD_card_characterize.spin2** | Card register reader (CID/CSD/SCR/OCR) | No |
 | **SD_performance_benchmark.spin2** | Read/write throughput measurement | Yes* |
 

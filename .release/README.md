@@ -44,7 +44,7 @@ sd-card-driver/
     │   ├── README.md                         Full utility documentation
     │   ├── SD_format_card.spin2              FAT32 card formatter
     │   ├── isp_format_utility.spin2          FAT32 format library
-    │   ├── SD_card_identify.spin2            Three-line card identification
+    │   ├── SD_card_identify.spin2            Four-line card identification
     │   ├── SD_card_characterize.spin2        Card register reader
     │   ├── SD_performance_benchmark.spin2    Throughput measurement
     │   ├── SD_FAT32_audit.spin2              Filesystem validator (read-only)
@@ -98,7 +98,7 @@ PUB main() | handle, buffer[128], bytes_read
         else
             repeat
                 bytes_read := sd.readHandle(handle, @buffer, 512)
-                if bytes_read =< 0
+                if bytes_read <= 0
                     quit                      ' 0 is end of file; negative is a failure
                 process(@buffer, bytes_read)
 

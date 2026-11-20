@@ -61,7 +61,10 @@ if [[ "${#GETTERS[@]}" -eq 0 ]]; then
 fi
 
 # ---- the call sites: every .spin2 EXCEPT the driver and the frozen archive ---
-mapfile -t VEHICLES < <(find src diagnostic-tests -name '*.spin2' \
+# The tree to search is the source-SHA scope (lib_scope.sh), not a list spelled here.
+. "$ROOT/tools/lib_scope.sh" && scope_load "$ROOT" || {
+    echo -e "  ${RED}The source-SHA scope is unreadable -- nothing checked.${NC}"; exit 2; }
+mapfile -t VEHICLES < <(find "${SOURCE_SCOPE[@]}" -name '*.spin2' \
                         ! -path "$DRIVER" \
                         ! -name 'micro_sd_fat32_fs_v161.spin2' 2>/dev/null | sort)
 

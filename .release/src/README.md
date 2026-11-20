@@ -52,7 +52,7 @@ PUB main() | handle, buffer[128], bytes_read
         else
             repeat
                 bytes_read := sd.readHandle(handle, @buffer, 512)
-                if bytes_read =< 0
+                if bytes_read <= 0
                     quit                      ' 0 is end of file; negative is a failure
                 process(@buffer, bytes_read)
 
@@ -66,7 +66,7 @@ PUB main() | handle, buffer[128], bytes_read
 
 Every method that can fail returns `SUCCESS` (0) or a negative error code — never a
 boolean, so compare against 0 rather than testing truthiness. `readHandle()` returns a
-byte count: `=< 0` ends the loop at both end of file and failure, and
+byte count: `<= 0` ends the loop at both end of file and failure, and
 `handleError(handle)` says which it was. See `DOCs/ERROR-HANDLING-GUIDE.md`.
 
 After a fault that leaves the card in a state the driver cannot see (a write that stayed busy
@@ -128,7 +128,7 @@ Standalone utility programs for preparing SD cards for embedded use, diagnosing 
 | **SD_FAT32_audit.spin2** | Filesystem validator (read-only) | No |
 | **SD_FAT32_fsck.spin2** | Filesystem check and repair | Yes |
 | **SD_card_characterize.spin2** | Card register reader (CID/CSD/SCR/OCR) | No |
-| **SD_card_identify.spin2** | Three-line card identity: manufacturer, capacity, serial, date code, speed class | No |
+| **SD_card_identify.spin2** | Four-line card identity: manufacturer, capacity, serial, date code, speed class, the CSD's speed claim and warnings, the command-CRC scan | No |
 | **SD_performance_benchmark.spin2** | Read/write throughput measurement | Yes* |
 
 *Creates temporary test files that are deleted after testing.

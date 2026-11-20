@@ -1012,14 +1012,14 @@ SUITES+=(
 # Optional: Format and fsck (destructive!). Both erase the card, so both sit behind
 # --include-format. Format: 240 s, from 44 s measured on the 8 GB card before the tier reshape plus
 # the added whole-card format, poison pass and FAT read-back (about 80 s), times 3; the suite's
-# own estimate is in SD_RT_format_tests.spin2. fsck: 200 s, about 86 s expected and
-# 192 s with every full audit or fsck pass at its 20 s limit (the arithmetic is in
+# own estimate is in SD_RT_format_tests.spin2. fsck: 240 s, about 95 s expected and
+# 232 s with every full audit or fsck pass at its 20 s limit (the arithmetic is in
 # SD_RT_fsck_tests.spin2, beside AUDIT_LIMIT_MS). The timeouts are multiplied by
 # --timeout-scale with the rest of the roster (TIMEOUT=$(( ${entry##*:} * TIMEOUT_SCALE )) in
 # the run loop).
 if [[ "$INCLUDE_FORMAT" == true ]]; then
     SUITES+=("SD_RT_format_tests.spin2:240")
-    SUITES+=("SD_RT_fsck_tests.spin2:200")
+    SUITES+=("SD_RT_fsck_tests.spin2:240")
 fi
 
 TOTAL_SUITES=${#SUITES[@]}
@@ -1284,19 +1284,35 @@ else
     GIT_USABLE=false
 fi
 
+# The scope is not spelled here: lib_scope.sh reads it from .claude/baton-flip.conf, the one
+# place it is declared. An unreadable scope is "provenance unknown", never "nothing moved".
+SCOPE_USABLE=true
+if ! . "$SCRIPT_DIR/lib_scope.sh" || ! scope_load "$PROJECT_ROOT"; then
+    SCOPE_USABLE=false
+    SOURCE_SCOPE=(); SOURCE_SCOPE_JOINED="scope unknown"
+fi
+
 if [[ "$GIT_USABLE" == true ]]; then
     GIT_STAMP=$(git -C "$PROJECT_ROOT" describe --tags --always --dirty 2>/dev/null || echo "unknown")
     GIT_SHA=$(git -C "$PROJECT_ROOT" rev-parse --short HEAD 2>/dev/null || echo "unknown")
     GIT_BRANCH=$(git -C "$PROJECT_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
-    GIT_SRC_SHA=$(git -C "$PROJECT_ROOT" log --format=%h -1 -- src/ diagnostic-tests/ 2>/dev/null || echo "unknown")
-    GIT_SRC_DIRTY=$(git -C "$PROJECT_ROOT" status --porcelain -- src/ diagnostic-tests/ 2>/dev/null || echo "?")
+    if [[ "$SCOPE_USABLE" == true ]]; then
+        GIT_SRC_SHA=$(git -C "$PROJECT_ROOT" log --format=%h -1 -- "${SOURCE_SCOPE[@]}" 2>/dev/null || echo "unknown")
+        GIT_SRC_DIRTY=$(git -C "$PROJECT_ROOT" status --porcelain -- "${SOURCE_SCOPE[@]}" 2>/dev/null || echo "?")
+    else
+        GIT_SRC_SHA="unknown"; GIT_SRC_DIRTY=""
+    fi
 else
     GIT_STAMP="unknown"; GIT_SHA="unknown"; GIT_BRANCH="unknown"
     GIT_SRC_SHA="unknown"; GIT_SRC_DIRTY=""
 fi
 echo "  Tree:        ${GIT_STAMP}  (${GIT_BRANCH} @ ${GIT_SHA})"
-echo "  Source:      ${GIT_SRC_SHA}  (src/ + diagnostic-tests/ -- what produced these binaries)"
-if [[ "$GIT_USABLE" != true ]]; then
+echo "  Source:      ${GIT_SRC_SHA}  (${SOURCE_SCOPE_JOINED} -- what produced these binaries)"
+if [[ "$SCOPE_USABLE" != true ]]; then
+    echo "               ^^ PROVENANCE UNAVAILABLE -- the source-SHA scope could not be read from"
+    echo "                  .claude/baton-flip.conf (SOURCE_SHA_SCOPE), so this run canNOT be tied to"
+    echo "                  a commit and we do not know whether source was modified."
+elif [[ "$GIT_USABLE" != true ]]; then
     echo "               ^^ PROVENANCE UNAVAILABLE -- git could not read this repository,"
     echo "                  so this run canNOT be tied to a commit. Not a false clean:"
     echo "                  we do not know whether source was modified. In the dev"
@@ -1308,7 +1324,7 @@ if [[ "$GIT_USABLE" != true ]]; then
     echo "                  every other gate in the tree silently reading nothing."
 elif [[ -n "$GIT_SRC_DIRTY" ]]; then
     echo "               ^^ UNCOMMITTED SOURCE -- this result is not reproducible from"
-    echo "                  any commit. Commit src/ and diagnostic-tests/ before a"
+    echo "                  any commit. Commit ${SOURCE_SCOPE_JOINED} before a"
     echo "                  certifying run. Files:"
     echo "$GIT_SRC_DIRTY" | sed 's/^/                    /'
 elif [[ "$GIT_STAMP" == *-dirty ]]; then
@@ -1858,21 +1874,13 @@ fi
 # exactly like "no token configured", and the sweep runs with ZERO heartbeats while nothing
 # says so. Warn ONCE; never fail --
 # a heartbeat problem is still not a test result.
-_BATON_WARNED=false
-_baton_beat() {
-    [[ -n "${BATON_FILE:-}" && -f "$BATON_FILE" ]] || return 0    # not configured: silent, deliberate
-    local holder="${BATON_HOLDER:-bench}"
-    if ! "$HOME/.claude/skills/dual-agent-handoff/references/baton.sh" \
-            beat "$BATON_FILE" "$holder" "$1" >/dev/null 2>&1; then
-        if [[ "$_BATON_WARNED" != true ]]; then
-            echo -e "${YELLOW}  ⚠ baton: beat REFUSED — '${holder}' does not hold ${BATON_FILE}.${NC}"
-            echo -e "${YELLOW}     This sweep will emit NO heartbeats. Take custody first:${NC}"
-            echo -e "${YELLOW}     baton.sh hold --from <current holder, see baton.sh show> \"\$BATON_FILE\" ${holder} \"regression sweep\"${NC}"
-            _BATON_WARNED=true
-        fi
-    fi
-    return 0
-}
+# The beat itself lives in lib_baton.sh, shared with run_test.sh (which beats during a run).
+if . "$SCRIPT_DIR/lib_baton.sh"; then
+    _baton_beat() { baton_beat "$@"; }
+else
+    echo -e "${YELLOW}  ⚠ baton: cannot source $SCRIPT_DIR/lib_baton.sh -- this sweep will emit NO heartbeats.${NC}"
+    _baton_beat() { return 0; }
+fi
 
 for i in "${!SUITES[@]}"; do
     if [[ $i -lt $START_INDEX ]]; then

@@ -40,13 +40,32 @@
 #      on the same variable. `do_create()` already does this correctly and is the
 #      pattern to copy.
 #
-#   3. searchDirectory() FAILURE SIGNAL — searchDirectory() returns a bare boolean,
-#      so an I/O error during the scan is indistinguishable from "not found" (finding
-#      B1). The fix (plan §14.3, OQ-4 Option A) adds a companion field,
-#      `search_io_status`, following the established `initCard()` / `last_init_error`
-#      precedent. This rule therefore ACTIVATES ONLY ONCE THAT FIELD EXISTS: until
-#      then there is no signal to consult and flagging every call site would be noise.
-#      Once the field lands, every method calling searchDirectory() must read it.
+#   3. COMPANION-FIELD CONSULTATION -- some fallible routines return a bare boolean or a
+#      pointer, so an I/O error is indistinguishable from the ordinary answer ("not
+#      found", "nothing to update"). Each carries a companion field with the real code,
+#      following the initCard() / last_init_error precedent. There are four, and each is
+#      one row of the COMPANIONS table below (producer, field, accessors):
+#
+#          searchDirectory()      search_io_status       (audit B1)
+#          readFat()              fat_io_status
+#          updateFSInfo()         fsinfo_error
+#          writeAdvanceCluster()  advance_cluster_error
+#
+#      THE RULE, the same for every row: a method that calls the producer must, in its own
+#      code (comments and string literals do not count), either reference the field or
+#      call a named ACCESSOR for it. The producer itself is exempt. A row ACTIVATES ONLY
+#      ONCE ITS FIELD IS DECLARED, and the report says which rows are inactive.
+#
+#      HOW IT IS GUARDED, AND ITS LIMIT. It is still text matching -- Spin2 has no types
+#      to ask -- but the coupling is now a table row, not a literal buried in an awk
+#      condition. The failure the old rule invited (factoring the repeated
+#      `(search_io_status < 0) ? search_io_status : E_FILE_NOT_FOUND` into a helper, which
+#      removed the identifier from every caller so all of them silently stopped being
+#      checked) is closed by naming the helper in the row's accessor list: a caller of
+#      the producer that calls a listed accessor passes. An accessor that is NOT listed
+#      makes its callers FAIL, loudly, so the cleanup cannot go unnoticed. What the rule
+#      does not do is prove the consultation is on the right path (before the result is
+#      used); "referenced somewhere in the method" is as far as a text check can see.
 #
 #   6. A LITERAL CODE SUBSTITUTED WHERE THE REAL ONE IS ALREADY IN HAND -- rules 1 and 5
 #      both watch CALL SITES, and that is where they stop. Once a branch has captured a
@@ -155,12 +174,25 @@ fi
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-# Does the searchDirectory companion field exist yet? Rule 3 is gated on this.
-if grep -qE '^[[:space:]]+search_io_status[[:space:]]+LONG' "${SRCS[@]}" 2>/dev/null; then
-    SEARCH_FIELD_PRESENT=1
-else
-    SEARCH_FIELD_PRESENT=0
-fi
+# Rule 3's table: producer:field:accessors (comma-separated helper methods that read the
+# field on the caller's behalf; none exist today). To add a companion field, add a row. To
+# factor the consultation into a helper, list the helper here in the same change.
+COMPANION_ROWS=(
+    'searchDirectory:search_io_status:'
+    'readFat:fat_io_status:'
+    'updateFSInfo:fsinfo_error:'
+    'writeAdvanceCluster:advance_cluster_error:'
+)
+# A row is armed once its field is declared in the sources; the others are reported inactive.
+COMPANIONS=""; INACTIVE_FIELDS=""
+for __row in "${COMPANION_ROWS[@]}"; do
+    __field=$(echo "$__row" | cut -d: -f2)
+    if grep -qiE "^[[:space:]]+${__field}[[:space:]]+LONG" "${SRCS[@]}" 2>/dev/null; then
+        COMPANIONS="${COMPANIONS}${COMPANIONS:+|}${__row}"
+    else
+        INACTIVE_FIELDS="${INACTIVE_FIELDS}${INACTIVE_FIELDS:+ }${__field}"
+    fi
+done
 
 : > "$TMP/findings.txt"
 : > "$TMP/exempt.txt"
@@ -168,7 +200,7 @@ fi
 for f in "${SRCS[@]}"; do
     [[ -f "$f" ]] || continue
     awk -v file="$f" -v watched="$WATCHED" -v propagate="$PROPAGATE" -v allow="$PREDICATE_ALLOWLIST" \
-        -v have_field="$SEARCH_FIELD_PRESENT" -v exemptfile="$TMP/exempt.txt" '
+        -v companions="$COMPANIONS" -v exemptfile="$TMP/exempt.txt" '
     # Index of the comment-opening apostrophe — the first one not inside a
     # double-quoted string, or 0 if the line is all code. Spin2 has no
     # apostrophe-quoted strings, so quote state is the only thing to track.
@@ -205,6 +237,17 @@ for f in "${SRCS[@]}"; do
         n = split(allow, a, " ")
         for (i = 1; i <= n; i++) allowed[tolower(a[i])] = 1
         m_name = ""
+        nc = 0
+        if (companions != "") {
+            nc = split(companions, crow, "|")
+            for (i = 1; i <= nc; i++) {
+                split(crow[i], cf, ":")
+                c_prod[i] = tolower(cf[1]); c_field[i] = tolower(cf[2])
+                c_acc[i] = ""
+                if (cf[3] != "") c_acc[i] = "," tolower(cf[3]) ","
+                c_name[i] = cf[1]
+            }
+        }
     }
 
     {
@@ -214,6 +257,10 @@ for f in "${SRCS[@]}"; do
     }
 
     END {
+        # rule 3 arming: which companion fields THIS file declares (`  field   LONG`)
+        for (ln = 1; ln <= NR; ln++)
+            for (ci = 1; ci <= nc; ci++)
+                if (tolower(code[ln]) ~ ("^[[:space:]]+" c_field[ci] "[[:space:]]+long")) declared[ci] = 1
         for (ln = 1; ln <= NR; ln++) {
             c = code[ln]
             bare = trim(c)
@@ -340,21 +387,39 @@ for f in "${SRCS[@]}"; do
                          " (audit A5; do_create() has the correct guard)")
             }
 
-            # ---- rule 3: searchDirectory() failure signal ---------------------
-            if (have_field == 1 && bare ~ /searchDirectory\(/ && m_name != "" && m_name != "searchDirectory") {
-                sd_line[m_name] = ln
-                sd_seen[m_name] = 1
+            # ---- rule 3: companion-field consultation (table-driven, see header) ----
+            if (nc > 0 && m_name != "") {
+                lc = tolower(bare); gsub(/"[^"]*"/, "", lc)
+                mn = tolower(m_name)
+                for (ci = 1; ci <= nc; ci++) {
+                    # A row binds only in a file that DECLARES its field. Spin2 names are
+                    # case-insensitive, so a utility that has its own readFAT() must not be
+                    # mistaken for the driver readFat().
+                    if (!(ci in declared)) continue
+                    if (mn == c_prod[ci]) continue
+                    key = ci SUBSEP m_name
+                    if (index(lc, c_prod[ci] "(") > 0 && match(lc, "(^|[^a-z0-9_])" c_prod[ci] "\\(")) {
+                        if (!(key in rc_seen)) { rc_seen[key] = 1; rc_line[key] = ln }
+                    }
+                    if (index(lc, c_field[ci]) > 0 && match(lc, "(^|[^a-z0-9_])" c_field[ci] "([^a-z0-9_]|$)"))
+                        rc_consults[key] = 1
+                    if (c_acc[ci] != "") {
+                        na = split(c_acc[ci], acc_arr, ",")
+                        for (ai = 1; ai <= na; ai++)
+                            if (acc_arr[ai] != "" && match(lc, "(^|[^a-z0-9_])" acc_arr[ai] "([^a-z0-9_]|$)"))
+                                rc_consults[key] = 1
+                    }
+                }
             }
-            if (have_field == 1 && bare ~ /search_io_status/ && m_name != "")
-                sd_consults[m_name] = 1
         }
         flush_method()
 
-        if (have_field == 1)
-            for (nm in sd_seen)
-                if (!(nm in sd_consults))
-                    emit("R3", sd_line[nm], nm "() calls searchDirectory() without consulting" \
-                         " search_io_status -- an I/O failure reads as \"not found\" (audit B1)")
+        for (key in rc_seen) {
+            if (key in rc_consults) continue
+            split(key, kp, SUBSEP)
+            emit("R3", rc_line[key], kp[2] "() calls " c_name[kp[1]] "() without consulting " \
+                 c_field[kp[1]] " (or a listed accessor) -- its failure reads as the ordinary answer")
+        }
 
         if (exempt > 0) printf "%d\n", exempt >> exemptfile
     }
@@ -377,7 +442,7 @@ else
         case "$rule" in
             R1) hdr="Discarded status" ;;
             R2) hdr="Unchecked allocateCluster() result" ;;
-            R3) hdr="searchDirectory() failure signal not consulted" ;;
+            R3) hdr="Companion field not consulted after its producer" ;;
             R4) hdr="Boolean and status code in one return" ;;
             R5) hdr="Fallible call tested as a boolean -- real error code discarded" ;;
             R6) hdr="Literal code substituted for a captured status" ;;
@@ -394,9 +459,9 @@ else
 fi
 
 echo ""
-if [[ "$SEARCH_FIELD_PRESENT" -eq 0 ]]; then
-    echo -e "  ${CYAN}Rule 3 inactive${NC} — no \`search_io_status\` companion field in the sources yet."
-    echo -e "  It arms itself automatically once that field lands (plan §14.3 / OQ-4)."
+if [[ -n "$INACTIVE_FIELDS" ]]; then
+    echo -e "  ${CYAN}Rule 3 inactive for:${NC} ${INACTIVE_FIELDS} -- no such companion field is declared in the sources yet."
+    echo -e "  A row arms itself once its field is declared; a RENAMED field would also land here, so read this line."
 fi
 [[ "$exempt_total" -gt 0 ]] && \
     echo -e "  ${CYAN}${exempt_total} call site(s) exempted${NC} by an explicit \"status intentionally ignored:\" (rule 1), \"status intentionally flattened:\" (rule 5) or \"code intentionally substituted:\" (rule 6) comment."

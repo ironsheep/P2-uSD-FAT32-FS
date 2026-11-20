@@ -365,7 +365,13 @@ elif [ "${1:-}" = "--changed" ]; then
     mkdir -p "$HEADTREE"
     # A baseline that could not be read must never be taken for "every program is new": both
     # halves of the pipe are checked, and so is the tree they should have produced.
-    git archive HEAD -- src diagnostic-tests 2>"$TMPROOT/archive.err" | tar -x -C "$HEADTREE" 2>>"$TMPROOT/archive.err"
+    # The baseline is the source-SHA scope at HEAD, read from its one owner (lib_scope.sh).
+    if ! . "$TOOLS_DIR/lib_scope.sh" || ! scope_load "$(pwd)" 2>"$TMPROOT/archive.err"; then
+        echo "RESULT: FAIL -- the source-SHA scope could not be read, so no baseline can be taken:" >&2
+        sed 's/^/        /' "$TMPROOT/archive.err" >&2
+        exit 1
+    fi
+    git archive HEAD -- "${SOURCE_SCOPE[@]}" 2>"$TMPROOT/archive.err" | tar -x -C "$HEADTREE" 2>>"$TMPROOT/archive.err"
     archive_status=("${PIPESTATUS[@]}")
     if [ "${archive_status[0]}" -ne 0 ] || [ "${archive_status[1]}" -ne 0 ] || [ ! -d "$HEADTREE/src" ]; then
         echo "RESULT: FAIL -- the HEAD baseline could not be read (git archive exit ${archive_status[0]}, tar exit ${archive_status[1]}):" >&2

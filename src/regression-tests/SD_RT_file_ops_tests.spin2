@@ -170,6 +170,7 @@ CON
      ' Directory entries (fatgen103 pp.22-25)
      E5_MARK         = map.NAME_DELETED                 ' $E5: byte 0 of a deleted entry
      KANJI_LEAD      = map.NAME_KANJI_E5                ' $05: byte 0 stored for a name whose first character is $E5
+     KANJI_BYTES     = 100                              ' bytes written to the file of the $E5 name
      ATTR_RO         = map.ATTR_READ_ONLY
      ATTR_HID        = map.ATTR_HIDDEN
      ATTR_SYS        = map.ATTR_SYSTEM
@@ -371,6 +372,10 @@ DAT { names }
     nmArc2          BYTE    "FOARC2  TXT"
     nmArcD          BYTE    "FOARCD     "
     nmArcE          BYTE    "FOARCE     "
+    nmXf            BYTE    "FOXF    BIN"
+    nmXfNew         BYTE    "FORENAM3BI "                   ' the dot after the eighth character, a two-character extension
+    nmXd            BYTE    "FOXD       "
+    nmXdNew         BYTE    "FODIRNAMXY "
     nmEf            BYTE    "FOEF    BIN"
     nmEf2           BYTE    "FOEF2   BIN"
     nmP1            BYTE    "FOPATH1 TXT"
@@ -396,6 +401,7 @@ DAT { names }
     kanjiText       BYTE    $E5, "ANJI.TXT", 0
     nmKanjiDir      BYTE    KANJI_LEAD, "KDIR      "
     kanjiDirText    BYTE    $E5, "KDIR", 0
+    nmKanjiGone     BYTE    E5_MARK, "ANJI   TXT"           ' a deleted entry's residue: the name's bytes with $E5 where $05 would be
     nmUp            BYTE    "FOUPPER TXT"
     nmNewName       BYTE    "NEWNAME EXT"
     nmLowDir        BYTE    "LOWDIR     "
@@ -2805,6 +2811,7 @@ PRI renameGroup()
     utils.startTestGroup(@"rename()")
     renCore()
     renArchive()
+    renExtensionGap()
     renKeepsFields()
     renLastComponent()
     renNotFileName()
@@ -2817,6 +2824,7 @@ PRI renameGroup()
     renShortWriteFails()
     renMarkingFails()
     renKanji()
+    kanjiFile()
     renUpperCase()
     renAnyCase()
 
@@ -2884,6 +2892,44 @@ PRI renArchive() | bOk, renamedFile, renamedDir
         utils.evaluateSubBool(slotNamed(0, @nmArc2, ATTR_ARC), @"its attribute byte is $20, bytes 12 to 31 as they were (raw)", TRUE)
         utils.evaluateSubValue(renamedDir, @"rename() of a directory", sd.SUCCESS)
         utils.evaluateSubBool(slotNamed(1, @nmArcE, BYTE[@keepEnt + ENTRY_BYTES][DE_ATTR]), @"its attribute byte is as it was, bytes 12 to 31 as they were (raw)", TRUE)
+        allowSlot(0)
+        allowSlot(1)
+        utils.evaluateSubBool(snapOk(), @"no other sector changed (raw snapshot)", TRUE)
+        closeTest()
+    dropSub(DIR_A)
+
+PRI renExtensionGap() | bOk, renamedFile, renamedDir
+' A file whose attribute byte is $E0 (the archive bit and the two reserved bits) and a directory
+' whose attribute byte is $10, each renamed to a name with its dot after the eighth character and a
+' two-character extension, so the extension's third byte is a space the attribute byte must not
+' replace.
+'
+' @local bOk - The fixture is as planned
+' @local renamedFile - The file's rename status
+' @local renamedDir - The directory's
+
+    ifnot open(@"rename() to a name with its dot after the eighth character and a two-character extension leaves the third extension byte a space and the attribute byte as it was, for a file with reserved bits and for a directory")
+        return
+    bOk := newSub(DIR_A)
+    if bOk
+        bOk := plantShort(DIR_A, 2, @nmXf, ATTR_ARC | EF_ATTR_RESERVED, 0, 0)
+    if bOk
+        bOk := keepSlotAt(0, DIR_A, 2)
+    if bOk
+        bOk := sd.newDirectory(pathInto(@pathBuf, DIR_A, @nmXd)) == sd.SUCCESS
+    if bOk
+        bOk := locate(DIR_A, @nmXd)
+    if bOk
+        bOk := keepSlot(1, fSec, fOfs)
+    if bOk
+        bOk := snapStart(M_ALL, FALSE)
+    if fixture(bOk, 5)
+        renamedFile := sd.rename(pathInto(@pathBuf, DIR_A, @nmXf), @"FORENAM3.BI")
+        renamedDir := sd.rename(pathInto(@pathBuf, DIR_A, @nmXd), @"FODIRNAM.XY")
+        utils.evaluateSubValue(renamedFile, @"rename() of a file whose attribute byte is $E0 to FORENAM3.BI", sd.SUCCESS)
+        utils.evaluateSubBool(slotNamed(0, @nmXfNew, ATTR_ARC | EF_ATTR_RESERVED), @"the slot holds FORENAM3BI, a space in byte 10, attribute byte $E0, bytes 12 to 31 as they were (raw)", TRUE)
+        utils.evaluateSubValue(renamedDir, @"rename() of a directory to FODIRNAM.XY", sd.SUCCESS)
+        utils.evaluateSubBool(slotNamed(1, @nmXdNew, BYTE[@keepEnt + ENTRY_BYTES][DE_ATTR]), @"the slot holds FODIRNAMXY, a space in byte 10, the attribute byte it had, bytes 12 to 31 as they were (raw)", TRUE)
         allowSlot(0)
         allowSlot(1)
         utils.evaluateSubBool(snapOk(), @"no other sector changed (raw snapshot)", TRUE)
@@ -3299,6 +3345,59 @@ PRI renKanji() | bOk, renamed, deleted, made, status
         utils.evaluateSubValue(status, @"A holds one live entry stored as $05 then KDIR (raw)", sd.SUCCESS)
         closeTest()
     dropSub(DIR_A)
+
+PRI kanjiFile() | bOk, handle, written, status, bStored
+' A deleted entry's residue planted in A, the $E5 name's bytes with $E5 first. A file of the $E5
+' name is then looked for, created, found, opened, deleted and looked for again.
+'
+' @local bOk - The fixture is as planned
+' @local handle - The created file's handle
+' @local written - writeHandle()'s count
+' @local status - A step's status
+' @local bStored - The new entry's 11 name bytes are $05 then ANJI   TXT
+
+    ifnot open(@"A file named with a leading $E5 is created, found, opened and deleted by that name: its entry stores $05, and a deleted entry's residue is not matched before the create or after the delete (raw)")
+        return
+    bOk := newSub(DIR_A)
+    if bOk
+        bOk := plantShort(DIR_A, 2, @nmKanjiGone, ATTR_ARC, 0, 0)
+    if fixture(bOk, 10)
+        utils.evaluateSubValue(openStatus(pathOf(@pathBuf, DIR_A, @kanjiText)), @"openFileRead() of the $E5 name with only the residue present", sd.E_FILE_NOT_FOUND)
+        handle := sd.createFileNew(pathOf(@pathBuf, DIR_A, @kanjiText))
+        written := handle
+        status := handle
+        if handle >= 0
+            nonceBase += $0001_0000
+            utils.fillBufferWithNonce(@dataBuf, KANJI_BYTES, nonceBase)
+            written := sd.writeHandle(handle, @dataBuf, KANJI_BYTES)
+            status := sd.closeFileHandle(handle)
+        utils.evaluateSubValue(written, @"createFileNew() of the $E5 name, then writeHandle() of 100 bytes", KANJI_BYTES)
+        utils.evaluateSubValue(status, @"closeFileHandle()", sd.SUCCESS)
+        bStored := locate(DIR_A, @nmKanji)
+        if bStored
+            bStored := utils.bytesEqual(@entBuf, @nmKanji, NAME_BYTES)
+            keepSlot(0, fSec, fOfs)
+        utils.evaluateSubBool(bStored, @"A holds a live entry whose 11 name bytes are $05 then ANJI   TXT (raw)", TRUE)
+        utils.evaluateSubValue(openStatus(pathOf(@pathBuf, DIR_A, @kanjiText)), @"openFileRead() of the $E5 name finds the new file", sd.SUCCESS)
+        utils.evaluateSubValue(sd.deleteFile(pathOf(@pathBuf, DIR_A, @kanjiText)), @"deleteFile() by the $E5 name", sd.SUCCESS)
+        utils.evaluateSubBool(slotIs(0, E5_MARK), @"the entry's slot reads $E5, bytes 1 to 31 as they were (raw)", TRUE)
+        utils.evaluateSubValue(openStatus(pathOf(@pathBuf, DIR_A, @kanjiText)), @"openFileRead() of the $E5 name after the delete: the residue is not a match", sd.E_FILE_NOT_FOUND)
+        utils.evaluateSubValue(sd.deleteFile(pathOf(@pathBuf, DIR_A, @kanjiText)), @"a second deleteFile() of the $E5 name", sd.E_FILE_NOT_FOUND)
+        utils.evaluateSubValue(findIn(DIR_A, @nmKanji), @"no live entry stored as $05 then ANJI   TXT (raw)", sd.E_FILE_NOT_FOUND)
+        closeTest()
+    dropSub(DIR_A)
+
+PRI openStatus(pPath) : status | handle
+' openFileRead() of a path, the handle closed when there is one.
+'
+' @param pPath - The path
+' @returns status - SUCCESS when it opened and closed, else openFileRead()'s code
+' @local handle - The handle
+
+    handle := sd.openFileRead(pPath)
+    status := handle
+    if handle >= 0
+        status := sd.closeFileHandle(handle)
 
 PRI renUpperCase() | bOk, renamed, made, bDir
 ' A file planted in A renamed to a lower-case name; a directory made in A with one.

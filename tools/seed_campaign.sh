@@ -93,6 +93,16 @@ if [[ "$(basename "$SCRIPT_DIR")" != "tools" ]]; then
 fi
 TOOLS="$SCRIPT_DIR"
 ROOT="$(cd "$TOOLS/.." && pwd)"
+# The build id is the last commit touching the source-SHA scope (read from its one owner by
+# lib_scope.sh) and tools/. An unreadable scope prints "unknown", never a stale-looking id.
+. "$TOOLS/lib_scope.sh" || { echo "seed_campaign.sh: cannot source lib_scope.sh" >&2; exit 2; }
+_build_id() {
+    if scope_load "$ROOT"; then
+        git -C "$ROOT" log --oneline -1 -- "${SOURCE_SCOPE[@]}" tools/ 2>/dev/null || echo unknown
+    else
+        echo unknown
+    fi
+}
 MANIFEST="$TOOLS/seed_fault_expected.json"
 ROSTER="$TOOLS/run_regression.sh"
 SEED_BASE="$TOOLS/logs/seed"
@@ -701,7 +711,7 @@ else
     echo "seed campaign: DRY RUN -- nothing is built, formatted, run or recorded"
 fi
 echo "seed campaign: tree $ROOT"
-echo "seed campaign: build $(git -C "$ROOT" log --oneline -1 -- src/ diagnostic-tests/ tools/ 2>/dev/null || echo unknown)"
+echo "seed campaign: build $(_build_id)"
 echo "seed campaign: driver md5 $(_md5 "$ROOT/src/micro_sd_fat32_fs.spin2")  manifest md5 $(_md5 "$MANIFEST")"
 echo "seed campaign: plan $NPAIRS pair(s) from $NMUT mutation(s); $NSKIP pair(s) not run by design${ONLY:+; --only $ONLY}${FROM:+; --from $FROM}"
 printf '%s\n' "$PLAN" | awk 'BEGIN { FS = "\t" } $1 == "S" { print "seed campaign: not run by design: " $2 " / " $3 ": " $4 }'
@@ -742,7 +752,7 @@ fi
 if [[ "$MODE" == run ]]; then
     printf '# campaign %s  args:%s%s  build: %s  driver md5 %s  manifest md5 %s\n' "$(_utc)" \
         "${ONLY:+ --only $ONLY}" "${FROM:+ --from $FROM}" \
-        "$(git -C "$ROOT" log --oneline -1 -- src/ diagnostic-tests/ tools/ 2>/dev/null || echo unknown)" \
+        "$(_build_id)" \
         "$(_md5 "$ROOT/src/micro_sd_fat32_fs.spin2")" "$(_md5 "$MANIFEST")" >>"$RESULTS"
 fi
 

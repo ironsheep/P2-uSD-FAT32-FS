@@ -1,0 +1,519 @@
+'' =================================================================================================
+''
+''   File....... SD_capacity_check.spin2
+''   Purpose.... Does a card hold what it claims -- write unique sectors across the top tenth of the
+''               CSD's capacity, read them back, and look for sectors that carry another
+''               sector's pattern (a card whose address space wraps onto a smaller flash).
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... NOV 2026
+''   Updated.... 19 NOV 2026
+''
+'' =================================================================================================
+''
+'' DESTRUCTIVE BY DESIGN. It writes PROBES raw sectors in the top tenth of the card, with no
+'' regard for any file system there. It is for the catalog's counterfeit cards, and the card
+'' is reformatted afterwards.
+''
+'' *** $0000_0E2F IS NEVER WRITTEN. *** The CID is read first; that serial number ends the run
+'' with a refusal before any write.
+''
+'' RAW MODE ONLY: initCardOnly(), never mount(). The driver reads and writes through the
+'' public raw-sector calls at the default SPI clock.
+''
+'' THE PROBES. PROBES sectors, evenly spread from the start of the top tenth, the last one the
+'' card's final claimed sector. Each holds a pattern made from its own LBA (the LBA, its
+'' complement, then a xorshift stream seeded by the LBA), so a sector found anywhere else names
+'' the sector it was written for.
+''
+'' THE THREE LOOKS, in this order, after every probe is written:
+''   1. each probe is read back and compared byte for byte; a sector that holds another probe's
+''      pattern is a wrap, and a sector that holds nothing it should is a loss;
+''   2. LOW_COUNT fixed low sectors are read and examined the same way;
+''   3. for each probe and for each power-of-two size below the claimed capacity (from 2^16
+''      sectors), the sector the probe would land on if the card wrapped at that size is read
+''      and examined the same way.
+'' A sector "examined" is checked for carrying a probe's pattern whole, at an address other than
+'' that probe's own. Any such sector is a wrap. A wrap that is not at a power-of-two size, and
+'' one that lands outside the sectors read, is not found.
+''
+'' MACHINE LINES (built with sFormatStr; debug() digit-groups numbers)
+''
+''   CLOCK: <sysclk Hz>
+''   CARD: psn=$xxxxxxxx
+''   CAP-PLAN: claimed=<sectors> first_probe=<lba> last_probe=<lba> probes=<n>
+''   CAP-PROBE: idx=<n> lba=<n> write=<code> read=<code> match=<0|1>   one per probe
+''   CAP-ALIAS: lba=<n> carries_pattern_of=<lba>   a sector holding another probe's pattern; up to
+''                                                  ALIAS_MAX_LINES lines, the count is in CAP-SUMMARY
+''   CAP-LOW: lba=<n> read=<code> carries_pattern_of=<lba or -1>   one per low sector
+''   CAP-SUMMARY: written=<n> read=<n> held=<n> aliases=<n> alias_reads=<n> alias_read_errors=<n>
+''   CAPACITY: claimed=<sectors> verified-to=<highest LBA that held its pattern and was not found
+''             elsewhere, -1 when none> wrap=<yes|no>
+''   instrument ok | instrument BROKEN: <reason>
+''
+'' THE SELF-CHECK judges the instrument and never the card: the system clock is the one this
+'' program asks for; the probe patterns are all different; the comparator reports a planted
+'' one-byte difference at its offset and none on an exact copy; the pattern finder names the
+'' probe of an exact pattern and none for a damaged one or an empty buffer; and the counts agree
+'' (every probe is written and read once, and every read probe is held or not).
+''
+'' =================================================================================================
+
+CON
+
+    _CLKFREQ        = 320_000_000
+
+    ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL for the
+    ' external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+    SD_CS   = 20
+    SD_MOSI = 19
+    SD_MISO = 18
+    SD_SCK  = 21
+#else
+    SD_CS   = 60
+    SD_MOSI = 59
+    SD_MISO = 58
+    SD_SCK  = 61
+#endif
+
+    DEBUG_MASK      = 0
+    DEBUG_BAUD      = 2_000_000
+
+    NEVER_FORMAT_PSN = $0000_0E2F
+
+    PROBES          = 64
+    LOW_COUNT       = 8
+    ALIAS_MIN_K     = 16                                        ' smallest wrap size tried: 2^16 sectors, 32 MiB
+    ALIAS_MAX_K     = 30
+    ALIAS_MAX_LINES = 16
+
+    ' The claimed capacity must be one the arithmetic here holds: signed 32 bits, and enough sectors
+    ' for the probes to be distinct.
+    MIN_CLAIMED     = 4_096
+    MAX_CLAIMED     = $7FFF_FFFF
+
+    PATTERN_SALT    = $C0FF_EE11
+    CONTROL_LBA     = $0012_3456
+
+    KEYBUF_LEN      = 256
+
+#ifdef __SPINTOOLS__
+#define SD_INCLUDE_ALL
+#elseifdef __FLEXSPIN__
+#define SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_ALL
+#else
+#pragma exportdef SD_INCLUDE_ALL
+#endif
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    fmt   : "isp_mem_strings"
+
+DAT
+
+    keyBuf        BYTE    0[KEYBUF_LEN]
+    wbuf          BYTE    0[512]
+    rbuf          BYTE    0[512]
+    expBuf        BYTE    0[512]
+    sums          LONG    0[PROBES]
+
+    probeLba      LONG    0[PROBES]
+    probeHeld     LONG    0[PROBES]
+    probeAliased  LONG    0[PROBES]                             ' 1 when its pattern was found at another address
+
+    lowLba        LONG    0, 1, 2, 63, 64, 2_048, 8_192, 32_768
+
+    nWritten      LONG    0
+    nReadOk       LONG    0
+    nHeld         LONG    0
+    nMismatch     LONG    0
+    aliasFound    LONG    0
+    aliasReads    LONG    0
+    aliasReadErrs LONG    0
+    aliasLines    LONG    0
+
+    brokenText    LONG    0
+    brokenValue   LONG    0
+    brokenHasValue LONG   0
+    truncSeen     LONG    0
+
+
+PUB go()
+
+    emitClockLine()
+
+    if clkfreq <> _CLKFREQ
+        setBroken(@"clock is not the one this program asks for")
+    elseif not comparatorWorks()
+        setBroken(@"comparator missed a planted difference or flagged an exact copy")
+
+    if brokenText == 0
+        runCheck()
+
+    emitVerdict()
+    debug(" ")
+    debug("END_SESSION")
+
+
+PRI setBroken(p_text)
+' Record the first reason the instrument cannot be trusted.
+
+    if brokenText == 0
+        brokenText := p_text
+        brokenHasValue := FALSE
+
+
+PRI setBrokenValue(p_text, value)
+
+    if brokenText == 0
+        brokenText := p_text
+        brokenValue := value
+        brokenHasValue := TRUE
+
+
+PRI emitVerdict()
+
+    if brokenText == 0
+        debug("instrument ok")
+    elseif brokenHasValue
+        fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"instrument BROKEN: %s %d", brokenText, brokenValue)
+        emitRow()
+    else
+        fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"instrument BROKEN: %s", brokenText)
+        emitRow()
+
+    if truncSeen
+        debug("CAP-TRUNCATED: a machine line hit the cap and the line above it is incomplete")
+
+
+PRI emitRow() | lineLen
+' Print keyBuf as one machine line, and note a line that reached the buffer cap, which
+' sFormatStr cuts without saying so. The print below is the one that prints: it is never to
+' be turned into a call of this method.
+
+    lineLen := strsize(@keyBuf)
+    debug(zstr_(@keyBuf))
+    if lineLen >= KEYBUF_LEN - 1
+        truncSeen := TRUE
+
+
+PRI emitClockLine()
+
+    fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CLOCK: %d", clkfreq)
+    emitRow()
+
+
+PRI fillPattern(p_buf, lba) | state, idx
+' One sector's pattern, from its LBA: a xorshift stream seeded by the LBA, with the LBA itself
+' and its complement in the first two longs.
+
+    state := ((lba * $9E37_79B1) ^ PATTERN_SALT) | 1
+    repeat idx from 0 to 127
+        state ^= state << 13
+        state ^= state >> 17
+        state ^= state << 5
+        LONG[p_buf][idx] := state
+    LONG[p_buf][0] := lba
+    LONG[p_buf][1] := !lba
+
+
+PRI foldSector(p_buf) : sum | idx
+' A 32-bit fold of one sector, to compare sectors cheaply.
+
+    sum := 0
+    repeat idx from 0 to 127
+        sum := ((sum << 5) | (sum >> 27)) ^ LONG[p_buf][idx]
+
+
+PRI diffSector(p_buf, lba) : misCount, firstOff | idx
+' Compare one sector, byte by byte, with the pattern for its LBA.
+'
+' @returns misCount - bytes that differ
+' @returns firstOff - offset of the first one, -1 when none
+
+    fillPattern(@expBuf, lba)
+    misCount := 0
+    firstOff := -1
+    repeat idx from 0 to 511
+        if BYTE[p_buf][idx] <> BYTE[@expBuf][idx]
+            if misCount == 0
+                firstOff := idx
+            misCount++
+
+
+PRI comparatorWorks() : bWorks | misCount, firstOff
+' The comparator against known answers: an exact copy differs nowhere, and a planted change
+' of one byte, the first and the last in turn, is found once at its own offset.
+
+    fillPattern(@wbuf, CONTROL_LBA)
+    misCount, firstOff := diffSector(@wbuf, CONTROL_LBA)
+    bWorks := (misCount == 0) and (firstOff == -1)
+
+    wbuf[300] ^= $FF
+    misCount, firstOff := diffSector(@wbuf, CONTROL_LBA)
+    bWorks := bWorks and (misCount == 1) and (firstOff == 300)
+    wbuf[300] ^= $FF
+
+    wbuf[511] ^= $01
+    misCount, firstOff := diffSector(@wbuf, CONTROL_LBA)
+    bWorks := bWorks and (misCount == 1) and (firstOff == 511)
+    wbuf[511] ^= $01
+
+
+PRI probeIndex(lba) : idx | scan
+' Index of the probe whose LBA is lba, or -1.
+
+    idx := -1
+    repeat scan from 0 to PROBES - 1
+        if probeLba[scan] == lba
+            idx := scan
+            quit
+
+
+PRI patternOwner(p_buf) : ownerIdx | candidate, misCount, firstOff
+' Index of the probe whose pattern fills the sector at p_buf whole, or -1. The pattern's own
+' first two longs name the probe, and the whole sector is then compared with that probe's pattern.
+
+    ownerIdx := -1
+    candidate := LONG[p_buf][0]
+    ownerIdx := probeIndex(candidate)
+    if ownerIdx >= 0
+        if LONG[p_buf][1] <> !candidate
+            ownerIdx := -1
+        else
+            misCount, firstOff := diffSector(p_buf, candidate)
+            if misCount <> 0
+                ownerIdx := -1
+
+
+PRI finderWorks() : bWorks | ownerIdx
+' The finder against known answers, with the probe list in place: an exact pattern names its
+' probe, a pattern with one byte changed names none, and an empty buffer names none.
+
+    fillPattern(@wbuf, probeLba[5])
+    ownerIdx := patternOwner(@wbuf)
+    bWorks := (ownerIdx == 5)
+
+    wbuf[200] ^= $01
+    ownerIdx := patternOwner(@wbuf)
+    bWorks := bWorks and (ownerIdx == -1)
+
+    bytefill(@wbuf, 0, 512)
+    ownerIdx := patternOwner(@wbuf)
+    bWorks := bWorks and (ownerIdx == -1)
+
+
+PRI buildProbes(claimed) | tenth, topLba, stride, idx
+' PROBES sectors spread from the start of the top tenth, the last one the final claimed sector.
+
+    tenth := claimed / 10
+    topLba := claimed - tenth
+    stride := tenth / PROBES
+    repeat idx from 0 to PROBES - 2
+        probeLba[idx] := topLba + idx * stride
+    probeLba[PROBES - 1] := claimed - 1
+
+
+PRI probesDistinct() : bDistinct | idx, jdx
+' TRUE when every probe's pattern folds to a different value.
+
+    bDistinct := TRUE
+    repeat idx from 0 to PROBES - 1
+        fillPattern(@wbuf, probeLba[idx])
+        sums[idx] := foldSector(@wbuf)
+        if idx > 0                                                              ' a repeat to idx - 1 below zero would count down
+            repeat jdx from 0 to idx - 1
+                if sums[jdx] == sums[idx]
+                    bDistinct := FALSE
+
+
+PRI noteAlias(atLba, ownerIdx)
+' A sector at atLba carries probe ownerIdx's pattern, so the card's address space wraps.
+
+    aliasFound++
+    probeAliased[ownerIdx] := 1
+    if aliasLines < ALIAS_MAX_LINES
+        aliasLines++
+        fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"CAP-ALIAS: lba=%d carries_pattern_of=%d", atLba, probeLba[ownerIdx])
+        emitRow()
+
+
+PRI writeProbes() | idx, status
+' Write every probe, one block per command, before any is read.
+
+    repeat idx from 0 to PROBES - 1
+        fillPattern(@wbuf, probeLba[idx])
+        status := sd.writeSectorRaw(probeLba[idx], @wbuf)
+        probeHeld[idx] := status                                                ' holds the write status until the read overwrites it
+        if status == 0
+            nWritten++
+
+
+PRI readProbes() | idx, writeStatus, readStatus, misCount, firstOff, ownerIdx, bHeld
+' Read every probe back. A probe is held when its read returned and every byte matched; a sector
+' that holds another probe's pattern is noted as a wrap whatever else it shows.
+
+    repeat idx from 0 to PROBES - 1
+        writeStatus := probeHeld[idx]
+        probeHeld[idx] := 0
+        bytefill(@rbuf, 0, 512)
+        readStatus := sd.readSectorRaw(probeLba[idx], @rbuf)
+        bHeld := 0
+        if readStatus == 0
+            nReadOk++
+            misCount, firstOff := diffSector(@rbuf, probeLba[idx])
+            if misCount == 0
+                bHeld := 1
+                nHeld++
+                probeHeld[idx] := 1
+            else
+                nMismatch++
+                ownerIdx := patternOwner(@rbuf)
+                if ownerIdx >= 0
+                    noteAlias(probeLba[idx], ownerIdx)
+        fmt.sFormatStr5(@keyBuf, KEYBUF_LEN, @"CAP-PROBE: idx=%d lba=%d write=%d read=%d match=%d", ...
+            idx, probeLba[idx], writeStatus, readStatus, bHeld)
+        emitRow()
+
+
+PRI readLowSectors(claimed) | idx, lba, readStatus, ownerIdx, ownerLba
+' The fixed low sectors, examined for another probe's pattern.
+
+    repeat idx from 0 to LOW_COUNT - 1
+        lba := lowLba[idx]
+        if lba < claimed
+            bytefill(@rbuf, 0, 512)
+            readStatus := sd.readSectorRaw(lba, @rbuf)
+            ownerLba := -1
+            if readStatus == 0
+                ownerIdx := patternOwner(@rbuf)
+                if ownerIdx >= 0
+                    ownerLba := probeLba[ownerIdx]
+                    if ownerLba <> lba
+                        noteAlias(lba, ownerIdx)
+            fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"CAP-LOW: lba=%d read=%d carries_pattern_of=%d", lba, readStatus, ownerLba)
+            emitRow()
+
+
+PRI scanAliasSectors(claimed) | idx, kdx, partner, readStatus, ownerIdx
+' For each probe and each power-of-two size below the claimed capacity, read the sector the probe
+' would land on if the card wrapped at that size, and look for a probe's pattern in it.
+
+    repeat idx from 0 to PROBES - 1
+        repeat kdx from ALIAS_MIN_K to ALIAS_MAX_K
+            if (1 << kdx) < claimed
+                partner := probeLba[idx] & ((1 << kdx) - 1)
+                if partner <> probeLba[idx]
+                    bytefill(@rbuf, 0, 512)
+                    readStatus := sd.readSectorRaw(partner, @rbuf)
+                    aliasReads++
+                    if readStatus == 0
+                        ownerIdx := patternOwner(@rbuf)
+                        if ownerIdx >= 0
+                            if probeLba[ownerIdx] <> partner
+                                noteAlias(partner, ownerIdx)
+                    else
+                        aliasReadErrs++
+
+
+PRI runCheck() | sd.cid_t cid, status, psn, claimed, idx, verifiedTo, bWrap, p_wrap
+
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if status < 0
+        setBrokenValue(@"card did not initialize, status", status)
+        sd.stop()
+        return
+
+    status := sd.readCIDRaw(@cid)
+    if status <> 0
+        setBrokenValue(@"CID not read, status", status)
+        sd.stop()
+        return
+
+    psn := (cid.psn[0] << 24) | (cid.psn[1] << 16) | (cid.psn[2] << 8) | cid.psn[3]
+    fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CARD: psn=$%.8x", psn)
+    emitRow()
+
+    if psn == NEVER_FORMAT_PSN
+        setBroken(@"refused, never-format card")
+        sd.stop()
+        return
+
+    claimed := sd.cardSizeSectors()
+    if claimed < MIN_CLAIMED or claimed > MAX_CLAIMED
+        setBrokenValue(@"claimed capacity is outside what this instrument handles, sectors", claimed)
+        sd.stop()
+        return
+
+    buildProbes(claimed)
+    if not probesDistinct()
+        setBroken(@"pattern generator repeats a sector")
+        sd.stop()
+        return
+    if not finderWorks()
+        setBroken(@"pattern finder missed an exact pattern or named a damaged one")
+        sd.stop()
+        return
+
+    fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"CAP-PLAN: claimed=%d first_probe=%d last_probe=%d probes=%d", ...
+        claimed, probeLba[0], probeLba[PROBES - 1], PROBES)
+    emitRow()
+
+    writeProbes()
+    readProbes()
+    readLowSectors(claimed)
+    scanAliasSectors(claimed)
+
+    fmt.sFormatStr6(@keyBuf, KEYBUF_LEN, @"CAP-SUMMARY: written=%d read=%d held=%d aliases=%d alias_reads=%d alias_read_errors=%d", ...
+        nWritten, nReadOk, nHeld, aliasFound, aliasReads, aliasReadErrs)
+    emitRow()
+
+    verifiedTo := -1
+    repeat idx from 0 to PROBES - 1
+        if probeHeld[idx] == 1 and probeAliased[idx] == 0
+            if probeLba[idx] > verifiedTo
+                verifiedTo := probeLba[idx]
+
+    bWrap := aliasFound > 0
+    p_wrap := @"no"
+    if bWrap
+        p_wrap := @"yes"
+    fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"CAPACITY: claimed=%d verified-to=%d wrap=%s", claimed, verifiedTo, p_wrap)
+    emitRow()
+
+    ' The self-check on what the run did.
+    if nHeld + nMismatch <> nReadOk
+        setBroken(@"probes held and not held do not add up to probes read")
+    if nReadOk > PROBES or nWritten > PROBES
+        setBroken(@"more probes written or read than there are probes")
+
+    sd.stop()
+
+
+CON { license }
+{{
+ -------------------------------------------------------------------------------------------------
+  MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify, merge,
+  publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
+  to whom the Software is furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or
+  substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+  PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+  FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+  OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  DEALINGS IN THE SOFTWARE.
+ -------------------------------------------------------------------------------------------------
+}}

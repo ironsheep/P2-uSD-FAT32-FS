@@ -198,6 +198,13 @@ extDirName      BYTE    "EXTDIR", 0              ' Test 36: subdirectory driven 
 extWitName      BYTE    "EXTWIT.TMP", 0          ' Test 36: boundary-witness create (all three attempts)
 fillEntryName   BYTE    "ZZFILLER   ", 0         ' Test 36: 11-byte 8.3 name field for synthetic fill entries
 
+' The legends of the write-stall detail line. They sit in DAT because one debug() record is
+' limited in length, and the whole line in the statement is longer than that limit.
+stallLegendResp BYTE    " ($0B CRC reject, $05 accepted, $FF none) cmd25_stop=", 0
+stallLegendStop BYTE    " (0=none, 1=$FD token, 2=CMD12) stop_case=", 0
+stallLegendCase BYTE    " (1=R1 on the grid, 2=held busy, 3=not confirmed) last_cmd13_error=", 0
+stallLegendErr  BYTE    " (R1 high byte, status low byte; 0 = none)", 0
+
 ' Buffers
 writeBuffer     BYTE    0[BUFFER_SIZE]
 readBuffer      BYTE    0[BUFFER_SIZE]
@@ -289,10 +296,7 @@ PRI runSuiteBody() | status
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     utils.startTest(@"unmount() and stop() return SUCCESS")
     utils.setCheckCountPerTest(2)
-    if status == sd.E_NOT_MOUNTED
-        debug("   no driver session to end: the worker is not running")
-        status := sd.SUCCESS
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)    ' E_NOT_MOUNTED here is a failure: the worker was already stopped
     utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
@@ -1015,11 +1019,10 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' follows is required - a read injection fires only on a cache MISS - and the
     ' arming is TF_STICKY because the driver's own retry recovers a one-shot.
     '
-    ' NOT COVERED HERE: the E_BAD_CHAIN metadata-region write guard. Reaching it means
-    ' forging a FAT entry to point at cluster 0 or 1, which needs the file's cluster
-    ' number, and the public API exposes no way to learn it. The guard is a
-    ' correct-by-construction backstop that must never fire in a passing run; its
-    ' reporting is proven by inspection, not by injection.
+    ' NOT COVERED HERE: the E_BAD_CHAIN metadata-region write guard. It is reached by
+    ' setTestForceWriteSector(), which replaces the sector a new file's first write
+    ' allocated with one below the data region, and SD_RT_guard_limb_tests drives it that
+    ' way, with a paired control that leaves the hook disarmed. This suite does not.
 
     ' Test 23: the control. Both clean stops - a full read and a genuine end of file -
     ' must report SUCCESS, or a test that looks for an error afterward proves nothing.
@@ -1328,6 +1331,33 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' HF_DIRTY survives the failed flush, so an unimpeded retry lands the data.
     status := sd.syncHandle(handle)
     utils.evaluateSubValue(status, @"retry syncHandle succeeds -- the data was retained", 0)
+    utils.showSubTestResults()
+    sd.closeFileHandle(handle)
+
+    ' Test 32b: the same contract through sync(), the call that flushes every open write
+    ' handle and then the FSInfo sector. sync() reaches the handle's flush through
+    ' do_sync_all(), which keeps going after a failure and returns the FIRST one, so a
+    ' dirty handle whose data write the card refuses must come back from sync() as that
+    ' write's own code, never SUCCESS, and the handle must stay dirty for a later sync().
+    utils.startTest(@"A failed sync() reports the error and retains the data")
+    utils.setCheckCountPerTest(4)
+    sd.clearTestErrors()
+    sd.clearFlushError()
+    sd.changeDirectory(@rootPath)
+    sd.deleteFile(@injFile)
+    handle := sd.createFileNew(@injFile)
+    utils.evaluateSubBool(handle >= 0, @"file created", true)
+    sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE/2) ' Dirty the handle buffer -- THIS is what sync() must land
+    sd.setTestFailWriteAfter(1)                         ' The flush's data write is the next writeSector
+    status := sd.sync()
+    errCount := sd.getTestErrorCount()
+    sd.clearTestErrors()
+
+    utils.evaluateSubBool(errCount > 0, @"sync() injection actually fired", true)
+    utils.evaluateSubValue(status, @"sync() reports the rejected data write", sd.E_WRITE_REJECTED)
+    ' HF_DIRTY survives the failed flush, so an unimpeded retry lands the data.
+    status := sd.sync()
+    utils.evaluateSubValue(status, @"retry sync() succeeds -- the data was retained", sd.SUCCESS)
     utils.showSubTestResults()
     sd.closeFileHandle(handle)
 
@@ -1846,7 +1876,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     if stallWriteStatus >= 0
         debug("  [write-stall] HOOK DID NOT FIRE OR WRITE REPORTED SUCCESS: writeSectorsRaw returned ", sdec_(stallWriteStatus), " (expected negative)")
     debug[utils.CH_DETAIL]("  [write-stall] writeSectorsRaw status=", sdec_(stallWriteStatus), " sectors_written=", sdec_(stallWritten), " cmd25_fail_path=", sdec_(stallFailPath), " (0=none, 3=no dresp, 4=rejected, 5=busy, 6=busy after stop, 7=CMD13 error, 10=expired+refused, 11=expired+STORED, 12=expired+no dresp, 13=expired+SCK short)")
-    debug[utils.CH_DETAIL]("  [write-stall] expired block's data response=", uhex_byte_(stallDresp), " ($0B CRC reject, $05 accepted, $FF none) cmd25_stop=", sdec_(stallStop), " (0=none, 1=$FD token, 2=CMD12) stop_case=", sdec_(stallStopCase), " (1=R1 on the grid, 2=held busy, 3=not confirmed) last_cmd13_error=", uhex_word_(stallCmd13Err), " (R1 high byte, status low byte; 0 = none)")
+    debug[utils.CH_DETAIL]("  [write-stall] expired block's data response=", uhex_byte_(stallDresp), zstr_(@stallLegendResp), sdec_(stallStop), zstr_(@stallLegendStop), sdec_(stallStopCase), zstr_(@stallLegendCase), uhex_word_(stallCmd13Err), zstr_(@stallLegendErr))
     utils.evaluateSubValue(stallWritten, @"armed: zero sectors counted as written", 0)
 
     ' LIMB 3 -- THE FALSIFIER. The card's own verdict on the expired block, as the driver

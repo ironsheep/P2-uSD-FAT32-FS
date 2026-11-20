@@ -38,6 +38,7 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
          "$ROOT"/src/regression-tests/SD_RT_*.spin2 \
          "$ROOT"/src/regression-tests/apparatus/RT_apparatus_*.spin2 \
          "$ROOT"/src/regression-tests/pending/*_pending.spin2 \
+         "$ROOT"/src/regression-tests/TestCard/*.spin2 \
          "$ROOT"/src/EXAMPLES/*.spin2 \
          "$ROOT"/src/UTILS/*.spin2 \
          "$ROOT"/src/DEMO/*.spin2; do
@@ -54,6 +55,9 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     # and there is no other sign they exist.
     [[ "$f" == *__pre.spin2 ]] && continue
     d="$(dirname "$f")"; b="$(basename "$f")"
+    # Report by repo-relative path: two files share a basename (diagnostic-tests/ and src/UTILS/
+    # both carry SD_card_identify.spin2), and a basename sent a reader to the healthy one.
+    relpath="${f#"$ROOT"/}"
     rel() { python3 -c "import os;print(os.path.relpath('$1','$d'))"; }
     out="$(cd "$d" && $TMO pnut-ts -d $CACHE \
             -I "$(rel "$ROOT/src")/" -I "$(rel "$ROOT/src/UTILS")/" \
@@ -77,7 +81,7 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     # cacheless build ALSO fails the failure is reported normally. The signature is specific
     # enough to be safe -- it names an object image, which no source error does.
     if [[ -n "$CACHE" ]] && grep -q "Invalid object image found" <<<"$out"; then
-        printf 'CACHE %s -- stale object image, retrying without the cache\n' "$b"
+        printf 'CACHE %s -- stale object image, retrying without the cache\n' "$relpath"
         out="$(cd "$d" && $TMO pnut-ts -d \
                 -I "$(rel "$ROOT/src")/" -I "$(rel "$ROOT/src/UTILS")/" \
                 -I "$(rel "$ROOT/src/DEMO")/" -I "$(rel "$ROOT/src/regression-tests")/" \
@@ -88,8 +92,8 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     fi
 
     if [[ $rc -ne 0 ]] || ! grep -q "Wrote " <<<"$out"; then
-        fail=$((fail+1)); failed+="  $b"$'\n'
-        printf 'FAIL  %s\n' "$b"
+        fail=$((fail+1)); failed+="  $relpath"$'\n'
+        printf 'FAIL  %s\n' "$relpath"
         grep -E ":[0-9]+:error:" <<<"$out" | head -2 | sed 's/^/        /'
         [[ $rc -ne 0 ]] && grep -qv ":[0-9]+:error:" <<<"$out" && printf '        (exit %d)\n' "$rc"
     else

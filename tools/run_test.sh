@@ -16,7 +16,8 @@
 #   0  - Passed: END_SESSION reached, the log was read, and it carries no failure marker
 #   1  - Compilation failed
 #   2  - The binary never reached the P2
-#   3  - Timeout expired (END_SESSION not found in time)
+#   3  - Timeout expired (END_SESSION not found in time). A silence stop (see below) is the same
+#        outcome reached sooner: the run was not going to finish, so it is reported as a timeout.
 #   4  - Ran to completion with no failure marker, but pnut-term-ts exited non-zero
 #   5  - Ran to completion and did NOT pass: failure markers in the log, or the log unreadable
 #   64 - Usage or installation error (nothing was compiled or downloaded)
@@ -27,6 +28,16 @@
 # The verdict -- the marker scan, the hang classification, the completion evidence and the
 # exit code -- is computed by the functions in lib_verdict.sh, so that check_runner_verdicts.sh
 # can feed canned logs through exactly the logic this script uses.
+#
+# While the run is in flight a monitor watches the headless log, and does two things:
+#   - BATON BEAT: every RT_BEAT_SECS (default 60) it beats the baton (lib_baton.sh) when BATON_FILE
+#     is exported, so a long run does not look like a dead bench. No-op without BATON_FILE.
+#   - SILENCE BUDGET: -t is a TOTAL ceiling, so only a suite that has already stopped can spend
+#     it; the failure mode is silence. If the log grows by no byte for --silence N seconds
+#     (default 120; 0 turns it off) the monitor stops pnut-term-ts and the run is reported
+#     exactly as a -t expiry is (exit 3, hang signature from the log). The budget is not armed
+#     while no log exists for this run (still downloading), and the first output after the log
+#     appears gets an extra 60 s of download grace.
 #
 # Requirements:
 #   - Test source MUST output END_SESSION via debug() when complete
@@ -61,10 +72,17 @@ fi
 
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+# The baton heartbeat, shared with run_regression.sh. Without it the run is merely silent on
+# the baton (the state before this existed), so say so and go on rather than refuse.
+if ! . "$SCRIPT_DIR/lib_baton.sh"; then
+    echo -e "${YELLOW}  WARNING: cannot source $SCRIPT_DIR/lib_baton.sh -- this run will emit NO baton heartbeats${NC}"
+    baton_beat() { return 0; }
+fi
+
 # --- Functions ---
 
 usage() {
-    echo "Usage: $0 <test-file> [-t timeout] [--external] [--stack-report]"
+    echo "Usage: $0 <test-file> [-t timeout] [--silence N] [--external] [--stack-report]"
     echo ""
     echo "Examples:"
     echo "  $0 ../src/regression-tests/SD_RT_mount_tests.spin2"
@@ -74,6 +92,9 @@ usage() {
     echo "Arguments:"
     echo "  test-file  - Path to .spin2 test file (relative to tools/)"
     echo "  -t <sec>   - Timeout in seconds (default: 60)"
+    echo "  --silence <sec> - Stop the run when the log has grown by no byte for <sec> seconds"
+    echo "               (default: 120; 0 = off). Reported as a timeout (exit 3). A baton beat"
+    echo "               is also sent every RT_BEAT_SECS (default 60) when BATON_FILE is set."
     echo "  --external - Compile with -D SD_PINS_EXTERNAL (external SD header, base pin 16)"
     echo "               Default (no flag): P2 Edge onboard SD slot."
     echo "  -D <sym>   - Pass -D <sym> through to pnut-ts (repeatable)"
@@ -117,6 +138,7 @@ TEST_FILE="$1"
 shift
 
 TIMEOUT_SECS="60"
+SILENCE_SECS="120"
 PIN_DEFINE_FLAG=""
 # DEFAULT "auto" -- the decision is derived from the installed
 # compiler's version, not hard-coded here. See the CACHE_FLAGS block below.
@@ -134,6 +156,14 @@ while [[ $# -gt 0 ]]; do
                 usage
             fi
             TIMEOUT_SECS="$2"
+            shift 2
+            ;;
+        --silence)
+            if [[ -z "${2:-}" || ! "$2" =~ ^[0-9]+$ ]]; then
+                echo -e "${RED}Error: --silence requires a number of seconds (0 = off)${NC}"
+                usage
+            fi
+            SILENCE_SECS="$2"
             shift 2
             ;;
         --external)
@@ -382,8 +412,92 @@ RUN_START=$(date +%s)
 if [[ -n "$EXTRA_TERM_FLAGS" ]]; then
     echo "  Term flags: ${EXTRA_TERM_FLAGS# }"
 fi
+
+# THE IN-FLIGHT MONITOR (header: baton beat + silence budget). It runs beside pnut-term-ts,
+# which stays in the FOREGROUND so its stdin, signals and output are exactly what they were.
+# It watches the newest headless log written for THIS run (mtime at or after BEFORE_TIME,
+# the same selection the log copy below uses), by SIZE: a log that has grown is a run that
+# is speaking. Bash 3.2 clean: no $BASHPID, no associative arrays.
+RT_BEAT_SECS="${RT_BEAT_SECS:-60}"
+RT_DOWNLOAD_GRACE_SECS="${RT_DOWNLOAD_GRACE_SECS:-60}"
+SILENCE_FLAG="$(mktemp "${TMPDIR:-/tmp}/run_test_silence.XXXXXX")"
+: > "$SILENCE_FLAG"
+
+_mtime() {   # _mtime <file>
+    if [[ "$(uname)" == "Darwin" ]]; then stat -f %m "$1" 2>/dev/null; else stat -c %Y "$1" 2>/dev/null; fi
+}
+
+_run_log_now() {   # the newest headless log of THIS run, or nothing
+    local f t
+    for f in $(ls -t ./logs/headless_*.log 2>/dev/null); do
+        t="$(_mtime "$f")"
+        if [[ -n "$t" && "$t" -ge "$BEFORE_TIME" ]]; then echo "$f"; return 0; fi
+    done
+    return 0
+}
+
+_run_monitor() {   # _run_monitor <pnut-term-ts parent pid>
+    local parent="$1" me log size prev_size=-1 now last_change last_beat grew=0 allowance p silent
+    me="$(sh -c 'echo $PPID')"
+    last_change="$(date +%s)"; last_beat="$last_change"
+    while kill -0 "$parent" 2>/dev/null; do
+        sleep 2 >/dev/null 2>&1
+        now="$(date +%s)"
+        log="$(_run_log_now)"
+        size=""
+        if [[ -n "$log" ]]; then
+            size="$(LC_ALL=C wc -c < "$log" 2>/dev/null | tr -d ' ')"
+            if [[ "$prev_size" -lt 0 ]]; then
+                prev_size="$size"; last_change="$now"           # first sight: the clock starts here
+            elif [[ "$size" != "$prev_size" ]]; then
+                prev_size="$size"; last_change="$now"; grew=1   # the run is speaking
+            fi
+        fi
+        if (( now - last_beat >= RT_BEAT_SECS )); then
+            baton_beat "run_test: ${BASENAME} $(( now - RUN_START ))s in, log ${size:-not yet written} bytes, last output $(( now - last_change ))s ago"
+            last_beat="$now"
+        fi
+        # armed only once a log exists for this run; before that, -t is the only ceiling
+        if [[ "$SILENCE_SECS" -gt 0 && -n "$log" ]]; then
+            allowance="$SILENCE_SECS"
+            [[ "$grew" -eq 0 ]] && allowance=$(( SILENCE_SECS + RT_DOWNLOAD_GRACE_SECS ))
+            silent=$(( now - last_change ))
+            if (( silent >= allowance )); then
+                echo "silence ${silent}s limit ${allowance}s log ${log} ${size} bytes" > "$SILENCE_FLAG"
+                echo ""
+                echo -e "${RED}=== SILENCE WATCHDOG: the log has not grown for ${silent}s (limit ${allowance}s) -- stopping pnut-term-ts ===${NC}"
+                echo -e "${RED}    Reported as a timeout (exit 3), as a -t expiry is; the hang signature below is read from the log.${NC}"
+                for p in $(pgrep -P "$parent" -f pnut-term-ts 2>/dev/null); do
+                    [[ "$p" != "$me" ]] && kill -TERM "$p" 2>/dev/null
+                done
+                sleep 5 >/dev/null 2>&1
+                for p in $(pgrep -P "$parent" -f pnut-term-ts 2>/dev/null); do
+                    [[ "$p" != "$me" ]] && kill -KILL "$p" 2>/dev/null
+                done
+                return 0
+            fi
+        fi
+    done
+}
+
+_run_monitor $$ &
+MONITOR_PID=$!
+trap 'kill "$MONITOR_PID" 2>/dev/null; rm -f "$SILENCE_FLAG"' EXIT
+
 pnut-term-ts --headless -r "$BIN_FILE" --end-marker --timeout "$TIMEOUT_SECS" $EXTRA_TERM_FLAGS
 PNUT_EXIT_CODE=$?
+
+# Stop the monitor before anything else: a background process holding this script's stdout
+# would keep a caller's $(...) waiting after the script has exited.
+kill "$MONITOR_PID" 2>/dev/null
+wait "$MONITOR_PID" 2>/dev/null
+SILENCE_STOPPED=false
+if [[ -s "$SILENCE_FLAG" && $PNUT_EXIT_CODE -ne 0 ]]; then
+    # killed by the monitor: its own exit status (143/137) says nothing, the outcome is a timeout
+    SILENCE_STOPPED=true
+    PNUT_EXIT_CODE=124
+fi
+rm -f "$SILENCE_FLAG"
 RUN_END=$(date +%s)
 RUN_ELAPSED=$((RUN_END - RUN_START))
 
@@ -445,7 +559,11 @@ case $PNUT_EXIT_CODE in
         fi
         ;;
     124)
-        echo -e "${RED}=== TEST FAILED (Timeout after ${TIMEOUT_SECS}s) [${RUN_ELAPSED}s elapsed] ===${NC}"
+        if [[ "$SILENCE_STOPPED" == true ]]; then
+            echo -e "${RED}=== TEST FAILED (Silent: the log did not grow within the ${SILENCE_SECS}s silence budget) [${RUN_ELAPSED}s elapsed] ===${NC}"
+        else
+            echo -e "${RED}=== TEST FAILED (Timeout after ${TIMEOUT_SECS}s) [${RUN_ELAPSED}s elapsed] ===${NC}"
+        fi
         ;;
     *)
         echo -e "${RED}=== TEST FAILED (Exit code: $PNUT_EXIT_CODE) [${RUN_ELAPSED}s elapsed] ===${NC}"

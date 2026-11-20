@@ -68,9 +68,12 @@ README_SUITES=$(grep -oE '\*\*Grand Total \([0-9]+ suites\)\*\*' \
 # auditDamageTest() (a check whose failure is damage; it records through auditRunTest()), and
 # each prints [PASS] or [FAIL] and counts toward "Structural checks: N pass". Match call sites
 # only -- `auditRunTest(@"...")`, `auditDamageTest(@"...")` -- so the PRI definitions and the
-# call inside auditDamageTest() are not counted. A check reached only on a refused volume is
-# counted too, so a clean card's transcript may show fewer.
-AUDIT_CHECKS=$(grep -cE '(auditRunTest|auditDamageTest)\(@' src/UTILS/isp_fsck_utility.spin2 2>/dev/null)
+# call inside auditDamageTest() are not counted. The guide shows what a CLEAN volume prints,
+# so a site whose result argument is the literal `false` is not counted: it can only print
+# [FAIL] (a refused volume, or the failing alternative of a check another site passes), so
+# a clean volume never reaches it and it never adds to "N pass".
+AUDIT_CHECKS=$(grep -E '(auditRunTest|auditDamageTest)\(@' src/UTILS/isp_fsck_utility.spin2 2>/dev/null \
+    | grep -cvE ',[[:space:]]*false\)')
 
 # Suites enumerated in the release workflow.
 WORKFLOW_SUITES=$(grep -c 'regression-tests/SD_RT_' .github/workflows/release.yml 2>/dev/null)

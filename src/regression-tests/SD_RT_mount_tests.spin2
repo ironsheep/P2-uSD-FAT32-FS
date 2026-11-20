@@ -727,6 +727,12 @@ PRI runTests() | result, pLabel, freeSpace, handle, vbrSec, sckIn, sckZ, misoZ, 
     utils.startTestGroup(@"SPI ceiling probe finds no clean rate")
     spiCeilingFallback()
 
+    ' ----------------------------------
+    ' TEST GROUP: What the init's data-CRC probe leaves for mount()
+    ' ----------------------------------
+    utils.startTestGroup(@"Init-Time Probe CRC")
+    probeCrcMismatchMount()
+
 #ifdef SD_INCLUDE_STACK_CHECK
     utils.note(@" ")
     utils.noteValues2(@"* Worker cog stack: %u of %u longs used", sd.reportStackDepth(), sd.STACK_SIZE)
@@ -2312,6 +2318,69 @@ PRI spiCeilingFallback() | status, restoreStatus, errCount, hp, expectHz, freqNo
     utils.evaluateSubValue(rateRestored, @"and runs at the rate the suite ran at before the test", rateBefore)
     utils.evaluateSubBool((warnRestored & sd.CW_SPI_UNVALIDATED) == 0, @"and cardWarnings() no longer carries CW_SPI_UNVALIDATED", true)
     utils.showSubTestResults()
+
+PRI probeCrcMismatchMount() | status, errCount, cardIdx, crcExpect
+' The probe that reads sector 0 during the card's init, probeDataCrc(), must not leave its buffer
+' cached as a valid sector 0 when its CRC check finds a genuine mismatch. do_mount() invalidates
+' the cache tags before the init and reads the MBR after it, so anything the probe leaves tagged
+' is served to that read without the card being touched.
+'
+' The arming happens BEFORE mount(): the probe runs inside initCard(), which runs inside mount(),
+' so the genuine-mismatch arm is unreachable from a hook armed the ordinary way. The hook
+' destroys the probe's own sector-0 image as well as its CRC, so a copy wrongly left in the cache
+' shows up as do_mount() reading zeros where the MBR should be and refusing the card with
+' E_NOT_FAT32. That code is the discriminator, and it holds on both card classes. No raw read can
+' see the tag: readSectorRaw() drops it first, which is why this is a test of mount() reading
+' what the init left.
+'
+' The same mount is then judged by its result. On a card whose data CRC is real it succeeds:
+' sector 0 was re-read from the card. On a card that sends a dummy CRC the forced non-placeholder
+' mismatch also suppresses the arm that would have recorded the dummy CRC, so the re-read is
+' checked against a CRC the card does not compute and fails for a second, unrelated reason; only
+' the first test holds there. The card table, not the driver, says which card this is. Entered
+' mounted; left mounted.
+'
+' @local status - The forced mount's status
+' @local errCount - Forced probe mismatches the driver counted (the proof that the arm ran)
+' @local cardIdx - The card's entry in the card table
+' @local crcExpect - What the card table says about the card's data CRC
+
+    cardIdx := cards.CARD_UNKNOWN
+    utils.initGuard(@cidBuf_guard)
+    status := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    if utils.requireSetup(status == sd.SUCCESS, @"SETUP: read the CID raw for the probe CRC group")
+        cardIdx := cards.findCard(@cidBuf)
+    crcExpect := cards.dataCrc(cardIdx)
+    utils.noteValues2(@"   card: %s; data CRC real: %s", cards.cardName(cardIdx), cards.expectText(crcExpect))
+
+    utils.startTest(@"Probe CRC mismatch does not leave sector 0 cached")
+    utils.setCheckCountPerTest(2)
+    sd.unmount()
+    sd.clearTestErrors()                                ' also disarms the one-shot flags, so it comes before the arming
+    sd.setTestForceProbeCrcMismatch(TRUE)
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    errCount := sd.getTestErrorCount()
+    utils.noteValues2(@"  remount status=%d forced probe mismatches counted=%u", status, errCount)
+    ' The arm ran: a probe that found no start token skips itself and passes everything below.
+    utils.evaluateSubValue(errCount, @"the probe's mismatch arm was forced exactly once", 1)
+    utils.evaluateSubBool(status <> sd.E_NOT_FAT32, @"the probe's zeroed buffer was not served as the MBR", true)
+    utils.showSubTestResults()
+
+    utils.startTest(@"On a card with a real data CRC, that mount succeeds: sector 0 was re-read from the card")
+    utils.setCheckCountPerTest(1)
+    if crcExpect == cards.DATA_CRC_REAL
+        utils.evaluateSingleValue(status, @"mount() after the forced probe mismatch", sd.SUCCESS)
+    elseif crcExpect == cards.DATA_CRC_DUMMY
+        utils.recordNotRun(@"the card table lists this card's data CRC as a dummy, under which the re-read cannot pass")
+    else
+        utils.recordNotRun(@"the card table does not know this card's data CRC")
+
+    ' Restore a mounted filesystem for the groups that follow
+    sd.clearTestErrors()
+    if status <> sd.SUCCESS
+        sd.unmount()
+        sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
 
 PRI stageFsInfoChange() : bStaged | handle, bWritten, bClosed, bDeleted
 ' With a volume mounted, take a cluster and give it back: create a file, write one sector to it,

@@ -40,7 +40,9 @@
 ''      the bad-cluster mark or past the last cluster at its first, a middle or its last cell; a
 ''      self-loop, a link back to the first cluster and a cycle entered after two links; a file
 ''      entry with a size whose first cluster is 1, past the volume or 2^31 and above; an empty
-''      directory whose cluster links to each of those or to itself, and a directory entry naming
+''      directory whose cluster links to each of those or to itself, a directory with no $00 slot
+''      and no live entry whose cluster links to itself (the emptiness walk's own refusal, rather
+''      than a walk with no end), and a directory entry naming
 ''      any of them or cluster 0. An empty file owns no chain: deleting one whose entry names
 ''      another file's chain, or a cluster the volume does not have, frees nothing and is not
 ''      refused. Each end mark from $0FFF_FFF8 to $0FFF_FFFE ends a chain the delete frees;
@@ -655,6 +657,9 @@ PRI refusalGroup() | idx
         entryCase(FIX_BADENT, badEntSec, badEntOfs, map.ATTR_ARCHIVE, $8000_0002, clusBytes, sd.E_BAD_CHAIN, sd.ROOT_CLUSTER, sd.ROOT_CLUSTER)
         utils.showSubTestResults()
 
+    if begin(@"deleteFile() of a directory whose only cluster links to itself and whose slots hold no terminator and no live entry returns E_BAD_CHAIN from the emptiness walk instead of walking forever, and nothing on the card changes (raw)", 5, readyMisc(), 0)
+        cyclicWalkCase()
+
     if begin(@"deleteFile() refuses an empty directory whose cluster links to 0, 1, the bad-cluster mark, past the last cluster or itself: E_BAD_CHAIN, nothing changed; with the link put back the delete frees the cluster in both FATs (raw)", 18, readyMisc(), 0)
         dirCases()
 
@@ -927,6 +932,88 @@ PRI dirCases() | idx, value, status, syncStatus, bSnap, bClean, bFree, cellOne, 
     utils.evaluateSubBool(bFree, @"the directory's cell is free in FAT1 and FAT2 and its entry reads $E5 (raw)", TRUE)
     utils.evaluateSubBool(bClean, @"nothing else changed but the cell's FAT sectors, the entry's sector and FSInfo (raw)", TRUE)
     utils.showSubTestResults()
+
+PRI cyclicWalkCase() | found, status, bPlant, bSnap, delStatus, syncStatus, bClean, bLive, bBack
+' The empty directory's cluster given no terminator: every slot after "." and ".." is a deleted
+' entry, so the emptiness walk meets neither a $00 slot nor a live child and must cross the
+' cluster's end. Its cell is then planted to link to itself, so the walk can end only by the hop
+' bound. deleteFile() must return E_BAD_CHAIN with nothing changed; then the cell and the slots
+' are put back. Five sub-checks.
+'
+' @local found - The cell as found
+' @local status - Its read's status
+' @local bPlant - The slots and the cell were planted
+' @local bSnap - The before-state was read
+' @local delStatus - deleteFile()'s status
+' @local syncStatus - sync()'s status
+' @local bClean - Nothing on the card changed
+' @local bLive - The directory's entry is still a live entry
+' @local bBack - The cell and the slots are as they were
+
+    found, status := map.fatCell(0, dirClus)
+    bPlant := status == sd.SUCCESS
+    if bPlant
+        bPlant := fillDirDeleted(dirClus)
+    if bPlant
+        bPlant := setCell(0, dirClus, (found & NIBBLE_MASK) | dirClus)
+    bSnap := FALSE
+    if bPlant
+        bSnap := takeSnap(dirClus, dirClus, dirEntSec)
+    delStatus := sd.E_INVALID_PARAM
+    bClean := FALSE
+    bLive := FALSE
+    if bSnap
+        sd.setTestInvalidateCaches()
+        delStatus := sd.deleteFile(fixPath(FIX_DIR))
+        syncStatus := sd.sync()
+        if syncStatus == sd.SUCCESS                         ' its own if: Spin2's AND evaluates both sides, so the snapshot would be read after a failed sync()
+            bClean := snapClean(-1, -1)
+        if map.readEntry(dirEntSec, dirEntOfs, @entBuf) == sd.SUCCESS
+            bLive := BYTE[@entBuf][0] <> map.NAME_DELETED
+    if delStatus == sd.SUCCESS
+        bFixMisc := FALSE
+    bBack := status == sd.SUCCESS
+    if bBack
+        bBack := setCell(0, dirClus, found)
+    if bBack                                                ' its own if: Spin2's AND evaluates both sides, so the slots would be cleared with the cell still planted
+        bBack := wipeDir(dirClus)
+    ifnot bBack
+        bDamage := TRUE
+    utils.evaluateSubBool(bPlant AND bSnap, @"SETUP: the slots filled with deleted entries, the cell planted to link to itself and the before-state read (raw)", TRUE)
+    utils.evaluateSubValue(delStatus, @"deleteFile() returns E_BAD_CHAIN", sd.E_BAD_CHAIN)
+    utils.evaluateSubBool(bClean, @"sync() returns SUCCESS and nothing on the card changed: both FATs' sectors of the cell, the root, FSInfo, the directory's entry and each FAT's first sector outside FAT[1] (raw)", TRUE)
+    utils.evaluateSubBool(bLive, @"the directory's entry is still a live entry (raw)", TRUE)
+    utils.evaluateSubBool(bBack, @"the cell put back in FAT1 and the slots cleared again (raw)", TRUE)
+    if NOT bPlant OR delStatus <> sd.E_BAD_CHAIN OR NOT bClean
+        utils.noteValue(@"  cyclic walk case: deleteFile() %d", delStatus)
+    utils.showSubTestResults()
+
+PRI fillDirDeleted(clus) : bOk | secIdx, ofs, sector
+' Make a directory's first cluster hold no $00 slot: every slot after "." and ".." gets $E5 in its
+' first byte and zeros after it. A raw write drops the driver's caches of the sector it writes.
+'
+' @param clus - The directory's first cluster
+' @returns bOk - TRUE when every sector was written
+' @local secIdx - A sector of the cluster
+' @local ofs - A slot of it
+' @local sector - Its absolute sector
+
+    bOk := map.isDataCluster(clus) AND clus <> rootClus
+    repeat secIdx from 0 to spc - 1
+        ifnot bOk
+            quit
+        sector := map.clusterSector(clus) + secIdx
+        if secIdx == 0
+            bOk := readSec(sector, @wrBuf)
+        else
+            bytefill(@wrBuf, 0, SECTOR_BYTES)
+        if bOk
+            repeat ofs from 0 to LAST_SLOT_OFS step ENTRY_BYTES
+                if secIdx == 0 AND ofs < DOTS_BYTES
+                    next
+                bytefill(@wrBuf + ofs, 0, ENTRY_BYTES)
+                BYTE[@wrBuf + ofs] := map.NAME_DELETED
+            bOk := writeSec(sector, @wrBuf)
 
 PRI sharedChainCase() | len, status, nextClus, nextStatus, delStatus, cellOne, cellTwo, statusOne, statusTwo
 ' The empty file's entry planted to name the two-cluster file's first cluster with a size of 0: the

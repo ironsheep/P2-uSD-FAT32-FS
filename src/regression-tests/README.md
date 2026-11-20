@@ -202,8 +202,8 @@ cd tools/
 ./run_test.sh ../src/regression-tests/SD_RT_defrag_tests.spin2 -t 120
 
 # Format and fsck tests (WARNING: erase the card!)
-./run_test.sh ../src/regression-tests/SD_RT_format_tests.spin2 -t 150
-./run_test.sh ../src/regression-tests/SD_RT_fsck_tests.spin2 -t 200
+./run_test.sh ../src/regression-tests/SD_RT_format_tests.spin2 -t 240
+./run_test.sh ../src/regression-tests/SD_RT_fsck_tests.spin2 -t 240
 ```
 
 **Note:** Format and fsck tests will **erase all data** on the card. The `-t` flag sets timeout in seconds (default 60).

@@ -6,7 +6,29 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... AUG 2026
-''   Updated.... 23 SEP 2026
+''   Updated.... 19 NOV 2026
+''
+'' =================================================================================================
+''
+'' MACHINE LINES THE CATALOG GENERATOR READS
+''
+''   CLOCK: <sysclk Hz>          first line of a card's census
+''   REG-<NAME>: $xx $xx ...     raw register or sector bytes, decoded on the desk, never here:
+''                               CID, CSD, SCR, OCR, SDSTAT-LO, SDSTAT-HI, MBR-P1, MBR-SIG,
+''                               VBR-0, VBR-1, VBR-2
+''   REG-CRC7: cid=<0|1> csd=<0|1>   1 when the register's own CRC7 matches the bytes read
+''   CARD-DRV: sectors=<n> max_hz=<n> read_to_ms=<n> erase_sectors=<n>   the driver's values
+''   MBR-READ: status=<code>     sector 0 read status
+''   VBR-READ: lba=<n> status=<code>   boot record read, only for a type $0B / $0C partition 1
+''   instrument ok | instrument BROKEN: <reason>   the self-check, the last line before END_SESSION
+''
+'' The self-check proves the instrument and never judges the card: the system clock is the one
+'' this program asks for, no machine line reached the buffer cap, and the CRC7 routine
+'' reproduces the CMD0 and CMD8 check values. A card whose register CRC7 is wrong is reported
+'' in REG-CRC7 as data.
+''
+'' The one-shot build (-D CENSUS_ONESHOT) is the form that ends: it prints the verdict, then
+'' END_SESSION. The continuous build prints the verdict after every card and never ends.
 ''
 '' =================================================================================================
 ''
@@ -138,6 +160,20 @@ CON
     CSD_PERM_WP_BIT = $20
     CSD_TMP_WP_BIT  = $10
 
+    ' Boot records, read at default speed before any timed read. The partition table's first
+    ' entry is 16 bytes at $1BE; its type byte is offset 4 and its first sector offset 8.
+    MBR_P1_OFFSET   = $1BE
+    MBR_P1_BYTES    = 16
+    MBR_SIG_OFFSET  = $1FE
+    PART_TYPE_FAT32_CHS = $0B
+    PART_TYPE_FAT32_LBA = $0C
+    VBR_DUMP_BYTES  = 96                                        ' through the FAT32 file system type string at $52..$59
+    VBR_DUMP_ROW    = 32
+
+    ' CRC7 check values: the check byte of CMD0 (arg 0) and CMD8 (arg $1AA) is the CRC7 << 1 | 1.
+    CRC7_CMD0_VALUE = $4A
+    CRC7_CMD8_VALUE = $43
+
 ' Census needs registers (CID/CSD/SCR/SD Status), raw sectors, CMD6 high speed,
 ' and the debug getters (getLastInitProbe, CRC counters).
 #ifdef __SPINTOOLS__
@@ -160,6 +196,10 @@ DAT
     sdst_buf      BYTE    0[64]
     csd_buf       BYTE    0[16]
     read_buf      BYTE    0[LARGE_BYTES]
+    ocr_buf       BYTE    0[4]
+    cmd0_vec      BYTE    $40, 0, 0, 0, 0
+    cmd8_vec      BYTE    $48, 0, 0, $01, $AA
+    truncSeen     LONG    0                                     ' set when a machine line reached the buffer cap
 
     ' Per-range timings, us. Index 0 = A, 1 = B, 2 = C.
     smallUs       LONG    0[3]
@@ -188,12 +228,14 @@ PUB go() | status, nCards, tries, noInitSaid
 '' to use for a one-shot or departing card where nobody should be waiting on a prompt.
 
 #ifdef CENSUS_ONESHOT
+    emitClockLine()
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     if status < 0
         debug("CENSUS: initCardOnly() failed: ", sdec_(status), " -- card not readable")
         emitProbeOnly(status)
     else
         runCensus()
+    emitVerdict()
     sd.stop()
     waitms(300)
     debug("END_SESSION")
@@ -238,7 +280,9 @@ PUB go() | status, nCards, tries, noInitSaid
         nCards++
         debug(" ")
         debug("---- card ", udec_(nCards), " ----")
+        emitClockLine()
         runCensus()
+        emitVerdict()
 
         ' ---- release the bus BEFORE inviting a swap -------------------------------------
         ' stop() first so the worker cog is not driving CS/SCK/MOSI while the card is
@@ -287,6 +331,7 @@ PRI emitRow() | lineLen
     lineLen := strsize(@keyBuf)
     debug(zstr_(@keyBuf))                                                       ' NOT emitRow() -- see below
     if lineLen >= KEYBUF_LEN - 1
+        truncSeen := TRUE
         debug("CENSUS-TRUNCATED: a machine line hit the ", udec_(KEYBUF_LEN), "-byte cap -- THE ROW ABOVE IS INCOMPLETE AND MUST NOT BE HARVESTED")
 
 
@@ -306,6 +351,98 @@ PRI emitRegHex(p_label, p_bytes, byteCnt) | nLen, idx
     repeat idx from 0 to byteCnt - 1
         nLen += fmt.sFormatStr1(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" $%.2x", BYTE[p_bytes][idx])
     emitRow()
+
+
+PRI emitClockLine() | nLen
+' The system clock this census ran at, as the first line of a card's census.
+
+    nLen := fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CLOCK: %d", clkfreq)
+    emitRow()
+
+
+PRI crc7(p_bytes, byteCnt) : crc | idx, bitIdx, feedback
+' CRC7 (polynomial x^7 + x^3 + 1) over byteCnt bytes, most significant bit first.
+
+    crc := 0
+    repeat idx from 0 to byteCnt - 1
+        repeat bitIdx from 7 to 0
+            feedback := ((crc >> 6) & 1) ^ ((BYTE[p_bytes][idx] >> bitIdx) & 1)
+            crc := (crc << 1) & $7F
+            if feedback
+                crc ^= $09
+
+
+PRI emitOcrAndCrc7(ocrValue, p_cid, p_csd, csdRead) | cidMatch, csdMatch
+' OCR as raw bytes, then whether the CID and CSD each carry a CRC7 that matches their first
+' 15 bytes. The CRC7 is the top seven bits of byte 15. The CSD is judged only when it was read.
+
+    ocr_buf[0] := ocrValue >> 24
+    ocr_buf[1] := ocrValue >> 16
+    ocr_buf[2] := ocrValue >> 8
+    ocr_buf[3] := ocrValue
+    emitRegHex(@"OCR", @ocr_buf, 4)
+
+    cidMatch := (crc7(p_cid, 15) == BYTE[p_cid][15] >> 1) ? 1 : 0
+    csdMatch := -1
+    if csdRead
+        csdMatch := (crc7(p_csd, 15) == BYTE[p_csd][15] >> 1) ? 1 : 0
+    fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"REG-CRC7: cid=%d csd=%d", cidMatch, csdMatch)
+    emitRow()
+
+
+PRI emitDriverValues() | nLen
+' The values the driver kept from the card's CSD at init, beside the raw CSD, so the desk can
+' check its own decode against them.
+
+    nLen := fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"CARD-DRV: sectors=%d max_hz=%d read_to_ms=%d erase_sectors=%d", ...
+        sd.cardSizeSectors(), sd.getCardMaxSpeed(), sd.getReadTimeout(), sd.eraseBlockSectors())
+    emitRow()
+
+
+PRI emitBootRecords() | readStatus, partType, partLba, idx
+' Sector 0 and, for a FAT32 first partition, its boot record, as raw bytes. Read at default speed,
+' before the timed reads, and only read: the census never mounts.
+
+    readStatus := sd.readSectorRaw(0, @read_buf)
+    fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"MBR-READ: status=%d", readStatus)
+    emitRow()
+    if readStatus <> 0
+        return
+
+    emitRegHex(@"MBR-P1", @read_buf + MBR_P1_OFFSET, MBR_P1_BYTES)
+    emitRegHex(@"MBR-SIG", @read_buf + MBR_SIG_OFFSET, 2)
+
+    partType := read_buf[MBR_P1_OFFSET + 4]
+    partLba  := LONG[@read_buf + MBR_P1_OFFSET + 8]
+    if partType <> PART_TYPE_FAT32_CHS and partType <> PART_TYPE_FAT32_LBA
+        return
+
+    readStatus := sd.readSectorRaw(partLba, @read_buf)
+    fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"VBR-READ: lba=%d status=%d", partLba, readStatus)
+    emitRow()
+    if readStatus <> 0
+        return
+
+    repeat idx from 0 to VBR_DUMP_BYTES / VBR_DUMP_ROW - 1
+        fmt.sFormatStr1(@pnmKey, 8, @"VBR-%d", idx)
+        emitRegHex(@pnmKey, @read_buf + idx * VBR_DUMP_ROW, VBR_DUMP_ROW)
+
+
+PRI emitVerdict() | p_reason
+' The one self-check line. It judges the instrument and never the card.
+
+    p_reason := 0
+    if clkfreq <> _CLKFREQ
+        p_reason := @"clock is not the one this program asks for"
+    elseif crc7(@cmd0_vec, 5) <> CRC7_CMD0_VALUE or crc7(@cmd8_vec, 5) <> CRC7_CMD8_VALUE
+        p_reason := @"CRC7 routine does not reproduce the CMD0 and CMD8 check values"
+    elseif truncSeen
+        p_reason := @"a machine line reached the buffer cap"
+
+    if p_reason == 0
+        debug("instrument ok")
+    else
+        debug("instrument BROKEN: ", zstr_(p_reason))
 
 
 PRI emitProbeOnly(status) | probe, nLen
@@ -352,6 +489,9 @@ PRI runCensus() | sd.cid_t cid, sd.scr_t scr, probe, ocr, sizeMB, psn, mdtYear, 
     if sdstOk == sd.SUCCESS
         emitRegHex(@"SDSTAT-LO", @sdst_buf, 32)
         emitRegHex(@"SDSTAT-HI", @sdst_buf + 32, 32)
+    emitOcrAndCrc7(ocr, @cid, @csd_buf, csdOk == sd.SUCCESS)
+    emitDriverValues()
+    emitBootRecords()
 
     ' ---- 3. write protect -- never checked on any card ---------------------------------------
     ' A candidate ROOT CAUSE for $0000_0E2F, whose writes "cannot land anyway".

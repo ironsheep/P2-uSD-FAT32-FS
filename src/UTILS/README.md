@@ -11,7 +11,7 @@ Standalone utility programs for card formatting, characterization, performance t
 | Utility | Purpose | Destructive? |
 |---------|---------|:------------:|
 | **SD_format_card.spin2** | FAT32 card formatter (standalone) | Yes |
-| **SD_card_identify.spin2** | Two-line card identification | No |
+| **SD_card_identify.spin2** | Four-line card identification | No |
 | **SD_card_characterize.spin2** | Card register reader | No |
 | **SD_performance_benchmark.spin2** | Throughput measurement | Yes* |
 | **SD_FAT32_audit.spin2** | Deep filesystem scan, read-only (same engine as fsck) | No |
@@ -23,10 +23,7 @@ Standalone utility programs for card formatting, characterization, performance t
 
 ## Building and Running Utilities
 
-### Prerequisites
-
-- **pnut-ts** and **pnut-term-ts** - See detailed installation instructions for **[macOS](https://github.com/ironsheep/P2-vscode-langserv-extension/blob/main/TASKS-User-macOS.md#installing-pnut-term-ts-on-macos)**, **[Windows](https://github.com/ironsheep/P2-vscode-langserv-extension/blob/main/TASKS-User-win.md#installing-pnut-term-ts-on-windows)**, and **[Linux/RPi](https://github.com/ironsheep/P2-vscode-langserv-extension/blob/main/TASKS-User-RPi.md#installing-pnut-term-ts-on-rpilinux)**
-- Parallax Propeller 2 (P2 Edge or P2 board with microSD add-on) connected via USB
+See [Prerequisites](../../README.md#prerequisites) for toolchain and hardware requirements.
 
 ### Compile and Run
 
@@ -334,7 +331,7 @@ the canonical, capture-stamped transcript for this utility.
 ```
 UTILS/
 ├── SD_format_card.spin2            # FAT32 card formatter
-├── SD_card_identify.spin2          # Two-line card identification
+├── SD_card_identify.spin2          # Four-line card identification
 ├── SD_card_characterize.spin2      # Card register reader
 ├── SD_performance_benchmark.spin2  # Throughput measurement
 ├── SD_FAT32_audit.spin2            # Filesystem validator
@@ -352,7 +349,7 @@ UTILS/
 
 From the `tools/` directory:
 
-1. **Identify** - Quick two-line card summary
+1. **Identify** - Quick four-line card summary
    ```bash
    ./run_test.sh ../src/UTILS/SD_card_identify.spin2
    ```

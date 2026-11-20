@@ -488,7 +488,7 @@ def main():
     # property this file guards is unchanged: there is one place a command frame is
     # assembled, and the byte it carries comes from calcCommandCRC.
     frame_builders = [
-        "sp_transfer(crc_byte,8)",
+        "sp_transfer_8(crc_byte)",
         "sp_transfer_8(calcCommandCRC(cmd_num, arg))"]
     for builder in frame_builders:
         check("frame builder shifts out a routed CRC: %s" % builder.split("(")[0],
@@ -500,7 +500,7 @@ def main():
         "crcByte := calcCommandCRC(op, arg)",
         "response := cmdWithCRC(op, parm, calcCommandCRC(op, parm))",
         "resp := cmdWithCRC(CMD16, SECTOR_SIZE, calcCommandCRC(CMD16, SECTOR_SIZE) ^ CRC7_ONE_BIT_ERROR)",
-        "sp_transfer_8(calcCommandCRC(cmd_num, arg))"])
+        "idx &= sp_transfer_8(calcCommandCRC(cmd_num, arg))"])
     check("exactly the known call sites compute a command CRC",
           calls == expected_calls, "found %d calls: %s" % (len(calls), calls))
 
@@ -554,7 +554,7 @@ def main():
           "response := cmdWithCRC(op, parm, calcCommandCRC(op, parm))" in source)
     check("there is exactly ONE general frame builder",
           len(re.findall(r"^PRI cmdWithCRC\(", source, re.M)) == 1 and
-          strip_comments(source).count("sp_transfer(crc_byte,8)") == 1)
+          strip_comments(source).count("sp_transfer_8(crc_byte)") == 1)
     crc_byte_sites = sorted(line.strip() for line in strip_comments(source).splitlines()
                             if re.search(r"(?<![A-Za-z_])crc_byte(?![A-Za-z0-9_])", line))
     # The INTENT is that crc_byte cannot leak: it is the frame builder's parameter
@@ -564,7 +564,7 @@ def main():
     check("crc_byte exists only as the one frame builder's parameter",
           len(crc_byte_sites) == 2
           and re.match(r"^PRI cmdWithCRC\(op, parm, crc_byte\)\s*:", crc_byte_sites[0])
-          and crc_byte_sites[1] == "sp_transfer(crc_byte,8)",
+          and re.fullmatch(r"(\w+\s*&?=\s*)?sp_transfer_8\(crc_byte\)", crc_byte_sites[1]),
           "crc_byte at: %s" % crc_byte_sites)
     check("the register path computes its own CRC rather than taking one",
           "PRI fetchDataRegisterOnce(cmd_num, arg, p_buf, byte_count)" in source and

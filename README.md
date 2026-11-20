@@ -39,7 +39,11 @@ This project provides a robust, high-performance SD card driver for the P2 micro
 | **[Driver Tutorial](DOCs/SD-CARD-DRIVER-TUTORIAL.md)** | Complete guide with practical examples — start here |
 | **[Driver Theory of Operations](DOCs/SD-CARD-DRIVER-THEORY.md)** | Architecture, handle system, SPI engine, and internals |
 | **[Error Handling Guide](DOCs/ERROR-HANDLING-GUIDE.md)** | Detecting and responding to every error the driver reports |
+| **[Conditional Compilation Guide](DOCs/CONDITIONAL-COMPILATION-GUIDE.md)** | Feature flags and what each one adds |
 | **[Migration Guide v1.7.0](DOCs/MIGRATION-GUIDE-v1.7.0.md)** | Moving from v1.6.x |
+| **[Migration Guide v1.2.0](DOCs/MIGRATION-GUIDE-v1.2.0.md)** | Moving from v1.0/v1.1 error-code patterns |
+| **[SPI Phase-Margin API](DOCs/SPI-PHASE-MARGIN-API.md)** | Diagnostic timing knobs for unfamiliar boards and sockets |
+| **[Changelog](CHANGELOG.md)** | Release history |
 | **[Driver Evolution v1.6.0–v1.7.0](DOCs/DRIVER-EVOLUTION-v1.6.0-to-v1.7.0.md)** | Technical account of the defects fixed across three releases, and why the obvious guards missed them |
 | **[Case Study: The Card That Would Not Start](DOCs/Research/SD-CARD-WEDGE-CASE-STUDY.md)** | Full root-cause study of cards wedged by boot-time traffic on shared pins — evidence, the theories that were wrong, and the one-command fix |
 | **[Case Study: What a Socket Costs](DOCs/Research/SD-SOCKET-TIMING-CASE-STUDY.md)** | How two microSD sockets on one board were measured against each other — the read and write phase maps that came out of it, and the driver defaults they changed |
@@ -51,6 +55,12 @@ This project provides a robust, high-performance SD card driver for the P2 micro
 | **[Regression Testing](src/regression-tests/README.md)** | Test infrastructure, 635 tests across 30 suites (as of v1.8.0) |
 | **[Example Programs](src/EXAMPLES/README.md)** | Compilable examples: read/write, data logger, directory walk, multi-cog |
 | **[Demo Shell](src/DEMO/README.md)** | Full-featured terminal shell with card formatting, filesystem repair, file management, and benchmarking |
+
+## Prerequisites
+
+### Toolchain
+
+- **pnut-ts** and **pnut-term-ts** — Command-line Spin2 compiler and terminal. See detailed install instructions for **[macOS](https://github.com/ironsheep/P2-vscode-langserv-extension/blob/main/TASKS-User-macOS.md#installing-pnut-term-ts-on-macos)**, **[Windows](https://github.com/ironsheep/P2-vscode-langserv-extension/blob/main/TASKS-User-win.md#installing-pnut-term-ts-on-windows)**, and **[Linux/RPi](https://github.com/ironsheep/P2-vscode-langserv-extension/blob/main/TASKS-User-RPi.md#installing-pnut-term-ts-on-rpilinux)**
 
 ## Hardware Requirements
 
@@ -137,7 +147,7 @@ P2-uSD-FAT32-FS/
 │   ├── isp_stack_check.spin2       # Stack usage diagnostic
 │   ├── UTILS/                      # Standalone utility programs
 │   │   ├── SD_format_card.spin2           # FAT32 card formatter
-│   │   ├── SD_card_identify.spin2         # Two-line card identification
+│   │   ├── SD_card_identify.spin2         # Four-line card identification
 │   │   ├── SD_card_characterize.spin2     # Card register reader (CID/CSD/SCR)
 │   │   ├── SD_performance_benchmark.spin2 # Read/write throughput bench
 │   │   ├── SD_FAT32_audit.spin2           # Filesystem validator (read-only)
