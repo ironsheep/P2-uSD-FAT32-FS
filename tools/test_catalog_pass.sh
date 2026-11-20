@@ -48,7 +48,9 @@ for f in catalog_pass.sh catalog_generate.py catalog_expect.json lib_verdict.sh 
     cp "$REAL_ROOT/tools/$f" "$T/$f" || { echo "cannot copy $f"; exit 1; }
 done
 cp "$REAL_ROOT/DOCs/cards/CARD-STATE.md" "$REAL_ROOT/DOCs/cards/CARD-STATE-NOTES.md" "$P/DOCs/cards/"
-chmod +x "$T/catalog_pass.sh" "$T/sheet_md5_table.sh"
+cp "$REAL_ROOT/tools/lib_baton.sh" "$T/lib_baton.sh" || { echo "cannot copy lib_baton.sh"; exit 1; }
+cp "$REAL_ROOT/tools/run_test.sh" "$T/run_test_real.sh" || { echo "cannot copy run_test.sh"; exit 1; }   # the real one, for the build-pin cases
+chmod +x "$T/catalog_pass.sh" "$T/sheet_md5_table.sh" "$T/run_test_real.sh"
 cp "$REAL_ROOT/.claude/baton-flip.conf" "$P/.claude/baton-flip.conf"   # the one scope declaration, never a copy of its value
 printf '*.bin\nlogs/\n' > "$P/.gitignore"
 for k in src/UTILS/SD_card_identify src/UTILS/SD_format_card src/regression-tests/SD_RT_crc_validation_tests \
@@ -60,30 +62,37 @@ for k in src/UTILS/SD_card_identify src/UTILS/SD_format_card src/regression-test
     echo "' placeholder for $k" > "$P/$k.spin2"
 done
 
-# stub compile_one.sh: the binary's content names the program and its defines, so an md5 is stable and per-program
-cat > "$T/compile_one.sh" <<'EOF'
-#!/bin/bash
-defs=""
-while [ "$1" = "-D" ]; do defs="$defs $2"; shift 2; done
-src="$1"
-[ -f "$src" ] || exit 4
-printf 'BIN %s%s\n' "$(basename "$src" .spin2)" "$defs" > "${src%.spin2}.bin"
-exit 0
-EOF
-chmod +x "$T/compile_one.sh"
+# No compile_one.sh is made: the runner must not call it (it needs bash 4). A call would fail the build and every case.
 
-# stub run_test.sh: pops the scripted outcome for the program it is asked to run
+# stub run_test.sh: the binary's content names the program and its defines, so an md5 is stable and per-program.
+#   --build-only   writes the binary, prints "BUILD-ONLY: <path> md5=<hex>", exits 0 (not counted as a run)
+#   --expect-md5   compares the binary it builds with the hash, and exits 2 with a REFUSED line, before the "download",
+#                  when they differ; STUB_DRIFT=<program> makes that program's build differ from the build-only one
+# Otherwise it pops the scripted outcome for the program it is asked to run.
 cat > "$T/run_test.sh" <<'EOF'
 #!/bin/bash
 SD="$(cd "$(dirname "$0")" && pwd)"
 src="$1"; shift
 base="$(basename "$src" .spin2)"
-defs=""
+defs=""; bo=0; want=""
 while [ $# -gt 0 ]; do
-    case "$1" in -t) shift 2 ;; -D) defs="$defs $2"; shift 2 ;; *) shift ;; esac
+    case "$1" in -t) shift 2 ;; -D) defs="$defs $2"; shift 2 ;; --build-only) bo=1; shift ;; --expect-md5) want="$2"; shift 2 ;; *) shift ;; esac
 done
+drift=""
+[ "$bo" -eq 1 ] || { [ "${STUB_DRIFT:-}" != "$base" ] || drift=" drifted"; }
+printf 'BIN %s%s%s\n' "$base" "$defs" "$drift" > "${src%.spin2}.bin"
+have="$(md5sum "${src%.spin2}.bin" | cut -c1-32)"
+if [ "$bo" -eq 1 ]; then
+    echo "BUILD-ONLY: ${src%.spin2}.bin md5=$have"
+    exit 0
+fi
 n=$(cat "$STUB/count" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$STUB/count"
 echo "$base$defs" >> "$STUB/calls.txt"
+echo "$base$defs --expect-md5 ${want:-NONE}" >> "$STUB/args.txt"
+if [ -n "$want" ] && [ "$want" != "$have" ]; then
+    printf '\033[0;31m=== REFUSED: built binary md5 %s is not the expected %s -- nothing was downloaded ===\033[0m\n' "$have" "$want"
+    exit 2
+fi
 q="$STUB/q/$base"
 if [ -s "$q" ]; then
     line="$(head -1 "$q")"; tail -n +2 "$q" > "$q.t"; mv "$q.t" "$q"
@@ -92,7 +101,6 @@ else
 fi
 set -- $line
 code="$1"; logname="$2"
-printf 'BIN %s%s\n' "$base" "$defs" > "${src%.spin2}.bin"
 mkdir -p "$SD/logs"
 if [ "$logname" != none ]; then
     cp "$STUB/fixtures/$logname" "$SD/logs/${base}_stub$n.log"
@@ -102,14 +110,22 @@ exit "$code"
 EOF
 chmod +x "$T/run_test.sh"
 
-for tool in pnut-ts pnut-term-ts; do
-    cat > "$W/bin/$tool" <<'EOF'
+# stub pnut-ts: --version, or a compile whose last argument is the .spin2: writes the .bin beside it, named by the program
+cat > "$W/bin/pnut-ts" <<'EOF'
 #!/bin/sh
 [ "$1" = "--version" ] && { echo "${PNUT_STUB_VERSION:-PNut-TS: v1.55.12}"; exit 0; }
+for last; do :; done
+case "$last" in *.spin2) printf 'STUBBIN %s\n' "$(basename "$last" .spin2)" > "${last%.spin2}.bin" ;; esac
 exit 0
 EOF
-    chmod +x "$W/bin/$tool"
-done
+# stub pnut-term-ts: --version, or a download that is only logged
+cat > "$W/bin/pnut-term-ts" <<'EOF'
+#!/bin/sh
+[ "$1" = "--version" ] && { echo "${PNUT_STUB_VERSION:-PNut-TS: v1.55.12}"; exit 0; }
+echo "term $*" >> "$STUB/term_calls.txt"
+exit 0
+EOF
+chmod +x "$W/bin/pnut-ts" "$W/bin/pnut-term-ts"
 export PATH="$W/bin:$PATH"
 export STUB
 
@@ -122,17 +138,19 @@ git -C "$P" init -q . && git -C "$P" add -A >/dev/null 2>&1 && \
 TABLE_OUT="$("$T/catalog_pass.sh" --write-md5-table 2>&1)"; TABLE_RC=$?
 expect_eq "--write-md5-table exits 0" "$TABLE_RC" 0
 expect_has "--write-md5-table names the source and pnut-ts" "$TABLE_OUT" "pnut-ts v1.55.12"
-expect_has "table header carries the source sha" "$(head -1 "$T/catalog_md5_expected.md")" "source-sha=$(git -C "$P" log --format=%h -1)"
+expect_has "table header carries the FULL source sha" "$(head -1 "$T/catalog_md5_expected.md")" "source-sha=$(git -C "$P" log --format=%H -1) "
+expect_eq "the full sha is 40 hex digits" "$(head -1 "$T/catalog_md5_expected.md" | sed -n 's/^<!-- catalog-md5-table source-sha=\([0-9a-f]*\) .*/\1/p' | tr -d '\n' | wc -c | tr -d ' ')" 40
 expect_eq "table holds the 11 binaries" "$(grep -c '^| `\.\./' "$T/catalog_md5_expected.md")" 11
 expect_has "the census is in the table under its define" "$(cat "$T/catalog_md5_expected.md")" "SD_card_census.bin"
-expect_eq "census md5 is the -D CENSUS_ONESHOT build" \
+expect_eq "census md5 is the -D CENSUS_ONESHOT -D SD_DBG_HSPEED build" \
     "$(grep 'SD_card_census.bin' "$T/catalog_md5_expected.md" | sed 's/.*| `\([0-9a-f]*\)` |$/\1/')" \
-    "$(printf 'BIN SD_card_census CENSUS_ONESHOT\n' | md5sum | cut -c1-32)"
+    "$(printf 'BIN SD_card_census CENSUS_ONESHOT SD_DBG_HSPEED\n' | md5sum | cut -c1-32)"
 expect_eq "--list-binaries lists 11" "$("$T/catalog_pass.sh" --list-binaries | wc -l | tr -d ' ')" 11
 
 # --- scenario plumbing ------------------------------------------------------------------------
 reset() {
-    rm -rf "$STUB/q" "$STUB/default" "$STUB/calls.txt" "$STUB/count" "$T/logs" "$P/tools/logs"
+    rm -rf "$STUB/q" "$STUB/default" "$STUB/calls.txt" "$STUB/args.txt" "$STUB/term_calls.txt" "$STUB/count" "$T/logs" "$P/tools/logs"
+    unset STUB_DRIFT
     mkdir -p "$STUB/q" "$STUB/default"
     # a healthy card: violet by default
     printf '0 ident_violet.log\n' > "$STUB/default/SD_card_identify"
@@ -157,6 +175,13 @@ run --dry-run '$00000F14'
 expect_eq "dry run violet exits 0" "$RC" 0
 expect_has "dry run names violet" "$OUTTXT" "Gigastone \"Camera Plus\" 64GB SDXC"
 expect_has "dry run lists the census with its define" "$OUTTXT" "-D CENSUS_ONESHOT"
+expect_has "dry run lists the census with the trace define" "$OUTTXT" "-D SD_DBG_HSPEED"
+expect_has "dry run says every step passes --expect-md5" "$OUTTXT" "--expect-md5"
+for spelling in '$0000_0F14' 0x00000F14 0xf14 0X0000_0f14 f14 '$f14'; do
+    run --dry-run "$spelling"
+    expect_eq "PSN spelling $spelling is accepted" "$RC" 0
+    expect_has "PSN spelling $spelling names the violet card" "$OUTTXT" "Gigastone \"Camera Plus\" 64GB SDXC"
+done
 expect_has "dry run takes the mount timeout from the roster" "$OUTTXT" "SD_RT_mount_tests.spin2 -t 600"
 expect_has "dry run skips the capacity check for a genuine card" "$OUTTXT" "6b  SKIPPED: not a counterfeit"
 expect_has "dry run says nothing was executed" "$OUTTXT" "DRY RUN: nothing was executed"
@@ -242,9 +267,13 @@ reset
 run '$00000F14'
 expect_eq "happy path exits 0" "$RC" 0
 expect_eq "happy path order" "$(calls)" \
-    "SD_card_identify SD_format_card SD_RT_crc_validation_tests SD_RT_register_tests SD_RT_multiblock_tests SD_RT_raw_sector_tests SD_RT_mount_tests SD_card_census CENSUS_ONESHOT SD_hs_load_arm SD_format_card SD_RT_error_injection_tests SD_card_identify "
+    "SD_card_identify SD_format_card SD_RT_crc_validation_tests SD_RT_register_tests SD_RT_multiblock_tests SD_RT_raw_sector_tests SD_RT_mount_tests SD_card_census CENSUS_ONESHOT SD_DBG_HSPEED SD_hs_load_arm SD_format_card SD_RT_error_injection_tests SD_card_identify "
 D="$T/logs/catalog/00000F14"
-expect_eq "happy path: census built with the define" "$(grep -c '^SD_card_census CENSUS_ONESHOT$' "$STUB/calls.txt")" 1
+expect_eq "happy path: census built with both defines" "$(grep -c '^SD_card_census CENSUS_ONESHOT SD_DBG_HSPEED$' "$STUB/calls.txt")" 1
+expect_eq "happy path: every step passed --expect-md5 with a hash" "$(grep -c -- '--expect-md5 [0-9a-f]\{32\}$' "$STUB/args.txt")" "$(grep -c . "$STUB/args.txt")"
+expect_lacks "happy path: no step ran without an expected md5" "$(cat "$STUB/args.txt")" "NONE"
+expect_has "happy path: the census step carries its hash" "$(grep '^SD_card_census' "$STUB/args.txt")" "--expect-md5 $(printf 'BIN SD_card_census CENSUS_ONESHOT SD_DBG_HSPEED\n' | md5sum | cut -c1-32)"
+expect_has "happy path: the run log ends with one CANARY count and one PREMISE-INVALID count" "$(tail -3 "$D/run.log")" "CANARY lines: 0; PREMISE-INVALID: 0"
 expect_eq "happy path: no canary" "$(cat "$D/CANARY" | wc -l | tr -d ' ')" 0
 expect_eq "happy path: steps.tsv has a row per step run (1,2,3a-e,4,5,6,7) and the skipped 6b" \
     "$(grep -c . "$D/steps.tsv")" 14
@@ -254,7 +283,7 @@ expect_has "build.txt records the source sha" "$(cat "$D/build.txt")" "source_sh
 expect_eq "md5.tsv has the 11 binaries" "$(grep -c . "$D/md5.tsv")" 12
 # a reformat followed the load arm (always): the second format call is after SD_hs_load_arm
 seq_str="$(tr '\n' ' ' < "$STUB/calls.txt")"
-expect_lacks "happy path: no reformat after a green run except the one the load arm forces" "${seq_str%SD_hs_load_arm*}" "SD_card_census CENSUS_ONESHOT SD_format_card"
+expect_lacks "happy path: no reformat after a green run except the one the load arm forces" "${seq_str%SD_hs_load_arm*}" "SD_card_census CENSUS_ONESHOT SD_DBG_HSPEED SD_format_card"
 
 # --- a red suite triggers a reformat and the run continues -------------------------------------
 reset
@@ -262,7 +291,7 @@ queue SD_RT_register_tests "5 suite_fail.log"
 run '$00000F14'
 expect_eq "a red suite does not stop the visit" "$RC" 0
 expect_eq "red suite: reformat before the next writing step, run goes on" "$(calls)" \
-    "SD_card_identify SD_format_card SD_RT_crc_validation_tests SD_RT_register_tests SD_format_card SD_RT_multiblock_tests SD_RT_raw_sector_tests SD_RT_mount_tests SD_card_census CENSUS_ONESHOT SD_hs_load_arm SD_format_card SD_RT_error_injection_tests SD_card_identify "
+    "SD_card_identify SD_format_card SD_RT_crc_validation_tests SD_RT_register_tests SD_format_card SD_RT_multiblock_tests SD_RT_raw_sector_tests SD_RT_mount_tests SD_card_census CENSUS_ONESHOT SD_DBG_HSPEED SD_hs_load_arm SD_format_card SD_RT_error_injection_tests SD_card_identify "
 expect_has "red suite: a CANARY names the failed test" "$(canary 00000F14)" "step 3b: FAIL in test(s) #4"
 queue SD_RT_error_injection_tests "4 suite_pass.log"
 # exit 4 (terminal anomaly) is a canary too
@@ -300,7 +329,7 @@ queue SD_RT_error_injection_tests "5 suite_fail.log"
 run '$000001F4'
 expect_eq "counterfeit exits 0" "$RC" 0
 expect_eq "counterfeit: no load arm, capacity check and reformats in place" "$(calls)" \
-    "SD_card_identify SD_format_card SD_RT_crc_validation_tests SD_format_card SD_RT_register_tests SD_RT_multiblock_tests SD_RT_raw_sector_tests SD_RT_mount_tests SD_card_census CENSUS_ONESHOT SD_RT_error_injection_tests SD_format_card SD_capacity_check SD_format_card SD_card_identify "
+    "SD_card_identify SD_format_card SD_RT_crc_validation_tests SD_format_card SD_RT_register_tests SD_RT_multiblock_tests SD_RT_raw_sector_tests SD_RT_mount_tests SD_card_census CENSUS_ONESHOT SD_DBG_HSPEED SD_RT_error_injection_tests SD_format_card SD_capacity_check SD_format_card SD_card_identify "
 D="$T/logs/catalog/000001F4"
 expect_has "dummy-CRC: crc_validation failure is premise-invalid" "$(cat "$D/PREMISE-INVALID" 2>/dev/null)" "step 3a"
 expect_lacks "dummy-CRC: and not a canary" "$(canary 000001F4)" "step 3a: FAIL"
@@ -331,7 +360,7 @@ queue SD_RT_mount_tests "3 suite_hang.log"
 run '$00000F14'
 expect_eq "a hang with an answering card goes on" "$RC" 0
 expect_eq "hang: identify, reformat, then the rest" "$(calls)" \
-    "SD_card_identify SD_format_card SD_RT_crc_validation_tests SD_RT_register_tests SD_RT_multiblock_tests SD_RT_raw_sector_tests SD_RT_mount_tests SD_card_identify SD_format_card SD_card_census CENSUS_ONESHOT SD_hs_load_arm SD_format_card SD_RT_error_injection_tests SD_card_identify "
+    "SD_card_identify SD_format_card SD_RT_crc_validation_tests SD_RT_register_tests SD_RT_multiblock_tests SD_RT_raw_sector_tests SD_RT_mount_tests SD_card_identify SD_format_card SD_card_census CENSUS_ONESHOT SD_DBG_HSPEED SD_hs_load_arm SD_format_card SD_RT_error_injection_tests SD_card_identify "
 expect_has "hang is a CANARY" "$(canary 00000F14)" "exit 3"
 
 reset
@@ -368,6 +397,96 @@ reset
 run '$00000F14'
 run '$00000F14'
 expect_eq "the earlier seating was kept" "$(ls "$T/logs/catalog/_superseded" | grep -c '^00000F14-')" 1
+
+# --- build pinning: the binary that is downloaded is the one the table names ----------------------------------------
+reset
+run '$00000F14'
+D="$T/logs/catalog/00000F14"
+expect_has "the pre-flight build is run_test.sh --build-only" "$(cat "$D/build-census.txt")" "BUILD-ONLY: "
+expect_eq "no compile_one.sh was needed (bash 3.2 has no associative arrays)" "$([ -e "$T/compile_one.sh" ] && echo present || echo absent)" absent
+
+reset
+STUB_DRIFT=SD_RT_mount_tests run '$00000F14'
+expect_eq "a step whose own build is not the table's stops the visit with 30" "$RC" 30
+expect_has "the refusal is recorded as a binary md5 mismatch" "$(canary 00000F14)" "BINARY-MD5-MISMATCH"
+expect_eq "the visit stopped at the refused step" "$(calls)" \
+    "SD_card_identify SD_format_card SD_RT_crc_validation_tests SD_RT_register_tests SD_RT_multiblock_tests SD_RT_raw_sector_tests SD_RT_mount_tests "
+
+# --- the real run_test.sh: --build-only and --expect-md5 -------------------------------------------------------------
+reset
+CSRC="$P/diagnostic-tests/SD_card_census.spin2"
+WANT_MD5="$(printf 'STUBBIN SD_card_census\n' | md5sum | cut -c1-32)"
+OUTTXT="$("$T/run_test_real.sh" "$CSRC" --build-only -D CENSUS_ONESHOT 2>&1)"; RC=$?
+expect_eq "run_test.sh --build-only exits 0" "$RC" 0
+expect_has "run_test.sh --build-only prints the binary's path and md5" "$OUTTXT" "BUILD-ONLY: $P/diagnostic-tests/SD_card_census.bin md5=$WANT_MD5"
+expect_lacks "run_test.sh --build-only downloads nothing" "$OUTTXT" "Running test"
+expect_eq "run_test.sh --build-only never starts the terminal" "$([ -e "$STUB/term_calls.txt" ] && echo started || echo no)" no
+OUTTXT="$("$T/run_test_real.sh" "$CSRC" --expect-md5 00000000000000000000000000000000 2>&1)"; RC=$?
+expect_eq "run_test.sh --expect-md5 mismatch exits 2 (the binary never reached the P2)" "$RC" 2
+expect_has "the mismatch is a REFUSED line naming both hashes" "$OUTTXT" "REFUSED: built binary md5 $WANT_MD5 is not the expected 00000000000000000000000000000000"
+expect_lacks "a refused binary is never downloaded: no run starts" "$OUTTXT" "Running test"
+expect_eq "a refused binary: the terminal was never started" "$([ -e "$STUB/term_calls.txt" ] && echo started || echo no)" no
+OUTTXT="$("$T/run_test_real.sh" "$CSRC" --build-only --expect-md5 00000000000000000000000000000000 2>&1)"; RC=$?
+expect_eq "--build-only with a wrong --expect-md5 exits 2" "$RC" 2
+expect_lacks "--build-only with a wrong --expect-md5 prints no BUILD-ONLY line" "$OUTTXT" "BUILD-ONLY:"
+OUTTXT="$("$T/run_test_real.sh" "$CSRC" --expect-md5 "$(printf '%s' "$WANT_MD5" | tr a-f A-F)" 2>&1)"
+expect_lacks "a matching hash (either case) is not refused" "$OUTTXT" "REFUSED"
+expect_has "a matching hash goes on to the run" "$OUTTXT" "Running test"
+expect_has "a matching hash reaches the terminal" "$(cat "$STUB/term_calls.txt" 2>/dev/null)" "--headless"
+OUTTXT="$("$T/run_test_real.sh" "$CSRC" --expect-md5 xyz 2>&1)"; RC=$?
+expect_eq "a malformed --expect-md5 is a usage error" "$RC" 64
+
+# --- checkers that fail are recorded, never silenced --------------------------------------------------------------
+reset
+cp "$T/catalog_generate.py" "$W/catalog_generate.real"
+cat > "$T/catalog_generate.py" <<'EOF'
+import os, subprocess, sys
+args = sys.argv[1:]
+if args[:1] == ["check-step"] and args[args.index("--step") + 1] == "3b":
+    sys.stderr.write("boom: injected failure\n")
+    sys.exit(2)
+if args[:1] == ["facts"] and args[args.index("--step") + 1] == "3c":
+    sys.exit(0)
+sys.exit(subprocess.call([sys.executable, "-I", os.environ["REAL_GEN"]] + args))
+EOF
+REAL_GEN="$REAL_ROOT/tools/catalog_generate.py" run '$00000F14'
+cp "$W/catalog_generate.real" "$T/catalog_generate.py"
+expect_eq "a failing checker does not stop the visit" "$RC" 0
+expect_has "a check-step that exits non-zero is a CANARY with its stderr" "$(canary 00000F14)" "checker failed on step 3b: exit 2: boom: injected failure"
+expect_has "a facts call that prints nothing is a CANARY" "$(canary 00000F14)" "checker failed on step 3c: no output"
+
+# --- an identify after a hang that is the harness failing is infrastructure, not "no answer" ------------------------------
+for code in 1 2 64; do
+    reset
+    queue SD_RT_mount_tests "3 suite_hang.log"
+    queue SD_card_identify "0 ident_violet.log"
+    queue SD_card_identify "$code none"
+    run '$00000F14'
+    expect_eq "exit $code in the identify after a hang stops the visit with 30" "$RC" 30
+    expect_has "exit $code in the identify after a hang is infrastructure" "$(canary 00000F14)" "INFRASTRUCTURE"
+    expect_lacks "exit $code in the identify after a hang is not a silent card" "$(canary 00000F14)" "does not answer after the hang"
+done
+reset
+queue SD_RT_raw_sector_tests "64 none"
+run '$00000F14'
+expect_eq "run_test.sh exit 64 stops the visit with 30" "$RC" 30
+expect_has "run_test.sh exit 64 is infrastructure" "$(canary 00000F14)" "INFRASTRUCTURE"
+
+# --- a load arm that cannot re-establish what the census verified ----------------------------------------------------------
+reset
+queue SD_hs_load_arm "0 load_skipped.log"
+run '$00000F14'
+expect_eq "a skipped load arm does not stop the visit" "$RC" 0
+expect_has "a skipped load arm behind a verified census is a CANARY" "$(canary 00000F14)" "load arm could not re-establish high speed"
+
+# --- dummy-CRC cards: only a CRC-titled failure is premise-invalid -------------------------------------------------------------
+reset
+printf '0 ident_lerdisk.log\n' > "$STUB/default/SD_card_identify"
+printf '0 census_decline.log\n' > "$STUB/default/SD_card_census"
+queue SD_RT_crc_validation_tests "5 suite_fail_other.log"
+run '$000001F4'
+expect_has "a non-CRC failure in the CRC suite of a dummy-CRC card is a CANARY" "$(canary 000001F4)" "step 3a: FAIL in test(s) #9"
+expect_eq "a non-CRC failure there is not premise-invalid" "$(cat "$T/logs/catalog/000001F4/PREMISE-INVALID" 2>/dev/null | grep -c 'step 3a')" 0
 
 echo "test_catalog_pass: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

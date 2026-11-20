@@ -24,7 +24,9 @@
 #                                the PSN it was given, or if the PSN is on the never-format list
 #   2   format                   SD_format_card
 #   3a-e crc_validation register multiblock raw_sector mount     (writing)
-#   4   census                   read-only; built with -D CENSUS_ONESHOT (without it the census never ends)
+#   4   census                   read-only; built with -D CENSUS_ONESHOT (without it the census never ends) and
+#                                -D SD_DBG_HSPEED (without it the driver's high-speed stage lines are absent and a
+#                                failed negotiation cannot be classed)
 #   5   high-speed load arm      writing; only when step 4 switched and verified; ALWAYS followed by a reformat
 #   6   error_injection          writing
 #   6b  capacity check           counterfeits only; writing; ALWAYS followed by a reformat
@@ -36,7 +38,8 @@
 #   3                    a CANARY; an identify runs (its own ladder is the software recovery). If the card answers,
 #                        the hang is recorded, the card is reformatted and the pass goes on. If it does not, the
 #                        card's remaining steps are skipped and recorded
-#   1, 2                 an infrastructure fault: the visit STOPS
+#   1, 2, 64             an infrastructure fault: the visit STOPS (64 is run_test.sh's usage error). Exit 2 is also what
+#                        run_test.sh answers when --expect-md5 refuses a binary it built, before the download
 #   An instrument that prints 'instrument BROKEN' (or no 'instrument ok') is a CANARY and the pass goes on.
 #
 # SCOPE RULES per card (plan section 3; flags come from tools/catalog_expect.json, with their sources)
@@ -49,7 +52,16 @@
 #   0   the seating ran to its end (CANARY lines may exist)
 #   10  the card stopped answering: its remaining steps were skipped and recorded (the next swap is its power cycle)
 #   20  refused before anything wrote: bad PSN, never-format PSN, card not in scope, PSN mismatch, build pin failed
-#   30  infrastructure fault (run_test.sh exit 1 or 2, or a binary's md5 moved): the visit stops
+#   30  infrastructure fault (run_test.sh exit 1, 2 or 64, or a binary's md5 moved): the visit stops
+#
+# BUILD PINNING. Every binary is built by run_test.sh itself (--build-only), the one build that is downloaded, and
+# its md5 is compared with the table before step 1. Every step then passes --expect-md5 to run_test.sh, which compares
+# its own fresh build with the table BEFORE it downloads anything. The table is written with the same --build-only
+# builds (--write-md5-table), so the hash and the download are one build. compile_one.sh is not used (it needs bash 4).
+# The table's header carries the FULL source SHA (git %H); the runner compares full SHAs.
+#
+# CHECKER FAILURES. Every call of catalog_generate.py is checked for its exit status and for output; a failure is
+# recorded as "CANARY: ... checker failed on step N: <stderr tail>" and never silenced.
 #   64  usage
 #
 # OUTPUT: tools/logs/catalog/<PSN>/  every transcript (NN-step.log) and run_test.sh console (.console), steps.tsv
@@ -131,7 +143,7 @@ prog_src() {
 }
 prog_defs() {   # the -D symbols a program needs
     case "$1" in
-        census) echo "CENSUS_ONESHOT" ;;
+        census) echo "CENSUS_ONESHOT SD_DBG_HSPEED" ;;
         *) echo "" ;;
     esac
 }
@@ -154,17 +166,19 @@ say() {
     if [ -n "$OUT" ] && [ -d "$OUT" ]; then echo "$*" >> "$OUT/run.log"; fi
 }
 now_utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
-_md5() {
-    if command -v md5sum >/dev/null 2>&1; then md5sum "$1" | cut -c1-32; else md5 -q "$1"; fi
-}
 fact_of() {   # fact_of <key> <facts text>
     printf '%s\n' "$2" | sed -n "s/^$1=//p" | head -1
 }
 py() { python3 -I "$GEN" "$@"; }
+count_lines() {   # count_lines <pattern> <file>: the number of matching lines, 0 when there are none or no file
+    local n
+    n="$(grep -c "$1" "$2" 2>/dev/null)" || true
+    echo "${n:-0}"
+}
 
-norm_psn() {
+norm_psn() {   # '$0000_0F14', '0xf14', 'f14', '0X0000_0f14' -> 8 upper-case hex digits
     local t
-    t="$(printf '%s' "$1" | tr 'a-f' 'A-F' | tr -d '_$')"
+    t="$(printf '%s' "$1" | tr 'a-fx' 'A-FX' | tr -d '_$ ')"
     case "$t" in 0X*) t="${t#0X}" ;; esac
     case "$t" in ''|*[!0-9A-F]*) return 1 ;; esac
     [ "${#t}" -le 8 ] || return 1
@@ -182,7 +196,7 @@ roster_const() {     # roster_const <NAME> -> its number
 source_state() {   # sets SRC_SHA, SRC_DIRTY (non-empty when the scope has uncommitted changes), SRC_NOTE
     SRC_SHA="unknown"; SRC_DIRTY=""; SRC_NOTE=""
     if scope_load "$ROOT" 2>/dev/null; then
-        SRC_SHA="$(git -C "$ROOT" log --format=%h -1 -- "${SOURCE_SCOPE[@]}" 2>/dev/null)" || SRC_SHA=""
+        SRC_SHA="$(git -C "$ROOT" log --format=%H -1 -- "${SOURCE_SCOPE[@]}" 2>/dev/null)" || SRC_SHA=""   # the full SHA: an abbreviation can become ambiguous
         [ -n "$SRC_SHA" ] || SRC_SHA="unknown"
         SRC_DIRTY="$(git -C "$ROOT" status --porcelain -- "${SOURCE_SCOPE[@]}" 2>/dev/null | head -5)"
         SRC_NOTE="scope: $SOURCE_SCOPE_JOINED"
@@ -220,12 +234,38 @@ take_lines() {   # take_lines <python output>: print and file each CANARY / PREM
     [ -n "$PREMISE_N" ] || PREMISE_N=0
 }
 
+# py_checked <step id> <catalog_generate.py arguments...>: runs the generator and sets PY_OUT. A non-zero exit or an
+# empty answer is a CANARY ("checker failed on step N: ...") and PY_OUT is left empty: a checker that did not run is
+# never read as a card with nothing to report. (Every generator command prints something on success: check-step ends
+# with its CHECKED line, facts always prints readable=.)
+PY_OUT=""
+py_checked() {
+    local id="$1" errf rc why
+    shift
+    errf="$(mktemp "${TMPDIR:-/tmp}/catalog_py_err.XXXXXX")"
+    PY_OUT="$(py "$@" 2>"$errf")"; rc=$?
+    why=""
+    if [ "$rc" -ne 0 ]; then
+        why="exit $rc: $(tail -c 300 "$errf" | tr '\n' ' ')"
+    elif [ -z "$PY_OUT" ]; then
+        why="no output"
+    fi
+    rm -f "$errf"
+    if [ -n "$why" ]; then
+        PY_OUT=""
+        record_canary "$id" "checker failed on step $id: $why"
+        return 1
+    fi
+    return 0
+}
+
 # ---------------------------------------------------------------------------------------------
 # The card's expectation and the refusals
 # ---------------------------------------------------------------------------------------------
 load_expect_vars() {
     local text
     text="$(py expect-get "$PSN" --expect "$EXPECT")" || { echo "catalog_pass.sh: cannot read $EXPECT" >&2; exit $EX_REFUSED; }
+    [ -n "$text" ] || { echo "catalog_pass.sh: catalog_generate.py printed nothing for $PSN from $EXPECT" >&2; exit $EX_REFUSED; }
     E_KNOWN="$(fact_of known "$text")"; E_FLOOR="$(fact_of never_format_floor "$text")"
     E_NAME="$(fact_of name "$text")"; E_SCOPE="$(fact_of scope "$text")"; E_SCOPE_WHY="$(fact_of scope_reason "$text")"
     E_NOCMD6="$(fact_of no_cmd6 "$text")"; E_FAKE="$(fact_of counterfeit "$text")"; E_DUMMY="$(fact_of dummy_crc "$text")"
@@ -285,8 +325,10 @@ pnut_version() {
     if [[ "$v" =~ v?([0-9]+\.[0-9]+\.[0-9]+) ]]; then echo "${BASH_REMATCH[1]}"; else echo ""; fi
 }
 
-build_all() {   # build_all <log dir for the per-program build output>; sets BUILD_FAIL (empty when all built)
-    local k src d dargs
+# Every binary is built by run_test.sh --build-only: its own compile command and include paths, which are the build
+# that is downloaded. The md5 it prints is held in BUILT_<key>.
+build_all() {   # build_all <log dir for the per-program build output>; sets BUILD_FAIL (empty when all built), BUILT_<key>
+    local k src d dargs md5
     BUILD_FAIL=""
     for k in $BUILD_KEYS; do
         src="$(prog_src "$k")"
@@ -294,12 +336,20 @@ build_all() {   # build_all <log dir for the per-program build output>; sets BUI
         for d in $(prog_defs "$k"); do dargs="$dargs -D $d"; done
         if [ ! -f "$ROOT/$src" ]; then BUILD_FAIL="$BUILD_FAIL $k(missing source $src)"; continue; fi
         # shellcheck disable=SC2086
-        if ! "$TOOLS/compile_one.sh" $dargs "$ROOT/$src" > "$1/build-$k.txt" 2>&1; then
-            BUILD_FAIL="$BUILD_FAIL $k(compile failed, see build-$k.txt)"
-        elif [ ! -f "$TOOLS/$(prog_bin "$k")" ]; then
-            BUILD_FAIL="$BUILD_FAIL $k(no binary)"
+        if ! "$TOOLS/run_test.sh" "$ROOT/$src" --build-only $dargs > "$1/build-$k.txt" 2>&1; then
+            BUILD_FAIL="$BUILD_FAIL $k(build failed, see build-$k.txt)"
+            continue
+        fi
+        md5="$(sed -n 's/^BUILD-ONLY: .* md5=\([0-9a-f]\{32\}\)$/\1/p' "$1/build-$k.txt" | tail -1)"
+        if [ -z "$md5" ]; then
+            BUILD_FAIL="$BUILD_FAIL $k(no BUILD-ONLY line, see build-$k.txt)"
+        else
+            eval "BUILT_$k=\$md5"
         fi
     done
+}
+built_md5() {   # built_md5 <key>: the md5 build_all recorded for the program, empty when it did not build
+    eval "echo \"\${BUILT_$1:-}\""
 }
 
 if [ "$MODE" = writetable ]; then
@@ -322,7 +372,21 @@ if [ "$MODE" = writetable ]; then
         echo "<!-- catalog-md5-table source-sha=$SRC_SHA pnut=v$ver dirty=$([ -n "$SRC_DIRTY" ] && echo 1 || echo 0) -->"
         # shellcheck disable=SC2086
         "$TOOLS/sheet_md5_table.sh" $paths
-    } > "$MD5_OUT.tmp" && mv "$MD5_OUT.tmp" "$MD5_OUT"
+    } > "$MD5_OUT.tmp" || { rm -f "$MD5_OUT.tmp"; echo "REFUSED: the md5 table could not be written" >&2; exit $EX_REFUSED; }
+    # the rows hold the hash of the file on disk; it must be the hash run_test.sh printed for its own build
+    saved_table="$MD5_TABLE"; MD5_TABLE="$MD5_OUT.tmp"
+    for k in $BUILD_KEYS; do
+        b="$(prog_bin "$k")"
+        row="$(md5_table_get "$b")"
+        if [ "$row" != "$(built_md5 "$k")" ]; then
+            MD5_TABLE="$saved_table"
+            rm -f "$MD5_OUT.tmp"
+            echo "REFUSED: $b on disk is $row, run_test.sh's build said $(built_md5 "$k")" >&2
+            exit $EX_REFUSED
+        fi
+    done
+    MD5_TABLE="$saved_table"
+    mv "$MD5_OUT.tmp" "$MD5_OUT"
     rm -rf "$scratch"
     echo "wrote $MD5_OUT (source $SRC_SHA, pnut-ts v$ver)"
     exit 0
@@ -357,8 +421,8 @@ print_plan() {
     [ "$E_COND" = 1 ] && echo "    conditional: $E_COND_SRC"
     echo "  August high-speed: ${E_HS:-none}, expected class: ${E_CLASS:-none}"
     echo "  output folder: tools/logs/catalog/$PSN/ (an older one is moved to _superseded/)"
-    echo "  gates before step 1: pnut-ts must report v$PINNED_PNUT; source SHA recorded; every binary built once and its md5 compared with"
-    echo "    $(basename "$MD5_TABLE") (expected table: $([ -f "$MD5_TABLE" ] && echo "present, source-sha $(md5_table_sha)" || echo "ABSENT: a real run would refuse"))"
+    echo "  gates before step 1: pnut-ts must report v$PINNED_PNUT; source SHA recorded; every binary built once by run_test.sh --build-only and its md5 compared with"
+    echo "    $(basename "$MD5_TABLE") (expected table: $([ -f "$MD5_TABLE" ] && echo "present, source-sha $(md5_table_sha)" || echo "ABSENT: a real run would refuse")); every step passes --expect-md5 to run_test.sh"
     source_state
     echo "  source SHA now: $SRC_SHA  ($SRC_NOTE)$([ -n "$SRC_DIRTY" ] && echo " -- UNCOMMITTED changes: a real run refuses without --allow-dirty")"
     echo "  binaries:"
@@ -377,7 +441,7 @@ print_plan() {
         id="${s%%:*}"; key="${s#*:}"; tmo="${key#*:}"; key="${key%%:*}"
         echo "    $id  $key$(printf '%*s' $((18 - ${#key})) '')./run_test.sh $(prog_src "$key") -t $tmo$([ "$E_DUMMY" = 1 ] && [ "$key" = crc_validation ] && echo '   [dummy-CRC: failures recorded PREMISE-INVALID, not canaries]')"
     done
-    echo "    4   census               ./run_test.sh $(prog_src census) -t $CENSUS_TIMEOUT -D CENSUS_ONESHOT   read-only; expected clock 320 MHz"
+    echo "    4   census               ./run_test.sh $(prog_src census) -t $CENSUS_TIMEOUT$(for d in $(prog_defs census); do printf ' -D %s' "$d"; done)   read-only; expected clock 320 MHz"
     if [ "$E_NOCMD6" = 1 ]; then
         echo "    5   SKIPPED: SD 1.0x card (SD_SPEC 0): no CMD6, class not asked"
     else
@@ -440,19 +504,19 @@ build_all "$OUT"
 printf 'key\tbinary\tmd5\texpected\n' > "$OUT/md5.tsv"
 MD5_BAD=""
 for k in $BUILD_KEYS; do
-    b="$(prog_bin "$k")"; have="$(_md5 "$TOOLS/$b")"; want="$(md5_table_get "$b")"
+    b="$(prog_bin "$k")"; have="$(built_md5 "$k")"; want="$(md5_table_get "$b")"
     printf '%s\t%s\t%s\t%s\n' "$k" "$b" "$have" "${want:-none}" >> "$OUT/md5.tsv"
     [ "$have" = "$want" ] || MD5_BAD="$MD5_BAD $k(${have} vs ${want:-no entry})"
 done
 [ -z "$MD5_BAD" ] || refuse "binary md5 differs from the expected table:$MD5_BAD"
-say "  every binary built once; md5s match the table"
+say "  every binary built once by run_test.sh --build-only; md5s match the table (each step passes --expect-md5)"
 
 # ---------------------------------------------------------------------------------------------
 # Running one step
 # ---------------------------------------------------------------------------------------------
 STEP_EXIT=0; STEP_LOG=""; STEP_SECS=0; STEP_FACTS=""
 INFRA=0; WEDGED=0; WRITES_BLOCKED=0; NEEDS_REFORMAT=0; REFORMAT_BEFORE_7=0; REFORMAT_N=0; RECOVER_N=0
-COLD_LOG=""
+COLD_LOG=""; CENSUS_LOG=""
 
 add_step_row() {   # add_step_row <id> <name> <status> <exit> <secs> <clock> <log> <start> <note>
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" >> "$OUT/steps.tsv"
@@ -465,14 +529,17 @@ skip_step() {   # skip_step <id> <name> <reason> <canary 0|1>
 }
 
 run_step() {   # run_step <id> <name> <program key> <timeout>
-    local id="$1" name="$2" key="$3" tmo="$4" src dargs d console t0 start logpath
+    local id="$1" name="$2" key="$3" tmo="$4" src dargs d console t0 start logpath want
     src="$(prog_src "$key")"; dargs=""
     for d in $(prog_defs "$key"); do dargs="$dargs -D $d"; done
     console="$OUT/$id-$name.console"
     start="$(now_utc)"; t0=$(date +%s)
-    say "  [step $id] $name: run_test.sh $src -t $tmo$dargs"
+    want="$(md5_table_get "$(prog_bin "$key")")"
+    say "  [step $id] $name: run_test.sh $src -t $tmo$dargs --expect-md5 ${want:-none}"
+    # run_test.sh builds the program itself and refuses (exit 2, nothing downloaded) when its build is not the
+    # table's: the binary that reaches the card is the one the table names.
     # shellcheck disable=SC2086
-    "$TOOLS/run_test.sh" "$ROOT/$src" -t "$tmo" $dargs > "$console" 2>&1
+    "$TOOLS/run_test.sh" "$ROOT/$src" -t "$tmo" $dargs --expect-md5 "${want:-none}" > "$console" 2>&1
     STEP_EXIT=$?
     STEP_SECS=$(( $(date +%s) - t0 ))
     logpath="$(grep -a 'Log file: ' "$console" | tail -1 | tr -d '\033' | sed 's/^.*Log file: //; s/\[[0-9;]*m$//')"
@@ -481,36 +548,48 @@ run_step() {   # run_step <id> <name> <program key> <timeout>
         cp "$logpath" "$OUT/$id-$name.log" && STEP_LOG="$OUT/$id-$name.log"
     fi
     STEP_FACTS=""
-    [ -z "$STEP_LOG" ] || STEP_FACTS="$(py facts --step "$id" --log "$STEP_LOG" 2>/dev/null)"
+    if [ -n "$STEP_LOG" ] && py_checked "$id" facts --step "$id" --log "$STEP_LOG"; then
+        STEP_FACTS="$PY_OUT"
+    fi
     local clock; clock="$(fact_of clock_hz "$STEP_FACTS")"
     add_step_row "$id" "$name" ran "$STEP_EXIT" "$STEP_SECS" "${clock:-n/a}" "${STEP_LOG:+$(basename "$STEP_LOG")}" "$start" \
         "failed=$(fact_of failed "$STEP_FACTS") not_run=$(fact_of not_run "$STEP_FACTS")"
     say "  [step $id] $name: exit $STEP_EXIT in ${STEP_SECS}s, clock ${clock:-n/a}"
-    # the binary this run downloaded is the one built at the start of the visit
-    local b have want
-    b="$(prog_bin "$key")"
-    if [ -f "$TOOLS/$b" ]; then
-        have="$(_md5 "$TOOLS/$b")"; want="$(md5_table_get "$b")"
-        if [ "$have" != "$want" ]; then
-            record_canary "$id" "BINARY-MD5-MISMATCH: run_test.sh rebuilt $b as $have, the table has $want"
-            INFRA=1
-        fi
+    if [ "$STEP_EXIT" -eq "$RV_EXIT_NO_DOWNLOAD" ] && grep -aq 'REFUSED: built binary md5' "$console" 2>/dev/null; then
+        record_canary "$id" "BINARY-MD5-MISMATCH: run_test.sh refused its own build of $(prog_bin "$key") before the download: $(grep -a 'REFUSED: built binary md5' "$console" | tail -1 | tr -d '\033' | sed 's/\[[0-9;]*m//g')"
+        INFRA=1
     fi
+}
+
+# Exit codes that are the harness failing, never the card's answer: compile failed (1), the binary never reached the P2
+# or was refused by --expect-md5 (2), run_test.sh's usage error (64).
+step_is_infra() {
+    case "$STEP_EXIT" in
+        "$RV_EXIT_COMPILE"|"$RV_EXIT_NO_DOWNLOAD"|"$RV_EXIT_USAGE") return 0 ;;
+    esac
+    return 1
 }
 
 # post_step <id> <writing 0|1> <recover 0|1> <suite 0|1>
 post_step() {
     local id="$1" writing="$2" recover="$3" suite="$4" out
-    case "$STEP_EXIT" in
-        "$RV_EXIT_COMPILE"|"$RV_EXIT_NO_DOWNLOAD")
-            record_canary "$id" "INFRASTRUCTURE: run_test.sh exit $STEP_EXIT (compile failed or the binary never reached the P2): the visit stops"
-            INFRA=1
-            return ;;
-    esac
+    if step_is_infra; then
+        record_canary "$id" "INFRASTRUCTURE: run_test.sh exit $STEP_EXIT (compile failed, the binary never reached the P2, or a usage error): the visit stops"
+        INFRA=1
+        return
+    fi
     if [ -n "$STEP_LOG" ]; then
-        out="$(py check-step --psn "$PSN" --step "$id" --log "$STEP_LOG" --exit "$STEP_EXIT" --expect "$EXPECT" \
-               ${COLD_LOG:+--cold-log "$COLD_LOG"})"
-        take_lines "$out"
+        # step 5 is judged against the census it follows; every other step against the cold identify where it has one
+        if [ "$id" = 5 ] && [ -n "$CENSUS_LOG" ]; then
+            py_checked "$id" check-step --psn "$PSN" --step "$id" --log "$STEP_LOG" --exit "$STEP_EXIT" --expect "$EXPECT" \
+                --census-log "$CENSUS_LOG" && take_lines "$PY_OUT"
+        elif [ -n "$COLD_LOG" ]; then
+            py_checked "$id" check-step --psn "$PSN" --step "$id" --log "$STEP_LOG" --exit "$STEP_EXIT" --expect "$EXPECT" \
+                --cold-log "$COLD_LOG" && take_lines "$PY_OUT"
+        else
+            py_checked "$id" check-step --psn "$PSN" --step "$id" --log "$STEP_LOG" --exit "$STEP_EXIT" --expect "$EXPECT" \
+                && take_lines "$PY_OUT"
+        fi
     else
         record_canary "$id" "no transcript was kept (run_test.sh exit $STEP_EXIT)"
     fi
@@ -533,6 +612,10 @@ recover_after_timeout() {   # the identify is the software recovery (it runs the
     RECOVER_N=$((RECOVER_N + 1)); id="R$RECOVER_N"
     say "  [step $id] identify after the timeout in step $after"
     run_step "$id" identify-after-$after identify "$IDENTIFY_TIMEOUT"
+    if step_is_infra; then   # the same classification as post_step: 1, 2 and 64 are the harness, not "no answer"
+        record_canary "$id" "INFRASTRUCTURE: run_test.sh exit $STEP_EXIT in the identify after step $after (compile failed, the binary never reached the P2, or a usage error): the visit stops"
+        INFRA=1
+    fi
     [ "$INFRA" -eq 0 ] || return 0
     facts="$STEP_FACTS"
     if [ "$(fact_of answers "$facts")" = 1 ] && [ "$(fact_of psn "$facts")" = "$PSN" ]; then
@@ -572,7 +655,7 @@ maybe_reformat() {   # before a writing step: put a clean volume back if a red o
 finish() {   # finish <exit code> <message>
     local code="$1"
     say "$2"
-    say "visit time $(( $(date +%s) - VISIT_START )) s; CANARY lines: $(grep -c '^CANARY:' "$OUT/CANARY" 2>/dev/null || echo 0); PREMISE-INVALID: $(grep -c '^PREMISE-INVALID:' "$OUT/PREMISE-INVALID" 2>/dev/null || echo 0)"
+    say "visit time $(( $(date +%s) - VISIT_START )) s; CANARY lines: $(count_lines '^CANARY:' "$OUT/CANARY"); PREMISE-INVALID: $(count_lines '^PREMISE-INVALID:' "$OUT/PREMISE-INVALID")"
     say "folder: $OUT"
     exit "$code"
 }
@@ -635,6 +718,7 @@ if [ "$WEDGED" -eq 1 ]; then
     skip_step 4 census "the card stopped answering" 1
 else
     run_step 4 census census "$CENSUS_TIMEOUT"
+    CENSUS_LOG="$STEP_LOG"
     post_step 4 0 1 0
     stop_if_infra
     HS_VERIFIED="$(fact_of hs_verified "$STEP_FACTS")"; [ -n "$HS_VERIFIED" ] || HS_VERIFIED=0

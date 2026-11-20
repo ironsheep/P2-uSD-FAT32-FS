@@ -2,7 +2,10 @@
 #
 # run_test.sh - Compile, download, run, and monitor P2 test files
 #
-# Usage: ./run_test.sh <test-file> [-t timeout]
+# Usage: ./run_test.sh <test-file> [-t timeout] [--expect-md5 <hex>] [--build-only]
+#
+# --expect-md5 <hex>  refuses (exit 2, nothing downloaded) when the binary this script builds has another md5.
+# --build-only        compiles with the normal command, prints "BUILD-ONLY: <path> md5=<hex>", downloads nothing.
 #
 # Examples:
 #   ./run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2
@@ -15,7 +18,7 @@
 # Exit codes (defined once, with their reasons, in lib_verdict.sh):
 #   0  - Passed: END_SESSION reached, the log was read, and it carries no failure marker
 #   1  - Compilation failed
-#   2  - The binary never reached the P2
+#   2  - The binary never reached the P2 (also: --expect-md5 refused the binary before the download)
 #   3  - Timeout expired (END_SESSION not found in time). A silence stop (see below) is the same
 #        outcome reached sooner: the run was not going to finish, so it is reported as a timeout.
 #   4  - Ran to completion with no failure marker, but pnut-term-ts exited non-zero
@@ -82,7 +85,7 @@ fi
 # --- Functions ---
 
 usage() {
-    echo "Usage: $0 <test-file> [-t timeout] [--silence N] [--external] [--stack-report]"
+    echo "Usage: $0 <test-file> [-t timeout] [--silence N] [--external] [--stack-report] [--expect-md5 <hex>] [--build-only]"
     echo ""
     echo "Examples:"
     echo "  $0 ../src/regression-tests/SD_RT_mount_tests.spin2"
@@ -109,6 +112,12 @@ usage() {
     echo "  --stack-report - Compile with -D SD_INCLUDE_STACK_REPORT (measurement build:"
     echo "               enlarged worker stack + per-suite watermark line; see the"
     echo "               STACK_SIZE CON in the driver)"
+    echo "  --expect-md5 <hex> - After this script's own compile and BEFORE anything is downloaded,"
+    echo "               compare the binary's md5 with <hex> (32 hex digits); a difference prints"
+    echo "               a REFUSED line and exits 2 (the binary never reached the P2)."
+    echo "  --build-only - Compile with the normal command, print the binary's path and md5 as"
+    echo "               'BUILD-ONLY: <path> md5=<hex>', and exit 0 (1 when the compile failed)."
+    echo "               Nothing is downloaded. With --expect-md5 the comparison is made too."
     echo ""
     echo "Exit codes:"
     echo "  0  - Passed: END_SESSION reached, log read, no failure marker in it"
@@ -147,6 +156,8 @@ CACHE_VERIFY=${CACHE_VERIFY:-auto}
 STACK_DEFINE_FLAG=""
 EXTRA_DEFINE_FLAGS=""
 EXTRA_TERM_FLAGS=""
+EXPECT_MD5=""
+BUILD_ONLY=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -176,6 +187,18 @@ while [[ $# -gt 0 ]]; do
             ;;
         --stack-report)
             STACK_DEFINE_FLAG="-D SD_INCLUDE_STACK_REPORT"
+            shift
+            ;;
+        --expect-md5)
+            if [[ -z "${2:-}" || ! "$2" =~ ^[0-9a-fA-F]{32}$ ]]; then
+                echo -e "${RED}Error: --expect-md5 requires 32 hex digits${NC}"
+                usage
+            fi
+            EXPECT_MD5="$(printf '%s' "$2" | tr 'A-F' 'a-f')"
+            shift 2
+            ;;
+        --build-only)
+            BUILD_ONLY=1
             shift
             ;;
         -D|--define)
@@ -382,6 +405,26 @@ if [[ ! -f "$BIN_FILE" ]]; then
 fi
 
 echo -e "${GREEN}=== Compilation successful ===${NC}"
+
+# --- Build pin: the md5 of the binary this script just built ---
+#
+# THIS IS THE BINARY THAT IS DOWNLOADED, so it is the one an expected md5 must name. A caller that
+# built the program some other way (other include paths, another driver of the compiler) holds a
+# hash of a different file. The comparison is made BEFORE anything reaches the P2.
+# md5 -q is macOS, md5sum is Linux; both give the same 32 hex digits.
+_file_md5() {
+    if command -v md5sum >/dev/null 2>&1; then md5sum "$1" | cut -c1-32; else md5 -q "$1"; fi
+}
+BIN_MD5="$(_file_md5 "$BIN_FILE")"
+echo "  Binary md5: $BIN_MD5"
+if [[ -n "$EXPECT_MD5" && "$BIN_MD5" != "$EXPECT_MD5" ]]; then
+    echo -e "${RED}=== REFUSED: built binary md5 $BIN_MD5 is not the expected $EXPECT_MD5 -- nothing was downloaded ===${NC}"
+    exit $RV_EXIT_NO_DOWNLOAD
+fi
+if [[ "$BUILD_ONLY" -eq 1 ]]; then
+    echo "BUILD-ONLY: $TEST_DIR/$BIN_FILE md5=$BIN_MD5"
+    exit 0
+fi
 
 # --- Run Test with Headless Mode ---
 

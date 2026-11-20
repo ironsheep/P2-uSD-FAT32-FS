@@ -18,12 +18,17 @@ Commands
                 high-speed-candidates.md       the high-speed class of every card, and the candidates
                 cards.json                     the decoded summary the files above were drawn from
               It writes nothing under DOCs/ unless --write is given, and --write refuses unless the
-              archive DOCs/cards/archive/catalog-2026-08-24/ exists (plan section 2).
+              archive DOCs/cards/archive/catalog-2026-08-24/ holds every item plan section 2 lists: a copy
+              of each document in DOCs/cards/ and the copy of SD-CARD-PERFORMANCE.md's per-card table.
   expect-get  print one card's expectation as key=value lines (the runner reads these)
   psn-of      print the PSN (8 hex digits) a transcript names, or nothing
   facts       print what a transcript shows as key=value lines (the runner's decisions)
   check-step  compare one step's transcript with the expectation table; print CANARY,
-              PREMISE-INVALID and NOTE lines (the runner records them)
+              PREMISE-INVALID and NOTE lines (the runner records them), then one closing line
+              "CHECKED: step <id> findings <n>" so that an empty answer can never be taken for a clean one
+
+Every command exits 0 on success. A failure of any kind (a bad argument aside) prints one line,
+"catalog_generate: <ExceptionName>: <text>", to stdout and to stderr and exits 2; the runner records it.
 
 Every register decoder below is pinned to the SD Physical Layer Simplified Specification Version
 9.10 (DOCs/Specs/Part1PhysicalLayer.txt) by a citation beside the field. A bit range is written the
@@ -262,7 +267,7 @@ def decode_ocr(reg):
                 if bits(reg, bit, bit)]            # bits 15-23: the VDD voltage window
     return {
         "value": bits(reg, 31, 0),
-        "busy_clear": bits(reg, 31, 31) == 0,           # bit 31: power-up status (0 = busy)
+        "powerup_done": bits(reg, 31, 31) == 1,         # bit 31: power-up status, set when the power-up routine is finished
         "ccs": bits(reg, 30, 30),                       # bit 30: Card Capacity Status
         "uhs2": bits(reg, 29, 29),                      # bit 29: UHS-II Card Status
         "co2t": bits(reg, 27, 27),                      # bit 27: Over 2TB support Status
@@ -324,20 +329,42 @@ def card_class(ocr, csd):
 # Parsing one transcript
 # ---------------------------------------------------------------------------------------------
 
-_STAGE_PATTERNS = (
-    (1, "Could not determine high-speed support"),
-    (1, "Card does not support high-speed"),
-    (2, "Baseline read FAILED"),
-    (3, "Failed to switch to high-speed"),
-    (4, "Verify read FAILED"),
-    (4, "VERIFICATION FAILED"),
+# The driver's DEBUG[CH_HSPEED] lines (src/micro_sd_fat32_fs.spin2, do_attempt_high_speed, probeHighSpeed and
+# applyHighSpeed), each by the text it prints after its "[method]" tag. They are in a transcript only when the
+# census was built with -D SD_DBG_HSPEED (its capability row says so in hs_traced).
+_HS_EVIDENCE = (
+    ("attempted", "[do_attempt_high_speed] Attempting high-speed mode"),
+    ("claims", "[probeHighSpeed] High-speed (50 MHz) IS SUPPORTED"),
+    ("not_offered", "[do_attempt_high_speed] Card does not support high-speed"),
+    ("undetermined", "[do_attempt_high_speed] Could not determine high-speed support"),
+    ("baseline_failed", "[do_attempt_high_speed] Baseline read FAILED"),
+    ("switch_sent", "[applyHighSpeed] Sending CMD6 switch command"),
+    ("switched", "[applyHighSpeed] Successfully switched to high-speed mode"),
+    ("switch_failed", "[do_attempt_high_speed] Failed to switch to high-speed"),
+    ("verify_reached", "[do_attempt_high_speed] SPI set to 50 MHz, verifying"),
+    ("verify_failed", "[do_attempt_high_speed] Verify read FAILED at 50 MHz"),
+    ("mismatch", "[do_attempt_high_speed] VERIFICATION FAILED"),
+    ("verified", "[do_attempt_high_speed] VERIFIED - 50 MHz high-speed mode ACTIVE"),
 )
+# Where a failed attempt stopped, from the evidence: 1 the card was not asked or declined, 2 the baseline read
+# failed, 3 the switch failed, 4 the card switched and the verify read or comparison failed.
+_HS_STAGE_OF = {"not_offered": 1, "undetermined": 1, "baseline_failed": 2, "switch_failed": 3, "verify_failed": 4,
+                "mismatch": 4}
+# The census's crc_hs retries/mismatches on every card that switched and failed our verify read in August.
+D1_CRC_HS = "2/3"
+
+
+def psn_text(raw):
+    """(valid, text) of a printed PSN: '$' and '_' stripped; valid only when what is left is exactly 8 hex digits.
+    An invalid value is reported by the caller, never taken as a serial number."""
+    t = raw.strip().replace("_", "").lstrip("$")
+    return bool(re.fullmatch(r"[0-9A-Fa-f]{8}", t)), t.upper().rjust(8, "0")
 
 
 def parse_log(path):
     """Everything a CATALOG transcript can tell, from any one instrument. Missing things are absent."""
     lines = read_lines(path)
-    f = {"path": path, "lines": lines, "regs": {}, "rows": [], "answers": False}
+    f = {"path": path, "lines": lines, "regs": {}, "rows": [], "answers": False, "hs_evidence": {}}
     hs_stage = 0
     for line in lines:
         m = re.match(r"^REG-([A-Z0-9-]+):\s*(.*)$", line)
@@ -357,7 +384,9 @@ def parse_log(path):
             f["catalog_card"] = card
             f["tool"] = card.get("tool")
             if "psn" in card:
-                f["psn"] = card["psn"].lstrip("$").upper().rjust(8, "0")
+                valid, f["psn"] = psn_text(card["psn"])
+                if not valid:
+                    f["psn_invalid"] = card["psn"]
             if "sysclk" in card and "clock_hz" not in f:
                 f["clock_hz"] = int(card["sysclk"])
             continue
@@ -369,11 +398,10 @@ def parse_log(path):
             elif row.get("op") == "probe":
                 f["probe"] = row
             continue
-        for stage, text in _STAGE_PATTERNS:
+        for name, text in _HS_EVIDENCE:
             if text in line:
-                hs_stage = stage
-        if "[probeHighSpeed] High-speed (50 MHz) IS SUPPORTED" in line:
-            f["hs_claims"] = True
+                f["hs_evidence"][name] = True
+                hs_stage = max(hs_stage, _HS_STAGE_OF.get(name, 0))
         if line.startswith("HS-LOAD:"):
             body = line[len("HS-LOAD:"):].strip()
             word = body.split(" ", 1)[0]
@@ -382,6 +410,8 @@ def parse_log(path):
                 f["load_skipped"] = {k: int(v) for k, v in entry.items() if re.fullmatch(r"-?\d+", v)}
             elif word == "summary":
                 f["load_summary"] = {k: int(v) for k, v in entry.items() if re.fullmatch(r"-?\d+", v)}
+            elif word == "multiblock":
+                f["load_multiblock"] = {k: int(v) for k, v in entry.items() if re.fullmatch(r"-?\d+", v)}
             elif "phase" in entry:
                 f.setdefault("load_phases", []).append(
                     {k: (int(v) if re.fullmatch(r"-?\d+", v) else v) for k, v in entry.items()})
@@ -390,7 +420,8 @@ def parse_log(path):
         elif line.startswith("CAPACITY:"):
             cap = kv(line)
             f["capacity"] = {"claimed": int(cap["claimed"]), "verified_to": int(cap["verified-to"]),
-                             "wrap": cap.get("wrap")} if "claimed" in cap and "verified-to" in cap else {}
+                             "wrap": cap.get("wrap"), "non_pow2_wrap": cap.get("non_pow2_wrap"),
+                             "stopped": cap.get("stopped")} if "claimed" in cap and "verified-to" in cap else {}
         elif line.startswith("CARD:") and "psn=" in line:
             f["instrument_psn"] = kv(line)["psn"].lstrip("$").replace("_", "").upper().rjust(8, "0")
         elif line.startswith("CAP-ALIAS:"):
@@ -403,7 +434,7 @@ def parse_log(path):
             f["vbr_read"] = {k: int(v) for k, v in kv(line).items()}
         elif line.startswith("CENSUS-NOINIT:"):
             f["noinit"] = {k: int(v) for k, v in kv(line).items()}
-        elif line.startswith("CENSUS-TRUNCATED"):
+        elif re.match(r"^[A-Z][A-Z0-9-]*-TRUNCATED\b", line):      # CENSUS-TRUNCATED, HS-LOAD-TRUNCATED, CAP-TRUNCATED
             f["truncated"] = True
         m = re.match(r"^C1: (\S+) ([0-9_]+)MB SN:\$([0-9A-Fa-f_]+)\s+probe miso=(\d) resp=(\d) flush=([0-9_]+)", line)
         if m:
@@ -566,7 +597,7 @@ def norm_psn(text):
     t = text.strip().upper().replace("_", "")
     if t.startswith("$"):
         t = t[1:]
-    elif t.startswith("0X"):
+    if t.startswith("0X"):
         t = t[2:]
     if not re.fullmatch(r"[0-9A-F]{1,8}", t):
         raise ValueError("not a PSN: %r" % text)
@@ -607,8 +638,11 @@ def load_clean(load):
     return summary is not None and len(phases) >= 1
 
 
-def classify_hs(census, load, expect_card):
-    """The plan's high-speed class (section 4.2) and the reason, from the census and the load arm."""
+def classify_hs(census, load, expect_card=None):
+    """The plan's high-speed class (section 4.2) and the reason, from the transcripts' own evidence: the census's
+    capability row, the driver's high-speed trace lines (the stage a failed negotiation reached), its crc_hs
+    window, and the load arm's result. August's label is never an input: expect_card is accepted so callers keep
+    one signature, and is not read."""
     if census is None or "capability" not in census:
         return "unclassified", "no census transcript"
     if census.get("instrument", "").startswith("BROKEN"):
@@ -616,28 +650,35 @@ def classify_hs(census, load, expect_card):
     cap = census["capability"]
     hs_ok, hs_err = int(cap.get("hs_ok", 0)), int(cap.get("hs_err", 0))
     active = int(cap.get("hs_active", 0))
+    traced = int(cap.get("hs_traced", 0)) == 1
     scr = census.get("regs", {}).get("SCR")
     spec = bits(scr, 59, 56) if scr and len(scr) == 8 else None
-    stage = census.get("hs_stage", 0)
+    evidence = census.get("hs_evidence", {})
     if hs_ok == 1 and active == 1:
         clean = load_clean(load)
         if clean is True:
             return "holds", "negotiated, verified, load arm clean"
         if clean is False:
             return "switches but misbehaves", "negotiated and verified, then the load arm failed"
+        if load is not None and "load_skipped" in load:
+            return "unclassified", "negotiated and verified; the load arm could not re-establish high speed"
         return "unclassified", "negotiated and verified; no load-arm measurement"
     if hs_err == 0:
         if spec == 0 and any(scr):
             return "not asked", "SD 1.0x card (SD_SPEC 0): no CMD6, the driver does not ask"
         return "declines cleanly", "asked, the card said no, ERROR() 0"
-    august = (expect_card or {}).get("hs_august")
-    if stage == 3:
+    if not traced:
+        return "unclassified", "high-speed error %d and the census was built without SD_DBG_HSPEED: the stage is not traced" % hs_err
+    if evidence.get("switch_failed"):
         return "claims and fails", "claims high speed and could not switch (stage 3, error %d)" % hs_err
-    if stage == 4 or (stage == 0 and august == "stage4"):
-        if august == "stage4":
-            return "pending D1", "switched, our verify read failed (error %d): the shared D1 fingerprint" % hs_err
-        return "switches but misbehaves", "switched, then our verify read failed (error %d), a card outside the D1 four" % hs_err
-    return "unclassified", "high-speed error %d, stage %s" % (hs_err, stage or "not traced")
+    if evidence.get("verify_failed") or evidence.get("mismatch"):
+        crc_hs = census.get("probe", {}).get("crc_hs")
+        if crc_hs == D1_CRC_HS:
+            return "pending D1", ("switched, our verify read failed (error %d) with crc_hs %s: the shared D1 fingerprint"
+                                  % (hs_err, crc_hs))
+        return "switches but misbehaves", ("switched, then our verify read failed (error %d) with crc_hs %s, not the D1 "
+                                           "fingerprint %s" % (hs_err, crc_hs, D1_CRC_HS))
+    return "unclassified", "high-speed error %d, stage %s" % (hs_err, census.get("hs_stage") or "not reached")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -699,8 +740,9 @@ def _dummy_crc(expect_card, cold):
     return False
 
 
-def check_step(step, psn, path, run_exit, expect, cold_path=None):
-    """The CANARY, PREMISE-INVALID and NOTE lines for one step's transcript."""
+def check_step(step, psn, path, run_exit, expect, cold_path=None, census_path=None):
+    """The CANARY, PREMISE-INVALID and NOTE lines for one step's transcript. census_path is the step 4 transcript,
+    which the load arm's step is judged against."""
     lines = []
     card = (expect or {}).get("cards", {}).get(psn)
     meta = (expect or {}).get("meta", {})
@@ -736,7 +778,7 @@ def check_step(step, psn, path, run_exit, expect, cold_path=None):
         if f.get("instrument_psn") and f["instrument_psn"] != psn:
             canary("the instrument names PSN %s, not %s" % (f["instrument_psn"], psn))
         if f.get("truncated"):
-            canary("a machine line hit the buffer cap: the transcript is incomplete")
+            canary("a machine line hit the buffer cap (a *-TRUNCATED line): the transcript is incomplete")
 
     # --- identify steps ---------------------------------------------------------------------
     if step in IDENTIFY_STEPS:
@@ -773,7 +815,9 @@ def check_step(step, psn, path, run_exit, expect, cold_path=None):
         invalid = []
         real = []
         for number, title in s["failed"]:
-            crc_test = step == "3a" or re.search(r"crc", title, re.I)
+            # Only a failure whose test title concerns CRC is explained by a card that sends a dummy CRC; any other
+            # failure, in any suite, is the card's or the driver's and stays a CANARY.
+            crc_test = re.search(r"crc", title, re.I)
             (invalid if dummy and crc_test else real).append((number, title))
         for number, title in invalid:
             lines.append("PREMISE-INVALID: %s step %s: test #%d \"%s\" failed on a dummy-CRC card; the suite assumes a "
@@ -798,6 +842,13 @@ def check_step(step, psn, path, run_exit, expect, cold_path=None):
         sk = f.get("load_skipped")
         if sk and sk.get("err", 0) != 0:
             canary("high-speed verify failed in the load arm: err %d, switched %d" % (sk["err"], sk.get("switched", 0)))
+        # The runner starts the arm only after the census switched and verified. An arm that then reports skipped,
+        # whatever its error, could not put the card back into high speed: the census's verdict did not repeat.
+        census = parse_log(census_path) if census_path and os.path.isfile(census_path) else None
+        census_cap = census.get("capability") if census else None
+        if sk and census_cap and census_cap.get("hs_ok") == "1" and census_cap.get("hs_active") == "1":
+            canary("load arm could not re-establish high speed: the census verified it, the arm reports skipped "
+                   "(switched %d, err %d)" % (sk.get("switched", 0), sk.get("err", 0)))
         if load_clean(f) is False:
             for ph in f.get("load_phases", []):
                 if ph.get("errors", 0) or ph.get("mismatch_sectors", 0):
@@ -819,8 +870,15 @@ def check_step(step, psn, path, run_exit, expect, cold_path=None):
         else:
             if cap.get("wrap") == "yes":
                 canary("fake capacity: the claimed range wraps (claimed=%d verified-to=%d)" % (cap["claimed"], cap["verified_to"]))
-            elif cap["verified_to"] < cap["claimed"]:
-                canary("capacity not verified to the claim: claimed=%d verified-to=%d" % (cap["claimed"], cap["verified_to"]))
+            elif cap["verified_to"] < cap["claimed"] - 1:
+                # the last probe is LBA claimed - 1, so a card that holds everything prints verified-to = claimed - 1
+                canary("capacity not verified to the claim: claimed=%d verified-to=%d (a full pass prints %d)"
+                       % (cap["claimed"], cap["verified_to"], cap["claimed"] - 1))
+            if cap.get("stopped") not in (None, "none"):
+                canary("the capacity check stopped at its error limit (stopped=%s): verified-to=%d is a lower bound"
+                       % (cap["stopped"], cap["verified_to"]))
+            lines.append("NOTE: %s step 6b: wrap=%s means only that no power-of-two wrap was found; a wrap at another size "
+                         "was not tested (non_pow2_wrap=%s)" % (psn, cap.get("wrap"), cap.get("non_pow2_wrap") or "not-tested"))
     return lines
 
 
@@ -894,8 +952,13 @@ def _check_census(canary, f, psn, card, ident, cold):
         else:
             canary("no capability row: the census produced no verdict")
         return
-    if f.get("psn") and f["psn"] != psn:
+    if f.get("psn_invalid") is not None:
+        canary("the census prints PSN %r, which is not exactly 8 hex digits" % f["psn_invalid"])
+    elif f.get("psn") and f["psn"] != psn:
         canary("the census names PSN %s, not %s" % (f["psn"], psn))
+    if int(cap.get("hs_traced", 0)) != 1:
+        canary("the census was built without -D SD_DBG_HSPEED (hs_traced=%s): the driver's high-speed stage lines are "
+               "absent, so a failed negotiation cannot be classed" % cap.get("hs_traced", "absent"))
     cls, why = classify_hs(f, None, card)
     expected = (card or {}).get("hs_august")
     got = hs_vocab(f)
@@ -1024,6 +1087,7 @@ def summarise_card(psn, card_dir, expect):
         "hs_class": cls,
         "hs_reason": why,
         "load_clean": load_clean(parsed["load"]),
+        "capacity": (parsed["capacity"] or {}).get("capacity"),
         "canaries": canary_lines(card_dir),
         "census": census,
         "cold": cold,
@@ -1340,6 +1404,11 @@ def behaviour_doc(summaries, expect):
                          "when a speed class is supported)")
         if s["hs_class"] in ("switches but misbehaves", "claims and fails", "unclassified"):
             items.append("OBSERVED: high-speed class %s (%s)" % (s["hs_class"], s["hs_reason"]))
+        cap = s.get("capacity")
+        if cap:
+            items.append("OBSERVED: capacity check claimed=%d verified-to=%d wrap=%s: wrap=no means only that no power-of-two "
+                         "wrap was found; a wrap at another size was not tested (non_pow2_wrap=%s)"
+                         % (cap["claimed"], cap["verified_to"], cap.get("wrap"), cap.get("non_pow2_wrap") or "not-tested"))
         if not items:
             continue
         out.append("## %s `$%s`\n" % (s["name"], s["psn"]))
@@ -1362,6 +1431,29 @@ def collect_cards(catalog_dir):
         if os.path.isdir(path) and re.fullmatch(r"[0-9A-F]{8}", name):
             found[name] = path
     return found
+
+
+ARCHIVE_PERFORMANCE_GLOB = "SD-CARD-PERFORMANCE*.md"
+
+
+def archive_missing(cards_dir):
+    """What plan section 2 requires in DOCs/cards/archive/catalog-2026-08-24/ before any row is replaced, and is not
+    there: a non-empty copy of every document directly in DOCs/cards/ (CARD-STATE.md and its notes included), and the
+    copy of the shipped SD-CARD-PERFORMANCE.md's per-card table. Names only; empty when the archive is complete."""
+    archive = os.path.join(cards_dir, "archive", "catalog-2026-08-24")
+    if not os.path.isdir(archive):
+        return ["the archive directory itself"]
+    missing = []
+    wanted = {"CARD-STATE.md", "CARD-STATE-NOTES.md"}
+    if os.path.isdir(cards_dir):
+        wanted |= {n for n in os.listdir(cards_dir) if n.endswith(".md") and os.path.isfile(os.path.join(cards_dir, n))}
+    for name in sorted(wanted):
+        copy = os.path.join(archive, name)
+        if not (os.path.isfile(copy) and os.path.getsize(copy) > 0):
+            missing.append(name)
+    if not any(os.path.getsize(p) > 0 for p in glob.glob(os.path.join(archive, ARCHIVE_PERFORMANCE_GLOB))):
+        missing.append(ARCHIVE_PERFORMANCE_GLOB + " (the performance table's copy)")
+    return missing
 
 
 def cmd_generate(args):
@@ -1408,9 +1500,10 @@ def cmd_generate(args):
           % (len(summaries), len(partial), out_dir))
     if args.write:
         archive = os.path.join(args.cards_dir, "archive", "catalog-2026-08-24")
-        if not os.path.isdir(archive) or not os.path.isfile(os.path.join(archive, "CARD-STATE.md")):
-            print("REFUSED: --write needs the archive %s (with its CARD-STATE.md) first (plan section 2); nothing under "
-                  "DOCs/ was touched" % archive, file=sys.stderr)
+        missing = archive_missing(args.cards_dir)
+        if missing:
+            print("REFUSED: --write needs the archive %s complete first (plan section 2); missing: %s; nothing under "
+                  "DOCs/ was touched" % (archive, ", ".join(missing)), file=sys.stderr)
             return 3
         if not summaries:
             print("REFUSED: --write with no regenerated card would replace CARD-STATE.md with an empty catalog", file=sys.stderr)
@@ -1461,8 +1554,10 @@ def cmd_facts(args):
 
 def cmd_check_step(args):
     expect = load_expect(args.expect)
-    for line in check_step(args.step, norm_psn(args.psn), args.log, args.exit, expect, args.cold_log):
+    found = check_step(args.step, norm_psn(args.psn), args.log, args.exit, expect, args.cold_log, args.census_log)
+    for line in found:
         print(line)
+    print("CHECKED: step %s findings %d" % (args.step, len(found)))
     return 0
 
 
@@ -1491,14 +1586,17 @@ def main(argv=None):
     c.add_argument("--log", required=True)
     c.add_argument("--exit", type=int, default=0)
     c.add_argument("--cold-log", default=None)
+    c.add_argument("--census-log", default=None, help="the step 4 transcript, which step 5 is judged against")
     c.add_argument("--expect", default=EXPECT_PATH)
     args = parser.parse_args(argv)
     handlers = {"generate": cmd_generate, "expect-get": cmd_expect_get, "psn-of": cmd_psn_of, "facts": cmd_facts,
                 "check-step": cmd_check_step}
     try:
         return handlers[args.command](args)
-    except (OSError, ValueError, KeyError) as exc:
-        print("catalog_generate: %s" % exc, file=sys.stderr)
+    except Exception as exc:                     # every failure is reported, to both streams, and never swallowed
+        message = "catalog_generate: %s: %s" % (type(exc).__name__, exc)
+        print(message)
+        print(message, file=sys.stderr)
         return 2
 
 

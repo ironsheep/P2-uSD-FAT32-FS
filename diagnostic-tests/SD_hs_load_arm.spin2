@@ -30,6 +30,15 @@
 '' chain, found from its directory entry, so no reserved, FAT or root sector is written. The scratch
 '' file is deleted at the end and the clock is returned to the default rate before the unmount.
 ''
+'' THAT THE MULTI-BLOCK COMMANDS RAN. writeSectorsRaw() is CMD25 and readSectorsRaw() is CMD18 by the
+'' driver's contract. The driver also keeps the block count of the last CMD25 it ran
+'' (getLastCMD25SectorsWritten(), zeroed when each CMD25 call starts) and of the last CMD18
+'' (getLastCMD18SectorsRead(), cleared only by a refused read). After every multi-block call that
+'' returned SUCCESS the arm reads that count and checks it equals the run's length; the multiblock
+'' line below reports runs and observations, and a run the driver did not record makes the
+'' instrument BROKEN. The limit: the CMD18 record is not zeroed for each call, so a count left by an
+'' earlier CMD18 of the same length could not be told from this call's.
+''
 '' DESTRUCTIVE TO THE VOLUME'S FREE SPACE ONLY, and a mounted session marks the volume in use,
 '' so the volume is reformatted before anything that follows.
 ''
@@ -47,6 +56,8 @@
 ''   HS-LOAD: phase=<name> sectors=<n> errors=<n> first_err=<code> mismatch_sectors=<n>   six lines
 ''   HS-LOAD: summary written=<n> read=<n> bytes_compared=<n> mismatch_sectors=<n> mismatch_bytes=<n>
 ''   HS-LOAD: first_mismatch lba=<n> offset=<n> errors=<n> first_err=<code>   -1 -1 when none
+''   HS-LOAD: multiblock write_runs=<n> write_observed=<n> read_runs=<n> read_observed=<n>   multi-block calls that
+''                                          returned SUCCESS, and those whose block count the driver recorded
 ''   HS-LOAD: clock start_hz=<Hz> end_hz=<Hz> active_end=<0|1>
 ''   HS-LOAD: returned spi_hz=<Hz> active=<0|1>
 ''   HS-LOAD: closed close=<code> delete=<code> unmount=<code> stop=<code>   close and delete 0 when no file was open
@@ -56,7 +67,8 @@
 '' program asks for; the pattern generator gives distinct sectors; the comparator reports a
 '' planted one-byte difference at its offset and reports none on an exact copy; the scratch file
 '' was found; the high-speed clock was above the default rate when the load began and, unless
-'' an I/O error explains it, still was when it ended; and the counts agree (every sector
+'' an I/O error explains it, still was when it ended; no machine line reached the buffer cap; the
+'' driver recorded every multi-block call that returned SUCCESS; and the counts agree (every sector
 '' asked for was written and read when no error was returned, and every sector read was compared).
 ''
 '' =================================================================================================
@@ -141,6 +153,10 @@ DAT
     firstMisOff   LONG    -1
     errCount      LONG    0
     firstErrCode  LONG    0
+    multiWriteRuns LONG   0                                     ' CMD25 calls that returned SUCCESS
+    multiWriteSeen LONG   0                                     ' ... of which the driver recorded the run's block count
+    multiReadRuns LONG    0                                     ' CMD18 calls that returned SUCCESS
+    multiReadSeen LONG    0                                     ' ... of which the driver recorded the run's block count
     phaseOk       LONG    0
     phaseErr      LONG    0
     phaseFirstErr LONG    0
@@ -168,6 +184,10 @@ PUB go()
         runArm()
 
     emitVerdict()
+
+    ' Drain the headless terminal log backlog before END_SESSION triggers shutdown; without this the
+    ' last lines above are cut off mid-word and never reach the log.
+    waitms(300)
     debug(" ")
     debug("END_SESSION")
 
@@ -212,6 +232,7 @@ PRI emitRow() | lineLen
     debug(zstr_(@keyBuf))
     if lineLen >= KEYBUF_LEN - 1
         truncSeen := TRUE
+        setBroken(@"machine-line buffer truncated")
 
 
 PRI emitClockLine()
@@ -341,6 +362,10 @@ PRI runPhase(p_name, firstLba, count, bMulti, bWrite) | done, chunk, status, got
                 got := chunk
                 if status <> 0
                     got := sd.lastRawSectorCount()
+                else
+                    multiWriteRuns++
+                    if sd.getLastCMD25SectorsWritten() == chunk
+                        multiWriteSeen++
             else
                 status := sd.writeSectorRaw(firstLba + done, @wbuf)
                 got := 1
@@ -355,6 +380,10 @@ PRI runPhase(p_name, firstLba, count, bMulti, bWrite) | done, chunk, status, got
                 got := chunk
                 if status <> 0
                     got := sd.lastRawSectorCount()
+                else
+                    multiReadRuns++
+                    if sd.getLastCMD18SectorsRead() == chunk
+                        multiReadSeen++
             else
                 status := sd.readSectorRaw(firstLba + done, @rbuf)
                 got := 1
@@ -521,6 +550,9 @@ PRI runArm() | sd.cid_t cid, status, psn, hsOk, hsErr, hsActive, hzStart, hzEnd,
     fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"HS-LOAD: first_mismatch lba=%d offset=%d errors=%d first_err=%d", ...
         firstMisLba, firstMisOff, errCount, firstErrCode)
     emitRow()
+    fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"HS-LOAD: multiblock write_runs=%d write_observed=%d read_runs=%d read_observed=%d", ...
+        multiWriteRuns, multiWriteSeen, multiReadRuns, multiReadSeen)
+    emitRow()
     fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"HS-LOAD: clock start_hz=%d end_hz=%d active_end=%d", ...
         hzStart, hzEnd, activeEndFlag)
     emitRow()
@@ -528,6 +560,11 @@ PRI runArm() | sd.cid_t cid, status, psn, hsOk, hsErr, hsActive, hzStart, hzEnd,
     ' The self-check on what the run did, before the card is put back.
     if bytesCompared <> nRead * 512
         setBroken(@"bytes compared differ from sectors read")
+    if multiWriteSeen <> multiWriteRuns or multiReadSeen <> multiReadRuns
+        setBroken(@"the driver did not record a multi-block call that returned SUCCESS")
+    if errCount == 0
+        if multiWriteRuns == 0 or multiReadRuns == 0
+            setBroken(@"no multi-block call ran")
     if errCount == 0
         if nWritten <> REGION_SECTORS
             setBrokenValue(@"sectors written differ from sectors asked for with no error, written", nWritten)

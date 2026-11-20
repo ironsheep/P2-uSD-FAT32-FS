@@ -1,7 +1,7 @@
 '' =================================================================================================
 ''
 ''   File....... SD_capacity_check.spin2
-''   Purpose.... Does a card hold what it claims -- write unique sectors across the top tenth of the
+''   Purpose.... Does a card hold what it claims -- write unique sectors across the whole of the
 ''               CSD's capacity, read them back, and look for sectors that carry another
 ''               sector's pattern (a card whose address space wraps onto a smaller flash).
 ''   Author..... Stephen M Moraco
@@ -12,9 +12,9 @@
 ''
 '' =================================================================================================
 ''
-'' DESTRUCTIVE BY DESIGN. It writes PROBES raw sectors in the top tenth of the card, with no
-'' regard for any file system there. It is for the catalog's counterfeit cards, and the card
-'' is reformatted afterwards.
+'' DESTRUCTIVE BY DESIGN. It writes PROBES raw sectors across the card, with no regard for any
+'' file system there. It is for the catalog's counterfeit cards, and the card is reformatted
+'' afterwards.
 ''
 '' *** $0000_0E2F IS NEVER WRITTEN. *** The CID is read first; that serial number ends the run
 '' with a refusal before any write.
@@ -22,41 +22,62 @@
 '' RAW MODE ONLY: initCardOnly(), never mount(). The driver reads and writes through the
 '' public raw-sector calls at the default SPI clock.
 ''
-'' THE PROBES. PROBES sectors, evenly spread from the start of the top tenth, the last one the
-'' card's final claimed sector. Each holds a pattern made from its own LBA (the LBA, its
-'' complement, then a xorshift stream seeded by the LBA), so a sector found anywhere else names
-'' the sector it was written for.
+'' THE PROBES. PROBES sectors spread over the WHOLE claimed range, in two groups, so that a card
+'' that fails or returns stale data anywhere past its real size is caught, and not only one that
+'' fails in the last tenth:
+''   LOW_PROBES (16)  evenly spaced from the bottom of the range up to the start of its top tenth,
+''                    at multiples of (start of the top tenth) / (LOW_PROBES + 1);
+''   TOP_PROBES (48)  evenly spaced from the start of the top tenth to the card's final claimed
+''                    sector, the last probe being LBA claimed - 1.
+'' A card that holds everything it claims therefore prints verified-to = claimed - 1.
+'' Each probe holds a pattern made from its own LBA (the LBA, its complement, then a xorshift
+'' stream seeded by the LBA), so a sector found anywhere else names the sector it was written for.
 ''
 '' THE THREE LOOKS, in this order, after every probe is written:
 ''   1. each probe is read back and compared byte for byte; a sector that holds another probe's
-''      pattern is a wrap, and a sector that holds nothing it should is a loss;
+''      pattern is a wrap, and a sector that holds nothing it should is a loss. A sector that
+''      matches its pattern but whose write was refused or skipped is a leftover and is not
+''      counted as held;
 ''   2. LOW_COUNT fixed low sectors are read and examined the same way;
 ''   3. for each probe and for each power-of-two size below the claimed capacity (from 2^16
 ''      sectors), the sector the probe would land on if the card wrapped at that size is read
 ''      and examined the same way.
 '' A sector "examined" is checked for carrying a probe's pattern whole, at an address other than
-'' that probe's own. Any such sector is a wrap. A wrap that is not at a power-of-two size, and
-'' one that lands outside the sectors read, is not found.
+'' that probe's own. Any such sector is a wrap.
+''
+'' WHAT IS NOT EXCLUDED. wrap=no means only that no wrap at a power-of-two size was found. A wrap
+'' at any other size, and one that lands outside the sectors read, is not tested: the CAPACITY
+'' line says so in its non_pow2_wrap=not-tested field.
+''
+'' THE ERROR CAP. Each of the four phases (write, read, low, alias) stops probing after ERR_LIMIT
+'' failed accesses in that phase, so a card that fails every transfer costs a few timeouts and not
+'' hundreds. The CAPACITY line says stopped=error-limit when any phase stopped that way, and
+'' verified-to is then a lower bound.
 ''
 '' MACHINE LINES (built with sFormatStr; debug() digit-groups numbers)
 ''
 ''   CLOCK: <sysclk Hz>
 ''   CARD: psn=$xxxxxxxx
-''   CAP-PLAN: claimed=<sectors> first_probe=<lba> last_probe=<lba> probes=<n>
-''   CAP-PROBE: idx=<n> lba=<n> write=<code> read=<code> match=<0|1>   one per probe
+''   CAP-PLAN: claimed=<sectors> first_probe=<lba> top_first_probe=<lba> last_probe=<lba> probes=<n> low_probes=<n>
+''   CAP-PROGRESS: phase=<write|read|alias> done=<n> of=<n>   every PROGRESS_EVERY probes: it keeps the
+''                                                            log growing for the runner's silence watchdog
+''   CAP-PROBE: idx=<n> lba=<n> write=<code> read=<code> match=<0|1>   one per probe; a code of 999 is
+''                                                                     an access not attempted (error cap)
 ''   CAP-ALIAS: lba=<n> carries_pattern_of=<lba>   a sector holding another probe's pattern; up to
 ''                                                  ALIAS_MAX_LINES lines, the count is in CAP-SUMMARY
 ''   CAP-LOW: lba=<n> read=<code> carries_pattern_of=<lba or -1>   one per low sector
 ''   CAP-SUMMARY: written=<n> read=<n> held=<n> aliases=<n> alias_reads=<n> alias_read_errors=<n>
+''   CAP-ERRORS: write=<n> read=<n> low=<n> alias=<n> unwritten_matches=<n> limit=<n>   failed accesses by phase
 ''   CAPACITY: claimed=<sectors> verified-to=<highest LBA that held its pattern and was not found
-''             elsewhere, -1 when none> wrap=<yes|no>
+''             elsewhere, -1 when none> wrap=<yes|no> non_pow2_wrap=not-tested stopped=<none|error-limit>
 ''   instrument ok | instrument BROKEN: <reason>
 ''
 '' THE SELF-CHECK judges the instrument and never the card: the system clock is the one this
 '' program asks for; the probe patterns are all different; the comparator reports a planted
 '' one-byte difference at its offset and none on an exact copy; the pattern finder names the
-'' probe of an exact pattern and none for a damaged one or an empty buffer; and the counts agree
-'' (every probe is written and read once, and every read probe is held or not).
+'' probe of an exact pattern and none for a damaged one or an empty buffer; no machine line
+'' reached the buffer cap; and the counts agree (no probe is written or read more than once,
+'' and every read probe is held, mismatched or a leftover).
 ''
 '' =================================================================================================
 
@@ -84,10 +105,20 @@ CON
     NEVER_FORMAT_PSN = $0000_0E2F
 
     PROBES          = 64
+    LOW_PROBES      = 16                                        ' spread from the bottom of the range to the top tenth
+    TOP_PROBES      = PROBES - LOW_PROBES                       ' spread over the top tenth
     LOW_COUNT       = 8
     ALIAS_MIN_K     = 16                                        ' smallest wrap size tried: 2^16 sectors, 32 MiB
     ALIAS_MAX_K     = 30
     ALIAS_MAX_LINES = 16
+
+    ' A phase stops probing after this many failed accesses in it.
+    ERR_LIMIT       = 8
+    ' A CAP-PROGRESS line after this many probes, in the write, read and alias phases.
+    PROGRESS_EVERY  = 8
+    ' The code a CAP-PROBE line prints for an access that was not attempted (the error cap); a driver
+    ' status is never positive.
+    NOT_ATTEMPTED   = 999
 
     ' The claimed capacity must be one the arithmetic here holds: signed 32 bits, and enough sectors
     ' for the probes to be distinct.
@@ -121,6 +152,7 @@ DAT
     sums          LONG    0[PROBES]
 
     probeLba      LONG    0[PROBES]
+    probeWriteSt  LONG    0[PROBES]                             ' the write's status, NOT_ATTEMPTED when the error cap stopped the phase
     probeHeld     LONG    0[PROBES]
     probeAliased  LONG    0[PROBES]                             ' 1 when its pattern was found at another address
 
@@ -130,10 +162,15 @@ DAT
     nReadOk       LONG    0
     nHeld         LONG    0
     nMismatch     LONG    0
+    nLeftover     LONG    0                                     ' read matched its pattern although its write did not succeed
     aliasFound    LONG    0
     aliasReads    LONG    0
     aliasReadErrs LONG    0
     aliasLines    LONG    0
+    writeErrs     LONG    0
+    readErrs      LONG    0
+    lowErrs       LONG    0
+    errLimitHit   LONG    0                                     ' set when any phase stopped at ERR_LIMIT
 
     brokenText    LONG    0
     brokenValue   LONG    0
@@ -154,6 +191,10 @@ PUB go()
         runCheck()
 
     emitVerdict()
+
+    ' Drain the headless terminal log backlog before END_SESSION triggers shutdown; without this the
+    ' last lines above are cut off mid-word and never reach the log.
+    waitms(300)
     debug(" ")
     debug("END_SESSION")
 
@@ -198,6 +239,14 @@ PRI emitRow() | lineLen
     debug(zstr_(@keyBuf))
     if lineLen >= KEYBUF_LEN - 1
         truncSeen := TRUE
+        setBroken(@"machine-line buffer truncated")
+
+
+PRI emitProgress(p_phase, done)
+' A progress line: the log grows while a long phase runs.
+
+    fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"CAP-PROGRESS: phase=%s done=%d of=%d", p_phase, done, PROBES)
+    emitRow()
 
 
 PRI emitClockLine()
@@ -306,14 +355,18 @@ PRI finderWorks() : bWorks | ownerIdx
     bWorks := bWorks and (ownerIdx == -1)
 
 
-PRI buildProbes(claimed) | tenth, topLba, stride, idx
-' PROBES sectors spread from the start of the top tenth, the last one the final claimed sector.
+PRI buildProbes(claimed) | tenth, topLba, lowStride, topStride, idx
+' LOW_PROBES sectors at multiples of lowStride below the top tenth, then TOP_PROBES sectors spread
+' from the start of the top tenth, the last one the final claimed sector.
 
     tenth := claimed / 10
     topLba := claimed - tenth
-    stride := tenth / PROBES
-    repeat idx from 0 to PROBES - 2
-        probeLba[idx] := topLba + idx * stride
+    lowStride := topLba / (LOW_PROBES + 1)
+    repeat idx from 0 to LOW_PROBES - 1
+        probeLba[idx] := lowStride * (idx + 1)
+    topStride := tenth / TOP_PROBES
+    repeat idx from 0 to TOP_PROBES - 2
+        probeLba[LOW_PROBES + idx] := topLba + idx * topStride
     probeLba[PROBES - 1] := claimed - 1
 
 
@@ -342,49 +395,71 @@ PRI noteAlias(atLba, ownerIdx)
 
 
 PRI writeProbes() | idx, status
-' Write every probe, one block per command, before any is read.
+' Write every probe, one block per command, before any is read. The phase stops writing after
+' ERR_LIMIT refused writes.
 
     repeat idx from 0 to PROBES - 1
-        fillPattern(@wbuf, probeLba[idx])
-        status := sd.writeSectorRaw(probeLba[idx], @wbuf)
-        probeHeld[idx] := status                                                ' holds the write status until the read overwrites it
-        if status == 0
-            nWritten++
+        probeWriteSt[idx] := NOT_ATTEMPTED
+        if writeErrs < ERR_LIMIT
+            fillPattern(@wbuf, probeLba[idx])
+            status := sd.writeSectorRaw(probeLba[idx], @wbuf)
+            probeWriteSt[idx] := status
+            if status == 0
+                nWritten++
+            else
+                writeErrs++
+                if writeErrs >= ERR_LIMIT
+                    errLimitHit := TRUE
+        if (idx + 1) // PROGRESS_EVERY == 0
+            emitProgress(@"write", idx + 1)
 
 
 PRI readProbes() | idx, writeStatus, readStatus, misCount, firstOff, ownerIdx, bHeld
-' Read every probe back. A probe is held when its read returned and every byte matched; a sector
-' that holds another probe's pattern is noted as a wrap whatever else it shows.
+' Read every probe back. A probe is held when its write succeeded, its read returned and every byte
+' matched; a sector that holds another probe's pattern is noted as a wrap whatever else it shows.
+' The phase stops reading after ERR_LIMIT failed reads.
 
     repeat idx from 0 to PROBES - 1
-        writeStatus := probeHeld[idx]
+        writeStatus := probeWriteSt[idx]
         probeHeld[idx] := 0
-        bytefill(@rbuf, 0, 512)
-        readStatus := sd.readSectorRaw(probeLba[idx], @rbuf)
+        readStatus := NOT_ATTEMPTED
         bHeld := 0
-        if readStatus == 0
-            nReadOk++
-            misCount, firstOff := diffSector(@rbuf, probeLba[idx])
-            if misCount == 0
-                bHeld := 1
-                nHeld++
-                probeHeld[idx] := 1
+        if readErrs < ERR_LIMIT
+            bytefill(@rbuf, 0, 512)
+            readStatus := sd.readSectorRaw(probeLba[idx], @rbuf)
+            if readStatus == 0
+                nReadOk++
+                misCount, firstOff := diffSector(@rbuf, probeLba[idx])
+                if misCount == 0
+                    if writeStatus == 0
+                        bHeld := 1
+                        nHeld++
+                        probeHeld[idx] := 1
+                    else
+                        nLeftover++
+                else
+                    nMismatch++
+                    ownerIdx := patternOwner(@rbuf)
+                    if ownerIdx >= 0
+                        noteAlias(probeLba[idx], ownerIdx)
             else
-                nMismatch++
-                ownerIdx := patternOwner(@rbuf)
-                if ownerIdx >= 0
-                    noteAlias(probeLba[idx], ownerIdx)
+                readErrs++
+                if readErrs >= ERR_LIMIT
+                    errLimitHit := TRUE
         fmt.sFormatStr5(@keyBuf, KEYBUF_LEN, @"CAP-PROBE: idx=%d lba=%d write=%d read=%d match=%d", ...
             idx, probeLba[idx], writeStatus, readStatus, bHeld)
         emitRow()
+        if (idx + 1) // PROGRESS_EVERY == 0
+            emitProgress(@"read", idx + 1)
 
 
 PRI readLowSectors(claimed) | idx, lba, readStatus, ownerIdx, ownerLba
-' The fixed low sectors, examined for another probe's pattern.
+' The fixed low sectors, examined for another probe's pattern. The phase stops reading after
+' ERR_LIMIT failed reads.
 
     repeat idx from 0 to LOW_COUNT - 1
         lba := lowLba[idx]
-        if lba < claimed
+        if lba < claimed and lowErrs < ERR_LIMIT
             bytefill(@rbuf, 0, 512)
             readStatus := sd.readSectorRaw(lba, @rbuf)
             ownerLba := -1
@@ -394,17 +469,22 @@ PRI readLowSectors(claimed) | idx, lba, readStatus, ownerIdx, ownerLba
                     ownerLba := probeLba[ownerIdx]
                     if ownerLba <> lba
                         noteAlias(lba, ownerIdx)
+            else
+                lowErrs++
+                if lowErrs >= ERR_LIMIT
+                    errLimitHit := TRUE
             fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"CAP-LOW: lba=%d read=%d carries_pattern_of=%d", lba, readStatus, ownerLba)
             emitRow()
 
 
 PRI scanAliasSectors(claimed) | idx, kdx, partner, readStatus, ownerIdx
 ' For each probe and each power-of-two size below the claimed capacity, read the sector the probe
-' would land on if the card wrapped at that size, and look for a probe's pattern in it.
+' would land on if the card wrapped at that size, and look for a probe's pattern in it. The phase
+' stops reading after ERR_LIMIT failed reads.
 
     repeat idx from 0 to PROBES - 1
         repeat kdx from ALIAS_MIN_K to ALIAS_MAX_K
-            if (1 << kdx) < claimed
+            if (1 << kdx) < claimed and aliasReadErrs < ERR_LIMIT
                 partner := probeLba[idx] & ((1 << kdx) - 1)
                 if partner <> probeLba[idx]
                     bytefill(@rbuf, 0, 512)
@@ -417,9 +497,13 @@ PRI scanAliasSectors(claimed) | idx, kdx, partner, readStatus, ownerIdx
                                 noteAlias(partner, ownerIdx)
                     else
                         aliasReadErrs++
+                        if aliasReadErrs >= ERR_LIMIT
+                            errLimitHit := TRUE
+        if (idx + 1) // PROGRESS_EVERY == 0
+            emitProgress(@"alias", idx + 1)
 
 
-PRI runCheck() | sd.cid_t cid, status, psn, claimed, idx, verifiedTo, bWrap, p_wrap
+PRI runCheck() | sd.cid_t cid, status, psn, claimed, idx, verifiedTo, bWrap, p_wrap, p_stopped
 
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     if status < 0
@@ -458,8 +542,8 @@ PRI runCheck() | sd.cid_t cid, status, psn, claimed, idx, verifiedTo, bWrap, p_w
         sd.stop()
         return
 
-    fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"CAP-PLAN: claimed=%d first_probe=%d last_probe=%d probes=%d", ...
-        claimed, probeLba[0], probeLba[PROBES - 1], PROBES)
+    fmt.sFormatStr6(@keyBuf, KEYBUF_LEN, @"CAP-PLAN: claimed=%d first_probe=%d top_first_probe=%d last_probe=%d probes=%d low_probes=%d", ...
+        claimed, probeLba[0], probeLba[LOW_PROBES], probeLba[PROBES - 1], PROBES, LOW_PROBES)
     emitRow()
 
     writeProbes()
@@ -469,6 +553,9 @@ PRI runCheck() | sd.cid_t cid, status, psn, claimed, idx, verifiedTo, bWrap, p_w
 
     fmt.sFormatStr6(@keyBuf, KEYBUF_LEN, @"CAP-SUMMARY: written=%d read=%d held=%d aliases=%d alias_reads=%d alias_read_errors=%d", ...
         nWritten, nReadOk, nHeld, aliasFound, aliasReads, aliasReadErrs)
+    emitRow()
+    fmt.sFormatStr6(@keyBuf, KEYBUF_LEN, @"CAP-ERRORS: write=%d read=%d low=%d alias=%d unwritten_matches=%d limit=%d", ...
+        writeErrs, readErrs, lowErrs, aliasReadErrs, nLeftover, ERR_LIMIT)
     emitRow()
 
     verifiedTo := -1
@@ -481,12 +568,16 @@ PRI runCheck() | sd.cid_t cid, status, psn, claimed, idx, verifiedTo, bWrap, p_w
     p_wrap := @"no"
     if bWrap
         p_wrap := @"yes"
-    fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"CAPACITY: claimed=%d verified-to=%d wrap=%s", claimed, verifiedTo, p_wrap)
+    p_stopped := @"none"
+    if errLimitHit
+        p_stopped := @"error-limit"
+    fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"CAPACITY: claimed=%d verified-to=%d wrap=%s non_pow2_wrap=not-tested stopped=%s", ...
+        claimed, verifiedTo, p_wrap, p_stopped)
     emitRow()
 
     ' The self-check on what the run did.
-    if nHeld + nMismatch <> nReadOk
-        setBroken(@"probes held and not held do not add up to probes read")
+    if nHeld + nMismatch + nLeftover <> nReadOk
+        setBroken(@"probes held, mismatched and left over do not add up to probes read")
     if nReadOk > PROBES or nWritten > PROBES
         setBroken(@"more probes written or read than there are probes")
 
