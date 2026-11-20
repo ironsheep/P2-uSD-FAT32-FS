@@ -389,9 +389,22 @@ else
               loadconsts(o)
               next
           }
-          if (sect[key] == "CON" && match(code, /^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=/)) {
-              nm = substr(code, RSTART, RLENGTH); gsub(/[[:space:]]|=/, "", nm)
-              cname[key, ++ncon[key]] = nm; cline[key, ncon[key]] = ln
+          if (sect[key] == "CON") {
+              # Each comma-separated definition on the line is judged on its own. Two are not
+              # copies: one whose value refers to a constant of an object (NAME = obj.NAME, or an
+              # expression of one), which derives the value instead of restating it; and a DEBUG_
+              # symbol (DEBUG_MASK, DEBUG_COGS, DEBUG_PIN_*, DEBUG_BAUD), which the compiler reads
+              # from the CON block of each object, so every object that sets one must define it.
+              rest = code
+              while (match(rest, /[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=[^,]*/)) {
+                  def = substr(rest, RSTART, RLENGTH)
+                  rest = substr(rest, RSTART + RLENGTH)
+                  nm = def; sub(/[[:space:]]*=.*$/, "", nm)
+                  val = def; sub(/^[^=]*=[[:space:]]*/, "", val); sub(/[[:space:]]+$/, "", val)
+                  if (nm ~ /^DEBUG_/) continue
+                  if (val ~ /[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_]/) continue
+                  cname[key, ++ncon[key]] = nm; cline[key, ncon[key]] = ln
+              }
           } }
         END {
             for (k in nobj)

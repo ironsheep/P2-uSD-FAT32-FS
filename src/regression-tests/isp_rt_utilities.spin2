@@ -135,7 +135,11 @@ CON
   ' caller may use cog 7 (COG_BUS_MONITOR).
   COG_BUS_MONITOR    = 7      ' reserved for a bus monitor; never in DEBUG_COGS
 
-  HELPER_SLOTS       = COG_HELPER_LAST - COG_HELPER_BASE + 1      ' helper stacks the stack verdict can report
+  ' Helper stacks the stack verdict reports: one per cog from COG_HELPER_BASE to the last cog,
+  ' since the suites that start callers use cogs 3 to 7. HELPER_ARRAYS is how many separate
+  ' prepWorkerStacks() arrays it keeps.
+  HELPER_SLOTS       = COG_BUS_MONITOR - COG_HELPER_BASE + 1
+  HELPER_ARRAYS      = 4
 
 #ifdef RT_MEM_WATCH
   ' *** THE MEMORY WATCH (build with -D RT_MEM_WATCH). *** Cog 0 copies hub from $0 up to its
@@ -228,7 +232,7 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
 ' handshake state in DAT and their own buffers and geometry in VAR.
 
   numberTests       LONG    0            ' Total test count for the current test suite
-  subTestPer        LONG    0            ' Number of sub-checks expected per test
+  subTestPer        LONG    0            ' Number of sub-checks expected in each record of the open test (a test runs one record unless setCheckRecordCount() says more)
   passCount         LONG    0            ' Running count of passed tests
   failCount         LONG    0            ' Running count of failed tests
   passCountSub      LONG    0            ' Running count of passed sub-checks within a test
@@ -264,6 +268,14 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   openTestScored    LONG    0            ' TRUE once a score has been charged to openTest
   openTestNotRun    LONG    0            ' TRUE once recordNotRun() has marked openTest
 
+  ' What the suite declared it runs (see declareSuite()). Kept apart from the six-long ledger
+  ' block above, which the observer fingerprints.
+  expTests          LONG    0            ' Tests the suite opens, NOT RUN ones included; 0 = the suite declared nothing
+  expChecks         LONG    0            ' Sub-checks the suite runs in the tests that are not card-dependent
+  expCardList       LONG    0            ' Pointer to the zero-ended LONG list of card-dependent test numbers, 0 = none
+  fixedChecks       LONG    0            ' Sub-checks run so far in tests that are not on that list
+  subTestRecords    LONG    1            ' Records the open test runs of subTestPer checks each
+
   ' Cogs a suite deliberately left running after a worker timed out inside a driver call.
   ' A later launch onto one of them is refused as a consequence of that timeout, which the
   ' suite has already scored, and is not scored again.
@@ -287,9 +299,19 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   ' THE HELPER STACKS, REMEMBERED SO THE OBSERVER'S STACK VERDICT CAN READ THEM.
   ' prepWorkerStacks() records them as it prepares them; the verdict reads them from hub at
   ' a convergence point, whatever state the helper cogs are in.
-  helperStacks      LONG    0            ' Base of the helper-stack array, 0 = none registered
-  helperCount       LONG    0            ' How many helper stacks
-  helperLongs       LONG    0            ' The usable length of each, in longs
+  ' One entry per prepWorkerStacks() call, in call order: a second array is added beside the
+  ' first and never replaces it. A call that finds no entry free is counted in
+  ' helperRefused and fails the run when the totals are printed.
+  helperStacks      LONG    0[HELPER_ARRAYS]    ' Base of each registered helper-stack array, 0 = none
+  helperCount       LONG    0[HELPER_ARRAYS]    ' How many stacks each holds
+  helperLongs       LONG    0[HELPER_ARRAYS]    ' The usable length of each stack, in longs
+  helperArrays      LONG    0            ' Entries in use
+  helperRefused     LONG    0            ' Registrations that could not be kept
+
+  ' Cogs that scored although only the observer (cog 0) and the suite cog (cog 1) may. The
+  ' ledger above is read and written without a lock, which is sound only while one cog writes
+  ' it at a time; a score from any other cog sets that cog's bit here and fails the run.
+  foreignScorers    LONG    0
 
 #ifdef RT_MEM_WATCH
 DAT { memory watch -- written and read by cog 0 only }
@@ -417,7 +439,7 @@ DAT { report text held outside debug() -- see the note below }
   txtVerdictHead    BYTE    "* STACK VERDICT", 0
   txtVerdictWorker  BYTE    " worker", 0
   txtVerdictSuite   BYTE    "| suite", 0
-  txtVerdictHelpers BYTE    "| helpers", 0
+  txtWorkerGuardBroken BYTE "  WORKER STACK BYTE GUARD BROKEN: a byte after the worker's stack end mark is not $CC", 0
   txtExpectedNonZero BYTE   "(expected non-zero)", 0
   txtMismatchAtOffset BYTE  " mismatch at offset", 0
   txtPatternMismatch BYTE   "  Pattern mismatch at", 0
@@ -432,6 +454,7 @@ DAT { report text held outside debug() -- see the note below }
   txtCogLeftRunning BYTE    "left running; a later launch onto it is not scored again", 0
   txtSuiteCogStopped BYTE   "* SUITE COG: STOPPED after", 0
   txtSuiteCogOverflowed BYTE "ms -- the worker's stack overflowed, so its next command never returns", 0
+  txtSuiteCogDied   BYTE    "ms -- the suite cog is no longer running and never set its done flag", 0
   txtSuiteCogTimedOut BYTE  "* SUITE COG: TIMED OUT after", 0
   txtSuiteCogReporting BYTE "ms -- reporting anyway", 0
   txtWorkerOverflowHead BYTE "  WORKER STACK OVERFLOW: the worker wrote past the end of its", 0
@@ -450,6 +473,27 @@ DAT { report text held outside debug() -- see the note below }
   txtTitleCount     BYTE    "sub-check count declared above zero", 0
   txtWhyNotRun      BYTE    "NOT RUN asked of a test that already had a result", 0
   txtTitleNotRun    BYTE    "a NOT RUN test runs no checks", 0
+  txtWhyDeclare     BYTE    "suite declaration refused", 0
+  txtTitleDeclare   BYTE    "suite declaration valid", 0
+  txtWhyRecords     BYTE    "sub-check record count refused", 0
+  txtTitleRecords   BYTE    "sub-check record count declared above zero", 0
+
+' The suite declaration lines (see declareSuite() and checkExpectation()). The host reads
+' them: "* EXPECT: tests=<n> checks=<n> card-dependent=<n>" and one "* EXPECT: card-dependent
+' test #<n>" per listed test open a declared transcript, "* EXPECT MET" or "*  EXPECT MISMATCH"
+' close it, and "* EXPECT: undeclared" stands where a suite declared nothing.
+  txtDeclareHead    BYTE    "* EXPECT: tests=%u checks=%u card-dependent=%u", 0
+  txtDeclareListed  BYTE    "* EXPECT: card-dependent test #%u", 0
+  txtDeclareRefused BYTE    "  SUITE DECLARATION REFUSED: tests=%u checks=%u; the list must hold distinct ascending test numbers within the tests, and leave at least one test that always runs", 0
+  txtRecordsRefused BYTE    "  SUB-CHECK RECORD COUNT REFUSED: %d declared; a test runs at least one record", 0
+  txtExpectUndeclared BYTE  "* EXPECT: undeclared", 0
+  txtExpectMet      BYTE    "* EXPECT MET: %u tests, %u sub-checks in the fixed tests, %u of %u card-dependent tests NOT RUN", 0
+  txtExpectNoTests  BYTE    "*  EXPECT MISMATCH: no test was opened", 0
+  txtExpectTests    BYTE    "*  EXPECT MISMATCH: %u test(s) opened, %u declared", 0
+  txtExpectChecks   BYTE    "*  EXPECT MISMATCH: %u sub-check(s) run in the fixed tests, %u declared", 0
+  txtExpectNotRun   BYTE    "*  EXPECT MISMATCH: test #%u is NOT RUN and is not declared card-dependent", 0
+  txtSubCheckShort  BYTE    "  SUB-CHECK SHORTFALL: %u executed, %u declared (%u per record, %u record(s))", 0
+  txtSubCheckExcess BYTE    "  SUB-CHECK EXCESS: %u executed, %u declared (%u per record, %u record(s))", 0
 
 ' The NOT RUN lines (see recordNotRun() and ShowTestEndCounts()).
   txtNotRunRefused  BYTE    "  NOT RUN REFUSED: this test already has a result (a score, sub-checks or a NOT RUN mark) --", 0
@@ -671,12 +715,14 @@ PUB startTest(pTestDescription)
     initIfNotAlready()
     showSubTestResults()
     subTestPer := 1     ' reset AFTER the flush so the prior test scores with its own divisor
+    subTestRecords := 1
 
 #ifdef RT_MEM_WATCH
 #ifndef RT_MEM_WATCH_LIVE
     awaitWatchDrain()
 #endif
 #endif
+    noteScorer()
     numberTests++
     openTest := numberTests
     openTestScored := false
@@ -688,16 +734,32 @@ PUB startTest(pTestDescription)
     reportWitness()
 #endif
 
-PUB showSubTestResults() | passScaled, failScaled, total, executed
+PUB showSubTestResults() | passScaled, failScaled, total, executed, declared
 '' Display accumulated sub-test results and reset counters
 ''
 '' A test whose executed sub-check count is not a whole multiple of the declared
 '' subTestPer FAILS -- a partial record means declared checks never ran, which
 '' would otherwise score as a full pass.
+''
+'' In a suite that declared itself (declareSuite()) the rule is exact: the test runs
+'' subTestPer checks in each of subTestRecords records (setCheckRecordCount(), one by default),
+'' and a count above that fails as well as one below it. Whole records missing or doubled,
+'' and checks run in a test that declared none, are then failures and not multiples. Its
+'' checks are also added up, for the suite's declared total.
 
     executed := passCountSub + failCountSub
     if executed == 0
         return
+    if expTests <> 0
+        ifnot isCardDependent(openTest)
+            fixedChecks += executed
+        declared := subTestPer * subTestRecords
+        if executed <> declared
+            noteValues4(executed < declared ? @txtSubCheckShort : @txtSubCheckExcess, executed, declared, subTestPer, subTestRecords)
+            recordFail()
+            passCountSub := 0
+            failCountSub := 0
+            return
     if executed // subTestPer <> 0
         debug("  SUB-CHECK SHORTFALL: ", udec_(executed), " executed, ", udec_(subTestPer), " declared per record")
         recordFail()
@@ -777,8 +839,10 @@ PUB ShowTestEndCounts(stackDepth, stackSizeLongs) | missing, adjust, idx, listed
     if adjust <> 0
       ' The left side is the tests that ran: every test numbered, less those marked NOT RUN.
       debug("*  BAD TEST COUNTS: ", udec_(numberTests - notRunCount), " <> ", udec_(passCount + failCount), " (", udec_(missing), " test(s) scored nothing, ", udec_(surplusRecords), " surplus score(s), first in test #", udec_(firstSurplus), ")")
-      if missing > 0
-        debug("*  SCORED NOTHING: test #", udec_long_array_(@ids, missing <# ID_LIST_MAX))
+      if missing > ID_LIST_MAX
+        debug("*  SCORED NOTHING: test #", udec_long_array_(@ids, ID_LIST_MAX), " and ", udec_(missing - ID_LIST_MAX), " more")
+      elseif missing > 0
+        debug("*  SCORED NOTHING: test #", udec_long_array_(@ids, missing))
       ' A startTest() whose body recorded nothing would vanish GREEN: the only
       ' trace is the warning line above, and the harness parses ONLY the totals
       ' line below. Score the discrepancy as failures so the parsed line carries it.
@@ -801,6 +865,22 @@ PUB ShowTestEndCounts(stackDepth, stackSizeLongs) | missing, adjust, idx, listed
         debug("* NOT RUN: ", udec_(notRunCount), " (test #", udec_long_array_(@ids, listed <# ID_LIST_MAX), " and more)")
       else
         debug("* NOT RUN: ", udec_(notRunCount), " (test #", udec_long_array_(@ids, listed), ")")
+
+    ' The ledger has one writer at a time only while just the observer and the suite cog score.
+    ' Each other cog that scored, and each helper-stack array that could not be kept for the
+    ' stack verdict, adds one failure to the totals line.
+    if foreignScorers <> 0
+      noteValue(@"*  LEDGER WRITERS: cogs %x scored, and only the observer and the suite cog may", foreignScorers)
+      failCount += ones(foreignScorers)
+    if helperRefused <> 0
+      noteValue(@"*  HELPER STACKS NOT KEPT: %u registration(s) refused", helperRefused)
+      failCount += helperRefused
+
+    ' *** WHAT THE SUITE SAID IT WOULD RUN, HELD AGAINST WHAT IT RAN, BEFORE THE TOTALS. *** Each
+    ' broken expectation adds one failure to the totals line, so a run that opened too few or
+    ' too many tests, ran too few or too many checks, or left a test NOT RUN that no card
+    ' accounts for cannot print a clean line.
+    failCount += checkExpectation()
     debug("* ", udec_(numberTests), " Tests - Pass: ", udec_(passCount), ", Fail: ", udec_(failCount))
     note(@txtRuleEquals)
 
@@ -821,6 +901,87 @@ PUB ShowTestEndCounts(stackDepth, stackSizeLongs) | missing, adjust, idx, listed
     waitms(500)
 
 
+
+PUB declareSuite(expectedTests, expectedFixedChecks, pCardDependent) | pEntry, prior, nListed, bValid
+'' Declare what the suite runs, from go() before the suite cog launches
+''
+'' @param expectedTests - tests the suite opens in a build and run that finds nothing wrong,
+''                        NOT RUN ones included (a NOT RUN test keeps its number), 1 or more
+'' @param expectedFixedChecks - sub-checks run in all the tests that are not card-dependent,
+''                        0 or more
+'' @param pCardDependent - pointer to a zero-ended list of LONG test numbers, ascending, of the
+''                        tests whose run depends on the card in the socket: each may be marked
+''                        NOT RUN, or run fewer or more checks on a card of another kind. 0 for none
+''
+'' Three facts, kept apart. THE TESTS are every number startTest() hands out; the totals line
+'' must read exactly this many, so a test never opened, an early return and a test opened twice
+'' all show. THE FIXED CHECKS are the sub-checks of every test not on the list; they must add up
+'' to exactly this many, which catches a record missing from, or added to, a test that still
+'' balances against its own count. THE CARD-DEPENDENT LIST is the only place a NOT RUN is
+'' accepted: a NOT RUN test off the list fails the suite, the list must leave one test that
+'' always runs, so a suite that is NOT RUN throughout cannot pass, and a listed test is held to
+'' its own declared count whether it runs or not. The checks of the listed tests are not in
+'' the total, because a card changes how many they run.
+''
+'' The numbers are counted once, from a transcript of a run on a card that runs everything, and
+'' written into the suite. A suite with no transcript yet is pinned from a count of its source,
+'' and the first transcript confirms or corrects that count. A test added or removed moves the test count and fails the next run,
+'' printing both numbers: the declaration is re-counted by the person who changed the suite.
+'' A list that is not distinct, ascending and within the tests is refused and fails the suite.
+'' A suite that never calls this is reported as undeclared, and is held only to the checks
+'' every suite gets.
+''
+'' @local pEntry - The list entry being read
+'' @local prior - The test number before it
+'' @local nListed - Entries in the list
+'' @local bValid - The declaration holds together
+
+    initIfNotAlready()
+    bValid := expectedTests >= 1 AND expectedTests < ID_TRACK_TESTS AND expectedFixedChecks >= 0
+    nListed := 0
+    prior := 0
+    pEntry := pCardDependent
+    if bValid AND pEntry <> 0
+        repeat while LONG[pEntry] <> 0
+            if LONG[pEntry] <= prior OR LONG[pEntry] > expectedTests
+                bValid := false
+                quit
+            prior := LONG[pEntry]
+            nListed++
+            pEntry += 4
+        if nListed >= expectedTests
+            bValid := false
+    ifnot bValid
+        noteValues2(@txtDeclareRefused, expectedTests, expectedFixedChecks)
+        failCurrentTest(@txtWhyDeclare, @txtTitleDeclare)
+        return
+
+    expTests := expectedTests
+    expChecks := expectedFixedChecks
+    expCardList := pCardDependent
+    fixedChecks := 0
+    noteValues3(@txtDeclareHead, expectedTests, expectedFixedChecks, nListed)
+    pEntry := pCardDependent
+    repeat nListed
+        noteValue(@txtDeclareListed, LONG[pEntry])
+        pEntry += 4
+
+PUB setCheckRecordCount(records)
+'' Set the number of records the open test runs, each of setCheckCountPerTest() checks
+''
+'' @param records - the number of records, 1 or more; 1 until this is called, and put back to 1
+''                  by each startTest()
+''
+'' A suite that declared itself (declareSuite()) requires the test to run exactly the declared
+'' checks in every declared record. In any other suite the count is kept and not enforced.
+'' A count below 1 is refused and fails the open test once, as a refused check count does.
+
+    if records < 1
+        initIfNotAlready()
+        noteValue(@txtRecordsRefused, records)
+        failCurrentTest(@txtWhyRecords, @txtTitleRecords)
+        return
+    subTestRecords := records
 
 PUB setCheckCountPerTest(checksPerTest)
 '' Set the number of subtests per record/group
@@ -846,7 +1007,11 @@ PUB evaluateSubValue(actualValue, pMessage, expectedValue) | bPassed, pPassFail
 '' @param actualValue - the value produced by the code under test
 '' @param pMessage - pointer to description string
 '' @param expectedValue - the value the code under test should have produced
+''
+'' A sub-check made before any test is open is counted, not lost: it is held until the next
+'' flush and then scored against no test, which the count check reports.
 
+    initIfNotAlready()                                  ' the first initialisation clears the sub-check counts, so it comes before they move
     bPassed := actualValue == expectedValue
     pPassFail := !bPassed ? @"Sub-FAIL" : @"pass"
     ifnot bPassed
@@ -865,6 +1030,7 @@ PUB evaluateSubValueHex(actualValue, pMessage, expectedValue) | bPassed, pPassFa
 '' @param pMessage - pointer to description string
 '' @param expectedValue - the value the code under test should have produced
 
+    initIfNotAlready()                                  ' as evaluateSubValue()
     bPassed := actualValue == expectedValue
     pPassFail := !bPassed ? @"Sub-FAIL" : @"pass"
     ifnot bPassed
@@ -883,6 +1049,7 @@ PUB evaluateSubBool(actualBool, pMessage, expectedBool) | bPassed, pPassFail
 '' @param pMessage - pointer to description string
 '' @param expectedBool - the boolean the code under test should have produced
 
+    initIfNotAlready()                                  ' as evaluateSubValue()
     bPassed := (actualBool <> 0) == (expectedBool <> 0)
     pPassFail := !bPassed ? @"Sub-FAIL" : @"pass"
     ifnot bPassed
@@ -1015,7 +1182,13 @@ PUB perRunNonce() : nonce
 '' would let one stale sector in 256 through. Byte patterns therefore take their bytes from
 '' nonceByte(), fillBufferWithNonce() and verifyBufferNonce(), which carry all 32 bits; a
 '' pattern built of longs can XOR the nonce in whole.
+''
+'' The nonce is captured by the first cog to call this. initIfNotAlready() runs first and
+'' takes it on the cog that opens the run's first test, before any suite can have started a
+'' helper cog, so the first capture is made by one cog and a later reader never sees a
+'' different value.
 
+    initIfNotAlready()
     if nonceCaptured == 0
         nonceValue := getrnd() ^ getct()
         nonceCaptured := 1
@@ -1159,15 +1332,22 @@ PUB evaluateBufferMatch(pActualBuf, pExpectedBuf, length, pMessage) | bPassed, i
 '' @param pExpectedBuf - pointer to the buffer holding the expected bytes
 '' @param length - number of bytes to compare
 '' @param pMessage - pointer to description string
+''
+'' An empty range compares nothing and is a failure, as in bytesEqual(): a length of 0 or less
+'' prints one line naming the length and scores a failure, so a length computed wrongly as zero
+'' cannot pass as a matched buffer.
 
-    bPassed := true
+    bPassed := length > 0
     mismatchIdx := -1
-    repeat idx from 0 to length - 1
-        if BYTE[pActualBuf][idx] <> BYTE[pExpectedBuf][idx]
-            bPassed := false
-            mismatchIdx := idx
-            quit
-    ifnot bPassed
+    if bPassed
+        repeat idx from 0 to length - 1
+            if BYTE[pActualBuf][idx] <> BYTE[pExpectedBuf][idx]
+                bPassed := false
+                mismatchIdx := idx
+                quit
+    if length <= 0
+        noteValues2(@"  %s: empty range, length %d, nothing compared", pMessage, length)
+    elseifnot bPassed
         noteValues2(@"  %s: mismatch at offset %u", pMessage, mismatchIdx)
         noteValues2(@"    Got: %b Expected: %b", BYTE[pActualBuf][mismatchIdx], BYTE[pExpectedBuf][mismatchIdx])
     else
@@ -1271,6 +1451,43 @@ PUB verifyBufferPattern(pBuffer, length, startValue) : bMatch | idx, expected
         if BYTE[pBuffer][idx] <> expected
             bMatch := false
             noteValues3(@"  Pattern mismatch at %u: got %b expected %b", idx, BYTE[pBuffer][idx], expected)
+            quit
+
+PUB fillBufferWithSeededPattern(pBuffer, length, seed) | idx
+'' Fill buffer with a seeded pattern that does not repeat every 256 bytes
+''
+'' @param pBuffer - pointer to buffer to fill
+'' @param length - number of bytes to fill
+'' @param seed - the pattern's first byte; a different seed gives a different pattern
+''
+'' The byte at an index is the seed, plus the index, plus a step for every 256 indexes
+'' (seededPatternByte()), so a sector copied 256 bytes along from where it belongs does not read
+'' as the sector itself, which fillBufferWithPattern()'s pattern would. Two seeds that differ in their
+'' low byte differ at every byte, and the pattern repeats every 65536 bytes, so it is good for lengths up to that.
+
+    if length <= 0                                      ' from 0 to -1 counts DOWN: it would write index -1
+        return
+    repeat idx from 0 to length - 1
+        BYTE[pBuffer][idx] := seededPatternByte(seed, idx)
+
+PUB firstSeededPatternMismatch(pBuffer, length, seed) : offset | idx
+'' Find where a buffer first stops following the seeded pattern, without printing or scoring
+''
+'' @param pBuffer - pointer to buffer to check
+'' @param length - number of bytes to check
+'' @param seed - the seed the pattern was filled with
+'' @returns offset - the offset of the first byte that differs, -1 when every byte matches, or
+''                   -2 when length is not at least 1 (nothing was compared)
+''
+'' The quiet counterpart of fillBufferWithSeededPattern(), for a check whose mismatch is an
+'' expected outcome and must not be printed as if it were a failure.
+
+    if length <= 0
+        return -2
+    offset := -1
+    repeat idx from 0 to length - 1
+        if BYTE[pBuffer][idx] <> seededPatternByte(seed, idx)
+            offset := idx
             quit
 
 PUB verifyBufferValue(pBuffer, length, expectedByte) : bMatch | idx
@@ -1418,14 +1635,10 @@ PUB initAndCheckGuard(pGuardStart, pMessage) : bIntact
 
 con { card-aware test helpers }
 
-' Card-aware test helpers prevent tests from accidentally testing card-physics
-' issues (erase-block stress, wrong timeouts) when they intend to test driver
-' behavior. Tests should call cacheCardProfile() once after mount, then use
-' the helpers below to compute card-appropriate sector layouts and timeouts.
-'
-' This pattern decouples test correctness from card class. A test that strides
-' across erase blocks works correctly on SDSC (32-sector blocks) and SDHC
-' (128-sector blocks) without any card-class-specific code in the test.
+' Card-aware test helpers keep a test that means to exercise the driver from landing on
+' card-physics issues (erase-block stress). A test calls cacheCardProfile() once after mount,
+' then asks safeTestRegionStart() for a sector past the volume's metadata and aligned to the
+' card's erase block, whatever the card's block size (32 sectors on SDSC, 128 on SDHC).
 
 PUB cacheCardProfile(eraseBlk, capacity, readTimeoutMs, writeTimeoutMs, maxSpiHz, mfrId, cardClass)
 '' Cache card characteristics for use by card-aware helpers below.
@@ -1460,7 +1673,9 @@ PUB safeTestRegionStart() : sector
 '' to 40000 sectors). Picks sector 100,000 rounded up to the next erase
 '' block boundary, clamped to never exceed half of card capacity.
 ''
-'' Requires cacheCardProfile() called first.
+'' Requires cacheCardProfile() called first. With no erase block size cached the sector is
+'' 100,000 unaligned, and a half-capacity clamp is applied only when both the erase block size
+'' and the capacity are known.
 ''
 '' @returns sector - first sector of safe test region, erase-block-aligned
 
@@ -1468,66 +1683,9 @@ PUB safeTestRegionStart() : sector
     if profileEraseBlockSectors > 0
         ' Round up to next erase block boundary
         sector := ((sector + profileEraseBlockSectors - 1) / profileEraseBlockSectors) * profileEraseBlockSectors
-    if profileCapacitySectors > 0 and sector > profileCapacitySectors / 2
-        ' Clamp: don't exceed half of card capacity
-        sector := (profileCapacitySectors / 2) / profileEraseBlockSectors * profileEraseBlockSectors
-
-PUB nonAdjacentSectors(requestedSectors, pSectorList) : returnedCount | base, idx, candidate
-'' Fill pSectorList (LONG array of size requestedSectors) with sector numbers, each in a
-'' different erase block. First sector is safeTestRegionStart(); subsequent
-'' sectors stride by profileEraseBlockSectors so each lands in its own block.
-''
-'' If requestedSectors would exceed available strides before card capacity, returns
-'' fewer entries (returnedCount < requestedSectors). Caller should check the return.
-''
-'' Requires cacheCardProfile() called first.
-''
-'' @param requestedSectors - desired number of non-adjacent sectors
-'' @param pSectorList - pointer to LONG array of at least `requestedSectors` entries
-'' @returns returnedCount - actual number of sectors written
-
-    base := safeTestRegionStart()
-    returnedCount := 0
-    repeat idx from 0 to requestedSectors - 1
-        candidate := base + idx * profileEraseBlockSectors
-        if profileCapacitySectors > 0 and candidate >= profileCapacitySectors
-            quit
-        LONG[pSectorList][idx] := candidate
-        returnedCount++
-
-PUB blockAlignedRange(sectorCount) : startSector
-'' Return the start of an erase-block-aligned range. For tests that want to
-'' write a complete erase block (whole-block-erase fast path on the card) or
-'' a multiple of one. The returned start is safeTestRegionStart(); the caller
-'' is responsible for staying inside card capacity.
-''
-'' Requires cacheCardProfile() called first.
-''
-'' @param sectorCount - desired range size in sectors (informational only; it
-''                      does not affect the returned start)
-'' @returns startSector - first sector of the aligned range
-
-    startSector := safeTestRegionStart()
-
-PUB cardAdjustedTimeoutMs(baseMs) : adjustedMs
-'' Scale a base timeout (suitable for typical SDHC) up if the card profile
-'' indicates slower behavior (SDSC class). For SDSC the multiplier is
-'' larger because TAAC and R2W_FACTOR can produce much longer real-world
-'' timeouts than SDHC's spec-mandated constants.
-''
-'' Requires cacheCardProfile() called first.
-''
-'' @param baseMs - base timeout in milliseconds
-'' @returns adjustedMs - max(baseMs, profile-derived minimum)
-
-    if profileCardClass == 0
-        ' SDSC: scale by 4x and floor at the card's reported read timeout
-        adjustedMs := baseMs * 4
-        if adjustedMs < profileReadTimeoutMs
-            adjustedMs := profileReadTimeoutMs
-    else
-        ' SDHC/SDXC: scale by 2x as a safety margin
-        adjustedMs := baseMs * 2
+        if profileCapacitySectors > 0 and sector > profileCapacitySectors / 2
+            ' Clamp: don't exceed half of card capacity
+            sector := (profileCapacitySectors / 2) / profileEraseBlockSectors * profileEraseBlockSectors
 
 PUB profileReport()
 '' Format-print the cached card profile to debug output. Useful at the start
@@ -1982,9 +2140,21 @@ PUB prepWorkerStacks(pStacks, nWorkers, nLongs) | idx, strideBytes
 
     ' Registered here, for the same reason prepWatchedStack() registers the suite stack: this
     ' is the one call every suite with helper cogs already makes.
-    helperStacks := pStacks
-    helperCount := nWorkers
-    helperLongs := nLongs
+    ' A second array is kept beside the first; calling again for an array already kept updates
+    ' that entry instead of using another.
+    initIfNotAlready()
+    idx := 0
+    repeat while idx < helperArrays and helperStacks[idx] <> pStacks
+        idx++
+    if idx < HELPER_ARRAYS and nWorkers > 0 and nWorkers <= HELPER_SLOTS
+        helperStacks[idx] := pStacks
+        helperCount[idx] := nWorkers
+        helperLongs[idx] := nLongs
+        if idx == helperArrays
+            helperArrays++
+    else
+        helperRefused++
+        noteValues4(@"  HELPER STACKS NOT KEPT: %d stacks at %x; at most %u arrays are kept, of at most %u stacks each", nWorkers, pStacks, HELPER_ARRAYS, HELPER_SLOTS)
 
 PUB workerStack(pStacks, idx, nLongs) : pStack
 '' The guarded base address for worker idx's stack, for the cogspin() call itself.
@@ -2028,7 +2198,7 @@ PUB reportWorkerStacks(pStacks, nWorkers, nLongs) | idx, strideBytes, pStack, de
             startTest(@"worker stack watermark within bounds")
             recordFail()
 
-PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorkerState) : peak | elapsed, started, nextTick, bOverflow, pWhen, wDepth, wLongs, bEndOk, bGuardOk, seenMs, movedMs, ledgerCrc, stackCrc, crc, bWiped, bStalled
+PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorkerState) : peak | elapsed, started, nextTick, bOverflow, pWhen, wDepth, wLongs, bEndOk, bGuardOk, seenMs, movedMs, ledgerCrc, stackCrc, crc, bWiped, bStalled, bGone
 '' Watch a launched suite cog until it finishes, then report what its stack did.
 ''
 '' *** COG 0 IS A MONITOR HERE, NOT A PARTICIPANT. *** It touches no SD hardware, allocates
@@ -2106,6 +2276,7 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
 '' @local crc - This poll's fingerprint, compared with the two above
 '' @local bWiped - TRUE once a tick reads "never ran" from a worker already seen running
 '' @local bStalled - TRUE while a printed SUITE STALL has not yet been followed by movement
+'' @local bGone - TRUE once the suite cog reads stopped; with its done flag still clear, the suite died
 
   if suiteCog < 0
     note(@txtSuiteLaunchNo)
@@ -2119,6 +2290,7 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
   movedMs := 0
   bWiped := false
   bStalled := false
+  bGone := false
   ledgerCrc := getcrc(@numberTests, MOVE_CRC_POLY, LEDGER_LONGS * 4)
   stackCrc := getcrc(pStack, MOVE_CRC_POLY, nStackLongs * 4)
 #ifdef RT_MEM_WATCH
@@ -2196,7 +2368,19 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
           seenMs := elapsed
       elseif seenMs >= 0 AND wDepth <> NO_STACK_INSTRUMENTATION
         bWiped := true
-  while LONG[pDoneFlag] == 0 AND elapsed < timeoutMs AND NOT bOverflow AND NOT bWiped
+    ' A suite cog that has stopped without setting its done flag. The cog is read BEFORE the
+    ' flag in the loop condition: a suite sets the flag and then ends, so a cog read as stopped
+    ' has already published its flag, and a stop with the flag still clear is a suite that died.
+    bGone := cogchk(suiteCog) == 0
+  while LONG[pDoneFlag] == 0 AND elapsed < timeoutMs AND NOT bOverflow AND NOT bWiped AND NOT bGone
+
+  ' A wipe that happened after the last tick line, or in a run too short to have one, is read
+  ' here once more: the driver only ever raises the worker's depth, so a worker seen running
+  ' that now reads "never ran" had its state overwritten.
+  if NOT bWiped AND seenMs >= 0 AND pWorkerState <> 0
+    wDepth, wLongs, bEndOk, bGuardOk := pWorkerState():4
+    if wDepth < 0 AND wDepth <> NO_STACK_INSTRUMENTATION
+      bWiped := true
 
 #ifdef RT_WATCH
   watch.settle()                                        ' a write just before the loop ended is compared first
@@ -2226,6 +2410,11 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
     if bOverflow
       pWhen := @"overflow"
       noteValues3(@"%s %u %s", @txtSuiteCogStopped, elapsed, @txtSuiteCogOverflowed)
+    elseif bGone
+      pWhen := @"suite cog stopped"
+      noteValues3(@"%s %u %s", @txtSuiteCogStopped, elapsed, @txtSuiteCogDied)
+      startTest(@"suite cog ran to its end")
+      recordFail()
     else
       pWhen := @"timeout"
       noteValues3(@"%s %u %s", @txtSuiteCogTimedOut, elapsed, @txtSuiteCogReporting)
@@ -2258,15 +2447,17 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
     recordFail()
 
 CON ' ---- Private helpers ----
-PRI noteArgs(pFormat, pValues) | pLine, pOut, pLimit, ch, nextArg, value, pText, bDone
+PRI noteArgs(pFormat, pValues) | pLine, pOut, pLimit, ch, nextArg, value, pText, bDone, bCut
 ' Build one line from a format and the values it names (see noteValue()), then print it. A line
 ' that fills the buffer first is cut there and ends in a tilde, so a cut line is never mistaken
-' for a whole one.
+' for a whole one. That holds for a cut in the format text and for a cut inside a %s string,
+' the last item of the line included.
     pLine := @noteLine + cogid() * NOTE_LINE_MAX
     pOut := pLine
     pLimit := pLine + NOTE_LINE_MAX - NOTE_LINE_SLACK
     nextArg := 0
     bDone := false
+    bCut := false
     repeat while pOut < pLimit
         ch := BYTE[pFormat]
         pFormat++
@@ -2305,11 +2496,13 @@ PRI noteArgs(pFormat, pValues) | pLine, pOut, pLimit, ch, nextArg, value, pText,
                     BYTE[pOut] := BYTE[pText]
                     pOut++
                     pText++
+                if BYTE[pText] <> 0
+                    bCut := true                        ' the string did not fit: the format may be spent, the line is still cut
             other:
                 BYTE[pOut] := "%"
                 BYTE[pOut + 1] := ch
                 pOut += 2
-    if not bDone and BYTE[pFormat] <> 0
+    if bCut or (not bDone and BYTE[pFormat] <> 0)
         BYTE[pOut] := "~"
         pOut++
     BYTE[pOut] := 0
@@ -2684,26 +2877,27 @@ PRI markText(depth, bIntact) : pText
 
     pText := (depth < 0) ? @"n/a" : intactText(bIntact)
 
-PRI reportStackVerdict(pWhen, pWorkerState, pStack, nStackLongs, bWiped) | depth, nLongs, bEndOk, bGuardOk, suiteDepth, nHelpers, idx, bHelpersOk, pNever, helperDepth[HELPER_SLOTS]
-' The ONE line that says whether stack depth can be excluded from a failing outcome, read
-' from hub on the observer's cog at a convergence point. It names the convergence point and
+PRI reportStackVerdict(pWhen, pWorkerState, pStack, nStackLongs, bWiped) | depth, nLongs, bEndOk, bGuardOk, suiteDepth, pNever
+' The lines that say whether stack depth can be excluded from a failing outcome, read from
+' hub on the observer's cog at a convergence point. The first names the convergence point and
 ' carries, in this order:
 '   worker  -- the driver worker's high-water mark of its STACK_SIZE, its end mark and its
 '              byte guard, or "never ran";
-'   suite   -- the suite cog's high-water mark and end mark;
-'   helpers -- each registered helper cog's high-water mark, and whether all their end marks
-'              are intact. Omitted when the suite registered none.
+'   suite   -- the suite cog's high-water mark and end mark.
 ' The line's shape, with its fields named:
-'   * STACK VERDICT (<when>): worker=<depth> of <size> end=<intact|BROKEN> guard=<intact|BROKEN> | suite=<depth> of <size> end=<intact|BROKEN> | helpers=<depth>, <depth> of <size> end=<intact|BROKEN>
+'   * STACK VERDICT (<when>): worker=<depth> of <size> end=<intact|BROKEN> guard=<intact|BROKEN> | suite=<depth> of <size> end=<intact|BROKEN>
+' It is followed by one line for each helper-stack array the suite registered, in the order
+' it registered them (see reportHelperVerdict()).
 '
 ' An outcome excludes stack depth only when every watermark is below its size and every end
-' mark and guard reads intact. A worker end mark that reads BROKEN is scored here as WORKER
-' STACK OVERFLOW. The suite's and the helpers' own scoring stays where it is, after the
-' suite ends (observeSuiteCog() and reportWorkerStacks()), so nothing is scored twice.
+' mark and guard reads intact. A worker end mark or byte guard that reads BROKEN is scored
+' here as a failing test of its own. The suite's and the helpers' own scoring stays where it
+' is, after the suite ends (observeSuiteCog() and reportWorkerStacks()), so nothing is scored
+' twice.
 '
-' Silent when there is no worker to report: pWorkerState is 0 when the suite has no driver
-' or its driver is built without SD_INCLUDE_STACK_CHECK. The suite stack is still on every
-' tick line and on the SUITE STACK WATERMARK line.
+' The worker line is silent when there is no worker to report: pWorkerState is 0 when the suite
+' has no driver or its driver is built without SD_INCLUDE_STACK_CHECK. The suite stack is
+' still on every tick line and on the SUITE STACK WATERMARK line.
 '
 ' @param pWhen - How the observation ended: "suite end", "overflow", "timeout", "suite silent"
 '                or "worker wiped"
@@ -2713,38 +2907,56 @@ PRI reportStackVerdict(pWhen, pWorkerState, pStack, nStackLongs, bWiped) | depth
 ' @param bWiped - TRUE when the worker was seen running and now reads "never ran", so the
 '                 worker field says WIPED instead of repeating a reading known to be false
 ' @local pNever - The worker field's text when the depth word reads "never ran"
-' @local helperDepth - The helpers' high-water marks, contiguous so one formatter prints them
 
+    reportHelperVerdict(pWhen)
     if pWorkerState == 0
         return
     depth, nLongs, bEndOk, bGuardOk := pWorkerState():4
 
     suiteDepth := stk.getStackDepth(pStack, nStackLongs)
-    nHelpers := helperCount <# HELPER_SLOTS
-    bHelpersOk := true
-    idx := 0
-    repeat nHelpers
-        helperDepth[idx] := stk.getStackDepth(helperStacks + idx * (helperLongs + 1) * 4, helperLongs)
-        bHelpersOk &= stk.isStackGuardIntact(helperStacks + idx * (helperLongs + 1) * 4, helperLongs)
-        idx++
 
     if depth < 0
         pNever := bWiped ? @"WIPED (seen running, now reads never ran)" : @"never ran"
-        if nHelpers > 0
-            debug(zstr_(@txtVerdictHead), " (", zstr_(pWhen), "):", zstr_(@txtVerdictWorker), "=", zstr_(pNever), " ", zstr_(@txtVerdictSuite), "=", udec_(suiteDepth), " of ", udec_(nStackLongs), " end=", zstr_(guardText(pStack, nStackLongs)), " ", zstr_(@txtVerdictHelpers), "=", udec_long_array_(@helperDepth, nHelpers), " of ", udec_(helperLongs), " end=", zstr_(intactText(bHelpersOk)))
-        else
-            debug(zstr_(@txtVerdictHead), " (", zstr_(pWhen), "):", zstr_(@txtVerdictWorker), "=", zstr_(pNever), " ", zstr_(@txtVerdictSuite), "=", udec_(suiteDepth), " of ", udec_(nStackLongs), " end=", zstr_(guardText(pStack, nStackLongs)))
+        debug(zstr_(@txtVerdictHead), " (", zstr_(pWhen), "):", zstr_(@txtVerdictWorker), "=", zstr_(pNever), " ", zstr_(@txtVerdictSuite), "=", udec_(suiteDepth), " of ", udec_(nStackLongs), " end=", zstr_(guardText(pStack, nStackLongs)))
         return
 
-    if nHelpers > 0
-        debug(zstr_(@txtVerdictHead), " (", zstr_(pWhen), "):", zstr_(@txtVerdictWorker), "=", udec_(depth), " of ", udec_(nLongs), " end=", zstr_(intactText(bEndOk)), " guard=", zstr_(intactText(bGuardOk)), " ", zstr_(@txtVerdictSuite), "=", udec_(suiteDepth), " of ", udec_(nStackLongs), " end=", zstr_(guardText(pStack, nStackLongs)), " ", zstr_(@txtVerdictHelpers), "=", udec_long_array_(@helperDepth, nHelpers), " of ", udec_(helperLongs), " end=", zstr_(intactText(bHelpersOk)))
-    else
-        debug(zstr_(@txtVerdictHead), " (", zstr_(pWhen), "):", zstr_(@txtVerdictWorker), "=", udec_(depth), " of ", udec_(nLongs), " end=", zstr_(intactText(bEndOk)), " guard=", zstr_(intactText(bGuardOk)), " ", zstr_(@txtVerdictSuite), "=", udec_(suiteDepth), " of ", udec_(nStackLongs), " end=", zstr_(guardText(pStack, nStackLongs)))
+    debug(zstr_(@txtVerdictHead), " (", zstr_(pWhen), "):", zstr_(@txtVerdictWorker), "=", udec_(depth), " of ", udec_(nLongs), " end=", zstr_(intactText(bEndOk)), " guard=", zstr_(intactText(bGuardOk)), " ", zstr_(@txtVerdictSuite), "=", udec_(suiteDepth), " of ", udec_(nStackLongs), " end=", zstr_(guardText(pStack, nStackLongs)))
 
     if NOT bEndOk
         noteValues3(@"%s %u-%s", @txtWorkerOverflowHead, nLongs, @txtWorkerOverflowTail)
         startTest(@"worker stack end mark intact")
         recordFail()
+    if NOT bGuardOk
+        note(@txtWorkerGuardBroken)
+        startTest(@"worker stack byte guard intact")
+        recordFail()
+
+PRI reportHelperVerdict(pWhen) | arrayIdx, nHelpers, idx, pArray, nLongs, bHelpersOk, helperDepth[HELPER_SLOTS]
+' One line for each helper-stack array prepWorkerStacks() kept, in the order it kept them:
+'   * STACK VERDICT (<when>): helpers<n>=<depth> <depth> of <size> end=<intact|BROKEN>
+' where <n> counts from 1, the depths are in stack order and end= is BROKEN when any of that
+' array's guard longs is. Printed for every registered array, whatever the worker's state.
+'
+' @param pWhen - How the observation ended, as for reportStackVerdict()
+' @local arrayIdx - The array being reported
+' @local nHelpers - Stacks in that array
+' @local idx - The stack being read
+' @local pArray - The array's base
+' @local nLongs - The usable length of each of its stacks
+' @local bHelpersOk - Every guard long of the array reads intact
+' @local helperDepth - The array's high-water marks, contiguous so one formatter prints them
+
+    arrayIdx := 0
+    repeat helperArrays                                 ' a count, not a range: no array registered is no pass
+        pArray := helperStacks[arrayIdx]
+        nHelpers := helperCount[arrayIdx]
+        nLongs := helperLongs[arrayIdx]
+        bHelpersOk := true
+        repeat idx from 0 to nHelpers - 1
+            helperDepth[idx] := stk.getStackDepth(pArray + idx * (nLongs + 1) * 4, nLongs)
+            bHelpersOk &= stk.isStackGuardIntact(pArray + idx * (nLongs + 1) * 4, nLongs)
+        debug(zstr_(@txtVerdictHead), " (", zstr_(pWhen), "): helpers", udec_(arrayIdx + 1), "=", udec_long_array_(@helperDepth, nHelpers), " of ", udec_(nLongs), " end=", zstr_(intactText(bHelpersOk)))
+        arrayIdx++
 
 PRI reportGroupStackDepth() | depth
 ' Depth of the watched suite stack at a test-group boundary, from the suite cog itself.
@@ -2790,6 +3002,7 @@ PRI scoreRecordFor(testNum, bPassed) | slot, bitMask
 ' @local bitMask - testNum's bit in that long
 
     initIfNotAlready()
+    noteScorer()
     if bPassed AND testNum > 0 AND markedFailTest == testNum
         bPassed := false
         noteValue(@"   -> FAIL (%s in this test)", markedFailWhy)
@@ -2818,6 +3031,21 @@ PRI scoreRecordFor(testNum, bPassed) | slot, bitMask
         passCount++
     else
         failCount++
+
+PRI noteScorer() | me
+' Note a score made by a cog that may not write the ledger. The ledger is read and changed
+' without a lock; that is sound while one cog writes at a time, which holds when only the
+' observer (cog 0, outside the suite cog's run) and the suite cog (cog 1) score. A lock would
+' take a hardware lock from the program and still let a helper score; naming the cog fails the
+' run every time a helper scores and costs one comparison.
+'
+' @local me - The cog scoring
+
+    me := cogid()
+    if me <> COG_OBSERVER AND me <> COG_SUITE
+        if (foreignScorers & (1 << me)) == 0
+            foreignScorers |= 1 << me
+            noteValue(@"  LEDGER WRITER: cog %u scored; only the observer and the suite cog may", me)
 
 PRI failCurrentTest(pWhy, pTitle) | slot, bitMask
 ' Fail the open test, once, for something found wrong inside it that is not a score of its
@@ -2857,6 +3085,16 @@ PRI failCurrentTest(pWhy, pTitle) | slot, bitMask
         passCount--
         failCount++
         noteValues2(@"   -> FAIL (test #%u re-scored: %s)", openTest, pWhy)
+
+PRI seededPatternByte(seed, idx) : value
+' The byte of the seeded pattern at an index: the seed plus the index plus $5B for every 256
+' indexes, kept to a byte. $5B is odd, so the step repeats only every 65536 indexes.
+'
+' @param seed - the pattern's first byte
+' @param idx - position in the pattern, 0 to 65535
+' @returns value - the pattern's byte there, 0 to 255
+
+    value := (seed + idx + (idx >> 8) * $5B) & $FF
 
 PRI noncePatternByte(nonce, position) : value | lane
 ' The nonce pattern's byte at a position (see nonceByte())
@@ -2899,6 +3137,70 @@ PRI scratchCheckRecords(pMbr, pBoot) : status | partType, secPerClus
         status := SCRATCH_E_NUM_FATS
     elseif secPerClus == 0 or (secPerClus & (secPerClus - 1)) <> 0
         status := SCRATCH_E_SECTORS_PER_CLUS
+
+PRI isCardDependent(testNum) : bYes | pEntry
+' Whether a test is on the suite's card-dependent list (see declareSuite())
+'
+' @param testNum - The test's number
+' @returns bYes - TRUE when the list names it
+' @local pEntry - The list entry being read
+
+    bYes := false
+    pEntry := expCardList
+    if pEntry == 0
+        return
+    repeat while LONG[pEntry] <> 0
+        if LONG[pEntry] == testNum
+            bYes := true
+            quit
+        pEntry += 4
+
+PRI checkExpectation() : broken | idx, nNotRun
+' Hold the run against the suite's declaration (see declareSuite()) and print the verdict. A
+' run that opened no test is a failure in every suite, declared or not.
+'
+' @returns broken - The expectations the run broke: the failures to add to the totals
+' @local idx - The test number being read
+' @local nNotRun - Declared card-dependent tests the run marked NOT RUN
+
+    broken := 0
+    if numberTests == 0
+        note(@txtExpectNoTests)
+        broken++
+    if expTests == 0
+        note(@txtExpectUndeclared)
+        return
+    if numberTests <> expTests
+        noteValues2(@txtExpectTests, numberTests, expTests)
+        broken++
+    if fixedChecks <> expChecks
+        noteValues2(@txtExpectChecks, fixedChecks, expChecks)
+        broken++
+    nNotRun := 0
+    if numberTests > 0
+        repeat idx from 1 to (numberTests <# (ID_TRACK_TESTS - 1))
+            if ((notRunMap[idx >> 5] >> (idx & 31)) & 1) <> 0
+                if isCardDependent(idx)
+                    nNotRun++
+                else
+                    noteValue(@txtExpectNotRun, idx)
+                    broken++
+    if broken == 0
+        noteValues4(@txtExpectMet, numberTests, fixedChecks, nNotRun, countCardDependent())
+
+PRI countCardDependent() : nListed | pEntry
+' Entries in the suite's card-dependent list
+'
+' @returns nListed - How many test numbers the list holds
+' @local pEntry - The list entry being read
+
+    nListed := 0
+    pEntry := expCardList
+    if pEntry == 0
+        return
+    repeat while LONG[pEntry] <> 0
+        nListed++
+        pEntry += 4
 
 PRI abandonInFlight() | executed
 ' Discard the sub-checks of a test the observer interrupted. Without this the next flush, in
@@ -2949,6 +3251,7 @@ PRI initIfNotAlready()
     if varSignature <> TEST_SIGNATURE
         numberTests := 0
         subTestPer := 1
+        subTestRecords := 1
         passCount := 0
         failCount := 0
         passCountSub := 0
@@ -2965,6 +3268,10 @@ PRI initIfNotAlready()
         openTestScored := false
         openTestNotRun := false
         leftRunningMask := 0
+        foreignScorers := 0
+        if nonceCaptured == 0
+            nonceValue := getrnd() ^ getct()            ' taken here, on the cog that opens the run, so later callers only read it
+            nonceCaptured := 1
         varSignature := TEST_SIGNATURE
         debug("* init VAR")
 

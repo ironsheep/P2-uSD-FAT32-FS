@@ -1,0 +1,383 @@
+'' =================================================================================================
+''
+''   File....... RT_apparatus_helpers.spin2
+''   Purpose.... Apparatus probe: the framework's byte, word, buffer, pattern, card-profile,
+''               scratch-region, note-formatting and card-table helpers answer what their
+''               documentation says, and the cases that used to pass wrongly now fail
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... 20 NOV 2026
+''
+'' =================================================================================================
+''
+'' A PROBE, NOT A SUITE. Built as it stands, every case but the note-formatting one is handed one
+'' input that breaks its claim (case 13 is denied the noteLeftRunning() call), so the run fails on
+'' purpose; its log is judged against RT_apparatus_helpers.expect by
+'' tools/run_apparatus.sh. Built with -D CONTROL, the same cases are handed their proper input and
+'' the run passes (RT_apparatus_helpers.control.expect). Two more builds hold one case each:
+''   EMPTY_MATCH  evaluateBufferMatch() of an empty range: it must score a failure
+''   EARLY_SUB    a sub-check made before any test is open: it must be counted and reported
+''
+'' The cases, in the order the .expect files number them:
+''   1-4    the seeded pattern: a round trip, two seeds that differ at every byte, a window taken
+''          256 bytes along that no longer reads as the pattern, and a period of 65,536 bytes
+''   5-7    the byte and word helpers, the fill and verify helpers, the nonce helpers
+''   8-9    safeTestRegionStart() and the card-profile cache, and the card table
+''   10     the scratch region, from a synthetic MBR and boot sector
+''   11     note formatting, including a line cut inside a final %s
+''   12-13  launchedOn(), and a left-running cog that is refused without being scored again
+''
+'' No SD card is touched and no driver is declared.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' The observer (cog 0) and the probe body (cog 1) print; no other cog is started.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin, moved off P63 as every suite moves it (see the suites).
+     DEBUG_PIN_RX    = 54
+
+     DEBUG_BAUD      = 2_000_000
+
+     SUITE_STACK_LONGS = 1024
+
+     ' 1 in the probe build: each case is handed an input that breaks its claim.
+     ' 0 in the control build: the same cases see their proper input.
+#ifdef CONTROL
+     BAD             = 0
+#else
+     BAD             = 1
+#endif
+
+     SEED_BYTES      = 1024
+     PERIOD_BYTES    = 66_000                           ' past the pattern's period of 65,536 indexes
+     SMALL_BYTES     = 16
+     TEXT_BYTES      = 300
+
+OBJ
+    utils : "isp_rt_utilities"
+    cards : "isp_rt_cards"
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+DAT { probe cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack: it is isp_stack_check's guard long.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+DAT { fixtures }
+
+    seedA           BYTE    0[SEED_BYTES]
+    seedB           BYTE    0[SEED_BYTES]
+    periodBuf       BYTE    0[PERIOD_BYTES]
+    bufX            BYTE    0[SMALL_BYTES]
+    bufY            BYTE    0[SMALL_BYTES]
+    fieldBuf        BYTE    0[SMALL_BYTES]
+    mbrBuf          BYTE    0[512]
+    bootBuf         BYTE    0[512]
+    fatBuf          BYTE    0[512]
+    longText        BYTE    0[TEXT_BYTES + 1]
+
+    ' The CIDs of the violet Gigastone (table entry 0), its unmarked twin (entry 2) and a card the
+    ' table does not hold; cidWork is the copy a case may damage.
+    cidViolet       BYTE    $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0F, $14, $01, $76, $4D
+    cidUnmarked     BYTE    $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0E, $2F, $01, $76, $A1
+    cidOther        BYTE    $01, $02, $03, $41, $53, $54, $43, $00, $20, $00, $00, $0F, $14, $01, $76, $4D
+    cidWork         BYTE    0[16]
+
+PUB go() | suiteCog
+'' Probe entry point: cog 0 launches the body on cog 1, watches it, prints the totals and
+'' END_SESSION, exactly as a suite does.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)       ' 0: no driver
+
+    utils.ShowTestEndCounts(0, 0)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody()
+' Runs on cog 1. The done flag is set here so an early return still reaches it.
+
+    runTests()
+    suite_done := 1
+
+PRI runTests()
+' The cases, in the order the .expect files number them.
+
+#ifdef EARLY_SUB
+    utils.evaluateSubValue(1, @"a sub-check made before any test is open", 1)
+    utils.startTest(@"a test opened after the early sub-check")
+    utils.recordPass()
+#elseifdef EMPTY_MATCH
+    bytefill(@bufX, $5A, SMALL_BYTES)
+    bytefill(@bufY, $5A, SMALL_BYTES)
+    utils.startTest(@"evaluateBufferMatch of an empty range must score a failure")
+    utils.evaluateBufferMatch(@bufX, @bufY, 0, @"two equal buffers, length 0")
+#else
+    seededCases()
+    byteCases()
+    profileCases()
+    cardCases()
+    scratchCases()
+    noteCases()
+    launchCases()
+#endif
+
+PRI seededCases() | idx, equalCount
+' Cases 1 to 4.
+'
+' @local idx - byte being compared
+' @local equalCount - positions where the two seeded patterns agree
+
+    utils.startTestGroup(@"The seeded pattern")
+
+    utils.startTest(@"a seeded fill is followed by a seeded check at every byte")
+    utils.fillBufferWithSeededPattern(@seedA, SEED_BYTES, 3)
+    if BAD
+        seedA[700] ^= $FF
+    utils.evaluateSingleValue(utils.firstSeededPatternMismatch(@seedA, SEED_BYTES, 3), @"first mismatch (-1 = none)", -1)
+
+    utils.startTest(@"two named seeds differ at every byte")
+    utils.fillBufferWithSeededPattern(@seedA, SEED_BYTES, 3)
+    utils.fillBufferWithSeededPattern(@seedB, SEED_BYTES, BAD ? 3 : 200)
+    equalCount := 0
+    repeat idx from 0 to SEED_BYTES - 1
+        if seedA[idx] == seedB[idx]
+            equalCount++
+    utils.evaluateSingleValue(equalCount, @"positions where the two seeds agree", 0)
+
+    utils.startTest(@"a window taken 256 bytes along does not read as the pattern")
+    if BAD
+        utils.fillBufferWithPattern(@seedA, SEED_BYTES, 3)            ' the 256-byte pattern the seeded one replaces
+    else
+        utils.fillBufferWithSeededPattern(@seedA, SEED_BYTES, 3)
+    utils.evaluateSingleValue(utils.firstSeededPatternMismatch(@seedA + 256, 512, 3), @"first mismatch of the window (0 = the first byte)", 0)
+
+    utils.startTest(@"the pattern repeats after 65,536 bytes and not after 32,768")
+    utils.setCheckCountPerTest(2)
+    utils.fillBufferWithSeededPattern(@periodBuf, PERIOD_BYTES, 9)
+    if BAD
+        periodBuf[65_540] ^= 1
+    utils.evaluateSubBool(utils.bytesEqual(@periodBuf, @periodBuf + 65_536, 100), @"100 bytes at 65,536 equal the first 100", TRUE)
+    utils.evaluateSubBool(utils.bytesEqual(@periodBuf, @periodBuf + 32_768, 100), @"100 bytes at 32,768 equal the first 100", FALSE)
+    utils.showSubTestResults()
+
+PRI byteCases()
+' Cases 5 to 7.
+
+    utils.startTestGroup(@"Byte, word, fill, verify and nonce helpers")
+
+    utils.startTest(@"bytesEqual, bytesAreZero, rd32/wr32 and rd16/wr16")
+    utils.setCheckCountPerTest(11)
+    bytefill(@bufX, $5A, SMALL_BYTES)
+    bytefill(@bufY, $5A, SMALL_BYTES)
+    utils.evaluateSubBool(utils.bytesEqual(@bufX, @bufY, 0), @"bytesEqual of an empty range", FALSE)
+    utils.evaluateSubBool(utils.bytesEqual(@bufX, @bufY, SMALL_BYTES), @"bytesEqual of equal ranges", TRUE)
+    bufY[SMALL_BYTES - 1] ^= 1
+    utils.evaluateSubBool(utils.bytesEqual(@bufX, @bufY, SMALL_BYTES), @"bytesEqual with the last byte different", FALSE)
+    bytefill(@fieldBuf, 0, SMALL_BYTES)
+    utils.evaluateSubBool(utils.bytesAreZero(@fieldBuf, SMALL_BYTES), @"bytesAreZero of zeros", TRUE)
+    fieldBuf[5] := 1
+    utils.evaluateSubBool(utils.bytesAreZero(@fieldBuf, SMALL_BYTES), @"bytesAreZero with a byte set", FALSE)
+    utils.evaluateSubBool(utils.bytesAreZero(@fieldBuf, 0), @"bytesAreZero of an empty range", FALSE)
+    utils.wr32(@fieldBuf, 1, $A1B2_C3D4)
+    utils.evaluateSubValueHex(utils.rd32(@fieldBuf, 1), @"rd32 after wr32 at an odd offset", $A1B2_C3D4)
+    utils.evaluateSubValueHex(fieldBuf[1], @"wr32 stores the low byte first", BAD ? $D5 : $D4)
+    utils.wr16(@fieldBuf, 8, $1234)
+    utils.evaluateSubValueHex(utils.rd16(@fieldBuf, 8), @"rd16 after wr16", $1234)
+    utils.evaluateSubValueHex(fieldBuf[9], @"wr16 stores the high byte second", $12)
+    utils.wr32(@fieldBuf, 10, $8000_0001)
+    utils.evaluateSubValueHex(utils.rd32(@fieldBuf, 10), @"rd32 of a value with the top bit set", $8000_0001)
+    utils.showSubTestResults()
+
+    utils.startTest(@"fill and verify helpers, and their empty ranges")
+    utils.setCheckCountPerTest(7)
+    utils.fillBufferWithPattern(@bufX, SMALL_BYTES, 250)
+    utils.evaluateSubBool(utils.verifyBufferPattern(@bufX, SMALL_BYTES, 250), @"verifyBufferPattern of its own fill", TRUE)
+    utils.evaluateSubBool(utils.verifyBufferPattern(@bufX, 0, 250), @"verifyBufferPattern of an empty range", FALSE)
+    utils.fillBufferWithValue(@bufY, SMALL_BYTES, $5A)
+    utils.evaluateSubBool(utils.verifyBufferValue(@bufY, SMALL_BYTES, $5A), @"verifyBufferValue of its own fill", TRUE)
+    utils.evaluateSubBool(utils.verifyBufferValue(@bufY, 0, $5A), @"verifyBufferValue of an empty range", FALSE)
+    utils.fillBufferWithValue(@bufY, 0, $11)
+    utils.fillBufferWithPattern(@bufY, -3, 0)
+    utils.fillBufferWithRandom(@bufY, 0)
+    utils.evaluateSubValueHex(bufY[0], @"an empty or negative fill writes nothing", $5A)
+    utils.evaluateSubValueHex(bufX[6], @"the pattern wraps at 256", BAD ? 1 : 0)
+    utils.evaluateSubBool(utils.verifyBufferPattern(@bufX, SMALL_BYTES, 0), @"verifyBufferPattern from the wrong start", FALSE)
+    utils.showSubTestResults()
+
+    utils.startTest(@"nonce helpers and their empty ranges")
+    utils.setCheckCountPerTest(4)
+    utils.fillBufferWithNonce(@bufX, SMALL_BYTES, 0)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@bufX, SMALL_BYTES, 0), @"verifyBufferNonce of its own fill", TRUE)
+    bytefill(@bufY, $77, SMALL_BYTES)
+    utils.fillBufferWithNonce(@bufY, 0, 0)
+    utils.fillBufferWithNonce(@bufY, -4, 0)
+    utils.evaluateSubValueHex(bufY[0], @"an empty or negative nonce fill writes nothing", BAD ? $78 : $77)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@bufX, 0, 0), @"verifyBufferNonce of an empty range", FALSE)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@bufX, SMALL_BYTES, 1), @"verifyBufferNonce from the wrong position", FALSE)
+    utils.showSubTestResults()
+
+PRI profileCases()
+' Case 8.
+
+    utils.startTestGroup(@"The card-profile cache")
+
+    utils.startTest(@"safeTestRegionStart() with and without an erase block size")
+    utils.setCheckCountPerTest(3)
+    utils.cacheCardProfile(0, 100_000, 0, 0, 0, 0, 1)
+    utils.evaluateSubValue(utils.safeTestRegionStart(), @"no erase block size, a capacity: unaligned, unclamped", 100_000)
+    utils.cacheCardProfile(128, 0, 0, 0, 0, 0, 1)
+    utils.evaluateSubValue(utils.safeTestRegionStart(), @"erase block 128, no capacity: rounded up to a block", BAD ? 100_097 : 100_096)
+    utils.cacheCardProfile(128, 100_000, 0, 0, 0, 0, 1)
+    utils.evaluateSubValue(utils.safeTestRegionStart(), @"erase block 128, capacity 100,000: clamped to half, aligned", 49_920)
+    utils.showSubTestResults()
+
+PRI cardCases() | cardIdx
+' Case 9.
+'
+' @local cardIdx - findCard()'s answer for the unmarked twin
+
+    utils.startTest(@"the card table answers by CID and refuses a CID it does not hold")
+    utils.setCheckCountPerTest(16)
+    bytemove(@cidWork, @cidViolet, 16)
+    if BAD
+        cidWork[12] := $15                                      ' a serial number the table does not hold
+    utils.evaluateSubValue(cards.findCard(@cidWork), @"findCard() of the violet card", 0)
+    cardIdx := cards.findCard(@cidUnmarked)
+    utils.evaluateSubValue(cardIdx, @"findCard() of the unmarked twin", 2)
+    utils.evaluateSubValue(cards.findCard(@cidOther), @"findCard() of a CID the table does not hold", cards.CARD_UNKNOWN)
+    utils.evaluateSubValue(cards.commandCrc(0), @"commandCrc() of the violet card", cards.EXPECT_YES)
+    utils.evaluateSubValue(cards.dataCrc(0), @"dataCrc() of the violet card", cards.DATA_CRC_REAL)
+    utils.evaluateSubValue(cards.cmd23(0), @"cmd23() of the violet card", cards.EXPECT_NO)
+    utils.evaluateSubValue(cards.highSpeed(0), @"highSpeed() of the violet card", cards.EXPECT_YES)
+    utils.evaluateSubValue(cards.highSpeed(cardIdx), @"highSpeed() of the unmarked twin", cards.EXPECT_UNKNOWN)
+    utils.evaluateSubValue(cards.cardClass(0), @"cardClass() of the violet card", cards.CLASS_SDXC)
+    utils.evaluateSubValue(cards.commandCrc(cards.CARD_UNKNOWN), @"commandCrc() of an unknown card", cards.EXPECT_UNKNOWN)
+    utils.evaluateSubValue(cards.cardClass(cards.CARD_UNKNOWN), @"cardClass() of an unknown card", cards.CLASS_UNKNOWN)
+    utils.evaluateSubBool(cards.neverFormat(@cidUnmarked), @"neverFormat() of the unmarked twin", TRUE)
+    utils.evaluateSubBool(cards.neverFormat(@cidViolet), @"neverFormat() of the violet card", FALSE)
+    utils.evaluateSubBool(cards.neverFormat(@cidOther), @"neverFormat() of an unknown card", FALSE)
+    utils.evaluateSubBool(strcomp(cards.cardName(cards.CARD_UNKNOWN), @"unknown"), @"cardName() of an unknown card", TRUE)
+    utils.evaluateSubBool(strcomp(cards.expectText(cards.EXPECT_YES), @"yes"), @"expectText() of EXPECT_YES", TRUE)
+    utils.showSubTestResults()
+
+PRI scratchCases() | start
+' Case 10: a 1,000,000-sector volume at sector 8,192 on a 2,000,000-sector card, 8 sectors per
+' cluster, 32 reserved sectors, two FATs of 1,000 sectors, root cluster 2. Its data area starts
+' at sector 10,224; the highest two clusters are 124,746 and 124,747, starting at sector
+' 1,008,176, and their FAT cells are cells 74 and 75 of FAT sector 9,198.
+'
+' @local start - scratchRegion()'s answer
+
+    utils.startTestGroup(@"The scratch region")
+
+    utils.startTest(@"scratchRegion() chooses the top clusters, and refuses what it must")
+    utils.setCheckCountPerTest(10)
+    bytefill(@mbrBuf, 0, 512)
+    bytefill(@bootBuf, 0, 512)
+    bytefill(@fatBuf, 0, 512)
+    mbrBuf[510] := $55
+    mbrBuf[511] := $AA
+    mbrBuf[450] := $0C
+    utils.wr32(@mbrBuf, 454, 8_192)
+    bootBuf[510] := $55
+    bootBuf[511] := $AA
+    utils.wr16(@bootBuf, $0B, 512)
+    bootBuf[$0D] := 8
+    utils.wr16(@bootBuf, $0E, 32)
+    bootBuf[$10] := 2
+    utils.wr32(@bootBuf, $20, 1_000_000)
+    utils.wr32(@bootBuf, $24, 1_000)
+    utils.wr32(@bootBuf, $2C, 2)
+    utils.evaluateSubValue(utils.scratchBootSector(@mbrBuf), @"scratchBootSector()", 8_192)
+    start := utils.scratchRegion(@mbrBuf, @bootBuf, BAD ? 1_000_000 : 2_000_000, 16)
+    utils.evaluateSubValue(start, @"scratchRegion() of 16 sectors", 1_008_176)
+    utils.evaluateSubValue(utils.scratchFatSector(), @"scratchFatSector()", 9_198)
+    utils.evaluateSubValue(utils.scratchClustersFree(@fatBuf), @"scratchClustersFree() of free cells", 0)
+    utils.wr32(@fatBuf, 75 * 4, 5)
+    utils.evaluateSubValue(utils.scratchClustersFree(@fatBuf), @"scratchClustersFree() with a cell in use", utils.SCRATCH_E_CLUSTER_IN_USE)
+    mbrBuf[511] := 0
+    utils.evaluateSubValue(utils.scratchRegion(@mbrBuf, @bootBuf, 2_000_000, 16), @"scratchRegion() of an MBR without its signature", utils.SCRATCH_E_MBR_SIGNATURE)
+    mbrBuf[511] := $AA
+    utils.evaluateSubValue(utils.scratchRegion(@mbrBuf, @bootBuf, 2_000_000, 0), @"scratchRegion() of no sectors", utils.SCRATCH_E_COUNT)
+    utils.evaluateSubValue(utils.scratchFatSector(), @"scratchFatSector() after a refusal", utils.SCRATCH_E_NO_REGION)
+    utils.evaluateSubValue(utils.scratchClustersFree(@fatBuf), @"scratchClustersFree() after a refusal", utils.SCRATCH_E_NO_REGION)
+    utils.evaluateSubBool(strcomp(utils.scratchStatusText(utils.SCRATCH_E_COUNT), utils.scratchStatusText(utils.SCRATCH_E_COUNT)), @"scratchStatusText() answers", TRUE)
+    utils.showSubTestResults()
+
+PRI noteCases()
+' Case 11. The checks are on the lines it prints, which the .expect files hold: the values in
+' their fields, a percent sign, an unknown field kept as written, a null string, and a line cut
+' inside its final %s that ends in a tilde.
+
+    utils.startTestGroup(@"Note formatting")
+
+    utils.startTest(@"noteValue() formats every field and marks a cut line")
+    utils.noteValues6(@"%d %u %x %w %b %s", -5, 1234567, $DEAD_BEEF, $1234, $AB, @"txt")
+    utils.noteValue(@"100%% sure %s", 0)
+    utils.noteValue(@"unknown %q kept", 7)
+    bytefill(@longText, "A", 100)
+    bytefill(@longText + 100, "B", 100)
+    bytefill(@longText + 200, "Z", 100)
+    longText[TEXT_BYTES] := 0
+    utils.noteValue(@"%s", @longText)
+    utils.recordPass()
+
+PRI launchCases() | cogFound
+' Cases 12 and 13.
+'
+' @local cogFound - launchedOn()'s answer
+
+    utils.startTestGroup(@"Launch bookkeeping")
+
+    utils.startTest(@"launchedOn() names a running cog and refuses a stopped one")
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubValue(utils.launchedOn(utils.COG_SUITE, utils.COG_SUITE), @"launchedOn() of the running suite cog", utils.COG_SUITE)
+    utils.evaluateSubValue(utils.launchedOn(utils.COG_SUITE, -1), @"launchedOn() of the suite cog whose launch returned -1", utils.COG_SUITE)
+    cogFound := utils.launchedOn(5, 5)
+    utils.evaluateSubValue(cogFound, @"launchedOn() of a cog nothing started", BAD ? 5 : -1)
+    utils.showSubTestResults()
+
+    utils.startTest(@"a left-running cog is refused without being scored a second time")
+    if NOT BAD
+        utils.noteLeftRunning(utils.COG_SUITE)
+    utils.evaluateBool(utils.cogFreeForLaunch(utils.COG_SUITE, @"a second suite body"), @"cogFreeForLaunch() of a running cog", FALSE)
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

@@ -314,6 +314,9 @@ A suite that hangs is classified by one line, `HANG SIGNATURE: <letter> <name> .
 | `A channel-dead` | The observer's own tick lines stopped as well: cog 0 fell silent too, so the debug channel (or every printing cog) died | `run_test.sh`, from the log, at the harness timeout |
 | `B suite-silent` | The run reached the harness timeout while the observer's ticks kept running | `run_test.sh`, at the harness timeout. The observer only notes a 60 s stall with one `* SUITE STALL:` line (and `* SUITE RESUMED` if the suite moves again), because a long legitimate driver call (a format, a full FAT scan) looks the same from cog 0 |
 | `C worker-wiped` | The driver's worker was seen running and its state later read "never ran": the hub holding it was overwritten | The observer, which then ends the run with its totals; `run_test.sh` from the ticks or an all-zero `STACK GUARD VIOLATION` end mark |
+| `D observer-frozen` | Cog 0's poll count stopped while it was still running (a memory-watch build only) | The suite cog, in a build with the cog-0 witness |
+| `E suite-cog-dead` | The suite cog stopped without setting its done flag | The observer prints `* SUITE COG: STOPPED after <ms>ms`; `run_test.sh` reads it from the cleaned log, also on a complete run |
+| `S silence-stop` | The log grew by no byte for the whole silence budget, so the run was stopped | `run_test.sh`, which records the stop in the log; it carries the observer's tick state |
 
 ```
 Cog0  * SUITE STALL: B? suite-still last_test=23 t=72 silent=60 seen=1 worker=137,256,-1,-1 worker_cog=running
@@ -345,8 +348,11 @@ right. Both are proven before any suite counts:
 - **The framework.** Each promise the framework makes is a small probe in `apparatus/`. A probe does one thing on
   purpose and has an `.expect` file stating exactly what its log must show. The things a probe does are: scoring,
   a short sub-check count, a failed setup, a broken buffer guard, a test that scores nothing or twice, a test
-  marked NOT RUN (and the misuses of that mark), a stalled suite, a wiped worker, a timeout, and mapping a file
-  offset to its sector. Every probe that fails on purpose has a
+  marked NOT RUN (and the misuses of that mark), a stalled suite, a wiped worker (also one wiped inside the last
+  tick window), a timeout, mapping a file offset to its sector, the declared test and check counts, a suite cog
+  that dies, a launch that fails, a broken worker or suite guard, every helper-stack array, a score from a cog
+  that may not score, 520 tests, the byte, word, fill, pattern and scratch helpers, the card table, note
+  formatting, and the file-map oracle's self-check with a check group left out. Every probe that fails on purpose has a
   control twin, the same source built with `-D CONTROL`, which must pass. `tools/run_apparatus.sh` runs them all on
   the board and checks each log against its `.expect`; `--list` prints every command without running anything. The
   probes sit outside the `SD_RT_*` names, so a probe that fails on purpose never appears as a suite in a sweep.
@@ -365,6 +371,7 @@ that needs more adds to it and leaves the skeleton alone.
 
 <!-- api-audit: template — runTests() and the test names are the reader's own suite -->
 ```spin2
+{Spin2_v46}                                 ' the file's first line
 CON
     _CLKFREQ = 320_000_000
 
@@ -374,7 +381,11 @@ CON
     ' The driver's worker (cog 2) is never in the mask.
     DEBUG_COGS = %0000_0011
 
-    SD_CS = 60, SD_MOSI = 59, SD_MISO = 58, SD_SCK = 61
+    DEBUG_PIN_RX = 54                       ' off P63, which is the bus monitor's clock lane
+    DEBUG_BAUD   = 2_000_000
+    DEBUG_MASK   = utils.RT_DEBUG_MASK      ' the channels every suite shares (see "Keeping the DEBUG data under the cap")
+
+    SD_CS = mon.SD_CS, SD_MOSI = mon.SD_MOSI, SD_MISO = mon.SD_MISO, SD_SCK = mon.SD_SCK   ' the Edge socket, whose pins the bus monitor owns
 
     SUITE_STACK_LONGS = 1024
 
@@ -384,36 +395,43 @@ CON
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
+    mon   : "isp_bus_monitor"               ' declared idle: never armed, so cog 7 stays free
 
 DAT
     suite_stack LONG 0[SUITE_STACK_LONGS]
     suite_guard LONG 0                      ' MUST stay immediately after suite_stack
     suite_done  LONG 0
 
+    ' The test numbers whose run depends on the card in the socket, ascending, zero-ended
+    cardDependentTests LONG 0
+
 PUB go() | suiteCog
     ' Cog 0 launches the suite, watches it, reports, and emits END_SESSION. It touches no SD hardware.
-    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)   ' first: it waits out the loader before anything prints
+    utils.declareSuite(3, 2, @cardDependentTests)   ' tests, checks in the tests not card-dependent, that list; counted from a transcript (see THEORY-OF-OPERATIONS.md, 2.4)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
-        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)   ' the only call to it
     debug(" ")
     debug("END_SESSION")                    ' REQUIRED, and never from the suite body
 
-PRI runSuiteBody() | status
+PRI runSuiteBody() | status, bWorkerRuns
     runTests()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0     ' unmount() is E_NOT_MOUNTED exactly when no worker runs (a mount refused before a worker started leaves none)
     status := sd.unmount()                  ' ends any session runTests() left mounted, early return included
-    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)   ' E_NOT_MOUNTED here is a failure: the worker was already stopped
-    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)   ' no worker ran: SUCCESS or, when a stop was under way, E_NOT_MOUNTED
     utils.showSubTestResults()
     suite_done := 1                         ' set here so an early return from runTests() still reaches it
 
 PRI runTests() | status, pLabel
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
+    ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")   ' the one score a refused mount gets
         return
 
     utils.startTest(@"Driver worker runs on its mapped cog")
@@ -423,8 +441,13 @@ PRI runTests() | status, pLabel
 
     utils.startTest(@"Test description")
     pLabel := sd.volumeLabel()
-    utils.evaluateNotZero(pLabel, @"volumeLabel() pointer")
+    utils.evaluateRange(strsize(pLabel), @"volumeLabel() length", 0, 11)   ' a FAT label is at most 11 characters; a pointer to a buffer is never zero, so a check of the pointer cannot fail
 ```
+
+A test that runs several records of the same checks (a loop) calls `utils.setCheckRecordCount(n)` after
+`setCheckCountPerTest()`, so the declared total is records times checks. The declaration's numbers are counted from a
+transcript and corrected the way `THEORY-OF-OPERATIONS.md` (section 2.4) describes; the `3, 2` above are the template's
+own: its three tests (the worker's cog, the label, the closing test) and the closing test's two checks.
 
 **The cog map.** Every suite launches onto the same fixed ids, each launch behind
 `utils.cogFreeForLaunch()`, which refuses (a scored failure, nothing launched) when the cog is
@@ -449,10 +472,14 @@ stops the worker cog, returns the driver's two hardware locks and returns the fi
 status, and it is the last chance buffered data has to reach the card. A suite that never calls
 it leaves the worker running and the locks allocated.
 
-**The closing test fails when the worker is already stopped.** The template no longer turns
-`unmount()`'s E_NOT_MOUNTED into SUCCESS, so a suite that stops the driver mid-run for its own
-purposes starts it again (`mount()` or `initCardOnly()`) before `runTests()` returns, and a
-worker that stopped when nothing asked it to fails the run instead of passing it.
+**The closing test asks the hardware which value the driver documents, and a refused mount scores once.**
+`unmount()` returns E_NOT_MOUNTED exactly when no worker is running, so the body reads `cogchk(utils.COG_WORKER)`
+just before the closing `unmount()` and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does (a mount
+refused before a worker started leaves none). `stop()` is expected to return SUCCESS, and also E_NOT_MOUNTED when no
+worker ran. Both checks are made on every path, so the refused mount is scored once, by `requireSetup()`. A worker that
+died mid-run reads as no worker, so a stopped worker is caught by the suite's own tests and the worker-cog check, not
+by this one; a suite that stops the driver mid-run for its own purposes starts it again (`mount()` or
+`initCardOnly()`) before `runTests()` returns.
 
 **Key Functions:**
 | Function | Purpose |
@@ -463,9 +490,11 @@ worker that stopped when nothing asked it to fails the run instead of passing it
 | `evaluateSingleValue(result, pMsg, expected)` | Check numeric value |
 | `evaluateSubBool(...)` | Check boolean within multi-check test |
 | `evaluateSubValue(...)` | Check value within multi-check test |
-| `setCheckCountPerTest(n)` | Set expected sub-checks for current test |
+| `setCheckCountPerTest(n)` | Set expected sub-checks per record for the current test |
+| `setCheckRecordCount(n)` | Set how many records of that many checks the current test runs (1 until called) |
+| `declareSuite(tests, fixedChecks, pCardDependent)` | Declare, from `go()`, the tests the suite opens, the sub-checks of its tests that are not card-dependent, and the zero-ended list of card-dependent test numbers |
 | `recordNotRun(pReason)` | Mark the open test NOT RUN: the card lacks what it needs (see *NOT RUN Output*) |
-| `ShowTestEndCounts()` | Display final pass/fail summary |
+| `ShowTestEndCounts(stackDepth, stackSizeLongs)` | Display the final pass/fail summary; the arguments are the worker's watermark and size from the driver (`sd.reportStackDepth()`, `sd.STACK_SIZE`), or 0, 0 for a suite with no driver |
 
 **Scratch region (a run of sectors a raw test may overwrite):**
 | Function | Purpose |
@@ -488,13 +517,10 @@ the probe to choose what to expect, and marks itself NOT RUN for a card the tabl
 | Function | Purpose |
 |----------|---------|
 | `cacheCardProfile(eraseBlk, capacity, readT, writeT, maxSpiHz, mfrId, cardClass)` | Cache card characteristics from driver getters; call once after mount |
-| `safeTestRegionStart()` | First erase-block-aligned sector past FAT32 metadata |
-| `nonAdjacentSectors(count, p_dest)` | Fill array with sectors each in a different erase block |
-| `blockAlignedRange(sectorCount)` | Erase-block-aligned start sector for a range |
-| `cardAdjustedTimeoutMs(baseMs)` | Scale a base timeout for SDSC vs SDHC class |
+| `safeTestRegionStart()` | First erase-block-aligned sector past FAT32 metadata (100,000 unaligned when no erase block size is cached) |
 | `profileReport()` | Format-print cached profile for test reproducibility |
 
-These helpers prevent tests from accidentally measuring card-physics issues (erase-block stress, slow-card timeouts) when they intend to measure driver behavior.
+These helpers keep a test that means to measure driver behavior from landing on a card-physics issue (erase-block stress).
 
 **Worker Stack Guard Helpers (v1.8.0+):**
 | Function | Purpose |

@@ -15,10 +15,17 @@
 # run_test.sh EXIT CODES -- the one definition. run_test.sh's header and usage repeat it.
 # ---------------------------------------------------------------------------------------
 #   0   PASSED: the run reached END_SESSION, its log was read, and the log carries no
-#       failure marker (see rv_scan_markers). Nothing else returns 0.
+#       failure marker (see rv_scan_markers). Nothing else returns 0: a terminal that
+#       exits 0 over a log with no END_SESSION is exit 2.
 #   1   compilation failed
-#   2   the binary never reached the P2: no log written for this run carries END_SESSION
-#   3   timeout: END_SESSION was not seen within -t seconds
+#   2   the binary never reached the P2: no log written for this run carries END_SESSION.
+#       The cause is named (RV_EXIT2_CAUSE): no-log (no log for this run), download-incomplete
+#       (a log, and the download never completed: the binary did not reach the P2) or partial-run
+#       (the download completed and the log stops short of END_SESSION: the program started and
+#       did not finish). The sweep retries the first two once and never the third: a partial run
+#       is a red with its cause
+#   3   timeout: END_SESSION was not seen within -t seconds, or the silence watchdog stopped
+#       the run (a hang signature of kind S says so)
 #   4   ran to completion with no failure marker, but pnut-term-ts exited non-zero (a
 #       terminal anomaly, not a result)
 #   5   ran to completion and did NOT pass: a failure marker is in the log, or the log could
@@ -55,11 +62,41 @@ RV_EXIT_USAGE=64
 # Capture [0-9_]+ and pass it through here. Do not go back to [0-9]+.
 _ungroup() { echo "${1//_/}"; }
 
-# pnut-term-ts writes a per-line timestamp and can split a logical line mid-word, so no
-# marker is reliably greppable in the raw log. Strip timestamps/CRs/NULs, join everything,
-# then re-split on "Cog" boundaries to rebuild logical lines.
+# pnut-term-ts writes a per-line timestamp and can split a logical line mid-word, and a NUL
+# byte can sit inside a word, so no marker is reliably greppable in the raw log. Every verdict
+# reads the cleaned text: NULs and CRs deleted first (so the timestamp strip and the joins see
+# plain text), timestamps stripped, everything joined, then re-split on "Cog" boundaries to
+# rebuild logical lines.
+_clean_stream() {   # _clean_stream  (text on stdin)
+    LC_ALL=C tr -d '\0\r' | LC_ALL=C sed -E 's/^\[[-0-9T:.]+\] //' | LC_ALL=C tr -d '\n' | LC_ALL=C sed $'s/Cog/\\\nCog/g'
+}
 _clean_log() {   # _clean_log <logfile>
-    sed -E 's/^\[[-0-9T:.]+\] //' "$1" | tr -d '\r\0' | tr -d '\n' | sed $'s/Cog/\\\nCog/g'
+    _clean_stream < "$1"
+}
+
+# THE CLEANED TEXT IS MADE ONCE PER LOG. A verdict reads the same log through several readers (the
+# marker scan, the completion check, the hang classifier, the sweep's row), and cleaning a
+# multi-megabyte transcript is the costly step of each. _rv_clean <log> leaves the cleaned text in
+# RV_CLEAN_TEXT and remembers which log it came from by path, size and modification time, so a log
+# that has not changed is not cleaned again, and one that was appended to (run_test.sh appends its
+# own lines) is. The cache is a shell variable: nothing is written to disk and nothing needs
+# removing at exit. A reader run inside $(...) sees the cache its parent held and cannot add to it.
+RV_CLEAN_KEY=""
+RV_CLEAN_TEXT=""
+_rv_stamp() {   # _rv_stamp <file> -- "<size> <mtime>", or nothing when it cannot be read
+    if stat -c '%s %Y' "$1" 2>/dev/null; then return 0; fi
+    stat -f '%z %m' "$1" 2>/dev/null
+}
+_rv_clean() {   # _rv_clean <logfile> -- sets RV_CLEAN_TEXT
+    local stamp
+    stamp="$(_rv_stamp "$1")"
+    if [[ -n "$stamp" && "$1 $stamp" == "$RV_CLEAN_KEY" ]]; then
+        return 0
+    fi
+    RV_CLEAN_TEXT="$(_clean_log "$1")"
+    RV_CLEAN_KEY=""
+    [[ -n "$stamp" ]] && RV_CLEAN_KEY="$1 $stamp"
+    return 0
 }
 
 _latest_log() {  # _latest_log <basename> -> path of newest matching log in $LOG_DIR, or empty
@@ -84,8 +121,25 @@ _latest_log() {  # _latest_log <basename> -> path of newest matching log in $LOG
 #                                 most expensive one to miss, because skipped tests still
 #                                 count as not-failed
 #   "* BAD TEST COUNTS"           tests counted and never scored, or scored twice
+#   "* EXPECT MISMATCH"           the suite ran something other than it declared (see THE SUITE'S
+#                                 DECLARATION below); the host also checks that itself, and adds
+#                                 one marker when it finds the transcript short of the declaration
 #   "* <n> Tests - ... Fail: <k>" a totals line whose failure count is not zero
 #   "* HANG SIGNATURE: "          the observer (C) or the suite cog (D) named a hang
+#   "LEDGER WRITERS: cogs $<mask> scored ..." and "LEDGER WRITER: cog <n> scored ..."
+#                                 a cog other than the observer and the suite cog scored
+#   "HELPER STACKS NOT KEPT: ..." a helper-stack registration was refused, so its stack was never
+#                                 judged
+#   "* STACK VERDICT (<when>): ... end=BROKEN" or "guard=BROKEN"
+#                                 a worker, suite or helper stack end mark, or the worker's byte
+#                                 guard, is broken
+#   "WORKER STACK BYTE GUARD BROKEN: ..."
+#                                 the worker's byte guard after its stack end mark changed
+#   "* SUITE COG: STOPPED after <ms> ms -- ..." and "* SUITE COG: TIMED OUT after <ms> ms -- ..."
+#                                 the suite cog did not finish (stopped by the observer for an
+#                                 overflowed worker or because it died, or past its budget)
+#   Each of these also adds failures to the framework's totals line; they are read here as well,
+#   so a transcript cut before that line, or a framework that miscounted, still fails.
 #   "STACK GUARD VIOLATION"       the driver's checkStackGuard() found a byte of the worker's
 #                                 stack guard changed (micro_sd_fat32_fs.spin2, checkStackGuard()).
 #                                 It is the driver's line, not the framework's, but it prints only
@@ -110,46 +164,210 @@ _latest_log() {  # _latest_log <basename> -> path of newest matching log in $LOG
 # is caught the day it is added. It cannot match "Fail: 0" in the framework's summary: that
 # is mixed case and carries no arrow, and the grep is case-sensitive.
 #
+# A transcript that carries the totals text and not a whole totals line (the capture ended inside
+# it) is one marker too: the run's verdict line is missing, and a cut line cannot be told from a
+# clean one by its first half.
+#
+# Every pattern is matched against the cleaned text (_clean_log), never the raw log: the raw
+# log splits a line mid-word at a timestamp, and a NUL inside a word defeats a raw match.
+#
 # `grep -c` PRINTS "0" and EXITS 1 when nothing matches, so the count is read from its output
 # and never from a fallback (a `|| echo 0` once left the two-line string "0\n0" and broke the
 # arithmetic on exactly the clean runs). A log that cannot be read is "not scanned", its own
 # outcome, never "scanned, clean".
 RV_TOTALS_TEXT='Tests - Pass:'
-RV_FRAMEWORK_PATTERN='(^|[]] )Cog[0-7] +(-> ([A-Z]+ )*FAIL|-> Sub-FAIL|SETUP FAILED|\* +BAD TEST COUNTS|\* [0-9_]+ Tests - Pass: [0-9_]+, Fail: [1-9]|\* HANG SIGNATURE: |STACK GUARD VIOLATION)'
-RV_PROSE_PATTERN='-> ([A-Z]+ )*FAIL|Sub-FAIL|SETUP FAILED|WRITE_ERR|CONFIRMED WRITE CORRUPTION|FATAL|ERROR:|MISMATCH|Cannot initialize|BAD TEST COUNTS|STACK GUARD VIOLATION|Cog[0-7] +\* HANG SIGNATURE: '
+# The whole totals line, as ShowTestEndCounts() prints it. A line that carries RV_TOTALS_TEXT and
+# not this pattern was cut: the serial capture ended inside it.
+RV_TOTALS_WHOLE_PATTERN='Cog[0-7] +\* [0-9_]+ Tests - Pass: [0-9_]+, Fail: [0-9_]+'
+RV_FRAMEWORK_PATTERN='(^|[]] )Cog[0-7] +(-> ([A-Z]+ )*FAIL|-> Sub-FAIL|SETUP FAILED|\* +BAD TEST COUNTS|\* +EXPECT MISMATCH|\* [0-9_]+ Tests - Pass: [0-9_]+, Fail: [1-9]|\* HANG SIGNATURE: |STACK GUARD VIOLATION|(\* +)?LEDGER WRITERS?: |(\* +)?HELPER STACKS NOT KEPT: |\* STACK VERDICT \([^)]*\):.*(end|guard)=BROKEN|WORKER STACK BYTE GUARD BROKEN|\* SUITE COG: (STOPPED|TIMED OUT) after)'
+RV_PROSE_PATTERN='-> ([A-Z]+ )*FAIL|Sub-FAIL|SETUP FAILED|WRITE_ERR|CONFIRMED WRITE CORRUPTION|FATAL|ERROR:|MISMATCH|Cannot initialize|BAD TEST COUNTS|STACK GUARD VIOLATION|Cog[0-7] +\* HANG SIGNATURE: |LEDGER WRITERS?: |HELPER STACKS NOT KEPT: |STACK VERDICT \([^)]*\):.*(end|guard)=BROKEN|WORKER STACK BYTE GUARD BROKEN|SUITE COG: (STOPPED|TIMED OUT) after'
 RV_TEST_START_PATTERN='(^|[]] )Cog[0-7] +\* Test #[0-9_]+: '
 
 # rv_scan_markers <log>
 # Sets RV_ERR_SCANNED (1 = the log was read), RV_ERR_COUNT (marker lines, plus one when a
-# suite started tests and printed no totals), RV_ERR_MODE (framework | prose), RV_ERR_PATTERN
-# (the pattern used, so a display grep reads the same one) and RV_NO_TOTALS (1 = that extra
-# marker was counted).
+# suite started tests and printed no totals, plus one when the totals line is cut), RV_ERR_MODE
+# (framework | prose), RV_ERR_PATTERN (the pattern used, so a display grep reads the same one),
+# RV_NO_TOTALS (1 = the no-totals marker was counted), RV_TOTALS_CUT (1 = the cut-totals marker
+# was counted) and RV_ERR_CLEAN (the cleaned text everything was read from, for a display grep).
 rv_scan_markers() {
-    local log="$1"
+    local log="$1" clean flags f_totals f_tests f_whole
     RV_ERR_COUNT=0
     RV_ERR_SCANNED=0
     RV_ERR_MODE=""
     RV_ERR_PATTERN=""
+    RV_ERR_CLEAN=""
     RV_NO_TOTALS=0
+    RV_TOTALS_CUT=0
+    RV_EXP_STATE="none"
+    RV_EXP_WHY=""
+    RV_EXP_FAIL=0
     [[ -n "$log" && -r "$log" ]] || return 0
-    if LC_ALL=C grep -aqF -- "$RV_TOTALS_TEXT" "$log" 2>/dev/null; then
+    _rv_clean "$log"
+    clean="$RV_CLEAN_TEXT"
+    RV_ERR_CLEAN="$clean"
+    # One pass answers the three questions about the shape of the transcript: does it carry the
+    # totals text, a test header, a whole totals line.
+    flags="$(printf '%s\n' "$clean" | P_TS="$RV_TEST_START_PATTERN" P_WH="$RV_TOTALS_WHOLE_PATTERN" P_TX="$RV_TOTALS_TEXT" LC_ALL=C awk '
+        BEGIN { ts = ENVIRON["P_TS"]; wh = ENVIRON["P_WH"]; tx = ENVIRON["P_TX"] }
+        index($0, tx) > 0 { t = 1 }
+        $0 ~ ts { s = 1 }
+        $0 ~ wh { w = 1 }
+        END { print t + 0, s + 0, w + 0 }' 2>/dev/null)"
+    read -r f_totals f_tests f_whole <<< "$flags"
+    if [[ "$f_totals" == 1 ]]; then
         RV_ERR_MODE="framework"
         RV_ERR_PATTERN="$RV_FRAMEWORK_PATTERN"
     else
         RV_ERR_MODE="prose"
         RV_ERR_PATTERN="$RV_PROSE_PATTERN"
     fi
-    RV_ERR_COUNT=$(LC_ALL=C grep -acE -- "$RV_ERR_PATTERN" "$log" 2>/dev/null)
+    RV_ERR_COUNT=$(printf '%s\n' "$clean" | LC_ALL=C grep -acE -- "$RV_ERR_PATTERN" 2>/dev/null)
     # Anything non-numeric means grep itself failed, not that the log was clean.
     case "$RV_ERR_COUNT" in
         ''|*[!0-9]*) RV_ERR_COUNT=0; return 0 ;;
     esac
     RV_ERR_SCANNED=1
-    if [[ "$RV_ERR_MODE" == "prose" ]] && LC_ALL=C grep -aqE -- "$RV_TEST_START_PATTERN" "$log" 2>/dev/null; then
+    if [[ "$RV_ERR_MODE" == "prose" && "$f_tests" == 1 ]]; then
         RV_NO_TOTALS=1
         RV_ERR_COUNT=$((RV_ERR_COUNT + 1))
     fi
+    if [[ "$RV_ERR_MODE" == "framework" && "$f_whole" != 1 ]]; then
+        RV_TOTALS_CUT=1
+        RV_ERR_COUNT=$((RV_ERR_COUNT + 1))
+    fi
+    # The host's own reading of the suite's declaration, apart from the framework's verdict
+    # line, so a transcript cut before that line, or one whose framework was wrong, still fails.
+    rv_expect_text "$clean"
+    RV_ERR_COUNT=$((RV_ERR_COUNT + RV_EXP_FAIL))
     return 0
+}
+
+# ---------------------------------------------------------------------------------------
+# THE SUITE'S DECLARATION (run_test.sh, run_regression.sh)
+# ---------------------------------------------------------------------------------------
+# A suite states what it runs in go(), before it launches (isp_rt_utilities declareSuite()), and
+# the framework prints it at the head of the transcript:
+#     * EXPECT: tests=<n> checks=<n> card-dependent=<k>
+#     * EXPECT: card-dependent test #<t>                 (k of these)
+# and closes the run with one of
+#     * EXPECT MET: ...                                  every declared fact held
+#     *  EXPECT MISMATCH: ...                            one line for each that did not (each also adds
+#                                                        one to the totals line's Fail count)
+#     * EXPECT: undeclared                               the suite declared nothing
+# The host does not trust that verdict. It recounts the declared facts from the transcript's own
+# lines and compares them with the declaration:
+#   tests      the totals line's test count, the "* Test #<n>:" headers (their number, their highest
+#              number, none twice) all equal the declared count
+#   checks     the "exec=" of every Sub-Test Results line printed in a test not on the card-dependent
+#              list adds up to the declared fixed checks
+#   NOT RUN    every test with a "-> NOT RUN:" line is on the list; the list is read from the head
+#              lines and must be as long as the head line says
+#   verdict    the framework's own line is present: a declared transcript that ends without
+#              "EXPECT MET" or "EXPECT MISMATCH" was cut, or its framework printed none
+#   head       a transcript with "EXPECT MET", "EXPECT MISMATCH" or a card-dependent line and no
+#              "EXPECT: tests=" line lost its head, which is not the same as declaring nothing
+# and a totals line of 0 tests fails in every suite, declared or not.
+#
+# Sets RV_EXP_STATE (declared | undeclared | none), RV_EXP_FAIL (1 when a rule above broke) and
+# RV_EXP_WHY (the broken rules, '; ' separated). "none" is a transcript with no declaration and no
+# totals line: a diagnostic, or a run that died first, which the other rules judge.
+#
+# AN UNDECLARED SUITE is reported and not failed while RV_UNDECLARED_FAILS is 0. Set it to 1 when
+# every suite declares: a suite that declares nothing is then a failure, not a note.
+RV_UNDECLARED_FAILS=0
+
+RV_EXPECT_AWK='
+function ungroup(s) { gsub(/_/, "", s); return s }
+function num(s) { if (match(s, /^[0-9_]+/)) return ungroup(substr(s, 1, RLENGTH)) + 0; return -1 }
+function why(msg) { reasons = reasons (reasons == "" ? "" : "; ") msg }
+BEGIN { cur = 0; totalsSeen = 0; totalsTests = -1 }
+{
+    line = $0
+    if (line ~ /^Cog[0-7] +\* EXPECT: tests=[0-9_]+ checks=[0-9_]+ card-dependent=[0-9_]+/) {
+        decls++
+        s = substr(line, index(line, "tests="))
+        split(s, f, " ")
+        t = f[1]; sub(/^tests=/, "", t); expTests = num(t)
+        c = f[2]; sub(/^checks=/, "", c); expChecks = num(c)
+        d = f[3]; sub(/^card-dependent=/, "", d); expListed = num(d)
+    } else if (line ~ /^Cog[0-7] +\* EXPECT: card-dependent test #[0-9_]+/) {
+        n = num(substr(line, index(line, "test #") + 6))
+        if (!(n in listed)) { listed[n] = 1; nListed++ }
+    } else if (line ~ /^Cog[0-7] +\* EXPECT MET/) {
+        met++
+    } else if (line ~ /^Cog[0-7] +\* +EXPECT MISMATCH/) {
+        mism++
+    } else if (line ~ /^Cog[0-7] +\* EXPECT: undeclared/) {
+        undecl++
+    } else if (line ~ /^Cog[0-7] +\* Test #[0-9_]+: /) {
+        cur = num(substr(line, index(line, "Test #") + 6))
+        headers++
+        if (cur > maxHeader) maxHeader = cur
+        if (cur in seenHeader) dupHeaders++
+        seenHeader[cur] = 1
+    } else if (line ~ /^Cog[0-7] +-> NOT RUN: /) {
+        if (cur == 0) unattached++
+        else if (!(cur in notRun)) { notRun[cur] = 1; if (!(cur in listed)) offList = offList " #" cur }
+    } else if (index(line, "[exec=") > 0) {
+        e = num(substr(line, index(line, "[exec=") + 6))
+        if (e >= 0) { if (cur in listed) listedChecks += e; else fixedChecks += e }
+    } else if (line ~ /^Cog[0-7] +\* [0-9_]+ Tests - Pass: [0-9_]+, Fail: [0-9_]+/) {
+        totalsSeen++
+        totalsTests = num(substr(line, index(line, "* ") + 2))
+    }
+}
+END {
+    if (decls == 0) {
+        # A verdict line or a card-dependent line with no head line before it is a declaration that lost
+        # its head (the head never reached the capture, or was cut): that is not a suite that declared
+        # nothing, and it fails whatever else the transcript holds.
+        if (met + mism + nListed > 0) { print "declared-fail"; print "the declaration lost its head: a verdict or card-dependent line is present and the \"EXPECT: tests=\" line is not"; exit }
+        if (totalsSeen == 0) { print "none"; print ""; exit }
+        if (totalsTests == 0) why("the totals line reports 0 tests")
+        if (reasons == "" && undeclFails + 0 == 1) why("the suite declares nothing")
+        print (reasons == "" ? "undeclared" : "undeclared-fail"); print reasons; exit
+    }
+    if (decls > 1) why("the declaration is printed " decls " times")
+    if (nListed != expListed) why("the card-dependent list holds " nListed " of the " expListed " tests its head line says")
+    if (totalsSeen == 0) why("the transcript has no totals line")
+    else if (totalsTests != expTests) why("the totals line counts " totalsTests " tests, " expTests " declared")
+    if (headers != expTests || maxHeader != expTests || dupHeaders > 0) why(headers + 0 " test header(s), highest #" maxHeader + 0 ", " dupHeaders + 0 " repeated; " expTests " declared")
+    if (fixedChecks + 0 != expChecks) why(fixedChecks + 0 " sub-check(s) in the fixed tests, " expChecks " declared")
+    if (offList != "") why("NOT RUN outside the card-dependent list:" offList)
+    if (unattached > 0) why("a NOT RUN line before any test")
+    if (met == 0 && mism == 0) why("no EXPECT MET or EXPECT MISMATCH line: the transcript was cut or the framework did not judge")
+    if (met > 0 && mism > 0) why("the suite printed both EXPECT MET and EXPECT MISMATCH")
+    print (reasons == "" ? "declared" : "declared-fail"); print reasons
+}
+'
+
+# rv_expect_text <clean log text> -- reads the declaration from _clean_log output (above).
+rv_expect_text() {
+    local out first
+    RV_EXP_STATE="none"
+    RV_EXP_WHY=""
+    RV_EXP_FAIL=0
+    out=$(printf '%s\n' "$1" | LC_ALL=C awk -v undeclFails="$RV_UNDECLARED_FAILS" "$RV_EXPECT_AWK" 2>/dev/null) || out=""
+    first="${out%%$'\n'*}"
+    case "$first" in
+        declared)        RV_EXP_STATE="declared" ;;
+        declared-fail)   RV_EXP_STATE="declared"; RV_EXP_FAIL=1 ;;
+        undeclared)      RV_EXP_STATE="undeclared" ;;
+        undeclared-fail) RV_EXP_STATE="undeclared"; RV_EXP_FAIL=1 ;;
+        *)               RV_EXP_STATE="none" ;;
+    esac
+    if [[ "$out" == *$'\n'* ]]; then
+        RV_EXP_WHY="${out#*$'\n'}"
+    fi
+    return 0
+}
+
+# rv_expect <log> -- rv_expect_text on a log file; a log that cannot be read has none.
+rv_expect() {
+    RV_EXP_STATE="none"; RV_EXP_WHY=""; RV_EXP_FAIL=0
+    [[ -n "$1" && -r "$1" ]] || return 0
+    _rv_clean "$1"
+    rv_expect_text "$RV_CLEAN_TEXT"
 }
 
 # ---------------------------------------------------------------------------------------
@@ -203,7 +421,8 @@ rv_not_run() {
     RV_NOT_RUN_TESTS=""
     RV_NOT_RUN_MORE=0
     [[ -n "$1" && -r "$1" ]] || return 0
-    rv_not_run_text "$(_clean_log "$1")"
+    _rv_clean "$1"
+    rv_not_run_text "$RV_CLEAN_TEXT"
 }
 
 # rv_not_run_phrase -- prints the words both runners use for what rv_not_run* found, e.g.
@@ -235,7 +454,19 @@ rv_not_run_phrase() {
 #   B suite-silent  the ticks ran to the end while the suite printed nothing.
 #   C worker-wiped  a tick read the worker as "never ran" after a tick had read it as
 #                   running, or a STACK GUARD VIOLATION printed an all-zero end mark.
-#   ?               a timeout with no observer ticks at all, or a log that cannot be read.
+#   S silence-stop  the silence watchdog stopped the run: the log had grown by no byte for the
+#                   whole silence budget, so the run was not going to finish. run_test.sh writes
+#                   the stop into the log (rv_record_silence); the kind carries the observer's
+#                   tick state, which says whether the debug channel died (ticks stopped) or
+#                   never spoke at all (a blind run: ticks none, as when the debug output is cut
+#                   off by the debug-data cap). C, when its evidence is in the log, outranks it.
+#   E suite-cog-dead  the observer found the suite cog gone without its done flag and printed
+#                   "* SUITE COG: STOPPED after <ms> ms -- the suite cog is no longer running ...".
+#                   Read from the cleaned text on a complete run as well as a cut one, so a dead
+#                   suite cog is never mistaken for a slow driver call. An observer-named C or D
+#                   outranks it.
+#   ?               a timeout with no observer ticks at all, a stop with no record in the log,
+#                   or a log that cannot be read.
 # The observer names C itself and ends the run (see isp_rt_utilities reportHangSignature()),
 # and in a memory-watch build the suite cog names D; when such a line is present it is the
 # verdict, and this classifier does not second-guess it. The observer's "SUITE STALL" line is
@@ -245,6 +476,33 @@ rv_not_run_phrase() {
 # one is within two periods, plus slack, of the timeout. Plain awk, bash 3.2 and BSD awk
 # clean: string matching by index(), no regex escapes that differ by awk.
 RV_TICK_STALE_SECS=12
+
+# The classifier below reads positions in a timestamped line, so it cannot take the cleaned text
+# (which has no timestamps). It takes the raw lines with each continuation joined to its line
+# first: a timestamped line that does not begin a cog's message, a [SYSTEM] line, a blank or the
+# loader's ".Cog" is the rest of a cog line the capture split, and is appended to it. The joined
+# line keeps its own timestamp. Lines with no timestamp (the banner, the footer, the lines
+# run_test.sh appends) pass through unchanged.
+RV_JOIN_AWK='
+function flush() { if (have) print held; have = 0 }
+{
+    line = $0
+    if (match(line, /^\[[-0-9T:.]+\] /)) {
+        body = substr(line, RLENGTH + 1)
+        if (have && held ~ /^\[[-0-9T:.]+\] Cog[0-7]/ && body !~ /^(\.?Cog[0-7]|\[SYSTEM\]|$)/) {
+            held = held body
+            next
+        }
+        flush()
+        held = line; have = 1
+        next
+    }
+    flush()
+    print line
+}
+END { flush() }
+'
+
 RV_HANG_AWK='
 function secs(line) {
     if (substr(line, 1, 1) != "[" || substr(line, 12, 1) != "T" || substr(line, 25, 1) != "]") return -1
@@ -256,11 +514,19 @@ function since(later, earlier,   d) {
     if (d < 0) d += 86400
     return int(d)
 }
-BEGIN { lastTickTs = -1; lastSuiteTs = -1; timeoutTs = -1; rawAfter = 0 }
+BEGIN { lastTickTs = -1; lastSuiteTs = -1; timeoutTs = -1; lastCogTs = -1; rawAfter = 0 }
 {
     ts = secs($0)
     cog = ""
     if (ts >= 0 && substr($0, 26, 4) == " Cog" && substr($0, 30, 1) ~ /[0-7]/) cog = substr($0, 30, 1)
+    if (cog != "") lastCogTs = ts
+    # run_test.sh writes this line itself, with no timestamp, when the silence watchdog stopped
+    # the run: "[SYSTEM] run_test.sh SILENCE STOP: silent=<n>s limit=<n>s".
+    if (ts < 0 && index($0, "[SYSTEM] run_test.sh SILENCE STOP: ") == 1) {
+        silenceStop = 1
+        if (match($0, /silent=[0-9]+s/)) silentSecs = substr($0, RSTART + 7, RLENGTH - 8)
+        if (match($0, /limit=[0-9]+s/)) limitSecs = substr($0, RSTART + 6, RLENGTH - 7)
+    }
     # Raw bytes are counted on timestamped lines only: the lines run_test.sh appends
     # (the sanitizer note quotes a literal tilde) carry no timestamp.
     if (ts >= 0) {
@@ -296,13 +562,16 @@ BEGIN { lastTickTs = -1; lastSuiteTs = -1; timeoutTs = -1; rawAfter = 0 }
 }
 END {
     if (obsSig != "") { print "OBSERVER " obsSig; exit }
-    if (!timedOut) exit
+    if (!timedOut && !silenceStop) exit
+    # A silence stop has no timestamp of its own: it came silentSecs after the last cog line.
+    if (!timedOut && silenceStop && lastCogTs >= 0) timeoutTs = lastCogTs + silentSecs
     tickSilent = since(timeoutTs, lastTickTs)
     if (ticks == 0) tickState = "none"
     else if (tickSilent >= 0 && tickSilent <= stale) tickState = "running"
     else tickState = "stopped"
     common = "last_tick=" (ticks ? "t" lastTickT "s@" lastTickWall : "none") " ticks_silent=" tickSilent "s suite_silent=" since(timeoutTs, lastSuiteTs) "s raw_bytes=" rawAfter " last_test=\"" (lastTest != "" ? lastTest : "none") "\"" (garbled ? " garbled_header=yes" : "") " worker=\"" lastWorker "\""
     if (wipedByTicks || guardZero) print "C worker-wiped evidence=" (wipedByTicks ? "ticks" : "guard-zero-end-mark") " ticks=" tickState " " common
+    else if (silenceStop) print "S silence-stop silent=" silentSecs "s limit=" limitSecs "s ticks=" tickState " " common
     else if (tickState == "none") print "? unclassified no-observer-ticks " common
     else if (tickState == "stopped") print "A channel-dead " common
     else print "B suite-silent " common
@@ -315,20 +584,48 @@ RV_HANG_SRC_RUNNER="run_test.sh, from the log"
 # rv_classify_hang <log> <pnut-term-ts exit>
 # Sets RV_HANG_SIG (empty when there was no hang) and RV_HANG_SRC (who named it).
 rv_classify_hang() {
-    local log="$1" pnut_exit="$2" hang=""
+    local log="$1" pnut_exit="$2" hang="" clean obs_line dead_re dead_line last_test
     RV_HANG_SIG=""
     RV_HANG_SRC=""
     if [[ -n "$log" && -r "$log" ]]; then
-        hang=$(LC_ALL=C awk -v stale="$RV_TICK_STALE_SECS" "$RV_HANG_AWK" "$log" 2>/dev/null) || hang=""
+        hang=$(LC_ALL=C awk "$RV_JOIN_AWK" "$log" 2>/dev/null | LC_ALL=C awk -v stale="$RV_TICK_STALE_SECS" "$RV_HANG_AWK" 2>/dev/null) || hang=""
+        # E suite-cog-dead: the observer found the suite cog gone without its done flag and said so
+        # (a line the framework prints on a complete run as well as a cut one), so this is read from
+        # the cleaned text and does not wait for a timeout. A line the program named itself (C, D)
+        # outranks it.
+        # A signature the program printed itself is read from the cleaned text too, so a line the
+        # capture split mid-word is still the observer's verdict.
+        # The greps run only when the text holds the words they look for (a substring test on the
+        # cached text costs nothing against a pipe through grep).
+        _rv_clean "$log"
+        clean="$RV_CLEAN_TEXT"
+        if [[ "$clean" == *"* HANG SIGNATURE: "* ]]; then
+            obs_line="$(printf '%s\n' "$clean" | LC_ALL=C grep -aE -- '^Cog[0-7] +\* HANG SIGNATURE: ' | tail -1 | LC_ALL=C sed -e 's/^Cog[0-7] *\* HANG SIGNATURE: //' -e 's/\[SYSTEM\].*//' -e 's/=== Headless.*//')"
+            [[ -n "$obs_line" ]] && hang="OBSERVER $obs_line"
+        fi
+        if [[ "$hang" != "OBSERVER "* && "$clean" == *"SUITE COG: STOPPED after"* ]]; then
+            dead_re='\* SUITE COG: STOPPED after ([0-9_]+) ms -- the suite cog is no longer running'
+            dead_line="$(printf '%s\n' "$clean" | LC_ALL=C grep -aE -- "^Cog[0-7] +${dead_re}" | tail -1)"
+            if [[ "$dead_line" =~ $dead_re ]]; then
+                last_test="$(printf '%s\n' "$clean" | LC_ALL=C grep -aE -- "$RV_TEST_START_PATTERN" | tail -1 | sed -E 's/^Cog[0-7] +\* Test (#[0-9_]+): /\1 /; s/"//g' | cut -c1-70)"
+                hang="E suite-cog-dead after=$(_ungroup "${BASH_REMATCH[1]}")ms last_test=\"${last_test:-none}\""
+            fi
+        fi
         case "$hang" in
             "OBSERVER "*) RV_HANG_SIG="${hang#OBSERVER }"; RV_HANG_SRC="$RV_HANG_SRC_PROGRAM" ;;
             "")           ;;
             *)            RV_HANG_SIG="$hang"; RV_HANG_SRC="$RV_HANG_SRC_RUNNER" ;;
         esac
     fi
-    # A timeout the classifier could not read is still a hang, and says so rather than nothing.
+    # A stop the classifier could not place is still a hang, and says so rather than nothing, and
+    # says which: a log it could not read, or a readable log that records neither a timeout nor
+    # a silence stop.
     if [[ -z "$RV_HANG_SIG" && "$pnut_exit" -eq 124 ]]; then
-        RV_HANG_SIG="? unclassified log-unreadable"
+        if [[ -n "$log" && -r "$log" ]]; then
+            RV_HANG_SIG="? unclassified no-stop-record"
+        else
+            RV_HANG_SIG="? unclassified log-unreadable"
+        fi
         RV_HANG_SRC="$RV_HANG_SRC_RUNNER"
     fi
     return 0
@@ -341,6 +638,16 @@ rv_record_hang() {
     local log="$1"
     if [[ -n "$RV_HANG_SIG" && "$RV_HANG_SRC" == run_test.sh* && -n "$log" && -f "$log" ]]; then
         echo "[SYSTEM] run_test.sh HANG SIGNATURE: ${RV_HANG_SIG}" >> "$log"
+    fi
+    return 0
+}
+
+# rv_record_silence <log> <silent seconds> <limit seconds>
+# Appends the silence watchdog's stop to the log, before the hang is classified, because the
+# watchdog stops pnut-term-ts and the terminal then writes no timeout record of its own.
+rv_record_silence() {
+    if [[ -n "$1" && -f "$1" ]]; then
+        echo "[SYSTEM] run_test.sh SILENCE STOP: silent=${2}s limit=${3}s" >> "$1"
     fi
     return 0
 }
@@ -364,36 +671,85 @@ rv_record_hang() {
 # shutdown: End marker detected", v1.0.4 'End marker "END_SESSION" detected - initiating
 # shutdown') while the banner label has been stable.
 #
-# rv_completion <log> -- sets RV_RAN_TO_COMPLETION and RV_TOTALS_SEEN (true | false).
+# rv_completion <log> -- sets RV_RAN_TO_COMPLETION, RV_TOTALS_SEEN (a WHOLE totals line; true |
+# false), RV_LOG_PRESENT (a log file for this run exists) and RV_DOWNLOADED (the terminal reports
+# the download complete; true | false). Read from the cleaned text, with the banner line removed
+# first, so a split END_SESSION still counts.
 rv_completion() {
-    local log="$1"
+    local log="$1" flags f_download f_end f_whole
     RV_RAN_TO_COMPLETION=false
     RV_TOTALS_SEEN=false
+    RV_LOG_PRESENT=false
+    RV_DOWNLOADED=false
     if [[ -n "$log" && -f "$log" ]]; then
-        if grep -av 'End Markers:' "$log" | grep -aq "END_SESSION"; then
+        RV_LOG_PRESENT=true
+        _rv_clean "$log"
+        # One pass: the download line, END_SESSION once the banner's own naming of it ("End Markers:
+        # "END_SESSION", "DEBUG_END_SESSION"") is taken out of the line, and a whole totals line.
+        flags="$(printf '%s\n' "$RV_CLEAN_TEXT" | P_WH="$RV_TOTALS_WHOLE_PATTERN" LC_ALL=C awk '
+            BEGIN { wh = ENVIRON["P_WH"] }
+            index($0, "Download completed successfully") > 0 { d = 1 }
+            { l = $0; gsub(/End Markers: "[^"]*"(, "[^"]*")*/, "", l); if (index(l, "END_SESSION") > 0) e = 1 }
+            $0 ~ wh { w = 1 }
+            END { print d + 0, e + 0, w + 0 }' 2>/dev/null)"
+        read -r f_download f_end f_whole <<< "$flags"
+        [[ "$f_download" == 1 ]] && RV_DOWNLOADED=true
+        if [[ "$f_end" == 1 ]]; then
             RV_RAN_TO_COMPLETION=true
-            if grep -aqF -- "$RV_TOTALS_TEXT" "$log"; then
-                RV_TOTALS_SEEN=true
-            fi
+            [[ "$f_whole" == 1 ]] && RV_TOTALS_SEEN=true
         fi
     fi
     return 0
 }
 
+# _rv_exit2_cause_of <log present> <downloaded> -- the cause of an exit 2 (true | false each):
+#   no-log               no log file for this run: nothing reached the terminal's headless log
+#   download-incomplete  a log, and the terminal never reported the download complete: the binary
+#                        did not reach the P2
+#   partial-run          the download completed and the log stops short of END_SESSION: the program
+#                        started and did not finish, and its log is the evidence of how far
+_rv_exit2_cause_of() {
+    if [[ "$1" != true ]]; then echo "no-log"
+    elif [[ "$2" != true ]]; then echo "download-incomplete"
+    else echo "partial-run"
+    fi
+}
+
+# rv_exit2_cause <log or ""> -- prints the cause of an exit 2 for that log.
+rv_exit2_cause() {
+    local present=false downloaded=false
+    if [[ -n "$1" && -f "$1" ]]; then
+        present=true
+        _rv_clean "$1"
+        [[ "$RV_CLEAN_TEXT" == *"Download completed successfully"* ]] && downloaded=true
+    fi
+    _rv_exit2_cause_of "$present" "$downloaded"
+}
+
 # rv_rt_exit <pnut-term-ts exit>
 # The exit code run_test.sh returns once the compile succeeded, from the terminal's status and
-# what rv_scan_markers and rv_completion found. Sets RV_EXIT.
+# what rv_scan_markers and rv_completion found. Sets RV_EXIT, and RV_EXIT2_CAUSE (empty unless
+# the code is 2).
 #
-# *** 2 MEANS "THE BINARY NEVER REACHED THE P2". *** It is never asserted from an unknown
-# terminal status alone: only when no log for this run carries END_SESSION.
+# *** 2 MEANS "THE RUN NEVER REACHED ITS END". *** It is never asserted from an unknown terminal
+# status alone: only when no log for this run carries END_SESSION. That holds whatever the
+# terminal said: a terminal that exits 0 over a log with no END_SESSION has not run the program
+# to its end either, and is exit 2, not a pass.
 rv_rt_exit() {
     local pnut_exit="$1" clean=false
+    RV_EXIT2_CAUSE=""
     if [[ "$RV_ERR_SCANNED" -eq 1 && "$RV_ERR_COUNT" -eq 0 ]]; then
         clean=true
     fi
     case "$pnut_exit" in
         0)
-            if [[ "$clean" == true ]]; then RV_EXIT=$RV_EXIT_PASS; else RV_EXIT=$RV_EXIT_NOT_PASSED; fi
+            if [[ "$clean" != true ]]; then
+                RV_EXIT=$RV_EXIT_NOT_PASSED
+            elif [[ "$RV_RAN_TO_COMPLETION" == true ]]; then
+                RV_EXIT=$RV_EXIT_PASS
+            else
+                RV_EXIT=$RV_EXIT_NO_DOWNLOAD
+            fi
             ;;
         124)
             RV_EXIT=$RV_EXIT_TIMEOUT
@@ -406,6 +762,9 @@ rv_rt_exit() {
             fi
             ;;
     esac
+    if [[ "$RV_EXIT" -eq $RV_EXIT_NO_DOWNLOAD ]]; then
+        RV_EXIT2_CAUSE="$(_rv_exit2_cause_of "$RV_LOG_PRESENT" "$RV_DOWNLOADED")"
+    fi
     return 0
 }
 
@@ -447,6 +806,26 @@ rr_count_test_lines() {
     return 0
 }
 
+# _rv_hang_payload <clean text> -- prints what follows the last "HANG SIGNATURE: " in the cleaned
+# text, or nothing. run_test.sh's own line has no "Cog" prefix, so the cleaning glues it to the
+# line before it, and whatever the terminal wrote after it (its [SYSTEM] lines, the session
+# footer) is glued behind it: the payload ends where either begins.
+_rv_hang_payload() {
+    printf '%s\n' "$1" | LC_ALL=C grep -a 'HANG SIGNATURE: ' | tail -1 | LC_ALL=C sed -e 's/.*HANG SIGNATURE: //' -e 's/\[SYSTEM\].*//' -e 's/=== Headless.*//'
+}
+
+# rv_binary_md5 <log> -- prints the md5 of the binary this run downloaded, from the line run_test.sh
+# appends to the log ("[SYSTEM] run_test.sh BINARY md5=<32 hex>"), or nothing when the log has none.
+rv_binary_md5() {
+    local line re='run_test\.sh BINARY md5=([0-9a-f]{32})'
+    [[ -n "$1" && -r "$1" ]] || return 0
+    line="$(LC_ALL=C grep -a 'run_test.sh BINARY md5=' "$1" 2>/dev/null | tail -1)"
+    if [[ "$line" =~ $re ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+    fi
+    return 0
+}
+
 # rr_score_suite <log or ""> <run_test.sh exit> <suite basename>
 # Reads only the log it is given (the caller binds it to THIS run). Sets:
 #   CLEAN_LOG SUITE_PASS SUITE_FAIL SUMMARY_FOUND BAD_COUNTS HANG_SIG SUITE_STATE SUITE_REASON
@@ -457,9 +836,21 @@ rr_count_test_lines() {
 #                        "-> NOT RUN:" lines when there is no totals line); never changes SUITE_STATE
 #   RR_NOT_RUN_NOTE      rv_not_run_phrase for the row ("2 not run (test #2, 7)"), or ""
 #   RR_NOT_RUN_LINE      "<suite>: <note>" for the sweep's NOT RUN block, or ""
+#   RR_EXPECT_STATE      declared | undeclared | none (rv_expect_text: the suite's declaration)
+#   RR_EXPECT_WHY        the declaration rules the transcript broke, '; ' separated, or ""
+#   RR_EXPECT_FAIL       1 when it broke any; the row is then fail with "expectation: <why>"
+#   RR_UNDECLARED_LINE   "<suite>: declares no expected counts" for the sweep's UNDECLARED block, or ""
+#   RR_TOTALS_CUT        true when the log carries the totals text and no whole totals line (the
+#                        capture ended inside it); no count is read from such a line
+#   RR_INFRA_CAUSE       for an infra row, why: no-log | download-incomplete (rv_exit2_cause), else ""
+#   RR_BINARY_MD5        the md5 run_test.sh recorded in the log for the binary it downloaded
+#                        (rv_binary_md5), or "" when the log records none
 #
 # Outcomes:
-#   infra -- the suite never executed (run_test.sh exit 2; the caller has already retried)
+#   infra -- the suite never executed (run_test.sh exit 2 with no download: the caller has
+#            already retried it once). A partial run (exit 2 with the download complete and
+#            the log short of END_SESSION) is not infra: it is a fail, with its cause, and is
+#            never retried
 #   fail  -- it executed and reported failures, timed out or crashed, produced no parseable
 #            totals line (no-summary), its framework flagged inconsistent bookkeeping
 #            (count-mismatch), run_test.sh found failure markers (exit 5), or it hung
@@ -472,7 +863,7 @@ rr_count_test_lines() {
 # tests that had already run -- the row hid exactly the failures a reader needed. The row now
 # carries what the log scored, and says where the numbers came from.
 rr_score_suite() {
-    local log="$1" run_exit="$2" name="$3" summary_line hang_short
+    local log="$1" run_exit="$2" name="$3" summary_line hang_short partial
     CLEAN_LOG=""
     SUITE_PASS=0
     SUITE_FAIL=0
@@ -487,40 +878,57 @@ rr_score_suite() {
     RR_NOT_RUN=0
     RR_NOT_RUN_NOTE=""
     RR_NOT_RUN_LINE=""
+    RR_EXPECT_STATE="none"
+    RR_EXPECT_WHY=""
+    RR_EXPECT_FAIL=0
+    RR_UNDECLARED_LINE=""
+    RR_TOTALS_CUT=false
+    RR_INFRA_CAUSE=""
+    RR_BINARY_MD5=""
+    partial=false
+    # Cleaned once, here, so the cause reader below (which runs in a subshell and cannot fill the
+    # cache itself) and every reader after it find the text already made.
+    [[ -n "$log" && -r "$log" ]] && _rv_clean "$log"
+    if [[ "$run_exit" -eq 2 && "$(rv_exit2_cause "$log")" == "partial-run" ]]; then
+        partial=true
+    fi
     RV_NOT_RUN_COUNT=0
     RV_NOT_RUN_TESTS=""
     RV_NOT_RUN_MORE=0
 
     if [[ -n "$log" ]]; then
         # pnut-term-ts timestamps can split summary lines mid-word.
-        CLEAN_LOG=$(_clean_log "$log")
+        _rv_clean "$log"
+        CLEAN_LOG="$RV_CLEAN_TEXT"
 
-        # Try ALL COGS line first (multi-cog tests), then regular summary
-        summary_line=$(echo "$CLEAN_LOG" | grep -a "ALL COGS.*Tests - Pass:" 2>/dev/null | tail -1)
-        if [[ -z "$summary_line" ]]; then
-            summary_line=$(echo "$CLEAN_LOG" | grep -a "Tests - Pass:" 2>/dev/null | tail -1)
-        fi
-
-        if [[ -n "$summary_line" ]]; then
-            SUITE_PASS=$(_ungroup "$(echo "$summary_line" | sed -E 's/.*Pass: *([0-9_]+).*/\1/')")
-            SUITE_FAIL=$(_ungroup "$(echo "$summary_line" | sed -E 's/.*Fail: *([0-9_]+).*/\1/')")
+        # The totals line is the last WHOLE one, and only a line that begins a cog's message and
+        # has the framework's own shape counts: no line a test prints about its subject, and no
+        # label in front of the words, can stand in for it. The totals text without a whole line
+        # is a line the capture cut; it has no counts, and is never read for them.
+        summary_line=$(printf '%s\n' "$CLEAN_LOG" | LC_ALL=C grep -aE -- "^${RV_TOTALS_WHOLE_PATTERN}" 2>/dev/null | tail -1)
+        if [[ -n "$summary_line" && "$summary_line" =~ Pass:\ *([0-9_]+),\ Fail:\ *([0-9_]+) ]]; then
+            SUITE_PASS=$(_ungroup "${BASH_REMATCH[1]}")
+            SUITE_FAIL=$(_ungroup "${BASH_REMATCH[2]}")
             SUMMARY_FOUND=true
+        elif [[ "$CLEAN_LOG" == *"$RV_TOTALS_TEXT"* ]]; then
+            RR_TOTALS_CUT=true
         fi
+        RR_BINARY_MD5="$(rv_binary_md5 "$log")"
 
         # The framework prints "BAD TEST COUNTS" when its own bookkeeping shows
         # tests that were counted but never scored (or scored extra) -- a suite
         # whose totals line balances can still be hiding vanished tests.
-        if echo "$CLEAN_LOG" | grep -qa "BAD TEST COUNTS"; then
+        if [[ "$CLEAN_LOG" == *"BAD TEST COUNTS"* ]]; then
             BAD_COUNTS=true
         fi
 
         # Which KIND of hang, when the suite hung: one "HANG SIGNATURE:" line, written into
-        # this log by the observer on cog 0 (C), the suite cog (D), or run_test.sh on a
-        # timeout (A, B, C). Read from the raw log, not CLEAN_LOG: run_test.sh's line has no
-        # "Cog" prefix and CLEAN_LOG would glue it onto the line before it.
-        HANG_SIG=$(grep -a "HANG SIGNATURE: " "$log" 2>/dev/null | tail -1 | tr -d '\r' | sed 's/.*HANG SIGNATURE: //')
+        # this log by the observer on cog 0 (C), the suite cog (D), or run_test.sh (A, B, C, E, S).
+        # Read from the cleaned text, so a line the capture split mid-word is whole (see
+        # _rv_hang_payload).
+        HANG_SIG="$(_rv_hang_payload "$CLEAN_LOG")"
 
-        if [[ "$SUMMARY_FOUND" == false && "$run_exit" -ne 2 ]]; then
+        if [[ "$SUMMARY_FOUND" == false && ( "$run_exit" -ne 2 || "$partial" == true ) ]]; then
             rr_count_test_lines
             if [[ $((RR_LINE_PASS + RR_LINE_FAIL)) -gt 0 ]]; then
                 SUITE_PASS=$RR_LINE_PASS
@@ -534,6 +942,11 @@ rr_score_suite() {
         if [[ -n "$RR_NOT_RUN_NOTE" ]]; then
             RR_NOT_RUN_LINE="${name}: ${RR_NOT_RUN_NOTE}"
         fi
+        # The suite's declaration, read again from the transcript (see THE SUITE'S DECLARATION).
+        rv_expect_text "$CLEAN_LOG"
+        RR_EXPECT_STATE="$RV_EXP_STATE"
+        RR_EXPECT_WHY="$RV_EXP_WHY"
+        RR_EXPECT_FAIL=$RV_EXP_FAIL
     fi
 
     if [[ "$run_exit" -eq 4 ]]; then
@@ -544,8 +957,15 @@ rr_score_suite() {
         SUITE_REASON="terminal exit anomaly (pnut-term-ts non-zero on a completed run)"
         RR_TERMINAL_ANOMALY=true
     fi
-    if [[ "$run_exit" -eq 2 ]]; then
+    if [[ "$run_exit" -eq 2 && "$partial" == true ]]; then
+        # The program started and did not finish. That is a result of the run, not a missing
+        # download: the sweep does not retry it (a green retry would hide the death), and the row
+        # is a failure with its cause.
+        SUITE_STATE="fail"
+        SUITE_REASON="partial-run (the download completed and the log stops short of END_SESSION; not retried)"
+    elif [[ "$run_exit" -eq 2 ]]; then
         SUITE_STATE="infra"
+        RR_INFRA_CAUSE="$(rv_exit2_cause "$log")"
         # run_test.sh exit 2 means "the binary never reached the P2". If a log from THIS
         # run nevertheless carries a complete totals line, those two statements cannot
         # both be true -- the download-success detection misfired on a suite that ran.
@@ -560,6 +980,7 @@ rr_score_suite() {
     elif [[ "$SUMMARY_FOUND" == false && ( "$run_exit" -eq 0 || "$run_exit" -eq 4 || "$run_exit" -eq 5 ) ]]; then
         SUITE_STATE="fail"
         SUITE_REASON="no-summary"
+        [[ "$RR_TOTALS_CUT" == true ]] && SUITE_REASON="no-summary (totals line cut)"
     elif [[ "$BAD_COUNTS" == true ]]; then
         SUITE_STATE="fail"
         SUITE_REASON="count-mismatch"
@@ -571,7 +992,24 @@ rr_score_suite() {
     fi
 
     if [[ "$RR_COUNTED_FROM_TESTS" == true ]]; then
-        SUITE_REASON="${SUITE_REASON:+$SUITE_REASON; }counted from per-test lines, no totals line"
+        if [[ "$RR_TOTALS_CUT" == true ]]; then
+            SUITE_REASON="${SUITE_REASON:+$SUITE_REASON; }counted from per-test lines, totals line cut"
+        else
+            SUITE_REASON="${SUITE_REASON:+$SUITE_REASON; }counted from per-test lines, no totals line"
+        fi
+    fi
+
+    # A run short of, or beyond, what the suite declared is a failure whatever its totals read.
+    # A suite that declared nothing passes on its other evidence and is listed in the sweep's
+    # verdict, so a run that proved less than a declared one says so.
+    if [[ "$SUITE_STATE" != "infra" ]]; then
+        if [[ "$RR_EXPECT_FAIL" -eq 1 ]]; then
+            SUITE_STATE="fail"
+            SUITE_REASON="${SUITE_REASON:+$SUITE_REASON; }expectation: ${RR_EXPECT_WHY}"
+        fi
+        if [[ "$RR_EXPECT_STATE" == "undeclared" ]]; then
+            RR_UNDECLARED_LINE="${name}: declares no expected counts"
+        fi
     fi
 
     # A classified hang is a failure whatever else the log says, and its kind rides in the
@@ -594,16 +1032,24 @@ rr_score_suite() {
 # states exactly what its log must then hold. "key=value" lines, '#' starts a comment line:
 #   rt_exit         run_test.sh's exit code (the codes at the top of this file)       REQUIRED
 #   totals          the last totals line without its "* ", e.g. "5 Tests - Pass: 2, Fail: 3",
-#                   numbers ungrouped; "none" when the log must carry no totals line  REQUIRED
+#                   numbers ungrouped; "none" when the log must carry no totals line; or
+#                   "declared": the line must read "<T> Tests - Pass: <T - N>, Fail: 0", T the
+#                   suite's own "* EXPECT: tests=<T>" head, N the tests on its "* NOT RUN:" line,
+#                   with an "* EXPECT MET:" line present. The count then has one owner, the
+#                   declaration, and the card decides N                                REQUIRED
 #   bad_counts      present | absent: the framework's BAD TEST COUNTS line             REQUIRED
 #   scored_nothing  the test numbers on the SCORED NOTHING line, ascending, space
-#                   separated; empty when the log must carry no such line              REQUIRED
+#                   separated, with " and <n> more" after them when the line says its list was
+#                   cut; empty when the log must carry no such line                    REQUIRED
 #   hang            the letter of the last HANG SIGNATURE line, or "none"              REQUIRED
 #   failed_tests    the test numbers whose own score line reads FAIL, ascending; a re-scored
 #                   test counts as failed. Optional: when absent it is not compared
 #   not_run         the test numbers on the "* NOT RUN:" line, ascending, space separated;
 #                   empty when the log must carry no such line. Optional: when absent it is
 #                   not compared
+#   oracle          "<check methods> <expectations>" from the "* ORACLE: <n> check methods ran,
+#                   <n> expectations made" line the oracle probe prints, numbers ungrouped; "none"
+#                   when the log must carry no such line. Optional: when absent it is not compared
 #   lines           text each of which must appear in the log, '|' separated. Optional
 # A required key that is not stated is a mismatch: an expectation that says nothing certifies
 # nothing. Other keys (run_apparatus.sh's source, defines, timeout) are not read here.
@@ -665,9 +1111,15 @@ rv_probe_facts() {
     RV_P_FAILED=""
     RV_P_NOT_RUN=""
     RV_P_HANG="none"
+    RV_P_ORACLE="none"
     RV_P_CLEAN=""
     [[ -n "$log" && -r "$log" ]] || return 0
-    RV_P_CLEAN=$(_clean_log "$log")
+    _rv_clean "$log"
+    RV_P_CLEAN="$RV_CLEAN_TEXT"
+    line=$(printf '%s\n' "$RV_P_CLEAN" | LC_ALL=C grep -aoE '\* ORACLE: [0-9_]+ check methods ran, [0-9_]+ expectations made' | tail -1)
+    if [[ "$line" =~ ORACLE:\ ([0-9_]+)\ check\ methods\ ran,\ ([0-9_]+)\ expectations\ made ]]; then
+        RV_P_ORACLE="$(_ungroup "${BASH_REMATCH[1]}") $(_ungroup "${BASH_REMATCH[2]}")"
+    fi
     rv_not_run_text "$RV_P_CLEAN"
     RV_P_NOT_RUN="$RV_NOT_RUN_TESTS"
     line=$(printf '%s\n' "$RV_P_CLEAN" | LC_ALL=C grep -aoE '\* [0-9_]+ Tests - Pass: [0-9_]+, Fail: [0-9_]+' | tail -1)
@@ -678,18 +1130,40 @@ rv_probe_facts() {
     if printf '%s\n' "$RV_P_CLEAN" | LC_ALL=C grep -aqF -- 'BAD TEST COUNTS'; then
         RV_P_BAD="present"
     fi
-    line=$(printf '%s\n' "$RV_P_CLEAN" | LC_ALL=C grep -aoE 'SCORED NOTHING: test #[0-9_, ]+' | tail -1)
+    line=$(printf '%s\n' "$RV_P_CLEAN" | LC_ALL=C grep -aoE 'SCORED NOTHING: test #[0-9_, ]+( and [0-9_]+ more)?' | tail -1)
     if [[ -n "$line" ]]; then
         line="${line#SCORED NOTHING: test #}"
         line="${line//_/}"
         RV_P_NOTHING=$(_rv_words "${line//,/ }")
     fi
     RV_P_FAILED=$(_rv_words "$(printf '%s\n' "$RV_P_CLEAN" | LC_ALL=C awk "$RV_FAILED_AWK" 2>/dev/null | LC_ALL=C sort -n | tr '\n' ' ')")
-    line=$(LC_ALL=C grep -a "HANG SIGNATURE: " "$log" 2>/dev/null | tail -1 | tr -d '\r' | sed 's/.*HANG SIGNATURE: //')
+    line="$(_rv_hang_payload "$RV_P_CLEAN")"
     if [[ -n "$line" ]]; then
         RV_P_HANG="${line%% *}"
     fi
     return 0
+}
+
+# _rv_declared_totals -- the totals line a declared run must print, from RV_P_CLEAN and the NOT RUN
+# count rv_probe_facts read: "<T> Tests - Pass: <T - N>, Fail: 0", T from the one "* EXPECT: tests=<T>"
+# head and N from the "* NOT RUN:" line. A head that is missing or printed twice, or a transcript with
+# no "* EXPECT MET:" line, yields text no totals line can equal, naming the reason.
+_rv_declared_totals() {
+    local heads n_heads t re='tests=([0-9_]+)'
+    heads="$(printf '%s\n' "$RV_P_CLEAN" | LC_ALL=C grep -aoE '\* EXPECT: tests=[0-9_]+')"
+    n_heads=0
+    [[ -n "$heads" ]] && n_heads="$(printf '%s\n' "$heads" | wc -l | tr -d ' ')"
+    if [[ "$n_heads" -ne 1 ]]; then
+        printf 'declared: %s "* EXPECT: tests=" head line(s), one is required' "$n_heads"
+        return 0
+    fi
+    if ! printf '%s\n' "$RV_P_CLEAN" | LC_ALL=C grep -aqE '\* EXPECT MET'; then
+        printf 'declared: no "* EXPECT MET:" line'
+        return 0
+    fi
+    [[ "$heads" =~ $re ]]
+    t="$(_ungroup "${BASH_REMATCH[1]}")"
+    printf '%s Tests - Pass: %s, Fail: 0' "$t" "$((t - RV_NOT_RUN_COUNT))"
 }
 
 # rv_compare_expect <log or ""> <expect file> <run_test.sh exit>
@@ -716,11 +1190,13 @@ rv_compare_expect() {
         return 1
     fi
     rv_probe_facts "$log"
-    for key in rt_exit totals bad_counts scored_nothing failed_tests not_run hang; do
+    for key in rt_exit totals bad_counts scored_nothing failed_tests not_run hang oracle; do
         want="$(rv_expect_get "$exp" "$key")" || continue
         case "$key" in
+            oracle)         got="$RV_P_ORACLE" ;;
             rt_exit)        got="$got_exit" ;;
-            totals)         got="$RV_P_TOTALS"; want="${want//_/}" ;;
+            totals)         got="$RV_P_TOTALS"; want="${want//_/}"
+                            [[ "$want" == "declared" ]] && want="$(_rv_declared_totals)" ;;
             bad_counts)     got="$RV_P_BAD" ;;
             scored_nothing) got="$RV_P_NOTHING"; want="$(_rv_words "$want")" ;;
             failed_tests)   got="$RV_P_FAILED"; want="$(_rv_words "$want")" ;;
@@ -753,7 +1229,11 @@ rv_compare_expect() {
 #   REFORMAT_FAILED FAILED_SUITES[] STOP_ON_FAILURE FAILED_SUITE SUITE_NUM TOTAL_SUITES
 #   AUDIT_FAILED_SUITES[] HANG_LINES[] TERMINAL_ANOMALIES[] INFRA_SUITES[] CLOSING_AUDIT_FAIL
 #   AUDIT_LOG PREFLIGHT_FSCK_FAIL CARD_LEFT_DIRTY FROM_SUITE SUITES_RUN START_INDEX PREFLIGHT
-#   NOT_RUN_LINES[] (may be unset) PLANTED_REFORMATS[] (may be unset)
+#   NOT_RUN_LINES[] (may be unset) PLANTED_REFORMATS[] (may be unset) UNDECLARED_LINES[] (may be unset)
+#   ROSTER_SUITES and SELECTION_NOTE (both may be unset or empty: a run of the whole roster) -- the
+#   suites in the whole roster, and the option that narrowed this run ("--layer L0", "--only seek")
+#   APPARATUS_STATE and APPARATUS_NOTE (may be unset) -- whether a green apparatus run is recorded
+#   for the framework revision this sweep ran on (rv_apparatus_status)
 # and the colour variables, which may be empty.
 #
 # NOT RUN NEVER DECIDES THE VERDICT AND IS NEVER LEFT OUT OF IT. Every suite that marked a test
@@ -785,7 +1265,7 @@ rr_final_verdict() {
             done
         fi
         if [[ ${#HANG_LINES[@]} -gt 0 ]]; then
-            echo -e "  ${RED}HANG SIGNATURES (${#HANG_LINES[@]}) — A channel-dead, B suite-silent, C worker-wiped, D observer-frozen:${NC}"
+            echo -e "  ${RED}HANG SIGNATURES (${#HANG_LINES[@]}) — A channel-dead, B suite-silent, C worker-wiped, D observer-frozen, E suite-cog-dead, S silence-stop:${NC}"
             for _h in "${HANG_LINES[@]}"; do
                 echo -e "    ${RED}- ${_h}${NC}"
             done
@@ -846,6 +1326,24 @@ rr_final_verdict() {
         done
     fi
 
+    # UNDECLARED NEVER DECIDES THE VERDICT WHILE RV_UNDECLARED_FAILS IS 0, AND IS NEVER LEFT OUT OF IT.
+    # A suite that declared no expected counts passed on weaker evidence: a test never opened, or
+    # a check record missing, would not have shown. Every such suite is listed.
+    if [[ ${#UNDECLARED_LINES[@]} -gt 0 ]]; then
+        echo -e "  ${YELLOW}UNDECLARED (${#UNDECLARED_LINES[@]} suite(s)) — no expected test or check count to hold the run to; a test that never ran is not caught in these:${NC}"
+        for _n in "${UNDECLARED_LINES[@]}"; do
+            echo -e "    ${YELLOW}- ${_n}${NC}"
+        done
+    fi
+
+    # THE FRAMEWORK'S OWN PROOF IS NEVER LEFT OUT EITHER. A sweep on a framework revision with no
+    # green apparatus run recorded was judged by an instrument nobody had shown able to fail.
+    # It is reported, not refused: the apparatus runs on the bench like the sweep, and a
+    # refusal would stop every sweep taken after a framework edit until it had been rerun.
+    if [[ -n "${APPARATUS_STATE:-}" && "$APPARATUS_STATE" != "green" ]]; then
+        echo -e "  ${YELLOW}FRAMEWORK NOT PROVEN — ${APPARATUS_NOTE:-no green apparatus run is recorded for this framework revision}${NC}"
+    fi
+
     if [[ "$run_ok" == false ]]; then
         echo ""
         return 1
@@ -855,7 +1353,16 @@ rr_final_verdict() {
     if [[ $_nr_total -gt 0 ]]; then
         _s=", ${_nr_total} test(s) NOT RUN"
     fi
-    if [[ -n "$FROM_SUITE" ]]; then
+    if [[ ${#UNDECLARED_LINES[@]} -gt 0 ]]; then
+        _s="${_s}, ${#UNDECLARED_LINES[@]} suite(s) UNDECLARED"
+    fi
+    if [[ -n "${APPARATUS_STATE:-}" && "$APPARATUS_STATE" != "green" ]]; then
+        _s="${_s}, framework NOT PROVEN by a green apparatus run"
+    fi
+    if [[ -n "${SELECTION_NOTE:-}" || ( -n "${ROSTER_SUITES:-}" && "$ROSTER_SUITES" != "$TOTAL_SUITES" ) ]]; then
+        # A narrowed roster is not the roster: the line says which suites it was and how many.
+        echo -e "  ${GREEN}Result: SELECTED $SUITES_RUN OF ${ROSTER_SUITES:-?} SUITES PASSED (${SELECTION_NOTE:-a subset}; NOT a full sweep)${_s}${NC}"
+    elif [[ -n "$FROM_SUITE" ]]; then
         echo -e "  ${GREEN}Result: ALL $SUITES_RUN SUITES PASSED (resumed from #$((START_INDEX + 1)))${_s}${NC}"
     else
         echo -e "  ${GREEN}Result: ALL $TOTAL_SUITES SUITES PASSED${_s}${NC}"
@@ -864,5 +1371,115 @@ rr_final_verdict() {
         echo -e "  ${GREEN}Card health: closing audit clean.${NC}"
     fi
     echo ""
+    return 0
+}
+
+# ---------------------------------------------------------------------------------------
+# THE FRAMEWORK'S PROOF (run_apparatus.sh writes it, run_regression.sh reads it)
+# ---------------------------------------------------------------------------------------
+# A sweep is judged by the framework (the test utilities, the observer, the apparatus programs
+# and the host verdict code). The apparatus proves that framework can pass and fail, so a
+# sweep says whether the framework it ran on has a green apparatus run behind it.
+#
+# THE REVISION IS A DIGEST OF THE FRAMEWORK'S FILES, NOT A GIT REVISION. A sweep runs on a tree
+# with uncommitted edits as often as on a commit, and a commit id cannot see an edit: the same
+# id would stand for a framework that was proven and one that was edited after. The digest is the
+# md5 of the sorted list of "<path> <md5>" for each file below, so any byte changed anywhere in
+# them is a different revision, committed or not.
+#
+# THE SWEEP REPORTS A MISSING PROOF AND DOES NOT REFUSE. The apparatus runs on the bench, with a
+# card in the socket, as the sweep does; a refusal would hold every sweep taken after a framework
+# edit until the apparatus had been run again, including the sweeps taken to find out why it
+# failed. The sweep's result line carries "framework NOT PROVEN" instead, so a certification
+# that quotes the line cannot quote the proof it lacks.
+#
+# The stamp is tools/logs/apparatus_green.txt, written by run_apparatus.sh after a full run (no
+# --only): "digest=", "result=" (green when every run matched its expectation, red otherwise) and
+# "date=". A red run is written over a green one: the framework is no longer proven.
+_rv_md5_file() {   # _rv_md5_file <file> -- 32 hex digits
+    if command -v md5sum >/dev/null 2>&1; then md5sum "$1" 2>/dev/null | cut -c1-32; else md5 -q "$1" 2>/dev/null; fi
+}
+_rv_md5_stdin() {
+    if command -v md5sum >/dev/null 2>&1; then md5sum | cut -c1-32; else md5 -q; fi
+}
+
+# rv_framework_files <project root> -- prints the framework's files, one path per line.
+rv_framework_files() {
+    local root="$1" f src
+    for f in "$root"/src/regression-tests/isp_rt_*.spin2 \
+             "$root"/src/regression-tests/isp_bus_monitor.spin2 \
+             "$root"/src/isp_stack_check.spin2 \
+             "$root"/src/micro_sd_fat32_fs.spin2 \
+             "$root"/src/regression-tests/apparatus/*.spin2 \
+             "$root"/src/regression-tests/apparatus/*.expect \
+             "$root"/tools/lib_verdict.sh \
+             "$root"/tools/run_test.sh \
+             "$root"/tools/run_apparatus.sh \
+             "$root"/tools/run_regression.sh \
+             "$root"/tools/check_runner_verdicts.sh \
+             "$root"/tools/fixtures/verdicts/*; do
+        [[ -f "$f" ]] && echo "$f"
+    done
+    # Each suite an apparatus arm builds that lives outside the apparatus directory (the "source="
+    # of an arm is relative to that directory, as "../SD_RT_mount_tests.spin2"): the arm proves the
+    # framework on that suite, so an edit to it is an edit to what was proven.
+    for f in "$root"/src/regression-tests/apparatus/*.expect; do
+        [[ -f "$f" ]] || continue
+        src="$(rv_expect_get "$f" source)" || continue
+        case "$src" in
+            ../*) [[ -f "$root/src/regression-tests/apparatus/$src" ]] && echo "$root/src/regression-tests/apparatus/$src" ;;
+        esac
+    done
+}
+
+# rv_framework_digest <project root> -- prints the digest, or "unavailable" when no file was found
+# or one could not be read.
+rv_framework_digest() {
+    local root="$1" f sum list="" n=0
+    for f in $(rv_framework_files "$root"); do
+        sum="$(_rv_md5_file "$f")"
+        if [[ ${#sum} -ne 32 ]]; then echo "unavailable"; return 0; fi
+        list="${list}${f#$root/} ${sum}"$'\n'
+        n=$((n + 1))
+    done
+    if [[ $n -eq 0 ]]; then echo "unavailable"; return 0; fi
+    printf '%s' "$list" | LC_ALL=C sort -u | _rv_md5_stdin
+}
+
+# rv_apparatus_write_stamp <stamp file> <digest> <green | red>
+rv_apparatus_write_stamp() {
+    {
+        echo "digest=$2"
+        echo "result=$3"
+        echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    } > "$1" 2>/dev/null
+}
+
+# rv_apparatus_status <stamp file> <current digest>
+# Sets RV_APP_STATE (green | red | stale | none | unavailable) and RV_APP_NOTE (the sentence the
+# sweep prints). Only green means the framework this sweep ran on has a green apparatus run.
+rv_apparatus_status() {
+    local stamp="$1" now="$2" prev result when
+    RV_APP_STATE="none"
+    RV_APP_NOTE="no apparatus run is recorded on this machine (tools/run_apparatus.sh writes it)"
+    if [[ "$now" == "unavailable" || -z "$now" ]]; then
+        RV_APP_STATE="unavailable"
+        RV_APP_NOTE="the framework digest could not be computed"
+        return 0
+    fi
+    [[ -r "$stamp" ]] || return 0
+    prev="$(rv_expect_get "$stamp" digest)" || prev=""
+    result="$(rv_expect_get "$stamp" result)" || result=""
+    when="$(rv_expect_get "$stamp" date)" || when=""
+    if [[ "$prev" != "$now" ]]; then
+        RV_APP_STATE="stale"
+        RV_APP_NOTE="the framework changed since its last apparatus run (digest ${prev:-unknown} then, ${now} now)"
+    elif [[ "$result" == "green" ]]; then
+        RV_APP_STATE="green"
+        RV_APP_NOTE="a green apparatus run is recorded for this framework digest${when:+ ($when)}"
+    else
+        RV_APP_STATE="red"
+        RV_APP_NOTE="the last apparatus run on this framework digest did not match its expectations"
+    fi
     return 0
 }

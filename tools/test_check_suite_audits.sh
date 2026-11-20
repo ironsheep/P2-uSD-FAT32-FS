@@ -1,0 +1,320 @@
+#!/bin/bash
+#
+# test_check_suite_audits.sh -- the suite-audit gate's states and exit codes, proved on a throwaway git repository.
+#
+# Usage:  tools/test_check_suite_audits.sh
+#
+# It never touches the real tree. Each case builds a scratch project in a temp directory (a copy of the gate, a stub
+# run_regression.sh holding a SUITES array, a git repository of placeholder sources, a ledger written for the case), and
+# runs the copied gate there. The real ledger is not read.
+#
+# Cases:
+#   states      one project shows CLEAN, STALE (a commit changed the file since: counts of lines added and removed),
+#               STALE (an uncommitted edit), PARTIAL (adversarial not clean; adversarial missing), NEVER, the later of
+#               two clean commits being the one the file is judged against, a framework file and an apparatus program;
+#               the roster is read from the stub (commented lines and lines after TOTAL_SUITES are ignored); exit 1
+#   re-audit    a new clean row at the current commit turns a STALE file CLEAN
+#   pass        a project whose every file is CLEAN exits 0
+#   --sheet     a sheet naming a STALE suite exits 1; naming only CLEAN files exits 0; one naming an apparatus program;
+#               one naming nothing; an unreadable sheet exits 2
+#   --diff      prints the diff since the latest audit commit; a file with no audit exits 1
+#   faults      a malformed ledger row and a commit git cannot resolve each exit 2; so do bad options
+#   portability the gate and this test hold none of the constructs bash 3.2 lacks
+#
+# Bash 3.2 clean.
+
+set -u
+HERE="$(cd "$(dirname "$0")" && pwd)"
+REAL_ROOT="$(cd "$HERE/.." && pwd)"
+W="$(mktemp -d "${TMPDIR:-/tmp}/suite_audits_test.XXXXXX")"
+trap 'rm -rf "$W"' EXIT
+
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+TAB="$(printf '\t')"
+SD=src/regression-tests
+
+. "$HERE/lib_test.sh" || { echo "cannot source $HERE/lib_test.sh"; exit 2; }
+# expect_line <name> <output> <state> <file-fragment> <detail-fragment>: one output line starts with the state and
+# names the file, and its detail holds the fragment
+expect_line() {
+    local line
+    line=$(printf '%s\n' "$2" | grep -E "^$3 +.*$4" | head -1)
+    if [ -z "$line" ]; then bad "$1: no $3 line for $4 in: $(printf '%s' "$2" | head -c 1500)"; return; fi
+    case "$line" in *"$5"*) ok ;; *) bad "$1: line [$line] lacks [$5]" ;; esac
+}
+
+# --- the scratch project ------------------------------------------------------------------------
+# new_proj <dir>
+new_proj() {
+    local p="$1"
+    mkdir -p "$p/tools" "$p/$SD/apparatus" "$p/DOCs"
+    cp "$REAL_ROOT/tools/check_suite_audits.sh" "$p/tools/check_suite_audits.sh"
+    chmod +x "$p/tools/check_suite_audits.sh"
+    : > "$p/tools/suite_audit_ledger.tsv"
+    ( cd "$p" && git init -q . )
+}
+# put_file <dir> <relpath> <n>: a placeholder source of n lines
+put_file() {
+    local i=0
+    mkdir -p "$(dirname "$1/$2")"
+    : > "$1/$2"
+    while [ "$i" -lt "$3" ]; do echo "' line $i of $2" >> "$1/$2"; i=$((i + 1)); done
+}
+# commit_all <dir> -> the new commit's full sha
+commit_all() {
+    ( cd "$1" && git add -A . && git commit -q -m "$2" && git rev-parse HEAD )
+}
+# row <dir> <file> <kind> <commit> <outcome>
+row() {
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$2" "$3" "$4" "DOCs/audit-$3.md" "$5" "test row" >> "$1/tools/suite_audit_ledger.tsv"
+}
+# run_gate <dir> [args...]: prints the output, sets RC
+run_gate() {
+    local d="$1"; shift
+    OUT=$( cd "$d" && ./tools/check_suite_audits.sh "$@" 2>&1 )
+    RC=$?
+}
+
+# the stub roster: only the SUITES array is read; the comment and the tail must be ignored
+write_roster() {  # write_roster <dir> <suite-name>...
+    local d="$1" s; shift
+    {
+        echo '#!/bin/bash'
+        echo '# "SD_RT_commented_tests.spin2:60" is a comment and is not a suite'
+        echo 'SUITES=('
+        echo "    \"$1.spin2:120\""
+        shift
+        echo ')'
+        for s in "$@"; do
+            echo 'SUITES+=('
+            echo "    # a comment inside the block"
+            echo "    \"$s.spin2:240\"   # trailing remark"
+            echo ')'
+        done
+        echo 'TOTAL_SUITES=${#SUITES[@]}'
+        echo '    "SD_RT_after_tests.spin2:1"'
+    } > "$d/tools/run_regression.sh"
+}
+
+# ================================================================================================
+# Project 1: every state
+# ================================================================================================
+P1="$W/p1"
+new_proj "$P1"
+for n in aaa bbb ccc ddd eee fff ggg hhh; do put_file "$P1" "$SD/SD_RT_${n}_tests.spin2" 10; done
+put_file "$P1" "$SD/isp_rt_fw.spin2" 10
+put_file "$P1" "$SD/apparatus/RT_apparatus_app.spin2" 10
+write_roster "$P1" SD_RT_aaa_tests SD_RT_bbb_tests SD_RT_ccc_tests SD_RT_ddd_tests SD_RT_eee_tests SD_RT_fff_tests SD_RT_ggg_tests SD_RT_hhh_tests
+C1=$(commit_all "$P1" one)
+
+# bbb changes in a second commit: 3 lines added, 1 removed
+printf "' added a\n' added b\n' added c\n" >> "$P1/$SD/SD_RT_bbb_tests.spin2"
+# remove the first line of bbb (one line removed) by rewriting through tail
+tail -n +2 "$P1/$SD/SD_RT_bbb_tests.spin2" > "$P1/bbb.new" && mv "$P1/bbb.new" "$P1/$SD/SD_RT_bbb_tests.spin2"
+# ggg changes between the two commits too, so the later audit commit is the one that counts
+printf "' ggg grew\n" >> "$P1/$SD/SD_RT_ggg_tests.spin2"
+C2=$(commit_all "$P1" two)
+
+# hhh: audited clean at C2, then edited and NOT committed
+# (its edit is made below, after the rows)
+
+A=$SD/SD_RT_aaa_tests.spin2; B=$SD/SD_RT_bbb_tests.spin2; Cc=$SD/SD_RT_ccc_tests.spin2; D=$SD/SD_RT_ddd_tests.spin2
+E=$SD/SD_RT_eee_tests.spin2; G=$SD/SD_RT_ggg_tests.spin2; H=$SD/SD_RT_hhh_tests.spin2
+FW=$SD/isp_rt_fw.spin2
+
+row "$P1" "$A" deep        "$C2" clean
+row "$P1" "$A" adversarial "$C2" clean                   # CLEAN
+row "$P1" "$B" deep        "$C1" clean
+row "$P1" "$B" adversarial "$C1" clean                   # STALE: +3 -1 since C1
+row "$P1" "$Cc" deep        "$C2" clean
+row "$P1" "$Cc" adversarial "$C2" clean                  # CLEAN (ccc never changed after C1)
+row "$P1" "$D" deep        "$C2" clean
+row "$P1" "$D" adversarial "$C2" findings-open           # PARTIAL: adversarial not clean
+row "$P1" "$E" deep        "$C2" clean                   # PARTIAL: adversarial missing
+row "$P1" "$G" deep        "$C1" clean
+row "$P1" "$G" adversarial "$C2" clean                   # CLEAN: judged against C2, the later of the two
+row "$P1" "$H" deep        "$C2" clean
+row "$P1" "$H" adversarial "$C2" clean                   # STALE through an uncommitted edit
+row "$P1" "$FW" deep        "$C2" clean
+row "$P1" "$FW" adversarial "$C2" clean                  # CLEAN framework file
+echo "' uncommitted edit" >> "$P1/$H"
+
+run_gate "$P1"
+OUT1="$OUT"; RC1=$RC
+expect_eq    "states: exit code is 1 when anything is not CLEAN" "$RC1" "1"
+expect_has   "states: roster count" "$OUT1" "roster: 8 suites"
+expect_line  "states: aaa CLEAN" "$OUT1" CLEAN   "SD_RT_aaa_tests" "unchanged since"
+expect_line  "states: bbb STALE with counts" "$OUT1" STALE   "SD_RT_bbb_tests" "+3 -1 lines since"
+expect_line  "states: ccc CLEAN" "$OUT1" CLEAN   "SD_RT_ccc_tests" "unchanged since"
+expect_line  "states: ddd PARTIAL (adversarial open)" "$OUT1" PARTIAL "SD_RT_ddd_tests" "adversarial=findings-open"
+expect_line  "states: eee PARTIAL (adversarial missing)" "$OUT1" PARTIAL "SD_RT_eee_tests" "adversarial=none"
+expect_line  "states: fff NEVER" "$OUT1" NEVER   "SD_RT_fff_tests" "no audit on record"
+expect_line  "states: ggg CLEAN against the later commit" "$OUT1" CLEAN   "SD_RT_ggg_tests" "unchanged since"
+expect_line  "states: hhh STALE through an uncommitted edit" "$OUT1" STALE   "SD_RT_hhh_tests" "+1 -0 lines since"
+expect_line  "states: framework file CLEAN" "$OUT1" CLEAN   "isp_rt_fw" "unchanged since"
+expect_line  "states: apparatus program NEVER" "$OUT1" NEVER   "RT_apparatus_app" "no audit on record"
+expect_has   "states: counts" "$OUT1" "CLEAN 4   STALE 2   PARTIAL 2   NEVER 2"
+expect_has   "states: verdict" "$OUT1" "RESULT: FAIL"
+expect_lacks "states: a commented suite is not read" "$OUT1" "commented"
+expect_lacks "states: a line after TOTAL_SUITES is not read" "$OUT1" "SD_RT_after"
+
+# ---- a re-audit at the current commit turns the STALE file CLEAN ------------------------------------
+C3=$(commit_all "$P1" three)
+row "$P1" "$B" deep        "$C3" clean
+row "$P1" "$B" adversarial "$C3" clean
+row "$P1" "$H" deep        "$C3" clean
+row "$P1" "$H" adversarial "$C3" clean
+run_gate "$P1"
+expect_line  "re-audit: bbb CLEAN after a new clean pair" "$OUT" CLEAN "SD_RT_bbb_tests" "unchanged since"
+expect_line  "re-audit: hhh CLEAN after the commit and a new pair" "$OUT" CLEAN "SD_RT_hhh_tests" "unchanged since"
+expect_has   "re-audit: counts" "$OUT" "CLEAN 6   STALE 0   PARTIAL 2   NEVER 2"
+
+# ================================================================================================
+# Project 2: everything CLEAN -> exit 0
+# ================================================================================================
+P2="$W/p2"
+new_proj "$P2"
+put_file "$P2" "$SD/SD_RT_one_tests.spin2" 5
+put_file "$P2" "$SD/SD_RT_two_tests.spin2" 5
+put_file "$P2" "$SD/isp_rt_fw.spin2" 5
+put_file "$P2" "$SD/apparatus/RT_apparatus_app.spin2" 5
+write_roster "$P2" SD_RT_one_tests SD_RT_two_tests
+K1=$(commit_all "$P2" one)
+for f in "$SD/SD_RT_one_tests.spin2" "$SD/SD_RT_two_tests.spin2" "$SD/isp_rt_fw.spin2" "$SD/apparatus/RT_apparatus_app.spin2"; do
+    row "$P2" "$f" deep "$K1" clean
+    row "$P2" "$f" adversarial "$K1" clean
+done
+run_gate "$P2"
+expect_eq   "pass: exit 0 when every file is CLEAN" "$RC" "0"
+expect_has  "pass: counts" "$OUT" "CLEAN 4   STALE 0   PARTIAL 0   NEVER 0"
+expect_has  "pass: verdict" "$OUT" "RESULT: PASS"
+
+# a short commit name in the ledger works the same
+P2B="$W/p2b"
+cp -R "$P2" "$P2B"
+: > "$P2B/tools/suite_audit_ledger.tsv"
+SHORT=$(cd "$P2B" && git rev-parse --short=7 HEAD)
+for f in "$SD/SD_RT_one_tests.spin2" "$SD/SD_RT_two_tests.spin2" "$SD/isp_rt_fw.spin2" "$SD/apparatus/RT_apparatus_app.spin2"; do
+    row "$P2B" "$f" deep "$SHORT" clean
+    row "$P2B" "$f" adversarial "$SHORT" clean
+done
+run_gate "$P2B"
+expect_eq   "pass: a short commit name resolves" "$RC" "0"
+
+# ================================================================================================
+# --sheet
+# ================================================================================================
+printf 'step 1: run %s then %s\n' "SD_RT_aaa_tests.spin2" "SD_RT_bbb_tests.spin2" > "$W/sheet_stale.md"
+printf 'step 1: tools/run_test.sh src/regression-tests/SD_RT_aaa_tests.spin2\nlog SD_RT_aaa_tests_261120.log\n' > "$W/sheet_clean.md"
+printf 'the identify utility only; no suite\n' > "$W/sheet_none.md"
+printf 'run RT_apparatus_app.spin2 and SD_RT_one_tests.spin2\n' > "$W/sheet_app.md"
+printf 'run SD_RT_fff_tests.spin2\n' > "$W/sheet_never.md"
+
+# the state of P1 at the head: aaa CLEAN, bbb CLEAN (re-audited) -- make bbb stale again for the STALE sheet
+echo "' stale again" >> "$P1/$B"
+run_gate "$P1" --sheet "$W/sheet_stale.md"
+expect_eq    "sheet: a STALE suite fails the sheet" "$RC" "1"
+expect_line  "sheet: bbb STALE" "$OUT" STALE "SD_RT_bbb_tests" "+1 -0 lines since"
+expect_line  "sheet: aaa CLEAN" "$OUT" CLEAN "SD_RT_aaa_tests" "unchanged since"
+expect_has   "sheet: verdict" "$OUT" "RESULT: FAIL -- 1 of 2 not CLEAN"
+expect_lacks "sheet: a suite the sheet does not name is not listed" "$OUT" "SD_RT_ccc_tests"
+
+run_gate "$P1" --sheet "$W/sheet_clean.md"
+expect_eq    "sheet: only CLEAN files passes" "$RC" "0"
+expect_has   "sheet: one suite named once however often the sheet says it" "$OUT" "names 1 suite"
+expect_has   "sheet: pass verdict" "$OUT" "RESULT: PASS"
+
+run_gate "$P1" --sheet "$W/sheet_never.md"
+expect_eq    "sheet: a NEVER suite fails the sheet" "$RC" "1"
+
+run_gate "$P2" --sheet "$W/sheet_app.md"
+expect_eq    "sheet: an apparatus program and a suite, both CLEAN" "$RC" "0"
+expect_line  "sheet: apparatus path is resolved" "$OUT" CLEAN "apparatus/RT_apparatus_app" "unchanged since"
+
+run_gate "$P1" --sheet "$W/sheet_none.md"
+expect_eq    "sheet: a sheet naming no suite passes vacuously, and says so" "$RC" "0"
+expect_has   "sheet: says it names none" "$OUT" "names no regression suite"
+
+run_gate "$P1" --sheet "$W/does_not_exist.md"
+expect_eq    "sheet: an unreadable sheet is exit 2" "$RC" "2"
+
+# ================================================================================================
+# --diff
+# ================================================================================================
+run_gate "$P1" --diff "$B"
+expect_eq    "diff: exit 0" "$RC" "0"
+expect_has   "diff: header names the file and the audit commit" "$OUT" "SD_RT_bbb_tests.spin2 since $(cd "$P1" && git rev-parse --short=7 "$C3")"
+expect_has   "diff: shows the added line" "$OUT" "+' stale again"
+run_gate "$P1" --diff "$SD/SD_RT_fff_tests.spin2"
+expect_eq    "diff: a file with no audit is exit 1" "$RC" "1"
+expect_has   "diff: says why" "$OUT" "no audit on record"
+# the diff base is the LATEST row, even when it is not clean: ddd's latest row is C2, equal to its file, so no hunk
+run_gate "$P1" --diff "$D"
+expect_eq    "diff: a file unchanged since its latest row prints only the header" "$RC" "0"
+expect_lacks "diff: and no hunk" "$OUT" "@@"
+
+# ================================================================================================
+# faults: exit 2 is not a pass
+# ================================================================================================
+P3="$W/p3"
+cp -R "$P2" "$P3"
+printf '%s\tdeep\t%s\tDOCs/x.md\tclean\n' "$SD/SD_RT_one_tests.spin2" "$K1" >> "$P3/tools/suite_audit_ledger.tsv"   # five columns
+run_gate "$P3"
+expect_eq    "fault: a row with five columns is exit 2" "$RC" "2"
+expect_has   "fault: names the line" "$OUT" "malformed"
+
+P4="$W/p4"
+cp -R "$P2" "$P4"
+printf '%s\tdeep\t%s\tDOCs/x.md\tmostly-clean\tn\n' "$SD/SD_RT_one_tests.spin2" "$K1" >> "$P4/tools/suite_audit_ledger.tsv"   # unknown outcome
+run_gate "$P4"
+expect_eq    "fault: an unknown outcome is exit 2" "$RC" "2"
+
+P5="$W/p5"
+cp -R "$P2" "$P5"
+printf '%s\tdeep\t%s\tDOCs/x.md\tclean\tn\n' "$SD/SD_RT_one_tests.spin2" "deadbeefdeadbeef" >> "$P5/tools/suite_audit_ledger.tsv"
+run_gate "$P5"
+expect_eq    "fault: a commit git cannot resolve is exit 2 even when other rows are clean" "$RC" "2"
+expect_has   "fault: says UNREAD" "$OUT" "UNREAD"
+
+P6="$W/p6"
+cp -R "$P2" "$P6"
+rm -f "$P6/tools/suite_audit_ledger.tsv"
+run_gate "$P6"
+expect_eq    "fault: a missing ledger is exit 2" "$RC" "2"
+
+P7="$W/p7"
+cp -R "$P2" "$P7"
+write_roster "$P7" SD_RT_one_tests
+printf '#!/bin/bash\nTOTAL_SUITES=0\n' > "$P7/tools/run_regression.sh"
+run_gate "$P7"
+expect_eq    "fault: a roster with no SUITES array is exit 2" "$RC" "2"
+
+run_gate "$P2" --nonsense
+expect_eq    "fault: an unknown option is exit 2" "$RC" "2"
+run_gate "$P2" --sheet
+expect_eq    "fault: --sheet without a file is exit 2" "$RC" "2"
+run_gate "$P2" --diff
+expect_eq    "fault: --diff without a file is exit 2" "$RC" "2"
+
+# a file named by a clean row that is no longer tracked is STALE, never CLEAN
+P8="$W/p8"
+cp -R "$P2" "$P8"
+( cd "$P8" && git rm -q --cached "$SD/SD_RT_two_tests.spin2" )
+run_gate "$P8"
+expect_eq    "untracked: exit 1" "$RC" "1"
+expect_line  "untracked: STALE, not CLEAN" "$OUT" STALE "SD_RT_two_tests" "not tracked"
+( cd "$P8" && git add "$SD/SD_RT_two_tests.spin2" && rm -f "$SD/SD_RT_two_tests.spin2" )
+run_gate "$P8"
+expect_line  "deleted: STALE, not CLEAN" "$OUT" STALE "SD_RT_two_tests" "file not found now"
+
+# ================================================================================================
+# portability: bash 3.2 lacks these; the gate and this test must hold none
+# ================================================================================================
+BANNED='declare -'"A|mapfile|readarray|\\$\\{[A-Za-z_0-9]+(,,|\\^\\^|@L|@U)|<\\(|&>>|\\|&"
+for f in "$REAL_ROOT/tools/check_suite_audits.sh" "$REAL_ROOT/tools/test_check_suite_audits.sh"; do
+    hits=$(grep -nE "$BANNED" "$f" | grep -v 'BANNED=' | grep -v '^[0-9]*:#' || true)
+    if [ -z "$hits" ]; then ok; else bad "portability: $(basename "$f") holds a construct bash 3.2 lacks: $hits"; fi
+done
+
+echo "test_check_suite_audits: $PASS checks passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

@@ -1,0 +1,324 @@
+#!/usr/bin/env bash
+#
+# check_suite_audits.sh -- has every regression suite passed a deep audit and an independent adversarial audit
+# that read the file as it is now?
+#
+# The rule (charter DOCs/Plans/V1.8.0-RELEASE-CHARTER.md section 7.5 step 2a, and 7.4): no suite runs on the bench
+# unless a deep audit and an adversarial audit are both clean, and a file that changed after its audits is stale and
+# needs both again, on its diff. The record is tools/suite_audit_ledger.tsv (its header says how a row is made).
+#
+# Usage:
+#   tools/check_suite_audits.sh                every suite in tools/run_regression.sh's SUITES array, plus the
+#                                              framework (src/regression-tests/isp_rt_*.spin2) and the apparatus
+#                                              (src/regression-tests/apparatus/RT_apparatus_*.spin2): one line each,
+#                                              then a count per state
+#   tools/check_suite_audits.sh --sheet FILE   every suite or apparatus program the run sheet names
+#                                              (SD_RT_*_tests and RT_apparatus_* tokens): one line each. A bench
+#                                              sheet must pass this
+#   tools/check_suite_audits.sh --diff FILE    the git diff of FILE since the commit of its latest audit row, the
+#                                              brief for a re-audit
+#
+# States:
+#   CLEAN     a clean deep row and a clean adversarial row, and the file (working tree included) is unchanged since
+#             the later of the two rows' commits
+#   STALE     both kinds clean, but the file changed since; the line counts added and removed are shown
+#   PARTIAL   some audit is on record, but a kind is missing or no row of it is clean
+#   NEVER     no audit row at all (or the file does not exist and no row names it)
+#
+# Exit:  0 every file named is CLEAN | 1 at least one is not (or --diff has nothing to diff against)
+#        2 the gate could not judge: bad usage, an unreadable roster or ledger, a malformed ledger row, a ledger
+#          commit git cannot resolve. Exit 2 is not a pass.
+#
+# Bash 3.2 clean: no associative arrays, no mapfile, no case-changing expansions, no process substitution.
+
+set -o pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LEDGER="$ROOT/tools/suite_audit_ledger.tsv"
+ROSTER="$ROOT/tools/run_regression.sh"
+SUITE_DIR="src/regression-tests"
+APPARATUS_DIR="src/regression-tests/apparatus"
+TAB="$(printf '\t')"
+
+N_CLEAN=0; N_STALE=0; N_PARTIAL=0; N_NEVER=0
+LEDGER_FAULT=0
+
+usage() {
+    sed -n '/^# Usage:/,/^# States:/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//' >&2
+    exit 2
+}
+
+gitr() { git -C "$ROOT" "$@"; }
+
+# resolve_commit <rev> -> full sha on stdout, status 1 when git cannot resolve it
+resolve_commit() { gitr rev-parse -q --verify "$1^{commit}" 2>/dev/null; }
+
+# later <shaA> <shaB> -> the later of the two (an empty A yields B). Divergent commits fall back to commit time.
+later() {
+    local a="$1" b="$2" ta tb
+    if [ -z "$a" ]; then echo "$b"; return; fi
+    if [ -z "$b" ] || [ "$a" = "$b" ]; then echo "$a"; return; fi
+    if gitr merge-base --is-ancestor "$a" "$b" 2>/dev/null; then echo "$b"; return; fi
+    if gitr merge-base --is-ancestor "$b" "$a" 2>/dev/null; then echo "$a"; return; fi
+    ta=$(gitr log -1 --format=%ct "$a" 2>/dev/null)
+    tb=$(gitr log -1 --format=%ct "$b" 2>/dev/null)
+    if [ "${tb:-0}" -gt "${ta:-0}" ]; then echo "$b"; else echo "$a"; fi
+}
+
+# rank <outcome> -> a number, higher is closer to clean
+rank() {
+    case "$1" in
+        clean) echo 3 ;;
+        repaired-unverified) echo 2 ;;
+        findings-open) echo 1 ;;
+        *) echo 0 ;;
+    esac
+}
+
+# ---- the ledger ---------------------------------------------------------------------------------------
+check_ledger() {
+    if [ ! -r "$LEDGER" ]; then
+        echo "check_suite_audits: cannot read $LEDGER" >&2
+        return 1
+    fi
+    awk -F'\t' '
+        /^[ \t]*#/ { next }
+        /^[ \t]*$/ { next }
+        {
+            bad = 0
+            if (NF != 6) bad = 1
+            else {
+                for (i = 1; i <= 6; i++) if ($i == "") bad = 1
+                if ($2 != "deep" && $2 != "adversarial") bad = 1
+                if ($5 != "clean" && $5 != "repaired-unverified" && $5 != "findings-open") bad = 1
+            }
+            if (bad) { printf "check_suite_audits: ledger line %d is malformed (6 tab-separated columns, kind deep|adversarial, outcome clean|repaired-unverified|findings-open)\n", NR > "/dev/stderr"; n++ }
+        }
+        END { exit (n > 0) }
+    ' "$LEDGER"
+}
+
+# rows_for <repo-relative file> -> that file's ledger rows
+rows_for() {
+    awk -F'\t' -v f="$1" '/^[ \t]*#/ { next } $1 == f { print }' "$LEDGER"
+}
+
+# ---- the state of one file ----------------------------------------------------------------------------
+# audit_state <repo-relative file>  sets STATE and DETAIL, and bumps the counters
+audit_state() {
+    local file="$1" rows line f kind commit doc outcome note sha
+    local deep_best="none" adv_best="none" deep_sha="" adv_sha="" latest="" nrows=0 r
+    local at ref added removed numstat
+
+    rows=$(rows_for "$file")
+    if [ -n "$rows" ]; then
+        while IFS="$TAB" read -r f kind commit doc outcome note; do
+            [ -n "$f" ] || continue
+            nrows=$((nrows + 1))
+            if ! sha=$(resolve_commit "$commit"); then
+                echo "check_suite_audits: ledger row for $file ($doc): git cannot resolve commit '$commit'" >&2
+                LEDGER_FAULT=1
+                continue
+            fi
+            latest=$(later "$latest" "$sha")
+            r=$(rank "$outcome")
+            if [ "$kind" = "deep" ]; then
+                if [ "$r" -gt "$(rank "$deep_best")" ] || [ "$deep_best" = "none" ]; then deep_best="$outcome"; fi
+                if [ "$outcome" = "clean" ]; then deep_sha=$(later "$deep_sha" "$sha"); fi
+            else
+                if [ "$r" -gt "$(rank "$adv_best")" ] || [ "$adv_best" = "none" ]; then adv_best="$outcome"; fi
+                if [ "$outcome" = "clean" ]; then adv_sha=$(later "$adv_sha" "$sha"); fi
+            fi
+        done <<EOF
+$rows
+EOF
+    fi
+
+    if [ "$nrows" -eq 0 ]; then
+        if [ ! -f "$ROOT/$file" ]; then STATE="NEVER"; DETAIL="no audit on record; file not found"
+        else STATE="NEVER"; DETAIL="no audit on record"; fi
+        N_NEVER=$((N_NEVER + 1))
+        return
+    fi
+
+    if [ -z "$deep_sha" ] || [ -z "$adv_sha" ]; then
+        STATE="PARTIAL"
+        DETAIL="deep=$deep_best adversarial=$adv_best"
+        N_PARTIAL=$((N_PARTIAL + 1))
+        return
+    fi
+
+    ref=$(later "$deep_sha" "$adv_sha")
+    at=$(gitr rev-parse --short=7 "$ref")
+
+    if [ ! -f "$ROOT/$file" ]; then
+        STATE="STALE"; DETAIL="audited at $at; file not found now (deleted or renamed since)"
+        N_STALE=$((N_STALE + 1))
+        return
+    fi
+    if ! gitr ls-files --error-unmatch -- "$file" >/dev/null 2>&1; then
+        STATE="STALE"; DETAIL="audited at $at; file is not tracked by git now"
+        N_STALE=$((N_STALE + 1))
+        return
+    fi
+    if gitr diff --quiet "$ref" -- "$file" 2>/dev/null; then
+        STATE="CLEAN"; DETAIL="deep and adversarial clean, unchanged since $at"
+        N_CLEAN=$((N_CLEAN + 1))
+        return
+    fi
+    numstat=$(gitr diff --numstat "$ref" -- "$file" 2>/dev/null | head -1)
+    added=$(printf '%s' "$numstat" | cut -f1)
+    removed=$(printf '%s' "$numstat" | cut -f2)
+    if [ -z "$added" ]; then
+        DETAIL="audited at $at; changed since (no line count)"
+    else
+        DETAIL="audited at $at; +$added -$removed lines since"
+    fi
+    STATE="STALE"
+    N_STALE=$((N_STALE + 1))
+}
+
+report_file() {
+    audit_state "$1"
+    printf '%-8s %s  (%s)\n' "$STATE" "$1" "$DETAIL"
+}
+
+print_counts() {
+    echo "--"
+    echo "CLEAN $N_CLEAN   STALE $N_STALE   PARTIAL $N_PARTIAL   NEVER $N_NEVER   (files $((N_CLEAN + N_STALE + N_PARTIAL + N_NEVER)))"
+}
+
+# finish: exit 2 on a ledger fault, 1 if anything is not CLEAN, else 0
+finish() {
+    local total=$((N_CLEAN + N_STALE + N_PARTIAL + N_NEVER))
+    if [ "$LEDGER_FAULT" -ne 0 ]; then
+        echo "RESULT: UNREAD -- the ledger names a commit git cannot resolve; nothing is proved"
+        exit 2
+    fi
+    if [ "$total" -ne "$N_CLEAN" ]; then
+        echo "RESULT: FAIL -- $((total - N_CLEAN)) of $total not CLEAN"
+        exit 1
+    fi
+    echo "RESULT: PASS -- all $total CLEAN"
+    exit 0
+}
+
+# ---- the roster ---------------------------------------------------------------------------------------
+# roster_suites -> one suite file name per line, from the SUITES array of run_regression.sh
+roster_suites() {
+    awk '/^SUITES=\(/ { on = 1 } /^TOTAL_SUITES=/ { on = 0 } on' "$ROSTER" \
+        | grep -E '^[[:space:]]*(SUITES\+=\()?"[A-Za-z0-9_]+\.spin2:[0-9]+"' \
+        | sed -E 's/^[[:space:]]*(SUITES\+=\()?"([A-Za-z0-9_]+\.spin2):[0-9]+".*/\2/'
+}
+
+# normalize a path argument to repo-relative; prints it
+rel_path() {
+    local p="$1" d b
+    case "$p" in
+        "$ROOT"/*) echo "${p#$ROOT/}"; return ;;
+    esac
+    if [ ! -e "$ROOT/$p" ] && [ -f "$p" ]; then
+        d="$(cd "$(dirname "$p")" && pwd)"; b="$(basename "$p")"
+        case "$d" in
+            "$ROOT") echo "$b" ;;
+            "$ROOT"/*) echo "${d#$ROOT/}/$b" ;;
+            *) echo "$p" ;;
+        esac
+        return
+    fi
+    echo "$p"
+}
+
+# ---- modes --------------------------------------------------------------------------------------------
+mode_all() {
+    local names name f
+    if [ ! -r "$ROSTER" ]; then
+        echo "check_suite_audits: cannot read the roster $ROSTER" >&2; exit 2
+    fi
+    names=$(roster_suites)
+    if [ -z "$names" ]; then
+        echo "check_suite_audits: no suite found in the SUITES array of $ROSTER" >&2; exit 2
+    fi
+    echo "roster: $(printf '%s\n' "$names" | wc -l | tr -d ' ') suites from tools/run_regression.sh, plus the framework and apparatus files"
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        report_file "$SUITE_DIR/$name"
+    done <<EOF
+$names
+EOF
+    for f in "$ROOT/$SUITE_DIR"/isp_rt_*.spin2 "$ROOT/$APPARATUS_DIR"/RT_apparatus_*.spin2; do
+        [ -f "$f" ] || continue
+        report_file "${f#$ROOT/}"
+    done
+    print_counts
+    finish
+}
+
+mode_sheet() {
+    local sheet="$1" toks tok
+    if [ ! -r "$sheet" ]; then
+        echo "check_suite_audits: cannot read the sheet '$sheet'" >&2; exit 2
+    fi
+    toks=$(grep -o -E 'SD_RT_[A-Za-z0-9_]+_tests|RT_apparatus_[A-Za-z0-9]+(_[A-Za-z0-9]+)*' "$sheet" | sort -u)
+    if [ -z "$toks" ]; then
+        echo "sheet $sheet names no regression suite and no apparatus program"
+        print_counts
+        finish
+    fi
+    echo "sheet $sheet names $(printf '%s\n' "$toks" | wc -l | tr -d ' ') suite or apparatus program(s)"
+    while IFS= read -r tok; do
+        [ -n "$tok" ] || continue
+        case "$tok" in
+            SD_RT_*) report_file "$SUITE_DIR/$tok.spin2" ;;
+            *)       report_file "$APPARATUS_DIR/$tok.spin2" ;;
+        esac
+    done <<EOF
+$toks
+EOF
+    print_counts
+    finish
+}
+
+mode_diff() {
+    local file rows f kind commit doc outcome note sha latest="" latest_kind="" latest_doc="" at
+    file="$(rel_path "$1")"
+    rows=$(rows_for "$file")
+    if [ -z "$rows" ]; then
+        echo "check_suite_audits: $file has no audit on record; there is no commit to diff against (read the whole file)" >&2
+        exit 1
+    fi
+    while IFS="$TAB" read -r f kind commit doc outcome note; do
+        [ -n "$f" ] || continue
+        if ! sha=$(resolve_commit "$commit"); then
+            echo "check_suite_audits: ledger row for $file ($doc): git cannot resolve commit '$commit'" >&2
+            LEDGER_FAULT=1
+            continue
+        fi
+        if [ -z "$latest" ] || [ "$(later "$latest" "$sha")" = "$sha" ]; then
+            latest="$sha"; latest_kind="$kind"; latest_doc="$doc"
+        fi
+    done <<EOF
+$rows
+EOF
+    if [ -z "$latest" ]; then
+        echo "check_suite_audits: no row for $file has a commit git can resolve" >&2
+        exit 2
+    fi
+    at=$(gitr rev-parse --short=7 "$latest")
+    echo "# $file since $at (the latest audit row: $latest_kind, $latest_doc)"
+    gitr diff "$latest" -- "$file"
+    exit 0
+}
+
+# ---- main ---------------------------------------------------------------------------------------------
+check_ledger || exit 2
+if ! gitr rev-parse --git-dir >/dev/null 2>&1; then
+    echo "check_suite_audits: $ROOT is not a git work tree" >&2; exit 2
+fi
+
+case "${1:-}" in
+    "")        [ $# -eq 0 ] || usage; mode_all ;;
+    --sheet)   [ $# -eq 2 ] || usage; mode_sheet "$2" ;;
+    --diff)    [ $# -eq 2 ] || usage; mode_diff "$2" ;;
+    *)         usage ;;
+esac

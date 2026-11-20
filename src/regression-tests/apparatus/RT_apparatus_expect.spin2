@@ -1,0 +1,214 @@
+'' =================================================================================================
+''
+''   File....... RT_apparatus_expect.spin2
+''   Purpose.... Apparatus probe: a suite that declares what it runs (declareSuite()) is held to
+''               it -- a test missing, a check record added or missing, a NOT RUN no card accounts
+''               for, a run that opens no test, and a suite that declares nothing
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... 20 NOV 2026
+''
+'' =================================================================================================
+''
+'' A PROBE, NOT A SUITE. It declares 4 tests and 5 checks in the tests that are not
+'' card-dependent (test 2 is the one card-dependent test), and runs:
+''   test 1  two checks                     fixed
+''   test 2  four checks                    card-dependent
+''   test 3  three checks                   fixed
+''   test 4  no sub-checks
+'' Built as it stands it opens tests 1 to 3 only, so the run fails on purpose: three tests opened
+'' of four declared. Each -D symbol builds one other case, and every one is judged against its own
+'' .expect by tools/run_apparatus.sh:
+''   CONTROL       all four tests as declared: the run passes
+''   EXTRA_RECORD  test 3 runs its three checks twice: an excess, and eight fixed checks of five
+''   SHORT_RECORD  test 3 runs two of its three checks: a shortfall, and four fixed checks of five
+''   ALL_NOT_RUN   every test is marked NOT RUN: only test 2 may be, so three are refused
+''   ZERO_TESTS    the probe opens no test and declares nothing
+''   UNDECLARED    all four tests run and the probe declares nothing: the run passes, as undeclared
+''   RECORDS       test 3 declares two records of its three checks and runs both: eight fixed checks
+''                 of eight declared, and the run passes
+''   RECORDS_REFUSED  test 3 asks for a record count of 0: the call is refused and fails the test once,
+''                 and the count of one record stays
+''
+'' No SD card is touched and no driver is declared.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' The observer (cog 0) and the probe body (cog 1) print; no other cog is started.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin, moved off P63 as every suite moves it (see the suites).
+     DEBUG_PIN_RX    = 54
+
+     DEBUG_BAUD      = 2_000_000
+
+     SUITE_STACK_LONGS = 1024
+
+     EXPECT_TESTS         = 4
+#ifdef RECORDS
+     EXPECT_FIXED_CHECKS  = 8                           ' test 3 runs its three checks in two records
+#else
+     EXPECT_FIXED_CHECKS  = 5
+#endif
+
+' The builds that run all four tests
+#ifdef CONTROL
+#define FOURTH_TEST
+#endif
+#ifdef EXTRA_RECORD
+#define FOURTH_TEST
+#endif
+#ifdef SHORT_RECORD
+#define FOURTH_TEST
+#endif
+#ifdef ALL_NOT_RUN
+#define FOURTH_TEST
+#endif
+#ifdef UNDECLARED
+#define FOURTH_TEST
+#endif
+#ifdef RECORDS
+#define FOURTH_TEST
+#endif
+#ifdef RECORDS_REFUSED
+#define FOURTH_TEST
+#endif
+
+OBJ
+    utils : "isp_rt_utilities"
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+DAT { probe cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack: it is isp_stack_check's guard long.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+' The one test whose run depends on the card
+cardDependentTests LONG 2, 0
+
+PUB go() | suiteCog
+'' Probe entry point: cog 0 declares what the probe runs, launches the body on cog 1, watches
+'' it, prints the totals and END_SESSION, exactly as a suite does.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+#ifndef UNDECLARED
+#ifndef ZERO_TESTS
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+#endif
+#endif
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)       ' 0: no driver
+
+    utils.ShowTestEndCounts(0, 0)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody()
+' Runs on cog 1. The done flag is set here so an early return still reaches it.
+
+    runTests()
+    suite_done := 1
+
+PRI runTests()
+' The cases, in the order the .expect files number them.
+
+#ifdef ZERO_TESTS
+    utils.note(@"probe opens no test")
+#else
+    utils.startTestGroup(@"Declared counts")
+
+    utils.startTest(@"two checks (fixed)")
+#ifdef ALL_NOT_RUN
+    utils.recordNotRun(@"the probe marks every test NOT RUN")
+#else
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(1, @"check 1", 1)
+    utils.evaluateSubValue(2, @"check 2", 2)
+    utils.showSubTestResults()
+#endif
+
+    utils.startTest(@"four checks (card-dependent)")
+#ifdef ALL_NOT_RUN
+    utils.recordNotRun(@"the probe marks every test NOT RUN")
+#else
+    utils.setCheckCountPerTest(4)
+    utils.evaluateSubValue(1, @"check 1", 1)
+    utils.evaluateSubValue(2, @"check 2", 2)
+    utils.evaluateSubValue(3, @"check 3", 3)
+    utils.evaluateSubValue(4, @"check 4", 4)
+    utils.showSubTestResults()
+#endif
+
+    utils.startTest(@"three checks (fixed)")
+#ifdef ALL_NOT_RUN
+    utils.recordNotRun(@"the probe marks every test NOT RUN")
+#else
+    utils.setCheckCountPerTest(3)
+#ifdef RECORDS
+    utils.setCheckRecordCount(2)
+    utils.evaluateSubValue(1, @"record 1 check 1", 1)
+    utils.evaluateSubValue(2, @"record 1 check 2", 2)
+    utils.evaluateSubValue(3, @"record 1 check 3", 3)
+#endif
+#ifdef RECORDS_REFUSED
+    utils.setCheckRecordCount(0)
+#endif
+    utils.evaluateSubValue(1, @"check 1", 1)
+    utils.evaluateSubValue(2, @"check 2", 2)
+#ifndef SHORT_RECORD
+    utils.evaluateSubValue(3, @"check 3", 3)
+#endif
+#ifdef EXTRA_RECORD
+    utils.evaluateSubValue(1, @"check 1 again", 1)
+    utils.evaluateSubValue(2, @"check 2 again", 2)
+    utils.evaluateSubValue(3, @"check 3 again", 3)
+#endif
+    utils.showSubTestResults()
+#endif
+
+#ifdef FOURTH_TEST
+    utils.startTest(@"no sub-checks")
+#ifdef ALL_NOT_RUN
+    utils.recordNotRun(@"the probe marks every test NOT RUN")
+#else
+    utils.recordPass()
+#endif
+#endif
+#endif
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

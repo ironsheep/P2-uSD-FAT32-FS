@@ -165,6 +165,12 @@ CON { kinds, faults, flags }
 
   SELF_CHECK_WORK_BYTES = 2048                          ' the work buffer selfCheck() and selfCheckLarge() need
 
+  ' The check methods each self-check runs, counting ckHarness(): a group left out of the
+  ' sequence leaves its count short and sets SC_HARNESS, because a group that never ran
+  ' reports no failure. Change these with the sequences in selfCheck() and selfCheckLarge().
+  SELF_CHECK_STAGES    = 22
+  SELF_CHECK_LARGE_STAGES = 2
+
   ' Snapshot table: LONG [0] capacity, [1] rows held, [2] state, then per row: sector, CRC before, CRC after
   SNAP_HEADER_LONGS    = 3
   SNAP_ENTRY_LONGS     = 3
@@ -457,6 +463,8 @@ VAR
   LONG    ckFail                                    ' self-check bits failed so far
   LONG    ckStage                                   ' the name of the check method running
   LONG    ckStageSeq                                ' expectations that method has made so far
+  LONG    ckStages                                  ' check methods begun by the running self-check, ckHarness() included
+  LONG    ckRunTotal                                ' expectations made by the running self-check, in every method
   LONG    ckFailStage[SC_LAST_BIT + 1]              ' per group: the name of the method that made its first failed expectation, or 0
   LONG    ckFailSeq[SC_LAST_BIT + 1]                ' per group: that expectation's number within the method (1 is its first), or 0
   LONG    ckFailTotal                               ' failed expectations in every group so far
@@ -2085,7 +2093,7 @@ PUB selfCheck(pWork) : failMask
 '' A further volume (4 sectors per cluster, root cluster 9, partition type $0B) is scanned to
 '' its very last slot. Each damaged variant changes one record so that exactly one check must
 '' trip. Before the checks, a deliberately false expectation must be recorded, or SC_HARNESS is
-'' set.
+'' set; it is set as well when the number of check methods run differs from SELF_CHECK_STAGES.
 ''
 '' @param pWork - SELF_CHECK_WORK_BYTES of scratch, long-aligned
 '' @returns failMask - 0 when every answer was right, else the SC_* bits of the groups that were not; selfCheckName() names one
@@ -2101,8 +2109,10 @@ PUB selfCheck(pWork) : failMask
     else
         ckBegin(@"ckGeometry")
         ckGeometry()
+#ifndef RT_ORACLE_DROP_GROUP                            ' the oracle's own known-answer program builds with the group left out
         ckBegin(@"ckFat")
         ckFat()
+#endif
         ckBegin(@"ckChain")
         ckChain(pWork)
         ckBegin(@"ckData")
@@ -2141,7 +2151,22 @@ PUB selfCheck(pWork) : failMask
         ckGeometryRefusals()
         ckBegin(@"ckAltVolume")
         ckAltVolume(pWork)
+        if ckStages <> SELF_CHECK_STAGES
+            ckFail |= SC_HARNESS                        ' a group that never ran reports no failure; its absence is the failure
     failMask := synthEnd()
+
+PUB selfCheckRan() : stages, expectations
+'' How much the last selfCheck() or selfCheckLarge() ran, so a run states what it checked and a
+'' reader can see a shrunken oracle
+''
+'' @returns stages - Check methods begun, ckHarness() included; selfCheck() declares SELF_CHECK_STAGES and
+''                   selfCheckLarge() SELF_CHECK_LARGE_STAGES, and a different count sets SC_HARNESS
+'' @returns expectations - Expectations made in every method, a loop's passes each counted
+''
+'' Valid until the next selfCheck() or selfCheckLarge(), which restart both counts.
+
+    stages := ckStages
+    expectations := ckRunTotal
 
 PUB selfCheckLarge(pWork) : failMask
 '' The success paths of the file-data and chain methods at and above 2 GiB, against a second
@@ -2162,6 +2187,8 @@ PUB selfCheckLarge(pWork) : failMask
     synthVariant := SV_BIG
     ckBegin(@"ckLarge")
     ckLarge(pWork)
+    if ckStages <> SELF_CHECK_LARGE_STAGES
+        ckFail |= SC_HARNESS
     failMask := synthEnd()
 
 PUB selfCheckFirstFail(failMask) : pStage, seq, total | bitIdx
@@ -2778,7 +2805,9 @@ PRI synthBegin()
     longfill(@ckFailStage, 0, SC_LAST_BIT + 1)
     longfill(@ckFailSeq, 0, SC_LAST_BIT + 1)
     ckFailTotal := 0
+    ckRunTotal := 0
     ckBegin(@"start")
+    ckStages := 0                                       ' "start" is not a check method
     bSynth := true
     synthPlain()
 
@@ -3169,6 +3198,7 @@ PRI expect(bCond, groupBit) | bitIdx
 ' @local bitIdx - The group's bit number
 
     ckStageSeq++
+    ckRunTotal++
     ifnot bCond
         ckFail |= groupBit
         repeat bitIdx from 0 to SC_LAST_BIT
@@ -3186,6 +3216,7 @@ PRI ckBegin(pStage)
 
     ckStage := pStage
     ckStageSeq := 0
+    ckStages++
 
 PRI ckHarness()
 ' The check that records failures must record a deliberate one and nothing for a true one.

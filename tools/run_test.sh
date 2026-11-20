@@ -16,11 +16,15 @@
 # It automatically includes ../src for the SD card driver.
 #
 # Exit codes (defined once, with their reasons, in lib_verdict.sh):
-#   0  - Passed: END_SESSION reached, the log was read, and it carries no failure marker
+#   0  - Passed: END_SESSION reached, the log was read, and it carries no failure marker. A
+#        terminal that exits 0 over a log with no END_SESSION is exit 2, not a pass.
 #   1  - Compilation failed
-#   2  - The binary never reached the P2 (also: --expect-md5 refused the binary before the download)
+#   2  - The run never reached its end: no log for this run carries END_SESSION (the console names
+#        which: no log at all, a download that never completed, or a program that started and did
+#        not finish). Also: --expect-md5 refused the binary before the download.
 #   3  - Timeout expired (END_SESSION not found in time). A silence stop (see below) is the same
-#        outcome reached sooner: the run was not going to finish, so it is reported as a timeout.
+#        outcome reached sooner: the run was not going to finish, so it is reported as a timeout,
+#        and its hang signature is kind S.
 #   4  - Ran to completion with no failure marker, but pnut-term-ts exited non-zero
 #   5  - Ran to completion and did NOT pass: failure markers in the log, or the log unreadable
 #   64 - Usage or installation error (nothing was compiled or downloaded)
@@ -38,7 +42,9 @@
 #   - SILENCE BUDGET: -t is a TOTAL ceiling, so only a suite that has already stopped can spend
 #     it; the failure mode is silence. If the log grows by no byte for --silence N seconds
 #     (default 120; 0 turns it off) the monitor stops pnut-term-ts and the run is reported
-#     exactly as a -t expiry is (exit 3, hang signature from the log). The budget is not armed
+#     as a -t expiry is (exit 3). The stop is written into the log ("run_test.sh SILENCE STOP"),
+#     because the stopped terminal leaves no timeout record, and the hang signature read from
+#     the log is kind S (silence-stop) with the observer's tick state. The budget is not armed
 #     while no log exists for this run (still downloading), and the first output after the log
 #     appears gets an extra 60 s of download grace.
 #
@@ -122,14 +128,16 @@ usage() {
     echo "Exit codes:"
     echo "  0  - Passed: END_SESSION reached, log read, no failure marker in it"
     echo "  1  - Compilation failed"
-    echo "  2  - The binary never reached the P2"
-    echo "  3  - Timeout (END_SESSION not found)"
+    echo "  2  - The run never reached its end: no log for this run carries END_SESSION"
+    echo "       (no log, a download that never completed, or a partial run), or --expect-md5"
+    echo "       refused the binary"
+    echo "  3  - Timeout (END_SESSION not found), or the silence watchdog stopped the run"
     echo "  4  - Ran to completion, no failure marker, but pnut-term-ts exited non-zero"
     echo "  5  - Ran to completion and did NOT pass (failure markers, or log unreadable)"
     echo "  64 - Usage error"
     echo ""
     echo "A hang is classified from the log and the verdict is printed and appended to the log:"
-    echo "  HANG SIGNATURE: A channel-dead | B suite-silent | C worker-wiped | D observer-frozen  <key=value ...>"
+    echo "  HANG SIGNATURE: A channel-dead | B suite-silent | C worker-wiped | D observer-frozen | E suite-cog-dead | S silence-stop  <key=value ...>"
     echo "The observer on cog 0 names C itself and ends the run; its line is used as-is."
     echo "D is named by the suite cog in a memory-watch build, when the witness cog found cog 0"
     echo "frozen and stopped it; that line is used as-is too."
@@ -535,10 +543,17 @@ PNUT_EXIT_CODE=$?
 kill "$MONITOR_PID" 2>/dev/null
 wait "$MONITOR_PID" 2>/dev/null
 SILENCE_STOPPED=false
+SILENCE_SILENT=""
+SILENCE_LIMIT=""
 if [[ -s "$SILENCE_FLAG" && $PNUT_EXIT_CODE -ne 0 ]]; then
     # killed by the monitor: its own exit status (143/137) says nothing, the outcome is a timeout
     SILENCE_STOPPED=true
     PNUT_EXIT_CODE=124
+    _silence_re='silence ([0-9]+)s limit ([0-9]+)s'
+    if [[ "$(cat "$SILENCE_FLAG")" =~ $_silence_re ]]; then
+        SILENCE_SILENT="${BASH_REMATCH[1]}"
+        SILENCE_LIMIT="${BASH_REMATCH[2]}"
+    fi
 fi
 rm -f "$SILENCE_FLAG"
 RUN_END=$(date +%s)
@@ -567,6 +582,17 @@ if [[ -d "./logs" ]]; then
     done
 fi
 
+# The log itself carries what this script knows and the terminal does not: which binary was
+# downloaded, and that the silence watchdog (not the terminal's own timeout) ended the run. The
+# watchdog stops pnut-term-ts, which then writes no timeout record, so without this line the stop
+# would be an unclassified hang.
+if [[ -n "$LOG_FILE" ]]; then
+    echo "[SYSTEM] run_test.sh BINARY md5=${BIN_MD5} file=${BIN_FILE}" >> "$LOG_FILE"
+    if [[ "$SILENCE_STOPPED" == true ]]; then
+        rv_record_silence "$LOG_FILE" "${SILENCE_SILENT:-0}" "${SILENCE_LIMIT:-0}"
+    fi
+fi
+
 # --- Report Results ---
 
 # RESULT-AWARE VERDICT.
@@ -578,12 +604,25 @@ fi
 # is actually known. The counting grep and the display grep read the same pattern variable,
 # so they cannot drift apart.
 rv_scan_markers "$LOG_FILE"
+# Completion evidence is read only on the exit paths that use it: a timeout (124) is a timeout
+# whatever the log holds.
+if [[ $PNUT_EXIT_CODE -ne 124 ]]; then
+    rv_completion "$LOG_FILE"
+else
+    RV_RAN_TO_COMPLETION=false; RV_TOTALS_SEEN=false; RV_LOG_PRESENT=false; RV_DOWNLOADED=false
+fi
 
 _show_markers() {   # the first lines that matched, and the no-totals marker when it counted
-    echo -e "${RED}    First lines that matched (${RV_ERR_MODE} scan):${NC}"
-    LC_ALL=C grep -anE -- "$RV_ERR_PATTERN" "$LOG_FILE" 2>/dev/null | head -5 | sed 's/^/      /'
+    echo -e "${RED}    First lines that matched (${RV_ERR_MODE} scan, cleaned text):${NC}"
+    printf '%s\n' "$RV_ERR_CLEAN" | LC_ALL=C grep -aE -- "$RV_ERR_PATTERN" 2>/dev/null | head -5 | sed 's/^/      /'
     if [[ "$RV_NO_TOTALS" -eq 1 ]]; then
         echo -e "${RED}      (and: the framework started tests but printed no totals line -- the suite did not finish)${NC}"
+    fi
+    if [[ "$RV_TOTALS_CUT" -eq 1 ]]; then
+        echo -e "${RED}      (and: the totals line is cut -- the capture ended inside it, so the verdict line is missing)${NC}"
+    fi
+    if [[ "$RV_EXP_FAIL" -eq 1 ]]; then
+        echo -e "${RED}      (and: the transcript is not what the suite declared: ${RV_EXP_WHY})${NC}"
     fi
 }
 
@@ -595,8 +634,15 @@ case $PNUT_EXIT_CODE in
             echo -e "${YELLOW}    Log path: ${LOG_FILE:-<none>}${NC}"
         elif [[ "$RV_ERR_COUNT" -gt 0 ]]; then
             echo -e "${RED}=== RUN COMPLETED WITH ERRORS -- ${RV_ERR_COUNT} marker(s) [${RUN_ELAPSED}s elapsed] ===${NC}"
-            echo -e "${RED}    END_SESSION was reached, so the run finished; it did NOT pass (exit 5).${NC}"
+            if [[ "$RV_RAN_TO_COMPLETION" == true ]]; then
+                echo -e "${RED}    END_SESSION was reached, so the run finished; it did NOT pass (exit 5).${NC}"
+            else
+                echo -e "${RED}    The terminal exited 0, and the log stops short of END_SESSION; it did NOT pass (exit 5).${NC}"
+            fi
             _show_markers
+        elif [[ "$RV_RAN_TO_COMPLETION" != true ]]; then
+            echo -e "${RED}=== RUN DID NOT REACH END_SESSION -- the terminal exited 0 over a log that stops short of it [${RUN_ELAPSED}s elapsed] ===${NC}"
+            echo -e "${RED}    Not a pass (exit 2).${NC}"
         else
             echo -e "${GREEN}=== RUN PASSED (END_SESSION, no failure markers) [${RUN_ELAPSED}s elapsed] ===${NC}"
         fi
@@ -731,8 +777,17 @@ fi
 # above by mtime against BEFORE_TIME) that carries END_SESSION outside the banner -- see
 # rv_completion. Where that evidence exists the report is "it ran, and the terminal exited
 # oddly" (4, or 5 when the log also holds failure markers), never "it never downloaded".
-rv_completion "$LOG_FILE"
+# (rv_completion ran with the marker scan above, before the sanitizer replaced any NUL, so a NUL
+# inside END_SESSION cannot hide it.)
 rv_rt_exit "$PNUT_EXIT_CODE"
+
+if [[ $RV_EXIT -eq $RV_EXIT_NO_DOWNLOAD ]]; then
+    case "$RV_EXIT2_CAUSE" in
+        no-log)              echo -e "${RED}  EXIT 2 CAUSE: no-log -- no log was written for this run; nothing reached the terminal's headless log.${NC}" ;;
+        download-incomplete) echo -e "${RED}  EXIT 2 CAUSE: download-incomplete -- the terminal never reported the download complete; the binary did not reach the P2. Log: ${LOG_FILE}${NC}" ;;
+        partial-run)         echo -e "${RED}  EXIT 2 CAUSE: partial-run -- the download completed and the log stops short of END_SESSION; the program started and did not finish. The log is kept: ${LOG_FILE}${NC}" ;;
+    esac
+fi
 
 if [[ $PNUT_EXIT_CODE -ne 0 && $PNUT_EXIT_CODE -ne 124 && "$RV_RAN_TO_COMPLETION" == true ]]; then
     if [[ "$RV_TOTALS_SEEN" == true ]]; then

@@ -26,18 +26,8 @@ REAL_ROOT="$(cd "$HERE/.." && pwd)"
 W="$(mktemp -d "${TMPDIR:-/tmp}/catalog_pass_test.XXXXXX")"
 trap 'rm -rf "$W"' EXIT
 
-PASS=0; FAIL=0
-ok()   { PASS=$((PASS + 1)); }
-bad()  { FAIL=$((FAIL + 1)); echo "FAIL: $1"; }
-expect_eq() {   # expect_eq <name> <got> <want>
-    if [ "$2" = "$3" ]; then ok; else bad "$1: got [$2] want [$3]"; fi
-}
-expect_has() {  # expect_has <name> <text> <needle>
-    case "$2" in *"$3"*) ok ;; *) bad "$1: [$3] not found in: $(printf '%s' "$2" | head -c 600)" ;; esac
-}
-expect_lacks() {  # expect_lacks <name> <text> <needle>
-    case "$2" in *"$3"*) bad "$1: [$3] unexpectedly present" ;; *) ok ;; esac
-}
+LT_SHOW_BYTES=600
+. "$HERE/lib_test.sh" || { echo "cannot source $HERE/lib_test.sh"; exit 2; }
 
 # --- the scratch project ---------------------------------------------------------------------
 P="$W/proj"

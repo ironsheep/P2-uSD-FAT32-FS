@@ -1,0 +1,175 @@
+'' =================================================================================================
+''
+''   File....... RT_apparatus_observer.spin2
+''   Purpose.... Apparatus probe: the observer and the stack verdict -- a suite cog that dies, a
+''               worker wiped in the last tick window, a broken worker byte guard, every helper
+''               stack covered, a launch that fails, a broken suite guard, and a score from a
+''               cog that may not score
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... 20 NOV 2026
+''
+'' =================================================================================================
+''
+'' A PROBE, NOT A SUITE. The worker is a stand-in: fakeWorkerState() answers in workerStackState()'s
+'' shape from values the probe body sets. Two helper-stack arrays are registered, of 2 and 5 stacks.
+'' Built as it stands the body sets the stand-in's byte guard broken and breaks the guard of the
+'' fifth stack of the second array, so the run fails on purpose; each -D symbol builds one other
+'' case, and every one is judged against its own .expect by tools/run_apparatus.sh:
+''   CONTROL      nothing broken: the run passes, and the verdict names both arrays
+''   SUITE_DIES   the suite cog stops with a test open and a sub-check pending, never setting its
+''                done flag: the observer says so and does not wait for its own timeout
+''   LATE_WIPE    the worker is seen running and then reads "never ran" inside one tick window
+''   FOREIGN      a helper cog scores
+''   LAUNCH_FAIL  the suite cog was never launched (suiteCog is negative)
+''   SUITE_GUARD  the suite cog breaks its own stack guard
+''
+'' No SD card is touched and no driver is declared.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' The observer (cog 0) and the probe body (cog 1) print; no other cog is started, and the
+     ' helper cog FOREIGN starts is deliberately outside the mask.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin, moved off P63 as every suite moves it (see the suites).
+     DEBUG_PIN_RX    = 54
+
+     DEBUG_BAUD      = 2_000_000
+
+     SUITE_STACK_LONGS = 1024
+     STACK_LONGS       = 8                              ' usable longs of each helper stack
+     ARRAY_A_STACKS    = 2
+     ARRAY_B_STACKS    = 5
+     HELPER_STACK_LONGS = 256
+
+OBJ
+    utils : "isp_rt_utilities"
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+DAT { probe cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack: it is isp_stack_check's guard long.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+    helper_stack    LONG    0[HELPER_STACK_LONGS]
+
+    ' Two helper-stack arrays, each stack followed by its guard long, as prepWorkerStacks() lays them.
+    helperA         LONG    0[ARRAY_A_STACKS * (STACK_LONGS + 1)]
+    helperB         LONG    0[ARRAY_B_STACKS * (STACK_LONGS + 1)]
+
+    ' What the stand-in worker reports: a depth word (-1 never ran), and the two detectors
+    ' (-1 intact, 0 broken).
+    fakeDepth       LONG    -1
+    fakeEnd         LONG    -1
+    fakeGuard       LONG    -1
+
+PUB go() | suiteCog
+'' Probe entry point: cog 0 registers the helper stacks, launches the body on cog 1, watches it,
+'' prints the totals and END_SESSION, exactly as a suite does.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.prepWorkerStacks(@helperA, ARRAY_A_STACKS, STACK_LONGS)
+    utils.prepWorkerStacks(@helperB, ARRAY_B_STACKS, STACK_LONGS)
+#ifdef LAUNCH_FAIL
+    utils.observeSuiteCog(-1, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @fakeWorkerState)
+#else
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @fakeWorkerState)
+#endif
+
+    utils.ShowTestEndCounts(0, 0)
+    debug(" ")
+    debug("END_SESSION")
+
+PUB fakeWorkerState() : depth, nLongs, bEndMarkIntact, bGuardIntact
+'' The stand-in for the driver's workerStackState(), in the same shape
+
+    depth := fakeDepth
+    nLongs := 100
+    bEndMarkIntact := fakeEnd
+    bGuardIntact := fakeGuard
+
+PRI runSuiteBody()
+' Runs on cog 1. The done flag is set here so an early return still reaches it.
+
+    runTests()
+    suite_done := 1
+
+PRI helperScores()
+' Runs on a helper cog: scores once, which no helper may.
+
+    utils.recordPass()
+
+PRI runTests()
+' The cases, in the order the .expect files number them.
+
+    utils.startTest(@"the probe body runs")
+    utils.recordPass()
+
+#ifdef SUITE_DIES
+    utils.startTest(@"a test the suite cog stops in")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(1, @"the one check that ran", 1)
+    cogstop(cogid())
+#elseifdef LATE_WIPE
+    fakeDepth := 5
+    waitms(400)                                         ' long enough for the observer's poll to see the worker running
+    fakeDepth := -1                                     ' wiped, and the suite ends well inside the 5 s between ticks
+    waitms(100)
+#elseifdef FOREIGN
+    utils.startTest(@"a test a helper cog scores")
+    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"scoring helper")
+        cogspin(utils.COG_HELPER_BASE, helperScores(), @helper_stack)
+        waitms(300)
+        cogstop(utils.COG_HELPER_BASE)
+#elseifdef SUITE_GUARD
+    suite_guard := 0
+#elseifdef LAUNCH_FAIL
+    utils.note(@"the body is never launched")
+#else
+    fakeDepth := 5
+    waitms(200)
+#ifndef CONTROL
+    fakeGuard := 0                                      ' the stand-in worker's byte guard reads broken
+    LONG[@helperB + (4 * (STACK_LONGS + 1) + STACK_LONGS) * 4] := 0     ' the guard long of the fifth stack of the second array
+#endif
+    utils.reportWorkerStacks(@helperB, ARRAY_B_STACKS, STACK_LONGS)
+#endif
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

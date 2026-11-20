@@ -22,15 +22,26 @@
 #               rv_compare_expect judges that log and exit against the probe keys in the same
 #               .expect (rt_exit totals bad_counts scored_nothing hang failed_tests not_run
 #               lines, as lib_verdict.sh defines them), and its result must be the stated compare.
+#   kind=digest  what the framework digest covers: covers= lists paths ('|' separated) that
+#               a scratch tree is given; changing any one must change rv_framework_digest.
+#   kind=apparatus  the framework's proof (rv_apparatus_status): the log= file is the stamp
+#               run_apparatus.sh writes, digest= the framework digest the sweep computes, and
+#               status= (green | red | stale | none | unavailable) what the sweep must conclude;
+#               stamp=absent reads a stamp that does not exist.
 #
 # Keys of a .expect file, one per line, "key=value" ('#' starts a comment line):
-#   log  pnut_exit  rt_exit  rt_markers  rt_hang  rt_not_run  vehicle_ok  rr_state  rr_pass
-#   rr_fail  rr_reason  rr_anomaly  rr_not_run  rr_not_run_note  |  kind  args  |
-#   total_suites  failed_suites  hang_lines  infra_suites  terminal_anomalies  not_run_lines
+#   log  pnut_exit  rt_exit  rt_exit2_cause  rt_markers  rt_hang  rt_not_run  vehicle_ok  rr_state
+#   rr_pass  rr_fail  rr_reason  rr_anomaly  rr_not_run  rr_not_run_note  rr_expect_state
+#   rr_undeclared  rr_infra_cause  rr_binary_md5  rr_run_exit  nul_from  |
+#   kind  args  usage_says (text the console must hold)  |  total_suites  failed_suites  hang_lines  infra_suites  terminal_anomalies
+#   not_run_lines  undeclared_lines  roster_suites  selection_note  apparatus_state  apparatus_note
 #   planted_reformats  reformat_failed  closing_audit_fail  preflight_fsck_fail  final_exit
-#   final_says  |  compare (match | mismatch) and the probe keys above
-#   (list values are separated by '|'). rt_not_run is the phrase run_test.sh prints for the
-#   log's NOT RUN tests (rv_not_run_phrase), empty for none.
+#   final_says  final_lacks  |  status  digest  stamp  |  compare (match | mismatch) and the probe
+#   keys above, plus oracle (list values are separated by '|'). rt_not_run is the phrase run_test.sh prints for
+#   the log's NOT RUN tests (rv_not_run_phrase), empty for none. rr_run_exit is the exit code
+#   handed to the sweep's row instead of run_test.sh's own, to show the sweep's reading apart.
+#   diff_has (kind=probe) is text the compare's disagreements must hold, to show it failed for the stated reason.
+#   nul_from=<char> turns every <char> of the fixture log into a NUL byte in the copy that is judged.
 #
 # IT PROVES IT CAN FAIL, ON EVERY RUN. After a fixture matches, its primary expected value
 # (rt_exit, or final_exit) is flipped to a different code in a scratch copy of the .expect and
@@ -39,6 +50,7 @@
 # A kind=probe fixture is proven harder, because the compare function is what it certifies:
 # its compare is flipped, and when it states a match, every probe key it states is changed in
 # turn to a value its log does not hold; each change must make the compare report a mismatch.
+# A kind=apparatus fixture has its status= flipped.
 #
 # Nothing here compiles, downloads or touches a card: run_test.sh is only ever started with
 # arguments it refuses before its compile step. Every command it runs is echoed in its line.
@@ -63,7 +75,7 @@ while [[ $# -gt 0 ]]; do
         --fixtures) FIXTURES="$2"; shift 2 ;;
         --run-test) RUN_TEST="$2"; shift 2 ;;
         --no-prove) PROVE=false; shift ;;
-        -h|--help)  sed -n '2,50p' "$0"; exit 0 ;;
+        -h|--help)  sed -n '2,61p' "$0"; exit 0 ;;
         *)          echo "check_runner_verdicts: unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -123,7 +135,13 @@ check_one() (
                 echo "FAIL $name: fixture log $logname missing"; exit 1
             fi
             tmp="$WORK/$name.log"
-            cp "$FIXTURES/$logname" "$tmp"
+            # nul_from=<char>: every <char> in the fixture becomes a NUL byte in the copy, so a
+            # fixture can carry NULs without being a binary file.
+            if nul_char="$(get_key "$exp" nul_from)"; then
+                LC_ALL=C tr "$nul_char" '\000' < "$FIXTURES/$logname" > "$tmp"
+            else
+                cp "$FIXTURES/$logname" "$tmp"
+            fi
         fi
         rv_scan_markers "$tmp"
         RV_HANG_SIG=""; RV_HANG_SRC=""
@@ -141,6 +159,7 @@ check_one() (
             local pnut tmp=""
             run_as_run_test
             want rt_exit "$RV_EXIT"
+            want rt_exit2_cause "${RV_EXIT2_CAUSE:-}"
             want rt_markers "$RV_ERR_COUNT"
             want rt_hang "$RV_HANG_SIG"
             rv_not_run "$tmp"
@@ -153,7 +172,12 @@ check_one() (
                 summary="$summary, vehicle accepted: $got"
             fi
             if has_key "$exp" rr_state; then
-                rr_score_suite "$tmp" "$RV_EXIT" "$name"
+                # rr_run_exit: the exit code the sweep is handed, when a fixture means to show the
+                # sweep's own reading apart from what run_test.sh would have returned.
+                rr_exit="$(get_key "$exp" rr_run_exit)" || rr_exit="$RV_EXIT"
+                rr_score_suite "$tmp" "$rr_exit" "$name"
+                want rr_infra_cause "${RR_INFRA_CAUSE:-}"
+                want rr_binary_md5 "${RR_BINARY_MD5:-}"
                 want rr_state "$SUITE_STATE"
                 want rr_pass "$SUITE_PASS"
                 want rr_fail "$SUITE_FAIL"
@@ -161,6 +185,8 @@ check_one() (
                 want rr_anomaly "$RR_TERMINAL_ANOMALY"
                 want rr_not_run "$RR_NOT_RUN"
                 want rr_not_run_note "$RR_NOT_RUN_NOTE"
+                want rr_expect_state "$RR_EXPECT_STATE"
+                want rr_undeclared "$RR_UNDECLARED_LINE"
                 summary="$summary; sweep row $SUITE_STATE $SUITE_PASS pass / $SUITE_FAIL fail${RR_NOT_RUN_NOTE:+ / $RR_NOT_RUN_NOTE}"
             fi
             ;;
@@ -170,6 +196,12 @@ check_one() (
             run_as_run_test
             if rv_compare_expect "$tmp" "$exp" "$RV_EXIT"; then compared=match; else compared=mismatch; fi
             want compare "$compared"
+            if says="$(get_key "$exp" diff_has)"; then
+                case "$RV_CMP_DIFF" in
+                    *"$says"*) ;;
+                    *) bad="${bad}${bad:+; }diff_has: [$says] not in the compare's disagreements [$RV_CMP_DIFF]" ;;
+                esac
+            fi
             summary="pnut $pnut -> run_test exit $RV_EXIT; compare $compared${RV_CMP_DIFF:+ (${RV_CMP_DIFF})}"
             ;;
         usage)
@@ -180,6 +212,11 @@ check_one() (
             ( cd "$rt_dir" && "./$(basename "$RUN_TEST")" $args ) </dev/null >"$WORK/$name.out" 2>&1
             rc=$?
             want rt_exit "$rc"
+            if says="$(get_key "$exp" usage_says)"; then
+                if ! grep -aqF -- "$says" "$WORK/$name.out"; then
+                    bad="${bad}${bad:+; }usage_says: [$says] not on the console"
+                fi
+            fi
             summary="+ (cd $rt_dir && ./$(basename "$RUN_TEST") $args) -> exit $rc"
             ;;
         final)
@@ -195,15 +232,20 @@ check_one() (
             PREFLIGHT_FSCK_FAIL="$(get_key "$exp" preflight_fsck_fail)" || PREFLIGHT_FSCK_FAIL=false
             CARD_LEFT_DIRTY=false
             FAILED_SUITES=(); AUDIT_FAILED_SUITES=(); HANG_LINES=(); TERMINAL_ANOMALIES=(); INFRA_SUITES=()
-            NOT_RUN_LINES=(); PLANTED_REFORMATS=()
+            NOT_RUN_LINES=(); PLANTED_REFORMATS=(); UNDECLARED_LINES=()
             v="$(get_key "$exp" failed_suites)" && IFS='|' read -r -a FAILED_SUITES <<< "$v"
             v="$(get_key "$exp" hang_lines)" && IFS='|' read -r -a HANG_LINES <<< "$v"
             v="$(get_key "$exp" infra_suites)" && IFS='|' read -r -a INFRA_SUITES <<< "$v"
             v="$(get_key "$exp" terminal_anomalies)" && IFS='|' read -r -a TERMINAL_ANOMALIES <<< "$v"
             v="$(get_key "$exp" not_run_lines)" && IFS='|' read -r -a NOT_RUN_LINES <<< "$v"
             v="$(get_key "$exp" planted_reformats)" && IFS='|' read -r -a PLANTED_REFORMATS <<< "$v"
+            v="$(get_key "$exp" undeclared_lines)" && IFS='|' read -r -a UNDECLARED_LINES <<< "$v"
             FAILED_SUITE=""
             [[ ${#FAILED_SUITES[@]} -gt 0 ]] && FAILED_SUITE="${FAILED_SUITES[${#FAILED_SUITES[@]}-1]}"
+            ROSTER_SUITES="$(get_key "$exp" roster_suites)" || ROSTER_SUITES=""
+            SELECTION_NOTE="$(get_key "$exp" selection_note)" || SELECTION_NOTE=""
+            APPARATUS_STATE="$(get_key "$exp" apparatus_state)" || APPARATUS_STATE=""
+            APPARATUS_NOTE="$(get_key "$exp" apparatus_note)" || APPARATUS_NOTE=""
             out="$(rr_final_verdict)"
             rc=$?
             want final_exit "$rc"
@@ -213,7 +255,54 @@ check_one() (
                     *) bad="${bad}${bad:+; }final_says: [$says] not printed" ;;
                 esac
             fi
+            if says="$(get_key "$exp" final_lacks)"; then
+                case "$out" in
+                    *"$says"*) bad="${bad}${bad:+; }final_lacks: [$says] was printed" ;;
+                esac
+            fi
             summary="final verdict exit $rc"
+            ;;
+        digest)
+            # What the framework digest covers: a scratch project tree holds each path of covers=
+            # ('|' separated, relative to its root); the digest is taken, each path is changed in
+            # turn, and the digest must change every time. A path under apparatus/ ending in
+            # .expect is written as an arm that builds the mount suite, as the real arms do.
+            . "$LIB" || { echo "FAIL $name: cannot source $LIB"; exit 1; }
+            local croot cpaths cp cbase cnew cmiss=""
+            croot="$WORK/$name-root"
+            cpaths="$(get_key "$exp" covers)" || { echo "FAIL $name: no covers="; exit 1; }
+            IFS='|' read -r -a cp_list <<< "$cpaths"
+            for cp in "${cp_list[@]}"; do
+                mkdir -p "$croot/$(dirname "$cp")"
+                case "$cp" in
+                    src/regression-tests/apparatus/*.expect) printf 'source=../SD_RT_mount_tests.spin2\n' > "$croot/$cp" ;;
+                    *) printf 'x\n' > "$croot/$cp" ;;
+                esac
+            done
+            cbase="$(rv_framework_digest "$croot")"
+            for cp in "${cp_list[@]}"; do
+                cp_saved="$(cat "$croot/$cp")"
+                printf 'changed\n' >> "$croot/$cp"
+                cnew="$(rv_framework_digest "$croot")"
+                [[ "$cnew" != "$cbase" ]] || cmiss="${cmiss}${cmiss:+ }$cp"
+                printf '%s\n' "$cp_saved" > "$croot/$cp"
+            done
+            if [[ -n "$cmiss" ]]; then
+                bad="${bad}${bad:+; }digest does not change when these change: $cmiss"
+            fi
+            summary="framework digest covers ${#cp_list[@]} path(s)"
+            ;;
+        apparatus)
+            # The framework's proof (rv_apparatus_status): the stamp is the fixture log, the
+            # digest the framework has now is the digest= key, and the state is the status= key.
+            . "$LIB" || { echo "FAIL $name: cannot source $LIB"; exit 1; }
+            local stamp_log stamp
+            stamp_log="$(get_key "$exp" log)" || { echo "FAIL $name: no log= (the stamp)"; exit 1; }
+            stamp="$FIXTURES/$stamp_log"
+            [[ "$(get_key "$exp" stamp)" == "absent" ]] && stamp="$WORK/no-such-stamp"
+            rv_apparatus_status "$stamp" "$(get_key "$exp" digest)"
+            want status "$RV_APP_STATE"
+            summary="framework proof $RV_APP_STATE"
             ;;
         *)
             echo "FAIL $name: unknown kind $kind"; exit 1 ;;
@@ -251,6 +340,7 @@ mutate_probe_value() {
         scored_nothing|failed_tests|not_run)
                         if [[ -z "$2" ]]; then echo 1; else echo "$2 9999"; fi ;;
         hang)           case "$2" in none) echo B ;; B) echo C ;; *) echo none ;; esac ;;
+        oracle)         if [[ "$2" == "none" ]]; then echo "1 1"; else echo "$2 9"; fi ;;
         lines)          echo "${2:+$2|}NO SUCH LINE IN ANY FIXTURE LOG" ;;
     esac
 }
@@ -282,7 +372,7 @@ prove_probe() {
         return 1
     fi
     if [[ "$compare" == "match" ]]; then
-        for key in rt_exit totals bad_counts scored_nothing failed_tests not_run hang lines; do
+        for key in rt_exit totals bad_counts scored_nothing failed_tests not_run hang oracle lines; do
             value="$(get_key "$exp" "$key")" || continue
             tried=$((tried + 1))
             plant_value "$exp" "$key" "$(mutate_probe_value "$key" "$value")" "$copy"
@@ -313,6 +403,32 @@ prove_one() {
     if [[ "$(get_key "$exp" kind)" == "probe" ]]; then
         prove_probe "$exp"
         return $?
+    fi
+    if [[ "$(get_key "$exp" kind)" == "digest" ]]; then
+        # A path the digest cannot cover is added to covers=; the check must now fail.
+        value="$(get_key "$exp" covers)" || { echo "no covers to extend"; return 1; }
+        mkdir -p "$WORK/flip"
+        copy="$WORK/flip/$name.expect"
+        plant_value "$exp" covers "$value|src/not_in_the_framework.txt" "$copy"
+        if check_one "$copy" >/dev/null 2>&1; then
+            echo "an uncovered path NOT caught"
+            return 1
+        fi
+        echo "an uncovered path caught"
+        return 0
+    fi
+    if [[ "$(get_key "$exp" kind)" == "apparatus" ]]; then
+        value="$(get_key "$exp" status)" || { echo "no status to flip"; return 1; }
+        if [[ "$value" == "green" ]]; then flipped=stale; else flipped=green; fi
+        mkdir -p "$WORK/flip"
+        copy="$WORK/flip/$name.expect"
+        plant_value "$exp" status "$flipped" "$copy"
+        if check_one "$copy" >/dev/null 2>&1; then
+            echo "status $value->$flipped NOT caught"
+            return 1
+        fi
+        echo "status $value->$flipped caught"
+        return 0
     fi
     if has_key "$exp" final_exit; then key=final_exit; else key=rt_exit; fi
     value="$(get_key "$exp" "$key")" || { echo "no $key to flip"; return 1; }

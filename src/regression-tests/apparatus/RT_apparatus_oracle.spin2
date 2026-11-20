@@ -1,0 +1,122 @@
+'' =================================================================================================
+''
+''   File....... RT_apparatus_oracle.spin2
+''   Purpose.... Apparatus probe: the file-map oracle's self-check states how many check methods and
+''               expectations it ran, and a check group left out of its sequence fails it
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... 20 NOV 2026
+''
+'' =================================================================================================
+''
+'' A PROBE, NOT A SUITE. It runs isp_rt_filemap's selfCheck() against the synthetic volume it
+'' serves from hub RAM and scores the failure mask. Built with -D RT_ORACLE_DROP_GROUP the oracle
+'' leaves one check group out of its sequence, and the run fails on purpose (RT_apparatus_oracle.expect);
+'' built with -D CONTROL, or with neither symbol, the oracle runs whole and the run passes
+'' (RT_apparatus_oracle.control.expect). A group that is missing reports no failure of its own, so
+'' only the count of check methods run can show it.
+''
+'' No card sector is read and the driver is never started.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' The observer (cog 0) and the probe body (cog 1) print; no other cog is started.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin, moved off P63 as every suite moves it (see the suites).
+     DEBUG_PIN_RX    = 54
+
+     DEBUG_BAUD      = 2_000_000
+
+     SUITE_STACK_LONGS = 1024
+
+' The oracle's raw sector access is compiled in whether or not this probe starts the driver
+#ifdef __SPINTOOLS__
+#define SD_INCLUDE_RAW
+#elseifdef __FLEXSPIN__
+#define SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_RAW
+#else
+#pragma exportdef SD_INCLUDE_RAW
+#endif
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+    map   : "isp_rt_filemap"                    ' the object under test
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+DAT { probe cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack: it is isp_stack_check's guard long.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+    workBuf         LONG    0[map.SELF_CHECK_WORK_BYTES / 4]
+
+PUB go() | suiteCog
+'' Probe entry point: cog 0 launches the body on cog 1, watches it, prints the totals and
+'' END_SESSION, exactly as a suite does.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)       ' 0: no driver is started
+
+    utils.ShowTestEndCounts(0, 0)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody()
+' Runs on cog 1. The done flag is set here so an early return still reaches it.
+
+    runTests()
+    suite_done := 1
+
+PRI runTests() | failMask, stages, expectations
+' The one case.
+'
+' @local failMask - selfCheck()'s failure mask
+' @local stages - check methods the self-check ran
+' @local expectations - expectations it made
+
+    utils.startTest(@"the oracle's self-check ran every check method and every answer was right")
+    failMask := map.selfCheck(@workBuf)
+    stages, expectations := map.selfCheckRan()
+    utils.noteValues2(@"* ORACLE: %u check methods ran, %u expectations made", stages, expectations)
+    utils.evaluateSingleValueHex(failMask, @"selfCheck() failure mask", 0)
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

@@ -36,13 +36,22 @@ All core test files use a shared utilities object that provides:
 | `evaluateSubBool(result, pMsg, expected)` | Assert boolean within a sub-test series |
 | `recordPass()` / `recordFail()` | Manual pass/fail for tests that verify implicitly |
 | `setCheckCountPerTest(n)` | Configure sub-test grouping divisor |
-| `ShowTestEndCounts()` | Print final summary with pass/fail totals |
+| `ShowTestEndCounts(stackDepth, stackSizeLongs)` | Print the final summary with pass/fail totals; the two values are the worker's stack watermark and size (0, 0 for a suite with no driver) |
+| `declareSuite(tests, fixedChecks, pCardDependent)` | Declare, from `go()`, what the suite runs (see 2.4) |
+| `setCheckRecordCount(n)` | Declare that the open test runs `n` records of `setCheckCountPerTest()` checks |
+| `recordNotRun(pReason)` | Mark the open test NOT RUN: the card lacks what it needs |
+| `requireSetup(bOk, pLabel)` | Score a failed setup step as a failing test |
+
+An empty range (a length of 0 or less) is never a match: `evaluateBufferMatch()`, `bytesEqual()`, `bytesAreZero()`, `verifyBufferPattern()`, `verifyBufferValue()` and `verifyBufferNonce()` all report no match for it, and the fills write nothing.
 
 **Pattern generation and verification:**
 
 | Method | Purpose |
 |--------|---------|
 | `fillBufferWithPattern(pBuf, len, start)` | Fill with incrementing byte pattern |
+| `fillBufferWithSeededPattern(pBuf, len, seed)` | Fill with the seed plus the index plus a step every 256 bytes, so a window taken 256 bytes along does not read as the pattern; two seeds differ at every byte; the pattern repeats every 65,536 bytes |
+| `firstSeededPatternMismatch(pBuf, len, seed)` | Quiet check of a seeded fill: offset of the first differing byte, -1 for a match, -2 for an empty range |
+| `fillBufferWithNonce(pBuf, len, pos)` / `verifyBufferNonce(pBuf, len, pos)` | The run's nonce pattern, which tells this run's writes from stale data |
 | `fillBufferWithValue(pBuf, len, val)` | Fill with constant value |
 | `fillBufferWithRandom(pBuf, len)` | Fill with random bytes (P2 `getrnd()`) |
 | `verifyBufferPattern(pBuf, len, start)` | Verify incrementing pattern match |
@@ -78,9 +87,11 @@ run_test.sh (from tools/ directory)
 
 `DEBUG_COGS` lists only the cogs that print: the observer, the suite and the helpers that suite starts. The worker and the bus monitor are never in it.
 
-**Session end.** `runSuiteBody()` runs the tests, then calls `unmount()` and a scored `stop()`, so every session ends with the worker halted and both hardware locks returned even when the tests returned early. Cog 0 then prints the end counts.
+**Session end.** `runSuiteBody()` runs the tests, then calls `unmount()` and a scored `stop()`, so every session ends with the worker halted and both hardware locks returned even when the tests returned early. The closing test asks the hardware which value the driver documents: it reads `cogchk(COG_WORKER)` just before the closing `unmount()`, which returns E_NOT_MOUNTED exactly when no worker is running (a mount refused before a worker started leaves none) and SUCCESS otherwise; `stop()` is expected to return SUCCESS, and also E_NOT_MOUNTED when no worker ran. A refused mount is scored once, by `requireSetup()`. Cog 0 then prints the end counts.
 
-**Stack observation.** A line is printed every 5 s while the suite runs, carrying the worker's stack depth, end mark and guard and the suite stack's depth. A `STACK VERDICT` line closes every suite. A broken worker end mark is scored as `WORKER STACK OVERFLOW`. The worker's figures are present only in suites that build the driver with `SD_INCLUDE_STACK_CHECK`; the template exports it.
+**Stack observation.** A line is printed every 5 s while the suite runs, carrying the worker's stack depth, end mark and guard and the suite stack's depth. When the observation ends, `STACK VERDICT` lines close the suite: one for the worker and the suite (`worker=<depth> of <size> end=<..> guard=<..> | suite=<depth> of <size> end=<..>`) and one for each helper-stack array the suite registered through `prepWorkerStacks()`, in registration order (`helpers<n>=<depth> <depth> of <size> end=<intact|BROKEN>`, the depths separated by spaces). Up to four arrays of up to five stacks are kept; a second registration is added beside the first, and one that cannot be kept fails the run. A broken worker end mark is scored as `WORKER STACK OVERFLOW`, and a broken worker byte guard as a failing test of its own. The worker's figures are present only in suites that build the driver with `SD_INCLUDE_STACK_CHECK`; the template exports it. The observer reads the worker one last time after the suite ends, so a worker wiped inside the last five seconds is still named (signature C). It also reads the suite cog itself: a cog that has stopped with its done flag clear is reported at once as `* SUITE COG: STOPPED` with the pending sub-checks discarded and a failing test, instead of being waited on until a timeout.
+
+**One writer.** The ledger the counts live in is read and changed without a lock, which is sound only while the observer (cog 0, outside the suite cog's run) and the suite cog (cog 1) are the only cogs that score. A score from any other cog sets that cog's bit, prints `LEDGER WRITER: cog <n> scored`, and adds one failure per such cog to the totals line, after a `LEDGER WRITERS: cogs <mask> scored` line. A lock was not used because it would take a hardware lock from the program and still let a helper score.
 
 ### 2.3 Test Identification
 
@@ -89,6 +100,53 @@ Each test is identified by:
 - **Test name** — descriptive string (e.g., `"seek(0) - beginning of file"`)
 - **Test group** — logical grouping (e.g., `"Cross-Sector Seeks"`)
 - **Sub-tests** — multiple assertions within one test, aggregated as pass/fail
+
+### 2.4 What a suite declares, and how the declaration is counted and corrected
+
+A run in which tests never opened, an early return after the first test, or a check record that is missing from a test would still read "all passed", because the framework counts only what ran. A suite therefore declares what it runs, from `go()`, before it launches the suite cog:
+
+```
+utils.declareSuite(<tests>, <checks in the tests that are not card-dependent>, @cardDependentList)
+```
+
+The declaration holds three facts, kept apart.
+
+- **The tests** are every number `startTest()` hands out, NOT RUN tests included (a NOT RUN test keeps its number). The totals line must read exactly that many.
+- **The fixed checks** are the sub-checks run in every test that is not on the card-dependent list, added up. They must come to exactly the declared number, so a record missing from, or added to, a test that still balances against its own divisor shows.
+- **The card-dependent list** is a zero-ended list of test numbers whose run depends on the card in the socket. It is the only place a NOT RUN is accepted: a NOT RUN test off the list fails the suite. The list must leave one test that always runs, so a suite that is NOT RUN throughout cannot pass. The checks of listed tests are not in the fixed total, because a card changes how many they run, but each listed test is still held to its own declared count (`setCheckCountPerTest()`, and `setCheckRecordCount()` for a test that runs several records) when it runs.
+
+A test whose executed checks differ from its declared records times its declared count fails, whether the difference is a shortfall or an excess. A suite that never declares is reported `* EXPECT: undeclared` and is held only to the checks every suite gets, one of which is that a run that opens no test fails.
+
+**How a declaration is counted.** Never from the source and never by hand. Run the suite on a card that runs everything, read its transcript, and take the numbers from it: the test count from the totals line, and the fixed checks by adding the `exec=` operand of every `Sub-Test Results` line of the tests that are not card-dependent. The card-dependent tests are the ones that print `NOT RUN` on some card in the set. The numbers are written into the suite's `go()`. The one exception is a suite with no transcript yet: its numbers are counted from the source and pinned as unconfirmed, and the first transcript confirms or corrects them.
+
+**How a declaration is corrected.** The first run on a card prints both numbers when they differ (`*  EXPECT MISMATCH: <n> test(s) opened, <m> declared`, `... <n> sub-check(s) run in the fixed tests, <m> declared`), and that mismatch adds one failure to the totals line. A mismatch after a suite was edited is a declaration to re-count, by the person who edited the suite, from a new transcript of a run that is otherwise clean. A mismatch with no edit is a finding, not a number to move.
+
+The lines the host reads: `* EXPECT: tests=<n> checks=<n> card-dependent=<n>` and one `* EXPECT: card-dependent test #<n>` per listed test open a declared transcript; `* EXPECT MET: <n> tests, <n> sub-checks in the fixed tests, <n> of <n> card-dependent tests NOT RUN` or one or more `*  EXPECT MISMATCH: ...` lines close it; `* EXPECT: undeclared` stands where a suite declared nothing. A refused declaration prints `  SUITE DECLARATION REFUSED:` and fails a test of its own.
+
+The other lines a failing run prints, all of which also move the totals line, so the host's pass/fail needs no new reading to catch them: `  SUB-CHECK SHORTFALL: <n> executed, <m> declared`, `  SUB-CHECK EXCESS: ...`, `*  LEDGER WRITERS: cogs <mask> scored ...`, `*  HELPER STACKS NOT KEPT: ...`, `* SUITE COG: STOPPED after <ms> ms -- the suite cog is no longer running and never set its done flag`, `  WORKER STACK BYTE GUARD BROKEN: ...`, and `*  SCORED NOTHING: test #<ids> and <N> more` where the count check names more tests than it lists, N being the number not listed. The apparatus oracle probe prints `* ORACLE: <n> check methods ran, <n> expectations made`, one line, for the sweep to record.
+
+### 2.5 How the framework is proven, and what a desk program cannot prove
+
+Each promise has a program in `apparatus/` with an `.expect` for the build that fails on purpose and one for its control twin (`tools/run_apparatus.sh` runs them on the board; the arbiter cannot run them from the container).
+
+| Program | Builds | What it proves |
+|---|---|---|
+| `RT_apparatus_scoring` | default, `CONTROL` | every `evaluate*()` passes and fails exactly when it should, with failing inputs that differ in every byte and both ends of the long; range edges one step past |
+| `RT_apparatus_expect` | default and six `-D` builds (`CONTROL`, `EXTRA_RECORD`, `SHORT_RECORD`, `ALL_NOT_RUN`, `ZERO_TESTS`, `UNDECLARED`) | the declared test count, fixed checks and NOT RUN list hold a run to them |
+| `RT_apparatus_helpers` | default, `CONTROL`, `EMPTY_MATCH`, `EARLY_SUB` | the seeded pattern's claims, the byte, word, fill, verify and nonce helpers and their empty ranges, `safeTestRegionStart()`, the card table, the scratch region, note formatting and a line cut inside a final `%s`, `launchedOn()`, a left-running cog; an empty-range buffer match fails; a sub-check made before any test is reported |
+| `RT_apparatus_observer` | default, `CONTROL`, `SUITE_DIES`, `LATE_WIPE`, `FOREIGN`, `LAUNCH_FAIL`, `SUITE_GUARD` | a suite cog that dies, a worker wiped in the last tick window, a broken worker byte guard, every helper-stack array named, a failed launch, a broken suite guard, abandoned sub-checks, `reportWorkerStacks()`, and a score from a cog that may not score |
+| `RT_apparatus_tracking` | default, `CONTROL`, `PAST_MAP` | 520 tests (past the identity map), NOT RUN tests past it, more unscored tests than the count check lists, and a double score past the map |
+| `RT_apparatus_oracle` | `RT_ORACLE_DROP_GROUP`, `CONTROL` | the file-map oracle's self-check fails when a check group is left out of its sequence |
+
+A program built with `-D CONTROL` must pass; its default build, with no symbol, fails on purpose in the scoring, expect, helpers, observer and tracking programs (the oracle probe's failing build is the one with `RT_ORACLE_DROP_GROUP`); the numbers in the helpers, observer and tracking `.expect` files were worked out from the code, not read from a transcript, and the first bench run confirms or corrects them as a declaration is corrected.
+
+What a desk program does not prove, and why:
+
+- **A suite stack that fills to its size.** The check is one comparison of the watermark with the size. Making it fire needs the cog to fill its own live stack, which overwrites the frames it is running on.
+- **The expectations inside a check group of the file-map oracle.** The oracle states how many check methods and expectations it ran and fails when a whole check method is missing; it does not pin the number of expectations, because that number can only be read from a transcript. A single expectation dropped from inside a method still reads clean until the number is pinned.
+- **Cog 0's own stack.** The observer runs on the top-level program's stack, which the compiler places; no size and no overflow check are documented for it (P2 Knowledge Base, application note P2AN006, *top_level_stack*). The sentinel technique needs a buffer of known size with a sentinel long abutting its end, and this stack has neither, so it is not watched.
+- **The first-nonce race.** The nonce is taken by the cog that opens the run's first test, before any helper cog can exist, so there is no second caller to race; the capture cannot be driven to fail from a program.
+- **The host paths** (the silence stop, truncation, split markers, a pnut exit 0 without `END_SESSION`) are the runners' and are proven by `tools/check_runner_verdicts.sh`.
 
 ---
 

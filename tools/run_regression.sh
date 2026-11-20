@@ -26,9 +26,10 @@
 # ---------------
 # A suite that hangs is classified, not just timed out: run_test.sh (or the observer on
 # cog 0, for the two kinds it can see) writes one "HANG SIGNATURE:" line into the suite's
-# log -- A channel-dead, B suite-silent, C worker-wiped -- and this runner carries it into
-# the suite's reason and into a HANG SIGNATURES block at the end. In a memory-watch build
-# the suite cog writes a fourth, D observer-frozen, when the witness cog found cog 0 frozen.
+# log -- A channel-dead, B suite-silent, C worker-wiped, E suite-cog-dead, S silence-stop -- and this runner
+# carries it into the suite's reason and into a HANG SIGNATURES block at the end. In a
+# memory-watch build the suite cog writes another, D observer-frozen, when the witness cog
+# found cog 0 frozen.
 #
 # SCORING: SILENCE IS NOT SUCCESS
 # -------------------------------
@@ -74,9 +75,13 @@
 # failing suite is RECORDED and the run CONTINUES. Two mechanisms make that safe:
 #
 #   1. Infrastructure failures are retried, not counted as test failures. A
-#      run_test.sh exit 2 (serial download / checksum glitch — a known USB
-#      transient) is retried once. If it fails twice it is
-#      reported as INFRA, kept distinct from a real test failure.
+#      run_test.sh exit 2 whose binary never reached the P2 (a serial download /
+#      checksum glitch — a known USB transient: no log, or a download that never
+#      completed) is retried once. If it fails twice it is reported as INFRA, kept
+#      distinct from a real test failure, with its cause and the log of the first
+#      attempt, which the retry does not replace. A partial run (it downloaded and
+#      started, and stopped short of END_SESSION) is NOT retried: a green retry
+#      would hide the death, so it is a failure with its cause.
 #   2. After a failing suite that is listed in REFORMAT_AFTER, the card is returned
 #      to a clean FAT32 baseline before the next suite.
 #
@@ -334,7 +339,8 @@ while [[ $# -gt 0 ]]; do
             echo "                     number, 1 or more); printed in the run header. The reformat,"
             echo "                     identify, audit and fsck vehicles keep their own timeouts."
             echo "                     Above 1 the suites are built with -D RT_SUITE_TIMEOUT_SCALED, which"
-            echo "                     lifts the suite cog's own 600 s observer budget to 24 hours."
+            echo "                     lifts the suite cog's own observer budget (SUITE_TIMEOUT_MS in"
+            echo "                     isp_rt_utilities, 900 s) to 24 hours."
             echo "  --only <names>     Run only these suites, in roster order, with the usual reformat"
             echo "                     and audit around each. Names are the suite names without SD_RT_"
             echo "                     and _tests (seek,file_ops); an unknown name is refused with the"
@@ -375,11 +381,14 @@ while [[ $# -gt 0 ]]; do
             echo "                     A layer run is a subset: it does not certify."
             echo ""
             echo "A suite that hangs is CLASSIFIED in its log and in the summary, on the line"
-            echo "\"HANG SIGNATURE: <A|B|C|D> ...\":"
+            echo "\"HANG SIGNATURE: <A|B|C|D|E|S> ...\":"
             echo "  A channel-dead     the observer's own ticks stopped too (debug channel died)"
             echo "  B suite-silent     the suite cog stopped moving while the observer ticked"
             echo "  C worker-wiped     the worker was seen running, then its state read never-ran"
             echo "  D observer-frozen  memory-watch builds: the witness found cog 0 frozen, stopped it"
+            echo "  E suite-cog-dead   the observer found the suite cog gone without its done flag"
+            echo "  S silence-stop     the silence watchdog stopped the run: the log grew by no byte"
+            echo "                     for the whole silence budget (ticks=none: a blind run)"
             echo ""
             echo "The card is treated as SCRATCH on hardware runs: a clean FAT32 baseline is"
             echo "established before the first suite and the card is reformatted around the"
@@ -448,7 +457,7 @@ if [[ "$MEM_WATCH" == "true" ]]; then
     STACK_FLAG="$STACK_FLAG -D RT_MEM_WATCH"
     STACK_DEFINE_FLAG="$STACK_DEFINE_FLAG -D RT_MEM_WATCH"
 fi
-# --timeout-scale above 1 stretches the harness timeouts, so the suite cog's own 600 s observer
+# --timeout-scale above 1 stretches the harness timeouts, so the suite cog's own 900 s observer
 # budget (isp_rt_utilities SUITE_TIMEOUT_MS) must not end a healthy suite first: the symbol lifts
 # it to 24 hours and leaves the scaled harness timeout as the guard. Suites only, as above.
 if [[ "$TIMEOUT_SCALE" -gt 1 ]]; then
@@ -929,7 +938,7 @@ SUITES+=(
     # on the 64 GB card at 64 sectors per cluster, and 200 to 230 s on the 8 GB card at 8. 540 s is
     # kept: it is about 2.3 times the top of the 8 GB estimate and 4.5 times the 64 GB one. At 1
     # sector per cluster (--format-spc 1) each open and each scan is about 109 s, so the whole run
-    # is estimated at 930 to 1,030 s: past the suite observer's own 600 s limit, and past 540 s, so
+    # is estimated at 930 to 1,030 s: past the suite observer's own 900 s limit, and past 540 s, so
     # that arm runs with --timeout-scale 2, which multiplies this roster timeout. The suite prints
     # each cap open's elapsed time ("CAP case").
     "SD_RT_file_write_tests.spin2:540"
@@ -971,7 +980,7 @@ SUITES+=(
     # mount, at up to 1.5 s each: 60 s. A CRC snapshot of the reserved area, both FATs' first
     # sectors and the root, read twice in each of about 40 label tests (about 260 raw reads each at
     # 64 sectors per cluster), the root fill and its write-back, and three idle waits: 30 s. About
-    # 170 s in all on the 64 GB card; 360 s is twice that, below the suite observer's 600 s limit.
+    # 170 s in all on the 64 GB card; 360 s is twice that, below the suite observer's 900 s limit.
     "SD_RT_volume_tests.spin2:360"
     "SD_RT_subdir_ops_tests.spin2:120"
 )
@@ -1111,6 +1120,11 @@ _suite_layer() {   # _suite_layer <suite basename> -> L0..L4, or empty when outs
     esac
 }
 
+# The whole roster's size and the option that narrowed it, kept for the result line: a verdict
+# over a subset must name the subset, and cannot say ALL.
+ROSTER_SUITES=$TOTAL_SUITES
+SELECTION_NOTE=""
+
 if [[ -n "$LAYER_SEL" ]]; then
     for _l in ${LAYER_SEL//,/ }; do
         case "$_l" in
@@ -1143,6 +1157,7 @@ if [[ -n "$LAYER_SEL" ]]; then
     fi
     SUITES=("${_SELECTED[@]}")
     TOTAL_SUITES=${#SUITES[@]}
+    SELECTION_NOTE="--layer ${LAYER_SEL}: ${TOTAL_SUITES} suite(s) of the layer selection"
 fi
 
 # --- --only: run exactly the named suites ------------------------------------------
@@ -1182,6 +1197,7 @@ if [[ -n "$ONLY_SEL" ]]; then
     done
     SUITES=("${_SELECTED[@]}")
     TOTAL_SUITES=${#SUITES[@]}
+    SELECTION_NOTE="--only ${ONLY_SEL}: ${TOTAL_SUITES} suite(s) named"
 fi
 
 # --- Resolve --from to a starting index ---
@@ -1231,6 +1247,18 @@ fi
 # Without it, "was this measured bare or with --clean-each?" is unanswerable after the
 # fact, and two runs that are NOT comparable look identical in the log.
 echo "  Invocation:  ./$(basename "$0")${REGRESSION_ARGV:+ }${REGRESSION_ARGV}"
+if [[ -n "$SELECTION_NOTE" ]]; then
+    echo "  Selection:   ${SELECTION_NOTE} (of ${ROSTER_SUITES} in the roster) -- a subset, not a certification"
+fi
+
+# THE FRAMEWORK THIS SWEEP IS JUDGED BY, and whether a green apparatus run is recorded for it
+# (rv_framework_digest and rv_apparatus_status in lib_verdict.sh say why a digest and not a git
+# revision, and why a missing proof is reported and not refused). The final verdict repeats it.
+FRAMEWORK_DIGEST="$(rv_framework_digest "$PROJECT_ROOT")"
+rv_apparatus_status "$LOG_DIR/apparatus_green.txt" "$FRAMEWORK_DIGEST"
+APPARATUS_STATE="$RV_APP_STATE"
+APPARATUS_NOTE="$RV_APP_NOTE"
+echo "  Framework:   digest ${FRAMEWORK_DIGEST} -- ${APPARATUS_NOTE}"
 
 # CARD-ISOLATION MODE -- stated OUTRIGHT, not left to be inferred from the invocation.
 # The invocation line above answers "was this run bare or with --clean-each?" only while
@@ -1789,6 +1817,7 @@ declare -a RESULT_STATE=()   # ok | fail | infra
 declare -a RESULT_REASON=()  # "" | no-summary | count-mismatch | card audit: ...
 declare -a RESULT_STACK=()   # worker cog: "<used>/<size>" | "n/a" | "-" -- EVERY sweep
 declare -a RESULT_SUITE_STACK=()  # suite cog: "<used>/<size>" | "-" -- EVERY sweep
+declare -a RESULT_MD5=()     # the md5 of the binary each suite ran from, as its log records it | unrecorded
 SUITE_STACK_MAX=0
 SUITE_STACK_MAX_SUITE=""
 SUITE_STACK_MAX_SIZE=0
@@ -1805,6 +1834,7 @@ declare -a INFRA_SUITES=()
 declare -a AUDIT_FAILED_SUITES=()   # suites whose own tests may have passed, but the card audit after them did not
 declare -a HANG_LINES=()            # "<suite>: <HANG SIGNATURE payload>" for every suite that hung
 declare -a NOT_RUN_LINES=()         # "<suite>: <n> not run (test #...)" for every suite that marked tests NOT RUN
+declare -a UNDECLARED_LINES=()      # "<suite>: declares no expected counts" for every suite that declared none
 declare -a PLANTED_REFORMATS=()     # "<suite> (<why>)" for every reformat forced by a hung suite that plants damage
 # Suites that RAN and produced a result while pnut-term-ts exited non-zero. Not failures,
 # not infra -- reported separately so a flaky terminal is visible without contaminating
@@ -1923,15 +1953,28 @@ for i in "${!SUITES[@]}"; do
     # before believing it. Exit 3 (timeout) is NOT retried: a hang can be a real
     # driver defect and must not be papered over.
     RETRIED=false
+    FIRST_ATTEMPT_LOG=""
+    FIRST_ATTEMPT_CAUSE=""
     set +e
     ./run_test.sh "../src/regression-tests/$FILE" -t "$TIMEOUT" $EXTERNAL_FLAG $STACK_FLAG > /dev/null 2>&1
     RUN_EXIT=$?
     # Only a genuine no-show is worth a retry. Exit 4 or 5 means it ran; re-running it would
     # spend a minute of hardware time re-proving something already in the log.
+    #
+    # The first attempt's log is kept and named: a partial run left evidence (how far it got,
+    # what it printed), and the retry's log would otherwise be the only one the row points at.
+    #
+    # Only a run that never downloaded is retried (no log, or a download that never completed). A
+    # partial run -- it downloaded, started, and stopped short of END_SESSION -- is a result: a green
+    # retry would hide the death, so it is scored as a failure with its cause and run once.
     if [[ $RUN_EXIT -eq 2 ]]; then
-        RETRIED=true
-        ./run_test.sh "../src/regression-tests/$FILE" -t "$TIMEOUT" $EXTERNAL_FLAG $STACK_FLAG > /dev/null 2>&1
-        RUN_EXIT=$?
+        FIRST_ATTEMPT_LOG=$(comm -13 <(echo "$_PRE_LOGS") <(ls "$LOG_DIR/${BASENAME}_"*.log 2>/dev/null | sort) | grep -v '^$' | tail -1)
+        FIRST_ATTEMPT_CAUSE="$(rv_exit2_cause "$FIRST_ATTEMPT_LOG")"
+        if [[ "$FIRST_ATTEMPT_CAUSE" != "partial-run" ]]; then
+            RETRIED=true
+            ./run_test.sh "../src/regression-tests/$FILE" -t "$TIMEOUT" $EXTERNAL_FLAG $STACK_FLAG > /dev/null 2>&1
+            RUN_EXIT=$?
+        fi
     fi
     set -e
 
@@ -1963,8 +2006,14 @@ for i in "${!SUITES[@]}"; do
     if [[ -n "$RR_NOT_RUN_LINE" ]]; then
         NOT_RUN_LINES+=("$RR_NOT_RUN_LINE")
     fi
+    if [[ -n "$RR_UNDECLARED_LINE" ]]; then
+        UNDECLARED_LINES+=("$RR_UNDECLARED_LINE")
+    fi
     # Kept apart from the row's reason, which an audit below may extend.
     SUITE_NOT_RUN_NOTE="${RR_NOT_RUN_NOTE:+  [$RR_NOT_RUN_NOTE]}"
+    if [[ -n "$RR_UNDECLARED_LINE" ]]; then
+        SUITE_NOT_RUN_NOTE="${SUITE_NOT_RUN_NOTE}  [undeclared]"
+    fi
     # A hang or a timeout in a suite that plants damage: the damage is still on the card.
     PLANTED_HANG=false
     if _in_list "$BASENAME" "${PLANTS_DAMAGE[@]}" && [[ -n "$HANG_SIG" || "$RUN_EXIT" -eq 3 ]]; then
@@ -2059,14 +2108,17 @@ for i in "${!SUITES[@]}"; do
     TOTAL_TIME=$((TOTAL_TIME + ELAPSED))
 
     RETRY_NOTE=""
-    [[ "$RETRIED" == true ]] && RETRY_NOTE="  (retried)"
+    if [[ "$RETRIED" == true ]]; then
+        RETRY_NOTE="  (retried; first attempt exit 2, ${FIRST_ATTEMPT_CAUSE}${FIRST_ATTEMPT_LOG:+, log ${FIRST_ATTEMPT_LOG}})"
+    fi
+    RESULT_MD5+=("${RR_BINARY_MD5:-unrecorded}")
 
     # Print progress line
     case "$SUITE_STATE" in
         infra)
-            printf "  ${YELLOW}[%2d/%d] %-38s   INFRA — suite did not execute  [%3ds]${NC}\n" \
-                "$SUITE_NUM" "$TOTAL_SUITES" "$BASENAME" "$ELAPSED"
-            INFRA_SUITES+=("$BASENAME")
+            printf "  ${YELLOW}[%2d/%d] %-38s   INFRA — suite did not execute (%s)  [%3ds]%s${NC}\n" \
+                "$SUITE_NUM" "$TOTAL_SUITES" "$BASENAME" "${RR_INFRA_CAUSE:-unknown}" "$ELAPSED" "$RETRY_NOTE"
+            INFRA_SUITES+=("$BASENAME — ${RR_INFRA_CAUSE:-unknown}${LATEST_LOG:+, log ${LATEST_LOG}}${FIRST_ATTEMPT_LOG:+, first attempt log ${FIRST_ATTEMPT_LOG}}")
             ;;
         fail)
             printf "  ${RED}[%2d/%d] %-38s %4d pass, %3d fail  [%3ds]%s%s%s${NC}\n" \
@@ -2248,6 +2300,20 @@ if [[ ${#RESULT_NAMES[@]} -gt 0 ]]; then
         echo ""
         echo -e "  ${YELLOW}No watermark lines captured — no suite reached its totals line.${NC}"
     fi
+    echo ""
+fi
+
+# --- Binaries -------------------------------------------------------------------
+# The md5 of the image each suite was downloaded from, as run_test.sh recorded it in that suite's
+# own log: the transcript can then say which binary produced a result, and two sweeps can be
+# told apart by the builds they ran, not only by the tree they were started on.
+if [[ ${#RESULT_NAMES[@]} -gt 0 ]]; then
+    echo -e "${BOLD}  Binaries (md5 of the image downloaded; \"unrecorded\" = the log carries none)${NC}"
+    for j in "${!RESULT_NAMES[@]}"; do
+        IDX=$((START_INDEX + j + 1))
+        printf "  %2d  %-38s %s\n" "$IDX" "${RESULT_NAMES[$j]}" "${RESULT_MD5[$j]:-unrecorded}"
+    done
+    echo -e "  Framework digest: ${FRAMEWORK_DIGEST} (${APPARATUS_STATE}: ${APPARATUS_NOTE})"
     echo ""
 fi
 

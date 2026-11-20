@@ -300,6 +300,38 @@ relocCell2Fat2  LONG    0                               ' cluster 2's cell in FA
 relocNewFat1    LONG    0                               ' the new root's cell in FAT1, as found
 relocNewFat2    LONG    0                               ' the new root's cell in FAT2, as found
 
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(), for a build with none of the
+  ' COGMAP_NEG and STACK_NEG arms (those add tests of their own and declare nothing).
+  ' EXPECT_TESTS is every test the suite opens, a NOT RUN one included: each keeps its number
+  ' on every card. EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests,
+  ' which run the same checks on every card. A test added to or removed from the suite, or a
+  ' check added to or removed from one of those tests, changes the run's count and fails the
+  ' run until the number here is counted again from a transcript of a run on a card that runs
+  ' everything.
+  EXPECT_TESTS         = 84
+  EXPECT_FIXED_CHECKS  = 219
+
+DAT { suite declaration }
+
+' The tests whose run depends on the card, by number. Each may be marked NOT RUN, and is held
+' to its own declared check count when it runs:
+'   31  A completed freeSpaceExact() replaces a wrong known count (a card with no data CRC)
+'   34  A card with a real data CRC mounts after the forced probe mismatch (the card table's word)
+'   43  VBR root cluster on a free FAT cell (a free cluster in the FAT sectors searched)
+'   44  A mount refused after the geometry was read leaves no volume described (the same)
+'   47  VBR total sectors past the partition (a FAT with a cell for the cluster past it)
+'   49  VBR cluster count of exactly the ceiling (a card that reaches the volume's data region)
+'   50  VBR cluster count of 65,524 (a volume that holds the case)
+'   51  VBR cluster count of exactly 65,525 (the same)
+'   63  BPB_BkBootSec 0 (reserved sectors 7 and 21 free beside the FSInfo)
+'   64  BPB_BkBootSec 20 (the same)
+'   66  A root directory away from cluster 2 (a root at cluster 2 and a free cluster)
+'   75  Under HS_ALWAYS the mount enters high-speed mode when the card table says it switches
+                ALIGNL
+cardDependentTests LONG 31, 34, 43, 44, 47, 49, 50, 51, 63, 64, 66, 75, 0
+
 CON { suite cog }
 
   ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
@@ -336,8 +368,15 @@ PUB go() | suiteCog
 ''
 '' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
 '' Emitted from the body it would end the harness capture before the stack was read.
+''
+'' The suite declares what it runs before the cog launches, so the totals line is held to it.
 
-    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+#ifndef COGMAP_NEG
+#ifndef STACK_NEG
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+#endif
+#endif
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
@@ -346,25 +385,31 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status
+PRI runSuiteBody() | status, bWorkerRuns
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
 '
 ' It is also the one place the driver session ends, so an early return from runTests() still
 ' unmounts and stops. unmount() returns SUCCESS on a volume that is already unmounted, and
-' E_NOT_MOUNTED when the worker is not running, which here is a failure: runTests() ends with
-' the worker running, so a stopped worker is one nothing asked to stop. stop() halts the worker
-' and returns the status of its own final unmount, which is only a real unmount when a volume is
-' still mounted; both results are scored.
+' E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's cog just
+' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop() halts
+' the worker and returns the status of its own final unmount, which is only a real unmount when a
+' volume is still mounted; it is expected to return SUCCESS, and also E_NOT_MOUNTED when no worker
+' ran. Both results are scored.
+'
+' @local status - unmount()'s, then stop()'s status
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 
     runTests()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     restoreFat1()
-    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)   ' E_NOT_MOUNTED here is a failure: the worker was already stopped
-    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 

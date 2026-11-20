@@ -19,20 +19,26 @@
 # socket; the filemap probe writes three free clusters, three FAT cells per FAT and one root
 # sector, and puts the cells and the sector back.
 #
-# Usage:  ./run_apparatus.sh [--list | --compile-only] [--only NAME]... [--external]
+# Usage:  ./run_apparatus.sh [--list | --build-only] [--only NAME]... [--external]
 #   --list          print the command for every run and run nothing (no hardware is touched)
-#   --compile-only  compile every build it would run, each source with its -D set, with the
-#                   compile command run_test.sh builds (see compile_build below), and run and
-#                   download nothing (no hardware is touched). Each command is echoed first
+#   --build-only    build every run it would make, each source with its -D set, by run_test.sh's own
+#                   --build-only (the one compile command, so nothing here can drift from it), and
+#                   run and download nothing (no hardware is touched). Each command is echoed first.
+#                   --compile-only is the same flag under its earlier name
 #   --only          run only the .expect named NAME (its file name without .expect); repeatable
 #   --external      pass --external to run_test.sh (the external SD header)
 #   --usb-dump      pass -u to run_test.sh: pnut-term-ts also dumps the raw USB bytes, below its
 #                   text decoding, so a run that emits non-text bytes keeps them exactly
 # Each run's run_test.sh console is kept in logs/run_apparatus_<timestamp>/<NAME>.console.
-# Exit: 0 every run matched its .expect and no twin is missing (--compile-only: every build
-#       compiled and no twin is missing); 1 a mismatch, a missing .expect or (--compile-only) a
+# Exit: 0 every run matched its .expect and no twin is missing (--build-only: every build
+#       compiled and no twin is missing); 1 a mismatch, a missing .expect or (--build-only) a
 #       build that did not compile; 2 cannot run (not in tools/, no lib_verdict.sh, no .expect
 #       files).
+#
+# THE FRAMEWORK'S PROOF. A full run (no --only, not --list, not --build-only) records its outcome in
+# logs/apparatus_green.txt against the digest of the framework's files (rv_framework_digest in
+# lib_verdict.sh): green when every run matched, red otherwise. run_regression.sh reads that record
+# and says in its result line when the framework it ran on has no green run behind it.
 #
 # Kept bash 3.2 clean for macOS, as lib_verdict.sh is.
 
@@ -59,77 +65,42 @@ ONLY=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --list)         LIST_ONLY=true; shift ;;
-        --compile-only) COMPILE_ONLY=true; shift ;;
+        --build-only|--compile-only) COMPILE_ONLY=true; shift ;;
         --only)
             if [[ -z "${2:-}" ]]; then echo "run_apparatus: --only needs a name" >&2; exit 2; fi
             ONLY+=("$2"); shift 2 ;;
         --external)     EXTERNAL=true; shift ;;
         --usb-dump)     USB_DUMP=true; shift ;;
-        -h|--help)      sed -n '2,37p' "$0"; exit 0 ;;
+        -h|--help)      sed -n '2,43p' "$0"; exit 0 ;;
         *)              echo "run_apparatus: unknown option: $1" >&2; exit 2 ;;
     esac
 done
 if [[ "$LIST_ONLY" == true && "$COMPILE_ONLY" == true ]]; then
-    echo "run_apparatus: --list and --compile-only are exclusive" >&2
+    echo "run_apparatus: --list and --build-only are exclusive" >&2
     exit 2
 fi
 
-# --- THE COMPILE STEP, AS run_test.sh BUILDS IT (--compile-only) ---
-# run_test.sh has no compile-only mode, so its compile command is rebuilt here from the same
-# parts, in the same order: it cds to the source's directory, and runs
-#     pnut-ts -d <cache flags> <pin define> <stack define> <-D defines> -I <src> -I <src/UTILS>
-#             -I <src/DEMO> -I <src/regression-tests> <basename>.spin2
-# with each -I relative to that directory (pnut-ts takes no absolute -I), and the cache flags
-# chosen from the installed compiler's version: below v1.55.5 --cache-verify, otherwise --cache,
-# and none under USE_CACHE=0; CACHE_VERIFY=0 or 1 forces the choice, as there. run_apparatus never
-# passes --stack-report, so the stack define is always empty. A change to run_test.sh's
-# COMPILE_CMD must be made here too, or this mode certifies a build the bench does not run.
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-CA_CACHE_FLAGS=""
-if [[ "$COMPILE_ONLY" == true ]]; then
-    _ca_version="$(pnut-ts --version 2>&1 | head -1)"
-    echo "run_apparatus: compiler ${_ca_version:-UNKNOWN -- pnut-ts did not report a version}"
-    _ca_num=""
-    if [[ "$_ca_version" =~ v?([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
-        _ca_num=$(( BASH_REMATCH[1] * 1000000 + BASH_REMATCH[2] * 1000 + BASH_REMATCH[3] ))
-    fi
-    _ca_verify=${CACHE_VERIFY:-auto}
-    if [[ "$_ca_verify" == "auto" ]]; then
-        if [[ -n "$_ca_num" && "$_ca_num" -ge 1055005 ]]; then _ca_verify=0; else _ca_verify=1; fi
-    fi
-    if [[ "$_ca_verify" == "1" ]]; then
-        CA_CACHE_FLAGS="--cache-verify --cache-dir $PROJECT_ROOT/.pnut-cache"
-    elif [[ "${USE_CACHE:-}" == "0" ]]; then
-        CA_CACHE_FLAGS=""
-    else
-        CA_CACHE_FLAGS="--cache --cache-dir $PROJECT_ROOT/.pnut-cache"
-    fi
-fi
 
-_ca_relpath() {   # _ca_relpath <target> <from> -- as run_test.sh's _relpath
-    python3 -c 'import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$1" "$2"
-}
-
-# compile_build <source, relative to tools/> <defines> -- echoes the command, then compiles.
-# Returns 0 when pnut-ts exits 0 and the .bin exists, 1 otherwise; prints the compiler's
-# output only on a failure.
+# compile_build <source, relative to tools/> <defines> -- echoes the command, then builds the source
+# with run_test.sh --build-only: the compile command, the include paths and the cache choice are
+# run_test.sh's own, and nothing is downloaded. Returns 0 when it exits 0, 1 otherwise; prints the
+# build's output only on a failure, and on success the one BUILD-ONLY line (path and md5).
 compile_build() {
-    local src="$1" defines="$2" dir base d flags pin="" out rc
-    dir="$(cd "$(dirname "$src")" && pwd)"
-    base="$(basename "$src" .spin2)"
-    flags=""
-    for d in $defines; do
-        flags="$flags -D $d"
+    local d out rc
+    local -a bcmd=(./run_test.sh "$1" --build-only)
+    for d in $2; do
+        bcmd+=(-D "$d")
     done
-    [[ "$EXTERNAL" == true ]] && pin="-D SD_PINS_EXTERNAL"
-    local ccmd="pnut-ts -d $CA_CACHE_FLAGS $pin $flags -I $(_ca_relpath "$PROJECT_ROOT/src" "$dir")/ -I $(_ca_relpath "$PROJECT_ROOT/src/UTILS" "$dir")/ -I $(_ca_relpath "$PROJECT_ROOT/src/DEMO" "$dir")/ -I $(_ca_relpath "$PROJECT_ROOT/src/regression-tests" "$dir")/ $base.spin2"
-    echo "+ (cd $dir && $ccmd)"
-    out="$(cd "$dir" && $ccmd 2>&1)"
+    [[ "$EXTERNAL" == true ]] && bcmd+=(--external)
+    echo "+ ${bcmd[*]}"
+    out="$("${bcmd[@]}" </dev/null 2>&1)"
     rc=$?
-    if [[ $rc -ne 0 || ! -f "$dir/$base.bin" ]]; then
+    if [[ $rc -ne 0 ]]; then
         printf '%s\n' "$out" | sed 's/^/    /'
         return 1
     fi
+    printf '%s\n' "$out" | sed -n 's/^BUILD-ONLY: /    BUILD-ONLY: /p'
     return 0
 }
 
@@ -155,6 +126,9 @@ if [[ "$LIST_ONLY" == false && "$COMPILE_ONLY" == false ]]; then
 fi
 
 TOTAL=0; MATCHED=0; FAILED=0; COMPILED=0
+# The framework revision the runs below are made on, taken before the first of them: an edit made
+# while they run must not be recorded as proven.
+FRAMEWORK_DIGEST="$(rv_framework_digest "$PROJECT_ROOT")"
 
 # Every probe source must have both builds stated.
 for src in "$APP_REL"/RT_apparatus_*.spin2; do
@@ -221,7 +195,7 @@ for exp in "$APP_REL"/*.expect; do
 done
 
 if [[ "$COMPILE_ONLY" == true ]]; then
-    echo "run_apparatus: --compile-only: $TOTAL build(s), $COMPILED compiled, $FAILED failed; nothing downloaded"
+    echo "run_apparatus: --build-only: $TOTAL build(s), $COMPILED compiled, $FAILED failed; nothing downloaded"
     [[ $FAILED -eq 0 && $COMPILED -eq $TOTAL ]] && exit 0
     exit 1
 fi
@@ -231,5 +205,19 @@ if [[ "$LIST_ONLY" == true ]]; then
     exit 1
 fi
 echo "run_apparatus: $TOTAL run(s), $MATCHED matched, $FAILED failed; consoles in $OUT_DIR"
-[[ $FAILED -eq 0 && $MATCHED -eq $TOTAL ]] && exit 0
+RESULT=red
+[[ $FAILED -eq 0 && $MATCHED -eq $TOTAL ]] && RESULT=green
+# A full run (every .expect, none skipped by --only) is the framework's proof, or its refutation.
+if [[ ${#ONLY[@]} -eq 0 ]]; then
+    if [[ "$FRAMEWORK_DIGEST" == "unavailable" ]]; then
+        echo "run_apparatus: the framework digest could not be computed; no proof recorded"
+    else
+        mkdir -p "$SCRIPT_DIR/logs"
+        rv_apparatus_write_stamp "$SCRIPT_DIR/logs/apparatus_green.txt" "$FRAMEWORK_DIGEST" "$RESULT"
+        echo "run_apparatus: recorded $RESULT for framework digest $FRAMEWORK_DIGEST in logs/apparatus_green.txt"
+    fi
+else
+    echo "run_apparatus: --only: a partial run; no proof recorded"
+fi
+[[ "$RESULT" == green ]] && exit 0
 exit 1
