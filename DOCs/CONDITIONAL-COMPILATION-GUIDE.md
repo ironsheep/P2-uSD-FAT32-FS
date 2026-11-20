@@ -358,9 +358,15 @@ The project supports three Spin2 compilers. Each handles flag propagation differ
 
 | Compiler | Built-in Define | Flag Propagation |
 |----------|----------------|------------------|
-| **Spin Tools IDE** | `__SPINTOOLS__` | `#define` automatically propagates to child objects |
+| **Spin Tools IDE** (not verified for 1.8) | `__SPINTOOLS__` | `#define` is documented to propagate to child objects |
 | **flexspin** | `__FLEXSPIN__` | Requires both `#define` and `#pragma exportdef` |
 | **pnut-ts** | *(neither defined)* | Requires both `#define` and `#pragma exportdef` (case insensitive) |
+
+> **DRAFT for the 1.8 release notes (charter §7.5 step 10; rewrite when the sealed build is known):** v1.8.0 is
+> certified on hardware with pnut-ts. flexspin is compile-checked and not run on hardware. *(Holds only once the
+> flexspin compile check of §7.5 step 8 has run.)* Spin Tools is not verified for 1.8: it is an IDE and does not run
+> as a command-line compiler, so no scripted check covers it. Everything this guide says about Spin Tools is how the
+> IDE is documented to behave, not something this release exercised.
 
 All three compilers accept lowercase directives. The project uses lowercase throughout for consistency with standard preprocessor conventions.
 
@@ -368,7 +374,7 @@ All three compilers accept lowercase directives. The project uses lowercase thro
 
 The compilers differ in flag propagation semantics:
 
-- **Spin Tools** `#define` automatically exports to child objects. flexspin and pnut-ts require an explicit `#pragma exportdef` to propagate flags.
+- **Spin Tools** `#define` is documented to export to child objects automatically (not verified for 1.8). flexspin and pnut-ts require an explicit `#pragma exportdef` to propagate flags.
 - **flexspin** requires both `#define` (local) and `#pragma exportdef` (propagation).
 - **pnut-ts** directives are case insensitive. Only `#pragma exportdef` is needed (add `#define` if the flag is used locally).
 
@@ -393,7 +399,7 @@ Here is the three-branch pattern used throughout the project. This example enabl
 
 What each branch does:
 
-- **Spin Tools branch** (`__SPINTOOLS__`): Uses `#define` only. The IDE automatically propagates defines to child objects, so no explicit export is needed.
+- **Spin Tools branch** (`__SPINTOOLS__`): Uses `#define` only. The IDE is documented to propagate defines to child objects, so no explicit export is needed. This branch is not verified for 1.8.
 
 - **flexspin branch** (`__FLEXSPIN__`): Uses `#define` for the local definition plus `#pragma exportdef` to propagate to child objects. Both are required.
 
@@ -446,7 +452,7 @@ Note: `SD_INCLUDE_STACK_CHECK` is added separately in the pnut-ts branch because
 #endif
 ```
 
-The Spin Tools and flexspin branches are empty -- no optional features are enabled. The pnut-ts branch adds only the stack check diagnostic.
+The Spin Tools and flexspin branches are empty -- no optional features are enabled. The pnut-ts branch adds only the stack check diagnostic. The Spin Tools branch is not verified for 1.8.
 
 **No flags at all** (e.g., seek tests): Some test files omit the three-branch block entirely. They compile with the core-only driver, which is all they need.
 

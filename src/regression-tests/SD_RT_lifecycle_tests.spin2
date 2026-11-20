@@ -52,7 +52,24 @@
 
 CON
 
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
      _CLKFREQ        = 320_000_000
+#endif
 
      ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
      ' so a cog outside it neither prints nor takes the debug interrupt. This file's printing
@@ -79,10 +96,10 @@ CON
      SD_MISO = 18
      SD_SCK  = 21
 #else
-     SD_CS   = 60
-     SD_MOSI = 59
-     SD_MISO = 58
-     SD_SCK  = 61
+     SD_CS   = mon.SD_CS                        ' the Edge socket's pins belong to the bus monitor
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
 #endif
 
      ' The pin group the pin probes name, P32-P39, with either socket. The bench has never wired
@@ -101,8 +118,13 @@ CON
      ' SD_FEAT_* constants: bit 2 raw access, bit 3 the register reads, bit 5 the health getters,
      ' bit 8 the test hooks and bit 9 the stack check (the driver's CON: SD_FEAT_RAW = 1 << 2,
      ' SD_FEAT_REGISTERS = 1 << 3, SD_FEAT_HEALTH = 1 << 5, SD_FEAT_TEST_HOOKS = 1 << 8,
-     ' SD_FEAT_STACK_CHECK = 1 << 9)
+     ' SD_FEAT_STACK_CHECK = 1 << 9). A build with -D RT_USER_BUILD leaves the stack check out, so
+     ' bit 9 is clear there.
+#ifdef RT_USER_BUILD
+     EXPECTED_FEATURES        = %0001_0010_1100
+#else
      EXPECTED_FEATURES        = %0011_0010_1100
+#endif
 
      ' The hardware locks there are, and the cogs occupied so that none is free: every cog from
      ' the worker's to the last, while the observer (cog 0) and the suite (cog 1) run
@@ -205,7 +227,9 @@ CON
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_HEALTH
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
+#ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
 #endif
 
 OBJ
@@ -234,6 +258,28 @@ crcStopTitle    BYTE    "stop() of a raw session returns SUCCESS, not the refusa
 crcTakenTitle   BYTE    "stop() of a raw session whose card takes the CMD59(0) leaves commandCRCChecking() FALSE", 0
                 ALIGNL                                  ' the suite cog's stack, in the DAT block below, starts on a long boundary
 
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the suite
+  ' opens, a NOT RUN one included: each keeps its number on every card. EXPECT_FIXED_CHECKS is the
+  ' sub-checks of the tests not in cardDependentTests, which run the same checks on every card.
+  ' A test added to or removed from the suite, or a check added to or removed from one of those
+  ' tests, changes the run's count and fails the run until the number here is counted again. The
+  ' numbers are a count of this source, confirmed by the first transcript of a run on a card that
+  ' runs everything. Every build declares the same: the user build and the features expectation
+  ' change an expected value, not a test or a check.
+  EXPECT_TESTS         = 21
+  EXPECT_FIXED_CHECKS  = 131
+
+DAT { suite declaration }
+
+' The tests whose run depends on the card, by number. Each may be marked NOT RUN, and is held to
+' its own declared check count (3) when it runs:
+'   16  stop() whose CMD59(0) is refused (a card the table holds a command-CRC answer for, or one that takes CRC checking)
+'   17  stop() whose CMD59(0) the card takes (the same)
+                ALIGNL
+cardDependentTests LONG 16, 17, 0
+
 CON { suite cog }
 
   ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
@@ -258,27 +304,43 @@ PUB go() | suiteCog
 ''
 '' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
 
-    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status
+PRI runSuiteBody() | status, bWorkerRuns
 ' Runs on the launched cog. The done flag is set HERE so that an early return inside the body
-' still tells the observer the suite finished instead of leaving it to time out. runTests()
-' leaves a raw session running, so E_NOT_MOUNTED from the unmount is a failure: the worker had
-' stopped.
+' still tells the observer the suite finished instead of leaving it to time out.
+'
+' It is also the one place the driver session ends. runTests() leaves a raw session running,
+' and an early return can leave none. unmount() returns SUCCESS on a volume that is already
+' unmounted, and E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's
+' cog just before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does.
+' stop() halts the worker and returns the status of its own final unmount, which is only a real
+' unmount when a volume is still mounted; it is expected to return SUCCESS, and also E_NOT_MOUNTED
+' when no worker ran. Both results are scored.
+'
+' @local status - unmount()'s, then stop()'s status
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 
     runTests()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
-    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
-    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
@@ -317,7 +379,11 @@ PRI runTests() | vMajor, vMinor, vPatch, status
     sd.initCardOnly(FREE_CS, FREE_FAR, FREE_MISO, FREE_SCK)
     sd.null()
     utils.evaluateSubValue(sd.ERROR(), @"ERROR() after null()", sd.E_BAD_PIN_CONFIG)
+#ifdef RT_USER_BUILD
+    utils.evaluateSubValueHex(sd.compiledFeatures(), @"compiledFeatures(): RAW, REGISTERS, HEALTH and TEST_HOOKS, nothing else (the suite's literal)", EXPECTED_FEATURES)
+#else
     utils.evaluateSubValueHex(sd.compiledFeatures(), @"compiledFeatures(): RAW, REGISTERS, HEALTH, TEST_HOOKS and STACK_CHECK, nothing else (the suite's literal)", EXPECTED_FEATURES)
+#endif
     utils.evaluateSubValue(sd.ERROR(), @"ERROR() after compiledFeatures()", sd.E_BAD_PIN_CONFIG)
     utils.showSubTestResults()
 

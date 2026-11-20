@@ -22,6 +22,8 @@
 #               rv_compare_expect judges that log and exit against the probe keys in the same
 #               .expect (rt_exit totals bad_counts scored_nothing hang failed_tests not_run
 #               lines, as lib_verdict.sh defines them), and its result must be the stated compare.
+#   kind=cache  the cleaned-text cache: log= and log2= (equal size) are written in turn into one file
+#               with one modification time and scanned; first_markers= and second_markers= are the counts.
 #   kind=digest  what the framework digest covers: covers= lists paths ('|' separated) that
 #               a scratch tree is given; changing any one must change rv_framework_digest.
 #   kind=apparatus  the framework's proof (rv_apparatus_status): the log= file is the stamp
@@ -42,6 +44,10 @@
 #   handed to the sweep's row instead of run_test.sh's own, to show the sweep's reading apart.
 #   diff_has (kind=probe) is text the compare's disagreements must hold, to show it failed for the stated reason.
 #   nul_from=<char> turns every <char> of the fixture log into a NUL byte in the copy that is judged.
+#   undeclared_ok=1 (kind=log, kind=probe and kind=cache): a transcript recorded before suites declared their
+#   expectations; judged for its other behaviour, so it is scored with RV_UNDECLARED_FAILS=0. Every
+#   fixture without the key, and the shipped library, scores an undeclared suite as a failure. The
+#   key goes on exactly the fixtures that need it: the proof removes it and requires a failure.
 #
 # IT PROVES IT CAN FAIL, ON EVERY RUN. After a fixture matches, its primary expected value
 # (rt_exit, or final_exit) is flipped to a different code in a scratch copy of the .expect and
@@ -156,6 +162,7 @@ check_one() (
     case "$kind" in
         log)
             . "$LIB" || { echo "FAIL $name: cannot source $LIB"; exit 1; }
+            has_key "$exp" undeclared_ok && RV_UNDECLARED_FAILS=0
             local pnut tmp=""
             run_as_run_test
             want rt_exit "$RV_EXIT"
@@ -192,6 +199,7 @@ check_one() (
             ;;
         probe)
             . "$LIB" || { echo "FAIL $name: cannot source $LIB"; exit 1; }
+            has_key "$exp" undeclared_ok && RV_UNDECLARED_FAILS=0
             local pnut tmp="" compared
             run_as_run_test
             if rv_compare_expect "$tmp" "$exp" "$RV_EXIT"; then compared=match; else compared=mismatch; fi
@@ -261,6 +269,28 @@ check_one() (
                 esac
             fi
             summary="final verdict exit $rc"
+            ;;
+        cache)
+            # The cleaned-text cache: log= and log2= are written in turn into ONE file, in place (same
+            # inode), with the first's modification time put back, and scanned each time in this one
+            # process. The two must be of one size, or the case would not be the one it names.
+            . "$LIB" || { echo "FAIL $name: cannot source $LIB"; exit 1; }
+            has_key "$exp" undeclared_ok && RV_UNDECLARED_FAILS=0
+            local la lb same ref m1 m2
+            la="$(get_key "$exp" log)"; lb="$(get_key "$exp" log2)"
+            same="$WORK/$name.same.log"; ref="$WORK/$name.mtime"
+            if [[ "$(wc -c < "$FIXTURES/$la")" != "$(wc -c < "$FIXTURES/$lb")" ]]; then
+                echo "FAIL $name: $la and $lb are not of one size"; exit 1
+            fi
+            cp "$FIXTURES/$la" "$same"
+            : > "$ref"; touch -r "$same" "$ref"
+            rv_scan_markers "$same"; m1="$RV_ERR_COUNT"
+            cat "$FIXTURES/$lb" > "$same"
+            touch -r "$ref" "$same"
+            rv_scan_markers "$same"; m2="$RV_ERR_COUNT"
+            want first_markers "$m1"
+            want second_markers "$m2"
+            summary="one file, two logs of one size: markers $m1 then $m2"
             ;;
         digest)
             # What the framework digest covers: a scratch project tree holds each path of covers=
@@ -404,6 +434,19 @@ prove_one() {
         prove_probe "$exp"
         return $?
     fi
+    if [[ "$(get_key "$exp" kind)" == "cache" ]]; then
+        # The second scan's expected count is made the first's: a cache that answers the second
+        # scan from the first would then match, and the check must not.
+        mkdir -p "$WORK/flip"
+        copy="$WORK/flip/$name.expect"
+        plant_value "$exp" second_markers "$(get_key "$exp" first_markers)" "$copy"
+        if check_one "$copy" >/dev/null 2>&1; then
+            echo "second_markers equal to first NOT caught"
+            return 1
+        fi
+        echo "second scan differing from the first caught"
+        return 0
+    fi
     if [[ "$(get_key "$exp" kind)" == "digest" ]]; then
         # A path the digest cannot cover is added to covers=; the check must now fail.
         value="$(get_key "$exp" covers)" || { echo "no covers to extend"; return 1; }
@@ -474,6 +517,28 @@ prove_one() {
     return 0
 }
 
+# prove_undeclared_ok <expect file> -- the key's own proof: undeclared_ok=1 must be what lets the
+# fixture match, so a copy with the key removed must fail. Prints the result; 0 when it failed.
+prove_undeclared_ok() {
+    local exp="$1" name copy line
+    name="$(basename "$exp" .expect)"
+    mkdir -p "$WORK/flip"
+    copy="$WORK/flip/$name.nokey.expect"
+    : > "$copy"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in
+            "undeclared_ok="*) ;;
+            *)                 echo "$line" >> "$copy" ;;
+        esac
+    done < "$exp"
+    if check_one "$copy" >/dev/null 2>&1; then
+        echo "undeclared_ok removed NOT caught"
+        return 1
+    fi
+    echo "undeclared_ok removed caught"
+    return 0
+}
+
 echo "check_runner_verdicts: lib $LIB"
 echo "check_runner_verdicts: fixtures $FIXTURES"
 
@@ -485,7 +550,12 @@ for exp in "$FIXTURES"/*.expect; do
     if [[ $rc -eq 0 ]]; then
         MATCHED=$((MATCHED + 1))
         if [[ "$PROVE" == true ]]; then
-            if proof="$(prove_one "$exp")"; then
+            proof="$(prove_one "$exp")"; prc=$?
+            if [[ $prc -eq 0 ]] && has_key "$exp" undeclared_ok; then
+                kproof="$(prove_undeclared_ok "$exp")" || prc=1
+                proof="$proof; $kproof"
+            fi
+            if [[ $prc -eq 0 ]]; then
                 PROVEN=$((PROVEN + 1))
                 line="$line | can fail: $proof"
             else

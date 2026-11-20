@@ -33,8 +33,21 @@ CON
 '     its elseif, so it is not reached). See worker_stack_overrun_test() for why the overrun
 '     is exact.
 
-#ifdef SD_TEST_CLK_250
-     _CLKFREQ        = 250_000_000                ' clock-margin discriminator arm
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
 #else
      _CLKFREQ        = 320_000_000
 #endif
@@ -65,10 +78,10 @@ CON
      SD_MISO = 18
      SD_SCK  = 21
 #else
-     SD_CS   = 60
-     SD_MOSI = 59
-     SD_MISO = 58
-     SD_SCK  = 61
+     SD_CS   = mon.SD_CS
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
 #endif
      ' Multi-cog test configuration
      NUM_WORKER_COGS = 3             ' Number of concurrent test workers: one per helper cog, 3-5
@@ -126,7 +139,9 @@ CON
 ' Worker-cog stack measurement. SD_INCLUDE_ALL deliberately does NOT imply this,
 ' so a suite that does not name it reports -2 ("this build cannot answer") rather
 ' than a watermark. Every suite that drives the worker names it.
+#ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
 
 ' Bus health counters AND the last R1, so a failing open says what the bus was doing.
 ' Without these built, a failure such as test 8's (-3, -7, then a card that will not initialise)
@@ -246,6 +261,54 @@ lock_base       LONG    0                       ' free hardware locks with no se
 edge_release_flag LONG 0
 #endif
 
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
+  ' suite opens, a NOT RUN one included: three start() calls, the mount and the worker's cog
+  ' (1 to 5), the singleton group (6 to 8), the concurrent reads (9, 10), the stress test (11,
+  ' 12), the per-cog results (13) and the enumeration (14), the error slots (15, 16), the
+  ' two-cog mount (17), stop() under load (18), eleven arrival-queue tests (19 to 29), the
+  ' clean-up unmount (30) and the closing test (31). The -D MC_ARM_STACK_OVERRUN error arm
+  ' adds the two tests of its group after test 16, which moves the numbers after it by
+  ' ARM_SHIFT, and the failing test reportWorkerStacks() opens for the overrun it makes.
+  ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests: 4, 6, 4, 3,
+  ' 6, 6, 6, 2, 5, 4, 9, 4, 4, 5, 5, 6, 3 and the closing test's 2. A build with -D
+  ' RT_USER_BUILD has no worker queue block, so the two-cog mount and five arrival-queue tests are
+  ' NOT RUN there and are listed; the -D MC_ARM_WORKER_TIMEOUT arm adds two checks to test 16. The
+  ' numbers are a count of the source, to be confirmed by the first transcript of a run.
+#ifdef MC_ARM_STACK_OVERRUN
+  EXPECT_TESTS         = 34
+  ARM_SHIFT            = 2
+#else
+  EXPECT_TESTS         = 31
+  ARM_SHIFT            = 0
+#endif
+#ifdef RT_USER_BUILD
+  FIXED_STANDARD       = 54
+#else
+  FIXED_STANDARD       = 84
+#endif
+#ifdef MC_ARM_WORKER_TIMEOUT
+  FIXED_ARM            = 2
+#else
+  FIXED_ARM            = 0
+#endif
+  EXPECT_FIXED_CHECKS  = FIXED_STANDARD + FIXED_ARM
+
+DAT { suite declaration }
+
+' The tests whose run depends on the build, by number. None depends on the card; the build can
+' mark them NOT RUN. In a build with -D RT_USER_BUILD, which has no worker queue block:
+'   17  Two cogs mounting at once
+'   20 to 24  The arrival-queue tests that read the queue block (FIFO order, the ring, a cog that
+'             asks again, stop() with cogs queued, the answer order)
+                ALIGNL
+#ifdef RT_USER_BUILD
+cardDependentTests LONG 17 + ARM_SHIFT, 20 + ARM_SHIFT, 21 + ARM_SHIFT, 22 + ARM_SHIFT, 23 + ARM_SHIFT, 24 + ARM_SHIFT, 0
+#else
+cardDependentTests LONG 0
+#endif
+
 CON { suite cog }
 
   ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
@@ -277,11 +340,16 @@ PUB go() | suiteCog
 '' Emitted from the body it would end the harness capture before the stack was read.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     utils.prepWorkerStacks(@worker_stacks, NUM_WORKER_COGS, STACK_SIZE)
     prepActorStacks()
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
 
     utils.reportWorkerStacks(@worker_stacks, NUM_WORKER_COGS, STACK_SIZE)
     utils.reportWorkerStacks(@act_stacks, ACTOR_COUNT, ACTOR_STACK_LONGS)
@@ -289,23 +357,30 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status
+PRI runSuiteBody() | status, bWorkerRuns
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
 '
 ' It is also the one place the driver session ends, so an early return from runTests() still
 ' unmounts and stops. unmount() returns SUCCESS on a volume that is already unmounted, and
-' E_NOT_MOUNTED when the worker is not running, which is a failure here: runTests() leaves
-' the worker running. stop() halts the worker and returns the status of its own final
-' unmount, which is only a real unmount when a volume is still mounted; both results are scored.
+' E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's cog just
+' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop() halts
+' the worker and returns the status of its own final unmount, which is only a real unmount when a
+' volume is still mounted; it is expected to return SUCCESS, and also E_NOT_MOUNTED when no
+' worker ran. Both results are scored.
+'
+' @local status - unmount()'s, then stop()'s status
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 
     runTests()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
-    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)    ' E_NOT_MOUNTED here is a failure: the worker was already stopped
-    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
@@ -540,7 +615,8 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, single
     utils.startTestGroup(@"Per-Cog Results Under Contention")
     if utils.requireSetup(createResultFiles(), @"SETUP: create the per-worker files MCRES0-2.TXT")
         utils.startTest(@"Each cog's size, position and count are its own under contention")
-        utils.setCheckCountPerTest(NUM_WORKER_COGS * 2)
+        utils.setCheckCountPerTest(2)
+        utils.setCheckRecordCount(NUM_WORKER_COGS)
         launchGroup(5, NUM_WORKER_COGS)
         repeat idx from 0 to NUM_WORKER_COGS - 1
             showWorkerFailure(idx)
@@ -560,7 +636,8 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, single
     utils.startTestGroup(@"Concurrent Directory Enumeration")
     if utils.requireSetup(createEnumTree(), @"SETUP: create MCDIRA and MCDIRB with their files")
         utils.startTest(@"Each cog's listing returns only its own directory's entries")
-        utils.setCheckCountPerTest(ENUM_WORKERS * 2)
+        utils.setCheckCountPerTest(2)
+        utils.setCheckRecordCount(ENUM_WORKERS)
         launchGroup(6, ENUM_WORKERS)
         repeat idx from 0 to ENUM_WORKERS - 1
             showWorkerFailure(idx)
@@ -686,7 +763,9 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors, deadline, single
     ' again and reset the handle table under the open handle.
     utils.startTestGroup(@"Two Cogs Mount At Once")
     singleReads := mountReadCount()
-    if utils.requireSetup(singleReads > 0, @"SETUP: one cog's unmount, mount, open, read and close, its card reads counted")
+    if noQueue(@"Two cogs mounting at once mount the volume once, and the first cog's handle stays valid")
+        singleReads := 0                                    ' NOT RUN: the helper cog reads the worker's queue block
+    elseif utils.requireSetup(singleReads > 0, @"SETUP: one cog's unmount, mount, open, read and close, its card reads counted")
         utils.startTest(@"Two cogs mounting at once mount the volume once, and the first cog's handle stays valid")
         utils.setCheckCountPerTest(6)
         sd.unmount()
@@ -1066,7 +1145,7 @@ PRI worker_mount_race(worker_id) | deadline, pQueue, bSeen
 
     repeat until sync_barrier <> 0
 
-    pQueue := sd.workerQueue()
+    pQueue := queueBlock()
     deadline := GETMS() + 2000
     repeat until bSeen or GETMS() - deadline > 0
         bSeen := LONG[pQueue][3] == sd.CMD_MOUNT and LONG[pQueue][2] == utils.COG_SUITE
@@ -1579,19 +1658,24 @@ PRI runQueueTests() : bOk
     t42_TwoLocksOnly()
     ifnot endQueueTest()
         return false
-    t01_FifoOrder()
+    ifnot noQueue(@"Cogs are served in the order they queued: five callers released in descending id order are served so")
+        t01_FifoOrder()
     ifnot endQueueTest()
         return false
-    t17_RingKeepsEntries()
+    ifnot noQueue(@"The ring keeps every entry: ten FIFO rounds wrap it, and six callers queued at once are served in order")
+        t17_RingKeepsEntries()
     ifnot endQueueTest()
         return false
-    t10_RequestJoinsBack()
+    ifnot noQueue(@"A cog that asks again on its answer joins the back of the queue")
+        t10_RequestJoinsBack()
     ifnot endQueueTest()
         return false
-    t04_StopWithOthersQueued()
+    ifnot noQueue(@"stop() with cogs queued before and after it: those before are served, those after drained")
+        t04_StopWithOthersQueued()
     ifnot endQueueTest()
         return false
-    t04b_AnswerOrder()
+    ifnot noQueue(@"An answer is read only once complete: a drained cog reads E_NOT_MOUNTED, not its previous status")
+        t04b_AnswerOrder()
     ifnot endQueueTest()
         return false
     t09_StopRace()
@@ -1665,7 +1749,7 @@ PRI t17_RingKeepsEntries() | pass, bAnswered, bOrder, bWrap, pq, tail, idx, entr
             quit
 
     sd.testFlagsClear()
-    pq := sd.workerQueue()
+    pq := queueBlock()
     sd.testIdleHoldMs(300)                              ' wakes the sleeping worker; it takes the hold at its next pass, before its queue test
     bHeld := waitLong(sd.testFlagAddr(sd.TF_IDLE_HELD), 1, IDLE_HELD_WAIT_MS)       ' the worker is held in its idle loop: every append from here is queued, not served
     tail := LONG[pq][1]
@@ -1751,7 +1835,7 @@ PRI t04_StopWithOthersQueued() | pq, tail, stopResult, count, answers, logLength
 
     startActors(4)                                      ' 0: H0, 1: A, 2: B, 3: C
     sd.testFlagsClear()
-    pq := sd.workerQueue()
+    pq := queueBlock()
     post(0, ACT_HOLD, QUEUE_HOLD_MS)
     waitDone(0, WAIT_CALL_MS)
     waitServing(act_cog[0], sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
@@ -1794,7 +1878,7 @@ PRI t04b_AnswerOrder() | pq, tail, first, stopResult
 ' counter answered during the gap and reads its previous status.
 
     startActors(2)                                      ' 0: H0, 1: C
-    pq := sd.workerQueue()
+    pq := queueBlock()
     post(1, ACT_TELL, 0)
     waitDone(1, WAIT_CALL_MS)
     first := act_result[1]
@@ -1959,7 +2043,7 @@ PRI fifoRound() : bAnswered, bOrder | idx, tail, pq, entryCount
 ' @local entryCount - Service-log entries
 
     sd.testFlagsClear()
-    pq := sd.workerQueue()
+    pq := queueBlock()
     if sd.startTestHold(QUEUE_HOLD_MS) <> sd.PENDING
         return false, false
     waitServing(cogid(), sd.CMD_TEST_HOLD, WAIT_QUEUE_MS)
@@ -2204,10 +2288,38 @@ PRI waitQueued(cog, ms) : bOk | t0
             return false
     bOk := true
 
+PRI queueBlock() : pQueue
+' The hub address of the driver's arrival-queue block, or 0 in a build with -D RT_USER_BUILD, which has no
+' SD_INCLUDE_STACK_CHECK and so no workerQueue(). The tests that read the block are marked NOT RUN there
+' (noQueue()), so the 0 is never read.
+'
+' @returns pQueue - The block's address, or 0
+
+    pQueue := 0
+#ifndef RT_USER_BUILD
+    pQueue := sd.workerQueue()
+#endif
+
+PRI noQueue(pTitle) : bSkipped
+' Open the test and mark it NOT RUN in a build with -D RT_USER_BUILD, which is the build a user ships and
+' has no SD_INCLUDE_STACK_CHECK. Without it the driver has no workerQueue(), the block of its arrival queue
+' that these tests read to know when a cog is queued or being served. In any other build nothing happens
+' and the test goes on to run.
+'
+' @param pTitle - The title the test opens itself with
+' @returns bSkipped - TRUE when the test was opened and marked NOT RUN
+
+    bSkipped := false
+#ifdef RT_USER_BUILD
+    utils.startTest(pTitle)
+    utils.recordNotRun(@"the build has no SD_INCLUDE_STACK_CHECK, so no worker queue block to read")
+    bSkipped := true
+#endif
+
 PRI waitServing(cog, cmd, ms) : bOk | t0, pq
 ' Wait until the worker is serving cog's command cmd, at most ms.
 
-    pq := sd.workerQueue()
+    pq := queueBlock()
     t0 := getct()
     repeat until LONG[pq][2] == cog and LONG[pq][3] == cmd
         if (getct() - t0) >= clkfreq / 1000 * ms

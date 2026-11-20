@@ -308,6 +308,45 @@ run_gate "$P8"
 expect_line  "deleted: STALE, not CLEAN" "$OUT" STALE "SD_RT_two_tests" "file not found now"
 
 # ================================================================================================
+# roster lines: files beside the suites, listed NEVER until audited; found by --sheet by name
+# ================================================================================================
+P9="$W/p9"
+cp -R "$P2" "$P9"
+put_file "$P9" "src/UTILS/SD_card_identify.spin2" 5
+put_file "$P9" "tools/catalog_pass.sh" 5
+put_file "$P9" "$SD/SD_RT_new_tests.spin2" 5
+K9=$(commit_all "$P9" roster)
+{
+    printf '#roster\t%s\t%s\n' "src/UTILS/SD_card_identify.spin2" "the identify utility"
+    printf '#roster\t%s\t%s\n' "tools/catalog_pass.sh" "the catalog runner"
+    printf '#roster\t%s\t%s\n' "$SD/SD_RT_new_tests.spin2" "a suite not yet in the roster"
+    printf '#roster\t%s\t%s\n' "$SD/SD_RT_one_tests.spin2" "a suite already in the roster, listed once"
+    printf '#roster\t%s\t%s\n' "diagnostic-tests/SD_missing.spin2" "a roster file not in the tree"
+} >> "$P9/tools/suite_audit_ledger.tsv"
+run_gate "$P9"
+expect_eq    "roster: a NEVER roster file fails the gate" "$RC" "1"
+expect_has   "roster: the count names the roster lines" "$OUT" "plus 5 file(s) from the ledger's roster lines"
+expect_line  "roster: a utility is NEVER" "$OUT" NEVER "src/UTILS/SD_card_identify.spin2" "no audit on record"
+expect_line  "roster: a host tool is NEVER" "$OUT" NEVER "tools/catalog_pass.sh" "no audit on record"
+expect_line  "roster: a new suite is NEVER" "$OUT" NEVER "SD_RT_new_tests" "no audit on record"
+expect_line  "roster: a missing file says so" "$OUT" NEVER "SD_missing" "file not found"
+expect_has   "roster: a file in both the SUITES array and the roster is listed once" "$OUT" "CLEAN 4   STALE 0   PARTIAL 0   NEVER 4"
+row "$P9" "tools/catalog_pass.sh" deep "$K9" clean
+row "$P9" "tools/catalog_pass.sh" adversarial "$K9" clean
+run_gate "$P9"
+expect_line  "roster: an audited roster file is CLEAN" "$OUT" CLEAN "tools/catalog_pass.sh" "unchanged since"
+printf 'step 3: ./catalog_pass.sh 00000F14\nstep 4: run SD_card_identify.spin2 and SD_RT_one_tests\n' > "$W/sheet_roster.md"
+run_gate "$P9" --sheet "$W/sheet_roster.md"
+expect_has   "roster sheet: three files named" "$OUT" "names 3 suite, apparatus program or roster file(s)"
+expect_line  "roster sheet: a utility named with its extension" "$OUT" NEVER "SD_card_identify" "no audit on record"
+expect_line  "roster sheet: a tool named by its file name" "$OUT" CLEAN "tools/catalog_pass.sh" "unchanged since"
+expect_lacks "roster sheet: a roster file the sheet does not name is not listed" "$OUT" "SD_RT_new_tests"
+printf '#roster\n' >> "$P9/tools/suite_audit_ledger.tsv"
+run_gate "$P9"
+expect_eq    "roster: a roster line with no file is exit 2" "$RC" "2"
+expect_has   "roster: it says so" "$OUT" "malformed roster line"
+
+# ================================================================================================
 # portability: bash 3.2 lacks these; the gate and this test must hold none
 # ================================================================================================
 BANNED='declare -'"A|mapfile|readarray|\\$\\{[A-Za-z_0-9]+(,,|\\^\\^|@L|@U)|<\\(|&>>|\\|&"

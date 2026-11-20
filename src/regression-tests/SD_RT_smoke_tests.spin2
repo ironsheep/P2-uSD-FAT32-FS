@@ -1,0 +1,357 @@
+{Spin2_v46}
+'' =================================================================================================
+''
+''   File....... SD_RT_smoke_tests.spin2
+''   Purpose.... This object tests what every build of the driver must do, whatever feature flags it carries
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... NOV 2026
+''   Updated.... 20 NOV 2026
+''
+'' =================================================================================================
+''
+'' A suite for builds that carry few or none of the driver's feature flags. It names no
+'' SD_INCLUDE_* flag itself: the build line gives it the flags under test (-D SD_INCLUDE_RAW, ...),
+'' and a build with none is the core driver. tools/run_regression.sh --flags <set> builds it that way.
+''
+'' What it does on every build, with the card in the socket:
+''   - mounts, and checks the worker cog is the one the cog map names
+''   - writes a file of three sectors through the handle API, reads it back through the handle API
+''     and compares every byte with the run's nonce pattern
+''   - unmounts and mounts again, then reads the last sector of the file from the card
+''   - deletes the file and checks the driver then reports it missing
+''   - unmounts and stops the driver, and checks what each returns
+''
+'' When the build carries raw sector access (SD_INCLUDE_RAW or SD_INCLUDE_ALL) it also reads the
+'' file's sectors raw, through the file's own FAT chain (isp_rt_filemap), and compares them with the
+'' same pattern. The oracle's declaration compiles only with that tier, so the test and the
+'' declaration are left out of every other build, and the suite declares one test fewer there.
+''
+'' The suite uses no fault injection and no instrument, so it compiles and runs with
+'' SD_INCLUDE_STACK_CHECK present or absent: the observer is given the worker's state only when
+'' the build has it.
+''
+'' =================================================================================================
+
+CON
+
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
+     _CLKFREQ        = 320_000_000
+#endif
+
+     ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
+     ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
+     ' cogs are the observer (cog 0) and the suite (cog 1); it starts no helper cog, and the
+     ' driver's worker (cog 2) is never in the mask. Cog map: isp_rt_utilities COG_*.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debug channels this suite compiles: the one set every suite and isp_rt_utilities
+     ' share, chosen by -D VERBOSE_DIAG (see RT_DEBUG_MASK there).
+     DEBUG_MASK      = utils.RT_DEBUG_MASK
+
+     ' The debugger's receive pin, and the pin it holds the clock frequency on between debug
+     ' interrupts. The default (P63) is the bus monitor's SCK lane, so it moves to P54. P54 must
+     ' be free on the board: P55-P63 observe the SD bus, so P54 is the highest pin outside its
+     ' reach. Nothing in this suite configures or drives it.
+     DEBUG_PIN_RX    = 54
+
+     ' SD card pin assignments
+     ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
+     ' to use the external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+#else
+     SD_CS   = mon.SD_CS
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
+#endif
+
+     SECTORS_IN_FILE = 3                                ' the file's length in sectors
+     FILE_BYTES      = SECTORS_IN_FILE * 512            ' ...and in bytes: three whole sectors, so each sector holds one pattern stretch
+     LAST_SECTOR_POS = (SECTORS_IN_FILE - 1) * 512      ' where the last sector of the file starts
+
+' The raw-read check is built when the build line gives the driver its raw tier, either directly
+' or through the ALL convenience flag. A plain #define is private to this file, so the driver's own
+' implications (INSTRUMENT implies DEBUG, SPEED needs REGISTERS) are not repeated here.
+#ifdef SD_INCLUDE_ALL
+#define SMOKE_RAW
+#endif
+#ifdef SD_INCLUDE_RAW
+#ifndef SMOKE_RAW
+#define SMOKE_RAW
+#endif
+#endif
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+#ifdef SMOKE_RAW
+    map   : "isp_rt_filemap"                    ' the raw-read oracle
+#endif
+
+DAT
+
+smokeFile       BYTE    "SMOKE01.BIN", 0
+smokeSfn        BYTE    "SMOKE01 BIN", 0        ' that file's name as a directory entry holds it
+
+' One sector of pattern data to write, one to read back, one to read raw, each followed by its guard
+writeBuf        BYTE    0[512]
+writeBuf_guard  BYTE    0[16]
+readBuf         BYTE    0[512]
+readBuf_guard   BYTE    0[16]
+rawBuf          BYTE    0[512]
+rawBuf_guard    BYTE    0[16]
+
+' The file's directory entry, read raw
+entBuf          BYTE    0[32]
+
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(), counted path by path from the source:
+  ' EXPECT_TESTS is every test the suite opens, and EXPECT_FIXED_CHECKS the sub-checks of those
+  ' tests. No test is card-dependent, so the list below is empty.
+  '
+  '   core path:  worker cog (0 checks) + write/read (15) + remount (8) + delete (2) + closing (2)
+  '               = 5 tests, 27 checks
+  '   raw path:   the same plus the raw read of the file (10) = 6 tests, 37 checks
+  '
+  ' A test or a check added or removed changes the run's count and fails the run until the number
+  ' here is counted again from a transcript.
+#ifdef SMOKE_RAW
+  EXPECT_TESTS         = 6
+  EXPECT_FIXED_CHECKS  = 37
+#else
+  EXPECT_TESTS         = 5
+  EXPECT_FIXED_CHECKS  = 27
+#endif
+
+DAT { suite declaration }
+
+' The test numbers whose run depends on the card, ascending, zero-ended: none
+cardDependentTests LONG 0
+
+CON { suite cog }
+
+  ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
+  ' is the measurement, and a stack sized before anyone has measured one would report
+  ' saturation (a floor) rather than a peak. Size this DOWN from real watermarks once a
+  ' full sweep has reported them -- never up from a guess.
+  SUITE_STACK_LONGS = 1024
+
+DAT { suite cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
+' memory, not ours: prepStackForCheck() writes its sentinel one long past the end of the
+' stack, and that is how an overflow is detected at all. Put anything between them and the
+' guard lands on that variable instead, turning the overflow detector into a detector of
+' its own corruption.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+PUB go() | suiteCog
+'' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
+''
+'' The tests run on a cog whose stack we allocated, sentinel-filled and guarded, so the
+'' depth they reach is measurable and running off the end is a reported failure rather
+'' than silent corruption of whatever lay beyond. Cog 0 stays shallow and touches no SD
+'' hardware, so the observer cannot be the thing that fails.
+''
+'' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
+'' Emitted from the body it would end the harness capture before the stack was read.
+''
+'' The suite declares what it runs before the cog launches, so the totals line is held to it.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef SD_INCLUDE_STACK_CHECK
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#else
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#endif
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody() | status, bWorkerRuns
+' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
+' so that an early return inside the body -- a failed mount, a missing fixture -- still
+' tells the observer the suite finished instead of leaving it to time out.
+'
+' It is also the one place the driver session ends, so an early return from runTests() still
+' unmounts and stops. unmount() returns SUCCESS on a volume that is already unmounted, and
+' E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's cog just
+' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop() halts
+' the worker and returns the status of its own final unmount, which is only a real unmount when a
+' volume is still mounted; it is expected to return SUCCESS, and also E_NOT_MOUNTED when no worker
+' ran. Both results are scored.
+'
+' @local status - unmount()'s, then stop()'s status
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
+
+    runTests()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
+    status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
+    utils.startTest(@"unmount() and stop() return what the driver documents")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.showSubTestResults()
+    suite_done := 1
+
+PRI runTests() | status, wh, rh, idx, got, entSector, entOfs, firstClus
+'' Main entry point for the smoke tests
+''
+'' @local status - A driver or oracle status
+'' @local wh - The write handle
+'' @local rh - The read handle
+'' @local idx - Sector index within the file
+'' @local got - Bytes a read returned
+'' @local entSector - The sector holding the file's directory entry (raw path)
+'' @local entOfs - The entry's offset in that sector (raw path)
+'' @local firstClus - The file's first cluster (raw path)
+
+    debug(" ")
+    debug("==============================================")
+    debug("  SD Card Driver - Smoke Tests")
+    debug("==============================================")
+
+    utils.initGuard(@writeBuf_guard)
+    utils.initGuard(@readBuf_guard)
+    utils.initGuard(@rawBuf_guard)
+
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount SD card")   ' the one score a refused mount gets
+        debug("ERROR: Could not mount SD card!")
+        return
+
+    utils.startTest(@"Driver worker runs on its mapped cog")
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+    utils.startTestGroup(@"File round trip")
+
+    utils.startTest(@"A file of three sectors written through the handle API reads back identical")
+    utils.setCheckCountPerTest(15)
+    sd.deleteFile(@smokeFile)                                   ' a file an interrupted run left is not this run's
+    wh := sd.createFileNew(@smokeFile)
+    utils.evaluateSubBool(wh >= 0, @"createFileNew()", true)
+    repeat idx from 0 to SECTORS_IN_FILE - 1
+        utils.fillBufferWithNonce(@writeBuf, 512, idx * 512)
+        utils.evaluateSubValue(sd.writeHandle(wh, @writeBuf, 512), @"writeHandle() of one sector", 512)
+    utils.evaluateSubValue(sd.closeFileHandle(wh), @"closeFileHandle() after the writes", sd.SUCCESS)
+    rh := sd.openFileRead(@smokeFile)
+    utils.evaluateSubBool(rh >= 0, @"openFileRead()", true)
+    utils.evaluateSubValue(sd.fileSizeHandle(rh), @"fileSizeHandle()", FILE_BYTES)
+    repeat idx from 0 to SECTORS_IN_FILE - 1
+        bytefill(@readBuf, 0, 512)                              ' a read that returns nothing must not leave the last sector's bytes to match
+        got := sd.readHandle(rh, @readBuf, 512)
+        utils.evaluateSubValue(got, @"readHandle() of one sector", 512)
+        utils.evaluateSubBool(utils.verifyBufferNonce(@readBuf, 512, idx * 512), @"the sector holds the pattern written", true)
+    utils.evaluateSubValue(sd.readHandle(rh, @readBuf, 512), @"readHandle() at the end of the file", 0)
+    utils.evaluateSubValue(sd.closeFileHandle(rh), @"closeFileHandle() after the reads", sd.SUCCESS)
+    utils.checkGuard(@writeBuf_guard, @"write buffer guard")
+    utils.checkGuard(@readBuf_guard, @"read buffer guard")
+    utils.showSubTestResults()
+
+#ifdef SMOKE_RAW
+    utils.startTestGroup(@"File on the card")
+
+    utils.startTest(@"The same bytes are on the card, read raw through the file's own FAT chain")
+    utils.setCheckCountPerTest(10)
+    status := map.loadVolume()
+    utils.evaluateSubValue(status, @"loadVolume()", sd.SUCCESS)
+    status, entSector, entOfs := map.findEntry83(map.ROOT_DIR, @smokeSfn)
+    utils.evaluateSubValue(status, @"findEntry83()", sd.SUCCESS)
+    status := map.readEntry(entSector, entOfs, @entBuf)
+    utils.evaluateSubValue(status, @"readEntry()", sd.SUCCESS)
+    utils.evaluateSubValue(map.entrySize(@entBuf), @"the directory entry's size", FILE_BYTES)
+    firstClus := map.entryCluster(@entBuf)
+    repeat idx from 0 to SECTORS_IN_FILE - 1
+        bytefill(@rawBuf, 0, 512)
+        got, status := map.readFileBytes(firstClus, idx * 512, @rawBuf, 512)
+        utils.evaluateSubValue(got, @"readFileBytes() of one sector", 512)
+        utils.evaluateSubBool(utils.verifyBufferNonce(@rawBuf, 512, idx * 512), @"the sector on the card holds the pattern written", true)
+    utils.checkGuard(@rawBuf_guard, @"raw buffer guard")
+    utils.showSubTestResults()
+#endif
+
+    utils.startTestGroup(@"Remount")
+
+    utils.startTest(@"After unmount and mount the last sector of the file reads back from the card")
+    utils.setCheckCountPerTest(8)
+    utils.evaluateSubValue(sd.unmount(), @"unmount()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"mount()", sd.SUCCESS)
+    rh := sd.openFileRead(@smokeFile)
+    utils.evaluateSubBool(rh >= 0, @"openFileRead()", true)
+    utils.evaluateSubValue(sd.fileSizeHandle(rh), @"fileSizeHandle()", FILE_BYTES)
+    utils.evaluateSubValue(sd.seekHandle(rh, LAST_SECTOR_POS), @"seekHandle() to the last sector", sd.SUCCESS)
+    bytefill(@readBuf, 0, 512)
+    utils.evaluateSubValue(sd.readHandle(rh, @readBuf, 512), @"readHandle() of the last sector", 512)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@readBuf, 512, LAST_SECTOR_POS), @"the sector holds the pattern written", true)
+    utils.evaluateSubValue(sd.closeFileHandle(rh), @"closeFileHandle()", sd.SUCCESS)
+    utils.checkGuard(@readBuf_guard, @"read buffer guard")
+    utils.showSubTestResults()
+
+    utils.startTestGroup(@"Delete")
+
+    utils.startTest(@"deleteFile() removes the file and openFileRead() then reports it missing")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(sd.deleteFile(@smokeFile), @"deleteFile()", sd.SUCCESS)
+    utils.evaluateSubValue(sd.openFileRead(@smokeFile), @"openFileRead() of the deleted file", sd.E_FILE_NOT_FOUND)
+    utils.showSubTestResults()
+
+    debug(" ")
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

@@ -2,20 +2,20 @@
 '' =================================================================================================
 ''
 ''   File....... SD_RT_timestamp_tests.spin2
-''   Purpose.... This object tests the driver's clock and the date/time timestamps: setDate,
-''               getDate as a request the worker serves (behind a long command, and refused
-''               while the caller's own async operation is outstanding), the calendar carries
-''               and the clamp at 2107, the clock as session state, setDate's exact count of a
-''               wait behind other commands, the clock across commands that hold the worker for
-''               more than a counter wrap, a getDate() made while setDate() writes the clock,
-''               and the write (modification) date and time stamped into a file's directory
-''               entry. The clock's start under simulated erratum E3 and the sleeping idle worker
-''               are in SD_RT_clock_start_tests
+''   Purpose.... This object tests the date/time timestamps the driver writes: the mount default
+''               a new file carries, the creation and write date and time stamped into a file's
+''               or a directory's entry from setDate, the modification stamp taken at close, the
+''               stamps of two files made seconds apart, and the clock across commands that hold
+''               the worker for more than a counter wrap (a hold, a FAT scan, and the per-reading
+''               check after settle), judged by the stamp of a file made right after. The clock
+''               itself (getDate, setDate and the date requests behind long commands, the calendar,
+''               the clock's start under simulated erratum E3 and the sleeping idle worker) is
+''               in SD_RT_clock_start_tests
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... MAR 2026
-''   Updated.... 16 NOV 2026
+''   Updated.... 20 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -25,21 +25,34 @@
 '' and answers with the time of the moment it was served, so every reading here is judged against
 '' the count taken when the answer came back.
 ''
-'' RUN TIME, AT 320 MHz (one counter wrap is 13.42 s). The calendar and session tests take about
-'' 35 s, the getDate() refused while an async hold is outstanding 1 s. The hold of more than one
-'' wrap (21 s with its file and wait), the getDate() behind a hold of the same length (18 s) and
-'' the FAT scan of more than one wrap (21 s, up to 31 s on a 64 GB card, whose FAT scan
-'' overshoots the requested length by up to one pass) have the clock settled first, which the
-'' session already is by then. The three date requests behind a hold take 3.3 s, 18.4 s and
-'' 31.8 s, the wrap-phase request 14.9 s (up to 75 s when it needs its retries), the record test
-'' 10.5 s. About 180 s on an 8 GB card and 190 s on a 64 GB card, 250 s at the worst; the limit
-'' is 600 s.
+'' RUN TIME, AT 320 MHz (one counter wrap is 13.42 s). The per-reading check after settle runs two
+'' wraps (about 30 s), the hold of more than one wrap takes 21 s with its file and wait, and the
+'' FAT scan of more than one wrap 21 s (up to 31 s on a 64 GB card, whose FAT scan overshoots the
+'' requested length by up to one pass); the hold and the scan have the clock settled first, which
+'' the session already is by then. The limit is 600 s.
 ''
 '' =================================================================================================
 
 CON
 
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
      _CLKFREQ        = 320_000_000
+#endif
 
      ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
      ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
@@ -67,19 +80,26 @@ CON
      SD_MISO = 18
      SD_SCK  = 21
 #else
-     SD_CS   = 60
-     SD_MOSI = 59
-     SD_MISO = 58
-     SD_SCK  = 61
+     SD_CS   = mon.SD_CS
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
 #endif
      ' FAT32 directory entry offsets
+     DE_CRT_TIME  = 14    ' Creation time (WORD)
+     DE_CRT_DATE  = 16    ' Creation date (WORD)
      DE_WRT_TIME  = 22    ' Modification time (WORD)
      DE_WRT_DATE  = 24    ' Modification date (WORD)
+
+     ' The clock the create-stamp test sets, 2026-03-15 14:30:00, as FAT date and time fields
+     EF_CREATE_DATE = ((2026 - 1980) << 9) | (3 << 5) | 15
+     EF_CREATE_TIME = (14 << 11) | (30 << 5)
 
      ' Volume fields the suite reads from the card itself to find the root directory.
      ' BPB offsets are from the start of the VBR sector.
      BPB_SEC_PER_CLUS   = $0D                   ' sectors per cluster (byte)
      BPB_RESERVED_SECS  = $0E                   ' reserved sectors before the first FAT (word)
+     BPB_NUM_FATS       = $10                   ' number of FATs (byte)
      BPB_SEC_PER_FAT32  = $24                   ' sectors per FAT (long)
      BPB_ROOT_CLUS      = $2C                   ' first cluster of the root directory (long)
      NAME83_LEN         = 11                    ' bytes in a directory entry's 8.3 name
@@ -93,22 +113,15 @@ CON
      UNITS_PER_MINUTE   = 30                    ' 2-second units in a minute
      UNITS_PER_HOUR     = 1800                  ' 2-second units in an hour
 
-     ' Clock comparisons. A clock read with getDate() is compared with this cog's own count of
-     ' GETCT() slices within CLOCK_TOLERANCE_SEC (getDate() reads even seconds). A date request's
-     ' wait, as the driver counted it, is compared with the holder's count within
-     ' LAG_TOLERANCE_MS, and the clock's own state just after the request (debugClockState(),
-     ' served by the idle worker at once) within STATE_TOLERANCE_MS (the requests between).
+     ' Clock comparisons. A clock read with getDate(), or a stamp, is compared with this cog's own
+     ' count of GETCT() slices within CLOCK_TOLERANCE_SEC (getDate() reads even seconds).
      POST_COMMAND_WAIT_MS = 3_000
      CLOCK_TOLERANCE_SEC  = 2
-     LAG_TOLERANCE_MS     = 2
-     STATE_TOLERANCE_MS   = 10
-     MS_PER_SECOND        = 1000
-     US_PER_MS            = 1000
-     SECONDS_PER_HOUR     = 3600
-     SECONDS_PER_MINUTE   = 60
-     SECONDS_PER_DAY      = 86_400
+     MS_PER_SECOND        = cp.MS_PER_SECOND
+     SECONDS_PER_HOUR     = cp.SECONDS_PER_HOUR
+     SECONDS_PER_MINUTE   = cp.SECONDS_PER_MINUTE
+     SECONDS_PER_DAY      = cp.SECONDS_PER_DAY
      LONG_TEST_HOUR       = 10                   ' the hour the long tests set the clock to
-     CARRY_WAIT_MS        = 3_000                ' the waits of the calendar and session tests
 
      ' The mount default the driver documents: 2009-01-27 07:00:00
      DEFAULT_YEAR         = 2009
@@ -117,57 +130,26 @@ CON
      DEFAULT_HOUR         = 7
      DEFAULT_SLACK_SEC    = 4                    ' the clock may have run this long since a mount applied the default
 
-     ' Day numbers (days since 1980-01-01) counted by hand: 1980-1999 hold the leap years 1980,
-     ' 1984, 1988, 1992 and 1996; 1980-2099 hold 30 (2000 is one, 2100 is not one).
-     DAY_2000_02_29       = 7_364                ' 20 * 365 + 5 + 31 + 28
-     DAY_2100_03_01       = 43_889               ' 120 * 365 + 30 + 31 + 28
-     DAY_2107_12_31       = 46_750               ' DAY_2100_01_01 (43 830) + 7 * 365 + 1 + 364
-
-     ' The holds and the card-wait stalls
-     HOLD_SHORT_SECS      = 3                    ' the date request behind a hold with no wrap in it
-     HOLD_WRAP_EXTRA_SECS = 5                    ' a hold of one or two wraps runs at least this long past them
-     WRAP_PHASE_EXTRA_MS  = 1_500                ' the wrap-phase hold ends this long after a wrap: a sub-second part of about half a second
-     WRAP_PHASE_TRIES     = 5
-     WRAP_PHASE_WINDOW_DIV = 500                 ' the caller stops its age samples clkfreq / 500 clocks (2 ms) before a wrap
-     TWO_WRAP_MIN_HZ      = 160_000_000          ' two wraps are at most 54 s at this clock or above
-     HELPER_WAIT_MS       = 1_000                ' the holder posts, and the worker takes the hold, within this
+     ' The holds and the scans
+     SAMPLE_PERIOD_MS     = 500                  ' the period of the stale-reading test's sampling
      HOLD_SLACK_MS        = 5_000                ' a hold is collected within its length and this
-     HOLD_TOLERANCE_MS    = 1_000                ' the holder counts a hold from when the worker took it, up to this late
      SCAN_SLACK_MS        = 120_000              ' a scan request ends within its length and this (one more full scan of a large card)
-     SETTLE_EXTRA_MS      = 2_000                ' the clock settles within one counter wrap and this, an idle worker by its straddle
 
-     ' The holder's commands
-     H0_IDLE              = 0
-     H0_HOLD              = 1
-     H0_QUIT              = 2
      H0_STACK_LONGS       = 256                  ' every helper's stack is this long
-     H0_STOP_MS           = 1_000
      HELPER_STACKS        = 2                    ' the holder and the sampler
-
-     ' The sampler: a helper cog that reads getDate() every SP period and records each reading
-     ' with its own elapsed count in ms, or (SP_ONCE) makes one getDate() and records when it was
-     ' called and when it returned on this cog's stopwatch. It never prints.
-     SP_IDLE              = 0
-     SP_RUN               = 1
-     SP_QUIT              = 2
-     SP_ONCE              = 3
-     SP_STOP_MS           = 1_000
-     SAMPLE_MAX           = 400                  ' readings it keeps
-     SAMPLE_FAST_MS       = 1                    ' the period of the record test
-
-     RECORD_GAP_SECS     = 10                   ' the gap between the two setDate() calls of the record test
-     RECORD_PAUSE_MS      = 50                   ' the pause inside the second one
-     ASYNC_HOLD_MS        = 1_000                ' the async hold the refused getDate() is made behind
 
 ' Enable all features for testing
 #pragma exportdef SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
+#ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
 
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+    cp    : "isp_rt_clockprobe"
 
 DAT
 
@@ -177,19 +159,48 @@ tsTestFile3     BYTE    "TSTEST3.TXT", 0
 tsContent       BYTE    "Timestamp test data", 0
 tsName1Entry    BYTE    "TSTEST1 TXT"                   ' the same names as a directory entry holds them
 tsName2Entry    BYTE    "TSTEST2 TXT"
+efName          BYTE    "RTEFLD.TXT", 0                 ' the file the create-stamp test makes
+efNameEntry     BYTE    "RTEFLD  TXT"
+dirStampName    BYTE    "RTDSTAMP", 0                   ' the directory the new-directory stamp test makes
+dirStampEntry   BYTE    "RTDSTAMP   "
 
 ' Where the root directory is, read from the card's own MBR and VBR
 rawSector       BYTE    0[sd.SECTOR_SIZE]
                 ALIGNL
 rootSector      LONG    0                               ' first sector of the root directory; 0 when it could not be read
 rootSecPerClus  LONG    0                               ' sectors in the root's first cluster
+stampEntryOfs   LONG    0                               ' offset in rawSector of the entry readEntryStamp() last found
 
-' This cog's stopwatch: whole milliseconds counted in GETCT() slices since swStart()
-sw_tb           LONG    0                               ' GETCT() at the start of the slice being counted
-sw_ms           LONG    0                               ' whole slices counted
-
-tsTestFile4     BYTE    "TSTEST4.TXT", 0
+tsTestFile4    BYTE    "TSTEST4.TXT", 0
 tsName4Entry    BYTE    "TSTEST4 TXT"
+
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
+  ' suite opens, a NOT RUN one included. EXPECT_FIXED_CHECKS is the sub-checks of the tests not
+  ' in cardDependentTests: the mount default (4), the create stamp (4), the new directory (3),
+  ' the setDate stamp (5), the stamp at close (4), the advance over time (3), the stale-upper-long
+  ' test (6), the hold past a wrap (6), the long scan (8) and the closing test (2). A build with
+  ' -D RT_USER_BUILD has no worker queue block to read, so the hold test is NOT RUN there and its
+  ' 6 checks are not in the total. The numbers are a count of the source, to be confirmed by the
+  ' first transcript of a run.
+  EXPECT_TESTS         = 11
+#ifdef RT_USER_BUILD
+  EXPECT_FIXED_CHECKS  = 39
+#else
+  EXPECT_FIXED_CHECKS  = 45
+#endif
+
+DAT { suite declaration }
+
+' The tests that may be NOT RUN, by number. None depends on the card; the build can:
+'    9  The hold past a counter wrap (NOT RUN in a --user-build build, which has no worker queue block)
+                ALIGNL
+#ifdef RT_USER_BUILD
+cardDependentTests LONG 9, 0
+#else
+cardDependentTests LONG 0
+#endif
 
 CON { suite cog }
 
@@ -210,59 +221,12 @@ DAT { suite cog }
     suite_guard     LONG    0
     suite_done      LONG    0
 
-DAT { the holder cog }
+DAT { the helper cogs }
 
-' The holder posts each worker hold as its own async request, so the suite cog holds nothing
-' and may make blocking calls (setDate()) while the hold runs. While a hold it posted runs,
-' it also counts the time since the suite's mark in GETCT() slices, for a wait the suite cog
-' cannot count itself because it is inside setDate(). Its stack is laid out by
-' prepWorkerStacks(): HELPER_STACKS stacks of H0_STACK_LONGS longs, each followed by its guard
-' long. The holder's is the first.
+' The helper stacks are laid out by prepWorkerStacks(): HELPER_STACKS stacks of H0_STACK_LONGS
+' longs, each followed by its guard long. The holder's is the first, the sampler's the second;
+' the holder and the sampler themselves are in isp_rt_clockprobe.
     h0_stack        LONG    0[HELPER_STACKS * (H0_STACK_LONGS + 1)]
-    h0_cog          LONG    -1                              ' the holder's cog; -1 until launched
-    h0_cmd          LONG    H0_IDLE
-    h0_arg          LONG    0                               ' the hold, in ms
-    h0_posted       LONG    0                               ' 1 once the holder has posted
-    h0_post_status  LONG    0                               ' what startTestHold() returned
-    h0_release      LONG    0                               ' the suite sets it: stop counting and collect the hold
-    h0_done         LONG    0                               ' 1 once the holder has collected the hold
-    h0_result       LONG    0                               ' what getResult() returned
-
-    ' The holder's count. The suite writes mon_base and sets mon_go; the holder then counts
-    ' whole milliseconds from mon_base. mon_seq is odd while the holder updates mon_tb and
-    ' mon_ms, so a reader that sees the same even value before and after its reads has a pair
-    ' from one instant.
-    mon_go          LONG    0
-    mon_live        LONG    0
-    mon_base        LONG    0
-    mon_seq         LONG    0
-    mon_ms          LONG    0
-    mon_tb          LONG    0
-
-DAT { the sampler cog }
-
-' The sampler reads getDate() every sp_period ms from the suite's mark and records each reading
-' (as seconds since 1980-01-01 00:00:00) with its own elapsed count in ms when the answer came
-' back, counted in GETCT() slices, so a reading can be judged against the time the suite set plus
-' the time that has passed. A call of the run waits at most a fraction of a second here, far
-' under one counter wrap, so the slices count it exactly. Its one-shot call (SP_ONCE) can wait
-' longer than a wrap, so it is timed on the suite cog's own stopwatch (sw_ms), which the suite
-' keeps polled while the call is out. It runs on the helper cog after the holder's and prints
-' nothing. Its stack is the second of the helper stacks (h0_stack).
-    sp_cog          LONG    -1                             ' the sampler's cog; -1 until launched
-    sp_cmd          LONG    SP_IDLE
-    sp_period       LONG    0                               ' ms between readings
-    sp_base         LONG    0                               ' GETCT() at the mark the elapsed count runs from
-    sp_busy         LONG    0                               ' 1 while the sampler is inside a run
-    sp_n            LONG    0                               ' readings kept
-    sp_secs         LONG    0[SAMPLE_MAX]                   ' each reading, seconds since 1980-01-01 00:00:00
-    sp_ms           LONG    0[SAMPLE_MAX]                   ' the sampler's elapsed ms when the reading's answer came back
-    so_taken        LONG    0                               ' SP_ONCE: 1 once the sampler has taken the command
-    so_done         LONG    0                               ' ... 1 once its getDate() has returned and the results below are written
-    so_call_ms      LONG    0                               ' ... the suite's stopwatch (sw_ms) just before the call
-    so_ret_ms       LONG    0                               ' ... and just after it returned
-    so_secs         LONG    0                               ' ... the reading, seconds since 1980-01-01 00:00:00
-    so_err          LONG    0                               ' ... ERROR() just after it
 
 PUB go() | suiteCog
 '' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
@@ -277,32 +241,44 @@ PUB go() | suiteCog
 
     utils.prepWorkerStacks(@h0_stack, HELPER_STACKS, H0_STACK_LONGS)
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
 
     utils.reportWorkerStacks(@h0_stack, HELPER_STACKS, H0_STACK_LONGS)
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status
+PRI runSuiteBody() | status, bWorkerRuns
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
 '
-' @local status - unmount()'s result
+' unmount() is E_NOT_MOUNTED exactly when no worker is running (a mount refused before a worker
+' started leaves none), so the body reads the worker's cog just before it. stop() is expected to
+' return SUCCESS, and also E_NOT_MOUNTED when no worker ran.
+'
+' @local status - unmount()'s, then stop()'s status
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 
     runTests()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
-    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
-    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
 
-    stopSampler()
-    stopHolder()
+    cp.stopSampler()
+    cp.stopHolder()
     suite_done := 1
 
 PRI runTests() | status
@@ -313,12 +289,6 @@ PRI runTests() | status
     debug("  SD Card Driver - Timestamp Tests")
     debug("==============================================")
     debug(" ")
-
-    ' ----------------------------------
-    ' TEST GROUP: before any driver session
-    ' ----------------------------------
-    utils.startTestGroup(@"Before start()")
-    testBeforeStart()
 
     ' Mount the filesystem
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
@@ -332,6 +302,8 @@ PRI runTests() | status
     status := loadRootGeometry()
     if status <> sd.SUCCESS
         debug("  root directory not located on the card, raw read returned ", sdec_(status))
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: the root directory located on the card from the boot sector")
+        return
 
     ' Clean up any leftovers
     sd.deleteFile(@tsTestFile1)
@@ -345,55 +317,33 @@ PRI runTests() | status
     testDefaultDateAtMount()
 
     ' ----------------------------------
-    ' TEST GROUP: setDate / getDate
+    ' TEST GROUP: what a create stamps
+    ' ----------------------------------
+    utils.startTestGroup(@"A create stamps the entry")
+    testCreateStamp()
+    testNewDirectoryStamp()
+
+    ' ----------------------------------
+    ' TEST GROUP: what setDate() puts in an entry
     ' ----------------------------------
     utils.startTestGroup(@"setDate / getDate")
     runTest1_SetDateCreation()
     runTest2_ModTimestampOnClose()
     runTest3_TimestampsAdvance()
-    runTest4_DefaultTimestamp()
-    runTest5_GetDateRoundTrip()
-    runTest6_GetDateAdvances()
-    runTest7_SetDateValidation()
-    testGetDateRefusedWhileAsync()
-
-    ' ----------------------------------
-    ' TEST GROUP: the calendar
-    ' ----------------------------------
-    utils.startTestGroup(@"The calendar")
-    runTest8_ClockSaturates()
-    testYearCarry()
-    testLeapDays()
-    testDayNumberRoundTrip()
-
-    ' ----------------------------------
-    ' TEST GROUP: the clock is session state
-    ' ----------------------------------
-    utils.startTestGroup(@"The clock belongs to the driver session")
-    testStopEndsTheClock()
-    testRemountKeepsTheClock()
 
     ' ----------------------------------
     ' TEST GROUP: long commands and waits (the holder posts the holds)
     ' ----------------------------------
-    utils.startTestGroup(@"Long commands and date requests")
-    startHolder()
-    startSampler()
-    testHoldPastWrap()
-    testGetDateBehindLongCommand()
+    utils.startTestGroup(@"Long commands and the stamps")
+    cp.startHolder(utils.COG_HELPER_BASE, utils.workerStack(@h0_stack, 0, H0_STACK_LONGS))
+    cp.startSampler(utils.COG_HELPER_BASE + 1, utils.workerStack(@h0_stack, 1, H0_STACK_LONGS))
+    testStaleAfterSettle()
+    ifnot cp.noQueue(@"A hold of more than one counter wrap loses no clock time: the clock and a file stamped right after it are within 2 s of this cog's count")
+        testHoldPastWrap()
     runTest9_LongCommandKeepsClock()
-    testSetDateBehindHold(@"setDate() behind a 3 s hold sets the clock to the instant of the call, exact to 2 ms (no counter wrap in the wait)", 0)
-    testSetDateBehindHold(@"setDate() behind a hold of one counter wrap and 5 s sets the clock to the instant of the call, exact to 2 ms (one wrap)", 1)
-    testSetDateBehindHold(@"setDate() behind a hold of two counter wraps and 5 s sets the clock to the instant of the call, exact to 2 ms (two wraps)", 2)
-    testSetDateWrapPhase()
 
-    ' ----------------------------------
-    ' TEST GROUP: a getDate() while setDate() writes the clock
-    ' ----------------------------------
-    utils.startTestGroup(@"A whole date while setDate() writes the clock")
-    testWholeRecord()
-
-    ' The clock's start under simulated erratum E3 and the sleeping idle worker are in
+    ' The date requests behind holds, the getDate() refused during an async hold, the whole-date
+    ' record, the clock's start under simulated erratum E3 and the sleeping idle worker are in
     ' SD_RT_clock_start_tests.
 
     ' Cleanup
@@ -410,30 +360,57 @@ PRI runTests() | status
 ' TEST METHODS
 ' ═══════════════════════════════════════════════════════════════════════════
 
-PRI testBeforeStart() | status, err, year, month, day, hour, minute, second
-' Before any start(), no session exists: setDate() is refused with E_NOT_MOUNTED and sets
-' nothing, ERROR() reports that refusal, getDate() reads the mount default exactly (no worker
-' answers it, and the clock outside a session is the default), and a stop() with no session
-' returns SUCCESS.
+PRI testCreateStamp() | handle, bFound, wrtDate, wrtTime, crtDate, crtTime
+' A create stamps the entry from the clock: the creation date and time are the date set, and the
+' write stamp is equal to them. The entry is read straight from the card.
 '
-' A getDate() that decoded its refusal as a stamp would read 1980-00-00 00:00:00 here, or the
-' refusal code's bits as a date.
-'
-' @local status - setDate()'s result
-' @local err - ERROR() just after it
-' @local year - getDate() year (and month, day, hour, minute, second)
+' @local handle - File handle
+' @local bFound - The entry was found on the card
+' @local wrtDate - Its DIR_WrtDate
+' @local wrtTime - Its DIR_WrtTime
+' @local crtDate - Its DIR_CrtDate
+' @local crtTime - Its DIR_CrtTime
 
-    utils.startTest(@"Before start(), setDate() is refused with E_NOT_MOUNTED, getDate() reads 2009-01-27 07:00:00 and stop() returns SUCCESS")
+    sd.deleteFile(@efName)
+    utils.startTest(@"A create writes the creation and write stamps from the clock")
     utils.setCheckCountPerTest(4)
-    status := sd.setDate(2026, 3, 15, 14, 30, 0)
-    err := sd.ERROR()
-    year, month, day, hour, minute, second := sd.getDate()
-    debug[utils.CH_DETAIL]("  before start(): setDate() ", sdec_(status), ", ERROR() ", sdec_(err), ", getDate() ", udec_(year), "-", udec_(month), "-", udec_(day), " ", udec_(hour), ":", udec_(minute), ":", udec_(second))
-    utils.evaluateSubValue(status, @"setDate() before start()", sd.E_NOT_MOUNTED)
-    utils.evaluateSubValue(err, @"ERROR() after it", sd.E_NOT_MOUNTED)
-    utils.evaluateSubBool(isDefaultExactly(year, month, day, hour, minute, second), @"getDate() reads 2009-01-27 07:00:00 exactly", true)
-    utils.evaluateSubValue(sd.stop(), @"stop() with no session", sd.SUCCESS)
+    sd.setDate(2026, 3, 15, 14, 30, 0)
+    handle := sd.createFileNew(@efName)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+    bFound, wrtDate, wrtTime := readEntryStamp(@efNameEntry)
+    crtDate := 0
+    crtTime := 0
+    if bFound
+        crtDate := utils.rd16(@rawSector, stampEntryOfs + DE_CRT_DATE)
+        crtTime := utils.rd16(@rawSector, stampEntryOfs + DE_CRT_TIME)
+    utils.evaluateSubBool(bFound, @"the entry was created", TRUE)
+    utils.evaluateSubValueHex(crtDate, @"DIR_CrtDate is the date set", EF_CREATE_DATE)
+    utils.evaluateSubBool(crtTime >= EF_CREATE_TIME AND crtTime <= EF_CREATE_TIME + 2, @"DIR_CrtTime is the time set (2-second units, within 4 s)", TRUE)
+    utils.evaluateSubBool(wrtTime == crtTime AND wrtDate == EF_CREATE_DATE, @"the write time and date are the creation's", TRUE)
     utils.showSubTestResults()
+    sd.deleteFile(@efName)
+
+PRI testNewDirectoryStamp() | status, bFound, wrtDate, wrtTime
+' A new directory is stamped from the clock: its entry's write date is the date set. The entry is
+' read straight from the card.
+'
+' @local status - newDirectory()'s status
+' @local bFound - The entry was found on the card
+' @local wrtDate - Its DIR_WrtDate
+' @local wrtTime - Its DIR_WrtTime
+
+    sd.deleteFile(@dirStampName)
+    utils.startTest(@"setDate() timestamp on new directory")
+    utils.setCheckCountPerTest(3)
+    sd.setDate(2026, 3, 1, 8, 0, 0)
+    status := sd.newDirectory(@dirStampName)
+    utils.evaluateSubValue(status, @"newDirectory()", sd.SUCCESS)
+    bFound, wrtDate, wrtTime := readEntryStamp(@dirStampEntry)
+    utils.evaluateSubBool(bFound, @"the directory's entry was found (raw)", TRUE)
+    utils.evaluateSubValueHex(wrtDate, @"dir date stamp is 2026-03-01 (raw)", ((2026 - sd.FAT_EPOCH_YEAR) << 9) | (3 << 5) | 1)
+    utils.showSubTestResults()
+    sd.deleteFile(@dirStampName)
 
 PRI testDefaultDateAtMount() | year, month, day, hour, minute, second, handle, found, wrtDate, wrtTime, expDate, expTime
 ' The first mount of a session with no date applies the mount default, 2009-01-27 07:00:00,
@@ -472,23 +449,18 @@ PRI testDefaultDateAtMount() | year, month, day, hour, minute, second, handle, f
     utils.evaluateSubBool(found AND stampWithin(wrtTime, expTime, DEFAULT_SLACK_SEC / 2), @"the new file's write time is 07:00:00 to 07:00:04", true)
     utils.showSubTestResults()
 
-PRI runTest1_SetDateCreation() | handle, wrtTime, wrtDate, expTime, expDate, found
+PRI runTest1_SetDateCreation() | wrtTime, wrtDate, expTime, expDate, found
 ' Verify setDate produces the correct WRITE (modification) date and time in the
 ' directory entry. The entry is read straight from the card, so what is checked is what
 ' the card holds. Only the write date and time are checked here.
 '
 
     utils.startTest(@"setDate sets the correct write date and time")
-    utils.setCheckCountPerTest(4)
+    utils.setCheckCountPerTest(5)
 
-    sd.setDate(2026, 3, 15, 14, 30, 0)
+    utils.evaluateSubValue(sd.setDate(2026, 3, 15, 14, 30, 0), @"setDate()", sd.SUCCESS)
 
-    sd.deleteFile(@tsTestFile1)
-    handle := sd.createFileNew(@tsTestFile1)
-    utils.evaluateSubBool(noteCreate(@"create file", handle), @"create file", true)
-    if handle >= 0
-        sd.writeHandle(handle, @tsContent, strsize(@tsContent))
-        sd.closeFileHandle(handle)
+    utils.evaluateSubBool(writeStamped(@tsTestFile1, @"create file"), @"the file created, written and closed", true)
 
     ' Read directory entry to check timestamps
     ' Expected: date = (2026-1980)<<9 | 3<<5 | 15 = 46<<9 | 3<<5 | 15 = $5C6F
@@ -510,24 +482,26 @@ PRI runTest1_SetDateCreation() | handle, wrtTime, wrtDate, expTime, expDate, fou
     utils.showSubTestResults()
 
 
-PRI runTest2_ModTimestampOnClose() | handle, wrtTime, wrtDate, expTime, expDate, found
+PRI runTest2_ModTimestampOnClose() | handle, wrtTime, wrtDate, expTime, expDate, found, bSteps
 ' Verify the modification timestamp is taken when the file is closed. The clock is set to one
 ' time before the file is created and to a later one before it is closed; the entry's write
 ' date and time must hold the later one.
 '
+' @local bSteps - Both setDate() calls, the create, the write and the close succeeded
 
     utils.startTest(@"Mod timestamp updated on close")
-    utils.setCheckCountPerTest(3)                                               ' found + wrtDate + wrtTime
+    utils.setCheckCountPerTest(4)                                               ' steps + found + wrtDate + wrtTime
 
-    sd.setDate(2026, 3, 15, 10, 0, 0)                                           ' the clock at create
+    bSteps := sd.setDate(2026, 3, 15, 10, 0, 0) == sd.SUCCESS                   ' the clock at create
 
     sd.deleteFile(@tsTestFile1)
     handle := sd.createFileNew(@tsTestFile1)
-    noteCreate(@"create file", handle)
+    bSteps := noteCreate(@"create file", handle) AND bSteps
     if handle >= 0
-        sd.writeHandle(handle, @tsContent, strsize(@tsContent))
-        sd.setDate(2026, 3, 15, 16, 45, 0)                                     ' the clock at close
-        sd.closeFileHandle(handle)
+        bSteps := sd.writeHandle(handle, @tsContent, strsize(@tsContent)) == strsize(@tsContent) AND bSteps
+        bSteps := sd.setDate(2026, 3, 15, 16, 45, 0) == sd.SUCCESS AND bSteps  ' the clock at close
+        bSteps := sd.closeFileHandle(handle) == sd.SUCCESS AND bSteps
+    utils.evaluateSubBool(bSteps, @"the clock set, the file created, written and closed", true)
 
     expDate := (2026 - 1980) << 9 | 3 << 5 | 15
     expTime := 16 << 11 | 45 << 5 | 0
@@ -542,7 +516,7 @@ PRI runTest2_ModTimestampOnClose() | handle, wrtTime, wrtDate, expTime, expDate,
     utils.showSubTestResults()
 
 
-PRI runTest3_TimestampsAdvance() | handle, foundA, foundB, dateA, dateB, timeA, timeB, expDate, expTime, ticksApart
+PRI runTest3_TimestampsAdvance() | bSteps, foundA, foundB, dateA, dateB, timeA, timeB, expDate, expTime, ticksApart
 ' Verify timestamps advance over time by comparing two files created seconds apart. The
 ' first file carries the stamp setDate() set; the second is five seconds later. FAT holds
 ' seconds in 2-second units, so that is two or three units and, with the time the file
@@ -550,31 +524,22 @@ PRI runTest3_TimestampsAdvance() | handle, foundA, foundB, dateA, dateB, timeA, 
 '
 
     utils.startTest(@"Timestamps advance over time")
-    utils.setCheckCountPerTest(2)
+    utils.setCheckCountPerTest(3)
 
     expDate := (2026 - 1980) << 9 | 3 << 5 | 15
     expTime := 10 << TIME_HOUR_SHIFT
 
-    sd.setDate(2026, 3, 15, 10, 0, 0)
+    bSteps := sd.setDate(2026, 3, 15, 10, 0, 0) == sd.SUCCESS
 
     ' Create file A immediately
-    sd.deleteFile(@tsTestFile1)
-    handle := sd.createFileNew(@tsTestFile1)
-    noteCreate(@"create file A", handle)
-    if handle >= 0
-        sd.writeHandle(handle, @tsContent, strsize(@tsContent))
-        sd.closeFileHandle(handle)
+    bSteps := writeStamped(@tsTestFile1, @"create file A") AND bSteps
 
     ' Wait 5 seconds for the clock to advance (2-second FAT units: at least 2 of them)
-    waitSlicesMs(5000)
+    cp.waitSlicesMs(5000)
 
     ' Create file B
-    sd.deleteFile(@tsTestFile2)
-    handle := sd.createFileNew(@tsTestFile2)
-    noteCreate(@"create file B", handle)
-    if handle >= 0
-        sd.writeHandle(handle, @tsContent, strsize(@tsContent))
-        sd.closeFileHandle(handle)
+    bSteps := writeStamped(@tsTestFile2, @"create file B") AND bSteps
+    utils.evaluateSubBool(bSteps, @"the clock set, both files created, written and closed", true)
 
     ' Read both directory entries from the card
     foundA, dateA, timeA := readEntryStamp(@tsName1Entry)
@@ -588,299 +553,21 @@ PRI runTest3_TimestampsAdvance() | handle, foundA, foundB, dateA, dateB, timeA, 
     debug[utils.CH_DETAIL]("  A date ", uhex_(dateA), " time ", uhex_(timeA), "; B date ", uhex_(dateB), " time ", uhex_(timeB), "; ticks apart ", sdec_(ticksApart), "; expected date ", uhex_(expDate), " time ", uhex_(expTime))
 
 
-PRI runTest4_DefaultTimestamp() | wrtDate, wrtTime, month, day, year, found, handle
-' Verify the timestamp date fields (year, month, day) in the directory entry are the ones
-' setDate() set, which is also what places them in their valid FAT32 ranges.
+PRI writeStamped(pName, pStep) : bOk | handle, written
+' Make a file of tsContent: delete the name, create it, write the content and close it.
 '
-' @local wrtTime - time field of the entry, printed with the date
-' @local handle - write handle for this test's OWN fixture (see below)
+' @param pName - The file's name
+' @param pStep - The create's step name, printed when the create fails
+' @returns bOk - TRUE when the create, the write and the close all succeeded
+' @local handle - The file's handle
+' @local written - The write's count
 
-    utils.startTest(@"Timestamp fields are valid ranges")
-    utils.setCheckCountPerTest(4)
-
-    ' Write this test's OWN fixture rather than inheriting whatever T3 left behind.
-    ' Inherited, this test read a file whose timestamp another test had set, so a
-    ' failure here pointed at T3 and a T3 failure produced a second failure here.
-    ' Self-contained, a failure means the DATE FIELDS themselves are out of range.
-    sd.setDate(2026, 3, 15, 14, 30, 0)
-    sd.deleteFile(@tsTestFile1)
-    handle := sd.createFileNew(@tsTestFile1)
-    utils.evaluateSubBool(noteCreate(@"create fixture", handle), @"create this test's own fixture", true)
+    sd.deleteFile(pName)
+    handle := sd.createFileNew(pName)
+    bOk := noteCreate(pStep, handle)
     if handle >= 0
-        sd.writeHandle(handle, @tsContent, strsize(@tsContent))
-        sd.closeFileHandle(handle)
-
-    ' Read the timestamp from the card and compare each field with what was set
-    found, wrtDate, wrtTime := readEntryStamp(@tsName1Entry)
-    debug[utils.CH_DETAIL]("  entry date ", uhex_(wrtDate), " time ", uhex_(wrtTime))
-
-    if found
-        year := (wrtDate >> 9) + 1980
-        month := (wrtDate >> 5) & $0F
-        day := wrtDate & $1F
-        utils.evaluateSubValue(year, @"year", 2026)
-        utils.evaluateSubValue(month, @"month", 3)
-        utils.evaluateSubValue(day, @"day", 15)
-    else
-        utils.evaluateSubBool(false, @"year valid", true)
-        utils.evaluateSubBool(false, @"month valid", true)
-        utils.evaluateSubBool(false, @"day valid", true)
-    utils.showSubTestResults()
-
-
-PRI runTest5_GetDateRoundTrip() | status, year, month, day, hour, minute, second
-' Verify getDate returns the same values previously set via setDate.
-'
-
-    utils.startTest(@"getDate round-trip matches setDate")
-    utils.setCheckCountPerTest(6)
-
-    status := sd.setDate(2026, 3, 15, 14, 30, 0)
-
-    year, month, day, hour, minute, second := sd.getDate()
-
-    utils.evaluateSubValue(year, @"year", 2026)
-    utils.evaluateSubValue(month, @"month", 3)
-    utils.evaluateSubValue(day, @"day", 15)
-    utils.evaluateSubValue(hour, @"hour", 14)
-    utils.evaluateSubValue(minute, @"minute", 30)
-    utils.evaluateSubValue(second, @"second", 0)
-    utils.showSubTestResults()
-
-
-PRI runTest6_GetDateAdvances() | year, month, day, hour, minute, second, sec1, sec2
-' Verify getDate reports advancing time after a multi-second wait.
-'
-
-    utils.startTest(@"getDate advances after 5 seconds")
-    utils.setCheckCountPerTest(2)
-
-    sd.setDate(2026, 3, 15, 14, 30, 0)
-    year, month, day, hour, minute, second := sd.getDate()
-    sec1 := hour * 3600 + minute * 60 + second
-
-    waitSlicesMs(5000)
-
-    year, month, day, hour, minute, second := sd.getDate()
-    sec2 := hour * 3600 + minute * 60 + second
-
-    ' getDate() reads seconds in FAT's 2-second units, so five seconds read as 4 s, and as
-    ' 6 s only when the wait ran long
-    utils.evaluateSubBool(sec2 > sec1, @"time advanced", true)
-    utils.evaluateSubBool(sec2 - sec1 >= 4 AND sec2 - sec1 <= 6, @"advanced 4 to 6 s", true)
-    utils.showSubTestResults()
-
-    debug[utils.CH_DETAIL]("  sec1=", udec_(sec1), " sec2=", udec_(sec2), " delta=", udec_(sec2 - sec1))
-
-PRI runTest7_SetDateValidation() | status, year, month, day, hour, minute, second
-' Every out-of-range field must reject with E_INVALID_PARAM and leave the
-' previously-set date active (a reject must not half-apply fields).
-' setHighSpeedNegotiation() also produces E_INVALID_PARAM (covered in
-' SD_RT_v180_contract_tests); this suite owns the setDate limb.
-
-    utils.startTest(@"setDate rejects each out-of-range field")
-    utils.setCheckCountPerTest(13)
-    sd.setDate(2026, 3, 15, 14, 30, 0)                  ' known-good baseline the rejects must preserve
-    utils.evaluateSubValue(sd.setDate(1979, 3, 15, 14, 30, 0), @"year 1979 rejected", sd.E_INVALID_PARAM)
-    utils.evaluateSubValue(sd.setDate(2108, 3, 15, 14, 30, 0), @"year 2108 rejected", sd.E_INVALID_PARAM)
-    utils.evaluateSubValue(sd.setDate(2026, 0, 15, 14, 30, 0), @"month 0 rejected", sd.E_INVALID_PARAM)
-    utils.evaluateSubValue(sd.setDate(2026, 13, 15, 14, 30, 0), @"month 13 rejected", sd.E_INVALID_PARAM)
-    utils.evaluateSubValue(sd.setDate(2026, 3, 0, 14, 30, 0), @"day 0 rejected", sd.E_INVALID_PARAM)
-    utils.evaluateSubValue(sd.setDate(2026, 3, 32, 14, 30, 0), @"day 32 rejected", sd.E_INVALID_PARAM)
-    utils.evaluateSubValue(sd.setDate(2026, 3, 15, 24, 30, 0), @"hour 24 rejected", sd.E_INVALID_PARAM)
-    utils.evaluateSubValue(sd.setDate(2026, 3, 15, 14, 60, 0), @"minute 60 rejected", sd.E_INVALID_PARAM)
-    utils.evaluateSubValue(sd.setDate(2026, 3, 15, 14, 30, 60), @"second 60 rejected", sd.E_INVALID_PARAM)
-    ' Negative time fields need an explicit lower bound (signed compares) -- otherwise
-    ' they are accepted and stamped as garbage
-    utils.evaluateSubValue(sd.setDate(2026, 3, 15, -1, 30, 0), @"hour -1 rejected", sd.E_INVALID_PARAM)
-    utils.evaluateSubValue(sd.setDate(2026, 3, 15, 14, -1, 0), @"minute -1 rejected", sd.E_INVALID_PARAM)
-    utils.evaluateSubValue(sd.setDate(2026, 3, 15, 14, 30, -1), @"second -1 rejected", sd.E_INVALID_PARAM)
-    ' The baseline survived every reject (seconds may have ticked; the
-    ' coarser fields cannot have)
-    year, month, day, hour, minute, second := sd.getDate()
-    utils.evaluateSubBool(year == 2026 AND month == 3 AND day == 15 AND hour == 14, @"previous date still active", true)
-    utils.showSubTestResults()
-
-    utils.startTest(@"setDate accepts valid boundary values")
-    utils.setCheckCountPerTest(3)
-    utils.evaluateSubValue(sd.setDate(2026, 1, 1, 0, 0, 0), @"month 1 / day 1 / hour 0 accepted", 0)
-    utils.evaluateSubValue(sd.setDate(2026, 12, 31, 23, 59, 59), @"month 12 / day 31 / hour 23 accepted", 0)
-    status := sd.setDate(2026, 3, 15, 14, 30, 0)        ' restore a mid-range date for anything after us
-    utils.evaluateSubValue(status, @"baseline restored", 0)
-    utils.showSubTestResults()
-
-PRI runTest8_ClockSaturates() | status, year, month, day, hour, minute, second
-' The year field of a FAT timestamp is 7 bits (1980 .. 2107), so the live clock has no year
-' after 2107. Started two seconds short of 2107-12-31 23:59:58, it must reach that instant
-' and stay on it: carrying out of it would wrap the year field to 1980. Five seconds take the
-' clock past midnight into the day after the last, which it must not show. A refused year
-' is already pinned by "setDate rejects each out-of-range field".
-
-    utils.startTest(@"The clock stops at 2107-12-31 23:59:58 and does not wrap to 1980")
-    utils.setCheckCountPerTest(3)
-    status := sd.setDate(2107, 12, 31, 23, 59, 56)
-    utils.evaluateSubValue(status, @"setDate() accepts the last year", sd.SUCCESS)
-    waitSlicesMs(5000)                                  ' real elapsed time is what is observed: past midnight
-    year, month, day, hour, minute, second := sd.getDate()
-    utils.evaluateSubBool(year == 2107 AND month == 12 AND day == 31, @"still 2107-12-31 (it did not carry into 1980)", true)
-    utils.evaluateSubBool(hour == 23 AND minute == 59 AND second == 58, @"held at 23:59:58", true)
-    utils.showSubTestResults()
-    status := sd.setDate(2026, 3, 15, 14, 30, 0)        ' restore a mid-range date for anything after us
-
-PRI testYearCarry() | status, year, month, day, hour, minute, second
-' Two seconds before the end of 2026, three seconds carry the clock through midnight into
-' 2027-01-01: the seconds carry into the day, and the day number past the year's last day
-' reads as the next year's first.
-'
-' Without the day carry the seconds wrap and the day stays: 2026-12-31 00:00:0x.
-'
-' @local status - setDate()'s result
-' @local year - getDate() year (and month, day, hour, minute, second)
-
-    utils.startTest(@"The clock carries 2026-12-31 23:59:58 into 2027-01-01 00:00")
-    utils.setCheckCountPerTest(2)
-    status := sd.setDate(2026, 12, 31, 23, 59, 58)
-    waitSlicesMs(CARRY_WAIT_MS)
-    year, month, day, hour, minute, second := sd.getDate()
-    debug[utils.CH_DETAIL]("  3 s after 2026-12-31 23:59:58: ", udec_(year), "-", udec_(month), "-", udec_(day), " ", udec_(hour), ":", udec_(minute), ":", udec_(second))
-    utils.evaluateSubValue(status, @"setDate()", sd.SUCCESS)
-    utils.evaluateSubBool(year == 2027 AND month == 1 AND day == 1 AND hour == 0 AND minute == 0 AND second <= 2, @"reads 2027-01-01 00:00:00 to 00:00:02", true)
-    utils.showSubTestResults()
-
-PRI testLeapDays() | status, year, month, day, hour, minute, second, bLeap2028, bNot2100
-' The leap-year rule at both of its edges in the FAT range. 2028 is a leap year: 2028-02-29
-' is accepted, and 2028-02-28 23:59:58 carries into 2028-02-29. 2100 is not one: 2100-02-29
-' is refused, and 2100-02-28 23:59:58 carries into 2100-03-01.
-'
-' Two places hold the rule: setDate()'s day check (daysInMonth(), through isLeapYear()) and
-' the clock's calendar walk, which writes the same rule out. Without the 2100 exception in the
-' first, 2100-02-29 is accepted; without it in the walk's month step, the carry reads
-' 2100-02-29.
-'
-' @local status - setDate()'s result for the accepted leap day
-' @local year - getDate() year (and month, day, hour, minute, second)
-' @local bLeap2028 - The 2028 carry read 2028-02-29
-' @local bNot2100 - The 2100 carry read 2100-03-01
-
-    utils.startTest(@"The clock carries into 2028-02-29, and from 2100-02-28 into 2100-03-01 (2100 is not a leap year)")
-    utils.setCheckCountPerTest(4)
-    utils.evaluateSubValue(sd.setDate(2100, 2, 29, 12, 0, 0), @"setDate(2100-02-29) refused", sd.E_INVALID_PARAM)
-    status := sd.setDate(2028, 2, 29, 12, 0, 0)
-    utils.evaluateSubValue(status, @"setDate(2028-02-29) accepted", sd.SUCCESS)
-
-    sd.setDate(2028, 2, 28, 23, 59, 58)
-    waitSlicesMs(CARRY_WAIT_MS)
-    year, month, day, hour, minute, second := sd.getDate()
-    debug[utils.CH_DETAIL]("  3 s after 2028-02-28 23:59:58: ", udec_(year), "-", udec_(month), "-", udec_(day), " ", udec_(hour), ":", udec_(minute), ":", udec_(second))
-    bLeap2028 := (year == 2028 AND month == 2 AND day == 29 AND hour == 0 AND minute == 0 AND second <= 2)
-    utils.evaluateSubBool(bLeap2028, @"2028-02-28 23:59:58 plus 3 s reads 2028-02-29 00:00", true)
-
-    sd.setDate(2100, 2, 28, 23, 59, 58)
-    waitSlicesMs(CARRY_WAIT_MS)
-    year, month, day, hour, minute, second := sd.getDate()
-    debug[utils.CH_DETAIL]("  3 s after 2100-02-28 23:59:58: ", udec_(year), "-", udec_(month), "-", udec_(day), " ", udec_(hour), ":", udec_(minute), ":", udec_(second))
-    bNot2100 := (year == 2100 AND month == 3 AND day == 1 AND hour == 0 AND minute == 0 AND second <= 2)
-    utils.evaluateSubBool(bNot2100, @"2100-02-28 23:59:58 plus 3 s reads 2100-03-01 00:00", true)
-    utils.showSubTestResults()
-
-PRI testDayNumberRoundTrip() | bMax
-' The clock keeps a date as a day number since 1980-01-01. The caller's conversion
-' (dateToDay()) and the worker's calendar walk are each other's inverse: setDate() then
-' getDate() returns the date given, at 1980-01-01 (day 0), 1999-12-31, 2000-02-29 (2000 is a
-' leap year), 2100-03-01 (2100 is not) and 2107-12-31 (the last day). The day numbers of
-' 2000-02-29, 2100-03-01 and 2107-12-31 are compared with numbers counted by hand, and the
-' last is MAX_FAT_DAY.
-'
-' The pairs cross 2100, so the walk's copy of the leap-year rule cannot drift from the one
-' dateToDay() uses: a rule without the 2100 exception on either side moves 2100-03-01 and
-' 2107-12-31 by a day. dateToDay()'s year loop without its guard counts 1980 down to 1979
-' for 1980, two years, so 1980-01-01 reads back as 1982-01-01.
-'
-' @local bMax - dateToDay(2107-12-31) is MAX_FAT_DAY, which is 46 750
-
-    utils.startTest(@"dateToDay() of 2107-12-31 is MAX_FAT_DAY (46 750), and setDate() then getDate() agree from 1980 to 2107, across 2000 and 2100")
-    utils.setCheckCountPerTest(8)
-    bMax := (sd.debugDateToDay(2107, 12, 31) == sd.MAX_FAT_DAY) AND (sd.MAX_FAT_DAY == DAY_2107_12_31)
-    debug[utils.CH_DETAIL]("  day numbers: 2000-02-29 ", udec_(sd.debugDateToDay(2000, 2, 29)), ", 2100-03-01 ", udec_(sd.debugDateToDay(2100, 3, 1)), ", 2107-12-31 ", udec_(sd.debugDateToDay(2107, 12, 31)), "; MAX_FAT_DAY ", udec_(sd.MAX_FAT_DAY))
-    utils.evaluateSubBool(bMax, @"dateToDay(2107-12-31) == MAX_FAT_DAY == 46 750", true)
-    utils.evaluateSubValue(sd.debugDateToDay(2000, 2, 29), @"dateToDay(2000-02-29)", DAY_2000_02_29)
-    utils.evaluateSubValue(sd.debugDateToDay(2100, 3, 1), @"dateToDay(2100-03-01)", DAY_2100_03_01)
-    utils.evaluateSubBool(dateRoundTrips(1980, 1, 1), @"1980-01-01 reads back", true)
-    utils.evaluateSubBool(dateRoundTrips(1999, 12, 31), @"1999-12-31 reads back", true)
-    utils.evaluateSubBool(dateRoundTrips(2000, 2, 29), @"2000-02-29 reads back", true)
-    utils.evaluateSubBool(dateRoundTrips(2100, 3, 1), @"2100-03-01 reads back", true)
-    utils.evaluateSubBool(dateRoundTrips(2107, 12, 31), @"2107-12-31 reads back", true)
-    utils.showSubTestResults()
-    sd.setDate(2026, 3, 15, 14, 30, 0)                  ' restore a mid-range date for anything after us
-
-PRI testStopEndsTheClock() | setStatus, stopStatus, workerCog, mountStatus, bAfterStop, bAfterStart, bAfterMount, year, month, day, hour, minute, second
-' The clock belongs to the driver session. stop() ends it: getDate() then reads the mount
-' default exactly, and still does after start() (a new session with no date and no volume).
-' The next mount(), with no setDate(), starts the new session's clock at the default.
-'
-' A getDate() that read the ended session's clock after stop(), or a start() whose session kept
-' that clock, would read 2030-06-15 12:00.
-'
-' @local setStatus - setDate()'s result
-' @local stopStatus - stop()'s result
-' @local workerCog - start()'s result
-' @local mountStatus - mount()'s result
-' @local bAfterStop - getDate() read the default exactly after stop()
-' @local bAfterStart - getDate() read the default exactly after start()
-' @local bAfterMount - getDate() read 2009-01-27 07:00:00 to 07:00:04 after mount()
-' @local year - getDate() year (and month, day, hour, minute, second)
-
-    utils.startTest(@"stop() ends the clock: getDate() then reads 2009-01-27 07:00:00, still does after start(), and the next mount() starts the clock there")
-    utils.setCheckCountPerTest(7)
-    setStatus := sd.setDate(2030, 6, 15, 12, 0, 0)
-    stopStatus := sd.stop()
-    year, month, day, hour, minute, second := sd.getDate()
-    debug[utils.CH_DETAIL]("  after stop(): ", udec_(year), "-", udec_(month), "-", udec_(day), " ", udec_(hour), ":", udec_(minute), ":", udec_(second))
-    bAfterStop := isDefaultExactly(year, month, day, hour, minute, second)
-    workerCog := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    year, month, day, hour, minute, second := sd.getDate()
-    debug[utils.CH_DETAIL]("  after start(): ", udec_(year), "-", udec_(month), "-", udec_(day), " ", udec_(hour), ":", udec_(minute), ":", udec_(second))
-    bAfterStart := isDefaultExactly(year, month, day, hour, minute, second)
-    mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    year, month, day, hour, minute, second := sd.getDate()
-    debug[utils.CH_DETAIL]("  after mount(): ", udec_(year), "-", udec_(month), "-", udec_(day), " ", udec_(hour), ":", udec_(minute), ":", udec_(second))
-    bAfterMount := (year == DEFAULT_YEAR AND month == DEFAULT_MONTH AND day == DEFAULT_DAY AND hour == DEFAULT_HOUR AND minute == 0 AND second <= DEFAULT_SLACK_SEC)
-    utils.evaluateSubValue(setStatus, @"setDate(2030-06-15 12:00:00)", sd.SUCCESS)
-    utils.evaluateSubValue(stopStatus, @"stop()", sd.SUCCESS)
-    utils.evaluateSubBool(bAfterStop, @"getDate() after stop() reads 2009-01-27 07:00:00 exactly", true)
-    utils.evaluateSubValue(workerCog, @"start() runs the worker on its mapped cog", utils.COG_WORKER)
-    utils.evaluateSubBool(bAfterStart, @"getDate() after start() reads 2009-01-27 07:00:00 exactly", true)
-    utils.evaluateSubValue(mountStatus, @"mount()", sd.SUCCESS)
-    utils.evaluateSubBool(bAfterMount, @"getDate() after mount() reads 2009-01-27 07:00:00 to 07:00:04", true)
-    utils.showSubTestResults()
-    sd.setDate(2026, 3, 15, 14, 30, 0)                  ' restore a mid-range date for anything after us
-
-PRI testRemountKeepsTheClock() | setStatus, unmountStatus, mountStatus, year, month, day, hour, minute, second
-' unmount() and mount() inside a session keep its clock: it runs while no volume is mounted,
-' and the mount applies its default only to a session with no date. After a 3 s unmounted
-' wait and the mount, 2030-06-15 12:00:00 reads 12:00:02 to 12:00:06.
-'
-' A mount that applied its default unconditionally would read 2009-01-27 07:00.
-'
-' @local setStatus - setDate()'s result
-' @local unmountStatus - unmount()'s result
-' @local mountStatus - mount()'s result
-' @local year - getDate() year (and month, day, hour, minute, second)
-
-    utils.startTest(@"unmount() and mount() keep the clock: 2030-06-15 12:00:00 reads 12:00:02 to 12:00:06 after 3 s unmounted and a mount")
-    utils.setCheckCountPerTest(4)
-    setStatus := sd.setDate(2030, 6, 15, 12, 0, 0)
-    unmountStatus := sd.unmount()
-    waitSlicesMs(CARRY_WAIT_MS)
-    mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    year, month, day, hour, minute, second := sd.getDate()
-    debug[utils.CH_DETAIL]("  after the remount: ", udec_(year), "-", udec_(month), "-", udec_(day), " ", udec_(hour), ":", udec_(minute), ":", udec_(second))
-    utils.evaluateSubValue(setStatus, @"setDate(2030-06-15 12:00:00)", sd.SUCCESS)
-    utils.evaluateSubValue(unmountStatus, @"unmount()", sd.SUCCESS)
-    utils.evaluateSubValue(mountStatus, @"mount()", sd.SUCCESS)
-    utils.evaluateSubBool(year == 2030 AND month == 6 AND day == 15 AND hour == 12 AND minute == 0 AND second >= 2 AND second <= 6, @"getDate() reads 2030-06-15 12:00:02 to 12:00:06", true)
-    utils.showSubTestResults()
-    sd.setDate(2026, 3, 15, 14, 30, 0)                  ' restore a mid-range date for anything after us
+        written := sd.writeHandle(handle, @tsContent, strsize(@tsContent))
+        bOk := sd.closeFileHandle(handle) == sd.SUCCESS AND written == strsize(@tsContent) AND bOk
 
 PRI testHoldPastWrap() | holdMs, bSettled, bHeld, holdResult, commandMs, clockElapsed, realElapsed, stampDelta, handle, found, wrtDate, wrtTime
 ' The worker is held, by the holder's CMD_TEST_HOLD, for one counter wrap plus at least 4 s
@@ -911,22 +598,22 @@ PRI testHoldPastWrap() | holdMs, bSettled, bHeld, holdResult, commandMs, clockEl
     utils.startTest(@"A hold of more than one counter wrap loses no clock time: the clock and a file stamped right after it are within 2 s of this cog's count")
     utils.setCheckCountPerTest(6)
     holdMs := (($FFFF_FFFF +/ clkfreq) + 4) * MS_PER_SECOND
-    bSettled := waitSettled()
-    swStart()
+    bSettled := cp.waitSettled()
+    cp.swStart()
     sd.setDate(2026, 3, 15, LONG_TEST_HOUR, 0, 0)
-    bHeld := holdPost(holdMs)
-    holdResult := holdCollect(holdMs + HOLD_SLACK_MS)
-    commandMs := swPoll()
+    bHeld := cp.holdPost(holdMs)
+    holdResult := cp.holdCollect(holdMs + HOLD_SLACK_MS)
+    commandMs := cp.swPoll()
     sd.deleteFile(@tsTestFile4)
     handle := sd.createFileNew(@tsTestFile4)
     if handle >= 0
         sd.closeFileHandle(handle)
     found, wrtDate, wrtTime := readEntryStamp(@tsName4Entry)
-    stampDelta := stampSecs(wrtTime) - (LONG_TEST_HOUR * SECONDS_PER_HOUR + swPoll() / MS_PER_SECOND)
+    stampDelta := stampSecs(wrtTime) - (LONG_TEST_HOUR * SECONDS_PER_HOUR + cp.swPoll() / MS_PER_SECOND)
     sd.deleteFile(@tsTestFile4)
-    swWaitMs(POST_COMMAND_WAIT_MS)
+    cp.swWaitMs(POST_COMMAND_WAIT_MS)
     clockElapsed := clockElapsedSince(LONG_TEST_HOUR)
-    realElapsed := swPoll() / MS_PER_SECOND
+    realElapsed := cp.swPoll() / MS_PER_SECOND
     debug[utils.CH_DETAIL]("  hold ", udec_(holdMs), " ms; collected after ", udec_(commandMs), " ms; clock elapsed ", sdec_(clockElapsed), " s, counted ", sdec_(realElapsed), " s; new file's stamp off by ", sdec_(stampDelta), " s")
     utils.evaluateSubBool(bSettled, @"STAGING: the clock settled before the hold", true)
     utils.evaluateSubBool(bHeld, @"the holder's hold was posted and taken by the worker", true)
@@ -936,103 +623,6 @@ PRI testHoldPastWrap() | holdMs, bSettled, bHeld, holdResult, commandMs, clockEl
     utils.evaluateSubBool(found AND (ABS stampDelta) <= CLOCK_TOLERANCE_SEC, @"a file created right after the hold carries a stamp within 2 s of the counted time", true)
     utils.showSubTestResults()
     sd.setDate(2026, 3, 15, 14, 30, 0)                  ' restore a mid-range date for anything after us
-
-PRI testGetDateBehindLongCommand() | holdMs, bSettled, bHeld, bTaken, bDone, holdStartMs, holdEndMs, holdResult, baseSecs, offSecs, t0
-' getDate() is a request the worker serves. With the clock settled and set, the holder's
-' CMD_TEST_HOLD holds the worker for one counter wrap plus at least 4 s (17 s at 320 MHz), one
-' single command longer than a wrap; once the worker is serving it, the sampler cog calls
-' getDate() once. That call waits for the hold: it returns no sooner than the hold's length
-' after the hold began (within HOLD_TOLERANCE_MS), ERROR() reads SUCCESS, and the time it returns
-' is the time this cog counted since setDate() at the moment the call returned, within 2 s. The
-' call and its return are timed on this cog's stopwatch, which this cog keeps polled meanwhile.
-'
-' Fails on a getDate() that does not poll the worker: computed on the calling cog it returns at
-' once, some 17 s before the hold ends, so "it returned after the hold" fails. Fails as well on a
-' worker whose reading after settle carried only the lower long's difference: the answer is one
-' wrap (13.42 s) early.
-'
-' @local holdMs - The hold, in ms
-' @local bSettled - The clock settled before the test began
-' @local bHeld - The holder posted the hold and the worker took it
-' @local bTaken - The sampler took the one-shot call within HELPER_WAIT_MS
-' @local bDone - The sampler's call returned within the hold and its slack
-' @local holdStartMs - This cog's stopwatch when the worker was seen serving the hold
-' @local holdEndMs - ... and when the holder had collected it
-' @local holdResult - The hold's result, from the holder's getResult()
-' @local baseSecs - The time setDate() was given, as seconds since 1980-01-01
-' @local offSecs - The sampler's reading minus the set time plus the count at its return, in seconds
-' @local t0 - GETCT() when a bounded wait began
-
-    utils.startTest(@"getDate() from another cog during a hold of more than one counter wrap waits for the hold and returns the time within 2 s")
-    utils.setCheckCountPerTest(8)
-    holdMs := (($FFFF_FFFF +/ clkfreq) + 4) * MS_PER_SECOND
-    bSettled := waitSettled()
-    baseSecs := sd.debugDateToDay(2026, 3, 15) * SECONDS_PER_DAY + LONG_TEST_HOUR * SECONDS_PER_HOUR
-    samplerStopRun()
-    swStart()
-    sd.setDate(2026, 3, 15, LONG_TEST_HOUR, 0, 0)
-    bHeld := holdPost(holdMs)
-    holdStartMs := swPoll()
-    so_taken := 0
-    so_done := 0
-    so_err := sd.E_NOT_MOUNTED
-    sp_cmd := SP_ONCE
-    t0 := GETCT()
-    repeat until so_taken OR msSince(t0) >= HELPER_WAIT_MS
-        swPoll()
-    bTaken := (so_taken <> 0)
-    holdResult := holdCollect(holdMs + HOLD_SLACK_MS)   ' polls this cog's stopwatch throughout
-    holdEndMs := swPoll()
-    t0 := GETCT()
-    repeat until so_done OR msSince(t0) >= HELPER_WAIT_MS
-        swPoll()
-    bDone := (so_done <> 0)
-    offSecs := so_secs - (baseSecs + so_ret_ms / MS_PER_SECOND)
-    debug[utils.CH_DETAIL]("  hold ", udec_(holdMs), " ms from ", udec_(holdStartMs), " to ", udec_(holdEndMs), " ms; getDate() called at ", udec_(so_call_ms), " ms, returned at ", udec_(so_ret_ms), " ms, ERROR() ", sdec_(so_err), ", ", sdec_(offSecs), " s from the count")
-    utils.evaluateSubBool(bSettled, @"STAGING: the clock settled before the hold", true)
-    utils.evaluateSubBool(bHeld, @"STAGING: the holder's hold was posted and taken by the worker", true)
-    utils.evaluateSubBool(bTaken AND so_call_ms <= holdStartMs + HELPER_WAIT_MS, @"STAGING: the sampler called getDate() within a second of the hold's start", true)
-    utils.evaluateSubBool(holdResult >= 0, @"the hold completed", true)
-    utils.evaluateSubBool(bDone, @"the sampler's getDate() returned", true)
-    utils.evaluateSubBool(bDone AND so_ret_ms + HOLD_TOLERANCE_MS >= holdStartMs + holdMs, @"getDate() returned only once the hold was over: it waited for the worker", true)
-    utils.evaluateSubValue(so_err, @"ERROR() after the sampler's getDate()", sd.SUCCESS)
-    utils.evaluateSubBool(bDone AND (ABS offSecs) <= CLOCK_TOLERANCE_SEC, @"getDate() returns the time counted at its return, within 2 s", true)
-    utils.showSubTestResults()
-    sd.setDate(2026, 3, 15, 14, 30, 0)                  ' restore a mid-range date for anything after us
-
-PRI testGetDateRefusedWhileAsync() | status, err, year, month, day, hour, minute, second, bZero, holdResult, yearAfter
-' A cog whose own async operation is outstanding is refused by getDate(), as by every blocking
-' call: this cog posts startTestHold(ASYNC_HOLD_MS) as its own async request, then calls
-' getDate(), which returns 0 in all six values with ERROR() E_ASYNC_BUSY. Once the hold is
-' collected, getDate() is served again and reads the year set.
-'
-' Fails on a getDate() computed on the calling cog: it returned the time with nothing refused, so
-' the six values are not 0 and ERROR() still reads what startTestHold() left there.
-'
-' @local status - startTestHold()'s result
-' @local err - ERROR() just after the refused getDate()
-' @local year - The refused getDate()'s year (and month, day, hour, minute, second)
-' @local bZero - All six values were 0
-' @local holdResult - The hold's result, from getResult()
-' @local yearAfter - getDate()'s year once the hold was collected
-
-    utils.startTest(@"getDate() from a cog with its own async operation outstanding is refused: all six values 0 and ERROR() E_ASYNC_BUSY")
-    utils.setCheckCountPerTest(5)
-    sd.setDate(2026, 3, 15, 14, 30, 0)
-    status := sd.startTestHold(ASYNC_HOLD_MS)
-    year, month, day, hour, minute, second := sd.getDate()
-    err := sd.ERROR()
-    holdResult := sd.getResult()
-    bZero := (year == 0 AND month == 0 AND day == 0 AND hour == 0 AND minute == 0 AND second == 0)
-    ifnot bZero
-        utils.noteValues6(@"  the refused getDate() read %u-%u-%u %u:%u:%u", year, month, day, hour, minute, second)
-    yearAfter, _, _, _, _, _ := sd.getDate()
-    utils.evaluateSubValue(status, @"startTestHold() queued this cog's async hold", sd.PENDING)
-    utils.evaluateSubBool(bZero, @"getDate() while it is outstanding returns 0 in all six values", true)
-    utils.evaluateSubValue(err, @"ERROR() after that getDate()", sd.E_ASYNC_BUSY)
-    utils.evaluateSubBool(holdResult >= 0, @"the hold completed and was collected", true)
-    utils.evaluateSubValue(yearAfter, @"getDate()'s year once the hold is collected", 2026)
-    utils.showSubTestResults()
 
 PRI runTest9_LongCommandKeepsClock()
 ' A real command that holds the worker for more than one counter wrap plus 3 s must cost the
@@ -1071,26 +661,26 @@ PRI longScanKeepsClock(pTitle, scanMs) | bSettled, status, refused, freeCount, c
 
     utils.startTest(pTitle)
     utils.setCheckCountPerTest(8)
-    bSettled := waitSettled()
-    swStart()
+    bSettled := cp.waitSettled()
+    cp.swStart()
     sd.setDate(2026, 3, 15, LONG_TEST_HOUR, 0, 0)
     status := sd.startTestLongScan(scanMs)
     refused := sd.setDate(2031, 1, 1, 0, 0, 0)          ' this cog's own request is outstanding
     if status == sd.PENDING
-        repeat until sd.isComplete() OR swPoll() > scanMs + SCAN_SLACK_MS
+        repeat until sd.isComplete() OR cp.swPoll() > scanMs + SCAN_SLACK_MS
     freeCount := sd.getResult()
-    commandMs := swPoll()
+    commandMs := cp.swPoll()
     passes := sd.debugLongScanPasses()
     sd.deleteFile(@tsTestFile4)
     handle := sd.createFileNew(@tsTestFile4)
     if handle >= 0
         sd.closeFileHandle(handle)
     found, wrtDate, wrtTime := readEntryStamp(@tsName4Entry)
-    stampDelta := stampSecs(wrtTime) - (LONG_TEST_HOUR * SECONDS_PER_HOUR + swPoll() / MS_PER_SECOND)
+    stampDelta := stampSecs(wrtTime) - (LONG_TEST_HOUR * SECONDS_PER_HOUR + cp.swPoll() / MS_PER_SECOND)
     sd.deleteFile(@tsTestFile4)
-    swWaitMs(POST_COMMAND_WAIT_MS)
+    cp.swWaitMs(POST_COMMAND_WAIT_MS)
     clockElapsed := clockElapsedSince(LONG_TEST_HOUR)
-    realElapsed := swPoll() / MS_PER_SECOND
+    realElapsed := cp.swPoll() / MS_PER_SECOND
     debug[utils.CH_DETAIL]("  scan of ", udec_(scanMs), " ms requested: ", udec_(passes), " whole-FAT scans in ", udec_(commandMs), " ms, result ", sdec_(freeCount), "; clock elapsed ", sdec_(clockElapsed), " s, counted ", sdec_(realElapsed), " s; new file's stamp off by ", sdec_(stampDelta), " s")
     utils.evaluateSubBool(bSettled, @"STAGING: the clock settled before the scan", true)
     utils.evaluateSubValue(status, @"startTestLongScan() queued", sd.PENDING)
@@ -1103,534 +693,76 @@ PRI longScanKeepsClock(pTitle, scanMs) | bSettled, status, refused, freeCount, c
     utils.showSubTestResults()
     sd.setDate(2026, 3, 15, 14, 30, 0)                  ' restore a mid-range date for anything after us
 
-PRI testSetDateBehindHold(pTitle, wraps) | holdMs, wrapSecs, wrapRem, bHeld, status, hz, day, sod, fracClocks, eMs, eSub, lagWraps, lagCt, lagSecs, lagRem, holdResult, errUs, offMs
-' setDate() made behind a hold sets the clock as of the call, however long it waited. This
-' cog holds nothing: the holder posts the hold, and once the worker is serving it this cog
-' marks the instant for the holder's count and calls setDate(), which waits behind the hold.
-' The hold's length is wraps counter wraps plus HOLD_SHORT_SECS (no wrap) or
-' HOLD_WRAP_EXTRA_SECS (one or two wraps).
+PRI testStaleAfterSettle() | bSettled, baseSecs, staleBefore, staleAfter, nStamps, nStampBad, nBad, elapsed, expected, bFound, wrtDate, wrtTime, handle, bUp, wrapMs
+' The per-reading check after settle. The clock is settled and a date is set; the worker's raw
+' upper long then reads 2 wraps behind (testTbStaleNow) until the real one changes at the next
+' rollover. For two wraps, the sampler reads getDate() every 500 ms and this cog makes a file
+' every 2 s: every reading and every stamp is within 2 s of this cog's count, and
+' debugClockStaleSeen() advances, because the worker found its raw upper long behind the
+' carried one and kept the carried value.
 '
-' The holder counts the wait in GETCT() slices from the mark. Then, exact to the clock:
-' debugLastDateLag() counts the same whole wraps (wraps exactly) and the same clocks past them
-' within LAG_TOLERANCE_MS (this test turns {lagWraps, lagCt} into seconds itself, to compare),
-' and the clock's own state (debugClockState(), a request the worker, idle once the hold has
-' ended, serves at once) is the set time plus the count within STATE_TOLERANCE_MS.
+' A worker that took the raw upper long after settle would stamp the files 2 wraps (26.8 s)
+' early until the raw value changed, and its getDate() answers would read as early: both are
+' the worker's own computation from the same reading.
 '
-' The lag's clocks dropped (the date anchored at the instant it was served) is short by the
-' whole wait, 3 s in the first case. The caller's age not published, or the lag taken from
-' the two counter readings alone, is short by every wrap of the wait.
-'
-' @param pTitle - The test's title
-' @param wraps - Counter wraps in the wait: 0, 1 or 2
-' @local holdMs - The hold, in ms
-' @local wrapSecs - One wrap in whole seconds ...
-' @local wrapRem - ... and the clocks past them
-' @local bHeld - The holder posted the hold and the worker took it
-' @local status - setDate()'s result
-' @local hz - debugClockState(): the rate the clock counts at (and day, sod, fracClocks)
-' @local eMs - The holder's count of the wait, in ms ...
-' @local eSub - ... and the clocks past them
-' @local lagWraps - The wait as the worker counted it: whole counter wraps ...
-' @local lagCt - ... and the clocks past them
-' @local lagSecs - The same wait in seconds ...
-' @local lagRem - ... and the clocks past them
-' @local holdResult - The hold's result, from the holder's getResult()
-' @local errUs - The worker's count minus the holder's, in microseconds
-' @local offMs - The clock's state minus the set time plus the holder's count, in ms
+' @local bSettled - The clock was settled before the test began
+' @local baseSecs - The set time as seconds since 1980-01-01
+' @local staleBefore - debugClockStaleSeen() before
+' @local staleAfter - ... and after
+' @local nStamps - Files made
+' @local nStampBad - Stamps more than 2 s from the counted time
+' @local nBad - Sampler readings more than 2 s from the counted time
+' @local elapsed - Seconds this cog counted since setDate()
+' @local expected - A stamp's expected time of day, in seconds
+' @local bFound - A file's entry was found on the card
+' @local wrtDate - Its write date field
+' @local wrtTime - Its write time field
+' @local handle - The file's handle
+' @local bUp - The volume was mounted
+' @local wrapMs - Two wraps, in ms
 
-    utils.startTest(pTitle)
-    if wraps == 2 AND clkfreq < TWO_WRAP_MIN_HZ
-        debug("  clkfreq ", udec_(clkfreq), " Hz: two counter wraps take more than 54 s")
-        utils.recordNotRun(@"the clock is below 160 MHz, where a wait of two counter wraps takes more than 54 s")
-        return
-    utils.setCheckCountPerTest(7)
-    wrapSecs, wrapRem := wrapParts()
-    if wraps == 0
-        holdMs := HOLD_SHORT_SECS * MS_PER_SECOND
-    else
-        holdMs := (wraps * wrapSecs + HOLD_WRAP_EXTRA_SECS) * MS_PER_SECOND + wraps * wrapRem / (clkfreq / 1000)
-
-    sd.testFlagsClear()                                 ' the date-request counts start at 0
-    bHeld := holdPost(holdMs)
-    monStart()
-    status := sd.setDate(2026, 3, 15, LONG_TEST_HOUR, 0, 0)
-    hz, day, sod, fracClocks := readClockState()
-    eMs, eSub := readMonitor()
-    lagWraps, lagCt := sd.debugLastDateLag()
-    holdResult := holdCollect(HOLD_SLACK_MS)
-
-    lagSecs, lagRem := lagToSecs(lagWraps, lagCt)
-    errUs := lagErrorUs(lagSecs, lagRem, eMs, eSub)
-    offMs := clockOffsetMs(hz, day, sod, fracClocks, eMs)
-    debug[utils.CH_DETAIL]("  hold ", udec_(holdMs), " ms for ", udec_(wraps), " wrap(s); counted wait ", udec_(eMs), " ms + ", udec_(eSub), " clocks; worker's lag ", udec_(lagWraps), " wraps + ", udec_(lagCt), " clocks; difference ", sdec_(errUs), " us; clock state off by ", sdec_(offMs), " ms")
-    utils.evaluateSubBool(bHeld, @"the holder's hold was posted and taken by the worker", true)
-    utils.evaluateSubValue(status, @"setDate() behind the hold", sd.SUCCESS)
-    utils.evaluateSubValue(lagWraps, @"debugLastDateLag() counts the wait's whole wraps", wraps)
-    utils.evaluateSubBool((ABS errUs) <= LAG_TOLERANCE_MS * US_PER_MS, @"debugLastDateLag() equals the counted wait within 2 ms", true)
-    utils.evaluateSubBool((ABS offMs) <= STATE_TOLERANCE_MS, @"the clock is the set time plus the counted wait, within 10 ms", true)
-    utils.evaluateSubBool(holdResult >= 0, @"the hold completed", true)
-    utils.evaluateSubBool(eMs >= holdMs - HOLD_TOLERANCE_MS, @"the holder counted a wait of the hold's length", true)
-    utils.showSubTestResults()
-    sd.setDate(2026, 3, 15, 14, 30, 0)                  ' restore a mid-range date for anything after us
-
-PRI testWholeRecord() | c1, c2Ms, baseA, baseB, defSecs, status, idx, nA, nB, nC, nOther, expA, expB, delta, gapMs, waitIdx, bWaitedB
-' A getDate() made while setDate() is writing the clock waits for the whole write and reads a
-' whole date, never a mix of the old date and the new anchor, and never the mount default.
-' setDate(2020-01-01) is made and noted (c1); after a gap of RECORD_GAP_SECS (so that a mixed
-' reading is far from both dates), the sampler reads getDate() every millisecond while
-' setDate(2030-01-01) is made with the worker paused RECORD_PAUSE_MS inside its write of the
-' clock, the date written and the anchor not. A request made during the pause waits behind it,
-' so one reading's answer comes back at least half the pause after the one before it, and that
-' reading is the new date. Every reading is 2020-01-01 plus the time since c1 or 2030-01-01 plus
-' the time since the second call, each within 2 s, judged at the moment its answer came back.
-'
-' Fails on a getDate() computed on the calling cog from a copy of the worker's clock state: a
-' copy taken inside the pause is either refused (it reads the mount default) or mixed (2030-01-01
-' with the 2020 anchor's counter, 10 s or more late), and no reading waits for the pause.
-'
-' @local c1 - GETCT() at the first call
-' @local c2Ms - Whole ms from c1 to the second call
-' @local baseA - 2020-01-01 00:00:00 as seconds since 1980-01-01
-' @local baseB - 2030-01-01 00:00:00 as seconds since 1980-01-01
-' @local defSecs - The mount default as seconds since 1980-01-01
-' @local status - The second setDate()'s result
-' @local idx - Reading being classified
-' @local nA - Readings of the first date
-' @local nB - Readings of the second date
-' @local nC - Readings of the mount default
-' @local nOther - Readings that are none of them, the mount default among them
-' @local expA - A reading's expected value as the first date
-' @local expB - ... and as the second
-' @local delta - A difference
-' @local gapMs - The longest time between two readings' answers
-' @local waitIdx - The reading that ended that gap: the one that waited behind the paused write
-' @local bWaitedB - That reading is the second date
-
-    utils.startTest(@"A getDate() made while setDate() writes the clock waits for the write and reads a whole date: the old one or the new one, never a mix or the mount default")
+    utils.startTest(@"After settle, a worker whose raw upper long reads 2 wraps behind keeps the carried value: stamps and getDate() stay within 2 s for two wraps (simulated erratum E3)")
     utils.setCheckCountPerTest(6)
-    baseA := sd.debugDateToDay(2020, 1, 1) * SECONDS_PER_DAY
-    baseB := sd.debugDateToDay(2030, 1, 1) * SECONDS_PER_DAY
-    defSecs := sd.debugDateToDay(DEFAULT_YEAR, DEFAULT_MONTH, DEFAULT_DAY) * SECONDS_PER_DAY + DEFAULT_HOUR * SECONDS_PER_HOUR
-    c1 := GETCT()
-    sd.setDate(2020, 1, 1, 0, 0, 0)
-    waitSlicesMs(RECORD_GAP_SECS * MS_PER_SECOND)
-    sd.testClkWritePauseMs(RECORD_PAUSE_MS)
-    samplerRunFrom(c1, SAMPLE_FAST_MS)                  ' its elapsed count runs from c1
-    waitSlicesMs(20)                                    ' it is reading before the call is made
-    c2Ms := (GETCT() - c1) +/ (clkfreq / 1000)
-    status := sd.setDate(2030, 1, 1, 0, 0, 0)
-    waitSlicesMs(RECORD_PAUSE_MS * 3)
-    samplerStopRun()
-    sd.testClkWritePauseMs(0)
-    gapMs := 0
-    waitIdx := -1
-    if sp_n > 0
-        repeat idx from 0 to sp_n - 1
-            expA := baseA + sp_ms[idx] / MS_PER_SECOND
-            expB := baseB + (sp_ms[idx] - c2Ms) / MS_PER_SECOND
-            if idx > 0
-                if sp_ms[idx] - sp_ms[idx - 1] > gapMs
-                    gapMs := sp_ms[idx] - sp_ms[idx - 1]
-                    waitIdx := idx
-            if (ABS (sp_secs[idx] - expA)) <= CLOCK_TOLERANCE_SEC
-                nA++
-            elseif (ABS (sp_secs[idx] - expB)) <= CLOCK_TOLERANCE_SEC
-                nB++
-            else
-                nOther++
-                if sp_secs[idx] == defSecs
-                    nC++
-                if nOther <= 3
-                    delta := sp_secs[idx] - expB
-                    utils.noteValues3(@"  a reading that is no whole date: %u s at %u ms (%d s from the second date)", sp_secs[idx], sp_ms[idx], delta)
-    bWaitedB := FALSE
-    if waitIdx >= 0
-        bWaitedB := (ABS (sp_secs[waitIdx] - (baseB + (sp_ms[waitIdx] - c2Ms) / MS_PER_SECOND))) <= CLOCK_TOLERANCE_SEC
-    debug[utils.CH_DETAIL]("  ", udec_(sp_n), " readings: ", udec_(nA), " of the first date, ", udec_(nB), " of the second, ", udec_(nOther), " neither (", udec_(nC), " the mount default); the longest wait ", udec_(gapMs), " ms")
-    utils.evaluateSubValue(status, @"the second setDate()", sd.SUCCESS)
-    utils.evaluateSubBool(nA >= 1 AND nB >= 1, @"STAGING: readings of both dates were taken", true)
-    utils.evaluateSubBool(gapMs >= RECORD_PAUSE_MS / 2, @"a reading waited behind the paused write: two answers at least half the pause apart", true)
-    utils.evaluateSubBool(bWaitedB, @"the reading that waited behind the write reads the second date", true)
-    utils.evaluateSubValue(nOther, @"readings that are neither date (a mix, or the mount default)", 0)
-    utils.evaluateSubBool(sp_n < SAMPLE_MAX, @"STAGING: the sampler's log did not fill", true)
+    bUp := (sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS)
+    bSettled := cp.waitSettled()
+    wrapMs := 2 * ((($FFFF_FFFF +/ clkfreq) + 1) * MS_PER_SECOND)
+    baseSecs := sd.debugDateToDay(2026, 3, 15) * SECONDS_PER_DAY + LONG_TEST_HOUR * SECONDS_PER_HOUR
+    cp.waitUpperAtLeast(2)                                 ' the simulation's precondition (testTbStaleNow())
+    cp.swStart()
+    sd.setDate(2026, 3, 15, LONG_TEST_HOUR, 0, 0)
+    cp.samplerRunFrom(GETCT(), SAMPLE_PERIOD_MS)
+    staleBefore := sd.debugClockStaleSeen()
+    sd.testTbStaleNow(2)
+    repeat until cp.swPoll() >= wrapMs
+        cp.swWaitMs(2 * MS_PER_SECOND - (cp.swPoll() // (2 * MS_PER_SECOND)))
+        sd.deleteFile(@tsTestFile4)
+        handle := sd.createFileNew(@tsTestFile4)
+        if handle >= 0
+            sd.closeFileHandle(handle)
+        elapsed := cp.swPoll() / MS_PER_SECOND
+        bFound, wrtDate, wrtTime := readEntryStamp(@tsName4Entry)
+        expected := LONG_TEST_HOUR * SECONDS_PER_HOUR + elapsed
+        nStamps++
+        if NOT bFound OR (ABS (stampSecs(wrtTime) - expected)) > CLOCK_TOLERANCE_SEC
+            nStampBad++
+            debug("  a stamp ", sdec_(stampSecs(wrtTime) - expected), " s from the counted time at ", udec_(elapsed), " s")
+    cp.samplerStopRun()
+    sd.deleteFile(@tsTestFile4)
+    staleAfter := sd.debugClockStaleSeen()
+    nBad := cp.samplesOutside(baseSecs, CLOCK_TOLERANCE_SEC)
+    debug[utils.CH_DETAIL]("  ", udec_(nStamps), " files, ", udec_(nStampBad), " stamps off by more than 2 s; ", udec_(cp.sampleCount()), " readings, ", udec_(nBad), " off by more than 2 s; stale readings seen ", udec_(staleBefore), " -> ", udec_(staleAfter))
+    utils.evaluateSubBool(bUp AND bSettled, @"STAGING: the session is mounted and the clock settled", true)
+    utils.evaluateSubBool(nStamps >= 10, @"STAGING: a file was made every 2 s for two wraps", true)
+    utils.evaluateSubBool(staleAfter > staleBefore, @"the worker found its raw upper long behind the carried one (debugClockStaleSeen advanced)", true)
+    utils.evaluateSubValue(nStampBad, @"stamps more than 2 s from the counted time", 0)
+    utils.evaluateSubValue(nBad, @"getDate() readings more than 2 s from the counted time", 0)
+    utils.evaluateSubBool(cp.sampleCount() >= nStamps,@"STAGING: the sampler read getDate() twice a second through it", true)
     utils.showSubTestResults()
     sd.setDate(2026, 3, 15, 14, 30, 0)                  ' restore a mid-range date for anything after us
-
-PRI testSetDateWrapPhase() | holdMs, wrapSecs, wrapRem, attempt, bHeld, status, hz, day, sod, fracClocks, eMs, eSub, lagWraps, lagCt, lagSecs, lagRem, fixes, holdResult, errUs, offMs
-' The other phase case of a date request's wait. This cog's setDate() waits behind a hold
-' that ends WRAP_PHASE_EXTRA_MS after a counter wrap, and testAgeStopBeforeWrap() makes this
-' cog stop publishing its age 2 ms before that wrap, so the worker reads an age whose last
-' sample (top bit set) came just before the wrap, while its own reading (top bit clear) comes
-' after it. The worker must count the wrap that the age does not show: debugDateWrapFixes()
-' advances by exactly 1 (it counts the condition before the branch, so it proves the window
-' was hit), and the lag and the clock are exact, as in the hold tests.
-'
-' A sample just before the wrap is all but certain, because the waiting cog samples about once
-' a millisecond; if the counter does not advance the run is repeated, up to WRAP_PHASE_TRIES
-' times, then the test is NOT RUN. With the phase bit ignored the counter still advances and
-' the lag is one wrap (13.42 s) short: a failure, never NOT RUN.
-'
-' @local holdMs - The hold, in ms: one wrap and WRAP_PHASE_EXTRA_MS
-' @local wrapSecs - One wrap in whole seconds ...
-' @local wrapRem - ... and the clocks past them
-' @local attempt - The run being made
-' @local bHeld - The holder posted the hold and the worker took it
-' @local status - setDate()'s result
-' @local hz - debugClockState(): the rate the clock counts at (and day, sod, fracClocks)
-' @local eMs - The holder's count of the wait, in ms ...
-' @local eSub - ... and the clocks past them
-' @local lagWraps - The wait as the worker counted it: whole counter wraps ...
-' @local lagCt - ... and the clocks past them
-' @local lagSecs - The same wait in seconds ...
-' @local lagRem - ... and the clocks past them
-' @local fixes - debugDateWrapFixes()
-' @local holdResult - The hold's result, from the holder's getResult()
-' @local errUs - The worker's count minus the holder's, in microseconds
-' @local offMs - The clock's state minus the set time plus the holder's count, in ms
-
-    utils.startTest(@"setDate() whose last age sample came just before a counter wrap counts that wrap")
-    wrapSecs, wrapRem := wrapParts()
-    holdMs := wrapSecs * MS_PER_SECOND + wrapRem / (clkfreq / 1000) + WRAP_PHASE_EXTRA_MS
-    repeat attempt from 1 to WRAP_PHASE_TRIES
-        sd.testFlagsClear()                             ' the date-request counts start at 0
-        sd.testAgeStopBeforeWrap(cogid(), clkfreq / WRAP_PHASE_WINDOW_DIV)
-        bHeld := holdPost(holdMs)
-        monStart()
-        status := sd.setDate(2026, 3, 15, LONG_TEST_HOUR, 0, 0)
-        hz, day, sod, fracClocks := readClockState()
-        eMs, eSub := readMonitor()
-        lagWraps, lagCt := sd.debugLastDateLag()
-        fixes := sd.debugDateWrapFixes()
-        sd.testAgeStopBeforeWrap(sd.NO_COG, 0)
-        holdResult := holdCollect(HOLD_SLACK_MS)
-        lagSecs, lagRem := lagToSecs(lagWraps, lagCt)
-        errUs := lagErrorUs(lagSecs, lagRem, eMs, eSub)
-        offMs := clockOffsetMs(hz, day, sod, fracClocks, eMs)
-        debug[utils.CH_DETAIL]("  run ", udec_(attempt), ": hold ", udec_(holdMs), " ms; counted wait ", udec_(eMs), " ms; worker's lag ", udec_(lagWraps), " wraps + ", udec_(lagCt), " clocks; difference ", sdec_(errUs), " us; wrap fixes ", udec_(fixes), "; clock state off by ", sdec_(offMs), " ms")
-        if fixes <> 0 OR NOT bHeld
-            quit
-
-    if fixes == 0 AND bHeld
-        utils.recordNotRun(@"no age sample landed in the 2 ms before the wrap in five runs")
-        sd.setDate(2026, 3, 15, 14, 30, 0)
-        return
-
-    utils.setCheckCountPerTest(6)
-    utils.evaluateSubBool(bHeld, @"the holder's hold was posted and taken by the worker", true)
-    utils.evaluateSubValue(status, @"setDate() behind the hold", sd.SUCCESS)
-    utils.evaluateSubValue(fixes, @"debugDateWrapFixes() advanced by", 1)
-    utils.evaluateSubBool((ABS errUs) <= LAG_TOLERANCE_MS * US_PER_MS, @"debugLastDateLag() equals the counted wait within 2 ms", true)
-    utils.evaluateSubBool((ABS offMs) <= STATE_TOLERANCE_MS, @"the clock is the set time plus the counted wait, within 10 ms", true)
-    utils.evaluateSubBool(holdResult >= 0, @"the hold completed", true)
-    utils.showSubTestResults()
-    sd.setDate(2026, 3, 15, 14, 30, 0)                  ' restore a mid-range date for anything after us
-
-' ═══════════════════════════════════════════════════════════════════════════
-' THE HOLDER
-' ═══════════════════════════════════════════════════════════════════════════
-
-PRI startHolder()
-' Launch the holder on its mapped helper cog, behind the cog-map guard. A refused launch is
-' scored by the guard; every hold then reports itself not posted.
-
-    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"holder")
-        h0_cmd := H0_IDLE
-        h0_cog := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, holderMain(), utils.workerStack(@h0_stack, 0, H0_STACK_LONGS)))
-
-PRI stopHolder() | t0
-' Tell the holder to leave and wait, bounded, for its cog to stop. Safe when it never ran.
-'
-' @local t0 - GETCT() when the stop was asked for
-
-    if h0_cog < 0
-        return
-    h0_release := 1
-    h0_cmd := H0_QUIT
-    t0 := GETCT()
-    repeat while cogchk(h0_cog) AND msSince(t0) < H0_STOP_MS
-    if cogchk(h0_cog)
-        debug("  the holder on cog ", udec_(h0_cog), " did not leave within ", udec_(H0_STOP_MS), " ms: stopped")
-        cogstop(h0_cog)
-    h0_cog := -1
-
-PRI holderMain()
-' Runs on the holder cog. Serves one command at a time from h0_cmd: H0_HOLD posts
-' startTestHold(h0_arg) as this cog's own async request, counts the suite's mark while it
-' runs, and collects it once the suite releases it; H0_QUIT returns, which ends the cog.
-
-    repeat
-        if h0_cmd == H0_QUIT
-            quit
-        if h0_cmd == H0_HOLD
-            h0_post_status := sd.startTestHold(h0_arg)
-            h0_posted := 1
-            if h0_post_status == sd.PENDING
-                holderCount()
-                h0_result := sd.getResult()
-            h0_cmd := H0_IDLE
-            h0_done := 1
-
-PRI holderCount() | clkMs, bLive
-' Runs on the holder cog until the suite releases the hold: once the suite sets mon_go,
-' count whole milliseconds since mon_base in GETCT() slices, publishing each step inside an
-' odd mon_seq.
-'
-' @local clkMs - Clocks in one millisecond
-' @local bLive - The count has started
-
-    clkMs := clkfreq / 1000
-    bLive := FALSE
-    repeat until h0_release
-        if mon_go AND NOT bLive
-            mon_seq++
-            mon_tb := mon_base
-            mon_ms := 0
-            mon_seq++
-            bLive := TRUE
-            mon_live := 1
-        if bLive
-            if (GETCT() - mon_tb) +>= clkMs
-                mon_seq++
-                mon_tb += clkMs
-                mon_ms++
-                mon_seq++
-
-PRI holdPost(ms) : bOk | t0, pQueue
-' Have the holder post a hold of ms milliseconds, and return once the worker is serving it.
-'
-' @param ms - The hold, in ms
-' @returns bOk - TRUE when the hold was queued and the worker took it within HELPER_WAIT_MS
-' @local t0 - GETCT() when the hold was asked for
-' @local pQueue - The worker's queue block: head, tail, serving cog, serving command
-
-    h0_done := 0
-    h0_posted := 0
-    h0_release := 0
-    h0_result := 0
-    mon_go := 0
-    mon_live := 0
-    h0_arg := ms
-    h0_cmd := H0_HOLD
-    t0 := GETCT()
-    repeat until h0_posted OR msSince(t0) >= HELPER_WAIT_MS
-    if h0_posted == 0 OR h0_post_status <> sd.PENDING
-        debug("  the holder did not queue its hold: posted ", udec_(h0_posted), ", startTestHold() ", sdec_(h0_post_status))
-        return FALSE
-    pQueue := sd.workerQueue()
-    repeat
-        if LONG[pQueue][2] == utils.COG_HELPER_BASE AND LONG[pQueue][3] == sd.CMD_TEST_HOLD
-            return TRUE
-        if msSince(t0) >= HELPER_WAIT_MS
-            debug("  the worker did not take the holder's hold: serving cog ", udec_(LONG[pQueue][2]), ", command ", udec_(LONG[pQueue][3]))
-            return FALSE
-
-PRI holdCollect(limitMs) : holdResult | tb, count, clkMs
-' Release the holder and wait, counting in GETCT() slices for at most limitMs, until it has
-' collected its hold. This cog's stopwatch is kept counting meanwhile.
-'
-' @param limitMs - The longest wait, in ms
-' @returns holdResult - The hold's result, or E_NOT_MOUNTED when the holder did not finish in time
-' @local tb - GETCT() at the start of the slice being counted
-' @local count - Slices counted
-' @local clkMs - Clocks in one millisecond
-
-    h0_release := 1
-    clkMs := clkfreq / 1000
-    tb := GETCT()
-    repeat until h0_done OR count >= limitMs
-        swPoll()
-        if (GETCT() - tb) +>= clkMs
-            tb += clkMs
-            count++
-    if h0_done
-        holdResult := h0_result
-    else
-        debug("  the holder did not collect its hold within ", udec_(limitMs), " ms")
-        holdResult := sd.E_NOT_MOUNTED
-
-PRI monStart()
-' Mark this instant for the holder's count.
-
-    mon_base := GETCT()
-    mon_go := 1
-
-PRI readMonitor() : elapsedMs, subClocks | t0, s1, s2, countMs, tb, now, clkMs
-' The holder's count since the mark, read as one consistent pair, extended to this instant.
-'
-' @returns elapsedMs - Whole milliseconds since the mark (0 when the count never started)
-' @returns subClocks - The clocks past them
-' @local t0 - GETCT() when the read began
-' @local s1 - mon_seq before the reads
-' @local s2 - mon_seq after them
-' @local countMs - mon_ms as read
-' @local tb - mon_tb as read
-' @local now - GETCT() between the reads
-' @local clkMs - Clocks in one millisecond
-
-    clkMs := clkfreq / 1000
-    t0 := GETCT()
-    repeat until mon_live OR msSince(t0) >= HELPER_WAIT_MS
-    if mon_live == 0
-        return 0, 0
-    repeat
-        s1 := mon_seq
-        countMs := mon_ms
-        tb := mon_tb
-        now := GETCT()
-        s2 := mon_seq
-    until s1 == s2 AND (s1 & 1) == 0
-    subClocks := now - tb
-    elapsedMs := countMs + subClocks +/ clkMs
-    subClocks := subClocks +// clkMs
 
 ' ═══════════════════════════════════════════════════════════════════════════
 ' HELPERS
 ' ═══════════════════════════════════════════════════════════════════════════
-
-PRI startSampler()
-' Launch the sampler on its mapped helper cog (the one after the holder's), behind the cog-map
-' guard. A refused launch is scored by the guard; every sampler test then reports itself
-' without readings.
-
-    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE + 1, @"sampler")
-        sp_cmd := SP_IDLE
-        sp_busy := 0
-        sp_cog := utils.launchedOn(utils.COG_HELPER_BASE + 1, cogspin(utils.COG_HELPER_BASE + 1, samplerMain(), utils.workerStack(@h0_stack, 1, H0_STACK_LONGS)))
-
-PRI stopSampler() | t0
-' Tell the sampler to leave and wait, bounded, for its cog to stop. Safe when it never ran.
-'
-' @local t0 - GETCT() when the stop was asked for
-
-    if sp_cog < 0
-        return
-    sp_cmd := SP_QUIT
-    t0 := GETCT()
-    repeat while cogchk(sp_cog) AND msSince(t0) < SP_STOP_MS
-    if cogchk(sp_cog)
-        debug("  the sampler on cog ", udec_(sp_cog), " did not leave within ", udec_(SP_STOP_MS), " ms: stopped")
-        cogstop(sp_cog)
-    sp_cog := -1
-
-PRI samplerMain() | clkMs, tb, ms, nextAt, year, month, day, hour, minute, second
-' Runs on the sampler cog. While sp_cmd is SP_RUN it counts whole milliseconds from sp_base in
-' GETCT() slices (catching up first, for a base in the past) and, every sp_period ms, reads
-' getDate() and keeps the reading with its count when the answer came back: the call waits
-' behind whatever command the worker is running, and the answer is the time of the moment the
-' worker served it. Readings due while a call waited are not made up afterwards. SP_ONCE makes
-' one getDate() timed on the suite cog's stopwatch (see the DAT note) and returns to SP_IDLE.
-' SP_QUIT returns, which ends the cog.
-'
-' @local clkMs - Clocks in one millisecond
-' @local tb - GETCT() at the start of the slice being counted
-' @local ms - Whole milliseconds counted from sp_base
-' @local nextAt - The count at which the next reading is due
-' @local year - getDate() year (and month, day, hour, minute, second)
-
-    clkMs := clkfreq / 1000
-    repeat
-        if sp_cmd == SP_QUIT
-            quit
-        if sp_cmd == SP_ONCE
-            so_taken := 1
-            so_call_ms := sw_ms
-            year, month, day, hour, minute, second := sd.getDate()
-            so_ret_ms := sw_ms
-            so_err := sd.ERROR()
-            so_secs := sd.debugDateToDay(year, month, day) * SECONDS_PER_DAY + hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second
-            sp_cmd := SP_IDLE
-            so_done := 1
-        if sp_cmd == SP_RUN
-            ms := (GETCT() - sp_base) +/ clkMs
-            tb := sp_base + ms * clkMs
-            nextAt := ms
-            sp_busy := 1
-            repeat while sp_cmd == SP_RUN
-                repeat while (GETCT() - tb) +>= clkMs
-                    tb += clkMs
-                    ms++
-                if ms >= nextAt
-                    if sp_n < SAMPLE_MAX
-                        year, month, day, hour, minute, second := sd.getDate()
-                        repeat while (GETCT() - tb) +>= clkMs   ' the count when the answer came back
-                            tb += clkMs
-                            ms++
-                        sp_secs[sp_n] := sd.debugDateToDay(year, month, day) * SECONDS_PER_DAY + hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second
-                        sp_ms[sp_n] := ms
-                        sp_n++
-                    repeat while nextAt <= ms
-                        nextAt += sp_period
-            sp_busy := 0
-
-PRI samplerRunFrom(baseCt, periodMs) | t0
-' Have the sampler start reading getDate() every periodMs, its count running from baseCt (a
-' GETCT() reading less than one counter wrap ago). Returns once the sampler is reading.
-'
-' @param baseCt - The GETCT() reading the count runs from
-' @param periodMs - The period, in ms
-' @local t0 - GETCT() when the run was asked for
-
-    samplerStopRun()
-    sp_n := 0
-    sp_period := periodMs
-    sp_base := baseCt
-    sp_cmd := SP_RUN
-    t0 := GETCT()
-    repeat until sp_busy OR msSince(t0) >= HELPER_WAIT_MS
-
-PRI samplerStopRun() | t0
-' End the sampler's run and wait, bounded, for it to have left it. Its readings stay in the log.
-'
-' @local t0 - GETCT() when the stop was asked for
-
-    if sp_cmd == SP_RUN
-        sp_cmd := SP_IDLE
-    t0 := GETCT()
-    repeat while sp_busy AND msSince(t0) < HELPER_WAIT_MS
-
-PRI waitSettled() : bSettled | tb, count, clkMs, tbLo, tbHi, hi0, limitMs
-' Poll debugClockBase() until the worker's clock reads settled, counted in GETCT() slices, for
-' at most one counter wrap and SETTLE_EXTRA_MS. An idle worker settles by its straddle at its
-' group's first rollover.
-'
-' @returns bSettled - TRUE when it settled in time
-' @local tb - GETCT() at the start of the slice being counted
-' @local count - Slices counted
-' @local clkMs - Clocks in one millisecond
-' @local tbLo - debugClockBase(): the worker's last reading (and tbHi, hi0)
-' @local limitMs - The longest wait
-
-    clkMs := clkfreq / 1000
-    limitMs := (($FFFF_FFFF +/ clkfreq) + 1) * MS_PER_SECOND + SETTLE_EXTRA_MS
-    tb := GETCT()
-    repeat
-        tbLo, tbHi, hi0, bSettled := sd.debugClockBase()
-        if bSettled OR count >= limitMs
-            quit
-        if (GETCT() - tb) +>= clkMs
-            tb += clkMs
-            count++
-
-PRI lagToSecs(lagWraps, lagCt) : lagSecs, lagRem | wrapSecs, wrapRem
-' A wait given as {lagWraps, lagCt} clocks, as whole seconds and the clocks past them at
-' clkfreq: this test's own arithmetic, to compare with the holder's count.
-'
-' @param lagWraps - Whole counter wraps (2^32 clocks each)
-' @param lagCt - The clocks past them
-' @returns lagSecs - Whole seconds
-' @returns lagRem - The clocks past them (below clkfreq)
-' @local wrapSecs - One wrap in whole seconds ...
-' @local wrapRem - ... and the clocks past them
-
-    wrapSecs, wrapRem := wrapParts()
-    lagSecs := lagCt +/ clkfreq
-    lagRem := lagCt +// clkfreq
-    repeat lagWraps
-        lagSecs += wrapSecs
-        lagRem += wrapRem                               ' both terms are below clkfreq, so the sum fits
-        if lagRem +>= clkfreq
-            lagRem -= clkfreq
-            lagSecs++
 
 PRI stampSecs(fatTime) : secs
 ' A FAT time field as seconds since midnight (even: the field holds 2-second units).
@@ -1639,76 +771,6 @@ PRI stampSecs(fatTime) : secs
 ' @returns secs - Seconds since midnight
 
     secs := timeUnits(fatTime) * 2
-
-PRI wrapParts() : wrapSecs, wrapRem
-' One counter wrap, 2^32 clocks, as whole seconds and the clocks past them at clkfreq.
-'
-' @returns wrapSecs - Whole seconds in one wrap
-' @returns wrapRem - The clocks past them
-
-    wrapSecs := $FFFF_FFFF +/ clkfreq
-    wrapRem := ($FFFF_FFFF +// clkfreq) + 1
-    if wrapRem == clkfreq
-        wrapSecs++
-        wrapRem := 0
-
-PRI lagErrorUs(lagSecs, lagRem, eMs, eSub) : errUs | clkMs, lagMs, lagSub, diffMs
-' The worker's count of a wait minus the holder's, in microseconds. A difference of more than
-' a second is reported in whole milliseconds times 1000, so it cannot overflow.
-'
-' @param lagSecs - The worker's count, in seconds ...
-' @param lagRem - ... and the clocks past them
-' @param eMs - The holder's count, in ms ...
-' @param eSub - ... and the clocks past them
-' @returns errUs - The difference in microseconds
-' @local clkMs - Clocks in one millisecond
-' @local lagMs - The worker's count in whole ms ...
-' @local lagSub - ... and the clocks past them
-' @local diffMs - The difference in whole ms
-
-    clkMs := clkfreq / 1000
-    lagMs := lagSecs * MS_PER_SECOND + lagRem +/ clkMs
-    lagSub := lagRem +// clkMs
-    diffMs := lagMs - eMs
-    if (ABS diffMs) > MS_PER_SECOND
-        return diffMs * US_PER_MS
-    errUs := (diffMs * clkMs + lagSub - eSub) / (clkMs / US_PER_MS)
-
-PRI clockOffsetMs(hz, day, sod, fracClocks, eMs) : offMs | setDay, secs
-' The clock's state minus (the time setDate() was given plus the holder's count), in ms. The
-' time given is 2026-03-15 at LONG_TEST_HOUR.
-'
-' @param hz - The rate the clock counts at
-' @param day - The clock's day number ...
-' @param sod - ... seconds of that day ...
-' @param fracClocks - ... and the clocks past them
-' @param eMs - The holder's count since the call, in ms
-' @returns offMs - The difference in ms
-' @local setDay - The day number of the time given
-' @local secs - Whole seconds the clock moved on
-
-    setDay := sd.debugDateToDay(2026, 3, 15)
-    secs := (day - setDay) * SECONDS_PER_DAY + sod - LONG_TEST_HOUR * SECONDS_PER_HOUR
-    offMs := secs * MS_PER_SECOND + fracClocks +/ (hz / 1000) - eMs
-
-PRI readClockState() : hz, day, sod, fracClocks | dayA, sodA, dayC, sodC
-' debugClockState() (the clock now, as the worker computes it when it serves the request) as
-' one consistent reading. A reading is taken between two others; when the day and second agree
-' before and after, no second ended between them, so the middle reading's remainder belongs to
-' its own second.
-'
-' @returns hz - The rate the clock counts at
-' @returns day - Days since 1980-01-01
-' @returns sod - Seconds of that day
-' @returns fracClocks - The clocks past that second
-' @local dayA - The day before (and sodA)
-' @local dayC - The day after (and sodC)
-
-    repeat
-        _, dayA, sodA, _ := sd.debugClockState()
-        hz, day, sod, fracClocks := sd.debugClockState()
-        _, dayC, sodC, _ := sd.debugClockState()
-    until dayA == dayC AND sodA == sodC
 
 PRI clockElapsedSince(startHour) : secs | year, month, day, hour, minute, second
 ' Seconds the clock has moved on since startHour:00:00 the same day, from getDate().
@@ -1720,91 +782,18 @@ PRI clockElapsedSince(startHour) : secs | year, month, day, hour, minute, second
     year, month, day, hour, minute, second := sd.getDate()
     secs := hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second - startHour * SECONDS_PER_HOUR
 
-PRI dateRoundTrips(year, month, day) : bOk | status, gotYear, gotMonth, gotDay, hour, minute, second
-' setDate() of year-month-day 12:00:00, then getDate(): the same date at 12:00:00 to 12:00:02.
-' A mismatch prints both.
-'
-' @param year - Year (and month, day)
-' @returns bOk - TRUE when the date read back is the one set
-' @local status - setDate()'s result
-' @local gotYear - getDate() year (and gotMonth, gotDay, hour, minute, second)
-
-    status := sd.setDate(year, month, day, 12, 0, 0)
-    gotYear, gotMonth, gotDay, hour, minute, second := sd.getDate()
-    bOk := (status == sd.SUCCESS AND gotYear == year AND gotMonth == month AND gotDay == day AND hour == 12 AND minute == 0 AND second <= 2)
-    ifnot bOk
-        utils.noteValues10(@"  set %u-%u-%u 12:00:00 (setDate() %d), read %u-%u-%u %u:%u:%u", year, month, day, status, gotYear, gotMonth, gotDay, hour, minute, second)
-
-PRI isDefaultExactly(year, month, day, hour, minute, second) : bOk
-' Whether a getDate() reading is the mount default, 2009-01-27 07:00:00, exactly.
-'
-' @param year - getDate() year (and month, day, hour, minute, second)
-' @returns bOk - TRUE when every field is the default's
-
-    bOk := (year == DEFAULT_YEAR AND month == DEFAULT_MONTH AND day == DEFAULT_DAY AND hour == DEFAULT_HOUR AND minute == 0 AND second == 0)
-
-PRI swStart()
-' Start this cog's stopwatch at this instant.
-
-    sw_tb := GETCT()
-    sw_ms := 0
-
-PRI swPoll() : ms | clkMs
-' Count the whole milliseconds since the last poll into the stopwatch, and return its total.
-' The difference is read unsigned, so a poll may come up to one counter wrap after the last.
-'
-' @returns ms - Whole milliseconds since swStart()
-' @local clkMs - Clocks in one millisecond
-
-    clkMs := clkfreq / 1000
-    repeat while (GETCT() - sw_tb) +>= clkMs
-        sw_tb += clkMs
-        sw_ms++
-    ms := sw_ms
-
-PRI swWaitMs(ms) | target
-' Wait ms milliseconds on the stopwatch.
-'
-' @param ms - The wait, in ms
-' @local target - The stopwatch reading the wait ends at
-
-    target := swPoll() + ms
-    repeat until swPoll() >= target
-
-PRI waitSlicesMs(ms) | tb, count, clkMs
-' Wait ms milliseconds, counted in GETCT() slices of one millisecond: never waitms(), which
-' returns at once past about 6.1 s at 320 MHz.
-'
-' @param ms - The wait, in ms
-' @local tb - GETCT() at the start of the slice being counted
-' @local count - Slices counted
-' @local clkMs - Clocks in one millisecond
-
-    clkMs := clkfreq / 1000
-    tb := GETCT()
-    repeat while count < ms
-        if (GETCT() - tb) +>= clkMs
-            tb += clkMs
-            count++
-
-PRI msSince(ct) : ms
-' Whole milliseconds since a GETCT() reading, for an interval under one counter wrap.
-'
-' @param ct - The earlier GETCT() reading
-' @returns ms - Milliseconds since it
-
-    ms := (GETCT() - ct) +/ (clkfreq / 1000)
-
-PRI loadRootGeometry() : status | vbrSec, reservedSecs, secPerFat, rootClus
+PRI loadRootGeometry() : status | vbrSec, reservedSecs, secPerFat, rootClus, numFats
 ' Find the root directory from the card itself: the MBR names the VBR, and the VBR's BPB
-' gives the FAT size and the root's first cluster. Leaves rootSector 0 unless every read
-' succeeded, so no later raw read is aimed at a sector this did not derive.
+' gives the number of FATs, the FAT size and the root's first cluster. Leaves rootSector 0
+' unless every read succeeded and the BPB gives at least one FAT, so no later raw read is
+' aimed at a sector this did not derive.
 '
-' @returns status - SUCCESS, or the failing raw read's code
+' @returns status - SUCCESS, the failing raw read's code, or E_NOT_FAT32 for a BPB with no FAT
 ' @local vbrSec - First sector of the volume
 ' @local reservedSecs - Reserved sectors before the first FAT
 ' @local secPerFat - Sectors in one FAT
 ' @local rootClus - First cluster of the root directory
+' @local numFats - BPB_NumFATs
 
     rootSector := 0
     rootSecPerClus := 0
@@ -1817,7 +806,11 @@ PRI loadRootGeometry() : status | vbrSec, reservedSecs, secPerFat, rootClus
         reservedSecs := utils.rd16(@rawSector, BPB_RESERVED_SECS)
         secPerFat := utils.rd32(@rawSector, BPB_SEC_PER_FAT32)
         rootClus := utils.rd32(@rawSector, BPB_ROOT_CLUS)
-        rootSector := vbrSec + reservedSecs + 2 * secPerFat + (rootClus - sd.ROOT_CLUSTER) * rootSecPerClus
+        numFats := rawSector[BPB_NUM_FATS]
+        if numFats == 0
+            status := sd.E_NOT_FAT32
+        else
+            rootSector := vbrSec + reservedSecs + numFats * secPerFat + (rootClus - sd.ROOT_CLUSTER) * rootSecPerClus
 
 PRI readEntryStamp(pName83) : bFound, entryDate, entryTime | secIdx, entIdx, entOfs, bEnd
 ' Read a file's write date and time from its directory entry, straight from the card. Scans
@@ -1848,6 +841,7 @@ PRI readEntryStamp(pName83) : bFound, entryDate, entryTime | secIdx, entIdx, ent
                 quit
             if rawSector[entOfs] <> sd.DIR_ENTRY_DELETED AND utils.bytesEqual(@rawSector + entOfs, pName83, NAME83_LEN)
                 bFound := true
+                stampEntryOfs := entOfs
                 entryDate := utils.rd16(@rawSector, entOfs + DE_WRT_DATE)
                 entryTime := utils.rd16(@rawSector, entOfs + DE_WRT_TIME)
                 bEnd := true

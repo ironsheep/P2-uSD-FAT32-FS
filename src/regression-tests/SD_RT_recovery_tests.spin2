@@ -37,7 +37,24 @@
 
 CON
 
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
      _CLKFREQ        = 320_000_000
+#endif
 
      ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
      ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
@@ -64,12 +81,19 @@ CON
      SD_MISO = 18
      SD_SCK  = 21
 #else
-     SD_CS   = 60
-     SD_MOSI = 59
-     SD_MISO = 58
-     SD_SCK  = 61
+     SD_CS   = mon.SD_CS
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
 #endif
      BUFFER_SIZE = 512
+
+     ' Where each fixture's first sector sits in this run's nonce pattern (utils.nonceByte()). A
+     ' file's sectors follow at BUFFER_SIZE steps. Each base differs from the others by a
+     ' number of 256-byte steps that is not a multiple of 256, so no two fixtures read alike.
+     RECOV1_POS = $3100
+     RECOV2_POS = $4200
+     RECOV3_POS = $5300
 
      ' Sector for the raw-read limbs of the streamer-stall and short-clock tests. Sector 0 is the MBR:
      ' present on every card this suite can run against, readable without a filesystem,
@@ -92,15 +116,38 @@ CON
 #define SD_INCLUDE_STACK_CHECK
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #else
+#ifndef RT_FLAGS_FROM_BUILD
 #pragma exportdef SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
+#endif
+#ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
 #endif
 
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
+    map   : "isp_rt_filemap"                    ' the raw-read oracle
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+CON { the volume recovery group }
+
+     VR_SECTOR_BYTES = 512
+     VR_SECTOR_LONGS = VR_SECTOR_BYTES / 4
+     VR_FAT1_CELL    = 1                                ' FAT[1], as a long of each FAT's first sector
+     VR_DF_MAX_CLUSTERS = 20                            ' the disk-full fixture's simulated cluster limit
+     VR_DF_FILES_MAX = 30
+
+DAT { the volume recovery group }
+
+                    ALIGNL
+    vrIoBuf         LONG    0[VR_SECTOR_LONGS]
+    vrEntryHold     LONG    0[VR_SECTOR_LONGS]
+    vrDfName        BYTE    "DF00.BIN", 0
+    vrDfRetry       BYTE    "DFTEST.BIN", 0
+    vrDmgFile       BYTE    "VFLAGS.BIN", 0
+    vrDmgFile83     BYTE    "VFLAGS  BIN"
 
 DAT
 
@@ -120,6 +167,24 @@ readBuffer2_guard BYTE  0[16]
 ' Short content for write tests
 beforeContent   BYTE    "BEFORE", 0
 afterContent    BYTE    "AFTER", 0
+
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
+  ' suite opens. EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests,
+  ' which is all of them: the CRC-retry read (2), the seek and retry (4), the preserved data (2),
+  ' the retried write (4), the remount (3), the handle isolation (3), the stall (3), the short
+  ' clock (3), CMD0 (2), disk full (2), the damaged volume (4) and the closing test (2). The
+  ' tests that end in a single check score none. No build arm changes either number. The numbers
+  ' are a count of the source, to be confirmed by the first transcript of a run.
+  EXPECT_TESTS         = 15
+  EXPECT_FIXED_CHECKS  = 34
+
+DAT { suite declaration }
+
+' The test numbers whose run depends on the card in the socket: none
+                ALIGNL
+cardDependentTests LONG 0
 
 CON { suite cog }
 
@@ -152,25 +217,39 @@ PUB go() | suiteCog
 '' Emitted from the body it would end the harness capture before the stack was read.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status
+PRI runSuiteBody() | status, bWorkerRuns
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
+'
+' unmount() is E_NOT_MOUNTED exactly when no worker is running (a mount refused before a worker
+' started leaves none), so the body reads the worker's cog just before it. stop() is expected to
+' return SUCCESS, and also E_NOT_MOUNTED when no worker ran.
+'
+' @local status - unmount()'s, then stop()'s status
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 
     runTests()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
-    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)    ' E_NOT_MOUNTED here is a failure: the worker was already stopped
-    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
@@ -313,7 +392,7 @@ PRI runTests() | result, handle, writer, handle0, handle1, handle2, bytesRead, b
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
         utils.evaluateSubValue(bytesRead, @"retry read 512 bytes", BUFFER_SIZE)
 
-        result := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $31)
+        result := utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, RECOV1_POS)
         utils.evaluateSubBool(result, @"data matches pattern", true)
         sd.closeFileHandle(handle)
     utils.showSubTestResults()
@@ -431,7 +510,7 @@ PRI runTests() | result, handle, writer, handle0, handle1, handle2, bytesRead, b
         bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
         sd.closeFileHandle(handle)
-    result := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $42)
+    result := utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, RECOV2_POS)
     utils.evaluateSubBool(result, @"existing file data OK", true)
     utils.showSubTestResults()
 
@@ -457,7 +536,7 @@ PRI runTests() | result, handle, writer, handle0, handle1, handle2, bytesRead, b
     utils.initGuard(@readBuffer_guard)
     bytesRead := sd.readHandle(handle0, @readBuffer, BUFFER_SIZE)
     utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-    result := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $31)
+    result := utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, RECOV1_POS)
     utils.evaluateSubBool(result, @"handle0 read correct", true)
 
     ' Force error on handle1
@@ -478,7 +557,7 @@ PRI runTests() | result, handle, writer, handle0, handle1, handle2, bytesRead, b
     utils.initGuard(@readBuffer2_guard)
     bytesRead2 := sd.readHandle(handle2, @readBuffer2, BUFFER_SIZE)
     utils.checkGuard(@readBuffer2_guard, @"readBuffer2 guard")
-    result := utils.verifyBufferPattern(@readBuffer2, BUFFER_SIZE, $53)
+    result := utils.verifyBufferNonce(@readBuffer2, BUFFER_SIZE, RECOV3_POS)
     utils.evaluateSubBool(result, @"handle2 read correct", true)
 
     sd.closeFileHandle(handle0)
@@ -498,7 +577,7 @@ PRI runTests() | result, handle, writer, handle0, handle1, handle2, bytesRead, b
         bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
         sd.closeFileHandle(handle)
-    result := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $42)
+    result := utils.verifyBufferNonce(@readBuffer, BUFFER_SIZE, RECOV2_POS)
     utils.evaluateBool(result, @"reused handle reads OK", true)
 
     ' ======================================================================
@@ -664,6 +743,8 @@ PRI runTests() | result, handle, writer, handle0, handle1, handle2, bytesRead, b
     utils.evaluateSubValue(result, @"control: mount succeeds once disarmed", 0)
     utils.showSubTestResults()
 
+    volumeRecoveryGroup()
+
     ' ======================================================================
     ' Cleanup and Summary
     ' ======================================================================
@@ -671,6 +752,195 @@ PRI runTests() | result, handle, writer, handle0, handle1, handle2, bytesRead, b
     deleteRecoveryFiles()
 
     debug(" ")
+
+PRI volumeRecoveryGroup() | status
+' Recovery of the volume itself: a delete frees space a full volume then reuses, and a session that
+' finds the volume damaged leaves the clean-shutdown bit clear. FAT[1] of each FAT is kept first
+' and written back raw at the end, and the volume mounted again.
+'
+' @local status - The geometry load's status
+
+    utils.startTestGroup(@"Recovery of the volume")
+    status := map.loadVolume()
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: the raw oracle reads the card's geometry")
+        return
+    map.saveFat1()
+    vrCleanup()
+    diskFullRecoveryTest()
+    damagedVolumeTest()
+    vrCleanup()
+    vrCleanUpFat1()
+
+PRI diskFullRecoveryTest() | idx, handle, written, made, last, freeCells, bOk
+' Files of one cluster are made under a cluster limit of VR_DF_MAX_CLUSTERS until a first write is
+' refused; the first is deleted, and a new file's first write takes the cluster it freed.
+'
+' @local idx - A file's number
+' @local handle - Its handle
+' @local written - Its write's count
+' @local made - Files made
+' @local last - The refusal's code
+' @local freeCells - Free cells of clusters 2 to VR_DF_MAX_CLUSTERS - 1, raw
+' @local bOk - The setup held
+
+    freeCells, _ := map.countFree(sd.ROOT_CLUSTER, VR_DF_MAX_CLUSTERS - 1)
+    sd.sync()
+    sd.setTestMaxClusters(VR_DF_MAX_CLUSTERS)
+    made := 0
+    last := 0
+    repeat idx from 0 to VR_DF_FILES_MAX - 1
+        vrDfNumber(idx)
+        handle := sd.createFileNew(@vrDfName)
+        if handle < 0
+            last := handle
+            quit
+        written := sd.writeHandle(handle, @"X", 1)
+        sd.closeFileHandle(handle)
+        if written < 0
+            last := written
+            quit
+        made++
+    bOk := utils.requireSetup(made == freeCells AND last == sd.E_DISK_FULL, @"SETUP: files of one cluster made under the cluster limit until a first write is refused with E_DISK_FULL, as many as the free cells of clusters 2 to 19 (raw)")
+    if bOk
+        utils.startTest(@"Recovery after disk full - delete and retry")
+        utils.setCheckCountPerTest(2)
+        vrDfNumber(0)
+        utils.evaluateSubValue(sd.deleteFile(@vrDfName), @"delete DF00", sd.SUCCESS)
+        handle := sd.createFileNew(@vrDfRetry)
+        written := -1
+        if handle >= 0
+            written := sd.writeHandle(handle, @"X", 1)
+            sd.closeFileHandle(handle)
+        utils.evaluateSubBool(written == 1, @"create and write in freed space", TRUE)
+        utils.showSubTestResults()
+    sd.clearTestErrors()
+    repeat idx from 0 to VR_DF_FILES_MAX - 1
+        vrDfNumber(idx)
+        sd.deleteFile(@vrDfName)
+    sd.deleteFile(@vrDfRetry)
+
+PRI damagedVolumeTest() | bOk, status, sector, ofs, bPlanted, cell1, cell2
+' A session that finds the volume damaged (an entry whose first cluster is 1) leaves FAT[1]'s
+' clean-shutdown bit clear at the unmount, in both FATs. The session starts on a volume whose
+' FAT[1] is planted clean in raw mode. The entry is put back.
+'
+' @local bOk - A step succeeded
+' @local status - A step's status
+' @local sector - The fixture's entry's sector
+' @local ofs - Its offset
+' @local bPlanted - The plant was written
+' @local cell1 - FAT1's FAT[1] after the unmount
+' @local cell2 - FAT2's
+
+    bOk := map.fat1Saved()
+    if bOk                                                  ' its own if: Spin2's AND evaluates both sides, so the session would be remounted after a failed save
+        bOk := vrRemountClean()
+    if bOk
+        bOk := vrWriteFile(@vrDmgFile) == 1
+    if bOk
+        status, sector, ofs := map.findEntry83(map.ROOT_DIR, @vrDmgFile83)
+        bOk := status == sd.SUCCESS
+        if bOk                                              ' its own if: Spin2's AND evaluates both sides, so the sector would be read into vrEntryHold after a failed lookup
+            bOk := sd.readSectorRaw(sector, @vrEntryHold) == sd.SUCCESS
+    bPlanted := FALSE
+    if bOk
+        bytemove(@vrIoBuf, @vrEntryHold, VR_SECTOR_BYTES)
+        utils.wr16(@vrIoBuf, ofs + map.DE_CLUS_LO, 1)
+        utils.wr16(@vrIoBuf, ofs + map.DE_CLUS_HI, 0)
+        bPlanted := TRUE
+        bOk := sd.writeSectorRaw(sector, @vrIoBuf) == sd.SUCCESS
+        sd.setTestInvalidateCaches()
+    ifnot utils.requireSetup(bOk, @"SETUP: the fixture file written and its entry planted with first cluster 1 (raw)")
+        if bPlanted
+            sd.writeSectorRaw(sector, @vrEntryHold)
+        sd.deleteFile(@vrDmgFile)
+        return
+    utils.startTest(@"A session that finds the volume damaged leaves the clean-shutdown bit clear at the unmount, in both FATs")
+    utils.setCheckCountPerTest(4)
+    status := sd.openFileRead(@vrDmgFile)
+    if status >= 0
+        sd.closeFileHandle(status)
+    utils.evaluateSubValue(status, @"openFileRead() refuses with E_BAD_CHAIN", sd.E_BAD_CHAIN)
+    bOk := sd.writeSectorRaw(sector, @vrEntryHold) == sd.SUCCESS
+    sd.setTestInvalidateCaches()
+    if bOk                                                  ' its own if: Spin2's AND evaluates both sides, so the file would be deleted after a failed put-back
+        bOk := sd.deleteFile(@vrDmgFile) == sd.SUCCESS
+    utils.evaluateSubBool(bOk, @"the entry put back and the file deleted", TRUE)
+    sd.unmount()
+    cell1 := -1
+    cell2 := -1
+    if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+        if sd.readSectorRaw(map.fat1SavedSector(0), @vrIoBuf) == sd.SUCCESS
+            cell1 := vrIoBuf[VR_FAT1_CELL]
+        if sd.readSectorRaw(map.fat1SavedSector(1), @vrIoBuf) == sd.SUCCESS
+            cell2 := vrIoBuf[VR_FAT1_CELL]
+    utils.evaluateSubValueHex(cell1 & sd.FAT1_CLEAN_SHUTDOWN, @"FAT1's clean-shutdown bit (raw)", 0)
+    utils.evaluateSubValueHex(cell2 & sd.FAT1_CLEAN_SHUTDOWN, @"FAT2's clean-shutdown bit (raw)", 0)
+    utils.showSubTestResults()
+    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+
+PRI vrCleanUpFat1() | bRestored
+' Unmount, put FAT[1] back in each FAT as map.saveFat1() found it, in raw mode, score it, and
+' mount the volume again. Does nothing when FAT[1] was not kept.
+'
+' @local bRestored - Both read back as found
+
+    if map.fat1Saved()
+        sd.unmount()
+        bRestored := FALSE
+        if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS   ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be written back when the card is not in raw mode
+            bRestored := map.restoreFat1()
+        utils.startTest(@"CLEAN-UP: FAT[1] is written back in both FATs as the file found it, and reads back so (raw)")
+        utils.evaluateBool(bRestored, @"FAT[1] restored in FAT1 and FAT2", TRUE)
+        sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+
+PRI vrRemountClean() : bOk | copyIdx
+' Unmount, plant FAT[1] of both FATs clean in raw mode (as found, both state bits set), and mount.
+'
+' @returns bOk - TRUE when every step succeeded
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+
+    sd.unmount()
+    bOk := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    repeat copyIdx from 0 to 1
+        if bOk
+            bOk := sd.readSectorRaw(map.fat1SavedSector(copyIdx), @vrIoBuf) == sd.SUCCESS
+        if bOk
+            vrIoBuf[VR_FAT1_CELL] := map.fat1SavedCell(copyIdx) | sd.FAT1_CLEAN_SHUTDOWN | sd.FAT1_NO_DISK_ERROR
+            bOk := sd.writeSectorRaw(map.fat1SavedSector(copyIdx), @vrIoBuf) == sd.SUCCESS
+    bOk := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS AND bOk
+
+PRI vrWriteFile(pName) : written | handle
+' Create a file and write one byte to it, and close it.
+'
+' @param pName - Its name
+' @returns written - 1, or the create's or the write's code
+' @local handle - Its handle
+
+    handle := sd.createFileNew(pName)
+    written := handle
+    if handle >= 0
+        written := sd.writeHandle(handle, @"V", 1)
+        sd.closeFileHandle(handle)
+
+PRI vrDfNumber(idx)
+' Put a number 0 to 99 into the disk-full fixture's name, DFnn.BIN.
+'
+' @param idx - The number
+
+    vrDfName[2] := "0" + idx / 10
+    vrDfName[3] := "0" + idx // 10
+
+PRI vrCleanup() | idx
+' Remove every file this group makes; a name that is absent is left alone.
+'
+' @local idx - A disk-full fixture's number
+
+    sd.deleteFile(@vrDmgFile)
+    sd.deleteFile(@vrDfRetry)
+    repeat idx from 0 to VR_DF_FILES_MAX - 1
+        vrDfNumber(idx)
+        sd.deleteFile(@vrDfName)
 
 PRI deleteRecoveryFiles()
 ' Delete every fixture name this suite can leave behind -- the one roster,
@@ -683,31 +953,32 @@ PRI deleteRecoveryFiles()
 
 PRI createRecoveryFiles() : bOk
 ' Create the three pattern fixtures the recovery tests read.
-' recFile1: pattern $31, 2 sectors; recFile2: $42, 1 sector; recFile3: $53, 1 sector.
+' recFile1: 2 sectors from RECOV1_POS; recFile2: 1 sector from RECOV2_POS; recFile3: 1 sector
+' from RECOV3_POS, each in this run's nonce pattern.
 '
 ' @returns bOk - TRUE only when every file was created and fully written
 
-    bOk := seedPatternFile(@recFile1, $31, 2)
-    bOk := seedPatternFile(@recFile2, $42, 1) and bOk
-    bOk := seedPatternFile(@recFile3, $53, 1) and bOk
+    bOk := seedPatternFile(@recFile1, RECOV1_POS, 2)
+    bOk := seedPatternFile(@recFile2, RECOV2_POS, 1) and bOk
+    bOk := seedPatternFile(@recFile3, RECOV3_POS, 1) and bOk
 
-PRI seedPatternFile(pFile, pattern, sectorCount) : bOk | handle, idx, written, closeStatus
-' Create one fixture of sectorCount sectors filled with pattern
+PRI seedPatternFile(pFile, patternPos, sectorCount) : bOk | handle, idx, written, closeStatus
+' Create one fixture of sectorCount sectors in this run's nonce pattern
 '
 ' Every failing step prints its VALUE (the status the driver returned) on the line that
 ' names the step, so a 0-test early exit in runTests() is never silent about WHY.
 '
 ' @param pFile - Pointer to filename string
-' @param pattern - Byte pattern for fillBufferWithPattern
+' @param patternPos - Pattern position of the file's first byte; each sector follows BUFFER_SIZE on
 ' @param sectorCount - Number of BUFFER_SIZE sectors to write
 ' @returns bOk - TRUE only when created, every sector fully written, and closed
 
     bOk := false
-    utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, pattern)
     handle := sd.createFileNew(pFile)
     if handle >= 0
         bOk := true
         repeat idx from 1 to sectorCount
+            utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, patternPos + (idx - 1) * BUFFER_SIZE)
             written := sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
             if written <> BUFFER_SIZE
                 bOk := false

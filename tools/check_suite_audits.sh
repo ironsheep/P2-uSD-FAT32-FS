@@ -9,12 +9,20 @@
 #
 # Usage:
 #   tools/check_suite_audits.sh                every suite in tools/run_regression.sh's SUITES array, plus the
-#                                              framework (src/regression-tests/isp_rt_*.spin2) and the apparatus
-#                                              (src/regression-tests/apparatus/RT_apparatus_*.spin2): one line each,
-#                                              then a count per state
+#                                              framework (src/regression-tests/isp_rt_*.spin2), the apparatus
+#                                              (src/regression-tests/apparatus/RT_apparatus_*.spin2) and every
+#                                              file the ledger's roster lines name: one line each, then a count
+#                                              per state
 #   tools/check_suite_audits.sh --sheet FILE   every suite or apparatus program the run sheet names
-#                                              (SD_RT_*_tests and RT_apparatus_* tokens): one line each. A bench
-#                                              sheet must pass this
+#                                              (SD_RT_*_tests and RT_apparatus_* tokens), and every roster file
+#                                              whose name, with or without its extension, the sheet holds as a
+#                                              word: one line each. A bench sheet must pass this
+#
+# The roster lines. A line of the ledger "#roster<TAB><file><TAB><what>" names a file the gate reports
+# beside the suites: a utility, a bench instrument, a host tool, or a suite not yet in run_regression.sh.
+# It is a comment to the row parser, so a file is listed, as NEVER, before any audit of it exists. A
+# suite only finds its way into the default listing through run_regression.sh's SUITES array or a roster
+# line; --sheet finds any SD_RT_*_tests token by itself.
 #   tools/check_suite_audits.sh --diff FILE    the git diff of FILE since the commit of its latest audit row, the
 #                                              brief for a re-audit
 #
@@ -82,6 +90,10 @@ check_ledger() {
         return 1
     fi
     awk -F'\t' '
+        /^#roster/ {
+            if ($1 != "#roster" || NF < 2 || $2 == "") { printf "check_suite_audits: ledger line %d is a malformed roster line (#roster<TAB>file<TAB>what)\n", NR > "/dev/stderr"; n++ }
+            next
+        }
         /^[ \t]*#/ { next }
         /^[ \t]*$/ { next }
         {
@@ -211,6 +223,20 @@ roster_suites() {
         | sed -E 's/^[[:space:]]*(SUITES\+=\()?"([A-Za-z0-9_]+\.spin2):[0-9]+".*/\2/'
 }
 
+# roster_files -> the repo-relative files the ledger's #roster lines name, one per line, in ledger order
+roster_files() {
+    awk -F'\t' '$1 == "#roster" && $2 != "" { print $2 }' "$LEDGER"
+}
+
+# REPORTED holds every file already reported, one per line, so a file named twice is listed once
+REPORTED=""
+report_once() {
+    if printf '%s\n' "$REPORTED" | grep -Fxq -- "$1"; then return; fi
+    REPORTED="$REPORTED
+$1"
+    report_file "$1"
+}
+
 # normalize a path argument to repo-relative; prints it
 rel_path() {
     local p="$1" d b
@@ -231,7 +257,7 @@ rel_path() {
 
 # ---- modes --------------------------------------------------------------------------------------------
 mode_all() {
-    local names name f
+    local names name f extra
     if [ ! -r "$ROSTER" ]; then
         echo "check_suite_audits: cannot read the roster $ROSTER" >&2; exit 2
     fi
@@ -239,41 +265,69 @@ mode_all() {
     if [ -z "$names" ]; then
         echo "check_suite_audits: no suite found in the SUITES array of $ROSTER" >&2; exit 2
     fi
-    echo "roster: $(printf '%s\n' "$names" | wc -l | tr -d ' ') suites from tools/run_regression.sh, plus the framework and apparatus files"
+    extra=$(roster_files)
+    echo "roster: $(printf '%s\n' "$names" | wc -l | tr -d ' ') suites from tools/run_regression.sh, plus the framework and apparatus files, plus $(printf '%s' "$extra" | grep -c . ) file(s) from the ledger's roster lines"
     while IFS= read -r name; do
         [ -n "$name" ] || continue
-        report_file "$SUITE_DIR/$name"
+        report_once "$SUITE_DIR/$name"
     done <<EOF
 $names
 EOF
     for f in "$ROOT/$SUITE_DIR"/isp_rt_*.spin2 "$ROOT/$APPARATUS_DIR"/RT_apparatus_*.spin2; do
         [ -f "$f" ] || continue
-        report_file "${f#$ROOT/}"
+        report_once "${f#$ROOT/}"
     done
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        report_once "$f"
+    done <<EOF
+$extra
+EOF
     print_counts
     finish
 }
 
 mode_sheet() {
-    local sheet="$1" toks tok
+    local sheet="$1" toks tok files f base stem
     if [ ! -r "$sheet" ]; then
         echo "check_suite_audits: cannot read the sheet '$sheet'" >&2; exit 2
     fi
+    files=""
     toks=$(grep -o -E 'SD_RT_[A-Za-z0-9_]+_tests|RT_apparatus_[A-Za-z0-9]+(_[A-Za-z0-9]+)*' "$sheet" | sort -u)
-    if [ -z "$toks" ]; then
-        echo "sheet $sheet names no regression suite and no apparatus program"
-        print_counts
-        finish
-    fi
-    echo "sheet $sheet names $(printf '%s\n' "$toks" | wc -l | tr -d ' ') suite or apparatus program(s)"
     while IFS= read -r tok; do
         [ -n "$tok" ] || continue
         case "$tok" in
-            SD_RT_*) report_file "$SUITE_DIR/$tok.spin2" ;;
-            *)       report_file "$APPARATUS_DIR/$tok.spin2" ;;
+            SD_RT_*) files="$files
+$SUITE_DIR/$tok.spin2" ;;
+            *)       files="$files
+$APPARATUS_DIR/$tok.spin2" ;;
         esac
     done <<EOF
 $toks
+EOF
+    # a roster file the sheet names by its file name, or by that name without its extension
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        base=$(basename "$f"); stem="${base%.*}"
+        if grep -q -w -F -- "$stem" "$sheet"; then
+            files="$files
+$f"
+        fi
+    done <<EOF
+$(roster_files)
+EOF
+    files=$(printf '%s\n' "$files" | grep . | sort -u)
+    if [ -z "$files" ]; then
+        echo "sheet $sheet names no regression suite, no apparatus program and no roster file"
+        print_counts
+        finish
+    fi
+    echo "sheet $sheet names $(printf '%s\n' "$files" | wc -l | tr -d ' ') suite, apparatus program or roster file(s)"
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        report_once "$f"
+    done <<EOF
+$files
 EOF
     print_counts
     finish

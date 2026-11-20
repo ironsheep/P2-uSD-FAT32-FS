@@ -193,7 +193,9 @@ PUB main() | len, eCmd
   waitms(250)                                           ' let terminal connect after download
   serial.tx(serial.CLS)
   serial.fstr0(@"* Press return to start...\r\n")
+#ifndef SHELL_SELFTEST
   wait_for_terminal(FALSE, 0)
+#endif
 
   serial.tx(serial.CLS)
   serial.fstr0(@"P2 SD Card Filesystem Shell\r\n")
@@ -204,6 +206,10 @@ PUB main() | len, eCmd
   ' Initialize current working directory
   bytemove(@cwd, @"/", 2)
   mounted := FALSE
+
+#ifdef SHELL_SELFTEST
+  run_self_test()                                       ' never returns
+#endif
 
   repeat
     show_prompt()                                       ' prompt user
@@ -2303,6 +2309,56 @@ DAT { card TYPE strings }
         ctSDSC          BYTE    "SDSC", 0
         ctSDHC          BYTE    "SDHC", 0
         ctSDXC          BYTE    "SDXC", 0
+
+#ifdef SHELL_SELFTEST
+CON { self-test, built only with -D SHELL_SELFTEST }
+
+PRI run_self_test() | pLine, len, eCmd
+' Feed the fixed command script to the shell's own parser and dispatcher, as the command loop would
+' feed a typed line, echoing each line after its prompt. The shell's output goes to the serial pins as
+' always, so the capture of this build is the transcript of the script. The terminal's receive path
+' (rxline) is not used: no line is typed. After the last command the shell prints END_SESSION and halts.
+'
+' @local pLine - The script line being run
+' @local len - Its length
+' @local eCmd - The enum value of its command
+
+  pLine := @selfTestScript
+  repeat while (BYTE[pLine] <> 0)
+    len := strsize(pLine)
+    parserReset()
+    bytemove(@cliBuf, pLine, len + 1)
+    cliIdx := len
+    show_prompt()
+    serial.fstr1(@"%s\r\n", @cliBuf)
+    ntokens := parse()
+    if (ntokens)
+      eCmd := idCommand(lcstr(token(0)))
+      run_command(eCmd)
+    pLine += len + 1
+
+  serial.fstr0(@"SHELL_SELFTEST: script complete\r\n")
+  waitms(500)                                           ' let the last line leave the transmitter before the session ends
+  serial.fstr0(@"END_SESSION\r\n")
+  repeat
+
+DAT { self-test script: zero-ended lines, ended by an empty one }
+
+  selfTestScript  BYTE    "mount", 0
+                  BYTE    "demo", 0
+                  BYTE    "dir", 0
+                  BYTE    "type HELLO.TXT", 0
+                  BYTE    "copy HELLO.TXT COPY.TXT", 0
+                  BYTE    "type COPY.TXT", 0
+                  BYTE    "ren COPY.TXT MOVED.TXT", 0
+                  BYTE    "del MOVED.TXT", 0
+                  BYTE    "mkdir SHDIR", 0
+                  BYTE    "rmdir SHDIR", 0
+                  BYTE    "stats", 0
+                  BYTE    "version", 0
+                  BYTE    "unmount", 0
+                  BYTE    0
+#endif
 
 CON { init routines }
 

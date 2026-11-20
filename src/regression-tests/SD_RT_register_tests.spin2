@@ -36,7 +36,24 @@
 
 CON
 
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
      _CLKFREQ        = 320_000_000
+#endif
 
      ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
      ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
@@ -63,10 +80,10 @@ CON
      SD_MISO = 18
      SD_SCK  = 21
 #else
-     SD_CS   = 60
-     SD_MOSI = 59
-     SD_MISO = 58
-     SD_SCK  = 61
+     SD_CS   = mon.SD_CS
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
 #endif
 
      ' TRAN_SPEED in default speed mode (Physical Layer 5.3.2, Table 5-6): 25 MHz, "always" $32
@@ -124,10 +141,25 @@ CON
 #define SD_INCLUDE_STACK_CHECK
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #else
+#ifndef RT_FLAGS_FROM_BUILD
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
+#endif
+#ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
+#endif
+
+' The fault-injection tests are built when the driver has the hooks: in this suite's own flag block always, in
+' a build that takes its flags from the build line (-D RT_FLAGS_FROM_BUILD) only when the line names TEST_HOOKS.
+' Without them each of those tests is opened and marked NOT RUN.
+#ifdef RT_FLAGS_FROM_BUILD
+#ifdef SD_INCLUDE_TEST_HOOKS
+#define REG_HOOKS
+#endif
+#else
+#define REG_HOOKS
 #endif
 
 OBJ
@@ -151,6 +183,43 @@ scrBuf          BYTE    0[8]
 scrBuf_guard    BYTE    0[16]
 sdsBuf          BYTE    0[64]
 sdsBuf_guard    BYTE    0[16]
+
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
+  ' suite opens, a NOT RUN one included: each keeps its number on every card and in every
+  ' build. EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests: the
+  ' two defaults (2), the CID read (2), the SCR (3), the SD Status (3), the OCR (2), the stopped
+  ' worker (19), the masks (5), the closing test (2), and, in a build with the fault-injection
+  ' hooks, the CMD55 refusal (5) and the status-in-ERROR() test (11). Both numbers are a count of
+  ' the source, to be confirmed by the first transcript of a run.
+#ifdef REG_HOOKS
+  EXPECT_TESTS         = 22
+  EXPECT_FIXED_CHECKS  = 54
+#else
+  EXPECT_TESTS         = 22
+  EXPECT_FIXED_CHECKS  = 38
+#endif
+
+DAT { suite declaration }
+
+' The tests whose run depends on the card or the build, by number. Each may be marked NOT RUN,
+' and is held to its own declared check count when it runs:
+'    4  The CSD's CRC-7 (a card the table holds; 2 checks)
+'   11  The CID's CRC-7 (the same; 2 checks)
+'   12  The flags the card table records for the card (a card whose three answers are known; 3 or 4)
+'   16  The erase block against the CSD (1 check on an SDSC card, 2 on SDHC/SDXC)
+'   17  The corrupt-CRC register reads (the card table's data-CRC kind: 7 checks, 3, or NOT RUN;
+'       NOT RUN in a build without the fault-injection hooks)
+' and, in a build without the hooks, which marks them NOT RUN:
+'   18  The CMD55 refusal
+'   19  The status each register read leaves in ERROR()
+                ALIGNL
+#ifdef REG_HOOKS
+cardDependentTests LONG 4, 11, 12, 16, 17, 0
+#else
+cardDependentTests LONG 4, 11, 12, 16, 17, 18, 19, 0
+#endif
 
 CON { suite cog }
 
@@ -183,25 +252,39 @@ PUB go() | suiteCog
 '' Emitted from the body it would end the harness capture before the stack was read.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status
+PRI runSuiteBody() | status, bWorkerRuns
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
+'
+' unmount() is E_NOT_MOUNTED exactly when no worker is running (a mount refused before a worker
+' started leaves none), so the body reads the worker's cog just before it. stop() is expected to
+' return SUCCESS, and also E_NOT_MOUNTED when no worker ran.
+'
+' @local status - unmount()'s, then stop()'s status
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 
     runTests()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
-    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)    ' E_NOT_MOUNTED here is a failure: the worker was already stopped
-    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
@@ -473,18 +556,31 @@ PRI runTests() | result, csdVer, tranSpeed, capacity, cardSectors, readTimeout, 
     case expDataCrc
         cards.DATA_CRC_REAL:
             utils.startTest(@"Register reads report E_CRC_ERROR when every attempt's CRC is corrupt, and a clean read follows")
+#ifdef REG_HOOKS
             registerCrcExhaustion(bCsdOk)
+#else
+            utils.recordNotRun(@"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to corrupt the register CRC")
+#endif
         cards.DATA_CRC_DUMMY:
             utils.startTest(@"On a card the table records as sending a dummy data CRC, a register read with a corrupt CRC is not refused")
+#ifdef REG_HOOKS
             registerCrcSkipped(bCsdOk)
+#else
+            utils.recordNotRun(@"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to corrupt the register CRC")
+#endif
         other:
             utils.startTest(@"Register reads report E_CRC_ERROR when every attempt's CRC is corrupt, and a clean read follows")
             if cardIdx == cards.CARD_UNKNOWN
                 utils.recordNotRun(@"card not in the card table (unknown CID): whether it sends a real data CRC is unknown")
             else
                 utils.recordNotRun(@"the card table records this card's data-CRC kind as unknown")
+#ifdef REG_HOOKS
     registerPrefixRefusal()
     registerStatusInError()
+#else
+    utils.skipTest(@"readSCRRaw() and readSDStatusRaw() report E_BAD_RESPONSE when the CMD55 prefix is refused", @"the build has no SD_INCLUDE_TEST_HOOKS, so no fault-injection hook to arm", FALSE)
+    utils.skipTest(@"Each register read leaves the status it returns in ERROR()", @"the build has no SD_INCLUDE_TEST_HOOKS, so no fault-injection hook to arm", FALSE)
+#endif
 
     ' ======================================================================
     ' TEST GROUP: Cached getters with the worker stopped
@@ -501,6 +597,7 @@ PRI runTests() | result, csdVer, tranSpeed, capacity, cardSectors, readTimeout, 
     utils.requireSetup(result == sd.SUCCESS, @"SETUP: initialize the card raw again for the session-end unmount() and stop()")
     debug(" ")
 
+#ifdef REG_HOOKS
 PRI registerCrcExhaustion(bCsdOk) | status, before
 ' The checks of the open test: readCSDRaw(), readSCRRaw() and readSDStatusRaw() each report
 ' E_CRC_ERROR when the CRC the card sent is corrupt on every attempt the driver makes, and a clean
@@ -571,6 +668,8 @@ PRI registerCrcSkipped(bCsdOk) | status, used
     utils.evaluateSubBool(bCsdOk AND utils.bytesEqual(@csdBuf2, @csdBuf, 16), @"the read returns the register the first read did", true)
     utils.showSubTestResults()
 
+#endif
+
 PRI armError() : bArmed
 ' Leave ERROR() at E_BAD_PIN_CONFIG: an initCardOnly() refused for its pins, which drives no pin
 ' and changes nothing else, with the worker running or stopped. A check of ERROR() after the
@@ -581,6 +680,7 @@ PRI armError() : bArmed
     sd.initCardOnly(SD_CS, BAD_DATA_PIN, SD_MISO, SD_SCK)
     bArmed := sd.ERROR() == sd.E_BAD_PIN_CONFIG
 
+#ifdef REG_HOOKS
 PRI registerStatusInError() | status, errCode, bAllArmed
 ' One test: each register read leaves the status it returns in ERROR(), as its PUB documents.
 ' ERROR() is first left at E_BAD_PIN_CONFIG (armError()) before each read. The four reads
@@ -674,6 +774,8 @@ PRI registerPrefixRefusal() | status
     utils.evaluateSubValue(status, @"readSCRRaw() with nothing armed", sd.SUCCESS)
     utils.evaluateSubBool((scrBuf[0] >> 4) == 0, @"the clean read delivers the SCR (SCR_STRUCTURE == 0)", true)
     utils.showSubTestResults()
+
+#endif
 
 PRI cachedGettersWithoutWorker() | status, ocr, mid, maxSpeed, readTimeout, writeTimeout, eraseSectors, warnings, capabilities, bAllArmed
 ' One test group, two tests. First: the cached register getters are pure accessors. They are read

@@ -93,8 +93,21 @@
 
 CON
 
-#ifdef SD_TEST_CLK_250
-     _CLKFREQ        = 250_000_000                ' clock-margin discriminator arm: the same tests at a lower clock
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
 #else
      _CLKFREQ        = 320_000_000
 #endif
@@ -123,10 +136,10 @@ CON
      SD_MISO = 18
      SD_SCK  = 21
 #else
-     SD_CS   = 60
-     SD_MOSI = 59
-     SD_MISO = 58
-     SD_SCK  = 61
+     SD_CS   = mon.SD_CS
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
 #endif
 
      SUITE_STACK_LONGS = 1024
@@ -208,7 +221,9 @@ CON
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
+#ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
 
 OBJ
     sd    : "micro_sd_fat32_fs"
@@ -216,6 +231,32 @@ OBJ
     map   : "isp_rt_filemap"                    ' the raw-read oracle
     cards : "isp_rt_cards"                      ' the card's name, from its CID
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
+  ' suite opens, a NOT RUN one included: the worker's cog (1), the oracle's self-check (2), the
+  ' two latch sessions (3, 4), seven reads of written files (5 to 11), two by name (12, 13), the
+  ' empty file (14), four refusals (15 to 18), eight on planted entries (19 to 26), six on
+  ' planted links (27 to 32), two on card read failures (33, 34), five on paths (35 to 39),
+  ' three on handles (40 to 42), the clean-up (43), the end-of-session open (44), the mark for
+  ' repair after the unmount (45), the FAT[1] write-back (46) and the closing test (47).
+  ' EXPECT_FIXED_CHECKS is the sub-checks of every test, none being listed: 289. The reasons a
+  ' test is marked NOT RUN here are a snapshot that does not fit (a root or directory longer than
+  ' the formatter's fresh one), an FSInfo count unknown at the start (the setup refuses it) and a
+  ' mark-for-repair check that finds no E_BAD_CHAIN seen (the latch tests before it see one). The
+  ' procedure controls each, so none is accepted: an unprepared card fails the run loudly. No
+  ' card geometry or capability marks a test NOT RUN in this suite. No build arm changes either
+  ' number. The numbers are a count of the source, to be confirmed by the first transcript of a
+  ' run.
+  EXPECT_TESTS         = 47
+  EXPECT_FIXED_CHECKS  = 289
+
+DAT { suite declaration }
+
+' The test numbers whose run depends on the card in the socket: none
+                ALIGNL
+cardDependentTests LONG 0
 
 DAT { suite cog }
 
@@ -246,9 +287,6 @@ DAT { the card and the run }
     fsiStartFree    LONG    0                               ' FSInfo's free count before the first test
     bStartKnown     LONG    FALSE                           ' fsiStartFree and rootStartLen were read
     rootStartLen    LONG    0                               ' the root's clusters before the first test
-    fat1Sec         LONG    0[2]
-    fat1Found       LONG    0[2]
-    bFat1Found      LONG    FALSE
     bPlantedClean   LONG    FALSE                           ' FAT[1] was planted clean before the first mount
     sessionUp       LONG    FALSE                           ' the volume is mounted again after a session of one finding
     bSnapReady      LONG    FALSE                           ' the snapshot of the test running was taken
@@ -335,27 +373,38 @@ PUB go() | suiteCog
 '' END_SESSION; it touches no SD hardware.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, unmounted, rawMode, bRaw, bMarked, bRestored
+PRI runSuiteBody() | status, unmounted, rawMode, bRaw, bMarked, bRestored, bWorkerRuns
 ' Runs on cog 1. After the last unmount: openFileRead() with no volume, then, in raw mode,
 ' FAT[1] as the session left it, then FAT[1] written back as found. The done flag is set here
 ' so an early return from runTests() still reaches it.
 '
-' @local status - unmount()'s status
+' unmount() is E_NOT_MOUNTED exactly when no worker is running (a mount refused before a worker
+' started leaves none), so the body reads the worker's cog just before it. stop() is expected to
+' return SUCCESS, and also E_NOT_MOUNTED when no worker ran.
+'
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
+' @local status - unmount()'s status, then stop()'s
 ' @local unmounted - openFileRead() after the unmount
 ' @local rawMode - openFileRead() in raw mode
 ' @local bRaw - initCardOnly() put the card in raw mode
 ' @local bMarked - FAT[1]'s clean-shutdown bit reads clear in both FATs after the unmount
-' @local bRestored - restoreFat1()'s answer
+' @local bRestored - map.restoreFat1()'s answer
 
     runTests()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                  ' ends any session runTests() left mounted, early return included
     unmounted := sd.openFileRead(@nmSmall)
     closeIfOpen(unmounted)
@@ -381,16 +430,17 @@ PRI runSuiteBody() | status, unmounted, rawMode, bRaw, bMarked, bRestored
     else
         utils.evaluateBool(bMarked, @"clean-shutdown bit clear in FAT1 and FAT2 (raw)", TRUE)
 
-    if bFat1Found
+    if map.fat1Saved()
         bRestored := FALSE
         if bRaw                                             ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be written back when the card is not in raw mode
-            bRestored := restoreFat1()
+            bRestored := map.restoreFat1()
         utils.startTest(@"CLEAN-UP: FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)")
         utils.evaluateBool(bRestored, @"FAT[1] restored in FAT1 and FAT2", TRUE)
-    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)    ' E_NOT_MOUNTED here is a failure: the worker was already stopped
-    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
@@ -414,9 +464,9 @@ PRI runTests() | status
 
     ifnot oracleReady()
         return
-    saveFat1()
+    map.saveFat1()
     bPlantedClean := FALSE
-    if bFat1Found                                           ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be planted after a failed save
+    if map.fat1Saved()                                        ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be planted after a failed save
         bPlantedClean := plantFat1Clean()
     ifnot utils.requireSetup(bPlantedClean,@"SETUP: in raw mode, FAT[1] planted with its clean-shutdown and no-disk-error bits set in both FATs, and read back (raw)")
         return
@@ -427,6 +477,7 @@ PRI runTests() | status
         if rootFixtures()
             if latchGroup()
                 readGroup()
+                nameOpenGroup()
                 emptyGroup()
                 refusalGroup()
                 entryPlantGroup()
@@ -436,6 +487,67 @@ PRI runTests() | status
                     pathGroup()
                 handleGroup()
     cleanup()
+
+DAT { names the open-by-name tests use }
+
+    nameKanji       BYTE    $E5, "ANJI.TXT", 0
+    nameKanjiText   BYTE    "kanji content!!", 0
+    nameLower       BYTE    "lower.txt", 0
+    nameReadBuf     BYTE    0[32]
+
+PRI nameOpenGroup() | handle, bMade, bRead, bUpper, bMixed
+' How a name is matched on open. A name whose first byte is $E5 is stored with $05 first (fatgen103
+' p.23), and an open by that name finds it; a name created lower case is stored upper case, and an
+' open finds it by its upper-case and its mixed-case spelling. Its listing half, a planted $05 entry
+' listed as $E5, is the listing suite's.
+'
+' @local handle - File handle
+' @local bMade - The $E5 file was created, written and closed
+' @local bRead - It read back as written
+' @local bUpper - The upper-case open succeeded
+' @local bMixed - The mixed-case open succeeded
+
+    utils.startTestGroup(@"Opening a file by its name")
+
+    sd.deleteFile(@nameKanji)
+    utils.startTest(@"A file whose name starts with $E5 is opened by that name")
+    utils.setCheckCountPerTest(2)
+    bMade := FALSE
+    handle := sd.createFileNew(@nameKanji)
+    if handle >= 0
+        bMade := sd.writeHandle(handle, @nameKanjiText, strsize(@nameKanjiText)) == strsize(@nameKanjiText)
+        if sd.closeFileHandle(handle) <> sd.SUCCESS
+            bMade := FALSE
+    utils.evaluateSubBool(bMade, @"the file is created and written", TRUE)
+    bRead := FALSE
+    handle := sd.openFileRead(@nameKanji)
+    if handle >= 0
+        bytefill(@nameReadBuf, 0, 32)
+        bRead := sd.readHandle(handle, @nameReadBuf, strsize(@nameKanjiText)) == strsize(@nameKanjiText) AND strcomp(@nameReadBuf, @nameKanjiText)
+        sd.closeFileHandle(handle)
+    utils.evaluateSubBool(bRead, @"openFileRead() by the name reads the bytes written", TRUE)
+    utils.showSubTestResults()
+    sd.deleteFile(@nameKanji)
+
+    sd.deleteFile(@"LOWER.TXT")
+    utils.startTest(@"openFileRead() finds a file stored upper case by its upper-case and its mixed-case spelling")
+    utils.setCheckCountPerTest(3)
+    handle := sd.createFileNew(@nameLower)
+    utils.evaluateSubBool(handle >= 0, @"create lower.txt", TRUE)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+    handle := sd.openFileRead(@"LOWER.TXT")
+    bUpper := handle >= 0
+    if bUpper
+        sd.closeFileHandle(handle)
+    utils.evaluateSubBool(bUpper, @"open LOWER.TXT", TRUE)
+    handle := sd.openFileRead(@"Lower.Txt")
+    bMixed := handle >= 0
+    if bMixed
+        sd.closeFileHandle(handle)
+    utils.evaluateSubBool(bMixed, @"open Lower.Txt", TRUE)
+    utils.showSubTestResults()
+    sd.deleteFile(@"LOWER.TXT")
 
 PRI oracleReady() : bReady | mask, cardMask
 ' The oracle's known answers, printed as one instrument verdict, then its reading of the card's
@@ -2229,10 +2341,10 @@ PRI plantFat1Clean() : bOk | copyIdx, cell, status
     bOk := TRUE
     repeat copyIdx from 0 to 1
         if bOk
-            bOk := sd.readSectorRaw(fat1Sec[copyIdx], @ioBuf) == sd.SUCCESS
+            bOk := sd.readSectorRaw(map.fat1SavedSector(copyIdx), @ioBuf) == sd.SUCCESS
         if bOk
             ioBuf[FAT1_CELL] |= CLEAN_SHUTDOWN_BIT | NO_DISK_ERROR_BIT
-            bOk := sd.writeSectorRaw(fat1Sec[copyIdx], @ioBuf) == sd.SUCCESS
+            bOk := sd.writeSectorRaw(map.fat1SavedSector(copyIdx), @ioBuf) == sd.SUCCESS
         if bOk
             cell, status := map.fatFlags(copyIdx)
             bOk := status == sd.SUCCESS AND (cell & (CLEAN_SHUTDOWN_BIT | NO_DISK_ERROR_BIT)) == (CLEAN_SHUTDOWN_BIT | NO_DISK_ERROR_BIT)
@@ -2303,38 +2415,6 @@ PRI fileRows(idx) : rows
     rows := 0
     if idx >= 0
         rows := fxLen[idx] * (map.secPerClus() + 2)
-
-PRI saveFat1() | copyIdx
-' Keep FAT[1] of each FAT, read raw before the suite's first write, and the sector it is in, for
-' restoreFat1(). Leaves bFat1Found FALSE when a read fails; nothing is then restored.
-'
-' @local copyIdx - 0 for FAT1, 1 for FAT2
-
-    bFat1Found := TRUE
-    repeat copyIdx from 0 to 1
-        fat1Sec[copyIdx] := map.fatStart(copyIdx)
-        if sd.readSectorRaw(fat1Sec[copyIdx], @ioBuf) == sd.SUCCESS
-            fat1Found[copyIdx] := ioBuf[FAT1_CELL]
-        else
-            bFat1Found := FALSE
-
-PRI restoreFat1() : bRestored | copyIdx
-' Write FAT[1] back in each FAT as saveFat1() found it, by a raw read-modify-write of each FAT's
-' first sector, in raw mode after the last unmount, then read each back.
-'
-' @returns bRestored - TRUE when both FATs read back FAT[1] as found
-' @local copyIdx - 0 for FAT1, 1 for FAT2
-
-    bRestored := TRUE
-    repeat copyIdx from 0 to 1
-        if sd.readSectorRaw(fat1Sec[copyIdx], @ioBuf) <> sd.SUCCESS
-            bRestored := FALSE
-        elseif ioBuf[FAT1_CELL] <> fat1Found[copyIdx]
-            ioBuf[FAT1_CELL] := fat1Found[copyIdx]
-            if sd.writeSectorRaw(fat1Sec[copyIdx], @ioBuf) <> sd.SUCCESS
-                bRestored := FALSE
-        if bRestored
-            bRestored := sd.readSectorRaw(fat1Sec[copyIdx], @ioBuf) == sd.SUCCESS AND ioBuf[FAT1_CELL] == fat1Found[copyIdx]
 
 ' =================================================================================================
 ' Names

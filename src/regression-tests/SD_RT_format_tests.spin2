@@ -24,14 +24,23 @@
 
 CON
 
-    ' Clock arms (the default is 320 MHz, the documented maximum; build with -D SYSCLK_300 for
-    ' the other clock). Both stay above the driver's pre-edge threshold, so MISO is sampled on
-    ' the same edge. At 300 MHz the half-period is 6 and SPI is 25 MHz; at 320 MHz it is 7 and
-    ' SPI is 22.857 MHz.
-#ifdef SYSCLK_300
-    _CLKFREQ        = 300_000_000
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
 #else
-    _CLKFREQ        = 320_000_000
+     _CLKFREQ        = 320_000_000
 #endif
 
     ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
@@ -64,10 +73,10 @@ CON
     SD_MISO = 18
     SD_SCK  = 21
 #else
-    SD_CS   = 60
-    SD_MOSI = 59
-    SD_MISO = 58
-    SD_SCK  = 61
+    SD_CS   = mon.SD_CS                         ' the Edge socket's pins belong to the bus monitor
+    SD_MOSI = mon.SD_MOSI
+    SD_MISO = mon.SD_MISO
+    SD_SCK  = mon.SD_SCK
 #endif
 
     ' FAT32 values the specification fixes (fatgen103), held here so no expectation is the
@@ -301,6 +310,32 @@ wholeCardLabel  BYTE    "WHOLECARD  ", 0                ' ... as the boot sector
 labelEntryTail  BYTE    $00, $00, $00, $00, $21, $00, $21, $00, $00, $00
                 BYTE    $00, $00, $21, $00, $00, $00, $00, $00, $00, $00
 
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(), the same in every build. EXPECT_TESTS
+  ' is every test the suite opens on a card that passes the pre-flight gates (a catalog card of 64 MB
+  ' or more). The suite marks no test NOT RUN and no check count changes with the card, so it lists
+  ' no card-dependent test and EXPECT_FIXED_CHECKS is the sub-checks of every test. The numbers are a
+  ' count of the source path by path, to be confirmed by the first transcript of a run. A test added
+  ' or removed, or a check added to or removed from one, changes the run's count and fails the run
+  ' until the number here is counted again.
+  '
+  ' The 68 tests: 1 the whole-card format; 2 to 8 the MBR; 9 to 22 the boot sector; 23 to 25 the
+  ' backup boot records; 26 to 29 FSInfo; 30 to 36 the FATs; 37 to 39 the root; 40 to 43 the boot
+  ' sector and FSInfo fields (geometryTest() opens test 43 here and test 48 below); 44 to 49 the
+  ' volume of a chosen size; 50 to 58 the label group; 59 to 61 formatWithLabel(); 62 to 64 the asynchronous format;
+  ' 65 to 67 mount and usability; 68 the closing test.
+  '
+  ' The fixed checks, by test (the others score with a single result and run none): 4 CHS 3; 11
+  ' reserved sectors 3; 36 both FATs 2; 37 default label LABEL_CHECKS 10; 39 root cluster 2; 40 boot
+  ' sector start 2; 41 geometry hints 7; 42 FSInfo 4; 43 geometry 4; 44 refused volume 2; 45
+  ' boundary 6; 46 mount MOUNT_CHECKS 4; 47 small volume 8; 48 geometry 4; 49 mount 4; 51 label
+  ' LABEL_CHECKS 10; 52 mount 4; 53 refused label 2; 55 no label NO_LABEL_CHECKS 6; 57 no label 6;
+  ' 58 refused label 2; 60 formatWithLabel() layout 5 + LABEL_CHECKS = 15; 61 mount 4; 62
+  ' startFormat() 4; 64 label LABEL_CHECKS 10; 68 closing 2. Together 130.
+  EXPECT_TESTS         = 68
+  EXPECT_FIXED_CHECKS  = 130
+
 CON { suite cog }
 
   ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
@@ -383,6 +418,7 @@ PUB go() | suiteCog
 '' Emitted from the body it would end the harness capture before the stack was read.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, 0)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
@@ -391,17 +427,28 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status
+PRI runSuiteBody() | status, bWorkerRuns
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
+'
+' unmount() is E_NOT_MOUNTED exactly when no worker is running (the suite stops its own worker
+' before each format, so an early return can leave none), so the body reads the worker's cog just
+' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop() halts
+' the worker and returns the status of its own final unmount; it is expected to return SUCCESS,
+' and also E_NOT_MOUNTED when no worker ran. Both results are scored.
+'
+' @local status - unmount()'s, then stop()'s status
+' @local bWorkerRuns - The driver's worker cog was running just before the closing unmount()
 
     runTests()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
-    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)   ' E_NOT_MOUNTED here is a failure: the worker was already stopped
-    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 

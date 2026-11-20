@@ -87,7 +87,24 @@
 '' =================================================================================================
 
 CON
-    _CLKFREQ = 320_000_000
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
+     _CLKFREQ        = 320_000_000
+#endif
     DEBUG_BAUD = 2_000_000
 
     ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
@@ -106,7 +123,7 @@ CON
     ' reach. Nothing in this suite configures or drives it.
     DEBUG_PIN_RX    = 54
 
-    SD_CS = 60, SD_MOSI = 59, SD_MISO = 58, SD_SCK = 61
+    SD_CS = mon.SD_CS, SD_MOSI = mon.SD_MOSI, SD_MISO = mon.SD_MISO, SD_SCK = mon.SD_SCK   ' the Edge socket, whose pins the bus monitor owns
 
     ' Sanctioned scratch LBA -- the sector SD_RT_raw_sector_tests names NO_WORKER_LBA: past all
     ' FAT32 metadata, safe to overwrite and restore.
@@ -119,11 +136,15 @@ CON
 
 #pragma exportdef SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
-#pragma exportdef SD_INCLUDE_STACK_CHECK                ' every driver suite: the only way it can see a worker-stack overflow
+' every driver suite names the stack check: the only way it can see a worker-stack overflow
+#ifndef RT_USER_BUILD
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
 
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
+    map   : "isp_rt_filemap"                    ' the raw-read oracle: keeps and restores FAT[1]; declares the driver with the same overrides, so one image
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
 
 DAT
@@ -150,15 +171,33 @@ VAR
     BYTE    wrBuf[64]
     BYTE    wrBuf_guard[16]
     BYTE    fatScratch[sd.SECTOR_SIZE]          ' raw FAT and FSInfo reads by the lost-cluster helpers
-    LONG    fatFlagsSec[2]                      ' the first sector of FAT1 and of FAT2
-    LONG    fatFlagsFound[2]                    ' FAT[1] of each as the suite found it
-    LONG    bFatFlagsFound                      ' both were read before the suite's first write
 
     LONG    czSec
     LONG    czOfs
     LONG    czOrigSize
     WORD    czOrigHi
     WORD    czOrigLo
+
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the suite
+  ' opens, the clean-up test after the last unmount included. EXPECT_FIXED_CHECKS is the
+  ' sub-checks of the tests not in cardDependentTests, which run the same checks on every card:
+  ' the multi-block floor's 4, the restore's 2, the refused delete's free count 3 and, for each of
+  ' the four lost clusters, the cell test's 2 and the return test's 3 (20), the empty-file close's 2,
+  ' the cyclic delete's free count 2, the closing "Card Left As Found" 2, and the closing test's 2.
+  ' A test added to or removed from the suite, or a check added to or removed from one of those
+  ' tests, changes the run's count and fails the run until the number here is counted again. The
+  ' numbers are a count of this source, confirmed by the first transcript of a run on a card that
+  ' runs everything.
+  EXPECT_TESTS         = 51
+  EXPECT_FIXED_CHECKS  = 37
+
+DAT { suite declaration }
+
+' The test numbers whose run depends on the card in the socket, ascending, zero-ended: none
+                ALIGNL
+cardDependentTests LONG 0
 
 CON { suite cog }
 
@@ -182,35 +221,53 @@ DAT { suite cog }
 PUB go() | suiteCog
 '' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
 
-    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bRestored
+PRI runSuiteBody() | status, bRestored, bWorkerRuns
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out. FAT[1] is
 ' written back after the last unmount, in raw mode, so no later driver write of FAT[1]
 ' follows it: the refusals below mark the volume damaged, and the unmount leaves it marked.
 '
-' @local status - unmount()'s status
-' @local bRestored - restoreFatFlags()'s answer
+' It is also the one place the driver session ends, so an early return from runTests() still
+' unmounts and stops. unmount() returns SUCCESS on a volume that is already unmounted, and
+' E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's cog just
+' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop() halts
+' the worker (the raw restore starts one again) and returns the status of its own final unmount,
+' which is only a real unmount when a volume is still mounted; it is expected to return SUCCESS,
+' and also E_NOT_MOUNTED when no worker ran. Both results are scored.
+'
+' @local status - unmount()'s, then stop()'s status
+' @local bRestored - map.restoreFat1()'s answer
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 
     runTests()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
-    if bFatFlagsFound
-        bRestored := restoreFatFlags()
+    if map.fat1Saved()
+        bRestored := FALSE
+        if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS   ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be written back when the card is not in raw mode
+            bRestored := map.restoreFat1()
         utils.startTest(@"CLEAN-UP: FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)")
         utils.evaluateBool(bRestored, @"FAT[1] restored in FAT1 and FAT2", TRUE)
-    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)    ' E_NOT_MOUNTED here is a failure: the worker was already stopped
-    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
@@ -223,7 +280,7 @@ PRI runTests() | freeAtStart, scanSectors
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
 
-    saveFatFlags()                                                              ' before the first write of the session
+    map.saveFat1()                                                              ' before the first write of the session
     sd.clearTestErrors()                                                        ' start from a known-disarmed state
 
     ' The card may arrive with its count unknown: mount treats the FSInfo count of a session that
@@ -285,7 +342,7 @@ PRI guard1Group() | status, refusedBefore, sectorBefore, writeStatus
     ' catch is a FILESYSTEM-tier write whose sector was computed wrongly by a chain
     ' walk, and that limb has no injection and remains unexercised -- the guard's real
     ' path is still unproven even after this suite passes.
-    utils.fillBufferWithPattern(@sectorBuffer, sd.SECTOR_SIZE, 1)
+    utils.fillBufferWithNonce(@sectorBuffer, sd.SECTOR_SIZE, 1)
     status := sd.writeSectorRaw(0, @sectorBuffer)
     utils.startTest(@"writeSectorRaw(0, ...) while mounted is refused")
     ' E_METADATA_PROTECTED, not E_BAD_CHAIN.
@@ -334,7 +391,7 @@ PRI guard1Group() | status, refusedBefore, sectorBefore, writeStatus
     utils.evaluateSingleValue(sd.readSectorRaw(RAW_LBA, @rawSaveBuffer), @"status", sd.SUCCESS)
 
     refusedBefore := sd.debugGetWriteRefusedCount()
-    utils.fillBufferWithPattern(@sectorBuffer, sd.SECTOR_SIZE, 2)
+    utils.fillBufferWithNonce(@sectorBuffer, sd.SECTOR_SIZE, 2)
     status := sd.writeSectorRaw(RAW_LBA, @sectorBuffer)
     utils.startTest(@"CONTROL: writeSectorRaw() at a safe sector succeeds")
     utils.evaluateSingleValue(status, @"status", sd.SUCCESS)
@@ -383,7 +440,7 @@ PRI guard1fsGroup() | handle, status, refusedBefore, orphan, freeBefore, bLeaked
     utils.evaluateSingleValue(handle >= 0, @"handle valid", true)
 
     if handle >= 0
-        utils.fillBufferWithPattern(@wrBuf, 64, 9)
+        utils.fillBufferWithNonce(@wrBuf, 64, 9)
         sd.writeHandle(handle, @wrBuf, 64)
         sd.closeFileHandle(handle)
         sd.sync()
@@ -446,7 +503,7 @@ PRI guard1fsGroup() | handle, status, refusedBefore, orphan, freeBefore, bLeaked
     utils.evaluateSingleValue(handle >= 0, @"handle valid", true)
 
     if handle >= 0
-        utils.fillBufferWithPattern(@wrBuf, 64, 10)
+        utils.fillBufferWithNonce(@wrBuf, 64, 10)
         sd.writeHandle(handle, @wrBuf, 64)
         sd.closeFileHandle(handle)
 
@@ -489,7 +546,7 @@ PRI guard1bGroup() | handle, bytesWritten, result, status, lazyOrphan, hiddenB, 
         utils.evaluateSingleValue(handle >= 0, @"handle valid", true)
 
         if handle >= 0
-            utils.fillBufferWithPattern(@wrBuf, 32, 3)
+            utils.fillBufferWithNonce(@wrBuf, 32, 3)
             bytesWritten := sd.writeHandle(handle, @wrBuf, 32)
             bLazyLeaked := true
             utils.startTest(@"Lazy-allocated write with corrupted sector is refused")
@@ -537,7 +594,7 @@ PRI guard1bGroup() | handle, bytesWritten, result, status, lazyOrphan, hiddenB, 
         utils.evaluateSingleValue(handle >= 0, @"handle valid", true)
 
         if handle >= 0
-            utils.fillBufferWithPattern(@wrBuf, 32, 4)
+            utils.fillBufferWithNonce(@wrBuf, 32, 4)
             bytesWritten := sd.writeHandle(handle, @wrBuf, 32)
             utils.startTest(@"CONTROL: lazy-allocated write with NO injection succeeds")
             utils.evaluateSingleValue(bytesWritten, @"bytes written", 32)
@@ -573,7 +630,7 @@ PRI guard2Group() | handle, status, orphan, bLeaked
     utils.evaluateSingleValue(handle >= 0, @"handle valid", true)
 
     if handle >= 0
-        utils.fillBufferWithPattern(@wrBuf, 64, 5)
+        utils.fillBufferWithNonce(@wrBuf, 64, 5)
         sd.writeHandle(handle, @wrBuf, 64)
         sd.closeFileHandle(handle)
 
@@ -596,7 +653,7 @@ PRI guard2Group() | handle, status, orphan, bLeaked
     utils.evaluateSingleValue(handle >= 0, @"handle valid", true)
 
     if handle >= 0
-        utils.fillBufferWithPattern(@wrBuf, 64, 6)
+        utils.fillBufferWithNonce(@wrBuf, 64, 6)
         sd.writeHandle(handle, @wrBuf, 64)
         sd.closeFileHandle(handle)
 
@@ -627,7 +684,7 @@ PRI guard3Group() | handle, status, orphan, freeBefore, bLeaked
     utils.evaluateSingleValue(handle >= 0, @"handle valid", true)
 
     if handle >= 0
-        utils.fillBufferWithPattern(@wrBuf, 64, 7)
+        utils.fillBufferWithNonce(@wrBuf, 64, 7)
         sd.writeHandle(handle, @wrBuf, 64)
         sd.closeFileHandle(handle)
         sd.sync()
@@ -662,7 +719,7 @@ PRI guard3Group() | handle, status, orphan, freeBefore, bLeaked
     utils.evaluateSingleValue(handle >= 0, @"handle valid", true)
 
     if handle >= 0
-        utils.fillBufferWithPattern(@wrBuf, 64, 8)
+        utils.fillBufferWithNonce(@wrBuf, 64, 8)
         sd.writeHandle(handle, @wrBuf, 64)
         sd.closeFileHandle(handle)
 
@@ -798,42 +855,6 @@ PRI fatCell(fatCopy, cluster) : value
     if sd.readSectorRaw(sd.debugGetFatSec() + (fatCopy - 1) * sd.debugGetSecPerFat() + (cluster >> 7), @fatScratch) <> sd.SUCCESS
         return -1
     value := LONG[@fatScratch + ((cluster & 127) << 2)] & sd.FAT32_ENTRY_MASK
-
-PRI saveFatFlags() | copyIdx
-' Keep FAT[1] of each FAT, read raw from the sectors the mounted volume names, for
-' restoreFatFlags(). Leaves bFatFlagsFound FALSE when a read fails; nothing is then restored.
-'
-' @local copyIdx - 0 for FAT1, 1 for FAT2
-
-    bFatFlagsFound := TRUE
-    repeat copyIdx from 0 to 1
-        fatFlagsSec[copyIdx] := sd.debugGetFatSec() + copyIdx * sd.debugGetSecPerFat()
-        if sd.readSectorRaw(fatFlagsSec[copyIdx], @fatScratch) == sd.SUCCESS
-            fatFlagsFound[copyIdx] := LONG[@fatScratch + sd.FAT1_CELL_OFFSET]
-        else
-            bFatFlagsFound := FALSE
-
-PRI restoreFatFlags() : bRestored | copyIdx
-' Write FAT[1] back in each FAT as saveFatFlags() found it, by a raw read-modify-write of each
-' FAT's first sector, in raw mode after the last unmount, then read each back.
-'
-' @returns bRestored - TRUE when the card started in raw mode and both FATs read back FAT[1] as found
-' @local copyIdx - 0 for FAT1, 1 for FAT2
-
-    bRestored := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
-    ifnot bRestored
-        return
-    repeat copyIdx from 0 to 1
-        if sd.readSectorRaw(fatFlagsSec[copyIdx], @fatScratch) <> sd.SUCCESS
-            bRestored := FALSE
-        elseif LONG[@fatScratch + sd.FAT1_CELL_OFFSET] <> fatFlagsFound[copyIdx]
-            LONG[@fatScratch + sd.FAT1_CELL_OFFSET] := fatFlagsFound[copyIdx]
-            if sd.writeSectorRaw(fatFlagsSec[copyIdx], @fatScratch) <> sd.SUCCESS
-                bRestored := FALSE
-        if bRestored
-            bRestored := sd.readSectorRaw(fatFlagsSec[copyIdx], @fatScratch) == sd.SUCCESS
-            if bRestored
-                bRestored := LONG[@fatScratch + sd.FAT1_CELL_OFFSET] == fatFlagsFound[copyIdx]
 
 PRI fsInfoLong(offset) : value | vbrSec
 ' One long of the FSInfo sector, read from the card. Call sync() first: FSInfo holds the

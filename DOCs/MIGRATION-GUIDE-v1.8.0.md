@@ -18,6 +18,18 @@ owned by the driver session, and set by a queued `setDate()`.
 For the full picture of how error reporting now works, see
 [ERROR-HANDLING-GUIDE.md](ERROR-HANDLING-GUIDE.md).
 
+> **DRAFT: moving from v1.6.1 (charter §7.5 step 10; replace this block with the single guide from v1.6.1 once the
+> sealed build is known).**
+> - v1.7.0 was tagged but never shipped, so code written for v1.6.1 moves straight to v1.8.0. Read
+>   [MIGRATION-GUIDE-v1.7.0.md](MIGRATION-GUIDE-v1.7.0.md) first, which covers v1.6.x to v1.7.0, then this guide. A
+>   "Before" in this guide describes v1.7.x; where v1.6.1 differed, the v1.7.0 guide says so.
+> - High speed needs no change. It stays opt-in: nothing happens unless you call `attemptHighSpeed()` or set
+>   `setHighSpeedNegotiation(HS_ALWAYS)` before `mount()`. `attemptHighSpeed()` now verifies the switch and returns
+>   `FALSE` for a card that fails it; v1.6.1's check could not fail (CHANGELOG, v1.7.0). `unmount()` puts the
+>   negotiation mode back to `HS_AUTO`.
+> - *[Fill in at step 10: the known-issues dispositions of charter §4.4 (decision D12), and any item the sealed build
+>   changes.]*
+
 ---
 
 ## 1. `readSectorsRaw()` / `writeSectorsRaw()` now return a STATUS, not a count

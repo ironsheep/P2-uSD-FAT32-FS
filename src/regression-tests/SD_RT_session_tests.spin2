@@ -44,7 +44,24 @@
 
 CON
 
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
      _CLKFREQ        = 320_000_000
+#endif
 
      ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
      ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
@@ -71,10 +88,10 @@ CON
      SD_MISO = 18
      SD_SCK  = 21
 #else
-     SD_CS   = 60
-     SD_MOSI = 59
-     SD_MISO = 58
-     SD_SCK  = 61
+     SD_CS   = mon.SD_CS
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
 #endif
 
      ' A second pin set, in the pin group P32-P39 that nothing on the rig is attached to (the
@@ -128,7 +145,9 @@ CON
 
 #pragma exportdef SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
+#ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
 
 OBJ
     sd    : "micro_sd_fat32_fs"
@@ -180,6 +199,41 @@ read_buf        BYTE    0[ACTOR_COUNT * 64]     ' one 64-byte read buffer per ca
 read_buf_guard  BYTE    0[utils.GUARD_SIZE]
                 ALIGNL
 
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
+  ' suite opens, a NOT RUN one included: the initial pair (1), the worker's cog (2), seven
+  ' start() and stop() tests (3 to 9), ten on a stop() and the cogs around it (10 to 19), twelve
+  ' on a worker stopped some other way (20 to 31), the bounded waits (32) and the closing test
+  ' (33). EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests: the
+  ' checks of every test add up to 176, less the 11 of the two listed tests (15 and 18), less,
+  ' in a build with -D RT_USER_BUILD, the 65 of the other tests it lists. That build has no
+  ' worker queue block, so the tests that read it are NOT RUN there. The numbers are a count of
+  ' the source, to be confirmed by the first transcript of a run.
+  EXPECT_TESTS         = 33
+#ifdef RT_USER_BUILD
+  EXPECT_FIXED_CHECKS  = 100
+#else
+  EXPECT_FIXED_CHECKS  = 165
+#endif
+
+DAT { suite declaration }
+
+' The tests whose run depends on the build or on what the hardware locks hand out, by number.
+' Each may be marked NOT RUN, and is held to its own declared check count when it runs:
+'   15  A stopper resuming inside a new start() (NOT RUN when start() did not issue the returned
+'       lock numbers again)
+'   18  An appender holding a number another owner now has (NOT RUN when the old queue-lock
+'       number was not issued to the suite again)
+' and, in a build with -D RT_USER_BUILD, which has no worker queue block and marks them NOT RUN:
+'   11, 12, 16, 20 to 25, 27, 29, 30  The tests that read the queue block
+                ALIGNL
+#ifdef RT_USER_BUILD
+cardDependentTests LONG 11, 12, 15, 16, 18, 20, 21, 22, 23, 24, 25, 27, 29, 30, 0
+#else
+cardDependentTests LONG 15, 18, 0
+#endif
+
 CON { suite cog }
 
   ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
@@ -205,26 +259,40 @@ PUB go() | suiteCog
 '' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     utils.prepWorkerStacks(@act_stacks, ACTOR_COUNT, ACTOR_STACK_LONGS)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
 
     utils.reportWorkerStacks(@act_stacks, ACTOR_COUNT, ACTOR_STACK_LONGS)
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status
+PRI runSuiteBody() | status, bWorkerRuns
 ' Runs on the launched cog. The done flag is set HERE so that an early return inside the body
 ' still tells the observer the suite finished instead of leaving it to time out.
+'
+' unmount() is E_NOT_MOUNTED exactly when no worker is running (a mount refused before a worker
+' started leaves none), so the body reads the worker's cog just before it. stop() is expected to
+' return SUCCESS, and also E_NOT_MOUNTED when no worker ran.
+'
+' @local status - unmount()'s, then stop()'s status
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 
     runTests()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
-    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
-    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
@@ -279,10 +347,12 @@ PRI runTests() | status
     t11_StopLastWindow()
     ifnot endTest()
         return
-    t39_ReturnAtMostOnce()
+    ifnot noQueue(@"Two stoppers return the pair once: one RP_RET for each number")
+        t39_ReturnAtMostOnce()
     ifnot endTest()
         return
-    t43_DrainedStopper()
+    ifnot noQueue(@"A drained stopper returns SUCCESS, and only once the pair has been returned")
+        t43_DrainedStopper()
     ifnot endTest()
         return
     t44_RefusedStopper()
@@ -291,10 +361,12 @@ PRI runTests() | status
     t47_WaitOrder()
     ifnot endTest()
         return
-    t46_SessionRecheck()
+    ifnot noQueue(@"A stopper resuming inside a new start() fails its re-check on the session, and the new session publishes")
+        t46_SessionRecheck()
     ifnot endTest()
         return
-    t46b_VarsBeforeSession()
+    ifnot noQueue(@"A stopper that read the old session before start() wrote new lock numbers fails its re-check")
+        t46b_VarsBeforeSession()
     ifnot endTest()
         return
     t37_AppenderScan()
@@ -308,37 +380,46 @@ PRI runTests() | status
         return
 
     utils.startTestGroup(@"A worker stopped some other way")
-    t07_WorkerStopped()
+    ifnot noQueue(@"A worker stopped by COGSTOP: waiters return, a post is refused, stop() reclaims, and mount() works")
+        t07_WorkerStopped()
     ifnot endTest()
         return
-    t07b_DeathDuringStop()
+    ifnot noQueue(@"A worker stopped while a stop() waits: that stop() returns E_NOT_MOUNTED with the pair returned")
+        t07b_DeathDuringStop()
     ifnot endTest()
         return
-    t07c_RestartInPlace()
+    ifnot noQueue(@"A COGINIT over the running worker: the waiters return, and mount() reclaims and works")
+        t07c_RestartInPlace()
     ifnot endTest()
         return
-    t07d_IdReused()
+    ifnot noQueue(@"A worker stopped and its id reused at once: the waiters still return")
+        t07d_IdReused()
     ifnot endTest()
         return
-    t24_ReclaimAfterDeath()
+    ifnot noQueue(@"The recovery of a stopped worker answers every slot in flight and clears the serving fields")
+        t24_ReclaimAfterDeath()
     ifnot endTest()
         return
-    t25_AnswerBeforeLaunch()
+    ifnot noQueue(@"start() answers a stopped worker's waiters before it launches the next worker")
+        t25_AnswerBeforeLaunch()
     ifnot endTest()
         return
     t28_ProgramOnDeadId()
     ifnot endTest()
         return
-    t31_StopRealRefusal()
+    ifnot noQueue(@"stop() from a cog whose id still has a stopped program's request in flight returns E_ASYNC_BUSY")
+        t31_StopRealRefusal()
     ifnot endTest()
         return
     t34_DeadSessionPins()
     ifnot endTest()
         return
-    t38_StaleAliveReader()
+    ifnot noQueue(@"A liveness read paused across the pair's return does not release the lock a new owner took")
+        t38_StaleAliveReader()
     ifnot endTest()
         return
-    t41_GuardedWait()
+    ifnot noQueue(@"A wait asked for a 0-clock slice is clamped, so it still sees a stopped worker within 10 ms")
+        t41_GuardedWait()
     ifnot endTest()
         return
     t15_WorkerCallsApi()
@@ -1106,7 +1187,7 @@ PRI t24_ReclaimAfterDeath() | openHandle, pBufB, pBufC, deleteCog, asyncCogB, as
     waitQueued(asyncCogB, WAIT_QUEUE_MS)
     killWorker()
     status := sd.stop()
-    pq := sd.workerQueue()
+    pq := queueBlock()
     serveCog := LONG[pq][2]
     serveCmd := LONG[pq][3]
     lq, la, _, _ := sd.debugPairState()
@@ -1877,10 +1958,38 @@ PRI waitQueued(cog, ms) : bOk | t0
             return false
     bOk := true
 
+PRI queueBlock() : pQueue
+' The hub address of the driver's arrival-queue block, or 0 in a build with -D RT_USER_BUILD, which has no
+' SD_INCLUDE_STACK_CHECK and so no workerQueue(). The tests that read the block are marked NOT RUN there
+' (noQueue()), so the 0 is never read.
+'
+' @returns pQueue - The block's address, or 0
+
+    pQueue := 0
+#ifndef RT_USER_BUILD
+    pQueue := sd.workerQueue()
+#endif
+
+PRI noQueue(pTitle) : bSkipped
+' Open the test and mark it NOT RUN in a build with -D RT_USER_BUILD, which is the build a user ships and
+' has no SD_INCLUDE_STACK_CHECK. Without it the driver has no workerQueue(), the block of its arrival queue
+' that these tests read to know when a cog is queued or being served. In any other build nothing happens
+' and the test goes on to run.
+'
+' @param pTitle - The title the test opens itself with
+' @returns bSkipped - TRUE when the test was opened and marked NOT RUN
+
+    bSkipped := false
+#ifdef RT_USER_BUILD
+    utils.startTest(pTitle)
+    utils.recordNotRun(@"the build has no SD_INCLUDE_STACK_CHECK, so no worker queue block to read")
+    bSkipped := true
+#endif
+
 PRI waitServing(cog, cmd, ms) : bOk | t0, pq
 ' Wait until the worker is serving cog's command cmd, at most ms.
 
-    pq := sd.workerQueue()
+    pq := queueBlock()
     t0 := getct()
     repeat until LONG[pq][2] == cog and LONG[pq][3] == cmd
         if (getct() - t0) >= clkfreq / 1000 * ms

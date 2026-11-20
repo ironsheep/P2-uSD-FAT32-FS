@@ -14,8 +14,21 @@
 
 CON
 
-#ifdef SD_TEST_CLK_250
-     _CLKFREQ        = 250_000_000                ' clock-margin discriminator arm (symptom ledger C8)
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
 #else
      _CLKFREQ        = 320_000_000
 #endif
@@ -46,10 +59,10 @@ CON
      SD_MISO = 18
      SD_SCK  = 21
 #else
-     SD_CS   = 60
-     SD_MOSI = 59
-     SD_MISO = 58
-     SD_SCK  = 61
+     SD_CS   = mon.SD_CS
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
 #endif
      ' Stress test configuration
      STRESS_ITERATIONS = 50          ' Iterations per stress test loop
@@ -87,8 +100,12 @@ CON
 #endif
 
 ' Enable all features for testing
+#ifndef RT_FLAGS_FROM_BUILD
 #pragma exportdef SD_INCLUDE_ALL
+#endif
+#ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
 
 ' -------------------------------------------------------------------------------------------
 ' MEASUREMENT ARM, OFF BY DEFAULT: -D ST_ARM_ATN_PROBE
@@ -185,6 +202,21 @@ atn_exit        LONG    ATN_UNSAMPLED[ATN_ROLES]    ' atnPeek() after its last d
 atn_exit_poll   LONG    ATN_UNSAMPLED[ATN_ROLES]    ' POLLATN() right after that (clears; the run is over)
 #endif
 
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
+  ' suite opens. EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests,
+  ' which is all of them: the reader (3), the writer's data (2), the dual reader (3), the rapid
+  ' open and close (3) and the closing test (2). No build arm changes either number. The numbers
+  ' are a count of the source, to be confirmed by the first transcript of a run.
+  EXPECT_TESTS         = 6
+  EXPECT_FIXED_CHECKS  = 13
+
+DAT { suite declaration }
+
+' The test numbers whose run depends on the card in the socket: none
+                ALIGNL
+cardDependentTests LONG 0
 
 CON { suite cog }
 
@@ -217,20 +249,32 @@ PUB go() | suiteCog
 '' Emitted from the body it would end the harness capture before the stack was read.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     utils.prepWorkerStacks(@worker_stacks, NUM_WORKER_COGS, STACK_SIZE)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
 
     utils.reportWorkerStacks(@worker_stacks, NUM_WORKER_COGS, STACK_SIZE)
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status
+PRI runSuiteBody() | status, bWorkerRuns
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
+'
+' unmount() is E_NOT_MOUNTED exactly when no worker is running (a mount refused before a worker
+' started leaves none), so the body reads the worker's cog just before it. stop() is expected to
+' return SUCCESS, and also E_NOT_MOUNTED when no worker ran.
+'
+' @local status - unmount()'s, then stop()'s status
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 
 #ifdef ST_ARM_ATN_PROBE
     atn_entry[ATN_ROLE_SUITE] := atnPeek()                                      ' FIRST statement: nothing has run on this cog yet
@@ -239,11 +283,13 @@ PRI runSuiteBody() | status
 #ifdef ST_ARM_ATN_PROBE
     reportSuiteAtnExit()
 #endif
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
-    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)    ' E_NOT_MOUNTED here is a failure: the worker was already stopped
-    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
@@ -409,7 +455,7 @@ PRI runTest6_ReaderIntegrity() | handle_r, bytesRead, iter, sector_idx, expected
     debug[utils.CH_DETAIL]("  Reader: ", udec_(STRESS_ITERATIONS), " iters x ", udec_(NUM_SECTORS), " sectors, ", udec_(sector_errors), " errors")
 
 
-PRI runTest7_WriterIntegrity() | handle, fileSize, expectedSize, bytesRead, chunk, startVal, bMatch
+PRI runTest7_WriterIntegrity() | handle, fileSize, expectedSize, bytesRead, chunk, bMatch
     ' Test 7: Writer integrity verified after concurrent reading
     ' Read back STRESS_W.TXT and verify pattern integrity
     utils.startTest(@"Writer data integrity verification")
@@ -445,8 +491,7 @@ PRI runTest7_WriterIntegrity() | handle, fileSize, expectedSize, bytesRead, chun
         bytefill(@main_read_buf, 0, WRITE_SIZE)
         bytesRead := sd.readHandle(handle, @main_read_buf, WRITE_SIZE)
         if bytesRead == WRITE_SIZE
-            startVal := chunk & $FF
-            if not utils.verifyBufferPattern(@main_read_buf, WRITE_SIZE, startVal)
+            if not utils.verifyBufferNonce(@main_read_buf, WRITE_SIZE, chunk * WRITE_SIZE)     ' the pattern position is the chunk's byte offset in the file
                 bMatch := false
                 utils.noteValue(@"  Mismatch at chunk %u", chunk)
                 quit
@@ -605,7 +650,7 @@ PRI workerDispatch(worker_id)
 #endif
 
 
-PRI workerTest6_Writer(worker_id) | handle, iter, bytesWritten, startVal
+PRI workerTest6_Writer(worker_id) | handle, iter, bytesWritten
     ' Worker for Test 6: write to STRESS_W.TXT continuously
     handle := sd.openFileWrite(@stressWriteFile)
     if handle < 0
@@ -614,8 +659,7 @@ PRI workerTest6_Writer(worker_id) | handle, iter, bytesWritten, startVal
         return
 
     repeat iter from 0 to STRESS_ITERATIONS - 1
-        startVal := iter & $FF
-        utils.fillBufferWithPattern(@worker_buf, WRITE_SIZE, startVal)
+        utils.fillBufferWithNonce(@worker_buf, WRITE_SIZE, iter * WRITE_SIZE)          ' the pattern position is the chunk's byte offset in the file
         bytesWritten := sd.writeHandle(handle, @worker_buf, WRITE_SIZE)
         if bytesWritten <> WRITE_SIZE
             worker_errors[worker_id]++

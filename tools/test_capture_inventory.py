@@ -377,7 +377,7 @@ def _run(tmp):
         write_log(tmp, "o1.log", oneshot_lines("read", read_tok)),
         write_log(tmp, "o2.log", oneshot_lines("read", read_tok, corrupt=True)),
         write_log(tmp, "o3.log", oneshot_lines(
-            "read", read_tok + "+SYSCLK_250", clk=250,
+            "read", read_tok + "+SD_TEST_CLK_250", clk=250,
             gates=GATES_OK.replace("G1:PASS", "G1:FAIL"))),
         write_log(tmp, "o5.log", oneshot_lines("write", write_tok,
                                                truncate_after_response=True)),
@@ -386,6 +386,7 @@ def _run(tmp):
         write_log(tmp, "o7.log", oneshot_lines("read", read_tok, hs_line="DECLINED, error = 0")),
         write_log(tmp, "o8.log", oneshot_lines("read", read_tok,
                                                hs_line="ACTIVE, spi kHz = 40000")),
+        # The clock token a capture printed before the SD_TEST_CLK_ family is still read
         write_log(tmp, "o9.log", oneshot_lines("read", read_tok + "+SYSCLK_250", clk=250,
                                                gates=GATES_OK.replace("G5:PASS", "G5:NOTTESTED"))),
     ]

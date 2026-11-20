@@ -172,7 +172,7 @@ Build the 250 MHz arm; do not edit the constant.
 
 ```bash
 cd tools/
-./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D SYSCLK_250 -t 120
+./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D SD_TEST_CLK_250 -t 120
 ```
 
 **What to capture for each run:**
@@ -271,7 +271,7 @@ To benchmark an existing card at 300/250 MHz (e.g., to update catalog data from 
 1. Insert the card
 2. Run: `./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -t 120` (300 MHz is the default)
 3. Save the log
-4. Run: `./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D SYSCLK_250 -t 120`
+4. Run: `./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D SD_TEST_CLK_250 -t 120`
 5. Save the log
 6. Update the card's catalog file with both new benchmark tables
 

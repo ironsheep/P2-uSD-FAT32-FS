@@ -67,8 +67,16 @@ _ungroup() { echo "${1//_/}"; }
 # reads the cleaned text: NULs and CRs deleted first (so the timestamp strip and the joins see
 # plain text), timestamps stripped, everything joined, then re-split on "Cog" boundaries to
 # rebuild logical lines.
+#
+# A new logical line starts only where the debugger prints a cog's prefix: a raw line (after its
+# timestamp) that begins "Cog<digit>", or ".Cog<digit>" when the loader's dot rides in front of it
+# (the dot stays with the line before). The word "Cog" anywhere else -- a banner, a test title --
+# is text and does not start a line. Every other raw line, whether the rest of a split line or a
+# terminal [SYSTEM] line, is joined to the line before it.
 _clean_stream() {   # _clean_stream  (text on stdin)
-    LC_ALL=C tr -d '\0\r' | LC_ALL=C sed -E 's/^\[[-0-9T:.]+\] //' | LC_ALL=C tr -d '\n' | LC_ALL=C sed $'s/Cog/\\\nCog/g'
+    LC_ALL=C tr -d '\0\r' | LC_ALL=C sed -E 's/^\[[-0-9T:.]+\] //' | LC_ALL=C awk '
+        /^\.?Cog[0-7]/ { if (substr($0, 1, 1) == ".") { printf "."; $0 = substr($0, 2) } printf "\n%s", $0; next }
+        { printf "%s", $0 }'
 }
 _clean_log() {   # _clean_log <logfile>
     _clean_stream < "$1"
@@ -83,9 +91,16 @@ _clean_log() {   # _clean_log <logfile>
 # removing at exit. A reader run inside $(...) sees the cache its parent held and cannot add to it.
 RV_CLEAN_KEY=""
 RV_CLEAN_TEXT=""
-_rv_stamp() {   # _rv_stamp <file> -- "<size> <mtime>", or nothing when it cannot be read
-    if stat -c '%s %Y' "$1" 2>/dev/null; then return 0; fi
-    stat -f '%z %m' "$1" 2>/dev/null
+_rv_stamp() {   # _rv_stamp <file> -- "<size> <mtime> <inode> <fingerprint>", or nothing when unreadable
+    local st
+    st="$(stat -c '%s %Y %i' "$1" 2>/dev/null)" || st=""
+    [[ -n "$st" ]] || st="$(stat -f '%z %m %i' "$1" 2>/dev/null)" || st=""
+    [[ -n "$st" ]] || return 0
+    # Two different logs of one size, written under one name inside one second, agree on all of the
+    # above on a filesystem that reuses the inode; the fingerprint (the checksum of the first and of
+    # the last 4 KB) tells them apart. It does not see a change confined to the middle of a log
+    # larger than 8 KB; a log run_test.sh has appended to has a new size and a new tail anyway.
+    printf '%s %s %s' "$st" "$(head -c 4096 "$1" 2>/dev/null | cksum)" "$(tail -c 4096 "$1" 2>/dev/null | cksum)"
 }
 _rv_clean() {   # _rv_clean <logfile> -- sets RV_CLEAN_TEXT
     local stamp
@@ -272,9 +287,10 @@ rv_scan_markers() {
 # RV_EXP_WHY (the broken rules, '; ' separated). "none" is a transcript with no declaration and no
 # totals line: a diagnostic, or a run that died first, which the other rules judge.
 #
-# AN UNDECLARED SUITE is reported and not failed while RV_UNDECLARED_FAILS is 0. Set it to 1 when
-# every suite declares: a suite that declares nothing is then a failure, not a note.
-RV_UNDECLARED_FAILS=0
+# AN UNDECLARED SUITE IS A FAILURE while RV_UNDECLARED_FAILS is 1: every suite declares, so a suite
+# that declares nothing lost its declaration and is not held to a count. Set to 0 it is only a note
+# (check_runner_verdicts.sh does that for a fixture transcript recorded before suites declared).
+RV_UNDECLARED_FAILS=1
 
 RV_EXPECT_AWK='
 function ungroup(s) { gsub(/_/, "", s); return s }
@@ -1000,8 +1016,8 @@ rr_score_suite() {
     fi
 
     # A run short of, or beyond, what the suite declared is a failure whatever its totals read.
-    # A suite that declared nothing passes on its other evidence and is listed in the sweep's
-    # verdict, so a run that proved less than a declared one says so.
+    # A suite that declared nothing fails while RV_UNDECLARED_FAILS is 1 and is listed in the
+    # sweep's verdict either way, so a run that proved less than a declared one says so.
     if [[ "$SUITE_STATE" != "infra" ]]; then
         if [[ "$RR_EXPECT_FAIL" -eq 1 ]]; then
             SUITE_STATE="fail"
@@ -1326,9 +1342,9 @@ rr_final_verdict() {
         done
     fi
 
-    # UNDECLARED NEVER DECIDES THE VERDICT WHILE RV_UNDECLARED_FAILS IS 0, AND IS NEVER LEFT OUT OF IT.
-    # A suite that declared no expected counts passed on weaker evidence: a test never opened, or
-    # a check record missing, would not have shown. Every such suite is listed.
+    # UNDECLARED IS NEVER LEFT OUT OF THE VERDICT, AND DECIDES IT WHILE RV_UNDECLARED_FAILS IS 1.
+    # A suite that declared no expected counts is held to no count: a test never opened, or
+    # a check record missing, would not show. Every such suite is listed.
     if [[ ${#UNDECLARED_LINES[@]} -gt 0 ]]; then
         echo -e "  ${YELLOW}UNDECLARED (${#UNDECLARED_LINES[@]} suite(s)) — no expected test or check count to hold the run to; a test that never ran is not caught in these:${NC}"
         for _n in "${UNDECLARED_LINES[@]}"; do

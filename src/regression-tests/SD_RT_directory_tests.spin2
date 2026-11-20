@@ -103,7 +103,9 @@
 '' names the calling cog's working directory. SD_RT_test_hooks_tests proves each of them.
 ''
 '' THE CARD. Any FAT32 card with two FATs, a known FSInfo free count and FREE_NEEDED clusters
-'' free. The suite makes its directories through newDirectory(), fills some of them raw with
+'' free, on a volume made by the driver's formatter: the declared test and check counts assume its
+'' short root, its default label and its sequential allocation, and a run on any other volume
+'' fails the declared count. The suite makes its directories through newDirectory(), fills some of them raw with
 '' empty-file entries of distinct names, plants a cluster number, a FAT link or a file entry and
 '' its cluster's cells raw and puts each back, and after the last unmount writes back raw FAT[1]
 '' and, when the past-4-GiB group planted one, FSInfo's next-free hint, each as it found them
@@ -118,7 +120,24 @@
 
 CON
 
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
      _CLKFREQ        = 320_000_000
+#endif
 
      ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
      ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
@@ -144,10 +163,10 @@ CON
      SD_MISO = 18
      SD_SCK  = 21
 #else
-     SD_CS   = 60
-     SD_MOSI = 59
-     SD_MISO = 58
-     SD_SCK  = 61
+     SD_CS   = mon.SD_CS                        ' the Edge socket's pins belong to the bus monitor
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
 #endif
 
      SUITE_STACK_LONGS = 1024
@@ -281,11 +300,15 @@ CON
 ' Raw sector access for the oracle, the card registers for the card's identity, the working-
 ' directory getter, the test hooks the fixtures use, and the worker-stack check every driver
 ' suite builds
+#ifndef RT_FLAGS_FROM_BUILD
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_DEBUG
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
+#endif
+#ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
 
 OBJ
     sd    : "micro_sd_fat32_fs"
@@ -293,6 +316,35 @@ OBJ
     map   : "isp_rt_filemap"                    ' the raw-read oracle
     cards : "isp_rt_cards"                      ' the card's name, from its CID
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(). Every build arm (RT_USER_BUILD,
+  ' RT_FLAGS_FROM_BUILD) opens the same tests with the same checks, so one declaration serves all.
+  ' EXPECT_TESTS is every test the suite opens, a NOT RUN one included: each keeps its number on
+  ' every card, so a test that cannot run on a card is still opened and marked NOT RUN.
+  ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests, which run the
+  ' same checks on every card. A test added to or removed from the suite, or a check added to or
+  ' removed from one of those tests, changes the run's count and fails the run until the number
+  ' here is counted again from a transcript of a run on a card that runs everything.
+  ' These two numbers are counted from the source, path by path, and the first transcript of a
+  ' run on such a card confirms or corrects them.
+  EXPECT_TESTS         = 94
+  EXPECT_FIXED_CHECKS  = 657
+
+DAT { suite declaration }
+
+' The tests whose run depends on the card's geometry, by number. Each may be marked NOT RUN and
+' is held to its own declared check count whether it runs or not. What the volume holds is not
+' on the list: the suite needs a volume made by the driver's formatter (a short root of one
+' cluster, a default label, no free clusters scattered below the allocator), and a run on any
+' other volume fails the declared count.
+'   52  A create into a directory whose first sector is full (a cluster of two sectors or more)
+'   89  A directory past LBA 8,388,608 (a free cluster above 4 GiB)
+'   90  The sectors 4 GiB below it are as before (a lower cluster outside the root's chain)
+'   93  FSInfo's next-free hint written back (the past-4-GiB group planted one)
+                ALIGNL
+cardDependentTests LONG 52, 89, 90, 93, 0
 
 DAT { suite cog }
 
@@ -373,12 +425,9 @@ DAT { the before-state of the test running }
     bRootWindow     LONG    FALSE                           ' the FAT window holds the root's before-state
     bRootSnapPart   LONG    FALSE                           ' the root's chain did not fit rootSnap: it holds the first cluster only
 
-    ' FAT[1] of each FAT and FSInfo's next-free hint as the suite found them before its first
-    ' write, for the write-back after the last unmount
-    fat1Sec         LONG    0[2]
-    fat1Found       LONG    0[2]
+    ' FSInfo's next-free hint as the suite found it before its first write, for the write-back
+    ' after the last unmount; FAT[1] of each FAT is kept by map.saveFat1()
     fat1Planted     LONG    0[2]                            ' FAT[1] of each FAT as emptyFilePathCase() planted it
-    bFat1Found      LONG    FALSE
     hintFound       LONG    0
     bHintFound      LONG    FALSE
     bHintPlanted    LONG    FALSE
@@ -552,48 +601,67 @@ DAT { names }
 
 PUB go() | suiteCog
 '' Suite entry point. Cog 0 launches the body on cog 1, watches it, reports, and emits
-'' END_SESSION; it touches no SD hardware.
+'' END_SESSION; it touches no SD hardware. The suite declares what it runs before the cog
+'' launches, so the totals line is held to it.
 
-    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bRaw, bFat1, bHint
+PRI runSuiteBody() | status, bRaw, bFat1, bHint, bWorkerRuns
 ' Runs on cog 1. After the last unmount, in raw mode, FAT[1] is written back as the suite found
 ' it before its first write, and FSInfo's next-free hint too, as found then, when the past-4-GiB
-' group planted one, so no later driver write follows them; each write-back is scored. The done
+' group planted one, so no later driver write follows them; each write-back is scored, and the
+' hint's test is opened on every card (NOT RUN when no hint was planted) so the closing tests keep
+' their numbers. FAT[1] not found before the first write scores the write-back as failed.
+'
+' unmount() returns E_NOT_MOUNTED exactly when no worker is running, so the body reads the
+' worker's cog just before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none
+' does. stop() halts the worker and returns the status of its own final unmount; it is expected
+' to return SUCCESS, and also E_NOT_MOUNTED when no worker ran. Both results are scored. The done
 ' flag is set here so an early return from runTests() still reaches it.
 '
-' @local status - unmount()'s status
+' @local status - unmount()'s status, then stop()'s
 ' @local bRaw - initCardOnly() put the card in raw mode
-' @local bFat1 - restoreFat1()'s answer
+' @local bFat1 - map.restoreFat1()'s answer
 ' @local bHint - restoreHint()'s answer
+' @local bWorkerRuns - the driver's worker cog was running just before the first unmount()
 
     runTests()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                  ' ends any session runTests() left mounted, early return included
-    if bFat1Found OR bHintPlanted
+    bRaw := FALSE
+    if map.fat1Saved() OR bHintPlanted
         bRaw := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
-        if bFat1Found
-            bFat1 := FALSE
-            if bRaw                                         ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be written back when the card is not in raw mode
-                bFat1 := restoreFat1()
-            utils.startTest(@"CLEAN-UP: FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)")
-            utils.evaluateBool(bFat1, @"FAT[1] restored in FAT1 and FAT2", TRUE)
-        if bHintPlanted
-            bHint := FALSE
-            if bRaw                                         ' its own if: Spin2's AND evaluates both sides, so the hint would be written back when the card is not in raw mode
-                bHint := restoreHint()
-            utils.startTest(@"CLEAN-UP: FSInfo's next-free hint is written back as the suite found it, and reads back so (raw)")
-            utils.evaluateBool(bHint, @"next-free hint restored", TRUE)
-    utils.startTest(@"unmount() and stop() return SUCCESS")
+    bFat1 := FALSE
+    if map.fat1Saved()                                      ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be written back when it was never found
+        if bRaw                                             ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be written back when the card is not in raw mode
+            bFat1 := map.restoreFat1()
+    utils.startTest(@"CLEAN-UP: FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)")
+    utils.evaluateBool(bFat1, @"FAT[1] restored in FAT1 and FAT2", TRUE)
+    utils.startTest(@"CLEAN-UP: FSInfo's next-free hint is written back as the suite found it, and reads back so (raw)")
+    if bHintPlanted
+        bHint := FALSE
+        if bRaw                                             ' its own if: Spin2's AND evaluates both sides, so the hint would be written back when the card is not in raw mode
+            bHint := restoreHint()
+        utils.evaluateBool(bHint, @"next-free hint restored", TRUE)
+    else
+        utils.recordNotRun(@"the past-4-GiB group planted no hint")
+    utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)    ' E_NOT_MOUNTED here is a failure: the worker was already stopped
-    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)   ' no worker ran: SUCCESS or, when a stop was under way, E_NOT_MOUNTED
     utils.showSubTestResults()
     suite_done := 1
 
@@ -614,7 +682,8 @@ PRI runTests() | status
 
     ifnot oracleReady()
         return
-    saveFat1()
+    map.saveFat1()
+    saveHint()
     showCard()
     ifnot fixturesReady()
         return
@@ -622,6 +691,7 @@ PRI runTests() | status
     newDirGroup()
     chdirGroup()
     chdirRefusalGroup()
+    longNameChdirGroup()
     nestingGroup()
     newDirRefusalGroup()
     zeroGroup()
@@ -631,6 +701,29 @@ PRI runTests() | status
     notMountedGroup()
     past4GiBGroup()
     cleanup()
+
+DAT { names the long-name test uses }
+
+    cdEightName     BYTE    "ABCDEFGH", 0
+    cdNineName      BYTE    "ABCDEFGHI", 0
+
+PRI longNameChdirGroup() | status
+' A lookup of a name longer than 8.3 finds nothing: changeDirectory() of ABCDEFGHI does not enter
+' ABCDEFGH.
+'
+' @local status - changeDirectory()'s status
+
+    utils.startTestGroup(@"changeDirectory() of a name longer than 8.3")
+
+    sd.deleteFile(@cdEightName)
+    utils.startTest(@"changeDirectory() of a name longer than 8.3 returns E_FILE_NOT_FOUND, not the directory it begins like")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(sd.newDirectory(@cdEightName), @"newDirectory(ABCDEFGH)", sd.SUCCESS)
+    status := sd.changeDirectory(@cdNineName)
+    sd.changeDirectory(@"/")
+    utils.evaluateSubValue(status, @"changeDirectory(ABCDEFGHI)", sd.E_FILE_NOT_FOUND)
+    utils.showSubTestResults()
+    sd.deleteFile(@cdEightName)
 
 PRI oracleReady() : bReady | mask, cardMask
 ' The oracle's known answers, printed as one instrument verdict, then its reading of the card's
@@ -849,6 +942,7 @@ PRI chdirRefusalGroup() | handle, rtClus, bOk, bPlanted
     labelCase()
     readFailCase()
     zeroClusterDirCase()
+    pastVolumeDirCase()
     emptyFilePathCase()
 
 PRI plantSizedFile(dirClus) : bOk | status, hint
@@ -1067,6 +1161,76 @@ PRI zeroClusterDirCase() | bOk, parClus, dirClus, status, sector, ofs, cdStatus,
         sd.setTestInvalidateCaches()
     sd.changeDirectory(@"/")
 
+PRI pastVolumeDirCase() | bOk, parClus, dirClus, status, sector, ofs, cdStatus, getter, bClean, bSaved, bPlanted, bBack, againStatus
+' A directory entry whose first cluster is past the volume's last is no directory. ZCDIR, made in
+' ZCPAR by zeroClusterDirCase(), has its entry's cluster fields planted raw as the number after the
+' volume's last cluster; changeDirectory() into it is refused with E_BAD_CHAIN, the working
+' directory stays ZCPAR, and the root and ZCPAR are as before. The entry is put back raw, and
+' changeDirectory() then enters the directory.
+'
+' @local bOk - A step succeeded
+' @local parClus - ZCPAR's first cluster (raw)
+' @local dirClus - ZCDIR's, as found
+' @local status - A step's status
+' @local sector - ZCDIR's entry's sector
+' @local ofs - Its offset
+' @local cdStatus - changeDirectory()'s status
+' @local getter - The working-directory sector after the call
+' @local bClean - The snapshot reads nothing changed
+' @local bSaved - The entry as found is in zcSave
+' @local bPlanted - The entry reads back as planted
+' @local bBack - The entry reads back as found
+' @local againStatus - changeDirectory()'s status once the entry is back
+
+    bSaved := FALSE
+    parClus := dirClusOrRoot(D_ZCPAR)
+    dirClus := dirClusOrRoot(D_ZCDIR)
+    bOk := parClus > 0 AND dirClus > 0
+    if bOk
+        status, sector, ofs := map.findEntry83(parClus, @dsZcdir)
+        bOk := status == sd.SUCCESS
+        if bOk                                              ' its own if: Spin2's AND evaluates both sides, so zcSave would be read after a failed lookup
+            bOk := map.readEntry(sector, ofs, @zcSave) == sd.SUCCESS
+        bSaved := bOk
+    bPlanted := FALSE
+    if bOk
+        bytemove(@entBuf, @zcSave, ENTRY_BYTES)
+        utils.wr16(@entBuf, map.DE_CLUS_HI, (map.lastCluster() + 1) >> 16)
+        utils.wr16(@entBuf, map.DE_CLUS_LO, (map.lastCluster() + 1) & $FFFF)
+        bOk := map.writeSlots(sector, ofs, @entBuf, 1) == sd.SUCCESS
+        sd.setTestInvalidateCaches()
+        bOk := bOk AND fileClusterIn(parClus, @dsZcdir) == map.lastCluster() + 1
+        bPlanted := bOk
+        if bOk                                              ' its own if: Spin2's AND evaluates both sides, so the working directory would change after a failed plant
+            bOk := enterIdx(D_ZCPAR)
+    if bOk
+        map.snapInit(@snapTab, SNAP_CAP)
+        bOk := map.snapAddDirectory(@snapTab, map.ROOT_DIR) == sd.SUCCESS
+        if bOk                                              ' its own if: Spin2's AND evaluates both sides, so ZCPAR would be added to the snapshot after a failed first add
+            bOk := map.snapAddDirectory(@snapTab, parClus) == sd.SUCCESS
+    if utils.requireSetup(bOk, @"SETUP: ZCDIR's entry in ZCPAR planted raw to name the cluster after the volume's last, the working directory ZCPAR, and the root and ZCPAR snapshotted (raw)")
+        cdStatus := sd.changeDirectory(@"ZCDIR")
+        getter := sd.debugGetDirSec()
+        allowReset()
+        bClean := snapClean()
+        utils.startTest(@"changeDirectory() refuses a directory whose entry names a cluster past the volume")
+        utils.setCheckCountPerTest(6)
+        utils.evaluateSubBool(bPlanted, @"entry planted", TRUE)
+        utils.evaluateSubValue(cdStatus, @"changeDirectory() refuses with E_BAD_CHAIN", sd.E_BAD_CHAIN)
+        utils.evaluateSubValue(getter, @"the working directory stays: ZCPAR's first sector", map.clusterSector(parClus))
+        utils.evaluateSubBool(bClean, @"no sector of the root or of ZCPAR changed (raw snapshot)", TRUE)
+        bBack := bSaved AND map.writeSlots(sector, ofs, @zcSave, 1) == sd.SUCCESS
+        sd.setTestInvalidateCaches()
+        bSaved := FALSE
+        utils.evaluateSubBool(bBack AND fileClusterIn(parClus, @dsZcdir) == dirClus, @"entry restored", TRUE)
+        againStatus := sd.changeDirectory(@"ZCDIR")
+        utils.evaluateSubValue(againStatus, @"the restored directory can be entered again", sd.SUCCESS)
+        utils.showSubTestResults()
+    if bSaved
+        map.writeSlots(sector, ofs, @zcSave, 1)                ' the entry as found, whatever the test did
+        sd.setTestInvalidateCaches()
+    sd.changeDirectory(@"/")
+
 PRI emptyFilePathCase() | bOk, bUnmounted, rtClus, cdStatus, ndStatus, getter, unmountStatus, rawStatus, bPlanted, mountStatus, flagsAtMount
 ' An empty file (what a PC writes: first cluster 0) used as a directory part of a path is a file,
 ' not a damaged directory: changeDirectory() and newDirectory() through CDZERO.TXT return
@@ -1090,7 +1254,7 @@ PRI emptyFilePathCase() | bOk, bUnmounted, rtClus, cdStatus, ndStatus, getter, u
 ' @local flagsAtMount - volumeFlagsAtMount() of that mount
 
     rtClus := dirClusOrRoot(D_RTDIR1)
-    bOk := rtClus > 0 AND bFat1Found AND fileClusterIn(rtClus, @sfCdzero) == 0
+    bOk := rtClus > 0 AND map.fat1Saved() AND fileClusterIn(rtClus, @sfCdzero) == 0
     if bOk
         bOk := sd.changeDirectory(@"/") == sd.SUCCESS
     if bOk                                                  ' its own if: Spin2's AND evaluates both sides, so sync() would run after a failed changeDirectory()
@@ -1137,11 +1301,11 @@ PRI plantFat1Clean() : bOk | copyIdx
     bOk := TRUE
     repeat copyIdx from 0 to 1
         if bOk
-            bOk := sd.readSectorRaw(fat1Sec[copyIdx], @ioBuf) == sd.SUCCESS
+            bOk := sd.readSectorRaw(map.fat1SavedSector(copyIdx), @ioBuf) == sd.SUCCESS
         if bOk
             ioBuf[FAT1_CELL] := ioBuf[FAT1_CELL] | sd.FAT1_CLEAN_SHUTDOWN | sd.FAT1_NO_DISK_ERROR
             fat1Planted[copyIdx] := ioBuf[FAT1_CELL]
-            bOk := sd.writeSectorRaw(fat1Sec[copyIdx], @ioBuf) == sd.SUCCESS
+            bOk := sd.writeSectorRaw(map.fat1SavedSector(copyIdx), @ioBuf) == sd.SUCCESS
 
 PRI fat1IsPlanted() : bSame | copyIdx
 ' Whether FAT[1] reads raw, from both FATs, as plantFat1Clean() left it. Call with the card in
@@ -1153,7 +1317,7 @@ PRI fat1IsPlanted() : bSame | copyIdx
     bSame := TRUE
     repeat copyIdx from 0 to 1
         if bSame
-            bSame := sd.readSectorRaw(fat1Sec[copyIdx], @ioBuf) == sd.SUCCESS
+            bSame := sd.readSectorRaw(map.fat1SavedSector(copyIdx), @ioBuf) == sd.SUCCESS
         if bSame
             bSame := ioBuf[FAT1_CELL] == fat1Planted[copyIdx]
 
@@ -1180,7 +1344,8 @@ PRI nestingGroup() | level, bChain, parentClus, clus, status, dotClus, dotDotClu
     ifnot utils.requireSetup(enterIdx(-1), @"SETUP: the working directory is the root")
         return
     utils.startTest(@"Five directories nested by relative newDirectory() and changeDirectory(): each is made in the one above, each level's . names itself and its .. the level above (0 for the root), and the working directory is each level's first sector (raw)")
-    utils.setCheckCountPerTest(20)
+    utils.setCheckCountPerTest(4)
+    utils.setCheckRecordCount(5)                            ' one record per level
     bChain := TRUE
     parentClus := map.rootCluster()
     repeat level from 1 to 5
@@ -1215,7 +1380,8 @@ PRI nestingGroup() | level, bChain, parentClus, clus, status, dotClus, dotDotClu
         utils.showSubTestResults()
 
     utils.startTest(@"changeDirectory(..) five times climbs from the fifth level to the root, each step landing on the first sector of the level above (raw)")
-    utils.setCheckCountPerTest(10)
+    utils.setCheckCountPerTest(2)
+    utils.setCheckRecordCount(5)                            ' one record per step up
     repeat level from 5 to 1
         status := -1
         if bChain
@@ -2192,6 +2358,10 @@ PRI rootSecondClusterCase() | rootClus, firstSec, bOk, bFilled, bFull, status, c
     if pWhy <> 0
         utils.startTest(@"newDirectory() in a root whose first cluster has no free slot puts the entry past that cluster and names the root, 0, in ..; the cluster it takes read free and holds . and .. and zero beyond; nothing else changed, FSInfo lower by the clusters taken (raw)")
         utils.recordNotRun(pWhy)
+        utils.startTest(@"changeDirectory() of a directory whose entry is past the root's first cluster moves to the first sector of the cluster its raw entry names, and changeDirectory(..) from it moves to the root's first sector (raw)")
+        utils.recordNotRun(@"the directory past the root's first cluster was not made")
+        utils.startTest(@"CLEAN-UP: the root is cut back to how it was: ROOT2ND deleted, the filled slots written back, the clusters it gained cut from its chain and freed in both FATs, its sectors, FAT window cells and FSInfo's free count as found (raw)")
+        utils.recordNotRun(@"the root was not filled")
         return
     ifnot utils.requireSetup(bOk, @"SETUP: the root's chain, its last cell in both FATs and FSInfo's count read raw, its sectors snapshotted, and its first cluster read (raw)")
         return
@@ -2823,7 +2993,7 @@ PRI notMountedGroup() | unmountStatus, firstNd, firstCd, rawStatus, secondNd, se
     if status == sd.SUCCESS                                 ' its own if: Spin2's AND evaluates both sides, so the snapshot would be read and judged after a failed build
         bClean := snapClean()
     bPlanted := FALSE
-    if bFat1Found                                           ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be planted after a failed save; after the snapshot check, which includes the FATs' first sectors
+    if map.fat1Saved()                                      ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be planted after a failed save; after the snapshot check, which includes the FATs' first sectors
         bPlanted := plantFat1Clean()
     mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     getter := sd.debugGetDirSec()
@@ -2916,7 +3086,7 @@ PRI past4GiBGroup() | spc, firstHigh, highClus, lowerSec, pLowerWhy, tries, next
     map.snapInit(@snapTab, SNAP_CAP)
     if pLowerWhy == 0
         status := map.snapAdd(@snapTab, lowerSec, spc)
-    bOk := status == sd.SUCCESS AND bHintFound AND bFat1Found
+    bOk := status == sd.SUCCESS AND bHintFound AND map.fat1Saved()
     if bOk                                                  ' each call its own if: Spin2's AND evaluates both sides, so each would run after a failed step
         bOk := sd.changeDirectory(@"/") == sd.SUCCESS
     if bOk
@@ -4216,45 +4386,15 @@ PRI lastSlotSec(clus) : sector
 ' FAT[1] and the next-free hint
 ' =================================================================================================
 
-PRI saveFat1() | copyIdx, status
-' Keep FAT[1] of each FAT, read raw before the suite's first write, and the sector it is in, for
-' restoreFat1(); and FSInfo's next-free hint, read raw then too, for restoreHint(). Leaves
-' bFat1Found FALSE when a FAT read fails, and bHintFound FALSE when FSInfo cannot be read; what
-' was not found is not restored, and the past-4-GiB group does not plant a hint.
+PRI saveHint() | status
+' Keep FSInfo's next-free hint, read raw before the suite's first write, for restoreHint(). Leaves
+' bHintFound FALSE when FSInfo cannot be read; what was not found is not restored, and the
+' past-4-GiB group does not plant a hint. FAT[1] of each FAT is kept by map.saveFat1().
 '
-' @local copyIdx - 0 for FAT1, 1 for FAT2
 ' @local status - fsInfo()'s status
 
-    bFat1Found := TRUE
-    repeat copyIdx from 0 to 1
-        fat1Sec[copyIdx] := map.fatStart(copyIdx)
-        if sd.readSectorRaw(fat1Sec[copyIdx], @ioBuf) == sd.SUCCESS
-            fat1Found[copyIdx] := ioBuf[FAT1_CELL]
-        else
-            bFat1Found := FALSE
     _, hintFound, status := map.fsInfo()
     bHintFound := status == sd.SUCCESS
-
-PRI restoreFat1() : bRestored | copyIdx
-' Write FAT[1] back in each FAT as saveFat1() found it, by a raw read-modify-write of each FAT's
-' first sector, in raw mode after the last unmount, then read each back. A refused write or read
-' leaves the volume marked as having had a hard error, which the unmount writes into FAT[1].
-'
-' @returns bRestored - TRUE when both FATs read back FAT[1] as found
-' @local copyIdx - 0 for FAT1, 1 for FAT2
-
-    bRestored := TRUE
-    repeat copyIdx from 0 to 1
-        if sd.readSectorRaw(fat1Sec[copyIdx], @ioBuf) <> sd.SUCCESS
-            bRestored := FALSE
-        elseif ioBuf[FAT1_CELL] <> fat1Found[copyIdx]
-            ioBuf[FAT1_CELL] := fat1Found[copyIdx]
-            if sd.writeSectorRaw(fat1Sec[copyIdx], @ioBuf) <> sd.SUCCESS
-                bRestored := FALSE
-        if bRestored
-            bRestored := sd.readSectorRaw(fat1Sec[copyIdx], @ioBuf) == sd.SUCCESS
-            if bRestored
-                bRestored := ioBuf[FAT1_CELL] == fat1Found[copyIdx]
 
 PRI writeHint(hint) : bOk | freeCount, oldHint, status
 ' Write FSInfo's next-free hint raw, with no volume mounted, after its signatures are checked,

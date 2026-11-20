@@ -136,6 +136,17 @@
 #endif
 #endif
 
+' SD_TEST_HS_ALWAYS implies SPEED and REGISTERS. A test build whose every mount starts in
+' HS_ALWAYS negotiates high speed, which is the SPEED tier, and SPEED requires REGISTERS.
+#ifdef SD_TEST_HS_ALWAYS
+#ifndef SD_INCLUDE_SPEED
+#define SD_INCLUDE_SPEED
+#endif
+#ifndef SD_INCLUDE_REGISTERS
+#define SD_INCLUDE_REGISTERS
+#endif
+#endif
+
 ' DEBUG implies HEALTH. The tiers nest -- HEALTH is what a product may ship, DEBUG is
 ' that plus what only we want, INSTRUMENT is that plus the knobs that ALTER behaviour.
 ' Without this a DEBUG build would compile code that writes HEALTH-tier counters while
@@ -1473,7 +1484,11 @@ DAT  ' ---- Singleton Control ----
         ' Declared unconditionally for the same reason as hs_mode_active above: a build
         ' without the speed feature never sets it and never reads it, and HS_AUTO == 0
         ' means the zero-initialised value is already the correct default.
+#ifdef SD_TEST_HS_ALWAYS
+        hs_negotiation_mode                     LONG    HS_ALWAYS                ' HS_AUTO / HS_ALWAYS / HS_NEVER -- per-mount, reset on unmount; a test build starts every mount in HS_ALWAYS
+#else
         hs_negotiation_mode                     LONG    0                        ' HS_AUTO / HS_ALWAYS / HS_NEVER -- per-mount, reset on unmount
+#endif
         advance_cluster_error                   LONG    0                        ' Companion to writeAdvanceCluster(): E_IO_ERROR vs E_DISK_FULL when it returns FALSE
         search_io_status                        LONG    0                        ' Companion to searchDirectory(): SUCCESS, or the SPECIFIC read error when FALSE means "could not look"
         ' Second companion to searchDirectory(), and it exists because entry_sector == 0
@@ -6117,6 +6132,9 @@ PUB setHighSpeedNegotiation(mode) : status
 '' sustained workload on the cards you will ship (see DOCs/SD-CARD-PERFORMANCE.md, Key
 '' Observations).
 ''
+'' A test build with SD_TEST_HS_ALWAYS defined starts every mount, and resets it at unmount, in
+'' HS_ALWAYS instead of HS_AUTO.
+''
 '' An accepted mode does not write ERROR(): the code the last command left there stays. A
 '' refused mode stores E_INVALID_PARAM in ERROR().
 ''
@@ -9619,15 +9637,14 @@ PUB debugGetTotalClusters() : count
 PUB debugReadSectorSlow(sector, p_buffer) : status
 '' DEBUG: Read sector byte-by-byte (no streamer) - for comparison with streamer.
 '' This is SLOW but useful for debugging streamer issues.
-'' Requires worker cog to be running (SPI pins configured).
-''
-'' NOTE: This runs in Cog0 and requires SPI smart pins to be configured for this cog.
-''       It will NOT work with the normal driver architecture.
-''       This is for DIAGNOSTIC USE ONLY.
+'' Requires the worker cog to be running: the call is sent to the worker, which owns the SPI
+'' pins and performs the read itself, so it works from any caller cog.
+'' This is for DIAGNOSTIC USE ONLY.
 ''
 '' @param sector - Sector number to read
 '' @param p_buffer - Pointer to 512-byte destination buffer
-'' @returns status - 0 on success, -1 on timeout/error
+'' @returns status - 0 on success; E_TIMEOUT when no start token arrived; E_BAD_RESPONSE when the
+''                   card sent a byte that was neither $FF nor the start token
 
   status, _ := send_command(CMD_DEBUG_SLOW_READ, sector, p_buffer, 0)
 
@@ -13014,7 +13031,11 @@ PRI do_unmount() : status | sync_status, close_status, idx
   ' The negotiation setting is per-MOUNT, not per-session: the next card to arrive is
   ' a different card and must not inherit a policy chosen for this one. Reset here, in
   ' the same place the card's own mode is handed back, so the two cannot drift apart.
+#ifdef SD_TEST_HS_ALWAYS
+  hs_negotiation_mode := HS_ALWAYS                      ' the test build's start value, restored for the next mount
+#else
   hs_negotiation_mode := HS_AUTO
+#endif
 #endif
 
   ' From this moment the card belongs to the user (may be pulled or swapped).

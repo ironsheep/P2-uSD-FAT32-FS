@@ -1,19 +1,19 @@
+{Spin2_v46}
 '' =================================================================================================
 ''
-''   File....... mount_interaction_pending.spin2
-''   Purpose.... Tests waiting for the tier-2 mount-interaction silo (SD_RT_mount_interaction_tests)
+''   File....... SD_RT_mount_interaction_tests.spin2
+''   Purpose.... The tier-2 mount-interaction suite: what the card init leaves behind and mount()
+''               then reads, and what a mount does to a session already open
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 8 NOV 2026
+''   Updated.... 20 NOV 2026
 ''
 '' =================================================================================================
 ''
-'' PENDING, NOT SWEPT. Each test here asserts an interaction between the card init and mount():
-'' something the init leaves behind that mount() then reads. They wait here until the suite
-'' that receives them exists; each is tagged with its target tier and silo. The file compiles on
-'' its own and runs with the same template as every suite.
+'' Each test asserts an interaction between the card init and mount(): something the init leaves
+'' behind that mount() then reads, or a mount made while a session is open.
 ''
 '' Tests:
 ''   - An exhausted SPI-ceiling probe leaves no rejected bytes cached for mount()
@@ -29,20 +29,41 @@
 '' The card's identity is read raw from its CID at the start, and the card table (isp_rt_cards)
 '' says what each card-dependent test expects; for a card it holds no answer for, that test is
 '' NOT RUN. Several of these write through the file layer, or raw while mounted, so the unmount
-'' that follows writes FAT[1]'s volume bits. The receiving silo puts FAT[1] back at its end, as the
-'' mount suite does with saveFat1() and restoreFat1().
+'' that follows writes FAT[1]'s volume bits. The suite puts FAT[1] of both FATs and the FSInfo
+'' sector back at its end, as the mount suite does with saveFound() and restoreFound().
 ''
 '' =================================================================================================
 
 CON
 
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
      _CLKFREQ        = 320_000_000
+#endif
 
      ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
-     ' so a cog outside it neither prints nor takes the debug interrupt. This file's printing
+     ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
      ' cogs are the observer (cog 0) and the suite (cog 1); it starts no helper cog, and the
      ' driver's worker (cog 2) is never in the mask. Cog map: isp_rt_utilities COG_*.
      DEBUG_COGS      = %0000_0011
+
+     ' The debug channels this suite compiles: the one set every suite and isp_rt_utilities
+     ' share, chosen by -D VERBOSE_DIAG (see RT_DEBUG_MASK there).
+     DEBUG_MASK      = utils.RT_DEBUG_MASK
 
      ' The debugger's receive pin, and the pin it holds the clock frequency on between debug
      ' interrupts. The default (P63) is the bus monitor's SCK lane, so it moves to P54. P54 must
@@ -59,10 +80,10 @@ CON
      SD_MISO = 18
      SD_SCK  = 21
 #else
-     SD_CS   = 60
-     SD_MOSI = 59
-     SD_MISO = 58
-     SD_SCK  = 61
+     SD_CS   = mon.SD_CS
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
 #endif
 
      ' High speed across unmount(): the round trip's buffers, and the card's CID
@@ -107,18 +128,23 @@ CON
 #define SD_INCLUDE_STACK_CHECK
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #else
+#ifndef RT_FLAGS_FROM_BUILD
 #pragma exportdef SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
+#endif
+#ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
 #endif
 
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
     cards : "isp_rt_cards"                      ' what each catalog card is known to support, by CID
+    map   : "isp_rt_filemap"                    ' the raw-read oracle: keeps and restores FAT[1]; declares the driver with the same overrides, so one image
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
 
-DAT { the tests moved from the speed and mount suites }
+DAT { buffers and state }
 
 cidBuf          BYTE    0[CID_BYTES]                    ' the card's CID, read raw at the start
 cidBuf_guard    BYTE    0[16]
@@ -166,6 +192,46 @@ relocNewFat1    LONG    0
 relocNewFat2    LONG    0
 relocFreeBefore LONG    0
 
+' FAT[1] of each FAT (kept by map.saveFat1()) and the FSInfo sector as the suite found them, and
+' where the FSInfo sector is, for restoreFound(). The cases mount and unmount over a volume they
+' have changed, and each unmount writes FAT[1]'s volume bits and the FSInfo count; the suite
+' writes the found values back after its last unmount, so the card is handed on as it was handed in.
+fsiFoundBuf     BYTE    0[512]                          ' the FSInfo sector as found
+fsiFoundBuf_guard BYTE  0[16]
+                ALIGNL
+fsiSecFound     LONG    0
+bFat1Found      LONG    FALSE                           ' FAT[1] of both FATs and the FSInfo sector were read
+
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(), counted path by path from the source:
+  ' EXPECT_TESTS is every test the suite opens, the NOT RUN one included. EXPECT_FIXED_CHECKS is
+  ' the sub-checks of the tests not in cardDependentTests.
+  '
+  '   1  exhausted SPI-ceiling probe (3)
+  '   2  after a high-speed attempt, unmount() and mount() (4; card-dependent)
+  '   3  double mount keeps the open handle (5)
+  '   4  double mount keeps the working directory (5)
+  '   5  FSInfo count above the volume's clusters (7)
+  '   6  FSInfo with a bad trail signature (7)
+  '   7  a count taken out of range is written as unknown (7)
+  '   8  a root directory away from cluster 2 (13)
+  '   9  the card restored after the root move (6)
+  '   10 unmount() and stop() (2)
+  '
+  ' A test or a check added or removed changes the run's count and fails the run until the number
+  ' here is counted again from a transcript of a run on a card that runs everything.
+  EXPECT_TESTS         = 10
+  EXPECT_FIXED_CHECKS  = 55
+
+DAT { suite declaration }
+
+' The tests whose run depends on the card, by number. Each may be marked NOT RUN, and is held to
+' its own declared check count when it runs:
+'   2   After a high-speed attempt, unmount() and mount() leave high speed off (the card table holds an answer for the card)
+                ALIGNL
+cardDependentTests LONG 2, 0
+
 CON { suite cog }
 
   ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
@@ -190,27 +256,44 @@ PUB go() | suiteCog
 ''
 '' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
 
-    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status
+PRI runSuiteBody() | status, bWorkerRuns
 ' Runs on the launched cog. The done flag is set HERE so that an early return inside the body
-' still tells the observer the suite finished instead of leaving it to time out. runTests()
-' leaves the worker running on every path, so E_NOT_MOUNTED from the unmount is a failure: a
-' stopped worker is one nothing asked to stop.
+' still tells the observer the suite finished instead of leaving it to time out.
+'
+' It is also the one place the driver session ends, so an early return from runTests() still
+' unmounts and stops. unmount() returns SUCCESS on a volume that is already unmounted, and
+' E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's cog just
+' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop() halts
+' the worker and returns the status of its own final unmount, which is only a real unmount when a
+' volume is still mounted; it is expected to return SUCCESS, and also E_NOT_MOUNTED when no worker
+' ran. Both results are scored. FAT[1] and FSInfo are written back after the unmount.
+'
+' @local status - unmount()'s, then stop()'s status
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 
     runTests()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
-    utils.startTest(@"unmount() and stop() return SUCCESS")
+    restoreFound()
+    utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)   ' E_NOT_MOUNTED here is a failure: the worker was already stopped
-    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
@@ -218,11 +301,13 @@ PRI runTests() | status, errCount
 
     debug(" ")
     debug("==============================================")
-    debug("  PENDING: mount interaction tests (tier 2)")
+    debug("  SD Card Driver - Mount Interaction Tests")
     debug("==============================================")
 
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
+        return
+    ifnot utils.requireSetup(saveFound(), @"SETUP: FAT[1] of both FATs and the FSInfo sector read raw, to be written back at the end")
         return
 
     ' The card's identity, read raw from its CID, chooses what each card-dependent test expects,
@@ -239,8 +324,6 @@ PRI runTests() | status, errCount
 
     utils.startTestGroup(@"Init-Time SPI Ceiling Probe")
 
-    ' TARGET: tier 2, silo SD_RT_mount_interaction_tests. Moved from SD_RT_crc_validation_tests.
-    '
     ' The sibling of the test above, in a path it never opened. Both probes run inside
     ' initCard(); do_mount invalidates the cache tags BEFORE initCard() and reads the MBR AFTER
     ' it, so anything either probe leaves tagged is served to that read without the card being
@@ -285,8 +368,6 @@ PRI runTests() | status, errCount
     debug(" ")
 
 PRI speedUnmountExit() | hsExpect, hsResult, errCode, remountStatus, writeStatus, readStatus, bMatch
-' TARGET: tier 2, silo SD_RT_mount_interaction_tests. Moved from SD_RT_speed_tests.
-'
 ' After a high-speed attempt while mounted, unmount() and the next mount() leave high speed off
 ' and the card usable: the remount re-inits a card the session left in whatever mode the attempt
 ' put it in. That the unmount itself takes the card back to default speed is a clause of the
@@ -331,12 +412,9 @@ PRI speedUnmountExit() | hsExpect, hsResult, errCode, remountStatus, writeStatus
     utils.showSubTestResults()
 
 PRI doubleMountHandle() | handle, bytesWritten, bytesRead, result
-' TARGET: tier 2, silo SD_RT_mount_interaction_tests. Moved from SD_RT_mount_tests.
-'
 ' A mount() while mounted keeps a write handle open across it. The 20 bytes written are this
 ' run's nonce pattern, ten before the mount and ten after it, so a cluster an earlier run left
-' holding them does not pass. The read-back goes through the read API here; the receiving silo
-' judges it with raw reads of the file's cluster.
+' holding them does not pass. The read-back goes through the read API.
 
     utils.startTestGroup(@"Double-Mount Interactions")
     ifnot utils.requireSetup(sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS, @"SETUP: mount for the double-mount tests")
@@ -378,8 +456,6 @@ PRI doubleMountHandle() | handle, bytesWritten, bytesRead, result
     sd.deleteFile(@dmHandleFile)
 
 PRI doubleMountCwd() | result, handle, written, bMade
-' TARGET: tier 2, silo SD_RT_mount_interaction_tests. Moved from SD_RT_mount_tests.
-'
 ' The property under test is that the mount does not reset CWD. That only means anything if
 ' we were provably IN the subdirectory first. A file made by relative name after the second
 ' mount lands in the working directory the mount left, so it is looked up by absolute path from
@@ -421,8 +497,6 @@ PRI doubleMountCwd() | result, handle, written, bMade
     sd.deleteFile(@"/DMTDIR")
 
 PRI fsInfoTrustGroup() | vbrSec
-' TARGET: tier 2, silo SD_RT_mount_interaction_tests. Moved from SD_RT_mount_tests.
-'
 ' The FSInfo sector is a hint: a count the volume cannot hold and a sector whose trail signature
 ' fails are not trusted, and nothing is written over them; a count the session's own changes take
 ' out of range is written as unknown. Each case makes and deletes a file so the cached count
@@ -695,9 +769,6 @@ PRI fsInfoDroppedCase(vbrLba, clusters) | status, uStatus, fsiLba, bPlanted, bSa
     utils.showSubTestResults()
 
 PRI relocatedRootInteraction() | status, handle, written, vbrSec, reserved, fatSectors, totalSectors, clusters, bSaved, bkRel, fsiRel, bMarked, bFreeCounted
-' TARGET: tier 2, silo SD_RT_mount_interaction_tests. Moved from SD_RT_mount_tests, whose tier-1
-' half (the mount, the label, the free count) stays there.
-'
 ' Move the root directory off cluster 2 on the real card, mount it there, use it through the
 ' listing, file and directory calls, and put everything back. The move, in RAW mode: a marker
 ' file is made in the root first; the root's first cluster is copied to the first free cluster
@@ -929,6 +1000,40 @@ PRI restoreRelocatedRoot() | status, bOk, freeAfter
 
     sd.deleteFile(@relocMarkFile)
     sd.unmount()
+
+PRI saveFound() : bSaved
+' Keep FAT[1] from both FATs, through map.saveFat1(), and the whole FSInfo sector, read raw from
+' the sector the boot sector names. Leaves bFat1Found FALSE if any read fails or the geometry is
+' not usable, and nothing is restored.
+'
+' @returns bSaved - TRUE when every value restoreFound() writes back was read
+
+    bFat1Found := map.saveFat1()
+    utils.initGuard(@fsiFoundBuf_guard)
+    fsiSecFound := map.fat1FsInfoSector()
+    if bFat1Found
+        bFat1Found := fsiSecFound <> map.fat1BootSector() AND fsiSecFound +< map.fat1SavedSector(0)
+    if bFat1Found
+        bFat1Found := sd.readSectorRaw(fsiSecFound, @fsiFoundBuf) == sd.SUCCESS
+    utils.checkGuard(@fsiFoundBuf_guard, @"fsiFoundBuf guard")
+    bSaved := bFat1Found
+
+PRI restoreFound() | bOk
+' Write FAT[1] back in both FATs as saveFound() found it, through map.restoreFat1(), and the
+' FSInfo sector byte for byte, then read each back. Runs after the last unmount, in raw mode, so
+' no later driver write of either follows it. Cleanup, so a restore that does not read back as
+' found is one named failure and a good one scores nothing. Nothing is written when saveFound()
+' could not read what it keeps (that setup failure is already scored).
+'
+' @local bOk - Every write landed and every read-back matched what was found
+
+    ifnot bFat1Found
+        return
+    bOk := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+    if bOk
+        bOk := map.restoreFat1()
+        bOk := restoreSector(fsiSecFound, @fsiFoundBuf) AND bOk
+    utils.requireSetup(bOk, @"CLEANUP: FAT[1] of both FATs and the FSInfo sector restored as the suite found them, and read back")
 
 PRI findFreeCluster(fatLba, clusters) : freeClstr | cell, lastCell, loadedSector
 ' The first cluster after cluster 2 whose FAT cell reads free, searching no further than

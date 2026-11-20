@@ -108,14 +108,32 @@
 '' setTestMaxClusters() leaves the allocator no cluster, setTestMaxDirEntries() sets a directory's
 '' size limit, and clearTestErrors() disarms them all. SD_RT_test_hooks_tests proves each of them.
 ''
-'' THE CARD. A FAT32 card with two FATs and an FSInfo sector of its reserved area; on a card
-'' without either, every test after the oracle's is NOT RUN.
+'' THE CARD. The suite needs a volume made by the driver's formatter: FAT32, two FATs and an
+'' FSInfo sector of its reserved area. On any other volume the declared run fails: the tests after
+'' the oracle's are NOT RUN, and a NOT RUN test off the card-dependent list fails the suite.
 ''
 '' =================================================================================================
 
 CON
 
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
      _CLKFREQ        = 320_000_000
+#endif
 
      ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
      ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
@@ -141,10 +159,10 @@ CON
      SD_MISO = 18
      SD_SCK  = 21
 #else
-     SD_CS   = 60
-     SD_MOSI = 59
-     SD_MISO = 58
-     SD_SCK  = 61
+     SD_CS   = mon.SD_CS                        ' the Edge socket's pins belong to the bus monitor
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
 #endif
 
      SUITE_STACK_LONGS = 1024
@@ -234,13 +252,48 @@ CON
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
 #pragma exportdef SD_INCLUDE_DEFRAG
+#ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
 
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
     map   : "isp_rt_filemap"                    ' the raw-read oracle
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(), for every build: no build option
+  ' changes the tests or their checks. EXPECT_TESTS is every test the suite opens on a card with
+  ' two FATs and an FSInfo sector (a volume made by the driver's formatter), a NOT RUN one
+  ' included: each keeps its number on every card.
+  ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests, which run the
+  ' same checks on every such card: each test's own checks plus closeTest()'s clean-up check, a
+  ' name-rule test's three checks for each name it judges, and a loop's checks once per pass. A
+  ' test added to or removed from the suite, or a check added to or removed from one of those
+  ' tests, changes the run's count and fails the run until the number here is counted again.
+  ' The numbers are a count of this source, path by path, and the first transcript of a run on a
+  ' card that runs everything confirms or corrects them.
+  EXPECT_TESTS         = 65
+  EXPECT_FIXED_CHECKS  = 403
+
+DAT { suite declaration }
+
+' The tests whose run depends on the card, by number. Each may be marked NOT RUN, and is held to
+' its own declared check count when it runs:
+'    9  The volume label's name addresses nothing else (the root holds a label entry)
+'   13  A set of long-name entries across a sector boundary (two sectors in a cluster)
+'   15  A short entry first in its sector, its set wholly in the sector before (the same)
+'   16  A set of twenty pieces starting two sectors back (four sectors in a cluster)
+'   17  A set of twenty-one pieces (two sectors in a cluster)
+'   22  A long-name marking that fails (the same)
+'   23  An emptiness check whose second sector cannot be read (the same)
+'   40  A rename whose short-entry write fails (the same)
+'   41  A rename whose long-name marking fails (the same)
+'   57  A directory read failing in a move (the same)
+                ALIGNL
+cardDependentTests LONG 9, 13, 15, 16, 17, 22, 23, 40, 41, 57, 0
 
 DAT { suite cog }
 
@@ -368,6 +421,7 @@ DAT { names }
     ' rename()
     nmR1            BYTE    "FOREN1  BIN"
     nmR2            BYTE    "FORENAM2BIN"                   ' a full 8.3 name: every byte of DIR_Name, none past it
+    nmWdRn          BYTE    "FOWDRN  TXT"                   ' the working-directory rename's new name
     nmArc           BYTE    "FOARC   TXT"
     nmArc2          BYTE    "FOARC2  TXT"
     nmArcD          BYTE    "FOARCD     "
@@ -464,29 +518,43 @@ PUB go() | suiteCog
 '' Suite entry point. Cog 0 launches the body on cog 1, watches it, reports, and emits
 '' END_SESSION; it touches no SD hardware.
 
-    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status
+PRI runSuiteBody() | status, bWorkerRuns
 ' Runs on cog 1. The card is put back as captured on every exit path from runTests(), and the
 ' volume mounted; that session ends here. The done flag is set here so an early return from
 ' runTests() still reaches it.
 '
-' @local status - The last unmount's status
+' unmount() returns SUCCESS on a volume that is already unmounted, and E_NOT_MOUNTED exactly when
+' no worker is running, so the body reads the worker's cog just before it and expects SUCCESS
+' when a worker runs and E_NOT_MOUNTED when none does. stop() halts the worker and returns the
+' status of its own final unmount; it is expected to return SUCCESS, and also E_NOT_MOUNTED when
+' no worker ran. Both results are scored.
+'
+' @local status - unmount()'s, then stop()'s status
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 
     runTests()
     teardown()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()
-    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
-    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
@@ -511,6 +579,7 @@ PRI runTests() | status
         return
 
     deleteGroup()
+    workingDirGroup()
     renameGroup()
     moveGroup()
     nameGroup()
@@ -518,8 +587,8 @@ PRI runTests() | status
 
 PRI oracleReady() : bReady | mask, cardMask, status, vbr
 ' The oracle's known answers, printed as one instrument verdict, then its reading of the card's
-' geometry and of the card's own records. A card with one FAT or no valid FSInfo sector is
-' accepted: every test after this one is then NOT RUN.
+' geometry and of the card's own records. A volume with one FAT or no valid FSInfo sector is not
+' one the suite supports: every test after this one is then NOT RUN, and the declared run fails.
 '
 ' @returns bReady - TRUE when the self-check holds, the geometry loaded and the card's records agree
 ' @local mask - selfCheck()'s failing check groups
@@ -2058,6 +2127,155 @@ PRI deleteGroup()
     delPairDir()
     delLfnFails()
     delEmptinessRead()
+
+PRI workingDirGroup()
+' deleteFile() and rename() by a name relative to the working directory, which is not the root.
+' A delete takes its name from the current directory and a rename never moves an entry out of its
+' directory, so each test enters a subdirectory and leaves a file of the same name in the root, a
+' decoy a call that looked in the wrong directory would take.
+
+    utils.startTestGroup(@"deleteFile() and rename() in a working directory that is not the root")
+    wdDeleteEmptyRoot()
+    wdDeleteEmpty()
+    wdDeleteData()
+    wdRename()
+
+PRI wdDeleteEmptyRoot() | bOk, status
+' An empty file in the root (first cluster 0, size 0), deleted by name from the root.
+'
+' @local bOk - The fixture is as planned
+' @local status - deleteFile()'s status
+
+    ifnot open(@"deleteFile() on empty file succeeds")
+        return
+    bOk := makeFile(DIR_ROOT, @rootNames, 0)
+    if bOk
+        bOk := fClus == 0
+    if bOk
+        bOk := keepSlot(0, fSec, fOfs)
+    if bOk
+        bOk := snapStart(M_ALL, FALSE)
+    if fixture(bOk, 5)
+        status := sd.deleteFile(nameAsText(@rootNames))
+        utils.evaluateSubValue(status, @"deleteFile() of the empty file", sd.SUCCESS)
+        utils.evaluateSubBool(slotIs(0, E5_MARK), @"its entry reads $E5, bytes 1 to 31 as they were (raw)", TRUE)
+        utils.evaluateSubValue(findIn(DIR_ROOT, @rootNames), @"the root holds no live entry of the name (raw)", sd.E_FILE_NOT_FOUND)
+        utils.evaluateSubValue(fsiNow(), @"FSInfo's free count after sync() is as it was: the file held no cluster (raw)", fsiBefore)
+        allowSlot(0)
+        utils.evaluateSubBool(snapOk(), @"no other sector changed, both FATs' sectors and FSInfo included (raw snapshot)", TRUE)
+        closeTest()
+
+PRI wdDeleteEmpty() | bOk, status
+' An empty file in A, a file of the same name in the root, and A the working directory.
+'
+' @local bOk - The fixture is as planned
+' @local status - deleteFile()'s status
+
+    ifnot open(@"Delete empty file in subdirectory")
+        return
+    bOk := newSub(DIR_A)
+    if bOk
+        bOk := makeFile(DIR_ROOT, @rootNames, 0)
+    if bOk
+        bOk := keepSlot(1, fSec, fOfs)
+    if bOk
+        bOk := makeFile(DIR_A, @rootNames, 0)
+    if bOk
+        bOk := fClus == 0
+    if bOk
+        bOk := keepSlot(0, fSec, fOfs)
+    if bOk
+        bOk := sd.changeDirectory(dirPath(DIR_A)) == sd.SUCCESS
+    if bOk
+        bOk := snapStart(M_ALL, FALSE)
+    if fixture(bOk, 6)
+        status := sd.deleteFile(nameAsText(@rootNames))
+        utils.evaluateSubValue(status, @"deleteFile() of the name, with A the working directory", sd.SUCCESS)
+        utils.evaluateSubBool(slotIs(0, E5_MARK), @"A's entry reads $E5, bytes 1 to 31 as they were (raw)", TRUE)
+        utils.evaluateSubBool(slotIs(1, -1), @"the root's entry of the same name is as it was (raw)", TRUE)
+        utils.evaluateSubValue(findIn(DIR_A, @rootNames), @"A holds no live entry of the name (raw)", sd.E_FILE_NOT_FOUND)
+        utils.evaluateSubValue(fsiNow(), @"FSInfo's free count after sync() is as it was: the file held no cluster (raw)", fsiBefore)
+        allowSlot(0)
+        utils.evaluateSubBool(snapOk(), @"no other sector changed (raw snapshot)", TRUE)
+        closeTest()
+    dropSub(DIR_A)
+
+PRI wdDeleteData() | bOk, status
+' A file of one cluster in A, a file of the same name in the root, and A the working directory.
+'
+' @local bOk - The fixture is as planned
+' @local status - deleteFile()'s status
+
+    ifnot open(@"Delete file with data in subdirectory")
+        return
+    bOk := newSub(DIR_A)
+    if bOk
+        bOk := makeFile(DIR_ROOT, @rootNames, 0)
+    if bOk
+        bOk := keepSlot(1, fSec, fOfs)
+    if bOk
+        bOk := makeFile(DIR_A, @rootNames, 600 <# clusBytes)
+    if bOk
+        bOk := keepSlot(0, fSec, fOfs)
+    if bOk
+        bOk := keepChain(fClus, 1)
+    if bOk
+        bOk := sd.changeDirectory(dirPath(DIR_A)) == sd.SUCCESS
+    if bOk
+        bOk := snapStart(M_ALL, TRUE)
+    if fixture(bOk, 7)
+        status := sd.deleteFile(nameAsText(@rootNames))
+        utils.evaluateSubValue(status, @"deleteFile() of the name, with A the working directory", sd.SUCCESS)
+        utils.evaluateSubBool(slotIs(0, E5_MARK), @"A's entry reads $E5, bytes 1 to 31 as they were (raw)", TRUE)
+        utils.evaluateSubBool(slotIs(1, -1), @"the root's entry of the same name is as it was (raw)", TRUE)
+        utils.evaluateSubValue(findIn(DIR_A, @rootNames), @"A holds no live entry of the name (raw)", sd.E_FILE_NOT_FOUND)
+        utils.evaluateSubBool(chainFree(), @"the cluster reads free in FAT1 and FAT2, its reserved high bits kept (raw)", TRUE)
+        utils.evaluateSubValue(fsiNow(), @"FSInfo's free count after sync() (raw)", fsiBefore + 1)
+        allowSlot(0)
+        allowChain()
+        allow(fsiSec)
+        utils.evaluateSubBool(snapOk(), @"no other sector changed (raw snapshot)", TRUE)
+        closeTest()
+    dropSub(DIR_A)
+
+PRI wdRename() | bOk, status, sector, ofs
+' An empty file in A, a file of the same name in the root, and A the working directory.
+'
+' @local bOk - The fixture is as planned
+' @local status - rename()'s status, then the lookup's
+' @local sector - The new name's entry
+' @local ofs - Its offset
+
+    ifnot open(@"Create empty file then rename in subdir")
+        return
+    bOk := newSub(DIR_A)
+    if bOk
+        bOk := makeFile(DIR_ROOT, @rootNames, 0)
+    if bOk
+        bOk := keepSlot(1, fSec, fOfs)
+    if bOk
+        bOk := makeFile(DIR_A, @rootNames, 0)
+    if bOk
+        bOk := keepSlot(0, fSec, fOfs)
+    if bOk
+        bOk := keepSector(fSec)
+    if bOk
+        bOk := sd.changeDirectory(dirPath(DIR_A)) == sd.SUCCESS
+    if bOk
+        bOk := snapStart(M_ALL, FALSE)
+    if fixture(bOk, 7)
+        status := sd.rename(nameAsText(@rootNames), @"FOWDRN.TXT")
+        utils.evaluateSubValue(status, @"rename() of the name to FOWDRN.TXT, with A the working directory", sd.SUCCESS)
+        utils.evaluateSubBool(slotNamed(0, @nmWdRn, BYTE[@keepEnt][DE_ATTR] | ATTR_ARC), @"A's slot holds FOWDRN TXT, its attribute byte with the archive bit and nothing else added, bytes 12 to 31 as they were (raw)", TRUE)
+        utils.evaluateSubBool(sectorRest(), @"every other slot of the sector is as it was (raw)", TRUE)
+        status, sector, ofs := map.findEntry83(dirClus[DIR_A], @nmWdRn)
+        utils.evaluateSubBool(status == sd.SUCCESS AND sector == keepSec[0] AND ofs == keepOfs[0], @"A holds one live entry of the new name, in the same slot (raw)", TRUE)
+        utils.evaluateSubValue(findIn(DIR_A, @rootNames), @"and none of the old name (raw)", sd.E_FILE_NOT_FOUND)
+        utils.evaluateSubBool(slotIs(1, -1), @"the root's entry of the old name is as it was (raw)", TRUE)
+        allowSlot(0)
+        utils.evaluateSubBool(snapOk(), @"no other sector changed (raw snapshot)", TRUE)
+        closeTest()
+    dropSub(DIR_A)
 
 PRI delCore() | bOk, status
 ' A file of two clusters is given a two-piece long name raw (the pieces in slots 2 and 3, the short

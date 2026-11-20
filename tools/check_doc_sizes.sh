@@ -33,7 +33,8 @@
 #   - The punch list, a working register. Over the limit: run the punch-list-maintenance sweep.
 #   - The run notes and the hypothesis ledger, records. They are moved aside whole at every front
 #     close and start fresh, so their limits are what a fresh file carries: a header, plus (for the
-#     ledger) only the open hypotheses. Over the limit after the move-aside means the fresh file
+#     ledger) only the hypothesis lines whose governing status is open, each with its evidence
+#     lines. Over the limit after the move-aside means the fresh file
 #     carried history it should have left in the archive.
 #
 # ⭐ THE DOCTRINE OVERLAY'S LIMIT IS DERIVED, NOT SET. Central's WORKING-DOCTRINE.md asks every
@@ -127,7 +128,7 @@ check_row "doctrine evidence"          "$ROOT/.claude/doctrine-evidence.md"     
 check_row "CLAUDE.md"                  "$ROOT/CLAUDE.md"                                           30000   || fails=$((fails+1))  # [24_262] +24%: loaded every turn
 check_row "MEMORY.md"                  "$MEMORY_INDEX"                                             8000 60 || fails=$((fails+1))  # [5_199, 40 lines] +54% / +50%: loaded every session
 check_row "release status"             "$ROOT/DOCs/Plans/RELEASE-STATUS.md"                        10000   || fails=$((fails+1))  # [7_545] +33%: read at every resume
-check_row "handoff overlay"            "$ROOT/.claude/skills/dual-agent-handoff/project-overlay.md" 50000  || fails=$((fails+1))  # [41_529] +20%: read on skill load
+check_row "handoff overlay"            "$ROOT/.claude/skills/dual-agent-handoff/project-overlay.md" 52700  || fails=$((fails+1))  # [41_529] +20%: read on skill load; raised 2026-11-20 from 50000 to the condensed file (50_156) +5%: it took in the step rules routed from the doctrine overlay, so the total read per session fell
 check_row "skill-conventions"          "$ROOT/.claude/skill-conventions.md"                        32000   || fails=$((fails+1))  # [26_394] +21%: read on skill load
 check_row "punch list"                 "$ROOT/DOCs/Plans/PUNCH-LIST.md"                            650000  || fails=$((fails+1))  # [555_130] +17%: open and parked entries only
 check_row "run notes (fresh)"          "$ROOT/DOCs/Plans/SOCKET-SHMOO-RUN-NOTES.md"                4000    || fails=$((fails+1))  # [988] header only after a move-aside

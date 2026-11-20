@@ -1690,6 +1690,22 @@ traffic, or whether the card's life is shortened; neither has been measured for 
 shipping a product that uses high speed, run a sustained workload on the cards you will ship (see
 `SD-CARD-PERFORMANCE.md`, Key Observations).
 
+> **DRAFT of the 1.8 high-speed envelope and thermal note (charter §7.5 step 10; replace this block, and the
+> paragraph above if it disagrees, from the sealed build's transcripts).**
+> - **Opt-in.** The driver never chooses high speed. Call `attemptHighSpeed()`, or `setHighSpeedNegotiation(HS_ALWAYS)`
+>   before `mount()`.
+> - **What was proven.** The verified switch, the speed suite, and the full regression sweep a second time with
+>   `HS_ALWAYS` set on the certification cards that negotiate. *[Fill in from step 9: the cards it held on.]*
+> - **What it gains.** *[Fill in from step 9's generated performance tables: the measured gain per card.]*
+> - **What it costs.** A card at 50 MHz does more work per second, which is a thermal cost to your whole system. The
+>   P2 cannot read a card's temperature, so none was measured. *[Add only what the sustained-load runs of step 7
+>   show.]*
+> - **What is not known.** Whether a card holds the high clock as it warms, and whether its life is shortened.
+>   *[Wording of the aging disposition waits on Stephen's decision D9: disclose with the opt-in documentation, or
+>   study.]*
+> - **Clocks.** Formal support is any system clock that supports the 25 MHz SPI rate, up to 320 MHz; internal testing
+>   went to 340 MHz.
+
 ### SD_INCLUDE_DEBUG - Diagnostic Methods
 
 For driver development, debugging, and regression testing. Includes CRC diagnostic getters, internal state inspection, and display utilities.

@@ -111,7 +111,24 @@
 
 CON
 
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
      _CLKFREQ        = 320_000_000
+#endif
 
      ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
      ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
@@ -137,10 +154,10 @@ CON
      SD_MISO = 18
      SD_SCK  = 21
 #else
-     SD_CS   = 60
-     SD_MOSI = 59
-     SD_MISO = 58
-     SD_SCK  = 61
+     SD_CS   = mon.SD_CS
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
 #endif
 
      SUITE_STACK_LONGS = 1024
@@ -196,11 +213,15 @@ CON
 ' Raw sector access for the oracle, the card registers for the card's identity, the debug getters
 ' (volumeFlagsAtMount() among them), the test hooks the fixtures use, and the worker-stack check
 ' every driver suite builds
+#ifndef RT_FLAGS_FROM_BUILD
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_DEBUG
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
+#endif
+#ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
 
 OBJ
     sd    : "micro_sd_fat32_fs"
@@ -208,6 +229,29 @@ OBJ
     map   : "isp_rt_filemap"                    ' the raw-read oracle
     cards : "isp_rt_cards"                      ' the card's name, from its CID
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
+  ' suite opens, a NOT RUN one included, each keeping its number on every card: the label
+  ' normalizer before a mount (1 to 3), the worker's cog (4), the oracle's self-check (5), the
+  ' unmounted volume (6), thirteen FSInfo tests (7 to 19), sixteen label tests (20 to 35), six
+  ' failing-step tests (36 to 41), the root-growth group with its clean-up (42 to 49), four
+  ' FAT[1] tests (50 to 53), two clean-up tests (54, 55) and the closing test (56).
+  ' EXPECT_FIXED_CHECKS is the sub-checks of every test, none being listed: 334. The NOT RUN
+  ' stubs here (no FSInfo sector, no backup boot sector, no BS_BootSig $29 label field, a root the
+  ' fixture cannot fill and give back) all describe the volume's content, which the formatter
+  ' writes and the procedure controls, so none is accepted: an unprepared card fails the run
+  ' loudly. No cluster-size stub is in this suite. No build arm changes either number. The
+  ' numbers are a count of the source, to be confirmed by the first transcript of a run.
+  EXPECT_TESTS         = 56
+  EXPECT_FIXED_CHECKS  = 334
+
+DAT { suite declaration }
+
+' The test numbers whose run depends on the card in the socket: none
+                ALIGNL
+cardDependentTests LONG 0
 
 DAT { suite cog }
 
@@ -368,28 +412,40 @@ PUB go() | suiteCog
 '' END_SESSION; it touches no SD hardware.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status
+PRI runSuiteBody() | status, bWorkerRuns
 ' Runs on cog 1. The card is put back as captured on every exit path from runTests(), in raw
 ' mode, then mounted to show it as found; that session ends here. The done flag is set here so an
 ' early return from runTests() still reaches it.
 '
-' @local status - The last unmount's status
+' unmount() is E_NOT_MOUNTED exactly when no worker is running (a mount refused before a worker
+' started leaves none), so the body reads the worker's cog just before it. stop() is expected to
+' return SUCCESS, and also E_NOT_MOUNTED when no worker ran.
+'
+' @local status - The last unmount's status, then stop()'s
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 
     runTests()
     teardown()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()
-    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
-    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
@@ -1244,7 +1300,7 @@ PRI backupCase() | bPre, status
     if bkSec <> -1
         readSec(bkSec, @bkBefore)
     ifnot bkWritable()
-        notRun(@"setVolumeLabel() keeps the backup boot sector's label in step", @"the volume has no backup boot sector ending in $AA55 with BS_BootSig $29")
+        utils.skipTest(@"setVolumeLabel() keeps the backup boot sector's label in step", @"the volume has no backup boot sector ending in $AA55 with BS_BootSig $29", FALSE)
         return
     bPre := labelPre(lblSec)
     status := sd.setVolumeLabel(@"BKUPLABEL")
@@ -1273,7 +1329,7 @@ PRI sourcesCase() | bPlant1, bMount1, bLabel1, bPlant2, bMount2, bLabel2, bBack
 
     readSec(vbrSec, @bootBefore)
     ifnot bootWritable()
-        notRun(@"The next mount reads the label from the root's label entry, and from the boot sector's label field when the root has none", @"the boot sector carries no label field: BS_BootSig is not $29")
+        utils.skipTest(@"The next mount reads the label from the root's label entry, and from the boot sector's label field when the root has none", @"the boot sector carries no label field: BS_BootSig is not $29", FALSE)
         return
     bytemove(@wrBuf, @bootBefore, SECTOR_BYTES)
     bytemove(@wrBuf + BS_VOL_LABEL, @bootFieldText, NAME_BYTES)
@@ -1508,7 +1564,7 @@ PRI bkFsiCase() | bPlant, bMount, bPre, status, bFsi, bBoot, bBk, bSnap, bBack, 
 ' @local oldSig - FSInfo's byte at BS_BootSig's offset as found
 
     ifnot bCapFsi
-        notRun(@"A BPB_BkBootSec that names the FSInfo sector is no backup: setVolumeLabel() leaves that sector alone", @"the volume names no FSInfo sector of its reserved area")
+        utils.skipTest(@"A BPB_BkBootSec that names the FSInfo sector is no backup: setVolumeLabel() leaves that sector alone", @"the volume names no FSInfo sector of its reserved area", FALSE)
         return
     bPlant := toRawClean()
     if bPlant                                               ' its own if: Spin2's AND evaluates both sides, so the boot word would be written after a failed toRawClean()
@@ -1570,7 +1626,7 @@ PRI bkBoundsCase() | caseIdx, value, bPlant[2], bPre[2], status[2], bBk[2], bBoo
 ' @local bBack - BPB_BkBootSec put back and the volume mounted again
 
     if bkSec == -1
-        notRun(@"A BPB_BkBootSec of 0 or of the reserved sector count names no backup: setVolumeLabel() leaves the backup boot record and FAT1's first sector as they were", @"the volume has no backup boot record to watch")
+        utils.skipTest(@"A BPB_BkBootSec of 0 or of the reserved sector count names no backup: setVolumeLabel() leaves the backup boot record and FAT1's first sector as they were", @"the volume has no backup boot record to watch", FALSE)
         return
     repeat caseIdx from 0 to 1
         value := (caseIdx == 0) ? 0 : reserved
@@ -1616,7 +1672,7 @@ PRI bkNoSigCase() | bPlant, bPre, status, bBk, bBoot, bSnap, bBack
     if bkSec <> -1
         readSec(bkSec, @bkBefore)
     ifnot bkWritable()
-        notRun(@"A backup boot sector that does not end in $AA55 is no boot record: setVolumeLabel() returns SUCCESS and leaves it as it was", @"the volume has no backup boot sector ending in $AA55 with BS_BootSig $29")
+        utils.skipTest(@"A backup boot sector that does not end in $AA55 is no boot record: setVolumeLabel() returns SUCCESS and leaves it as it was", @"the volume has no backup boot sector ending in $AA55 with BS_BootSig $29", FALSE)
         return
     bytemove(@holdBuf, @bkBefore, SECTOR_BYTES)
     bytemove(@wrBuf, @bkBefore, SECTOR_BYTES)
@@ -1867,17 +1923,17 @@ PRI failureGroup()
     failCase(@"A boot sector read that fails after the label entry was written returns E_CRC_ERROR: the entry holds the new label, the boot sectors and volumeLabel() the old", vbrSec, sd.TF_READ | sd.TF_STICKY, @"BOOTREAD", 2, sd.E_CRC_ERROR)
     readSec(vbrSec, @bootBefore)
     ifnot bootWritable()
-        notRun(@"A boot sector write that is refused after the label entry was written returns E_WRITE_REJECTED: the entry holds the new label, the boot sectors and volumeLabel() the old", @"the boot sector carries no label field: BS_BootSig is not $29, so it is never written")
+        utils.skipTest(@"A boot sector write that is refused after the label entry was written returns E_WRITE_REJECTED: the entry holds the new label, the boot sectors and volumeLabel() the old", @"the boot sector carries no label field: BS_BootSig is not $29, so it is never written", FALSE)
     else
         failCase(@"A boot sector write that is refused after the label entry was written returns E_WRITE_REJECTED: the entry holds the new label, the boot sectors and volumeLabel() the old", vbrSec, sd.TF_WRITE, @"BOOTWRITE", 3, sd.E_WRITE_REJECTED)
     if bkSec == -1
-        notRun(@"A backup boot sector read that fails returns E_CRC_ERROR: the entry and the boot sector hold the new label, the backup and volumeLabel() the old", @"the volume has no backup boot record")
+        utils.skipTest(@"A backup boot sector read that fails returns E_CRC_ERROR: the entry and the boot sector hold the new label, the backup and volumeLabel() the old", @"the volume has no backup boot record", FALSE)
     else
         failCase(@"A backup boot sector read that fails returns E_CRC_ERROR: the entry and the boot sector hold the new label, the backup and volumeLabel() the old", bkSec, sd.TF_READ | sd.TF_STICKY, @"BKUPREAD", 4, sd.E_CRC_ERROR)
     if bkSec <> -1
         readSec(bkSec, @bkBefore)
     ifnot bkWritable()
-        notRun(@"A backup boot sector write that is refused returns E_WRITE_REJECTED: the entry and the boot sector hold the new label, the backup and volumeLabel() the old", @"the volume has no backup boot sector ending in $AA55 with BS_BootSig $29")
+        utils.skipTest(@"A backup boot sector write that is refused returns E_WRITE_REJECTED: the entry and the boot sector hold the new label, the backup and volumeLabel() the old", @"the volume has no backup boot sector ending in $AA55 with BS_BootSig $29", FALSE)
     else
         failCase(@"A backup boot sector write that is refused returns E_WRITE_REJECTED: the entry and the boot sector hold the new label, the backup and volumeLabel() the old", bkSec, sd.TF_WRITE, @"BKUPWRITE", 5, sd.E_WRITE_REJECTED)
 
@@ -1986,13 +2042,14 @@ PRI growthNotRun(pWhy)
 '
 ' @param pWhy - Why
 
-    notRun(@"setVolumeLabel() takes the root's last free slot without growing it", pWhy)
-    notRun(@"On a full root at its size limit setVolumeLabel() returns E_DIR_FULL and writes nothing", pWhy)
-    notRun(@"On a full root with no free cluster setVolumeLabel() returns E_DISK_FULL and writes nothing", pWhy)
-    notRun(@"On a full root with no label entry setVolumeLabel() grows the root by one zeroed cluster, the first free one after its last, and puts the entry in its first slot (raw)", pWhy)
-    notRun(@"The next mount finds the label entry in the cluster the root grew by, and setVolumeLabel() rewrites it there (raw)", pWhy)
-    notRun(@"A refused write of the label entry after the root grew returns E_WRITE_REJECTED and leaves the root one zeroed cluster longer, with a valid chain (raw)", pWhy)
-    notRun(@"A refused write of the boot sector after the root grew returns E_WRITE_REJECTED: the root one cluster longer, its entry holding the new label, the boot sector and volumeLabel() the old (raw)", pWhy)
+    utils.skipTest(@"setVolumeLabel() takes the root's last free slot without growing it", pWhy, FALSE)
+    utils.skipTest(@"On a full root at its size limit setVolumeLabel() returns E_DIR_FULL and writes nothing", pWhy, FALSE)
+    utils.skipTest(@"On a full root with no free cluster setVolumeLabel() returns E_DISK_FULL and writes nothing", pWhy, FALSE)
+    utils.skipTest(@"On a full root with no label entry setVolumeLabel() grows the root by one zeroed cluster, the first free one after its last, and puts the entry in its first slot (raw)", pWhy, FALSE)
+    utils.skipTest(@"The next mount finds the label entry in the cluster the root grew by, and setVolumeLabel() rewrites it there (raw)", pWhy, FALSE)
+    utils.skipTest(@"A refused write of the label entry after the root grew returns E_WRITE_REJECTED and leaves the root one zeroed cluster longer, with a valid chain (raw)", pWhy, FALSE)
+    utils.skipTest(@"A refused write of the boot sector after the root grew returns E_WRITE_REJECTED: the root one cluster longer, its entry holding the new label, the boot sector and volumeLabel() the old (raw)", pWhy, FALSE)
+    utils.skipTest(@"CLEAN-UP: the root is put back as it was before the fill: its slots written back, its chain its length as found with its last cell as found in both FATs, its sectors as found, and FSInfo's count as before (raw)", pWhy, FALSE)
 
 PRI lastSlotCase() | bPre, start, labelStatus, walkStatus, bEntry, len, bChain, bBoot, bBk, bSnap
 ' The one free slot the fill left is taken by the label entry, and the root does not grow. The
@@ -2011,7 +2068,7 @@ PRI lastSlotCase() | bPre, start, labelStatus, walkStatus, bEntry, len, bChain, 
 ' @local bSnap - The snapshot's verdict
 
     if lastFreeSec == -1
-        notRun(@"setVolumeLabel() takes the root's last free slot without growing it", @"the root had no free slot as found")
+        utils.skipTest(@"setVolumeLabel() takes the root's last free slot without growing it", @"the root had no free slot as found", FALSE)
         lastWrites := 1 + (bootWritable() ? 1 : 0) + (bkWritable() ? 1 : 0)
         return
     bPre := labelPre(lastFreeSec)
@@ -2266,7 +2323,7 @@ PRI bootFailCase() | newClus, bPre, status, len, lastClus, bChain, bEntry, bBoot
 
     readSec(vbrSec, @bootBefore)
     ifnot bootWritable()
-        notRun(@"A refused write of the boot sector after the root grew returns E_WRITE_REJECTED: the root one cluster longer, its entry holding the new label, the boot sector and volumeLabel() the old (raw)", @"the boot sector carries no label field: BS_BootSig is not $29, so it is never written")
+        utils.skipTest(@"A refused write of the boot sector after the root grew returns E_WRITE_REJECTED: the root one cluster longer, its entry holding the new label, the boot sector and volumeLabel() the old (raw)", @"the boot sector carries no label field: BS_BootSig is not $29, so it is never written", FALSE)
         return
     newClus := predictGrowth()
     bytemove(@prevLabel, sd.volumeLabel(), NAME_BYTES + 1)
@@ -3416,15 +3473,6 @@ PRI setCur(pLabel)
 
     bytemove(@curLabel, pLabel, NAME_BYTES)
     curLabel[NAME_BYTES] := 0
-
-PRI notRun(pTitle, pWhy)
-' A test this card cannot run.
-'
-' @param pTitle - The test's title
-' @param pWhy - What the card lacks
-
-    utils.startTest(pTitle)
-    utils.recordNotRun(pWhy)
 
 con { license }
 

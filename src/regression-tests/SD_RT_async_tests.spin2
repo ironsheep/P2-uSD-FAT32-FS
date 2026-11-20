@@ -14,7 +14,24 @@
 
 CON
 
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
      _CLKFREQ        = 320_000_000
+#endif
 
      ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
      ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
@@ -42,10 +59,10 @@ CON
      SD_MISO = 18
      SD_SCK  = 21
 #else
-     SD_CS   = 60
-     SD_MOSI = 59
-     SD_MISO = 58
-     SD_SCK  = 61
+     SD_CS   = mon.SD_CS                        ' the Edge socket's pins belong to the bus monitor
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
 #endif
      ' Async test configuration
      STACK_SIZE      = 128           ' Stack size for helper cog (longs)
@@ -94,13 +111,17 @@ CON
      OWNER_BASE_LEN     = 11                    ' owner i's file is OWNER_BASE_LEN + 12 * i bytes of OWNER_FILL + i
      OWNER_FILL         = $61
      REFUSE_BYTES       = 8192                  ' T27: the async read's count, sixteen sectors so its service lasts
-     REFUSE_SEED        = $37                   ' T27: the pattern's first byte
+     REFUSE_SEED        = $37                   ' T27: the position in this run's nonce pattern (isp_rt_utilities fillBufferWithNonce()) of the file's first byte
 
 ' Enable all features including async
+#ifndef RT_FLAGS_FROM_BUILD
 #pragma exportdef SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
 #pragma exportdef SD_INCLUDE_ASYNC
+#endif
+#ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
 
 OBJ
     sd    : "micro_sd_fat32_fs"
@@ -190,6 +211,42 @@ reused_collect  LONG    0
 reused_read     LONG    0
 
 
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the suite
+  ' opens, a NOT RUN one included: each keeps its number on every card and in every build.
+  ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests, which run the
+  ' same checks on every card. A test added to or removed from the suite, or a check added to or
+  ' removed from one of those tests, changes the run's count and fails the run until the number
+  ' here is counted again. The numbers are a count of this source, confirmed by the first
+  ' transcript of a run on a card that runs everything. The user build (-D RT_USER_BUILD) has no
+  ' worker queue block to read, so the five tests of the per-cog async group that read it (16 to
+  ' 19 and 22) are NOT RUN in it and are listed there, and the fixed checks are the other tests'.
+  EXPECT_TESTS         = 23
+#ifdef RT_USER_BUILD
+  EXPECT_FIXED_CHECKS  = 71
+#else
+  EXPECT_FIXED_CHECKS  = 105
+#endif
+
+DAT { suite declaration }
+
+#ifdef RT_USER_BUILD
+' The tests whose run depends on the build, by number. Each is marked NOT RUN, and is held to its own
+' declared check count should it run:
+'   16  A cog's request is queued at most once (8 checks)
+'   17  An async owner is refused at once in every phase (12 checks)
+'   18  Calls refused while an async read is outstanding leave its result (6 checks)
+'   19  Several cogs each with an async read outstanding (5 checks)
+'   22  isComplete() once the worker has stopped (3 checks)
+                ALIGNL
+cardDependentTests LONG 16, 17, 18, 19, 22, 0
+#else
+' The test numbers whose run depends on the card in the socket, ascending, zero-ended: none
+                ALIGNL
+cardDependentTests LONG 0
+#endif
+
 CON { suite cog }
 
   ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
@@ -220,12 +277,17 @@ PUB go() | suiteCog
 '' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
 '' Emitted from the body it would end the harness capture before the stack was read.
 
-    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     utils.prepWorkerStacks(@helper_stack, 1, STACK_SIZE)
     prepActorStacks()
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
 
     utils.reportWorkerStacks(@helper_stack, 1, STACK_SIZE)
     utils.reportWorkerStacks(@act_stacks, ACTOR_COUNT, ACTOR_STACK_LONGS)
@@ -233,17 +295,30 @@ PUB go() | suiteCog
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status
+PRI runSuiteBody() | status, bWorkerRuns
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
+'
+' It is also the one place the driver session ends, so an early return from runTests() still
+' unmounts and stops. unmount() returns SUCCESS on a volume that is already unmounted, and
+' E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's cog just
+' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop() halts
+' the worker and returns the status of its own final unmount, which is only a real unmount when a
+' volume is still mounted; it is expected to return SUCCESS, and also E_NOT_MOUNTED when no worker
+' ran. Both results are scored.
+'
+' @local status - unmount()'s, then stop()'s status
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 
     runTests()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
-    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)    ' E_NOT_MOUNTED here is a failure: the worker was already stopped
-    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
@@ -1176,16 +1251,20 @@ PRI runOwnSlotTests() : bOk
 
     ifnot utils.requireSetup(writeOwnerFiles(), @"SETUP: create AOWN0.TXT .. AOWN2.TXT and AREF.BIN")
         return false
-    t02_AtMostOnce()
+    ifnot noQueue(@"A cog's request is queued at most once: its second start and a blocking call are refused at once")
+        t02_AtMostOnce()
     ifnot endOwnSlotTest()
         return false
-    t03_BusyInEveryPhase()
+    ifnot noQueue(@"An async owner is refused at once while its operation is queued, served or uncollected; other cogs are not")
+        t03_BusyInEveryPhase()
     ifnot endOwnSlotTest()
         return false
-    t27_RefusalsKeepResult()
+    ifnot noQueue(@"Calls refused while an async read is outstanding leave its result: getResult() returns the full count")
+        t27_RefusalsKeepResult()
     ifnot endOwnSlotTest()
         return false
-    t08_SeveralOwners()
+    ifnot noQueue(@"Several cogs each with an async read outstanding: each collects its own count and bytes, and another cog is served")
+        t08_SeveralOwners()
     ifnot endOwnSlotTest()
         return false
     t05_UncollectedResult()
@@ -1194,7 +1273,8 @@ PRI runOwnSlotTests() : bOk
     t14_StopWithOwnAsync()
     ifnot endOwnSlotTest()
         return false
-    t16_IsCompleteDeadWorker()
+    ifnot noQueue(@"isComplete() reads TRUE within 2 ms once the worker has stopped, and getResult() returns E_NOT_MOUNTED")
+        t16_IsCompleteDeadWorker()
     bOk := endOwnSlotTest()
     sd.deleteFile(@ownerFile0)
     sd.deleteFile(@ownerFile1)
@@ -1357,7 +1437,7 @@ PRI t27_RefusalsKeepResult() | openHandle, bAllBusy, idx
     utils.evaluateSubBool(refuse_served, @"STAGING: the refused calls were made while the read was being served", true)
     utils.evaluateSubBool(bAllBusy, @"readHandle(), fileSizeHandle() and readSectorsRaw() refused E_ASYNC_BUSY in each phase", true)
     utils.evaluateSubValue(act_aux[1], @"A's getResult()", REFUSE_BYTES)
-    utils.evaluateSubBool(utils.verifyBufferPattern(@refuse_buf, REFUSE_BYTES, REFUSE_SEED), @"the read's bytes are the file's", true)
+    utils.evaluateSubBool(utils.verifyBufferNonce(@refuse_buf, REFUSE_BYTES, REFUSE_SEED), @"the read's bytes are the file's", true)
     utils.evaluateSubBool(utils.checkGuard(@refuse_buf_guard, @"refuse_buf guard"), @"the read stayed inside its buffer", true)
     utils.showSubTestResults()
 
@@ -1504,7 +1584,7 @@ PRI writeOwnerFiles() : bOk | idx, pPath, len, createdHandle
             bOk := false
         if sd.closeFileHandle(createdHandle) <> sd.SUCCESS
             bOk := false
-    utils.fillBufferWithPattern(@refuse_buf, REFUSE_BYTES, REFUSE_SEED)
+    utils.fillBufferWithNonce(@refuse_buf, REFUSE_BYTES, REFUSE_SEED)
     sd.deleteFile(@refuseFile)
     createdHandle := sd.createFileNew(@refuseFile)
     if createdHandle < 0
@@ -1531,7 +1611,7 @@ PRI actorRefusals(idx) : startResult | handle, pBuf, readCount, me, pq, t0, bInF
     pBuf := act_p1[idx]
     readCount := act_p2[idx]
     me := cogid()
-    pq := sd.workerQueue()
+    pq := queueBlock()
     startResult := sd.startReadHandle(handle, pBuf, readCount)
     refuseThree(handle, 0)
     t0 := getct()
@@ -1710,10 +1790,38 @@ PRI waitQueued(cog, ms) : bOk | t0
             return false
     bOk := true
 
+PRI queueBlock() : pQueue
+' The hub address of the driver's arrival-queue block, or 0 in a build with -D RT_USER_BUILD, which has no
+' SD_INCLUDE_STACK_CHECK and so no workerQueue(). The tests that read the block are marked NOT RUN there
+' (noQueue()), so the 0 is never read.
+'
+' @returns pQueue - The block's address, or 0
+
+    pQueue := 0
+#ifndef RT_USER_BUILD
+    pQueue := sd.workerQueue()
+#endif
+
+PRI noQueue(pTitle) : bSkipped
+' Open the test and mark it NOT RUN in a build with -D RT_USER_BUILD, which is the build a user ships and
+' has no SD_INCLUDE_STACK_CHECK. Without it the driver has no workerQueue(), the block of its arrival queue
+' that these tests read to know when a cog is queued or being served. In any other build nothing happens
+' and the test goes on to run.
+'
+' @param pTitle - The title the test opens itself with
+' @returns bSkipped - TRUE when the test was opened and marked NOT RUN
+
+    bSkipped := false
+#ifdef RT_USER_BUILD
+    utils.startTest(pTitle)
+    utils.recordNotRun(@"the build has no SD_INCLUDE_STACK_CHECK, so no worker queue block to read")
+    bSkipped := true
+#endif
+
 PRI waitServing(cog, cmd, ms) : bOk | t0, pq
 ' Wait until the worker is serving cog's command cmd, at most ms.
 
-    pq := sd.workerQueue()
+    pq := queueBlock()
     t0 := getct()
     repeat until LONG[pq][2] == cog and LONG[pq][3] == cmd
         if (getct() - t0) >= clkfreq / 1000 * ms

@@ -103,7 +103,7 @@ of identical size.
 | `-D WRONG_BASE` | Captures at base 40 (P40..P47), where nothing of ours lives. **The detection path must fail here.** A pass means every green result is vacuous. |
 | `-D G9_COUNTER` | **No capture.** A silicon edge counter on P52 reading P51, plus a control on P53 reading P50. A cross-check on a mechanism that is not the streamer. |
 | `-D HARNESS_CONTINUITY` | **No card seated, no capture, no card operation of any kind.** Drives each bus pin one at a time and asserts that exactly the mapped landing pad follows. See §3.6. |
-| `-D SYSCLK_200/250/300` | System clock axis; default is 320 MHz. |
+| `-D SD_TEST_CLK_200/250/300` | System clock axis; default is 320 MHz. 201, 251, 301 and 340 are accepted too: the one `SD_TEST_CLK_<MHz>` family every program takes its clock from. |
 | `-D FSPI_12M5/6M25/400K` | SPI-frequency axis at fixed system clock. **Structure only** — see §1.7. |
 | `-D ARM_CS2` / `-D ARM_CS3` | Arm on the 2nd / 3rd chip-select fall instead of the 1st. |
 | `-D NO_WARMUP` | Do not discard a first read after card init. |
@@ -312,7 +312,7 @@ this?*
 | nanoseconds | a propagation delay | the peripheral's silicon |
 | a fraction of the bit cell | a true phase | the interface |
 
-Hold the SPI frequency and vary the system clock (`-D SYSCLK_*`) to separate the first two. Hold
+Hold the SPI frequency and vary the system clock (`-D SD_TEST_CLK_*`) to separate the first two. Hold
 the system clock and vary the SPI frequency (`-D FSPI_*`) to separate the third.
 
 ---

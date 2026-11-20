@@ -101,7 +101,7 @@ which is why the decomposition is reported rather than a bucket.
 
 ## 4. ⭐ `hp=6` measured for the first time — as an interval cell
 
-`SYSCLK_300` / `hp=6` ran clean, and it is **unremarkable** — it sits exactly on the trend
+`SD_TEST_CLK_300` (the build was then named `SYSCLK_300`) / `hp=6` ran clean, and it is **unremarkable** — it sits exactly on the trend
 its neighbours set. That is the result: the cell is not a hole in the interval scaling laws.
 
 ⛔ **This does not close `hp=6` generally.** What was measured is the **interval cell**.

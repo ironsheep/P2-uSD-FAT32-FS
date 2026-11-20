@@ -109,8 +109,13 @@ def main():
     if not root:
         sys.stderr.write("not a git repository -- refusing to guess the tree\n")
         return 2
-    files = subprocess.run(["git", "-C", root, "ls-files", "*.spin2"],
-                           capture_output=True, text=True).stdout.split()
+    # The working tree is judged, not the index: a source not yet added (a new suite) must be
+    # checked before it is committed, and a path the index still names but the tree no longer
+    # holds (a removed or renamed file) is not a source.
+    listed = subprocess.run(["git", "-C", root, "ls-files", "--cached", "--others",
+                             "--exclude-standard", "*.spin2"],
+                            capture_output=True, text=True).stdout.split()
+    files = sorted({f for f in listed if os.path.isfile(os.path.join(root, f))})
     if not files:
         sys.stderr.write("git ls-files matched no .spin2 sources -- REFUSING.\n"
                          "A discovery failure is not an empty result.\n")

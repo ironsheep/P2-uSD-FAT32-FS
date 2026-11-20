@@ -1,0 +1,1375 @@
+{Spin2_v46}
+'' =================================================================================================
+''
+''   File....... SD_RT_hs_integrity_tests.spin2
+''   Purpose.... Data integrity in verified high-speed mode: raw single- and multi-block writes and
+''               reads, a file across clusters, four files at once, async I/O and three cogs at
+''               once, all at the high-speed clock, each proven at the default rate by raw reads
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... NOV 2026
+''   Updated.... 20 NOV 2026
+''
+'' =================================================================================================
+''
+'' THE JUDGE IS THE DEFAULT RATE. Data written at high speed is read back after the card has left
+'' high speed (setSPISpeed(25 MHz)), at the default rate, by readSectorRaw() and readSectorsRaw()
+'' and by the file-map oracle (isp_rt_filemap), which reads only through readSectorRaw(). Data read
+'' at high speed was placed at the default rate and raw-verified there first, and must come back
+'' exactly as those reads showed. The default-rate path shares no timing with high speed (another
+'' card mode, another rung, other pads and another sample mode), and the raw-sector, multi-block
+'' and CRC suites certify it at the same clock before this suite runs.
+''
+'' WHAT EVERY HIGH-SPEED TEST ASSERTS. It enters high speed with attemptHighSpeed(), the documented
+'' entry. Before and after its I/O, isHighSpeedActive() is TRUE and getSPIFrequency() is RT_HS_HZ,
+'' the hand value for the compiled clock. Across the I/O the read CRC mismatch, read CRC retry and
+'' write CRC re-send counts do not move: a recovered CRC event at high speed is a wire error, held
+'' to the zero the CRC suite holds the default rate to. After it the card leaves high speed, every
+'' byte is verified by the oracle, and nothing else changed: the first FAT sectors of both FATs, the
+'' root directory (and the subdirectory once it exists), FSInfo and the sectors either side of the
+'' scratch region, against an allow list of the test's own entries, the FAT sectors of its chains,
+'' FSInfo and the driver's volume-mark sectors.
+''
+'' WHICH CARDS. Test 2 reads the CID and asks the card table (isp_rt_cards), never the driver's own
+'' probe, whether the card switches to high speed. On a card the table says switches, every
+'' high-speed test runs and a failed negotiation fails it. On a card the table says does not, test
+'' 2 asserts the decline and tests 4 to 13 are NOT RUN. On a card the table does not hold, tests 2
+'' and 4 to 13 are NOT RUN. Tests 1, 3, 14 and 15 always run. The decision is made before anything
+'' is written; the first write is test 3's. A never-format card fails setup and is not written.
+''
+'' KNOWN ANSWER. Tests 3 and 14 open and close the window with the same four checks at the default
+'' rate: two test seeds differ at every byte; the comparator finds an exact fill and a flipped byte;
+'' a scratch sector written with seed s and then s' reads back s' and not s; the clock is the one
+'' the build asked for and the default rate is RT_DEFAULT_HZ. Each prints "instrument ok" or
+'' "instrument BROKEN: <first failing check>". A broken start fails setup and no high-speed write
+'' is made. Built with -D HSI_MUTATE, the media check expects the stale seed s and must print
+'' "instrument BROKEN: media known answer".
+''
+'' WHERE IT WRITES. The raw tests write a 256-sector scratch region from utils.scratchRegion(), in
+'' the volume's highest clusters, which FAT1 must show free before the first write; the file tests
+'' create their files in a fresh volume, allocated from the bottom. Every file and the directory
+'' this suite makes are deleted at the start if a run left them.
+''
+'' THE CLOCK. Built with at most one -D SD_TEST_CLK_<MHz> symbol (200, 201, 250, 251, 300, 301 or
+'' 340; none is 320). _CLKFREQ is set below from that symbol, because the compiler does not take it
+'' from an object constant, and isp_rt_utilities holds the hand values for the same symbol.
+''
+'' =================================================================================================
+
+CON
+
+    ' The system clock: one -D SD_TEST_CLK_<MHz> symbol at most, none for 320 MHz
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
+     _CLKFREQ        = 320_000_000
+#endif
+
+     ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols):
+     ' the observer (cog 0), the suite (cog 1) and the three helper cogs this suite starts (3, 4
+     ' and 5). The driver's worker (cog 2) is never in the mask. Cog map: isp_rt_utilities COG_*.
+     DEBUG_COGS      = %0011_1011
+
+     ' The debug channels this suite compiles: the one set every suite and isp_rt_utilities
+     ' share, chosen by -D VERBOSE_DIAG (see RT_DEBUG_MASK there).
+     DEBUG_MASK      = utils.RT_DEBUG_MASK
+
+     ' The debugger's receive pin, and the pin it holds the clock frequency on between debug
+     ' interrupts. The default (P63) is the bus monitor's SCK lane, so it moves to P54. P54 must
+     ' be free on the board: P55-P63 observe the SD bus, so P54 is the highest pin outside its
+     ' reach. Nothing in this suite configures or drives it.
+     DEBUG_PIN_RX    = 54
+     DEBUG_BAUD      = 2_000_000
+
+     ' SD card pin assignments
+     ' Default: the Edge socket, whose pins the bus monitor owns. Build with -D SD_PINS_EXTERNAL
+     ' to use the external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+#else
+     SD_CS   = mon.SD_CS
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
+#endif
+
+     ' The default-rate request: the driver gives min(TRAN_SPEED, 25 MHz), RT_DEFAULT_HZ on a card
+     ' whose TRAN_SPEED is 25 MHz
+     DEFAULT_REQUEST_HZ = 25_000_000
+
+     SECTOR_BYTES    = 512
+
+     ' The scratch region and the sectors in it each test uses (offsets from its first sector)
+     SCRATCH_SECTORS = 256
+     SINGLE_FIRST    = 0                        ' test 4: CMD24, sectors 0 .. 63
+     SINGLE_COUNT    = 64
+     MULTI_FIRST     = SINGLE_FIRST + SINGLE_COUNT      ' test 5: CMD25 runs of 2, 3, 8, 31, 64 from sector 64
+     MULTI_COUNT     = 108
+     RAW_COUNT       = SINGLE_COUNT + MULTI_COUNT       ' 172 sectors written by tests 4 and 5
+     READ2_COUNT     = 119                      ' test 7: CMD18 runs of 5, 13, 37, 64 over sectors 0 .. 118
+     KA_OFFSET       = 250                      ' the known answer's sector: in the region, outside 0 .. 171
+     MULTI_RUNS      = 5
+     READ2_RUNS      = 4
+
+     ' Transfer buffers
+     BIG_BYTES       = 32_768
+     BIG_SECTORS     = BIG_BYTES / SECTOR_BYTES
+
+     ' Files. Each chunk table is written in order, round and round; test 8 writes to at least
+     ' FILE_CLUSTERS clusters. Test 10's four files each write F10_ROUNDS chunks of their own table,
+     ' rotated by the file's number, so at each round the files write different sizes.
+     CHUNK_KINDS     = 6
+     FILE_CLUSTERS   = 8
+     ASYNC_FILE_BYTES = 1 + 511 + 512 + 513 + 4096 + 32_768      ' the chunk table once
+     F10_FILES       = 4
+     F10_ROUNDS      = 12
+     F10_FILE_BYTES  = 2 * (1 + 511 + 512 + 513 + 4096 + 1500)   ' each size of its table twice
+
+     ' Helper cogs: each owns a HELPER_BUF_BYTES buffer and a stack in one guarded array
+     HELPER_COUNT    = 3
+     HELPER_BUF_BYTES = 4096
+     HELPER_CHUNKS   = 12
+     HELPER_FILE_BYTES = HELPER_BUF_BYTES * HELPER_CHUNKS
+     HELPER_STACK_LONGS = 160                   ' the deepest call is the driver's, from a file call
+     HELPER_TIMEOUT_MS = 120_000
+     HELPER_NOT_STARTED = -1_000                ' a helper's status before it reports
+     HELPER_E_MISMATCH = -1_001                 ' a helper read bytes that are not the pattern
+     HELPER_E_SIZE   = -1_002                   ' a helper read a file of the wrong size
+     HELPER_E_SHORT  = -1_003                   ' a helper's write was short
+     ASYNC_TIMEOUT_MS = 10_000
+
+     ' The snapshot behind "nothing else changed": the first SNAP_FAT_SECTORS sectors of each FAT
+     ' (the cells of the clusters a fresh volume's files take), the root, a subdirectory, FSInfo
+     ' and the region's two neighbours
+     SNAP_FAT_SECTORS = 8
+     SNAP_CAP        = 320
+     SNAP_LONGS      = map.SNAP_HEADER_LONGS + map.SNAP_ENTRY_LONGS * SNAP_CAP
+     ALLOW_CAP       = 256
+     CHAIN_MAX       = 1024
+
+     ' Seeds for the seeded pattern: the run's nonce, a phase and the sector's index in the region.
+     ' The phase step is odd and below 256 / 5, so the same sector gets another seed in every phase.
+     PHASE_STEP      = 61
+     P_PRE           = 0                        ' the pre-image tests 4 and 5 write over
+     P_WRITE         = 1                        ' tests 4 and 5
+     P_READ1         = 2                        ' test 6's placement
+     P_READ2         = 3                        ' test 7's placement
+     P_KA_START      = 4
+     P_KA_END        = 5
+
+     ' Salts for the file-map oracle's position pattern, one per file
+     SALT_A          = $0A11
+     SALT_F          = $0F11
+     SALT_J          = $0711
+     SALT_F10        = $0B11                    ' + the file's number
+     SALT_HELPER     = $0611                    ' + the helper's number
+
+     KA_CHECKS       = 13
+     HS_FRAME_CHECKS = 7
+
+' The shipped high-speed path: SPEED and REGISTERS for high speed and the CID, RAW for the oracle,
+' ASYNC, HEALTH for the CRC counters and the CMD25/CMD18 records, STACK_CHECK as in every suite.
+' Not SD_INCLUDE_ALL: it implies SD_INCLUDE_INSTRUMENT, which runs the write pad's instrument limb.
+#ifdef __SPINTOOLS__
+#define SD_INCLUDE_SPEED
+#define SD_INCLUDE_REGISTERS
+#define SD_INCLUDE_RAW
+#define SD_INCLUDE_ASYNC
+#define SD_INCLUDE_HEALTH
+#define SD_INCLUDE_STACK_CHECK
+#elseifdef __FLEXSPIN__
+#define SD_INCLUDE_SPEED
+#pragma exportdef SD_INCLUDE_SPEED
+#define SD_INCLUDE_REGISTERS
+#pragma exportdef SD_INCLUDE_REGISTERS
+#define SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_RAW
+#define SD_INCLUDE_ASYNC
+#pragma exportdef SD_INCLUDE_ASYNC
+#define SD_INCLUDE_HEALTH
+#pragma exportdef SD_INCLUDE_HEALTH
+#define SD_INCLUDE_STACK_CHECK
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+#else
+#pragma exportdef SD_INCLUDE_SPEED
+#pragma exportdef SD_INCLUDE_REGISTERS
+#pragma exportdef SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_ASYNC
+#pragma exportdef SD_INCLUDE_HEALTH
+#ifndef RT_USER_BUILD
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
+#endif
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+    cards : "isp_rt_cards"                      ' what each catalog card is known to support, by CID
+    map   : "isp_rt_filemap"                    ' the raw-read oracle
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+DAT
+
+' Files and the directory, as the driver takes them and as their entries store them (8.3, 11 bytes)
+nameA           BYTE    "HSI_A.BIN", 0
+sfnA            BYTE    "HSI_A   BIN", 0
+nameB           BYTE    "HSI_B.BIN", 0
+sfnB            BYTE    "HSI_B   BIN", 0
+nameC           BYTE    "HSI_C.BIN", 0
+sfnC            BYTE    "HSI_C   BIN", 0
+dirName         BYTE    "HSIDIR", 0
+sfnDir          BYTE    "HSIDIR     ", 0
+nameD           BYTE    "HSIDIR/HSI_D.BIN", 0
+sfnD            BYTE    "HSI_D   BIN", 0
+nameE           BYTE    "HSIDIR/HSI_E.BIN", 0
+sfnE            BYTE    "HSI_E   BIN", 0
+nameF           BYTE    "HSI_F.BIN", 0
+sfnF            BYTE    "HSI_F   BIN", 0
+nameG           BYTE    "HSI_G.BIN", 0
+sfnG            BYTE    "HSI_G   BIN", 0
+nameH           BYTE    "HSI_H.BIN", 0
+sfnH            BYTE    "HSI_H   BIN", 0
+nameI           BYTE    "HSI_I.BIN", 0
+sfnI            BYTE    "HSI_I   BIN", 0
+nameJ           BYTE    "HSI_J.BIN", 0
+sfnJ            BYTE    "HSI_J   BIN", 0
+
+' The test titles, shared by the run and by the NOT RUN marks
+txtTest2        BYTE    "High-speed negotiation at mount agrees with the card table", 0
+txtTest3        BYTE    "Known answer at the start of the window", 0
+txtTest4        BYTE    "Single-block raw write at high speed (CMD24)", 0
+txtTest5        BYTE    "Multi-block raw write at high speed (CMD25)", 0
+txtTest6        BYTE    "Single-block raw read at high speed (CMD17)", 0
+txtTest7        BYTE    "Multi-block raw read at high speed (CMD18)", 0
+txtTest8        BYTE    "One file across several clusters, written at high speed", 0
+txtTest9        BYTE    "That file read at high speed", 0
+txtTest10       BYTE    "Four files open at once, two in a subdirectory, interleaved writes at high speed", 0
+txtTest11       BYTE    "Async write then async read at high speed", 0
+txtTest12       BYTE    "Concurrent writers at high speed: three helper cogs write while the suite cog reads", 0
+txtTest13       BYTE    "Async and blocking interleaved across cogs at high speed", 0
+txtTest14       BYTE    "Known answer at the end of the window", 0
+
+' The known answer's verdict lines
+txtInstrumentOk BYTE    "instrument ok", 0
+txtBrokenPattern BYTE   "instrument BROKEN: pattern known answer", 0
+txtBrokenComparator BYTE "instrument BROKEN: comparator known answer", 0
+txtBrokenMedia  BYTE    "instrument BROKEN: media known answer", 0
+txtBrokenClock  BYTE    "instrument BROKEN: clock known answer", 0
+
+txtBanner1      BYTE    "==============================================", 0
+txtBanner2      BYTE    "  SD Card Driver - High-Speed Integrity Tests", 0
+
+' The chunk tables
+                ALIGNL
+chunkSizes      LONG    1, 511, 512, 513, 4096, 32_768
+f10Sizes        LONG    1, 511, 512, 513, 4096, 1500
+
+' Buffers, each with its guard zone after it
+bigBuf          BYTE    0[BIG_BYTES]
+bigBuf_guard    BYTE    0[16]
+cmpBuf          BYTE    0[BIG_BYTES]
+cmpBuf_guard    BYTE    0[16]
+helperBuf       BYTE    0[HELPER_COUNT * HELPER_BUF_BYTES]
+helperBuf_guard BYTE    0[16]
+sectorBuf       BYTE    0[SECTOR_BYTES]
+bootBuf         BYTE    0[SECTOR_BYTES]
+nbrBefore       BYTE    0[2 * SECTOR_BYTES]     ' the sectors either side of the region, as found
+cidBuf          BYTE    0[16]
+cidBuf_guard    BYTE    0[16]
+entBuf          BYTE    0[32]
+
+                ALIGNL
+helperStacks    LONG    0[HELPER_COUNT * (HELPER_STACK_LONGS + 1)]
+helperStatus    LONG    0[HELPER_COUNT]         ' each helper's result: 0, a driver code, or HELPER_E_*
+helperDone      LONG    0[HELPER_COUNT]         ' set by the helper as its last act
+helperCogs      LONG    0[HELPER_COUNT]
+snapTab         LONG    0[SNAP_LONGS]
+allowList       LONG    0[ALLOW_CAP]
+chainBuf        LONG    0[CHAIN_MAX]
+
+nonceLow        LONG    0
+regionLba       LONG    0
+nbrLoOk         LONG    0                       ' the sector before the region was read
+nbrHiOk         LONG    0                       ' the sector after it was read
+snapStatus      LONG    0
+allowCount      LONG    0
+allowOverflow   LONG    0
+subdirClus      LONG    0                       ' the subdirectory's first cluster once test 10 made it, else 0
+fileASize       LONG    0                       ' the bytes test 8 wrote
+fileFSize       LONG    0
+crcMis0         LONG    0
+crcRetry0       LONG    0
+wRetry0         LONG    0
+hsActive0       LONG    0
+hsHz0           LONG    0
+
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the suite
+  ' opens, a NOT RUN one included: each keeps its number on every card. EXPECT_FIXED_CHECKS is the
+  ' sub-checks of the tests not in cardDependentTests (3 and 14, KA_CHECKS each, and the closing
+  ' test's two), which run the same checks on every card. Both were counted from the source, path
+  ' by path; no transcript of a run has confirmed them yet, and the first run's transcript
+  ' confirms or corrects them.
+  EXPECT_TESTS         = 15
+  EXPECT_FIXED_CHECKS  = 2 * KA_CHECKS + 2
+
+DAT { suite declaration }
+
+' The tests whose run depends on the card, by number: test 2 (the card table's answer), and tests
+' 4 to 13, each NOT RUN on a card the table says does not switch to high speed or does not hold.
+' Each is held to its own declared check count when it runs.
+                ALIGNL
+cardDependentTests LONG 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0
+
+CON { suite cog }
+
+  ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
+  ' is the measurement, and a stack sized before anyone has measured one would report
+  ' saturation (a floor) rather than a peak. Size this DOWN from real watermarks once a
+  ' full sweep has reported them -- never up from a guess.
+  SUITE_STACK_LONGS = 1024
+
+DAT { suite cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
+' memory, not ours: prepStackForCheck() writes its sentinel one long past the end of the
+' stack, and that is how an overflow is detected at all. Put anything between them and the
+' guard lands on that variable instead, turning the overflow detector into a detector of
+' its own corruption.
+                ALIGNL
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+PUB go() | suiteCog
+'' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
+''
+'' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+    utils.prepWorkerStacks(@helperStacks, HELPER_COUNT, HELPER_STACK_LONGS)
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
+
+    utils.reportWorkerStacks(@helperStacks, HELPER_COUNT, HELPER_STACK_LONGS)
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)   ' the only call to it
+    debug(" ")
+    debug("END_SESSION")                    ' REQUIRED, and never from the suite body
+
+PRI runSuiteBody() | status, bWorkerRuns
+' Runs on the launched cog; the done flag is set here so an early return from runTests() still
+' reaches it, and the one session end is here, scored against the worker the body finds.
+
+    runTests()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0     ' unmount() is E_NOT_MOUNTED exactly when no worker runs (a mount refused before a worker started leaves none)
+    status := sd.unmount()                  ' ends any session runTests() left mounted, early return included
+    utils.startTest(@"unmount() and stop() return what the driver documents")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)   ' no worker ran: SUCCESS or, when a stop was under way, E_NOT_MOUNTED
+    utils.showSubTestResults()
+    suite_done := 1                         ' set here so an early return from runTests() still reaches it
+
+PRI runTests() | status, setStatus, bHsMounted, hzMounted, cardIdx, hsExpect, pReason, idx
+' The window: the mount under HS_ALWAYS and the card table's answer, the start known answer, the
+' high-speed tests or their NOT RUN marks, and the end known answer.
+
+    utils.note(@" ")
+    utils.note(@txtBanner1)
+    utils.note(@txtBanner2)
+    utils.note(@txtBanner1)
+    nonceLow := utils.perRunNonce() & $FF
+
+    utils.initGuard(@bigBuf_guard)
+    utils.initGuard(@cmpBuf_guard)
+    utils.initGuard(@helperBuf_guard)
+
+    ' HS_ALWAYS is acted on by the mount, so it is set before it
+    setStatus := sd.setHighSpeedNegotiation(sd.HS_ALWAYS)
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    bHsMounted := sd.isHighSpeedActive()
+    hzMounted := sd.getSPIFrequency()
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount SD card")   ' the one score a refused mount gets
+        return
+
+    utils.startTest(@"Driver worker runs on its mapped cog")
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+    ' The card's identity, read raw, chooses the expectation; the driver's own answer never does
+    utils.initGuard(@cidBuf_guard)
+    status := sd.readCIDRaw(@cidBuf)
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: read the CID raw")
+        return
+    cardIdx := cards.findCard(@cidBuf)
+    hsExpect := cards.highSpeed(cardIdx)
+    utils.noteValues2(@"   card: %s; switches to high speed: %s", cards.cardName(cardIdx), cards.expectText(hsExpect))
+    ifnot utils.requireSetup(NOT cards.neverFormat(@cidBuf), @"SETUP: the card may be written (it is not a never-format card)")
+        return
+
+    utils.startTestGroup(@"High-speed negotiation at mount")
+    testNegotiation(setStatus, status, bHsMounted, hzMounted, hsExpect)
+
+    sd.setSPISpeed(DEFAULT_REQUEST_HZ)                                          ' the window opens at the default rate
+    ifnot utils.requireSetup(setupRegion(), @"SETUP: the oracle reads two FATs and a 256-sector scratch region reads free in FAT1")
+        return
+    deleteLeftovers()
+
+    utils.startTestGroup(@"Known answer at the start of the window")
+    ifnot utils.requireSetup(knownAnswer(@txtTest3, P_KA_START), @"SETUP: the known answer at the start of the window passed")
+        return
+
+    if hsExpect == cards.EXPECT_YES
+        utils.startTestGroup(@"Raw sectors at high speed")
+        testRawSingleWrite()
+        testRawMultiWrite()
+        testRawSingleRead()
+        testRawMultiRead()
+        utils.startTestGroup(@"Files at high speed")
+        testFileWrite()
+        testFileRead()
+        testFourFiles()
+        utils.startTestGroup(@"Async and concurrent I/O at high speed")
+        testAsync()
+        testConcurrentWriters()
+        testAsyncAcrossCogs()
+    else
+        pReason := (hsExpect == cards.EXPECT_NO) ? @"card does not negotiate high speed" : @"card not in the card table"
+        utils.startTestGroup(@"High-speed tests")
+        repeat idx from 4 to 13
+            utils.startTest(hsTitle(idx))
+            utils.recordNotRun(pReason)
+
+    sd.setSPISpeed(DEFAULT_REQUEST_HZ)
+    utils.startTestGroup(@"Known answer at the end of the window")
+    knownAnswer(@txtTest14, P_KA_END)
+
+' ═══════════════════════════════════════════════════════════════════════════
+' TESTS
+' ═══════════════════════════════════════════════════════════════════════════
+
+PRI testNegotiation(setStatus, mountStatus, bHs, hz, hsExpect)
+' Test 2: HS_ALWAYS at mount against the card table. A card that switches is in high speed at
+' RT_HS_HZ; one that does not is not, and its mount still succeeded.
+
+    utils.startTest(@txtTest2)
+    if hsExpect <> cards.EXPECT_YES AND hsExpect <> cards.EXPECT_NO
+        utils.recordNotRun(@"card not in the card table")
+        return
+    utils.setCheckCountPerTest((hsExpect == cards.EXPECT_YES) ? 4 : 3)
+    utils.evaluateSubValue(setStatus, @"setHighSpeedNegotiation(HS_ALWAYS) before mount()", sd.SUCCESS)
+    utils.evaluateSubValue(mountStatus, @"mount() under HS_ALWAYS", sd.SUCCESS)
+    if hsExpect == cards.EXPECT_YES
+        utils.evaluateSubBool(bHs, @"isHighSpeedActive() after the mount, on a card the table says switches", true)
+        utils.evaluateSubValue(hz, @"getSPIFrequency() after the mount: RT_HS_HZ", utils.RT_HS_HZ)
+    else
+        utils.evaluateSubBool(bHs, @"isHighSpeedActive() after the mount, on a card the table says does not switch", false)
+    utils.showSubTestResults()
+
+PRI knownAnswer(pTitle, phase) : bOk | seedFirst, s2, nDiff, idx, flipAt, mExact, mFlip, st1, st2, st3, st4, m1, m2, m2s, pFirst, kaLba
+' Tests 3 and 14: the instrument's own four checks, at the default rate.
+'
+' @param pTitle - The test's title
+' @param phase - P_KA_START or P_KA_END: the seeds' phase
+' @returns bOk - TRUE when all four of the instrument's checks hold ("instrument ok")
+
+    utils.startTest(pTitle)
+    utils.setCheckCountPerTest(KA_CHECKS)
+    pFirst := 0
+    kaLba := regionLba + KA_OFFSET
+    seedFirst := seedOf(phase, 0)
+    s2 := seedOf(phase, 1)
+
+    ' 1. Pattern: two test seeds differ at every byte
+    utils.fillBufferWithSeededPattern(@bigBuf, SECTOR_BYTES, seedFirst)
+    utils.fillBufferWithSeededPattern(@cmpBuf, SECTOR_BYTES, s2)
+    nDiff := 0
+    repeat idx from 0 to SECTOR_BYTES - 1
+        if bigBuf[idx] <> cmpBuf[idx]
+            nDiff++
+    pFirst := kaCheck(nDiff == SECTOR_BYTES, @"two test seeds give blocks that differ at all 512 bytes", pFirst, @txtBrokenPattern)
+
+    ' 2. Comparator: -1 on an exact fill, k on the fill with byte k flipped (k from the nonce)
+    mExact := utils.firstSeededPatternMismatch(@bigBuf, SECTOR_BYTES, seedFirst)
+    flipAt := (utils.perRunNonce() >> 9) & (SECTOR_BYTES - 1)
+    bigBuf[flipAt] ^= $FF
+    mFlip := utils.firstSeededPatternMismatch(@bigBuf, SECTOR_BYTES, seedFirst)
+    bigBuf[flipAt] ^= $FF
+    pFirst := kaCheck(mExact == -1, @"firstSeededPatternMismatch() of an exact fill is -1", pFirst, @txtBrokenComparator)
+    pFirst := kaCheck(mFlip == flipAt, @"firstSeededPatternMismatch() of the fill with one byte flipped is that byte's offset", pFirst, @txtBrokenComparator)
+
+    ' 3. Media, at the default rate: seed s and then s' on a scratch sector
+    pFirst := kaCheck(NOT sd.isHighSpeedActive(), @"the known answer runs at the default rate: isHighSpeedActive() FALSE", pFirst, @txtBrokenMedia)
+    st1 := sd.writeSectorRaw(kaLba, @bigBuf)
+    pFirst := kaCheck(st1 == sd.SUCCESS, @"writeSectorRaw() of seed s to the known-answer sector", pFirst, @txtBrokenMedia)
+    bytefill(@cmpBuf, $E7, SECTOR_BYTES)
+    st2 := sd.readSectorRaw(kaLba, @cmpBuf)
+    pFirst := kaCheck(st2 == sd.SUCCESS, @"readSectorRaw() of the known-answer sector", pFirst, @txtBrokenMedia)
+    m1 := utils.firstSeededPatternMismatch(@cmpBuf, SECTOR_BYTES, seedFirst)
+    pFirst := kaCheck(m1 == -1, @"it reads back as seed s", pFirst, @txtBrokenMedia)
+    utils.fillBufferWithSeededPattern(@bigBuf, SECTOR_BYTES, s2)
+    st3 := sd.writeSectorRaw(kaLba, @bigBuf)
+    pFirst := kaCheck(st3 == sd.SUCCESS, @"writeSectorRaw() of seed s' over it", pFirst, @txtBrokenMedia)
+    bytefill(@cmpBuf, $E7, SECTOR_BYTES)
+    st4 := sd.readSectorRaw(kaLba, @cmpBuf)
+    pFirst := kaCheck(st4 == sd.SUCCESS, @"readSectorRaw() of the known-answer sector again", pFirst, @txtBrokenMedia)
+    m2 := utils.firstSeededPatternMismatch(@cmpBuf, SECTOR_BYTES, secondReadSeed(seedFirst, s2))
+    pFirst := kaCheck(m2 == -1, @"it reads back as the seed last written", pFirst, @txtBrokenMedia)
+    m2s := utils.firstSeededPatternMismatch(@cmpBuf, SECTOR_BYTES, seedFirst)
+    pFirst := kaCheck(m2s <> -1, @"and not as seed s, the stale content", pFirst, @txtBrokenMedia)
+
+    ' 4. Clock: the compiled clock, and the default rate it gives
+    pFirst := kaCheck(clkfreq == utils.RT_CLKFREQ, @"clkfreq equals RT_CLKFREQ", pFirst, @txtBrokenClock)
+    pFirst := kaCheck(sd.getSPIFrequency() == utils.RT_DEFAULT_HZ, @"getSPIFrequency() equals RT_DEFAULT_HZ in default mode", pFirst, @txtBrokenClock)
+
+    utils.checkGuard(@bigBuf_guard, @"bigBuf guard")
+    utils.checkGuard(@cmpBuf_guard, @"cmpBuf guard")
+    utils.showSubTestResults()
+    bOk := pFirst == 0
+    ifnot bOk
+        utils.noteValues12(@"   known answer: differing %u, exact %d, flipped %d at %u, writes %d %d, reads %d %d, first mismatch %d %d %d, SPI %u Hz", nDiff, mExact, mFlip, flipAt, st1, st3, st2, st4, m1, m2, m2s, sd.getSPIFrequency())
+    utils.note(bOk ? @txtInstrumentOk : pFirst)
+
+PRI testRawSingleWrite() | idx, nErr, bWrote, bVerified, status, nBad
+' Test 4: 64 CMD24 writes at high speed, each sector its own seed, over a pre-image placed at the
+' default rate so a write that did not land cannot read as one that did.
+
+    utils.startTest(@txtTest4)
+    utils.setCheckCountPerTest(6 + HS_FRAME_CHECKS)
+    bWrote, bVerified := placeRegion(SINGLE_FIRST, RAW_COUNT, P_PRE)
+    utils.evaluateSubBool(bWrote AND bVerified, @"the pre-image of sectors 0-171 written and read back at the default rate", true)
+    snapTake()
+    hsEnter()
+    nErr := 0
+    repeat idx from SINGLE_FIRST to SINGLE_FIRST + SINGLE_COUNT - 1
+        utils.fillBufferWithSeededPattern(@bigBuf, SECTOR_BYTES, seedOf(P_WRITE, idx))
+        if sd.writeSectorRaw(regionLba + idx, @bigBuf) <> sd.SUCCESS
+            nErr++
+    hsFrame()
+    utils.evaluateSubValue(nErr, @"CMD24 writes at high speed that returned an error", 0)
+    hsLeave()
+    status, nBad := oracleSectors(SINGLE_FIRST, SINGLE_COUNT, P_WRITE)
+    utils.evaluateSubValue(status, @"the oracle's reads at the default rate", sd.SUCCESS)
+    utils.evaluateSubValue(nBad, @"sectors that do not hold what was written at high speed", 0)
+    snapCheck()
+    finishTest()
+
+PRI testRawMultiWrite() | run, len, first, idx, nErr, nRec, status, nBad
+' Test 5: CMD25 runs of 2, 3, 8, 31 and 64 at high speed; each run's driver record must be its
+' length.
+
+    utils.startTest(@txtTest5)
+    utils.setCheckCountPerTest(6 + HS_FRAME_CHECKS)
+    snapTake()
+    hsEnter()
+    first := MULTI_FIRST
+    nErr := 0
+    nRec := 0
+    repeat run from 0 to MULTI_RUNS - 1
+        len := lookupz(run : 2, 3, 8, 31, 64)
+        repeat idx from 0 to len - 1
+            utils.fillBufferWithSeededPattern(@bigBuf + idx * SECTOR_BYTES, SECTOR_BYTES, seedOf(P_WRITE, first + idx))
+        status := sd.writeSectorsRaw(regionLba + first, len, @bigBuf)
+        if status <> sd.SUCCESS
+            nErr++
+        elseif sd.getLastCMD25SectorsWritten() <> len
+            nRec++
+        first += len
+    hsFrame()
+    utils.evaluateSubValue(nErr, @"CMD25 runs at high speed that returned an error", 0)
+    utils.evaluateSubValue(nRec, @"CMD25 runs whose getLastCMD25SectorsWritten() is not the run's length", 0)
+    hsLeave()
+    status, nBad := oracleSectors(MULTI_FIRST, MULTI_COUNT, P_WRITE)
+    utils.evaluateSubValue(status, @"the oracle's reads at the default rate", sd.SUCCESS)
+    utils.evaluateSubValue(nBad, @"sectors that do not hold what was written at high speed", 0)
+    snapCheck()
+    finishTest()
+
+PRI testRawSingleRead() | idx, nErr, nBad, bWrote, bVerified
+' Test 6: the CMD25-written sectors placed again at the default rate with new seeds, verified
+' there, then read one CMD17 each at high speed.
+
+    utils.startTest(@txtTest6)
+    utils.setCheckCountPerTest(5 + HS_FRAME_CHECKS + 1)
+    bWrote, bVerified := placeRegion(MULTI_FIRST, MULTI_COUNT, P_READ1)
+    utils.evaluateSubBool(bWrote, @"sectors 64-171 written with new seeds at the default rate", true)
+    utils.evaluateSubBool(bVerified, @"and read back as written at the default rate", true)
+    snapTake()
+    hsEnter()
+    nErr := 0
+    nBad := 0
+    repeat idx from MULTI_FIRST to MULTI_FIRST + MULTI_COUNT - 1
+        bytefill(@cmpBuf, $E7, SECTOR_BYTES)
+        if sd.readSectorRaw(regionLba + idx, @cmpBuf) <> sd.SUCCESS
+            nErr++
+        elseif utils.firstSeededPatternMismatch(@cmpBuf, SECTOR_BYTES, seedOf(P_READ1, idx)) <> -1
+            nBad++
+    hsFrame()
+    utils.evaluateSubValue(nErr, @"CMD17 reads at high speed that returned an error", 0)
+    utils.evaluateSubValue(nBad, @"sectors read at high speed that differ from the default-rate reads", 0)
+    hsLeave()
+    snapCheck()
+    finishTest()
+
+PRI testRawMultiRead() | run, len, first, idx, nErr, nRec, nBad, status, bWrote, bVerified
+' Test 7: sectors 0-118 placed again at the default rate, verified there, then read at high speed
+' by CMD18 runs of 5, 13, 37 and 64 (no two consecutive runs share a length, so each run's driver
+' record is its own). Then the region's FAT1 cells still read free and its neighbours are as found.
+
+    utils.startTest(@txtTest7)
+    utils.setCheckCountPerTest(9 + HS_FRAME_CHECKS)
+    bWrote, bVerified := placeRegion(SINGLE_FIRST, READ2_COUNT, P_READ2)
+    utils.evaluateSubBool(bWrote, @"sectors 0-118 written with new seeds at the default rate", true)
+    utils.evaluateSubBool(bVerified, @"and read back as written at the default rate", true)
+    snapTake()
+    hsEnter()
+    first := SINGLE_FIRST
+    nErr := 0
+    nRec := 0
+    nBad := 0
+    repeat run from 0 to READ2_RUNS - 1
+        len := lookupz(run : 5, 13, 37, 64)
+        bytefill(@cmpBuf, $E7, len * SECTOR_BYTES)
+        status := sd.readSectorsRaw(regionLba + first, len, @cmpBuf)
+        if status <> sd.SUCCESS
+            nErr++
+        else
+            if sd.getLastCMD18SectorsRead() <> len
+                nRec++
+            repeat idx from 0 to len - 1
+                if utils.firstSeededPatternMismatch(@cmpBuf + idx * SECTOR_BYTES, SECTOR_BYTES, seedOf(P_READ2, first + idx)) <> -1
+                    nBad++
+        first += len
+    hsFrame()
+    utils.evaluateSubValue(nErr, @"CMD18 runs at high speed that returned an error", 0)
+    utils.evaluateSubValue(nRec, @"CMD18 runs whose getLastCMD18SectorsRead() is not the run's length", 0)
+    utils.evaluateSubValue(nBad, @"sectors read at high speed that differ from the default-rate reads", 0)
+    hsLeave()
+    status := sd.readSectorRaw(utils.scratchFatSector(), @sectorBuf)
+    utils.evaluateSubBool(status == sd.SUCCESS AND utils.scratchClustersFree(@sectorBuf) == 0, @"the region's FAT1 cells still read free", true)
+    utils.evaluateSubBool(neighboursUnchanged(), @"the sectors either side of the region are as they were before the first write", true)
+    snapCheck()
+    finishTest()
+
+PRI testFileWrite() | handle, total, target, chunkIdx, len, wrote, nShort, stClose, bCreated
+' Test 8: one file written at high speed in chunks of 1, 511, 512, 513, 4096 and 32768 bytes,
+' round and round, to at least eight clusters; then its entry, its chain in both FATs and every
+' byte, read raw at the default rate.
+
+    utils.startTest(@txtTest8)
+    utils.setCheckCountPerTest(9 + HS_FRAME_CHECKS)
+    snapTake()
+    hsEnter()
+    handle := sd.createFileNew(@nameA)
+    bCreated := handle >= 0
+    total := 0
+    nShort := 0
+    chunkIdx := 0
+    target := FILE_CLUSTERS * map.clusterBytes()
+    stClose := handle
+    if bCreated
+        repeat while total < target
+            len := chunkSizes[chunkIdx // CHUNK_KINDS]
+            chunkIdx++
+            map.patternFill(@bigBuf, len, SALT_A, total)
+            wrote := sd.writeHandle(handle, @bigBuf, len)
+            if wrote <> len
+                nShort++
+                quit
+            total += len
+        stClose := sd.closeFileHandle(handle)
+    fileASize := total
+    hsFrame()
+    utils.evaluateSubBool(bCreated, @"createFileNew() at high speed", true)
+    utils.evaluateSubValue(nShort, @"short writes at high speed", 0)
+    utils.evaluateSubValue(stClose, @"closeFileHandle() at high speed", sd.SUCCESS)
+    hsLeave()
+    utils.noteValues2(@"   %u bytes in %u clusters of the volume", total, (total + map.clusterBytes() - 1) / map.clusterBytes())
+    fileOracle(map.ROOT_DIR, @sfnA, @nameA, total, SALT_A)
+    snapCheck()
+    finishTest()
+
+PRI testFileRead() | handle, pos, chunkIdx, len, got, nShort, nBad, eofGot, stClose, bOpened
+' Test 9: test 8's file read at high speed in the same chunk sizes, every byte against the pattern
+' test 8's oracle proved on the media, then one more read at its end.
+
+    utils.startTest(@txtTest9)
+    utils.setCheckCountPerTest(8 + HS_FRAME_CHECKS)
+    snapTake()
+    hsEnter()
+    handle := sd.openFileRead(@nameA)
+    bOpened := handle >= 0
+    pos := 0
+    chunkIdx := 0
+    nShort := 0
+    nBad := 0
+    eofGot := -1
+    stClose := handle
+    if bOpened
+        repeat while pos < fileASize
+            len := chunkSizes[chunkIdx // CHUNK_KINDS] <# (fileASize - pos)
+            chunkIdx++
+            bytefill(@bigBuf, $E7, len)
+            got := sd.readHandle(handle, @bigBuf, len)
+            if got <> len
+                nShort++
+                quit
+            if map.patternCheck(@bigBuf, len, SALT_A, pos) <> -1
+                nBad++
+            pos += len
+        eofGot := sd.readHandle(handle, @bigBuf, 1)
+        stClose := sd.closeFileHandle(handle)
+    hsFrame()
+    utils.evaluateSubBool(bOpened, @"openFileRead() at high speed", true)
+    utils.evaluateSubBool(fileASize >= FILE_CLUSTERS * map.clusterBytes() AND pos == fileASize, @"the whole of test 8's file, at least eight clusters, was read", true)
+    utils.evaluateSubValue(nShort, @"short reads at high speed", 0)
+    utils.evaluateSubValue(nBad, @"chunks read at high speed that differ from the pattern", 0)
+    utils.evaluateSubValue(eofGot, @"readHandle() at the end of the file", 0)
+    utils.evaluateSubValue(stClose, @"closeFileHandle() at high speed", sd.SUCCESS)
+    hsLeave()
+    snapCheck()
+    finishTest()
+
+PRI testFourFiles() | fileIdx, turn, len, wrote, nShort, nCreateBad, nCloseBad, stDir, status, sector, ofs, count, dotClus, dotDotClus, handles[F10_FILES], pos[F10_FILES]
+' Test 10: a subdirectory and four files open at once, two in it, written chunk by chunk in turn
+' at high speed; then each file's entry, chain and bytes, and the subdirectory's entries.
+
+    utils.startTest(@txtTest10)
+    utils.setCheckCountPerTest(24 + HS_FRAME_CHECKS)
+    snapTake()
+    hsEnter()
+    stDir := sd.newDirectory(@dirName)
+    nCreateBad := 0
+    repeat fileIdx from 0 to F10_FILES - 1
+        handles[fileIdx] := sd.createFileNew(f10Name(fileIdx))
+        pos[fileIdx] := 0
+        if handles[fileIdx] < 0
+            nCreateBad++
+    nShort := 0
+    repeat turn from 0 to F10_ROUNDS - 1
+        repeat fileIdx from 0 to F10_FILES - 1
+            if handles[fileIdx] >= 0
+                len := f10Sizes[(turn + fileIdx) // CHUNK_KINDS]
+                map.patternFill(@bigBuf, len, SALT_F10 + fileIdx, pos[fileIdx])
+                wrote := sd.writeHandle(handles[fileIdx], @bigBuf, len)
+                if wrote <> len
+                    nShort++
+                else
+                    pos[fileIdx] += len
+    nCloseBad := 0
+    repeat fileIdx from 0 to F10_FILES - 1
+        if handles[fileIdx] >= 0
+            if sd.closeFileHandle(handles[fileIdx]) <> sd.SUCCESS
+                nCloseBad++
+    hsFrame()
+    utils.evaluateSubValue(stDir, @"newDirectory() at high speed", sd.SUCCESS)
+    utils.evaluateSubValue(nCreateBad, @"createFileNew() calls at high speed that failed", 0)
+    utils.evaluateSubValue(nShort, @"short writes at high speed", 0)
+    utils.evaluateSubValue(nCloseBad, @"closeFileHandle() calls at high speed that failed", 0)
+    hsLeave()
+
+    subdirClus, status := map.dirClusterOf(map.ROOT_DIR, @sfnDir)
+    if status == sd.SUCCESS
+        status, sector, ofs := map.findEntry83(map.ROOT_DIR, @sfnDir)
+        if status == sd.SUCCESS
+            allowAdd(sector)
+        allowChain(subdirClus)
+    else
+        subdirClus := 0
+    repeat fileIdx from 0 to F10_FILES - 1
+        fileOracle(f10Dir(fileIdx), f10Sfn(fileIdx), f10Name(fileIdx), F10_FILE_BYTES, SALT_F10 + fileIdx)
+    count := 0
+    status := sd.E_NOT_A_DIR
+    if subdirClus <> 0
+        count, status := map.countLive(subdirClus)
+    utils.evaluateSubBool(status == sd.SUCCESS AND count == 4, @"the subdirectory holds its . and .. entries and its two files, and nothing else", true)
+    status := sd.E_NOT_A_DIR
+    dotClus := -1
+    dotDotClus := -1
+    if subdirClus <> 0
+        dotClus, dotDotClus, status := map.dirDots(subdirClus)
+    utils.evaluateSubBool(status == sd.SUCCESS AND dotClus == subdirClus AND dotDotClus == 0, @"its . names it and its .. names the root", true)
+    snapCheck()
+    finishTest()
+
+PRI testAsync() | handle, chunkIdx, len, pos, got, nWriteBad, nReadBad, nBad, stClose1, stClose2, bCreated, bOpened
+' Test 11: a file written at high speed by one async write per chunk (startWriteHandle(), its
+' completion, getResult()), then read back the same way, then proven by the oracle.
+
+    utils.startTest(@txtTest11)
+    utils.setCheckCountPerTest(13 + HS_FRAME_CHECKS)
+    snapTake()
+    hsEnter()
+    handle := sd.createFileNew(@nameF)
+    bCreated := handle >= 0
+    pos := 0
+    nWriteBad := 0
+    stClose1 := handle
+    if bCreated
+        repeat chunkIdx from 0 to CHUNK_KINDS - 1
+            len := chunkSizes[chunkIdx]
+            map.patternFill(@bigBuf, len, SALT_F, pos)
+            got := awaitAsync(sd.startWriteHandle(handle, @bigBuf, len))
+            if got <> len
+                nWriteBad++
+                quit
+            pos += len
+        stClose1 := sd.closeFileHandle(handle)
+    fileFSize := pos
+    handle := sd.openFileRead(@nameF)
+    bOpened := handle >= 0
+    pos := 0
+    nReadBad := 0
+    nBad := 0
+    stClose2 := handle
+    if bOpened
+        repeat chunkIdx from 0 to CHUNK_KINDS - 1
+            len := chunkSizes[chunkIdx] <# (fileFSize - pos)
+            if len <= 0
+                quit
+            bytefill(@cmpBuf, $E7, len)
+            got := awaitAsync(sd.startReadHandle(handle, @cmpBuf, len))
+            if got <> len
+                nReadBad++
+                quit
+            if map.patternCheck(@cmpBuf, len, SALT_F, pos) <> -1
+                nBad++
+            pos += len
+        stClose2 := sd.closeFileHandle(handle)
+    hsFrame()
+    utils.evaluateSubBool(bCreated, @"createFileNew() at high speed", true)
+    utils.evaluateSubValue(nWriteBad, @"async writes whose start, completion or count was wrong", 0)
+    utils.evaluateSubValue(stClose1, @"closeFileHandle() after the async writes", sd.SUCCESS)
+    utils.evaluateSubBool(bOpened, @"openFileRead() at high speed", true)
+    utils.evaluateSubValue(nReadBad, @"async reads whose start, completion or count was wrong", 0)
+    utils.evaluateSubValue(nBad, @"chunks read async that differ from the pattern", 0)
+    utils.evaluateSubValue(stClose2, @"closeFileHandle() after the async reads", sd.SUCCESS)
+    hsLeave()
+    fileOracle(map.ROOT_DIR, @sfnF, @nameF, ASYNC_FILE_BYTES, SALT_F)
+    snapCheck()
+    finishTest()
+
+PRI testConcurrentWriters() | idx, bLaunched, bJoined, handle, pos, got, nShort, nBad, stClose
+' Test 12: three helper cogs each write a file of their own at high speed while the suite cog
+' reads test 8's file. The helpers score nothing: each leaves its status, and the suite cog scores.
+
+    utils.startTest(@txtTest12)
+    utils.setCheckCountPerTest(21 + HS_FRAME_CHECKS)
+    snapTake()
+    hsEnter()
+    resetHelpers(HELPER_COUNT)
+    bLaunched := true
+    repeat idx from 0 to HELPER_COUNT - 1
+        if utils.cogFreeForLaunch(utils.COG_HELPER_BASE + idx, @"high-speed writer helper")
+            helperCogs[idx] := utils.launchedOn(utils.COG_HELPER_BASE + idx, cogspin(utils.COG_HELPER_BASE + idx, helperWrite(idx), utils.workerStack(@helperStacks, idx, HELPER_STACK_LONGS)))
+        if helperCogs[idx] < 0
+            bLaunched := false
+            helperDone[idx] := 1                                                ' nothing to wait for
+    handle := sd.openFileRead(@nameA)
+    pos := 0
+    nShort := 0
+    nBad := 0
+    stClose := handle
+    if handle >= 0
+        repeat while pos < fileASize
+            got := sd.readHandle(handle, @cmpBuf, HELPER_BUF_BYTES <# (fileASize - pos))
+            if got <> (HELPER_BUF_BYTES <# (fileASize - pos))
+                nShort++
+                quit
+            if map.patternCheck(@cmpBuf, got, SALT_A, pos) <> -1
+                nBad++
+            pos += got
+        stClose := sd.closeFileHandle(handle)
+    bJoined := joinHelpers()
+    hsFrame()
+    utils.evaluateSubBool(bLaunched, @"three helper cogs launched on cogs 3, 4 and 5", true)
+    utils.evaluateSubBool(bJoined, @"every helper finished before its deadline", true)
+    repeat idx from 0 to HELPER_COUNT - 1
+        utils.evaluateSubValue(helperStatus[idx], @"a helper's status: 0 when its file was written and closed", 0)
+    utils.evaluateSubBool(handle >= 0 AND nShort == 0 AND stClose == sd.SUCCESS AND fileASize > 0 AND pos == fileASize, @"the suite cog read the whole of test 8's file meanwhile", true)
+    utils.evaluateSubValue(nBad, @"chunks the suite cog read that differ from the pattern", 0)
+    hsLeave()
+    repeat idx from 0 to HELPER_COUNT - 1
+        fileOracle(map.ROOT_DIR, helperSfn(idx), helperName(idx), HELPER_FILE_BYTES, SALT_HELPER + idx)
+    snapCheck()
+    finishTest()
+
+PRI testAsyncAcrossCogs() | bLaunched, bJoined, handle, chunkIdx, len, pos, got, nWriteBad, stClose, bCreated
+' Test 13: the suite cog writes a file by async writes while a helper cog reads test 10's four files
+' with blocking reads.
+
+    utils.startTest(@txtTest13)
+    utils.setCheckCountPerTest(11 + HS_FRAME_CHECKS + 1)
+    snapTake()
+    hsEnter()
+    resetHelpers(1)
+    bLaunched := false
+    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"high-speed reader helper")
+        helperCogs[0] := utils.launchedOn(utils.COG_HELPER_BASE, cogspin(utils.COG_HELPER_BASE, helperRead(0), utils.workerStack(@helperStacks, 0, HELPER_STACK_LONGS)))
+    bLaunched := helperCogs[0] >= 0
+    ifnot bLaunched
+        helperDone[0] := 1
+    handle := sd.createFileNew(@nameJ)
+    bCreated := handle >= 0
+    pos := 0
+    nWriteBad := 0
+    stClose := handle
+    if bCreated
+        repeat chunkIdx from 0 to CHUNK_KINDS - 1
+            len := chunkSizes[chunkIdx]
+            map.patternFill(@bigBuf, len, SALT_J, pos)
+            got := awaitAsync(sd.startWriteHandle(handle, @bigBuf, len))
+            if got <> len
+                nWriteBad++
+                quit
+            pos += len
+        stClose := sd.closeFileHandle(handle)
+    bJoined := joinHelpers()
+    hsFrame()
+    utils.evaluateSubBool(bLaunched, @"a helper cog launched on cog 3", true)
+    utils.evaluateSubBool(bJoined, @"the helper finished before its deadline", true)
+    utils.evaluateSubValue(helperStatus[0], @"the helper's status: 0 when test 10's four files read back as their pattern", 0)
+    utils.evaluateSubBool(bCreated, @"createFileNew() at high speed", true)
+    utils.evaluateSubValue(nWriteBad, @"async writes whose start, completion or count was wrong", 0)
+    utils.evaluateSubValue(stClose, @"closeFileHandle() after the async writes", sd.SUCCESS)
+    hsLeave()
+    fileOracle(map.ROOT_DIR, @sfnJ, @nameJ, ASYNC_FILE_BYTES, SALT_J)
+    snapCheck()
+    finishTest()
+
+' ═══════════════════════════════════════════════════════════════════════════
+' HELPER COGS -- they score nothing; each leaves its status and then its done flag
+' ═══════════════════════════════════════════════════════════════════════════
+
+PRI helperWrite(idx) | pBuf, handle, chunk, pos, wrote, status, closeStatus
+' A helper cog's file: HELPER_CHUNKS chunks of its own pattern, written at high speed.
+
+    pBuf := @helperBuf + idx * HELPER_BUF_BYTES
+    status := 0
+    handle := sd.createFileNew(helperName(idx))
+    if handle < 0
+        status := handle
+    else
+        pos := 0
+        repeat chunk from 0 to HELPER_CHUNKS - 1
+            map.patternFill(pBuf, HELPER_BUF_BYTES, SALT_HELPER + idx, pos)
+            wrote := sd.writeHandle(handle, pBuf, HELPER_BUF_BYTES)
+            if wrote <> HELPER_BUF_BYTES
+                status := HELPER_E_SHORT
+                quit
+            pos += HELPER_BUF_BYTES
+        closeStatus := sd.closeFileHandle(handle)
+        if status == 0
+            status := closeStatus
+    helperStatus[idx] := status
+    helperDone[idx] := 1
+
+PRI helperRead(idx) | pBuf, fileIdx, handle, pos, got, status
+' A helper cog's reads: test 10's four files, each to its end, every chunk against its pattern.
+
+    pBuf := @helperBuf + idx * HELPER_BUF_BYTES
+    status := 0
+    repeat fileIdx from 0 to F10_FILES - 1
+        handle := sd.openFileRead(f10Name(fileIdx))
+        if handle < 0
+            if status == 0
+                status := handle
+            next
+        pos := 0
+        repeat
+            got := sd.readHandle(handle, pBuf, HELPER_BUF_BYTES)
+            if got <= 0
+                if got < 0 AND status == 0
+                    status := got
+                quit
+            if map.patternCheck(pBuf, got, SALT_F10 + fileIdx, pos) <> -1 AND status == 0
+                status := HELPER_E_MISMATCH
+            pos += got
+        if pos <> F10_FILE_BYTES AND status == 0
+            status := HELPER_E_SIZE
+        sd.closeFileHandle(handle)
+    helperStatus[idx] := status
+    helperDone[idx] := 1
+
+PRI resetHelpers(nUsed) | idx
+' Every helper slot to "not started"; the slots past nUsed are marked done, so the join waits only
+' for the helpers this test starts.
+
+    repeat idx from 0 to HELPER_COUNT - 1
+        helperStatus[idx] := HELPER_NOT_STARTED
+        helperCogs[idx] := -1
+        helperDone[idx] := (idx < nUsed) ? 0 : 1
+
+PRI joinHelpers() : bJoined | started, idx
+' Wait for the helpers against a getms() deadline, in short waits. A helper still inside a driver
+' call at the deadline is left running and recorded, never stopped.
+'
+' @returns bJoined - TRUE when every helper set its done flag in time
+
+    started := getms()
+    repeat
+        bJoined := true
+        repeat idx from 0 to HELPER_COUNT - 1
+            if helperDone[idx] == 0
+                bJoined := false
+        if bJoined OR getms() - started > HELPER_TIMEOUT_MS
+            quit
+        waitms(5)
+    ifnot bJoined
+        repeat idx from 0 to HELPER_COUNT - 1
+            if helperDone[idx] == 0 AND helperCogs[idx] >= 0
+                utils.noteValue(@"  HELPER on cog %d still in a driver call at its deadline -- left running", helperCogs[idx])
+                utils.noteLeftRunning(helperCogs[idx])
+
+' ═══════════════════════════════════════════════════════════════════════════
+' THE HIGH-SPEED FRAME, THE ORACLE AND THE SNAPSHOT
+' ═══════════════════════════════════════════════════════════════════════════
+
+PRI hsEnter()
+' Enter high speed by the documented entry, and take the values the frame is judged against.
+
+    sd.attemptHighSpeed()
+    hsActive0 := sd.isHighSpeedActive()
+    hsHz0 := sd.getSPIFrequency()
+    crcMis0 := sd.getCRCMismatchCount()
+    crcRetry0 := sd.getCRCRetryCount()
+    wRetry0 := sd.getWriteCRCRetryCount()
+
+PRI hsFrame()
+' The HS_FRAME_CHECKS checks every high-speed test makes around its I/O, still in high speed.
+
+    utils.evaluateSubBool(hsActive0, @"isHighSpeedActive() before the I/O", true)
+    utils.evaluateSubValue(hsHz0, @"getSPIFrequency() before the I/O: RT_HS_HZ", utils.RT_HS_HZ)
+    utils.evaluateSubBool(sd.isHighSpeedActive(), @"isHighSpeedActive() after the I/O", true)
+    utils.evaluateSubValue(sd.getSPIFrequency(), @"getSPIFrequency() after the I/O: RT_HS_HZ", utils.RT_HS_HZ)
+    utils.evaluateSubValue(sd.getCRCMismatchCount() - crcMis0, @"read CRC mismatches across the I/O", 0)
+    utils.evaluateSubValue(sd.getCRCRetryCount() - crcRetry0, @"read CRC retries across the I/O", 0)
+    utils.evaluateSubValue(sd.getWriteCRCRetryCount() - wRetry0, @"write CRC re-sends across the I/O", 0)
+
+PRI hsLeave()
+' Leave high speed for the default rate, where the oracle reads.
+
+    sd.setSPISpeed(DEFAULT_REQUEST_HZ)
+    utils.evaluateSubBool(NOT sd.isHighSpeedActive() AND sd.getSPIFrequency() == utils.RT_DEFAULT_HZ, @"left high speed: isHighSpeedActive() FALSE and getSPIFrequency() RT_DEFAULT_HZ", true)
+
+PRI finishTest()
+' The buffer guards, then the test's score.
+
+    utils.checkGuard(@bigBuf_guard, @"bigBuf guard")
+    utils.checkGuard(@cmpBuf_guard, @"cmpBuf guard")
+    utils.checkGuard(@helperBuf_guard, @"helperBuf guard")
+    utils.showSubTestResults()
+
+PRI placeRegion(first, count, phase) : bWrote, bVerified | done, chunk, idx, status
+' Write region sectors first .. first + count - 1 at the default rate, each its phase's seed, in
+' CMD25 runs of up to 64, then read them back the same way and compare every sector.
+'
+' @returns bWrote - TRUE when every write returned SUCCESS
+' @returns bVerified - TRUE when every sector read back as written
+
+    bWrote := true
+    done := 0
+    repeat while done < count
+        chunk := (count - done) <# BIG_SECTORS
+        repeat idx from 0 to chunk - 1
+            utils.fillBufferWithSeededPattern(@bigBuf + idx * SECTOR_BYTES, SECTOR_BYTES, seedOf(phase, first + done + idx))
+        if sd.writeSectorsRaw(regionLba + first + done, chunk, @bigBuf) <> sd.SUCCESS
+            bWrote := false
+        done += chunk
+    status, idx := oracleSectors(first, count, phase)
+    bVerified := status == sd.SUCCESS AND idx == 0
+
+PRI oracleSectors(first, count, phase) : status, nBad | done, chunk, idx, st
+' Read region sectors first .. first + count - 1 at the default rate in CMD18 runs of up to 64 and
+' compare each with its phase's seed.
+'
+' @returns status - SUCCESS, or the first read's error
+' @returns nBad - sectors that differ, or could not be read
+
+    status := sd.SUCCESS
+    nBad := 0
+    done := 0
+    repeat while done < count
+        chunk := (count - done) <# BIG_SECTORS
+        bytefill(@cmpBuf, $E7, chunk * SECTOR_BYTES)
+        st := sd.readSectorsRaw(regionLba + first + done, chunk, @cmpBuf)
+        if st <> sd.SUCCESS
+            if status == sd.SUCCESS
+                status := st
+            nBad += chunk
+        else
+            repeat idx from 0 to chunk - 1
+                if utils.firstSeededPatternMismatch(@cmpBuf + idx * SECTOR_BYTES, SECTOR_BYTES, seedOf(phase, first + done + idx)) <> -1
+                    nBad++
+        done += chunk
+    if nBad > 0
+        utils.noteValues4(@"   oracle: %u of %u sectors from region sector %u differ (first read status %d)", nBad, count, first, status)
+
+PRI fileOracle(dirClus, pSfn, pName, expSize, salt) : clus | status, sector, ofs, size, length, bad, expLen, cb
+' Four checks of one file, read raw at the default rate: its entry is found once, its size, its
+' chain ends at the length the size needs with FAT1 = FAT2 at every cluster, and every byte is its
+' pattern. The entry's sector and the chain's FAT sectors go on the allow list.
+'
+' @param dirClus - Its directory's first cluster, map.ROOT_DIR for the root, -1 for a directory that is not there
+' @returns clus - Its first cluster, 0 when the entry was not found
+
+    utils.noteValue(@"   oracle: %s", pName)
+    clus := 0
+    size := -1
+    status, sector, ofs := map.findEntry83(dirClus, pSfn)
+    if status == sd.SUCCESS
+        status := map.readEntry(sector, ofs, @entBuf)
+    if status == sd.SUCCESS
+        allowAdd(sector)
+        clus := map.entryCluster(@entBuf)
+        size := map.entrySize(@entBuf)
+    utils.evaluateSubValue(status, @"its entry is found once and read raw", sd.SUCCESS)
+    utils.evaluateSubValue(size, @"its entry's size", expSize)
+    cb := map.clusterBytes()
+    expLen := (expSize + cb - 1) / cb
+    length, _, status := map.chainWalk(clus, expLen, map.CHECK_FAT2)
+    utils.evaluateSubBool(status == sd.SUCCESS AND length == expLen, @"its chain ends at the length its size needs, FAT1 = FAT2 at every cluster", true)
+    if map.isDataCluster(clus)
+        allowChain(clus)
+    bad, status := map.verifyFilePattern(clus, 0, expSize, salt)
+    if status <> sd.SUCCESS
+        bad := -2
+    utils.evaluateSubValue(bad, @"its first byte read raw that is not its pattern (-1 none, -2 unread)", -1)
+
+PRI setupRegion() : bOk | status
+' The oracle's geometry, then the scratch region from the card's own MBR and boot sector, free in
+' FAT1, and the sectors either side of it as found.
+
+    bOk := false
+    status := map.loadVolume()
+    if status <> sd.SUCCESS OR map.fatCount() <> 2
+        utils.noteValues2(@"   the oracle's loadVolume() returned %d with %d FATs", status, map.fatCount())
+        return
+    status := sd.readSectorRaw(0, @sectorBuf)
+    if status == sd.SUCCESS
+        status := sd.readSectorRaw(utils.scratchBootSector(@sectorBuf), @bootBuf)
+    if status <> sd.SUCCESS
+        return
+    regionLba := utils.scratchRegion(@sectorBuf, @bootBuf, sd.cardSizeSectors(), SCRATCH_SECTORS)
+    if regionLba < 0
+        return
+    status := sd.readSectorRaw(utils.scratchFatSector(), @sectorBuf)
+    if status <> sd.SUCCESS OR utils.scratchClustersFree(@sectorBuf) <> 0
+        return
+    nbrLoOk := sd.readSectorRaw(regionLba - 1, @nbrBefore) == sd.SUCCESS
+    nbrHiOk := sd.readSectorRaw(regionLba + SCRATCH_SECTORS, @nbrBefore + SECTOR_BYTES) == sd.SUCCESS
+    bOk := true
+
+PRI neighboursUnchanged() : bSame
+' The sectors either side of the region against the copies setupRegion() took. A neighbour past the
+' card's end was never read and is not compared.
+
+    bSame := true
+    if nbrLoOk
+        bSame &= sd.readSectorRaw(regionLba - 1, @sectorBuf) == sd.SUCCESS AND utils.bytesEqual(@sectorBuf, @nbrBefore, SECTOR_BYTES)
+    if nbrHiOk
+        bSame &= sd.readSectorRaw(regionLba + SCRATCH_SECTORS, @sectorBuf) == sd.SUCCESS AND utils.bytesEqual(@sectorBuf, @nbrBefore + SECTOR_BYTES, SECTOR_BYTES)
+
+PRI deleteLeftovers() | idx
+' Remove every file and the directory a run left, so each create starts fresh. A volume formatted
+' for the suite holds none of them, and the deletes then report E_FILE_NOT_FOUND.
+
+    sd.deleteFile(@nameD)
+    sd.deleteFile(@nameE)
+    sd.deleteFile(@dirName)
+    sd.deleteFile(@nameA)
+    sd.deleteFile(@nameB)
+    sd.deleteFile(@nameC)
+    sd.deleteFile(@nameF)
+    sd.deleteFile(@nameJ)
+    repeat idx from 0 to HELPER_COUNT - 1
+        sd.deleteFile(helperName(idx))
+
+PRI snapTake() | status, nFat
+' The snapshot "nothing else changed" is judged against, taken at the default rate before a test
+' enters high speed. The allow list starts empty.
+
+    allowCount := 0
+    allowOverflow := false
+    nFat := SNAP_FAT_SECTORS <# map.sectorsPerFat()
+    map.snapInit(@snapTab, SNAP_CAP)
+    status := map.snapAdd(@snapTab, map.fatStart(0), nFat)
+    if status == sd.SUCCESS
+        status := map.snapAdd(@snapTab, map.fatStart(1), nFat)
+    if status == sd.SUCCESS AND map.fsInfoSector() <> -1
+        status := map.snapAdd(@snapTab, map.fsInfoSector(), 1)
+    if status == sd.SUCCESS
+        status := map.snapAddDirectory(@snapTab, map.ROOT_DIR)
+    if status == sd.SUCCESS AND subdirClus <> 0
+        status := map.snapAddDirectory(@snapTab, subdirClus)
+    if status == sd.SUCCESS AND nbrLoOk
+        status := map.snapAdd(@snapTab, regionLba - 1, 1)
+    if status == sd.SUCCESS AND nbrHiOk
+        status := map.snapAdd(@snapTab, regionLba + SCRATCH_SECTORS, 1)
+    snapStatus := status
+
+PRI snapCheck() | status, nChanged, nUnexpected, firstSector, bClean, newCount
+' One check: every snapshot sector that changed is on the allow list. The list gets the driver's
+' volume-mark sectors and FSInfo here; the test has added its own entries and chains.
+
+    newCount := map.addVolumeMarkSectors(@allowList, allowCount, ALLOW_CAP)
+    if newCount < 0
+        allowOverflow := true                                                   ' no room: the check fails rather than allow less
+    else
+        allowCount := newCount
+    allowAdd(map.fsInfoSector())
+    nChanged := 0
+    nUnexpected := map.SNAP_COUNT_UNKNOWN
+    firstSector := -1
+    status := snapStatus
+    if status == sd.SUCCESS
+        nChanged, status := map.snapRecheck(@snapTab)
+    if status == sd.SUCCESS
+        status, nUnexpected, firstSector := map.snapUnexpected(@snapTab, @allowList, allowCount)
+    bClean := status == sd.SUCCESS AND nUnexpected == 0 AND NOT allowOverflow
+    ifnot bClean
+        utils.noteValues5(@"   snapshot: status %d, %u sectors changed, %u not allowed, the first %d, allow list full %d", status, nChanged, nUnexpected, firstSector, allowOverflow <> 0)
+    utils.evaluateSubBool(bClean, @"nothing else changed: FATs, directories, FSInfo, the region's neighbours, outside the test's own sectors", true)
+
+PRI allowAdd(sector) | idx
+' One sector on the allow list, once.
+
+    if sector < 0
+        return
+    if allowCount > 0
+        repeat idx from 0 to allowCount - 1
+            if allowList[idx] == sector
+                return
+    if allowCount < ALLOW_CAP
+        allowList[allowCount] := sector
+        allowCount++
+    else
+        allowOverflow := true
+
+PRI allowChain(firstClus) | length, status, idx, cellSector
+' The FAT sectors, in both FATs, that hold the cells of a chain.
+
+    length, status := map.chainList(firstClus, @chainBuf, CHAIN_MAX)
+    if length > 0
+        repeat idx from 0 to length - 1
+            cellSector := chainBuf[idx] >> map.CELL_SHIFT
+            allowAdd(map.fatStart(0) + cellSector)
+            allowAdd(map.fatStart(1) + cellSector)
+
+PRI awaitAsync(startStatus) : got | started
+' The result of this cog's async operation: its completion polled against a getms() deadline in
+' short waits, then getResult(). A start that was refused is its own result.
+'
+' @param startStatus - startReadHandle()'s or startWriteHandle()'s return: PENDING when it started
+' @returns got - the operation's count, or a negative code
+
+    if startStatus <> sd.PENDING
+        return (startStatus < 0) ? startStatus : -1
+    started := getms()
+    repeat until sd.isComplete() OR getms() - started > ASYNC_TIMEOUT_MS
+        waitms(1)
+    got := sd.getResult()
+
+PRI seedOf(phase, idx) : seed
+' The seeded pattern's seed for a region sector in a phase, from the run's nonce. Within a phase
+' the 256 sectors of the region have 256 seeds; across the phases one sector has six.
+
+    seed := (nonceLow + phase * PHASE_STEP + idx) & $FF
+
+PRI secondReadSeed(seedFirst, s2) : seed
+' The seed the known answer's second read must hold: the one written last. The mutated build asks
+' for the stale one, which the media check must then fail.
+
+#ifdef HSI_MUTATE
+    seed := seedFirst
+#else
+    seed := s2
+#endif
+
+PRI kaCheck(bPass, pMsg, pFirst, pWhy) : pFirstOut
+' One known-answer check, scored; the first failing check's verdict line is kept.
+
+    utils.evaluateSubBool(bPass, pMsg, true)
+    pFirstOut := pFirst
+    if NOT bPass AND pFirst == 0
+        pFirstOut := pWhy
+
+PRI hsTitle(testNum) : pText
+
+    pText := lookupz(testNum - 4 : @txtTest4, @txtTest5, @txtTest6, @txtTest7, @txtTest8, @txtTest9, @txtTest10, @txtTest11, @txtTest12, @txtTest13)
+
+PRI f10Name(fileIdx) : pText
+
+    pText := lookupz(fileIdx : @nameB, @nameC, @nameD, @nameE)
+
+PRI f10Sfn(fileIdx) : pText
+
+    pText := lookupz(fileIdx : @sfnB, @sfnC, @sfnD, @sfnE)
+
+PRI f10Dir(fileIdx) : clus
+' Test 10's files B and C are in the root, D and E in the subdirectory (-1 when it was not made).
+
+    if fileIdx < 2
+        return map.ROOT_DIR
+    clus := (subdirClus <> 0) ? subdirClus : -1
+
+PRI helperName(idx) : pText
+
+    pText := lookupz(idx : @nameG, @nameH, @nameI)
+
+PRI helperSfn(idx) : pText
+
+    pText := lookupz(idx : @sfnG, @sfnH, @sfnI)
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

@@ -1,30 +1,26 @@
+{Spin2_v46}
 '' =================================================================================================
 ''
-''   File....... fatchain_moved_pending.spin2
-''   Purpose.... Tests the FAT-maintenance silo gave away, each waiting here for the suite that
-''               receives it
+''   File....... SD_RT_write_read_seek_tests.spin2
+''   Purpose.... The tier-2 write, read and seek suite: what one handle does when calls of more than
+''               one silo are interleaved on it, each judged by the handle's own answers and by
+''               what raw sector reads show on the card
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JUL 2026
-''   Updated.... 14 NOV 2026
+''   Updated.... 20 NOV 2026
 ''
 '' =================================================================================================
 ''
-'' PENDING, NOT SWEPT. Each test here asserts the error contract of a call that reads a chain
-'' without changing the FAT, or a tier-2 clause, and so belongs to another silo than the FAT-
-'' maintenance one (SD_RT_fatchain_tests), which keeps the rules that change the FAT and
-'' deleteFile()'s chain side. Each waits here, tagged with its tier and destination, until it is
-'' placed in its receiving suite. The file compiles on its own and runs with the same template as
-'' every suite.
-''
 '' Tests:
-''   - [tier 2, write-read-seek: a tier-2 suite not yet made] a cross-boundary in-place overwrite
-''     follows the chain: "3-cluster overwrite-first-2 preserves tail"
-''   - [tier 2, write-read-seek: a tier-2 suite not yet made] writeHandle() overwriting in place
-''     stops at the same four links
-''   - [tier 1, directory: SD_RT_directory_tests] changeDirectory() refuses a directory whose
-''     entry names a cluster past the volume
+''   - a cross-boundary in-place overwrite follows the chain: "3-cluster overwrite-first-2
+''     preserves tail"
+''   - writeHandle() overwriting in place stops with E_BAD_CHAIN at a link of 0, a link of 1, the
+''     bad-cluster mark and a link past the volume's last cluster, each planted in FAT1 raw
+''   - a write that leaves data unwritten in the handle's buffer, then a seek to 0 on the same
+''     handle, then a read of it back through that handle: "Unsynced write survives cross-sector
+''     seek"
 ''
 '' readHandle() at the same four links, and openFileRead() of an entry whose first cluster is 1,
 '' past the volume, or 2^31 and above, are the file-read silo's (SD_RT_read_write_tests);
@@ -43,13 +39,34 @@
 
 CON
 
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
      _CLKFREQ        = 320_000_000
+#endif
 
      ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
      ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
      ' cogs are the observer (cog 0) and the suite (cog 1); it starts no helper cog, and the
      ' driver's worker (cog 2) is never in the mask. Cog map: isp_rt_utilities COG_*.
      DEBUG_COGS      = %0000_0011
+
+     ' The debug channels this suite compiles: the one set every suite and isp_rt_utilities
+     ' share, chosen by -D VERBOSE_DIAG (see RT_DEBUG_MASK there).
+     DEBUG_MASK      = utils.RT_DEBUG_MASK
 
      ' The debugger's receive pin, and the pin it holds the clock frequency on between debug
      ' interrupts. The default (P63) is the bus monitor's SCK lane, so it moves to P54. P54 must
@@ -66,10 +83,10 @@ CON
      SD_MISO = 18
      SD_SCK  = 21
 #else
-     SD_CS   = 60
-     SD_MOSI = 59
-     SD_MISO = 58
-     SD_SCK  = 61
+     SD_CS   = mon.SD_CS
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
 #endif
 
      ' Per-cluster fill values -- distinct so a mis-linked/orphaned cluster is detectable.
@@ -110,6 +127,8 @@ CON
      ' The file operation hotPathCase() runs over a planted bad link
      OP_WRITE           = 2                             ' overwrite in place across the link
 
+     DIRTY_BYTES     = 600                              ' the dirty-seek test's write: crosses the first sector boundary
+
 ' Raw sector access enables geometry helpers used by the precondition gate.
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_RAW
@@ -121,12 +140,15 @@ CON
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #else
 #pragma exportdef SD_INCLUDE_RAW
+#ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
 #endif
 
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
+    map   : "isp_rt_filemap"                    ' the raw-read oracle: keeps and restores FAT[1]; declares the driver with the same overrides, so one image
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
 
 DAT
@@ -136,9 +158,7 @@ fcFileA         BYTE    "FCHAINA.BIN", 0                ' Group A: 3-cluster cha
 fcFileA83       BYTE    "FCHAINA BIN", 0                ' ... the same name as it sits in a directory entry
 chainCName      BYTE    "CHAINC.BIN", 0                 ' Group C: two-cluster file whose link is planted bad
 chainC83        BYTE    "CHAINC  BIN", 0                ' ... the same name as it sits in a directory entry
-chainDName      BYTE    "CHAIND", 0                     ' Group C: directory whose entry's first cluster is planted bad
-chainD83        BYTE    "CHAIND     ", 0                ' ... the same name as it sits in a directory entry
-rootPath        BYTE    "/", 0
+testDirty       BYTE    "RTDIRTY.BIN", 0                ' the dirty-seek test's file
 
 ' SETUP step names, selected by the SS_* codes above. DAT strings rather than debug()
 ' format literals, so naming the step costs nothing against the 16 KB DEBUG data cap.
@@ -165,18 +185,13 @@ saveFat         BYTE    0[sd.SECTOR_SIZE]               ' FAT1 sector holding th
 saveFat2        BYTE    0[sd.SECTOR_SIZE]               ' FAT2 sector holding the first cluster's link
 saveDir         BYTE    0[sd.SECTOR_SIZE]               ' directory sector holding the fixture file's entry
 saveWild        BYTE    0[sd.SECTOR_SIZE]               ' first sector of the cluster a planted link names, when the card has it
-saveDirD        BYTE    0[sd.SECTOR_SIZE]               ' directory sector holding the CHAIND entry
-fat1Buffer      BYTE    0[sd.SECTOR_SIZE]               ' saveFat1()/restoreFat1() read-modify-write buffer; nothing else uses it
+dirtyBuf        BYTE    0[DIRTY_BYTES]                  ' the dirty-seek test's write, then its read-back
 
-' FAT[1] as the suite found it, in both FATs, and where those FATs start. The groups that plant
-' a link the volume cannot have make the driver latch the volume as corrupt, and it then
-' leaves FAT[1]'s clean-shutdown bit clear at every later unmount; the suite writes the found
-' value back after its last unmount, so the card is handed on as it was handed in.
+' FAT[1] is kept by map.saveFat1(). The groups that plant a link the volume cannot have make the
+' driver latch the volume as corrupt, and it then leaves FAT[1]'s clean-shutdown bit clear at every
+' later unmount; the suite writes the found value back after its last unmount, so the card is
+' handed on as it was handed in.
                 ALIGNL
-fat1Found       LONG    0[2]
-fatSecFound     LONG    0
-secPerFatFound  LONG    0
-bFat1Found      LONG    FALSE
 
 ' Volume geometry read from the card by loadGeometry(), never from the driver.
 geoValid        LONG    0                               ' 1 once loadGeometry() succeeded
@@ -204,6 +219,24 @@ CON { suite cog }
   ' full sweep has reported them -- never up from a guess.
   SUITE_STACK_LONGS = 1024
 
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(), counted path by path from the source:
+  ' EXPECT_TESTS is every test the suite opens, and EXPECT_FIXED_CHECKS the sub-checks of those
+  ' tests. No test is card-dependent, so the list below is empty.
+  '
+  '   worker cog (0 checks) + overwrite-first-2 (6) + four writeHandle() link cases (6 each, 24)
+  '   + dirty-buffer seek (7) + closing (2) = 8 tests, 39 checks
+  '
+  ' A test or a check added or removed changes the run's count and fails the run until the number
+  ' here is counted again from a transcript.
+  EXPECT_TESTS         = 8
+  EXPECT_FIXED_CHECKS  = 39
+
+DAT { suite declaration }
+
+cardDependentTests LONG 0
+
 DAT { suite cog }
 
 ' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
@@ -226,39 +259,62 @@ PUB go() | suiteCog
 '' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
 '' Emitted from the body it would end the harness capture before the stack was read.
 
-    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status
+PRI runSuiteBody() | status, bWorkerRuns
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
+'
+' It is also the one place the driver session ends, so an early return from runTests() still
+' unmounts and stops. unmount() returns SUCCESS on a volume that is already unmounted, and
+' E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's cog just
+' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop() halts
+' the worker and returns the status of its own final unmount, which is only a real unmount when a
+' volume is still mounted; it is expected to return SUCCESS, and also E_NOT_MOUNTED when no worker
+' ran. Both results are scored. FAT[1] is written back after the unmount.
+'
+' @local status - unmount()'s, then stop()'s status
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 
     runTests()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
-    restoreFat1()
-    utils.startTest(@"unmount() and stop() return SUCCESS")
+    if map.fat1Saved()                                  ' best effort, as cleanup is: a failure is reported, not scored
+        if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) <> sd.SUCCESS
+            utils.note(@"  restoreFat1: the card did not start in raw mode; FAT[1] left as the last unmount wrote it")
+        elseif NOT map.restoreFat1()
+            utils.note(@"  restoreFat1: FAT[1] did not read back as found in both FATs")
+    utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)    ' E_NOT_MOUNTED here is a failure: the worker was already stopped
-    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
 PRI runTests() | status, handle, secPerClus, clusterBytes, freeSec, freeClus, needClus, totalSec, secIdx, clusIdx, bytesRead, bytesTotal, expectVal, fullReadOk, headOk, tailOk, setupOk, setupWhy, setupStep, setupClus, setupSec, setupHErr, written, rawLen, rawLast, tailRawOk
-'' Main entry point for the write-path FAT-chain regression tests
+'' Main entry point for the write, read and seek tests
 ''
-'' Group A proves a cross-boundary in-place overwrite follows the FAT chain.
+'' Group A proves a cross-boundary in-place overwrite follows the FAT chain, group C that a write
+'' stops at a link the volume cannot have, and group D that a seek keeps unflushed data.
 
     debug(" ")
-    debug("==============================================")
-    debug("  SD Card Driver - tests moved from the FAT-maintenance silo (pending)")
-    debug("==============================================")
+    utils.note(@"==============================================")
+    utils.note(@"  SD Card Driver - Write, Read and Seek Tests")
+    utils.note(@"==============================================")
 
     ' Mount the card first
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
@@ -268,14 +324,15 @@ PRI runTests() | status, handle, secPerClus, clusterBytes, freeSec, freeClus, ne
 
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
-    saveFat1()
+    if loadGeometry() == sd.SUCCESS         ' the geometry is read raw here, for everything below
+        map.saveFat1()                      ' FAT[1] of both FATs as the suite found it, for map.restoreFat1()
 
     ' ------------------------------------------------------------------
     ' Precondition gate -- geometry + free space.  Local-first idiom:
     ' resolve each driver query into its own local BEFORE combining, so
     ' two worker-routed calls are never chained in one Spin2 expression.
     ' ------------------------------------------------------------------
-    ' The cluster size is the BPB's, read raw by saveFat1() above; the driver's getters are
+    ' The cluster size is the BPB's, read raw by loadGeometry() above; the driver's getters are
     ' compared with it and a disagreement is printed. A card whose geometry could not be read
     ' leaves both at 0, which the gate below refuses.
     secPerClus   := geoSecPerClus
@@ -437,20 +494,24 @@ PRI runTests() | status, handle, secPerClus, clusterBytes, freeSec, freeClus, ne
         ' ==============================================================
         chainRulebookGroup()
 
+    ' ==================================================================
+    ' GROUP D - a write, a seek and a read on one handle
+    ' ==================================================================
+    dirtyGroup()
+
     ' ------------------------------------------------------------------
     ' Teardown: runSuiteBody() unmounts and stops
     ' ------------------------------------------------------------------
     debug(" ")
 
 PRI chainRulebookGroup() | bOk, status
-' Group C: a cluster link the volume cannot have stops a read-only walk with E_BAD_CHAIN, and
-' nothing is written.
+' Group C: a cluster link the volume cannot have stops a write with E_BAD_CHAIN, and nothing is
+' written through it.
 '
 ' Builds a two-cluster file, then for each value a corrupt FAT can hold in place of the file's
 ' first link (0 = free, 1 = reserved, the bad-cluster mark, a number past the volume's last
-' cluster) plants it in FAT1 with a raw write and drives an in-place overwrite across it; then
-' plants a directory entry's own first cluster for changeDirectory(). Every case puts
-' the card's sectors back, whatever it found.
+' cluster) plants it in FAT1 with a raw write and drives an in-place overwrite across it. Every
+' case puts the card's sectors back, whatever it found.
 '
 ' @local bOk - A setup step succeeded
 ' @local status - Status of the closing delete
@@ -474,10 +535,6 @@ PRI chainRulebookGroup() | bOk, status
     hotPathCase(@"writeHandle() stops at a link of 1", 1, OP_WRITE)
     hotPathCase(@"writeHandle() stops at the bad-cluster mark", FAT_BAD_CLUSTER_MARK, OP_WRITE)
     hotPathCase(@"writeHandle() stops at a link past the volume's last cluster", geoTotalClus + 2, OP_WRITE)
-
-    ' A directory entry's own first cluster is judged before any sector is derived from it: a
-    ' number past the volume names no cluster.
-    entryClusterDirCase()
 
     status := sd.deleteFile(@chainCName)
     if status <> sd.SUCCESS
@@ -581,120 +638,44 @@ PRI hotPathCase(pTitle, plantValue, fileOp) | status, handle, secIdx, count, bGo
     utils.evaluateSubBool(bRestored, @"card restored to the pristine fixture", true)
     utils.showSubTestResults()
 
-PRI plantEntryImage(pImage, plantValue, plantSize)
-' Patch the fixture's directory entry inside a copy of its sector: first cluster and size.
+PRI dirtyGroup() | status, handle, bytesRead, closeStatus
+' A cross-sector seek on a write handle with unflushed data must keep that data: the read-back
+' through the same handle must return it.
 '
-' @param pImage - Pointer to a sector image holding the entry at geoEntryOfs
-' @param plantValue - The 32-bit first cluster to store, high word and low word
-' @param plantSize - The file size to store
+' @local status - A step's status
+' @local handle - createFileNew()'s handle
+' @local bytesRead - readHandle()'s answer
+' @local closeStatus - closeFileHandle()'s status
 
-    BYTE[pImage][geoEntryOfs + sd.DE_CLUS_LO_OFFSET] := plantValue
-    BYTE[pImage][geoEntryOfs + sd.DE_CLUS_LO_OFFSET + 1] := plantValue >> 8
-    BYTE[pImage][geoEntryOfs + sd.DE_CLUS_HI_OFFSET] := plantValue >> 16
-    BYTE[pImage][geoEntryOfs + sd.DE_CLUS_HI_OFFSET + 1] := plantValue >> 24
-    utils.wr32(pImage, geoEntryOfs + sd.DE_FILESIZE_OFFSET, plantSize)
+    utils.startTestGroup(@"Dirty-Buffer Seek Integrity")
 
-PRI entryClusterDirCase() | status, startClstr, wildSector, bWildReadable, bWildNamed, bKept, bPlanted, cdStatus, bOk
-' Group C: changeDirectory() into a directory whose entry names a cluster past the volume is
-' refused with E_BAD_CHAIN, leaves the caller's directory where it was, and writes nothing.
-' Makes the directory, plants the cluster in its entry, then puts the entry back and shows
-' the directory can be entered again.
-'
-' @local status - Result of the step in hand
-' @local startClstr - The directory's first cluster as the card holds it
-' @local wildSector - First sector of the cluster the planted entry names
-' @local bWildReadable - The planted cluster gives a real 32-bit sector number, the card has that sector and it is not the entry's own sector
-' @local bWildNamed - The sector address the entry gives fits in 32 bits
-' @local bKept - The sectors read back as they must be
-' @local bPlanted - The planted entry reads back as planted
-' @local cdStatus - Result of the changeDirectory() that must be refused
-' @local bOk - The directory was made, its cluster is the volume's and its entry was captured
+    utils.startTest(@"Unsynced write survives cross-sector seek")
+    utils.setCheckCountPerTest(7)
+    sd.deleteFile(@testDirty)
+    handle := sd.createFileNew(@testDirty)
+    utils.evaluateSubBool(handle >= 0, @"createFileNew()", true)
+    if handle >= 0
+        utils.fillBufferWithNonce(@dirtyBuf, DIRTY_BYTES, 0)    ' the per-run nonce pattern, from position 0
+        status := sd.writeHandle(handle, @dirtyBuf, DIRTY_BYTES)
+        utils.evaluateSubValue(status, @"write 600 bytes", DIRTY_BYTES)
+        status := sd.seekHandle(handle, 0)
+        utils.evaluateSubValue(status, @"seek to 0 with dirty buffer", sd.SUCCESS)
+        bytefill(@dirtyBuf, 0, DIRTY_BYTES)
+        bytesRead := sd.readHandle(handle, @dirtyBuf, DIRTY_BYTES)
+        utils.evaluateSubValue(bytesRead, @"read-back 600 bytes", DIRTY_BYTES)
+        utils.evaluateSubBool(utils.verifyBufferNonce(@dirtyBuf, DIRTY_BYTES, 0), @"data intact after dirty seek", true)
+        closeStatus := sd.closeFileHandle(handle)
+        utils.evaluateSubValue(closeStatus, @"closeFileHandle()", sd.SUCCESS)
+    else
+        ' The gated checks are scored as failures so the record names the create that failed
+        utils.evaluateSubValue(-1, @"write 600 bytes", DIRTY_BYTES)
+        utils.evaluateSubValue(-1, @"seek to 0 with dirty buffer", sd.SUCCESS)
+        utils.evaluateSubValue(-1, @"read-back 600 bytes", DIRTY_BYTES)
+        utils.evaluateSubBool(false, @"data intact after dirty seek", true)
+        utils.evaluateSubValue(-1, @"closeFileHandle()", sd.SUCCESS)
 
-    utils.startTest(@"changeDirectory() refuses a directory whose entry names a cluster past the volume")
-    utils.setCheckCountPerTest(6)
-
-    sd.deleteFile(@chainDName)
-    status := sd.newDirectory(@chainDName)
-    startClstr := findStartCluster(@chainD83)
-    bOk := (status == sd.SUCCESS AND startClstr +>= sd.ROOT_CLUSTER AND startClstr +<= geoTotalClus + 1)
-    if bOk                                                  ' its own if: Spin2's AND evaluates both sides, so the entry's sector would be read into saveDirD after a failed step
-        bOk := (sd.readSectorRaw(geoEntrySec, @saveDirD) == sd.SUCCESS)
-    ifnot bOk
-        ' The six checks below are scored as the failures they are: a gate that returned with none
-        ' executed would leave the test with no record at all
-        debug("  SETUP FAILED - the directory was not made, its first cluster is not one of the volume's, or its entry was not captured")
-        repeat 6
-            utils.evaluateSubBool(false, @"SETUP: directory made and its entry captured", true)
-        utils.showSubTestResults()
-        sd.deleteFile(@chainDName)
-        return
-
-    wildSector, bWildNamed := wildSectorOf(geoTotalClus + 2)
-    bWildReadable := false
-    if bWildNamed AND wildSector <> geoEntrySec
-        bWildReadable := (sd.readSectorRaw(wildSector, @saveWild) == sd.SUCCESS)
-
-    bytemove(@planBuf, @saveDirD, sd.SECTOR_SIZE)
-    plantEntryImage(@planBuf, geoTotalClus + 2, 0)
-    status := writeGuarded(geoEntrySec, @planBuf)
-    bPlanted := (status == sd.SUCCESS AND sectorIs(geoEntrySec, @planBuf))
-    utils.evaluateSubBool(bPlanted, @"entry planted", true)
-
-    cdStatus := sd.changeDirectory(@chainDName)
-    sd.changeDirectory(@rootPath)                       ' whatever the driver did, the caller is back at the root
-    utils.evaluateSubValue(cdStatus, @"changeDirectory() refuses with E_BAD_CHAIN", sd.E_BAD_CHAIN)
-
-    bKept := true
-    if bWildReadable
-        bKept := sectorIs(wildSector, @saveWild)
-    utils.evaluateSubBool(bKept, @"the sector the entry names is unchanged", true)
-
-    status := writeGuarded(geoEntrySec, @saveDirD)
-    utils.evaluateSubBool(status == sd.SUCCESS AND sectorIs(geoEntrySec, @saveDirD), @"entry restored", true)
-
-    status := sd.changeDirectory(@chainDName)
-    sd.changeDirectory(@rootPath)
-    utils.evaluateSubValue(status, @"the restored directory can be entered again", sd.SUCCESS)
-    utils.evaluateSubValue(sd.deleteFile(@chainDName), @"delete the directory", sd.SUCCESS)
+    utils.evaluateSubValue(sd.deleteFile(@testDirty), @"cleanup deleteFile()", sd.SUCCESS)
     utils.showSubTestResults()
-
-PRI saveFat1() | copyIdx
-' Keep FAT[1] from both FATs, read raw while the volume is mounted, and where the FATs start,
-' for restoreFat1(). The FAT position comes from the card's own geometry. Leaves bFat1Found
-' FALSE if the geometry or either read fails, and nothing is restored.
-'
-' @local copyIdx - 0 for FAT1, 1 for FAT2
-
-    bFat1Found := (loadGeometry() == sd.SUCCESS)
-    if bFat1Found
-        fatSecFound := geoFatSec
-        secPerFatFound := geoSecPerFat
-        repeat copyIdx from 0 to 1
-            if sd.readSectorRaw(fatSecFound + copyIdx * secPerFatFound, @fat1Buffer) == sd.SUCCESS
-                fat1Found[copyIdx] := LONG[@fat1Buffer + sd.FAT1_CELL_OFFSET]
-            else
-                bFat1Found := FALSE
-
-PRI restoreFat1() | copyIdx
-' Write FAT[1] back in both FATs as saveFat1() found it, by raw read-modify-write of each
-' FAT's first sector. Runs after the last unmount, in raw mode, so no later driver write of
-' FAT[1] follows it. Best effort, as cleanup is: a failure is reported, not scored.
-'
-' @local copyIdx - 0 for FAT1, 1 for FAT2
-
-    ifnot bFat1Found
-        return
-    if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) <> sd.SUCCESS
-        debug("  restoreFat1: the card did not start in raw mode; FAT[1] left as the last unmount wrote it")
-        return
-    repeat copyIdx from 0 to 1
-        if sd.readSectorRaw(fatSecFound + copyIdx * secPerFatFound, @fat1Buffer) == sd.SUCCESS
-            if LONG[@fat1Buffer + sd.FAT1_CELL_OFFSET] <> fat1Found[copyIdx]
-                LONG[@fat1Buffer + sd.FAT1_CELL_OFFSET] := fat1Found[copyIdx]
-                if writeGuarded(fatSecFound + copyIdx * secPerFatFound, @fat1Buffer) <> sd.SUCCESS
-                    debug("  restoreFat1: write of FAT", udec_(copyIdx + 1), "'s first sector failed")
-        else
-            debug("  restoreFat1: read of FAT", udec_(copyIdx + 1), "'s first sector failed")
 
 PRI restoreChainImages() : bRestored | status, fatSector, fat2Sector
 ' Put every sector a Group C case could have changed back as it was captured, then read

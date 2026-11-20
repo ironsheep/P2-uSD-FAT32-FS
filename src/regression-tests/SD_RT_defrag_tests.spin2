@@ -14,8 +14,21 @@
 
 CON
 
-#ifdef SD_TEST_CLK_250
-     _CLKFREQ        = 250_000_000                ' clock-margin discriminator arm (symptom ledger C8)
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
 #else
      _CLKFREQ        = 320_000_000
 #endif
@@ -45,10 +58,10 @@ CON
      SD_MISO = 18
      SD_SCK  = 21
 #else
-     SD_CS   = 60
-     SD_MOSI = 59
-     SD_MISO = 58
-     SD_SCK  = 61
+     SD_CS   = mon.SD_CS                        ' the Edge socket's pins belong to the bus monitor
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
 #endif
      WRITE_SIZE      = 2048          ' Bytes per write chunk
      FILL_WRITES     = 32           ' Number of WRITE_SIZE writes to span multiple clusters (32*2048 = 64KB)
@@ -93,11 +106,27 @@ CON
 #define SD_INCLUDE_STACK_CHECK
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #else
+#ifndef RT_FLAGS_FROM_BUILD
 #pragma exportdef SD_INCLUDE_DEFRAG
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_DEBUG
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
+#endif
+#ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
+#endif
+
+' The two tests that arm a fault-injection hook are built when the driver has the hooks: always in this suite's
+' own flag block, and in a build that takes its flags from the build line (-D RT_FLAGS_FROM_BUILD) only when the
+' line names TEST_HOOKS. Without them each is opened and marked NOT RUN. Every other test needs DEFRAG, RAW and
+' DEBUG (the debug getters give the FAT's geometry for the raw planting), which the build line must name.
+#ifdef RT_FLAGS_FROM_BUILD
+#ifdef SD_INCLUDE_TEST_HOOKS
+#define DFR_HOOKS
+#endif
+#else
+#define DFR_HOOKS
 #endif
 
 OBJ
@@ -128,6 +157,10 @@ contig83        BYTE    "CONTIG  TXT", 0               ' CONTIG.TXT as it sits i
 
 ' Bad-link case: raw sector images (save* = as the card had them, plan* = patched copy, scratch = read-back)
 blScratch       BYTE    0[sd.SECTOR_SIZE]
+roFile          BYTE    "RTRO.TXT", 0                   ' the read-only file the compaction refusal is tried on
+roSfn           BYTE    "RTRO    TXT"
+roEntry         BYTE    0[sd.DIR_ENTRY_SIZE]            ' its directory entry as setRootAttr() read it back
+roSaved         BYTE    0[sd.DIR_ENTRY_SIZE]            ' the entry as it was when the file was marked read-only
 blPlan          BYTE    0[sd.SECTOR_SIZE]
 blSaveFat       BYTE    0[sd.SECTOR_SIZE]
 blSaveFat2      BYTE    0[sd.SECTOR_SIZE]
@@ -141,6 +174,40 @@ writeBuffer_guard BYTE  0[utils.GUARD_SIZE]
 readBuffer      BYTE    0[WRITE_SIZE]
 readBuffer_guard BYTE   0[utils.GUARD_SIZE]
 
+
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the suite
+  ' opens, a NOT RUN one included: each keeps its number on every card and in every build.
+  ' EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests, which run the
+  ' same checks on every card. A test added to or removed from the suite, or a check added to or
+  ' removed from one of those tests, changes the run's count and fails the run until the number
+  ' here is counted again. The numbers are a count of this source, confirmed by the first
+  ' transcript of a run on a card that runs everything. A build that takes its flags from the build
+  ' line without TEST_HOOKS (DFR_HOOKS undefined) marks tests 13, 23 and 24 NOT RUN, so it lists
+  ' them and counts the checks of the others.
+  EXPECT_TESTS         = 28
+#ifdef DFR_HOOKS
+  EXPECT_FIXED_CHECKS  = 89
+#else
+  EXPECT_FIXED_CHECKS  = 78
+#endif
+
+DAT { suite declaration }
+
+#ifdef DFR_HOOKS
+' The test numbers whose run depends on the card in the socket, ascending, zero-ended: none
+                ALIGNL
+cardDependentTests LONG 0
+#else
+' The tests whose run depends on the build, by number. Each is marked NOT RUN, and is held to its own
+' declared check count should it run:
+'   13  createFileContiguous() returns E_NO_CONTIGUOUS_SPACE when constrained (needs the hook that limits the FAT's clusters)
+'   23  createFileContiguous() keeps the high nibble of the cells it takes (8 checks; needs the hook that drops the sector caches)
+'   24  compactFile() of a read-only file returns E_FILE_PROTECTED (3 checks; the same)
+                ALIGNL
+cardDependentTests LONG 13, 23, 24, 0
+#endif
 
 CON { suite cog }
 
@@ -172,26 +239,44 @@ PUB go() | suiteCog
 '' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
 '' Emitted from the body it would end the harness capture before the stack was read.
 
-    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status
+PRI runSuiteBody() | status, bWorkerRuns
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
+'
+' It is also the one place the driver session ends, so an early return from runTests() still
+' unmounts and stops. unmount() returns SUCCESS on a volume that is already unmounted, and
+' E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's cog just
+' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop() halts
+' the worker and returns the status of its own final unmount, which is only a real unmount when a
+' volume is still mounted; it is expected to return SUCCESS, and also E_NOT_MOUNTED when no worker
+' ran. Both results are scored.
+'
+' @local status - unmount()'s, then stop()'s status
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 
     runTests()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
-    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)    ' E_NOT_MOUNTED here is a failure: the worker was already stopped
-    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
@@ -567,6 +652,7 @@ PRI runTests() | status, handle, hndl2, frags, bytesWritten, bytesRead, idx, sec
     ' so only clusters 3-19 are usable = 17 clusters. The request below asks for
     ' 1 MB, which exceeds 17 clusters at every cluster size the formatter emits.
     utils.startTest(@"createFileContiguous() returns E_NO_CONTIGUOUS_SPACE when constrained")
+#ifdef DFR_HOOKS
     sd.setTestMaxClusters(20)                                                    ' Limit FAT to 20 clusters (3-19 usable = 17)
     handle := sd.createFileContiguous(@fileContig, 1_000_000)                    ' 1 MB >> 17 clusters at any cluster size
     utils.evaluateSingleValue(handle, @"handle", sd.E_NO_CONTIGUOUS_SPACE)
@@ -574,6 +660,9 @@ PRI runTests() | status, handle, hndl2, frags, bytesWritten, bytesRead, idx, sec
         sd.closeFileHandle(handle)
         sd.deleteFile(@fileContig)
     sd.clearTestErrors()                                                         ' Reset test_max_clusters
+#else
+    utils.recordNotRun(@"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to limit the FAT's clusters")
+#endif
 
     ' --- Test 13: duplicate name allocates nothing (leak witness) ---
     ' createFileContiguous checks the name BEFORE reserving the chain, so a
@@ -667,11 +756,24 @@ PRI runTests() | status, handle, hndl2, frags, bytesWritten, bytesRead, idx, sec
     ' TEST GROUP 7: the reserved high 4 bits of the cells a contiguous run takes
     ' =========================================================================
     utils.startTestGroup(@"createFileContiguous() keeps the reserved high 4 bits of the cells it takes")
+#ifdef DFR_HOOKS
     contiguousNibbleCase()
+#else
+    utils.startTest(@"createFileContiguous() links and ends its run keeping each cell's high nibble, in both FATs")
+    utils.recordNotRun(@"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to drop the sector caches")
+#endif
 
     ' =========================================================================
     ' TEST GROUP 8: an empty file has no cluster
     ' =========================================================================
+    utils.startTestGroup(@"compactFile() of a read-only file")
+#ifdef DFR_HOOKS
+    readOnlyCompactCase()
+#else
+    utils.startTest(@"compactFile() of a read-only file returns E_FILE_PROTECTED and changes nothing")
+    utils.recordNotRun(@"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to drop the sector caches")
+#endif
+
     utils.startTestGroup(@"A contiguous file with no data holds no cluster on the card")
     emptyReservationCase()
     keptTailCase()
@@ -683,6 +785,7 @@ PRI runTests() | status, handle, hndl2, frags, bytesWritten, bytesRead, idx, sec
     cleanupAllFiles()
 
 
+#ifdef DFR_HOOKS
 PRI contiguousNibbleCase() | secPerClus, runStart, handle, bPlanted, bOk, cellIdx, firstClus, fat1Lba, fat2Lba
 ' fatgen103: the high 4 bits of a FAT32 entry "should ever be changed" only at format time. The
 ' first three consecutive free cells of FAT1 (the run createFileContiguous() takes, as it scans
@@ -747,6 +850,89 @@ PRI contiguousNibbleCase() | secPerClus, runStart, handle, bPlanted, bOk, cellId
     sd.setTestInvalidateCaches()
     utils.evaluateSubBool(bOk, @"the file is deleted and the three cells zeroed again (raw)", true)
     utils.showSubTestResults()
+
+#endif
+
+#ifdef DFR_HOOKS
+PRI readOnlyCompactCase() | handle, bPlanted, bSame, status
+' ATTR_READ_ONLY: compactFile() moves a file's clusters and rewrites its entry, so a file marked
+' read-only raw is refused with E_FILE_PROTECTED, and its entry is as it was. The attribute is set
+' and cleared in the root directory's sector straight from the card, and the driver's sector caches
+' are dropped after each raw write so it reads the change.
+'
+' @local handle - The create's handle
+' @local bPlanted - The file was written and marked read-only
+' @local bSame - The entry is byte for byte as it was
+' @local status - compactFile()'s answer
+
+    setRootAttr(@roSfn, 0, sd.ATTR_READONLY)
+    sd.deleteFile(@roFile)
+    utils.startTest(@"compactFile() of a read-only file returns E_FILE_PROTECTED and changes nothing")
+    utils.setCheckCountPerTest(3)
+    bPlanted := FALSE
+    handle := sd.createFileNew(@roFile)
+    if handle >= 0
+        bPlanted := sd.writeHandle(handle, @roFile, 600) == 600
+        if sd.closeFileHandle(handle) <> sd.SUCCESS
+            bPlanted := FALSE
+    if bPlanted
+        bPlanted := setRootAttr(@roSfn, sd.ATTR_READONLY, 0)
+    if bPlanted
+        bytemove(@roSaved, @roEntry, sd.DIR_ENTRY_SIZE)
+    utils.evaluateSubBool(bPlanted, @"RTRO.TXT written with 600 bytes and marked read-only (raw)", TRUE)
+    status := sd.compactFile(@roFile)
+    utils.evaluateSubValue(status, @"compactFile() is refused", sd.E_FILE_PROTECTED)
+    bSame := setRootAttr(@roSfn, 0, 0)
+    if bSame
+        bSame := utils.bytesEqual(@roEntry, @roSaved, sd.DIR_ENTRY_SIZE)
+    utils.evaluateSubBool(bSame, @"the entry is byte for byte as it was (raw)", TRUE)
+    utils.showSubTestResults()
+    setRootAttr(@roSfn, 0, sd.ATTR_READONLY)
+    sd.deleteFile(@roFile)
+
+PRI setRootAttr(pName83, setMask, clearMask) : bOk | secIdx, entIdx, entOfs, rootSec, bEnd
+' Set and clear attribute bits of a root-directory entry straight on the card, and keep the entry
+' (as it reads back) in roEntry. The root's first cluster is scanned and the scan stops at the
+' directory's end marker. The driver's sector caches are dropped after a write.
+'
+' @param pName83 - The entry's 11 stored name bytes
+' @param setMask - Attribute bits to set
+' @param clearMask - Attribute bits to clear
+' @returns bOk - TRUE when the entry was found, written back if a bit changed, and reads back with the bits as asked
+' @local secIdx - Sector index within the root cluster
+' @local entIdx - Entry index within the sector
+' @local entOfs - Byte offset of that entry
+' @local rootSec - First sector of the root directory
+' @local bEnd - The scan is over
+
+    bOk := FALSE
+    bEnd := FALSE
+    rootSec := sd.debugGetRootSec()
+    repeat secIdx from 0 to sd.sectorsPerCluster() - 1
+        if sd.readSectorRaw(rootSec + secIdx, @blScratch) <> sd.SUCCESS
+            quit
+        repeat entIdx from 0 to sd.SECTOR_SIZE / sd.DIR_ENTRY_SIZE - 1
+            entOfs := entIdx * sd.DIR_ENTRY_SIZE
+            if blScratch[entOfs] == 0
+                bEnd := true
+                quit
+            if blScratch[entOfs] <> sd.DIR_ENTRY_DELETED AND utils.bytesEqual(@blScratch + entOfs, pName83, NAME83_LEN)
+                if (setMask | clearMask) <> 0
+                    blScratch[entOfs + sd.DE_ATTR_OFFSET] := (blScratch[entOfs + sd.DE_ATTR_OFFSET] | setMask) & !clearMask
+                    if sd.writeSectorRaw(rootSec + secIdx, @blScratch) <> sd.SUCCESS
+                        bEnd := true
+                        quit
+                    sd.setTestInvalidateCaches()
+                    if sd.readSectorRaw(rootSec + secIdx, @blScratch) <> sd.SUCCESS
+                        bEnd := true
+                        quit
+                bytemove(@roEntry, @blScratch + entOfs, sd.DIR_ENTRY_SIZE)
+                bOk := ((roEntry[sd.DE_ATTR_OFFSET] & setMask) == setMask) AND ((roEntry[sd.DE_ATTR_OFFSET] & clearMask) == 0)
+                bEnd := true
+                quit
+        if bEnd
+            quit
+#endif
 
 PRI emptyReservationCase() | secPerClus, fat1Lba, fat2Lba, freeBefore, freeDuring, runStart, handle, status, firstClus
 ' The FAT specification gives a file with no data first cluster 0 (DIR_FstClusHI/DIR_FstClusLO), so

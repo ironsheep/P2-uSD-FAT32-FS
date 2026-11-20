@@ -136,7 +136,24 @@
 
 CON
 
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
      _CLKFREQ        = 320_000_000
+#endif
 
      ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
      ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
@@ -162,10 +179,10 @@ CON
      SD_MISO = 18
      SD_SCK  = 21
 #else
-     SD_CS   = 60
-     SD_MOSI = 59
-     SD_MISO = 58
-     SD_SCK  = 61
+     SD_CS   = mon.SD_CS                        ' the Edge socket's pins belong to the bus monitor
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
 #endif
 
      SUITE_STACK_LONGS = 1024
@@ -380,7 +397,9 @@ CON
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
+#ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
 
 OBJ
     sd    : "micro_sd_fat32_fs"
@@ -388,6 +407,32 @@ OBJ
     map   : "isp_rt_filemap"                    ' the raw-read oracle
     cards : "isp_rt_cards"                      ' the card's name, from its CID
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(), for every build: no build option
+  ' changes the tests or their checks. EXPECT_TESTS is every test the suite opens, a NOT RUN one
+  ' included: each keeps its number on every card. EXPECT_FIXED_CHECKS is the sub-checks of the
+  ' tests not in cardDependentTests, which run the same checks on every card: each test's own
+  ' checks plus the common verdict of judgeAndScore() (COMMON_CHECKS, or COMMON_CHECKS_EMPTY for
+  ' an empty file) or the refusal verdict of refusalScore() where the test calls them. A test
+  ' added to or removed from the suite, or a check added to or removed from one of those tests,
+  ' changes the run's count and fails the run until the number here is counted again. The
+  ' numbers are a count of this source, path by path, and the first transcript of a run on a
+  ' card that runs everything confirms or corrects them.
+  EXPECT_TESTS         = 96
+  EXPECT_FIXED_CHECKS  = 1019
+
+DAT { suite declaration }
+
+' The tests whose run depends on the card, by number. Each may be marked NOT RUN, and is held to
+' its own declared check count when it runs:
+'   81  A write that would pass MAX_FILE_SIZE (the volume has room for the chain the cap needs,
+'       and every cluster of it is free in both FATs)
+'   82  A write that ends exactly at MAX_FILE_SIZE (the same)
+'   83  An open of a file of exactly MAX_FILE_SIZE (the same)
+                ALIGNL
+cardDependentTests LONG 81, 82, 83, 0
 
 DAT { suite cog }
 
@@ -444,11 +489,6 @@ DAT { the before-state of the test running, and its verdict }
     ' Clusters takeSnapshot() adds beside the window, data and FAT cells, cleared by tripPrepare()
     extraClus       LONG    0[EXTRA_MAX]
     extraCount      LONG    0
-
-    ' FAT[1] of each FAT as the suite found it, and its sector, for restoreFat1()
-    fat1Sec         LONG    0[2]
-    fat1Found       LONG    0[2]
-    bFat1Found      LONG    FALSE
 
     ' The planted fixture: its name, its entry, its first clusters, and what plant() changed, for
     ' unplant(). An entry plant and a FAT plant may be held at once; each is put back as first
@@ -652,33 +692,49 @@ PUB go() | suiteCog
 '' Suite entry point. Cog 0 launches the body on cog 1, watches it, reports, and emits
 '' END_SESSION; it touches no SD hardware.
 
-    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bRestored
+PRI runSuiteBody() | status, bRestored, bWorkerRuns
 ' Runs on cog 1. FAT[1] is written back after the last unmount, in raw mode, so no later driver
 ' write of FAT[1] follows it, and the write-back is scored. The done flag is set here so an
 ' early return from runTests() still reaches it.
 '
-' @local status - unmount()'s status
-' @local bRestored - restoreFat1()'s answer
+' unmount() returns SUCCESS on a volume that is already unmounted, and E_NOT_MOUNTED exactly when
+' no worker is running, so the body reads the worker's cog just before it and expects SUCCESS
+' when a worker runs and E_NOT_MOUNTED when none does. stop() halts the worker and returns the
+' status of its own final unmount; it is expected to return SUCCESS, and also E_NOT_MOUNTED when
+' no worker ran. Both results are scored.
+'
+' @local status - unmount()'s, then stop()'s status
+' @local bRestored - map.restoreFat1()'s answer
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 
     runTests()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                  ' ends any session runTests() left mounted, early return included
-    if bFat1Found
-        bRestored := restoreFat1()
+    if map.fat1Saved()
+        bRestored := FALSE
+        if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS   ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be written back when the card is not in raw mode
+            bRestored := map.restoreFat1()
         utils.startTest(@"CLEAN-UP: FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)")
         utils.evaluateBool(bRestored, @"FAT[1] restored in FAT1 and FAT2", TRUE)
-    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)    ' E_NOT_MOUNTED here is a failure: the worker was already stopped
-    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
@@ -699,7 +755,7 @@ PRI runTests() | status
 
     ifnot oracleReady()
         return
-    saveFat1()
+    map.saveFat1()                          ' FAT[1] of each FAT as the suite found it, for map.restoreFat1()
     showCard()
     ifnot fixturesReady()
         return
@@ -721,6 +777,9 @@ PRI runTests() | status
     cardFailureGroup()
     limitGroup()
     poolGroup()
+    syncPublishGroup()
+    labelGroup()
+    maxNameGroup()
     cleanup()
 
 PRI oracleReady() : bReady | mask, cardMask
@@ -921,6 +980,176 @@ PRI poolGroup()
 
     utils.startTestGroup(@"The handle pool")
     poolTest()
+
+DAT { the sync and label groups }
+
+    lbText          BYTE    "12345678901", 0
+    lbName          BYTE    "12345678.901", 0           ' the same 11 bytes as an 8.3 name
+    lbContent       BYTE    "Volume test content data", 0
+    lbSyncFile      BYTE    "VLLEGCY.TXT", 0
+    lbSyncSfn       BYTE    "VLLEGCY TXT"
+    mnName          BYTE    "12345678.123", 0
+    mnSfn           BYTE    "12345678123"
+    mnContent       BYTE    "Max name file content", 0
+                    ALIGNL
+    lbCapVbr        LONG    0[128]                      ' what the label tests can write, as read before: the boot sector,
+    lbCapBk         LONG    0[128]                      ' the backup boot sector, and the root sectors of the label entry
+    lbCapRootA      LONG    0[128]                      ' and of the first free slot
+    lbCapRootB      LONG    0[128]
+    lbCapRootASec   LONG    -1
+    lbCapRootBSec   LONG    -1
+    lbBkSec         LONG    -1
+    bCapLabel       LONG    FALSE
+
+PRI syncPublishGroup() | handle, written, status, size, entSector, entOfs
+' sync() publishes an open write handle's size: the entry, read raw while the handle is still open,
+' holds the bytes written.
+'
+' @local handle - The handle
+' @local written - Bytes written
+' @local status - sync()'s status, then the oracle's lookup status
+' @local size - The entry's size on the card, raw
+' @local entSector - The entry's sector
+' @local entOfs - Its offset in that sector
+
+    utils.startTestGroup(@"sync() publishes an open handle's size")
+
+    sd.deleteFile(@lbSyncFile)
+    utils.startTest(@"sync() flushes handle write")
+    utils.setCheckCountPerTest(3)
+    handle := sd.createFileNew(@lbSyncFile)
+    utils.evaluateSubBool(handle >= 0, @"createFileNew()", TRUE)
+    written := -1
+    status := -1
+    if handle >= 0
+        written := sd.writeHandle(handle, @lbContent, strsize(@lbContent))
+        status := sd.sync()
+    utils.evaluateSubValue(status, @"sync()", sd.SUCCESS)
+    size := -1
+    status, entSector, entOfs := map.findEntry83(map.ROOT_DIR, @lbSyncSfn)
+    if status == sd.SUCCESS AND map.readEntry(entSector, entOfs, @entBuf) == sd.SUCCESS
+        size := map.entrySize(@entBuf)
+    utils.evaluateSubValue(size, @"entry size on the card after the sync (raw)", written)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+    utils.showSubTestResults()
+    sd.deleteFile(@lbSyncFile)
+
+PRI labelGroup() | status, handle, bLabel
+' The label is not a name: with the label set to the 11 bytes 12345678901, the 8.3 name 12345678.901,
+' whose stored bytes are the same, is creatable. The label's sectors are put back raw afterwards.
+'
+' @local status - A call's status
+' @local handle - A handle
+' @local bLabel - The label's sectors were captured
+
+    utils.startTestGroup(@"A file named like the label")
+
+    bLabel := captureLabelSectors()
+    status := sd.setVolumeLabel(@lbText)
+    ifnot utils.requireSetup(bLabel AND status == sd.SUCCESS, @"SETUP: the label's sectors read, and the label set to 12345678901")
+        restoreLabelSectors()
+        return
+
+    utils.startTest(@"createFileNew() succeeds alongside the label")
+    utils.setCheckCountPerTest(3)
+    handle := sd.createFileNew(@lbName)
+    utils.evaluateSubBool(handle >= 0, @"create with the label's name", TRUE)
+    if handle >= 0
+        sd.closeFileHandle(handle)
+    utils.evaluateSubValue(sd.deleteFile(@lbName), @"delete the name again", sd.SUCCESS)
+    utils.evaluateSubBool(utils.bytesEqual(sd.volumeLabel(), @lbText, sd.SFN_TOTAL_LEN), @"label survived create and delete", TRUE)
+    utils.showSubTestResults()
+
+    restoreLabelSectors()
+
+PRI maxNameGroup() | handle, written, status, entSector, entOfs, bClosed
+' A file whose name uses every character an 8.3 name has: the name is stored as 12345678 and 123
+' with no dot, and the entry is read back from the root in that form.
+'
+' @local handle - The handle
+' @local written - Bytes written
+' @local status - The oracle's lookup status
+' @local entSector - The entry's sector
+' @local entOfs - Its offset in that sector
+' @local bClosed - The handle closed with SUCCESS
+
+    utils.startTestGroup(@"A file named with every character of an 8.3 name")
+
+    sd.deleteFile(@mnName)
+    utils.startTest(@"Max filename length (8.3): createFileNew() of 12345678.123 stores 12345678123 (raw)")
+    utils.setCheckCountPerTest(3)
+    handle := sd.createFileNew(@mnName)
+    utils.evaluateSubBool(handle >= 0, @"create 12345678.123", TRUE)
+    written := -1
+    bClosed := FALSE
+    if handle >= 0
+        written := sd.writeHandle(handle, @mnContent, strsize(@mnContent))
+        bClosed := sd.closeFileHandle(handle) == sd.SUCCESS
+    utils.evaluateSubBool(written == strsize(@mnContent) AND bClosed, @"the content written and the handle closed", TRUE)
+    status, entSector, entOfs := map.findEntry83(map.ROOT_DIR, @mnSfn)
+    utils.evaluateSubValue(status, @"the entry is stored as 12345678123 (raw)", sd.SUCCESS)
+    utils.showSubTestResults()
+    sd.deleteFile(@mnName)
+
+PRI captureLabelSectors() : bOk | status, sector, ofs, kind, bkRel, fsiRel, reserved
+' Read what the label tests can write: the boot sector, the backup boot sector the driver keeps,
+' and the root sectors of the label entry and of the first free slot.
+'
+' @returns bOk - TRUE when every read succeeded
+' @local status - A step's status
+' @local sector - A slot's sector
+' @local ofs - Its offset
+' @local kind - Its KIND_*
+' @local bkRel - BPB_BkBootSec
+' @local fsiRel - BPB_FSInfo
+' @local reserved - BPB_RsvdSecCnt
+
+    bOk := sd.readSectorRaw(map.vbrSector(), @lbCapVbr) == sd.SUCCESS
+    lbBkSec := -1
+    if bOk
+        reserved := utils.rd16(@lbCapVbr, $0E)
+        fsiRel := utils.rd16(@lbCapVbr, $30)
+        bkRel := utils.rd16(@lbCapVbr, $32)
+        if bkRel <> 0 AND bkRel +< reserved AND bkRel <> fsiRel
+            lbBkSec := map.vbrSector() + bkRel
+            bOk := sd.readSectorRaw(lbBkSec, @lbCapBk) == sd.SUCCESS
+    lbCapRootASec := -1
+    lbCapRootBSec := -1
+    status := map.dirOpen(map.ROOT_DIR)
+    repeat while bOk AND status == sd.SUCCESS
+        status := map.dirNext(@entBuf)
+        if status <> sd.SUCCESS
+            quit
+        kind := map.entryKind(@entBuf)
+        if lbCapRootBSec == -1 AND (map.dirPastEnd() OR kind == map.KIND_DELETED)
+            lbCapRootBSec := map.dirSlotSector()
+        if lbCapRootASec == -1 AND NOT map.dirPastEnd() AND kind == map.KIND_LABEL
+            lbCapRootASec := map.dirSlotSector()
+        if lbCapRootBSec <> -1 AND (lbCapRootASec <> -1 OR map.dirPastEnd())
+            quit
+    if bOk AND lbCapRootASec <> -1
+        bOk := sd.readSectorRaw(lbCapRootASec, @lbCapRootA) == sd.SUCCESS
+    if bOk AND lbCapRootBSec <> -1
+        bOk := sd.readSectorRaw(lbCapRootBSec, @lbCapRootB) == sd.SUCCESS
+    bCapLabel := bOk
+
+PRI restoreLabelSectors()
+' Put the label's sectors back raw, then remount so the driver reads them again.
+
+    ifnot bCapLabel
+        return
+    sd.unmount()
+    if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+        sd.writeSectorRaw(map.vbrSector(), @lbCapVbr)
+        if lbBkSec <> -1
+            sd.writeSectorRaw(lbBkSec, @lbCapBk)
+        if lbCapRootASec <> -1
+            sd.writeSectorRaw(lbCapRootASec, @lbCapRootA)
+        if lbCapRootBSec <> -1
+            sd.writeSectorRaw(lbCapRootBSec, @lbCapRootB)
+    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    bCapLabel := FALSE
 
 PRI cleanup() | bAbsent, syncStatus, freeCount, hint, status, flushError
 ' Delete every file the suite made, then check the volume as the run leaves it, scored once as
@@ -2505,44 +2734,6 @@ PRI unplant() : bOk | status, copyIdx
         ifnot status == sd.SUCCESS AND utils.bytesEqual(@entBuf, @plantEntSave, ENTRY_BYTES)
             bOk := FALSE
     sd.setTestInvalidateCaches()
-
-PRI saveFat1() | copyIdx
-' Keep FAT[1] of each FAT, read raw before the suite's first write, and the sector it is in, for
-' restoreFat1(). Leaves bFat1Found FALSE when a read fails; nothing is then restored.
-'
-' @local copyIdx - 0 for FAT1, 1 for FAT2
-
-    bFat1Found := TRUE
-    repeat copyIdx from 0 to 1
-        fat1Sec[copyIdx] := map.fatStart(copyIdx)
-        if sd.readSectorRaw(fat1Sec[copyIdx], @ioBuf) == sd.SUCCESS
-            fat1Found[copyIdx] := ioBuf[FAT1_CELL]
-        else
-            bFat1Found := FALSE
-
-PRI restoreFat1() : bRestored | copyIdx
-' Write FAT[1] back in each FAT as saveFat1() found it, by a raw read-modify-write of each FAT's
-' first sector, in raw mode after the last unmount, then read each back. A refused open of a
-' planted bad link leaves the volume marked as damaged, and the unmount then leaves FAT[1]'s
-' clean-shutdown bit clear.
-'
-' @returns bRestored - TRUE when the card started in raw mode and both FATs read back FAT[1] as found
-' @local copyIdx - 0 for FAT1, 1 for FAT2
-
-    bRestored := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
-    ifnot bRestored
-        return
-    repeat copyIdx from 0 to 1
-        if sd.readSectorRaw(fat1Sec[copyIdx], @ioBuf) <> sd.SUCCESS
-            bRestored := FALSE
-        elseif ioBuf[FAT1_CELL] <> fat1Found[copyIdx]
-            ioBuf[FAT1_CELL] := fat1Found[copyIdx]
-            if sd.writeSectorRaw(fat1Sec[copyIdx], @ioBuf) <> sd.SUCCESS
-                bRestored := FALSE
-        if bRestored
-            bRestored := sd.readSectorRaw(fat1Sec[copyIdx], @ioBuf) == sd.SUCCESS
-            if bRestored
-                bRestored := ioBuf[FAT1_CELL] == fat1Found[copyIdx]
 
 ' =================================================================================================
 ' Names, empty files, boundaries, writes without a cluster, card failures and limits

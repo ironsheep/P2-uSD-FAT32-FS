@@ -21,6 +21,70 @@
 #   --log <file>       Tee all output to <file> (poll it while a background run works)
 #   --layer <L>        Run only the suites in layer L0..L4 of the ladder (comma list allowed)
 #   --diagnostic       Diagnostic build: memory watch + the stress suite's ATN probe arm
+#   --user-build       The build a user ships: no SD_INCLUDE_STACK_CHECK (see BUILD ARMS)
+#   --flags <set>      One feature-flag build of the smoke suite (see BUILD ARMS)
+#   --max-open-files <1|8>  The handle pool at 1 or 8 slots instead of 6 (see BUILD ARMS)
+#   --debug-channels <list>  Driver debug channels lit, at most two (see BUILD ARMS)
+#
+# BUILD ARMS
+# ----------
+# The default sweep builds every suite the way the suite asks: each names the feature flags it
+# needs and SD_INCLUDE_STACK_CHECK, which puts a check in front of every worker command. No user
+# build carries that check, and no user build carries the flag sets below on their own. The
+# release charter (section 3.1, 3.2; the flag set is the 2026-11-20 ruling D2, the debug-channel
+# build is D3) asks for those builds to be certified, so each is a knob here. An arm is a SUBSET
+# and certifies only its own configuration, at the commit it ran (charter section 7.5 step 9, the
+# matrix): it builds a roster chosen by what the arm needs, says which suites it left out and
+# why, and the verdict names the arm.
+#
+#   --user-build           Builds the suites with -D RT_USER_BUILD. A suite honors it when its flag
+#                          block puts the STACK_CHECK lines behind "#ifndef RT_USER_BUILD" (or names
+#                          no STACK_CHECK at all); the roster is the suites that honor it, and the
+#                          rest are listed. A test that reads the worker's queue block, which exists only
+#                          with STACK_CHECK, is opened and marked NOT RUN in its suite under this symbol
+#                          (async, session, multicog, cogcwd, timestamp); format and fsck, which run only
+#                          with --include-format, do not honor it yet.
+#   --flags <set>          Builds SD_RT_smoke_tests (the flag-agnostic suite: what every build must do)
+#                          and the suites that test the set's own feature, with the -D flags of the set
+#                          and -D RT_FLAGS_FROM_BUILD, which makes a feature suite drop its own flag
+#                          block. A feature suite is built only once its flag block honors that symbol
+#                          (an "#ifndef RT_FLAGS_FROM_BUILD" line); the rest are listed as owed.
+#                          A set carries the flags its feature suites need beyond the named one, and the
+#                          flag lists in the option parse say why. Feature suites and flags per set:
+#                            async       async                    ASYNC DEBUG RAW TEST_HOOKS
+#                            defrag      defrag                   DEFRAG RAW DEBUG
+#                            raw         raw_sector               RAW DEBUG SPEED REGISTERS
+#                            registers   register                 REGISTERS RAW
+#                            speed       speed, v180_contract     SPEED REGISTERS RAW
+#                            debug       error_handling           DEBUG
+#                            test_hooks  test_hooks               TEST_HOOKS RAW REGISTERS DEBUG
+#                            all         v180_contract, volume, directory, mount, crc_validation,
+#                                        multiblock, recovery, error_injection, cogcwd, stress
+#                                                                 ALL TEST_HOOKS
+#                            core, health, instrument, demo   the smoke suite only (health has no suite
+#                                        of its own: mount and crc_validation need the raw, debug, speed
+#                                        and hook tiers together and run in 'all')
+#                          A set with an owed feature suite exits non-zero, with the owed suites printed.
+#                          Sets: core, async, defrag, raw, registers, speed (SPEED needs REGISTERS,
+#                          the driver refuses it alone, so the set carries both), health, debug,
+#                          instrument, test_hooks, all (SD_INCLUDE_ALL), demo (the flags
+#                          src/DEMO/SD_demo_shell.spin2 exports: ASYNC, RAW, REGISTERS, DEFRAG,
+#                          HEALTH). A flag build is a user build; it does not combine with the
+#                          other knobs or with --layer and --only.
+#   --max-open-files <n>   Builds the suites with -D RT_MAX_OPEN_FILES_<n>, n = 1 or 8; the driver's
+#                          default is 6. A suite honors it when it has an "#ifdef RT_MAX_OPEN_FILES_"
+#                          line choosing the driver declaration's override (tokens: pnut-ts -D cannot
+#                          carry a value, so each size is a named symbol). The roster is the suites
+#                          that honor it.
+#   --debug-channels <l>   Builds the L0 suites (unless --layer or --only chose others) with
+#                          -D SD_DBG_<NAME> for each channel in the comma list: init, mount, file,
+#                          dir, sector, status, ident, hspeed, api, recover. At most two: with
+#                          three lit, the L0 suites overrun the 16 KB table of debug() strings
+#                          (the build fails with "DEBUG data is too long").
+#
+# --user-build, --max-open-files and --debug-channels combine; each narrows the roster. An arm
+# refuses --run-only, because the binaries beside the sources would then be taken for the default
+# build's. Phase 1c (the shipped consumers) is the full gate's, so an arm skips it.
 #
 # HANG SIGNATURES
 # ---------------
@@ -231,6 +295,18 @@ TIMEOUT_SCALE=1
 # Comma list of suite short names (SD_RT_<name>_tests) to run instead of the roster; empty
 # runs the roster. Set by --only, which is checked against the roster after it is built.
 ONLY_SEL=""
+# The build arms (see BUILD ARMS in the header). USER_BUILD is the build without
+# SD_INCLUDE_STACK_CHECK; FLAGS_SET names one feature-flag build of the smoke suite; POOL_SIZE is the
+# MAX_OPEN_FILES arm (1 or 8, empty for the driver's default); DEBUG_CHANNELS is the comma list of
+# driver debug channels to light.
+USER_BUILD=false
+# The system clock the suites are built for (--clock), in MHz; empty or 320 is the default build, which passes
+# nothing. HS_ALWAYS is --hs-always: every mount negotiates high speed.
+CLOCK_MHZ=""
+HS_ALWAYS=false
+FLAGS_SET=""
+POOL_SIZE=""
+DEBUG_CHANNELS=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -281,6 +357,44 @@ while [[ $# -gt 0 ]]; do
             ONLY_SEL="$2"
             shift 2
             ;;
+        --user-build)      USER_BUILD=true; shift ;;
+        --hs-always)       HS_ALWAYS=true; shift ;;
+        --clock)
+            case "$2" in
+                200|201|250|251|300|301|320|340) CLOCK_MHZ="$2" ;;
+                *)
+                    echo -e "${RED}Error: --clock requires one of 200, 201, 250, 251, 300, 301, 320, 340 (MHz); got '$2'${NC}"
+                    exit 64
+                    ;;
+            esac
+            shift 2
+            ;;
+        --flags)
+            if [[ -z "$2" || "$2" == -* ]]; then
+                echo -e "${RED}Error: --flags requires a set: core, async, defrag, raw, registers, speed, health, debug, instrument, test_hooks, all or demo${NC}"
+                exit 1
+            fi
+            FLAGS_SET="$2"
+            shift 2
+            ;;
+        --max-open-files)
+            case "$2" in
+                1|8) POOL_SIZE="$2" ;;
+                *)
+                    echo -e "${RED}Error: --max-open-files requires 1 or 8 (the driver's default of 6 is the unmodified build); got '$2'${NC}"
+                    exit 1
+                    ;;
+            esac
+            shift 2
+            ;;
+        --debug-channels)
+            if [[ -z "$2" || "$2" == -* ]]; then
+                echo -e "${RED}Error: --debug-channels requires a comma list of at most two of: init, mount, file, dir, sector, status, ident, hspeed, api, recover${NC}"
+                exit 1
+            fi
+            DEBUG_CHANNELS="$2"
+            shift 2
+            ;;
         --format-spc)
             case "$2" in
                 1|2|4|8|16|32|64) FORMAT_SPC="$2"; FORMAT_SPC_FLAG="-D FORMAT_SPC_$2" ;;
@@ -307,7 +421,8 @@ while [[ $# -gt 0 ]]; do
             echo "          [--stop-on-failure] [--no-preflight] [--log <file>] [--stack-report]"
             echo "          [--mem-watch] [--diagnostic] [--layer L0|L1|L2|L3|L4[,...]]"
             echo "          [--no-clean-each] [--format-spc 1|2|4|8|16|32|64] [--only <name>[,<name>...]]"
-            echo "          [--timeout-scale <n>]"
+            echo "          [--timeout-scale <n>] [--user-build] [--flags <set>] [--max-open-files 1|8]"
+            echo "          [--debug-channels <name>[,<name>]]"
             echo ""
             echo "Options:"
             echo "  --from <name>      Resume from suite matching <name> (substring match)"
@@ -347,6 +462,45 @@ while [[ $# -gt 0 ]]; do
             echo "                     valid ones. format and fsck need --include-format. Not combinable with"
             echo "                     --layer (refused). Composes with --format-spc and --from. A"
             echo "                     subset: it does not certify."
+            echo "  --user-build       BUILD ARM: the build a user ships. Compiles the suites with"
+            echo "                     -D RT_USER_BUILD, which takes SD_INCLUDE_STACK_CHECK out of each"
+            echo "                     suite's flag block. The roster is the suites that honor it; the rest"
+            echo "                     are listed with the reason. A subset: it does not certify."
+            echo "  --flags <set>      BUILD ARM: SD_RT_smoke_tests plus the set's feature suites that take the"
+            echo "                     build line's flags (the others are listed as owed), built with"
+            echo "                     the -D flags of the set (a user build, without STACK_CHECK):"
+            echo "                       core         no flag"
+            echo "                       health debug  that flag alone (debug: error_handling too)"
+            echo "                       async        ASYNC + DEBUG + RAW + TEST_HOOKS (async suite)"
+            echo "                       defrag       DEFRAG + RAW + DEBUG (defrag suite)"
+            echo "                       raw          RAW + DEBUG + SPEED + REGISTERS (raw_sector suite)"
+            echo "                       registers    REGISTERS + RAW (register suite)"
+            echo "                       speed        SPEED + REGISTERS + RAW (speed, v180_contract suites)"
+            echo "                       instrument   INSTRUMENT (implies DEBUG and HEALTH)"
+            echo "                       test_hooks   TEST_HOOKS + RAW + REGISTERS + DEBUG (test_hooks suite)"
+            echo "                       all          ALL + TEST_HOOKS (v180_contract, volume, directory, mount,"
+            echo "                                    crc_validation, multiblock, recovery, error_injection,"
+            echo "                                    cogcwd, stress)"
+            echo "                       demo         ASYNC + RAW + REGISTERS + DEFRAG + HEALTH, the demo shell's set"
+            echo "                     Does not combine with --user-build, --max-open-files, --debug-channels,"
+            echo "                     --layer or --only."
+            echo "  --max-open-files <n>  BUILD ARM: the handle pool at n slots (1 or 8; the default is 6)."
+            echo "                     Compiles with -D RT_MAX_OPEN_FILES_<n>; the roster is the suites that"
+            echo "                     honor it (multihandle)."
+            echo "  --debug-channels <list>  BUILD ARM: the driver's debug channels lit, comma list of at most"
+            echo "                     two of init, mount, file, dir, sector, status, ident, hspeed, api,"
+            echo "                     recover. Compiles with -D SD_DBG_<NAME>; runs the L0 suites unless"
+            echo "                     --layer or --only chose others."
+            echo "  --clock <MHz>      BUILD ARM: the suites' system clock, one of 200 201 250 251 300 301 320 340 (any"
+            echo "                     other value exits 64). Passes -D SD_TEST_CLK_<MHz>; 320, the default, passes"
+            echo "                     nothing. Combines with every other knob. The format, identify, audit and fsck"
+            echo "                     vehicles keep their own clocks. Below 320 the suites' roster timeouts, and the"
+            echo "                     observer's budget, are stretched by 320 / <MHz> rounded up (200: x2) through the"
+            echo "                     --timeout-scale mechanism; printed in the header."
+            echo "  --hs-always        BUILD ARM: every mount negotiates high speed. Passes -D SD_TEST_HS_ALWAYS alone: the"
+            echo "                     driver takes it to imply SPEED and REGISTERS. Combines with the other knobs but"
+            echo "                     --flags (which is the named flag alone). The driver starts and resets every"
+            echo "                     mount's negotiation mode at HS_ALWAYS under that symbol."
             echo "  --no-preflight     Skip card-identify + sweep-start fsck (audit + reclaim)"
             echo "  --log <file>       Tee output to <file> (pollable during a background run)"
             echo "  --stack-report     MEASUREMENT BUILD: compile every suite with"
@@ -369,12 +523,14 @@ while [[ $# -gt 0 ]]; do
             echo "                       L0  card and raw I/O: lifecycle mount raw_sector multiblock"
             echo "                           crc_validation register speed test_hooks (and format,"
             echo "                           still only with --include-format)"
-            echo "                       L1  single-file filesystem: file_write read_write"
-            echo "                           file_ops seek timestamp clock_start fatchain directory subdir_ops"
+            echo "                       L1  single-file filesystem: smoke file_write read_write"
+            echo "                           file_ops seek write_read_seek timestamp clock_start fatchain"
+            echo "                           directory"
             echo "                           dirhandle volume error_handling"
             echo "                       L2  multi-handle, faults and recovery: multihandle"
             echo "                           recovery error_injection guard_limb defrag v180_contract"
-            echo "                       L3  multi-cog: multicog cogcwd async stress"
+            echo "                           mount_interaction coherence"
+            echo "                       L3  multi-cog: multicog cogcwd async stress hs_integrity"
             echo "                       L4  whole-volume utilities: fsck (only with --include-format,"
             echo "                           because it erases the card)"
             echo "                     fifo is outside the ladder and runs only without --layer."
@@ -460,7 +616,17 @@ fi
 # --timeout-scale above 1 stretches the harness timeouts, so the suite cog's own 900 s observer
 # budget (isp_rt_utilities SUITE_TIMEOUT_MS) must not end a healthy suite first: the symbol lifts
 # it to 24 hours and leaves the scaled harness timeout as the guard. Suites only, as above.
-if [[ "$TIMEOUT_SCALE" -gt 1 ]]; then
+# The roster's timeouts are set for 320 MHz. A --clock below that runs the suites' waits longer by
+# 320 / MHz (a counter wrap is 2^32 / clock), so the suites' timeouts, and with them the observer's
+# budget, are stretched by that ratio rounded up, through the same scale --timeout-scale sets. The
+# reformat, identify, audit and fsck vehicles keep their own clocks and their own timeouts
+# (TIMEOUT_SCALE alone). 340 MHz rounds up to 1: nothing changes.
+CLOCK_TIMEOUT_SCALE=1
+if [[ -n "$CLOCK_MHZ" && "$CLOCK_MHZ" -lt 320 ]]; then
+    CLOCK_TIMEOUT_SCALE=$(( (320 + CLOCK_MHZ - 1) / CLOCK_MHZ ))
+fi
+SUITE_TIMEOUT_SCALE=$(( TIMEOUT_SCALE * CLOCK_TIMEOUT_SCALE ))
+if [[ "$SUITE_TIMEOUT_SCALE" -gt 1 ]]; then
     STACK_FLAG="$STACK_FLAG -D RT_SUITE_TIMEOUT_SCALED"
     STACK_DEFINE_FLAG="$STACK_DEFINE_FLAG -D RT_SUITE_TIMEOUT_SCALED"
 fi
@@ -469,6 +635,159 @@ fi
 if [[ "$ATN_PROBE" == "true" ]]; then
     STACK_FLAG="$STACK_FLAG -D ST_ARM_ATN_PROBE"
     STACK_DEFINE_FLAG="$STACK_DEFINE_FLAG -D ST_ARM_ATN_PROBE"
+fi
+
+# --- Build arms (see BUILD ARMS in the header) ----------------------------------------
+# Each arm adds -D symbols to every SUITE build, the way the knobs above do: STACK_FLAG goes to
+# run_test.sh, STACK_DEFINE_FLAG to the compile phases that call pnut-ts themselves. The support
+# vehicles and the shipped consumers keep the default build.
+ARM_ACTIVE=false
+ARM_SYMBOLS=()          # every -D symbol the arms added, for the banner
+ARM_NOTES=()            # one line per arm, for the banner
+SMOKE_DEFS=""           # --flags: " -D <symbol>" words for the smoke suite alone
+FEATURE_DEFS=""         # --flags: " -D <symbol>" words for the set's feature suites
+
+_set_defs() {   # _set_defs <suite file> -- the --flags set's -D words for that suite, empty outside --flags
+    [[ -z "$FLAGS_SET" ]] && return 0
+    if [[ "$1" == "SD_RT_smoke_tests.spin2" ]]; then echo "$SMOKE_DEFS"; else echo "$FEATURE_DEFS"; fi
+}
+ARM_DEFINES_TEXT=""     # " -D <symbol>" for each, for the banner
+
+_arm_define() {   # _arm_define <symbol>
+    STACK_FLAG="$STACK_FLAG -D $1"
+    STACK_DEFINE_FLAG="$STACK_DEFINE_FLAG -D $1"
+    ARM_SYMBOLS+=("$1")
+    ARM_DEFINES_TEXT="${ARM_DEFINES_TEXT} -D $1"
+}
+
+if [[ -n "$FLAGS_SET" ]]; then
+    if [[ "$USER_BUILD" == true || -n "$POOL_SIZE" || -n "$DEBUG_CHANNELS" || -n "$LAYER_SEL" || -n "$ONLY_SEL" ]]; then
+        echo -e "${RED}Error: --flags builds the smoke suite alone as a user build; it does not combine with --user-build, --max-open-files, --debug-channels, --layer or --only${NC}"
+        exit 1
+    fi
+    FLAG_SYMBOLS=""
+    case "$FLAGS_SET" in
+        core)        FLAG_SYMBOLS="" ;;
+        # A set carries what its feature suites need beyond the named flag, decided from their code:
+        #   async       the suite reads slot state through the debug getters, finds files with raw reads and
+        #               holds the worker with the TEST_HOOKS hold command
+        #   defrag      raw reads and writes plant the FAT, and the debug getters give its geometry
+        #   raw         raw_sector also drives the speed setters (SPEED needs REGISTERS) and the debug getters
+        #   registers   register reads start the card with initCardOnly(), which is RAW
+        #   speed       its high-speed write and read-back go through raw sector calls
+        #   debug       error_handling needs DEBUG alone
+        #   test_hooks  the hook suite plants and reads sectors raw, reads the SCR and uses debug getters
+        #   all         ALL does not include TEST_HOOKS; the suites in it use the hooks to build their fixtures
+        async)       FLAG_SYMBOLS="SD_INCLUDE_ASYNC SD_INCLUDE_DEBUG SD_INCLUDE_RAW SD_INCLUDE_TEST_HOOKS" ;;
+        defrag)      FLAG_SYMBOLS="SD_INCLUDE_DEFRAG SD_INCLUDE_RAW SD_INCLUDE_DEBUG" ;;
+        raw)         FLAG_SYMBOLS="SD_INCLUDE_RAW SD_INCLUDE_DEBUG SD_INCLUDE_SPEED SD_INCLUDE_REGISTERS" ;;
+        registers)   FLAG_SYMBOLS="SD_INCLUDE_REGISTERS SD_INCLUDE_RAW" ;;
+        speed)       FLAG_SYMBOLS="SD_INCLUDE_SPEED SD_INCLUDE_REGISTERS SD_INCLUDE_RAW" ;;
+        health)      FLAG_SYMBOLS="SD_INCLUDE_HEALTH" ;;
+        debug)       FLAG_SYMBOLS="SD_INCLUDE_DEBUG" ;;
+        instrument)  FLAG_SYMBOLS="SD_INCLUDE_INSTRUMENT" ;;
+        test_hooks)  FLAG_SYMBOLS="SD_INCLUDE_TEST_HOOKS SD_INCLUDE_RAW SD_INCLUDE_REGISTERS SD_INCLUDE_DEBUG" ;;
+        all)         FLAG_SYMBOLS="SD_INCLUDE_ALL SD_INCLUDE_TEST_HOOKS" ;;
+        demo)        FLAG_SYMBOLS="SD_INCLUDE_ASYNC SD_INCLUDE_RAW SD_INCLUDE_REGISTERS SD_INCLUDE_DEFRAG SD_INCLUDE_HEALTH" ;;
+        *)
+            echo -e "${RED}Error: --flags: unknown set '${FLAGS_SET}'. Sets: core, async, defrag, raw, registers, speed, health, debug, instrument, test_hooks, all, demo${NC}"
+            exit 1
+            ;;
+    esac
+    USER_BUILD=true
+    ARM_ACTIVE=true
+    # Two flag lists per set. The smoke suite is built with the named flag ALONE (ruling D2: each optional flag
+    # alone), plus only what the driver itself refuses to build without. The only such requirement, measured
+    # by compile: SD_INCLUDE_SPEED alone fails with "SD_INCLUDE_SPEED requires SD_INCLUDE_REGISTERS"
+    # (micro_sd_fat32_fs.spin2:458). The feature suites get FLAG_SYMBOLS, the expanded list above.
+    case "$FLAGS_SET" in
+        core)        SMOKE_SYMBOLS="" ;;
+        async)       SMOKE_SYMBOLS="SD_INCLUDE_ASYNC" ;;
+        defrag)      SMOKE_SYMBOLS="SD_INCLUDE_DEFRAG" ;;
+        raw)         SMOKE_SYMBOLS="SD_INCLUDE_RAW" ;;
+        registers)   SMOKE_SYMBOLS="SD_INCLUDE_REGISTERS" ;;
+        speed)       SMOKE_SYMBOLS="SD_INCLUDE_SPEED SD_INCLUDE_REGISTERS" ;;
+        health)      SMOKE_SYMBOLS="SD_INCLUDE_HEALTH" ;;
+        debug)       SMOKE_SYMBOLS="SD_INCLUDE_DEBUG" ;;
+        instrument)  SMOKE_SYMBOLS="SD_INCLUDE_INSTRUMENT" ;;
+        test_hooks)  SMOKE_SYMBOLS="SD_INCLUDE_TEST_HOOKS" ;;
+        all)         SMOKE_SYMBOLS="SD_INCLUDE_ALL" ;;
+        demo)        SMOKE_SYMBOLS="SD_INCLUDE_ASYNC SD_INCLUDE_RAW SD_INCLUDE_REGISTERS SD_INCLUDE_DEFRAG SD_INCLUDE_HEALTH" ;;
+    esac
+    SMOKE_DEFS=""
+    for _sym in $SMOKE_SYMBOLS; do SMOKE_DEFS="$SMOKE_DEFS -D $_sym"; done
+    FEATURE_DEFS=""
+    for _sym in $FLAG_SYMBOLS; do FEATURE_DEFS="$FEATURE_DEFS -D $_sym"; done
+    _arm_define "RT_FLAGS_FROM_BUILD"
+    ARM_NOTES+=("flags=${FLAGS_SET}: no STACK_CHECK; the smoke suite is built with ${SMOKE_SYMBOLS:-no driver flag (core driver)}; the set's feature suites (the ones that take the build line's flags) with ${FLAG_SYMBOLS:-no driver flag (core driver)}")
+fi
+
+if [[ "$USER_BUILD" == true ]]; then
+    ARM_ACTIVE=true
+    _arm_define "RT_USER_BUILD"
+    [[ -z "$FLAGS_SET" ]] && ARM_NOTES+=("user build: no SD_INCLUDE_STACK_CHECK (-D RT_USER_BUILD); roster = the suites that honor it")
+fi
+
+if [[ -n "$POOL_SIZE" ]]; then
+    ARM_ACTIVE=true
+    _arm_define "RT_MAX_OPEN_FILES_${POOL_SIZE}"
+    ARM_NOTES+=("handle pool: MAX_OPEN_FILES = ${POOL_SIZE} (-D RT_MAX_OPEN_FILES_${POOL_SIZE}), the driver's default is 6; roster = the suites that honor it")
+fi
+
+if [[ -n "$DEBUG_CHANNELS" ]]; then
+    ARM_ACTIVE=true
+    _chan_count=0
+    _chan_seen=","
+    for _chan in ${DEBUG_CHANNELS//,/ }; do
+        case "$_chan" in
+            init|mount|file|dir|sector|status|ident|hspeed|api|recover) ;;
+            *)
+                echo -e "${RED}Error: --debug-channels: unknown channel '${_chan}'. Channels: init, mount, file, dir, sector, status, ident, hspeed, api, recover${NC}"
+                exit 1
+                ;;
+        esac
+        if [[ "$_chan_seen" == *",${_chan},"* ]]; then
+            echo -e "${RED}Error: --debug-channels: '${_chan}' is named twice${NC}"
+            exit 1
+        fi
+        _chan_seen="${_chan_seen}${_chan},"
+        _chan_count=$((_chan_count + 1))
+    done
+    if [[ $_chan_count -gt 2 ]]; then
+        echo -e "${RED}Error: --debug-channels takes at most two channels (got ${_chan_count}): with three lit the L0 suites overrun the 16 KB table of debug() strings and do not build${NC}"
+        exit 1
+    fi
+    for _chan in ${DEBUG_CHANNELS//,/ }; do
+        _arm_define "SD_DBG_$(echo "$_chan" | tr '[:lower:]' '[:upper:]')"
+    done
+    ARM_NOTES+=("debug channels lit: ${DEBUG_CHANNELS} (-D SD_DBG_*); roster = the L0 suites unless --layer or --only chose others")
+fi
+
+if [[ -n "$CLOCK_MHZ" && "$CLOCK_MHZ" != 320 ]]; then
+    # Every suite sets _CLKFREQ from this symbol in its own CON (pnut-ts takes no _CLKFREQ from an object
+    # constant), and the framework compares clkfreq with its own copy at the start of the run. It combines with
+    # every other knob, --flags included: the clock changes no flag. The support vehicles keep their clocks.
+    ARM_ACTIVE=true
+    _arm_define "SD_TEST_CLK_${CLOCK_MHZ}"
+    ARM_NOTES+=("system clock: ${CLOCK_MHZ} MHz (-D SD_TEST_CLK_${CLOCK_MHZ}); the format, identify, audit and fsck vehicles keep their own clocks")
+fi
+
+if [[ "$HS_ALWAYS" == true ]]; then
+    # Under SD_TEST_HS_ALWAYS the driver starts every mount in HS_ALWAYS; high speed needs SPEED, and SPEED needs
+    # REGISTERS. The driver's own flag-implication block adds both when SD_TEST_HS_ALWAYS is defined, so the symbol
+    # is passed alone. It does not combine with --flags: a flag build is the named flag alone.
+    if [[ -n "$FLAGS_SET" ]]; then
+        echo -e "${RED}Error: --hs-always does not combine with --flags (a flag build is the named flag alone)${NC}"
+        exit 1
+    fi
+    ARM_ACTIVE=true
+    _arm_define "SD_TEST_HS_ALWAYS"
+    ARM_NOTES+=("high speed always: every mount starts in HS_ALWAYS (-D SD_TEST_HS_ALWAYS, which the driver takes to imply SPEED and REGISTERS); the driver starts and resets each mount's negotiation mode at HS_ALWAYS")
+fi
+
+if [[ "$ARM_ACTIVE" == true && "$RUN_ONLY" == true ]]; then
+    echo -e "${RED}Error: a build arm cannot be combined with --run-only: it would take the arm's binaries beside the sources for the default build's${NC}"
+    exit 1
 fi
 
 # --- Card-as-scratch (reformat) machinery -------------------------------------
@@ -535,6 +854,9 @@ REFORMAT_AFTER=(
 #   test_hooks   — patches a directory entry and FAT cells raw, fills a directory cluster raw,
 #                  and erases an erase block
 #   file_write   — patches a directory entry and a FAT1 cell raw, and FAT[1] after the unmount
+#   write_read_seek — plants a FAT1 cell raw and writes sector images back, and FAT[1] after the unmount
+#   mount_interaction — plants FSInfo and FAT[1] raw, moves the root directory off cluster 2 and puts it
+#                  back, and writes FAT[1] and FSInfo back after the unmount
 PLANTS_DAMAGE=(
     "SD_RT_mount_tests"
     "SD_RT_format_tests"
@@ -549,6 +871,8 @@ PLANTS_DAMAGE=(
     "SD_RT_volume_tests"
     "SD_RT_test_hooks_tests"
     "SD_RT_file_write_tests"
+    "SD_RT_write_read_seek_tests"
+    "SD_RT_mount_interaction_tests"
 )
 
 REFORMAT_COUNT=0
@@ -877,6 +1201,12 @@ SUITES+=(
     # the maintained-count test and two in the re-seed test), plus about 8 s for the forced-ceiling
     # mount and its 400 kHz reads: about 230 s expected, 2.6 times that
     "SD_RT_mount_tests.spin2:600"
+    # The smoke suite: what every build must do (mount, a three-sector file written and read back,
+    # a remount, a delete, stop), built with no flag of its own. In the default sweep it is the core
+    # driver; --flags builds it once per feature-flag set. About 4 s on silicon (three sectors
+    # written and read twice, one remount), estimated and not yet measured; 120 s is the roster's
+    # smallest budget.
+    "SD_RT_smoke_tests.spin2:120"
 )
 
 # Tier 0, the test hooks the file and directory silos use as fixtures. They act on a mounted
@@ -901,6 +1231,13 @@ SUITES+=(
     # 3x that
     "SD_RT_error_injection_tests.spin2:600"
     "SD_RT_recovery_tests.spin2:120"
+    # The tier-2 mount-interaction suite, estimated, not yet measured. About 12 mounts and
+    # unmounts at up to 1.5 s each: 20 s. The exhausted SPI-ceiling probe walks the half-period
+    # ladder to its bottom and is slow: 30 s. The FSInfo cases and the root move each count the
+    # free space with a whole-FAT scan (four to six scans: 60-80 s measured on the 8 GB and 64 GB
+    # cards for four) and the root move copies a cluster and restores it: 20 s. About 150 s in
+    # all; 360 s is twice that.
+    "SD_RT_mount_interaction_tests.spin2:360"
     # Fault injection against the three chain-safety guards, each provoked through its
     # real code path with a paired disarmed control. Layer 4 because a guard that does
     # not fire is an error-contract failure, and every suite below would then be running
@@ -974,6 +1311,13 @@ SUITES+=(
     # oracle's self-check, one session of its own and the clean-up: 20 s. About 60 s at 128
     # sectors per cluster; 240 s is four times that.
     "SD_RT_seek_tests.spin2:240"
+    # The tier-2 write, read and seek suite, estimated, not yet measured. No whole-FAT scan. One
+    # three-cluster file built and overwritten in place and read back (at 128 sectors per cluster
+    # about 400 sector writes and 400 reads), a two-cluster file for four planted-link cases, each
+    # of about 14 raw reads and writes plus its restore, the geometry and FAT[1] read and put
+    # back, and a 600-byte dirty-seek test: about 30 s at 128 sectors per cluster; 120 s is four
+    # times that.
+    "SD_RT_write_read_seek_tests.spin2:120"
     # The volume silo, estimated, not yet measured. Four whole-FAT freeSpace() scans and one raw
     # read of every FAT1 sector: four such scans and a FAT read were measured at 60-80 s on the
     # 8 GB and 64 GB cards, so 80 s. About 40 mount cycles, each an unmount, an initCardOnly() and a
@@ -982,7 +1326,10 @@ SUITES+=(
     # 64 sectors per cluster), the root fill and its write-back, and three idle waits: 30 s. About
     # 170 s in all on the 64 GB card; 360 s is twice that, below the suite observer's 900 s limit.
     "SD_RT_volume_tests.spin2:360"
-    "SD_RT_subdir_ops_tests.spin2:120"
+    # The tier-2 cache-coherence suite, estimated, not yet measured: one directory made, two listings of
+    # it and a create and a delete between them, then a raw one-sector rewrite of a root entry. No
+    # whole-FAT scan: about 10 s; 120 s as before.
+    "SD_RT_coherence_tests.spin2:120"
 )
 
 # Layer 7: Directory operations
@@ -1010,11 +1357,31 @@ SUITES+=(
     "SD_RT_fifo_tests.spin2:120"
     "SD_RT_multicog_tests.spin2:120"
     "SD_RT_cogcwd_tests.spin2:120"
-    "SD_RT_timestamp_tests.spin2:600"            # ~160 s (8 GB) to ~170 s (64 GB) at 320 MHz, up to ~230 s with the wrap-phase retries: the calendar and session tests (35 s), a hold and a scan of more than one counter wrap (13.4 s) and four date requests behind holds (3 s to 32 s)
-    "SD_RT_clock_start_tests.spin2:600"          # ~200 s (8 GB) to ~210 s (64 GB) at 320 MHz, up to ~360 s with the settle retries: restarts that settle across a rollover (7 to 16 s each, one across a 17 s FAT scan, one across a 17 s hold), the two-wrap per-reading check (30 s), the deadline test across a real group rollover (30 s, 85 s with its two retries, plus a settle), 10 s of silence, 20 wake-latency rounds (~26 s) and the contention rounds
+    # The stamp suite, estimated, not re-measured since the date-request tests moved to the clock-start suite; the roster's
+    # timeouts are for 320 MHz (one counter wrap 2^32 / 320 MHz = 13.42 s, a hold or scan of "one wrap and 4 s" is 17 s) and a
+    # --clock below it stretches them. The file tests and the 5 s advance: 15 s. The per-reading check: the settle and the 2-wrap
+    # precondition, counted from reset, at most 2 x 13.42 = 27 s, then two wraps of 14 s = 28 s: 55 s. The hold: 17 + 3 + 3 = 23 s.
+    # The FAT scan: 17 s + up to 10 s overshoot on a 64 GB card + 3 + 3 = 33 s. Sum 15 + 55 + 23 + 33 = 126 s; three times is 378 s.
+    "SD_RT_timestamp_tests.spin2:380"
+    # The clock suite, estimated, not re-measured since it took the date-request tests. At 320 MHz (wrap 13.42 s):
+    # calendar, session and round-trip tests 50 s. Date requests behind holds, on a settled clock (settle <= 15.4 s): refused
+    # getDate() 1 s, getDate() behind a 17 s hold 18 s, setDate() behind holds of 3.3 s, 18.4 s and 2 x 13.42 + 5 = 31.8 s, wrap-phase
+    # hold 13.42 + 1.5 = 14.9 s (75 s at its 5 tries), record test 10.5 s: 113 s with one wrap-phase try, 173 s with five.
+    # Simulated starts: idle 22 s, across a 16 s scan 35 s, across a 16 s hold 25 s, the larger-reading test 2 settles 37 s,
+    # straddle 15 s. Deadline test, 3 tries of two waits of up to one wrap 80.5 s, plus the restart's settle 18.4 s: 99 s.
+    # Stale-group getDate() 3 x 13.42 = 40 s + settle 15.4 s = 56 s. Idle worker: 10 s silence, 20 latency rounds 26 s, contention
+    # 12 s, settle: 51 s. Sum 50 + 113 + 22 + 35 + 25 + 37 + 15 + 99 + 56 + 51 = 503 s; three times is 1,509 s, so 1,510 s. The suite
+    # passes the same 1,510 s to its own observer (SUITE_LIMIT_MS), which is past the framework's 900 s.
+    "SD_RT_clock_start_tests.spin2:1510"
     "SD_RT_stress_tests.spin2:120"
     "SD_RT_async_tests.spin2:120"
     "SD_RT_session_tests.spin2:240"              # start, stop, the worker's death and the lock pair's return, about 30 tests that stop and restart the worker
+    # The high-speed integrity suite, estimated, not yet measured: at most 3 min with the reformat and the
+    # audit around it at the slowest clock it runs at (200 MHz; DOCs/Analysis/HS-INTEGRITY-AND-PADMAP-DESIGN-2026-11-20.md
+    # section 7), so 540 s is three times that. Built with the flags it names itself (SPEED, REGISTERS, RAW, ASYNC,
+    # HEALTH); it honors -D RT_USER_BUILD and the clock symbols, takes no MAX_OPEN_FILES override (pool arms leave it out)
+    # and is in no --flags set.
+    "SD_RT_hs_integrity_tests.spin2:540"
     "SD_RT_defrag_tests.spin2:600"              # ~13 freeSpace() scans at ~10 s (64 GB, 1.9M clusters) to ~14 s: reached test 24 at 120 s with the last case and the stop still to run, so ~145 s to ~200 s needed, ~3x that
 )
 
@@ -1105,14 +1472,14 @@ _suite_layer() {   # _suite_layer <suite basename> -> L0..L4, or empty when outs
         SD_RT_lifecycle_tests|SD_RT_mount_tests|SD_RT_raw_sector_tests|SD_RT_multiblock_tests|SD_RT_crc_validation_tests|\
         SD_RT_register_tests|SD_RT_speed_tests|SD_RT_format_tests|SD_RT_test_hooks_tests)
             echo "L0" ;;
-        SD_RT_file_write_tests|SD_RT_read_write_tests|SD_RT_file_ops_tests|SD_RT_seek_tests|\
-        SD_RT_timestamp_tests|SD_RT_clock_start_tests|SD_RT_fatchain_tests|SD_RT_directory_tests|SD_RT_subdir_ops_tests|\
-        SD_RT_dirhandle_tests|SD_RT_volume_tests|SD_RT_error_handling_tests)
+        SD_RT_file_write_tests|SD_RT_read_write_tests|SD_RT_file_ops_tests|SD_RT_seek_tests|SD_RT_write_read_seek_tests|\
+        SD_RT_timestamp_tests|SD_RT_clock_start_tests|SD_RT_fatchain_tests|SD_RT_directory_tests|\
+        SD_RT_dirhandle_tests|SD_RT_volume_tests|SD_RT_error_handling_tests|SD_RT_smoke_tests)
             echo "L1" ;;
         SD_RT_multihandle_tests|SD_RT_recovery_tests|SD_RT_error_injection_tests|\
-        SD_RT_guard_limb_tests|SD_RT_defrag_tests|SD_RT_v180_contract_tests)
+        SD_RT_guard_limb_tests|SD_RT_defrag_tests|SD_RT_v180_contract_tests|SD_RT_mount_interaction_tests|SD_RT_coherence_tests)
             echo "L2" ;;
-        SD_RT_multicog_tests|SD_RT_cogcwd_tests|SD_RT_async_tests|SD_RT_stress_tests|SD_RT_session_tests)
+        SD_RT_multicog_tests|SD_RT_cogcwd_tests|SD_RT_async_tests|SD_RT_stress_tests|SD_RT_session_tests|SD_RT_hs_integrity_tests)
             echo "L3" ;;
         SD_RT_fsck_tests)
             echo "L4" ;;
@@ -1124,6 +1491,96 @@ _suite_layer() {   # _suite_layer <suite basename> -> L0..L4, or empty when outs
 # over a subset must name the subset, and cannot say ALL.
 ROSTER_SUITES=$TOTAL_SUITES
 SELECTION_NOTE=""
+
+# --- Build arms narrow the roster to the suites that can be built that way -----------------------
+#
+# An arm is useful only if the suites it names really change with it: a suite whose flag block still
+# defines SD_INCLUDE_STACK_CHECK would be built as the default and reported as the user build. So
+# a suite is in an arm's roster only when its source says it honors the arm, by the preprocessor
+# line the arm's -D symbol is read at (not by a comment that mentions the symbol), and the suites
+# left out are printed with the reason. Adding the guard to a suite adds it to the arm; nothing here
+# is edited.
+ARM_LEFT_OUT=()
+ARM_OWED=()
+
+# The feature suites each --flags set adds to the smoke suite: the suites whose subject is that flag's feature
+# (charter section 3.1, "Proof today"), and the flags the set carries beyond the named one because the suites
+# need them (see the flag lists in the --flags parse above). Short names, comma list.
+#   health has no suite of its own: mount and crc_validation use raw reads, debug getters, speed and the hooks
+#   in one flow, so they run in the 'all' set; the HEALTH-only build is shown by the smoke suite.
+_flag_set_suites() {   # _flag_set_suites <set>
+    case "$1" in
+        async)       echo "async" ;;
+        defrag)      echo "defrag" ;;
+        raw)         echo "raw_sector" ;;
+        registers)   echo "register" ;;
+        speed)       echo "speed,v180_contract" ;;
+        debug)       echo "error_handling" ;;
+        test_hooks)  echo "test_hooks" ;;
+        all)         echo "v180_contract,volume,directory,mount,mount_interaction,crc_validation,multiblock,recovery,error_injection,cogcwd,stress" ;;
+        *)           echo "" ;;
+    esac
+}
+
+_suite_in_arm() {   # _suite_in_arm <suite file> -> 0 in the roster; else 1 with ARM_WHY set
+    local src="$REGTEST_DIR/$1"
+    ARM_WHY=""
+    if [[ "$USER_BUILD" == true ]]; then
+        if grep -qE '^#(define|pragma exportdef)[[:space:]]+SD_INCLUDE_STACK_CHECK' "$src" \
+           && ! grep -qE '^#ifndef RT_USER_BUILD' "$src"; then
+            ARM_WHY="its flag block defines SD_INCLUDE_STACK_CHECK with no #ifndef RT_USER_BUILD around it"
+            return 1
+        fi
+    fi
+    if [[ -n "$POOL_SIZE" ]] && ! grep -qE '^#ifdef RT_MAX_OPEN_FILES_' "$src"; then
+        ARM_WHY="it does not choose the driver's MAX_OPEN_FILES override (no #ifdef RT_MAX_OPEN_FILES_ line)"
+        return 1
+    fi
+    return 0
+}
+
+if [[ "$ARM_ACTIVE" == true ]]; then
+    _ARM_KEPT=()
+    for entry in "${SUITES[@]}"; do
+        if [[ -n "$FLAGS_SET" ]]; then
+            # A flag build runs the smoke suite and the suites that test the set's own feature. A feature suite
+            # takes its flags from the build line only once its flag block says so (an "#ifndef RT_FLAGS_FROM_BUILD"
+            # line); one that does not yet is listed as owed, never built with flags it would then ignore.
+            _base="${entry%%:*}"
+            _base="${_base%.spin2}"
+            _base="${_base#SD_RT_}"
+            _base="${_base%_tests}"
+            if [[ "$_base" == smoke ]]; then
+                _ARM_KEPT+=("$entry")
+            elif [[ ",$(_flag_set_suites "$FLAGS_SET")," == *",${_base},"* ]]; then
+                if grep -qE '^#ifndef RT_FLAGS_FROM_BUILD' "$REGTEST_DIR/${entry%%:*}"; then
+                    _ARM_KEPT+=("$entry")
+                else
+                    ARM_LEFT_OUT+=("${entry%%:*}: tests the '${FLAGS_SET}' feature but its flag block does not yet take the build line's flags (owed)")
+                    ARM_OWED+=("${entry%%:*}")
+                fi
+            fi
+            continue
+        fi
+        if _suite_in_arm "${entry%%:*}"; then
+            _ARM_KEPT+=("$entry")
+        else
+            ARM_LEFT_OUT+=("${entry%%:*}: $ARM_WHY")
+        fi
+    done
+    if [[ ${#_ARM_KEPT[@]} -eq 0 ]]; then
+        echo -e "${RED}Error: no suite of the roster can be built that way${NC}"
+        for _l in "${ARM_LEFT_OUT[@]}"; do echo "  $_l"; done
+        exit 1
+    fi
+    SUITES=("${_ARM_KEPT[@]}")
+    TOTAL_SUITES=${#SUITES[@]}
+    SELECTION_NOTE="build arm: ${TOTAL_SUITES} suite(s) of ${ROSTER_SUITES} can be built that way"
+    # The debug-channel arm is the L0 subset (D3) unless the caller chose layers or suites.
+    if [[ -n "$DEBUG_CHANNELS" && -z "$LAYER_SEL" && -z "$ONLY_SEL" ]]; then
+        LAYER_SEL="L0"
+    fi
+fi
 
 if [[ -n "$LAYER_SEL" ]]; then
     for _l in ${LAYER_SEL//,/ }; do
@@ -1249,6 +1706,18 @@ fi
 echo "  Invocation:  ./$(basename "$0")${REGRESSION_ARGV:+ }${REGRESSION_ARGV}"
 if [[ -n "$SELECTION_NOTE" ]]; then
     echo "  Selection:   ${SELECTION_NOTE} (of ${ROSTER_SUITES} in the roster) -- a subset, not a certification"
+fi
+if [[ "$ARM_ACTIVE" == true ]]; then
+    for _note in "${ARM_NOTES[@]}"; do
+        echo "  Build arm:   ${_note}"
+    done
+    echo "               suites are built with${ARM_DEFINES_TEXT} -- a different build from the default sweep: this run certifies only that configuration, at the commit it ran"
+    if [[ ${#ARM_LEFT_OUT[@]} -gt 0 ]]; then
+        echo "               left out of this arm (${#ARM_LEFT_OUT[@]}):"
+        for _out in "${ARM_LEFT_OUT[@]}"; do
+            echo "                 ${_out}"
+        done
+    fi
 fi
 
 # THE FRAMEWORK THIS SWEEP IS JUDGED BY, and whether a green apparatus run is recorded for it
@@ -1400,6 +1869,9 @@ if [[ "$TIMEOUT_SCALE" -gt 1 ]]; then
 else
     echo "  Timeouts:    per-suite timeouts as listed in the roster (x1)"
 fi
+if [[ "$CLOCK_TIMEOUT_SCALE" -gt 1 ]]; then
+    echo "  Clock scale: every per-suite timeout of the roster x ${CLOCK_TIMEOUT_SCALE} (320 / ${CLOCK_MHZ} MHz, rounded up; suites x ${SUITE_TIMEOUT_SCALE} with --timeout-scale; the observer's budget lifted)"
+fi
 # The ceiling: the sum of every time limit this sweep can wait out on its first attempts, counted
 # the way the run loop below decides. A reformat before a suite is counted even where a fresh card
 # would skip it, and the reformat after a failing suite is counted for every suite that has one.
@@ -1424,7 +1896,7 @@ if [[ "$COMPILE_ONLY" != true ]]; then
         ceil_entry="${SUITES[$i]}"
         ceil_base="${ceil_entry%%:*}"
         ceil_base="${ceil_base%.spin2}"
-        CEIL_SECS=$(( CEIL_SECS + ${ceil_entry##*:} * TIMEOUT_SCALE ))
+        CEIL_SECS=$(( CEIL_SECS + ${ceil_entry##*:} * SUITE_TIMEOUT_SCALE ))
         CEIL_SUITES=$(( CEIL_SUITES + 1 ))
         if [[ "$REFORMAT" == true ]]; then
             if [[ "$CLEAN_EACH" == true ]] || _in_list "$ceil_base" "${REFORMAT_BEFORE[@]}"; then
@@ -1622,13 +2094,14 @@ else
         fi
 
         BASENAME="${FILE%.spin2}"
-        if pnut-ts -d $CACHE_FLAGS $PIN_DEFINE_FLAG $STACK_DEFINE_FLAG -I "$SRC_PATH" -I "$UTILS_PATH" -I "$DEMO_PATH" -I . "$FILE" >/dev/null 2>&1; then
+        SET_DEFS="$(_set_defs "$FILE")"
+        if pnut-ts -d $CACHE_FLAGS $PIN_DEFINE_FLAG $STACK_DEFINE_FLAG $SET_DEFS -I "$SRC_PATH" -I "$UTILS_PATH" -I "$DEMO_PATH" -I . "$FILE" >/dev/null 2>&1; then
             SIZE=$(wc -c < "${BASENAME}.bin" | tr -d ' ')
             echo -e "  ${GREEN}OK${NC}: $FILE (${SIZE} bytes)"
             COMPILE_PASS=$((COMPILE_PASS + 1))
         else
             echo -e "  ${RED}FAIL${NC}: $FILE"
-            pnut-ts -d $CACHE_FLAGS $PIN_DEFINE_FLAG $STACK_DEFINE_FLAG -I "$SRC_PATH" -I "$UTILS_PATH" -I "$DEMO_PATH" -I . "$FILE" 2>&1 | grep -i error || true
+            pnut-ts -d $CACHE_FLAGS $PIN_DEFINE_FLAG $STACK_DEFINE_FLAG $SET_DEFS -I "$SRC_PATH" -I "$UTILS_PATH" -I "$DEMO_PATH" -I . "$FILE" 2>&1 | grep -i error || true
             COMPILE_FAIL=$((COMPILE_FAIL + 1))
             COMPILE_FAILED_FILES+=("$FILE")
         fi
@@ -1776,9 +2249,15 @@ _sweep_consumer_dir() {
 
 echo -e "${CYAN}--- Phase 1c: Consumer compile sweep (EXAMPLES, DEMO, UTILS) ---${NC}"
 echo ""
-_sweep_consumer_dir "src/EXAMPLES" "-I .."              ""
-_sweep_consumer_dir "src/DEMO"     "-I .. -I ../UTILS"  ""
-_sweep_consumer_dir "src/UTILS"    "-I .."              "-d"
+if [[ "$ARM_ACTIVE" == true ]]; then
+    # An arm changes how the SUITES are built; the shipped consumers build one way, and the full gate's
+    # run of this phase is the one that covers them.
+    echo "  skipped: a build arm builds suites only; the default gate compiles the consumers"
+else
+    _sweep_consumer_dir "src/EXAMPLES" "-I .."              ""
+    _sweep_consumer_dir "src/DEMO"     "-I .. -I ../UTILS"  ""
+    _sweep_consumer_dir "src/UTILS"    "-I .."              "-d"
+fi
 
 if [[ $CONSUMER_FAIL -gt 0 ]]; then
     echo ""
@@ -1792,7 +2271,9 @@ if [[ $CONSUMER_FAIL -gt 0 ]]; then
     echo -e "${RED}running on hardware.${NC}"
     exit 1
 fi
-echo -e "  ${GREEN}${CONSUMER_PASS} consumer program(s) compiled with their documented commands.${NC}"
+if [[ "$ARM_ACTIVE" != true ]]; then
+    echo -e "  ${GREEN}${CONSUMER_PASS} consumer program(s) compiled with their documented commands.${NC}"
+fi
 echo ""
 
 if [[ "$COMPILE_ONLY" == true ]]; then
@@ -1800,6 +2281,10 @@ if [[ "$COMPILE_ONLY" == true ]]; then
         echo -e "${GREEN}All ${COMPILE_PASS} test suites compiled successfully.${NC}"
     else
         echo -e "${GREEN}All test suites up-to-date.${NC}"
+    fi
+    if [[ -n "$FLAGS_SET" && ${#ARM_OWED[@]} -gt 0 ]]; then
+        echo -e "${RED}--flags ${FLAGS_SET}: ${#ARM_OWED[@]} feature suite(s) owed, not built (listed in the banner): exit 1${NC}"
+        exit 1
     fi
     exit 0
 fi
@@ -1919,7 +2404,7 @@ for i in "${!SUITES[@]}"; do
 
     entry="${SUITES[$i]}"
     FILE="${entry%%:*}"
-    TIMEOUT=$(( ${entry##*:} * TIMEOUT_SCALE ))
+    TIMEOUT=$(( ${entry##*:} * SUITE_TIMEOUT_SCALE ))
     BASENAME="${FILE%.spin2}"
     SUITES_RUN=$((SUITES_RUN + 1))
     SUITE_NUM=$((i + 1))
@@ -1956,7 +2441,7 @@ for i in "${!SUITES[@]}"; do
     FIRST_ATTEMPT_LOG=""
     FIRST_ATTEMPT_CAUSE=""
     set +e
-    ./run_test.sh "../src/regression-tests/$FILE" -t "$TIMEOUT" $EXTERNAL_FLAG $STACK_FLAG > /dev/null 2>&1
+    ./run_test.sh "../src/regression-tests/$FILE" -t "$TIMEOUT" $EXTERNAL_FLAG $STACK_FLAG $(_set_defs "$FILE") > /dev/null 2>&1
     RUN_EXIT=$?
     # Only a genuine no-show is worth a retry. Exit 4 or 5 means it ran; re-running it would
     # spend a minute of hardware time re-proving something already in the log.
@@ -1972,7 +2457,7 @@ for i in "${!SUITES[@]}"; do
         FIRST_ATTEMPT_CAUSE="$(rv_exit2_cause "$FIRST_ATTEMPT_LOG")"
         if [[ "$FIRST_ATTEMPT_CAUSE" != "partial-run" ]]; then
             RETRIED=true
-            ./run_test.sh "../src/regression-tests/$FILE" -t "$TIMEOUT" $EXTERNAL_FLAG $STACK_FLAG > /dev/null 2>&1
+            ./run_test.sh "../src/regression-tests/$FILE" -t "$TIMEOUT" $EXTERNAL_FLAG $STACK_FLAG $(_set_defs "$FILE") > /dev/null 2>&1
             RUN_EXIT=$?
         fi
     fi
@@ -2322,6 +2807,10 @@ fi
 # non-zero exit. Each condition is reported separately so the cause is explicit
 # (rr_final_verdict in lib_verdict.sh, which check_runner_verdicts.sh also drives).
 if ! rr_final_verdict; then
+    exit 1
+fi
+if [[ -n "$FLAGS_SET" && ${#ARM_OWED[@]} -gt 0 ]]; then
+    echo -e "${RED}--flags ${FLAGS_SET}: ${#ARM_OWED[@]} feature suite(s) owed (listed above): exit 1${NC}"
     exit 1
 fi
 exit 0

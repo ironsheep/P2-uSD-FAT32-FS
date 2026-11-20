@@ -6,7 +6,7 @@
 
 ## 1. Executive Summary
 
-The regression test suite validates the `micro_sd_fat32_fs.spin2` — a Propeller 2 SD card driver that uses smart pins for SPI communication, the P2 streamer for bulk data transfer, and a dedicated worker cog for all card I/O. The suite currently contains **27 test files** producing **574 test assertions**. The original 10 core files are joined by 17 additional files covering directory handles, volume operations, register access, speed/CMD6, CRC diagnostics, subdirectory operations, error handling, targeted fault injection, CRC error injection validation, recovery scenarios, inter-cog FIFO infrastructure, per-cog CWD isolation, concurrent stress testing, live timestamps, non-blocking async I/O, defragmentation, and write-path FAT-chain integrity.
+The regression test suite validates the `micro_sd_fat32_fs.spin2` — a Propeller 2 SD card driver that uses smart pins for SPI communication, the P2 streamer for bulk data transfer, and a dedicated worker cog for all card I/O. The suite currently contains **27 test files** producing **574 test assertions**. The original 10 core files are joined by 17 additional files covering directory handles, volume operations, register access, speed/CMD6, CRC diagnostics, cache coherence, error handling, targeted fault injection, CRC error injection validation, recovery scenarios, inter-cog FIFO infrastructure, per-cog CWD isolation, concurrent stress testing, live timestamps, non-blocking async I/O, defragmentation, and write-path FAT-chain integrity.
 
 **Verified on hardware (2026-08-12):** All 27 suites totaling **574 tests** — all passing on two cards of deliberately different geometry: SN `$0001_B9D5` (SDHC 7 GB, 8 sectors/cluster = 4 KB) and SN `$0000_0F14` (SDXC 58 GB, 64 sectors/cluster = 32 KB). An 8x cluster-size spread across the SDHC/SDXC boundary, chosen so cluster-boundary arithmetic is exercised at both extremes.
 
@@ -74,6 +74,10 @@ run_test.sh (from tools/ directory)
 - The test runner captures output until END_SESSION or timeout
 - Each test file is self-contained and has the one shape given in the "The suite template" section of `README.md` in this directory (link to it; it is not repeated here)
 
+**The clock chain.** Every program sets `_CLKFREQ` in its own `CON` from at most one `-D SD_TEST_CLK_<MHz>` symbol (200, 201, 250, 251, 300, 301 or 340; none is 320 MHz). The compiler does not take `_CLKFREQ` from an object constant, so the chain cannot live in `isp_rt_utilities`; the framework holds the hand values for the same symbols instead: `RT_CLKFREQ`, `RT_DEFAULT_HP` (the SPI half-period at the default rate, `ceil(RT_CLKFREQ / 50 MHz)`, at least 4), `RT_DEFAULT_HZ` (`RT_CLKFREQ / (2 * RT_DEFAULT_HP)`, rounded up, for a card whose TRAN_SPEED is 25 MHz) and `RT_HS_HZ` (`RT_CLKFREQ / 8`, rounded up: the half-period is 4 at every clock in verified high-speed mode). They are entered from the driver's formulas and never computed from the driver, so a suite can compare the two. `prepWatchedStack()` runs the check first: it prints `* CLOCK: clkfreq=<Hz> RT_CLKFREQ=<Hz> default_hp=<n> default_hz=<Hz> hs_hz=<Hz>` and, when the running clock differs from `RT_CLKFREQ`, prints `*  CLOCK MISMATCH` and fails a test of its own before any test opens. A program whose default is not 320 MHz gives itself a symbol with an in-file `#define` ahead of its chain (the benchmark takes `SD_TEST_CLK_300`, an exact 25 MHz SCK at half-period 6, unless the build line names a clock).
+
+**Build arms.** `tools/run_regression.sh` builds the suites other ways through symbols the build line carries: `--user-build` (`RT_USER_BUILD`: no `SD_INCLUDE_STACK_CHECK`), `--flags <set>` (the smoke suite with the named flag alone; the set's feature suites with the set's expanded flag list and `RT_FLAGS_FROM_BUILD`, which makes a feature suite drop its own flag block; a feature suite that does not honor the symbol is owed, and an owed suite makes the set exit non-zero), `--max-open-files 1|8` (`RT_MAX_OPEN_FILES_1` or `_8`; `isp_rt_filemap` follows the same symbols, so one driver image is linked), `--debug-channels` (at most two channels per build) and the whole-sweep knobs `--clock <MHz>` (`SD_TEST_CLK_<MHz>`) and `--hs-always` (`SD_TEST_HS_ALWAYS`, which the driver takes to imply `SD_INCLUDE_SPEED` and `SD_INCLUDE_REGISTERS`; the driver starts every mount in `HS_ALWAYS` and resets it there at unmount). An arm builds the suites that honor it, lists the others with the reason and certifies only its own configuration. The options are described in `README.md` (*Build arms*).
+
 **Cog map.** Every suite launches onto fixed cog ids:
 
 | Cog | Role |
@@ -89,7 +93,7 @@ run_test.sh (from tools/ directory)
 
 **Session end.** `runSuiteBody()` runs the tests, then calls `unmount()` and a scored `stop()`, so every session ends with the worker halted and both hardware locks returned even when the tests returned early. The closing test asks the hardware which value the driver documents: it reads `cogchk(COG_WORKER)` just before the closing `unmount()`, which returns E_NOT_MOUNTED exactly when no worker is running (a mount refused before a worker started leaves none) and SUCCESS otherwise; `stop()` is expected to return SUCCESS, and also E_NOT_MOUNTED when no worker ran. A refused mount is scored once, by `requireSetup()`. Cog 0 then prints the end counts.
 
-**Stack observation.** A line is printed every 5 s while the suite runs, carrying the worker's stack depth, end mark and guard and the suite stack's depth. When the observation ends, `STACK VERDICT` lines close the suite: one for the worker and the suite (`worker=<depth> of <size> end=<..> guard=<..> | suite=<depth> of <size> end=<..>`) and one for each helper-stack array the suite registered through `prepWorkerStacks()`, in registration order (`helpers<n>=<depth> <depth> of <size> end=<intact|BROKEN>`, the depths separated by spaces). Up to four arrays of up to five stacks are kept; a second registration is added beside the first, and one that cannot be kept fails the run. A broken worker end mark is scored as `WORKER STACK OVERFLOW`, and a broken worker byte guard as a failing test of its own. The worker's figures are present only in suites that build the driver with `SD_INCLUDE_STACK_CHECK`; the template exports it. The observer reads the worker one last time after the suite ends, so a worker wiped inside the last five seconds is still named (signature C). It also reads the suite cog itself: a cog that has stopped with its done flag clear is reported at once as `* SUITE COG: STOPPED` with the pending sub-checks discarded and a failing test, instead of being waited on until a timeout.
+**Stack observation.** A line is printed every 5 s while the suite runs, carrying the worker's stack depth, end mark and guard and the suite stack's depth. When the observation ends, `STACK VERDICT` lines close the suite: one for the worker and the suite (`worker=<depth> of <size> end=<..> guard=<..> | suite=<depth> of <size> end=<..>`) and one for each helper-stack array the suite registered through `prepWorkerStacks()`, in registration order (`helpers<n>=<depth> <depth> of <size> end=<intact|BROKEN>`, the depths separated by spaces). Up to four arrays of up to five stacks are kept; a second registration is added beside the first, and one that cannot be kept fails the run. A broken worker end mark is scored as `WORKER STACK OVERFLOW`, and a broken worker byte guard as a failing test of its own. The worker's figures are present only in suites that build the driver with `SD_INCLUDE_STACK_CHECK`; the template exports it unless the build line names `RT_USER_BUILD` (the user-build arm, which gives `observeSuiteCog()` a 0 in place of the worker state). The observer reads the worker one last time after the suite ends, so a worker wiped inside the last five seconds is still named (signature C). It also reads the suite cog itself: a cog that has stopped with its done flag clear is reported at once as `* SUITE COG: STOPPED` with the pending sub-checks discarded and a failing test, instead of being waited on until a timeout.
 
 **One writer.** The ledger the counts live in is read and changed without a lock, which is sound only while the observer (cog 0, outside the suite cog's run) and the suite cog (cog 1) are the only cogs that score. A score from any other cog sets that cog's bit, prints `LEDGER WRITER: cog <n> scored`, and adds one failure per such cog to the totals line, after a `LEDGER WRITERS: cogs <mask> scored` line. A lock was not used because it would take a hardware lock from the program and still let a helper score.
 
@@ -166,7 +170,7 @@ What a desk program does not prove, and why:
 | 8 | `SD_RT_multiblock_tests.spin2` | 7 | CMD18/CMD25 multi-sector read/write round-trips | Raw Multi-Block |
 | 9 | `SD_RT_raw_sector_tests.spin2` | 14 | Raw sector read/write, patterns, address boundaries | Raw Sector I/O |
 | 10 | `SD_RT_format_tests.spin2` | 57 | FAT32 format validation, MBR/VBR/FSInfo/FAT structure | Format Utility |
-| 11 | `SD_RT_subdir_ops_tests.spin2` | 18 | Cross-buffer cache coherence, empty files, subdir operations | Subdirectory Ops |
+| 11 | `SD_RT_coherence_tests.spin2` | - | A directory sector changed behind a listing or a lookup, by a create, a delete or a raw rewrite, that the file layer's next call must see | Cache Coherence |
 | 12 | `SD_RT_dirhandle_tests.spin2` | 25 | Directory handle enumeration, E_NOT_A_DIR_HANDLE, pool interaction | Directory Handle API |
 | 13 | `SD_RT_volume_tests.spin2` | 38 | Volume label, label protection from file operations, VBR access, syncAll, sync, setDate, disk full, auto-flush | Volume Operations |
 | 14 | `SD_RT_register_tests.spin2` | 17 | CSD, CID, SCR, SD Status and OCR access, timeout values, capacity cross-check, RAW-mode repeat | Register Access |
@@ -182,7 +186,20 @@ What a desk program does not prove, and why:
 | 25 | `SD_RT_async_tests.spin2` | 13 | Non-blocking read/write, isComplete polling, cancelAsync, multi-cog interleave, per-cog ownership, same-cog busy guard, failure paths | Async I/O |
 | 26 | `SD_RT_defrag_tests.spin2` | 13 | fileFragments, isFileContiguous, compactFile, createFileContiguous, duplicate-create leak witness, next-fit | Defragmentation |
 | 27 | `SD_RT_fatchain_tests.spin2` | 2 | Cross-boundary overwrite follows the FAT chain; mid-sector append preserves leading bytes | Write-Path Integrity |
+| 28 | `SD_RT_smoke_tests.spin2` | - | What every build must do, whatever flags it carries: a three-sector file written and read back, a remount, a delete; with the raw tier, a raw read through the file's FAT chain | Build Arms |
+| 29 | `SD_RT_hs_integrity_tests.spin2` | - | Data integrity in verified high-speed mode, judged by raw reads at the default rate; a known answer at the start and at the end of the window | High-Speed Integrity |
+| 30 | `SD_RT_write_read_seek_tests.spin2` | - | Tier 2: one handle with write, read and seek calls interleaved, judged by the handle and by raw reads | Write/Read/Seek |
+| 31 | `SD_RT_mount_interaction_tests.spin2` | - | Tier 2: what the card init leaves behind for mount(), and what a mount does to an open session | Lifecycle |
+| 32 | `SD_RT_lifecycle_tests.spin2` | - | start(), stop(), the version and feature reports, bad pin geometry, lock pool and cog refusals, a CMD0 at stop(), RAW-mode unmount; the lowest suite in the sweep | Lifecycle |
+| 33 | `SD_RT_file_write_tests.spin2` | - | createFileNew, openFileWrite, writeHandle, syncHandle, syncAllHandles and closeFileHandle, each judged by raw reads through the file-map oracle (entry, both FAT chains, data, nothing else changed, FSInfo) and the idle flush | File Write |
+| 34 | `SD_RT_session_tests.spin2` | - | The driver session: stop() racing or queued behind other cogs, a worker stopped by COGSTOP or COGINIT, the return of the two hardware locks, the worker's stack | Session |
+| 35 | `SD_RT_test_hooks_tests.spin2` | - | Each test hook the other suites use as a fixture does what its documentation says, read back raw or by the driver's transfer counters | Test Hooks |
+| 36 | `SD_RT_guard_limb_tests.spin2` | - | The failing limb of the safety guards (metadata-region floor, ROOT_CLUSTER floor, below-ROOT_CLUSTER link and loop cap), each provoked through its real path with a paired disarmed control | Safety Guards |
+| 37 | `SD_RT_v180_contract_tests.spin2` | - | API contract surface introduced in v1.8.0 | API Contract |
+| 38 | `SD_RT_fsck_tests.spin2` | - | The read-only audit and fsck engine over a volume the suite formats for itself and over damaged copies of it; runs only with `--include-format` (erases the card) | Audit and Repair |
 | | **Total** | **574** | | |
+
+A count cell of `-` is a suite whose count has not been taken; the total, the verification date and the suite count in this section are those of the sweep named in the heading and move at closeout.
 
 ### 3.2 Diagnostic Test Files (in `diagnostic-tests/`)
 
@@ -193,12 +210,16 @@ What a desk program does not prove, and why:
 | `SD_card_info_tests.spin2` | Struct-based register access certification (CID, SCR, OCR, SD Status) |
 | `SD_freq_sweep_tests.spin2` | SPI frequency sweep characterization (15-25 MHz) |
 | `SD_spi_limit_test.spin2` | Single SPI frequency probe (used by `run_spi_sweep.sh`) |
+| `SD_pad_map.spin2` | The write-streamer pad map and read phase sweep at every rung the build's clock reaches; each point is judged by the card's CRC-16 refusal and by a CRC-checked read-back, and the two must agree or it prints `instrument BROKEN` (`-D PADMAP_MUTATE` must print it). Writes ten scratch sectors only |
 
 ### 3.3 Framework File
 
 | File | Purpose |
 |------|---------|
 | `isp_rt_utilities.spin2` | Shared test assertion framework, pattern generation, memory dump utilities |
+| `isp_rt_clockprobe.spin2` | The toolkit the clock suites probe the driver's clock and date requests with (see below) |
+
+`isp_rt_clockprobe` holds a holder cog that posts a hold of the worker (`startHolder()`, `holdPost()`, `holdCollect()`), a monitor that counts a wait on the holder's cog (`monStart()`, `readMonitor()`), a sampler cog that reads `getDate()` and keeps each reading with the time its answer came back (`startSampler()`), the suite cog's stopwatch, and the waits and queue helpers they share. The suite that declares it declares the driver the same way (no overrides) and defines the test-hook tier, so both declarations resolve to one driver image; the suite owns the helper stacks and the cog map, and each start call is given its cog and stack. Everything it holds is `DAT`, so there is one holder, one sampler and one stopwatch however many times it is declared. It prints failure lines only, and its helper cogs print nothing. Every count is a count of one-millisecond `GETCT()` slices, exact for an interval under one counter wrap; a longer wait is counted by the stopwatch, which the suite keeps polled while the wait is out.
 
 ---
 
@@ -946,63 +967,44 @@ The read-CRC counters (`getCRCMatchCount()`, `getCRCMismatchCount()`, `getCRCRet
 
 ---
 
-### 4.17 SD_RT_subdir_ops_tests.spin2
+### 4.17 SD_RT_coherence_tests.spin2
 
-**Purpose:** Validate file operations within subdirectories with emphasis on cross-buffer cache coherence, empty file handling, rename operations, and directory navigation round-trips.
+**Purpose:** Validate that the file layer sees a directory sector that changed behind a listing or a lookup, whether the change was a create, a delete or a raw multi-block write.
 
-**Why we test this:** The driver uses three independent sector caches (BUF_DIR, BUF_FAT, BUF_DATA) that can hold the same physical sector. When `createFileNew()` writes a directory entry via BUF_DIR, the BUF_DATA cache may still hold stale data for that same sector. If `readDirectoryHandle()` subsequently reads via BUF_DATA, it gets a cache hit on stale data and misses the newly created file. This test suite specifically targets this cross-buffer cache coherence scenario, which was the root cause of the "dir shows empty after touch" bug fixed in commit 2062590.
+**Why we test this:** The driver uses independent sector caches (BUF_DIR, BUF_FAT, BUF_DATA) that can hold the same physical sector. When `createFileNew()` writes a directory entry via BUF_DIR, the BUF_DATA cache may still hold the old copy of that sector. If a directory listing then reads via BUF_DATA, a stale copy hides the new file. A raw `writeSectorsRaw()` of a directory sector is the same hazard from outside the file layer: the contract says a raw write can change any sector and does not yet say that the file layer then sees the change, which the third test asserts.
 
-Additionally, earlier regression tests operated primarily in the root directory. Subdirectory operations exercise different code paths (directory entry search in non-root clusters, `.`/`..` navigation, cross-cluster directory enumeration) that root-only tests miss.
+**How every test is built so that a stale cache can be seen.** The directory is a fresh one, so its first sector holds `.`, `..` and the entries made in it, and the listing and the lookup both read from that sector. The entry's place is found raw (`isp_rt_filemap`) before the call under test is judged, so the test names the sector a stale copy would be served from. What a listing shows is judged by name against what the raw sector holds, never by a count.
 
 #### Test Groups
 
-**Group 1: Empty File Operations (Root)** (4 tests)
+**Group 1: A listing is current after the directory changes** (2 tests)
+
+`COHDIR` is made in the root and entered; `COHA.TXT` is created in it and its entry is found raw in the directory's first sector. The directory is listed once to prime the cache.
 
 | Test | API Under Test | What We Verify | Why |
 |------|---------------|----------------|-----|
-| createFileNew() empty file | `createFileNew()` + immediate `closeFileHandle()` | Handle >= 0 | 0-byte file creation works |
-| Empty file has size 0 | `openFileRead()` + `fileSizeHandle()` | Size == 0 | Empty file metadata correct |
-| deleteFile() empty file | `deleteFile()` | Returns true | Deleting 0-byte file succeeds |
-| openFileRead() after delete | `openFileRead()` | Returns E_FILE_NOT_FOUND | Deletion is effective |
+| Dir-Create-Dir shows new file (cache invalidation) | `createFileNew()`, `openDirectory()` + enumerate | `COHB.TXT`'s entry is in the primed sector (raw); the second listing lists `COHB.TXT` and still lists `COHA.TXT`; the enumeration ends with `E_FILE_NOT_FOUND` | A create must not leave the listing's copy of the sector stale |
+| Dir after delete shows correct count | `deleteFile()`, `openDirectory()` + enumerate | `COHA.TXT` has no live entry (raw); the listing no longer lists it and still lists `COHB.TXT` | A delete must show in the next listing |
 
-**Group 2: Dir After Create (Cache Coherence)** (2 tests)
+**Group 2: Raw multi-block write of a directory sector is seen by the file layer** (1 test)
 
 | Test | API Under Test | What We Verify | Why |
 |------|---------------|----------------|-----|
-| Dir sees file immediately | `createFileNew()` then `openDirectory()` + enumerate | Count >= 1 | BUF_DATA not stale after BUF_DIR write |
-| Second create visible without re-mount | Create two files, enumerate between | Count >= 2 | Repeated cache invalidation works |
+| CMD25 rewrite of a directory entry's sector: the new name opens and the old name is gone | `openFileRead()`, `writeSectorsRaw()` | A priming open finds the file; the entry's sector is rewritten with the name changed; the new name opens and the old name returns `E_FILE_NOT_FOUND` | A multi-block write that invalidates no cache tier leaves the directory cache serving the pre-rename sector |
 
-**Group 3: Subdirectory File Operations** (5 tests)
+The suite deletes everything it made at the start and at the end. It declares five tests (the worker's cog, the two listing tests, the rewrite and the closing test) and no card-dependent test.
 
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| mkdir and cd into subdirectory | `newDirectory()` + `changeDirectory()` | Both succeed | Subdir creation and navigation |
-| createFileNew() in subdirectory | `createFileNew()` in non-root dir | Handle >= 0 | File creation in subdir clusters |
-| Dir sees file in subdirectory | `openDirectory(@".")` + enumerate | Count >= 3 (., .., file) | Cross-buffer coherence in subdir |
-| Second file visible in subdir | Create + enumerate | Count >= 4 | Multi-file subdir enumeration |
-| Dir-Create-Dir cache invalidation | Dir, create, dir again | New count > old count | The specific BUF_DATA stale-cache scenario |
+### 4.17a Suites that exist for a build arm or a tier
 
-**Group 4: Delete in Subdirectory** (4 tests)
+These suites are named here with what each proves; a count cell in the tables above reads `-` until a transcript supplies it.
 
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Delete empty file in subdir | `deleteFile()` | Returns true | Delete works in non-root dir |
-| Deleted file not found | `openFileRead()` | Returns E_FILE_NOT_FOUND | Deletion visible in subdir |
-| Delete file with data | `deleteFile()` on file with content | Returns true | Data file deletion in subdir |
-| Dir after delete correct count | Enumerate after deletes | Count == 3 (., .., remaining) | Deletion reflected in dir listing |
+**SD_RT_smoke_tests.spin2.** What every build of the driver must do, whatever feature flags it carries. It names no `SD_INCLUDE_*` flag: the build line gives it the flags under test, and a build with none is the core driver. It writes a three-sector file through the handle API and compares every byte of the read-back with the run's nonce pattern, unmounts and mounts, reads the last sector, deletes the file and checks the driver then reports it missing. With the raw tier in the build it also reads the file's sectors raw through its own FAT chain; that test and the oracle's declaration are left out of every other build, and the suite declares one test fewer there. It uses no fault injection, so it compiles and runs with `SD_INCLUDE_STACK_CHECK` present or absent. `run_regression.sh --flags <set>` builds it with the set's flag.
 
-**Group 5: Rename in Subdirectory** (2 tests)
+**SD_RT_hs_integrity_tests.spin2.** Data integrity in verified high-speed mode: raw single- and multi-block writes and reads, one file across several clusters, four files at once (two in a subdirectory), async write and read, three helper cogs writing while the suite cog reads, and async and blocking calls interleaved across cogs. The judge is the default rate: data written at high speed is read back after the card has left high speed, by raw reads and by the file-map oracle; data read at high speed was placed at the default rate and raw-verified there first. Every high-speed test enters high speed with `attemptHighSpeed()` and asserts `isHighSpeedActive()` and `getSPIFrequency() == RT_HS_HZ` before and after its I/O, that the read CRC mismatch, read CRC retry and write CRC re-send counts did not move, and that nothing outside the test's own entries changed (the first FAT sectors of both FATs, the root, the subdirectory, FSInfo and the sectors either side of the scratch region). Test 2 asks the card table, never the driver's own probe, whether the card switches to high speed: on a card that does, a failed negotiation fails the test; on a card that does not, the decline is asserted and tests 4 to 13 are NOT RUN; on a card the table does not hold, tests 2 and 4 to 13 are NOT RUN. A known answer opens and closes the window (tests 3 and 14): two seeds differ at every byte, the comparator finds an exact fill and a flipped byte, a scratch sector written with one seed and then another reads back the second, and the clock and the default rate are the ones the build asked for. It prints `instrument ok` or `instrument BROKEN: <first failing check>`; built with `-D HSI_MUTATE` the media check expects the stale seed and must print `instrument BROKEN: media known answer`. It writes a 256-sector scratch region in the volume's highest clusters, which FAT1 must show free first, and a never-format card fails its setup and is not written.
 
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| Create then rename in subdir | `createFileNew()` + `rename()` | Both succeed | Rename works in non-root dir |
-| Renamed file accessible | Old name E_FILE_NOT_FOUND, new name opens | Both conditions | Rename atomicity in subdir |
+**SD_RT_write_read_seek_tests.spin2 (tier 2).** What one handle does when calls of more than one silo are interleaved on it, each judged by the handle's own answers and by raw sector reads: a cross-boundary in-place overwrite follows the chain (a three-cluster file with its first two clusters overwritten, so a boundary advance that orphans the tail shows), `writeHandle()` overwriting in place stops with `E_BAD_CHAIN` at a link of 0, a link of 1, the bad-cluster mark and a link past the volume, each planted in FAT1 raw, and a write left unsynced in the handle's buffer survives a seek to 0 and a read-back on the same handle. The single-silo versions of the read and seek cases belong to the read/write and seek suites.
 
-**Group 6: Cross-Directory Operations** (1 test)
-
-| Test | API Under Test | What We Verify | Why |
-|------|---------------|----------------|-----|
-| cd .. then cd back preserves contents | `changeDirectory(@"..")` + `changeDirectory(@testdir)` + enumerate | Count >= 3 | Directory context survives navigation round-trip |
+**SD_RT_mount_interaction_tests.spin2 (tier 2).** What the card init leaves behind that mount() reads, and what a mount does to a session already open: an exhausted SPI-ceiling probe leaves no rejected bytes cached for mount(); after a high-speed attempt, unmount() and mount() leave high speed off and the card usable; a double mount keeps an open file handle and the working directory; FSInfo trust across a session (a count above the volume's clusters and a bad trail signature are unknown and left alone, a count the session takes out of range is written as unknown); and a root directory away from cluster 2 serves listing, file and directory operations, after which the card is restored. The card's identity is read raw from its CID, and the card table says what each card-dependent test expects; for a card it holds no answer for, that test is NOT RUN. The suite puts FAT[1] of both FATs and the FSInfo sector back at its end.
 
 ---
 
@@ -1101,6 +1103,12 @@ Live clock timestamps via setDate/getDate and FAT32 directory entry verification
 | getDate round-trip matches setDate | All 6 fields match after set+get | The queued setDate and the packed stamp round-trip correctly |
 | getDate advances after 5 seconds | Time-of-day increases by 4 to 6 s | The worker's clock keeps counting between commands |
 
+The timestamp suite also holds the clock tests that need a file system: the calendar carries and the clamp at 2107, the clock as session state, setDate's exact count of a wait behind other commands, the clock across commands that hold the worker for more than a counter wrap, and a getDate() made while setDate() writes the clock.
+
+#### SD_RT_clock_start_tests.spin2
+
+The clock's start and the sleeping idle worker, with no directory entry read. Under simulated erratum E3 it judges the larger of the starter's and the worker's 64-bit readings, the settle rule and its measured shift, and the rollover straddle; for the idle worker it judges the wake rate, the wake latency and the absence of a lost wake-up. Two tests run erratum E3 for real: a getDate() from a cog newly started in an idle group, and a card busy wait held across the closing rollover of an idle cog group of four (the worker started alone in cogs 4-7 whose group missed a rollover). Its run is long (a counter wrap is 13.42 s at 320 MHz) and its limit is 600 s.
+
 #### SD_RT_async_tests.spin2
 
 Non-blocking file I/O via `SD_INCLUDE_ASYNC` conditional compilation. Tests the two-phase start/getResult protocol.
@@ -1126,9 +1134,9 @@ This matrix maps every public driver API method to the test file(s) that exercis
 
 ### 5.1 Lifecycle & Mount
 
-| API Method | mount | file_ops | rw | dir | seek | mcog | mhand | mblk | raw | fmt | subdir | Notes |
-|------------|:-----:|:--------:|:--:|:---:|:----:|:----:|:-----:|:----:|:---:|:---:|:------:|-------|
-| `start()` | **Y** | | | | | **Y** | | | | | | Singleton verified in mount+mcog |
+| API Method | mount | file_ops | rw | dir | seek | mcog | mhand | mblk | raw | fmt | coh | Notes |
+|------------|:-----:|:--------:|:--:|:---:|:----:|:----:|:-----:|:----:|:---:|:---:|:---:|-------|
+| `start()` | **Y** | | | | | **Y** | | | | | **Y** | Singleton verified in mount+mcog |
 | `mount()` | **Y** | **Y** | **Y** | **Y** | **Y** | **Y** | **Y** | | | **Y** | **Y** | Every filesystem test |
 | `unmount()` | **Y** | | | | | | | | | | | Only mount_tests |
 | `initCardOnly()` | | | | | | | | | **Y** | **Y** | | Raw-mode tests |
@@ -1136,8 +1144,8 @@ This matrix maps every public driver API method to the test file(s) that exercis
 
 ### 5.2 Legacy File Operations
 
-| API Method | mount | file_ops | rw | dir | seek | mcog | mhand | subdir | Notes |
-|------------|:-----:|:--------:|:--:|:---:|:----:|:----:|:-----:|:------:|-------|
+| API Method | mount | file_ops | rw | dir | seek | mcog | mhand | coh | Notes |
+|------------|:-----:|:--------:|:--:|:---:|:----:|:----:|:-----:|:---:|-------|
 | `openFile()` | **Y** | **Y** | **Y** | | **Y** | **Y** | | | Multiple test files |
 | `newFile()` | **Y** | **Y** | **Y** | **Y** | **Y** | | | | File creation path |
 | `closeFile()` | | **Y** | **Y** | | **Y** | **Y** | | | Close + flush |
@@ -1149,35 +1157,35 @@ This matrix maps every public driver API method to the test file(s) that exercis
 | `seek()` | | | | | **Y** | | | | Core seek path |
 | `fileSize()` | | **Y** | **Y** | | **Y** | | | | Size verification |
 | `deleteFile()` | | **Y** | | **Y** | | | | **Y** | File removal (incl. subdir) |
-| `rename()` | | **Y** | | | | | | **Y** | Name change (incl. subdir) |
+| `rename()` | | **Y** | | | | | | | Name change |
 | `moveFile()` | | **Y** | | | | | | | Cross-directory move |
 
 ### 5.3 V3 Handle-Based Operations
 
-| API Method | file_ops | rw | mhand | err | vol | subdir | Notes |
-|------------|:--------:|:--:|:-----:|:---:|:---:|:------:|-------|
-| `openFileRead()` | | **Y** | **Y** | **Y** | | **Y** | Multiple readers, subdir verify |
+| API Method | file_ops | rw | mhand | err | vol | coh | Notes |
+|------------|:--------:|:--:|:-----:|:---:|:---:|:---:|-------|
+| `openFileRead()` | | **Y** | **Y** | **Y** | | **Y** | Multiple readers; the lookup after a raw rewrite |
 | `openFileWrite()` | | | **Y** | **Y** | | | Single-writer policy |
-| `createFileNew()` | **Y** | **Y** | **Y** | **Y** | **Y** | **Y** | V3 creation (incl. subdir) |
+| `createFileNew()` | **Y** | **Y** | **Y** | **Y** | **Y** | **Y** | V3 creation (incl. in a subdir) |
 | `closeFileHandle()` | **Y** | **Y** | **Y** | **Y** | **Y** | **Y** | Handle close + flush |
 | `readHandle()` | | **Y** | **Y** | **Y** | | | Handle-based read |
-| `writeHandle()` | **Y** | **Y** | **Y** | **Y** | **Y** | | Handle-based write |
+| `writeHandle()` | **Y** | **Y** | **Y** | **Y** | **Y** | **Y** | Handle-based write |
 | `seekHandle()` | | **Y** | **Y** | | | | Handle-based seek |
 | `tellHandle()` | | | **Y** | | | | Position query |
 | `eofHandle()` | | | **Y** | | | | EOF detection |
-| `fileSizeHandle()` | | **Y** | **Y** | | | **Y** | Size via handle (incl. subdir) |
+| `fileSizeHandle()` | | **Y** | **Y** | | | | Size via handle |
 | `syncHandle()` | | | **Y** | | | | Flush without close |
 | `syncAllHandles()` | | | | | **Y** | | Bulk flush all write handles |
 
 ### 5.4 Directory Operations
 
-| API Method | dir | mhand | err | dirh | vol | subdir | Notes |
-|------------|:---:|:-----:|:---:|:----:|:---:|:------:|-------|
-| `newDirectory()` | **Y** | | **Y** | | **Y** | **Y** | Directory creation (incl. subdir) |
-| `changeDirectory()` | **Y** | | **Y** | **Y** | | **Y** | Navigation (incl. subdir round-trip) |
+| API Method | dir | mhand | err | dirh | vol | coh | Notes |
+|------------|:---:|:-----:|:---:|:----:|:---:|:---:|-------|
+| `newDirectory()` | **Y** | | **Y** | | **Y** | **Y** | Directory creation |
+| `changeDirectory()` | **Y** | | **Y** | **Y** | | **Y** | Navigation |
 | `readDirectory()` | **Y** | | | | **Y** | | Legacy enumeration |
-| `openDirectory()` | | | | **Y** | | **Y** | V3 handle enum (incl. subdir cache) |
-| `readDirectoryHandle()` | | | | **Y** | | **Y** | V3 entry iteration (incl. subdir) |
+| `openDirectory()` | | | | **Y** | | **Y** | V3 handle enum (coh: a listing after a create or a delete) |
+| `readDirectoryHandle()` | | | | **Y** | | **Y** | V3 entry iteration |
 | `closeDirectoryHandle()` | | | | **Y** | | **Y** | V3 handle release |
 
 ### 5.5 Card Info
@@ -1204,12 +1212,12 @@ This matrix maps every public driver API method to the test file(s) that exercis
 
 ### 5.7 Raw Sector Operations [SD_INCLUDE_RAW]
 
-| API Method | mblk | raw | fmt | Notes |
-|------------|:----:|:---:|:---:|-------|
-| `readSectorRaw()` | **Y** | **Y** | **Y** | Single sector read |
-| `writeSectorRaw()` | **Y** | **Y** | | Single sector write |
-| `readSectorsRaw()` | **Y** | | | Multi-block read (CMD18) |
-| `writeSectorsRaw()` | **Y** | | | Multi-block write (CMD25) |
+| API Method | mblk | raw | fmt | coh | Notes |
+|------------|:----:|:---:|:---:|:---:|-------|
+| `readSectorRaw()` | **Y** | **Y** | **Y** | **Y** | Single sector read |
+| `writeSectorRaw()` | **Y** | **Y** | | | Single sector write |
+| `readSectorsRaw()` | **Y** | | | | Multi-block read (CMD18) |
+| `writeSectorsRaw()` | **Y** | | | **Y** | Multi-block write (CMD25) |
 
 ### 5.8 Speed & High-Speed Mode [SD_INCLUDE_SPEED]
 
@@ -1370,7 +1378,11 @@ cd /path/to/P2-uSD-FAT32-FS/tools
 ./run_test.sh ../src/regression-tests/SD_RT_multihandle_tests.spin2
 ./run_test.sh ../src/regression-tests/SD_RT_multiblock_tests.spin2
 ./run_test.sh ../src/regression-tests/SD_RT_raw_sector_tests.spin2
-./run_test.sh ../src/regression-tests/SD_RT_subdir_ops_tests.spin2
+./run_test.sh ../src/regression-tests/SD_RT_coherence_tests.spin2
+./run_test.sh ../src/regression-tests/SD_RT_mount_interaction_tests.spin2 -t 360
+./run_test.sh ../src/regression-tests/SD_RT_smoke_tests.spin2 -t 120
+./run_test.sh ../src/regression-tests/SD_RT_hs_integrity_tests.spin2 -t 540
+./run_test.sh ../src/regression-tests/SD_RT_write_read_seek_tests.spin2 -t 120
 
 # Extended coverage tests
 ./run_test.sh ../src/regression-tests/SD_RT_dirhandle_tests.spin2
@@ -1391,7 +1403,8 @@ cd /path/to/P2-uSD-FAT32-FS/tools
 ./run_test.sh ../src/regression-tests/SD_RT_stress_tests.spin2
 
 # Timestamp and async I/O tests
-./run_test.sh ../src/regression-tests/SD_RT_timestamp_tests.spin2
+./run_test.sh ../src/regression-tests/SD_RT_timestamp_tests.spin2 -t 600
+./run_test.sh ../src/regression-tests/SD_RT_clock_start_tests.spin2 -t 600
 ./run_test.sh ../src/regression-tests/SD_RT_async_tests.spin2 -t 120
 
 # Defrag tests
@@ -1405,6 +1418,8 @@ cd /path/to/P2-uSD-FAT32-FS/tools
 ./run_test.sh ../diagnostic-tests/SD_freq_sweep_tests.spin2
 ./run_test.sh ../diagnostic-tests/SD_spi_limit_test.spin2
 ```
+
+The shipped programs (characterizer, benchmark, demo shell and the four examples) are run and judged by markers with `tools/run_shipped_programs.sh` (`--card-is-scratch` for a bench run; `--list`, `--build-only`, `--judge` and `--self-test` need no card). The demo shell is built with `-D SHELL_SELFTEST`, which feeds a fixed script to its parser and dispatcher; the serial input path is not exercised.
 
 **Requirements:**
 - P2 Edge board connected via PropPlug USB

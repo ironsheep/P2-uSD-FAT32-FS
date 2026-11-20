@@ -94,13 +94,21 @@ changed_paths() {
       git -C "$ROOT" ls-files --others --exclude-standard --full-name -- "$1"; } 2>/dev/null | sort -u
 }
 
+# tree_paths <pathspec> -- every path matching <pathspec> in the working tree: tracked or not yet
+# added, and present on disk. The tree is judged, not the index: a new file must be checked before
+# it is committed, and a path the index still names after a removal or rename is not a source.
+tree_paths() {
+    git -C "$ROOT" ls-files --cached --others --exclude-standard --full-name -- "$1" 2>/dev/null \
+        | sort -u | while IFS= read -r __p; do [ -f "$ROOT/$__p" ] && printf '%s\n' "$__p"; done
+}
+
 if $CHANGED_ONLY; then
     FILES=(); while IFS= read -r __l; do FILES+=("$__l"); done < <(changed_paths '*.spin2')
     if [[ ${#FILES[@]} -eq 0 ]]; then
         echo "check_style --changed: no .spin2 file differs from HEAD; pass 1 has nothing to audit."
     fi
 else
-    FILES=(); while IFS= read -r __l; do FILES+=("$__l"); done < <(git -C "$ROOT" ls-files --full-name '*.spin2' 2>/dev/null | sort)
+    FILES=(); while IFS= read -r __l; do FILES+=("$__l"); done < <(tree_paths '*.spin2')
 fi
 
 if [[ ${#FILES[@]} -eq 0 ]] && ! $CHANGED_ONLY; then
@@ -250,7 +258,7 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 DOCS=(); while IFS= read -r __l; do DOCS+=("$__l"); done < <(
-    if $CHANGED_ONLY; then changed_paths '*.md'; else git -C "$ROOT" ls-files --full-name '*.md' 2>/dev/null; fi \
+    if $CHANGED_ONLY; then changed_paths '*.md'; else tree_paths '*.md'; fi \
     | grep -vE '^(DOCs/Plans/|DOCs/Agent-Reports/|DOCs/Analysis/|DOCs/procedures/|\.claude/|diagnostic-tests/)' \
     | sort
 )
@@ -349,7 +357,7 @@ else
         function loadconsts(objname,   path, line, nm, cmd) {
             if (objname in loaded) return
             loaded[objname] = 1
-            cmd = "git -C \"" root "\" ls-files --full-name \"src/*/" objname ".spin2\" \"src/" objname ".spin2\" 2>/dev/null"
+            cmd = "git -C \"" root "\" ls-files --cached --others --exclude-standard --full-name \"src/*/" objname ".spin2\" \"src/" objname ".spin2\" 2>/dev/null"
             path = ""
             while ((cmd | getline line) > 0) { if (path == "") path = line }
             close(cmd)
@@ -395,6 +403,9 @@ else
               # expression of one), which derives the value instead of restating it; and a DEBUG_
               # symbol (DEBUG_MASK, DEBUG_COGS, DEBUG_PIN_*, DEBUG_BAUD), which the compiler reads
               # from the CON block of each object, so every object that sets one must define it.
+              # A literal is not a copy either when the same fragment also derives that name from
+              # the object: the two are the branches of a build-time choice (an #ifdef selecting
+              # another socket), and the derived branch keeps the object the source of truth.
               rest = code
               while (match(rest, /[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=[^,]*/)) {
                   def = substr(rest, RSTART, RLENGTH)
@@ -402,7 +413,7 @@ else
                   nm = def; sub(/[[:space:]]*=.*$/, "", nm)
                   val = def; sub(/^[^=]*=[[:space:]]*/, "", val); sub(/[[:space:]]+$/, "", val)
                   if (nm ~ /^DEBUG_/) continue
-                  if (val ~ /[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_]/) continue
+                  if (val ~ /[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_]/) { derived[key, nm] = 1; continue }
                   cname[key, ++ncon[key]] = nm; cline[key, ncon[key]] = ln
               }
           } }
@@ -410,7 +421,7 @@ else
             for (k in nobj)
                 for (i = 1; i <= nobj[k]; i++)
                     for (j = 1; j <= ncon[k]; j++)
-                        if ((objs[k, i], cname[k, j]) in consts) {
+                        if (((objs[k, i], cname[k, j]) in consts) && !((k, cname[k, j]) in derived)) {
                             split(k, kk, SUBSEP)
                             print kk[1] ":" cline[k, j] ": " cname[k, j] " duplicates " objs[k, i] "." cname[k, j]
                         }
@@ -440,6 +451,47 @@ case $annot_rc in
     1)  while IFS= read -r h; do fail "${h%%:*}" "at :$(echo "$h" | cut -d: -f2) —$(echo "$h" | cut -d: -f3-)"; done <<< "$annot_hits" ;;
     *)  fail "tools/check-source-annotations.sh" "did not run (exit $annot_rc): $(head -1 "$TMP/annot.err")" ;;
 esac
+
+# --- Project rule C1: every program's SD_TEST_CLK_ chain is the template's ------
+# The compiler takes _CLKFREQ from a program's own CON and from nowhere else, so each program
+# holds the chain that maps the SD_TEST_CLK_<MHz> symbols to a clock. A chain edited in one
+# program and not the others runs that program at a different clock from the framework's hand
+# values. The canonical copy is the first spin2 block of src/regression-tests/README.md, the
+# suite template. A program that gives itself a default clock puts its own #define lines above
+# the chain, and the chain itself must still match. isp_rt_utilities holds the framework's hand
+# values for the same symbols, not a program's _CLKFREQ chain, and is not judged here.
+# The chain is the text from the first "#ifdef SD_TEST_CLK_" line to the next "#endif" line.
+echo ""
+echo -e "${CYAN}Project rule C1 — every program's SD_TEST_CLK_ chain is the template's, exactly${NC}"
+CHAIN_TEMPLATE="$ROOT/src/regression-tests/README.md"
+awk '
+    /^```spin2/ { if (!done) inblk = 1; next }
+    /^```/      { if (inblk) { inblk = 0; done = 1 } next }
+    inblk && /^#ifdef SD_TEST_CLK_/ { on = 1 }
+    inblk && on { print }
+    inblk && on && /^#endif/ { exit }
+' "$CHAIN_TEMPLATE" > "$TMP/chain.canon" 2>/dev/null
+if [[ ! -s "$TMP/chain.canon" ]]; then
+    fail "src/regression-tests/README.md" "no SD_TEST_CLK_ chain in its first spin2 block: the canonical copy cannot be read"
+else
+    found=0
+    chain_programs=0
+    for f in "${FILES[@]}"; do
+        case "$f" in */isp_rt_utilities.spin2) continue ;; esac
+        grep -qE '^[[:space:]]*#.*SD_TEST_CLK_[0-9]' "$f" 2>/dev/null || continue
+        chain_programs=$((chain_programs + 1))
+        awk '
+            /^#ifdef SD_TEST_CLK_/ { on = 1 }
+            on { print }
+            on && /^#endif/ { exit }
+        ' "$f" > "$TMP/chain.cur" 2>/dev/null
+        if ! cmp -s "$TMP/chain.canon" "$TMP/chain.cur"; then
+            fail "$f" "SD_TEST_CLK_ chain differs from the template's: $(diff "$TMP/chain.canon" "$TMP/chain.cur" | head -3 | tr '\n' ' ')"
+            found=1
+        fi
+    done
+    [[ $found -eq 0 ]] && echo -e "  ${GREEN}${chain_programs} program(s) carry the template's chain exactly.${NC}"
+fi
 
 # --- summary -------------------------------------------------------------------
 

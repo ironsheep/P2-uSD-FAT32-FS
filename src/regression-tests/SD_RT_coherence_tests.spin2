@@ -1,0 +1,478 @@
+{Spin2_v46}
+'' =================================================================================================
+''
+''   File....... SD_RT_coherence_tests.spin2
+''   Purpose.... The tier-2 cache-coherence suite: a directory sector changed behind a listing or
+''               a lookup, by a create, a delete or a raw write, that the file layer's next call
+''               must see
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... FEB 2026
+''   Updated.... 20 NOV 2026
+''
+'' =================================================================================================
+''
+'' Tests:
+''   - a listing of a directory, a create in it, and a listing again: the new name is listed
+''     ("Dir-Create-Dir shows new file (cache invalidation)")
+''   - the same, with a delete in place of the create ("Dir after delete shows correct count")
+''   - a raw multi-block rewrite of a directory entry's sector: the new name opens and the old
+''     name is gone
+''
+'' EVERY TEST IS BUILT SO THAT A STALE CACHE CAN BE SEEN. The directory is a fresh one, so its
+'' first sector holds ".", ".." and the entries made in it, and the listing and the lookup both
+'' read from that sector. The entry's place is found raw (isp_rt_filemap) before the call under
+'' test is judged, so the test names the sector a stale copy would be served from. What a listing
+'' shows is judged by name against what the raw sector holds, never by a count.
+''
+'' The documentation of writeSectorRaw() and writeSectorsRaw() says a raw write can change any
+'' sector behind the filesystem's back, and says nothing of whether the file layer then sees the
+'' change: the clause the third test asserts is not yet in the contract.
+''
+'' =================================================================================================
+
+CON
+
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
+     _CLKFREQ        = 320_000_000
+#endif
+
+     ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
+     ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
+     ' cogs are the observer (cog 0) and the suite (cog 1); it starts no helper cog, and the
+     ' driver's worker (cog 2) is never in the mask. Cog map: isp_rt_utilities COG_*.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debug channels this suite compiles: the one set every suite and isp_rt_utilities
+     ' share, chosen by -D VERBOSE_DIAG (see RT_DEBUG_MASK there).
+     DEBUG_MASK      = utils.RT_DEBUG_MASK
+
+     ' The debugger's receive pin, and the pin it holds the clock frequency on between debug
+     ' interrupts. The default (P63) is the bus monitor's SCK lane, so it moves to P54. P54 must
+     ' be free on the board: P55-P63 observe the SD bus, so P54 is the highest pin outside its
+     ' reach. Nothing in this suite configures or drives it.
+     DEBUG_PIN_RX    = 54
+
+     ' SD card pin assignments
+     ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
+     ' to use the external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+#else
+     SD_CS   = mon.SD_CS                        ' the Edge socket's pins belong to the bus monitor
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
+#endif
+
+     SECTOR_BYTES      = 512
+     ENTRY_BYTES       = 32                     ' fatgen103 p.22
+     NAME83_BYTES      = 11                     ' fatgen103 p.23
+
+' Raw sector access for the oracle and the raw rewrite
+#ifdef __SPINTOOLS__
+#define SD_INCLUDE_RAW
+#define SD_INCLUDE_STACK_CHECK
+#elseifdef __FLEXSPIN__
+#define SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_RAW
+#define SD_INCLUDE_STACK_CHECK
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+#else
+#pragma exportdef SD_INCLUDE_RAW
+#ifndef RT_USER_BUILD
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
+#endif
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+    map   : "isp_rt_filemap"                    ' the raw-read oracle
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(), counted path by path from the source:
+  ' EXPECT_TESTS is every test the suite opens, and EXPECT_FIXED_CHECKS the sub-checks of those
+  ' tests. No test is card-dependent, so the list below is empty.
+  '
+  '   worker cog (0 checks) + create variant (6) + delete variant (5) + raw rewrite (4)
+  '   + closing (2) = 5 tests, 17 checks
+  '
+  ' A test or a check added or removed changes the run's count and fails the run until the number
+  ' here is counted again from a transcript.
+  EXPECT_TESTS         = 5
+  EXPECT_FIXED_CHECKS  = 17
+
+DAT { suite declaration }
+
+                ALIGNL
+cardDependentTests LONG 0
+
+DAT { names and state }
+
+    cohDir          BYTE    "COHDIR", 0                 ' the fresh directory the listing tests work in
+    sfnCohDir       BYTE    "COHDIR     "
+    dotPath         BYTE    ".", 0
+    rootPath        BYTE    "/", 0
+    nameA           BYTE    "COHA.TXT", 0               ' the file the listing is primed with
+    sfnA            BYTE    "COHA    TXT"
+    nameB           BYTE    "COHB.TXT", 0               ' the file created after the priming listing
+    sfnB            BYTE    "COHB    TXT"
+    cohFileA        BYTE    "WICOHA.TXT", 0             ' the raw rewrite's file, and the name it is rewritten to
+    cohFileB        BYTE    "WICOHB.TXT", 0
+    sfnCohA         BYTE    "WICOHA  TXT"
+    sfnCohB         BYTE    "WICOHB  TXT"
+    cohProbe        BYTE    "coherence probe", 0
+                    ALIGNL
+    cohSector       BYTE    0[SECTOR_BYTES]             ' the directory sector the raw rewrite reads, renames in, and writes back
+
+    ' What the last listDirectory() saw
+    dirOpenCode     LONG    0                           ' openDirectory()'s return
+    dirEndError     LONG    0                           ' ERROR() once the enumeration ended: E_FILE_NOT_FOUND is a clean end
+    dirFoundA       LONG    0                           ' TRUE when the first name asked about was listed
+    dirFoundB       LONG    0                           ' TRUE when the second name asked about was listed
+
+CON { suite cog }
+
+  ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
+  ' is the measurement, and a stack sized before anyone has measured one would report
+  ' saturation (a floor) rather than a peak. Size this DOWN from real watermarks once a
+  ' full sweep has reported them -- never up from a guess.
+  SUITE_STACK_LONGS = 1024
+
+DAT { suite cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
+' memory, not ours: prepStackForCheck() writes its sentinel one long past the end of the
+' stack, and that is how an overflow is detected at all. Put anything between them and the
+' guard lands on that variable instead, turning the overflow detector into a detector of
+' its own corruption.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+PUB go() | suiteCog
+'' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
+''
+'' The tests run on a cog whose stack we allocated, sentinel-filled and guarded, so the
+'' depth they reach is measurable and running off the end is a reported failure rather
+'' than silent corruption of whatever lay beyond. Cog 0 stays shallow and touches no SD
+'' hardware, so the observer cannot be the thing that fails.
+''
+'' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
+'' Emitted from the body it would end the harness capture before the stack was read.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody() | status, bWorkerRuns
+' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
+' so that an early return inside the body -- a failed mount, a missing fixture -- still
+' tells the observer the suite finished instead of leaving it to time out.
+'
+' It is also the one place the driver session ends, so an early return from runTests() still
+' unmounts and stops. unmount() returns SUCCESS on a volume that is already unmounted, and
+' E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's cog just
+' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop() halts
+' the worker and returns the status of its own final unmount, which is only a real unmount when a
+' volume is still mounted; it is expected to return SUCCESS, and also E_NOT_MOUNTED when no worker
+' ran. Both results are scored.
+'
+' @local status - unmount()'s, then stop()'s status
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
+
+    runTests()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
+    status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
+    utils.startTest(@"unmount() and stop() return what the driver documents")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.showSubTestResults()
+    suite_done := 1
+
+PRI runTests() | status
+'' Main entry point for the cache-coherence tests
+
+    debug(" ")
+    debug("==============================================")
+    debug("  SD Card Driver - Cache Coherence Tests")
+    debug("==============================================")
+
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount SD card")
+        return
+
+    utils.startTest(@"Driver worker runs on its mapped cog")
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+    ifnot utils.requireSetup(map.loadVolume() == sd.SUCCESS, @"SETUP: the oracle reads the card's geometry")
+        return
+
+    cleanupItems()
+    listingGroup()
+    rawRewriteGroup()
+    cleanupItems()
+
+PRI listingGroup() | dirClus, status, firstSec, bFixture, hA, hB, slotStatus, slotSec, slotOfs, bPrimed, bFoundA, bFoundB
+' A listing of a directory is primed, the directory then changes (a create, then a delete), and the
+' listing is made again. COHDIR is made in the root and entered; COHA.TXT is created in it and
+' found raw, so the sector a listing is served from is known. A stale copy of that sector would
+' show neither the new name nor the removal.
+'
+' @local dirClus - COHDIR's first cluster, from its entry in the root (raw)
+' @local status - A step's status
+' @local firstSec - COHDIR's first sector
+' @local bFixture - The directory and COHA.TXT are in place
+' @local hA - COHA.TXT's create handle
+' @local hB - COHB.TXT's create handle
+' @local slotStatus - The oracle's lookup status
+' @local slotSec - The sector of the entry looked up
+' @local slotOfs - Its offset
+' @local bPrimed - The priming listing listed COHA.TXT
+' @local bFoundA - The listing after the create listed COHA.TXT
+' @local bFoundB - ... and COHB.TXT
+
+    utils.startTestGroup(@"A listing is current after the directory changes")
+
+    firstSec := -1
+    bFixture := sd.changeDirectory(@rootPath) == sd.SUCCESS
+    if bFixture
+        bFixture := sd.newDirectory(@cohDir) == sd.SUCCESS
+    if bFixture
+        dirClus, status := map.dirClusterOf(map.ROOT_DIR, @sfnCohDir)
+        bFixture := status == sd.SUCCESS
+        if bFixture
+            firstSec := map.clusterSector(dirClus)
+            bFixture := sd.changeDirectory(@cohDir) == sd.SUCCESS
+    if bFixture
+        hA := sd.createFileNew(@nameA)
+        bFixture := hA >= 0
+        if hA >= 0
+            bFixture := sd.closeFileHandle(hA) == sd.SUCCESS AND bFixture
+    if bFixture
+        slotStatus, slotSec, slotOfs := map.findEntry83(dirClus, @sfnA)
+        bFixture := slotStatus == sd.SUCCESS AND slotSec == firstSec
+    ifnot utils.requireSetup(bFixture, @"SETUP: COHDIR made and entered, COHA.TXT created in it, its entry in the directory's first sector (raw)")
+        sd.changeDirectory(@rootPath)
+        return
+
+    ' Prime the listing: it reads the directory's first sector
+    listDirectory(@nameA, 0)
+    bPrimed := dirFoundA
+
+    utils.startTest(@"Dir-Create-Dir shows new file (cache invalidation)")
+    utils.setCheckCountPerTest(6)
+    utils.evaluateSubBool(bPrimed, @"the priming listing lists COHA.TXT", TRUE)
+    hB := sd.createFileNew(@nameB)
+    utils.evaluateSubBool(hB >= 0, @"createFileNew() of COHB.TXT", TRUE)
+    if hB >= 0
+        sd.closeFileHandle(hB)
+    slotStatus, slotSec, slotOfs := map.findEntry83(dirClus, @sfnB)
+    utils.evaluateSubBool(slotStatus == sd.SUCCESS AND slotSec == firstSec, @"COHB.TXT's entry is in the sector the listing was primed with, the directory's first (raw)", TRUE)
+    listDirectory(@nameA, @nameB)
+    bFoundA := dirFoundA
+    bFoundB := dirFoundB
+    utils.evaluateSubBool(bFoundB, @"the listing after the create lists COHB.TXT", TRUE)
+    utils.evaluateSubBool(bFoundA, @"... and still lists COHA.TXT", TRUE)
+    utils.evaluateSubValue(dirEndError, @"enumeration ends with ERROR() E_FILE_NOT_FOUND", sd.E_FILE_NOT_FOUND)
+    utils.showSubTestResults()
+
+    utils.startTest(@"Dir after delete shows correct count")
+    utils.setCheckCountPerTest(5)
+    utils.evaluateSubValue(sd.deleteFile(@nameA), @"deleteFile() of COHA.TXT", sd.SUCCESS)
+    slotStatus, slotSec, slotOfs := map.findEntry83(dirClus, @sfnA)
+    utils.evaluateSubBool(slotStatus <> sd.SUCCESS, @"COHA.TXT has no live entry in the directory (raw)", TRUE)
+    listDirectory(@nameA, @nameB)
+    utils.evaluateSubBool(NOT dirFoundA, @"the listing after the delete does not list COHA.TXT", TRUE)
+    utils.evaluateSubBool(dirFoundB, @"... and still lists COHB.TXT", TRUE)
+    utils.evaluateSubValue(dirEndError, @"enumeration ends with ERROR() E_FILE_NOT_FOUND", sd.E_FILE_NOT_FOUND)
+    utils.showSubTestResults()
+
+    sd.changeDirectory(@rootPath)
+
+PRI rawRewriteGroup() | entrySec, entryOfs, status, writeStatus, hProbe, hPrime, hNew, hStale, written, closeStatus, bFixture
+' Creates a file, locates its directory entry on disk through the oracle, primes the directory
+' cache with that sector, then REWRITES the sector via CMD25 with the entry renamed -- a raw
+' multi-block write behind the file layer's back. Opening the new name must succeed and the old
+' name must be gone. Against a driver whose multi-block write invalidates no cache tier, the
+' directory cache serves the stale pre-rename sector: the new name is not found and the old name
+' still opens.
+'
+' @local entrySec - The entry's sector
+' @local entryOfs - The entry's offset in that sector
+' @local status - The oracle's lookup status
+' @local writeStatus - writeSectorsRaw()'s status
+' @local hProbe - The fixture's handle
+' @local hPrime - The priming open's handle
+' @local hNew - The open of the new name
+' @local hStale - The open of the old name
+' @local written - Bytes the fixture's write accepted
+' @local closeStatus - The fixture's close status
+' @local bFixture - The fixture is in place
+
+    utils.startTestGroup(@"Raw multi-block write of a directory sector is seen by the file layer")
+
+    removeFixture(@cohFileA)                                ' self-establishing preconditions
+    removeFixture(@cohFileB)
+
+    ' Setup, before the test is opened: a fixture that fails scores as one named setup failure
+    written := 0
+    closeStatus := sd.E_INVALID_HANDLE
+    hProbe := sd.createFileNew(@cohFileA)
+    if hProbe >= 0
+        written := sd.writeHandle(hProbe, @cohProbe, strsize(@cohProbe))
+        closeStatus := sd.closeFileHandle(hProbe)
+    bFixture := utils.requireSetup(hProbe >= 0 AND written == strsize(@cohProbe) AND closeStatus == sd.SUCCESS, @"SETUP: the coherence probe file is created, written and closed")
+
+    entrySec := -1
+    if bFixture
+        status, entrySec, entryOfs := map.findEntry83(map.ROOT_DIR, @sfnCohA)
+        bFixture := utils.requireSetup(status == sd.SUCCESS AND sd.readSectorRaw(entrySec, @cohSector) == sd.SUCCESS, @"SETUP: the new entry is found in the root, raw, and its sector read")
+
+    if bFixture
+        utils.startTest(@"CMD25 rewrite of a directory entry's sector: the new name opens and the old name is gone")
+        utils.setCheckCountPerTest(4)
+
+        ' Prime the directory cache with the entry's sector (the open's search
+        ' walks the root directory and leaves that sector cached)
+        hPrime := sd.openFileRead(@cohFileA)
+        if hPrime >= 0
+            sd.closeFileHandle(hPrime)
+        utils.evaluateSubBool(hPrime >= 0, @"the priming open found the file", true)
+
+        ' Rename the entry ON DISK via CMD25, behind the file layer's back
+        bytemove(@cohSector + entryOfs, @sfnCohB, NAME83_BYTES)
+        writeStatus := sd.writeSectorsRaw(entrySec, 1, @cohSector)
+        utils.evaluateSubValue(writeStatus, @"writeSectorsRaw() of the renamed entry's sector", sd.SUCCESS)
+
+        ' The file layer must see the post-CMD25 directory contents. The old name is no longer
+        ' in the directory, so it is not found.
+        hNew := sd.openFileRead(@cohFileB)
+        hStale := sd.openFileRead(@cohFileA)
+        if hStale >= 0
+            sd.closeFileHandle(hStale)
+        if hNew >= 0
+            sd.closeFileHandle(hNew)
+        debug("  [cache coherence] sector ", udec_(entrySec), ", priming open=", sdec_(hPrime), " new name open=", sdec_(hNew), " old name open=", sdec_(hStale))
+        utils.evaluateSubBool(hNew >= 0, @"the new name opens (cache re-read after CMD25)", true)
+        utils.evaluateSubValue(hStale, @"the old name is gone", sd.E_FILE_NOT_FOUND)
+        utils.showSubTestResults()
+
+    removeFixture(@cohFileB)                                ' the entry's on-disk name is B after the rewrite
+    removeFixture(@cohFileA)                                ' not there when renamed; covers early-failure residue
+
+PRI listDirectory(pNameA, pNameB) | dh, pEntry
+' Enumerate the current directory. What was seen is left in dirOpenCode, dirEndError (read before
+' the handle is closed, as closing overwrites ERROR()), dirFoundA and dirFoundB.
+'
+' @param pNameA - Name to look for in the listing, or 0 for none
+' @param pNameB - A second name to look for, or 0 for none
+' @local dh - The directory handle
+' @local pEntry - readDirectoryHandle()'s entry pointer
+
+    dirFoundA := false
+    dirFoundB := false
+    dh := sd.openDirectory(@dotPath)
+    dirOpenCode := dh
+    dirEndError := dh
+    if dh >= 0
+        repeat
+            pEntry := sd.readDirectoryHandle(dh)
+            if pEntry == 0
+                quit
+            if pNameA <> 0
+                if strcomp(sd.fileName(), pNameA)
+                    dirFoundA := true
+            if pNameB <> 0
+                if strcomp(sd.fileName(), pNameB)
+                    dirFoundB := true
+        dirEndError := sd.ERROR()
+        sd.closeDirectoryHandle(dh)
+
+PRI removeFixture(pName) | status
+' Delete a fixture. "Not there" is fine; any other failure is a failed clean-up, scored by name.
+'
+' @param pName - The file's name
+' @local status - deleteFile()'s status
+
+    status := sd.deleteFile(pName)
+    if status <> sd.SUCCESS and status <> sd.E_FILE_NOT_FOUND
+        debug("    fixture ", zstr_(pName), " could not be deleted: ", sdec_(status))
+    utils.requireSetup(status == sd.SUCCESS or status == sd.E_FILE_NOT_FOUND, @"CLEAN-UP: a fixture file is removable")
+
+PRI cleanupItems()
+' Remove every fixture this suite owns, in the test directory and in the root. Safe to call before
+' the body (residue from an aborted run) and as teardown: an item that is not there is fine. The
+' directory is emptied before it is removed.
+
+    sd.changeDirectory(@rootPath)
+    if sd.changeDirectory(@cohDir) == sd.SUCCESS
+        removeFixture(@nameA)
+        removeFixture(@nameB)
+        sd.changeDirectory(@rootPath)
+    removeFixture(@cohDir)
+    removeFixture(@cohFileA)
+    removeFixture(@cohFileB)
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

@@ -1,0 +1,1371 @@
+{Spin2_v46}
+'' =================================================================================================
+''
+''   File....... SD_pad_map.spin2
+''   Purpose.... The write-streamer pad map and the read phase sweep, every rung one system clock
+''               reaches, judged twice at every point: by the card's own CRC-16 check, and by a
+''               CRC-checked byte-by-byte read of what the card stored
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... NOV 2026
+''   Updated.... 20 NOV 2026
+''
+'' =================================================================================================
+''
+'' WHAT IT MEASURES. The driver writes a sector with the streamer, started a WAITX pad after the
+'' SCK counter starts. Which pads store a sector intact depends on the half-period (hp), and the
+'' driver chooses the pad from a rule fitted to the rungs measured so far (effectiveTxAlignDelay()).
+'' This program walks the pad, with that rule lifted, over every rung the build's system clock
+'' reaches: the default rate, every rung setSPISpeed() reaches below it down to the identification
+'' rate, and hp 4 inside verified high-speed mode. At each rung it reports the shape of the losing
+'' pads (a periodic tooth, a band, none, or every pad), the tooth's residue against the rule's
+'' model (-6 mod hp), the pad the rule chooses, and that pad's margin. It also sweeps the read
+'' offset at each rung and reports the passing band and the shipped offset's margin.
+''
+'' ONE POINT: RUNG R, PAD P. Two passes write three blocks each to the work sectors: one CMD24 block
+'' of seeded pattern, then a two-block CMD25 of seeded pattern and of $AA/$55 under a four-byte
+'' header. Every pass writes content no other pass writes.
+''   OFF pass  The card's CRC checking is off (CMD59), so it stores whatever arrives. Each block is
+''             read back by the byte path (debugReadSectorSlow(): no streamer, the card's CRC-16
+''             checked; it counts only when the CRC match count rose by exactly one and the mismatch
+''             count did not move) and classified CORRECT, SHIFTED-LATE, SHIFTED-EARLY, SMEAR,
+''             STALE (the previous point's content), OTHER or WRITE-FAIL. This is the media judge.
+''             The block is also read by the streamer at the shipped read offset; a difference from
+''             the byte-path copy is counted as a read observation at that rung.
+''   ON pass   The card's CRC checking is on, so it refuses a block whose bytes differ from the
+''             CRC-16 the driver computed (data-response token $0B, Physical Layer 7.3.3.1). Each
+''             block is accepted first time, accepted after a re-send (MARGINAL), refused, not sent
+''             (a CMD25 block after a refused one), or answered otherwise. This is the card judge.
+''             The byte path then reads each block: an accepted block must hold exactly the new
+''             bytes, a refused or unsent one exactly the OFF pass's byte-path copy.
+''   Agreement The card's final answer is judged: a block it accepted, first time or after a
+''             re-send, must be one the OFF pass found CORRECT, and the other way round; a block
+''             it refused must read unchanged. A block accepted only after a re-send and found
+''             CORRECT is MARGINAL at that pad, a result counted on the rung's line. A
+''             disagreement, or media that is not what the card's answer implies, means one of
+''             the judges is wrong: only then is the instrument BROKEN.
+'' After every point the half-period, the mode and the SPI frequency must still be the rung's: a
+'' change means the window moved (a recovery re-initialisation, say), and the instrument is BROKEN.
+''
+'' WHY A BYTE LOOP IS HERE. The byte-path read is the independent judge of what the card stored and
+'' is never on a data path. The driver's own SCK ceiling probe takes its ground truth the same way.
+'' Both streamer burst sites (CMD24 and CMD25) and the streamer read stay under test.
+''
+'' KNOWN ANSWERS. The verdict is "instrument ok" or "instrument BROKEN: <first reason> (<n>
+'' reason(s))", each reason then on its own line. No known answer rests on a reading under test.
+''   A  Desk vectors, entered by hand in DAT, no card: an exact block, a one-bit late copy, an early
+''      copy, a smeared copy (each byte exp | exp >> 1), the previous point's block and a block with
+''      one byte flipped each classify as worked out at the desk; five pad-verdict arrays (a tooth
+''      of known period and residue, all pass, all fail, a contiguous band, a short run of failures)
+''      each give their known shape; and the reference block rotated by one bit differs from itself
+''      in at least 400 bytes, so a slipped read cannot pass.
+''   R  The refusal control, at the default rung at the start and the end, on the first ladder rung,
+''      and in high speed: with CRC checking on, every attempt of one CMD24 is sent with its CRC-16
+''      inverted (setTestForceWriteError()). The card must answer E_WRITE_REJECTED with token $0B,
+''      the injected count must be exactly the attempts armed, and the byte path must read the
+''      sector exactly as before. An inverted CRC is refused at any pad, so this proves the card
+''      judge's refusal limb and the media judge's "unchanged" limb independent of the map.
+'' The acceptance limb and the "changed" limb are proven at every point by the agreement rule.
+''
+'' THE MUTATED BUILD, -D PADMAP_MUTATE, expects CORRECT for the late vector and token $05 for R. It
+'' must print "instrument BROKEN" naming both, and runs no map.
+''
+'' REFUSALS. It writes nothing, prints a PADMAP-REFUSED line and no verdict, on a card that must
+'' never be formatted, a card that sends a dummy data CRC, a card that does not check write CRC,
+'' a card that did not initialise or whose CID could not be read, and a card with no free scratch
+'' region. Both known answers need a card that checks write CRC.
+''
+'' WHERE IT WRITES. Ten sectors from utils.scratchRegion(): a guard sector, eight work sectors and a
+'' guard sector, in clusters FAT1 says are free; nothing is written until they read free. A point
+'' uses the first three work sectors; the production confirmation all eight. The guards are read at
+'' the start and must read the same at the end.
+''
+'' PINS. The driver's worker owns the SD pins; this program configures no pin and starts no cog. The
+'' knobs it sets are driver DAT the worker reads between commands.
+''
+'' CLOCK. Built with at most one -D SD_TEST_CLK_<MHz> (200, 201, 250, 251, 300, 301 or 340; none is
+'' 320). _CLKFREQ is set below from that symbol, and the expected rung values come from
+'' isp_rt_utilities (RT_CLKFREQ, RT_DEFAULT_HP, RT_DEFAULT_HZ, RT_HS_HZ); a program running at
+'' another clock than RT_CLKFREQ is BROKEN before the card is touched.
+''
+'' MACHINE LINES (one record each; numbers are not digit-grouped)
+''   CLOCK: clkfreq=<Hz> RT_CLKFREQ=<Hz> default_hp=<n> default_hz=<Hz> hs_hz=<Hz>
+''   BOARD: ...                       the board is named by the run sheet, not by this program
+''   CARD: mid=$xx pnm=<name> psn=$xxxxxxxx
+''   PADMAP-KA-A: ...                 each desk vector and its class
+''   PADMAP-R: shape=<s> status=<n> token=$xx injected=<n> unchanged=<0|1> verdict=<ok|FAIL>
+''   PADMAP: clk hp mode pass pad site j2 j1 retries        one line per block per pass
+''   PADMAP-RUNG: clk hp mode shape period residue recurrences model pad_eff pad_expect margin
+''                margin_class unjudged verdict site_check confirm marginal
+''   RXMAP-RUNG: clk hp mode cells band edges shipped margin margin_class streamer_disagree rot
+''   PADMAP-CONFIRM: clk hp mode bad
+''   PADMAP-HS: ...                   the negotiation, and whether a high-speed claim is made
+''   FINDING: ...                     a result about the driver's rule, not the instrument
+''   instrument ok | instrument BROKEN: <reason> (<n> reason(s)), then BROKEN-REASON lines
+''
+'' =================================================================================================
+
+CON
+
+    ' The system clock: one -D SD_TEST_CLK_<MHz> symbol at most, none for 320 MHz. The compiler does
+    ' not take _CLKFREQ from an object constant, so the chain is written here as in every suite.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
+     _CLKFREQ        = 320_000_000
+#endif
+
+    ' Only cog 0 prints; the driver's worker takes no debug interrupt.
+    DEBUG_COGS      = %0000_0001
+    DEBUG_MASK      = utils.RT_DEBUG_MASK
+    ' The debugger's receive pin, the one every suite uses (P63 is the bus monitor's clock lane)
+    DEBUG_PIN_RX    = 54
+    DEBUG_BAUD      = 2_000_000
+
+    ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL for the external SD header.
+#ifdef SD_PINS_EXTERNAL
+    SD_CS   = 20
+    SD_MOSI = 19
+    SD_MISO = 18
+    SD_SCK  = 21
+#else
+    SD_CS   = 60
+    SD_MOSI = 59
+    SD_MISO = 58
+    SD_SCK  = 61
+#endif
+
+    SECTOR_BYTES    = 512
+
+    ' The default rate the driver chooses, min(TRAN_SPEED, 25 MHz), as a request
+    DEFAULT_REQUEST_HZ = 25_000_000
+    INIT_HZ         = 400_000                   ' the identification rate
+
+    ' The scratch region: guard, CONFIRM_BLOCKS work sectors, guard
+    CONFIRM_BLOCKS  = 8
+    REGION_SECTORS  = CONFIRM_BLOCKS + 2
+    POINT_BLOCKS    = 3                         ' a point's blocks: CMD24, then CMD25 first and second
+
+    ' The shipped knob values, as the driver documents them
+    TX_PAD_SHIPPED  = 4
+    ALIGN_OFFSET_SHIPPED = 5
+
+    ' The pad walk: [2, max(30, 2 + 2 hp)] at a full rung, two windows at a windowed rung
+    PAD_MIN         = 2
+    PAD_FLOOR_MAX   = 30
+    PAD_SLOTS       = 80
+    WIN_LO_MAX      = 12                        ' the window around the shipped pad: PAD_MIN .. 12
+    WIN_HALF        = 4                         ' the window around the predicted cliff: r - 4 .. r + 4
+
+    ' The ladder: every hp above the default up to FULL_LADDER_TOP, then two more full rungs, then
+    ' three windowed rungs, the last the identification rate
+    FULL_LADDER_TOP = 16
+    LADDER_EXTRA_1  = 20
+    LADDER_EXTRA_2  = 32
+    WINDOW_HP_1     = 64
+    WINDOW_HP_2     = 160
+    HS_HP           = 4
+
+    ' The read sweep: the driver's clamp, both ends
+    RX_OFF_MIN      = -8
+    RX_OFF_MAX      = 16
+    RX_OFF_COUNT    = RX_OFF_MAX - RX_OFF_MIN + 1
+    RX_EDGE_HP_LIMIT = 12                       ' above this the clamp cannot reach both band edges
+    ROT_MIN_DIFF    = 400                       ' bytes a one-bit rotation must change
+
+    SAFE_MARGIN     = 2                         ' the rule's own threshold, in pads
+    SHIFT_MIN_BYTES = 500                       ' of the 510 interior bytes, for a shift or a smear class
+
+    ' Seeds: a pass number and a block number, mixed into the run's nonce. Both steps are odd or
+    ' coprime with 256 over the counts used, so consecutive passes, and the blocks of one pass,
+    ' never share a seed.
+    SEED_PASS_STEP  = 37
+    SEED_BLOCK_STEP = 85
+
+    ' Media judge (J2) classes
+    J2_CORRECT      = 0
+    J2_LATE         = 1
+    J2_EARLY        = 2
+    J2_SMEAR        = 3
+    J2_STALE        = 4
+    J2_OTHER        = 5
+    J2_WFAIL        = 6
+    J2_UNJUDGED     = 7
+
+    ' Card judge (J1) answers
+    J1_ACC          = 0                         ' accepted first time
+    J1_MARG         = 1                         ' accepted after a re-send
+    J1_REF          = 2                         ' refused, token $0B
+    J1_NOSEND       = 3                         ' a CMD25 block after a refused one: never sent
+    J1_ERR          = 4                         ' another answer: the point is not judged
+    J1_NONE         = 5                         ' the OFF pass: the card judges nothing
+
+    ' Shapes of a rung's losing pads
+    SH_NO_TOOTH     = 0
+    SH_TOOTH        = 1
+    SH_BAND         = 2
+    SH_ALL_FAIL     = 3
+    SH_SINGLE       = 4
+
+    MODEL_NO_CLAIM  = 0
+    MODEL_MATCH     = 1
+    MODEL_MISMATCH  = 2
+
+    MODE_DEFAULT    = 0
+    MODE_HS         = 1
+
+    TOKEN_MASK      = $1F                       ' a data-response token's five low bits: 0, status, 1
+
+    LINE_LEN        = 240
+    BROKEN_MAX      = 8
+
+    ' Known answer A: the shape vectors are pads 2 .. 30
+    KA_PADS         = 29
+    KA_FLIP_AT      = 200                       ' the byte the OTHER vector flips
+
+#ifdef PADMAP_MUTATE
+    KA_LATE_EXPECT  = J2_CORRECT                ' the mutated expectation: a late copy classifies CORRECT
+#else
+    KA_LATE_EXPECT  = J2_LATE
+#endif
+
+#pragma exportdef SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+    cards : "isp_rt_cards"
+    fmt   : "isp_mem_strings"
+
+DAT
+
+    ' The token R expects for every attempt of its CMD24: $0B, "Data rejected due to a CRC error"
+    ' (SD Physical Layer 7.3.3.1, status '101' in bits 3:1). The mutated build expects $05,
+    ' "Data accepted".
+#ifdef PADMAP_MUTATE
+    rTokenExpect    BYTE    $05
+#else
+    rTokenExpect    BYTE    $0B
+#endif
+
+    ' Known answer A, entered by hand. An eight-byte row, tiled to 512 bytes, and the same row
+    ' worked out at the desk one bit late (each byte >> 1, the previous byte's bit 0 into bit 7),
+    ' one bit early (each byte << 1, the next byte's bit 7 into bit 0) and smeared (b | b >> 1).
+    ' The row wraps, so the first and last bytes take their neighbour from the other end.
+    kaBase8         BYTE    $C3, $5A, $E1, $96, $3C, $A5, $0F, $78
+    kaLate8         BYTE    $61, $AD, $70, $CB, $1E, $52, $87, $BC
+    kaEarly8        BYTE    $86, $B5, $C3, $2C, $79, $4A, $1E, $F1
+    kaSmear8        BYTE    $E3, $7F, $F1, $DF, $3E, $F7, $0F, $7C
+    kaPrev8         BYTE    $1E, $87, $3C, $F0, $69, $D2, $A4, $4B   ' the previous point's block
+
+    ' Pad-verdict vectors for pads 2 .. 30, 1 = the pad lost. Each with its known report.
+    '   tooth: pads 2, 6, .. 30 lose: TOOTH, period 4, residue 2, 8 recurrences; pad 4 margin 2
+    kaVecTooth      BYTE    1,0,0,0, 1,0,0,0, 1,0,0,0, 1,0,0,0, 1,0,0,0, 1,0,0,0, 1,0,0,0, 1
+    '   every pad passes: NO TOOTH
+    kaVecPass       BYTE    0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0
+    '   every pad loses: ALL FAIL; pad 4 margin 0
+    kaVecFail       BYTE    1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1
+    '   pads 10 .. 17 pass: BAND 10 .. 17, both edges measured; pad 4 margin 0
+    kaVecBand       BYTE    1,1,1,1, 1,1,1,1, 0,0,0,0, 0,0,0,0, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1
+    '   pads 12, 13, 14 lose: a run, not a tooth: BAND 2 .. 11, low edge at the limit; pad 4 margin 8
+    kaVecRun        BYTE    0,0,0,0, 0,0,0,0, 0,0,1,1, 1,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0
+
+    cidBuf          BYTE    0[16]
+    cidPnm          BYTE    0[8]
+    lineBuf         BYTE    0[LINE_LEN]
+    whyBuf          BYTE    0[LINE_LEN]
+
+                    ALIGNL
+    wrBuf           BYTE    0[SECTOR_BYTES * POINT_BLOCKS]  ' a pass's three blocks; the last two are the CMD25
+    offCopy         BYTE    0[SECTOR_BYTES * POINT_BLOCKS]  ' the OFF pass's byte-path copies
+    prevCopy        BYTE    0[SECTOR_BYTES * POINT_BLOCKS]  ' what each work sector held before this point
+    readBuf         BYTE    0[SECTOR_BYTES]
+    stmBuf          BYTE    0[SECTOR_BYTES]
+    refBuf          BYTE    0[SECTOR_BYTES]
+    confBuf         BYTE    0[SECTOR_BYTES * CONFIRM_BLOCKS]
+    guardCopy       BYTE    0[SECTOR_BYTES * 2]
+    mbrBuf          BYTE    0[SECTOR_BYTES]
+    bootBuf         BYTE    0[SECTOR_BYTES]
+    kaExp           BYTE    0[SECTOR_BYTES]
+    kaGot           BYTE    0[SECTOR_BYTES]
+    kaPrev          BYTE    0[SECTOR_BYTES]
+    rBefore         BYTE    0[SECTOR_BYTES]
+    rAfter          BYTE    0[SECTOR_BYTES]
+
+    prevValid       BYTE    0[POINT_BLOCKS]
+    fail24          BYTE    0[PAD_SLOTS]                    ' the OFF pass lost the CMD24 block at this pad
+    fail25          BYTE    0[PAD_SLOTS]                    ' ... a CMD25 block
+    failAny         BYTE    0[PAD_SLOTS]                    ' ... any block: the rung's map
+    rxCells         BYTE    0[RX_OFF_COUNT + 1]             ' "1" or "0" per read offset, zero-ended
+
+                    ALIGNL
+    padList         LONG    0[PAD_SLOTS]
+    kaPadList       LONG    0[KA_PADS]
+    failIdx         LONG    0[PAD_SLOTS]
+    j2Code          LONG    0[POINT_BLOCKS]
+    j1Code          LONG    0[POINT_BLOCKS]
+    brokenWhy       LONG    0[BROKEN_MAX]
+    brokenCount     LONG    0
+    refused         LONG    0
+    findings        LONG    0
+    truncSeen       LONG    0
+    nPads           LONG    0
+    passSeq         LONG    0
+    nonceLow        LONG    0
+    regionLba       LONG    0
+    crcDefault      LONG    0
+    prodPad         LONG    0
+    rungUnjudged    LONG    0
+    rungRxObs       LONG    0
+    rungMarginal    LONG    0                               ' blocks the card accepted only after a re-send, at this rung
+    totalPoints     LONG    0
+    totalUnjudged   LONG    0
+    rungsMapped     LONG    0
+
+    ' The last shape analysis (analyzeShape())
+    shShape         LONG    0
+    shPeriod        LONG    0
+    shResidue       LONG    0
+    shRecur         LONG    0
+    shBandLo        LONG    0
+    shBandHi        LONG    0
+    shLoLimit       LONG    0
+    shHiLimit       LONG    0
+    shNFail         LONG    0
+
+    ' The last read sweep's band (rxSweep())
+    rxLo            LONG    0
+    rxHi            LONG    0
+    rxLoLimit       LONG    0
+    rxHiLimit       LONG    0
+
+PUB go()
+'' Run the whole session at the compiled clock and print its verdict, then END_SESSION.
+
+    waitms(utils.LOADER_SETTLE_MS)                                              ' say nothing until the loader's checksum acknowledgement is done
+    nonceLow := utils.perRunNonce() & $FF
+    emit5(@"CLOCK: clkfreq=%d RT_CLKFREQ=%d default_hp=%d default_hz=%d hs_hz=%d", clkfreq, utils.RT_CLKFREQ, utils.RT_DEFAULT_HP, utils.RT_DEFAULT_HZ, utils.RT_HS_HZ)
+    emit0(@"BOARD: not known to this program; the run sheet names the board")
+
+    if clkfreq <> utils.RT_CLKFREQ
+        setBroken(@"the system clock is not the one the build's SD_TEST_CLK_ symbol asks for")
+    else
+        runSession()
+
+    ifnot refused
+        emitVerdict()
+
+    ' Drain the debug output before END_SESSION ends the capture, so the verdict is not cut off.
+    waitms(300)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSession() | status, warn, caps
+' Steps 1 to 10 of the session: initialise, refuse what cannot be mapped, choose the region, the
+' known answers and every rung, then put the driver back as it ships and stop it.
+
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if status <> sd.SUCCESS
+        refuse1(@"the card did not initialise, status %d", status)
+        sd.stop()
+        return
+    status := sd.readCIDRaw(@cidBuf)
+    if status <> sd.SUCCESS
+        refuse1(@"the CID could not be read (so the never-format rule cannot be checked), status %d", status)
+        sd.stop()
+        return
+    buildPnm()
+    emit3(@"CARD: mid=$%.2x pnm=%s psn=$%.8x", cidBuf[0], @cidPnm, (cidBuf[9] << 24) | (cidBuf[10] << 16) | (cidBuf[11] << 8) | cidBuf[12])
+
+    warn := sd.cardWarnings()
+    caps := sd.cardCapabilities()
+    if cards.neverFormat(@cidBuf)
+        refuse0(@"a never-format card: nothing is written to it")
+    elseif warn & sd.CW_NO_DATA_CRC
+        refuse0(@"the card sends a dummy data CRC, so the byte-path judge has no CRC")
+    elseif (caps & sd.CC_CRC_SUPPORTED) == 0 OR (warn & sd.CW_NO_CMD_CRC) <> 0
+        refuse0(@"the card does not check write CRC, so the card judge cannot refuse")
+    if refused
+        sd.stop()
+        return
+
+    crcDefault := sd.commandCRCChecking()
+    prodPad := sd.debugGetTxAlignDelay()
+    emit4(@"SHIPPED: tx_pad=%d tx_pad_effective=%d align_delay=%d crc_checking=%d", prodPad, sd.debugGetEffectiveTxAlignDelay(), sd.debugGetEffectiveAlignDelay(), flag(crcDefault))
+    if prodPad <> TX_PAD_SHIPPED
+        finding2(@"FINDING: the configured write pad is %d, and the driver documents %d", prodPad, TX_PAD_SHIPPED)
+
+    ifnot setupRegion()
+        sd.stop()
+        return
+
+    checkIdentity(utils.RT_DEFAULT_HP, MODE_DEFAULT, utils.RT_DEFAULT_HZ, @"the default rung after initCardOnly()")
+    knownAnswerA()
+    rBracket(@"default-start")
+
+    if brokenCount == 0
+        runRungs()
+    else
+        emit0(@"PADMAP: no rung is mapped: the instrument is already BROKEN")
+
+    rBracket(@"default-end")
+    checkGuards()
+    restoreShipped()
+    sd.stop()
+
+PRI setupRegion() : bOk | status
+' Choose the scratch region from the card's own MBR and boot sector, require FAT1 to show it
+' free, and read the guard sectors and the first work sectors before anything is written.
+'
+' @returns bOk - TRUE when the region is usable; FALSE after a refusal
+
+    bOk := false
+    status := sd.readSectorRaw(0, @mbrBuf)
+    if status == sd.SUCCESS
+        status := sd.readSectorRaw(utils.scratchBootSector(@mbrBuf), @bootBuf)
+    if status <> sd.SUCCESS
+        refuse1(@"the MBR or the boot sector could not be read, status %d", status)
+        return
+    regionLba := utils.scratchRegion(@mbrBuf, @bootBuf, sd.cardSizeSectors(), REGION_SECTORS)
+    if regionLba < 0
+        refuse1(@"no scratch region: %s", utils.scratchStatusText(regionLba))
+        return
+    status := sd.readSectorRaw(utils.scratchFatSector(), @mbrBuf)
+    if status == sd.SUCCESS
+        status := utils.scratchClustersFree(@mbrBuf)
+    if status <> sd.SUCCESS
+        refuse1(@"the scratch region does not read free in FAT1, status %d", status)
+        return
+    emit2(@"REGION: lba=%d sectors=%d (guard, eight work sectors, guard)", regionLba, REGION_SECTORS)
+
+    ifnot oracleRead(regionLba, @guardCopy) AND oracleRead(regionLba + REGION_SECTORS - 1, @guardCopy + SECTOR_BYTES)
+        setBroken(@"a guard sector could not be read by the byte path with a CRC match")
+    readPrev()
+    bOk := true
+
+PRI readPrev() | blk
+' Read the three point sectors as they stand, as the content the next point's STALE class names.
+
+    repeat blk from 0 to POINT_BLOCKS - 1
+        prevValid[blk] := oracleRead(workLba(blk), @prevCopy + blk * SECTOR_BYTES) ? 1 : 0
+
+PRI runRungs() | hp, bFirstLadder
+' Steps 5 to 9: the default rung, every ladder rung, back to the default, high speed, and back.
+
+    mapRung(utils.RT_DEFAULT_HP, MODE_DEFAULT, utils.RT_DEFAULT_HZ, false)
+    bFirstLadder := true
+    hp := utils.RT_DEFAULT_HP + 1
+    repeat while hp <= FULL_LADDER_TOP AND brokenCount == 0
+        ladderRung(hp, false, @bFirstLadder)
+        hp++
+    if brokenCount == 0
+        ladderRung(LADDER_EXTRA_1, false, @bFirstLadder)
+    if brokenCount == 0
+        ladderRung(LADDER_EXTRA_2, false, @bFirstLadder)
+    if brokenCount == 0
+        ladderRung(WINDOW_HP_1, true, @bFirstLadder)
+    if brokenCount == 0
+        ladderRung(WINDOW_HP_2, true, @bFirstLadder)
+    if brokenCount == 0
+        ladderRung(initHp(), true, @bFirstLadder)
+
+    sd.setSPISpeed(DEFAULT_REQUEST_HZ)
+    if checkIdentity(utils.RT_DEFAULT_HP, MODE_DEFAULT, utils.RT_DEFAULT_HZ, @"the default rung after the ladder")
+        if brokenCount == 0
+            hsShape()
+    sd.setSPISpeed(DEFAULT_REQUEST_HZ)                                          ' leaves high speed
+    checkIdentity(utils.RT_DEFAULT_HP, MODE_DEFAULT, utils.RT_DEFAULT_HZ, @"the default rung after high speed")
+
+PRI ladderRung(hp, bWindowed, pFirst) | expHz
+' Set one ladder rung with the request the driver's own ceiling probe makes, ceil(clkfreq / 2 hp),
+' and map it. Every ladder rate is below the default rate, so no overspeed is ever enabled.
+'
+' @param hp - The rung's half-period
+' @param bWindowed - TRUE to sweep the two windows instead of every pad
+' @param pFirst - The first-ladder-rung flag: R runs once, on the first
+
+    expHz := (utils.RT_CLKFREQ + 2 * hp - 1) / (2 * hp)
+    sd.setSPISpeed((clkfreq + 2 * hp - 1) / (2 * hp))
+    ifnot checkIdentity(hp, MODE_DEFAULT, expHz, @"a ladder rung's request")
+        return
+    if LONG[pFirst]
+        LONG[pFirst] := false
+        rBracket(@"ladder")
+    mapRung(hp, MODE_DEFAULT, expHz, bWindowed)
+
+PRI hsShape() | bHs, err
+' Step 8: every knob back to its shipped value, then the documented entry to high speed. A card
+' that declines or fails gets no high-speed claim.
+
+    restoreShipped()
+    bHs := sd.attemptHighSpeed()
+    err := sd.ERROR()
+    emit5(@"PADMAP-HS: attempt=%d err=%d active=%d spi_hz=%d hp=%d", flag(bHs), err, flag(sd.isHighSpeedActive()), sd.getSPIFrequency(), sd.debugGetCurrentHp())
+    if NOT bHs OR NOT sd.isHighSpeedActive()
+        emit0(@"PADMAP-HS: no claim is made for high speed: the card is not in high-speed mode")
+        return
+    ifnot checkIdentity(HS_HP, MODE_HS, utils.RT_HS_HZ, @"high speed after attemptHighSpeed()")
+        return
+    rBracket(@"hs")
+    mapRung(HS_HP, MODE_HS, utils.RT_HS_HZ, false)
+
+PRI mapRung(hp, mode, expHz, bWindowed) | idx, bAborted, padEff, margin, model, bSiteSame, bConfirm, args[17]
+' The TX map of one rung, its shape and margin, the RX sweep and the production confirmation.
+
+    buildPads(hp, bWindowed)
+    rungUnjudged := 0
+    rungRxObs := 0
+    rungMarginal := 0
+    bAborted := false
+    sd.debugSetTxPadRuleEnabled(false)                                          ' the rule off, or the walk measures the rule
+    repeat idx from 0 to nPads - 1
+        sd.debugSetTxAlignDelay(padList[idx])
+        ifnot onePoint(hp, mode, expHz, idx)
+            bAborted := true
+            quit
+    sd.debugSetTxAlignDelay(prodPad)
+    sd.debugSetTxPadRuleEnabled(true)
+    sd.setCommandCRCChecking(crcDefault)
+    if bAborted
+        emit3(@"PADMAP-RUNG: clk=%d hp=%d mode=%s aborted: the rung's identity moved", clkfreq, hp, modeText(mode))
+        return
+
+    padEff := sd.debugGetEffectiveTxAlignDelay()                                ' the rule on, the pad configured as shipped
+    analyzeShape(@padList, @failAny, nPads, hp)
+    margin := marginOf(padEff, hp, @padList, @failAny, nPads)
+    model := modelOf(hp)
+    bSiteSame := bytesSame(@fail24, @fail25, nPads)
+
+    rxSweep(hp, mode, expHz)
+    bConfirm := confirmRung(hp, mode)
+    rungsMapped++
+
+    args[0] := clkfreq
+    args[1] := hp
+    args[2] := modeText(mode)
+    args[3] := shapeText(shShape)
+    args[4] := shPeriod
+    args[5] := shResidue
+    args[6] := shRecur
+    args[7] := modelText(model)
+    args[8] := padEff
+    args[9] := expectedPadEff(hp)
+    args[10] := margin
+    args[11] := marginText(margin)
+    args[12] := rungUnjudged
+    args[13] := (rungUnjudged == 0) ? @"CLAIM" : @"NO-CLAIM"
+    args[14] := bSiteSame ? @"SAME" : @"DIFFER"
+    args[15] := bConfirm ? @"OK" : @"FAIL"
+    args[16] := rungMarginal
+    emitArgs(@"PADMAP-RUNG: clk=%d hp=%d mode=%s shape=%s period=%d residue=%d recurrences=%d model=%s pad_eff=%d pad_expect=%d margin=%d margin_class=%s unjudged=%d verdict=%s site_check=%s confirm=%s marginal=%d", @args)
+    if shShape == SH_BAND
+        emit6(@"PADMAP-BAND: hp=%d mode=%s band=%d..%d lo_edge=%s hi_edge=%s", hp, modeText(mode), shBandLo, shBandHi, edgeText(shLoLimit), edgeText(shHiLimit))
+
+    if padEff <> expectedPadEff(hp)
+        finding3(@"FINDING: at hp %d the rule chooses pad %d where the hand table says %d", hp, padEff, expectedPadEff(hp))
+    ifnot bSiteSame
+        finding2(@"FINDING: at hp %d (%s) the CMD25 burst site loses at other pads than the CMD24 site", hp, modeText(mode))
+    ifnot bConfirm
+        finding2(@"FINDING: at hp %d (%s) a production write did not store its block intact", hp, modeText(mode))
+    if rungMarginal > 0
+        finding3(@"FINDING: at hp %d (%s) %d block(s) the card accepted only after a re-send: those pads are MARGINAL", hp, modeText(mode), rungMarginal)
+    if rungUnjudged == 0 AND margin >= 0 AND margin < SAFE_MARGIN
+        finding3(@"FINDING: at hp %d (%s) the production pad's margin is %d", hp, modeText(mode), margin)
+
+PRI onePoint(hp, mode, expHz, idx) : bStay | blk, st24, st25, n25, dRetry, wRetry0, dresp24, dresp25, bJudged, bPointUnjudged, pBlk, pExpect, bMediaOk, status
+' One point: the OFF pass and the ON pass at the pad padList[idx], both judges, their agreement, and
+' the rung's identity afterwards.
+'
+' @returns bStay - FALSE when the rung's identity moved: the rung is abandoned
+
+    totalPoints++
+    bPointUnjudged := false
+
+    ' ---- OFF pass: the card stores what arrives; the byte path judges it ----
+    status := sd.setCommandCRCChecking(false)
+    if status <> sd.SUCCESS
+        setBroken(@"CRC checking could not be turned off for the OFF pass")
+    fillPass()
+    st24 := sd.writeSectorRaw(workLba(0), @wrBuf)
+    st25 := sd.writeSectorsRaw(workLba(1), 2, @wrBuf + SECTOR_BYTES)
+    repeat blk from 0 to POINT_BLOCKS - 1
+        pBlk := @offCopy + blk * SECTOR_BYTES
+        bJudged := oracleRead(workLba(blk), pBlk)
+        if NOT bJudged
+            j2Code[blk] := J2_UNJUDGED
+            bPointUnjudged := true
+        elseif (blk == 0 AND st24 <> sd.SUCCESS) OR (blk > 0 AND st25 <> sd.SUCCESS)
+            j2Code[blk] := J2_WFAIL
+        elseif prevValid[blk]
+            j2Code[blk] := classify(pBlk, @wrBuf + blk * SECTOR_BYTES, @prevCopy + blk * SECTOR_BYTES)
+        else
+            j2Code[blk] := classify(pBlk, @wrBuf + blk * SECTOR_BYTES, 0)
+        ' The streamer read at the shipped read offset, beside the byte path's copy
+        if bJudged
+            bytefill(@stmBuf, $E7, SECTOR_BYTES)
+            status := sd.readSectorRaw(workLba(blk), @stmBuf)
+            if status <> sd.SUCCESS OR NOT utils.bytesEqual(@stmBuf, pBlk, SECTOR_BYTES)
+                rungRxObs++
+        emitPoint(hp, mode, @"OFF", padList[idx], blk, j2Text(j2Code[blk]), j1Text(J1_NONE), 0)
+
+    fail24[idx] := j2Code[0] <> J2_CORRECT AND j2Code[0] <> J2_UNJUDGED
+    fail25[idx] := (j2Code[1] <> J2_CORRECT AND j2Code[1] <> J2_UNJUDGED) OR (j2Code[2] <> J2_CORRECT AND j2Code[2] <> J2_UNJUDGED)
+    failAny[idx] := fail24[idx] OR fail25[idx]
+
+    ' ---- ON pass: the card judges what arrives ----
+    status := sd.setCommandCRCChecking(true)
+    if status <> sd.SUCCESS
+        setBroken(@"CRC checking could not be turned on for the ON pass")
+    fillPass()
+    wRetry0 := sd.getWriteCRCRetryCount()
+    st24 := sd.writeSectorRaw(workLba(0), @wrBuf)
+    dRetry := sd.getWriteCRCRetryCount() - wRetry0
+    _, _, dresp24, _ := sd.getWriteDiag()
+    st25 := sd.writeSectorsRaw(workLba(1), 2, @wrBuf + SECTOR_BYTES)
+    n25 := sd.lastRawSectorCount()
+    dresp25 := sd.getLastCMD25DataResponse()
+
+    if st24 == sd.SUCCESS
+        j1Code[0] := (dRetry == 0) ? J1_ACC : J1_MARG
+    elseif st24 == sd.E_WRITE_REJECTED AND (dresp24 & TOKEN_MASK) == $0B
+        j1Code[0] := J1_REF
+    else
+        j1Code[0] := J1_ERR
+    repeat blk from 1 to 2
+        if st25 == sd.SUCCESS
+            j1Code[blk] := J1_ACC
+        elseif st25 == sd.E_CRC_ERROR AND (dresp25 & TOKEN_MASK) == $0B
+            if blk - 1 < n25
+                j1Code[blk] := J1_ACC
+            elseif blk - 1 == n25
+                j1Code[blk] := J1_REF
+            else
+                j1Code[blk] := J1_NOSEND
+        else
+            j1Code[blk] := J1_ERR
+
+    repeat blk from 0 to POINT_BLOCKS - 1
+        bJudged := oracleRead(workLba(blk), @readBuf)
+        bMediaOk := true
+        if NOT bJudged OR j1Code[blk] == J1_ERR
+            bPointUnjudged := true
+        else
+            if j1Code[blk] == J1_ACC OR j1Code[blk] == J1_MARG
+                pExpect := @wrBuf + blk * SECTOR_BYTES
+            else
+                pExpect := @offCopy + blk * SECTOR_BYTES
+            bMediaOk := utils.bytesEqual(@readBuf, pExpect, SECTOR_BYTES)
+            ifnot bMediaOk
+                setBroken(@"the media is not what the card's answer implies: one judge is wrong")
+            ' The card's FINAL answer is judged: accepted, first time or after a re-send, exactly
+            ' where the byte path found the OFF pass CORRECT. A refused block's "unchanged" limb
+            ' is the media check above. A block accepted after a re-send and found CORRECT is
+            ' MARGINAL at this pad: a result, not an instrument fault.
+            if j2Code[blk] <> J2_UNJUDGED AND j2Code[blk] <> J2_WFAIL AND j1Code[blk] <> J1_NOSEND
+                if (j1Code[blk] == J1_ACC OR j1Code[blk] == J1_MARG) <> (j2Code[blk] == J2_CORRECT)
+                    setBroken(@"the judges disagree: a block the card accepted is one the byte path did not find CORRECT, or the other way round")
+                elseif j1Code[blk] == J1_MARG
+                    rungMarginal++
+        if bJudged
+            bytemove(@prevCopy + blk * SECTOR_BYTES, @readBuf, SECTOR_BYTES)
+        prevValid[blk] := bJudged ? 1 : 0
+        emitPoint(hp, mode, @"ON", padList[idx], blk, bJudged ? (bMediaOk ? @"AS-ANSWERED" : @"NOT-AS-ANSWERED") : @"UNJUDGED", j1Text(j1Code[blk]), (blk == 0) ? dRetry : 0)
+
+    if bPointUnjudged
+        rungUnjudged++
+        totalUnjudged++
+
+    bStay := checkIdentity(hp, mode, expHz, @"after a point")
+
+PRI rxSweep(hp, mode, expHz) | off, status, r0, m0, bPass, best, runLo, runLen, bestLo, bestLen, shipped, margin, mLo, mHi, rot, args[13]
+' The read phase sweep at one rung, against the last point's byte-path copy of work sector 0,
+' read again first: the two must agree, or the window moved.
+
+    if NOT oracleRead(workLba(0), @refBuf) OR prevValid[0] == 0 OR NOT utils.bytesEqual(@refBuf, @prevCopy, SECTOR_BYTES)
+        setBroken(@"the RX reference read at the end of a rung differs from the last point's copy: the window moved")
+        return
+    rot := rotationDiff(@refBuf)
+
+    sd.debugSetAlignFloorRuleEnabled(false)                                     ' lifted for the read sweep only
+    repeat off from RX_OFF_MIN to RX_OFF_MAX
+        sd.debugSetAlignDelayOffset(off)
+        r0 := sd.getCRCRetryCount()
+        m0 := sd.getCRCMismatchCount()
+        bytefill(@stmBuf, $E7, SECTOR_BYTES)
+        status := sd.readSectorRaw(workLba(0), @stmBuf)
+        bPass := status == sd.SUCCESS AND utils.bytesEqual(@stmBuf, @refBuf, SECTOR_BYTES)
+        bPass &= sd.getCRCRetryCount() == r0 AND sd.getCRCMismatchCount() == m0
+        rxCells[off - RX_OFF_MIN] := bPass ? "1" : "0"
+    rxCells[RX_OFF_COUNT] := 0
+    sd.debugSetAlignDelayOffset(ALIGN_OFFSET_SHIPPED)
+    sd.debugSetAlignFloorRuleEnabled(true)
+    checkIdentity(hp, mode, expHz, @"after the read sweep")
+
+    ' The widest run of passing offsets
+    bestLo := 0
+    bestLen := 0
+    runLen := 0
+    repeat off from 0 to RX_OFF_COUNT - 1
+        if rxCells[off] == "1"
+            if runLen == 0
+                runLo := off
+            runLen++
+            if runLen > bestLen
+                bestLen := runLen
+                bestLo := runLo
+        else
+            runLen := 0
+    shipped := (hp == HS_HP) ? 0 : ALIGN_OFFSET_SHIPPED
+    margin := -1
+    rxLo := bestLo + RX_OFF_MIN
+    rxHi := bestLo + bestLen - 1 + RX_OFF_MIN
+    rxLoLimit := bestLo == 0
+    rxHiLimit := bestLo + bestLen == RX_OFF_COUNT
+    if bestLen > 0 AND hp <= RX_EDGE_HP_LIMIT
+        if shipped < rxLo OR shipped > rxHi
+            margin := 0
+        else
+            mLo := rxLoLimit ? posx : shipped - rxLo
+            mHi := rxHiLimit ? posx : rxHi - shipped
+            margin := mLo <# mHi
+            if margin == posx
+                margin := -1                                                    ' both edges at the clamp: nothing measured
+
+    args[0] := clkfreq
+    args[1] := hp
+    args[2] := modeText(mode)
+    args[3] := @rxCells
+    args[4] := (bestLen > 0) ? rxLo : 0
+    args[5] := (bestLen > 0) ? rxHi : -1
+    args[6] := edgeText(rxLoLimit)
+    args[7] := edgeText(rxHiLimit)
+    args[8] := shipped
+    args[9] := margin
+    args[10] := rxMarginText(bestLen, hp, margin)
+    args[11] := rungRxObs
+    args[12] := rot
+    emitArgs(@"RXMAP-RUNG: clk=%d hp=%d mode=%s cells=%s band=%d..%d lo_edge=%s hi_edge=%s shipped=%d margin=%d margin_class=%s streamer_disagree=%d rot=%d", @args)
+    if rot < ROT_MIN_DIFF
+        emit2(@"RXMAP-RUNG: hp=%d the reference changes in %d bytes under a one-bit rotation: no claim about a slipped read", hp, rot)
+
+PRI confirmRung(hp, mode) : bOk | blk, status, nBad
+' The production confirmation: the rule on, the shipped pad, the card's own CRC checking, eight
+' single-block writes and one eight-block CMD25, every block read by the byte path. The point
+' sectors' content afterwards is taken as the next point's previous content.
+
+    sd.setCommandCRCChecking(crcDefault)
+    nBad := 0
+    passSeq++
+    repeat blk from 0 to CONFIRM_BLOCKS - 1
+        utils.fillBufferWithSeededPattern(@confBuf + blk * SECTOR_BYTES, SECTOR_BYTES, seedOf(blk))
+        status := sd.writeSectorRaw(workLba(blk), @confBuf + blk * SECTOR_BYTES)
+        if status <> sd.SUCCESS
+            nBad++
+    repeat blk from 0 to CONFIRM_BLOCKS - 1
+        if NOT oracleRead(workLba(blk), @readBuf) OR NOT utils.bytesEqual(@readBuf, @confBuf + blk * SECTOR_BYTES, SECTOR_BYTES)
+            nBad++
+    passSeq++
+    repeat blk from 0 to CONFIRM_BLOCKS - 1
+        utils.fillBufferWithSeededPattern(@confBuf + blk * SECTOR_BYTES, SECTOR_BYTES, seedOf(blk))
+    status := sd.writeSectorsRaw(workLba(0), CONFIRM_BLOCKS, @confBuf)
+    if status <> sd.SUCCESS
+        nBad++
+    repeat blk from 0 to CONFIRM_BLOCKS - 1
+        if NOT oracleRead(workLba(blk), @readBuf) OR NOT utils.bytesEqual(@readBuf, @confBuf + blk * SECTOR_BYTES, SECTOR_BYTES)
+            nBad++
+    readPrev()
+    emit4(@"PADMAP-CONFIRM: clk=%d hp=%d mode=%s bad=%d (of 8 CMD24 blocks and one 8-block CMD25)", clkfreq, hp, modeText(mode), nBad)
+    bOk := nBad == 0
+
+PRI rBracket(pShape) | status, bBefore, bAfter, bUnchanged, dresp, injected, t0, bOk, stCrc
+' Known answer R, the refusal control: every attempt of one CMD24 sent with its CRC-16 inverted
+' while the card checks CRC. See the file header.
+
+    stCrc := sd.setCommandCRCChecking(true)
+    bBefore := oracleRead(workLba(0), @rBefore)
+    passSeq++
+    utils.fillBufferWithSeededPattern(@wrBuf, SECTOR_BYTES, seedOf(0))
+    t0 := sd.getTestErrorCount()
+    sd.setTestForceWriteError(sd.MAX_WRITE_CRC_RETRIES)
+    status := sd.writeSectorRaw(workLba(0), @wrBuf)
+    sd.setTestForceWriteError(0)
+    injected := sd.getTestErrorCount() - t0
+    _, _, dresp, _ := sd.getWriteDiag()
+    bAfter := oracleRead(workLba(0), @rAfter)
+    bUnchanged := bBefore AND bAfter AND utils.bytesEqual(@rBefore, @rAfter, SECTOR_BYTES)
+    bOk := stCrc == sd.SUCCESS AND status == sd.E_WRITE_REJECTED AND (dresp & TOKEN_MASK) == rTokenExpect AND injected == sd.MAX_WRITE_CRC_RETRIES AND bUnchanged
+    emit6(@"PADMAP-R: shape=%s status=%d token=$%.2x injected=%d unchanged=%d verdict=%s", pShape, status, dresp & TOKEN_MASK, injected, flag(bUnchanged), bOk ? @"ok" : @"FAIL")
+    if stCrc <> sd.SUCCESS
+        setBroken(@"refusal control R: CRC checking could not be turned on")
+    if status <> sd.E_WRITE_REJECTED
+        setBroken(@"refusal control R: the write was not refused with E_WRITE_REJECTED")
+    if (dresp & TOKEN_MASK) <> rTokenExpect
+        setBroken(@"refusal control R: the card's data-response token is not the one expected")
+    if injected <> sd.MAX_WRITE_CRC_RETRIES
+        setBroken(@"refusal control R: the injected count is not the attempts armed")
+    ifnot bUnchanged
+        setBroken(@"refusal control R: the byte path did not read the sector unchanged")
+    sd.setCommandCRCChecking(crcDefault)
+    readPrev()
+
+PRI knownAnswerA() | nDiff
+' Known answer A: the desk vectors. See the file header.
+
+    tile(@kaExp, @kaBase8)
+    tile(@kaPrev, @kaPrev8)
+    kaClass(@kaExp, J2_CORRECT, @"exact", @"known answer A: the exact block did not classify CORRECT")
+    tile(@kaGot, @kaLate8)
+    kaClass(@kaGot, KA_LATE_EXPECT, @"one-bit-late", @"known answer A: the one-bit late copy did not classify as expected")
+    tile(@kaGot, @kaEarly8)
+    kaClass(@kaGot, J2_EARLY, @"one-bit-early", @"known answer A: the one-bit early copy did not classify SHIFTED-EARLY")
+    tile(@kaGot, @kaSmear8)
+    kaClass(@kaGot, J2_SMEAR, @"smeared", @"known answer A: the smeared copy did not classify SMEAR")
+    bytemove(@kaGot, @kaPrev, SECTOR_BYTES)
+    kaClass(@kaGot, J2_STALE, @"previous-point", @"known answer A: the previous point's block did not classify STALE")
+    bytemove(@kaGot, @kaExp, SECTOR_BYTES)
+    kaGot[KA_FLIP_AT] ^= $FF
+    kaClass(@kaGot, J2_OTHER, @"one-byte-flipped", @"known answer A: the flipped block did not classify OTHER")
+
+    nDiff := rotationDiff(@kaExp)
+    emit2(@"PADMAP-KA-A: rotation changes %d bytes (at least %d expected)", nDiff, ROT_MIN_DIFF)
+    if nDiff < ROT_MIN_DIFF
+        setBroken(@"known answer A: a one-bit rotation of the reference changes fewer than 400 bytes")
+
+    repeat nDiff from 0 to KA_PADS - 1
+        kaPadList[nDiff] := PAD_MIN + nDiff
+    kaShape(@kaVecTooth, @"tooth", SH_TOOTH, 4, 2, 8, 0, 0, 2)
+    kaShape(@kaVecPass, @"all-pass", SH_NO_TOOTH, -1, -1, 0, 0, 0, -1)
+    kaShape(@kaVecFail, @"all-fail", SH_ALL_FAIL, -1, -1, 0, 0, 0, 0)
+    kaShape(@kaVecBand, @"band", SH_BAND, -1, -1, 0, 10, 17, 0)
+    kaShape(@kaVecRun, @"run", SH_BAND, -1, -1, 0, 2, 11, 8)
+    ' The band edges: the band's are both measured; the run's low edge is the sweep's first pad
+    analyzeShape(@kaPadList, @kaVecBand, KA_PADS, 4)
+    if shLoLimit OR shHiLimit
+        setBroken(@"known answer A: the band vector's edges are not both measured")
+    analyzeShape(@kaPadList, @kaVecRun, KA_PADS, 4)
+    if NOT shLoLimit OR shHiLimit
+        setBroken(@"known answer A: the run vector's band does not start at the sweep's first pad")
+
+PRI kaClass(pGot, expect, pName, pWhy) | got
+' One classifier vector against its desk answer.
+
+    got := classify(pGot, @kaExp, @kaPrev)
+    emit3(@"PADMAP-KA-A: vector=%s class=%s expected=%s", pName, j2Text(got), j2Text(expect))
+    if got <> expect
+        setBroken(pWhy)
+
+PRI kaShape(pFlags, pName, expShape, expPeriod, expResidue, expRecur, expLo, expHi, expMargin) | margin, bOk
+' One pad-verdict vector against its desk report, with pad 4 as the production pad at hp 4.
+
+    analyzeShape(@kaPadList, pFlags, KA_PADS, 4)
+    margin := marginOf(TX_PAD_SHIPPED, 4, @kaPadList, pFlags, KA_PADS)
+    bOk := shShape == expShape AND margin == expMargin
+    if expShape == SH_TOOTH
+        bOk &= shPeriod == expPeriod AND shResidue == expResidue AND shRecur == expRecur
+    if expShape == SH_BAND
+        bOk &= shBandLo == expLo AND shBandHi == expHi
+    emit6(@"PADMAP-KA-A: vector=%s shape=%s period=%d residue=%d margin=%d verdict=%s", pName, shapeText(shShape), shPeriod, shResidue, margin, bOk ? @"ok" : @"FAIL")
+    ifnot bOk
+        setBroken(@"known answer A: a pad-verdict vector did not give its known report")
+
+PRI classify(pGot, pExp, pPrev) : verdict | idx, corr, prv, nxt, got, nLate, nEarly, nSmear
+' The media judge's class of a block read back, against the block written and, when given, the
+' block the sector held before.
+'
+' @param pGot - The 512 bytes read back
+' @param pExp - The 512 bytes written
+' @param pPrev - The sector's previous 512 bytes, or 0 when they are not known
+' @returns verdict - J2_CORRECT, J2_STALE, J2_LATE, J2_EARLY, J2_SMEAR or J2_OTHER
+
+    if utils.bytesEqual(pGot, pExp, SECTOR_BYTES)
+        return J2_CORRECT
+    if pPrev <> 0
+        if utils.bytesEqual(pGot, pPrev, SECTOR_BYTES)
+            return J2_STALE
+    nLate := 0
+    nEarly := 0
+    nSmear := 0
+    repeat idx from 1 to SECTOR_BYTES - 2                                       ' the 510 interior bytes
+        corr := BYTE[pExp][idx]
+        prv := BYTE[pExp][idx - 1]
+        nxt := BYTE[pExp][idx + 1]
+        got := BYTE[pGot][idx]
+        if got == ((corr >> 1) | ((prv & 1) << 7)) & $FF
+            nLate++
+        if got == ((corr << 1) | (nxt >> 7)) & $FF
+            nEarly++
+        if got == (corr | (corr >> 1)) & $FF
+            nSmear++
+    if nLate >= SHIFT_MIN_BYTES
+        verdict := J2_LATE
+    elseif nEarly >= SHIFT_MIN_BYTES
+        verdict := J2_EARLY
+    elseif nSmear >= SHIFT_MIN_BYTES
+        verdict := J2_SMEAR
+    else
+        verdict := J2_OTHER
+
+PRI analyzeShape(pPads, pFails, nEntries, hp) | idx, nFail, period, bTooth, pad, bIn, prevPad, loIdx, hiIdx, bWide
+' The shape of a rung's losing pads, into the sh* results. The tooth is looked for first, because
+' the band finder answers the wrong question on a sawtooth: most pads pass and a few recur. A
+' period of 1 is a run of consecutive losers, which is a band, not a tooth. Every pad losing is
+' not a sawtooth either, and is reported as ALL FAIL with no band.
+'
+' @param pPads - LONG list of the pads swept, ascending (a windowed rung has a gap)
+' @param pFails - BYTE flags, 1 where the pad lost
+' @param nEntries - Entries
+' @param hp - The rung's half-period: the period a single loser is taken at
+
+    nFail := 0
+    repeat idx from 0 to nEntries - 1
+        if BYTE[pFails][idx]
+            failIdx[nFail] := idx
+            nFail++
+    shNFail := nFail
+    shPeriod := -1
+    shResidue := -1
+    shRecur := 0
+    shBandLo := -1
+    shBandHi := -1
+    shLoLimit := false
+    shHiLimit := false
+    if nFail == 0
+        shShape := SH_NO_TOOTH
+        return
+    if nFail == nEntries
+        shShape := SH_ALL_FAIL
+        return
+    if nFail == 1
+        shShape := SH_SINGLE
+        shPeriod := hp
+        shResidue := LONG[pPads][failIdx[0]] // hp
+        shRecur := 1
+        return
+    period := LONG[pPads][failIdx[1]] - LONG[pPads][failIdx[0]]
+    bTooth := period > 1
+    if bTooth
+        repeat idx from 0 to nFail - 1
+            if (LONG[pPads][failIdx[idx]] - LONG[pPads][failIdx[0]]) // period <> 0
+                bTooth := false
+    if bTooth
+        shShape := SH_TOOTH
+        shPeriod := period
+        shResidue := LONG[pPads][failIdx[0]] // period
+        shRecur := nFail
+        return
+
+    ' The band: the first run of passing pads at least four wide, else the last run
+    shShape := SH_BAND
+    bIn := false
+    prevPad := -99
+    loIdx := 0
+    hiIdx := 0
+    repeat idx from 0 to nEntries - 1
+        pad := LONG[pPads][idx]
+        bWide := bIn AND (shBandHi - shBandLo + 1 >= 4)
+        if bIn AND pad <> prevPad + 1                                           ' a gap in the swept pads ends a run
+            if bWide
+                quit
+            bIn := false
+        if BYTE[pFails][idx] == 0
+            ifnot bIn
+                shBandLo := pad
+                loIdx := idx
+                bIn := true
+            shBandHi := pad
+            hiIdx := idx
+        else
+            if bWide
+                quit
+            bIn := false
+        prevPad := pad
+    shLoLimit := loIdx == 0
+    if loIdx > 0
+        shLoLimit := LONG[pPads][loIdx - 1] <> shBandLo - 1
+    shHiLimit := hiIdx == nEntries - 1
+    if hiIdx < nEntries - 1
+        shHiLimit := LONG[pPads][hiIdx + 1] <> shBandHi + 1
+
+PRI marginOf(padEff, hp, pPads, pFails, nEntries) : margin | dist, idx
+' The production pad's distance to the nearest losing pad: circular, in pads mod the period, for a
+' tooth or a single loser; linear for a band; 0 when every pad loses; -1 when none does.
+
+    case shShape
+        SH_NO_TOOTH:
+            margin := -1
+        SH_ALL_FAIL:
+            margin := 0
+        SH_TOOTH, SH_SINGLE:
+            dist := (padEff - shResidue) // shPeriod
+            if dist < 0
+                dist += shPeriod
+            margin := dist <# (shPeriod - dist)
+        other:
+            margin := posx
+            repeat idx from 0 to nEntries - 1
+                if BYTE[pFails][idx]
+                    margin <#= abs (padEff - LONG[pPads][idx])
+
+PRI modelOf(hp) : model | modelRes
+' The measured residue against the rule's model, -6 mod hp.
+
+    modelRes := (hp - (6 // hp)) // hp
+    case shShape
+        SH_TOOTH:
+            model := (shPeriod == hp AND shResidue == modelRes) ? MODEL_MATCH : MODEL_MISMATCH
+        SH_SINGLE:
+            model := (shResidue == modelRes) ? MODEL_MATCH : MODEL_MISMATCH
+        other:
+            model := MODEL_NO_CLAIM
+
+PRI expectedPadEff(hp) : pad
+' The pad the rule chooses for the shipped pad 4, by hand from effectiveTxAlignDelay()'s rule: it
+' moves the pad only where 4 is within 2 of -6 mod hp.
+
+    case hp
+        5:  pad := 6
+        9:  pad := 7
+        10: pad := 9
+        11: pad := 10
+        other: pad := 4
+
+PRI buildPads(hp, bWindowed) | pad, top, cliff
+' The pads one rung sweeps: [2, max(30, 2 + 2 hp)], at least two full periods, or for a windowed
+' rung the shipped pad's window 2 .. 12 and the predicted cliff's window r - 4 .. r + 4, r = hp - 6.
+
+    nPads := 0
+    if bWindowed
+        repeat pad from PAD_MIN to WIN_LO_MAX
+            addPad(pad)
+        cliff := hp - 6
+        repeat pad from cliff - WIN_HALF to cliff + WIN_HALF
+            if pad > WIN_LO_MAX
+                addPad(pad)
+    else
+        top := PAD_FLOOR_MAX #> (2 + 2 * hp)
+        repeat pad from PAD_MIN to top
+            addPad(pad)
+
+PRI addPad(pad)
+
+    if nPads < PAD_SLOTS
+        padList[nPads] := pad
+        nPads++
+
+PRI checkIdentity(hp, mode, hz, pWhere) : bOk | gotHp, gotHs, gotHz
+' The rung's identity: half-period, mode and SPI frequency, each against its hand value.
+'
+' @returns bOk - TRUE when all three are the rung's; FALSE makes the instrument BROKEN
+
+    gotHp := sd.debugGetCurrentHp()
+    gotHs := sd.isHighSpeedActive() <> 0
+    gotHz := sd.getSPIFrequency()
+    bOk := gotHp == hp AND gotHs == (mode == MODE_HS) AND gotHz == hz
+    ifnot bOk
+        emit7(@"PADMAP-IDENTITY: %s: expected hp=%d mode=%s hz=%d, found hp=%d hs=%d hz=%d", pWhere, hp, modeText(mode), hz, gotHp, flag(gotHs), gotHz)
+        setBroken(@"the rung's identity moved: half-period, mode or SPI frequency is not the rung's")
+
+PRI checkGuards()
+' The guard sectors either side of the work sectors, read by the byte path, against their copies.
+
+    if NOT oracleRead(regionLba, @readBuf) OR NOT utils.bytesEqual(@readBuf, @guardCopy, SECTOR_BYTES)
+        setBroken(@"the guard sector before the work sectors changed")
+    if NOT oracleRead(regionLba + REGION_SECTORS - 1, @readBuf) OR NOT utils.bytesEqual(@readBuf, @guardCopy + SECTOR_BYTES, SECTOR_BYTES)
+        setBroken(@"the guard sector after the work sectors changed")
+
+PRI restoreShipped()
+' Every knob back to its shipped value: the pad rule on, pad 4, read offset +5, the hp 4 floor
+' rule on, the card's CRC checking as the driver set it at init.
+
+    sd.debugSetTxPadRuleEnabled(true)
+    sd.debugSetTxAlignDelay(TX_PAD_SHIPPED)
+    sd.debugSetAlignDelayOffset(ALIGN_OFFSET_SHIPPED)
+    sd.debugSetAlignFloorRuleEnabled(true)
+    sd.setCommandCRCChecking(crcDefault)
+
+PRI oracleRead(sector, pBuf) : bJudged | m0, x0, status
+' The byte-path read: one sp_transfer_8 per byte on the worker, no streamer, the card's CRC-16
+' checked. It counts only when the CRC match count rose by exactly one and the mismatch count did
+' not move, because a CRC mismatch returns 0 and shows only in the counter.
+'
+' @returns bJudged - TRUE when the copy in pBuf is the card's, CRC-checked
+
+    m0 := sd.getCRCMatchCount()
+    x0 := sd.getCRCMismatchCount()
+    bytefill(pBuf, $E7, SECTOR_BYTES)
+    status := sd.debugReadSectorSlow(sector, pBuf)
+    bJudged := status == sd.SUCCESS AND sd.getCRCMatchCount() - m0 == 1 AND sd.getCRCMismatchCount() == x0
+
+PRI fillPass()
+' A new pass's three blocks: seeded pattern, seeded pattern, and $AA/$55 under a four-byte header.
+
+    passSeq++
+    utils.fillBufferWithSeededPattern(@wrBuf, SECTOR_BYTES, seedOf(0))
+    utils.fillBufferWithSeededPattern(@wrBuf + SECTOR_BYTES, SECTOR_BYTES, seedOf(1))
+    fillToggle(@wrBuf + 2 * SECTOR_BYTES, seedOf(2))
+
+PRI fillToggle(pBuf, seed) | idx
+' $AA/$55, every bit toggling, the worst case for a smear, under the seeded pattern's first four
+' bytes, so no two passes write the same block.
+
+    utils.fillBufferWithSeededPattern(pBuf, 4, seed)
+    repeat idx from 4 to SECTOR_BYTES - 1
+        BYTE[pBuf][idx] := (idx & 1) ? $55 : $AA
+
+PRI seedOf(blk) : seed
+' The seed for a block of the current pass, from the run's nonce.
+
+    seed := (nonceLow + passSeq * SEED_PASS_STEP + blk * SEED_BLOCK_STEP) & $FF
+
+PRI workLba(blk) : lba
+' The sector of work block blk: the first sector after the region's leading guard, and on.
+
+    lba := regionLba + 1 + blk
+
+PRI initHp() : hp
+' The identification rate's half-period at this clock, by the driver's formula, never below 4.
+
+    hp := (utils.RT_CLKFREQ + 2 * INIT_HZ - 1) / (2 * INIT_HZ)
+    hp #>= 4
+
+PRI tile(pDst, pRow8) | idx
+' A 512-byte block of an eight-byte row repeated.
+
+    repeat idx from 0 to SECTOR_BYTES - 1
+        BYTE[pDst][idx] := BYTE[pRow8][idx & 7]
+
+PRI rotationDiff(pBlk) : nDiff | idx, nextIdx
+' How many bytes a one-bit rotation of a block changes: the burst-index slip a read could make.
+
+    nDiff := 0
+    repeat idx from 0 to SECTOR_BYTES - 1
+        nextIdx := (idx + 1) // SECTOR_BYTES
+        if ((BYTE[pBlk][idx] << 1) | (BYTE[pBlk][nextIdx] >> 7)) & $FF <> BYTE[pBlk][idx]
+            nDiff++
+
+PRI bytesSame(pFirst, pSecond, nBytes) : bSame | idx
+' Two byte-flag lists equal, entry for entry.
+
+    bSame := true
+    repeat idx from 0 to nBytes - 1
+        if (BYTE[pFirst][idx] <> 0) <> (BYTE[pSecond][idx] <> 0)
+            bSame := false
+            quit
+
+PRI buildPnm() | idx
+' The CID's five-byte product name as a zero-ended string, NUL padding stopped at the first NUL so
+' the transcript stays text.
+
+    repeat idx from 0 to 4
+        cidPnm[idx] := cidBuf[3 + idx]
+        if cidPnm[idx] < $20 OR cidPnm[idx] > $7E
+            cidPnm[idx] := 0
+            quit
+    cidPnm[5] := 0
+
+PRI setBroken(pWhy) | idx
+' Record a reason the instrument cannot be trusted. The first is the verdict's; each is listed once.
+
+    if brokenCount > 0                                                          ' a repeat to -1 would count down
+        repeat idx from 0 to (brokenCount <# BROKEN_MAX) - 1
+            if brokenWhy[idx] == pWhy
+                return
+    if brokenCount < BROKEN_MAX
+        brokenWhy[brokenCount] := pWhy
+    brokenCount++
+
+PRI refuse0(pWhy)
+
+    refused := true
+    emit1(@"PADMAP-REFUSED: %s -- nothing is mapped and no verdict is printed", pWhy)
+
+PRI refuse1(pFmt, value)
+' A refusal whose reason carries a value: the reason is formatted into its own buffer first,
+' because the line is formatted into lineBuf.
+
+    refused := true
+    fmt.sFormatStr1(@whyBuf, LINE_LEN, pFmt, value)
+    emit1(@"PADMAP-REFUSED: %s -- nothing is mapped and no verdict is printed", @whyBuf)
+
+PRI finding2(pFmt, v0, v1)
+
+    findings++
+    emit2(pFmt, v0, v1)
+
+PRI finding3(pFmt, v0, v1, v2)
+
+    findings++
+    emit3(pFmt, v0, v1, v2)
+
+PRI emitVerdict() | idx
+
+    emit5(@"PADMAP-SUMMARY: rungs=%d points=%d unjudged=%d findings=%d broken=%d", rungsMapped, totalPoints, totalUnjudged, findings, brokenCount)
+    if brokenCount == 0
+        emit0(@"instrument ok")
+    else
+        emit2(@"instrument BROKEN: %s (%d reason(s))", brokenWhy[0], brokenCount)
+        repeat idx from 0 to (brokenCount <# BROKEN_MAX) - 1
+            emit2(@"BROKEN-REASON %d: %s", idx + 1, brokenWhy[idx])
+    if truncSeen
+        emit0(@"PADMAP-TRUNCATED: a machine line reached the line buffer's end and was cut")
+
+PRI emitPoint(hp, mode, pPass, pad, blk, pJ2, pJ1, retries) | args[9]
+' One PADMAP line: one block of one pass.
+
+    args[0] := clkfreq
+    args[1] := hp
+    args[2] := modeText(mode)
+    args[3] := pPass
+    args[4] := pad
+    args[5] := lookupz(blk : @"24", @"25a", @"25b")
+    args[6] := pJ2
+    args[7] := pJ1
+    args[8] := retries
+    emitArgs(@"PADMAP: clk=%d hp=%d mode=%s pass=%s pad=%d site=%s j2=%s j1=%s retries=%d", @args)
+
+PRI emit0(pFmt)
+
+    fmt.sFormatStr0(@lineBuf, LINE_LEN, pFmt)
+    emitRow()
+
+PRI emit1(pFmt, v0)
+
+    fmt.sFormatStr1(@lineBuf, LINE_LEN, pFmt, v0)
+    emitRow()
+
+PRI emit2(pFmt, v0, v1)
+
+    fmt.sFormatStr2(@lineBuf, LINE_LEN, pFmt, v0, v1)
+    emitRow()
+
+PRI emit3(pFmt, v0, v1, v2)
+
+    fmt.sFormatStr3(@lineBuf, LINE_LEN, pFmt, v0, v1, v2)
+    emitRow()
+
+PRI emit4(pFmt, v0, v1, v2, v3)
+
+    fmt.sFormatStr4(@lineBuf, LINE_LEN, pFmt, v0, v1, v2, v3)
+    emitRow()
+
+PRI emit5(pFmt, v0, v1, v2, v3, v4)
+
+    fmt.sFormatStr5(@lineBuf, LINE_LEN, pFmt, v0, v1, v2, v3, v4)
+    emitRow()
+
+PRI emit6(pFmt, v0, v1, v2, v3, v4, v5)
+
+    fmt.sFormatStr6(@lineBuf, LINE_LEN, pFmt, v0, v1, v2, v3, v4, v5)
+    emitRow()
+
+PRI emit7(pFmt, v0, v1, v2, v3, v4, v5, v6)
+
+    fmt.sFormatStr7(@lineBuf, LINE_LEN, pFmt, v0, v1, v2, v3, v4, v5, v6)
+    emitRow()
+
+PRI emitArgs(pFmt, pArgs)
+
+    fmt.sFormat(@lineBuf, LINE_LEN, pFmt, pArgs)
+    emitRow()
+
+PRI emitRow()
+' Print lineBuf as one machine line: the one debug() record every line shares. A line that
+' reached the buffer's end was cut by the formatter, which says nothing, so it is noted.
+
+    debug(zstr_(@lineBuf))
+    if strsize(@lineBuf) >= LINE_LEN - 1
+        truncSeen := true
+
+PRI flag(value) : bit
+' A truth value as 1 or 0 for a machine line, where TRUE would print as -1.
+
+    bit := (value <> 0) ? 1 : 0
+
+PRI modeText(mode) : pText
+
+    pText := (mode == MODE_HS) ? @"hs" : @"default"
+
+PRI edgeText(bLimit) : pText
+
+    pText := bLimit ? @"limit" : @"measured"
+
+PRI j2Text(code) : pText
+
+    pText := lookupz(code : @"CORRECT", @"SHIFTED-LATE", @"SHIFTED-EARLY", @"SMEAR", @"STALE", @"OTHER", @"WRITE-FAIL", @"UNJUDGED")
+
+PRI j1Text(code) : pText
+
+    pText := lookupz(code : @"ACCEPTED", @"MARGINAL", @"REFUSED", @"NOT-SENT", @"OTHER-ANSWER", @"-")
+
+PRI shapeText(shape) : pText
+
+    pText := lookupz(shape : @"NO-TOOTH", @"TOOTH", @"BAND", @"ALL-FAIL", @"SINGLE")
+
+PRI modelText(model) : pText
+
+    pText := lookupz(model : @"NO-CLAIM", @"MATCH", @"MISMATCH")
+
+PRI marginText(margin) : pText
+
+    if margin < 0
+        pText := @"NO-TOOTH"
+    elseif margin == 0
+        pText := @"ON-TOOTH"
+    elseif margin < SAFE_MARGIN
+        pText := @"MARGIN<2"
+    else
+        pText := @"SAFE"
+
+PRI rxMarginText(bandLen, hp, margin) : pText
+
+    if bandLen == 0
+        pText := @"NO-BAND"
+    elseif hp > RX_EDGE_HP_LIMIT
+        pText := @"INSIDE-EDGES-UNMEASURED"
+    elseif margin < 0
+        pText := @"EDGES-UNMEASURED"
+    elseif margin == 0
+        pText := @"OUTSIDE-OR-ON-EDGE"
+    elseif margin < SAFE_MARGIN
+        pText := @"MARGIN<2"
+    else
+        pText := @"SAFE"
+
+CON { license }
+{{
+ -------------------------------------------------------------------------------------------------
+  MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify, merge,
+  publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
+  to whom the Software is furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or
+  substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+  PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+  FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+  OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  DEALINGS IN THE SOFTWARE.
+ -------------------------------------------------------------------------------------------------
+}}

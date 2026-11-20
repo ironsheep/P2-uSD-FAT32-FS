@@ -5,6 +5,7 @@
 # Usage (from tools/, or by path; it finds its own tree):
 #   ./catalog_pass.sh [options] <PSN>        run steps 1-7 on the card in the Edge module socket
 #   ./catalog_pass.sh --dry-run [options] <PSN>   print the plan for that card; run nothing
+#   ./catalog_pass.sh --census-only [options] <PSN>   step 1's identity confirmation, then the census only; no writes
 #   ./catalog_pass.sh --list-binaries        print the tools-relative path of every binary the visit builds
 #   ./catalog_pass.sh --write-md5-table [FILE]   (container) build every binary and write the expected-md5 table
 #
@@ -12,6 +13,10 @@
 #
 # Options
 #   --dry-run            plan only
+#   --census-only        run step 1 (the cold identify and its identity confirmation, with every refusal a full run
+#                        makes) and step 4 (the census), and nothing else: no format, no suite, no writing step,
+#                        and no recovery reformat after a census timeout. Nothing is written to the card. The other
+#                        steps are recorded as skipped in steps.tsv. With --dry-run, prints that plan
 #   --allow-unlisted     run a PSN that catalog_expect.json does not hold (refused by default: the standing
 #                        format grant covers the catalog's cards, not an unknown one)
 #   --confirm-conditional  run the whole pass on a conditional card (the MAX Endurance, plan section 3);
@@ -104,16 +109,17 @@ CENSUS_TIMEOUT="${CATALOG_CENSUS_TIMEOUT:-120}"
 HS_LOAD_TIMEOUT="${CATALOG_HS_LOAD_TIMEOUT:-300}"
 CAPACITY_TIMEOUT="${CATALOG_CAPACITY_TIMEOUT:-300}"
 
-DRY_RUN=0; ALLOW_UNLISTED=0; CONFIRM_COND=0; ALLOW_DIRTY=0; MODE=run; PSN_ARG=""; MD5_OUT=""
+DRY_RUN=0; CENSUS_ONLY=0; ALLOW_UNLISTED=0; CONFIRM_COND=0; ALLOW_DIRTY=0; MODE=run; PSN_ARG=""; MD5_OUT=""
 
 usage() {
-    sed -n '3,12p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,13p' "$0" | sed 's/^# \{0,1\}//'
     exit 64
 }
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --dry-run) DRY_RUN=1; shift ;;
+        --census-only) CENSUS_ONLY=1; shift ;;
         --allow-unlisted) ALLOW_UNLISTED=1; shift ;;
         --confirm-conditional) CONFIRM_COND=1; shift ;;
         --allow-dirty) ALLOW_DIRTY=1; shift ;;
@@ -436,6 +442,12 @@ print_plan() {
         echo "DRY RUN: nothing was executed"
         return
     fi
+    if [ "$CENSUS_ONLY" -eq 1 ]; then
+        echo "    4   census               ./run_test.sh $(prog_src census) -t $CENSUS_TIMEOUT$(for d in $(prog_defs census); do printf ' -D %s' "$d"; done)   read-only; expected clock 320 MHz; a timeout is recorded, never followed by a reformat"
+        echo "    2, 3a-3e, 5, 6, 6b, 7 NOT RUN: --census-only (nothing is written to the card)"
+        echo "DRY RUN: nothing was executed"
+        return
+    fi
     echo "    2   format               ./run_test.sh $(prog_src format) -t $REFORMAT_TIMEOUT       writes"
     for s in $SUITE_LIST; do
         id="${s%%:*}"; key="${s#*:}"; tmo="${key#*:}"; key="${key%%:*}"
@@ -495,6 +507,7 @@ say "  pnut-ts v$ver  source $SRC_SHA ($SRC_NOTE)"
     echo "psn=$PSN"; echo "start_utc=$(now_utc)"; echo "pnut_ts=v$ver"; echo "source_sha=$SRC_SHA"; echo "$SRC_NOTE"
     echo "dirty_files=$SRC_DIRTY"; echo "md5_table_source_sha=$table_sha"
     echo "flags: no_cmd6=$E_NOCMD6 counterfeit=$E_FAKE dummy_crc=$E_DUMMY conditional=$E_COND"
+    echo "mode=$([ "$CENSUS_ONLY" -eq 1 ] && echo census-only || echo full)"
     echo "pnut-term-ts: $(pnut-term-ts --version 2>&1 | head -1)"
 } > "$OUT/build.txt"
 [ -z "$SRC_DIRTY" ] || record_canary 0 "DIRTY-SOURCE: built from a tree with uncommitted changes in the source scope"
@@ -692,6 +705,16 @@ if [ -n "$cold_spec" ] && [ "$cold_spec" -eq 0 ]; then E_NOCMD6=1; fi   # SD_SPE
 if [ "$E_COND" = 1 ] && [ "$CONFIRM_COND" -ne 1 ]; then
     for s in 2 3a 3b 3c 3d 3e 4 5 6 6b 7; do add_step_row "$s" "" skipped "" "" "" "" "$(now_utc)" "conditional card: cold identify only"; done
     finish $EX_DONE "DONE: conditional card, cold identify only ($E_COND_SRC)"
+fi
+
+# --- --census-only: the census after the identity confirmation, and nothing that writes -----
+if [ "$CENSUS_ONLY" -eq 1 ]; then
+    run_step 4 census census "$CENSUS_TIMEOUT"
+    CENSUS_LOG="$STEP_LOG"
+    post_step 4 0 0 0              # no recovery: its reformat would write the card
+    stop_if_infra
+    for s in 2 3a 3b 3c 3d 3e 5 6 6b 7; do add_step_row "$s" "" skipped "" "" "" "" "$(now_utc)" "census-only run"; done
+    finish $EX_DONE "DONE: census only; nothing was written to the card"
 fi
 
 # --- step 2: format -----------------------------------------------------------------------

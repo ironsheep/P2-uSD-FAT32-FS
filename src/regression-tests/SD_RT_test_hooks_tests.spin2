@@ -94,7 +94,24 @@
 
 CON
 
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
      _CLKFREQ        = 320_000_000
+#endif
 
      ' Per-cog debug-INTERRUPT enable, one bit per cog: the observer (cog 0), the suite (cog 1)
      ' and the helper cog this suite starts (cog 3); the driver's worker (cog 2) is never in the
@@ -116,10 +133,10 @@ CON
      SD_MISO = 18
      SD_SCK  = 21
 #else
-     SD_CS   = 60
-     SD_MOSI = 59
-     SD_MISO = 58
-     SD_SCK  = 61
+     SD_CS   = mon.SD_CS
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
 #endif
 
      SUITE_STACK_LONGS = 1024
@@ -202,17 +219,51 @@ CON
 
 ' Raw sector access for the oracle and the plants, the card registers for the SCR, the debug
 ' getters and CMD13 capture, the test hooks, and the worker-stack check every driver suite builds
+#ifndef RT_FLAGS_FROM_BUILD
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_DEBUG
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
+#endif
+#ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
 
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
     map   : "isp_rt_filemap"                    ' the raw-read oracle
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
+  ' suite opens, a NOT RUN one included: the worker's cog (1), the oracle's self-check (2), the
+  ' getters (3 to 5), the cache invalidation (6 to 12), setTestFailSector() (13 to 18),
+  ' setTestFailWriteAfter() (19 to 22), setTestFailReadAfter() (23, 24), setTestMaxClusters() (25
+  ' to 31), setTestMaxDirEntries() (32 to 35), debugFreeLostCluster() (36 to 40), debugEraseBlock()
+  ' (41 to 43), the CMD13 capture offset (44, 45), the receive expiry (46 to 48), the clean-up
+  ' (49, 50), the FAT[1] write-back (51) and the closing test (52). EXPECT_FIXED_CHECKS is the
+  ' sub-checks of the tests not in cardDependentTests. A test that is NOT RUN only because an
+  ' earlier test failed is not listed: it runs on a card that passes the test before it. No
+  ' build arm changes either number. The numbers are a count of the source, to be confirmed by
+  ' the first transcript of a run.
+  EXPECT_TESTS         = 52
+  EXPECT_FIXED_CHECKS  = 217
+
+DAT { suite declaration }
+
+' The tests whose run depends on the card, by number. Each may be marked NOT RUN, and is held
+' to its own declared check count when it runs:
+'   34  A create into HKFULL's last slot grows it into a third cluster (a cluster to fill raw and
+'       a free one after it; 4 checks)
+'   35  The boundary of the directory size limit (the same, a third cluster to fill; 8 checks)
+'   41 to 43  debugEraseBlock() (an erase range and its neighbours inside free clusters near the
+'             top of the volume; 5, 2 and 5 checks)
+'   44, 45  The CMD13 capture offset (a card whose CMD13 was found reliable at mount; 5 and 6)
+'   50  FSInfo's free count after the clean-up (a count known before the suite made anything; 2)
+                ALIGNL
+cardDependentTests LONG 34, 35, 41, 42, 43, 44, 45, 50, 0
 
 DAT { suite cog }
 
@@ -286,11 +337,6 @@ DAT { names }
 
 DAT { state shared between the groups }
 
-    ' FAT[1] of each FAT as the suite found it, and the sector it is in
-    fat1Sec         LONG    0[2]
-    fat1Found       LONG    0[2]
-    bFat1Found      LONG    FALSE
-
     hkDirClus       LONG    0                               ' HKDIR's first cluster, from its entry (raw)
     hkDirSec        LONG    0                               ' and its first sector
     rootSec         LONG    0                               ' the root's first sector, from the boot record
@@ -308,33 +354,49 @@ PUB go() | suiteCog
 '' END_SESSION; it touches no SD hardware.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status, bRestored
+PRI runSuiteBody() | status, bRestored, bWorkerRuns
 ' Runs on cog 1. FAT[1] is written back after the last unmount, in raw mode, so no later
 ' driver write of FAT[1] follows it, and the write-back is scored; the done flag is set here so
 ' an early return still reaches it.
 '
-' @local status - unmount()'s status
-' @local bRestored - restoreFat1()'s answer
+' unmount() is E_NOT_MOUNTED exactly when no worker is running (a mount refused before a worker
+' started leaves none), so the body reads the worker's cog just before it. stop() is expected to
+' return SUCCESS, and also E_NOT_MOUNTED when no worker ran.
+'
+' @local status - unmount()'s status, then stop()'s
+' @local bRestored - map.restoreFat1()'s answer
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 
     utils.prepWorkerStacks(@helperStack, 1, HELPER_LONGS)
     runTests()
-    status := sd.unmount()                  ' ends any session runTests() left mounted, early return included
-    if bFat1Found
-        bRestored := restoreFat1()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
+    status := sd.unmount()                 ' ends any session runTests() left mounted, early return included
+    if map.fat1Saved()
+        bRestored := FALSE
+        if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS   ' its own if: Spin2's AND evaluates both sides, so FAT[1] would be written back when the card is not in raw mode
+            bRestored := map.restoreFat1()
+        else
+            debug("  restoreFat1: the card did not start in raw mode; FAT[1] left as the last unmount wrote it")
         utils.startTest(@"FAT[1] is written back in both FATs as the suite found it, and reads back so (raw)")
         utils.evaluateBool(bRestored, @"FAT[1] restored in FAT1 and FAT2", TRUE)
-    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)
-    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     utils.reportWorkerStacks(@helperStack, 1, HELPER_LONGS)
     suite_done := 1
@@ -356,8 +418,7 @@ PRI runTests() | status
 
     ifnot oracleReady()
         return
-    saveFat1()                              ' before the first write of the session
-    ifnot utils.requireSetup(bFat1Found, @"SETUP: FAT[1] of each FAT read raw before the first write, so the groups that latch a hard error can be undone")
+    ifnot utils.requireSetup(map.saveFat1(), @"SETUP: FAT[1] of each FAT read raw before the first write, so the groups that latch a hard error can be undone")
         return
     ifnot fixturesReady()
         cleanup()                           ' a part-made HKDIR does not stay
@@ -401,43 +462,6 @@ PRI oracleReady() : bReady | mask
     bReady := utils.requireSetup(bReady AND map.fatCount() == 2, @"SETUP: the oracle is sound and reads the card's geometry: two FATs")
     if bReady
         rootSec := map.clusterSector(map.rootCluster())
-
-PRI saveFat1() | copyIdx
-' Keep FAT[1] of each FAT, read raw, and the sector it is in, for restoreFat1(). Leaves
-' bFat1Found FALSE when a read fails; nothing is then restored.
-'
-' @local copyIdx - 0 for FAT1, 1 for FAT2
-
-    bFat1Found := TRUE
-    repeat copyIdx from 0 to 1
-        fat1Sec[copyIdx] := map.fatStart(copyIdx)
-        if sd.readSectorRaw(fat1Sec[copyIdx], @ioBuf) == sd.SUCCESS
-            fat1Found[copyIdx] := utils.rd32(@ioBuf, sd.FAT1_CELL_OFFSET)
-        else
-            bFat1Found := FALSE
-
-PRI restoreFat1() : bRestored | copyIdx
-' Write FAT[1] back in each FAT as saveFat1() found it, by a raw read-modify-write of each FAT's
-' first sector, in raw mode after the last unmount, then read each back.
-'
-' @returns bRestored - TRUE when the card started in raw mode and both FATs read back FAT[1] as found
-' @local copyIdx - 0 for FAT1, 1 for FAT2
-
-    bRestored := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
-    ifnot bRestored
-        debug("  restoreFat1: the card did not start in raw mode; FAT[1] left as the last unmount wrote it")
-        return
-    repeat copyIdx from 0 to 1
-        if sd.readSectorRaw(fat1Sec[copyIdx], @ioBuf) <> sd.SUCCESS
-            bRestored := FALSE
-        elseif utils.rd32(@ioBuf, sd.FAT1_CELL_OFFSET) <> fat1Found[copyIdx]
-            utils.wr32(@ioBuf, sd.FAT1_CELL_OFFSET, fat1Found[copyIdx])
-            if sd.writeSectorRaw(fat1Sec[copyIdx], @ioBuf) <> sd.SUCCESS
-                bRestored := FALSE
-        if bRestored
-            bRestored := sd.readSectorRaw(fat1Sec[copyIdx], @ioBuf) == sd.SUCCESS
-            if bRestored
-                bRestored := utils.rd32(@ioBuf, sd.FAT1_CELL_OFFSET) == fat1Found[copyIdx]
 
 PRI fixturesReady() : bOk | status
 ' Remove what an earlier run cut short left, note FSInfo's free count (raw) for the clean-up to

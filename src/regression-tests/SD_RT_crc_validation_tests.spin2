@@ -68,7 +68,24 @@
 
 CON
 
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
      _CLKFREQ        = 320_000_000
+#endif
 
      ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
      ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
@@ -95,10 +112,10 @@ CON
      SD_MISO = 18
      SD_SCK  = 21
 #else
-     SD_CS   = 60
-     SD_MOSI = 59
-     SD_MISO = 58
-     SD_SCK  = 61
+     SD_CS   = mon.SD_CS                        ' the Edge socket's pins belong to the bus monitor
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
 #endif
      BUFFER_SIZE = 512
 
@@ -148,6 +165,7 @@ CON
      POS_CMD24_BLOCK  = 1536                                                    ' test 23: the block the refused and re-sent writes carry
      POS_DRESP_FORGED = 5120                                                    ' test 29: the write whose data response is forged to a write error
      POS_DRESP_AFTER  = 5632                                                    ' test 29: the normal write after it
+     POS_CLEARED_WRITE = 6144                                                   ' the write after clearTestErrors() has disarmed the hooks
 
      ' Test 5's two printed write readings: slots of writeReading, WR_FIELDS longs each
      WR_FORCED = 0
@@ -173,9 +191,13 @@ CON
 #define SD_INCLUDE_STACK_CHECK
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #else
+#ifndef RT_FLAGS_FROM_BUILD
 #pragma exportdef SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
+#endif
+#ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
 #endif
 
 OBJ
@@ -210,6 +232,35 @@ writeReading    LONG    0[2 * WR_FIELDS]
 
 ' The scratch sector scratchRegionStart() chose, or its negative status when it chose none
 crcScratchSec   LONG    0
+
+CON { suite declaration }
+
+  ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the suite
+  ' opens, a NOT RUN one included: each keeps its number on every card. EXPECT_FIXED_CHECKS is the
+  ' sub-checks of the tests not in cardDependentTests, which run the same checks on every card.
+  ' A test added to or removed from the suite, or a check added to or removed from one of those
+  ' tests, changes the run's count and fails the run until the number here is counted again. The
+  ' numbers are a count of this source, confirmed by the first transcript of a run on a card that
+  ' runs everything: one the card table holds, with a scratch sector in the data area.
+  EXPECT_TESTS         = 40
+  EXPECT_FIXED_CHECKS  = 105
+
+DAT { suite declaration }
+
+' The tests whose run depends on the card, by number. Each may be marked NOT RUN, and is held to its
+' own declared check count when it runs:
+'   1   The init's CRC verdicts agree with the card table (a card the table holds)
+'   2   CRC mismatch count 0 on a healthy card (the table's data-CRC answer)
+'   3   CRC retry count 0 on a healthy card (the same)
+'   4   CRC match count increases by one after a raw read (the same)
+'   5   CRC counts stay readable after stop() and restart at the next init (the same)
+'   6   Single forced read CRC error triggers a retry (the same; the checks differ on a dummy-CRC card)
+'   7   Exhaustive forced read CRC error causes a failure (the same)
+'   10  With the card's CRC checking on, a forced write CRC error is refused and re-sent (a card the table holds whose init leaves checking on)
+'   29  A CMD59 the card refuses returns E_NOT_SUPPORTED (a card the table holds that takes CMD59)
+'   34  CMD23 support is the card table's (a card the table holds; 5 checks where it records CMD23 YES, 2 where NO)
+                ALIGNL
+cardDependentTests LONG 1, 2, 3, 4, 5, 6, 7, 10, 29, 34, 0
 
 CON { suite cog }
 
@@ -283,26 +334,44 @@ PUB go() | suiteCog
 '' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
 '' Emitted from the body it would end the harness capture before the stack was read.
 
-    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+    utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
     debug("END_SESSION")
 
-PRI runSuiteBody() | status
+PRI runSuiteBody() | status, bWorkerRuns
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
+'
+' It is also the one place the driver session ends, so an early return from runTests() still
+' unmounts and stops. unmount() returns SUCCESS on a volume that is already unmounted, and
+' E_NOT_MOUNTED exactly when no worker is running, so the body reads the worker's cog just
+' before it and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does. stop() halts
+' the worker and returns the status of its own final unmount, which is only a real unmount when a
+' volume is still mounted; it is expected to return SUCCESS, and also E_NOT_MOUNTED when no worker
+' ran. Both results are scored.
+'
+' @local status - unmount()'s, then stop()'s status
+' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 
     runTests()
+    bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
-    utils.startTest(@"unmount() and stop() return SUCCESS")
+    utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(status, @"unmount()", sd.SUCCESS)    ' E_NOT_MOUNTED here is a failure: the worker was already stopped
-    utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (NOT bWorkerRuns AND status == sd.E_NOT_MOUNTED) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
 
@@ -794,7 +863,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     utils.evaluateSubValue(status, @"register read after clear succeeds (status SUCCESS)", sd.SUCCESS)
     writeStatus := sd.SUCCESS                                                   ' stays SUCCESS on the skip path
     if bScratchOk
-        utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $22)
+        utils.fillBufferWithNonce(@writeBuffer, BUFFER_SIZE, POS_CLEARED_WRITE)
         writeStatus := sd.writeSectorRaw(crcScratchSec, @writeBuffer)
         utils.evaluateSubValue(writeStatus, @"write after clear succeeds (status SUCCESS)", sd.SUCCESS)
     errCount := sd.getTestErrorCount()

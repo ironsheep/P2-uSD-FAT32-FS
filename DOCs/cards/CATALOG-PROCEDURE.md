@@ -637,15 +637,16 @@ the catalog conflates "slow card" with "card the driver had to detune."
 ### 5. Performance benchmark — second sysclk (250 MHz)
 
 ```bash
-./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D SYSCLK_250 -t 180
+./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D SD_TEST_CLK_250 -t 180
 ```
 
 > **Build the arm; do not edit the constant.** Hand-editing `_CLKFREQ` and restoring
 > it afterwards has two faults. It requires a source edit for a measurement run, which
 > should never need one, and *"restore when done"* is a manual step whose
 > omission is silent — every later row would carry the wrong sysclk and read as
-> correct data. `-D SYSCLK_250` cannot be left on by accident, because it lives in
-> the command rather than in the file.
+> correct data. `-D SD_TEST_CLK_250` cannot be left on by accident, because it lives in
+> the command rather than in the file. It is the one `SD_TEST_CLK_<MHz>` symbol family that
+> sets the clock in every program; the benchmark's build with no symbol is 300 MHz.
 
 - Same throughput categories, lower sysclk
 - Per-card data sheet records both rows: `300 MHz` and `250 MHz`
@@ -707,5 +708,5 @@ SCK would slightly understate throughput for no good reason.
 | `SD_card_identify` | 300 MHz | One-shot register read; aligned with benchmark sysclks (exact 25 MHz SCK) |
 | `SD_card_characterize` | 300 MHz | One-shot register dump; aligned with benchmark sysclks (exact 25 MHz SCK) |
 | `SD_speed_characterize` | 300 MHz | Capability table instrument; was 270 MHz, which landed 22.5 MHz for a 25 MHz request |
-| `SD_performance_benchmark` | 300 MHz | Build with `-D SYSCLK_250` for the low-sysclk catalog row |
-| Regression suites | 320 MHz | Standardized across all `SD_RT_*_tests.spin2` (the mount and format suites also take `-D SYSCLK_300`) |
+| `SD_performance_benchmark` | 300 MHz | Build with `-D SD_TEST_CLK_250` for the low-sysclk catalog row |
+| Regression suites | 320 MHz | Standardized across all `SD_RT_*_tests.spin2`; every suite also takes one `-D SD_TEST_CLK_<MHz>` (200, 201, 250, 251, 300, 301, 340) |

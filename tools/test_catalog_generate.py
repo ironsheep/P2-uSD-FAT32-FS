@@ -929,6 +929,454 @@ class CommandLine(unittest.TestCase):
         self.assertIn("not a PSN", err)
 
 
+# --- the performance benchmark's transcripts ---------------------------------------------------------
+
+PERF_DOC = os.path.join(ROOT, "DOCs", "SD-CARD-PERFORMANCE.md")
+BENCH_SRC = os.path.join(ROOT, "src", "UTILS", "SD_performance_benchmark.spin2")
+AMAZON_CARD = {"mid": "$AD", "pnm": "USD00", "prv": "2.0", "psn": "$35841E2E", "mdt": "2025/7"}
+
+
+def bench_card(card=None, drv="1.8.0", sysclk=350000000, spi_hz=25000000):
+    c = dict(AMAZON_CARD, **(card or {}))
+    return ("CATALOG-CARD: tool=performance_benchmark drv=%s mid=%s pnm=%s prv=%s psn=%s mdt=%s sysclk=%d spi_hz=%d"
+            % (drv, c["mid"], c["pnm"], c["prv"], c["psn"], c["mdt"], sysclk, spi_hz))
+
+
+def bench_row(op, size, kbps, run=1, arm="std", spi_hz=25000000, kbps_printed=None, retries=0):
+    """A CATALOG-ROW whose avg_us gives kbps through the benchmark's own arithmetic (bytes * 1000 // avg_us)."""
+    avg = size * 1000 // kbps
+    printed = size * 1000 // avg if kbps_printed is None else kbps_printed
+    return ("CATALOG-ROW: instr=throughput run=%d op=%s bytes=%d avg_us=%d min_us=%d max_us=%d kbps=%d pct_bus=10 "
+            "limiter=mixed spi_hz=%d crc_val=1 crc_retries=%d crc_mismatch=0 arm=%s"
+            % (run, op, size, avg, avg - 1, avg + 1, printed, spi_hz, retries, arm))
+
+
+SEALED_300 = "a" * 32
+SEALED_250 = "b" * 32
+
+
+def binary_stamp(md5):
+    """The line run_test.sh appends to the transcript it keeps (run_test.sh: '[SYSTEM] run_test.sh BINARY md5=...')."""
+    return "[SYSTEM] run_test.sh BINARY md5=%s file=SD_performance_benchmark.bin\n" % md5
+
+
+def bench_text(figures, card=None, with_card=True, end=True, extra=(), drop=None, md5=SEALED_300, **row_kw):
+    lines = ["Driver version: 1.8.0"]
+    if with_card:
+        lines.append(bench_card(card))
+    for (column, op, size, _), kbps in zip(CG.PERF_COLUMNS, figures):
+        if column != drop:
+            lines.append(bench_row(op, size, kbps, **row_kw))
+    lines.extend(extra)
+    if end:
+        lines.append("END_SESSION")
+    return cog(lines) + (binary_stamp(md5) if md5 else "")
+
+
+def published_row(serial, mhz):
+    """The six KB/s cells of one card's row at one clock, read from DOCs/SD-CARD-PERFORMANCE.md itself."""
+    with open(PERF_DOC, encoding="utf-8") as handle:
+        for line in handle:
+            if serial in line and ("| %d |" % mhz) in line:
+                cells = [c.strip() for c in line.strip().strip("|").split("|")]
+                return cells[-6:]
+    raise AssertionError("no %d MHz row for %s in %s" % (mhz, serial, PERF_DOC))
+
+
+class PerformanceFigures(unittest.TestCase):
+    """The figures command: published figures computed from benchmark transcripts, and the refusals."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="perffig_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.out = os.path.join(self.tmp, "figures.md")
+
+    def write(self, name, text):
+        path = os.path.join(self.tmp, name)
+        with open(path, "w") as handle:
+            handle.write(text)
+        return path
+
+    def run_cli(self, *paths):
+        proc = subprocess.run([sys.executable, "-I", os.path.join(HERE, "catalog_generate.py"), "figures",
+                               "--out", self.out] + list(paths),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        return proc.returncode, proc.stdout, proc.stderr
+
+    def test_transcripts_that_are_not_one_build_are_refused(self):
+        figures = [1386, 774, 2425, 2305, 1245, 846]
+        other = {"psn": "$00000F14", "pnm": "ASTC", "mid": "$12"}
+        a = self.write("a.log", bench_text(figures))
+        cases = {
+            "no stamp": ([self.write("n.log", bench_text(figures, md5=None))], "no binary md5 is stamped"),
+            "two stamps in one": ([self.write("t.log", bench_text(figures) + binary_stamp("c" * 32))], "binary md5s"),
+            "two builds at one clock": ([a, self.write("d.log", bench_text(figures, card=other, md5="d" * 32))],
+                                        "not all one build"),
+            "not the sealed build": ([a, "--sealed-md5", "e" * 32], "not the sealed build"),
+        }
+        for what, (args, phrase) in cases.items():
+            rc, out, _ = self.run_cli(*args)
+            self.assertEqual(rc, 2, (what, out))
+            self.assertIn(phrase, out, what)
+            self.assertFalse(os.path.exists(self.out), what)
+        # one build per clock is the rule: another clock is another binary, and the sealed set names both
+        b250 = self.write("b250.log", bench_text(figures, card=other, md5=SEALED_250).replace("sysclk=350000000", "sysclk=250000000"))
+        rc, out, err = self.run_cli(a, b250, "--sealed-md5", SEALED_300, "--sealed-md5", SEALED_250)
+        self.assertEqual(rc, 0, out + err)
+
+    def make_doc(self, archive=True):
+        """A cards folder, its archive when asked for, and a copy of the published performance document."""
+        cards = os.path.join(self.tmp, "cards")
+        os.makedirs(cards, exist_ok=True)
+        with open(os.path.join(cards, "CARD-STATE.md"), "w") as handle:
+            handle.write("# state\n")
+        with open(os.path.join(cards, "CARD-STATE-NOTES.md"), "w") as handle:
+            handle.write("# notes\n")
+        if archive:
+            arch = os.path.join(cards, "archive", "catalog-2026-08-24")
+            os.makedirs(arch, exist_ok=True)
+            for name in ("CARD-STATE.md", "CARD-STATE-NOTES.md"):
+                shutil.copy(os.path.join(cards, name), arch)
+            shutil.copy(PERF_DOC, os.path.join(arch, "SD-CARD-PERFORMANCE.md"))
+        doc = os.path.join(self.tmp, "SD-CARD-PERFORMANCE.md")
+        shutil.copy(PERF_DOC, doc)
+        return cards, doc
+
+    def run_write(self, cards, doc, *paths):
+        proc = subprocess.run([sys.executable, "-I", os.path.join(HERE, "catalog_generate.py"), "figures", "--out", self.out,
+                               "--write", "--cards-dir", cards, "--perf-doc", doc] + list(paths),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        return proc.returncode, proc.stdout, proc.stderr
+
+    def test_write_is_refused_without_the_archive_and_the_document_is_unchanged(self):
+        cards, doc = self.make_doc(archive=False)
+        before = open(doc, encoding="utf-8").read()
+        rc, out, err = self.run_write(cards, doc, self.write("a.log", bench_text([1386, 774, 2425, 2305, 1245, 846])))
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn("REFUSED: --write needs the archive", err)
+        self.assertEqual(open(doc, encoding="utf-8").read(), before)
+        # a refused transcript touches the document no more than the archive refusal does
+        cards, doc = self.make_doc(archive=True)
+        before = open(doc, encoding="utf-8").read()
+        rc, out, _ = self.run_write(cards, doc, self.write("n.log", bench_text([1, 1, 1, 1, 1, 1], with_card=False)))
+        self.assertEqual(rc, 2, out)
+        self.assertEqual(open(doc, encoding="utf-8").read(), before)
+
+    def test_write_replaces_the_section_6_table_and_nothing_else(self):
+        cards, doc = self.make_doc(archive=True)
+        before = open(doc, encoding="utf-8").read()
+        figures = [int(c.replace(",", "")) for c in published_row("SN:$3584_1E2E", 350)]
+        log = self.write("a.log", bench_text(figures))
+        rc, out, err = self.run_write(cards, doc, log)
+        self.assertEqual(rc, 0, out + err)
+        after = open(doc, encoding="utf-8").read()
+        head, _, rest = before.partition("| Rank | Card / Designator |")
+        self.assertTrue(after.startswith(head))                                   # everything before the table is as it was
+        tail = before.split("| | `Class 4, U0, V0, SPI 25 MHz  [P2FMTER]` | 250 | **55** |")[1].split("\n", 1)[1]
+        self.assertTrue(after.endswith(tail))                                     # and everything after it
+        self.assertNotIn("| Rank | Card / Designator |", after)
+        self.assertIn(CG.FIGURES_BEGIN, after)
+        self.assertIn("| `$AD_USD00_2.0_35841E2E_202507` | 350 | **100** | 1,386 | 774 | 2,425 | 2,305 | 1,245 | 846 | a.log |", after)
+        # a second write replaces the generated block, between its markers, and leaves one block
+        rc, out, err = self.run_write(cards, doc, self.write("b.log", bench_text([1000, 500, 2000, 2000, 1000, 500])))
+        self.assertEqual(rc, 0, out + err)
+        again = open(doc, encoding="utf-8").read()
+        self.assertEqual(again.count(CG.FIGURES_BEGIN), 1)
+        self.assertNotIn("a.log", again)
+        self.assertIn("| 1,000 | 500 | 2,000 | 2,000 | 1,000 | 500 | b.log |", again)
+        self.assertTrue(again.startswith(head) and again.endswith(tail))
+
+    def test_a_published_figure_is_reproduced_from_a_transcript(self):
+        # the Amazon Basics card's 350 MHz row, as the published document prints it
+        cells = published_row("SN:$3584_1E2E", 350)
+        figures = [int(c.replace(",", "")) for c in cells]
+        rc, out, err = self.run_cli(self.write("amazon_350.log", bench_text(figures)))
+        self.assertEqual(rc, 0, out + err)
+        row = [l for l in out.splitlines() if l.startswith("| `$AD_USD00_2.0_35841E2E_202507`")]
+        self.assertEqual(len(row), 1, out)
+        generated = [c.strip() for c in row[0].strip().strip("|").split("|")]
+        self.assertEqual(generated[3:9], cells)               # the six KB/s cells, digit for digit and comma for comma
+        self.assertEqual(generated[1], "350")
+        self.assertEqual(generated[2], "**100**")             # alone at its clock, it is the best card in every column
+        self.assertTrue(os.path.isfile(self.out))
+
+    def test_a_transcript_with_a_missing_card_is_refused_and_nothing_is_written(self):
+        figures = [1386, 774, 2425, 2305, 1245, 846]
+        cases = {
+            "no_card.log": bench_text(figures, with_card=False),
+            "withheld.log": cog(["CATALOG-ROWS-WITHHELD: the card could not be identified, so no CATALOG-ROW can be placed",
+                                 "END_SESSION"]),
+            "row_first.log": cog([bench_row("raw_read", 512, 1245), bench_card()] +
+                                 [bench_row(op, size, k) for (_, op, size, _), k in zip(CG.PERF_COLUMNS, figures)] +
+                                 ["END_SESSION"]),
+        }
+        for name, text in cases.items():
+            rc, out, err = self.run_cli(self.write(name, text))
+            self.assertEqual(rc, 2, (name, out))
+            self.assertIn("FigureRefused", out)
+            self.assertIn("the card is missing", out, name)
+            self.assertEqual(out.strip(), err.strip())
+            self.assertFalse(os.path.exists(self.out), name)
+        # one good transcript beside a refused one still writes nothing
+        good = self.write("good.log", bench_text(figures))
+        rc, out, _ = self.run_cli(good, os.path.join(self.tmp, "no_card.log"))
+        self.assertEqual(rc, 2)
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_the_other_refusals(self):
+        figures = [1386, 774, 2425, 2305, 1245, 846]
+        refused = {
+            "a missing column": (bench_text(figures, drop="Rd 64x"), "no Rd 64x row"),
+            "no END_SESSION": (bench_text(figures, end=False), "cut short"),
+            "a kbps the arithmetic does not give": (bench_text(figures, kbps_printed=999), "bytes * 1000 // avg_us"),
+            "a high-speed arm": (bench_text(figures, arm="hs_ok"), "standard arm"),
+            "two runs": (bench_text(figures, extra=[bench_row("raw_read", 512, 1200, run=2)]), "more than one run"),
+            "two cards": (bench_text(figures, extra=[bench_card({"psn": "$00000F14"})]), "two CATALOG-CARD"),
+            "another tool": (cog(["CATALOG-CARD: tool=speed_characterize drv=1.8.0", "END_SESSION"]), "not the performance benchmark"),
+        }
+        for what, (text, phrase) in refused.items():
+            rc, out, _ = self.run_cli(self.write("x.log", text))
+            self.assertEqual(rc, 2, (what, out))
+            self.assertIn(phrase, out, what)
+        a = self.write("a.log", bench_text(figures))
+        b2 = self.write("b.log", bench_text(figures, card=None).replace("drv=1.8.0", "drv=1.7.0"))
+        rc, out, _ = self.run_cli(a, b2)
+        self.assertEqual(rc, 2)
+        self.assertIn("one table states one driver", out)
+        rc, out, _ = self.run_cli(a, self.write("a2.log", bench_text(figures)))
+        self.assertEqual(rc, 2)
+        self.assertIn("one figure has one transcript", out)
+
+    def test_scores_are_shares_of_the_best_card_at_the_same_clock(self):
+        best = [1000, 500, 2000, 2000, 1000, 500]
+        half = [500, 250, 1000, 1000, 500, 250]
+        other = {"psn": "$00000F14", "pnm": "ASTC", "mid": "$12"}
+        rc, out, err = self.run_cli(self.write("best.log", bench_text(best)),
+                                    self.write("half.log", bench_text(half, card=other)))
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("| `$AD_USD00_2.0_35841E2E_202507` | 350 | **100** |", out)
+        self.assertIn("| `$12_ASTC_2.0_00000F14_202507` | 350 | **50** |", out)
+        # the weights add to 100, so one column at half costs exactly its weight's half
+        mixed = list(best)
+        mixed[0] = 500                                          # File Rd, weight 25
+        rc, out, _ = self.run_cli(self.write("best.log", bench_text(best)), self.write("mixed.log", bench_text(mixed, card=other)))
+        self.assertIn("| `$12_ASTC_2.0_00000F14_202507` | 350 | **88** |", out)   # 100 - 12.5, half up
+        self.assertEqual(sum(w for _, _, _, w in CG.PERF_COLUMNS), 100)
+
+    def test_the_fixture_lines_are_the_benchmarks_own_shape(self):
+        # the keys of each fixture line, in order, are the keys of the benchmark's format strings, in order
+        with open(BENCH_SRC, encoding="latin-1") as handle:
+            src = handle.read()
+        card_fmt = "".join(re.findall(r'@"(CATALOG-CARD: [^"]*)"', src) + re.findall(r'@"( psn=[^"]*)"', src))
+        row_fmt = "".join(re.findall(r'@"(CATALOG-ROW: [^"]*)"', src) + re.findall(r'@"( max_us=[^"]*)"', src) +
+                          re.findall(r'@"( crc_val=[^"]*)"', src) + re.findall(r'@"( arm=[^"]*)"', src))
+        keys = lambda text: re.findall(r"([\w-]+)=", text)
+        self.assertTrue(keys(card_fmt) and keys(row_fmt))
+        self.assertEqual(keys(bench_card()), keys(card_fmt))
+        self.assertEqual(keys(bench_row("raw_read", 512, 1245)), keys(row_fmt))
+        self.assertIn("CATALOG-ROWS-WITHHELD", src)               # the benchmark's own refusal, which the generator reads
+
+
+# --- candidate isp_rt_cards.spin2 rows ----------------------------------------------------------------
+
+CARDS_TABLE = os.path.join(ROOT, "src", "regression-tests", "isp_rt_cards.spin2")
+NEW_PSN = "00000F99"
+
+
+def cid_with_psn(psn_hex, base=None):
+    """The violet card's CID with another serial number and its own CRC-7 recomputed: a CID that is valid and not in the table."""
+    raw = CG.reg_bytes(base or VIOLET["CID"])
+    raw[9:13] = list(int(psn_hex, 16).to_bytes(4, "big"))
+    raw[15] = (CG.crc7(raw[:15]) << 1) | 1
+    return " ".join("$%02X" % x for x in raw)
+
+
+def new_card_census(psn=NEW_PSN, **kw):
+    """census_text() for a card that is not in the table: a census of card_census's own shape (the REG-, CATALOG-CARD and
+    CATALOG-ROW lines test_catalog_generate's census_text mirrors from SD_card_census.spin2) with another CID."""
+    return census_text(psn="$" + psn, **kw).replace(VIOLET["CID"], cid_with_psn(psn))
+
+
+class CardsRows(unittest.TestCase):
+    """cards-rows: a census transcript becomes a candidate isp_rt_cards.spin2 row, or nothing is written."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="catrows_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.out = os.path.join(self.tmp, "rows.txt")
+        self.expect = os.path.join(self.tmp, "expect.json")
+        with open(self.expect, "w") as handle:
+            json.dump({"cards": {NEW_PSN: {"name": "fixture", "flags": {}}, "00000F98": {"name": "fx", "flags": {"never_format": True}},
+                                 "00000F14": {"name": "violet", "flags": {}}}}, handle)
+        with open(CARDS_TABLE, "rb") as handle:
+            self.table_before = handle.read()
+
+    def write(self, name, text):
+        path = os.path.join(self.tmp, name)
+        with open(path, "w") as handle:
+            handle.write(text)
+        return path
+
+    def run_rows(self, *paths, **kw):
+        proc = subprocess.run([sys.executable, "-I", os.path.join(HERE, "catalog_generate.py"), "cards-rows", "--out", self.out,
+                               "--expect", self.expect, "--table", kw.get("table", CARDS_TABLE)] + list(paths),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        return proc.returncode, proc.stdout, proc.stderr
+
+    def refused(self, *paths, **kw):
+        rc, out, err = self.run_rows(*paths, **kw)
+        self.assertEqual(rc, 2, (out, err))
+        self.assertTrue(out.startswith("catalog_generate: CardRowsRefused: "), out)
+        self.assertEqual(out.strip(), err.strip())
+        self.assertFalse(os.path.exists(self.out), "a refused run wrote a file")
+        return out
+
+    def tearDown(self):
+        with open(CARDS_TABLE, "rb") as handle:
+            self.assertEqual(handle.read(), self.table_before, "cards-rows touched the table")
+
+    def test_a_census_becomes_a_candidate_row_with_its_sources(self):
+        log = self.write("census.log", new_card_census())
+        rc, out, err = self.run_rows(log)
+        self.assertEqual(rc, 0, (out, err))
+        text = open(self.out).read()
+        self.assertIn("BYTE    $12, $34, $56, $41, $53, $54, $43, $00, $00, $00, $0F, $99", text)
+        self.assertIn("BYTE    EXPECT_YES, DATA_CRC_REAL, EXPECT_NO, EXPECT_YES, CLASS_SDXC, MAY_FORMAT", text)
+        self.assertIn("CARD-ID $12_ASTC_2.0_00000F99_202306", text)
+        self.assertIn("CARD_COUNT to 5", text)
+        # every value cites its line: the line numbers are those of the transcript
+        lines = open(log).read().splitlines()
+        cap = [n for n, l in enumerate(lines, 1) if "op=capability" in l][0]
+        cid = [n for n, l in enumerate(lines, 1) if "REG-CID" in l][0]
+        self.assertIn("census.log:%d REG-CID" % cid, text)
+        self.assertIn("census.log:%d capability caps=$08, $08 set" % cap, text)
+        self.assertIn("census.log:%d capability warnings=$00" % cap, text)
+        self.assertIn("never format", text)
+        self.assertNotIn("UNKNOWN: ", out)
+
+    def test_a_value_the_census_does_not_state_is_unknown_and_said_so(self):
+        text = new_card_census()
+        text = "\n".join(l for l in text.splitlines() if "op=capability" not in l and "REG-OCR" not in l and "REG-CSD" not in l) + "\n"
+        rc, out, err = self.run_rows(self.write("c.log", text))
+        self.assertEqual(rc, 0, (out, err))
+        self.assertIn("BYTE    EXPECT_UNKNOWN, EXPECT_UNKNOWN, EXPECT_UNKNOWN, EXPECT_UNKNOWN, CLASS_UNKNOWN, MAY_FORMAT", open(self.out).read())
+        for column in ("command CRC", "data CRC", "CMD23", "high speed", "class"):
+            self.assertIn("UNKNOWN: PSN %s %s:" % (NEW_PSN, column), out)
+
+    def test_a_card_the_expectation_table_does_not_know_is_held_from_formatting(self):
+        rc, out, err = self.run_rows(self.write("c.log", new_card_census(psn="00000F97")))
+        self.assertEqual(rc, 0, (out, err))
+        self.assertIn("CLASS_SDXC, NEVER_FORMAT", open(self.out).read())
+        self.assertIn("UNKNOWN: PSN 00000F97 never format", out)
+
+    def test_a_dummy_crc_card_and_a_declining_card_are_read_from_their_rows(self):
+        rc, out, err = self.run_rows(self.write("c.log", new_card_census(hs_ok=0, hs_err=0, active=0, warnings=4, caps=10)))
+        self.assertEqual(rc, 0, (out, err))
+        # caps $0A: command CRC yes, CMD23 yes; warnings $04: dummy data CRC; the card declined high speed
+        self.assertIn("BYTE    EXPECT_YES, DATA_CRC_DUMMY, EXPECT_YES, EXPECT_NO, CLASS_SDXC, MAY_FORMAT", open(self.out).read())
+
+    def test_a_failed_negotiation_is_unknown_not_no(self):
+        rc, out, err = self.run_rows(self.write("c.log", new_card_census(hs_ok=0, hs_err=-7, active=0, trace="verify_failed")))
+        self.assertEqual(rc, 0, (out, err))
+        self.assertIn("EXPECT_NO, EXPECT_UNKNOWN, CLASS_SDXC", open(self.out).read())
+        self.assertIn("UNKNOWN: PSN %s high speed" % NEW_PSN, out)
+
+    def test_refuses_a_transcript_with_no_cid(self):
+        text = "\n".join(l for l in new_card_census().splitlines() if "REG-CID" not in l) + "\n"
+        self.assertIn("no REG-CID", self.refused(self.write("nocid.log", text)))
+
+    def test_refuses_an_empty_and_a_cid_less_identify(self):
+        self.assertIn("no REG-CID", self.refused(self.write("empty.log", "")))
+        self.assertIn("no REG-CID", self.refused(self.write("ident.log", identify_text())))
+
+    def test_refuses_two_different_cids_in_one_transcript(self):
+        text = new_card_census()
+        other = cid_with_psn("00000F98")
+        text = text.replace("REG-OCR:", "REG-CID: %s\n[2026-11-20T10:00:00.000] Cog0  REG-OCR:" % other, 1)
+        out = self.refused(self.write("two.log", text))
+        self.assertIn("two different CIDs", out)
+
+    def test_refuses_a_cid_the_catalog_card_line_contradicts(self):
+        text = census_text(psn="$00000F98").replace(VIOLET["CID"], cid_with_psn("00000F99"))
+        self.assertIn("two cards", self.refused(self.write("mix.log", text)))
+
+    def test_refuses_malformed_fields(self):
+        base = new_card_census()
+        cid = cid_with_psn(NEW_PSN)
+        bad_cid = base.replace(cid, cid.replace("$41", "$4", 1))
+        self.assertIn("malformed byte", self.refused(self.write("a.log", bad_cid)))
+        short = base.replace(cid, " ".join(cid.split()[:15]))
+        self.assertIn("15 bytes", self.refused(self.write("b.log", short)))
+        flipped = base.replace(cid, cid.replace("$41", "$42", 1))
+        self.assertIn("CRC-7", self.refused(self.write("c.log", flipped)))
+        self.assertIn("is not a decimal number", self.refused(self.write("d.log", base.replace("warnings=0", "warnings=zz"))))
+        self.assertIn("outside 0..255", self.refused(self.write("e.log", base.replace("caps=8", "caps=300"))))
+        self.assertIn("malformed byte", self.refused(self.write("f.log", base.replace("REG-OCR: $C0", "REG-OCR: $CQ"))))
+        self.assertIn("*-TRUNCATED", self.refused(self.write("g.log", base + "CENSUS-TRUNCATED: x\n")))
+        self.assertIn("instrument reports", self.refused(self.write("h.log", new_card_census(instrument="instrument BROKEN: x"))))
+        garbled = base.replace("hs_ok=1", "hs_ok=x")
+        self.assertIn("not a decimal number", self.refused(self.write("i.log", garbled)))
+
+    def test_refuses_two_transcripts_of_one_card_that_disagree(self):
+        a = self.write("a.log", new_card_census())
+        b = self.write("b.log", new_card_census(warnings=4))
+        out = self.refused(a, b)
+        self.assertIn("different rows", out)
+        self.assertIn("data CRC", out)
+
+    def test_one_bad_transcript_among_good_ones_writes_nothing(self):
+        good = self.write("good.log", new_card_census())
+        bad = self.write("bad.log", "\n".join(l for l in new_card_census("00000F98").splitlines() if "REG-CID" not in l) + "\n")
+        self.refused(good, bad)
+
+    def test_two_cards_make_two_rows(self):
+        a = self.write("a.log", new_card_census())
+        b = self.write("b.log", new_card_census("00000F98"))
+        rc, out, err = self.run_rows(a, b)
+        self.assertEqual(rc, 0, (out, err))
+        text = open(self.out).read()
+        self.assertEqual(text.count("                BYTE    $12"), 2)
+        self.assertIn("set CARD_COUNT to 6", text)
+        self.assertIn("CLASS_SDXC, NEVER_FORMAT", text)             # 00000F98 carries the never-format flag in the fixture table
+
+    def table_with(self, answers_line):
+        """A scratch copy of the real table whose first record carries answers_line."""
+        text = open(CARDS_TABLE).read()
+        old = "                BYTE    EXPECT_YES, DATA_CRC_REAL, EXPECT_NO, EXPECT_YES, CLASS_SDXC, MAY_FORMAT\n"
+        self.assertIn(old, text)
+        path = os.path.join(self.tmp, "table.spin2")
+        with open(path, "w") as handle:
+            handle.write(text.replace(old, "                BYTE    " + answers_line + "\n", 1))
+        return path
+
+    def test_a_cid_already_in_the_table_with_the_same_values_writes_nothing(self):
+        # the first table entry is the violet card: its census, with the values the table holds, is identical
+        rc, out, err = self.run_rows(self.write("v.log", census_text()))
+        self.assertEqual(rc, 0, (out, err))
+        self.assertIn("KEPT: PSN 00000F14", out)
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_a_cid_already_in_the_table_with_different_values_is_refused_with_the_difference(self):
+        out = self.refused(self.write("v.log", census_text(hs_ok=0, hs_err=0, active=0, warnings=4, caps=10)))
+        self.assertIn("already in isp_rt_cards.spin2 with different values", out)
+        self.assertIn("data CRC: table DATA_CRC_REAL", out)
+        self.assertIn("census DATA_CRC_DUMMY", out)
+        self.assertIn("CMD23: table EXPECT_NO", out)
+        self.assertIn("high speed: table EXPECT_YES", out)
+        self.assertIn("isp_rt_cards.spin2:", out)
+
+    def test_the_difference_is_found_in_a_scratch_table_too(self):
+        table = self.table_with("EXPECT_YES, DATA_CRC_DUMMY, EXPECT_NO, EXPECT_YES, CLASS_SDXC, MAY_FORMAT")
+        out = self.refused(self.write("v.log", census_text()), table=table)
+        self.assertIn("data CRC: table DATA_CRC_DUMMY", out)
+
+    def test_a_malformed_table_is_refused(self):
+        path = os.path.join(self.tmp, "t.spin2")
+        with open(path, "w") as handle:
+            handle.write("DAT { the table }\n  cardTable BYTE $12, $34\nDAT { names }\n")
+        self.assertIn("12 $hh bytes", self.refused(self.write("c.log", new_card_census()), table=path))
+
+
 def emit_fixtures(directory):
     """The transcripts test_catalog_pass.sh feeds its stub run_test.sh, one file each."""
     os.makedirs(directory, exist_ok=True)
@@ -965,5 +1413,8 @@ def emit_fixtures(directory):
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "emit-fixtures":
         emit_fixtures(sys.argv[2])
+    elif len(sys.argv) == 3 and sys.argv[1] == "emit-census-sample":
+        with open(sys.argv[2], "w") as sample:
+            sample.write(new_card_census())
     else:
         unittest.main(verbosity=1)

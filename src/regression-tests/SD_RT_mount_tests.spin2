@@ -12,12 +12,21 @@
 '' =================================================================================================
 
 CON
-     ' Clock arms (the default is 320 MHz, the documented maximum; build with -D SYSCLK_300 for
-     ' the other clock). Both stay above the driver's pre-edge threshold, so MISO is sampled on
-     ' the same edge. At 300 MHz the half-period is 6 and SPI is 25 MHz; at 320 MHz it is 7 and
-     ' SPI is 22.857 MHz.
-#ifdef SYSCLK_300
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
      _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
 #else
      _CLKFREQ        = 320_000_000
 #endif
@@ -171,10 +180,10 @@ CON
      SD_MISO = 18
      SD_SCK  = 21
 #else
-     SD_CS   = 60
-     SD_MOSI = 59
-     SD_MISO = 58
-     SD_SCK  = 61
+     SD_CS   = mon.SD_CS
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
 #endif
 
      ' The pin group the refused-pin probes name, P32-P39, with either socket: no socket uses it
@@ -209,20 +218,27 @@ CON
 #define SD_INCLUDE_STACK_CHECK
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #else
+#ifndef RT_USER_BUILD
 #define SD_INCLUDE_STACK_CHECK
+#endif
+#ifndef RT_FLAGS_FROM_BUILD
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_DEBUG
 #pragma exportdef SD_INCLUDE_HEALTH
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_SPEED
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
+#endif
+#ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
 #endif
 
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
     cards : "isp_rt_cards"                      ' what each catalog card is known to support, by CID
+    map   : "isp_rt_filemap"                    ' the raw-read oracle: keeps and restores FAT[1]; declares the driver with the same overrides, so one image
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
 
 DAT
@@ -248,7 +264,7 @@ ceilingMbrSaved BYTE    0[512]                          ' cluster-ceiling cases:
 ceilingMbrSaved_guard BYTE 0[16]
 ceilingVbrSaved BYTE    0[512]                          ' cluster-ceiling cases: the boot sector as found
 ceilingVbrSaved_guard BYTE 0[16]
-fat1SectorBuf   BYTE    0[512]                          ' FAT[1] save and restore: a FAT's first sector
+fat1SectorBuf   BYTE    0[512]                          ' FAT[1] read and plant: a FAT's first sector
 fat1SectorBuf_guard BYTE 0[16]
 fsiSaveBuffer   BYTE    0[512]                          ' backup-boot cases: the FSInfo sector as found
 fsiSaveBuffer_guard BYTE 0[16]
@@ -274,15 +290,12 @@ rawFreeSectors  LONG    0
 bRawFreeKnown   LONG    FALSE
 pLabelSource    LONG    0                               ' where expectedLabel came from, as text; 0 when it could not be read
 
-' FAT[1] as the suite found it, in both FATs, where those FATs start, and where the FSInfo sector
+' FAT[1] as the suite found it, in both FATs (kept by map.saveFat1()), and where the FSInfo sector
 ' is. The groups that write raw while mounted, and those that plant FAT[1] or FSInfo, change what
 ' the card holds there; the suite writes the found values back after its last unmount, so the
 ' card is handed on as it was handed in.
-fat1Found       LONG    0[2]
-fatSecFound     LONG    0
-secPerFatFound  LONG    0
 fsiSecFound     LONG    0
-bFat1Found      LONG    FALSE
+bFat1Found      LONG    FALSE                           ' FAT[1] of both FATs and the FSInfo sector were read
 
 vbrOnlyLabel    BYTE    "VBRONLYLABL"                   ' written to the boot sector's label field only, so a label read from there is told apart from the root's
 
@@ -310,7 +323,7 @@ CON { suite declaration }
   ' check added to or removed from one of those tests, changes the run's count and fails the
   ' run until the number here is counted again from a transcript of a run on a card that runs
   ' everything.
-  EXPECT_TESTS         = 84
+  EXPECT_TESTS         = 86
   EXPECT_FIXED_CHECKS  = 219
 
 DAT { suite declaration }
@@ -379,7 +392,11 @@ PUB go() | suiteCog
 #endif
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
@@ -404,7 +421,7 @@ PRI runSuiteBody() | status, bWorkerRuns
     runTests()
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
-    restoreFat1()
+    restoreFound()
     utils.startTest(@"unmount() and stop() return what the driver documents")
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
@@ -581,7 +598,7 @@ PRI runTests() | result, pLabel, freeSpace, handle, vbrSec, sckIn, sckZ, misoZ, 
       utils.noteValue(@"  DIAG: rxTimeouts after raw read=%u", sd.getRxTimeoutCount())
       utils.noteValue(@"  DIAG: error() after raw read=%d", sd.error())
 
-    utils.requireSetup(saveFat1(), @"SETUP: FAT[1] of both FATs and the FSInfo sector read raw as the suite found them")
+    utils.requireSetup(saveFound(), @"SETUP: FAT[1] of both FATs and the FSInfo sector read raw as the suite found them")
 
 #ifdef COGMAP_NEG
     cogMapNegative()
@@ -919,7 +936,7 @@ PRI structuralCorruptionCases(vbrSec) | result, fsiSec, pLabel, bFsiSaved, bClea
     ' pointer (scored above) does NOT establish that the driver accepted it.
     ' So plant a known-good FSInfo here and stop depending on how the card under
     ' test happens to have been formatted, and plant FAT[1] clean in both FATs so the
-    ' mount trusts the count (restoreFat1() puts FAT[1] back at the end of the suite).
+    ' mount trusts the count (restoreFound() puts FAT[1] back at the end of the suite).
     ' The card's original sector is saved
     ' first, and written back at the end of the test only if that save succeeded.
     bClean := false
@@ -1070,74 +1087,70 @@ PRI rawModeGroup() | result, handle, bCounted, rawFree, pSource, freeAfter
     result := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.evaluateSingleValue(result, @"initCardOnly() while mounted", sd.E_NOT_MOUNTED)
 
+    vbrWhileMounted()
+
 #ifdef STACK_NEG
     stackOverflowNegative()
 #endif
 
-PRI saveFat1() : bSaved | copyIdx, vbrSec
-' Keep FAT[1] from both FATs and the whole FSInfo sector, read raw, and where the FATs and the
-' FSInfo sector are, taken from the boot sector the MBR's first partition names, for
-' restoreFat1(). Leaves bFat1Found FALSE if any read fails or the geometry is not usable, and
-' nothing is restored.
-'
-' @returns bSaved - TRUE when every value restoreFat1() writes back was read
-' @local copyIdx - 0 for FAT1, 1 for FAT2
-' @local vbrSec - The boot sector's LBA, from the MBR
+DAT { the boot sector read two ways while mounted }
 
-    bFat1Found := FALSE
-    utils.initGuard(@fat1SectorBuf_guard)
+    vbrMbrBuf       BYTE    0[512]
+    vbrRawBuf       BYTE    0[512]
+    vbrCallBuf      BYTE    0[512]
+
+PRI vbrWhileMounted() | status, vbrSector
+' readVBRRaw() while mounted succeeds and returns the boot sector the MBR's first partition names:
+' the same 512 bytes readSectorRaw() reads at that sector.
+'
+' @local status - A read's status
+' @local vbrSector - The sector the MBR names
+
+    vbrSector := -1
+    if sd.readSectorRaw(0, @vbrMbrBuf) == sd.SUCCESS
+        vbrSector := utils.rd32(@vbrMbrBuf, sd.MBR_PART_LBA_OFFSET)
+    if vbrSector <> -1
+        sd.readSectorRaw(vbrSector, @vbrRawBuf)
+    utils.startTest(@"readVBRRaw() succeeds")
+    bytefill(@vbrCallBuf, 0, 512)
+    status := sd.readVBRRaw(@vbrCallBuf)
+    utils.evaluateSingleValue(status, @"readVBRRaw()", sd.SUCCESS)
+    utils.startTest(@"readVBRRaw() matches readSectorRaw VBR")
+    utils.evaluateBufferMatch(@vbrRawBuf, @vbrCallBuf, 512, @"VBR data matches")
+
+PRI saveFound() : bSaved
+' Keep FAT[1] from both FATs, through map.saveFat1(), and the whole FSInfo sector, read raw from
+' the sector the boot sector names. Leaves bFat1Found FALSE if any read fails or the geometry is
+' not usable, and nothing is restored.
+'
+' @returns bSaved - TRUE when every value restoreFound() writes back was read
+
+    bFat1Found := map.saveFat1()
     utils.initGuard(@fsiFoundBuf_guard)
-    if sd.readSectorRaw(0, @fat1SectorBuf) == sd.SUCCESS
-        vbrSec := utils.rd32(@fat1SectorBuf, MBR_START_LBA)
-        if sd.readSectorRaw(vbrSec, @fat1SectorBuf) == sd.SUCCESS
-            fatSecFound := vbrSec + utils.rd16(@fat1SectorBuf, BPB_RESERVED_OFFSET)
-            secPerFatFound := utils.rd32(@fat1SectorBuf, BPB_SEC_PER_FAT32_OFFSET)
-            fsiSecFound := vbrSec + utils.rd16(@fat1SectorBuf, BPB_FSINFO_OFFSET)
-            bFat1Found := fatSecFound <> vbrSec AND secPerFatFound <> 0 AND fsiSecFound <> vbrSec AND fsiSecFound +< fatSecFound
+    fsiSecFound := map.fat1FsInfoSector()
     if bFat1Found
-        repeat copyIdx from 0 to 1
-            if sd.readSectorRaw(fatSecFound + copyIdx * secPerFatFound, @fat1SectorBuf) == sd.SUCCESS
-                fat1Found[copyIdx] := LONG[@fat1SectorBuf + sd.FAT1_CELL_OFFSET]
-            else
-                bFat1Found := FALSE
+        bFat1Found := fsiSecFound <> map.fat1BootSector() AND fsiSecFound +< map.fat1SavedSector(0)
     if bFat1Found
         bFat1Found := sd.readSectorRaw(fsiSecFound, @fsiFoundBuf) == sd.SUCCESS
-    utils.checkGuard(@fat1SectorBuf_guard, @"fat1SectorBuf guard")
     utils.checkGuard(@fsiFoundBuf_guard, @"fsiFoundBuf guard")
-    utils.noteValues5(@"   as found: FAT1 at %u FAT[1] %x, FAT2 FAT[1] %x, FSInfo at %u; read %d", fatSecFound, fat1Found[0], fat1Found[1], fsiSecFound, bFat1Found)
+    utils.noteValues5(@"   as found: FAT1 at %u FAT[1] %x, FAT2 FAT[1] %x, FSInfo at %u; read %d", map.fat1SavedSector(0), map.fat1SavedCell(0), map.fat1SavedCell(1), fsiSecFound, bFat1Found)
     bSaved := bFat1Found
 
-PRI restoreFat1() | copyIdx, cell, bRead, bOk
-' Write FAT[1] back in both FATs as saveFat1() found it, by raw read-modify-write of each
-' FAT's first sector, and the FSInfo sector byte for byte, then read each back. Runs after the
-' last unmount, in raw mode, so no later driver write of either follows it. Cleanup, so a
-' restore that does not read back as found is one named failure and a good one scores
-' nothing. Nothing is written when saveFat1() could not read what it keeps (that setup failure
-' is already scored).
+PRI restoreFound() | bOk
+' Write FAT[1] back in both FATs as saveFound() found it, through map.restoreFat1(), and the
+' FSInfo sector byte for byte, then read each back. Runs after the last unmount, in raw mode, so
+' no later driver write of either follows it. Cleanup, so a restore that does not read back as
+' found is one named failure and a good one scores nothing. Nothing is written when saveFound()
+' could not read what it keeps (that setup failure is already scored).
 '
-' @local copyIdx - 0 for FAT1, 1 for FAT2
-' @local cell - FAT[1] as read back
-' @local bRead - The read-back of FAT[1] succeeded
 ' @local bOk - Every write landed and every read-back matched what was found
 
     ifnot bFat1Found
         return
-    utils.initGuard(@fat1SectorBuf_guard)
     bOk := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
     if bOk
-        repeat copyIdx from 0 to 1
-            cell := 0
-            bRead := false
-            if sd.readSectorRaw(fatSecFound + copyIdx * secPerFatFound, @fat1SectorBuf) == sd.SUCCESS
-                if LONG[@fat1SectorBuf + sd.FAT1_CELL_OFFSET] <> fat1Found[copyIdx]
-                    LONG[@fat1SectorBuf + sd.FAT1_CELL_OFFSET] := fat1Found[copyIdx]
-                    sd.writeSectorRaw(fatSecFound + copyIdx * secPerFatFound, @fat1SectorBuf)   ' judged by the read-back below
-                bRead := sd.readSectorRaw(fatSecFound + copyIdx * secPerFatFound, @fat1SectorBuf) == sd.SUCCESS
-                cell := LONG[@fat1SectorBuf + sd.FAT1_CELL_OFFSET]
-            utils.noteValues4(@"   restore: FAT%u FAT[1] reads %x (read %d), as found %x", copyIdx + 1, cell, bRead, fat1Found[copyIdx])
-            bOk := bOk AND bRead AND cell == fat1Found[copyIdx]
+        bOk := map.restoreFat1()
         bOk := restoreSector(fsiSecFound, @fsiFoundBuf) AND bOk
-    utils.checkGuard(@fat1SectorBuf_guard, @"fat1SectorBuf guard")
     utils.requireSetup(bOk, @"CLEANUP: FAT[1] of both FATs and the FSInfo sector restored as the suite found them, and read back")
 
 PRI probeRefused(status, expected) : result
@@ -1218,7 +1231,7 @@ PRI clusterGeometryMatchesBpb() | vbrSec, bRead, rawSpc, rawBps
     utils.showSubTestResults()
 
 PRI readFat1Cells() : cell1, cell2, bRead
-' FAT[1] of both FATs, read raw from the FAT positions saveFat1() found.
+' FAT[1] of both FATs, read raw from the FAT positions map.saveFat1() found.
 '
 ' @returns cell1 - FAT[1] of FAT1
 ' @returns cell2 - FAT[1] of FAT2
@@ -1227,9 +1240,9 @@ PRI readFat1Cells() : cell1, cell2, bRead
     utils.initGuard(@fat1SectorBuf_guard)
     cell1 := 0
     cell2 := 0
-    bRead := sd.readSectorRaw(fatSecFound, @fat1SectorBuf) == sd.SUCCESS
+    bRead := sd.readSectorRaw(map.fat1SavedSector(0), @fat1SectorBuf) == sd.SUCCESS
     cell1 := LONG[@fat1SectorBuf + sd.FAT1_CELL_OFFSET]
-    bRead := sd.readSectorRaw(fatSecFound + secPerFatFound, @fat1SectorBuf) == sd.SUCCESS AND bRead
+    bRead := sd.readSectorRaw(map.fat1SavedSector(1), @fat1SectorBuf) == sd.SUCCESS AND bRead
     cell2 := LONG[@fat1SectorBuf + sd.FAT1_CELL_OFFSET]
     utils.checkGuard(@fat1SectorBuf_guard, @"fat1SectorBuf guard")
 
@@ -1246,9 +1259,9 @@ PRI plantFat1(cellValue) : bLanded | copyIdx, cell1, cell2, bRead
 
     utils.initGuard(@fat1SectorBuf_guard)
     repeat copyIdx from 0 to 1
-        if sd.readSectorRaw(fatSecFound + copyIdx * secPerFatFound, @fat1SectorBuf) == sd.SUCCESS
+        if sd.readSectorRaw(map.fat1SavedSector(copyIdx), @fat1SectorBuf) == sd.SUCCESS
             LONG[@fat1SectorBuf + sd.FAT1_CELL_OFFSET] := cellValue
-            sd.writeSectorRaw(fatSecFound + copyIdx * secPerFatFound, @fat1SectorBuf)      ' judged by the read-back below
+            sd.writeSectorRaw(map.fat1SavedSector(copyIdx), @fat1SectorBuf)     ' judged by the read-back below
     utils.checkGuard(@fat1SectorBuf_guard, @"fat1SectorBuf guard")
     cell1, cell2, bRead := readFat1Cells()
     bLanded := bRead AND cell1 == cellValue AND cell2 == cellValue
@@ -1259,7 +1272,7 @@ PRI volumeStateGroup()
 ' session that only reads leaves FAT[1] as it found it, and that a write marks the volume in
 ' use until unmount() marks it clean. Each case plants FAT[1] raw, so the expectation comes from
 ' the card's bytes. Entered in RAW mode; left in RAW mode. FAT[1] is put back as found by
-' restoreFat1() after the last unmount.
+' restoreFound() after the last unmount.
 
     utils.startTestGroup(@"Volume State In FAT[1]")
     ifnot utils.requireSetup(bFat1Found, @"SETUP: the FAT positions were read for the volume-state cases")
@@ -1353,7 +1366,7 @@ PRI negativeCountLeavesVolumeClean() | status, scratchLba, bPlanted, readStatus,
 ' count to the worker returns E_IO_ERROR instead, records it as a disk error of the session, and
 ' its unmount writes FAT[1] with the hard-error bit at 0 -- the cell then reads $0BFF_FFFF and the
 ' next mount reports VF_DISK_ERROR. The FAT positions and FAT[1] as found were read before
-' anything was written (saveFat1()). Cleanup: restoreFat1() writes FAT[1] back as found.
+' anything was written (saveFound()). Cleanup: restoreFound() writes FAT[1] back as found.
 ' Entered in RAW mode; left in RAW mode.
 '
 ' @local status - Most recent setup or cleanup return
@@ -1420,7 +1433,7 @@ PRI negativeCountLeavesVolumeClean() | status, scratchLba, bPlanted, readStatus,
     utils.evaluateSubValueHex(flagsNext, @"volumeFlagsAtMount() at the next mount (-1: that mount failed)", VOL_FLAGS_NONE)
     utils.showSubTestResults()
 
-    restoreFat1()
+    restoreFound()
 
 PRI stopReturnsFinalUnmount() | status, bStaged, errCount, stopStatus, stopErr
 ' One test, on stop()'s clause that it returns the status of its final unmount.
@@ -1433,8 +1446,8 @@ PRI stopReturnsFinalUnmount() | status, bStaged, errCount, stopStatus, stopErr
 ' and the unmount writes FSInfo only when one of the two changed. The unmount's FAT[1] write is
 ' not the refused one: the driver sets the test hooks' transfer arming aside while it writes
 ' FAT[1] for itself. Cleanup, on every path once FAT[1] and the FSInfo sector were read as found
-' (saveFat1()): a mount or a write that failed may already have marked FAT[1], so the session is
-' ended and restoreFat1() puts them back, initializing the card raw on a fresh worker. The hook
+' (saveFound()): a mount or a write that failed may already have marked FAT[1], so the session is
+' ended and restoreFound() puts them back, initializing the card raw on a fresh worker. The hook
 ' is cleared before the suite's own closing stop(), which then has no volume to unmount.
 ' Entered in RAW mode; left in RAW mode.
 '
@@ -1471,7 +1484,7 @@ PRI stopReturnsFinalUnmount() | status, bStaged, errCount, stopStatus, stopErr
     ' session is ended first. After the test's stop() there is no worker, and this unmount has
     ' nothing to end.
     sd.unmount()
-    restoreFat1()
+    restoreFound()
 
 PRI fsCallRefusedAfterRawUnmount() | status, unmountStatus, armErr, openStatus, openErr
 ' One test, on openFileRead()'s clause that with no volume mounted it returns E_NOT_MOUNTED and
@@ -1557,6 +1570,18 @@ PRI highSpeedAtMount() | status, cardIdx, hsExpect, setStatus, unmountStatus, bH
 
     ' HS_AUTO, the default, attempts nothing at mount. A driver that negotiated under HS_AUTO
     ' leaves isHighSpeedActive() TRUE here, and the card's TRAN_SPEED at $5A.
+#ifdef SD_TEST_HS_ALWAYS
+    ' The SD_TEST_HS_ALWAYS build starts every mount in HS_ALWAYS, so this mount negotiates: the mode is entered
+    ' exactly when the card table says the card switches, and a card it does not hold, or says does not switch,
+    ' stays at the default clock.
+    utils.startTest(@"mount() in the SD_TEST_HS_ALWAYS build starts in HS_ALWAYS and enters high speed exactly when the card table says the card switches")
+    utils.setCheckCountPerTest(5)
+    utils.evaluateSubValue(sd.highSpeedNegotiation(), @"highSpeedNegotiation() before any setting", sd.HS_ALWAYS)
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(status, @"mount()", sd.SUCCESS)
+    utils.evaluateSubBool(sd.isHighSpeedActive(), @"isHighSpeedActive() after the mount (TRUE only on a card the table says switches)", hsExpect == cards.EXPECT_YES)
+    utils.evaluateSubValueHex(readTranSpeed(), @"the card's CSD TRAN_SPEED after the mount, read raw (high speed on a card the table says switches, else default; -1 = CSD unread)", (hsExpect == cards.EXPECT_YES) ? TRAN_SPEED_HIGH : TRAN_SPEED_DEFAULT)
+#else
     utils.startTest(@"mount() under HS_AUTO enters no high-speed mode")
     utils.setCheckCountPerTest(5)
     utils.evaluateSubValue(sd.highSpeedNegotiation(), @"highSpeedNegotiation() before any setting", sd.HS_AUTO)
@@ -1564,6 +1589,7 @@ PRI highSpeedAtMount() | status, cardIdx, hsExpect, setStatus, unmountStatus, bH
     utils.evaluateSubValue(status, @"mount()", sd.SUCCESS)
     utils.evaluateSubBool(sd.isHighSpeedActive(), @"isHighSpeedActive() after the mount", false)
     utils.evaluateSubValueHex(readTranSpeed(), @"the card's CSD TRAN_SPEED after the mount, read raw (default speed; -1 = CSD unread)", TRAN_SPEED_DEFAULT)
+#endif
     utils.evaluateSubValue(sd.unmount(), @"unmount()", sd.SUCCESS)
     utils.showSubTestResults()
 
@@ -1590,7 +1616,11 @@ PRI highSpeedAtMount() | status, cardIdx, hsExpect, setStatus, unmountStatus, bH
     utils.evaluateSubValue(status, @"mount() under HS_ALWAYS", sd.SUCCESS)
     utils.evaluateSubValue(unmountStatus, @"unmount()", sd.SUCCESS)
     utils.evaluateSubBool(bHsUnmounted, @"isHighSpeedActive() after the unmount", false)
+#ifdef SD_TEST_HS_ALWAYS
+    utils.evaluateSubValue(settingAfter, @"highSpeedNegotiation() after the unmount (the SD_TEST_HS_ALWAYS build's start value)", sd.HS_ALWAYS)
+#else
     utils.evaluateSubValue(settingAfter, @"highSpeedNegotiation() after the unmount", sd.HS_AUTO)
+#endif
     utils.showSubTestResults()
 
     ' On a card the table says switches, the mode is entered: the getter reads TRUE and the card's
@@ -2466,7 +2496,7 @@ PRI fsInfoBackupCase(pTitle, vbrLba, bkValue) | status, reserved, fsiRel, bSetup
 ' range) and the clean FAT[1] make the count trusted, and the cluster taken and given back moves
 ' the hint; without both, nothing would be written anywhere and the sentinels would prove
 ' nothing. The VBR, the FSInfo sector and both sentinel sectors are restored on every path, and
-' FAT[1] is put back by restoreFat1() at the end of the suite.
+' FAT[1] is put back by restoreFound() at the end of the suite.
 '
 ' @param pTitle - Test title
 ' @param vbrLba - The VBR's LBA

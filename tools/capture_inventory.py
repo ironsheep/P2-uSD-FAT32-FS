@@ -360,6 +360,7 @@ ONE_SHOT_ARMS = (
             {"PATTERN_LBA", "WRITE_CAPTURE", "WRITE_STALL"}, (320, 250), [13]),
 )
 ONE_SHOT_BASE = {"EXPORT_CAP", "NEIGHBOUR_56"}
+CLOCK_250_TOKENS = {"SD_TEST_CLK_250", "SYSCLK_250"}
 RE_HS_LINE = re.compile(r"high-speed arm:\s*(ACTIVE|DECLINED)")
 
 
@@ -370,10 +371,12 @@ def oneshot_arm_for(header, hs_state):
         mhz = int(header.get("sysclk", "0")) // 1_000_000
     except ValueError:
         return None, "sysclk %r is not a number" % header.get("sysclk")
+    # The 250 MHz build names its clock symbol in arm=: SD_TEST_CLK_250, the family every program
+    # takes its clock from, or SYSCLK_250, the name the vehicle printed before that family.
     if mhz == 250:
-        if "SYSCLK_250" not in tokens:
-            return None, "sysclk 250 MHz without the SYSCLK_250 token in arm="
-        tokens.discard("SYSCLK_250")
+        if not tokens & CLOCK_250_TOKENS:
+            return None, "sysclk 250 MHz without the SD_TEST_CLK_250 token in arm="
+        tokens -= CLOCK_250_TOKENS
     if not ONE_SHOT_BASE <= tokens:
         return None, "arm=%s lacks EXPORT_CAP and NEIGHBOUR_56" % header.get("arm")
     rest = tokens - ONE_SHOT_BASE - {"CAPTURE"}
@@ -964,7 +967,7 @@ def recapture_list(rows):
         spec = next((r.spec for r in rows if r.kind == "oneshot" and r.sid == g["scenario"]), None)
         if spec is not None and g["arm"] == "one-shot":
             g["build"] = "-D NEIGHBOUR_56 -D EXPORT_CAP %s%s" % (
-                spec.flags, " -D SYSCLK_250" if g["clock_mhz"] == 250 else "")
+                spec.flags, " -D SD_TEST_CLK_250" if g["clock_mhz"] == 250 else "")
     return list(groups.values())
 
 

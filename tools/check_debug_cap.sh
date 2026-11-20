@@ -487,7 +487,7 @@ else
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D WRITE_CAPTURE -D PATTERN_LBA -D WRITE_STALL -D STOP_CMD12" \
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D WRITE_CAPTURE -D PATTERN_LBA -D WRITE_STALL -D STOP_FD" \
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D WRITE_CAPTURE -D PATTERN_LBA -D WRITE_STALL -D INIT_AFTER_STALL" \
-        "-D NEIGHBOUR_56 -D EXPORT_CAP -D WRITE_CAPTURE -D PATTERN_LBA -D WRITE_STALL -D INIT_AFTER_STALL -D SYSCLK_250" \
+        "-D NEIGHBOUR_56 -D EXPORT_CAP -D WRITE_CAPTURE -D PATTERN_LBA -D WRITE_STALL -D INIT_AFTER_STALL -D SD_TEST_CLK_250" \
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D WRITE_CAPTURE -D PATTERN_LBA -D WRITE_STALL -D DEAD_STATE_RECOVERY" \
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D PATTERN_LBA" \
         "-D NEIGHBOUR_56 -D EXPORT_CAP -D PROBE_STAMPED" \
@@ -499,6 +499,10 @@ else
     # The read-only card-status probe: the bench runs it first on a card, so a mute build would
     # look like a dead board.
     check_file diagnostic-tests/SD_card_status_probe.spin2 ""
+    # The pad map and the high-speed integrity suite: each has a mutated known-answer arm the dry run
+    # builds once, and a mute mutated build would read as a card fault, not a broken instrument.
+    check_file diagnostic-tests/SD_pad_map.spin2 "" "-D PADMAP_MUTATE"
+    check_file src/regression-tests/SD_RT_hs_integrity_tests.spin2 "" "-D HSI_MUTATE"
 fi
 
 echo

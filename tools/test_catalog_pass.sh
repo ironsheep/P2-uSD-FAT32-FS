@@ -16,7 +16,8 @@
 # reformat and the run continues; run_test.sh exit 1 and 2 stop the visit; a counterfeit adds the capacity check, its
 # CRC failures are premise-invalid, and step 7 follows a reformat; a hang with an answering card reformats and goes
 # on; a hang with a silent card skips the rest; a silent card at step 1 stops there; a moved md5, a wrong pnut-ts and
-# a dirty tree refuse the visit; the md5 table is written by the runner's own mode.
+# a dirty tree refuse the visit; the md5 table is written by the runner's own mode; --census-only runs the identity
+# confirmation and the census and nothing else, refuses a mismatch first, and follows a census hang with no reformat.
 #
 # Bash 3.2 clean.
 
@@ -274,6 +275,39 @@ expect_eq "md5.tsv has the 11 binaries" "$(grep -c . "$D/md5.tsv")" 12
 # a reformat followed the load arm (always): the second format call is after SD_hs_load_arm
 seq_str="$(tr '\n' ' ' < "$STUB/calls.txt")"
 expect_lacks "happy path: no reformat after a green run except the one the load arm forces" "${seq_str%SD_hs_load_arm*}" "SD_card_census CENSUS_ONESHOT SD_DBG_HSPEED SD_format_card"
+
+# --- --census-only: the identity confirmation, then the census and nothing else ----------------
+reset
+run --census-only '$00000F14'
+expect_eq "census-only exits 0" "$RC" 0
+expect_eq "census-only: the cold identify, then the census, and nothing else ran" "$(calls)" \
+    "SD_card_identify SD_card_census CENSUS_ONESHOT SD_DBG_HSPEED "
+D="$T/logs/catalog/00000F14"
+expect_has "census-only: the identity was confirmed before the census" "$(cat "$D/run.log")" "identity confirmed: \$00000F14"
+expect_eq "census-only: the census passed --expect-md5 with a hash" "$(grep -c -- '^SD_card_census.*--expect-md5 [0-9a-f]\{32\}$' "$STUB/args.txt")" 1
+expect_eq "census-only: steps.tsv has steps 1 and 4 run and every other step skipped" \
+    "$(grep -c '	ran	' "$D/steps.tsv") $(grep -c '	skipped	.*census-only run' "$D/steps.tsv")" "2 10"
+expect_has "census-only: build.txt records the mode" "$(cat "$D/build.txt")" "mode=census-only"
+expect_has "census-only: the run says nothing was written" "$OUTTXT" "nothing was written to the card"
+reset
+queue SD_card_identify "0 ident_other.log"
+run --census-only '$00000F14'
+expect_eq "census-only: a PSN mismatch is refused before the census" "$RC" 20
+expect_eq "census-only: a PSN mismatch runs only the identify" "$(calls)" "SD_card_identify "
+reset
+queue SD_card_census "3 suite_hang.log"
+run --census-only '$00000F14'
+expect_eq "census-only: a census hang does not stop with a wedge" "$RC" 0
+expect_eq "census-only: a census hang is never followed by an identify or a reformat" "$(calls)" \
+    "SD_card_identify SD_card_census CENSUS_ONESHOT SD_DBG_HSPEED "
+expect_has "census-only: the hang is a CANARY" "$(canary 00000F14)" "exit 3"
+reset
+run --dry-run --census-only '$00000F14'
+expect_eq "census-only dry run exits 0" "$RC" 0
+expect_has "census-only dry run plans the census" "$OUTTXT" "4   census"
+expect_has "census-only dry run names what it does not run" "$OUTTXT" "NOT RUN: --census-only"
+expect_lacks "census-only dry run plans no format" "$OUTTXT" "2   format"
+expect_eq "census-only dry run calls nothing" "$(calls)" ""
 
 # --- a red suite triggers a reformat and the run continues -------------------------------------
 reset

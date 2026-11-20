@@ -150,7 +150,24 @@
 
 CON
 
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
      _CLKFREQ        = 320_000_000
+#endif
 
      ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
      ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
@@ -187,10 +204,10 @@ CON
      SD_MISO = 18
      SD_SCK  = 21
 #else
-     SD_CS   = 60
-     SD_MOSI = 59
-     SD_MISO = 58
-     SD_SCK  = 61
+     SD_CS   = mon.SD_CS                        ' the Edge socket's pins belong to the bus monitor
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
 #endif
      BUFFER_SIZE = 512
 
@@ -320,9 +337,13 @@ CON
 #define SD_INCLUDE_STACK_CHECK
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #else
+#ifndef RT_FLAGS_FROM_BUILD
 #pragma exportdef SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
+#endif
+#ifndef RT_USER_BUILD
 #pragma exportdef SD_INCLUDE_STACK_CHECK
+#endif
 #endif
 
 OBJ
@@ -560,7 +581,11 @@ PUB go() | suiteCog
     utils.declareSuite(EXPECT_TESTS, EXPECT_FIXED_CHECKS, @cardDependentTests)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)
+#else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
@@ -2228,22 +2253,6 @@ PRI gateResult(gate) : outcome
 
     outcome := (gate == GATE_TAKEN_NOW) ? GROUP_SCRATCH_TAKEN : gate
 
-PRI skipTest(pTitle, pReason, bFail)
-' Start a test and record it as not run, or as a failed setup. A setup failure is scored on the
-' first test of the group that found it, so the group keeps every test's number; the rest are
-' NOT RUN.
-'
-' @param pTitle - The test's title
-' @param pReason - Why it did not run
-' @param bFail - TRUE to score it as a failure (the setup it needs is broken), FALSE for NOT RUN
-
-    utils.startTest(pTitle)
-    if bFail
-        utils.noteValue(@"  SETUP FAILED: %s", pReason)
-        utils.recordFail()
-    else
-        utils.recordNotRun(pReason)
-
 PRI testMisalignedRead(testSector, runState) : outcome | mbReadStatus, mbCmd12R1, mbCmd12Result, mbRecoverStatus, cmd12Mark, gate, fixtureStatus, bEdgesCaptured, offset0, offset1
 ' The multi-block misaligned-read group: one test. Holds only while data-CRC validation is on,
 ' so it is NOT RUN on a CW_NO_DATA_CRC card. It writes two patterns of its own to the scratch
@@ -2284,10 +2293,10 @@ PRI testMisalignedRead(testSector, runState) : outcome | mbReadStatus, mbCmd12R1
     utils.startTestGroup(@grpMisRead)
     gate := groupGate(testSector, runState)
     if gate <> GROUP_DONE
-        skipTest(@ttlMisRead, gateReason(gate), gate == GATE_TAKEN_NOW)
+        utils.skipTest(@ttlMisRead, gateReason(gate), gate == GATE_TAKEN_NOW)
         return gateResult(gate)
     if (sd.cardWarnings() & sd.CW_NO_DATA_CRC) <> 0
-        skipTest(@ttlMisRead, @"the card is a dummy-CRC card (CW_NO_DATA_CRC): its data CRC is not validated, so a misaligned block is counted and the derivation of this group does not hold", FALSE)
+        utils.skipTest(@ttlMisRead, @"the card is a dummy-CRC card (CW_NO_DATA_CRC): its data CRC is not validated, so a misaligned block is counted and the derivation of this group does not hold", FALSE)
         return GROUP_DONE
 
     utils.startTest(@ttlMisRead)
@@ -2417,14 +2426,14 @@ PRI testMisalignedWrite(testSector, runState) : outcome | bCrcWasOn, premiseStat
     utils.startTestGroup(@grpMisWrite)
     gate := groupGate(testSector, runState)
     if gate <> GROUP_DONE
-        skipTest(@ttlMisWrite, gateReason(gate), gate == GATE_TAKEN_NOW)
+        utils.skipTest(@ttlMisWrite, gateReason(gate), gate == GATE_TAKEN_NOW)
         utils.checkGuard(@spanBuffer_guard, @"spanBuffer guard")                ' the earlier transfers all landed in spanBuffer; a broken guard fails this test
         return gateResult(gate)
 
     ' Decided before anything is written: a card that refused a bad write CRC while CMD59 was off
     ' (PREMISE_UNJUDGED) enforces it whatever the setting, and the premise below cannot be made true.
     if measuredPremise == PREMISE_UNJUDGED
-        skipTest(@ttlMisWrite, @"the write-CRC measurement found the card refusing a bad CRC with CMD59 already off, so turning CMD59 off does not make it accept the misaligned block and the derivation of this group does not hold", FALSE)
+        utils.skipTest(@ttlMisWrite, @"the write-CRC measurement found the card refusing a bad CRC with CMD59 already off, so turning CMD59 off does not make it accept the misaligned block and the derivation of this group does not hold", FALSE)
         utils.checkGuard(@spanBuffer_guard, @"spanBuffer guard")                ' the earlier transfers all landed in spanBuffer; a broken guard fails this test
         return GROUP_DONE
 
@@ -2599,7 +2608,7 @@ PRI testForcedRefusal(testSector, runState) : outcome | status, failPath, stopMe
     utils.startTestGroup(@grpForced)
     gate := groupGate(testSector, runState)
     if gate <> GROUP_DONE
-        skipTest(@ttlForced, gateReason(gate), gate == GATE_TAKEN_NOW)
+        utils.skipTest(@ttlForced, gateReason(gate), gate == GATE_TAKEN_NOW)
         utils.checkGuard(@spanBuffer_guard, @"spanBuffer guard")                ' the earlier transfers all landed in spanBuffer; a broken guard fails this test
         return gateResult(gate)
 
@@ -2694,10 +2703,10 @@ PRI testWedge(testSector, runState) : outcome | status, bytesRead, wedgeStatus, 
     utils.startTestGroup(@grpWedge)
     gate := groupGate(testSector, runState)
     if gate <> GROUP_DONE
-        skipTest(@ttlWedge1, gateReason(gate), gate == GATE_TAKEN_NOW)
-        skipTest(@ttlWedge2, gateReason(gate), FALSE)
-        skipTest(@ttlWedge3, gateReason(gate), FALSE)
-        skipTest(@ttlWedge4, gateReason(gate), FALSE)
+        utils.skipTest(@ttlWedge1, gateReason(gate), gate == GATE_TAKEN_NOW)
+        utils.skipTest(@ttlWedge2, gateReason(gate), FALSE)
+        utils.skipTest(@ttlWedge3, gateReason(gate), FALSE)
+        utils.skipTest(@ttlWedge4, gateReason(gate), FALSE)
         return gateResult(gate)
 
     utils.startTest(@ttlWedge1)
@@ -2925,9 +2934,9 @@ PRI testClosing(testSector, freeAtStart, runState) | status, bPairFree, bTakenNo
 
     if runState == GROUP_CARD_LOST
         utils.startTestGroup(@grpClosing)
-        skipTest(@ttlClosing1, @txtSkipLost, FALSE)
-        skipTest(@ttlClosing2, @txtSkipLost, FALSE)
-        skipTest(@ttlClosing3, @txtSkipLost, FALSE)
+        utils.skipTest(@ttlClosing1, @txtSkipLost, FALSE)
+        utils.skipTest(@ttlClosing2, @txtSkipLost, FALSE)
+        utils.skipTest(@ttlClosing3, @txtSkipLost, FALSE)
         debug(" ")
         return
 
@@ -2967,9 +2976,9 @@ PRI testClosing(testSector, freeAtStart, runState) | status, bPairFree, bTakenNo
         utils.evaluateSubBool(utils.bytesEqual(@compareBuffer, @nextSectorBuffer, BUFFER_SIZE), @"next sector content matches the baseline captured at the start", true)
         utils.showSubTestResults()
     elseif bTakenNow
-        skipTest(@ttlClosing1, @txtSetupTaken, TRUE)
+        utils.skipTest(@ttlClosing1, @txtSetupTaken, TRUE)
     else
-        skipTest(@ttlClosing1, @txtSkipTaken, FALSE)
+        utils.skipTest(@ttlClosing1, @txtSkipTaken, FALSE)
 
     ' Every FAT write the driver makes goes to both copies, so after a flush the two
     ' copies are identical byte for byte. A raw write that lands on one copy, or a
@@ -3087,14 +3096,14 @@ PRI skipStallScenarios(pReason, bFailFirst)
 ' @param bFailFirst - TRUE when the cause is a setup failure, so the first test is scored red
 
     utils.startTestGroup(@grpStall25)
-    skipTest(@cmd25Control, pReason, bFailFirst)
-    skipTest(@cmd25Armed, pReason, FALSE)
-    skipTest(@cmd25Recover, pReason, FALSE)
-    skipTest(@cmd25Status, pReason, FALSE)
+    utils.skipTest(@cmd25Control, pReason, bFailFirst)
+    utils.skipTest(@cmd25Armed, pReason, FALSE)
+    utils.skipTest(@cmd25Recover, pReason, FALSE)
+    utils.skipTest(@cmd25Status, pReason, FALSE)
     utils.startTestGroup(@grpStall24)
-    skipTest(@cmd24Control, pReason, FALSE)
-    skipTest(@cmd24Armed, pReason, FALSE)
-    skipTest(@cmd24Recover, pReason, FALSE)
+    utils.skipTest(@cmd24Control, pReason, FALSE)
+    utils.skipTest(@cmd24Armed, pReason, FALSE)
+    utils.skipTest(@cmd24Recover, pReason, FALSE)
 
 PRI measureWriteCrc(sector) : premise | crcSetting, crcOn, status, fired, retriesBefore, retries, code, resp, state, rung, controlStatus, bKept
 ' Measure whether the card refuses a write block whose CRC is wrong, in the one way the tree allows:
@@ -3212,9 +3221,9 @@ PRI notRunWriteTests(pControl, pArmed, pRecover, pReason)
 ' @param pRecover - Title of the recovery test
 ' @param pReason - Why none of them runs
 
-    skipTest(pControl, pReason, FALSE)
-    skipTest(pArmed, pReason, FALSE)
-    skipTest(pRecover, pReason, FALSE)
+    utils.skipTest(pControl, pReason, FALSE)
+    utils.skipTest(pArmed, pReason, FALSE)
+    utils.skipTest(pRecover, pReason, FALSE)
 
 PRI armBranchOf(failPath, token) : branch
 ' What an armed streamer-stall write found, which decides the checks the armed test scores. Nothing
@@ -3465,8 +3474,8 @@ PRI controlFailed(pArmed, pRecover, bLost, pAfter, sector) : bCardLost
 ' @param sector - The scratch sector
 ' @returns bCardLost - TRUE when the card stopped answering
 
-    skipTest(pArmed, @"the control test failed, so the armed write would not start from a state that was seen", FALSE)
-    skipTest(pRecover, @"the control test failed, so the armed write would not start from a state that was seen", FALSE)
+    utils.skipTest(pArmed, @"the control test failed, so the armed write would not start from a state that was seen", FALSE)
+    utils.skipTest(pRecover, @"the control test failed, so the armed write would not start from a state that was seen", FALSE)
     bCardLost := FALSE
     if bLost
         bCardLost := cardLostLine(pAfter, sector)
@@ -3906,16 +3915,16 @@ PRI stallTestCmd25Status(sector, premise, pSkip) : bCardLost | ctlWrite, ctlRead
 
     bCardLost := FALSE
     if pSkip
-        skipTest(@cmd25Status, pSkip, FALSE)
+        utils.skipTest(@cmd25Status, pSkip, FALSE)
         return FALSE
     if premise <> PREMISE_REFUSES AND premise <> PREMISE_ACCEPTS
-        skipTest(@cmd25Status, premiseReason(premise), FALSE)
+        utils.skipTest(@cmd25Status, premiseReason(premise), FALSE)
         return FALSE
     if premise == PREMISE_REFUSES
-        skipTest(@cmd25Status, @"the card refuses a block with a bad write CRC ($0B), so the driver's branch for a stored expired block cannot be reached on this card", FALSE)
+        utils.skipTest(@cmd25Status, @"the card refuses a block with a bad write CRC ($0B), so the driver's branch for a stored expired block cannot be reached on this card", FALSE)
         return FALSE
     if (sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE) <> 0
-        skipTest(@cmd25Status, @"this card's CMD13 is flagged unreliable (CW_CMD13_UNRELIABLE), so the driver sends no status check after the write and none can be made to fail", FALSE)
+        utils.skipTest(@cmd25Status, @"this card's CMD13 is flagged unreliable (CW_CMD13_UNRELIABLE), so the driver sends no status check after the write and none can be made to fail", FALSE)
         return FALSE
 
     utils.startTest(@cmd25Status)
@@ -4199,7 +4208,7 @@ PRI testRecoveryLadder(testSector, runState) : outcome | status, state, reached,
     utils.startTestGroup(@grpLadder)
     gate := groupGate(testSector, runState)
     if gate <> GROUP_DONE
-        skipTest(@ttlLadder, gateReason(gate), gate == GATE_TAKEN_NOW)
+        utils.skipTest(@ttlLadder, gateReason(gate), gate == GATE_TAKEN_NOW)
         return gateResult(gate)
 
     utils.startTest(@ttlLadder)
@@ -4273,11 +4282,11 @@ PRI testTrafficJudgement(testSector, runState) : outcome | status, state, runs, 
     utils.startTestGroup(@grpTraffic)
     gate := groupGate(testSector, runState)
     if gate <> GROUP_DONE
-        skipTest(@ttlTraffic1, gateReason(gate), gate == GATE_TAKEN_NOW)
-        skipTest(@ttlTraffic2, gateReason(gate), FALSE)
-        skipTest(@ttlTraffic3, gateReason(gate), FALSE)
-        skipTest(@ttlTraffic4, gateReason(gate), FALSE)
-        skipTest(@ttlTraffic5, gateReason(gate), FALSE)
+        utils.skipTest(@ttlTraffic1, gateReason(gate), gate == GATE_TAKEN_NOW)
+        utils.skipTest(@ttlTraffic2, gateReason(gate), FALSE)
+        utils.skipTest(@ttlTraffic3, gateReason(gate), FALSE)
+        utils.skipTest(@ttlTraffic4, gateReason(gate), FALSE)
+        utils.skipTest(@ttlTraffic5, gateReason(gate), FALSE)
         return gateResult(gate)
     bStatusOff := (sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE) <> 0
 

@@ -27,13 +27,14 @@
 '' one driver image. The driver must be mounted, or started with initCardOnly().
 ''
 '' WHAT IT READS WITH. sd.readSectorRaw() for every reading, and sd.writeSectorRaw() only inside
-'' writeSlots(), the one method that writes, which a suite calls to plant a fixture. No method
-'' calls the driver's filesystem API. The layout constants below are the FAT specification's
+'' writeSlots(), which a suite calls to plant a fixture, and inside restoreFat1(), which puts
+'' FAT[1] back as saveFat1() found it. No method calls the driver's filesystem API. The layout constants below are the FAT specification's
 '' literals (fatgen103 page numbers in the comments), never the driver's own constants, so a
 '' wrong offset in the driver cannot be matched by the same wrong offset here.
 ''
-'' WHAT IT PRINTS. Nothing. Every method returns a status and the caller decides what it means.
-'' The check names selfCheckName() returns are DAT strings, not debug() strings.
+'' WHAT IT PRINTS. Nothing, but the two notes restoreFat1() makes through the framework. Every
+'' other method returns a status and the caller decides what it means. The check names
+'' selfCheckName() returns are DAT strings, not debug() strings.
 ''
 '' STATUSES. SUCCESS; a failing raw read's own code; the driver's E_FILE_NOT_FOUND (no live entry
 '' of that name), E_END_OF_FILE (a scan has no more slots), E_BAD_CHAIN (a chain fault, with
@@ -60,8 +61,9 @@
 '' rewrites it again. A snapshot taken around a session's first write must allow those sectors:
 '' addVolumeMarkSectors() adds them to an allow list.
 ''
-'' STORAGE. Geometry, the four sector buffers, the scan state and the long name are VAR: each
-'' declaration owns its own (about 3 KB of hub). The DAT holds only read-only tables and text.
+'' STORAGE. Geometry, the four sector buffers, the FAT[1] save and its sector buffer, the scan
+'' state and the long name are VAR: each declaration owns its own (about 3.5 KB of hub). The DAT
+'' holds only read-only tables and text.
 '' Every other buffer a method needs is the caller's.
 ''
 '' KNOWN ANSWERS. selfCheck() runs every method against a small synthetic volume, and a set of
@@ -400,7 +402,16 @@ CON { internal }
 
 OBJ
 
+' The driver is declared with the same overrides as the suite that declares this object, so both resolve to one
+' driver image: a suite built with -D RT_MAX_OPEN_FILES_1 or _8 overrides the pool on its declaration, and this
+' one follows the same symbols.
+#ifdef RT_MAX_OPEN_FILES_1
+  sd    : "micro_sd_fat32_fs" | MAX_OPEN_FILES = 1
+#elseifdef RT_MAX_OPEN_FILES_8
+  sd    : "micro_sd_fat32_fs" | MAX_OPEN_FILES = 8
+#else
   sd    : "micro_sd_fat32_fs"
+#endif
   utils : "isp_rt_utilities"
 
 VAR
@@ -473,6 +484,16 @@ VAR
   LONG    fatBuf[SECTOR_BYTES / 4]                  ' one FAT1 sector, kept within one call
   LONG    fat2Buf[SECTOR_BYTES / 4]                 ' one FAT2 sector, kept within one call
   LONG    dirBuf[SECTOR_BYTES / 4]                  ' the scan's current directory sector
+
+  ' FAT[1] as saveFat1() found it
+  LONG    keepValid                                 ' TRUE once saveFat1() has read FAT[1] of both FATs
+  LONG    keepVbrSec                                ' the boot sector the MBR's first partition names
+  LONG    keepFatSec                                ' FAT1's first sector
+  LONG    keepSecPerFat                             ' sectors in one FAT
+  LONG    keepFsInfoSec                             ' the FSInfo sector the boot sector names, or -1 when none was read
+  LONG    keepCell[2]                               ' FAT[1] of FAT1 and of FAT2
+  LONG    keepBuf[SECTOR_BYTES / 4 + 4]             ' a FAT's first sector, read and written back, and the 16-byte guard after it
+
   WORD    lfnUnits[LFN_UNIT_SLOTS]                  ' the long name being assembled, raw UCS-2 units
   BYTE    lfnText[LFN_UNIT_SLOTS]                   ' dirLongName()'s ASCII rendering of it
 
@@ -636,6 +657,111 @@ PUB fatStart(fatCopy) : sector
     sector := -1
     if geoValid and fatCopy +< geoNumFats
         sector := geoFatSec + fatCopy * geoSecPerFat
+
+PUB saveFat1() : bSaved | copyIdx
+'' Keep FAT[1] of both FATs, read raw, and where the FATs are, taken from the boot sector the
+'' MBR's first partition names, for restoreFat1(). Independent of loadVolume(): it reads the MBR
+'' and the boot sector itself, and works on a mounted volume or one started with initCardOnly().
+'' Also keeps where the boot sector says FSInfo is (fat1FsInfoSector()), for a suite that keeps
+'' that sector too. Nothing is kept as saved when a read fails, the volume does not have two
+'' FATs, or the FAT position is not usable.
+''
+'' @returns bSaved - TRUE when FAT[1] of both FATs was read
+'' @local copyIdx - 0 for FAT1, 1 for FAT2
+
+    keepValid := FALSE
+    keepFsInfoSec := -1
+    utils.initGuard(@keepBuf + SECTOR_BYTES)
+    if sd.readSectorRaw(0, @keepBuf) == sd.SUCCESS
+        keepVbrSec := utils.rd32(@keepBuf, MBR_PART1_LBA)
+        if sd.readSectorRaw(keepVbrSec, @keepBuf) == sd.SUCCESS
+            keepFatSec := keepVbrSec + utils.rd16(@keepBuf, BPB_RESERVED_SECS)
+            keepSecPerFat := utils.rd32(@keepBuf, BPB_FAT_SZ32)
+            keepFsInfoSec := keepVbrSec + utils.rd16(@keepBuf, BPB_FS_INFO)
+            keepValid := keepFatSec <> keepVbrSec AND keepSecPerFat <> 0 AND BYTE[@keepBuf][BPB_NUM_FATS] == 2
+    if keepValid
+        repeat copyIdx from 0 to 1
+            if sd.readSectorRaw(keepFatSec + copyIdx * keepSecPerFat, @keepBuf) == sd.SUCCESS
+                keepCell[copyIdx] := LONG[@keepBuf + FAT1_CELL_OFS]
+            else
+                keepValid := FALSE
+    utils.checkGuard(@keepBuf + SECTOR_BYTES, @"saved FAT[1] buffer guard")
+    bSaved := keepValid
+
+PUB restoreFat1() : bRestored | copyIdx, sector, cell, bRead
+'' Write FAT[1] back in both FATs as saveFat1() found it, by raw read-modify-write of each FAT's
+'' first sector, then read each back. The caller runs it after the last unmount, in raw mode, so
+'' no later driver write of either follows it. Writes nothing when saveFat1() did not keep both.
+'' Makes two notes through the framework: FAT[1] as the session left it when it differs from what
+'' was found, and what each FAT read back.
+''
+'' @returns bRestored - TRUE when both FATs were written back where they differed and read back equal to what was found
+'' @local copyIdx - 0 for FAT1, 1 for FAT2
+'' @local sector - A FAT's first sector
+'' @local cell - FAT[1] as read back
+'' @local bRead - The read-back of the sector succeeded
+
+    bRestored := keepValid
+    if bRestored
+        utils.initGuard(@keepBuf + SECTOR_BYTES)
+        repeat copyIdx from 0 to 1
+            sector := keepFatSec + copyIdx * keepSecPerFat
+            cell := 0
+            bRead := FALSE
+            if sd.readSectorRaw(sector, @keepBuf) == sd.SUCCESS
+                if LONG[@keepBuf + FAT1_CELL_OFS] <> keepCell[copyIdx]
+                    utils.noteValues3(@"  FAT%u[1] after the last unmount %x, as found %x", copyIdx + 1, LONG[@keepBuf + FAT1_CELL_OFS], keepCell[copyIdx])
+                    LONG[@keepBuf + FAT1_CELL_OFS] := keepCell[copyIdx]
+                    sd.writeSectorRaw(sector, @keepBuf)         ' judged by the read-back below
+                bRead := sd.readSectorRaw(sector, @keepBuf) == sd.SUCCESS
+                cell := LONG[@keepBuf + FAT1_CELL_OFS]
+            utils.noteValues4(@"   restore: FAT%u FAT[1] reads %x (read %d), as found %x", copyIdx + 1, cell, bRead, keepCell[copyIdx])
+            bRestored := bRestored AND bRead AND cell == keepCell[copyIdx]
+        utils.checkGuard(@keepBuf + SECTOR_BYTES, @"saved FAT[1] buffer guard")
+
+PUB fat1Saved() : bSaved
+'' Whether the last saveFat1() read FAT[1] of both FATs.
+''
+'' @returns bSaved - TRUE when it did
+
+    bSaved := keepValid
+
+PUB fat1SavedSector(fatCopy) : sector
+'' A FAT's first sector as saveFat1() found it.
+''
+'' @param fatCopy - 0 for FAT1, 1 for FAT2
+'' @returns sector - Absolute sector; -1 when nothing is saved or the copy is not 0 or 1
+
+    sector := -1
+    if keepValid and fatCopy +< 2
+        sector := keepFatSec + fatCopy * keepSecPerFat
+
+PUB fat1SavedCell(fatCopy) : cell
+'' FAT[1] of a FAT as saveFat1() found it.
+''
+'' @param fatCopy - 0 for FAT1, 1 for FAT2
+'' @returns cell - The cell; 0 when nothing is saved or the copy is not 0 or 1
+
+    cell := 0
+    if keepValid and fatCopy +< 2
+        cell := keepCell[fatCopy]
+
+PUB fat1BootSector() : sector
+'' The boot sector saveFat1() found, from the MBR's first partition.
+''
+'' @returns sector - Absolute sector; -1 when nothing is saved
+
+    sector := -1
+    if keepValid
+        sector := keepVbrSec
+
+PUB fat1FsInfoSector() : sector
+'' Where the boot sector saveFat1() read says FSInfo is: the boot sector plus its FSInfo field,
+'' with no judgement of whether that is a usable sector.
+''
+'' @returns sector - Absolute sector; -1 when saveFat1() read no boot sector
+
+    sector := keepFsInfoSec
 
 PUB dataStart() : sector
 '' The data area's first sector: cluster 2's first sector.

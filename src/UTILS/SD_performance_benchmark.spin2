@@ -24,7 +24,8 @@
         - Includes FAT traversal, cluster allocation, sector caching
         - Real-world throughput an application developer will see
 
-   Run on each card, at both 300 MHz and 250 MHz sysclk, to build performance catalog.
+   Run on each card, at both 300 MHz and 250 MHz sysclk (no symbol, which is 300 MHz, and
+   -D SD_TEST_CLK_250), to build performance catalog.
    Both sysclks yield an exact 25 MHz SCK on cards that can sustain it
    (300/12 = 25.00, 250/10 = 25.00), so throughput is directly comparable across
    cards. 300 MHz samples MISO on-edge (hp 6) and 250 MHz pre-edge (hp 5), so the pair
@@ -38,14 +39,49 @@
 
 CON
 
-    ' SYSCLK -- the catalog convention is a 300 + 250 pair per card.
-    ' Build the second arm with -D SYSCLK_250; do not edit this constant.
-    ' Hand-editing it forces a source edit on whoever runs the benchmark, and a
-    ' missed "restore when done" step silently mislabels every later row.
-#ifdef SYSCLK_250
-    _CLKFREQ        = 250_000_000       ' second catalog arm  (-D SYSCLK_250)
+    ' The system clock: at most one -D SD_TEST_CLK_<MHz> symbol (200, 201, 250, 251, 300, 301,
+    ' 340) -- the one symbol family that sets the clock in every program. The catalog convention
+    ' is a 300 + 250 pair per card: build with no symbol (or -D SD_TEST_CLK_300) and with
+    ' -D SD_TEST_CLK_250, each an exact 25 MHz SCK (hp 6 and hp 5). Do not edit these constants:
+    ' hand-editing forces a source edit on whoever runs the benchmark, and a missed "restore when
+    ' done" step silently mislabels every later row.
+    '
+    ' THIS PROGRAM'S DEFAULT IS 300 MHz, NOT THE CHAIN'S 320. A build that names no SD_TEST_CLK_
+    ' symbol is given SD_TEST_CLK_300 here: 300 MHz runs the SPI clock at exactly 25 MHz (hp 6),
+    ' where 320 MHz runs it at 22.857 MHz (hp 7) and every published throughput figure would read
+    ' slower. A #define is seen by this file's own #ifdef below; it is file-local, so no child
+    ' object sees it.
+#ifndef SD_TEST_CLK_200
+#ifndef SD_TEST_CLK_201
+#ifndef SD_TEST_CLK_250
+#ifndef SD_TEST_CLK_251
+#ifndef SD_TEST_CLK_300
+#ifndef SD_TEST_CLK_301
+#ifndef SD_TEST_CLK_340
+#define SD_TEST_CLK_300
+#endif
+#endif
+#endif
+#endif
+#endif
+#endif
+#endif
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
 #else
-    _CLKFREQ        = 300_000_000       ' default: lands on an exact 25 MHz SCK (hp 6)
+     _CLKFREQ        = 320_000_000
 #endif
 
     ' SD card pin assignments
@@ -185,6 +221,12 @@ hsOutcome       LONG    3
 ' Which pass over the measurement set is running (1..REPEAT_RUNS). Stamped into
 ' every CATALOG-ROW so repeat runs stay distinguishable after harvesting.
 currentRun      LONG    1
+
+' TRUE once a CATALOG-CARD line has named the card the rows belong to. Until then no
+' CATALOG-ROW is printed: a row with no card cannot be placed in any table, and the figure
+' generator refuses a transcript that holds one.
+cardNamed       LONG    0
+rowsWithheld    LONG    0
 
 ' CRC counter marks, snapshotted immediately before each measurement loop so that
 ' emitCatalogRow can report the DELTA across that one traffic type rather than the
@@ -448,6 +490,7 @@ PRI identifyCard() : bIdentified | psn, mdt_year, mdt_month
         debug("  CID raw: ", uhex_byte_array_(@cid_buf, 16))
 
         emitCatalogCard(psn, mdt_year, mdt_month)
+        cardNamed := true
         bIdentified := true
     else
         debug("  Could not read the card ID register")
@@ -703,6 +746,13 @@ PRI emitCatalogRow(p_op, bytes_moved, avg_us, min_us, max_us, kbps, pct) | nLen
 ' @param max_us - Slowest iteration
 ' @param kbps - Throughput in KB/s (KB = 1000)
 ' @param pct - Percent of the bus ceiling at the current clock
+
+  ' No card named, no row: the measurement is still printed for a reader above, once.
+  ifnot cardNamed
+    ifnot rowsWithheld
+      rowsWithheld := true
+      debug("CATALOG-ROWS-WITHHELD: the card could not be identified, so no CATALOG-ROW can be placed")
+    return
 
   ' Plain digits only -- see emitCatalogCard for why debug()'s formatters cannot
   ' be used here. Every field below is read numerically by harvest_catalog.sh.

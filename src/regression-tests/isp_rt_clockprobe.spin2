@@ -1,0 +1,704 @@
+{Spin2_v46}
+'' =================================================================================================
+''
+''   File....... isp_rt_clockprobe.spin2
+''   Purpose.... The toolkit the clock suites probe the driver's clock and date requests with: a
+''               holder cog that posts a hold of the worker, a monitor that counts a wait on the
+''               holder's cog, a sampler cog that reads getDate() and keeps each reading with the
+''               time its answer came back, this cog's stopwatch, and the waits and the queue
+''               helpers they share.
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... NOV 2026
+''
+'' =================================================================================================
+''
+'' Use:
+''   OBJ
+''       cp : "isp_rt_clockprobe"
+''
+''   cp.startHolder(utils.COG_HELPER_BASE, utils.workerStack(@h0_stack, 0, H0_STACK_LONGS))
+''   cp.startSampler(utils.COG_HELPER_BASE + 1, utils.workerStack(@h0_stack, 1, H0_STACK_LONGS))
+''   bHeld := cp.holdPost(holdMs)                 ' the worker is serving a hold of holdMs
+''   cp.monStart()                                ' the holder counts from this instant
+''   status := sd.setDate(2026, 3, 15, 10, 0, 0)  ' ... waits behind the hold
+''   eMs, eSub := cp.readMonitor()                ' the holder's count of that wait
+''   holdResult := cp.holdCollect(holdMs + 5_000)
+''
+'' The suite that declares this object declares the driver the same way (no overrides) and
+'' defines the driver's test-hook tier, so both declarations resolve to one driver image. The
+'' driver must be mounted, or started. The suite owns the helper stacks (prepWorkerStacks()) and
+'' the cog map: each start call is given its cog and its stack, and it is the suite that
+'' launches behind cogFreeForLaunch(), which both starts do.
+''
+'' WHAT IT PRINTS. Failure lines only, through the note family. The helper cogs print nothing.
+''
+'' STORAGE. Everything is DAT: there is one holder, one sampler and one stopwatch, however many
+'' times the object is declared.
+''
+'' TIME. Nothing here reads the counter's upper long. Every count is a count of GETCT() slices of
+'' one millisecond, exact for an interval between two polls of under one counter wrap; a wait
+'' that can be longer than a wrap is counted by the suite cog's stopwatch, which the suite keeps
+'' polled (swPoll()) while the wait is out.
+''
+'' =================================================================================================
+
+CON
+
+     MS_PER_SECOND        = 1000
+     US_PER_MS            = 1000
+     SECONDS_PER_HOUR     = 3600
+     SECONDS_PER_MINUTE   = 60
+     SECONDS_PER_DAY      = 86_400
+
+     HELPER_WAIT_MS       = 1_000                ' the holder posts, the worker takes the hold, and a helper starts or stops, within this
+     SETTLE_EXTRA_MS      = 2_000                ' the clock settles within one counter wrap and this, an idle worker by its straddle
+
+     ' The holder's commands
+     H0_IDLE              = 0
+     H0_HOLD              = 1
+     H0_QUIT              = 2
+     H0_STOP_MS           = 1_000
+
+     ' The sampler: a helper cog that reads getDate() every SP period and records each reading
+     ' with its own elapsed count in ms, or (SP_ONCE) makes one getDate() and records when it was
+     ' called and when it returned on this cog's stopwatch. It never prints.
+     SP_IDLE              = 0
+     SP_RUN               = 1
+     SP_QUIT              = 2
+     SP_ONCE              = 3
+     SP_STOP_MS           = 1_000
+     SAMPLE_MAX           = 400                  ' readings it keeps
+
+     ' How a run counts its elapsed ms
+     SP_BY_SLICES         = 0                    ' the sampler's own count of GETCT() slices from a base: for calls that wait less than a wrap
+     SP_BY_STOPWATCH      = 1                    ' the suite cog's stopwatch (sw_ms): for calls that can wait longer than a wrap
+
+OBJ
+
+' The driver is declared the same way as in the suites that declare this object (no overrides), so
+' both resolve to one driver image.
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+
+DAT
+
+' This cog's stopwatch: whole milliseconds counted in GETCT() slices since swStart()
+sw_tb           LONG    0                               ' GETCT() at the start of the slice being counted
+sw_ms           LONG    0                               ' whole slices counted
+
+DAT { the holder cog }
+
+' The holder posts each worker hold as its own async request, so the suite cog holds nothing
+' and may make blocking calls (setDate()) while the hold runs. While a hold it posted runs,
+' it also counts the time since the suite's mark in GETCT() slices, for a wait the suite cog
+' cannot count itself because it is inside setDate().
+    h0_cog          LONG    -1                              ' the holder's cog; -1 until launched
+    h0_cmd          LONG    H0_IDLE
+    h0_arg          LONG    0                               ' the hold, in ms
+    h0_posted       LONG    0                               ' 1 once the holder has posted
+    h0_post_status  LONG    0                               ' what startTestHold() returned
+    h0_release      LONG    0                               ' the suite sets it: stop counting and collect the hold
+    h0_done         LONG    0                               ' 1 once the holder has collected the hold
+    h0_result       LONG    0                               ' what getResult() returned
+
+    ' The holder's count. The suite writes mon_base and sets mon_go; the holder then counts
+    ' whole milliseconds from mon_base. mon_seq is odd while the holder updates mon_tb and
+    ' mon_ms, so a reader that sees the same even value before and after its reads has a pair
+    ' from one instant.
+    mon_go          LONG    0
+    mon_live        LONG    0
+    mon_base        LONG    0
+    mon_seq         LONG    0
+    mon_ms          LONG    0
+    mon_tb          LONG    0
+
+DAT { the sampler cog }
+
+' The sampler reads getDate() every sp_period ms and records each reading (as seconds since
+' 1980-01-01 00:00:00) with its own elapsed count in ms when the answer came back, so a reading can
+' be judged against the time the suite set plus the time that has passed. In SP_BY_SLICES the count
+' runs from sp_base in GETCT() slices: a call of the run waits at most a fraction of a second, far
+' under one counter wrap, so the slices count it exactly. In SP_BY_STOPWATCH the count is the suite
+' cog's stopwatch (sw_ms), which the suite keeps polled while a call is out, so a call that waits
+' longer than a wrap is counted exactly too. Its one-shot call (SP_ONCE) can wait longer than a
+' wrap and is timed on the stopwatch. It runs on a helper cog and prints nothing.
+    sp_cog          LONG    -1                              ' the sampler's cog; -1 until launched
+    sp_cmd          LONG    SP_IDLE
+    sp_period       LONG    0                               ' ms between readings
+    sp_base         LONG    0                               ' GETCT() at the mark the elapsed count runs from (SP_BY_SLICES)
+    sp_mode         LONG    SP_BY_SLICES
+    sp_busy         LONG    0                               ' 1 while the sampler is inside a run
+    sp_n            LONG    0                               ' readings kept
+    sp_secs         LONG    0[SAMPLE_MAX]                   ' each reading, seconds since 1980-01-01 00:00:00
+    sp_ms           LONG    0[SAMPLE_MAX]                   ' the sampler's elapsed ms when the reading's answer came back
+    so_taken        LONG    0                               ' SP_ONCE: 1 once the sampler has taken the command
+    so_done         LONG    0                               ' ... 1 once its getDate() has returned and the results below are written
+    so_call_ms      LONG    0                               ' ... the suite's stopwatch (sw_ms) just before the call
+    so_ret_ms       LONG    0                               ' ... and just after it returned
+    so_secs         LONG    0                               ' ... the reading, seconds since 1980-01-01 00:00:00
+    so_err          LONG    0                               ' ... ERROR() just after it
+
+PUB null()
+'' This is not an application
+''
+'' (Instantiate as an OBJ from a test suite and call the helpers below)
+
+' ═══════════════════════════════════════════════════════════════════════════
+' THE HOLDER
+' ═══════════════════════════════════════════════════════════════════════════
+
+PUB startHolder(cogNum, pStack)
+'' Launch the holder on cog cogNum, behind the cog-map guard. A refused launch is scored by the
+'' guard; every hold then reports itself not posted.
+''
+'' @param cogNum - The fixed cog id to launch on
+'' @param pStack - The guarded stack for the holder (utils.workerStack())
+
+    if utils.cogFreeForLaunch(cogNum, @"holder")
+        h0_cmd := H0_IDLE
+        h0_cog := utils.launchedOn(cogNum, cogspin(cogNum, holderMain(), pStack))
+
+PUB stopHolder() | t0
+'' Tell the holder to leave and wait, bounded, for its cog to stop. Safe when it never ran.
+''
+'' @local t0 - GETCT() when the stop was asked for
+
+    if h0_cog < 0
+        return
+    h0_release := 1
+    h0_cmd := H0_QUIT
+    t0 := GETCT()
+    repeat while cogchk(h0_cog) AND msSince(t0) < H0_STOP_MS
+    if cogchk(h0_cog)
+        utils.noteValues2(@"  the holder on cog %u did not leave within %u ms: stopped", h0_cog, H0_STOP_MS)
+        cogstop(h0_cog)
+    h0_cog := -1
+
+PUB noQueue(pTitle) : bSkipped
+'' Open the test and mark it NOT RUN in a build with -D RT_USER_BUILD, which is the build a user ships and
+'' has no SD_INCLUDE_STACK_CHECK. Without it the driver has no workerQueue(), the block of its arrival queue
+'' that holdPost() reads to know the hold is being served. In any other build nothing happens and the test
+'' goes on to run.
+''
+'' @param pTitle - The title the test opens itself with
+'' @returns bSkipped - TRUE when the test was opened and marked NOT RUN
+
+    bSkipped := false
+#ifdef RT_USER_BUILD
+    utils.startTest(pTitle)
+    utils.recordNotRun(@"the build has no SD_INCLUDE_STACK_CHECK, so no worker queue block to read")
+    bSkipped := true
+#endif
+
+PUB holdPost(ms) : bOk | t0, pQueue
+'' Have the holder post a hold of ms milliseconds, and return once the worker is serving it.
+''
+'' @param ms - The hold, in ms
+'' @returns bOk - TRUE when the hold was queued and the worker took it within HELPER_WAIT_MS
+'' @local t0 - GETCT() when the hold was asked for
+'' @local pQueue - The worker's queue block: head, tail, serving cog, serving command
+
+    h0_done := 0
+    h0_posted := 0
+    h0_release := 0
+    h0_result := 0
+    mon_go := 0
+    mon_live := 0
+    h0_arg := ms
+    h0_cmd := H0_HOLD
+    t0 := GETCT()
+    repeat until h0_posted OR msSince(t0) >= HELPER_WAIT_MS
+    if h0_posted == 0 OR h0_post_status <> sd.PENDING
+        utils.noteValues2(@"  the holder did not queue its hold: posted %u, startTestHold() %d", h0_posted, h0_post_status)
+        return FALSE
+    pQueue := queueBlock()
+    repeat
+        if LONG[pQueue][2] == h0_cog AND LONG[pQueue][3] == sd.CMD_TEST_HOLD
+            return TRUE
+        if msSince(t0) >= HELPER_WAIT_MS
+            utils.noteValues2(@"  the worker did not take the holder's hold: serving cog %u, command %u", LONG[pQueue][2], LONG[pQueue][3])
+            return FALSE
+
+PUB holdCollect(limitMs) : holdResult | tb, count, clkMs
+'' Release the holder and wait, counting in GETCT() slices, for at most limitMs, until it has
+'' collected its hold. This cog's stopwatch is kept counting meanwhile.
+''
+'' @param limitMs - The longest wait, in ms
+'' @returns holdResult - The hold's result, or E_NOT_MOUNTED when the holder did not finish in time
+'' @local tb - GETCT() at the start of the slice being counted
+'' @local count - Slices counted
+'' @local clkMs - Clocks in one millisecond
+
+    h0_release := 1
+    clkMs := clkfreq / 1000
+    tb := GETCT()
+    repeat until h0_done OR count >= limitMs
+        swPoll()
+        if (GETCT() - tb) +>= clkMs
+            tb += clkMs
+            count++
+    if h0_done
+        holdResult := h0_result
+    else
+        utils.noteValue(@"  the holder did not collect its hold within %u ms", limitMs)
+        holdResult := sd.E_NOT_MOUNTED
+
+PUB monStart()
+'' Mark this instant for the holder's count.
+
+    mon_base := GETCT()
+    mon_go := 1
+
+PUB readMonitor() : elapsedMs, subClocks | t0, s1, s2, countMs, tb, now, clkMs
+'' The holder's count since the mark, read as one consistent pair, extended to this instant.
+''
+'' @returns elapsedMs - Whole milliseconds since the mark (0 when the count never started)
+'' @returns subClocks - The clocks past them
+'' @local t0 - GETCT() when the read began
+'' @local s1 - mon_seq before the reads
+'' @local s2 - mon_seq after them
+'' @local countMs - mon_ms as read
+'' @local tb - mon_tb as read
+'' @local now - GETCT() between the reads
+'' @local clkMs - Clocks in one millisecond
+
+    clkMs := clkfreq / 1000
+    t0 := GETCT()
+    repeat until mon_live OR msSince(t0) >= HELPER_WAIT_MS
+    if mon_live == 0
+        return 0, 0
+    repeat
+        s1 := mon_seq
+        countMs := mon_ms
+        tb := mon_tb
+        now := GETCT()
+        s2 := mon_seq
+    until s1 == s2 AND (s1 & 1) == 0
+    subClocks := now - tb
+    elapsedMs := countMs + subClocks +/ clkMs
+    subClocks := subClocks +// clkMs
+
+' ═══════════════════════════════════════════════════════════════════════════
+' THE SAMPLER
+' ═══════════════════════════════════════════════════════════════════════════
+
+PUB startSampler(cogNum, pStack)
+'' Launch the sampler on cog cogNum, behind the cog-map guard. A refused launch is scored by the
+'' guard; every sampler test then reports itself without readings.
+''
+'' @param cogNum - The fixed cog id to launch on
+'' @param pStack - The guarded stack for the sampler (utils.workerStack())
+
+    if utils.cogFreeForLaunch(cogNum, @"sampler")
+        sp_cmd := SP_IDLE
+        sp_busy := 0
+        sp_cog := utils.launchedOn(cogNum, cogspin(cogNum, samplerMain(), pStack))
+
+PUB stopSampler() | t0
+'' Tell the sampler to leave and wait, bounded, for its cog to stop. Safe when it never ran.
+''
+'' @local t0 - GETCT() when the stop was asked for
+
+    if sp_cog < 0
+        return
+    sp_cmd := SP_QUIT
+    t0 := GETCT()
+    repeat while cogchk(sp_cog) AND msSince(t0) < SP_STOP_MS
+    if cogchk(sp_cog)
+        utils.noteValues2(@"  the sampler on cog %u did not leave within %u ms: stopped", sp_cog, SP_STOP_MS)
+        cogstop(sp_cog)
+    sp_cog := -1
+
+PUB samplerRunFrom(baseCt, periodMs)
+'' Have the sampler start reading getDate() every periodMs, its count running from baseCt (a
+'' GETCT() reading less than one counter wrap ago) in GETCT() slices. Returns once the sampler is
+'' reading. For readings whose calls wait far less than a counter wrap.
+''
+'' @param baseCt - The GETCT() reading the count runs from
+'' @param periodMs - The period, in ms
+
+    sp_base := baseCt
+    samplerGo(periodMs, SP_BY_SLICES)
+
+PUB samplerRunStopwatch(periodMs)
+'' Have the sampler start reading getDate() every periodMs, its count the suite cog's stopwatch
+'' (since swStart()). Returns once the sampler is reading. The suite must keep the stopwatch
+'' polled (swPoll()) for as long as the run lasts; a call may then wait longer than a counter wrap.
+''
+'' @param periodMs - The period, in ms
+
+    samplerGo(periodMs, SP_BY_STOPWATCH)
+
+PUB samplerStopRun() | t0
+'' End the sampler's run and wait, bounded, for it to have left it. Its readings stay in the log.
+''
+'' @local t0 - GETCT() when the stop was asked for
+
+    if sp_cmd == SP_RUN
+        sp_cmd := SP_IDLE
+    t0 := GETCT()
+    repeat while sp_busy AND msSince(t0) < HELPER_WAIT_MS
+
+PUB sampleCount() : count
+'' The readings the last run kept.
+''
+'' @returns count - Readings in the log
+
+    count := sp_n
+
+PUB sampleSecs(idx) : secs
+'' A kept reading.
+''
+'' @param idx - The reading, 0 to sampleCount() - 1
+'' @returns secs - Seconds since 1980-01-01 00:00:00
+
+    secs := sp_secs[idx]
+
+PUB sampleMs(idx) : ms
+'' The sampler's elapsed count when a kept reading's answer came back.
+''
+'' @param idx - The reading, 0 to sampleCount() - 1
+'' @returns ms - Milliseconds on the run's count
+
+    ms := sp_ms[idx]
+
+PUB samplesOutside(baseSecs, tolSecs) : nBad | idx
+'' How many of the sampler's readings are more than tolSecs from baseSecs plus the sampler's own
+'' count at the reading.
+''
+'' @param baseSecs - The time the count started from, as seconds since 1980-01-01
+'' @param tolSecs - The allowance, in seconds
+'' @returns nBad - The readings outside it
+'' @local idx - Reading being judged
+
+    if sp_n > 0
+        repeat idx from 0 to sp_n - 1
+            if (ABS (sp_secs[idx] - (baseSecs + sp_ms[idx] / MS_PER_SECOND))) > tolSecs
+                nBad++
+
+PUB samplesStepBack() : nBack | idx
+'' How many of the sampler's readings are earlier than the one before.
+''
+'' @returns nBack - The readings that stepped back
+'' @local idx - Reading being judged
+
+    if sp_n > 1
+        repeat idx from 1 to sp_n - 1
+            if sp_secs[idx] < sp_secs[idx - 1]
+                nBack++
+
+PUB onceStart()
+'' Have the sampler make one getDate(), timed on this cog's stopwatch (which the suite keeps
+'' polled while the call is out). The results are read with onceTaken(), onceDone() and the
+'' getters after them.
+
+    so_taken := 0
+    so_done := 0
+    so_err := sd.E_NOT_MOUNTED
+    sp_cmd := SP_ONCE
+
+PUB onceTaken() : bTaken
+'' The sampler has taken the one-shot call.
+''
+'' @returns bTaken - TRUE once it has
+
+    bTaken := (so_taken <> 0)
+
+PUB onceDone() : bDone
+'' The one-shot call has returned and its results are written.
+''
+'' @returns bDone - TRUE once it has
+
+    bDone := (so_done <> 0)
+
+PUB onceCallMs() : ms
+'' The stopwatch just before the one-shot call.
+''
+'' @returns ms - Milliseconds on the suite cog's stopwatch
+
+    ms := so_call_ms
+
+PUB onceReturnMs() : ms
+'' The stopwatch just after the one-shot call returned.
+''
+'' @returns ms - Milliseconds on the suite cog's stopwatch
+
+    ms := so_ret_ms
+
+PUB onceSecs() : secs
+'' The one-shot call's reading.
+''
+'' @returns secs - Seconds since 1980-01-01 00:00:00
+
+    secs := so_secs
+
+PUB onceError() : err
+'' ERROR() just after the one-shot call.
+''
+'' @returns err - The error code
+
+    err := so_err
+
+' ═══════════════════════════════════════════════════════════════════════════
+' THE STOPWATCH AND THE WAITS
+' ═══════════════════════════════════════════════════════════════════════════
+
+PUB swStart()
+'' Start this cog's stopwatch at this instant.
+
+    sw_tb := GETCT()
+    sw_ms := 0
+
+PUB swPoll() : ms | clkMs
+'' Count the whole milliseconds since the last poll into the stopwatch, and return its total.
+'' The difference is read unsigned, so a poll may come up to one counter wrap after the last.
+''
+'' @returns ms - Whole milliseconds since swStart()
+'' @local clkMs - Clocks in one millisecond
+
+    clkMs := clkfreq / 1000
+    repeat while (GETCT() - sw_tb) +>= clkMs
+        sw_tb += clkMs
+        sw_ms++
+    ms := sw_ms
+
+PUB swWaitMs(ms) | target
+'' Wait ms milliseconds on the stopwatch.
+''
+'' @param ms - The wait, in ms
+'' @local target - The stopwatch reading the wait ends at
+
+    target := swPoll() + ms
+    repeat until swPoll() >= target
+
+PUB waitSlicesMs(ms) | tb, count, clkMs
+'' Wait ms milliseconds, counted in GETCT() slices of one millisecond: never waitms(), which
+'' returns at once past about 6.1 s at 320 MHz.
+''
+'' @param ms - The wait, in ms
+'' @local tb - GETCT() at the start of the slice being counted
+'' @local count - Slices counted
+'' @local clkMs - Clocks in one millisecond
+
+    clkMs := clkfreq / 1000
+    tb := GETCT()
+    repeat while count < ms
+        if (GETCT() - tb) +>= clkMs
+            tb += clkMs
+            count++
+
+PUB msSince(ct) : ms
+'' Whole milliseconds since a GETCT() reading, for an interval under one counter wrap.
+''
+'' @param ct - The earlier GETCT() reading
+'' @returns ms - Milliseconds since it
+
+    ms := (GETCT() - ct) +/ (clkfreq / 1000)
+
+PUB waitSettled() : bSettled | tb, count, clkMs, tbLo, tbHi, hi0, limitMs
+'' Poll debugClockBase() until the worker's clock reads settled, counted in GETCT() slices, for
+'' at most one counter wrap and SETTLE_EXTRA_MS. An idle worker settles by its straddle at its
+'' group's first rollover. The wait can be longer than a wrap, so this cog's stopwatch is polled
+'' throughout: swPoll()'s difference holds only within one wrap of the last poll.
+''
+'' @returns bSettled - TRUE when it settled in time
+'' @local tb - GETCT() at the start of the slice being counted
+'' @local count - Slices counted
+'' @local clkMs - Clocks in one millisecond
+'' @local tbLo - debugClockBase(): the worker's last reading (and tbHi, hi0)
+'' @local limitMs - The longest wait
+
+    clkMs := clkfreq / 1000
+    limitMs := (($FFFF_FFFF +/ clkfreq) + 1) * MS_PER_SECOND + SETTLE_EXTRA_MS
+    tb := GETCT()
+    repeat
+        swPoll()
+        tbLo, tbHi, hi0, bSettled := sd.debugClockBase()
+        if bSettled OR count >= limitMs
+            quit
+        if (GETCT() - tb) +>= clkMs
+            tb += clkMs
+            count++
+
+PUB upperLong() : hi
+'' This cog's upper long of the 64-bit counter. Cogs 0-3 always have a running cog (the observer
+'' and the suite), so on one of them it is the true one.
+''
+'' @returns hi - The counter's upper 32 bits
+
+    org
+        getct   hi      wc
+    end
+
+PUB waitUpperAtLeast(wraps) | bWaited
+'' Wait, if need be, until this cog's upper long (true: group 0-3) is at least wraps: the
+'' precondition of the driver's E3 simulation hooks, which subtract that many wraps from the true
+'' upper long. At most wraps counter wraps after reset (40.3 s for 3 at 320 MHz).
+''
+'' @param wraps - The lag about to be simulated
+'' @local bWaited - A wait was needed, and is noted
+
+    bWaited := (upperLong() +< wraps)
+    if bWaited
+        utils.noteValue(@"  waiting for the counter's upper long to reach %u, the simulated lag", wraps)
+    repeat while upperLong() +< wraps
+
+PRI holderMain()
+' Runs on the holder cog. Serves one command at a time from h0_cmd: H0_HOLD posts
+' startTestHold(h0_arg) as this cog's own async request, counts the suite's mark while it
+' runs, and collects it once the suite releases it; H0_QUIT returns, which ends the cog.
+
+    repeat
+        if h0_cmd == H0_QUIT
+            quit
+        if h0_cmd == H0_HOLD
+            h0_post_status := sd.startTestHold(h0_arg)
+            h0_posted := 1
+            if h0_post_status == sd.PENDING
+                holderCount()
+                h0_result := sd.getResult()
+            h0_cmd := H0_IDLE
+            h0_done := 1
+
+PRI holderCount() | clkMs, bLive
+' Runs on the holder cog until the suite releases the hold: once the suite sets mon_go,
+' count whole milliseconds since mon_base in GETCT() slices, publishing each step inside an
+' odd mon_seq.
+'
+' @local clkMs - Clocks in one millisecond
+' @local bLive - The count has started
+
+    clkMs := clkfreq / 1000
+    bLive := FALSE
+    repeat until h0_release
+        if mon_go AND NOT bLive
+            mon_seq++
+            mon_tb := mon_base
+            mon_ms := 0
+            mon_seq++
+            bLive := TRUE
+            mon_live := 1
+        if bLive
+            if (GETCT() - mon_tb) +>= clkMs
+                mon_seq++
+                mon_tb += clkMs
+                mon_ms++
+                mon_seq++
+
+PRI queueBlock() : pQueue
+' The hub address of the driver's arrival-queue block, or 0 in a build with -D RT_USER_BUILD, which has no
+' SD_INCLUDE_STACK_CHECK and so no workerQueue(). The tests that read the block are marked NOT RUN there
+' (noQueue()), so the 0 is never read.
+'
+' @returns pQueue - The block's address, or 0
+
+    pQueue := 0
+#ifndef RT_USER_BUILD
+    pQueue := sd.workerQueue()
+#endif
+
+PRI samplerMain() | clkMs, tb, ms, nextAt, year, month, day, hour, minute, second
+' Runs on the sampler cog. While sp_cmd is SP_RUN it counts whole milliseconds (from sp_base in
+' GETCT() slices, catching up first for a base in the past, or from the suite's stopwatch) and,
+' every sp_period ms, reads getDate() and keeps the reading with its count when the answer came
+' back: the call waits behind whatever command the worker is running, and the answer is the time
+' of the moment the worker served it. Readings due while a call waited are not made up afterwards.
+' SP_ONCE makes one getDate() timed on the suite cog's stopwatch and returns to SP_IDLE. SP_QUIT
+' returns, which ends the cog.
+'
+' @local clkMs - Clocks in one millisecond
+' @local tb - GETCT() at the start of the slice being counted
+' @local ms - Whole milliseconds counted
+' @local nextAt - The count at which the next reading is due
+' @local year - getDate() year (and month, day, hour, minute, second)
+
+    clkMs := clkfreq / 1000
+    repeat
+        if sp_cmd == SP_QUIT
+            quit
+        if sp_cmd == SP_ONCE
+            so_taken := 1
+            so_call_ms := sw_ms
+            year, month, day, hour, minute, second := sd.getDate()
+            so_ret_ms := sw_ms
+            so_err := sd.ERROR()
+            so_secs := sd.debugDateToDay(year, month, day) * SECONDS_PER_DAY + hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second
+            sp_cmd := SP_IDLE
+            so_done := 1
+        if sp_cmd == SP_RUN
+            if sp_mode == SP_BY_STOPWATCH
+                ms := sw_ms
+            else
+                ms := (GETCT() - sp_base) +/ clkMs
+            tb := sp_base + ms * clkMs
+            nextAt := ms
+            sp_busy := 1
+            repeat while sp_cmd == SP_RUN
+                if sp_mode == SP_BY_STOPWATCH
+                    ms := sw_ms
+                else
+                    repeat while (GETCT() - tb) +>= clkMs
+                        tb += clkMs
+                        ms++
+                if ms >= nextAt
+                    if sp_n < SAMPLE_MAX
+                        year, month, day, hour, minute, second := sd.getDate()
+                        if sp_mode == SP_BY_STOPWATCH
+                            ms := sw_ms                         ' the count when the answer came back
+                        else
+                            repeat while (GETCT() - tb) +>= clkMs
+                                tb += clkMs
+                                ms++
+                        sp_secs[sp_n] := sd.debugDateToDay(year, month, day) * SECONDS_PER_DAY + hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second
+                        sp_ms[sp_n] := ms
+                        sp_n++
+                    repeat while nextAt <= ms
+                        nextAt += sp_period
+            sp_busy := 0
+
+PRI samplerGo(periodMs, mode) | t0
+' Start a run: clear the log, set the period and the way it counts, and wait, bounded, until the
+' sampler is reading.
+'
+' @param periodMs - The period, in ms
+' @param mode - SP_BY_SLICES or SP_BY_STOPWATCH
+' @local t0 - GETCT() when the run was asked for
+
+    samplerStopRun()
+    sp_n := 0
+    sp_period := periodMs
+    sp_mode := mode
+    sp_cmd := SP_RUN
+    t0 := GETCT()
+    repeat until sp_busy OR msSince(t0) >= HELPER_WAIT_MS
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

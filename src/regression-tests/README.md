@@ -20,7 +20,6 @@ Automated regression test suite for the P2 SD Card Driver. All tests execute on 
 | **Multiblock Tests** | Multi-sector streamer DMA transfers (CMD18/CMD25) | 7 |
 | **Raw Sector Tests** | Direct sector read/write, large LBA addressing | 14 |
 | **Format Tests** | FAT32 structure validation, cross-OS compatibility | 57 |
-| **Subdirectory Ops Tests** | Cross-buffer cache coherence, empty files, subdir operations | 18 |
 | **Core Total** | | **333** |
 
 ### Additional Test Suites
@@ -38,8 +37,18 @@ Automated regression test suite for the P2 SD Card Driver. All tests execute on 
 | **FIFO Tests** | String FIFO (isp_string_fifo) inter-cog communication | 21 |
 | **Cog CWD Tests** | Per-cog working directory isolation, multi-cog CWD independence | 5 |
 | **Stress Tests** | Concurrent reader/writer integrity, rapid open/close under contention | 4 |
-| **Timestamp Tests** | setDate/getDate round-trip, parameter validation bounds, live clock advance, creation/modification stamps; the 64-bit anchor clock across holds and scans longer than a counter wrap, setDate's exact lag, getDate() served by the worker (behind a long command, refused while its own async is outstanding), and a reading behind a concurrent setDate | 8 |
-| **Clock Start Tests** (`SD_RT_clock_start_tests`) | The clock's start under simulated erratum E3 (larger reading, settle rule, straddle, per-reading check) and the sleeping idle worker (wake rate, wake latency, no lost wake-up), getDate() from a cog newly started in an idle group, and, on real silicon, a card deadline held across the closing rollover of an idle cog group of four (worker in cogs 4-7). New suite: its row in the count table below is not yet added | - |
+| **Timestamp Tests** | setDate/getDate round-trip, parameter validation bounds, live clock advance, the calendar carries and the clamp at 2107, the 64-bit anchor clock across holds and scans longer than a counter wrap, setDate's exact lag, getDate() served by the worker (behind a long command, refused while its own async is outstanding), a reading behind a concurrent setDate, and the write date and time stamped into a file's directory entry | 8 |
+| **Clock Start Tests** (`SD_RT_clock_start_tests`) | The clock's start under simulated erratum E3 (larger reading, settle rule, straddle) and the sleeping idle worker (wake rate, wake latency, no lost wake-up); on real silicon, getDate() from a cog newly started in an idle group and a card deadline held across the closing rollover of an idle cog group of four (worker in cogs 4-7). It reads no directory entry | - |
+| **Smoke Tests** (`SD_RT_smoke_tests`) | What every build of the driver must do, whatever feature flags it carries: a three-sector file written and read back through the handle API and compared with the run's nonce pattern, a remount and a read of the last sector, a delete. With the raw tier in the build it also reads the file raw through its own FAT chain. It names no `SD_INCLUDE_*` flag; `run_regression.sh --flags <set>` builds it with the set's flag | - |
+| **High-Speed Integrity Tests** (`SD_RT_hs_integrity_tests`) | Data integrity in verified high-speed mode: raw single- and multi-block writes and reads, a file across clusters, four files at once, async I/O and three cogs at once, each proven at the default rate by raw reads; a known answer opens and closes the window (`-D HSI_MUTATE` must print "instrument BROKEN"); NOT RUN on a card the card table does not know to switch to high speed | - |
+| **Write/Read/Seek Tests** (`SD_RT_write_read_seek_tests`, tier 2) | One handle with calls of more than one silo interleaved on it, judged by the handle's answers and by raw reads: a cross-boundary in-place overwrite follows the chain, `E_BAD_CHAIN` at planted links, an unsynced write survives a cross-sector seek | - |
+| **Mount Interaction Tests** (`SD_RT_mount_interaction_tests`, tier 2) | What the card init leaves behind and mount() reads, and what a mount does to an open session: the exhausted SPI-ceiling probe, high speed across unmount and mount, a double mount, FSInfo trust, a root directory away from cluster 2 | - |
+| **Lifecycle Tests** (`SD_RT_lifecycle_tests`) | The driver's lifecycle and identity, the lowest suite in the sweep: the version and feature reports, `start()` refusing each bad pin geometry, an empty lock pool and a chip with no free cog, `start()` on a stopped and a running driver, `stop()` with nothing started and after a raw session, a CMD0 reaching the card at `stop()`, `unmount()` in RAW mode, and the demo serial object's lock held for as long as any start is outstanding | - |
+| **File Write Tests** (`SD_RT_file_write_tests`) | The file-write silo: `createFileNew()`, `openFileWrite()`, `writeHandle()`, `syncHandle()`, `syncAllHandles()` and `closeFileHandle()`, each judged by raw reads alone through the file-map oracle (directory entry, both FAT chains, the data, nothing else changed, FSInfo) and the idle flush; no driver read call is made | - |
+| **Session Tests** (`SD_RT_session_tests`) | The driver session: `stop()` with other cogs queued behind it or racing it, a worker stopped by COGSTOP or over-written by a COGINIT, a caller that stops inside its own append, a `start()` that never publishes its worker, the return of the session's two hardware locks, and the worker's stack. Needs the test hooks | - |
+| **Test Hooks Tests** (`SD_RT_test_hooks_tests`) | The driver's test hooks that other suites use as fixtures: each does what its documentation says, read back raw, counted by the driver's transfer counters, or through the file-map oracle (cache invalidation, named-sector and nth-transfer failures, cluster and directory-entry limits, lost-cluster return, erase block) | - |
+| **Fsck Tests** (`SD_RT_fsck_tests`, `--include-format`) | See the paragraph below the table | - |
+| **Coherence Tests** (`SD_RT_coherence_tests`, tier 2) | A directory sector changed behind a listing or a lookup, by a create, a delete or a raw multi-block rewrite, and the file layer's next call sees it; judged by name against the raw sector, never by a count | - |
 | **Async I/O Tests** | Non-blocking read/write, isComplete polling, cancelAsync, multi-cog interleave, per-cog ownership, same-cog busy guard, failure paths (injected read failure, partial count, collect-time errors) | 13 |
 | **Defrag Tests** | fileFragments, isFileContiguous, compactFile, createFileContiguous, duplicate-create leak witness, bystander-chain integrity across a compaction, next-fit allocation | 14 |
 | **FAT Chain Tests** | Cross-boundary overwrite follows the FAT chain; mid-sector append preserves leading bytes | 2 |
@@ -59,7 +68,7 @@ Automated regression test suite for the P2 SD Card Driver. All tests execute on 
 > the check that found this. **Update it, and the four copies the checker lists, from the next
 > run's `ShowTestEndCounts()`.**
 
-**Fsck Tests** (`SD_RT_fsck_tests`, layer L4, runs only with `--include-format` because it erases the card): the read-only audit and fsck engine run over a 512 MB volume the suite formats for itself, and over copies of it whose boot sectors, FATs and directories are changed raw and put back: corrupt geometry, a root directory away from cluster 2, volumes the FAT specification allows or refuses, planted directory trees and chains, injected read faults. The suite formats the whole card again at its end. It has no row in the tables above yet: its count moves into them at closeout with every other count.
+**Fsck Tests** (`SD_RT_fsck_tests`, layer L4, runs only with `--include-format` because it erases the card): the read-only audit and fsck engine run over a 512 MB volume the suite formats for itself, and over copies of it whose boot sectors, FATs and directories are changed raw and put back: corrupt geometry, a root directory away from cluster 2, volumes the FAT specification allows or refuses, planted directory trees and chains, injected read faults. The suite formats the whole card again at its end. Its row in the table above has no count yet: it moves in at closeout with every other count. A row whose count cell reads `-` is a suite whose count has not been taken yet; it moves at closeout too.
 
 **How a test is counted.** One test is one *executed* `utils.startTest()` call — the same
 unit the framework prints as `* Test #N`. Every suite, including `SD_RT_multiblock_tests`
@@ -75,9 +84,8 @@ Two corrections apply, and together they mean **the grep is a hint, not the numb
 
 1. **A `startTest()` inside a helper executes once per call** — the mount suite's `corruptCase()`
    helper runs 4 times, so a grep count of 40 executes as 43.
-2. ⛔ **A `startTest()` inside a loop executes once per iteration.**
-   `SD_RT_write_integrity_tests` has **four** source occurrences and executes **thirteen** tests —
-   `repeat idx from 0 to 6` and `repeat idx from 0 to 3` wrap two of them.
+2. ⛔ **A `startTest()` inside a loop executes once per iteration.** A `startTest()` written once
+   inside `repeat idx from 0 to 6` opens seven tests, so a grep of the source undercounts by six.
 
 **So the authoritative total is the figure a full regression run reports**, not a static count.
 *Recorded 2026-08-26, after the grep disagreed with the per-suite table above and the table turned
@@ -86,7 +94,7 @@ out to be right.*
 > ⚠ **THE TOTALS BELOW ARE STALE AND ARE DELIBERATELY NOT GUESSED.** The suite count is now **30**
 > (`SD_RT_v180_contract_tests` and `SD_RT_guard_limb_tests` were added after the 28 the rows
 > below were written for). The **grand totals need
-> the next regression run**, because `mount` and `write_integrity` cannot be resolved from source.
+> the next regression run**, because suites that open tests in helpers or loops cannot be resolved from source.
 > Substituting one unverified number for another would defeat the point of the check that caught
 > this.
 >
@@ -157,6 +165,37 @@ What it does for you:
 Exit code 0 means every suite ran, every suite passed, and the card ended clean.
 `./run_regression.sh --help` lists all options.
 
+### Build arms
+
+The default sweep builds each suite the way the suite asks: its own feature flags and
+`SD_INCLUDE_STACK_CHECK`, which puts a check in front of every worker command. No user build carries
+that check. A build arm builds the suites another way, so the build a user ships is run too. An arm is a
+subset: it certifies only its own configuration, builds the suites that honor it, prints the ones it left
+out and why, and names itself in the verdict. An arm refuses `--run-only`, because the binaries beside the
+sources would then be taken for the default build's, and it skips the shipped-consumer compile phase.
+
+| Option | What it builds |
+|--------|----------------|
+| `--user-build` | Every suite with `-D RT_USER_BUILD`, which takes `SD_INCLUDE_STACK_CHECK` out of the suite's flag block and the worker state out of the observer's call. A test that reads the worker's queue block, which exists only with the check, is opened and marked NOT RUN under this symbol |
+| `--flags <set>` | `SD_RT_smoke_tests` with the named flag alone (`speed` carries `REGISTERS` too, which the driver requires), plus the set's feature suites with the set's expanded flag list and `-D RT_FLAGS_FROM_BUILD`, which makes a feature suite drop its own flag block. A feature suite whose flag block does not honor that symbol is listed as owed, and a set with an owed suite exits non-zero. A flag build is a user build and does not combine with the other knobs, `--layer` or `--only`. Sets: `core`, `async`, `defrag`, `raw`, `registers`, `speed`, `health`, `debug`, `instrument`, `test_hooks`, `all`, `demo` |
+| `--max-open-files 1\|8` | The handle pool at 1 or 8 slots instead of 6, with `-D RT_MAX_OPEN_FILES_1` or `_8`. A suite honors it with an `#ifdef RT_MAX_OPEN_FILES_` line choosing its driver declaration's override; `isp_rt_filemap` follows the same symbols, so one driver image is linked |
+| `--debug-channels <list>` | The L0 suites (unless `--layer` or `--only` chose others) with `-D SD_DBG_<NAME>` for each channel in the list: `init`, `mount`, `file`, `dir`, `sector`, `status`, `ident`, `hspeed`, `api`, `recover`. At most two: with three lit the debug() strings overrun the 16 KB table and the build fails |
+| `--clock <MHz>` | Every suite at one system clock: 200, 201, 250, 251, 300, 301, 320 or 340 (anything else exits 64), with `-D SD_TEST_CLK_<MHz>`; 320 passes nothing. It combines with every other knob. The format, identify, audit and fsck vehicles keep their own clocks |
+| `--hs-always` | Every mount negotiates high speed: `-D SD_TEST_HS_ALWAYS` alone; the driver takes it to imply `SD_INCLUDE_SPEED` and `SD_INCLUDE_REGISTERS`. The driver starts every mount in `HS_ALWAYS` and resets it to `HS_ALWAYS` at unmount. It does not combine with `--flags` |
+
+`--user-build`, `--max-open-files` and `--debug-channels` combine, and each narrows the roster.
+
+### The shipped programs
+
+`tools/run_shipped_programs.sh` runs each shipped program once on the bench and judges its transcript by
+markers: it must reach `END_SESSION`, the generic failure scan must find nothing, every required marker
+must appear as often as it must, and no forbidden text may appear. The programs are the card
+characterizer, the benchmark, the demo shell and the four examples. The demo shell is built with
+`-D SHELL_SELFTEST`, an arm compiled out of the shipped build, which feeds a fixed script to the shell's
+own parser and dispatcher; the serial input path is not exercised. A bench run writes the card and needs
+`--card-is-scratch`. `--list`, `--build-only`, `--judge <program> <log>` and `--self-test` need no card;
+`--self-test` breaks every passing fixture on purpose and requires each break to fail.
+
 ### Running Individual Suites
 
 For iterating on one suite. `run_test.sh` never reformats the card — the runner
@@ -180,8 +219,16 @@ cd tools/
 ./run_test.sh ../src/regression-tests/SD_RT_multiblock_tests.spin2
 ./run_test.sh ../src/regression-tests/SD_RT_raw_sector_tests.spin2
 
-# Subdirectory and cache coherence tests
-./run_test.sh ../src/regression-tests/SD_RT_subdir_ops_tests.spin2
+# Cache coherence and mount interaction tests
+./run_test.sh ../src/regression-tests/SD_RT_coherence_tests.spin2
+./run_test.sh ../src/regression-tests/SD_RT_mount_interaction_tests.spin2 -t 360
+
+# Smoke and high-speed integrity tests
+./run_test.sh ../src/regression-tests/SD_RT_smoke_tests.spin2 -t 120
+./run_test.sh ../src/regression-tests/SD_RT_hs_integrity_tests.spin2 -t 540
+
+# Write, read and seek tests (tier 2)
+./run_test.sh ../src/regression-tests/SD_RT_write_read_seek_tests.spin2 -t 120
 
 # CRC error injection and recovery tests
 ./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2
@@ -194,8 +241,9 @@ cd tools/
 ./run_test.sh ../src/regression-tests/SD_RT_cogcwd_tests.spin2
 ./run_test.sh ../src/regression-tests/SD_RT_stress_tests.spin2
 
-# Timestamp and async I/O tests
-./run_test.sh ../src/regression-tests/SD_RT_timestamp_tests.spin2
+# Timestamp, clock start and async I/O tests
+./run_test.sh ../src/regression-tests/SD_RT_timestamp_tests.spin2 -t 600
+./run_test.sh ../src/regression-tests/SD_RT_clock_start_tests.spin2 -t 600
 ./run_test.sh ../src/regression-tests/SD_RT_async_tests.spin2 -t 120
 
 # Defrag tests
@@ -337,6 +385,32 @@ All test files use the shared `isp_rt_utilities.spin2` framework.
 
 `isp_bus_monitor.spin2` is the SD-bus capture cog, which runs on fixed cog 7. Every suite declares it and leaves it idle, so the object is compiled into every suite but never armed. A bench build that arms it is the only path that starts the cog.
 
+### The system clock of a test build
+
+A build picks its clock with at most one `-D SD_TEST_CLK_<MHz>` symbol (200, 201, 250, 251, 300, 301 or
+340); no symbol is 320 MHz, the formal ceiling. A symbol is used because pnut-ts takes `-D <symbol>` and
+refuses `-D <symbol>=<value>`. `run_regression.sh --clock <MHz>` passes it.
+
+**Every program sets `_CLKFREQ` in its own `CON`, from the same symbols.** The compiler does not take
+`_CLKFREQ` from an object constant: `_CLKFREQ = utils.RT_CLKFREQ` compiles and leaves the clock at its
+default. The chain is the first thing in a suite's `CON` (see the template). `isp_rt_utilities` holds the
+hand values for the same symbols, entered from the driver's formulas and never computed from the driver:
+
+| Constant | Meaning |
+|----------|---------|
+| `RT_CLKFREQ` | The system clock, in Hz |
+| `RT_DEFAULT_HP` | The SPI half-period at the default rate: `ceil(RT_CLKFREQ / 50 MHz)`, at least 4 |
+| `RT_DEFAULT_HZ` | `getSPIFrequency()` at the default rate for a card whose TRAN_SPEED is 25 MHz: `RT_CLKFREQ / (2 * RT_DEFAULT_HP)`, rounded up to a whole Hz |
+| `RT_HS_HZ` | `getSPIFrequency()` in verified high-speed mode, where the half-period is 4 at every clock: `RT_CLKFREQ / 8`, rounded up |
+
+`prepWatchedStack()` runs a check at the start of every run. It prints
+`* CLOCK: clkfreq=<Hz> RT_CLKFREQ=<Hz> default_hp=<n> default_hz=<Hz> hs_hz=<Hz>`, so the transcript names
+its own clock, and when the two clocks differ it prints `*  CLOCK MISMATCH` and fails a test of its own
+before any test of the suite opens. A program whose own chain has drifted from the framework's fails
+there. A program whose default is not 320 MHz sets its own with an in-file `#define` before its chain: the
+benchmark gives itself `SD_TEST_CLK_300` when the build line names no clock, because 300 MHz runs the SPI
+clock at exactly 25 MHz.
+
 ### Proving the framework itself
 
 A suite's verdict means something only if the framework that scores it and the scripts that read its log are
@@ -373,7 +447,25 @@ that needs more adds to it and leaves the skeleton alone.
 ```spin2
 {Spin2_v46}                                 ' the file's first line
 CON
-    _CLKFREQ = 320_000_000
+
+' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
+#ifdef SD_TEST_CLK_200
+     _CLKFREQ        = 200_000_000
+#elseifdef SD_TEST_CLK_201
+     _CLKFREQ        = 201_000_000
+#elseifdef SD_TEST_CLK_250
+     _CLKFREQ        = 250_000_000
+#elseifdef SD_TEST_CLK_251
+     _CLKFREQ        = 251_000_000
+#elseifdef SD_TEST_CLK_300
+     _CLKFREQ        = 300_000_000
+#elseifdef SD_TEST_CLK_301
+     _CLKFREQ        = 301_000_000
+#elseifdef SD_TEST_CLK_340
+     _CLKFREQ        = 340_000_000
+#else
+     _CLKFREQ        = 320_000_000
+#endif
 
     ' Per-cog debug-INTERRUPT enable, one bit per cog: a cog outside it neither prints nor
     ' takes the debug interrupt. The printing cogs are the observer (cog 0), the suite (cog 1)
@@ -385,12 +477,25 @@ CON
     DEBUG_BAUD   = 2_000_000
     DEBUG_MASK   = utils.RT_DEBUG_MASK      ' the channels every suite shares (see "Keeping the DEBUG data under the cap")
 
-    SD_CS = mon.SD_CS, SD_MOSI = mon.SD_MOSI, SD_MISO = mon.SD_MISO, SD_SCK = mon.SD_SCK   ' the Edge socket, whose pins the bus monitor owns
+    ' The Edge socket, whose pins the bus monitor owns; -D SD_PINS_EXTERNAL selects the external header
+#ifdef SD_PINS_EXTERNAL
+    SD_CS   = 20
+    SD_MOSI = 19
+    SD_MISO = 18
+    SD_SCK  = 21
+#else
+    SD_CS   = mon.SD_CS
+    SD_MOSI = mon.SD_MOSI
+    SD_MISO = mon.SD_MISO
+    SD_SCK  = mon.SD_SCK
+#endif
 
     SUITE_STACK_LONGS = 1024
 
 #pragma exportdef SD_INCLUDE_ALL            ' or the specific SD_INCLUDE_* flags the suite needs
+#ifndef RT_USER_BUILD                       ' set by run_regression.sh --user-build, the build a user ships
 #pragma exportdef SD_INCLUDE_STACK_CHECK    ' every driver suite: the only way it can see a worker-stack overflow
+#endif
 
 OBJ
     sd    : "micro_sd_fat32_fs"
@@ -411,7 +516,11 @@ PUB go() | suiteCog
     utils.declareSuite(3, 2, @cardDependentTests)   ' tests, checks in the tests not card-dependent, that list; counted from a transcript (see THEORY-OF-OPERATIONS.md, 2.4)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+#ifdef RT_USER_BUILD
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)   ' no STACK_CHECK in this build: no worker state to give
+#else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)   ' the only call to it
     debug(" ")
@@ -448,6 +557,13 @@ A test that runs several records of the same checks (a loop) calls `utils.setChe
 `setCheckCountPerTest()`, so the declared total is records times checks. The declaration's numbers are counted from a
 transcript and corrected the way `THEORY-OF-OPERATIONS.md` (section 2.4) describes; the `3, 2` above are the template's
 own: its three tests (the worker's cog, the label, the closing test) and the closing test's two checks.
+
+**The two guards the build arms need.** A suite takes part in `--user-build` when its flag block puts the
+`SD_INCLUDE_STACK_CHECK` export behind `#ifndef RT_USER_BUILD` and gives `observeSuiteCog()` no worker state
+(`0`) under that symbol, as the template does; without the check in the build, `@sd.workerStackState` does not
+exist. A suite takes part in `--flags` when its own flag exports sit behind `#ifndef RT_FLAGS_FROM_BUILD`, so
+the build line's flags are the only ones. A suite whose tests read the worker's queue block opens those tests
+under `RT_USER_BUILD` and marks them NOT RUN.
 
 **The cog map.** Every suite launches onto the same fixed ids, each launch behind
 `utils.cogFreeForLaunch()`, which refuses (a scored failure, nothing launched) when the cog is
