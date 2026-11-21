@@ -14,9 +14,11 @@ It is a **quick format**. It rewrites the filesystem structures and makes the ca
 new filesystem. It does not overwrite the old data area.
 
 **It formats at once.** The program asks for no confirmation, because a headless run has no one to ask, and it formats
-whatever card is seated. It does not check the card's identity. The refusal to format the cards that must never be
-formatted lives in the catalog runner and in `run_regression`'s card gate (`tools/card_gate.py`), not in the utility:
-the utility is the user's own, and formats the card it is given.
+whatever card is seated. The build a user makes does not check the card's identity: the utility is the user's own, and
+formats the card it is given. It prints the card's CID before the first write (a `REG-CID:` line, in a build with
+`SD_INCLUDE_REGISTERS`), and says so when the CID cannot be read. The project's own test runners build it with a define
+that adds a refusal before the first write (see [The bench build](#the-bench-build)); the host's card gate
+(`tools/card_gate.py`) judges the card before those runs as well.
 
 The utility writes through the driver's raw sector calls (`initCardOnly` + `writeSectorRaw` / `writeSectorsRaw`),
 and reads back through `readSectorRaw`.
@@ -37,6 +39,10 @@ and reads back through `readSectorRaw`.
 - The driver must be unmounted. While a filesystem is mounted, `initCardOnly()` returns `E_NOT_MOUNTED`.
 - If the driver's worker is already running, the pins must be its pins. Any other pin set returns `E_BAD_PIN_CONFIG`;
   call `stop()` first to move to other pins.
+- The top-level program defines `SD_INCLUDE_RAW` and `SD_INCLUDE_HEALTH`. The driver image a program shares is built
+  with the top-level file's feature set only, so the library's own defines do not reach it, and without those two the
+  program does not compile. `SD_INCLUDE_REGISTERS` as well makes the format read and print the card's CID before it
+  writes; `SD_format_card.spin2` defines all three.
 
 ## Layout
 
@@ -60,7 +66,7 @@ multiple of the cluster size as a card sector.
 
 ### Worked example
 
-A card of 122,138,624 sectors (128 GB): volume = 122,138,624 − 8,192 sectors, which is more than 32 GB, so 64 sectors
+A card of 122,138,624 sectors (a 64 GB card: 62.5 GB, 58 GiB): volume = 122,138,624 − 8,192 sectors, which is more than 32 GB, so 64 sectors
 per cluster. The FAT size is 14,909 sectors; reserved = 70; FAT1 starts at sector 8,262, FAT2 at 23,171, and the data
 area at 38,080 with 1,907,821 clusters.
 
@@ -100,7 +106,7 @@ rule failed:
 |--------|---------|
 | Card too small | The card ends inside the partition start plus the 32 reserved sectors (8,224 sectors) |
 | Volume ends before its data area | The volume is too small to hold its own reserved area and FATs |
-| Too few clusters | Fewer than 65,541 |
+| Too few clusters | Fewer than 65,541. The size-based table never chooses fewer than 8 sectors per cluster, so a volume below about 525,400 sectors (about 256 MB) is refused at the default; the refusal says that a build with a smaller `FORMAT_SPC_` value gives more clusters |
 | Too many clusters | More than `$0FFFFFE5`, which a `FORMAT_SPC_` symbol that is too small can cause |
 
 A card of exactly 2^32 sectors (2 TB) reads as a size of 0, because its count does not fit in 32 bits; the utility says
@@ -219,9 +225,10 @@ The default label is `"P2-XFER    "`.
 
 ## Verification
 
-Verification is part of the result. After the last write the utility clears its compare buffer and re-reads these
-sectors. For each it tests the read's status and compares all 512 bytes with the content its own builder makes for that
-sector:
+Verification is part of the result. After the last write the utility re-reads these sectors. Before each read it fills
+its compare buffer with the complement of every expected byte, so a read that reports success without delivering the
+sector differs at the first byte and fails, even for a sector that is all zeros. For each sector it tests the read's
+status and compares all 512 bytes with the content its own builder makes for that sector:
 
 - the MBR;
 - the boot sector and its backup;
@@ -242,7 +249,8 @@ FATs; the capacity check utility is the tool for that.
 
 Every failure line carries the driver's status code and name. A failed write adds the driver's write diagnostic
 (`getWriteDiag()`), and a failed multi-sector write adds how many sectors the card took. `E_CARD_WEDGED` adds the
-instruction to power cycle the card (not to reseat it). After a failure the utility says what the card is left holding:
+instruction to power cycle the card (not to reseat it). A bench build's refusal adds a `FORMAT-REFUSED reason=<word>` line ([The bench build](#the-bench-build)). After a
+failure the utility says what the card is left holding:
 
 - nothing written, if the format stopped before the first write;
 - no volume (sector 0 holds no partition table), format again;
@@ -251,16 +259,59 @@ instruction to power cycle the card (not to reseat it). After a failure the util
 ## Allocation-unit alignment
 
 The partition starts on a 4 MB boundary, but the data area starts after the reserved sectors and both FATs, padded only
-to a multiple of the cluster size. On the 128 GB example it starts at sector 38,080, which is not a multiple of 8,192.
+to a multiple of the cluster size. On the 64 GB example it starts at sector 38,080, which is not a multiple of 8,192.
 The SD Physical Layer specification defines allocation units of up to 64 MB (4.13.3.1.2), and the utility reads and
 honours none, so clusters can straddle a card's allocation-unit boundaries. That can cost write speed on some cards. It
 does not affect correctness. The layout is unchanged; aligning it is recorded separately as a performance item.
 
 ## The runner
 
-`SD_format_card.spin2` calls `formatWithLabel(..., "P2-BENCH")`, then `stop()`. It prints `FORMAT SUCCESSFUL!` only if the
-format (including its verification) and the driver's `stop()` both succeeded; otherwise `FORMAT FAILED!`. It then prints
-`END_SESSION`.
+`SD_format_card.spin2` defines `SD_INCLUDE_RAW`, `SD_INCLUDE_HEALTH` and `SD_INCLUDE_REGISTERS`. It prints
+`CLOCK: <Hz>` first, then its banner, then calls `formatWithLabel(..., "P2-BENCH")` and `stop()`. The library prints the
+card's CID straight after the card initialises and before the first write, as `  REG-CID: $xx ...` (16 bytes); when the
+read fails it prints `  CID-READ: status=<n>` and a `WARNING:` line instead, and goes on. The library's own summary ends
+`FORMAT WRITTEN AND VERIFIED`. The runner then prints `FORMAT SUCCESSFUL!` only if the format (including its
+verification) and the driver's `stop()` both succeeded; otherwise `FORMAT FAILED!`. It then prints `END_SESSION`.
+
+The host reads these lines from the transcript: `tools/catalog_pass.sh` and `tools/catalog_generate.py` read the
+`CLOCK:` line, `Sectors/cluster:`, and `FORMAT SUCCESSFUL` or `FORMAT FAILED`; `tools/card_gate.py` reads the `REG-CID:`
+line (a `CID-READ:` line is no `REG-CID:` line, so the card is not named); `tools/run_regression.sh` reads `FORMAT
+SUCCESSFUL`, `FORMAT FAILED` and `Sectors/cluster:`.
+
+## The bench build
+
+A build that defines `FORMAT_EXPECT_CID` refuses some cards before its first write. It is for the project's test
+runners, which format a card they have identified; a user's build does not define it, and then nothing below is compiled.
+
+**How the card is given.** pnut-ts takes a command-line symbol without a value, so the serial number (PSN, CID bytes
+9-12) of the one card the build may format is given as eight symbols `FORMAT_PSN_<position>_<hex digit>`, position 0 the
+most significant digit as the PSN is written. For `$0000_0F14`:
+
+```
+-D FORMAT_EXPECT_CID -D FORMAT_PSN_0_0 -D FORMAT_PSN_1_0 -D FORMAT_PSN_2_0 -D FORMAT_PSN_3_0
+-D FORMAT_PSN_4_0 -D FORMAT_PSN_5_F -D FORMAT_PSN_6_1 -D FORMAT_PSN_7_4
+```
+
+`run_test.sh` passes each with `-D <symbol>`. A position with no symbol stops the build with an error that names the
+position, and so does a build without `SD_INCLUDE_REGISTERS`. The digits are upper case. Each PSN gives its own binary,
+so its md5 belongs to that card.
+
+**The rule.** After the card initialises the library reads the CID into a zeroed buffer and prints it, then refuses,
+in this order:
+
+| Machine line | When |
+|--------------|------|
+| `FORMAT-REFUSED reason=unread` | The CID read failed, or CID bytes 0-14 are all one value (a zeroed buffer is a read that never happened; any other value is a floating or stuck line) |
+| `FORMAT-REFUSED reason=never-format` | The PSN is `$0000_0E2F`, or bytes 0-14 are that card's or differ from them in 5 bits or fewer |
+| `FORMAT-REFUSED reason=wrong-card` | The PSN is not the one the build was given |
+
+The never-format rule is the card table's rule for its never-format row (`src/regression-tests/isp_rt_cards.spin2`,
+the same 15 key bytes and the same `NEAR_MISS_BITS` of 5), carried for that one card, because the shipped utility cannot
+declare the regression suites' table. The table's other rules (the CRC-7, the manufacturer ID, a near miss by model) are
+not carried: they need the table's `MAY_FORMAT` rows, and `tools/card_gate.py` has judged the card before the run.
+
+A refusal prints an `ERROR:` line that says why, then `Nothing was written to the card.`, and the format returns FALSE,
+so the runner prints `FORMAT FAILED!`. The `REG-CID:` line, when the read worked, comes before the refusal.
 
 ## Asynchronous API
 
@@ -271,10 +322,15 @@ destination of the lines differs). The lines go to a FIFO of 15 usable slots tha
 - A second start while a format cog runs is refused (returns FALSE, nothing changes).
 - A failed launch leaves `isDone()` TRUE and `getResult()` FALSE.
 - If the FIFO is full and the reader takes no line for 4 seconds, the output is marked stalled, later lines are dropped,
-  and the format stops before it writes the MBR (a stall after the MBR does not stop the verification).
+  and the format stops before it writes the MBR (a stall after the MBR does not stop the verification). The wait is the
+  FIFO's `putWithin()`; its plain `put()` waits for as long as the FIFO stays full.
+- A line is at most 127 characters, what one FIFO slot holds, on both paths. A formatted line that would be longer is
+  cut and ends in a tilde.
 - The cog calls the driver's `stop()` when it finishes. A `stop()` status other than `SUCCESS` makes the result FALSE.
 - `stopCog()` stops a cog that has not finished (counted as finished with a FALSE result), and returns the driver's
-  `stop()` status.
+  `stop()` status. It reads the done flag once. A cog stopped while it waits on a driver call leaves that call to the
+  driver's worker, which runs every command to its end, and the card is left as a format stopped part way leaves it:
+  format it again.
 
 ## Compatibility with other systems
 

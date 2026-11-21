@@ -69,7 +69,9 @@
 ''     byte a card out of step sends. A leading byte before an R1 and a byte before a command
 ''     are recorded and the call succeeds with the card still ready; a busy line is waited
 ''     out; an unknown data response fails the write and makes the card unknown, and the next
-''     call recovers it; a write that its own re-send rescued leaves the card ready)
+''     call recovers it; a write that its own re-send rescued leaves the card ready; a doubt
+''     raised in a call that then fails on a full disk leaves the card ready; and a rejected data
+''     response leaves the card usable)
 ''
 ''   - Sticky First Failure Reaches Close (a failure the caller walked past on one handle is
 ''     still reported when the handle closes; a clean file does not inherit it)
@@ -80,8 +82,11 @@
 ''     media is read raw, and the card is recovered; each group writes a fixture of its own to the
 ''     scratch pair first)
 ''   - Multi-Block Forced Refusal (a block whose data response is forged $0B on any card: the call
-''     fails, exactly one CMD12 stop is counted, and the card is recovered; a second test judges
-''     that the stop of an accepted block was confirmed, and is NOT RUN on a card that does not)
+''     fails, exactly one CMD12 stop is counted, and the card is recovered, with one recovery ladder
+''     exactly when the call left the card unknown; a second test judges the stop by what the
+''     driver documents for it: a confirmed stop leaves the card ready, and a stop the card did not
+''     confirm, or a busy past the write ceiling, leaves it unknown with no status check made. The
+''     second test is NOT RUN only when the card stopped answering)
 ''   - Multi-Block Streamer Stall On A Write Recovers (a CMD25 whose first block is expired, and
 ''     a second CMD25 stall whose post-write status check is forced to fail)
 ''   - Single-Block Streamer Stall On A Write Recovers (the same through CMD24)
@@ -93,8 +98,12 @@
 ''     card's documented answers are asserted once the armed write has run, by the token the card
 ''     answered: a refused block ($0B, $0D or any other token), a stored block, a block that got no
 ''     data response, a stop the card did not confirm, and a block still busy past the ceiling. The
-''     measured reading decides only whether a scenario is run, before anything is written; an
-''     answer that contradicts it prints a CANARY line. A fault that was not applied at all (the
+''     measured reading decides only whether the CMD25 and CMD24 stall scenarios run, before anything
+''     is written (a reading that cannot be judged leaves their six tests NOT RUN); the stored-block
+''     status-check test runs whatever the reading, and is NOT RUN only on a card whose CMD13 is
+''     flagged unreliable or after a lost card. An answer that contradicts the reading prints a
+''     CANARY line. The armed writes carry patterns of their own, so a second block that landed on
+''     the sector after the scratch sector shows there. A fault that was not applied at all (the
 ''     expiry path did not run, the hook did not fire) and a block that ended with SCK short (which
 ''     this hook cannot cause) are failed checks. Every test keeps its number on every card: a test
 ''     that cannot run is started and recorded NOT RUN with its reason before anything is written,
@@ -110,7 +119,8 @@
 ''
 '' SAFETY: the suite's raw writes to the data area land on two consecutive sectors, the
 '' scratch sector and the one after it, and on the directory-extend fixture's own directory
-'' (the synthetic slots it fills and wipes, in a directory it made), and nowhere else. The pair is chosen by
+'' (the synthetic slots it fills and wipes, in a directory it made, whose first sector the driver
+'' names and the card's own entries confirm before every fill and wipe), and nowhere else. The pair is chosen by
 '' utils.scratchRegion() from the card's own MBR and boot sector: in the highest whole clusters
 '' of the volume's data area, starting on a cluster boundary, which checks that the data area
 '' lies inside the volume and the volume inside the card. The suite reads the FAT1 and FAT2
@@ -124,8 +134,14 @@
 '' holds what the starved streamer drove). The sector before the pair and the one after it
 '' are read before the groups that write known patterns, and again after them, and must not
 '' have changed. The raw writes to FAT[1] and the directory-extend fixture are described below.
-'' On a card the suite may not write, or whose CID cannot be read, every test that writes is
-'' skipped, the reason is printed, and the tests that only read still run.
+'' The suite starts in a raw session (initCardOnly()), and mounts the volume only once the card has
+'' passed the write gate and every setup read has succeeded, because a mounted session's unmount
+'' writes FAT[1] after a failed read of the volume or a mount that found it damaged, with nothing
+'' written by the suite. On a card the suite may not write, or whose CID cannot be read, every test
+'' that writes is skipped, the reason is printed, and the tests that only read still run, in that
+'' raw session: the volume is never mounted and nothing is written to the card. A setup read that
+'' fails on a card that may be written ends the run in the raw session too, before anything is
+'' written, so the card is left as found.
 ''
 '' THE CARD IS LEFT AS THE SUITE FOUND IT WHEN THE SUITE COMPLETES. The suite has early ends
 '' after the write-stall groups' start, and all keep every test's number: each test that would
@@ -136,7 +152,8 @@
 '' failure scored on the first test of the group that found it; the groups that write the pair
 '' after it are NOT RUN, the pair is left alone, and the card still answers, so the cleanup, the
 '' FAT[1] write-back and the free-count check still run. A write-stall control or recovery check
-'' that finds the pair in a state it cannot account for does the same to the groups after it. Some injected failures stop an operation
+'' that finds the pair in a state it cannot account for does the same to the groups after it,
+'' and the closing group still writes the pair back when its clusters read free. Some injected failures stop an operation
 '' after it has committed something, and the safe outcome the driver leaves is a LOST
 '' cluster: allocated, with no directory entry reaching it. The failed ./.. write
 '' leaves the new directory's cluster: its test learns the cluster before the injection, asserts
@@ -245,6 +262,11 @@ CON
 
      ' FAT32 on-disk offsets for the raw FSInfo reads (FAT32 specification).
      BPB_FSINFO_OFFSET     = 48             ' boot sector: FSInfo's sector, relative to the boot sector
+     BPB_ROOT_CLUSTER_OFFSET = 44           ' boot sector: the root directory's first cluster
+     DIR_ATTR_OFFSET       = 11             ' directory entry: the attribute byte
+     DIR_ATTR_DIRECTORY    = $10            ' ... the directory bit
+     DIR_CLUSTER_HI_OFFSET = 20             ' directory entry: the high word of the first cluster
+     DIR_CLUSTER_LO_OFFSET = 26             ' ... and its low word
      FSI_FREE_COUNT_OFFSET = 488            ' FSInfo: free cluster count
      FSI_NEXT_FREE_OFFSET  = 492            ' FSInfo: next-free hint
 
@@ -263,6 +285,9 @@ CON
      SEED_MISREAD        = $4F           ' the misaligned read group's fixture: its first sector
      SEED_MISWRITE       = $63           ' the misaligned write and forced-refusal groups' patterns: the first sector
      SEED_MISWRITE_ARMED = $0E           ' the misaligned write's armed block, a pattern of its own: the first sector
+     SEED_CMD25_ARMED    = $A9           ' the CMD25 stall test's armed write, a pair of its own, so a second block that landed shows
+     SEED_CMD25_STATUS_ARMED = $C7       ' the same for the CMD25 stall test with a failed status check
+     SEED_FORCED_ARMED   = $35           ' the same for the forced refusal's armed write
      SEED_NONE           = -1            ' no second pattern to compare against
 
      ' A pair's second sector is written with its first sector's seed plus this offset. The pattern
@@ -319,7 +344,7 @@ CON
      CMD25_CHECKS_RECOVER_NOMODEL = 4    ' read, buffer replaced, sector 1 kept, neighbours kept
      CHECK_FORGED_CMD13           = 1    ' the status-check test's one extra armed check: the forged status reply taken, or not, as the driver's own path implies
      CMD24_CHECKS_CONTROL         = 5    ' write, read-back, sector, card state ready, next sector read
-     CMD24_CHECKS_ARMED           = 5    ' diagnostic sector, diagnostic code, status, card state, busy-expired flag
+     CMD24_CHECKS_ARMED           = 6    ' diagnostic sector, diagnostic code, status, card state, no re-send, busy-expired flag
      CMD24_CHECKS_ARMED_NO_ANSWER = 5    ' diagnostic sector, diagnostic code, status, card state, busy-expired flag
      CMD24_CHECKS_RECOVER         = 6    ' read, buffer replaced, ladder, sector as the token implies, next sector kept, neighbours kept
      CMD24_CHECKS_RECOVER_NO_ANSWER = 5  ' read, buffer replaced, ladder, next sector kept, neighbours kept
@@ -328,14 +353,17 @@ CON
      CHECKS_RECOVERY_LOST         = 1    ' the recovery read failed: only that failure is scored
      CHECKS_MISALIGN_READ         = 13   ' fixture write, control read and its two sectors, status, count, one stop, R1, outcome, recovery read and its two sectors, neighbours kept
      CHECKS_MISALIGN_WRITE        = 14   ' CMD59 off, control write and read-back, the misaligned write (fails, count), recovery read (status, buffer replaced, ladder bound, sector 1), recovery write and read-back, neighbours kept, CRC setting back, guard
-     CHECKS_FORCED_REFUSAL        = 14   ' control write, control read-back, the forced refusal (status, count, path, stop, CMD12 stops), the busy-expired flag, recovery read, its buffer, its ladder bound, sector 1, neighbours kept, guard
+     CHECKS_FORCED_REFUSAL        = 14   ' control write, control read-back, the forced refusal (status, count, path, stop, CMD12 stops), the busy-expired flag, recovery read, its buffer, its ladder runs, sector 1, neighbours kept, guard
      CHECKS_MISALIGN_WRITE_REFUSED = 3   ' CMD59 off refused, CRC setting back, guard
      CHECKS_CLOSING_FAT           = 7    ' sync, copies compared, two write-backs, two read-backs, remount
-     STALL_TEST_CMD25_ARMED       = 42   ' the numbers of the tests that call scoreCmd25Answered(), for the CANARY line of an unconfirmed stop
+     ' The numbers of the tests open when an unconfirmed stop is met, for its CANARY line: the two
+     ' that call scoreCmd25Answered(), the misaligned write, and the forced refusal's stop test.
+     ' Each must equal the number startTest() gives that test; a test added before them moves them.
+     STALL_TEST_CMD25_ARMED       = 42
      STALL_TEST_CMD25_STATUS      = 44
      TEST_MIS_WRITE               = 49
-     TEST_FORCED_REFUSAL          = 50
-     TRAFFIC1_CHECKS              = 9    ' the leading-byte test: precondition, injection fired, status, state, noted, three only-note checks, counted, ladder
+     TEST_FORCED_STOP             = 51
+     TRAFFIC1_CHECKS              = 9    ' the leading-byte test: precondition, injection fired, status, state, three only-note checks, counted, ladder
      TRAFFIC2_CHECKS              = 10   ' the preselect test
      TRAFFIC3_CHECKS              = 10   ' the unknown-data-response test
      TRAFFIC4_CHECKS              = 9    ' the rescued-write test
@@ -343,7 +371,7 @@ CON
      TRAFFIC6_CHECKS              = 5    ' the rejected-data-response test: the rejection, the next command, a normal write, its read, the block it left
      POS_DRESP_FORGED             = 5120 ' the run's pattern position of the block the rejected write carried
      POS_DRESP_AFTER              = 5632 ' ... and of the normal write that follows it
-     CHECKS_FORCED_STOP           = 2    ' the forced refusal's stop test: the stop confirmed, the card ready after it
+     CHECKS_FORCED_STOP           = 2    ' the forced refusal's stop test: a confirmed stop and the card's state after it, or, for an unconfirmed stop or a busy past the ceiling, no status check and the card unknown
      CHECKS_STALL_READ            = 11  ' control read and its buffer, armed status and count, one stop, the stop count kept by a clear, R1, outcome, recovery read and its buffer, guard
 
      ' A recovery read replaces the dirty fill when at most this fraction of its bytes (1 in
@@ -429,19 +457,24 @@ cidBuf_guard    BYTE    0[utils.GUARD_SIZE]
 ' The sector after the scratch sector, as the card held it before anything was written, and the
 ' known patterns the write-stall tests send (one block per sector, a seed of its own each).
 nextSectorBuffer BYTE   0[BUFFER_SIZE]
+nextSectorBuffer_guard BYTE 0[utils.GUARD_SIZE]
 stallPattern    BYTE    0[BUFFER_SIZE * 2]
 
 ' The sector before the scratch pair and the one after it, as the card held them before the
 ' groups that write known patterns, and again as read after them. The sector after the pair may
 ' not exist (the pair at the card's last sectors); edgeAfterExists says which.
 edgeBeforeBuffer BYTE   0[BUFFER_SIZE]
+edgeBeforeBuffer_guard BYTE 0[utils.GUARD_SIZE]
 edgeAfterBuffer BYTE    0[BUFFER_SIZE]
+edgeAfterBuffer_guard BYTE 0[utils.GUARD_SIZE]
 edgeNowBuffer   BYTE    0[BUFFER_SIZE]
+edgeNowBuffer_guard BYTE 0[utils.GUARD_SIZE]
 edgeAfterExists LONG    0
 
 ' The sector after the scratch sector as the CMD24 stall test's control read it, and what the
 ' write-CRC measurement found (PREMISE_UNMEASURED until it has run), for the tests after it.
 nextBaseline    BYTE    0[BUFFER_SIZE]
+nextBaseline_guard BYTE 0[utils.GUARD_SIZE]
 measuredPremise LONG    PREMISE_UNMEASURED
 
 ' The card's size in sectors as the worker reported it once at setup: the helpers that run between an
@@ -468,8 +501,8 @@ grpStall25      BYTE    "Multi-Block Streamer Stall On A Write Recovers", 0
 grpStall24      BYTE    "Single-Block Streamer Stall On A Write Recovers", 0
 grpMisRead      BYTE    "Multi-Block Misaligned Read Stops With A Clean CMD12", 0
 ttlMisRead      BYTE    "CMD18 misaligned block: CMD12 gets a clean R1 from the one stop the call sends, and the bus still works after", 0
-grpMisWrite     BYTE    "Multi-Block Misaligned Write Is Stopped As Its Outcome Documents And The Card Is Recovered", 0
-ttlMisWrite     BYTE    "CMD25 misaligned block: the status, stop and card state the driver documents for the outcome it reports, the card is recovered before the next command, and a later write lands", 0
+grpMisWrite     BYTE    "Multi-Block Misaligned Write Fails With Nothing Counted And The Card Is Recovered", 0
+ttlMisWrite     BYTE    "CMD25 misaligned block: the call fails with nothing counted, the next read succeeds with the second sector kept, a later write lands, and the neighbours are kept", 0
 grpForced       BYTE    "Multi-Block Forced Refusal Is Stopped With A Counted CMD12 On Every Card", 0
 ttlForced       BYTE    "CMD25 block forced to answer $0B: the call fails E_CRC_ERROR with nothing counted, exactly one CMD12 stop is sent, and the card is recovered before the next command", 0
 ttlForced2      BYTE    "CMD25 block forced to answer $0B: the CMD12 stop is confirmed on an accepted block, and the card is ready after it", 0
@@ -534,6 +567,7 @@ frBusyOut       LONG    0
 frStopCase      LONG    0
 frStopMech      LONG    0
 frCmd13         LONG    0
+frCmd13Before   LONG    0                       ' getLastCMD13() before the forced call: a call that made no status check leaves it as it was
 frCardState     LONG    0
 frChecked       LONG    0
 
@@ -567,6 +601,7 @@ geoFatSectors   LONG    0                       ' sectors per FAT copy
 geoDataSector   LONG    0                       ' first sector of cluster 2
 geoSecPerClus   LONG    0
 geoFsInfoSector LONG    0                       ' the FSInfo sector
+geoRootCluster  LONG    0                       ' the root directory's first cluster (BPB_RootClus)
 
 ' Raw FAT and FSInfo reads by the lost-cluster helpers.
 fatScratch      BYTE    0[BUFFER_SIZE]
@@ -588,7 +623,9 @@ fatDiffFoundTotal LONG  0
 
 ' The two FAT copies, compared FAT_CMP_SECTORS sectors at a time.
 fatCmpCopy1     BYTE    0[BUFFER_SIZE * FAT_CMP_SECTORS]
+fatCmpCopy1_guard BYTE  0[utils.GUARD_SIZE]
 fatCmpCopy2     BYTE    0[BUFFER_SIZE * FAT_CMP_SECTORS]
+fatCmpCopy2_guard BYTE  0[utils.GUARD_SIZE]
 
 CON { suite declaration }
 
@@ -629,24 +666,24 @@ DAT { suite declaration }
 ' for, and a second value when the test has a second reason, shifted by NEEDS_ALT_SHIFT. A NOT RUN
 ' on an unlisted test fails the suite, so a lost card or a taken scratch cluster is accepted only
 ' on the listed tests; the others fail, as they should. A NOT RUN for card-state, volume, clock
-' or timing prints its premise first (utils.notePremise()):
-'   41-47  the CMD25 and CMD24 streamer-stall tests: the branch is the card's answer to a block
-'          with a bad write CRC (refused, stored, or not answered). NOT RUN for cmd-crc when CMD59
-'          is off yet the card refused the bad CRC, and for card-state otherwise (a lost card, a
-'          failed control, a card whose write-CRC reading cannot be judged, a CMD13 flagged
-'          unreliable for 44)
+' or timing prints its premise for that code first (utils.notePremiseFor()):
+'   41-43, 45-47  the CMD25 and CMD24 streamer-stall tests: the branch is the card's answer to a
+'          block with a bad write CRC (refused, stored, or not answered). NOT RUN for cmd-crc when
+'          CMD59 is off yet the card refused the bad CRC, and for card-state otherwise (a lost card,
+'          a failed control, a card whose write-CRC reading cannot be judged)
+'   44     the CMD25 stall with a failed status check: runs whatever the write-CRC reading found,
+'          and is NOT RUN for card-state only after a lost card or on a card whose CMD13 is flagged
+'          unreliable
 '   48     the misaligned CMD18 read: NOT RUN for data-crc on a dummy-CRC card, whose data CRC is
 '          not checked, and for card-state when a group gate keeps it from running
 '   49     the misaligned CMD25 write: NOT RUN for cmd-crc on a card the write-CRC measurement found
 '          refusing a bad CRC with CMD59 already off, and for card-state when a group gate or an
 '          unmeasured premise keeps it
-'   51     the stop of the forced refusal: NOT RUN for card-state when the driver could not confirm
-'          the CMD12 stop of an accepted block, and for timing when the card's busy outlasted the
-'          write ceiling
+'   51     the stop of the forced refusal: NOT RUN for card-state when the card stopped answering
 '   57     the traffic test that forges a leading byte before a status reply, and
 '   60-61  the two that forge a status reply (each NOT RUN on a card whose CMD13 is unreliable): card-state
                 ALIGNL
-cardDependentTests LONG 41 + utils.NEEDS_CARD_STATE + (utils.NEEDS_CMD_CRC << utils.NEEDS_ALT_SHIFT), 42 + utils.NEEDS_CARD_STATE + (utils.NEEDS_CMD_CRC << utils.NEEDS_ALT_SHIFT), 43 + utils.NEEDS_CARD_STATE + (utils.NEEDS_CMD_CRC << utils.NEEDS_ALT_SHIFT), 44 + utils.NEEDS_CARD_STATE, 45 + utils.NEEDS_CARD_STATE + (utils.NEEDS_CMD_CRC << utils.NEEDS_ALT_SHIFT), 46 + utils.NEEDS_CARD_STATE + (utils.NEEDS_CMD_CRC << utils.NEEDS_ALT_SHIFT), 47 + utils.NEEDS_CARD_STATE + (utils.NEEDS_CMD_CRC << utils.NEEDS_ALT_SHIFT), 48 + utils.NEEDS_CARD_STATE + (utils.NEEDS_DATA_CRC << utils.NEEDS_ALT_SHIFT), 49 + utils.NEEDS_CARD_STATE + (utils.NEEDS_CMD_CRC << utils.NEEDS_ALT_SHIFT), 51 + utils.NEEDS_CARD_STATE + (utils.NEEDS_TIMING << utils.NEEDS_ALT_SHIFT), 57 + utils.NEEDS_CARD_STATE, 60 + utils.NEEDS_CARD_STATE, 61 + utils.NEEDS_CARD_STATE, 0
+cardDependentTests LONG 41 + utils.NEEDS_CARD_STATE + (utils.NEEDS_CMD_CRC << utils.NEEDS_ALT_SHIFT), 42 + utils.NEEDS_CARD_STATE + (utils.NEEDS_CMD_CRC << utils.NEEDS_ALT_SHIFT), 43 + utils.NEEDS_CARD_STATE + (utils.NEEDS_CMD_CRC << utils.NEEDS_ALT_SHIFT), 44 + utils.NEEDS_CARD_STATE, 45 + utils.NEEDS_CARD_STATE + (utils.NEEDS_CMD_CRC << utils.NEEDS_ALT_SHIFT), 46 + utils.NEEDS_CARD_STATE + (utils.NEEDS_CMD_CRC << utils.NEEDS_ALT_SHIFT), 47 + utils.NEEDS_CARD_STATE + (utils.NEEDS_CMD_CRC << utils.NEEDS_ALT_SHIFT), 48 + utils.NEEDS_CARD_STATE + (utils.NEEDS_DATA_CRC << utils.NEEDS_ALT_SHIFT), 49 + utils.NEEDS_CARD_STATE + (utils.NEEDS_CMD_CRC << utils.NEEDS_ALT_SHIFT), 51 + utils.NEEDS_CARD_STATE, 57 + utils.NEEDS_CARD_STATE, 60 + utils.NEEDS_CARD_STATE, 61 + utils.NEEDS_CARD_STATE, 0
 
 CON { suite cog }
 
@@ -666,7 +703,7 @@ DAT { suite cog }
     suite_stack     LONG    0[SUITE_STACK_LONGS]
     suite_guard     LONG    0
     suite_done      LONG    0
-    mountStatus     LONG    0                       ' what the suite's mount() returned, for the closing test's stop() expectation
+    startStatus     LONG    0                       ' what the suite's first call, initCardOnly(), returned, for the closing test's stop() expectation
 
 PUB go() | suiteCog
 '' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
@@ -719,17 +756,20 @@ PRI runSuiteBody() | status, stopStatus, bCardLost, bWorkerRunning, bWorkerAtSto
 ' called, so the driver stops and releases its lock, but what they return is the lost card's
 ' and not the driver's: their statuses are printed and the session-close check is NOT RUN.
 '
-' What they return is judged against the hardware, not the history of the mount. The driver
+' What they return is judged against the hardware, not the history of the session. The driver
 ' documents E_NOT_MOUNTED from unmount() exactly when no worker is running, and the worker runs
 ' on a fixed cog (utils.COG_WORKER), so cogchk() of that cog, read before unmount(), says which
-' it is: unmount() returns SUCCESS when the worker is running (after a mount that succeeded, or
-' one refused after the worker started) and E_NOT_MOUNTED when it is not (a mount refused before
-' a worker started). stop() is documented to return SUCCESS whether or not a worker is running,
-' a mount refused before or after its worker started included. The one documented E_NOT_MOUNTED
-' here is after a mount refused with E_DRIVER_BUSY (an earlier session still ending) with no worker
-' running when stop() is called. The cog is read again just before the call, and the expected value
-' never comes from the status under test. A mount that was refused was scored once, by the setup
-' check that ended the run.
+' it is: unmount() returns SUCCESS when the worker is running (a volume mounted, a raw session, or
+' a mount refused after the worker started) and E_NOT_MOUNTED when it is not (the first
+' initCardOnly() refused before a worker started). stop() is documented to return SUCCESS whether
+' or not a worker is running, a call refused before or after its worker started included. The one
+' documented E_NOT_MOUNTED here is after a start refused with E_DRIVER_BUSY (an earlier session
+' still ending) with no worker running when stop() is called. The cog is read again just before the
+' call, and the expected value never comes from the status under test. A start or mount that was
+' refused was scored once, by the setup check that ended the run.
+'
+' A card the suite may not write is never mounted (see runTests()), so here it is in a raw session:
+' unmount() ends it and writes no sector, and stop() finds no volume to unmount.
 '
 ' @local status - unmount()'s status
 ' @local stopStatus - stop()'s status
@@ -742,22 +782,22 @@ PRI runSuiteBody() | status, stopStatus, bCardLost, bWorkerRunning, bWorkerAtSto
     bWorkerRunning := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     bWorkerAtStop := cogchk(utils.COG_WORKER) <> 0
-    expectStop := (mountStatus == sd.E_DRIVER_BUSY AND NOT bWorkerAtStop) ? sd.E_NOT_MOUNTED : sd.SUCCESS
+    expectStop := (startStatus == sd.E_DRIVER_BUSY AND NOT bWorkerAtStop) ? sd.E_NOT_MOUNTED : sd.SUCCESS
     stopStatus := sd.stop()
     utils.startTest(@"unmount() and stop() return what the driver documents for the worker they find")
     if bCardLost
         utils.noteValues2(@"  card lost: unmount() returned %d, stop() returned %d (not scored)", status, stopStatus)
-        utils.notePremise(@"card_answers", 0)
+        utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"card_answers", 0)
         utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"the card stopped answering during the run, so the unmount's FAT[1] write fails for the card's reason and not the driver's")
     else
         utils.noteValues4(@"  worker running at the end of the run: %d, before stop(): %d; unmount() returned %d, stop() returned %d", bWorkerRunning, bWorkerAtStop, status, stopStatus)
         utils.setCheckCountPerTest(2)
         utils.evaluateSubValue(status, @"unmount(): SUCCESS with the worker running, E_NOT_MOUNTED with none", bWorkerRunning ? sd.SUCCESS : sd.E_NOT_MOUNTED)
-        utils.evaluateSubValue(stopStatus, @"stop(): SUCCESS (E_NOT_MOUNTED only after a mount refused E_DRIVER_BUSY with no worker running)", expectStop)
+        utils.evaluateSubValue(stopStatus, @"stop(): SUCCESS (E_NOT_MOUNTED only after a start refused E_DRIVER_BUSY with no worker running)", expectStop)
         utils.showSubTestResults()
     suite_done := 1
 
-PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, testSector, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr, extFatSector, firstErr, closeStatus, armSector, locksBefore, locksAfter, freeAtStart, freeAtChain, chainHead, chainTail, freeAtDir, dirOrphan, freeAtExtend, extCluster, extNext, extCell1, extCell2, bExtMade, bExtArmed, freeCached, errCachedCount, cachedErr, exactErr, knownCount, knownErr, knownFired, bIntact, runState, bExtNameOk, bExtOurs
+PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, testSector, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr, extFatSector, firstErr, closeStatus, armSector, locksBefore, locksAfter, freeAtStart, freeAtChain, chainHead, chainTail, freeAtDir, dirOrphan, freeAtExtend, extCluster, extNext, extCell1, extCell2, bExtMade, bExtArmed, freeCached, errCachedCount, cachedErr, exactErr, knownCount, knownErr, knownFired, bIntact, runState, bExtNameOk, bExtOurs, bTargetOk
 '' Main entry point for fault-injection facility regression tests
 
     debug(" ")
@@ -765,11 +805,17 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
     debug("  SD Card Driver - Error Injection Tests")
     debug("==============================================")
 
-    ' Mount the card first
-    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    mountStatus := status
-    ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
-        debug("ERROR: Could not mount SD card!")
+    ' *** NO VOLUME IS MOUNTED UNTIL THE WRITE GATE HAS PASSED AND EVERY SETUP READ HAS SUCCEEDED. ***
+    ' The session starts raw (initCardOnly()). A mounted session can write FAT[1] at its unmount
+    ' without the suite writing anything: the unmount writes it when a read of the volume failed
+    ' in the session or the mount found the volume damaged. With no volume mounted the driver
+    ' latches no failure and its unmount and stop() write no sector, so the CID gate, the read-only
+    ' tests of a card that is never written, and every setup read below that may fail run raw. The
+    ' volume is mounted once all of them have passed, by remountTrusted().
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    startStatus := status
+    ifnot utils.requireSetup(status == 0, @"SETUP: start the driver and initialize the card raw, with no volume mounted")
+        debug("ERROR: Could not initialize the SD card!")
         return
 
     utils.startTest(@"Driver worker runs on its mapped cog")
@@ -789,6 +835,13 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
     utils.initGuard(@compareBuffer_guard)
     utils.initGuard(@spanBuffer_guard)
     utils.initGuard(@fatScratch_guard)
+    utils.initGuard(@nextSectorBuffer_guard)
+    utils.initGuard(@edgeBeforeBuffer_guard)
+    utils.initGuard(@edgeAfterBuffer_guard)
+    utils.initGuard(@edgeNowBuffer_guard)
+    utils.initGuard(@nextBaseline_guard)
+    utils.initGuard(@fatCmpCopy1_guard)
+    utils.initGuard(@fatCmpCopy2_guard)
     status := sd.readCIDRaw(@cidBuf)
     utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: read the card's CID raw before anything is written")
@@ -823,7 +876,9 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
         utils.note(@"  the tests that write are skipped: no scratch pair could be chosen")
         return
     debug[utils.CH_DETAIL]("   Test sector (top of the volume): ", udec_(testSector), "  clusters ", udec_(clusterOfSector(testSector)), " and ", udec_(clusterOfSector(testSector + 1)))
-    ifnot utils.requireSetup(sd.readSectorRaw(testSector + 1, @nextSectorBuffer) == sd.SUCCESS, @"SETUP: the sector after the scratch sector read for the closing comparison")
+    status := sd.readSectorRaw(testSector + 1, @nextSectorBuffer)
+    utils.checkGuard(@nextSectorBuffer_guard, @"nextSectorBuffer guard")
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: the sector after the scratch sector read for the closing comparison")
         utils.note(@"  the tests that write are skipped: the sector after the scratch sector could not be read")
         testStallRead(testSector)
         return
@@ -862,10 +917,15 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
     if fatDiffStartTotal <> 0
         utils.noteValue(@"  SETUP NOTE: the FAT copies already differ as found, in %d FAT sectors; the closing group allows a difference only in those sectors", fatDiffStartTotal)
 
-    ' The free count the suite reads from FSInfo must be the card's own in every session, so
-    ' the first session is mounted again on a volume planted clean, whatever state the last run
-    ' left FAT[1] in; the end of the suite puts FAT[1] back as it was found.
-    remountTrusted()
+    ' The volume is mounted here for the first time. The free count the suite reads from FSInfo
+    ' must be the card's own in every session, so the volume is mounted on FAT[1] planted clean,
+    ' whatever state the last run left it in; the end of the suite puts FAT[1] back as it was
+    ' found. A mount that is refused leaves the plant behind, so FAT[1] is put back raw at once.
+    status := remountTrusted()
+    ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: FAT[1] planted clean in both FAT copies and the volume mounted")
+        utils.noteValue(@"  the planting or the mount returned %d; the tests that write are skipped", status)
+        putFatFlagsBack()
+        return
 
     ' Start from a known-disarmed state, with no fixture residue from an
     ' aborted prior run (an interrupted suite never reaches its teardown).
@@ -1899,7 +1959,8 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
         ' absent or the suite's own, so this is a safeguard).
         if sd.changeDirectory(@extDirName) == 0
             if extDirIsOurs()
-                rawWipeExtDir(sd.debugGetDirSec(), secPerClus)
+                if extDirTargetOk(sd.debugGetDirSec())
+                    rawWipeExtDir(sd.debugGetDirSec(), secPerClus)
                 sd.changeDirectory(@rootPath)
                 sd.deleteFile(@extDirName)
             else
@@ -1929,7 +1990,13 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
             ' the capped create fails inside allocateCluster before any
             ' directory write, so the boundary survives for the armed and
             ' retry cases.
-            utils.evaluateSubBool(rawFillExtDir(dataSector, secPerClus), @"filled to last-slot boundary", true)
+            ' The sector the raw fill writes is the driver's word, so it is checked against the
+            ' card's own entries first (extDirTargetOk()); a sector that is not the fixture's is
+            ' written nothing.
+            bTargetOk := extDirTargetOk(dataSector)
+            if bTargetOk
+                bTargetOk := rawFillExtDir(dataSector, secPerClus)
+            utils.evaluateSubBool(bTargetOk, @"filled to last-slot boundary, in the directory's first sector as the card's own entries show it", true)
 
             ' Disk-full: cap the FAT at 3 clusters (only root's cluster 2 lies below the
             ' cap, and it is in use). The extension finds no free cluster and is refused
@@ -2001,7 +2068,8 @@ PRI runTests() : bCardLost | status, handle, bytesRead, bytesWritten, errCount, 
             bExtOurs := bExtMade OR extDirIsOurs()                              ' a directory of this name that the suite did not make is never wiped
             if bExtOurs
                 sd.deleteFile(@extWitName)
-                rawWipeExtDir(sd.debugGetDirSec(), secPerClus)
+                if extDirTargetOk(sd.debugGetDirSec())
+                    rawWipeExtDir(sd.debugGetDirSec(), secPerClus)
         sd.changeDirectory(@rootPath)
         if bExtOurs
             status := sd.deleteFile(@extDirName)
@@ -2150,6 +2218,12 @@ PRI readOnlyTests(pWhy) | sector
 ' and the reason is printed first. When the geometry or the scratch pair cannot be had, nothing
 ' runs and the reason for that is printed too.
 '
+' *** CALLED ONLY IN THE RAW SESSION THE SUITE STARTS WITH: NO VOLUME IS EVER MOUNTED ON SUCH A
+' CARD. *** The stalled read fails on purpose, on a sector inside the volume. With a volume mounted
+' the driver would latch that failure, and the closing unmount() or stop() would then write FAT[1]
+' to both FATs. With none mounted it latches nothing, and the raw session's unmount() and stop()
+' write no sector, so nothing here or after it writes the card.
+'
 ' @param pWhy - Why the writing tests are skipped
 ' @local sector - The scratch sector the read stall reads
 
@@ -2230,7 +2304,7 @@ PRI nextState(current, outcome) : state
 '
 ' @param current - The run state before the group
 ' @param outcome - What the group returned
-' @returns state - GROUP_DONE, GROUP_CARD_LOST or GROUP_SCRATCH_TAKEN
+' @returns state - GROUP_DONE, GROUP_CARD_LOST, GROUP_SCRATCH_TAKEN or GROUP_PAIR_BAD
 
     state := (current <> GROUP_DONE) ? current : outcome
 
@@ -2411,7 +2485,7 @@ PRI testMisalignedWrite(testSector, runState) : outcome | bCrcWasOn, premiseStat
 
     outcome := GROUP_DONE
     ' ======================================================================
-    ' TEST GROUP: Multi-Block Misaligned Write Is Stopped As Its Outcome Documents And The Card Is Recovered
+    ' TEST GROUP: Multi-Block Misaligned Write Fails With Nothing Counted And The Card Is Recovered
     ' ======================================================================
     ' *** THIS IS NOT A TEST OF A STREAMER EXPIRY MID-CMD25, AND IT CANNOT BE ONE. ***
     ' As on the read side, setTestForceShortClock() never reaches the expiry (the streamer
@@ -2475,24 +2549,23 @@ PRI testMisalignedWrite(testSector, runState) : outcome | bCrcWasOn, premiseStat
         utils.noteValues3(@"  [misaligned-write] control read-back: status %d, first byte off the pattern in sector 0 %d, in sector 1 %d (-1 = none)", mbWriteStatus, offset0, offset1)
         utils.evaluateSubBool(mbWriteStatus == sd.SUCCESS AND offset0 == -1 AND offset1 == -1, @"control: the pair read back from the card holds the patterns written to it", true)
 
-        ' LIMB 2 -- armed. A misaligned block is a fault, and what the driver does with it is
-        ' judged by what it documents for the outcome it reports, never by a prediction of the
-        ' bytes on the wire. With CMD59 off the card accepts the misaligned block and goes busy
+        ' LIMB 2 -- armed. A misaligned block is a fault, and it is never judged by a prediction of
+        ' the bytes on the wire. With CMD59 off the card accepts the misaligned block and goes busy
         ' programming it, and the token the driver reads comes through a half-byte misalignment
         ' (spec 7.2: the card's bytes are aligned to CS on its own clock count, so each byte read is
         ' the low nibble of one card byte and the high nibble of the next). The byte stream the
         ' derivation predicts -- an $0F where the response should be, after at least one busy byte --
         ' is printed and not scored, because the driver documents no byte stream.
-        ' What it documents is by outcome: a rejected block (fail path 4) returns E_CRC_ERROR for
-        ' $0B and E_WRITE_REJECTED for any other token, and is stopped with CMD12 for $0B and $0D
-        ' and the $FD token otherwise; a block that got no data response (3) returns E_TIMEOUT
-        ' and a block still busy at a gap (5) E_CARD_BUSY, both with no stop; nothing is counted as
-        ' written. The card is left unknown except after a confirmed CMD12 stop.
-        ' Only what the stimulus fixes is asserted: the misaligned block is a fault, so the call
-        ' fails with nothing counted as written, and the media is read raw afterwards. What the
-        ' driver then does about the stop and the card's state depends on the bytes this card sends
-        ' and is not judged here; the stop case is counted on a CANARY line. The armed write carries
-        ' a pattern of its own, so a read-back can tell it from the control write's.
+        ' Which documented outcome the driver reaches (a rejected block on fail path 4, no data
+        ' response on 3, a block still busy at a gap on 5, each with its own status, stop and card
+        ' state) depends on the bytes this card sends, so this test does not judge the status, the
+        ' stop or the card state: it asserts only what the stimulus fixes. The misaligned block is a
+        ' fault, so the call fails with nothing counted as written, and the media is read raw
+        ' afterwards. The fail path, the stop, the stop case and the card state are printed, and an
+        ' unconfirmed stop is counted on a CANARY line. The forced-refusal group below asserts the
+        ' documented status, stop and card state of fail path 4 with a $0B token on every card. The
+        ' armed write carries a pattern of its own, so a read-back can tell it from the control
+        ' write's.
         fillPair(@stallPattern, SEED_MISWRITE_ARMED)
         mbRunsBefore := runsNow()
         sd.setTestForceShortClock(MISALIGN_WITHHELD_TRANSITIONS)
@@ -2544,7 +2617,8 @@ PRI testMisalignedWrite(testSector, runState) : outcome | bCrcWasOn, premiseStat
     restoreStatus := sd.SUCCESS
     if bCrcWasOn
         restoreStatus := sd.setCommandCRCChecking(true)
-    utils.evaluateSubValue(restoreStatus, @"restore: CMD59 is back on, as the mount chose", sd.SUCCESS)
+    utils.noteValues3(@"  [misaligned-write] CRC checking restore: status %d, commandCRCChecking() now %d, as the mount chose %d", restoreStatus, sd.commandCRCChecking(), bCrcWasOn)
+    utils.evaluateSubBool(restoreStatus == sd.SUCCESS AND (sd.commandCRCChecking() <> 0) == (bCrcWasOn <> 0), @"restore: CMD59 is set back as the mount chose it, and commandCRCChecking() reads that setting", true)
 
     ' Every stall and misaligned transfer of the groups above landed in spanBuffer, so its
     ' guard is the one place an overrun by any of them shows. The forced-refusal test that follows
@@ -2564,14 +2638,18 @@ PRI testForcedRefusal(testSector, runState) : outcome | status, failPath, stopMe
 ' stop is sent after its programming busy has ended, as the driver's comment on the forged token
 ' describes. The first test holds what the forged token fixes: the call fails E_CRC_ERROR with
 ' nothing counted as written, exactly one CMD12 stop is sent (none when the card's busy outlasted
-' the write ceiling by the test's own clock), and the card reads and writes after it, with the
-' ladder run at most once. The second test judges the stop itself: a block the card accepted must
-' end with a stop the driver confirmed (an R1 on the grid, or the line held busy), after which the
-' card is ready unless the status check gave a reply that cannot be true. It is NOT RUN for card
-' state, with the measured stop case printed first, on a card whose stop the driver could not
-' confirm, and for timing on a card whose busy outlasted the ceiling. The pair is written with
-' patterns of the group's own first and read back; the second sector, which the refused block never
-' lets the write reach, is read after, and so are the sectors on either side of the pair.
+' the write ceiling by the test's own clock), and the card reads after it, with the recovery ladder
+' run once when the call left the card unknown and not at all when it left it ready. The second
+' test judges the stop by what the driver documents for it. A stop the driver confirmed (an R1 on
+' the grid, or the line held busy) leaves the card ready unless the status check gave a reply that
+' cannot be true. A CMD12 stop the card did not confirm (WSC_UNCONFIRMED), and a busy that outlasted
+' the write ceiling, are each documented to make no status check and to leave the card unknown, so
+' that is asserted: getLastCMD13() still holds what it held before the call (a status check whose
+' reply equalled the earlier one would not show), and the card's state is unknown. An unconfirmed
+' stop is also counted on a CANARY line. The second test is NOT RUN only when the card stopped
+' answering. The pair is written with patterns of the group's own first and read back, the armed
+' write carries a pair of its own, and the second sector, which the refused block never lets the
+' write reach, is read after, and so are the sectors on either side of the pair.
 ' Both are skipped, with their tests counted, when the run state is not GROUP_DONE or the pair is
 ' no longer free.
 '
@@ -2618,7 +2696,11 @@ PRI testForcedRefusal(testSector, runState) : outcome | status, failPath, stopMe
     utils.noteValues3(@"  [forced-refusal] control read-back: status %d, first byte off the pattern in sector 0 %d, in sector 1 %d (-1 = none)", readStatus, offset0, offset1)
     utils.evaluateSubBool(readStatus == sd.SUCCESS AND offset0 == -1 AND offset1 == -1, @"control: the pair read back from the card holds the patterns written to it", true)
 
+    ' The armed write carries a pair of its own, so a second block that landed would show on the
+    ' second sector, which must still hold the control write's pattern.
+    fillPair(@stallPattern, SEED_FORCED_ARMED)
     runsBefore := runsNow()
+    frCmd13Before := sd.getLastCMD13()
     sd.setTestForceDataResponse($0B)
     stopsBefore := sd.getTestCmd12StopCount()
     startCt := getct()
@@ -2637,8 +2719,9 @@ PRI testForcedRefusal(testSector, runState) : outcome | status, failPath, stopMe
 
     ' What the forced token fixes: the call fails E_CRC_ERROR with nothing counted, the block is
     ' rejected, the stop is CMD12 (none only when the card's busy outlasted the ceiling by the
-    ' test's own clock), exactly one is sent, and the card reads and writes after it. How the stop
-    ' ended and the card's state after it are the next test's.
+    ' test's own clock), exactly one is sent, and the card reads after it, the ladder running
+    ' first exactly when the call left the card unknown. How the stop ended and whether the card's
+    ' state after it is the documented one are the next test's.
     utils.evaluateSubValue(status, @"forced $0B: the refused block fails the call with E_CRC_ERROR", sd.E_CRC_ERROR)
     utils.evaluateSubValue(sd.lastRawSectorCount(), @"forced $0B: zero sectors counted as written", 0)
     utils.evaluateSubValue(failPath, @"forced $0B: fail path is 4, the block was rejected", 4)
@@ -2651,7 +2734,8 @@ PRI testForcedRefusal(testSector, runState) : outcome | status, failPath, stopMe
     readStatus := sd.readSectorsRaw(testSector, MISALIGN_SPAN_SECTORS, @spanBuffer)
     utils.evaluateSubValue(readStatus, @"forced $0B: a later CMD18 read succeeds", sd.SUCCESS)
     utils.evaluateSubBool(bufferReplaced(@spanBuffer, BUFFER_SIZE * 2), @"forced $0B: that read replaced the buffer's fill", true)
-    utils.evaluateSubBool(runsNow() - runsBefore <= 1, @"forced $0B: that read ran the recovery ladder at most once", true)
+    utils.noteValues2(@"  [forced-refusal] the card state after the call %d (CS_UNKNOWN is %d)", frCardState, sd.CS_UNKNOWN)
+    utils.evaluateSubValue(runsNow() - runsBefore, @"forced $0B: that read ran the recovery ladder once when the call left the card unknown, and not at all when it left it ready", (frCardState == sd.CS_UNKNOWN) ? 1 : 0)
     offset1 := utils.firstSeededPatternMismatch(@spanBuffer + BUFFER_SIZE, BUFFER_SIZE, SEED_MISWRITE + SEED_SECOND_OFFSET)
     utils.evaluateSubBool(offset1 == -1, @"forced $0B: sector 1, which the refused block never let the write reach, still holds its pattern", true)
     utils.evaluateSubBool(bEdgesCaptured AND edgesUnchanged(testSector), @"the sectors before and after the pair hold what they held before the group wrote", true)
@@ -2659,25 +2743,27 @@ PRI testForcedRefusal(testSector, runState) : outcome | status, failPath, stopMe
     utils.showSubTestResults()
     sd.clearTestErrors()
 
-    ' The stop's own test. A block the card accepted must end with a stop the driver could confirm
-    ' (an R1 on the grid, or the line held busy). A card whose stop the driver cannot confirm is
-    ' NOT RUN for its card state, with the measured stop case printed first and counted on a CANARY
-    ' line; a card whose busy outlasted the write ceiling is NOT RUN for timing.
+    ' The stop's own test, by what the driver documents for the stop it reports. A stop the card
+    ' did not confirm, and a busy past the write ceiling (by the test's own timing), are documented
+    ' to make no status check and to leave the card unknown; a confirmed stop leaves it ready
+    ' unless its status check gave a reply that cannot be true. Only a card that stopped answering
+    ' leaves the test NOT RUN.
     bLost := FALSE
     if readStatus <> sd.SUCCESS
         ifnot cardAnswers(testSector)
             bLost := TRUE
     utils.startTest(@ttlForced2)
     if bLost
-        utils.notePremise(@"card_answers", 0)
+        utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"card_answers", 0)
         utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @txtSkipLost)
-    elseif frBusyOut
-        utils.notePremise(@"busy_out", 1)
-        utils.recordNotRunFor(utils.NEEDS_TIMING, @"the card's busy outlasted the write ceiling, so the driver sent no confirmed stop and the card is unknown by design")
-    elseif frStopMech == sd.WS_STOP_CMD12 AND frStopCase == sd.WSC_UNCONFIRMED
-        utils.notePremise(@"stop_case_unconfirmed", frStopCase)
-        noteUnconfirmedStop(TEST_FORCED_REFUSAL, frStopCase)
-        utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"the card did not confirm the CMD12 stop (no R1 on the grid, no held busy), so the card's state after it is the driver's doubt and not a verdict")
+    elseif frBusyOut OR (frStopMech == sd.WS_STOP_CMD12 AND frStopCase == sd.WSC_UNCONFIRMED)
+        if NOT frBusyOut
+            noteUnconfirmedStop(TEST_FORCED_STOP, frStopCase)
+        utils.noteValues5(@"  [forced-refusal] busy past the ceiling %d, stop %d, stop case %d; last CMD13 before the call %w, after it %w", frBusyOut, frStopMech, frStopCase, frCmd13Before, frCmd13)
+        utils.setCheckCountPerTest(CHECKS_FORCED_STOP)
+        utils.evaluateSubValueHex(frCmd13, @"forced $0B: no status check followed an unconfirmed stop or a busy past the ceiling: getLastCMD13() holds what it held before the call", frCmd13Before)
+        utils.evaluateSubValue(frCardState, @"forced $0B: the card is unknown after an unconfirmed stop or a busy past the ceiling", sd.CS_UNKNOWN)
+        utils.showSubTestResults()
     else
         frChecked := (sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE) == 0           ' a card whose CMD13 is flagged unreliable is sent no status check, so there is no reply to judge
         bImplausible := frChecked AND ((((frCmd13 >> 8) & $80) <> 0) OR ONES (frCmd13 & $FF) >= 3)
@@ -2945,7 +3031,8 @@ PRI testClosing(testSector, freeAtStart, runState) | status, bPairFree, bTakenNo
 ' was lost the three are NOT RUN and nothing is sent to it. When a scratch cluster is taken (found
 ' earlier, or by the free check here) the scratch pair is left alone: its restore test is NOT RUN,
 ' or fails as a setup failure when found here, and the cleanup, the FAT[1] write-back and the
-' free-count check, which need no part of the pair, still run.
+' free-count check, which need no part of the pair, still run. After a write-stall check found the
+' pair in doubt the pair is still written back when its clusters read free.
 '
 ' @param testSector - The suite's scratch sector
 ' @param freeAtStart - The free count the card carried when the suite began
@@ -2968,9 +3055,13 @@ PRI testClosing(testSector, freeAtStart, runState) | status, bPairFree, bTakenNo
     sd.clearTestErrors()
     cleanupTestItems()
 
+    ' The pair is written back when its clusters read free now: after a run that ended GROUP_DONE,
+    ' and after one a write-stall check ended GROUP_PAIR_BAD (stallDataBad), whose later groups left
+    ' the pair alone but the stall tests had written their patterns to it. A pair the setup found
+    ' changed before the first write (GROUP_PAIR_BAD with stallDataBad clear) is left as it is.
     bPairFree := FALSE
     bTakenNow := FALSE
-    if runState == GROUP_DONE
+    if runState == GROUP_DONE OR (runState == GROUP_PAIR_BAD AND stallDataBad)
         bPairFree := scratchPairFree(testSector)
         bTakenNow := NOT bPairFree
 
@@ -3000,7 +3091,7 @@ PRI testClosing(testSector, freeAtStart, runState) | status, bPairFree, bTakenNo
     elseif bTakenNow
         utils.skipTest(@ttlClosing1, @txtSetupTaken, TRUE)
     else
-        skipPremise(@ttlClosing1, utils.NEEDS_CARD_STATE, @"run_state", runState, @txtSkipTaken)
+        skipPremise(@ttlClosing1, utils.NEEDS_CARD_STATE, @"run_state", runState, gateReason(runState))
 
     ' Every FAT write the driver makes goes to both copies, so after a flush the two
     ' copies are identical byte for byte. A raw write that lands on one copy, or a
@@ -3041,11 +3132,14 @@ PRI testStallWrites(testSector) : code | premise, pSkip, bLost
 ' The seven write tests that meet a card with a block that does not arrive whole: the CMD25
 ' streamer stall (four tests) and the CMD24 streamer stall (three). What the card does
 ' with such a block depends on whether it enforces the write CRC, so that is measured first
-' (measureWriteCrc()) and every test branches on the measurement. A measurement that gives no
+' (measureWriteCrc()); the measurement decides whether the plain scenarios run, and each armed and
+' recovery test then branches on the token the card answered. A measurement that gives no
 ' reading (PREMISE_UNMEASURED) is a SETUP FAILURE: the first test is scored red and the other
 ' six are NOT RUN, so all seven keep their numbers. A reading the tests cannot judge (the CMD59
-' setting and the measurement disagree) leaves every test NOT RUN, because blaming the driver for
-' a card outside the assumption would be wrong; that is decided before anything is written. Once
+' setting and the measurement disagree) leaves the six tests of the plain CMD25 and CMD24
+' scenarios NOT RUN, because blaming the driver for a card outside the assumption would be wrong;
+' that is decided before anything is written. The stored-block status-check test runs whatever
+' the reading, since it scores the branch of the token the card answered. Once
 ' the armed write has run nothing is NOT RUN: a fault that was not applied, and a block that ended
 ' with SCK short (the hook leaves SCK alone), are failed checks in the armed test, and every
 ' outcome the driver documents (a stored block, a refusal in any token, a block with no data
@@ -3113,7 +3207,7 @@ PRI testStallWrites(testSector) : code | premise, pSkip, bLost
     if stallTestCmd24(testSector, premise, pSkip)
         pSkip := @txtSkipLost
         bLost := TRUE
-    utils.noteValues2(@"  stall coverage: the write-CRC premise is %d (0 accepts, 1 refuses; any other leaves all seven NOT RUN), the card was lost: %d; with premise 1 the stored-block status test is NOT RUN", premise, bLost ? 1 : 0)
+    utils.noteValues2(@"  stall coverage: the write-CRC premise is %d (0 accepts, 1 refuses; 2 and 4 leave the six plain-stall tests NOT RUN), the card was lost: %d; the stored-block status test runs on every premise unless the card was lost or its CMD13 is flagged unreliable", premise, bLost ? 1 : 0)
     if bLost
         return GROUP_CARD_LOST
 
@@ -3258,7 +3352,7 @@ PRI measureWriteCrc(sector) : premise | crcSetting, crcOn, status, fired, retrie
 
     utils.noteValues9(@"  [write-crc] CMD59=%d state=%d; bad-CRC write: status=%d fired=%u re-sends=%d rung=%d token=%b diag=%d; premise=%d", crcOn, state, status, fired, retries, rung, resp, code, premise)
     utils.noteValues2(@"  [write-crc] the plain write before it returned %d; the read-back found only that sector changed: %d", controlStatus, bKept)
-    utils.note(@"  [write-crc] premise: 0 the card accepts a bad write CRC, 1 it refuses it, 2 CMD59 off yet it refused, 3 no reading, 4 CMD59 on yet it stored it (2 and 4: the tests are NOT RUN)")
+    utils.note(@"  [write-crc] premise: 0 the card accepts a bad write CRC, 1 it refuses it, 2 CMD59 off yet it refused, 3 no reading, 4 CMD59 on yet it stored it (2 and 4: the plain CMD25 and CMD24 stall tests are NOT RUN, and the status-check test still runs)")
     if (sd.cardWarnings() & sd.CW_NO_DATA_CRC) <> 0
         utils.note(@"  [write-crc] dummy-CRC card: the driver put filler in the CRC slot after the hook, so the wire carried filler and this reading is of the filler")
 
@@ -3364,17 +3458,18 @@ PRI premiseNeeds(premise) : needs
 
 PRI skipPremise(pTitle, needs, pName, value, pReason)
 ' Open a test and record it NOT RUN for a capability, with the observation it stands on printed
-' first, in the test (utils.notePremise()), so a NOT RUN for the card's state, the volume, the
-' clock or a moment of the run carries its evidence.
+' first, in the test, for that same capability (utils.notePremiseFor()), so a NOT RUN for the
+' card's state carries its own evidence; one for cmd-crc carries it too, and is judged against the
+' card line.
 '
 ' @param pTitle - The test's title
-' @param needs - The NEEDS_* value the NOT RUN stands for
+' @param needs - The NEEDS_* value the NOT RUN stands for, and the premise is for
 ' @param pName - The observation's name, one word
 ' @param value - What the run measured
 ' @param pReason - Why the test did not run
 
     utils.startTest(pTitle)
-    utils.notePremise(pName, value)
+    utils.notePremiseFor(needs, pName, value)
     utils.recordNotRunFor(needs, pReason)
 
 PRI skipLost(pTitle)
@@ -3609,6 +3704,10 @@ PRI captureEdges(sector) : bOk | statusBefore, statusAfter
     if edgeAfterExists
         statusAfter := sd.readSectorRaw(sector + MISALIGN_SPAN_SECTORS, @edgeAfterBuffer)
     bOk := statusBefore == sd.SUCCESS AND statusAfter == sd.SUCCESS
+    ifnot utils.checkGuard(@edgeBeforeBuffer_guard, @"edgeBeforeBuffer guard")
+        bOk := FALSE
+    ifnot utils.checkGuard(@edgeAfterBuffer_guard, @"edgeAfterBuffer guard")
+        bOk := FALSE
     ifnot bOk
         utils.noteValues2(@"  [neighbours] reading the sector before the pair returned %d, the one after it %d", statusBefore, statusAfter)
 
@@ -3627,6 +3726,8 @@ PRI edgesUnchanged(sector) : bSame | statusBefore, statusAfter
     if edgeAfterExists
         statusAfter := sd.readSectorRaw(sector + MISALIGN_SPAN_SECTORS, @edgeNowBuffer)
         bSame := bSame AND statusAfter == sd.SUCCESS AND utils.bytesEqual(@edgeNowBuffer, @edgeAfterBuffer, BUFFER_SIZE)
+    ifnot utils.checkGuard(@edgeNowBuffer_guard, @"edgeNowBuffer guard")
+        bSame := FALSE
     ifnot bSame
         utils.noteValues2(@"  [neighbours] the sector before the pair or the one after it changed or could not be read (reads returned %d and %d)", statusBefore, statusAfter)
 
@@ -3640,6 +3741,8 @@ PRI nextSectorKept(sector) : bSame | status
 
     status := sd.readSectorRaw(sector + 1, @edgeNowBuffer)
     bSame := status == sd.SUCCESS AND utils.bytesEqual(@edgeNowBuffer, @nextBaseline, BUFFER_SIZE)
+    ifnot utils.checkGuard(@edgeNowBuffer_guard, @"edgeNowBuffer guard")
+        bSame := FALSE
     ifnot bSame
         utils.noteValue(@"  [neighbours] the sector after the scratch sector changed or could not be read (read returned %d)", status)
 
@@ -3711,7 +3814,8 @@ PRI skipGated(pTitle, gate, bFailTaken)
 ' Open a test its group's gate keeps from running. A scratch cluster found taken in this group is a
 ' setup failure and scores the test red; any other gate is NOT RUN for the card's state, with the
 ' gate's value printed as its premise (1 the card stopped answering earlier, 2 a scratch cluster
-' was taken earlier).
+' was taken earlier, 4 a write-stall check found the scratch pair in a state it could not account
+' for), and the reason gateReason() gives for that value.
 '
 ' @param pTitle - The test's title
 ' @param gate - A groupGate() value other than GROUP_DONE
@@ -3864,17 +3968,20 @@ PRI fillPair(pBuf, seed)
     utils.fillBufferWithSeededPattern(pBuf, BUFFER_SIZE, seed)
     utils.fillBufferWithSeededPattern(pBuf + BUFFER_SIZE, BUFFER_SIZE, seed + SEED_SECOND_OFFSET)
 
-PRI classifyPair(sector, seed) : kind0, kind1
+PRI classifyPair(sector, seed, armedSeed) : kind0, kind1
 ' Say what the two sectors in spanBuffer hold, each as classifySector() records it, against the
-' patterns fillPair() wrote with this seed and the sectors as the suite found them.
+' patterns fillPair() wrote with this seed, the pair an armed write sent, and the sectors as the
+' suite found them. Sector 1 holding the armed write's second pattern (SECTOR_IS_PATTERN_B) is a
+' second block that landed.
 '
 ' @param sector - The scratch sector
-' @param seed - The first sector's seed
+' @param seed - The first sector's seed of the control write
+' @param armedSeed - The first sector's seed of the armed write, or SEED_NONE before it has run
 ' @returns kind0 - What sector 0 holds (SECTOR_IS_*)
 ' @returns kind1 - What sector 1 holds
 
-    kind0 := classifySector(sector, @spanBuffer, seed, SEED_NONE, @sectorBuffer)
-    kind1 := classifySector(sector + 1, @spanBuffer + BUFFER_SIZE, seed + SEED_SECOND_OFFSET, SEED_NONE, @nextSectorBuffer)
+    kind0 := classifySector(sector, @spanBuffer, seed, armedSeed, @sectorBuffer)
+    kind1 := classifySector(sector + 1, @spanBuffer + BUFFER_SIZE, seed + SEED_SECOND_OFFSET, (armedSeed == SEED_NONE) ? SEED_NONE : armedSeed + SEED_SECOND_OFFSET, @nextSectorBuffer)
 
 PRI scoreNotApplied(branch, pNoteNotApplied, pNoteShort, pMsgNotApplied, pMsgShort, status, failPath, token, extra)
 ' Score the one failed check of an armed stall that did not take the expected path: the stall never
@@ -3983,7 +4090,8 @@ PRI stallTestCmd25(sector, premise, pSkip) : bCardLost | status, readStatus, wri
 ' card did with the block is not known, so the first sector is not judged. The sector the stopped
 ' run never reached is read back, and the first sector is read back to confirm the token: a
 ' record that disagrees with the media fails. The two sectors carry patterns of different seeds,
-' so a block that landed on the wrong one shows.
+' so a block that landed on the wrong one shows, and the armed write sends a pair of its own, so a
+' second block that landed on sector 1 shows there too.
 '
 ' The recovery read runs no ladder where the card is known to be between blocks (a confirmed
 ' CMD12 stop, or the $FD stop of a stored block whose status check did not fail) and one ladder
@@ -3995,7 +4103,7 @@ PRI stallTestCmd25(sector, premise, pSkip) : bCardLost | status, readStatus, wri
 ' check too: the hook leaves SCK alone.
 '
 ' @param sector - The suite's scratch sector
-' @param premise - PREMISE_REFUSES or PREMISE_ACCEPTS, or a premise no test can judge (all four tests NOT RUN)
+' @param premise - PREMISE_REFUSES or PREMISE_ACCEPTS, or a premise no test can judge (the three tests NOT RUN)
 ' @param pSkip - 0, or why the scenario is NOT RUN (an earlier scenario lost the card)
 ' @returns bCardLost - TRUE when the card stopped answering
 ' @local bRefused - The premise is that the card refuses a bad write CRC
@@ -4040,7 +4148,7 @@ PRI stallTestCmd25(sector, premise, pSkip) : bCardLost | status, readStatus, wri
     utils.evaluateSubValue(cardState, @"control: the card state is CS_READY before the hook is armed", sd.CS_READY)
     if status <> sd.SUCCESS OR readStatus <> sd.SUCCESS OR offset0 <> -1 OR offset1 <> -1 OR cardState <> sd.CS_READY
         if readStatus == sd.SUCCESS
-            classifyPair(sector, SEED_CMD25)
+            classifyPair(sector, SEED_CMD25, SEED_NONE)
             endWriteTest()
         else
             endWriteTest()
@@ -4049,9 +4157,12 @@ PRI stallTestCmd25(sector, premise, pSkip) : bCardLost | status, readStatus, wri
         return controlFailed(@cmd25Armed, @cmd25Recover, bCardLost, @"the CMD25 control write", sector)
     endWriteTest()
 
-    ' The armed write. The ladder count, the last CMD13 error and the card's state are taken around the call.
+    ' The armed write. The ladder count, the last CMD13 error and the card's state are taken around
+    ' the call. It sends a pair of its own, so a second block that landed would show on sector 1,
+    ' which the stopped run never reaches and which must still hold the control's pattern.
     utils.startTest(@cmd25Armed)
     utils.note(@"  [write-stall] premise: the write-CRC behaviour was measured on CMD24 and is assumed for CMD25 (the multi-block write path does not consult the write-error hook)")
+    fillPair(@stallPattern, SEED_CMD25_ARMED)
     runsBefore := runsNow()
     cmd13Before := sd.getLastCMD13Error()
     stopsBefore := sd.getTestCmd12StopCount()
@@ -4124,7 +4235,7 @@ PRI stallTestCmd25(sector, premise, pSkip) : bCardLost | status, readStatus, wri
             return cardLostLine(@"the CMD25 stall test", sector)
         return FALSE
     bReplaced := bufferReplaced(@spanBuffer, BUFFER_SIZE * 2)
-    kind0, kind1 := classifyPair(sector, SEED_CMD25)
+    kind0, kind1 := classifyPair(sector, SEED_CMD25, SEED_CMD25_ARMED)
     if branch == ARM_NO_ANSWER
         utils.setCheckCountPerTest(CMD25_CHECKS_RECOVER_NO_ANSWER)
     elseif branch <> ARM_ANSWERED
@@ -4143,17 +4254,17 @@ PRI stallTestCmd25Status(sector, premise, pSkip) : bCardLost | ctlWrite, ctlRead
 ' anywhere, so the call still fails with E_IO_ERROR and the stored block's fail path, the card's
 ' state is unknown, and the next read runs the recovery ladder once first.
 '
-' The test is aimed at a card that stores the block, so it is NOT RUN, before anything is written,
-' on a card that the measured premise says refuses it, and on a card whose CMD13 is flagged
-' unreliable (the driver sends no status check there, so none can fail). Once the armed write has
-' run, whatever the card answered is asserted: the same outcomes as the plain stall test (stored,
+' The test runs whatever the write-CRC measurement found, a card that refuses the block included,
+' and is NOT RUN, before anything is written, only after a lost card and on a card whose CMD13 is
+' flagged unreliable (the driver sends no status check there, so none can fail). Once the armed
+' write has run, whatever the card answered is asserted: the same outcomes as the plain stall test (stored,
 ' refused in any token, not answered), each with the forged status reply taken or not as the
 ' driver's own path implies, and each with its recovery read scored. The control write and its
 ' read-back are made before the hook is armed and scored with the other checks. A fault that was
 ' not applied, and a block that ended with SCK short, are failed checks.
 '
 ' @param sector - The suite's scratch sector
-' @param premise - PREMISE_REFUSES or PREMISE_ACCEPTS, or a premise no test can judge
+' @param premise - The measured premise (PREMISE_*): it decides only whether a contradicting answer prints a CANARY line
 ' @param pSkip - 0, or why the scenario is NOT RUN (an earlier scenario lost the card)
 ' @returns bCardLost - TRUE when the card stopped answering
 ' @local ctlWrite - The control write's status
@@ -4201,13 +4312,14 @@ PRI stallTestCmd25Status(sector, premise, pSkip) : bCardLost | ctlWrite, ctlRead
         utils.setCheckCountPerTest(CMD25_CHECKS_CONTROL)
         scoreStatusControl(ctlWrite, ctlRead, ctlOff0, ctlOff1, ctlState)
         if ctlRead == sd.SUCCESS
-            classifyPair(sector, SEED_CMD25_STATUS)
+            classifyPair(sector, SEED_CMD25_STATUS, SEED_NONE)
         endWriteTest()
         if ctlRead <> sd.SUCCESS
             if NOT cardAnswers(sector)
                 return cardLostLine(@"the CMD25 status-check control write", sector)
         return FALSE
 
+    fillPair(@stallPattern, SEED_CMD25_STATUS_ARMED)                            ' a pair of its own, so a second block that landed shows on sector 1
     runsBefore := runsNow()
     stopsBefore := sd.getTestCmd12StopCount()
     sd.setTestForceStreamerStall()
@@ -4231,7 +4343,7 @@ PRI stallTestCmd25Status(sector, premise, pSkip) : bCardLost | ctlWrite, ctlRead
     readStatus := sd.readSectorsRaw(sector, MISALIGN_SPAN_SECTORS, @spanBuffer)
     runsAfter := runsNow()
     bReplaced := bufferReplaced(@spanBuffer, BUFFER_SIZE * 2)
-    kind0, kind1 := classifyPair(sector, SEED_CMD25_STATUS)
+    kind0, kind1 := classifyPair(sector, SEED_CMD25_STATUS, SEED_CMD25_STATUS_ARMED)
     utils.noteValues3(@"  [write-stall-status] CMD12 stops sent: before the call %u, after it %u, so the call sent %d", stopsBefore, stopsBefore + stopsSent, stopsSent)
 
     branch := armBranchOf(failPath, dresp)
@@ -4289,7 +4401,7 @@ PRI runsNow() : runs
 
     _, _, _, _, runs, _, _ := sd.getCardRecovery()
 
-PRI stallTestCmd24(sector, premise, pSkip) : bCardLost | status, readStatus, diagCode, diagResp, diagSector, cmd13Before, cmd13After, cardState, runsBefore, runsAfterWrite, runsAfter, kind, bRefused, offsetA, nextStatus, bReplaced, branch, startCt, bBusyOut
+PRI stallTestCmd24(sector, premise, pSkip) : bCardLost | status, readStatus, diagCode, diagResp, diagSector, cmd13Before, cmd13After, cardState, runsBefore, runsAfterWrite, runsAfter, kind, bRefused, offsetA, nextStatus, bReplaced, branch, startCt, bBusyOut, resendsBefore, resends
 ' A single-block CMD24 write whose streamer is stalled (setTestForceStreamerStall()), through
 ' writeSectorRaw().
 '
@@ -4302,7 +4414,9 @@ PRI stallTestCmd24(sector, premise, pSkip) : bCardLost | status, readStatus, dia
 ' WHAT THE DRIVER DOES. The expiry closes the block the same way, with the intended data's CRC,
 ' then reads the card's data response, waits out any busy and deselects, and reports what the card
 ' did through getWriteDiag(): code 10 for a refused block, 11 for one the card stored, 12 for a
-' block that got no data response. The call's
+' block that got no data response. An expired block the card answered is never re-sent, stored or
+' refused (setTestForceStreamerStall()), so the armed test asserts that the write's re-send count
+' did not move. The call's
 ' code is asserted too, because it is the one place a caller with no diagnostics sees the
 ' difference: E_TIMEOUT when nothing was written, E_IO_ERROR when the sector was overwritten with
 ' what the starved streamer drove. After the armed write the branch is the token the card
@@ -4339,6 +4453,8 @@ PRI stallTestCmd24(sector, premise, pSkip) : bCardLost | status, readStatus, dia
 ' @local branch - What the armed write found (ARM_*)
 ' @local startCt - getct() just before the armed write
 ' @local bBusyOut - The test's own timing shows the card busy past the write ceiling
+' @local resendsBefore - getWriteCRCRetryCount() before the armed write
+' @local resends - The re-sends the armed write made: an expired block is never re-sent
 
     utils.startTestGroup(@grpStall24)
     if pSkip
@@ -4364,6 +4480,7 @@ PRI stallTestCmd24(sector, premise, pSkip) : bCardLost | status, readStatus, dia
     cardState := cardStateNow()
     utils.evaluateSubValue(cardState, @"control: the card state is CS_READY before the hook is armed", sd.CS_READY)
     nextStatus := sd.readSectorRaw(sector + 1, @nextBaseline)                   ' the sector after it, as it is now: the single-block tests never write it
+    utils.checkGuard(@nextBaseline_guard, @"nextBaseline guard")
     utils.evaluateSubValue(nextStatus, @"control: the sector after the scratch sector reads", sd.SUCCESS)
     if status <> sd.SUCCESS OR readStatus <> sd.SUCCESS OR offsetA <> -1 OR cardState <> sd.CS_READY OR nextStatus <> sd.SUCCESS
         if readStatus == sd.SUCCESS
@@ -4380,10 +4497,12 @@ PRI stallTestCmd24(sector, premise, pSkip) : bCardLost | status, readStatus, dia
     utils.startTest(@cmd24Armed)
     runsBefore := runsNow()
     cmd13Before := sd.getLastCMD13Error()
+    resendsBefore := sd.getWriteCRCRetryCount()
     sd.setTestForceStreamerStall()
     startCt := getct()
     status := sd.writeSectorRaw(sector, @stallPattern)
     bBusyOut := busyOutByTime((getct() - startCt) / (clkfreq / 1000), TRUE)
+    resends := sd.getWriteCRCRetryCount() - resendsBefore
     diagCode, _, diagResp, diagSector := sd.getWriteDiag()
     cmd13After := sd.getLastCMD13Error()
     cardState := cardStateNow()
@@ -4417,6 +4536,7 @@ PRI stallTestCmd24(sector, premise, pSkip) : bCardLost | status, readStatus, dia
         utils.evaluateSubValue(diagCode, @"armed: getWriteDiag code 11 when the card stored the block, 10 when it refused it", (diagResp == SPEC_TOKEN_ACCEPTED) ? sd.WS_FAIL_XFI_PROGRAMMED : sd.WS_FAIL_XFI_REFUSED)
         utils.evaluateSubValue(status, @"armed: a stored expired block returns E_IO_ERROR, a refused one E_TIMEOUT", (diagResp == SPEC_TOKEN_ACCEPTED) ? sd.E_IO_ERROR : sd.E_TIMEOUT)
         utils.evaluateSubValue(cardState, @"armed: the card is ready after a block the card answered, and unknown when its busy ran past the write ceiling", bBusyOut ? sd.CS_UNKNOWN : sd.CS_READY)
+        utils.evaluateSubValue(resends, @"armed: the expired block was never re-sent, whether the card stored it or refused it (getWriteCRCRetryCount() unchanged)", 0)
     scoreBusyFlag(bBusyOut)
     endWriteTest()
 
@@ -4558,7 +4678,7 @@ PRI testTrafficJudgement(testSector, runState) : outcome | status, state, runs, 
 
     utils.startTest(@ttlTraffic1)
     if bStatusOff
-        utils.notePremise(@"cw_cmd13_unreliable", 1)
+        utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"cw_cmd13_unreliable", 1)
         utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"the card's status checks are off (CW_CMD13_UNRELIABLE), so the read sends no status check for a leading byte to come before")
     else
         trafficLeadingByte(testSector)
@@ -4637,7 +4757,7 @@ PRI testTrafficJudgement(testSector, runState) : outcome | status, state, runs, 
     bCallFailed := status <> sd.SUCCESS
     utils.startTest(@ttlTraffic4)
     if bStatusOff
-        utils.notePremise(@"cw_cmd13_unreliable", 1)
+        utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"cw_cmd13_unreliable", 1)
         utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"the card's status checks are off (CW_CMD13_UNRELIABLE), so no status reply can raise the doubt this test needs")
     else
         if trafficRescuedWrite(testSector)
@@ -4645,7 +4765,7 @@ PRI testTrafficJudgement(testSector, runState) : outcome | status, state, runs, 
 
     utils.startTest(@ttlTraffic5)
     if bStatusOff
-        utils.notePremise(@"cw_cmd13_unreliable", 1)
+        utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"cw_cmd13_unreliable", 1)
         utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"the card's status checks are off (CW_CMD13_UNRELIABLE), so no status reply can raise the doubt this test needs")
     else
         if trafficFullDisk(testSector)
@@ -4859,6 +4979,7 @@ PRI readVolumeGeometry() : bOk | vbrSector, reservedSectors, fatCount
     return false
 
   geoFsInfoSector := vbrSector + word[@readBuffer + BPB_FSINFO_OFFSET]
+  geoRootCluster := long[@readBuffer + BPB_ROOT_CLUSTER_OFFSET]
   geoFat1Sector := vbrSector + reservedSectors
   geoFat2Sector := geoFat1Sector + geoFatSectors
   geoDataSector := geoFat2Sector + geoFatSectors
@@ -4971,13 +5092,14 @@ PRI remountTrusted() : status | statusPlant, statusMount
 ' FSInfo sector until a freeSpace() scan completes, so the FSInfo reads and the free-count
 ' checks after it would read a stale sector or prove nothing. So between the unmount and the
 ' mount, in raw mode, both FATs' FAT[1] are written back as the suite found them with the
-' clean-shutdown and no-disk-error bits set. Also brings the driver back after stop().
+' clean-shutdown and no-disk-error bits set. Also mounts the volume the first time, from the raw
+' session the suite starts in, and brings the driver back after stop().
 '
 ' @returns status - SUCCESS, or the code of the raw start or FAT[1] write that failed, else the mount's
 ' @local statusPlant - initCardOnly() and the two FAT[1] writes
 ' @local statusMount - The mount's status
 
-  sd.unmount()                                          ' E_NOT_MOUNTED after stop(): nothing to release
+  sd.unmount()                                          ' E_NOT_MOUNTED after stop(): nothing to release; SUCCESS and no sector written in a raw session
   statusPlant := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
   if statusPlant == sd.SUCCESS
     statusPlant := restoreFatFlags(1, fatFlagsAtStart1 | SPEC_FAT1_CLEAN_BIT | SPEC_FAT1_NO_ERROR_BIT)
@@ -4985,6 +5107,23 @@ PRI remountTrusted() : status | statusPlant, statusMount
     statusPlant := restoreFatFlags(2, fatFlagsAtStart2 | SPEC_FAT1_CLEAN_BIT | SPEC_FAT1_NO_ERROR_BIT)
   statusMount := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
   status := (statusPlant <> sd.SUCCESS) ? statusPlant : statusMount
+
+PRI putFatFlagsBack() | statusRaw, status1, status2
+' Write FAT[1] of both FAT copies back as the suite found it, by raw access in a raw session, after
+' the first remountTrusted() failed: its plant may have landed while the mount was refused. Nothing
+' is scored here; the setup failure that called this was. The statuses are printed.
+'
+' @local statusRaw - The raw session's start
+' @local status1 - FAT1's write-back
+' @local status2 - FAT2's write-back
+
+  sd.unmount()                                          ' no volume is mounted: ends what the refused mount left, and writes no sector
+  statusRaw := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+  status1 := status2 := statusRaw
+  if statusRaw == sd.SUCCESS
+    status1 := restoreFatFlags(1, fatFlagsAtStart1)
+    status2 := restoreFatFlags(2, fatFlagsAtStart2)
+  utils.noteValues3(@"  FAT[1] put back as found: raw session %d, FAT1 %d, FAT2 %d", statusRaw, status1, status2)
 
 PRI fsInfoLong(offset) : value
 ' Read one long of the FSInfo sector from the card. Call sync() first: FSInfo holds the
@@ -5063,8 +5202,8 @@ PRI reclaimLostCluster(pWhat, cluster, expectedCell)
 ' asserted as a value. The second returns the cluster with debugFreeLostCluster(), which
 ' zeroes the cell in both copies and counts it in the driver's own free count, and reads
 ' both copies back. The driver does the freeing, so no cached FAT sector or count is
-' left behind to contradict the card. SD_RT_guard_limb_tests and SD_RT_file_ops_tests
-' carry the same helper; isp_rt_utilities cannot, because it holds no sd reference.
+' left behind to contradict the card. SD_RT_guard_limb_tests carries the same helper;
+' isp_rt_utilities cannot, because it holds no sd reference.
 '
 ' @param pWhat - Name of the first test: what left the cluster lost
 ' @param cluster - The lost cluster
@@ -5134,6 +5273,8 @@ PRI fatCopiesScan() : outside | sectorIdx, count, chunkIdx, longIdx, startMs, bD
         if bDiffers
           outside += noteFatDiff(sectorIdx + chunkIdx)
     sectorIdx += count
+  utils.checkGuard(@fatCmpCopy1_guard, @"fatCmpCopy1 guard")
+  utils.checkGuard(@fatCmpCopy2_guard, @"fatCmpCopy2 guard")
   if fatDiffStartTotal > FAT_DIFF_KEEP
     utils.noteValues2(@"  [fat copies] the starting differences could not all be recorded: the copies differed in %d FAT sectors when the suite began and only %d were kept, so the closing check fails", fatDiffStartTotal, FAT_DIFF_KEEP)
     outside++
@@ -5172,6 +5313,105 @@ PRI fillSlot(pEntry)
     bytefill(pEntry, 0, 32)
     bytemove(pEntry, @fillEntryName, 11)
     BYTE[pEntry + 11] := $20
+
+PRI extDirTargetOk(dirSec) : bOk | cluster, rootSec, secIdx, entryIdx, pEntry, bEnd
+' Whether the sector the driver names as the directory-extend fixture's first sector is that sector
+' by the card's own bytes, before a raw fill or wipe writes it. The driver under test names it
+' (debugGetDirSec()), so it is checked against the media: it is the first sector of a cluster of
+' the data area as the boot sector, read raw, lays it out; its first two entries are the "." entry
+' naming that cluster and the ".." entry, both directories; and the root's first cluster, found from
+' the boot sector, holds a live directory entry of the fixture's name naming the same cluster. A
+' sector that fails any of these is written nothing, and a note says which.
+'
+' @param dirSec - The sector debugGetDirSec() reported
+' @returns bOk - TRUE when the card's bytes show it is the fixture's first sector
+' @local cluster - The cluster dirSec begins
+' @local rootSec - The root directory's first sector, from the boot sector
+' @local secIdx - The root sector being searched
+' @local entryIdx - The root entry being compared
+' @local pEntry - That entry
+' @local bEnd - The root's end-of-directory entry was met
+
+    bOk := FALSE
+    if geoSecPerClus == 0 OR dirSec +< geoDataSector
+        utils.noteValue(@"  [extend fixture] sector %u is not in the data area: nothing is written there", dirSec)
+        return
+    if (dirSec - geoDataSector) +// geoSecPerClus <> 0
+        utils.noteValue(@"  [extend fixture] sector %u is not the first sector of a cluster: nothing is written there", dirSec)
+        return
+    cluster := clusterOfSector(dirSec)
+    if sd.readSectorRaw(dirSec, @extDirScratch) <> sd.SUCCESS
+        utils.noteValue(@"  [extend fixture] sector %u could not be read: nothing is written there", dirSec)
+        return
+    ifnot dotEntryOk(@extDirScratch, 1, cluster) AND dotEntryOk(@extDirScratch + 32, 2, -1)
+        utils.noteValues2(@"  [extend fixture] sector %u does not begin with the . entry of cluster %u and the .. entry: nothing is written there", dirSec, cluster)
+        return
+    rootSec := geoDataSector + (geoRootCluster - SPEC_FIRST_DATA_CLUSTER) * geoSecPerClus
+    bEnd := FALSE
+    repeat secIdx from 0 to geoSecPerClus - 1
+        if sd.readSectorRaw(rootSec + secIdx, @extDirScratch) <> sd.SUCCESS
+            quit
+        repeat entryIdx from 0 to 15
+            pEntry := @extDirScratch + (entryIdx << 5)
+            if BYTE[pEntry] == 0
+                bEnd := TRUE
+                quit
+            if BYTE[pEntry] <> $E5 AND (BYTE[pEntry + DIR_ATTR_OFFSET] & DIR_ATTR_DIRECTORY) <> 0 AND entryNameIs(pEntry, @extDirName) AND entryCluster(pEntry) == cluster
+                bOk := TRUE
+                quit
+        if bOk OR bEnd
+            quit
+    ifnot bOk
+        utils.noteValues2(@"  [extend fixture] no live directory entry of the fixture's name in the root's first cluster names cluster %u (sector %u): nothing is written there", cluster, dirSec)
+
+PRI dotEntryOk(pEntry, dots, cluster) : bOk | idx
+' Whether a directory entry is the "." (one dot) or ".." (two dots) entry of a directory: the name
+' field is that many dots and then spaces, the directory bit is set, and, when cluster is not
+' negative, the entry names that cluster.
+'
+' @param pEntry - The 32-byte entry
+' @param dots - 1 for ".", 2 for ".."
+' @param cluster - The cluster the entry must name, or -1 for any
+' @returns bOk - TRUE when the entry is that entry
+' @local idx - A byte of the name field
+
+    bOk := (BYTE[pEntry + DIR_ATTR_OFFSET] & DIR_ATTR_DIRECTORY) <> 0
+    repeat idx from 0 to 10
+        if BYTE[pEntry][idx] <> ((idx < dots) ? "." : " ")
+            bOk := FALSE
+    if cluster >= 0 AND entryCluster(pEntry) <> cluster
+        bOk := FALSE
+
+PRI entryNameIs(pEntry, pName) : bOk | idx, ch, bEnded
+' Whether a short-name directory entry's 11-byte name field is a name with no extension, padded
+' with spaces.
+'
+' @param pEntry - The 32-byte entry
+' @param pName - The zero-ended name, upper case, at most 8 characters, no dot
+' @returns bOk - TRUE when the field is the name padded with spaces
+' @local idx - A byte of the field
+' @local ch - The name's byte at that position, or a space once the name has ended
+' @local bEnded - The name's terminator was met
+
+    bOk := TRUE
+    bEnded := FALSE
+    repeat idx from 0 to 10
+        ch := " "
+        ifnot bEnded
+            if BYTE[pName][idx] == 0 OR idx >= 8
+                bEnded := TRUE
+            else
+                ch := BYTE[pName][idx]
+        if BYTE[pEntry][idx] <> ch
+            bOk := FALSE
+
+PRI entryCluster(pEntry) : cluster
+' The first cluster a directory entry names (its high word at byte 20, its low word at byte 26).
+'
+' @param pEntry - The 32-byte entry
+' @returns cluster - The cluster
+
+    cluster := (WORD[pEntry + DIR_CLUSTER_HI_OFFSET] << 16) | WORD[pEntry + DIR_CLUSTER_LO_OFFSET]
 
 PRI rawFillExtDir(dirSec, secPerClus) : bOk | sctrIdx, entryIdx
 ' Drive the CWD's first cluster to its last free slot by RAW sector writes:
@@ -5248,7 +5488,8 @@ PRI cleanupTestItems()
   if sd.changeDirectory(@extDirName) == 0               ' the directory-extend group's directory: its synthetic slots go by raw wipe, then it can be deleted
     if extDirIsOurs()                                   ' only when it carries the suite's own filler entries: a directory the suite did not make is left alone
       sd.deleteFile(@extWitName)
-      rawWipeExtDir(sd.debugGetDirSec(), sd.sectorsPerCluster())
+      if extDirTargetOk(sd.debugGetDirSec())
+        rawWipeExtDir(sd.debugGetDirSec(), sd.sectorsPerCluster())
       sd.changeDirectory(@rootPath)
       sd.deleteFile(@extDirName)
     else

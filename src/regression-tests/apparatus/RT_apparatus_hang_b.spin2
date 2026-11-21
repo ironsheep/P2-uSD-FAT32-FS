@@ -18,6 +18,10 @@
 '' run prints no totals. Its log is judged against RT_apparatus_hang_b.expect by
 '' tools/run_apparatus.sh. Built with -D CONTROL test 2 scores and the run ends normally; the log is
 '' judged against RT_apparatus_hang_b.control.expect.
+'' Built with -D RESUME, test 2 waits for one attention, which a helper cog on cog 3 sends WAKE_MS
+'' after the body starts it, past the 60 s stall threshold: the observer prints SUITE STALL, then
+'' SUITE RESUMED once test 2 scores, and the run ends normally. Its log is judged against
+'' RT_apparatus_hang_b.resume.expect.
 ''
 '' No SD card is touched and no driver is declared.
 ''
@@ -37,6 +41,10 @@ CON
 
      SUITE_STACK_LONGS = 1024
 
+     WAKE_MS         = 64_000                           ' RESUME: four seconds past the observer's 60 s stall threshold
+     WAKER_LONGS     = 64                               ' RESUME: the waker cog's usable stack longs
+     WAIT_STEP_MS    = 50                               ' waitms() in short steps: a long one returns at once past about 6.1 s
+
 OBJ
     utils : "isp_rt_utilities"
     mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
@@ -48,15 +56,24 @@ DAT { probe cog }
     suite_guard     LONG    0
     suite_done      LONG    0
 
+    ' RESUME: the waker cog's one stack and the guard long after it, as prepWorkerStacks() lays it.
+    waker_stack     LONG    0[WAKER_LONGS + 1]
+
 PUB go() | suiteCog
 '' Probe entry point: cog 0 launches the body on cog 1, watches it, prints the totals and
 '' END_SESSION, exactly as a suite does.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+#ifdef RESUME
+    utils.prepWorkerStacks(@waker_stack, 1, WAKER_LONGS)
+#endif
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)       ' 0: no driver
 
+#ifdef RESUME
+    utils.reportWorkerStacks(@waker_stack, 1, WAKER_LONGS)
+#endif
     utils.ShowTestEndCounts(0, 0)
     debug(" ")
     debug("END_SESSION")
@@ -78,12 +95,30 @@ PRI runTests()
     utils.startTest(@"the test the probe cog stalls in")
 #ifdef CONTROL
     utils.recordPass()
+#elseifdef RESUME
+    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"waker")
+        cogspin(utils.COG_HELPER_BASE, waker(), utils.workerStack(@waker_stack, 0, WAKER_LONGS))
+    ' The wait changes neither the ledger nor this cog's stack, so the observer names the stall;
+    ' the waker's attention ends it, and the score below moves the ledger again.
+    waitatn()
+    utils.recordPass()
 #else
     ' Nothing ever sends this cog an attention, so it never returns, and the wait changes
     ' neither the ledger nor this cog's stack.
     repeat
         waitatn()
 #endif
+
+PRI waker() | started
+' RESUME: runs on cog 3, prints nothing and scores nothing. It waits WAKE_MS, sends the probe cog
+' one attention, and returns, which ends the cog before the totals.
+'
+' @local started - getms() when the wait began
+
+    started := getms()
+    repeat until getms() - started >= WAKE_MS
+        waitms(WAIT_STEP_MS)
+    cogatn(1 << utils.COG_SUITE)
 
 con { license }
 

@@ -32,7 +32,17 @@
 ''   HELPER_LAUNCH_NO_REG    a helper cog is started on a stack workerStack() hands out from an array
 ''                        no registration holds
 ''   HELPER_LAUNCH_NO_STACK  a helper cog is started on a stack no workerStack() call handed out
-'' Each HELPER_ build otherwise runs clean, as CONTROL does.
+''   ARRAYS_REFUSED  two registrations prepWorkerStacks() cannot keep: one of 0 stacks, and a fifth
+''                   array once four are kept (the fourth is kept and judged)
+''   WORKER_SAT   the stand-in worker reads a watermark at its size, and ShowTestEndCounts() is given
+''                the same reading: the saturation is scored once
+''   WORKER_OVERFLOW  the stand-in worker's end mark reads broken while the probe cog waits: the
+''                observer stops the probe cog at its next tick and scores the overflow
+''   SUITE_FULL   the probe cog writes the last long of its watched stack, so the suite watermark
+''                reads the stack's size
+''   SUITE_UNUSED the probe body is launched on a stack of its own, not the watched one, so the
+''                watched stack still holds its sentinel when the body finishes
+'' Each HELPER_ build, ARRAYS_REFUSED and WORKER_SAT otherwise run clean, as CONTROL does.
 ''
 '' No SD card is touched and no driver is declared.
 ''
@@ -72,6 +82,23 @@ CON
 #ifdef HELPER_REREGISTER
 #define CLEAN_BODY
 #endif
+#ifdef ARRAYS_REFUSED
+#define CLEAN_BODY
+#endif
+#ifdef SUITE_UNUSED
+#define CLEAN_BODY
+#endif
+#ifdef WORKER_SAT
+#define CLEAN_BODY
+#endif
+
+#ifdef WORKER_SAT
+     FAKE_DEPTH        = 100                            ' the stand-in's size: a watermark that is a floor, not a peak
+#else
+     FAKE_DEPTH        = 5
+#endif
+     FAKE_LONGS        = 100                            ' the stand-in worker's stack size (fakeWorkerState())
+     OTHER_STACK_LONGS = 512                            ' SUITE_UNUSED: the stack the body really runs on
 
 OBJ
     utils : "isp_rt_utilities"
@@ -93,6 +120,12 @@ DAT { probe cog }
     ' A stack in no registration, for the HELPER_LAUNCH_ builds: one stack and its guard long.
     parkedStack     LONG    0[PARKED_LONGS + 1]
 
+    ' ARRAYS_REFUSED: a fourth array, which is kept, beside the three go() always registers.
+    helperC         LONG    0[STACK_LONGS + 1]
+
+    ' SUITE_UNUSED: the stack the body is launched on, which the observer is not told about.
+    other_stack     LONG    0[OTHER_STACK_LONGS]
+
     ' What the stand-in worker reports: a depth word (-1 never ran), and the two detectors
     ' (-1 intact, 0 broken).
     fakeDepth       LONG    -1
@@ -107,8 +140,17 @@ PUB go() | suiteCog
     utils.prepWorkerStacks(@helperA, ARRAY_A_STACKS, STACK_LONGS)
     utils.prepWorkerStacks(@helperB, ARRAY_B_STACKS, STACK_LONGS)
     utils.prepWorkerStacks(@helper_stack, 1, HELPER_LONGS)
+#ifdef ARRAYS_REFUSED
+    utils.prepWorkerStacks(@helperA, 0, STACK_LONGS)    ' refused: an array of no stacks (helperA stays kept with two)
+    utils.prepWorkerStacks(@helperC, 1, STACK_LONGS)    ' the fourth array: kept
+    utils.prepWorkerStacks(@parkedStack, 1, PARKED_LONGS)   ' a fifth: refused, all HELPER_ARRAYS entries are taken
+#endif
 #ifdef LAUNCH_FAIL
     utils.observeSuiteCog(-1, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @fakeWorkerState)
+#elseifdef SUITE_UNUSED
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @other_stack))    ' not the watched stack
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @fakeWorkerState)
 #else
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
@@ -126,7 +168,14 @@ PUB go() | suiteCog
 #ifdef HELPER_REREGISTER
     utils.prepWorkerStacks(@helperA, 1, STACK_LONGS)    ' judged above with two stacks; now kept with one and never judged so
 #endif
+#ifdef ARRAYS_REFUSED
+    utils.reportWorkerStacks(@helperC, 1, STACK_LONGS)
+#endif
+#ifdef WORKER_SAT
+    utils.ShowTestEndCounts(fakeDepth, FAKE_LONGS)       ' the saturated reading again: printed, and not scored a second time
+#else
     utils.ShowTestEndCounts(0, 0)
+#endif
     debug(" ")
     debug("END_SESSION")
 
@@ -134,7 +183,7 @@ PUB fakeWorkerState() : depth, nLongs, bEndMarkIntact, bGuardIntact
 '' The stand-in for the driver's workerStackState(), in the same shape
 
     depth := fakeDepth
-    nLongs := 100
+    nLongs := FAKE_LONGS
     bEndMarkIntact := fakeEnd
     bGuardIntact := fakeGuard
 
@@ -169,7 +218,7 @@ PRI runTests()
 #elseifdef LATE_WIPE
     fakeDepth := 5
     waitms(400)                                         ' long enough for the observer's poll to see the worker running
-    fakeDepth := -1                                     ' wiped, and the suite ends well inside the 5 s between ticks
+    fakeDepth := -1                                     ' wiped, and the suite ends well inside the 5 s between ticks: the per-poll read catches it
     waitms(100)
 #elseifdef FOREIGN
     utils.startTest(@"a test a helper cog scores")
@@ -193,8 +242,18 @@ PRI runTests()
         cogspin(utils.COG_HELPER_BASE, parkHelper(), @parkedStack)
         waitms(100)
         cogstop(utils.COG_HELPER_BASE)
-#else
+#elseifdef WORKER_OVERFLOW
     fakeDepth := 5
+    fakeEnd := 0                                        ' the stand-in worker's end mark reads broken
+    ' The observer's next tick reads the overflow and stops this cog; until then, wait.
+    repeat
+        waitatn()
+#elseifdef SUITE_FULL
+    fakeDepth := 5
+    suite_stack[SUITE_STACK_LONGS - 1] := 0             ' the watched stack's last long, below its guard: the watermark reads the stack's size
+    waitms(200)
+#else
+    fakeDepth := FAKE_DEPTH
     waitms(200)
 #ifndef CLEAN_BODY
     fakeGuard := 0                                      ' the stand-in worker's byte guard reads broken

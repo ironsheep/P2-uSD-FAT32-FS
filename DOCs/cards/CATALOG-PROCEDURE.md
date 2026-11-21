@@ -580,7 +580,7 @@ the catalog conflates "slow card" with "card the driver had to detune."
 ```
 
 - Default sysclk: 300 MHz (lands on exact 25 MHz SCK; file-level constant, change if needed)
-- Output: 3-line designator (CID/CSD/SCR-derived) — paste into `CARD-REFERENCE.md`
+- Output: L1 to L4 plus the machine lines the SD_card_identify header lists — paste into `CARD-REFERENCE.md`
 - Also reports `getSPIFrequency()` (driver's settled operating SPI rate) and
   `cardWarnings()` (CW_NO_DATA_CRC for dummy-CRC cards, etc.)
 

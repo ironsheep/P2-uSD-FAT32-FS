@@ -1,0 +1,183 @@
+'' =================================================================================================
+''
+''   File....... RT_apparatus_hang_kinds.spin2
+''   Purpose.... Apparatus probe for the hang kinds the host names from the log: A (the observer's
+''               ticks stop), S (the silence watchdog stops the run), C from the driver's all-zero
+''               end mark, E on a run cut before its totals, and D (the cog-0 witness, memory-watch
+''               builds), each produced on the bench and read from the real terminal's capture
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... 21 NOV 2026
+''
+'' =================================================================================================
+''
+'' A PROBE, NOT A SUITE. Test 1 passes; test 2 is the case. Built as it stands, test 2 waits past
+'' one observer tick and then stops cog 0, the observer, and waits for an attention no cog sends: the
+'' log stops growing, and at the run_test.sh -t timeout the observer's last tick is far older than
+'' two tick periods, so the host names A channel-dead (RT_apparatus_hang_kinds.expect). The probe
+'' stops the observer's cog where a dead debug channel would silence it: what the host sees is the
+'' same, ticks that stopped before the timeout. The same build, run with a --silence budget well
+'' inside its -t, is stopped by run_test.sh's silence watchdog and named S silence-stop
+'' (RT_apparatus_hang_kinds.silence.expect). Each -D symbol builds one other case:
+''   CONTROL       test 2 scores and the run ends normally
+''   GUARD_ZERO    test 2 asks the driver, never started, whether its worker's stack guard is
+''                 intact: the guard and the end mark hold zeros, so the driver prints its STACK GUARD
+''                 VIOLATION line with end_mark=$0000_0000, and test 2 waits while the observer keeps
+''                 ticking; at the timeout the host names C worker-wiped from that line
+''   COG_DEAD_CUT  test 2 stops its own cog with a sub-check pending; the observer reports the dead
+''                 suite cog and scores it, and go() then waits instead of printing the totals, so the
+''                 run is cut by the timeout and the host names E suite-cog-dead from the observer's line
+''   FROZEN        built with -D RT_MEM_WATCH: test 2 holds the debugger's lock (LOCK[15]) long enough
+''                 for cog 0 to block at its next tick and the cog-0 witness to stop it, then releases
+''                 it and opens test 3, whose header prints the witness's D observer-frozen signature
+''                 and END_SESSION
+''
+'' What no program here can produce: the host's own C from the tick lines (a tick reading the worker
+'' as "never ran" after one read it running). The observer reads the same state on the same poll and
+'' prints its own C signature first, which the host takes as the verdict; only a cog 0 that died
+'' between the two would leave the tick evidence alone, and no program can time that.
+''
+'' No SD card is touched; the driver is declared, and never started.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' The observer (cog 0) and the probe body (cog 1) print; no other cog is started (FROZEN's witness,
+     ' on cog 6, never prints).
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin, moved off P63 as every suite moves it (see the suites).
+     DEBUG_PIN_RX    = 54
+
+     DEBUG_BAUD      = 2_000_000
+
+     SUITE_STACK_LONGS = 1024
+
+     TICK_WAIT_MS    = 6_000                            ' longer than one PROGRESS_MS tick
+     HOLD_MS         = 10_000                           ' FROZEN: longer than a tick period, the witness's 1 s and its samples
+     WAIT_STEP_MS    = 50                               ' waitms() in short steps: a long one returns at once past about 6.1 s
+     DEBUG_LOCK      = 15                               ' FROZEN: the debugger's lock
+
+#ifdef FROZEN
+#ifndef RT_MEM_WATCH
+#error "FROZEN needs the cog-0 witness: build it with -D RT_MEM_WATCH as well"
+#endif
+#endif
+
+OBJ
+    sd    : "micro_sd_fat32_fs"                 ' GUARD_ZERO: read before start(), never started
+    utils : "isp_rt_utilities"
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+DAT { probe cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack: it is isp_stack_check's guard long.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+PUB go() | suiteCog
+'' Probe entry point: cog 0 launches the body on cog 1, watches it, prints the totals and
+'' END_SESSION, exactly as a suite does -- except in COG_DEAD_CUT, which never prints its totals.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)       ' 0: the driver is never started
+
+#ifdef COG_DEAD_CUT
+    ' The run is cut here: no totals, no END_SESSION, until the -t timeout.
+    repeat
+        waitatn()
+#endif
+    utils.ShowTestEndCounts(0, 0)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody()
+' Runs on cog 1. The done flag is set here so an early return still reaches it.
+
+    runTests()
+    suite_done := 1
+
+PRI runTests()
+' The cases, in the order the .expect files number them.
+
+    utils.startTestGroup(@"Hang kinds the host names")
+
+    utils.startTest(@"a test before the hang (must pass)")
+    utils.recordPass()
+
+    utils.startTest(@"the test the hang happens in")
+#ifdef CONTROL
+    utils.recordPass()
+#elseifdef GUARD_ZERO
+    ' Before start() the guard and the end mark hold zeros: the driver prints its violation line.
+    utils.note(@"  the driver's stack guard, read before its worker ever started")
+    sd.checkStackGuard()
+    hangHere()
+#elseifdef COG_DEAD_CUT
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(1, @"the one check that ran", 1)
+    cogstop(cogid())
+#elseifdef FROZEN
+    waitFor(TICK_WAIT_MS)
+    repeat until locktry(DEBUG_LOCK)
+    waitFor(HOLD_MS)                                    ' no debug() while the lock is held: this cog would wait on itself
+    lockrel(DEBUG_LOCK)
+    utils.startTest(@"a test opened after the witness stopped cog 0")    ' its header prints the D signature, then END_SESSION
+    hangHere()
+#else
+    waitFor(TICK_WAIT_MS)
+    cogstop(0)                                          ' the observer: its ticks stop, as a dead channel stops them
+    hangHere()
+#endif
+
+PRI waitFor(ms) | started
+' Wait ms milliseconds in short steps, printing nothing.
+'
+' @param ms - the wait
+' @local started - getms() when it began
+
+    started := getms()
+    repeat until getms() - started >= ms
+        waitms(WAIT_STEP_MS)
+
+PRI hangHere()
+' Wait for an attention no cog sends, printing nothing, until the run is stopped.
+
+    repeat
+        waitatn()
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

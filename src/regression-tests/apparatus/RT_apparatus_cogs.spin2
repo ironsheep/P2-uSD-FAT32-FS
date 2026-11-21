@@ -1,0 +1,171 @@
+'' =================================================================================================
+''
+''   File....... RT_apparatus_cogs.spin2
+''   Purpose.... Apparatus probe: every cog a run started has ended by its totals -- the driver's
+''               worker left running past the session's end, and a helper cog the suite never
+''               reaped, each fail the run, and a cog the suite recorded as left running does not
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... 20 NOV 2026
+''
+'' =================================================================================================
+''
+'' A PROBE, NOT A SUITE, though it declares what it runs as a suite does: two tests, no sub-checks
+'' and no card-dependent test.
+''   test 1  start() starts the driver's worker on its mapped cog (an assertion)
+''   test 2  the session's end
+'' Built as it stands, test 2 is a bare pass that stands in for a stop() that answered SUCCESS and
+'' left its worker running: no stop() is called, so the worker (cog 2) is still running at the
+'' totals, and the end-of-run cog check fails the run although no test failed. Each -D symbol
+'' builds one other case, and every one is judged against its own .expect by tools/run_apparatus.sh:
+''   CONTROL      test 2 scores stop(), which stops the worker: the run passes
+''   HELPER_LEFT  as CONTROL, then the body starts a parked helper on cog 3, through the cog-map
+''                guard and on its registered stack, and never stops it: the run fails
+''   LEFT_NOTED   as HELPER_LEFT, and the body records the helper with noteLeftRunning(): the run
+''                passes, the cog named and not held to the check
+''
+'' The worker is started with start() and no card is mounted or read.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' The observer (cog 0) and the probe body (cog 1) print; the driver's worker (cog 2) and the
+     ' parked helper (cog 3) never do.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin, moved off P63 as every suite moves it (see the suites).
+     DEBUG_PIN_RX    = 54
+
+     DEBUG_BAUD      = 2_000_000
+
+     SD_CS   = 60
+     SD_MOSI = 59
+     SD_MISO = 58
+     SD_SCK  = 61
+
+     SUITE_STACK_LONGS = 1024
+     HELPER_LONGS      = 32                             ' usable longs of the parked helper's stack
+
+     EXPECT_TESTS      = 2
+#ifdef CONTROL
+#define STOPS_WORKER
+#endif
+#ifdef HELPER_LEFT
+#define STOPS_WORKER
+#define PARKS_HELPER
+#endif
+#ifdef LEFT_NOTED
+#define STOPS_WORKER
+#define PARKS_HELPER
+#endif
+#ifdef STOPS_WORKER
+     EXPECT_ASSERTS    = 2                              ' test 1's start() and test 2's stop()
+     EXPECT_BARE       = 0
+#else
+     EXPECT_ASSERTS    = 1                              ' test 1's start()
+     EXPECT_BARE       = 1                              ' test 2's stand-in pass
+#endif
+
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+
+DAT { probe cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack: it is isp_stack_check's guard long.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+    ' The parked helper's one stack and the guard long after it, as prepWorkerStacks() lays it.
+    helper_stack    LONG    0[HELPER_LONGS + 1]
+
+PUB go() | suiteCog
+'' Probe entry point: cog 0 declares what the probe runs, launches the body on cog 1, watches it,
+'' prints the totals and END_SESSION, exactly as a suite does.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+    utils.declareSuite(EXPECT_TESTS, 0, 0)                             ' two tests, no sub-checks, no card-dependent test
+    utils.declareScores(EXPECT_ASSERTS, EXPECT_BARE)
+    utils.prepWorkerStacks(@helper_stack, 1, HELPER_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+
+    utils.reportWorkerStacks(@helper_stack, 1, HELPER_LONGS)
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody()
+' Runs on cog 1. The done flag is set here so an early return still reaches it.
+
+    runTests()
+    suite_done := 1
+
+PRI parkHelper()
+' Runs on the helper cog: waits for an attention no cog sends, so it runs until it is stopped.
+
+    repeat
+        waitatn()
+
+PRI runTests()
+' The cases, in the order the .expect files number them.
+
+    utils.startTestGroup(@"Every cog the run started has ended by its totals")
+
+    utils.startTest(@"Driver worker runs on its mapped cog")
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+    utils.startTest(@"the session's end")
+#ifdef STOPS_WORKER
+    utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
+#else
+    ' Stands in for a stop() that answered SUCCESS and left its worker running: the score passes,
+    ' and only the end-of-run cog check can see that cog 2 still runs.
+    utils.recordPass()
+#endif
+
+#ifdef PARKS_HELPER
+    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"parked helper")
+        cogspin(utils.COG_HELPER_BASE, parkHelper(), utils.workerStack(@helper_stack, 0, HELPER_LONGS))
+#ifdef LEFT_NOTED
+    utils.noteLeftRunning(utils.COG_HELPER_BASE)        ' the suite gives the helper up, and says so
+#endif
+#endif
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

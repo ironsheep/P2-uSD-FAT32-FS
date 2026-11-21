@@ -5,7 +5,7 @@
 ''   Author..... Stephen M Moraco
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... 21 FEB 2026
-''   Updated.... 21 FEB 2026
+''   Updated.... 21 NOV 2026
 ''
 '' =========================================================================================
 
@@ -15,8 +15,10 @@
    see the same head/tail/slots data in hub RAM.
 
    Design:
-     - 16 slots x 128 bytes = 2 KB
-     - Producer calls put() / putFmtN() -- blocks (spin-waits) when full
+     - 16 slots x 128 bytes = 2 KB; a slot holds a string of up to 127 characters
+     - Producer calls put() / putFmtN() -- these wait (spin) while the FIFO is full, for as
+       long as it stays full: a consumer that stops taking strings leaves the producer cog
+       waiting for ever. putWithin() bounds the wait.
      - Consumer calls hasOutput() / getOutput()
      - One slot is always kept empty to distinguish full from empty
        (usable capacity = NUM_SLOTS - 1 = 15)
@@ -77,9 +79,31 @@ PUB isFull() : bFull
 
     bFull := (((head + 1) & (NUM_SLOTS - 1)) == tail)
 
+PUB putWithin(pStr, clocks) : bPut | t0
+'' Copy a zero-terminated string into the next available FIFO slot, as put() does, waiting at
+'' most clocks system clocks for the consumer to free a slot when the FIFO is full.
+'' A source string longer than SLOT_SIZE-1 characters is truncated to fit the slot.
+''
+'' @param pStr - pointer to source string (zero-terminated)
+'' @param clocks - the longest wait, in system clocks; below 2^31 (the wait is measured with a
+''                 signed difference of the system counter)
+'' @returns bPut - TRUE if the string was put; FALSE if the FIFO stayed full for the whole
+''                 wait, and nothing was put
+'' @local t0 - system counter when the wait began
+
+    bPut := false
+    if isFull()
+        t0 := getct()
+        repeat while isFull()
+            if getct() - t0 > clocks
+                return
+    put(pStr)
+    bPut := true
+
 PUB put(pStr) | pSlot, nLen
 '' Copy a zero-terminated string into the next available FIFO slot.
-'' Blocks (spin-waits) if the FIFO is full until the consumer drains a slot.
+'' Blocks (spin-waits) if the FIFO is full until the consumer drains a slot. A consumer that
+'' stops taking strings leaves this call waiting for ever; putWithin() bounds the wait.
 '' A source string longer than SLOT_SIZE-1 characters is truncated to fit the slot.
 ''
 '' @param pStr - pointer to source string (zero-terminated)
@@ -100,6 +124,13 @@ PUB put(pStr) | pSlot, nLen
 PUB putFmt0(pFmt) | pSlot
 '' Format a string with 0 arguments directly into a FIFO slot
 ''
+'' putFmt0() to putFmt3() wait while the FIFO is full as put() does, with no limit. They format
+'' on the calling cog through isp_mem_strings, whose number buffers are one shared scratch: no
+'' other cog may format through isp_mem_strings (directly, or through an object that declares
+'' it, such as a serial driver's formatted output) until the call has returned, or both
+'' strings can come out wrong. A string that formats longer than SLOT_SIZE-1 characters is cut
+'' to fit the slot.
+''
 '' @param pFmt - pointer to format string
 
     repeat while ((head + 1) & (NUM_SLOTS - 1)) == tail
@@ -110,7 +141,8 @@ PUB putFmt0(pFmt) | pSlot
     head := (head + 1) & (NUM_SLOTS - 1)
 
 PUB putFmt1(pFmt, arg1) | pSlot
-'' Format a string with 1 argument directly into a FIFO slot
+'' Format a string with 1 argument directly into a FIFO slot (waits and shares
+'' isp_mem_strings' scratch as putFmt0() describes)
 ''
 '' @param pFmt - pointer to format string
 '' @param arg1 - first argument
@@ -123,7 +155,8 @@ PUB putFmt1(pFmt, arg1) | pSlot
     head := (head + 1) & (NUM_SLOTS - 1)
 
 PUB putFmt2(pFmt, arg1, arg2) | pSlot
-'' Format a string with 2 arguments directly into a FIFO slot
+'' Format a string with 2 arguments directly into a FIFO slot (waits and shares
+'' isp_mem_strings' scratch as putFmt0() describes)
 ''
 '' @param pFmt - pointer to format string
 '' @param arg1 - first argument
@@ -137,7 +170,8 @@ PUB putFmt2(pFmt, arg1, arg2) | pSlot
     head := (head + 1) & (NUM_SLOTS - 1)
 
 PUB putFmt3(pFmt, arg1, arg2, arg3) | pSlot
-'' Format a string with 3 arguments directly into a FIFO slot
+'' Format a string with 3 arguments directly into a FIFO slot (waits and shares
+'' isp_mem_strings' scratch as putFmt0() describes)
 ''
 '' @param pFmt - pointer to format string
 '' @param arg1 - first argument

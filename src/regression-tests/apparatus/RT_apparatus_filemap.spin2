@@ -23,14 +23,28 @@
 ''
 '' Built as it stands, the expected sectors are the ones a mapper that ignored the FAT would give
 '' (the file's clusters taken as consecutive from c1), so the three offsets in its second and
-'' third clusters are designed to disagree, while the stamp and driver checks are designed to
-'' agree; the log is judged against RT_apparatus_filemap.expect by tools/run_apparatus.sh.
-'' Built with -D CONTROL the expected sectors are the plant's, so a correct mapper agrees with
-'' all of them, and the log is judged against RT_apparatus_filemap.control.expect.
+'' third clusters are designed to disagree on their "sector" sub-check, while the stamp and driver
+'' checks are designed to agree; the log is judged against RT_apparatus_filemap.expect by
+'' tools/run_apparatus.sh. Built with -D CONTROL the expected sectors are the plant's, so a correct
+'' mapper agrees with all of them, and the log is judged against RT_apparatus_filemap.control.expect.
+'' Two more builds expect the plant's sectors, as CONTROL does, and break one other check each:
+''   STAMP_OFF     the last offset's sector is stamped with the next file sector's index, so the
+''                 stamp sub-check of its test and the driver's read-back of it must fail
+''   RESTORE_SKIP  the restore checks run without their writes, so both must read the card not as
+''                 found and fail; the writes are then made, and a failure of those opens a failing
+''                 test of its own
 ''
 '' THE CARD. The plant uses only free clusters, one free root-directory slot and those clusters'
 '' FAT cells. The cells and the root sector are put back as found before the run ends, and that
-'' is checked; the free clusters' contents are not restored. The card must be FAT32 behind an MBR.
+'' is checked; the free clusters' contents are not restored. A FAT cell is put back only once it
+'' has been read, so a plant that stops part-way writes back no cell it never read. The card must
+'' be FAT32 behind an MBR, and is refused before anything is written when it is not:
+'' loadGeometry() checks the MBR's signature and partition type, the boot record by the driver's
+'' own mount() rules (bpbRefusals()), and that the volume ends inside the card. A run stopped
+'' before its restore (a timeout, a power cut) leaves what it planted on the card: a whole plant
+'' is a valid file APPMAP.BIN in the root, which deleting it removes; a plant stopped before its
+'' root entry was written leaves linked FAT cells no entry names, which a check of the card
+'' (fsck) reports as lost clusters.
 ''
 '' =================================================================================================
 
@@ -46,16 +60,18 @@ CON
 
      DEBUG_BAUD      = 2_000_000
 
+     ' SD card pins, as the suites take them: the P2 Edge module's socket, from isp_bus_monitor, or with
+     ' -D SD_PINS_EXTERNAL (run_apparatus.sh --external) the external SD header (base pin 16)
 #ifdef SD_PINS_EXTERNAL
      SD_CS   = 20
      SD_MOSI = 19
      SD_MISO = 18
      SD_SCK  = 21
 #else
-     SD_CS   = 60
-     SD_MOSI = 59
-     SD_MISO = 58
-     SD_SCK  = 61
+     SD_CS   = mon.SD_CS
+     SD_MOSI = mon.SD_MOSI
+     SD_MISO = mon.SD_MISO
+     SD_SCK  = mon.SD_SCK
 #endif
 
      SUITE_STACK_LONGS = 1024
@@ -83,10 +99,29 @@ CON
      OFFSETS            = 5                             ' offsets asked about: first and last byte of the first two clusters, and one in the third
      E_CLUSTER_INTO     = 100                           ' how far into the third cluster offset E lies
 
+     ' 1 in the probe build: the expected sectors are a consecutive guess's. 0 in the other builds.
 #ifdef CONTROL
+     BAD                = 0
+#elseifdef STAMP_OFF
+     BAD                = 0
+#elseifdef RESTORE_SKIP
      BAD                = 0
 #else
      BAD                = 1
+#endif
+
+     ' STAMP_OFF: the index the last offset's stamp names is this far from its own sector's
+#ifdef STAMP_OFF
+     STAMP_SHIFT        = 1
+#else
+     STAMP_SHIFT        = 0
+#endif
+
+     ' RESTORE_SKIP: 1 when the restore checks run without their writes
+#ifdef RESTORE_SKIP
+     SKIP_RESTORE       = 1
+#else
+     SKIP_RESTORE       = 0
 #endif
 
 ' Raw access for the plant and the restore, the card's registers for the identity gate, and the
@@ -144,6 +179,7 @@ DAT { plant }
 
     chainClus       LONG    0[CHAIN_LEN]                    ' the file's clusters in file order: c1, c3, c2
     cellSaved       LONG    0[CHAIN_LEN * MAX_FATS]         ' each cluster's cell in each FAT, as found
+    cellRead        LONG    0[CHAIN_LEN * MAX_FATS]         ' TRUE once that cell has been read into cellSaved
     slotSec         LONG    0                               ' the root sector holding the planted entry
     slotOfs         LONG    0                               ' the entry's byte offset in it
     fileBytes       LONG    0
@@ -173,9 +209,9 @@ PRI runSuiteBody() | status
 
     runTests()
     status := sd.unmount()
-    utils.startTest(@"unmount() reports no filesystem in raw mode and stop() returns SUCCESS")
+    utils.startTest(@"unmount() ends the raw session and stop() returns SUCCESS")
     utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(status, @"unmount() with the driver in raw mode", sd.E_NOT_MOUNTED)     ' the probe ends in raw mode, so this is the answer, scored as it comes
+    utils.evaluateSubValue(status, @"unmount() with the driver in raw mode", sd.SUCCESS)           ' the probe ends in raw mode, where unmount() ends the raw session and returns SUCCESS
     utils.evaluateSubValue(sd.stop(), @"stop()", sd.SUCCESS)
     utils.showSubTestResults()
     suite_done := 1
@@ -219,7 +255,7 @@ PRI runTests() | status, idx, sector, clusBytes, bPlanted, bMounted, bRestored
             debug("  offset ", udec_(offsetList[idx]), ": file sector ", udec_(offsetList[idx] / sd.SECTOR_SIZE))
             sector, status := map.sectorOfOffset(@plantName83, offsetList[idx])
             utils.evaluateSubValue(status, @"status", sd.SUCCESS)
-            utils.evaluateSubValue(sector, @"sector", expectedSector(offsetList[idx] / sd.SECTOR_SIZE))
+            utils.evaluateSubValue(sector, @"the sector sectorOfOffset() names", expectedSector(offsetList[idx] / sd.SECTOR_SIZE))
             utils.evaluateSubBool(status == sd.SUCCESS AND sectorHoldsStamp(sector, offsetList[idx] / sd.SECTOR_SIZE), @"the named sector holds the stamp of this offset", TRUE)
             utils.showSubTestResults()
 
@@ -253,13 +289,18 @@ PRI runTests() | status, idx, sector, clusBytes, bPlanted, bMounted, bRestored
     utils.evaluateSubValue(status, @"initCardOnly() for the restore", sd.SUCCESS)
     bRestored := FALSE
     if status == sd.SUCCESS                                 ' its own if: Spin2's AND evaluates both sides, so the root sector would be written back when raw mode did not start
-        bRestored := restoreRoot()
+        bRestored := restoreRoot(SKIP_RESTORE == 0)
     utils.evaluateSubBool(bRestored, @"the root sector written back and read back as found", TRUE)
     bRestored := FALSE
     if status == sd.SUCCESS                                 ' its own if: Spin2's AND evaluates both sides, so the FAT cells would be written back when raw mode did not start
-        bRestored := restoreCells()
+        bRestored := restoreCells(SKIP_RESTORE == 0)
     utils.evaluateSubBool(bRestored, @"every FAT cell written back and read back as found", TRUE)
     utils.showSubTestResults()
+    if SKIP_RESTORE <> 0 AND status == sd.SUCCESS
+        ' The writes the checks above were denied, made now: the card is put back in this build too
+        bRestored := restoreRoot(TRUE)
+        bRestored &= restoreCells(TRUE)                     ' both run whatever the first answered
+        utils.requireSetup(bRestored, @"SETUP: put the plant back after the restore checks that skipped their writes")
 
 PRI driverReadsStamps() | handle, idx, count, status
 ' One test of twelve sub-checks: the driver opens the planted file by name, and at the start of
@@ -369,7 +410,7 @@ PRI plantFile() : bOk | clusBytes, idx, fat, link, cellSec, cellOfs
         offsetList[3] := 2 * clusBytes - 1
         offsetList[4] := 2 * clusBytes + E_CLUSTER_INTO
         repeat idx from 0 to OFFSETS - 1
-            buildStamp(offsetList[idx] / sd.SECTOR_SIZE, @expBuf)
+            buildStamp(offsetList[idx] / sd.SECTOR_SIZE + (idx == OFFSETS - 1 ? STAMP_SHIFT : 0), @expBuf)     ' STAMP_OFF: the last one names another sector
             if sd.writeSectorRaw(plantSector(offsetList[idx] / sd.SECTOR_SIZE), @expBuf) <> sd.SUCCESS
                 bOk := false
                 quit
@@ -385,6 +426,7 @@ PRI plantFile() : bOk | clusBytes, idx, fat, link, cellSec, cellOfs
                     bOk := false
                     quit
                 cellSaved[fat * CHAIN_LEN + idx] := utils.rd32(@secBuf, cellOfs)
+                cellRead[fat * CHAIN_LEN + idx] := TRUE         ' from here the restore may write this cell back
                 utils.wr32(@secBuf, cellOfs, (cellSaved[fat * CHAIN_LEN + idx] & FAT_RESERVED_BITS) | link)
                 if sd.writeSectorRaw(cellSec, @secBuf) <> sd.SUCCESS
                     bOk := false
@@ -403,30 +445,60 @@ PRI plantFile() : bOk | clusBytes, idx, fat, link, cellSec, cellOfs
         utils.wr32(@secBuf, slotOfs + sd.DE_FILESIZE_OFFSET, fileBytes)
         bOk := sd.writeSectorRaw(slotSec, @secBuf) == sd.SUCCESS
 
-PRI loadGeometry() : bOk | reserved, totalSec
-' The volume's geometry from the card: the MBR's first partition, then its boot record.
+PRI loadGeometry() : bOk | reserved, totalSec, partSectors, cardSectors, refusals, pWhy
+' The volume's geometry from the card: the MBR's first partition, then its boot record, each
+' checked before a field of it is used. The plant writes sectors computed from these fields, so a
+' card that is not FAT32 behind an MBR, as the driver's mount() reads one, is refused here, with
+' its reason printed, and nothing is written.
 '
-' @returns bOk - TRUE when both reads landed and the record names a cluster size and one or two FATs
+' @returns bOk - TRUE when both records read and passed every check
 ' @local reserved - reserved sectors before the first FAT
 ' @local totalSec - sectors in the volume
+' @local partSectors - partition 1's length in sectors, from the MBR
+' @local cardSectors - the card's size in sectors
+' @local refusals - sd.bpbRefusals()'s reason bits for the boot record, 0 when it was not judged
+' @local pWhy - the words for a refusal, 0 when there is none
 
-    bOk := sd.readSectorRaw(0, @secBuf) == sd.SUCCESS
-    if bOk
-        geoVbrSec := utils.rd32(@secBuf, sd.MBR_PART_LBA_OFFSET)
-        bOk := sd.readSectorRaw(geoVbrSec, @secBuf) == sd.SUCCESS
-    if bOk
-        geoSecPerClus := secBuf[BPB_SEC_PER_CLUS]
-        geoNumFats := secBuf[BPB_NUM_FATS]
-        bOk := geoSecPerClus > 0 AND geoNumFats >= 1 AND geoNumFats <= MAX_FATS
-    if bOk
-        reserved := utils.rd16(@secBuf, BPB_RESERVED_SECS)
-        totalSec := utils.rd32(@secBuf, BPB_TOTAL_SEC32)
-        geoSecPerFat := utils.rd32(@secBuf, BPB_SEC_PER_FAT32)
-        geoFatSec := geoVbrSec + reserved
-        geoDataSec := geoFatSec + geoNumFats * geoSecPerFat
-        geoRootSec := clusterSector(utils.rd32(@secBuf, BPB_ROOT_CLUS))
-        geoTotalClus := (totalSec - reserved - geoNumFats * geoSecPerFat) +/ geoSecPerClus
+    pWhy := 0
+    refusals := 0
     loadedFatSec := -1
+    if sd.readSectorRaw(0, @secBuf) <> sd.SUCCESS
+        pWhy := @"sector 0 did not read"
+    elseif utils.rd16(@secBuf, sd.BOOT_SIG_OFFSET) <> sd.BOOT_SIGNATURE
+        pWhy := @"sector 0 does not end in $55 $AA, so it is no MBR"
+    elseif secBuf[sd.MBR_PART_TYPE_OFFSET] <> sd.PART_TYPE_FAT32_LBA28 AND secBuf[sd.MBR_PART_TYPE_OFFSET] <> sd.PART_TYPE_FAT32_LBA
+        pWhy := @"partition 1 is not FAT32 (type $0B or $0C)"
+    else
+        geoVbrSec := utils.rd32(@secBuf, sd.MBR_PART_LBA_OFFSET)
+        partSectors := utils.rd32(@secBuf, sd.MBR_PART_SIZE_OFFSET)
+        if geoVbrSec == 0 OR partSectors == 0
+            pWhy := @"partition 1 names no sectors"
+        elseif sd.readSectorRaw(geoVbrSec, @secBuf) <> sd.SUCCESS
+            pWhy := @"partition 1's boot record did not read"
+        else
+            refusals := sd.bpbRefusals(@secBuf, partSectors)
+            if refusals <> 0
+                pWhy := @"partition 1's boot record is not one the driver's mount() takes (bpbRefusals())"
+            else
+                geoSecPerClus := secBuf[BPB_SEC_PER_CLUS]
+                geoNumFats := secBuf[BPB_NUM_FATS]
+                reserved := utils.rd16(@secBuf, BPB_RESERVED_SECS)
+                totalSec := utils.rd32(@secBuf, BPB_TOTAL_SEC32)
+                geoSecPerFat := utils.rd32(@secBuf, BPB_SEC_PER_FAT32)
+                geoFatSec := geoVbrSec + reserved
+                geoDataSec := geoFatSec + geoNumFats * geoSecPerFat
+                geoRootSec := clusterSector(utils.rd32(@secBuf, BPB_ROOT_CLUS) & sd.FAT32_ENTRY_MASK)
+                geoTotalClus := (totalSec - reserved - geoNumFats * geoSecPerFat) +/ geoSecPerClus
+                cardSectors := sd.cardSizeSectors()
+                if geoNumFats < 1 OR geoNumFats > MAX_FATS
+                    pWhy := @"the boot record names more FATs than the plant keeps cells for"
+                elseif cardSectors == 0
+                    pWhy := @"the card's size did not read"
+                elseif geoVbrSec + totalSec +< geoVbrSec OR geoVbrSec + totalSec +> cardSectors
+                    pWhy := @"the volume runs past the card's last sector"
+    bOk := pWhy == 0
+    ifnot bOk
+        utils.noteValues2(@"  GEOMETRY REFUSED: %s (boot record refusals %x)", pWhy, refusals)
 
 PRI findFree(firstCell) : cell | lastCell, fatSec, value
 ' The first cluster at or above firstCell whose cell in the first FAT reads free, among the first
@@ -485,33 +557,46 @@ PRI findRootSlot() : bOk | secIdx, entIdx, entOfs, bEnd
             quit
     bOk := slotSec <> 0
 
-PRI restoreRoot() : bOk
+PRI restoreRoot(bWrite) : bOk
 ' Write the root sector the entry went in back as found, and read it back.
+'
+' @param bWrite - TRUE to write it back; FALSE (RESTORE_SKIP) reads it back without the write
+' @returns bOk - TRUE when the sector reads back as found, or the entry was never written
 
     bOk := true
     if bEntryTouched
-        bOk := sd.writeSectorRaw(slotSec, @rootSaved) == sd.SUCCESS
+        if bWrite
+            bOk := sd.writeSectorRaw(slotSec, @rootSaved) == sd.SUCCESS
         if bOk                                      ' its own if: Spin2's AND evaluates both sides, so the read-back would run after a failed write
             bOk := sd.readSectorRaw(slotSec, @secBuf) == sd.SUCCESS
         bOk := bOk AND utils.bytesEqual(@secBuf, @rootSaved, sd.SECTOR_SIZE)
 
-PRI restoreCells() : bOk | fat, idx, cellSec, cellOfs
-' Write every planted FAT cell back as found, in every FAT, and read each back.
+PRI restoreCells(bWrite) : bOk | fat, idx, cellSec, cellOfs, bWritten
+' Write every FAT cell the plant read back as found, in every FAT, and read each back. A cell the
+' plant never read holds nothing to put back, was never written, and is left alone.
 '
+' @param bWrite - TRUE to write the cells back; FALSE (RESTORE_SKIP) reads them back without the write
+' @returns bOk - TRUE when every cell the plant read reads back as found
 ' @local fat - FAT copy
 ' @local idx - chain index
 ' @local cellSec - the FAT sector holding the cell
 ' @local cellOfs - the cell's byte offset in it
+' @local bWritten - the write landed, or none was asked for
 
     bOk := true
     if bCellsTouched
         repeat fat from 0 to geoNumFats - 1
             repeat idx from 0 to CHAIN_LEN - 1
+                ifnot cellRead[fat * CHAIN_LEN + idx]
+                    next
                 cellSec := geoFatSec + fat * geoSecPerFat + chainClus[idx] / sd.FAT_ENTRIES_PER_SECTOR
                 cellOfs := (chainClus[idx] // sd.FAT_ENTRIES_PER_SECTOR) * FAT_CELL_BYTES
                 if sd.readSectorRaw(cellSec, @secBuf) == sd.SUCCESS
-                    utils.wr32(@secBuf, cellOfs, cellSaved[fat * CHAIN_LEN + idx])
-                    if sd.writeSectorRaw(cellSec, @secBuf) == sd.SUCCESS
+                    bWritten := TRUE
+                    if bWrite                           ' its own if: Spin2's OR evaluates both sides, so a skipped write would still be made
+                        utils.wr32(@secBuf, cellOfs, cellSaved[fat * CHAIN_LEN + idx])
+                        bWritten := sd.writeSectorRaw(cellSec, @secBuf) == sd.SUCCESS
+                    if bWritten
                         if sd.readSectorRaw(cellSec, @secBuf) == sd.SUCCESS
                             if utils.rd32(@secBuf, cellOfs) == cellSaved[fat * CHAIN_LEN + idx]
                                 next

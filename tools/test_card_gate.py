@@ -191,34 +191,81 @@ class CardGate(unittest.TestCase):
     # --- the vectors both sides answer ------------------------------------------------------------------------------------
 
     def judged(self, table, cid):
-        """card_gate's answer to a vector: 'REFUSE' or 'PERMIT'."""
+        """card_gate's answer to a vector: (expect, word), word "" for a permit."""
         if table == GV.REAL:
-            code, _ = CG.judge(cid, CG.cg.parse_cards_table(CG.cg.CARDS_TABLE_PATH))
+            code, word, _ = CG.verdict(cid, CG.cg.parse_cards_table(CG.cg.CARDS_TABLE_PATH))
         else:
-            code, _ = CG.judge_bytes(cid, self.tables[table][1])
-        return "REFUSE" if code == CG.REFUSE else "PERMIT"
+            code, word, _ = CG.verdict_bytes(cid, self.tables[table][1])
+        return (GV.REFUSE if code == CG.REFUSE else GV.PERMIT), word
 
     def setUp_vectors(self):
         self.tables, self.vectors = GV.load()
 
-    def test_every_vector_gets_its_answer_from_judge(self):
+    def test_every_vector_gets_its_answer_and_its_word_from_verdict(self):
         self.setUp_vectors()
         wrong = []
-        for name, expect, table, cid in self.vectors:
-            if self.judged(table, cid) != ("REFUSE" if expect == GV.REFUSE else "PERMIT"):
-                wrong.append(name)
+        for name, expect, table, cid, word in self.vectors:
+            got = self.judged(table, cid)
+            if got != (expect, word):
+                wrong.append("%s: %s, the file says %s" % (name, got, (expect, word)))
         self.assertEqual(wrong, [])
+
+    def test_judge_and_judge_bytes_answer_as_verdict(self):
+        self.setUp_vectors()
+        for name, expect, table, cid, word in self.vectors:
+            if table == GV.REAL:
+                records = CG.cg.parse_cards_table(CG.cg.CARDS_TABLE_PATH)
+                self.assertEqual(CG.judge(cid, records), (CG.verdict(cid, records)[0], CG.verdict(cid, records)[2]), name)
+            else:
+                blob = self.tables[table][1]
+                self.assertEqual(CG.judge_bytes(cid, blob), (CG.verdict_bytes(cid, blob)[0], CG.verdict_bytes(cid, blob)[2]), name)
 
     def test_every_real_table_vector_gets_its_answer_from_the_command_line(self):
         self.setUp_vectors()
-        for name, expect, table, cid in self.vectors:
+        for name, expect, table, cid, word in self.vectors:
             if table != GV.REAL:
                 continue
             code, out = self.gate(log_text(hexline(cid)))
-            # the command line adds the floor: a CID that carries the never-format PSN is refused whatever the table says
-            # (the table rule alone, which the Spin side applies, permits the one-bit flips of the $0000_0E2F row)
-            want = 1 if CG.cid_psn(cid) == CG.FLOOR_PSN else expect
-            self.assertEqual(code, want, "%s: %s" % (name, out))
+            self.assertEqual(code, expect, "%s: %s" % (name, out))
+
+    def test_every_word_and_every_override_has_a_vector(self):
+        self.setUp_vectors()
+        words = {v[4] for v in self.vectors}
+        self.assertEqual(words, set(CG.WORDS) | {""})
+        by_name = {v[0]: v for v in self.vectors}
+        expected = {
+            # bad-table: no row, a size that is not whole (either way, and before the CID), no never-format row
+            "empty_table_valid": "bad-table", "short_table_may_row": "bad-table", "long_table_may_row": "bad-table",
+            "short_table_zero_cid": "bad-table", "no_never_row": "bad-table",
+            # bytes 0-14 all equal: unread, then bad-crc, then degenerate, before a table with no never-format row
+            "all_zero": "unread", "no_never_row_zero_cid": "unread", "zeros_then_03": "bad-crc",
+            "all_ff_end_bit_clear": "bad-crc", "zeros_then_one": "degenerate", "all_ff": "degenerate",
+            # the never-format key, whatever byte 15 and any MAY_FORMAT row say
+            "row_unmarked_0E2F": "never-format-row", "crc_wrong_0E2F": "never-format-row",
+            "dup_may_above_never": "never-format-row", "stored_on_0E2F_key": "never-format-row",
+            # its serial number, before the distance and the CRC-7, and whatever an exact row says
+            "flip_0E2F_byte0": "never-format-psn", "flip_0E2F_byte0_crc_fails": "never-format-psn",
+            "psn_0E2F_other_card": "never-format-psn", "psn_exact_may_row": "never-format-psn",
+            # the distance, wherever the bits fall, before the CRC-7, and whatever an exact row says
+            "misread_0E2F_1bit_crc_fails": "near-miss", "misread_0E2F_3bit_spanning": "near-miss",
+            "misread_0E2F_3bit_ends": "near-miss", "misread_0E2F_5bit": "near-miss", "close_exact_may_row": "near-miss",
+            "stored_near_0E2F": "near-miss", "violet_toward_twin_1bit": "near-miss",
+            # the boundary: 6 bits off and not the same model is a valid unknown card; the same model is a near miss
+            "far_0E2F_6bit": "", "model_0E2F_6bit": "near-miss",
+            # the rules an exact MAY_FORMAT row clears: CRC-7, manufacturer ID, the near miss by model, each alone
+            "stored_exact_may_row": "", "mid00_exact_may_row": "", "midff_exact_may_row": "", "stored_mid00_exact": "",
+            "share_may_row": "", "row_violet_0F14": "",
+            # and not when the near miss by model comes with a failed CRC-7 or a manufacturer ID of $00 or $FF
+            "model_stored_exact": "bad-crc", "model_mid00_exact": "degenerate",
+            # the bytes-all-equal rule an exact row never clears
+            "stuck_bytes_may_row": "degenerate", "stored_stuck_exact": "bad-crc",
+            # with no exact row: bad-crc, then degenerate, then the near miss by model
+            "crc_wrong_violet": "bad-crc", "share_near_miss_crc_wrong": "bad-crc", "model_mid00_unknown": "degenerate",
+            "mid_00_otherwise_ok": "degenerate", "share_near_miss": "near-miss",
+        }
+        for name, word in expected.items():
+            self.assertIn(name, by_name)
+            self.assertEqual(by_name[name][4], word, name)
 
     def test_the_vectors_cover_what_the_gate_must_decide(self):
         self.setUp_vectors()
@@ -266,8 +313,92 @@ class CardGate(unittest.TestCase):
             text = handle.read()
         edited = os.path.join(self.dir.name, "edited.txt")
         with open(edited, "w", encoding="utf-8") as handle:
-            handle.write(text.replace("vec all_ff               REFUSE", "vec all_ff               PERMIT", 1))
+            handle.write(text.replace("vec all_ff               REFUSE:degenerate", "vec all_ff               REFUSE:bad-crc   ", 1))
         self.assertNotEqual(GV.block(edited), GV.block_in())
+
+    def test_a_vector_without_its_word_is_refused(self):
+        with open(GV.VECTORS_PATH, encoding="utf-8") as handle:
+            text = handle.read()
+        for bad in ("REFUSE ", "REFUSE:nearmiss ", "REFUSE: "):
+            edited = os.path.join(self.dir.name, "bad.txt")
+            with open(edited, "w", encoding="utf-8") as handle:
+                handle.write(text.replace("REFUSE:degenerate", bad.rstrip() + " ", 1))
+            with self.assertRaises(GV.VectorsRefused):
+                GV.load(edited)
+
+    # --- one definition on both sides: the words, the distance, and the table it permits ----------------------------------
+
+    def cards_source(self):
+        with open(CG.cg.CARDS_TABLE_PATH, encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_the_words_are_isp_rt_cards_own_in_its_order_and_its_header_lists_each(self):
+        import re
+        src = self.cards_source()
+        dat = re.findall(r'^\s*tok\w+\s+BYTE\s+"([a-z-]+)", 0', src, re.M)
+        self.assertEqual(tuple(dat), CG.WORDS)
+        self.assertEqual(GV.WORDS, CG.WORDS)
+        header = src.split("WHY A CARD IS REFUSED.", 1)[1].split("WHAT A SUITE STATES", 1)[0]
+        for word in CG.WORDS:
+            self.assertRegex(header, r"''\s+%s \.+" % re.escape(word), word)
+
+    def test_the_near_miss_distance_is_isp_rt_cards_constant(self):
+        import re
+        m = re.search(r"^\s*NEAR_MISS_BITS\s*=\s*(\d+)", self.cards_source(), re.M)
+        self.assertIsNotNone(m)
+        self.assertEqual(int(m.group(1)), CG.NEAR_MISS_BITS)
+
+    def test_key_distance_counts_bits(self):
+        violet = [0x12, 0x34, 0x56, 0x41, 0x53, 0x54, 0x43, 0x00, 0x20, 0x00, 0x00, 0x0F, 0x14, 0x01, 0x76, 0x4D]
+        self.assertEqual(CG.key_distance(violet, with_crc(E2F_KEY)), 6)       # byte 11: 1 bit, byte 12: 5 bits
+        self.assertEqual(CG.key_distance(violet, violet[:15] + [0x00]), 0)     # byte 15 is not counted
+        self.assertEqual(CG.key_distance([0] * 16, [0xFF] * 16), 120)
+
+    def never_keys(self):
+        return [row for row, answers, _ in self.real_records() if answers["never format"] != "MAY_FORMAT"]
+
+    def test_no_may_format_row_lies_within_the_distance_or_carries_a_never_format_serial_number(self):
+        never = self.never_keys()
+        self.assertTrue(never)
+        for row, answers, line in self.real_records():
+            if answers["never format"] != "MAY_FORMAT":
+                continue
+            for key in never:
+                self.assertGreater(CG.key_distance(row, key), CG.NEAR_MISS_BITS, "table line %d" % line)
+                self.assertNotEqual(tuple(row[9:13]), tuple(key[9:13]), "table line %d" % line)
+
+    def test_every_catalog_card_that_may_be_written_is_outside_the_distance(self):
+        # the threshold is the largest that permits every such card: one more bit would refuse the nearest
+        import json
+        with open(os.path.join(HERE, "catalog_expect.json"), encoding="utf-8") as handle:
+            cards = json.load(handle)["cards"]
+        never = self.never_keys()
+        nearest = None
+        for psn, card in cards.items():
+            cid = card.get("identify", {}).get("cid")
+            if not cid or (card.get("flags") or {}).get("never_format"):
+                continue
+            raw = [int(t[1:], 16) for t in cid.split()]
+            bits = min(CG.key_distance(raw, key) for key in never)
+            self.assertGreater(bits, CG.NEAR_MISS_BITS, "PSN %s is %d bits from a never-format key" % (psn, bits))
+            nearest = bits if nearest is None else min(nearest, bits)
+        self.assertEqual(nearest, CG.NEAR_MISS_BITS + 1)
+
+    def test_every_misread_of_the_never_format_card_up_to_the_distance_is_refused(self):
+        import random
+        rng = random.Random(20261120)
+        e2f = with_crc(E2F_KEY)
+        records = self.real_records()
+        for weight in range(1, CG.NEAR_MISS_BITS + 1):
+            for _ in range(300):
+                raw = list(e2f)
+                for bit in rng.sample(range(120), weight):           # bytes 0-14
+                    raw[bit // 8] ^= 0x80 >> (bit % 8)
+                for byte15 in (e2f[15], (CG.cg.crc7(raw[:15]) << 1) | 1):   # the card's byte 15, and one that checks
+                    raw[15] = byte15
+                    code, word, why = CG.verdict(raw, records)
+                    self.assertEqual(code, CG.REFUSE, "%s: %s" % (hexline(raw), why))
+                    self.assertIn(word, ("never-format-psn", "near-miss"), hexline(raw))
 
     def test_the_gate_refuses_a_table_it_cannot_trust(self):
         cid = with_crc([0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17])
@@ -497,11 +628,23 @@ class CardGate(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("SAME-CARD", out)
 
-    def test_a_transcript_without_a_cid_is_the_same_card_unless_one_is_required(self):
-        code, out = self.same(log_text(None), self.identify_log(UNKNOWN))
-        self.assertEqual(code, 0, out)
-        code, out = self.same(log_text(None), self.identify_log(UNKNOWN), "--require-cid")
-        self.assertEqual(code, 2, out)
+    UNKNOWN_PSN = int.from_bytes(bytes([int(t[1:], 16) for t in UNKNOWN.split()][9:13]), "big")
+
+    def test_a_transcript_without_a_cid_is_never_the_same_card(self):
+        # fails closed, with --require-cid or without it
+        for more in ((), ("--require-cid",)):
+            code, out = self.same(log_text(None), self.identify_log(UNKNOWN), *more)
+            self.assertEqual(code, 2, out)
+            self.assertIn("CANNOT JUDGE", out)
+            self.assertIn("not the same card by default", out)
+
+    def test_a_transcript_whose_serial_numbers_all_match_but_that_prints_no_cid_is_not_the_same_card(self):
+        for line in ("CARD: psn=$%08X build=raw" % self.UNKNOWN_PSN,
+                     "L1: MID $AD x SN:$%04X_%04X 2023/06" % (self.UNKNOWN_PSN >> 16, self.UNKNOWN_PSN & 0xFFFF),
+                     "CATALOG-CARD: tool=census psn=$%08X" % self.UNKNOWN_PSN):
+            code, out = self.same(log_text(None, extra=("[2026-11-20T10:00:05.000] Cog0    " + line,)),
+                                  self.identify_log(UNKNOWN))
+            self.assertEqual(code, 2, "%s: %s" % (line, out))
 
     def test_a_printed_serial_number_that_is_not_the_cold_cids_is_refused(self):
         other = log_text(None, extra=("[2026-11-20T10:00:05.000] Cog0    CARD: psn=$000001C7 build=x",))
@@ -509,11 +652,68 @@ class CardGate(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("CARD line", out)
 
-    def test_a_card_line_with_a_trailing_build_field_is_read_as_its_psn(self):
-        psn = int.from_bytes(bytes([int(t[1:], 16) for t in UNKNOWN.split()][9:13]), "big")
-        same = log_text(None, extra=("[2026-11-20T10:00:05.000] Cog0    CARD: psn=$%08X build=raw,health" % psn,))
+    def test_an_l1_serial_number_that_is_not_the_cold_cids_is_refused(self):
+        other = log_text(UNKNOWN, extra=("[2026-11-20T10:00:05.000] Cog0    L1: MID $AD x SN:$0000_01C7 2023/06",))
+        code, out = self.same(other, self.identify_log(UNKNOWN))
+        self.assertEqual(code, 1, out)
+        self.assertIn("L1 line", out)
+
+    def test_a_catalog_card_serial_number_that_is_not_the_cold_cids_is_refused(self):
+        other = log_text(UNKNOWN, extra=("[2026-11-20T10:00:05.000] Cog0    CATALOG-CARD: tool=census psn=$000001C7",))
+        code, out = self.same(other, self.identify_log(UNKNOWN))
+        self.assertEqual(code, 1, out)
+        self.assertIn("CATALOG-CARD line", out)
+
+    def test_matching_l1_and_catalog_card_serial_numbers_with_the_cid_are_the_same_card(self):
+        sn = "%04X_%04X" % (self.UNKNOWN_PSN >> 16, self.UNKNOWN_PSN & 0xFFFF)
+        same = log_text(UNKNOWN, extra=("[2026-11-20T10:00:05.000] Cog0    L1: MID $AD x SN:$%s 2023/06" % sn,
+                                        "[2026-11-20T10:00:06.000] Cog0    CATALOG-CARD: tool=census psn=$%08X" % self.UNKNOWN_PSN))
         code, out = self.same(same, self.identify_log(UNKNOWN))
         self.assertEqual(code, 0, out)
+
+    def test_a_card_line_with_a_trailing_build_field_is_read_as_its_psn(self):
+        same = log_text(UNKNOWN, extra=("[2026-11-20T10:00:05.000] Cog0    CARD: psn=$%08X build=raw,health" % self.UNKNOWN_PSN,))
+        code, out = self.same(same, self.identify_log(UNKNOWN))
+        self.assertEqual(code, 0, out)
+        other = log_text(UNKNOWN, extra=("[2026-11-20T10:00:05.000] Cog0    CARD: psn=$%08X build=raw,health" % (self.UNKNOWN_PSN + 1),))
+        self.assertEqual(self.same(other, self.identify_log(UNKNOWN))[0], 1)
+
+    def test_same_as_does_not_combine_with_the_gates_options(self):
+        cold = os.path.join(self.dir.name, "cold.log")
+        with open(cold, "w", encoding="latin-1") as handle:
+            handle.write(self.identify_log(UNKNOWN))
+        for more in (("--step1",), ("--expect-psn", "%08X" % self.UNKNOWN_PSN), ("--table", CG.cg.CARDS_TABLE_PATH)):
+            code, out = self.gate(log_text(UNKNOWN), "--same-as", cold, *more)
+            self.assertEqual(code, 2, "%s: %s" % (more, out))
+            self.assertIn("does not combine with %s" % more[0], out)
+
+    def test_a_usage_error_is_one_cannot_judge_line_and_exit_2(self):
+        code, out = self.gate(log_text(UNKNOWN), "--no-such-option")
+        self.assertEqual(code, 2, out)
+        self.assertIn("CANNOT JUDGE", out)
+
+    def test_a_fault_of_the_gate_itself_is_one_cannot_judge_line_and_exit_2(self):
+        # an error the gate does not expect, raised where it reads the log
+        orig = CG.cg.read_lines
+        try:
+            def boom(path):
+                raise ValueError("injected fault")
+            CG.cg.read_lines = boom
+            import io
+            import contextlib
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = CG.main([os.path.join(self.dir.name, "x.log")])
+        finally:
+            CG.cg.read_lines = orig
+        self.assertEqual(code, 2)
+        self.assertEqual(len(buf.getvalue().splitlines()), 1, buf.getvalue())
+        self.assertIn("the card gate itself failed: ValueError: injected fault", buf.getvalue())
+
+    def test_the_help_text_carries_the_programs_description(self):
+        done = subprocess.run([sys.executable, "-I", GATE, "--help"], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0)
+        self.assertIn("judge, from a card program's transcript", done.stdout)
 
     def test_a_short_serial_number_is_refused_not_padded(self):
         short = log_text(None, extra=("[2026-11-20T10:00:05.000] Cog0    CARD: psn=$F14",))

@@ -1,0 +1,167 @@
+'' =================================================================================================
+''
+''   File....... RT_apparatus_clockprobe.spin2
+''   Purpose.... Apparatus probe: a clock-probe judgement made over no readings fails -- the
+''               sampler's run is refused aloud, the judges answer NO_JUDGEMENT, never 0, and the
+''               caller's count check fails -- and the judges count a known log exactly
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... 21 NOV 2026
+''
+'' =================================================================================================
+''
+'' A PROBE, NOT A SUITE, though it declares what it runs as a suite does: two tests of sub-checks
+'' (3 and 5, 8 in all), no single score and no card-dependent test.
+''   test 1  a run of the sampler is judged as the clock suites judge one: the readings it needs
+''           were taken, none is outside the counted time and none stepped back
+''   test 2  the judges' known answers for a planted log: one reading outside, one step back, and
+''           no step-back judgement over a single reading
+'' Built as it stands, test 1 asks for a run from a sampler that was never started, so the run is
+'' refused with a note, no reading is kept, both judges answer NO_JUDGEMENT and the count check
+'' fails: test 1 fails on all three checks. Built with -D CONTROL, test 1 judges a planted log of
+'' CONTROL_READINGS consistent readings instead, and passes. Each build is judged against its own
+'' .expect by tools/run_apparatus.sh.
+''
+'' The driver is declared (the clock probe declares it) and never started; no SD card is touched.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' The observer (cog 0) and the probe body (cog 1) print; no other cog is started.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin, moved off P63 as every suite moves it (see the suites).
+     DEBUG_PIN_RX    = 54
+
+     DEBUG_BAUD      = 2_000_000
+
+     SUITE_STACK_LONGS = 1024
+
+     EXPECT_TESTS      = 2
+     EXPECT_CHECKS     = 3 + 5                          ' test 1's three, test 2's five
+
+     PERIOD_MS         = 500                            ' the clock suites' sampling period
+     BASE_SECS         = 1_000_000_000                  ' the time a planted log counts from
+     TOL_SECS          = 2                              ' the clock suites' allowance
+     MIN_READINGS      = 5                              ' the clock suites' floor (SAMPLES_SETTLED_MIN)
+     CONTROL_READINGS  = 6                              ' the control's log: readings at 0, 500, ... 2_500 ms
+     KNOWN_READINGS    = 4                              ' test 2's log
+
+' The clock probe's driver is built as the clock suites build it.
+#pragma exportdef SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+#pragma exportdef SD_INCLUDE_STACK_CHECK
+
+OBJ
+    utils : "isp_rt_utilities"
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+    cp    : "isp_rt_clockprobe"
+
+DAT { probe cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack: it is isp_stack_check's guard long.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+DAT { fixtures }
+
+' The control's log: each reading is BASE_SECS plus its count in whole seconds, so none is
+' outside TOL_SECS and none steps back.
+    ctlSecs         LONG    BASE_SECS + 0, BASE_SECS + 0, BASE_SECS + 1, BASE_SECS + 1, BASE_SECS + 2, BASE_SECS + 2
+    ctlMs           LONG    0, 500, 1_000, 1_500, 2_000, 2_500
+
+' Test 2's log. Reading 2 is BASE_SECS + 10 at 2 s: 8 s from the counted time, outside TOL_SECS.
+' Reading 3 is BASE_SECS + 3 at 3 s: on the counted time, and earlier than reading 2. The other
+' two are on the counted time and in order. One outside, one step back.
+    knownSecs       LONG    BASE_SECS + 0, BASE_SECS + 1, BASE_SECS + 10, BASE_SECS + 3
+    knownMs         LONG    0, 1_000, 2_000, 3_000
+
+PUB go() | suiteCog
+'' Probe entry point: cog 0 declares what the probe runs, launches the body on cog 1, watches it,
+'' prints the totals and END_SESSION, exactly as a suite does.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+    utils.declareSuite(EXPECT_TESTS, EXPECT_CHECKS, 0)                 ' two tests of sub-checks, no card-dependent test
+    utils.declareScores(0, 0)                                          ' no single score: every test scores its record
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)       ' 0: the driver is never started
+
+    utils.ShowTestEndCounts(0, 0)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody()
+' Runs on cog 1. The done flag is set here so an early return still reaches it.
+
+    runTests()
+    suite_done := 1
+
+PRI runTests() | nBad, nBack, bPlanted
+' The cases, in the order the .expect files number them.
+'
+' @local nBad - samplesOutside()
+' @local nBack - samplesStepBack()
+' @local bPlanted - testPlantSamples() replaced the log
+
+    utils.startTestGroup(@"isp_rt_clockprobe: judgements need readings")
+
+    utils.startTest(@"a sampler run judged as the clock suites judge one (FAILS as built: the sampler was never started)")
+    utils.setCheckCountPerTest(3)
+#ifdef CONTROL
+    cp.testPlantSamples(@ctlSecs, @ctlMs, CONTROL_READINGS)
+#else
+    cp.samplerRunStopwatch(PERIOD_MS)                   ' refused, with a note: no sampler runs
+    cp.samplerStopRun()
+#endif
+    nBad := cp.samplesOutside(BASE_SECS, TOL_SECS)
+    nBack := cp.samplesStepBack()
+    utils.evaluateSubBool(cp.sampleCount() >= MIN_READINGS, @"STAGING: the sampler took the readings the judgement needs", true)
+    utils.evaluateSubValue(nBad, @"readings more than 2 s from the counted time", 0)
+    utils.evaluateSubValue(nBack, @"readings earlier than the one before", 0)
+    utils.showSubTestResults()
+
+    utils.startTest(@"the judges' known answers: one reading outside, one step back, and no step-back judgement over one reading (must pass)")
+    utils.setCheckCountPerTest(5)
+    bPlanted := cp.testPlantSamples(@knownSecs, @knownMs, KNOWN_READINGS)
+    utils.evaluateSubBool(bPlanted, @"the known log was planted", true)
+    utils.evaluateSubValue(cp.sampleCount(), @"sampleCount() of the known log", KNOWN_READINGS)
+    utils.evaluateSubValue(cp.samplesOutside(BASE_SECS, TOL_SECS), @"samplesOutside() of the known log", 1)
+    utils.evaluateSubValue(cp.samplesStepBack(), @"samplesStepBack() of the known log", 1)
+    cp.testPlantSamples(@knownSecs, @knownMs, 1)
+    utils.evaluateSubValue(cp.samplesStepBack(), @"samplesStepBack() over a single reading", cp.NO_JUDGEMENT)
+    utils.showSubTestResults()
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

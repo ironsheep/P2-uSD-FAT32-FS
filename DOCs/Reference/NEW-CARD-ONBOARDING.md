@@ -106,7 +106,7 @@ cd tools/
 - Total sectors and card size
 - Sectors/cluster, sectors/FAT, total clusters
 - Partition start, FAT1/FAT2 start, data start
-- FORMAT COMPLETE confirmation
+- the `FORMAT SUCCESSFUL!` confirmation
 
 After formatting, re-run characterization to capture the new FAT32 filesystem details:
 ```bash

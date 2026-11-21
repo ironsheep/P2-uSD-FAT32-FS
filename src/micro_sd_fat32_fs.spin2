@@ -2799,7 +2799,7 @@ PUB stop() : status | me, bAlive, data
 ''     in flight (see changeDirectory() on reused cog ids). The driver did not stop.
 ''   - E_NOT_MOUNTED when called on the worker's own cog.
 ''
-'' AFTER A MOUNT() THAT WAS REFUSED, stop() returns:
+'' AFTER A MOUNT() OR INITCARDONLY() THAT WAS REFUSED, stop() returns:
 ''   - After a mount() refused before it started a worker -- E_BAD_PIN_CONFIG from the pin
 ''     check, or start()'s E_NO_LOCK, E_NO_COG or E_DRIVER_BUSY -- and with no earlier worker
 ''     running: SUCCESS, and it returns any locks a failed start left. The exception is
@@ -2833,9 +2833,10 @@ PUB stop() : status | me, bAlive, data
 '' already off; on a card that no longer answers (pulled, wedged) it costs the 1 s R1
 '' timeout every command has. Its failure does not fail stop() and does not change the status returned:
 '' the caller is told about its data, and a card that will not answer CMD59 has nothing
-'' left to lose. Afterwards commandCRCChecking() reads FALSE if the card took the
-'' CMD59(0), and stays TRUE if it refused or never answered, because the card may then
-'' still be checking.
+'' left to lose. Afterwards commandCRCChecking() reads FALSE if the card took the CMD59(0)
+'' or refused it with an error R1 (a card that refuses CMD59(0) is left with checking off,
+'' the state asked for), and stays TRUE only if the card never answered, because it may
+'' then still be checking.
 ''
 '' A P2 RESET OR A POWER LOSS WITHOUT stop() SKIPS THIS: the card stays in CRC ON until
 '' it loses power. Whether CMD0 alone (a software reset in SPI mode) returns it to CRC OFF
@@ -3204,7 +3205,11 @@ PUB unmount() : status
 '' With no worker running -- before the first mount() or initCardOnly(), or after stop() --
 '' there is no session to end: unmount() returns E_NOT_MOUNTED and sends nothing to the card.
 ''
-'' AFTER A MOUNT() THAT WAS REFUSED, unmount() returns what the session it finds would give:
+'' AN UNMOUNT THAT LEAVES HIGH-SPEED MODE brings the SPI clock down to the card's default-mode
+'' rate, never above the card's own CSD ceiling.
+''
+'' AFTER A MOUNT() OR INITCARDONLY() THAT WAS REFUSED, unmount() returns what the session it
+'' finds would give:
 ''   - A mount() refused before it started a worker -- E_BAD_PIN_CONFIG from the pin check,
 ''     or start()'s E_NO_LOCK, E_NO_COG or E_DRIVER_BUSY -- changes no session. If none was
 ''     running, unmount() returns E_NOT_MOUNTED and sends nothing to the card; that holds for
@@ -5732,6 +5737,10 @@ PUB testCMD13() : r2_response | r1, status, cmd_status, data
 '' Routes through worker cog which owns the SPI pins.
 '' NOTE: This is a diagnostic method - not for normal operation.
 ''
+'' The word is R1 << 8 | STATUS. With no worker running it returns $FFFF and sets ERROR() to
+'' E_NOT_MOUNTED. The worker reports SUCCESS in ERROR() for every R2 it receives, an error R2
+'' included: the R2 is the result.
+''
 '' @returns r2_response - R2 response word ($0000=OK, $FFFF=timeout, other=error)
 ' @local r1 - R1 response byte (decoded from R2 for debug output)
 ' @local status - Status byte (decoded from R2 for debug output)
@@ -5873,6 +5882,13 @@ PUB readSectorsRaw(start_sector, count, p_buffer) : status | validated
 '' Read multiple consecutive sectors - multi-block read using CMD18.
 '' More efficient than calling readSectorRaw() in a loop.
 ''
+'' With no worker running the call returns E_NOT_MOUNTED, which ERROR() also reports, sends
+'' nothing, and lastRawSectorCount() reads 0.
+''
+'' ON THE CMD23 PATH, a read whose byte after the last block shows the card still sending is
+'' stopped with CMD12, and CMD23 is turned off for the session (getCmd23Supported() reads
+'' FALSE). A CMD23 read cut short is stopped with CMD12 and infers nothing about CMD23.
+''
 '' *** THE RETURN IS A STATUS, NOT A COUNT. *** SUCCESS (0) means every sector you asked
 '' for is in your buffer and validated; anything else is the negative error code, the same
 '' shape readHandle() uses. Before v1.8.0 this returned the validated count even on
@@ -5916,6 +5932,9 @@ PUB readSectorsRaw(start_sector, count, p_buffer) : status | validated
 PUB writeSectorsRaw(start_sector, count, p_buffer) : status | written
 '' Write multiple consecutive sectors - multi-block write using CMD25.
 '' More efficient than calling writeSectorRaw() in a loop.
+''
+'' With no worker running the call returns E_NOT_MOUNTED, which ERROR() also reports, sends
+'' nothing, and lastRawSectorCount() reads 0.
 ''
 '' *** THE RETURN IS A STATUS, NOT A COUNT. *** SUCCESS (0) means every sector you asked
 '' for reached the card and was programmed; anything else is the negative error code, the
@@ -5993,7 +6012,9 @@ PUB lastRawSectorCount() : sectorCount
 PUB readVBRRaw(p_buf) : status
 '' Read Volume Boot Record (512 bytes) into buffer.
 '' Routes through worker cog which owns the SPI pins.
-'' Card must be mounted for this method to work (VBR location determined at mount).
+'' Card must be mounted for this method to work (VBR location determined at mount). With no
+'' volume mounted (RAW mode included) it returns E_NOT_MOUNTED, writes it to ERROR(), sends
+'' nothing to the card and leaves p_buf as it was given.
 ''
 '' @param p_buf - Pointer to 512-byte buffer to receive VBR data
 '' @returns status - SUCCESS (0) on success, negative error code on failure
@@ -6906,7 +6927,8 @@ PUB getLastCMD18Result() : code
 #endif
 #ifdef SD_INCLUDE_HEALTH
 PUB getLastCMD18FailPath() : failPathCode
-'' Get last CMD18 failure path - indicates where readSectors() failed.
+'' Get last CMD18 failure path - indicates where readSectors() failed. Every multi-block read
+'' clears it first, so a read that does not fail reads 0.
 ''   0 = no failure
 ''   1 = R1 reject (CMD18 answered, but rejected)
 ''   2 = data token fail
@@ -7005,7 +7027,8 @@ PUB getLastCMD25FailPath() : failPathCode
 PUB getLastCMD25Stop() : mechanism
 '' Get which stop terminated the last multi-block write.
 '' WS_STOP_NONE (0) -- no stop was sent; the card's state was unknown or busy, so the
-''   driver went straight to recovery rather than issue a stop against it.
+''   driver went straight to recovery rather than issue a stop against it. It also follows
+''   a range refused before the card was addressed (getLastCMD25FailPath() 9 or 14).
 '' WS_STOP_FD (1) -- the $FD Stop Tran token, spec 7.2.4: the normal end of a transfer
 ''   whose every block was accepted, and the stop after any other block the card answered
 ''   that is not a $0B or $0D.
@@ -7160,6 +7183,8 @@ PUB getLastCMD23Verify() : verify_byte
 '' Get the post-read verification byte from CMD23 path.
 '' After reading the last sector, one extra byte is clocked.
 '' $FF means card stopped (auto-stop honored). Any other value means card was still streaming.
+'' It reads $FF after a read that sent no CMD23. The value is one byte, so a receive that
+'' expired also reads $FF, and the CMD23 path is kept on it.
 ''
 '' @returns verify_byte - MISO byte after last sector's CRC ($FF=stopped, other=still streaming)
 
@@ -7182,6 +7207,9 @@ PUB getCmd23Supported() : bSupported
 PUB getLastReceivedCRC() : crc
 '' Get CRC-16 from last sector read - returns the 16-bit CRC received from the SD card
 '' after the most recent sector read operation. Use for validating CRC algorithm.
+'' Set by every single- and multi-block sector read that received a data block, including
+'' on a card flagged CW_NO_DATA_CRC whose CRC is not validated, where it holds the
+'' placeholder the card sent.
 ''
 '' @returns crc - 16-bit CRC the card calculated and sent
 
@@ -7197,6 +7225,9 @@ PUB getLastCalculatedCRC() : crc
 
 PUB getLastSentCRC() : crc
 '' Get CRC-16 sent with last write - returns the 16-bit CRC we calculated and sent.
+'' It holds the CRC sent with the last block of the last write, single-block or
+'' multi-block (writeSectorsRaw()). In a build with SD_INCLUDE_TEST_HOOKS a card flagged
+'' CW_NO_DATA_CRC is sent $FFFF, and this reports $FFFF.
 ''
 '' @returns crc - 16-bit CRC sent with the last write operation
 
@@ -7206,6 +7237,7 @@ PUB getLastSentCRC() : crc
 #ifdef SD_INCLUDE_HEALTH
 PUB getCRCMatchCount() : count
 '' Get count of CRC matches - returns number of sector reads where CRC matched.
+'' A read that validates on a retry counts one match.
 '' Counts one card's session: it clears when the card is started, by mount() or initCardOnly(),
 '' but not when mount() follows initCardOnly(). unmount() does not clear it, so it stays
 '' readable after unmount() until the next card start.
@@ -7216,7 +7248,9 @@ PUB getCRCMatchCount() : count
 
 PUB getCRCMismatchCount() : count
 '' Get count of CRC mismatches - returns number of sector reads where CRC did NOT match.
-'' Non-zero indicates data corruption occurred during transfer.
+'' Non-zero indicates data corruption occurred during transfer. It is counted per read
+'' attempt: an attempt whose CRC fails counts one, so a read that fails every attempt
+'' counts MAX_READ_CRC_RETRIES.
 '' Counts one card's session: it clears when the card is started, by mount() or initCardOnly(),
 '' but not when mount() follows initCardOnly(). unmount() does not clear it, so it stays
 '' readable after unmount() until the next card start.
@@ -7391,8 +7425,10 @@ PUB debugCalcCRC16(pData, len) : crc
 
 PUB debugCalcCommandCRC(op, arg) : crcByte
 '' DIAGNOSTIC ONLY: compute the trailing byte of the SPI command frame for this
-'' op and argument, using the same routine every frame builder in the driver
-'' calls.
+'' op and argument, using the routine the driver's frame builders call. CMD12 and
+'' CMD13 are the two exceptions: their frame builders send the named constants
+'' CMD12_CRC ($61) and CMD13_CRC ($0D), the bytes this routine gives for those
+'' commands with argument 0, without calling it.
 ''
 '' Exposed so the routine can be pinned on real hardware to vectors whose
 '' answers are published rather than ours: CMD0/0 -> $95 and CMD8/$1AA -> $87
@@ -7984,7 +8020,8 @@ PUB setTestFailSector(sector, mode)
 '' that reaches the card (a read that misses its cache, or a write): whichever comes first
 '' fails, and the other direction is then no longer armed.
 ''
-'' An injected failure is indistinguishable to the caller from a genuine one.
+'' An injected failure is indistinguishable to the caller from a genuine one. TF_READ fires
+'' on a card flagged CW_NO_DATA_CRC too: the targeted failure overrides the skipped validation.
 '' A read failure is a data-CRC mismatch inside the real CRC retry loop: it bumps the same
 '' CRC diagnostic counters, and the arming is consumed once per read ATTEMPT. A STICKY
 '' arming therefore fails every attempt and the read returns E_CRC_ERROR with the cache entry
@@ -8313,9 +8350,9 @@ PUB setTestForceStreamerStall()
 ''  - writeSectorRaw(): the block is closed with the CRC of the intended data and the card's
 ''    data response is read. A card checking write CRC refuses it ($0B): E_TIMEOUT, and
 ''    getWriteDiag() code 10. A card NOT checking accepts it, storing what the starved
-''    streamer drove: E_IO_ERROR, code 11. Never re-sent either way. A card that gives no
-''    data response after the CRC (code 12, E_TIMEOUT) is left in an unknown state, and the
-''    next command runs the recovery ladder. The clock pin not having finished its
+''    streamer drove: E_IO_ERROR, code 11. A card that gives no data response after the CRC
+''    (code 12, E_TIMEOUT) is left in an unknown state, and the next command runs the
+''    recovery ladder. The block is never re-sent after any of codes 10, 11 or 12. The clock pin not having finished its
 ''    transitions, so the block is not closed at all (code 13, E_TIMEOUT), is not an outcome
 ''    of this hook, which leaves SCK alone: a 13 after it is a fault of the driver or of the
 ''    clock, never the card's.
@@ -16107,7 +16144,8 @@ PRI do_read_sd_status(p_buf) : status
 ' Read SD Status register (ACMD13) - 64 bytes.
 '
 ' @param p_buf - Pointer to 64-byte buffer to receive SD Status data
-' @returns status - SUCCESS on success, E_IO_ERROR on failure
+' @returns status - SUCCESS, or the register read's own code (E_CRC_ERROR, E_TIMEOUT,
+'                   E_BAD_RESPONSE)
 
   status := fetchSDStatus(p_buf)
   if status == SUCCESS
@@ -22113,8 +22151,8 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
         pinh(cs)                                            '  deselect: the transfer is abandoned
         quit                                                '  never re-sent: the retry is for the card's CRC verdict, not for a burst that did not finish
 
-      ' SD protocol: CRC high byte first, then low byte. EVERY card gets the real
-      ' calculated CRC -- no fork, no branch, spec behaviour for all silicon.
+      ' SD protocol: CRC high byte first, then low byte. In a shipping build every card
+      ' gets the real calculated CRC; only the test-hook build below changes it.
       crc_sent := calcDataCRC(p_buf, SECTOR_SIZE)
 #ifdef SD_INCLUDE_TEST_HOOKS
       ' TEST HOOK: Corrupt the write CRC of the next N ATTEMPTS (setTestForceWriteError).
@@ -22864,8 +22902,8 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
                 failure_path := 3                                               ' still busy at the ceiling: no stop to a busy card; recover instead
           quit                                                                  ' stop the run; the caller sees a SHORT COUNT -- the post-loop arm stops or recovers, and deselects
 
-        ' Calculate and send CRC-16 for this sector's data. EVERY card gets the
-        ' real calculated CRC -- no fork, no branch, spec behaviour for all silicon.
+        ' Calculate and send CRC-16 for this sector's data. In a shipping build every card
+        ' gets the real calculated CRC; only the test-hook build below changes it.
         crc_sent := calcDataCRC(p_buf, SECTOR_SIZE)
 #ifdef SD_INCLUDE_TEST_HOOKS
         ' TEST HOOK -- counterfeit-card investigation, matching the writeSector single-block arm: send

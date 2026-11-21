@@ -269,8 +269,16 @@ class CardLine(unittest.TestCase):
             src = fh.read()
         self.assertIn('@"RESTORE-CARD cid="', src)
         first_card = src.index("printRestoreCard()\n")
-        first_record = src.index("saveFound(), ")
+        first_record = src.index(":= saveFound()")
         self.assertLess(first_card, first_record)
+
+    def test_the_ladder_probe_prints_the_card_line_before_its_restore_records(self):
+        probe = os.path.join(ROOT, "diagnostic-tests", "SD_init_ladder_probe.spin2")
+        with open(probe, encoding="utf-8") as fh:
+            src = fh.read()
+        body = src[src.index("PRI printRestoreRecord()"):]
+        self.assertLess(body.index('@"RESTORE-CARD cid="'), body.index('@"RESTORE lba="'))
+        self.assertIn('@"RESTORED lba="', src)
 
 
 class Verify(unittest.TestCase):

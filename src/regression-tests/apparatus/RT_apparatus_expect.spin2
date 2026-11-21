@@ -46,6 +46,11 @@
 ''   NOTECARD_CONFLICT  test 1 states the card has cmd23, then that it lacks it, in a second call
 ''   PREMISE       test 2's entry names volume; it prints its premise and is NOT RUN: the run passes
 ''   PREMISE_MISSING  the same NOT RUN with no premise line before it
+''   PREMISE_WRONG_CODE  test 2's entry names timing; it prints a premise for the clock and is NOT RUN
+''                 for timing: the line covers only the code its token names, on the board and on
+''                 the host
+''   PREMISE_REFUSED  test 2's entry names build; it asks notePremiseFor() for a build premise, which
+''                 is refused and fails the test, and its NOT RUN for build is then refused
 ''   BUILD_SYMBOL  test 2's entry names build; it is NOT RUN for a symbol the build does not define:
 ''                 the run passes
 ''   BUILD_NO_SYMBOL  the same NOT RUN naming no symbol
@@ -59,6 +64,20 @@
 ''   LISTED_COUNT  test 2's run is declared as three checks and it runs four
 ''   UNNAMED_ENTRY  test 2's entry names no capability: declareSuite() refuses the declaration
 ''   CLOCK_END     the clock word is moved by 1 Hz just before the totals: the CLOCK END line fails
+''   ALT_CODE      test 2's entry names two codes, cmd23 and high-speed, and its NOT RUN carries the
+''                 second: the run passes (the card line names the card and none of its codes)
+''   ALT_CODE_OTHER  the same entry, and the NOT RUN carries data-crc, which it names neither way
+''   BAD_NEEDS     test 2 asks for a NOT RUN with 7, which is no NEEDS_* value: refused, and the test
+''                 scores nothing
+''   UNNAMED_NOT_RUN  test 2 is NOT RUN through recordNotRun(), naming nothing, in a declared suite
+''   SCORES_NEG    test 4 makes a score declaration of -1 assertions: refused, and test 4 fails
+''   LISTED_REFUSED  test 4 declares test 2's run a second time, with a minimum above its maximum:
+''                 refused, and test 4 fails
+''   LISTED_ASSERT test 2's run is declared as one assertion and no check, and it makes a bare score
+''   EXTRA_TEST    a fifth test is opened, and scores a bare pass
+''   SKIP_FAMILY   eight tests: test 2 is skipped by skipTestFor() (cmd23), 5 by skipTestForPremise()
+''                 (volume), 6 by skipTestForBuild(), 7 by skipTest() as NOT RUN, which names nothing
+''                 and so fails in a declared suite, and 8 by skipTest() as a failed setup
 ''
 '' No SD card is touched and no driver is declared.
 ''
@@ -78,7 +97,11 @@ CON
 
      SUITE_STACK_LONGS = 1024
 
+#ifdef SKIP_FAMILY
+     EXPECT_TESTS         = 8                           ' tests 5 to 8 are opened by the skipTest family
+#else
      EXPECT_TESTS         = 4
+#endif
 #ifdef RECORDS
      EXPECT_FIXED_CHECKS  = 8                           ' test 3 runs its three checks in two records
 #elseifdef UNBALANCED_RECORDS
@@ -92,8 +115,31 @@ CON
      ' Test 2's declared run when it runs: four checks, no single score
 #ifdef LISTED_COUNT
      LISTED_CHECKS        = 3                           ' one fewer than it runs
+#elseifdef LISTED_ASSERT
+     LISTED_CHECKS        = 0                           ' no check: one assertion is declared instead
 #else
      LISTED_CHECKS        = 4
+#endif
+#ifdef LISTED_ASSERT
+     LISTED_ASSERTS       = 1
+#else
+     LISTED_ASSERTS       = 0
+#endif
+
+' The builds whose test 2 entry names two codes
+#ifdef ALT_CODE
+#define TWO_CODE_ENTRY
+#endif
+#ifdef ALT_CODE_OTHER
+#define TWO_CODE_ENTRY
+#endif
+
+' The builds that state a card line in test 1: the card is named, and none of its codes
+#ifdef TWO_CODE_ENTRY
+#define CARD_LINE
+#endif
+#ifdef SKIP_FAMILY
+#define CARD_LINE
 #endif
 
 ' The builds that run all four tests
@@ -148,6 +194,12 @@ CON
 #ifdef PREMISE_MISSING
 #define FOURTH_TEST
 #endif
+#ifdef PREMISE_WRONG_CODE
+#define FOURTH_TEST
+#endif
+#ifdef PREMISE_REFUSED
+#define FOURTH_TEST
+#endif
 #ifdef BUILD_SYMBOL
 #define FOURTH_TEST
 #endif
@@ -175,6 +227,30 @@ CON
 #ifdef CLOCK_END
 #define FOURTH_TEST
 #endif
+#ifdef TWO_CODE_ENTRY
+#define FOURTH_TEST
+#endif
+#ifdef BAD_NEEDS
+#define FOURTH_TEST
+#endif
+#ifdef UNNAMED_NOT_RUN
+#define FOURTH_TEST
+#endif
+#ifdef SCORES_NEG
+#define FOURTH_TEST
+#endif
+#ifdef LISTED_REFUSED
+#define FOURTH_TEST
+#endif
+#ifdef LISTED_ASSERT
+#define FOURTH_TEST
+#endif
+#ifdef EXTRA_TEST
+#define FOURTH_TEST
+#endif
+#ifdef SKIP_FAMILY
+#define FOURTH_TEST
+#endif
 
 OBJ
     utils : "isp_rt_utilities"
@@ -192,6 +268,10 @@ DAT { probe cog }
 cardDependentTests LONG 2 + utils.NEEDS_VOLUME, 0
 #elseifdef PREMISE_MISSING
 cardDependentTests LONG 2 + utils.NEEDS_VOLUME, 0
+#elseifdef PREMISE_WRONG_CODE
+cardDependentTests LONG 2 + utils.NEEDS_TIMING, 0
+#elseifdef PREMISE_REFUSED
+cardDependentTests LONG 2 + utils.NEEDS_BUILD, 0
 #elseifdef BUILD_SYMBOL
 cardDependentTests LONG 2 + utils.NEEDS_BUILD, 0
 #elseifdef BUILD_NO_SYMBOL
@@ -204,6 +284,10 @@ cardDependentTests LONG 2 + utils.NEEDS_BUILD, 0
 cardDependentTests LONG 2 + utils.NEEDS_BUILD, 3 + utils.NEEDS_TIMING, 0
 #elseifdef UNNAMED_ENTRY
 cardDependentTests LONG 2, 0
+#elseifdef TWO_CODE_ENTRY
+cardDependentTests LONG 2 + utils.NEEDS_CMD23 + (utils.NEEDS_HIGH_SPEED << utils.NEEDS_ALT_SHIFT), 0
+#elseifdef SKIP_FAMILY
+cardDependentTests LONG 2 + utils.NEEDS_CMD23, 5 + utils.NEEDS_VOLUME, 6 + utils.NEEDS_BUILD, 7 + utils.NEEDS_CMD_CRC, 0
 #else
 cardDependentTests LONG 2 + utils.NEEDS_CMD23, 0
 #endif
@@ -221,7 +305,7 @@ PUB go() | suiteCog, savedClock
     utils.declareScores(0, 1)                                          ' counted from the source: test 4's one recordPass(); the other tests score as records
 #ifndef LISTED_UNDECLARED
 #ifndef UNNAMED_ENTRY
-    utils.declareListedChecks(2, LISTED_CHECKS, LISTED_CHECKS, 0, 0)   ' test 2, when it runs: one record of four checks
+    utils.declareListedChecks(2, LISTED_CHECKS, LISTED_CHECKS, LISTED_ASSERTS, 0)   ' test 2, when it runs: one record of four checks
 #endif
 #endif
 #endif
@@ -267,24 +351,39 @@ PRI runTests()
 #ifdef NEEDS_CARD_HAS
     utils.noteCard(@"probe card", utils.needsBit(utils.NEEDS_CMD23), 0)
 #endif
+#ifdef CARD_LINE
+    utils.noteCard(@"probe card", 0, 0)                 ' a card the table does not know: named, none of its codes stated
+#endif
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValue(1, @"check 1", 1)
     utils.evaluateSubValue(2, @"check 2", 2)
     utils.showSubTestResults()
 #endif
 
+#ifdef SKIP_FAMILY
+    utils.skipTestFor(@"four checks (card-dependent)", utils.NEEDS_CMD23, @"the probe skips test 2 for CMD23, which the card line does not state")
+#else
     utils.startTest(@"four checks (card-dependent)")
-#ifdef ALL_NOT_RUN
+#endif
+#ifdef SKIP_FAMILY
+    ' opened and marked by skipTestFor() above
+#elseifdef ALL_NOT_RUN
     utils.recordNotRunFor(utils.NEEDS_CMD23, @"the probe marks every test NOT RUN")
 #elseifdef NEEDS_MISMATCH
     utils.recordNotRunFor(utils.NEEDS_HIGH_SPEED, @"the probe marks test 2 NOT RUN for a capability its entry does not name")
 #elseifdef NEEDS_CARD_HAS
     utils.recordNotRunFor(utils.NEEDS_CMD23, @"the probe marks test 2 NOT RUN for CMD23, which the card line says the card has")
 #elseifdef PREMISE
-    utils.notePremise(@"sectors_per_cluster", 1)
+    utils.notePremiseFor(utils.NEEDS_VOLUME, @"sectors_per_cluster", 1)
     utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the volume has one sector per cluster")
 #elseifdef PREMISE_MISSING
     utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the volume has one sector per cluster, and no premise says so")
+#elseifdef PREMISE_WRONG_CODE
+    utils.notePremiseFor(utils.NEEDS_CLOCK, @"clkfreq", clkfreq)                 ' a line for the clock covers no NOT RUN for timing
+    utils.recordNotRunFor(utils.NEEDS_TIMING, @"the moment did not occur, and only the clock is noted")
+#elseifdef PREMISE_REFUSED
+    utils.notePremiseFor(utils.NEEDS_BUILD, @"build_symbol", 1)                  ' refused: a build's premise is recordNotRunForBuild()'s symbol line only
+    utils.recordNotRunFor(utils.NEEDS_BUILD, @"the build lacks something, and only a refused premise says so")
 #elseifdef BUILD_SYMBOL
     utils.recordNotRunForBuild(@"RT_APPARATUS_NO_SUCH_SYMBOL", @"the build has no RT_APPARATUS_NO_SUCH_SYMBOL")
 #elseifdef BUILD_NO_SYMBOL
@@ -292,10 +391,20 @@ PRI runTests()
 #elseifdef BUILD_SYMBOL_PRESENT
     utils.recordNotRunForBuild(@"BUILD_SYMBOL_PRESENT", @"the probe says the build has no BUILD_SYMBOL_PRESENT, which this build defines")
 #elseifdef BUILD_BY_PREMISE
-    utils.notePremise(@"sectors_per_cluster", 1)                       ' an observation covers the observed codes, not the build
+    utils.notePremiseFor(utils.NEEDS_VOLUME, @"sectors_per_cluster", 1)     ' an observation covers the code it names, never the build
     utils.recordNotRunFor(utils.NEEDS_BUILD, @"the build lacks something, marked without naming a symbol")
 #elseifdef PREMISE_BY_BUILD
     utils.recordNotRunForBuild(@"RT_APPARATUS_NO_SUCH_SYMBOL", @"the build has no RT_APPARATUS_NO_SUCH_SYMBOL")
+#elseifdef ALT_CODE
+    utils.recordNotRunFor(utils.NEEDS_HIGH_SPEED, @"the probe marks test 2 NOT RUN for high-speed, its entry's second code")
+#elseifdef ALT_CODE_OTHER
+    utils.recordNotRunFor(utils.NEEDS_DATA_CRC, @"the probe marks test 2 NOT RUN for data-crc, which its entry names neither way")
+#elseifdef BAD_NEEDS
+    utils.recordNotRunFor(7, @"the probe asks for a NOT RUN with 7, which is no NEEDS_* value")
+#elseifdef UNNAMED_NOT_RUN
+    utils.recordNotRun(@"the probe marks test 2 NOT RUN naming nothing")
+#elseifdef LISTED_ASSERT
+    utils.recordPass()                                  ' a bare score where its declared run names one assertion
 #else
     utils.setCheckCountPerTest(4)
     utils.evaluateSubValue(1, @"check 1", 1)
@@ -365,8 +474,24 @@ PRI runTests()
 #elseifdef ASSERT_SWAP
     utils.evaluateBool(TRUE, @"an assertion where a bare score is declared", TRUE)
 #else
+#ifdef SCORES_NEG
+    utils.declareScores(-1, 0)                          ' refused: the test open now is marked to fail
+#endif
+#ifdef LISTED_REFUSED
+    utils.declareListedChecks(2, 3, 1, 0, 0)            ' refused: test 2's run is declared already, and 3 > 1
+#endif
     utils.recordPass()
 #endif
+#endif
+#ifdef EXTRA_TEST
+    utils.startTest(@"a fifth test, which the declaration does not count")
+    utils.recordPass()
+#endif
+#ifdef SKIP_FAMILY
+    utils.skipTestForPremise(@"a test the volume stops", utils.NEEDS_VOLUME, @"sectors_per_cluster", 1, @"the volume has one sector per cluster")
+    utils.skipTestForBuild(@"a test the build stops", @"RT_APPARATUS_NO_SUCH_SYMBOL", @"the build has no RT_APPARATUS_NO_SUCH_SYMBOL")
+    utils.skipTest(@"a test skipped naming nothing", @"the probe skips test 7 naming no capability", FALSE)
+    utils.skipTest(@"a test whose setup failed", @"the probe's setup for test 8", TRUE)
 #endif
 #endif
 

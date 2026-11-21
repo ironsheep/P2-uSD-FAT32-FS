@@ -20,9 +20,10 @@
 #                                              up to its first "# DONE" or "# (WITHDRAWN" heading. A runner the
 #                                              sheet names stands for what it runs (catalog_pass.sh: each binary
 #                                              its --list-binaries prints; run_apparatus.sh: every apparatus
-#                                              program), and a sheet naming any suite or apparatus program is
-#                                              judged on the framework (isp_rt_*.spin2) too. A bench sheet must
-#                                              pass this
+#                                              program), every program brings in the objects it reaches through
+#                                              OBJ lines (the driver excepted), and a sheet naming any suite or
+#                                              apparatus program is judged on the framework (isp_rt_*.spin2) too.
+#                                              A bench sheet must pass this
 #
 # The roster lines. A line of the ledger "#roster<TAB><file><TAB><what>" names a file the gate reports
 # beside the suites: a utility, a bench instrument, a host tool, or a suite not yet in run_regression.sh.
@@ -293,6 +294,51 @@ EOF
     finish
 }
 
+# obj_find <name> <referencing file>: the repo-relative path of the object a program names, searched where the
+# compiler's include paths look (the referencing file's own directory first); empty when it is in none of them
+obj_find() {
+    local name="$1" from_dir d
+    from_dir=$(dirname "$2")
+    for d in "$from_dir" src src/UTILS src/DEMO "$SUITE_DIR" diagnostic-tests; do
+        if [ -f "$ROOT/$d/$name.spin2" ]; then
+            echo "$d/$name.spin2"; return
+        fi
+    done
+}
+
+# obj_closure <newline-separated repo-relative files>: the files, plus every .spin2 object they reach through OBJ
+# lines, the driver excepted
+obj_closure() {
+    local all="$1" todo="$1" next f line name path
+    while [ -n "$todo" ]; do
+        next=""
+        while IFS= read -r f; do
+            case "$f" in *.spin2) ;; *) continue ;; esac
+            [ -f "$ROOT/$f" ] || continue
+            while IFS= read -r line; do
+                name=$(printf '%s\n' "$line" | sed -n 's/.*"\([^"]*\)".*/\1/p')
+                name=$(basename "$name" .spin2)
+                [ -n "$name" ] || continue
+                [ "$name" = "micro_sd_fat32_fs" ] && continue
+                path=$(obj_find "$name" "$f")
+                [ -n "$path" ] || continue
+                if ! printf '%s\n' "$all" | grep -qxF -- "$path"; then
+                    all="$all
+$path"
+                    next="$next
+$path"
+                fi
+            done <<EOF
+$(grep -E '^[[:space:]]*[A-Za-z_0-9]+(\[[^]]*\])?[[:space:]]*:[[:space:]]*"[^"]+"' "$ROOT/$f")
+EOF
+        done <<EOF
+$todo
+EOF
+        todo=$(printf '%s\n' "$next" | grep .)
+    done
+    printf '%s\n' "$all"
+}
+
 mode_sheet() {
     local sheet="$1" toks tok files f base stem text listed
     if [ ! -r "$sheet" ]; then
@@ -346,6 +392,10 @@ EOF
 $APPARATUS_DIR/$(basename "$f")"
         done
     fi
+    # Every program is judged on the objects it includes, and on the objects those include: an OBJ line
+    # name : "file" (compile_one.sh's rule, matched loosely, so an error only adds a file). The driver is left
+    # out, because it is what the programs test, not part of any instrument.
+    files=$(obj_closure "$files")
     # Every suite and apparatus program runs on the framework, so a sheet that names one is judged on it too.
     if printf '%s\n' "$files" | grep -q -E "^($SUITE_DIR|$APPARATUS_DIR)/(SD_RT_|RT_apparatus_)"; then
         for f in "$ROOT/$SUITE_DIR"/isp_rt_*.spin2; do

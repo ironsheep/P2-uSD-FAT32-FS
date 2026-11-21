@@ -18,7 +18,8 @@
 #   --sheet     a sheet naming a STALE suite exits 1; naming only CLEAN files exits 0; one naming an apparatus program;
 #               one naming nothing; an unreadable sheet exits 2; a suite named only below the first DONE or WITHDRAWN
 #               block is not judged; a suite brings the framework in; catalog_pass.sh brings in what its
-#               --list-binaries prints (exit 2 when that cannot be read) and run_apparatus.sh every apparatus program
+#               --list-binaries prints (exit 2 when that cannot be read) and run_apparatus.sh every apparatus program;
+#               a program brings in the objects it reaches through OBJ lines, transitively, the driver excepted
 #   --diff      prints the diff since the latest audit commit; a file with no audit exits 1
 #   faults      a malformed ledger row and a commit git cannot resolve each exit 2; so do bad options
 #   portability the gate and this test hold none of the constructs bash 3.2 lacks
@@ -251,6 +252,19 @@ printf '#!/bin/bash\nexit 3\n' > "$P1/tools/catalog_pass.sh"
 run_gate "$P1" --sheet "$W/sheet_catalog.md"
 expect_eq    "sheet: a catalog_pass.sh whose list cannot be read is exit 2, not a pass" "$RC" "2"
 rm -f "$P1/tools/catalog_pass.sh"
+
+# a program is judged on the objects it reaches through OBJ lines, transitively, and never on the driver
+mkdir -p "$P1/src/UTILS"
+printf "OBJ\n    sd   : \"micro_sd_fat32_fs\"\n    lib  : \"isp_lib_a\"\n" > "$P1/$SD/SD_RT_obj_tests.spin2"
+printf "OBJ\n    deep[2] : \"isp_lib_b\"\n" > "$P1/src/UTILS/isp_lib_a.spin2"
+printf "' a leaf\n" > "$P1/src/UTILS/isp_lib_b.spin2"
+printf "' the driver\n" > "$P1/src/micro_sd_fat32_fs.spin2"
+printf 'run SD_RT_obj_tests.spin2\n' > "$W/sheet_obj.md"
+run_gate "$P1" --sheet "$W/sheet_obj.md"
+expect_line  "sheet: an object the program includes is judged" "$OUT" NEVER "src/UTILS/isp_lib_a.spin2" "no audit on record"
+expect_line  "sheet: and the object that object includes" "$OUT" NEVER "src/UTILS/isp_lib_b.spin2" "no audit on record"
+expect_lacks "sheet: the driver is not judged as part of an instrument" "$OUT" "micro_sd_fat32_fs"
+rm -f "$P1/$SD/SD_RT_obj_tests.spin2" "$P1/src/UTILS/isp_lib_a.spin2" "$P1/src/UTILS/isp_lib_b.spin2" "$P1/src/micro_sd_fat32_fs.spin2"
 printf 'step 1: ./run_apparatus.sh\n' > "$W/sheet_apparatus.md"
 run_gate "$P1" --sheet "$W/sheet_apparatus.md"
 expect_eq    "sheet: run_apparatus.sh brings in every apparatus program" "$RC" "1"

@@ -15,23 +15,27 @@
 #   --dry-run            plan only
 #   --census-only        run step 1 (the cold identify and its identity confirmation, with every refusal a full run
 #                        makes) and step 4 (the census), and nothing else: no format, no suite, no writing step,
-#                        and no recovery reformat after a census timeout. Nothing is written to the card. The other
-#                        steps are recorded as skipped in steps.tsv. With --dry-run, prints that plan
+#                        and no reformat after a census timeout (the read-only identify still runs, to say whether the
+#                        card answers). Nothing is written to the card. The other steps are recorded as skipped in
+#                        steps.tsv. With --dry-run, prints that plan
 #   --allow-unlisted     run a PSN that catalog_expect.json does not hold (refused by default: the standing
 #                        format grant covers the catalog's cards, not an unknown one)
-#   --confirm-conditional  run the whole pass on a conditional card (the MAX Endurance, plan section 3);
-#                        without it that card gets step 1 only
-#   --allow-dirty        build from a tree whose source scope has uncommitted changes (recorded as a CANARY)
+#   --confirm-conditional  run the whole pass on a card catalog_expect.json flags conditional (its conditional_source
+#                        says why the card is held back); without it that card gets step 1 only and the visit ends 12
+#   --allow-dirty        build from a tree whose source scope or judging code has uncommitted changes (recorded as a
+#                        CANARY)
 #   --md5-table FILE     the expected-md5 table (default tools/catalog_md5_expected.md)
 #
 # THE STEPS (plan section 4) and what each reads from the card
 #   1   cold identify            read-only. The runner aborts here, before anything writes, unless the transcript is a
 #                                complete identify (IDENTIFY-RESULT answers=1, run_test.sh exit 0, 'instrument ok', a STOP
-#                                line with status 0 and crc_on_after_stop=0, the two CID reads agreeing), the CID's
-#                                bytes 9-12 (not only the printed PSN) are the PSN it was given, and the card gate
-#                                (card_gate.py) permits the CID: it is on no never-format row, near miss or floor
-#   2   format                   SD_format_card; it prints the card's REG-CID before it writes, and every
-#                                transcript that names the card is compared with step 1's before the next write
+#                                line with status 0 and crc_on_after_stop=0, mid_match=1), the CID's bytes 9-12 (not only
+#                                the printed PSN) are the PSN it was given, and the card gate (card_gate.py) permits the
+#                                CID: it is on no never-format row, near miss or floor
+#   2   format                   SD_format_card's bench build (-D FORMAT_EXPECT_CID and the visit's PSN as eight
+#                                -D FORMAT_PSN_<pos>_<hex digit>): it prints the card's REG-CID, and refuses before its
+#                                first write (FORMAT-REFUSED reason=unread|never-format|wrong-card) when the CID is
+#                                unread, the never-format card or a misread of it, or carries another serial number
 #   3a-e crc_validation register multiblock raw_sector mount     (writing)
 #   4   census                   read-only; built with -D CENSUS_ONESHOT (without it the census never ends) and
 #                                -D SD_DBG_HSPEED (without it the driver's high-speed stage lines are absent and a
@@ -41,62 +45,117 @@
 #   6b  capacity check           counterfeits only; writing; ALWAYS followed by a reformat
 #   7   closing identify         read-only
 #
+# THE WRITE GATE. Before EVERY step that writes -- each format attempt (a retry included), each suite (3a-3e, 6), the
+# load arm, the capacity check and every reformat -- a read-only identify (step id pre-<step>) runs and must meet step
+# 1's whole standard: run_test.sh exit 0, IDENTIFY-RESULT answers=1, 'instrument ok', STOP status 0 with
+# crc_on_after_stop=0, mid_match=1, a printed PSN equal to the visit's (card_gate.py --step1 --expect-psn), and a CID
+# equal to step 1's (card_gate.py --same-as --require-cid). Two identifies are themselves that gate, so no second one
+# runs: step 1 is the gate of the first format, and the identify after a hang (R<n>) is the gate of the reformat that
+# follows it. Nothing runs between a gate and the write it clears but that step's own build and download.
+#   An identify that is not an answer (any run_test.sh exit but 0, or answers=0) blocks every later write: the card is
+#   recorded as not answering (exit 10). A CID the gate refuses, or one that is not step 1's, stops the visit (exit 30).
+#   An identify takes about 5 s (plan section 4), so a green seating carries seven more than one per reformat (3a-3e, 5,
+#   6), about 35 s on its 12-15 minutes; a counterfeit the same (3a-3e, 6, 6b). Each red or hung step adds one more (its
+#   reformat), and a format retry one.
+#
 # POLICY (plan section 4.1; the exit codes are lib_verdict.sh's and are never redefined here)
 #   run_test.sh exit 0   goes on
 #   4, 5                 a CANARY; a writing step is followed by a reformat before the next writing step; goes on
-#   3                    a CANARY; an identify runs (its own ladder is the software recovery). If the card answers,
-#                        the hang is recorded, the card is reformatted and the pass goes on. If it does not, the
-#                        card's remaining steps are skipped and recorded
-#   1, 2, 64             an infrastructure fault: the visit STOPS (64 is run_test.sh's usage error). Exit 2 is also what
-#                        run_test.sh answers when --expect-md5 refuses a binary it built, before the download
-#   any other exit       (137, 143, 126 ...) the same: the visit STOPS, the step's outcome is unknown
+#   3                    a CANARY; an identify runs (its own ladder is the software recovery). If it is a whole answer
+#                        that passes the write gate, the hang is recorded, the card is reformatted and the pass goes
+#                        on. If it is not an answer, the card's remaining steps are skipped and recorded
+#   1, 2, 64             an infrastructure fault: the visit STOPS (64 is run_test.sh's usage error). Exit 2 is the
+#                        binary not reaching the P2, --expect-md5 refusing a binary before the download, OR a program
+#                        that started and did not reach END_SESSION (run_test.sh's partial-run), which may have
+#                        written: the step's outcome is unknown, and run_test.sh's EXIT 2 CAUSE line is in the CANARY
+#   any other exit       (137, 143, 126 ...) the same: the visit STOPS, the step's outcome is unknown. This holds for
+#                        every identify too: an exit lib_verdict.sh does not define is never read as "no answer"
 #   An instrument that prints 'instrument BROKEN' (or no 'instrument ok') is a CANARY and the pass goes on, except
-#   step 1, whose instrument must be whole before anything is written (see THE STEPS).
+#   step 1 and every write gate, whose identify must be whole before anything is written (see THE WRITE GATE).
 #   A format step's exit 5 with FORMAT SUCCESSFUL in its transcript is the vehicle, not a canary.
-#   Before every reformat after the first an identify runs, and the card gate and the identity comparison must pass.
+#   A format transcript with a FORMAT-REFUSED line wrote nothing and is never retried: reason=unread blocks every later
+#   write (exit 11); never-format, wrong-card or any other word ends the visit (exit 20).
+#   A transcript that says it did its job (an identify with answers=1, a census that exited 0) and every format
+#   transcript but one refused unread must name the card by its REG-CID, and the CID must be step 1's. Any transcript that names another card (another
+#   CID, or a printed serial number that is not step 1's) stops the visit. The suites, the load arm and the capacity
+#   check print no CID: the write gate before each names the card, and the next gate finds a swap before the next write.
+#   A checker (catalog_generate.py facts) that fails on an identify, a format or the census stops the visit: what is
+#   done next is decided from those facts. On a suite it is a CANARY.
 #
 # SCOPE RULES per card (plan section 3; flags come from tools/catalog_expect.json, with their sources)
 #   no CMD6     (SD_SPEC 0, SD 1.0x: the driver does not ask) step 5 is skipped, class "not asked". Every card with
-#               SD_SPEC >= 1 is asked, and its load arm runs if the census switched and verified
-#   dummy-CRC   steps 3 and 6 run; the CRC failures of every suite except crc_validation (3a, which classifies the
-#               card's data-CRC kind itself, so its failures are canaries) are written to PREMISE-INVALID
+#               SD_SPEC >= 1 is asked, and its load arm runs if the census switched and verified. Step 5 is skipped by
+#               scope only when the census ended clean (exit 0, 'instrument ok') and did not switch; a census that did
+#               not end clean skips step 5 by failure
+#   dummy-CRC   (the table's flag and the cold identify's warnings bit $04 together: catalog_generate.py check-step decides it
+#               from the cold transcript) steps 3 and 6 run. The named data-CRC tests of 3b (register) and 3e (mount)
+#               that fail are written to PREMISE-INVALID; every other failure, in every suite, 3a included (it classifies
+#               the card's data-CRC kind itself), is a CANARY
 #   counterfeit adds step 6b
+#   conditional step 1 only, unless --confirm-conditional
 #
 # EXIT CODES of this script
-#   0   the seating ran to its end, every step ran or was skipped by scope (CANARY lines may exist)
+#   0   the seating ran to its end, every step ran or was skipped by scope (CANARY lines may exist); a --census-only
+#       visit whose census exited 0 with 'instrument ok'
 #   10  the card stopped answering: its remaining steps were skipped and recorded (the next swap is its power cycle).
-#       Also: no answer at step 1, and a closing identify (step 7) that does not answer
-#   11  WRITES BLOCKED: some step was skipped by failure, not by scope (the formatter failed twice, a reformat could
-#       not be done), so the card was NOT put through every step; the skips are in steps.tsv and the CANARY file
-#   20  refused before anything wrote: bad PSN, never-format PSN, card not in scope, PSN mismatch, build pin failed,
-#       judging code or table dirty, the card gate, or a step-1 transcript that is not a whole identify
+#       Also: no answer at step 1, an identify before a write that is not an answer, a closing identify (step 7) that
+#       does not answer, and a --census-only census hang after which the card does not answer
+#   11  NOT PUT THROUGH EVERY STEP: some step was skipped by failure, not by scope (the formatter failed twice, a
+#       reformat could not be done, step 5 skipped because the census did not end clean); the skips are in steps.tsv and
+#       the CANARY file. Also: a --census-only visit whose census did not end clean (exit 3 with a card that answers
+#       afterwards, 4, 5, or no 'instrument ok')
+#   12  PARTIAL BY SCOPE: a conditional card without --confirm-conditional got step 1 only. It is not a seating
+#   20  refused before anything wrote: bad PSN, never-format PSN, a never-format marker file missing, card not in scope,
+#       PSN mismatch, build pin failed, judging code or table dirty, the card gate, or a step-1 transcript that is not
+#       a whole identify. Also: the formatter's own refusal (never-format, wrong-card), after which nothing more is
+#       written
 #   30  infrastructure fault (run_test.sh exit 1, 2, 64 or any code lib_verdict.sh does not define, a binary's md5
-#       moved, a transcript that is another step's, one with no CLOCK line, or one that names another card): the visit stops
-#   64  usage error (a malformed PSN, an unknown option, the script outside tools/)
+#       moved, a judging file that changed during the visit, a checker that failed where its facts decide the next
+#       step, a transcript that is another step's, one with no CLOCK line, one that names another card, one that must
+#       name the card and does not, or a write gate's CID that the card gate refuses): the visit stops
+#   64  usage error (a malformed PSN, an unknown option, a second PSN, an option without its value, the script outside
+#       tools/)
 #
 # BUILD PINNING. Every binary is built by run_test.sh itself (--build-only), the one build that is downloaded, and
 # its md5 is compared with the table before step 1. Every step then passes --expect-md5 to run_test.sh, which compares
-# its own fresh build with the table BEFORE it downloads anything. The table is written with the same --build-only
-# builds (--write-md5-table), so the hash and the download are one build. compile_one.sh is not used (it needs bash 4).
-# The table's header carries the FULL source SHA (git %H); the runner compares full SHAs.
-# THE JUDGING CODE IS PINNED TOO: catalog_pass.sh, card_gate.py, catalog_generate.py, the expectation table,
-# lib_verdict.sh, run_test.sh and the md5 table are each recorded in build.txt with their git hash-object and their state
-# (clean, modified, untracked, outside-repo). Any that is not clean refuses the visit without --allow-dirty (recorded as a
-# CANARY), and a table whose header says dirty=1, or says nothing of it, is refused. The active CATALOG_EXPECT and
-# CATALOG_CARDS_DIR paths are recorded, and a CATALOG_EXPECT other than tools/catalog_expect.json is a CANARY.
+# its own fresh build with the expected md5 BEFORE it downloads anything. The md5 each step expects is read once, at the
+# start. The table is written with the same --build-only builds (--write-md5-table), so the hash and the download are one
+# build. compile_one.sh is not used (it needs bash 4). The table's header carries the FULL source SHA (git %H); the
+# runner compares full SHAs.
+#   THE FORMATTER is not in the table: its bench build carries the card's serial number (format_card_defs), so its
+#   bytes differ per card. Its expected md5 is the visit's own pre-flight build of it, made from the same source (its
+#   SHA the table's, its scope clean) with the same defines, and every format step passes that md5. The ten table
+#   binaries matching the container's table show this toolchain builds the same bytes.
+# THE JUDGING CODE IS PINNED TOO: catalog_pass.sh, card_gate.py, catalog_generate.py, the expectation table, the card
+# table (src/regression-tests/isp_rt_cards.spin2), lib_verdict.sh, lib_scope.sh, lib_baton.sh, run_test.sh,
+# run_regression.sh (the roster's timeouts), sheet_md5_table.sh and the md5 table are each recorded in build.txt with their
+# git hash-object and their state (clean, modified, untracked, outside-repo). Any that is not clean refuses the visit
+# without --allow-dirty (recorded as a CANARY), and a table whose header says dirty=1, or says nothing of it, is refused.
+# .claude/baton-flip.conf, which declares the source scope and is not tracked, is recorded by its hash. The active
+# CATALOG_EXPECT and CATALOG_CARDS_DIR paths are recorded, and either one set is a CANARY.
+# THE VISIT RUNS WHAT IT PINNED. card_gate.py, catalog_generate.py, the expectation table and the card table are copied
+# into the work folder's pinned/ (as a tools/ and src/ tree) and every check after the pins runs those copies, whose
+# hashes must equal the pins. run_test.sh, lib_verdict.sh and lib_baton.sh run from the tree (run_test.sh needs its
+# place), so their hashes are taken again before every step and a change stops the visit before that step. This script
+# is read whole before it runs (its body is one function, called on its last line), so an edit to the file cannot
+# change a visit that is running.
 #
 # CHECKER FAILURES. Every call of catalog_generate.py is checked for its exit status and for output; a failure is
 # recorded as "CANARY: ... checker failed on step N: <stderr tail>" and never silenced.
 #
-# OUTPUT. A visit works in tools/logs/catalog/_work-<PSN>-<time>/ and is PROMOTED only after the pins, the identity
-#   and the card gate pass (step 1):
-#     <PSN>/                       a full seating (an earlier one is moved to _superseded/ at that moment, never overwritten)
-#     _census-only/<PSN>-<time>/   a --census-only visit: it never supersedes a full seating
-#     _step1-only/<PSN>-<time>/    a conditional card's step-1-only visit: the same
-#     _refused/<PSN>-<time>/       a visit that stopped before promotion (refused, no answer, an infrastructure fault)
+# OUTPUT. A visit works in tools/logs/catalog/_work-<PSN>-<time>/ until it ends, and nothing earlier is touched until
+#   then. When it ends, the folder is moved by what the visit was and how it ended:
+#     <PSN>/                       a full visit whose step 1 passed, ending 0, 10 or 11 (an earlier <PSN>/ is then moved
+#                                  to _superseded/, never overwritten; an empty one is removed)
+#     _census-only/<PSN>-<time>/   a --census-only visit whose step 1 passed: it never supersedes a full seating
+#     _step1-only/<PSN>-<time>/    a conditional card's step-1-only visit (exit 12): the same
+#     _refused/<PSN>-<time>/       every other end: refused (20), an infrastructure stop (30), no answer at step 1
 #   A folder holds every transcript (NN-step.log) and run_test.sh console (.console), steps.tsv (step, name, status,
-#   run_test.sh exit, seconds, clock, log, start, note), build.txt, md5.tsv, cksums.txt, CANARY, PREMISE-INVALID, NOTES,
-#   run.log. Folders whose names start with _ are not cards.
+#   run_test.sh exit, seconds, clock, log, start, note; its last row, step "visit" with status "end", carries the
+#   visit's exit code), build.txt (ending visit_exit=<code>), md5.tsv, build-<key>.txt (each binary's build output),
+#   cksums.txt, CANARY, PREMISE-INVALID, NOTES, run.log, and pinned/ (the checkers and tables the visit ran). build.txt's
+#   "table flags" line is the expectation table's; its "card flags" line is what the card's own SD_SPEC made of them.
+#   Folders whose names start with _ are not cards.
 #
 # Bash 3.2 clean (macOS): no mapfile, no associative arrays, no ${var,,}, no $BASHPID.
 
@@ -110,28 +169,34 @@ fi
 TOOLS="$SCRIPT_DIR"
 ROOT="$(cd "$TOOLS/.." && pwd)"
 
-# The verdict logic (run_test.sh's exit codes live there) and the source-SHA scope.
+# The verdict logic (run_test.sh's exit codes live there) and the source-SHA scope, read once, here.
 . "$TOOLS/lib_verdict.sh" || { echo "catalog_pass.sh: cannot source lib_verdict.sh" >&2; exit 64; }
 . "$TOOLS/lib_scope.sh" || { echo "catalog_pass.sh: cannot source lib_scope.sh" >&2; exit 64; }
+
+# The whole body is this one function, called on the file's last line: bash has read all of it before any of it runs.
+main() {
 
 EX_DONE=0
 EX_WEDGED=10
 EX_BLOCKED=11
+EX_PARTIAL=12
 EX_REFUSED=20
 EX_INFRA=30
 
 PINNED_PNUT="1.55.12"
 GEN="$TOOLS/catalog_generate.py"
+GATE="$TOOLS/card_gate.py"
 EXPECT="${CATALOG_EXPECT:-$TOOLS/catalog_expect.json}"
+EXPECT_RUN="$EXPECT"            # the copy every check reads once the visit has pinned it
+CARDS_TABLE="$ROOT/src/regression-tests/isp_rt_cards.spin2"
 ROSTER="$TOOLS/run_regression.sh"
 CARDS_DIR="${CATALOG_CARDS_DIR:-$ROOT/DOCs/cards}"
 CATALOG_LOGS="$TOOLS/logs/catalog"
 MD5_TABLE="$TOOLS/catalog_md5_expected.md"
 
-# Timeouts the roster does not hold (the census, the load arm, the capacity check): the plan gives their times as
-# seconds, about 1-2 minutes and about 1 minute, so these are generous multiples. Override with the environment.
-# The capacity check pre-fills, writes a lattice and runs a 4 MiB gap pass: its own estimate is about 143 s on an 8 GB
-# card, not yet measured, so its ceiling is 600 s.
+# Timeouts the roster does not hold (the census, the load arm, the capacity check). The plan gives the census as
+# "measured in visit 1" (seconds in August), the load arm as about 1-2 minutes and the capacity check as about 3
+# minutes, so these are generous multiples. Override with the environment.
 CENSUS_TIMEOUT="${CATALOG_CENSUS_TIMEOUT:-120}"
 HS_LOAD_TIMEOUT="${CATALOG_HS_LOAD_TIMEOUT:-300}"
 CAPACITY_TIMEOUT="${CATALOG_CAPACITY_TIMEOUT:-600}"
@@ -163,6 +228,10 @@ done
 # The programs of a visit, by key. Source paths are relative to the repo root.
 # ---------------------------------------------------------------------------------------------
 BUILD_KEYS="identify format crc_validation register multiblock raw_sector mount error_injection census hs_load capacity"
+# The md5 table holds every binary but the formatter, whose bench build carries the card's serial number and so differs
+# per card (see format_card_defs): its md5 is the visit's own pre-flight build's.
+TABLE_KEYS="identify crc_validation register multiblock raw_sector mount error_injection census hs_load capacity"
+SUITE_KEYS=" crc_validation register multiblock raw_sector mount error_injection "
 
 prog_src() {
     case "$1" in
@@ -174,9 +243,24 @@ prog_src() {
         *)         echo "src/regression-tests/SD_RT_$1_tests.spin2" ;;
     esac
 }
+# The formatter's bench build: -D FORMAT_EXPECT_CID and the visit's serial number as eight FORMAT_PSN_<pos>_<hex digit>
+# symbols, pos 0-7 from the leftmost of the eight upper-case digits (CID bytes 9-12). That build reads the card's CID
+# before its first write and refuses, writing nothing, when the CID is unread, is the never-format card or a misread of
+# it, or carries another serial number (SD_format_card.spin2, THE BENCH BUILD). Empty when the visit has no PSN.
+format_card_defs() {
+    local i=0 d out="FORMAT_EXPECT_CID"
+    [ "${#PSN}" -eq 8 ] || return 0
+    while [ "$i" -lt 8 ]; do
+        d="$(printf '%s' "$PSN" | cut -c$((i + 1)))"
+        out="$out FORMAT_PSN_${i}_$d"
+        i=$((i + 1))
+    done
+    echo "$out"
+}
 prog_defs() {   # the -D symbols a program needs
     case "$1" in
         census) echo "CENSUS_ONESHOT SD_DBG_HSPEED" ;;
+        format) format_card_defs ;;
         *) echo "" ;;
     esac
 }
@@ -194,11 +278,11 @@ fi
 # Helpers
 # ---------------------------------------------------------------------------------------------
 OUT=""
-PROMOTED=0
+VISIT_KIND=refused      # what the visit is once step 1 passes: full, census-only or step1-only
 VISIT_TS="$(date -u +%y%m%d-%H%M%S)"
 fresh_path() {   # fresh_path <path>: the path, or path-2, path-3 ... when it exists (two visits in one second never share a folder)
     local p="$1" n=1
-    while [ -e "$p" ]; do n=$((n + 1)); p="$1-$n"; done
+    while [ -e "$p" ] || [ -L "$p" ]; do n=$((n + 1)); p="$1-$n"; done
     echo "$p"
 }
 say() {
@@ -210,11 +294,13 @@ fact_of() {   # fact_of <key> <facts text>
     printf '%s\n' "$2" | sed -n "s/^$1=//p" | head -1
 }
 py() { python3 -I "$GEN" "$@"; }
+gate_cmd() { python3 -I "$GATE" "$@"; }
 count_lines() {   # count_lines <pattern> <file>: the number of matching lines, 0 when there are none or no file
     local n
     n="$(grep -c "$1" "$2" 2>/dev/null)" || true
     echo "${n:-0}"
 }
+strip_ansi() { tr -d '\033' | sed 's/\[[0-9;]*m//g'; }
 
 norm_psn() {   # '$0000_0F14', '0xf14', 'f14', '0X0000_0f14' -> 8 upper-case hex digits
     local t
@@ -267,23 +353,46 @@ pin_file() {
     return 0
 }
 
-# pin_tools <1 to include the md5 table>: sets TOOLS_PIN (one "pin: <name> hash=<h> state=<s>" line per file) and
-# TOOLS_DIRTY (the names whose state is not clean, with the state).
-TOOLS_PIN=""; TOOLS_DIRTY=""
+judging_files() {   # one path per line: the files whose content decides what is written and what a transcript means
+    printf '%s\n' "$TOOLS/catalog_pass.sh" "$TOOLS/card_gate.py" "$TOOLS/catalog_generate.py" "$EXPECT" "$CARDS_TABLE" \
+        "$TOOLS/lib_verdict.sh" "$TOOLS/lib_scope.sh" "$TOOLS/lib_baton.sh" "$TOOLS/run_test.sh" "$TOOLS/run_regression.sh" \
+        "$TOOLS/sheet_md5_table.sh"
+    [ "${1:-0}" -ne 1 ] || printf '%s\n' "$MD5_TABLE"
+}
+
+# pin_tools <1 to include the md5 table>: sets TOOLS_PIN (one "pin: <name> hash=<h> state=<s>" line per file), PIN_TABLE
+# (one "<hash> <path>" line per file, for the checks made later in the visit) and TOOLS_DIRTY (the names whose state is
+# not clean, with the state).
+TOOLS_PIN=""; TOOLS_DIRTY=""; PIN_TABLE=""
 pin_tools() {
-    local f name list="$TOOLS/catalog_pass.sh $TOOLS/card_gate.py $TOOLS/catalog_generate.py $EXPECT $TOOLS/lib_verdict.sh $TOOLS/run_test.sh"
-    [ "${1:-0}" -ne 1 ] || list="$list $MD5_TABLE"
-    TOOLS_PIN=""; TOOLS_DIRTY=""
-    for f in $list; do
+    local f name
+    TOOLS_PIN=""; TOOLS_DIRTY=""; PIN_TABLE=""
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
         pin_file "$f"
         name="$(basename "$f")"
         TOOLS_PIN="$TOOLS_PIN${TOOLS_PIN:+
 }pin: $name hash=$PIN_HASH state=$PIN_STATE"
+        PIN_TABLE="$PIN_TABLE${PIN_TABLE:+
+}$PIN_HASH $f"
         [ "$PIN_STATE" = clean ] || TOOLS_DIRTY="$TOOLS_DIRTY${TOOLS_DIRTY:+ }$name($PIN_STATE)"
-    done
+    done <<EOF
+$(judging_files "${1:-0}")
+EOF
+}
+pinned_hash() {   # pinned_hash <path>: the hash pin_tools recorded for it, empty when it was not pinned
+    printf '%s\n' "$PIN_TABLE" | awk -v p="$1" '{ h = $1; sub(/^[^ ]* /, ""); if ($0 == p) { print h; exit } }'
+}
+scope_conf_pin() {   # the gitignored scope declaration, recorded by its content: it cannot be clean or dirty
+    local h
+    h="$(git -C "$ROOT" hash-object "$ROOT/.claude/baton-flip.conf" 2>/dev/null)"
+    echo "pin-info: baton-flip.conf hash=${h:-absent} (not tracked: recorded, not judged)"
 }
 md5_table_get() {  # md5_table_get <tools-relative bin path>
     sed -n "s/^| \`$(printf '%s' "$1" | sed 's/[.[\*^$/]/\\&/g')\` | \`\\([0-9a-f]\\{32\\}\\)\` |\$/\\1/p" "$MD5_TABLE" 2>/dev/null | head -1
+}
+want_md5() {   # want_md5 <key>: the md5 read from the table at the start of the visit
+    eval "echo \"\${WANT_$1:-}\""
 }
 
 # --- CANARY bookkeeping -------------------------------------------------------------------
@@ -345,10 +454,10 @@ py_checked() {
 # ---------------------------------------------------------------------------------------------
 # The card's expectation and the refusals
 # ---------------------------------------------------------------------------------------------
-load_expect_vars() {
+load_expect_vars() {   # load_expect_vars <expectation table>
     local text
-    text="$(py expect-get "$PSN" --expect "$EXPECT")" || { echo "catalog_pass.sh: cannot read $EXPECT" >&2; exit $EX_REFUSED; }
-    [ -n "$text" ] || { echo "catalog_pass.sh: catalog_generate.py printed nothing for $PSN from $EXPECT" >&2; exit $EX_REFUSED; }
+    text="$(py expect-get "$PSN" --expect "$1")" || { echo "catalog_pass.sh: cannot read $1" >&2; refuse "the expectation table $1 cannot be read"; }
+    [ -n "$text" ] || refuse "catalog_generate.py printed nothing for $PSN from $1"
     E_KNOWN="$(fact_of known "$text")"; E_FLOOR="$(fact_of never_format_floor "$text")"
     E_NAME="$(fact_of name "$text")"; E_SCOPE="$(fact_of scope "$text")"; E_SCOPE_WHY="$(fact_of scope_reason "$text")"
     E_NOCMD6="$(fact_of no_cmd6 "$text")"; E_FAKE="$(fact_of counterfeit "$text")"; E_DUMMY="$(fact_of dummy_crc "$text")"
@@ -358,12 +467,15 @@ load_expect_vars() {
     E_HS="$(fact_of hs_august "$text")"; E_CLASS="$(fact_of hs_class_expected "$text")"
 }
 
+MARKER_FILES_MISSING=""
 card_state_never_format() {   # 0 (true) when CARD-STATE.md or its notes mark this PSN never-format
     # A marker is a line that says never-format and names the PSN as $hhhh_hhhh, $hhhhhhhh or 0xhhhhhhhh (an underscore
     # inside the digits is how this project writes a PSN). Short forms are padded to 8 digits, longer ones are not a PSN.
+    # A marker file that is absent is never read as "no marker": MARKER_FILES_MISSING names it and the visit is refused.
     local f hit
+    MARKER_FILES_MISSING=""
     for f in "$CARDS_DIR/CARD-STATE.md" "$CARDS_DIR/CARD-STATE-NOTES.md"; do
-        [ -f "$f" ] || continue
+        if [ ! -f "$f" ]; then MARKER_FILES_MISSING="$MARKER_FILES_MISSING $f"; continue; fi
         hit="$(grep -i 'never[- ]format' "$f" | grep -Eio '(\$|0x)[0-9A-F][0-9A-F_]*' | sed 's/^\$//; s/^0[xX]//' | tr -d '_' | tr 'a-f' 'A-F' \
                | awk 'length($0) <= 8 { while (length($0) < 8) $0 = "0" $0; print }' | grep -x "$1")"
         [ -z "$hit" ] || return 0
@@ -374,35 +486,82 @@ card_state_never_format() {   # 0 (true) when CARD-STATE.md or its notes mark th
 never_format_layer() {   # never_format_layer <PSN>: names the layer that forbids the PSN (empty when none does)
     if [ "$1" = "00000E2F" ]; then echo "the PSN floor, \$0000_0E2F"; return 0; fi
     if card_state_never_format "$1"; then echo "a never-format marker in CARD-STATE.md or CARD-STATE-NOTES.md"; return 0; fi
+    if [ -n "$MARKER_FILES_MISSING" ]; then echo "the never-format marker file(s)$MARKER_FILES_MISSING cannot be read, so no marker can be ruled out"; return 0; fi
     return 0
 }
 
-never_format() {   # never_format <PSN>: 0 when the PSN may not be formatted, by the floor or by any table
-    [ -n "$(never_format_layer "$1")" ]
+# --- how a visit ends: its record and its folder ------------------------------------------------------------------
+record_end() {   # record_end <exit code> <message>: the visit's end in build.txt and as steps.tsv's last row
+    [ -n "$OUT" ] && [ -d "$OUT" ] || return 0
+    { echo "end_utc=$(now_utc)"; echo "visit_exit=$1"; } >> "$OUT/build.txt"
+    [ -f "$OUT/steps.tsv" ] && printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' visit "" end "$1" \
+        "$(( $(date +%s) - ${VISIT_START:-$(date +%s)} ))" "" "" "$(now_utc)" "$2" >> "$OUT/steps.tsv"
+    return 0
 }
 
-park_unpromoted() {   # a visit that stopped before it was promoted goes to _refused/, whole, never into <PSN>/
-    local dest
-    [ "$PROMOTED" -eq 0 ] || return 0
+# place_folder <exit code>: moves the work folder to where a visit of its kind and end belongs. 0 = moved.
+place_folder() {
+    local code="$1" dest old
     [ -n "$OUT" ] && [ -d "$OUT" ] || return 0
-    mkdir -p "$CATALOG_LOGS/_refused" || return 0
-    dest="$(fresh_path "$CATALOG_LOGS/_refused/${PSN:-unknown}-$VISIT_TS")"
-    if mv "$OUT" "$dest"; then OUT="$dest"; fi
+    case "$VISIT_KIND:$code" in
+        full:0|full:10|full:11)
+            dest="$CATALOG_LOGS/$PSN"
+            if [ -e "$dest" ] || [ -L "$dest" ]; then
+                if [ -d "$dest" ] && [ ! -L "$dest" ] && [ -z "$(ls -A "$dest" 2>/dev/null)" ]; then
+                    rmdir "$dest" || return 1          # an empty folder is no seating: it is removed, never nested into
+                else
+                    mkdir -p "$CATALOG_LOGS/_superseded" || return 1
+                    old="$(fresh_path "$CATALOG_LOGS/_superseded/$PSN-$VISIT_TS")"
+                    mv "$dest" "$old" || return 1
+                fi
+            fi
+            ;;
+        census-only:0|census-only:10|census-only:11|step1-only:12)
+            mkdir -p "$CATALOG_LOGS/_$VISIT_KIND" || return 1
+            dest="$(fresh_path "$CATALOG_LOGS/_$VISIT_KIND/$PSN-$VISIT_TS")"
+            ;;
+        *)
+            mkdir -p "$CATALOG_LOGS/_refused" || return 1
+            dest="$(fresh_path "$CATALOG_LOGS/_refused/${PSN:-unknown}-$VISIT_TS")"
+            ;;
+    esac
+    mv "$OUT" "$dest" || return 1
+    OUT="$dest"
     return 0
 }
 
 refuse() {
     echo "REFUSED: $1" >&2
-    [ -z "$OUT" ] || [ ! -d "$OUT" ] || echo "REFUSED: $1" >> "$OUT/run.log"
-    park_unpromoted
+    if [ -n "$OUT" ] && [ -d "$OUT" ]; then
+        echo "REFUSED: $1" >> "$OUT/run.log"
+        record_end "$EX_REFUSED" "REFUSED: $1"
+        VISIT_KIND=refused
+        place_folder "$EX_REFUSED" || echo "catalog_pass.sh: the visit folder $OUT could not be moved to _refused/" >&2
+    fi
     exit $EX_REFUSED
+}
+
+expect_refusals() {   # every refusal the expectation and the marker files make, before anything runs
+    local layer
+    # Each layer that can forbid the card says so in its own words, so a test and a reader can tell which one fired.
+    layer="$(never_format_layer "$PSN")"
+    [ -z "$layer" ] || refuse "\$$PSN is on the never-format list ($layer): it is never formatted, and this pass formats every card it seats"
+    [ "$E_FLOOR" != 1 ] || refuse "\$$PSN is on the never-format list (the expectation table's never_format_floor flag): it is never formatted, and this pass formats every card it seats"
+    [ "$E_NEVER" != 1 ] || refuse "\$$PSN is on the never-format list (the expectation table's never_format flag): it is never formatted, and this pass formats every card it seats"
+    if [ "$E_KNOWN" != 1 ] && [ "$ALLOW_UNLISTED" -ne 1 ]; then
+        refuse "\$$PSN is not in $(basename "$EXPECT"): the format grant covers the catalog's cards (--allow-unlisted overrides)"
+    fi
+    if [ "$E_KNOWN" = 1 ] && [ "$E_SCOPE" != full ]; then
+        refuse "\$$PSN ($E_NAME) is not in this pass's seatings: scope $E_SCOPE ($E_SCOPE_WHY)"
+    fi
+    [ "$E_KNOWN" = 1 ] || { E_NAME="(not in the expectation table)"; E_NOCMD6=0; E_HS_ASKED=1; E_FAKE=0; E_DUMMY=0; E_COND=0; E_HS=""; E_CLASS=""; }
 }
 
 # ---------------------------------------------------------------------------------------------
 # Arguments
 # ---------------------------------------------------------------------------------------------
 if [ "$MODE" = writetable ]; then
-    :
+    PSN=""
 else
     [ -n "$PSN_ARG" ] || usage
     PSN="$(norm_psn "$PSN_ARG")" || { echo "catalog_pass.sh: '$PSN_ARG' is not a PSN" >&2; exit 64; }
@@ -428,10 +587,10 @@ pnut_version() {
 
 # Every binary is built by run_test.sh --build-only: its own compile command and include paths, which are the build
 # that is downloaded. The md5 it prints is held in BUILT_<key>.
-build_all() {   # build_all <log dir for the per-program build output>; sets BUILD_FAIL (empty when all built), BUILT_<key>
+build_all() {   # build_all <log dir for the per-program build output> <keys>; sets BUILD_FAIL (empty when all built), BUILT_<key>
     local k src d dargs md5
     BUILD_FAIL=""
-    for k in $BUILD_KEYS; do
+    for k in $2; do
         src="$(prog_src "$k")"
         dargs=""
         for d in $(prog_defs "$k"); do dargs="$dargs -D $d"; done
@@ -469,11 +628,11 @@ if [ "$MODE" = writetable ]; then
     fi
     [ "$SRC_SHA" != unknown ] || { echo "REFUSED: the source SHA is unknown" >&2; exit $EX_REFUSED; }
     scratch="$(mktemp -d "${TMPDIR:-/tmp}/catalog_build.XXXXXX")"
-    build_all "$scratch"
+    build_all "$scratch" "$TABLE_KEYS"
     if [ -n "$BUILD_FAIL" ]; then echo "REFUSED: build failed:$BUILD_FAIL" >&2; echo "(build output kept in $scratch)" >&2; exit $EX_REFUSED; fi
     [ -n "$MD5_OUT" ] || MD5_OUT="$MD5_TABLE"
     paths=""
-    for k in $BUILD_KEYS; do paths="$paths $(prog_bin "$k")"; done
+    for k in $TABLE_KEYS; do paths="$paths $(prog_bin "$k")"; done
     {
         echo "<!-- catalog-md5-table source-sha=$SRC_SHA pnut=v$ver dirty=$([ -n "$SRC_DIRTY$TOOLS_DIRTY" ] && echo 1 || echo 0) -->"
         # shellcheck disable=SC2086
@@ -481,7 +640,7 @@ if [ "$MODE" = writetable ]; then
     } > "$MD5_OUT.tmp" || { rm -f "$MD5_OUT.tmp"; echo "REFUSED: the md5 table could not be written" >&2; exit $EX_REFUSED; }
     # the rows hold the hash of the file on disk; it must be the hash run_test.sh printed for its own build
     saved_table="$MD5_TABLE"; MD5_TABLE="$MD5_OUT.tmp"
-    for k in $BUILD_KEYS; do
+    for k in $TABLE_KEYS; do
         b="$(prog_bin "$k")"
         row="$(md5_table_get "$b")"
         if [ "$row" != "$(built_md5 "$k")" ]; then
@@ -501,24 +660,14 @@ fi
 # ---------------------------------------------------------------------------------------------
 # The card: expectation and refusals (before anything runs, in a dry run too)
 # ---------------------------------------------------------------------------------------------
-load_expect_vars
-# Each layer that can forbid the card says so in its own words, so a test and a reader can tell which one fired.
-layer="$(never_format_layer "$PSN")"
-[ -z "$layer" ] || refuse "\$$PSN is on the never-format list ($layer): it is never formatted, and this pass formats every card it seats"
-[ "$E_FLOOR" != 1 ] || refuse "\$$PSN is on the never-format list (the expectation table's never_format_floor flag): it is never formatted, and this pass formats every card it seats"
-[ "$E_NEVER" != 1 ] || refuse "\$$PSN is on the never-format list (the expectation table's never_format flag): it is never formatted, and this pass formats every card it seats"
-if [ "$E_KNOWN" != 1 ] && [ "$ALLOW_UNLISTED" -ne 1 ]; then
-    refuse "\$$PSN is not in $(basename "$EXPECT"): the format grant covers the catalog's cards (--allow-unlisted overrides)"
-fi
-if [ "$E_KNOWN" = 1 ] && [ "$E_SCOPE" != full ]; then
-    refuse "\$$PSN ($E_NAME) is not in this pass's seatings: scope $E_SCOPE ($E_SCOPE_WHY)"
-fi
-[ "$E_KNOWN" = 1 ] || { E_NAME="(not in the expectation table)"; E_NOCMD6=0; E_HS_ASKED=1; E_FAKE=0; E_DUMMY=0; E_COND=0; E_HS=""; E_CLASS=""; }
+load_expect_vars "$EXPECT"
+expect_refusals
 
 SUITE_LIST="3a:crc_validation:$T_CRC 3b:register:$T_REG 3c:multiblock:$T_MB 3d:raw_sector:$T_RAW 3e:mount:$T_MOUNT"
 
 print_plan() {
-    local s id key tmo
+    local s id key tmo gate
+    gate="identify + card gate, then"
     echo "CATALOG PASS PLAN for \$$PSN -- $E_NAME"
     echo "  scope: full seating, Edge module socket"
     echo "  flags: no_cmd6=$E_NOCMD6 counterfeit=$E_FAKE dummy_crc=$E_DUMMY conditional=$E_COND never_format=${E_NEVER:-0}"
@@ -529,11 +678,11 @@ print_plan() {
     [ "$E_COND" = 1 ] && echo "    conditional: $E_COND_SRC"
     echo "  August high-speed: ${E_HS:-none}, expected class: ${E_CLASS:-none}"
     if [ "$CENSUS_ONLY" -eq 1 ]; then
-        echo "  output folder: tools/logs/catalog/_work-$PSN-<time>/ while it runs, then _census-only/$PSN-<time>/ once the identity and the card gate pass (a census-only visit never supersedes a full seating)"
+        echo "  output folder: tools/logs/catalog/_work-$PSN-<time>/ while it runs, then _census-only/$PSN-<time>/ when it ends, if the identity and the card gate passed (a census-only visit never supersedes a full seating)"
     else
-        echo "  output folder: tools/logs/catalog/_work-$PSN-<time>/ while it runs; promoted to $PSN/ once the pins, the identity and the card gate pass (an older $PSN/ is then moved to _superseded/); a refused visit goes to _refused/"
+        echo "  output folder: tools/logs/catalog/_work-$PSN-<time>/ while it runs; promoted to $PSN/ when it ends (0, 10 or 11) after the pins, the identity and the card gate passed (an older $PSN/ is then moved to _superseded/); a refused or stopped visit goes to _refused/"
     fi
-    echo "  judging code pinned (git hash-object and state; dirty, untracked or outside-repo refuses without --allow-dirty): catalog_pass.sh card_gate.py catalog_generate.py $(basename "$EXPECT") lib_verdict.sh run_test.sh and the md5 table"
+    echo "  judging code pinned (git hash-object and state; dirty, untracked or outside-repo refuses without --allow-dirty): catalog_pass.sh card_gate.py catalog_generate.py $(basename "$EXPECT") isp_rt_cards.spin2 lib_verdict.sh lib_scope.sh lib_baton.sh run_test.sh run_regression.sh sheet_md5_table.sh and the md5 table; the checkers and tables run from the visit's pinned/ copies"
     echo "  gates before step 1: pnut-ts must report v$PINNED_PNUT; source SHA recorded; every binary built once by run_test.sh --build-only and its md5 compared with"
     echo "    $(basename "$MD5_TABLE") (expected table: $([ -f "$MD5_TABLE" ] && echo "present, source-sha $(md5_table_sha)" || echo "ABSENT: a real run would refuse")); every step passes --expect-md5 to run_test.sh"
     source_state
@@ -545,37 +694,38 @@ print_plan() {
     echo "  steps:"
     echo "    1   cold identify        ./run_test.sh $(prog_src identify) -t $IDENTIFY_TIMEOUT        read-only; ABORT, nothing written, unless the transcript is a whole identify, its CID's bytes 9-12 and its printed SN are $PSN, and card_gate.py permits the CID"
     if [ "$E_COND" = 1 ] && [ "$CONFIRM_COND" -ne 1 ]; then
-        echo "    2-7 NOT RUN: conditional card; step 1 only unless --confirm-conditional (plan section 3)"
+        echo "    2-7 NOT RUN: conditional card; step 1 only unless --confirm-conditional (the visit ends $EX_PARTIAL)"
         echo "DRY RUN: nothing was executed"
         return
     fi
     if [ "$CENSUS_ONLY" -eq 1 ]; then
-        echo "    4   census               ./run_test.sh $(prog_src census) -t $CENSUS_TIMEOUT$(for d in $(prog_defs census); do printf ' -D %s' "$d"; done)   read-only; expected clock 320 MHz; a timeout is recorded, never followed by a reformat"
+        echo "    4   census               ./run_test.sh $(prog_src census) -t $CENSUS_TIMEOUT$(for d in $(prog_defs census); do printf ' -D %s' "$d"; done)   read-only; expected clock 320 MHz; a timeout is followed by a read-only identify, never by a reformat"
         echo "    2, 3a-3e, 5, 6, 6b, 7 NOT RUN: --census-only (nothing is written to the card)"
         echo "DRY RUN: nothing was executed"
         return
     fi
-    echo "    2   format               ./run_test.sh $(prog_src format) -t $REFORMAT_TIMEOUT       writes"
+    echo "  write gate: before every step that writes, a read-only identify (./run_test.sh $(prog_src identify) -t $IDENTIFY_TIMEOUT) must be a whole answer from the card of step 1 that card_gate.py permits"
+    echo "    2   format               ./run_test.sh $(prog_src format) -t $REFORMAT_TIMEOUT$(for d in $(prog_defs format); do printf ' -D %s' "$d"; done)   writes; step 1 is its gate (a retry gets its own); a FORMAT-REFUSED line is never retried"
     for s in $SUITE_LIST; do
         id="${s%%:*}"; key="${s#*:}"; tmo="${key#*:}"; key="${key%%:*}"
-        echo "    $id  $key$(printf '%*s' $((18 - ${#key})) '')./run_test.sh $(prog_src "$key") -t $tmo"
+        echo "    $id  $key$(printf '%*s' $((18 - ${#key})) '')$gate ./run_test.sh $(prog_src "$key") -t $tmo"
     done
     echo "    4   census               ./run_test.sh $(prog_src census) -t $CENSUS_TIMEOUT$(for d in $(prog_defs census); do printf ' -D %s' "$d"; done)   read-only; expected clock 320 MHz"
     if [ "$E_NOCMD6" = 1 ]; then
         echo "    5   SKIPPED: SD 1.0x card (SD_SPEC 0): no CMD6, class not asked"
     else
-        echo "    5   high-speed load arm  ./run_test.sh $(prog_src hs_load) -t $HS_LOAD_TIMEOUT   only if step 4 switched and verified; writes; a reformat ALWAYS follows"
+        echo "    5   high-speed load arm  $gate ./run_test.sh $(prog_src hs_load) -t $HS_LOAD_TIMEOUT   only if step 4 switched and verified; writes; a reformat ALWAYS follows"
     fi
-    echo "    6   error_injection      ./run_test.sh $(prog_src error_injection) -t $T_EI$([ "$E_DUMMY" = 1 ] && echo '   [dummy-CRC: CRC failures recorded PREMISE-INVALID]')"
+    echo "    6   error_injection      $gate ./run_test.sh $(prog_src error_injection) -t $T_EI$([ "$E_DUMMY" = 1 ] && echo '   [dummy-CRC: the named data-CRC tests of 3b and 3e are recorded PREMISE-INVALID]')"
     if [ "$E_FAKE" = 1 ]; then
-        echo "    6b  capacity check       ./run_test.sh $(prog_src capacity) -t $CAPACITY_TIMEOUT   counterfeit; writes; a reformat ALWAYS follows, before step 7"
+        echo "    6b  capacity check       $gate ./run_test.sh $(prog_src capacity) -t $CAPACITY_TIMEOUT   counterfeit; writes; a reformat ALWAYS follows, before step 7"
     else
         echo "    6b  SKIPPED: not a counterfeit"
     fi
     echo "    7   closing identify     ./run_test.sh $(prog_src identify) -t $IDENTIFY_TIMEOUT        compared with step 1; recovery 'runs 0' expected"
     echo "  between steps: a red (exit 4/5) on a writing step -> an identify and the card gate, then a reformat (./run_test.sh $(prog_src format) -t $REFORMAT_TIMEOUT) before the next writing step;"
-    echo "    a timeout (exit 3) -> identify, reformat if it answers, else skip the rest; exit 1/2/64 or any other code -> the visit stops (exit $EX_INFRA)"
-    echo "    a step skipped by failure ends the visit with exit $EX_BLOCKED (writes blocked), a silent card with exit $EX_WEDGED"
+    echo "    a timeout (exit 3) -> identify, reformat if it is a whole answer the gate permits, else skip the rest; exit 1/2/64 or any other code -> the visit stops (exit $EX_INFRA)"
+    echo "    a step skipped by failure ends the visit with exit $EX_BLOCKED, a card that does not answer with exit $EX_WEDGED"
     echo "DRY RUN: nothing was executed"
 }
 
@@ -605,8 +755,7 @@ if [ -n "$TOOLS_DIRTY" ] && [ "$ALLOW_DIRTY" -ne 1 ]; then
     refuse "the judging code is not committed and clean, so no commit names what judged this visit (--allow-dirty overrides): $TOOLS_DIRTY"
 fi
 
-# The work folder. It is PROMOTED to <PSN>/ (or the kind folder of a partial visit) only after the pins, the identity and
-# the card gate pass; a visit that stops first goes to _refused/. Nothing earlier is touched until then.
+# The work folder. It is moved when the visit ends (see OUTPUT); nothing earlier is touched until then.
 OUT="$(fresh_path "$CATALOG_LOGS/_work-$PSN-$VISIT_TS")"
 mkdir -p "$OUT" || refuse "cannot create $OUT"
 : > "$OUT/CANARY"
@@ -618,36 +767,69 @@ say "  pnut-ts v$ver  source $SRC_SHA ($SRC_NOTE)"
 {
     echo "psn=$PSN"; echo "start_utc=$(now_utc)"; echo "pnut_ts=v$ver"; echo "source_sha=$SRC_SHA"; echo "$SRC_NOTE"
     echo "dirty_files=$SRC_DIRTY"; echo "md5_table_source_sha=$table_sha"
-    echo "flags: no_cmd6=$E_NOCMD6 counterfeit=$E_FAKE dummy_crc=$E_DUMMY conditional=$E_COND"
+    echo "table flags: no_cmd6=$E_NOCMD6 counterfeit=$E_FAKE dummy_crc=$E_DUMMY conditional=$E_COND"
     echo "mode=$([ "$CENSUS_ONLY" -eq 1 ] && echo census-only || echo full)"
     echo "pnut-term-ts: $(pnut-term-ts --version 2>&1 | head -1)"
     printf '%s\n' "$TOOLS_PIN"
+    scope_conf_pin
     echo "dirty_tools=$TOOLS_DIRTY"
     echo "catalog_expect_path=$EXPECT$([ -n "${CATALOG_EXPECT:-}" ] && echo ' (set by CATALOG_EXPECT)')"
     echo "catalog_cards_dir=$CARDS_DIR$([ -n "${CATALOG_CARDS_DIR:-}" ] && echo ' (set by CATALOG_CARDS_DIR)')"
+    echo "format_card_defs=$(format_card_defs)"
 } > "$OUT/build.txt"
 [ -z "$SRC_DIRTY" ] || record_canary 0 "DIRTY-SOURCE: built from a tree with uncommitted changes in the source scope"
 [ -z "$TOOLS_DIRTY" ] || record_canary 0 "DIRTY-TOOLS: the judging code is not clean and committed: $TOOLS_DIRTY"
 [ -z "${CATALOG_EXPECT:-}" ] || record_canary 0 "OVERRIDE: CATALOG_EXPECT replaces the expectation table with $EXPECT"
 [ -z "${CATALOG_CARDS_DIR:-}" ] || record_canary 0 "OVERRIDE: CATALOG_CARDS_DIR replaces the card-state directory with $CARDS_DIR"
 
-build_all "$OUT"
+# The checkers and the tables the visit reads from here on are copies of what was pinned, in a tools/ and src/ tree of
+# their own so each finds the other where it expects to.
+PIN_DIR="$OUT/pinned"
+pin_copy() {   # pin_copy <pinned path> <copy>: the copy, which must hash as the pin
+    local want got
+    want="$(pinned_hash "$1")"
+    cp "$1" "$2" || return 1
+    got="$(git -C "$ROOT" hash-object "$2" 2>/dev/null)"
+    [ -n "$want" ] && [ "$got" = "$want" ]
+}
+mkdir -p "$PIN_DIR/tools" "$PIN_DIR/src/regression-tests" || refuse "cannot create $PIN_DIR"
+pin_copy "$TOOLS/catalog_generate.py" "$PIN_DIR/tools/catalog_generate.py" || refuse "the pinned copy of catalog_generate.py is not the file that was pinned"
+pin_copy "$TOOLS/card_gate.py" "$PIN_DIR/tools/card_gate.py" || refuse "the pinned copy of card_gate.py is not the file that was pinned"
+pin_copy "$EXPECT" "$PIN_DIR/tools/catalog_expect.json" || refuse "the pinned copy of $(basename "$EXPECT") is not the file that was pinned"
+pin_copy "$CARDS_TABLE" "$PIN_DIR/src/regression-tests/isp_rt_cards.spin2" || refuse "the pinned copy of isp_rt_cards.spin2 is not the file that was pinned"
+GEN="$PIN_DIR/tools/catalog_generate.py"
+GATE="$PIN_DIR/tools/card_gate.py"
+EXPECT_RUN="$PIN_DIR/tools/catalog_expect.json"
+CARDS_TABLE="$PIN_DIR/src/regression-tests/isp_rt_cards.spin2"
+# the expectation the visit acts on is the pinned one, and its refusals are made again from it
+load_expect_vars "$EXPECT_RUN"
+expect_refusals
+
+build_all "$OUT" "$BUILD_KEYS"
 [ -z "$BUILD_FAIL" ] || refuse "build failed:$BUILD_FAIL"
 printf 'key\tbinary\tmd5\texpected\n' > "$OUT/md5.tsv"
 MD5_BAD=""
-for k in $BUILD_KEYS; do
+for k in $TABLE_KEYS; do
     b="$(prog_bin "$k")"; have="$(built_md5 "$k")"; want="$(md5_table_get "$b")"
+    eval "WANT_$k=\$want"
     printf '%s\t%s\t%s\t%s\n' "$k" "$b" "$have" "${want:-none}" >> "$OUT/md5.tsv"
     [ "$have" = "$want" ] || MD5_BAD="$MD5_BAD $k(${have} vs ${want:-no entry})"
 done
 [ -z "$MD5_BAD" ] || refuse "binary md5 differs from the expected table:$MD5_BAD"
-say "  every binary built once by run_test.sh --build-only; md5s match the table (each step passes --expect-md5)"
+# The formatter's bench build is this card's own: every format step is pinned to the md5 of this pre-flight build, from
+# the same source (its SHA is the table's, its scope clean) and with the same defines. The ten binaries above, equal to
+# the container's table, show the toolchain here builds the same bytes.
+WANT_format="$(built_md5 format)"
+[ -n "$WANT_format" ] || refuse "the formatter's bench build printed no md5"
+printf '%s\t%s\t%s\t%s\n' format "$(prog_bin format)" "$WANT_format" "this visit's build ($(format_card_defs))" >> "$OUT/md5.tsv"
+say "  every binary built once by run_test.sh --build-only; md5s match the table, the formatter's is this card's own build (each step passes --expect-md5)"
 
 # ---------------------------------------------------------------------------------------------
 # Running one step
 # ---------------------------------------------------------------------------------------------
-STEP_EXIT=0; STEP_LOG=""; STEP_SECS=0; STEP_FACTS=""
+STEP_EXIT=0; STEP_LOG=""; STEP_SECS=0; STEP_FACTS=""; STEP_CONSOLE=""; FORMAT_REFUSAL=""; FORMAT_REFUSAL_ID=""
 INFRA=0; WEDGED=0; WRITES_BLOCKED=0; NEEDS_REFORMAT=0; REFORMAT_BEFORE_7=0; REFORMAT_N=0; RECOVER_N=0; SKIPPED_FAIL=0
+GATED=0         # 1 only straight after an identify that passed the write gate: the next run_step clears it
 COLD_LOG=""; CENSUS_LOG=""; COLD_PSN=""
 
 add_step_row() {   # add_step_row <id> <name> <status> <exit> <secs> <clock> <log> <start> <note>
@@ -661,6 +843,20 @@ skip_step() {   # skip_step <id> <name> <reason> <canary 0|1>
         record_canary "$1" "skipped: $3"
         SKIPPED_FAIL=$((SKIPPED_FAIL + 1))
     fi
+}
+
+# The files the tree runs for every step (run_test.sh and what it sources) must still be the ones pinned.
+live_pins_unchanged() {   # live_pins_unchanged <id>: 0 when they are; else a CANARY and INFRA
+    local f want got changed=""
+    for f in "$TOOLS/run_test.sh" "$TOOLS/lib_verdict.sh" "$TOOLS/lib_baton.sh"; do
+        want="$(pinned_hash "$f")"
+        got="$(git -C "$ROOT" hash-object "$f" 2>/dev/null)"
+        [ -n "$want" ] && [ "$got" = "$want" ] || changed="$changed $(basename "$f")"
+    done
+    [ -n "$changed" ] || return 0
+    record_canary "$1" "JUDGING-CODE-CHANGED:$changed changed since the visit pinned it: step $1 is not run and the visit stops"
+    INFRA=1
+    return 1
 }
 
 # A transcript is accepted only when it is this step's: not byte-identical to an earlier step's (a log of another run,
@@ -685,28 +881,61 @@ transcript_identity() {   # transcript_identity <id>: reads STEP_LOG
     return 0
 }
 
-# A transcript that names the card must name the card of step 1: its REG-CID bytes equal the cold identify's, and every
-# serial number it prints equals the cold CID's bytes 9-12. A difference or an unreadable identity stops the visit before
-# the next write. The formatter's transcript must carry a REG-CID line when it says FORMAT SUCCESSFUL.
+# Every transcript is compared with step 1's (card_gate.py --same-as, which fails closed). A transcript that says it did
+# its job -- an identify that answers, a successful format, a census that exited 0 -- must name the card by a REG-CID
+# equal to the cold identify's. Any transcript that names another card (another CID, or a printed serial number that is
+# not the cold CID's) stops the visit, and so does a damaged CID line. A transcript that prints no REG-CID line where it
+# need not (a suite, the load arm, the capacity check, a hang) is not the same card by default: the write gate before it
+# named the card, and the next gate finds a swap before the next write.
 identity_against_cold() {   # identity_against_cold <id> <program key>
-    local id="$1" key="$2" req="" out rc
+    local id="$1" key="$2" must=0 out rc
     [ -n "$STEP_LOG" ] && [ -n "$COLD_LOG" ] || return 0
-    if [ "$key" = format ] && [ "$(fact_of format_ok "$STEP_FACTS")" = 1 ]; then req="--require-cid"; fi
-    out="$(python3 -I "$TOOLS/card_gate.py" "$STEP_LOG" --same-as "$COLD_LOG" $req 2>&1)"; rc=$?
-    if [ "$rc" -ne 0 ]; then
-        record_canary "$id" "IDENTITY-CHANGED: ${out:-the card gate printed nothing} (exit $rc). The visit stops before the next write."
-        INFRA=1
+    case "$STEP_EXIT" in
+        "$RV_EXIT_PASS"|"$RV_EXIT_TIMEOUT"|"$RV_EXIT_TERMINAL_ANOMALY"|"$RV_EXIT_NOT_PASSED") ;;
+        *) return 0 ;;          # every other exit stops the visit in post_step, which names it
+    esac
+    case "$key" in
+        identify) [ "$(fact_of answers "$STEP_FACTS")" != 1 ] || must=1 ;;
+        # the bench build prints the CID before it writes or refuses; one refused unread has none, and a format that
+        # hung may have stopped before it, when the next write gate names the card as after any hang
+        format)   [ "$FORMAT_REFUSAL" = unread ] || [ "$STEP_EXIT" -eq "$RV_EXIT_TIMEOUT" ] || must=1 ;;
+        census)   [ "$STEP_EXIT" -ne "$RV_EXIT_PASS" ] || must=1 ;;
+    esac
+    out="$(gate_cmd "$STEP_LOG" --same-as "$COLD_LOG" --require-cid 2>&1)"; rc=$?
+    [ "$rc" -ne 0 ] || return 0
+    if [ "$rc" -eq 2 ] && [ "$must" -eq 0 ] && ! grep -aq 'REG-CID:' "$STEP_LOG"; then
+        return 0                # names no card, and need not: the write gates around it name the card
     fi
+    if [ "$rc" -eq 1 ]; then
+        record_canary "$id" "IDENTITY-CHANGED: ${out:-the card gate printed nothing} (exit $rc). The visit stops before the next write."
+    else
+        record_canary "$id" "IDENTITY-UNKNOWN: ${out:-the card gate printed nothing} (exit $rc): this transcript must name the card of step 1 and does not. The visit stops before the next write."
+    fi
+    INFRA=1
     return 0
 }
 
+# format_refusal <log>: the reason word of the formatter's "FORMAT-REFUSED reason=<word>" line, empty when it has none.
+# The line is read as catalog_generate.read_lines reads one: its pnut-term-ts timestamp, its CogN prefix and the
+# surrounding blanks removed.
+format_refusal() {
+    sed -E 's/^\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+\][[:space:]]?//; s/^\.?Cog[0-7][[:space:]]+//; s/^[[:space:]]+//' "$1" 2>/dev/null \
+        | tr -d '\r' | sed -n 's/^FORMAT-REFUSED reason=\([^[:space:]]*\).*/\1/p' | head -1
+}
+
 run_step() {   # run_step <id> <name> <program key> <timeout>
-    local id="$1" name="$2" key="$3" tmo="$4" src dargs d console t0 start logpath want
+    local id="$1" name="$2" key="$3" tmo="$4" src dargs d console t0 start logpath want clock out
+    GATED=0
+    STEP_EXIT=-1; STEP_LOG=""; STEP_FACTS=""; STEP_SECS=0; STEP_CONSOLE=""; FORMAT_REFUSAL=""; FORMAT_REFUSAL_ID=""
+    if ! live_pins_unchanged "$id"; then
+        add_step_row "$id" "$name" not-run "" "" "" "" "$(now_utc)" "the judging code changed during the visit"
+        return 0
+    fi
     src="$(prog_src "$key")"; dargs=""
     for d in $(prog_defs "$key"); do dargs="$dargs -D $d"; done
-    console="$OUT/$id-$name.console"
+    console="$OUT/$id-$name.console"; STEP_CONSOLE="$console"
     start="$(now_utc)"; t0=$(date +%s)
-    want="$(md5_table_get "$(prog_bin "$key")")"
+    want="$(want_md5 "$key")"
     say "  [step $id] $name: run_test.sh $src -t $tmo$dargs --expect-md5 ${want:-none}"
     # run_test.sh builds the program itself and refuses (exit 2, nothing downloaded) when its build is not the
     # table's: the binary that reaches the card is the one the table names.
@@ -715,15 +944,24 @@ run_step() {   # run_step <id> <name> <program key> <timeout>
     STEP_EXIT=$?
     STEP_SECS=$(( $(date +%s) - t0 ))
     logpath="$(grep -a 'Log file: ' "$console" | tail -1 | tr -d '\033' | sed 's/^.*Log file: //; s/\[[0-9;]*m$//')"
-    STEP_LOG=""
     if [ -n "$logpath" ] && [ -f "$logpath" ]; then
         cp "$logpath" "$OUT/$id-$name.log" && STEP_LOG="$OUT/$id-$name.log"
     fi
-    STEP_FACTS=""
-    if [ -n "$STEP_LOG" ] && py_checked "$id" facts --step "$id" --log "$STEP_LOG"; then
-        STEP_FACTS="$PY_OUT"
+    if [ -n "$STEP_LOG" ]; then
+        if py_checked "$id" facts --step "$id" --log "$STEP_LOG"; then
+            STEP_FACTS="$PY_OUT"
+        else
+            case "$SUITE_KEYS" in
+                *" $key "*) ;;          # a suite's facts fill steps.tsv's note only; check-step judges it
+                *)
+                    # what is done next is decided from these facts: a checker that cannot give them is never read as
+                    # a card that does not answer
+                    record_canary "$id" "CHECKER-FAULT: the facts of the $name transcript could not be read, and they decide what is done next. The visit stops."
+                    INFRA=1 ;;
+            esac
+        fi
     fi
-    local clock; clock="$(fact_of clock_hz "$STEP_FACTS")"
+    clock="$(fact_of clock_hz "$STEP_FACTS")"
     add_step_row "$id" "$name" ran "$STEP_EXIT" "$STEP_SECS" "${clock:-n/a}" "${STEP_LOG:+$(basename "$STEP_LOG")}" "$start" \
         "failed=$(fact_of failed "$STEP_FACTS") not_run=$(fact_of not_run "$STEP_FACTS")"
     say "  [step $id] $name: exit $STEP_EXIT in ${STEP_SECS}s, clock ${clock:-n/a}"
@@ -732,43 +970,64 @@ run_step() {   # run_step <id> <name> <program key> <timeout>
         record_canary "$id" "PSN-INVALID: the transcript prints a serial number that is not exactly 8 hex digits. The visit stops before the next write."
         INFRA=1
     fi
-    [ "$INFRA" -eq 1 ] || identity_against_cold "$id" "$key"
+    [ "$key" != format ] || [ -z "$STEP_LOG" ] || FORMAT_REFUSAL="$(format_refusal "$STEP_LOG")"
+    if [ -n "$FORMAT_REFUSAL" ] && [ "$FORMAT_REFUSAL" != unread ]; then
+        # the formatter refused the card by its own identity, so its CID is expected not to pass: the comparison is
+        # recorded with the refusal (do_format), never read as a harness fault
+        out="$(gate_cmd "$STEP_LOG" --same-as "$COLD_LOG" --require-cid 2>&1)" || true
+        FORMAT_REFUSAL_ID="$out"
+    elif [ "$INFRA" -eq 0 ]; then
+        identity_against_cold "$id" "$key"
+    fi
     if [ "$STEP_EXIT" -eq "$RV_EXIT_NO_DOWNLOAD" ] && grep -aq 'REFUSED: built binary md5' "$console" 2>/dev/null; then
-        record_canary "$id" "BINARY-MD5-MISMATCH: run_test.sh refused its own build of $(prog_bin "$key") before the download: $(grep -a 'REFUSED: built binary md5' "$console" | tail -1 | tr -d '\033' | sed 's/\[[0-9;]*m//g')"
+        record_canary "$id" "BINARY-MD5-MISMATCH: run_test.sh refused its own build of $(prog_bin "$key") before the download: $(grep -a 'REFUSED: built binary md5' "$console" | tail -1 | strip_ansi)"
         INFRA=1
     fi
 }
 
-# Exit codes that are the harness failing, never the card's answer: compile failed (1), the binary never reached the P2
-# or was refused by --expect-md5 (2), run_test.sh's usage error (64).
+# Exit codes that are the harness failing, never the card's answer: compile failed (1), exit 2 (the binary never
+# reached the P2, --expect-md5 refused it, or the program started and did not reach END_SESSION, when it may have
+# written), run_test.sh's usage error (64).
 step_is_infra() {
     case "$STEP_EXIT" in
         "$RV_EXIT_COMPILE"|"$RV_EXIT_NO_DOWNLOAD"|"$RV_EXIT_USAGE") return 0 ;;
     esac
     return 1
 }
+infra_text() {   # what an infrastructure exit means, with run_test.sh's own cause line for an exit 2
+    local cause
+    case "$STEP_EXIT" in
+        "$RV_EXIT_COMPILE") echo "run_test.sh exit 1: the compile failed" ;;
+        "$RV_EXIT_USAGE") echo "run_test.sh exit 64: a usage error" ;;
+        "$RV_EXIT_NO_DOWNLOAD")
+            cause="$(grep -a 'EXIT 2 CAUSE:' "$STEP_CONSOLE" 2>/dev/null | tail -1 | strip_ansi | sed 's/^ *//')"
+            echo "run_test.sh exit 2: the binary never reached the P2, --expect-md5 refused it, or the program started and did not reach END_SESSION and may have written (${cause:-no EXIT 2 CAUSE line})" ;;
+        *) echo "run_test.sh exit $STEP_EXIT" ;;
+    esac
+}
 
 # post_step <id> <writing 0|1> <recover 0|1> <suite 0|1> <vehicle 0|1>
 # vehicle 1 is a step whose own transcript says whether it did its job (the formatter's FORMAT SUCCESSFUL): run_test.sh's
 # exit 5 over such a transcript is the vehicle's scan, not a canary, when the transcript says the job was done.
 post_step() {
-    local id="$1" writing="$2" recover="$3" suite="$4" vehicle="${5:-0}" out
+    local id="$1" writing="$2" recover="$3" suite="$4" vehicle="${5:-0}"
     [ "$INFRA" -eq 0 ] || return 0       # a transcript already refused as the wrong one is not read further, and no recovery runs on it
     if step_is_infra; then
-        record_canary "$id" "INFRASTRUCTURE: run_test.sh exit $STEP_EXIT (compile failed, the binary never reached the P2, or a usage error): the visit stops"
+        record_canary "$id" "INFRASTRUCTURE: $(infra_text): the visit stops"
         INFRA=1
         return
     fi
     if [ -n "$STEP_LOG" ]; then
-        # step 5 is judged against the census it follows; every other step against the cold identify where it has one
-        if [ "$id" = 5 ] && [ -n "$CENSUS_LOG" ]; then
-            py_checked "$id" check-step --psn "$PSN" --step "$id" --log "$STEP_LOG" --exit "$STEP_EXIT" --expect "$EXPECT" \
+        # the load arm (5) and the capacity check (6b) are judged against the census (the capacity claim is checked
+        # against the census's card); every other step against the cold identify where it has one
+        if { [ "$id" = 5 ] || [ "$id" = 6b ]; } && [ -n "$CENSUS_LOG" ]; then
+            py_checked "$id" check-step --psn "$PSN" --step "$id" --log "$STEP_LOG" --exit "$STEP_EXIT" --expect "$EXPECT_RUN" \
                 --census-log "$CENSUS_LOG" && take_lines "$PY_OUT"
         elif [ -n "$COLD_LOG" ]; then
-            py_checked "$id" check-step --psn "$PSN" --step "$id" --log "$STEP_LOG" --exit "$STEP_EXIT" --expect "$EXPECT" \
+            py_checked "$id" check-step --psn "$PSN" --step "$id" --log "$STEP_LOG" --exit "$STEP_EXIT" --expect "$EXPECT_RUN" \
                 --cold-log "$COLD_LOG" && take_lines "$PY_OUT"
         else
-            py_checked "$id" check-step --psn "$PSN" --step "$id" --log "$STEP_LOG" --exit "$STEP_EXIT" --expect "$EXPECT" \
+            py_checked "$id" check-step --psn "$PSN" --step "$id" --log "$STEP_LOG" --exit "$STEP_EXIT" --expect "$EXPECT_RUN" \
                 && take_lines "$PY_OUT"
         fi
     else
@@ -795,68 +1054,83 @@ post_step() {
     esac
 }
 
-# The gate's judgement of the CID in a transcript, against the PSN of this visit (CID bytes 9-12 must be it): 0 = permitted.
-gate_transcript() {   # gate_transcript <log> <id>
-    local out
-    if ! out="$(python3 -I "$TOOLS/card_gate.py" "$1" --expect-psn "$PSN" 2>&1)"; then
-        record_canary "$2" "CARD-GATE: ${out:-the card gate printed nothing}. Nothing more is written."
+# whole_answer <id> <what>: after an identify's run_step and post_step, 0 when it meets the write gate: run_test.sh exit 0,
+# answers=1, the printed PSN the visit's, card_gate.py --step1 --expect-psn permitting the CID (a whole identify: answers,
+# 'instrument ok', STOP status 0 with crc_on_after_stop=0, mid_match=1, no truncated line), and its CID step 1's
+# (card_gate.py --same-as --require-cid). Sets GATED=1. An identify that is not an answer blocks every later write (the
+# card is recorded as not answering); one whose card the gate refuses or that is not step 1's card stops the visit.
+whole_answer() {
+    local id="$1" what="$2" out
+    [ "$INFRA" -eq 0 ] || return 1
+    if [ "$STEP_EXIT" -ne "$RV_EXIT_PASS" ] || [ "$(fact_of answers "$STEP_FACTS")" != 1 ]; then
+        WEDGED=1; WRITES_BLOCKED=1
+        record_canary "$id" "the card does not answer $what (run_test.sh exit $STEP_EXIT, answers=$(fact_of answers "$STEP_FACTS"); only exit 0 with answers=1 is an answer): nothing more is written; the next swap is this card's power cycle"
+        return 1
+    fi
+    if [ "$(fact_of psn "$STEP_FACTS")" != "$PSN" ]; then
+        record_canary "$id" "CARD-GATE: $what prints serial number '$(fact_of psn "$STEP_FACTS")', not \$$PSN. Nothing more is written."
         INFRA=1
         return 1
     fi
+    if ! out="$(gate_cmd "$STEP_LOG" --step1 --expect-psn "$PSN" --table "$CARDS_TABLE" 2>&1)"; then
+        record_canary "$id" "CARD-GATE: ${out:-the card gate printed nothing}. Nothing more is written."
+        INFRA=1
+        return 1
+    fi
+    if ! out="$(gate_cmd "$STEP_LOG" --same-as "$COLD_LOG" --require-cid 2>&1)"; then
+        record_canary "$id" "IDENTITY-CHANGED: ${out:-the card gate printed nothing}. Nothing more is written."
+        INFRA=1
+        return 1
+    fi
+    GATED=1
     return 0
+}
+
+# write_gate <step id>: the identify and the whole card gate before a step that writes, unless the identify that
+# immediately precedes it was one (GATED). 0 = the write may run.
+write_gate() {
+    local gid="pre-$1"      # not rf* or 2-*: the generator reads those ids as formatter steps
+    [ "$GATED" -eq 0 ] || return 0
+    say "  [step $gid] identify before step $1 writes: the card must be the one of step 1, whole"
+    run_step "$gid" "identify-before-$1" identify "$IDENTIFY_TIMEOUT"
+    post_step "$gid" 0 0 0 0
+    whole_answer "$gid" "the identify before step $1"
 }
 
 recover_after_timeout() {   # the identify is the software recovery (it runs the driver's ladder itself)
-    local after="$1" id facts
+    local after="$1" id
     RECOVER_N=$((RECOVER_N + 1)); id="R$RECOVER_N"
     say "  [step $id] identify after the timeout in step $after"
     run_step "$id" identify-after-$after identify "$IDENTIFY_TIMEOUT"
-    if step_is_infra; then   # the same classification as post_step: 1, 2 and 64 are the harness, not "no answer"
-        record_canary "$id" "INFRASTRUCTURE: run_test.sh exit $STEP_EXIT in the identify after step $after (compile failed, the binary never reached the P2, or a usage error): the visit stops"
-        INFRA=1
+    post_step "$id" 0 0 0 0          # its own exit is classified as every step's: 1, 2, 64 and undefined codes stop the visit
+    # this identify is the gate of the reformat that follows it
+    whole_answer "$id" "after the hang in step $after (the identify's own ladder ran)" || return 0
+    if [ "$CENSUS_ONLY" -eq 1 ]; then
+        say "  [step $id] the card answers after the hang; a --census-only visit writes nothing, so no reformat"
+        return 0
     fi
-    [ "$INFRA" -eq 0 ] || return 0
-    facts="$STEP_FACTS"
-    if [ "$(fact_of answers "$facts")" = 1 ] && [ "$(fact_of psn "$facts")" = "$PSN" ]; then
-        # this identify is the one that precedes the reformat: its CID must be this card's and pass the gate
-        gate_transcript "$STEP_LOG" "$id" || return 0
-        say "  [step $id] the card answers: the hang is recorded; reformatting and going on"
-        do_format "rf-after-$after" reformat-after-hang 0
-    else
-        WEDGED=1
-        record_canary "$id" "the card does not answer after the hang in step $after (the identify's own ladder ran): remaining steps are skipped; the next swap is this card's power cycle"
-    fi
+    say "  [step $id] the card answers: the hang is recorded; reformatting and going on"
+    do_format "rf-after-$after" reformat-after-hang
 }
 
-# preflight_identity <id>: the identify and the card gate that precede every reformat but the first (step 2 follows step
-# 1's own identify and gate; a recovery's reformat follows the identify that recovery just ran). 0 = the card seated is
-# the card of step 1, its CID passes the gate, and it answers. A card that does not answer blocks the writes (and is
-# wedged); a CID that fails the gate or names another card stops the visit.
-preflight_identity() {
-    local pid="pre-$1"      # not rf* or 2-*: the generator reads those ids as formatter steps
-    say "  [step $pid] identify before the reformat: the card must still be the one seated"
-    run_step "$pid" "identify-before-$1" identify "$IDENTIFY_TIMEOUT"
-    post_step "$pid" 0 0 0 0
-    [ "$INFRA" -eq 0 ] || return 1
-    if [ "$STEP_EXIT" -eq "$RV_EXIT_TIMEOUT" ] || [ "$(fact_of answers "$STEP_FACTS")" != 1 ]; then
-        WEDGED=1; WRITES_BLOCKED=1
-        record_canary "$pid" "the card does not answer the identify before the reformat: nothing more is written; the next swap is this card's power cycle"
-        return 1
-    fi
-    gate_transcript "$STEP_LOG" "$pid" || return 1
-    return 0
-}
-
-do_format() {   # do_format <id> <name> <preflight 0|1>: sets FORMAT_OK
+do_format() {   # do_format <id> <name>: sets FORMAT_OK. Every attempt, a retry included, passes the write gate first.
     local id="$1" name="$2" attempt=1 sid
     FORMAT_OK=0
-    if [ "${3:-0}" -eq 1 ]; then
-        preflight_identity "$id" || return 0
-    fi
     while [ "$attempt" -le 2 ]; do
         sid="$id"; [ "$attempt" -eq 1 ] || sid="$id-retry"
+        write_gate "$sid" || return 0
         run_step "$sid" "$name" format "$REFORMAT_TIMEOUT"
         post_step "$sid" 1 0 0 1
+        if [ -n "$FORMAT_REFUSAL" ]; then
+            # the bench build refused before its first write: nothing was written, and no retry can change its answer
+            WRITES_BLOCKED=1
+            record_canary "$sid" "FORMAT-REFUSED reason=$FORMAT_REFUSAL: the formatter refused the card before its first write; nothing was written to the card, and it is not retried${FORMAT_REFUSAL_ID:+ ($FORMAT_REFUSAL_ID)}"
+            [ "$INFRA" -eq 0 ] || return 0
+            case "$FORMAT_REFUSAL" in
+                unread) return 0 ;;     # the card's CID could not be read: the writes are blocked, the visit goes on read-only
+                *) finish $EX_REFUSED "REFUSED: the formatter refused the card (reason=$FORMAT_REFUSAL); nothing more was written" ;;
+            esac
+        fi
         [ "$INFRA" -eq 0 ] || return 0
         if [ "$(fact_of format_ok "$STEP_FACTS")" = 1 ] && rv_vehicle_completed "$STEP_EXIT"; then
             FORMAT_OK=1; NEEDS_REFORMAT=0
@@ -872,41 +1146,41 @@ maybe_reformat() {   # before a writing step: put a clean volume back if a red o
     [ "$NEEDS_REFORMAT" -eq 1 ] || return 0
     REFORMAT_N=$((REFORMAT_N + 1))
     say "  reformatting before the next writing step ($1)"
-    do_format "rf$REFORMAT_N" "reformat-$1" 1
+    do_format "rf$REFORMAT_N" "reformat-$1"
 }
 
-finish() {   # finish <exit code> <message>
+# writing_step <id> <name> <program key> <timeout> <suite 0|1>: a reformat when one is due, the write gate, then the
+# step. 1 when the step did not run (it is recorded as skipped).
+writing_step() {
+    local id="$1" name="$2" key="$3" tmo="$4" suite="$5"
+    if [ "$WEDGED" -eq 1 ]; then skip_step "$id" "$name" "the card stopped answering" 1; return 1; fi
+    if [ "$WRITES_BLOCKED" -eq 1 ]; then skip_step "$id" "$name" "the volume is unknown (format failed)" 1; return 1; fi
+    maybe_reformat "before-$name"
+    stop_if_infra
+    if [ "$WEDGED" -eq 1 ]; then skip_step "$id" "$name" "the card stopped answering" 1; return 1; fi
+    if [ "$WRITES_BLOCKED" -eq 1 ]; then skip_step "$id" "$name" "the volume is unknown (format failed)" 1; return 1; fi
+    if ! write_gate "$id"; then
+        stop_if_infra
+        skip_step "$id" "$name" "the card stopped answering" 1
+        return 1
+    fi
+    run_step "$id" "$name" "$key" "$tmo"
+    post_step "$id" 1 1 "$suite" 0
+    stop_if_infra
+    return 0
+}
+
+finish() {   # finish <exit code> <message>: the visit's end is recorded and its folder moved to where its end belongs
     local code="$1"
     say "$2"
     say "visit time $(( $(date +%s) - VISIT_START )) s; CANARY lines: $(count_lines '^CANARY:' "$OUT/CANARY"); PREMISE-INVALID: $(count_lines '^PREMISE-INVALID:' "$OUT/PREMISE-INVALID")"
-    park_unpromoted                  # a visit that never reached promotion is kept whole under _refused/
+    record_end "$code" "$2"
+    if ! place_folder "$code"; then
+        say "catalog_pass.sh: the visit folder could not be moved to where a visit that ends $code belongs: it is left at $OUT"
+        exit $EX_INFRA
+    fi
     say "folder: $OUT"
     exit "$code"
-}
-
-# promote <full|census-only|step1-only>: the pins, the identity and the card gate have passed. A full seating takes
-# <PSN>/ (an earlier one moves to _superseded/ first); a partial visit takes its own kind folder and supersedes nothing.
-promote() {
-    local kind="$1" dest old cold_name
-    case "$kind" in
-        full)
-            dest="$CATALOG_LOGS/$PSN"
-            if [ -d "$dest" ] && [ -n "$(ls -A "$dest" 2>/dev/null)" ]; then
-                mkdir -p "$CATALOG_LOGS/_superseded" || refuse "cannot create $CATALOG_LOGS/_superseded"
-                old="$(fresh_path "$CATALOG_LOGS/_superseded/$PSN-$VISIT_TS")"
-                mv "$dest" "$old" || refuse "cannot move the earlier folder $dest aside"
-            fi
-            ;;
-        *)
-            mkdir -p "$CATALOG_LOGS/_$kind" || refuse "cannot create $CATALOG_LOGS/_$kind"
-            dest="$(fresh_path "$CATALOG_LOGS/_$kind/$PSN-$VISIT_TS")"
-            ;;
-    esac
-    cold_name="$(basename "$COLD_LOG")"
-    mv "$OUT" "$dest" || refuse "cannot promote $OUT to $dest"
-    OUT="$dest"; PROMOTED=1
-    COLD_LOG="$OUT/$cold_name"
-    say "  promoted: $OUT"
 }
 stop_if_infra() { [ "$INFRA" -eq 0 ] || finish $EX_INFRA "STOPPED: infrastructure fault; the visit stops (see CANARY). Card \$$PSN is in an unknown state."; }
 
@@ -937,7 +1211,8 @@ if [ "$STEP_EXIT" -ne "$RV_EXIT_PASS" ]; then
 fi
 if [ -n "$(fact_of psn_invalid "$STEP_FACTS")" ]; then
     step1_skips "the cold identify prints a PSN that is not 8 hex digits"
-    record_canary 1 "PSN-INVALID: the transcript prints serial number '$(fact_of psn_invalid "$STEP_FACTS")', which is not exactly 8 hex digits. Nothing was written."
+    printed="$(grep -aoE 'SN:\$[0-9A-Fa-f_]+|psn=\$?[0-9A-Fa-f_]+' "$COLD_LOG" | sort -u | tr '\n' ' ' | sed 's/ $//')"
+    record_canary 1 "PSN-INVALID: the transcript prints a serial number that is not exactly 8 hex digits (printed: ${printed:-none found}). Nothing was written."
     finish $EX_REFUSED "REFUSED: the serial number the cold identify prints is not a PSN; nothing was written"
 fi
 if [ "$cold_psn" != "$PSN" ]; then
@@ -954,64 +1229,67 @@ fi
 # The card gate judges the CID the identify read and joins it to the PSN of this visit: the transcript must be a whole
 # identify (--step1), the CID must pass the CRC-7 and be on no never-format row, near miss or floor, and its bytes 9-12
 # must equal $PSN (not only the printed text). A CID that was not read refuses. Any exit but 0 refuses.
-if ! gate_out="$(python3 -I "$TOOLS/card_gate.py" "$COLD_LOG" --step1 --expect-psn "$PSN" 2>&1)"; then
+if ! gate_out="$(gate_cmd "$COLD_LOG" --step1 --expect-psn "$PSN" --table "$CARDS_TABLE" 2>&1)"; then
     step1_skips "the card gate refused the card"
     record_canary 1 "CARD-GATE: ${gate_out:-the card gate printed nothing}. Nothing was written."
     finish $EX_REFUSED "REFUSED: the card gate refuses \$$cold_psn; nothing was written"
 fi
 COLD_PSN="$cold_psn"
+GATED=1                 # step 1 is the write gate of the first format
 say "  identity confirmed: \$$cold_psn (${gate_out#card gate: })"
-# a card that sends a dummy CRC, or has SD_SPEC below 1, is also known from the card itself
-cold_warn="$(fact_of warnings "$STEP_FACTS")"; cold_spec="$(fact_of sd_spec "$STEP_FACTS")"
-if [ -n "$cold_warn" ] && [ $(( cold_warn & 4 )) -ne 0 ]; then E_DUMMY=1; fi
+# The card's own SD_SPEC decides whether the driver asks it for high speed (SD_SPEC 0 only: it is not asked); a table
+# that says otherwise is stale, and the disagreement is a CANARY, never a silent skip. (Whether the card sends a dummy
+# CRC is decided by catalog_generate.py check-step from the cold transcript and the table, not here.)
+cold_spec="$(fact_of sd_spec "$STEP_FACTS")"
 if [ -n "$cold_spec" ]; then
-    # The card's own SD_SPEC decides whether the driver asks it for high speed (SD_SPEC 0 only: it is not asked); a table
-    # that says otherwise is stale, and the disagreement is a CANARY, never a silent skip.
     card_nocmd6=0; [ "$cold_spec" -ne 0 ] || card_nocmd6=1
     if [ "$E_KNOWN" = 1 ] && [ "$E_NOCMD6" != "$card_nocmd6" ]; then
         record_canary 1 "NO-CMD6 DISAGREEMENT: the expectation table says no_cmd6=$E_NOCMD6, the card's SCR says SD_SPEC $cold_spec: the card's own register is taken"
     fi
     E_NOCMD6="$card_nocmd6"
 fi
+echo "card flags: no_cmd6=$E_NOCMD6 (the card's SD_SPEC ${cold_spec:-unread}) counterfeit=$E_FAKE conditional=$E_COND" >> "$OUT/build.txt"
 
 if [ "$E_COND" = 1 ] && [ "$CONFIRM_COND" -ne 1 ]; then
-    promote step1-only
+    VISIT_KIND=step1-only
     step1_skips "conditional card: cold identify only"
-    finish $EX_DONE "DONE: conditional card, cold identify only ($E_COND_SRC)"
+    finish $EX_PARTIAL "PARTIAL: conditional card, cold identify only ($E_COND_SRC); --confirm-conditional runs the whole pass"
 fi
 
 # --- --census-only: the census after the identity confirmation, and nothing that writes -----
 if [ "$CENSUS_ONLY" -eq 1 ]; then
-    promote census-only
+    VISIT_KIND=census-only
     run_step 4 census census "$CENSUS_TIMEOUT"
     CENSUS_LOG="$STEP_LOG"
-    post_step 4 0 0 0 0              # no recovery: its reformat would write the card
+    census_exit="$STEP_EXIT"; census_instr="$(fact_of instrument "$STEP_FACTS")"
+    post_step 4 0 1 0 0              # a hang runs the read-only identify; recover_after_timeout writes nothing here
     stop_if_infra
     for s in 2 3a 3b 3c 3d 3e 5 6 6b 7; do add_step_row "$s" "" skipped "" "" "" "" "$(now_utc)" "census-only run"; done
+    if [ "$WEDGED" -eq 1 ]; then
+        finish $EX_WEDGED "STOPPED: the census hung and the card does not answer the identify after it; nothing was written to the card"
+    fi
+    if [ "$census_exit" -ne "$RV_EXIT_PASS" ] || [ "$census_instr" != ok ]; then
+        record_canary 4 "CENSUS INCOMPLETE: the census did not end clean (run_test.sh exit $census_exit, instrument ${census_instr:-absent}): this census-only visit did not do its job"
+        finish $EX_BLOCKED "CENSUS INCOMPLETE: the census did not end clean; nothing was written to the card"
+    fi
     finish $EX_DONE "DONE: census only; nothing was written to the card"
 fi
 
+VISIT_KIND=full
+
 # --- step 2: format -----------------------------------------------------------------------
-promote full
-do_format 2 format 0
+do_format 2 format
 stop_if_infra
-[ "$FORMAT_OK" -eq 1 ] || say "  the format failed twice: writing steps will be skipped"
+[ "$FORMAT_OK" -eq 1 ] || say "  the format did not complete: writing steps will be skipped"
 
 # --- step 3: the default-speed canary suites ----------------------------------------------
 for s in $SUITE_LIST; do
     id="${s%%:*}"; rest="${s#*:}"; key="${rest%%:*}"; tmo="${rest#*:}"
-    if [ "$WEDGED" -eq 1 ]; then skip_step "$id" "$key" "the card stopped answering" 1; continue; fi
-    if [ "$WRITES_BLOCKED" -eq 1 ]; then skip_step "$id" "$key" "the volume is unknown (format failed)" 1; continue; fi
-    maybe_reformat "before-$key"
-    stop_if_infra
-    [ "$WRITES_BLOCKED" -eq 0 ] || { skip_step "$id" "$key" "the volume is unknown (format failed)" 1; continue; }
-    run_step "$id" "$key" "$key" "$tmo"
-    post_step "$id" 1 1 1 0
-    stop_if_infra
+    writing_step "$id" "$key" "$key" "$tmo" 1 || true
 done
 
 # --- step 4: census (read-only, needs no clean volume) ------------------------------------
-HS_VERIFIED=0; CENSUS_SPEC=""
+HS_VERIFIED=0; CENSUS_SPEC=""; CENSUS_CLEAN=0; census_why=""
 if [ "$WEDGED" -eq 1 ]; then
     skip_step 4 census "the card stopped answering" 1
 else
@@ -1020,6 +1298,12 @@ else
     # the census's own facts are taken BEFORE post_step: a hang there runs a recovery identify that replaces STEP_FACTS
     HS_VERIFIED="$(fact_of hs_verified "$STEP_FACTS")"; [ -n "$HS_VERIFIED" ] || HS_VERIFIED=0
     CENSUS_SPEC="$(fact_of sd_spec "$STEP_FACTS")"
+    census_instr="$(fact_of instrument "$STEP_FACTS")"
+    if [ "$STEP_EXIT" -eq "$RV_EXIT_PASS" ] && [ "$census_instr" = ok ] && [ "$(fact_of answers "$STEP_FACTS")" = 1 ]; then
+        CENSUS_CLEAN=1
+    else
+        census_why="run_test.sh exit $STEP_EXIT, instrument ${census_instr:-absent}, answers=$(fact_of answers "$STEP_FACTS")"
+    fi
     post_step 4 0 1 0 0
     stop_if_infra
     if [ -n "$CENSUS_SPEC" ]; then
@@ -1035,58 +1319,22 @@ if [ "$WEDGED" -eq 1 ]; then
     skip_step 5 hs_load "the card stopped answering" 1
 elif [ "$E_NOCMD6" = 1 ]; then
     skip_step 5 hs_load "SD 1.0x card (SD_SPEC 0): no CMD6, class not asked" 0
-elif [ "$HS_VERIFIED" -ne 1 ]; then
+elif [ "$HS_VERIFIED" -ne 1 ] && [ "$CENSUS_CLEAN" -eq 1 ]; then
     skip_step 5 hs_load "step 4 did not switch and verify high speed" 0
-elif [ "$WRITES_BLOCKED" -eq 1 ]; then
-    skip_step 5 hs_load "the volume is unknown (format failed)" 1
-else
-    maybe_reformat before-hs_load
-    stop_if_infra
-    if [ "$WRITES_BLOCKED" -eq 1 ]; then
-        skip_step 5 hs_load "the volume is unknown (format failed)" 1
-    else
-        run_step 5 hs_load hs_load "$HS_LOAD_TIMEOUT"
-        post_step 5 1 1 0 0
-        stop_if_infra
-        NEEDS_REFORMAT=1            # the arm leaves the volume marked in use: a reformat always follows
-    fi
+elif [ "$HS_VERIFIED" -ne 1 ]; then
+    skip_step 5 hs_load "step 4 did not end clean ($census_why), so whether it switched and verified high speed is not known" 1
+elif writing_step 5 hs_load hs_load "$HS_LOAD_TIMEOUT" 0; then
+    NEEDS_REFORMAT=1                # the arm leaves the volume marked in use: a reformat always follows
 fi
 
 # --- step 6: error_injection --------------------------------------------------------------
-if [ "$WEDGED" -eq 1 ]; then
-    skip_step 6 error_injection "the card stopped answering" 1
-elif [ "$WRITES_BLOCKED" -eq 1 ]; then
-    skip_step 6 error_injection "the volume is unknown (format failed)" 1
-else
-    maybe_reformat before-error_injection
-    stop_if_infra
-    if [ "$WRITES_BLOCKED" -eq 1 ]; then
-        skip_step 6 error_injection "the volume is unknown (format failed)" 1
-    else
-        run_step 6 error_injection error_injection "$T_EI"
-        post_step 6 1 1 1 0
-        stop_if_infra
-    fi
-fi
+writing_step 6 error_injection error_injection "$T_EI" 1 || true
 
 # --- step 6b: capacity check, counterfeits only -------------------------------------------
 if [ "$E_FAKE" != 1 ]; then
     skip_step 6b capacity "not a counterfeit" 0
-elif [ "$WEDGED" -eq 1 ]; then
-    skip_step 6b capacity "the card stopped answering" 1
-elif [ "$WRITES_BLOCKED" -eq 1 ]; then
-    skip_step 6b capacity "the volume is unknown (format failed)" 1
-else
-    maybe_reformat before-capacity
-    stop_if_infra
-    if [ "$WRITES_BLOCKED" -eq 1 ]; then
-        skip_step 6b capacity "the volume is unknown (format failed)" 1
-    else
-        run_step 6b capacity capacity "$CAPACITY_TIMEOUT"
-        post_step 6b 1 1 0 0
-        stop_if_infra
-        NEEDS_REFORMAT=1; REFORMAT_BEFORE_7=1   # destructive: a reformat always follows, before step 7
-    fi
+elif writing_step 6b capacity capacity "$CAPACITY_TIMEOUT" 0; then
+    NEEDS_REFORMAT=1; REFORMAT_BEFORE_7=1   # destructive: a reformat always follows, before step 7
 fi
 
 # --- step 7: closing identify -------------------------------------------------------------
@@ -1096,7 +1344,7 @@ else
     if [ "$REFORMAT_BEFORE_7" -eq 1 ] && [ "$WRITES_BLOCKED" -eq 0 ]; then
         REFORMAT_N=$((REFORMAT_N + 1))
         say "  reformatting before the closing identify (the capacity check is destructive)"
-        do_format "rf$REFORMAT_N" reformat-before-closing 1
+        do_format "rf$REFORMAT_N" reformat-before-closing
         stop_if_infra
     fi
     if [ "$WEDGED" -eq 1 ]; then
@@ -1120,3 +1368,7 @@ if [ "$WRITES_BLOCKED" -eq 1 ] || [ "$SKIPPED_FAIL" -gt 0 ]; then
     finish $EX_BLOCKED "WRITES BLOCKED: $SKIPPED_FAIL step(s) were skipped by failure, not by scope; the card was not put through every step (see steps.tsv and CANARY)"
 fi
 finish $EX_DONE "DONE: every step ran or was skipped by scope"
+}
+
+main "$@"
+exit $?

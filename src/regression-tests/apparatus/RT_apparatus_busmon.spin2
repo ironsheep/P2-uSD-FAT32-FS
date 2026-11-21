@@ -1,0 +1,225 @@
+'' =================================================================================================
+''
+''   File....... RT_apparatus_busmon.spin2
+''   Purpose.... Apparatus probe: the bus monitor refuses every call made without a launch
+''               outstanding -- before any launch, and after a launch refused because another
+''               program holds cog 7 -- and writes nothing then; its reducer self-test path reduces
+''               a known buffer to its known events
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... 21 NOV 2026
+''
+'' =================================================================================================
+''
+'' A PROBE, NOT A SUITE, though it declares what it runs as a suite does: four tests of sub-checks
+'' (6, 7, 3 and 3, 19 in all), no single score and no card-dependent test.
+''   test 1  before any launch, launched(), trigger(), waitDone(), stackIntact() and stackUsed()
+''           refuse, and hub $00000 is not written
+''   test 2  a reducer self-test launch (CTL_REDUCE) reduces KNOWN_SAMPLES to the known events and
+''           is reclaimed by waitDone()
+''   test 3  a second self-test launch starts, finishes and reduces, as a caller expects
+''   test 4  trigger() and waitDone() after test 3's launch answered TRUE only for a launch that
+''           was outstanding, and test 2's control block, reclaimed, was not written
+'' Built as it stands, another program (a parked PASM loop) holds cog 7 before test 3, so its
+'' launch is refused (COGCHK reads the cog running) and test 3 fails on all three checks; test 4
+'' holds, because the refused launch left trigger() and waitDone() nothing to act on. Built with
+'' -D CONTROL cog 7 stays free and no test fails. Each build is judged against its own .expect
+'' by tools/run_apparatus.sh.
+''
+'' The reducer self-test path configures no pin (the capture cog's last act returns its three
+'' monitor pins to the default, as every capture does). No SD card is touched and no driver is
+'' declared.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' The observer (cog 0) and the probe body (cog 1) print; the capture cog and the parked loop
+     ' on cog 7 never do.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin, moved off P63 as every suite moves it (see the suites).
+     DEBUG_PIN_RX    = 54
+
+     DEBUG_BAUD      = 2_000_000
+
+     SUITE_STACK_LONGS = 1024
+
+     EXPECT_TESTS      = 4
+     EXPECT_CHECKS     = 6 + 7 + 3 + 3                  ' tests 1 to 4
+
+     WAIT_MS           = 1_000                          ' the reducer finishes 8 samples in microseconds
+     KNOWN_SAMPLES     = 8
+     KNOWN_EVENTS      = 5                              ' the changes of the masked lanes in knownSamples
+
+#ifdef CONTROL
+     HOLD_COG7         = 0
+#else
+     HOLD_COG7         = 1
+#endif
+
+OBJ
+    utils : "isp_rt_utilities"
+    mon   : "isp_bus_monitor"                   ' armed only through its reducer self-test path
+
+DAT { probe cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack: it is isp_stack_check's guard long.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+DAT { fixtures }
+
+' The known buffer: masked with CH_MASK ($93 in the neighbour layout) it reads $00, $00, $01,
+' $01, $93, $00, $90, $90, so the reducer makes an event at samples 0, 2, 4, 5 and 6.
+    knownSamples    BYTE    $00, $00, $01, $01, $FF, $6C, $90, $90
+                    ALIGNL
+    knownEvents     LONG    (0 << mon.EVENT_IDX_SHIFT) | ($00 & mon.CH_MASK)
+                    LONG    (2 << mon.EVENT_IDX_SHIFT) | ($01 & mon.CH_MASK)
+                    LONG    (4 << mon.EVENT_IDX_SHIFT) | ($FF & mon.CH_MASK)
+                    LONG    (5 << mon.EVENT_IDX_SHIFT) | ($6C & mon.CH_MASK)
+                    LONG    (6 << mon.EVENT_IDX_SHIFT) | ($90 & mon.CH_MASK)
+
+    capBuf          BYTE    0[KNOWN_SAMPLES]
+                    ALIGNL
+    capEvents       LONG    0[KNOWN_SAMPLES]            ' the worst case: one event per sample
+    ctlA            LONG    0[mon.CTL_LONGS]            ' test 2's control block
+    ctlB            LONG    0[mon.CTL_LONGS]            ' test 3's
+
+PUB go() | suiteCog
+'' Probe entry point: cog 0 declares what the probe runs, launches the body on cog 1, watches it,
+'' prints the totals and END_SESSION, exactly as a suite does.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+    utils.declareSuite(EXPECT_TESTS, EXPECT_CHECKS, 0)                 ' four tests of sub-checks, no card-dependent test
+    utils.declareScores(0, 0)                                          ' no single score: every test scores its record
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)       ' 0: no driver
+
+    utils.ShowTestEndCounts(0, 0)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody()
+' Runs on cog 1. The done flag is set here so an early return still reaches it.
+
+    runTests()
+    suite_done := 1
+
+PRI runTests() | hub0, bTrig, bDone, bLaunched
+' The cases, in the order the .expect files number them.
+'
+' @local hub0 - Hub $00000 before test 1's trigger()
+' @local bTrig - trigger()'s answer
+' @local bDone - waitDone()'s answer
+' @local bLaunched - launch()'s answer
+
+    utils.startTestGroup(@"isp_bus_monitor: no call acts without a launch outstanding")
+
+    utils.startTest(@"before any launch, trigger(), waitDone(), stackIntact() and stackUsed() refuse, and hub $00000 is not written (must pass)")
+    utils.setCheckCountPerTest(6)
+    hub0 := LONG[0]
+    bTrig := mon.trigger()
+    bDone := mon.waitDone(WAIT_MS)
+    utils.evaluateSubBool(mon.launched(), @"launched() before any launch", false)
+    utils.evaluateSubBool(bTrig, @"trigger() before any launch", false)
+    utils.evaluateSubValueHex(LONG[0], @"hub $00000 after trigger() and waitDone()", hub0)
+    utils.evaluateSubBool(bDone, @"waitDone() before any launch", false)
+    utils.evaluateSubBool(mon.stackIntact(), @"stackIntact() before any launch", false)
+    utils.evaluateSubValue(mon.stackUsed(), @"stackUsed() before any launch", -1)
+    utils.showSubTestResults()
+
+    utils.startTest(@"a reducer self-test launch reduces a known buffer to its known events and is reclaimed (must pass)")
+    utils.setCheckCountPerTest(7)
+    bLaunched := reducerLaunch(@ctlA)
+    bDone := mon.waitDone(WAIT_MS)
+    utils.evaluateSubBool(bLaunched, @"launch() of the reducer self-test", true)
+    utils.evaluateSubBool(bDone, @"waitDone(): the cog finished", true)
+    utils.evaluateSubValue(ctlA[mon.CTL_STAGE], @"CTL_STAGE", mon.STAGE_REDUCED)
+    utils.evaluateSubValue(ctlA[mon.CTL_EVENTS], @"CTL_EVENTS", KNOWN_EVENTS)
+    utils.evaluateSubBool(eventsMatch(), @"the events are the known ones", true)
+    utils.evaluateSubBool(mon.stackIntact(), @"stackIntact() after the launch", true)
+    utils.evaluateSubBool(mon.launched(), @"launched() once waitDone() reclaimed the cog", false)
+    utils.showSubTestResults()
+
+    if HOLD_COG7
+        coginit(mon.CAPTURE_COG, @park_entry, 0)        ' another program now holds the capture cog
+    utils.startTest(@"a second reducer launch starts, finishes and reduces (FAILS as built: another program holds cog 7)")
+    utils.setCheckCountPerTest(3)
+    bLaunched := reducerLaunch(@ctlB)
+    bTrig := mon.trigger()
+    bDone := mon.waitDone(WAIT_MS)
+    utils.evaluateSubBool(bLaunched, @"launch() of a second self-test", true)
+    utils.evaluateSubBool(bDone, @"waitDone(): the second cog finished", true)
+    utils.evaluateSubValue(ctlB[mon.CTL_EVENTS], @"CTL_EVENTS of the second launch", KNOWN_EVENTS)
+    utils.showSubTestResults()
+
+    utils.startTest(@"after that launch, trigger() and waitDone() answered TRUE only for a launch outstanding, and the reclaimed launch's control block was not written (must pass)")
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubBool(bTrig == bLaunched, @"trigger() set a flag only for a launch outstanding", true)
+    utils.evaluateSubBool(bDone == bLaunched, @"waitDone() reported a finish only for a launch outstanding", true)
+    utils.evaluateSubValue(ctlA[mon.CTL_TRIGGER], @"test 2's CTL_TRIGGER, written by no trigger()", 0)
+    utils.showSubTestResults()
+    if HOLD_COG7
+        cogstop(mon.CAPTURE_COG)                        ' every cog the run started has ended by the totals
+
+PRI reducerLaunch(pCtl) : bOk
+' Launch the reducer self-test on the known buffer, as the bus-capture vehicle does: a cleared
+' control block with CTL_REDUCE set, the samples copied into the capture buffer.
+'
+' @param pCtl - The control block for this launch
+' @returns bOk - launch()'s answer
+
+    bytemove(@capBuf, @knownSamples, KNOWN_SAMPLES)
+    longfill(@capEvents, 0, KNOWN_SAMPLES)
+    longfill(pCtl, 0, mon.CTL_LONGS)
+    LONG[pCtl][mon.CTL_REDUCE] := 1
+    bOk := mon.launch(@capBuf, KNOWN_SAMPLES, @capEvents, pCtl)
+
+PRI eventsMatch() : bSame | idx
+' @returns bSame - TRUE when the first KNOWN_EVENTS events are knownEvents
+' @local idx - The event being compared
+
+    bSame := TRUE
+    repeat idx from 0 to KNOWN_EVENTS - 1
+        if capEvents[idx] <> knownEvents[idx]
+            bSame := FALSE
+
+DAT { the program that holds cog 7 in the probe build }
+
+                        org     0
+park_entry              jmp     #park_entry
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

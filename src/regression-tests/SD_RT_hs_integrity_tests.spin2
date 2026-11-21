@@ -292,6 +292,7 @@ helperBuf_guard BYTE    0[16]
 sectorBuf       BYTE    0[SECTOR_BYTES]
 bootBuf         BYTE    0[SECTOR_BYTES]
 nbrBefore       BYTE    0[2 * SECTOR_BYTES]     ' the sectors either side of the region, as found
+fatBefore       BYTE    0[2 * SNAP_FAT_SECTORS * SECTOR_BYTES]  ' the snapshot's FAT sectors as snapTake() found them, FAT1's then FAT2's: the copies the oracle proves a chain's cells against
 cidBuf          BYTE    0[16]
 cidBuf_guard    BYTE    0[16]
 entBuf          BYTE    0[32]
@@ -310,6 +311,7 @@ regionLba       LONG    0
 nbrLoOk         LONG    0                       ' the sector before the region was read
 nbrHiOk         LONG    0                       ' the sector after it was read
 snapStatus      LONG    0
+snapFatCount    LONG    0                       ' the FAT sectors of each FAT the snapshot holds
 allowCount      LONG    0
 allowOverflow   LONG    0
 subdirClus      LONG    0                       ' the subdirectory's first cluster once test 10 made it, else 0
@@ -1286,17 +1288,23 @@ PRI deleteLeftovers() | idx
     repeat idx from 0 to HELPER_COUNT - 1
         sd.deleteFile(helperName(idx))
 
-PRI snapTake() | status, nFat
+PRI snapTake() | status, nFat, copyIdx, idx
 ' The snapshot "nothing else changed" is judged against, taken at the default rate before a test
-' enters high speed. The allow list starts empty.
+' enters high speed, and a copy of each FAT sector it holds, for the oracle to prove a chain's
+' cells against (allowChain()). The allow list starts empty.
 
     allowCount := 0
     allowOverflow := false
     nFat := SNAP_FAT_SECTORS <# map.sectorsPerFat()
+    snapFatCount := nFat
     map.snapInit(@snapTab, SNAP_CAP)
     status := map.snapAdd(@snapTab, map.fatStart(0), nFat)
     if status == sd.SUCCESS
         status := map.snapAdd(@snapTab, map.fatStart(1), nFat)
+    repeat copyIdx from 0 to 1
+        repeat idx from 0 to nFat - 1
+            if status == sd.SUCCESS
+                status := sd.readSectorRaw(map.fatStart(copyIdx) + idx, @fatBefore + (copyIdx * SNAP_FAT_SECTORS + idx) * SECTOR_BYTES)
     if status == sd.SUCCESS AND map.fsInfoSector() <> -1
         status := map.snapAdd(@snapTab, map.fsInfoSector(), 1)
     if status == sd.SUCCESS
@@ -1311,7 +1319,10 @@ PRI snapTake() | status, nFat
 
 PRI snapCheck() | status, nChanged, nUnexpected, firstSector, bClean, newCount
 ' One check: every snapshot sector that changed is on the allow list. The list gets the driver's
-' volume-mark sectors and FSInfo here; the test has added its own entries and chains.
+' volume mark and FSInfo here; the test has added its own entries and chains. The volume mark's
+' entries allow each FAT's first sector to change in FAT[1] alone, and the oracle proves the rest
+' of that sector unchanged itself; a FAT sector that holds a chain's cell may change in the chain's
+' cells alone, which the oracle proves against snapTake()'s copy (allowChain()).
 
     newCount := map.addVolumeMarkSectors(@allowList, allowCount, ALLOW_CAP)
     if newCount < 0
@@ -1329,7 +1340,7 @@ PRI snapCheck() | status, nChanged, nUnexpected, firstSector, bClean, newCount
         status, nUnexpected, firstSector := map.snapUnexpected(@snapTab, @allowList, allowCount)
     bClean := status == sd.SUCCESS AND nUnexpected == 0 AND NOT allowOverflow
     ifnot bClean
-        utils.noteValues5(@"   snapshot: status %d, %u sectors changed, %u not allowed, the first %d, allow list full %d", status, nChanged, nUnexpected, firstSector, allowOverflow <> 0)
+        utils.noteValues5(@"   snapshot: status %d, %u sectors changed, %u not allowed, the first %d, allow list full or a cell excuse refused %d", status, nChanged, nUnexpected, firstSector, allowOverflow <> 0)
     utils.evaluateSubBool(bClean, @"nothing else changed: FATs, directories, FSInfo, the region's neighbours, outside the test's own sectors", true)
 
 PRI allowAdd(sector) | idx
@@ -1347,15 +1358,29 @@ PRI allowAdd(sector) | idx
     else
         allowOverflow := true
 
-PRI allowChain(firstClus) | length, status, idx, cellSector
-' The FAT sectors, in both FATs, that hold the cells of a chain.
+PRI allowChain(firstClus) | length, status, idx, cellSector, sectorMask, copyIdx
+' The cells of a chain, in both FATs: each FAT sector of the snapshot that holds one may change in
+' the chain's cells and in nothing else. The cells are named to the oracle's snapExcuseCells() with
+' snapTake()'s copy of the sector, and the oracle proves every other cell of it unchanged; a cell
+' the oracle could not excuse leaves its sector unexpected, and a refused excuse fails the check.
+' A chain's sector the snapshot does not hold is not watched, and needs no allowance.
+'
+' @local sectorMask - The snapshot's FAT sectors, by index from the FAT's start, that hold a cell of the chain
+' @local copyIdx - 0 for FAT1, 1 for FAT2
 
     length, status := map.chainList(firstClus, @chainBuf, CHAIN_MAX)
+    sectorMask := 0
     if length > 0
         repeat idx from 0 to length - 1
             cellSector := chainBuf[idx] >> map.CELL_SHIFT
-            allowAdd(map.fatStart(0) + cellSector)
-            allowAdd(map.fatStart(1) + cellSector)
+            if cellSector < snapFatCount
+                sectorMask |= 1 << cellSector
+    if sectorMask <> 0
+        repeat cellSector from 0 to snapFatCount - 1
+            if sectorMask & (1 << cellSector)
+                repeat copyIdx from 0 to 1
+                    if map.snapExcuseCells(@snapTab, map.fatStart(copyIdx) + cellSector, @fatBefore + (copyIdx * SNAP_FAT_SECTORS + cellSector) * SECTOR_BYTES, @chainBuf, length) <> sd.SUCCESS
+                        allowOverflow := true                                   ' the excuse was refused: the check fails rather than allow less
 
 PRI awaitAsync(startStatus) : got | started
 ' The result of this cog's async operation: its completion polled against a getms() deadline in

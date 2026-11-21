@@ -61,6 +61,22 @@ def b(text):
     return CG.reg_bytes(text)
 
 
+AUGUST_ARCHIVE = os.path.join(ROOT, "DOCs", "cards", "archive", "catalog-2026-08-24")
+
+
+def august_doc(name):
+    """The August copy of a document the generator publishes: the archive's (plan section 2) once it exists, else the
+    document in the tree. Before the archive exists the tree's copy is the August one, because generate --write and figures
+    --write both refuse without the archive; after it, the tree's copy may be a regenerated one, and is not an oracle."""
+    if name == "SD-CARD-PERFORMANCE.md":
+        found = sorted(p for p in (os.path.join(AUGUST_ARCHIVE, n) for n in
+                                   (os.listdir(AUGUST_ARCHIVE) if os.path.isdir(AUGUST_ARCHIVE) else []))
+                       if re.fullmatch(r"SD-CARD-PERFORMANCE.*\.md", os.path.basename(p)))
+        return found[0] if found else os.path.join(ROOT, "DOCs", name)
+    archived = os.path.join(AUGUST_ARCHIVE, name)
+    return archived if os.path.isfile(archived) else os.path.join(ROOT, "DOCs", "cards", name)
+
+
 class Decoders(unittest.TestCase):
     def test_bits_counts_from_the_top_byte(self):
         reg = [0x80, 0x01]
@@ -183,13 +199,42 @@ class Decoders(unittest.TestCase):
             with self.assertRaises(ValueError):
                 func([0] * n)
 
+    def test_the_drivers_warning_and_capability_bits_are_the_generators(self):
+        # the generator's copy of CW_* and CC_* is held to the driver's CON block, as the table's symbols are to its own
+        with open(DRIVER_SOURCE, encoding="utf-8") as handle:
+            text = handle.read()
+        for name in ("CW_NO_DATA_CRC", "CW_NO_CMD_CRC", "CC_CMD23_SUPPORTED", "CC_CRC_SUPPORTED"):
+            m = re.findall(r"(?m)^\s+%s\s*=\s*\$([0-9A-Fa-f]+)\b" % name, text)
+            self.assertEqual(len(m), 1, name)
+            self.assertEqual(int(m[0], 16), getattr(CG, name), name)
+
+    def test_a_reserved_or_undefined_field_is_never_printed_as_a_value(self):
+        self.assertEqual(CG.tran_speed_text(None, 0x00), "reserved ($00)")
+        self.assertEqual(CG.tran_speed_text(25_000_000, 0x32), "25000000 Hz")
+        self.assertEqual(CG.sdstat_text({"speed_class": None, "speed_class_code": 5, "uhs_speed_grade": 0, "video_speed_class": 0,
+                                         "au_size": "4 MB"}), "C? (reserved 5) U none V none AU 4 MB")
+        self.assertEqual(CG.sdstat_text({"speed_class": 10, "speed_class_code": 4, "uhs_speed_grade": 2, "video_speed_class": 7,
+                                         "au_size": "4 MB"}), "C10 U? (reserved 2) V? (reserved 7) AU 4 MB")
+        self.assertEqual(CG.sdstat_text({"speed_class": 10, "speed_class_code": 4, "uhs_speed_grade": 3, "video_speed_class": 30,
+                                         "au_size": "4 MB"}), "C10 U3 V30 AU 4 MB")
+        self.assertEqual(CG.mdt_text({"year": 2023, "month": 6}), "2023/6")
+        for month in (0, 13, 15):
+            self.assertEqual(CG.mdt_text({"year": 2023, "month": month}), "2023/%d (date invalid)" % month)
+        self.assertEqual(CG.mdt_text(None), "?")
+
+    def test_strict_reg_never_shortens_a_damaged_line(self):
+        self.assertEqual(CG.reg_bytes("$12 $34Z $123 $4"), [0x12, 0x34, 0x12])            # the lenient reader, for typed text only
+        self.assertIsNone(CG.strict_reg("$12 $34Z $123 $4"))
+        self.assertIsNone(CG.strict_reg("$12 $34", 4))
+        self.assertEqual(CG.strict_reg("$12 $34", 2), [0x12, 0x34])
+
 
 class AugustOracles(unittest.TestCase):
     """Every card in CARD-STATE.md: the decoders must agree with what the document's table says."""
 
     @classmethod
     def setUpClass(cls):
-        cls.state = CG.parse_card_state(os.path.join(ROOT, "DOCs", "cards", "CARD-STATE.md"))
+        cls.state = CG.parse_card_state(august_doc("CARD-STATE.md"))
         log = os.path.join(HERE, "logs", "census_drawer35_260824.log")
         cls.c1 = {}
         if os.path.isfile(log):
@@ -382,13 +427,14 @@ def dict_with(status, changes):
 
 def census_text(hs_ok=1, hs_err=0, active=1, warnings=0, caps=8, crc_hs="0/0", flush=0, instrument="instrument ok", clock=320000000,
                 trace="auto", traced=1, psn="$00000F14", cmd6="auto", asked=1, distinct="auto", csd_parsed=1, vbr="ok",
-                omit=(), end=True, extra=()):
+                omit=(), end=True, extra=(), stop=(0, 0)):
     """A census transcript of the shape SD_card_census.spin2 prints (extra: lines added before the verdict). trace names the driver's high-speed trace (hs_trace kinds;
     "auto" is verified for a card that switched and declined for one that did not; None prints no trace lines, as a build
     without SD_DBG_HSPEED). cmd6 is the card's own CMD6 status the instrument printed as REG-CMD6-LO / REG-CMD6-HI:
     "supported", "unsupported", "auto" (supported when the card switched) or None for none. distinct is HS-VERIFY-SECTOR's
     distinct_bytes ("auto": 2 for a card that switched, none printed for one that did not). vbr is "ok", "skipped1",
-    "skipped2" or None. omit names line prefixes left out, for the one-fault tests. The machine lines are built from the
+    "skipped2" or None. csd_parsed 0 prints CARD-DRV's unknown form. stop is the STOP line's (status, crc_on_after_stop).
+    omit names line prefixes left out, for the one-fault tests. The machine lines are built from the
     program's own format strings (instrument_line / instrument_parts), so a changed line breaks the fixture."""
     if trace == "auto":
         trace = "verified" if hs_ok else "declined"
@@ -406,7 +452,8 @@ def census_text(hs_ok=1, hs_err=0, active=1, warnings=0, caps=8, crc_hs="0/0", f
             lines.append("  REG-%s: %s" % (name, " ".join("$%02X" % x for x in part)))
     lines += ["  REG-OCR: $C0 $FF $80 $00",
               instrument_line(CENSUS_SOURCE, "REG-CRC7:", 1, 1),
-              instrument_parts(CENSUS_SOURCE, ("CARD-DRV:", " csd_parsed="), 59638 * 2048, 25000000, 100, 128, csd_parsed),
+              (instrument_parts(CENSUS_SOURCE, ("CARD-DRV: sectors=", " csd_parsed=1"), 59638 * 2048, 25000000, 100, 128)
+               if csd_parsed else instrument_line(CENSUS_SOURCE, "CARD-DRV: unknown", 59638 * 2048)),
               "MBR-READ: status=0", "  REG-MBR-P1: $00 $00 $00 $00 $0C $00 $00 $00 $00 $08 $00 $00 $00 $00 $00 $00",
               "  REG-MBR-SIG: $55 $AA"]
     if vbr == "ok":
@@ -425,11 +472,23 @@ def census_text(hs_ok=1, hs_err=0, active=1, warnings=0, caps=8, crc_hs="0/0", f
                          hs_ok, asked, hs_err, active, traced, 43750000, 0, 0, warnings, caps),
         "CATALOG-ROW: instr=census op=probe miso_held=0 cmd0_resp=1 flush_extra=%d crc_std=0/0 crc_hs=%s crc_post=0/0" % (flush, crc_hs),
         "C4: read us  A(512/32K)=900/13_900  B=480/13_800  C=640/11_500"] + list(extra) + [
+        instrument_line(CENSUS_SOURCE, "STOP:", *stop),
         instrument]
     if end:
         lines.append("END_SESSION")
     lines = [l for l in lines if not any(l.strip().startswith(p) for p in omit)]
     return cog(lines)
+
+
+def noinit_census():
+    """The one-shot census of a card that would not initialize, as SD_card_census.spin2 prints it: the probe row, the STOP
+    line and a BROKEN verdict (the census did not run, so it vouches for nothing)."""
+    with open(CENSUS_SOURCE, encoding="utf-8") as handle:
+        reason = re.findall(r'@"(the card did not initialize[^"]*)"', handle.read())
+    if len(reason) != 1:
+        raise AssertionError("the census's did-not-initialize reason is not in its source exactly once")
+    return ["CENSUS-NOINIT: status=-8 probe=stale", instrument_line(CENSUS_SOURCE, "STOP:", 0, 0),
+            "instrument BROKEN: " + reason[0], "END_SESSION"]
 
 
 LOAD_SOURCE = os.path.join(ROOT, "diagnostic-tests", "SD_hs_load_arm.spin2")
@@ -441,7 +500,7 @@ LOAD_PHASE_NAMES = ("single_write", "multi_write", "single_read", "multi_read", 
 def load_text(errors=0, mism=0, skipped=None, instrument="instrument ok", omit=(), end=True, retries=(0, 0, 0), dropped=0,
               clock_dropped=0, reread=(0, 0), known=(0, 0, 0), prefill=(384, 384, 0, 0, 0), active_end=1, back=(25000000, 0),
               closed=(0, 0, 0, 0), phase_skipped=None, written=384, read=768, bytes_compared=393216, multiblock=(4, 4, 6, 6),
-              scratch=None, refused=None, phases=LOAD_PHASE_NAMES, psn="00000F14"):
+              scratch=None, refused=None, phases=LOAD_PHASE_NAMES, psn="00000F14", cmd_crc=1):
     """A load-arm transcript of the shape SD_hs_load_arm.spin2 prints, every machine line built from the program's own format
     string. The keyword arguments are the one-fault knobs: errors/mism per phase, retries (crc_mismatch, read_retry,
     write_retry), dropped (a phase's clock_dropped), clock_dropped (the clock line's), reread (mismatch_sectors, errors),
@@ -460,7 +519,7 @@ def load_text(errors=0, mism=0, skipped=None, instrument="instrument ok", omit=(
         lines.append(instrument_line(LOAD_SOURCE, "HS-LOAD: geometry", 2048, 32, 8192, 16384, 2, 2, 24))
         lines.append(instrument_line(LOAD_SOURCE, "HS-LOAD: prefill", *prefill))
         lines.append("HS-NEGOTIATE: ok=1 err=0 active=1 spi_hz=43750000")
-        lines.append(instrument_line(LOAD_SOURCE, "HS-LOAD: begin", 43750000, 16384, 384, "5EED1234"))
+        lines.append(instrument_line(LOAD_SOURCE, "HS-LOAD: begin", 43750000, 16384, 384, "5EED1234", cmd_crc))
         for i, phase in enumerate(phases):
             if phase_skipped and i == 0:
                 lines.append(instrument_line(LOAD_SOURCE, "HS-LOAD: phase=%s sectors=0", phase, 43750000, 0, phase_skipped))
@@ -522,29 +581,37 @@ def instrument_parts(source, prefixes, *values):
 
 
 def cap_text(claimed=2000000, verified=None, wrap="no", stopped="none", instrument="instrument ok", psn="$000001F4", held=None,
-             total=64, first_fail=-1, proof="lattice-2048", lost=0, gap_mismatch=0, gap_errors=0, gap_skipped=0,
-             expected_match=0, known="pass", stop=0, omit=(), end=True, refused=None):
+             total=None, first_fail=-1, proof="every-modular-wrap", lost=0, gap_mismatch=0, gap_errors=0, gap_skipped=0,
+             expected_match=0, known="pass", stop=0, omit=(), end=True, refused=None, witness=None, errors=None, prefill_errors=(0, 0)):
     """A capacity-check transcript of the shape SD_capacity_check.spin2 prints, every machine line built from the program's own
     format string. verified defaults to claimed - 1, the highest LBA the instrument can print: its last probe is the card's
-    final claimed sector. The keyword arguments are the one-fault knobs (held of total probes, first_fail_lba, proof, probes
-    lost between the two read-backs, gap mismatches and errors, CAP-PREFILL's expected_match, the self-check's known answer,
-    CAP-CLOSED's stop, line prefixes to omit)."""
+    final claimed sector. total defaults to the 64 probes, the 976 lattice points and the 2048 witness sectors a 2000000-sector
+    claim plans. The keyword arguments are the one-fault knobs (held of total points, first_fail_lba, proof, probes lost
+    between the two read-backs, gap mismatches and errors, CAP-PREFILL's expected_match and errors, the self-check's known
+    answer, CAP-CLOSED's stop, CAP-WITNESS's nine values, CAP-ERRORS's eight, line prefixes to omit)."""
     if verified is None:
         verified = claimed - 1
+    if total is None:
+        total = 64 + 976 + 2048
     if held is None:
         held = total
+    if witness is None:
+        witness = (2048, 2048, 2048, 2048, 0, 0, 0, 0, 0)
+    if errors is None:
+        errors = (0, 0, 0, 0, 0, 0, 0, 8)
     lines = ["CLOCK: 320000000", instrument_line(CAPACITY_SOURCE, "CARD: psn=", psn.lstrip("$"))]
     if refused:
         lines.append(instrument_line(CAPACITY_SOURCE, "CARD-REFUSED:", refused))
     lines += [
-        instrument_line(CAPACITY_SOURCE, "CAP-PLAN:", claimed, 0, claimed - claimed // 10, claimed - 1, 64, 16, 2048, 100, 3000, 60, "0000BEEF"),
-        instrument_line(CAPACITY_SOURCE, "CAP-PREFILL:", 164, 164, 164, 164, expected_match, 0, 0, 0),
-        instrument_line(CAPACITY_SOURCE, "CAP-READBACK:", total, held, lost, 3000, gap_mismatch, gap_errors, gap_skipped),
-        instrument_line(CAPACITY_SOURCE, "CAP-LATTICE:", 2048, 100, 100, 0),
-        instrument_line(CAPACITY_SOURCE, "CAP-SUMMARY:", total, total, held, 0, 400, 400, 0),
-        instrument_line(CAPACITY_SOURCE, "CAP-ERRORS:", 0, 0, 0, 0, 0, 0, 0, 8),
+        instrument_line(CAPACITY_SOURCE, "CAP-PLAN:", claimed, 105882, claimed - claimed // 10, claimed - 1, 64, 16, 2048, 976, 8192, 60, "0000BEEF"),
+        instrument_line(CAPACITY_SOURCE, "CAP-PREFILL:", 1040, 1040, 1040, 1040, expected_match, 0, *prefill_errors),
+        instrument_line(CAPACITY_SOURCE, "CAP-READBACK:", 64, 64, lost, 8192, gap_mismatch, gap_errors, gap_skipped),
+        instrument_line(CAPACITY_SOURCE, "CAP-LATTICE:", 2048, 976, 976, 0),
+        instrument_line(CAPACITY_SOURCE, "CAP-SUMMARY:", 64, 64, 64, 0, 400, 400, 0),
+        instrument_line(CAPACITY_SOURCE, "CAP-ERRORS:", *errors),
+        instrument_line(CAPACITY_SOURCE, "CAP-WITNESS:", *witness),
         instrument_line(CAPACITY_SOURCE, "CAPACITY:", claimed, verified, first_fail, held, total, wrap, proof, stopped),
-        instrument_line(CAPACITY_SOURCE, "CAP-SELFCHECK:", total, total, known, 0),
+        instrument_line(CAPACITY_SOURCE, "CAP-SELFCHECK:", 64, 64, known, 105882),
         instrument_line(CAPACITY_SOURCE, "CAP-CLOSED:", stop),
         instrument]
     if end:
@@ -771,10 +838,41 @@ class Classification(unittest.TestCase):
             "no clock line": dict(omit=("HS-LOAD: clock",)),
             "no summary": dict(omit=("HS-LOAD: summary",)),
             "no multiblock line": dict(omit=("HS-LOAD: multiblock",)),
+            "a known answer not written": dict(known=(-7, 0, -1)),
+            "a known answer not read back": dict(known=(0, -7, -1)),
+            "a known answer written badly, mismatch 0": dict(known=(-7, 0, 0)),
+            "a known answer compared nothing": dict(known=(0, 0, -1)),
+            "no begin line": dict(omit=("HS-LOAD: begin",)),
         }
         for what, kw in faults.items():
             cls, why = self.cls(**kw)
             self.assertEqual(cls, "unclassified", (what, why))
+
+    def test_a_field_missing_from_a_load_line_is_never_read_as_zero(self):
+        # each field the verdict reads, dropped alone from its line (or damaged), leaves the card unclassified
+        clean = load_text()
+        cases = []
+        for key in ("sectors", "errors", "first_err", "mismatch_sectors", "hz"):
+            cases.append(("phase " + key, re.sub(r"(HS-LOAD: phase=single_read[^\n]*?) %s=[^ \n]+" % key, r"\1", clean)))
+        for key in ("mismatch_sectors", "mismatch_bytes"):
+            cases.append(("summary " + key, re.sub(r"(HS-LOAD: summary[^\n]*?) %s=[^ \n]+" % key, r"\1", clean)))
+        for key in ("crc_mismatch", "read_retry", "write_retry"):
+            cases.append(("retries " + key, re.sub(r"(HS-LOAD: retries[^\n]*?) %s=[^ \n]+" % key, r"\1", clean)))
+        cases.append(("begin cmd_crc", clean.replace(" cmd_crc=1", "")))
+        cases.append(("a damaged phase errors", clean.replace("phase=multi_read sectors=64 errors=0", "phase=multi_read sectors=64 errors=0x")))
+        cases.append(("a phase that moved nothing", clean.replace("phase=multi_read sectors=64", "phase=multi_read sectors=0")))
+        for what, text in cases:
+            self.assertNotEqual(text, clean, what)
+            cls, why = CG.classify_hs(self.parse(census_text()), self.parse(text), None)
+            self.assertEqual(cls, "unclassified", (what, why))
+
+    def test_the_known_answer_is_the_instruments_own_line(self):
+        # the arm prints mismatch_bytes=-1 when a transfer failed and nothing was compared
+        with open(LOAD_SOURCE, encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertIn("bad := -1", text)
+        self.assertEqual(instrument_line(LOAD_SOURCE, "HS-LOAD: known_answer", -7, 0, -1),
+                         "HS-LOAD: known_answer write=-7 read=0 mismatch_bytes=-1")
 
     def test_each_misbehaviour_the_card_shows_is_switches_but_misbehaves(self):
         faults = {
@@ -805,6 +903,23 @@ class Classification(unittest.TestCase):
         self.assertEqual(cls, "unclassified")
         self.assertIn("distinct", why)
         self.assertEqual(CG.classify_hs(self.parse(census_text(distinct=0)), self.parse(load_text()), None)[0], "unclassified")
+        # an absent HS-VERIFY-SECTOR line is not a pass: unclassified, and the HS cell says unverified, never yes
+        absent = self.parse(census_text(distinct=None))
+        cls, why = CG.classify_hs(absent, self.parse(load_text()), None)
+        self.assertEqual(cls, "unclassified")
+        self.assertIn("no HS-VERIFY-SECTOR", why)
+        self.assertEqual(CG.hs_vocab(absent), "unverified")
+        self.assertEqual(CG.hs_vocab(self.parse(census_text(distinct=1))), "unverified")
+        # hs_ok=1 with an error code is a contradiction, not a pass
+        self.assertEqual(CG.classify_hs(self.parse(census_text(hs_err=-7)), self.parse(load_text()), None)[0], "unclassified")
+
+    def test_the_hs_cell_prints_the_code_the_census_gave(self):
+        self.assertEqual(CG.hs_cell("err-5"), "**err-5**")
+        self.assertEqual(CG.hs_cell("err3"), "**err3**")
+        self.assertEqual(CG.hs_cell("yes"), "**yes**")
+        self.assertEqual(CG.hs_cell("stage4"), "**stage4**")
+        self.assertEqual(CG.hs_cell("unverified"), "unverified")
+        self.assertEqual(CG.hs_cell(None), "?")
 
 
 class CheckStep(unittest.TestCase):
@@ -874,6 +989,11 @@ class CheckStep(unittest.TestCase):
     def test_load_arm_failure_is_a_canary(self):
         out = "\n".join(self.check("5", "00000F14", load_text(errors=1, mism=3)))
         self.assertIn("switches but misbehaves", out)
+        # a failing phase beside a damaged field of another is named, never a crash and never a 0
+        damaged = load_text(mism=3).replace("phase=single_write sectors=64 errors=0", "phase=single_write sectors=64 errors=0x")
+        out = "\n".join(self.check("5", "00000F14", damaged))
+        self.assertIn("load arm phase multi_write: errors=0 first_err=0 mismatch_sectors=3 (switches but misbehaves)", out)
+        self.assertNotIn("phase single_write: errors=0 ", out)
         verify = "\n".join(self.check("5", "00000F14", load_text(skipped="switched=1 err=-7 spi_hz=25000000")))
         self.assertIn("high-speed verify failed in the load arm", verify)
         self.assertEqual(self.check("5", "00000F14", load_text()), [])
@@ -922,7 +1042,11 @@ class CheckStep(unittest.TestCase):
             "VBR skipped, start 0": (census_text(vbr="skipped2"), "reason=2"),
             "VBR read failed": (census_text().replace("VBR-READ: lba=2048 status=0", "VBR-READ: lba=2048 status=-7"), "boot record read failed"),
             "hs_ok and hs_active differ": (census_text(active=0), "hs_ok=1 but hs_active=0"),
-            "NOINIT": (cog(["CENSUS-NOINIT: status=-8 probe=stale", "instrument ok", "END_SESSION"]), "could not initialize"),
+            "hs_ok=1 with no verify sector": (census_text(distinct=None), "no HS-VERIFY-SECTOR line"),
+            "stop() failed": (census_text(stop=(-20, 0)), "handed the card back badly: status -20"),
+            "stop() left CRC on": (census_text(stop=(0, 1)), "command CRC checking still on 1"),
+            "no STOP line": (census_text(omit=("STOP:",)), "no STOP line"),
+            "NOINIT": (cog(noinit_census()), "could not initialize"),
         })
         for what, (text, phrase) in faults.items():
             out = self.check("4", "00000F14", text)
@@ -941,32 +1065,74 @@ class CheckStep(unittest.TestCase):
         self.assertIn("error limit", stopped)
         self.assertIn("lower bound", stopped)
 
-    def test_capacity_says_what_wrap_no_does_not_exclude(self):
+    def test_capacity_says_what_the_proof_excludes(self):
+        # the NOTE is read from the proof field: the full proof says every modular wrap is excluded, and what is not claimed
         notes = [l for l in self.check("6b", "000001F4", cap_text()) if l.startswith("NOTE")]
         self.assertEqual(len(notes), 1)
-        self.assertIn("no power-of-two wrap was found", notes[0])
-        self.assertIn("non_pow2_wrap=not-tested", notes[0])
+        self.assertIn("every wrap of the form LBA -> LBA mod N, for every N from 1 to claimed-1, is excluded", notes[0])
+        self.assertNotIn("power-of-two", notes[0])
+        # a lattice-only proof says exactly what it leaves out, and is never called verified
+        out = self.check("6b", "000001F4", cap_text(proof="lattice-2048"))
+        note = [l for l in out if l.startswith("NOTE")][0]
+        self.assertIn("N / gcd(N, 2048)", note)
+        self.assertTrue(any(l.startswith("CANARY") and "capacity UNPROVEN: proof=lattice-2048" in l for l in out), out)
+        # and the published texts read the field too
+        self.assertIn("only a wrap at a power-of-two size", CG.capacity_proof_text({"proof": "pow2-only"}))
+        cap = CG.parse_log(self.write("lat.log", cap_text(proof="lattice-2048")))["capacity"]
+        row = CG.decoded_row({"name": "x", "psn": "000001F4", "capacity": cap,
+                              "decoded": {"csd": None, "scr": None, "ocr": None, "sdstat": None}})
+        self.assertIn("capacity UNPROVEN (proof=lattice-2048)", row)
 
     def test_the_capacity_fixture_is_the_instruments_own_line(self):
-        self.assertEqual(instrument_line(CAPACITY_SOURCE, "CAPACITY:", 2000000, 1999999, -1, 64, 64, "no", "lattice-2048", "none"),
-                         "CAPACITY: claimed=2000000 verified-to=1999999 first_fail_lba=-1 held=64 of 64 wrap=no "
-                         "proof=lattice-2048 stopped=none")
+        self.assertEqual(instrument_line(CAPACITY_SOURCE, "CAPACITY:", 2000000, 1999999, -1, 3088, 3088, "no", "every-modular-wrap", "none"),
+                         "CAPACITY: claimed=2000000 verified-to=1999999 first_fail_lba=-1 held=3088 of 3088 wrap=no "
+                         "proof=every-modular-wrap stopped=none")
+        self.assertEqual(instrument_line(CAPACITY_SOURCE, "CAP-WITNESS:", 2048, 2048, 2048, 2048, 0, 0, 0, 0, 0),
+                         "CAP-WITNESS: sectors=2048 written=2048 read=2048 held=2048 mismatched=0 left_over=0 aliases=0 "
+                         "write_errors=0 read_errors=0")
         # the generator's reader and the instrument's writer agree on every field name
         f = CG.parse_log(self.write("c.log", cap_text()))
-        self.assertEqual(f["capacity"], {"claimed": 2000000, "verified_to": 1999999, "wrap": "no", "non_pow2_wrap": None,
-                                         "stopped": "none", "held": 64, "total": 64, "first_fail_lba": -1, "proof": "lattice-2048"})
+        self.assertEqual(f["capacity"], {"claimed": 2000000, "verified_to": 1999999, "wrap": "no", "stopped": "none",
+                                         "held": 3088, "total": 3088, "first_fail_lba": -1, "proof": "every-modular-wrap"})
+        self.assertEqual(f["cap_witness"]["held"], 2048)
         self.assertEqual(f["cap_readback"]["lost_between"], 0)
         self.assertEqual(f["cap_selfcheck"]["known_answer"], "pass")
         self.assertEqual(f["cap_closed"], {"stop": 0})
+
+    def test_the_capacity_proof_words_are_the_instruments_own(self):
+        with open(CAPACITY_SOURCE, encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertIn('@"%s"' % CG.CAPACITY_FULL_PROOF, text)
+        self.assertIn('@"lattice-%d"', text)
+        self.assertIn('@"pow2-only"', text)
+
+    def test_the_capacity_claim_is_held_to_the_census(self):
+        census = self.write("census.log", census_text())
+        ok = self.check("6b", "000001F4", cap_text(claimed=59638 * 2048), census=census)
+        self.assertEqual([l for l in ok if l.startswith("CANARY")], [])
+        out = self.check("6b", "000001F4", cap_text(claimed=2000000), census=census)
+        self.assertTrue(any("differs from the census's driver sector count" in l for l in out), out)
+        unknown = self.write("census_u.log", census_text(csd_parsed=0).replace("CARD-DRV: unknown sectors=122138624", "CARD-DRV: unknown sectors=x"))
+        out = self.check("6b", "000001F4", cap_text(claimed=59638 * 2048), census=unknown)
+        self.assertTrue(any("gives no driver sector count" in l for l in out), out)
 
     def test_every_capacity_fault_alone_is_a_canary(self):
         faults = {
             "wrap yes": (dict(wrap="yes"), "fake capacity"),
             "wrap unknown": (dict(wrap="unknown"), "neither yes nor no"),
-            "held below total": (dict(held=60), "only 60 of 64 probes held"),
+            "held below total": (dict(held=3000), "only 3000 of 3088 points held"),
             "first_fail_lba present": (dict(first_fail=1234), "first_fail_lba=1234"),
             "proof pow2-only": (dict(proof="pow2-only"), "capacity UNPROVEN"),
+            "proof lattice only": (dict(proof="lattice-2048"), "capacity UNPROVEN: proof=lattice-2048"),
             "proof absent kind": (dict(proof="nothing"), "proof=nothing"),
+            "no CAP-WITNESS": (dict(omit=("CAP-WITNESS",)), "no CAP-WITNESS"),
+            "witness not whole": (dict(witness=(2048, 2048, 2048, 2040, 8, 0, 8, 0, 0)), "CAP-WITNESS held=2040 of sectors=2048"),
+            "witness read error": (dict(witness=(2048, 2048, 2048, 2048, 0, 0, 0, 0, 1)), "CAP-WITNESS read_errors=1"),
+            "witness alias": (dict(witness=(2048, 2048, 2048, 2048, 0, 0, 3, 0, 0)), "CAP-WITNESS aliases=3"),
+            "a CAP-ERRORS count": (dict(errors=(0, 2, 0, 0, 0, 0, 0, 8)), "CAP-ERRORS read=2"),
+            "no CAP-ERRORS": (dict(omit=("CAP-ERRORS",)), "no CAP-ERRORS"),
+            "prefill write errors": (dict(prefill_errors=(1, 0)), "CAP-PREFILL write_errors=1"),
+            "no CAP-CLOSED": (dict(omit=("CAP-CLOSED",)), "no CAP-CLOSED"),
             "lost between read-backs": (dict(lost=2), "lost_between"),
             "gap mismatch": (dict(gap_mismatch=1), "gap_mismatch_sectors=1"),
             "gap errors": (dict(gap_errors=3), "gap_errors=3"),
@@ -986,6 +1152,14 @@ class CheckStep(unittest.TestCase):
         # a malformed CAPACITY line is not a pass
         bad = cap_text().replace("claimed=2000000", "claimed=2000x")
         self.assertTrue(any("malformed" in l or "no CAPACITY" in l for l in self.check("6b", "000001F4", bad)))
+        # a damaged value is unknown, never 0: each one alone is a canary
+        for field, phrase in (("lost_between=0", "CAP-READBACK lost_between is absent"),
+                              ("gap_errors=0", "CAP-READBACK gap_errors is absent"),
+                              ("expected_match=0", "CAP-PREFILL expected_match=absent"),
+                              ("stop=0", "no CAP-CLOSED line with stop")):
+            damaged = cap_text().replace(field, field.replace("=0", "=1x"), 1)
+            out = self.check("6b", "000001F4", damaged)
+            self.assertTrue(any(l.startswith("CANARY") and phrase in l for l in out), (field, out))
         # and the one clean transcript has none, the pow2 NOTE aside
         self.assertEqual([l for l in self.check("6b", "000001F4", cap_text()) if l.startswith("CANARY")], [])
 
@@ -1004,28 +1178,48 @@ class CheckStep(unittest.TestCase):
     CRC_AND_OTHER = ["* Test #4: " + REG_CRC_TITLE, "   -> FAIL", "* Test #9: Something else", "   -> FAIL",
                      "* 40 Tests - Pass: 38, Fail: 2"]
 
+    def dummy_cold(self, psn="000001F4", warnings="$04"):
+        return self.write("cold_%s_%s.log" % (psn, warnings.strip("$")), identify_text(psn, warnings=warnings))
+
     def test_dummy_crc_failures_are_premise_invalid_not_canaries(self):
-        out = self.check("3b", "000001F4", cog(self.CRC_ONLY), run_exit=5)
+        cold = self.dummy_cold()
+        out = self.check("3b", "000001F4", cog(self.CRC_ONLY), run_exit=5, cold=cold)
         self.assertEqual([l.split(":")[0] for l in out], ["PREMISE-INVALID"], out)
         # the CRC suite classifies the card's data-CRC kind itself: nothing in it is set aside
-        crc_suite = self.check("3a", "000001F4", cog(self.CRC_ONLY), run_exit=5)
+        crc_suite = self.check("3a", "000001F4", cog(self.CRC_ONLY), run_exit=5, cold=cold)
         self.assertEqual([l.split(":")[0] for l in crc_suite], ["CANARY"], crc_suite)
         # only a test on the named list is premise-invalid; any other failure still is a canary
-        mixed = self.check("3b", "000001F4", cog(self.CRC_AND_OTHER), run_exit=5)
+        mixed = self.check("3b", "000001F4", cog(self.CRC_AND_OTHER), run_exit=5, cold=cold)
         self.assertTrue(any(l.startswith("PREMISE-INVALID") and "#4" in l for l in mixed), mixed)
         self.assertTrue(any(l.startswith("CANARY") and "#9" in l for l in mixed), mixed)
         self.assertFalse(any(l.startswith("CANARY") and "#4" in l for l in mixed), mixed)
         # a title that only says "CRC" is not on the list, in this suite or another
         for step in ("3b", "3e", "6"):
             other = self.check(step, "000001F4", cog(["* Test #4: CRC match count increases by one after a raw sector read",
-                                                      "   -> FAIL", "* 1 Tests - Pass: 0, Fail: 1"]), run_exit=5)
+                                                      "   -> FAIL", "* 1 Tests - Pass: 0, Fail: 1"]), run_exit=5, cold=cold)
             self.assertEqual([l.split(":")[0] for l in other], ["CANARY"], (step, other))
         # a listed title in a suite it does not belong to is not set aside either
-        wrong = self.check("3c", "000001F4", cog(self.CRC_ONLY), run_exit=5)
+        wrong = self.check("3c", "000001F4", cog(self.CRC_ONLY), run_exit=5, cold=cold)
         self.assertEqual([l.split(":")[0] for l in wrong], ["CANARY"], wrong)
         # a card with a real CRC gets no such excuse
-        real = self.check("3b", "00000F14", cog(self.CRC_ONLY), run_exit=5)
+        real = self.check("3b", "00000F14", cog(self.CRC_ONLY), run_exit=5, cold=self.dummy_cold("00000F14", "$00"))
         self.assertEqual([l.split(":")[0] for l in real], ["CANARY"])
+
+    def test_the_dummy_crc_excuse_needs_the_flag_and_the_cold_identify_together(self):
+        # the warnings bit alone is the driver's own verdict: a driver that set it wrongly would excuse exactly the tests that
+        # show it. Without the flag the failure stays a CANARY, and the disagreement is named.
+        alone = self.check("3b", "00000F14", cog(self.CRC_ONLY), run_exit=5, cold=self.dummy_cold("00000F14", "$04"))
+        self.assertFalse(any(l.startswith("PREMISE-INVALID") for l in alone), alone)
+        self.assertTrue(any(l.startswith("CANARY") and "#4" in l for l in alone), alone)
+        self.assertTrue(any(l.startswith("CANARY") and "no dummy_crc flag" in l for l in alone), alone)
+        # the flag over a cold identify whose bit is clear: the card sent a real CRC, the premise held, nothing is excused
+        clear = self.check("3b", "000001F4", cog(self.CRC_ONLY), run_exit=5, cold=self.dummy_cold("000001F4", "$00"))
+        self.assertFalse(any(l.startswith("PREMISE-INVALID") for l in clear), clear)
+        self.assertTrue(any(l.startswith("CANARY") and "CW_NO_DATA_CRC clear" in l for l in clear), clear)
+        # the flag with no cold identify at all: nothing shows the card sent a dummy CRC this seating
+        none = self.check("3b", "000001F4", cog(self.CRC_ONLY), run_exit=5)
+        self.assertFalse(any(l.startswith("PREMISE-INVALID") for l in none), none)
+        self.assertTrue(any(l.startswith("CANARY") and "#4" in l for l in none), none)
 
     def test_the_set_aside_titles_are_the_suites_own(self):
         for step, source in CG.DATA_CRC_SUITE_SOURCES.items():
@@ -1037,7 +1231,7 @@ class CheckStep(unittest.TestCase):
     def test_a_set_aside_failure_still_leaves_every_other_marker_a_canary(self):
         # exit 5 with the one set-aside failure and a SETUP FAILED line: the set-aside test explains its own lines only
         text = self.CRC_ONLY[:2] + ["SETUP FAILED: card gone"] + self.CRC_ONLY[2:]
-        out = self.check("3b", "000001F4", cog(text), run_exit=5)
+        out = self.check("3b", "000001F4", cog(text), run_exit=5, cold=self.dummy_cold())
         self.assertTrue(any(l.startswith("PREMISE-INVALID") for l in out), out)
         self.assertTrue(any(l.startswith("CANARY") and "SETUP FAILED" in l for l in out), out)
 
@@ -1062,6 +1256,87 @@ class CheckStep(unittest.TestCase):
         out = self.check("3a", "00000F14", cog(["* Test #1: x", "   -> NOT RUN: unknown card", "* 1 Tests - Pass: 0, Fail: 0"]))
         self.assertEqual([l.split(":")[0] for l in out], ["NOTE"])
 
+    def test_a_line_printed_twice_with_two_values_or_damaged_is_a_canary_and_unfit(self):
+        base = census_text()
+        prefix = "[2026-11-20T10:00:00.000] Cog0  "
+        cases = {
+            "a second CLOCK": (base.replace("CLOCK: 320000000\n", "CLOCK: 320000000\n" + prefix + "CLOCK: 300000000\n", 1), "two different CLOCK lines"),
+            "a second capability row": (base + [l for l in base.splitlines() if "op=capability" in l][0].replace("caps=8", "caps=10") + "\n",
+                                        "two different capability row lines"),
+            "a second STOP": (base.replace("instrument ok", "STOP: status=-1 crc_on_after_stop=0\ninstrument ok"), "two different STOP lines"),
+            "a second REG-CSD": (base.replace("  REG-OCR:", "  REG-CSD: " + CLOUDISK["CSD"] + "\n" + prefix + "  REG-OCR:"), "two different REG-CSD lines"),
+            "a damaged REG-SCR token": (base.replace(VIOLET["SCR"], VIOLET["SCR"].replace("$C5", "$C5Z")), "REG-SCR line is damaged"),
+            "a short REG-OCR": (base.replace("REG-OCR: $C0 $FF $80 $00", "REG-OCR: $C0 $FF $80"), "REG-OCR line is damaged"),
+        }
+        for what, (text, phrase) in cases.items():
+            self.assertNotEqual(text, base, what)
+            out = self.check("4", "00000F14", text)
+            self.assertTrue(any(l.startswith("CANARY") and phrase in l for l in out), (what, out))
+            unfit = CG.transcript_unfit(CG.parse_log(self.write("u.log", text)), "00000F14", kind="census")
+            self.assertTrue(unfit and (phrase.split(" line")[0] in unfit), (what, unfit))
+        # the same line printed twice, word for word, says nothing new
+        twice = base.replace("instrument ok", "STOP: status=0 crc_on_after_stop=0\ninstrument ok")
+        self.assertIsNone(CG.transcript_unfit(CG.parse_log(self.write("t.log", twice)), "00000F14", kind="census"))
+        # a damaged register is not read at all, never shortened
+        f = CG.parse_log(self.write("d.log", cases["a damaged REG-SCR token"][0]))
+        self.assertNotIn("SCR", f["regs"])
+
+    def test_an_identify_whose_card_line_and_l1_name_two_cards_is_a_canary_and_unfit(self):
+        text = identify_text().replace("psn=$00000F14", "psn=$00000F15")
+        out = self.check("1", "00000F14", text)
+        self.assertTrue(any(l.startswith("CANARY") and "name two cards" in l for l in out), out)
+        f = CG.parse_log(self.write("c.log", text))
+        self.assertIn("is 00000F15", CG.transcript_unfit(f, "00000F14", kind="cold"))
+        self.assertIn("its L1 PSN is 00000F14", CG.transcript_unfit(f, "00000F15", kind="cold"))     # neither card's evidence
+
+    # The three counterfeits the table holds by their stored 16 bytes (CID byte 15 $00: no CRC-7 and an end bit of 0)
+    STORED_CRC_CIDS = {"000001F4": "$05 $00 $0C $61 $73 $64 $66 $67 $22 $00 $00 $01 $F4 $01 $9C $00",
+                       "00001680": "$05 $00 $0C $61 $73 $64 $66 $67 $22 $00 $00 $16 $80 $01 $9B $00",
+                       "00019B39": "$05 $00 $0C $61 $73 $64 $66 $67 $22 $00 $01 $9B $39 $01 $9B $00"}
+
+    def test_a_stored_crc_cid_the_table_permits_is_not_a_crc7_canary_and_any_other_is(self):
+        crc_canary = "a register's own CRC7 does not match"
+        for psn, cid in self.STORED_CRC_CIDS.items():
+            raw = CG.reg_bytes(cid)
+            self.assertFalse(CG.decode_cid(raw)["crc7_ok"], psn)
+            self.assertIsNotNone(CG.stored_cid_row(raw, CG.CARDS_TABLE_PATH), psn)            # the table's own row
+            out = self.check("1", psn, identify_text(psn, cid=cid, warnings="$04"))
+            self.assertIn("REG-CRC7: cid=0", open(os.path.join(self.tmp, "step1.log")).read(), psn)
+            self.assertFalse(any(crc_canary in l for l in out), (psn, out))
+            # one byte changed: no row holds those 16 bytes, so the failed CRC-7 is a canary again
+            changed = cid.replace("$01 $9C $00", "$01 $9D $00") if psn == "000001F4" else cid.replace("$67 $22", "$67 $23")
+            self.assertNotEqual(changed, cid)
+            self.assertIsNone(CG.stored_cid_row(CG.reg_bytes(changed), CG.CARDS_TABLE_PATH), psn)
+            out = self.check("1", psn, identify_text(psn, cid=changed, warnings="$04"))
+            self.assertTrue(any(crc_canary in l for l in out), (psn, out))
+        # the counterfeit flag alone clears nothing: a flagged card whose CID fails its CRC-7 and is no table row is a canary
+        self.assertTrue(self.expect["cards"]["000001F4"]["flags"]["counterfeit"])
+        bad = self.STORED_CRC_CIDS["000001F4"][:-3] + "$01"
+        out = self.check("1", "000001F4", identify_text("000001F4", cid=bad, warnings="$04"))
+        self.assertTrue(any(crc_canary in l for l in out), out)
+
+    def test_the_identifys_date_and_crc_verdicts_are_read(self):
+        bad_date = identify_text().replace("mdt_ok=1", "mdt_ok=0")
+        self.assertTrue(any("mdt_ok=0" in l for l in self.check("1", "00000F14", bad_date)))
+        disagree = identify_text().replace("cid_crc7=1", "cid_crc7=0")
+        self.assertTrue(any("cid_crc7=0 and the desk's CRC-7" in l for l in self.check("1", "00000F14", disagree)))
+        self.assertEqual(self.check("1", "00000F14", identify_text()), [])
+
+    def test_a_clock_is_read_only_from_the_lines_that_state_one(self):
+        f = CG.parse_log(self.write("k.log", cog(["SOMETHING: clkfreq=200000000", "instrument ok"])))
+        self.assertNotIn("clock_hz", f)
+        f = CG.parse_log(self.write("s.log", cog(["* CLOCK: clkfreq=270000000 RT_CLKFREQ=270000000 default_hp=6 default_hz=22500000 hs_hz=45000000"])))
+        self.assertEqual(f["clock_hz"], 270000000)
+
+    def test_the_d1_class_is_read_from_what_the_counters_mean(self):
+        for crc_hs, cls in (("2/3", "pending D1"), ("1/1", "pending D1"), ("4/9", "pending D1"), ("0/0", "switches but misbehaves"),
+                            ("0/2", "switches but misbehaves"), ("3/0", "switches but misbehaves"), ("x/3", "switches but misbehaves")):
+            c = CG.parse_log(self.write("d1.log", census_text(hs_ok=0, hs_err=-7, active=0, crc_hs=crc_hs, trace="verify_failed")))
+            self.assertEqual(CG.classify_hs(c, None, None)[0], cls, crc_hs)
+            exempt = not any("crc_hs=" in l for l in self.check("4", "00000F14", census_text(hs_ok=0, hs_err=-7, active=0,
+                                                                                                crc_hs=crc_hs, trace="verify_failed")))
+            self.assertEqual(exempt, cls == "pending D1" or crc_hs == "0/0", crc_hs)
+
     def test_format_must_report_success(self):
         self.assertEqual(self.check("2", "00000F14", cog(["FORMAT SUCCESSFUL"])), [])
         self.assertIn("FORMAT SUCCESSFUL", "\n".join(self.check("rf1", "00000F14", cog(["FORMAT FAILED"]))))
@@ -1070,9 +1345,8 @@ class CheckStep(unittest.TestCase):
 class ExpectTable(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.built = EB.build(os.path.join(ROOT, "DOCs", "cards", "CARD-STATE.md"),
-                             os.path.join(ROOT, "DOCs", "cards", "CARD-STATE-NOTES.md"),
-                             os.path.join(ROOT, "DOCs", "cards", "COUNTERFEIT-CARDS.md"), os.path.join(ROOT, "DOCs", "cards"))
+        cls.built = EB.build(august_doc("CARD-STATE.md"), august_doc("CARD-STATE-NOTES.md"),
+                             august_doc("COUNTERFEIT-CARDS.md"), os.path.join(ROOT, "DOCs", "cards"))
 
     def flagged(self, flag):
         return {p for p, c in self.built["cards"].items() if c["flags"][flag]}
@@ -1130,17 +1404,26 @@ class Generate(unittest.TestCase):
         self.cards = os.path.join(self.tmp, "cards")
         os.makedirs(self.cards)
         for name in ("CARD-STATE.md", "CARD-STATE-NOTES.md"):
-            shutil.copy(os.path.join(ROOT, "DOCs", "cards", name), os.path.join(self.cards, name))
+            shutil.copy(august_doc(name), os.path.join(self.cards, name))
         self.expect = os.path.join(HERE, "catalog_expect.json")
         self.folder = self.seat("00000F14", {"1": ("01-identify-cold.log", identify_text()), "4": ("04-census.log", census_text()),
                                              "5": ("05-hs_load.log", load_text())})
         with open(os.path.join(self.folder, "CANARY"), "w") as handle:
             handle.write("CANARY: 00000F14 step 3b: FAIL in test(s) #4 x\n")
 
+    BUILD_TXT = ("psn={psn}\nstart_utc=t\npnut_ts=v1.55.12\nsource_sha=abc\nclean\ndirty_files=\nmd5_table_source_sha=abc\n"
+                 "flags: no_cmd6=0 counterfeit=0 dummy_crc=0 conditional=0\nmode=full\npnut-term-ts: x\ndirty_tools=\n"
+                 "catalog_expect_path=tools/catalog_expect.json\ncatalog_cards_dir=DOCs/cards\n")
+
     def seat(self, psn, logs, status="ran", exit_code="0", rows=None):
-        """A seating folder: the transcripts given as {step: (file name, text)} and a steps.tsv naming them as the runner does."""
+        """A seating folder: the transcripts given as {step: (file name, text)}, a steps.tsv naming them, and the empty
+        CANARY file and clean build.txt the runner writes before the first step."""
         folder = os.path.join(self.catalog, psn)
         os.makedirs(folder, exist_ok=True)
+        if not os.path.isfile(os.path.join(folder, "CANARY")):
+            open(os.path.join(folder, "CANARY"), "w").close()
+        with open(os.path.join(folder, "build.txt"), "w") as handle:
+            handle.write(self.BUILD_TXT.format(psn=psn))
         tsv = ["step\tname\tstatus\trun_test_exit\tseconds\tclock_hz\tlog\tstart_utc\tnote"]
         for step, (name, text) in logs.items():
             with open(os.path.join(folder, name), "w") as handle:
@@ -1408,7 +1691,7 @@ class Generate(unittest.TestCase):
             "a truncated line": ("4", new_card_census(instrument="instrument ok\nCENSUS-TRUNCATED: x"), "TRUNCATED"),
             "no END_SESSION": ("4", new_card_census(end=False), "END_SESSION"),
             "a hang": ("4", new_card_census(end=False) + "[SYSTEM] Timeout expired\n", "hung"),
-            "a NOINIT census": ("4", cog(["CENSUS-NOINIT: status=-8 probe=stale", "instrument ok", "END_SESSION"]), "NOINIT"),
+            "a NOINIT census": ("4", cog(noinit_census()), "NOINIT"),
             "a cold identify with another CID": ("1", identify_text(NEW_PSN, cid=cid_with_psn(NEW_PSN, IDENTIFY_OTHER_CID)), "differ"),
         }
         for what, (step, text, phrase) in faults.items():
@@ -1424,13 +1707,13 @@ class Generate(unittest.TestCase):
                 self.assertEqual(card["state"], "census", what)          # a bad cold log does not unmake a good census
 
     def test_a_failed_census_is_named_in_the_notes_and_not_dropped(self):
-        card = self.census_state(logs={"4": ("04-census.log", cog(["CENSUS-NOINIT: status=-8 probe=stale", "instrument ok", "END_SESSION"]))})
+        card = self.census_state(logs={"4": ("04-census.log", cog(noinit_census()))})
         self.assertEqual(card["state"], "census failed: NOINIT")
         notes = self.generated("CARD-STATE-NOTES.generated.md")
         self.assertTrue(any(l.startswith("| `$00000F99`") and "census failed: NOINIT" in l for l in notes.splitlines()), notes)
         # an August card whose new census failed is not described as having no new transcript
         shutil.rmtree(os.path.join(self.catalog, NEW_PSN))
-        self.seat("300ED3B0", {"4": ("04-census.log", cog(["CENSUS-NOINIT: status=-8 probe=stale", "instrument ok", "END_SESSION"]))})
+        self.seat("300ED3B0", {"4": ("04-census.log", cog(noinit_census()))})
         self.assertEqual(self.run_gen(), 0)
         line = [l for l in self.generated("CARD-STATE-NOTES.generated.md").splitlines() if l.startswith("| `$300ED3B0`")][0]
         self.assertIn("census failed: NOINIT", line)
@@ -1440,17 +1723,299 @@ class Generate(unittest.TestCase):
         with open(os.path.join(self.cards, "CARD-STATE-NOTES.md"), "a") as handle:
             handle.write("| `$00000F14` | `$12_ASTC_2.0` | 2023/6 | A hand-kept status that is not 'Owes a census row'. |\n")
         self.assertEqual(self.run_gen(), 0)
-        self.assertNotIn("| `$00000F14` |", self.generated("CARD-STATE-NOTES.generated.md"))
+        notes = self.generated("CARD-STATE-NOTES.generated.md")
+        self.assertNotIn("| `$00000F14` |", notes)
+        # ... from the table, and never silently: it is listed as superseded, and carried on by the next run
+        self.assertIn("- `$00000F14` (superseded by its regenerated row): `$12_ASTC_2.0` · 2023/6 · A hand-kept status", notes)
+        shutil.copy(os.path.join(self.catalog, "_generated", "CARD-STATE-NOTES.generated.md"), os.path.join(self.cards, "CARD-STATE-NOTES.md"))
+        self.assertEqual(self.run_gen(), 0)
+        self.assertEqual(self.generated("CARD-STATE-NOTES.generated.md").count("- `$00000F14` (superseded by its regenerated row)"), 1)
+
+    def state_cells(self, psn="00000F14"):
+        row = [l for l in self.generated("CARD-STATE.generated.md").split("## Every card")[1].splitlines()
+               if l.startswith("| ") and "`$%s`" % psn in l][0]
+        return [c.strip() for c in row.strip().strip("|").split("|")]
+
+    def test_the_state_row_says_every_cell(self):
+        self.assertEqual(self.run_gen(), 0)
+        self.assertEqual(self.state_cells(), ["Gigastone \"Camera Plus\" 64GB SDXC", "`$12_ASTC_2.0`", "`$00000F14`", "2023/6", "**yes**",
+                                              "0", "0", "0/0", "$00/$08", "0/0", "0/0", "holds", "clean", "-"])
+        header = [l for l in self.generated("CARD-STATE.generated.md").splitlines() if l.startswith("| Card | Silicon key")][0]
+        self.assertTrue(header.rstrip().endswith("| class | load | capacity |"), header)
+
+    def test_the_load_cell_tells_not_run_from_not_proven(self):
+        # a clean load arm
+        self.assertEqual(self.run_gen(), 0)
+        self.assertEqual(self.state_cells()[12], "clean")
+        # a load arm that ran and is not proven is not "did not run"
+        self.seat("00000F14", {"1": ("01-identify-cold.log", identify_text()), "4": ("04-census.log", census_text()),
+                               "5": ("05-hs_load.log", load_text(omit=("HS-LOAD: retries",)))})
+        self.assertEqual(self.run_gen(), 0)
+        self.assertEqual(self.state_cells()[12], "unproven")
+        # a step 5 whose transcript could not be used
+        self.seat("00000F14", {"1": ("01-identify-cold.log", identify_text()), "4": ("04-census.log", census_text()),
+                               "5": ("05-hs_load.log", load_text(end=False))})
+        self.assertEqual(self.run_gen(), 0)
+        self.assertEqual(self.state_cells()[12], "unusable")
+        # no step 5 at all
+        self.seat("00000F14", {"1": ("01-identify-cold.log", identify_text()), "4": ("04-census.log", census_text())})
+        self.assertEqual(self.run_gen(), 0)
+        self.assertEqual(self.state_cells()[12], "-")
+        # a load verdict behind a census that did not verify high speed is not the card's
+        self.seat("00000F14", {"1": ("01-identify-cold.log", identify_text()), "4": ("04-census.log", census_text(distinct=None)),
+                               "5": ("05-hs_load.log", load_text())})
+        self.assertEqual(self.run_gen(), 0)
+        self.assertEqual(self.state_cells()[4], "unverified")
+        self.assertEqual(self.state_cells()[12], "n/a")
+
+    def test_the_state_and_decoded_rows_show_the_counterfeit_flag_and_the_capacity_verdict(self):
+        data = CG.load_expect(self.expect)
+        data["cards"]["00000F14"]["flags"]["counterfeit"] = True
+        self.expect = os.path.join(self.tmp, "expect.json")
+        with open(self.expect, "w") as handle:
+            json.dump(data, handle)
+        claimed = 59638 * 2048
+        logs = {"1": ("01-identify-cold.log", identify_text()), "4": ("04-census.log", census_text()),
+                "5": ("05-hs_load.log", load_text())}
+        for kw, cell in ((dict(), "verified"),
+                         (dict(proof="lattice-2048"), "UNPROVEN (proof=lattice-2048)"),
+                         (dict(wrap="yes", verified=900000), "**FAKE** (the claimed range wraps)"),
+                         (dict(stopped="error-limit"), "UNPROVEN (stopped=error-limit)"),
+                         (dict(held=3000), "UNPROVEN (3000 of 3088 points held)"),
+                         (dict(lost=2), "UNPROVEN (a capacity CANARY stands)")):
+            self.seat("00000F14", dict(logs, **{"6b": ("06b-capacity.log", cap_text(psn="$00000F14", claimed=claimed, **kw))}))
+            self.assertEqual(self.run_gen(), 0, kw)
+            cells = self.state_cells()
+            self.assertEqual(cells[13], cell, kw)
+            self.assertIn("**(counterfeit)**", cells[0])
+            decoded = [l for l in self.generated("CARD-STATE.generated.md").split("## Decoded registers")[1].splitlines()
+                       if "`$00000F14`" in l][0]
+            self.assertIn("**(counterfeit)**", decoded)
+            self.assertIn("counterfeit: the capacity is what the registers claim", decoded)
+            if cell != "verified":
+                self.assertIn("capacity %s" % cell.replace("**", ""), decoded.replace("**", ""), kw)
+        # a capacity transcript that could not be used
+        self.seat("00000F14", dict(logs, **{"6b": ("06b-capacity.log", cap_text(psn="$00000F14", claimed=claimed, end=False))}))
+        self.assertEqual(self.run_gen(), 0)
+        self.assertEqual(self.state_cells()[13], "unusable")
+
+    def test_the_decoded_row_says_every_cell(self):
+        self.assertEqual(self.run_gen(), 0)
+        decoded = [l for l in self.generated("CARD-STATE.generated.md").split("## Decoded registers")[1].splitlines()
+                   if "`$00000F14`" in l][0]
+        cells = [c.strip() for c in decoded.strip().strip("|").split("|")]
+        self.assertEqual(cells, ["Gigastone \"Camera Plus\" 64GB SDXC", "`$00000F14`", "v2.0 59638 MB", "25000000 Hz", "SDXC CCS",
+                                 "SD 6.XX (SPEC=2)", "CMD23 Set Block Count, CMD20 Speed Class Control", "sec 4, bus $5",
+                                 "$C0FF8000 S18A=0", "C10 U3 V30 AU 4 MB"])
+
+    def test_the_candidacy_and_behaviour_documents_say_what_they_were_given(self):
+        self.assertEqual(self.run_gen(), 0)
+        hs = self.generated("high-speed-candidates.md")
+        candidates = hs.split("## Candidates (class **holds**)")[1].split("##")[0]
+        self.assertIn("- Gigastone \"Camera Plus\" 64GB SDXC `$00000F14`: negotiated, verified, load arm clean", candidates)
+        row = [l for l in hs.split("## Every card")[1].splitlines() if "`$00000F14`" in l][0]
+        self.assertTrue(row.startswith("| Gigastone \"Camera Plus\" 64GB SDXC | `$00000F14` | **holds** | yes | negotiated, verified, "
+                                       "load arm clean | -100 / -2300 |"), row)
+        beh = self.generated("behaviour-candidates.md")
+        section = beh.split("## Gigastone \"Camera Plus\" 64GB SDXC `$00000F14`")[1]
+        self.assertIn("- CANARY: 00000F14 step 3b: FAIL in test(s) #4 x\n  - [ ] new behaviour  - [ ] seen-on addition  - [ ] punch-list defect",
+                      section)
+
+    def test_an_august_note_row_carries_the_august_rows_own_cells(self):
+        self.assertEqual(self.run_gen(), 0)
+        august = CG.parse_card_state(os.path.join(self.cards, "CARD-STATE.md"))
+        cells = august["rows"]["300ED3B0"]["cells"]
+        line = [l for l in self.generated("CARD-STATE-NOTES.generated.md").splitlines() if l.startswith("| `$300ED3B0`")][0]
+        self.assertIn("%s: HS %s, err %s, flush %s, WP %s, warn/caps %s, CRC std %s, CRC hs %s." % (
+            cells[0], cells[4], cells[5], cells[6], cells[7], cells[8], cells[9], cells[10]), line)
+        self.assertTrue(line.startswith("| `$300ED3B0` | %s | %s |" % (cells[1], cells[3])), line)
+
+    def test_two_readings_of_one_register_are_not_merged_silently(self):
+        other_csd = VIOLET["CSD"].replace("$5B $59", "$5B $5A")
+        self.seat("00000F14", {"1": ("01-identify-cold.log", identify_text().replace(VIOLET["CSD"], other_csd)),
+                               "4": ("04-census.log", census_text()), "5": ("05-hs_load.log", load_text())})
+        summary, _ = CG.summarise_card("00000F14", self.folder, CG.load_expect(self.expect))
+        self.assertTrue(any("step 4" in c and "REG-CSD differs between the cold identify and the census" in c
+                            for c in summary["canaries"]), summary["canaries"])
+        self.make_archive()
+        self.assertEqual(self.run_gen("--write"), 3)
+
+    def test_a_card_canary_withholds_that_card_and_a_seating_canary_refuses_the_write(self):
+        # two seated cards: the violet card and 00000F99. A CANARY of 00000F99's own identify (1, 7), census (4), load arm
+        # (5) or capacity check (6b) withholds its row and names it; the violet card is written. Step 6 (error_injection: how
+        # the card behaves under forced faults) and a suite withhold nothing. A step-0 CANARY, on either card, describes the
+        # build and refuses the whole write.
+        self.make_archive()
+        open(os.path.join(self.folder, "CANARY"), "w").close()
+        other = self.seat(NEW_PSN, self.new_card_logs())
+        august = open(os.path.join(self.cards, "CARD-STATE.md")).read()
+        for step, held in (("1", True), ("4", True), ("5", True), ("6b", True), ("7", True), ("3b", False), ("6", False)):
+            with open(os.path.join(self.cards, "CARD-STATE.md"), "w") as handle:
+                handle.write(august)
+            with open(os.path.join(other, "CANARY"), "w") as handle:
+                handle.write("CANARY: %s step %s: something\n" % (NEW_PSN, step))
+            self.assertEqual(self.run_gen("--write"), 0, step)
+            written = open(os.path.join(self.cards, "CARD-STATE.md")).read()
+            table = written.split("## Every card")[1].split("## Decoded registers")[0]
+            self.assertIn("`$00000F14`", table, step)                              # the other card is written
+            self.assertEqual("`$%s`" % NEW_PSN in table, not held, step)
+            notes = open(os.path.join(self.cards, "CARD-STATE-NOTES.md")).read()
+            line = [l for l in notes.splitlines() if l.startswith("| `$%s`" % NEW_PSN)]
+            if held:
+                self.assertEqual(len(line), 1, (step, notes))
+                self.assertIn("Withheld from the regenerated table", line[0], step)
+                self.assertIn("step %s: something" % step, line[0], step)
+                self.assertNotIn("`$%s`" % NEW_PSN, written.split("## Decoded registers")[1].split("## Status notes")[0], step)
+            else:
+                self.assertEqual(line, [], step)
+        # a step-0 CANARY on either card refuses everything
+        for folder, psn in ((other, NEW_PSN), (self.folder, "00000F14")):
+            with open(os.path.join(self.cards, "CARD-STATE.md"), "w") as handle:
+                handle.write(august)
+            open(os.path.join(other, "CANARY"), "w").close()
+            open(os.path.join(self.folder, "CANARY"), "w").close()
+            with open(os.path.join(folder, "CANARY"), "w") as handle:
+                handle.write("CANARY: %s step 0: DIRTY-SOURCE: built from a tree with uncommitted changes\n" % psn)
+            self.assertEqual(self.run_gen("--write"), 3, psn)
+            self.assertEqual(open(os.path.join(self.cards, "CARD-STATE.md")).read(), august, psn)
 
     def test_a_census_or_load_canary_refuses_write_and_a_suite_canary_does_not(self):
+        # one card alone: a CANARY of its own withholds its only row, and a write of no row is refused; step 6 and a suite
+        # withhold nothing
         self.make_archive()
-        for step, rc in (("4", 3), ("5", 3), ("6b", 3), ("3b", 0), ("1", 0)):
+        for step, rc in (("0", 3), ("1", 3), ("4", 3), ("5", 3), ("6b", 3), ("7", 3), ("3b", 0), ("6", 0)):
             with open(os.path.join(self.folder, "CANARY"), "w") as handle:
                 handle.write("CANARY: 00000F14 step %s: something\n" % step)
             before = open(os.path.join(self.cards, "CARD-STATE.md")).read()
             self.assertEqual(self.run_gen("--write"), rc, step)
             if rc == 3:
                 self.assertEqual(open(os.path.join(self.cards, "CARD-STATE.md")).read(), before, step)
+
+    def test_each_runner_step0_canary_refuses_write_and_disqualifies_holds(self):
+        # the runner's own step-0 lines (catalog_pass.sh record_canary 0 ...) block --write and the high-speed candidacy
+        self.make_archive()
+        for text in ("DIRTY-SOURCE: built from a tree with uncommitted changes in the source scope",
+                     "DIRTY-TOOLS: the judging code is not clean and committed: catalog_generate.py",
+                     "OVERRIDE: CATALOG_EXPECT replaces the expectation table with /tmp/x.json",
+                     "OVERRIDE: CATALOG_CARDS_DIR replaces the card-state directory with /tmp/cards"):
+            with open(os.path.join(self.folder, "CANARY"), "w") as handle:
+                handle.write("CANARY: 00000F14 step 0: %s\n" % text)
+            self.assertEqual(self.run_gen("--write"), 3, text)
+            hs = self.generated("high-speed-candidates.md")
+            self.assertNotIn("Gigastone", hs.split("## Disqualified")[0].split("## Candidates")[1], text)
+            self.assertIn("step 0: %s" % text.split(":")[0], hs, text)
+
+    def test_a_missing_canary_file_is_not_clean(self):
+        self.make_archive()
+        open(os.path.join(self.folder, "CANARY"), "w").close()
+        self.assertEqual(self.run_gen("--write"), 0)                 # the clean seating writes
+        os.remove(os.path.join(self.folder, "CANARY"))
+        self.assertEqual(self.run_gen("--write"), 3)
+        self.assertIn("no CANARY file", open(os.path.join(self.catalog, "_generated", "behaviour-candidates.md")).read()
+                      + open(os.path.join(self.catalog, "_generated", "high-speed-candidates.md")).read())
+
+    def test_the_generator_reads_build_txt_itself(self):
+        self.make_archive()
+        open(os.path.join(self.folder, "CANARY"), "w").close()
+        path = os.path.join(self.folder, "build.txt")
+        clean = open(path).read()
+        for what, text in (("no build.txt", None),
+                           ("dirty source", clean.replace("dirty_files=\n", "dirty_files=src/x.spin2\n")),
+                           ("dirty tools", clean.replace("dirty_tools=\n", "dirty_tools=catalog_generate.py:modified\n")),
+                           ("expect override", clean.replace("catalog_expect.json\n", "catalog_expect.json (set by CATALOG_EXPECT)\n")),
+                           ("cards override", clean.replace("DOCs/cards\n", "DOCs/cards (set by CATALOG_CARDS_DIR)\n")),
+                           ("no dirty_files line", clean.replace("dirty_files=\n", ""))):
+            if text is None:
+                os.remove(path)
+            else:
+                with open(path, "w") as handle:
+                    handle.write(text)
+            self.assertEqual(self.run_gen("--write"), 3, what)
+            with open(path, "w") as handle:
+                handle.write(clean)
+        self.assertEqual(self.run_gen("--write"), 0)
+
+    def test_a_census_canary_the_canary_file_lacks_is_derived_and_blocks_write(self):
+        # the CANARY file says nothing; check_step on the step 4 transcript does (stop() left CRC checking on)
+        self.make_archive()
+        open(os.path.join(self.folder, "CANARY"), "w").close()
+        with open(os.path.join(self.folder, "04-census.log"), "w") as handle:
+            handle.write(census_text(stop=(0, 1)))
+        self.assertEqual(self.run_gen("--write"), 3)
+        summary, _ = CG.summarise_card("00000F14", self.folder, CG.load_expect(self.expect))
+        self.assertTrue(any("step 4" in c and "CRC checking still on" in c for c in summary["canaries"]), summary["canaries"])
+
+    def test_an_identify_canary_the_canary_file_lacks_is_derived_and_blocks_write(self):
+        # the closing identify's L3 line moved since step 1: check_step on the step 7 transcript says so, the file does not
+        self.make_archive()
+        open(os.path.join(self.folder, "CANARY"), "w").close()
+        self.assertEqual(self.run_gen("--write"), 0)
+        self.seat("00000F14", {"1": ("01-identify-cold.log", identify_text()), "4": ("04-census.log", census_text()),
+                               "5": ("05-hs_load.log", load_text()), "7": ("07-identify-closing.log", identify_text(warnings="$04"))})
+        before = open(os.path.join(self.cards, "CARD-STATE.md")).read()
+        self.assertEqual(self.run_gen("--write"), 3)
+        self.assertEqual(open(os.path.join(self.cards, "CARD-STATE.md")).read(), before)
+        summary, _ = CG.summarise_card("00000F14", self.folder, CG.load_expect(self.expect))
+        self.assertTrue(any("step 7" in c and "changed since step 1" in c for c in summary["canaries"]), summary["canaries"])
+        # a step 1 transcript that departs from the card's August row is derived the same way
+        self.seat("00000F14", {"1": ("01-identify-cold.log", identify_text(tries=3)), "4": ("04-census.log", census_text()),
+                               "5": ("05-hs_load.log", load_text())})
+        self.assertEqual(self.run_gen("--write"), 3)
+
+    def test_a_step6_canary_is_recorded_and_does_not_block_write(self):
+        self.make_archive()
+        with open(os.path.join(self.folder, "CANARY"), "w") as handle:
+            handle.write("CANARY: 00000F14 step 6: FAIL in test(s) #12 a forced CMD25 stall\n")
+        self.assertEqual(self.run_gen("--write"), 0)
+        self.assertIn("step 6: FAIL in test(s) #12", self.generated("behaviour-candidates.md"))
+        hs = self.generated("high-speed-candidates.md")
+        self.assertIn("Gigastone", hs.split("## Every card")[0].split("## Candidates")[1])     # still a candidate
+
+    def test_an_ignored_folder_blocks_write(self):
+        self.make_archive()
+        open(os.path.join(self.folder, "CANARY"), "w").close()
+        os.makedirs(os.path.join(self.catalog, "00000f14-old"))
+        self.assertEqual(self.run_gen("--write"), 3)
+        shutil.rmtree(os.path.join(self.catalog, "00000f14-old"))
+        self.assertEqual(self.run_gen("--write"), 0)
+
+    def test_write_with_no_regenerated_card_is_refused(self):
+        self.make_archive()
+        shutil.rmtree(self.folder)
+        self.seat(NEW_PSN, self.new_card_logs(census=False))
+        before = open(os.path.join(self.cards, "CARD-STATE.md")).read()
+        self.assertEqual(self.run_gen("--write"), 3)
+        self.assertEqual(open(os.path.join(self.cards, "CARD-STATE.md")).read(), before)
+
+    def test_a_load_or_capacity_transcript_of_another_card_or_refused_is_not_used(self):
+        # through summarise_card, as generate reads them: the instrument names another PSN, or refused the card
+        for kind, step, name, text, phrase in (
+                ("load", "5", "05-hs_load.log", load_text(psn="00000F98"), "is 00000F98"),
+                ("load", "5", "05-hs_load.log", load_text(refused="near-miss"), "CARD-REFUSED"),
+                ("capacity", "6b", "06b-capacity.log", cap_text(psn="$00000F98"), "is 00000F98"),
+                ("capacity", "6b", "06b-capacity.log", cap_text(psn="$00000F14", refused="near-miss"), "CARD-REFUSED")):
+            self.seat("00000F14", {"1": ("01-identify-cold.log", identify_text()), "4": ("04-census.log", census_text()),
+                                   step: (name, text)})
+            summary, _ = CG.summarise_card("00000F14", self.folder, CG.load_expect(self.expect))
+            self.assertIn(phrase, summary["excluded"].get(kind, ""), (kind, summary["excluded"]))
+            self.assertIsNone(summary["paths"][kind])
+
+    def test_a_load_or_capacity_transcript_that_names_no_card_is_not_used(self):
+        f = CG.parse_log(self.write_log("l.log", load_text().replace("CARD: psn=", "CARD: xsn=")))
+        self.assertIn("no CARD: psn= line", CG.transcript_unfit(f, "00000F14", kind="load"))
+        f = CG.parse_log(self.write_log("c.log", cap_text(psn="$00000F14").replace("CARD: psn=", "CARD: xsn=")))
+        self.assertIn("no CARD: psn= line", CG.transcript_unfit(f, "00000F14", kind="capacity"))
+        bare = census_text().replace("psn=$00000F14 ", "")
+        bare = "\n".join(l for l in bare.splitlines() if "REG-CID" not in l) + "\n"
+        f = CG.parse_log(self.write_log("b.log", bare))
+        self.assertIn("names no card", CG.transcript_unfit(f, "00000F14", kind="census"))
+        self.assertIsNone(CG.transcript_unfit(CG.parse_log(self.write_log("g.log", load_text())), "00000F14", kind="load"))
+
+    def write_log(self, name, text):
+        path = os.path.join(self.tmp, name)
+        with open(path, "w") as handle:
+            handle.write(text)
+        return path
 
     def test_a_refused_candidate_row_is_counted_in_the_exit_status_and_blocks_write(self):
         # a census whose CID is damaged is refused by card_row(); generate reports it as the exit status
@@ -1499,7 +2064,11 @@ class Generate(unittest.TestCase):
                 continue
             dec = CG.decode_regs(f)
             self.assertEqual(dec["cid"]["psn_hex"], f["psn"], name)
-            self.assertIn(CG.hs_vocab(f), ("yes", "decline", "no-cmd6", "stage4", "stage1", "stage2", "stage3", "err-7"), name)
+            # an August census predates the HS-VERIFY-SECTOR line, so a card that negotiated reads "unverified", never "yes"
+            vocab = CG.hs_vocab(f)
+            self.assertIn(vocab, ("unverified", "decline", "no-cmd6", "stage4", "stage1", "stage2", "stage3", "err-7"), name)
+            if "hs_verify_sector" not in f:
+                self.assertNotEqual(vocab, "yes", name)
             built += 1
         if not logs:
             self.skipTest("no August single-card census logs in this checkout")
@@ -1600,7 +2169,7 @@ class CommandLine(unittest.TestCase):
 
 # --- the performance benchmark's transcripts ---------------------------------------------------------
 
-PERF_DOC = os.path.join(ROOT, "DOCs", "SD-CARD-PERFORMANCE.md")
+PERF_DOC = august_doc("SD-CARD-PERFORMANCE.md")          # the August table, which the real-document tests describe
 BENCH_SRC = os.path.join(ROOT, "src", "UTILS", "SD_performance_benchmark.spin2")
 AMAZON_CARD = {"mid": "$AD", "pnm": "USD00", "prv": "2.0", "psn": "$35841E2E", "mdt": "2025/7"}
 
@@ -1640,20 +2209,24 @@ def build_stamp(clock_hz, defines=""):
 
 
 def bench_text(figures, card=None, with_card=True, end=True, extra=(), drop=None, md5=SEALED_300, sysclk=300000000, build="auto",
-               **row_kw):
+               verify=True, **row_kw):
     """A benchmark transcript of the shape SD_performance_benchmark.spin2 prints, then the stamps run_test.sh appends after the
-    run. build is the BUILD line's text ("auto": the sysclk's, with no defines; None: none)."""
+    run. build is the BUILD line's text ("auto": the sysclk's, with its one SD_TEST_CLK_<MHz> symbol, as run_test.sh records
+    a build given -D SD_TEST_CLK_<MHz>; None: none). verify prints the benchmark's "verify: <size> bytes match" line before each
+    raw write row, as runRawWriteTest does once the read-back compared equal."""
     lines = ["Driver version: 1.8.0"]
     if with_card:
         lines.append(bench_card(card, sysclk=sysclk))
     for (column, op, size, _), kbps in zip(CG.PERF_COLUMNS, figures):
         if column != drop:
+            if op == "raw_write" and verify:
+                lines.append("    verify: %d bytes match" % size)
             lines.append(bench_row(op, size, kbps, **row_kw))
     lines.extend(extra)
     if end:
         lines.append("END_SESSION")
     if build == "auto":
-        build = build_stamp(sysclk)
+        build = build_stamp(sysclk, "SD_TEST_CLK_%d" % (sysclk // 1_000_000))
     return cog(lines) + (binary_stamp(md5) if md5 else "") + (build or "")
 
 
@@ -1703,6 +2276,27 @@ class PerformanceFigures(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="perffig_")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.out = os.path.join(self.tmp, "figures.md")
+        self.expect = os.path.join(self.tmp, "expect.json")
+        self.write_expect()
+
+    # The expectation table the figures are held to: the fixture cards with the identify block each transcript's card line
+    # names, every one scope full, and the changes given ({psn: {key: value}}, a "flags" value merged into the flags).
+    FIXTURE_CARDS = {"35841E2E": (0xAD, "USD00", "2.0", "2025/7"), "00000F14": (0x12, "ASTC", "2.0", "2023/6"),
+                     "00000F99": (0xAD, "NEWCD", "2.0", "2025/7")}
+
+    def write_expect(self, **changes):
+        cards = {}
+        for psn, (mid, pnm, prv, mdt) in self.FIXTURE_CARDS.items():
+            entry = {"name": "fixture " + psn, "scope": "full", "flags": {"counterfeit": False, "never_format": False},
+                     "identify": {"mid": mid, "pnm": pnm, "prv": prv, "mdt": mdt}}
+            for key, value in changes.get(psn, {}).items():
+                if key == "flags":
+                    entry["flags"].update(value)
+                else:
+                    entry[key] = value
+            cards[psn] = entry
+        with open(self.expect, "w") as handle:
+            json.dump({"cards": cards, "never_format_floor": ["00000E2F"]}, handle)
 
     def write(self, name, text):
         path = os.path.join(self.tmp, name)
@@ -1712,13 +2306,13 @@ class PerformanceFigures(unittest.TestCase):
 
     def run_cli(self, *paths):
         proc = subprocess.run([sys.executable, "-I", os.path.join(HERE, "catalog_generate.py"), "figures",
-                               "--out", self.out] + list(paths),
+                               "--out", self.out, "--expect", self.expect] + list(paths),
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
         return proc.returncode, proc.stdout, proc.stderr
 
     def test_transcripts_that_are_not_one_build_are_refused(self):
         figures = FIGS_300
-        other = {"psn": "$00000F14", "pnm": "ASTC", "mid": "$12"}
+        other = OTHER_CARD
         a = self.write("a.log", bench_text(figures))
         cases = {
             "no stamp": ([self.write("n.log", bench_text(figures, md5=None))], "no binary md5 is stamped"),
@@ -1841,7 +2435,7 @@ class PerformanceFigures(unittest.TestCase):
 
     def run_write(self, cards, doc, *paths):
         proc = subprocess.run([sys.executable, "-I", os.path.join(HERE, "catalog_generate.py"), "figures", "--out", self.out,
-                               "--write", "--cards-dir", cards, "--perf-doc", doc] + list(paths),
+                               "--write", "--cards-dir", cards, "--perf-doc", doc, "--expect", self.expect] + list(paths),
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
         return proc.returncode, proc.stdout, proc.stderr
 
@@ -1998,6 +2592,185 @@ class PerformanceFigures(unittest.TestCase):
         self.assertEqual(near[0]["score"], 88)                              # 75 + 25 * 1/2 = 87.5
         self.assertEqual(near[1]["score"], 100)
 
+    def test_every_card_is_held_to_the_expectation_table(self):
+        cases = {
+            "a PSN the table does not list": (dict(), bench_text(FIGS_300, card={"psn": "$00000F97"}), "not in catalog_expect.json"),
+            "the never-format floor": (dict(), bench_text(FIGS_300, card={"psn": "$00000E2F"}), "never-format PSN 00000E2F"),
+            "a never-format flag": ({"35841E2E": {"flags": {"never_format": True}}}, bench_text(FIGS_300), "never-format PSN 35841E2E"),
+            "a retired card": ({"35841E2E": {"scope": "retired"}}, bench_text(FIGS_300), "scope retired"),
+            "a card that cannot run": ({"35841E2E": {"scope": "cannot-run"}}, bench_text(FIGS_300), "scope cannot-run"),
+            "another MID": (dict(), bench_text(FIGS_300, card={"mid": "$03"}), "MID is $03"),
+            "another PNM": (dict(), bench_text(FIGS_300, card={"pnm": "USD01"}), "PNM is USD01"),
+            "another PRV": (dict(), bench_text(FIGS_300, card={"prv": "3.0"}), "PRV is 3.0"),
+            "another MDT": (dict(), bench_text(FIGS_300, card={"mdt": "2025/8"}), "MDT is 2025/8"),
+            "an entry with no identify block": ({"35841E2E": {"identify": {}}}, bench_text(FIGS_300), "has none"),
+        }
+        for what, (changes, text, phrase) in cases.items():
+            self.write_expect(**changes)
+            rc, out, _ = self.run_cli(self.write("x.log", text))
+            self.assertEqual(rc, 2, (what, out))
+            self.assertIn(phrase, out, what)
+            self.assertFalse(os.path.exists(self.out), what)
+
+    def test_a_counterfeit_is_marked_in_its_name_and_designators(self):
+        self.write_expect(**{"35841E2E": {"flags": {"counterfeit": True}}})
+        rc, out, err = self.run_cli(self.write("a.log", bench_text(FIGS_300)))
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("| 1 | `$AD_USD00_2.0_35841E2E_202507` **(counterfeit)** |", out)
+        self.assertIn("| | `$AD_USD00_2.0_35841E2E_202507` **(counterfeit)** | 300 |", out)
+        cards, doc = self.make_doc()
+        rc, out, err = self.run_write(cards, doc, *self.both_clocks())
+        self.assertEqual(rc, 0, out + err)
+        after = open(doc, encoding="utf-8").read()
+        self.assertIn("| 1 | Amazon Basics fixture **(counterfeit)** |", after)
+        self.assertIn("SN:$3584_1E2E 2025/07` **(counterfeit)** | 300 |", after)
+
+    def test_a_table_that_is_not_publishable_says_so_in_its_first_line(self):
+        rc, out, _ = self.run_cli(self.write("a.log", bench_text(FIGS_300)))
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(out.startswith("**PREVIEW, UNSEALED:"), out)
+        self.assertTrue(open(self.out).read().startswith("**PREVIEW, UNSEALED:"))
+        rc, out, _ = self.run_cli(self.write("a.log", bench_text(FIGS_300)), "--sealed-md5", SEALED_300)        # a bare md5: a preview
+        self.assertTrue(out.startswith("**PREVIEW, UNSEALED:"), out)
+        rc, out, _ = self.run_cli(self.write("a.log", bench_text(FIGS_300)), "--sealed-md5", "300=" + SEALED_300)
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(out.startswith("*Ranked by"), out)
+        rc, out, _ = self.run_cli(self.write("h.log", bench_text(FIGS_300, sysclk=340000000)), "--internal",
+                                  "--sealed-md5", "340=" + SEALED_300)
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(out.startswith("**INTERNAL, NOT FOR PUBLICATION:"), out)
+        # one clock sealed and one not is a preview, and names the clock that is not
+        rc, out, _ = self.run_cli(*(self.both_clocks()[:4] + ["--sealed-md5", "300=" + SEALED_300]))
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(out.startswith("**PREVIEW, UNSEALED: no --sealed-md5 <MHz>=<md5> holds the 250 MHz"), out)
+
+    def test_a_sealed_md5_for_a_clock_no_transcript_has_is_refused(self):
+        rc, out, _ = self.run_cli(self.write("a.log", bench_text(FIGS_300)), "--sealed-md5", "300=" + SEALED_300,
+                                  "--sealed-md5", "320=" + SEALED_250)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("names 320 MHz, and no transcript was measured at it", out)
+
+    def test_the_build_must_name_the_clock_it_ran_at(self):
+        for what, build, phrase in (("no symbol", build_stamp(300000000), "no -D symbol"),
+                                    ("another clock's symbol", build_stamp(300000000, "SD_TEST_CLK_250"), "-D SD_TEST_CLK_250")):
+            rc, out, _ = self.run_cli(self.write("x.log", bench_text(FIGS_300, build=build)))
+            self.assertEqual(rc, 2, (what, out))
+            self.assertIn(phrase, out, what)
+            self.assertIn("exactly -D SD_TEST_CLK_300", out, what)
+
+    def test_a_raw_write_row_needs_its_own_verify_line(self):
+        rc, out, _ = self.run_cli(self.write("x.log", bench_text(FIGS_300, verify=False)))
+        self.assertEqual(rc, 2, out)
+        self.assertIn("no \"verify: 32768 bytes match\" line", out)
+        # a verify line of another size does not stand for this row
+        text = bench_text(FIGS_300).replace("verify: 512 bytes match", "verify: 4096 bytes match")
+        rc, out, _ = self.run_cli(self.write("y.log", text))
+        self.assertEqual(rc, 2, out)
+        self.assertIn("no \"verify: 512 bytes match\" line", out)
+
+    def test_no_figure_is_read_from_a_missing_field(self):
+        for key in ("bytes", "avg_us", "kbps", "spi_hz"):
+            rc, out, _ = self.run_cli(self.write("k.log", bench_text(FIGS_300, omit_key=key)))
+            self.assertEqual(rc, 2, (key, out))
+            self.assertIn("no numeric %s=" % key, out, key)
+            self.assertNotIn("Traceback", out)
+        rc, out, _ = self.run_cli(self.write("o.log", bench_text(FIGS_300, omit_key="op")))
+        self.assertEqual(rc, 2, out)
+        self.assertIn("no op=", out)
+
+    def test_a_product_name_that_is_not_one_printable_token_is_refused(self):
+        rc, out, _ = self.run_cli(self.write("s.log", bench_text(FIGS_300, card={"pnm": "USD 00"})))
+        self.assertEqual(rc, 2, out)
+        self.assertIn("not key=value", out)
+        path = os.path.join(self.tmp, "n.log")
+        with open(path, "wb") as handle:
+            handle.write(bench_text(FIGS_300).replace("pnm=USD00", "pnm=USD0\x01").encode("latin-1"))
+        rc, out, _ = self.run_cli(path)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("not printable ASCII", out)
+
+    def test_write_needs_a_count_claim_and_every_claim_must_match(self):
+        cards, doc = self.make_doc()
+        for text, phrase in ((FIXTURE_DOC.replace("### Benchmarked (2 cards)", "### Benchmarked"), "carries no card-count claim"),
+                             (FIXTURE_DOC.replace("Prose that mentions no table.", "Based on 15 cards benchmarked at both clocks."),
+                              "says '15 cards benchmarked'")):
+            with open(doc, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            rc, out, _ = self.run_write(cards, doc, *self.both_clocks())
+            self.assertEqual(rc, 2, out)
+            self.assertIn(phrase, out)
+            self.assertEqual(open(doc, encoding="utf-8").read(), text)
+
+    def test_a_row_above_320_mhz_is_dropped_only_when_asked_and_stale_prose_is_named(self):
+        # the shipped table's shape: the old rows at 350 and 250 MHz, a methodology line naming both
+        old = FIXTURE_DOC.replace("| 300 | **99** |", "| 350 | **99** |").replace("| 300 | **50** |", "| 350 | **50** |") \
+            .replace("Prose that mentions no table.", "Six metrics are measured at 350 MHz and 250 MHz.")
+        cards, doc = self.make_doc()
+        with open(doc, "w", encoding="utf-8") as handle:
+            handle.write(old)
+        rc, out, _ = self.run_write(cards, doc, *self.both_clocks())
+        self.assertEqual(rc, 2, out)
+        self.assertIn("35841E2E@350 MHz", out)
+        self.assertIn("only with --drop-above-supported", out)
+        self.assertEqual(open(doc, encoding="utf-8").read(), old)
+        rc, out, err = self.run_write(cards, doc, *(self.both_clocks() + ["--drop-above-supported"]))
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("DROPPED: the old table's 35841E2E row at 350 MHz", out)
+        self.assertIn("DROPPED: the old table's 00000F14 row at 350 MHz", out)
+        self.assertRegex(out, r"STALE: \S+:\d+ names a clock the old table had and the new one does not: Six metrics are measured at 350 MHz")
+        after = open(doc, encoding="utf-8").read()
+        # the designators keep their order: the first line of the two-line designator stays on the first row
+        self.assertIn("| | `Longsys/Lexar USD00 SDXC 58GB [FAT32] SD 6.x rev2.0 SN:$3584_1E2E 2025/07` | 300 |", after)
+        # a supported clock the old table holds and no transcript gives is still refused, with or without the flag
+        rc, out, _ = self.run_write(cards, doc, *(self.both_clocks()[:3] + self.both_clocks()[4:] + ["--drop-above-supported"]))
+        self.assertEqual(rc, 2, out)
+        self.assertIn("00000F14@250 MHz", out)
+
+    def test_an_old_row_whose_serial_names_another_cards_date_is_refused(self):
+        cards, doc = self.make_doc()
+        text = FIXTURE_DOC.replace("SN:$3584_1E2E 2025/07", "SN:$3584_1E2E 2019/03")
+        with open(doc, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        rc, out, _ = self.run_write(cards, doc, *self.both_clocks())
+        self.assertEqual(rc, 2, out)
+        self.assertIn("one serial number, two cards", out)
+        self.assertEqual(open(doc, encoding="utf-8").read(), text)
+
+    def test_rank_cards_places_ties_averages_clocks_and_notes_a_card_measured_at_one(self):
+        def card(cid, psn, mhz, score):
+            return {"card_id": cid, "psn": psn, "mhz": mhz, "score_exact": Fraction(score)}
+        cards = [card("A", "1", 300, 90), card("B", "2", 300, 90), card("C", "3", 300, 50),
+                 card("A", "1", 250, 40), card("B", "2", 250, 80), card("C", "3", 250, 60)]
+        ranks, order = CG.rank_cards(cards)
+        # 300 MHz: A and B tie for place 1, C is place 3 (the next place is skipped). 250 MHz: B 1, C 2, A 3.
+        self.assertEqual(ranks["A"][1], Fraction(4, 2))           # (1 + 3) / 2
+        self.assertEqual(ranks["B"][1], Fraction(2, 2))           # (1 + 1) / 2
+        self.assertEqual(ranks["C"][1], Fraction(5, 2))           # (3 + 2) / 2
+        self.assertEqual(order, ["B", "A", "C"])
+        self.assertEqual([ranks[c][0] for c in order], [1, 2, 3])
+        # two cards with one mean rank share it, and the next rank is skipped; the mean score breaks the order only
+        tied = [card("A", "1", 300, 90), card("B", "2", 300, 90), card("C", "3", 300, 10)]
+        ranks, order = CG.rank_cards(tied)
+        self.assertEqual((ranks["A"][0], ranks["B"][0], ranks["C"][0]), (1, 1, 3))
+        # a card measured at one clock only says so in the published notes
+        cards = [card("A", "1", 300, 90), card("A", "1", 250, 90), card("B", "2", 300, 50)]
+        ranks, _ = CG.rank_cards(cards)
+        self.assertEqual(ranks["B"][3], [300])
+        self.assertEqual(ranks["A"][3], [300, 250])
+
+    def test_a_table_that_names_one_serial_twice_is_refused(self):
+        doubled = FIXTURE_DOC.replace("SN:00000F14", "SN:$3584_1E2E")
+        with self.assertRaises(CG.FigureRefused) as caught:
+            CG.parse_ranking(doubled)
+        self.assertIn("35841E2E", str(caught.exception))
+
+    def test_two_transcripts_that_give_one_psn_two_identities_are_refused(self):
+        a = self.write("a.log", bench_text(FIGS_300))
+        b = self.write("b.log", bench_text(FIGS_250, card={"pnm": "USD01"}, md5=SEALED_250, sysclk=250000000))
+        rc, out, _ = self.run_cli(a, b, "--sealed-md5", "300=" + SEALED_300, "--sealed-md5", "250=" + SEALED_250)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("one PSN", out)
+
     def test_a_published_figure_is_reproduced_from_a_transcript(self):
         # known answers typed here: a 512-byte read of 1,245 KB/s is 411 us (512 * 1000 // 411 = 1,245), and the figure on the
         # row is the transcript's own kbps, digit for digit and comma for comma
@@ -2063,17 +2836,17 @@ class PerformanceFigures(unittest.TestCase):
     def test_scores_are_shares_of_the_best_card_at_the_same_clock(self):
         best = [1000, 500, 2000, 2000, 1000, 500]
         half = [500, 250, 1000, 1000, 500, 250]
-        other = {"psn": "$00000F14", "pnm": "ASTC", "mid": "$12"}
+        other = OTHER_CARD
         rc, out, err = self.run_cli(self.write("best.log", bench_text(best)),
                                     self.write("half.log", bench_text(half, card=other)))
         self.assertEqual(rc, 0, out + err)
         self.assertIn("| | `$AD_USD00_2.0_35841E2E_202507` | 300 | **100** |", out)
-        self.assertIn("| | `$12_ASTC_2.0_00000F14_202507` | 300 | **50** |", out)
+        self.assertIn("| | `$12_ASTC_2.0_00000F14_202306` | 300 | **50** |", out)
         # the weights add to 100, so one column at half costs exactly its weight's half
         mixed = list(best)
         mixed[0] = 500                                          # File Rd, weight 25
         rc, out, _ = self.run_cli(self.write("best.log", bench_text(best)), self.write("mixed.log", bench_text(mixed, card=other)))
-        self.assertIn("| | `$12_ASTC_2.0_00000F14_202507` | 300 | **88** |", out)   # 100 - 12.5, half up
+        self.assertIn("| | `$12_ASTC_2.0_00000F14_202306` | 300 | **88** |", out)   # 100 - 12.5, half up
         # the better card is rank 1
         self.assertLess(out.index("| 1 | `$AD_USD00"), out.index("| 2 | `$12_ASTC"))
         self.assertEqual(sum(w for _, _, _, w in CG.PERF_COLUMNS), 100)
@@ -2582,6 +3355,12 @@ class CardsRows(unittest.TestCase):
         data = {"cards": {}, "never_format_floor": [NEW_PSN]}
         self.assertEqual(CG.card_row(self.write("f99.log", new_card_census()), data)["answers"]["never format"], "NEVER_FORMAT")
 
+    def record_cold(self, folder, name="01-identify-cold.log", exit_code="0"):
+        """The steps.tsv a seating carries, naming its step 1 transcript: cards-rows reads a cold identify only from it."""
+        with open(os.path.join(folder, "steps.tsv"), "w") as handle:
+            handle.write("step\tname\tstatus\trun_test_exit\tseconds\tclock_hz\tlog\tstart_utc\tnote\n"
+                         "1\tcold identify\tran\t%s\t1\t300000000\t%s\tt\t\n" % (exit_code, name))
+
     def test_a_cold_identify_of_another_card_is_not_read(self):
         folder = os.path.join(self.tmp, "othercold")
         os.makedirs(folder)
@@ -2590,6 +3369,7 @@ class CardsRows(unittest.TestCase):
             handle.write(new_card_census(caps=0))
         with open(os.path.join(folder, "01-identify-cold.log"), "w") as handle:       # the violet card's cold log, not this card's
             handle.write(identify_text().replace("command-CRC ENFORCES", "command-CRC IGNORES-cmd59").replace("verdict=ENFORCES", "verdict=IGNORES-cmd59"))
+        self.record_cold(folder)
         rc, out, err = self.run_rows(census)
         self.assertEqual(rc, 0, (out, err))
         self.assertIn("UNKNOWN: PSN %s cold identify" % NEW_PSN, out)
@@ -2653,10 +3433,29 @@ class CardsRows(unittest.TestCase):
             handle.write(identify_text(NEW_PSN, cid=cid_with_psn(NEW_PSN)).replace("command-CRC ENFORCES", "command-CRC IGNORES-cmd59").replace("verdict=ENFORCES", "verdict=IGNORES-cmd59"))
         with open(os.path.join(folder, "04-census.log"), "w") as handle:
             handle.write(text)
+        self.record_cold(folder)
         rc, out, err = self.run_rows(os.path.join(folder, "04-census.log"))
         self.assertEqual(rc, 0, (out, err))
         self.assertIn("EXPECT_YES, DATA_CRC_REAL, EXPECT_NO, EXPECT_YES, CLASS_SDXC", open(self.out).read())        # the specification's YES stays
         self.assertIn("DISAGREES: PSN %s command CRC: the specification says YES and the transcript says NO" % NEW_PSN, out)
+
+    def test_two_command_crc_sources_that_disagree_are_flagged_and_neither_wins(self):
+        # the census proved the card checks command CRC (caps $08); the cold identify says it ignores CMD59
+        folder = os.path.join(self.tmp, "conflict")
+        os.makedirs(folder)
+        with open(os.path.join(folder, "01-identify-cold.log"), "w") as handle:
+            handle.write(identify_text(NEW_PSN, cid=cid_with_psn(NEW_PSN)).replace("command-CRC ENFORCES", "command-CRC IGNORES-cmd59").replace("verdict=ENFORCES", "verdict=IGNORES-cmd59"))
+        with open(os.path.join(folder, "04-census.log"), "w") as handle:
+            handle.write(new_card_census(caps=8))
+        self.record_cold(folder)
+        rc, out, err = self.run_rows(os.path.join(folder, "04-census.log"))
+        self.assertEqual(rc, 0, (out, err))
+        text = open(self.out).read()
+        self.assertIn("EXPECT_YES, DATA_CRC_REAL", text)                       # the specification's value stays
+        self.assertIn("DISAGREES: PSN %s command CRC: the transcripts' own sources disagree" % NEW_PSN, out)
+        self.assertNotIn("agrees:", text.split("command CRC")[1].split("\n")[0])
+        self.assertIn("caps=$08, $08 set", text)
+        self.assertIn("IGNORES-cmd59", text)
 
     def test_cards_rows_reads_the_cold_identify_beside_the_census_as_the_generator_does(self):
         folder = os.path.join(self.tmp, "withcold")
@@ -2669,9 +3468,38 @@ class CardsRows(unittest.TestCase):
         self.assertIn("the transcript has no caps $08, probe verdict or CW_NO_CMD_CRC", open(self.out).read())
         with open(os.path.join(folder, "01-identify-cold.log"), "w") as handle:
             handle.write(identify_text(NEW_PSN, cid=cid_with_psn(NEW_PSN)))
+        # a 01-*.log no steps.tsv records is not this seating's step 1, and is not read
+        rc, out, err = self.run_rows(census)
+        self.assertEqual(rc, 0, (out, err))
+        self.assertNotIn("command-CRC verdict ENFORCES", open(self.out).read())
+        self.record_cold(folder)
         rc, out, err = self.run_rows(census)
         self.assertEqual(rc, 0, (out, err))
         self.assertIn("command-CRC verdict ENFORCES", open(self.out).read())
+        # a recorded step 1 that hung, or whose instrument did not say ok, gives no verdict
+        for what, text in (("hung", identify_text(NEW_PSN, cid=cid_with_psn(NEW_PSN)).replace("END_SESSION", "[SYSTEM] Timeout expired")),
+                           ("no instrument ok", identify_text(NEW_PSN, cid=cid_with_psn(NEW_PSN), instrument="no verdict"))):
+            with open(os.path.join(folder, "01-identify-cold.log"), "w") as handle:
+                handle.write(text)
+            rc, out, err = self.run_rows(census)
+            self.assertEqual(rc, 0, (what, out, err))
+            self.assertNotIn("command-CRC verdict ENFORCES", open(self.out).read(), what)
+            self.assertIn("UNKNOWN: PSN %s cold identify" % NEW_PSN, out, what)
+
+    def test_a_census_that_did_not_end_cleanly_gives_no_row(self):
+        # transcript_unfit() holds the direct command to what generate requires of a census
+        base = new_card_census()
+        cases = {
+            "no instrument ok": (new_card_census(instrument="no verdict"), "instrument absent"),
+            "no END_SESSION": (new_card_census(end=False), "END_SESSION"),
+            "a hang": (new_card_census(end=False) + "[SYSTEM] Timeout expired\n", "hung"),
+            "a refused card": (base.replace("instrument ok", "CARD-REFUSED: reason=near-miss\ninstrument ok"), "CARD-REFUSED"),
+            "a NOINIT line": (base.replace("instrument ok", "CENSUS-NOINIT: status=-8 probe=stale\ninstrument ok"), "NOINIT"),
+            "two clock lines": (base.replace("CLOCK: 320000000", "CLOCK: 320000000\n[2026-11-20T10:00:00.000] Cog0  CLOCK: 300000000"),
+                                "two different CLOCK lines"),
+        }
+        for what, (text, phrase) in cases.items():
+            self.assertIn(phrase, self.refused(self.write("u.log", text)), what)
 
     def test_a_card_the_expectation_table_does_not_know_is_held_from_formatting(self):
         rc, out, err = self.run_rows(self.write("c.log", new_card_census(psn="00000F97")))
@@ -3035,7 +3863,8 @@ def emit_fixtures(directory):
         "suite_fail_other.log": cog(["* Test #9: Something else", "   -> FAIL", "* 2 Tests - Pass: 1, Fail: 1"]),
         "load_ok.log": load_text(),
         "load_skipped.log": load_text(skipped="switched=0 err=0 spi_hz=25000000"),
-        "cap_ok.log": cap_text(),
+        # the claim is the census fixtures' driver sector count (CARD-DRV sectors=), so one card is described throughout
+        "cap_ok.log": cap_text(claimed=59638 * 2048),
     }
     for name, text in files.items():
         with open(os.path.join(directory, name), "w") as handle:

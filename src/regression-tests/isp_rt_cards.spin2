@@ -18,21 +18,45 @@
 '' probe is then checked against that answer; it never chooses the answer.
 ''
 '' A CARD THE TABLE DOES NOT KNOW answers EXPECT_UNKNOWN to every capability question and
-'' "unknown" for its name. neverFormat() refuses (TRUE) when the table cannot be trusted (it holds
-'' no entry, its size is not a whole number of records, or no entry is never-format), when the card's
-'' identity cannot be established, or when it resembles a never-format card: a never-format entry
-'' (its key, bytes 0-14, whatever byte 15 is); a near miss of one (manufacturer ID, OEM ID and
-'' product name equal, the rest not); a buffer left zeroed or unread; a CID whose byte 15 fails its
-'' CRC-7 or end bit; a degenerate CID (bytes 0-14 all equal, or a manufacturer ID of $00 or $FF,
-'' which is what a floating or idle line reads and what a CRC-7 cannot catch). An EXACT MAY_FORMAT
-'' entry, one that equals the CID in all 16 bytes, byte 15 included, clears the CRC-7 rule and the
-'' manufacturer ID rule for that card, and never the bytes-all-equal rule, a never-format entry or
-'' a near miss of one. Every entry is consulted, and a never-format entry whose key is the CID's
-'' refuses wherever it stands. It answers FALSE for a correctly read CID (CRC-7 valid) that matches
-'' no never-format entry and is no near miss of one, known or not: every catalog card may be
-'' written except the never-format ones. Every other default is the safe value: EXPECT_UNKNOWN,
-'' CLASS_UNKNOWN and a never-format byte that is anything but MAY_FORMAT are all what a dropped,
-'' shifted or missing byte reads as.
+'' "unknown" for its name.
+''
+'' THE WRITE GATE. neverFormat() answers TRUE when the card must not be written. These rules refuse
+'' whatever any entry says:
+''   - a table that cannot be trusted: it holds no entry, its size is not a whole number of
+''     records, or no entry is never-format;
+''   - a CID whose bytes 0-14 are all equal: a buffer left zeroed or unread, or an idle or stuck
+''     line (a CRC-7 can pass one: fifteen $FF bytes give byte 15 $FF);
+''   - the key of a never-format entry, bytes 0-14, whatever byte 15 is;
+''   - a CID whose bytes 9-12 are a never-format entry's serial number, whatever its other bytes;
+''   - a near miss by distance: bytes 0-14 that differ from a never-format entry's key in
+''     NEAR_MISS_BITS bits or fewer, wherever the bits fall and whatever byte 15 is.
+'' These rules refuse too, but an exact MAY_FORMAT entry can clear them, as the next paragraph says:
+''   - a CID whose byte 15 fails its CRC-7 or end bit;
+''   - a manufacturer ID of $00 or $FF, which is what a floating or idle line reads;
+''   - a near miss by model: bytes 0-7 (manufacturer ID, OEM ID and product name) equal a
+''     never-format entry's and bytes 0-14 do not, another unit of that card's model.
+'' An EXACT MAY_FORMAT entry is one that equals the CID in all 16 bytes, byte 15 included. Where one
+'' holds the CID, the CRC-7 rule and the manufacturer ID rule refuse only a CID that is also a near
+'' miss by model, and the near miss by model refuses only a CID whose CRC-7 also fails or whose
+'' manufacturer ID is also $00 or $FF. That is how the violet card (entry 0) is written, though it
+'' shares the never-format twin's bytes 0-7, and how a counterfeit that stores byte 15 as $00 is.
+'' An exact entry never clears a rule of the first list. Every entry is consulted, and a
+'' never-format entry refuses wherever it stands. neverFormat() answers FALSE for a CID that no rule
+'' refuses, known or not (one whose CRC-7 checks, whose manufacturer ID is not $00 or $FF, whose
+'' bytes 0-14 are not all equal, and that is no never-format entry's key, serial number or near
+'' miss), and for a CID an exact MAY_FORMAT entry holds where the entry clears every rule that
+'' refuses it. Every catalog card may be written except the never-format ones. Every other default is the safe value:
+'' EXPECT_UNKNOWN, CLASS_UNKNOWN and a never-format byte that is anything but MAY_FORMAT are all
+'' what a dropped, shifted or missing byte reads as.
+''
+'' THE NEAR-MISS DISTANCE. CRC-7 (G(x) = x^7 + x^3 + 1) catches every error of one or two bits in
+'' bytes 0-14 and lets about one pattern in 128 of three or more through, so it cannot stop a
+'' misread of a never-format card by itself. NEAR_MISS_BITS is the largest distance that still
+'' permits every catalog card that may be written: the nearest is the violet card, 6 bits from its
+'' twin's key (byte 11 $0F against $0E, one bit; byte 12 $14 against $2F, five). shadowedRows()
+'' counts the MAY_FORMAT entries the distance or a never-format serial number would refuse, and the
+'' apparatus holds it to none; tools/test_card_gate.py holds every catalog card that may be written
+'' outside the distance, and tools/card_gate.py applies the same distance on the host.
 ''
 '' WHY A CARD IS REFUSED. refusalToken() answers which rule refused the CID, as one stable word, and
 '' 0 when it may be written; neverFormat() is refusalToken() <> 0, so the two are one computation
@@ -41,13 +65,15 @@
 ''   bad-crc .......... byte 15 is not the CRC-7 and end bit bytes 0-14 require
 ''   degenerate ....... bytes 0-14 all equal, or a manufacturer ID of $00 or $FF
 ''   never-format-row . bytes 0-14 are the key of a never-format entry
-''   near-miss ........ bytes 0-7 are a never-format entry's, and the rest are not
+''   never-format-psn . bytes 9-12 are the serial number of a never-format entry, bytes 0-14 not its key
+''   near-miss ........ a near miss by distance or by model
 ''   bad-table ........ the table holds no entry, is not a whole number of records, or names no
 ''                      never-format entry
 '' Where two rules refuse one CID the word is the first that applies, in this order: bad-table for a
 '' table with no entry or a size that is not a whole number of records; for a CID whose bytes 0-14
 '' are all equal, unread, then bad-crc, then degenerate; never-format-row; bad-table for a table
-'' that names no never-format entry; bad-crc; degenerate; near-miss.
+'' that names no never-format entry; never-format-psn; near-miss by distance; bad-crc; degenerate;
+'' near-miss by model. tools/card_gate.py gives the same word in the same order.
 ''
 '' WHAT A SUITE STATES OF THE CARD. needsMasks() turns an entry's answers into the two masks
 '' isp_rt_utilities noteCard() takes: a definite YES sets the capability's bit in has, a definite
@@ -128,8 +154,15 @@
 ''
 '' ADDING A ROW. Put its two BYTE lines before cardTableEnd (the CID's 16 bytes, then the six
 '' answers), and its name string, in the same position, before nameEnd. The count is derived from
-'' the table's size; the apparatus (apparatus/RT_apparatus_helpers.spin2) fails a table whose names
-'' do not match its rows, that repeats a key, or whose rows do not each find themselves.
+'' the table's size. A MAY_FORMAT row must lie farther than NEAR_MISS_BITS bits from every
+'' never-format key and carry no never-format serial number, or the gate refuses its card. The
+'' apparatus (apparatus/RT_apparatus_helpers.spin2) fails a table whose names do not match its
+'' rows, that repeats a key, that holds such a row (shadowedRows()), or whose rows do not each find
+'' themselves, except a row that stores a byte 15 its key does not give, which findCard() never
+'' finds. The apparatus holds its own expectations for every row, so they move with the table:
+'' TABLE_ROWS, cidCrcExpected, and the lookupz() lists of the per-row checks in cardCases(). A row
+'' also needs its vector in apparatus/card_gate_vectors.txt, and the apparatus copy generated
+'' again (tools/gen_card_vectors.py).
 ''
 '' This object declares no driver and holds read-only DAT, so it is safe to declare anywhere and to
 '' call from any cog.
@@ -166,10 +199,17 @@ CON
   CID_PNM           = 3       ' 5 bytes
   CID_PRV           = 8
   CID_PSN           = 9       ' 4 bytes
+  CID_PSN_BYTES     = 4
   CID_MDT           = 13      ' 2 bytes: reserved nibble, year (since 2000), month
   CID_CRC           = 15      ' CRC-7 in bits 7:1, end bit 1 in bit 0
   CID_BYTES         = 16
   CID_KEY_BYTES     = 15      ' bytes 0 to 14: the key, and the bytes the CRC-7 covers
+  CID_MODEL_BYTES   = 8       ' bytes 0 to 7: MID, OID and PNM, what a near miss by model shares
+
+  ' The near-miss distance: a CID whose bytes 0-14 differ from a never-format key in this many
+  ' bits or fewer is refused (see THE NEAR-MISS DISTANCE in the header). tools/card_gate.py holds
+  ' the same value, and the shared vectors hold both sides to it at the boundary.
+  NEAR_MISS_BITS    = 5
 
   ' The never-format column of a record: NEVER_FORMAT means no write of any kind. Anything that is
   ' not MAY_FORMAT forbids writing, the zero a missing byte reads as included.
@@ -397,6 +437,7 @@ DAT { names }
   tokBadCrc         BYTE    "bad-crc", 0
   tokDegenerate     BYTE    "degenerate", 0
   tokNeverRow       BYTE    "never-format-row", 0
+  tokNeverPsn       BYTE    "never-format-psn", 0
   tokNearMiss       BYTE    "near-miss", 0
   tokBadTable       BYTE    "bad-table", 0
 
@@ -492,11 +533,11 @@ PUB findCard(pCid) : index | entry, pRec, idx, nEntries
 '' The table entry of the card whose CID this is
 ''
 '' @param pCid - pointer to the card's 16 raw CID bytes, as readCIDRaw() delivers them
-'' @returns index - the entry, 0 to cardCount() - 1, or CARD_UNKNOWN: for a CID the table does not
-''                  hold, for a CID whose CRC-7 byte does not check (a misread, a buffer left
-''                  zeroed, or a card that stores a byte 15 its key does not give, whose entry is
-''                  therefore never found) and for an entry whose 16 CID bytes are not all equal.
-''                  The first of two equal keys would win; duplicateKeys() holds the table to none.
+'' @returns index - the entry, 0 to cardCount() - 1, or CARD_UNKNOWN: for a CID whose CRC-7 byte
+''                  does not check (a misread, a buffer left zeroed, or a card that stores a byte 15
+''                  its key does not give, whose entry is therefore never found) and for a CID that
+''                  no entry equals in all 16 bytes. The first of two equal keys would win;
+''                  duplicateKeys() holds the table to none.
 '' @local entry - the entry being compared
 '' @local pRec - its record
 '' @local idx - byte of the CID being compared
@@ -654,7 +695,7 @@ PUB refusalToken(pCid) : pToken
 
     pToken := refusalTokenIn(pCid, @cardTable, tableBytes())
 
-PUB refusalTokenIn(pCid, pTable, nBytes) : pToken | nRecs, entry, pRec, idx, bPrefix, bKey, bNeverRow, bHasNever, nExact, bNear, bMidBad, bCrcOk, bRefuse
+PUB refusalTokenIn(pCid, pTable, nBytes) : pToken | nRecs, entry, pRec, bits, bNeverRow, bHasNever, nExact, bPsn, bClose, bModel, bMidBad, bCrcOk, bRefuse
 '' Why the card whose CID this is must never be written, judged against a table of records: the
 '' one computation neverFormat(), neverFormatIn() and refusalToken() all answer from
 ''
@@ -663,33 +704,26 @@ PUB refusalTokenIn(pCid, pTable, nBytes) : pToken | nRecs, entry, pRec, idx, bPr
 '' @param nBytes - the table's size in bytes
 '' @returns pToken - 0 when the card may be written; otherwise a pointer to the zero-terminated
 ''                   word of the rule that refused it: "unread", "bad-crc", "degenerate",
-''                   "never-format-row", "near-miss" or "bad-table". A refusal is:
-''                   a table with no entry, a size that is not a whole number of records,
-''                   or no never-format entry; a buffer left zeroed or unread; a CID whose bytes
-''                   0-14 are all equal; a CID whose bytes 0-14 equal the key of any entry whose
-''                   never-format byte is not MAY_FORMAT, whatever its byte 15; a CID whose byte 15
-''                   fails its CRC-7 or end bit, unless a MAY_FORMAT entry equals it in all 16
-''                   bytes and no never-format entry is a near miss of it; a CID that carries bytes
-''                   0-7 (manufacturer ID, OEM ID, product name) of a never-format entry and not
-''                   its key, unless its CRC-7 checks, a MAY_FORMAT entry equals it in all 16 bytes
-''                   and its manufacturer ID is not $00 or $FF; a manufacturer ID of $00 or $FF,
-''                   unless a MAY_FORMAT entry equals the CID in all 16 bytes and no never-format
-''                   entry is a near miss of it. 0 otherwise: a CID that a MAY_FORMAT entry
-''                   equals in all 16 bytes, or a correctly read CID that is no never-format
-''                   entry's key and no near miss of one, known or not.
+''                   "never-format-row", "never-format-psn", "near-miss" or "bad-table". The
+''                   rules, which rules an exact MAY_FORMAT entry clears and when, and the order of
+''                   the words are THE WRITE GATE and WHY A CARD IS REFUSED in the header. 0 for
+''                   a CID no rule refuses: one whose CRC-7 checks, whose manufacturer ID is not
+''                   $00 or $FF, whose bytes 0-14 are not all equal, and that is no never-format
+''                   entry's key, serial number or near miss, known or not; or one that an exact
+''                   MAY_FORMAT entry holds, where the entry clears every rule that refuses it.
 '' @local nRecs - the entry count
 '' @local entry - the entry being compared
 '' @local pRec - its record
-'' @local idx - the byte being compared
-'' @local bPrefix - bytes 0-7 of the CID equal the entry's
-'' @local bKey - bytes 0-14 of the CID equal the entry's
+'' @local bits - the bits in which the CID's bytes 0-14 differ from the entry's key
 '' @local bNeverRow - the entry's never-format byte is anything but MAY_FORMAT
 '' @local bHasNever - the table holds a never-format entry
 '' @local nExact - MAY_FORMAT entries that equal the CID in all 16 bytes
-'' @local bNear - an entry that is not MAY_FORMAT shares the CID's bytes 0-7
+'' @local bPsn - a never-format entry's serial number, bytes 9-12, is the CID's
+'' @local bClose - a never-format entry's key is within NEAR_MISS_BITS bits of the CID's bytes 0-14
+'' @local bModel - a never-format entry shares the CID's bytes 0-7
 '' @local bMidBad - the manufacturer ID is $00 or $FF, which is what a floating or idle line reads
 '' @local bCrcOk - byte 15 is the CRC-7 and end bit bytes 0-14 require
-'' @local bRefuse - the rules the scan leaves to the end refuse the CID
+'' @local bRefuse - the rules an exact entry can clear refuse the CID
 ''
 '' Identity must be established before a card may be written: a CID that fails its CRC-7 is
 '' refused, unless a MAY_FORMAT entry holds those very 16 bytes, which names a card that stores
@@ -716,37 +750,38 @@ PUB refusalTokenIn(pCid, pTable, nBytes) : pToken | nRecs, entry, pRec, idx, bPr
     nRecs := nBytes / RECORD_BYTES
     bHasNever := FALSE
     nExact := 0
-    bNear := FALSE
+    bPsn := FALSE
+    bClose := FALSE
+    bModel := FALSE
     repeat entry from 0 to nRecs - 1
         pRec := pTable + entry * RECORD_BYTES
         bNeverRow := BYTE[pRec][REC_NEVER_FORMAT] <> MAY_FORMAT
+        bits := keyDistance(pCid, pRec + REC_KEY)
         if bNeverRow
             bHasNever := TRUE
-        bPrefix := TRUE
-        repeat idx from CID_MID to CID_PRV - 1                  ' MID, OID and PNM: CID bytes 0-7
-            if BYTE[pCid][idx] <> BYTE[pRec][REC_KEY + idx]
-                bPrefix := FALSE
-                quit
-        bKey := bPrefix
-        if bKey
-            repeat idx from CID_PRV to CID_KEY_BYTES - 1        ' PRV, PSN and MDT: CID bytes 8-14
-                if BYTE[pCid][idx] <> BYTE[pRec][REC_KEY + idx]
-                    bKey := FALSE
-                    quit
-        if bNeverRow
-            if bKey                                             ' a never-format entry's key: refused whatever byte 15 says
+            if bits == 0                                        ' a never-format entry's key: refused whatever byte 15 says
                 pToken := @tokNeverRow
                 return
-            if bPrefix
-                bNear := TRUE
-        elseif bKey and BYTE[pCid][CID_CRC] == BYTE[pRec][REC_CID_CRC]
+            if sameBytes(pCid, pRec + REC_KEY, CID_PSN, CID_PSN_BYTES)
+                bPsn := TRUE
+            if bits <= NEAR_MISS_BITS
+                bClose := TRUE
+            if sameBytes(pCid, pRec + REC_KEY, CID_MID, CID_MODEL_BYTES)
+                bModel := TRUE
+        elseif bits == 0 and BYTE[pCid][CID_CRC] == BYTE[pRec][REC_CID_CRC]
             nExact++                                            ' a MAY_FORMAT entry that equals the CID in all 16 bytes
     ifnot bHasNever                                             ' a table that names no never-format card has lost its rows
         return
+    if bPsn                                                     ' a never-format card's serial number: no entry clears it
+        pToken := @tokNeverPsn
+        return
+    if bClose                                                   ' a misread of a never-format key by a few bits: no entry clears it
+        pToken := @tokNearMiss
+        return
     if nExact == 0
-        bRefuse := bNear or bMidBad or not bCrcOk               ' a near miss, a floating line's manufacturer ID or a failed CRC-7, and no entry names the card
+        bRefuse := bModel or bMidBad or not bCrcOk              ' a near miss by model, a floating line's manufacturer ID or a failed CRC-7, and no entry names the card
     else
-        bRefuse := bNear and (bMidBad or not bCrcOk)            ' an exact entry clears these two rules only where no never-format entry is a near miss
+        bRefuse := bModel and (bMidBad or not bCrcOk)           ' an exact entry clears each of these unless the CID is a near miss by model and also fails one of the other two
     if bRefuse
         if not bCrcOk
             pToken := @tokBadCrc
@@ -757,13 +792,52 @@ PUB refusalTokenIn(pCid, pTable, nBytes) : pToken | nRecs, entry, pRec, idx, bPr
         return
     pToken := 0
 
+PUB keyDistance(pCidA, pCidB) : bits | idx
+'' How many bits two CIDs' keys differ in: the Hamming distance over bytes 0-14
+''
+'' @param pCidA - pointer to 16 CID bytes (only bytes 0 to 14 are read)
+'' @param pCidB - pointer to 16 CID bytes, or to a table record, whose key comes first
+'' @returns bits - 0 for equal keys, up to 120
+'' @local idx - the byte being compared
+''
+'' The gate refuses a CID within NEAR_MISS_BITS bits of a never-format key.
+
+    bits := 0
+    repeat idx from 0 to CID_KEY_BYTES - 1
+        bits += ones(BYTE[pCidA][idx] ^ BYTE[pCidB][idx])
+
+PUB shadowedRows() : pairs | rowMay, rowNever, nEntries, pMay, pNever
+'' How many pairs of a MAY_FORMAT entry and a never-format entry hold a card the gate would refuse
+'' though its entry permits it: the MAY_FORMAT key within NEAR_MISS_BITS bits of the never-format
+'' key, or carrying its serial number (bytes 9-12)
+''
+'' @returns pairs - 0 for a table whose every MAY_FORMAT card may be written
+'' @local rowMay - the MAY_FORMAT entry of a pair
+'' @local rowNever - the never-format entry
+'' @local nEntries - the entry count
+'' @local pMay - the MAY_FORMAT entry's record
+'' @local pNever - the never-format entry's record
+
+    pairs := 0
+    nEntries := cardCount()
+    if nEntries < 2
+        return
+    repeat rowMay from 0 to nEntries - 1
+        pMay := @cardTable + rowMay * RECORD_BYTES
+        if BYTE[pMay][REC_NEVER_FORMAT] == MAY_FORMAT
+            repeat rowNever from 0 to nEntries - 1
+                pNever := @cardTable + rowNever * RECORD_BYTES
+                if BYTE[pNever][REC_NEVER_FORMAT] <> MAY_FORMAT
+                    if keyDistance(pMay, pNever) <= NEAR_MISS_BITS or sameBytes(pMay, pNever, CID_PSN, CID_PSN_BYTES)
+                        pairs++
+
 PUB degenerateCid(pCid) : bDegenerate
 '' Whether a CID is what a floating, idle or stuck line reads rather than a card's identity
 ''
 '' @param pCid - pointer to the card's 16 raw CID bytes
 '' @returns bDegenerate - TRUE when bytes 0-14 are all equal, or the manufacturer ID is $00 or $FF.
-''                        neverFormatIn() lets an exact MAY_FORMAT row clear the manufacturer ID half
-''                        and never the bytes-all-equal half
+''                        neverFormatIn() lets an exact MAY_FORMAT row clear the manufacturer ID half,
+''                        unless the CID is also a near miss by model, and never the bytes-all-equal half
 
     bDegenerate := stuckCid(pCid) or midBad(pCid)
 
@@ -789,6 +863,22 @@ PRI stuckCid(pCid) : bStuck | idx
     repeat idx from 1 to CID_KEY_BYTES - 1
         if BYTE[pCid][idx] <> BYTE[pCid][CID_MID]
             bStuck := FALSE
+            quit
+
+PRI sameBytes(pCidA, pCidB, first, count) : bSame | idx
+' Whether two CIDs agree in a run of bytes
+'
+' @param pCidA - pointer to 16 CID bytes
+' @param pCidB - pointer to 16 CID bytes, or to a table record, whose key comes first
+' @param first - the first byte compared
+' @param count - how many bytes, 1 or more
+' @returns bSame - TRUE when every byte from first to first + count - 1 is equal
+' @local idx - the byte being compared
+
+    bSame := TRUE
+    repeat idx from first to first + count - 1
+        if BYTE[pCidA][idx] <> BYTE[pCidB][idx]
+            bSame := FALSE
             quit
 
 PRI zeroCid(pCid) : bZero | idx

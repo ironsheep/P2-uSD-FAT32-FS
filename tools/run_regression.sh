@@ -888,15 +888,30 @@ _in_list() {   # _in_list <needle> <haystack...>
     return 1
 }
 
-# Reformat the card to a clean FAT32 baseline. Returns non-zero on failure.
+# Reformat the card to a clean FAT32 baseline. Returns non-zero on failure, and every caller then ends the sweep.
+# Every reformat is preceded by its own identify and card gate (_card_gate: a whole identify, the CID permitted, and
+# the card the sweep began with), and the formatter is its bench build for the card that gate named: -D
+# FORMAT_EXPECT_CID and the card's serial number (FORMAT_CARD_DEFS). That build reads the CID again before its first
+# write and refuses, writing nothing, when it is unread, the never-format card or a misread of it, or another card's;
+# a FORMAT-REFUSED line in its log ends the sweep. With no defines the plain formatter is never built: no reformat.
 _reformat_card() {
     local why="$1"
-    local start end elapsed exit_code log clean ok spc
+    local start end elapsed exit_code log clean ok spc console refusal
 
+    if ! _card_gate; then
+        echo -e "  ${RED}REFORMAT REFUSED — $why: the card gate before it did not pass. Nothing was written.${NC}"
+        return 1
+    fi
+    if [[ -z "$FORMAT_CARD_DEFS" ]]; then
+        echo -e "  ${RED}REFORMAT REFUSED — $why: the card gate named no serial number, so the formatter's bench build has no card. Nothing was written.${NC}"
+        return 1
+    fi
     printf "  ${CYAN}[reformat]${NC} %-36s " "$why"
     start=$(date +%s)
+    console=$(mktemp "${TMPDIR:-/tmp}/reformat.XXXXXX") || { printf "${RED}FAILED${NC}\n  cannot create a scratch file\n"; return 1; }
     set +e
-    "$SCRIPT_DIR/run_test.sh" "$FORMAT_VEHICLE" -t "$REFORMAT_TIMEOUT" $EXTERNAL_FLAG $FORMAT_SPC_FLAG > /dev/null 2>&1
+    # shellcheck disable=SC2086  # each flag list is words
+    "$SCRIPT_DIR/run_test.sh" "$FORMAT_VEHICLE" -t "$REFORMAT_TIMEOUT" $EXTERNAL_FLAG $FORMAT_SPC_FLAG $FORMAT_CARD_DEFS > "$console" 2>&1
     exit_code=$?
     set -e
     end=$(date +%s)
@@ -904,9 +919,29 @@ _reformat_card() {
     REFORMAT_COUNT=$((REFORMAT_COUNT + 1))
     REFORMAT_TIME=$((REFORMAT_TIME + elapsed))
 
-    # Confirm the card really was formatted — a clean exit is not proof.
+    # Confirm the card really was formatted — a clean exit is not proof. The log is the one run_test.sh names for this
+    # run ("Log file:"), never the newest file of the directory, which can be an older run's.
     ok=false
-    log=$(ls -t "$LOG_DIR/${FORMAT_VEHICLE_BASE}_"*.log 2>/dev/null | head -1)
+    log=$(grep -a 'Log file: ' "$console" | tail -1 | tr -d '\033' | sed 's/^.*Log file: //; s/\[[0-9;]*m$//')
+    rm -f "$console"
+    [[ -n "$log" && -f "$log" ]] || log=""
+    refusal=""
+    if [[ -n "$log" ]]; then
+        refusal=$(sed -E 's/^\[[-0-9T:.]+\][[:space:]]?//; s/^\.?Cog[0-7][[:space:]]+//; s/^[[:space:]]+//' "$log" | tr -d '\r' \
+                  | sed -n 's/^FORMAT-REFUSED reason=\([^[:space:]]*\).*/\1/p' | head -1) || true
+    fi
+    if [[ -n "$refusal" ]]; then
+        printf "${RED}REFUSED${NC} [%3ds]\n" "$elapsed"
+        echo ""
+        echo -e "${RED}============================================================${NC}"
+        echo -e "${RED}  FORMAT REFUSED (reason=$refusal) — $why${NC}"
+        echo -e "${RED}============================================================${NC}"
+        echo -e "  The formatter's bench build refused the card in the socket before its first write: nothing was written."
+        echo -e "  ${CYAN}Log: $log${NC}"
+        echo -e "  The sweep is ended."
+        echo ""
+        return 1
+    fi
     if rv_vehicle_completed "$exit_code" && [[ -n "$log" ]]; then
         # pnut-term-ts timestamps can split lines mid-word: strip per-line
         # timestamps, then join so the marker is contiguous again.
@@ -1181,29 +1216,70 @@ _run_fsck() {   # _run_fsck <label>
 # The vehicle is SD_card_identify (read-only), the program the preflight runs: it prints the raw CID as a
 # REG-CID line straight after the read, and prints none when the read failed. Its log is found
 # from run_test.sh's own "Log file:" line, so a run that produced none can never be judged from an
-# older log. The exit code of run_test.sh is not consulted: whatever log exists is judged, and no
-# CID line is a refusal.
+# older log. Only run_test.sh exit 0 is an answer (a timed-out or failed identify is never judged as
+# one), and the transcript must be a whole identify (card_gate.py --step1: answers=1, 'instrument ok',
+# STOP status 0 with crc_on_after_stop=0, mid_match=1). Every gate after the sweep's first must name the
+# card that first one named (card_gate.py --same-as, which fails closed): a card swapped mid-sweep ends it.
+# A gate that passes sets FORMAT_CARD_DEFS, the formatter's bench defines for the card it named (CID bytes
+# 9-12 of its REG-CID line, as eight FORMAT_PSN_<pos>_<hex digit>); one that refuses clears them.
 CARD_GATE_VEHICLE="src/UTILS/SD_card_identify.spin2"
 CARD_GATE_TIMEOUT=120
+CARD_GATE_FIRST_LOG=""      # the sweep's first passing gate transcript
+CARD_GATE_PSN=""            # the serial number the last passing gate read from the CID
+FORMAT_CARD_DEFS=""         # only _reformat_card passes these, to SD_format_card alone: never to a suite
+_gate_log_psn() {   # _gate_log_psn <identify log>: CID bytes 9-12 of its REG-CID line, as 8 upper-case hex digits
+    grep -aoE 'REG-CID:( \$[0-9A-Fa-f]{2}){16}' "$1" | head -1 | awk '{ print $11 $12 $13 $14 }' | tr -d '$' | tr 'a-f' 'A-F'
+}
+_format_card_defs() {   # _format_card_defs <8 hex digits>: -D FORMAT_EXPECT_CID and the eight digit symbols
+    local i=0 out="-D FORMAT_EXPECT_CID"
+    [[ "$1" =~ ^[0-9A-F]{8}$ ]] || return 0
+    while [[ $i -lt 8 ]]; do
+        out="$out -D FORMAT_PSN_${i}_${1:$i:1}"
+        i=$((i + 1))
+    done
+    echo "$out"
+}
 _card_gate() {
-    local console log verdict rc
+    local console log verdict rc exit_code same psn
     printf "  ${CYAN}[gate]${NC}      %-36s " "card identity (CID)"
+    FORMAT_CARD_DEFS=""
     console=$(mktemp "${TMPDIR:-/tmp}/card_gate.XXXXXX") || { printf "${RED}REFUSED${NC}\n  cannot create a scratch file\n"; return 1; }
     set +e
     "$SCRIPT_DIR/run_test.sh" "$PROJECT_ROOT/$CARD_GATE_VEHICLE" -t "$CARD_GATE_TIMEOUT" $EXTERNAL_FLAG > "$console" 2>&1
+    exit_code=$?
     set -e
     log=$(grep -a 'Log file: ' "$console" | tail -1 | tr -d '\033' | sed 's/^.*Log file: //; s/\[[0-9;]*m$//')
     rm -f "$console"
     set +e
-    if [[ -n "$log" && -f "$log" ]]; then
-        verdict=$(python3 "$SCRIPT_DIR/card_gate.py" "$log")
-        rc=$?
-    else
+    if [[ -z "$log" || ! -f "$log" ]]; then
         verdict="card gate: CANNOT JUDGE (the identity program left no log)"
         rc=2
+    elif [[ $exit_code -ne 0 ]]; then
+        verdict="card gate: CANNOT JUDGE (the identity program ended with run_test.sh exit $exit_code: only exit 0 is an answer)"
+        rc=2
+    else
+        verdict=$(python3 -I "$SCRIPT_DIR/card_gate.py" "$log" --step1)
+        rc=$?
+        if [[ $rc -eq 0 && -n "$CARD_GATE_FIRST_LOG" ]]; then
+            same=$(python3 -I "$SCRIPT_DIR/card_gate.py" "$log" --same-as "$CARD_GATE_FIRST_LOG" --require-cid)
+            if [[ $? -ne 0 ]]; then
+                verdict="$same: the card in the socket is not the one this sweep began with"
+                rc=1
+            fi
+        fi
+        if [[ $rc -eq 0 ]]; then
+            psn=$(_gate_log_psn "$log")
+            if [[ ! "$psn" =~ ^[0-9A-F]{8}$ ]]; then
+                verdict="card gate: CANNOT JUDGE (no serial number could be read from the REG-CID line)"
+                rc=2
+            fi
+        fi
     fi
     set -e
     if [[ $rc -eq 0 ]]; then
+        [[ -n "$CARD_GATE_FIRST_LOG" ]] || CARD_GATE_FIRST_LOG="$log"
+        CARD_GATE_PSN="$psn"
+        FORMAT_CARD_DEFS=$(_format_card_defs "$psn")
         printf "${GREEN}OK${NC}\n"
         echo "              ${verdict#card gate: }"
         return 0
@@ -1230,8 +1306,9 @@ _card_gate() {
 # are written back through diagnostic-tests/SD_sector_restore.spin2, and the vehicle reads each one
 # back and compares. The suite names its card once (RESTORE-CARD cid=<hex>) before its first RESTORE
 # line; the plan carries that CID, and the vehicle writes nothing to a card whose CID is not it.
-# The card is identified afresh first (_card_gate): a never-format card refuses, loudly, and ends
-# the sweep. A sector that cannot be given back (an incomplete set, a failed write
+# The card is identified afresh first (_card_gate): a never-format card, or a card that is not the one
+# the sweep began with, refuses, loudly, and ends the sweep; a pass refreshes the formatter's defines
+# for the card it named. A sector that cannot be given back (an incomplete set, a failed write
 # or a read-back that differs) fails the sweep, whatever else passed.
 RESTORE_VEHICLE="diagnostic-tests/SD_sector_restore.spin2"
 RESTORE_PLAN="$PROJECT_ROOT/diagnostic-tests/restore/SD_sector_restore_plan.spin2"
@@ -1313,9 +1390,7 @@ if [[ "$REFORMAT_ONLY" == true ]]; then
         exit 1
     fi
     mkdir -p "$LOG_DIR"
-    if ! _card_gate; then
-        exit 1
-    fi
+    # _reformat_card runs the card gate itself, before the formatter
     echo ""
     echo -e "${BOLD}  Reformatting SD card (erases all data)${NC}"
     if [[ -n "$FORMAT_SPC" ]]; then

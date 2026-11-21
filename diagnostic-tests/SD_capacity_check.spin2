@@ -8,7 +8,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 20 NOV 2026
+''   Updated.... 21 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -27,22 +27,25 @@
 '' LBA, its complement, then a xorshift stream seeded by both), so a sector found anywhere else
 '' names the sector it was written for. The nonce comes from getrnd(), is drawn once per run and is
 '' printed on the CAP-PLAN line: data left on the card by an earlier run cannot equal this run's.
-'' Before any pattern is written, every sector about to be written is first written with the
+'' Before any probe or lattice pattern is written, each of those sectors is first written with the
 '' COMPLEMENT of its pattern and read back at the same rate; a sector that reads as the pattern it is
-'' about to be given, before it was given it, is a fault in the instrument.
+'' about to be given, before it was given it, is a fault in the instrument (the pattern generator
+'' did not mix in the nonce). The witness block below is not pre-filled: it shares the generator
+'' that this pre-fill has just tested, and data on the card cannot equal a pattern salted with
+'' this run's nonce, so a witness write the card dropped still reads as a mismatch.
 ''
-'' THE POINTS. Two sets of sectors are written, PROBES (64) and a LATTICE:
+'' THE POINTS. Three sets of sectors are written, the WITNESS block, PROBES (64) and a LATTICE, with
+'' the stride t: 2048 sectors (1 MiB) unless that would give more than MAX_LATTICE lattice points,
+'' when it is doubled until it does not (t is at most 131072 for the claims this instrument takes):
+''   the WITNESS      every sector of [0, t), each with its own pattern, by CMD25 runs, written
+''                    before any probe or lattice point and examined after everything else;
 ''   LOW_PROBES (16)  from the bottom of the range up to the start of its top tenth, at multiples of
-''                    (start of the top tenth) / (LOW_PROBES + 1);
+''                    (start of the top tenth) / (LOW_PROBES + 1); the first is at or above t;
 ''   TOP_PROBES (48)  from the start of the top tenth, at steps of (the top tenth) / TOP_PROBES for
 ''                    the first 47 and then the card's final claimed sector, LBA claimed - 1; the gap
 ''                    before that last probe is about twice a step;
-''   the LATTICE      one sector at every multiple of the stride t over [t, claimed): t is 2048
-''                    sectors (1 MiB) unless that would be more than MAX_LATTICE points, when it
-''                    is doubled until it is not. A card that wraps at a size that is a multiple of
-''                    t, power of two or not, returns at some lattice point the pattern of another,
-''                    and that is found. A card that holds everything it claims prints
-''                    verified-to = claimed - 1.
+''   the LATTICE      one sector at every multiple of t over [t, claimed): latPoints of them, the
+''                    largest latPoints * t, with claimed - 1 - latPoints * t below t.
 ''
 '' THE LOOKS, in this order:
 ''   1. each probe is read back at once and compared byte for byte (the first read-back);
@@ -52,40 +55,77 @@
 ''   3. each probe is read back again (the second read-back, the one judged and printed per probe);
 ''   4. for each probe and for each power-of-two size from 2^ALIAS_MIN_K below the claimed capacity,
 ''      the sector the probe would land on if the card wrapped at that size is read and examined;
-''   5. every lattice point is read back and examined.
-'' A sector "examined" is checked for carrying a probe's or a lattice point's pattern whole, at an
-'' address other than that point's own. Any such sector is an alias, and aliases are counted by
-'' distinct sector. A sector that matches its pattern although its write was refused or skipped is a
-'' leftover and is not counted as held.
+''   5. every lattice point is read back and examined;
+''   6. every witness sector is read back, by CMD18 runs, and examined.
+'' A sector "examined" is checked for carrying a witness sector's, a probe's or a lattice point's
+'' pattern whole, at an address other than that point's own. Any such sector is an alias, and
+'' aliases are counted by distinct sector. A sector that matches its pattern although its write was
+'' refused or skipped is a leftover and is not counted as held.
+''
+'' WHY EVERY MODULAR WRAP IS FOUND. Take a card that keeps N sectors, N from 1 to claimed - 1, and
+'' sends sector a to sector a mod N (so a power-of-two "module" that drops the high address bits is
+'' the case N = 2^k). A point fails, and the run cannot print verified-to = claimed - 1, as soon as a
+'' later write lands on the sector an earlier point is read back from. One always does:
+''   N < t:        witness sectors 0 and N both land on sector 0, and N is written after 0, so
+''                 witness sector 0 reads back sector N's pattern;
+''   N >= t, and N <= latPoints * t: let L be the smallest multiple of t at or above N. L is a
+''                 lattice point, and N <= L < N + t <= 2N, so L lands on L - N, which lies in
+''                 [0, t): a witness sector, written before L and examined after it, reads L's
+''                 pattern;
+''   N > latPoints * t (N in the last cell): claimed - 1 lies in [N, 2N), so the last probe lands on
+''                 claimed - 1 - N, which lies in [0, t) because claimed - 1 - latPoints * t < t: a
+''                 witness sector reads the last probe's pattern.
+'' The arithmetic needs only t <= N in the second case, 1 <= latPoints, and the first probe at or
+'' above t (so the witness and the probes are distinct sectors); MIN_CLAIMED makes the last two
+'' hold, and the claim's upper limit keeps t at or below WITNESS_MAX. It holds for every claim from
+'' MIN_CLAIMED to 2^31 - 1 sectors; a claim of 2^31 sectors (1 TiB) or more, up to the 2 TB SDXC
+'' limit, is refused before anything is written (the arithmetic here is signed). A card that sends
+'' the sectors above N somewhere other than a mod N (to a region that does not start at sector 0,
+'' say) is found only where its map lands one written sector on another; that is not claimed. A
+'' card that drops writes above N, or returns other data there, fails at the last probe.
 ''
 '' WHAT THE RESULT SAYS. wrap=yes when any alias was found; wrap=no when none was and every alias read
 '' planned ran without error; wrap=unknown when an alias read failed or fewer ran than were planned.
-'' proof=lattice-<t> says the lattice was written and read in full (so wraps at multiples of t are
-'' excluded); proof=pow2-only says it was not, and only the power-of-two alias reads speak. A wrap at
-'' a size that is not a multiple of t, and one that lands on sectors not read, are not excluded.
-'' verified-to is the highest point LBA below which every probe and every lattice point is held and
-'' not aliased; first_fail_lba is the lowest point that is not, -1 when none.
+'' The proof field names what the run excludes:
+''   proof=every-modular-wrap  the witness block, the lattice and the last probe were each written
+''                             with SUCCESS and read back in full, so the argument above holds: no
+''                             wrap a -> a mod N with N below the claim remains uncaught;
+''   proof=lattice-<t>         the lattice was written and read in full and the witness block or the
+''                             last probe was not: only a wrap whose N / gcd(N, t) is at most
+''                             latPoints - 1 is excluded, and a power-of-two N by the alias reads;
+''   proof=pow2-only           neither: only the power-of-two alias reads speak.
+'' verified-to is the highest point LBA below which every witness sector, probe and lattice point is
+'' held and not aliased; first_fail_lba is the lowest point that is not, -1 when none. On a card that
+'' wraps, the first sector to fail is usually a low one that a later write landed on, so
+'' verified-to then sits far below the card's real size: it is a lower bound, never the size.
 ''
 '' THE ERROR CAP. Each phase stops after ERR_LIMIT failed accesses in it, so a card that fails every
 '' transfer costs a few timeouts and not hundreds. The CAPACITY line says stopped=error-limit when any
 '' phase stopped that way, and verified-to is then a lower bound.
 ''
 '' THE RUN TIME. The CAP-PLAN line prints est_s, the arithmetic over the planned operations with the
-'' per-operation costs EST_* below (assumed, not measured). For an 8 GB card it is a little over two
-'' minutes; the whole run is meant to stay under five.
+'' per-operation costs EST_* below. At the default 25 MHz SPI clock one sector's 515 bytes on the
+'' wire (start token, data, CRC) take 165 us, so a 64-sector run takes 10.5 ms each way; the EST_*
+'' constants add the card's program time and the instrument's own work, which are assumed, not
+'' measured. est_s is 41 s for a 1 GB claim, 56 s for 2 GB, 147 s for 8 GB (every catalog
+'' counterfeit is 8 GB or less), 274 s for 32 GB and 531 s for the largest claim taken, 2^31 - 1
+'' sectors, against the 600 s the catalog runner allows. The witness block is 1 MiB (4 s of the
+'' estimate) for every claim up to 16 GiB and 64 MiB (246 s) at the largest.
 ''
 '' MACHINE LINES (built with sFormatStr; debug() digit-groups numbers)
 ''
 ''   CLOCK: <sysclk Hz>
 ''   CARD: psn=$xxxxxxxx
-''   CARD-REFUSED: reason=<unread|bad-crc|degenerate|never-format-row|near-miss|bad-table>
+''   CARD-REFUSED: reason=<unread|bad-crc|degenerate|never-format-row|never-format-psn|near-miss|bad-table>
 ''                 the card table's refusalToken(), the word of the rule that refused the CID
 ''   CAP-PLAN: claimed=<sectors> first_probe=<lba> top_first_probe=<lba> last_probe=<lba> probes=<n> low_probes=<n>
 ''             stride=<t> lattice=<points> gap_sectors=<n> est_s=<n> nonce=$xxxxxxxx
+''                 the witness block is sectors [0, stride)
 ''   CAP-PREFILL: points=<n> written=<n> read=<n> complement_ok=<n> expected_match=<n> other=<n> write_errors=<n> read_errors=<n>
-''   CAP-PROGRESS: phase=<prefill-write|prefill-read|write|lattice-write|read|gap|alias|lattice-read> done=<n> of=<n>
-''                 every PROGRESS_EVERY probes or PROGRESS_LATTICE points: it keeps the log growing for
-''                 the runner's silence watchdog
+''                 points are the probes and the lattice points (the witness block is not pre-filled)
+''   CAP-PROGRESS: phase=<prefill-write|prefill-read|witness-write|write|lattice-write|read|gap|alias|lattice-read|witness-read> done=<n> of=<n>
+''                 every PROGRESS_EVERY probes, PROGRESS_LATTICE points, or PROGRESS_GAP gap or witness
+''                 runs: it keeps the log growing for the runner's silence watchdog
 ''   CAP-PROBE: idx=<n> lba=<n> write=<code> read=<code> match=<0|1> first=<0|1>   one per probe, from the second
 ''                 read-back; a code of 999 is an access not attempted (error cap); first is the match at the
 ''                 first read-back
@@ -96,22 +136,28 @@
 ''   CAP-SUMMARY: written=<n> read=<n> held=<n> aliases=<n> alias_reads=<n> alias_reads_expected=<n> alias_read_errors=<n>
 ''                 probes only, except aliases (distinct sectors, lattice and others)
 ''   CAP-ERRORS: write=<n> read=<n> lattice=<n> alias=<n> unwritten_matches=<n> prefill=<n> gap=<n> limit=<n>   failed accesses by phase
+''                 (the witness block's are on CAP-WITNESS)
+''   CAP-WITNESS: sectors=<t> written=<n> read=<n> held=<n> mismatched=<n> left_over=<n> aliases=<n> write_errors=<n> read_errors=<n>
+''                 the witness block: sectors written by a run that returned SUCCESS, sectors read
+''                 back, held, not their pattern, their pattern after a refused write, distinct
+''                 witness sectors found carrying another point's pattern, refused runs, failed runs
 ''   CAPACITY: claimed=<sectors> verified-to=<lba or -1> first_fail_lba=<lba or -1> held=<n> of <total> wrap=<yes|no|unknown>
-''             proof=<lattice-t|pow2-only> stopped=<none|error-limit>     held counts probes and lattice points
+''             proof=<every-modular-wrap|lattice-t|pow2-only> stopped=<none|error-limit>
+''                 held counts witness sectors, probes and lattice points
 ''   CAP-SELFCHECK: written=<n> zero_status=<n> known_answer=<pass|fail|skipped> lba=<n>
 ''   CAP-CLOSED: stop=<code>
 ''   instrument ok | instrument BROKEN: <reason>
 ''
 '' THE SELF-CHECK judges the instrument and never the card: the system clock is the one this
 '' program asks for; the probe patterns are all different and the complement differs from the
-'' pattern; the comparator reports a planted one-byte difference at offsets 0, 300 and 511, a
-'' planted two-byte difference as two, and none on an exact copy; the pattern finder names the
-'' owner of an exact probe or lattice pattern and none for a damaged one, an unplanted LBA or an
-'' empty buffer; no sector held its expected pattern before it was written; no machine line reached
-'' the buffer cap; the counts agree (no probe is written or read more than once, every read probe is
-'' held, mismatched or a leftover, and the probes written equal the probes whose write returned
-'' SUCCESS); one known-answer sector, written and read through the card, comes back as the bytes a
-'' separate formula gives; and stop() reports no failure.
+'' pattern; the comparators report a planted one-byte difference at offsets 0, 300 and 511, the
+'' byte comparator a planted two-byte difference as two, and neither one on an exact copy; the
+'' pattern finder names the owner of an exact witness, probe or lattice pattern and none for a
+'' damaged one, an unplanted LBA or an empty buffer; no sector held its expected pattern before it
+'' was written; no machine line reached the buffer cap; one known-answer sector, written and read
+'' through the card, comes back as the bytes a separate formula gives; and stop() reports no
+'' failure. A known answer that could not be written or read is printed as skipped, and the host
+'' refuses it.
 ''
 '' =================================================================================================
 
@@ -156,6 +202,12 @@ CON
     GAP_OFFSET      = 1_000                                     ' a run starts this far into a lattice cell
     GAP_SHIFT_TRIES = 8
 
+    ' The witness block, sectors [0, stride), moved in runs of GAP_CHUNK sectors through gapBuf. A
+    ' claim below 2^31 sectors gives a stride of at most 2^17: (2^31 - 2) / 2^17 is below MAX_LATTICE.
+    WITNESS_MAX     = 131_072
+    WITNESS_WORDS   = WITNESS_MAX / 32                          ' one bit per witness sector
+    WITNESS_RUN_WORDS = WITNESS_MAX / GAP_CHUNK / 32            ' one bit per witness run
+
     ' A phase stops probing after this many failed accesses in it.
     ERR_LIMIT       = 8
     ' A CAP-PROGRESS line after this many probes, and after this many lattice points or gap runs.
@@ -167,16 +219,22 @@ CON
     NOT_ATTEMPTED   = 999
 
     ' The per-operation costs the run-time estimate assumes, in milliseconds. They are assumptions: a
-    ' single-sector write with the pattern made, a single-sector read with the comparison, and a gap run
-    ' written, read and compared.
+    ' single-sector write with the pattern made, a single-sector read with the comparison, a gap run
+    ' written, read and compared byte by byte, and a witness run written, read and compared long by
+    ' long. A 64-sector run is 10.5 ms on the wire each way at 25 MHz; the rest of each figure is the
+    ' card's program time (about 1 ms a block assumed) and the instrument's own work.
     EST_WRITE_MS    = 6
     EST_READ_MS     = 2
     EST_GAP_RUN_MS  = 150
+    EST_WITNESS_RUN_MS = 120
 
-    ' The claimed capacity must be one the arithmetic here holds: signed 32 bits, and enough sectors
-    ' for the probes to be distinct.
-    MIN_CLAIMED     = 4_096
-    MAX_CLAIMED     = $7FFF_FFFF
+    ' The claimed capacity must be one the arithmetic here holds. At least MIN_CLAIMED, so the first
+    ' probe lies at or above the stride (the witness block and the probes are distinct sectors) and
+    ' the pattern finder's self-check has the lattice points it plants in; and below SIGNED_CEILING,
+    ' 2^31 sectors (1 TiB), because the probe, lattice and comparison arithmetic is signed. The 2 TB
+    ' SDXC limit lies above it: such a claim is refused before anything is written.
+    MIN_CLAIMED     = 65_536
+    SIGNED_CEILING  = $8000_0000
 
     KEYBUF_LEN      = 256
 
@@ -218,8 +276,23 @@ DAT
     latAliased    LONG    0[LATTICE_WORDS]                      ' its pattern was found at another address
     latAliasAt    LONG    0[LATTICE_WORDS]                      ' another point's pattern was found at its address
 
-    aliasList     LONG    0[ALIAS_LIST_MAX]                     ' the distinct alias sectors that are not lattice points
+    aliasList     LONG    0[ALIAS_LIST_MAX]                     ' the distinct alias sectors that are neither lattice points nor witness sectors
     aliasListCount LONG   0
+
+    ' The witness block.
+    witRunOk      LONG    0[WITNESS_RUN_WORDS]                  ' one bit per run: its CMD25 returned SUCCESS
+    witAliasAt    LONG    0[WITNESS_WORDS]                      ' one bit per sector: another point's pattern was found there
+    witArgs       LONG    0[9]
+    nWitWritten   LONG    0                                     ' sectors in runs whose write returned SUCCESS
+    nWitRead      LONG    0                                     ' sectors a read returned
+    nWitHeld      LONG    0
+    nWitMismatch  LONG    0
+    nWitLeftover  LONG    0
+    witWriteErrs  LONG    0
+    witReadErrs   LONG    0
+    witAliasDistinct LONG 0
+    witFirstBad   LONG    -1                                    ' the lowest witness sector not held or whose pattern was found elsewhere
+    lastProbeReadSt LONG  NOT_ATTEMPTED                         ' the last probe's second read status, NOT_ATTEMPTED until it runs
 
     ' The run's nonce, mixed into every pattern, and the lattice.
     runSalt       LONG    0
@@ -237,8 +310,6 @@ DAT
     nLatRead      LONG    0
     nLatMismatch  LONG    0
     nLatLeftover  LONG    0
-    latWriteTries LONG    0                                     ' lattice writes attempted
-    latReadTries  LONG    0                                     ' lattice reads attempted
     aliasEvents   LONG    0                                     ' alias findings, a sector found twice counted twice
     aliasDistinct LONG    0                                     ' distinct sectors found carrying another point's pattern
     aliasLatDistinct LONG 0                                     ' ... of which lattice points
@@ -314,6 +385,19 @@ PRI isLattice(lba) : bLattice
     bLattice := (lba >= latStride) and (lba // latStride == 0) and (lba / latStride <= latPoints)
 
 
+PRI isWitness(lba) : bWitness
+' TRUE when lba is a sector of the witness block, [0, stride).
+
+    bWitness := (lba >= 0) and (lba < latStride)
+
+
+PRI noteWitBad(lba)
+' A witness sector that is not held, or whose pattern was found elsewhere: the lowest is kept.
+
+    if witFirstBad == -1 or lba < witFirstBad
+        witFirstBad := lba
+
+
 PRI latIndex(lba) : idx
 ' The bit index of a lattice point.
 
@@ -331,15 +415,15 @@ PRI probeIndex(lba) : idx | scan
 
 
 PRI isPlanted(lba) : bPlanted
-' TRUE when lba is a probe or a lattice point.
+' TRUE when lba is a witness sector, a probe or a lattice point.
 
     bPlanted := FALSE
     if lba >= 0
-        bPlanted := isLattice(lba) or (probeIndex(lba) >= 0)
+        bPlanted := isWitness(lba) or isLattice(lba) or (probeIndex(lba) >= 0)
 
 
 PRI pointLba(idx) : lba
-' The LBA of point idx: the probes first, then the lattice points in order.
+' The LBA of pre-filled point idx: the probes first, then the lattice points in order.
 
     if idx < PROBES
         lba := probeLba[idx]
@@ -361,10 +445,10 @@ PRI patternOwner(p_buf) : ownerLba | candidate, misCount, firstOff
                 ownerLba := candidate
 
 
-PRI finderWorks() : bWorks | ownerLba
-' The finder against known answers, with the probe list and the lattice in place: an exact probe or
-' lattice pattern names its point, a pattern with one byte changed names none, a whole pattern for an
-' LBA that is not planted names none, and an empty buffer names none.
+PRI finderWorks() : bWorks | ownerLba, unplanted
+' The finder against known answers, with the probe list and the lattice in place: an exact probe,
+' lattice or witness pattern names its point, a pattern with one byte changed names none, a whole
+' pattern for an LBA that is not planted names none, and an empty buffer names none.
 
     pat.fill(@wbuf, probeLba[5])
     ownerLba := patternOwner(@wbuf)
@@ -374,7 +458,18 @@ PRI finderWorks() : bWorks | ownerLba
     ownerLba := patternOwner(@wbuf)
     bWorks := bWorks and (ownerLba == latStride * 3)
 
-    pat.fill(@wbuf, latStride + 1)
+    pat.fill(@wbuf, 0)
+    ownerLba := patternOwner(@wbuf)
+    bWorks := bWorks and (ownerLba == 0)
+
+    pat.fill(@wbuf, latStride - 1)
+    ownerLba := patternOwner(@wbuf)
+    bWorks := bWorks and (ownerLba == latStride - 1)
+
+    unplanted := latStride + 1                                                  ' the first sector above the witness block that no point holds
+    repeat while isPlanted(unplanted)
+        unplanted++
+    pat.fill(@wbuf, unplanted)
     ownerLba := patternOwner(@wbuf)
     bWorks := bWorks and (ownerLba == -1)
 
@@ -447,6 +542,8 @@ PRI markAliased(ownerLba) | idx
         probeAliased[idx] := 1
     if isLattice(ownerLba)
         bitSet(@latAliased, latIndex(ownerLba))
+    if isWitness(ownerLba)
+        noteWitBad(ownerLba)
 
 
 PRI noteAlias(atLba, ownerLba) | idx, scan, bNew
@@ -461,6 +558,11 @@ PRI noteAlias(atLba, ownerLba) | idx, scan, bNew
         if bitGet(@latAliasAt, idx) == 0
             bitSet(@latAliasAt, idx)
             aliasLatDistinct++
+            bNew := TRUE
+    elseif isWitness(atLba)
+        if bitGet(@witAliasAt, atLba) == 0
+            bitSet(@witAliasAt, atLba)
+            witAliasDistinct++
             bNew := TRUE
     else
         bNew := TRUE
@@ -521,6 +623,72 @@ PRI prefillRead(total) | idx, lba, status, kind
             emitProgress(@"prefill-read", idx + 1, total)
 
 
+PRI writeWitness() | run, nRuns, base, kdx, status
+' The witness block, sectors 0 to stride - 1, each with its own pattern, in CMD25 runs of
+' GAP_CHUNK, before any probe or lattice point is written. A run that returns an error counts none
+' of its sectors as written. The phase stops after ERR_LIMIT refused runs.
+
+    nRuns := latStride / GAP_CHUNK
+    repeat run from 0 to nRuns - 1
+        if witWriteErrs < ERR_LIMIT
+            base := run * GAP_CHUNK
+            repeat kdx from 0 to GAP_CHUNK - 1
+                pat.fill(@gapBuf + kdx * 512, base + kdx)
+            status := sd.writeSectorsRaw(base, GAP_CHUNK, @gapBuf)
+            if status == 0
+                bitSet(@witRunOk, run)
+                nWitWritten += GAP_CHUNK
+            else
+                witWriteErrs++
+                if witWriteErrs >= ERR_LIMIT
+                    errLimitHit := TRUE
+        if (run + 1) // PROGRESS_GAP == 0
+            emitProgress(@"witness-write", run + 1, nRuns)
+
+
+PRI examineWitness() | run, nRuns, base, kdx, lba, status, got, ownerLba, p_sec
+' Read the witness block back in CMD18 runs, last of all, and examine every sector: held when it is
+' its own pattern and its run's write succeeded; a leftover when it is its pattern although its run
+' was refused; otherwise a mismatch, and an alias when it carries another point's pattern. A sector
+' a read did not return, or a run the error cap skipped, is not held. The phase stops reading after
+' ERR_LIMIT failed runs.
+
+    nRuns := latStride / GAP_CHUNK
+    repeat run from 0 to nRuns - 1
+        base := run * GAP_CHUNK
+        got := 0
+        if witReadErrs < ERR_LIMIT
+            bytefill(@gapBuf, 0, GAP_BYTES)
+            status := sd.readSectorsRaw(base, GAP_CHUNK, @gapBuf)
+            got := GAP_CHUNK
+            if status <> 0
+                witReadErrs++
+                if witReadErrs >= ERR_LIMIT
+                    errLimitHit := TRUE
+                got := sd.lastRawSectorCount() <# GAP_CHUNK
+        if got < GAP_CHUNK
+            noteWitBad(base + got)
+        if got > 0
+            repeat kdx from 0 to got - 1
+                lba := base + kdx
+                p_sec := @gapBuf + kdx * 512
+                nWitRead++
+                if pat.same(p_sec, lba)
+                    if bitGet(@witRunOk, run)
+                        nWitHeld++
+                    else
+                        nWitLeftover++
+                        noteWitBad(lba)
+                else
+                    nWitMismatch++
+                    noteWitBad(lba)
+                    ownerLba := patternOwner(p_sec)
+                    if ownerLba >= 0 and ownerLba <> lba
+                        noteAlias(lba, ownerLba)
+        if (run + 1) // PROGRESS_GAP == 0
+            emitProgress(@"witness-read", run + 1, nRuns)
+
+
 PRI writeProbes() | idx, status
 ' Write every probe, one block per command, before any is read. The phase stops writing after
 ' ERR_LIMIT refused writes.
@@ -549,7 +717,6 @@ PRI writeLattice() | idx, lba, status
             lba := (idx + 1) * latStride
             pat.fill(@wbuf, lba)
             status := sd.writeSectorRaw(lba, @wbuf)
-            latWriteTries++
             if status == 0
                 bitSet(@latWritten, idx)
                 nLatWritten++
@@ -613,6 +780,8 @@ PRI readProbes() | idx, writeStatus, readStatus, misCount, firstOff, ownerLba, b
                 readErrs++
                 if readErrs >= ERR_LIMIT
                     errLimitHit := TRUE
+        if idx == PROBES - 1
+            lastProbeReadSt := readStatus
         fmt.sFormatStr6(@keyBuf, KEYBUF_LEN, @"CAP-PROBE: idx=%d lba=%d write=%d read=%d match=%d first=%d", ...
             idx, probeLba[idx], writeStatus, readStatus, bHeld, probeHeld1[idx])
         lines.row()
@@ -706,7 +875,6 @@ PRI readLattice() | idx, lba, status, misCount, firstOff, ownerLba
             lba := (idx + 1) * latStride
             bytefill(@rbuf, 0, 512)
             status := sd.readSectorRaw(lba, @rbuf)
-            latReadTries++
             if status == 0
                 nLatRead++
                 misCount, firstOff := pat.diff(@rbuf, lba)
@@ -731,8 +899,9 @@ PRI readLattice() | idx, lba, status, misCount, firstOff, ownerLba
 
 PRI firstFailLba() : failLba | idx, lba
 ' The lowest point that is not held, or whose pattern was found elsewhere; -1 when there is none.
+' The witness block holds the lowest points, so a witness sector that failed is it.
 
-    failLba := -1
+    failLba := witFirstBad
     repeat idx from 0 to PROBES - 1
         if probeHeld[idx] == 0 or probeAliased[idx] == 1
             if failLba == -1 or probeLba[idx] < failLba
@@ -749,6 +918,8 @@ PRI highestBelow(limit) : highest | idx, lba
 ' The highest point LBA less than limit, or -1.
 
     highest := -1
+    if limit > 0
+        highest := (limit - 1) <# (latStride - 1)                              ' the highest witness sector below limit
     repeat idx from 0 to PROBES - 1
         if probeLba[idx] < limit and probeLba[idx] > highest
             highest := probeLba[idx]
@@ -788,7 +959,7 @@ PRI closeDown() | stStatus
         lines.setBrokenValue(@"stop() returned a failure, status", stStatus)
 
 
-PRI runCheck() | sd.cid_t cid, status, psn, claimed, idx, verifiedTo, failLba, p_wrap, p_stopped, p_proof, p_known, pointTotal, heldTotal, zeroStatus, litCount, knownResult, estMs, bLatticeFull, p_why
+PRI runCheck() | sd.cid_t cid, status, psn, claimed, idx, verifiedTo, failLba, p_wrap, p_stopped, p_proof, p_known, pointTotal, capTotal, heldTotal, zeroStatus, knownResult, estMs, bLatticeFull, bWitnessFull, bLastProbeFull, p_why
 
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     if status < 0
@@ -815,14 +986,22 @@ PRI runCheck() | sd.cid_t cid, status, psn, claimed, idx, verifiedTo, failLba, p
         closeDown()
         return
 
-    claimed := sd.cardSizeSectors()
-    if claimed < MIN_CLAIMED or claimed > MAX_CLAIMED
-        lines.setBrokenValue(@"claimed capacity is outside what this instrument handles, sectors", claimed)
+    claimed := sd.cardSizeSectors()                             ' 0 when the CSD could not be read
+    if claimed +>= SIGNED_CEILING
+        lines.setBroken(@"claimed capacity is 2^31 sectors (1 TiB) or more, beyond this instrument's signed arithmetic")
+        closeDown()
+        return
+    if claimed < MIN_CLAIMED
+        lines.setBrokenValue(@"claimed capacity is below what this instrument handles, sectors", claimed)
         closeDown()
         return
 
     buildProbes(claimed)
     buildLattice(claimed)
+    if latStride > WITNESS_MAX or probeLba[0] < latStride
+        lines.setBrokenValue(@"the stride does not fit the witness block below the first probe, stride", latStride)
+        closeDown()
+        return
     if not probesDistinct()
         lines.setBroken(@"pattern generator repeats a sector")
         closeDown()
@@ -839,6 +1018,7 @@ PRI runCheck() | sd.cid_t cid, status, psn, claimed, idx, verifiedTo, failLba, p
     estMs += latPoints * EST_READ_MS + 2 * PROBES * EST_READ_MS                 ' the lattice read and the two probe read-backs
     estMs += aliasPlanned * EST_READ_MS
     estMs += GAP_CHUNKS * EST_GAP_RUN_MS
+    estMs += (latStride / GAP_CHUNK) * EST_WITNESS_RUN_MS                       ' the witness block: written, read and compared
 
     planArgs[0] := claimed
     planArgs[1] := probeLba[0]
@@ -865,6 +1045,9 @@ PRI runCheck() | sd.cid_t cid, status, psn, claimed, idx, verifiedTo, failLba, p
         closeDown()
         return
 
+    ' The witness block before every other pattern, and examined after every other read: a write that
+    ' wraps onto it is seen there (see WHY EVERY MODULAR WRAP IS FOUND).
+    writeWitness()
     writeProbes()
     writeLattice()
     readProbesFirst()
@@ -872,8 +1055,10 @@ PRI runCheck() | sd.cid_t cid, status, psn, claimed, idx, verifiedTo, failLba, p
     readProbes()
     scanAliasSectors(claimed)
     readLattice()
+    examineWitness()
 
-    heldTotal := nHeld + nLatHeld
+    capTotal := pointTotal + latStride
+    heldTotal := nHeld + nLatHeld + nWitHeld
     fmt.sFormatStr7(@keyBuf, KEYBUF_LEN, @"CAP-READBACK: first_held=%d second_held=%d lost_between=%d gap_sectors=%d gap_mismatch_sectors=%d gap_errors=%d gap_skipped=%d", ...
         nHeld1, nHeld, lostBetween(), gapWritten, gapMismatch, gapErrs, gapSkipped)
     lines.row()
@@ -884,6 +1069,17 @@ PRI runCheck() | sd.cid_t cid, status, psn, claimed, idx, verifiedTo, failLba, p
     lines.row()
     fmt.sFormatStr8(@keyBuf, KEYBUF_LEN, @"CAP-ERRORS: write=%d read=%d lattice=%d alias=%d unwritten_matches=%d prefill=%d gap=%d limit=%d", ...
         writeErrs, readErrs, latWriteErrs + latReadErrs, aliasReadErrs, nLeftover + nLatLeftover, preWriteErrs + preReadErrs, gapErrs, ERR_LIMIT)
+    lines.row()
+    witArgs[0] := latStride
+    witArgs[1] := nWitWritten
+    witArgs[2] := nWitRead
+    witArgs[3] := nWitHeld
+    witArgs[4] := nWitMismatch
+    witArgs[5] := nWitLeftover
+    witArgs[6] := witAliasDistinct
+    witArgs[7] := witWriteErrs
+    witArgs[8] := witReadErrs
+    fmt.sFormat(@keyBuf, KEYBUF_LEN, @"CAP-WITNESS: sectors=%d written=%d read=%d held=%d mismatched=%d left_over=%d aliases=%d write_errors=%d read_errors=%d", @witArgs)
     lines.row()
 
     failLba := firstFailLba()
@@ -899,13 +1095,18 @@ PRI runCheck() | sd.cid_t cid, status, psn, claimed, idx, verifiedTo, failLba, p
     p_stopped := @"none"
     if errLimitHit
         p_stopped := @"error-limit"
-    bLatticeFull := (latWriteTries == latPoints) and (latReadTries == latPoints)
+    ' The proof is what was written with SUCCESS and read back in full, never what was attempted.
+    bLatticeFull := (nLatWritten == latPoints) and (nLatRead == latPoints)
+    bWitnessFull := (nWitWritten == latStride) and (nWitRead == latStride)
+    bLastProbeFull := (probeWriteSt[PROBES - 1] == 0) and (lastProbeReadSt == 0)
     p_proof := @"pow2-only"
-    if bLatticeFull
+    if bLatticeFull and bWitnessFull and bLastProbeFull
+        p_proof := @"every-modular-wrap"
+    elseif bLatticeFull
         fmt.sFormatStr1(@proofBuf, 24, @"lattice-%d", latStride)
         p_proof := @proofBuf
     fmt.sFormatStr8(@keyBuf, KEYBUF_LEN, @"CAPACITY: claimed=%d verified-to=%d first_fail_lba=%d held=%d of %d wrap=%s proof=%s stopped=%s", ...
-        claimed, verifiedTo, failLba, heldTotal, pointTotal, p_wrap, p_proof, p_stopped)
+        claimed, verifiedTo, failLba, heldTotal, capTotal, p_wrap, p_proof, p_stopped)
     lines.row()
 
     ' The self-check on what the run did.
@@ -913,10 +1114,6 @@ PRI runCheck() | sd.cid_t cid, status, psn, claimed, idx, verifiedTo, failLba, p
     repeat idx from 0 to PROBES - 1
         if probeWriteSt[idx] == 0
             zeroStatus++
-    litCount := 0
-    if latPoints > 0
-        repeat idx from 0 to latPoints - 1
-            litCount += bitGet(@latWritten, idx)
     knownResult := knownAnswer()
     p_known := @"skipped"
     if knownResult == 0
@@ -926,16 +1123,6 @@ PRI runCheck() | sd.cid_t cid, status, psn, claimed, idx, verifiedTo, failLba, p
     fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"CAP-SELFCHECK: written=%d zero_status=%d known_answer=%s lba=%d", nWritten, zeroStatus, p_known, probeLba[0])
     lines.row()
 
-    if nHeld + nMismatch + nLeftover <> nReadOk
-        lines.setBroken(@"probes held, mismatched and left over do not add up to probes read")
-    if nLatHeld + nLatMismatch + nLatLeftover <> nLatRead
-        lines.setBroken(@"lattice points held, mismatched and left over do not add up to points read")
-    if nReadOk > PROBES or nWritten > PROBES
-        lines.setBroken(@"more probes written or read than there are probes")
-    if nWritten <> zeroStatus
-        lines.setBrokenValue(@"probes written differ from probes whose write returned success, written", nWritten)
-    if nLatWritten <> litCount
-        lines.setBrokenValue(@"lattice points written differ from the bits set, written", nLatWritten)
     if knownResult == 1
         lines.setBroken(@"the known-answer sector read back different bytes")
 

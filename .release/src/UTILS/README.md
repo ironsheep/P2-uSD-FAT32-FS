@@ -58,26 +58,32 @@ pnut-term-ts -r SD_format_card.bin
 **WARNING:** The program **formats the seated card at once**, with no confirmation, and
 destroys the filesystem on it. It is a **quick format**: the structures are rewritten and the old
 data area becomes inaccessible through the new filesystem, but it is **not overwritten**. The
-program does not check which card is seated; the refusal to format the cards that must never be
-formatted lives in the catalog runner and in `run_regression`'s card gate
-(`tools/card_gate.py`), not in this utility.
+program does not check which card is seated. It prints the card's CID (a `REG-CID:` line) before
+the first write, and says so, with a `WARNING:` line, when the CID cannot be read. The project's
+own test runners build it with `-D FORMAT_EXPECT_CID`, which adds a refusal before the first
+write; a build you make yourself has none (see `DOCs/Utils/SD-FORMAT-UTILITY-THEORY.md`, "The
+bench build").
 
-**Preconditions:** the driver is unmounted, and (if its worker already runs) on the same pins.
+**Preconditions:** the driver is unmounted, and (if its worker already runs) on the same pins. A
+program of your own that uses `isp_format_utility.spin2` defines `SD_INCLUDE_RAW` and
+`SD_INCLUDE_HEALTH` in its top-level file: the driver is built with the top-level file's
+features only. `SD_INCLUDE_REGISTERS` as well adds the `REG-CID:` line.
 
 **Writes, in this order (and no other sector):**
 1. Sector 0, zeroed - from here the card has no partition table until the last step
 2. Sectors 1-33 zeroed (where a GPT header and entries live)
 3. The card's last 33 sectors zeroed (where a GPT's backup lives)
 4. FAT1 and FAT2 (every sector), then the root directory's cluster, with the volume label entry
-5. FSInfo, the boot record's third sector (sector 2: zeros and the boot signature), and the backup of the three boot record sectors at sectors 6, 7 (FSInfo) and 8
+5. FSInfo (sector 1 of the partition), the boot record's third sector (sector 2 of the partition: zeros and the boot signature), and the backup of the three boot record sectors at sectors 6, 7 (FSInfo) and 8 of the partition (absolute sectors 8193, 8194 and 8198-8200)
 6. VBR (Volume Boot Record) with standard BPB, at the 4 MB-aligned partition start (sector 8192)
 7. The real MBR: single FAT32 LBA partition (type $0C), CHS start `82 03 00`, and a non-zero disk signature (the volume serial) at bytes 440-443
 
 The MBR is the commit point: a format that stops early (a failed write, a power loss) leaves a
 card with **no volume**, never one that points at half-written structures. Format it again.
 
-**Verified:** after the last write the utility clears its compare buffer and reads back, testing
-every read's status and comparing all 512 bytes of: the MBR, the VBR and its backup, FSInfo and
+**Verified:** after the last write the utility reads back, testing every read's status and
+comparing all 512 bytes; before each read it fills its compare buffer with the complement of the
+expected bytes, so a read that reports success without delivering the sector fails. It reads: the MBR, the VBR and its backup, FSInfo and
 its backup, the two third boot sectors, the first and last sector of each FAT, and the root
 directory's first sector. A failed read or a difference makes the format fail and names the
 sector. Failure lines carry the driver's status and name; `E_CARD_WEDGED` adds the instruction to
@@ -85,7 +91,7 @@ power cycle the card. **FORMAT SUCCESSFUL requires the format, its verification 
 `stop()` to succeed.**
 
 **Allocation-unit alignment:** the partition start is 4 MB-aligned, but the data area starts
-after the reserved sectors and both FATs, aligned to the cluster only (sector 38,080 on a 128 GB
+after the reserved sectors and both FATs, aligned to the cluster only (sector 38,080 on a 64 GB
 card), not to the card's allocation unit (up to 64 MB). That can cost write speed on some cards;
 correctness is not affected.
 
@@ -93,8 +99,9 @@ The volume label is stored as the driver's `setVolumeLabel()` stores one: upper 
 space-padded to 11 characters. A label that starts with `$E5` is written to the root entry as
 `$05`. A label holding a character a FAT name may not hold (anything below a space, or
 `" * + , . / : ; < = > ? [ \ ] |`), or one that starts with a space and has more after it, is
-refused with nothing written. The same 11 bytes go to the root entry and to both boot sectors.
-An empty label, or one of spaces only, means no label: the root gets no label entry and the boot
+refused with nothing written. The same 11 bytes go to the root entry and to both boot sectors,
+except that a first byte of `$E5` is `$05` in the root entry, and a volume with no label has no
+root entry. An empty label, or one of spaces only, means no label: the root gets no label entry and the boot
 sectors hold `NO NAME`. The reserved area is 32 sectors plus the few that start the data area on
 a cluster boundary, and a volume needs at least 65,541 clusters (16 more than the 65,525 that
 divides FAT16 from FAT32).
@@ -102,8 +109,10 @@ divides FAT16 from FAT32).
 **Specification and other systems:** the layout follows the Microsoft FAT32 specification
 (fatgen103). Mounting a card the utility formatted on Windows, macOS or Linux has not been verified.
 
-**Output:**
+**Output** (abridged: `...` marks lines left out, and the numbers depend on the card):
 ```
+CLOCK: 270_000_000
+
 ======================================================
   SD Card Format Utility
 ======================================================
@@ -112,17 +121,38 @@ WARNING: This formats the seated card AT ONCE and destroys its filesystem!
          (a quick format: the old data area is made inaccessible, not overwritten)
 
 Formatting card with label 'P2-BENCH'...
+==============================================
+  SD Card FAT32 Formatter (quick format)
+  Volume Label: [P2-BENCH   ]
+==============================================
+
+* Initializing SD card...
+  REG-CID: $xx $xx $xx $xx $xx $xx $xx $xx $xx $xx $xx $xx $xx $xx $xx $xx
+* Reading card size...
+  Card: 122_138_624 sectors (59_637 MB)
+* Calculating filesystem parameters...
+  Sectors/cluster: 64
+...
+* Writing MBR (commit)...
+* Verifying by read-back...
+  12 sectors read back and matched
+
+==============================================
+  FORMAT WRITTEN AND VERIFIED
+...
 
 FORMAT SUCCESSFUL!
 
 END_SESSION
 ```
+The `REG-CID:` line carries the card's 16 CID bytes. When the CID cannot be read it is
+`CID-READ: status=<n>` and a `WARNING:` line instead, and the format goes on.
 
 ---
 
 ### 2. SD_card_identify.spin2
 
-**Purpose:** Quick card identification for catalog entries and benchmarking. It reads the card's registers and two sectors; it never mounts and never writes.
+**Purpose:** Quick card identification for catalog entries and benchmarking. It reads the card's registers and two sectors, and it never mounts. Every call it makes reads; the driver's own recovery can touch a card in a bad state (see the caveats below).
 
 **Compile and Run:**
 ```bash
@@ -140,7 +170,23 @@ L4: command-CRC ENFORCES (probe=1); capabilities=$08, warnings=$00
 
 Line 1 contains identity: the manufacturer ID with a vendor guess (several brands share an ID, so the name is never an identity), product name, card type, the capacity the card's CSD claims, filesystem, SD spec version, firmware revision, serial number, and manufacturing date. Line 2 contains performance class, the SPI clock and the OEM formatter name. Line 3 is the CSD's transfer-rate claim and the driver's warning flags, and line 4 the command-CRC scan. A register that could not be read is reported with its status and is never shown as a value. Below these the utility prints machine-readable lines (raw CID, SCR and CSD, the read statuses and a closing self-check) that the catalog tools read.
 
-The utility reads only. Inside the driver's `initCardOnly()`, the command-CRC probe sends CMD59 and one deliberately wrong command, and the recovery ladder of a card that does not answer can send a stop token and a bad-CRC block; `stop()` ends with CMD0, which abandons any write the card was still programming.
+Where a register or a read is missing, a line takes another form: the size reads "claimed unknown, CSD unread" when the CSD was not read, L1 carries `crc7-BAD` or `date-INVALID` ahead of `SN:` when the CID's CRC7 does not match or its date is not a month of 1 to 12, L3 reads "CSD unread" in place of the claim, and L2 ends `(ACMD13 unavailable)` when SD Status was not read. When the CID could not be read, L1 and the catalog key lines are withheld. The product name and OEM id are sanitized: printable ASCII other than space and `_` passes, any other byte becomes `?`. The header of `SD_card_identify.spin2` lists every line it prints, in order, and the forms that stand in for them.
+
+**Machine lines** (read by the catalog tools):
+- `CLOCK:`, `init replies:` and `init notes:` show the system clock and what the card said to init. A reply of `$FF` is no reply at all.
+- `REG-CID:`, `REG-SCR:` and `REG-CSD:` are the raw register bytes, printed only when the read succeeded; `CID-READ: status=<n>` (likewise `SCR-READ:`, `CSD-READ:`) stands in for a register whose read failed.
+- `REG-CRC7:` is 1 when a register's own CRC7 and end bit match the bytes read.
+- `LAYOUT:` says what sector 0 is (`mbr`, `vbr`, `nosig` or `unread`) and, for an MBR, its first partition.
+- `ID-READ:` gives the read status of each read (0 is success). `mid_match` is a one-byte comparison of the manufacturer ID; 0 also when init could not read the CID.
+- `CRC-SCAN:`, `SILICON-KEY:`, `CARD-ID:` and `CATALOG-CARD:` are the command-CRC verdict and the keys the catalog files the card under.
+- `IDENTIFY-RESULT:`, `recovery:` and `STOP:` close the run. `STOP:` gives what `stop()` returned and `crc_on_after_stop`, which is the driver's record, not a reading of the card: a CMD59(0) the card refused is recorded as off, so 0 includes that case.
+- `instrument ok` (or `instrument BROKEN: <reason>`) judges the instrument, never the card, then `END_SESSION`.
+
+**Read-only, with four caveats.** Every call the program makes reads: registers, SD Status and two sectors. Inside `initCardOnly()` the driver does more, and a card in a bad state is touched by it.
+1. The command-CRC probe sends CMD59 and one deliberately wrong command.
+2. Init sends CMD12 first. When no CMD0 is then answered idle, its recovery ladder sends CMD12, a `$FD` stop token and single clocks, never a data block.
+3. If a read leaves the card's state unknown, the next call runs the driver's recovery ladder, whose last data rung can send a 512-byte `$FF` block with a bad CRC, only to a card the session has checking write CRC and only when the ladder saw an idle line and no CMD0 got a reply; a card that does not check write CRC is not sent it.
+4. `stop()` sends CMD0, which ends any programming a card was still doing, so a card left mid-write can have the write abandoned.
 
 **Use Cases:**
 - Generate card catalog entries
@@ -364,9 +410,9 @@ UTILS/
 ├── SD_performance_benchmark.spin2  # Throughput measurement
 ├── SD_FAT32_audit.spin2            # Filesystem validator
 ├── SD_FAT32_fsck.spin2             # Filesystem check & repair
-├── isp_card_ids.spin2              # Register CRC-7 and vendor table (used by the card utilities)
-├── isp_machine_lines.spin2         # Machine-line printer and self-check verdict (used by SD_card_identify)
-├── isp_boot_records.spin2          # Raw MBR and boot-sector reader (used by SD_card_identify)
+├── isp_card_ids.spin2              # Register CRC-7 and vendor table (shared by the card utilities)
+├── isp_machine_lines.spin2         # Machine-line printer and verdict (shared by the card instruments)
+├── isp_boot_records.spin2          # Raw MBR and boot-sector reader (shared by the card instruments)
 ├── isp_format_utility.spin2        # FAT32 format library (used by SD_format_card)
 ├── isp_fsck_utility.spin2          # Combined FSCK + Audit library (runs in temp cog)
 └── isp_string_fifo.spin2           # Lock-free inter-cog string FIFO
@@ -443,18 +489,20 @@ The microSD add-on board connects to any 8-pin header group on the P2. Pins are 
 | +2 | MISO (DAT0) | Master In, Slave Out |
 | +1 | Insert Detect | Active low when card inserted (not used by driver) |
 
-The default configuration uses base pin 56 (P2 Edge Module):
+Each utility names its four pins in its own `CON` section. The default is the P2 Edge Module's
+microSD socket, base pin 56:
 
 ```spin2
 CON
-    SD_BASE = 56
-    SD_SCK  = SD_BASE + 5    ' P61 - Serial Clock
-    SD_CS   = SD_BASE + 4    ' P60 - Chip Select
-    SD_MOSI = SD_BASE + 3    ' P59 - Master Out Slave In
-    SD_MISO = SD_BASE + 2    ' P58 - Master In Slave Out
+    SD_CS   = 60    ' Chip Select (base + 4)
+    SD_MOSI = 59    ' Master Out Slave In (base + 3)
+    SD_MISO = 58    ' Master In Slave Out (base + 2)
+    SD_SCK  = 61    ' Serial Clock (base + 5)
 ```
 
-To use a different 8-pin group, change `SD_BASE` in the `CON` section of each utility.
+Building with `-D SD_PINS_EXTERNAL` selects the external SD header at base pin 16 instead
+(CS 20, MOSI 19, MISO 18, SCK 21). For any other 8-pin group, change the four constants in the
+`CON` section of each utility.
 
 ---
 

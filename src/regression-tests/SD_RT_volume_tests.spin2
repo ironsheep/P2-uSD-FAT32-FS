@@ -862,7 +862,7 @@ PRI fsiNotRun(pTitle)
 ' @param pTitle - The test's title
 
     utils.startTest(pTitle)
-    utils.notePremise(@"fsinfo_sector", fsiSec)
+    utils.notePremiseFor(utils.NEEDS_VOLUME, @"fsinfo_sector", fsiSec)
     utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the volume names no FSInfo sector of its reserved area")
 
 PRI freeSpaceReseedsTest() | bSetup, bRaw, rawStatus, rawNow, planted, plantedSectors, cachedWrong, exactNow, cachedAfter
@@ -953,8 +953,8 @@ PRI fsInfoBackupCase(pTitle, bkValue) | bSetup, status, bVbrSaved, bNearSaved, b
     ifnot bSetup
         ' The sentinel sectors must be reserved sectors that are not the FSInfo: a layout that
         ' has no such room cannot hold the case
-        utils.notePremise(@"reserved_sectors", reserved)
-        utils.notePremise(@"bpb_fsinfo", fsiRel)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"reserved_sectors", reserved)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"bpb_fsinfo", fsiRel)
         utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the volume's reserved area has no free sectors 7 and 21 beside its FSInfo")
         return
     utils.setCheckCountPerTest(7)
@@ -2332,13 +2332,13 @@ PRI skipVolume(pTitle, pReason) | clusters
     readSec(vbrSec, @bootBefore)                        ' bootWritable() and bkWritable() read these two
     if bkSec <> -1
         readSec(bkSec, @bkBefore)
-    utils.notePremise(@"backup_boot_sector", bkSec)
-    utils.notePremise(@"fsinfo_sector", fsiSec)
-    utils.notePremise(@"boot_sector_label_field", bootWritable())
-    utils.notePremise(@"backup_boot_label_field", bkWritable())
+    utils.notePremiseFor(utils.NEEDS_VOLUME, @"backup_boot_sector", bkSec)
+    utils.notePremiseFor(utils.NEEDS_VOLUME, @"fsinfo_sector", fsiSec)
+    utils.notePremiseFor(utils.NEEDS_VOLUME, @"boot_sector_label_field", bootWritable())
+    utils.notePremiseFor(utils.NEEDS_VOLUME, @"backup_boot_label_field", bkWritable())
     clusters, _ := rootShape()
-    utils.notePremise(@"root_clusters", clusters)       ' 0 when the walk failed
-    utils.notePremise(@"root_kept_slots", keepCount)
+    utils.notePremiseFor(utils.NEEDS_VOLUME, @"root_clusters", clusters)       ' 0 when the walk failed
+    utils.notePremiseFor(utils.NEEDS_VOLUME, @"root_kept_slots", keepCount)
     utils.recordNotRunFor(utils.NEEDS_VOLUME, pReason)
 
 PRI lastSlotCase() | bPre, start, labelStatus, walkStatus, bEntry, len, bChain, bBoot, bBk, bSnap
@@ -2670,8 +2670,9 @@ PRI growthCleanup() | bSteps, len, lastClus, cell0, cell1, status, bChain, nChan
     sd.setTestInvalidateCaches()
     len, lastClus := rootShape()
     cell0, status := map.fatCell(0, rootTail)
+    bChain := status == sd.SUCCESS
     cell1, status := map.fatCell(1, rootTail)
-    bChain := len == rootLen AND lastClus == rootTail AND cell0 == rootTailCell[0] AND cell1 == rootTailCell[1]
+    bChain := bChain AND status == sd.SUCCESS AND len == rootLen AND lastClus == rootTail AND cell0 == rootTailCell[0] AND cell1 == rootTailCell[1]
     map.snapRecheck(@rootSnap)
     status, nChanged, firstBad := map.snapUnexpected(@rootSnap, @allowList, 0)
     bClean := status == sd.SUCCESS AND nChanged == 0
@@ -3358,7 +3359,9 @@ PRI restoreAll() : bOk | copyIdx, len, idx, cell, status
             repeat idx from rootLen to len - 1
                 repeat copyIdx from 0 to 1
                     cell, status := map.fatCell(copyIdx, rootChain[idx])
-                    ifnot setCell(copyIdx, rootChain[idx], cell & !map.CELL_MASK)
+                    if status <> sd.SUCCESS                         ' a cell not read is not written: its reserved bits are not known
+                        bOk := FALSE
+                    elseifnot setCell(copyIdx, rootChain[idx], cell & !map.CELL_MASK)
                         bOk := FALSE
         map.chainList(rootClus, @rootChain, CHAIN_MAX)
         ifnot restoreFill()
@@ -3717,10 +3720,12 @@ PRI takeSnap() : bOk | status
     exceptCellA := -1
     exceptCellB := -1
 
-PRI snapAfter(secOne, secTwo, secThree, secFour) : bClean | nAllow, status, nUnexp, firstBad, diffOne, stOne, diffTwo, stTwo
+PRI snapAfter(secOne, secTwo, secThree, secFour) : bClean | nAllow, status, nUnexp, firstBad, diffOne, stOne, diffTwo, stTwo, copyIdx, exStatus, cells[2]
 ' The snapshot read again: no sector changed but those allowed, the four given (-1 for none), any
 ' allowFatWin() added, and both FATs' first sectors, which must still read as before outside FAT[1]
-' and outside the two cells allowFatCells() named since the snapshot was taken.
+' and outside the two cells allowFatCells() named since the snapshot was taken. The oracle proves
+' that of the first sectors itself (the two cells are named to snapExcuseCells() with the
+' before-copies takeSnap() read), and fatMarkSectorSameExcept() proves it again here.
 '
 ' @param secOne - A sector the call may change, or -1
 ' @param secTwo - Another, or -1
@@ -3735,14 +3740,26 @@ PRI snapAfter(secOne, secTwo, secThree, secFour) : bClean | nAllow, status, nUne
 ' @local stOne - Its read's status
 ' @local diffTwo - FAT2's
 ' @local stTwo - Its read's status
+' @local copyIdx - 0 for FAT1, 1 for FAT2
+' @local exStatus - The excuse's status, SUCCESS when both FATs' were taken
+' @local cells - The two clusters allowFatCells() named
 
     allowAdd(secOne)
     allowAdd(secTwo)
     allowAdd(secThree)
     allowAdd(secFour)
     nAllow := map.addVolumeMarkSectors(@allowList, allowCount, ALLOW_MAX)
+    exStatus := sd.SUCCESS
+    if exceptCellA <> -1 OR exceptCellB <> -1
+        cells[0] := exceptCellA
+        cells[1] := exceptCellB
+        repeat copyIdx from 0 to 1
+            if exStatus == sd.SUCCESS
+                exStatus := map.snapExcuseCells(@snapTab, fatSec[copyIdx], @markBefore + copyIdx * SECTOR_BYTES, @cells, 2)
     map.snapRecheck(@snapTab)
     status, nUnexp, firstBad := map.snapUnexpected(@snapTab, @allowList, nAllow)
+    if exStatus <> sd.SUCCESS
+        status := exStatus                              ' a cell that could not be excused fails the verdict, whatever the table says
     if exceptCellA == -1 AND exceptCellB == -1
         diffOne, stOne := map.fatMarkSectorSame(0, @markBefore)
         diffTwo, stTwo := map.fatMarkSectorSame(1, @markBefore + SECTOR_BYTES)

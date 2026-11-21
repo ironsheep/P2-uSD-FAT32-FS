@@ -13,7 +13,8 @@
 ''
 ''   Initializes the SD card (initCardOnly -- never mount) and prints an identification summary
 ''   with debug(), then the machine-readable lines the catalog tools read. Every line this program
-''   prints, in the order it prints it:
+''   prints, in the order it prints it (the forms a line takes in place of another, or inside
+''   one, are listed after the lines):
 ''
 ''     CLOCK: <sysclk Hz>
 ''     init replies: CMD12 $FF, CMD0 tries 1 replies $FFFF_FF01 last $01, probe $0000_0000
@@ -34,8 +35,9 @@
 ''     LAYOUT: lba0=<mbr|vbr|nosig|unread> p1_type=$0C p1_start=$00002000 p1_start_ok=<0|1>
 ''     ID-READ: cid=<n> scr=<n> csd=<n> sdstatus=<n> sector0=<n> vbr=<n|skipped> mid_match=<0|1>
 ''
-''   The ID-READ numbers are the read statuses (0 is SUCCESS). mid_match says the manufacturer ID
-''   of this read is the one init read.
+''   The ID-READ numbers are the read statuses (0 is SUCCESS). mid_match compares ONE byte: it says
+''   the manufacturer ID of this read is the one init read. It is 0 when they differ, and also when
+''   init could not read the CID at all (the driver then holds a manufacturer ID of 0).
 ''
 ''     L1: MID $03 (vendor guess: SanDisk) SE16G SDHC claimed 14GB [FAT32] SD 3.x rev1.0 SN:$4E33_00C4 2018/07
 ''     L2: Class 6, U0, V0, SPI 25000 kHz  [MSWIN4.1]
@@ -49,13 +51,22 @@
 ''                   cid_crc7=<0|1> mdt_ok=<0|1>          (one line)
 ''
 ''   The manufacturer ID is a vendor GUESS, printed beside the ID and never keyed on. The size is
-''   what the CSD CLAIMS: "claimed unknown, CSD unread" stands in when it was not read. L1 carries
+''   what the CSD CLAIMS: "claimed unknown, CSD unread" stands in when it was not read, and
+''   "claimed unknown, CSD structure <n>" when the CSD gives no capacity this program decodes
+''   (a structure other than 0 or 1, or a v1.0 block length under 512). L1 carries
 ''   "crc7-BAD" or "date-INVALID" ahead of SN: when the CID's CRC7 does not match or its date is
 ''   not a month of 1 to 12 with the reserved bits clear. L3 reads "CSD unread" in place of the
 ''   claim when the CSD was not read. A reserved SD Status or SCR value prints "reserved".
+''   Two lines stand in for others:
+''     CID unreadable: L1 and the catalog key lines are withheld    in place of L1, when the CID
+''                                                                  read failed
+''     L2: SPI <kHz> kHz  [<oem>]  (ACMD13 unavailable)             in place of L2's class fields,
+''                                                                  when SD Status was not read
 ''   The product name and OEM id in every line are sanitized: printable ASCII other than space
 ''   and "_" passes, any other byte becomes "?" (an empty name is "-"); pnm_hex carries the
 ''   five bytes exactly. L1 and every key line below it are WITHHELD when the CID read failed.
+''   Characters that the catalog's readers use as separators or anchors ("=", ":", "$", "[", "]")
+''   are not passed in a name either; they too become "?".
 ''
 ''     IDENTIFY-RESULT: answers=<0|1> init_status=<n>   answers is 1 only when L1 was printed
 ''     recovery: state 0 runs 0 rung reached 0 recovered at 0 in 0 ms, L2 saw 0, L5 0
@@ -70,13 +81,24 @@
 ''   be harvested), the product name and OEM id are clean, and REG-CID was printed when the CID
 ''   was read.
 ''
-''   READ-ONLY, WITH THREE CAVEATS. Every call this program makes reads: registers, SD Status and
+''   crc_on_after_stop is the driver's record, not a reading of the card: stop() asks the card
+''   for CMD59(0), and when the card refuses that command the driver still records checking as
+''   off (a refused switch-off is treated as done), so 0 includes a card that refused. Only a
+''   CMD59(0) that drew no reply at all leaves 1.
+''
+''   READ-ONLY, WITH FOUR CAVEATS. Every call this program makes reads: registers, SD Status and
 ''   two sectors. Inside initCardOnly() the driver does more, and a card in a bad state is
 ''   touched by it. (1) The command-CRC probe sends CMD59 and one deliberately wrong command.
-''   (2) When no CMD0 is answered idle, the recovery ladder runs, and its rungs can send CMD12,
-''   a $FD stop token, and a 512-byte $FF block with a bad CRC; a card that checks write CRC
-''   refuses that block, and one that does not may store it. (3) stop() sends CMD0, which ends any
-''   programming a card was still doing, so a card left mid-write can have the write abandoned.
+''   (2) init sends CMD12 first. When no CMD0 is then answered idle, init runs its recovery
+''   ladder, whose rungs send CMD12, a $FD stop token and single clocks; init's ladder never sends
+''   a data block, because init has switched command CRC checking off. (3) If a read in this
+''   program leaves the card's state unknown, the next call runs the driver's recovery ladder,
+''   whose last data rung can send a 512-byte $FF block with a bad CRC. That block goes only to
+''   a card the session has checking write CRC (and not flagged as returning a dummy data CRC),
+''   and only when the ladder saw an idle line and no CMD0 of the run got any reply; a card that
+''   checks write CRC refuses it, and a card that does not is not sent it. (4) stop() sends CMD0,
+''   which ends any programming a card was still doing, so a card left mid-write can have the
+''   write abandoned.
 ''
 ''   Usage: ./run_test.sh ../src/UTILS/SD_card_identify.spin2
 ''
@@ -116,10 +138,15 @@ CON
     LBA0_VBR        = 2
     LBA0_MBR        = 3
 
+    ' A read status for a read that has not run: no driver status takes this value.
+    ST_NOT_RUN      = -1000
+
 ' Enable register access for CID/SCR/SD Status reads.
-' SD_INCLUDE_HEALTH is here for ONE method: getCommandCRCProbe(). It carries the CRCP_*
-' verdict that is the whole point of the CRC scan below -- cardCapabilities() alone
-' cannot distinguish a card that ENFORCES from one that merely accepted CMD59.
+' SD_INCLUDE_HEALTH gates the getters go() calls to show what init and recovery saw:
+' getInitCmdReplies(), getLastInitProbe(), getLastReplyFault() and getCardRecovery(), and
+' getCommandCRCProbe(). The last carries the CRCP_* verdict that is the whole point of the
+' CRC scan below -- cardCapabilities() alone cannot distinguish a card that ENFORCES from one
+' that merely accepted CMD59. Without the define the program does not build.
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_RAW
 #define SD_INCLUDE_REGISTERS
@@ -176,13 +203,14 @@ DAT
     flagTxt       BYTE    0[32]
     emptyStr      BYTE    0
 
-    ' Read statuses, and what the reads showed
-    cidSt         LONG    0
-    scrSt         LONG    0
-    csdSt         LONG    0
-    sdstSt        LONG    0
-    s0St          LONG    0
-    vbrSt         LONG    0
+    ' Read statuses, and what the reads showed. A status is ST_NOT_RUN until its read runs, so a
+    ' read that never happened cannot pass for SUCCESS (0).
+    cidSt         LONG    ST_NOT_RUN
+    scrSt         LONG    ST_NOT_RUN
+    csdSt         LONG    ST_NOT_RUN
+    sdstSt        LONG    ST_NOT_RUN
+    s0St          LONG    ST_NOT_RUN
+    vbrSt         LONG    ST_NOT_RUN
     vbrTried      LONG    0
     midMatch      LONG    0
     cidCrcMatch   LONG    0                     ' 1 when the CID read matches its own CRC7 and end bit; set by readRegisters()
@@ -195,7 +223,6 @@ DAT
 
     ' Self-check state
     regCidEmitted LONG    0                    ' REG-CID was printed
-    nameBad       LONG    0                    ' the sanitizer let a byte through that it must not
 
     ' Card type strings
     ctSDSC        BYTE    "SDSC", 0
@@ -259,7 +286,9 @@ PUB go() | status, state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l
     ' initCardOnly() starts the worker cog before it initializes the card, so it is stopped on
     ' both paths; stop() is safe when the worker never started. Its status and the CRC mode it
     ' handed the card back in are printed: a card left checking command CRC fails the next
-    ' firmware's placeholder CRCs.
+    ' firmware's placeholder CRCs. commandCRCChecking() is the driver's record: a CMD59(0) the card
+    ' refused is recorded as off, so 0 includes that case, and only a CMD59(0) with no reply at
+    ' all leaves it 1.
     stopStatus := sd.stop()
     crcOn := sd.commandCRCChecking()
     fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"STOP: status=%d crc_on_after_stop=%d", stopStatus, (crcOn <> 0) ? 1 : 0)
@@ -357,13 +386,15 @@ PRI displayCardID() : answers | ocr, sizeMB, spiHz, psn, mdtYear, mdtMonth, ...
         debug("CID unreadable: L1 and the catalog key lines are withheld")
 
     ' Line 2: performance + OEM
+    ' The clock is composed as plain text: udec_ would group 25000 as 25_000.
+    fmt.sFormatStr1(@txtA, 12, @"%d", (spiHz + 500) / 1000)
     if sdstSt == sd.SUCCESS
         speedClassText(sdst_buf[8])
         uhsGradeText(sdst_buf[14] >> 4)
         videoClassText(sdst_buf[15])
-        debug("L2: ", zstr_(@clsTxt), ", ", zstr_(@uhsTxt), ", ", zstr_(@vidTxt), ", SPI ", udec_((spiHz + 500) / 1000), " kHz  [", zstr_(@oemBuf), "]")
+        debug("L2: ", zstr_(@clsTxt), ", ", zstr_(@uhsTxt), ", ", zstr_(@vidTxt), ", SPI ", zstr_(@txtA), " kHz  [", zstr_(@oemBuf), "]")
     else
-        debug("L2: SPI ", udec_((spiHz + 500) / 1000), " kHz  [", zstr_(@oemBuf), "]  (ACMD13 unavailable)")
+        debug("L2: SPI ", zstr_(@txtA), " kHz  [", zstr_(@oemBuf), "]  (ACMD13 unavailable)")
 
     ' Line 3: CSD claim + driver warning flags (for analysis). The claim is read from the CSD
     ' this program read; the driver's own copy would hold its default when init could not read one.
@@ -511,7 +542,7 @@ PRI emitVerdict() | p_reason
         p_reason := @"CRC7 routine does not reproduce the CMD0 and CMD8 check values"
     elseif lines.truncated()
         p_reason := @"a machine line reached the buffer cap"
-    elseif nameBad
+    elseif cidSt == sd.SUCCESS and not (nameClean(@pnmKey) and nameClean(@oidKey))
         p_reason := @"the product name or OEM id sanitizer passed a byte it must not"
     elseif cidSt == sd.SUCCESS and not regCidEmitted
         p_reason := @"the CID was read and no REG-CID line was printed"
@@ -532,7 +563,7 @@ PRI emitCatalogKeys(mid, prv, psn, mdtYear, mdtMonth, spiHz, cidCrcOk, dateOk) |
 '   longs are digit-grouped with underscores       -> "$3584_1E2E", "350_000_000"
 '   udec_ groups anything >= 1000                  -> a 2025/7 date became "2_02507"
 ' The grouping is the dangerous one: harvest_catalog.sh reads numeric fields with
-' awk`s "+0", and awk parses "2_500" as 2. Every rate, timing and clock in a swept
+' awk's "+0", and awk parses "2_500" as 2. Every rate, timing and clock in a swept
 ' catalog would be silently truncated to its leading digits.
 '
 ' So machine lines are composed here and emitted as a single plain string. A
@@ -582,10 +613,11 @@ PRI sanitizeName(p_dst, p_src, byteCnt) | len, idx, ch
 '
 ' The field is space- or NUL-padded in the CID, and a trailing space inside a key would make two
 ' spellings of one card, so the padding is cut first. Of what is left, printable ASCII other than
-' space and "_" passes; any other byte becomes "?". A space would end a key=value field and "_"
-' separates the parts of a key. A field that is all padding is "-", never empty, because an
-' empty value drops the field from a key=value line. nameBad is set if a byte that must not be
-' there gets through, which the self-check reports.
+' space, "_", "=", ":", "$", "[" and "]" passes; any other byte becomes "?". A space would end a
+' key=value field, "_" separates the parts of a key, and the others are what the catalog's readers
+' search for to find a field, so a name holding one could be read as a field. A field that is all
+' padding is "-", never empty, because an empty value drops the field from a key=value line. The
+' self-check tests the finished names with nameClean().
 '
 ' @param p_dst - Pointer to a buffer of at least byteCnt + 1 bytes
 ' @param p_src - Pointer to the field in the CID
@@ -609,16 +641,35 @@ PRI sanitizeName(p_dst, p_src, byteCnt) | len, idx, ch
     else
         repeat idx from 0 to len - 1
             ch := BYTE[p_src][idx]
-            if ch >= $21 and ch <= $7E and ch <> "_"
+            if ch >= $21 and ch <= $7E and ch <> "_" and ch <> "=" and ch <> ":" and ch <> "$" and ch <> "[" and ch <> "]"
                 BYTE[p_dst][idx] := ch
             else
                 BYTE[p_dst][idx] := "?"
     BYTE[p_dst][len] := 0
 
-    repeat idx from 0 to len - 1
-        ch := BYTE[p_dst][idx]
-        if ch < $21 or ch > $7E or ch == "_"
-            nameBad := TRUE
+
+PRI nameClean(p_name) : bClean | idx, ch
+' Whether a sanitized name is fit for a key: not empty, and every byte printable ASCII other than
+' space and the characters the catalog's readers use as separators or anchors. Written apart from
+' sanitizeName(), and run on the buffers the key lines are built from, so a byte the sanitizer
+' let through, or a buffer overwritten after it, is found.
+'
+' @param p_name - Pointer to a zero-terminated name
+' @returns bClean - TRUE when every byte is acceptable
+' @local idx - Byte index
+' @local ch - The byte under test
+
+    bClean := BYTE[p_name] <> 0
+    idx := 0
+    repeat while BYTE[p_name][idx] <> 0
+        ch := BYTE[p_name][idx++]
+        case ch
+            "_", "=", ":", "$", "[", "]":
+                bClean := FALSE
+            $21..$7E:
+                ' acceptable
+            other:
+                bClean := FALSE
 
 
 PRI getSDSpecVersion(^sd.scr_t p_scr) : p_version | scrStruct, sdSpec, spec3, spec4, specX
@@ -695,7 +746,8 @@ PRI csdSectorCount(p_csd) : sectors | csdVer, cSize, cMult, readBlLen
 ' Bit n of the register is in byte 15 - n/8, bit n mod 8.
 '
 ' @param p_csd - Pointer to the 16 CSD bytes
-' @returns sectors - Claimed 512-byte sectors, or 0
+' @returns sectors - Claimed 512-byte sectors (a count of 2^32, a CSD v2.0 card of exactly 2 TiB,
+'                    is returned as $FFFF_FFFF), or 0
 ' @local csdVer - CSD_STRUCTURE
 ' @local cSize - C_SIZE
 ' @local cMult - C_SIZE_MULT
@@ -705,7 +757,10 @@ PRI csdSectorCount(p_csd) : sectors | csdVer, cSize, cMult, readBlLen
     csdVer := BYTE[p_csd] >> 6
     if csdVer == 1
         cSize := ((BYTE[p_csd + 7] & $3F) << 16) | (BYTE[p_csd + 8] << 8) | BYTE[p_csd + 9]
-        sectors := (cSize + 1) << 10
+        if cSize == $3F_FFFF
+            sectors := $FFFF_FFFF                                               ' exactly 2 TiB is 2^32 sectors: held at the largest count a long holds
+        else
+            sectors := (cSize + 1) << 10
     elseif csdVer == 0
         cSize := ((BYTE[p_csd + 6] & $03) << 10) | (BYTE[p_csd + 7] << 2) | (BYTE[p_csd + 8] >> 6)
         cMult := ((BYTE[p_csd + 9] & $03) << 1) | (BYTE[p_csd + 10] >> 7)
@@ -802,7 +857,7 @@ PRI detectLayout()
     p1Start := 0
     p1StartOk := FALSE
     vbrTried := FALSE
-    vbrSt := 0
+    vbrSt := ST_NOT_RUN
     lba0Kind := LBA0_UNREAD
     fsPtr := @fsUnread
     fmt.sFormatStr0(@oemBuf, 9, @"n/a")

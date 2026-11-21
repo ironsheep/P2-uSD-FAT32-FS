@@ -5,7 +5,7 @@
 ''   Author..... Stephen M. Moraco
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... Sep 2022
-''   Updated.... 29 Sep 2022
+''   Updated.... 20 Nov 2026
 ''
 '' =========================================================================================
 
@@ -43,14 +43,17 @@ PUB prepStackForCheck(pStack, nStackLongCt) | pEndStackMark
 '' THE CALLER MUST DECLARE ONE SPARE LONG IMMEDIATELY AFTER THE STACK BUFFER. That long
 '' is this object's memory and this method writes DO_NOT_WRITE_MARK into it.
 ''
-'' *** DO NOT LET THAT SENTINEL SHARE AN ADDRESS WITH ANY OTHER GUARD. *** A consumer
-'' that also keeps a byte-fill guard (see initByteGuard below) must place a spacer long
-'' between the two, because the two detectors demand DIFFERENT VALUES AT THE SAME ADDRESS
-'' ($addee5e5 vs the fill byte) and only the last writer wins. In micro_sd_fat32_fs a shared
-'' address made its own guard lose every time, so checkStackGuard() became a stuck-at-FAIL
-'' detector, and once that check was escalated to the caller every single command returned
-'' E_STACK_OVERFLOW (-26) on a stack that had not overflowed. See the DAT comment at
-'' micro_sd_fat32_fs.spin2 'WORKER COG STACK' for the full account.
+'' THE GUARD IS THAT ONE LONG. A write that lands past it without touching it (a frame that
+'' reserves longs past the end and does not write the first of them, or a pointer write beyond
+'' the end) leaves it intact, and isStackGuardIntact() still answers TRUE. A consumer that needs
+'' a wider zone adds a byte-fill guard after a spacer long (initByteGuard() and
+'' isByteGuardIntact() below).
+''
+'' *** DO NOT LET THAT SENTINEL SHARE AN ADDRESS WITH ANY OTHER GUARD. *** Two detectors that
+'' demand different values at one address ($addee5e5 here, the fill byte there) cannot both be
+'' satisfied: the last writer wins, and the other detector then reports a broken guard on every
+'' check, on a stack that never overflowed. A consumer that also keeps a byte-fill guard places a
+'' spacer long between the two (micro_sd_fat32_fs.spin2, the DAT comment at 'WORKER COG STACK').
     pEndStackMark := @LONG[pStack][nStackLongCt]
     longfill(pStack, NOT_WRITTEN_MARK, nStackLongCt)
     LONG[pEndStackMark] := DO_NOT_WRITE_MARK
@@ -73,7 +76,7 @@ PUB checkStack(pStack, nStackLongCt)
 ''
 '' Use isStackGuardIntact() instead when the caller wants to survive the finding.
     ifnot isStackGuardIntact(pStack, nStackLongCt)
-        debug("^^^ STACK Overflow! Depth greater than ", udec(nStackLongCt),  " longs")
+        debug("^^^ STACK Overflow! Depth greater than ", udec_(nStackLongCt),  " longs")
         lockupForAnly()
 
 PUB getStackDepth(pStack, nStackLongCt) : depth | idx
@@ -104,16 +107,21 @@ PUB getStackDepth(pStack, nStackLongCt) : depth | idx
 '' distinguishes an overflow) and with a caller-owned "have I prepped this stack" flag
 '' (which distinguishes case 2 -- see micro_sd_fat32_fs's stack_prepped). The object cannot
 '' own that flag: it serves many stacks and holds no per-stack state.
+''
+'' A stack of no longs has a depth of 0, and nothing is read.
     depth := 0
+    if nStackLongCt < 1                                 ' from -1 to 0 would read the long before the stack
+        return
     repeat idx from nStackLongCt - 1 to 0
         if LONG[pStack][idx] <> NOT_WRITTEN_MARK
             depth := idx + 1
             quit
 
 PUB reportStackUse(pStack, nStackLongCt) | nUsed
-'' Write stack usage to debug()
+'' Write stack usage to debug(), for a program read by a person: nothing in this project's
+'' regression or diagnostic programs calls it, and no host tool parses the line.
     nUsed := getStackDepth(pStack, nStackLongCt)
-    debug("^^^ STACK used ", udec(nUsed), " of ", udec(nStackLongCt))
+    debug("^^^ STACK used ", udec_(nUsed), " of ", udec_(nStackLongCt))
 
 PUB initByteGuard(pGuard, nGuardBytes, guardByte)
 '' Fill a byte-fill guard zone with its sentinel byte.
@@ -131,9 +139,14 @@ PUB firstCorruptOffset(pGuard, nGuardBytes, guardByte) : offset
 ''
 '' @returns offset - 0..nGuardBytes-1 of the first corrupted byte, or -1 when the guard is whole
 ''
-'' Returning the OFFSET rather than a bool lets each consumer keep its own message wording
-'' while sharing one scan (consumers include the driver's checkStackGuard and
-'' isp_rt_utilities' checkGuard).
+'' It is the scan behind isByteGuardIntact(), and returns the offset so a caller can name the
+'' byte. The driver's checkStackGuard() and isp_rt_utilities' checkGuard() keep scans of their
+'' own and do not call it.
+''
+'' A zone of no bytes is no guard: it returns 0, never -1, so a call with nGuardBytes below 1
+'' cannot read as an intact guard.
+    if nGuardBytes < 1                                  ' from 0 to -1 would read the byte before the zone
+        return 0
     repeat offset from 0 to nGuardBytes - 1
         if BYTE[pGuard][offset] <> guardByte
             return offset
@@ -146,7 +159,10 @@ PUB isByteGuardIntact(pGuard, nGuardBytes, guardByte) : bIntact
     bIntact := (firstCorruptOffset(pGuard, nGuardBytes, guardByte) == -1)
 
 PUB testReport(pStack, nStackLongCt, pTestId, testStatus) | pResult
-'' Write test pass/fail to debug(), report stack use, check the guard, then HALT this cog if the test failed
+'' Write test pass/fail to debug(), report stack use, check the guard, then HALT this cog if the
+'' test failed or the guard is broken: the cog loops for ever, for a person to read the lines
+'' above. For an interactive program; nothing in this project's regression or diagnostic
+'' programs calls it.
     pResult := (testStatus == TST_PASS) ? @rsltPass : @rsltFail
     debug("+++ ---------")
     debug("+++ TEST [", zstr_(pTestId), "] - ", zstr_(pResult))
@@ -158,11 +174,13 @@ PUB testReport(pStack, nStackLongCt, pTestId, testStatus) | pResult
         lockupForAnly()
 
 PUB dumpStack(pStack, nStackLongCt)
-'' Dump stack memory
+'' Dump stack memory, the guard long included. For an interactive program; nothing in this
+'' project's regression or diagnostic programs calls it.
     dbgMemDump(@"TASK Stack", pStack, (nStackLongCt + 1) * 4)
 
 PUB dbgMemDump(pMessage, pBytes, lenBytes) | rowCount, pCurrByte, lastRowByteCount, bytesSoFar
-'' Dump rows of hex values with address preceding
+'' Dump rows of hex values with address preceding. For an interactive program; isp_rt_utilities
+'' has a dump of its own, in another format, and nothing in this project calls this one.
 
     if pMessage
         debug("** ", zstr_(pMessage), ":")

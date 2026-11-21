@@ -7,7 +7,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 20 NOV 2026
+''   Updated.... 21 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -21,12 +21,14 @@
 ''   signatureOk() .......... the sector ends in $55 $AA
 ''   partitionType() ........ a partition-table entry's type byte
 ''   partitionStart() ....... a partition-table entry's first sector
+''   partitionSize() ........ a partition-table entry's length in sectors
 ''   isFat32Type() .......... a type byte that names FAT32, $0B or $0C
 ''   hasBootJump() .......... the sector starts with a boot jump, $EB xx $90 or $E9
 ''   bytesAt() .............. bytes at an offset equal a reference
 ''   bytesPerSector(), sectorsPerCluster(), reservedSectors(), fatCount(), fatSectors(),
-''   rootCluster() .......... a FAT32 boot sector's fields
-''   isFat32BootSector() .... THE STRICT RULE: a FAT32 boot sector whose fields can be trusted
+''   rootCluster(), totalSectors() ... a FAT32 boot sector's fields
+''   isFat32BootSector() .... THE STRICT RULE: a FAT32 boot sector with the fields a writer that
+''                            places sectors from them needs, each in range
 ''   looksLikeFat32Boot() ... A RECOGNITION TEST, NOT AN ACCEPTANCE: worth examining as one
 ''
 ''   THE FAT32 ACCEPT RULE, PER USE. The instruments that read a boot sector do different things
@@ -35,11 +37,16 @@
 ''
 ''   isFat32BootSector(), strict: the signature, 512 bytes per sector, sectors per cluster a power
 ''   of two from 1 to 128, at least one reserved sector, one or two FATs, a FAT length, a root
-''   cluster of 2 or more, and "FAT32" at offset 82. SD_hs_load_arm uses it at sector 0 and at
-''   partition 1's first sector. It computes from these fields where its own scratch file's
-''   clusters lie and writes there, so a field read wrong sends its writes somewhere else. A
-''   sector that fails ends the run before anything is written, and nothing passes by default,
-''   so the stricter the test the safer the arm.
+''   cluster of 2 or more, a total sector count (BPB_TotSec32) of at least one, the FAT12/FAT16
+''   fields the FAT32 specification requires to be zero (BPB_RootEntCnt, BPB_TotSec16,
+''   BPB_FATSz16) zero, a file system version (BPB_FSVer) of 0:0, and "FAT32" at offset 82. The
+''   driver's mount() refuses a volume that breaks any of the zero-field or version rules, so the
+''   strict rule turns away nothing the driver mounts for those. SD_hs_load_arm uses it on the
+''   boot sector that partition 1 of sector 0's partition table names, the one the driver
+''   mounts. It computes from these fields where its own scratch file's clusters lie and writes
+''   there, so a field read wrong sends its writes somewhere else. A sector that fails ends the
+''   run before anything is written, and nothing passes by default, so the stricter the test the
+''   safer the arm.
 ''
 ''   looksLikeFat32Boot(), loose: a jump opcode ($EB or $E9) and "FAT3" at offset 82, and nothing
 ''   about the fields. SD_init_ladder_probe uses it on sector 0 alone, to choose how sector 0 is
@@ -53,9 +60,10 @@
 ''   count, FAT count and FAT length: the fields it needs to find the end of the last FAT), which
 ''   refuses unless they read. A caller never trusts a field on this test alone.
 ''
-''   Neither is used by SD_card_census, which prints the bytes of sector 0 and partition 1's boot
-''   sector and judges nothing, or by SD_card_identify, which names what each says it is from
-''   hasBootJump() and the text at the name offsets, and writes nothing.
+''   Neither accept rule is used by SD_card_census, which reads partition 1's boot sector when
+''   sector 0's signature (signatureOk()) and entry 1's type (isFat32Type()) allow, and prints
+''   its bytes; or by SD_card_identify, which names what each says it is from hasBootJump() and
+''   the text at the name offsets, and writes nothing.
 ''
 '' =================================================================================================
 
@@ -75,6 +83,7 @@ CON
     PART_ENTRIES        = 4
     PART_TYPE_AT        = 4
     PART_START_AT       = 8
+    PART_SIZE_AT        = 12
     PART_TYPE_FAT32_CHS = $0B
     PART_TYPE_FAT32_LBA = $0C
 
@@ -83,7 +92,12 @@ CON
     BPB_SEC_PER_CLUS    = 13                                    ' byte
     BPB_RSVD_SEC_CNT    = 14                                    ' word
     BPB_NUM_FATS        = 16                                    ' byte
+    BPB_ROOT_ENT_CNT    = 17                                    ' word, 0 on FAT32
+    BPB_TOT_SEC16       = 19                                    ' word, 0 on FAT32
+    BPB_FAT_SZ16        = 22                                    ' word, 0 on FAT32
+    BPB_TOT_SEC32       = 32                                    ' long
     BPB_FAT_SZ32        = 36                                    ' long
+    BPB_FS_VER          = 42                                    ' word, 0 (version 0:0)
     BPB_ROOT_CLUS       = 44                                    ' long
     BS_FIL_SYS_TYPE     = 82                                    ' eight bytes of text, "FAT32   "
 
@@ -124,6 +138,16 @@ PUB partitionStart(p_sec, entryIdx) : startLba
 '' @returns startLba - The entry's first sector, as stored
 
     startLba := fieldLong(p_sec, PART_TABLE_OFFSET + PART_ENTRY_BYTES * entryIdx + PART_START_AT)
+
+
+PUB partitionSize(p_sec, entryIdx) : nSectors
+'' The length in sectors of one partition-table entry of sector 0.
+''
+'' @param p_sec - Pointer to sector 0's 512 bytes
+'' @param entryIdx - The entry, 0 to 3 (0 is partition 1)
+'' @returns nSectors - The entry's length, as stored (a long: a value of 2^31 or more reads negative)
+
+    nSectors := fieldLong(p_sec, PART_TABLE_OFFSET + PART_ENTRY_BYTES * entryIdx + PART_SIZE_AT)
 
 
 PUB isFat32Type(partType) : bIs
@@ -218,11 +242,22 @@ PUB rootCluster(p_sec) : rootClus
     rootClus := fieldLong(p_sec, BPB_ROOT_CLUS)
 
 
+PUB totalSectors(p_sec) : nSectors
+'' A FAT32 boot sector's total sector count (BPB_TotSec32, the long at 32): the volume's length
+'' from its boot sector.
+''
+'' @param p_sec - Pointer to the boot sector's 512 bytes
+'' @returns nSectors - The value as stored (a long: a value of 2^31 or more reads negative)
+
+    nSectors := fieldLong(p_sec, BPB_TOT_SEC32)
+
+
 PUB isFat32BootSector(p_sec) : bOk | spc
 '' THE STRICT RULE (see the header for who uses it and why): the signature, 512 bytes per
 '' sector, sectors per cluster a power of two from 1 to 128, at least one reserved sector, one
-'' or two FATs, a FAT length of at least one sector, a root cluster of 2 or more, and the type
-'' text "FAT32" at offset 82.
+'' or two FATs, a FAT length of at least one sector, a root cluster of 2 or more, a total sector
+'' count of at least one, BPB_RootEntCnt, BPB_TotSec16 and BPB_FATSz16 zero, BPB_FSVer 0, and
+'' the type text "FAT32" at offset 82.
 ''
 '' @param p_sec - Pointer to the sector's 512 bytes
 '' @returns bOk - TRUE when every test holds
@@ -243,6 +278,12 @@ PUB isFat32BootSector(p_sec) : bOk | spc
     if fatSectors(p_sec) < 1
         return
     if rootCluster(p_sec) < 2
+        return
+    if totalSectors(p_sec) == 0
+        return
+    if fieldWord(p_sec, BPB_ROOT_ENT_CNT) <> 0 or fieldWord(p_sec, BPB_TOT_SEC16) <> 0 or fieldWord(p_sec, BPB_FAT_SZ16) <> 0
+        return
+    if fieldWord(p_sec, BPB_FS_VER) <> 0
         return
     if not bytesAt(p_sec, BS_FIL_SYS_TYPE, @"FAT32", 5)
         return

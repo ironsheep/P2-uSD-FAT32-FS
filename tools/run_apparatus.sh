@@ -3,17 +3,45 @@
 #
 # WHAT IT RUNS. Every .expect file in src/regression-tests/apparatus/ names one run: a probe
 # source (source=, relative to that directory), the -D symbols it is built with (defines=, space
-# separated; CONTROL builds a probe's control twin) and the run_test.sh -t it needs (timeout=).
-# Each is run through ./run_test.sh, one after another, and the command is echoed before it runs.
-# The probes are deliberately wrong programs: each makes exactly one thing go wrong, and its
-# .expect states what the log must then hold (the keys rv_compare_expect in lib_verdict.sh
-# defines). The control twin, built from the same source with -D CONTROL, must pass.
+# separated; CONTROL builds a probe's control twin), the run_test.sh -t it needs (timeout=) and,
+# when the arm needs one, the run_test.sh --silence budget (silence=). Each is run through
+# ./run_test.sh, one after another, and the command is echoed before it runs. The probes are
+# deliberately wrong programs: each makes exactly one thing go wrong, and its .expect states what
+# the log must then hold (the keys rv_compare_expect in lib_verdict.sh defines). The control twin,
+# built from the same source with -D CONTROL, must pass.
+#
+# THE ROSTER. The arms the apparatus is made of are listed below (APPARATUS_ROSTER), one .expect
+# name each. An .expect the roster does not name, and a name the roster holds with no .expect, are
+# each a failure: an arm cannot be added, lost or deleted without this file saying so, and this
+# file is in the framework digest. Add an arm here when its .expect is added.
+#
+# THE BUILD EACH .expect STATES. Before anything runs, every .expect is held to its file name and
+# its source: source= must name <stem>.spin2, where <stem> is the .expect's name up to its first
+# dot (RT_apparatus_guard.control.expect builds RT_apparatus_guard.spin2); for an apparatus probe
+# (RT_apparatus_*), <stem>.control.expect must carry CONTROL in defines= and no other arm may; every
+# defines= symbol must be one that an #ifdef, #ifndef, #elseifdef or #elseifndef line tests, in the
+# source or in the framework (isp_rt_*.spin2, isp_bus_monitor, isp_stack_check, the driver); and
+# every symbol a probe source tests that it does not #define itself must have an arm that defines
+# it (SD_PINS_EXTERNAL, which --external passes, and names that begin with __ excepted). After each
+# run, the log run_test.sh wrote must record that build: its BINARY line's src= the source, and its
+# BUILD line's defines= exactly the arm's symbols (and SD_PINS_EXTERNAL with --external).
 #
 # HOW IT JUDGES. Each run's log, the one run_test.sh names on its "Log file:" line, and its exit
 # code go to rv_compare_expect, the function check_runner_verdicts.sh proves against canned logs.
-# One line is printed per run: MATCH, or MISMATCH with every disagreement. A probe source with no
-# .expect for its probe build or for its control build is reported as MISSING, so a twin cannot
-# drop out unnoticed.
+# Three keys are judged here, beside it:
+#   host_expect   text each of which ('|' separated) must appear in the host's own reading of the
+#                 declaration (rv_scan_markers' RV_EXP_WHY, the reason run_test.sh prints after
+#                 "(and: the transcript is not what the suite declared: ")
+#   host_clock    the same for the host's clock rules (RV_CLK_WHY, printed after "(and: clock: ")
+#   nonce_differs_from
+#                 the name of an arm run earlier in this run whose log, like this one's, carries a
+#                 "* PER-RUN NONCE: $XXXX_XXXX" line: the two nonces must both be found and differ, so
+#                 a perRunNonce() that answered the same value in two runs fails
+# Each of these is read from the run's own log with lib_verdict.sh's functions, so a host rule
+# whose effect the framework's own failure would hide (the exit is 5 either way) is still shown
+# to fire. One line is printed per run: MATCH, or MISMATCH with every disagreement. A probe source
+# with no .expect for its probe build or for its control build is reported as MISSING, so a twin
+# cannot drop out unnoticed.
 #
 # Every probe downloads to the P2. The filemap probe and the mount arms need a FAT32 card in the
 # socket; the filemap probe writes three free clusters, three FAT cells per FAT and one root
@@ -25,20 +53,23 @@
 #                   --build-only (the one compile command, so nothing here can drift from it), and
 #                   run and download nothing (no hardware is touched). Each command is echoed first.
 #                   --compile-only is the same flag under its earlier name
-#   --only          run only the .expect named NAME (its file name without .expect); repeatable
+#   --only          run only the .expect named NAME (its file name without .expect); repeatable. A
+#                   NAME no .expect has is refused (exit 2) before anything runs
 #   --external      pass --external to run_test.sh (the external SD header)
 #   --usb-dump      pass -u to run_test.sh: pnut-term-ts also dumps the raw USB bytes, below its
 #                   text decoding, so a run that emits non-text bytes keeps them exactly
 # Each run's run_test.sh console is kept in logs/run_apparatus_<timestamp>/<NAME>.console.
-# Exit: 0 every run matched its .expect and no twin is missing (--build-only: every build
-#       compiled and no twin is missing); 1 a mismatch, a missing .expect or (--build-only) a
-#       build that did not compile; 2 cannot run (not in tools/, no lib_verdict.sh, no .expect
-#       files).
+# Exit: 0 every run matched its .expect, the roster and the .expect files agree, every .expect
+#       states a consistent build and no twin is missing (--build-only: every build compiled, and
+#       the same static checks hold); 1 a mismatch, a roster or build disagreement, a missing
+#       .expect or (--build-only) a build that did not compile; 2 cannot run (not in tools/, no
+#       lib_verdict.sh, no .expect files, bad usage, an --only NAME no .expect has).
 #
 # THE FRAMEWORK'S PROOF. A full run (no --only, not --list, not --build-only) records its outcome in
 # logs/apparatus_green.txt against the digest of the framework's files (rv_framework_digest in
-# lib_verdict.sh): green when every run matched, red otherwise. run_regression.sh reads that record
-# and says in its result line when the framework it ran on has no green run behind it.
+# lib_verdict.sh): green when every run matched and every static check held, red otherwise.
+# run_regression.sh reads that record and says in its result line when the framework it ran on has
+# no green run behind it.
 #
 # Kept bash 3.2 clean for macOS, as lib_verdict.sh is.
 
@@ -62,6 +93,125 @@ EXTERNAL=false
 USB_DUMP=false
 ONLY=()
 
+# THE ROSTER: every arm of the apparatus, by its .expect name, one per line.
+APPARATUS_ROSTER='
+RT_apparatus_busmon
+RT_apparatus_busmon.control
+RT_apparatus_clockprobe
+RT_apparatus_clockprobe.control
+RT_apparatus_cogs
+RT_apparatus_cogs.control
+RT_apparatus_cogs.helper_left
+RT_apparatus_cogs.left_noted
+RT_apparatus_expect
+RT_apparatus_expect.all_not_run
+RT_apparatus_expect.alt_code
+RT_apparatus_expect.alt_code_other
+RT_apparatus_expect.assert_swap
+RT_apparatus_expect.bad_needs
+RT_apparatus_expect.build_by_premise
+RT_apparatus_expect.build_no_symbol
+RT_apparatus_expect.build_symbol
+RT_apparatus_expect.build_symbol_present
+RT_apparatus_expect.clock_end
+RT_apparatus_expect.control
+RT_apparatus_expect.empty_records
+RT_apparatus_expect.extra_record
+RT_apparatus_expect.extra_test
+RT_apparatus_expect.late_count
+RT_apparatus_expect.listed_assert
+RT_apparatus_expect.listed_count
+RT_apparatus_expect.listed_refused
+RT_apparatus_expect.listed_undeclared
+RT_apparatus_expect.needs_card_has
+RT_apparatus_expect.needs_mismatch
+RT_apparatus_expect.notecard_bad_mask
+RT_apparatus_expect.notecard_conflict
+RT_apparatus_expect.premise
+RT_apparatus_expect.premise_by_build
+RT_apparatus_expect.premise_missing
+RT_apparatus_expect.premise_refused
+RT_apparatus_expect.premise_wrong_code
+RT_apparatus_expect.records
+RT_apparatus_expect.records_refused
+RT_apparatus_expect.scores_neg
+RT_apparatus_expect.short_record
+RT_apparatus_expect.skip_family
+RT_apparatus_expect.unbalanced_records
+RT_apparatus_expect.undeclared
+RT_apparatus_expect.unnamed_entry
+RT_apparatus_expect.unnamed_not_run
+RT_apparatus_expect.zero_tests
+RT_apparatus_filemap
+RT_apparatus_filemap.control
+RT_apparatus_filemap.restore_skip
+RT_apparatus_filemap.stamp_off
+RT_apparatus_guard
+RT_apparatus_guard.control
+RT_apparatus_hang_b
+RT_apparatus_hang_b.control
+RT_apparatus_hang_b.resume
+RT_apparatus_hang_c
+RT_apparatus_hang_c.control
+RT_apparatus_hang_kinds
+RT_apparatus_hang_kinds.cog_dead_cut
+RT_apparatus_hang_kinds.control
+RT_apparatus_hang_kinds.frozen
+RT_apparatus_hang_kinds.guard_zero
+RT_apparatus_hang_kinds.silence
+RT_apparatus_helpers
+RT_apparatus_helpers.control
+RT_apparatus_helpers.early_sub
+RT_apparatus_helpers.empty_match
+RT_apparatus_helpers.nonce_rerun
+RT_apparatus_helpers.self_match
+RT_apparatus_identity
+RT_apparatus_identity.balanced
+RT_apparatus_identity.control
+RT_apparatus_notrun
+RT_apparatus_notrun.control
+RT_apparatus_observer
+RT_apparatus_observer.arrays_refused
+RT_apparatus_observer.control
+RT_apparatus_observer.foreign
+RT_apparatus_observer.helper_launch_no_reg
+RT_apparatus_observer.helper_launch_no_stack
+RT_apparatus_observer.helper_reregister
+RT_apparatus_observer.helper_unregistered
+RT_apparatus_observer.helper_unreported
+RT_apparatus_observer.late_wipe
+RT_apparatus_observer.launch_fail
+RT_apparatus_observer.suite_dies
+RT_apparatus_observer.suite_full
+RT_apparatus_observer.suite_guard
+RT_apparatus_observer.suite_unused
+RT_apparatus_observer.worker_overflow
+RT_apparatus_observer.worker_sat
+RT_apparatus_oracle
+RT_apparatus_oracle.control
+RT_apparatus_oracle.drop_expect
+RT_apparatus_oracle.wrong_answer
+RT_apparatus_require_setup
+RT_apparatus_require_setup.control
+RT_apparatus_scoring
+RT_apparatus_scoring.control
+RT_apparatus_shortfall
+RT_apparatus_shortfall.control
+RT_apparatus_stack
+RT_apparatus_stack.control
+RT_apparatus_timeout
+RT_apparatus_timeout.control
+RT_apparatus_tracking
+RT_apparatus_tracking.control
+RT_apparatus_tracking.past_map
+RT_apparatus_watch
+RT_apparatus_watch.control
+RT_apparatus_watch.foreign_cog
+SD_RT_mount_tests.cogmap_neg
+SD_RT_mount_tests.control
+SD_RT_mount_tests.stack_neg
+'
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --list)         LIST_ONLY=true; shift ;;
@@ -71,7 +221,7 @@ while [[ $# -gt 0 ]]; do
             ONLY+=("$2"); shift 2 ;;
         --external)     EXTERNAL=true; shift ;;
         --usb-dump)     USB_DUMP=true; shift ;;
-        -h|--help)      sed -n '2,43p' "$0"; exit 0 ;;
+        -h|--help)      sed -n '2,74p' "$0"; exit 0 ;;
         *)              echo "run_apparatus: unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -109,6 +259,14 @@ if ! ls "$APP_REL"/*.expect >/dev/null 2>&1; then
     exit 2
 fi
 
+# A name --only gives that no .expect has would run nothing and read as a pass: refused first.
+for n in ${ONLY[@]+"${ONLY[@]}"}; do
+    if [[ ! -f "$APP_REL/$n.expect" ]]; then
+        echo "run_apparatus: REFUSING -- --only $n: no $n.expect in $APP_REL" >&2
+        exit 2
+    fi
+done
+
 # wanted <name> -- true when --only was not given, or names this run.
 wanted() {
     local n
@@ -117,6 +275,44 @@ wanted() {
         [[ "$n" == "$1" ]] && return 0
     done
     return 1
+}
+
+# _app_words_sorted <words> -- the words, sorted and unique, one space between.
+_app_words_sorted() {
+    local w out=""
+    for w in $(printf '%s\n' $1 | LC_ALL=C sort -u); do
+        out="${out}${out:+ }$w"
+    done
+    printf '%s' "$out"
+}
+
+# _app_has_word <word> <words> -- true when the word is one of the words.
+_app_has_word() {
+    local w
+    for w in $2; do
+        [[ "$w" == "$1" ]] && return 0
+    done
+    return 1
+}
+
+# _app_tested_symbols <file>... -- every symbol an #ifdef, #ifndef, #elseifdef or #elseifndef line
+# of the files tests, one per line.
+_app_tested_symbols() {
+    LC_ALL=C sed -n -E 's/^[[:space:]]*#(ifdef|ifndef|elseifdef|elseifndef)[[:space:]]+([A-Za-z_][A-Za-z0-9_]*).*/\2/p' "$@" 2>/dev/null | LC_ALL=C sort -u
+}
+
+# _app_defined_symbols <file> -- every symbol a #define line of the file defines, one per line.
+_app_defined_symbols() {
+    LC_ALL=C sed -n -E 's/^[[:space:]]*#define[[:space:]]+([A-Za-z_][A-Za-z0-9_]*).*/\1/p' "$1" 2>/dev/null | LC_ALL=C sort -u
+}
+
+# _app_source_rel_root <source, relative to the apparatus directory> -- the path run_test.sh
+# writes on its BINARY line as src=: the source relative to the project root, ".." resolved.
+_app_source_rel_root() {
+    local dir abs
+    dir="$(cd "$APP_REL/$(dirname "$1")" 2>/dev/null && pwd)" || return 1
+    abs="$dir/$(basename "$1")"
+    printf '%s' "${abs#"$PROJECT_ROOT/"}"
 }
 
 ESC=$'\033'
@@ -142,6 +338,77 @@ for src in "$APP_REL"/RT_apparatus_*.spin2; do
     done
 done
 
+# The roster and the .expect files must name the same arms.
+for name in $APPARATUS_ROSTER; do
+    if [[ ! -f "$APP_REL/$name.expect" ]]; then
+        echo "ROSTER   $name.expect is on the roster and is not in $APP_REL"
+        FAILED=$((FAILED + 1))
+    fi
+done
+for exp in "$APP_REL"/*.expect; do
+    name="$(basename "$exp" .expect)"
+    if ! _app_has_word "$name" "$APPARATUS_ROSTER"; then
+        echo "ROSTER   $name.expect is in $APP_REL and not on the roster in run_apparatus.sh"
+        FAILED=$((FAILED + 1))
+    fi
+done
+
+# Every .expect states a build its source can be: the checks THE BUILD EACH .expect STATES names.
+FRAMEWORK_SYMBOLS="$(_app_tested_symbols "$PROJECT_ROOT"/src/regression-tests/isp_rt_*.spin2 \
+                         "$PROJECT_ROOT"/src/regression-tests/isp_bus_monitor.spin2 \
+                         "$PROJECT_ROOT"/src/isp_stack_check.spin2 \
+                         "$PROJECT_ROOT"/src/micro_sd_fat32_fs.spin2)"
+ARMED_SYMBOLS=""                                      # "<source>:<symbol>" for every symbol an arm defines
+for exp in "$APP_REL"/*.expect; do
+    name="$(basename "$exp" .expect)"
+    stem="${name%%.*}"
+    source_rel="$(rv_expect_get "$exp" source)" || source_rel=""
+    defines="$(rv_expect_get "$exp" defines)" || defines=""
+    if [[ -z "$source_rel" || ! -f "$APP_REL/$source_rel" ]]; then
+        continue                                      # reported where the arm is run or built
+    fi
+    if [[ "$(basename "$source_rel" .spin2)" != "$stem" ]]; then
+        echo "BUILD    $name: source=$source_rel, and an arm named $stem.* builds $stem.spin2"
+        FAILED=$((FAILED + 1))
+    fi
+    case "$stem" in
+        RT_apparatus_*)
+            if [[ "$name" == "$stem.control" ]]; then
+                if ! _app_has_word CONTROL "$defines"; then
+                    echo "BUILD    $name: a control twin, and its defines= ($defines) does not carry CONTROL"
+                    FAILED=$((FAILED + 1))
+                fi
+            elif _app_has_word CONTROL "$defines"; then
+                echo "BUILD    $name: not the control twin, and its defines= carries CONTROL"
+                FAILED=$((FAILED + 1))
+            fi
+            ;;
+    esac
+    source_symbols="$(_app_tested_symbols "$APP_REL/$source_rel")"
+    for d in $defines; do
+        ARMED_SYMBOLS="$ARMED_SYMBOLS $source_rel:$d"
+        if ! _app_has_word "$d" "$source_symbols $FRAMEWORK_SYMBOLS"; then
+            echo "BUILD    $name: defines= names $d, which no #ifdef of $source_rel or of the framework tests"
+            FAILED=$((FAILED + 1))
+        fi
+    done
+done
+for src in "$APP_REL"/RT_apparatus_*.spin2; do
+    [[ -e "$src" ]] || continue
+    source_rel="$(basename "$src")"
+    local_symbols="$(_app_defined_symbols "$src")"
+    for sym in $(_app_tested_symbols "$src"); do
+        case "$sym" in
+            __*|SD_PINS_EXTERNAL) continue ;;
+        esac
+        _app_has_word "$sym" "$local_symbols" && continue
+        if ! _app_has_word "$source_rel:$sym" "$ARMED_SYMBOLS"; then
+            echo "BUILD    $source_rel tests $sym, and no .expect builds it with -D $sym"
+            FAILED=$((FAILED + 1))
+        fi
+    done
+done
+
 for exp in "$APP_REL"/*.expect; do
     name="$(basename "$exp" .expect)"
     wanted "$name" || continue
@@ -153,8 +420,12 @@ for exp in "$APP_REL"/*.expect; do
     fi
     defines="$(rv_expect_get "$exp" defines)" || defines=""
     timeout="$(rv_expect_get "$exp" timeout)" || timeout=60
+    silence="$(rv_expect_get "$exp" silence)" || silence=""
 
     cmd=(./run_test.sh "$APP_REL/$source_rel" -t "$timeout")
+    if [[ -n "$silence" ]]; then
+        cmd+=(--silence "$silence")
+    fi
     for d in $defines; do
         cmd+=(-D "$d")
     done
@@ -184,12 +455,76 @@ for exp in "$APP_REL"/*.expect; do
     "${cmd[@]}" </dev/null >"$console" 2>&1
     rc=$?
     log="$(sed "s/${ESC}\[[0-9;]*m//g" "$console" | sed -n 's/^Log file: //p' | tail -1)"
+    printf '%s\n' "$log" > "$OUT_DIR/$name.logpath"
+    diff_extra=""
     if rv_compare_expect "$log" "$exp" "$rc"; then
-        echo "MATCH    $name: $RV_CMP_GOT"
+        :
+    else
+        diff_extra="$RV_CMP_DIFF"
+    fi
+    got_line="$RV_CMP_GOT"
+    if [[ -n "$log" && -r "$log" ]]; then
+        # The build the log records is the build the .expect states.
+        rv_build_record "$log"
+        want_src="$(_app_source_rel_root "$source_rel")" || want_src="?"
+        if [[ "$RV_BINARY_SRC" != "$want_src" ]]; then
+            diff_extra="${diff_extra}${diff_extra:+; }build: the log's BINARY src= is [$RV_BINARY_SRC], the .expect builds [$want_src]"
+        fi
+        want_defs="$defines"
+        [[ "$EXTERNAL" == true ]] && want_defs="SD_PINS_EXTERNAL $want_defs"
+        if [[ "$RV_BUILD_DEFINES_RECORDED" != 1 || "$(_app_words_sorted "$RV_BUILD_DEFINES")" != "$(_app_words_sorted "$want_defs")" ]]; then
+            diff_extra="${diff_extra}${diff_extra:+; }build: the log's BUILD defines= is [$RV_BUILD_DEFINES], the .expect builds [$(_app_words_sorted "$want_defs")]"
+        fi
+        # The host's own readings, which the framework's verdict cannot show.
+        rv_scan_markers "$log"
+        if want="$(rv_expect_get "$exp" host_expect)"; then
+            IFS='|' read -r -a needles <<< "$want" || true
+            for needle in "${needles[@]}"; do
+                [[ -n "$needle" ]] || continue
+                if [[ "$RV_EXP_WHY" != *"$needle"* ]]; then
+                    diff_extra="${diff_extra}${diff_extra:+; }host_expect: not found [$needle] in [$RV_EXP_WHY]"
+                fi
+            done
+        fi
+        if want="$(rv_expect_get "$exp" host_clock)"; then
+            IFS='|' read -r -a needles <<< "$want" || true
+            for needle in "${needles[@]}"; do
+                [[ -n "$needle" ]] || continue
+                if [[ "$RV_CLK_WHY" != *"$needle"* ]]; then
+                    diff_extra="${diff_extra}${diff_extra:+; }host_clock: not found [$needle] in [$RV_CLK_WHY]"
+                fi
+            done
+        fi
+        if other="$(rv_expect_get "$exp" nonce_differs_from)"; then
+            nonce_re='\* PER-RUN NONCE: (\$[0-9A-F]{4}_[0-9A-F]{4})'
+            this_nonce=""
+            other_nonce=""
+            other_log=""
+            [[ -r "$OUT_DIR/$other.logpath" ]] && other_log="$(head -1 "$OUT_DIR/$other.logpath")"
+            # Read from the cleaned text, where a line the capture split at a timestamp is whole.
+            _rv_clean "$log"
+            line="$(printf '%s\n' "$RV_CLEAN_TEXT" | LC_ALL=C grep -aoE -- "$nonce_re" | tail -1)"
+            [[ "$line" =~ $nonce_re ]] && this_nonce="${BASH_REMATCH[1]}"
+            if [[ -n "$other_log" && -r "$other_log" ]]; then
+                _rv_clean "$other_log"
+                line="$(printf '%s\n' "$RV_CLEAN_TEXT" | LC_ALL=C grep -aoE -- "$nonce_re" | tail -1)"
+                [[ "$line" =~ $nonce_re ]] && other_nonce="${BASH_REMATCH[1]}"
+            fi
+            if [[ -z "$other_log" ]]; then
+                diff_extra="${diff_extra}${diff_extra:+; }nonce_differs_from: $other did not run before this arm in this run, so there is no nonce to compare"
+            elif [[ -z "$this_nonce" || -z "$other_nonce" ]]; then
+                diff_extra="${diff_extra}${diff_extra:+; }nonce_differs_from: a PER-RUN NONCE line is missing (this run [$this_nonce], $other [$other_nonce])"
+            elif [[ "$this_nonce" == "$other_nonce" ]]; then
+                diff_extra="${diff_extra}${diff_extra:+; }nonce_differs_from: this run's nonce $this_nonce is $other's: two runs gave the same nonce"
+            fi
+        fi
+    fi
+    if [[ -z "$diff_extra" ]]; then
+        echo "MATCH    $name: $got_line"
         MATCHED=$((MATCHED + 1))
     else
-        echo "MISMATCH $name: $RV_CMP_DIFF"
-        echo "         got: $RV_CMP_GOT${log:+ (log $log)}"
+        echo "MISMATCH $name: $diff_extra"
+        echo "         got: $got_line${log:+ (log $log)}"
         FAILED=$((FAILED + 1))
     fi
 done
@@ -200,13 +535,13 @@ if [[ "$COMPILE_ONLY" == true ]]; then
     exit 1
 fi
 if [[ "$LIST_ONLY" == true ]]; then
-    echo "run_apparatus: $TOTAL run(s) listed, none run"
+    echo "run_apparatus: $TOTAL run(s) listed, none run; $FAILED failed check(s)"
     [[ $FAILED -eq 0 ]] && exit 0
     exit 1
 fi
 echo "run_apparatus: $TOTAL run(s), $MATCHED matched, $FAILED failed; consoles in $OUT_DIR"
 RESULT=red
-[[ $FAILED -eq 0 && $MATCHED -eq $TOTAL ]] && RESULT=green
+[[ $FAILED -eq 0 && $MATCHED -eq $TOTAL && $TOTAL -gt 0 ]] && RESULT=green
 # A full run (every .expect, none skipped by --only) is the framework's proof, or its refutation.
 if [[ ${#ONLY[@]} -eq 0 ]]; then
     if [[ "$FRAMEWORK_DIGEST" == "unavailable" ]]; then

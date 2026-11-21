@@ -386,7 +386,7 @@ others are facts of the build or the run, so the NOT RUN says first, in the same
    -> NOT RUN: the build has no SD_INCLUDE_DEBUG, the tier of debugGetWriteRefusedCount()
    NOT RUN NEEDS: test #19 build
 * Test #28: the sectors past the cluster belong to the next cluster
-* PREMISE: test #28 sectors_per_cluster=1
+* PREMISE: test #28 volume:sectors_per_cluster=1
    -> NOT RUN: one sector per cluster: the two sectors past the cluster are not both in the next cluster
    NOT RUN NEEDS: test #28 volume
 ```
@@ -394,8 +394,17 @@ others are facts of the build or the run, so the NOT RUN says first, in the same
 `utils.recordNotRunForBuild(@"<symbol>", @"<reason>")` (or `skipTestForBuild()`) marks a `build` NOT RUN and names
 the `-D` symbol the test needs; `run_test.sh` records the build's whole `-D` set on its `BUILD` line, and the host
 fails the NOT RUN when that set holds the symbol, or when no set is recorded. For `volume`, `card-state`, `clock` and
-`timing`, `utils.notePremise(@"<name>", value)` prints the observation and its value before `recordNotRunFor()` (or
-`skipTestForPremise()` does both); a NOT RUN of those with no premise line before it fails. The name is one word.
+`timing`, `utils.notePremiseFor(utils.NEEDS_<code>, @"<name>", value)` prints the observation and its value, as
+`* PREMISE: test #<n> <token>:<name>=<value>`, before `recordNotRunFor()` (or `skipTestForPremise()` does both). The
+name is one word.
+
+**One premise line covers one code.** The line's token is the one the `NOT RUN NEEDS:` line prints for the `needs`
+it was given, and it covers a NOT RUN for that code only: a line for `clock` stands before no NOT RUN for `timing`.
+A NOT RUN of `volume`, `card-state`, `clock` or `timing` with no line for its own code before it, in its test, fails
+on the board (the framework) and on the host (`run_test.sh` reads the token). A test whose NOT RUN may carry either
+of two codes prints a line for each. `notePremiseFor()` refuses `NEEDS_BUILD` (its premise is the symbol line
+above), `NEEDS_UNNAMED` and any value that is not one code: it prints the line with the token `unnamed`, so it
+covers nothing, then `PREMISE REFUSED`, and fails the test once.
 
 **What the host could not judge.** A NOT RUN of a card token the card line does not state, and every NOT RUN
 resting on a premise the host cannot check, is accepted unjudged: `run_test.sh` prints `<n> NOT RUN accepted
@@ -502,14 +511,20 @@ right. Both are proven before any suite counts:
 
 - **The runners.** `tools/check_runner_verdicts.sh` runs the pass/fail logic of `run_test.sh` and
   `run_regression.sh` (one library, `tools/lib_verdict.sh`) over logs cut from real runs, one per outcome. On every
-  run it also shows that each check can fail. It needs no board.
+  run it also shows that each check can fail. It needs no board. The host does not trust the framework's totals:
+  under a totals line that reads `Fail: 0` it requires Pass plus NOT RUN to equal the tests, as many NOT RUN lines
+  as the `* NOT RUN:` line counts, as many test headers as tests, and a score or NOT RUN line under every header.
 - **The framework.** Each promise the framework makes is a small probe in `apparatus/`. A probe does one thing on
   purpose and has an `.expect` file stating exactly what its log must show. The things a probe does are: scoring,
   a short sub-check count, a failed setup, a broken buffer guard, a test that scores nothing or twice, a test
   marked NOT RUN (and the misuses of that mark), a stalled suite, a wiped worker (also one wiped inside the last
   tick window), a timeout, mapping a file offset to its sector, the declared test and check counts, a suite cog
-  that dies, a launch that fails, a broken worker or suite guard, every helper-stack array, a score from a cog
-  that may not score, 520 tests, the byte, word, fill, pattern and scratch helpers, the card table, note
+  that dies, a launch that fails, a broken worker or suite guard, every helper-stack array and the registrations
+  that cannot be kept, a worker watermark at its size scored once, a worker overflow, a suite stack that fills
+  or is never used, a stall that resumes, a score from a cog that may not score, a worker or a helper cog left
+  running at the totals, a two-code card-dependent entry, a NOT RUN that names nothing or no `NEEDS_*` value,
+  refused score and listed-run declarations, a listed test's score kind, a test opened past the declaration,
+  the `skipTest*` family, 520 tests, the byte, word, fill, pattern and scratch helpers, the card table, note
   formatting, and the file-map oracle's self-check with a check group left out. Every probe that fails on purpose has a
   control twin, the same source built with `-D CONTROL`, which must pass. `tools/run_apparatus.sh` runs them all on
   the board and checks each log against its `.expect`; `--list` prints every command without running anything. The
@@ -679,6 +694,22 @@ stops the worker cog, returns the driver's two hardware locks and returns the fi
 status, and it is the last chance buffered data has to reach the card. A suite that never calls
 it leaves the worker running and the locks allocated.
 
+**By the totals every cog the run started has ended, and the framework checks it.** The closing
+test scores the status `stop()` returns, and a `stop()` that answered SUCCESS with its worker still
+running would pass that score. So `ShowTestEndCounts()` reads every cog but the observer and the
+suite cog: one still running (the driver's worker, on whatever cog it started, or a cog the suite
+started itself and never reaped) fails the run once, after `*  COGS STILL RUNNING: cogs <mask> at
+the totals ...`, which the host also reads as a failure. A cog recorded with
+`utils.noteLeftRunning()` and the framework's own diagnostic cogs are left out, and when the
+observer stopped the suite cog before its end (a timeout, a dead suite cog, a worker overflow or a
+wipe, each scored already) the cogs still running are named on a `COG MAP:` line and not scored
+again. A suite needs no code of its own for this. The lock clause of `stop()`'s contract is not
+checked centrally: the mount suite counts the free locks after its `stop()`.
+
+**The observer is not optional.** A declared suite whose `go()` never calls `observeSuiteCog()`
+fails its totals (`*  EXPECT MISMATCH: the suite was never watched by observeSuiteCog() ...`):
+nothing would then judge its stack, its done flag or its worker.
+
 **The closing test asks the hardware which value the driver documents, and a refused mount scores once.**
 `unmount()` returns E_NOT_MOUNTED exactly when no worker is running, so the body reads `cogchk(utils.COG_WORKER)`
 just before the closing `unmount()` and expects SUCCESS when a worker runs and E_NOT_MOUNTED when none does (a mount
@@ -711,12 +742,12 @@ its own purposes starts it again (`mount()` or `initCardOnly()`) before `runTest
 | `requireSetup(condition, pLabel)` | Gate a setup step: on FALSE it records one named failing test and returns FALSE, so the caller skips the dependent work. A setup that failed is a failure, never a NOT RUN |
 | `declareListedChecks(test, minChecks, maxChecks, asserts, bare)` | Declare, from `go()` after `declareSuite()`, the run of one card-dependent test when the card lets it run; a listed test that runs with none declared fails (see *NOT RUN Output*) |
 | `recordNotRun(pReason)` | Mark the open test NOT RUN, naming no capability (`NEEDS_UNNAMED`); for a suite that declares nothing, since a declared suite fails a NOT RUN that names nothing |
-| `recordNotRunFor(needs, pReason)` | Mark the open test NOT RUN for a named capability, one of the `NEEDS_*` values; it must be a value the test's declared entry names, and `volume`, `card-state`, `clock` and `timing` need a `notePremise()` line before it |
+| `recordNotRunFor(needs, pReason)` | Mark the open test NOT RUN for a named capability, one of the `NEEDS_*` values; it must be a value the test's declared entry names, and `volume`, `card-state`, `clock` and `timing` need a `notePremiseFor()` line for the same code before it |
 | `recordNotRunForBuild(pSymbol, pReason)` | Mark the open test NOT RUN for `NEEDS_BUILD`, naming the `-D` symbol it needs; the host fails it when the build defined that symbol |
-| `notePremise(pName, value)` | Print `* PREMISE: test #<n> <name>=<value>`: what the open test found that stops it, before its NOT RUN |
+| `notePremiseFor(needs, pName, value)` | Print `* PREMISE: test #<n> <token>:<name>=<value>`: what the open test found that stops it, before its NOT RUN for `needs`, whose token the line carries (see *One premise line covers one code*) |
 | `skipTest(pTitle, pReason, bFail)`, `skipTestFor(pTitle, needs, pReason)`, `skipTestForPremise(pTitle, needs, pName, value, pReason)`, `skipTestForBuild(pTitle, pSymbol, pReason)` | Open a test and mark it NOT RUN (or, with `bFail`, a failed setup) in one call, for a test number the suite must keep; the last two print the premise as well |
-| `noteCard(pName, hasMask, lacksMask)`, `needsBit(needs)` | State what the card in the socket is known to have and to lack, from the card table (`isYes()` and `isNo()`), so a NOT RUN for a capability the card has fails; `needsBit()` builds a mask bit from a `NEEDS_*` value. Prints the `* CARD:` lines |
-| `ShowTestEndCounts(stackDepth, stackSizeLongs)` | Display the final pass/fail summary; the arguments are the worker's watermark and size from the driver (`sd.reportStackDepth()`, `sd.STACK_SIZE`), or 0, 0 for a suite with no driver |
+| `noteCard(pName, hasMask, lacksMask)`, `needsBit(needs)` | State what the card in the socket is known to have and to lack, from the card table (`isYes()` and `isNo()`), so a NOT RUN for a capability the card has fails; `needsBit()` builds a mask bit from a `NEEDS_*` value. Prints the `* CARD:` lines. A declared run with a NOT RUN for one of the card's own codes and no card line fails; a card the table does not know is stated with two empty masks |
+| `ShowTestEndCounts(stackDepth, stackSizeLongs)` | Display the final pass/fail summary; the arguments are the worker's watermark and size from the driver (`sd.reportStackDepth()`, `sd.STACK_SIZE`), or 0, 0 for a suite with no driver. It also fails the run for each cog the run started that is still running (see the closing test above) |
 
 **Scratch region (a run of sectors a raw test may overwrite):**
 | Function | Purpose |
@@ -764,7 +795,7 @@ These helpers record the card's profile so a transcript can be reproduced. A reg
 | Function | Purpose |
 |----------|---------|
 | `prepWorkerStacks(pStacks, nWorkers, nLongs)` | Fill each launched-worker stack with the measurement sentinel and write the guard long that follows it; call once, before the first launch |
-| `workerStack(pStacks, idx, nLongs)` | The guarded base address for worker `idx`'s stack, to pass as `cogspin()`'s stack argument. It is also how the framework pairs a launch with its stack: every helper cog (cog 3 up) cleared by `cogFreeForLaunch()` must be started on a base handed out here, from a registered array, or the totals fail with `HELPER STACKS NOT REGISTERED` |
+| `workerStack(pStacks, idx, nLongs)` | The guarded base address for worker `idx`'s stack, to pass as `cogspin()`'s stack argument. It is also how the framework pairs a launch with its stack: every cog from cog 2 up cleared by `cogFreeForLaunch()` must be started on a base handed out here, from a registered array, or the totals fail with `HELPER STACKS NOT REGISTERED`. A launch that skips the guard is in no stack check; it is caught only if it is still running at the totals, or scores |
 | `reportWorkerStacks(pStacks, nWorkers, nLongs)` | One line per launched-worker stack -- high-water depth and guard verdict; call before `ShowTestEndCounts()`, after the last worker has been reaped or joined |
 | `noteLeftRunning(cogNum)` | Record that a worker which timed out inside a driver call is being left running; a later `cogFreeForLaunch()` onto that cog is then reported as a consequence of that timeout, not scored as a new finding |
 

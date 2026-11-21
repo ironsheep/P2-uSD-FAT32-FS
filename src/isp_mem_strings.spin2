@@ -7,7 +7,7 @@
 ''               (Number-to-string code adapted from jm_nstr.spin2 by Jon McPhalen)
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... Feb 2022
-''   Updated.... 2 Nov 2026
+''   Updated.... 21 Nov 2026
 ''
 '' =========================================================================================
 
@@ -19,6 +19,10 @@ CON { number-to-string buffer sizes }
 
   NBUF_SIZE =  48
   PBUF_SIZE = 128
+
+  ' The most digits dpdec() places after the decimal point: it writes dp + 3 bytes from nbuf[1]
+  ' at most (a sign, "0.", dp digits and the terminator), which fills nbuf exactly at this value
+  DP_MAX    = NBUF_SIZE - 4
 
 DAT { number-to-string buffers (shared singleton) }
 
@@ -70,7 +74,7 @@ CON { formatted strings }
       \q          double quote
       \b          backspace
       \t          tab (horizontal)
-      \n          new line (vertical tab)
+      \n          new line (line feed, ASCII 10)
       \r          carriage return
       \nnn        arbitrary ASCII value (nnn is decimal)
 
@@ -84,7 +88,7 @@ CON { formatted strings }
       %[w[.p]]q   print argument as quarternary
       %[w[.p]]b   print argument as binary
       %[w]s       print argument as string
-      %[w]c       print argument as character (
+      %[w]c       print argument as character
 
                   -- w is field width
                      * positive w causes right alignment in field
@@ -94,7 +98,11 @@ CON { formatted strings }
                   -- p is precision characters
                      * number of characters to use, aligned in field
                        -- prepends 0 if needed to match p
-                       -- for %w.pf, p is number of digits after decimal point
+                       -- for %w.pf, p is number of digits after decimal point, at most
+                          DP_MAX (44); a larger p is taken as DP_MAX
+
+    A format that ends just after a \ or a %, or inside a %w.p field, ends there: the
+    escape or field is dropped and nothing past the format's zero terminator is read.
  -------------------------------------------------------------------------------------------------
 
 }}
@@ -255,7 +263,9 @@ PUB sFormat(pUserBuff, maxLen, p_str, p_args) : nPlaced | idx, chr, asc, fld, di
 
       elseif (chr == "\")
         chr := byte[p_str++]
-        if (chr == "\")
+        if (chr == 0)                                            ' the format ends after the "\": stop at its terminator
+          quit
+        elseif (chr == "\")
           sTx("\", pBffr++, pBffrEnd)
         elseif (chr == "%")
           sTx("%", pBffr++, pBffrEnd)
@@ -278,7 +288,9 @@ PUB sFormat(pUserBuff, maxLen, p_str, p_args) : nPlaced | idx, chr, asc, fld, di
       elseif (chr == "%")
         p_str, fld, digits := get_nargs(p_str)
         chr := byte[p_str++]
-        if (chr == "f")
+        if (chr == 0)                                            ' the format ends inside the field: stop at its terminator
+          quit
+        elseif (chr == "f")
           pBffr := sStr(fmt_number(long[p_args][idx++], 99, digits, fld, " "), pBffr, pBffrEnd)
         elseif (chr == "d")
           pBffr := sStr(fmt_number(long[p_args][idx++], 10, digits, fld, " "), pBffr, pBffrEnd)
@@ -383,9 +395,11 @@ PUB itoa(number, radix, digits) : p_str | sign, len, digit, validRadix
 
 PUB dpdec(number, dp) : p_str | len, byte scratch[12]
 '' Convert number to string with decimal point
-'' -- dp is digits after decimal point
+'' -- dp is digits after decimal point, 0 to DP_MAX; a larger dp is taken as DP_MAX, so the
+''    string always fits in nbuf
 '' -- returns pointer to converted string
 
+  dp := dp <# DP_MAX                                            ' keep the zero-padded string inside nbuf
   p_str := itoa(number, 10, 0)
 
   if (dp > 0)                                                   ' only add decimal point if dp > 0

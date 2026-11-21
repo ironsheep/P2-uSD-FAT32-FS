@@ -4,9 +4,10 @@
     gen_card_vectors.py            print the DAT block for RT_apparatus_helpers.spin2 (paste it between its markers)
     gen_card_vectors.py --check    exit 0 when the block in RT_apparatus_helpers.spin2 is the one the vector file generates
 
-The vectors live in src/regression-tests/apparatus/card_gate_vectors.txt (its header gives the line formats). Spin2 cannot
-read a text file, so the apparatus holds a generated copy of them; tools/test_card_gate.py holds the copy to the file and
-runs the same vectors through card_gate.judge_bytes().
+The vectors live in src/regression-tests/apparatus/card_gate_vectors.txt (its header gives the line formats). Each carries
+the answer the gate must give: PERMIT, or REFUSE with the refusal word (REFUSE:near-miss). Spin2 cannot read a text file,
+so the apparatus holds a generated copy of them, with the refusal words in card_gate.WORDS order; tools/test_card_gate.py
+holds the copy to the file and runs the same vectors through card_gate.verdict_bytes().
 """
 
 import os
@@ -17,6 +18,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import catalog_generate as cg  # noqa: E402
+import card_gate  # noqa: E402
 
 ROOT = os.path.dirname(HERE)
 VECTORS_PATH = os.path.join(ROOT, "src", "regression-tests", "apparatus", "card_gate_vectors.txt")
@@ -25,7 +27,8 @@ BEGIN = "' BEGIN GENERATED card_gate_vectors.txt"
 END = "' END GENERATED card_gate_vectors.txt"
 VEC_BYTES = 18          # table index, expected answer, 16 CID bytes
 REAL = 0xFF             # the table index of the project's own table
-REFUSE, PERMIT = 1, 0   # the expected neverFormat() answer as a byte
+REFUSE, PERMIT = 1, 0   # the expected neverFormat() answer
+WORDS = card_gate.WORDS # the refusal words; a vector's answer byte is 0 for PERMIT, else 1 + the word's index here
 
 
 class VectorsRefused(Exception):
@@ -38,8 +41,23 @@ def _byte(token, where):
     return int(token[1:], 16)
 
 
+def answer(token, where):
+    """(expect, word) from a vector's answer token: PERMIT, or REFUSE:<word> with a word of WORDS."""
+    if token == "PERMIT":
+        return PERMIT, ""
+    if token.startswith("REFUSE:") and token[len("REFUSE:"):] in WORDS:
+        return REFUSE, token[len("REFUSE:"):]
+    raise VectorsRefused("%s: %r is not PERMIT or REFUSE:<word> with a word of %s" % (where, token, ", ".join(WORDS)))
+
+
+def answer_byte(word):
+    """The answer byte of the generated block: 0 for a permit, else 1 + the word's index in WORDS."""
+    return WORDS.index(word) + 1 if word else 0
+
+
 def load(path=VECTORS_PATH):
-    """(tables, vectors). tables: [(name, bytes)] in file order. vectors: [(name, expect, table index or REAL, 16 CID bytes)]."""
+    """(tables, vectors). tables: [(name, bytes)] in file order. vectors: [(name, expect, table index or REAL, 16 CID bytes,
+    word)], word "" for a permit."""
     tables, index, blobs, vectors, names = [], {}, {}, [], set()
     with open(path, encoding="utf-8") as handle:
         lines = handle.read().splitlines()
@@ -64,13 +82,14 @@ def load(path=VECTORS_PATH):
             del blobs[args[0]][len(blobs[args[0]]) - int(args[1]):]
         elif kind == "pad" and len(args) == 2 and args[0] in blobs and args[1].isdigit():
             blobs[args[0]].extend([0] * int(args[1]))
-        elif kind == "vec" and len(args) == 19 and args[1] in ("REFUSE", "PERMIT") and (args[2] == "real" or args[2] in index):
+        elif kind == "vec" and len(args) == 19 and (args[2] == "real" or args[2] in index):
             if args[0] in names or not re.fullmatch(r"[A-Za-z0-9_]+", args[0]):
                 raise VectorsRefused("%s: vector name %r repeats or is not letters, digits and underscores" % (where, args[0]))
             names.add(args[0])
+            expect, word = answer(args[1], where)
             cid = [_byte(t, where) for t in args[3:18]]
             cid.append((cg.crc7(cid) << 1) | 1 if args[18] == "crc" else _byte(args[18], where))
-            vectors.append((args[0], REFUSE if args[1] == "REFUSE" else PERMIT, REAL if args[2] == "real" else index[args[2]], cid))
+            vectors.append((args[0], expect, REAL if args[2] == "real" else index[args[2]], cid, word))
         else:
             raise VectorsRefused("%s: not a line this file holds: %r" % (where, raw))
     tables = [(name, bytes(blobs[name])) for name in sorted(index, key=index.get)]
@@ -89,9 +108,9 @@ def block(path=VECTORS_PATH):
     out = [BEGIN + " by tools/gen_card_vectors.py: do not edit; change the file and generate again",
            "' The scratch tables the vectors name (records of %d bytes: %d CID, %d answers, the never-format byte)"
            % (cg.CARD_RECORD_BYTES, cg.CARD_CID_BYTES, cg.CARD_RECORD_BYTES - cg.CARD_CID_BYTES - 1),
-           "' then each table's offset and size (two bytes each, low first), then the vectors, then their names.",
-           "' A vector is 18 bytes: its table (%d: the project's own), the answer neverFormat() must give (1 refuse, 0 permit)," % REAL,
-           "' and the 16 CID bytes."]
+           "' then each table's offset and size (two bytes each, low first), then the vectors, then their names, then the",
+           "' refusal words. A vector is 18 bytes: its table (%d: the project's own), the answer the gate must give (0 permit;" % REAL,
+           "' otherwise refuse, with the word numbered from 1 in the order of vecWordFirst), and the 16 CID bytes."]
     first = True
     offsets = []
     position = 0
@@ -105,14 +124,18 @@ def block(path=VECTORS_PATH):
     if first:
         out.append("    vecTabData")
     out.append("    vecTabDir       BYTE    %s" % hexes([b for off, size in offsets for b in (off & 255, off >> 8, size & 255, size >> 8)]))
-    for number, (name, expect, table, cid) in enumerate(vectors):
+    for number, (name, expect, table, cid, word) in enumerate(vectors):
         label = "    vecFirst        " if number == 0 else "                    "
-        out.append("%sBYTE    %d, %s, %s    ' %s" % (label, table, expect, hexes(cid), name))
+        out.append("%sBYTE    %d, %d, %s    ' %s %s" % (label, table, answer_byte(word), hexes(cid), name, word or "permit"))
     out.append("    vecEnd")
-    for number, (name, expect, table, cid) in enumerate(vectors):
+    for number, (name, expect, table, cid, word) in enumerate(vectors):
         label = "    vecNameFirst    " if number == 0 else "                    "
         out.append('%sBYTE    "%s", 0' % (label, name))
     out.append("    vecNameEnd")
+    for number, word in enumerate(WORDS):
+        label = "    vecWordFirst    " if number == 0 else "                    "
+        out.append('%sBYTE    "%s", 0    \' %d' % (label, word, number + 1))
+    out.append("    vecWordEnd")
     out.append(END)
     return "\n".join(out) + "\n"
 

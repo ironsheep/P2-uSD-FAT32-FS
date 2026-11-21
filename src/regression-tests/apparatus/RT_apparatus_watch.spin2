@@ -1,0 +1,217 @@
+'' =================================================================================================
+''
+''   File....... RT_apparatus_watch.spin2
+''   Purpose.... Apparatus probe: the write watch records a planted write once, with its address,
+''               old and new value; sees a stray write in a span that should stay quiet; and says
+''               "results void", and stops nothing, when another program holds its cog's id
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... 21 NOV 2026
+''
+'' =================================================================================================
+''
+'' A PROBE, NOT A SUITE, though it declares what it runs as a suite does: four tests of sub-checks
+'' (3, 5, 2 and 3, 13 in all), no single score and no card-dependent test.
+''   test 1  two spans are added and the watch starts on cog 6, running and passing
+''   test 2  a write planted in the first span is the one record: its address, old and new value
+''   test 3  no record names the second span, which nothing should write
+''   test 4  the watch is still running at the end, stop() stops it, and stop() stopped cog 6 only
+''           when the watch ran there
+'' Built as it stands, a stray write lands in the second span before test 3, the watch records it
+'' and test 3 fails. Each -D symbol builds one other case, and every one is judged against its own
+'' .expect by tools/run_apparatus.sh:
+''   CONTROL      nothing writes the second span: no test fails
+''   FOREIGN_COG  as CONTROL, and before test 4 the watch cog is stopped behind the watch's back
+''                and a parked PASM loop started on cog 6, which COGCHK reads as running and which
+''                never moves the pass count: isArmed() and stop() answer FALSE, summary() and
+''                stop() print "WATCH NOT RUNNING: results void", the loop is not stopped by the
+''                watch, and test 4 fails on its first two checks
+''
+'' The probe declares the watch itself and is built without RT_WATCH, so the framework's observer
+'' neither arms nor reports it: the body calls report() and summary(). The queue block a record
+'' copies is a fixture of four longs, as no driver is declared. No SD card is touched.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' The observer (cog 0) and the probe body (cog 1) print; the watch and the parked loop on
+     ' cog 6 never do.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin, moved off P63 as every suite moves it (see the suites).
+     DEBUG_PIN_RX    = 54
+
+     DEBUG_BAUD      = 2_000_000
+
+     SUITE_STACK_LONGS = 1024
+
+     EXPECT_TESTS      = 4
+     EXPECT_CHECKS     = 3 + 5 + 2 + 3                  ' tests 1 to 4
+
+     WATCH_COG         = 6                              ' the cog the framework's watch runs on (isp_rt_utilities COG_WRITE_WATCH)
+     SPAN_LONGS        = 4
+     PLANT_AT          = 2                              ' the long of the first span test 2 writes
+     PLANT_VALUE       = $5A5A_0002
+     STRAY_AT          = 1                              ' the long of the second span the probe build writes
+     STRAY_VALUE       = $A5A5_0003
+
+#ifdef CONTROL
+#define QUIET_SPAN
+#endif
+#ifdef FOREIGN_COG
+#define QUIET_SPAN
+     FOREIGN           = 1
+#else
+     FOREIGN           = 0
+#endif
+#ifdef QUIET_SPAN
+     STRAY             = 0
+#else
+     STRAY             = 1
+#endif
+
+OBJ
+    utils : "isp_rt_utilities"
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+    watch : "isp_rt_watch"
+
+DAT { probe cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack: it is isp_stack_check's guard long.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+DAT { fixtures }
+
+    plantSpan       LONG    0[SPAN_LONGS]               ' the first span: test 2 writes one long of it
+    quietSpan       LONG    0[SPAN_LONGS]               ' the second: nothing writes it but the probe build's stray write
+    fakeQueue       LONG    0[watch.MBOX_LONGS]         ' stands in for the driver's queue block
+
+PUB go() | suiteCog
+'' Probe entry point: cog 0 declares what the probe runs, launches the body on cog 1, watches it,
+'' prints the totals and END_SESSION, exactly as a suite does.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+    utils.declareSuite(EXPECT_TESTS, EXPECT_CHECKS, 0)                 ' four tests of sub-checks, no card-dependent test
+    utils.declareScores(0, 0)                                          ' no single score: every test scores its record
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)       ' 0: no driver
+
+    utils.ShowTestEndCounts(0, 0)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody()
+' Runs on cog 1. The done flag is set here so an early return still reaches it.
+
+    runTests()
+    suite_done := 1
+
+PRI runTests() | bAdded, cog, bSettled, addr, oldV, newV, idx, nQuiet, bArmed, bStopped
+' The cases, in the order the .expect files number them.
+'
+' @local bAdded - Both spans were added
+' @local cog - start()'s answer
+' @local bSettled - settle()'s answer
+' @local addr - A record's address (and oldV, newV its values)
+' @local idx - A record's index
+' @local nQuiet - Records that name the second span
+' @local bArmed - isArmed() at the end
+' @local bStopped - stop()'s answer
+
+    utils.startTestGroup(@"isp_rt_watch")
+
+    utils.startTest(@"two spans are added and the watch starts on cog 6, running and passing (must pass)")
+    utils.setCheckCountPerTest(3)
+    bAdded := watch.addSpan(@plantSpan, SPAN_LONGS)
+    bAdded &= watch.addSpan(@quietSpan, SPAN_LONGS)
+    cog := -1
+    if cogchk(WATCH_COG) == 0                           ' start() takes its cog as given: look first
+        cog := watch.start(WATCH_COG, @fakeQueue)
+    utils.evaluateSubBool(bAdded, @"both spans were added", true)
+    utils.evaluateSubValue(cog, @"start() answered its cog", WATCH_COG)
+    utils.evaluateSubBool(watch.isArmed(), @"isArmed() once started", true)
+    utils.showSubTestResults()
+
+    utils.startTest(@"a write planted in the first span is recorded once, with its address, old and new value (must pass)")
+    utils.setCheckCountPerTest(5)
+    plantSpan[PLANT_AT] := PLANT_VALUE
+    bSettled := watch.settle()
+    addr, oldV, newV := watch.recordAt(0)
+    utils.evaluateSubBool(bSettled, @"settle() after the planted write", true)
+    utils.evaluateSubValue(watch.records(), @"records after the planted write", 1)
+    utils.evaluateSubValueHex(addr, @"the record's address", @plantSpan[PLANT_AT])
+    utils.evaluateSubValueHex(oldV, @"the record's old value", 0)
+    utils.evaluateSubValueHex(newV, @"the record's new value", PLANT_VALUE)
+    utils.showSubTestResults()
+
+    if STRAY
+        quietSpan[STRAY_AT] := STRAY_VALUE              ' a write that should not happen
+    utils.startTest(@"no record names the second span, which nothing writes (FAILS as built: a stray write is planted there)")
+    utils.setCheckCountPerTest(2)
+    bSettled := watch.settle()
+    watch.report()                                      ' the records, as the observer prints them
+    nQuiet := 0
+    if watch.records() > 0                              ' from 0 to -1 would count down
+        repeat idx from 0 to watch.records() - 1
+            addr, oldV, newV := watch.recordAt(idx)
+            if addr >= @quietSpan AND addr < @quietSpan + SPAN_LONGS * 4
+                nQuiet++
+    utils.evaluateSubBool(bSettled, @"settle() before the second span is read", true)
+    utils.evaluateSubValue(nQuiet, @"records that name the second span", 0)
+    utils.showSubTestResults()
+
+    if FOREIGN
+        cogstop(WATCH_COG)                              ' the watch cog dies behind the watch's back ...
+        coginit(WATCH_COG, @park_entry, 0)              ' ... and another program now holds its id
+    utils.startTest(@"the watch is running at the end and stop() stops it, and only its own cog (FAILS with FOREIGN_COG: another program holds that cog)")
+    utils.setCheckCountPerTest(3)
+    bArmed := watch.isArmed()
+    watch.summary()
+    bStopped := watch.stop()
+    utils.evaluateSubBool(bArmed, @"isArmed() at the end", true)
+    utils.evaluateSubBool(bStopped, @"stop() stopped the watch", true)
+    utils.evaluateSubBool((cogchk(WATCH_COG) <> 0) == (FOREIGN <> 0), @"cog 6 runs after stop() only when another program holds it", true)
+    utils.showSubTestResults()
+    if FOREIGN
+        cogstop(WATCH_COG)                              ' every cog the run started has ended by the totals
+
+DAT { the program that holds cog 6 in the FOREIGN_COG build }
+
+                        org     0
+park_entry              jmp     #park_entry
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

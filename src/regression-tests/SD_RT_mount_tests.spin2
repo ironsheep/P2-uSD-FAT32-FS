@@ -32,10 +32,30 @@
 '' decimal, off the byte offset of the line in decimal (0, 64, ... 448), and h 128 hexadecimal
 '' digits, two per byte in order, upper case, no separators. A sector is complete when all eight
 '' offsets were printed. RESTORED lba=<n> says the sector was written back and read back as
-'' found. The sectors the suite found are recorded once at its start (the MBR, the boot sector,
-'' its backup, the FSInfo sector and the first sector of each FAT) and again before each patch.
-'' For every lba, the last record or RESTORED line decides: a RESTORE record with no RESTORED line
-'' after it is a sector that is owed, and its bytes are the ones to write back.
+'' found. For every lba, the last record or RESTORED line decides: a RESTORE record with no
+'' RESTORED line after it is a sector that is owed, and its bytes are the ones to write back.
+''
+'' The sectors the suite found are recorded once at its start (the MBR, the boot sector, its
+'' backup, the FSInfo sector and the first sector of each FAT), and those records stay owed until
+'' the closing restore has put each sector back and read it back as found: only then is its
+'' RESTORED line printed. A case that patches one of them prints no record of its own, and its
+'' capture must be that record's bytes. The sessions that write, and the driver's own FSInfo and
+'' FAT[1] writes at their unmounts, change these sectors with no record of their own, and the
+'' records taken at the start cover them. Any other sector a case patches is recorded before the
+'' patch and closed with its RESTORED line once it reads back as captured.
+''
+'' A capture that differs from the record taken at the start, and every capture after a restore
+'' has failed, is refused: the case writes nothing and prints nothing, so the record still owed
+'' keeps the bytes the suite found. A first FAT sector the closing restore does not find as found
+'' (after a FAT[1] write copied FAT1's first sector over FAT2's on a card whose FATs were found
+'' different) is left as the run left it, and its record stays owed.
+''
+'' THE ONE CHANGE THAT IS NOT PUT BACK. The test of stop()'s final unmount takes a cluster and
+'' gives it back through the file layer: it creates FSIPROBE.TMP in the root directory, writes one
+'' sector of "F" bytes to it and deletes it. The FAT cells and the FSInfo sector are put back, but
+'' the root directory keeps the deleted entry ($E5 where the slot may have held $00), the cluster
+'' keeps the "F" bytes, and a root that had no free slot may keep the cluster the create added to
+'' it. A run cut short inside that test can leave the file itself.
 
 CON
 ' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
@@ -325,6 +345,12 @@ foundVbr        BYTE    0[512]                          ' the boot sector as the
 foundVbr_guard  BYTE    0[16]
 foundBk         BYTE    0[512]                          ' the backup boot sector as the suite found it, when the volume has one
 foundBk_guard   BYTE    0[16]
+foundFat1       BYTE    0[512]                          ' FAT1's first sector as the suite found it
+foundFat1_guard BYTE    0[16]
+foundFat2       BYTE    0[512]                          ' FAT2's first sector as the suite found it
+foundFat2_guard BYTE    0[16]
+gateCid         BYTE    0[CID_BYTES]                    ' the CID the write gate read, kept for the closing restore's check that the card is the same
+gateCid_guard   BYTE    0[16]
 expectedLabel   BYTE    0[12]                           ' a volume label (11 bytes and a terminator) expected from the card's own bytes
 expectedLabel_guard BYTE 0[16]
 scratchBuffer   BYTE    0[512]                          ' the scratch sector the raw-call cases write and read
@@ -350,20 +376,30 @@ occupyStacks    LONG    0[OCCUPIER_COGS * (OCCUPIER_STACK_LONGS + 1)]
 
 ' Whether this card may be written, and why not. Set once at the gate after the first mount; every
 ' test that writes the card checks it and is NOT RUN when it is FALSE, and every test that only
-' reads runs either way.
+' reads runs either way. The card may be written only when it passed the gate and what the suite
+' found was read (saveFound()): a write whose sector could not be put back from the originals is
+' not made.
 bWriteOk        LONG    TRUE
+bGatePassed     LONG    FALSE                           ' the CID was read and the card table does not say never write
 bCidRead        LONG    FALSE                           ' the card's CID was read raw
 bNeverWrite     LONG    FALSE                           ' the card table says this card is never written
+bFoundSaved     LONG    FALSE                           ' saveFound() read every sector the closing restore writes back
+
+' Set when a case's restore, or a check that a sector is as it was, failed: the card may hold a
+' patch no RESTORED line has closed. From then on no case captures or writes a sector, so the
+' record still owed keeps the bytes the suite found.
+bRestoreFailed  LONG    FALSE
 
 ' Hardware locks free while no driver runs, counted before the first mount: a stopped driver has
 ' returned both of its locks exactly when this many are free again.
 locksFreeAtStart LONG   0
 
-' The sectors the suite found and writes back after its last unmount: FAT[1] of both FATs (kept by
-' map.saveFat1()), the FSInfo sector, sector 0, the boot sector and its backup. The structural
-' cases patch these and put each back, and each captures its own copy, so a copy that did not
-' restore would be taken for the original by the next case; these are the originals. Where the
-' FSInfo sector is, and which of the others were read, are kept beside them.
+' The sectors the suite found and writes back after its last unmount: sector 0, the boot sector and
+' its backup, FAT[1] of both FATs (kept by map.saveFat1(), with each FAT's whole first sector kept
+' here), and the FSInfo sector. The structural cases patch these and put each back, and each
+' captures its own copy; a capture of one of these that is not the original is refused
+' (recordCapture()), so a copy that did not restore is never taken for the original by the next
+' case. Where the FSInfo sector is, and which of the others were read, are kept beside them.
 fsiSecFound     LONG    0
 foundVbrLba     LONG    0                               ' the boot sector's LBA, from the MBR
 foundBkLba      LONG    0                               ' the backup boot sector's LBA; 0 when the volume has none
@@ -414,17 +450,17 @@ CON { suite declaration }
   '   HS_ALWAYS 5, 83 readVBRRaw() in RAW mode 4, 84 the boot-record judge 28, 85 the cluster helpers 5,
   '   86 the repeat initCardOnly() 6, 87 the init refused without the idle bit 2, 88 the init timed out
   '   without ACMD41 ready 3, 89 the upgrade 3, 93 the suite's own instruments 9, 94 the closing
-  '   unmount() and stop() 4:
-  '   3+3+16+4+8+3+3+3+4+6+8+3+2+4+3+6+5+4+28+5+6+2+3+3+9+4 = 148.
+  '   unmount() and stop() 5:
+  '   3+3+16+4+8+3+3+3+4+6+8+3+2+4+3+6+5+4+28+5+6+2+3+3+9+5 = 149.
   '   In the SD_TEST_HS_ALWAYS build test 80 is the high-speed test that card can leave NOT RUN, so it
-  '   is on the list and its 6 checks are not counted: 142.
+  '   is on the list and its 6 checks are not counted: 143.
   ' These numbers are counted from the source, not from a transcript, and are not confirmed until a
   ' run on a card that runs everything has been read against them.
   EXPECT_TESTS         = 94
 #ifdef SD_TEST_HS_ALWAYS
-  EXPECT_FIXED_CHECKS  = 142
+  EXPECT_FIXED_CHECKS  = 143
 #else
-  EXPECT_FIXED_CHECKS  = 148
+  EXPECT_FIXED_CHECKS  = 149
 #endif
   EXPECT_ASSERTS       = 14
   EXPECT_BARE          = 0
@@ -439,9 +475,10 @@ DAT { suite declaration }
 ' to its own declared check count when it runs. Each entry names what its NOT RUN waits on:
 '   27  The SCK-ceiling fallback writes a scratch sector: card-state (a card that is not written)
 '   29  A card with a real data CRC mounts after the forced probe mismatch (the card table's word): data-crc
-'   32 to 55, 59, 60, 62, 67 to 77, 79  Every test that patches the MBR, the boot sector, a FAT cell
+'   32 to 55, 59, 60, 62, 66 to 76, 79  Every test that patches the MBR, the boot sector, a FAT cell
 '       or the FSInfo sector, and the final-unmount test, which writes through the file layer: card-state
-'       (a card the card table says is never written, or one whose CID could not be read)
+'       (a card the card table says is never written, one whose CID could not be read, or one
+'       whose sectors as found could not all be read, so a write could not be put back)
 '   56 to 58, 61, 63 to 65, 77, 78  The same tests of a card that is not written, and also those
 '       whose volume may not hold the case (no free cluster in the FAT sectors searched, a volume
 '       too small for the case, a root that is not cluster 2, a root directory of more than one
@@ -586,6 +623,8 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerAtStop
 ' E_NOT_MOUNTED only when the worker ran before the closing unmount() and is gone just before
 ' stop(). It must leave the worker's cog stopped and both of the driver's locks free. The cog is
 ' read again immediately before each call, and no expectation is taken from a status under test.
+' runTests() ends mounted (rawModeGroup()), so a worker is expected to run before the closing
+' unmount(): one that does not has died during the run, and that is a failed check of its own.
 '
 ' @local status - unmount()'s, then stop()'s status
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
@@ -594,9 +633,10 @@ PRI runSuiteBody() | status, bWorkerRuns, bWorkerAtStop
     runTests()
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
-    restoreFound()
+    restoreFound(TRUE)
     utils.startTest(@"unmount() and stop() return what the driver documents")
-    utils.setCheckCountPerTest(4)
+    utils.setCheckCountPerTest(5)
+    utils.evaluateSubBool(bWorkerRuns, @"the worker's cog runs at the end of the run, which ends mounted", true)
     utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
     bWorkerAtStop := cogchk(utils.COG_WORKER) <> 0      ' read again, immediately before stop(): restoreFound() may have started a worker of its own
     status := sd.stop()
@@ -770,19 +810,26 @@ PRI runTests() | result, freeSpace, vbrSec, bVbrOk, cycle, cardIdx, rxTimeouts, 
     if utils.requireSetup(bCidRead, @"SETUP: read the card's CID raw before anything is written")
         bNeverWrite := cards.neverFormat(@cidBuf) <> 0
         cardIdx := cards.findCard(@cidBuf)
-    bWriteOk := bCidRead AND NOT bNeverWrite
+    bGatePassed := bCidRead AND NOT bNeverWrite
+    bytemove(@gateCid, @cidBuf, CID_BYTES)              ' the closing restore writes only to the card with this CID
     noteCardLine(cardIdx)
     utils.noteValues2(@"  premise for the tests that write: CID read %d, the card table says never write %d", bCidRead, bNeverWrite)
+
+    ' What the suite found is read once, before anything writes: sector 0, the boot sector and its
+    ' backup, FAT[1] and the first sector of both FATs, and the FSInfo sector, each printed as a
+    ' restore record. Nothing is read for a card that is not written, because nothing will be put
+    ' back. The card line comes first, once, so every restore record names the card it was read
+    ' from. A card whose sectors as found could not all be read is not written either: what the
+    ' tests would write could not be put back, so they are NOT RUN, and that setup failure is
+    ' scored here.
+    bFoundSaved := FALSE
+    if bGatePassed
+        printRestoreCard()
+        bFoundSaved := saveFound()
+        utils.requireSetup(bFoundSaved, @"SETUP: sector 0, the boot sector and its backup, FAT[1] and the first sector of both FATs, and the FSInfo sector read raw as the suite found them")
+    bWriteOk := bGatePassed AND bFoundSaved
     ifnot bWriteOk
         utils.note(@"  THIS CARD IS NOT WRITTEN: every test that writes it is NOT RUN, and every test that only reads runs")
-
-    ' What the suite found is read once, before anything writes: FAT[1] of both FATs, the FSInfo
-    ' sector, sector 0, the boot sector and its backup, each printed as a restore record. Nothing
-    ' is read for a card that is not written, because nothing will be put back. The card line
-    ' comes first, once, so every restore record names the card it was read from.
-    if bWriteOk
-        printRestoreCard()
-        utils.requireSetup(saveFound(), @"SETUP: sector 0, the boot sector and its backup, FAT[1] of both FATs and the FSInfo sector read raw as the suite found them")
 
 #ifdef COGMAP_NEG
     cogMapNegative()
@@ -878,9 +925,13 @@ PRI runTests() | result, freeSpace, vbrSec, bVbrOk, cycle, cardIdx, rxTimeouts, 
     utils.evaluateSingleValue(result, @"mount(different CS) after a mount", sd.E_BAD_PIN_CONFIG)
 
     ' The same refusal for each of the other pins, and for initCardOnly(), which checks its pins
-    ' the same way. Each pin set is valid on its own (every data pin within reach of SCK) and
+    ' the same way. Each pin set has a valid geometry (every data pin within reach of SCK) and
     ' differs from the running one in one pin, so only the "not the running worker's pins" rule
-    ' refuses it. A call that is not refused has its worker stopped before the result is scored.
+    ' refuses it. On the Edge socket no free pin is in reach (P62 and P63 are the debugger's), so
+    ' the other MOSI, MISO and SCK are the socket's own CS pin: the geometry check does not refuse a
+    ' pin used twice, so the sets still isolate that rule, but a driver that accepted one would
+    ' drive the live socket's CS line as a data or clock pin. A call that is not refused has its
+    ' worker stopped before the result is scored.
     utils.startTest(@"A valid pin set differing from the running one in CS, MOSI, MISO or SCK is refused by mount() and by initCardOnly()")
     utils.setCheckCountPerTest(8)
     result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)         ' a worker is running (the pin refusals above may have stopped it)
@@ -903,9 +954,10 @@ PRI runTests() | result, freeSpace, vbrSec, bVbrOk, cycle, cardIdx, rxTimeouts, 
     ' ----------------------------------
     utils.startTestGroup(@"Double-Mount Behavior")
 
-    ' A mount of a mounted volume on the same pins is SUCCESS and changes nothing: the volume the
-    ' first mount described is still the one described
-    utils.startTest(@"Double mount returns SUCCESS and leaves the volume as it was")
+    ' A mount of a mounted volume on the same pins is SUCCESS, and the volume the first mount
+    ' described is still described. The rest of mount()'s clause (the card is not read again and
+    ' the open handles stay open) is not asserted here.
+    utils.startTest(@"Double mount returns SUCCESS and the volume is still described")
     utils.setCheckCountPerTest(3)
     spcBefore := sd.sectorsPerCluster()
     result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
@@ -1153,10 +1205,10 @@ PRI vbrWhileMounted() | status, vbrSector
 PRI saveFound() : bSaved | mbrStatus, bkRel, fsiRel, reserved
 ' Keep what the suite may change, read raw before anything is written: sector 0, the boot sector
 ' and its backup (BPB_BkBootSec, when it names a sector of the reserved area that is neither the
-' boot sector nor the FSInfo sector), FAT[1] of both FATs (through map.saveFat1()) and the whole
-' FSInfo sector, from the sector the boot sector names. Each sector is also printed as a restore
-' record. Leaves bBootFound or bFat1Found FALSE if a read fails or the geometry is not usable,
-' and what it did not read is not restored.
+' boot sector nor the FSInfo sector), FAT[1] of both FATs (through map.saveFat1()) and each FAT's
+' whole first sector, and the whole FSInfo sector, from the sector the boot sector names. Each
+' sector is also printed as a restore record. Leaves bBootFound or bFat1Found FALSE if a read
+' fails or the geometry is not usable, and what it did not read is not restored.
 '
 ' @returns bSaved - TRUE when every value restoreFound() writes back was read
 ' @local mbrStatus - The status of the sector 0 read
@@ -1192,49 +1244,94 @@ PRI saveFound() : bSaved | mbrStatus, bkRel, fsiRel, reserved
         bFat1Found := fsiSecFound <> map.fat1BootSector() AND fsiSecFound +< map.fat1SavedSector(0)
     if bFat1Found
         bFat1Found := readRaw(fsiSecFound, @fsiFoundBuf) == sd.SUCCESS
+    ' Each FAT's first sector, whole: the sessions that write, and the driver's own FAT[1] writes
+    ' at their unmounts, change it with no record of their own, so this one is what a run cut
+    ' short owes there.
+    if bFat1Found
+        bFat1Found := readRaw(map.fat1SavedSector(0), @foundFat1) == sd.SUCCESS
+    if bFat1Found
+        bFat1Found := readRaw(map.fat1SavedSector(1), @foundFat2) == sd.SUCCESS
     if bFat1Found
         printRestoreRecord(fsiSecFound, @fsiFoundBuf)
+        printRestoreRecord(map.fat1SavedSector(0), @foundFat1)
+        printRestoreRecord(map.fat1SavedSector(1), @foundFat2)
     utils.checkGuard(@fsiFoundBuf_guard, @"fsiFoundBuf guard")
     utils.noteValues5(@"   as found: FAT1 at %u FAT[1] %x, FAT2 FAT[1] %x, FSInfo at %u; read %d", map.fat1SavedSector(0), map.fat1SavedCell(0), map.fat1SavedCell(1), fsiSecFound, bFat1Found)
     utils.noteValues2(@"   as found: clean shutdown and no hard error in both FATs %d; the FATs' first sectors agree outside FAT[1] %d", map.fat1FoundClean(), map.fat1FoundMirrored())
     utils.noteValues4(@"   as found: sector 0 and the boot sector at %u read %d, the backup boot sector at %u (0 = none); FAT[1] and FSInfo read %d", foundVbrLba, bBootFound, foundBkLba, bFat1Found)
     bSaved := bBootFound AND bFat1Found
 
-PRI restoreFound() | bOk
-' Write back what saveFound() found, wherever it differs: the FSInfo sector byte for byte, FAT[1]
-' in both FATs (through map.restoreFat1()), then the backup boot sector, the boot sector and
-' sector 0, and read each back. Runs after the last unmount, in raw mode, so no later driver
-' write follows it. Cleanup, so a restore that does not read back as found is one named failure
-' and a good one scores nothing. Nothing is written for what saveFound() could not read (that
-' setup failure is already scored), and nothing at all on a card that is not written.
+PRI restoreFound(bFinal) | bOk, bRaw, bSameCard, fatIdx, fatLba, pFound
+' Write back what saveFound() found, wherever it differs, and read each back: sector 0, the boot
+' sector and the backup boot sector first, because map.restoreFat1() writes nothing unless the boot
+' records are what it read; then FAT[1] in both FATs (map.restoreFat1()); then the FSInfo sector
+' byte for byte. No restore waits on an earlier one's result: each runs once the driver is back in
+' raw mode, on the card the write gate read. The first sector of each FAT is then read back whole
+' against what was found; when it does not match (the FATs were not mirrored as found, and a
+' session's FAT[1] write copied FAT1's first sector over FAT2's, or a session left another cell of
+' it changed) it is left as the run left it, a note says so, and its record stays owed.
 '
+' The RESTORED lines of these sectors are printed only by the closing call (bFinal), and only for
+' a sector that reads back as found: until then a later session may still change one, so its
+' record stays owed. A call before the end (after the final-unmount test's session) puts them
+' back and prints no line.
+'
+' Runs after an unmount, in raw mode, so no driver write of that session follows it. Cleanup, so a
+' restore that does not read back as found is one named failure and a good one scores nothing.
+' Nothing is written for what saveFound() could not read (that setup failure is already scored),
+' nothing at all on a card that did not pass the write gate, and nothing on a card whose CID now
+' is not the one the gate read, or that the card table now says is never written.
+'
+' @param bFinal - TRUE for the closing call, which prints the RESTORED lines
 ' @local bOk - Every write landed and every read-back matched what was found
+' @local bRaw - The driver is in raw mode
+' @local bSameCard - The seated card's CID, read now, is the one the gate read, and it may be written
+' @local fatIdx - 0 for FAT1, 1 for FAT2
+' @local fatLba - That FAT's first sector
+' @local pFound - That sector as found
 
-    ifnot bWriteOk
+    ifnot bGatePassed
         return
-    bOk := backToRaw()
-    if bFat1Found AND bOk
-        bOk := map.restoreFat1()
-        bOk := restoreIfChanged(fsiSecFound, @fsiFoundBuf) AND bOk
-    if bBootFound AND bOk
+    bRaw := backToRaw()
+    bytefill(@cidBuf, POISON_BYTE, CID_BYTES)
+    utils.initGuard(@cidBuf_guard)
+    bSameCard := bRaw AND sd.readCIDRaw(@cidBuf) == sd.SUCCESS
+    utils.checkGuard(@cidBuf_guard, @"cidBuf guard")
+    bSameCard := bSameCard AND utils.bytesEqual(@cidBuf, @gateCid, CID_BYTES) AND NOT cards.neverFormat(@cidBuf)
+    ifnot bSameCard
+        utils.noteValue(@"  CLEANUP: the seated card is not the one the write gate read, or cannot be read or written now (raw mode %d): nothing is written back", bRaw)
+    bOk := bSameCard
+    if bBootFound AND bSameCard
+        bOk := restoreIfChanged(0, @foundMbr, bFinal) AND bOk
+        bOk := restoreIfChanged(foundVbrLba, @foundVbr, bFinal) AND bOk
         if foundBkLba <> 0
-            bOk := restoreIfChanged(foundBkLba, @foundBk) AND bOk
-        bOk := restoreIfChanged(foundVbrLba, @foundVbr) AND bOk
-        bOk := restoreIfChanged(0, @foundMbr) AND bOk
+            bOk := restoreIfChanged(foundBkLba, @foundBk, bFinal) AND bOk
+    if bFat1Found AND bSameCard
+        bOk := map.restoreFat1() AND bOk
+        bOk := restoreIfChanged(fsiSecFound, @fsiFoundBuf, bFinal) AND bOk
+        repeat fatIdx from 0 to 1
+            fatLba := map.fat1SavedSector(fatIdx)
+            pFound := (fatIdx == 0) ? @foundFat1 : @foundFat2
+            if readRaw(fatLba, @sectorBuffer) == sd.SUCCESS AND utils.bytesEqual(@sectorBuffer, pFound, SPEC_SECTOR_BYTES)
+                if bFinal
+                    printRestored(fatLba)
+            else
+                utils.noteValues3(@"  CLEANUP: FAT%u's first sector at %u is not as found (first differing byte %d, -1 = unread or none): it is left as the run left it, and its record stays owed", fatIdx + 1, fatLba, firstDifference(@sectorBuffer, pFound, SPEC_SECTOR_BYTES))
     utils.requireSetup(bOk, @"CLEANUP: sector 0, the boot sector and its backup, FAT[1] of both FATs and the FSInfo sector restored as the suite found them, and read back")
 
-PRI restoreIfChanged(lba, pFound) : bSame
+PRI restoreIfChanged(lba, pFound, bPrint) : bSame
 ' Make a sector hold what it held when it was found: read it, and write it back only when it
-' differs. Prints the record's closing line once the sector reads back as found.
+' differs. Prints the record's closing line once the sector reads back as found, when bPrint.
 '
 ' @param lba - The sector
 ' @param pFound - The sector as found
+' @param bPrint - TRUE to print the RESTORED line
 ' @returns bSame - TRUE when the sector reads back as found
 
     bSame := readRaw(lba, @sectorBuffer) == sd.SUCCESS AND utils.bytesEqual(@sectorBuffer, pFound, SPEC_SECTOR_BYTES)
     ifnot bSame
         bSame := restoreSector(lba, pFound)
-    if bSame
+    if bSame AND bPrint
         printRestored(lba)
 
 PRI noteCardLine(cardIdx) | hasMask, lacksMask
@@ -1301,6 +1398,7 @@ PRI scoreRestored(status, pOriginal, pMessage) : bOk | diffAt
     bOk := status == sd.SUCCESS AND diffAt == -1
     ifnot bOk
         showInputs(@"raw-I/O status (-1 = nothing captured), first differing byte (-1 = none), unused", status, diffAt, 0)
+        bRestoreFailed := TRUE                          ' a sector not as expected: no later case writes the card
     utils.evaluateSubBool(bOk, pMessage, true)
 
 PRI clusterGeometryMatchesBpb() | vbrSec, bRead, rawSpc, rawBps
@@ -1337,8 +1435,8 @@ PRI stopReturnsFinalUnmount() | status, bStaged, errCount, stopStatus, stopErr
 ' (stageFsInfoChange()), which leaves the free count where it was and moves the next-free hint,
 ' and the unmount writes FSInfo only when one of the two changed. The unmount's FAT[1] write is
 ' not the refused one: the driver sets the test hooks' transfer arming aside while it writes
-' FAT[1] for itself. Cleanup, on every path once FAT[1] and the FSInfo sector were read as found
-' (saveFound()): a mount or a write that failed may already have marked FAT[1], so the session is
+' FAT[1] for itself. Cleanup, on every path (the test runs only when saveFound() read what the
+' suite found): a mount or a write that failed may already have marked FAT[1], so the session is
 ' ended and restoreFound() puts them back, initializing the card raw on a fresh worker. The hook
 ' is cleared before the suite's own closing stop(), which then has no volume to unmount. The
 ' setup is part of the test's checks, so a card that cannot be set up fails the test and does
@@ -1351,12 +1449,8 @@ PRI stopReturnsFinalUnmount() | status, bStaged, errCount, stopStatus, stopErr
 ' @local stopErr - ERROR() straight after it
 
     utils.startTest(@"stop() returns its final unmount's failure, writes it to ERROR(), and still halts the worker")
-    if NOT bWriteOk
+    if NOT bWriteOk                                     ' FALSE also when FAT[1] and the FSInfo sector were not read as found (saveFound())
         notRunWriter()
-        return
-    ifnot bFat1Found
-        utils.note(@"  SETUP FAILED: FAT[1] and the FSInfo sector were not read as found, so a session that writes cannot be put back")
-        utils.recordFail()
         return
     utils.setCheckCountPerTest(7)
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
@@ -1376,13 +1470,14 @@ PRI stopReturnsFinalUnmount() | status, bStaged, errCount, stopStatus, stopErr
     utils.evaluateSubBool(errCount > 0, @"precondition: the hook refused the unmount's write (the arm ran)", true)
     utils.evaluateSubValue(stopStatus, @"stop() returns the final unmount's failure", sd.E_WRITE_REJECTED)
     utils.evaluateSubValue(stopErr, @"ERROR() after it names the same failure", sd.E_WRITE_REJECTED)
-    utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is running (0 = stopped)", 0)
+    utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is stopped (0 = stopped)", 0)
     utils.showSubTestResults()
 
     ' After the stop() there is no worker, and this unmount has nothing to end; if the mount
-    ' above failed, it ends the session that did start
+    ' above failed, it ends the session that did start. The found sectors are put back now and
+    ' their records stay owed until the closing restore.
     sd.unmount()
-    restoreFound()
+    restoreFound(FALSE)
 
 PRI highSpeedAtMount() | status, cardIdx, hsExpect, setStatus, unmountStatus, bHsMounted, bHsUnmounted, tranBefore, tranMounted, tranUnmounted, settingAfter, spiUnmounted
 ' Three tests. mount() under HS_AUTO enters no high-speed mode. mount() under HS_ALWAYS succeeds
@@ -1621,12 +1716,13 @@ PRI corruptLongCase(pTitle, lba, offset, newValue, expectedCode)
     patchCaseBody(lba, offset, 4, newValue, expectedCode)
 
 PRI patchCaseBody(lba, offset, width, newValue, expectedCode) | status, bCaptured, bRaw
-' The body of the open test of a one-field patch: capture the sector raw and print it as a restore
-' record, patch the field, PROVE the patch landed with a re-read (a wrong mount code over an
-' unlanded patch is a fixture failure, not a driver finding), assert the specific mount code,
+' The body of the open test of a one-field patch: capture the sector raw and record it
+' (recordCapture()), patch the field, PROVE the patch landed with a re-read (a wrong mount code over
+' an unlanded patch is a fixture failure, not a driver finding), assert the specific mount code,
 ' assert what volume the driver then describes, put the driver back in RAW mode, restore and
-' verify the whole sector. Nothing is written back unless the capture read succeeded. Four
-' checks, whatever the code. Not run on a card that is not written.
+' verify the whole sector. Nothing is written, and the plant and restore checks fail, unless the
+' capture read succeeded and was accepted. Four checks, whatever the code. Not run on a card that
+' is not written.
 '
 ' @param lba - Sector to corrupt
 ' @param offset - Byte offset of the field within the sector
@@ -1645,14 +1741,16 @@ PRI patchCaseBody(lba, offset, width, newValue, expectedCode) | status, bCapture
     bCaptured := false
     status := readRaw(lba, @sectorBuffer)
     if status == sd.SUCCESS
-        bCaptured := true
         bytemove(@saveBuffer, @sectorBuffer, SPEC_SECTOR_BYTES)
-        printRestoreRecord(lba, @saveBuffer)
-        case width
-            1: sectorBuffer[offset] := newValue
-            2: utils.wr16(@sectorBuffer, offset, newValue)
-            other: utils.wr32(@sectorBuffer, offset, newValue)
-        status := sd.writeSectorRaw(lba, @sectorBuffer)
+        bCaptured := recordCapture(lba, @saveBuffer)
+        if bCaptured
+            case width
+                1: sectorBuffer[offset] := newValue
+                2: utils.wr16(@sectorBuffer, offset, newValue)
+                other: utils.wr32(@sectorBuffer, offset, newValue)
+            status := sd.writeSectorRaw(lba, @sectorBuffer)
+        else
+            status := -1                                ' a refused capture writes nothing, and the plant check fails
     if status == sd.SUCCESS
         status := readRaw(lba, @sectorBuffer)           ' prove the patch landed BEFORE judging the mount
     case width
@@ -1671,7 +1769,7 @@ PRI patchCaseBody(lba, offset, width, newValue, expectedCode) | status, bCapture
     if status == sd.SUCCESS
         status := readRaw(lba, @sectorBuffer)
     if scoreRestored(status, @saveBuffer, @"restore verified")
-        printRestored(lba)
+        printCaseRestored(lba)
     utils.showSubTestResults()
 
 PRI scoreVolumeDescribed(bMounted)
@@ -1687,12 +1785,14 @@ PRI scoreVolumeDescribed(bMounted)
 
 PRI notRunWriter()
 ' Mark the open test NOT RUN because it writes the card and this card is not written, naming the
-' premise first (utils.notePremise()): whether the card's CID was read and what the card table
-' says about writing it. The test is on the card-dependent list with the card-state need.
+' premise for the card's state first (utils.notePremiseFor()): whether the card's CID was read,
+' what the card table says about writing it, and whether the sectors the suite found were all
+' read. The test is on the card-dependent list with the card-state need.
 
-    utils.notePremise(@"cid_read", bCidRead)
-    utils.notePremise(@"table_says_never_write", bNeverWrite)
-    utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"this test writes the card, and this card is not written")
+    utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"cid_read", bCidRead)
+    utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"table_says_never_write", bNeverWrite)
+    utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"found_sectors_read", bFoundSaved)
+    utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"this test writes the card, and this card is not written (it may not be, or what the suite found could not all be read, so a write could not be put back)")
 
 PRI readRaw(lba, pBuffer) : status
 ' readSectorRaw() into a suite buffer that is followed by its guard zone. The buffer is filled
@@ -1721,6 +1821,69 @@ PRI backToRaw() : bRaw
 
     sd.unmount()
     bRaw := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) == sd.SUCCESS
+
+PRI foundCopyOf(lba) : pFound
+' The copy saveFound() kept of a sector, when the sector is one it recorded: sector 0, the boot
+' sector, its backup, the FSInfo sector, or the first sector of either FAT.
+'
+' @param lba - The sector
+' @returns pFound - The copy as found, or 0 when saveFound() recorded no such sector
+
+    pFound := 0
+    if bBootFound
+        if lba == 0
+            return @foundMbr
+        if lba == foundVbrLba
+            return @foundVbr
+        if foundBkLba <> 0 AND lba == foundBkLba
+            return @foundBk
+    if bFat1Found
+        if lba == fsiSecFound
+            return @fsiFoundBuf
+        if lba == map.fat1SavedSector(0)
+            return @foundFat1
+        if lba == map.fat1SavedSector(1)
+            return @foundFat2
+
+PRI recordCapture(lba, pSector) : bOk | pFound, diffAt
+' The restore record of a case's capture, before the case patches the sector. Refused, with a note
+' and nothing printed, when a restore has failed earlier in the run (bRestoreFailed): the card may
+' hold a patch whose record is still owed. For a sector saveFound() recorded the capture must be
+' that record's bytes, and no record of its own is printed: the record taken at the start stays
+' owed until the closing restore has put the sector back. A capture that differs from it is refused
+' and refuses every later capture too. Any other sector's capture is printed as its record. The
+' caller writes nothing to the sector when this returns FALSE.
+'
+' @param lba - The sector
+' @param pSector - The sector as the case captured it
+' @returns bOk - TRUE when the case may patch the sector
+' @local pFound - saveFound()'s copy of the sector, 0 for none
+' @local diffAt - The first byte the capture differs from it at
+
+    bOk := FALSE
+    if bRestoreFailed
+        utils.noteValue(@"   capture of sector %u refused: a restore failed earlier in the run, so no case writes the card", lba)
+        return
+    pFound := foundCopyOf(lba)
+    if pFound
+        diffAt := firstDifference(pSector, pFound, SPEC_SECTOR_BYTES)
+        if diffAt <> -1
+            utils.noteValues2(@"   capture of sector %u refused: it is not as the suite found it (first differing byte %d), so the case writes nothing and no later case writes the card", lba, diffAt)
+            bRestoreFailed := TRUE
+            return
+    else
+        printRestoreRecord(lba, pSector)
+    bOk := TRUE
+
+PRI printCaseRestored(lba)
+' A case's RESTORED line, once it has put a sector back and read it back as captured. Printed only
+' for a sector saveFound() did not record: a sector it recorded keeps its record owed until the
+' closing restore (restoreFound()) prints its line.
+'
+' @param lba - The sector
+
+    ifnot foundCopyOf(lba)
+        printRestored(lba)
 
 PRI printRestoreRecord(lba, pSector) | line
 ' Print one sector as a restore record: RESTORE_LINES lines of "RESTORE lba=<n> off=<o>
@@ -1881,7 +2044,9 @@ PRI mbrSignatureCase(vbrLba) | status, mountStatus, bCaptured
     status := readRaw(0, @saveBuffer)
     bCaptured := status == sd.SUCCESS
     if bCaptured
-        printRestoreRecord(0, @saveBuffer)
+        bCaptured := recordCapture(0, @saveBuffer)
+        ifnot bCaptured
+            status := -1                                ' a refused capture writes nothing, and the plant check fails
     if status == sd.SUCCESS
         status := readRaw(vbrLba, @mbrVbrSnapshot)
     if status == sd.SUCCESS
@@ -1909,7 +2074,7 @@ PRI mbrSignatureCase(vbrLba) | status, mountStatus, bCaptured
     if status == sd.SUCCESS
         status := readRaw(0, @sectorBuffer)
     if scoreRestored(status, @saveBuffer, @"sector 0 restored and read back")
-        printRestored(0)
+        printCaseRestored(0)
 
     mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.evaluateSubValue(mountStatus, @"mount() after the restore", sd.SUCCESS)
@@ -1956,8 +2121,8 @@ PRI partitionBoundCase(vbrLba) | partSectors, newTotal, reserved, fatSectors, cl
         corruptLongCase(@"VBR total sectors past the partition rejects with E_NOT_FAT32", vbrLba, BPB_TOTAL_SEC32_OFFSET, newTotal, sd.E_NOT_FAT32)
     else
         utils.startTest(@"VBR total sectors past the partition rejects with E_NOT_FAT32")
-        utils.notePremise(@"data_clusters_patched_total", clusters)
-        utils.notePremise(@"fat_cells", fatSectors * FAT_CELLS_PER_SECTOR - SPEC_FIRST_CLUSTER)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"data_clusters_patched_total", clusters)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"fat_cells", fatSectors * FAT_CELLS_PER_SECTOR - SPEC_FIRST_CLUSTER)
         utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the card's FAT has no cell for a cluster past the partition, so the FAT-capacity rule would answer first")
 
 PRI clusterCeilingCases(vbrLba)
@@ -1971,17 +2136,18 @@ PRI clusterCeilingCases(vbrLba)
     clusterCeilingCase(@"VBR cluster count one past $0FFFFFF5 rejects with E_NOT_FAT32", vbrLba, 1, sd.E_NOT_FAT32, 0)
     clusterCeilingCase(@"VBR cluster count of exactly $0FFFFFF5 mounts", vbrLba, 0, sd.SUCCESS, 1)
 
-PRI clusterCeilingCase(pTitle, vbrLba, clustersPastCeiling, expectedCode, expectedSecPerClus) | status, reserved, ceilingTotal, dataLba, fat2Lba, rootClus, rootCell, bCardHolds, bPlanted, bRestored, bUntouched, bRaw
+PRI clusterCeilingCase(pTitle, vbrLba, clustersPastCeiling, expectedCode, expectedSecPerClus) | status, reserved, ceilingTotal, dataLba, fat2Lba, rootClus, rootCell, bCardHolds, bPlanted, bRestored, bUntouched, bRaw, rootLba, bRecorded
 ' One cluster-ceiling case. The cluster count a BPB describes is its total sectors less the
 ' reserved sectors and both FATs, over the sectors per cluster. The largest FAT the driver
 ' accepts holds 2^28 cells, so a count past $0FFFFFF5 is described only by a FAT of
 ' $200000 sectors, one sector per cluster, and a total that makes the count the ceiling plus
 ' clustersPastCeiling. The MBR's partition size and the boot sector are patched to describe that
 ' volume. The mount reads the boot sector, the root cluster's cell in the first FAT sector and,
-' if it goes on, the root directory's first sector. That sector lies beyond the first $200000 +
-' reserved sectors of the volume, so a card smaller than that cannot hold it, and the success
-' case is NOT RUN there, by name, scored neither as a pass nor as a failure. The refusal case is
-' run on every card. Both patched sectors are written back and read back.
+' if it goes on, the root directory's first sector: one sector per cluster puts it rootClus - 2
+' sectors into the planted data region, which begins past the first $200000 * 2 + reserved
+' sectors of the volume, so a card that ends before it cannot hold it, and the success case is
+' NOT RUN there, by name, scored neither as a pass nor as a failure. The refusal case is run on
+' every card. Both patched sectors are written back and read back.
 '
 ' The planted geometry names two sectors of the card's real data area as the second FAT's first
 ' sector and as the root's first sector. A mount that wrote FAT[1] or a directory entry would
@@ -2004,6 +2170,8 @@ PRI clusterCeilingCase(pTitle, vbrLba, clustersPastCeiling, expectedCode, expect
 ' @local ceilingTotal - The total sector count patched into the MBR partition entry and the VBR
 ' @local dataLba - First sector of the patched volume's data region
 ' @local fat2Lba - First sector of the patched volume's second FAT
+' @local rootLba - The root cluster's first sector in the patched volume
+' @local bRecorded - Every sector the case writes was recorded (recordCapture()), so it may write
 ' @local rootClus - The real root cluster
 ' @local rootCell - The real FAT cell of the root cluster
 ' @local bCardHolds - The card is large enough for the case
@@ -2021,7 +2189,11 @@ PRI clusterCeilingCase(pTitle, vbrLba, clustersPastCeiling, expectedCode, expect
     ceilingTotal := reserved + SPEC_FAT_COUNT * FAT32_LARGEST_FAT + FAT32_MAX_CLUSTER_COUNT + clustersPastCeiling
     fat2Lba := vbrLba + reserved + FAT32_LARGEST_FAT
     dataLba := vbrLba + reserved + SPEC_FAT_COUNT * FAT32_LARGEST_FAT
-    bCardHolds := (expectedCode <> sd.SUCCESS) OR (sd.cardSizeSectors() +> dataLba)
+    ' The planted geometry has one sector per cluster, so the root cluster's first sector is
+    ' rootClus - 2 sectors into its data region, whatever cluster the real BPB names.
+    rootClus := utils.rd32(@ceilingVbrSaved, BPB_ROOT_CLUSTER_OFFSET)
+    rootLba := dataLba + ((rootClus +>= SPEC_FIRST_CLUSTER) ? rootClus - SPEC_FIRST_CLUSTER : 0)
+    bCardHolds := (expectedCode <> sd.SUCCESS) OR (rootLba +>= dataLba AND sd.cardSizeSectors() +> rootLba)
     ifnot utils.requireSetup(status == sd.SUCCESS, @"SETUP: read sector 0 and the boot sector for a cluster-ceiling case")
         return
 
@@ -2032,39 +2204,43 @@ PRI clusterCeilingCase(pTitle, vbrLba, clustersPastCeiling, expectedCode, expect
     ifnot bCardHolds
         ' The mount of a volume at the ceiling reads the root directory, which lies past the last
         ' of the FAT's $200000 sectors, so a smaller card cannot hold the case.
-        utils.notePremise(@"card_sectors", sd.cardSizeSectors())
-        utils.notePremise(@"first_data_sector_needed", dataLba)
-        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the card ends before the data region of a volume at the cluster ceiling")
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"card_sectors", sd.cardSizeSectors())
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"root_sector_needed", rootLba)
+        utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the card ends before the root directory of a volume at the cluster ceiling")
         return
     if expectedCode == sd.SUCCESS
-        rootClus := utils.rd32(@ceilingVbrSaved, BPB_ROOT_CLUSTER_OFFSET)
         rootCell, status := readFatCell(vbrLba + reserved, rootClus)
         if status <> sd.SUCCESS
             utils.noteValues2(@"   premise: the real root cluster %u, its FAT cell unreadable (status %d)", rootClus, status)
             utils.recordFail()
             return
         ifnot (rootCell & FAT_CELL_MASK) +>= FAT_END_OF_CHAIN_MIN
-            utils.notePremise(@"root_cluster", rootClus)
-            utils.notePremise(@"root_fat_cell", rootCell)
+            utils.notePremiseFor(utils.NEEDS_VOLUME, @"root_cluster", rootClus)
+            utils.notePremiseFor(utils.NEEDS_VOLUME, @"root_fat_cell", rootCell)
             utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the volume's root directory is more than one cluster")
             return
         status := readRaw(fat2Lba, @ceilingFat2Saved)
         if status == sd.SUCCESS
-            status := readRaw(dataLba, @ceilingRootSaved)
+            status := readRaw(rootLba, @ceilingRootSaved)
         if status <> sd.SUCCESS
             utils.noteValue(@"   premise: the sectors the planted geometry names could not be read (status %d)", status)
             utils.recordFail()
             return
-        printRestoreRecord(fat2Lba, @ceilingFat2Saved)
-        printRestoreRecord(dataLba, @ceilingRootSaved)
     utils.setCheckCountPerTest((expectedCode == sd.SUCCESS) ? 5 : 4)
 
-    printRestoreRecord(0, @ceilingMbrSaved)
-    printRestoreRecord(vbrLba, @ceilingVbrSaved)
+    ' Every sector the case writes or may see written is recorded first; a refused capture
+    ' (recordCapture()) leaves the case writing nothing, and its plant and restore checks fail.
+    bRecorded := recordCapture(0, @ceilingMbrSaved)
+    bRecorded := recordCapture(vbrLba, @ceilingVbrSaved) AND bRecorded
+    if expectedCode == sd.SUCCESS
+        bRecorded := recordCapture(fat2Lba, @ceilingFat2Saved) AND bRecorded
+        bRecorded := recordCapture(rootLba, @ceilingRootSaved) AND bRecorded
     bPlanted := false
     bytemove(@sectorBuffer, @ceilingMbrSaved, SPEC_SECTOR_BYTES)
     utils.wr32(@sectorBuffer, MBR_PART_SIZE, ceilingTotal)
-    status := sd.writeSectorRaw(0, @sectorBuffer)
+    status := -1
+    if bRecorded
+        status := sd.writeSectorRaw(0, @sectorBuffer)
     if status == sd.SUCCESS
         bytemove(@sectorBuffer, @ceilingVbrSaved, SPEC_SECTOR_BYTES)
         sectorBuffer[BPB_SEC_PER_CLUS_OFFSET] := 1
@@ -2094,19 +2270,24 @@ PRI clusterCeilingCase(pTitle, vbrLba, clustersPastCeiling, expectedCode, expect
     ' Both sectors were captured (the setup check above returned otherwise). Each is written
     ' back on its own, so a failed write of one never leaves the other unrestored; the call is
     ' the left operand, so both always run.
-    bRestored := bRaw
-    bRestored := restoreSector(0, @ceilingMbrSaved) AND bRestored
-    bRestored := restoreSector(vbrLba, @ceilingVbrSaved) AND bRestored
+    bRestored := bRaw AND bRecorded
+    if bRecorded
+        bRestored := restoreSector(0, @ceilingMbrSaved) AND bRestored
+        bRestored := restoreSector(vbrLba, @ceilingVbrSaved) AND bRestored
     if bRestored
-        printRestored(0)
-        printRestored(vbrLba)
+        printCaseRestored(0)
+        printCaseRestored(vbrLba)
+    else
+        bRestoreFailed := TRUE
     utils.evaluateSubBool(bRestored, @"sector 0 and the boot sector restored and read back", true)
 
     ' The sectors the planted geometry names, as found. A mount that wrote one is a finding; the
     ' sector is put back either way.
     if expectedCode == sd.SUCCESS
-        bUntouched := settleSector(fat2Lba, @ceilingFat2Saved)
-        bUntouched := settleSector(dataLba, @ceilingRootSaved) AND bUntouched
+        bUntouched := FALSE
+        if bRecorded
+            bUntouched := settleSector(fat2Lba, @ceilingFat2Saved)
+            bUntouched := settleSector(rootLba, @ceilingRootSaved) AND bUntouched
         utils.evaluateSubBool(bUntouched, @"the sectors the planted geometry names as the second FAT's first and the root's first are as they were", true)
     utils.checkGuard(@ceilingMbrSaved_guard, @"ceilingMbrSaved guard")
     utils.checkGuard(@ceilingVbrSaved_guard, @"ceilingVbrSaved guard")
@@ -2122,9 +2303,9 @@ PRI settleSector(lba, pFound) : bUntouched
 
     bUntouched := readRaw(lba, @sectorBuffer) == sd.SUCCESS AND utils.bytesEqual(@sectorBuffer, pFound, SPEC_SECTOR_BYTES)
     if bUntouched
-        printRestored(lba)
+        printCaseRestored(lba)
     elseif restoreSector(lba, pFound)
-        printRestored(lba)
+        printCaseRestored(lba)
 
 PRI clusterFloorCases(vbrLba)
 ' The fewest data clusters a FAT32 volume can have is 65,525. A BPB that describes one cluster
@@ -2136,7 +2317,7 @@ PRI clusterFloorCases(vbrLba)
     clusterFloorCase(@"VBR cluster count of 65,524 rejects with E_NOT_FAT32", vbrLba, FAT32_MIN_CLUSTER_COUNT - 1, sd.E_NOT_FAT32)
     clusterFloorCase(@"VBR cluster count of exactly 65,525 mounts", vbrLba, FAT32_MIN_CLUSTER_COUNT, sd.SUCCESS)
 
-PRI clusterFloorCase(pTitle, vbrLba, wantClusters, expectedCode) | status, reserved, fatSectors, clusterSectors, floorTotal, bFits, bCounted, rawFree, freeNow, bRaw, bRestored
+PRI clusterFloorCase(pTitle, vbrLba, wantClusters, expectedCode) | status, reserved, fatSectors, clusterSectors, floorTotal, bFits, bCounted, rawFree, freeNow, bRaw, bRestored, bRecorded
 ' One cluster-floor case. The cluster count a BPB describes is its total sectors less the reserved
 ' sectors and both FATs, over the sectors per cluster, so a total of reserved + 2 * sectors per
 ' FAT + wantClusters * sectors per cluster describes exactly wantClusters clusters. For 65,524
@@ -2148,7 +2329,7 @@ PRI clusterFloorCase(pTitle, vbrLba, wantClusters, expectedCode) | status, reser
 ' back and read back.
 '
 ' Which volume the driver then describes is judged by contract calls. A mounted floor volume's
-' freeSpace() must equal the free cells of its own wantClusters clusters, counted raw from FAT1
+' freeSpaceExact() must equal the free cells of its own wantClusters clusters, counted raw from FAT1
 ' with the patched boot sector's geometry; the card's whole volume has more. A refused one
 ' describes no volume: sectorsPerCluster() reads 0.
 '
@@ -2164,9 +2345,10 @@ PRI clusterFloorCase(pTitle, vbrLba, wantClusters, expectedCode) | status, reser
 ' @local bFits - The patched volume is smaller than the card's volume and its FAT has cells for every cluster it describes
 ' @local bCounted - The patched volume's free FAT1 cells were counted raw
 ' @local rawFree - That count, in sectors
-' @local freeNow - freeSpace() of the mounted floor volume
+' @local freeNow - freeSpaceExact() of the mounted floor volume
 ' @local bRaw - The driver is back in RAW mode for the restore
 ' @local bRestored - The boot sector reads back as found
+' @local bRecorded - The boot sector was recorded (recordCapture()), so the case may write it
 
     status := readRaw(vbrLba, @ceilingVbrSaved)
     reserved := utils.rd16(@ceilingVbrSaved, BPB_RESERVED_OFFSET)
@@ -2182,18 +2364,20 @@ PRI clusterFloorCase(pTitle, vbrLba, wantClusters, expectedCode) | status, reser
         notRunWriter()
         return
     ifnot bFits
-        utils.notePremise(@"fat_sectors", fatSectors)
-        utils.notePremise(@"sectors_per_cluster", clusterSectors)
-        utils.notePremise(@"floor_total_sectors", floorTotal)
-        utils.notePremise(@"volume_total_sectors", utils.rd32(@ceilingVbrSaved, BPB_TOTAL_SEC32_OFFSET))
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"fat_sectors", fatSectors)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"sectors_per_cluster", clusterSectors)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"floor_total_sectors", floorTotal)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"volume_total_sectors", utils.rd32(@ceilingVbrSaved, BPB_TOTAL_SEC32_OFFSET))
         utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the card's volume is smaller than the floor case's, or its FAT has too few cells for it")
         return
     utils.setCheckCountPerTest(4)
 
-    printRestoreRecord(vbrLba, @ceilingVbrSaved)
+    bRecorded := recordCapture(vbrLba, @ceilingVbrSaved)
     bytemove(@sectorBuffer, @ceilingVbrSaved, SPEC_SECTOR_BYTES)
     utils.wr32(@sectorBuffer, BPB_TOTAL_SEC32_OFFSET, floorTotal)
-    status := sd.writeSectorRaw(vbrLba, @sectorBuffer)
+    status := -1                                        ' a refused capture writes nothing, and the plant check fails
+    if bRecorded
+        status := sd.writeSectorRaw(vbrLba, @sectorBuffer)
     if status == sd.SUCCESS
         status := readRaw(vbrLba, @sectorBuffer)
     scoreLanded(status, utils.rd32(@sectorBuffer, BPB_TOTAL_SEC32_OFFSET), floorTotal, @"a boot sector describing the floor's cluster count planted")
@@ -2203,15 +2387,19 @@ PRI clusterFloorCase(pTitle, vbrLba, wantClusters, expectedCode) | status, reser
     if expectedCode == sd.SUCCESS
         bCounted, rawFree := countFreeSectorsRaw()      ' the patched boot sector on the card describes the floor volume
         freeNow := sd.freeSpaceExact()
-        showInputs(@"mount() status, raw free sectors (counted), freeSpace()", status, bCounted ? rawFree : -1, freeNow)
-        utils.evaluateSubBool(status == sd.SUCCESS AND bCounted AND freeNow == rawFree, @"freeSpace() equals the free cells of the floor volume's clusters, counted raw", true)
+        showInputs(@"mount() status, raw free sectors (counted), freeSpaceExact()", status, bCounted ? rawFree : -1, freeNow)
+        utils.evaluateSubBool(status == sd.SUCCESS AND bCounted AND freeNow == rawFree, @"freeSpaceExact() equals the free cells of the floor volume's clusters, counted raw", true)
     else
         utils.evaluateSubValue(sd.sectorsPerCluster(), @"sectorsPerCluster() reads 0: no volume described", 0)
     bRaw := backToRaw()                                 ' a mount that succeeded is unmounted; a refused one left a running worker and no volume
 
-    bRestored := bRaw AND restoreSector(vbrLba, @ceilingVbrSaved)
+    bRestored := FALSE
+    if bRaw AND bRecorded                               ' its own if: Spin2's AND evaluates both sides, so a restore after a refused capture would write
+        bRestored := restoreSector(vbrLba, @ceilingVbrSaved)
     if bRestored
-        printRestored(vbrLba)
+        printCaseRestored(vbrLba)
+    else
+        bRestoreFailed := TRUE
     utils.evaluateSubBool(bRestored, @"the boot sector restored and read back", true)
     utils.checkGuard(@ceilingVbrSaved_guard, @"ceilingVbrSaved guard")
     utils.showSubTestResults()
@@ -2260,8 +2448,9 @@ PRI spiCeilingFallback() | status, restoreStatus, errCount, hp, expectHz, freqNo
 ' here from sysclk by the same ceiling division the driver uses), and cardWarnings() must say
 ' why. The hook is one-shot: the next mount, made at the end, is unaffected: it succeeds, runs
 ' above the identification rate, and carries CW_SPI_UNVALIDATED exactly as the suite's ordinary
-' mount did (a card whose ordinary mount already carries it is judged against that, and the rate
-' is not compared with the ordinary mount's, which a probe that samples may choose differently).
+' mount did. A card whose ordinary mount already carries it is judged against that: its warning as
+' the ordinary mount's, and its rate as the identification rate. Otherwise the rate is not
+' compared with the ordinary mount's, which a probe that samples may choose differently.
 ' The test writes a pattern to a scratch sector in free clusters, which it leaves there. Expect
 ' the forced mount to be slow (the ladder is walked in full). Not run on a card that is not written.
 '
@@ -2269,8 +2458,8 @@ PRI spiCeilingFallback() | status, restoreStatus, errCount, hp, expectHz, freqNo
 ' Two checks: the boot sector read through the normal path (readSectorRaw(), the streamer)
 ' must equal the same sector read BEFORE the mount at the ordinary rate, and a known pattern
 ' written to a scratch sector and read back must come back byte for byte. attemptHighSpeed()
-' must decline (FALSE, ERROR() SUCCESS: the card said no) and setSPISpeed(25 MHz) must leave SCK
-' where it is.
+' must decline without asking the card (FALSE, ERROR() SUCCESS: a CW_SPI_UNVALIDATED card is not
+' asked and is sent no command) and setSPISpeed(25 MHz) must leave SCK where it is.
 '
 ' The ground-truth abort exit, the probe's other way out without a rate, has no hook: it needs
 ' a card that misses the reference read's start token.
@@ -2345,8 +2534,8 @@ PRI spiCeilingFallback() | status, restoreStatus, errCount, hp, expectHz, freqNo
         rdStatus := readRaw(scratchLba, @bkSaveBuffer)
     patDiff := (wrStatus == sd.SUCCESS AND rdStatus == sd.SUCCESS) ? firstDifference(@bkSaveBuffer, @scratchBuffer, SPEC_SECTOR_BYTES) : -2
 
-    ' High speed is declined, as a card saying no; the slot is first left holding a refusal's code
-    ' so the SUCCESS read afterwards is attemptHighSpeed()'s own.
+    ' High speed is declined without asking the card, which CW_SPI_UNVALIDATED rules out; the slot
+    ' is first left holding a refusal's code so the SUCCESS read afterwards is attemptHighSpeed()'s own.
     sd.openFileRead(@missingName)
     slotErr := sd.ERROR()
     hsActive := sd.attemptHighSpeed()
@@ -2375,11 +2564,16 @@ PRI spiCeilingFallback() | status, restoreStatus, errCount, hp, expectHz, freqNo
     utils.evaluateSubValue(wrStatus, @"a pattern written to the scratch sector at the fallback rate is accepted", sd.SUCCESS)
     utils.evaluateSubValue(rdStatus, @"and reads back", sd.SUCCESS)
     utils.evaluateSubValue(patDiff, @"byte for byte (first differing byte, -1 = none)", -1)
-    utils.evaluateSubBool(slotErr <> sd.SUCCESS AND NOT hsActive AND hsErr == sd.SUCCESS, @"attemptHighSpeed() returns FALSE with ERROR() SUCCESS: the card said no", true)
+    utils.evaluateSubBool(slotErr <> sd.SUCCESS AND NOT hsActive AND hsErr == sd.SUCCESS, @"attemptHighSpeed() returns FALSE with ERROR() SUCCESS: on a CW_SPI_UNVALIDATED card the card is not asked", true)
     utils.evaluateSubValue(freqAfter, @"setSPISpeed(25 MHz) leaves getSPIFrequency() at the fallback rate", expectHz)
     utils.evaluateSubValue(speedActual, @"and returns that rate", expectHz)
     utils.evaluateSubValue(restoreStatus, @"the next mount, with the hook spent, succeeds", sd.SUCCESS)
-    utils.evaluateSubBool(rateRestored +> expectHz, @"and runs at a rate above the identification rate: the fallback was the hook's, not the card's", true)
+    ' A card whose ordinary mount already carried CW_SPI_UNVALIDATED runs at the identification
+    ' rate on every mount, so the restoring mount is judged against that rate there.
+    if warnBefore & sd.CW_SPI_UNVALIDATED
+        utils.evaluateSubValue(rateRestored, @"and runs at the identification rate, as this card's ordinary mount (CW_SPI_UNVALIDATED) did", expectHz)
+    else
+        utils.evaluateSubBool(rateRestored +> expectHz, @"and runs at a rate above the identification rate: the fallback was the hook's, not the card's", true)
     utils.evaluateSubValue(warnRestored & sd.CW_SPI_UNVALIDATED, @"and cardWarnings() carries CW_SPI_UNVALIDATED exactly as the ordinary mount's did", warnBefore & sd.CW_SPI_UNVALIDATED)
     utils.showSubTestResults()
 
@@ -2505,6 +2699,13 @@ PRI unreadableFatCase() | status, fatLba, bRead, bFound, mountStatus
         mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
         sd.setTestFailSector(-1, sd.TF_OFF)
         sd.clearTestErrors()
+        ' A mount that was wrongly accepted over the failed read latched that failure, and its
+        ' unmount would write FAT[1]. On a card that is not written the worker is stopped instead,
+        ' which writes nothing (no unmount runs), and stop() then ends the dead session.
+        if mountStatus == sd.SUCCESS AND NOT bWriteOk
+            utils.note(@"   the mount was accepted over a failed FAT read on a card that is not written: the worker is stopped without an unmount, so nothing is written")
+            cogstop(utils.COG_WORKER)
+            sd.stop()
     utils.noteValues2(@"   the FAT sector at %u made unreadable: mount() %d", fatLba, mountStatus)
     utils.evaluateSubValue(mountStatus, @"mount() returns the failed read's own code", sd.E_CRC_ERROR)
     utils.evaluateSubBool(sd.sectorsPerCluster() == 0 AND sd.clusterBytes() == 0, @"sectorsPerCluster() and clusterBytes() read 0: the refused mount described no volume", true)
@@ -2631,10 +2832,12 @@ PRI rootCellCase(pTitle, vbrLba, cluster, cellValue, expectedCode) | status, bCa
     if status == sd.SUCCESS
         orig2, status := readFatCell(fat2Lba, cluster)
     if status == sd.SUCCESS
-        bCaptured := TRUE
-        printRestoreRecord(vbrLba, @saveBuffer)
-        recordSector(fat1Lba + cluster / FAT_CELLS_PER_SECTOR)
-        recordSector(fat2Lba + cluster / FAT_CELLS_PER_SECTOR)
+        ' Each record's call is the left operand, so all three run; a record that is refused or
+        ' whose read fails leaves the case writing nothing.
+        bCaptured := recordCapture(vbrLba, @saveBuffer)
+        bCaptured := recordSector(fat1Lba + cluster / FAT_CELLS_PER_SECTOR) AND bCaptured
+        bCaptured := recordSector(fat2Lba + cluster / FAT_CELLS_PER_SECTOR) AND bCaptured
+    if bCaptured
         bPlanted := writeFatCell(fat1Lba, cluster, (orig1 & FAT_CELL_TOP_BITS) | cellValue)
         bPlanted := writeFatCell(fat2Lba, cluster, (orig2 & FAT_CELL_TOP_BITS) | cellValue) AND bPlanted
         bytemove(@sectorBuffer, @saveBuffer, SPEC_SECTOR_BYTES)
@@ -2657,21 +2860,23 @@ PRI rootCellCase(pTitle, vbrLba, cluster, cellValue, expectedCode) | status, bCa
         bRestored := writeFatCell(fat1Lba, cluster, orig1) AND bRestored
         bRestored := writeFatCell(fat2Lba, cluster, orig2) AND bRestored
     if bRestored
-        printRestored(vbrLba)
-        printRestored(fat1Lba + cluster / FAT_CELLS_PER_SECTOR)
-        printRestored(fat2Lba + cluster / FAT_CELLS_PER_SECTOR)
+        printCaseRestored(vbrLba)
+        printCaseRestored(fat1Lba + cluster / FAT_CELLS_PER_SECTOR)
+        printCaseRestored(fat2Lba + cluster / FAT_CELLS_PER_SECTOR)
+    else
+        bRestoreFailed := TRUE
     utils.evaluateSubBool(bRestored, @"the boot sector and the cell in both FATs restored and read back", true)
     utils.showSubTestResults()
 
 PRI recordSector(lba) : bRecorded
-' Print a sector as a restore record, read into sectorBuffer.
+' Read a sector into sectorBuffer and record it as a case's capture (recordCapture()).
 '
 ' @param lba - The sector
-' @returns bRecorded - TRUE when the sector was read
+' @returns bRecorded - TRUE when the sector was read and its capture accepted, so the case may write it
 
     bRecorded := readRaw(lba, @sectorBuffer) == sd.SUCCESS
     if bRecorded
-        printRestoreRecord(lba, @sectorBuffer)
+        bRecorded := recordCapture(lba, @sectorBuffer)
 
 PRI refusedMountLeavesNoVolume(vbrLba, freeClstr) | status, bCaptured, bRaw
 ' A root cluster on a free FAT cell is refused only after the driver has read the BPB, laid out
@@ -2695,11 +2900,12 @@ PRI refusedMountLeavesNoVolume(vbrLba, freeClstr) | status, bCaptured, bRaw
     bCaptured := false
     status := readRaw(vbrLba, @sectorBuffer)
     if status == sd.SUCCESS
-        bCaptured := true
         bytemove(@saveBuffer, @sectorBuffer, SPEC_SECTOR_BYTES)
-        printRestoreRecord(vbrLba, @saveBuffer)
-        utils.wr32(@sectorBuffer, BPB_ROOT_CLUSTER_OFFSET, freeClstr)
-        status := sd.writeSectorRaw(vbrLba, @sectorBuffer)
+        bCaptured := recordCapture(vbrLba, @saveBuffer)
+        status := -1                                    ' a refused capture writes nothing, and the plant check fails
+        if bCaptured
+            utils.wr32(@sectorBuffer, BPB_ROOT_CLUSTER_OFFSET, freeClstr)
+            status := sd.writeSectorRaw(vbrLba, @sectorBuffer)
     if status == sd.SUCCESS
         status := readRaw(vbrLba, @sectorBuffer)
     scoreLanded(status, utils.rd32(@sectorBuffer, BPB_ROOT_CLUSTER_OFFSET), freeClstr, @"root cluster patched onto a free cell (precondition)")
@@ -2719,7 +2925,7 @@ PRI refusedMountLeavesNoVolume(vbrLba, freeClstr) | status, bCaptured, bRaw
     if status == sd.SUCCESS
         status := readRaw(vbrLba, @sectorBuffer)
     if scoreRestored(status, @saveBuffer, @"the boot sector is restored")
-        printRestored(vbrLba)
+        printCaseRestored(vbrLba)
     utils.showSubTestResults()
 
 PRI relocatedRootCase(vbrLba) | status, reserved, fatSectors, totalSectors, clusters, bLayout, bScanned, bkRel, fsiRel
@@ -2798,14 +3004,14 @@ PRI relocatedRootCase(vbrLba) | status, reserved, fatSectors, totalSectors, clus
 
     if utils.requireSetup(status == sd.SUCCESS, @"SETUP: every sector and FAT cell the root move restores was read")
         if bLayout
-            recordRelocatedSectors()
-            if utils.requireSetup(relocateRoot(), @"SETUP: the root moved to a free cluster on the card (raw)")
-                relocatedRootChecks()
-            restoreRelocatedRoot()
+            if utils.requireSetup(recordRelocatedSectors(), @"SETUP: every sector the root move writes read and recorded as found, with no restore owed earlier in the run")
+                if utils.requireSetup(relocateRoot(), @"SETUP: the root moved to a free cluster on the card (raw)")
+                    relocatedRootChecks()
+                restoreRelocatedRoot()
         else
             utils.startTest(@"A root directory away from cluster 2 mounts, names the moved root's label and counts its free space")
-            utils.notePremise(@"bpb_root_cluster", utils.rd32(@saveBuffer, BPB_ROOT_CLUSTER_OFFSET))
-            utils.notePremise(@"first_free_cluster", relocNewRoot)
+            utils.notePremiseFor(utils.NEEDS_VOLUME, @"bpb_root_cluster", utils.rd32(@saveBuffer, BPB_ROOT_CLUSTER_OFFSET))
+            utils.notePremiseFor(utils.NEEDS_VOLUME, @"first_free_cluster", relocNewRoot)
             utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the volume's root is not cluster 2, or no free cluster is in the FAT sectors searched")
 
 PRI relocateRoot() : bLanded | idx, status, rootLba
@@ -2851,7 +3057,7 @@ PRI relocateRoot() : bLanded | idx, status, rootLba
 PRI relocatedRootChecks() | status, bLabelEntry, bCounted, rawFree, freeNow
 ' Mount the moved root and judge the volume the mount describes against the card, read raw: the
 ' label is the label entry of the moved root's directory (the whole chain from the moved-to
-' cluster, applying the specification's rule for a label entry), and freeSpace() is the free FAT1
+' cluster, applying the specification's rule for a label entry), and freeSpaceExact() is the free FAT1
 ' cells counted raw after the move. Every check is scored whatever the mount returned, so a
 ' refused mount reads as failed checks rather than a short record. Entered in RAW mode; ends
 ' unmounted.
@@ -2860,7 +3066,7 @@ PRI relocatedRootChecks() | status, bLabelEntry, bCounted, rawFree, freeNow
 ' @local bLabelEntry - The moved root's directory holds a label entry
 ' @local bCounted - The free FAT1 cells were counted raw after the move
 ' @local rawFree - That count, in sectors
-' @local freeNow - freeSpace() of the moved-root volume
+' @local freeNow - freeSpaceExact() of the moved-root volume
 
     bCounted, rawFree := countFreeSectorsRaw()
     utils.startTest(@"A root directory away from cluster 2 mounts, names the moved root's label and counts its free space")
@@ -2885,11 +3091,10 @@ PRI relocatedRootChecks() | status, bLabelEntry, bCounted, rawFree, freeNow
     utils.checkGuard(@expectedLabel_guard, @"expectedLabel guard")
     utils.evaluateSubValue(firstDifference(sd.volumeLabel(), @expectedLabel, SPEC_NAME_BYTES), @"volumeLabel() is the moved root's label entry (first differing byte, -1 = none)", -1)
     freeNow := sd.freeSpaceExact()
-    showInputs(@"mount() status, raw free sectors after the move (-1 = not counted), freeSpace()", status, bCounted ? rawFree : -1, freeNow)
-    utils.evaluateSubBool(status == sd.SUCCESS AND bCounted AND freeNow == rawFree, @"freeSpace() equals the free FAT1 cells counted raw after the move", true)
+    showInputs(@"mount() status, raw free sectors after the move (-1 = not counted), freeSpaceExact()", status, bCounted ? rawFree : -1, freeNow)
+    utils.evaluateSubBool(status == sd.SUCCESS AND bCounted AND freeNow == rawFree, @"freeSpaceExact() equals the free FAT1 cells counted raw after the move", true)
     utils.evaluateSubValue(sd.unmount(), @"unmount() of the moved-root volume", sd.SUCCESS)
     utils.showSubTestResults()
-    utils.setCheckCountPerTest(1)
 
 PRI restoreRelocatedRoot() | bOk
 ' Put back everything relocateRoot() changed, raw, and prove each sector and FAT cell reads back
@@ -2911,30 +3116,35 @@ PRI restoreRelocatedRoot() | bOk
     bOk := writeFatCell(relocFat2Lba, relocNewRoot, relocNewFat2) AND bOk
     bOk := restoreSector(relocDataLba, @rootSaveBuffer) AND bOk
     if bOk
-        printRestored(relocVbrLba)
+        printCaseRestored(relocVbrLba)
         if relocBkLba <> 0
-            printRestored(relocBkLba)
-        printRestored(relocDataLba)
-        printRestored(relocFat1Lba + SPEC_FIRST_CLUSTER / FAT_CELLS_PER_SECTOR)
-        printRestored(relocFat2Lba + SPEC_FIRST_CLUSTER / FAT_CELLS_PER_SECTOR)
-        printRestored(relocFat1Lba + relocNewRoot / FAT_CELLS_PER_SECTOR)
-        printRestored(relocFat2Lba + relocNewRoot / FAT_CELLS_PER_SECTOR)
+            printCaseRestored(relocBkLba)
+        printCaseRestored(relocDataLba)
+        printCaseRestored(relocFat1Lba + SPEC_FIRST_CLUSTER / FAT_CELLS_PER_SECTOR)
+        printCaseRestored(relocFat2Lba + SPEC_FIRST_CLUSTER / FAT_CELLS_PER_SECTOR)
+        printCaseRestored(relocFat1Lba + relocNewRoot / FAT_CELLS_PER_SECTOR)
+        printCaseRestored(relocFat2Lba + relocNewRoot / FAT_CELLS_PER_SECTOR)
+    else
+        bRestoreFailed := TRUE
     utils.requireSetup(bOk, @"CLEANUP: the boot sector, its backup, the FAT cells of cluster 2 and the moved-to cluster, and the root's first sector restored after the root-move case")
 
-PRI recordRelocatedSectors()
-' Print as restore records every sector the root move changes, as it is now: the boot sector and
+PRI recordRelocatedSectors() : bOk
+' Record every sector the root move changes, as it is now (recordCapture()): the boot sector and
 ' its backup (held in saveBuffer and bkSaveBuffer), the old root's first sector (held in
 ' rootSaveBuffer), and the sector of each FAT that holds the cell of cluster 2 and the cell of the
-' moved-to cluster. The moved-to cluster's own contents were free data and are not recorded.
+' moved-to cluster. The moved-to cluster's own contents were free data and are not recorded. Each
+' record's call is the left operand, so every one runs.
+'
+' @returns bOk - TRUE when every sector was read and its capture accepted, so the move may be made
 
-    printRestoreRecord(relocVbrLba, @saveBuffer)
+    bOk := recordCapture(relocVbrLba, @saveBuffer)
     if relocBkLba <> 0
-        printRestoreRecord(relocBkLba, @bkSaveBuffer)
-    printRestoreRecord(relocDataLba, @rootSaveBuffer)
-    recordSector(relocFat1Lba + SPEC_FIRST_CLUSTER / FAT_CELLS_PER_SECTOR)
-    recordSector(relocFat2Lba + SPEC_FIRST_CLUSTER / FAT_CELLS_PER_SECTOR)
-    recordSector(relocFat1Lba + relocNewRoot / FAT_CELLS_PER_SECTOR)
-    recordSector(relocFat2Lba + relocNewRoot / FAT_CELLS_PER_SECTOR)
+        bOk := recordCapture(relocBkLba, @bkSaveBuffer) AND bOk
+    bOk := recordCapture(relocDataLba, @rootSaveBuffer) AND bOk
+    bOk := recordSector(relocFat1Lba + SPEC_FIRST_CLUSTER / FAT_CELLS_PER_SECTOR) AND bOk
+    bOk := recordSector(relocFat2Lba + SPEC_FIRST_CLUSTER / FAT_CELLS_PER_SECTOR) AND bOk
+    bOk := recordSector(relocFat1Lba + relocNewRoot / FAT_CELLS_PER_SECTOR) AND bOk
+    bOk := recordSector(relocFat2Lba + relocNewRoot / FAT_CELLS_PER_SECTOR) AND bOk
 
 PRI rootLabelRaw(rootClus, pDest) : bFound | clusterNo, sectorIdx, idx, hops, maxHops, pEntry, attr, status, nextCell
 ' Find the volume label in a root directory the way the specification defines it, reading the
@@ -3082,6 +3292,7 @@ PRI restoreSector(lba, pOriginal) : bRestored
         bRestored := utils.bytesEqual(@sectorBuffer, pOriginal, SPEC_SECTOR_BYTES)
     ifnot bRestored
         showInputs(@"sector not restored, first differing byte (-1 = none, or the write or read failed), unused", lba, firstDifference(@sectorBuffer, pOriginal, SPEC_SECTOR_BYTES), 0)
+        bRestoreFailed := TRUE                          ' its record stays owed: no later case writes the card
 
 PRI firstDifference(pFirst, pSecond, length) : offset | byteIdx
 ' Find where two byte ranges first differ, without printing or scoring.
@@ -3100,7 +3311,7 @@ PRI firstDifference(pFirst, pSecond, length) : offset | byteIdx
 
 PRI countFreeSectorsRaw() : bCounted, freeSectors | vbrSec, reserved, fatSectors, clusterSectors, totalSectors, clusters, fatSector, lastFatSector, firstCell, lastCell, cell, freeCells
 ' Count the free cells of FAT1 raw, from the boot sector's geometry, and turn them into sectors.
-' This is the number freeSpace() reports: the cells of clusters 2 through clusters + 1 whose low
+' This is the number freeSpaceExact() reports: the cells of clusters 2 through clusters + 1 whose low
 ' 28 bits are zero, times the sectors per cluster. The inputs are printed.
 '
 ' @returns bCounted - TRUE when the geometry was read and every FAT1 sector of the volume was read
@@ -3183,7 +3394,7 @@ PRI refusedStartNoLock(pTitle, bRaw) | held, status, errCode
     utils.evaluateSubBool(held > 0, @"at least one lock was free to hold, and every free one is held (precondition)", true)
     utils.evaluateSubValue(status, @"the call with no lock free", sd.E_NO_LOCK)
     utils.evaluateSubValue(errCode, @"ERROR() after it", sd.E_NO_LOCK)
-    utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is running (0 = stopped)", 0)
+    utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is stopped (0 = stopped)", 0)
     utils.showSubTestResults()
 
 PRI refusedStartNoCog(pTitle, bRaw) | occupied, freeBefore, freeAfter, status, errCode, bAllBusy, cogNum
@@ -3452,7 +3663,9 @@ PRI bpbCaseMasked(partSectors, offset, width, newValue, judgeMask, expectedBits,
 PRI pinsAccepted(cs, mosi, miso, sck, pMessage) | status, stopStatus
 ' Two sub-checks: mount() on a pin set within reach, with nothing wired there, is not refused for
 ' its pins (it fails on the empty bus with a code of the card's, and cannot succeed), and
-' stop() ends the worker that call started and returns SUCCESS.
+' stop() ends the worker that call started and returns SUCCESS. start()'s own refusals
+' (E_NO_LOCK, E_NO_COG, E_DRIVER_BUSY) are not a card's code: a call refused before its worker
+' started never reached the pins, so it shows nothing about them and fails the first check.
 '
 ' @param cs - CS pin
 ' @param mosi - MOSI pin
@@ -3465,12 +3678,14 @@ PRI pinsAccepted(cs, mosi, miso, sck, pMessage) | status, stopStatus
     status := sd.mount(cs, mosi, miso, sck)
     stopStatus := sd.stop()
     utils.noteValues5(@"   pins CS %u MOSI %u MISO %u SCK %u: mount() returned %d", cs, mosi, miso, sck, status)
-    utils.evaluateSubBool(status <> sd.E_BAD_PIN_CONFIG AND status <> sd.SUCCESS, pMessage, true)
+    utils.evaluateSubBool(status < 0 AND status <> sd.E_BAD_PIN_CONFIG AND status <> sd.E_NO_LOCK AND status <> sd.E_NO_COG AND status <> sd.E_DRIVER_BUSY, pMessage, true)
     utils.evaluateSubValue(stopStatus, @"stop() of the worker that call started", sd.SUCCESS)
 
 PRI otherDataPin(runningPin) : pin
 ' A data pin within reach of the real SCK that is not runningPin: the pin just below SCK, else the
-' one below that. A pin set with it is valid and differs from the running one in this pin only.
+' one below that. A pin set with it has a valid geometry and differs from the running one in this
+' pin only. On the Edge socket the pin just below SCK is the socket's CS pin, so the set uses CS
+' twice (see the test that calls it).
 '
 ' @param runningPin - The data pin the running worker uses
 ' @returns pin - The other pin
@@ -3481,9 +3696,9 @@ PRI otherDataPin(runningPin) : pin
 
 PRI otherSckPin() : pin | candidate
 ' An SCK pin that is within reach of both real data pins and is not the real SCK: the first pin
-' below the real SCK that qualifies. A pin set with it is valid and differs from the running one
-' in SCK only. Returns the real SCK when no pin below it qualifies, which the caller sees as a
-' set that does not differ.
+' below the real SCK that qualifies. A pin set with it has a valid geometry and differs from the
+' running one in SCK only; on the Edge socket it is the socket's CS pin. Returns the real SCK when
+' no pin below it qualifies, which the caller sees as a set that does not differ.
 '
 ' @returns pin - The other SCK pin
 ' @local candidate - The pin being tried
@@ -3688,23 +3903,25 @@ PRI initTimesOutWithoutReady() | status, errCount
     reinitRaw()
 
 PRI plantByte(lba, offset, newValue) : bCaptured | status
-' Capture a sector into saveBuffer (printed as a restore record), set one byte of it on the card,
-' read it back, and score the plant as one sub-check. Entered in RAW mode.
+' Capture a sector into saveBuffer and record it (recordCapture()), set one byte of it on the card,
+' read it back, and score the plant as one sub-check. A refused capture writes nothing, and the
+' plant check fails. Entered in RAW mode.
 '
 ' @param lba - The sector
 ' @param offset - The byte
 ' @param newValue - Its new value
-' @returns bCaptured - TRUE when the sector as found was read, so a restore is owed
+' @returns bCaptured - TRUE when the sector as found was read and recorded, so a restore is owed
 ' @local status - Most recent raw-I/O return code
 
     bCaptured := FALSE
     status := readRaw(lba, @sectorBuffer)
     if status == sd.SUCCESS
-        bCaptured := TRUE
         bytemove(@saveBuffer, @sectorBuffer, SPEC_SECTOR_BYTES)
-        printRestoreRecord(lba, @saveBuffer)
-        sectorBuffer[offset] := newValue
-        status := sd.writeSectorRaw(lba, @sectorBuffer)
+        bCaptured := recordCapture(lba, @saveBuffer)
+        status := -1                                    ' a refused capture writes nothing, and the plant check fails
+        if bCaptured
+            sectorBuffer[offset] := newValue
+            status := sd.writeSectorRaw(lba, @sectorBuffer)
     if status == sd.SUCCESS
         status := readRaw(lba, @sectorBuffer)
     scoreLanded(status, sectorBuffer[offset], newValue, @"corruption landed on card")
@@ -3723,7 +3940,7 @@ PRI unplantByte(lba, bCaptured) | status
     if status == sd.SUCCESS
         status := readRaw(lba, @sectorBuffer)
     if scoreRestored(status, @saveBuffer, @"restore verified")
-        printRestored(lba)
+        printCaseRestored(lba)
 
 PRI refusedMountSessionCases() | bCaptured, status
 ' Two tests, on what unmount() and stop() do after a mount() refused for its volume once its
@@ -3795,8 +4012,8 @@ PRI fatCapacityCase(vbrLba) | status, reserved, totalSectors, clusterSectors, cl
         corruptLongCase(@"VBR sectors per FAT of 512 for a volume of more clusters than its cells rejects with E_NOT_FAT32", vbrLba, BPB_SEC_PER_FAT32_OFFSET, SMALL_FAT_SECTORS, sd.E_NOT_FAT32)
     else
         utils.startTest(@"VBR sectors per FAT of 512 for a volume of more clusters than its cells rejects with E_NOT_FAT32")
-        utils.notePremise(@"data_clusters_described", clusters)
-        utils.notePremise(@"cells_of_a_512_sector_fat", SMALL_FAT_CAPACITY)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"data_clusters_described", clusters)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"cells_of_a_512_sector_fat", SMALL_FAT_CAPACITY)
         utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the card's volume describes no more clusters than a FAT of 512 sectors holds")
 
 #ifdef COGMAP_NEG

@@ -150,6 +150,7 @@ declare -A CHILDREN=()      # basename -> space-separated basenames it names in 
 declare -A REFERENCED=()    # basename -> 1 if some file names it
 ALL_FILES=()
 while IFS= read -r f; do
+    [[ "$f" == *__pre.spin2 ]] && continue                                      # pnut-ts -i intermediates (check_debug_cap.sh), not sources
     ALL_FILES+=("$f")
 done < <(find "$PROJECT_ROOT/src" "$PROJECT_ROOT/diagnostic-tests" -name '*.spin2' 2>/dev/null | sort)
 

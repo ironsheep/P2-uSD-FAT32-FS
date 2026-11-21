@@ -8,12 +8,16 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 20 NOV 2026
+''   Updated.... 21 NOV 2026
 ''
 '' =================================================================================================
 ''
 ''   Not a top level object. SD_capacity_check and SD_hs_load_arm each declare it once. Its state
 ''   (the run's nonce and its working sectors) is in VAR, so each declaration is its own.
+''
+''   Two patterns are equal only if their seeds, ((lba * $9E37_79B1) ^ nonce) | 1, are: the "| 1"
+''   folds a pair of seeds that differ in bit 0 alone into one stream. The first two longs are
+''   the LBA and its complement whatever the seed, so two sectors' patterns always differ there.
 ''
 ''   THE PATTERN. A sector's pattern is a function of its LBA and the run's nonce: a xorshift
 ''   stream seeded by both, with the LBA itself and its complement in the first two longs, so a
@@ -27,8 +31,10 @@
 ''   fold() ................. a 32-bit fold of a sector, to tell sectors apart cheaply
 ''   diff() ................. bytes that differ from a sector's pattern, and the first offset
 ''   diffAgainst() .......... the same against the pattern or its complement
+''   same() ................. whether a sector is its pattern, compared long by long (a quicker
+''                            yes or no for bulk passes; it does not count or place a difference)
 ''   classify() ............. whether a sector is its complement, its pattern, or neither
-''   comparatorWorks() ...... the comparator against planted differences (the self-test)
+''   comparatorWorks() ...... both comparators against planted differences (the self-test)
 ''   knownFill() ............ a sector of known-answer bytes
 ''   knownMismatches() ...... bytes that differ from the known-answer bytes
 ''
@@ -151,6 +157,24 @@ PUB diff(p_buf, lba) : misCount, firstOff
     misCount, firstOff := diffAgainst(p_buf, lba, FALSE)
 
 
+PUB same(p_buf, lba) : bSame | idx
+'' Whether one sector is the pattern for its LBA, every one of its 128 longs. It answers the
+'' same question as diff() returning 0, in a quarter of the comparisons, and says nothing of
+'' where or how many bytes differ: a caller that needs that calls diff().
+''
+'' @param p_buf - Pointer to the 512 bytes read
+'' @param lba - The sector they were read from
+'' @returns bSame - TRUE when every long matches
+'' @local idx - Long index
+
+    fill(@expBuf, lba)
+    bSame := TRUE
+    repeat idx from 0 to SECTOR_LONGS - 1
+        if LONG[p_buf][idx] <> expBuf[idx]
+            bSame := FALSE
+            quit
+
+
 PUB classify(p_buf, lba) : kind | misCount, firstOff
 '' What a sector read back before its pattern was written holds.
 ''
@@ -174,7 +198,8 @@ PUB comparatorWorks() : bWorks | misCount, firstOff
 '' The comparator against known answers: an exact copy differs nowhere; a planted change of one
 '' byte at the first offset, at 300 and at the last is found once, at its own offset; two changed
 '' bytes are counted as two and the first is the one named; and the complement is told from the
-'' pattern. It works in a sector of its own, with the nonce setSalt() gave.
+'' pattern. same() answers yes on the exact copy and no on each one-byte change. It works in a
+'' sector of its own, with the nonce setSalt() gave.
 ''
 '' @returns bWorks - TRUE when every known answer is reproduced
 '' @local misCount - Bytes that differ
@@ -183,20 +208,24 @@ PUB comparatorWorks() : bWorks | misCount, firstOff
     fill(@workBuf, CONTROL_LBA)
     misCount, firstOff := diff(@workBuf, CONTROL_LBA)
     bWorks := (misCount == 0) and (firstOff == -1)
+    bWorks := bWorks and same(@workBuf, CONTROL_LBA)
 
     BYTE[@workBuf][0] ^= $FF
     misCount, firstOff := diff(@workBuf, CONTROL_LBA)
     bWorks := bWorks and (misCount == 1) and (firstOff == 0)
+    bWorks := bWorks and not same(@workBuf, CONTROL_LBA)
     BYTE[@workBuf][0] ^= $FF
 
     BYTE[@workBuf][300] ^= $FF
     misCount, firstOff := diff(@workBuf, CONTROL_LBA)
     bWorks := bWorks and (misCount == 1) and (firstOff == 300)
+    bWorks := bWorks and not same(@workBuf, CONTROL_LBA)
     BYTE[@workBuf][300] ^= $FF
 
     BYTE[@workBuf][511] ^= $01
     misCount, firstOff := diff(@workBuf, CONTROL_LBA)
     bWorks := bWorks and (misCount == 1) and (firstOff == 511)
+    bWorks := bWorks and not same(@workBuf, CONTROL_LBA)
     BYTE[@workBuf][511] ^= $01
 
     BYTE[@workBuf][10] ^= $01

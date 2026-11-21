@@ -1,0 +1,163 @@
+'' =================================================================================================
+''
+''   File....... RT_apparatus_stack.spin2
+''   Purpose.... Apparatus probe: isp_stack_check sees a write planted on the guard long after a
+''               prepared stack, and answers known values for a stack with a hole, an unprepared
+''               stack, a broken byte guard and the lengths of 0
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... 21 NOV 2026
+''
+'' =================================================================================================
+''
+'' A PROBE, NOT A SUITE, though it declares what it runs as a suite does: two tests of sub-checks
+'' (2 and 7, 9 in all), no single score and no card-dependent test.
+''   test 1  a prepared stack's guard long holds, and its depth is the longs written
+''   test 2  the known answers of the downward scan, an unprepared stack, a byte guard and the
+''           lengths of 0
+'' Built as it stands, test 1 plants one write on the guard long just past the stack, as an
+'' overrun would, so isStackGuardIntact() answers FALSE and test 1 fails; its depth check still
+'' holds, because the scan reads only inside the stack. Built with -D CONTROL nothing is planted
+'' and neither test fails. Each build is judged against its own .expect by tools/run_apparatus.sh.
+''
+'' No SD card is touched and no driver is declared.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 320_000_000
+
+     ' The observer (cog 0) and the probe body (cog 1) print; no other cog is started.
+     DEBUG_COGS      = %0000_0011
+
+     ' The debugger's receive pin, moved off P63 as every suite moves it (see the suites).
+     DEBUG_PIN_RX    = 54
+
+     DEBUG_BAUD      = 2_000_000
+
+     SUITE_STACK_LONGS = 1024
+
+     EXPECT_TESTS      = 2
+     EXPECT_CHECKS     = 2 + 7                          ' test 1's two, test 2's seven
+
+     PROBE_LONGS     = 16                               ' the probed stack's length in longs
+     USED_LONGS      = 4                                ' test 1 writes longs 0..3 of it
+     HOLE_LOW        = 2                                ' test 2 writes long 2 ...
+     HOLE_HIGH       = 9                                ' ... and long 9, and leaves 3..8 sentinels
+     ZONE_BYTES      = 8                                ' the byte guard's length
+     ZONE_FILL       = $CC                              ' its sentinel byte, as the project uses
+     ZONE_POKE_AT    = 5                                ' the byte test 2 breaks
+     OVERRUN_VALUE   = $1234_5678                       ' what the planted overrun writes on the guard long
+
+#ifdef CONTROL
+     PLANT_OVERRUN   = 0
+#else
+     PLANT_OVERRUN   = 1
+#endif
+
+OBJ
+    utils : "isp_rt_utilities"
+    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+    stk   : "isp_stack_check"
+
+DAT { probe cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack: it is isp_stack_check's guard long.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+DAT { fixtures }
+
+' Each probed stack is followed by its one spare long, the guard prepStackForCheck() writes.
+    probeStack      LONG    0[PROBE_LONGS]
+    probeGuard      LONG    0
+    rawStack        LONG    0[PROBE_LONGS]              ' never prepared: zeros, and a zero guard long
+    rawGuard        LONG    0
+    zone            BYTE    0[ZONE_BYTES]
+
+PUB go() | suiteCog
+'' Probe entry point: cog 0 declares what the probe runs, launches the body on cog 1, watches it,
+'' prints the totals and END_SESSION, exactly as a suite does.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
+    utils.declareSuite(EXPECT_TESTS, EXPECT_CHECKS, 0)                 ' two tests of sub-checks, no card-dependent test
+    utils.declareScores(0, 0)                                          ' no single score: every test scores its record
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
+        suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, 0)       ' 0: no driver
+
+    utils.ShowTestEndCounts(0, 0)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody()
+' Runs on cog 1. The done flag is set here so an early return still reaches it.
+
+    runTests()
+    suite_done := 1
+
+PRI runTests() | idx
+' The cases, in the order the .expect files number them.
+'
+' @local idx - A long or byte index
+
+    utils.startTestGroup(@"isp_stack_check")
+
+    utils.startTest(@"a prepared stack's guard long holds and its depth is the longs written (FAILS as built: an overrun is planted on the guard long)")
+    utils.setCheckCountPerTest(2)
+    stk.prepStackForCheck(@probeStack, PROBE_LONGS)
+    repeat idx from 0 to USED_LONGS - 1
+        probeStack[idx] := idx                          ' any value but the sentinel
+    if PLANT_OVERRUN
+        probeGuard := OVERRUN_VALUE                     ' the long just past the stack, as an overrun writes it
+    utils.evaluateSubBool(stk.isStackGuardIntact(@probeStack, PROBE_LONGS), @"the guard long after the stack is intact", true)
+    utils.evaluateSubValue(stk.getStackDepth(@probeStack, PROBE_LONGS), @"getStackDepth() of a stack whose longs 0 to 3 were written", USED_LONGS)
+    utils.showSubTestResults()
+
+    utils.startTest(@"known answers: a hole under the deepest long, an unprepared stack, a broken byte guard and the lengths of 0 (must pass)")
+    utils.setCheckCountPerTest(7)
+    stk.prepStackForCheck(@probeStack, PROBE_LONGS)
+    probeStack[HOLE_LOW] := 0                           ' 3..8 keep the sentinel: a hole under long 9
+    probeStack[HOLE_HIGH] := 0
+    stk.initByteGuard(@zone, ZONE_BYTES, ZONE_FILL)
+    zone[ZONE_POKE_AT] := ZONE_FILL ^ $FF
+    utils.evaluateSubValue(stk.getStackDepth(@probeStack, PROBE_LONGS), @"getStackDepth() is the deepest long written, past the hole", HOLE_HIGH + 1)
+    utils.evaluateSubValue(stk.getStackDepth(@rawStack, PROBE_LONGS), @"getStackDepth() of an unprepared stack reads saturated", PROBE_LONGS)
+    utils.evaluateSubBool(stk.isStackGuardIntact(@rawStack, PROBE_LONGS), @"isStackGuardIntact() of an unprepared stack", false)
+    utils.evaluateSubValue(stk.firstCorruptOffset(@zone, ZONE_BYTES, ZONE_FILL), @"firstCorruptOffset() names the broken byte", ZONE_POKE_AT)
+    utils.evaluateSubBool(stk.isByteGuardIntact(@zone, ZONE_BYTES, ZONE_FILL), @"isByteGuardIntact() of the broken zone", false)
+    utils.evaluateSubValue(stk.getStackDepth(@probeStack, 0), @"getStackDepth() of a stack of no longs", 0)
+    utils.evaluateSubValue(stk.firstCorruptOffset(@zone, 0, ZONE_FILL), @"firstCorruptOffset() of a zone of no bytes is 0, never the intact -1", 0)
+    utils.showSubTestResults()
+
+con { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

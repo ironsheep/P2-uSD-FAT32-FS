@@ -429,7 +429,24 @@ echo -e "${GREEN}=== Compilation successful ===${NC}"
 _file_md5() {
     if command -v md5sum >/dev/null 2>&1; then md5sum "$1" | cut -c1-32; else md5 -q "$1"; fi
 }
-BIN_MD5="$(_file_md5 "$BIN_FILE")"
+# The binary is copied once into a directory only this run uses, and the hash, the comparison and
+# the download all read that copy. The shared .bin can be rewritten between a hash and a download
+# (another build of the same source); the copy cannot. The copy keeps the program's basename, so
+# the BINARY line's file= is unchanged.
+PRIV_DIR="$(mktemp -d "${TMPDIR:-/tmp}/run_test.XXXXXX")"
+if [[ -z "$PRIV_DIR" || ! -d "$PRIV_DIR" ]]; then
+    echo -e "${RED}Error: cannot create a private directory for the binary${NC}"
+    exit 1
+fi
+trap 'rm -rf "$PRIV_DIR"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+PRIV_BIN="$PRIV_DIR/$BIN_FILE"
+if ! cp "$BIN_FILE" "$PRIV_BIN"; then
+    echo -e "${RED}Error: cannot copy $BIN_FILE to the private directory${NC}"
+    exit 1
+fi
+BIN_MD5="$(_file_md5 "$PRIV_BIN")"
 echo "  Binary md5: $BIN_MD5"
 if [[ -n "$EXPECT_MD5" && "$BIN_MD5" != "$EXPECT_MD5" ]]; then
     echo -e "${RED}=== REFUSED: built binary md5 $BIN_MD5 is not the expected $EXPECT_MD5 -- nothing was downloaded ===${NC}"
@@ -444,7 +461,7 @@ fi
 
 echo ""
 echo -e "${GREEN}=== Running test (headless mode) ===${NC}"
-echo "  Binary:  $BIN_FILE"
+echo "  Binary:  $BIN_FILE (private copy, md5 $BIN_MD5)"
 echo "  Timeout: ${TIMEOUT_SECS} seconds"
 echo "  Baud:    from binary (_baud_)"
 echo ""
@@ -548,9 +565,9 @@ _run_monitor() {   # _run_monitor <pnut-term-ts parent pid>
 
 _run_monitor $$ &
 MONITOR_PID=$!
-trap 'kill "$MONITOR_PID" 2>/dev/null; rm -f "$SILENCE_FLAG"' EXIT
+trap 'kill "$MONITOR_PID" 2>/dev/null; rm -f "$SILENCE_FLAG"; rm -rf "$PRIV_DIR"' EXIT
 
-pnut-term-ts --headless -r "$BIN_FILE" --end-marker --timeout "$TIMEOUT_SECS" $EXTRA_TERM_FLAGS
+pnut-term-ts --headless -r "$PRIV_BIN" --end-marker --timeout "$TIMEOUT_SECS" $EXTRA_TERM_FLAGS
 PNUT_EXIT_CODE=$?
 
 # Stop the monitor before anything else: a background process holding this script's stdout
@@ -603,7 +620,12 @@ fi
 # watchdog stops pnut-term-ts, which then writes no timeout record, so without this line the stop
 # would be an unclassified hang.
 if [[ -n "$LOG_FILE" ]]; then
-    echo "[SYSTEM] run_test.sh BINARY md5=${BIN_MD5} file=${BIN_FILE}" >> "$LOG_FILE"
+    # src= is the source the binary was built from, relative to the project root (absolute when it
+    # lies outside the tree): the host reads it to tell an apparatus probe's binary from a suite's
+    # (rv_binary_is_probe in lib_verdict.sh).
+    BIN_SRC="$ABS_TEST_FILE"
+    [[ "$BIN_SRC" == "$PROJECT_ROOT/"* ]] && BIN_SRC="${BIN_SRC#"$PROJECT_ROOT/"}"
+    echo "[SYSTEM] run_test.sh BINARY md5=${BIN_MD5} file=${BIN_FILE} src=${BIN_SRC}" >> "$LOG_FILE"
     # The clock and the whole -D set the binary was built with, from the same words the compile
     # line was given, so the host can judge a NOT RUN for a build symbol (rv_record_build_clock).
     ALL_DEFINE_FLAGS="$PIN_DEFINE_FLAG $STACK_DEFINE_FLAG $EXTRA_DEFINE_FLAGS"

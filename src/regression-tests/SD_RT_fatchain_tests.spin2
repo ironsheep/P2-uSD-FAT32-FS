@@ -383,6 +383,7 @@ DAT { the card and the state of the run }
     aClus           LONG    0[A_CLUSTERS]
     aFound1         LONG    0[A_CLUSTERS]                   ' the run's cells as found, FAT1
     aFound2         LONG    0[A_CLUSTERS]                   ' ... and FAT2
+    bFoundRead      LONG    FALSE                           ' every cell of aFound1 and aFound2 was read: only then is the file built on the run, and only then is a found cell written back
     aEntSec         LONG    -1
     aEntOfs         LONG    0
     gClus           LONG    0[2]
@@ -833,16 +834,22 @@ PRI buildFixtures() | idx, status, len, bOk
 ' @local bOk - Every other fixture was built
 
     hCross := findCrossing()
+    bFoundRead := FALSE
     if hCross <> 0
+        bFoundRead := TRUE
         repeat idx from 0 to A_CLUSTERS - 1
             aFound1[idx], status := map.fatCell(0, hCross + idx)
+            bFoundRead := bFoundRead AND status == sd.SUCCESS
             aFound2[idx], status := map.fatCell(1, hCross + idx)
+            bFoundRead := bFoundRead AND status == sd.SUCCESS
+        ifnot bFoundRead
+            debug("  a cell of the free run could not be read, so the four-cluster file is not built")
     else
         debug("  no free run of four clusters starting at the last cell of a FAT sector")
     bS1 := fsiSession(0, plantCount, (hCross <> 0) ? hCross : sd.ROOT_CLUSTER)
     ifnot bS1
         return
-    if hCross <> 0
+    if bFoundRead
         bFixA := buildA()
     bOk := writeFile(FIX_G, spc, 1) == sd.SUCCESS
     if bOk
@@ -1356,11 +1363,14 @@ PRI successCase() | bReady, bOk, bPlanted, bBack, idx, status, syncStatus, count
     if bPlanted
         if status == sd.SUCCESS
             bFixA := FALSE
-            repeat idx from 0 to A_CLUSTERS - 1
-                bBack := setCell(0, aClus[idx], aFound1[idx])
-                bBack := setCell(1, aClus[idx], aFound2[idx]) AND bBack
-                ifnot bBack
-                    owe(aClus[idx], aFound1[idx], aFound2[idx])
+            ifnot bFoundRead                                ' no cell is written back that was never read: the run is left as the delete left it, and counted as damage
+                bDamage := TRUE
+            else
+                repeat idx from 0 to A_CLUSTERS - 1
+                    bBack := setCell(0, aClus[idx], aFound1[idx])
+                    bBack := setCell(1, aClus[idx], aFound2[idx]) AND bBack
+                    ifnot bBack
+                        owe(aClus[idx], aFound1[idx], aFound2[idx])
         else
             bBack := setCell(0, aClus[0], cellPre[0])
             bBack := setCell(0, aClus[A_CLUSTERS - 1], cellPre[A_CLUSTERS - 1]) AND bBack
@@ -1441,7 +1451,7 @@ PRI partialCase(bFat2) | bReady, bOk, idx, status, syncStatus, countBefore, hint
 ' @local rawFree - The free cells of FAT1 counted raw
 ' @local rawStatus - That count's status
 
-    bReady := bCapable AND NOT bDamage AND hCross <> 0
+    bReady := bCapable AND NOT bDamage AND hCross <> 0 AND bFoundRead
     if bReady
         bReady := cellsFree(hCross, A_CLUSTERS)
     bOk := bReady
@@ -2424,13 +2434,13 @@ PRI begin(pTitle, nChecks, bReady, pNotRun) : bGo
 
     utils.startTest(pTitle)
     ifnot bCapable
-        utils.notePremise(@"fat_count", map.fatCount())
-        utils.notePremise(@"fsinfo_sector", fsiSec)
-        utils.notePremise(@"fsinfo_status", fsiReadStatus)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"fat_count", map.fatCount())
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"fsinfo_sector", fsiSec)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"fsinfo_status", fsiReadStatus)
         utils.recordNotRunFor(utils.NEEDS_VOLUME, pWhyNot)
         return FALSE
     if pNotRun <> 0
-        utils.notePremise(pPremiseName, premiseValue)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, pPremiseName, premiseValue)
         utils.recordNotRunFor(utils.NEEDS_VOLUME, pNotRun)
         return FALSE
     ifnot bReady
@@ -2677,7 +2687,9 @@ PRI takeSnap(fatLo, fatHi, extraSec) : bOk | status
 PRI snapClean(secOne, secTwo) : bClean | nAllow, status, nUnexp, firstBad, copyIdx, diffOfs, diffStatus
 ' The snapshot read again: no sector changed but those allowed (the two given, -1 for none, those
 ' allowAdd() and allowFat() added, and the volume-mark sectors), and each FAT's first sector, unless
-' it was allowed itself, still reads as before outside FAT[1].
+' it was allowed itself, still reads as before outside FAT[1]. No cell of a first sector is excused
+' here: the oracle's own volume-mark record accepts that sector only when FAT[1] alone changed, and
+' fatMarkSectorSame() proves the same byte for byte.
 '
 ' @param secOne - A sector the call may change, or -1
 ' @param secTwo - Another, or -1

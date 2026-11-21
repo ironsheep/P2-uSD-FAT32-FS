@@ -1871,8 +1871,10 @@ PRI snapStart(dirMask, bChain) : bOk | status, hint, idx
 PRI snapOk() : bClean | nAllow, status, nUnexp, firstBad, copyIdx
 ' sync(), then the snapshot read again: no sector changed but those allowed (allow(),
 ' allowCell(), and the volume-mark sectors), and each FAT's first sector, unless it was allowed
-' whole, still reads as before outside FAT[1] and the cells allowCell() allowed (markSame()).
-' The allow lists are emptied after.
+' whole, still reads as before outside FAT[1] and the cells allowCell() allowed. The oracle proves
+' that sector itself: the cells allowCell() allowed in it are named to snapExcuseCells() with the
+' before-copy snapStart() read, and markSame() makes the same comparison here. The allow lists
+' are emptied after.
 '
 ' @returns bClean - TRUE when sync() succeeded and nothing else changed
 ' @local nAllow - Entries of the allow list
@@ -1883,6 +1885,11 @@ PRI snapOk() : bClean | nAllow, status, nUnexp, firstBad, copyIdx
 
     bClean := sd.sync() == sd.SUCCESS
     nAllow := map.addVolumeMarkSectors(@allowList, allowCount, ALLOW_MAX)
+    if markCellCount > 0
+        repeat copyIdx from 0 to 1
+            ifnot markAllowed[copyIdx]
+                if map.snapExcuseCells(@snapTab, fatSec[copyIdx], @markBefore + copyIdx * SECTOR_BYTES, @markCells, markCellCount <# MARK_MAX) <> sd.SUCCESS
+                    bClean := FALSE
     map.snapRecheck(@snapTab)
     status, nUnexp, firstBad := map.snapUnexpected(@snapTab, @allowList, nAllow #> 0)
     bClean := bClean AND nAllow >= 0 AND status == sd.SUCCESS AND nUnexp == 0 AND markCellCount <= MARK_MAX
@@ -1934,8 +1941,8 @@ PRI allow(sector)
 
 PRI allowCell(clus)
 ' Allow both FATs' sectors of one cluster's cell to change. A cell of a FAT's first sector is
-' allowed alone: that sector is always in the allow list for the volume mark, and markSame()
-' still holds every other cell of it as before.
+' allowed alone: snapOk() names it to the oracle's snapExcuseCells(), which proves every other
+' cell of that sector as before, and markSame() holds them too.
 '
 ' @param clus - The cluster
 
@@ -2011,9 +2018,9 @@ PRI notePremiseCapable()
 ' What the oracle measured that made the volume one the suite cannot run on: the FATs, FSInfo's
 ' sector and the read of it. Printed in the open test before its NOT RUN.
 
-    utils.notePremise(@"fat_count", map.fatCount())
-    utils.notePremise(@"fsinfo_sector", fsiSec)
-    utils.notePremise(@"fsinfo_status", fsiReadStatus)
+    utils.notePremiseFor(utils.NEEDS_VOLUME, @"fat_count", map.fatCount())
+    utils.notePremiseFor(utils.NEEDS_VOLUME, @"fsinfo_sector", fsiSec)
+    utils.notePremiseFor(utils.NEEDS_VOLUME, @"fsinfo_status", fsiReadStatus)
 
 PRI whyNot() : pWhy
 ' What the card lacks, for a NOT RUN: the reason oracleReady() found, or, when the oracle never
@@ -2032,7 +2039,7 @@ PRI readyTwo() : bGo
 
     bGo := ready()
     if bGo AND spc < 2
-        utils.notePremise(@"sectors_per_cluster", spc)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"sectors_per_cluster", spc)
         utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the volume has one sector per cluster: the fixture's second sector of a cluster does not exist")
         bGo := FALSE
 
@@ -2046,7 +2053,7 @@ PRI openFour(pTitle) : bGo
     utils.startTest(pTitle)
     bGo := ready()
     if bGo AND spc < 4
-        utils.notePremise(@"sectors_per_cluster", spc)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"sectors_per_cluster", spc)
         utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the volume has fewer than four sectors per cluster: the fixture's third sector of a cluster does not exist")
         bGo := FALSE
 
@@ -2613,8 +2620,8 @@ PRI delLabel() | status, kind, labelSec, labelOfs, bFound, renamed, deleted, mov
             quit
     ifnot bFound
         if status == sd.SUCCESS OR status == sd.E_END_OF_FILE
-            utils.notePremise(@"root_scan_status", status)
-            utils.notePremise(@"label_entries", 0)
+            utils.notePremiseFor(utils.NEEDS_VOLUME, @"root_scan_status", status)
+            utils.notePremiseFor(utils.NEEDS_VOLUME, @"label_entries", 0)
             utils.recordNotRunFor(utils.NEEDS_VOLUME, @"the root holds no volume-label entry")
         else
             utils.noteValue(@"  the root could not be scanned to its end: %d", status)
@@ -2622,7 +2629,7 @@ PRI delLabel() | status, kind, labelSec, labelOfs, bFound, renamed, deleted, mov
         return
     status := findIn(DIR_ROOT, @labelName)
     if status == sd.SUCCESS OR status == ORC_DUPLICATE
-        utils.notePremise(@"label_name_lookup_status", status)
+        utils.notePremiseFor(utils.NEEDS_VOLUME, @"label_name_lookup_status", status)
         utils.recordNotRunFor(utils.NEEDS_VOLUME, @"a file or directory of the root has the label's stored name, so the name addresses it")
         return
     if status <> sd.E_FILE_NOT_FOUND

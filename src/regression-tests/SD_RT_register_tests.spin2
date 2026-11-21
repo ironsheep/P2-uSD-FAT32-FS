@@ -26,8 +26,9 @@
 ''     four register reads, each ending the read at once with one counted substitution, and a clean
 ''     read after it returning the register the first read did
 ''   - a register CRC forced to the placeholders $0000 and $FFFF (the read succeeds and returns the
-''     bytes a clean read does), and to $0001, $FFFE and $8000 (E_CRC_ERROR after every attempt), the
-''     last on a card the table records as sending a real data CRC
+''     bytes a clean read does, on every card), and to $0001, $FFFE, $8000, $00FF and $FF00
+''     (E_CRC_ERROR after every attempt; this group runs only on a card the table records as sending
+''     a real data CRC, because the comparison is skipped on a card that sends a dummy one)
 ''   - E_BAD_RESPONSE from a refused CMD55 prefix and E_TIMEOUT from a card that answers nothing to
 ''     it, for the two application-command registers, and the status each read leaves in ERROR()
 ''   - E_NOT_MOUNTED from each register read and from cardSizeSectors() with no worker running
@@ -46,7 +47,22 @@
 '' RUN for a card the table does not hold, or for a table value recorded as unknown; for any
 '' other card it runs against the table's value. A CID that holds the key of a table card but whose
 '' byte 15 does not check is a misread of that card: the card is taken as the table's and the CID
-'' CRC-7 check is scored against it.
+'' CRC-7 check is scored against it. A card whose whole CID equals a table card's is taken as that
+'' card, so a card that clones a table card's CID is judged against that card's answers, which
+'' reads as a failure where the two cards differ, never as a pass.
+''
+'' Tests 4, 6, 14, 15 and 16 judge the card against the specification as well as the driver's
+'' delivery of the register: CSD_STRUCTURE, TRAN_SPEED, SCR_STRUCTURE, SD_BUS_WIDTHS, DAT_BUS_WIDTH,
+'' SECURED_MODE, SD_CARD_TYPE, SPEED_CLASS and the OCR's voltage window are fields the specification
+'' fixes, and a register delivered out of place breaks them. A card that departs from the
+'' specification there fails them although the driver delivered what the card sent.
+''
+'' NO CATALOG CARD RUNS THE DUMMY-CRC LIMB. The limb of test 18 that shows a corrupt register CRC is
+'' not refused on a card that sends a dummy data CRC runs only for a card the table records as
+'' sending one, and no row of the table does: the table's dummy-CRC counterfeits store a byte 15
+'' their key does not give, so findCard() never finds them, and on them tests 18 to 20 and 27 are
+'' NOT RUN with the premise that the card is not in the table. The driver offers no hook that sets
+'' CW_NO_DATA_CRC on a card that sends a real CRC, so the limb has no forced path either.
 ''
 '' THE REGISTER HOOKS. fetchDataRegisterOnce() sends CMD9, CMD10, CMD6, ACMD51 and ACMD13 outside
 '' the command path the R1 and silent-card hooks sit in, so two hooks of their own reach it:
@@ -54,8 +70,9 @@
 '' (bit 7 set reads as no answer, E_TIMEOUT; any other non-zero value is E_BAD_RESPONSE, and a read
 '' that fails either way is not retried), and setTestForceRegisterCrcValue() puts an exact CRC in
 '' place of the one the card sent ($0000 and $FFFF are the placeholders a card that computes no
-'' register CRC sends and are accepted, any other value is compared and refused after every
-'' attempt). The CMD55 prefix of the SCR and SD Status reads goes through the command path and is
+'' register CRC sends and are accepted; on a card whose data CRC is real, any other value is
+'' compared and refused after every attempt, and on a card flagged CW_NO_DATA_CRC the comparison
+'' is skipped). The CMD55 prefix of the SCR and SD Status reads goes through the command path and is
 '' covered by setTestForceR1() and setTestForceNoAnswer(); it does not consume a register-R1 count,
 '' so on those two reads the substitute lands on the application command's own R1.
 ''
@@ -156,6 +173,10 @@ CON
      ' byte 15, bits 7:1, over the 120 bits of bytes 0-14; bit 0 is always 1
      CRC7_COVERED_BYTES     = 15
 
+     ' The byte 15 a card that computes no register CRC-7 stores in its CSD and CID: $00, which no
+     ' computed byte 15 can be, since its stop bit is always 1
+     NONCOMPUTED_CRC7_BYTE  = $00
+
      ' The attempts a register read makes: readCIDRaw() documents up to MAX_REG_CRC_ATTEMPTS in
      ' all, and the shipped value is 2 (one retry). A literal, so a driver that changed the bound
      ' fails the attempt counts instead of moving the expectation with it
@@ -177,10 +198,18 @@ CON
      SPEED_CLASS_MAX         = 4
 
      ' OCR (Physical Layer 5.1, Table 5-1): bit 31 card power up status (set when the power up
-     ' finished), bit 30 CCS (1 for SDHC/SDXC), bits 23:15 the supported voltage window
+     ' finished), bit 30 CCS (1 for SDHC/SDXC), bits 23:15 the supported voltage window, one bit
+     ' per 0.1 V from 2.7-2.8 V (bit 15) to 3.5-3.6 V (bit 23); "A voltage range is not supported
+     ' if the corresponding bit value is set to LOW". Bits 20 (3.2-3.3 V) and 21 (3.3-3.4 V) are the
+     ' two ranges the 3.3 V supply this board gives the card falls in, so a card that initialized
+     ' here sets both
      OCR_READY_BIT           = $8000_0000
      OCR_CCS_BIT             = $4000_0000
-     OCR_VOLTAGE_WINDOW      = $00FF_8000
+     OCR_3V3_RANGES          = $0030_0000
+
+     ' The CRC-16 of the nine ASCII bytes "123456789" for polynomial $1021 and initial value 0
+     ' (CRC-16/XMODEM, the CRC-16 Physical Layer 4.5 defines): the published check value
+     CRC16_CHECK_123456789   = $31C3
 
      ' The registers the helpers read, their lengths in bytes, and the two fills a pair of reads is
      ' given. The fills differ from each other and from the all-zero and all-$FF a floating or
@@ -194,10 +223,15 @@ CON
      ' The checks of one forced register read: the forced R1 gives its status, ERROR() carries it, one
      ' substitution is counted, the clean read that follows succeeds, and returns the earlier bytes;
      ' a forced placeholder CRC gives SUCCESS, ERROR() SUCCESS, one replacement and the earlier bytes;
-     ' a forced CRC that is not a placeholder gives E_CRC_ERROR, ERROR() E_CRC_ERROR and every attempt
+     ' a forced CRC that is not a placeholder gives E_CRC_ERROR, ERROR() E_CRC_ERROR and every attempt.
+     ' The CRCs forced that are not placeholders are five: $0001 and $FFFE, one bit from each
+     ' placeholder; $8000, the top bit alone; and $00FF and $FF00, one byte of each placeholder, the
+     ' value a CRC read one byte out of step on an idle line gives, and the values a placeholder rule
+     ' widened to either byte would accept
      FORCED_R1_CHECKS             = 5
      FORCED_CRC_CHECKS_PLACEHOLDER = 4
      FORCED_CRC_CHECKS_REFUSED    = 3
+     FORCED_CRC_REFUSED_VALUES    = 5
      CSD_BYTES               = 16
      CID_BYTES               = 16
      SCR_BYTES               = 8
@@ -283,12 +317,12 @@ CON { suite declaration }
   ' What the suite declares to utils.declareSuite() in go(). EXPECT_TESTS is every test the
   ' suite opens, a NOT RUN one included: each keeps its number on every card and in every
   ' build. EXPECT_FIXED_CHECKS is the sub-checks of the tests not in cardDependentTests, test by
-  ' test: the two defaults (test 1: 2), the helper known answers (2: 9), the CSD read (3: 3), the
+  ' test: the two defaults (test 1: 2), the helper known answers (2: 10), the CSD read (3: 3), the
   ' capacity (7: 3), the CID read (11: 4), the SCR (14: 6), the SD Status (15: 8), the OCR
-  ' (16: 3), the stopped worker (28: 21), the masks (29: 5), the closing test (30: 2) -- 66 --
+  ' (16: 3), the stopped worker (28: 21), the masks (29: 5), the closing test (30: 2) -- 67 --
   ' and, in a build with the fault-injection hooks, the CMD55 refusal (21: 5), the status in
   ' ERROR() (22: 11), the silent card (23: 6), the forced timeouts (24: 40), the forced bad
-  ' responses (25: 20) and the placeholder CRCs (26: 33) -- 115 more, 181. Both numbers are a count
+  ' responses (25: 20) and the placeholder CRCs (26: 33) -- 115 more, 182. Both numbers are a count
   ' of the source: test 24 is 4 registers x 2 R1 values x 5 checks, test 25 is 4 x 1 x 5, test 26
   ' is 4 registers x 2 CRC values x 4 checks, then the one disarm check (33).
   ' EXPECT_ASSERTS and EXPECT_BARE are the single scores of the tests not in cardDependentTests,
@@ -299,18 +333,19 @@ CON { suite declaration }
   EXPECT_BARE          = 0
 #ifdef REG_HOOKS
   EXPECT_TESTS         = 30
-  EXPECT_FIXED_CHECKS  = 181
+  EXPECT_FIXED_CHECKS  = 182
 #else
   EXPECT_TESTS         = 30
-  EXPECT_FIXED_CHECKS  = 66
+  EXPECT_FIXED_CHECKS  = 67
 #endif
 
 DAT { suite declaration }
 
 ' The tests whose run depends on the card or the build, by number. Each may be marked NOT RUN,
 ' and is held to its own declared check count when it runs:
-'    5  The CSD's CRC-7 (a card the table holds, or an unknown card whose byte 15 checks; 2
-'       checks): NOT RUN waits on card-known
+'    5  The CSD's CRC-7 (2 checks; NOT RUN only for a card the table does not hold whose byte 15
+'       is $00, the byte a card that computes no register CRC-7 stores): NOT RUN waits on
+'       card-known
 '   12  The CID's CRC-7 (the same; 2 checks): card-known
 '   13  The flags the card table records for the card (each check waits on its own column, so 1 to
 '       6 checks run; NOT RUN only when the table holds none of the three answers): cmd-crc. A
@@ -319,14 +354,17 @@ DAT { suite declaration }
 '   17  The erase block against the CSD (2 checks when the CSD is version 1, else 1): the count
 '       follows the CSD the card delivers and no table column, and the test is never NOT RUN; its
 '       entry names card-known, the card's own code, because the card's class decides the count
-'   18  The corrupt-CRC register reads (the card table's data-CRC kind: 14 checks, 4, or NOT RUN)
+'   18  The corrupt-CRC register reads (the card table's data-CRC kind: 14 checks for a real
+'       one, 4 for a dummy one, or NOT RUN)
 '   19  The register reads that recover from one corrupt CRC (20 checks, or NOT RUN)
 '   20  cardSizeSectors() when its CSD read fails (6 checks, or NOT RUN)
-'       With the fault-injection hooks, tests 18 to 20 are NOT RUN waiting on data-crc (the table
-'       states no kind, or a dummy one, for which 19 and 20 do not apply); without them they wait
+'       With the fault-injection hooks, tests 18 to 20 wait on data-crc: for a card the table
+'       states no kind for, all three are NOT RUN; for a dummy kind test 18 runs its 4 checks
+'       and 19 and 20 are NOT RUN; for a real kind all three run. Without the hooks they wait
 '       on build
 '   27  The register CRCs forced to values that are not placeholders (E_CRC_ERROR after every
-'       attempt; 37 checks, or NOT RUN): with the hooks it waits on data-crc, as 18 to 20 do
+'       attempt; 4 registers x 5 values x 3 checks, then the disarm check, 61; or NOT RUN):
+'       with the hooks it runs only for a real kind and waits on data-crc otherwise
 ' and, in a build without the hooks, which marks them NOT RUN for the build:
 '   21  The CMD55 refusal
 '   22  The status each register read leaves in ERROR()
@@ -387,7 +425,7 @@ PUB go() | suiteCog
     utils.declareListedChecks(18, 4, 14, 0, 0)             ' 14 on a real data CRC, 4 on a dummy one
     utils.declareListedChecks(19, 20, 20, 0, 0)
     utils.declareListedChecks(20, 6, 6, 0, 0)
-    utils.declareListedChecks(27, 37, 37, 0, 0)            ' 4 registers x 3 CRC values x 3 checks, then the disarm check
+    utils.declareListedChecks(27, 61, 61, 0, 0)            ' 4 registers x 5 CRC values x 3 checks, then the disarm check
 #endif
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
@@ -455,10 +493,10 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     ' ======================================================================
     ' TEST GROUP: The suite's own oracles
     ' ======================================================================
-    ' The CRC-7, the TRAN_SPEED decode, the capacity and the SDSC timeout the tests below compare
-    ' the driver with are computed here, from the register bytes. Each is run on an input whose
-    ' answer is published or worked by hand, so an oracle that drifted fails here first and not
-    ' as a wrong verdict on the driver.
+    ' The CRC-7, the CRC-16, the TRAN_SPEED decode, the capacity and the SDSC timeout the tests
+    ' below compare the driver with, or choose their forced values by, are computed here, from the
+    ' register bytes. Each is run on an input whose answer is published or worked by hand, so an
+    ' oracle that drifted fails here first and not as a wrong verdict on the driver.
     utils.startTestGroup(@"Oracle Known Answers")
 
     ' The command frame CRC bytes $95 (CMD0), $87 (CMD8 with $1AA), $AF (CMD9) and $1B (CMD10) are
@@ -467,13 +505,17 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     ' 25 MHz and $5A is 50 MHz (Table 5-6). The synthetic CSDs are worked from the field positions
     ' of Physical Layer 5.3.2 and 5.3.3: version 2.0 C_SIZE 479 gives (479 + 1) * 1024 sectors, and
     ' version 1.0 C_SIZE 1023, C_SIZE_MULT 7, READ_BL_LEN 9 gives 1024 << (7 + 2) sectors. TAAC $2E
-    ' is 2.0 x 1 ms, and 100 times it is 200 ms.
-    utils.startTest(@"The suite's CRC-7, TRAN_SPEED, capacity and timeout oracles give the published and worked answers")
-    utils.setCheckCountPerTest(9)
+    ' is 2.0 x 1 ms, and 100 times it is 200 ms. The CRC-16 of the nine ASCII bytes "123456789" is
+    ' $31C3, the published check value of the CRC-16 with polynomial $1021 and initial value 0.
+    utils.startTest(@"The suite's CRC-7, CRC-16, TRAN_SPEED, capacity and timeout oracles give the published and worked answers")
+    utils.setCheckCountPerTest(10)
     utils.evaluateSubValueHex(frameCrc7(0, 0), @"CRC-7 of CMD0 arg 0 (frame byte $95)", $4A)
     utils.evaluateSubValueHex(frameCrc7(8, $1AA), @"CRC-7 of CMD8 arg $1AA (frame byte $87)", $43)
     utils.evaluateSubValueHex(frameCrc7(9, 0), @"CRC-7 of CMD9 arg 0 (frame byte $AF)", $57)
     utils.evaluateSubValueHex(frameCrc7(10, 0), @"CRC-7 of CMD10 arg 0 (frame byte $1B)", $0D)
+    bytefill(@synthBuf, 0, 16)
+    bytemove(@synthBuf, @"123456789", 9)
+    utils.evaluateSubValueHex(crc16(@synthBuf, 9), @"CRC-16 of the nine bytes 123456789", CRC16_CHECK_123456789)
     utils.evaluateSubValue(decodeTranSpeed($32), @"TRAN_SPEED $32 decodes to 25 MHz", 25_000_000)
     utils.evaluateSubValue(decodeTranSpeed($5A), @"TRAN_SPEED $5A decodes to 50 MHz", 50_000_000)
     bytefill(@synthBuf, 0, 16)
@@ -597,7 +639,10 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     utils.showSubTestResults()
 
     ' Test: getCardMaxSpeed() is the rate the CSD's TRAN_SPEED byte encodes, decoded here from the
-    ' register read above, not from the driver's own copy.
+    ' register read above, not from the driver's own copy. In default speed mode TRAN_SPEED is $32,
+    ' 25 MHz, which is also the value the driver holds before any CSD is parsed, so on such a card
+    ' this pins the value the getter reports but cannot tell a parse from the default; test 7 shows
+    ' the CSD was parsed, and test 2 pins the decoder this compares with.
     utils.startTest(@"getCardMaxSpeed() equals the rate in the CSD's TRAN_SPEED")
     maxSpeed := sd.getCardMaxSpeed()
     ifnot bCsdOk
@@ -613,7 +658,10 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
 
     ' Test: getReadTimeout() reports the driver's read-busy ceiling.
     ' SDHC/SDXC (CSD structure 1): fixed 100 ms. SDSC (CSD structure 0): 100 times the CSD's
-    ' TAAC, clamped to 100..5000 ms, computed here from the raw CSD bytes read above.
+    ' TAAC, clamped to 100..5000 ms, computed here from the raw CSD bytes read above. 100 ms is
+    ' also the value the driver holds before any CSD is parsed, and an SDSC card whose TAAC is
+    ' 1 ms or less clamps to it, so on those cards this pins the value but cannot tell a parse
+    ' from the default; test 2 pins the SDSC formula on a TAAC that does not clamp.
     utils.startTest(@"getReadTimeout() is the value for the card's class")
     readTimeout := sd.getReadTimeout()
     ifnot bCsdOk
@@ -625,9 +673,9 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
 
     ' Test: getWriteTimeout() reports the driver's write-busy ceiling.
     ' EVERY CARD CLASS: 1000 ms, one number rather than two, as getWriteTimeout() documents.
-    ' The spec fixes 250 for SDHC; the driver does not use it -- it uses 1000 -- and
-    ' the SDSC R2W_FACTOR path, which could reach 30 s, is retired. The expectation is the
-    ' documented literal, not the driver's own constant.
+    ' The spec fixes 250 for SDHC; the driver does not use it -- it uses 1000 -- and it does
+    ' not derive an SDSC ceiling from R2W_FACTOR. The expectation is the documented literal, not
+    ' the driver's own constant.
     utils.startTest(@"getWriteTimeout() is the one fixed ceiling")
     writeTimeout := sd.getWriteTimeout()
     utils.evaluateSingleValue(writeTimeout, @"write timeout ms", WRITE_TIMEOUT_DOC_MS)
@@ -655,11 +703,11 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     mdtYear := ((cidBuf[13] & $0F) << 4) | (cidBuf[14] >> 4)
     mdtMon := cidBuf[14] & $0F
     utils.noteValues3(@"  CID MDT: year-2000=%u month=%u %s", mdtYear, mdtMon, (mdtMon >= 1 AND mdtMon <= 12) ? @"(plausible month)" : @"(month out of range - card quirk, informational)")
-    ' PNM (bytes 3-7): the SD spec calls for printable ASCII, but OEM cards ship
-    ' non-printable product names in the field (observed: Gigastone OEM ASTC).
-    ' The driver's contract is faithful register transport, not card conformance,
-    ' so printability is INFORMATIONAL -- scored structural checks above already
-    ' cover delivery. Non-printables appear as hex in the transcript line below.
+    ' PNM (bytes 3-7): the SD spec calls for printable ASCII, but an OEM card can ship
+    ' a non-printable product name in the field. The driver's contract is faithful
+    ' register transport, not card conformance, so printability is INFORMATIONAL --
+    ' scored structural checks above already cover delivery. Non-printables appear as
+    ' hex in the line printed below.
     bOk := bCidOk
     repeat idx from 3 to 7
         if cidBuf[idx] < $20 OR cidBuf[idx] > $7E
@@ -672,10 +720,10 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
 
     ' Test: the CID's byte 15 is the CRC-7 of its bytes 0-14, with the stop bit set. This and the
     ' MID check above are what catch a CID delivered out of place. A CID of a card the table
-    ' holds must check. A CID of a card the table does not hold is checked too when its byte 15
-    ' is the CRC-7 the bytes require; when it is not, the test is NOT RUN, because whether such a
-    ' card computes its register CRC-7 at all is unknown (a counterfeit can ship a byte 15 of $00,
-    ' DOCs/cards/lerdisk-asdfg-1gb.md), and the two bytes are printed.
+    ' holds must check, and so must a CID of a card the table does not hold, except where its
+    ' byte 15 is $00: that is the byte a card that computes no register CRC-7 stores, so whether
+    ' such a card computes one at all is unknown, and the test is NOT RUN there with the two bytes
+    ' printed.
     utils.startTest(@"CID byte 15 is the CRC-7 of bytes 0-14, stop bit set")
     registerCrc7(@cidBuf, bCidOk, cardIdx, @"CID")
 
@@ -703,7 +751,11 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     ' is reserved or vendor use and may change between two reads, so the two reads are held equal
     ' over the specified bytes only, and no byte of the whole register may still hold the fill
     ' of both reads. DAT_BUS_WIDTH is 0 (1 bit) in SPI mode, SECURED_MODE is 0, SD_CARD_TYPE is
-    ' '00xxh', SPEED_CLASS is 0 to 4. The reserved bits [508:496] are printed.
+    ' '00xxh', SPEED_CLASS is 0 to 4. The reserved bits [508:496] are printed. Every one of those
+    ' fields may be 0, and the SD Status carries no CRC the suite can see, so a read that wrote
+    ' zeros over both fills and returned SUCCESS would pass this test: nothing here can tell the
+    ' bytes delivered from the bytes the card sent beyond the two reads agreeing and no byte
+    ' keeping both fills.
     utils.startTest(@"readSDStatusRaw() returns valid SD Status, twice")
     utils.setCheckCountPerTest(8)
     result := readFilled(REG_SDS, @sdsBuf, FILL_A)
@@ -719,12 +771,17 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     utils.noteValues3(@"  SD Status: reserved bits [508:496]=%w SD_CARD_TYPE low byte=%b SPEED_CLASS=%u", ((sdsBuf[0] & $1F) << 8) | sdsBuf[1], sdsBuf[3], sdsBuf[8])
     utils.showSubTestResults()
 
+    ' The cached OCR: the power up bit is set once the card finished its power up, the voltage
+    ' window lists the two ranges the 3.3 V supply falls in (a card that initialized at 3.3 V
+    ' supports them; an OCR cached shifted or byte-swapped with bits 31 and 30 right does not show
+    ' them), and CCS agrees with the CSD version. The whole OCR is printed.
     utils.startTest(@"getOCR() cached value is coherent")
     utils.setCheckCountPerTest(3)
     ocr := sd.getOCR()
-    ocrWindow := ocr & OCR_VOLTAGE_WINDOW
+    ocrWindow := ocr & OCR_3V3_RANGES
+    utils.noteValue(@"  OCR %x", ocr)
     utils.evaluateSubValueHex(ocr & OCR_READY_BIT, @"OCR power up status bit (31) set", OCR_READY_BIT)
-    utils.evaluateSubValueHex(ocrWindow, @"OCR voltage window (bits 23:15) not empty", (ocrWindow <> 0) ? ocrWindow : OCR_VOLTAGE_WINDOW)
+    utils.evaluateSubValueHex(ocrWindow, @"OCR voltage window lists 3.2-3.3 V and 3.3-3.4 V (bits 21:20), the ranges of this board's 3.3 V supply", OCR_3V3_RANGES)
     ifnot bCsdOk
         utils.evaluateSubBool(false, @"CCS agrees with CSD version (CSD never read)", true)
     else
@@ -736,7 +793,9 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     ' of sectors, plus one, in both CSD layouts. This checks that documented contract, not the
     ' card's erase unit: on an SDSC card the field counts write blocks, and on an SDHC/SDXC card
     ' the specification fixes it at 7Fh (64 KB) and says it is not related to erase. The fixed
-    ' value is a conformance clause of the specification.
+    ' value is a conformance clause of the specification. 128 is also the value the driver holds
+    ' before any CSD is parsed (test 1), so on an SDHC/SDXC card this pins the value the getter
+    ' reports but cannot tell a parse from the default; an SDSC card's SECTOR_SIZE can tell.
     utils.startTest(@"eraseBlockSectors() equals the CSD's SECTOR_SIZE field plus one")
     eraseSectors := sd.eraseBlockSectors()
     ifnot bCsdOk
@@ -762,7 +821,9 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     ' as sending a dummy CRC, the corrupt CRC is not checked and the read succeeds (test 18), and
     ' the retry and exhaustion limbs have nothing to retry (tests 19 and 20 are NOT RUN). Only a
     ' card the table does not hold, or whose data-CRC kind it records as unknown, marks all three
-    ' NOT RUN for lack of the kind.
+    ' NOT RUN for lack of the kind. No row of the table records a dummy kind, so no catalog card
+    ' runs the dummy limb (the file header says why), and its NOT RUN on a dummy-CRC card the
+    ' table does not find says so.
     utils.startTestGroup(@"Register Read Failure Limbs")
 
 #ifdef REG_HOOKS
@@ -796,13 +857,13 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     registerPlaceholderCrc()
     ' The comparison of the received register CRC is skipped on a card that sends a dummy one, so a
     ' CRC that is not a placeholder is refused only on a card the table records with a real one.
-    utils.startTest(@"Register reads report E_CRC_ERROR, with E_CRC_ERROR in ERROR(), after every attempt when the received CRC is forced to $0001, $FFFE or $8000")
+    utils.startTest(@"Register reads report E_CRC_ERROR, with E_CRC_ERROR in ERROR(), after every attempt when the received CRC is forced to $0001, $FFFE, $8000, $00FF or $FF00")
     if expDataCrc == cards.DATA_CRC_REAL
         registerForcedCrc()
     else
         notRunDataCrc(cardIdx, expDataCrc)
 #else
-    utils.skipTestForBuild(@"Register reads report E_CRC_ERROR, with E_CRC_ERROR in ERROR(), when every attempt's CRC is corrupt, and a clean read follows", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to corrupt the register CRC, and this card's data-CRC kind is not in the card table")
+    utils.skipTestForBuild(@"Register reads report E_CRC_ERROR, with E_CRC_ERROR in ERROR(), when every attempt's CRC is corrupt, and a clean read follows", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to corrupt the register CRC")
     utils.skipTestForBuild(@"Register reads recover from one corrupt CRC and return the register a clean read does", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to corrupt the register CRC")
     utils.skipTestForBuild(@"A failed CSD read makes cardSizeSectors() return 0 with the CSD's error in ERROR()", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to corrupt the register CRC")
     utils.skipTestForBuild(@"readSCRRaw() and readSDStatusRaw() report E_BAD_RESPONSE when the CMD55 prefix is refused", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no fault-injection hook to arm")
@@ -811,7 +872,7 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     utils.skipTestForBuild(@"Register reads report E_TIMEOUT, with E_TIMEOUT in ERROR() and one counted substitution, when the R1 is forced to $80 or $FF, and a clean read follows", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to force the register R1")
     utils.skipTestForBuild(@"Register reads report E_BAD_RESPONSE, with E_BAD_RESPONSE in ERROR() and one counted substitution, when the R1 is forced to $04, and a clean read follows", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to force the register R1")
     utils.skipTestForBuild(@"Register reads accept a received CRC forced to the placeholders $0000 and $FFFF, and return the bytes a clean read returns", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to force the register CRC")
-    utils.skipTestForBuild(@"Register reads report E_CRC_ERROR, with E_CRC_ERROR in ERROR(), after every attempt when the received CRC is forced to $0001, $FFFE or $8000", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to force the register CRC")
+    utils.skipTestForBuild(@"Register reads report E_CRC_ERROR, with E_CRC_ERROR in ERROR(), after every attempt when the received CRC is forced to $0001, $FFFE, $8000, $00FF or $FF00", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to force the register CRC")
 #endif
 
     ' ======================================================================
@@ -982,7 +1043,7 @@ PRI notRunDataCrc(cardIdx, expDataCrc)
 
     utils.noteValue(@"  premise: the card table's data-CRC answer for this card = %s", cards.expectText(expDataCrc))
     if cardIdx == cards.CARD_UNKNOWN
-        utils.recordNotRunFor(utils.NEEDS_DATA_CRC, @"card not in the card table (unknown CID): whether it sends a real data CRC is unknown")
+        utils.recordNotRunFor(utils.NEEDS_DATA_CRC, @"card not in the card table (unknown CID): whether it sends a real data CRC is unknown, and the dummy-CRC limb runs only for a card the table records with a dummy one, which no row does")
     elseif cards.isNo(expDataCrc)
         utils.recordNotRunFor(utils.NEEDS_DATA_CRC, @"the card table records a dummy data CRC: the driver skips the register CRC, so there is no corrupt CRC to retry or exhaust")
     else
@@ -1207,16 +1268,19 @@ PRI registerForcedCrc() | which
 ' One test, for a card the table records as sending a real data CRC (the others are NOT RUN, since
 ' the driver skips the comparison there): each of the four register reads reports E_CRC_ERROR, and
 ' leaves it in ERROR(), after REG_CRC_ATTEMPTS_DOC attempts when the received CRC is forced to $0001,
-' $FFFE and $8000, none of them a placeholder; a value equal to the register's own CRC is replaced
-' first, since it would be accepted. The forced value is then disarmed and a clean CSD read succeeds.
+' $FFFE, $8000, $00FF and $FF00, none of them a placeholder (FORCED_CRC_REFUSED_VALUES says why each);
+' a value equal to the register's own CRC is replaced first, since it would be accepted. The forced
+' value is then disarmed and a clean CSD read succeeds.
 '
 ' @local which - The register being read
 
-    utils.setCheckCountPerTest(REGISTER_COUNT * 3 * FORCED_CRC_CHECKS_REFUSED + 1)
+    utils.setCheckCountPerTest(REGISTER_COUNT * FORCED_CRC_REFUSED_VALUES * FORCED_CRC_CHECKS_REFUSED + 1)
     repeat which from REG_CSD to REG_SDS
         forcedRefusedOne(which, $0001)
         forcedRefusedOne(which, $FFFE)
         forcedRefusedOne(which, $8000)
+        forcedRefusedOne(which, $00FF)
+        forcedRefusedOne(which, $FF00)
     utils.evaluateSubValue(readFilled(REG_CSD, @regGot, FILL_B), @"a clean CSD read once the forced CRC is disarmed", sd.SUCCESS)
     utils.showSubTestResults()
 
@@ -1225,7 +1289,11 @@ PRI forcedRefusedOne(which, crcValue) | status, errCode, counted
 ' is not a placeholder. It reports E_CRC_ERROR, ERROR() holds it, and the hook replaced the CRC of
 ' every attempt the driver makes. A forced value equal to the CRC of the register as the earlier
 ' read delivered it would be accepted, so that value is replaced by one differing in its two low
-' bits, which is neither that CRC nor a placeholder.
+' bits, which is neither that CRC nor a placeholder. The guard is exact for the CSD, the CID and
+' the SCR, which do not change between reads. For the SD Status it holds only while the bytes past
+' the specified ones (25-63, reserved or vendor use) are as the earlier read delivered them: where
+' they changed, the forced value can equal the register's CRC by chance, about once in 65,536
+' reads, and the read is then accepted and fails its check, a failure and never a pass.
 '
 ' @param which - REG_CSD, REG_CID, REG_SCR or REG_SDS
 ' @param crcValue - The forced CRC
@@ -1246,25 +1314,6 @@ PRI forcedRefusedOne(which, crcValue) | status, errCode, counted
     utils.evaluateSubValue(status, @"the read with a CRC that is not a placeholder reports E_CRC_ERROR", sd.E_CRC_ERROR)
     utils.evaluateSubValue(errCode, @"ERROR() after it holds E_CRC_ERROR", sd.E_CRC_ERROR)
     utils.evaluateSubValue(counted, @"CRCs replaced by the hook (every attempt the driver makes)", REG_CRC_ATTEMPTS_DOC)
-
-PRI crc16(pData, length) : crc | idx, bitIdx
-' The CRC-16 an SD card sends after a data block (polynomial $1021, MSB first, starting at 0),
-' computed here independently of the driver.
-'
-' @param pData - Pointer to the bytes
-' @param length - How many bytes
-' @returns crc - The 16-bit CRC
-' @local idx - The byte being folded in
-' @local bitIdx - The bit of it being folded in
-
-    crc := 0
-    repeat idx from 0 to length - 1
-        crc ^= BYTE[pData][idx] << 8
-        repeat bitIdx from 0 to 7
-            if crc & $8000
-                crc := ((crc << 1) ^ $1021) & $FFFF
-            else
-                crc := (crc << 1) & $FFFF
 
 PRI refBuf(which) : pBuf
 ' The buffer holding the register as the suite's earlier read of it delivered it.
@@ -1300,6 +1349,25 @@ PRI registerName(which) : pName
         other:   pName := @"readSDStatusRaw()"
 
 #endif
+
+PRI crc16(pData, length) : crc | idx, bitIdx
+' The CRC-16 an SD card sends after a data block (polynomial $1021, MSB first, starting at 0),
+' computed here independently of the driver. Its known answer is in the oracle test.
+'
+' @param pData - Pointer to the bytes
+' @param length - How many bytes
+' @returns crc - The 16-bit CRC
+' @local idx - The byte being folded in
+' @local bitIdx - The bit of it being folded in
+
+    crc := 0
+    repeat idx from 0 to length - 1
+        crc ^= BYTE[pData][idx] << 8
+        repeat bitIdx from 0 to 7
+            if crc & $8000
+                crc := ((crc << 1) ^ $1021) & $FFFF
+            else
+                crc := (crc << 1) & $FFFF
 
 PRI armError() : bArmed
 ' Leave ERROR() at E_BAD_PIN_CONFIG: an initCardOnly() refused for its pins, which drives no pin
@@ -1454,9 +1522,10 @@ PRI cardFlagsAgreeWithTable(bCidOk, cardIdx) | warnings, capabilities, expCmdCrc
 ' CW_NO_CMD_CRC is clear; CC_CMD23_SUPPORTED exactly when it records CMD23 working in SPI mode.
 ' On a card the table records with a real data CRC, CW_SPI_UNVALIDATED is clear (the driver sets
 ' it only for a card with no data CRC), and on one that also checks command CRC-7 no warning is
-' set at all, CW_CMD13_UNRELIABLE included: a column the table has no entry for, held at the
-' logged result of each such card. CW_NO_CMD_CRC is not expected set for a card that does not
-' check command CRC: it records a card that broke under CMD59, not one that ignores it.
+' set at all, CW_CMD13_UNRELIABLE included: the table has no column for that flag, so the check
+' holds every compliant card to the driver's flag being clear. CW_NO_CMD_CRC is not expected set
+' for a card that does not check command CRC: it records a card that broke under CMD59, not one
+' that ignores it.
 ' A check whose column the table holds as unknown is not made; a card the table does not hold, or
 ' one with all three values recorded as unknown, is NOT RUN.
 '
@@ -1523,11 +1592,12 @@ PRI registerCrc7(pReg, bReadOk, cardIdx, pWhat) | computed, actual
 ' The checks of the open test: a 16-byte register (CSD or CID) carries in byte 15 the CRC-7 of its
 ' bytes 0-14 in bits 7:1, and a stop bit of 1 in bit 0 (Physical Layer 4.5, 5.2, 5.3). The CRC-7
 ' is computed here (ids.crc7()), not taken from the driver. A register delivered one byte out of place,
-' or with any of its 120 covered bits changed, fails the first check; a byte 15 of $00 fails both.
-' A register that was never read fails. Byte 15 and the CRC-7 are printed for every card. For a
-' card the table does not hold the test runs when byte 15 is the byte the CRC-7 requires, and is
-' NOT RUN when it is not, because whether such a card computes its register CRC-7 at all is
-' unknown.
+' or with any of its 120 covered bits changed, fails the first check; a byte 15 of $00 fails the
+' stop-bit check, and the first check too unless the CRC-7 is 0. A register that was never read
+' fails. Byte 15 and the CRC-7 are printed for every card. For a card the table does not hold the
+' test is NOT RUN only when byte 15 is NONCOMPUTED_CRC7_BYTE ($00), the byte a card that computes
+' no register CRC-7 stores, because whether such a card computes one at all is unknown; any other
+' byte 15 is judged, so a register delivered wrong on such a card fails.
 '
 ' @param pReg - Pointer to the 16 register bytes, as read
 ' @param bReadOk - TRUE when the read that filled them succeeded
@@ -1545,8 +1615,8 @@ PRI registerCrc7(pReg, bReadOk, cardIdx, pWhat) | computed, actual
     computed := ids.crc7(pReg, CRC7_COVERED_BYTES)
     actual := BYTE[pReg][15]
     utils.noteValues3(@"  %s byte 15: the card gave %b, the CRC-7 of bytes 0-14 requires %b", pWhat, actual, (computed << 1) | 1)
-    if cardIdx == cards.CARD_UNKNOWN AND actual <> ((computed << 1) | 1)
-        utils.recordNotRunFor(utils.NEEDS_CARD_KNOWN, @"card not in the card table (unknown CID) and its byte 15 does not check: whether it computes its register CRC-7 is unknown")
+    if cardIdx == cards.CARD_UNKNOWN AND actual == NONCOMPUTED_CRC7_BYTE
+        utils.recordNotRunFor(utils.NEEDS_CARD_KNOWN, @"card not in the card table (unknown CID) and its byte 15 is $00, the byte a card that computes no register CRC-7 stores: whether it computes one is unknown")
         return
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValueHex(actual >> 1, @"byte 15 bits 7:1 equal the CRC-7 of bytes 0-14", computed)

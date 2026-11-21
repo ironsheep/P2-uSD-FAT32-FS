@@ -7,7 +7,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... NOV 2026
-''   Updated.... 20 NOV 2026
+''   Updated.... 21 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -17,15 +17,46 @@
 ''   recovery ladder before it calls the card absent. If a CMD0 gets an R1 that is not idle
 ''   ($01) the shipped init does not run the ladder: it reports that reply and fails.
 ''
-''   This program arms a test hook (setTestInitLadderOnAnyAnswer) that lets init run the same
-''   ladder for such a card too, then initialises the card and prints:
+''   This program first initialises the card with the shipped rule (the control), then arms a
+''   test hook (setTestInitLadderOnAnyAnswer) that lets init run the same ladder for a card that
+''   answered non-idle too, initialises the card again (the hooked init), and prints for each:
 ''
+''     initCardOnly() status
 ''     init replies:  what the card answered to init's CMD12 and each CMD0 ("none" is a step init
 ''                    never reached, "$FF" is a step that drew no R1), in the form SD_card_identify
 ''                    prints them
 ''     init notes:    what the driver could not explain in the card's traffic during init
-''     recovery:      what the ladder did (state, runs, rung reached, rung that brought the card
-''                    to idle, milliseconds, what L2 saw, what L5 did), with L2 and L5 in words
+''     recovery:      what the ladder did (state, runs, rung reached, the rung whose CMD0 answered
+''                    idle, milliseconds, what L2 saw, what L5 did), with L2 and L5 in words
+''
+''   THE RUN ORDER, AND WHAT EACH RUN CAN AND CANNOT SHOW
+''
+''   1. The control runs FIRST: initCardOnly() with the hook off, on the card as it was found.
+''      Its CMD12 and CMD0s are the first traffic this program sends, so it is the one run that
+''      sees the card as seated. It shows whether the shipped init brings that card up, and
+''      nothing about the ladder (with the hook off, the ladder runs only for a silent card).
+''   2. stop() then hands the card back: CMD59(0) when it was checking command CRC, and CMD0 when
+''      it answered at all (the driver's stop() documentation). The probe reads that stop's
+''      status and CRC mode, idles 2 seconds, arms the hook and runs the hooked init. It shows
+''      what init's reduced ladder does on a card the shipped init has just failed on, AFTER the
+''      control's CMD12 and CMD0s and stop()'s CMD0. It cannot show what the ladder would have
+''      done on the card as first seated: those commands may already have changed the card.
+''
+''   What the pair can support:
+''     - control failed, hooked init succeeded with the card idle at rung 2 or later: the ladder
+''       brought up a card that the shipped init's CMD0s, stop()'s CMD0 and the hooked init's own
+''       CMD0s had not. Rung credit is cumulative (each rung's proof is a CMD0), so this says the
+''       rungs up to that one, taken together, did it; it does not single out one rung.
+''     - control failed, hooked init succeeded with no ladder run or at rung 1: further plain
+''       CMD0s were enough. Rung 1 is about one more plain CMD0, so the ladder is not shown to
+''       have done anything.
+''     - control succeeded: the card was not in the failing state at this seating. The hooked
+''       init meets a card stop() has just reset; it says nothing about the ladder.
+''     - both failed: the reduced ladder did not bring the card back without power.
+''   A control on the same card state as the hooked run would need a power cycle between them,
+''   which this program cannot make. The probe cannot show the ladder's own CMD0 replies: the
+''   driver keeps only whether any CMD0 of the run drew an R1, and has no getter for each rung's
+''   reply.
 ''
 ''   WHAT THE LADDER MEASURED HERE IS
 ''
@@ -34,51 +65,94 @@
 ''   checking write CRC), so "rung 5 reached" means only that the rung was entered. A result
 ''   here says nothing about those two steps. The probe does not measure the full ladder.
 ''
-''   Rung credit is cumulative: each rung's proof is a CMD0 that must answer idle, and rung 1
-''   is about one more plain CMD0, so "recovered at 1" is not evidence that the rung did
-''   anything. The probe cannot show the ladder's own CMD0 replies: the driver keeps only
-''   whether any CMD0 of the run drew an R1, and has no getter for each rung's reply.
-''
-''   THE CONTROL
-''
-''   After the hooked init's lines, the probe stops the driver, idles 2 seconds, disarms the
-''   hook, starts the driver on the same pins and runs a plain initCardOnly(), then prints
-''   "control: plain init status=" with its CMD0 tries, last CMD0 reply and ladder runs. If the
-''   control fails, the probe prints an ERROR: line and runs no stability check. The comparison:
-''   "recovered at 1" next to a control that also succeeds says the ladder did not demonstrably
-''   do more than a retry; the ladder shows its worth only where the control fails. The stability
-''   check runs in the control's session.
-''
 ''   THE STABILITY CHECK
 ''
-''   If the control init succeeded and the write gate is open, the probe reads the first bytes of the two
-''   scratch sectors, reads the card's boot area, refuses when the scratch range lies in the
-''   boot area or a FAT, and then runs up to 100 cycles of a single-sector write of a known
-''   pattern and its read-back compare, a two-sector write (a different pattern) and read-back
-''   compare, and a CMD13 check. It stops at the first E_CARD_WEDGED, after 3 failing cycles
-''   in a row, or when its time bound runs out, and prints a progress line every 10 cycles,
-''   each failing call's status, the recovery record after every cycle that ran the ladder,
-''   and ONE stability line on every path. Afterwards it writes the two sectors' original
-''   contents back and confirms them by reading them again. That is all the restore claims:
-''   it does not rebuild anything else on the card. SD_bus_capture's PROBE_STAMPED arm needs
-''   its own stamping and cannot rely on the sectors this probe leaves.
+''   It runs in the hooked init's session, and only when the hooked init succeeded, the write
+''   gate is open and the layout is clear (below); every other path prints "stability check NOT
+''   run" with the reason. It reads both scratch sectors whole, prints them (THE RESTORE), and
+''   runs up to 100 cycles of a single-sector write of a known pattern and its read-back
+''   compare, a two-sector write (a different pattern) and read-back compare, and a CMD13 check.
+''   It stops at the first E_CARD_WEDGED, after 3 failing cycles in a row, or when its time bound
+''   runs out (checked before each of the cycle's three steps), and prints a progress line every
+''   10 cycles, each failing call's status, the recovery record after every cycle that ran the
+''   ladder, and ONE stability line on every path. What the card does here is the measurement.
 ''
 ''   THE WRITE GATE
 ''
 ''   The gate (the card's CID, read raw, checked against the cards that must never be written)
-''   guards the probe's writes only. It is read after init, so init's own traffic (CMD12, CMD0,
-''   the ladder's $FF $FD $FF) reaches a card of any identity first.
+''   guards the probe's writes only. DECISION: the gate is read after both inits, because the
+''   CID cannot be read before a card is initialised. So the two inits' own traffic (CMD12,
+''   CMD0, stop()'s CMD59(0) and CMD0, and the ladder's $FF $FD $FF) reaches a card of any
+''   identity, one that must never be written included. None of it is a data write: under init
+''   L5 sends no block, and the $FD ends a multi-block write the card may have left open.
 ''
-''   THE CLOSING LINE
+''   THE LAYOUT: WHEN THE SCRATCH RANGE IS CLEAR
 ''
-''   LADDER-PROBE-RESULT: init_status=%d control_status=%d runs=%d recovered=%d gate=%d stab_single=%d stab_multi=%d
-''   stab_cmd13=%d stop_status=%d crc_on_after_stop=%d
+''   The scratch range is sectors 100_000 and 100_001. It is clear only when nothing the card
+''   holds is in it: each of the two sectors lies outside every FAT32 volume on the card, or in
+''   a cluster whose cell reads zero in every FAT of that volume (the whole cell, its four
+''   reserved bits included). A sector in a volume's boot area or a FAT is refused, and so is a
+''   sector in a cluster any FAT holds non-zero. Sector 0 is read raw: a FAT32 boot sector or an
+''   MBR is followed; an MBR entry that is not FAT32 (a GPT's protective $EE among them), a
+''   FAT32 entry at sector 0, the boot sector of a volume that is not FAT32 at sector 0, and a
+''   sector 0 with no boot signature (no volume this probe can read, so nothing shows the range
+''   lies outside one) are refused. A boot sector is used only when its geometry is consistent
+''   with the card: 512 bytes per sector, sectors per cluster a power of two to 128, at least one
+''   reserved sector, one or two FATs, and FATs and a volume that fit inside the card.
 ''
-''   runs and recovered are init's ladder record (runs, rung that brought the card to idle);
-''   gate is 1 when the write gate was open; the three stab_ counts are failures and are -1
-''   when the check did not run. Every outcome that is not OK is preceded by a line that begins
-''   "ERROR:", which run_test.sh's prose scan reports as a failed run; a run that prints none
-''   of them ran clean. Exit 0 alone means only that the program ran.
+''   THE RESTORE
+''
+''   Before the first write the probe prints the card's CID and both sectors whole, in the form
+''   tools/restore_replay.py reads:
+''
+''     RESTORE-CARD cid=<32 upper-case hex digits>
+''     RESTORE lba=<decimal> off=<0,64,...,448> bytes=<128 upper-case hex digits>   (8 per sector)
+''
+''   After the check it writes each sector back with the single-block write (never the
+''   multi-block one, which the check may just have found failing), reads it back with the
+''   single-block read and compares all 512 bytes; a sector that does not read back as found is
+''   written once more. A read-back that matches restores the sector whatever the write
+''   returned. A restored sector prints "RESTORED lba=<n>". After an E_CARD_WEDGED no further
+''   call is made: each would run the ladder again. A sector with no RESTORED line (a failed
+''   restore, a timeout, a reset) still holds test data, and its RESTORE lines are what puts it
+''   back: restore_replay.py owed <log> --plan, then diagnostic-tests/SD_sector_restore.spin2,
+''   which writes only to the card the RESTORE-CARD line names. That is all the restore claims:
+''   it does not rebuild anything else on the card. SD_bus_capture's PROBE_STAMPED arm needs its
+''   own stamping and cannot rely on the sectors this probe leaves.
+''
+''   THE CLOSING LINE (the last line before END_SESSION)
+''
+''   LADDER-PROBE-RESULT: control_status=%d control_runs=%u hooked=%u init_status=%d runs=%u
+''   idle_rung=%u recovered=%u gate=%d layout=%s stab_cycles=%d stab_end=%s stab_single=%d
+''   stab_multi=%d stab_cmd13=%d restore=%s stop_status=%d crc_on_after_stop=%u
+''
+''   control_status, control_runs  the control init's status and ladder runs
+''   hooked                        1 when the hooked init was made
+''   init_status, runs             the hooked init's status and ladder runs (runs=0: the ladder
+''                                 was not exercised, and the run measured nothing about it)
+''   idle_rung                     the rung whose CMD0 answered idle in the hooked init (0 none)
+''   recovered                     idle_rung when the hooked init succeeded, else 0
+''   gate                          1 open, 0 closed, -1 not read
+''   layout                        clear, refused:<reason>, or not-read
+''   stab_cycles, stab_end         cycles started, and how the check ended (all, wedged,
+''                                 consecutive, time); -1 and not-run when it did not run
+''   stab_single, stab_multi, stab_cmd13  failing cycles of each kind; -1 when not run
+''   restore                       ok (both sectors read back as found), failed, or not-needed
+''                                 (nothing was written)
+''   stop_status, crc_on_after_stop  the closing stop() and the CRC mode it handed the card back in
+''
+''   EXIT AND ERROR:
+''
+''   What the card does is the measurement, and prints as result fields and plain lines, never
+''   as ERROR: an init that fails (with or without the ladder), a failing control, failing or
+''   cut-short stability cycles, CMD13 failures, a ladder that was not exercised. An "ERROR:"
+''   line, which run_test.sh's prose scan reports as a failed run, means only that the probe
+''   could not make its measurement or left the card changed: a driver that could not start
+''   (no cog, no lock, a pin set refused), a stop() that failed or left the card checking command
+''   CRC, a closed write gate, a refused layout, a read the probe needed (the CID, sector 0, a
+''   boot sector, a FAT, the scratch sectors), or a restore that did not complete. Exit 0 is a
+''   whole measurement, whatever the card did. It is not a verdict on the card or the ladder:
+''   runs=0 with exit 0 measured the card and not the ladder.
 ''
 ''   WHEN TO USE IT
 ''
@@ -87,16 +161,20 @@
 ''
 ''       ./run_test.sh ../diagnostic-tests/SD_init_ladder_probe.spin2 -t 300
 ''
-''   Init's ladder takes about 5 seconds. An in-session ladder can take up to about 45 seconds
-''   per call, so the stability check is bound by time (STAB_BUDGET_MS) and by the first wedge;
-''   the timeout covers init, the bound and the one cycle that may overrun it. On a healthy card
-''   init answers idle on its first CMD0, the ladder does not run, and the output says so; the
+''   Init's ladder takes about 5 seconds, and either init can run it; the two inits are 2 seconds
+''   apart. The stability check starts no step after STAB_BUDGET_MS, so it ends within that bound
+''   and one call. An in-session ladder can take up to about 45 seconds per call, and every raw
+''   call here (the layout reads, each stability step, each restore write and read) can run one,
+''   so the probe does not bound its own time on a card that ladders call after call. A
+''   run_test.sh timeout that ends it before both RESTORED lines leaves the RESTORE lines, from
+''   which the sectors are put back (THE RESTORE). On a healthy card the control succeeds, the
+''   hooked init meets an idle card, the ladder does not run, and the output says so; the
 ''   stability check then tests the card, not the ladder.
 ''
 ''   DESTRUCTIVE: the stability check overwrites sectors 100_000 and 100_001 and then writes
-''   their original contents back. It refuses a card of 100_002 sectors or fewer and a card
-''   whose boot area or FATs reach those sectors. Do not run it against a card whose contents
-''   matter.
+''   their original contents back. It refuses a card of 100_001 sectors or fewer and a card on
+''   which those sectors are not clear (THE LAYOUT). Do not run it against a card whose
+''   contents matter.
 ''
 '' =================================================================================================
 
@@ -122,12 +200,23 @@ CON
     PROBE_SECTOR    = 100_000                   ' first scratch sector the stability check overwrites
     STAB_CYCLES     = 100                       ' write / read-back / status cycles
     STAB_MAX_BAD    = 3                         ' consecutive failing cycles that stop the check
-    STAB_BUDGET_MS  = 60_000                    ' elapsed time after which no further cycle starts
+    STAB_BUDGET_MS  = 60_000                    ' elapsed time after which no further step starts
     STAB_PROGRESS   = 10                        ' cycles between progress lines
     SECTOR_BYTES    = 512
+    CELLS_PER_SECTOR = SECTOR_BYTES / 4         ' FAT32 cells in one FAT sector
+    BPB_TOT_SEC32   = 32                        ' offset of a FAT32 boot sector's volume size in sectors
+    MAX_SPC         = 128                       ' largest sectors-per-cluster the layout check accepts
+    MAX_FATS        = 2                         ' largest FAT count the layout check accepts
+    RESTORE_TRIES   = 2                         ' single-block writes of one sector before its restore is given up
+    RESTORE_LINE_BYTES = 64                     ' sector bytes on one RESTORE line
+    LINE_MAX        = 384                       ' longest line the line builder holds, end mark included
 
     SALT_SINGLE     = $A55A_C33C                ' pattern salt of the single-sector write
     SALT_MULTI      = $3CC3_5AA5                ' pattern salt of the two-sector write
+
+    LAYOUT_NOT_READ = 0                         ' the layout was not examined
+    LAYOUT_CLEAR    = 1                         ' the scratch range is clear and its contents were read
+    LAYOUT_REFUSED  = 2                         ' the scratch range may not be written
 
 ' Raw sector access, the card registers (the write gate reads the CID), the init-reply and
 ' recovery getters, and the test hook.
@@ -156,134 +245,287 @@ OBJ
     sd    : "micro_sd_fat32_fs"
     cards : "isp_rt_cards"                      ' the write gate: a card that must never be written is refused before the stability check writes
     fmt   : "isp_mem_strings"                   ' the reply-byte text
-    boot  : "isp_boot_records"                  ' sector 0 and the boot sectors, read raw: what the scratch range must lie past
+    boot  : "isp_boot_records"                  ' sector 0 and the boot sectors, read raw: the layout check
 
 DAT
-
-    cidBuf        BYTE    0[cards.CID_BYTES]    ' the card's CID, read raw before anything is written
 
     stabOut       LONG    0[SECTOR_BYTES * 2 / 4]
     stabIn        LONG    0[SECTOR_BYTES * 2 / 4]
     origBuf       LONG    0[SECTOR_BYTES * 2 / 4]   ' the two scratch sectors as the card held them
+    fatBuf        LONG    0[CELLS_PER_SECTOR]   ' one FAT sector, read for a scratch sector's cluster cell
     partType      LONG    0[4]                  ' MBR partition entry types
     partLba       LONG    0[4]                  ' MBR partition entry first sectors
+    layoutState   LONG    LAYOUT_NOT_READ       ' LAYOUT_NOT_READ, LAYOUT_CLEAR or LAYOUT_REFUSED
+    layoutWhy     LONG    0                     ' the first refusal's reason text, when layoutState is LAYOUT_REFUSED
+    linePos       LONG    0                     ' characters in lineBuf
 
+    cidBuf        BYTE    0[cards.CID_BYTES]    ' the card's CID, read raw before anything is written
+    lineBuf       BYTE    0[LINE_MAX]           ' the line being built; printed by emit()
     txtA          BYTE    0[12]
     txtB          BYTE    0[12]
 
 
-PUB go() | status, rungRecovered, runs, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last, cause, op, value, faults, waits, bGate, fSingle, fMulti, fStatus, stopStatus, crcOn, bScratch, controlStatus
-'' Arm the hook, initialise the card (no mount), print what init and its ladder did, and check
-'' the card's stability if init succeeded. Ends with the machine line LADDER-PROBE-RESULT.
+PUB go() | controlStatus, controlRuns, controlStop, bHooked, status, runs, idleRung, recovered, gate, fSingle, fMulti, fStatus, stabCycles, pStabEnd, pRestore, stopStatus, crcOn
+'' Run the control init on the card as found, then the hooked init, print what each did, check
+'' the card's stability in the hooked session when it may be written, put the scratch sectors
+'' back, and end with the machine line LADDER-PROBE-RESULT.
+''
+'' @local controlStatus - The control init's status
+'' @local controlRuns - The control init's ladder runs
+'' @local controlStop - stop()'s status after the control
+'' @local bHooked - The hooked init was made
+'' @local status - The hooked init's status
+'' @local runs - The hooked init's ladder runs
+'' @local idleRung - The rung whose CMD0 answered idle in the hooked init (0 = none)
+'' @local recovered - idleRung when the hooked init succeeded, else 0
+'' @local gate - 1 the write gate is open, 0 closed, -1 not read
+'' @local fSingle - Failing single-block cycles (-1 = not run)
+'' @local fMulti - Failing two-block cycles (-1 = not run)
+'' @local fStatus - CMD13s that did not answer $0000 (-1 = not run)
+'' @local stabCycles - Stability cycles started (-1 = not run)
+'' @local pStabEnd - How the stability check ended, as its result-field text
+'' @local pRestore - The restore's outcome, as its result-field text
+'' @local stopStatus - The closing stop()'s status
+'' @local crcOn - The card was left checking command CRC
 
-    bGate := FALSE
+    bHooked := FALSE
+    status := 0
+    runs := 0
+    idleRung := 0
+    recovered := 0
+    gate := -1
     fSingle := -1
     fMulti := -1
     fStatus := -1
-    sd.setTestInitLadderOnAnyAnswer(TRUE)
-    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    debug("initCardOnly() status ", sdec_(status))
-    cmd12R1, cmd0Tries, cmd0R1s, cmd0Last := sd.getInitCmdReplies()
-    debug("init replies: CMD12 ", zstr_(byteOrNone(@txtA, cmd12R1)), ", CMD0 tries ", udec_(cmd0Tries), " replies ", uhex_long_(cmd0R1s), " last ", zstr_(byteOrNone(@txtB, cmd0Last)), ", probe ", uhex_long_(sd.getLastInitProbe()))
-    cause, op, value, faults, waits := sd.getLastReplyFault()
-    debug("init notes: count ", udec_(faults), ", last cause ", udec_(cause), " on CMD", sdec_(op), " byte ", uhex_byte_(value), ", busy waits before a command ", udec_(waits))
-    _, _, rungRecovered, _, runs, _, _ := sd.getCardRecovery()
-    printRecovery(@"recovery", status)
-    debug("scope: init's reduced ladder only; L1's busy wait and L5 cannot fire under init, so rung 5 reached means entered")
-    debug("ladder CMD0 replies: not shown; the driver keeps only whether any CMD0 of the run drew an R1")
-    if runs == 0
-        debug("LADDER NOT EXERCISED: init ran no ladder run; what follows tests the card, not the ladder")
-    else
-        if sd.getLastInitProbe() & 2
-            debug("LADDER RAN: trigger = hook (a CMD0 drew an R1 that was not idle); rung credit is cumulative")
-        else
-            debug("LADDER RAN: trigger = silence (no CMD0 drew any R1); rung credit is cumulative")
-        if rungRecovered == 1
-            debug("recovered at rung 1 is about one more plain CMD0; it does not show the rung did anything")
+    stabCycles := -1
+    pStabEnd := @"not-run"
+    pRestore := @"not-needed"
+    layoutState := LAYOUT_NOT_READ
 
-    if status < 0
-        if status == sd.E_NO_COG OR status == sd.E_NO_LOCK OR status == sd.E_BAD_PIN_CONFIG
-            debug("ERROR: initCardOnly() failed with ", sdec_(status), " before the card was reached; every line above is a power-on value")
+    ' The control: the shipped init, hook off, on the card as found.
+    sd.setTestInitLadderOnAnyAnswer(FALSE)
+    controlStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    say(@"control: the shipped init (hook off), on the card as found")
+    printInitRecord(controlStatus)
+    _, _, _, _, controlRuns, _, _ := sd.getCardRecovery()
+    printRecovery(@"control recovery")
+    controlStop := sd.stop()
+    crcOn := sd.commandCRCChecking()
+    ln(@"control STOP: status=")
+    addD(controlStop)
+    addT(@" crc_on_after_stop=")
+    addU((crcOn <> 0) ? 1 : 0)
+    emit()
+
+    if notReached(controlStatus)
+        sayD(@"ERROR: the control's initCardOnly() returned ", controlStatus, @" before the card was reached; the hooked init is not made")
+    elseif controlStop <> sd.SUCCESS
+        sayD(@"ERROR: stop() after the control returned ", controlStop, @"; a driver that did not stop answers the next init without sending it, so the hooked init is not made")
+    else
+        ' The hooked init, after the control's commands and stop()'s hand-back.
+        bHooked := TRUE
+        waitms(2000)
+        sd.setTestInitLadderOnAnyAnswer(TRUE)
+        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        say(@"hooked: init with the ladder hook armed, after the control and its stop()")
+        printInitRecord(status)
+        _, _, idleRung, _, runs, _, _ := sd.getCardRecovery()
+        printRecovery(@"recovery")
+        if status >= 0
+            recovered := idleRung
+        say(@"scope: init's reduced ladder only; L1's busy wait and L5 cannot fire under init, so rung 5 reached means entered")
+        say(@"ladder CMD0 replies: not shown; the driver keeps only whether any CMD0 of the run drew an R1")
+        if runs == 0
+            say(@"LADDER NOT EXERCISED: the hooked init ran no ladder run; this run measured nothing about the ladder")
+        elseif sd.getLastInitProbe() & 2
+            say(@"LADDER RAN: trigger = hook (a CMD0 drew an R1 that was not idle); rung credit is cumulative")
         else
-            debug("ERROR: initCardOnly() failed: ", sdec_(status), "; the card is not readable (the recovery line shows how far the ladder got)")
-    controlStatus := controlInit()
-    if status >= 0 AND controlStatus >= 0
-        bGate := writeGateOpen()
-        if bGate
-            bScratch := prepareScratch()
-            if bScratch
-                fSingle, fMulti, fStatus := stabilityCheck()
-                if not restoreScratch()
-                    debug("ERROR: the scratch sectors could not be put back as they were")
+            say(@"LADDER RAN: trigger = silence (no CMD0 drew any R1); rung credit is cumulative")
+        if notReached(status)
+            sayD(@"ERROR: the hooked initCardOnly() returned ", status, @" before the card was reached; every hooked line above is a power-on value")
         else
-            debug("stability check NOT run")
+            printComparison(controlStatus, status, runs, idleRung)
+
+        if notReached(status)
+            say(@"stability check NOT run: the hooked init did not reach the card")
+        elseif status < 0
+            sayD(@"stability check NOT run: the hooked init failed with ", status, @"; that failure is the measurement")
+        else
+            gate := writeGateOpen() ? 1 : 0
+            if gate == 0
+                say(@"stability check NOT run: the write gate is closed")
+            elseifnot prepareScratch()
+                say(@"stability check NOT run: the layout was refused")
+            else
+                fSingle, fMulti, fStatus, stabCycles, pStabEnd := stabilityCheck()
+                if restoreScratch()
+                    pRestore := @"ok"
+                else
+                    pRestore := @"failed"
+                    say(@"ERROR: RESTORE INCOMPLETE: a scratch sector with no RESTORED line above still holds test data; its RESTORE lines hold the original bytes (put back with restore_replay.py owed <log> --plan, then SD_sector_restore.spin2)")
+
     sd.setTestInitLadderOnAnyAnswer(FALSE)
     ' initCardOnly() starts the worker cog before it initializes the card, so it is stopped on
-    ' both paths; stop() is safe when the worker never started. Its status and the CRC mode it
+    ' every path; stop() is safe when the worker never started. Its status and the CRC mode it
     ' handed the card back in are read: a card left checking command CRC fails the next
     ' firmware's placeholder CRCs.
     stopStatus := sd.stop()
     crcOn := sd.commandCRCChecking()
-    debug("STOP: status=", sdec_(stopStatus), " crc_on_after_stop=", udec_((crcOn <> 0) ? 1 : 0))
+    ln(@"STOP: status=")
+    addD(stopStatus)
+    addT(@" crc_on_after_stop=")
+    addU((crcOn <> 0) ? 1 : 0)
+    emit()
     if stopStatus <> sd.SUCCESS
-        debug("ERROR: stop() returned ", sdec_(stopStatus))
+        sayD(@"ERROR: stop() returned ", stopStatus, 0)
     if crcOn <> 0
-        debug("ERROR: the card was handed back checking command CRC")
-    if fSingle > 0 OR fMulti > 0
-        debug("ERROR: the stability check saw failing write or read cycles")
-    if fStatus > 0
-        debug("stability CMD13 failures were counted (see the card warning line for whether CMD13 is judged)")
-    debug("LADDER-PROBE-RESULT: init_status=", sdec_(status), " control_status=", sdec_(controlStatus), " runs=", udec_(runs), " recovered=", udec_(rungRecovered), " gate=", udec_(bGate ? 1 : 0), " stab_single=", sdec_(fSingle), " stab_multi=", sdec_(fMulti), " stab_cmd13=", sdec_(fStatus), " stop_status=", sdec_(stopStatus), " crc_on_after_stop=", udec_((crcOn <> 0) ? 1 : 0))
+        say(@"ERROR: the card was handed back checking command CRC")
+
+    ln(@"LADDER-PROBE-RESULT: control_status=")
+    addD(controlStatus)
+    addT(@" control_runs=")
+    addU(controlRuns)
+    addT(@" hooked=")
+    addU(bHooked ? 1 : 0)
+    addT(@" init_status=")
+    addD(status)
+    addT(@" runs=")
+    addU(runs)
+    addT(@" idle_rung=")
+    addU(idleRung)
+    addT(@" recovered=")
+    addU(recovered)
+    addT(@" gate=")
+    addD(gate)
+    addT(@" layout=")
+    if layoutState == LAYOUT_CLEAR
+        addT(@"clear")
+    elseif layoutState == LAYOUT_REFUSED
+        addT(@"refused:")
+        addT(layoutWhy)
+    else
+        addT(@"not-read")
+    addT(@" stab_cycles=")
+    addD(stabCycles)
+    addT(@" stab_end=")
+    addT(pStabEnd)
+    addT(@" stab_single=")
+    addD(fSingle)
+    addT(@" stab_multi=")
+    addD(fMulti)
+    addT(@" stab_cmd13=")
+    addD(fStatus)
+    addT(@" restore=")
+    addT(pRestore)
+    addT(@" stop_status=")
+    addD(stopStatus)
+    addT(@" crc_on_after_stop=")
+    addU((crcOn <> 0) ? 1 : 0)
+    emit()
     ' Let the debug output drain before END_SESSION ends the capture.
     waitms(300)
     debug("END_SESSION")
 
 
-PRI controlInit() : cStatus | cmd12R1, cmd0Tries, cmd0R1s, cmd0Last, runs
-' The baseline: the same card initialised again with the hook off, after a stop, a 2 s idle and
-' a start on the same pins. Its init replies and ladder runs are read the way the hooked init's
-' are. On failure it prints an ERROR: line and the caller runs no stability check.
+PRI notReached(initStatus) : bNot
+' Whether an init's status says the driver never reached the card: no cog, no lock, a pin set
+' refused, an earlier session still ending, or a mounted volume. None of these is the card's.
 '
-' @returns cStatus - The plain initCardOnly() status
+' @param initStatus - initCardOnly()'s status
+' @returns bNot - TRUE when the card was not reached
+
+    bNot := initStatus == sd.E_NO_COG OR initStatus == sd.E_NO_LOCK OR initStatus == sd.E_BAD_PIN_CONFIG OR initStatus == sd.E_DRIVER_BUSY OR initStatus == sd.E_NOT_MOUNTED
+
+
+PRI printInitRecord(initStatus) | cmd12R1, cmd0Tries, cmd0R1s, cmd0Last, cause, op, value, faults, waits
+' An init's status, its replies and its notes, the replies and notes in the form SD_card_identify
+' prints them.
+'
+' @param initStatus - initCardOnly()'s status
 ' @local cmd12R1 - R1 byte of the CMD12 init sent first
 ' @local cmd0Tries - CMD0 attempts made
 ' @local cmd0R1s - The first CMD0 replies, one byte each
 ' @local cmd0Last - R1 of the last CMD0 attempt
-' @local runs - Ladder runs of the control init
+' @local cause - The last note's cause
+' @local op - The command the last note was on
+' @local value - The byte the last note saw
+' @local faults - Notes counted
+' @local waits - Busy waits before a command
 
-    sd.stop()
-    waitms(2000)
-    sd.setTestInitLadderOnAnyAnswer(FALSE)
-    sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    cStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    sayD(@"initCardOnly() status ", initStatus, 0)
     cmd12R1, cmd0Tries, cmd0R1s, cmd0Last := sd.getInitCmdReplies()
-    _, _, _, _, runs, _, _ := sd.getCardRecovery()
-    debug("control: plain init status=", sdec_(cStatus), " CMD0 tries ", udec_(cmd0Tries), " last ", zstr_(byteOrNone(@txtB, cmd0Last)), ", CMD12 ", zstr_(byteOrNone(@txtA, cmd12R1)), " replies ", uhex_long_(cmd0R1s))
-    debug("control: ladder runs ", udec_(runs))
-    if cStatus < 0
-        debug("ERROR: the control init (hook off) failed with ", sdec_(cStatus), "; the stability check is not run")
+    debug("init replies: CMD12 ", zstr_(byteOrNone(@txtA, cmd12R1)), ", CMD0 tries ", udec_(cmd0Tries), " replies ", uhex_long_(cmd0R1s), " last ", zstr_(byteOrNone(@txtB, cmd0Last)), ", probe ", uhex_long_(sd.getLastInitProbe()))
+    cause, op, value, faults, waits := sd.getLastReplyFault()
+    debug("init notes: count ", udec_(faults), ", last cause ", udec_(cause), " on CMD", sdec_(op), " byte ", uhex_byte_(value), ", busy waits before a command ", udec_(waits))
 
 
-PRI printRecovery(p_tag, initStatus) | state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l5Block
-' The ladder's record on one line, with L2 and L5 in words, beside init's status.
+PRI printComparison(controlStatus, initStatus, runs, idleRung)
+' What the control and the hooked init, taken together, can support (see the header).
+'
+' @param controlStatus - The control init's status
+' @param initStatus - The hooked init's status
+' @param runs - The hooked init's ladder runs
+' @param idleRung - The rung whose CMD0 answered idle in the hooked init
+
+    if controlStatus >= 0
+        say(@"comparison: the shipped init brought the card up as found, so it was not in the failing state at this seating; the hooked init met a card stop() had just reset and says nothing about the ladder")
+    elseif initStatus < 0
+        say(@"comparison: neither init brought the card up; the reduced ladder (see the recovery line) did not bring it back without power")
+    elseif runs == 0
+        say(@"comparison: the shipped init failed and the hooked init succeeded with no ladder run: more plain CMD0s (the control's, stop()'s and its own) were enough; the ladder was not exercised")
+    elseif idleRung == 0
+        sayU(@"comparison: the shipped init failed and the hooked init succeeded after ", runs, @" ladder run(s) that recorded no rung idle; the ladder is not shown to have done anything")
+    elseif idleRung == 1
+        say(@"comparison: the shipped init failed and the hooked init succeeded at rung 1, which is about one more plain CMD0; the ladder is not shown to have done anything")
+    else
+        sayU(@"comparison: the shipped init failed and the hooked init succeeded at rung ", idleRung, @": the rungs up to it, after the control's CMD0s and stop()'s, brought up a card plain CMD0s had not; credit is cumulative")
+
+
+PRI printRecovery(p_tag) | state, rungReached, rungIdle, elapsedMs, runs, l2Seen, l5Block
+' The ladder's record on two lines, with L2 and L5 in words.
 '
 ' @param p_tag - Text that names the line
-' @param initStatus - The status of the init this record belongs to
 ' @local state - The card's state
 ' @local rungReached - Highest rung the last run started
-' @local rungRecovered - Rung whose proof passed
+' @local rungIdle - Rung whose CMD0 answered idle (0 = none)
 ' @local elapsedMs - Duration of the last run
 ' @local runs - Ladder runs since the record was cleared
 ' @local l2Seen - What L2 saw
 ' @local l5Block - What L5 did
 
-    state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l5Block := sd.getCardRecovery()
-    debug(zstr_(p_tag), ": init status ", sdec_(initStatus), ", state ", udec_(state), " (", zstr_(stateName(state)), ") runs ", udec_(runs), " rung reached ", udec_(rungReached), " recovered at ", udec_(rungRecovered), " in ", udec_(elapsedMs), " ms")
-    debug("  L2 saw ", udec_(l2Seen), " (", zstr_(l2Name(l2Seen)), "), L5 ", udec_(l5Block), " (", zstr_(l5Name(l5Block)), ")")
+    state, rungReached, rungIdle, elapsedMs, runs, l2Seen, l5Block := sd.getCardRecovery()
+    ln(p_tag)
+    addT(@": state ")
+    addU(state)
+    addT(@" (")
+    addT(stateName(state))
+    addT(@") runs ")
+    addU(runs)
+    addT(@" rung reached ")
+    addU(rungReached)
+    addT(@" CMD0 idle at rung ")
+    addU(rungIdle)
+    addT(@" in ")
+    addU(elapsedMs)
+    addT(@" ms")
+    emit()
+    ln(@"  L2 saw ")
+    addU(l2Seen)
+    addT(@" (")
+    addT(l2Name(l2Seen))
+    addT(@"), L5 ")
+    addU(l5Block)
+    addT(@" (")
+    addT(l5Name(l5Block))
+    addT(@")")
+    emit()
 
 
 PRI stateName(state) : p_text
 ' The card state in words.
+'
+' @param state - The card's state
+' @returns p_text - The words
 
     case state
         sd.CS_READY:   p_text := @"ready"
@@ -294,6 +536,9 @@ PRI stateName(state) : p_text
 
 PRI l2Name(code) : p_text
 ' What L2 saw, in words.
+'
+' @param code - The LW_* value
+' @returns p_text - The words
 
     case code
         sd.LW_NOT_RUN:    p_text := @"ladder ended before L2"
@@ -306,6 +551,9 @@ PRI l2Name(code) : p_text
 
 PRI l5Name(code) : p_text
 ' What L5 did, in words.
+'
+' @param code - The LB_* value
+' @returns p_text - The words
 
     case code
         sd.LB_NOT_REACHED:      p_text := @"ladder ended before L5"
@@ -340,43 +588,91 @@ PRI writeGateOpen() : bOpen | status
     bytefill(@cidBuf, 0, cards.CID_BYTES)
     status := sd.readCIDRaw(@cidBuf)
     if status <> sd.SUCCESS
-        debug("ERROR: WRITE GATE CLOSED: the card's CID could not be read, status ", sdec_(status), "; nothing was written")
+        sayD(@"ERROR: WRITE GATE CLOSED: the card's CID could not be read, status ", status, @"; nothing was written")
     elseif cards.neverFormat(@cidBuf)
-        debug("ERROR: WRITE GATE CLOSED: this card must never be written; nothing was written (", zstr_(cards.refusalToken(@cidBuf)), ")")
+        ln(@"ERROR: WRITE GATE CLOSED: this card must never be written; nothing was written (")
+        addT(cards.refusalToken(@cidBuf))
+        addT(@")")
+        emit()
     else
         bOpen := TRUE
 
 
-PRI prepareScratch() : bOk | total, status, idx, firstLong
-' Whether the two scratch sectors may be overwritten: the card is large enough, the scratch
-' range lies outside the boot area and the FATs, and both sectors' old contents were read (and
-' their first 16 bytes printed) so they can be put back.
+PRI prepareScratch() : bOk | total, status
+' Whether the two scratch sectors may be overwritten: the card holds both, the layout shows them
+' clear (layoutClear()), and both were read whole. On success both are printed as the restore
+' record before anything is written; on a refusal the reason is kept for the closing line and an
+' ERROR: line names it.
 '
 ' @returns bOk - TRUE when the stability check may write
 ' @local total - The card's sector count
 ' @local status - A raw read's status
-' @local idx - The scratch sector being printed, 0 or 1
-' @local firstLong - Index of that sector's first long in origBuf
 
     bOk := FALSE
     total := sd.cardSizeSectors()
-    debug("card size ", udec_(total), " sectors; warnings ", uhex_byte_(sd.cardWarnings()))
+    ln(@"card size ")
+    addU(total)
+    addT(@" sectors; warnings ")
+    addH(sd.cardWarnings(), 2)
+    emit()
     if total +<= PROBE_SECTOR + 1
-        debug("ERROR: the card has ", udec_(total), " sectors; the scratch sectors ", udec_(PROBE_SECTOR), " and ", udec_(PROBE_SECTOR + 1), " are not both inside it; nothing was written")
-        return
-    if not layoutClear()
-        debug("ERROR: the scratch range cannot be shown to lie outside the boot area and the FATs; nothing was written")
-        return
-    status := sd.readSectorRaw(PROBE_SECTOR, @origBuf)
-    if status == sd.SUCCESS
-        status := sd.readSectorRaw(PROBE_SECTOR + 1, @origBuf + SECTOR_BYTES)
-    if status <> sd.SUCCESS
-        debug("ERROR: the scratch sectors could not be read before writing, status ", sdec_(status), "; nothing was written")
-        return
+        sayU(@"layout: the card has ", total, @" sectors (0 = size unknown); the scratch sectors are not both inside it")
+        refuse(@"too-small")
+    elseif layoutClear(total)
+        status := sd.readSectorRaw(PROBE_SECTOR, @origBuf)
+        if status == sd.SUCCESS
+            status := sd.readSectorRaw(PROBE_SECTOR + 1, @origBuf + SECTOR_BYTES)
+        if status <> sd.SUCCESS
+            sayD(@"layout: the scratch sectors could not be read before writing, status ", status, 0)
+            refuse(@"scratch-unread")
+        else
+            layoutState := LAYOUT_CLEAR
+            printRestoreRecord()
+            ln(@"scratch: sectors ")
+            addU(PROBE_SECTOR)
+            addT(@" and ")
+            addU(PROBE_SECTOR + 1)
+            addT(@" hold test data from here until a RESTORED line names each")
+            emit()
+            bOk := TRUE
+    elseif layoutState <> LAYOUT_REFUSED
+        refuse(@"not-shown")
+    if not bOk
+        ln(@"ERROR: LAYOUT REFUSED (")
+        addT(layoutWhy)
+        addT(@"): nothing was written")
+        emit()
+
+
+PRI refuse(p_why)
+' Mark the layout refused. The first reason is the one the closing line carries.
+'
+' @param p_why - The reason, one word with no space
+
+    if layoutState <> LAYOUT_REFUSED
+        layoutState := LAYOUT_REFUSED
+        layoutWhy := p_why
+
+
+PRI printRestoreRecord() | idx, off
+' The restore record of both scratch sectors, as tools/restore_replay.py reads it: the card's CID
+' once, then each sector's 512 bytes as found, 64 bytes a line.
+'
+' @local idx - The scratch sector, 0 or 1
+' @local off - The line's offset in its sector
+
+    ln(@"RESTORE-CARD cid=")
+    addHexBytes(@cidBuf, cards.CID_BYTES)
+    emit()
     repeat idx from 0 to 1
-        firstLong := idx * (SECTOR_BYTES / 4)
-        debug("sector ", udec_(PROBE_SECTOR + idx), " first 16 bytes (as longs): ", uhex_long_(long[@origBuf][firstLong]), " ", uhex_long_(long[@origBuf][firstLong + 1]), " ", uhex_long_(long[@origBuf][firstLong + 2]), " ", uhex_long_(long[@origBuf][firstLong + 3]))
-    bOk := TRUE
+        repeat off from 0 to SECTOR_BYTES - RESTORE_LINE_BYTES step RESTORE_LINE_BYTES
+            ln(@"RESTORE lba=")
+            addU(PROBE_SECTOR + idx)
+            addT(@" off=")
+            addU(off)
+            addT(@" bytes=")
+            addHexBytes(@origBuf + idx * SECTOR_BYTES + off, RESTORE_LINE_BYTES)
+            emit()
 
 
 PRI otherBootSector(p_sec) : bOther
@@ -391,40 +687,46 @@ PRI otherBootSector(p_sec) : bOther
 
     bOther := boot.bytesAt(p_sec, 3, @"EXFAT   ", 8) or boot.bytesAt(p_sec, 3, @"NTFS    ", 8) or (boot.hasBootJump(p_sec) and boot.bytesPerSector(p_sec) == 512)
 
-PRI layoutClear() : bClear | status, idx, typ
-' Reads sector 0 raw and proves the scratch range lies past the boot area and FATs of every
-' FAT32 volume the card holds. A sector 0 that is a FAT32 boot sector, or an MBR, is
-' followed; an MBR with a partition that is not FAT32 is refused (its layout is not read), and
-' so is a sector 0 that is the boot sector of a volume that is not FAT32 (otherBootSector()); a
-' sector 0 with no boot signature holds nothing the range could overlap.
+PRI layoutClear(total) : bClear | status, idx, typ, bAny
+' Reads sector 0 raw and shows that each scratch sector lies outside every FAT32 volume the card
+' holds or in a free cluster of it (volumeClear()). A sector 0 that is a FAT32 boot sector, or an
+' MBR, is followed; an MBR with a partition that is not FAT32 is refused (its layout is not
+' read), and so is a FAT32 partition at sector 0, a sector 0 that is the boot sector of a volume
+' that is not FAT32 (otherBootSector()), and a sector 0 with no boot signature: it shows no
+' volume this probe can read, so nothing shows the range lies outside one.
 '
 ' Sector 0 is taken for a boot sector by boot.looksLikeFat32Boot(), the LOOSE test (a jump
 ' opcode and "FAT3" at 82), and deliberately not by the strict one: an MBR entry of type 0 is
 ' read as nothing to protect, so a boot sector turned away here would be read as a table of
 ' boot-code bytes, and zeros there would pass as four empty entries. Recognised loosely, the
-' sector goes on to volumeClear(), which refuses unless the fields it needs read.
+' sector goes on to volumeClear(), which refuses unless its geometry is consistent.
 '
 ' The four entries are copied out before any is followed, because volumeClear() reads the boot
 ' sector into stabIn over sector 0.
 '
-' @returns bClear - TRUE when the range is shown clear or nothing is there to overlap
+' @param total - The card's sector count
+' @returns bClear - TRUE when both scratch sectors are shown clear
 ' @local status - A raw read's status
 ' @local idx - MBR entry index
 ' @local typ - MBR entry type byte
+' @local bAny - An MBR entry has a type that is not 0
 
     bClear := FALSE
+    bAny := FALSE
     status := sd.readSectorRaw(0, @stabIn)
     if status <> sd.SUCCESS
-        debug("sector 0 could not be read, status ", sdec_(status))
+        sayD(@"layout: sector 0 could not be read, status ", status, 0)
+        refuse(@"sector0-unread")
         return
     if not boot.signatureOk(@stabIn)
-        debug("layout: sector 0 has no boot signature; no volume found to protect")
-        bClear := TRUE
+        say(@"layout: sector 0 has no boot signature: no volume this probe can read, so nothing shows the scratch range lies outside one")
+        refuse(@"no-signature")
     elseif boot.looksLikeFat32Boot(@stabIn)
-        debug("layout: sector 0 is a FAT32 boot sector")
-        bClear := volumeClear(0)
+        say(@"layout: sector 0 is a FAT32 boot sector")
+        bClear := volumeClear(0, total)
     elseif otherBootSector(@stabIn)
-        debug("layout: sector 0 is the boot sector of a volume that is not FAT32; its layout is not read, refused")
+        say(@"layout: sector 0 is the boot sector of a volume that is not FAT32; its layout is not read")
+        refuse(@"other-fs-at-sector-0")
     else
         repeat idx from 0 to 3
             partType[idx] := boot.partitionType(@stabIn, idx)
@@ -434,95 +736,289 @@ PRI layoutClear() : bClear | status, idx, typ
             typ := partType[idx]
             if typ == 0
                 next
+            bAny := TRUE
             if boot.isFat32Type(typ)
                 if partLba[idx] == 0
-                    debug("layout: FAT32 partition ", udec_(idx), " starts at sector 0")
+                    sayU(@"layout: FAT32 partition ", idx, @" starts at sector 0")
+                    refuse(@"fat32-at-sector-0")
                     bClear := FALSE
-                elseifnot volumeClear(partLba[idx])
+                elseifnot volumeClear(partLba[idx], total)
                     bClear := FALSE
             else
-                debug("layout: partition ", udec_(idx), " has type ", uhex_byte_(typ), ", which is not FAT32; its layout is not read")
+                ln(@"layout: partition ")
+                addU(idx)
+                addT(@" has type ")
+                addH(typ, 2)
+                addT(@", which is not FAT32; its layout is not read")
+                emit()
+                refuse(@"non-fat32-partition")
                 bClear := FALSE
+        if not bAny
+            say(@"layout: sector 0 is an MBR with no partition entry: the card holds no volume the scratch range could lie in")
 
 
-PRI volumeClear(vbr) : bClear | status, bps, rsv, nFats, fatSz, fatEnd
-' Reads the FAT32 boot sector at vbr and checks that the scratch range starts past the end of
-' its last FAT. The probe's own minimum holds here, not boot.isFat32BootSector(): the signature,
-' 512 bytes per sector, and a non-zero reserved count, FAT count and FAT length, the fields the
-' end of the last FAT is computed from. A sector that fails is refused.
+PRI volumeClear(vbr, total) : bClear | status, spc, rsv, nFats, fatSz, volSecs, fatStart, dataStart, volEnd, idx, sec, clus, copy, cell
+' Reads the FAT32 boot sector at vbr and shows each scratch sector clear of that volume: outside
+' it, or in a cluster whose cell is zero in every FAT. A sector in the boot area or a FAT is
+' refused. The geometry is used only when it is consistent with the card (see the header), so
+' no sum or product below can wrap: the FATs fit inside the volume, and the volume inside the
+' card.
 '
 ' @param vbr - The boot sector's absolute sector
-' @returns bClear - TRUE when PROBE_SECTOR lies past the volume's FATs
+' @param total - The card's sector count
+' @returns bClear - TRUE when both scratch sectors are clear of this volume
 ' @local status - A raw read's status
-' @local bps - Bytes per sector
+' @local spc - Sectors per cluster
 ' @local rsv - Reserved sector count
 ' @local nFats - Number of FATs
 ' @local fatSz - Sectors per FAT
-' @local fatEnd - First sector past the last FAT
+' @local volSecs - The volume's size in sectors
+' @local fatStart - First sector of the first FAT
+' @local dataStart - First sector of the data area (cluster 2)
+' @local volEnd - First sector past the volume
+' @local idx - The scratch sector, 0 or 1
+' @local sec - Its absolute sector
+' @local clus - The cluster that holds it
+' @local copy - The FAT being read, 0 to nFats - 1
+' @local cell - That FAT's cell for the cluster
 
     bClear := FALSE
     status := sd.readSectorRaw(vbr, @stabIn)
     if status <> sd.SUCCESS
-        debug("layout: the boot sector at ", udec_(vbr), " could not be read, status ", sdec_(status))
+        ln(@"layout: the boot sector at ")
+        addU(vbr)
+        addT(@" could not be read, status ")
+        addD(status)
+        emit()
+        refuse(@"boot-unread")
         return
-    bps := boot.bytesPerSector(@stabIn)
+    spc := boot.sectorsPerCluster(@stabIn)
     rsv := boot.reservedSectors(@stabIn)
     nFats := boot.fatCount(@stabIn)
     fatSz := boot.fatSectors(@stabIn)
-    if (not boot.signatureOk(@stabIn)) OR bps <> SECTOR_BYTES OR rsv == 0 OR nFats == 0 OR fatSz == 0
-        debug("layout: the boot sector at ", udec_(vbr), " is not a readable FAT32 geometry (bytes/sector ", udec_(bps), ", reserved ", udec_(rsv), ", FATs ", udec_(nFats), ", sectors/FAT ", udec_(fatSz), ")")
+    volSecs := BYTE[@stabIn][BPB_TOT_SEC32] | (BYTE[@stabIn][BPB_TOT_SEC32 + 1] << 8) | (BYTE[@stabIn][BPB_TOT_SEC32 + 2] << 16) | (BYTE[@stabIn][BPB_TOT_SEC32 + 3] << 24)
+    if not geometryOk(vbr, total, spc, rsv, nFats, fatSz, volSecs)
+        ln(@"layout: the boot sector at ")
+        addU(vbr)
+        addT(@" is not a FAT32 geometry consistent with the card (bytes/sector ")
+        addU(boot.bytesPerSector(@stabIn))
+        addT(@", sectors/cluster ")
+        addU(spc)
+        addT(@", reserved ")
+        addU(rsv)
+        addT(@", FATs ")
+        addU(nFats)
+        addT(@", sectors/FAT ")
+        addU(fatSz)
+        addT(@", volume sectors ")
+        addU(volSecs)
+        addT(@")")
+        emit()
+        refuse(@"bad-geometry")
         return
-    fatEnd := vbr + rsv + nFats * fatSz
-    debug("layout: FAT32 volume at ", udec_(vbr), ", boot area and FATs end before sector ", udec_(fatEnd))
-    if PROBE_SECTOR +>= fatEnd
-        bClear := TRUE
-    else
-        debug("layout: the scratch range ", udec_(PROBE_SECTOR), " lies inside that volume's boot area or FATs")
+    fatStart := vbr + rsv
+    dataStart := fatStart + nFats * fatSz
+    volEnd := vbr + volSecs
+    ln(@"layout: FAT32 volume at ")
+    addU(vbr)
+    addT(@": FATs from ")
+    addU(fatStart)
+    addT(@", data from ")
+    addU(dataStart)
+    addT(@", ends before ")
+    addU(volEnd)
+    addT(@", ")
+    addU(spc)
+    addT(@" sectors per cluster")
+    emit()
+    bClear := TRUE
+    repeat idx from 0 to 1
+        sec := PROBE_SECTOR + idx
+        if sec +< vbr OR sec +>= volEnd
+            ln(@"layout: sector ")
+            addU(sec)
+            addT(@" lies outside the volume at ")
+            addU(vbr)
+            emit()
+            next
+        if sec +< dataStart
+            ln(@"layout: sector ")
+            addU(sec)
+            addT(@" lies in the boot area or a FAT of the volume at ")
+            addU(vbr)
+            emit()
+            refuse(@"in-boot-area")
+            bClear := FALSE
+            next
+        clus := 2 + (sec - dataStart) +/ spc
+        if (clus +/ CELLS_PER_SECTOR) +>= fatSz
+            ln(@"layout: cluster ")
+            addU(clus)
+            addT(@" lies past what the FAT of the volume at ")
+            addU(vbr)
+            addT(@" describes")
+            emit()
+            refuse(@"bad-geometry")
+            bClear := FALSE
+            next
+        repeat copy from 0 to nFats - 1
+            status := sd.readSectorRaw(fatStart + copy * fatSz + clus +/ CELLS_PER_SECTOR, @fatBuf)
+            if status <> sd.SUCCESS
+                ln(@"layout: FAT ")
+                addU(copy)
+                addT(@" of the volume at ")
+                addU(vbr)
+                addT(@" could not be read, status ")
+                addD(status)
+                emit()
+                refuse(@"fat-unread")
+                bClear := FALSE
+                quit
+            cell := LONG[@fatBuf][clus +// CELLS_PER_SECTOR]
+            ln(@"layout: sector ")
+            addU(sec)
+            addT(@" is in cluster ")
+            addU(clus)
+            addT(@"; FAT ")
+            addU(copy)
+            addT(@" holds ")
+            addH(cell, 8)
+            addT((cell == 0) ? @" (free)" : @" (in use or reserved)")
+            emit()
+            if cell <> 0
+                refuse(@"cluster-in-use")
+                bClear := FALSE
 
 
-PRI restoreScratch() : bOk | status
-' Writes the two scratch sectors' original contents back and confirms them by reading them again.
+PRI geometryOk(vbr, total, spc, rsv, nFats, fatSz, volSecs) : bOk
+' Whether a FAT32 boot sector's geometry, already read from stabIn, is one the layout check may
+' compute with: the signature and 512 bytes per sector, sectors per cluster a power of two from 1
+' to MAX_SPC, at least one reserved sector, one to MAX_FATS FATs, a non-zero FAT and volume, a
+' volume that ends inside the card, and a boot area and FATs that end inside the volume. Every
+' test is unsigned and is made before the sum it guards, so none can wrap.
 '
-' @returns bOk - TRUE when both sectors read back as they were
-' @local status - A raw call's status
+' @param vbr - The boot sector's absolute sector
+' @param total - The card's sector count
+' @param spc - Sectors per cluster
+' @param rsv - Reserved sector count
+' @param nFats - Number of FATs
+' @param fatSz - Sectors per FAT
+' @param volSecs - The volume's size in sectors
+' @returns bOk - TRUE when every test holds
 
     bOk := FALSE
-    status := sd.writeSectorsRaw(PROBE_SECTOR, 2, @origBuf)
-    if status <> sd.SUCCESS
-        debug("restore: writing the original contents failed, status ", sdec_(status))
+    if not boot.signatureOk(@stabIn)
         return
-    longfill(@stabIn, 0, SECTOR_BYTES * 2 / 4)
-    status := sd.readSectorsRaw(PROBE_SECTOR, 2, @stabIn)
-    if status <> sd.SUCCESS
-        debug("restore: reading the sectors back failed, status ", sdec_(status))
+    if boot.bytesPerSector(@stabIn) <> SECTOR_BYTES
         return
-    if boot.bytesAt(@stabIn, 0, @origBuf, SECTOR_BYTES * 2)
-        debug("restore: sectors ", udec_(PROBE_SECTOR), " and ", udec_(PROBE_SECTOR + 1), " read back as they were")
-        bOk := TRUE
-    else
-        debug("restore: the read-back differs from the original contents")
+    if spc < 1 OR spc > MAX_SPC OR (spc & (spc - 1)) <> 0
+        return
+    if rsv < 1 OR nFats < 1 OR nFats > MAX_FATS OR fatSz == 0 OR volSecs == 0
+        return
+    if vbr +>= total
+        return
+    if volSecs +> total - vbr
+        return
+    if fatSz +> volSecs +/ nFats
+        return
+    if rsv +>= volSecs - nFats * fatSz
+        return
+    bOk := TRUE
 
 
-PRI stabilityCheck() : fSingle, fMulti, fStatus | cycle, callStatus, t0, consec, bFail, bWedged, bUnrel, cyclesRun, lastRuns, runsNow, st, sFirst, sCycle, mFirst, mCycle, why, r13
+PRI restoreScratch() : bOk | idx, sec, pOrig, attempt, wStatus, rStatus, bRead, bMatch, bDone, bWedged, st
+' Writes each scratch sector's original contents back with the single-block write, reads it back
+' with the single-block read and compares all 512 bytes; a sector that does not read back as
+' found is written once more (RESTORE_TRIES writes in all). A read-back that matches restores
+' the sector whatever the write returned, and prints "RESTORED lba=<n>". After an E_CARD_WEDGED,
+' or a card state read wedged, no further call is made.
+'
+' @returns bOk - TRUE when both sectors read back as they were
+' @local idx - The scratch sector, 0 or 1
+' @local sec - Its absolute sector
+' @local pOrig - Its original bytes in origBuf
+' @local attempt - The write being made, 1 to RESTORE_TRIES
+' @local wStatus - The write's status
+' @local rStatus - The read-back's status
+' @local bRead - The read-back was made
+' @local bMatch - The read-back equals the original bytes
+' @local bDone - The sector is restored
+' @local bWedged - The card is wedged; nothing more is sent
+' @local st - The card's state
+
+    bOk := TRUE
+    bWedged := FALSE
+    repeat idx from 0 to 1
+        sec := PROBE_SECTOR + idx
+        pOrig := @origBuf + idx * SECTOR_BYTES
+        bDone := FALSE
+        repeat attempt from 1 to RESTORE_TRIES
+            if bWedged
+                quit
+            wStatus := sd.writeSectorRaw(sec, pOrig)
+            bRead := FALSE
+            bMatch := FALSE
+            rStatus := 0
+            if wStatus == sd.E_CARD_WEDGED
+                bWedged := TRUE
+            else
+                longfill(@stabIn, 0, SECTOR_BYTES / 4)
+                rStatus := sd.readSectorRaw(sec, @stabIn)
+                bRead := TRUE
+                if rStatus == sd.SUCCESS
+                    bMatch := boot.bytesAt(@stabIn, 0, pOrig, SECTOR_BYTES)
+                elseif rStatus == sd.E_CARD_WEDGED
+                    bWedged := TRUE
+            st, _, _, _, _, _, _ := sd.getCardRecovery()
+            if st == sd.CS_WEDGED AND NOT bMatch
+                bWedged := TRUE
+            ln(@"restore: sector ")
+            addU(sec)
+            addT(@" write ")
+            addU(attempt)
+            addT(@" status ")
+            addD(wStatus)
+            if not bRead
+                addT(@", not read back")
+            else
+                addT(@", read-back status ")
+                addD(rStatus)
+                if rStatus == sd.SUCCESS
+                    addT(bMatch ? @", the bytes are as found" : @", the bytes differ from those found")
+            emit()
+            if bMatch
+                bDone := TRUE
+                quit
+        if bDone
+            sayU(@"RESTORED lba=", sec, 0)
+        else
+            bOk := FALSE
+            sayU(@"restore: sector ", sec, @" was not put back; its RESTORE lines above hold its original bytes")
+
+
+PRI stabilityCheck() : fSingle, fMulti, fStatus, cyclesRun, pEnd | cycle, callStatus, t0, consec, bFail, bWedged, bTimeUp, bUnrel, lastRuns, runsNow, st, sFirst, sCycle, mFirst, mCycle, why, r13
 ' Up to STAB_CYCLES cycles of: a single-block write of a cycle-stamped pattern to PROBE_SECTOR and
 ' its read-back compared, a two-block write of a differently salted pattern to PROBE_SECTOR and
 ' the sector after it and its two-block read-back compared, and a CMD13 through testCMD13() that
 ' must answer $0000. Stops at the first E_CARD_WEDGED, after STAB_MAX_BAD failing cycles in a row,
-' or when STAB_BUDGET_MS has passed. Prints each failing call as it happens, a progress line
-' every STAB_PROGRESS cycles, the recovery record after each cycle that changed the ladder's
-' run count, and ONE stability line on every path.
+' or once STAB_BUDGET_MS has passed (checked before each of a cycle's three steps). Prints each
+' failing call as it happens, a progress line every STAB_PROGRESS cycles, the recovery record
+' after each cycle that changed the ladder's run count, and ONE stability line on every path.
+' What the card does here is the measurement: nothing here prints ERROR.
 '
 ' @returns fSingle - Single-block cycles that failed (write, read or compare)
 ' @returns fMulti - Two-block cycles that failed
 ' @returns fStatus - CMD13s that did not answer $0000
+' @returns cyclesRun - Cycles started
+' @returns pEnd - How the check ended: "all", "wedged", "consecutive" or "time"
 ' @local cycle - The cycle, 0..STAB_CYCLES - 1
 ' @local callStatus - A call's status; 1 means the read-back differed
 ' @local t0 - getms() at the start
 ' @local consec - Consecutive failing cycles
 ' @local bFail - This cycle failed
 ' @local bWedged - A call returned E_CARD_WEDGED or the card state read wedged
+' @local bTimeUp - The time bound passed before one of this cycle's steps
 ' @local bUnrel - The card is flagged CW_CMD13_UNRELIABLE
-' @local cyclesRun - Cycles started
 ' @local lastRuns - Ladder runs at the last look
 ' @local runsNow - Ladder runs now
 ' @local st - The card's state
@@ -539,19 +1035,21 @@ PRI stabilityCheck() : fSingle, fMulti, fStatus | cycle, callStatus, t0, consec,
     consec := 0
     cyclesRun := 0
     bWedged := FALSE
+    bTimeUp := FALSE
     sCycle := -1
     mCycle := -1
     sFirst := 0
     mFirst := 0
     why := @"all cycles ran"
+    pEnd := @"all"
     bUnrel := (sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE) <> 0
     if bUnrel
-        debug("card flagged CW_CMD13_UNRELIABLE: the CMD13 count below is not a card verdict")
+        say(@"card flagged CW_CMD13_UNRELIABLE: the CMD13 count below is not a card verdict")
     _, _, _, _, lastRuns, _, _ := sd.getCardRecovery()
     t0 := getms()
     repeat cycle from 0 to STAB_CYCLES - 1
         if getms() - t0 > STAB_BUDGET_MS
-            why := @"time bound reached"
+            bTimeUp := TRUE
             quit
         cyclesRun := cycle + 1
         bFail := FALSE
@@ -566,67 +1064,131 @@ PRI stabilityCheck() : fSingle, fMulti, fStatus | cycle, callStatus, t0, consec,
         if callStatus <> sd.SUCCESS
             fSingle++
             bFail := TRUE
-            debug("cycle ", udec_(cycle), " single-block: ", zstr_(callText(callStatus)), " ", sdec_(callStatus))
+            printCall(cycle, @" single-block: ", callStatus)
             if sCycle < 0
                 sFirst := callStatus
                 sCycle := cycle
             if callStatus == sd.E_CARD_WEDGED
                 bWedged := TRUE
         if not bWedged
-            fillPattern(cycle, SALT_MULTI)
-            longfill(@stabIn, 0, SECTOR_BYTES * 2 / 4)
-            callStatus := sd.writeSectorsRaw(PROBE_SECTOR, 2, @stabOut)
-            if callStatus == sd.SUCCESS
-                callStatus := sd.readSectorsRaw(PROBE_SECTOR, 2, @stabIn)
+            if getms() - t0 > STAB_BUDGET_MS
+                bTimeUp := TRUE
+            else
+                fillPattern(cycle, SALT_MULTI)
+                longfill(@stabIn, 0, SECTOR_BYTES * 2 / 4)
+                callStatus := sd.writeSectorsRaw(PROBE_SECTOR, 2, @stabOut)
                 if callStatus == sd.SUCCESS
-                    if not boot.bytesAt(@stabIn, 0, @stabOut, SECTOR_BYTES * 2)
-                        callStatus := 1
-            if callStatus <> sd.SUCCESS
-                fMulti++
-                bFail := TRUE
-                debug("cycle ", udec_(cycle), " two-block: ", zstr_(callText(callStatus)), " ", sdec_(callStatus))
-                if mCycle < 0
-                    mFirst := callStatus
-                    mCycle := cycle
-                if callStatus == sd.E_CARD_WEDGED
-                    bWedged := TRUE
-        if not bWedged
-            r13 := sd.testCMD13()
-            if r13 <> 0
-                fStatus++
-                if not bUnrel
+                    callStatus := sd.readSectorsRaw(PROBE_SECTOR, 2, @stabIn)
+                    if callStatus == sd.SUCCESS
+                        if not boot.bytesAt(@stabIn, 0, @stabOut, SECTOR_BYTES * 2)
+                            callStatus := 1
+                if callStatus <> sd.SUCCESS
+                    fMulti++
                     bFail := TRUE
-                debug("cycle ", udec_(cycle), " CMD13 answered ", uhex_word_(r13))
+                    printCall(cycle, @" two-block: ", callStatus)
+                    if mCycle < 0
+                        mFirst := callStatus
+                        mCycle := cycle
+                    if callStatus == sd.E_CARD_WEDGED
+                        bWedged := TRUE
+        if not bWedged and not bTimeUp
+            if getms() - t0 > STAB_BUDGET_MS
+                bTimeUp := TRUE
+            else
+                r13 := sd.testCMD13()
+                if r13 <> 0
+                    fStatus++
+                    if not bUnrel
+                        bFail := TRUE
+                    ln(@"cycle ")
+                    addU(cycle)
+                    addT(@" CMD13 answered ")
+                    addH(r13, 4)
+                    emit()
         st, _, _, _, runsNow, _, _ := sd.getCardRecovery()
         if st == sd.CS_WEDGED
             bWedged := TRUE
         if runsNow <> lastRuns
             lastRuns := runsNow
-            printRecovery(@"recovery after a cycle that ran the ladder (the init status shown is not init's)", 0)
+            printRecovery(@"recovery after a cycle that ran the ladder")
         if bFail
             consec++
         else
             consec := 0
         if (cycle + 1) // STAB_PROGRESS == 0
-            debug("progress: cycle ", udec_(cycle + 1), " of ", udec_(STAB_CYCLES), ", ", udec_(getms() - t0), " ms, failures single ", udec_(fSingle), ", two-block ", udec_(fMulti), ", CMD13 ", udec_(fStatus))
+            ln(@"progress: cycle ")
+            addU(cycle + 1)
+            addT(@" of ")
+            addU(STAB_CYCLES)
+            addT(@", ")
+            addU(getms() - t0)
+            addT(@" ms, failures single ")
+            addU(fSingle)
+            addT(@", two-block ")
+            addU(fMulti)
+            addT(@", CMD13 ")
+            addU(fStatus)
+            emit()
         if bWedged
             why := @"stopped at the first E_CARD_WEDGED"
+            pEnd := @"wedged"
             quit
         if consec >= STAB_MAX_BAD
             why := @"stopped after consecutive failing cycles"
+            pEnd := @"consecutive"
             quit
+        if bTimeUp
+            quit
+    if bTimeUp AND NOT bWedged AND consec < STAB_MAX_BAD
+        why := @"time bound reached"
+        pEnd := @"time"
     st, _, _, _, runsNow, _, _ := sd.getCardRecovery()
-    debug("  stability: ", zstr_(why), "; ", udec_(cyclesRun), " of ", udec_(STAB_CYCLES), " cycles run in ", udec_(getms() - t0), " ms; failures single ", udec_(fSingle), ", two-block ", udec_(fMulti), ", CMD13 ", udec_(fStatus), "; ladder runs ", udec_(runsNow), ", state ", udec_(st))
+    ln(@"  stability: ")
+    addT(why)
+    addT(@"; ")
+    addU(cyclesRun)
+    addT(@" of ")
+    addU(STAB_CYCLES)
+    addT(@" cycles started in ")
+    addU(getms() - t0)
+    addT(@" ms; failures single ")
+    addU(fSingle)
+    addT(@", two-block ")
+    addU(fMulti)
+    addT(@", CMD13 ")
+    addU(fStatus)
+    addT(@"; ladder runs ")
+    addU(runsNow)
+    addT(@", state ")
+    addU(st)
+    emit()
     if sCycle >= 0
-        debug("  first single-block failure: cycle ", udec_(sCycle), " ", zstr_(callText(sFirst)), " ", sdec_(sFirst))
+        printCall(sCycle, @" was the first single-block failure: ", sFirst)
     if mCycle >= 0
-        debug("  first two-block failure: cycle ", udec_(mCycle), " ", zstr_(callText(mFirst)), " ", sdec_(mFirst))
-    if bWedged OR consec >= STAB_MAX_BAD OR cyclesRun < STAB_CYCLES
-        debug("ERROR: the stability check did not run all ", udec_(STAB_CYCLES), " cycles: ", zstr_(why))
+        printCall(mCycle, @" was the first two-block failure: ", mFirst)
+
+
+PRI printCall(cycle, p_what, callStatus)
+' One stability call's failure: "cycle <n><what><how to read it> <status>".
+'
+' @param cycle - The cycle
+' @param p_what - Text naming the call
+' @param callStatus - Its status; 1 is a read-back that differed
+
+    ln(@"cycle ")
+    addU(cycle)
+    addT(p_what)
+    addT(callText(callStatus))
+    addT(@" ")
+    addD(callStatus)
+    emit()
 
 
 PRI callText(callStatus) : p_text
 ' How to read a stability call's status: 1 is a read-back that differed, anything else a driver status.
+'
+' @param callStatus - The call's status
+' @returns p_text - The words
 
     if callStatus == 1
         p_text := @"read-back differs, status"
@@ -643,3 +1205,136 @@ PRI fillPattern(cycle, salt) | idx
 
     repeat idx from 0 to (SECTOR_BYTES * 2 / 4) - 1
         long[@stabOut][idx] := (cycle << 24) ^ (idx * $0001_0203) ^ salt
+
+
+PRI say(p_text)
+' Print one line of text held outside debug(), whole.
+'
+' @param p_text - The zero-ended line
+
+    debug(zstr_(p_text))
+
+
+PRI sayD(p_head, value, p_tail)
+' Print "<head><value><tail>", the value in signed decimal with no separators.
+'
+' @param p_head - Text before the value
+' @param value - The value
+' @param p_tail - Text after it, or 0 for none
+
+    ln(p_head)
+    addD(value)
+    addT(p_tail)
+    emit()
+
+
+PRI sayU(p_head, value, p_tail)
+' Print "<head><value><tail>", the value in unsigned decimal with no separators.
+'
+' @param p_head - Text before the value
+' @param value - The value
+' @param p_tail - Text after it, or 0 for none
+
+    ln(p_head)
+    addU(value)
+    addT(p_tail)
+    emit()
+
+
+PRI ln(p_text)
+' Start a new line in lineBuf with p_text.
+'
+' @param p_text - The line's first text, or 0 for none
+
+    linePos := 0
+    addT(p_text)
+
+
+PRI emit()
+' End the line in lineBuf and print it whole.
+
+    BYTE[@lineBuf][linePos] := 0
+    debug(zstr_(@lineBuf))
+
+
+PRI addC(ch)
+' Append one character to the line; past LINE_MAX - 1 characters the rest are dropped.
+'
+' @param ch - The character
+
+    if linePos < LINE_MAX - 1
+        BYTE[@lineBuf][linePos++] := ch
+
+
+PRI addT(p_text) | ch
+' Append a zero-ended text to the line.
+'
+' @param p_text - The text, or 0 for none
+' @local ch - The character being copied
+
+    if p_text == 0
+        return
+    repeat
+        ch := BYTE[p_text++]
+        if ch == 0
+            quit
+        addC(ch)
+
+
+PRI addU(value) | count, idx, digits[3]
+' Append an unsigned 32-bit number in decimal, with no separators.
+'
+' @param value - The number, unsigned
+' @local count - Digits produced, least significant first
+' @local idx - Digit being copied out
+' @local digits - The digits, one byte each (a 32-bit value has at most 10)
+
+    count := 0
+    repeat
+        digits.BYTE[count++] := "0" + value +// 10
+        value := value +/ 10
+        if value == 0
+            quit
+    repeat idx from count - 1 to 0
+        addC(digits.BYTE[idx])
+
+
+PRI addD(value)
+' Append a signed 32-bit number in decimal, with no separators.
+'
+' @param value - The number, signed
+
+    if value < 0
+        addC("-")
+        addU(-value)                            ' $8000_0000 stays itself and prints unsigned as 2147483648
+    else
+        addU(value)
+
+
+PRI addH(value, nDigits) | idx, nibble
+' Append "$" and the low nDigits hexadecimal digits of value, upper case.
+'
+' @param value - The value
+' @param nDigits - How many digits, 1 to 8
+' @local idx - The digit being written, most significant first
+' @local nibble - Its four bits
+
+    addC("$")
+    repeat idx from nDigits - 1 to 0
+        nibble := (value >> (idx * 4)) & $0F
+        addC((nibble < 10) ? "0" + nibble : "A" + nibble - 10)
+
+
+PRI addHexBytes(p_bytes, count) | idx, nibble
+' Append bytes as upper-case hexadecimal, two digits per byte, in order, with no separators.
+'
+' @param p_bytes - The bytes
+' @param count - How many bytes
+' @local idx - Byte being copied
+' @local nibble - Half a byte
+
+    repeat idx from 0 to count - 1
+        nibble := BYTE[p_bytes][idx] >> 4
+        addC((nibble < 10) ? "0" + nibble : "A" + nibble - 10)
+        nibble := BYTE[p_bytes][idx] & $0F
+        addC((nibble < 10) ? "0" + nibble : "A" + nibble - 10)

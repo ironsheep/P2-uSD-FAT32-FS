@@ -9,7 +9,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... OCT 2026
-''   Updated.... 12 NOV 2026
+''   Updated.... 21 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -37,7 +37,9 @@
 ''   Bits 2, 3, 5 and 6 are P58, P59, P61 and P62 -- the bus pins and the debug transmitter --
 ''   and are masked out of the record. The capture cog owns P56, P57 and P63 alone: it sets
 ''   them up before it waits for the trigger and returns them to the default when it finishes.
-''   It drives none of them (DIR stays low) and touches no bus pin.
+''   A cog that waitDone() stops before it finishes cannot do that, so waitDone() returns the
+''   three to the default itself after the stop. It drives none of them (DIR stays low) and
+''   touches no bus pin.
 ''
 ''   Landed-pad layout (window P48..P55) is selected by a build that exports MON_LANDED_PADS.
 ''   The pads P50..P53 are wired to the bus pins; P48, P49, P54 and P55 are masked. The
@@ -48,17 +50,28 @@
 ''   arm(pBuf, nSamples, pEvents, pCtl)   prepare the control block and launch the cog
 ''   launch(pBuf, nSamples, pEvents, pCtl) launch only (the reducer self-test path)
 ''   trigger()                            release the cog's trigger poll
-''   waitDone(msLimit)                    wait for completion, then reclaim the cog
+''   waitDone(msLimit)                    wait for the cog to finish, then reclaim it
 ''   launched()                           TRUE while a launch has not been reclaimed
 ''   stackIntact(), stackUsed()           the cog's stack guard and high-water mark
 ''   modeFor(pinBase)                     the streamer mode word for a window base
 ''   freeze()                             BUS_RECORDER only: end the recording (THE RECORDER)
+''
+''   trigger(), waitDone() and freeze() act only on a launch that has not been reclaimed
+''   (launched()): before the first launch, after a refused one and after waitDone(), each
+''   returns FALSE and touches no memory, because the control block they would address is the
+''   caller's and belongs to no capture then. stackIntact() and stackUsed() answer FALSE and -1
+''   until a launch has laid the stack's sentinels.
 ''
 ''   The caller owns the memory the cog writes, so an idle object costs a suite none of it:
 ''
 ''       pBuf     BYTE   at least nSamples bytes, plus a guard zone after it if wanted
 ''       pEvents  LONG   EVENT_MAX longs
 ''       pCtl     LONG   CTL_LONGS longs; the CTL_* indices are this object's constants
+''
+''   In a BUS_RECORDER build the same four are the recorder's: pBuf the ring, nSamples its length
+''   in bytes (a multiple of 64, at least 192, at most 16_383 blocks of 64), pEvents the segment
+''   table (REC_SEG_MAX * REC_SEG_LONGS longs) and pCtl the control block (CTL_LONGS, 16 longs);
+''   the REC_* constants are the one layout a caller passes.
 ''
 ''   The caller reads the result through pCtl: CTL_DONE, CTL_STAGE (STAGE_*), CTL_T0/CTL_T1
 ''   (GETCT stamps), CTL_ENDPTR (bytes written), CTL_EVENTS (events reduced).
@@ -107,6 +120,12 @@
 ''   offset, folded with one CMPSUB, and the saturating sample count. At the close both
 ''   offsets are reduced modulo the ring length with QDIV before they become addresses, so a
 ''   published pointer lies inside the ring whatever the readings were.
+''
+''   What this paragraph says of GETPTR on a WRITE FIFO is this object's premise, not
+''   documentation: P2KB describes GETPTR for the read stream only (the next unread byte). The
+''   published pointers stay inside the ring whatever GETPTR returns, by the QDIV above; what
+''   rests on the premise is that each difference is the bytes written, which CTL_STOPLEN and
+''   every segment's extent depend on, and REC_MARGIN's comparison with the FIFO's depth.
 ''
 ''   Where the next segment opens. Its offset is the last activity's offset plus REC_MARGIN,
 ''   rounded up to 64, less one ring length if it reaches the ring length. For an offset below
@@ -297,8 +316,11 @@ CON ' ---- Streamer capture configuration ----
     STACK_GUARD_LONGS = 4                       ' sentinels after it (16 bytes)
     CAP_STACK_FILL    = $CCCC_CCCC              ' longwise $CC, for the watermark
 
-    ' The clock the init-clock trigger's time constants are derived from. A declaration may
-    ' override it to the top-level _CLKFREQ, which a child object cannot read.
+    ' The clock the init-clock trigger's and the recorder's time constants are derived from. A
+    ' declaration may override it to the top-level _CLKFREQ, which a child object cannot read.
+    ' Each such constant is a count of sysclks, so the time it is commented with holds at
+    ' MON_CLKFREQ and scales with the real sysclk elsewhere: a suite that declares the object
+    ' with no override (the DECLARATION RULE) and runs at 200 MHz waits 320 / 200 times as long.
     MON_CLKFREQ    = 320_000_000
 
     ' How many CS falls to let pass before arming. 1 = the first fall.
@@ -339,10 +361,15 @@ CON ' ---- Streamer capture configuration ----
     ARM_DELAY      = 0
 #endif
 
-    ' The bounded wait for the arming CS fall, in passes of the poll loop. The init after a stall
-    ' reaches its first CMD0 only after the power-on delay, the recovery flush and a CMD12 whose
-    ' R1 a card that answers nothing keeps the driver waiting for up to a second, so the wait is
-    ' four times the usual.
+    ' The bounded wait for the arming CS fall, in passes of the poll loop. A pass costs at least
+    ' 14 sysclks (TESTP 2; a JMP skipped 2, MOV 2 and JMP 4 with CS high, or a JMP taken 4 and
+    ' TJNZ taken 4 with CS already low; the closing DJNZ taken 4), and 18 on a fall that is not
+    ' the Nth. CS_WAIT_SPIN passes are therefore at least 1.4e9 sysclks: 4.4 s at 320 MHz, 7 s
+    ' at 200 MHz, and a caller's waitDone() limit must exceed that for STAGE_NO_CS to be read
+    ' instead of a timeout. The init after a stall reaches its first CMD0 only after the
+    ' power-on delay, the recovery flush and a CMD12 whose R1 a card that answers nothing keeps
+    ' the driver waiting for up to a second, so the wait is four times the usual: at least 17.5 s
+    ' at 320 MHz.
 #ifdef INIT_AFTER_STALL
     CS_WAIT_SPIN   = 400_000_000
 #else
@@ -407,18 +434,26 @@ CON ' ---- Control block, shared with the capture cog ----
 
     ' ARM_AT_BUSY_RELEASE tells the busy hold (MISO held low) from an ordinary run of zero bits.
     ' The longest non-busy low run is an R1 of $00, eight bits, 112 sysclks at hp 7; the shortest
-    ' busy hold is hundreds of microseconds. BUSY_LOW_POLLS counts poll iterations (TESTP plus
-    ' DJNZ, about 4 sysclks each) and sits an order of magnitude from either side.
+    ' busy hold is hundreds of microseconds. BUSY_LOW_POLLS counts the polls of a low MISO, 8
+    ' sysclks each (TESTP 2, the skipped JMP 2, DJNZ taken 4), so a run of 1_024 is 8_192
+    ' sysclks: 73 times that longest low run at any clock (both are sysclk counts), and 25.6 us
+    ' at 320 MHz, about an eighth of a 200 us busy hold (41 us, about a fifth, at 200 MHz).
+    '
+    ' BUSY_ARM_SPIN bounds both waits, in passes. The search counts only the polls that find MISO
+    ' high, 14 sysclks each (the MOV of a ## constant 4, TESTP 2, JMP taken 4, DJNZ taken 4): at
+    ' least 4.4 s at 320 MHz with MISO idle high, and a low run shorter than BUSY_LOW_POLLS adds
+    ' its 8 sysclks a poll without counting against the bound. The hold then waits at most
+    ' BUSY_ARM_SPIN polls of 8 sysclks for the release: 2.5 s at 320 MHz.
     BUSY_LOW_POLLS  = 1_024                     ' consecutive MISO-low polls that mean "busy"
-    BUSY_ARM_SPIN   = 100_000_000               ' bounded overall wait, ~0.65 s at 320 MHz
+    BUSY_ARM_SPIN   = 100_000_000               ' each wait's bound, in passes (above)
 
     ' ARM_AT_INIT_CLOCKS arms on SCK activity while CS is high, anchored on the recovery flush
     ' that precedes the dummy clocks (see captureCog). The quiet threshold sits between the
     ' flush's 10 us gap and the shorter of the two settle times the driver can be built with
     ' (100 us, or 400 ms under SD_INIT_SETTLE_PROBE).
     INIT_FLUSH_RISES   = 64                     ' rises that make a burst; a MOV immediate, so <= 511
-    INIT_QUIET_SYSCLKS = MON_CLKFREQ / 25_000   ' 40 us
-    INIT_ARM_SPAN      = MON_CLKFREQ * 3        ' bounded overall wait, 3 s
+    INIT_QUIET_SYSCLKS = MON_CLKFREQ / 25_000   ' 40 us at MON_CLKFREQ (64 us at a 200 MHz sysclk, 37.6 us at 340 MHz)
+    INIT_ARM_SPAN      = MON_CLKFREQ * 3        ' bounded overall wait, 3 s at MON_CLKFREQ
 
 #ifdef BUS_RECORDER
 CON ' ---- The recorder (BUS_RECORDER): rate, segmenting, and where it lives in hub ----
@@ -431,7 +466,7 @@ CON ' ---- The recorder (BUS_RECORDER): rate, segmenting, and where it lives in 
     ' ahead of the write position (THE RECORDER above). It also bounds the bytes between two
     ' GETPTR readings, which one CMPSUB folds into the ring only while REC_QUIET_CLKS / 2 is
     ' below REC_RING_BYTES: true for any MON_CLKFREQ under 980 MHz.
-    REC_QUIET_CLKS   = MON_CLKFREQ / 2_000      ' 500 us
+    REC_QUIET_CLKS   = MON_CLKFREQ / 2_000      ' 500 us at MON_CLKFREQ (800 us at a 200 MHz sysclk, 471 us at 340 MHz)
     REC_MARGIN       = 128                      ' bytes of idle kept after a segment's last edge,
                                                 '  more than the FIFO's 19 longs, so a FIFO pointer
                                                 '  that trails the streamer still lands inside it
@@ -466,7 +501,8 @@ DAT ' ---- launch record ----
     capStack      LONG  0[CAP_STACK_LONGS]
     capStackGuard LONG  CAP_STACK_FILL[STACK_GUARD_LONGS]
     capCog        LONG  0                       ' launched cog id + 1, or 0
-    ctlAddr       LONG  0                       ' the control block of the last launch
+    ctlAddr       LONG  0                       ' the control block of the launch not yet reclaimed, or 0
+    capFilled     LONG  0                       ' 1 once a launch has laid the stack's sentinels
 
     msgFatalBase   BYTE "  *** FATAL: capture base", 0
     msgNotMultipleOf BYTE "is not a multiple of", 0
@@ -485,19 +521,24 @@ DAT ' ---- launch record ----
     ' are one size, and everything after it sits at one address in either. Edit anything in a
     ' section of this file that only one of the two builds assembles and re-size it from the
     ' build maps of both.
-    oneShotPad     BYTE 0[63]
+    oneShotPad     BYTE 0[97]
 #endif
 
 
 PUB arm(pBuf, nSamples, pEvents, pCtl) : ok
-'' Prepare the control block, launch the capture cog on CAPTURE_COG and wait for it to reach
-'' its trigger poll. Refuses, and starts nothing, when the cog is occupied, the window base is
-'' not a multiple of 8, or nSamples is below 1.
+'' Prepare the control block, launch the capture cog on CAPTURE_COG, then wait a fixed 2 ms, by
+'' which the new cog has set its lanes up and reached its trigger poll; nothing observes that it
+'' has. The wait is not what makes the trigger safe: the trigger flag is a level the cog reads
+'' whenever it reaches the poll. Refuses, and starts nothing, when the cog is occupied, the
+'' window base is not a multiple of 8, or nSamples is not a length the build takes: below 1 for
+'' the one-shot; for the recorder (BUS_RECORDER) not a multiple of 64, below 192, or above
+'' 16_383 blocks of 64.
 ''
-'' @param pBuf - capture buffer, at least nSamples bytes
-'' @param nSamples - samples to take
-'' @param pEvents - EVENT_MAX longs for the reduced stream
-'' @param pCtl - CTL_LONGS longs, cleared here
+'' @param pBuf - capture buffer, at least nSamples bytes (BUS_RECORDER: the ring, REC_RING)
+'' @param nSamples - samples to take (BUS_RECORDER: the ring's length in bytes, REC_RING_BYTES)
+'' @param pEvents - EVENT_MAX longs for the reduced stream (BUS_RECORDER: the segment table of
+''                  REC_SEG_MAX * REC_SEG_LONGS longs, REC_SEGS)
+'' @param pCtl - CTL_LONGS longs, cleared here (BUS_RECORDER: 16 longs, REC_CTL)
 '' @returns ok - TRUE if the cog was started; FALSE if it was refused
 
     ' Only the longs that are not zero are assigned after the clear. T0 and T1 are -1, not 0,
@@ -512,13 +553,13 @@ PUB arm(pBuf, nSamples, pEvents, pCtl) : ok
               udec_(CAP_GROUP_SPAN), ".", zstr_(@msgBaseLivesIn))
         debug(zstr_(@msgBaseAligned))
         return FALSE
-    if nSamples < 1
+    if lengthRefused(nSamples)
         debug(zstr_(@msgFatalCount), " ", udec_(nSamples), ".", zstr_(@msgRefusingToArm))
         return FALSE
 
     if not launch(pBuf, nSamples, pEvents, pCtl)
         return FALSE
-    waitms(2)                                   '  let it reach the trigger poll
+    waitms(2)                                   '  a fixed wait, observed by nothing (see above)
     ok := TRUE
 
 
@@ -544,21 +585,29 @@ PUB launch(pBuf, nSamples, pEvents, pCtl) : ok
 '' @returns ok - TRUE if the cog was started; FALSE (and launched() FALSE) if it was refused
 
     capCog := 0
+    ctlAddr := 0                                '  a refused launch leaves no control block to address
     if COGCHK(CAPTURE_COG)
         debug(zstr_(@msgCogRefusedHead), "(", udec_(CAPTURE_COG), ")", zstr_(@msgReadsRunning))
         debug(zstr_(@msgCogBusy))
         return FALSE
     fillCapStack()
-    ctlAddr := pCtl
     capCog := COGSPIN(CAPTURE_COG, captureCog(pBuf, nSamples, pEvents, pCtl), @capStack) + 1
     ok := capCog <> 0
+    if ok
+        ctlAddr := pCtl
 
 
-PUB trigger()
+PUB trigger() : ok
 '' Release the cog's trigger poll. Call it immediately before the traffic to be captured, so the
 '' window opens as close to it as possible.
+''
+'' @returns ok - TRUE when the flag was set; FALSE, and nothing written, when no launch is
+''               outstanding (launched() FALSE)
 
+    if capCog == 0 OR ctlAddr == 0
+        return FALSE
     long[ctlAddr][CTL_TRIGGER] := 1
+    ok := TRUE
 
 
 PUB launched() : yes
@@ -568,11 +617,18 @@ PUB launched() : yes
 
 
 PUB waitDone(msLimit) : ok | deadline
-'' Wait for the capture cog to report completion, then reclaim the cog.
+'' Wait for the capture cog to set CTL_DONE, then reclaim the cog. CTL_DONE means the cog
+'' FINISHED, not that it captured a window: it is also set on the STAGE_NO_CS, STAGE_NO_BUSY and
+'' STAGE_NO_INIT_CLK paths, so the caller reads CTL_STAGE for what it did. A cog that has not
+'' finished by the limit is stopped where it is, and its lanes (P56, P57, P63 in the neighbour
+'' layout), which it would have returned to the default as its last act, are returned here.
 ''
 '' @param msLimit - longest wait, in milliseconds
-'' @returns ok - TRUE if the cog reported completion inside msLimit
+'' @returns ok - TRUE if the cog set CTL_DONE inside msLimit; FALSE when it did not, and at once,
+''               with nothing read, when no launch is outstanding (launched() FALSE)
 
+    if capCog == 0 OR ctlAddr == 0
+        return FALSE
     deadline := GETMS() + msLimit
     ok := FALSE
     repeat
@@ -581,9 +637,15 @@ PUB waitDone(msLimit) : ok | deadline
             quit
         if GETMS() - deadline > 0
             quit
-    if capCog > 0
-        cogstop(capCog - 1)
-        capCog := 0
+    cogstop(capCog - 1)
+    capCog := 0
+    ctlAddr := 0
+#ifdef NEIGHBOUR_56
+    ifnot ok
+        wrpin(MON_MOSI_PIN, 0)                  '  the cog was stopped before its own WRPIN #0
+        wrpin(MON_MISO_PIN, 0)
+        wrpin(MON_SCK_PIN, 0)
+#endif
 
 
 PUB modeFor(pinBase) : mode
@@ -605,10 +667,14 @@ PUB modeFor(pinBase) : mode
 PUB stackIntact() : ok | idx
 '' Every sentinel past the capture cog's stack still CAP_STACK_FILL.
 '' This asks whether the cog stayed inside its stack. It says nothing about the streamer's
-'' buffer, which the caller guards.
+'' buffer, which the caller guards. The cog's body is one inline PASM block, so what the stack
+'' holds is the Spin2 entry frame of captureCog() and its locals, and that is all this checks.
 ''
-'' @returns ok - TRUE if no sentinel past the stack has been disturbed
+'' @returns ok - TRUE if no sentinel past the stack has been disturbed; FALSE before any launch
+''               has laid the sentinels, when there is no cog's stack to judge
 
+    if capFilled == 0
+        return FALSE
     ok := TRUE
     repeat idx from 0 to STACK_GUARD_LONGS - 1
         if capStackGuard[idx] <> CAP_STACK_FILL
@@ -623,8 +689,11 @@ PUB stackUsed() : used | idx
 '' is no longer CAP_STACK_FILL is the deepest the cog reached. It reads low only if the cog
 '' wrote CAP_STACK_FILL as data, which it does not compute.
 ''
-'' @returns used - longs touched, 0..CAP_STACK_LONGS
+'' @returns used - longs touched, 0..CAP_STACK_LONGS; -1 before any launch has laid the
+''                 sentinels, when there is no cog's stack to measure
 
+    if capFilled == 0
+        return -1
     used := 0
     repeat idx from CAP_STACK_LONGS - 1 to 0
         if capStack[idx] <> CAP_STACK_FILL
@@ -633,12 +702,39 @@ PUB stackUsed() : used | idx
 
 #ifdef BUS_RECORDER
 
-PUB freeze()
+PUB freeze() : ok
 '' End a recording. The cog closes the open segment, if any, flushes the FIFO to hub, releases
 '' the lanes and sets CTL_DONE; waitDone() then reclaims the cog. Call it before reading the
 '' ring, the table or the control block.
+''
+'' @returns ok - TRUE when the flag was set; FALSE, and nothing written, when no launch is
+''               outstanding (launched() FALSE)
 
+    if capCog == 0 OR ctlAddr == 0
+        return FALSE
     long[ctlAddr][CTL_FREEZE] := 1
+    ok := TRUE
+
+
+PRI lengthRefused(nBytes) : bBad
+' The recorder's ring: a multiple of 64 (WRFAST and FBLOCK work in 64-byte blocks), at least
+' 192 (THE RECORDER, where the next segment opens) and at most 16_383 blocks (the 14-bit block
+' count, in which 0 means 16_384).
+'
+' @param nBytes - The ring's length in bytes
+' @returns bBad - TRUE when the recorder cannot run on it
+
+    bBad := nBytes < 192 OR (nBytes & 63) <> 0 OR (nBytes >> 6) > 16_383
+#else
+
+
+PRI lengthRefused(nSamples) : bBad
+' The one-shot's sample count: at least 1.
+'
+' @param nSamples - Samples to take
+' @returns bBad - TRUE when there is nothing to take
+
+    bBad := nSamples < 1
 #endif
 
 
@@ -650,6 +746,7 @@ PRI fillCapStack() | idx
         capStack[idx] := CAP_STACK_FILL
     repeat idx from 0 to STACK_GUARD_LONGS - 1
         capStackGuard[idx] := CAP_STACK_FILL
+    capFilled := 1
 
 
 #ifdef BUS_RECORDER
@@ -978,7 +1075,7 @@ PRI captureCog(pBuf, nSamples, pEvents, pCtl) | mode, chunkCnt, remaining, tmp, 
               '  transaction.
               MOV       csIdx, #CS_ARM_NTH
               MOV       prevState, #1
-              MOV       csWait, ##CS_WAIT_SPIN  '  bounded spin, ~0.65 s at 320 MHz
+              MOV       csWait, ##CS_WAIT_SPIN  '  bounded spin, at least 4.4 s at 320 MHz (CS_WAIT_SPIN)
 .cswait       TESTP     #LANE_CS_PIN             wc  '  C = pin level; CS is active LOW
       if_nc   JMP       #.cslow
               MOV       prevState, #0           '  CS high: re-arm the fall detector

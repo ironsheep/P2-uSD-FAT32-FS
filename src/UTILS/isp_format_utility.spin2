@@ -30,7 +30,21 @@
        pin set is refused with E_BAD_PIN_CONFIG; stop() the driver first to move to other pins.
      - The utility declares the driver's own object, so a program that also uses the driver
        shares one worker with it (see the driver's start()).
-     - The utility does not check which card is seated. It formats whatever card answers.
+     - The TOP-LEVEL program defines SD_INCLUDE_RAW and SD_INCLUDE_HEALTH. The driver image a
+       program shares is built with the top-level file's feature set only; the defines in this
+       object do not reach it, and without those two the program does not compile. Defining
+       SD_INCLUDE_REGISTERS as well makes the format read the card's CID and print it as a
+       REG-CID line before the first write (SD_format_card does).
+     - The utility does not check which card is seated. It formats whatever card answers. The
+       one exception is a bench build, below.
+
+   BENCH BUILD (-D FORMAT_EXPECT_CID). A build that defines FORMAT_EXPECT_CID, together with
+   the serial number of the one card it may format as eight FORMAT_PSN_<position>_<hex digit>
+   symbols, refuses before its first write when the card's CID could not be read, when the
+   card is the never-format card $0000_0E2F or a misread of it, or when the card's serial
+   number is not the one the build was given. It needs SD_INCLUDE_REGISTERS, and it is for the
+   project's own test runners; a user's build never defines it. The rule and the line it
+   prints are at cardRefusal().
 }
 
 CON
@@ -129,12 +143,14 @@ CON
     REFUSE_TOO_FEW_CLUSTERS = 3           ' fewer clusters than a FAT32 volume needs
     REFUSE_TOO_MANY_CLUSTERS = 4          ' more clusters than FAT32 can number
 
-    ' Volume label (11 chars, space padded) - "P2-XFER    "
+    ' The default volume label "P2-XFER    " (11 characters, space padded): its first eight
+    ' bytes as two longs; setDefaultLabel() writes the three trailing spaces bytewise
     DEFAULT_LABEL_0     = $58_2D_32_50    ' "P2-X" (little endian: P, 2, -, X)
     DEFAULT_LABEL_1     = $20_52_45_46    ' "FER " (little endian: F, E, R, space)
-    DEFAULT_LABEL_2     = $00_20_20_20    ' "   " + null (spaces to pad to 11)
 
-' Enable full driver features for this utility
+' The driver features this object calls. These defines reach this object's own build only, not
+' the driver image a program shares, which takes the top-level program's set: the top-level
+' program must define SD_INCLUDE_RAW and SD_INCLUDE_HEALTH itself (see PRECONDITIONS).
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_RAW
 #define SD_INCLUDE_HEALTH
@@ -153,10 +169,13 @@ CON
     FMT_GUARD_LONGS   = 4
     FMT_GUARD_BYTE    = $CC
 
-    ' The longest diagnostic line sayFmt1() to sayFmt4() build, in bytes with its end mark (a
-    ' multiple of 4), and the room kept below it for the longest number
-    FMT_LINE_MAX      = 160
-    FMT_LINE_SLACK    = 20
+    ' The buffer sayFmt1() to sayFmt4() build a line in, in bytes with its end mark: one output
+    ' FIFO slot, so a line of the format cog reaches the FIFO's reader whole (a slot holds
+    ' fifo.SLOT_SIZE - 1 characters). FMT_FIELD_MAX is the most characters one field writes
+    ' after the last length check, a signed decimal "-2_147_483_648": the text stops that far
+    ' short of the end, so a cut line still has room for its tilde.
+    FMT_LINE_MAX      = fifo.SLOT_SIZE
+    FMT_FIELD_MAX     = 14
 
     ' How long the format cog waits for the reader to take a line from a full output FIFO. A
     ' reader that takes none in this time fails the format. The limit is measured in system clocks
@@ -230,6 +249,315 @@ CON
 #endif
 #ifdef FORMAT_SPC_128
 #error "FORMAT_SPC_128 is not a cluster size: use FORMAT_SPC_1, 2, 4, 8, 16, 32 or 64"
+#endif
+
+' The bench build's refusal (FORMAT_EXPECT_CID, see cardRefusal()). The serial number of the
+' one card the build may format arrives as eight symbols FORMAT_PSN_<position>_<hex digit>,
+' position 0 the most significant digit as the serial number is written ($0000_0F14 is
+' FORMAT_PSN_0_0 ... FORMAT_PSN_4_0, FORMAT_PSN_5_F, FORMAT_PSN_6_1, FORMAT_PSN_7_4): a
+' command-line symbol carries no value, so each digit is a symbol of its own. A position with
+' no symbol stops the build.
+#ifdef FORMAT_EXPECT_CID
+#ifndef SD_INCLUDE_REGISTERS
+#error "FORMAT_EXPECT_CID needs SD_INCLUDE_REGISTERS in the top-level program: the refusal reads the card's CID"
+#endif
+#ifdef FORMAT_PSN_0_0
+    EXPECT_PSN_D0 = $0
+#elseifdef FORMAT_PSN_0_1
+    EXPECT_PSN_D0 = $1
+#elseifdef FORMAT_PSN_0_2
+    EXPECT_PSN_D0 = $2
+#elseifdef FORMAT_PSN_0_3
+    EXPECT_PSN_D0 = $3
+#elseifdef FORMAT_PSN_0_4
+    EXPECT_PSN_D0 = $4
+#elseifdef FORMAT_PSN_0_5
+    EXPECT_PSN_D0 = $5
+#elseifdef FORMAT_PSN_0_6
+    EXPECT_PSN_D0 = $6
+#elseifdef FORMAT_PSN_0_7
+    EXPECT_PSN_D0 = $7
+#elseifdef FORMAT_PSN_0_8
+    EXPECT_PSN_D0 = $8
+#elseifdef FORMAT_PSN_0_9
+    EXPECT_PSN_D0 = $9
+#elseifdef FORMAT_PSN_0_A
+    EXPECT_PSN_D0 = $A
+#elseifdef FORMAT_PSN_0_B
+    EXPECT_PSN_D0 = $B
+#elseifdef FORMAT_PSN_0_C
+    EXPECT_PSN_D0 = $C
+#elseifdef FORMAT_PSN_0_D
+    EXPECT_PSN_D0 = $D
+#elseifdef FORMAT_PSN_0_E
+    EXPECT_PSN_D0 = $E
+#elseifdef FORMAT_PSN_0_F
+    EXPECT_PSN_D0 = $F
+#else
+#error "FORMAT_EXPECT_CID: no FORMAT_PSN_0_<hex digit> symbol gives the serial number's digit 0"
+#endif
+#ifdef FORMAT_PSN_1_0
+    EXPECT_PSN_D1 = $0
+#elseifdef FORMAT_PSN_1_1
+    EXPECT_PSN_D1 = $1
+#elseifdef FORMAT_PSN_1_2
+    EXPECT_PSN_D1 = $2
+#elseifdef FORMAT_PSN_1_3
+    EXPECT_PSN_D1 = $3
+#elseifdef FORMAT_PSN_1_4
+    EXPECT_PSN_D1 = $4
+#elseifdef FORMAT_PSN_1_5
+    EXPECT_PSN_D1 = $5
+#elseifdef FORMAT_PSN_1_6
+    EXPECT_PSN_D1 = $6
+#elseifdef FORMAT_PSN_1_7
+    EXPECT_PSN_D1 = $7
+#elseifdef FORMAT_PSN_1_8
+    EXPECT_PSN_D1 = $8
+#elseifdef FORMAT_PSN_1_9
+    EXPECT_PSN_D1 = $9
+#elseifdef FORMAT_PSN_1_A
+    EXPECT_PSN_D1 = $A
+#elseifdef FORMAT_PSN_1_B
+    EXPECT_PSN_D1 = $B
+#elseifdef FORMAT_PSN_1_C
+    EXPECT_PSN_D1 = $C
+#elseifdef FORMAT_PSN_1_D
+    EXPECT_PSN_D1 = $D
+#elseifdef FORMAT_PSN_1_E
+    EXPECT_PSN_D1 = $E
+#elseifdef FORMAT_PSN_1_F
+    EXPECT_PSN_D1 = $F
+#else
+#error "FORMAT_EXPECT_CID: no FORMAT_PSN_1_<hex digit> symbol gives the serial number's digit 1"
+#endif
+#ifdef FORMAT_PSN_2_0
+    EXPECT_PSN_D2 = $0
+#elseifdef FORMAT_PSN_2_1
+    EXPECT_PSN_D2 = $1
+#elseifdef FORMAT_PSN_2_2
+    EXPECT_PSN_D2 = $2
+#elseifdef FORMAT_PSN_2_3
+    EXPECT_PSN_D2 = $3
+#elseifdef FORMAT_PSN_2_4
+    EXPECT_PSN_D2 = $4
+#elseifdef FORMAT_PSN_2_5
+    EXPECT_PSN_D2 = $5
+#elseifdef FORMAT_PSN_2_6
+    EXPECT_PSN_D2 = $6
+#elseifdef FORMAT_PSN_2_7
+    EXPECT_PSN_D2 = $7
+#elseifdef FORMAT_PSN_2_8
+    EXPECT_PSN_D2 = $8
+#elseifdef FORMAT_PSN_2_9
+    EXPECT_PSN_D2 = $9
+#elseifdef FORMAT_PSN_2_A
+    EXPECT_PSN_D2 = $A
+#elseifdef FORMAT_PSN_2_B
+    EXPECT_PSN_D2 = $B
+#elseifdef FORMAT_PSN_2_C
+    EXPECT_PSN_D2 = $C
+#elseifdef FORMAT_PSN_2_D
+    EXPECT_PSN_D2 = $D
+#elseifdef FORMAT_PSN_2_E
+    EXPECT_PSN_D2 = $E
+#elseifdef FORMAT_PSN_2_F
+    EXPECT_PSN_D2 = $F
+#else
+#error "FORMAT_EXPECT_CID: no FORMAT_PSN_2_<hex digit> symbol gives the serial number's digit 2"
+#endif
+#ifdef FORMAT_PSN_3_0
+    EXPECT_PSN_D3 = $0
+#elseifdef FORMAT_PSN_3_1
+    EXPECT_PSN_D3 = $1
+#elseifdef FORMAT_PSN_3_2
+    EXPECT_PSN_D3 = $2
+#elseifdef FORMAT_PSN_3_3
+    EXPECT_PSN_D3 = $3
+#elseifdef FORMAT_PSN_3_4
+    EXPECT_PSN_D3 = $4
+#elseifdef FORMAT_PSN_3_5
+    EXPECT_PSN_D3 = $5
+#elseifdef FORMAT_PSN_3_6
+    EXPECT_PSN_D3 = $6
+#elseifdef FORMAT_PSN_3_7
+    EXPECT_PSN_D3 = $7
+#elseifdef FORMAT_PSN_3_8
+    EXPECT_PSN_D3 = $8
+#elseifdef FORMAT_PSN_3_9
+    EXPECT_PSN_D3 = $9
+#elseifdef FORMAT_PSN_3_A
+    EXPECT_PSN_D3 = $A
+#elseifdef FORMAT_PSN_3_B
+    EXPECT_PSN_D3 = $B
+#elseifdef FORMAT_PSN_3_C
+    EXPECT_PSN_D3 = $C
+#elseifdef FORMAT_PSN_3_D
+    EXPECT_PSN_D3 = $D
+#elseifdef FORMAT_PSN_3_E
+    EXPECT_PSN_D3 = $E
+#elseifdef FORMAT_PSN_3_F
+    EXPECT_PSN_D3 = $F
+#else
+#error "FORMAT_EXPECT_CID: no FORMAT_PSN_3_<hex digit> symbol gives the serial number's digit 3"
+#endif
+#ifdef FORMAT_PSN_4_0
+    EXPECT_PSN_D4 = $0
+#elseifdef FORMAT_PSN_4_1
+    EXPECT_PSN_D4 = $1
+#elseifdef FORMAT_PSN_4_2
+    EXPECT_PSN_D4 = $2
+#elseifdef FORMAT_PSN_4_3
+    EXPECT_PSN_D4 = $3
+#elseifdef FORMAT_PSN_4_4
+    EXPECT_PSN_D4 = $4
+#elseifdef FORMAT_PSN_4_5
+    EXPECT_PSN_D4 = $5
+#elseifdef FORMAT_PSN_4_6
+    EXPECT_PSN_D4 = $6
+#elseifdef FORMAT_PSN_4_7
+    EXPECT_PSN_D4 = $7
+#elseifdef FORMAT_PSN_4_8
+    EXPECT_PSN_D4 = $8
+#elseifdef FORMAT_PSN_4_9
+    EXPECT_PSN_D4 = $9
+#elseifdef FORMAT_PSN_4_A
+    EXPECT_PSN_D4 = $A
+#elseifdef FORMAT_PSN_4_B
+    EXPECT_PSN_D4 = $B
+#elseifdef FORMAT_PSN_4_C
+    EXPECT_PSN_D4 = $C
+#elseifdef FORMAT_PSN_4_D
+    EXPECT_PSN_D4 = $D
+#elseifdef FORMAT_PSN_4_E
+    EXPECT_PSN_D4 = $E
+#elseifdef FORMAT_PSN_4_F
+    EXPECT_PSN_D4 = $F
+#else
+#error "FORMAT_EXPECT_CID: no FORMAT_PSN_4_<hex digit> symbol gives the serial number's digit 4"
+#endif
+#ifdef FORMAT_PSN_5_0
+    EXPECT_PSN_D5 = $0
+#elseifdef FORMAT_PSN_5_1
+    EXPECT_PSN_D5 = $1
+#elseifdef FORMAT_PSN_5_2
+    EXPECT_PSN_D5 = $2
+#elseifdef FORMAT_PSN_5_3
+    EXPECT_PSN_D5 = $3
+#elseifdef FORMAT_PSN_5_4
+    EXPECT_PSN_D5 = $4
+#elseifdef FORMAT_PSN_5_5
+    EXPECT_PSN_D5 = $5
+#elseifdef FORMAT_PSN_5_6
+    EXPECT_PSN_D5 = $6
+#elseifdef FORMAT_PSN_5_7
+    EXPECT_PSN_D5 = $7
+#elseifdef FORMAT_PSN_5_8
+    EXPECT_PSN_D5 = $8
+#elseifdef FORMAT_PSN_5_9
+    EXPECT_PSN_D5 = $9
+#elseifdef FORMAT_PSN_5_A
+    EXPECT_PSN_D5 = $A
+#elseifdef FORMAT_PSN_5_B
+    EXPECT_PSN_D5 = $B
+#elseifdef FORMAT_PSN_5_C
+    EXPECT_PSN_D5 = $C
+#elseifdef FORMAT_PSN_5_D
+    EXPECT_PSN_D5 = $D
+#elseifdef FORMAT_PSN_5_E
+    EXPECT_PSN_D5 = $E
+#elseifdef FORMAT_PSN_5_F
+    EXPECT_PSN_D5 = $F
+#else
+#error "FORMAT_EXPECT_CID: no FORMAT_PSN_5_<hex digit> symbol gives the serial number's digit 5"
+#endif
+#ifdef FORMAT_PSN_6_0
+    EXPECT_PSN_D6 = $0
+#elseifdef FORMAT_PSN_6_1
+    EXPECT_PSN_D6 = $1
+#elseifdef FORMAT_PSN_6_2
+    EXPECT_PSN_D6 = $2
+#elseifdef FORMAT_PSN_6_3
+    EXPECT_PSN_D6 = $3
+#elseifdef FORMAT_PSN_6_4
+    EXPECT_PSN_D6 = $4
+#elseifdef FORMAT_PSN_6_5
+    EXPECT_PSN_D6 = $5
+#elseifdef FORMAT_PSN_6_6
+    EXPECT_PSN_D6 = $6
+#elseifdef FORMAT_PSN_6_7
+    EXPECT_PSN_D6 = $7
+#elseifdef FORMAT_PSN_6_8
+    EXPECT_PSN_D6 = $8
+#elseifdef FORMAT_PSN_6_9
+    EXPECT_PSN_D6 = $9
+#elseifdef FORMAT_PSN_6_A
+    EXPECT_PSN_D6 = $A
+#elseifdef FORMAT_PSN_6_B
+    EXPECT_PSN_D6 = $B
+#elseifdef FORMAT_PSN_6_C
+    EXPECT_PSN_D6 = $C
+#elseifdef FORMAT_PSN_6_D
+    EXPECT_PSN_D6 = $D
+#elseifdef FORMAT_PSN_6_E
+    EXPECT_PSN_D6 = $E
+#elseifdef FORMAT_PSN_6_F
+    EXPECT_PSN_D6 = $F
+#else
+#error "FORMAT_EXPECT_CID: no FORMAT_PSN_6_<hex digit> symbol gives the serial number's digit 6"
+#endif
+#ifdef FORMAT_PSN_7_0
+    EXPECT_PSN_D7 = $0
+#elseifdef FORMAT_PSN_7_1
+    EXPECT_PSN_D7 = $1
+#elseifdef FORMAT_PSN_7_2
+    EXPECT_PSN_D7 = $2
+#elseifdef FORMAT_PSN_7_3
+    EXPECT_PSN_D7 = $3
+#elseifdef FORMAT_PSN_7_4
+    EXPECT_PSN_D7 = $4
+#elseifdef FORMAT_PSN_7_5
+    EXPECT_PSN_D7 = $5
+#elseifdef FORMAT_PSN_7_6
+    EXPECT_PSN_D7 = $6
+#elseifdef FORMAT_PSN_7_7
+    EXPECT_PSN_D7 = $7
+#elseifdef FORMAT_PSN_7_8
+    EXPECT_PSN_D7 = $8
+#elseifdef FORMAT_PSN_7_9
+    EXPECT_PSN_D7 = $9
+#elseifdef FORMAT_PSN_7_A
+    EXPECT_PSN_D7 = $A
+#elseifdef FORMAT_PSN_7_B
+    EXPECT_PSN_D7 = $B
+#elseifdef FORMAT_PSN_7_C
+    EXPECT_PSN_D7 = $C
+#elseifdef FORMAT_PSN_7_D
+    EXPECT_PSN_D7 = $D
+#elseifdef FORMAT_PSN_7_E
+    EXPECT_PSN_D7 = $E
+#elseifdef FORMAT_PSN_7_F
+    EXPECT_PSN_D7 = $F
+#else
+#error "FORMAT_EXPECT_CID: no FORMAT_PSN_7_<hex digit> symbol gives the serial number's digit 7"
+#endif
+    EXPECT_PSN = (EXPECT_PSN_D0 << 28) | (EXPECT_PSN_D1 << 24) | (EXPECT_PSN_D2 << 20) | (EXPECT_PSN_D3 << 16) | (EXPECT_PSN_D4 << 12) | (EXPECT_PSN_D5 << 8) | (EXPECT_PSN_D6 << 4) | EXPECT_PSN_D7
+
+    ' The never-format card: its serial number, the CID bytes that hold a serial number, the
+    ' bytes the near-miss distance is counted over (0-14, all but the CRC byte), and the
+    ' distance at or below which a CID is a misread of that card's. The same card and the same
+    ' distance as the card table's never-format row and NEAR_MISS_BITS
+    ' (src/regression-tests/isp_rt_cards.spin2), which the shipped utility cannot declare.
+    NEVER_FORMAT_PSN    = $0000_0E2F
+    CID_PSN_AT          = 9
+    CID_KEY_BYTES       = 15
+    NEAR_MISS_BITS      = 5
+
+    ' cardRefusal()'s answers
+    CARD_PERMITTED      = 0
+    CARD_UNREAD         = 1           ' FORMAT-REFUSED reason=unread
+    CARD_NEVER_FORMAT   = 2           ' FORMAT-REFUSED reason=never-format
+    CARD_WRONG          = 3           ' FORMAT-REFUSED reason=wrong-card
 #endif
 
 OBJ
@@ -373,8 +701,10 @@ PUB format(cs, mosi, miso, sck) : bSuccess
 '' root's cluster. This is why the format is quick, and why old file contents can still be found
 '' on the card by a tool that reads sectors directly.
 ''
-'' VERIFICATION IS PART OF THE RESULT. After step 7 the utility clears its compare buffer and
-'' reads back, testing each read's status and comparing all 512 bytes: the MBR, the boot sector
+'' VERIFICATION IS PART OF THE RESULT. After step 7 the utility reads back, testing each read's
+'' status and comparing all 512 bytes; before each read it fills its compare buffer with the
+'' complement of the expected bytes, so a read that reports success without delivering the
+'' sector fails the comparison. It reads back the MBR, the boot sector
 '' and its backup, FSInfo and its backup, the two third sectors, the first and last sector of
 '' each FAT, and the root directory's first sector. A read that fails or a byte that differs
 '' makes the format FALSE and names the sector. It then clears sector 0 again and says whether
@@ -382,7 +712,7 @@ PUB format(cs, mosi, miso, sck) : bSuccess
 ''
 '' ALLOCATION-UNIT ALIGNMENT: the partition starts on a 4 MB boundary, but the data area starts
 '' after the reserved sectors and both FATs, padded only to a multiple of the cluster size. On
-'' a 128 GB card (122,138,624 sectors, 64 sectors per cluster) it starts at sector 38,080, a
+'' a 64 GB card (122,138,624 sectors, 64 sectors per cluster) it starts at sector 38,080, a
 '' multiple of 64 but not of 8,192 (the 4 MB boundaries are 32,768 and 40,960). The SD Physical Layer specification defines
 '' allocation units of up to 64 MB (4.13.3.1.2), and no allocation unit of the card is read or
 '' honoured, so clusters can straddle the card's allocation-unit boundaries. That can cost
@@ -581,16 +911,28 @@ PUB getResult() : bFormatOk
     bFormatOk := fmt_op_result
 
 
-PUB stopCog() : status
+PUB stopCog() : status | bDone
 '' Stop the format cog and clean up SD driver
 '' Safe to call even if cog already finished. The cog is stopped only while the format has
 '' not finished (isDone() FALSE): a finished format has ended its cog by itself, and the cog
 '' number may since have been given to another cog, which a cogstop() would then halt. A cog
 '' stopped here counts as finished with a FALSE result.
 ''
+'' The done flag is read once and acted on. A format cog that sets it in the few instructions
+'' between that read and the cogstop() is stopped as it returns, which is harmless; its number
+'' could be handed to a cog another cog starts inside those same instructions, and a caller
+'' that starts cogs from a third cog while it calls this must allow for that.
+''
+'' A format cog stopped while it waits on a driver call leaves that call to the driver's
+'' worker, which runs every command to its end; the driver's stop() below is queued behind it.
+'' The card is left as a format stopped part way leaves it (see format(): before the MBR is
+'' written it holds no partition table). Format it again.
+''
 '' @returns status - the driver's stop() status
+'' @local bDone - The done flag, read once
 
-    if fmt_cog_id >= 0 and not fmt_op_done
+    bDone := fmt_op_done
+    if fmt_cog_id >= 0 and not bDone
         cogstop(fmt_cog_id)
         fmt_op_result := false
         fmt_op_done := true
@@ -779,10 +1121,12 @@ PRI doFormat() : bSuccess | ok
     if ok
         ok := verifyVolume()
 
+    ' The banner says what this method knows: the volume is written and read back. Whether the
+    ' format succeeded for the caller also takes the driver's stop(), which comes after.
     if ok
         say(@" ")
         say(@"==============================================")
-        say(@"  FORMAT COMPLETE")
+        say(@"  FORMAT WRITTEN AND VERIFIED")
         sayFmt1(@"  Volume: [%s]", printableLabel())
         sayFmt1(@"  Size: %u MB", (totalSectors - partitionStart) +/ 2048)
         sayFmt1(@"  Clusters: %u", totalClusters)
@@ -807,9 +1151,11 @@ PRI labelAccepted() : bAccepted
 
 PRI openCard() : bOpened | status
 ' Initialise the card for raw access and read its size into cardSectors and totalSectors. A
-' failure prints the driver's status.
+' failure prints the driver's status. With SD_INCLUDE_REGISTERS the card's CID is read and
+' printed first; a bench build (FORMAT_EXPECT_CID) refuses here, before anything is written,
+' a card cardRefusal() names.
 '
-' @returns bOpened - TRUE if the card is initialised and its size is known
+' @returns bOpened - TRUE if the card is initialised, may be written, and its size is known
 ' @local status - The driver's status for the call
 
     bOpened := false
@@ -821,7 +1167,11 @@ PRI openCard() : bOpened | status
         statusLine(status, true)
     else
 #ifdef SD_INCLUDE_REGISTERS
-        sayCardId()
+        status := sayCardId()
+#ifdef FORMAT_EXPECT_CID
+        if not cardPermitted(status)
+            return
+#endif
 #endif
         say(@"* Reading card size...")
         cardSectors := sd.cardSizeSectors()
@@ -841,12 +1191,14 @@ PRI openCard() : bOpened | status
 
 #ifdef SD_INCLUDE_REGISTERS
 
-PRI sayCardId() | status, pOut, idx
-' Print the card's raw CID as "  REG-CID: $xx ..." (16 bytes), or "  CID-READ: status=<n>" when the read failed,
-' before the first write, so a transcript names the card it formatted. The CID is read from a zeroed buffer.
+PRI sayCardId() : status | pOut, idx
+' Print the card's raw CID as "  REG-CID: $xx ..." (16 bytes) before the first write, so a
+' transcript names the card it formatted. The CID is read into a zeroed buffer. A read that
+' fails prints "  CID-READ: status=<n>", then a warning that the transcript does not name the
+' card and the status's name; the format goes on, except in a bench build (cardRefusal()).
 ' Built only where the driver's register tier is (SD_INCLUDE_REGISTERS): SD_format_card asks for it.
 '
-' @local status - The driver's status for the read
+' @returns status - The driver's status for the read
 ' @local pOut - Where the next character of the line goes
 ' @local idx - The CID byte being printed
 
@@ -854,6 +1206,8 @@ PRI sayCardId() | status, pOut, idx
     status := sd.readCIDRaw(@cidBuf)
     if status <> sd.SUCCESS
         sayFmt1(@"  CID-READ: status=%d", status)
+        say(@"WARNING: the card's CID could not be read: this transcript does not name the card")
+        statusLine(status, false)
         return
     bytemove(@fmtLine, @"  REG-CID:", 10)
     pOut := @fmtLine + 10
@@ -862,6 +1216,93 @@ PRI sayCardId() | status, pOut, idx
         pOut := putHex(pOut + 1, cidBuf[idx], 2)
     BYTE[pOut] := 0
     say(@fmtLine)
+
+#ifdef FORMAT_EXPECT_CID
+
+PRI cardPermitted(cidStatus) : bPermitted | reason
+' Whether the bench build may write the card whose CID sayCardId() read. A refusal prints the
+' machine line "FORMAT-REFUSED reason=<word>" and an ERROR line that says why, and leaves the
+' format FALSE with nothing written.
+'
+' @param cidStatus - The driver's status for the CID read
+' @returns bPermitted - TRUE if cardRefusal() names no refusal
+' @local reason - cardRefusal()'s CARD_ code
+
+    reason := cardRefusal(cidStatus)
+    bPermitted := (reason == CARD_PERMITTED)
+    if not bPermitted
+        failStatus := (cidStatus <> sd.SUCCESS) ? cidStatus : sd.E_INVALID_PARAM
+        case reason
+            CARD_UNREAD:
+                say(@"FORMAT-REFUSED reason=unread")
+                if cidStatus <> sd.SUCCESS
+                    say(@"ERROR: this bench build writes no card whose CID it could not read")
+                else
+                    say(@"ERROR: this bench build writes no card whose CID reads as a stuck line (bytes 0-14 equal)")
+            CARD_NEVER_FORMAT:
+                say(@"FORMAT-REFUSED reason=never-format")
+                say(@"ERROR: this card is $0000_0E2F, or a misread of it, which is never formatted")
+            other:
+                say(@"FORMAT-REFUSED reason=wrong-card")
+                sayFmt2(@"ERROR: the card's serial number is %x; this bench build formats only %x", cidPsn(), EXPECT_PSN)
+
+PRI cardRefusal(cidStatus) : reason | idx, bStuck, bits
+' The bench build's rule (FORMAT_EXPECT_CID): which card it may not write, by the CID read
+' before the first write. The refusals, in the order the rules are tried, with the word the
+' FORMAT-REFUSED line gives each:
+'   unread       the read failed, or bytes 0-14 are all equal (a zeroed buffer is a read that
+'                never happened; any other run of one value is a floating or stuck line)
+'   never-format the serial number, bytes 9-12, is $0000_0E2F; or bytes 0-14 are that card's,
+'                or differ from its in NEAR_MISS_BITS bits or fewer, a misread of it. This is
+'                the card table's rule for its never-format row (never-format-row,
+'                never-format-psn and near-miss there, and tools/card_gate.py's), carried for
+'                that one card; a card the table later marks never-format needs its own key
+'                here as well
+'   wrong-card   the serial number is not EXPECT_PSN, the one the build was given
+' The table's other rules (the CRC-7, the manufacturer ID and a near miss by model) are not
+' carried: they need the table's MAY_FORMAT rows, which the shipped utility cannot declare, and
+' the host's card gate has judged the card before the run.
+'
+' @param cidStatus - The driver's status for the CID read
+' @returns reason - CARD_PERMITTED when the card may be written, else CARD_UNREAD,
+'                   CARD_NEVER_FORMAT or CARD_WRONG
+' @local idx - The CID byte being compared
+' @local bStuck - TRUE while every byte of 0-14 equals byte 0
+' @local bits - The bits in which bytes 0-14 differ from the never-format card's
+
+    reason := CARD_UNREAD
+    if cidStatus <> sd.SUCCESS
+        return
+    bStuck := true
+    bits := 0
+    repeat idx from 0 to CID_KEY_BYTES - 1
+        if cidBuf[idx] <> cidBuf[0]
+            bStuck := false
+        bits += ones (cidBuf[idx] ^ neverFormatKey[idx])
+    if bStuck
+        return
+    reason := CARD_NEVER_FORMAT
+    if cidPsn() == NEVER_FORMAT_PSN or bits <= NEAR_MISS_BITS
+        return
+    reason := CARD_WRONG
+    if cidPsn() <> EXPECT_PSN
+        return
+    reason := CARD_PERMITTED
+
+PRI cidPsn() : psn
+' The serial number in the CID read, bytes 9-12, most significant byte first.
+'
+' @returns psn - The serial number
+
+    psn := (cidBuf[CID_PSN_AT] << 24) | (cidBuf[CID_PSN_AT + 1] << 16) | (cidBuf[CID_PSN_AT + 2] << 8) | cidBuf[CID_PSN_AT + 3]
+
+DAT { the bench build's never-format card }
+
+' CID bytes 0-14 of $0000_0E2F, the card that is never formatted, as the card table's
+' never-format row holds them (src/regression-tests/isp_rt_cards.spin2)
+neverFormatKey  BYTE    $12, $34, $56, $41, $53, $54, $43, $00, $20, $00, $00, $0E, $2F, $01, $76
+
+#endif
 
 #endif
 
@@ -971,6 +1412,8 @@ PRI reportRefusal()
             sayFmt2(@"ERROR: The volume ends at sector %u, before its data area would start at sector %u", totalSectors, dataStart)
         REFUSE_TOO_FEW_CLUSTERS:
             sayFmt2(@"ERROR: The volume has %u clusters; FAT32 needs at least %u", totalClusters, sd.FAT32_MIN_CLUSTERS + FAT_TYPE_MARGIN)
+            if sectorsPerCluster > 1
+                sayFmt1(@"  at %u sectors per cluster: a smaller cluster size (a FORMAT_SPC_<n> build) gives more clusters", sectorsPerCluster)
         REFUSE_TOO_MANY_CLUSTERS:
             sayFmt2(@"ERROR: The volume would have %u clusters; FAT32 numbers at most %u", totalClusters, sd.FAT32_MAX_CLUSTERS - FAT_TYPE_MARGIN)
             sayFmt1(@"  at %u sectors per cluster: a larger cluster size is needed", sectorsPerCluster)
@@ -1047,16 +1490,16 @@ PRI writeVolume() : bWritten
         bSector0Cleared := clearSectorZero()
 
 PRI verifyVolume() : bVerified | nBad, nChecked
-' Read back what the format wrote and compare every byte. The compare buffer is cleared first,
-' each read's status is tested, and the sector is compared with the same content the writer
-' built. On a failure sector 0 is cleared again so that the card holds no partition table.
+' Read back what the format wrote and compare every byte. Before each read the compare buffer is
+' filled with the complement of the expected content (fillUnlike()), each read's status is
+' tested, and the sector is compared with the same content the writer built. On a failure
+' sector 0 is cleared again so that the card holds no partition table.
 '
 ' @returns bVerified - TRUE if every sector read and matched
 ' @local nBad - Sectors that failed to read or did not match
 ' @local nChecked - Sectors checked
 
     say(@"* Verifying by read-back...")
-    bytefill(@verifyBuf, 0, sd.SECTOR_SIZE)
     nBad := 0
     nChecked := 0
 
@@ -1093,7 +1536,7 @@ PRI clearSectorZero() : bCleared | status
     buildSector(SK_ZERO)
     status := sd.writeSectorRaw(0, @buf)
     if status == sd.SUCCESS
-        bytefill(@verifyBuf, $A5, sd.SECTOR_SIZE)
+        fillUnlike()
         status := sd.readSectorRaw(0, @verifyBuf)
         if status == sd.SUCCESS
             bCleared := (firstDifference(@buf, @verifyBuf, sd.SECTOR_SIZE) < 0)
@@ -1238,7 +1681,9 @@ PRI writeRun(lba, count, pWhat) : bWritten | status
 PRI verifySector(lba, kind, pWhat) : nBad | status, diff
 ' Read one sector back into verifyBuf and compare it with the content buildSector() makes for
 ' its kind. The read status is tested: a sector that cannot be read is a failure, whatever
-' verifyBuf holds. A failure prints which sector and, for a difference, the first byte.
+' verifyBuf holds. verifyBuf is filled with the complement of the expected content first, so a
+' read that reports SUCCESS without filling it differs at byte 0 and fails. A failure prints
+' which sector and, for a difference, the first byte.
 '
 ' @param lba - Absolute sector to read
 ' @param kind - The SK_ kind the sector was written as
@@ -1249,7 +1694,7 @@ PRI verifySector(lba, kind, pWhat) : nBad | status, diff
 
     nBad := 0
     buildSector(kind)
-    bytefill(@verifyBuf, 0, sd.SECTOR_SIZE)
+    fillUnlike()
     status := sd.readSectorRaw(lba, @verifyBuf)
     if status <> sd.SUCCESS
         nBad := 1
@@ -1262,6 +1707,17 @@ PRI verifySector(lba, kind, pWhat) : nBad | status, diff
             nBad := 1
             sayFmt2(@"ERROR: %s at sector %u does not read back as written", pWhat, lba)
             sayFmt3(@"  byte %u holds %b, expected %b", diff, verifyBuf[diff], buf[diff])
+
+PRI fillUnlike() | idx
+' Fill verifyBuf with the complement of every byte of buf, the expected content, so that each
+' of its bytes differs from what the read must deliver. A read that leaves the buffer as it was
+' then fails the comparison at its first byte, whatever the expected sector holds (an all-zero
+' one included).
+'
+' @local idx - Long index
+
+    repeat idx from 0 to sd.SECTOR_SIZE / 4 - 1
+        LONG[@verifyBuf][idx] := !LONG[@buf][idx]
 
 PRI firstDifference(pFirst, pSecond, nBytes) : offset | idx
 ' Find the first byte at which two buffers differ.
@@ -1408,7 +1864,8 @@ PRI say(pText)
 '
 ' The format strings of every debug() in a program share one 16 KB table on the chip, and a
 ' program whose table is too large prints nothing. A line written as @"..." at the call site is
-' data and costs nothing against that table; this one statement prints it whole.
+' data and costs nothing against that table; this one statement prints it whole. On the FIFO a
+' line keeps at most fifo.SLOT_SIZE - 1 characters; every line this object prints is shorter.
 '
 ' @param pText - Pointer to the zero-ended line
 
@@ -1417,25 +1874,17 @@ PRI say(pText)
     else
         debug(zstr_(pText))
 
-PRI fifoPut(pText) | t0, limit
+PRI fifoPut(pText)
 ' Put one line in the output FIFO, waiting at most FIFO_WAIT_SECONDS for the reader to make
-' room. When the wait runs out the output is marked stalled, this line and every later one is
-' dropped, and the format stops at its next check.
+' room (fifo.putWithin()). When the wait runs out the output is marked stalled, this line and
+' every later one is dropped, and the format stops at its next check.
 '
 ' @param pText - Pointer to the zero-ended line
-' @local t0 - System counter when the wait began
-' @local limit - The wait, in system clocks
 
     if bOutputStalled
         return
-    if fifo.isFull()
-        t0 := getct()
-        limit := clkfreq * FIFO_WAIT_SECONDS
-        repeat while fifo.isFull()
-            if getct() - t0 > limit
-                bOutputStalled := true
-                return
-    fifo.put(pText)
+    if not fifo.putWithin(pText, clkfreq * FIFO_WAIT_SECONDS)
+        bOutputStalled := true
 
 PRI sayFmt1(pFormat, a1) | v[1]
 ' Format one value into a line and print it, the way debug() prints it.
@@ -1473,16 +1922,26 @@ PRI sayFmt4(pFormat, a1, a2, a3, a4) | v[4]
     v[3] := a4
     sayArgs(pFormat, @v)
 
-PRI sayArgs(pFormat, pValues) | pOut, pLimit, ch, nextArg, value, pText, bDone
+PRI sayArgs(pFormat, pValues) | pOut, pLimit, ch, nextArg, value, bDone, bCut
 ' Build one line from a format and the values it names (see sayFmt1()), then print it. The line
 ' is built in a buffer of the object's own, so a line is one debug() statement whatever its
-' values, and the only formatting is the grouping and the hex form debug() uses. A line that
-' fills the buffer is cut there and ends in a tilde.
+' values, and the only formatting is the grouping and the hex form debug() uses. A line is at
+' most FMT_LINE_MAX - 1 characters, what one FIFO slot holds. A line that would be longer is
+' cut and ends in a tilde, whether the cut falls in the format text or in a %s value.
+'
+' @local pOut - Where the next character goes
+' @local pLimit - No field starts at or past here, which leaves FMT_FIELD_MAX for the last one
+' @local ch - The format character being read
+' @local nextArg - Index of the next value
+' @local value - The value of the field being written
+' @local bDone - TRUE once the format's end was reached
+' @local bCut - TRUE when a %s value was cut before its end
 
     pOut := @fmtLine
-    pLimit := @fmtLine + FMT_LINE_MAX - FMT_LINE_SLACK
+    pLimit := @fmtLine + FMT_LINE_MAX - 1 - FMT_FIELD_MAX
     nextArg := 0
     bDone := false
+    bCut := false
     repeat while pOut < pLimit
         ch := BYTE[pFormat]
         pFormat++
@@ -1520,11 +1979,14 @@ PRI sayArgs(pFormat, pValues) | pOut, pLimit, ch, nextArg, value, pText, bDone
                     BYTE[pOut] := BYTE[value]
                     pOut++
                     value++
+                if BYTE[value] <> 0
+                    bCut := true
+                    quit
             other:
                 BYTE[pOut] := "%"
                 BYTE[pOut + 1] := ch
                 pOut += 2
-    if not bDone and BYTE[pFormat] <> 0
+    if bCut or (not bDone and BYTE[pFormat] <> 0)
         BYTE[pOut] := "~"
         pOut++
     BYTE[pOut] := 0
