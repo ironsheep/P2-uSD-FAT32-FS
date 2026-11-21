@@ -7,7 +7,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... FEB 2026
-''   Updated.... 01 MAR 2026
+''   Updated.... 21 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -97,6 +97,7 @@ DAT
     ctSDSC        BYTE    "SDSC", 0
     ctSDHC        BYTE    "SDHC", 0
     ctSDXC        BYTE    "SDXC", 0
+    ctUnsized     BYTE    "SDHC/SDXC", 0       ' CCS set, size not known: the class is not known
 
     ' Filesystem type strings
     fsFAT12       BYTE    "FAT12", 0
@@ -132,6 +133,9 @@ PUB go() | status
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     if status < 0
         debug("FATAL: initCardOnly() failed - cannot proceed")
+        ' initCardOnly() starts the worker cog before it initializes the card, so the cog is
+        ' stopped here too; stop() is safe when the worker never started.
+        sd.stop()
         debug("END_SESSION")
         return
 
@@ -157,6 +161,12 @@ PUB go() | status
         debug(" ")
         testStructAccess()
         generateTwoLineDisplay()
+        sd.unmount()
+
+    ' Stop the driver's cog: unmount() releases the filesystem, and only stop() halts the cog
+    ' and releases its lock. It is called whether or not mount() succeeded.
+    status := sd.stop()
+    debug("stop: status=", sdec_(status))
 
     ' ========================================
     ' SUMMARY
@@ -242,7 +252,7 @@ PRI testStructAccess() | sd.cid_t cid, sd.scr_t scr, status, ocr, sectors, spiHz
     ocr := sd.getOCR()
     debug("  OCR: ", uhex_long_(ocr))
     if ocr <> 0
-        debug("  CCS=", udec_((ocr >> 30) & 1), " (", zstr_((ocr >> 30) & 1 ? @ctSDHC : @ctSDSC), ")")
+        debug("  CCS=", udec_((ocr >> 30) & 1), " (", zstr_((ocr >> 30) & 1 ? @ctUnsized : @ctSDSC), ")")     ' CCS alone does not tell SDHC from SDXC
         pass_count++
     else
         debug("  FAIL: OCR is zero")
@@ -250,8 +260,8 @@ PRI testStructAccess() | sd.cid_t cid, sd.scr_t scr, status, ocr, sectors, spiHz
 
     debug("--- Test: cardSizeSectors() ---")
     sectors := sd.cardSizeSectors()
-    debug("  Sectors: ", udec_(sectors), " (", udec_(sectors / 2048), " MB)")
-    if sectors > 0
+    debug("  Sectors: ", udec_(sectors), " (", udec_(sectors +/ 2048), " MB)")    ' unsigned: 1 TB and over is 2^31 sectors and over
+    if sectors <> 0                                 ' 0 is no size; a count of 2^31 or more reads negative signed
         pass_count++
     else
         fail_count++
@@ -332,7 +342,7 @@ PRI generateTwoLineDisplay() | sd.cid_t cid, sd.scr_t scr, ...
     sd.readSCRRaw(@scr)
     ocr := sd.getOCR()
     sectors := sd.cardSizeSectors()
-    sizeMB := sectors / 2048
+    sizeMB := sectors +/ 2048                       ' unsigned: 1 TB and over is 2^31 sectors and over
     spiHz := sd.getSPIFrequency()
 
     ' Parse CID using struct field access (same as do_card_info)
@@ -370,7 +380,10 @@ PRI generateTwoLineDisplay() | sd.cid_t cid, sd.scr_t scr, ...
     debug("  p_mfr   = [", zstr_(p_mfr), "]")
     debug("  pnm     = [", zstr_(@pnm), "]")
     debug("  p_type  = [", zstr_(p_type), "]")
-    if sizeMB < 1024
+    ' A count of 0 is no size: the CSD read failed, or the CSD claims a C_SIZE the driver cannot count
+    if sectors == 0
+        debug("  size    = unknown")
+    elseif sizeMB < 1024
         debug("  size    = ", udec_(sizeMB), " MB")
     else
         debug("  size    = ", udec_(sizeMB / 1024), " GB")
@@ -385,7 +398,9 @@ PRI generateTwoLineDisplay() | sd.cid_t cid, sd.scr_t scr, ...
     ' Combined display
     debug(" ")
     debug("--- EXPECTED OUTPUT ---")
-    if sizeMB < 1024
+    if sectors == 0
+        debug("L1: ", zstr_(p_mfr), " ", zstr_(@pnm), " ", zstr_(p_type), " size unknown [", zstr_(p_fs), "] ", zstr_(p_spec), " rev", udec_(cid.prv >> 4), ".", udec_(cid.prv & $0F), " SN:", uhex_long_(psn), " ", udec_(mdtYear), "/", udec_(mdtMonth))
+    elseif sizeMB < 1024
         debug("L1: ", zstr_(p_mfr), " ", zstr_(@pnm), " ", zstr_(p_type), " ", udec_(sizeMB), "MB [", zstr_(p_fs), "] ", zstr_(p_spec), " rev", udec_(cid.prv >> 4), ".", udec_(cid.prv & $0F), " SN:", uhex_long_(psn), " ", udec_(mdtYear), "/", udec_(mdtMonth))
     else
         debug("L1: ", zstr_(p_mfr), " ", zstr_(@pnm), " ", zstr_(p_type), " ", udec_(sizeMB / 1024), "GB [", zstr_(p_fs), "] ", zstr_(p_spec), " rev", udec_(cid.prv >> 4), ".", udec_(cid.prv & $0F), " SN:", uhex_long_(psn), " ", udec_(mdtYear), "/", udec_(mdtMonth))
@@ -442,16 +457,20 @@ PRI lookupMID(mid) : p_name | pCursor, entryMID
 
 
 PRI getCardType(ocr, sectors) : p_type
-' Classify the SD card as SDSC, SDHC, or SDXC based on OCR CCS bit and capacity.
-' SDSC if CCS=0; SDXC if CCS=1 and the card has 67,108,864 sectors (32 GB) or more; otherwise
-' SDHC. That is the SDXC minimum the Physical Layer gives with the CSD v2.0 C_SIZE ranges
-' (C_SIZE $00_FFFF; SDHC ends at $00_FF5F).
+' Classify the SD card as SDSC, SDHC, or SDXC based on OCR CCS bit and capacity, as
+' do_card_info() does. SDSC if CCS=0; "SDHC/SDXC", the class not known, if CCS=1 and the size is
+' 0, not known; SDHC if CCS=1 and 1 to 67,108,863 sectors; SDXC if CCS=1 and 67,108,864 sectors
+' (32 GB) or more. That is the SDXC minimum the Physical Layer gives with the CSD v2.0 C_SIZE
+' ranges (C_SIZE $00_FFFF; SDHC ends at $00_FF5F).
 ' @param ocr - OCR register value (bit 30 = CCS: Card Capacity Status)
-' @param sectors - card capacity in 512-byte sectors, compared unsigned
-' @returns p_type - pointer to card type string ("SDSC", "SDHC", or "SDXC")
+' @param sectors - card capacity in 512-byte sectors, compared unsigned; 0 from cardSizeSectors()
+'                  when the CSD read failed or the CSD claims the out-of-spec C_SIZE $3F_FFFF
+' @returns p_type - pointer to card type string ("SDSC", "SDHC", "SDXC" or "SDHC/SDXC")
 
     if (ocr & (1 << 30)) == 0
         return @ctSDSC
+    if sectors == 0
+        return @ctUnsized
     if sectors +>= 67_108_864
         return @ctSDXC
     return @ctSDHC

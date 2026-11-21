@@ -6,9 +6,11 @@
 
 The log is the transcript of a program that prints the card's raw CID as a REG-CID line (SD_card_identify, which
 tools/run_regression.sh runs before any sweep that downloads to hardware and tools/catalog_pass.sh runs as its cold
-step; SD_card_census and SD_format_card print the same line). A CID whose read failed has no REG-CID line, so it cannot
-be judged. The rule is neverFormat()'s rule in src/regression-tests/isp_rt_cards.spin2 (its header, THE WRITE GATE),
-applied from the host so that it holds in every build, including the flag builds that cannot compile the in-suite gate;
+step; SD_card_census and SD_format_card print the same line). A CID whose read failed has no REG-CID line (the program
+prints a CID-READ line instead), so it cannot be judged (exit 2); with --step1 such a transcript is READ-FAILED (exit 3)
+before its CID is looked for. The rule is neverFormat()'s rule in src/regression-tests/isp_rt_cards.spin2 (its header,
+THE WRITE GATE), applied from the host so that it holds in every build, including the flag builds that cannot compile
+the in-suite gate;
 verdict() answers the same refusal word as refusalTokenIn(), in the same order. Each row of the table holds a card's
 whole CID, byte 15 as that card stores it. The card is REFUSED, whatever any row says, when:
   * the table holds no row, or no never-format row (bad-table);
@@ -42,19 +44,25 @@ says (FLOOR, which the table's never-format-psn rule already gives while the tab
 --expect-psn a permitted CID is refused unless its bytes 9-12 equal the serial number the caller was given (PSN-JOIN).
 Each refusal has its own wording.
 
-With --step1 the transcript is REFUSED (exit 1, READ-FAILED) when it holds a CID-READ line (the CID read failed) or an
-ID-READ line on which any status of cid, scr, csd, sdstatus, sector0 or vbr is non-zero, absent or not a number (vbr=skipped
-is not a failure; catalog_generate.id_read_failures() owns the rule). It must be a COMPLETE cold identify: an IDENTIFY-RESULT
-line with answers=1, an ID-READ line (without one the identify cannot be judged, exit 2) whose mid_match is 1 (this read's manufacturer ID, CID byte 0, equals the one the driver holds from init; mid_match=0,
-a different ID or a failed read here, is refused). When init could not read the CID the driver holds 0, so mid_match=0
+With --step1 the transcript is READ-FAILED (exit 3) when it holds a CID-READ line (the CID read failed) or an ID-READ
+line on which any status of cid, scr, csd, sdstatus, sector0 or vbr is non-zero, absent or not a number (vbr=skipped is
+not a failure; catalog_generate.id_read_failures() owns the rule). A failed read is the card's side failing, not a
+judgement of the card's identity, so it has an exit of its own: a caller that tells the two apart (catalog_pass.sh)
+reads 3 as a card that answers but misbehaves, and a caller that does not (run_regression.sh) refuses on it as on any
+exit but 0. It must also be a COMPLETE cold identify: an IDENTIFY-RESULT line with answers=1, an ID-READ line (without
+one the identify cannot be judged, exit 2) whose mid_match is 1 (this read's manufacturer ID, CID byte 0, equals the one
+the driver holds from init; mid_match=0, a different ID, is refused). A failed CID read also prints mid_match=0, but it
+is READ-FAILED first and never reaches that rule. When init could not read the CID the driver holds 0, so mid_match=0
 also refuses that init for every card but one whose manufacturer ID is $00: such a card shows mid_match=1 either way,
 and mid_match does not show that its init read the CID (the driver exposes nothing that does). Its identity does not
 rest on that: the PSN judged here is this read's own CID, and a manufacturer ID of $00 is permitted only
 by a MAY_FORMAT row equal to it in all 16 bytes. Then 'instrument ok', a STOP line with status 0 and crc_on_after_stop=0,
 no truncated line, and a serial number printed as exactly 8 hex digits wherever it is printed. crc_on_after_stop is the
 driver's record of the card's command-CRC checking, and 0 is the state the stop asks for: the card took stop()'s
-CMD59(0) with a clean reply, or checking was already recorded off. A card that refuses a command does not execute it
-and keeps its state (Physical Layer 4.6.1), and the driver keeps its record as it was, so 1 is any of: the CMD59(0)
+CMD59(0) with a clean reply, or checking was already recorded off. A card that refuses a command on its CRC-7 or as
+illegal does not execute it and keeps its state (Physical Layer 4.6.1); 4.6.1 does not cover an address or parameter
+error (R1 bits 5 and 6, 7.3.2.1), and the driver treats that the same, since nothing shows the card took the command.
+On every refusal the driver keeps its record as it was (do_set_cmd_crc()), so 1 is any of: the CMD59(0)
 refused, on its CRC-7 or with an illegal-command, address or parameter bit; the CMD59(0) unanswered; or, with checking
 recorded on, the worker already stopped, so that stop() sent the card nothing. A transcript that lacks any of this
 cannot be judged.
@@ -66,10 +74,12 @@ serial number is another card's is refused (exit 1). --require-cid is accepted a
 always required. --same-as is a comparison only: combined with --step1, --expect-psn or --table it cannot be judged
 (exit 2), because those options would otherwise be ignored without a word; a caller that wants both runs both.
 
-Exit 0 permitted (same card), 1 refused (a different card), 2 cannot judge (no CID line, a damaged one, two different
-CIDs, an incomplete step-1 transcript, an unreadable table or log, options that do not combine, or any fault of this
-program itself). Exit 2 refuses too: a caller proceeds only on exit 0. One line is printed, naming the card and the
-verdict.
+Exit 0 permitted (same card); 1 refused (a different card, a CID the table or the FLOOR or PSN-JOIN rule refuses, or
+with --step1 a mid_match=0 or a printed serial number that is not 8 hex digits); 2 cannot judge (no CID line, a damaged
+one, two different CIDs, an incomplete step-1 transcript, an unreadable table or log, options that do not combine, or
+any fault of this program itself); 3 READ-FAILED (--step1 only: a read of the card failed). Exits 1, 2 and 3 all
+refuse: a caller proceeds only on exit 0. One line is printed, naming the card and the verdict; a READ-FAILED line
+begins "card gate: READ-FAILED".
 """
 
 import argparse
@@ -89,7 +99,7 @@ except Exception as _err:  # noqa: BLE001 -- a gate that cannot load its rule re
         sys.exit(2)
     raise
 
-PERMIT, REFUSE, UNJUDGED = 0, 1, 2
+PERMIT, REFUSE, UNJUDGED, READ_FAILED = 0, 1, 2, 3
 MODEL_BYTES = 8     # CID bytes 0-7: manufacturer, OEM, product name; what a near miss by model shares
 PSN_AT, PSN_BYTES = 9, 4    # CID bytes 9-12: the serial number
 NEAR_MISS_BITS = 5  # isp_rt_cards.spin2 NEAR_MISS_BITS: bytes 0-14 this many bits or fewer from a never-format key refuse
@@ -293,18 +303,20 @@ def printed_psns(parsed):
 
 
 def step1_problem(path):
-    """(exit code, why) when the transcript is not a complete cold identify, else None."""
+    """(exit code, why) when the transcript is not a complete cold identify, else None. A failed read is READ_FAILED, the
+    card's side failing, which a caller can tell from a refusal of the card (REFUSE) and from a transcript that cannot be
+    judged (UNJUDGED)."""
     try:
         parsed = cg.parse_log(path)
     except OSError as err:
         return UNJUDGED, "cannot read %s: %s" % (path, err)
     for line in parsed["lines"]:
         if line.startswith("CID-READ:"):
-            return REFUSE, "READ-FAILED: the identify's CID read failed (%s): the card is not shown to have answered" % line
+            return READ_FAILED, "the identify's CID read failed (%s): the card is not shown to have answered whole" % line
     failed = cg.id_read_failures(parsed)
     if failed:
-        return REFUSE, ("READ-FAILED: the ID-READ line shows %s: a read of the card failed or is not shown to have "
-                        "succeeded" % ", ".join(failed))
+        return READ_FAILED, ("the ID-READ line shows %s: a read of the card failed or is not shown to have succeeded"
+                             % ", ".join(failed))
     result = parsed.get("identify_result")
     if result is None:
         return UNJUDGED, "no IDENTIFY-RESULT line: the identify did not run to its end"
@@ -329,8 +341,7 @@ def step1_problem(path):
         return UNJUDGED, "no ID-READ line: whether this read's manufacturer ID is the one the driver holds from init is not stated"
     if idr.get("mid_match") == 0:
         return REFUSE, ("MID-MATCH: mid_match=0: the CID's byte 0 read here is not the manufacturer ID the driver holds "
-                        "from init (a different ID, init could not read the CID and holds 0, or this identify's own CID "
-                        "read failed)")
+                        "from init (a different ID, or init could not read the CID and holds 0)")
     if idr.get("mid_match") != 1:
         return UNJUDGED, "ID-READ mid_match is %r" % idr.get("mid_match")
     for where, raw, valid, _ in printed_psns(parsed):
@@ -412,7 +423,7 @@ def run(argv=None):
         problem = step1_problem(args.log)
         if problem is not None:
             code, why = problem
-            word = "REFUSED" if code == REFUSE else "CANNOT JUDGE"
+            word = {REFUSE: "REFUSED", READ_FAILED: "READ-FAILED"}.get(code, "CANNOT JUDGE")
             print("card gate: %s (step-1 transcript: %s): the sweep is refused" % (word, why))
             return code
 

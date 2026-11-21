@@ -2,7 +2,7 @@
 '' =================================================================================================
 ''
 ''   File....... SD_init_ladder_probe.spin2
-''   Purpose.... Measure whether init's reduced recovery ladder brings a card that answers CMD0 non-idle to idle
+''   Purpose.... Measure whether init's reduced ladder brings a card answering CMD0 non-idle to idle
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
@@ -34,9 +34,10 @@
 ''   When an init returns a code that never reached the card (below), only the status is printed
 ''   for it: none of the driver's records is that init's. Its init replies still hold the last
 ''   init that ran (the control's, or their power-on values when no init has run). Its notes
-''   hold that init's, plus anything cmd() noted on the CMD59(0) and CMD0 of the control's
-''   stop() hand-back after it (the count of busy waits before a command included): only an
-''   init clears them. Its recovery record still holds the last init's, except after E_NO_COG:
+''   hold that init's, plus anything the control's stop() hand-back after it noted: cmd() on its
+''   CMD59(0) and on its CMD0 (the count of busy waits before a command included), and
+''   waitBusyComplete() on its busy wait with the card selected before that CMD0. Only an init
+''   clears them. Its recovery record still holds the last init's, except after E_NO_COG:
 ''   start() clears that record before it looks for a free cog, so after E_NO_COG it reads as no
 ''   run yet.
 ''
@@ -91,10 +92,13 @@
 ''     - control failed at CMD0, and the hooked init's own CMD0s answered idle with no ladder
 ''       run, or its ladder answered idle at rung 1: rung 1 is about one more plain CMD0 (80
 ''       clocks with CS high, then a CMD0), so the hooked ladder is not shown to have done
-''       anything. When the control's ladder did not run, what reached idle was enough on its
-''       own: further plain CMD0s, or rung 1's clocks and CMD0. When it ran, the card had met
-''       that ladder first, and whether it contributed is not measured, so neither is shown to
-''       be enough on its own.
+''       anything. When the control's ladder did not run: on the hooked init's own CMD0s, no
+''       ladder rung was needed, and its CMD0s cannot be singled out, since stop()'s hand-back
+''       when it was sent, the 2 s pause, and the hooked init's own recovery flush, dummy bytes
+''       and CMD12 all came before its idle CMD0; at rung 1, rung 1's clocks and CMD0 were
+''       enough, since nothing else comes between the hooked init's last own CMD0 and rung 1's
+''       CMD0. When the control's ladder ran, the card had met that ladder first, and whether it
+''       contributed is not measured, so neither is shown to be enough on its own.
 ''     - control failed at CMD0, and the hooked init's ladder ran and no rung's CMD0 answered
 ''       idle: the reduced ladder did not bring the card back without power (nor, when the
 ''       control's ladder ran, did that run). This is the only outcome that says so of the
@@ -181,15 +185,16 @@
 ''   runs the ladder once more, which is the sectors' one chance to be put back. Within the
 ''   restore, after an E_CARD_WEDGED, or a card state read wedged with no match, no further call
 ''   is made: each would run the ladder again. A sector with no RESTORED line (a failed
-''   restore, a timeout, a reset) still holds test data, and its RESTORE lines are what puts it
-''   back, in four steps:
+''   restore, a timeout, a reset) may still hold test data (it was written, or a write that
+''   wedged may have reached it), and its RESTORE lines are what puts it back, in four steps:
 ''
 ''     1. From the repository root: python3 tools/restore_replay.py owed <this probe's log>
 ''        --plan diagnostic-tests/restore/SD_sector_restore_plan.spin2. Exit 10 means the plan
 ''        is written; any other exit means nothing may be written back.
-''     2. From tools/: USE_CACHE=0 ./run_test.sh ../diagnostic-tests/SD_sector_restore.spin2,
-''        with --external when this probe ran with it. That program includes the plan and
-''        writes only to the card the RESTORE-CARD line names.
+''     2. From tools/: USE_CACHE=0 ./run_test.sh ../diagnostic-tests/SD_sector_restore.spin2 -t 180,
+''        with --external when this probe ran with it. 180 s is the timeout run_regression.sh
+''        gives this program (RESTORE_TIMEOUT). It includes the plan and writes only to the
+''        card the RESTORE-CARD line names.
 ''     3. From the repository root: python3 tools/restore_replay.py empty
 ''        diagnostic-tests/restore/SD_sector_restore_plan.spin2, which writes the empty plan
 ''        back. The tree holds the empty plan; the one step 1 wrote holds the card's CID and
@@ -207,14 +212,13 @@
 ''
 ''   LADDER-PROBE-RESULT: control_status=%d control_runs=%u hooked=%u init_status=%d runs=%u
 ''   idle_rung=%u recovered=%u gate=%d layout=%s stab_cycles=%d stab_end=%s stab_single=%d
-''   stab_multi=%d stab_cmd13=%d restore=%s stop_status=%d crc_on_after_stop=%u
+''   stab_multi=%d stab_cmd13=%d restore=%s stop_status=%d crc_on_after_stop=%u hook=%s
 ''
 ''   control_status, control_runs  the control init's status and ladder runs
 ''   hooked                        1 when the hooked init was made
 ''   init_status, runs             the hooked init's status and ladder runs (runs=0: the ladder
 ''                                 was not exercised, and the run measured nothing about it;
-''                                 when the hooked init's own last CMD0 was not idle, the hook
-''                                 did not take effect and an ERROR: line says so)
+''                                 hook=void below tells a hook that did not take effect)
 ''   idle_rung                     the rung whose CMD0 answered idle in the hooked init (0 none)
 ''   recovered                     idle_rung when the hooked init succeeded, else 0
 ''                                 With hooked=0 these four read 0, init_status=0 included:
@@ -230,7 +234,16 @@
 ''   stab_single, stab_multi, stab_cmd13  failing cycles of each kind; -1 when not run
 ''   restore                       ok (both sectors read back as found), failed, or not-needed
 ''                                 (nothing was written)
-''   stop_status, crc_on_after_stop  the closing stop() and the CRC mode it handed the card back in
+''   stop_status, crc_on_after_stop  the closing stop()'s status, and the CRC mode the driver
+''                                 records after it (1: no clean CMD59(0) was taken, so the
+''                                 card may still be checking command CRC)
+''   hook                          void: the hooked init's own last CMD0 was not idle and it ran
+''                                 no ladder, so the armed hook did not take effect, the pair
+''                                 measured nothing, and an ERROR: line says so; ok: the hooked
+''                                 init reached the card and the hook was not shown void; none:
+''                                 no hooked init reached the card (hooked=0, or an init_status
+''                                 that never reached it). Placed last, so the fields before it
+''                                 keep their order.
 ''
 ''   EXIT AND ERROR:
 ''
@@ -243,13 +256,13 @@
 ''   earlier session still ending, a mounted volume: E_NO_COG, E_NO_LOCK, E_BAD_PIN_CONFIG,
 ''   E_DRIVER_BUSY, E_NOT_MOUNTED), a hooked init whose own last CMD0 was not idle and that ran
 ''   no ladder (the armed hook runs it for exactly that reply, so the hook did not take effect,
-''   and the stability check is not run), a stop() that
-''   failed (the control's or the closing one), a closing stop() that left the card checking
-''   command CRC (the control's stop() CRC mode is printed, not judged: the hooked init and the
-''   closing stop() come after it), a closed write gate, a refused layout, a read the probe
-''   needed (the CID, sector 0, a boot sector, a FAT, the scratch sectors), or a restore that did
-''   not complete. Exit 0 is a whole measurement, whatever the card did. It is not a verdict on
-''   the card or the ladder: runs=0 with exit 0 measured the card and not the ladder.
+''   and the stability check is not run), a stop() that failed (the control's or the closing
+''   one), a closing stop() after which commandCRCChecking() reads TRUE (the control's stop()
+''   CRC mode is printed, not judged: the hooked init and the closing stop() come after it), a
+''   closed write gate, a refused layout, a read the probe needed (the CID, sector 0, a boot
+''   sector, a FAT, the scratch sectors), or a restore that did not complete. Exit 0 is a whole
+''   measurement, whatever the card did. It is not a verdict on the card or the ladder: runs=0
+''   with exit 0 measured the card and not the ladder.
 ''
 ''   WHEN TO USE IT
 ''
@@ -263,11 +276,11 @@
 ''   and one step (a write and its read-back, two calls, or a CMD13). An in-session ladder can
 ''   take up to about 45 seconds per call, and every raw call here (the layout reads, each
 ''   stability step, each restore write and read) can run one, so the probe does not bound its
-''   own time on a card that ladders call after call. A
-''   run_test.sh timeout that ends it before both RESTORED lines leaves the RESTORE lines, from
-''   which the sectors are put back (THE RESTORE). On a healthy card the control succeeds, the
-''   hooked init meets an idle card, the ladder does not run, and the output says so; the
-''   stability check then tests the card, not the ladder.
+''   own time on a card that ladders call after call. A run_test.sh timeout that ends it before
+''   both RESTORED lines leaves the RESTORE lines, from which the sectors are put back (THE
+''   RESTORE). On a healthy card the control succeeds, the hooked init meets an idle card, the
+''   ladder does not run, and the output says so; the stability check then tests the card, not
+''   the ladder.
 ''
 ''   DESTRUCTIVE: the stability check overwrites sectors 100_000 and 100_001 and then writes
 ''   their original contents back. It refuses a card of 100_001 sectors or fewer and a card on
@@ -388,7 +401,7 @@ PUB go() | controlStatus, controlRuns, controlIdle, controlHeard, controlCmd0, c
 '' @local pStabEnd - How the stability check ended, as its result-field text
 '' @local pRestore - The restore's outcome, as its result-field text
 '' @local stopStatus - The closing stop()'s status
-'' @local crcOn - The card was left checking command CRC
+'' @local crcOn - commandCRCChecking() after a stop(): no clean CMD59(0) was taken
 
     controlRuns := 0
     controlIdle := 0
@@ -444,8 +457,9 @@ PUB go() | controlStatus, controlRuns, controlIdle, controlHeard, controlCmd0, c
         say(@"hooked: init with the ladder hook armed, after the control and its stop()")
         if notReached(status)
             ' Nothing was sent. The driver's init replies still hold the control's. Its notes hold
-            ' the control's plus anything cmd() noted on the CMD59(0) and CMD0 of the control's
-            ' stop() hand-back, busy waits before a command included: only an init clears them.
+            ' the control's plus anything the control's stop() hand-back noted: cmd() on its
+            ' CMD59(0) and on its CMD0, busy waits before a command included, and
+            ' waitBusyComplete() on its busy wait before that CMD0. Only an init clears them.
             ' Its recovery record holds the control's, except after E_NO_COG, which start()
             ' returns after it has cleared that record. None of them is the hooked init's, so
             ' none is printed or kept.
@@ -496,17 +510,17 @@ PUB go() | controlStatus, controlRuns, controlIdle, controlHeard, controlCmd0, c
                     pRestore := @"ok"
                 else
                     pRestore := @"failed"
-                    say(@"ERROR: RESTORE INCOMPLETE: a scratch sector with no RESTORED line above still holds test data; its RESTORE lines hold the original bytes, and these four steps put it back (THE RESTORE in this program's header):")
+                    say(@"ERROR: RESTORE INCOMPLETE: a scratch sector with no RESTORED line above may still hold test data; its RESTORE lines hold the original bytes, and these four steps put it back (THE RESTORE in this program's header):")
                     say(@"  1. from the repository root: python3 tools/restore_replay.py owed <this log> --plan diagnostic-tests/restore/SD_sector_restore_plan.spin2 (exit 10: the plan is written; any other exit: write nothing back)")
-                    say(@"  2. from tools/: USE_CACHE=0 ./run_test.sh ../diagnostic-tests/SD_sector_restore.spin2, with --external when this probe ran with it (it writes only to the card whose CID this log's card line above names)")
+                    say(@"  2. from tools/: USE_CACHE=0 ./run_test.sh ../diagnostic-tests/SD_sector_restore.spin2 -t 180, with --external when this probe ran with it (it writes only to the card whose CID this log's cid= line above names)")
                     say(@"  3. from the repository root: python3 tools/restore_replay.py empty diagnostic-tests/restore/SD_sector_restore_plan.spin2 (writes the empty plan back: the tree holds the empty plan)")
                     say(@"  4. from the repository root: python3 tools/restore_replay.py verify <step 2's log> --lbas <the lbas step 1's OWED lines name, comma-separated> (exit 0: each was written and read back as found)")
 
     sd.setTestInitLadderOnAnyAnswer(FALSE)
     ' initCardOnly() starts the worker cog before it initializes the card, so it is stopped on
-    ' every path; stop() is safe when the worker never started. Its status and the CRC mode it
-    ' handed the card back in are read: a card left checking command CRC fails the next
-    ' firmware's placeholder CRCs.
+    ' every path; stop() is safe when the worker never started. Its status and the CRC mode the
+    ' driver records after it are read: TRUE means no clean CMD59(0) was taken, so the card may
+    ' still be checking command CRC and fail the next firmware's placeholder CRCs.
     stopStatus := sd.stop()
     crcOn := sd.commandCRCChecking()
     ln(@"STOP: status=")
@@ -517,7 +531,7 @@ PUB go() | controlStatus, controlRuns, controlIdle, controlHeard, controlCmd0, c
     if stopStatus <> sd.SUCCESS
         sayD(@"ERROR: stop() returned ", stopStatus, 0)
     if crcOn <> 0
-        say(@"ERROR: the card was handed back checking command CRC")
+        say(@"ERROR: the closing stop() did not confirm the card's command CRC checking off (commandCRCChecking() reads TRUE): the card may still be checking command CRC")
 
     ln(@"LADDER-PROBE-RESULT: control_status=")
     addD(controlStatus)
@@ -559,6 +573,13 @@ PUB go() | controlStatus, controlRuns, controlIdle, controlHeard, controlCmd0, c
     addD(stopStatus)
     addT(@" crc_on_after_stop=")
     addU((crcOn <> 0) ? 1 : 0)
+    addT(@" hook=")
+    if bHookVoid
+        addT(@"void")
+    elseif bHooked AND NOT notReached(status)
+        addT(@"ok")
+    else
+        addT(@"none")
     emit()
     ' Let the debug output drain before END_SESSION ends the capture.
     waitms(300)
@@ -606,9 +627,10 @@ PRI printComparison(controlStatus, cHeard, cCmd0Last, cRuns, cIdleRung, initStat
 ' ladder brought the card to idle. A hooked init whose own last CMD0 was not idle and that ran
 ' no ladder means the hook did not take effect, so that case is decided first, whatever the
 ' control did. A control whose ladder brought the card to idle was silent to its own CMD0s and
-' recovered by the shipped ladder, whatever came after, so that case is decided next; a control that failed with its own last CMD0 not idle and no ladder idle
-' failed at CMD0, and only then does the hooked init's CMD0 step decide the conclusion. What
-' the probe cannot see is printed as not measured.
+' recovered by the shipped ladder, whatever came after, so that case is decided next; a control
+' that failed with its own last CMD0 not idle and no ladder idle failed at CMD0, and only then
+' does the hooked init's CMD0 step decide the conclusion. What the probe cannot see is printed
+' as not measured.
 '
 ' @param controlStatus - The control init's status
 ' @param cHeard - Some CMD0 of the control's own drew an R1
@@ -645,7 +667,7 @@ PRI printComparison(controlStatus, cHeard, cCmd0Last, cRuns, cIdleRung, initStat
     if runs == 0 AND hCmd0Last <> sd.R1_IN_IDLE
         ' The armed hook runs the ladder for every last own CMD0 that is not idle, so this is
         ' an instrument that did not work, whatever the control did.
-        addT(@"the hooked init's own last CMD0 was not idle and it ran no ladder: the ladder hook did not take effect (the ERROR: line above), so the pair measured nothing")
+        addT(@"the hooked init's own last CMD0 was not idle and it ran no ladder: the ladder hook did not take effect (the ERROR line above), so the pair measured nothing")
     elseif cIdleRung > 0
         ' The control's own CMD0s drew no R1 (the shipped init runs its ladder for nothing else)
         ' and its ladder brought the card to idle, so init went on past CMD0 either way.
@@ -683,9 +705,13 @@ PRI printComparison(controlStatus, cHeard, cCmd0Last, cRuns, cIdleRung, initStat
         addT(@"the control's CMD0 step did not end idle and the hooked init's own plain CMD0s did, after ")
         addPriorSources(cRuns, bStopCmd0)
         if cRuns == 0
-            addT(@": plain CMD0s were enough to reach idle; the ladder is not shown to have done anything")
+            ' Everything the hooked init sends before its CMD0s came before the idle one too.
+            addT(@": no ladder rung was needed, and the CMD0s are not singled out: ")
+            if bStopCmd0
+                addT(@"stop()'s hand-back, ")
+            addT(@"the 2 s pause and the hooked init's flush clocks, dummy bytes and CMD12 came before its idle CMD0 too; the ladder is not shown to have done anything")
         else
-            addT(@": the hooked ladder did not run; the card had met the control's ladder first, and whether that contributed is not measured, so plain CMD0s are not shown to be enough on their own")
+            addT(@": the hooked ladder did not run; the card had met the control's ladder first, and whether that contributed is not measured, so the hooked init's own steps are not shown to be enough on their own")
     elseif idleRung == 1
         addT(@"the control's CMD0 step did not end idle and the hooked ladder's rung 1, about one more plain CMD0, did, after ")
         addPriorSources(cRuns, bStopCmd0)
@@ -1482,7 +1508,8 @@ PRI printCall(cycle, p_what, callStatus)
 
 
 PRI callText(callStatus) : p_text
-' How to read a stability call's status: 1 is a read-back that differed, anything else a driver status.
+' How to read a stability call's status: 1 is a read-back that differed, anything else a
+' driver status.
 '
 ' @param callStatus - The call's status
 ' @returns p_text - The words

@@ -78,9 +78,19 @@ class OwedParsing(unittest.TestCase):
         text = "\n".join(restore_lines(500, first) + restore_lines(500, second))
         self.assertEqual(RR.owed(text), ([(500, second)], []))
 
-    def test_a_complete_set_followed_by_a_bare_restored_is_not_owed(self):
-        text = "\n".join(restore_lines(510, sector(32)) + ["Cog1  RESTORED lba=510"])
+    def test_a_set_printed_again_then_restored_is_not_owed(self):
+        # the found record, the record printed again with new counts, then the RESTORED line that closes the latest
+        text = "\n".join(restore_lines(510, sector(32)) + restore_lines(510, sector(33)) + ["Cog1  RESTORED lba=510"])
         self.assertEqual(RR.owed(text), ([], []))
+
+    def test_a_set_restored_then_printed_twice_owes_the_last(self):
+        a, b, c = sector(34), sector(35), sector(36)
+        text = "\n".join(restore_lines(520, a) + ["Cog1  RESTORED lba=520"] + restore_lines(520, b) + restore_lines(520, c))
+        self.assertEqual(RR.owed(text), ([(520, c)], []))
+
+    def test_a_complete_set_followed_by_a_partial_one_is_incomplete_and_not_owed(self):
+        text = "\n".join(restore_lines(530, sector(37)) + restore_lines(530, sector(38), offs=(0, 64, 128)))
+        self.assertEqual(RR.owed(text), ([], [(530, [192, 256, 320, 384, 448])]))
 
     def test_incomplete_set_is_reported_not_owed(self):
         data = sector(5)

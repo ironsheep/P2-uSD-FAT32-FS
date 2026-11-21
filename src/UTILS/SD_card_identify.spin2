@@ -56,7 +56,11 @@
 ''   "claimed unknown, CSD structure <n>" when the CSD gives no capacity this program decodes
 ''   (a structure other than 0 or 1, or a v1.0 block length under 512). A CSD v2.0 C_SIZE of
 ''   $3F_FFFF, past the SDXC maximum, claims 2^32 sectors, one more than a long holds: L1 shows
-''   that claim as 2048GB, and CATALOG-CARD's csd_sectors holds it at 4294967295. L1 carries
+''   that claim as 2048GB, and CATALOG-CARD's csd_sectors holds it at 4294967295. L1's class is
+''   SDSC when the OCR's CCS bit is clear. With it set, the class is SDHC or SDXC by the claimed
+''   size, and "SDHC/SDXC", the class not known, when the CSD claims no size or claims that
+''   2^32-sector one. The driver's cardSizeSectors() reads C_SIZE $3F_FFFF as 0, size not known,
+''   so the demo shell and the other card utilities print SDHC/SDXC for that card too. L1 carries
 ''   "crc7-BAD" or "date-INVALID" ahead of SN: when the CID's CRC7 does not match or its date is
 ''   not a month of 1 to 12 with the reserved bits clear. L3 reads "CSD unread" in place of the
 ''   claim when the CSD was not read. A reserved SD Status or SCR value prints "reserved".
@@ -88,10 +92,12 @@
 ''   only when the driver records checking on and the card answered init. A card sent none keeps
 ''   the record it had, which is 0 when checking was never recorded on. Of a CMD59(0) that was
 ''   sent, only one the card takes with a clean reply (no CRC-error, illegal-command, address or
-''   parameter bit) is recorded as off. A card that refuses a command does not execute it and
-''   keeps its state (Physical Layer 4.6.1), so one it refuses, on its CRC-7 or as illegal or
-''   with an address or parameter error, leaves the record on; and one that draws no reply at
-''   all leaves the record as it was. So 0 means the card took the CMD59(0), or checking was
+''   parameter bit) is recorded as off. A card that refuses a command on its CRC-7 or as illegal
+''   does not execute it and keeps its state (Physical Layer 4.6.1), so either refusal leaves the
+''   record on. 4.6.1 does not cover a refusal with an address or parameter error (R1 bits 5 and
+''   6, 7.3.2.1); the driver leaves the record on for that one too, as its own choice, because
+''   nothing shows the card took the command. One that draws no reply at all leaves the record
+''   as it was. So 0 means the card took the CMD59(0), or checking was
 ''   already recorded off. 1 means the card may still be checking: the CMD59(0) was refused, or
 ''   drew no reply, or, when checking was recorded on, stop() found the worker already stopped
 ''   and so sent the card nothing. STOP's status never carries the CMD59(0)'s result.
@@ -319,9 +325,11 @@ PUB go() | status, state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l
     ' firmware's placeholder CRCs. commandCRCChecking() is the driver's record. stop() sends
     ' CMD59(0) only when the driver records checking on and the card answered init; a card sent
     ' none keeps the record it had, 0 when checking was never recorded on. Only a CMD59(0) taken
-    ' with a clean reply is recorded as off. One refused, on its CRC-7 or with an illegal-command,
-    ' address or parameter bit, is not executed and leaves the record on, and one with no reply
-    ' leaves the record as it was. So 1 means the card may still be checking: the CMD59(0) was
+    ' with a clean reply is recorded as off. One refused on its CRC-7 or as illegal is not
+    ' executed (Physical Layer 4.6.1) and leaves the record on. 4.6.1 does not cover a refusal
+    ' with an address or parameter bit; the driver leaves the record on for it too, its own
+    ' choice, because nothing shows the card took the command. One with no reply leaves the
+    ' record as it was. So 1 means the card may still be checking: the CMD59(0) was
     ' refused or unanswered, or, when checking was recorded on, stop() found the worker already
     ' stopped.
     stopStatus := sd.stop()
@@ -412,7 +420,7 @@ PRI displayCardID() : answers | ocr, sizeMB, spiHz, psn, mdtYear, mdtMonth, ...
         sanitizeName(@oidKey, @cid_buf + 1, 2)
 
         p_mfr := ids.vendorGuess(mid)
-        p_type := getCardType(ocr, csdSectors <> 0)
+        p_type := getCardType(ocr, csdSectors <> 0 and csdSectors <> $FFFF_FFFF)
         p_spec := (scrSt == sd.SUCCESS) ? getSDSpecVersion(@scr_buf) : @"SD ?"
         p_mdt := formatMDT(mdtYear, mdtMonth)
         fmt.sFormatStr2(@flagTxt, 32, @"%s%s", (cidCrcOk == 0) ? @" crc7-BAD" : @emptyStr, (dateOk == 0) ? @" date-INVALID" : @emptyStr)
@@ -745,9 +753,16 @@ PRI getSDSpecVersion(^sd.scr_t p_scr) : p_version | scrStruct, sdSpec, spec3, sp
 
 PRI getCardType(ocr, bSizeKnown) : p_type
 ' Classify card as SDSC, SDHC or SDXC from the OCR CCS bit and the claimed capacity. A card
-' with CCS set whose CSD gave no capacity is SDHC or SDXC and no more can be said. The SDXC
+' with CCS set and no capacity to classify by is "SDHC/SDXC", the class not known. The SDXC
 ' boundary is the SDXC minimum the Physical Layer gives with the CSD v2.0 C_SIZE ranges:
 ' 67,108,864 sectors, C_SIZE $00_FFFF (SDHC ends at $00_FF5F).
+'
+' @param ocr - The OCR (bit 30 is CCS)
+' @param bSizeKnown - FALSE when the CSD was not read, claims no capacity this program decodes,
+'                     or claims the 2^32 sectors of C_SIZE $3F_FFFF, which the driver's
+'                     cardSizeSectors() reads as 0, size not known, so that the demo shell and
+'                     the other card utilities print the same class for that card
+' @returns p_type - Pointer to "SDSC", "SDHC", "SDXC" or "SDHC/SDXC"
 
     if (ocr & (1 << 30)) == 0
         p_type := @ctSDSC
@@ -776,8 +791,8 @@ PRI sizeText(sizeMB) : p_text
 
 
 PRI csdSectorCount(p_csd) : sectors | csdVer, cSize, cMult, readBlLen
-' The capacity in 512-byte sectors that a CSD claims, or 0 when it gives none (CSD structure 2,
-' which this program does not decode, or a v1.0 block length under 512).
+' The capacity in 512-byte sectors that a CSD claims, or 0 when it gives none (CSD structure 2
+' or 3, which this program does not decode, or a v1.0 block length under 512).
 '
 ' CSD v2.0: C_SIZE [69:48], capacity (C_SIZE + 1) x 512 KiB.
 ' CSD v1.0: C_SIZE [73:62], C_SIZE_MULT [49:47], READ_BL_LEN [83:80],

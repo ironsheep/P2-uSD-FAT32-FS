@@ -632,46 +632,68 @@ class CardGate(unittest.TestCase):
         for field in ("cid", "scr", "csd", "sdstatus", "sector0", "vbr"):
             marker = "%s=0" % field
             code, out = self.gate(self.step1_text(replace=(marker, "%s=-5" % field)), "--step1")
-            self.assertEqual(code, 1, "%s: %s" % (field, out))
-            self.assertIn("READ-FAILED", out)
+            self.assertEqual(code, CG.READ_FAILED, "%s: %s" % (field, out))
+            self.assertTrue(out.startswith("card gate: READ-FAILED ("), out)
             self.assertIn("%s=-5" % field, out)
 
     def test_step1_refuses_an_id_read_field_that_is_missing_or_not_a_number(self):
         for field in ("scr", "sector0", "vbr"):
             marker = "%s=0" % field
             code, out = self.gate(self.step1_text(replace=(marker, "")), "--step1")
-            self.assertEqual(code, 1, "%s missing: %s" % (field, out))
+            self.assertEqual(code, CG.READ_FAILED, "%s missing: %s" % (field, out))
             self.assertIn("%s=absent" % field, out)
             code, out = self.gate(self.step1_text(replace=(marker, "%s=x" % field)), "--step1")
-            self.assertEqual(code, 1, "%s non-numeric: %s" % (field, out))
+            self.assertEqual(code, CG.READ_FAILED, "%s non-numeric: %s" % (field, out))
             self.assertIn("%s=x" % field, out)
 
     def test_step1_refuses_a_cid_read_line(self):
         text = self.step1_text() + "[2026-11-20T10:00:30.000] Cog0    CID-READ: status=-7\n"
         code, out = self.gate(text, "--step1")
-        self.assertEqual(code, 1, out)
-        self.assertIn("READ-FAILED", out)
+        self.assertEqual(code, CG.READ_FAILED, out)
+        self.assertTrue(out.startswith("card gate: READ-FAILED ("), out)
         self.assertIn("CID-READ", out)
         code, out = self.gate(self.identify_log(cid_status=-7), "--step1")
-        self.assertEqual(code, 1, out)
+        self.assertEqual(code, CG.READ_FAILED, out)
         self.assertIn("CID-READ: status=-7", out)
+
+    def test_a_failed_read_has_an_exit_and_a_word_of_its_own(self):
+        # a failed read is the card's side failing, never a refusal of its identity: exit 3 and READ-FAILED, never the
+        # exit 1 and REFUSED a different card gets, nor the exit 2 and CANNOT JUDGE of a transcript that cannot be judged
+        self.assertEqual(CG.READ_FAILED, 3)
+        self.assertNotIn(CG.READ_FAILED, (CG.PERMIT, CG.REFUSE, CG.UNJUDGED))
+        code, out = self.gate(self.step1_text(replace=("sdstatus=0", "sdstatus=-2")), "--step1")
+        self.assertEqual(code, 3, out)
+        self.assertNotIn("REFUSED", out)
+        self.assertNotIn("CANNOT JUDGE", out)
+        doc = " ".join(CG.__doc__.split())
+        self.assertIn("3 READ-FAILED (--step1 only: a read of the card failed)", doc)
+        self.assertNotIn("1 refused (a different card), 2", doc)
+        self.assertNotIn("With --step1 the transcript is REFUSED (exit 1, READ-FAILED)", doc)
 
     def test_step1_refuses_a_failed_read_even_when_the_card_is_permitted_by_its_cid(self):
         code, out = self.gate(self.step1_text(replace=("sdstatus=0", "sdstatus=-2")))
         self.assertEqual(code, 0, out)
         code, out = self.gate(self.step1_text(replace=("sdstatus=0", "sdstatus=-2")), "--step1")
-        self.assertEqual(code, 1, out)
+        self.assertEqual(code, CG.READ_FAILED, out)
 
     def test_step1_refuses_a_mid_match_of_0(self):
         code, out = self.gate(self.step1_text(replace=("mid_match=1", "mid_match=0")), "--step1")
         self.assertEqual(code, 1, out)
         self.assertIn("MID-MATCH", out)
-        # SD_card_identify prints mid_match=0 for a different ID, for an init that held 0, and for its own failed CID read
-        self.assertIn("(a different ID, init could not read the CID and holds 0, or this identify's own CID read failed)", out)
+        # SD_card_identify prints mid_match=0 for a different ID, for an init that held 0, and for its own failed CID read;
+        # a failed CID read is READ-FAILED before this rule, so the message names only the two causes that reach it
+        self.assertIn("(a different ID, or init could not read the CID and holds 0)", out)
+        self.assertNotIn("CID read failed", out)
+        code, out = self.gate(self.identify_log(cid_status=-7).replace("mid_match=1", "mid_match=0"), "--step1")
+        self.assertEqual(code, CG.READ_FAILED, out)
+        self.assertNotIn("MID-MATCH", out)
 
     def test_step1_names_every_cause_of_crc_on_after_stop_1(self):
-        # the driver keeps its record as it was on a CMD59(0) the card refuses (Physical Layer 4.6.1: a refused command is
-        # not executed) or that draws no reply, and stop() sends nothing once the worker has stopped
+        # the driver keeps its record as it was on a CMD59(0) the card refuses or that draws no reply, and stop() sends
+        # nothing once the worker has stopped. Physical Layer 4.6.1 says a command refused on its CRC-7 or as illegal is
+        # not executed; it does not cover an address or parameter error (R1 bits 5 and 6, 7.3.2.1), which the driver
+        # treats the same because nothing shows the card took the command
+        self.assertIn("4.6.1 does not cover an address or parameter error", " ".join(CG.__doc__.split()))
         code, out = self.gate(self.step1_text(replace=("crc_on_after_stop=0", "crc_on_after_stop=1")), "--step1")
         self.assertEqual(code, 2, out)
         for cause in ("CMD59(0) was refused (on its CRC-7 or with an illegal-command, address or parameter bit)",

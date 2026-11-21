@@ -1302,8 +1302,9 @@ _card_gate() {
 
 # --- Restore replay ----------------------------------------------------------------
 # A suite that overwrites a sector it must give back prints the sector's bytes first
-# (RESTORE lba=<n> off=<0..448> bytes=<hex>, 8 lines) and RESTORED lba=<n> once it has written the
-# sector back. A suite that ends by timeout, a silence stop or a kill never prints the second, and
+# (RESTORE lba=<n> off=<0..448> bytes=<hex>, 8 lines) and RESTORED lba=<n> once nothing is owed for
+# it: the sector was written back and read back, was never written, or its record is withdrawn
+# (restore_replay.py's docstring gives the three). A suite that ends by timeout, a silence stop or a kill never prints the second, and
 # nothing on the card side knows what the sector held. restore_replay.py reads the suite's log
 # (for each lba the last event decides; a complete set with no later RESTORED is owed), the sectors
 # are written back through diagnostic-tests/SD_sector_restore.spin2, and the vehicle reads each one

@@ -30,12 +30,16 @@
 # and not a '#' comment must be <key>=<value> with a key this file or rv_compare_expect reads
 # (EXPECT_KEYS below), each key stated once; a key whose empty value means something (defines,
 # scored_nothing, failed_tests, not_run) may be empty, every other must hold a value, and a needle
-# key (lines, host_expect, host_clock) must hold at least one needle that is not empty. One class of
-# character is whitespace in all three rules, [[:space:]] (space, tab, and the vertical tab, form
-# feed and carriage return): a line of only those is blank, a value of only those is empty, and a
-# needle list of only those and '|' has nothing to find. A misspelled key, a second copy, or a
-# needle list with nothing to find would otherwise leave its check unmade while the arm still
-# matched, so each is a failure (EXPECT).
+# key (lines, host_expect, host_clock) must hold at least one needle that is not empty, and no
+# needle of only whitespace. One class of character is whitespace in every rule, [[:space:]]
+# (space, tab, and the vertical tab, form feed and carriage return): a line of only those is blank,
+# a value of only those is empty, a needle list of only those and '|' has nothing to find, and a
+# needle of only those, between two '|' or at either end of the list, is refused. The comparators
+# skip an empty needle and look for any other as it stands, so a needle of a space would be found
+# in almost any log and one of a tab in almost none. A misspelled key, a second copy, a needle list
+# with nothing to find or a needle of only whitespace would otherwise leave its check unmade, or
+# fail it for nothing, while the arm still read as judged, so each is a failure (EXPECT).
+# test_run_apparatus_keys.sh proves these rules.
 #
 # HOW IT JUDGES. Each run's log, the one run_test.sh names on its "Log file:" line, and its exit
 # code go to rv_compare_expect, the function check_runner_verdicts.sh proves against canned logs.
@@ -51,9 +55,10 @@
 #                 whether the other arm did not run before this one or ran and left no readable log
 # Each of these is read from the run's own log with lib_verdict.sh's functions, so a host rule
 # whose effect the framework's own failure would hide (the exit is 5 either way) is still shown
-# to fire. One line is printed per run: MATCH, or MISMATCH with every disagreement. A probe source
-# with no .expect for its probe build or for its control build is reported as MISSING, so a twin
-# cannot drop out unnoticed.
+# to fire. app_host_checks() below makes the three, and test_run_apparatus_checks.sh proves it
+# against canned logs, a failing and a holding one for each. One line is printed per run: MATCH,
+# or MISMATCH with every disagreement. A probe source with no .expect for its probe build or for
+# its control build is reported as MISSING, so a twin cannot drop out unnoticed.
 #
 # Every probe downloads to the P2. The filemap probe and the mount arms need a FAT32 card in the
 # socket; the filemap probe writes three free clusters, three FAT cells per FAT and one root
@@ -88,7 +93,7 @@
 
 set +e
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ "$(basename "$SCRIPT_DIR")" != "tools" ]]; then
     echo "run_apparatus: REFUSING -- this script must sit in tools/, beside run_test.sh" >&2
     exit 2
@@ -97,6 +102,72 @@ if ! . "$SCRIPT_DIR/lib_verdict.sh"; then
     echo "run_apparatus: REFUSING -- cannot source $SCRIPT_DIR/lib_verdict.sh" >&2
     exit 2
 fi
+
+# app_host_checks <log> <expect file> <run directory> -- the three keys judged here (HOW IT JUDGES
+# above), on one run's readable log: host_expect against rv_scan_markers' RV_EXP_WHY, host_clock
+# against its RV_CLK_WHY, and nonce_differs_from against the log of the arm it names, which that
+# arm's <name>.logpath in the run directory points to. A key the .expect does not state is not
+# judged. Sets APP_HOST_DIFF to every disagreement, '; ' separated, or to nothing when every stated
+# key holds.
+app_host_checks() {
+    local log="$1" exp="$2" run_dir="$3" want needle other line nonce_re this_nonce other_nonce other_log other_ran
+    local -a needles
+    APP_HOST_DIFF=""
+    rv_scan_markers "$log"
+    if want="$(rv_expect_get "$exp" host_expect)"; then
+        IFS='|' read -r -a needles <<< "$want" || true
+        for needle in "${needles[@]}"; do
+            [[ -n "$needle" ]] || continue
+            if [[ "$RV_EXP_WHY" != *"$needle"* ]]; then
+                APP_HOST_DIFF="${APP_HOST_DIFF}${APP_HOST_DIFF:+; }host_expect: not found [$needle] in [$RV_EXP_WHY]"
+            fi
+        done
+    fi
+    if want="$(rv_expect_get "$exp" host_clock)"; then
+        IFS='|' read -r -a needles <<< "$want" || true
+        for needle in "${needles[@]}"; do
+            [[ -n "$needle" ]] || continue
+            if [[ "$RV_CLK_WHY" != *"$needle"* ]]; then
+                APP_HOST_DIFF="${APP_HOST_DIFF}${APP_HOST_DIFF:+; }host_clock: not found [$needle] in [$RV_CLK_WHY]"
+            fi
+        done
+    fi
+    if other="$(rv_expect_get "$exp" nonce_differs_from)"; then
+        nonce_re='\* PER-RUN NONCE: (\$[0-9A-F]{4}_[0-9A-F]{4})'
+        this_nonce=""
+        other_nonce=""
+        other_log=""
+        other_ran=false                               # a .logpath is written for every arm that runs, a log or none
+        if [[ -r "$run_dir/$other.logpath" ]]; then
+            other_ran=true
+            other_log="$(head -1 "$run_dir/$other.logpath")"
+        fi
+        # Read from the cleaned text, where a line the capture split at a timestamp is whole.
+        _rv_clean "$log"
+        line="$(printf '%s\n' "$RV_CLEAN_TEXT" | LC_ALL=C grep -aoE -- "$nonce_re" | tail -1)"
+        [[ "$line" =~ $nonce_re ]] && this_nonce="${BASH_REMATCH[1]}"
+        if [[ -n "$other_log" && -r "$other_log" ]]; then
+            _rv_clean "$other_log"
+            line="$(printf '%s\n' "$RV_CLEAN_TEXT" | LC_ALL=C grep -aoE -- "$nonce_re" | tail -1)"
+            [[ "$line" =~ $nonce_re ]] && other_nonce="${BASH_REMATCH[1]}"
+        fi
+        if [[ "$other_ran" != true ]]; then
+            APP_HOST_DIFF="${APP_HOST_DIFF}${APP_HOST_DIFF:+; }nonce_differs_from: $other did not run before this arm in this run, so there is no nonce to compare"
+        elif [[ -z "$other_log" || ! -r "$other_log" ]]; then
+            APP_HOST_DIFF="${APP_HOST_DIFF}${APP_HOST_DIFF:+; }nonce_differs_from: $other ran and left no readable log${other_log:+ ($other_log)}, so there is no nonce to compare"
+        elif [[ -z "$this_nonce" || -z "$other_nonce" ]]; then
+            APP_HOST_DIFF="${APP_HOST_DIFF}${APP_HOST_DIFF:+; }nonce_differs_from: a PER-RUN NONCE line is missing (this run [$this_nonce], $other [$other_nonce])"
+        elif [[ "$this_nonce" == "$other_nonce" ]]; then
+            APP_HOST_DIFF="${APP_HOST_DIFF}${APP_HOST_DIFF:+; }nonce_differs_from: this run's nonce $this_nonce is $other's: two runs gave the same nonce"
+        fi
+    fi
+    return 0
+}
+
+# Sourced (test_run_apparatus_checks.sh sources it to prove app_host_checks), the file stops here:
+# the function above is defined, and nothing is checked, built or run.
+[[ "${BASH_SOURCE[0]}" != "$0" ]] && return 0
+
 cd "$SCRIPT_DIR" || exit 2
 
 APP_REL="../src/regression-tests/apparatus"           # relative to tools/, as run_test.sh takes it
@@ -123,6 +194,8 @@ RT_apparatus_cogs.left_noted_failed
 RT_apparatus_cogs.left_refused
 RT_apparatus_cogs.left_refused_failed
 RT_apparatus_cogs.left_refused_running
+RT_apparatus_cogs.left_relaunched
+RT_apparatus_cogs.left_suite_stopped
 RT_apparatus_cogs.no_observer
 RT_apparatus_cogs.suite_lingers
 RT_apparatus_declare
@@ -144,6 +217,7 @@ RT_apparatus_declare.suite_descending
 RT_apparatus_declare.suite_duplicate
 RT_apparatus_declare.suite_past_track
 RT_apparatus_declare.suite_test_past
+RT_apparatus_declare.suite_test_zero
 RT_apparatus_declare.suite_zero_tests
 RT_apparatus_expect
 RT_apparatus_expect.all_not_run
@@ -440,6 +514,16 @@ for exp in "$APP_REL"/*.expect; do
             elif _app_has_word "$key" "$EXPECT_KEYS_NEEDLES" && [[ -z "${value//[|[:space:]]/}" ]]; then
                 echo "EXPECT   $name: $key= is stated with nothing to find"
                 FAILED=$((FAILED + 1))
+            elif _app_has_word "$key" "$EXPECT_KEYS_NEEDLES"; then
+                # Split as the comparators split it: they skip an empty needle and look for any other as it stands.
+                IFS='|' read -r -a key_needles <<< "$value" || true
+                for key_needle in "${key_needles[@]}"; do
+                    if [[ -n "$key_needle" && -z "${key_needle//[[:space:]]/}" ]]; then
+                        echo "EXPECT   $name: $key= holds a needle of only whitespace, which would be looked for as it stands"
+                        FAILED=$((FAILED + 1))
+                        break
+                    fi
+                done
             fi
         fi
     done < "$exp"
@@ -567,54 +651,10 @@ for exp in "$APP_REL"/*.expect; do
         if [[ "$RV_BUILD_DEFINES_RECORDED" != 1 || "$(_app_words_sorted "$RV_BUILD_DEFINES")" != "$(_app_words_sorted "$want_defs")" ]]; then
             diff_extra="${diff_extra}${diff_extra:+; }build: the log's BUILD defines= is [$RV_BUILD_DEFINES], the .expect builds [$(_app_words_sorted "$want_defs")]"
         fi
-        # The host's own readings, which the framework's verdict cannot show.
-        rv_scan_markers "$log"
-        if want="$(rv_expect_get "$exp" host_expect)"; then
-            IFS='|' read -r -a needles <<< "$want" || true
-            for needle in "${needles[@]}"; do
-                [[ -n "$needle" ]] || continue
-                if [[ "$RV_EXP_WHY" != *"$needle"* ]]; then
-                    diff_extra="${diff_extra}${diff_extra:+; }host_expect: not found [$needle] in [$RV_EXP_WHY]"
-                fi
-            done
-        fi
-        if want="$(rv_expect_get "$exp" host_clock)"; then
-            IFS='|' read -r -a needles <<< "$want" || true
-            for needle in "${needles[@]}"; do
-                [[ -n "$needle" ]] || continue
-                if [[ "$RV_CLK_WHY" != *"$needle"* ]]; then
-                    diff_extra="${diff_extra}${diff_extra:+; }host_clock: not found [$needle] in [$RV_CLK_WHY]"
-                fi
-            done
-        fi
-        if other="$(rv_expect_get "$exp" nonce_differs_from)"; then
-            nonce_re='\* PER-RUN NONCE: (\$[0-9A-F]{4}_[0-9A-F]{4})'
-            this_nonce=""
-            other_nonce=""
-            other_log=""
-            other_ran=false                           # a .logpath is written for every arm that runs, a log or none
-            if [[ -r "$OUT_DIR/$other.logpath" ]]; then
-                other_ran=true
-                other_log="$(head -1 "$OUT_DIR/$other.logpath")"
-            fi
-            # Read from the cleaned text, where a line the capture split at a timestamp is whole.
-            _rv_clean "$log"
-            line="$(printf '%s\n' "$RV_CLEAN_TEXT" | LC_ALL=C grep -aoE -- "$nonce_re" | tail -1)"
-            [[ "$line" =~ $nonce_re ]] && this_nonce="${BASH_REMATCH[1]}"
-            if [[ -n "$other_log" && -r "$other_log" ]]; then
-                _rv_clean "$other_log"
-                line="$(printf '%s\n' "$RV_CLEAN_TEXT" | LC_ALL=C grep -aoE -- "$nonce_re" | tail -1)"
-                [[ "$line" =~ $nonce_re ]] && other_nonce="${BASH_REMATCH[1]}"
-            fi
-            if [[ "$other_ran" != true ]]; then
-                diff_extra="${diff_extra}${diff_extra:+; }nonce_differs_from: $other did not run before this arm in this run, so there is no nonce to compare"
-            elif [[ -z "$other_log" || ! -r "$other_log" ]]; then
-                diff_extra="${diff_extra}${diff_extra:+; }nonce_differs_from: $other ran and left no readable log${other_log:+ ($other_log)}, so there is no nonce to compare"
-            elif [[ -z "$this_nonce" || -z "$other_nonce" ]]; then
-                diff_extra="${diff_extra}${diff_extra:+; }nonce_differs_from: a PER-RUN NONCE line is missing (this run [$this_nonce], $other [$other_nonce])"
-            elif [[ "$this_nonce" == "$other_nonce" ]]; then
-                diff_extra="${diff_extra}${diff_extra:+; }nonce_differs_from: this run's nonce $this_nonce is $other's: two runs gave the same nonce"
-            fi
+        # The host's own readings, which the framework's verdict cannot show (app_host_checks above).
+        app_host_checks "$log" "$exp" "$OUT_DIR"
+        if [[ -n "$APP_HOST_DIFF" ]]; then
+            diff_extra="${diff_extra}${diff_extra:+; }$APP_HOST_DIFF"
         fi
     fi
     if [[ -z "$diff_extra" ]]; then

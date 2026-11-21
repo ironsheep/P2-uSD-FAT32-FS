@@ -27,8 +27,11 @@
 # each suite, the load arm, the capacity check, every reformat), and every way it can fail (no answer, any exit but 0,
 # another card, the never-format card, a transcript that is not whole) stops or blocks before the write. The formatter is
 # built per card with its bench defines and pinned to the visit's own build; its FORMAT-REFUSED line is never retried
-# but for the card table's bad-crc and degenerate (a misread, retried once behind its own gate), each of the table's
-# words is routed by the runner, and a format that read the card without printing FORMAT-PERMITTED for the visit's PSN blocks every later write. A
+# but for the card table's bad-crc and degenerate of a CID that is not step 1's (a misread, retried once behind its own
+# gate; of step 1's own CID they are a disagreement of the two gates and end the visit), each of the table's words is
+# routed by the runner, and a format that read the card without printing FORMAT-PERMITTED for the visit's PSN blocks
+# every later write. An identify that answers but one of whose reads failed (the card gate's READ-FAILED) is the card's
+# side failing, at step 1, at a write gate and at an identify after a hang, never an identity refusal. A
 # never-format marker file that changes during the visit refuses it at step 1, at the next write gate or identify after a
 # hang (a --census-only one too), or straight before the next write's own run_test.sh call.
 # The pinned copies are what runs, a mid-visit edit to the tree changes nothing or stops the visit, the folder moves
@@ -284,9 +287,26 @@ mkrefused ident_other wrong-card fmt_refused_wrong.log
 mkrefused ident_violet never-format fmt_refused_never.log
 mkrefused none unread fmt_refused_unread.log
 # the card table's own words, as cardPermitted() prints refusalToken()'s answer
-for w in never-format-row never-format-psn near-miss bad-table bad-crc degenerate; do
+for w in never-format-row never-format-psn near-miss bad-table; do
     mkrefused ident_violet "$w" "fmt_refused_$w.log"
 done
+# bad-crc and degenerate as a misread: the CID the formatter read is not step 1's, and fails as its word says (the violet
+# CID with byte 15 wrong; the violet CID with manufacturer ID $FF and its CRC-7 computed again)
+sed 's/\(REG-CID: .*\) \$4D/\1 $4F/' "$STUB/fixtures/ident_violet.log" > "$STUB/fixtures/ident_cid_badcrc.log"
+mkfix ident_violet ident_cid_mid_ff.log --set-byte 0=FF
+mkrefused ident_cid_badcrc bad-crc fmt_refused_bad-crc.log
+mkrefused ident_cid_mid_ff degenerate fmt_refused_degenerate.log
+# the same words for step 1's own CID, which the card gate permitted: the host and target gates disagree
+for w in bad-crc degenerate; do
+    mkrefused ident_violet "$w" "fmt_refused_same_$w.log"
+done
+# an identify that answers, names the card, and one of whose reads failed (READ-FAILED): the SD Status read
+sed 's/sdstatus=0/sdstatus=-2/' "$STUB/fixtures/ident_violet.log" > "$STUB/fixtures/ident_sdstatus.log"
+# an identify whose CID read failed, as SD_card_identify prints it: a CID-READ line in place of REG-CID, no serial
+# number printed anywhere, and answers=0 (answers is 1 only when L1 was printed)
+sed -e 's/REG-CID: .*/CID-READ: status=-7/' -e 's/ID-READ: cid=0/ID-READ: cid=-7/' -e 's/mid_match=1/mid_match=0/' \
+    -e 's/IDENTIFY-RESULT: answers=1/IDENTIFY-RESULT: answers=0/' \
+    "$STUB/fixtures/ident_violet.log" | grep -avE 'L1:|CATALOG-CARD:|CARD-ID:|SILICON-KEY:|REG-CRC7:' > "$STUB/fixtures/ident_cidread.log"
 # a stuck line: the formatter read a CID whose bytes 0-14 are all equal, printed it, and refused it unread
 { echo "[2026-11-20T10:00:00.000] Cog0  REG-CID: \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55"
   sed 's/CID-READ: status=-7/CID-READ: status=0/' "$STUB/fixtures/fmt_refused_unread.log"; } > "$STUB/fixtures/fmt_refused_stuck.log"
@@ -620,6 +640,27 @@ expect_eq "no answer at step 1: nothing else ran" "$(calls)" "$IDN "
 expect_has "no answer at step 1 is recorded" "$(canary 00000F14)" "did not answer the cold identify"
 expect_eq "no answer at step 1: the folder is under _refused/" "$(ls -d "$T/logs/catalog"/_refused/00000F14-*/ 2>/dev/null | wc -l | tr -d ' ')" 1
 
+# a cold identify that answers, names the card, and one of whose reads failed: READ-FAILED is the card's side failing,
+# never a refusal of the card: nothing written, the rest skipped and recorded, a power cycle owed (plan 4.1 and 8: 10)
+reset
+queue SD_card_identify "0 ident_sdstatus.log"
+run '$00000F14'
+expect_eq "a failed read at step 1 ends the visit 10, not 20" "$RC" 10
+expect_eq "a failed read at step 1: nothing but the identify ran" "$(calls)" "$IDN "
+expect_has "a failed read at step 1 is a READ-FAILED canary with the gate's line" "$(canary 00000F14)" "step 1: READ-FAILED: card gate: READ-FAILED (step-1 transcript: the ID-READ line shows sdstatus=-2"
+expect_has "a failed read at step 1 names the plan's end" "$(canary 00000F14)" "a power cycle and one retry are Stephen's (plan section 8"
+expect_lacks "a failed read at step 1 is not a refusal of the card" "$OUTTXT" "the card gate refuses"
+expect_has "a failed read at step 1: every later step is recorded as skipped for it" "$(grep '^3a	' "$(cdir 00000F14)/steps.tsv")" "a read of the card failed at the cold identify (READ-FAILED)"
+expect_eq "a failed read at step 1: the folder is under _refused/" "$(ls -d "$T/logs/catalog"/_refused/00000F14-*/ 2>/dev/null | wc -l | tr -d ' ')" 1
+expect_eq "a failed read at step 1: no seating folder" "$([ -d "$T/logs/catalog/00000F14" ] && echo yes || echo no)" no
+# a cold identify whose CID read failed says answers=0: the same exit, 10, as a card that does not answer, never 20
+reset
+queue SD_card_identify "0 ident_cidread.log"
+run '$00000F14'
+expect_eq "a failed CID read at step 1 ends the visit 10, not 20" "$RC" 10
+expect_eq "a failed CID read at step 1: nothing but the identify ran" "$(calls)" "$IDN "
+expect_lacks "a failed CID read at step 1 is not a refusal of the card" "$OUTTXT" "REFUSED"
+
 reset
 queue SD_card_identify "0 ident_badcid.log"      # the serial number is right, the CID's CRC-7 byte is not
 run '$00000F14'
@@ -920,6 +961,40 @@ for code in 1 2 64 137; do
     expect_eq "a pre-reformat identify that exits $code: no reformat" "$(calls)" "$PRE_RF"
 done
 
+# --- a write gate whose identify answers but one of whose reads failed (READ-FAILED): the card's side, not 30 ----------
+reset
+idq 1 "0 ident_violet.log"
+queue SD_card_identify "0 ident_sdstatus.log"    # the gate of 3a: the SD Status read failed
+run '$00000F14'
+expect_eq "a failed read at a write gate ends the visit 10, not 30" "$RC" 10
+expect_eq "a failed read at the gate of 3a: 3a and everything after it are not run" "$(calls)" "$IDN $FMT $IDN "
+expect_has "the gate of 3a records READ-FAILED with the gate's line" "$(canary 00000F14)" "step pre-3a: READ-FAILED: card gate: READ-FAILED (step-1 transcript: the ID-READ line shows sdstatus=-2"
+expect_has "the READ-FAILED canary names the plan's end" "$(canary 00000F14)" "the next swap is its power cycle (plan section 4.1, exit 3's row, and section 8: exit 10)"
+expect_lacks "a failed read at a write gate is no CARD-GATE refusal" "$(canary 00000F14)" "CARD-GATE"
+expect_lacks "a failed read at a write gate is no infrastructure stop" "$OUTTXT" "infrastructure fault"
+expect_has "the skipped steps name the failed read" "$(grep '^3b	' "$T/logs/catalog/00000F14/steps.tsv")" "a read of the card failed at the identify before step 3a (READ-FAILED)"
+expect_has "the census is skipped and recorded too" "$(grep '^4	' "$T/logs/catalog/00000F14/steps.tsv")" "skipped"
+expect_has "the run's last line names the failed read" "$OUTTXT" "DONE WITH SKIPS: a read of the card failed at the identify before step 3a (READ-FAILED)"
+expect_eq "a failed read at a write gate: a seating, under <PSN>/, ending 10" "$(tail -1 "$T/logs/catalog/00000F14/build.txt")" "visit_exit=10"
+# a gate whose CID read failed says answers=0: a card that does not answer (10), never a card gate stop (30)
+reset
+idq 3 "0 ident_violet.log"
+queue SD_card_identify "0 ident_cidread.log"     # the gate of 3c
+run '$00000F14'
+expect_eq "a failed CID read at a write gate ends the visit 10, not 30" "$RC" 10
+expect_eq "a failed CID read at the gate of 3c: 3c is not run" "$(calls)" "$IDN $FMT $IDN $CRC $IDN $REG $IDN "
+expect_has "the failed CID read is a card that does not answer" "$(canary 00000F14)" "step pre-3c: the card does not answer the identify before step 3c"
+expect_lacks "a failed CID read is not taken for a card that prints another serial number" "$(canary 00000F14)" "prints serial number ''"
+expect_lacks "a failed CID read is not IDENTITY-CHANGED" "$(canary 00000F14)" "IDENTITY-CHANGED"
+# a failed read in a transcript that names another card is still the other card: 30
+reset
+idq 1 "0 ident_violet.log"
+sed 's/sdstatus=0/sdstatus=-2/' "$STUB/fixtures/ident_other.log" > "$STUB/fixtures/ident_other_sdstatus.log"
+queue SD_card_identify "0 ident_other_sdstatus.log"
+run '$00000F14'
+expect_eq "a failed read in an identify that names another card stops the visit 30" "$RC" 30
+expect_eq "another card with a failed read: 3a never ran" "$(calls)" "$IDN $FMT $IDN "
+
 # --- every write has its own gate: a card swapped between two writes is found before the second ----------------------
 reset
 idq 3 "0 ident_violet.log"
@@ -1000,7 +1075,8 @@ expect_has "the missing guard line is a FORMAT-UNGUARDED canary" "$(canary 00000
 expect_eq "a format with no guard line: nothing more is written, the read-only steps run" "$(calls)" "$IDN $FMT $CEN $IDN "
 expect_has "the skipped writing steps name the missing guard" "$(grep '^3a	' "$T/logs/catalog/00000F14/steps.tsv")" "does not show its write guard"
 expect_has "step 2 says what blocked the writes" "$OUTTXT" "writing steps will be skipped: the formatter's transcript does not show its write guard"
-expect_lacks "a format that said FORMAT SUCCESSFUL is not reported as one that did not complete" "$OUTTXT" "did not complete"
+expect_lacks "a format that said FORMAT SUCCESSFUL is not reported as one that failed" "$(canary 00000F14)" "the formatter failed twice"
+expect_lacks "a format that said FORMAT SUCCESSFUL is not retried" "$(canary 00000F14)" "retried once"
 reset
 queue SD_format_card "0 fmt_guard_other.log"
 run '$00000F14'
@@ -1090,6 +1166,52 @@ queue SD_format_card "5 fmt_refused_never-format-row.log"
 run '$00000F14'
 expect_eq "a bad-crc refusal, then never-format-row at the retry, ends the visit 20" "$RC" 20
 expect_eq "a never-format-row refusal at the retry: nothing runs after it" "$(calls)" "$IDN $FMT $IDN $FMT "
+# bad-crc and degenerate of step 1's own CID, which the card gate permitted: the host and target gates disagree. That
+# is never a misread: no retry, the visit ends 20
+for w in bad-crc degenerate; do
+    reset
+    queue SD_format_card "5 fmt_refused_same_$w.log"
+    run '$00000F14'
+    expect_eq "a $w refusal of step 1's own CID ends the visit 20" "$RC" 20
+    expect_eq "a $w refusal of step 1's own CID is not retried" "$(calls)" "$IDN $FMT "
+    expect_has "a $w refusal of step 1's own CID is a GATE-DISAGREEMENT" "$(canary 00000F14)" "step 2: GATE-DISAGREEMENT: FORMAT-REFUSED reason=$w: card_gate.py permitted this card's CID and the formatter's card table refused that same CID (card gate: same card as the cold identify"
+    expect_lacks "a $w refusal of step 1's own CID is not called a misread" "$(canary 00000F14)" "could not trust"
+    expect_has "a $w refusal of step 1's own CID ends as a refusal naming the disagreement" "$OUTTXT" "REFUSED: the card gate and the formatter's card table disagree on \$00000F14 (reason=$w)"
+    expect_eq "a $w disagreement: the folder is under _refused/" "$(ls -d "$T/logs/catalog"/_refused/00000F14-*/ 2>/dev/null | wc -l | tr -d ' ')" 1
+done
+# the misread fixtures refuse a CID that really fails as their word says, and is not step 1's
+expect_has "the bad-crc misread's CID is not step 1's" "$(grep -a 'REG-CID' "$STUB/fixtures/fmt_refused_bad-crc.log")" "\$76 \$4F"
+# a format that failed on the card's side after it read the card, then a misread at the retry: the retry's record says
+# what is known of the first attempt (it may have written), never "nothing was written ... a second time"
+reset
+queue SD_format_card "0 format_fail_cid.log"
+queue SD_format_card "5 fmt_refused_bad-crc.log"
+run '$00000F14'
+expect_eq "a card-side failure, then a misread at the retry, is the formatter failing twice (11)" "$RC" 11
+expect_has "the retry's misread says this attempt wrote nothing and the first may have" "$(canary 00000F14)" "step 2-retry: FORMAT-REFUSED reason=bad-crc: the formatter read a CID it could not trust and refused it before its first write; nothing was written to the card by this attempt; the first attempt was a format that read the card and then failed on the card's side, and it may have written"
+expect_lacks "the retry's misread does not say the card was kept clean twice" "$(canary 00000F14)" "a second time"
+# the same after a first attempt that could not initialize the card: that one wrote nothing
+reset
+queue SD_format_card "5 fmt_initfail.log"
+queue SD_format_card "5 fmt_refused_degenerate.log"
+run '$00000F14'
+expect_has "after an init failure, the retry's misread says the first attempt wrote nothing" "$(canary 00000F14)" "nothing was written to the card by this attempt; the first attempt was a format that could not initialize the card and stopped before its write guard, so it wrote nothing"
+# a misread whose step the visit stops on (run_test.sh exit 2, a partial run) is not retried, and its record says so
+reset
+queue SD_format_card "2 fmt_refused_bad-crc.log"
+run '$00000F14'
+expect_eq "a misread refusal under run_test.sh exit 2 stops the visit 30" "$RC" 30
+expect_eq "a misread refusal under exit 2 is not retried" "$(calls)" "$IDN $FMT "
+expect_has "that misread's record says it is not retried and the visit stops" "$(canary 00000F14)" "step 2: FORMAT-REFUSED reason=bad-crc: the formatter read a CID it could not trust and refused it before its first write; nothing was written to the card, and it is not retried: the visit stops"
+expect_lacks "that misread's record never says it is retried" "$(canary 00000F14)" "retried once behind its own write gate"
+# a misread word over a CID that cannot be compared with step 1's (two REG-CID lines): not shown to be a misread
+reset
+{ grep -a 'REG-CID:' "$STUB/fixtures/ident_other.log" | head -1; cat "$STUB/fixtures/fmt_refused_bad-crc.log"; } > "$STUB/fixtures/fmt_refused_twocid.log"
+queue SD_format_card "5 fmt_refused_twocid.log"
+run '$00000F14'
+expect_eq "a bad-crc refusal whose CID cannot be compared ends the visit 20" "$RC" 20
+expect_eq "a bad-crc refusal whose CID cannot be compared is not retried" "$(calls)" "$IDN $FMT "
+expect_has "that refusal says it is not shown to be a misread" "$(canary 00000F14)" "cannot be compared with step 1's"
 reset
 queue SD_format_card "5 fmt_refused_unread.log"
 run '$00000F14'
@@ -1303,6 +1425,64 @@ for fx in nocid broken crcon; do
     expect_eq "an identify after a hang that is not whole ($fx) stops the visit with 30" "$RC" 30
     expect_eq "an identify after a hang that is not whole ($fx): no reformat" "$(calls)" "$HUNG_3E"
 done
+# an identify after a hang that answers but one of whose reads failed: the card answers, so the hang is recorded and the
+# reformat follows (plan 4.1, exit 3's row), but behind a write gate of its own, since that identify clears no write
+reset
+queue SD_RT_mount_tests "3 suite_hang.log"
+idq 6 "0 ident_violet.log"
+queue SD_card_identify "0 ident_sdstatus.log"   # R1
+run '$00000F14'
+expect_eq "a failed read at the identify after a hang does not stop the visit (30): the pass goes on" "$RC" 0
+expect_eq "a failed read at R1: its own gate, then the reformat, then the rest" "$(calls)" \
+    "$HUNG_3E$IDN $FMT $CEN $IDN $HS $IDN $FMT $IDN $EI $IDN "
+expect_eq "a failed read at R1: every write is straight after an identify" "$(writes_gated "$(calls)")" ok
+expect_has "R1 records READ-FAILED and that it clears no write" "$(canary 00000F14)" "step R1: READ-FAILED: card gate: READ-FAILED (step-1 transcript: the ID-READ line shows sdstatus=-2"
+expect_has "R1's record says the reformat waits on its own gate" "$(canary 00000F14)" "this identify clears no write, so the reformat that follows the hang waits on a write gate of its own"
+expect_has "the reformat after R1 had its own gate identify" "$(ls "$T/logs/catalog/00000F14")" "pre-rf-after-3e-identify-before-rf-after-3e.log"
+expect_lacks "a failed read at R1 is no CARD-GATE stop" "$(canary 00000F14)" "CARD-GATE"
+# and when the reformat's own gate fails a read too, the card's remaining steps are skipped (10)
+reset
+queue SD_RT_mount_tests "3 suite_hang.log"
+idq 6 "0 ident_violet.log"
+idq 2 "0 ident_sdstatus.log"                    # R1 and the reformat's gate
+run '$00000F14'
+expect_eq "a failed read at R1 and at the reformat's gate ends the visit 10" "$RC" 10
+expect_eq "a failed read at R1 and at the reformat's gate: no reformat" "$(calls)" "$HUNG_3E$IDN "
+expect_has "the reformat's gate records the failed read" "$(canary 00000F14)" "step pre-rf-after-3e: READ-FAILED"
+# a --census-only census hang whose identify after it answers with a failed read: no reformat follows, so it ends as a
+# write gate's failed read does (10, a power cycle owed), never an infrastructure stop
+reset
+queue SD_card_census "3 suite_hang.log"
+idq 1 "0 ident_violet.log"
+queue SD_card_identify "0 ident_sdstatus.log"
+run --census-only '$00000F14'
+expect_eq "census-only: a failed read at the identify after a census hang ends 10, not 30" "$RC" 10
+expect_eq "census-only: a failed read at R1: no reformat" "$(calls)" "$IDN $CEN $IDN "
+expect_has "census-only: R1 records READ-FAILED and the plan's end" "$(canary 00000F14)" "step R1: READ-FAILED: card gate: READ-FAILED (step-1 transcript: the ID-READ line shows sdstatus=-2"
+expect_has "census-only: R1's record says no reformat follows and a power cycle is owed" "$(canary 00000F14)" "no reformat follows (a --census-only visit writes nothing): nothing more is written; the card's remaining steps are skipped and recorded, and the next swap is its power cycle"
+expect_lacks "census-only: R1's record promises no reformat" "$(canary 00000F14)" "waits on a write gate of its own"
+expect_has "census-only: the run's last line names the failed read" "$OUTTXT" "STOPPED: the census hung, and a read of the card failed at the identify after the hang in step 4 (READ-FAILED)"
+# the same in a full visit whose writes are already blocked: no reformat follows, the read-only steps after it are
+# skipped and recorded (10)
+reset
+queue SD_format_card "0 fmt_unguarded.log"
+queue SD_card_census "3 suite_hang.log"
+idq 1 "0 ident_violet.log"
+queue SD_card_identify "0 ident_sdstatus.log"   # R1, after the census hang
+run '$00000F14'
+expect_eq "writes blocked: a failed read at the identify after a census hang ends 10" "$RC" 10
+expect_eq "writes blocked: a failed read at R1: no reformat and no closing identify" "$(calls)" "$IDN $FMT $CEN $IDN "
+expect_has "writes blocked: R1's record says no reformat follows" "$(canary 00000F14)" "no reformat follows (the writes are blocked)"
+expect_has "writes blocked: the closing identify is skipped for the failed read" "$(grep '^7	' "$T/logs/catalog/00000F14/steps.tsv")" "a read of the card failed at the identify after the hang in step 4 (READ-FAILED)"
+# the marker check is made at a READ-FAILED identify after a hang too
+reset
+queue SD_card_census "3 census_yes.log"
+idq 1 "0 ident_violet.log"
+queue SD_card_identify "0 ident_sdstatus.log"
+STUB_HOOK_AT=3 STUB_HOOK='echo "a line added during the visit" >> "$SD/../DOCs/cards/CARD-STATE.md"' run --census-only '$00000F14'
+git -C "$P" checkout -q -- DOCs/cards/CARD-STATE.md
+expect_eq "census-only: a marker changed before a READ-FAILED identify after a hang ends the visit 20" "$RC" 20
+expect_has "census-only: that identify names the changed marker file" "$(canary 00000F14)" "step R1: MARKER-FILE-CHANGED: CARD-STATE.md"
 
 # hangs in each later step
 reset
@@ -1798,7 +1978,9 @@ git -C "$P" checkout -q -- DOCs/cards/CARD-STATE-NOTES.md
 expect_eq "a marker added during the visit refuses it at the next write gate (20)" "$RC" 20
 expect_has "the gate of 3a names the changed marker file" "$(canary 00000F14)" "step pre-3a: MARKER-FILE-CHANGED: CARD-STATE-NOTES.md"
 expect_eq "a marker added during the visit: the suite after that gate never ran" "$(calls)" "$IDN $FMT $IDN "
-expect_eq "a marker added during the visit: the folder is under _refused/" "$(tail -1 "$(cdir 00000F14)/build.txt")" "visit_exit=20"
+expect_eq "a marker added during the visit: the visit's records end 20" "$(tail -1 "$(cdir 00000F14)/build.txt")" "visit_exit=20"
+expect_eq "a marker added during the visit: the folder is under _refused/" "$(ls -d "$T/logs/catalog"/_refused/00000F14-*/ 2>/dev/null | wc -l | tr -d ' ')" 1
+expect_eq "a marker added during the visit: no seating folder" "$([ -d "$T/logs/catalog/00000F14" ] && echo yes || echo no)" no
 reset
 queue SD_RT_mount_tests "3 suite_hang.log"
 idq 6 "0 ident_violet.log"
@@ -1818,7 +2000,9 @@ expect_eq "a marker added after the gate of 3a, before its write, refuses the vi
 expect_eq "a marker added after the gate of 3a: the suite that gate cleared never ran" "$(calls)" "$IDN $FMT $IDN "
 expect_has "step 3a's own check names the changed marker file" "$(canary 00000F14)" "step 3a: MARKER-FILE-CHANGED: CARD-STATE-NOTES.md"
 expect_has "step 3a is recorded as not run" "$(grep '^3a	' "$(cdir 00000F14)/steps.tsv")" "not-run"
-expect_eq "a marker added after the gate of 3a: the folder is under _refused/" "$(tail -1 "$(cdir 00000F14)/build.txt")" "visit_exit=20"
+expect_eq "a marker added after the gate of 3a: the visit's records end 20" "$(tail -1 "$(cdir 00000F14)/build.txt")" "visit_exit=20"
+expect_eq "a marker added after the gate of 3a: the folder is under _refused/" "$(ls -d "$T/logs/catalog"/_refused/00000F14-*/ 2>/dev/null | wc -l | tr -d ' ')" 1
+expect_eq "a marker added after the gate of 3a: no seating folder" "$([ -d "$T/logs/catalog/00000F14" ] && echo yes || echo no)" no
 # the same after step 1, the gate of the first format
 reset
 STUB_HOOK_AT=1 STUB_HOOK='touch "$STUB/date_armed"' \
@@ -1892,7 +2076,7 @@ for fx in fmt_refused_wrong fmt_refused_never fmt_refused_unread; do
     expect_eq "run_regression: a formatter refusal ($fx) ends it" "$RC" 1
     expect_has "run_regression: the refusal ($fx) is named" "$OUTTXT" "FORMAT REFUSED (reason="
 done
-for fx in "3 ident_violet.log" "5 ident_violet.log" "0 ident_e2f_real.log" "0 ident_broken.log" "0 ident_crcon.log" "0 ident_nocid.log" "0 ident_none.log"; do
+for fx in "3 ident_violet.log" "5 ident_violet.log" "0 ident_e2f_real.log" "0 ident_broken.log" "0 ident_crcon.log" "0 ident_nocid.log" "0 ident_none.log" "0 ident_sdstatus.log"; do
     reset
     queue SD_card_identify "$fx"
     rr

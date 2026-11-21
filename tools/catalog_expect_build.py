@@ -7,10 +7,13 @@ Usage:  python3 -I tools/catalog_expect_build.py [--card-state P] [--notes P] [-
 
 Per PSN the table holds: the identify fields the driver relies on (CID MID/PNM/PRV/MDT, the raw
 CID/CSD/SCR, SD_SPEC, CSD version, capacity, cardWarnings(), the CMD23 capability bit), the August
-high-speed result and the plan class it predicts, and the scope flags, each with where it came from:
+high-speed result and the plan class it predicts, and the scope flags, each with where it came from.
+SD_SPEC is recorded only from a valid SCR (CG.scr_valid(): SD_BUS_WIDTHS bits 0 and 2 set); an SCR that
+fails that, an all-zero one included, says nothing of the card's SD_SPEC and records none.
 
-  no_cmd6      SD_SPEC (SCR[59:56]) equal to 0 in the card's August raw SCR (a non-zero SCR on a card that
-               answered): version 1.0x, the one place probeHighSpeed() stops with "CMD6 not supported". The
+  no_cmd6      SD_SPEC (SCR[59:56]) equal to 0 in the card's August raw SCR, a valid SCR (SD_BUS_WIDTHS bits 0
+               and 2 set, CG.scr_valid()) on a card that answered (its August HS is not a stage): version 1.0x,
+               the one place probeHighSpeed() stops with "CMD6 not supported". The
                driver asks every card with SD_SPEC >= 1 (spec Part1PhysicalLayer.txt:8770, :9565). No card
                in the August census qualifies. "pre-2.0" survives only as August's HS label, quoted from
                CARD-STATE.md: the three asdfg-class counterfeits carry it with SD_SPEC 1, and the August
@@ -26,6 +29,10 @@ high-speed result and the plan class it predicts, and the scope flags, each with
   conditional  the MAX Endurance, held to step 1 until the run is given --confirm-conditional, after
                Stephen's power cycle opens its seating (plan sections 3 and 8).
   scope        plan section 3: the three cards that cannot run, the retired Lexar, $0000_0E2F.
+
+A card the notes name only by a list line (the note a generate --write moved under a heading because its card
+has no published row) is not built from that line, which holds no identity; when no table row names it either,
+the build refuses rather than leave the card out unseen. Build from the archive's notes (--notes) then.
 
 It reads files and writes one file; it touches no hardware. The decoders are catalog_generate's.
 """
@@ -119,12 +126,12 @@ def build(card_state, notes, counterfeit_doc, cards_dir):
                 ident[reg_name] = " ".join("$%02X" % b for b in CG.reg_bytes(ident[reg_name]))
         flag_src = {}
         flags = {"no_cmd6": False, "dummy_crc": False, "counterfeit": False, "never_format": False, "conditional": False}
-        if "scr" in ident and len(CG.reg_bytes(ident["scr"])) == 8:
+        # Only a valid SCR (CG.scr_valid(): SD_BUS_WIDTHS bits 0 and 2 set, so never an all-zero one such as the dead
+        # EVO's, HS column stage1) states an SD_SPEC; SD_SPEC 0 in one means a version 1.0x card, when the card answered.
+        if "scr" in ident and CG.scr_valid(CG.reg_bytes(ident["scr"])):
             scr = CG.decode_scr(CG.reg_bytes(ident["scr"]))
             ident["sd_spec"] = scr["sd_spec"]
-            # Only a valid SCR (CG.scr_valid(): SD_BUS_WIDTHS bits 0 and 2 set, so never an all-zero one such as the
-            # dead EVO's, HS column stage1) says SD_SPEC 0 means a version 1.0x card; the card must also have answered.
-            if scr["sd_spec"] == 0 and CG.scr_valid(CG.reg_bytes(ident["scr"])) and not hs.startswith("stage"):
+            if scr["sd_spec"] == 0 and not hs.startswith("stage"):
                 flags["no_cmd6"] = True
                 flag_src["no_cmd6"] = ("CARD-STATE.md raw SCR %s: SD_SPEC 0 (SCR[59:56]), version 1.0x: the driver "
                                        "does not ask for CMD6" % ident["scr"])
@@ -156,6 +163,7 @@ def build(card_state, notes, counterfeit_doc, cards_dir):
             "suites": "no FAIL (NOT RUN is fine)",
         }
     # Cards the census table does not carry: the notes rows (retired unit, unit in service).
+    listed_only = []
     for row in notes_rows:
         psn = row["psn"]
         if psn in cards:
@@ -163,7 +171,10 @@ def build(card_state, notes, counterfeit_doc, cards_dir):
                 cards[psn]["scope"] = "retired"
                 cards[psn]["scope_reason"] = "CARD-STATE-NOTES.md: retired 2026-10-29, replaced by $31899471"
             continue
-        if "cells" not in row:          # a list line (a superseded or withheld card's hand-kept note), not a table row
+        if "cells" not in row:
+            # a list line (a superseded or withheld card's hand-kept note) holds no identity to build an entry from;
+            # whether a table row names its card is known only once every row is read
+            listed_only.append(row)
             continue
         key = row["cells"][1].strip("`$")
         mid, pnm, prv = key.split("_", 2)
@@ -189,6 +200,12 @@ def build(card_state, notes, counterfeit_doc, cards_dir):
         "scope": "read-only-elsewhere", "scope_reason": "cold identify and census in crossing 148's study block; never seated in this pass",
         "suites": "not run",
     })
+    unbuilt = [row for row in listed_only if row["psn"] not in cards]
+    if unbuilt:
+        raise ValueError("%s names PSN %s only by a list line (%s), and no table row names the card: its entry cannot be "
+                         "built from the line, and leaving the card out would change the table unseen; build from the "
+                         "archive's notes (--notes)" % (os.path.basename(notes), ", ".join("$" + r["psn"] for r in unbuilt),
+                                                         unbuilt[0]["line"][:120]))
     for psn, reason in CANNOT_RUN.items():
         if psn in cards:
             cards[psn]["scope"] = "cannot-run"

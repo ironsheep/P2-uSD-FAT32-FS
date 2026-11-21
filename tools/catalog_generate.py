@@ -44,15 +44,24 @@ Commands
               ran. One case is a NOTE instead: a recovery identify R<n> (the runner runs it only after
               a hang) whose init drew no reply to any of its CMD0_MAX_RETRIES CMD0s (init replies
               tries 5, replies $FFFF_FFFF, last $FF), so that init ran its ladder, whose ladder brought
-              the card back (runs 1 or more, a recovered rung), and whose every ID-READ status is
+              the card back (runs 1, init's one run, and a recovered rung), and whose every ID-READ status is
               SUCCESS. That ladder is the recovery the identify was run for, and neither it nor the
               init replies it leaves is a CANARY; every other identify check holds R<n> as any
               identify. A ladder that runs after init means one of the identify's own reads failed
               (the driver runs it before the call that follows a failed one), so it is never that
-              case. A hang in a suite (3a-3e), in step 6 or in a format therefore withholds the card
-              only when the recovery identify after it shows something else, or when the card stopped
-              answering and step 7 was skipped by failure. A hang in step 1, 4, 5, 6b or 7 always
-              withholds the card, through that step's own row: it ran and has no transcript to judge.
+              case. A hang in a suite (3a-3e) or in step 6 is followed by a recovery identify R<n>, and
+              withholds the card only when that identify shows anything but that case (a CANARY of its
+              own, the runner's included when it did not answer), or when a step whose findings
+              withhold the card (4, 5, 6b or 7) was skipped by failure after it: the card stopped
+              answering, or the writes were blocked (a reformat after the hang refused, unguarded or
+              failed twice), so step 5 or 6b was skipped for what blocked them. A hang in a format
+              (step 2 or a reformat) has no R<n> after it: the identify that follows is the retry's
+              write gate, pre-<id>-retry, judged as every gate identify, and a format that fails twice
+              blocks the writes, with the same effect on steps 5 and 6b. A hang in step 4, 5, 6b or 7
+              withholds the card through that step's own row: it ran and has no transcript to judge
+              (a hang in 4, 5 or 6b is followed by an R<n> as well). A hang in step 1 ends the visit
+              before the card is identified: its folder is filed under _refused/, which is not read,
+              so the card has no row at all, published or withheld.
   expect-get  print one card's expectation as key=value lines (the runner reads these); a card whose
               entry has no scope is an error
   psn-of      print the PSN (8 hex digits) a transcript names, or nothing; an invalid PSN prints
@@ -66,13 +75,23 @@ Commands
   cards-rows  candidate isp_rt_cards.spin2 rows from census transcripts:
                 cards-rows <census.log>... [--out FILE] [--table isp_rt_cards.spin2] [--expect FILE]
               Writes (default tools/logs/catalog/_generated/isp_rt_cards.rows.generated.txt) each card's two BYTE
-              lines in the table's own syntax, with the transcript line each value came from cited beside it; a
-              value no line states is EXPECT_UNKNOWN / CLASS_UNKNOWN and is named on stdout ("UNKNOWN: ..."). The
+              lines in the table's own syntax, with each value's source cited beside it. Not every value comes
+              from a transcript line: command CRC and data CRC are the specification's answers (YES, REAL) when a
+              line speaks for them, that line cited as agreeing or DISAGREES, and data CRC is DUMMY only for a card
+              catalog_expect.json flags dummy_crc whose transcript shows it; high speed is NO for a card
+              catalog_expect.json flags no_cmd6, with no line; class is CLASS_UNKNOWN for a card it flags
+              counterfeit, whatever its OCR and CSD state; CMD12 garbled is the specification's NO, with no line
+              (EXPECT_UNKNOWN for a card flagged counterfeit); never format is catalog_expect.json's and the
+              floor's. CMD23, the other high-speed answers (the card's CMD6 status bytes) and the other classes
+              are read from the cited line, and a column read from the transcript that no line states is
+              EXPECT_UNKNOWN / CLASS_UNKNOWN and is named on stdout ("UNKNOWN: ..."). The
               table is only read. It refuses, writing nothing and exiting 2: a transcript with no REG-CID, with two
               different CIDs or a PSN its CID does not carry, with a malformed REG-/capability field, a damaged CID
               (CRC-7), a truncated or BROKEN instrument, no 'instrument ok', no END_SESSION, a hang, a CARD-REFUSED
               or a NOINIT line; two transcripts of one card that disagree; and a CID already in the table whose
-              stated values differ (every difference is reported). The cold identify is read only when the
+              stated values differ from the values the table records (every difference is reported; a table
+              column that holds EXPECT_UNKNOWN or CLASS_UNKNOWN records nothing, so no stated value differs from
+              it, and the card is KEPT with those columns named). The cold identify is read only when the
               folder's steps.tsv records it as step 1, and only when it is this card's and whole.
   figures     the published performance figures (DOCs/SD-CARD-PERFORMANCE.md section 6: six KB/s
               columns and the weighted score) from SD_performance_benchmark transcripts, written to
@@ -484,7 +503,9 @@ def card_class(ocr, csd):
     """SDSC, SDHC or SDXC: the OCR's CCS bit, then capacity, as SD_card_identify decides: SDXC from SDXC_MIN_SECTORS
     sectors up (section 5.3.3: "The Minimum user area size of SDXC Card is 67,108,864 sectors (32GB)", C_SIZE $00FFFF),
     SDHC below it. The CCS bit is valid only once the card's power-up routine is finished (OCR bit 31, Table 5-1); with
-    that bit clear the class is unknown."""
+    that bit clear the class is unknown. A CSD the driver gives no size for is "unknown" here too, as SD_card_identify
+    prints it: a version 2.0 C_SIZE of $3F_FFFF (past the SDXC maximum $3F_FEFF), a version 1.0 READ_BL_LEN outside
+    9..11 (Table 5-8), or a structure the driver does not decode (2, 3)."""
     if ocr is not None:
         if not ocr["powerup_done"]:
             return "unknown"
@@ -493,6 +514,10 @@ def card_class(ocr, csd):
     elif csd is not None and csd["structure"] == 0:
         return "SDSC"
     if csd is None or csd.get("capacity_sectors") is None:
+        return "unknown"
+    if csd["structure"] == 1 and csd["c_size"] == 0x3FFFFF:
+        return "unknown"
+    if csd["structure"] == 0 and not 9 <= csd["read_bl_len"] <= 11:
         return "unknown"
     return "SDXC" if csd["capacity_sectors"] >= SDXC_MIN_SECTORS else "SDHC"
 
@@ -660,6 +685,11 @@ def parse_log(path):
                 pass                                  # keeps the log growing for the runner's silence watchdog; no verdict
             elif word == "retries":
                 f["load_retries"] = entry
+            elif word == "read_records":
+                f["load_read_records"] = entry
+                f["load_read_records_fields"] = kv(body)     # every key the line carries, a word-valued one included
+            elif word == "card_wedged":
+                f["load_card_wedged"] = kv(body)     # at= and call= are words: the line is kept as its text values
             elif word == "default_reread":
                 f["load_default_reread"] = entry
             elif "phase" in kv(body):
@@ -937,7 +967,8 @@ def scr_valid(scr):
     """True for an SCR that can be the card's: eight bytes whose SD_BUS_WIDTHS (SCR[51:48], Table 5-21) has bits 0 and 2
     set, since every SD card supports the 1-bit and 4-bit buses and "shall set at least bits 0 and 2 (SD_BUS_WIDTH=
     "0101")" (section 5.6). An SCR that fails that, an all-zero one included, is a failed or misdelivered read, not the
-    card's register, and says nothing of its SD_SPEC. harvest_catalog.sh holds the same rule."""
+    card's register, and says nothing of its SD_SPEC; an identify or a catalog pass census that prints one is a CANARY.
+    harvest_catalog.sh holds the same rule."""
     return bool(scr) and len(scr) == 8 and (bits(scr, 51, 48) & SCR_BUS_WIDTHS_REQUIRED) == SCR_BUS_WIDTHS_REQUIRED
 
 
@@ -958,8 +989,10 @@ def verify_sector_live(c):
 
 
 def hs_vocab(c):
-    """The HS vocabulary from a census transcript: yes (verified over a sector that tells a dead link from data),
-    unverified (hs_ok=1 without that), decline (asked, its valid SCR says SD_SPEC 1 or above, and it said no), no-cmd6
+    """The HS vocabulary from a census transcript, or None when the transcript does not show one (no capability row, one
+    without hs_ok or hs_err, or an err=0 row whose valid SCR says SD_SPEC 1 or above with no hs_asked=1 to show the card
+    was asked; the HS cell prints None as **?**): yes (verified over a sector that tells a dead link from data),
+    unverified (hs_ok=1 without that), decline (hs_asked=1, its valid SCR says SD_SPEC 1 or above, and it said no), no-cmd6
     (its valid SCR says SD_SPEC 0: the driver sends it no CMD6, so it was never asked), unknown (the census holds no
     valid SCR: not read, damaged, or its SD_BUS_WIDTHS lacks bit 0 or bit 2, an all-zero SCR included, scr_valid();
     the card's SD_SPEC is not shown, so whether the driver asked it and was declined is not shown either: never a
@@ -990,11 +1023,15 @@ def hs_vocab(c):
         return "unknown"
     if spec == 0:
         return "no-cmd6"
+    if cap_int(cap, "hs_asked") != 1:
+        return None                     # a decline needs hs_asked=1 to show the card was asked (classify_hs's rule)
     return "decline"
 
 
 LOAD_PHASES = ("single_write", "multi_write", "single_read", "multi_read", "xmulti_read", "xsingle_read")
 LOAD_DEFAULT_HZ = 25_000_000          # the rate the arm hands the card back at (SD_hs_load_arm DEFAULT_HZ)
+# the read_records counts of reads a driver record flagged (SD_hs_load_arm THE READ RECORDS); each above 0 is a failure
+LOAD_READ_RECORD_FLAGS = ("fail_path_5", "status_unverified", "reply_fault", "cmd23_lost")
 
 
 def load_judgement(load):
@@ -1022,9 +1059,25 @@ def load_judgement(load):
         for key, value in sorted(retries.items()):
             if value != 0:
                 failures.append("the driver retried: %s=%d" % (key, value))
+    # the driver's records of each multi-block read in the phases (the arm's THE READ RECORDS): a read one of them flags
+    # returned its data and is still the card misbehaving at that clock, as a retry is. A line without cmd13_unreliable
+    # is not the arm's whole line, and is read as no line (below).
+    records = load.get("load_read_records")
+    if records is not None and "cmd13_unreliable" not in load.get("load_read_records_fields", {}):
+        records = None
+    if records is not None:
+        for key in LOAD_READ_RECORD_FLAGS:
+            value = need(records, key)
+            if value is not None and value != 0:
+                failures.append("the driver's read records flag %d multi-block read(s): %s=%d" % (value, key, value))
     for value in load.get("load_kv", {}).get("clock_dropped", []):
         if value != 0:
             failures.append("the clock dropped out of high speed (clock_dropped=%d)" % value)
+    wedged = load.get("load_card_wedged")
+    if wedged is not None:
+        # printed once, at the first E_CARD_WEDGED after the switch, wherever it came: a phase, the return to the default
+        # rate or the close-down; it is the card's result in each
+        failures.append("the card wedged at=%s call=%s" % (wedged.get("at", "absent"), wedged.get("call", "absent")))
     reread = load.get("load_default_reread")
     if (need(reread, "mismatch_sectors") or 0) > 0 or (need(reread, "errors") or 0) > 0:
         failures.append("the default-rate re-read differs from what was written or failed (mismatch_sectors=%s errors=%s): "
@@ -1089,6 +1142,13 @@ def load_judgement(load):
         unproven.append("active_end=%d" % clock["active_end"])
     if retries is None:
         unproven.append("no retries line: the driver's CRC retry counters were not read")
+    if records is None:
+        unproven.append("no read_records line with cmd13_unreliable: the driver's records of the multi-block reads were "
+                        "not read")
+    else:
+        for key in ("reads",) + LOAD_READ_RECORD_FLAGS:
+            if need(records, key) is None:
+                unproven.append("read_records %s is absent or not a number: a flagged read is not ruled out" % key)
     if clock is None or "clock_dropped" not in clock or any("clock_dropped" not in ph for ph in phases):
         unproven.append("clock_dropped is not reported on the clock line and on every phase")
     for ph in phases:
@@ -1261,16 +1321,18 @@ NO_REPLY = 0xFF             # an init reply byte that is no reply at all (the dr
 def init_ladder_recovery(f):
     """True when an identify transcript shows the driver's recovery ladder run by init and nothing else: init sent all
     CMD0_MAX_RETRIES CMD0s and none drew a reply (init replies: tries 5, the first four replies $FFFF_FFFF, last $FF),
-    which is the one case in which init runs its ladder (initCard(): "if NOT got_response"); the ladder brought the card
-    back (recovery: runs 1 or more, recovered at a rung 1 or more); and every read the identify made afterwards succeeded
-    (id_read_failures() empty). A ladder that runs after init is run before the call that follows a failed one, so a
-    transcript whose reads all succeeded shows no such run. Any other combination is False."""
+    which is the one case in which init runs its ladder (initCard(): "if NOT got_response"); the ladder ran once, init's
+    one run (recovery: runs 1; initCard() clears the record and initLadder() runs it once), and brought the card back
+    (recovered at a rung 1 or more); and every read the identify made afterwards succeeded (id_read_failures() empty). A
+    ladder that runs after init is run before the call that follows a failed one, so a transcript whose reads all
+    succeeded shows no such run, and runs 2 or more is a run after init, whose record the recovered rung would be. Any
+    other combination is False."""
     rep, rec = f.get("init_replies"), f.get("recovery")
     if rep is None or rec is None:
         return False
     if rep["tries"] != CMD0_MAX_RETRIES or rep["replies"] != 0xFFFFFFFF or rep["last"] != NO_REPLY:
         return False
-    if rec["runs"] < 1 or rec["recovered"] < 1:
+    if rec["runs"] != 1 or rec["recovered"] < 1:
         return False
     return id_read_failures(f) == []
 
@@ -1620,7 +1682,7 @@ def _check_capacity(canary, lines, f, psn, census=None):
     if errs is None:
         canary("no CAP-ERRORS line")
     else:
-        for key in ("write", "read", "lattice", "alias", "unwritten_matches", "prefill", "gap"):
+        for key in ("write", "first_read", "read", "lattice", "alias", "unwritten_matches", "prefill", "gap"):
             if need(errs, key) != 0:
                 canary("CAP-ERRORS %s=%s" % (key, errs.get(key, "absent")))
     sc = f.get("cap_selfcheck")
@@ -1663,10 +1725,13 @@ def id_read_failures(f):
 
 def _check_identify_instrument(canary, f):
     """What an answering identify says about itself: its self-check, a truncated line, every read status on its ID-READ
-    line, the register CRC7s, the CID's date, the manufacturer ID read twice, and what stop() returned.
+    line, an SCR read reported as SUCCESS whose bytes are not a valid SCR (scr_valid()), the register CRC7s, the CID's
+    date, the manufacturer ID read twice, and what stop() returned.
     crc_on_after_stop is the driver's record of the card's command-CRC mode, not a reading of the card. A CMD59 the card
-    refuses, on its CRC-7 or with an illegal-command, address or parameter bit, is not executed and leaves the card as it
-    was (Physical Layer 4.6.1), and the driver leaves its record as it was too (do_set_cmd_crc()). So 1 means the card
+    refuses on its CRC-7 or as an illegal command is not executed and leaves the card's state as it was (Physical Layer
+    4.6.1). 4.6.1 does not cover an address or parameter error (R1 bits 5 and 6, 7.3.2.1): nothing shows the card took
+    the command then either, and the driver treats it the same. On every refusal the driver leaves its record as it was
+    (do_set_cmd_crc()). So 1 means the card
     may still be checking: stop()'s CMD59(0) was refused, or drew no reply, or, with checking recorded on, stop() found
     the worker already stopped and sent the card nothing. 0 means the card took the CMD59(0) with a clean reply, or
     checking was already recorded off and none was sent. 0 is accepted, and is not a proof that the card stopped
@@ -1694,11 +1759,17 @@ def _check_identify_instrument(canary, f):
     elif failed:
         canary("a read the identify made failed (ID-READ %s; 0 is SUCCESS): the card did not answer every read in step"
                % " ".join(failed))
+    scr = f["regs"].get("SCR")
+    if f.get("id_read", {}).get("scr") == 0 and scr and not scr_valid(scr):
+        canary("ID-READ says the SCR read succeeded and its bytes (%s) are not a valid SCR (SD_BUS_WIDTHS lacks bit 0 or "
+               "bit 2, Table 5-21, or it is not 8 bytes): a read that cannot have delivered the card's register"
+               % " ".join("$%02X" % x for x in scr))
     if f.get("id_read", {}).get("mid_match") == 0:
         # mid_match compares this read's manufacturer ID with the one the driver holds from init, which is 0 when init
-        # could not read the CID: a card whose own ID is $00 shows 1 either way, so 1 does not show that its init read it
+        # could not read the CID: a card whose own ID is $00 shows 1 either way, so 1 does not show that its init read it.
+        # An identify is judged here only when it answered, which it does only when its own CID read succeeded.
         canary("mid_match=0: the CID read here does not carry the manufacturer ID the driver holds from init (a different "
-               "ID, init could not read the CID and holds 0, or this identify's own CID read failed)")
+               "ID, or init could not read the CID and holds 0)")
     # A CID whose CRC-7 fails is a canary unless the desk's own CRC-7 of its bytes fails too and its 16 bytes equal, exactly,
     # a table row the card gate permits by those stored bytes (a counterfeit that never computes its CRC-7:
     # stored_cid_row(), card_gate.judge()'s rule). A counterfeit flag alone is not that, a CID whose bytes check while the
@@ -1847,6 +1918,16 @@ def _check_census(canary, f, psn, card, ident, cold):
     for key in ("hs_ok", "hs_err", "hs_active"):
         if cap_int(cap, key) is None:
             canary("the capability row's %s=%s is absent or not a number" % (key, cap.get(key, "absent")))
+    # The census this judges is a catalog pass's, of the program that always prints hs_asked (an August census predates
+    # the field): without 0 or 1 there, whether the driver asked the card is not shown, and a decline is not one.
+    if cap_int(cap, "hs_asked") not in (0, 1):
+        canary("the capability row's hs_asked=%s is absent or not 0 or 1: whether the driver asked the card for high "
+               "speed is not shown" % cap.get("hs_asked", "absent"))
+    census_scr = f["regs"].get("SCR")
+    if census_scr and not scr_valid(census_scr):
+        canary("the census's REG-SCR (%s) is not a valid SCR (SD_BUS_WIDTHS lacks bit 0 or bit 2, Table 5-21, or it is "
+               "not 8 bytes): a read that printed bytes that cannot be the card's register"
+               % " ".join("$%02X" % x for x in census_scr))
     if cap_int(cap, "hs_active") != cap_int(cap, "hs_ok"):
         canary("hs_ok=%s but hs_active=%s" % (cap.get("hs_ok"), cap.get("hs_active")))
     if cap_int(cap, "hs_ok") == 1 and cap_int(cap, "hs_err") not in (None, 0):
@@ -2380,7 +2461,7 @@ def hs_cell(vocab):
         return "**%s**" % vocab
     if vocab and vocab.startswith("err"):
         return "**%s**" % vocab                   # the code the census printed, as it printed it
-    return vocab or "?"
+    return vocab or "**?**"                       # the legend's word for a census that does not show the HS result
 
 
 def silicon_key(dec, census):
@@ -2532,12 +2613,16 @@ def build_state_doc(summaries, august, drivers, notes_text):
     out.append("`HS` keeps the August vocabulary (yes · decline · no-cmd6 · stageN; August's pre-2.0 label survives only in quoted archived rows), "
                "with `unverified` for a card that negotiated over a verify sector that cannot tell a dead link from data, or "
                "without the line that says, and `disagree` for a census whose capability row contradicts itself (hs_ok and "
-               "hs_active differ, or hs_ok=1 comes with an error). `decline` is a card asked whose valid SCR says SD_SPEC 1 or "
-               "above; `no-cmd6` is a card whose valid SCR says SD_SPEC 0, which the driver sends no CMD6. `unknown` is a card "
+               "hs_active differ, or hs_ok=1 comes with an error). `yes` is a card that negotiated high speed and verified "
+               "it over a verify sector that tells a dead link from data. `decline` is a card the census says was asked "
+               "(hs_asked=1) whose valid SCR says SD_SPEC 1 or above and that said no; `no-cmd6` is a card whose valid SCR "
+               "says SD_SPEC 0, which the driver sends no CMD6. `unknown` is a card "
                "the census holds no valid SCR of (not read, damaged, or its SD_BUS_WIDTHS lacks bit 0 or bit 2, which every "
                "card sets; an all-zero SCR fails that), so its SD_SPEC is not shown: it is neither decline nor no-cmd6. "
                "`not-asked` is a census that says the driver did not ask the card, and `errN` a negotiation that failed with "
-               "error N at a stage the transcript does not show. `class` is the catalog pass's own "
+               "error N at a stage the transcript does not show. `**?**` is a census that does not show the result: no "
+               "capability row, one without hs_ok or hs_err, or an err=0 row that would read as a decline without hs_asked=1 "
+               "to show the card was asked. `class` is the catalog pass's own "
                "(plan section 4.2). `load` is the high-speed load arm's verdict: clean, FAILED, unproven (it ran and its "
                "result is not proven), unusable (it ran and its transcript could not be used), `-` (it did not run); a "
                "verdict taken behind a census that did not verify high speed carries the census's word in brackets, e.g. "
@@ -2646,7 +2731,7 @@ def isp_rows(summaries, expect, withheld=None):
     text = cards_rows_text(result["new"], result["count"])
     notes = ["' WITHHELD: PSN %s: its catalog row is withheld by a CANARY of its own (%d; the first: %s); read it before this "
              "card's row is added" % (psn, len(lines), lines[0]) for psn, lines in sorted((withheld or {}).items())]
-    notes += ["' KEPT: PSN %s is already in the table with the same values; no row" % r["psn"] for r in result["kept"]]
+    notes += ["' KEPT: %s; no row" % kept_text(r) for r in result["kept"]]
     notes += ["' REFUSED, no row: %s: %s" % (os.path.basename(p), why) for p, why in result["refused"]]
     return text + "".join(line + "\n" for line in notes), len(result["refused"])
 
@@ -3947,7 +4032,7 @@ def card_row(path, expect, cold_path=None, table_path=None):
     # CMD18 reads stopped by CMD12, and it records only their status), so no transcript it prints can show a garbled stop;
     # a card listed YES needs a captured log of its own, entered by hand. A card catalog_expect.json flags counterfeit is
     # UNKNOWN, as the table holds the counterfeits: the specification's answer is no evidence about a card that does not
-    # follow it.
+    # follow it. (build_rows() reads a table UNKNOWN as not recorded, so a counterfeit's stated columns never refuse it.)
     if flags.get("counterfeit"):
         unread("CMD12 garbled", "catalog_expect.json flags the card counterfeit: the specification's answer for a compliant "
                "card is not evidence about it")
@@ -3998,10 +4083,11 @@ def cards_rows_text(rows, table_count):
            "' specification's answers when a transcript line speaks for them (a line that differs is listed as DISAGREES; data",
            "' CRC is DUMMY only for a card catalog_expect.json flags dummy_crc whose transcript shows it), and EXPECT_UNKNOWN",
            "' when none does; CMD23 is the driver's measured baseline; high speed is read from the card's own",
-           "' CMD6 status bytes (NO for a card catalog_expect.json flags no_cmd6); class from the OCR and CSD; a column no",
-           "' line states is EXPECT_UNKNOWN or CLASS_UNKNOWN. Two",
-           "' columns are not read from the transcript: CMD12 garbled is the specification's NO for a read's stop, with no line",
-           "' to cite (UNKNOWN for a card flagged counterfeit), and never format is catalog_expect.json's and the floor's.",
+           "' CMD6 status bytes (NO for a card catalog_expect.json flags no_cmd6, with no line); class from the OCR and CSD",
+           "' (CLASS_UNKNOWN for a card flagged counterfeit, whatever they state); a column read from the transcript that no",
+           "' line states is EXPECT_UNKNOWN or CLASS_UNKNOWN. Two columns are never read from the transcript: CMD12 garbled",
+           "' is the specification's NO for a read's stop, with no line to cite (UNKNOWN for a card flagged counterfeit), and",
+           "' never format is catalog_expect.json's and the floor's.",
            "' Review each value before it enters the table. The first BYTE line is the CID's 16 bytes: the key (bytes 0-14)",
            "' and byte 15, which the census checked against its CRC-7.",
            "' To add a row: put its two BYTE lines before cardTableEnd and its name string before nameEnd; the count is derived",
@@ -4037,7 +4123,9 @@ def build_rows(entries, expect, table_path, strict):
     """The one owner of how census transcripts become candidate rows, for cards-rows and for generate.
     entries is [(census path, cold path or None)]. The table's keys must be unique (a table that repeats one raises).
     Each transcript goes through card_row(); two transcripts of one card must agree; a card already in the table is
-    KEPT when every value its transcript states equals the table's and is refused when one differs. With strict a refusal
+    KEPT when every value its transcript states equals the table's and is refused when one differs from a value the table
+    records. A table column that holds EXPECT_UNKNOWN or CLASS_UNKNOWN records nothing ("not recorded", never a
+    disagreement): a stated value there is no difference, and the KEPT row names it (row["unrecorded"]). With strict a refusal
     raises CardRowsRefused (nothing is written); without it the refusal is collected and the other cards go on.
     Returns {"new": rows, "kept": rows, "refused": [(path, reason)], "count": rows in the table}."""
     table = parse_cards_table(table_path)
@@ -4081,19 +4169,34 @@ def build_rows(entries, expect, table_path, strict):
             refuse(row["source"], "PSN %s is already in %s (line %d) with CID byte 15 $%02X; the census read $%02X"
                    % (row["psn"], os.path.basename(table_path), line, table_cid[CARD_KEY_BYTES], row["key"][CARD_KEY_BYTES]))
             continue
-        diffs = []
+        diffs, unrecorded = [], []
         for column in ROW_COLUMNS:
             census = row["answers"][column]
             if census in ("EXPECT_UNKNOWN", "CLASS_UNKNOWN"):
                 continue                                # the census states nothing: no conflict with a value held by the table
+            if answers[column] in ("EXPECT_UNKNOWN", "CLASS_UNKNOWN"):
+                # the table records nothing in this column (a counterfeit entry findCard() never finds holds every
+                # capability column so): a stated value is not a disagreement with it, and is named in the KEPT note
+                unrecorded.append("%s (census %s)" % (column, census))
+                continue
             if ROW_SYMBOLS[column][census] != ROW_SYMBOLS[column][answers[column]]:
                 diffs.append("%s: table %s (%s:%d), census %s (%s)" % (column, answers[column], os.path.basename(table_path),
                                                                      line, census, row["cite"][column]))
         if diffs:
             refuse(row["source"], "PSN %s is already in %s with different values: %s" % (row["psn"], os.path.basename(table_path), "; ".join(diffs)))
             continue
+        row["unrecorded"] = unrecorded
         kept.append(row)
     return {"new": new_rows, "kept": kept, "refused": refused, "count": len(table)}
+
+
+def kept_text(row):
+    """What a KEPT row says: the table already holds the card with the values it records, and, where a column of the table
+    holds UNKNOWN (not recorded), the value this census states there."""
+    text = "PSN %s is already in the table with the same values" % row["psn"]
+    if row.get("unrecorded"):
+        text += " where the table records one; it holds UNKNOWN (not recorded) in %s" % ", ".join(row["unrecorded"])
+    return text
 
 
 def cmd_cards_rows(args):
@@ -4105,7 +4208,7 @@ def cmd_cards_rows(args):
         for note in row["disagree"]:
             print("DISAGREES: PSN %s %s" % (row["psn"], note))
     for row in result["kept"]:
-        print("KEPT: PSN %s is already in the table with the same values; no row written" % row["psn"])
+        print("KEPT: %s; no row written" % kept_text(row))
     if not result["new"]:
         print("cards-rows: no new row; nothing written")
         return 0

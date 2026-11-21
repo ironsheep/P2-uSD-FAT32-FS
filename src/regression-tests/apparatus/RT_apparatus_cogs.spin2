@@ -6,7 +6,10 @@
 ''               a suite cog still running after its done flag, and the worker of a program with no
 ''               observer, each fail the run, and so does a cog the suite recorded as left running
 ''               when the run scored no failure for that record to follow, whether the cog still
-''               runs at the totals or has stopped; after a scored failure the recorded cog is named
+''               runs at the totals or has stopped, and a recorded cog launched again and still
+''               running fails it twice; a recorded cog that has stopped is free to a guarded
+''               launch, and once launched again a refusal onto it is scored; after a scored
+''               failure, or once the observer has stopped the suite cog, the recorded cog is named
 ''               and not scored
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
@@ -16,11 +19,17 @@
 '' =================================================================================================
 ''
 '' A PROBE, NOT A SUITE, though it declares what it runs as a suite does: two tests, no sub-checks
-'' and no card-dependent test (three in LEFT_NOTED_FAILED and LEFT_REFUSED_FAILED).
+'' and no card-dependent test (three in LEFT_NOTED_FAILED, LEFT_REFUSED_FAILED and
+'' LEFT_SUITE_STOPPED; five in LEFT_ENDED).
 ''   test 1  start() starts the driver's worker on its mapped cog (an assertion)
 ''   test 2  the session's end
 ''   test 3  LEFT_NOTED_FAILED and LEFT_REFUSED_FAILED only: a bare failure, the scored failure
-''           the record follows
+''           the record follows. LEFT_SUITE_STOPPED only: the observer's own "suite cog ran to its
+''           end", which it opens and fails when it finds the suite cog stopped. LEFT_ENDED only:
+''           cogFreeForLaunch()'s answer for a recorded cog that has stopped (an assertion)
+''   test 4  LEFT_ENDED only: the helper that launch started ran on cog 3 (an assertion)
+''   test 5  LEFT_ENDED only: the framework's own scored refusal of a third launch onto cog 3,
+''           made while the second helper runs
 '' Built as it stands, test 2 is a bare pass that stands in for a stop() that answered SUCCESS and
 '' left its worker running: no stop() is called, so the worker (cog 2) is still running at the
 '' totals, and the end-of-run cog check fails the run although no test failed. Each -D symbol
@@ -44,10 +53,29 @@
 ''                the totals, is named on a "COG MAP:" line and not scored, so the run fails once,
 ''                for test 3
 ''   LEFT_ENDED   as CONTROL, then the body starts a helper on cog 3 that returns once released,
-''                records it with noteLeftRunning(), releases it and waits for it to end; a second
-''                guarded launch then finds cog 3 free and starts the helper again, which returns at
-''                once. No test fails and nothing scores the timeout: the record, whose cog ended on
-''                its own and was freed, fails the run once
+''                records it with noteLeftRunning(), releases it and waits for it to end. Test 3
+''                scores the answer of a second guarded launch onto cog 3, which must be TRUE, and
+''                on TRUE the launch starts the helper again, which waits to be released once more;
+''                test 4 scores that it ran there. While it runs, a third guarded launch onto cog 3
+''                is refused, and, the cog no longer held as left running, the framework scores the
+''                refusal as test 5, a failure; the helper is then released and ends. The record,
+''                whose cog has stopped, follows that failure: it is named on a "COG MAP:" line and
+''                not scored, so the run fails once, for test 5. Two framework faults fail this arm:
+''                a cogFree() that refuses a recorded cog that has stopped, unscored (it tests the
+''                record, or the left-running mark before COGCHK), fails tests 3 and 4; one that
+''                never clears the left-running mark on a free answer refuses the third launch
+''                unscored, as the consequence of a timeout, so test 5 is never opened and the run
+''                falls one test short of its declaration
+''   LEFT_RELAUNCHED  as CONTROL, with LEFT_ENDED's first helper (started, recorded, released and
+''                ended on its own), but the second guarded launch starts a parked helper on cog 3,
+''                which runs until the totals, and nothing more is scored: the record, whose cog has
+''                stopped since, fails the run once, and the new launch, unrecorded and still
+''                running, fails it once more
+''   LEFT_SUITE_STOPPED  as LEFT_REFUSED without the refused launch (a parked helper on cog 3,
+''                recorded, then stopped by the body), and the suite cog then stops itself with its
+''                done flag clear: the observer stops the run and fails test 3, and at the totals the
+''                recorded cog, stopped since, is named on a "COG MAP:" line and not scored, so the
+''                run fails once, for test 3
 ''   SUITE_LINGERS  as CONTROL, and the body keeps its cog running after it sets its done flag: the
 ''                suite cog (cog 1) is still running at the totals and fails the run once
 ''   NO_OBSERVER  no observer: cog 0 runs the two tests itself, declaring nothing, so the worker
@@ -83,7 +111,8 @@ CON
      SD_SCK  = 61
 
      SUITE_STACK_LONGS = 1024
-     HELPER_LONGS      = 32                             ' usable longs of the parked helper's stack
+     HELPER_LONGS      = 32                             ' usable longs of the helper's stack, parked or ending
+     HELPER_RUN_MS     = 1_000                          ' LEFT_ENDED: the limit on the wait for the second helper's mark, which it sets microseconds after its launch
 
 #ifdef CONTROL
 #define STOPS_WORKER
@@ -131,11 +160,32 @@ CON
 #ifdef LEFT_ENDED
 #define STOPS_WORKER
 #define ENDS_HELPER
+#define SCORES_RELAUNCH
+#endif
+#ifdef LEFT_RELAUNCHED
+#define STOPS_WORKER
+#define ENDS_HELPER
+#define RELAUNCHES_PARKED
+#endif
+#ifdef LEFT_SUITE_STOPPED
+#define STOPS_WORKER
+#define PARKS_HELPER
+#define NOTES_HELPER
+#define STOPS_HELPER
+#define STOPS_SUITE
 #endif
 #ifdef SCORES_FAILURE
      EXPECT_TESTS      = 3                              ' test 3 is the scored failure
      EXPECT_ASSERTS    = 2                              ' test 1's start() and test 2's stop()
      EXPECT_BARE       = 1                              ' test 3's recordFail()
+#elseifdef STOPS_SUITE
+     EXPECT_TESTS      = 3                              ' test 3 is the observer's, opened when it finds the suite cog stopped
+     EXPECT_ASSERTS    = 2                              ' test 1's start() and test 2's stop()
+     EXPECT_BARE       = 0                              ' the observer's score is the framework's own, neither kind
+#elseifdef SCORES_RELAUNCH
+     EXPECT_TESTS      = 5                              ' test 5 is the framework's scored refusal of the third launch
+     EXPECT_ASSERTS    = 4                              ' tests 1 to 4; the refusal's score is the framework's own, neither kind
+     EXPECT_BARE       = 0
 #elseifdef STOPS_WORKER
      EXPECT_TESTS      = 2
      EXPECT_ASSERTS    = 2                              ' test 1's start() and test 2's stop()
@@ -163,7 +213,8 @@ DAT { probe cog }
 
     ' The helper's one stack and the guard long after it, as prepWorkerStacks() lays it.
     helper_stack    LONG    0[HELPER_LONGS + 1]
-    helper_release  LONG    0                       ' LEFT_ENDED: set by the body, and the helper returns
+    helper_release  LONG    0                       ' LEFT_ENDED and LEFT_RELAUNCHED: set by the body, and the ending helper returns
+    helper_ran      LONG    0                       ' set by the ending helper as its first act
 
 PUB go() | suiteCog
 '' Probe entry point: cog 0 declares what the probe runs, launches the body on cog 1, watches it,
@@ -176,7 +227,7 @@ PUB go() | suiteCog
     utils.prepWorkerStacks(@helper_stack, 1, HELPER_LONGS)
     runTests()
 #else
-    utils.declareSuite(EXPECT_TESTS, 0, 0)                             ' two tests (three where SCORES_FAILURE), no sub-checks, no card-dependent test
+    utils.declareSuite(EXPECT_TESTS, 0, 0)                             ' two tests (three where SCORES_FAILURE or STOPS_SUITE, five where SCORES_RELAUNCH), no sub-checks, no card-dependent test
     utils.declareScores(EXPECT_ASSERTS, EXPECT_BARE)
     utils.prepWorkerStacks(@helper_stack, 1, HELPER_LONGS)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
@@ -190,7 +241,8 @@ PUB go() | suiteCog
     debug("END_SESSION")
 
 PRI runSuiteBody()
-' Runs on cog 1. The done flag is set here so an early return still reaches it.
+' Runs on cog 1. The done flag is set here so an early return still reaches it; in
+' LEFT_SUITE_STOPPED runTests() stops this cog first, so the flag is never set.
 
     runTests()
     suite_done := 1
@@ -208,12 +260,17 @@ PRI parkHelper()
         waitatn()
 
 PRI endingHelper()
-' Runs on the helper cog: returns once the body sets helper_release, so its cog ends on its own.
+' Runs on the helper cog: marks that it ran, then returns once the body sets helper_release, so
+' its cog ends on its own.
 
+    helper_ran := 1
     repeat until helper_release <> 0
 
-PRI runTests()
+PRI runTests() | bFree, msAt
 ' The cases, in the order the .expect files number them.
+'
+' @local bFree - LEFT_ENDED: cogFreeForLaunch()'s answer for the second launch onto cog 3
+' @local msAt - LEFT_ENDED: getms() when the wait for the second helper began
 
     utils.startTestGroup(@"Every cog the run started has ended by its totals")
 
@@ -252,9 +309,32 @@ PRI runTests()
     utils.noteLeftRunning(utils.COG_HELPER_BASE)        ' the suite gives the helper up, and says so; nothing scores it
     helper_release := 1                                 ' the helper returns: its cog ends on its own
     repeat while cogchk(utils.COG_HELPER_BASE)
-    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"ending helper again")     ' free: cog 3 has ended
+#ifdef RELAUNCHES_PARKED
+    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"parked helper")           ' free: cog 3 has ended
+        cogspin(utils.COG_HELPER_BASE, parkHelper(), utils.workerStack(@helper_stack, 0, HELPER_LONGS))     ' a new launch, unrecorded, left running to the totals
+#else
+    helper_release := 0                                 ' the second helper waits to be released again
+    helper_ran := 0
+    utils.startTest(@"cogFreeForLaunch() answers TRUE for a recorded cog that has stopped")
+    bFree := utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"ending helper again")
+    if bFree
         cogspin(utils.COG_HELPER_BASE, endingHelper(), utils.workerStack(@helper_stack, 0, HELPER_LONGS))
-    repeat while cogchk(utils.COG_HELPER_BASE)          ' released already: the second helper returns at once
+    utils.evaluateBool(bFree, @"cogFreeForLaunch() of recorded cog 3, which has stopped", TRUE)
+
+    utils.startTest(@"the helper that launch started runs on cog 3")
+    msAt := getms()
+    repeat until helper_ran <> 0 OR getms() - msAt > HELPER_RUN_MS
+    utils.evaluateBool(helper_ran <> 0, @"the second helper ran on cog 3", TRUE)
+
+    ' Refused while the second helper runs. Cog 3 is no longer held as left running, so the
+    ' framework opens and fails its own test for the refusal (test 5); nothing is launched on it.
+    utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"a third helper")
+    helper_release := 1                                 ' the second helper returns: cog 3 ends before the totals
+    repeat while cogchk(utils.COG_HELPER_BASE)
+#endif
+#endif
+#ifdef STOPS_SUITE
+    cogstop(cogid())                                    ' the suite cog stops with its done flag clear: the observer finds it stopped
 #endif
 #ifdef SCORES_FAILURE
     utils.startTest(@"a failure the run scores, which the record of cog 3 follows")

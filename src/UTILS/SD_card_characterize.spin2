@@ -5,7 +5,7 @@
 ''   Author..... Stephen M Moraco
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JAN 2026
-''   Updated.... 01 MAR 2026
+''   Updated.... 21 NOV 2026
 ''
 '' =========================================================================================
 
@@ -74,6 +74,13 @@ DAT
   vbr_buf       BYTE    0[VBR_SIZE]
   ocr_val       LONG    0
 
+  ' 1 when the register's read succeeded. A register whose read failed is not decoded: the
+  ' driver copies what it received into the buffer before it checks the CRC, so the buffer
+  ' then holds corrupt bytes, or zeros when no data arrived.
+  cid_ok        BYTE    0
+  csd_ok        BYTE    0
+  scr_ok        BYTE    0
+
   ' ===== CID FIELDS (16 bytes, 128 bits) =====
   cid_mid       BYTE    0           ' [127:120] Manufacturer ID
   cid_oid       WORD    0           ' [119:104] OEM/Application ID (2 ASCII chars)
@@ -122,7 +129,8 @@ DAT
   csd_crc           BYTE    0       ' [7:1]     CRC7 checksum
 
   ' Calculated values from CSD
-  csd_capacity_mb   LONG    0       ' Calculated capacity in MB
+  csd_sectors       LONG    0       ' Claimed capacity in 512-byte sectors, 0 when not known (see csdSectorCount)
+  csd_capacity_mb   LONG    0       ' Claimed capacity in whole MiB, from csd_sectors
   csd_max_speed_hz  LONG    0       ' Calculated max transfer speed in Hz
   csd_read_timeout_ms  LONG 0       ' Calculated read timeout in ms
   csd_write_timeout_ms LONG 0       ' Calculated write timeout in ms
@@ -235,8 +243,11 @@ DAT
                 LONG    64_000, 128_000, 256_000, 512_000, 1_024_000, 2_048_000
                 LONG    0                       ' end marker
 
-  ' Marketed-capacity display string buffer (e.g., "2GB", "512MB")
+  ' Marketed-capacity display string buffer (e.g., "2GB", "512MB", "unknown")
   cap_str       BYTE    0[12]
+
+  ' The designator's TRAN_SPEED figure in MHz, or "?" when the CSD was not read
+  spi_txt       BYTE    0[8]
 
   ' Unique card ID string buffer
   card_id_str   BYTE    0[64]
@@ -264,6 +275,10 @@ PUB main() | initStatus
     debug("FATAL: Failed to initialize SD card -- initCardOnly() returned ", sdec_(initStatus))
     say(@"Check card insertion and wiring.")
 
+    ' initCardOnly() starts the worker cog before it initializes the card, so the cog is
+    ' stopped on this path too; stop() is safe when the worker never started.
+    sd.stop()
+
     ' The failure path ends the session too, so a headless capture stops here with a
     ' prompt, correct exit code instead of running out its full timeout.
     waitms(500)
@@ -277,18 +292,27 @@ PUB main() | initStatus
   ' Read all registers
   readAllRegisters()
 
-  ' Parse and display each register with ALL fields
-  parseCID()
-  displayCID()
+  ' Parse and display each register with ALL fields; a register whose read failed is not decoded
+  if cid_ok
+    parseCID()
+    displayCID()
+  else
+    say(@"CID not read: its fields are not decoded")
 
-  parseCSD()
-  displayCSD()
+  if csd_ok
+    parseCSD()
+    displayCSD()
+  else
+    say(@"CSD not read: its fields and the capacity are not decoded")
 
   parseOCR()
   displayOCR()
 
-  parseSCR()
-  displaySCR()
+  if scr_ok
+    parseSCR()
+    displaySCR()
+  else
+    say(@"SCR not read: its fields are not decoded")
 
   ' Display raw registers for verification
   displayRawRegisters()
@@ -301,12 +325,13 @@ PUB main() | initStatus
   ' Parse SD Status fields (if available)
   parseSDStatus()
 
-  ' Generate unique card ID
-  generateCardID()
-  displayCardID()
-
-  ' Display canonical 2-line card designator
-  displayCardDesignator()
+  ' The card ID and the designator are built from the CID, so both are withheld without it
+  if cid_ok
+    generateCardID()
+    displayCardID()
+    displayCardDesignator()
+  else
+    say(@"CID not read: the unique card ID and the card designator are withheld")
 
   ' Display driver usage summary
   displayDriverUsage()
@@ -315,6 +340,11 @@ PUB main() | initStatus
   say(@"##############################################")
   say(@"END_CHARACTERIZATION")
   say(@"##############################################")
+
+  ' Stop the driver's cog: stop() sends the card CMD59(0) when the driver records its command-CRC
+  ' checking on, hands the card back idle, lets the pins go, stops the worker cog and returns its
+  ' locks (see the driver's stop()).
+  sd.stop()
 
   ' Drain the headless terminal log backlog, then emit the marker the capture
   ' tools watch for. END_CHARACTERIZATION is kept -- it is this utility's own
@@ -332,21 +362,24 @@ PRI readAllRegisters() | rdStatus
 
   ' Read CID (Card Identification)
   rdStatus := sd.readCIDRaw(@cid_buf)
-  if rdStatus == sd.SUCCESS
+  cid_ok := (rdStatus == sd.SUCCESS) ? 1 : 0
+  if cid_ok
     say(@"  CID: OK (16 bytes)")
   else
     say(@"  CID: FAILED")
 
   ' Read CSD (Card Specific Data)
   rdStatus := sd.readCSDRaw(@csd_buf)
-  if rdStatus == sd.SUCCESS
+  csd_ok := (rdStatus == sd.SUCCESS) ? 1 : 0
+  if csd_ok
     say(@"  CSD: OK (16 bytes)")
   else
     say(@"  CSD: FAILED")
 
   ' Read SCR (SD Configuration Register)
   rdStatus := sd.readSCRRaw(@scr_buf)
-  if rdStatus == sd.SUCCESS
+  scr_ok := (rdStatus == sd.SUCCESS) ? 1 : 0
+  if scr_ok
     say(@"  SCR: OK (8 bytes)")
   else
     say(@"  SCR: FAILED")
@@ -432,8 +465,10 @@ PRI displayCID() | p_mfr, oid_c1, oid_c2
 ' ============================================================
 
 PRI parseCSD() | time_val, time_unit
-' Parse all CSD register fields.
-' Handles both CSD v1.0 (SDSC) and v2.0 (SDHC/SDXC) formats.
+' Parse all CSD register fields, from a CSD that was read.
+' Handles both CSD v1.0 (SDSC, structure 0) and v2.0 (SDHC/SDXC, structure 1) formats. The
+' capacity fields of structure 2 (SDUC, which does not run in SPI mode) and the reserved
+' structure 3 are not decoded, and such a CSD claims no capacity here.
 
   ' CSD Structure [127:126]
   csd_structure := (csd_buf[0] >> 6) & $03
@@ -479,14 +514,15 @@ PRI parseCSD() | time_val, time_unit
     csd_v1_vdd_w_curr_max := (csd_buf[9] >> 2) & $07
     ' C_SIZE_MULT [49:47]
     csd_v1_c_size_mult := ((csd_buf[9] & $03) << 1) | ((csd_buf[10] >> 7) & 1)
-    ' Calculate capacity
-    csd_capacity_mb := ((csd_v1_c_size + 1) << (csd_v1_c_size_mult + 2)) >> (20 - csd_read_bl_len)
-  else
+  elseif csd_structure == 1
     ' CSD Version 2.0 (SDHC/SDXC)
     ' C_SIZE [69:48] - 22 bits
     csd_v2_c_size := ((csd_buf[7] & $3F) << 16) | (csd_buf[8] << 8) | csd_buf[9]
-    ' Calculate capacity: (C_SIZE + 1) * 512KB
-    csd_capacity_mb := (csd_v2_c_size + 1) / 2
+
+  ' Capacity: the claimed sector count, and the whole MiB it makes (unsigned: 1 TB and over is
+  ' 2^31 sectors and over)
+  csd_sectors := csdSectorCount()
+  csd_capacity_mb := csd_sectors +/ 2048
 
   ' ERASE_BLK_EN [46]
   csd_erase_blk_en := (csd_buf[10] >> 6) & 1
@@ -551,6 +587,37 @@ PRI parseCSD() | time_val, time_unit
     csd_read_timeout_ms := 100
     csd_write_timeout_ms := 250
 
+PRI csdSectorCount() : sectors
+' The capacity in 512-byte sectors that the parsed CSD claims, or 0 when this program counts
+' none. A count of 0 gives a card with CCS set the class "SDHC/SDXC", as SD_card_identify gives
+' it for the same CSD:
+'   CSD v2.0 (structure 1): (C_SIZE + 1) x 1024. The out-of-spec C_SIZE $3F_FFFF, past the
+'                           SDXC maximum $3F_FEFF (Physical Layer, CSD v2.0 C_SIZE), claims 2^32
+'                           sectors, which a long cannot hold: 0, as cardSizeSectors() reads it.
+'   CSD v1.0 (structure 0): (C_SIZE + 1) x 2^(C_SIZE_MULT + 2) x 2^READ_BL_LEN bytes; 0 for a
+'                           READ_BL_LEN under 9, a block shorter than 512 bytes.
+'   Structures 2 and 3:     0.
+' The largest count is ($3F_FFFE + 1) x 1024 = $FFFF_FC00, so callers compare it unsigned.
+'
+' @returns sectors - Claimed 512-byte sectors, or 0
+
+  sectors := 0
+  if csd_structure == 1
+    if csd_v2_c_size <> $3F_FFFF
+      sectors := (csd_v2_c_size + 1) << 10
+  elseif csd_structure == 0
+    if csd_read_bl_len >= 9
+      sectors := (csd_v1_c_size + 1) << (csd_v1_c_size_mult + 2 + csd_read_bl_len - 9)
+
+PRI decimalMB(mib) : mb
+' A MiB figure as decimal MB (1 MiB = 1.048576 MB, taken as 1.049), without a 32-bit product:
+' mib x 1049 passes 2^31 from 2,047,173 MiB up, inside the SDXC range.
+'
+' @param mib - Capacity in MiB, unsigned
+' @returns mb - Capacity in decimal MB
+
+  mb := (mib +/ 1000) * 1049 + ((mib +// 1000) * 1049) +/ 1000
+
 PRI marketingCapacityMB() : tier_mb | decimal_mb, idx, ratio, best_ratio
 ' Snap the register-computed capacity to the nearest standard marketed size.
 ' SD cards are sold in fixed tiers (1, 2, 4, ... GB); the usable capacity in
@@ -558,10 +625,15 @@ PRI marketingCapacityMB() : tier_mb | decimal_mb, idx, ratio, best_ratio
 ' units plus reserved area). Picking the geometrically nearest tier recovers
 ' the size the card was actually marketed and sold as.
 '
-' @returns tier_mb - Marketed capacity in decimal MB (>= 1000 means a whole-GB size)
+' @returns tier_mb - Marketed capacity in decimal MB (>= 1000 means a whole-GB size), or 0 when
+'                    the CSD claims no capacity
+' @local decimal_mb - The claimed capacity in decimal MB
+' @local idx - Index into capTierMB
+' @local ratio - 1000 x the larger of the two sizes over the smaller
+' @local best_ratio - The smallest ratio so far
 
-  ' csd_capacity_mb is binary MiB; convert to decimal MB (1 MiB = 1.048576 MB).
-  decimal_mb := (csd_capacity_mb * 1049) / 1000
+  ' csd_capacity_mb is binary MiB; convert to decimal MB.
+  decimal_mb := decimalMB(csd_capacity_mb)
   if decimal_mb < 1
     return 0
 
@@ -569,9 +641,10 @@ PRI marketingCapacityMB() : tier_mb | decimal_mb, idx, ratio, best_ratio
   tier_mb := capTierMB[0]
   idx := 0
   repeat while capTierMB[idx] <> 0
-    ' Geometric distance: 1000 * (larger / smaller), always >= 1000.
+    ' Geometric distance: 1000 * (larger / smaller), always >= 1000. decimal_mb * 1000 passes
+    ' 2^31 above 2,147,483 MB, so that quotient is taken unsigned.
     if decimal_mb >= capTierMB[idx]
-      ratio := (decimal_mb * 1000) / capTierMB[idx]
+      ratio := (decimal_mb * 1000) +/ capTierMB[idx]
     else
       ratio := (capTierMB[idx] * 1000) / decimal_mb
     if ratio < best_ratio
@@ -580,30 +653,40 @@ PRI marketingCapacityMB() : tier_mb | decimal_mb, idx, ratio, best_ratio
     idx++
 
 PRI buildMarketingCapStr() | mkt_mb, p_dst
-' Build the marketed-capacity string (e.g. "2GB", "512MB") into cap_str.
+' Build the marketed-capacity string (e.g. "2GB", "512MB") into cap_str, or "unknown" when the
+' CSD was not read or claims no capacity this program counts.
 
   mkt_mb := marketingCapacityMB()
   p_dst := @cap_str
-  if mkt_mb >= 1_000
+  if csd_sectors == 0
+    bytemove(p_dst, @"unknown", 8)
+  elseif mkt_mb >= 1_000
     p_dst := decWord(p_dst, mkt_mb / 1_000)
     bytemove(p_dst, @"GB", 3)
   else
     p_dst := decWord(p_dst, mkt_mb)
     bytemove(p_dst, @"MB", 3)
 
-PRI displayCSD() | mkt_mb, decimal_mb, total_sectors
+PRI displayCSD() | mkt_mb, decimal_mb
 ' Display parsed CSD register fields with timing and capacity information.
+'
+' @local mkt_mb - The marketed capacity in decimal MB
+' @local decimal_mb - The claimed capacity in decimal MB
 
   debug(" ")
   debug("======== CSD REGISTER (Card Specific Data) ========")
   debug(" ")
 
-  debug("[USED] CSD_STRUCTURE:        ", udec_(csd_structure), " (CSD Version ", udec_(csd_structure + 1), ".0)")
-
-  if csd_structure == 0
-    debug("       Card Type:            SDSC (Standard Capacity)")
+  if csd_structure < 3
+    debug("[USED] CSD_STRUCTURE:        ", udec_(csd_structure), " (CSD Version ", udec_(csd_structure + 1), ".0)")
   else
-    debug("       Card Type:            SDHC/SDXC (High/Extended Capacity)")
+    debug("[USED] CSD_STRUCTURE:        ", udec_(csd_structure), " (reserved)")
+
+  case csd_structure
+    0: debug("       Card Type:            SDSC (Standard Capacity)")
+    1: debug("       Card Type:            SDHC/SDXC (High/Extended Capacity)")
+    2: say(@"       Card Type:            SDUC (Ultra Capacity), which SPI mode does not support")
+    other: say(@"       Card Type:            not known (reserved CSD structure)")
 
   debug(" ")
   debug("--- Timing Parameters ---")
@@ -620,19 +703,23 @@ PRI displayCSD() | mkt_mb, decimal_mb, total_sectors
     debug("[USED] C_SIZE:               ", udec_(csd_v1_c_size), " (SDSC device size)")
     debug("[USED] C_SIZE_MULT:          ", udec_(csd_v1_c_size_mult))
     debug("[USED] READ_BL_LEN:          ", udec_(csd_read_bl_len), " (max block = ", udec_(1 << csd_read_bl_len), " bytes)")
-  else
-    debug("[USED] C_SIZE:               ", udec_(csd_v2_c_size), " (", udec_(csd_capacity_mb), " MiB)")
+  elseif csd_structure == 1
+    if csd_v2_c_size == $3F_FFFF
+      debug("[USED] C_SIZE:               ", uhex_(csd_v2_c_size), " (past the SDXC maximum $3F_FEFF: claims 2^32 sectors, more than a long holds)")
+    else
+      debug("[USED] C_SIZE:               ", udec_(csd_v2_c_size), " (", udec_(csd_capacity_mb), " MiB)")
 
-  mkt_mb := marketingCapacityMB()
-  decimal_mb := (csd_capacity_mb * 1049) / 1000
-  if mkt_mb >= 1_000
-    debug("       Marketing Capacity:   ", udec_(mkt_mb / 1_000), " GB")
+  if csd_sectors == 0
+    say(@"       Capacity:             unknown (no capacity this program counts)")
   else
-    debug("       Marketing Capacity:   ", udec_(mkt_mb), " MB")
-  debug("       Actual Capacity:      ", udec_(csd_capacity_mb), " MiB (", udec_(decimal_mb), " MB decimal)")
-
-  total_sectors := csd_capacity_mb * 2048
-  debug("       Total Sectors:        ", udec_(total_sectors))
+    mkt_mb := marketingCapacityMB()
+    decimal_mb := decimalMB(csd_capacity_mb)
+    if mkt_mb >= 1_000
+      debug("       Marketing Capacity:   ", udec_(mkt_mb / 1_000), " GB")
+    else
+      debug("       Marketing Capacity:   ", udec_(mkt_mb), " MB")
+    debug("       Actual Capacity:      ", udec_(csd_capacity_mb), " MiB (", udec_(decimal_mb), " MB decimal)")
+    debug("       Total Sectors:        ", udec_(csd_sectors))
 
   debug(" ")
   debug("--- Command Classes (CCC) ---")
@@ -858,13 +945,14 @@ PRI displayRawRegisters()
   debug("======== RAW REGISTER DATA ========")
   debug(" ")
 
-  ' CID (16 bytes), CSD (16 bytes), OCR (4 bytes), SCR (8 bytes)
-  showRegister(@"CID: ", @cid_buf, 16)
-  showRegister(@"CSD: ", @csd_buf, 16)
+  ' CID (16 bytes), CSD (16 bytes), OCR (4 bytes), SCR (8 bytes); a register whose read failed
+  ' is not shown from the buffer the failed read left behind
+  showRegister(@"CID: ", @cid_buf, 16, cid_ok)
+  showRegister(@"CSD: ", @csd_buf, 16, csd_ok)
   debug("OCR: ", uhex_long_(ocr_val))
-  showRegister(@"SCR: ", @scr_buf, 8)
+  showRegister(@"SCR: ", @scr_buf, 8, scr_ok)
 
-PRI showRegister(pLabel, pBytes, count) | idx, pDst, val, nib
+PRI showRegister(pLabel, pBytes, count, bRead) | idx, pDst, val, nib
 ' Print one register's bytes on one line, each as "$XX" separated by a space, after its label.
 ' The text is built here and printed by one debug() record, which keeps the program's DEBUG data
 ' small; the line reads the same as one uhex_byte_ field per byte would print it.
@@ -872,17 +960,25 @@ PRI showRegister(pLabel, pBytes, count) | idx, pDst, val, nib
 ' @param pLabel - Pointer to the zero-ended label, e.g. "CID: "
 ' @param pBytes - Pointer to the register's bytes, most significant first
 ' @param count - Number of bytes to print, 1 to 16
+' @param bRead - Non-zero when the register was read; otherwise "not read" is printed instead
+' @local idx - Byte index
+' @local pDst - Write position in hex_line
+' @local val - The byte being printed
+' @local nib - One hex digit's value
 
-  pDst := @hex_line
-  repeat idx from 0 to count - 1
-    val := BYTE[pBytes][idx]
-    BYTE[pDst++] := "$"
-    nib := val >> 4
-    BYTE[pDst++] := nib < 10 ? "0" + nib : "A" + nib - 10
-    nib := val & $0F
-    BYTE[pDst++] := nib < 10 ? "0" + nib : "A" + nib - 10
-    BYTE[pDst++] := " "
-  BYTE[pDst - 1] := 0
+  if bRead == 0
+    bytemove(@hex_line, @"not read", 9)
+  else
+    pDst := @hex_line
+    repeat idx from 0 to count - 1
+      val := BYTE[pBytes][idx]
+      BYTE[pDst++] := "$"
+      nib := val >> 4
+      BYTE[pDst++] := nib < 10 ? "0" + nib : "A" + nib - 10
+      nib := val & $0F
+      BYTE[pDst++] := nib < 10 ? "0" + nib : "A" + nib - 10
+      BYTE[pDst++] := " "
+    BYTE[pDst - 1] := 0
   debug(zstr_(pLabel), zstr_(@hex_line))
 
 ' ============================================================
@@ -992,7 +1088,7 @@ PRI displayVBR() | cluster_size, data_region, total_clusters
 
     ' Calculate total clusters
     if vbr_sec_per_clus > 0
-      total_clusters := (vbr_total_sectors - data_region) / vbr_sec_per_clus
+      total_clusters := (vbr_total_sectors - data_region) +/ vbr_sec_per_clus   ' unsigned: a volume of 1 TB and over is 2^31 sectors and over
       debug("Total Clusters:              ", udec_(total_clusters))
 
 ' ============================================================
@@ -1144,9 +1240,19 @@ PRI parseSDStatus()
 PRI displayCardDesignator() | spi_mhz, p_mfr, p_type, p_fs, speedVal
 ' Display canonical 2-line card designator.
 ' Line 1: <Manufacturer> <ProductName> <CardType> <MarketedCapacity> [<Filesystem>] SD <SpecVersion> rev<Major>.<Minor> SN:<Serial> <Year>/<Month>
-'         <MarketedCapacity> already carries its unit, e.g. "2GB" or "512MB".
+'         <MarketedCapacity> already carries its unit, e.g. "2GB" or "512MB", and reads
+'         "unknown" when the CSD was not read or claims no capacity this program counts.
+'         <SpecVersion> reads "?" when the SCR was not read.
 ' Line 2: Class <N>, U<N>[, A<N>], V<N>, SPI <Freq> MHz  [<VBR OEM name>]
 '         The A<N> field appears only when the card reports an app performance class.
+'         <Freq> is the CSD's TRAN_SPEED in whole MHz, "?" when the CSD was not read.
+' Called only when the CID was read.
+'
+' @local spi_mhz - The CSD's TRAN_SPEED in whole MHz
+' @local p_mfr - Vendor-guess string
+' @local p_type - Card type string
+' @local p_fs - Filesystem string
+' @local speedVal - The decoded speed class
 
   debug(" ")
   debug("##############################################")
@@ -1160,6 +1266,10 @@ PRI displayCardDesignator() | spi_mhz, p_mfr, p_type, p_fs, speedVal
 
   buildMarketingCapStr()
   spi_mhz := csd_max_speed_hz / 1_000_000
+  if csd_ok
+    BYTE[decWord(@spi_txt, spi_mhz)] := 0
+  else
+    bytemove(@spi_txt, @"?", 2)
 
   ' Line 1
   debug(zstr_(p_mfr), " ", zstr_(@cid_pnm), " ", zstr_(p_type), " ", zstr_(@cap_str), " [", zstr_(p_fs), "] SD ", zstr_(@sd_spec_str), " rev", udec_(cid_prv_major), ".", udec_(cid_prv_minor), " SN:", uhex_long_(cid_psn), " ", zstr_(buildMDTStr("/")))
@@ -1178,45 +1288,42 @@ PRI displayCardDesignator() | spi_mhz, p_mfr, p_type, p_fs, speedVal
       bytemove(@oem_part, @"  [", 3)
       bytemove(@oem_part + 3, @vbr_oem_name, strsize(@vbr_oem_name))
       oem_part[3 + strsize(@vbr_oem_name)] := "]"
-    debug("Class ", udec_(speedVal), ", U", udec_(sdst_uhs_grade), zstr_(@app_part), ", V", udec_(sdst_video_class), ", SPI ", udec_(spi_mhz), " MHz", zstr_(@oem_part))
+    debug("Class ", udec_(speedVal), ", U", udec_(sdst_uhs_grade), zstr_(@app_part), ", V", udec_(sdst_video_class), ", SPI ", zstr_(@spi_txt), " MHz", zstr_(@oem_part))
   else
     if vbr_oem_name[0] <> 0 and vbr_oem_name[0] <> " "
-      debug("SPI ", udec_(spi_mhz), " MHz  [", zstr_(@vbr_oem_name), "]  (ACMD13 unavailable)")
+      debug("SPI ", zstr_(@spi_txt), " MHz  [", zstr_(@vbr_oem_name), "]  (ACMD13 unavailable)")
     else
-      debug("SPI ", udec_(spi_mhz), " MHz  (ACMD13 unavailable)")
+      debug("SPI ", zstr_(@spi_txt), " MHz  (ACMD13 unavailable)")
 
   debug("##############################################")
 
-PRI getCardTypeStr() : p_str | sectors
+PRI getCardTypeStr() : p_str
 ' Determine card type string from OCR CCS bit and capacity.
-' CCS=0: SDSC. CCS=1 and under 67,108,864 sectors: SDHC. CCS=1 and 67,108,864 sectors (32 GB)
-' and over: SDXC. That is the SDXC minimum the Physical Layer gives with the CSD v2.0 C_SIZE
-' ranges (C_SIZE $00_FFFF; SDHC ends at $00_FF5F).
+' CCS=0: SDSC. CCS=1 and no capacity counted (csd_sectors 0: the CSD was not read, or it claims
+' no capacity csdSectorCount() counts): "SDHC/SDXC", the class not known. CCS=1 and 1 to
+' 67,108,863 sectors: SDHC. CCS=1 and 67,108,864 sectors (32 GB) and over: SDXC. That is the
+' SDXC minimum the Physical Layer gives with the CSD v2.0 C_SIZE ranges (C_SIZE $00_FFFF; SDHC
+' ends at $00_FF5F).
 '
-' @returns p_str - Pointer to "SDSC", "SDHC", or "SDXC" string
-' @local sectors - The claimed capacity in 512-byte sectors, compared unsigned. CSD v2.0:
-'                  (C_SIZE + 1) x 1024, except that the out-of-spec C_SIZE $3F_FFFF claims 2^32
-'                  sectors, which a long cannot hold, and is held at $FFFF_FFFF. CSD v1.0: the
-'                  MiB figure x 2048.
+' @returns p_str - Pointer to "SDSC", "SDHC", "SDXC" or "SDHC/SDXC" string
 
-  if csd_structure == 0
-    sectors := csd_capacity_mb * 2048
-  elseif csd_v2_c_size == $3F_FFFF
-    sectors := $FFFF_FFFF
-  else
-    sectors := (csd_v2_c_size + 1) << 10
-  p_str := @"SDHC"
   if ocr_ccs == 0
     p_str := @"SDSC"
-  elseif sectors +>= 67_108_864
+  elseif csd_sectors == 0
+    p_str := @"SDHC/SDXC"
+  elseif csd_sectors +>= 67_108_864
     p_str := @"SDXC"
+  else
+    p_str := @"SDHC"
 
 PRI buildSDSpecStr() | p_dst
 ' Build SD spec version string into sd_spec_str buffer.
-' Uses SCR register fields to determine version.
+' Uses SCR register fields to determine version, and "?" when the SCR was not read.
 
   p_dst := @sd_spec_str
-  if scr_sd_spec < 2
+  if scr_ok == 0
+    bytemove(p_dst, @"?", 2)
+  elseif scr_sd_spec < 2
     bytemove(p_dst, @"1.x", 4)
   elseif scr_sd_spec3 == 0
     bytemove(p_dst, @"2.0", 4)

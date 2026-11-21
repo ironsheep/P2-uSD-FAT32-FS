@@ -17,9 +17,11 @@
 #                        makes) and step 4 (the census), and nothing else: no format, no suite, no writing step,
 #                        and no reformat after a census timeout (the read-only identify still runs, to say whether the
 #                        card answers). Nothing is written to the card. The other steps are recorded as skipped in
-#                        steps.tsv. It ends 0, 10 or 11 as EXIT CODES says, 20 for a refusal (step 1's, or a
-#                        never-format marker file that changed before the identify after a census hang), or 30. With
-#                        --dry-run, prints that plan
+#                        steps.tsv. It ends 0, 10, 11 or 12 as EXIT CODES says (12: a conditional card without
+#                        --confirm-conditional gets step 1 only, and no census), 20 for a refusal (before step 1, at
+#                        step 1, or a never-format marker file that changed before an identify after a census hang that
+#                        answers: a whole answer, or one whose only fault is a failed read), or 30. With --dry-run,
+#                        prints that plan
 #   --allow-unlisted     run a PSN that catalog_expect.json does not hold (refused by default: the standing
 #                        format grant covers the catalog's cards, not an unknown one)
 #   --confirm-conditional  run the whole pass on a card catalog_expect.json flags conditional (its conditional_source
@@ -31,9 +33,11 @@
 # THE STEPS (plan section 4) and what each reads from the card
 #   1   cold identify            read-only. The runner aborts here, before anything writes, unless the transcript is a
 #                                complete identify (IDENTIFY-RESULT answers=1, run_test.sh exit 0, 'instrument ok', a STOP
-#                                line with status 0 and crc_on_after_stop=0, mid_match=1), the CID's bytes 9-12 (not only
-#                                the printed PSN) are the PSN it was given, and the card gate (card_gate.py) permits the
-#                                CID: it is on no never-format row, near miss or floor
+#                                line with status 0 and crc_on_after_stop=0, mid_match=1, every read status on the
+#                                ID-READ line 0 with vbr=skipped allowed, and no CID-READ line), the CID's bytes 9-12 (not
+#                                only the printed PSN) are the PSN it was given, and the card gate (card_gate.py) permits
+#                                the CID: it is on no never-format row, near miss or floor. A failed read (READ-FAILED)
+#                                ends it 10 as no answer does, every other fault 20 (EXIT CODES)
 #   2   format                   SD_format_card's bench build (-D FORMAT_EXPECT_CID and the visit's PSN as eight
 #                                -D FORMAT_PSN_<pos>_<hex digit>): it prints the card's REG-CID, and refuses before its
 #                                first write with "FORMAT-REFUSED reason=<word>": unread when the CID is unread or a
@@ -53,17 +57,24 @@
 # THE WRITE GATE. Before EVERY step that writes -- each format attempt (a retry included), each suite (3a-3e, 6), the
 # load arm, the capacity check and every reformat -- a read-only identify (step id pre-<step>) runs and must meet step
 # 1's whole standard: run_test.sh exit 0, IDENTIFY-RESULT answers=1, 'instrument ok', STOP status 0 with
-# crc_on_after_stop=0, mid_match=1 and CID bytes 9-12 that are the visit's PSN (card_gate.py --step1 --expect-psn), a
-# printed PSN equal to the visit's (the runner's own check, and card_gate.py --same-as for every serial number printed),
-# and a CID equal to step 1's (card_gate.py --same-as --require-cid), and the never-format marker files must hash as
-# build.txt recorded them. Two identifies are themselves that gate, so no second one runs: step 1 is the gate of the first
-# format, and the identify after a hang (R<n>) is the gate of the reformat that follows it.
+# crc_on_after_stop=0, mid_match=1, every read status on the ID-READ line 0 (cid, scr, csd, sdstatus, sector0, vbr;
+# vbr=skipped allowed) and no CID-READ line, and CID bytes 9-12 that are the visit's PSN (card_gate.py --step1
+# --expect-psn), a printed PSN equal to the visit's (the runner's own check, and card_gate.py --same-as for every serial
+# number printed), and a CID equal to step 1's (card_gate.py --same-as --require-cid), and the never-format marker files
+# must hash as build.txt recorded them. Two identifies are themselves that gate, so no second one runs: step 1 is the gate
+# of the first format, and the identify after a hang (R<n>) that is a whole answer is the gate of the reformat that
+# follows it.
 #   An identify that is not an answer (any run_test.sh exit but 0, or answers=0) blocks every later write: the card is
-#   recorded as not answering (exit 10). A CID the gate refuses, or one that is not step 1's, stops the visit (exit 30).
+#   recorded as not answering (exit 10). One that answers but one of whose reads failed (READ-FAILED, the card gate's exit
+#   3) is the card's side failing, never an identity refusal: at a write gate the write is not run, the card's remaining
+#   steps are skipped and recorded and the next swap is its power cycle (plan section 4.1, exit 3's row, and section 8:
+#   exit 10); at R<n> it clears no write: the reformat the hang calls for gets a write gate of its own, and where no
+#   reformat follows (--census-only, or writes already blocked) it ends as at a write gate (exit 10). A CID the gate
+#   refuses, or one that is not step 1's, stops the visit (exit 30).
 #   A marker file that changed (MARKER-FILE-CHANGED) ends the visit with 20 before the write. That check is made at every
-#   identify that is a gate, and at the identify after a hang whether a write follows it or not: in a --census-only
-#   visit, or one whose writes are already blocked, a marker file changed before R<n> also ends the visit 20 (its folder
-#   goes to _refused/).
+#   identify that is a gate, and at the identify after a hang whether a write follows it or not, when that identify is
+#   a whole answer from the card of step 1 or a READ-FAILED one: in a --census-only visit, or one whose writes are
+#   already blocked, a marker file changed before such an R<n> also ends the visit 20 (its folder goes to _refused/).
 #   Between a gate and the write it clears runs only that step's own run_test.sh call, which builds the program, checks
 #   its md5 and downloads it. The marker files are hashed once more straight before that call, so a marker added after
 #   the gate also refuses the card (20) before that write. The one window left is inside that call: run_test.sh's own
@@ -77,7 +88,9 @@
 #   4, 5                 a CANARY; a writing step is followed by a reformat before the next writing step; goes on
 #   3                    a CANARY; an identify runs (its own ladder is the software recovery). If it is a whole answer
 #                        that passes the write gate, the hang is recorded, the card is reformatted and the pass goes
-#                        on. If it is not an answer, the card's remaining steps are skipped and recorded
+#                        on; if it answers but a read failed (READ-FAILED), the reformat waits on a write gate of its
+#                        own, and where no reformat follows the card's remaining steps are skipped and recorded (10).
+#                        If it is not an answer, the card's remaining steps are skipped and recorded
 #   1, 2, 64             an infrastructure fault: the visit STOPS (64 is run_test.sh's usage error). Exit 2 is the
 #                        binary not reaching the P2, --expect-md5 refusing a binary before the download, OR a program
 #                        that started and did not reach END_SESSION (run_test.sh's partial-run), which may have
@@ -97,13 +110,16 @@
 #   only a build with the second write guard compiled in prints it. A transcript without it, or with another serial
 #   number, is a CANARY (FORMAT-UNGUARDED) and blocks every later write (exit 11). A formatter that could not
 #   initialize the card stops before that guard, and is retried as above.
-#   A format transcript with a FORMAT-REFUSED line wrote nothing. reason=bad-crc or reason=degenerate is a misread of a
-#   CID the card gate permitted: a CANARY, retried once behind its own write gate as a format that failed on the card's
-#   side is, and a second failure blocks every later write (exit 11). Any other refusal is never retried:
-#   reason=unread blocks every later write (exit 11); never-format-row, never-format-psn, near-miss, bad-table,
-#   wrong-card or any other word ends the visit (exit 20). The refusal's REG-CID, when it
-#   printed one (a stuck line reads a CID whose bytes are all equal), is compared with step 1's and the comparison is
-#   recorded with the refusal: it is the formatter's own answer, never read as a harness fault.
+#   A format transcript with a FORMAT-REFUSED line wrote nothing. The refusal's REG-CID, when it printed one (a stuck
+#   line reads a CID whose bytes are all equal), is compared with step 1's (card_gate.py --same-as) and the comparison is
+#   recorded with the refusal: it is the formatter's own answer, never read as a harness fault. reason=bad-crc or
+#   reason=degenerate of a CID that differs from step 1's is a misread: a CANARY, retried once behind its own write gate
+#   as a format that failed on the card's side is, and a second failure blocks every later write (exit 11). The same
+#   words for step 1's own CID, which the card gate permitted, are the host gate and the formatter's card table
+#   disagreeing: a GATE-DISAGREEMENT CANARY, and the visit ends (exit 20). For a CID that cannot be compared they are not
+#   shown to be a misread, and end the visit as below. Any other refusal is never retried: reason=unread blocks every
+#   later write (exit 11); never-format-row, never-format-psn, near-miss, bad-table, wrong-card or any other word ends
+#   the visit (exit 20).
 #   A transcript that says it did its job (an identify with answers=1, a census that exited 0, a format that reports
 #   FORMAT SUCCESSFUL) must name the card by its REG-CID, and the CID must be step 1's; a format or census that hung
 #   (exit 3), or a format that failed, need not, and the next write gate names the card. Any transcript that names another
@@ -134,28 +150,36 @@
 #       visit whose census ended clean (exit 0, 'instrument ok', answers=1)
 #   10  the card stopped answering: its remaining steps were skipped and recorded (the next swap is its power cycle).
 #       Also: no answer at step 1, an identify before a write that is not an answer, a closing identify (step 7) that
-#       does not answer, and a --census-only census hang after which the card does not answer
+#       does not answer, and a --census-only census hang after which the card does not answer. And a card that answers
+#       but misbehaves: a read that failed (READ-FAILED: a CID-READ line, or a read status on the ID-READ line that is
+#       not 0, vbr=skipped allowed) at step 1, at any write gate, or at an identify after a hang that no reformat
+#       follows (--census-only, or writes already blocked), which plan sections 4.1 and 8 end this way
 #   11  NOT PUT THROUGH EVERY STEP: some step was skipped by failure, not by scope (the formatter failed twice, a
-#       bad-crc or degenerate refusal counting as a failure, refused the card unread or printed no FORMAT-PERMITTED
+#       bad-crc or degenerate refusal of a CID that is not step 1's counting as a failure, refused the card unread or
+#       printed no FORMAT-PERMITTED
 #       line for the visit's PSN, a reformat could not be done,
 #       step 5 skipped because the census did not end clean);
 #       the skips are in steps.tsv and the CANARY file, and the final line says whether the writes were blocked. Also: a
-#       --census-only visit whose census did not end clean (exit 3 with a card that answers afterwards, 4, 5, no
+#       --census-only visit whose census did not end clean (exit 3 with a card whose identify after it is whole, 4, 5, no
 #       'instrument ok', or no answers=1)
 #   12  PARTIAL BY SCOPE: a conditional card without --confirm-conditional got step 1 only. It is not a seating
 #   20  refused before anything wrote: bad PSN, never-format PSN, a never-format marker file missing, card not in scope,
-#       PSN mismatch, build pin failed, judging code or table dirty, the card gate, or a step-1 transcript that is not
-#       a whole identify. Also: a never-format marker file that changed during the visit (MARKER-FILE-CHANGED), found at
-#       step 1, at any later write gate or straight before a writing step's run_test.sh call, each before that write,
-#       or at an identify after a hang whether a write follows it or not (so a --census-only visit, or one whose writes
-#       are blocked, can end 20 there too); and the formatter's own refusal (never-format-row, never-format-psn,
-#       near-miss, bad-table, wrong-card or a word this script does not know), after which nothing more is written.
+#       PSN mismatch, build pin failed, judging code or table dirty, the card gate refusing the CID, or a step-1
+#       transcript that is not a whole identify for any cause but a failed read (that is 10). Also: a never-format marker
+#       file that changed during the visit (MARKER-FILE-CHANGED), found at step 1, at any later write gate or straight
+#       before a writing step's run_test.sh call, each before that write, or at an identify after a hang that is a whole
+#       answer from the card of step 1 or a READ-FAILED one, whether a write follows it or not (so a --census-only visit, or one whose writes are blocked, can end 20 there
+#       too); the formatter's own refusal (never-format-row, never-format-psn, near-miss, bad-table, wrong-card, a word
+#       this script does not know, or bad-crc or degenerate of a CID that cannot be compared with step 1's); and a
+#       GATE-DISAGREEMENT, the formatter refusing as bad-crc or degenerate the CID of step 1 that the card gate
+#       permitted. After each, nothing more is written.
 #       A refusal made before step 1 whose folder cannot be moved to _refused/ leaves it at _work-...: its records say
 #       20, and the visit exits 20
 #   30  infrastructure fault (run_test.sh exit 1, 2, 64 or any code lib_verdict.sh does not define, a binary's md5
 #       moved, a judging file that changed during the visit, a checker that failed where its facts decide the next
 #       step, a transcript that is another step's, one with no CLOCK line, one that names another card, one that must
-#       name the card and does not, or a write gate's CID that the card gate refuses): the visit stops. Also: a visit
+#       name the card and does not, or a write gate's or R<n>'s identify that the card gate refuses or cannot judge;
+#       a failed read there is not this, it is READ-FAILED, the card's side): the visit stops. Also: a visit
 #       from step 1 on whose folder could not be moved to where its end belongs (it is left at _work-..., and its
 #       records say 30). A refusal before step 1 (the pin copies, the builds, the md5 check) whose folder cannot be
 #       moved is not this: it exits 20, as above
@@ -204,7 +228,8 @@
 #                                  to _superseded/, never overwritten; an empty one is removed)
 #     _census-only/<PSN>-<time>/   a --census-only visit whose step 1 passed: it never supersedes a full seating
 #     _step1-only/<PSN>-<time>/    a conditional card's step-1-only visit (exit 12): the same
-#     _refused/<PSN>-<time>/       every other end: refused (20), an infrastructure stop (30), no answer at step 1
+#     _refused/<PSN>-<time>/       every other end: refused (20), an infrastructure stop (30), no answer or a
+#                                  failed read (READ-FAILED) at step 1 (10)
 #   A folder holds every transcript (NN-step.log) and run_test.sh console (.console), steps.tsv (step, name, status,
 #   run_test.sh exit, seconds, clock, log, start, note; its last row, step "visit" with status "end", carries the
 #   visit's exit code), build.txt (ending visit_exit=<code>), md5.tsv, build-<key>.txt (each binary's build output),
@@ -782,7 +807,7 @@ print_plan() {
         echo "    $key: $(prog_src "$key")$(for d in $(prog_defs "$key"); do printf ' -D %s' "$d"; done)"
     done
     echo "  steps:"
-    echo "    1   cold identify        ./run_test.sh $(prog_src identify) -t $IDENTIFY_TIMEOUT        read-only; ABORT, nothing written, unless the transcript is a whole identify, its CID's bytes 9-12 and its printed SN are $PSN, and card_gate.py permits the CID"
+    echo "    1   cold identify        ./run_test.sh $(prog_src identify) -t $IDENTIFY_TIMEOUT        read-only; ABORT, nothing written, unless the transcript is a whole identify (every read status 0), its CID's bytes 9-12 and its printed SN are $PSN, and card_gate.py permits the CID; a failed read ends the visit $EX_WEDGED, any other fault $EX_REFUSED"
     if [ "$E_COND" = 1 ] && [ "$CONFIRM_COND" -ne 1 ]; then
         echo "    2-7 NOT RUN: conditional card; step 1 only unless --confirm-conditional (the visit ends $EX_PARTIAL)"
         echo "DRY RUN: nothing was executed"
@@ -794,8 +819,8 @@ print_plan() {
         echo "DRY RUN: nothing was executed"
         return
     fi
-    echo "  write gate: before every step that writes, a read-only identify (./run_test.sh $(prog_src identify) -t $IDENTIFY_TIMEOUT) must be a whole answer from the card of step 1 that card_gate.py permits"
-    echo "    2   format               ./run_test.sh $(prog_src format) -t $REFORMAT_TIMEOUT$(for d in $(prog_defs format); do printf ' -D %s' "$d"; done)   writes; step 1 is its gate (a retry gets its own); a FORMAT-REFUSED line is never retried but for bad-crc or degenerate, a misread"
+    echo "  write gate: before every step that writes, a read-only identify (./run_test.sh $(prog_src identify) -t $IDENTIFY_TIMEOUT) must be a whole answer from the card of step 1 that card_gate.py permits; one whose read failed (READ-FAILED) skips the card's remaining steps (exit $EX_WEDGED)"
+    echo "    2   format               ./run_test.sh $(prog_src format) -t $REFORMAT_TIMEOUT$(for d in $(prog_defs format); do printf ' -D %s' "$d"; done)   writes; step 1 is its gate (a retry gets its own); a FORMAT-REFUSED line is never retried but for bad-crc or degenerate of a CID that is not step 1's, a misread (of step 1's own CID they are a GATE-DISAGREEMENT, exit $EX_REFUSED)"
     for s in $SUITE_LIST; do
         id="${s%%:*}"; key="${s#*:}"; tmo="${key#*:}"; key="${key%%:*}"
         echo "    $id  $key$(printf '%*s' $((18 - ${#key})) '')$gate ./run_test.sh $(prog_src "$key") -t $tmo"
@@ -814,7 +839,7 @@ print_plan() {
     fi
     echo "    7   closing identify     ./run_test.sh $(prog_src identify) -t $IDENTIFY_TIMEOUT        compared with step 1; recovery 'runs 0' expected"
     echo "  between steps: a red (exit 4/5) on a writing step -> an identify and the card gate, then a reformat (./run_test.sh $(prog_src format) -t $REFORMAT_TIMEOUT) before the next writing step;"
-    echo "    a timeout (exit 3) -> identify, reformat if it is a whole answer the gate permits, else skip the rest; exit 1/2/64 or any other code -> the visit stops (exit $EX_INFRA)"
+    echo "    a timeout (exit 3) -> identify, reformat if it is a whole answer the gate permits (behind a gate of its own if a read failed), else skip the rest; exit 1/2/64 or any other code -> the visit stops (exit $EX_INFRA)"
     echo "    a step skipped by failure ends the visit with exit $EX_BLOCKED, a card that does not answer with exit $EX_WEDGED"
     echo "DRY RUN: nothing was executed"
 }
@@ -923,7 +948,11 @@ say "  every binary built once by run_test.sh --build-only; md5s match the table
 # Running one step
 # ---------------------------------------------------------------------------------------------
 STEP_EXIT=0; STEP_LOG=""; STEP_SECS=0; STEP_FACTS=""; STEP_CONSOLE=""; FORMAT_REFUSAL=""; FORMAT_REFUSAL_ID=""
+FORMAT_REFUSAL_SAME=""   # card_gate.py --same-as's exit for a refusal's transcript: 0 step 1's CID, 1 another, 2 not judged
+GATE_READ_FAILED=3       # card_gate.py --step1's exit for an identify whose read failed (READ-FAILED): the card's side
+GATE_LINE=""             # the card gate's line for the identify whole_answer last judged
 BLOCKED_WHY="the writes are blocked"     # what blocked them, the note of every writing step skipped for it
+WEDGED_WHY="the card stopped answering"  # why the remaining steps are skipped, the note of every step skipped for it
 INFRA=0; WEDGED=0; WRITES_BLOCKED=0; NEEDS_REFORMAT=0; REFORMAT_BEFORE_7=0; REFORMAT_N=0; RECOVER_N=0; SKIPPED_FAIL=0
 GATED=0         # 1 only straight after an identify that passed the write gate: the next run_step clears it
 COLD_LOG=""; CENSUS_LOG=""; COLD_PSN=""
@@ -1021,10 +1050,10 @@ format_refusal() {
 }
 # format_refusal_is_misread <word>: 0 when the formatter's reason word is a card-table rule that refuses a CID it cannot
 # trust rather than a card: bad-crc (byte 15 fails the CRC-7 or end bit) and degenerate (a manufacturer ID of $00 or
-# $FF, what a floating line reads). The card gate (card_gate.py, which applies the same table) permitted this card's
-# CID in the identify that cleared the format, so such a refusal is a misread at the format step. Every other word
-# -- unread, never-format-row, never-format-psn, near-miss, bad-table, wrong-card, or one this script does not know --
-# is not.
+# $FF, what a floating line reads). Every other word -- unread, never-format-row, never-format-psn, near-miss,
+# bad-table, wrong-card, or one this script does not know -- is not. Such a word is a misread only when the CID the
+# formatter refused differs from step 1's (FORMAT_REFUSAL_SAME 1), which do_format checks: the card gate permitted
+# step 1's CID, so a refusal of that same CID is the host gate and the formatter's table disagreeing, not a misread.
 format_refusal_is_misread() {
     case "$1" in
         bad-crc|degenerate) return 0 ;;
@@ -1048,6 +1077,7 @@ run_step() {   # run_step <id> <name> <program key> <timeout>
     local id="$1" name="$2" key="$3" tmo="$4" src dargs d console t0 start logpath want clock out
     GATED=0
     STEP_EXIT=-1; STEP_LOG=""; STEP_FACTS=""; STEP_SECS=0; STEP_CONSOLE=""; FORMAT_REFUSAL=""; FORMAT_REFUSAL_ID=""
+    FORMAT_REFUSAL_SAME=""
     if ! live_pins_unchanged "$id"; then
         add_step_row "$id" "$name" not-run "" "" "" "" "$(now_utc)" "the judging code changed during the visit"
         return 0
@@ -1107,8 +1137,9 @@ run_step() {   # run_step <id> <name> <program key> <timeout>
     if [ -n "$FORMAT_REFUSAL" ]; then
         # the formatter refused the card by the CID it read (another card's, one the card table refuses, or one it could
         # not read: none at all, or a stuck line's), so that CID is expected not to pass: the comparison is recorded with
-        # the refusal (do_format), never read as a harness fault
-        out="$(gate_cmd "$STEP_LOG" --same-as "$COLD_LOG" --require-cid 2>&1)" || true
+        # the refusal, and its exit tells do_format whether the CID refused is step 1's own, never a harness fault
+        out="$(gate_cmd "$STEP_LOG" --same-as "$COLD_LOG" --require-cid 2>&1)"
+        FORMAT_REFUSAL_SAME=$?
         FORMAT_REFUSAL_ID="$out"
     elif [ "$INFRA" -eq 0 ]; then
         identity_against_cold "$id" "$key"
@@ -1190,30 +1221,43 @@ post_step() {
 
 # whole_answer <id> <what>: after an identify's run_step and post_step, 0 when it meets the write gate: run_test.sh exit 0,
 # answers=1, the printed PSN the visit's, card_gate.py --step1 --expect-psn permitting the CID (a whole identify: answers,
-# 'instrument ok', STOP status 0 with crc_on_after_stop=0, mid_match=1, no truncated line), its CID step 1's
-# (card_gate.py --same-as --require-cid), and the never-format marker files the ones build.txt recorded. Sets GATED=1.
-# An identify that is not an answer blocks every later write (the card is recorded as not answering); one whose card
-# the gate refuses or that is not step 1's card stops the visit (30); a marker file that changed refuses it (20). The
-# identify after a hang runs this too, before it is known whether a write follows: a changed marker file ends the visit
-# 20 there in a --census-only visit and in one whose writes are blocked as well.
+# every read status on its ID-READ line 0 (vbr=skipped allowed) and no CID-READ line, 'instrument ok', STOP status 0 with
+# crc_on_after_stop=0, mid_match=1, no truncated line), its CID step 1's (card_gate.py --same-as --require-cid), and the
+# never-format marker files the ones build.txt recorded. Sets GATED=1.
+# 1: an identify that is not an answer blocks every later write (the card is recorded as not answering); one whose card
+# the gate refuses or that is not step 1's card stops the visit (30); a marker file that changed refuses it (20).
+# 2: READ-FAILED, an identify that answers and is the card of step 1 as far as it shows, but one of whose reads failed
+# (the gate's exit 3; GATE_LINE holds its line). That is the card's side failing, not a refusal of the card: it clears
+# no write, and the caller decides what follows. The printed-PSN and same-card checks still stop the visit (30) for a
+# READ-FAILED identify that names another card. A failed CID read is never this: SD_card_identify prints answers=1
+# only with the CID's L1 line, so such an identify is one that does not answer.
+# The identify after a hang runs this too, before it is known whether a write follows: a changed marker file ends the
+# visit 20 there, after a whole answer or a READ-FAILED one, in a --census-only visit and in one whose writes are blocked
+# as well.
 whole_answer() {
-    local id="$1" what="$2" out
+    local id="$1" what="$2" out rc seen
+    GATE_LINE=""
     [ "$INFRA" -eq 0 ] || return 1
     if [ "$STEP_EXIT" -ne "$RV_EXIT_PASS" ] || [ "$(fact_of answers "$STEP_FACTS")" != 1 ]; then
         WEDGED=1; WRITES_BLOCKED=1
         record_canary "$id" "the card does not answer $what (run_test.sh exit $STEP_EXIT, answers=$(fact_of answers "$STEP_FACTS"); only exit 0 with answers=1 is an answer): nothing more is written; the next swap is this card's power cycle"
         return 1
     fi
-    if [ "$(fact_of psn "$STEP_FACTS")" != "$PSN" ]; then
-        record_canary "$id" "CARD-GATE: $what prints serial number '$(fact_of psn "$STEP_FACTS")', not \$$PSN. Nothing more is written."
+    seen="$(fact_of psn "$STEP_FACTS")"
+    if [ "$seen" != "$PSN" ]; then
+        record_canary "$id" "CARD-GATE: $what prints serial number '$seen', not \$$PSN. Nothing more is written."
         INFRA=1
         return 1
     fi
-    if ! out="$(gate_cmd "$STEP_LOG" --step1 --expect-psn "$PSN" --table "$CARDS_TABLE" 2>&1)"; then
+    # the gate's exit 3 (READ-FAILED) is the card's side failing, not a refusal: it is judged below, once the identify
+    # is shown to be step 1's card
+    out="$(gate_cmd "$STEP_LOG" --step1 --expect-psn "$PSN" --table "$CARDS_TABLE" 2>&1)"; rc=$?
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne "$GATE_READ_FAILED" ]; then
         record_canary "$id" "CARD-GATE: ${out:-the card gate printed nothing}. Nothing more is written."
         INFRA=1
         return 1
     fi
+    GATE_LINE="$out"
     if ! out="$(gate_cmd "$STEP_LOG" --same-as "$COLD_LOG" --require-cid 2>&1)"; then
         record_canary "$id" "IDENTITY-CHANGED: ${out:-the card gate printed nothing}. Nothing more is written."
         INFRA=1
@@ -1225,29 +1269,53 @@ whole_answer() {
         record_canary "$id" "MARKER-FILE-CHANGED: $out changed since the visit recorded it in build.txt: what marks a card never-format is not the file on record. Nothing more is written."
         finish $EX_REFUSED "REFUSED: a never-format marker file changed during the visit ($out); nothing more was written"
     fi
+    [ "$rc" -ne "$GATE_READ_FAILED" ] || return 2
     GATED=1
     return 0
 }
 
 # write_gate <step id>: the identify and the whole card gate before a step that writes, unless the identify that
-# immediately precedes it was one (GATED). 0 = the write may run.
+# immediately precedes it was one (GATED). 0 = the write may run. A READ-FAILED identify (a card that answers but one
+# of whose reads failed) is a card that answers but misbehaves, which plan section 4.1 (exit 3's row) and section 8
+# give the same end as one that does not recover: the write is not run, the card's remaining steps are skipped and
+# recorded, and the next swap is its power cycle (WEDGED: exit 10).
 write_gate() {
-    local gid="pre-$1"      # not rf* or 2-*: the generator reads those ids as formatter steps
+    local gid="pre-$1" rc     # not rf* or 2-*: the generator reads those ids as formatter steps
     [ "$GATED" -eq 0 ] || return 0
     say "  [step $gid] identify before step $1 writes: the card must be the one of step 1, whole"
     run_step "$gid" "identify-before-$1" identify "$IDENTIFY_TIMEOUT"
     post_step "$gid" 0 0 0 0
-    whole_answer "$gid" "the identify before step $1"
+    whole_answer "$gid" "the identify before step $1"; rc=$?
+    [ "$rc" -eq 2 ] || return "$rc"
+    WEDGED=1; WRITES_BLOCKED=1
+    WEDGED_WHY="a read of the card failed at the identify before step $1 (READ-FAILED)"
+    record_canary "$gid" "READ-FAILED: ${GATE_LINE:-the card gate printed nothing}. The card answers, but a read failed: step $1 is not run and nothing more is written; the card's remaining steps are skipped and recorded, and the next swap is its power cycle (plan section 4.1, exit 3's row, and section 8: exit 10)"
+    return 1
 }
 
 recover_after_timeout() {   # the identify is the software recovery (it runs the driver's ladder itself)
-    local after="$1" id
+    local after="$1" id rc
     RECOVER_N=$((RECOVER_N + 1)); id="R$RECOVER_N"
     say "  [step $id] identify after the timeout in step $after"
     run_step "$id" identify-after-$after identify "$IDENTIFY_TIMEOUT"
     post_step "$id" 0 0 0 0          # its own exit is classified as every step's: 1, 2, 64 and undefined codes stop the visit
-    # this identify is the gate of the reformat that follows it
-    whole_answer "$id" "after the hang in step $after (the identify's own ladder ran)" || return 0
+    # this identify is the gate of the reformat that follows it. A READ-FAILED one answers, so where a reformat follows
+    # the hang, plan section 4.1's exit-3 row (the card answers: the hang is recorded, the card is reformatted and the
+    # pass goes on) still applies, but this identify clears no write: the reformat gets a write gate of its own, which
+    # ends the card's seating (exit 10) if a read fails there too. Where no reformat follows (a --census-only visit, or
+    # writes already blocked), it ends as a write gate's READ-FAILED does: the card's remaining steps are skipped and
+    # recorded, and the next swap is its power cycle (exit 10)
+    whole_answer "$id" "after the hang in step $after (the identify's own ladder ran)"; rc=$?
+    [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ] || return 0
+    if [ "$rc" -eq 2 ] && { [ "$CENSUS_ONLY" -eq 1 ] || [ "$WRITES_BLOCKED" -eq 1 ]; }; then
+        WEDGED=1; WRITES_BLOCKED=1
+        WEDGED_WHY="a read of the card failed at the identify after the hang in step $after (READ-FAILED)"
+        record_canary "$id" "READ-FAILED: ${GATE_LINE:-the card gate printed nothing}. The card answers after the hang in step $after, but a read failed, and no reformat follows ($([ "$CENSUS_ONLY" -eq 1 ] && echo 'a --census-only visit writes nothing' || echo 'the writes are blocked')): nothing more is written; the card's remaining steps are skipped and recorded, and the next swap is its power cycle (plan section 4.1, exit 3's row, and section 8: exit 10)"
+        return 0
+    fi
+    if [ "$rc" -eq 2 ]; then
+        record_canary "$id" "READ-FAILED: ${GATE_LINE:-the card gate printed nothing}. The card answers after the hang in step $after, but a read failed: this identify clears no write, so the reformat that follows the hang waits on a write gate of its own"
+    fi
     if [ "$CENSUS_ONLY" -eq 1 ]; then
         say "  [step $id] the card answers after the hang; a --census-only visit writes nothing, so no reformat"
         return 0
@@ -1261,20 +1329,44 @@ recover_after_timeout() {   # the identify is the software recovery (it runs the
 }
 
 do_format() {   # do_format <id> <name>: sets FORMAT_OK. Every attempt, a retry included, passes the write gate first.
-    local id="$1" name="$2" attempt=1 sid permitted
+    local id="$1" name="$2" attempt=1 sid permitted first="" said
     FORMAT_OK=0
     while [ "$attempt" -le 2 ]; do
         sid="$id"; [ "$attempt" -eq 1 ] || sid="$id-retry"
         write_gate "$sid" || return 0
         run_step "$sid" "$name" format "$REFORMAT_TIMEOUT"
         post_step "$sid" 1 0 0 1
-        if [ -n "$FORMAT_REFUSAL" ] && format_refusal_is_misread "$FORMAT_REFUSAL"; then
-            # the bench build refused a CID that failed its CRC-7 or reads a floating line's manufacturer ID: nothing was
-            # written, and the CID it refused is a misread, so it is the retry of a format that failed on the card's side
-            record_canary "$sid" "FORMAT-REFUSED reason=$FORMAT_REFUSAL: the formatter read a CID it could not trust and refused it before its first write; nothing was written to the card$([ "$attempt" -eq 1 ] && echo ', and it is retried once behind its own write gate' || echo ', a second time')${FORMAT_REFUSAL_ID:+ ($FORMAT_REFUSAL_ID)}"
+        if [ -n "$FORMAT_REFUSAL" ] && format_refusal_is_misread "$FORMAT_REFUSAL" && [ "$FORMAT_REFUSAL_SAME" = 0 ]; then
+            # the CID refused is step 1's own, which the card gate permitted (and the write gate before this format
+            # permitted again): the host gate and the formatter's card table disagree on whether this card may be
+            # written. That is never a misread, and no retry can settle it.
+            record_canary "$sid" "GATE-DISAGREEMENT: FORMAT-REFUSED reason=$FORMAT_REFUSAL: card_gate.py permitted this card's CID and the formatter's card table refused that same CID (${FORMAT_REFUSAL_ID:-no comparison printed}): the host gate and the target gate disagree on whether the card may be written. Nothing was written by this format, it is not retried, and nothing more is written."
             [ "$INFRA" -eq 0 ] || return 0
+            finish $EX_REFUSED "REFUSED: the card gate and the formatter's card table disagree on \$$PSN (reason=$FORMAT_REFUSAL); nothing more was written"
+        fi
+        if [ -n "$FORMAT_REFUSAL" ] && format_refusal_is_misread "$FORMAT_REFUSAL" && [ "$FORMAT_REFUSAL_SAME" = 1 ]; then
+            # the bench build refused a CID that is not step 1's and fails its CRC-7 or reads a floating line's
+            # manufacturer ID: nothing was written by this attempt, and the CID it refused is a misread, so it is the
+            # retry of a format that failed on the card's side
+            if [ "$INFRA" -ne 0 ]; then
+                said=", and it is not retried: the visit stops (this step's other CANARY says why)"
+            elif [ "$attempt" -eq 1 ]; then
+                said=", and it is retried once behind its own write gate"
+            elif [ "$first" = misread ]; then
+                said=", a second time"
+            else
+                said=" by this attempt; $first"
+            fi
+            record_canary "$sid" "FORMAT-REFUSED reason=$FORMAT_REFUSAL: the formatter read a CID it could not trust and refused it before its first write; nothing was written to the card$said${FORMAT_REFUSAL_ID:+ ($FORMAT_REFUSAL_ID)}"
+            [ "$INFRA" -eq 0 ] || return 0
+            first=misread
             attempt=$((attempt + 1))
             continue
+        fi
+        if [ -n "$FORMAT_REFUSAL" ] && format_refusal_is_misread "$FORMAT_REFUSAL"; then
+            # the CID refused cannot be compared with step 1's (no REG-CID line, a damaged one, or two): neither a
+            # misread nor a disagreement is shown, so it is ended as every refusal that is not retried is
+            record_canary "$sid" "FORMAT-REFUSED reason=$FORMAT_REFUSAL: the CID the formatter refused cannot be compared with step 1's (${FORMAT_REFUSAL_ID:-no comparison printed}), so it is not shown to be a misread"
         fi
         if [ -n "$FORMAT_REFUSAL" ]; then
             # the bench build refused before its first write: nothing was written, and no retry can change its answer
@@ -1308,6 +1400,16 @@ do_format() {   # do_format <id> <name>: sets FORMAT_OK. Every attempt, a retry 
             FORMAT_OK=1; NEEDS_REFORMAT=0
             return 0
         fi
+        # a format that failed on the card's side: what the retry's records say of it is what its transcript shows
+        if [ "$STEP_EXIT" -eq "$RV_EXIT_TIMEOUT" ]; then
+            first="the first attempt was a format that hung, and it may have written"
+        elif [ -z "$STEP_LOG" ]; then
+            first="the first attempt was a format that failed and kept no transcript, so whether it wrote is not known"
+        elif format_reached_card "$STEP_LOG"; then
+            first="the first attempt was a format that read the card and then failed on the card's side, and it may have written"
+        else
+            first="the first attempt was a format that could not initialize the card and stopped before its write guard, so it wrote nothing"
+        fi
         attempt=$((attempt + 1))
     done
     WRITES_BLOCKED=1
@@ -1326,15 +1428,15 @@ maybe_reformat() {   # before a writing step: put a clean volume back if a red o
 # step. 1 when the step did not run (it is recorded as skipped).
 writing_step() {
     local id="$1" name="$2" key="$3" tmo="$4" suite="$5"
-    if [ "$WEDGED" -eq 1 ]; then skip_step "$id" "$name" "the card stopped answering" 1; return 1; fi
+    if [ "$WEDGED" -eq 1 ]; then skip_step "$id" "$name" "$WEDGED_WHY" 1; return 1; fi
     if [ "$WRITES_BLOCKED" -eq 1 ]; then skip_step "$id" "$name" "$BLOCKED_WHY" 1; return 1; fi
     maybe_reformat "before-$name"
     stop_if_infra
-    if [ "$WEDGED" -eq 1 ]; then skip_step "$id" "$name" "the card stopped answering" 1; return 1; fi
+    if [ "$WEDGED" -eq 1 ]; then skip_step "$id" "$name" "$WEDGED_WHY" 1; return 1; fi
     if [ "$WRITES_BLOCKED" -eq 1 ]; then skip_step "$id" "$name" "$BLOCKED_WHY" 1; return 1; fi
     if ! write_gate "$id"; then
         stop_if_infra
-        skip_step "$id" "$name" "the card stopped answering" 1
+        skip_step "$id" "$name" "$WEDGED_WHY" 1
         return 1
     fi
     run_step "$id" "$name" "$key" "$tmo"
@@ -1381,6 +1483,17 @@ step1_skips() {   # step1_skips <why>: every later step is recorded as not run
     for s in 2 3a 3b 3c 3d 3e 4 5 6 6b 7; do add_step_row "$s" "" skipped "" "" "" "" "$(now_utc)" "$1"; done
 }
 cold_psn="$(fact_of psn "$STEP_FACTS")"
+# READ-FAILED at step 1: an identify that answers (run_test.sh exit 0, answers=1) but one of whose reads failed (an
+# ID-READ status of scr, csd, sdstatus, sector0 or vbr that is not 0; vbr=skipped allowed: card_gate.py --step1 exits
+# 3). It is the card's side failing, never a refusal of the card: plan section 8 (a card that does not answer at step 1)
+# and section 4.1 (exit 3's row) end it the same way: nothing is written, the remaining steps are skipped and recorded,
+# and a power cycle and one retry are owed (exit 10). A failed CID read (a CID-READ line, cid not 0) is that too, but
+# SD_card_identify prints answers=1 only with the CID's L1 line, so it ends at NO ANSWER below, with the same exit.
+step1_read_failed() {   # step1_read_failed <the card gate's line>
+    step1_skips "a read of the card failed at the cold identify (READ-FAILED)"
+    record_canary 1 "READ-FAILED: ${1:-the card gate printed nothing}. The card answers, but a read failed: nothing was written, the seating stops, and a power cycle and one retry are Stephen's (plan section 8, and section 4.1's exit-3 row: exit 10)"
+    finish $EX_WEDGED "STOPPED: a read of the card failed at step 1 (READ-FAILED); nothing was written"
+}
 # NO ANSWER: a hang (exit 3), an identify that says answers=0, or one with no serial number. Nothing was written.
 if [ "$STEP_EXIT" -eq "$RV_EXIT_TIMEOUT" ] || [ "$(fact_of answers "$STEP_FACTS")" != 1 ] || [ -z "$cold_psn" ]; then
     step1_skips "card did not answer the cold identify"
@@ -1417,9 +1530,13 @@ if [ -n "$layer" ]; then
     finish $EX_REFUSED "REFUSED: \$$cold_psn is never formatted; nothing was written"
 fi
 # The card gate judges the CID the identify read and joins it to the PSN of this visit: the transcript must be a whole
-# identify (--step1), the CID must pass the CRC-7 and be on no never-format row, near miss or floor, and its bytes 9-12
-# must equal $PSN (not only the printed text). A CID that was not read refuses. Any exit but 0 refuses.
-if ! gate_out="$(gate_cmd "$COLD_LOG" --step1 --expect-psn "$PSN" --table "$CARDS_TABLE" 2>&1)"; then
+# identify (--step1: every read status on its ID-READ line 0, vbr=skipped allowed, and no CID-READ line), the CID must
+# pass the card table's rules (no never-format row, near miss or floor) and its bytes 9-12 must equal $PSN (not only the
+# printed text). A failed read (the gate's exit 3, READ-FAILED) is the card's side failing, not a refusal: it ends 10
+# (step1_read_failed above). Any other exit but 0 refuses (20).
+gate_out="$(gate_cmd "$COLD_LOG" --step1 --expect-psn "$PSN" --table "$CARDS_TABLE" 2>&1)"; gate_rc=$?
+[ "$gate_rc" -ne "$GATE_READ_FAILED" ] || step1_read_failed "$gate_out"
+if [ "$gate_rc" -ne 0 ]; then
     step1_skips "the card gate refused the card"
     record_canary 1 "CARD-GATE: ${gate_out:-the card gate printed nothing}. Nothing was written."
     finish $EX_REFUSED "REFUSED: the card gate refuses \$$cold_psn; nothing was written"
@@ -1456,6 +1573,9 @@ if [ "$CENSUS_ONLY" -eq 1 ]; then
     stop_if_infra
     for s in 2 3a 3b 3c 3d 3e 5 6 6b 7; do add_step_row "$s" "" skipped "" "" "" "" "$(now_utc)" "census-only run"; done
     if [ "$WEDGED" -eq 1 ]; then
+        case "$WEDGED_WHY" in
+            *READ-FAILED*) finish $EX_WEDGED "STOPPED: the census hung, and $WEDGED_WHY; nothing was written to the card" ;;
+        esac
         finish $EX_WEDGED "STOPPED: the census hung and the card does not answer the identify after it; nothing was written to the card"
     fi
     if [ "$census_clean" -ne 1 ]; then
@@ -1472,7 +1592,7 @@ do_format 2 format
 stop_if_infra
 if [ "$FORMAT_OK" -ne 1 ]; then
     if [ "$WEDGED" -eq 1 ]; then
-        say "  writing steps will be skipped: the card stopped answering"
+        say "  writing steps will be skipped: $WEDGED_WHY"
     else
         say "  writing steps will be skipped: $BLOCKED_WHY"
     fi
@@ -1487,7 +1607,7 @@ done
 # --- step 4: census (read-only, needs no clean volume) ------------------------------------
 HS_VERIFIED=0; CENSUS_SPEC=""; CENSUS_CLEAN=0; census_why=""
 if [ "$WEDGED" -eq 1 ]; then
-    skip_step 4 census "the card stopped answering" 1
+    skip_step 4 census "$WEDGED_WHY" 1
 else
     run_step 4 census census "$CENSUS_TIMEOUT"
     CENSUS_LOG="$STEP_LOG"
@@ -1512,7 +1632,7 @@ fi
 
 # --- step 5: the high-speed load arm ------------------------------------------------------
 if [ "$WEDGED" -eq 1 ]; then
-    skip_step 5 hs_load "the card stopped answering" 1
+    skip_step 5 hs_load "$WEDGED_WHY" 1
 elif [ "$E_NOCMD6" = 1 ]; then
     skip_step 5 hs_load "SD 1.0x card (SD_SPEC 0): no CMD6, class not asked" 0
 elif [ "$HS_VERIFIED" -ne 1 ] && [ "$CENSUS_CLEAN" -eq 1 ]; then
@@ -1535,7 +1655,7 @@ fi
 
 # --- step 7: closing identify -------------------------------------------------------------
 if [ "$WEDGED" -eq 1 ]; then
-    skip_step 7 identify-closing "the card stopped answering" 0
+    skip_step 7 identify-closing "$WEDGED_WHY" 0
 else
     if [ "$REFORMAT_BEFORE_7" -eq 1 ] && [ "$WRITES_BLOCKED" -eq 0 ]; then
         REFORMAT_N=$((REFORMAT_N + 1))
@@ -1544,7 +1664,7 @@ else
         stop_if_infra
     fi
     if [ "$WEDGED" -eq 1 ]; then
-        skip_step 7 identify-closing "the card stopped answering" 0
+        skip_step 7 identify-closing "$WEDGED_WHY" 0
     else
         run_step 7 identify-closing identify "$IDENTIFY_TIMEOUT"
         post_step 7 0 0 0 0
@@ -1558,7 +1678,7 @@ else
 fi
 
 if [ "$WEDGED" -eq 1 ]; then
-    finish $EX_WEDGED "DONE WITH SKIPS: the card stopped answering; remaining steps were skipped and recorded"
+    finish $EX_WEDGED "DONE WITH SKIPS: $WEDGED_WHY; remaining steps were skipped and recorded"
 fi
 if [ "$WRITES_BLOCKED" -eq 1 ] || [ "$SKIPPED_FAIL" -gt 0 ]; then
     finish $EX_BLOCKED "NOT PUT THROUGH EVERY STEP: $SKIPPED_FAIL step(s) were skipped by failure, not by scope$([ "$WRITES_BLOCKED" -eq 1 ] && echo '; the writes were blocked'); the card was not put through every step (see steps.tsv and CANARY)"

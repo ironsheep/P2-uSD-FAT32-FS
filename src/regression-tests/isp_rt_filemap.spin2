@@ -86,7 +86,12 @@
 '' sending it to the card in four ways, and they do not all leave the buffer alone:
 ''   E_NOT_MOUNTED   no session accepts requests (no worker running, or its session closing):
 ''                   the caller's cog refuses it, the worker never sees it, and the buffer and
-''                   its tag are as they were.
+''                   its tag are as they were. The same code has two other sources. A read still
+''                   queued when a stop closes the session is answered by the worker's drain and
+''                   not run; the stop has already ended the session and dropped the tag. A read
+''                   whose worker stopped while serving it is answered by the waiting cog itself,
+''                   or by a recovery; by then the worker may have dropped the tag or begun the
+''                   transfer, so the buffer and its tag are not known.
 ''   E_ASYNC_BUSY    the calling cog has a request of its own still outstanding: refused the same
 ''                   way, the buffer and its tag as they were.
 ''   E_INVALID_PARAM a sector past the card's end: the worker refuses it before it clears the tag,
@@ -98,12 +103,17 @@
 ''                   sector 0 into the data buffer, and it drops the tags of all three of the
 ''                   driver's sector caches, whatever its outcome. So the buffer is left untagged,
 ''                   and its bytes may not be the ones it held. The ladder runs before every read
-''                   the worker gets while the card's state is not known: a read past the end on
-''                   such a card is refused E_INVALID_PARAM after it, with every tag dropped, and
-''                   a read it clears the way for tags the data buffer with its own sector and
-''                   leaves the other two caches untagged.
-'' The two the worker answers (E_INVALID_PARAM, E_CARD_WEDGED) are still requests it served, and
-'' count in its record of them (debugServiceLog(), debugAnswerCount()). An oracle reading that
+''                   the worker gets while the card's state is not known. When it brings the card
+''                   back, a read past the end is refused E_INVALID_PARAM after it, with every tag
+''                   dropped, and any other read tags the data buffer with its own sector and
+''                   leaves the other two caches untagged. When it does not, the read is refused
+''                   E_CARD_WEDGED, past the end or not.
+'' The worker's two refusals (E_INVALID_PARAM, E_CARD_WEDGED) are still requests it served: each
+'' is in debugServiceLog() and counts in debugAnswerCount(). A read its stop drain answers
+'' E_NOT_MOUNTED counts in debugAnswerCount() and is not in debugServiceLog(). A read the caller's
+'' cog refuses is in neither. One a waiting cog or a recovery answers does not count in
+'' debugAnswerCount(), and is in debugServiceLog() only when the worker had taken it from the
+'' queue. An oracle reading that
 '' reached the card, made between two driver calls, ends any staleness the data buffer held: a
 '' test that judges a driver read made after such a reading cannot see a stale-buffer defect left
 '' by the call before it. A test of a stale buffer makes the driver read first and reads with the
@@ -321,11 +331,11 @@ CON { kinds, faults, flags }
   ' made, or a loop that runs short, reports no failure of its own; the count does. Re-count them
   ' with any change to a check method. selfCheck(), by method: ckHarness 2, ckGeometry 8, ckFat 27, ckChain 29,
   ' ckData 35 (a loop of 11), ckPattern 24, ckScan 10, ckLookup 25, ckLfn 14, ckEntry 20, ckFree 15, ckZero 8,
-  ' ckLegacy 8, ckSnapshot 100, ckWrite 22, ckLfnFaults 12 (loops of 7 and 4), ckLongNames 12, ckDots 9 (a loop
+  ' ckLegacy 8, ckSnapshot 102, ckWrite 22, ckLfnFaults 12 (loops of 7 and 4), ckLongNames 12, ckDots 9 (a loop
   ' of 8), ckFsInfo 9 (a loop of 5, two trips making a second), ckCard 50 (loops of 3, 9 and 20),
   ' ckGeometryRefusals 60 (a loop of 24 making two), ckAltVolume 16, ckSaveRestore 62 (loops of 24 and 4).
   ' selfCheckLarge(): ckHarness 2 and ckLarge 8.
-  SELF_CHECK_EXPECTATIONS = 577
+  SELF_CHECK_EXPECTATIONS = 579
   SELF_CHECK_LARGE_EXPECTATIONS = 10
 
   ' Snapshot table: LONG [0] capacity, [1] rows held, [2] state, then per row: sector, CRC before, CRC after
@@ -5254,11 +5264,13 @@ PRI ckSnapshot(pWork) | pSnap, pBefore, pAllow, pMark, status, nChanged, nBad, f
 ' The snapshot table, its states, sectorSameExcept(), readEntry(), addVolumeMarkSectors() and
 ' the FAT-mark pair: synthetic data bytes are changed between the readings, and exactly their
 ' sectors must show it, in table order, against allow lists that match anywhere in the list.
-' Then the allowance a MARK_ENTRY grants: FAT[1] alone, per FAT; and the cells snapExcuseCells()
+' Then the allowance a MARK_ENTRY grants: FAT[1] alone, per FAT (each FAT's first sector, changed
+' in FAT[1] alone, judged against each mark on its own); and the cells snapExcuseCells()
 ' excuses, proved by the oracle against a before-copy that is the table's first reading, for one
 ' verdict, with nothing else of the sector let change: in each FAT's first sector, where FAT[1]
 ' passes by that FAT's own MARK_ENTRY alone and never by the other FAT's (each first sector judged
-' against each mark on its own), and a FAT's mark alone does not admit cells nobody excused; and in
+' against each mark on its own), FAT[1] left as before needs no mark, and a FAT's mark alone does
+' not admit cells nobody excused; and in
 ' each FAT's second sector, with FAT[0] and FAT[1] never excused; and its refusals when every excuse
 ' row is held and for a table a snapAdd() failed on.
 '
@@ -5483,9 +5495,14 @@ PRI ckSnapshot(pWork) | pSnap, pBefore, pAllow, pMark, status, nChanged, nBad, f
     LONG[pAllow][2] := SYN_FAT1                             ' the sector listed itself: allowed whole
     status, nBad, first := snapUnexpected(pSnap, pAllow, 3)
     expect(status == sd.SUCCESS and nBad == 0, SC_SNAPSHOT)
+    synthFatTouch := FT_CLEAN_FLIPPED                       ' FAT[1] alone changed, in both FATs: each first sector is judged against each mark on its own
+    nChanged, changed := snapRecheck(pSnap)
     LONG[pAllow][0] := MARK_ENTRY + 1                       ' FAT2's mark alone: FAT1's first sector is not allowed by it
     status, nBad, first := snapUnexpected(pSnap, pAllow, 1)
-    expect(status == sd.SUCCESS and nBad == 1 and first == SYN_FAT1, SC_SNAPSHOT)
+    expect(changed == sd.SUCCESS and nChanged == 2 and status == sd.SUCCESS and nBad == 1 and first == SYN_FAT1, SC_SNAPSHOT)
+    LONG[pAllow][0] := MARK_ENTRY                           ' FAT1's mark alone: FAT2's first sector is not allowed by it
+    status, nBad, first := snapUnexpected(pSnap, pAllow, 1)
+    expect(status == sd.SUCCESS and nBad == 1 and first == SYN_FAT2, SC_SNAPSHOT)
     ' Cells a caller excuses (snapExcuseCells()) are proved here, against its before-copy: the
     ' sector may change in them, and in FAT[1] through FAT1's own MARK_ENTRY, and in nothing else. The
     ' cell lists stand in pAllow's last four entries: 50, 49, then 1 and 0
@@ -5525,8 +5542,13 @@ PRI ckSnapshot(pWork) | pSnap, pBefore, pAllow, pMark, status, nChanged, nBad, f
     snapRecheck(pSnap)
     status, nBad, first := snapUnexpected(pSnap, pAllow, 2)
     expect(excStatus == sd.SUCCESS and status == sd.SUCCESS and nBad == 1 and first == SYN_FAT1, SC_SNAPSHOT)
+    synthFatTouch := FT_CELL50                                                              ' FAT[1] as before: the excused cell passes with no mark at all
+    excStatus := snapExcuseCells(pSnap, SYN_FAT1, pMark, pAllow + 16, 1)
+    nChanged, changed := snapRecheck(pSnap)
+    status, nBad, first := snapUnexpected(pSnap, pAllow, 0)
+    expect(excStatus == sd.SUCCESS and changed == sd.SUCCESS and nChanged == 1 and status == sd.SUCCESS and nBad == 0 and first == -1, SC_SNAPSHOT)
     synthFatTouch := FT_CLEAN_FLIPPED
-    excStatus := snapExcuseCells(pSnap, SYN_FAT1, pMark, pAllow + 24, 2)                     ' FAT[1] and FAT[0] are no data cluster's cells: naming them excuses nothing (FAT[1] here, FAT[0] below)
+    excStatus := snapExcuseCells(pSnap, SYN_FAT1, pMark, pAllow + 24, 2)                    ' FAT[1] and FAT[0] are no data cluster's cells: naming them excuses nothing (FAT[1] here, FAT[0] below)
     snapRecheck(pSnap)
     status, nBad, first := snapUnexpected(pSnap, pAllow, 0)
     expect(excStatus == sd.SUCCESS and status == sd.SUCCESS and nBad == 1 and first == SYN_FAT1, SC_SNAPSHOT)

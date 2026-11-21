@@ -28,9 +28,10 @@
 #   - a machine line that reported itself truncated (CENSUS-TRUNCATED), outside a skipped archive log;
 #   - an arm=0 (CATALOG) capability row whose features= says SD_INCLUDE_DEBUG is compiled in;
 #   - no CATALOG-CARD line at all, or rows that all carry an unrecognised instrument;
-#   - a census block the census did not vouch for (see the census section in the awk program), but
-#     only by a harvest that includes the census table: --capability and --throughput are not
-#     refused for one.
+#   - a census block the census did not vouch for, one whose lines are not one card's in the order
+#     the census prints them, one holding a census line cut in capture, or a card whose vouched runs
+#     cannot be put in order (see the census section in the awk program), but only by a harvest
+#     that includes the census table: --capability and --throughput are not refused for one.
 # A census log from before the census printed a verdict is skipped by name with a note, never
 # refused and never harvested: nothing in it says whether the census vouched for its rows. It is
 # recognised by the form of its era (below), never by what it lacks alone.
@@ -84,7 +85,8 @@ fi
 CARD_DIR="$(cd "$(dirname "$0")/.." && pwd)/DOCs/cards"
 NAME_MAP="$(mktemp)"
 OLD_CENSUS="$(mktemp)"
-trap 'rm -f "$NAME_MAP" "$OLD_CENSUS"' EXIT
+CENSUS_LOGS="$(mktemp)"
+trap 'rm -f "$NAME_MAP" "$OLD_CENSUS" "$CENSUS_LOGS"' EXIT
 if [[ -d "$CARD_DIR" ]]; then
     for _rec in "$CARD_DIR"/*.md; do
         [[ -f "$_rec" ]] || continue
@@ -154,7 +156,25 @@ for _log in "$@"; do
     fi
 done
 
-awk -v want_cap="$WANT_CAPABILITY" -v want_thr="$WANT_THROUGHPUT" -v want_cen="$WANT_CENSUS" -v namemap="$NAME_MAP" -v oldcensus="$OLD_CENSUS" '
+# --- which logs are the census's -----------------------------------------------------------------
+# SD_card_identify prints CLOCK:, REG-SCR and STOP lines, SD_capacity_check and SD_hs_load_arm print
+# CLOCK: lines, any program that negotiates high speed in a build with SD_DBG_HSPEED carries the
+# driver's high-speed trace, and they and many other programs (the regression suites, the probes)
+# print an "instrument ok" or "instrument BROKEN" verdict, so none of those lines says that the
+# census printed it. A log is a census log when it
+# holds a line that only the census prints: CARD-DRV:, HS-VERIFY-SECTOR:, CENSUS-NOINIT:,
+# CENSUS-TRUNCATED:, a CATALOG-CARD of tool=card_census, a CATALOG-ROW of instr=census, a STOP line
+# with hs_active_after_stop=, or a CLOCK: or STOP line that ends in card=<n>. The census rules of the
+# awk program act in a census log only; another program's lines there take no part in a census
+# block, and its verdict is never counted as a census card's.
+for _log in "$@"; do
+    [[ -f "$_log" ]] || continue
+    if grep -Eq '(^|[[:space:]])(CARD-DRV:|HS-VERIFY-SECTOR:|CENSUS-NOINIT:|CENSUS-TRUNCATED:)|tool=card_census|instr=census|hs_active_after_stop=|(^|[[:space:]])(CLOCK: [0-9]+|STOP: status=.*) card=[0-9]' "$_log"; then
+        printf '%s\n' "$_log" >> "$CENSUS_LOGS"
+    fi
+done
+
+awk -v want_cap="$WANT_CAPABILITY" -v want_thr="$WANT_THROUGHPUT" -v want_cen="$WANT_CENSUS" -v namemap="$NAME_MAP" -v oldcensus="$OLD_CENSUS" -v censuslogs="$CENSUS_LOGS" '
 BEGIN {
     # PSN -> name, loaded from the card records. A PSN with no record resolves to "-"
     # rather than to a guess: an unnamed row is a record we owe, and it should read that
@@ -173,13 +193,24 @@ BEGIN {
         while ((getline _line < oldcensus) > 0) old_census[_line] = 1
         close(oldcensus)
     }
+    # The census logs the shell named (a line only the census prints is in them), one path a line.
+    if (censuslogs != "") {
+        while ((getline _line < censuslogs) > 0) census_log[_line] = 1
+        close(censuslogs)
+    }
+    # Where each census line the harvest reads stands in the order the census prints one card (see
+    # the census section below). The driver trace may print several lines; every other kind, one.
+    S_CLOCK = 1; S_SCR = 2; S_DRV = 3; S_HSV = 4; S_TRACE = 5; S_CARD = 6
+    S_CAP = 7; S_PROBE = 8; S_STOP = 15
+    read_slot["A_512"] = 9;  read_slot["A_32768"] = 10
+    read_slot["B_512"] = 11; read_slot["B_32768"] = 12
+    read_slot["C_512"] = 13; read_slot["C_32768"] = 14
     # Every value a census block carries from its rows into the table, by name: the capability row
     # (with the high-speed stage the trace gave before it), the probe row, and the six raw reads.
     n_cen_fields = split("hs_ok hs_asked hs_err hs_active hs_traced hs_hz perm_wp tmp_wp warnings caps stage switched " \
                          "miso resp flush crcRstd crcMstd crcRhs crcMhs crcRpost crcMpost", cen_fields, " ")
     n_reads = split("A_512 A_32768 B_512 B_32768 C_512 C_32768", read_names, " ")
     for (_i = 1; _i <= n_reads; _i++) {
-        census_read[read_names[_i]] = 1
         cen_fields[++n_cen_fields] = "us_" read_names[_i]
         cen_fields[++n_cen_fields] = "ok_" read_names[_i]
     }
@@ -259,28 +290,84 @@ function numfield(line, name,   raw) {
     return raw + 0
 }
 
+# A census CRC count pair, <retries>/<mismatches>, into the block`s values rkey and mkey. Each half
+# is validated as numfield() validates a field, and refuses the harvest the same way: a half that is
+# not a plain integer ("1x", "-") is not a count. A pair the row lacks, or a half of one, is held as
+# missing.
+function crc_pair(name, rkey, mkey,    raw, n, c, i) {
+    raw = field($0, name)
+    n = (raw == "") ? 0 : split(raw, c, "/")
+    if (n > 2) {
+        printf "REFUSING: field %s=\"%s\" is not a pair of plain integers.\n", name, raw > "/dev/stderr"
+        bad_numeric = 1
+        n = 0
+    }
+    for (i = 1; i <= n; i++) {
+        if (c[i] != "" && c[i] !~ /^-?[0-9]+$/) {
+            printf "REFUSING: field %s=\"%s\": its half \"%s\" is not a plain integer.\n", name, raw, c[i] > "/dev/stderr"
+            bad_numeric = 1
+            c[i] = ""
+        }
+    }
+    blk_val[rkey] = (n >= 1) ? c[1] : ""
+    blk_val[mkey] = (n >= 2) ? c[2] : ""
+}
+
 # ---- A CENSUS CARD IS HARVESTED ONLY FROM A BLOCK THE CENSUS VOUCHED FOR ---------------
 #
-# The lines of one census card run from its CLOCK: line to its verdict ("instrument ok" or
-# "instrument BROKEN: <reason>"), with the STOP line before the verdict (a READS-FAILED line may
-# come between them). A block that holds census rows is judged at its verdict, as
+# These rules act in a census log only (the shell names them, above). There the lines of one card
+# form a block, which a CLOCK: line opens and the verdict ("instrument ok" or "instrument BROKEN:
+# <reason>") closes. The census prints one card in a fixed order, and the harvest reads these of
+# its lines, in that order:
+#
+#   CLOCK:, REG-SCR, CARD-DRV, HS-VERIFY-SECTOR, the driver high-speed trace (any number of lines),
+#   CATALOG-CARD, the capability row, the probe row, the raw reads A 512, A 32768, B 512, B 32768,
+#   C 512 and C 32768, STOP, the verdict
+#
+# Any of them may be missing (a register the census could not read, a line lost in capture). A
+# card that did not initialize prints CENSUS-NOINIT straight after its CLOCK:, then STOP and its
+# verdict; the continuous build also prints CENSUS-NOINIT between cards, outside every block, while
+# it waits for one, and that line belongs to no block.
+#
+# *** A BLOCK NEVER SPANS TWO CARDS. *** While a block is open, a line that cannot belong to it
+# REFUSES THE WHOLE HARVEST, naming the file and line, and is never read into it:
+#   - a CLOCK: line, which starts the next card while this block has no verdict;
+#   - a line the census prints earlier in that order than one the block already holds (a REG-SCR,
+#     CARD-DRV or HS-VERIFY-SECTOR after the CATALOG-CARD, say, or anything but the verdict after
+#     STOP), or a second line of a kind the census prints once (a second capability row, a second
+#     STOP); and, after CENSUS-NOINIT, any line but STOP;
+#   - a line whose card= is not the block`s. The census ends CLOCK:, CARD-DRV, HS-VERIFY-SECTOR,
+#     CATALOG-CARD, every census row and STOP with card=<n>, the card`s number in its run, so
+#     two cards whose lines survive in print order (one card`s CATALOG-CARD and capability row,
+#     then, past a lost stretch, the next card`s probe row, reads and STOP) are told apart.
+# Such a line then opens a block of its own. A block with census rows whose CLOCK: line is lost is
+# refused at its verdict too: nothing shows where its card began. REG-SCR (printed by the register
+# emitter the instruments share), the driver trace and the verdict carry no card=, so they are
+# placed by the print order alone: a verdict is taken as the verdict of the block whose STOP line
+# it follows.
+#
+# *** A CUT LINE IS REFUSED. *** A line of the kinds that end in card= that does not end in
+# card=<n> was cut in capture, and a value cut short reads as a smaller one ("caps=1" of
+# "caps=17", "crc_post=12/1" of "12/10"); it refuses the harvest and nothing of it is read. A
+# census CATALOG-CARD whose identity is not whole refuses it too (census_id_whole()).
+#
+# A block that holds a census CATALOG-CARD or census row is judged at its verdict, as
 # catalog_generate.py judges a census transcript: the verdict must be "instrument ok", and the
 # STOP line must be there with status=0, crc_on_after_stop=0 and hs_active_after_stop=0, each a
 # plain integer (an absent field is not a 0). A census block that fails any of these, or that
 # ends without a verdict (at the next card, the next log or the end of input), REFUSES THE WHOLE
 # HARVEST, as a CENSUS-TRUNCATED line does: its rows would otherwise be tabulated as if the
-# instrument had vouched for them.
+# instrument had vouched for them. A census block that ends holding neither (a card that did not
+# initialize, or one whose CATALOG-CARD and census rows were all lost) has nothing to refuse, but
+# its card is missing from the table, so it is named in a note rather than passed in silence.
 #
 # *** A CENSUS ROW IS FILED ONLY UNDER THE CATALOG-CARD OF ITS OWN BLOCK. *** The card key (card,
 # silicon, bare_psn) is cleared at every new log, every CLOCK: line and every verdict, and a census
 # row in a block that has no census CATALOG-CARD line of its own refuses the harvest. The verdict
 # judges the instrument, not the transport: a CATALOG-CARD line lost in capture is invisible to
 # it, and a row that borrowed the last card seen would publish the results of one card under the
-# identity of another. For the same reason a census row that repeats within one block (a second
-# capability row, say) refuses it: the rows of two cards would be filed under one card. And a
-# census CATALOG-CARD whose mid, pnm, prv, psn or mdt is not of the form the census prints (a line
-# cut in capture, say after "psn=$000") refuses its block: its key would name a card that does not
-# exist, and two such cuts could name one card.
+# identity of another. The rows that follow a CATALOG-CARD with cid=unread or one that is not whole
+# are skipped as orphans.
 #
 # The block also carries what the capability row needs and does not hold: SD_SPEC from the
 # REG-SCR bytes, the HS-VERIFY-SECTOR count, and the csd_parsed of CARD-DRV, all printed before the
@@ -289,19 +376,21 @@ function numfield(line, name,   raw) {
 # *** ONE CARD, ONE WHOLE RUN. *** The rows of a block are held with the block and reach the census
 # table only at a verdict that vouches for it. A card censused in several blocks (re-seated in the
 # continuous build, or in two logs) is shown from the latest vouched block alone: latest by the
-# timestamp on its CATALOG-CARD line, and by input order where those are equal or absent. Its
-# fields are never merged with those of another run, since a row built from two seatings would set
-# the A-to-B control of one beside the B-to-C shift of another. A field or row the latest run lost reads
-# as missing ("-", or "**?**" in the HS cell), never as the value an earlier run had, and a note
-# names every run it superseded.
+# timestamp on its CATALOG-CARD line when every vouched run of the card carries one, and by input
+# order when none does or two are equal. A card whose vouched runs are mixed, some with a timestamp
+# and some without, cannot be put in order, and refuses the harvest. Its fields are never merged
+# with those of another run, since a row built from two seatings would set the A-to-B control of
+# one beside the B-to-C shift of another. A field or row the latest run lost reads as missing ("-",
+# or "**?**" in the HS cell), never as the value an earlier run had, and a note names every run it
+# superseded.
 
 function census_reset() {
+    blk_open = 0; blk_clock = 0; blk_slot = 0; blk_kind = ""; blk_no = ""; blk_noinit = 0; blk_start = ""
     blk_census = 0; blk_card = ""; blk_file = ""; blk_has_card = 0; blk_cardless_said = 0
     blk_refused = 0; blk_bad_id = 0; blk_where = ""; blk_when = ""; blk_silicon = ""; blk_psn = ""
     blk_spec = ""; blk_distinct = ""; blk_csd = ""; blk_probe = ""
     blk_stop = 0; blk_stop_status = ""; blk_stop_crc = ""; blk_stop_hs = ""
     hs_stage = 0; hs_switched = 0
-    split("", blk_seen)
     split("", blk_val)
 }
 
@@ -309,8 +398,8 @@ function key_clear() {
     card = ""; silicon = ""; bare_psn = ""
 }
 
-function census_open() {
-    if (!blk_census) { blk_census = 1; blk_file = FILENAME }
+function census_open(clocked) {
+    blk_open = 1; blk_clock = clocked; blk_file = FILENAME; blk_start = FILENAME ":" FNR
 }
 
 function census_refuse(why,    who) {
@@ -323,17 +412,81 @@ function census_refuse(why,    who) {
     census_refusal[census_refusals] = sprintf("%s: census card %s: %s", blk_file, who, why)
 }
 
-function census_unended() {
-    if (blk_census) census_refuse("no verdict line: the census did not run to its end")
+# A line that cannot belong to the open block refuses it, whatever it holds, and the block ends there.
+function census_break(why) {
+    census_refuse(why ": a block boundary was lost, so the lines of two cards could be read as one")
+    census_reset(); key_clear()
+}
+
+# The end of a block with no verdict: at a new log and at the end of input.
+function census_end() {
+    if (blk_open) {
+        if (blk_census) census_refuse("no verdict line: the census did not run to its end (its block began at " blk_start ")")
+        else            cen_nocard[++cen_nocard_n] = blk_start ": no verdict line before the log ends"
+    }
     census_reset()
 }
 
-# The identity fields of a census CATALOG-CARD, in the form the census prints them: mid=$xx,
-# pnm of five bytes, prv=<m>.<n>, psn=$xxxxxxxx, mdt=<yyyy>/<m>.
-function census_id_whole() {
-    return (mid ~ /^\$[0-9A-Fa-f][0-9A-Fa-f]$/ && length(pnm) == 5 && prv ~ /^[0-9]+\.[0-9]+$/ && \
-            psn ~ /^\$[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]$/ && \
-            mdt ~ /^[0-9][0-9][0-9][0-9]\/[0-9][0-9]?$/)
+# The card= a census line ends in, or "" when it does not end in one.
+function census_tag(    s) {
+    if (match($0, / card=[0-9]+[ \t\r]*$/) == 0) return ""
+    s = substr($0, RSTART + 6, RLENGTH - 6)
+    gsub(/[ \t\r]/, "", s)
+    return s + 0
+}
+
+# Place one census line in the open block, by the census print order and its card=, opening a block
+# when none is open (or when the open one cannot hold the line, which census_break() refuses). Kind
+# names the line in a refusal; again is 1 for the trace, of which the census prints several; tagged
+# is 1 for the kinds that end in card=. Returns 0 for a tagged line that does not end in card=<n>
+# (the caller refuses it as cut, with census_cut(), and reads nothing of it), else 1.
+function census_line(slot, kind, again, tagged,    t, here) {
+    here = FILENAME ":" FNR
+    t = tagged ? census_tag() : ""
+    if (blk_open) {
+        if (slot == S_CLOCK)
+            census_break("the CLOCK: line at " here " starts the next card while this block has no verdict")
+        else if (blk_noinit && slot != S_STOP)
+            census_break("the " kind " line at " here " follows CENSUS-NOINIT, after which the census prints only STOP and the verdict")
+        else if (slot == blk_slot && !again)
+            census_break("a second " kind " line in one census block, at " here)
+        else if (slot < blk_slot)
+            census_break("the " kind " line at " here " is one the census prints before the " blk_kind " line the block holds")
+        else if (t != "" && blk_no != "" && t != blk_no)
+            census_break(sprintf("the %s line at %s is of census card=%d, and the block is of card=%d", kind, here, t, blk_no))
+    }
+    if (!blk_open) census_open(slot == S_CLOCK)
+    blk_slot = slot; blk_kind = kind
+    if (!tagged) return 1
+    if (t == "") return 0
+    if (blk_no == "") blk_no = t
+    return 1
+}
+
+function census_cut(kind) {
+    census_refuse("the " kind " line at " FILENAME ":" FNR " does not end in card=<n>, so it was cut in capture and a value in it may read as a smaller one (or a census older than this harvester printed it)")
+}
+
+# The identity of a census CATALOG-CARD, whole, in the form the census prints it (isp_mem_strings
+# writes hex in upper case and %d with no leading zero):
+#   drv=%s (not empty)   mid=$%.2x (two hex digits)   pnm=%s (five bytes, each $21 to $7E)
+#   prv=%d.%d (each 0 to 15)   psn=$%.8x (eight hex digits)   mdt=%d/%d (a year of 2000 to 2255, a
+#   month of 0 to 15)   sysclk=%d spi_hz=%d (each a plain integer)
+# A field is whole when it has that form and the field the census prints after it is there. A line
+# cut inside a field leaves a prefix of it, and a prefix can have the form of the field ("mdt=2024/1"
+# of "mdt=2024/11"), so sysclk= and spi_hz= must be there as plain integers: they show that mdt was
+# printed to its end. That spi_hz was is shown by the card= the line ends in (census_line()).
+function census_id_whole(    md) {
+    if (field($0, "drv") == "") return 0
+    if (mid !~ /^\$[0-9A-F][0-9A-F]$/) return 0
+    if (length(pnm) != 5 || pnm !~ /^[!-~]+$/) return 0
+    if (prv !~ /^([0-9]|1[0-5])\.([0-9]|1[0-5])$/) return 0
+    if (psn !~ /^\$[0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]$/) return 0
+    if (mdt !~ /^2[0-2][0-9][0-9]\/([0-9]|1[0-5])$/) return 0
+    split(mdt, md, "/")
+    if (md[1] + 0 > 2255) return 0
+    if (field($0, "sysclk") !~ /^[0-9]+$/ || field($0, "spi_hz") !~ /^[0-9]+$/) return 0
+    return 1
 }
 
 function census_superseded(k, where) {
@@ -345,6 +498,12 @@ function census_superseded(k, where) {
 # earlier run of that card, or, when this block is the older one, only naming it as superseded.
 function census_commit(    k, i, nm) {
     k = blk_card
+    if (blk_when == "") cen_unstamped[k]++
+    else                cen_stamped[k]++
+    if (cen_unstamped[k] > 0 && cen_stamped[k] > 0 && !(k in cen_mixed_said)) {
+        cen_mixed_said[k] = 1
+        census_refuse("its vouched runs cannot be put in order: some of their CATALOG-CARD lines carry a timestamp and some do not (this one, at " blk_where ", " (blk_when == "" ? "does not" : "does") ")")
+    }
     if (k in cen_seen) {
         if (blk_when != "" && cen_when[k] != "" && blk_when < cen_when[k]) {
             census_superseded(k, blk_where)
@@ -403,20 +562,42 @@ function hexval(c) {
 # A census block never runs on into the next log, and no row of a log is keyed on a card from the
 # log before it. A log named as from before the census verdict is counted here, for the note at the end.
 FNR == 1 {
-    census_unended(); key_clear()
+    census_end(); key_clear()
+    in_cen = (FILENAME in census_log) && !(FILENAME in old_census)
     if (FILENAME in old_census) old_census_order[++old_census_n] = FILENAME
 }
 
-/(^|[ \t])CLOCK: [0-9]/ { census_unended(); key_clear(); next }
+/(^|[ \t])CLOCK: [0-9]/ {
+    key_clear()
+    if (in_cen) {
+        if (!census_line(S_CLOCK, "CLOCK:", 0, 1)) census_cut("CLOCK:")
+    }
+    next
+}
+
+# A card that did not initialize: straight after its CLOCK: line, and then only STOP and the verdict.
+# With no block open it is the continuous build waiting for a card, and belongs to no block.
+/(^|[ \t])CENSUS-NOINIT:/ {
+    if (in_cen && blk_open) {
+        if (blk_slot != S_CLOCK)
+            census_break("the CENSUS-NOINIT line at " FILENAME ":" FNR " is not straight after the CLOCK: line of the block, where the census prints it")
+        else {
+            blk_noinit = 1; blk_kind = "CENSUS-NOINIT"
+        }
+    }
+    next
+}
 
 # SD_SPEC is SCR bits [59:56], the low nibble of byte 0. It is taken only from a valid SCR: eight
 # $xx tokens whose SD_BUS_WIDTHS (bits [51:48], the low nibble of byte 1) has bits 0 and 2 set,
-# since every SD card supports 1-bit and 4-bit buses and "shall set at least bits 0 and 2"
-# (Physical Layer 5.6, SD_BUS_WIDTHS). An SCR that fails that check, an all-zero one included, is
-# not the SCR of the card but a failed or misdelivered read, and gives no SD_SPEC. The table treats a
-# valid SCR with SD_SPEC 0 as sent no CMD6, and an SCR not read, damaged or failing the check as
-# unknown; neither is ever a decline (see the HS cell below).
+# since an SD card supports 1-bit and 4-bit buses and "shall set at least bits 0 and 2" (Physical
+# Layer 5.6, SD_BUS_WIDTHS). An SCR that fails that check, an all-zero one included, is not a
+# register the specification allows (a failed or misdelivered read, or a card that does not meet
+# it), and gives no SD_SPEC. The table treats a valid SCR with SD_SPEC 0 as sent no CMD6, and an SCR
+# not read, damaged or failing the check as unknown; neither is ever a decline (see the HS cell below).
 /(^|[ \t])REG-SCR:/ {
+    if (!in_cen) next
+    census_line(S_SCR, "REG-SCR", 0, 0)
     _rest = substr($0, index($0, "REG-SCR:") + 8)
     gsub(/\r/, "", _rest)
     _n = split(_rest, _tok, " ")
@@ -430,15 +611,24 @@ FNR == 1 {
     next
 }
 
-/(^|[ \t])HS-VERIFY-SECTOR:/ { blk_distinct = numfield($0, "distinct_bytes"); next }
+/(^|[ \t])HS-VERIFY-SECTOR:/ {
+    if (!in_cen) next
+    if (!census_line(S_HSV, "HS-VERIFY-SECTOR", 0, 1)) { census_cut("HS-VERIFY-SECTOR"); next }
+    blk_distinct = numfield($0, "distinct_bytes")
+    next
+}
 
 /(^|[ \t])CARD-DRV:/ {
+    if (!in_cen) next
+    if (!census_line(S_DRV, "CARD-DRV", 0, 1)) { census_cut("CARD-DRV"); next }
     blk_csd = field($0, "csd_parsed")
     blk_probe = field($0, "probe_status")
     next
 }
 
 /(^|[ \t])STOP: status=/ {
+    if (!in_cen) next
+    if (!census_line(S_STOP, "STOP", 0, 1)) { census_cut("STOP"); next }
     blk_stop        = 1
     blk_stop_status = numfield($0, "status")
     blk_stop_crc    = numfield($0, "crc_on_after_stop")
@@ -446,29 +636,37 @@ FNR == 1 {
     next
 }
 
-# A vouched block is filed here, and only here. A BROKEN verdict that closes no census block (a
-# card that did not initialize prints CENSUS-NOINIT and no census row; a block whose census lines
-# were all lost looks the same) has nothing to refuse, but its card is missing from the table, so
-# it is named in a note rather than passed in silence.
+# A vouched block is filed here, and only here. A census verdict that closes a block holding no
+# census CATALOG-CARD or row, or that follows no block at all, is named in a note: its card is not
+# in the table. Only a census log is judged here; another program`s verdict only clears the key.
 /(^|[ \t])instrument (ok|BROKEN)/ {
+    if (!in_cen) { key_clear(); next }
     _vok = ($0 ~ /instrument ok[ \t\r]*$/)
     _why = substr($0, index($0, "instrument "))
     gsub(/\r/, "", _why)
+    _here = FILENAME ":" FNR
     if (blk_census) {
         if (!_vok) {
-            census_refuse("the verdict is \"" _why "\", not \"instrument ok\"")
+            census_refuse("its verdict at " _here " is \"" _why "\", not \"instrument ok\"")
+        } else if (!blk_clock) {
+            census_refuse("its CLOCK: line is lost, so nothing shows where its card began (verdict at " _here ")")
         } else if (!blk_stop) {
-            census_refuse("no STOP line: the hand-back of the settings of the card is not shown")
+            census_refuse("no STOP line: the hand-back of the settings of the card is not shown (verdict at " _here ")")
         } else if (blk_stop_status == "" || blk_stop_crc == "" || blk_stop_hs == "") {
-            census_refuse("the STOP line lacks status, crc_on_after_stop or hs_active_after_stop")
+            census_refuse("the STOP line lacks status, crc_on_after_stop or hs_active_after_stop (verdict at " _here ")")
         } else if (blk_stop_status != 0 || blk_stop_crc != 0 || blk_stop_hs != 0) {
-            census_refuse(sprintf("stop() handed the card back badly: status=%d crc_on_after_stop=%d hs_active_after_stop=%d", \
-                blk_stop_status, blk_stop_crc, blk_stop_hs))
-        } else if (!blk_refused && blk_card != "") {
+            census_refuse(sprintf("stop() handed the card back badly: status=%d crc_on_after_stop=%d hs_active_after_stop=%d (verdict at %s)", \
+                blk_stop_status, blk_stop_crc, blk_stop_hs, _here))
+        } else if (blk_refused) {
+            # refused already, for the reason recorded
+        } else if (blk_card == "") {
+            # A census whose CID could not be read prints a BROKEN verdict, so this transcript is not one it printed.
+            census_refuse("its CATALOG-CARD says cid=unread, so it names no card, and yet its verdict at " _here " is \"instrument ok\"")
+        } else {
             census_commit()
         }
-    } else if (!_vok && !(FILENAME in old_census)) {
-        bare_broken[++bare_broken_n] = FILENAME ":" FNR ": " _why
+    } else {
+        cen_nocard[++cen_nocard_n] = _here ": " _why
     }
     census_reset(); key_clear()
     next
@@ -486,25 +684,37 @@ FNR == 1 {
     if (tool == "card_census" && (FILENAME in old_census)) next     # nothing of that log is harvested
     versions[drv] = 1
 
-    # A census card opens the block its verdict judges. One whose CID could not be read prints
-    # cid=unread and no mid/pnm/prv/psn/mdt, so nothing may be keyed on those empty fields: its
-    # rows are skipped as orphans (and its verdict, BROKEN for an unread CID, refuses the harvest).
-    # One whose identity fields are not whole refuses its block, and its rows are orphans too.
+    # A census card is the CATALOG-CARD of the block its verdict judges (a second one in a block is
+    # refused by census_line()). One whose CID could not be read prints cid=unread and no
+    # mid/pnm/prv/psn/mdt, so nothing may be keyed on those empty fields: its rows are skipped as
+    # orphans (and its verdict, BROKEN for an unread CID, refuses the harvest). One whose identity is
+    # not whole, or that does not end in card=, refuses its block, and its rows are orphans too.
     if (tool == "card_census") {
-        if (blk_has_card) census_refuse("a second census CATALOG-CARD line before a verdict")
-        census_open()
+        _tagok = census_line(S_CARD, "CATALOG-CARD", 0, 1)
+        blk_census = 1
         blk_has_card = 1
         blk_where = FILENAME ":" FNR
         blk_when = (match($0, /^\[[0-9][0-9-]*T[0-9:.]+\]/) > 0) ? substr($0, RSTART + 1, RLENGTH - 2) : ""
+        if (field($0, "cid") == "unread") {
+            if (!_tagok) census_cut("CATALOG-CARD")
+            key_clear()
+            next
+        }
+        if (!census_id_whole()) {
+            blk_bad_id = 1
+            census_refuse(sprintf("the CATALOG-CARD line at %s:%d is not whole (mid=%s pnm=%s prv=%s psn=%s mdt=%s sysclk=%s spi_hz=%s): a line cut in capture would key its rows on a card that does not exist", \
+                FILENAME, FNR, mid, pnm, prv, psn, mdt, sysclk, field($0, "spi_hz")))
+            key_clear()
+            next
+        }
+        if (!_tagok) {
+            blk_bad_id = 1
+            census_cut("CATALOG-CARD")
+            key_clear()
+            next
+        }
     }
     if (field($0, "cid") == "unread") {
-        key_clear()
-        next
-    }
-    if (tool == "card_census" && !census_id_whole()) {
-        blk_bad_id = 1
-        census_refuse(sprintf("the CATALOG-CARD line is not whole (mid=%s pnm=%s prv=%s psn=%s mdt=%s): a line cut in capture would key its rows on a card that does not exist", \
-            mid, pnm, prv, psn, mdt))
         key_clear()
         next
     }
@@ -541,14 +751,21 @@ FNR == 1 {
 #
 # The driver NAMES each failing exit on DEBUG[CH_HSPEED], so the stage is read from the
 # trace rather than inferred. These lines appear before the CATALOG-ROW for the same card.
-# Requires the census to be built -D SD_DBG_HSPEED; the row carries hs_traced to say so.
-/\[do_attempt_high_speed\] Could not determine high-speed support/ { hs_stage = 1; next }
-/\[do_attempt_high_speed\] Card does not support high-speed/       { hs_stage = 1; next }
-/\[do_attempt_high_speed\] Baseline read FAILED/                   { hs_stage = 2; next }
-/\[do_attempt_high_speed\] Failed to switch to high-speed/         { hs_stage = 3; next }
-/\[applyHighSpeed\] Successfully switched to high-speed mode/      { hs_switched = 1; next }
-/\[do_attempt_high_speed\] Verify read FAILED/                     { hs_stage = 4; next }
-/\[do_attempt_high_speed\] VERIFICATION FAILED/                    { hs_stage = 4; next }
+# Requires the census to be built -D SD_DBG_HSPEED; the row carries hs_traced to say so. Read in a
+# census log only, and placed in its block by the print order (the trace carries no card=).
+function census_trace(stage, switched) {
+    if (!in_cen) return
+    census_line(S_TRACE, "driver high-speed trace", 1, 0)
+    if (stage) hs_stage = stage
+    if (switched) hs_switched = 1
+}
+/\[do_attempt_high_speed\] Could not determine high-speed support/ { census_trace(1, 0); next }
+/\[do_attempt_high_speed\] Card does not support high-speed/       { census_trace(1, 0); next }
+/\[do_attempt_high_speed\] Baseline read FAILED/                   { census_trace(2, 0); next }
+/\[do_attempt_high_speed\] Failed to switch to high-speed/         { census_trace(3, 0); next }
+/\[applyHighSpeed\] Successfully switched to high-speed mode/      { census_trace(0, 1); next }
+/\[do_attempt_high_speed\] Verify read FAILED/                     { census_trace(4, 0); next }
+/\[do_attempt_high_speed\] VERIFICATION FAILED/                    { census_trace(4, 0); next }
 
 # The vehicle reports its own truncation. A silently short CATALOG-ROW is worse than a
 # missing one -- a cut-off "crc_std=12" is indistinguishable from a measured "crc_std=1" --
@@ -560,10 +777,27 @@ FNR == 1 {
     instr = field($0, "instr")
     if (instr == "census") {
         if (FILENAME in old_census) { old_census_rows++; next }
+        # Where the row stands in the print order of the census. A row of an op this file does not
+        # know takes no part in a block and is counted as unrecognised.
+        op = field($0, "op")
+        if (op == "capability")      { _slot = S_CAP;   _kind = "capability row" }
+        else if (op == "probe")      { _slot = S_PROBE; _kind = "probe row" }
+        else if (op == "raw_read") {
+            _rn = field($0, "range") "_" numfield($0, "bytes")
+            if (!(_rn in read_slot)) {
+                unknown_op[instr "/raw_read range=" field($0, "range") " bytes=" field($0, "bytes")]++
+                next
+            }
+            _slot = read_slot[_rn]; _kind = "raw_read range=" field($0, "range") " bytes=" field($0, "bytes") " row"
+        } else {
+            unknown_op[instr "/" op]++
+            next
+        }
+        if (!census_line(_slot, _kind, 0, 1)) { census_cut(_kind); next }
+        blk_census = 1
         # A census row is placed only by the census CATALOG-CARD of its own block, never by the last
-        # card seen. Without one the block is opened (so its verdict is still judged) and refused.
+        # card seen. Without one the block is refused, and its verdict is still judged.
         if (!blk_has_card) {
-            census_open()
             if (!blk_cardless_said)
                 census_refuse("census rows with no census CATALOG-CARD line in their block, so no card they belong to is shown")
             blk_cardless_said = 1
@@ -685,17 +919,8 @@ FNR == 1 {
         thr_crcm[key]   += numfield($0, "crc_mismatch") + 0
         thr_crcv[key]    = crcstate(thr_crcv[key], field($0, "crc_val"))
     } else if (instr == "census") {
-        # The block is open and has its own CATALOG-CARD here (both are checked above). One block
-        # holds one card, so a row it already holds marks a lost block boundary. The values are
-        # held with the block; its verdict decides whether they reach the table.
-        op = field($0, "op")
-        dup = op SUBSEP (op == "raw_read" ? field($0, "range") SUBSEP field($0, "bytes") : "")
-        if (dup in blk_seen) {
-            census_refuse(sprintf("a second %s row in one census block: a block boundary was lost, so two cards could be filed as one", \
-                (op == "raw_read" ? "raw_read range=" field($0, "range") " bytes=" field($0, "bytes") : op)))
-            next
-        }
-        blk_seen[dup] = 1
+        # The row is in its place in the block, which has its own CATALOG-CARD (all checked above).
+        # The values are held with the block; its verdict decides whether they reach the table.
         if (op == "capability") {
             blk_val["hs_ok"]     = numfield($0, "hs_ok")
             blk_val["hs_asked"]  = numfield($0, "hs_asked")
@@ -726,20 +951,14 @@ FNR == 1 {
             blk_val["flush"] = (_fl != "" && _fl >= 65536) ? "65536+" : _fl
             # A crc_std, crc_hs or crc_post the row lacks, or half of one, is held as missing and
             # renders as "-" rather than a bare "/", which reads like a measured zero.
-            split(field($0, "crc_std"),  _c, "/"); blk_val["crcRstd"]  = _c[1]; blk_val["crcMstd"]  = _c[2]
-            split(field($0, "crc_hs"),   _c, "/"); blk_val["crcRhs"]   = _c[1]; blk_val["crcMhs"]   = _c[2]
-            split(field($0, "crc_post"), _c, "/"); blk_val["crcRpost"] = _c[1]; blk_val["crcMpost"] = _c[2]
-        } else if (op == "raw_read") {
-            # ok= is kept with the time: a read that failed took a time that is not a read time.
-            _rn = field($0, "range") "_" numfield($0, "bytes")
-            if (_rn in census_read) {
-                blk_val["us_" _rn] = numfield($0, "us")
-                blk_val["ok_" _rn] = numfield($0, "ok")
-            } else {
-                unknown_op[instr "/raw_read range=" field($0, "range") " bytes=" field($0, "bytes")]++
-            }
+            crc_pair("crc_std",  "crcRstd",  "crcMstd")
+            crc_pair("crc_hs",   "crcRhs",   "crcMhs")
+            crc_pair("crc_post", "crcRpost", "crcMpost")
         } else {
-            unknown_op[instr "/" op]++
+            # A raw read (the only other op that reaches here). ok= is kept with the time: a read
+            # that failed took a time that is not a read time.
+            blk_val["us_" _rn] = numfield($0, "us")
+            blk_val["ok_" _rn] = numfield($0, "ok")
         }
     } else {
         # *** NO SILENT DROPS. ***
@@ -753,7 +972,7 @@ FNR == 1 {
 }
 
 END {
-    census_unended()                         # the last census block, judged like the others
+    census_end()                             # the last census block, judged like the others
     if (old_census_n > 0) {
         printf "note: %d census log(s) predate the census verdict (capability rows of that era, with no hs_asked, and no CLOCK:, STOP or verdict line), so nothing in them\n", old_census_n > "/dev/stderr"
         printf "      shows the census vouched for its rows; their census lines (%d row(s)) were skipped, not harvested:\n", old_census_rows > "/dev/stderr"
@@ -783,7 +1002,7 @@ END {
         exit 1
     }
     if (orphans > 0)
-        printf "note: %d CATALOG-ROW line(s) had no CATALOG-CARD before them in their own log (since its last CLOCK: line or verdict), or followed a census CATALOG-CARD with cid=unread or one that was not whole, and were skipped\n\n", orphans > "/dev/stderr"
+        printf "note: %d CATALOG-ROW line(s) had no CATALOG-CARD before them in their own log (since its last CLOCK: line or verdict), or followed a census CATALOG-CARD with cid=unread or one that was not whole or did not end in card=, and were skipped\n\n", orphans > "/dev/stderr"
 
     if (truncated > 0) {
         printf "REFUSING: %d machine line(s) reported themselves TRUNCATED.\n", truncated > "/dev/stderr"
@@ -904,10 +1123,10 @@ END {
                 printf "note: census card %s: read time(s) shown as -, not as read times: %s\n", k, _lost > "/dev/stderr"
         }
     }
-    if (want_cen && bare_broken_n > 0) {
-        printf "note: %d BROKEN verdict(s) closed no census block, so no card of theirs is in the census table (a card that did not initialize, or a block whose census lines were all lost):\n", bare_broken_n > "/dev/stderr"
-        for (i = 1; i <= bare_broken_n; i++)
-            printf "        %s\n", bare_broken[i] > "/dev/stderr"
+    if (want_cen && cen_nocard_n > 0) {
+        printf "note: %d census card(s) ended with no census CATALOG-CARD or row, so they are not in the census table (a card that did not initialize, or one whose CATALOG-CARD and census rows were all lost); each is named by its census verdict, or by where its block began when it has none:\n", cen_nocard_n > "/dev/stderr"
+        for (i = 1; i <= cen_nocard_n; i++)
+            printf "        %s\n", cen_nocard[i] > "/dev/stderr"
     }
     if (want_cen && cen_n > 0) {
         print "### Card capability census (read-only)"
@@ -922,13 +1141,16 @@ END {
         print "asked, its SCR says SD_SPEC 1 or above, and it refused CMD6 cleanly, err=0."
         print "**no-cmd6** its valid SCR says SD_SPEC 0, so the driver sent it no CMD6 and it never"
         print "said no. **unknown** the census holds no valid REG-SCR (not read, damaged, or its"
-        print "SD_BUS_WIDTHS lacks bit 0 or bit 2, which every card sets; an all-zero SCR fails"
-        print "that), so the SD_SPEC of the card is not shown; never under decline or no-cmd6."
+        print "SD_BUS_WIDTHS lacks bit 0 or bit 2, which every card that meets the specification"
+        print "sets; an all-zero SCR fails that), so the SD_SPEC of the card is not shown; never"
+        print "under decline or no-cmd6."
         print "**not asked** the census did not ask (warning $20 or HS_NEVER)."
         print "**stage4** the card switched and OUR verify read failed -- a driver-side"
-        print "candidate. **stage1/2/3** it never got there. **-7 stage?** means the census was"
-        print "built without -D SD_DBG_HSPEED so the stage is UNKNOWN, which is NOT the same"
-        print "claim as never-asked. **disagree** the capability row contradicts itself (hs_ok"
+        print "candidate. **stage1/2/3** it never got there. **<err> stage?** (<err> is the err"
+        print "column) means the census was built without -D SD_DBG_HSPEED so the stage is"
+        print "UNKNOWN, which is NOT the same claim as never-asked. **<err> untraced?** means it"
+        print "was built with it and no stage line of the trace reached the transcript."
+        print "**disagree** the capability row contradicts itself (hs_ok"
         print "and hs_active differ, or hs_ok=1 with a non-zero err). **?** the run shown has no"
         print "capability row, or one without hs_ok or hs_err, or an err=0 row that would read as a"
         print "decline without hs_asked=1 to show the card was asked."
@@ -950,14 +1172,14 @@ END {
         print "|---|---|---|---|---|---|---|---|---|---|---|---|"
         for (i = 1; i <= cen_n; i++) {
             k = cen_order[i]
-            # ORDER MATTERS, AND NONE OF THESE GUESS. The order is the one catalog_generate.py
-            # reads the census in (hs_vocab). err=0 is a decline only for a
+            # ORDER MATTERS, AND NONE OF THESE GUESS. For err=0 the order is the one
+            # classify_hs() in catalog_generate.py reads the census in. err=0 is a decline only for a
             # card that was asked and whose valid SCR says SD_SPEC 1 or above: hs_asked=0 was sent
             # nothing, and a valid SCR with SD_SPEC 0 was sent no CMD6. A card whose REG-SCR was
             # not read, is damaged, or fails the SD_BUS_WIDTHS check (an all-zero one does) is
             # unknown: nothing shows the SD_SPEC of the card, so it is neither decline nor no-cmd6.
             # A decline also needs hs_asked=1: a row without the field does not show that the card
-            # was asked, so it is **?**, as classify_hs() refuses to call it a decline.
+            # was asked, so it is **?**, as classify_hs() will not call it a decline.
             # Everything else that failed needs the stage, and where the stage
             # is not available the honest answer is UNKNOWN -- never "could not be asked", which
             # is a claim. An absent field is never read as a 0.
@@ -977,8 +1199,8 @@ END {
             else if (stage == 3)                  verdict = "stage3 switch"
             else if (stage == 2)                  verdict = "stage2 baseline"
             else if (stage == 1)                  verdict = "stage1 probe"
-            else if (cv(k, "hs_traced") + 0 != 1) verdict = "**-7 stage?**"
-            else                                  verdict = "**-7 untraced?**"
+            else if (cv(k, "hs_traced") + 0 != 1) verdict = "**" hserr " stage?**"
+            else                                  verdict = "**" hserr " untraced?**"
             at = (hsok + 0 == 1 && cv(k, "hs_hz") != "") ? sprintf("%d kHz", cv(k, "hs_hz") / 1000) : "-"
             printf "| %s | `%s` | `%s` | %s | %s | %s | %s/%s | %s/%s | %s/%s/%s | %s/%s | %s/%s | %s/%s |\n", \
                 nameof(cen_psn[k]), cen_silicon[k], k, verdict, at, dash(hserr), \

@@ -321,17 +321,19 @@ rv_scan_markers() {
 # transcript's own lines and compares them with the declaration. Every score and check is charged
 # to the test of the last header, or of the last SCORES RETURN line after it, as the framework
 # charges it:
-#   tests      the totals line's test count, the "* Test #<n>:" headers (their number, their highest
-#              number, none twice) all equal the declared count
+#   tests      the head line declares at least one test (declareSuite() refuses fewer), and the totals
+#              line's test count, the "* Test #<n>:" headers (their number, their highest number, none
+#              twice) all equal the declared count
 #   checks     the "exec=" of every Sub-Test Results line printed in a test not on the card-dependent
 #              list adds up to the declared fixed checks (only a line that begins a cog's message with
 #              "Sub-Test Results:" counts: an "[exec=" in text a suite prints does not)
 #   scores     the "[assert]" and "[bare]" score lines of the tests not on the list equal the
 #              declared asserts and bare; a declaration with no "EXPECT: asserts=" line names no
 #              single scores and fails, so a suite not yet declaring them cannot pass
-#   one runs   the head line's card-dependent count is below its test count, so at least one test
-#              always runs (declareSuite() refuses a list that leaves none): a declaration whose every
-#              test may be NOT RUN fails, whatever its verdict line says
+#   one runs   on a head line that declares at least one test, the card-dependent count is below the
+#              test count, so at least one test always runs (declareSuite() refuses a list that leaves
+#              none): a declaration whose every test may be NOT RUN fails, whatever its verdict line
+#              says (a head of 0 tests fails on the tests rule, with its own reason)
 #   entries    every card-dependent entry names a token: a bare entry is refused
 #   listed run every card-dependent test that ran (a header and no NOT RUN) has one "runs" line,
 #              and its own exec= total lies in min..max and its [assert] and [bare] lines equal the
@@ -529,7 +531,9 @@ END {
     }
     if (decls > 1) why("the declaration is printed " decls " times")
     if (nListed != expListed) why("the card-dependent list holds " nListed " of the " expListed " tests its head line says")
-    if (expListed >= expTests) why("the head line lists " expListed " card-dependent test(s) of " expTests ": a declaration leaves at least one test that always runs")
+    if (expTests < 1) why("the head line declares " expTests " tests: a declaration declares at least one (declareSuite() refuses fewer)")
+    else if (expListed >= expTests) why("the head line lists " expListed " card-dependent test(s) of " expTests ": a declaration leaves at least one test that always runs")
+    if (totalsSeen > 0 && totalsTests == 0) why("the totals line reports 0 tests")
     if (totalsSeen == 0) why("the transcript has no totals line")
     else if (totalsTests != expTests) why("the totals line counts " totalsTests " tests, " expTests " declared")
     if (headers != expTests || maxHeader != expTests || dupHeaders > 0) why(headers + 0 " test header(s), highest #" maxHeader + 0 ", " dupHeaders + 0 " repeated; " expTests " declared")

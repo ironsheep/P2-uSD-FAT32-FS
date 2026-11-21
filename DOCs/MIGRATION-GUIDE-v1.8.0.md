@@ -891,7 +891,9 @@ nonzero return needs no change.
 **A skipped status check is reported.** On a card with `CW_CMD13_UNRELIABLE` the driver sends no
 CMD13 after a transfer. The transfer still returns what it returned, but `lastStatusUnverified()`
 now names the kinds of transfer (`SU_*` bits) whose latest call went unverified, so an
-application that must know can ask. On a card whose CMD13 works it reads `SU_NONE`.
+application that must know can ask. On a card whose CMD13 works it reads `SU_NONE`, except
+`SU_READ_SECTORS` after a multi-block read that delivered every sector but stood on a CMD12 stop
+the card did not confirm: that read sends no CMD13 on any card, and returns `SUCCESS`.
 
 ---
 

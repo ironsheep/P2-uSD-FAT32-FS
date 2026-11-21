@@ -25,10 +25,12 @@ sense nothing is owed for that lba.
 For each lba the LAST event decides. A complete set of eight RESTORE lines (offsets 0 to 448) with no RESTORED after
 it is OWED: the suite ended, by a timeout, a silence stop or a kill, before it gave the sector back. A RESTORE line
 at offset 0 starts a set afresh, so a set printed again for the same lba, with different bytes, replaces the one
-before it: the latest complete set is the one owed, and a RESTORED line closes the record the sector holds, which is
+before it: the latest set decides. Complete, it is owed; cut short, the lba is INCOMPLETE and no earlier set for it is
+written back, because the earlier bytes were replaced. A RESTORED line closes the record the sector holds, which is
 that latest set. A bare RESTORED, with no set of its own after the one it follows, closes that set: not owed. A set
-that is missing an offset is INCOMPLETE and cannot be written back, so it is reported and never guessed at. Lines are found anywhere in the text (a headless log glues a line to the one before
-it), after the terminal's colour codes are removed.
+that is missing an offset is INCOMPLETE and cannot be written back, so it is reported and never guessed at. Lines
+are found anywhere in the text (a headless log glues a line to the one before it), after the terminal's colour codes
+are removed.
 
 `owed` prints one line per owed sector and one per incomplete set. When a sector is owed, the card line decides whose
 sectors they are: the plan carries that CID (plan_cid), and diagnostic-tests/SD_sector_restore.spin2 writes nothing

@@ -64,26 +64,71 @@
 '' run, or by the card's own previous use, cannot equal this run's.
 ''
 '' THE CLOCK. The clock and the high-speed flag are sampled before the first phase and after every
-'' phase, and printed per phase. A phase that ends at another rate than the one it began at, or out
-'' of high speed, is clock_dropped=1: that is a fact about the card (the driver leaves high speed
-'' after a fault), judged whether or not an error was counted, and it never makes the instrument
-'' BROKEN. The driver's three single-block retry counters are read before the first phase and after
-'' the last, and their change is printed: a card that needs retries moves data correctly and still
-'' misbehaves at that clock.
+'' phase, and printed per phase. A phase that ends at a rate other than the one the load began at,
+'' or out of high speed, is clock_dropped=1 (so a phase that begins and ends at a rate already
+'' dropped prints 1 as well): that is a fact about the card (the driver leaves high speed after a
+'' fault), judged whether or not an error was counted, and it never makes the instrument BROKEN.
+'' The driver's CRC mismatch count (every read attempt whose data CRC failed, multi-block reads
+'' included) and its two single-block retry counters (read retries and write re-sends) are read
+'' before the first phase and after the last, and their change is printed: a card that needs
+'' retries moves data correctly and still misbehaves at that clock.
+''
+'' THE READ RECORDS. After every multi-block read in the phases the arm reads the driver's own
+'' records of that read, and counts each read that one of them flags; every count above 0 is the
+'' card misbehaving at that clock, as a retry is, although each such read returned its data:
+''   fail_path_5        getLastCMD18FailPath() reads 5: the read stood on a CMD12 stop the card
+''                      did not confirm, and no status check followed it;
+''   status_unverified  lastStatusUnverified() has SU_READ_SECTORS: the read's status check was
+''                      skipped. On a card whose CMD13 is relied on, only a read that stood on an
+''                      unconfirmed stop (path 5) skips it, so every such read counts. On a card
+''                      whose cardWarnings() has CW_CMD13_UNRELIABLE the driver sends no CMD13
+''                      after any transfer, by design and as the card's known trait decided at
+''                      init, so a read with the flag set and no path 5 is not counted there;
+''                      path 5 is counted on every card through fail_path_5. The arm reads
+''                      CW_CMD13_UNRELIABLE once, as the load begins, and prints it as
+''                      cmd13_unreliable. The driver sets that bit only while it initialises the
+''                      card (probeCmd13) and clears it only when it starts to, and the load
+''                      never initialises the card, so it cannot change during the load;
+''   reply_fault        getLastReplyFault()'s count grew across the read: the driver noted a reply
+''                      out of step in its traffic;
+''   cmd23_lost         getCmd23Supported() read TRUE before the read and FALSE after it: the card
+''                      kept sending after a CMD23 count and the driver turned CMD23 off.
+'' The first two are counted for a read that returned SUCCESS (a read that failed is already an
+'' error, and leaves the records of an earlier read in place); the last two for every read.
 ''
 '' THAT THE MULTI-BLOCK COMMANDS RAN. writeSectorsRaw() is CMD25 and readSectorsRaw() is CMD18 by the
 '' driver's contract. The driver also keeps the block count of the last CMD25 it ran
 '' (getLastCMD25SectorsWritten(), zeroed when each CMD25 call starts) and of the last CMD18
 '' (getLastCMD18SectorsRead(), cleared only by a refused read). Before each multi-block read the
 '' arm therefore issues a read the driver must refuse (one sector at the card's size), checks that
-'' it returned E_INVALID_PARAM (refused before any command was sent) and that the record reads 0,
-'' then checks after the real read that it equals the run's length: a count left by
-'' an earlier call cannot pass for this one. A call the driver did not record makes the
-'' instrument BROKEN.
+'' it returned E_INVALID_PARAM (the read itself is refused before it is sent; when an earlier fault
+'' left the card's state unknown, the driver's recovery ladder runs first and sends its own
+'' commands) and that the record reads 0, then checks after the real read that it equals the run's
+'' length: a count left by an earlier call cannot pass for this one. A call the driver did not
+'' record makes the instrument BROKEN. A refused read answered E_CARD_WEDGED is the ladder finding
+'' the card wedged: the card's result, below, and the real read is not sent.
+''
+'' THE CARD'S RESULT OR THE INSTRUMENT'S FAULT. Everything before the switch is the instrument's
+'' ground, so any failure there, E_CARD_WEDGED included, makes the instrument BROKEN: nothing has
+'' been measured at high speed. The one exception is the negotiation's own answer, a card that
+'' declines or fails the verify, which is the result printed as HS-NEGOTIATE and HS-LOAD: skipped.
+'' After the switch (from the begin line on):
+''   the card's result  every error a transfer in the phases, the default-rate re-read or the known
+''                      answer returns; E_CARD_WEDGED from any driver call (the refused read,
+''                      setSPISpeed(), closeFileHandle(), deleteFile(), unmount(), stop()), named
+''                      once on the card_wedged line; clock_dropped; the retries; the read records;
+''   instrument BROKEN  a refused read that returned anything but E_INVALID_PARAM or
+''                      E_CARD_WEDGED, or after E_INVALID_PARAM left the CMD18 record other than 0;
+''                      a multi-block call that returned SUCCESS and that the driver did not
+''                      record; with no error returned, a count of sectors short of the region;
+''                      setSPISpeed() failing with any status but E_CARD_WEDGED, or leaving the
+''                      clock above the default rate or the card in high speed; a known-answer
+''                      sector that differs with both transfers returned; stop() failing with any
+''                      status but E_CARD_WEDGED; a machine line that reached the buffer cap.
 ''
 '' THE ERROR BUDGET. Phases stop, and the later phases are not run, at ERR_LIMIT errors in all or at
-'' the first E_CARD_WEDGED, so a card that fails every transfer costs a few timeouts. A phase that
-'' is not run prints skipped=.
+'' the first E_CARD_WEDGED from any call in a phase (the refused read included), so a card that
+'' fails every transfer costs a few timeouts. A phase that is not run prints skipped=.
 ''
 '' DESTRUCTIVE TO THE VOLUME'S FREE SPACE ONLY by the addresses the arm writes to (on a card with
 '' cmd_crc=0 a corrupted command argument can place a write elsewhere, as above), and a mounted
@@ -120,7 +165,17 @@
 ''   HS-LOAD: multiblock write_runs=<n> write_observed=<n> read_runs=<n> read_observed=<n>   multi-block calls that
 ''                                          returned SUCCESS, and those whose block count the driver recorded
 ''   HS-LOAD: clock start_hz=<Hz> end_hz=<Hz> active_end=<0|1> min_hz=<Hz> max_hz=<Hz> clock_dropped=<0|1>
-''   HS-LOAD: retries crc_mismatch=<n> read_retry=<n> write_retry=<n>   change over the six phases
+''   HS-LOAD: retries crc_mismatch=<n> read_retry=<n> write_retry=<n>   change over the six phases:
+''                                          read attempts whose data CRC failed, single-block read
+''                                          retries, single-block write re-sends
+''   HS-LOAD: read_records reads=<n> fail_path_5=<n> status_unverified=<n> reply_fault=<n> cmd23_lost=<n> cmd23_at_start=<0|1> cmd13_unreliable=<0|1>
+''                                          reads is the multi-block reads made in the phases; each
+''                                          other count is the reads that record flagged (THE READ
+''                                          RECORDS); cmd23_at_start is getCmd23Supported() before
+''                                          the first phase; cmd13_unreliable is whether
+''                                          cardWarnings() had CW_CMD13_UNRELIABLE as the load began
+''   HS-LOAD: card_wedged at=<phase or step> call=<driver call> err=<code>   once, at the first
+''                                          E_CARD_WEDGED after the switch: the card's result
 ''   HS-LOAD: returned spi_hz=<Hz> active=<0|1>
 ''   HS-LOAD: default_reread mismatch_sectors=<n> errors=<n>      the region read again at the default rate
 ''   HS-LOAD: known_answer write=<code> read=<code> mismatch_bytes=<n>
@@ -131,6 +186,9 @@
 ''                                          as a known answer that crossed the card path)
 ''   HS-LOAD: closed close=<code> delete=<code> unmount=<code> stop=<code>   close and delete 0 when no file was open
 ''   instrument ok | instrument BROKEN: <reason>
+''   HS-LOAD-TRUNCATED: a machine line hit the cap and the line above it is incomplete
+''                                          printed once, after the verdict, when any line reached
+''                                          the buffer cap
 ''
 '' THE SELF-CHECK judges the instrument and never the card: the system clock is the one this
 '' program asks for; the build is the five declared tiers; the pattern generator gives distinct
@@ -139,12 +197,13 @@
 '' and neither one on an exact copy; the scratch file was made, found where the marker shows it,
 '' and has the chain the region needs; the pre-fill read back as written at the default rate and
 '' no sector held its expected pattern before the load; the high-speed clock was above the default
-'' rate when the load began; the clock returned to the default rate; no machine line reached the
-'' buffer cap; every refused read was refused by the driver and cleared the CMD18 record; the
-'' driver recorded every multi-block call that returned SUCCESS; with no error returned, every
-'' sector asked for was written and read; and one known-answer sector, written and read through
-'' the card at the end, comes back as the bytes a separate formula gives when both its transfers
-'' returned (a transfer that returned an error there, after the switch, is the card's result).
+'' rate when the load began; the clock returned to the default rate, unless the card was wedged;
+'' no machine line reached the buffer cap; every refused read that the card did not wedge was
+'' refused by the driver and cleared the CMD18 record; the driver recorded every multi-block call
+'' that returned SUCCESS; with no error returned, every sector asked for was written and read; and
+'' one known-answer sector, written and read through the card at the end, comes back as the bytes
+'' a separate formula gives when both its transfers returned (a transfer that returned an error
+'' there, after the switch, is the card's result).
 ''
 '' =================================================================================================
 
@@ -200,8 +259,8 @@ CON
 
 ' Exactly the tiers this arm uses, and not SD_INCLUDE_ALL: ALL carries DEBUG, whose statements sit
 ' inside the driver's timed read windows. RAW is the raw-sector calls, REGISTERS the CID and (with
-' SPEED) the switch, SPEED the negotiation and the clock, HEALTH the retry counters and the multi-block
-' records, DEFRAG the contiguous create.
+' SPEED) the switch, SPEED the negotiation and the clock, HEALTH the retry counters, the multi-block
+' records, the reply-fault record and the CMD23 flag, DEFRAG the contiguous create.
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_RAW
 #define SD_INCLUDE_REGISTERS
@@ -281,7 +340,19 @@ DAT
     multiReadRuns LONG    0                                     ' CMD18 calls that returned SUCCESS
     multiReadSeen LONG    0                                     ' ... of which the driver recorded the run's block count
     refusedNotZero LONG   0                                     ' refused reads after which the CMD18 record did not read 0
-    refusedNotRefused LONG 0                                    ' reads at the card's end that did not return E_INVALID_PARAM
+    refusedNotRefused LONG 0                                    ' reads at the card's end that returned neither E_INVALID_PARAM nor E_CARD_WEDGED
+    bSwitched     LONG    0                                     ' the load has begun in high speed: a wedge from here on is the card's result
+    bWedgeNoted   LONG    0                                     ' the card_wedged line has been printed
+
+    ' The driver's records of each multi-block read in the phases.
+    hsReads       LONG    0                                     ' multi-block reads made
+    recPath5      LONG    0                                     ' ... that returned SUCCESS with getLastCMD18FailPath() 5
+    recUnverified LONG    0                                     ' ... that returned SUCCESS with SU_READ_SECTORS in lastStatusUnverified()
+    recFault      LONG    0                                     ' ... across which getLastReplyFault()'s count grew
+    recCmd23Lost  LONG    0                                     ' ... across which getCmd23Supported() went from TRUE to FALSE
+    cmd23Start    LONG    0                                     ' getCmd23Supported() before the first phase, 0 or 1
+    cmd13Unreliable LONG  0                                     ' cardWarnings() had CW_CMD13_UNRELIABLE as the load began, 0 or 1
+
     phaseOk       LONG    0
     phaseErr      LONG    0
     phaseFirstErr LONG    0
@@ -396,12 +467,26 @@ PRI checkSector(p_buf, lba) | misCount, firstOff
             firstMisOff := firstOff
 
 
-PRI noteError(code)
+PRI noteWedge(p_at, p_call)
+' The first E_CARD_WEDGED after the switch, printed once and naming where it came: the recovery
+' ladder that runs before a call on a card an earlier fault left in doubt found the card wedged.
+' It is the card's result, never the instrument's.
+
+    if not bWedgeNoted
+        bWedgeNoted := TRUE
+        fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"HS-LOAD: card_wedged at=%s call=%s err=%d", p_at, p_call, sd.E_CARD_WEDGED)
+        lines.row()
+
+
+PRI noteError(code, p_at, p_call)
+' An error a call in a phase returned, counted against the phase and the run; E_CARD_WEDGED stops
+' the phases and is named on the card_wedged line.
 
     errCount++
     phaseErr++
     if code == sd.E_CARD_WEDGED
         bWedged := TRUE
+        noteWedge(p_at, p_call)
     if firstErrCode == 0
         firstErrCode := code
     if phaseFirstErr == 0
@@ -424,13 +509,40 @@ PRI sampleClock() | bActive
         maxHz := phaseHz
 
 
-PRI runPhase(p_name, firstLba, count, bMulti, bWrite) | done, chunk, status, got, kdx, chunkNo, p_why
+PRI replyFaultCount() : faults
+' The number of replies out of step the driver has noted since the card was started.
+
+    _, _, _, faults, _ := sd.getLastReplyFault()
+
+
+PRI noteReadRecords(status, faultsBefore, bCmd23Before)
+' The driver's records of the multi-block read just made (THE READ RECORDS): a read that returned
+' SUCCESS on a stop the card did not confirm, or with its status check skipped, and any read across
+' which a reply out of step was noted or CMD23 was turned off, is counted against the card. On a
+' card whose CMD13 is flagged unreliable the status check is skipped on every read by design, so
+' a skipped check there counts only through path 5.
+
+    hsReads++
+    if status == 0
+        if sd.getLastCMD18FailPath() == 5
+            recPath5++
+        if sd.lastStatusUnverified() & sd.SU_READ_SECTORS
+            if not cmd13Unreliable or sd.getLastCMD18FailPath() == 5
+                recUnverified++
+    if replyFaultCount() <> faultsBefore
+        recFault++
+    if bCmd23Before and not sd.getCmd23Supported()
+        recCmd23Lost++
+
+
+PRI runPhase(p_name, firstLba, count, bMulti, bWrite) | done, chunk, status, got, kdx, chunkNo, p_why, p_call, faults0, bCmd23
 ' One pass over count sectors from firstLba, one command per sector or per run of CHUNK_SECTORS.
 ' A write pass fills each run with the patterns; a read pass clears the buffer first, so a
 ' transfer that leaves it alone cannot match, and compares every sector that was returned. A
 ' multi-block read is preceded by a read the driver must refuse, which clears its CMD18 record, so
-' the count read afterwards is this call's own. The pass is not run once the error budget is spent
-' or the card is wedged.
+' the count read afterwards is this call's own, and is followed by a look at the driver's records
+' of it. A refused read answered E_CARD_WEDGED ends the pass as the card's error, and the read is
+' not sent. The pass is not run once the error budget is spent or the card is wedged.
 
     phaseOk := 0
     phaseErr := 0
@@ -461,6 +573,7 @@ PRI runPhase(p_name, firstLba, count, bMulti, bWrite) | done, chunk, status, got
             repeat kdx from 0 to chunk - 1
                 pat.fill(@wbuf + kdx * 512, firstLba + done + kdx)
             if bMulti
+                p_call := @"writeSectorsRaw"
                 status := sd.writeSectorsRaw(firstLba + done, chunk, @wbuf)
                 got := chunk
                 if status <> 0
@@ -470,6 +583,7 @@ PRI runPhase(p_name, firstLba, count, bMulti, bWrite) | done, chunk, status, got
                     if sd.getLastCMD25SectorsWritten() == chunk
                         multiWriteSeen++
             else
+                p_call := @"writeSectorRaw"
                 status := sd.writeSectorRaw(firstLba + done, @wbuf)
                 got := 1
                 if status <> 0
@@ -480,11 +594,18 @@ PRI runPhase(p_name, firstLba, count, bMulti, bWrite) | done, chunk, status, got
             bytefill(@rbuf, 0, chunk * 512)
             if bMulti
                 status := sd.readSectorsRaw(cardSecs, 1, @rbuf)                     ' refused: past the last sector, and it clears the CMD18 record
+                if status == sd.E_CARD_WEDGED                                       ' the ladder before the call found the card wedged: the card's result
+                    noteError(status, p_name, @"refused_read")
+                    quit
                 if status <> sd.E_INVALID_PARAM                                     ' anything else reached the card, or was refused for another reason
                     refusedNotRefused++
-                if sd.getLastCMD18SectorsRead() <> 0
+                elseif sd.getLastCMD18SectorsRead() <> 0
                     refusedNotZero++
+                faults0 := replyFaultCount()
+                bCmd23 := sd.getCmd23Supported()
+                p_call := @"readSectorsRaw"
                 status := sd.readSectorsRaw(firstLba + done, chunk, @rbuf)
+                noteReadRecords(status, faults0, bCmd23)
                 got := chunk
                 if status <> 0
                     got := sd.lastRawSectorCount()
@@ -493,6 +614,7 @@ PRI runPhase(p_name, firstLba, count, bMulti, bWrite) | done, chunk, status, got
                     if sd.getLastCMD18SectorsRead() == chunk
                         multiReadSeen++
             else
+                p_call := @"readSectorRaw"
                 status := sd.readSectorRaw(firstLba + done, @rbuf)
                 got := 1
                 if status <> 0
@@ -504,7 +626,7 @@ PRI runPhase(p_name, firstLba, count, bMulti, bWrite) | done, chunk, status, got
                     checkSector(@rbuf + kdx * 512, firstLba + done + kdx)
 
         if status <> 0
-            noteError(status)
+            noteError(status, p_name, p_call)
         done += chunk
         chunkNo++
         if chunkNo // PROGRESS_CHUNKS == 0 and done < count
@@ -659,7 +781,8 @@ PRI prefillRegion(base) | done, chunk, kdx, status, got, kind, nSectors
 
 PRI rereadRegion(base) | done, chunk, status, got, kdx, misCount, firstOff
 ' Read the whole region once at the default rate and count the sectors that are not the pattern
-' written. Sectors a read did not return are not compared, and the command is counted as an error.
+' written. Sectors a read did not return are not compared, and the command is counted as an error;
+' E_CARD_WEDGED is also named on the card_wedged line.
 
     rereadMis := 0
     rereadErr := 0
@@ -671,6 +794,8 @@ PRI rereadRegion(base) | done, chunk, status, got, kdx, misCount, firstOff
         got := chunk
         if status <> 0
             rereadErr++
+            if status == sd.E_CARD_WEDGED
+                noteWedge(@"default_reread", @"readSectorsRaw")
             got := sd.lastRawSectorCount()
         if got > 0
             repeat kdx from 0 to got - 1
@@ -695,8 +820,12 @@ PRI knownAnswer(lba) | wst, rst, bad
 
     pat.knownFill(@wbuf)
     wst := sd.writeSectorRaw(lba, @wbuf)
+    if wst == sd.E_CARD_WEDGED
+        noteWedge(@"known_answer", @"writeSectorRaw")
     bytefill(@rbuf, 0, 512)
     rst := sd.readSectorRaw(lba, @rbuf)
+    if rst == sd.E_CARD_WEDGED
+        noteWedge(@"known_answer", @"readSectorRaw")
     bad := -1
     if wst == 0 and rst == 0
         bad := pat.knownMismatches(@rbuf)
@@ -806,7 +935,7 @@ PRI prepareScratch(cardSectors) : base | handle, wrote, syncStatus, firstClus, p
         base := -1
 
 
-PRI runArm() | sd.cid_t cid, status, psn, hsOk, hsErr, hsActive, hzEnd, activeEnd, base, cardSectors, backHz, backActive, hsOkFlag, hsActiveFlag, activeEndFlag, backActiveFlag, mask, crc0, retry0, wretry0, crcD, retryD, wretryD, p_why
+PRI runArm() | sd.cid_t cid, status, psn, hsOk, hsErr, hsActive, hzEnd, activeEnd, base, cardSectors, backHz, backErr, backActive, hsOkFlag, hsActiveFlag, activeEndFlag, backActiveFlag, mask, crc0, retry0, wretry0, crcD, retryD, wretryD, p_why
 
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     if status < 0
@@ -888,11 +1017,14 @@ PRI runArm() | sd.cid_t cid, status, psn, hsOk, hsErr, hsActive, hzEnd, activeEn
     fmt.sFormatStr5(@keyBuf, KEYBUF_LEN, @"HS-LOAD: begin spi_hz=%d region_lba=%d region_sectors=%d nonce=$%.8x cmd_crc=%d", ...
         hzStart, base, REGION_SECTORS, runSalt, sd.commandCRCChecking() ? 1 : 0)
     lines.row()
+    bSwitched := TRUE                                                           ' from here on a wedged card is the card's result
 
     sampleClock()
     crc0 := sd.getCRCMismatchCount()
     retry0 := sd.getCRCRetryCount()
     wretry0 := sd.getWriteCRCRetryCount()
+    cmd23Start := sd.getCmd23Supported() ? 1 : 0
+    cmd13Unreliable := (sd.cardWarnings() & sd.CW_CMD13_UNRELIABLE) ? 1 : 0
 
     runPhase(@"single_write", base, SINGLE_SECTORS, FALSE, TRUE)
     runPhase(@"multi_write", base + SINGLE_SECTORS, MULTI_SECTORS, TRUE, TRUE)
@@ -924,12 +1056,15 @@ PRI runArm() | sd.cid_t cid, status, psn, hsOk, hsErr, hsActive, hzEnd, activeEn
     lines.row()
     fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"HS-LOAD: retries crc_mismatch=%d read_retry=%d write_retry=%d", crcD, retryD, wretryD)
     lines.row()
+    fmt.sFormatStr7(@keyBuf, KEYBUF_LEN, @"HS-LOAD: read_records reads=%d fail_path_5=%d status_unverified=%d reply_fault=%d cmd23_lost=%d cmd23_at_start=%d cmd13_unreliable=%d", ...
+        hsReads, recPath5, recUnverified, recFault, recCmd23Lost, cmd23Start, cmd13Unreliable)
+    lines.row()
 
     ' The self-check on what the run did, before the card is put back.
     if multiWriteSeen <> multiWriteRuns or multiReadSeen <> multiReadRuns
         lines.setBroken(@"the driver did not record a multi-block call that returned SUCCESS")
     if refusedNotRefused > 0
-        lines.setBrokenValue(@"a read past the card's end was not refused with E_INVALID_PARAM, times", refusedNotRefused)
+        lines.setBrokenValue(@"a read past the card's end returned neither E_INVALID_PARAM nor E_CARD_WEDGED, times", refusedNotRefused)
     if refusedNotZero > 0
         lines.setBrokenValue(@"a refused read did not clear the CMD18 record, times", refusedNotZero)
     if errCount == 0
@@ -940,15 +1075,21 @@ PRI runArm() | sd.cid_t cid, status, psn, hsOk, hsErr, hsActive, hzEnd, activeEn
         if nRead <> READ_TOTAL
             lines.setBrokenValue(@"sectors read differ from sectors asked for with no error, read", nRead)
 
-    ' Back to the default rate: judged, then the region read again there.
+    ' Back to the default rate: judged, then the region read again there. A setSPISpeed() that
+    ' failed because the card is wedged is the card's result; any other failure is the instrument's.
     backHz := sd.setSPISpeed(DEFAULT_HZ)
+    backErr := 0
+    if backHz <= 0
+        backErr := sd.ERROR()
     backActive := sd.isHighSpeedActive()
     backActiveFlag := 0
     if backActive
         backActiveFlag := 1
     fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"HS-LOAD: returned spi_hz=%d active=%d", backHz, backActiveFlag)
     lines.row()
-    if backHz <= 0 or backHz > DEFAULT_HZ or backActive
+    if backErr == sd.E_CARD_WEDGED
+        noteWedge(@"return_to_default", @"setSPISpeed")
+    elseif backHz <= 0 or backHz > DEFAULT_HZ or backActive
         lines.setBrokenValue(@"clock did not return to the default rate, spi_hz", backHz)
 
     rereadRegion(base)
@@ -958,8 +1099,9 @@ PRI runArm() | sd.cid_t cid, status, psn, hsOk, hsErr, hsActive, hzEnd, activeEn
 
 
 PRI closeDown() | closeStatus, delStatus, umStatus, stStatus
-' Close the scratch file (when one is open), delete it, unmount, stop. A stop() that reports a
-' failure makes the instrument BROKEN.
+' Close the scratch file (when one is open), delete it, unmount, stop. After the switch an
+' E_CARD_WEDGED from any of them is the card's result, named on the card_wedged line; a stop()
+' that reports any other failure, or any failure before the switch, makes the instrument BROKEN.
 
     closeStatus := 0
     delStatus := 0
@@ -968,10 +1110,19 @@ PRI closeDown() | closeStatus, delStatus, umStatus, stStatus
         delStatus := sd.deleteFile(@scratchName)
     umStatus := sd.unmount()
     stStatus := sd.stop()
+    if bSwitched
+        if closeStatus == sd.E_CARD_WEDGED
+            noteWedge(@"close_down", @"closeFileHandle")
+        elseif delStatus == sd.E_CARD_WEDGED
+            noteWedge(@"close_down", @"deleteFile")
+        elseif umStatus == sd.E_CARD_WEDGED
+            noteWedge(@"close_down", @"unmount")
+        elseif stStatus == sd.E_CARD_WEDGED
+            noteWedge(@"close_down", @"stop")
     fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"HS-LOAD: closed close=%d delete=%d unmount=%d stop=%d", ...
         closeStatus, delStatus, umStatus, stStatus)
     lines.row()
-    if stStatus < 0
+    if stStatus < 0 and not (bSwitched and stStatus == sd.E_CARD_WEDGED)
         lines.setBrokenValue(@"stop() returned a failure, status", stStatus)
 
 

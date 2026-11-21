@@ -1095,7 +1095,7 @@ PUB do_card_info() | wasMounted, card_ok,               ...
   ' @local mdtMonth - Manufacturing month from CID
   ' @local pnm - Product name buffer (5 chars + null, 2 longs)
   ' @local p_mfr - Pointer to manufacturer name string
-  ' @local p_type - Pointer to card type string (SDSC/SDHC/SDXC)
+  ' @local p_type - Pointer to card type string (SDSC, SDHC, SDXC, or SDHC/SDXC when no size is known)
   ' @local p_spec - Pointer to SD spec version string
   ' @local p_fs - Pointer to filesystem type string
   ' @local oemBuf - OEM name buffer (8 chars + null, 3 longs)
@@ -1164,8 +1164,11 @@ PUB do_card_info() | wasMounted, card_ok,               ...
       ELSE
         bytemove(@oemBuf, @"n/a", 4)
 
-      ' Line 1: Mfr Product Type Size [FS] Spec revN.M SN:hex Year/MM
-      if sizeMB < 1024
+      ' Line 1: Mfr Product Type Size [FS] Spec revN.M SN:hex Year/MM. A count of 0 is no size:
+      ' the CSD read failed, or the CSD claims a C_SIZE the driver cannot count.
+      if sectors == 0
+        nLen := fmt.sFormatStr5(@buf2, SECTOR_SIZE, @"%s %s %s size unknown [%s] %s", p_mfr, @pnm, p_type, p_fs, p_spec)
+      elseif sizeMB < 1024
         nLen := fmt.sFormatStr6(@buf2, SECTOR_SIZE, @"%s %s %s %dMB [%s] %s", p_mfr, @pnm, p_type, sizeMB, p_fs, p_spec)
       ELSE
         nLen := fmt.sFormatStr6(@buf2, SECTOR_SIZE, @"%s %s %s %dGB [%s] %s", p_mfr, @pnm, p_type, sizeMB / 1024, p_fs, p_spec)
@@ -1911,19 +1914,24 @@ PRI hexDigit(nibble) : ch
 
 PRI getCardType(ocr, sectors) : p_type
 ' Determine card type string from OCR CCS bit and card capacity.
-' CCS=0: SDSC. CCS=1 and under 67,108,864 sectors: SDHC. CCS=1 and 67,108,864 sectors (32 GB)
-' and over: SDXC. That is the SDXC minimum the Physical Layer gives with the CSD v2.0 C_SIZE
-' ranges (C_SIZE $00_FFFF; SDHC ends at $00_FF5F).
+' CCS=0: SDSC. CCS=1 and 0 sectors, the size not known: "SDHC/SDXC", the class not known.
+' CCS=1 and 1 to 67,108,863 sectors: SDHC. CCS=1 and 67,108,864 sectors (32 GB) and over: SDXC.
+' That is the SDXC minimum the Physical Layer gives with the CSD v2.0 C_SIZE ranges (C_SIZE
+' $00_FFFF; SDHC ends at $00_FF5F).
 '
 ' @param ocr - OCR register value from card
-' @param sectors - Card capacity in 512-byte sectors, compared unsigned
-' @returns p_type - Pointer to card type string ("SDSC", "SDHC", or "SDXC")
+' @param sectors - Card capacity in 512-byte sectors, compared unsigned; 0 from cardSizeSectors()
+'                  when the CSD read failed or the CSD claims the out-of-spec C_SIZE $3F_FFFF
+' @returns p_type - Pointer to card type string ("SDSC", "SDHC", "SDXC" or "SDHC/SDXC")
 
-  p_type := @ctSDHC
   if (ocr & (1 << 30)) == 0
     p_type := @ctSDSC
+  elseif sectors == 0
+    p_type := @ctUnsized
   elseif sectors +>= 67_108_864
     p_type := @ctSDXC
+  else
+    p_type := @ctSDHC
 
 PRI getSDSpecVersion(^sd.scr_t p_scr) : p_version | sdSpec, spec3, spec4, specX
 ' Decode SD specification version from the SCR register struct fields.
@@ -2320,6 +2328,7 @@ DAT { card TYPE strings }
         ctSDSC          BYTE    "SDSC", 0
         ctSDHC          BYTE    "SDHC", 0
         ctSDXC          BYTE    "SDXC", 0
+        ctUnsized       BYTE    "SDHC/SDXC", 0                                  ' CCS set, size not known: the class is not known
 
 #ifdef SHELL_SELFTEST
 CON { self-test, built only with -D SHELL_SELFTEST }

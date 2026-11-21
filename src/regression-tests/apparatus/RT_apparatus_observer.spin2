@@ -22,14 +22,21 @@
 ''   CONTROL      nothing broken: the run passes, and the verdict names every array
 ''   SUITE_DIES   the suite cog stops with a test open and a sub-check pending, never setting its
 ''                done flag: the observer says so and does not wait for its own timeout
-''   LATE_WIPE    the worker is seen running, then reads "never ran" for 100 ms inside one tick
-''                window (at least one poll's read), then is put back, as a restart would: neither a tick nor the read after
-''                the observer's loop sees the wipe, so only the poll's own latch can catch it
+''   LATE_WIPE    the worker is seen running; then, once a poll's read of the stand-in has ended,
+''                the next read alone reads "never ran" if it comes within one and a half poll
+''                periods, and every read after it reads the worker running, as a restart that
+''                puts the state back would leave it, all inside one tick window: neither a tick
+''                nor the read after the observer's loop sees the wipe, so only the poll's own
+''                latch can catch it. A working latch stops the probe cog inside that window, so
+''                the body withdraws an unread wipe only if the latch missed. The run differs from
+''                its .expect when the latch is missing, is read only on ticks, needs two "never
+''                ran" reads, or reads the worker on every second poll
 ''   LATE_WIPE_QUIET  the worker is seen running with its byte guard broken, which ends the
 ''                per-poll read, and then reads "never ran" and the suite ends inside one tick
 ''                window: only the read after the observer's loop can catch it. The body counts
 ''                the stand-in's reads after the wipe and prints the count, so that the poll went
-''                quiet is in the log
+''                quiet is in the log. The run differs from its .expect when there is no read
+''                after the loop, or when the poll keeps reading once the guard reads broken
 ''   FOREIGN      a helper cog, started on its registered stack, scores
 ''   LAUNCH_FAIL  the suite cog was never launched (suiteCog is negative)
 ''   SUITE_GUARD  the suite cog breaks its own stack guard
@@ -152,6 +159,10 @@ DAT { probe cog }
     ' How many times the observer has read the stand-in (every call of fakeWorkerState())
     fakeReads       LONG    0
 
+    ' LATE_WIPE: non-zero while the next read of the stand-in is to read "never ran"; the read
+    ' that does so clears it
+    fakeWipeOnce    LONG    0
+
 PUB go() | suiteCog
 '' Probe entry point: cog 0 registers the helper stacks, launches the body on cog 1, watches it,
 '' prints the totals and END_SESSION, exactly as a suite does.
@@ -202,14 +213,20 @@ PUB go() | suiteCog
     debug("END_SESSION")
 
 PUB fakeWorkerState() : depth, nLongs, bEndMarkIntact, bGuardIntact
-'' The stand-in for the driver's workerStackState(), in the same shape; each call is counted
-'' in fakeReads
+'' The stand-in for the driver's workerStackState(), in the same shape. A call made while
+'' fakeWipeOnce is set clears it and reads depth -1 ("never ran"); any other reads fakeDepth.
+'' Each call is counted in fakeReads after its answer is set, so a body that sees the count
+'' move knows that read is over
 
-    fakeReads++
-    depth := fakeDepth
+    if fakeWipeOnce
+        fakeWipeOnce := 0
+        depth := -1
+    else
+        depth := fakeDepth
     nLongs := FAKE_LONGS
     bEndMarkIntact := fakeEnd
     bGuardIntact := fakeGuard
+    fakeReads++
 
 PRI runSuiteBody()
 ' Runs on cog 1. The done flag is set here so an early return still reaches it.
@@ -228,10 +245,12 @@ PRI parkHelper()
     repeat
         waitatn()
 
-PRI runTests() | quietFrom
+PRI runTests() | quietFrom, readsFrom, syncFrom
 ' The cases, in the order the .expect files number them.
 '
 ' @local quietFrom - LATE_WIPE_QUIET: fakeReads when the stand-in is wiped
+' @local readsFrom - LATE_WIPE: fakeReads when the body starts waiting for a read to end
+' @local syncFrom - LATE_WIPE: when that wait started
 
     utils.startTest(@"the probe body runs")
     utils.recordPass()
@@ -244,9 +263,16 @@ PRI runTests() | quietFrom
 #elseifdef LATE_WIPE
     fakeDepth := 5
     waitms(400)                                         ' long enough for the observer's poll to see the worker running
-    fakeDepth := -1                                     ' wiped, well inside the 5 s between ticks
-    waitms(100)                                         ' longer than one poll period, so a poll reads it; that poll latches the wipe and the observer's loop ends
-    fakeDepth := 5                                      ' put back, as a restart would: no tick and no read after the loop can see the wipe now
+    ' Wait (200 ms at most) for a poll's read to end: the next poll's read is one poll period away.
+    readsFrom := fakeReads
+    syncFrom := getms()
+    repeat until fakeReads <> readsFrom OR getms() - syncFrom >= 200
+    fakeWipeOnce := 1                                   ' wiped for the next read only, well inside the 5 s between ticks
+    ' One and a half poll periods: the next poll's read falls inside, a read on every second poll
+    ' falls after. A working latch takes that read, ends the observer's loop and stops this cog
+    ' inside this wait, so the lines below run only if the latch missed.
+    waitms(utils.POLL_MS * 3 / 2)
+    fakeWipeOnce := 0                                   ' a wipe still unread is withdrawn, as a restart would put the state back
     waitms(100)
 #elseifdef LATE_WIPE_QUIET
     fakeGuard := 0                                      ' the byte guard reads broken: the first poll that reads it stops reading

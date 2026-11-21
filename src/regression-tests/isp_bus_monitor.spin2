@@ -38,8 +38,9 @@
 ''   Bits 2, 3, 5 and 6 are P58, P59, P61 and P62 -- the bus pins and the debug transmitter --
 ''   and are masked out of the record. The capture cog owns P56, P57 and P63 alone: it sets
 ''   them up before it waits for the trigger and returns them to the default when it finishes.
-''   A cog that waitDone() stops before it finishes cannot do that, so waitDone() returns the
-''   three to the default itself after the stop. It drives none of them (DIR stays low) and
+''   A cog this object stops before it finishes cannot do that, so every stop here (waitDone(),
+''   and the next arm() or launch() reclaiming a launch marked finished from outside) returns
+''   the three to the default itself after it. It drives none of them (DIR stays low) and
 ''   touches no bus pin.
 ''
 ''   Landed-pad layout (window P48..P55) is selected by a build that exports MON_LANDED_PADS.
@@ -320,7 +321,8 @@ CON ' ---- Streamer capture configuration ----
     LOCK_HELD      = $8000_0000                 ' LOCKCHK bit 31: held
     LOCK_OWNER     = $F                         ' LOCKCHK bits 3:0: the holder's cog id
     LOCK_LAST      = 15                         ' the highest lock number (p2kbArchLocks: 0-15)
-    LAUNCH_WAIT_MS = 100                        ' launch() waits this long for the new cog to take the lock,
+    LAUNCH_WAIT_MS = 100                        ' launch() waits this long for the new cog to take the lock
+                                                ' (and as long again while another cog holds it),
                                                 ' and a finished cog this long to end itself
 
     CAP_XFRQ       = $8000_0000                 ' 1 sample per sysclk (p2kbArchNcoTiming)
@@ -575,6 +577,8 @@ DAT ' ---- launch record ----
     msgNoLock      BYTE "  *** CAPTURE REFUSED: no hardware lock is free, and a launch is not started without one. Nothing was captured. ***", 0
     msgNoReportMs  BYTE "  *** CAPTURE REFUSED: the capture cog did not take its launch lock within", 0
     msgNoReportEnd BYTE " ms. It is not stopped, since nothing proves what runs there. Nothing was captured. ***", 0
+    msgLateStopped BYTE "  *** CAPTURE REFUSED: the capture cog was not seen holding its launch lock within", 0
+    msgLateStoppedEnd BYTE " ms, and is no longer running. Its lanes were returned to the default. Nothing was captured. ***", 0
 #ifndef BUS_RECORDER
     ' Padding, and nothing else. The one-shot build is smaller than the recorder that replaces
     ' it in a BUS_RECORDER build; this makes up the difference so both builds of this object
@@ -633,8 +637,9 @@ PUB arm(pBuf, nSamples, pEvents, pCtl) : ok
 
 
 PUB launch(pBuf, nSamples, pEvents, pCtl) : ok | deadline
-'' Start captureEntry(), and through it captureCog(), on CAPTURE_COG, and only if that cog is free. The one launch site, so the
-'' id, the guard and the stack fill cannot differ between callers.
+'' Start captureEntry(), and through it captureCog(), on CAPTURE_COG, and only if that cog is
+'' free. The one launch site, so the id, the guard and the stack fill cannot differ between
+'' callers.
 ''
 '' COGCHK comes first because COGSPIN on a fixed id is not a request: COGSPIN(n, ...) with n in
 '' 0..7 starts cog n and STOPS it first if it is running (p2kbSpin2Cogspin), and COGCHK(n) reads
@@ -653,14 +658,24 @@ PUB launch(pBuf, nSamples, pEvents, pCtl) : ok | deadline
 '' Each launch allocates a lock (LOCK_HELD above) whose number the new cog is given as a
 '' parameter, its own copy, and takes before it touches any pin (captureEntry()). launch()
 '' returns TRUE only once it has: the cog set CTL_DONE, or LOCKCHK reads the lock held by
-'' CAPTURE_COG. Without that within LAUNCH_WAIT_MS, launch() decides under the lock rather than
-'' by a read: it takes the lock itself (LOCKTRY). A take that succeeds proves the cog does not
-'' hold it, and while launch() holds it the cog cannot take it; the launch is then given up
-'' (capLiveLock -1, then LOCKRET), refused with a line, and the cog left as it is, since nothing
-'' proves what runs there. A cog of this launch that reaches its lock after that finds the
-'' launch given up, or the lock unallocated, and returns without touching a pin. A take that
-'' fails means the lock is held, and the loop's own test then names the holder. The lock is
-'' returned (LOCKRET) whenever the launch is reclaimed or dropped.
+'' CAPTURE_COG. Without that within LAUNCH_WAIT_MS, launch() tries to take the lock itself
+'' (LOCKTRY), on each pass of its wait. A take that succeeds proves the cog does not hold it, and
+'' while launch() holds it the cog cannot take it; the launch is then given up (capLiveLock -1,
+'' then LOCKRET), refused with a line, and the cog left as it is, since nothing proves what runs
+'' there. A cog of this launch that reaches its lock after that finds the launch given up, or the
+'' lock unallocated, and returns without touching a pin. A take that fails means the lock is
+'' held, and the loop's own test then names the holder on the next pass. A lock held for a
+'' further LAUNCH_WAIT_MS by a cog that is not CAPTURE_COG (only a program running LOCKTRY on a
+'' number it did not allocate can hold it) is the one case decided by a read: LOCKCHK, read once
+'' more, does not name CAPTURE_COG, and the launch is given up as above. The lock is returned
+'' (LOCKRET) whenever the launch is reclaimed or dropped.
+''
+'' One window is left open, on that read-decided path. Were the other holder to release the lock
+'' after that last read, and this launch's cog reach captureEntry() and take it before
+'' dropLaunch() withdraws capLiveLock, the LOCKRET would end that cog's hold and the cog would run
+'' on, unrecorded, on the caller's control block, after launch() had answered FALSE; the next
+'' launch is then refused by COGCHK. It needs another program holding this launch's lock number
+'' and a cog that takes more than twice LAUNCH_WAIT_MS to reach its lock.
 ''
 '' The caller's control block must already be cleared (arm() does it; the reducer self-test sets
 '' CTL_REDUCE after clearing).
@@ -703,9 +718,10 @@ PUB launch(pBuf, nSamples, pEvents, pCtl) : ok | deadline
                     quit
                 dropLateLaunch()
                 return FALSE
-            ifnot ownCogRunning() OR long[pCtl][CTL_DONE] <> 0
-                dropLateLaunch()                '  not CAPTURE_COG's hold, nor finished: LOCKRET ends any hold
-                return FALSE
+            elseif GETMS() - deadline > LAUNCH_WAIT_MS
+                ifnot ownCogRunning() OR long[pCtl][CTL_DONE] <> 0
+                    dropLateLaunch()            '  every take failed, no test named CAPTURE_COG: decided by a read
+                    return FALSE
     ok := TRUE
 
 
@@ -738,17 +754,23 @@ PUB waitDone(msLimit) : ok | deadline
 '' layout), which it would have returned to the default as its last act, are returned here.
 ''
 '' Only a cog that holds the launch's lock is stopped (ownCogRunning()). A cog that set CTL_DONE
-'' ends itself, so it is left to do so (stopFinished()). A cog that has stopped without setting
+'' ends itself, so it is left to do so, and is stopped, its lanes returned, only if it still
+'' holds the lock after LAUNCH_WAIT_MS (stopFinished()). A cog that has stopped without setting
 '' CTL_DONE was stopped from outside before its own WRPIN #0, so its lanes are returned here
 '' too. A cog running on that id without the lock is another program's: it and its pins are
 '' left alone, with a line when the launch had not set CTL_DONE and silently when it had. In
 '' each case the launch is reclaimed and its lock returned.
 ''
-'' One window is left open, on the path where the limit passed with the cog unfinished and still
-'' holding the lock: CTL_DONE is read again after the lock, and the COGSTOP follows that read by
-'' a few bytecodes. Were the cog to finish and end itself inside those few bytecodes, and a
-'' program be started on its id inside them too, the COGSTOP would stop that program. Nothing
-'' here closes it; a stop by id cannot be made conditional on the lock.
+'' Two COGSTOPs leave the same window open. One is here, on the path where the limit passed with
+'' the cog unfinished and still holding the lock: CTL_DONE is read again after the lock, and the
+'' COGSTOP follows that read by a few bytecodes. The other is stopFinished()'s, reached from here
+'' and from the next arm() or launch() (outstandingRefused()): its COGSTOP follows its last
+'' ownCogRunning() read by a few bytecodes, and the cog it stops, whose block was marked finished
+'' from outside, is still running its capture and can finish it at any moment. Were the cog to
+'' end itself inside those few bytecodes, and a program be started on its id inside them too, the
+'' COGSTOP would stop that program, and the releaseLanes() after it would reset that program's
+'' configuration of P56, P57 and P63. Nothing here closes it; a stop by id cannot be made
+'' conditional on the lock.
 ''
 '' @param msLimit - longest wait, in milliseconds
 '' @returns ok - TRUE if the cog set CTL_DONE inside msLimit; FALSE when it did not, and at once,
@@ -876,10 +898,11 @@ PRI outstandingRefused() : bRefused
 ' has not set CTL_DONE and still holds the launch's lock is still capturing: the new one is
 ' refused with a line, and the launch is kept, so waitDone() can still stop its cog and return
 ' its lanes. Every other launch is dropped, and the caller goes on as from no launch:
-'   - its cog set CTL_DONE: it has finished and returned its lanes itself. A cog still holding
-'     the lock is between that and its own stop, and is left to end itself (stopFinished()), so
-'     the cog id is free. Whatever runs on the id after that is left alone, with no line, and
-'     launch()'s COGCHK then refuses;
+'   - its cog set CTL_DONE: it has finished and returned its lanes itself, or its block was
+'     marked from outside. A cog still holding the lock is given LAUNCH_WAIT_MS to end itself,
+'     and is stopped, its lanes returned, if it still holds the lock after that
+'     (stopFinished()), so the cog id is free. Whatever runs on the id after that is left alone,
+'     with no line, and launch()'s COGCHK then refuses;
 '   - its cog has not set CTL_DONE and has stopped: it was stopped from outside before its own
 '     WRPIN #0, and its lanes are returned here;
 '   - its cog has not set CTL_DONE and a cog runs on its id without the lock: the launch's cog
@@ -905,17 +928,21 @@ PRI outstandingRefused() : bRefused
 
 
 PRI ownCogRunning() : bOwn
-' TRUE while the cog of the launch not yet reclaimed holds that launch's lock. Only the cog
-' this object started for the launch takes the lock, and a cog's hold ends when it stops
-' (LOCK_HELD above), so a hold by the launch's cog id proves the cog running there is still
-' that launch's.
+' TRUE while the cog of the launch not yet reclaimed holds that launch's lock. Under
+' CAPTURE_COG's id only the cog this object started for the launch holds it: launch() takes it
+' only on a caller's cog, inside its timeout test; and a capture cog of a launch already given up,
+' which may take that launch's number after it was allocated again elsewhere, lets it go within
+' a few bytecodes (captureEntry()) and can run only while no later launch stands, since a launch
+' needs CAPTURE_COG stopped. A cog's hold ends when it stops (LOCK_HELD above), so a hold by the
+' launch's cog id proves the cog running there is still that launch's.
 '
-' LOCKCHK reads the lock's state without changing it (p2kbSpin2Lockchk). The instruction P2KB
-' documents for reading a lock's owner, LOCKREL with WC, does release a lock the executing cog
-' holds (p2kbArchLocks, report_owner), and P2KB does not say which of the two Spin2's LOCKCHK
-' is. So this is called only on a cog that does not hold the lock: a caller's cog, which holds
-' it only inside launch()'s timeout test, where this is not called. On such a cog both readings
-' of LOCKCHK only read.
+' Spin2's LOCKCHK(lock) is not a pure read. The interpreter runs it as `lockrel x wc` (the
+' lockchk_ entry of Spin2_interpreter.spin2), and LOCKREL releases a lock its caller holds; from
+' any other cog it only reads the state and the owner (DOCs/Reference/P2-LOCK-SEMANTICS.md,
+' rule 5). Called from the cog that holds the lock, it would release that hold. So this is never
+' called on a cog that holds the lock: a caller's cog holds it only inside launch()'s timeout
+' test, on the branch where its LOCKTRY succeeded, where this is not called, and the capture cog
+' never calls it.
 '
 ' @returns bOwn - TRUE when the launch's own cog is running
 
@@ -929,8 +956,11 @@ PRI stopFinished() | deadline
 ' and then ends itself, so a COGSTOP here could land after it had ended and a program had been
 ' started on its id since. It is therefore given LAUNCH_WAIT_MS to end on its own, which takes it
 ' microseconds, and is stopped only if it still holds the lock after that. A cog that does is not
-' between its CTL_DONE and its end (its block was marked from outside), so the COGSTOP, a few
-' bytecodes after the last read, does not race an end the cog has already begun.
+' between its CTL_DONE and its end: its block was marked from outside, and it is still running
+' its capture, before its own WRPIN #0, so its lanes are returned after the stop. The COGSTOP, a
+' few bytecodes after the last read, does not race an end the cog had begun by that read; such a
+' cog can still finish its capture and end itself after it, which is the window waitDone()
+' describes.
 '
 ' @local deadline - GETMS() at the end of the wait
 
@@ -938,13 +968,17 @@ PRI stopFinished() | deadline
     repeat while ownCogRunning()
         if GETMS() - deadline > 0
             cogstop(capCog - 1)
+            releaseLanes()                      '  stopped before its own WRPIN #0
             quit
 
 
 PRI dropLateLaunch() | bStopped
-' launch()'s refusal of a cog that did not take its lock within LAUNCH_WAIT_MS: forget the launch,
-' return its lock, and say so. The cog is left as it is. One that has stopped since took its lock
-' and was stopped from outside, perhaps after it had set its lanes up, so its lanes are returned.
+' launch()'s refusal of a cog not seen holding its lock within LAUNCH_WAIT_MS: forget the launch,
+' return its lock, and say so. A cog still running is left as it is, since nothing proves what
+' runs there. One found stopped may have taken its lock and been stopped from outside, perhaps
+' after it set its lanes up, so its lanes are returned; one that never took it (captureEntry()
+' returned, or it was stopped before its LOCKTRY) touched no pin, and the return costs nothing.
+' The line printed says which of the two was found.
 '
 ' @local bStopped - nothing runs on CAPTURE_COG
 
@@ -952,7 +986,9 @@ PRI dropLateLaunch() | bStopped
     dropLaunch()
     if bStopped
         releaseLanes()
-    debug(zstr_(@msgNoReportMs), " ", udec_(LAUNCH_WAIT_MS), zstr_(@msgNoReportEnd))
+        debug(zstr_(@msgLateStopped), " ", udec_(LAUNCH_WAIT_MS), zstr_(@msgLateStoppedEnd))
+    else
+        debug(zstr_(@msgNoReportMs), " ", udec_(LAUNCH_WAIT_MS), zstr_(@msgNoReportEnd))
 
 
 PRI dropLaunch()
@@ -983,7 +1019,7 @@ PRI releaseLanes()
 
 PRI fillCapStack() | idx
 ' Lay the sentinel down before the cog is launched, so the watermark has a baseline. Runs before
-' every COGSPIN of captureCog.
+' every COGSPIN of captureEntry().
 
     repeat idx from 0 to CAP_STACK_LONGS - 1
         capStack[idx] := CAP_STACK_FILL

@@ -940,10 +940,13 @@ it works whatever the pipeline depth. Then:
   fail, tolerated"): the data is trustworthy, and only the stop handshake was garbled. No
   status command is sent after it, because a command sent while the card may still be sending
   data can disturb the transfer (Physical Layer §7.2.8). The garbled stop reply is recorded
-  (`getLastReplyFault()`, `RF_READ_STOP`).
-- If sectors were missing, the call returns the count that did validate (path 3), and the
-  card's state is in doubt: the call failed, so the state is unknown and the next call runs
-  the recovery ladder first.
+  (`getLastReplyFault()`, `RF_READ_STOP`), and so is the status check the read skipped
+  (`lastStatusUnverified()` reports `SU_READ_SECTORS`, on any card).
+- If sectors were missing, the call fails, `lastRawSectorCount()` names the sectors that did
+  validate, and the card's state is in doubt: the state is unknown and the next call runs the
+  recovery ladder first. The failure keeps the cause that cut the stream short -- a data CRC
+  mismatch (path 7, `E_CRC_ERROR`) or a data token that did not come (path 2) -- and only a
+  short stream with no cause of its own is reported as the stop's (path 3, `E_IO_ERROR`).
 
 The tolerance code is unreachable on a card that answers CMD12 cleanly.
 
@@ -1758,7 +1761,7 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `attributes() : attr` | Attributes from that entry |
 | `setDate(y,m,d,h,mi,s)` | Set the clock new and changed files are stamped with, for this driver session (a queued command, exact however long it waits) |
 | `cardWarnings() : flags` | `CW_*` bitmask -- what this card cannot do properly |
-| `lastStatusUnverified() : sites` | `SU_*` bitmask -- which transfer kinds last ended without the card's status being checked (only on a card with `CW_CMD13_UNRELIABLE`) |
+| `lastStatusUnverified() : sites` | `SU_*` bitmask -- which transfer kinds last ended without the card's status being checked (on a card with `CW_CMD13_UNRELIABLE`; and, on any card, `SU_READ_SECTORS` after a multi-block read that stood on a CMD12 stop the card did not confirm) |
 | `cardCapabilities() : flags` | `CC_*` bitmask -- what this card was proved to do |
 | `setCommandCRCChecking(enabled) : status` | CMD59. Turn the card's own CRC checking on or off -- of our command frames **and of our write data**. **Default on** for a card that proves it enforces (`CC_CRC_SUPPORTED` without `CW_NO_CMD_CRC`/`CW_NO_DATA_CRC`), off for every other card |
 | `commandCRCChecking() : bool` | Whether CMD59(1) is in force right now |

@@ -48,11 +48,17 @@
 ''                    largest latPoints * t, with claimed - 1 - latPoints * t below t.
 ''
 '' THE LOOKS, in this order:
-''   1. each probe is read back at once and compared byte for byte (the first read-back);
-''   2. CHUNKS of other sectors, 4 MiB in all, spread over the card and each inside a gap of the
-''      lattice, are written and read back, so a card that held the first read-back in a cache
-''      has to commit or lose the points;
-''   3. each probe is read back again (the second read-back, the one judged and printed per probe);
+''   1. each probe is read back, after the probe and lattice writes, and compared byte for byte
+''      (the first read-back);
+''   2. GAP_CHUNKS runs of other sectors, 4 MiB in all less any run that would pass the card's end,
+''      spread over the card and each inside a cell of the lattice, are written and read back, so a
+''      card that held the first read-back in a cache has to commit or lose the points (on a claim
+''      with fewer lattice points than runs, the runs that share a cell each start GAP_CHUNK
+''      sectors after the one before, so they stay distinct unless one is moved off a probe onto
+''      the next);
+''   3. each probe is read back again (the second read-back, printed per probe); a probe is held
+''      only when its write succeeded and it matched at both read-backs, so a failed or wrong
+''      first read-back is a point that failed;
 ''   4. for each probe and for each power-of-two size from 2^ALIAS_MIN_K below the claimed capacity,
 ''      the sector the probe would land on if the card wrapped at that size is read and examined;
 ''   5. every lattice point is read back and examined;
@@ -137,13 +143,17 @@
 ''                 read-back; a code of 999 is an access not attempted (error cap); first is the match at the
 ''                 first read-back
 ''   CAP-READBACK: first_held=<n> second_held=<n> lost_between=<n> gap_sectors=<n> gap_mismatch_sectors=<n> gap_errors=<n> gap_skipped=<n>
+''                 first_held and second_held are the probes whose write succeeded that matched at
+''                 that read-back; lost_between those that matched at the first and not the second
 ''   CAP-ALIAS: lba=<n> carries_pattern_of=<lba>   a sector holding another point's pattern; up to
 ''                 ALIAS_MAX_LINES lines, the count is in CAP-SUMMARY
 ''   CAP-LATTICE: stride=<t> lattice=<points> held=<n> aliases=<n>   aliases are distinct lattice sectors
 ''   CAP-SUMMARY: written=<n> read=<n> held=<n> aliases=<n> alias_reads=<n> alias_reads_expected=<n> alias_read_errors=<n>
-''                 probes only, except aliases (distinct sectors, lattice and others)
-''   CAP-ERRORS: write=<n> read=<n> lattice=<n> alias=<n> unwritten_matches=<n> prefill=<n> gap=<n> limit=<n>   failed accesses by phase
-''                 (the witness block's are on CAP-WITNESS)
+''                 probes only, except aliases (distinct sectors, lattice and others); held is the
+''                 probes held at both read-backs
+''   CAP-ERRORS: write=<n> first_read=<n> read=<n> lattice=<n> alias=<n> unwritten_matches=<n> prefill=<n> gap=<n> limit=<n>
+''                 failed accesses by phase: first_read the first read-back, read the second (the
+''                 witness block's are on CAP-WITNESS)
 ''   CAP-WITNESS: sectors=<t> written=<n> read=<n> held=<n> mismatched=<n> left_over=<n> aliases=<n> write_errors=<n> read_errors=<n>
 ''                 the witness block: sectors written by a run that returned SUCCESS, sectors read
 ''                 back, held, not their pattern, their pattern after a refused write, distinct
@@ -151,9 +161,11 @@
 ''   CAPACITY: claimed=<sectors> verified-to=<lba or -1> first_fail_lba=<lba or -1> held=<n> of <total> wrap=<yes|no|unknown>
 ''             proof=<every-modular-wrap|lattice-t|pow2-only> stopped=<none|error-limit>
 ''                 held counts witness sectors, probes and lattice points
-''   CAP-SELFCHECK: written=<n> zero_status=<n> known_answer=<pass|fail|skipped> lba=<n>
+''   CAP-SELFCHECK: written=<n> known_answer=<pass|fail|skipped> lba=<n>
 ''   CAP-CLOSED: stop=<code>
 ''   instrument ok | instrument BROKEN: <reason>
+''   CAP-TRUNCATED: a machine line hit the cap and the line above it is incomplete
+''                 printed once, after the verdict, when any line reached the buffer cap
 ''
 '' THE SELF-CHECK judges the instrument and never the card: the system clock is the one this
 '' program asks for; the probe patterns are all different and the complement differs from the
@@ -207,7 +219,12 @@ CON
     GAP_CHUNK       = 64
     GAP_CHUNKS      = 128
     GAP_BYTES       = GAP_CHUNK * 512
-    GAP_OFFSET      = 1_000                                     ' a run starts this far into a lattice cell
+    ' A run starts this far into a lattice cell, and GAP_CHUNK further per earlier run in the same
+    ' cell. Runs share a cell only on a claim with fewer than GAP_CHUNKS lattice points; MIN_CLAIMED
+    ' gives at least 31, so at most five share one, and with GAP_SHIFT_TRIES moves off a probe a run
+    ' ends before sector 1_000 + 4 * 64 + 8 * 64 + 64 = 1_832 of the cell, inside the 2_048 of the
+    ' smallest stride.
+    GAP_OFFSET      = 1_000
     GAP_SHIFT_TRIES = 8
 
     ' The witness block, sectors [0, stride), moved in runs of GAP_CHUNK sectors through gapBuf. A
@@ -272,11 +289,12 @@ DAT
     gapBuf        BYTE    0[GAP_BYTES]
     sums          LONG    0[PROBES]
     planArgs      LONG    0[12]
+    errArgs       LONG    0[9]
 
     probeLba      LONG    0[PROBES]
     probeWriteSt  LONG    0[PROBES]                             ' the write's status, NOT_ATTEMPTED when the error cap stopped the phase
     probeHeld1    LONG    0[PROBES]                             ' 1 when the first read-back matched
-    probeHeld     LONG    0[PROBES]                             ' 1 when the second read-back matched and its write succeeded
+    probeHeld     LONG    0[PROBES]                             ' 1 when its write succeeded and both read-backs matched
     probeAliased  LONG    0[PROBES]                             ' 1 when its pattern was found at another address
 
     ' One bit per lattice point.
@@ -310,8 +328,9 @@ DAT
 
     nWritten      LONG    0                                     ' probes whose write returned SUCCESS
     nReadOk       LONG    0                                     ' probes whose second read returned SUCCESS
-    nHeld         LONG    0
-    nHeld1        LONG    0
+    nHeld         LONG    0                                     ' probes held: written, and matched at both read-backs
+    nHeld1        LONG    0                                     ' written probes that matched at the first read-back
+    nHeld2        LONG    0                                     ' written probes that matched at the second read-back
     nLeftover     LONG    0                                     ' read matched its pattern although its write did not succeed
     nLatWritten   LONG    0
     nLatHeld      LONG    0
@@ -736,8 +755,9 @@ PRI writeLattice() | idx, lba, status
 
 
 PRI readProbesFirst() | idx, status, misCount, firstOff
-' The first read-back, straight after the writes: only whether each probe matched is kept. The
-' phase stops reading after ERR_LIMIT failed reads.
+' The first read-back, after the probe and lattice writes and before the gap traffic: whether
+' each written probe matched is kept, and a probe that did not (a failed read, a wrong sector, or
+' one the error cap skipped) is never held. The phase stops reading after ERR_LIMIT failed reads.
 
     repeat idx from 0 to PROBES - 1
         probeHeld1[idx] := 0
@@ -755,16 +775,17 @@ PRI readProbesFirst() | idx, status, misCount, firstOff
                     errLimitHit := TRUE
 
 
-PRI readProbes() | idx, writeStatus, readStatus, misCount, firstOff, ownerLba, bHeld
-' The second read-back, after the traffic in the gaps. A probe is held when its write succeeded, its
-' read returned and every byte matched; a sector that holds another point's pattern is noted as a
-' wrap whatever else it shows. The phase stops reading after ERR_LIMIT failed reads.
+PRI readProbes() | idx, writeStatus, readStatus, misCount, firstOff, ownerLba, bMatch
+' The second read-back, after the traffic in the gaps. A probe matches here when its write
+' succeeded, its read returned and every byte matched, and it is held when it also matched at the
+' first read-back; a sector that holds another point's pattern is noted as a wrap whatever else it
+' shows. The phase stops reading after ERR_LIMIT failed reads.
 
     repeat idx from 0 to PROBES - 1
         writeStatus := probeWriteSt[idx]
         probeHeld[idx] := 0
         readStatus := NOT_ATTEMPTED
-        bHeld := 0
+        bMatch := 0
         if readErrs < ERR_LIMIT
             bytefill(@rbuf, 0, 512)
             readStatus := sd.readSectorRaw(probeLba[idx], @rbuf)
@@ -773,9 +794,11 @@ PRI readProbes() | idx, writeStatus, readStatus, misCount, firstOff, ownerLba, b
                 misCount, firstOff := pat.diff(@rbuf, probeLba[idx])
                 if misCount == 0
                     if writeStatus == 0
-                        bHeld := 1
-                        nHeld++
-                        probeHeld[idx] := 1
+                        bMatch := 1
+                        nHeld2++
+                        if probeHeld1[idx] == 1
+                            nHeld++
+                            probeHeld[idx] := 1
                     else
                         nLeftover++
                 else
@@ -789,7 +812,7 @@ PRI readProbes() | idx, writeStatus, readStatus, misCount, firstOff, ownerLba, b
         if idx == PROBES - 1
             lastProbeReadSt := readStatus
         fmt.sFormatStr6(@keyBuf, KEYBUF_LEN, @"CAP-PROBE: idx=%d lba=%d write=%d read=%d match=%d first=%d", ...
-            idx, probeLba[idx], writeStatus, readStatus, bHeld, probeHeld1[idx])
+            idx, probeLba[idx], writeStatus, readStatus, bMatch, probeHeld1[idx])
         lines.row()
         if (idx + 1) // PROGRESS_EVERY == 0
             emitProgress(@"read", idx + 1, PROBES)
@@ -805,16 +828,24 @@ PRI probeInRange(first, count) : bHit | scan
             quit
 
 
-PRI gapTraffic(claimed) | chunkNo, cell, base, tries, kdx, status, misCount, firstOff, got
+PRI gapTraffic(claimed) | chunkNo, cell, prevCell, slot, base, tries, kdx, status, misCount, firstOff, got
 ' GAP_CHUNKS runs of GAP_CHUNK sectors, spread over the lattice and each inside one of its cells (so
-' never on a lattice point), moved by CMD25 and CMD18 and compared. A run that would overlap a
-' probe is moved on, and one that would pass the card's end is skipped. The phase stops after
-' ERR_LIMIT failed commands.
+' never on a lattice point), moved by CMD25 and CMD18 and compared. Runs that share a cell (a claim
+' with fewer lattice points than runs) take the next slot of GAP_CHUNK sectors in it. A run that
+' would overlap a probe is moved on, and one that would pass the card's end is skipped. The phase
+' stops after ERR_LIMIT failed commands.
 
+    prevCell := -1
+    slot := 0
     repeat chunkNo from 0 to GAP_CHUNKS - 1
+        cell := 1 + (chunkNo * latPoints) / GAP_CHUNKS
+        if cell == prevCell
+            slot++
+        else
+            prevCell := cell
+            slot := 0
         if gapErrs < ERR_LIMIT
-            cell := 1 + (chunkNo * latPoints) / GAP_CHUNKS
-            base := cell * latStride + GAP_OFFSET
+            base := cell * latStride + GAP_OFFSET + slot * GAP_CHUNK
             tries := 0
             repeat while probeInRange(base, GAP_CHUNK) and tries < GAP_SHIFT_TRIES
                 base += GAP_CHUNK
@@ -964,7 +995,7 @@ PRI closeDown() | stStatus
         lines.setBrokenValue(@"stop() returned a failure, status", stStatus)
 
 
-PRI runCheck() | sd.cid_t cid, status, psn, claimed, idx, verifiedTo, failLba, p_wrap, p_stopped, p_proof, p_known, pointTotal, capTotal, heldTotal, zeroStatus, knownResult, estMs, bLatticeFull, bWitnessFull, bLastProbeFull, p_why
+PRI runCheck() | sd.cid_t cid, status, psn, claimed, verifiedTo, failLba, p_wrap, p_stopped, p_proof, p_known, pointTotal, capTotal, heldTotal, knownResult, estMs, bLatticeFull, bWitnessFull, bLastProbeFull, p_why
 
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     if status < 0
@@ -1065,15 +1096,23 @@ PRI runCheck() | sd.cid_t cid, status, psn, claimed, idx, verifiedTo, failLba, p
     capTotal := pointTotal + latStride
     heldTotal := nHeld + nLatHeld + nWitHeld
     fmt.sFormatStr7(@keyBuf, KEYBUF_LEN, @"CAP-READBACK: first_held=%d second_held=%d lost_between=%d gap_sectors=%d gap_mismatch_sectors=%d gap_errors=%d gap_skipped=%d", ...
-        nHeld1, nHeld, lostBetween(), gapWritten, gapMismatch, gapErrs, gapSkipped)
+        nHeld1, nHeld2, lostBetween(), gapWritten, gapMismatch, gapErrs, gapSkipped)
     lines.row()
     fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"CAP-LATTICE: stride=%d lattice=%d held=%d aliases=%d", latStride, latPoints, nLatHeld, aliasLatDistinct)
     lines.row()
     fmt.sFormatStr7(@keyBuf, KEYBUF_LEN, @"CAP-SUMMARY: written=%d read=%d held=%d aliases=%d alias_reads=%d alias_reads_expected=%d alias_read_errors=%d", ...
         nWritten, nReadOk, nHeld, aliasDistinct, aliasReads, aliasPlanned, aliasReadErrs)
     lines.row()
-    fmt.sFormatStr8(@keyBuf, KEYBUF_LEN, @"CAP-ERRORS: write=%d read=%d lattice=%d alias=%d unwritten_matches=%d prefill=%d gap=%d limit=%d", ...
-        writeErrs, readErrs, latWriteErrs + latReadErrs, aliasReadErrs, nLeftover + nLatLeftover, preWriteErrs + preReadErrs, gapErrs, ERR_LIMIT)
+    errArgs[0] := writeErrs
+    errArgs[1] := read1Errs
+    errArgs[2] := readErrs
+    errArgs[3] := latWriteErrs + latReadErrs
+    errArgs[4] := aliasReadErrs
+    errArgs[5] := nLeftover + nLatLeftover
+    errArgs[6] := preWriteErrs + preReadErrs
+    errArgs[7] := gapErrs
+    errArgs[8] := ERR_LIMIT
+    fmt.sFormat(@keyBuf, KEYBUF_LEN, @"CAP-ERRORS: write=%d first_read=%d read=%d lattice=%d alias=%d unwritten_matches=%d prefill=%d gap=%d limit=%d", @errArgs)
     lines.row()
     witArgs[0] := latStride
     witArgs[1] := nWitWritten
@@ -1115,17 +1154,13 @@ PRI runCheck() | sd.cid_t cid, status, psn, claimed, idx, verifiedTo, failLba, p
     lines.row()
 
     ' The self-check on what the run did.
-    zeroStatus := 0
-    repeat idx from 0 to PROBES - 1
-        if probeWriteSt[idx] == 0
-            zeroStatus++
     knownResult := knownAnswer()
     p_known := @"skipped"
     if knownResult == 0
         p_known := @"pass"
     elseif knownResult == 1
         p_known := @"fail"
-    fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"CAP-SELFCHECK: written=%d zero_status=%d known_answer=%s lba=%d", nWritten, zeroStatus, p_known, probeLba[0])
+    fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"CAP-SELFCHECK: written=%d known_answer=%s lba=%d", nWritten, p_known, probeLba[0])
     lines.row()
 
     if knownResult == 1

@@ -7,9 +7,12 @@
 ''               still outstanding -- and writes nothing then; its reducer self-test path reduces
 ''               a known buffer, masked to the SD lanes, to its known events; a launch whose cog
 ''               still holds its lock refuses the next and is kept, one marked finished whose cog
-''               does not end on its own has that cog stopped, one whose cog was stopped from
-''               outside is dropped, every launch returns its lock, a launch with no lock free is
-''               refused, and a cog id another program has taken is left alone
+''               does not end on its own is given LAUNCH_WAIT_MS and then has that cog stopped and
+''               its lanes returned, one whose cog was stopped from outside is dropped, every
+''               launch the probe makes returns its lock, reclaimed or dropped, a launch with no
+''               lock free is refused, and a cog id another program has taken is left alone, by
+''               waitDone() after a finished launch whose cog had ended and, in the LOST_ builds,
+''               after a launch whose cog was stopped from outside
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
@@ -17,11 +20,13 @@
 ''
 '' =================================================================================================
 ''
-'' A PROBE, NOT A SUITE, though it declares what it runs as a suite does: ten tests of sub-checks
-'' (7, 8, 3, 4, 3, 4, 7, 5, 5 and 5, 51 in all; an eleventh, of 5 or 4, in the two LOST_ builds),
-'' no single score and no card-dependent test.
+'' A PROBE, NOT A SUITE, though it declares what it runs as a suite does: eleven tests of
+'' sub-checks (8, 8, 3, 4, 3, 4, 7, 11, 5, 5 and 5, 63 in all; a twelfth, of 6 or 5, in the two
+'' LOST_ builds), no single score and no card-dependent test.
 ''   test 1  before any launch, launched(), trigger(), waitDone() (at once), stackIntact() and
-''           stackUsed() refuse, and hub $00000 is not written
+''           stackUsed() refuse, and hub $00000 is not written; the locks LOCKNEW gives then are
+''           counted and returned, the baseline tests 11 and 12 hold the pool to, and are all but
+''           the debugger's (lock 15)
 ''   test 2  a reducer self-test launch (CTL_REDUCE) reduces KNOWN_SAMPLES to the known events and
 ''           is reclaimed by waitDone(); CH_MASK is the neighbour layout's $93
 ''   test 3  after that reclaim, trigger() and waitDone() refuse, and test 2's block is not written
@@ -36,33 +41,49 @@
 ''           then answers FALSE, stops cog 7 and reclaims the launch
 ''   test 8  an armed one-shot that the probe marks finished (CTL_DONE set) while its cog still
 ''           runs and holds the lock: the next launch gives that cog the monitor's LAUNCH_WAIT_MS
-''           to end on its own, which it never does, then stops it, starts, finishes and reduces
+''           to end on its own, which it never does, then stops it, starts, finishes and reduces,
+''           and takes at least LAUNCH_WAIT_MS doing so; a second one-shot, marked the same way,
+''           has routed P56 and P57 to the bus, and waitDone() gives it the same wait (it too
+''           takes at least LAUNCH_WAIT_MS), stops it and returns those lanes to the default
 ''   test 9  an armed one-shot whose cog the probe stops from outside, without CTL_DONE, is still
 ''           recorded (launched() TRUE); the next launch drops it, starts, finishes and reduces
-''   test 10 LOCKNEW gives the probe every lock but the debugger's (lock 15), so every earlier
-''           launch, reclaimed or dropped, returned its lock; with all of them taken, a launch is
-''           refused with the no-lock line and starts nothing; the probe returns the locks after it
-''   test 11 LOST_AT_LAUNCH: an armed one-shot is stopped from outside and a parked PASM loop,
+''   test 10 a reducer launch finishes and its cog ends by itself, and a parked PASM loop, which
+''           holds no lock, is then started on cog 7: waitDone() reads the finish, answers TRUE
+''           and reclaims the launch, and stops nothing, since the cog on that id does not hold
+''           the launch's lock, so the loop runs on; the probe stops it after the test
+''   test 11 LOCKNEW gives the probe as many locks as before any launch (test 1's baseline), so
+''           every earlier launch, reclaimed or dropped, returned its lock; with all of them taken,
+''           a launch is refused with the no-lock line and starts nothing; the probe returns the
+''           locks after it
+''   test 12 LOST_AT_LAUNCH: an armed one-shot is stopped from outside and a parked PASM loop,
 ''           which holds no lock, is started on cog 7; the next arm() drops the launch with the
 ''           lost-cog line, is refused by COGCHK, and leaves the loop running
 ''           LOST_AT_WAIT: the same staging, then waitDone() prints the lost-cog line, answers
 ''           FALSE, reclaims the launch and leaves the loop running
+''           In both, LOCKNEW then gives test 1's baseline again: the dropped launch returned its
+''           lock
 '' Built as it stands, another program (a parked PASM loop) holds cog 7 before test 5, so its
 '' launch is refused (COGCHK reads the cog running) and test 5 fails on all three checks. Test 6
 '' holds because the refused launch cleared what test 4's launch had left: a launch() that
 '' refused without clearing capCog and ctlAddr would leave launched() TRUE, let trigger() write
 '' test 4's block, and let waitDone() find test 4's finish and stop cog 7. Built with -D CONTROL
-'' cog 7 stays free and no test fails. Tests 7 to 10 run the same in every build, with cog 7 free
-'' (the parked loop is stopped at the end of test 6). The LOST_ builds are the probe build with
-'' test 11 added. Each build is judged against its own .expect by tools/run_apparatus.sh.
+'' cog 7 stays free and no test fails. Tests 7 to 11 run the same in every build, with cog 7 free
+'' at their start (the parked loop is stopped at the end of test 6, and test 10's at the end of
+'' test 10). The LOST_ builds are the probe build with test 12 added. Each build is judged against
+'' its own .expect by tools/run_apparatus.sh.
 ''
 '' The reducer self-test path configures no pin (the capture cog's last act returns its three
-'' monitor pins to the default, as every capture does). The one-shots of tests 7, 8, 9 and 11
+'' monitor pins to the default, as every capture does). The one-shots of tests 7, 8, 9 and 12
 '' configure the three monitor pins (inputs, DIR low, routed from the bus pins), are never
-'' triggered, and are stopped where they wait for the trigger. waitDone() in test 7 and the launch
-'' in test 9 return the pins to the default; the stop in test 8 and the lost-cog paths of test 11
-'' leave them routed, as inputs, until the next one does or the next download. No test reads a
-'' pin, so whether the pins were returned is not checked here.
+'' triggered, and are stopped where they wait for the trigger. waitDone() in test 7, both stops in
+'' test 8 and the launch in test 9 return the pins to the default; the lost-cog paths of test 12
+'' leave them routed, as inputs, until the next one does or the next download. Only test 8 reads
+'' a pin, and only after its waitDone() stop, where no launch follows to configure them again:
+'' this cog drives P56 and P57 high and then low and reads each back, which a lane in the default
+'' mode follows and a routed lane, reading its undriven bus pin, does not, and floats them after.
+'' The same reading is taken before that stop, where it must find the lanes routed. P63 is not
+'' read: the host's serial transmitter drives it. Test 8's first stop, inside the next launch, is
+'' followed by that launch's own WRPIN #0, so no reading after it could tell the two apart.
 '' No SD card is touched and no driver is declared.
 ''
 '' =================================================================================================
@@ -82,22 +103,22 @@ CON
 
      SUITE_STACK_LONGS = 1024
 
-     BASE_CHECKS       = 7 + 8 + 3 + 4 + 3 + 4 + 7 + 5 + 5 + 5  ' tests 1 to 10
+     BASE_CHECKS       = 8 + 8 + 3 + 4 + 3 + 4 + 7 + 11 + 5 + 5 + 5  ' tests 1 to 11
 #ifdef LOST_AT_LAUNCH
-     EXPECT_TESTS      = 11
-     EXPECT_CHECKS     = BASE_CHECKS + 5
+     EXPECT_TESTS      = 12
+     EXPECT_CHECKS     = BASE_CHECKS + 6
 #elseifdef LOST_AT_WAIT
-     EXPECT_TESTS      = 11
-     EXPECT_CHECKS     = BASE_CHECKS + 4
+     EXPECT_TESTS      = 12
+     EXPECT_CHECKS     = BASE_CHECKS + 5
 #else
-     EXPECT_TESTS      = 10
+     EXPECT_TESTS      = 11
      EXPECT_CHECKS     = BASE_CHECKS
 #endif
 
      WAIT_MS           = 1_000                          ' the reducer finishes 8 samples in microseconds
-     SHORT_WAIT_MS     = 50                             ' tests 7 and 11: a limit an untriggered one-shot never meets
+     SHORT_WAIT_MS     = 50                             ' tests 7 and 12: a limit an untriggered one-shot never meets
      CTL_MARK          = $5A5A_5A5A                     ' test 7: what the refused arm()'s block holds, and must still hold
-     LOCK_COUNT        = 16                             ' the hub's locks: test 10 takes every one LOCKNEW still gives
+     LOCK_COUNT        = 16                             ' the hub's locks: tests 1, 11 and 12 take every one LOCKNEW still gives
      DEBUGGER_LOCKS    = 1                              ' a -d build's debugger allocates lock 15 before the program runs (p2kbSpin2Locknew)
      AT_ONCE_MS        = 10                             ' a refusal answers in microseconds; a wait spins WAIT_MS
      KNOWN_SAMPLES     = 8
@@ -142,18 +163,18 @@ DAT { fixtures }
                     ALIGNL
     capEvents       LONG    0[KNOWN_SAMPLES]            ' the worst case: one event per sample
     ctlA            LONG    0[mon.CTL_LONGS]            ' test 2's control block
-    ctlC            LONG    0[mon.CTL_LONGS]            ' test 4's, the second launch, left outstanding
-    ctlB            LONG    0[mon.CTL_LONGS]            ' test 5's, and the reducer launches of tests 8, 9 and 10
-    ctlD            LONG    0[mon.CTL_LONGS]            ' the untriggered one-shots of tests 7, 8, 9 and 11
-    ctlE            LONG    0[mon.CTL_LONGS]            ' the refused arm() of tests 7 and 11
-    takenLocks      LONG    0[LOCK_COUNT]               ' test 10: the locks the probe allocates before it launches
+    ctlC            LONG    0[mon.CTL_LONGS]            ' test 4's, the second launch, left outstanding, and test 10's finished launch
+    ctlB            LONG    0[mon.CTL_LONGS]            ' test 5's, and the reducer launches of tests 8, 9 and 11
+    ctlD            LONG    0[mon.CTL_LONGS]            ' the untriggered one-shots of tests 7, 8 (both), 9 and 12
+    ctlE            LONG    0[mon.CTL_LONGS]            ' the refused arm() of tests 7 and 12
+    takenLocks      LONG    0[LOCK_COUNT]               ' the locks the probe allocates: test 11's before it launches, and freeLocks()'s count
 
 PUB go() | suiteCog
 '' Probe entry point: cog 0 declares what the probe runs, launches the body on cog 1, watches it,
 '' prints the totals and END_SESSION, exactly as a suite does.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
-    utils.declareSuite(EXPECT_TESTS, EXPECT_CHECKS, 0)                 ' ten tests of sub-checks (eleven in the LOST_ builds), no card-dependent test
+    utils.declareSuite(EXPECT_TESTS, EXPECT_CHECKS, 0)                 ' eleven tests of sub-checks (twelve in the LOST_ builds), no card-dependent test
     utils.declareScores(0, 0)                                          ' no single score: every test scores its record
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
@@ -169,32 +190,39 @@ PRI runSuiteBody()
     runTests()
     suite_done := 1
 
-PRI runTests() | hub0, bTrig, bDone, bLaunched, bOutstanding, msAt, msTook, bFinished, bEnded, bSecond, nTaken, nGiven, lockNum
+PRI runTests() | hub0, bTrig, bDone, bLaunched, bOutstanding, msAt, msTook, bFinished, bEnded, bSecond, nTaken, nGiven, lockNum, bRouted, bReturned, nBase
 ' The cases, in the order the .expect files number them.
 '
 ' @local hub0 - Hub $00000 before test 1's trigger()
-' @local bTrig - trigger()'s answer; in test 10, that the loop ended on LOCKNEW's answer that no
+' @local bTrig - trigger()'s answer; in test 11, that the loop ended on LOCKNEW's answer that no
 '                lock is left
 ' @local bDone - waitDone()'s answer
 ' @local bLaunched - launch()'s or arm()'s answer
-' @local bSecond - tests 7, 8 and 9 and LOST_AT_LAUNCH's test 11: the answer of the launch or
-'                  arm() made after the first; test 10: its one launch
-' @local nTaken - test 10: the locks the probe still holds
-' @local nGiven - test 10: the locks LOCKNEW gave the probe before it refused
-' @local lockNum - test 10: LOCKNEW's answer
+' @local bSecond - tests 7, 8 and 9 and LOST_AT_LAUNCH's test 12: the answer of the launch or
+'                  arm() made after the first; test 11: its one launch
+' @local nTaken - test 11: the locks the probe still holds
+' @local nGiven - test 11: the locks LOCKNEW gave the probe before it refused
+' @local lockNum - test 11: LOCKNEW's answer
+' @local nBase - test 1: the locks LOCKNEW gave before any launch, the count tests 11 and 12 expect
 ' @local bOutstanding - launched() at the point each test reads it: after a launch or a refused
-'                       one (tests 5, 7 and 10), after a stop from outside (test 9), or before the
-'                       next arm() (LOST_AT_LAUNCH's test 11)
+'                       one (tests 5, 7 and 11), after a stop from outside (test 9), or before the
+'                       next arm() (LOST_AT_LAUNCH's test 12)
 ' @local msAt - getms() before a timed call or wait (and msTook its length)
-' @local bFinished - test 4's cog set CTL_DONE within WAIT_MS
+' @local bFinished - test 4's cog set CTL_DONE within WAIT_MS; test 10's set it and its cog had
+'                    stopped by itself before the loop was started on cog 7
 ' @local bEnded - a reading of cog 7 for the check it is named in: test 4's cog had stopped by
-'                 itself within WAIT_MS; in tests 7 and 10 cog 7 is stopped, in tests 8 and 11
-'                 it runs
+'                 itself within WAIT_MS; in tests 7 and 11 cog 7 is stopped, in tests 8, 10 and
+'                 12 it runs
+' @local bRouted - test 8: P56 and P57 did not follow this cog's drive while the second marked
+'                  one-shot waited, so they were routed to the bus
+' @local bReturned - test 8: P56 and P57 followed this cog's drive after waitDone() stopped that
+'                    one-shot, so they were back in the default mode
 
     utils.startTestGroup(@"isp_bus_monitor: no call acts without a launch outstanding")
 
-    utils.startTest(@"before any launch, launched(), trigger(), waitDone() (at once), stackIntact() and stackUsed() refuse, and hub $00000 is not written (must pass)")
-    utils.setCheckCountPerTest(7)
+    utils.startTest(@"before any launch, launched(), trigger(), waitDone() (at once), stackIntact() and stackUsed() refuse, hub $00000 is not written, and LOCKNEW gives all but the debugger's lock (must pass)")
+    utils.setCheckCountPerTest(8)
+    nBase := freeLocks()                                ' before any launch: the pool the later lock counts are held to
     hub0 := LONG[0]
     bTrig := mon.trigger()
     msAt := getms()
@@ -207,6 +235,7 @@ PRI runTests() | hub0, bTrig, bDone, bLaunched, bOutstanding, msAt, msTook, bFin
     utils.evaluateSubBool(msTook < AT_ONCE_MS, @"waitDone() before any launch answered at once, not after its wait", true)
     utils.evaluateSubBool(mon.stackIntact(), @"stackIntact() before any launch", false)
     utils.evaluateSubValue(mon.stackUsed(), @"stackUsed() before any launch", -1)
+    utils.evaluateSubValue(nBase, @"locks LOCKNEW gives before any launch: all but the debugger's", LOCK_COUNT - DEBUGGER_LOCKS)
     utils.showSubTestResults()
 
     utils.startTest(@"a reducer self-test launch reduces a known buffer to its known events and is reclaimed (must pass)")
@@ -287,18 +316,33 @@ PRI runTests() | hub0, bTrig, bDone, bLaunched, bOutstanding, msAt, msTook, bFin
     utils.evaluateSubBool(mon.launched(), @"launched() once waitDone() reclaimed the untriggered launch", false)
     utils.showSubTestResults()
 
-    utils.startTest(@"a launch marked finished whose cog still runs and holds its lock is stopped by the next launch, which starts and reduces (must pass)")
-    utils.setCheckCountPerTest(5)
+    utils.startTest(@"a launch marked finished whose cog still runs and holds its lock is stopped by the next launch, which starts and reduces, and by waitDone(), which returns its lanes (must pass)")
+    utils.setCheckCountPerTest(11)
     bLaunched := mon.arm(@capBuf, KNOWN_SAMPLES, @capEvents, @ctlD)
     ctlD[mon.CTL_DONE] := 1                             ' finished, as the block reads, while the cog still waits for its trigger
     bEnded := cogchk(mon.CAPTURE_COG) <> 0              ' here: the cog still runs after the mark
-    bSecond := reducerLaunch(@ctlB)                     ' stops that cog, then starts on the id it freed
+    msAt := getms()
+    bSecond := reducerLaunch(@ctlB)                     ' waits LAUNCH_WAIT_MS for that cog to end, stops it, then starts on the id it freed
+    msTook := getms() - msAt
     bDone := mon.waitDone(WAIT_MS)
     utils.evaluateSubBool(bLaunched, @"arm() of the one-shot marked finished", true)
     utils.evaluateSubBool(bEnded, @"cog 7 still runs after its block is marked finished", true)
     utils.evaluateSubBool(bSecond, @"launch() after a finished launch whose cog still runs", true)
+    utils.evaluateSubBool(msTook >= mon.LAUNCH_WAIT_MS, @"that launch gave the marked cog LAUNCH_WAIT_MS to end before it stopped it", true)
     utils.evaluateSubBool(bDone, @"waitDone(): that launch finished", true)
     utils.evaluateSubValue(ctlB[mon.CTL_EVENTS], @"CTL_EVENTS of the launch after the finished one", KNOWN_EVENTS)
+    bLaunched := mon.arm(@capBuf, KNOWN_SAMPLES, @capEvents, @ctlD)     ' the same staging, reclaimed by waitDone() this time
+    ctlD[mon.CTL_DONE] := 1
+    bRouted := not lanesFollowDrive()                   ' the one-shot has routed P56 and P57 to the bus
+    msAt := getms()
+    bDone := mon.waitDone(WAIT_MS)                      ' reads CTL_DONE at once, waits LAUNCH_WAIT_MS, stops the cog
+    msTook := getms() - msAt
+    bReturned := lanesFollowDrive()                     ' nothing has configured the lanes since that stop
+    utils.evaluateSubBool(bLaunched, @"arm() of a second one-shot marked finished", true)
+    utils.evaluateSubBool(bRouted, @"P56 and P57 routed to the bus while that one-shot waits", true)
+    utils.evaluateSubBool(bDone, @"waitDone() of the second launch marked finished", true)
+    utils.evaluateSubBool(msTook >= mon.LAUNCH_WAIT_MS, @"waitDone() gave that cog LAUNCH_WAIT_MS to end before it stopped it", true)
+    utils.evaluateSubBool(bReturned, @"P56 and P57 returned to the default once waitDone() stopped that cog", true)
     utils.showSubTestResults()
 
     utils.startTest(@"a launch whose cog was stopped from outside, without CTL_DONE, is dropped, and the next launch starts and reduces (must pass)")
@@ -315,6 +359,25 @@ PRI runTests() | hub0, bTrig, bDone, bLaunched, bOutstanding, msAt, msTook, bFin
     utils.evaluateSubValue(ctlB[mon.CTL_EVENTS], @"CTL_EVENTS of the launch after the stopped one", KNOWN_EVENTS)
     utils.showSubTestResults()
 
+    utils.startTest(@"waitDone() of a finished launch whose cog has ended, with another program then on cog 7, answers TRUE, reclaims the launch and leaves that program running (must pass)")
+    utils.setCheckCountPerTest(5)
+    bLaunched := reducerLaunch(@ctlC)
+    msAt := getms()
+    repeat until ctlC[mon.CTL_DONE] <> 0 OR getms() - msAt > WAIT_MS       ' read the block itself: waitDone() would reclaim the launch
+    msAt := getms()
+    repeat until cogchk(mon.CAPTURE_COG) == 0 OR getms() - msAt > WAIT_MS  ' the reducer's method returns, and its cog stops
+    bFinished := ctlC[mon.CTL_DONE] <> 0 AND cogchk(mon.CAPTURE_COG) == 0
+    coginit(mon.CAPTURE_COG, @park_entry, 0)            ' another program on the same id, holding no lock
+    bDone := mon.waitDone(WAIT_MS)
+    bEnded := cogchk(mon.CAPTURE_COG) <> 0              ' here: the other program still runs
+    utils.evaluateSubBool(bLaunched, @"launch() of the reducer whose cog then ends", true)
+    utils.evaluateSubBool(bFinished, @"that launch set CTL_DONE and its cog stopped by itself", true)
+    utils.evaluateSubBool(bDone, @"waitDone() of the finished launch, with another program on cog 7", true)
+    utils.evaluateSubBool(bEnded, @"the other program on cog 7 left running by waitDone()", true)
+    utils.evaluateSubBool(mon.launched(), @"launched() after waitDone() reclaimed the finished launch", false)
+    utils.showSubTestResults()
+    cogstop(mon.CAPTURE_COG)                            ' the probe's own loop: cog 7 is free for test 11
+
     utils.startTest(@"every earlier launch returned its lock, and with no hardware lock free, a launch is refused and starts nothing (must pass)")
     utils.setCheckCountPerTest(5)
     nTaken := 0
@@ -330,7 +393,7 @@ PRI runTests() | hub0, bTrig, bDone, bLaunched, bOutstanding, msAt, msTook, bFin
     bEnded := cogchk(mon.CAPTURE_COG) == 0
     repeat while nTaken > 0                             ' every lock taken here goes back to the pool
         lockret(takenLocks[--nTaken])
-    utils.evaluateSubValue(nGiven, @"locks LOCKNEW gave the probe: all but the debugger's, so no earlier launch kept one", LOCK_COUNT - DEBUGGER_LOCKS)
+    utils.evaluateSubValue(nGiven, @"locks LOCKNEW gave the probe: as many as before any launch, so no earlier launch kept one", nBase)
     utils.evaluateSubBool(bTrig, @"LOCKNEW gives no lock once the probe has taken them", true)
     utils.evaluateSubBool(bSecond, @"launch() with no lock free", false)
     utils.evaluateSubBool(bOutstanding, @"launched() after the refusal for want of a lock", false)
@@ -339,7 +402,7 @@ PRI runTests() | hub0, bTrig, bDone, bLaunched, bOutstanding, msAt, msTook, bFin
 
 #ifdef LOST_AT_LAUNCH
     utils.startTest(@"a launch whose cog id another program now holds, without the lock, is dropped by the next arm(), which COGCHK refuses, and that program runs on (must pass)")
-    utils.setCheckCountPerTest(5)
+    utils.setCheckCountPerTest(6)
     bLaunched := mon.arm(@capBuf, KNOWN_SAMPLES, @capEvents, @ctlD)
     cogstop(mon.CAPTURE_COG)                            ' stopped from outside: its lock's hold ends with it
     coginit(mon.CAPTURE_COG, @park_entry, 0)            ' another program on the same id, holding no lock
@@ -351,12 +414,13 @@ PRI runTests() | hub0, bTrig, bDone, bLaunched, bOutstanding, msAt, msTook, bFin
     utils.evaluateSubBool(bSecond, @"arm() with another program on cog 7", false)
     utils.evaluateSubBool(mon.launched(), @"launched() after the lost launch is dropped", false)
     utils.evaluateSubBool(bEnded, @"the other program on cog 7 left running", true)
+    utils.evaluateSubValue(freeLocks(), @"locks LOCKNEW gives after the lost launch is dropped: as many as before any launch", nBase)
     utils.showSubTestResults()
     cogstop(mon.CAPTURE_COG)                            ' the probe's own loop: every cog the run started has ended by the totals
 #endif
 #ifdef LOST_AT_WAIT
     utils.startTest(@"waitDone() of a launch whose cog id another program now holds, without the lock, answers FALSE, reclaims the launch and leaves that program running (must pass)")
-    utils.setCheckCountPerTest(4)
+    utils.setCheckCountPerTest(5)
     bLaunched := mon.arm(@capBuf, KNOWN_SAMPLES, @capEvents, @ctlD)
     cogstop(mon.CAPTURE_COG)                            ' stopped from outside: its lock's hold ends with it
     coginit(mon.CAPTURE_COG, @park_entry, 0)            ' another program on the same id, holding no lock
@@ -366,6 +430,7 @@ PRI runTests() | hub0, bTrig, bDone, bLaunched, bOutstanding, msAt, msTook, bFin
     utils.evaluateSubBool(bDone, @"waitDone() with another program on cog 7", false)
     utils.evaluateSubBool(bEnded, @"the other program on cog 7 left running by waitDone()", true)
     utils.evaluateSubBool(mon.launched(), @"launched() after waitDone() reclaimed the lost launch", false)
+    utils.evaluateSubValue(freeLocks(), @"locks LOCKNEW gives after waitDone() reclaimed the lost launch: as many as before any launch", nBase)
     utils.showSubTestResults()
     cogstop(mon.CAPTURE_COG)                            ' the probe's own loop: every cog the run started has ended by the totals
 #endif
@@ -380,6 +445,50 @@ PRI blockHolds(pCtl, value) : bSame | idx
     repeat idx from 0 to mon.CTL_LONGS - 1
         if LONG[pCtl][idx] <> value
             bSame := FALSE
+
+PRI freeLocks() : nFree | lockNum, nHeld
+' Count the locks LOCKNEW gives now, then return every one, so the pool is left as it was found.
+' Spin2's REPEAT FROM 0 TO nHeld - 1 counts down when nHeld is 0, so the return loop counts nHeld
+' down instead.
+'
+' @returns nFree - The locks LOCKNEW gave before it answered that none is left
+' @local lockNum - LOCKNEW's answer
+' @local nHeld - The locks this call still holds
+
+    nHeld := 0
+    repeat LOCK_COUNT
+        lockNum := locknew()
+        if lockNum < 0
+            quit
+        takenLocks[nHeld++] := lockNum
+    nFree := nHeld
+    repeat while nHeld > 0
+        lockret(takenLocks[--nHeld])
+
+PRI lanesFollowDrive() : bOwn
+' Drive the MOSI and MISO monitor lanes (P56, P57) high and then low from this cog, and read each
+' back. A lane in the default mode reads its own pin, so it reads what this cog drives. A lane
+' routed to its bus pin reads that pin (P59, P58), which nothing drives in this probe, so it reads
+' one level both times. Each lane is floated after, its OUT left low. P56 and P57 are inputs of
+' the Edge module's LED buffer, which never drives them. P63 is not driven: the host's serial
+' transmitter drives it.
+'
+' @returns bOwn - TRUE when both lanes read high driven high and low driven low
+
+    bOwn := laneFollows(mon.MON_MOSI_PIN) AND laneFollows(mon.MON_MISO_PIN)
+
+PRI laneFollows(pin) : bOwn | rdHigh, rdLow
+' @param pin - A monitor lane this cog may drive
+' @returns bOwn - TRUE when the pin read 1 while driven high and 0 while driven low
+' @local rdHigh - The pin's read while driven high
+' @local rdLow - The pin's read while driven low
+
+    pinhigh(pin)
+    rdHigh := pinread(pin)
+    pinlow(pin)
+    rdLow := pinread(pin)
+    pinfloat(pin)
+    bOwn := rdHigh == 1 AND rdLow == 0
 
 PRI reducerLaunch(pCtl) : bOk
 ' Launch the reducer self-test on the known buffer, as the bus-capture vehicle does: a cleared

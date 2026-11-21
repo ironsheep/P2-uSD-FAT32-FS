@@ -45,18 +45,26 @@
 '' when it was found with its lead and structure signatures (no reader takes the counts of one
 '' without them, so that one goes back as found): its free count is a count of FAT1's free cells,
 '' read raw through the oracle over every cluster of the volume, and its next-free hint is
-'' $FFFFFFFF, no hint (fatgen103 allows both). When that count cannot be made, both counts go
-'' back as $FFFFFFFF, unknown, which is right whatever the FAT holds. Whenever the FSInfo sector
-'' is to hold counts other than its last record's, that record is printed again with them first,
-'' so a RESTORED line always closes the record the sector holds. The final-unmount test prints
-'' the FSInfo record again before it writes that sector, and the records of both FATs' first
-'' sectors and the FSInfo sector again after its session, with the bytes the restores put there
-'' from then on (below, under THE ONE CHANGE THAT IS NOT PUT BACK). A case that patches one of
-'' these sectors prints no record of its own, and its capture is checked against the sector as
-'' found (below). The sessions that write,
-'' and the driver's own FSInfo and FAT[1] writes at their unmounts, change these sectors with no
-'' record of their own, and the records owed cover them. Any other sector a case patches is
-'' recorded before the patch and closed with its RESTORED line once it reads back as captured.
+'' $FFFFFFFF, no hint (fatgen103 allows both). A restore counts FAT1 only after the boot records,
+'' FAT[1] and both FATs' first sectors have been put back and read back as their records hold,
+'' and only when no restore has failed in the run: a sector still patched (a boot record that
+'' names another geometry, a FAT sector a failed case still owes) would be counted as the volume,
+'' and the replay that later puts it back would leave the count wrong. Otherwise, and when that
+'' count cannot be made, both counts go back as $FFFFFFFF, unknown, which is right whatever the
+'' FAT holds: the driver counts the FAT again. FAT[1] goes back as found, so a clean-shutdown bit
+'' found set stands beside a count of the FAT as put back, or beside an unknown count, never
+'' beside a wrong one. Whenever the FSInfo sector is to hold counts other than its last
+'' record's, that record is printed again with them first, so a RESTORED line always closes the
+'' record the sector holds, and the record stays owed, as every other does, until the sector
+'' reads back as it holds. The final-unmount test prints the FSInfo record again before it
+'' writes that sector, and the records of both FATs' first sectors and the FSInfo sector again
+'' after its session, with the bytes the restores put there from then on (below, under THE ONE
+'' CHANGE THAT IS NOT PUT BACK). A case that patches one of these sectors prints no record of its
+'' own, and its capture is checked against the sector as found (below). No case patches the
+'' FSInfo sector. The sessions that write, and the driver's own FSInfo and FAT[1] writes at
+'' their unmounts, change these sectors with no record of their own, and the records owed cover
+'' them. Any other sector a case patches is recorded before the patch and closed with its
+'' RESTORED line once it reads back as captured.
 ''
 '' A capture is judged against what the driver documents the sector holds at that point. The
 '' driver's every FAT[1] write writes FAT1's first sector to both FATs, so once a session has
@@ -78,9 +86,11 @@
 '' The cells of the FATs' first sectors that session changes are found by reading FAT1's first
 '' sector before and after it; the restores keep those cells as the session left them, in both
 '' FATs, and put every other byte of both sectors back as found, FAT[1] included, because the
-'' found bytes would free a cluster the volume still uses or take back one it gave up. The FSInfo
-'' sector's free count is the raw count of FAT1 made after the session (above), so it agrees with
-'' what the session left wherever on the volume that lies.
+'' found bytes would free a cluster the volume still uses or take back one it gave up. Those cells
+'' are kept as the session left them without being judged: this suite does not check that the
+'' session's changes to the FAT are the ones its file calls should make, or the volume's
+'' integrity after it. The FSInfo sector's free count is a raw count of FAT1 made after the
+'' session (above), so it agrees with what the session left wherever on the volume that lies.
 ''
 '' Before the session the test writes the FSInfo sector itself, with the free count of a raw
 '' count of FAT1 and no hint, so that the mount reads an in-range count and the session's change
@@ -400,7 +410,7 @@ ceilingFat2Saved BYTE   0[512]                          ' cluster-ceiling case: 
 ceilingFat2Saved_guard BYTE 0[16]
 ceilingRootSaved BYTE   0[512]                          ' cluster-ceiling case: the sector the planted geometry names as the root's first, as found
 ceilingRootSaved_guard BYTE 0[16]
-fsiFoundBuf     BYTE    0[512]                          ' the FSInfo sector as the suite found it, written back after its last unmount
+fsiFoundBuf     BYTE    0[512]                          ' the FSInfo sector as the suite found it, written back after its last unmount but for its two counts (fsInfoTarget())
 fsiFoundBuf_guard BYTE  0[16]
 foundMbr        BYTE    0[512]                          ' sector 0 as the suite found it
 foundMbr_guard  BYTE    0[16]
@@ -454,9 +464,14 @@ bFoundSaved     LONG    FALSE                           ' saveFound() read every
 
 ' Set when a case's restore, or a check that a sector is as it was, failed: the card may hold a
 ' patch no RESTORED line has closed. From then on no case captures a sector or starts a patch,
-' the final-unmount test included (it makes no session), so the record still owed keeps the
-' bytes the suite found. A case that has already patched still writes back every sector it
-' recorded, and the restores of the sectors the suite found still write.
+' the final-unmount test included (it makes no session), so a record still owed keeps the bytes
+' it was printed with: the sector as the suite found it, or as the case that patched it captured
+' it. A case that has already patched still writes back every sector it recorded, and the
+' restores of the sectors the suite found still write. The FSInfo sector's record is the one
+' that changes: from then on the restores put that sector back with both counts unknown, its
+' record printed again with them first wherever the last one held others (restoreFsInfo()),
+' because a patch still owed may change FAT1 after any count, and a replay that puts it back
+' would leave a count wrong.
 bRestoreFailed  LONG    FALSE
 
 ' The cells of the FATs' first sectors that the final-unmount test's session changed and left
@@ -561,15 +576,16 @@ DAT { suite declaration }
 ' to its own declared check count when it runs. Each entry names what its NOT RUN waits on:
 '   27  The SCK-ceiling fallback writes a scratch sector: card-state (a card that is not written)
 '   29  A card with a real data CRC mounts after the forced probe mismatch (the card table's word): data-crc
-'   32 to 55, 59, 60, 62, 66 to 76  Every test that patches the MBR, the boot sector, a FAT cell
-'       or the FSInfo sector: card-state (a card the card table says is never written, one whose
-'       CID could not be read, or one whose sectors as found could not all be read, so a write
-'       could not be put back)
+'   32 to 55, 59, 60, 62, 66 to 76  Every test that patches the MBR, the boot sector or a FAT
+'       cell: card-state (a card the card table says is never written, one whose CID could not
+'       be read, or one whose sectors as found could not all be read, so a write could not be
+'       put back)
 '   56 to 58, 61, 63 to 65, 77, 78, 79  The same tests of a card that is not written, and also
 '       those whose volume may not hold the case (no free cluster in the FAT sectors searched, a
 '       volume too small for the case, a root that is not cluster 2, a root directory of more than
-'       one cluster), and the final-unmount test, which writes through the file layer and needs
-'       an FSInfo sector the driver keeps a free count for: two causes, so the entry names both,
+'       one cluster), and the final-unmount test, which writes the FSInfo sector raw and then
+'       writes through the file layer, and needs an FSInfo sector the driver keeps a free count
+'       for: two causes, so the entry names both,
 '       the card's state first and the volume second (each NOT RUN prints its own premise first)
 '   80  (the SD_TEST_HS_ALWAYS build only) The mount enters high speed when the card table says it switches (a
 '       card the table holds no high-speed answer for is NOT RUN there; the other build runs it on every card): high-speed
@@ -1115,7 +1131,7 @@ PRI runTests() | result, freeSpace, vbrSec, bVbrOk, cycle, cardIdx, rxTimeouts, 
     else
         utils.noteValues2(@"  partition 1 starts at sector %u on a card of %u sectors: the structural-corruption and root-move groups did not run", vbrSec, sd.cardSizeSectors())
 
-    utils.startTestGroup(@"stop() returns the status of its final unmount")
+    utils.startTestGroup(@"stop() returns the status of its final unmount, and a failed one still halts the worker and returns its locks")
     stopReturnsFinalUnmount()
 
     highSpeedAtMount()
@@ -1350,15 +1366,20 @@ PRI saveFound() : bSaved | mbrStatus, bkRel, fsiRel, reserved
     utils.noteValues4(@"   as found: sector 0 and the boot sector at %u read %d, the backup boot sector at %u (0 = none); FAT[1], the FATs' first sectors and FSInfo read %d", foundVbrLba, bBootFound, foundBkLba, bFat1Found)
     bSaved := bBootFound AND bFat1Found
 
-PRI restoreFound(bFinal) | bOk, bRaw, bSameCard
+PRI restoreFound(bFinal) | bOk, bRaw, bSameCard, bBootBack, bFatBack
 ' Write back what saveFound() found, wherever it differs, and read each back: sector 0, the boot
 ' sector and the backup boot sector first, because map.restoreFat1() writes nothing unless the boot
-' records are what it read; then the FSInfo sector as found but for its two counts, the free
-' count from a raw count of FAT1 and no next-free hint (restoreFsInfo()); then FAT[1] in both
-' FATs as found (map.restoreFat1()); then the first sector of each FAT whole
-' (restoreFatFirstSectors()), FAT2's included where a FAT[1] write copied FAT1's first sector over
-' it on a card whose FATs were found different. Each runs once the driver is back in raw mode, on
-' the card the write gate read, whatever an earlier one returned.
+' records are what it read; then FAT[1] in both FATs as found (map.restoreFat1()); then the first
+' sector of each FAT whole (restoreFatFirstSectors()), FAT2's included where a FAT[1] write copied
+' FAT1's first sector over it on a card whose FATs were found different; then, last, the FSInfo
+' sector as found but for its two counts (restoreFsInfo()), so the count is of the FAT as put
+' back. Each runs once the driver is back in raw mode, on the card the write gate read, whatever
+' an earlier one returned.
+'
+' The free count is a raw count of FAT1, with no next-free hint, only when every restore before
+' it put its sectors back and read them back (the boot records, whose geometry the count reads,
+' FAT[1] and both FATs' first sectors) and no restore has failed in the run (bRestoreFailed), so
+' no patch a record still owes is counted; otherwise both counts are written unknown.
 '
 ' The RESTORED lines of these sectors are printed only by the closing call (bFinal), and only for
 ' a sector that reads back as its last record holds (a FAT's first sector but for the
@@ -1376,6 +1397,8 @@ PRI restoreFound(bFinal) | bOk, bRaw, bSameCard
 ' @local bOk - Every write landed and every read-back matched its target
 ' @local bRaw - The driver is in raw mode
 ' @local bSameCard - The seated card's CID, read now, is the one the gate read, and it may be written
+' @local bBootBack - Sector 0, the boot sector and its backup were put back and read back as found
+' @local bFatBack - FAT[1] and both FATs' first sectors were put back and read back as their records hold
 
     ifnot bGatePassed
         return
@@ -1388,15 +1411,18 @@ PRI restoreFound(bFinal) | bOk, bRaw, bSameCard
     ifnot bSameCard
         utils.noteValue(@"  CLEANUP: the seated card is not the one the write gate read, or cannot be read or written now (raw mode %d): nothing is written back", bRaw)
     bOk := bSameCard
+    bBootBack := FALSE
     if bBootFound AND bSameCard
-        bOk := restoreIfChanged(0, @foundMbr, bFinal) AND bOk
-        bOk := restoreIfChanged(foundVbrLba, @foundVbr, bFinal) AND bOk
+        bBootBack := restoreIfChanged(0, @foundMbr, bFinal)
+        bBootBack := restoreIfChanged(foundVbrLba, @foundVbr, bFinal) AND bBootBack
         if foundBkLba <> 0
-            bOk := restoreIfChanged(foundBkLba, @foundBk, bFinal) AND bOk
+            bBootBack := restoreIfChanged(foundBkLba, @foundBk, bFinal) AND bBootBack
+        bOk := bBootBack AND bOk
     if bFat1Found AND bSameCard
-        bOk := restoreFsInfo(bFinal) AND bOk
-        bOk := map.restoreFat1() AND bOk
-        bOk := restoreFatFirstSectors(bFinal) AND bOk
+        bFatBack := map.restoreFat1()
+        bFatBack := restoreFatFirstSectors(bFinal) AND bFatBack
+        bOk := bFatBack AND bOk
+        bOk := restoreFsInfo(bFinal, bBootBack AND bFatBack AND NOT bRestoreFailed) AND bOk
     utils.requireSetup(bOk, @"CLEANUP: sector 0, the boot sector and its backup, the FSInfo sector, FAT[1] and the first sector of both FATs put back as their records hold, and read back")
 
 PRI restoreFatFirstSectors(bFinal) : bOk | fatCopy
@@ -1458,7 +1484,9 @@ PRI noteSessionCells(pBefore, pAfter) | cell, cellOfs, count
 ' Keep which cells of FAT1's first sector the final-unmount test's session changed: cells 2 to 127
 ' whose value after the session differs from the value before it. Sets bSessionCellsKnown and
 ' prints how many there are. The free count is not taken from these: it is a raw count of the
-' whole of FAT1 (scanFreeCount()).
+' whole of FAT1 (scanFreeCount()). What the session wrote to these cells is kept, not judged:
+' no check here or elsewhere in this suite says each change is one the session's file calls
+' should make.
 '
 ' @param pBefore - FAT1's first sector before the session
 ' @param pAfter - FAT1's first sector after it
@@ -1476,28 +1504,42 @@ PRI noteSessionCells(pBefore, pAfter) | cell, cellOfs, count
     bSessionCellsKnown := TRUE
     utils.noteValue(@"   cells of the FATs' first sectors the session left changed, kept as it left them by the restores: %u", count)
 
-PRI restoreFsInfo(bFinal) : bOk | freeCount
-' Put the FSInfo sector back as found but for its two counts (fsInfoTarget()): the free count
-' from a raw count of FAT1 made now (scanFreeCount()), so it agrees with whatever FAT1 holds,
-' the final-unmount test's session included, and no next-free hint; both counts unknown when
-' that count cannot be made. When those counts are not the ones the sector's last record holds,
-' the record is printed again with them first (printFsInfoRecord()), so a run cut short after
-' this owes the bytes now written, and the RESTORED line closes the record the sector holds.
-' Then the sector is written wherever it differs and read back (restoreIfChanged()). Entered in
-' raw mode on the card the gate read, after the boot records are back, because the count reads
-' the geometry from them; uses fatTarget, so it is not run while a FAT's first sector is being
-' built there.
+PRI restoreFsInfo(bFinal, bCount) : bOk | freeCount
+' Put the FSInfo sector back as found but for its two counts (fsInfoTarget()). With bCount, the
+' free count is a raw count of FAT1 made now (scanFreeCount()), which agrees with the FAT the
+' restores before it left, the final-unmount test's session included, and the hint is none.
+' Without it, both counts are unknown: the caller passes bCount only when the boot records, whose
+' geometry the count reads, FAT[1] and both FATs' first sectors were put back and read back and
+' no restore has failed in the run, because otherwise the FAT counted may not be the one the
+' volume is left with once a replay has put every owed record back. A sector found without its
+' lead and structure signatures goes back as found, so FAT1 is not counted for it. When the
+' counts are not the ones the sector's last record holds, the record is printed again with them
+' first (printFsInfoRecord()), so a run cut short after this owes the bytes now written, and the
+' RESTORED line closes the record the sector holds. Then the sector is written wherever it
+' differs and read back (restoreIfChanged()). A count asked for that cannot be made (a raw read
+' or the geometry failed) puts both counts back unknown and is a cleanup failure of its own.
+' Entered in raw mode on the card the gate read, after the other restores of restoreFound();
+' uses fatTarget, so it is not run while a FAT's first sector is being built there.
 '
 ' @param bFinal - TRUE for the closing call, which prints the RESTORED line
-' @returns bOk - TRUE when the sector reads back as its target
-' @local freeCount - The free count the sector is put back with; FSI_UNKNOWN when FAT1 could not be counted
+' @param bCount - TRUE when FAT1 may be counted: every restore before it read back and none has failed in the run
+' @returns bOk - TRUE when the sector reads back as its target, and FAT1 was counted where it was to be
+' @local freeCount - The free count the sector is put back with; FSI_UNKNOWN when FAT1 was not or could not be counted
 
-    freeCount := scanFreeCount()
+    freeCount := FSI_UNKNOWN
+    bCount := bCount AND fsInfoSigned(@fsiFoundBuf, FALSE)
+    if bCount
+        freeCount := scanFreeCount()
+    elseif fsInfoSigned(@fsiFoundBuf, FALSE)
+        utils.note(@"   FAT1 is not counted: the boot records, FAT[1] or the FATs' first sectors did not all read back as their records hold, or a restore failed earlier in the run, so the FSInfo sector goes back with both counts unknown")
     fsInfoTarget(@fatTarget, freeCount)
     utils.noteValues4(@"   FSInfo put back with free count %d (found %d) and next-free hint %d (found %d)", utils.rd32(@fatTarget, FSI_FREE_COUNT_OFFSET), utils.rd32(@fsiFoundBuf, FSI_FREE_COUNT_OFFSET), utils.rd32(@fatTarget, FSI_NEXT_FREE_OFFSET), utils.rd32(@fsiFoundBuf, FSI_NEXT_FREE_OFFSET))
     if utils.rd32(@fatTarget, FSI_FREE_COUNT_OFFSET) <> fsiRecordFree OR utils.rd32(@fatTarget, FSI_NEXT_FREE_OFFSET) <> fsiRecordNext
         printFsInfoRecord(@fatTarget)
     bOk := restoreIfChanged(fsiSecFound, @fatTarget, bFinal)
+    if bCount AND freeCount == FSI_UNKNOWN
+        utils.note(@"  CLEANUP: FAT1 could not be counted raw, so the FSInfo sector went back with both counts unknown")
+        bOk := FALSE
 
 PRI scanFreeCount() : freeCount | status
 ' The volume's free clusters, counted raw through the oracle: the geometry is read again from
@@ -1720,7 +1762,7 @@ PRI stopReturnsFinalUnmount() | initStatus, mountStatus, bStaged, errCount, stop
 ' @local bSeeded - The FSInfo sector was written with that count and read back
 ' @local bBefore - FAT1's first sector was read raw before the session
 
-    utils.startTest(@"stop() returns its final unmount's failure, writes it to ERROR(), and still halts the worker")
+    utils.startTest(@"stop() returns its final unmount's failure, writes it to ERROR(), still halts the worker, and returns its locks")
     if NOT bWriteOk                                     ' FALSE also when FAT[1] and the FSInfo sector were not read as found (saveFound())
         notRunWriter()
         return
