@@ -7,7 +7,9 @@ DECODER defect from a DRIVER finding, so its NEGATIVE limbs matter at least as m
 positive one. These tests exercise the failures deliberately.
 """
 
+import os
 import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))     # isolated mode (-I) leaves the script's directory off the path
 import cap_shakeout as sh
 
 PASSED = []

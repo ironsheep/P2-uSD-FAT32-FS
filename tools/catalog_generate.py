@@ -28,7 +28,9 @@ Commands
               lists (a copy of each document in DOCs/cards/ and the copy of SD-CARD-PERFORMANCE.md's
               per-card table), while a seating (step 0) CANARY exists for any card (it describes the
               build and the judging, not one card), and while any folder is ignored. A card with an
-              identify (steps 1 and 7), census, load-arm or capacity CANARY of its own is withheld: its
+              identify (steps 1 and 7, and the runner's gate and recovery identifies pre-<step> and R<n>),
+              census, load-arm or capacity CANARY of its own, or an identity CANARY (IDENTITY-CHANGED,
+              IDENTITY-UNKNOWN, CARD-GATE, PSN-INVALID, PSN-MISMATCH) at any step, is withheld: its
               row is not written and the notes name it, and every other card is written (a write
               that would withhold every card is refused). A step-6 CANARY (error_injection: how the
               card behaves under forced faults) is recorded and withholds nothing.
@@ -64,7 +66,7 @@ Commands
               from, when a raw write row has no "verify: <bytes> bytes match" line of its own size before
               it, when a row is not the standard arm, when END_SESSION is missing, when it carries an
               ERROR:, VERIFY MISMATCH, read-back FAILED, CONFIRMED WRITE CORRUPTION, speed dropped, STACK
-              GUARD, HANG SIGNATURE or Timeout line, when a published column has a CRC retry or mismatch
+              GUARD, HANG SIGNATURE, SILENCE STOP or [SYSTEM] Timeout expired line, when a published column has a CRC retry or mismatch
               (a column measured with crc_val=0 is marked n/a), when its system clock is above 320 MHz
               (unless --internal, which never writes), when run_test.sh's BUILD line (read at the start of
               a raw line, as the shell reads it) is missing, has a clock other than the card line's
@@ -149,6 +151,16 @@ def raw_lines(path):
     if parts and parts[-1] == "":
         parts.pop()
     return [p.rstrip("\r") for p in parts]
+
+
+def _untranslated_lines(path):
+    """read_lines() without _NOT_ASCII_SPACE: every byte as the transcript holds it (latin-1), for a check that must see a
+    byte read_lines() would show as '?'."""
+    with open(path, "rb") as handle:
+        parts = handle.read().decode("latin-1").split("\n")
+    if parts and parts[-1] == "":
+        parts.pop()
+    return [_COG.sub("", _TS.sub("", p.rstrip("\r"))).strip(_ASCII_SPACE) for p in parts]
 
 
 def read_lines(path):
@@ -487,19 +499,17 @@ _HS_STAGE_OF = {"not_offered": 1, "undetermined": 1, "baseline_failed": 2, "swit
                 "mismatch": 4}
 
 
-def crc_counts(text):
-    """(retries, mismatches) of a census probe row's '<r>/<m>' field, or None when it is absent or not two decimals."""
-    m = re.fullmatch(r"([0-9]+)/([0-9]+)", text or "")
-    return (int(m.group(1)), int(m.group(2))) if m else None
+# The crc_hs value every card of the D1 set showed (plan section 4.2's stage-4 cards; DOCs/cards/CARD-STATE.md, the
+# stage-4 rows): 2 retries and 3 mismatches, one verify read whose every attempt (MAX_READ_CRC_RETRIES, 3, in
+# src/micro_sd_fat32_fs.spin2) failed its CRC.
+D1_CRC_HS = "2/3"
 
 
 def is_d1_fingerprint(crc_hs):
-    """The shared fingerprint of the open driver defect D1 (the stage-4 half-bit displacement, plan section 4.2), read
-    from what the census's crc_hs counters mean and not from one value a transcript printed: the high-speed verify read
-    was received with a CRC that did not match (mismatches >= 1) and the driver retried it (retries >= 1). A verify that
-    failed with no CRC trouble at all is not D1, and neither is a field that is not two decimals."""
-    counts = crc_counts(crc_hs)
-    return counts is not None and counts[0] >= 1 and counts[1] >= 1
+    """The shared fingerprint of the open driver defect D1 (the stage-4 half-bit displacement, plan section 4.2): the
+    crc_hs field exactly as the D1 cards printed it, D1_CRC_HS. Any other text, a verify that failed with other CRC
+    counts, with none, or a field that is not two decimals, is not the fingerprint: the card keeps its crc_hs CANARY."""
+    return crc_hs == D1_CRC_HS
 
 
 def psn_text(raw):
@@ -913,7 +923,8 @@ def verify_sector_live(c):
 def hs_vocab(c):
     """The HS vocabulary from a census transcript: yes (verified over a sector that tells a dead link from data),
     unverified (hs_ok=1 without that), decline, no-cmd6 (SD_SPEC 0, never asked), not-asked (the
-    census says the driver did not ask), stageN, err, disagree (hs_ok and hs_active differ).
+    census says the driver did not ask), stageN, err, disagree (the capability row contradicts itself: hs_ok and
+    hs_active differ, or hs_ok=1 comes with a non-zero hs_err, as classify_hs() reads it).
     ("pre-2.0" is August's label, kept only where an archived August row is quoted.)"""
     cap = c.get("capability")
     if not cap:
@@ -922,6 +933,8 @@ def hs_vocab(c):
     if hs_ok is None or hs_err is None:
         return None
     if active is not None and active != hs_ok:
+        return "disagree"
+    if hs_ok == 1 and hs_err != 0:
         return "disagree"
     if hs_ok == 1:
         return "yes" if verify_sector_live(c) else "unverified"
@@ -971,8 +984,13 @@ def load_judgement(load):
         failures.append("the default-rate re-read differs from what was written or failed (mismatch_sectors=%s errors=%s): "
                         "the write side" % (reread.get("mismatch_sectors"), reread.get("errors")))
     known = load.get("load_known_answer")
-    if need(known, "write") == 0 and need(known, "read") == 0 and (need(known, "mismatch_bytes") or 0) > 0:
+    known_write, known_read = need(known, "write"), need(known, "read")
+    if known_write == 0 and known_read == 0 and (need(known, "mismatch_bytes") or 0) > 0:
         failures.append("the known-answer window came back wrong through the card path (mismatch_bytes=%d)" % known["mismatch_bytes"])
+    if known_write is not None and known_read is not None and (known_write != 0 or known_read != 0):
+        # the arm writes and reads the known answer only once the card is in high speed: an error there is the card's
+        failures.append("the known-answer write/read through the card returned an error (write=%d read=%d)"
+                        % (known_write, known_read))
     clock = load.get("load_clock")
     if clock is not None and clock.get("active_end") == 0:
         failures.append("the card was out of high speed when the load ended (active_end=0)")
@@ -1032,7 +1050,10 @@ def load_judgement(load):
             unproven.append("phase %s did not run (skipped=%s)" % (ph.get("phase"), ph["skipped"]))
     if known is None or need(known, "mismatch_bytes") is None:
         unproven.append("no known_answer line: no known answer crossed the card path")
-    elif need(known, "write") != 0 or need(known, "read") != 0 or known["mismatch_bytes"] < 0:
+    elif known_write is None or known_read is None:
+        unproven.append("the known_answer line's write=%s read=%s is not a number: whether the transfer ran is not stated"
+                        % (known.get("write", "absent"), known.get("read", "absent")))
+    elif known_write != 0 or known_read != 0 or known["mismatch_bytes"] < 0:
         unproven.append("the known answer did not cross the card path (write=%s read=%s mismatch_bytes=%s): a transfer failed "
                         "and nothing was compared" % (known.get("write"), known.get("read"), known.get("mismatch_bytes")))
     prefill = load.get("load_prefill")
@@ -1128,10 +1149,10 @@ def classify_hs(census, load, expect_card=None):
     if evidence.get("verify_failed") or evidence.get("mismatch"):
         crc_hs = census.get("probe", {}).get("crc_hs")
         if is_d1_fingerprint(crc_hs):
-            return "pending D1", ("switched, our verify read failed (error %d) with crc_hs %s, CRC mismatches the driver "
-                                  "retried: the shared D1 fingerprint" % (hs_err, crc_hs))
+            return "pending D1", ("switched, our verify read failed (error %d) with crc_hs %s: the shared D1 fingerprint"
+                                  % (hs_err, crc_hs))
         return "switches but misbehaves", ("switched, then our verify read failed (error %d) with crc_hs %s, not the D1 "
-                                           "fingerprint (a CRC mismatch the driver retried)" % (hs_err, crc_hs))
+                                           "fingerprint %s" % (hs_err, crc_hs, D1_CRC_HS))
     return "unclassified", "high-speed error %d, stage %s" % (hs_err, census.get("hs_stage") or "not reached")
 
 
@@ -1167,6 +1188,12 @@ DATA_CRC_SET_ASIDE = {
     ),
 }
 DATA_CRC_SUITE_SOURCES = {"3b": "SD_RT_register_tests.spin2", "3e": "SD_RT_mount_tests.spin2"}
+
+
+def is_gate_identify_step(step):
+    """A read-only identify the runner runs between the steps: a write gate's (pre-<step>, before every write) and a
+    recovery identify's (R<n>, after a hang)."""
+    return step.startswith("pre-") or re.fullmatch(r"R[0-9]+", step) is not None
 
 
 def is_format_step(step):
@@ -1244,7 +1271,7 @@ def check_step(step, psn, path, run_exit, expect, cold_path=None, census_path=No
     ident = (card or {}).get("identify", {})
 
     # --- the clock every step ran at --------------------------------------------------------
-    want_key = CLOCK_EXPECT.get(step)
+    want_key = CLOCK_EXPECT.get(step) or ("identify" if is_gate_identify_step(step) else None)
     want_clock = meta.get("clock_hz", {}).get(want_key) if want_key else None
     if want_clock is not None:
         got = f.get("clock_hz")
@@ -1255,7 +1282,7 @@ def check_step(step, psn, path, run_exit, expect, cold_path=None, census_path=No
             canary("ran at %d Hz, the plan names %d Hz" % (got, want_clock))
 
     # --- what the transcript says twice, or says damaged ------------------------------------
-    if step in INSTRUMENT_STEPS or step in IDENTIFY_STEPS:
+    if step in INSTRUMENT_STEPS or step in IDENTIFY_STEPS or is_gate_identify_step(step):
         for kind in f["repeated"]:
             canary("two different %s lines: the transcript states two values and neither can be taken" % kind)
         for name in f.get("damaged_reg", []):
@@ -1277,16 +1304,24 @@ def check_step(step, psn, path, run_exit, expect, cold_path=None, census_path=No
             canary("the instrument refused the card (CARD-REFUSED: reason=%s)" % f["card_refused"])
         if f.get("instrument_psn_invalid") is not None:
             canary("the instrument prints PSN %r, which is not exactly 8 hex digits" % f["instrument_psn_invalid"])
+        if step in ("5", "6b") and f.get("instrument_psn") is None and f.get("instrument_psn_invalid") is None:
+            # the load arm and the capacity check name the card only on this line (transcript_unfit's kind load/capacity)
+            canary("it prints no CARD: psn= line, so nothing ties it to the folder's card")
         if f.get("truncated"):
             canary("a machine line hit the buffer cap (a *-TRUNCATED line): the transcript is incomplete")
 
     # --- identify steps ---------------------------------------------------------------------
-    if step in IDENTIFY_STEPS:
+    # A write gate's identify and a recovery identify are judged as identifies too (their recovery line, init replies and
+    # notes, and the self-check), each under its own step id; the August fields and step 7's comparison are steps 1
+    # and 7's. Whether a gate identify answered is the runner's own CANARY (catalog_pass.sh whole_answer).
+    gate = is_gate_identify_step(step)
+    if step in IDENTIFY_STEPS or (gate and f.get("answers")):
         if not f.get("answers"):
             reason = "initCardOnly() error %d" % f["init_error"] if "init_error" in f else "no L1 line"
             canary("the card did not answer the identify (%s)" % reason)
         else:
-            _check_identity(canary, f, ident)
+            if not gate:
+                _check_identity(canary, f, ident)
             rep = f.get("init_replies")
             if rep is not None:
                 if rep["tries"] != 1 or rep["last"] != 0x01:
@@ -1438,7 +1473,9 @@ def _check_capacity(canary, lines, f, psn, census=None):
         # the last probe is LBA claimed - 1, so a card that holds everything prints verified-to = claimed - 1
         canary("capacity not verified to the claim: claimed=%d verified-to=%d (a full pass prints %d)"
                % (cap["claimed"], cap["verified_to"], cap["claimed"] - 1))
-    if cap.get("stopped") not in (None, "none"):
+    if cap.get("stopped") is None:
+        canary("the CAPACITY line has no stopped=: whether the check ran to its end is not stated")
+    elif cap.get("stopped") != "none":
         canary("the capacity check stopped at its error limit (stopped=%s): verified-to=%d is a lower bound"
                % (cap["stopped"], cap["verified_to"]))
     held, total = need(cap, "held"), need(cap, "total")
@@ -1446,7 +1483,9 @@ def _check_capacity(canary, lines, f, psn, census=None):
         canary("the number of points that held cannot be judged (no held=<n> of <total> on CAPACITY)")
     elif held < total:
         canary("only %d of %d points held their pattern: verified-to=%d hides the sectors that did not" % (held, total, cap["verified_to"]))
-    if cap.get("first_fail_lba") not in (None, -1, "-1", "none"):
+    if cap.get("first_fail_lba") is None:
+        canary("the CAPACITY line has no first_fail_lba=: whether a probe failed is not stated")
+    elif cap.get("first_fail_lba") not in (-1, "-1", "none"):
         canary("a probe failed: first_fail_lba=%s" % cap["first_fail_lba"])
     proof = cap.get("proof")
     if proof != CAPACITY_FULL_PROOF:
@@ -1623,7 +1662,6 @@ def _identify_differences(cold, closing):
 
 def _check_census(canary, f, psn, card, ident, cold):
     cap = f.get("capability")
-    flags = (card or {}).get("flags", {})
     for name, status in sorted(f.get("read_failed", {}).items()):
         canary("the %s read failed (%s-READ: status=%d): a register the row needs was not read" % (name, name, status))
     if f.get("reads_failed_names"):
@@ -1656,13 +1694,20 @@ def _check_census(canary, f, psn, card, ident, cold):
         canary("hs_ok=1 over a verify sector of %d distinct byte value(s) (HS-VERIFY-SECTOR): a dead link reads the same"
                % distinct)
     # crc_on_after_stop is the driver's record (see _check_identify_instrument): 0 covers a card that took the CMD59(0) and one
-    # that refused it, and is accepted; 1 is the driver still holding checking on.
+    # that refused it, and is accepted; 1 is the driver still holding checking on. hs_active_after_stop is the driver's
+    # record of high speed after stop() (isHighSpeedActive()): 1 is a card left in high speed that did not answer the CMD0
+    # idle.
     stop = f.get("stop")
     if stop is None or need(stop, "status") is None or need(stop, "crc_on_after_stop") is None:
         canary("no STOP line with status and crc_on_after_stop: the hand-back of the card's settings is not shown")
     elif stop["status"] != 0 or stop["crc_on_after_stop"] != 0:
         canary("stop() handed the card back badly: status %d, command CRC checking still on %d"
                % (stop["status"], stop["crc_on_after_stop"]))
+    if stop is not None and need(stop, "hs_active_after_stop") is None:
+        canary("the STOP line has no hs_active_after_stop: whether stop() took the card out of high speed is not shown")
+    elif stop is not None and stop["hs_active_after_stop"] != 0:
+        canary("stop() left the card in high speed (hs_active_after_stop=%d): the card did not answer the CMD0 idle"
+               % stop["hs_active_after_stop"])
     cls, why = classify_hs(f, None, card)
     expected = (card or {}).get("hs_august")
     got = hs_vocab(f)
@@ -1677,6 +1722,8 @@ def _check_census(canary, f, psn, card, ident, cold):
             canary("the capability row's %s=%s is absent or not a number" % (key, cap.get(key, "absent")))
     if cap_int(cap, "hs_active") != cap_int(cap, "hs_ok"):
         canary("hs_ok=%s but hs_active=%s" % (cap.get("hs_ok"), cap.get("hs_active")))
+    if cap_int(cap, "hs_ok") == 1 and cap_int(cap, "hs_err") not in (None, 0):
+        canary("hs_ok=1 with hs_err=%d: the negotiation's result and its error disagree" % cap_int(cap, "hs_err"))
     if ident:
         if ident.get("warnings") is not None and cap_int(cap, "warnings") != ident["warnings"]:
             canary("warnings %s, the August row has $%02X" % (
@@ -1686,11 +1733,14 @@ def _check_census(canary, f, psn, card, ident, cold):
             if got_cmd23 != ident["caps_cmd23"]:
                 canary("the CMD23 capability bit is %d, the August row has %d" % (got_cmd23, ident["caps_cmd23"]))
     probe = f.get("probe", {})
-    if probe.get("crc_std") not in (None, "0/0") and not flags.get("dummy_crc"):
+    # A dummy data CRC excuses the default-rate CRC counters only as it excuses a suite's CRC tests (_dummy_crc): the
+    # table's flag and this seating's cold identify showing CW_NO_DATA_CRC together; the flag alone is not that.
+    dummy, _ = _dummy_crc(card, cold)
+    if probe.get("crc_std") not in (None, "0/0") and not dummy:
         canary("CRC retries/mismatches at default speed: crc_std=%s" % probe["crc_std"])
     if probe.get("crc_hs") not in (None, "0/0") and cls != "pending D1":
         canary("CRC retries/mismatches in the high-speed attempt: crc_hs=%s" % probe["crc_hs"])
-    if probe.get("crc_post") not in (None, "0/0") and not flags.get("dummy_crc"):
+    if probe.get("crc_post") not in (None, "0/0") and not dummy:
         canary("CRC retries/mismatches after the attempt: crc_post=%s" % probe["crc_post"])
     for row in f["rows"]:
         if row.get("op") == "raw_read" and row.get("ok") == "0":
@@ -1707,15 +1757,24 @@ def _check_census(canary, f, psn, card, ident, cold):
         canary("partition 1 type is $%02X after our format, not FAT32 ($0B/$0C)" % f["regs"]["MBR-P1"][4])
     if "MBR-SIG" in f["regs"] and f["regs"]["MBR-SIG"] != [0x55, 0xAA]:
         canary("MBR signature is %s, not $55 $AA" % " ".join("$%02X" % b for b in f["regs"]["MBR-SIG"]))
+    # The identify's rule (_check_identify_instrument): a failed CID CRC-7 is excused only for a CID whose desk CRC-7 fails
+    # too and whose 16 bytes are, exactly, a table row the card gate permits by those stored bytes (stored_cid_row()); a
+    # counterfeit flag alone excuses nothing, and a CSD whose CRC-7 fails is always a canary.
     crc7s = f.get("reg_crc7", {})
-    if crc7s.get("cid") == 0 and not flags.get("counterfeit"):
+    census_cid = f["regs"].get("CID")
+    stored = (census_cid is not None and len(census_cid) == 16
+              and not (decode_cid(census_cid)["crc7_ok"] and decode_cid(census_cid)["end_bit"] == 1)
+              and stored_cid_row(census_cid, CARDS_TABLE_PATH) is not None)
+    if crc7s.get("cid") == 0 and not stored:
         canary("the CID's own CRC7 does not match its bytes")
-    if crc7s.get("csd") == 0 and not flags.get("counterfeit"):
+    if crc7s.get("csd") == 0:
         canary("the CSD's own CRC7 does not match its bytes")
     decoded = decode_regs(f)
     drv = f.get("card_drv")
     if f.get("card_drv_unknown") or (drv is not None and drv.get("csd_parsed") == 0):
-        canary("CARD-DRV reports the driver parsed no CSD (csd_parsed=0): its sector count, clock and timeout are defaults")
+        canary("CARD-DRV unknown: the size probe did not show that the driver holds a size for this card (probe_status=%s): "
+               "the kept clock, timeout and erase size are withheld and may not be this card's"
+               % (drv.get("probe_status", "absent") if drv else "absent"))
     elif drv and "csd" in decoded and decoded["csd"].get("capacity_sectors") is not None and "sectors" in drv:
         if drv["sectors"] != decoded["csd"]["capacity_sectors"]:
             canary("the driver's sector count %d differs from the CSD decode %d"
@@ -1822,8 +1881,8 @@ def canary_lines(card_dir, psn=None):
 
 def build_canaries(card_dir, psn):
     """Step-0 CANARY lines the generator derives itself from the seating's build.txt (tools/catalog_pass.sh writes it
-    before the first build): absent, a source or judging-code tree that was not clean, or an expectation table or
-    card-state directory set by an environment override."""
+    before the first build): absent, a source or judging-code tree that was not clean, an expectation table or
+    card-state directory set by an environment override, or no visit_exit= line (the visit's end is not recorded)."""
     path = os.path.join(card_dir, "build.txt")
     if not os.path.isfile(path):
         return ["CANARY: %s step 0: no build.txt: what built and judged this seating is not on record" % psn]
@@ -1846,18 +1905,43 @@ def build_canaries(card_dir, psn):
             out.append("CANARY: %s step 0: build.txt has no %s= line" % (psn, key))
         elif "(set by %s)" % env in fields[key]:
             out.append("CANARY: %s step 0: OVERRIDE: %s replaced the committed path (build.txt %s=%s)" % (psn, env, key, fields[key]))
+    # the runner writes visit_exit= when the visit ends, before the folder is placed: a folder without it is not a visit
+    # that ended as the runner records one
+    if "visit_exit" not in fields:
+        out.append("CANARY: %s step 0: build.txt has no visit_exit= line: how the visit ended is not on record" % psn)
     return out
 
 
+# The notes catalog_pass.sh gives a step it skips by a scope rule, not by a failure (test_catalog_generate.py holds each to
+# the runner's source). A skip with any other note is a skip by failure.
+SCOPE_SKIP_NOTES = ("SD 1.0x card (SD_SPEC 0): no CMD6, class not asked", "step 4 did not switch and verify high speed",
+                    "not a counterfeit", "census-only run", "conditional card: cold identify only")
+
+
 def derived_canaries(card_dir, psn, steps, expect):
-    """The CANARY lines check_step gives now for the write-blocking steps whose transcripts it judges (the identifies 1
-    and 7, the census 4, the load arm 5, the capacity check 6b) on the transcripts steps.tsv names, so that a CANARY file
-    the runner did not finish, or that was edited, cannot make a seating clean."""
+    """The CANARY lines the generator derives itself for the write-blocking steps (the identifies 1 and 7, the census 4,
+    the load arm 5, the capacity check 6b), so that a CANARY file the runner did not finish, or that was edited, cannot
+    make a seating clean: check_step's lines on each transcript steps.tsv names, and one line for each of those steps
+    whose row says it ran with no transcript to judge (run_test.sh exited non-zero, or the named log is not in the
+    folder), that it was skipped by failure (any note but SCOPE_SKIP_NOTES), or that it has a status but ran or
+    skipped. A step with no row is not one the visit reached."""
     out = []
     path_of = {step: step_log(card_dir, steps, step)[0] for step in ("1", "4", "5", "6b", "7")}
     for step in ("1", "4", "5", "6b", "7"):
         path = path_of[step]
         if path is None:
+            entry = steps.get(step)
+            if entry is None:
+                continue
+            status, note = entry.get("status"), entry.get("note", "")
+            if status == "ran":
+                out.append("CANARY: %s step %s: the step ran and has no transcript to judge: %s"
+                           % (psn, step, step_log(card_dir, steps, step)[1]))
+            elif status == "skipped":
+                if note not in SCOPE_SKIP_NOTES:
+                    out.append("CANARY: %s step %s: skipped by failure, not by scope: %s" % (psn, step, note or "no note"))
+            else:
+                out.append("CANARY: %s step %s: steps.tsv says %s, not ran or skipped" % (psn, step, status or "nothing"))
             continue
         run_exit = dec(steps.get(step, {}).get("run_test_exit"), 0)
         out += [l for l in check_step(step, psn, path, run_exit, expect, path_of["1"], path_of["4"]) if l.startswith("CANARY:")]
@@ -1898,16 +1982,20 @@ def _union(*groups):
 
 
 def load_cell(census, load, ran):
-    """The state row's load cell: '-' the arm did not run; 'unusable' it ran and its transcript could not be used; 'n/a'
-    the census did not verify high speed (HS is not yes), so a load verdict is not the card's; else 'clean', 'FAILED' or
-    'unproven' (it ran and its result is not proven)."""
+    """The state row's load cell: '-' the arm did not run; 'unusable' it ran and its transcript could not be used; else
+    'clean', 'FAILED' or 'unproven' (it ran and its result is not proven). The arm runs behind a census whose capability
+    row says it switched (hs_ok=1, hs_active=1); when that census did not also show the switch verified (HS is not yes),
+    the verdict is followed by the census's own word, e.g. 'FAILED (census unverified)': what the arm saw is still the
+    card's, and the census did not prove the switch it ran behind."""
     if not ran:
         return "-"
     if load is None:
         return "unusable"
-    if census is None or hs_vocab(census) != "yes":
-        return "n/a"
-    return {True: "clean", False: "FAILED", None: "unproven"}[load_clean(load)]
+    verdict = {True: "clean", False: "FAILED", None: "unproven"}[load_clean(load)]
+    vocab = hs_vocab(census) if census is not None else None
+    if vocab == "yes":
+        return verdict
+    return "%s (census %s)" % (verdict, vocab or "not usable")
 
 
 def capacity_cell(cap, canaries, ran):
@@ -2051,12 +2139,20 @@ def parse_card_state(path):
 
 
 SUPERSEDED_HEADING = "## Hand-kept notes superseded by a regenerated row"
+# A hand-kept note whose card has no published row in this file: its row is withheld by a CANARY of its own, or the card
+# had a regenerated row once and has none now. The note is kept word for word, never beside a Withheld row and never
+# under SUPERSEDED_HEADING, which would say a row exists.
+UNPUBLISHED_HEADING = "## Hand-kept notes of a card with no published row"
 WITHHELD_STATUS = "**Withheld from the regenerated table.**"
-_SUPERSEDED_LINE = re.compile(r"^- `\$([0-9A-F]{8})` \(superseded by its regenerated row\): ")
+_SUPERSEDED_LABEL = "superseded by its regenerated row"
+_UNPUBLISHED_LABEL = "hand-kept; its card has no published row now"
+_NOTE_LIST_LINE = re.compile(r"^- `\$([0-9A-F]{8})` \((%s|%s)\): (.*)$"
+                             % (re.escape(_SUPERSEDED_LABEL), re.escape(_UNPUBLISHED_LABEL)))
 
 
 def parse_notes(path):
-    """The notes file's hand-kept table rows, and the superseded note lines an earlier run listed (superseded=True)."""
+    """The notes file's hand-kept table rows, and the note list lines an earlier run wrote under SUPERSEDED_HEADING or
+    UNPUBLISHED_HEADING (superseded=True, body: the note's cells as that line keeps them)."""
     rows = []
     if not os.path.isfile(path):
         return rows
@@ -2068,16 +2164,34 @@ def parse_notes(path):
             if len(cells) >= 4 and cells[3].startswith(WITHHELD_STATUS):
                 continue                     # made afresh by every write from that run's canaries, never hand-kept
             rows.append({"psn": cells[0].strip("`$").upper(), "line": line.rstrip("\n"), "cells": cells})
-        m = _SUPERSEDED_LINE.match(line)
+        m = _NOTE_LIST_LINE.match(line)
         if m:
-            rows.append({"psn": m.group(1), "line": line.rstrip("\n"), "superseded": True})
+            rows.append({"psn": m.group(1), "line": line.rstrip("\n"), "superseded": True, "body": m.group(3)})
     return rows
+
+
+def note_body(row):
+    """A note's cells after the PSN, word for word, as one list line keeps them."""
+    return row["body"] if row.get("superseded") else " · ".join(row["cells"][1:])
 
 
 def superseded_line(row):
     """The list line a hand-kept note row becomes once its card has a regenerated row: its cells, kept word for word, in a
     form that is not a table row."""
-    return "- `$%s` (superseded by its regenerated row): %s" % (row["psn"], " · ".join(row["cells"][1:]))
+    return "- `$%s` (%s): %s" % (row["psn"], _SUPERSEDED_LABEL, note_body(row))
+
+
+def unpublished_line(row):
+    """The list line a hand-kept note becomes while its card has no published row (UNPUBLISHED_HEADING)."""
+    return "- `$%s` (%s): %s" % (row["psn"], _UNPUBLISHED_LABEL, note_body(row))
+
+
+def notes_list(text, heading):
+    """The list lines under one heading of a notes text, up to the next heading."""
+    if heading not in text:
+        return []
+    part = text.split(heading, 1)[1].split("\n## ", 1)[0]
+    return [line for line in part.strip().splitlines() if line.startswith("- ")]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -2239,10 +2353,12 @@ def build_state_doc(summaries, august, drivers, notes_text):
     out.append("## Every card\n")
     out.append("`HS` keeps the August vocabulary (yes · decline · no-cmd6 · stageN; August's pre-2.0 label survives only in quoted archived rows), "
                "with `unverified` for a card that negotiated over a verify sector that cannot tell a dead link from data, or "
-               "without the line that says. `class` is the catalog pass's own "
+               "without the line that says, and `disagree` for a census whose capability row contradicts itself (hs_ok and "
+               "hs_active differ, or hs_ok=1 comes with an error). `class` is the catalog pass's own "
                "(plan section 4.2). `load` is the high-speed load arm's verdict: clean, FAILED, unproven (it ran and its "
-               "result is not proven), unusable (it ran and its transcript could not be used), n/a (the census did not verify "
-               "high speed, so no load verdict is the card's), `-` (it did not run). `capacity` is the capacity check's: "
+               "result is not proven), unusable (it ran and its transcript could not be used), `-` (it did not run); a "
+               "verdict taken behind a census that did not verify high speed carries the census's word in brackets, e.g. "
+               "`FAILED (census unverified)`. `capacity` is the capacity check's: "
                "verified (every modular wrap excluded and every point held), UNPROVEN with the reason, **FAKE** (the claimed "
                "range wraps), unusable, or `-` (it did not run). A card the expectation table flags counterfeit is marked "
                "**(counterfeit)**: its registers state what the card claims.\n")
@@ -2280,17 +2396,19 @@ def build_notes(summaries, august, notes_rows, expect, partial=(), withheld=()):
     by a CANARY of its own (withheld: [(summary, its blocking CANARY lines)]) named with the first of them, every card with
     a folder and no usable census named with its state, and every August card with no new transcript at its August row.
     A card with a regenerated row has no note row, whatever the old row said; that row is not dropped silently but listed,
-    word for word, under SUPERSEDED_HEADING, and a list an earlier run wrote there is carried on."""
+    word for word, under SUPERSEDED_HEADING. A withheld card has one row, its Withheld row: its hand-kept note is listed,
+    word for word, under UNPUBLISHED_HEADING. A list line an earlier run wrote under either heading is carried on, under
+    SUPERSEDED_HEADING while its card has a row here and under UNPUBLISHED_HEADING while it has none."""
     have = {s["psn"] for s in summaries}
     held = {s["psn"] for s, _ in withheld}
     partial_by_psn = {s["psn"]: s for s in partial}
     out = ["| PSN | Silicon key | MDT | Status |", "|---|---|---|---|"]
-    superseded = []
+    superseded, unpublished = [], []
     for row in notes_rows:
-        if row.get("superseded"):
-            superseded.append(row["line"])
-        elif row["psn"] in have:
+        if row["psn"] in have:
             superseded.append(superseded_line(row))       # the census row now exists
+        elif row.get("superseded") or row["psn"] in held:
+            unpublished.append(unpublished_line(row))     # the card has no published row now
         else:
             out.append(row["line"])
     for s, lines in withheld:
@@ -2324,23 +2442,28 @@ def build_notes(summaries, august, notes_rows, expect, partial=(), withheld=()):
                    % (psn, part["state"], ("" if part.get("provenance", "full") == "full"
                                            else " (a %s visit, %s, not a full seating)" % (part["provenance"], part["visit"])), ("; excluded: " + "; ".join("%s: %s" % kvp for kvp in sorted(part["excluded"].items())))
                       if part["excluded"] else ""))
-    kept = []
-    for line in superseded:
-        if line not in kept:
-            kept.append(line)
-    if kept:
-        out += ["", SUPERSEDED_HEADING, ""] + kept
+    for heading, lines in ((SUPERSEDED_HEADING, superseded), (UNPUBLISHED_HEADING, unpublished)):
+        kept = []
+        for line in lines:
+            if line not in kept:
+                kept.append(line)
+        if kept:
+            out += ["", heading, ""] + kept
     return "\n".join(out) + "\n"
 
 
-def isp_rows(summaries, expect):
+def isp_rows(summaries, expect, withheld=None):
     """(text, refusals): the candidate rows of every censused card, built by build_rows() exactly as cards-rows builds them
     (the table's keys and values cross-checked, a card already in the table kept, two transcripts of one card compared).
-    A transcript that is refused gets a comment saying why and no row, and is counted."""
+    A transcript that is refused gets a comment saying why and no row, and is counted. A card whose catalog row is
+    withheld by a CANARY of its own (withheld: {psn: its blocking CANARY lines}) keeps its candidate row, with a WITHHELD
+    comment naming the first of them, so that a row is not pasted without that CANARY being read."""
     entries = [(s["census"]["path"], (s["cold"] or {}).get("path")) for s in summaries if s["census"]]
     result = build_rows(entries, expect, CARDS_TABLE_PATH, strict=False)    # the table is read: an unreadable one raises
     text = cards_rows_text(result["new"], result["count"])
-    notes = ["' KEPT: PSN %s is already in the table with the same values; no row" % r["psn"] for r in result["kept"]]
+    notes = ["' WITHHELD: PSN %s: its catalog row is withheld by a CANARY of its own (%d; the first: %s); read it before this "
+             "card's row is added" % (psn, len(lines), lines[0]) for psn, lines in sorted((withheld or {}).items())]
+    notes += ["' KEPT: PSN %s is already in the table with the same values; no row" % r["psn"] for r in result["kept"]]
     notes += ["' REFUSED, no row: %s: %s" % (os.path.basename(p), why) for p, why in result["refused"]]
     return text + "".join(line + "\n" for line in notes), len(result["refused"])
 
@@ -2354,18 +2477,37 @@ def canary_step(line):
 # Step 0 is the seating itself: a build from uncommitted source or judging code, an expectation table or card-state
 # directory other than the committed one, a missing CANARY file or build.txt. Steps 1 and 7 are the cold and the closing
 # identify, whose findings are the card's identity. Then the census, the load arm and the capacity check, whose findings
-# are the catalog's. Step 6 (error_injection) is not here: how a card behaves under forced faults is a behaviour finding
-# the catalog records, not a reason to withhold it; nor are the suites and the formats.
+# are the catalog's. The runner's identifies between the steps (a write gate's pre-<step>, a recovery's R<n>) are
+# identifies as well, and their findings count as steps 1 and 7's. Step 6 (error_injection) is not here: how a card
+# behaves under forced faults is a behaviour finding the catalog records, not a reason to withhold it; nor are the suites
+# and the formats, except for the identity findings below.
 WRITE_BLOCKING_STEPS = ("0", "1", "4", "5", "6b", "7")
 # How far each blocks generate --write. A step-0 CANARY describes the build and the judging, not one card, so it refuses
-# the whole write. A CANARY of steps 1, 4, 5, 6b or 7 is that card's: its row is withheld from what is written, and
-# named in the notes, and every other card is written. Every one of them takes a card out of the high-speed candidacy.
+# the whole write. A CANARY of steps 1, 4, 5, 6b or 7, or of a gate or recovery identify, is that card's: its row is
+# withheld from what is written, and named in the notes, and every other card is written. Every one of them takes a card
+# out of the high-speed candidacy.
 SEATING_BLOCKING_STEPS = ("0",)
 CARD_BLOCKING_STEPS = ("1", "4", "5", "6b", "7")
+# A CANARY that says a transcript named another card, or could not be tied to this one, is the card's at whatever step
+# the runner recorded it (a suite's or a format's id included). The runner stops the visit on each of them (exit 30),
+# so such a folder is filed under _refused/ and is not read; a seating folder that carries one is withheld all the same.
+IDENTITY_CANARY_WORDS = ("IDENTITY-CHANGED", "IDENTITY-UNKNOWN", "CARD-GATE", "PSN-INVALID", "PSN-MISMATCH")
+
+
+def card_blocking(line):
+    """True for a CANARY line that withholds its card's row: one of CARD_BLOCKING_STEPS or of a gate or recovery
+    identify, or an identity finding (IDENTITY_CANARY_WORDS) at any step."""
+    step = canary_step(line)
+    if step is None:
+        return False
+    if step in CARD_BLOCKING_STEPS or is_gate_identify_step(step):
+        return True
+    parts = line.split(":", 2)
+    return len(parts) == 3 and parts[2].strip().startswith(IDENTITY_CANARY_WORDS)
 
 
 def _hs_canaries(summary):
-    return [c for c in summary["canaries"] if canary_step(c) in WRITE_BLOCKING_STEPS]
+    return [c for c in summary["canaries"] if canary_step(c) in SEATING_BLOCKING_STEPS or card_blocking(c)]
 
 
 def hs_doc(summaries, all_cards):
@@ -2428,7 +2570,9 @@ def behaviour_doc(summaries, expect):
                                        or dec["sdstat"]["video_speed_class"]):
             items.append("OBSERVED: SDXC card with a speed class and no CMD20 in SCR[32] (Table 5-23: mandatory for SDXC "
                          "when a speed class is supported)")
-        if s["hs_class"] in ("switches but misbehaves", "claims and fails", "unclassified"):
+        # pending D1 raises no crc_hs CANARY (the fingerprint is the driver's open defect, not the card's), so it is listed
+        # here for the desk
+        if s["hs_class"] in ("switches but misbehaves", "claims and fails", "unclassified", "pending D1"):
             items.append("OBSERVED: high-speed class %s (%s)" % (s["hs_class"], s["hs_reason"]))
         cap = s.get("capacity")
         if cap:
@@ -2580,9 +2724,11 @@ _BINARY_STAMP = re.compile(r"^\[SYSTEM\] run_test\.sh BINARY md5=([0-9a-f]{32})\
 _BUILD_STAMP = re.compile(r"^\[SYSTEM\] run_test\.sh BUILD clock_hz=([0-9]+) defines=([A-Za-z0-9_,]*)\s*$")
 # A line that says the measurement is not one to publish, whatever rows follow it. The benchmark prints the first four
 # around its write read-back (verifyRawWrite) and after a failed bulk or file transfer; the framework and run_test.sh
-# print the rest.
+# print the rest. A run that ran out of time is pnut-term-ts's "[SYSTEM] Timeout expired" (as parse_log reads it): the
+# terminal's session header names the timeout it was given ("Timeout: <n> seconds", "[SYSTEM] Timeout configured: ..."),
+# which every transcript carries and which is no fault.
 _FIGURE_REFUSALS = ("ERROR:", "VERIFY MISMATCH", "read-back FAILED", "read-back ALSO failed", "CONFIRMED WRITE CORRUPTION",
-                    "speed dropped", "STACK GUARD", "HANG SIGNATURE", "Timeout", "SILENCE STOP")
+                    "speed dropped", "STACK GUARD", "HANG SIGNATURE", "[SYSTEM] Timeout expired", "SILENCE STOP")
 FIGURES_MAX_HZ = 320_000_000        # the formally supported system clock; above it only --internal reads a transcript
 
 
@@ -2648,6 +2794,13 @@ def read_benchmark(path, internal=False):
             if not re.fullmatch(r"[\x21-\x7e]+", fields["pnm"]):
                 raise FigureRefused("%s: the CATALOG-CARD pnm=%r holds a byte that is not printable ASCII" % (name, fields["pnm"]))
             card = fields
+            # read_lines() made the white-space bytes ASCII does not count as white space '?', which is printable: the
+            # pnm is held to printable ASCII again in the bytes the transcript holds (this is the first card line)
+            untranslated = [l for l in _untranslated_lines(path) if l.startswith("CATALOG-CARD:")]
+            raw_pnm = re.search(r"(?:^|[ :])pnm=([^ \t\r\n]*)", untranslated[0]) if untranslated else None
+            if raw_pnm is None or not re.fullmatch(r"[\x21-\x7e]+", raw_pnm.group(1)):
+                raise FigureRefused("%s: the CATALOG-CARD pnm=%r holds a byte that is not printable ASCII"
+                                    % (name, raw_pnm.group(1) if raw_pnm else fields["pnm"]))
         elif line.startswith("CATALOG-ROW:"):
             fields = kv(line)
             if fields.get("instr") != "throughput":
@@ -3049,7 +3202,8 @@ def cmd_figures(args):
                                 % (seen[key], c["source"], c["card_id"], c["mhz"]))
         seen[key] = c["source"]
     unsealed = check_one_build(cards, args.sealed_md5, require_every_clock=args.write)
-    check_against_expect(cards, load_expect(args.expect))
+    expect = load_expect(args.expect)
+    check_against_expect(cards, expect)
     perf_scores(cards)
     banner = None
     if args.internal:
@@ -3083,11 +3237,25 @@ def cmd_figures(args):
             dropped = [g for g in gone if g[1] * 1_000_000 > FIGURES_MAX_HZ]
             gone = [g for g in gone if g not in dropped]
         if gone:
-            raise FigureRefused("--write would drop (card, clock) rows the table holds now and no transcript gives: %s%s" % (
+            # a card the expectation table does not hold at scope full can never give a transcript: check_against_expect
+            # refuses every one of it, so its rows can only be taken out of the document by hand
+            unsuppliable = sorted({psn for psn, _ in gone
+                                   if (expect.get("cards", {}).get(psn) or {}).get("scope") != "full"})
+            raise FigureRefused("--write would drop (card, clock) rows the table holds now and no transcript gives: %s%s%s" % (
                 ", ".join("%s@%s MHz" % g for g in gone),
                 "" if args.drop_above_supported or not any(g[1] * 1_000_000 > FIGURES_MAX_HZ for g in gone)
-                else " (a row above the formally supported 320 MHz is dropped only with --drop-above-supported)"))
-        total = len(set(old) | {c["psn"] for c in cards})
+                else " (a row above the formally supported 320 MHz is dropped only with --drop-above-supported)",
+                "" if not unsuppliable else
+                "; %s: the expectation table does not hold %s at scope full, so no transcript of %s is ever accepted and %s "
+                "rows must be removed from the document by hand" % (
+                    ", ".join("%s (scope %s)" % (psn, (expect.get("cards", {}).get(psn) or {}).get("scope", "not listed"))
+                              for psn in unsuppliable),
+                    "it" if len(unsuppliable) == 1 else "them", "it" if len(unsuppliable) == 1 else "them",
+                    "its" if len(unsuppliable) == 1 else "their")))
+        # the cards the new table holds: every transcript's, and an old card only while a row of it is kept (one whose
+        # every row --drop-above-supported dropped is not in the table, and is not counted)
+        kept_old = {psn for psn, card in old.items() if any((psn, mhz) not in dropped for mhz in card["designators"])}
+        total = len({c["psn"] for c in cards} | kept_old)
         claims = list(re.finditer(r"Benchmarked \((\d+) cards\)|\b(\d+) cards benchmarked\b", doc))
         if not claims:
             raise FigureRefused("the document carries no card-count claim ('Benchmarked (<n> cards)' or '<n> cards benchmarked'): "
@@ -3513,8 +3681,13 @@ def card_row(path, expect, cold_path=None, table_path=None):
                 base, lo[0][0], hi[0][0], status["group1_support"], "set" if status["high_speed_supported"] else "clear")
         if status["invalid"]:
             pass
-        elif vocab == "yes" and not status["high_speed_supported"]:
+        elif vocab in ("yes", "unverified") and not status["high_speed_supported"]:
+            # unverified is a census that says it switched (hs_ok=1) over a verify sector that cannot tell a dead link
+            # from data: the switch is still the census's claim
             differs("high speed", "the CMD6 status says High-Speed is not supported and the census says the card switched (%s)" % vocab)
+        elif status["high_speed_supported"] and vocab == "unverified":
+            differs("high speed", "the CMD6 status says High-Speed is supported and the census says the card switched without "
+                    "verifying it over a sector that tells a dead link from data (unverified)")
         elif status["high_speed_supported"] and vocab in ("decline", "no-cmd6"):
             differs("high speed", "the CMD6 status says High-Speed is supported and the census says %s" % vocab)
         elif status["high_speed_supported"] and vocab not in (None, "yes"):
@@ -3729,11 +3902,11 @@ def cmd_generate(args):
 
     notes_text = build_notes(summaries, august, notes_rows, expect, partial)
     state_text = build_state_doc(summaries, august, drivers_of(summaries), notes_text)
-    # what --write would withhold: every card with a CANARY of its own (steps 1, 4, 5, 6b, 7); the files under _generated/
+    # what --write would withhold: every card with a CANARY of its own (card_blocking()); the files under _generated/
     # keep every card, so its row can be read
-    withheld = {s["psn"]: [c for c in s["canaries"] if canary_step(c) in CARD_BLOCKING_STEPS] for s in summaries}
+    withheld = {s["psn"]: [c for c in s["canaries"] if card_blocking(c)] for s in summaries}
     withheld = {psn: lines for psn, lines in withheld.items() if lines}
-    isp_text, refusals = isp_rows(summaries, expect)
+    isp_text, refusals = isp_rows(summaries, expect, withheld)
     behaviour = behaviour_doc(summaries + partial, expect)
     if ignored:
         behaviour += "\n## Folders ignored\n\n" + "".join("- `%s`: %s\n" % kvp for kvp in ignored)
@@ -3760,8 +3933,16 @@ def cmd_generate(args):
           % (len(summaries), len(partial), out_dir))
     for s in partial:
         print("PARTIAL: $%s: %s" % (s["psn"], s["state"]))
-    for line in notes_text.split(SUPERSEDED_HEADING, 1)[1].strip().splitlines() if SUPERSEDED_HEADING in notes_text else []:
+    # what --write writes: the cards no CANARY of their own withholds, and notes that name the withheld ones
+    publish = [s for s in summaries if s["psn"] not in withheld]
+    held = [(s, withheld[s["psn"]]) for s in summaries if s["psn"] in withheld]
+    publish_notes = build_notes(publish, august, notes_rows, expect, partial, held)
+    # the note lines are the ones of the file this run writes: the preview's, or with --write the published notes'
+    shown_notes = publish_notes if args.write else notes_text
+    for line in notes_list(shown_notes, SUPERSEDED_HEADING):
         print("SUPERSEDED NOTE: %s" % line[2:])
+    for line in notes_list(shown_notes, UNPUBLISHED_HEADING):
+        print("UNPUBLISHED NOTE: %s" % line[2:])
     for psn, lines in sorted(withheld.items()):
         print("WITHHELD: $%s: %d card CANARY line(s), the first: %s" % (psn, len(lines), lines[0]))
     blocking = [c for s in summaries + partial for c in s["canaries"] if canary_step(c) in SEATING_BLOCKING_STEPS]
@@ -3786,14 +3967,11 @@ def cmd_generate(args):
         if refusals:
             print("REFUSED: --write with %d candidate row(s) refused; nothing under DOCs/ was touched" % refusals, file=sys.stderr)
             return 3
-        publish = [s for s in summaries if s["psn"] not in withheld]
         if not publish:
             print("REFUSED: --write with every regenerated card withheld by a CANARY of its own (%s) would replace "
                   "CARD-STATE.md with an empty catalog; nothing under DOCs/ was touched"
                   % ", ".join("$" + psn for psn in sorted(withheld)), file=sys.stderr)
             return 3
-        held = [(s, withheld[s["psn"]]) for s in summaries if s["psn"] in withheld]
-        publish_notes = build_notes(publish, august, notes_rows, expect, partial, held)
         publish_state = build_state_doc(publish, august, drivers_of(publish), publish_notes)
         write_text(os.path.join(args.cards_dir, "CARD-STATE.md"), publish_state)
         write_text(os.path.join(args.cards_dir, "CARD-STATE-NOTES.md"), publish_notes)

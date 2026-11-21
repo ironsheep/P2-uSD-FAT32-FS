@@ -2,8 +2,10 @@
 ''
 ''   File....... RT_apparatus_clockprobe.spin2
 ''   Purpose.... Apparatus probe: a clock-probe judgement made over no readings fails -- the
-''               sampler's run is refused aloud, the judges answer NO_JUDGEMENT, never 0, and the
-''               caller's count check fails -- and the judges count a known log exactly
+''               sampler's run is refused aloud, the log it finds is emptied, the judges answer
+''               NO_JUDGEMENT (-1), never 0, and the caller's count check fails -- and the judges
+''               count a known log exactly, behind and ahead of the counted time and at the
+''               edge of the allowance
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
@@ -11,17 +13,20 @@
 ''
 '' =================================================================================================
 ''
-'' A PROBE, NOT A SUITE, though it declares what it runs as a suite does: two tests of sub-checks
-'' (3 and 5, 8 in all), no single score and no card-dependent test.
+'' A PROBE, NOT A SUITE, though it declares what it runs as a suite does: three tests of sub-checks
+'' (3, 3 and 5, 11 in all), no single score and no card-dependent test.
 ''   test 1  a run of the sampler is judged as the clock suites judge one: the readings it needs
 ''           were taken, none is outside the counted time and none stepped back
-''   test 2  the judges' known answers for a planted log: one reading outside, one step back, and
-''           no step-back judgement over a single reading
-'' Built as it stands, test 1 asks for a run from a sampler that was never started, so the run is
-'' refused with a note, no reading is kept, both judges answer NO_JUDGEMENT and the count check
-'' fails: test 1 fails on all three checks. Built with -D CONTROL, test 1 judges a planted log of
-'' CONTROL_READINGS consistent readings instead, and passes. Each build is judged against its own
-'' .expect by tools/run_apparatus.sh.
+''   test 2  over an empty log both judges answer -1, the value NO_JUDGEMENT is documented as
+''   test 3  the judges' known answers for a planted log: two readings outside (one behind the
+''           counted time, one ahead), two at the allowance's edge and inside, three step backs,
+''           and no step-back judgement over a single reading
+'' Built as it stands, test 1 first plants the control's log of CONTROL_READINGS consistent
+'' readings, then asks for a run from a sampler that was never started. samplerGo() empties the
+'' log and refuses with a note, so no reading is kept, both judges answer NO_JUDGEMENT and the
+'' count check fails: test 1 fails on all three checks. A refusal that left the planted log in
+'' place would let test 1 pass. Built with -D CONTROL, test 1 judges the planted log itself, and
+'' passes. Each build is judged against its own .expect by tools/run_apparatus.sh.
 ''
 '' The driver is declared (the clock probe declares it) and never started; no SD card is touched.
 ''
@@ -41,15 +46,15 @@ CON
 
      SUITE_STACK_LONGS = 1024
 
-     EXPECT_TESTS      = 2
-     EXPECT_CHECKS     = 3 + 5                          ' test 1's three, test 2's five
+     EXPECT_TESTS      = 3
+     EXPECT_CHECKS     = 3 + 3 + 5                      ' tests 1 to 3
 
      PERIOD_MS         = 500                            ' the clock suites' sampling period
      BASE_SECS         = 1_000_000_000                  ' the time a planted log counts from
      TOL_SECS          = 2                              ' the clock suites' allowance
      MIN_READINGS      = 5                              ' the clock suites' floor (SAMPLES_SETTLED_MIN)
      CONTROL_READINGS  = 6                              ' the control's log: readings at 0, 500, ... 2_500 ms
-     KNOWN_READINGS    = 4                              ' test 2's log
+     KNOWN_READINGS    = 7                              ' test 3's log
 
 ' The clock probe's driver is built as the clock suites build it.
 #pragma exportdef SD_INCLUDE_ALL
@@ -75,18 +80,24 @@ DAT { fixtures }
     ctlSecs         LONG    BASE_SECS + 0, BASE_SECS + 0, BASE_SECS + 1, BASE_SECS + 1, BASE_SECS + 2, BASE_SECS + 2
     ctlMs           LONG    0, 500, 1_000, 1_500, 2_000, 2_500
 
-' Test 2's log. Reading 2 is BASE_SECS + 10 at 2 s: 8 s from the counted time, outside TOL_SECS.
-' Reading 3 is BASE_SECS + 3 at 3 s: on the counted time, and earlier than reading 2. The other
-' two are on the counted time and in order. One outside, one step back.
-    knownSecs       LONG    BASE_SECS + 0, BASE_SECS + 1, BASE_SECS + 10, BASE_SECS + 3
-    knownMs         LONG    0, 1_000, 2_000, 3_000
+' Test 3's log, one reading a second; the counted time of reading n is BASE_SECS + n. Each
+' reading's distance from it, in seconds:
+'   reading  0   1   2   3   4   5   6
+'   secs     +0  +1  +4  +3  +1  +8  +4     (over BASE_SECS)
+'   distance  0   0  +2   0  -3  +3  -2
+' With TOL_SECS 2, readings 2 and 6 sit on the edge, inside, and readings 4 (behind) and 5
+' (ahead) are one second past it: two outside. A judge without the ABS counts 1, one that tests
+' >= counts 4, and one whose allowance is 1 s wider counts 0. Readings 3 (3 < 4), 4 (1 < 3) and 6
+' (4 < 8) are earlier than the one before: three step backs.
+    knownSecs       LONG    BASE_SECS + 0, BASE_SECS + 1, BASE_SECS + 4, BASE_SECS + 3, BASE_SECS + 1, BASE_SECS + 8, BASE_SECS + 4
+    knownMs         LONG    0, 1_000, 2_000, 3_000, 4_000, 5_000, 6_000
 
 PUB go() | suiteCog
 '' Probe entry point: cog 0 declares what the probe runs, launches the body on cog 1, watches it,
 '' prints the totals and END_SESSION, exactly as a suite does.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
-    utils.declareSuite(EXPECT_TESTS, EXPECT_CHECKS, 0)                 ' two tests of sub-checks, no card-dependent test
+    utils.declareSuite(EXPECT_TESTS, EXPECT_CHECKS, 0)                 ' three tests of sub-checks, no card-dependent test
     utils.declareScores(0, 0)                                          ' no single score: every test scores its record
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
@@ -113,10 +124,9 @@ PRI runTests() | nBad, nBack, bPlanted
 
     utils.startTest(@"a sampler run judged as the clock suites judge one (FAILS as built: the sampler was never started)")
     utils.setCheckCountPerTest(3)
-#ifdef CONTROL
     cp.testPlantSamples(@ctlSecs, @ctlMs, CONTROL_READINGS)
-#else
-    cp.samplerRunStopwatch(PERIOD_MS)                   ' refused, with a note: no sampler runs
+#ifndef CONTROL
+    cp.samplerRunStopwatch(PERIOD_MS)                   ' refused, with a note: no sampler runs, and the planted log is emptied
     cp.samplerStopRun()
 #endif
     nBad := cp.samplesOutside(BASE_SECS, TOL_SECS)
@@ -126,15 +136,23 @@ PRI runTests() | nBad, nBack, bPlanted
     utils.evaluateSubValue(nBack, @"readings earlier than the one before", 0)
     utils.showSubTestResults()
 
-    utils.startTest(@"the judges' known answers: one reading outside, one step back, and no step-back judgement over one reading (must pass)")
+    utils.startTest(@"over an empty log both judges answer -1, never 0 (must pass)")
+    utils.setCheckCountPerTest(3)
+    bPlanted := cp.testPlantSamples(@knownSecs, @knownMs, 0)
+    utils.evaluateSubBool(bPlanted, @"the empty log was planted", true)
+    utils.evaluateSubValue(cp.samplesOutside(BASE_SECS, TOL_SECS), @"samplesOutside() of an empty log", -1)
+    utils.evaluateSubValue(cp.samplesStepBack(), @"samplesStepBack() of an empty log", -1)
+    utils.showSubTestResults()
+
+    utils.startTest(@"the judges' known answers: two readings outside, behind and ahead, two on the edge inside, three step backs, and no step-back judgement over one reading (must pass)")
     utils.setCheckCountPerTest(5)
     bPlanted := cp.testPlantSamples(@knownSecs, @knownMs, KNOWN_READINGS)
     utils.evaluateSubBool(bPlanted, @"the known log was planted", true)
-    utils.evaluateSubValue(cp.sampleCount(), @"sampleCount() of the known log", KNOWN_READINGS)
-    utils.evaluateSubValue(cp.samplesOutside(BASE_SECS, TOL_SECS), @"samplesOutside() of the known log", 1)
-    utils.evaluateSubValue(cp.samplesStepBack(), @"samplesStepBack() of the known log", 1)
+    utils.evaluateSubValue(cp.sampleCount(), @"sampleCount() of the known log", 7)
+    utils.evaluateSubValue(cp.samplesOutside(BASE_SECS, TOL_SECS), @"samplesOutside() of the known log", 2)
+    utils.evaluateSubValue(cp.samplesStepBack(), @"samplesStepBack() of the known log", 3)
     cp.testPlantSamples(@knownSecs, @knownMs, 1)
-    utils.evaluateSubValue(cp.samplesStepBack(), @"samplesStepBack() over a single reading", cp.NO_JUDGEMENT)
+    utils.evaluateSubValue(cp.samplesStepBack(), @"samplesStepBack() over a single reading", -1)
     utils.showSubTestResults()
 
 con { license }

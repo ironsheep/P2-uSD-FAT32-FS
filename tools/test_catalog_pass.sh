@@ -5,21 +5,23 @@
 # Usage:  tools/test_catalog_pass.sh
 #
 # It builds a scratch project (a copy of the runner, its libraries, the roster and the expectation table in a
-# directory named tools/, a git repository holding placeholder sources, a stub run_test.sh, a stub compile_one.sh
-# and stub pnut-ts / pnut-term-ts on PATH), then drives catalog_pass.sh through the cases below. The stub
+# directory named tools/, a git repository holding placeholder sources, a stub run_test.sh and stub pnut-ts /
+# pnut-term-ts on PATH), then drives catalog_pass.sh through the cases below. The stub
 # run_test.sh pops the next scripted outcome (an exit code and a transcript from test_catalog_generate.py's fixtures,
 # or one this file derives from them) for the program it is asked to run, and logs every call, so each case can assert
 # what ran, in what order, and what did not run. Every transcript the stub hands back carries a line of its own (the
 # real ones carry timestamps), and a CLOCK line when the fixture has none, as every program prints one.
 #
 # Cases: dry runs (violet, a counterfeit, a never-format PSN in each layer, a cannot-run card) run nothing; a PSN
-# mismatch, a CID that names another card, a never-format CID (the real $0000_0E2F row, a near miss, the floor alone), a
-# bad CRC-7, a missing CID, two CID reads that disagree and every incomplete step-1 transcript abort before the format;
+# mismatch, a CID that names another card, a never-format CID (the real $0000_0E2F row, a near miss, a CID carrying the
+# never-format serial number), a bad CRC-7, a missing CID, a mid_match of 0 (the manufacturer ID init read is not the
+# CID's) and every incomplete step-1 transcript abort before the format;
 # the happy path; a red suite triggers an identify, the gate and a reformat; run_test.sh exit 1, 2, 64 and others stop
 # the visit; a counterfeit adds the capacity check; a hang with an answering card reformats and goes on; a hang with a
 # silent card skips the rest; every step's transcript is compared with step 1's; a moved md5, a stale table, a dirty
-# table, a dirty judging tool and a wrong pnut-ts refuse the visit; folders are promoted only after the gate and refused
-# visits are kept apart; --census-only has a folder of its own; the md5 table is written by the runner's own mode; the
+# table, a dirty judging tool and a wrong pnut-ts refuse the visit; the folder moves when the visit ends (a full visit
+# ending 0, 10 or 11 supersedes <PSN>/) and refused visits are kept apart; --census-only has a folder of its own; the
+# md5 table is written by the runner's own mode; the
 # real run_test.sh builds, pins the md5, quotes its cache directory and takes only a log this run made.
 # The write gate: an identify that meets step 1's whole standard runs straight before every write (each format attempt,
 # each suite, the load arm, the capacity check, every reformat), and every way it can fail (no answer, any exit but 0,
@@ -92,6 +94,8 @@ drift=""
 printf 'BIN %s%s%s\n' "$base" "$defs" "$drift" > "${src%.spin2}.bin"
 have="$(md5s < "${src%.spin2}.bin")"
 if [ "$bo" -eq 1 ]; then
+    # STUB_BO_HOOK_AT=<program> STUB_BO_HOOK=<command>: the command runs at that program's pre-flight build
+    [ "${STUB_BO_HOOK_AT:-}" != "$base" ] || eval "$STUB_BO_HOOK"
     [ "${STUB_BO_FAIL:-}" != "$base" ] || { echo "stub: compile failed"; exit 1; }
     [ "${STUB_BO_LIE:-}" != "$base" ] || have="ffffffffffffffffffffffffffffffff"
     echo "BUILD-ONLY: ${src%.spin2}.bin md5=$have"
@@ -248,19 +252,32 @@ mkrefused() {
 mkrefused ident_other wrong-card fmt_refused_wrong.log
 mkrefused ident_violet never-format fmt_refused_never.log
 mkrefused none unread fmt_refused_unread.log
+# a stuck line: the formatter read a CID whose bytes 0-14 are all equal, printed it, and refused it unread
+{ echo "[2026-11-20T10:00:00.000] Cog0  REG-CID: \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55 \$55"
+  sed 's/CID-READ: status=-7/CID-READ: status=0/' "$STUB/fixtures/fmt_refused_unread.log"; } > "$STUB/fixtures/fmt_refused_stuck.log"
+# the formatter could not initialize the card: no CID, no FORMAT-REFUSED line (isp_format_utility openCard)
+{ echo "[2026-11-20T10:00:00.000] Cog0  CLOCK: 270000000"
+  echo "[2026-11-20T10:00:00.000] Cog0  ERROR: Could not initialize SD card"
+  echo "[2026-11-20T10:00:00.000] Cog0  FORMAT FAILED!"; } > "$STUB/fixtures/fmt_initfail.log"
+# a gate identify whose card needed the driver's recovery ladder at init
+sed 's/recovery: state 0 runs 0 rung reached 0 recovered at 0/recovery: state 0 runs 1 rung reached 2 recovered at 2/' \
+    "$STUB/fixtures/ident_violet.log" > "$STUB/fixtures/ident_ladder.log"
+# a census that exited 0 with 'instrument ok' and names the card, and printed no capability row: no answer
+grep -av 'op=capability' "$STUB/fixtures/census_yes.log" > "$STUB/fixtures/census_nocap.log"
 mkfix ident_lerdisk ident_max.log --psn 5BFECCD8
 # the real $0000_0E2F CID bytes under an L1 that names $0000_0F14: what the card gate's table row must stop
 sed 's/REG-CID: .*/REG-CID: $12 $34 $56 $41 $53 $54 $43 $00 $20 $00 $00 $0E $2F $01 $76 $A1/' "$STUB/fixtures/ident_violet.log" > "$STUB/fixtures/ident_e2f_real.log"
 # a near miss of that row (bytes 0-7 equal, another serial number, CRC-7 computed) under a text that names the same serial number
 mkfix ident_violet ident_near.log --psn 00000E30
-# the floor alone: no row, no near miss (MID changed), a CID that carries $0000_0E2F, under an L1 that names $0000_0F14
+# a CID that carries $0000_0E2F in bytes 9-12 (one bit from that row's key: byte 0 changed) under an L1 that names
+# $0000_0F14: the table's never-format-psn rule, reported as FLOOR, refuses it before the distance is read
 mkfix ident_violet ident_floor.log --cid-psn 00000E2F --set-byte 0=13
 # the CID's own serial number is not the one the text prints (a CRC-7 that checks): the join
 mkfix ident_lerdisk ident_join.log --cid-psn 000001F5
 grep -av 'CLOCK' "$STUB/fixtures/ident_violet.log" > "$STUB/fixtures/ident_noclock.log"
 # a failing mount test that the generator sets aside on a dummy-CRC card (its premise is a real data CRC)
 sed 's/Test #4: .*/Test #4: Probe CRC mismatch does not leave sector 0 cached/' "$STUB/fixtures/suite_fail.log" > "$STUB/fixtures/suite_fail_setaside.log"
-# two CID reads that disagree
+# a mid_match of 0: the manufacturer ID the driver's init read is not the CID's byte 0
 sed 's/mid_match=1/mid_match=0/' "$STUB/fixtures/ident_violet.log" > "$STUB/fixtures/ident_midmatch0.log"
 # incomplete cold identifies
 grep -av 'IDENTIFY-RESULT' "$STUB/fixtures/ident_violet.log" > "$STUB/fixtures/ident_noresult.log"
@@ -310,7 +327,8 @@ CRC="SD_RT_crc_validation_tests"; REG="SD_RT_register_tests"; MB="SD_RT_multiblo
 MNT="SD_RT_mount_tests"; EI="SD_RT_error_injection_tests"; HS="SD_hs_load_arm"; CAP="SD_capacity_check"
 reset() {
     rm -rf "$STUB/q" "$STUB/default" "$STUB/calls.txt" "$STUB/args.txt" "$STUB/term_calls.txt" "$STUB/count" "$T/logs" "$P/tools/logs"
-    unset STUB_DRIFT STUB_NOCLOCK STUB_NOUNIQUE CATALOG_EXPECT CATALOG_CARDS_DIR STUB_BO_FAIL STUB_BO_LIE STUB_HOOK_AT STUB_HOOK FAKE_TS
+    unset STUB_DRIFT STUB_NOCLOCK STUB_NOUNIQUE CATALOG_EXPECT CATALOG_CARDS_DIR STUB_BO_FAIL STUB_BO_LIE STUB_HOOK_AT STUB_HOOK FAKE_TS \
+          STUB_BO_HOOK_AT STUB_BO_HOOK
     mkdir -p "$STUB/q" "$STUB/default"
     # a healthy card: violet by default
     printf '0 ident_violet.log\n' > "$STUB/default/SD_card_identify"
@@ -506,10 +524,11 @@ expect_lacks "a near miss is not the floor" "$(canary 00000E30)" "FLOOR"
 reset
 queue SD_card_identify "0 ident_floor.log"
 run '$00000F14'
-expect_eq "a CID that carries the floor PSN alone exits 20" "$RC" 20
-expect_has "the floor alone is stopped by the floor" "$(canary 00000F14)" "FLOOR"
-expect_lacks "the floor alone is not a table row" "$(canary 00000F14)" "never-format row"
-expect_eq "the floor alone: nothing but the identify ran" "$(calls)" "$IDN "
+expect_eq "a CID that carries the never-format serial number exits 20" "$RC" 20
+expect_has "the never-format serial number is stopped as FLOOR" "$(canary 00000F14)" "FLOOR"
+expect_has "the never-format serial number is stopped by the table's row of that card" "$(canary 00000F14)" "the serial number of the card that table line"
+expect_lacks "the never-format serial number is not the never-format row's key" "$(canary 00000F14)" "never-format row"
+expect_eq "the never-format serial number: nothing but the identify ran" "$(calls)" "$IDN "
 
 reset
 queue SD_card_identify "0 ident_join.log"       # CID bytes 9-12 say $01F5, every text says $01F4
@@ -521,7 +540,7 @@ expect_eq "the join: nothing but the identify ran" "$(calls)" "$IDN "
 reset
 queue SD_card_identify "0 ident_midmatch0.log"
 run '$00000F14'
-expect_eq "two CID reads that disagree exit 20" "$RC" 20
+expect_eq "a mid_match of 0 exits 20" "$RC" 20
 expect_has "mid_match=0 is named" "$(canary 00000F14)" "MID-MATCH"
 expect_eq "mid_match=0: nothing but the identify ran" "$(calls)" "$IDN "
 
@@ -708,7 +727,7 @@ expect_lacks "happy path: no reformat after a green run except the one the load 
 expect_has "happy path: the pre-reformat identify has its own transcript" "$(ls "$D")" "pre-rf1-identify-before-rf1.log"
 expect_has "happy path says every step ran" "$OUTTXT" "DONE: every step ran or was skipped by scope"
 
-# an earlier seating is moved aside, never overwritten, and only when the next one passes the gate
+# an earlier seating is moved aside, never overwritten, and only when the next visit ends as a full one ending 0, 10 or 11
 reset
 run '$00000F14'
 run '$00000F14'
@@ -896,12 +915,37 @@ queue SD_format_card "0 fmt_nocid.log"           # FORMAT SUCCESSFUL with no REG
 run '$00000F14'
 expect_eq "a successful format that prints no CID stops the visit" "$RC" 30
 expect_has "the unnamed format is recorded" "$(canary 00000F14)" "prints no REG-CID"
+# a format that failed on the card's side names no card when it stopped before the CID read: plan section 4.1's
+# "ran, and did not pass", a CANARY and a retry behind its own gate, never the infrastructure stop
+for fx in "0 format_fail.log" "5 fmt_initfail.log" "4 fmt_initfail.log"; do
+    reset
+    queue SD_format_card "$fx"
+    run '$00000F14'
+    expect_eq "a failed format that prints no CID ($fx) is retried and the visit goes on" "$RC" 0
+    expect_eq "a failed format that prints no CID ($fx): its gate, then the retry, then the suites" "$(calls | sed 's/SD_RT_.*//')" "$IDN $FMT $IDN $FMT $IDN "
+    expect_lacks "a failed format that prints no CID ($fx) is no identity fault" "$(canary 00000F14)" "IDENTITY-UNKNOWN"
+done
 reset
-queue SD_format_card "0 format_fail.log"         # a failed format that names no card: the bench build always names it first
+queue SD_format_card "5 fmt_initfail.log"
 run '$00000F14'
-expect_eq "a failed format that prints no CID stops the visit" "$RC" 30
-expect_has "the failed, unnamed format is IDENTITY-UNKNOWN" "$(canary 00000F14)" "IDENTITY-UNKNOWN"
-expect_eq "a failed, unnamed format is not retried" "$(calls)" "$IDN $FMT "
+expect_has "a failed format's exit 5 is a CANARY" "$(canary 00000F14)" "step 2: run_test.sh exit 5 (ran, did not pass cleanly)"
+reset
+queue SD_format_card "5 fmt_initfail.log"
+queue SD_format_card "5 fmt_initfail.log"
+run '$00000F14'
+expect_eq "a format that fails twice on the card's side ends 11, not 30" "$RC" 11
+expect_has "the second failure is the formatter failing twice" "$(canary 00000F14)" "step 2: the formatter failed twice"
+expect_lacks "two failures on the card's side write nothing more" "$(calls)" "SD_RT_"
+expect_eq "two failures on the card's side: a seating, under <PSN>/" "$(tail -1 "$T/logs/catalog/00000F14/build.txt")" "visit_exit=11"
+# a stuck line: the formatter printed the CID it read and refused it unread; the refusal, not a change of card
+reset
+queue SD_format_card "5 fmt_refused_stuck.log"
+run '$00000F14'
+expect_eq "a formatter that refuses a stuck CID as unread blocks the writes (11), not 30" "$RC" 11
+expect_has "the stuck-CID refusal is recorded" "$(canary 00000F14)" "FORMAT-REFUSED reason=unread"
+expect_has "the stuck-CID refusal carries the identity comparison" "$(canary 00000F14)" "SAME-CARD REFUSED"
+expect_lacks "a stuck-CID refusal is not an identity fault" "$(canary 00000F14)" "IDENTITY-CHANGED"
+expect_eq "a stuck-CID refusal is not retried; the read-only steps run" "$(calls)" "$IDN $FMT $CEN $IDN "
 reset
 queue SD_card_census "0 census_nocid.log"        # a census that exited 0 must name the card by its CID
 run '$00000F14'
@@ -1180,8 +1224,9 @@ reset
 queue SD_format_card "0 format_fail_cid.log"
 queue SD_format_card "0 format_fail_cid.log"
 run '$00000F14'
-expect_eq "two failed formats end the visit with WRITES BLOCKED (11), not 0" "$RC" 11
-expect_has "the final message says writes were blocked" "$OUTTXT" "WRITES BLOCKED"
+expect_eq "two failed formats end the visit with NOT PUT THROUGH EVERY STEP (11), not 0" "$RC" 11
+expect_has "the final message says the card was not put through every step" "$OUTTXT" "NOT PUT THROUGH EVERY STEP"
+expect_has "the final message says writes were blocked" "$OUTTXT" "the writes were blocked"
 expect_lacks "two failed formats: no writing suite ran" "$(calls)" "SD_RT_"
 expect_has "the census still ran (read-only)" "$(calls)" "SD_card_census"
 expect_has "the skipped writing steps are canaries" "$(canary 00000F14)" "skipped: the volume is unknown"
@@ -1386,6 +1431,9 @@ run '$00000F14'
 expect_eq "a census that exited 5 and did not switch: the visit ends 11, not 0" "$RC" 11
 expect_has "step 5 is skipped by failure, naming the census's exit" "$(grep '^5	' "$T/logs/catalog/00000F14/steps.tsv")" "step 4 did not end clean (run_test.sh exit 5"
 expect_has "that skip is a canary" "$(canary 00000F14)" "step 5: skipped: step 4 did not end clean"
+expect_has "a skip by failure with no blocked write is named as one" "$OUTTXT" "NOT PUT THROUGH EVERY STEP: 1 step(s) were skipped by failure"
+expect_lacks "nothing blocked the writes there, and the final line does not say so" "$OUTTXT" "WRITES BLOCKED"
+expect_lacks "nothing blocked the writes there: no blocked-writes clause" "$OUTTXT" "the writes were blocked"
 reset
 queue SD_card_census "0 census_decline_broken.log"
 run '$00000F14'
@@ -1559,6 +1607,73 @@ reset
 queue SD_card_identify "0 ident_shortsn.log"
 run '$00000F14'
 expect_lacks "a short serial number's canary never prints the literal flag value" "$(canary 00000F14)" "serial number '1'"
+
+# --- a hang after the writes are blocked: the identify after it runs, and no reformat --------------------------------------
+reset
+queue SD_format_card "5 fmt_refused_unread.log"
+queue SD_card_census "3 census_yes.log"
+run '$00000F14'
+expect_eq "a census hang after an unread refusal ends 11" "$RC" 11
+expect_eq "a census hang after an unread refusal: the identify after it, the closing identify, and no reformat" "$(calls)" "$IDN $FMT $CEN $IDN $IDN "
+expect_lacks "no format ran after the census" "$(calls | sed 's/.*SD_card_census CENSUS_ONESHOT SD_DBG_HSPEED//')" "$FMT"
+expect_has "the run says why it did not reformat" "$OUTTXT" "the writes are blocked, so no reformat"
+
+# --- a write gate's identify and a recovery identify are judged as identifies ----------------------------------------------
+reset
+idq 2 "0 ident_violet.log"
+queue SD_card_identify "0 ident_ladder.log"      # the gate of 3b: the card needed the recovery ladder at init
+run '$00000F14'
+expect_eq "a gate identify that needed the ladder is a canary, and the visit goes on" "$RC" 0
+expect_has "the ladder at the gate of 3b is a CANARY naming that gate" "$(canary 00000F14)" "step pre-3b: recovery ladder ran 1 time"
+reset
+queue SD_RT_mount_tests "3 suite_hang.log"
+idq 6 "0 ident_violet.log"
+queue SD_card_identify "0 ident_ladder.log"      # the identify after the hang ran the ladder to recover the card
+run '$00000F14'
+expect_has "the rung that recovered the card after a hang is a CANARY naming the recovery identify" "$(canary 00000F14)" "step R1: recovery ladder ran 1 time(s), rung 2 reached, recovered at rung 2"
+
+# --- one definition of a census that ended clean ---------------------------------------------------------------------------
+reset
+queue SD_card_census "0 census_nocap.log"
+run --census-only '$00000F14'
+expect_eq "census-only: a census that exited 0 with no answer ends 11" "$RC" 11
+expect_has "census-only: the census's missing answer is named" "$(canary 00000F14)" "CENSUS INCOMPLETE: the census did not end clean (run_test.sh exit 0, instrument ok, answers=0)"
+
+# --- the never-format marker files are on record, and a change before step 1's check refuses ------------------------------
+reset
+run '$00000F14'
+for f in CARD-STATE.md CARD-STATE-NOTES.md; do
+    expect_has "build.txt records the marker file $f by its hash" "$(cat "$T/logs/catalog/00000F14/build.txt")" \
+        "pin-info: $f hash=$(git -C "$P" hash-object "$P/DOCs/cards/$f") state=clean"
+done
+reset
+STUB_HOOK_AT=1 STUB_HOOK='echo "a line added during the visit" >> "$SD/../DOCs/cards/CARD-STATE.md"' run '$00000F14'
+git -C "$P" checkout -q -- DOCs/cards/CARD-STATE.md
+expect_eq "a marker file that changed during the visit refuses it before anything is written" "$RC" 20
+expect_has "the changed marker file is named" "$(canary 00000F14)" "MARKER-FILE-CHANGED: CARD-STATE.md"
+expect_eq "a changed marker file: nothing but the identify ran" "$(calls)" "$IDN "
+
+# --- the md5s each step expects are read from the pinned table ----------------------------------------------------------
+reset
+sed "/SD_RT_mount_tests.bin/s/\`[0-9a-f]\{32\}\` |\$/\`00000000000000000000000000000000\` |/" "$T/catalog_md5_expected.md" > "$W/table.edited"
+expect_eq "the edited table differs from the committed one in one row" "$(diff "$T/catalog_md5_expected.md" "$W/table.edited" | grep -c '^>')" 1
+STUB_BO_HOOK_AT=SD_card_identify STUB_BO_HOOK="cp '$W/table.edited' \"\$SD/catalog_md5_expected.md\"" run '$00000F14'
+expect_eq "the tree's md5 table, edited during the pre-flight builds, changes nothing" "$(cat "$T/catalog_md5_expected.md" | grep -c '00000000000000000000000000000000')" 1
+git -C "$P" checkout -q -- tools/catalog_md5_expected.md
+expect_eq "an md5 table edited during the pre-flight builds: the visit runs from the pinned copy" "$RC" 0
+expect_eq "an md5 table edited during the pre-flight builds: every step ran" "$(calls)" "$HAPPY"
+
+# --- a folder that cannot be moved: the records say the exit the script gives ---------------------------------------------
+reset
+run '$00000F14'
+: > "$T/logs/catalog/_superseded"                 # a file where the superseded folder must go
+run '$00000F14'
+rm -f "$T/logs/catalog/_superseded"
+expect_eq "a visit whose folder cannot be moved exits 30" "$RC" 30
+WD="$(ls -d "$T/logs/catalog"/_work-00000F14-* 2>/dev/null | tail -1)"
+expect_eq "the unmoved folder's build.txt ends with the exit the script gave" "$(tail -1 "$WD/build.txt" 2>/dev/null)" "visit_exit=30"
+expect_eq "the unmoved folder's steps.tsv ends with that exit" "$(tail -1 "$WD/steps.tsv" 2>/dev/null | cut -f1,3,4)" "visit	end	30"
+expect_has "the end row names the failed move" "$(tail -1 "$WD/steps.tsv" 2>/dev/null)" "could not be moved"
 
 # --- run_regression.sh's reformat: its own card gate, the formatter's bench build for that card, its refusal ------------
 rr() { OUTTXT="$(cd "$T" && ./run_regression.sh --reformat-only 2>&1)"; RC=$?; }

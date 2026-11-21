@@ -9,7 +9,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... FEB 2026
-''   Updated.... 20 NOV 2026
+''   Updated.... 21 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -51,18 +51,26 @@
 '' card, so a card that clones a table card's CID is judged against that card's answers, which
 '' reads as a failure where the two cards differ, never as a pass.
 ''
-'' Tests 4, 6, 14, 15 and 16 judge the card against the specification as well as the driver's
-'' delivery of the register: CSD_STRUCTURE, TRAN_SPEED, SCR_STRUCTURE, SD_BUS_WIDTHS, DAT_BUS_WIDTH,
-'' SECURED_MODE, SD_CARD_TYPE, SPEED_CLASS and the OCR's voltage window are fields the specification
-'' fixes, and a register delivered out of place breaks them. A card that departs from the
-'' specification there fails them although the driver delivered what the card sent.
+'' Tests 4, 5, 6, 12, 14, 15, 16 and 17 judge the card against the specification as well as the
+'' driver's delivery of the register: CSD_STRUCTURE, the CSD's and the CID's CRC-7 byte, TRAN_SPEED,
+'' SCR_STRUCTURE, SD_BUS_WIDTHS, DAT_BUS_WIDTH, SECURED_MODE, SD_CARD_TYPE, SPEED_CLASS, the OCR's
+'' voltage window and an SDHC/SDXC card's SECTOR_SIZE of 7Fh are fields the specification fixes, and
+'' a register delivered out of place breaks them. A card that departs from the specification there
+'' fails them although the driver delivered what the card sent. For tests 5 and 12 that includes a
+'' card the table does not hold whose byte 15 is not the CRC-7 of its bytes 0-14 and is not $00:
+'' it is judged, and fails, whether or not the card computes a CRC-7 at all.
 ''
-'' NO CATALOG CARD RUNS THE DUMMY-CRC LIMB. The limb of test 18 that shows a corrupt register CRC is
-'' not refused on a card that sends a dummy data CRC runs only for a card the table records as
-'' sending one, and no row of the table does: the table's dummy-CRC counterfeits store a byte 15
+'' NO CATALOG CARD RUNS THE DUMMY-CRC LIMB, so the readCIDRaw() clause that the register CRC check
+'' is skipped on a card whose cardWarnings() carries CW_NO_DATA_CRC is asserted on no catalog card,
+'' the counterfeits whose init sets that flag included. The limb of test 18 that shows a corrupt
+'' register CRC is not refused on such a card runs only for a card the table records as sending a
+'' dummy data CRC, and no row of the table does: the table's dummy-CRC counterfeits store a byte 15
 '' their key does not give, so findCard() never finds them, and on them tests 18 to 20 and 27 are
-'' NOT RUN with the premise that the card is not in the table. The driver offers no hook that sets
-'' CW_NO_DATA_CRC on a card that sends a real CRC, so the limb has no forced path either.
+'' NOT RUN with the premise that the card is not in the table. The limb is not keyed on the
+'' driver's own CW_NO_DATA_CRC instead: whether a listed test runs, and what it counts, is the card
+'' table's or the card's to decide, never the answer of the driver under test. The driver offers
+'' no hook that sets CW_NO_DATA_CRC on a card that sends a real CRC, so the limb has no forced path
+'' either.
 ''
 '' THE REGISTER HOOKS. fetchDataRegisterOnce() sends CMD9, CMD10, CMD6, ACMD51 and ACMD13 outside
 '' the command path the R1 and silent-card hooks sit in, so two hooks of their own reach it:
@@ -173,8 +181,10 @@ CON
      ' byte 15, bits 7:1, over the 120 bits of bytes 0-14; bit 0 is always 1
      CRC7_COVERED_BYTES     = 15
 
-     ' The byte 15 a card that computes no register CRC-7 stores in its CSD and CID: $00, which no
-     ' computed byte 15 can be, since its stop bit is always 1
+     ' The byte 15 the catalog's counterfeits that compute no register CRC-7 store in their CSD and
+     ' CID: $00, which no computed byte 15 can be, since its stop bit is always 1. A card that
+     ' computes none may store another byte, and is judged; this one is left unjudged, and only on
+     ' a card the table does not hold whose bytes 0-14 are not all one value
      NONCOMPUTED_CRC7_BYTE  = $00
 
      ' The attempts a register read makes: readCIDRaw() documents up to MAX_REG_CRC_ATTEMPTS in
@@ -200,12 +210,12 @@ CON
      ' OCR (Physical Layer 5.1, Table 5-1): bit 31 card power up status (set when the power up
      ' finished), bit 30 CCS (1 for SDHC/SDXC), bits 23:15 the supported voltage window, one bit
      ' per 0.1 V from 2.7-2.8 V (bit 15) to 3.5-3.6 V (bit 23); "A voltage range is not supported
-     ' if the corresponding bit value is set to LOW". Bits 20 (3.2-3.3 V) and 21 (3.3-3.4 V) are the
-     ' two ranges the 3.3 V supply this board gives the card falls in, so a card that initialized
-     ' here sets both
+     ' if the corresponding bit value is set to LOW". Every High Voltage SD Memory Card operates at
+     ' 2.7-3.6 V (Physical Layer 2 and 3.2), so a conforming card sets all nine bits 23:15; the
+     ' board's 3.3 V supply falls in bits 20 and 21, two of them
      OCR_READY_BIT           = $8000_0000
      OCR_CCS_BIT             = $4000_0000
-     OCR_3V3_RANGES          = $0030_0000
+     OCR_WINDOW_2V7_3V6      = $00FF_8000
 
      ' The CRC-16 of the nine ASCII bytes "123456789" for polynomial $1021 and initial value 0
      ' (CRC-16/XMODEM, the CRC-16 Physical Layer 4.5 defines): the published check value
@@ -225,9 +235,10 @@ CON
      ' a forced placeholder CRC gives SUCCESS, ERROR() SUCCESS, one replacement and the earlier bytes;
      ' a forced CRC that is not a placeholder gives E_CRC_ERROR, ERROR() E_CRC_ERROR and every attempt.
      ' The CRCs forced that are not placeholders are five: $0001 and $FFFE, one bit from each
-     ' placeholder; $8000, the top bit alone; and $00FF and $FF00, one byte of each placeholder, the
-     ' value a CRC read one byte out of step on an idle line gives, and the values a placeholder rule
-     ' widened to either byte would accept
+     ' placeholder; $8000, the top bit alone; and $00FF and $FF00, one byte of each placeholder:
+     ' $00FF is a $0000 placeholder read one byte late, into the idle line, and $FF00 one read one
+     ' byte early, after a last data byte of $FF; both are values a placeholder rule widened to
+     ' either byte would accept
      FORCED_R1_CHECKS             = 5
      FORCED_CRC_CHECKS_PLACEHOLDER = 4
      FORCED_CRC_CHECKS_REFUSED    = 3
@@ -344,14 +355,15 @@ DAT { suite declaration }
 ' The tests whose run depends on the card or the build, by number. Each may be marked NOT RUN,
 ' and is held to its own declared check count when it runs:
 '    5  The CSD's CRC-7 (2 checks; NOT RUN only for a card the table does not hold whose byte 15
-'       is $00, the byte a card that computes no register CRC-7 stores): NOT RUN waits on
-'       card-known
+'       is $00, the byte the catalog's counterfeits that compute no register CRC-7 store, and
+'       whose bytes 0-14 are not all one value): NOT RUN waits on card-known
 '   12  The CID's CRC-7 (the same; 2 checks): card-known
 '   13  The flags the card table records for the card (each check waits on its own column, so 1 to
 '       6 checks run; NOT RUN only when the table holds none of the three answers): cmd-crc. A
 '       table row with a command-CRC answer always runs at least that check, so this entry is
 '       never one the host can judge from the card line; it names the column the NOT RUN is for
-'   17  The erase block against the CSD (2 checks when the CSD is version 1, else 1): the count
+'   17  The erase block against the CSD (2 checks when CSD_STRUCTURE is 1, CSD Version 2.0;
+'       else 1): the count
 '       follows the CSD the card delivers and no table column, and the test is never NOT RUN; its
 '       entry names card-known, the card's own code, because the card's class decides the count
 '   18  The corrupt-CRC register reads (the card table's data-CRC kind: 14 checks for a real
@@ -639,10 +651,11 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     utils.showSubTestResults()
 
     ' Test: getCardMaxSpeed() is the rate the CSD's TRAN_SPEED byte encodes, decoded here from the
-    ' register read above, not from the driver's own copy. In default speed mode TRAN_SPEED is $32,
-    ' 25 MHz, which is also the value the driver holds before any CSD is parsed, so on such a card
-    ' this pins the value the getter reports but cannot tell a parse from the default; test 7 shows
-    ' the CSD was parsed, and test 2 pins the decoder this compares with.
+    ' register read above, not from the driver's own copy. Before any init the getter returns 0.
+    ' In default speed mode TRAN_SPEED is $32, 25 MHz, which is also the value the driver falls
+    ' back to when the init's CSD read fails, so on such a card this pins the value the getter
+    ' reports but cannot tell a parsed CSD from that fallback; test 7's refused read past the
+    ' cached capacity shows the init parsed the CSD, and test 2 pins the decoder this compares with.
     utils.startTest(@"getCardMaxSpeed() equals the rate in the CSD's TRAN_SPEED")
     maxSpeed := sd.getCardMaxSpeed()
     ifnot bCsdOk
@@ -721,9 +734,11 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     ' Test: the CID's byte 15 is the CRC-7 of its bytes 0-14, with the stop bit set. This and the
     ' MID check above are what catch a CID delivered out of place. A CID of a card the table
     ' holds must check, and so must a CID of a card the table does not hold, except where its
-    ' byte 15 is $00: that is the byte a card that computes no register CRC-7 stores, so whether
-    ' such a card computes one at all is unknown, and the test is NOT RUN there with the two bytes
-    ' printed.
+    ' byte 15 is $00 and its bytes 0-14 are not all one value: $00 is the byte the catalog's
+    ' counterfeits that compute no register CRC-7 store, so whether such a card computes one at all
+    ' is unknown, and the test is NOT RUN there with the two bytes printed. A CID whose bytes 0-14
+    ' are all one value is what a floating or stuck line, or a buffer cleared and never written,
+    ' holds, never a card's identity; it is judged, and an all-zero one fails the stop-bit check.
     utils.startTest(@"CID byte 15 is the CRC-7 of bytes 0-14, stop bit set")
     registerCrc7(@cidBuf, bCidOk, cardIdx, @"CID")
 
@@ -755,7 +770,13 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     ' fields may be 0, and the SD Status carries no CRC the suite can see, so a read that wrote
     ' zeros over both fills and returned SUCCESS would pass this test: nothing here can tell the
     ' bytes delivered from the bytes the card sent beyond the two reads agreeing and no byte
-    ' keeping both fills.
+    ' keeping both fills. A test-hook read with the received CRC forced to the suite's CRC-16 of
+    ' the bytes an earlier read delivered, required to succeed, could tell them on a card that
+    ' sends a real data CRC, but the forced value must then equal the CRC of the 64 bytes the card
+    ' sends in that read, and bytes 25-63 are not held to be the same between two reads, so a read
+    ' the driver delivered whole could be refused. It is not used for that reason. The CSD and the
+    ' CID are held by their CRC-7, and the SCR by its fixed SD_BUS_WIDTHS bits, which a zeroed
+    ' register fails.
     utils.startTest(@"readSDStatusRaw() returns valid SD Status, twice")
     utils.setCheckCountPerTest(8)
     result := readFilled(REG_SDS, @sdsBuf, FILL_A)
@@ -772,16 +793,17 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     utils.showSubTestResults()
 
     ' The cached OCR: the power up bit is set once the card finished its power up, the voltage
-    ' window lists the two ranges the 3.3 V supply falls in (a card that initialized at 3.3 V
-    ' supports them; an OCR cached shifted or byte-swapped with bits 31 and 30 right does not show
-    ' them), and CCS agrees with the CSD version. The whole OCR is printed.
+    ' window lists every 0.1 V range of 2.7-3.6 V, bits 23:15, which the specification requires
+    ' of every High Voltage SD Memory Card (a conforming OCR cached shifted, by a bit or more, or
+    ' byte-swapped loses the power up bit or a bit of that window), and CCS agrees with the CSD
+    ' version. The whole OCR is printed.
     utils.startTest(@"getOCR() cached value is coherent")
     utils.setCheckCountPerTest(3)
     ocr := sd.getOCR()
-    ocrWindow := ocr & OCR_3V3_RANGES
+    ocrWindow := ocr & OCR_WINDOW_2V7_3V6
     utils.noteValue(@"  OCR %x", ocr)
     utils.evaluateSubValueHex(ocr & OCR_READY_BIT, @"OCR power up status bit (31) set", OCR_READY_BIT)
-    utils.evaluateSubValueHex(ocrWindow, @"OCR voltage window lists 3.2-3.3 V and 3.3-3.4 V (bits 21:20), the ranges of this board's 3.3 V supply", OCR_3V3_RANGES)
+    utils.evaluateSubValueHex(ocrWindow, @"OCR voltage window lists every range of 2.7-3.6 V (bits 23:15, $00FF_8000), as the specification requires", OCR_WINDOW_2V7_3V6)
     ifnot bCsdOk
         utils.evaluateSubBool(false, @"CCS agrees with CSD version (CSD never read)", true)
     else
@@ -822,8 +844,8 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     ' the retry and exhaustion limbs have nothing to retry (tests 19 and 20 are NOT RUN). Only a
     ' card the table does not hold, or whose data-CRC kind it records as unknown, marks all three
     ' NOT RUN for lack of the kind. No row of the table records a dummy kind, so no catalog card
-    ' runs the dummy limb (the file header says why), and its NOT RUN on a dummy-CRC card the
-    ' table does not find says so.
+    ' runs the dummy limb: a dummy-CRC card the table does not find is NOT RUN here as an unknown
+    ' card (the file header says why).
     utils.startTestGroup(@"Register Read Failure Limbs")
 
 #ifdef REG_HOOKS
@@ -868,7 +890,7 @@ PRI runTests() | result, status2, csdVer, capacity, cardSectors, readTimeout, wr
     utils.skipTestForBuild(@"A failed CSD read makes cardSizeSectors() return 0 with the CSD's error in ERROR()", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to corrupt the register CRC")
     utils.skipTestForBuild(@"readSCRRaw() and readSDStatusRaw() report E_BAD_RESPONSE when the CMD55 prefix is refused", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no fault-injection hook to arm")
     utils.skipTestForBuild(@"Each register read leaves the status it returns in ERROR()", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no fault-injection hook to arm")
-    utils.skipTestForBuild(@"readSCRRaw() and readSDStatusRaw() report E_TIMEOUT when the card answers nothing to the CMD55 prefix", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no fault-injection hook to arm")
+    utils.skipTestForBuild(@"readSCRRaw() and readSDStatusRaw() report E_TIMEOUT when the card answers nothing to the CMD55 prefix, and a clean read follows", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no fault-injection hook to arm")
     utils.skipTestForBuild(@"Register reads report E_TIMEOUT, with E_TIMEOUT in ERROR() and one counted substitution, when the R1 is forced to $80 or $FF, and a clean read follows", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to force the register R1")
     utils.skipTestForBuild(@"Register reads report E_BAD_RESPONSE, with E_BAD_RESPONSE in ERROR() and one counted substitution, when the R1 is forced to $04, and a clean read follows", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to force the register R1")
     utils.skipTestForBuild(@"Register reads accept a received CRC forced to the placeholders $0000 and $FFFF, and return the bytes a clean read returns", @"SD_INCLUDE_TEST_HOOKS", @"the build has no SD_INCLUDE_TEST_HOOKS, so no hook to force the register CRC")
@@ -1043,7 +1065,7 @@ PRI notRunDataCrc(cardIdx, expDataCrc)
 
     utils.noteValue(@"  premise: the card table's data-CRC answer for this card = %s", cards.expectText(expDataCrc))
     if cardIdx == cards.CARD_UNKNOWN
-        utils.recordNotRunFor(utils.NEEDS_DATA_CRC, @"card not in the card table (unknown CID): whether it sends a real data CRC is unknown, and the dummy-CRC limb runs only for a card the table records with a dummy one, which no row does")
+        utils.recordNotRunFor(utils.NEEDS_DATA_CRC, @"card not in the card table (unknown CID): whether it sends a real data CRC is unknown")
     elseif cards.isNo(expDataCrc)
         utils.recordNotRunFor(utils.NEEDS_DATA_CRC, @"the card table records a dummy data CRC: the driver skips the register CRC, so there is no corrupt CRC to retry or exhaust")
     else
@@ -1588,16 +1610,19 @@ PRI noteCardLine(cardIdx) | hasMask, lacksMask
     hasMask, lacksMask := cards.needsMasks(cardIdx)
     utils.noteCard(cards.cardName(cardIdx), hasMask, lacksMask)
 
-PRI registerCrc7(pReg, bReadOk, cardIdx, pWhat) | computed, actual
+PRI registerCrc7(pReg, bReadOk, cardIdx, pWhat) | computed, actual, bOneValue, idx
 ' The checks of the open test: a 16-byte register (CSD or CID) carries in byte 15 the CRC-7 of its
 ' bytes 0-14 in bits 7:1, and a stop bit of 1 in bit 0 (Physical Layer 4.5, 5.2, 5.3). The CRC-7
 ' is computed here (ids.crc7()), not taken from the driver. A register delivered one byte out of place,
 ' or with any of its 120 covered bits changed, fails the first check; a byte 15 of $00 fails the
 ' stop-bit check, and the first check too unless the CRC-7 is 0. A register that was never read
 ' fails. Byte 15 and the CRC-7 are printed for every card. For a card the table does not hold the
-' test is NOT RUN only when byte 15 is NONCOMPUTED_CRC7_BYTE ($00), the byte a card that computes
-' no register CRC-7 stores, because whether such a card computes one at all is unknown; any other
-' byte 15 is judged, so a register delivered wrong on such a card fails.
+' test is NOT RUN only when byte 15 is NONCOMPUTED_CRC7_BYTE ($00), the byte the catalog's
+' counterfeits that compute no register CRC-7 store, and bytes 0-14 are not all one value, because
+' whether such a card computes one at all is unknown. Any other byte 15 is judged, so a register
+' delivered wrong on such a card fails, and so is a register whose bytes 0-14 are all one value,
+' which is what a floating or stuck line, or a buffer cleared and never written, holds and never a
+' card's register: an all-zero one fails the stop-bit check.
 '
 ' @param pReg - Pointer to the 16 register bytes, as read
 ' @param bReadOk - TRUE when the read that filled them succeeded
@@ -1605,6 +1630,8 @@ PRI registerCrc7(pReg, bReadOk, cardIdx, pWhat) | computed, actual
 ' @param pWhat - The register's name, for the report line
 ' @local computed - The CRC-7 of bytes 0-14
 ' @local actual - Byte 15 as the card delivered it
+' @local bOneValue - Bytes 0-14 all hold the value of byte 0
+' @local idx - The byte being compared with byte 0
 
     ifnot bReadOk
         utils.setCheckCountPerTest(2)
@@ -1615,8 +1642,13 @@ PRI registerCrc7(pReg, bReadOk, cardIdx, pWhat) | computed, actual
     computed := ids.crc7(pReg, CRC7_COVERED_BYTES)
     actual := BYTE[pReg][15]
     utils.noteValues3(@"  %s byte 15: the card gave %b, the CRC-7 of bytes 0-14 requires %b", pWhat, actual, (computed << 1) | 1)
-    if cardIdx == cards.CARD_UNKNOWN AND actual == NONCOMPUTED_CRC7_BYTE
-        utils.recordNotRunFor(utils.NEEDS_CARD_KNOWN, @"card not in the card table (unknown CID) and its byte 15 is $00, the byte a card that computes no register CRC-7 stores: whether it computes one is unknown")
+    bOneValue := true
+    repeat idx from 1 to CRC7_COVERED_BYTES - 1
+        if BYTE[pReg][idx] <> BYTE[pReg][0]
+            bOneValue := false
+            quit
+    if cardIdx == cards.CARD_UNKNOWN AND actual == NONCOMPUTED_CRC7_BYTE AND NOT bOneValue
+        utils.recordNotRunFor(utils.NEEDS_CARD_KNOWN, @"card not in the card table (unknown CID) and its byte 15 is $00, the byte the catalog's counterfeits that compute no register CRC-7 store: whether it computes one is unknown")
         return
     utils.setCheckCountPerTest(2)
     utils.evaluateSubValueHex(actual >> 1, @"byte 15 bits 7:1 equal the CRC-7 of bytes 0-14", computed)

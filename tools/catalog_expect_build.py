@@ -23,7 +23,8 @@ high-speed result and the plan class it predicts, and the scope flags, each with
                that says counterfeit.
   never_format a line of CARD-STATE.md or its notes that carries the PSN and says never format, and the
                floor $0000_0E2F that no table may lift.
-  conditional  the MAX Endurance, which runs only if crossing 148's block A brings it back (plan section 3).
+  conditional  the MAX Endurance, held to step 1 until the run is given --confirm-conditional, after
+               Stephen's power cycle opens its seating (plan sections 3 and 8).
   scope        plan section 3: the three cards that cannot run, the retired Lexar, $0000_0E2F.
 
 It reads files and writes one file; it touches no hardware. The decoders are catalog_generate's.
@@ -56,7 +57,7 @@ CANNOT_RUN = {
     "0000058F": "Maxell NCard 4 GB, standing deferral (" + PLAN + " section 3)",
     "D9FB539C": "\"Chinese Made\" #2 8 GB, the \"Samsung 8 GB\", standing deferral (" + PLAN + " section 3)",
 }
-CONDITIONAL = {"5BFECCD8": "SanDisk MAX Endurance 32 GB runs only if crossing 148's block A brings it back (" + PLAN + " section 3)"}
+CONDITIONAL = {"5BFECCD8": "SanDisk MAX Endurance 32 GB is held to step 1 until --confirm-conditional is given, after the power cycle that opens its seating (" + PLAN + " sections 3 and 8)"}
 HS_CLASS = {"yes": "holds", "decline": "declines cleanly", "pre-2.0": "no baseline (August never asked: SD_SPEC 1)",
             "stage4": "pending D1"}
 

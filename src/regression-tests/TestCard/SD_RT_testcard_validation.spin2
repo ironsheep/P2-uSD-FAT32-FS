@@ -24,6 +24,10 @@ CON
      SD_MISO = 58
      SD_SCK  = 61
 
+     ' This program runs on cog 0 and starts no cog of its own, so the driver's worker (NEWCOG,
+     ' the lowest free cog) runs on cog 1.
+     WORKER_COG = 1
+
      ' Buffer sizes for various tests
      SMALL_BUF = 64
      MEDIUM_BUF = 512
@@ -71,37 +75,32 @@ PUB go() | status
     debug("      This test does NOT write to the card.")
     debug(" ")
 
-    ' Mount the card
+    ' Mount the card; a refused mount is scored once and the session still ends with stop()
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    if status < 0
-        debug("ERROR: Could not mount SD card!")
-        debug("Is the test card inserted?")
-        debug("END_SESSION")
-        return
+    if utils.requireSetup(status == 0, @"SETUP: mount the test card (is it inserted?)")
+        ' Show card info
+        debug(" ")
+        debug("* SD Card Information:")
+        debug("   Volume Label: ", zstr_(sd.volumeLabel()))
+        debug("   Free Space: ", udec(sd.freeSpace()), " sectors")
 
-    ' Show card info
-    debug(" ")
-    debug("* SD Card Information:")
-    debug("   Volume Label: ", zstr_(sd.volumeLabel()))
-    debug("   Free Space: ", udec(sd.freeSpace()), " sectors")
+        ' Run all validation tests
+        test_mount_validation()
+        test_root_directory_enum()
+        test_tiny_file()
+        test_exact_sector()
+        test_four_k_pattern()
+        test_multi_sector_text()
+        test_large_file_cluster_chain()
+        test_seek_operations()
+        test_checksum_integrity()
+        test_path_resolution()
+        test_deep_path()
+        test_directory_navigation()
+        test_benchmark_sequential()
 
-    ' Run all validation tests
-    test_mount_validation()
-    test_root_directory_enum()
-    test_tiny_file()
-    test_exact_sector()
-    test_four_k_pattern()
-    test_multi_sector_text()
-    test_large_file_cluster_chain()
-    test_seek_operations()
-    test_checksum_integrity()
-    test_path_resolution()
-    test_deep_path()
-    test_directory_navigation()
-    test_benchmark_sequential()
-
-    ' Unmount
-    sd.unmount()
+    ' End the session: unmount(), then a scored stop(), so the worker has stopped by the totals
+    endSession()
 
     ' Summary
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
@@ -109,6 +108,26 @@ PUB go() | status
     debug(" ")
     debug("* Test Card Validation V2 Complete")
     debug("END_SESSION")
+
+
+PRI endSession() | status, bWorkerRuns, bWorkerNow
+' Close the session as every suite does: unmount(), then a scored stop(). unmount() is
+' E_NOT_MOUNTED exactly when no worker runs (a mount refused before a worker started leaves
+' none), so the expected values are read from the worker's cog, before unmount() and again just
+' before stop().
+' @local status - What unmount() and then stop() returned
+' @local bWorkerRuns - The worker's cog ran before unmount()
+' @local bWorkerNow - The worker's cog ran just before stop()
+
+    bWorkerRuns := cogchk(WORKER_COG) <> 0
+    status := sd.unmount()
+    utils.startTest(@"unmount() and stop() return what the driver documents")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(WORKER_COG) <> 0
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.showSubTestResults()
 
 
 PRI test_mount_validation() | pLabel

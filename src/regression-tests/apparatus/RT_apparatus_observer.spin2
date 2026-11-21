@@ -14,14 +14,19 @@
 ''
 '' A PROBE, NOT A SUITE. The worker is a stand-in: fakeWorkerState() answers in workerStackState()'s
 '' shape from values the probe body sets. Three helper-stack arrays are registered: two of 2 and 5
-'' stacks, and the one stack a helper cog runs on in the FOREIGN build.
+'' stacks, and the one stack a helper cog runs on in the FOREIGN build. The ARRAYS_REFUSED build
+'' keeps a fourth (helperC) and has two more registrations refused.
 '' Built as it stands the body sets the stand-in's byte guard broken and breaks the guard of the
 '' fifth stack of the second array, so the run fails on purpose; each -D symbol builds one other
 '' case, and every one is judged against its own .expect by tools/run_apparatus.sh:
 ''   CONTROL      nothing broken: the run passes, and the verdict names every array
 ''   SUITE_DIES   the suite cog stops with a test open and a sub-check pending, never setting its
 ''                done flag: the observer says so and does not wait for its own timeout
-''   LATE_WIPE    the worker is seen running and then reads "never ran" inside one tick window
+''   LATE_WIPE    the worker is seen running and then reads "never ran" inside one tick window:
+''                the per-poll read catches it
+''   LATE_WIPE_QUIET  the worker is seen running with its byte guard broken, which ends the
+''                per-poll read, and then reads "never ran" and the suite ends inside one tick
+''                window: only the read after the observer's loop can catch it
 ''   FOREIGN      a helper cog, started on its registered stack, scores
 ''   LAUNCH_FAIL  the suite cog was never launched (suiteCog is negative)
 ''   SUITE_GUARD  the suite cog breaks its own stack guard
@@ -36,13 +41,17 @@
 ''                   array once four are kept (the fourth is kept and judged)
 ''   WORKER_SAT   the stand-in worker reads a watermark at its size, and ShowTestEndCounts() is given
 ''                the same reading: the saturation is scored once
+''   WORKER_SAT and SAT_NO_SIZE together
+''                as WORKER_SAT, but ShowTestEndCounts() is given no stack size (0, 0), so its
+''                watermark line is silent and only the stack verdict can score the saturation
 ''   WORKER_OVERFLOW  the stand-in worker's end mark reads broken while the probe cog waits: the
 ''                observer stops the probe cog at its next tick and scores the overflow
 ''   SUITE_FULL   the probe cog writes the last long of its watched stack, so the suite watermark
 ''                reads the stack's size
 ''   SUITE_UNUSED the probe body is launched on a stack of its own, not the watched one, so the
 ''                watched stack still holds its sentinel when the body finishes
-'' Each HELPER_ build, ARRAYS_REFUSED and WORKER_SAT otherwise run clean, as CONTROL does.
+'' Each HELPER_ build, ARRAYS_REFUSED and WORKER_SAT (with or without SAT_NO_SIZE) otherwise run
+'' clean, as CONTROL does.
 ''
 '' No SD card is touched and no driver is declared.
 ''
@@ -52,8 +61,8 @@ CON
 
      _CLKFREQ        = 320_000_000
 
-     ' The observer (cog 0) and the probe body (cog 1) print; no other cog is started, and the
-     ' helper cog FOREIGN starts is deliberately outside the mask.
+     ' The observer (cog 0) and the probe body (cog 1) print. The helper cog the FOREIGN and
+     ' HELPER_LAUNCH_ builds start is deliberately outside the mask; no other build starts a cog.
      DEBUG_COGS      = %0000_0011
 
      ' The debugger's receive pin, moved off P63 as every suite moves it (see the suites).
@@ -90,6 +99,11 @@ CON
 #endif
 #ifdef WORKER_SAT
 #define CLEAN_BODY
+#endif
+#ifdef SAT_NO_SIZE
+#ifndef WORKER_SAT
+#error "SAT_NO_SIZE is a case of WORKER_SAT: build it with -D WORKER_SAT as well"
+#endif
 #endif
 
 #ifdef WORKER_SAT
@@ -171,7 +185,9 @@ PUB go() | suiteCog
 #ifdef ARRAYS_REFUSED
     utils.reportWorkerStacks(@helperC, 1, STACK_LONGS)
 #endif
-#ifdef WORKER_SAT
+#ifdef SAT_NO_SIZE
+    utils.ShowTestEndCounts(0, 0)                        ' no stack size: the watermark line is silent, so only the verdict scores
+#elseifdef WORKER_SAT
     utils.ShowTestEndCounts(fakeDepth, FAKE_LONGS)       ' the saturated reading again: printed, and not scored a second time
 #else
     utils.ShowTestEndCounts(0, 0)
@@ -219,6 +235,12 @@ PRI runTests()
     fakeDepth := 5
     waitms(400)                                         ' long enough for the observer's poll to see the worker running
     fakeDepth := -1                                     ' wiped, and the suite ends well inside the 5 s between ticks: the per-poll read catches it
+    waitms(100)
+#elseifdef LATE_WIPE_QUIET
+    fakeGuard := 0                                      ' the byte guard reads broken: the first poll that reads it stops reading
+    fakeDepth := 5
+    waitms(400)                                         ' long enough for several polls to see the worker running, and the guard broken
+    fakeDepth := -1                                     ' wiped, with the poll quiet and no tick due: only the read after the loop is left
     waitms(100)
 #elseifdef FOREIGN
     utils.startTest(@"a test a helper cog scores")

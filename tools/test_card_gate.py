@@ -6,7 +6,8 @@ Run:  python3 -I tools/test_card_gate.py
 The log lines are cut from real SD_card_census transcripts (tools/logs/census_drawer35_260824.log): the pnut-term-ts
 timestamp, the 'Cog0' prefix and a REG-CID line of 16 $hh bytes. The cards are the real unknown card of that log (a
 valid CID that no table row holds), the $0000_0E2F row of isp_rt_cards.spin2 with its CRC-7 byte recomputed, and
-corruptions of those. Every case runs the command line, so the exit codes are what run_regression.sh sees.
+corruptions of those. The transcript, step-1 and same-as cases run the command line, so their exit codes are what
+run_regression.sh and catalog_pass.sh see; the vector and rule cases call verdict(), judge() and judge_card() directly.
 """
 
 import importlib.util
@@ -273,7 +274,7 @@ class CardGate(unittest.TestCase):
         for needed in ("row_violet_0F14", "row_gigastone_8gb", "row_unmarked_0E2F", "row_lexar_red",
                        "row_lerdisk_01F4", "row_cloudisk_1680", "row_cloudisk_19B39",
                        "near_0E2F_byte8", "near_0E2F_byte13", "near_0E2F_byte14", "flip_0E2F_byte0", "flip_0E2F_byte7",
-                       "all_ff", "zeros_then_one", "zero_byte_row", "zero_byte_near_miss", "dup_may_above_never",
+                       "all_ff", "zeros_then_one", "zero_byte_row", "zero_byte_psn", "dup_may_above_never",
                        "empty_table_valid", "short_table_may_row", "no_never_row", "share_may_row",
                        "stored00_0E2F", "stored00_near_0E2F", "stored_on_0E2F_key", "stored_on_0E2F_crc_valid",
                        "stored_near_0E2F", "stored_mid00_near_miss", "stored_stuck_exact"):
@@ -286,8 +287,8 @@ class CardGate(unittest.TestCase):
         self.assertEqual(by_name["zeros_then_one"][3], [0] * 15 + [1])
         never_at = CG.cg.CARD_RECORD_BYTES - 1
         self.assertEqual(self.tables[by_name["zero_byte_row"][2]][1][never_at], 0)     # a scratch row whose never-format byte is 0
-        self.assertEqual(by_name["zero_byte_row"][3][:14], by_name["zero_byte_near_miss"][3][:14])
-        self.assertNotEqual(by_name["zero_byte_row"][3][14], by_name["zero_byte_near_miss"][3][14])
+        self.assertEqual(by_name["zero_byte_row"][3][:14], by_name["zero_byte_psn"][3][:14])
+        self.assertNotEqual(by_name["zero_byte_row"][3][14], by_name["zero_byte_psn"][3][14])
 
     def test_each_recorded_row_vector_is_the_table_row_with_its_recorded_byte_15(self):
         self.setUp_vectors()
@@ -535,27 +536,53 @@ class CardGate(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("PSN-JOIN", out)
 
-    def test_a_cid_whose_own_psn_is_the_floor_is_refused_without_a_table_row(self):
-        key = [0xAD, 0x4C, 0x53, 0x55, 0x53, 0x44, 0x30, 0x30, 0x20, 0x00, 0x00, 0x0E, 0x2F, 0x01, 0x76]   # no row, no near miss
+    def test_a_cid_carrying_the_never_format_serial_number_is_refused_by_the_tables_row(self):
+        # another card's bytes with $0000_0E2F in bytes 9-12: the real table's never-format-psn rule refuses it first
+        key = [0xAD, 0x4C, 0x53, 0x55, 0x53, 0x44, 0x30, 0x30, 0x20, 0x00, 0x00, 0x0E, 0x2F, 0x01, 0x76]
         keys = [k[:15] for k, _, _ in self.real_records()]
         self.assertNotIn(tuple(key), keys)
+        self.assertEqual(CG.verdict(with_crc(key), self.real_records())[1], "never-format-psn")
         code, out = self.gate(log_text(hexline(with_crc(key))))
         self.assertEqual(code, 1, out)
         self.assertIn("FLOOR", out)
+        self.assertIn("the serial number of the card that table line", out)
         self.assertNotIn("never-format row", out)
         code, out = self.gate(log_text(hexline(with_crc(key))), "--expect-psn", "0000_0E2F")
         self.assertIn("FLOOR", out)
+
+    # a table that holds a never-format row, and none of $0000_0E2F: judge_card's own FLOOR rule is the only one left
+    FAR_NEVER = (tuple(with_crc([0x60] * 8 + [1, 2, 3, 4, 5, 6, 7])), {"never format": "NEVER_FORMAT"}, 9)
+    FLOOR_CID = with_crc([0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x20, 0x00, 0x00, 0x0E, 0x2F, 0x01, 0x76])
+
+    def test_judge_cards_floor_refuses_the_floor_serial_number_no_table_row_names(self):
+        records = [self.FAR_NEVER]
+        self.assertGreater(CG.key_distance(self.FLOOR_CID, self.FAR_NEVER[0]), CG.NEAR_MISS_BITS)
+        self.assertEqual(CG.judge(self.FLOOR_CID, records)[0], CG.PERMIT)          # the table permits it
+        for expect in (None, CG.FLOOR_PSN):
+            code, why = CG.judge_card(self.FLOOR_CID, records, expect)
+            self.assertEqual(code, CG.REFUSE, expect)
+            self.assertIn("FLOOR: CID bytes 9-12 are $0000_0E2F", why)
+            self.assertIn("though no table row names this CID", why)
+        # one serial number off is no floor
+        other = list(self.FLOOR_CID[:15])
+        other[12] = 0x30
+        self.assertEqual(CG.judge_card(with_crc(other), records)[0], CG.PERMIT)
 
     def test_each_never_format_layer_has_its_own_words(self):
         row = self.gate(log_text(hexline(with_crc(E2F_KEY))))[1]
         near = list(E2F_KEY)
         near[12] = 0x30
         near = self.gate(log_text(hexline(with_crc(near))))[1]
-        floor = self.gate(log_text(hexline(with_crc([0xAD] + E2F_KEY[1:3] + [0x55] * 5 + E2F_KEY[8:]))))[1]
+        psn = self.gate(log_text(hexline(with_crc([0xAD] + E2F_KEY[1:3] + [0x55] * 5 + E2F_KEY[8:]))))[1]
+        floor = CG.judge_card(self.FLOOR_CID, [self.FAR_NEVER])[1]
         self.assertIn("never-format row", row)
         self.assertIn("near miss", near)
-        self.assertIn("FLOOR", floor)
-        self.assertEqual(len({"never-format row" in row and "FLOOR" in row, "near miss" in near and "FLOOR" in near}), 1)
+        self.assertIn("FLOOR", psn)
+        self.assertIn("table line", psn)                      # the table's never-format-psn rule
+        self.assertIn("though no table row names this CID", floor)
+        self.assertNotIn("table line", floor)                 # judge_card's own
+        self.assertNotIn("FLOOR", row)
+        self.assertNotIn("FLOOR", near)
 
     def test_a_malformed_expect_psn_cannot_be_judged(self):
         code, out = self.gate(log_text(UNKNOWN), "--expect-psn", "xyz")
@@ -595,10 +622,15 @@ class CardGate(unittest.TestCase):
             self.assertEqual(code, 2, "%s: %s" % (name, out))
             self.assertIn("step-1 transcript", out, name)
 
-    def test_step1_refuses_two_cid_reads_that_disagree(self):
+    def test_step1_refuses_a_mid_match_of_0(self):
         code, out = self.gate(self.step1_text(replace=("mid_match=1", "mid_match=0")), "--step1")
         self.assertEqual(code, 1, out)
         self.assertIn("MID-MATCH", out)
+
+    def test_step1_without_an_id_read_line_names_what_it_does_not_state(self):
+        code, out = self.gate(self.step1_text(drop="ID-READ:"), "--step1")
+        self.assertEqual(code, 2, out)
+        self.assertIn("whether the manufacturer ID init read matches the CID is not stated", out)
 
     def test_step1_refuses_a_psn_printed_with_the_wrong_number_of_digits(self):
         text = self.step1_text() + "[2026-11-20T10:00:30.000] Cog0    L1: MID $AD x SN:$0F14 2023/06\n"

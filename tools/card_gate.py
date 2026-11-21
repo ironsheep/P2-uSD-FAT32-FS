@@ -307,7 +307,7 @@ def step1_problem(path):
         return UNJUDGED, "a machine line hit the buffer cap (a *-TRUNCATED line)"
     idr = parsed.get("id_read")
     if idr is None:
-        return UNJUDGED, "no ID-READ line: whether two CID reads agree is not stated"
+        return UNJUDGED, "no ID-READ line: whether the manufacturer ID init read matches the CID is not stated"
     if idr.get("mid_match") == 0:
         return REFUSE, ("MID-MATCH: mid_match=0: the manufacturer ID the driver's init read differs from the CID's byte 0, "
                         "or init could not read it")

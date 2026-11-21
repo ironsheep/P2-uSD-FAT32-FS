@@ -142,7 +142,9 @@ _latest_log() {  # _latest_log <basename> -> path of newest matching log in $LOG
 #   "* <n> Tests - ... Fail: <k>" a totals line whose failure count is not zero
 #   "* HANG SIGNATURE: "          the observer (C) or the suite cog (D) named a hang
 #   "LEDGER WRITERS: cogs $<mask> scored ..." and "LEDGER WRITER: cog <n> scored ..."
-#                                 a cog other than the observer and the suite cog scored
+#                                 a cog scored when it may not: any cog but the observer and the
+#                                 suite cog, the suite cog after its done flag, or the observer
+#                                 while the suite cog still ran with its flag clear
 #   "HELPER STACKS NOT KEPT: ..." a helper-stack registration was refused, so its stack was never
 #                                 judged; "HELPER STACKS NOT REGISTERED: ..." an array judged, or a
 #                                 suite's own cogs started, with no registration; "HELPER STACKS
@@ -1150,9 +1152,10 @@ rv_completion() {
         RV_LOG_PRESENT=true
         _rv_clean "$log"
         # One pass: the download line, END_SESSION once the banner's own naming of it ("End Markers:
-        # "END_SESSION", "DEBUG_END_SESSION"") is taken out of the line, and a whole totals line.
+        # "END_SESSION", "DEBUG_END_SESSION"") is taken out of the line, and a whole totals line,
+        # which begins a cog's message as rv_scan_markers() and the clock reader read it.
         flags="$(printf '%s\n' "$RV_CLEAN_TEXT" | P_WH="$RV_TOTALS_WHOLE_PATTERN" LC_ALL=C awk '
-            BEGIN { wh = ENVIRON["P_WH"] }
+            BEGIN { wh = "^" ENVIRON["P_WH"] }
             index($0, "Download completed successfully") > 0 { d = 1 }
             { l = $0; gsub(/End Markers: "[^"]*"(, "[^"]*")*/, "", l); if (index(l, "END_SESSION") > 0) e = 1 }
             $0 ~ wh { w = 1 }

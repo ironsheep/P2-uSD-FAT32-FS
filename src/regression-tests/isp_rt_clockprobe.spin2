@@ -68,10 +68,10 @@ CON
      HELPER_WAIT_MS       = 1_000                ' the holder posts, the worker takes the hold, and a helper starts or stops, within this
      SETTLE_EXTRA_MS      = 2_000                ' the clock settles within one counter wrap and this, an idle worker by its straddle
 
-     ' The holder's commands
+     ' The holder's commands. Leaving is not one of them: stopHolder() sets h0_quit, which only it
+     ' writes, so the holder's own return of h0_cmd to H0_IDLE cannot overwrite a stop.
      H0_IDLE              = 0
      H0_HOLD              = 1
-     H0_QUIT              = 2
      H0_STOP_MS           = 1_000
 
      ' The sampler: a helper cog that reads getDate() every SP period and records each reading
@@ -85,8 +85,9 @@ CON
      SAMPLE_MAX           = 400                  ' readings it keeps; one due past them is counted as lost (samplesLost())
 
      ' What samplesOutside() and samplesStepBack() answer when there is no whole log to judge:
-     ' no reading (or, for a step back, fewer than two), a reading lost past SAMPLE_MAX, or a
-     ' sampler still inside its run. A count of 0 is a judgement; this is not.
+     ' no reading (or, for a step back, fewer than two), a reading lost past SAMPLE_MAX, a
+     ' sampler still inside its run, or a log left by an earlier run after a run was refused
+     ' (samplerGo()). A count of 0 is a judgement; this is not.
      NO_JUDGEMENT         = -1
 
      ' How a run counts its elapsed ms
@@ -113,7 +114,9 @@ DAT { the holder cog }
 ' it also counts the time since the suite's mark in GETCT() slices, for a wait the suite cog
 ' cannot count itself because it is inside setDate().
     h0_cog          LONG    -1                              ' the holder's cog; -1 until launched
-    h0_cmd          LONG    H0_IDLE
+    h0_cmd          LONG    H0_IDLE                         ' holdPost() sets H0_HOLD from H0_IDLE; the holder sets it back when the hold is collected
+    h0_quit         LONG    0                               ' stopHolder() sets it: the holder leaves; startHolder() clears it
+    h0_refused      LONG    0                               ' 1 when the last holdPost() was refused before it posted: holdCollect() then has no hold to collect
     h0_arg          LONG    0                               ' the hold, in ms
     h0_posted       LONG    0                               ' 1 once the holder has posted
     h0_post_status  LONG    0                               ' what startTestHold() returned
@@ -148,6 +151,7 @@ DAT { the sampler cog }
     sp_base         LONG    0                               ' GETCT() at the mark the elapsed count runs from (SP_BY_SLICES)
     sp_mode         LONG    SP_BY_SLICES
     sp_busy         LONG    0                               ' 1 while the sampler is inside a run
+    sp_void         LONG    0                               ' 1 when the log is an earlier run's: a run was refused while the sampler was still inside that one
     sp_n            LONG    0                               ' readings kept
     sp_lost         LONG    0                               ' readings due after the log filled, not made
     sp_secs         LONG    0[SAMPLE_MAX]                   ' each reading, seconds since 1980-01-01 00:00:00
@@ -177,6 +181,7 @@ PUB startHolder(cogNum, pStack)
 
     if utils.cogFreeForLaunch(cogNum, @"holder")
         h0_cmd := H0_IDLE
+        h0_quit := 0
         h0_cog := utils.launchedOn(cogNum, cogspin(cogNum, holderMain(), pStack))
 
 PUB stopHolder() | t0
@@ -191,7 +196,7 @@ PUB stopHolder() | t0
     if h0_cog < 0
         return
     h0_release := 1
-    h0_cmd := H0_QUIT
+    h0_quit := 1
     t0 := GETCT()
     repeat while cogchk(h0_cog) AND msSince(t0) < H0_STOP_MS
     if cogchk(h0_cog)
@@ -218,7 +223,9 @@ PUB noQueue(pTitle) : bSkipped
 PUB holdPost(ms) : bOk | t0, pQueue
 '' Have the holder post a hold of ms milliseconds, and return once the worker is serving it.
 '' Refused, with a note, when the holder is not running or has not finished its last command
-'' (a hold whose holdCollect() timed out): clearing the release then would strand that hold.
+'' (a hold whose holdCollect() timed out): clearing the release then would strand that hold. A
+'' refused post leaves nothing for holdCollect() to collect, so the holdCollect() after it returns
+'' E_NOT_MOUNTED at once, never the result of an earlier hold.
 ''
 '' @param ms - The hold, in ms
 '' @returns bOk - TRUE when the hold was queued and the worker took it within HELPER_WAIT_MS
@@ -226,11 +233,14 @@ PUB holdPost(ms) : bOk | t0, pQueue
 '' @local pQueue - The worker's queue block: head, tail, serving cog, serving command
 
     if h0_cog < 0 OR cogchk(h0_cog) == 0
+        h0_refused := 1
         utils.noteValue(@"  the holder is not running (cog %d): no hold posted", h0_cog)
         return FALSE
     if h0_cmd <> H0_IDLE
+        h0_refused := 1
         utils.noteValue(@"  the holder has not finished its last command (%u): no hold posted", h0_cmd)
         return FALSE
+    h0_refused := 0
     h0_done := 0
     h0_posted := 0
     h0_release := 0
@@ -259,11 +269,15 @@ PUB holdCollect(limitMs) : holdResult | tb, count, clkMs
 '' @param limitMs - The longest wait, in ms
 '' @returns holdResult - The hold's result (getResult()); for a post startTestHold() refused, that
 ''                       refusal (a negative code); E_NOT_MOUNTED when the holder did not finish
-''                       in time
+''                       in time, and at once, with a note and nothing released, when the last
+''                       holdPost() was refused before it posted (no hold of its own to collect)
 '' @local tb - GETCT() at the start of the slice being counted
 '' @local count - Slices counted
 '' @local clkMs - Clocks in one millisecond
 
+    if h0_refused
+        utils.note(@"  holdCollect(): the last holdPost() was refused, so there is no hold to collect")
+        return sd.E_NOT_MOUNTED
     h0_release := 1
     clkMs := clkfreq / 1000
     tb := GETCT()
@@ -357,7 +371,9 @@ PUB samplerRunFrom(baseCt, periodMs) : bOk
 '' @param periodMs - The period, in ms, at least 1
 '' @returns bOk - TRUE when the sampler started the run; FALSE, with a note, when it is not
 ''                running, is still inside its last run, the period is under 1, or it did not
-''                start within HELPER_WAIT_MS
+''                start within HELPER_WAIT_MS. After a FALSE the log holds no reading of this
+''                run: it is empty, or (still inside its last run) void, so sampleCount() reads 0
+''                and the judges answer NO_JUDGEMENT
 
     sp_base := baseCt
     bOk := samplerGo(periodMs, SP_BY_SLICES)
@@ -389,18 +405,20 @@ PUB samplerStopRun() : bLeft | t0
         utils.noteValues2(@"  the sampler on cog %d was still inside its run %u ms after the stop", sp_cog, HELPER_WAIT_MS)
 
 PUB sampleCount() : count
-'' The readings the last run kept.
+'' The readings the last run kept: 0 when the last run was refused while an earlier run was still
+'' being left, whose readings are not this run's (samplerGo()).
 ''
 '' @returns count - Readings in the log
 
-    count := sp_n
+    count := sp_void ? 0 : sp_n
 
 PUB samplesLost() : count
-'' The readings the last run had due after its log was full, and did not make.
+'' The readings the last run had due after its log was full, and did not make: 0 when the last
+'' run was refused, as for sampleCount().
 ''
 '' @returns count - Readings not made
 
-    count := sp_lost
+    count := sp_void ? 0 : sp_lost
 
 PUB sampleSecs(idx) : secs
 '' A kept reading.
@@ -408,8 +426,8 @@ PUB sampleSecs(idx) : secs
 '' @param idx - The reading, 0 to sampleCount() - 1
 '' @returns secs - Seconds since 1980-01-01 00:00:00; 0, with a note, for an idx outside the log
 
-    if idx < 0 OR idx >= sp_n
-        utils.noteValues2(@"  reading %d is not in the sampler's log of %u", idx, sp_n)
+    if idx < 0 OR idx >= sampleCount()
+        utils.noteValues2(@"  reading %d is not in the sampler's log of %u", idx, sampleCount())
         return 0
     secs := sp_secs[idx]
 
@@ -419,8 +437,8 @@ PUB sampleMs(idx) : ms
 '' @param idx - The reading, 0 to sampleCount() - 1
 '' @returns ms - Milliseconds on the run's count; 0, with a note, for an idx outside the log
 
-    if idx < 0 OR idx >= sp_n
-        utils.noteValues2(@"  reading %d is not in the sampler's log of %u", idx, sp_n)
+    if idx < 0 OR idx >= sampleCount()
+        utils.noteValues2(@"  reading %d is not in the sampler's log of %u", idx, sampleCount())
         return 0
     ms := sp_ms[idx]
 
@@ -431,10 +449,11 @@ PUB samplesOutside(baseSecs, tolSecs) : nBad | idx
 '' @param baseSecs - The time the count started from, as seconds since 1980-01-01
 '' @param tolSecs - The allowance, in seconds
 '' @returns nBad - The readings outside it, 0 or more; NO_JUDGEMENT when no reading was kept, a
-''                 reading was lost past SAMPLE_MAX, or the sampler is still inside its run
+''                 reading was lost past SAMPLE_MAX, the sampler is still inside its run, or the
+''                 log is an earlier run's after a refused run
 '' @local idx - Reading being judged
 
-    if sp_n < 1 OR sp_lost <> 0 OR sp_busy <> 0
+    if sp_n < 1 OR sp_lost <> 0 OR sp_busy <> 0 OR sp_void <> 0
         return NO_JUDGEMENT
     repeat idx from 0 to sp_n - 1
         if (ABS (sp_secs[idx] - (baseSecs + sp_ms[idx] / MS_PER_SECOND))) > tolSecs
@@ -445,10 +464,11 @@ PUB samplesStepBack() : nBack | idx
 ''
 '' @returns nBack - The readings that stepped back, 0 or more; NO_JUDGEMENT when fewer than two
 ''                  readings were kept (no pair to compare), a reading was lost past SAMPLE_MAX,
-''                  or the sampler is still inside its run
+''                  the sampler is still inside its run, or the log is an earlier run's after a
+''                  refused run
 '' @local idx - Reading being judged
 
-    if sp_n < 2 OR sp_lost <> 0 OR sp_busy <> 0
+    if sp_n < 2 OR sp_lost <> 0 OR sp_busy <> 0 OR sp_void <> 0
         return NO_JUDGEMENT
     repeat idx from 1 to sp_n - 1
         if sp_secs[idx] < sp_secs[idx - 1]
@@ -468,6 +488,7 @@ PUB testPlantSamples(pSecs, pMs, count) : bOk
     if sp_cog >= 0 OR count < 0 OR count > SAMPLE_MAX
         return FALSE
     sp_busy := 0
+    sp_void := 0
     sp_lost := 0
     if count > 0
         longmove(@sp_secs, pSecs, count)
@@ -630,7 +651,8 @@ PUB waitUpperAtLeast(wraps) : bReached | bWaited, tb, count, clkMs, limitMs
 ''
 '' @param wraps - The lag about to be simulated
 '' @returns bReached - TRUE when the upper long is at least wraps; FALSE, with a note, when the
-''                     bound expired or the caller runs on cog 4-7
+''                     bound expired or the caller runs on cog 4-7. It is the hook's
+''                     precondition, so a caller scores it beside what the hook stages
 '' @local bWaited - A wait was needed, and is noted
 '' @local tb - GETCT() at the start of the slice being counted
 '' @local count - Slices counted
@@ -657,13 +679,15 @@ PUB waitUpperAtLeast(wraps) : bReached | bWaited, tb, count, clkMs, limitMs
 PRI holderMain()
 ' Runs on the holder cog. Serves one command at a time from h0_cmd: H0_HOLD posts
 ' startTestHold(h0_arg) as this cog's own async request, counts the suite's mark while it
-' runs, and collects it once the suite releases it; H0_QUIT returns, which ends the cog. A
-' post the driver refuses leaves that refusal as the result. The command goes back to H0_IDLE
-' only when it is still H0_HOLD, so an H0_QUIT that stopHolder() wrote during the hold is kept,
-' and the cog leaves as soon as the hold is collected.
+' runs, and collects it once the suite releases it. A post the driver refuses leaves that
+' refusal as the result. h0_quit, set by stopHolder(), returns, which ends the cog; it is read
+' before each command and after each hold, so a stop asked for during a hold is kept and the
+' cog leaves as soon as the hold is collected. h0_cmd has one writer at a time: holdPost()
+' writes H0_HOLD only while it reads H0_IDLE, and this cog writes H0_IDLE only after it read
+' H0_HOLD.
 
     repeat
-        if h0_cmd == H0_QUIT
+        if h0_quit
             quit
         if h0_cmd == H0_HOLD
             h0_post_status := sd.startTestHold(h0_arg)
@@ -673,8 +697,7 @@ PRI holderMain()
                 h0_result := sd.getResult()
             else
                 h0_result := h0_post_status                 ' the refusal: a negative code, never a success
-            if h0_cmd == H0_HOLD
-                h0_cmd := H0_IDLE
+            h0_cmd := H0_IDLE
             h0_done := 1
 
 PRI holderCount() | clkMs, bLive
@@ -779,10 +802,12 @@ PRI samplerMain() | clkMs, tb, ms, nextAt, year, month, day, hour, minute, secon
 PRI samplerGo(periodMs, mode) : bOk | t0
 ' Start a run: clear the log, set the period and the way it counts, and wait, bounded, until the
 ' sampler is reading. Refused, with a note, when the sampler is still inside its last run (its
-' busy flag would then read as this run's start; that log stays, and the judges answer
-' NO_JUDGEMENT while it is written), and, with the log left empty, when the sampler is not
-' running or the period is under 1 (the sampler's step to its next reading would never end). A
-' run the sampler did not start within HELPER_WAIT_MS is noted, and the command withdrawn.
+' busy flag would then read as this run's start). That log cannot be cleared while the sampler
+' may still write it, so it is marked void instead: sampleCount() reads 0 and the judges answer
+' NO_JUDGEMENT, during the old run and after it, until a run starts or a log is planted. Refused,
+' with the log left empty, when the sampler is not running or the period is under 1 (the
+' sampler's step to its next reading would never end). A run the sampler did not start within
+' HELPER_WAIT_MS is noted, and the command withdrawn.
 '
 ' @param periodMs - The period, in ms
 ' @param mode - SP_BY_SLICES or SP_BY_STOPWATCH
@@ -791,9 +816,12 @@ PRI samplerGo(periodMs, mode) : bOk | t0
 
     bOk := FALSE
     ifnot samplerStopRun()
+        sp_void := 1
+        utils.noteValue(@"  the sampler on cog %d is still inside its last run: no run started, and that run's log is void", sp_cog)
         return
     sp_n := 0
     sp_lost := 0
+    sp_void := 0                                        ' the sampler is outside any run, and the log is empty
     if sp_cog < 0 OR cogchk(sp_cog) == 0
         utils.noteValue(@"  the sampler is not running (cog %d): no readings will be taken", sp_cog)
         return

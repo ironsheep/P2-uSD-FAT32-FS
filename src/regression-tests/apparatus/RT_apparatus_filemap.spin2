@@ -23,7 +23,8 @@
 ''
 '' Built as it stands, the expected sectors are the ones a mapper that ignored the FAT would give
 '' (the file's clusters taken as consecutive from c1), so the three offsets in its second and
-'' third clusters are designed to disagree on their "sector" sub-check, while the stamp and driver
+'' third clusters are designed to disagree on their "the sector sectorOfOffset() names" sub-check,
+'' while the stamp and driver
 '' checks are designed to agree; the log is judged against RT_apparatus_filemap.expect by
 '' tools/run_apparatus.sh. Built with -D CONTROL the expected sectors are the plant's, so a correct
 '' mapper agrees with all of them, and the log is judged against RT_apparatus_filemap.control.expect.
@@ -44,7 +45,10 @@
 '' before its restore (a timeout, a power cut) leaves what it planted on the card: a whole plant
 '' is a valid file APPMAP.BIN in the root, which deleting it removes; a plant stopped before its
 '' root entry was written leaves linked FAT cells no entry names, which a check of the card
-'' (fsck) reports as lost clusters.
+'' (fsck) reports as lost clusters. The plant never writes the FSInfo sector, so its free count
+'' is left as found: while a plant stands, that count is three clusters high, and deleting the
+'' file does not correct it, because the driver adds the clusters it frees to the count. A check
+'' of the card (fsck) reports and repairs it.
 ''
 '' =================================================================================================
 
@@ -471,7 +475,9 @@ PRI loadGeometry() : bOk | reserved, totalSec, partSectors, cardSectors, refusal
     else
         geoVbrSec := utils.rd32(@secBuf, sd.MBR_PART_LBA_OFFSET)
         partSectors := utils.rd32(@secBuf, sd.MBR_PART_SIZE_OFFSET)
-        if geoVbrSec == 0 OR partSectors == 0
+        if geoVbrSec == 0
+            pWhy := @"partition 1 starts at sector 0, the MBR itself"
+        elseif partSectors == 0
             pWhy := @"partition 1 names no sectors"
         elseif sd.readSectorRaw(geoVbrSec, @secBuf) <> sd.SUCCESS
             pWhy := @"partition 1's boot record did not read"
@@ -490,8 +496,11 @@ PRI loadGeometry() : bOk | reserved, totalSec, partSectors, cardSectors, refusal
                 geoRootSec := clusterSector(utils.rd32(@secBuf, BPB_ROOT_CLUS) & sd.FAT32_ENTRY_MASK)
                 geoTotalClus := (totalSec - reserved - geoNumFats * geoSecPerFat) +/ geoSecPerClus
                 cardSectors := sd.cardSizeSectors()
+                ' cellSaved and cellRead hold MAX_FATS FATs' cells. bpbRefusals() takes a FAT count
+                ' of 2 only, so this cannot refuse while that rule stands; it keeps the arrays' sizing
+                ' safe if the rule ever changes.
                 if geoNumFats < 1 OR geoNumFats > MAX_FATS
-                    pWhy := @"the boot record names more FATs than the plant keeps cells for"
+                    pWhy := @"the boot record names a FAT count the plant keeps no cells for"
                 elseif cardSectors == 0
                     pWhy := @"the card's size did not read"
                 elseif geoVbrSec + totalSec +< geoVbrSec OR geoVbrSec + totalSec +> cardSectors

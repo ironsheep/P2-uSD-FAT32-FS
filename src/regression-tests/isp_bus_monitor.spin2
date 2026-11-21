@@ -57,10 +57,15 @@
 ''   freeze()                             BUS_RECORDER only: end the recording (THE RECORDER)
 ''
 ''   trigger(), waitDone() and freeze() act only on a launch that has not been reclaimed
-''   (launched()): before the first launch, after a refused one and after waitDone(), each
-''   returns FALSE and touches no memory, because the control block they would address is the
-''   caller's and belongs to no capture then. stackIntact() and stackUsed() answer FALSE and -1
-''   until a launch has laid the stack's sentinels.
+''   (launched()): before the first launch and after waitDone(), each returns FALSE and touches
+''   no memory, because the control block they would address is the caller's and belongs to no
+''   capture then. A launch of this object's own whose cog still runs is never given up: arm()
+''   and launch() refuse while it is outstanding, before arm() clears any control block, so
+''   waitDone() can still stop its cog and return its lanes to the default. A launch not yet
+''   reclaimed whose cog has ended (it set CTL_DONE, or it was stopped from outside) is dropped by
+''   the next arm() or launch(), which then proceeds as from no launch; one stopped from outside
+''   has its lanes returned to the default then. stackIntact() and stackUsed() answer FALSE and
+''   -1 until a launch has laid the stack's sentinels.
 ''
 ''   The caller owns the memory the cog writes, so an idle object costs a suite none of it:
 ''
@@ -117,9 +122,11 @@
 ''   provided fewer than 2^20 were. Two readings are never further apart than REC_QUIET_CLKS
 ''   plus one pass of the loop, REC_QUIET_CLKS / 2 bytes and a few more, which is far below
 ''   both 2^20 and REC_RING_BYTES at any clock the P2 runs at. Each difference advances a ring
-''   offset, folded with one CMPSUB, and the saturating sample count. At the close both
-''   offsets are reduced modulo the ring length with QDIV before they become addresses, so a
-''   published pointer lies inside the ring whatever the readings were.
+''   offset, folded with one CMPSUB, and the saturating sample count. One CMPSUB keeps the
+''   offset below the ring length only for a ring longer than that difference, as REC_RING_BYTES
+''   is; a shorter ring a caller passes can leave it above. At the close both offsets are
+''   reduced modulo the ring length with QDIV before they become addresses, so a published
+''   pointer lies inside the ring whatever the readings were.
 ''
 ''   What this paragraph says of GETPTR on a WRITE FIFO is this object's premise, not
 ''   documentation: P2KB describes GETPTR for the read stream only (the next unread byte). The
@@ -364,12 +371,12 @@ CON ' ---- Streamer capture configuration ----
     ' The bounded wait for the arming CS fall, in passes of the poll loop. A pass costs at least
     ' 14 sysclks (TESTP 2; a JMP skipped 2, MOV 2 and JMP 4 with CS high, or a JMP taken 4 and
     ' TJNZ taken 4 with CS already low; the closing DJNZ taken 4), and 18 on a fall that is not
-    ' the Nth. CS_WAIT_SPIN passes are therefore at least 1.4e9 sysclks: 4.4 s at 320 MHz, 7 s
-    ' at 200 MHz, and a caller's waitDone() limit must exceed that for STAGE_NO_CS to be read
-    ' instead of a timeout. The init after a stall reaches its first CMD0 only after the
-    ' power-on delay, the recovery flush and a CMD12 whose R1 a card that answers nothing keeps
-    ' the driver waiting for up to a second, so the wait is four times the usual: at least 17.5 s
-    ' at 320 MHz.
+    ' the Nth. CS_WAIT_SPIN passes are therefore at least 1.4e9 sysclks: 4.375 s at 320 MHz,
+    ' 7 s at 200 MHz, and a caller's waitDone() limit must exceed that for STAGE_NO_CS to be read
+    ' instead of a timeout (DONE_BOUND_MS below is that limit's floor). The init after a stall
+    ' reaches its first CMD0 only after the power-on delay, the recovery flush and a CMD12 whose
+    ' R1 a card that answers nothing keeps the driver waiting for up to a second, so the wait is
+    ' four times the usual: at least 17.5 s at 320 MHz.
 #ifdef INIT_AFTER_STALL
     CS_WAIT_SPIN   = 400_000_000
 #else
@@ -441,7 +448,7 @@ CON ' ---- Control block, shared with the capture cog ----
     '
     ' BUSY_ARM_SPIN bounds both waits, in passes. The search counts only the polls that find MISO
     ' high, 14 sysclks each (the MOV of a ## constant 4, TESTP 2, JMP taken 4, DJNZ taken 4): at
-    ' least 4.4 s at 320 MHz with MISO idle high, and a low run shorter than BUSY_LOW_POLLS adds
+    ' least 4.375 s at 320 MHz with MISO idle high, and a low run shorter than BUSY_LOW_POLLS adds
     ' its 8 sysclks a poll without counting against the bound. The hold then waits at most
     ' BUSY_ARM_SPIN polls of 8 sysclks for the release: 2.5 s at 320 MHz.
     BUSY_LOW_POLLS  = 1_024                     ' consecutive MISO-low polls that mean "busy"
@@ -455,6 +462,31 @@ CON ' ---- Control block, shared with the capture cog ----
     INIT_QUIET_SYSCLKS = MON_CLKFREQ / 25_000   ' 40 us at MON_CLKFREQ (64 us at a 200 MHz sysclk, 37.6 us at 340 MHz)
     INIT_ARM_SPAN      = MON_CLKFREQ * 3        ' bounded overall wait, 3 s at MON_CLKFREQ
 
+    ' DONE_BOUND_MS: the longest the one-shot capture's arming waits take in this build (the
+    ' recorder has none: it ends on freeze()), from trigger() to the moment the window opens or
+    ' the cog gives up on the arm, in ms at MON_CLKFREQ, with every pass taken at
+    ' its dearest: the CS wait at 18 sysclks a pass (INIT_ARM_SPAN instead, for
+    ' ARM_AT_INIT_CLOCKS), then for ARM_AT_BUSY_RELEASE the busy search at 14 and the release at
+    ' 8, then ARM_DELAY. A caller's waitDone() limit must exceed it, by the capture and reduction
+    ' of its nSamples and a margin, for STAGE_NO_CS, STAGE_NO_BUSY or STAGE_NO_INIT_CLK to be read
+    ' instead of a timeout. It holds at the real sysclk only when MON_CLKFREQ is that sysclk (the
+    ' bus-capture vehicle's override). The busy search's bound counts only the polls that find
+    ' MISO high, so a MISO that keeps falling for runs shorter than BUSY_LOW_POLLS lengthens the
+    ' search past it. Each division by a pass's sysclks per ms rounds that divisor down, so each
+    ' term rounds up.
+    MON_CLK_PER_MS     = MON_CLKFREQ / 1_000
+#ifdef ARM_AT_INIT_CLOCKS
+    ARM_WAIT_MS        = INIT_ARM_SPAN / MON_CLK_PER_MS + 1
+#else
+    ARM_WAIT_MS        = CS_WAIT_SPIN / (MON_CLK_PER_MS / 18) + 1
+#endif
+#ifdef ARM_AT_BUSY_RELEASE
+    BUSY_WAIT_MS       = BUSY_ARM_SPIN / (MON_CLK_PER_MS / 14) + BUSY_ARM_SPIN / (MON_CLK_PER_MS / 8) + 2
+#else
+    BUSY_WAIT_MS       = 0
+#endif
+    DONE_BOUND_MS      = ARM_WAIT_MS + BUSY_WAIT_MS + ARM_DELAY / MON_CLK_PER_MS + 1
+
 #ifdef BUS_RECORDER
 CON ' ---- The recorder (BUS_RECORDER): rate, segmenting, and where it lives in hub ----
 
@@ -464,8 +496,11 @@ CON ' ---- The recorder (BUS_RECORDER): rate, segmenting, and where it lives in 
     ' A segment closes after this long with no edge on CS or SCK. Longer than any gap inside one
     ' of the driver's transactions; every closed segment leaves REC_QUIET_CLKS / 2 bytes of idle
     ' ahead of the write position (THE RECORDER above). It also bounds the bytes between two
-    ' GETPTR readings, which one CMPSUB folds into the ring only while REC_QUIET_CLKS / 2 is
-    ' below REC_RING_BYTES: true for any MON_CLKFREQ under 980 MHz.
+    ' GETPTR readings, REC_QUIET_CLKS / 2 and one pass of the loop, and one CMPSUB folds them
+    ' back below the ring length only for a ring longer than that: REC_RING_BYTES is, at any
+    ' MON_CLKFREQ under 980 MHz. lengthRefused() takes shorter rings, down to 192 bytes; in one
+    ' the running offset can stay at or above the ring length after its fold, and only the QDIVs
+    ' at the close bring each published pointer back inside the ring.
     REC_QUIET_CLKS   = MON_CLKFREQ / 2_000      ' 500 us at MON_CLKFREQ (800 us at a 200 MHz sysclk, 471 us at 340 MHz)
     REC_MARGIN       = 128                      ' bytes of idle kept after a segment's last edge,
                                                 '  more than the FIFO's 19 longs, so a FIFO pointer
@@ -515,6 +550,7 @@ DAT ' ---- launch record ----
     msgCogBusy     BYTE "  *** COGSPIN on a fixed id STOPS a cog already running there, so this build", 13, 10
                    BYTE "  *** will not take the capture cog's id from whatever owns it. Nothing was", 13, 10
                    BYTE "  *** captured. Find what started a cog on that id before re-running. ***", 0
+    msgOutstanding BYTE "  *** CAPTURE REFUSED: this object's last launch is still running. waitDone() reclaims it first; it is kept, and nothing was cleared. ***", 0
 #ifndef BUS_RECORDER
     ' Padding, and nothing else. The one-shot build is smaller than the recorder that replaces
     ' it in a BUS_RECORDER build; this makes up the difference so both builds of this object
@@ -529,10 +565,12 @@ PUB arm(pBuf, nSamples, pEvents, pCtl) : ok
 '' Prepare the control block, launch the capture cog on CAPTURE_COG, then wait a fixed 2 ms, by
 '' which the new cog has set its lanes up and reached its trigger poll; nothing observes that it
 '' has. The wait is not what makes the trigger safe: the trigger flag is a level the cog reads
-'' whenever it reaches the poll. Refuses, and starts nothing, when the cog is occupied, the
-'' window base is not a multiple of 8, or nSamples is not a length the build takes: below 1 for
-'' the one-shot; for the recorder (BUS_RECORDER) not a multiple of 64, below 192, or above
-'' 16_383 blocks of 64.
+'' whenever it reaches the poll. Refuses, and starts nothing, when this object's last launch is
+'' still running, the cog is occupied, the window base is not a multiple of 8, or nSamples is not
+'' a length the build takes: below 1 for the one-shot; for the recorder (BUS_RECORDER) not a
+'' multiple of 64, below 192, or above 16_383 blocks of 64. The control block is cleared only
+'' once the checks that touch no memory have passed, so a refusal for a launch still running
+'' leaves that launch's block as it was, even when pCtl is that block.
 ''
 '' @param pBuf - capture buffer, at least nSamples bytes (BUS_RECORDER: the ring, REC_RING)
 '' @param nSamples - samples to take (BUS_RECORDER: the ring's length in bytes, REC_RING_BYTES)
@@ -540,13 +578,6 @@ PUB arm(pBuf, nSamples, pEvents, pCtl) : ok
 ''                  REC_SEG_MAX * REC_SEG_LONGS longs, REC_SEGS)
 '' @param pCtl - CTL_LONGS longs, cleared here (BUS_RECORDER: 16 longs, REC_CTL)
 '' @returns ok - TRUE if the cog was started; FALSE if it was refused
-
-    ' Only the longs that are not zero are assigned after the clear. T0 and T1 are -1, not 0,
-    ' because 0 is a legal GETCT value.
-    longfill(pCtl, 0, CTL_LONGS)
-    long[pCtl][CTL_T0]   := -1
-    long[pCtl][CTL_T1]   := -1
-    long[pCtl][CTL_MODE] := modeFor(CAP_BASE)
 
     if (CAP_BASE // CAP_GROUP_SPAN) <> 0
         debug(zstr_(@msgFatalBase), " ", udec_(CAP_BASE), " ", zstr_(@msgNotMultipleOf), " ", ...
@@ -556,6 +587,15 @@ PUB arm(pBuf, nSamples, pEvents, pCtl) : ok
     if lengthRefused(nSamples)
         debug(zstr_(@msgFatalCount), " ", udec_(nSamples), ".", zstr_(@msgRefusingToArm))
         return FALSE
+    if outstandingRefused()
+        return FALSE
+
+    ' Only the longs that are not zero are assigned after the clear. T0 and T1 are -1, not 0,
+    ' because 0 is a legal GETCT value.
+    longfill(pCtl, 0, CTL_LONGS)
+    long[pCtl][CTL_T0]   := -1
+    long[pCtl][CTL_T1]   := -1
+    long[pCtl][CTL_MODE] := modeFor(CAP_BASE)
 
     if not launch(pBuf, nSamples, pEvents, pCtl)
         return FALSE
@@ -575,6 +615,11 @@ PUB launch(pBuf, nSamples, pEvents, pCtl) : ok
 '' The stack fill happens before every launch, not once at start-up, so a second launch does not
 '' measure the first launch's marks.
 ''
+'' Before COGCHK, a launch of this object's own that has not been reclaimed is looked at
+'' (outstandingRefused()): one still running refuses this launch and is kept, so waitDone() can
+'' still stop its cog and return its lanes; one whose cog has ended is dropped, and the launch
+'' goes on as from no launch.
+''
 '' The caller's control block must already be cleared (arm() does it; the reducer self-test sets
 '' CTL_REDUCE after clearing).
 ''
@@ -582,10 +627,11 @@ PUB launch(pBuf, nSamples, pEvents, pCtl) : ok
 '' @param nSamples - samples the cog is to take, or reduce on the self-test path
 '' @param pEvents - EVENT_MAX longs for the reduced stream
 '' @param pCtl - CTL_LONGS longs shared with the cog
-'' @returns ok - TRUE if the cog was started; FALSE (and launched() FALSE) if it was refused
+'' @returns ok - TRUE if the cog was started; FALSE if it was refused: launched() is then still
+''               TRUE for a launch of this object's own that is still running, and FALSE otherwise
 
-    capCog := 0
-    ctlAddr := 0                                '  a refused launch leaves no control block to address
+    if outstandingRefused()
+        return FALSE
     if COGCHK(CAPTURE_COG)
         debug(zstr_(@msgCogRefusedHead), "(", udec_(CAPTURE_COG), ")", zstr_(@msgReadsRunning))
         debug(zstr_(@msgCogBusy))
@@ -611,7 +657,8 @@ PUB trigger() : ok
 
 
 PUB launched() : yes
-'' @returns yes - TRUE from a successful launch until waitDone() reclaims the cog
+'' @returns yes - TRUE from a successful launch until waitDone() reclaims the cog, or until a
+''               later arm() or launch() finds its cog ended and drops it
 
     yes := capCog <> 0
 
@@ -640,12 +687,8 @@ PUB waitDone(msLimit) : ok | deadline
     cogstop(capCog - 1)
     capCog := 0
     ctlAddr := 0
-#ifdef NEIGHBOUR_56
     ifnot ok
-        wrpin(MON_MOSI_PIN, 0)                  '  the cog was stopped before its own WRPIN #0
-        wrpin(MON_MISO_PIN, 0)
-        wrpin(MON_SCK_PIN, 0)
-#endif
+        releaseLanes()                          '  the cog was stopped before its own WRPIN #0
 
 
 PUB modeFor(pinBase) : mode
@@ -738,6 +781,41 @@ PRI lengthRefused(nSamples) : bBad
 #endif
 
 
+PRI outstandingRefused() : bRefused
+' Look at the launch not yet reclaimed, if any, before a new arm() or launch(). A launch whose cog
+' still runs and has not set CTL_DONE is still capturing (a cog running there is taken to be
+' it): the new one is refused with a line, and the launch is kept, so waitDone() can still stop
+' its cog and return its lanes. A launch whose cog set CTL_DONE has finished and returned its
+' lanes itself; one whose cog has stopped without it was stopped from outside before its own
+' WRPIN #0, so its lanes are returned here. Either is dropped, and the caller goes on as from no
+' launch.
+'
+' @returns bRefused - TRUE when a launch of this object's own is still running
+
+    bRefused := FALSE
+    if capCog == 0 OR ctlAddr == 0
+        return
+    if long[ctlAddr][CTL_DONE] == 0
+        if COGCHK(capCog - 1)
+            debug(zstr_(@msgOutstanding))
+            return TRUE
+        releaseLanes()
+    capCog := 0
+    ctlAddr := 0
+
+
+PRI releaseLanes()
+' Return the monitor lanes to the default (WRPIN #0), for a capture cog stopped before its own
+' WRPIN #0. Neighbour layout only: the landed-pad layout configures no lane. DIR is never raised
+' on them, so there is nothing else to undo.
+
+#ifdef NEIGHBOUR_56
+    wrpin(MON_MOSI_PIN, 0)
+    wrpin(MON_MISO_PIN, 0)
+    wrpin(MON_SCK_PIN, 0)
+#endif
+
+
 PRI fillCapStack() | idx
 ' Lay the sentinel down before the cog is launched, so the watermark has a baseline. Runs before
 ' every COGSPIN of captureCog.
@@ -779,8 +857,9 @@ PRI captureCog(pRing, ringBytes, pSegs, pCtl) | mode, nextBlocks, entry, tmp, ne
 '
 ' Positions are tracked as ring offsets, never taken from GETPTR (THE RECORDER above, where the
 ' positions come from). A reading is GETPTR then GETCT; its advance over the previous reading is
-' SUB then ZEROX #19 (modulo 2^20), which moves PR6 (one CMPSUB keeps it below the ring length)
-' and stopLen (saturating), and PR7 becomes the new reading.
+' SUB then ZEROX #19 (modulo 2^20), which moves PR6 (one CMPSUB keeps it below the ring length
+' for REC_RING_BYTES; see REC_QUIET_CLKS) and stopLen (saturating), and PR7 becomes the new
+' reading.
 
     ORG
               MOV       tmp, pCtl
@@ -908,7 +987,7 @@ PRI captureCog(pRing, ringBytes, pSegs, pCtl) | mode, nextBlocks, entry, tmp, ne
               ADD       PR7, tmp                '  this reading becomes the last one
               ZEROX     tmp, #19                '  bytes written since the last reading
               ADD       PR6, tmp
-              CMPSUB    PR6, ringBytes          '  fewer than a ring length apart: one fold
+              CMPSUB    PR6, ringBytes          '  one fold: enough for a ring longer than a reading's gap (REC_QUIET_CLKS)
               ADD       stopLen, tmp     wc
     if_c      NEG       stopLen, #1             '  saturate at $FFFF_FFFF
               JMP       #.active
@@ -1075,7 +1154,7 @@ PRI captureCog(pBuf, nSamples, pEvents, pCtl) | mode, chunkCnt, remaining, tmp, 
               '  transaction.
               MOV       csIdx, #CS_ARM_NTH
               MOV       prevState, #1
-              MOV       csWait, ##CS_WAIT_SPIN  '  bounded spin, at least 4.4 s at 320 MHz (CS_WAIT_SPIN)
+              MOV       csWait, ##CS_WAIT_SPIN  '  bounded spin, at least 4.375 s at 320 MHz (CS_WAIT_SPIN)
 .cswait       TESTP     #LANE_CS_PIN             wc  '  C = pin level; CS is active LOW
       if_nc   JMP       #.cslow
               MOV       prevState, #0           '  CS high: re-arm the fall detector

@@ -13,7 +13,7 @@
                this build sets it to.
                Companion: SD_worker_stack_depth_probe.spin2 measures peak-vs-shipped-size
                for overflow investigations; this probe proves the meter responds at all.
-   EXPECTED... "* 5 Tests - Pass: 5, Fail: 0"
+   EXPECTED... "* 6 Tests - Pass: 6, Fail: 0" (the sixth is the closing unmount() and stop())
    REQUIRES... SD card in the P2 Edge slot. HARDWARE test; container builds compile it only.
    Author..... Stephen M Moraco
    Started.... 09 AUG 2026
@@ -24,6 +24,10 @@ CON
     DEBUG_BAUD      = 2_000_000
 
     SD_CS = 60, SD_MOSI = 59, SD_MISO = 58, SD_SCK = 61
+
+    ' The probe runs on cog 0 and starts no cog of its own, so the driver's worker (NEWCOG, the
+    ' lowest free cog) runs on cog 1.
+    WORKER_COG      = 1
 
 ' Depth machinery only -- this probe reads depths itself; it does not need the
 ' per-suite watermark line (SD_INCLUDE_STACK_REPORT) to be lit.
@@ -100,10 +104,24 @@ PUB go() | status, wRaw, wFs, handle
 
     endRun()
 
-PRI endRun()
-' Ends the session: the filesystem is released and the totals and END_SESSION are printed.
+PRI endRun() | status, bWorkerRuns, bWorkerNow
+' Ends the session as every suite does, with unmount() and then a scored stop(), so the worker has
+' stopped by the totals; then the totals and END_SESSION are printed. unmount() is E_NOT_MOUNTED
+' exactly when no worker runs, so the expected values are read from the worker's cog, before
+' unmount() and again just before stop().
+' @local status - What unmount() and then stop() returned
+' @local bWorkerRuns - The worker's cog ran before unmount()
+' @local bWorkerNow - The worker's cog ran just before stop()
 
-    sd.unmount()
+    bWorkerRuns := cogchk(WORKER_COG) <> 0
+    status := sd.unmount()
+    utils.startTest(@"unmount() and stop() return what the driver documents")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(status, @"unmount()", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
+    bWorkerNow := cogchk(WORKER_COG) <> 0
+    status := sd.stop()
+    utils.evaluateSubValue(status, @"stop()", (bWorkerRuns AND NOT bWorkerNow) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
+    utils.showSubTestResults()
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug("END_SESSION")
 

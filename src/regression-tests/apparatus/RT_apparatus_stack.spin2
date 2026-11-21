@@ -3,7 +3,7 @@
 ''   File....... RT_apparatus_stack.spin2
 ''   Purpose.... Apparatus probe: isp_stack_check sees a write planted on the guard long after a
 ''               prepared stack, and answers known values for a stack with a hole, an unprepared
-''               stack, a broken byte guard and the lengths of 0
+''               stack, a byte guard whole and broken, and the lengths of 0
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
@@ -11,15 +11,18 @@
 ''
 '' =================================================================================================
 ''
-'' A PROBE, NOT A SUITE, though it declares what it runs as a suite does: two tests of sub-checks
-'' (2 and 7, 9 in all), no single score and no card-dependent test.
-''   test 1  a prepared stack's guard long holds, and its depth is the longs written
-''   test 2  the known answers of the downward scan, an unprepared stack, a byte guard and the
-''           lengths of 0
+'' A PROBE, NOT A SUITE, though it declares what it runs as a suite does: three tests of sub-checks
+'' (1, 1 and 9, 11 in all), no single score and no card-dependent test.
+''   test 1  a prepared stack's guard long holds
+''   test 2  that stack's depth is the longs written, with test 1's guard long as it was left
+''   test 3  the known answers of the downward scan, an unprepared stack, a byte guard whole and
+''           broken, and the lengths of 0
 '' Built as it stands, test 1 plants one write on the guard long just past the stack, as an
-'' overrun would, so isStackGuardIntact() answers FALSE and test 1 fails; its depth check still
-'' holds, because the scan reads only inside the stack. Built with -D CONTROL nothing is planted
-'' and neither test fails. Each build is judged against its own .expect by tools/run_apparatus.sh.
+'' overrun would, so isStackGuardIntact() answers FALSE and test 1 fails. Test 2 reads the depth
+'' with that write still in place and holds, because the scan reads only inside the stack: a scan
+'' that read the guard long would count it and fail test 2. Built with -D CONTROL nothing is
+'' planted and no test fails. Each build is judged against its own .expect by
+'' tools/run_apparatus.sh.
 ''
 '' No SD card is touched and no driver is declared.
 ''
@@ -39,8 +42,8 @@ CON
 
      SUITE_STACK_LONGS = 1024
 
-     EXPECT_TESTS      = 2
-     EXPECT_CHECKS     = 2 + 7                          ' test 1's two, test 2's seven
+     EXPECT_TESTS      = 3
+     EXPECT_CHECKS     = 1 + 1 + 9                      ' tests 1 to 3
 
      PROBE_LONGS     = 16                               ' the probed stack's length in longs
      USED_LONGS      = 4                                ' test 1 writes longs 0..3 of it
@@ -83,7 +86,7 @@ PUB go() | suiteCog
 '' prints the totals and END_SESSION, exactly as a suite does.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
-    utils.declareSuite(EXPECT_TESTS, EXPECT_CHECKS, 0)                 ' two tests of sub-checks, no card-dependent test
+    utils.declareSuite(EXPECT_TESTS, EXPECT_CHECKS, 0)                 ' three tests of sub-checks, no card-dependent test
     utils.declareScores(0, 0)                                          ' no single score: every test scores its record
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
@@ -106,23 +109,29 @@ PRI runTests() | idx
 
     utils.startTestGroup(@"isp_stack_check")
 
-    utils.startTest(@"a prepared stack's guard long holds and its depth is the longs written (FAILS as built: an overrun is planted on the guard long)")
-    utils.setCheckCountPerTest(2)
+    utils.startTest(@"a prepared stack's guard long holds (FAILS as built: an overrun is planted on the guard long)")
+    utils.setCheckCountPerTest(1)
     stk.prepStackForCheck(@probeStack, PROBE_LONGS)
     repeat idx from 0 to USED_LONGS - 1
         probeStack[idx] := idx                          ' any value but the sentinel
     if PLANT_OVERRUN
         probeGuard := OVERRUN_VALUE                     ' the long just past the stack, as an overrun writes it
     utils.evaluateSubBool(stk.isStackGuardIntact(@probeStack, PROBE_LONGS), @"the guard long after the stack is intact", true)
+    utils.showSubTestResults()
+
+    utils.startTest(@"that stack's depth is the longs written, whatever its guard long holds (must pass)")
+    utils.setCheckCountPerTest(1)
     utils.evaluateSubValue(stk.getStackDepth(@probeStack, PROBE_LONGS), @"getStackDepth() of a stack whose longs 0 to 3 were written", USED_LONGS)
     utils.showSubTestResults()
 
-    utils.startTest(@"known answers: a hole under the deepest long, an unprepared stack, a broken byte guard and the lengths of 0 (must pass)")
-    utils.setCheckCountPerTest(7)
+    utils.startTest(@"known answers: a hole under the deepest long, an unprepared stack, a byte guard whole and broken, and the lengths of 0 (must pass)")
+    utils.setCheckCountPerTest(9)
     stk.prepStackForCheck(@probeStack, PROBE_LONGS)
     probeStack[HOLE_LOW] := 0                           ' 3..8 keep the sentinel: a hole under long 9
     probeStack[HOLE_HIGH] := 0
     stk.initByteGuard(@zone, ZONE_BYTES, ZONE_FILL)
+    utils.evaluateSubBool(stk.isByteGuardIntact(@zone, ZONE_BYTES, ZONE_FILL), @"isByteGuardIntact() of a whole zone", true)
+    utils.evaluateSubValue(stk.firstCorruptOffset(@zone, ZONE_BYTES, ZONE_FILL), @"firstCorruptOffset() of a whole zone is -1", -1)
     zone[ZONE_POKE_AT] := ZONE_FILL ^ $FF
     utils.evaluateSubValue(stk.getStackDepth(@probeStack, PROBE_LONGS), @"getStackDepth() is the deepest long written, past the hole", HOLE_HIGH + 1)
     utils.evaluateSubValue(stk.getStackDepth(@rawStack, PROBE_LONGS), @"getStackDepth() of an unprepared stack reads saturated", PROBE_LONGS)

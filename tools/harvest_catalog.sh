@@ -195,6 +195,103 @@ function numfield(line, name,   raw) {
     return raw + 0
 }
 
+# ---- A CENSUS CARD IS HARVESTED ONLY FROM A BLOCK THE CENSUS VOUCHED FOR ---------------
+#
+# The lines of one census card run from its CLOCK: line to its verdict ("instrument ok" or
+# "instrument BROKEN: <reason>"), with the STOP line just before the verdict. A block that holds
+# census rows is judged at its verdict, as catalog_generate.py judges a census transcript: the
+# verdict must be "instrument ok", and the STOP line must be there with status=0,
+# crc_on_after_stop=0 and hs_active_after_stop=0, each a plain integer (an absent field is not
+# a 0). A census block that fails any of these, or that ends without a verdict (at the next
+# card, the next log or the end of input), REFUSES THE WHOLE HARVEST, as a CENSUS-TRUNCATED line
+# does: its rows would otherwise be tabulated as if the instrument had vouched for them.
+#
+# The block also carries what the capability row needs and does not hold: SD_SPEC from the
+# REG-SCR bytes, the HS-VERIFY-SECTOR count, and the csd_parsed of CARD-DRV, all printed before the
+# CATALOG-CARD line.
+
+function census_reset() {
+    blk_census = 0; blk_card = ""; blk_file = ""
+    blk_spec = ""; blk_distinct = ""; blk_csd = ""; blk_probe = ""
+    blk_stop = 0; blk_stop_status = ""; blk_stop_crc = ""; blk_stop_hs = ""
+    hs_stage = 0; hs_switched = 0
+}
+
+function census_open() {
+    if (!blk_census) { blk_census = 1; blk_file = FILENAME }
+}
+
+function census_refuse(why) {
+    census_refusals++
+    census_refusal[census_refusals] = sprintf("%s: census card %s: %s", blk_file, \
+        (blk_card == "" ? "(CID unread)" : blk_card), why)
+}
+
+function census_unended() {
+    if (blk_census) census_refuse("no verdict line: the census did not run to its end")
+    census_reset()
+}
+
+function hexval(c) {
+    return index("0123456789abcdef", tolower(c)) - 1
+}
+
+FNR == 1 { census_unended() }                # a census block never runs on into the next log
+
+/(^|[ \t])CLOCK: [0-9]/ { census_unended(); next }
+
+# SD_SPEC is SCR bits [59:56], the low nibble of byte 0. As catalog_generate.py reads it: an SCR
+# that is not 8 bytes, or is all zero (a failed read, not SD_SPEC 0), gives no SD_SPEC.
+/(^|[ \t])REG-SCR:/ {
+    _rest = substr($0, index($0, "REG-SCR:") + 8)
+    gsub(/\r/, "", _rest)
+    _n = split(_rest, _tok, " ")
+    _cnt = 0; _nonzero = 0; _first = ""
+    for (_i = 1; _i <= _n; _i++) {
+        if (_tok[_i] !~ /^\$[0-9A-Fa-f][0-9A-Fa-f]$/) { _cnt = -1; break }
+        _cnt++
+        if (_cnt == 1) _first = _tok[_i]
+        if (_tok[_i] != "$00") _nonzero = 1
+    }
+    blk_spec = (_cnt == 8 && _nonzero) ? hexval(substr(_first, 3, 1)) : ""
+    next
+}
+
+/(^|[ \t])HS-VERIFY-SECTOR:/ { blk_distinct = numfield($0, "distinct_bytes"); next }
+
+/(^|[ \t])CARD-DRV:/ {
+    blk_csd = field($0, "csd_parsed")
+    blk_probe = field($0, "probe_status")
+    next
+}
+
+/(^|[ \t])STOP: status=/ {
+    blk_stop        = 1
+    blk_stop_status = numfield($0, "status")
+    blk_stop_crc    = numfield($0, "crc_on_after_stop")
+    blk_stop_hs     = numfield($0, "hs_active_after_stop")
+    next
+}
+
+/(^|[ \t])instrument (ok|BROKEN)/ {
+    if (blk_census) {
+        if ($0 !~ /instrument ok[ \t\r]*$/) {
+            _why = substr($0, index($0, "instrument "))
+            gsub(/\r/, "", _why)
+            census_refuse("the verdict is \"" _why "\", not \"instrument ok\"")
+        } else if (!blk_stop) {
+            census_refuse("no STOP line: the hand-back of the settings of the card is not shown")
+        } else if (blk_stop_status == "" || blk_stop_crc == "" || blk_stop_hs == "") {
+            census_refuse("the STOP line lacks status, crc_on_after_stop or hs_active_after_stop")
+        } else if (blk_stop_status != 0 || blk_stop_crc != 0 || blk_stop_hs != 0) {
+            census_refuse(sprintf("stop() handed the card back badly: status=%d crc_on_after_stop=%d hs_active_after_stop=%d", \
+                blk_stop_status, blk_stop_crc, blk_stop_hs))
+        }
+    }
+    census_reset()
+    next
+}
+
 /CATALOG-CARD:/ {
     drv     = field($0, "drv")
     mid     = field($0, "mid")
@@ -204,6 +301,19 @@ function numfield(line, name,   raw) {
     mdt     = field($0, "mdt")
     sysclk  = field($0, "sysclk")
     tool    = field($0, "tool")
+    versions[drv] = 1
+
+    # A census card opens the block its verdict judges. One whose CID could not be read prints
+    # cid=unread and no mid/pnm/prv/psn/mdt, so nothing may be keyed on those empty fields: its
+    # rows are skipped as orphans (and its verdict, BROKEN for an unread CID, refuses the harvest).
+    if (tool == "card_census") {
+        if (blk_census) census_refuse("a second census CATALOG-CARD line before a verdict")
+        census_open()
+    }
+    if (field($0, "cid") == "unread") {
+        card = ""; silicon = ""; bare_psn = ""
+        next
+    }
 
     # CANONICAL KEY FORM.
     #
@@ -222,8 +332,8 @@ function numfield(line, name,   raw) {
 
     silicon = mid "_" pnm "_" prv
     card    = silicon "_" bare_psn "_" mdt_compact
+    if (tool == "card_census") blk_card = card
 
-    versions[drv] = 1
     next
 }
 
@@ -368,12 +478,18 @@ function numfield(line, name,   raw) {
         thr_crcm[key]   += numfield($0, "crc_mismatch") + 0
         thr_crcv[key]    = crcstate(thr_crcv[key], field($0, "crc_val"))
     } else if (instr == "census") {
+        if (!blk_census) { census_open(); blk_card = card }    # a census row is judged by its verdict even without a census CATALOG-CARD
         op = field($0, "op")
         if (op == "capability") {
             if (!(card in cen_seen)) { cen_seen[card] = 1; cen_order[++cen_n] = card }
             cen_silicon[card] = silicon
             cen_psn[card]     = bare_psn
             cen_hsok[card]    = numfield($0, "hs_ok")
+            cen_hsasked[card] = numfield($0, "hs_asked")
+            cen_spec[card]    = blk_spec
+            cen_distinct[card] = blk_distinct
+            cen_csd[card]     = blk_csd
+            cen_probe[card]   = blk_probe
             cen_hserr[card]   = numfield($0, "hs_err")
             cen_hsact[card]   = numfield($0, "hs_active")
             cen_hshz[card]    = numfield($0, "hs_hz")
@@ -384,7 +500,8 @@ function numfield(line, name,   raw) {
             cen_traced[card]  = numfield($0, "hs_traced")
             cen_stage[card]   = hs_stage
             cen_switched[card] = hs_switched
-            # Reset per-card so the next card in a looping census cannot inherit this one.
+            # Reset per-card so the next card in a looping census cannot inherit this one (the
+            # block reset at CLOCK: and at the verdict does it too).
             hs_stage = 0; hs_switched = 0
         } else if (op == "probe") {
             # SPLIT OFF THE CAPABILITY ROW. Carried together they measured 199
@@ -424,6 +541,7 @@ function numfield(line, name,   raw) {
 }
 
 END {
+    census_unended()                         # the last census block, judged like the others
     if (bad_numeric) {
         print "" > "/dev/stderr"
         print "No table emitted: at least one numeric field could not be trusted." > "/dev/stderr"
@@ -449,6 +567,19 @@ END {
         printf "REFUSING: %d machine line(s) reported themselves TRUNCATED.\n", truncated > "/dev/stderr"
         print "Those rows are incomplete, and a cut-off number reads as a smaller one." > "/dev/stderr"
         print "Re-run the census; do not harvest this transcript." > "/dev/stderr"
+        exit 1
+    }
+
+    # *** A CENSUS BLOCK THE CENSUS DID NOT VOUCH FOR IS FATAL. *** Same standing as
+    # CENSUS-TRUNCATED, and judged as catalog_generate.py judges a census: a BROKEN verdict, a
+    # missing verdict, or a STOP line that is absent or shows a card handed back with CRC
+    # checking or high speed still on means the rows of that card are not the measurement
+    # they claim to be.
+    if (want_cen && census_refusals > 0) {
+        printf "REFUSING: %d census card block(s) the census did not vouch for:\n", census_refusals > "/dev/stderr"
+        for (cr = 1; cr <= census_refusals; cr++)
+            printf "  %s\n", census_refusal[cr] > "/dev/stderr"
+        print "Re-run the census on those cards, or harvest without their logs." > "/dev/stderr"
         exit 1
     }
 
@@ -515,17 +646,33 @@ END {
     print ""
 
     if (want_cen && cen_n > 0) {
+        # CARD-DRV csd_parsed=0 is the canary catalog_generate.py raises: the size probe did not show
+        # that the driver held a size from the CSD of this card, so the clock, timeout and erase
+        # size the driver kept may not be those of this card. Named, not fatal: the table holds
+        # none of them.
+        for (i = 1; i <= cen_n; i++) {
+            k = cen_order[i]
+            if (cen_csd[k] != "" && cen_csd[k] != "1")
+                printf "note: census card %s: CARD-DRV csd_parsed=%s (probe_status=%s): the values the driver kept may not be those of this card\n", \
+                    k, cen_csd[k], (cen_probe[k] == "" ? "absent" : cen_probe[k]) > "/dev/stderr"
+        }
         print "### Card capability census (read-only)"
         print ""
         print "Measured, not claimed. A CSD TRAN_SPEED figure does not predict this: every"
         print "Lexar in this drawer declares 25 MHz and one of them negotiates 43_750 kHz"
         print "anyway. HS is what the card and this driver actually did together."
         print ""
-        print "HS values: **yes** switch and verify both passed. **decline** the card refused"
-        print "CMD6 cleanly, err=0. **stage4** the card switched and OUR verify read failed --"
-        print "a driver-side candidate. **stage1/2/3** it never got there. **-7 stage?** means"
-        print "the census was built without -D SD_DBG_HSPEED so the stage is UNKNOWN, which is"
-        print "NOT the same claim as never-asked."
+        print "HS values: **yes** switch and verify both passed, over a verify sector holding at"
+        print "least two byte values. **unverified** it switched, but the verify sector shows"
+        print "nothing (one byte value, or no HS-VERIFY-SECTOR line). **decline** the card was"
+        print "asked, its SCR says SD_SPEC 1 or above, and it refused CMD6 cleanly, err=0."
+        print "**no CMD6** its SCR says SD_SPEC 0, so the driver sent it no CMD6 and it never"
+        print "said no. **not asked** the census did not ask (warning $20 or HS_NEVER)."
+        print "**stage4** the card switched and OUR verify read failed -- a driver-side"
+        print "candidate. **stage1/2/3** it never got there. **-7 stage?** means the census was"
+        print "built without -D SD_DBG_HSPEED so the stage is UNKNOWN, which is NOT the same"
+        print "claim as never-asked. **disagree** the capability row contradicts itself (hs_ok"
+        print "and hs_active differ, or hs_ok=1 with a non-zero err)."
         print ""
         print "The stage is read from the driver CH_HSPEED trace, not inferred: hs_active"
         print "cannot identify stage 4, because stage 4 IS the fallback and high speed is"
@@ -541,11 +688,19 @@ END {
         print "|---|---|---|---|---|---|---|---|---|---|---|---|"
         for (i = 1; i <= cen_n; i++) {
             k = cen_order[i]
-            # ORDER MATTERS, AND NONE OF THESE GUESS.
-            # A clean decline is err=0 and is unambiguous from the row alone. Everything
-            # else that failed needs the stage, and where the stage is not available the
-            # honest answer is UNKNOWN -- never "could not be asked", which is a claim.
-            if (cen_hsok[k] + 0 == 1)             verdict = "**yes**"
+            # ORDER MATTERS, AND NONE OF THESE GUESS. The order is the one catalog_generate.py
+            # reads the census in (hs_vocab). err=0 is a decline only for a card that was asked
+            # and whose SCR says SD_SPEC 1 or above: hs_asked=0 was sent nothing, and SD_SPEC 0
+            # was sent no CMD6. Everything else that failed needs the stage, and where the stage
+            # is not available the honest answer is UNKNOWN -- never "could not be asked", which
+            # is a claim. An absent field is never read as a 0.
+            if (cen_hsok[k] == "" || cen_hserr[k] == "")                    verdict = "**?**"
+            else if (cen_hsact[k] != "" && cen_hsact[k] + 0 != cen_hsok[k] + 0) verdict = "**disagree**"
+            else if (cen_hsok[k] + 0 == 1 && cen_hserr[k] + 0 != 0)        verdict = "**disagree**"
+            else if (cen_hsok[k] + 0 == 1)
+                verdict = (cen_distinct[k] != "" && cen_distinct[k] + 0 >= 2) ? "**yes**" : "**unverified**"
+            else if (cen_hserr[k] + 0 == 0 && cen_hsasked[k] != "" && cen_hsasked[k] + 0 == 0) verdict = "not asked"
+            else if (cen_hserr[k] + 0 == 0 && cen_spec[k] != "" && cen_spec[k] + 0 == 0)       verdict = "no CMD6"
             else if (cen_hserr[k] + 0 == 0)       verdict = "decline"
             else if (cen_stage[k] + 0 == 4)       verdict = "**stage4**"
             else if (cen_stage[k] + 0 == 3)       verdict = "stage3 switch"

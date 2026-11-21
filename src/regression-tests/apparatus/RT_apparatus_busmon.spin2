@@ -2,9 +2,10 @@
 ''
 ''   File....... RT_apparatus_busmon.spin2
 ''   Purpose.... Apparatus probe: the bus monitor refuses every call made without a launch
-''               outstanding -- before any launch, and after a launch refused because another
-''               program holds cog 7 -- and writes nothing then; its reducer self-test path reduces
-''               a known buffer to its known events
+''               outstanding -- before any launch, after waitDone() has reclaimed one, and after a
+''               launch refused because another program holds cog 7 while an earlier launch was
+''               still outstanding -- and writes nothing then; its reducer self-test path reduces
+''               a known buffer, masked to the SD lanes, to its known events
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
@@ -12,20 +13,25 @@
 ''
 '' =================================================================================================
 ''
-'' A PROBE, NOT A SUITE, though it declares what it runs as a suite does: four tests of sub-checks
-'' (6, 7, 3 and 3, 19 in all), no single score and no card-dependent test.
-''   test 1  before any launch, launched(), trigger(), waitDone(), stackIntact() and stackUsed()
-''           refuse, and hub $00000 is not written
+'' A PROBE, NOT A SUITE, though it declares what it runs as a suite does: six tests of sub-checks
+'' (7, 8, 3, 4, 3 and 4, 29 in all), no single score and no card-dependent test.
+''   test 1  before any launch, launched(), trigger(), waitDone() (at once), stackIntact() and
+''           stackUsed() refuse, and hub $00000 is not written
 ''   test 2  a reducer self-test launch (CTL_REDUCE) reduces KNOWN_SAMPLES to the known events and
-''           is reclaimed by waitDone()
-''   test 3  a second self-test launch starts, finishes and reduces, as a caller expects
-''   test 4  trigger() and waitDone() after test 3's launch answered TRUE only for a launch that
-''           was outstanding, and test 2's control block, reclaimed, was not written
-'' Built as it stands, another program (a parked PASM loop) holds cog 7 before test 3, so its
-'' launch is refused (COGCHK reads the cog running) and test 3 fails on all three checks; test 4
-'' holds, because the refused launch left trigger() and waitDone() nothing to act on. Built with
-'' -D CONTROL cog 7 stays free and no test fails. Each build is judged against its own .expect
-'' by tools/run_apparatus.sh.
+''           is reclaimed by waitDone(); CH_MASK is the neighbour layout's $93
+''   test 3  after that reclaim, trigger() and waitDone() refuse, and test 2's block is not written
+''   test 4  a second launch, on its own block, finishes and its cog ends on its own; waitDone()
+''           is not called, so the launch stays outstanding (launched() TRUE)
+''   test 5  a third launch, made with test 4's outstanding, starts, finishes and reduces
+''   test 6  after test 5's launch, launched(), trigger() and waitDone() answered TRUE only when
+''           that launch started, and test 4's block, which a refusal must drop, was not written
+'' Built as it stands, another program (a parked PASM loop) holds cog 7 before test 5, so its
+'' launch is refused (COGCHK reads the cog running) and test 5 fails on all three checks. Test 6
+'' holds because the refused launch cleared what test 4's launch had left: a launch() that
+'' refused without clearing capCog and ctlAddr would leave launched() TRUE, let trigger() write
+'' test 4's block, and let waitDone() find test 4's finish and stop cog 7. Built with -D CONTROL
+'' cog 7 stays free and no test fails. Each build is judged against its own .expect by
+'' tools/run_apparatus.sh.
 ''
 '' The reducer self-test path configures no pin (the capture cog's last act returns its three
 '' monitor pins to the default, as every capture does). No SD card is touched and no driver is
@@ -48,10 +54,11 @@ CON
 
      SUITE_STACK_LONGS = 1024
 
-     EXPECT_TESTS      = 4
-     EXPECT_CHECKS     = 6 + 7 + 3 + 3                  ' tests 1 to 4
+     EXPECT_TESTS      = 6
+     EXPECT_CHECKS     = 7 + 8 + 3 + 4 + 3 + 4          ' tests 1 to 6
 
      WAIT_MS           = 1_000                          ' the reducer finishes 8 samples in microseconds
+     AT_ONCE_MS        = 10                             ' a refusal answers in microseconds; a wait spins WAIT_MS
      KNOWN_SAMPLES     = 8
      KNOWN_EVENTS      = 5                              ' the changes of the masked lanes in knownSamples
 
@@ -74,28 +81,35 @@ DAT { probe cog }
 
 DAT { fixtures }
 
-' The known buffer: masked with CH_MASK ($93 in the neighbour layout) it reads $00, $00, $01,
-' $01, $93, $00, $90, $90, so the reducer makes an event at samples 0, 2, 4, 5 and 6.
-    knownSamples    BYTE    $00, $00, $01, $01, $FF, $6C, $90, $90
+' The known buffer. In the neighbour layout the SD lanes are bits 0, 1, 4 and 7 ($93); bits 2, 3,
+' 5 and 6 carry no SD lane. Masked to $93 it reads $00, $00, $01, $01, $93, $00, $90, $90, so the
+' reducer makes an event at samples 0, 2, 4, 5 and 6. Samples 0 and 1 ($00, $6C) differ only in
+' the masked bits: a reducer that compared the raw bytes would make a sixth event at sample 1,
+' and one with a mask that kept any of bits 2, 3, 5 or 6 would too.
+    knownSamples    BYTE    $00, $6C, $01, $01, $FF, $6C, $90, $90
                     ALIGNL
-    knownEvents     LONG    (0 << mon.EVENT_IDX_SHIFT) | ($00 & mon.CH_MASK)
-                    LONG    (2 << mon.EVENT_IDX_SHIFT) | ($01 & mon.CH_MASK)
-                    LONG    (4 << mon.EVENT_IDX_SHIFT) | ($FF & mon.CH_MASK)
-                    LONG    (5 << mon.EVENT_IDX_SHIFT) | ($6C & mon.CH_MASK)
-                    LONG    (6 << mon.EVENT_IDX_SHIFT) | ($90 & mon.CH_MASK)
+' The events, written out for a mask of $93: (sample index << 8) | the masked byte. Neither the
+' monitor's mask nor its shift is used here, so a wrong constant there changes the reducer's
+' output and not this list.
+    knownEvents     LONG    $0000_0000                  ' sample 0, $00
+                    LONG    $0000_0201                  ' sample 2, $01
+                    LONG    $0000_0493                  ' sample 4, $FF masked
+                    LONG    $0000_0500                  ' sample 5, $6C masked
+                    LONG    $0000_0690                  ' sample 6, $90
 
     capBuf          BYTE    0[KNOWN_SAMPLES]
                     ALIGNL
     capEvents       LONG    0[KNOWN_SAMPLES]            ' the worst case: one event per sample
     ctlA            LONG    0[mon.CTL_LONGS]            ' test 2's control block
-    ctlB            LONG    0[mon.CTL_LONGS]            ' test 3's
+    ctlC            LONG    0[mon.CTL_LONGS]            ' test 4's, the second launch, left outstanding
+    ctlB            LONG    0[mon.CTL_LONGS]            ' test 5's
 
 PUB go() | suiteCog
 '' Probe entry point: cog 0 declares what the probe runs, launches the body on cog 1, watches it,
 '' prints the totals and END_SESSION, exactly as a suite does.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
-    utils.declareSuite(EXPECT_TESTS, EXPECT_CHECKS, 0)                 ' four tests of sub-checks, no card-dependent test
+    utils.declareSuite(EXPECT_TESTS, EXPECT_CHECKS, 0)                 ' six tests of sub-checks, no card-dependent test
     utils.declareScores(0, 0)                                          ' no single score: every test scores its record
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
@@ -111,33 +125,41 @@ PRI runSuiteBody()
     runTests()
     suite_done := 1
 
-PRI runTests() | hub0, bTrig, bDone, bLaunched
+PRI runTests() | hub0, bTrig, bDone, bLaunched, bOutstanding, msAt, msTook, bFinished, bEnded
 ' The cases, in the order the .expect files number them.
 '
 ' @local hub0 - Hub $00000 before test 1's trigger()
 ' @local bTrig - trigger()'s answer
 ' @local bDone - waitDone()'s answer
 ' @local bLaunched - launch()'s answer
+' @local bOutstanding - launched() just after a launch
+' @local msAt - getms() before a timed call or wait (and msTook its length)
+' @local bFinished - test 4's cog set CTL_DONE within WAIT_MS
+' @local bEnded - test 4's cog had stopped by itself within WAIT_MS
 
     utils.startTestGroup(@"isp_bus_monitor: no call acts without a launch outstanding")
 
-    utils.startTest(@"before any launch, trigger(), waitDone(), stackIntact() and stackUsed() refuse, and hub $00000 is not written (must pass)")
-    utils.setCheckCountPerTest(6)
+    utils.startTest(@"before any launch, launched(), trigger(), waitDone() (at once), stackIntact() and stackUsed() refuse, and hub $00000 is not written (must pass)")
+    utils.setCheckCountPerTest(7)
     hub0 := LONG[0]
     bTrig := mon.trigger()
+    msAt := getms()
     bDone := mon.waitDone(WAIT_MS)
+    msTook := getms() - msAt
     utils.evaluateSubBool(mon.launched(), @"launched() before any launch", false)
     utils.evaluateSubBool(bTrig, @"trigger() before any launch", false)
     utils.evaluateSubValueHex(LONG[0], @"hub $00000 after trigger() and waitDone()", hub0)
     utils.evaluateSubBool(bDone, @"waitDone() before any launch", false)
+    utils.evaluateSubBool(msTook < AT_ONCE_MS, @"waitDone() before any launch answered at once, not after its wait", true)
     utils.evaluateSubBool(mon.stackIntact(), @"stackIntact() before any launch", false)
     utils.evaluateSubValue(mon.stackUsed(), @"stackUsed() before any launch", -1)
     utils.showSubTestResults()
 
     utils.startTest(@"a reducer self-test launch reduces a known buffer to its known events and is reclaimed (must pass)")
-    utils.setCheckCountPerTest(7)
+    utils.setCheckCountPerTest(8)
     bLaunched := reducerLaunch(@ctlA)
     bDone := mon.waitDone(WAIT_MS)
+    utils.evaluateSubValueHex(mon.CH_MASK, @"CH_MASK is the neighbour layout's SD lanes", $93)
     utils.evaluateSubBool(bLaunched, @"launch() of the reducer self-test", true)
     utils.evaluateSubBool(bDone, @"waitDone(): the cog finished", true)
     utils.evaluateSubValue(ctlA[mon.CTL_STAGE], @"CTL_STAGE", mon.STAGE_REDUCED)
@@ -147,23 +169,49 @@ PRI runTests() | hub0, bTrig, bDone, bLaunched
     utils.evaluateSubBool(mon.launched(), @"launched() once waitDone() reclaimed the cog", false)
     utils.showSubTestResults()
 
-    if HOLD_COG7
-        coginit(mon.CAPTURE_COG, @park_entry, 0)        ' another program now holds the capture cog
-    utils.startTest(@"a second reducer launch starts, finishes and reduces (FAILS as built: another program holds cog 7)")
+    utils.startTest(@"after waitDone() reclaimed that launch, trigger() and waitDone() refuse and its control block is not written (must pass)")
     utils.setCheckCountPerTest(3)
-    bLaunched := reducerLaunch(@ctlB)
     bTrig := mon.trigger()
     bDone := mon.waitDone(WAIT_MS)
-    utils.evaluateSubBool(bLaunched, @"launch() of a second self-test", true)
-    utils.evaluateSubBool(bDone, @"waitDone(): the second cog finished", true)
-    utils.evaluateSubValue(ctlB[mon.CTL_EVENTS], @"CTL_EVENTS of the second launch", KNOWN_EVENTS)
+    utils.evaluateSubBool(bTrig, @"trigger() after the reclaim", false)
+    utils.evaluateSubBool(bDone, @"waitDone() after the reclaim", false)
+    utils.evaluateSubValue(ctlA[mon.CTL_TRIGGER], @"test 2's CTL_TRIGGER after a trigger() made past the reclaim", 0)
     utils.showSubTestResults()
 
-    utils.startTest(@"after that launch, trigger() and waitDone() answered TRUE only for a launch outstanding, and the reclaimed launch's control block was not written (must pass)")
+    utils.startTest(@"a second launch, left outstanding, finishes and its cog ends by itself (must pass)")
+    utils.setCheckCountPerTest(4)
+    bLaunched := reducerLaunch(@ctlC)
+    msAt := getms()
+    repeat until ctlC[mon.CTL_DONE] <> 0 OR getms() - msAt > WAIT_MS       ' read the block itself: waitDone() would reclaim the launch
+    bFinished := ctlC[mon.CTL_DONE] <> 0
+    msAt := getms()
+    repeat until cogchk(mon.CAPTURE_COG) == 0 OR getms() - msAt > WAIT_MS  ' the reducer's method returns, and its cog stops
+    bEnded := cogchk(mon.CAPTURE_COG) == 0
+    utils.evaluateSubBool(bLaunched, @"launch() of the second self-test", true)
+    utils.evaluateSubBool(bFinished, @"the second launch set CTL_DONE", true)
+    utils.evaluateSubBool(bEnded, @"cog 7 stopped by itself after the second launch", true)
+    utils.evaluateSubBool(mon.launched(), @"launched() with the second launch not reclaimed", true)
+    utils.showSubTestResults()
+
+    if HOLD_COG7
+        coginit(mon.CAPTURE_COG, @park_entry, 0)        ' another program now holds the capture cog
+    utils.startTest(@"a third reducer launch, made with the second outstanding, starts, finishes and reduces (FAILS as built: another program holds cog 7)")
     utils.setCheckCountPerTest(3)
+    bLaunched := reducerLaunch(@ctlB)
+    bOutstanding := mon.launched()
+    bTrig := mon.trigger()
+    bDone := mon.waitDone(WAIT_MS)
+    utils.evaluateSubBool(bLaunched, @"launch() of the third self-test", true)
+    utils.evaluateSubBool(bDone, @"waitDone(): the third cog finished", true)
+    utils.evaluateSubValue(ctlB[mon.CTL_EVENTS], @"CTL_EVENTS of the third launch", KNOWN_EVENTS)
+    utils.showSubTestResults()
+
+    utils.startTest(@"after that launch, launched(), trigger() and waitDone() answered TRUE only when it started, and the second launch's control block was not written (must pass)")
+    utils.setCheckCountPerTest(4)
+    utils.evaluateSubBool(bOutstanding == bLaunched, @"launched() TRUE only for a launch that started", true)
     utils.evaluateSubBool(bTrig == bLaunched, @"trigger() set a flag only for a launch outstanding", true)
     utils.evaluateSubBool(bDone == bLaunched, @"waitDone() reported a finish only for a launch outstanding", true)
-    utils.evaluateSubValue(ctlA[mon.CTL_TRIGGER], @"test 2's CTL_TRIGGER, written by no trigger()", 0)
+    utils.evaluateSubValue(ctlC[mon.CTL_TRIGGER], @"the second launch's CTL_TRIGGER, which the third launch dropped", 0)
     utils.showSubTestResults()
     if HOLD_COG7
         cogstop(mon.CAPTURE_COG)                        ' every cog the run started has ended by the totals

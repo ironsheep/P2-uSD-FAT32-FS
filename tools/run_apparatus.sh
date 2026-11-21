@@ -26,6 +26,14 @@
 # run, the log run_test.sh wrote must record that build: its BINARY line's src= the source, and its
 # BUILD line's defines= exactly the arm's symbols (and SD_PINS_EXTERNAL with --external).
 #
+# THE KEYS EACH .expect STATES. Before anything runs, every line of every .expect that is not blank
+# and not a '#' comment must be <key>=<value> with a key this file or rv_compare_expect reads
+# (EXPECT_KEYS below), each key stated once; a key whose empty value means something (defines,
+# scored_nothing, failed_tests, not_run) may be empty, every other must hold a value, and a needle
+# key (lines, host_expect, host_clock) must hold at least one needle that is not empty. A misspelled
+# key, a second copy, or a needle list with nothing to find would otherwise leave its check unmade
+# while the arm still matched, so each is a failure (EXPECT).
+#
 # HOW IT JUDGES. Each run's log, the one run_test.sh names on its "Log file:" line, and its exit
 # code go to rv_compare_expect, the function check_runner_verdicts.sh proves against canned logs.
 # Three keys are judged here, beside it:
@@ -36,7 +44,8 @@
 #   nonce_differs_from
 #                 the name of an arm run earlier in this run whose log, like this one's, carries a
 #                 "* PER-RUN NONCE: $XXXX_XXXX" line: the two nonces must both be found and differ, so
-#                 a perRunNonce() that answered the same value in two runs fails
+#                 a perRunNonce() that answered the same value in two runs fails; the mismatch says
+#                 whether the other arm did not run before this one or ran and left no readable log
 # Each of these is read from the run's own log with lib_verdict.sh's functions, so a host rule
 # whose effect the framework's own failure would hide (the exit is 5 either way) is still shown
 # to fire. One line is printed per run: MATCH, or MISMATCH with every disagreement. A probe source
@@ -47,7 +56,7 @@
 # socket; the filemap probe writes three free clusters, three FAT cells per FAT and one root
 # sector, and puts the cells and the sector back.
 #
-# Usage:  ./run_apparatus.sh [--list | --build-only] [--only NAME]... [--external]
+# Usage:  ./run_apparatus.sh [--list | --build-only] [--only NAME]... [--external] [--usb-dump]
 #   --list          print the command for every run and run nothing (no hardware is touched)
 #   --build-only    build every run it would make, each source with its -D set, by run_test.sh's own
 #                   --build-only (the one compile command, so nothing here can drift from it), and
@@ -60,10 +69,11 @@
 #                   text decoding, so a run that emits non-text bytes keeps them exactly
 # Each run's run_test.sh console is kept in logs/run_apparatus_<timestamp>/<NAME>.console.
 # Exit: 0 every run matched its .expect, the roster and the .expect files agree, every .expect
-#       states a consistent build and no twin is missing (--build-only: every build compiled, and
-#       the same static checks hold); 1 a mismatch, a roster or build disagreement, a missing
-#       .expect or (--build-only) a build that did not compile; 2 cannot run (not in tools/, no
-#       lib_verdict.sh, no .expect files, bad usage, an --only NAME no .expect has).
+#       states a consistent build in keys it knows and no twin is missing (--build-only: every
+#       build compiled, and the same static checks hold); 1 a mismatch, a roster, build or key
+#       disagreement, a missing .expect or (--build-only) a build that did not compile; 2 cannot
+#       run (not in tools/, no lib_verdict.sh, no .expect files, bad usage, an --only NAME no
+#       .expect has).
 #
 # THE FRAMEWORK'S PROOF. A full run (no --only, not --list, not --build-only) records its outcome in
 # logs/apparatus_green.txt against the digest of the framework's files (rv_framework_digest in
@@ -109,6 +119,7 @@ RT_apparatus_expect.alt_code
 RT_apparatus_expect.alt_code_other
 RT_apparatus_expect.assert_swap
 RT_apparatus_expect.bad_needs
+RT_apparatus_expect.bad_needs_code
 RT_apparatus_expect.build_by_premise
 RT_apparatus_expect.build_no_symbol
 RT_apparatus_expect.build_symbol
@@ -121,7 +132,8 @@ RT_apparatus_expect.extra_test
 RT_apparatus_expect.late_count
 RT_apparatus_expect.listed_assert
 RT_apparatus_expect.listed_count
-RT_apparatus_expect.listed_refused
+RT_apparatus_expect.listed_inverted
+RT_apparatus_expect.listed_twice
 RT_apparatus_expect.listed_undeclared
 RT_apparatus_expect.needs_card_has
 RT_apparatus_expect.needs_mismatch
@@ -131,10 +143,14 @@ RT_apparatus_expect.premise
 RT_apparatus_expect.premise_by_build
 RT_apparatus_expect.premise_missing
 RT_apparatus_expect.premise_refused
+RT_apparatus_expect.premise_refused_bits
+RT_apparatus_expect.premise_refused_high
+RT_apparatus_expect.premise_refused_zero
 RT_apparatus_expect.premise_wrong_code
 RT_apparatus_expect.records
 RT_apparatus_expect.records_refused
 RT_apparatus_expect.scores_neg
+RT_apparatus_expect.scores_neg_bare
 RT_apparatus_expect.short_record
 RT_apparatus_expect.skip_family
 RT_apparatus_expect.unbalanced_records
@@ -180,6 +196,7 @@ RT_apparatus_observer.helper_reregister
 RT_apparatus_observer.helper_unregistered
 RT_apparatus_observer.helper_unreported
 RT_apparatus_observer.late_wipe
+RT_apparatus_observer.late_wipe_quiet
 RT_apparatus_observer.launch_fail
 RT_apparatus_observer.suite_dies
 RT_apparatus_observer.suite_full
@@ -187,6 +204,7 @@ RT_apparatus_observer.suite_guard
 RT_apparatus_observer.suite_unused
 RT_apparatus_observer.worker_overflow
 RT_apparatus_observer.worker_sat
+RT_apparatus_observer.worker_sat_no_size
 RT_apparatus_oracle
 RT_apparatus_oracle.control
 RT_apparatus_oracle.drop_expect
@@ -207,6 +225,7 @@ RT_apparatus_tracking.past_map
 RT_apparatus_watch
 RT_apparatus_watch.control
 RT_apparatus_watch.foreign_cog
+RT_apparatus_watch.foreign_summary
 SD_RT_mount_tests.cogmap_neg
 SD_RT_mount_tests.control
 SD_RT_mount_tests.stack_neg
@@ -221,7 +240,7 @@ while [[ $# -gt 0 ]]; do
             ONLY+=("$2"); shift 2 ;;
         --external)     EXTERNAL=true; shift ;;
         --usb-dump)     USB_DUMP=true; shift ;;
-        -h|--help)      sed -n '2,74p' "$0"; exit 0 ;;
+        -h|--help)      sed -n '2,/^$/p' "$0"; exit 0 ;;     # the header, to its first blank line
         *)              echo "run_apparatus: unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -351,6 +370,44 @@ for exp in "$APP_REL"/*.expect; do
         echo "ROSTER   $name.expect is in $APP_REL and not on the roster in run_apparatus.sh"
         FAILED=$((FAILED + 1))
     fi
+done
+
+# Every .expect states its facts in keys that are read: the checks THE KEYS EACH .expect STATES names.
+EXPECT_KEYS="source defines timeout silence rt_exit totals bad_counts scored_nothing failed_tests not_run hang oracle lines host_expect host_clock nonce_differs_from"
+EXPECT_KEYS_MAY_BE_EMPTY="defines scored_nothing failed_tests not_run"
+EXPECT_KEYS_NEEDLES="lines host_expect host_clock"
+for exp in "$APP_REL"/*.expect; do
+    name="$(basename "$exp" .expect)"
+    keys_seen=""
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"                          # as rv_expect_get reads it
+        case "$line" in
+            "#"*|"") continue ;;
+        esac
+        if [[ "$line" != *=* ]]; then
+            echo "EXPECT   $name: the line [$line] is neither a '#' comment nor <key>=<value>"
+            FAILED=$((FAILED + 1))
+            continue
+        fi
+        key="${line%%=*}"
+        value="${line#*=}"
+        if ! _app_has_word "$key" "$EXPECT_KEYS"; then
+            echo "EXPECT   $name: unknown key [$key]; the keys read are: $EXPECT_KEYS"
+            FAILED=$((FAILED + 1))
+        elif _app_has_word "$key" "$keys_seen"; then
+            echo "EXPECT   $name: $key= is stated twice, and only the first is read"
+            FAILED=$((FAILED + 1))
+        else
+            keys_seen="$keys_seen $key"
+            if [[ -z "${value// /}" ]] && ! _app_has_word "$key" "$EXPECT_KEYS_MAY_BE_EMPTY"; then
+                echo "EXPECT   $name: $key= is stated with no value"
+                FAILED=$((FAILED + 1))
+            elif _app_has_word "$key" "$EXPECT_KEYS_NEEDLES" && [[ -z "${value//[| ]/}" ]]; then
+                echo "EXPECT   $name: $key= is stated with nothing to find"
+                FAILED=$((FAILED + 1))
+            fi
+        fi
+    done < "$exp"
 done
 
 # Every .expect states a build its source can be: the checks THE BUILD EACH .expect STATES names.
@@ -500,7 +557,11 @@ for exp in "$APP_REL"/*.expect; do
             this_nonce=""
             other_nonce=""
             other_log=""
-            [[ -r "$OUT_DIR/$other.logpath" ]] && other_log="$(head -1 "$OUT_DIR/$other.logpath")"
+            other_ran=false                           # a .logpath is written for every arm that runs, a log or none
+            if [[ -r "$OUT_DIR/$other.logpath" ]]; then
+                other_ran=true
+                other_log="$(head -1 "$OUT_DIR/$other.logpath")"
+            fi
             # Read from the cleaned text, where a line the capture split at a timestamp is whole.
             _rv_clean "$log"
             line="$(printf '%s\n' "$RV_CLEAN_TEXT" | LC_ALL=C grep -aoE -- "$nonce_re" | tail -1)"
@@ -510,8 +571,10 @@ for exp in "$APP_REL"/*.expect; do
                 line="$(printf '%s\n' "$RV_CLEAN_TEXT" | LC_ALL=C grep -aoE -- "$nonce_re" | tail -1)"
                 [[ "$line" =~ $nonce_re ]] && other_nonce="${BASH_REMATCH[1]}"
             fi
-            if [[ -z "$other_log" ]]; then
+            if [[ "$other_ran" != true ]]; then
                 diff_extra="${diff_extra}${diff_extra:+; }nonce_differs_from: $other did not run before this arm in this run, so there is no nonce to compare"
+            elif [[ -z "$other_log" || ! -r "$other_log" ]]; then
+                diff_extra="${diff_extra}${diff_extra:+; }nonce_differs_from: $other ran and left no readable log${other_log:+ ($other_log)}, so there is no nonce to compare"
             elif [[ -z "$this_nonce" || -z "$other_nonce" ]]; then
                 diff_extra="${diff_extra}${diff_extra:+; }nonce_differs_from: a PER-RUN NONCE line is missing (this run [$this_nonce], $other [$other_nonce])"
             elif [[ "$this_nonce" == "$other_nonce" ]]; then

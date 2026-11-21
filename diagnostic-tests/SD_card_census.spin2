@@ -30,11 +30,16 @@
 ''                                     1 when the register's own CRC7 matches the bytes read and its end
 ''                                     bit is 1, 0 when not, -1 when the register was not read
 ''   CARD-DRV: sectors=<u> max_hz=<u> read_to_ms=<u> erase_sectors=<u> csd_parsed=1
-''                                     the driver's values, when init parsed this card's CSD: sectors from a
-''                                     fresh CMD9 (0 when that read fails), the other three kept at init
-''   CARD-DRV: unknown sectors=<u> max_hz=unknown read_to_ms=unknown erase_sectors=unknown csd_parsed=0
-''                                     init could not parse this card's CSD, so the three kept values are
-''                                     defaults or a previous card's, and are not printed
+''                                     the driver's values, when it holds a size init took from this card's
+''                                     CSD: sectors from a fresh CMD9 (0 when that read fails), the other
+''                                     three kept at init
+''   CARD-DRV: unknown sectors=<u> max_hz=unknown read_to_ms=unknown erase_sectors=unknown csd_parsed=0 probe_status=<code>
+''                                     the size probe did not show that the driver holds a size for this
+''                                     card (see emitDriverValues()): init could not read the CSD, the CSD's
+''                                     size decoded to 0, or the probe failed before the size was consulted.
+''                                     The three kept values may be defaults, a previous card's or this
+''                                     card's, so they are not printed; probe_status is what the probe
+''                                     returned, and csd_parsed=0 means no more than this
 ''   MBR-READ: status=<code>           sector 0 read status
 ''   HS-VERIFY-SECTOR: lba=0 distinct_bytes=<n>
 ''                                     how many different byte values sector 0 holds (1 to 256). The
@@ -54,7 +59,8 @@
 ''                                     (one line; hs_asked is 0 when the card carries the SPI-unvalidated
 ''                                     warning $20 or the negotiation is HS_NEVER, so the card was not asked.
 ''                                     A card whose SCR says SD_SPEC 0 prints hs_asked=1 although the driver
-''                                     sends it no CMD6; the desk reads SD_SPEC from REG-SCR)
+''                                     sends it no CMD6; catalog_generate.py and harvest_catalog.sh read
+''                                     SD_SPEC from REG-SCR and report that card as sent no CMD6)
 ''   CATALOG-ROW: instr=census op=probe miso_held=<n> cmd0_resp=<n> flush_extra=<n> crc_std=<r>/<m> crc_hs=<r>/<m> crc_post=<r>/<m>
 ''   CATALOG-ROW: instr=census op=raw_read range=<A|B|C> bytes=<512|32768> us=<n> ok=<0|1>
 ''   CENSUS-NOINIT: status=<code> miso_held=<n> cmd0_resp=<n> flush_extra=<n>
@@ -64,9 +70,10 @@
 ''                                     belong to an earlier card and are not printed
 ''   READS-FAILED: <names>             before the verdict, when a register read failed: CID, CSD, SCR,
 ''                                     SDSTAT, CMD6
-''   STOP: status=<code> crc_on_after_stop=<0|1>
-''                                     what stop() returned, and whether the driver still had the card's
-''                                     CRC checking on after it
+''   STOP: status=<code> crc_on_after_stop=<0|1> hs_active_after_stop=<0|1>
+''                                     what stop() returned, whether the driver still had the card's CRC
+''                                     checking on after it, and whether the driver still had the card in
+''                                     high speed after it (its hand-back CMD0 was not answered idle)
 ''   CENSUS-TRUNCATED: ...             a machine line reached the buffer cap
 ''   instrument ok | instrument BROKEN: <reason>   the self-check, the last line before END_SESSION
 ''
@@ -80,8 +87,8 @@
 '' both be read (either one unread makes the instrument BROKEN: a census without either has learned
 '' nothing about the card), a negotiation that verified high speed has its HS-VERIFY-SECTOR line
 '' (without it nothing shows the verify sector could tell a dead link from data), and stop()
-'' returned no failure and left the card's CRC checking off. A card whose register CRC7 is wrong is
-'' reported in REG-CRC7 as data.
+'' returned no failure, left the card's CRC checking off and left the card out of high speed. A
+'' card whose register CRC7 is wrong is reported in REG-CRC7 as data.
 ''
 '' A CUT LINE IS JUDGED PER CARD. The continuous build names the line buffer afresh for each card,
 '' so a line cut on one card makes that card's verdict BROKEN and no later card's.
@@ -94,11 +101,16 @@
 '' how far a failed negotiation got; the capability row's hs_traced field says whether it is in the
 '' build.
 ''
-'' NO DATA SECTOR IS WRITTEN; CARD CONFIGURATION IS RESTORED BY stop(). The census changes what the
-'' card is set to: the driver turns the card's CRC checking on, and attemptHighSpeed() switches the
-'' card to high speed. stop() puts both back (CMD59(0), then CMD0), and the STOP line says whether it
-'' did. A census killed or timed out before stop() leaves the card with CRC checking on and in high
-'' speed. This driver's next mount() or initCardOnly() is unaffected: every frame it sends carries a
+'' NO DATA SECTOR IS WRITTEN; CARD CONFIGURATION IS RESTORED BY stop(). The census can change two
+'' of the card's settings: the driver turns the card's CRC checking on for a card that proves it
+'' enforces it, and an attemptHighSpeed() that verifies leaves the card in high speed (a failed one
+'' switches it back). stop() puts both back (CMD59(0), then CMD0). The STOP line gives what stop()
+'' returned and the driver's record of each setting afterwards: crc_on_after_stop stays 1 only when
+'' checking was on and the CMD59(0) drew no answer (or the card had never answered, so it was not
+'' sent), and hs_active_after_stop stays 1 only when a card left in high speed did not answer the
+'' CMD0 idle. Both are the driver's records, not a reading of the card; the verdict is BROKEN when
+'' either is 1. A census killed or timed out before stop() leaves whichever of the two was set.
+'' This driver's next mount() or initCardOnly() is unaffected: every frame it sends carries a
 '' correct CRC-7, and its init sends CMD0, which returns the switch function to the default (Physical
 '' Layer 4.3.10). Other firmware that sends placeholder CRCs needs the card power-cycled first;
 '' whether CMD0 also clears CMD59 is not established.
@@ -257,7 +269,9 @@ CON
     FAIL_CMD6       = $10
     FAIL_NAMES_LEN  = 40                                        ' "CID CSD SCR SDSTAT CMD6" is 23 characters
 
-    ' A sector past the end of every card whose size the driver knows (see emitDriverValues())
+    ' A sector at or past the end of every size the driver can hold, so a driver that holds one
+    ' refuses it before sending anything; one that holds none asks the card for a block past the
+    ' end of every card the specification allows, and a read writes nothing (see emitDriverValues())
     INIT_CSD_PROBE_LBA = $FFFF_FFFF
 
     ' SCR byte 0 bits [3:0] are SD_SPEC; CMD6 is mandatory from Physical Layer 1.10, which is 1
@@ -301,11 +315,12 @@ DAT
     ocr_buf       BYTE    0[4]
     readFailMask  LONG    0                                     ' FAIL_* bits of the register reads this card's census could not make
     initStatus    LONG    0                                     ' what the last cardPresent() init returned, kept for the no-card row
-    censusRan     LONG    0                                     ' TRUE once runCensus() has run for this card
+    censusRan     LONG    0                                     ' TRUE once runCensus() has run for this card (cleared by startLines())
     hsVerified    LONG    0                                     ' TRUE when attemptHighSpeed() returned TRUE for this card
     verifySeen    LONG    0                                     ' TRUE when the HS-VERIFY-SECTOR line was printed for this card
     stopStatus    LONG    0                                     ' what this card's stop() returned
     stopCrcOn     LONG    0                                     ' TRUE when CRC checking was still on after it
+    stopHsOn      LONG    0                                     ' TRUE when the card was still in high speed after it
 
     ' Per-range timings, us. Index 0 = A, 1 = B, 2 = C.
     smallUs       LONG    0[3]
@@ -406,19 +421,34 @@ PUB go() | status, nCards, tries, noInitSaid
 
 
 PRI startLines()
-' Name the line buffer and the truncation notice, and clear the cut-line and verdict state: once
-' per card, so a line cut on one card is judged on that card alone.
+' Name the line buffer and the truncation notice, clear the emitter's cut-line state, and clear
+' every input emitVerdict() reads: once per card, before its first line, so a card is judged on
+' its own lines and its own census alone.
 
     lines.start(@keyBuf, KEYBUF_LEN, @"CENSUS-TRUNCATED: a machine line hit the %d-byte cap -- THE ROW ABOVE IS INCOMPLETE AND MUST NOT BE HARVESTED", TRUE)
+    readFailMask := 0
+    censusRan := FALSE
+    hsVerified := FALSE
+    verifySeen := FALSE
+    stopStatus := 0
+    stopCrcOn := FALSE
+    stopHsOn := FALSE
 
 
-PRI stopAndReport()
-' Stop the driver and print what stop() returned and whether the card's CRC checking was still on
-' after it: the hand-back the header promises, checked, and judged by emitVerdict().
+PRI stopAndReport() | crcFlag, hsFlag
+' Stop the driver and print what stop() returned, whether the card's CRC checking was still on
+' after it, and whether the card was still in high speed after it: the hand-back the header
+' promises, checked, and judged by emitVerdict(). Both settings are read from the driver's own
+' records, which its accessors answer after stop().
 
     stopStatus := sd.stop()
     stopCrcOn := sd.commandCRCChecking()
-    fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"STOP: status=%d crc_on_after_stop=%d", stopStatus, stopCrcOn ? 1 : 0)
+    stopHsOn := sd.isHighSpeedActive()
+    ' Resolved into locals rather than written inline: a bare ternary in an argument position is
+    ' a precedence risk.
+    crcFlag := stopCrcOn ? 1 : 0
+    hsFlag := stopHsOn ? 1 : 0
+    fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"STOP: status=%d crc_on_after_stop=%d hs_active_after_stop=%d", stopStatus, crcFlag, hsFlag)
     lines.row()
 
 
@@ -497,12 +527,25 @@ PRI emitDriverValues() | nLen, sectors, probeStatus
 ' fresh CMD9 that succeeds now says nothing about init's.
 '
 ' So the census asks the driver which it was, by a contract the driver documents: a raw read at
-' or past the card's end is refused with E_INVALID_PARAM before anything is sent, but only when
-' init learned the size from the CSD; when it did not, nothing is refused and the read goes to
-' the card. Sector $FFFF_FFFF is past the end of every card the driver knows the size of, so a
-' refusal there means init parsed this card's CSD. Anything else prints the unknown form, with
-' the kept values withheld. On the common path nothing is sent; on the other the card is asked a
-' read it will refuse, which writes nothing. It runs before the first CRC window.
+' or past the card's end is refused with E_INVALID_PARAM before anything is sent, and only a
+' driver that holds the card's size can refuse it. Sector $FFFF_FFFF is at or past the end of
+' every size the driver can hold, so E_INVALID_PARAM there means init took this card's size from
+' its CSD, and the same parse set the kept values. Nothing is sent to the card on that path.
+'
+' When the driver holds no size, nothing is refused and the read goes to the card. That happens
+' when init could not read the CSD, and when the CSD's size decodes to 0 (a CSD 2.0 C_SIZE of
+' $3F_FFFF, above the largest the specification allows, wraps to 0). The card is asked for block
+' $FFFF_FFFF ($FFFF_FE00 as a byte address on a byte-addressed card), which is past the end of
+' every card the specification allows. It refuses the read (an error status), or answers nothing
+' and the read times out (E_TIMEOUT: the driver then treats the card's state as unknown and runs
+' its recovery before the next command), or, on a card that does hold such a block, returns it
+' with SUCCESS. A read writes nothing, and emitBootRecords() overwrites whatever reached read_buf.
+'
+' Any status but E_INVALID_PARAM prints the unknown form, with the kept values withheld and the
+' status printed as probe_status. A failure the probe met before the size was consulted lands
+' there too (a worker that has stopped answers E_NOT_MOUNTED, and a recovery the driver runs
+' first can fail), so the unknown form says the probe did not show a size, not that the CSD was
+' not parsed. It runs before the first CRC window.
 
     probeStatus := sd.readSectorRaw(INIT_CSD_PROBE_LBA, @read_buf)
     sectors := sd.cardSizeSectors()
@@ -511,7 +554,8 @@ PRI emitDriverValues() | nLen, sectors, probeStatus
             sectors, sd.getCardMaxSpeed(), sd.getReadTimeout(), sd.eraseBlockSectors())
         fmt.sFormatStr0(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" csd_parsed=1")
     else
-        fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"CARD-DRV: unknown sectors=%u max_hz=unknown read_to_ms=unknown erase_sectors=unknown csd_parsed=0", sectors)
+        fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"CARD-DRV: unknown sectors=%u max_hz=unknown read_to_ms=unknown erase_sectors=unknown csd_parsed=0 probe_status=%d", ...
+            sectors, probeStatus)
     lines.row()
 
 
@@ -639,6 +683,8 @@ PRI emitVerdict() | p_reason, nLen
         p_reason := @"stop() returned a failure"
     elseif stopCrcOn
         p_reason := @"stop() left the card's CRC checking on"
+    elseif stopHsOn
+        p_reason := @"stop() left the card in high speed (its CMD0 was not answered idle)"
 
     if p_reason == 0
         debug("instrument ok")
@@ -670,10 +716,7 @@ PRI runCensus() | sd.cid_t cid, sd.scr_t scr, probe, ocr, sizeMB, psn, mdtYear, 
                   spiStd, spiHs, crcR0, crcM0, ...
                   crcRstd, crcMstd, crcRhs, crcMhs, crcRpost, crcMpost
 
-    readFailMask := 0
-    censusRan := TRUE
-    verifySeen := FALSE
-    hsVerified := FALSE
+    censusRan := TRUE                                                           ' startLines() cleared this card's other verdict inputs
 
     ' ---- 1. what initCard() observed, on EVERY card ------------------------------------------
     ' A presence detector must work for every card, so the init's probe fields are a column on

@@ -194,7 +194,7 @@ sources would then be taken for the default build's, and it skips the shipped-co
 
 ### The write watch (a diagnostic build)
 
-`-D RT_WATCH` builds a suite with `isp_rt_watch.spin2`, a hub write watch, and `-D RT_WATCH_PROBE` adds one write to its canary long so the log shows a write is seen. The suite arms the watch through `armWatch()`, and the observer prints each change as a pair of `WATCH #<n>` lines (when, address, old and new value, then the driver's queue block, lock 15, the running cogs and the pass number), `WATCH armed` and `WATCH span` lines at arm time, one `WATCH table full` line when the record table fills, and `WATCH summary` at the end. A log that shows `WATCH NOT RUNNING: results void` says nothing about stray writes. The watch runs on cog 6, which the cog map leaves free, and it adds about 80 KB of DAT that moves later hub addresses, so a watched binary is a different binary. It is diagnostic only: its lines are read by eye and never score a test, and `run_regression.sh` never builds it. `tools/check_compiles.sh` compiles the mount suite with both symbols so the watch does not stop compiling unseen. It cannot be combined with `RT_MEM_WATCH`.
+`-D RT_WATCH` builds a suite with `isp_rt_watch.spin2`, a hub write watch, and `-D RT_WATCH_PROBE` adds one write to its canary long so the log shows a write is seen. The suite arms the watch through `armWatch()`, and the observer prints each change as a pair of `WATCH #<n>` lines (when, address, old and new value, then the driver's queue block, lock 15, the running cogs and the pass number), `WATCH armed` and `WATCH span` lines at arm time, one `WATCH table full` line when the record table fills, and `WATCH summary` at the end. A log that shows `WATCH NOT RUNNING: results void` says nothing about stray writes, and the host (`tools/lib_verdict.sh`) reads that one line as a failure marker, so a run whose armed watch was not running does not pass. A suite built with `RT_WATCH` that never calls `armWatch()` started no watch: the observer prints `WATCH not armed: ...` instead and reads nothing, so that build is not failed by the watch. The watch runs on cog 6, which the cog map leaves free, and it adds about 80 KB of DAT that moves later hub addresses, so a watched binary is a different binary. It is diagnostic only: its records are read by eye and never score a test (only the void line above fails a run, and an `armWatch()` that is refused is a scored failing test), and `run_regression.sh` never builds it. `tools/check_compiles.sh` compiles the mount suite with both symbols so the watch does not stop compiling unseen. It cannot be combined with `RT_MEM_WATCH`.
 
 ### The shipped programs
 
@@ -681,8 +681,8 @@ refusal is a consequence of that timeout, which the suite has already scored.
 |-----|------|
 | 0 | Observer: `go()` |
 | 1 | Suite body: `COG_SUITE` |
-| 2 | Driver worker: `COG_WORKER`, started by `mount()` or `initCardOnly()` |
-| 3-7 | The suite's own cogs, helpers and callers alike, from `COG_HELPER_BASE`: the multicog and session suites start callers on cogs 3 to 7, the async suite on 3 to 6 |
+| 2 | Driver worker: `COG_WORKER`, started by `mount()` or `initCardOnly()`. While the driver is stopped a suite may launch its own cog here too, behind `cogFreeForLaunch()` and on a `workerStack()` stack (the clock_start suite parks one, the session suite starts a spinner on the stopped worker's id, the mount and lifecycle suites occupy cogs 2 to 7) |
+| 3-7 | The suite's helpers and callers, from `COG_HELPER_BASE`: the multicog and session suites start callers on cogs 3 to 7, the async suite on 3 to 6. Every guarded launch from cog 2 to cog 7 is the suite's own and is paired with the registered stack it runs on. One `prepWorkerStacks()` array holds at most `HELPER_SLOTS` (5) stacks, so a suite whose own cogs span cogs 2 to 7 registers two arrays |
 | 6 | Also the write watch's cog in an `RT_WATCH` build, and the cog-0 witness's in an `RT_MEM_WATCH` build |
 | 7 | Reserved for the bus monitor: `COG_BUS_MONITOR`, compiled idle into every suite and never armed by a suite, so a caller may use it; never in `DEBUG_COGS` |
 
@@ -696,14 +696,18 @@ it leaves the worker running and the locks allocated.
 
 **By the totals every cog the run started has ended, and the framework checks it.** The closing
 test scores the status `stop()` returns, and a `stop()` that answered SUCCESS with its worker still
-running would pass that score. So `ShowTestEndCounts()` reads every cog but the observer and the
-suite cog: one still running (the driver's worker, on whatever cog it started, or a cog the suite
-started itself and never reaped) fails the run once, after `*  COGS STILL RUNNING: cogs <mask> at
-the totals ...`, which the host also reads as a failure. A cog recorded with
-`utils.noteLeftRunning()` and the framework's own diagnostic cogs are left out, and when the
-observer stopped the suite cog before its end (a timeout, a dead suite cog, a worker overflow or a
-wipe, each scored already) the cogs still running are named on a `COG MAP:` line and not scored
-again. A suite needs no code of its own for this. The lock clause of `stop()`'s contract is not
+running would pass that score. So `ShowTestEndCounts()` reads every cog but the one that calls it,
+the suite cog included (it has ended once it set its done flag): one still running (the driver's
+worker, on whatever cog it started, the suite cog, or a cog the suite started itself and never
+reaped) fails the run once, after `*  COGS STILL RUNNING: cogs <mask> at the totals ...`, which the
+host also reads as a failure. A program that runs its tests on cog 0 with no observer is read the
+same way, so the worker the driver started on cog 1 is held too. The framework's own diagnostic cogs
+are left out. A cog recorded with `utils.noteLeftRunning()` is always named, and is left out only
+when the run has already scored a failure (a `COG MAP:` line); in a run that scored none it fails
+the run on a `*  COGS STILL RUNNING:` line like any other cog, so a cog left running can never read
+green. When the observer stopped the suite cog before its end (a timeout, a dead suite cog, a worker
+overflow or a wipe, each scored already) the cogs still running are named on a `COG MAP:` line and
+not scored again. A suite needs no code of its own for this. The lock clause of `stop()`'s contract is not
 checked centrally: the mount suite counts the free locks after its `stop()`.
 
 **The observer is not optional.** A declared suite whose `go()` never calls `observeSuiteCog()`
@@ -797,7 +801,7 @@ These helpers record the card's profile so a transcript can be reproduced. A reg
 | `prepWorkerStacks(pStacks, nWorkers, nLongs)` | Fill each launched-worker stack with the measurement sentinel and write the guard long that follows it; call once, before the first launch |
 | `workerStack(pStacks, idx, nLongs)` | The guarded base address for worker `idx`'s stack, to pass as `cogspin()`'s stack argument. It is also how the framework pairs a launch with its stack: every cog from cog 2 up cleared by `cogFreeForLaunch()` must be started on a base handed out here, from a registered array, or the totals fail with `HELPER STACKS NOT REGISTERED`. A launch that skips the guard is in no stack check; it is caught only if it is still running at the totals, or scores |
 | `reportWorkerStacks(pStacks, nWorkers, nLongs)` | One line per launched-worker stack -- high-water depth and guard verdict; call before `ShowTestEndCounts()`, after the last worker has been reaped or joined |
-| `noteLeftRunning(cogNum)` | Record that a worker which timed out inside a driver call is being left running; a later `cogFreeForLaunch()` onto that cog is then reported as a consequence of that timeout, not scored as a new finding |
+| `noteLeftRunning(cogNum)` | Record that a worker which timed out inside a driver call is being left running; a later `cogFreeForLaunch()` onto that cog is then reported as a consequence of that timeout, not scored as a new finding. Call it after scoring the timeout: at the totals the cog is named, and is not scored again only when the run has scored a failure; in a run that scored none it fails the run on a `*  COGS STILL RUNNING:` line |
 
 The three worker-launching suites (`SD_RT_multicog_tests`, `SD_RT_stress_tests`,
 `SD_RT_cogcwd_tests`) lay their worker stacks back to back in one DAT array using this

@@ -11,22 +11,28 @@
 ''
 '' =================================================================================================
 ''
-'' A PROBE, NOT A SUITE, though it declares what it runs as a suite does: four tests of sub-checks
-'' (3, 5, 2 and 3, 13 in all), no single score and no card-dependent test.
+'' A PROBE, NOT A SUITE, though it declares what it runs as a suite does: five tests of sub-checks
+'' (3, 5, 2, 2 and 1, 13 in all), no single score and no card-dependent test.
 ''   test 1  two spans are added and the watch starts on cog 6, running and passing
 ''   test 2  a write planted in the first span is the one record: its address, old and new value
 ''   test 3  no record names the second span, which nothing should write
-''   test 4  the watch is still running at the end, stop() stops it, and stop() stopped cog 6 only
-''           when the watch ran there
+''   test 4  the watch is still running at the end, and stop() stops it
+''   test 5  after stop(), cog 6 runs only when another program held it: stop() stopped cog 6
+''           only when the watch ran there
 '' Built as it stands, a stray write lands in the second span before test 3, the watch records it
 '' and test 3 fails. Each -D symbol builds one other case, and every one is judged against its own
 '' .expect by tools/run_apparatus.sh:
 ''   CONTROL      nothing writes the second span: no test fails
 ''   FOREIGN_COG  as CONTROL, and before test 4 the watch cog is stopped behind the watch's back
 ''                and a parked PASM loop started on cog 6, which COGCHK reads as running and which
-''                never moves the pass count: isArmed() and stop() answer FALSE, summary() and
-''                stop() print "WATCH NOT RUNNING: results void", the loop is not stopped by the
-''                watch, and test 4 fails on its first two checks
+''                never moves the pass count: isArmed() and stop() answer FALSE and test 4 fails on
+''                both checks; stop() prints "WATCH NOT RUNNING: results void" and leaves the loop
+''                running, so test 5 holds. summary() is not called in this build, so the void
+''                line is stop()'s alone
+''   FOREIGN_COG and FOREIGN_SUMMARY together
+''                as FOREIGN_COG, but test 4 calls summary() where stop() would be and stop() is
+''                never called: test 4 is isArmed() alone (it fails), there is no test 5 (four
+''                tests, 11 sub-checks), and the void line is summary()'s alone
 ''
 '' The probe declares the watch itself and is built without RT_WATCH, so the framework's observer
 '' neither arms nor reports it: the body calls report() and summary(). The queue block a record
@@ -49,10 +55,7 @@ CON
 
      SUITE_STACK_LONGS = 1024
 
-     EXPECT_TESTS      = 4
-     EXPECT_CHECKS     = 3 + 5 + 2 + 3                  ' tests 1 to 4
-
-     WATCH_COG         = 6                              ' the cog the framework's watch runs on (isp_rt_utilities COG_WRITE_WATCH)
+     WATCH_COG        = 6                              ' the cog the framework's watch runs on (isp_rt_utilities COG_WRITE_WATCH)
      SPAN_LONGS        = 4
      PLANT_AT          = 2                              ' the long of the first span test 2 writes
      PLANT_VALUE       = $5A5A_0002
@@ -72,6 +75,24 @@ CON
      STRAY             = 0
 #else
      STRAY             = 1
+#endif
+#ifdef FOREIGN_SUMMARY
+#ifndef FOREIGN_COG
+#error "FOREIGN_SUMMARY is a case of FOREIGN_COG: build it with -D FOREIGN_COG as well"
+#endif
+     CALL_SUMMARY      = 1                              ' test 4 calls summary() ...
+     CALL_STOP         = 0                              ' ... and never stop()
+     EXPECT_TESTS      = 4
+     EXPECT_CHECKS     = 3 + 5 + 2 + 1                  ' tests 1 to 4; test 4 is isArmed() alone
+#else
+#ifdef FOREIGN_COG
+     CALL_SUMMARY      = 0                              ' stop() alone can print the void line
+#else
+     CALL_SUMMARY      = 1
+#endif
+     CALL_STOP         = 1
+     EXPECT_TESTS      = 5
+     EXPECT_CHECKS     = 3 + 5 + 2 + 2 + 1              ' tests 1 to 5
 #endif
 
 OBJ
@@ -97,7 +118,7 @@ PUB go() | suiteCog
 '' prints the totals and END_SESSION, exactly as a suite does.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)            ' first: it waits out the loader before anything prints
-    utils.declareSuite(EXPECT_TESTS, EXPECT_CHECKS, 0)                 ' four tests of sub-checks, no card-dependent test
+    utils.declareSuite(EXPECT_TESTS, EXPECT_CHECKS, 0)                 ' five tests of sub-checks (four with FOREIGN_SUMMARY), no card-dependent test
     utils.declareScores(0, 0)                                          ' no single score: every test scores its record
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"probe body")
         suiteCog := utils.launchedOn(utils.COG_SUITE, cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack))
@@ -170,15 +191,26 @@ PRI runTests() | bAdded, cog, bSettled, addr, oldV, newV, idx, nQuiet, bArmed, b
     if FOREIGN
         cogstop(WATCH_COG)                              ' the watch cog dies behind the watch's back ...
         coginit(WATCH_COG, @park_entry, 0)              ' ... and another program now holds its id
-    utils.startTest(@"the watch is running at the end and stop() stops it, and only its own cog (FAILS with FOREIGN_COG: another program holds that cog)")
-    utils.setCheckCountPerTest(3)
+    if CALL_STOP
+        utils.startTest(@"the watch is running at the end and stop() stops it (FAILS with FOREIGN_COG: another program holds that cog)")
+        utils.setCheckCountPerTest(2)
+    else
+        utils.startTest(@"the watch is running at the end (FAILS with FOREIGN_SUMMARY: another program holds that cog)")
+        utils.setCheckCountPerTest(1)
     bArmed := watch.isArmed()
-    watch.summary()
-    bStopped := watch.stop()
+    if CALL_SUMMARY
+        watch.summary()
     utils.evaluateSubBool(bArmed, @"isArmed() at the end", true)
-    utils.evaluateSubBool(bStopped, @"stop() stopped the watch", true)
-    utils.evaluateSubBool((cogchk(WATCH_COG) <> 0) == (FOREIGN <> 0), @"cog 6 runs after stop() only when another program holds it", true)
+    if CALL_STOP
+        bStopped := watch.stop()
+        utils.evaluateSubBool(bStopped, @"stop() stopped the watch", true)
     utils.showSubTestResults()
+
+    if CALL_STOP
+        utils.startTest(@"after stop(), cog 6 runs only when another program held it (must pass)")
+        utils.setCheckCountPerTest(1)
+        utils.evaluateSubBool((cogchk(WATCH_COG) <> 0) == (FOREIGN <> 0), @"cog 6 runs after stop() only when another program holds it", true)
+        utils.showSubTestResults()
     if FOREIGN
         cogstop(WATCH_COG)                              ' every cog the run started has ended by the totals
 

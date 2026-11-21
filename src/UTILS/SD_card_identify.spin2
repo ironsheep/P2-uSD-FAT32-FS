@@ -7,7 +7,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... MAR 2026
-''   Updated.... 20 NOV 2026
+''   Updated.... 21 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -35,9 +35,10 @@
 ''     LAYOUT: lba0=<mbr|vbr|nosig|unread> p1_type=$0C p1_start=$00002000 p1_start_ok=<0|1>
 ''     ID-READ: cid=<n> scr=<n> csd=<n> sdstatus=<n> sector0=<n> vbr=<n|skipped> mid_match=<0|1>
 ''
-''   The ID-READ numbers are the read statuses (0 is SUCCESS). mid_match compares ONE byte: it says
-''   the manufacturer ID of this read is the one init read. It is 0 when they differ, and also when
-''   init could not read the CID at all (the driver then holds a manufacturer ID of 0).
+''   The ID-READ numbers are the read statuses (0 is SUCCESS). mid_match compares ONE byte: it is
+''   1 when the manufacturer ID of this read is the one the driver holds from init, and 0 when this
+''   program's CID read failed or the two differ. When init could not read the CID the driver holds
+''   a manufacturer ID of 0, so mid_match is then 0 unless this read's manufacturer ID is itself $00.
 ''
 ''     L1: MID $03 (vendor guess: SanDisk) SE16G SDHC claimed 14GB [FAT32] SD 3.x rev1.0 SN:$4E33_00C4 2018/07
 ''     L2: Class 6, U0, V0, SPI 25000 kHz  [MSWIN4.1]
@@ -53,7 +54,9 @@
 ''   The manufacturer ID is a vendor GUESS, printed beside the ID and never keyed on. The size is
 ''   what the CSD CLAIMS: "claimed unknown, CSD unread" stands in when it was not read, and
 ''   "claimed unknown, CSD structure <n>" when the CSD gives no capacity this program decodes
-''   (a structure other than 0 or 1, or a v1.0 block length under 512). L1 carries
+''   (a structure other than 0 or 1, or a v1.0 block length under 512). A CSD v2.0 C_SIZE of
+''   $3F_FFFF, past the SDXC maximum, claims 2^32 sectors, one more than a long holds: L1 shows
+''   that claim as 2048GB, and CATALOG-CARD's csd_sectors holds it at 4294967295. L1 carries
 ''   "crc7-BAD" or "date-INVALID" ahead of SN: when the CID's CRC7 does not match or its date is
 ''   not a month of 1 to 12 with the reserved bits clear. L3 reads "CSD unread" in place of the
 ''   claim when the CSD was not read. A reserved SD Status or SCR value prints "reserved".
@@ -62,11 +65,11 @@
 ''                                                                  read failed
 ''     L2: SPI <kHz> kHz  [<oem>]  (ACMD13 unavailable)             in place of L2's class fields,
 ''                                                                  when SD Status was not read
-''   The product name and OEM id in every line are sanitized: printable ASCII other than space
-''   and "_" passes, any other byte becomes "?" (an empty name is "-"); pnm_hex carries the
-''   five bytes exactly. L1 and every key line below it are WITHHELD when the CID read failed.
-''   Characters that the catalog's readers use as separators or anchors ("=", ":", "$", "[", "]")
-''   are not passed in a name either; they too become "?".
+''   The product name and OEM id in every line are sanitized: printable ASCII other than space,
+''   "_", "=", ":", "$", "[" and "]" passes, and any other byte becomes "?" (an empty name is "-").
+''   A space would end a key=value field, "_" separates the parts of a key, and the others are
+''   what the catalog's readers search for to find a field. pnm_hex carries the five bytes
+''   exactly. L1 and every key line below it are WITHHELD when the CID read failed.
 ''
 ''     IDENTIFY-RESULT: answers=<0|1> init_status=<n>   answers is 1 only when L1 was printed
 ''     recovery: state 0 runs 0 rung reached 0 recovered at 0 in 0 ms, L2 saw 0, L5 0
@@ -81,24 +84,36 @@
 ''   be harvested), the product name and OEM id are clean, and REG-CID was printed when the CID
 ''   was read.
 ''
-''   crc_on_after_stop is the driver's record, not a reading of the card: stop() asks the card
-''   for CMD59(0), and when the card refuses that command the driver still records checking as
-''   off (a refused switch-off is treated as done), so 0 includes a card that refused. Only a
-''   CMD59(0) that drew no reply at all leaves 1.
+''   crc_on_after_stop is the driver's record, not a reading of the card. stop() sends CMD59(0)
+''   only when the driver records checking on and the card answered init; any other card is sent
+''   none, and its 0 means the driver never recorded checking on. A CMD59(0) the card refuses is
+''   still recorded as off (a refused switch-off is treated as done), so 0 includes a card that
+''   refused. 1 is left when the CMD59(0) drew no reply at all, or when stop() found the worker
+''   already stopped and so sent the card nothing.
 ''
 ''   READ-ONLY, WITH FOUR CAVEATS. Every call this program makes reads: registers, SD Status and
 ''   two sectors. Inside initCardOnly() the driver does more, and a card in a bad state is
 ''   touched by it. (1) The command-CRC probe sends CMD59 and one deliberately wrong command.
-''   (2) init sends CMD12 first. When no CMD0 is then answered idle, init runs its recovery
-''   ladder, whose rungs send CMD12, a $FD stop token and single clocks; init's ladder never sends
-''   a data block, because init has switched command CRC checking off. (3) If a read in this
-''   program leaves the card's state unknown, the next call runs the driver's recovery ladder,
-''   whose last data rung can send a 512-byte $FF block with a bad CRC. That block goes only to
-''   a card the session has checking write CRC (and not flagged as returning a dummy data CRC),
-''   and only when the ladder saw an idle line and no CMD0 of the run got any reply; a card that
-''   checks write CRC refuses it, and a card that does not is not sent it. (4) stop() sends CMD0,
-''   which ends any programming a card was still doing, so a card left mid-write can have the
-''   write abandoned.
+''   (2) init sends CMD12 first. When no CMD0 draws any reply at all, init runs its recovery
+''   ladder (a card that answers CMD0 with anything, idle or not, is not put through it), whose
+''   rungs send CMD12, a $FD stop token and single clocks. Init's ladder never sends a data
+''   block: before it, init records CRC checking as off, the power-up state, without sending
+''   CMD59 (a card left checking by a session that was never stopped may still be checking),
+''   and the ladder sends its block only when the driver's record says checking is on. (3) If a
+''   read in this program leaves the card's state unknown, the next call runs the driver's
+''   recovery ladder, whose last data rung can send a 512-byte $FF block with a bad CRC. It is
+''   sent only when the ladder saw an idle line and no CMD0 of the run got any reply, and only
+''   to a card the driver records as checking CRC and has not flagged as sending a dummy read
+''   CRC. Init records checking on in two cases: the command-CRC probe saw the card reject a
+''   command whose CRC-7 was deliberately wrong, the read-CRC probe did not find the card
+''   fabricating its read CRC, and the card then took CMD59(1) with a clean reply; or the
+''   probe's closing CMD59(0) left the card refusing a correct command, which the driver takes
+''   as checking still on. No probe sends the card a write. That the card refuses the block
+''   rests on CMD59 switching write-data CRC checking on together with command CRC checking, as
+''   the SD specification says; it is not tested, and a card that checks command CRC but
+''   ignores write-data CRC could store the block.
+''   (4) stop() sends CMD0 to a card that answered init, which ends any programming the card was
+''   still doing, so a card left mid-write can have the write abandoned.
 ''
 ''   Usage: ./run_test.sh ../src/UTILS/SD_card_identify.spin2
 ''
@@ -278,7 +293,7 @@ PUB go() | status, state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l
     fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"IDENTIFY-RESULT: answers=%d init_status=%d", (answers <> 0) ? 1 : 0, status)
     lines.row()
     ' What the driver's recovery ladder did during this init and the reads above: init runs it
-    ' when no CMD0 is answered idle, and a call runs it when an earlier reply left the card's
+    ' when no CMD0 gets any reply at all, and a call runs it when an earlier reply left the card's
     ' state unknown, so a card in step shows runs 0. A card that does not come up shows how far
     ' the ladder got and whether any rung brought it back.
     state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l5Block := sd.getCardRecovery()
@@ -286,9 +301,11 @@ PUB go() | status, state, rungReached, rungRecovered, elapsedMs, runs, l2Seen, l
     ' initCardOnly() starts the worker cog before it initializes the card, so it is stopped on
     ' both paths; stop() is safe when the worker never started. Its status and the CRC mode it
     ' handed the card back in are printed: a card left checking command CRC fails the next
-    ' firmware's placeholder CRCs. commandCRCChecking() is the driver's record: a CMD59(0) the card
-    ' refused is recorded as off, so 0 includes that case, and only a CMD59(0) with no reply at
-    ' all leaves it 1.
+    ' firmware's placeholder CRCs. commandCRCChecking() is the driver's record. stop() sends
+    ' CMD59(0) only when the driver records checking on and the card answered init, so 0 also
+    ' means checking was never recorded on; a CMD59(0) the card refused is recorded as off, so 0
+    ' includes that case; 1 is left by a CMD59(0) with no reply at all, or by a stop() that found
+    ' the worker already stopped.
     stopStatus := sd.stop()
     crcOn := sd.commandCRCChecking()
     fmt.sFormatStr2(@keyBuf, KEYBUF_LEN, @"STOP: status=%d crc_on_after_stop=%d", stopStatus, (crcOn <> 0) ? 1 : 0)
@@ -730,6 +747,8 @@ PRI sizeText(sizeMB) : p_text
         fmt.sFormatStr0(@sizeTxt, 40, @"unknown, CSD unread")
     elseif csdSectors == 0
         fmt.sFormatStr1(@sizeTxt, 40, @"unknown, CSD structure %d", csd_buf[0] >> 6)
+    elseif csdSectors == $FFFF_FFFF
+        fmt.sFormatStr0(@sizeTxt, 40, @"2048GB")                               ' the held count of a 2^32-sector claim (see csdSectorCount)
     elseif sizeMB < 1024
         fmt.sFormatStr1(@sizeTxt, 40, @"%dMB", sizeMB)
     else
@@ -746,8 +765,11 @@ PRI csdSectorCount(p_csd) : sectors | csdVer, cSize, cMult, readBlLen
 ' Bit n of the register is in byte 15 - n/8, bit n mod 8.
 '
 ' @param p_csd - Pointer to the 16 CSD bytes
-' @returns sectors - Claimed 512-byte sectors (a count of 2^32, a CSD v2.0 card of exactly 2 TiB,
-'                    is returned as $FFFF_FFFF), or 0
+' @returns sectors - Claimed 512-byte sectors, or 0. A CSD v2.0 C_SIZE of $3F_FFFF is past the
+'                    SDXC maximum of $3F_FEFF (Physical Layer, CSD v2.0 C_SIZE), so only an
+'                    out-of-spec CSD carries it; it claims 2^32 sectors, which a long cannot
+'                    hold, and is returned as $FFFF_FFFF, the one CSD v2.0 count that is not
+'                    a multiple of 1024
 ' @local csdVer - CSD_STRUCTURE
 ' @local cSize - C_SIZE
 ' @local cMult - C_SIZE_MULT
@@ -758,7 +780,7 @@ PRI csdSectorCount(p_csd) : sectors | csdVer, cSize, cMult, readBlLen
     if csdVer == 1
         cSize := ((BYTE[p_csd + 7] & $3F) << 16) | (BYTE[p_csd + 8] << 8) | BYTE[p_csd + 9]
         if cSize == $3F_FFFF
-            sectors := $FFFF_FFFF                                               ' exactly 2 TiB is 2^32 sectors: held at the largest count a long holds
+            sectors := $FFFF_FFFF                                               ' a 2^32-sector claim: held at the largest count a long holds
         else
             sectors := (cSize + 1) << 10
     elseif csdVer == 0

@@ -11,7 +11,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JAN 2026
-''   Updated.... 20 NOV 2026
+''   Updated.... 21 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -32,30 +32,54 @@
 '' decimal, off the byte offset of the line in decimal (0, 64, ... 448), and h 128 hexadecimal
 '' digits, two per byte in order, upper case, no separators. A sector is complete when all eight
 '' offsets were printed. RESTORED lba=<n> says the sector was written back and read back as
-'' found. For every lba, the last record or RESTORED line decides: a RESTORE record with no
-'' RESTORED line after it is a sector that is owed, and its bytes are the ones to write back.
+'' found, or that the case which recorded it wrote nothing to it. For every lba, the last record
+'' or RESTORED line decides: a RESTORE record with no RESTORED line after it is a sector that is
+'' owed, and its bytes are the ones to write back.
 ''
 '' The sectors the suite found are recorded once at its start (the MBR, the boot sector, its
 '' backup, the FSInfo sector and the first sector of each FAT), and those records stay owed until
-'' the closing restore has put each sector back and read it back as found: only then is its
+'' the closing restore has put each sector back and read it back as found (a FAT's first sector
+'' but for the cells, and the FSInfo sector but for the counts, named below under THE ONE CHANGE
+'' THAT IS NOT PUT BACK): only then is its
 '' RESTORED line printed. A case that patches one of them prints no record of its own, and its
-'' capture must be that record's bytes. The sessions that write, and the driver's own FSInfo and
-'' FAT[1] writes at their unmounts, change these sectors with no record of their own, and the
-'' records taken at the start cover them. Any other sector a case patches is recorded before the
-'' patch and closed with its RESTORED line once it reads back as captured.
+'' capture is checked against that record (below). The sessions that write, and the driver's own
+'' FSInfo and FAT[1] writes at their unmounts, change these sectors with no record of their own,
+'' and the records taken at the start cover them. Any other sector a case patches is recorded
+'' before the patch and closed with its RESTORED line once it reads back as captured.
 ''
-'' A capture that differs from the record taken at the start, and every capture after a restore
+'' A capture is judged against what the driver documents the sector holds at that point. The
+'' driver's every FAT[1] write writes FAT1's first sector to both FATs, so once a session has
+'' written, FAT2's first sector may be a copy of FAT1's: on a card whose FATs' first sectors were
+'' found different, a capture of FAT2's first sector is accepted when it is the record's bytes
+'' or FAT1's first sector as found. A capture that is neither, and every capture after a restore
 '' has failed, is refused: the case writes nothing and prints nothing, so the record still owed
-'' keeps the bytes the suite found. A first FAT sector the closing restore does not find as found
-'' (after a FAT[1] write copied FAT1's first sector over FAT2's on a card whose FATs were found
-'' different) is left as the run left it, and its record stays owed.
+'' keeps the bytes the suite found. The closing restore writes each of these sectors back
+'' wherever it does not read as found, FAT2's first sector included, and reads it back; a sector
+'' it cannot put back fails the run.
 ''
 '' THE ONE CHANGE THAT IS NOT PUT BACK. The test of stop()'s final unmount takes a cluster and
-'' gives it back through the file layer: it creates FSIPROBE.TMP in the root directory, writes one
-'' sector of "F" bytes to it and deletes it. The FAT cells and the FSInfo sector are put back, but
-'' the root directory keeps the deleted entry ($E5 where the slot may have held $00), the cluster
-'' keeps the "F" bytes, and a root that had no free slot may keep the cluster the create added to
-'' it. A run cut short inside that test can leave the file itself.
+'' gives it back through the file layer: it deletes any FSIPROBE.TMP an earlier run left, creates
+'' FSIPROBE.TMP in the root directory, writes one sector of "F" bytes to it and deletes it. What
+'' that session leaves on the volume is kept: the root directory keeps the deleted entry ($E5
+'' where the slot may have held $00), the cluster keeps the "F" bytes, a root that had no free
+'' slot keeps the cluster the create added to it, and an earlier run's FSIPROBE.TMP stays deleted.
+'' The cells of the FATs' first sectors that session changes are found by reading FAT1's first
+'' sector before and after it; the restores keep those cells as the session left them, in both
+'' FATs, and put every other byte of both sectors back as found, because the found bytes would
+'' free a cluster the volume still uses or take back one it gave up. The FSInfo sector is put
+'' back as found but for its two counts, which are adjusted to agree with the volume left. Before
+'' the session the root's chain end and the chain of an earlier FSIPROBE.TMP are read through the
+'' FAT; after it the root's chain is followed from that end to its new end, and each of those
+'' clusters is read again, wherever on the volume they lie. The free count is the found count,
+'' one less for each cluster the session added to the root (or left in an FSIPROBE.TMP whose
+'' delete failed), one more for each cluster of the earlier file now free, each cluster counted
+'' once; and a next-free hint that names a cluster the session's root or file now holds becomes
+'' $FFFFFFFF, no hint. A count or hint found unknown stays unknown. When a read of those clusters
+'' fails, the FSInfo sector is not written and the restore fails. A run cut short inside that
+'' test can leave the file itself, and the records it then owes hold both FATs' first sectors
+'' and the FSInfo sector as found: written back, they can mark free a cluster below 128 that
+'' FSIPROBE.TMP's entry or the root's chain still names, which the next audit of the card may
+'' report.
 
 CON
 ' The system clock is 320 MHz, or the test clock the build line names (-D SD_TEST_CLK_<MHz>); every suite holds this chain.
@@ -206,6 +230,20 @@ CON
      ' Root-move group: FAT values and limits
      FAT_BAD_CLUSTER_MARK     = $0FFF_FFF7              ' FAT32 bad-cluster mark: just below the end-of-chain marks
      FAT_CELL_BYTES           = 4                       ' bytes per FAT32 cell
+
+     ' The FSInfo sector's fields the restores adjust (fatgen103, FAT32 FSInfo Sector Structure)
+     FSI_LEAD_SIG_OFFSET      = 0                       ' FSI_LeadSig
+     FSI_LEAD_SIG             = $4161_5252
+     FSI_STRUC_SIG_OFFSET     = 484                     ' FSI_StrucSig
+     FSI_STRUC_SIG            = $6141_7272
+     FSI_FREE_COUNT_OFFSET    = 488                     ' FSI_Free_Count: free clusters, $FFFFFFFF = unknown
+     FSI_NEXT_FREE_OFFSET     = 492                     ' FSI_Nxt_Free: where to look for a free cluster, $FFFFFFFF = no hint
+     FSI_UNKNOWN              = $FFFF_FFFF
+
+     ' The most clusters the final-unmount test's FSInfo bookkeeping keeps per list: the chain of an
+     ' FSIPROBE.TMP an earlier run left (one sector of data, so one cluster), and the clusters the
+     ' session adds to the root or leaves held (one create adds at most one to the root)
+     SESSION_CLUSTERS_MAX     = 16
      RELOC_SCAN_CELLS         = 8_192                   ' FAT cells searched for a free cluster (the first 64 FAT sectors)
 
      ' start() refusal group: the hardware locks there are, and the cogs it occupies so that
@@ -349,6 +387,8 @@ foundFat1       BYTE    0[512]                          ' FAT1's first sector as
 foundFat1_guard BYTE    0[16]
 foundFat2       BYTE    0[512]                          ' FAT2's first sector as the suite found it
 foundFat2_guard BYTE    0[16]
+fatTarget       BYTE    0[512]                          ' FAT1's first sector before the final-unmount session; then, in the restores, what a FAT's first sector or the FSInfo sector is put back to
+fatTarget_guard BYTE    0[16]
 gateCid         BYTE    0[CID_BYTES]                    ' the CID the write gate read, kept for the closing restore's check that the card is the same
 gateCid_guard   BYTE    0[16]
 expectedLabel   BYTE    0[12]                           ' a volume label (11 bytes and a terminator) expected from the card's own bytes
@@ -386,9 +426,39 @@ bNeverWrite     LONG    FALSE                           ' the card table says th
 bFoundSaved     LONG    FALSE                           ' saveFound() read every sector the closing restore writes back
 
 ' Set when a case's restore, or a check that a sector is as it was, failed: the card may hold a
-' patch no RESTORED line has closed. From then on no case captures or writes a sector, so the
-' record still owed keeps the bytes the suite found.
+' patch no RESTORED line has closed. From then on no case captures or writes a sector, the
+' final-unmount test included (it makes no session), so the record still owed keeps the bytes
+' the suite found. Only the restores of the sectors the suite found still write.
 bRestoreFailed  LONG    FALSE
+
+' The cells of the FATs' first sectors that the final-unmount test's session changed and left
+' changed, one bit per cell (cells 2 to 127; cells 0 and 1 are always put back as found), read
+' from FAT1's first sector before and after that session. restoreFatFirstSectors() keeps these
+' cells as the session left them. bSessionCellsKnown is FALSE from the start of that session
+' until both reads have succeeded: until then no restore can tell the session's cells apart, and
+' neither FAT's first sector is written.
+sessionCells    LONG    0[FAT_CELLS_PER_SECTOR / 32]
+bSessionCellsKnown LONG TRUE
+
+' What the final-unmount test's session changed the volume's free count by, from the clusters it
+' changed wherever they lie (sessionClustersBefore() and sessionClustersAfter()): the root's
+' chain end before it, the clusters of an FSIPROBE.TMP an earlier run left (each one more free
+' once the session has deleted it), and the clusters the session added to the root's chain or
+' left in an FSIPROBE.TMP of its own (each one less free, unless the earlier file held it).
+' restoreFsInfo() applies sessionFreeDelta, and refuses a next-free hint that names a cluster on
+' sessionTaken. bSessionClustersKnown is FALSE from the start of that session until both steps
+' have read every cluster: until then the FSInfo sector is not written.
+sessionRootEnd  LONG    0
+sessionGoneCount LONG   0
+sessionGone     LONG    0[SESSION_CLUSTERS_MAX]
+sessionTakenCount LONG  0
+sessionTaken    LONG    0[SESSION_CLUSTERS_MAX]
+sessionLeft     LONG    0[SESSION_CLUSTERS_MAX]   ' the chain of an FSIPROBE.TMP the session left, as read
+sessionFreeDelta LONG   0
+bSessionClustersKnown LONG TRUE
+probeEntry      BYTE    0[SPEC_ENTRY_BYTES]       ' an FSIPROBE.TMP entry, read raw
+fsiProbeName83  BYTE    "FSIPROBETMP"             ' fsiProbeFile as its directory entry stores it (8 + 3, no dot)
+                ALIGNL                            ' the longs below start on a long boundary
 
 ' Hardware locks free while no driver runs, counted before the first mount: a stopped driver has
 ' returned both of its locks exactly when this many are free again.
@@ -397,13 +467,14 @@ locksFreeAtStart LONG   0
 ' The sectors the suite found and writes back after its last unmount: sector 0, the boot sector and
 ' its backup, FAT[1] of both FATs (kept by map.saveFat1(), with each FAT's whole first sector kept
 ' here), and the FSInfo sector. The structural cases patch these and put each back, and each
-' captures its own copy; a capture of one of these that is not the original is refused
+' captures its own copy; a capture of one of these that is neither the original nor what the
+' driver documents writing there (FAT2's first sector as a copy of FAT1's) is refused
 ' (recordCapture()), so a copy that did not restore is never taken for the original by the next
 ' case. Where the FSInfo sector is, and which of the others were read, are kept beside them.
 fsiSecFound     LONG    0
 foundVbrLba     LONG    0                               ' the boot sector's LBA, from the MBR
 foundBkLba      LONG    0                               ' the backup boot sector's LBA; 0 when the volume has none
-bFat1Found      LONG    FALSE                           ' FAT[1] of both FATs and the FSInfo sector were read
+bFat1Found      LONG    FALSE                           ' FAT[1] of both FATs, each FAT's first sector and the FSInfo sector were read
 bBootFound      LONG    FALSE                           ' sector 0 and the boot sector (and its backup, when there is one) were read
 
 vbrOnlyLabel    BYTE    "VBRONLYLABL"                   ' written to the boot sector's label field only, so a label read from there is told apart from the root's
@@ -927,11 +998,11 @@ PRI runTests() | result, freeSpace, vbrSec, bVbrOk, cycle, cardIdx, rxTimeouts, 
     ' The same refusal for each of the other pins, and for initCardOnly(), which checks its pins
     ' the same way. Each pin set has a valid geometry (every data pin within reach of SCK) and
     ' differs from the running one in one pin, so only the "not the running worker's pins" rule
-    ' refuses it. On the Edge socket no free pin is in reach (P62 and P63 are the debugger's), so
-    ' the other MOSI, MISO and SCK are the socket's own CS pin: the geometry check does not refuse a
-    ' pin used twice, so the sets still isolate that rule, but a driver that accepted one would
-    ' drive the live socket's CS line as a data or clock pin. A call that is not refused has its
-    ' worker stopped before the result is scored.
+    ' refuses it. On the Edge socket no free pin is in reach (P62 is the debugger's transmit pin and
+    ' P63 the bus monitor's SCK lane), so the other MOSI, MISO and SCK are the socket's own CS pin:
+    ' the geometry check does not refuse a pin used twice, so the sets still isolate that rule, but
+    ' a driver that accepted one would drive the live socket's CS line as a data or clock pin. A
+    ' call that is not refused has its worker stopped before the result is scored.
     utils.startTest(@"A valid pin set differing from the running one in CS, MOSI, MISO or SCK is refused by mount() and by initCardOnly()")
     utils.setCheckCountPerTest(8)
     result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)         ' a worker is running (the pin refusals above may have stopped it)
@@ -997,7 +1068,9 @@ PRI runTests() | result, freeSpace, vbrSec, bVbrOk, cycle, cardIdx, rxTimeouts, 
     ' ----------------------------------
     ' TEST GROUP: Structural Corruption Fails The Mount
     ' ----------------------------------
-    ' Each case captures the target sector raw, prints it as a restore record, patches ONE field,
+    ' Each case captures the target sector raw and records it (recordCapture(): a sector the suite
+    ' found at its start is checked against that record and prints none of its own, any other is
+    ' printed as a restore record), patches ONE field,
     ' PROVES the patch landed with a re-read (a wrong mount code over an unlanded patch is a
     ' fixture failure, not a driver finding), asserts the SPECIFIC mount code, then puts the
     ' driver back in RAW mode (a refused mount leaves a running worker and no volume; a mount
@@ -1256,25 +1329,26 @@ PRI saveFound() : bSaved | mbrStatus, bkRel, fsiRel, reserved
         printRestoreRecord(map.fat1SavedSector(0), @foundFat1)
         printRestoreRecord(map.fat1SavedSector(1), @foundFat2)
     utils.checkGuard(@fsiFoundBuf_guard, @"fsiFoundBuf guard")
-    utils.noteValues5(@"   as found: FAT1 at %u FAT[1] %x, FAT2 FAT[1] %x, FSInfo at %u; read %d", map.fat1SavedSector(0), map.fat1SavedCell(0), map.fat1SavedCell(1), fsiSecFound, bFat1Found)
+    utils.noteValues5(@"   as found: FAT1 at %u FAT[1] %x, FAT2 FAT[1] %x, FSInfo at %u; FAT[1], the FATs' first sectors and FSInfo read %d", map.fat1SavedSector(0), map.fat1SavedCell(0), map.fat1SavedCell(1), fsiSecFound, bFat1Found)
     utils.noteValues2(@"   as found: clean shutdown and no hard error in both FATs %d; the FATs' first sectors agree outside FAT[1] %d", map.fat1FoundClean(), map.fat1FoundMirrored())
-    utils.noteValues4(@"   as found: sector 0 and the boot sector at %u read %d, the backup boot sector at %u (0 = none); FAT[1] and FSInfo read %d", foundVbrLba, bBootFound, foundBkLba, bFat1Found)
+    utils.noteValues4(@"   as found: sector 0 and the boot sector at %u read %d, the backup boot sector at %u (0 = none); FAT[1], the FATs' first sectors and FSInfo read %d", foundVbrLba, bBootFound, foundBkLba, bFat1Found)
     bSaved := bBootFound AND bFat1Found
 
-PRI restoreFound(bFinal) | bOk, bRaw, bSameCard, fatIdx, fatLba, pFound
+PRI restoreFound(bFinal) | bOk, bRaw, bSameCard
 ' Write back what saveFound() found, wherever it differs, and read each back: sector 0, the boot
 ' sector and the backup boot sector first, because map.restoreFat1() writes nothing unless the boot
-' records are what it read; then FAT[1] in both FATs (map.restoreFat1()); then the FSInfo sector
-' byte for byte. No restore waits on an earlier one's result: each runs once the driver is back in
-' raw mode, on the card the write gate read. The first sector of each FAT is then read back whole
-' against what was found; when it does not match (the FATs were not mirrored as found, and a
-' session's FAT[1] write copied FAT1's first sector over FAT2's, or a session left another cell of
-' it changed) it is left as the run left it, a note says so, and its record stays owed.
+' records are what it read; then FAT[1] in both FATs (map.restoreFat1()); then the first sector
+' of each FAT whole (restoreFatFirstSectors()), FAT2's included where a FAT[1] write copied
+' FAT1's first sector over it on a card whose FATs were found different; then the FSInfo sector
+' byte for byte, its free count and next-free hint made to agree with the FAT cells the
+' final-unmount session left changed (restoreFsInfo()). No restore waits on an earlier one's result: each runs once the driver is back
+' in raw mode, on the card the write gate read.
 '
 ' The RESTORED lines of these sectors are printed only by the closing call (bFinal), and only for
-' a sector that reads back as found: until then a later session may still change one, so its
-' record stays owed. A call before the end (after the final-unmount test's session) puts them
-' back and prints no line.
+' a sector that reads back as found (a FAT's first sector but for the final-unmount session's
+' cells, and the FSInfo sector but for the counts adjusted to the clusters it changed): until
+' then a later session may still change one, so its record stays owed. A call
+' before the end (after the final-unmount test's session) puts them back and prints no line.
 '
 ' Runs after an unmount, in raw mode, so no driver write of that session follows it. Cleanup, so a
 ' restore that does not read back as found is one named failure and a good one scores nothing.
@@ -1286,9 +1360,6 @@ PRI restoreFound(bFinal) | bOk, bRaw, bSameCard, fatIdx, fatLba, pFound
 ' @local bOk - Every write landed and every read-back matched what was found
 ' @local bRaw - The driver is in raw mode
 ' @local bSameCard - The seated card's CID, read now, is the one the gate read, and it may be written
-' @local fatIdx - 0 for FAT1, 1 for FAT2
-' @local fatLba - That FAT's first sector
-' @local pFound - That sector as found
 
     ifnot bGatePassed
         return
@@ -1308,16 +1379,268 @@ PRI restoreFound(bFinal) | bOk, bRaw, bSameCard, fatIdx, fatLba, pFound
             bOk := restoreIfChanged(foundBkLba, @foundBk, bFinal) AND bOk
     if bFat1Found AND bSameCard
         bOk := map.restoreFat1() AND bOk
-        bOk := restoreIfChanged(fsiSecFound, @fsiFoundBuf, bFinal) AND bOk
-        repeat fatIdx from 0 to 1
-            fatLba := map.fat1SavedSector(fatIdx)
-            pFound := (fatIdx == 0) ? @foundFat1 : @foundFat2
-            if readRaw(fatLba, @sectorBuffer) == sd.SUCCESS AND utils.bytesEqual(@sectorBuffer, pFound, SPEC_SECTOR_BYTES)
-                if bFinal
-                    printRestored(fatLba)
-            else
-                utils.noteValues3(@"  CLEANUP: FAT%u's first sector at %u is not as found (first differing byte %d, -1 = unread or none): it is left as the run left it, and its record stays owed", fatIdx + 1, fatLba, firstDifference(@sectorBuffer, pFound, SPEC_SECTOR_BYTES))
-    utils.requireSetup(bOk, @"CLEANUP: sector 0, the boot sector and its backup, FAT[1] of both FATs and the FSInfo sector restored as the suite found them, and read back")
+        bOk := restoreFatFirstSectors(bFinal) AND bOk
+        bOk := restoreFsInfo(bFinal) AND bOk
+    utils.requireSetup(bOk, @"CLEANUP: sector 0, the boot sector and its backup, FAT[1] and the first sector of both FATs, and the FSInfo sector restored as the suite found them, and read back")
+
+PRI restoreFatFirstSectors(bFinal) : bOk | status, cell, cellOfs
+' Put the first sector of each FAT back as saveFound() found it, wherever it differs, and read it
+' back (restoreIfChanged()), but for the cells the final-unmount test's session changed and left
+' changed (sessionCells): those keep, in both FATs, the value FAT1's first sector holds now,
+' because the found value would free a cluster the volume still uses or take back one the
+' session gave up (see THE ONE CHANGE THAT IS NOT PUT BACK in the header). Every other byte of
+' FAT1's first sector is put back from foundFat1 and of FAT2's from foundFat2, so FAT2's first
+' sector is put back as found where a FAT[1] write had made it a copy of FAT1's. Cells 0 and 1
+' are always the found ones. Entered in raw mode on the card the gate read.
+'
+' Nothing is written, and the answer is FALSE, when FAT1's first sector cannot be read, or when
+' that session ran and its cells are not known (bSessionCellsKnown): the found bytes could then
+' free a cluster in use. Each case is named in a note.
+'
+' @param bFinal - TRUE for the closing call, which prints the RESTORED lines
+' @returns bOk - TRUE when both sectors read back as their targets
+' @local status - The read of FAT1's first sector as it now holds
+' @local cell - The cell being set in the target
+' @local cellOfs - Its byte offset in the sector
+
+    bOk := FALSE
+    ifnot bSessionCellsKnown
+        utils.note(@"  CLEANUP: the cells the final-unmount test's session changed in the FATs' first sectors are not known, so neither FAT's first sector is written back")
+        return
+    status := readRaw(map.fat1SavedSector(0), @fatTarget)    ' the session's cells take FAT1's present values
+    if status <> sd.SUCCESS
+        utils.noteValues2(@"  CLEANUP: FAT1's first sector at %u could not be read (status %d), so neither FAT's first sector is written back", map.fat1SavedSector(0), status)
+        return
+    repeat cell from 0 to FAT_CELLS_PER_SECTOR - 1
+        ifnot isSessionCell(cell)
+            cellOfs := cell * FAT_CELL_BYTES
+            utils.wr32(@fatTarget, cellOfs, utils.rd32(@foundFat1, cellOfs))
+    bOk := restoreIfChanged(map.fat1SavedSector(0), @fatTarget, bFinal)
+    repeat cell from 0 to FAT_CELLS_PER_SECTOR - 1
+        ifnot isSessionCell(cell)
+            cellOfs := cell * FAT_CELL_BYTES
+            utils.wr32(@fatTarget, cellOfs, utils.rd32(@foundFat2, cellOfs))
+    bOk := restoreIfChanged(map.fat1SavedSector(1), @fatTarget, bFinal) AND bOk
+
+PRI isSessionCell(cell) : bSession
+' Whether the final-unmount test's session changed a cell of the FATs' first sectors and left it
+' changed (sessionCells). Cells 0 and 1 never are.
+'
+' @param cell - The cell, 0 to FAT_CELLS_PER_SECTOR - 1
+' @returns bSession - TRUE when the cell is the session's
+
+    bSession := cell >= SPEC_FIRST_CLUSTER AND ((sessionCells[cell >> 5] >> (cell & 31)) & 1) <> 0
+
+PRI noteSessionCells(pBefore, pAfter) | cell, cellOfs, count
+' Keep which cells of FAT1's first sector the final-unmount test's session changed: cells 2 to 127
+' whose value after the session differs from the value before it. Sets bSessionCellsKnown and
+' prints how many there are. The free count is not taken from these (sessionClustersAfter()).
+'
+' @param pBefore - FAT1's first sector before the session
+' @param pAfter - FAT1's first sector after it
+' @local cell - The cell being compared
+' @local cellOfs - Its byte offset in the sector
+' @local count - Cells that differ
+
+    longfill(@sessionCells, 0, FAT_CELLS_PER_SECTOR / 32)
+    count := 0
+    repeat cell from SPEC_FIRST_CLUSTER to FAT_CELLS_PER_SECTOR - 1
+        cellOfs := cell * FAT_CELL_BYTES
+        if utils.rd32(pBefore, cellOfs) <> utils.rd32(pAfter, cellOfs)
+            sessionCells[cell >> 5] |= 1 << (cell & 31)
+            count++
+    bSessionCellsKnown := TRUE
+    utils.noteValue(@"   cells of the FATs' first sectors the session left changed, kept as it left them by the restores: %u", count)
+
+PRI sessionClustersBefore() : bOk | rootLen, lastCell, status, sector, ofs, firstClus
+' Before the final-unmount test's session, in raw mode: where the root directory's chain ends
+' (sessionRootEnd), and every cluster the session can free, which is the chain of an FSIPROBE.TMP
+' an earlier run left (sessionGone), read through FAT1 with the raw-read oracle. FALSE, with a
+' note, when a read fails, the volume or a chain does not check, the name is in the root twice,
+' or the file's chain is longer than SESSION_CLUSTERS_MAX.
+'
+' @returns bOk - TRUE when the root's end and the file's chain were read
+' @local rootLen - Clusters in the root's chain
+' @local lastCell - The cell that ends it
+' @local status - The most recent oracle status
+' @local sector - The sector of FSIPROBE.TMP's entry
+' @local ofs - The entry's offset in that sector
+' @local firstClus - The file's first cluster; 0 for a file with none
+
+    bOk := FALSE
+    sessionGoneCount := 0
+    sessionRootEnd := 0
+    status := map.loadVolume()
+    if status == sd.SUCCESS
+        rootLen, lastCell, status := map.chainWalk(map.rootCluster(), 0, 0)
+    if status == sd.SUCCESS
+        sessionRootEnd, status := map.chainCluster(map.rootCluster(), rootLen - 1)
+    if status == sd.SUCCESS
+        status, sector, ofs := map.findEntry83(map.ROOT_DIR, @fsiProbeName83)
+        if status == sd.E_FILE_NOT_FOUND
+            bOk := TRUE
+        elseif status == sd.SUCCESS
+            status := map.readEntry(sector, ofs, @probeEntry)
+            if status == sd.SUCCESS
+                firstClus := map.entryCluster(@probeEntry)
+                if firstClus == 0
+                    bOk := TRUE
+                else
+                    sessionGoneCount, status := map.chainList(firstClus, @sessionGone, SESSION_CLUSTERS_MAX)
+                    bOk := status == sd.SUCCESS
+                    ifnot bOk
+                        sessionGoneCount := 0
+    utils.noteValues4(@"   before the session: the root ends at cluster %u; an earlier FSIPROBE.TMP holds %u cluster(s); read %d (status %d)", sessionRootEnd, sessionGoneCount, bOk, status)
+
+PRI sessionClustersAfter() : bOk | clus, cell, status, hops, sector, ofs, idx, length, link
+' After the final-unmount test's session, in raw mode: what it changed the volume's free count by
+' (sessionFreeDelta), and which clusters it took and still holds (sessionTaken), from the
+' clusters sessionClustersBefore() recorded, read through FAT1 with the raw-read oracle. The
+' root's chain is followed from its recorded end to its end now, at most the volume's cluster
+' count of steps: each cluster it now runs into is one the session took, one less free. The
+' FSIPROBE.TMP chain recorded before is read again: each of its clusters now free is one more.
+' An FSIPROBE.TMP the session left (its delete failed) is read too: each cluster of it that was
+' not the earlier file's is one it took. A cluster is counted once: one the earlier file held and
+' the session's root or file holds now changes nothing. Every read is checked; FALSE, with a note,
+' when one fails, a link is not a cluster of the volume, or a list would pass
+' SESSION_CLUSTERS_MAX. Sets bSessionClustersKnown when TRUE.
+'
+' @returns bOk - TRUE when every cluster was read
+' @local clus - The cluster being read
+' @local cell - Its FAT1 cell
+' @local status - The most recent oracle status
+' @local hops - Steps taken along the root's chain
+' @local sector - The sector of a FSIPROBE.TMP entry the session left
+' @local ofs - The entry's offset in that sector
+' @local idx - The list entry being read
+' @local length - Clusters in that file's chain
+' @local link - A cell's low 28 bits
+
+    bOk := FALSE
+    sessionFreeDelta := 0
+    sessionTakenCount := 0
+    status := map.loadVolume()
+    if status <> sd.SUCCESS
+        utils.noteValue(@"   after the session: the volume could not be read (status %d)", status)
+        return
+    ' The root's chain from where it ended
+    clus := sessionRootEnd
+    hops := 0
+    repeat
+        cell, status := map.fatCell(0, clus)
+        if status <> sd.SUCCESS
+            utils.noteValues2(@"   after the session: the root's cell at cluster %u could not be read (status %d)", clus, status)
+            return
+        link := cell & FAT_CELL_MASK
+        if link +>= FAT_END_OF_CHAIN_MIN
+            quit
+        if link +< SPEC_FIRST_CLUSTER OR link +> map.lastCluster() OR hops +>= map.clusterCount()
+            utils.noteValues2(@"   after the session: the root's chain leaves cluster %u for %x, which is no cluster of the volume", clus, link)
+            return
+        hops++
+        clus := link
+        ifnot takeSessionCluster(clus)
+            return
+    ' An FSIPROBE.TMP the session left
+    status, sector, ofs := map.findEntry83(map.ROOT_DIR, @fsiProbeName83)
+    if status == sd.SUCCESS
+        status := map.readEntry(sector, ofs, @probeEntry)
+        if status == sd.SUCCESS AND map.entryCluster(@probeEntry) <> 0
+            length, status := map.chainList(map.entryCluster(@probeEntry), @sessionLeft, SESSION_CLUSTERS_MAX)
+            idx := 0
+            repeat while status == sd.SUCCESS AND idx < length
+                ifnot takeSessionCluster(sessionLeft[idx++])
+                    return
+    elseif status == sd.E_FILE_NOT_FOUND
+        status := sd.SUCCESS
+    if status <> sd.SUCCESS
+        utils.noteValue(@"   after the session: an FSIPROBE.TMP it left could not be read (status %d)", status)
+        return
+    ' The clusters the earlier FSIPROBE.TMP held, each now free or not
+    idx := 0
+    repeat while idx < sessionGoneCount                 ' a while, not a from-to: an empty list runs no step
+        cell, status := map.fatCell(0, sessionGone[idx])
+        if status <> sd.SUCCESS
+            utils.noteValues2(@"   after the session: the cell of cluster %u could not be read (status %d)", sessionGone[idx], status)
+            return
+        if (cell & FAT_CELL_MASK) == 0
+            sessionFreeDelta++
+        idx++
+    bOk := TRUE
+    bSessionClustersKnown := TRUE
+    utils.noteValues2(@"   after the session: it took and holds %u cluster(s), and changed the free count by %d", sessionTakenCount, sessionFreeDelta)
+
+PRI takeSessionCluster(clus) : bOk | idx
+' Keep a cluster the final-unmount test's session added to the root's chain or left in an
+' FSIPROBE.TMP, once, in sessionTaken, and count it one less free, unless the earlier
+' FSIPROBE.TMP held it: it was in use before the session too, so the count does not move.
+'
+' @param clus - The cluster
+' @returns bOk - FALSE, with a note, when sessionTaken is full
+' @local idx - The list entry being compared
+
+    bOk := TRUE
+    if isSessionTaken(clus)
+        return
+    if sessionTakenCount >= SESSION_CLUSTERS_MAX
+        utils.noteValue(@"   after the session: it holds more than %u new clusters, more than are kept", SESSION_CLUSTERS_MAX)
+        return FALSE
+    sessionTaken[sessionTakenCount++] := clus
+    idx := 0
+    repeat while idx < sessionGoneCount                 ' a while, not a from-to: an empty list runs no step
+        if sessionGone[idx++] == clus
+            return
+    sessionFreeDelta--
+
+PRI isSessionTaken(clus) : bTaken | idx
+' Whether the final-unmount test's session took a cluster and still holds it (sessionTaken).
+'
+' @param clus - The cluster
+' @returns bTaken - TRUE when it is on the list
+' @local idx - The list entry being compared
+
+    bTaken := FALSE
+    idx := 0
+    repeat while idx < sessionTakenCount                ' a while, not a from-to: an empty list runs no step
+        if sessionTaken[idx++] == clus
+            return TRUE
+
+PRI restoreFsInfo(bFinal) : bOk | freeCount, nextFree
+' Put the FSInfo sector back as saveFound() found it, wherever it differs, and read it back
+' (restoreIfChanged()), with its two counts made to agree with the volume the restores leave,
+' which keeps what the final-unmount test's session left on it (see the header): the free count
+' is the found count plus sessionFreeDelta, and a next-free hint that names a cluster the
+' session's root or file now holds (sessionTaken) becomes $FFFFFFFF, no hint (fatgen103,
+' FSI_Nxt_Free). Both come from the clusters that session changed, read through the FAT before
+' and after it (sessionClustersBefore(), sessionClustersAfter()). A count or hint found unknown
+' ($FFFFFFFF) stays unknown, and a sector found without both FSInfo signatures is put back as
+' found, because no reader takes its counts. Entered in raw mode on the card the gate read; uses
+' fatTarget, so it runs after restoreFatFirstSectors().
+'
+' Nothing is written, and the answer is FALSE, when that session ran and its clusters are not
+' known (bSessionClustersKnown): the found counts could then be wrong for the volume left.
+'
+' @param bFinal - TRUE for the closing call, which prints the RESTORED line
+' @returns bOk - TRUE when the sector reads back as its target
+' @local freeCount - FSI_Free_Count as found, then as written
+' @local nextFree - FSI_Nxt_Free as found, then as written
+
+    bOk := FALSE
+    ifnot bSessionClustersKnown
+        utils.note(@"  CLEANUP: the clusters the final-unmount test's session changed are not known, so the FSInfo sector is not written back")
+        return
+    bytemove(@fatTarget, @fsiFoundBuf, SPEC_SECTOR_BYTES)
+    freeCount := utils.rd32(@fatTarget, FSI_FREE_COUNT_OFFSET)
+    nextFree := utils.rd32(@fatTarget, FSI_NEXT_FREE_OFFSET)
+    if utils.rd32(@fatTarget, FSI_LEAD_SIG_OFFSET) == FSI_LEAD_SIG AND utils.rd32(@fatTarget, FSI_STRUC_SIG_OFFSET) == FSI_STRUC_SIG
+        if freeCount <> FSI_UNKNOWN
+            freeCount += sessionFreeDelta
+        if isSessionTaken(nextFree)
+            nextFree := FSI_UNKNOWN
+        utils.wr32(@fatTarget, FSI_FREE_COUNT_OFFSET, freeCount)
+        utils.wr32(@fatTarget, FSI_NEXT_FREE_OFFSET, nextFree)
+    utils.noteValues4(@"   FSInfo put back with free count %d (found %d) and next-free hint %d (found %d)", freeCount, utils.rd32(@fsiFoundBuf, FSI_FREE_COUNT_OFFSET), nextFree, utils.rd32(@fsiFoundBuf, FSI_NEXT_FREE_OFFSET))
+    bOk := restoreIfChanged(fsiSecFound, @fatTarget, bFinal)
 
 PRI restoreIfChanged(lba, pFound, bPrint) : bSame
 ' Make a sector hold what it held when it was found: read it, and write it back only when it
@@ -1425,7 +1748,7 @@ PRI clusterGeometryMatchesBpb() | vbrSec, bRead, rawSpc, rawBps
     utils.evaluateSubValue(sd.clusterBytes(), @"clusterBytes() equals BPB_SecPerClus times BPB_BytsPerSec", rawSpc * rawBps)
     utils.showSubTestResults()
 
-PRI stopReturnsFinalUnmount() | status, bStaged, errCount, stopStatus, stopErr
+PRI stopReturnsFinalUnmount() | initStatus, mountStatus, bStaged, errCount, stopStatus, stopErr, workerCog, bSession, bBefore, bClustersBefore
 ' One test, on stop()'s clause that it returns the status of its final unmount.
 '
 ' With a volume mounted that owes the card a write, stop() unmounts first; when every write of
@@ -1442,41 +1765,86 @@ PRI stopReturnsFinalUnmount() | status, bStaged, errCount, stopStatus, stopErr
 ' setup is part of the test's checks, so a card that cannot be set up fails the test and does
 ' not remove it. Entered in RAW mode; left in RAW mode. Not run on a card that is not written.
 '
-' @local status - Most recent setup return
+' FAT1's first sector is read raw before the session and after it, and the cells the session
+' left changed are kept (noteSessionCells()), so the restores put both FATs' first sectors back
+' as found without undoing what the session left on the volume (see the header). The clusters
+' the session can change are read the same way, before and after it (sessionClustersBefore(),
+' sessionClustersAfter()), so the restored FSInfo sector counts what the session left.
+'
+' After a restore has failed earlier in the run (bRestoreFailed) the card may hold a patch a
+' record still owes, and no case writes the card: no session is made, every check is scored on
+' the values a session that was not made leaves (-1, FALSE, 0), so the test fails, and the
+' restore of the sectors the suite found still runs.
+'
+' @local initStatus - initCardOnly()'s return; -1 when no session was made
+' @local mountStatus - mount()'s return; -1 when no session was made
 ' @local bStaged - The cluster was taken and given back
 ' @local errCount - How many CMD24 frames the hook refused
-' @local stopStatus - stop()'s return
-' @local stopErr - ERROR() straight after it
+' @local stopStatus - stop()'s return; -1 when no session was made
+' @local stopErr - ERROR() straight after it; -1 when no session was made
+' @local workerCog - cogchk() of the worker's cog straight after the stop; -1 when no session was made
+' @local bSession - No restore had failed, so the session is made
+' @local bBefore - FAT1's first sector was read raw before the session
+' @local bClustersBefore - The root's chain end and an earlier FSIPROBE.TMP's chain were read before the session
 
     utils.startTest(@"stop() returns its final unmount's failure, writes it to ERROR(), and still halts the worker")
     if NOT bWriteOk                                     ' FALSE also when FAT[1] and the FSInfo sector were not read as found (saveFound())
         notRunWriter()
         return
     utils.setCheckCountPerTest(7)
-    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.evaluateSubValue(status, @"initCardOnly() enters RAW mode (precondition)", sd.SUCCESS)
-    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.evaluateSubValue(status, @"mount() the volume, an upgrade from RAW (precondition)", sd.SUCCESS)
-    sd.clearTestErrors()
-    bStaged := stageFsInfoChange()                      ' last before the stop, so no idle flush falls between and writes the FSInfo sector first
-    sd.setTestForceR1(sd.CMD24, sd.R1_CRC_ERROR, REFUSED_WRITES)
-    stopStatus := sd.stop()
-    stopErr := sd.ERROR()
-    errCount := sd.getTestErrorCount()
-    sd.setTestForceR1(-1, 0, 0)
-    sd.clearTestErrors()
+    bSession := NOT bRestoreFailed
+    initStatus := -1
+    mountStatus := -1
+    bStaged := FALSE
+    errCount := 0
+    stopStatus := -1
+    stopErr := -1
+    workerCog := -1
+    bBefore := FALSE
+    bClustersBefore := FALSE
+    if bSession
+        bSessionCellsKnown := FALSE                     ' until FAT1's first sector has been read before and after the session
+        bSessionClustersKnown := FALSE                  ' until the clusters the session can change have been read before and after it
+        initStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        if initStatus == sd.SUCCESS
+            bBefore := readRaw(map.fat1SavedSector(0), @fatTarget) == sd.SUCCESS
+            bClustersBefore := sessionClustersBefore()
+        mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        sd.clearTestErrors()
+        bStaged := stageFsInfoChange()                  ' last before the stop, so no idle flush falls between and writes the FSInfo sector first
+        sd.setTestForceR1(sd.CMD24, sd.R1_CRC_ERROR, REFUSED_WRITES)
+        stopStatus := sd.stop()
+        stopErr := sd.ERROR()
+        errCount := sd.getTestErrorCount()
+        sd.setTestForceR1(-1, 0, 0)
+        sd.clearTestErrors()
+        workerCog := cogchk(utils.COG_WORKER)
+    else
+        utils.note(@"   no session is made: a restore failed earlier in the run, so the card may hold a patch a record still owes, and no case writes the card")
     utils.noteValues3(@"   stop() %d, ERROR() %d, CMD24 frames refused %u", stopStatus, stopErr, errCount)
+    utils.evaluateSubValue(initStatus, @"initCardOnly() enters RAW mode (precondition)", sd.SUCCESS)
+    utils.evaluateSubValue(mountStatus, @"mount() the volume, an upgrade from RAW (precondition)", sd.SUCCESS)
     utils.evaluateSubBool(bStaged, @"precondition: a cluster was taken and given back, so the unmount owes the FSInfo sector a write", true)
     utils.evaluateSubBool(errCount > 0, @"precondition: the hook refused the unmount's write (the arm ran)", true)
     utils.evaluateSubValue(stopStatus, @"stop() returns the final unmount's failure", sd.E_WRITE_REJECTED)
     utils.evaluateSubValue(stopErr, @"ERROR() after it names the same failure", sd.E_WRITE_REJECTED)
-    utils.evaluateSubValue(cogchk(utils.COG_WORKER), @"the worker's cog is stopped (0 = stopped)", 0)
+    utils.evaluateSubValue(workerCog, @"the worker's cog is stopped (0 = stopped)", 0)
     utils.showSubTestResults()
 
     ' After the stop() there is no worker, and this unmount has nothing to end; if the mount
-    ' above failed, it ends the session that did start. The found sectors are put back now and
-    ' their records stay owed until the closing restore.
-    sd.unmount()
+    ' above failed, it ends the session that did start. FAT1's first sector and the clusters the
+    ' session can change are read again in raw mode, so what the session left is known; then the
+    ' found sectors are put back,
+    ' and their records stay owed until the closing restore. Each step is its own if: Spin2's AND
+    ' evaluates both sides.
+    if bSession
+        sd.unmount()
+        if backToRaw()
+            if bBefore
+                if readRaw(map.fat1SavedSector(0), @sectorBuffer) == sd.SUCCESS
+                    noteSessionCells(@fatTarget, @sectorBuffer)
+            if bClustersBefore
+                sessionClustersAfter()
     restoreFound(FALSE)
 
 PRI highSpeedAtMount() | status, cardIdx, hsExpect, setStatus, unmountStatus, bHsMounted, bHsUnmounted, tranBefore, tranMounted, tranUnmounted, settingAfter, spiUnmounted
@@ -1849,10 +2217,14 @@ PRI recordCapture(lba, pSector) : bOk | pFound, diffAt
 ' The restore record of a case's capture, before the case patches the sector. Refused, with a note
 ' and nothing printed, when a restore has failed earlier in the run (bRestoreFailed): the card may
 ' hold a patch whose record is still owed. For a sector saveFound() recorded the capture must be
-' that record's bytes, and no record of its own is printed: the record taken at the start stays
-' owed until the closing restore has put the sector back. A capture that differs from it is refused
-' and refuses every later capture too. Any other sector's capture is printed as its record. The
-' caller writes nothing to the sector when this returns FALSE.
+' what the driver documents the sector holds now, and no record of its own is printed: the record
+' taken at the start stays owed until the closing restore has put the sector back. That is the
+' record's bytes; for FAT2's first sector it may also be FAT1's first sector as found, because
+' every FAT[1] write of a session writes FAT1's first sector to both FATs (writeVolumeFlags()),
+' which on a card whose FATs' first sectors were found different leaves FAT2's a copy of FAT1's.
+' A capture that is neither is refused and refuses every later capture too. Any other sector's
+' capture is printed as its record. The caller writes nothing to the sector when this returns
+' FALSE.
 '
 ' @param lba - The sector
 ' @param pSector - The sector as the case captured it
@@ -1867,6 +2239,10 @@ PRI recordCapture(lba, pSector) : bOk | pFound, diffAt
     pFound := foundCopyOf(lba)
     if pFound
         diffAt := firstDifference(pSector, pFound, SPEC_SECTOR_BYTES)
+        if diffAt <> -1 AND pFound == @foundFat2
+            if firstDifference(pSector, @foundFat1, SPEC_SECTOR_BYTES) == -1
+                utils.noteValue(@"   capture of FAT2's first sector at %u is FAT1's first sector as found: the copy a FAT[1] write makes, accepted", lba)
+                diffAt := -1
         if diffAt <> -1
             utils.noteValues2(@"   capture of sector %u refused: it is not as the suite found it (first differing byte %d), so the case writes nothing and no later case writes the card", lba, diffAt)
             bRestoreFailed := TRUE
@@ -2267,9 +2643,9 @@ PRI clusterCeilingCase(pTitle, vbrLba, clustersPastCeiling, expectedCode, expect
     utils.evaluateSubValue(sd.sectorsPerCluster(), @"sectorsPerCluster(): the planted volume's 1 when mounted, 0 when refused", expectedSecPerClus)
     bRaw := backToRaw()                                 ' a mount that succeeded is unmounted; a refused one left a running worker and no volume
 
-    ' Both sectors were captured (the setup check above returned otherwise). Each is written
-    ' back on its own, so a failed write of one never leaves the other unrestored; the call is
-    ' the left operand, so both always run.
+    ' Both sectors are written back only when every capture was accepted (bRecorded): with one
+    ' refused nothing was written. Each is then written back on its own, so a failed write of one
+    ' never leaves the other unrestored; the call is the left operand, so both run.
     bRestored := bRaw AND bRecorded
     if bRecorded
         bRestored := restoreSector(0, @ceilingMbrSaved) AND bRestored
@@ -2440,7 +2816,7 @@ PRI sectorFilledWith(lba, fillValue) : bFilled | idx
                 bFilled := false
                 quit
 
-PRI spiCeilingFallback() | status, restoreStatus, errCount, hp, expectHz, freqNow, warnNow, scratchLba, vbrLba, bRef, vbrStatus, vbrDiff, wrStatus, rdStatus, patDiff, idx, hsActive, hsErr, slotErr, speedActual, freqAfter, rateBefore, warnBefore, rateRestored, warnRestored
+PRI spiCeilingFallback() | status, restoreStatus, errCount, hp, expectHz, freqNow, warnNow, scratchLba, vbrLba, bRef, vbrStatus, vbrDiff, wrStatus, rdStatus, patDiff, idx, hsActive, hsErr, slotErr, speedActual, freqAfter, rateBefore, warnBefore, rateRestored, warnRestored, rxBefore, rxAfter
 ' The SCK ceiling probe runs only on a card with no data CRC, and when it finds no rate it can
 ' validate it must not leave SCK at one that nothing vouched for. setTestForceSpiCeilingFail()
 ' makes the probe run on this card and reject every rate, so the ladder is exhausted; the mount
@@ -2459,7 +2835,8 @@ PRI spiCeilingFallback() | status, restoreStatus, errCount, hp, expectHz, freqNo
 ' must equal the same sector read BEFORE the mount at the ordinary rate, and a known pattern
 ' written to a scratch sector and read back must come back byte for byte. attemptHighSpeed()
 ' must decline without asking the card (FALSE, ERROR() SUCCESS: a CW_SPI_UNVALIDATED card is not
-' asked and is sent no command) and setSPISpeed(25 MHz) must leave SCK where it is.
+' asked and is sent no command, which getRxCallCount() unchanged across the call shows) and
+' setSPISpeed(25 MHz) must leave SCK where it is.
 '
 ' The ground-truth abort exit, the probe's other way out without a rate, has no hook: it needs
 ' a card that misses the reference read's start token.
@@ -2489,6 +2866,8 @@ PRI spiCeilingFallback() | status, restoreStatus, errCount, hp, expectHz, freqNo
 ' @local warnBefore - cardWarnings() of that mount
 ' @local rateRestored - getSPIFrequency() after the restoring unmount and mount
 ' @local warnRestored - cardWarnings() after them
+' @local rxBefore - getRxCallCount() straight before attemptHighSpeed()
+' @local rxAfter - getRxCallCount() straight after it
 
     utils.startTest(@"An exhausted SPI-ceiling probe leaves SCK at the identification rate and says so in cardWarnings()")
     if NOT bWriteOk
@@ -2536,10 +2915,15 @@ PRI spiCeilingFallback() | status, restoreStatus, errCount, hp, expectHz, freqNo
 
     ' High speed is declined without asking the card, which CW_SPI_UNVALIDATED rules out; the slot
     ' is first left holding a refusal's code so the SUCCESS read afterwards is attemptHighSpeed()'s own.
+    ' getRxCallCount() is read on each side of the call: every command frame, response poll and
+    ' token wait goes through the transfers it counts, so an unchanged count shows no command was
+    ' sent to the card.
     sd.openFileRead(@missingName)
     slotErr := sd.ERROR()
+    rxBefore := sd.getRxCallCount()
     hsActive := sd.attemptHighSpeed()
     hsErr := sd.ERROR()
+    rxAfter := sd.getRxCallCount()
 
     ' A hand-set 25 MHz is held at the fallback rate.
     speedActual := sd.setSPISpeed(25_000_000)
@@ -2553,6 +2937,7 @@ PRI spiCeilingFallback() | status, restoreStatus, errCount, hp, expectHz, freqNo
     utils.noteValues5(@"  forced mount status=%d rejected samples=%u SCK=%u Hz (expected %u) warnings=%b", status, errCount, freqNow, expectHz, warnNow)
     utils.noteValues5(@"  at that rate: boot sector read %d differs at %d; pattern write %d read %d differs at %d;", vbrStatus, vbrDiff, wrStatus, rdStatus, patDiff)
     utils.noteValues4(@"  at that rate: attemptHighSpeed %d ERROR() %d; setSPISpeed(25 MHz) %u -> SCK %u Hz", hsActive, hsErr, speedActual, freqAfter)
+    utils.noteValues3(@"  attemptHighSpeed(): ERROR() before it %d; bus transfers counted before it %u and after it %u", slotErr, rxBefore, rxAfter)
 
     utils.evaluateSubBool(errCount > 0, @"the probe ran and rejected samples", true)
     utils.evaluateSubValue(status, @"mount succeeds", sd.SUCCESS)
@@ -2564,7 +2949,7 @@ PRI spiCeilingFallback() | status, restoreStatus, errCount, hp, expectHz, freqNo
     utils.evaluateSubValue(wrStatus, @"a pattern written to the scratch sector at the fallback rate is accepted", sd.SUCCESS)
     utils.evaluateSubValue(rdStatus, @"and reads back", sd.SUCCESS)
     utils.evaluateSubValue(patDiff, @"byte for byte (first differing byte, -1 = none)", -1)
-    utils.evaluateSubBool(slotErr <> sd.SUCCESS AND NOT hsActive AND hsErr == sd.SUCCESS, @"attemptHighSpeed() returns FALSE with ERROR() SUCCESS: on a CW_SPI_UNVALIDATED card the card is not asked", true)
+    utils.evaluateSubBool(slotErr <> sd.SUCCESS AND NOT hsActive AND hsErr == sd.SUCCESS AND rxAfter == rxBefore, @"attemptHighSpeed() returns FALSE with ERROR() SUCCESS and the bus transfer count unchanged: on a CW_SPI_UNVALIDATED card the card is not asked", true)
     utils.evaluateSubValue(freqAfter, @"setSPISpeed(25 MHz) leaves getSPIFrequency() at the fallback rate", expectHz)
     utils.evaluateSubValue(speedActual, @"and returns that rate", expectHz)
     utils.evaluateSubValue(restoreStatus, @"the next mount, with the hook spent, succeeds", sd.SUCCESS)
@@ -2664,19 +3049,24 @@ PRI workerStoppedElsewhere() | bRunning, status, stopErr
     utils.evaluateSubValue(countFreeLocks(), @"free hardware locks: as many as before any driver ran", locksFreeAtStart)
     utils.showSubTestResults()
 
-PRI unreadableFatCase() | status, fatLba, bRead, bFound, mountStatus
+PRI unreadableFatCase() | status, fatLba, bRead, bFound, mountStatus, spcAfter, bytesAfter
 ' One test, on mount()'s clause that a FAT sector it needs and cannot read fails the mount with
 ' the read's own code. The sector is the one the root cluster's FAT cell lies in, which the mount
 ' reads before it has a volume; the targeted read-failure hook (sticky) makes that one sector
-' fail every attempt, so the read returns E_CRC_ERROR. Nothing is written. A refused mount
-' describes no volume. The hook is disarmed on every path. Entered with no driver running, left
-' with a worker running and no volume.
+' fail every attempt, so the read returns E_CRC_ERROR. A refused mount describes no volume: the
+' geometry getters are read straight after the mount, before anything ends the session. The
+' hook is disarmed on every path. Nothing is written unless the mount was wrongly accepted: its
+' unmount then writes FAT[1] on a card that may be written, and on one that may not the worker
+' is stopped instead. Entered with no driver running; left with a worker running and no volume,
+' or, after a wrongly accepted mount on a card that may not be written, with no worker running.
 '
 ' @local status - Most recent driver return
 ' @local fatLba - The sector holding the root cluster's FAT cell
 ' @local bRead - The boot sector was read
 ' @local bFound - The sector was located
 ' @local mountStatus - mount()'s return with the hook armed
+' @local spcAfter - sectorsPerCluster() straight after that mount; -1 when no mount was made
+' @local bytesAfter - clusterBytes() straight after that mount; -1 when no mount was made
 
     utils.startTest(@"A FAT sector that cannot be read fails the mount with the read's own code and describes no volume")
     utils.setCheckCountPerTest(3)
@@ -2693,10 +3083,14 @@ PRI unreadableFatCase() | status, fatLba, bRead, bFound, mountStatus
             bFound := TRUE
     utils.evaluateSubBool(bFound, @"the sector holding the root cluster's FAT cell was located (precondition)", true)
     mountStatus := -1
+    spcAfter := -1
+    bytesAfter := -1
     if bFound
         sd.clearTestErrors()
         sd.setTestFailSector(fatLba, sd.TF_READ | sd.TF_STICKY)
         mountStatus := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        spcAfter := sd.sectorsPerCluster()
+        bytesAfter := sd.clusterBytes()
         sd.setTestFailSector(-1, sd.TF_OFF)
         sd.clearTestErrors()
         ' A mount that was wrongly accepted over the failed read latched that failure, and its
@@ -2706,9 +3100,9 @@ PRI unreadableFatCase() | status, fatLba, bRead, bFound, mountStatus
             utils.note(@"   the mount was accepted over a failed FAT read on a card that is not written: the worker is stopped without an unmount, so nothing is written")
             cogstop(utils.COG_WORKER)
             sd.stop()
-    utils.noteValues2(@"   the FAT sector at %u made unreadable: mount() %d", fatLba, mountStatus)
+    utils.noteValues4(@"   the FAT sector at %u made unreadable: mount() %d; then sectorsPerCluster() %d, clusterBytes() %d", fatLba, mountStatus, spcAfter, bytesAfter)
     utils.evaluateSubValue(mountStatus, @"mount() returns the failed read's own code", sd.E_CRC_ERROR)
-    utils.evaluateSubBool(sd.sectorsPerCluster() == 0 AND sd.clusterBytes() == 0, @"sectorsPerCluster() and clusterBytes() read 0: the refused mount described no volume", true)
+    utils.evaluateSubBool(spcAfter == 0 AND bytesAfter == 0, @"sectorsPerCluster() and clusterBytes() read 0 straight after the mount: the refused mount described no volume", true)
     utils.showSubTestResults()
     sd.unmount()
 
@@ -2788,14 +3182,17 @@ PRI rootClusterRefusalCases(vbrLba) | reserved, fatSectors, clusterSectors, tota
         utils.skipTestForPremise(@"VBR root cluster whose FAT cell holds the bad-cluster mark rejects with E_NOT_FAT32", utils.NEEDS_VOLUME, @"first_free_cluster", freeClstr, @"no free cluster in the FAT sectors searched")
         utils.skipTestForPremise(@"A mount refused after the geometry was read leaves no volume described", utils.NEEDS_VOLUME, @"first_free_cluster", freeClstr, @"no free cluster in the FAT sectors searched")
 
-PRI rootCellCase(pTitle, vbrLba, cluster, cellValue, expectedCode) | status, bCaptured, bPlanted, bRaw, bRestored, reserved, fatSectors, fat1Lba, fat2Lba, orig1, orig2
+PRI rootCellCase(pTitle, vbrLba, cluster, cellValue, expectedCode) | status, bCaptured, bPlanted, bRaw, bRestored, reserved, fatSectors, fat1Lba, fat2Lba, orig1, orig2, bRec1, bRec2
 ' One root-cluster case that changes a FAT cell as well as the BPB: the root cluster is set to
 ' cluster and that cluster's cell in both FATs to cellValue (its top four bits kept), the volume
 ' is mounted, and the boot sector and both cells are put back. Four checks: the plant landed (the
 ' boot sector's root cluster and both cells read back), the mount's code, what volume the
-' driver then describes, and the restore read back. The sectors that hold the cell and the boot
-' sector are printed as restore records before they are changed. Not run on a card that is not
-' written.
+' driver then describes, and the restore read back. The boot sector and the sectors that hold the
+' cell are recorded before they are changed (recordCapture()): a sector the suite found at its
+' start (the boot sector, and a FAT's first sector when the cell lies in it) is checked against
+' that record and prints none of its own, and any other is printed as a restore record. When a
+' capture is refused or a read fails nothing is written, and each record this case printed is
+' closed with its RESTORED line. Not run on a card that is not written.
 '
 ' @param pTitle - Test title
 ' @param vbrLba - The VBR's LBA
@@ -2813,6 +3210,8 @@ PRI rootCellCase(pTitle, vbrLba, cluster, cellValue, expectedCode) | status, bCa
 ' @local fat2Lba - First sector of FAT2
 ' @local orig1 - The cell in FAT1 as found
 ' @local orig2 - The cell in FAT2 as found
+' @local bRec1 - The FAT1 sector holding the cell was read and its capture accepted
+' @local bRec2 - The FAT2 sector holding the cell was read and its capture accepted
 
     utils.startTest(pTitle)
     if NOT bWriteOk
@@ -2831,12 +3230,20 @@ PRI rootCellCase(pTitle, vbrLba, cluster, cellValue, expectedCode) | status, bCa
         orig1, status := readFatCell(fat1Lba, cluster)
     if status == sd.SUCCESS
         orig2, status := readFatCell(fat2Lba, cluster)
+    bRec1 := FALSE
+    bRec2 := FALSE
     if status == sd.SUCCESS
-        ' Each record's call is the left operand, so all three run; a record that is refused or
-        ' whose read fails leaves the case writing nothing.
+        ' All three records are taken; a record that is refused or whose read fails leaves the
+        ' case writing nothing, and closes the records the others printed.
         bCaptured := recordCapture(vbrLba, @saveBuffer)
-        bCaptured := recordSector(fat1Lba + cluster / FAT_CELLS_PER_SECTOR) AND bCaptured
-        bCaptured := recordSector(fat2Lba + cluster / FAT_CELLS_PER_SECTOR) AND bCaptured
+        bRec1 := recordSector(fat1Lba + cluster / FAT_CELLS_PER_SECTOR)
+        bRec2 := recordSector(fat2Lba + cluster / FAT_CELLS_PER_SECTOR)
+        bCaptured := bCaptured AND bRec1 AND bRec2
+        ifnot bCaptured
+            if bRec1
+                printCaseRestored(fat1Lba + cluster / FAT_CELLS_PER_SECTOR)
+            if bRec2
+                printCaseRestored(fat2Lba + cluster / FAT_CELLS_PER_SECTOR)
     if bCaptured
         bPlanted := writeFatCell(fat1Lba, cluster, (orig1 & FAT_CELL_TOP_BITS) | cellValue)
         bPlanted := writeFatCell(fat2Lba, cluster, (orig2 & FAT_CELL_TOP_BITS) | cellValue) AND bPlanted
@@ -3128,23 +3535,41 @@ PRI restoreRelocatedRoot() | bOk
         bRestoreFailed := TRUE
     utils.requireSetup(bOk, @"CLEANUP: the boot sector, its backup, the FAT cells of cluster 2 and the moved-to cluster, and the root's first sector restored after the root-move case")
 
-PRI recordRelocatedSectors() : bOk
+PRI recordRelocatedSectors() : bOk | bData, bNew1, bNew2
 ' Record every sector the root move changes, as it is now (recordCapture()): the boot sector and
 ' its backup (held in saveBuffer and bkSaveBuffer), the old root's first sector (held in
 ' rootSaveBuffer), and the sector of each FAT that holds the cell of cluster 2 and the cell of the
-' moved-to cluster. The moved-to cluster's own contents were free data and are not recorded. Each
-' record's call is the left operand, so every one runs.
+' moved-to cluster. The moved-to cluster's own contents were free data and are not recorded.
+'
+' The sectors the suite found at its start come first: the boot sector, its backup and the
+' sector of each FAT holding cluster 2's cell, which is that FAT's first sector. Their captures
+' print nothing, so one that is refused leaves no record printed. Only when all of them are
+' accepted are the others recorded, and when one of those cannot be read nothing is written: each
+' record already printed is closed with its RESTORED line.
 '
 ' @returns bOk - TRUE when every sector was read and its capture accepted, so the move may be made
+' @local bData - The old root's first sector was recorded
+' @local bNew1 - FAT1's sector holding the moved-to cluster's cell was read and recorded
+' @local bNew2 - FAT2's sector holding it was read and recorded
 
     bOk := recordCapture(relocVbrLba, @saveBuffer)
     if relocBkLba <> 0
         bOk := recordCapture(relocBkLba, @bkSaveBuffer) AND bOk
-    bOk := recordCapture(relocDataLba, @rootSaveBuffer) AND bOk
     bOk := recordSector(relocFat1Lba + SPEC_FIRST_CLUSTER / FAT_CELLS_PER_SECTOR) AND bOk
     bOk := recordSector(relocFat2Lba + SPEC_FIRST_CLUSTER / FAT_CELLS_PER_SECTOR) AND bOk
-    bOk := recordSector(relocFat1Lba + relocNewRoot / FAT_CELLS_PER_SECTOR) AND bOk
-    bOk := recordSector(relocFat2Lba + relocNewRoot / FAT_CELLS_PER_SECTOR) AND bOk
+    ifnot bOk
+        return
+    bData := recordCapture(relocDataLba, @rootSaveBuffer)
+    bNew1 := recordSector(relocFat1Lba + relocNewRoot / FAT_CELLS_PER_SECTOR)
+    bNew2 := recordSector(relocFat2Lba + relocNewRoot / FAT_CELLS_PER_SECTOR)
+    bOk := bData AND bNew1 AND bNew2
+    ifnot bOk
+        if bData
+            printCaseRestored(relocDataLba)
+        if bNew1
+            printCaseRestored(relocFat1Lba + relocNewRoot / FAT_CELLS_PER_SECTOR)
+        if bNew2
+            printCaseRestored(relocFat2Lba + relocNewRoot / FAT_CELLS_PER_SECTOR)
 
 PRI rootLabelRaw(rootClus, pDest) : bFound | clusterNo, sectorIdx, idx, hops, maxHops, pEntry, attr, status, nextCell
 ' Find the volume label in a root directory the way the specification defines it, reading the
@@ -3948,7 +4373,9 @@ PRI refusedMountSessionCases() | bCaptured, status
 '   - unmount() ends the no-volume session and returns SUCCESS, and the worker keeps running;
 '   - stop() returns SUCCESS (there is no volume to unmount), halts the worker, and returns both
 '     hardware locks.
-' The partition type of sector 0 is planted and put back in each, with a restore record.
+' The partition type of sector 0 is planted and put back in each; the capture of sector 0 is
+' checked against the record the suite took of it at its start and prints none of its own
+' (recordCapture()).
 ' Entered in RAW mode; left in RAW mode. Not run on a card that is not written.
 '
 ' @local bCaptured - Sector 0 as found was read

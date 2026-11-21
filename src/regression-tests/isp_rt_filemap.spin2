@@ -77,14 +77,20 @@
 '' streamer mode, say) is still invisible; only a reader outside the driver (the host reading an
 '' image of the card) can see it.
 ''
-'' A READING CHANGES THE DRIVER'S DATA BUFFER. The driver's single-block raw read drops the tag
-'' of its data buffer (sec_in_buf) and loads that buffer with the sector it reads, so the next
-'' driver read of any data sector goes to the card. An oracle reading made between two driver
-'' calls therefore ends any staleness the data buffer held: a test that judges a driver read made
-'' after an oracle reading cannot see a stale-buffer defect left by the call before it. A test of
-'' a stale buffer makes the driver read first and reads with the oracle after. (The multi-block
-'' read leaves the tag alone, but on a mounted volume its failure is recorded against the volume,
-'' so the oracle does not read through it except in cardCheck().)
+'' A READING CHANGES THE DRIVER'S DATA BUFFER. The driver's single-block raw read clears the tag
+'' of its data buffer (sec_in_buf), reads the sector from the card into that buffer and, when the
+'' read succeeds, tags the buffer with that sector (a failed read leaves it untagged). Whatever the
+'' buffer held before is gone: a later driver read of that same sector through the data buffer is
+'' served from it, now holding the card's bytes, and a read of any other data sector goes to the
+'' card. An oracle reading made between two driver calls therefore ends any staleness the data
+'' buffer held: a test that judges a driver read made after an oracle reading cannot see a
+'' stale-buffer defect left by the call before it. A test of a stale buffer makes the driver read
+'' first and reads with the oracle after. A test that needs the driver's next read of a sector to
+'' reach the card (to meet an armed read fault, or to be counted as a command) does not read that
+'' sector with the oracle in between. (The multi-block read leaves the tag alone. The oracle reads
+'' through it only in cardCheck(), because it replaces the driver's record of the last multi-block
+'' read and can turn CMD23 off for the session, both of which suites judge; a failure of either
+'' read path is recorded against a mounted volume alike.)
 ''
 '' THE ORACLE READS THE CARD, NOT THE DRIVER'S BUFFERS. Data a write handle holds, a directory
 '' entry not yet published, and the FSInfo count are on the card only once the driver has
@@ -132,7 +138,8 @@
 ''
 '' STORAGE. Geometry, the four sector buffers and their guard zones, the FAT[1] save and its
 '' sector buffer, the scan state, the long name, the volume-mark records of the snapshot methods
-'' and the CID the write gate reads are VAR: each declaration owns its own (about 3.8 KB of hub).
+'' and the CID the write gate reads are VAR: each declaration owns its own (4,508 bytes of hub,
+'' about 4.4 KB).
 '' The DAT holds only read-only tables and text. Every other buffer a method needs is the caller's.
 ''
 '' KNOWN ANSWERS. selfCheck() runs every method that reads, compares or plants a sector, and the
@@ -180,7 +187,7 @@ CON { statuses }
   ORC_BAD_GEOMETRY     = -302                           ' the MBR or boot record failed a check; volumeFault() names it
   ORC_BAD_FSINFO       = -303                           ' the FSInfo sector's signatures are wrong, or the volume names none
   ORC_NO_DOTS          = -304                           ' a directory's first two slots are not a "." and a ".." directory entry
-  ORC_BAD_DOTS         = -305                           ' "." does not name the directory itself, ".." names neither 0 nor another directory's data cluster, or a dot entry's size is not 0
+  ORC_BAD_DOTS         = -305                           ' "." does not name the directory itself, ".." names neither 0 nor a data cluster other than the root's and the directory's own, or a dot entry's size is not 0
   ORC_SNAP_NOT_READY   = -306                           ' a snapshot table is empty, not read again since its last snapAdd(), or its last recheck failed
   ORC_SNAP_NOT_HELD    = -307                           ' snapChanged(): the sector is not in the table
   ORC_WRITE_REFUSED    = -308                           ' a write to the card the card gate refuses, or could not be asked about (its CID unread, or no register tier in the build): nothing written
@@ -283,13 +290,13 @@ CON { kinds, faults, flags }
   ' trips each counted (selfCheckRan() reports what a run made). An expectation that stops being
   ' made, or a loop that runs short, reports no failure of its own; the count does. Re-count them
   ' with any change to a check method. selfCheck(), by method: ckHarness 2, ckGeometry 8, ckFat 27, ckChain 29,
-  ' ckData 34 (a loop of 11), ckPattern 24, ckScan 10, ckLookup 25, ckLfn 14, ckEntry 20, ckFree 15, ckZero 8,
-  ' ckLegacy 8, ckSnapshot 89, ckWrite 21, ckLfnFaults 12 (loops of 7 and 4), ckLongNames 12, ckDots 9 (a loop
-  ' of 8), ckFsInfo 9 (a loop of 5, two trips making a second), ckCard 49 (loops of 3, 9 and 20),
+  ' ckData 35 (a loop of 11), ckPattern 24, ckScan 10, ckLookup 25, ckLfn 14, ckEntry 20, ckFree 15, ckZero 8,
+  ' ckLegacy 8, ckSnapshot 95, ckWrite 22, ckLfnFaults 12 (loops of 7 and 4), ckLongNames 12, ckDots 9 (a loop
+  ' of 8), ckFsInfo 9 (a loop of 5, two trips making a second), ckCard 50 (loops of 3, 9 and 20),
   ' ckGeometryRefusals 60 (a loop of 24 making two), ckAltVolume 16, ckSaveRestore 62 (loops of 24 and 4).
-  ' selfCheckLarge(): ckHarness 2 and ckLarge 7.
-  SELF_CHECK_EXPECTATIONS = 563
-  SELF_CHECK_LARGE_EXPECTATIONS = 9
+  ' selfCheckLarge(): ckHarness 2 and ckLarge 8.
+  SELF_CHECK_EXPECTATIONS = 572
+  SELF_CHECK_LARGE_EXPECTATIONS = 10
 
   ' Snapshot table: LONG [0] capacity, [1] rows held, [2] state, then per row: sector, CRC before, CRC after
   SNAP_HEADER_LONGS    = 3
@@ -487,12 +494,13 @@ CON { internal }
   SYN_NO_FAIL          = -1                             ' synthFailSector when no read fails
 
   ' synthFatTouch bits: how a self-check alters the synthetic FATs
-  FT_CLEAN_FLIPPED     = %00_0001                       ' FAT[1]'s clean-shutdown bit flipped in both FATs
-  FT_CELL50            = %00_0010                       ' FAT1 cell 50 set to 1
-  FT_CROSS_MISMATCH    = %00_0100                       ' FAT2's cell 130, in its second sector, differs from FAT1's
-  FT_ALT_MISMATCH      = %00_1000                       ' the SV_ALT volume's FAT2 cell 12 differs from FAT1's
-  FT_FAT2_COPY         = %01_0000                       ' FAT2's first sector is a copy of FAT1's: its cells 17 and 100 do not differ
-  FT_FAT2_MARK         = %10_0000                       ' FAT2's FAT[1] differs from FAT1's
+  FT_CLEAN_FLIPPED     = %000_0001                      ' FAT[1]'s clean-shutdown bit flipped in both FATs
+  FT_CELL50            = %000_0010                      ' FAT1 cell 50 set to 1
+  FT_CROSS_MISMATCH    = %000_0100                      ' FAT2's cell 130, in its second sector, differs from FAT1's
+  FT_ALT_MISMATCH      = %000_1000                      ' the SV_ALT volume's FAT2 cell 12 differs from FAT1's
+  FT_FAT2_COPY         = %001_0000                      ' FAT2's first sector is a copy of FAT1's: its cells 17 and 100 do not differ
+  FT_FAT2_MARK         = %010_0000                      ' FAT2's FAT[1] differs from FAT1's
+  FT_CELL129           = %100_0000                      ' FAT1 cell 129, cell 1 of its second sector, set to 1
 
   ' The large synthetic volume selfCheckLarge() reads: one file of 65,536 contiguous 64 KB
   ' clusters, 3 .. 65,538, exactly 4 GiB
@@ -582,18 +590,14 @@ CON { internal }
 #endif
 
 ' The write gate reads the card's CID through readCIDRaw(), which is in the driver's register tier:
-' REGISTERS itself, or ALL, SPEED or SD_TEST_HS_ALWAYS, each of which carries it. The suite that
-' declares this object names the tier; a build that names none of them has no readCIDRaw(), and
-' every write to the card is then refused. A plain #define is private to this file.
+' REGISTERS itself, or ALL or SD_TEST_HS_ALWAYS, each of which carries it (SPEED does not: the
+' driver refuses to build SPEED without REGISTERS). The suite that declares this object names the
+' tier; a build that names none of them has no readCIDRaw(), and every write to the card is then
+' refused. A plain #define is private to this file.
 #ifdef SD_INCLUDE_REGISTERS
 #define ORC_GATE_CID
 #endif
 #ifdef SD_INCLUDE_ALL
-#ifndef ORC_GATE_CID
-#define ORC_GATE_CID
-#endif
-#endif
-#ifdef SD_INCLUDE_SPEED
 #ifndef ORC_GATE_CID
 #define ORC_GATE_CID
 #endif
@@ -1470,11 +1474,11 @@ PUB verifyFilePattern(firstClus, fileOffset, nBytes, salt) : badOffset, status |
 '' (patternByte()) it was written with.
 ''
 '' @param firstClus - The file's first cluster
-'' @param fileOffset - Where the stretch starts; unsigned
+'' @param fileOffset - Where the stretch starts; unsigned, below $FFFF_FFFF
 '' @param nBytes - How many bytes; unsigned, 1 or more; the stretch's last byte must lie below $FFFF_FFFF, the last offset a file can hold being $FFFF_FFFE
 '' @param salt - The salt it was written with
-'' @returns badOffset - -1 when every byte matches; else the file offset of the first byte that does not (fileOffset itself for an empty stretch); DIFF_UNKNOWN unless status is SUCCESS (never -1)
-'' @returns status - SUCCESS when the whole stretch was read; E_INVALID_PARAM for a stretch that reaches offset $FFFF_FFFF, where -1 would be both an offset and "every byte matches"; else as readFileBytes()
+'' @returns badOffset - -1 when every byte matches; else the file offset of the first byte that does not (fileOffset itself for an empty stretch, which is never -1); DIFF_UNKNOWN unless status is SUCCESS (never -1)
+'' @returns status - SUCCESS when the whole stretch was read; E_INVALID_PARAM for a stretch that starts at or reaches offset $FFFF_FFFF, an empty one included, where -1 would be both an offset and "every byte matches"; else as readFileBytes()
 '' @local clus - The cluster being read
 '' @local inClus - Byte offset within it
 '' @local sector - The sector being read
@@ -1492,6 +1496,8 @@ PUB verifyFilePattern(firstClus, fileOffset, nBytes, salt) : badOffset, status |
     status := beginCall()
     if status <> sd.SUCCESS
         return
+    if fileOffset == $FFFF_FFFF                             ' even an empty stretch there would answer -1, "every byte matches"
+        return DIFF_UNKNOWN, sd.E_INVALID_PARAM
     if nBytes == 0
         return fileOffset, sd.SUCCESS
     if nBytes +> $FFFF_FFFF - fileOffset                    ' the stretch's last byte, fileOffset + nBytes - 1, would be $FFFF_FFFF or wrap
@@ -1693,7 +1699,9 @@ PUB dirLfnStatus() : lfnState
 '' live file, directory or dot entry before the end marker can have a long name (LFN_VALID or a
 '' fault of the set). A set that no such entry ends is LFN_DANGLING, reported on the slot that ends
 '' it: a deleted slot (a short entry deleted with its pieces left live), a volume label, the first
-'' piece of another set, or the end marker. Every other slot reads LFN_NONE.
+'' piece of another set, or the end marker. A set in a directory's last slots, with no slot after
+'' it (a chain whose every slot is used, so no end marker follows), has no slot to carry
+'' LFN_DANGLING and is not reported. Every other slot reads LFN_NONE.
 ''
 '' @returns lfnState - LFN_NONE, LFN_VALID or the LFN_* fault
 
@@ -2709,8 +2717,11 @@ PUB cardCheck() : failMask | status, cell, idx
 '' byte for byte with the single-block read every other reading uses: CARD_TRANSPORT when they
 '' differ, or when the multi-block read fails where the single-block one succeeded. A sector the
 '' single-block read cannot read is left to the record checks. This is the one check of the
-'' transport the oracle can make (WHAT ITS READINGS CANNOT PROVE, in the header); it costs about
-'' six raw reads more, and replaces the driver's record of the last multi-block read. On a
+'' transport the oracle can make (WHAT ITS READINGS CANNOT PROVE, in the header); it costs up to
+'' twelve raw reads more (each record sector once through each path), and replaces the driver's
+'' record of the last multi-block read. On the driver's CMD23 path a multi-block read can also turn
+'' CMD23 off for the session (readSectorsRaw() says when; getCmd23Supported() then reads FALSE), so
+'' a suite that judges CMD23 judges it before it runs cardCheck(), or says that it ran it first. On a
 '' mounted volume the driver records a failed multi-block read against the volume, as it does any
 '' failed one: a card that fails here is one a suite stops on (CARD_TRANSPORT).
 ''
@@ -2735,7 +2746,7 @@ PUB cardCheck() : failMask | status, cell, idx
 '' @local cell - FAT[0]
 '' @local idx - Long of the boot records, then of the FATs' first sectors
 ''
-'' Reloads the geometry. Cost: about fourteen raw reads plus the root's sectors.
+'' Reloads the geometry. Cost: about twenty raw reads plus the root's sectors.
 
     failMask := 0
     cardFound := 0
@@ -3708,7 +3719,8 @@ PRI trackSlot(pEntry) | kind, ordinal
 ' Update the end-marker flag and the long-name state for the slot just served. A set still open
 ' when a slot that is no piece and no file or directory entry arrives (a deleted slot, a volume
 ' label, the end marker), or when another set's first piece arrives, is reported LFN_DANGLING on
-' that slot: its pieces name nothing.
+' that slot: its pieces name nothing. A set still open when the directory's chain ends, with no
+' slot after it, is not reported: the scan serves no further slot to carry it.
 '
 ' @param pEntry - The slot
 ' @local kind - Its KIND_*
@@ -4167,7 +4179,7 @@ PRI synthFat(pBuf, bSecond) | idx
 PRI synthFatSecond(pBuf, bSecond)
 ' The synthetic FAT's second sector (cells 128 to 255): the middle of the chain 120 -> 130 -> 125,
 ' cell 130 linking back to 125 in the first sector. The other cells are free. With FT_CROSS_MISMATCH
-' FAT2's cell 130 links to 131 instead.
+' FAT2's cell 130 links to 131 instead; with FT_CELL129 FAT1's cell 129 is 1.
 '
 ' @param pBuf - The sector
 ' @param bSecond - TRUE for FAT2
@@ -4175,6 +4187,8 @@ PRI synthFatSecond(pBuf, bSecond)
     LONG[pBuf][SYN_CROSS_MID - CELLS_PER_SECTOR] := SYN_CROSS_LAST
     if bSecond and (synthFatTouch & FT_CROSS_MISMATCH)
         LONG[pBuf][SYN_CROSS_MID - CELLS_PER_SECTOR] := SYN_CROSS_MID + 1
+    if not bSecond and (synthFatTouch & FT_CELL129)
+        LONG[pBuf][129 - CELLS_PER_SECTOR] := 1
 
 PRI synthAlpha(clusIdx, secIdx, pBuf) | base, idx
 ' A sector of ALPHA.BIN: the position pattern (salt SYN_SALT) below its size, zero after it;
@@ -4709,6 +4723,8 @@ PRI ckData(pWork) | sector, status, got, bad, idx
     bad, status := verifyFilePattern(3, $FFFF_FFFF, 1, SYN_SALT)
     sector, got := verifyFilePattern(3, $FFFF_FFF0, 16, SYN_SALT)     ' bytes $FFFF_FFF0 .. $FFFF_FFFF
     expect(status == sd.E_INVALID_PARAM and bad == DIFF_UNKNOWN and got == sd.E_INVALID_PARAM and sector == DIFF_UNKNOWN, SC_DATA)
+    bad, status := verifyFilePattern(3, $FFFF_FFFF, 0, SYN_SALT)       ' an empty stretch there: its answer, the offset itself, would be -1
+    expect(status == sd.E_INVALID_PARAM and bad == DIFF_UNKNOWN, SC_DATA)
     ' One inverted byte at each edge: the file's first byte, each sector's and cluster's first
     ' and last, the mutation in the middle, the file's last byte; each must be named exactly
     repeat idx from 0 to 10
@@ -5119,7 +5135,7 @@ PRI ckCard() | variant, bitIdx
 ' disagreeing record; a difference between the FATs' first sectors is a finding in cardFindings()
 ' and never a bit of the mask, alongside the bit of a record that lies in that sector; the two
 ' read paths disagreeing in bytes or in success. Then the names cardCheckName() gives every
-' CARD_* bit and selfCheckName() every group bit.
+' CARD_* bit, and masks of several bits, and selfCheckName() every group bit.
 '
 ' @local variant - SV_*
 ' @local bitIdx - A bit of a mask
@@ -5166,6 +5182,9 @@ PRI ckCard() | variant, bitIdx
     expect(ckCardIs(CARD_BACKUP_BOOT, 0), SC_CARD)
     synthFailSector := SYN_NO_FAIL
     expect(strcomp(cardCheckName(CARD_FAT_SECTOR0), @txtCardFatSector0) and strcomp(cardCheckName(0), @txtCkNone), SC_CARD)
+    ' A mask of several bits is named by its first in cardCheckName()'s order: CARD_VOLUME, then
+    ' CARD_TRANSPORT ahead of every lower bit, then the rest from the lowest bit up
+    expect(cardCheckName(CARD_TRANSPORT | CARD_BACKUP_BOOT) == @txtCardTransport and cardCheckName(CARD_VOLUME | CARD_TRANSPORT) == @txtCardVolume and cardCheckName(CARD_ROOT_SCAN | CARD_FSINFO) == @txtCardFsInfo, SC_CARD)
     ' The names the report getters give, one bit at a time, against a second listing of them
     repeat bitIdx from 0 to CARD_LAST_BIT
         expect(cardCheckName(1 << bitIdx) == lookupz(bitIdx : @txtCardVolume, @txtCardBackup, @txtCardFsInfo, @txtCardFat0, @txtCardRootChain, @txtCardRootScan, @txtCardNoBackup, @txtCardFatSector0, @txtCardTransport), SC_CARD)
@@ -5201,19 +5220,24 @@ PRI ckLegacy() | sector, status
     expect(status == sd.E_CRC_ERROR and sector == -1, SC_LEGACY)
     synthUse(SV_NONE, SYN_NO_FAIL)
 
-PRI ckSnapshot(pWork) | pSnap, pBefore, pAllow, pMark, status, nChanged, nBad, first, diffOfs, nAllow, changed, excStatus
+PRI ckSnapshot(pWork) | pSnap, pBefore, pAllow, pMark, status, nChanged, nBad, first, diffOfs, nAllow, changed, excStatus, idx, pTab, sector
 ' The snapshot table, its states, sectorSameExcept(), readEntry(), addVolumeMarkSectors() and
 ' the FAT-mark pair: synthetic data bytes are changed between the readings, and exactly their
 ' sectors must show it, in table order, against allow lists that match anywhere in the list.
 ' Then the allowance a MARK_ENTRY grants: FAT[1] alone, per FAT; and the cells snapExcuseCells()
 ' excuses, proved by the oracle against a before-copy that is the table's first reading, for one
-' verdict, with nothing else of the sector let change.
+' verdict, with nothing else of the sector let change: in a FAT's first sector and in the sector
+' after it, in each FAT, with FAT[0] and FAT[1] never excused; and its refusals when every excuse
+' row is held and for a table a snapAdd() failed on.
 '
-' @param pWork - Scratch: 512 bytes of before-copy, the table, the allow list, then 512 bytes of FAT before-copy
+' @param pWork - Scratch: 512 bytes of before-copy, the table, the allow list, then 512 bytes of FAT before-copy, then the tables that hold every excuse row (240 bytes)
 ' @local pSnap - The table, 8 rows
-' @local pBefore - The before-copy of sector 30
+' @local pBefore - The before-copy of sector 30, later of FAT1's second sector
 ' @local pAllow - The allow list, 8 entries; its last four also serve as the excused cell lists
-' @local pMark - The before-copy of FAT1's first sector
+' @local pMark - The before-copy of FAT1's first sector, later of FAT2's second sector
+' @local idx - One of the tables that hold every excuse row
+' @local pTab - That table
+' @local sector - A FAT sector of it
 ' @local status - A status
 ' @local nChanged - Sectors changed
 ' @local nBad - Unexpected changes
@@ -5460,7 +5484,7 @@ PRI ckSnapshot(pWork) | pSnap, pBefore, pAllow, pMark, status, nChanged, nBad, f
     status, nBad, first := snapUnexpected(pSnap, pAllow, 2)
     expect(excStatus == sd.SUCCESS and status == sd.SUCCESS and nBad == 1 and first == SYN_FAT1, SC_SNAPSHOT)
     synthFatTouch := FT_CLEAN_FLIPPED
-    excStatus := snapExcuseCells(pSnap, SYN_FAT1, pMark, pAllow + 24, 2)                     ' FAT[1] and FAT[0] are no data cluster's cells: naming them excuses nothing
+    excStatus := snapExcuseCells(pSnap, SYN_FAT1, pMark, pAllow + 24, 2)                     ' FAT[1] and FAT[0] are no data cluster's cells: naming them excuses nothing (FAT[1] here, FAT[0] below)
     snapRecheck(pSnap)
     status, nBad, first := snapUnexpected(pSnap, pAllow, 0)
     expect(excStatus == sd.SUCCESS and status == sd.SUCCESS and nBad == 1 and first == SYN_FAT1, SC_SNAPSHOT)
@@ -5486,12 +5510,84 @@ PRI ckSnapshot(pWork) | pSnap, pBefore, pAllow, pMark, status, nChanged, nBad, f
     expect(status == sd.SUCCESS and nBad == 1 and first == SYN_FAT1, SC_SNAPSHOT)
     synthFatTouch := 0
 
+    ' FAT[0] named and changed: it is the FAT's own cell, not a data cluster's, so the sector is
+    ' unexpected though FAT[1] would pass by its mark
+    snapInit(pSnap, 8)
+    status := snapAdd(pSnap, SYN_FAT1, 1)
+    if status == sd.SUCCESS
+        status := fatMarkSectorRead(0, pMark)
+    excStatus := snapExcuseCells(pSnap, SYN_FAT1, pMark, pAllow + 24, 2)                     ' cells 1 and 0
+    synthVariant := SV_FAT0                                 ' FAT1's cell 0 differs
+    nChanged, changed := snapRecheck(pSnap)
+    synthVariant := SV_NONE
+    first := status
+    status, nBad, diffOfs := snapUnexpected(pSnap, pAllow, 2)
+    expect(first == sd.SUCCESS and excStatus == sd.SUCCESS and changed == sd.SUCCESS and nChanged == 1 and status == sd.SUCCESS and nBad == 1 and diffOfs == SYN_FAT1, SC_SNAPSHOT)
+
+    ' Cells excused in a FAT sector after the first, in each FAT: that sector's first cell is
+    ' cluster 128's, so its cell 1 is cluster 129, a data cluster and no FAT[1]. The excused cell
+    ' may change; a neighbour, cell 1 included, may not, and no MARK_ENTRY allows it
+    snapInit(pSnap, 8)
+    status := snapAdd(pSnap, SYN_FAT1 + 1, 1)
+    if status == sd.SUCCESS
+        status := snapAdd(pSnap, SYN_FAT2 + 1, 1)
+    if status == sd.SUCCESS
+        status := readSec(SYN_FAT1 + 1, pBefore)
+    if status == sd.SUCCESS
+        status := readSec(SYN_FAT2 + 1, pMark)
+    LONG[pAllow][4] := 129
+    LONG[pAllow][5] := SYN_CROSS_MID
+    LONG[pAllow][6] := SYN_CROSS_MID + 1
+    excStatus := snapExcuseCells(pSnap, SYN_FAT1 + 1, pBefore, pAllow + 16, 1)               ' cluster 129, cell 1 of FAT1's second sector
+    if excStatus == sd.SUCCESS
+        excStatus := snapExcuseCells(pSnap, SYN_FAT2 + 1, pMark, pAllow + 20, 1)             ' cluster 130, in FAT2's second sector
+    synthFatTouch := FT_CELL129 | FT_CROSS_MISMATCH         ' FAT1's cell 129 and FAT2's cell 130 change
+    nChanged, changed := snapRecheck(pSnap)
+    first := status
+    status, nBad, diffOfs := snapUnexpected(pSnap, pAllow, 0)
+    expect(first == sd.SUCCESS and excStatus == sd.SUCCESS and changed == sd.SUCCESS and nChanged == 2 and status == sd.SUCCESS and nBad == 0 and diffOfs == -1, SC_SNAPSHOT)
+    excStatus := snapExcuseCells(pSnap, SYN_FAT1 + 1, pBefore, pAllow + 20, 1)               ' cluster 130: the changed cell 1 is not excused
+    if excStatus == sd.SUCCESS
+        excStatus := snapExcuseCells(pSnap, SYN_FAT2 + 1, pMark, pAllow + 24, 1)             ' cluster 131: not the cell that changed
+    snapRecheck(pSnap)
+    status, nBad, first := snapUnexpected(pSnap, pAllow, 2)
+    expect(excStatus == sd.SUCCESS and status == sd.SUCCESS and nBad == 2 and first == SYN_FAT1 + 1, SC_SNAPSHOT)
+    synthFatTouch := 0
+
+    ' Every excuse row held, by tables of the four FAT sectors each: one more sector is refused, a
+    ' sector that has its row still takes cells, and a table made new frees its rows
+    excuseRelease(0)                                        ' no row held before the check stands in the count
+    excStatus := sd.SUCCESS
+    repeat idx from 0 to SNAP_EXCUSE_ROWS / (2 * SYN_FAT_SECTORS) - 1
+        pTab := pWork + 3 * SECTOR_BYTES + idx * (SNAP_HEADER_LONGS + SNAP_ENTRY_LONGS * 2 * SYN_FAT_SECTORS) * 4
+        snapInit(pTab, 2 * SYN_FAT_SECTORS)
+        if excStatus == sd.SUCCESS
+            excStatus := snapAdd(pTab, SYN_FAT1, 2 * SYN_FAT_SECTORS)
+        repeat sector from SYN_FAT1 to SYN_FAT2 + SYN_FAT_SECTORS - 1
+            if excStatus == sd.SUCCESS
+                excStatus := snapExcuseCells(pTab, sector, pMark, pAllow + 16, 0)
+    snapInit(pSnap, 8)
+    status := snapAdd(pSnap, SYN_FAT1, 1)
+    expect(excStatus == sd.SUCCESS and status == sd.SUCCESS and snapExcuseCells(pSnap, SYN_FAT1, pMark, pAllow + 16, 0) == sd.E_INVALID_PARAM and snapExcuseCells(pTab, SYN_FAT1, pMark, pAllow + 16, 0) == sd.SUCCESS, SC_SNAPSHOT)
+    snapInit(pTab, 2 * SYN_FAT_SECTORS)
+    expect(snapExcuseCells(pSnap, SYN_FAT1, pMark, pAllow + 16, 0) == sd.SUCCESS, SC_SNAPSHOT)
+    repeat idx from 0 to SNAP_EXCUSE_ROWS / (2 * SYN_FAT_SECTORS) - 1
+        snapInit(pWork + 3 * SECTOR_BYTES + idx * (SNAP_HEADER_LONGS + SNAP_ENTRY_LONGS * 2 * SYN_FAT_SECTORS) * 4, 2 * SYN_FAT_SECTORS)
+
+    ' A table a snapAdd() failed on excuses nothing, though it holds the sector
+    snapInit(pSnap, 8)
+    synthFailSector := SYN_FAT1 + 1
+    status := snapAdd(pSnap, SYN_FAT1, 2)
+    synthFailSector := SYN_NO_FAIL
+    expect(status == sd.E_CRC_ERROR and LONG[pSnap][1] == 1 and snapExcuseCells(pSnap, SYN_FAT1, pMark, pAllow + 16, 1) == ORC_SNAP_NOT_READY, SC_SNAPSHOT)
+    snapInit(pSnap, 8)
+
 PRI ckWrite(pWork) | pSlot, pOver, status, sector, ofs, bLastRefused, pCid, idx, bFound
 ' writeSlots() against the synthetic volume's writable sectors: a plant read back through a
 ' lookup and through a scan that already held the sector, every refusal (sector -1 on the volume
 ' whose last sector is $FFFF_FFFF included), a read failure, and no writable sector given. Then
-' the write gate's verdict on a CID, both ways: an unread (all-zero) CID is refused, and a CID the
-' card table lets be written passes.
+' the write gate's verdict on a CID, both ways: an unread (all-zero) CID is refused, a CID the
+' card table lets be written passes, and a never-format row's CID, taken from the table, is refused.
 '
 ' @param pWork - Scratch: two slots and a CID, then 1,024 bytes standing in for the written sectors
 ' @local pSlot - The slot to plant
@@ -5502,7 +5598,7 @@ PRI ckWrite(pWork) | pSlot, pOver, status, sector, ofs, bLastRefused, pCid, idx,
 ' @local bLastRefused - Sector -1 was refused with nothing written on the volume that ends at $FFFF_FFFF
 ' @local pCid - A CID for the gate
 ' @local idx - A row of the card table
-' @local bFound - A row the gate passes was found
+' @local bFound - A row the gate passes was found; then a never-format row
 
     pSlot := pWork
     pOver := pWork + SECTOR_BYTES
@@ -5564,6 +5660,14 @@ PRI ckWrite(pWork) | pSlot, pOver, status, sector, ofs, bLastRefused, pCid, idx,
         cards.rowCid(idx++, pCid)
         bFound := cards.refusalToken(pCid) == 0
     expect(bFound and gateVerdict(pCid) == sd.SUCCESS, SC_WRITE)
+    ' A never-format row's own CID, a real CID the gate refuses by the table and not as unread
+    bFound := FALSE
+    idx := 0
+    repeat while not bFound and idx < cards.cardCount()
+        cards.rowCid(idx, pCid)
+        bFound := BYTE[cards.tableAddress() + idx * cards.RECORD_BYTES][cards.REC_NEVER_FORMAT] <> cards.MAY_FORMAT
+        idx++
+    expect(bFound and gateVerdict(pCid) == ORC_WRITE_REFUSED, SC_WRITE)
 
 PRI ckLfnFaults(pWork) | pSlots, pOver, idx, nPlant
 ' Every long-name fault, each planted with writeSlots() into EMPTYDIR's first sector and read
@@ -6095,6 +6199,8 @@ PRI ckLarge(pWork) | status, sector, got, bad, clus, length, lastCell
     got, status := readFileBytes(SYB_FILE_FIRST, $FFFF_FFF0, pWork, 32)
     expect(status == sd.E_BAD_CHAIN and got == 16 and patternCheck(pWork, 16, SYN_SALT, $FFFF_FFF0) == -1, SC_LARGE)
     bad, status := verifyFilePattern(SYB_FILE_FIRST, $8000_FFF0, 32, SYN_SALT)
+    expect(status == sd.SUCCESS and bad == -1, SC_LARGE)
+    bad, status := verifyFilePattern(SYB_FILE_FIRST, $FFFF_FFF0, 15, SYN_SALT)      ' the stretch ends at $FFFF_FFFE, the last offset a file can hold: verified, not refused
     expect(status == sd.SUCCESS and bad == -1, SC_LARGE)
     length, lastCell, status := chainWalk(SYB_FILE_FIRST, 0, CHECK_FAT2)
     expect(status == sd.SUCCESS and length == SYB_FILE_LAST - SYB_FILE_FIRST + 1 and lastCell == CELL_MASK, SC_LARGE)

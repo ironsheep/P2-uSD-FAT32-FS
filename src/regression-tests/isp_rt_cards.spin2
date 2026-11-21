@@ -7,7 +7,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... 08 NOV 2026
-''   Updated.... 20 NOV 2026
+''   Updated.... 21 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -54,9 +54,11 @@
 '' misread of a never-format card by itself. NEAR_MISS_BITS is the largest distance that still
 '' permits every catalog card that may be written: the nearest is the violet card, 6 bits from its
 '' twin's key (byte 11 $0F against $0E, one bit; byte 12 $14 against $2F, five). shadowedRows()
-'' counts the MAY_FORMAT entries the distance or a never-format serial number would refuse, and the
-'' apparatus holds it to none; tools/test_card_gate.py holds every catalog card that may be written
-'' outside the distance, and tools/card_gate.py applies the same distance on the host.
+'' counts the MAY_FORMAT entries of this table whose own card the gate refuses, by this rule or any
+'' other, and shadowedRowsIn() those of any table; the apparatus holds the first to none, and the
+'' second to one for each table it builds with one such entry.
+'' tools/test_card_gate.py holds every catalog card that may be written outside the distance, and
+'' tools/card_gate.py applies the same distance on the host.
 ''
 '' WHY A CARD IS REFUSED. refusalToken() answers which rule refused the CID, as one stable word, and
 '' 0 when it may be written; neverFormat() is refusalToken() <> 0, so the two are one computation
@@ -154,15 +156,32 @@
 ''
 '' ADDING A ROW. Put its two BYTE lines before cardTableEnd (the CID's 16 bytes, then the six
 '' answers), and its name string, in the same position, before nameEnd. The count is derived from
-'' the table's size. A MAY_FORMAT row must lie farther than NEAR_MISS_BITS bits from every
-'' never-format key and carry no never-format serial number, or the gate refuses its card. The
-'' apparatus (apparatus/RT_apparatus_helpers.spin2) fails a table whose names do not match its
-'' rows, that repeats a key, that holds such a row (shadowedRows()), or whose rows do not each find
+'' the table's size. The gate refuses a MAY_FORMAT row's own card, whatever the row says, when the
+'' row lies within NEAR_MISS_BITS bits of a never-format key, carries a never-format serial number,
+'' has key bytes that are all equal, or shares a never-format row's bytes 0-7 and either stores a
+'' byte 15 that fails its CRC-7 or has a manufacturer ID of $00 or $FF. The apparatus
+'' (apparatus/RT_apparatus_helpers.spin2) fails a table whose names do not match its rows, that
+'' repeats a key, that holds such a row (shadowedRows()), or whose rows do not each find
 '' themselves, except a row that stores a byte 15 its key does not give, which findCard() never
 '' finds. The apparatus holds its own expectations for every row, so they move with the table:
 '' TABLE_ROWS, cidCrcExpected, and the lookupz() lists of the per-row checks in cardCases(). A row
 '' also needs its vector in apparatus/card_gate_vectors.txt, and the apparatus copy generated
-'' again (tools/gen_card_vectors.py).
+'' again (tools/gen_card_vectors.py prints it, to be pasted between its markers).
+'' A NEVER_FORMAT ROW, OR A CHANGE TO NEAR_MISS_BITS, IS NOT MADE HERE ALONE. These hold their own
+'' copy of the never-format card ($0000_0E2F today) or of the distance, and nothing reads it from
+'' this file; each is changed with the row or the constant:
+''   - src/UTILS/isp_format_utility.spin2: NEVER_FORMAT_PSN and NEAR_MISS_BITS in its CON, and the
+''     card's key bytes 0-14 in its neverFormatKey DAT. The shipped format utility cannot declare
+''     this object, so a new never-format card is refused there only once it is added there;
+''   - tools/card_gate.py: NEAR_MISS_BITS, and FLOOR_PSN, the serial number refused whatever the
+''     table says (it reads the rows themselves from this file);
+''   - tools/test_card_gate.py: E2F_KEY, the never-format key its cases are built from;
+''   - tools/catalog_generate.py: NEVER_FORMAT_FLOOR, which tools/catalog_expect_build.py writes
+''     into tools/catalog_expect.json as its never_format_floor list;
+''   - tools/catalog_pass.sh: the PSN floor in its never_format_layer();
+''   - apparatus/RT_apparatus_helpers.spin2: cidUnmarked, and the vectors of
+''     apparatus/card_gate_vectors.txt built from the never-format key and the distance, its copy
+''     generated again.
 ''
 '' This object declares no driver and holds read-only DAT, so it is safe to declare anywhere and to
 '' call from any cog.
@@ -207,8 +226,11 @@ CON
   CID_MODEL_BYTES   = 8       ' bytes 0 to 7: MID, OID and PNM, what a near miss by model shares
 
   ' The near-miss distance: a CID whose bytes 0-14 differ from a never-format key in this many
-  ' bits or fewer is refused (see THE NEAR-MISS DISTANCE in the header). tools/card_gate.py holds
-  ' the same value, and the shared vectors hold both sides to it at the boundary.
+  ' bits or fewer is refused (see THE NEAR-MISS DISTANCE in the header). Two files hold a copy:
+  ' tools/card_gate.py, which tools/test_card_gate.py holds equal to this one and the shared
+  ' vectors hold to it at the boundary, and src/UTILS/isp_format_utility.spin2, which the shipped
+  ' format utility cannot take from this object and nothing compares. A change is made in all
+  ' three (see ADDING A ROW in the header).
   NEAR_MISS_BITS    = 5
 
   ' The never-format column of a record: NEVER_FORMAT means no write of any kind. Anything that is
@@ -726,8 +748,11 @@ PUB refusalTokenIn(pCid, pTable, nBytes) : pToken | nRecs, entry, pRec, bits, bN
 '' @local bRefuse - the rules an exact entry can clear refuse the CID
 ''
 '' Identity must be established before a card may be written: a CID that fails its CRC-7 is
-'' refused, unless a MAY_FORMAT entry holds those very 16 bytes, which names a card that stores
-'' that byte 15. A card the table does not know is not refused for that alone. A caller about to
+'' refused, unless an exact MAY_FORMAT entry holds those very 16 bytes, which names a card that
+'' stores that byte 15, and the CID is no near miss by model. No entry clears bytes 0-14 that are
+'' all equal, a never-format key, a never-format serial number or the near-miss distance (THE
+'' WRITE GATE in the header). A card
+'' the table does not know is not refused for that alone. A caller about to
 '' write clears its CID buffer before readCIDRaw() and refuses on a failed read itself, so a read
 '' that never happened is a zeroed buffer and is refused here too. Every entry is scanned, so a
 '' MAY_FORMAT entry listed above a never-format one with the same key does not permit the card.
@@ -806,30 +831,40 @@ PUB keyDistance(pCidA, pCidB) : bits | idx
     repeat idx from 0 to CID_KEY_BYTES - 1
         bits += ones(BYTE[pCidA][idx] ^ BYTE[pCidB][idx])
 
-PUB shadowedRows() : pairs | rowMay, rowNever, nEntries, pMay, pNever
-'' How many pairs of a MAY_FORMAT entry and a never-format entry hold a card the gate would refuse
-'' though its entry permits it: the MAY_FORMAT key within NEAR_MISS_BITS bits of the never-format
-'' key, or carrying its serial number (bytes 9-12)
+PUB shadowedRows() : rows
+'' How many MAY_FORMAT entries of this object's own table hold a card the gate refuses though the
+'' entry permits it (shadowedRowsIn() of the table)
 ''
-'' @returns pairs - 0 for a table whose every MAY_FORMAT card may be written
-'' @local rowMay - the MAY_FORMAT entry of a pair
-'' @local rowNever - the never-format entry
-'' @local nEntries - the entry count
-'' @local pMay - the MAY_FORMAT entry's record
-'' @local pNever - the never-format entry's record
+'' @returns rows - 0 for a table whose every MAY_FORMAT card may be written
 
-    pairs := 0
-    nEntries := cardCount()
-    if nEntries < 2
+    rows := shadowedRowsIn(@cardTable, tableBytes())
+
+PUB shadowedRowsIn(pTable, nBytes) : rows | entry, nEntries, pRec
+'' How many MAY_FORMAT entries of a table of records hold a card the gate refuses though the entry
+'' permits it: entries whose own 16 bytes, byte 15 as the entry stores it, refusalTokenIn() refuses
+'' against the same table. That is an entry within NEAR_MISS_BITS bits of a never-format key, one
+'' that carries a never-format serial number (bytes 9-12), one whose key bytes are all equal, one
+'' that shares a never-format entry's bytes 0-7 and either stores a byte 15 that fails its CRC-7
+'' or has a manufacturer ID of $00 or $FF, and every MAY_FORMAT entry of a table the gate cannot
+'' trust (no never-format entry, or a size that is not a whole number of records)
+''
+'' @param pTable - pointer to the first record of the table (RECORD_BYTES each)
+'' @param nBytes - the table's size in bytes; the entries are its whole records
+'' @returns rows - 0 for a table whose every MAY_FORMAT card may be written, and for a table that
+''                 holds no whole record
+'' @local entry - the entry being judged
+'' @local nEntries - the whole records the table holds
+'' @local pRec - the entry's record
+
+    rows := 0
+    nEntries := nBytes / RECORD_BYTES
+    if nEntries < 1
         return
-    repeat rowMay from 0 to nEntries - 1
-        pMay := @cardTable + rowMay * RECORD_BYTES
-        if BYTE[pMay][REC_NEVER_FORMAT] == MAY_FORMAT
-            repeat rowNever from 0 to nEntries - 1
-                pNever := @cardTable + rowNever * RECORD_BYTES
-                if BYTE[pNever][REC_NEVER_FORMAT] <> MAY_FORMAT
-                    if keyDistance(pMay, pNever) <= NEAR_MISS_BITS or sameBytes(pMay, pNever, CID_PSN, CID_PSN_BYTES)
-                        pairs++
+    repeat entry from 0 to nEntries - 1
+        pRec := pTable + entry * RECORD_BYTES
+        if BYTE[pRec][REC_NEVER_FORMAT] == MAY_FORMAT
+            if refusalTokenIn(pRec + REC_KEY, pTable, nBytes) <> 0
+                rows++
 
 PUB degenerateCid(pCid) : bDegenerate
 '' Whether a CID is what a floating, idle or stuck line reads rather than a card's identity

@@ -128,16 +128,21 @@ CON
   COG_OBSERVER       = 0      ' go(): launches the suite, watches it, reports, END_SESSION
   COG_SUITE          = 1      ' the suite body: COGSPIN(COG_SUITE, runSuiteBody(), @suite_stack)
   COG_WORKER         = 2      ' the driver's worker: NEWCOG from mount() or start(), the lowest free cog
-  COG_HELPER_BASE    = 3      ' the first cog a suite starts its own cogs on: COG_HELPER_BASE .. COG_BUS_MONITOR
-  ' A suite's own cogs, helpers and callers alike, start at COG_HELPER_BASE and may reach cog 7:
-  ' the multicog and session suites launch callers on COG_HELPER_BASE + idx for idx 0 to 4
-  ' (cogs 3 to 7), and the async suite launches its callers on cogs 3 to 6. Those suites declare
-  ' the bus monitor but never arm it, so a caller may use cog 7 (COG_BUS_MONITOR).
+  COG_HELPER_BASE    = 3      ' the first cog a suite's helpers and callers start on, while the driver's worker runs
+  ' A suite's helpers and callers start at COG_HELPER_BASE and may reach cog 7: the multicog and
+  ' session suites launch callers on COG_HELPER_BASE + idx for idx 0 to 4 (cogs 3 to 7), and the
+  ' async suite launches its callers on cogs 3 to 6. Those suites declare the bus monitor but never
+  ' arm it, so a caller may use cog 7 (COG_BUS_MONITOR). While the driver is stopped a suite may
+  ' also launch on COG_WORKER (the clock_start suite parks a cog there, the session suite starts a
+  ' spinner on the stopped worker's id, the mount and lifecycle suites occupy cogs 2 to 7). Every
+  ' guarded launch from COG_WORKER to cog 7 is the suite's own and is paired with the registered
+  ' stack it runs on (see workerStack()).
   COG_BUS_MONITOR    = 7      ' reserved for a bus monitor; never in DEBUG_COGS
 
-  ' Helper stacks the stack verdict reports: one per cog from COG_HELPER_BASE to the last cog,
-  ' since the suites that start callers use cogs 3 to 7. HELPER_ARRAYS is how many separate
-  ' prepWorkerStacks() arrays it keeps.
+  ' Helper stacks the stack verdict reports. HELPER_SLOTS is the most stacks one prepWorkerStacks()
+  ' array may hold: one per cog from COG_HELPER_BASE to the last cog. A suite whose own cogs reach
+  ' further (cogs 2 to 7, six stacks) registers them as two arrays, as the mount, lifecycle and
+  ' clock_start suites do. HELPER_ARRAYS is how many separate arrays it keeps.
   HELPER_SLOTS       = COG_BUS_MONITOR - COG_HELPER_BASE + 1
   HELPER_ARRAYS      = 4
 
@@ -175,6 +180,9 @@ CON
   ' The first five are the card's own and are the ones noteCard() can state; the host judges a
   ' NOT RUN of those against the card line, and one the card line does not state is counted as
   ' accepted unjudged, as is every NOT RUN whose premise the host cannot check.
+  ' The codes are an enumeration, not bit flags: two of them joined with | or + can equal a third
+  ' (NEEDS_CARD_STATE | NEEDS_TIMING is NEEDS_TIMING), so a second code is only ever given in its
+  ' shifted entry form, never combined.
   NEEDS_SHIFT        = 16
   NEEDS_TEST_MASK    = (1 << NEEDS_SHIFT) - 1     ' the test number's bits of an entry
   NEEDS_ALT_SHIFT    = 8                          ' an entry's second code: NEEDS_* << this
@@ -492,7 +500,8 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
 
   ' Cogs a suite deliberately left running after a worker timed out inside a driver call.
   ' A later launch onto one of them is refused as a consequence of that timeout, which the
-  ' suite has already scored, and is not scored again.
+  ' suite has already scored, and is not scored again. At the totals one still running is
+  ' named, and fails the run when the run scored no failure (see checkCogsEnded()).
   leftRunningMask   LONG    0
 
   varSignature      LONG    0            ' Sentinel value for detecting uninitialized state
@@ -534,10 +543,11 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   helperNoStackMask LONG    0            ' Guarded cogs launched with no stack handed out by workerStack()
   helperOutsideMask LONG    0            ' Guarded cogs launched on a stack no registered array holds
 
-  ' Cogs that scored although only the observer (cog 0) and the suite cog (cog 1) may, the suite
-  ' cog only until its done flag is set. The ledger above is read and written without a lock,
-  ' which is sound only while one cog writes it at a time; a score from any other cog, or from
-  ' the suite cog after its done flag, sets that cog's bit here and fails the run.
+  ' Cogs that scored when they may not: only the suite cog (cog 1), until its done flag is set,
+  ' and the observer (cog 0), outside the suite cog's run, may score. The ledger above is read and written
+  ' without a lock, which is sound only while one cog writes it at a time; a score from any other
+  ' cog, from the suite cog after its done flag, or from the observer while the suite cog still
+  ' runs with its flag clear, sets that cog's bit here and fails the run.
   foreignScorers    LONG    0
 
   workerSatScored   LONG    0            ' TRUE once a worker watermark at its size has been scored
@@ -546,6 +556,7 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   ' the suite's and are not held to the end-of-run cog check (see checkCogsEnded()).
   ownCogMask        LONG    0
   observerRan       LONG    0            ' TRUE once observeSuiteCog() was called, a failed launch included
+  watchArmCalled    LONG    0            ' TRUE once armWatch() was called, a refused arm included (RT_WATCH builds)
 
 #ifdef RT_MEM_WATCH
 DAT { memory watch -- written and read by cog 0 only }
@@ -1100,13 +1111,18 @@ PUB ShowTestEndCounts(stackDepth, stackSizeLongs) | missing, adjust, idx, listed
 '' BY THE TOTALS EVERY COG THE RUN STARTED HAS ENDED. The driver's stop() documents that its
 '' worker's cog has stopped when it returns, and a suite ends its session with a scored stop(); a
 '' stop() that answered SUCCESS and left its worker running would pass that score. So the totals
-'' read every cog but the caller's and the suite cog's, and each still running fails the run once,
-'' after "*  COGS STILL RUNNING: cogs <mask> ...": the driver's worker, on whatever cog it started,
-'' and every cog the suite started itself, guarded or not. Not held to it: a cog the suite recorded
-'' with noteLeftRunning(), the framework's own diagnostic cogs, and every cog when the observer
-'' stopped the suite cog before its end (a timeout, a dead suite cog, an overflow or a wipe, each
-'' scored already), which is printed and not scored again. It must be called from the observer,
-'' after observeSuiteCog() has returned, or from a program that runs its tests on its own cog.
+'' read every cog but the caller's, and each still running fails the run once, after
+'' "*  COGS STILL RUNNING: cogs <mask> ...": the driver's worker, on whatever cog it started, the
+'' suite cog (which has ended once it set its done flag), and every cog the suite started itself,
+'' guarded or not. Called from the observer, that is cogs 1 to 7; called from a program that runs
+'' its tests on its own cog 0, with no suite cog, it is cogs 1 to 7 as well, so the worker the
+'' driver started on cog 1 is read. Not held to it: the framework's own diagnostic cogs; a cog the
+'' suite recorded with noteLeftRunning(), which is named and not scored again only when the run
+'' has scored a failure (otherwise it fails the run as any other cog does, see noteLeftRunning());
+'' and every cog when the observer stopped the suite cog before its end (a timeout, a dead suite
+'' cog, an overflow or a wipe, each scored already), which is printed and not scored again. It
+'' must be called from the observer, after observeSuiteCog() has returned, or from a program that
+'' runs its tests on its own cog.
 
     showSubTestResults()  ' flush any pending sub-tests
 
@@ -1163,12 +1179,13 @@ PUB ShowTestEndCounts(stackDepth, stackSizeLongs) | missing, adjust, idx, listed
       else
         debug("* NOT RUN: ", udec_(notRunCount), " (test #", udec_long_array_(@ids, listed), ")")
 
-    ' The ledger has one writer at a time only while just the observer and the suite cog score.
-    ' Each other cog that scored (the suite cog among them when it scored after its done flag),
+    ' The ledger has one writer at a time only while the suite cog scores until its done flag and
+    ' the observer only outside the suite cog's run. Each cog that scored when it may not (any
+    ' other cog, the suite cog after its done flag, the observer while the suite cog still ran),
     ' and each helper-stack array that could not be kept for the stack verdict, adds one failure
     ' to the totals line.
     if foreignScorers <> 0
-      noteValue(@"*  LEDGER WRITERS: cogs %x scored when they may not: only the observer, and the suite cog until its done flag is set", foreignScorers)
+      noteValue(@"*  LEDGER WRITERS: cogs %x scored when they may not: the suite cog until its done flag is set, the observer outside the suite cog's run", foreignScorers)
       failCount += ones(foreignScorers)
     if helperRefused <> 0
       noteValue(@"*  HELPER STACKS NOT KEPT: %u registration(s) refused", helperRefused)
@@ -1386,10 +1403,16 @@ PUB notePremiseFor(needs, pName, value) | code, bRefused
 ''
 '' A line for one of the card's own codes is printed as evidence and covers nothing: a NOT RUN of
 '' those is judged against the card line (noteCard()), never against a premise. Any other value
-'' (NEEDS_UNNAMED; NEEDS_BUILD, whose premise is recordNotRunForBuild()'s symbol line only; two
-'' codes together; a value with a test number's bits) is refused: the line is printed with the
-'' token "unnamed", so it covers no code on the host either, "PREMISE REFUSED" is printed after
-'' it, it covers nothing here, and the open test fails once (see failCurrentTest()).
+'' (NEEDS_UNNAMED; NEEDS_BUILD, whose premise is recordNotRunForBuild()'s symbol line only; a
+'' two-code entry value, whose second code is shifted by NEEDS_ALT_SHIFT; a value with a test
+'' number's bits) is refused: the line is printed with the token "unnamed", so it covers no code
+'' on the host either, "PREMISE REFUSED" is printed after it, it covers nothing here, and the open
+'' test fails once (see failCurrentTest()).
+''
+'' THE NEEDS_* CODES ARE AN ENUMERATION, NOT BIT FLAGS: never pass two of them joined with | or +.
+'' A combination can equal another code (NEEDS_CARD_STATE | NEEDS_TIMING is NEEDS_TIMING, and
+'' NEEDS_CARD_KNOWN + NEEDS_CMD_CRC is NEEDS_DATA_CRC), and this method cannot tell it from that
+'' code, so it is accepted as that code alone. Name one code per call.
 ''
 '' @local code - needs as a code number (a NEEDS_* value >> NEEDS_SHIFT)
 '' @local bRefused - needs is not one code this line may name
@@ -2397,25 +2420,28 @@ CON { scratch region }
 ' part a fresh volume's allocator reaches last; the LBA ceiling keeps every returned start a
 ' positive long, so a negative return is always a status; one FAT sector means one read checks
 ' every cell. All arithmetic on sector numbers is unsigned.
+'
+' THE STATUSES START AT -1001, past every driver error code, so a scratch status can never be
+' mistaken for a driver status a suite carries alongside it, nor printed as one.
 
-  SCRATCH_E_MBR_SIGNATURE    = -1     ' the MBR's bytes 510 and 511 are not $55 $AA
-  SCRATCH_E_PARTITION_TYPE   = -2     ' partition entry 1's type is not FAT32 ($0B or $0C)
-  SCRATCH_E_BOOT_SIGNATURE   = -3     ' the boot sector's bytes 510 and 511 are not $55 $AA
-  SCRATCH_E_BYTES_PER_SECTOR = -4     ' the BPB's bytes per sector is not 512
-  SCRATCH_E_NUM_FATS         = -5     ' the BPB's number of FATs is 0
-  SCRATCH_E_SECTORS_PER_CLUS = -6     ' the BPB's sectors per cluster is 0 or not a power of two
-  SCRATCH_E_GEOMETRY         = -7     ' partition start, reserved sectors, FAT size or total sectors leave no data area
-  SCRATCH_E_PAST_CARD        = -8     ' the volume runs past the card's last sector
-  SCRATCH_E_COUNT            = -9     ' the sector count is below 1, or needs more than SCRATCH_MAX_CLUSTERS clusters
-  SCRATCH_E_NO_ROOM          = -10    ' the data area has no whole clusters for the region below the LBA ceiling
-  SCRATCH_E_CLUSTER_IN_USE   = -11    ' a cluster of the region has a non-zero FAT1 cell
-  SCRATCH_E_NO_REGION        = -12    ' scratchFatSector() or scratchClustersFree() before a region was chosen
-  SCRATCH_E_UNREAD           = -13    ' a read status the caller handed over is not 0
-  SCRATCH_E_PART_LBA         = -14    ' the boot sector was read from a sector partition entry 1 does not name
-  SCRATCH_E_PAST_PARTITION   = -15    ' the volume runs past partition 1's length in the MBR
-  SCRATCH_E_FAT_MIRROR       = -16    ' ExtFlags turn FAT mirroring off with an active FAT other than FAT1
-  SCRATCH_E_FAT_TWIN         = -17    ' the FAT1 sector and its FAT2 twin differ
-  SCRATCH_E_FAT_LBA          = -18    ' a FAT sector was read from a sector other than the one named
+  SCRATCH_E_MBR_SIGNATURE    = -1001  ' the MBR's bytes 510 and 511 are not $55 $AA
+  SCRATCH_E_PARTITION_TYPE   = -1002  ' partition entry 1's type is not FAT32 ($0B or $0C)
+  SCRATCH_E_BOOT_SIGNATURE   = -1003  ' the boot sector's bytes 510 and 511 are not $55 $AA
+  SCRATCH_E_BYTES_PER_SECTOR = -1004  ' the BPB's bytes per sector is not 512
+  SCRATCH_E_NUM_FATS         = -1005  ' the BPB's number of FATs is 0
+  SCRATCH_E_SECTORS_PER_CLUS = -1006  ' the BPB's sectors per cluster is 0 or not a power of two
+  SCRATCH_E_GEOMETRY         = -1007  ' partition start, reserved sectors, FAT size or total sectors leave no data area
+  SCRATCH_E_PAST_CARD        = -1008  ' the volume runs past the card's last sector
+  SCRATCH_E_COUNT            = -1009  ' the sector count is below 1, or needs more than SCRATCH_MAX_CLUSTERS clusters
+  SCRATCH_E_NO_ROOM          = -1010  ' the data area has no whole clusters for the region below the LBA ceiling
+  SCRATCH_E_CLUSTER_IN_USE   = -1011  ' a cluster of the region has a non-zero FAT1 cell
+  SCRATCH_E_NO_REGION        = -1012  ' scratchFatSector() or scratchClustersFree() before a region was chosen
+  SCRATCH_E_UNREAD           = -1013  ' a read status the caller handed over is not 0
+  SCRATCH_E_PART_LBA         = -1014  ' the boot sector was read from a sector partition entry 1 does not name
+  SCRATCH_E_PAST_PARTITION   = -1015  ' the volume runs past partition 1's length in the MBR
+  SCRATCH_E_FAT_MIRROR       = -1016  ' ExtFlags turn FAT mirroring off with an active FAT other than FAT1
+  SCRATCH_E_FAT_TWIN         = -1017  ' the FAT1 sector and its FAT2 twin differ
+  SCRATCH_E_FAT_LBA          = -1018  ' a FAT sector was read from a sector other than the one named
 
   ' MBR and boot-sector fields (FAT specification and the MBR layout, little-endian)
   SCR_SIG_OFFSET          = 510       ' $55 at 510, $AA at 511, in both sectors
@@ -2736,7 +2762,13 @@ PUB armWatch(pSuiteTail, pEndMark, pQueue) : bArmed
 '' @param pEndMark - Address of the worker stack's end mark (sd.workerStackEndMark())
 '' @param pQueue - Address of the driver's arrival-queue block (sd.workerQueue())
 '' @returns bArmed - TRUE when every span was added and the watch cog started
+''
+'' The observer reads the watch at the suite's end only when this was called. A suite built with
+'' RT_WATCH that never calls it prints one "WATCH not armed" line there instead, so its run is not
+'' failed by a "WATCH NOT RUNNING: results void" line about a watch it never started. Called and
+'' refused, the run fails here and the observer still prints that line.
 
+  watchArmCalled := true
   bArmed := watch.addSpan(pSuiteTail, 3)
   bArmed &= watch.addSpan(pEndMark, 1)
   bArmed &= watch.addSpan($FC000, ($FEA00 - $FC000) / 4)
@@ -2831,7 +2863,8 @@ PUB cogFreeForLaunch(cogNum, pRole) : bFree
 '' A cog from COG_WORKER up that it clears is remembered as one the suite starts, and paired with
 '' the stack workerStack() hands out for the launch, so the totals can fail a launch whose stack no
 '' prepWorkerStacks() array holds, or that was handed none (see workerStack()). Every cog the suite
-'' starts has ended by the totals, or is recorded with noteLeftRunning() (see ShowTestEndCounts()).
+'' starts has ended by the totals, or is recorded with noteLeftRunning() after a scored failure
+'' (see ShowTestEndCounts()).
 ''
 '' @param cogNum - The fixed cog id about to be launched on (see the cog map in CON)
 '' @param pRole - Pointer to the name of the role that expects this cog
@@ -2873,6 +2906,16 @@ PUB noteLeftRunning(cogNum)
 '' A later cogFreeForLaunch() onto that cog then reports the refusal as a consequence of this
 '' timeout instead of scoring it as a new finding. The record clears itself once the cog has
 '' stopped on its own.
+''
+'' THE EXEMPTION IS BOUNDED AND NEVER SILENT. It exempts the cog from a second score, never from
+'' the first, so a run cannot read green with a cog left running. At the totals (checkCogsEnded())
+'' a recorded cog still running is always named. When the run has scored a failure, it is named on
+'' a "COG MAP:" line and not scored again: the timeout already failed the run. When the run has
+'' scored none, nothing stands behind the record, so the cog is named on a "*  COGS STILL
+'' RUNNING:" line, the line the host reads, and fails the run once, as an unrecorded cog does. The
+'' check is made at the totals rather than here so that a suite may score the timeout just before
+'' or just after this call: it needs no code beyond the call and its score, and the template
+'' (which leaves nothing running) needs none at all.
 ''
 '' @param cogNum - The cog being left running; a value outside 0..7 is ignored
 
@@ -3231,13 +3274,18 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
 #ifdef RT_WATCH
   ' A write just before the loop ended is compared first. settle() is FALSE when the watch cog
   ' is not running or its passes did not come, and has printed "WATCH NOT RUNNING: results
-  ' void"; its records are still printed. A watch that settled is stopped after its summary,
-  ' which frees cog 6 and leaves the records readable.
-  bSettled := watch.settle()
-  watch.report()
-  watch.summary()
-  if bSettled
-    watch.stop()
+  ' void", which the host reads as a failure; its records are still printed. A watch that
+  ' settled is stopped after its summary, which frees cog 6 and leaves the records readable.
+  ' A suite that never called armWatch() started no watch, so there is nothing to read: one
+  ' line says so, and no void line is printed for a watch that was never meant to run.
+  if watchArmCalled
+    bSettled := watch.settle()
+    watch.report()
+    watch.summary()
+    if bSettled
+      watch.stop()
+  else
+    note(@"  WATCH not armed: this suite never called armWatch(), so nothing was watched")
 #endif
 #ifdef RT_MEM_WATCH
   witnessArmed := 0
@@ -4182,7 +4230,7 @@ PRI checkExpectation() : broken | idx, nNotRun, code, entry, idBit, row
 ' what the NOT RUN stands for, it fails, and so does a NOT RUN for one of the card's own codes in
 ' a run that stated no card line at all (a card the table does not know is stated with two empty
 ' masks); and a NOT RUN for a value that is not the card's own fails without a premise line for
-' that value.
+' that value before it in the test, whatever lines for other values came first.
 ' Each card-dependent test that ran is held to the run declareListedChecks() declared for it, and
 ' fails with none. A test that changed its check count late fails unless it is card-dependent. A
 ' declared suite whose go() never called observeSuiteCog() fails: nothing judged its stack, its
@@ -4251,7 +4299,7 @@ PRI checkExpectation() : broken | idx, nNotRun, code, entry, idBit, row
                     noteValues2(@"*  EXPECT MISMATCH: test #%u is NOT RUN for %s, a capability of the card, and the suite stated no card line (noteCard())", idx, needsText(code))
                     broken++
                 elseif (NEEDS_PREMISE_BITS >> code) & 1 AND (premiseMap[idx >> 5] & idBit) == 0
-                    noteValues3(@"*  EXPECT MISMATCH: test #%u is NOT RUN for %s with no premise line before it (%s)", idx, needsText(code), code == NEEDS_BUILD >> NEEDS_SHIFT ? @"recordNotRunForBuild()" : @"notePremiseFor()")
+                    noteValues4(@"*  EXPECT MISMATCH: test #%u is NOT RUN for %s with no premise line for %s before it (%s)", idx, needsText(code), needsText(code), code == NEEDS_BUILD >> NEEDS_SHIFT ? @"recordNotRunForBuild()" : @"notePremiseFor()")     ' a line for another code may precede it: it covers this code no more than none does
                     broken++
             elseif entry AND (recordedMap[idx >> 5] & idBit)
                 row := rowOfListed(idx)
@@ -4353,31 +4401,52 @@ PRI checkHelperCoverage() : broken | idx
         noteValue(@"*  HELPER STACKS NOT REGISTERED: cogs %x were started by the suite and no stack of theirs was registered with prepWorkerStacks()", helperLaunchMask)
         broken++
 
-PRI checkCogsEnded() : broken | cog, running
-' The end-of-run cog check (see ShowTestEndCounts()): every cog but the caller's and the suite
-' cog's that is still running, less those the suite recorded with noteLeftRunning() and the
-' framework's own, adds one failure, after one line naming them all. COGCHK reads -1 for a running
-' cog and does not disturb it (P2KB p2kbSpin2Cogchk). When the observer stopped the suite cog
-' before its end, the suite never reached its closing stop(), so a cog still running is the
-' consequence of a failure already scored: it is named and not scored again.
+PRI checkCogsEnded() : broken | cog, running, noted
+' The end-of-run cog check (see ShowTestEndCounts()): every cog but the caller's that is still
+' running, the suite cog's included, less the framework's own, adds one failure, after one line
+' naming them all. The suite cog is read too: a suite cog sets its done flag as its last act and
+' then ends, long before the observer has printed its verdict lines, so one still running at the
+' totals is a fault; and in a program that runs its tests on its own cog, cog 1 is an ordinary cog
+' (the driver's worker starts there, the lowest free cog). COGCHK reads -1 for a running cog and
+' does not disturb it (P2KB p2kbSpin2Cogchk).
+'
+' A cog recorded with noteLeftRunning() is held apart and always named. It is exempt only from a
+' second score: when the run has already scored a failure (the timeout that made the suite give
+' the cog up), it is named on a "COG MAP:" line and not scored again; when the run has scored no
+' failure, the exemption has no failure to stand on, so it is named on a "*  COGS STILL RUNNING:"
+' line, which the host reads, and fails the run once per cog.
+'
+' When the observer stopped the suite cog before its end, the suite never reached its closing
+' stop(), so a cog still running is the consequence of a failure already scored: it is named and
+' not scored again.
 '
 ' @returns broken - The failures to add to the totals
 ' @local cog - The cog being read
 ' @local running - The cogs found running that the check holds
+' @local noted - The cogs found running that noteLeftRunning() recorded
 
     broken := 0
     running := 0
     repeat cog from 0 to 7
-        if cog <> cogid() AND cog <> COG_SUITE AND cogchk(cog)
+        if cog <> cogid() AND cogchk(cog)
             running |= 1 << cog
-    running &= !(leftRunningMask | ownCogMask)
-    if running == 0
+    running &= !ownCogMask
+    noted := running & leftRunningMask
+    running &= !leftRunningMask
+    if running == 0 AND noted == 0
         return
     if pSuiteDone <> 0 AND LONG[pSuiteDone] == 0
-        noteValue(@"  COG MAP: cogs %x still running at the totals; the observer stopped the suite cog before its end, scored already, so they are not scored again", running)
+        noteValue(@"  COG MAP: cogs %x still running at the totals; the observer stopped the suite cog before its end, scored already, so they are not scored again", running | noted)
         return
-    noteValue(@"*  COGS STILL RUNNING: cogs %x at the totals; each cog the run started ends first (the driver's worker at stop()) unless noteLeftRunning() recorded it", running)
-    broken := ones(running)
+    if noted <> 0
+        if failCount == 0
+            noteValue(@"*  COGS STILL RUNNING: cogs %x at the totals were recorded with noteLeftRunning(), and the run scored no failure for them to follow", noted)
+            broken := ones(noted)
+        else
+            noteValue(@"  COG MAP: cogs %x still running at the totals were recorded with noteLeftRunning() after a scored failure, so they are not scored again", noted)
+    if running <> 0
+        noteValue(@"*  COGS STILL RUNNING: cogs %x at the totals; each cog the run started ends first (the driver's worker at stop()), or is recorded with noteLeftRunning() after a scored failure", running)
+        broken += ones(running)
 
 PRI reportUnjudgedArray(arrayIdx) | idx, pStack, nLongs, depth
 ' One line per stack of a registered array reportWorkerStacks() never judged, so its state is in

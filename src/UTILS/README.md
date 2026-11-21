@@ -74,9 +74,11 @@ write; a build you make yourself has none (see `DOCs/Utils/SD-FORMAT-UTILITY-THE
 bench build").
 
 **Preconditions:** the driver is unmounted, and (if its worker already runs) on the same pins. A
-program of your own that uses `isp_format_utility.spin2` defines `SD_INCLUDE_RAW` and
-`SD_INCLUDE_HEALTH` in its top-level file: the driver is built with the top-level file's
-features only. `SD_INCLUDE_REGISTERS` as well adds the `REG-CID:` line.
+program of your own that declares the driver itself (`micro_sd_fat32_fs`) as well as
+`isp_format_utility.spin2` must define `SD_INCLUDE_RAW` and `SD_INCLUDE_HEALTH` in its top-level
+file. The driver image the two share is then built with the top-level set, and without those two
+the program does not compile. A program that declares only the utility gets them from the
+utility. `SD_INCLUDE_REGISTERS` in the top-level file adds the `REG-CID:` line.
 
 **Writes, in this order (and no other sector):**
 1. Sector 0, zeroed - from here the card has no partition table until the last step
@@ -138,7 +140,7 @@ Formatting card with label 'P2-BENCH'...
 * Initializing SD card...
   REG-CID: $xx $xx $xx $xx $xx $xx $xx $xx $xx $xx $xx $xx $xx $xx $xx $xx
 * Reading card size...
-  Card: 122_138_624 sectors (59_637 MB)
+  Card: 122_138_624 sectors (59_638 MB)
 * Calculating filesystem parameters...
   Sectors/cluster: 64
 ...
@@ -179,23 +181,23 @@ L4: command-CRC ENFORCES (probe=1); capabilities=$08, warnings=$00
 
 Line 1 contains identity: the manufacturer ID with a vendor guess (several brands share an ID, so the name is never an identity), product name, card type, the capacity the card's CSD claims, filesystem, SD spec version, firmware revision, serial number, and manufacturing date. Line 2 contains performance class, the SPI clock and the OEM formatter name. Line 3 is the CSD's transfer-rate claim and the driver's warning flags, and line 4 the command-CRC scan. A register that could not be read is reported with its status and is never shown as a value. Below these the utility prints machine-readable lines (raw CID, SCR and CSD, the read statuses and a closing self-check) that the catalog tools read.
 
-Where a register or a read is missing, a line takes another form: the size reads "claimed unknown, CSD unread" when the CSD was not read, L1 carries `crc7-BAD` or `date-INVALID` ahead of `SN:` when the CID's CRC7 does not match or its date is not a month of 1 to 12, L3 reads "CSD unread" in place of the claim, and L2 ends `(ACMD13 unavailable)` when SD Status was not read. When the CID could not be read, L1 and the catalog key lines are withheld. The product name and OEM id are sanitized: printable ASCII other than space and `_` passes, any other byte becomes `?`. The header of `SD_card_identify.spin2` lists every line it prints, in order, and the forms that stand in for them.
+Where a register or a read is missing, a line takes another form: the size reads "claimed unknown, CSD unread" when the CSD was not read, L1 carries `crc7-BAD` or `date-INVALID` ahead of `SN:` when the CID's CRC7 does not match or its date is not a month of 1 to 12, L3 reads "CSD unread" in place of the claim, and L2 ends `(ACMD13 unavailable)` when SD Status was not read. When the CID could not be read, L1 and the catalog key lines are withheld. The product name and OEM id are sanitized: printable ASCII other than space, `_`, `=`, `:`, `$`, `[` and `]` passes; any other byte becomes `?` (an empty name is `-`). The header of `SD_card_identify.spin2` lists every line it prints, in order, and the forms that stand in for them.
 
 **Machine lines** (read by the catalog tools):
 - `CLOCK:`, `init replies:` and `init notes:` show the system clock and what the card said to init. A reply of `$FF` is no reply at all.
 - `REG-CID:`, `REG-SCR:` and `REG-CSD:` are the raw register bytes, printed only when the read succeeded; `CID-READ: status=<n>` (likewise `SCR-READ:`, `CSD-READ:`) stands in for a register whose read failed.
 - `REG-CRC7:` is 1 when a register's own CRC7 and end bit match the bytes read.
 - `LAYOUT:` says what sector 0 is (`mbr`, `vbr`, `nosig` or `unread`) and, for an MBR, its first partition.
-- `ID-READ:` gives the read status of each read (0 is success). `mid_match` is a one-byte comparison of the manufacturer ID; 0 also when init could not read the CID.
+- `ID-READ:` gives the read status of each read (0 is success). `mid_match` is a one-byte comparison of the manufacturer ID with the one the driver holds from init: 0 when this program's CID read failed or the two differ. When init could not read the CID the driver holds 0, so `mid_match` is then 0 unless this read's manufacturer ID is itself `$00`.
 - `CRC-SCAN:`, `SILICON-KEY:`, `CARD-ID:` and `CATALOG-CARD:` are the command-CRC verdict and the keys the catalog files the card under.
-- `IDENTIFY-RESULT:`, `recovery:` and `STOP:` close the run. `STOP:` gives what `stop()` returned and `crc_on_after_stop`, which is the driver's record, not a reading of the card: a CMD59(0) the card refused is recorded as off, so 0 includes that case.
+- `IDENTIFY-RESULT:`, `recovery:` and `STOP:` close the run. `STOP:` gives what `stop()` returned and `crc_on_after_stop`, which is the driver's record, not a reading of the card. `stop()` sends CMD59(0) only when the driver records checking on and the card answered init, so 0 also means checking was never recorded on; a CMD59(0) the card refused is recorded as off, so 0 includes that case; 1 is left by a CMD59(0) that drew no reply at all, or by a `stop()` that found the worker already stopped.
 - `instrument ok` (or `instrument BROKEN: <reason>`) judges the instrument, never the card, then `END_SESSION`.
 
 **Read-only, with four caveats.** Every call the program makes reads: registers, SD Status and two sectors. Inside `initCardOnly()` the driver does more, and a card in a bad state is touched by it.
 1. The command-CRC probe sends CMD59 and one deliberately wrong command.
-2. Init sends CMD12 first. When no CMD0 is then answered idle, its recovery ladder sends CMD12, a `$FD` stop token and single clocks, never a data block.
-3. If a read leaves the card's state unknown, the next call runs the driver's recovery ladder, whose last data rung can send a 512-byte `$FF` block with a bad CRC, only to a card the session has checking write CRC and only when the ladder saw an idle line and no CMD0 got a reply; a card that does not check write CRC is not sent it.
-4. `stop()` sends CMD0, which ends any programming a card was still doing, so a card left mid-write can have the write abandoned.
+2. Init sends CMD12 first. When no CMD0 draws any reply at all, init runs its recovery ladder (a card that answers CMD0 with anything, idle or not, is not put through it), which sends CMD12, a `$FD` stop token and single clocks, never a data block: before it, init records CRC checking as off (the power-up state) without sending CMD59, and the ladder sends its block only when the driver's record says checking is on.
+3. If a read leaves the card's state unknown, the next call runs the driver's recovery ladder, whose last data rung can send a 512-byte `$FF` block with a bad CRC. It is sent only when the ladder saw an idle line and no CMD0 of the run got any reply, and only to a card the driver records as checking CRC and has not flagged as sending a dummy read CRC. Init records checking on in two cases: the command-CRC probe saw the card reject a command whose CRC-7 was deliberately wrong, the read-CRC probe did not find the card fabricating its read CRC, and the card then took CMD59(1) with a clean reply; or the probe's closing CMD59(0) left the card refusing a correct command, which the driver takes as checking still on. No probe sends the card a write: that the card refuses the block rests on CMD59 switching write-data CRC checking on together with command CRC checking, as the SD specification says. It is not tested, and a card that checks command CRC but ignores write-data CRC could store the block.
+4. `stop()` sends CMD0 to a card that answered init, which ends any programming the card was still doing, so a card left mid-write can have the write abandoned.
 
 **Use Cases:**
 - Generate card catalog entries

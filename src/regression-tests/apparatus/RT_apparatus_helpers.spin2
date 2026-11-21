@@ -73,7 +73,7 @@ CON
      ' a row added to the table fails the cases until they are), and the sub-checks each case runs
      ' (the vectors' own checks are added by their count: one each, see the generated block)
      TABLE_ROWS      = 8
-     CARD_LOOKUP_CHECKS = 35                            ' case 9
+     CARD_LOOKUP_CHECKS = 39                            ' case 9, 4 of them in shadowChecks()
      ROW_CARD_CHECKS = 9                                ' case 10, in each of its TABLE_ROWS records
      TOKEN_MASK_CHECKS = 17                             ' case 11: 7 refusal words, 10 masks
 
@@ -329,7 +329,7 @@ DAT { card gate vectors }
                     BYTE    15, 6, $61, $61, $62, $63, $64, $65, $66, $67, $01, $03, $03, $04, $05, $06, $07, $8D    ' close_exact_may_row near-miss
                     BYTE    16, 5, $70, $71, $72, $73, $74, $75, $76, $77, $11, $02, $03, $04, $05, $16, $17, $BD    ' psn_exact_may_row never-format-psn
                     BYTE    0, 4, $60, $61, $62, $63, $64, $65, $66, $67, $01, $02, $03, $04, $05, $06, $07, $3D    ' zero_byte_row never-format-row
-                    BYTE    0, 5, $60, $61, $62, $63, $64, $65, $66, $67, $01, $02, $03, $04, $05, $06, $08, $D3    ' zero_byte_near_miss never-format-psn
+                    BYTE    0, 5, $60, $61, $62, $63, $64, $65, $66, $67, $01, $02, $03, $04, $05, $06, $08, $D3    ' zero_byte_psn never-format-psn
                     BYTE    0, 6, $60, $61, $62, $63, $64, $65, $66, $67, $01, $02, $03, $04, $04, $06, $07, $63    ' zero_byte_close near-miss
                     BYTE    0, 0, $70, $71, $72, $73, $74, $75, $76, $77, $11, $12, $13, $14, $15, $16, $17, $F5    ' zero_table_may_row permit
                     BYTE    0, 0, $80, $81, $82, $83, $84, $85, $86, $87, $31, $32, $33, $34, $35, $36, $37, $C1    ' zero_table_unknown permit
@@ -466,7 +466,7 @@ DAT { card gate vectors }
                     BYTE    "close_exact_may_row", 0
                     BYTE    "psn_exact_may_row", 0
                     BYTE    "zero_byte_row", 0
-                    BYTE    "zero_byte_near_miss", 0
+                    BYTE    "zero_byte_psn", 0
                     BYTE    "zero_byte_close", 0
                     BYTE    "zero_table_may_row", 0
                     BYTE    "zero_table_unknown", 0
@@ -731,7 +731,8 @@ PRI cardLookupCase() | cardIdx, row, unnamed
     utils.evaluateSubValue(cards.tableBytes() // cards.RECORD_BYTES, @"the table's size is a whole number of records", 0)
     utils.evaluateSubValue(cards.nameCount(), @"the names list holds one name per row", cards.cardCount())
     utils.evaluateSubValue(cards.duplicateKeys(), @"no two rows hold the same key", 0)
-    utils.evaluateSubValue(cards.shadowedRows(), @"no MAY_FORMAT row lies within the near-miss distance of a never-format row or carries its serial number", 0)
+    utils.evaluateSubValue(cards.shadowedRows(), @"no MAY_FORMAT row holds a card the gate refuses", 0)
+    shadowChecks()
     utils.evaluateSubValue(cards.keyDistance(@cidViolet, @cidUnmarked), @"keyDistance() of the violet card and its unmarked twin: byte 11 one bit, byte 12 five", 6)
     unnamed := 0
     repeat row from 0 to TABLE_ROWS - 1
@@ -740,6 +741,38 @@ PRI cardLookupCase() | cardIdx, row, unnamed
     utils.evaluateSubValue(unnamed, @"every row has a name", 0)
     utils.evaluateSubBool(strcomp(cards.cardName(cards.cardCount()), @"unknown"), @"cardName() one past the last row", TRUE)
     utils.showSubTestResults()
+
+PRI shadowChecks()
+' Case 9, 4 of its sub-checks: shadowedRowsIn() counts a MAY_FORMAT row whose own card the gate
+' refuses. Each check takes a fresh copy of the card table into tabCopy, changes one MAY_FORMAT row
+' of it so that one rule alone refuses that row's card, and expects the count 1. Row 0 is the
+' violet card, which shares bytes 0-7 with the never-format row 2 and lies 6 bits from its key;
+' row 1 is the Gigastone 8 GB, which shares nothing with row 2.
+
+    shadowCopy()                                                ' row 0's byte 11 $0F to $0E: 5 bits from row 2's key (byte 12 alone), its CRC-7 recomputed
+    tabCopy[11] := $0E
+    tabCopy[15] := cards.cidCrcByte(@tabCopy)
+    utils.evaluateSubValue(cards.shadowedRowsIn(@tabCopy, cards.tableBytes()), @"shadowedRowsIn() of a MAY_FORMAT row NEAR_MISS_BITS bits from a never-format key", 1)
+    shadowCopy()                                                ' row 1's bytes 9-12 the never-format row's serial number, its CRC-7 recomputed
+    tabCopy[cards.RECORD_BYTES + 9] := $00
+    tabCopy[cards.RECORD_BYTES + 10] := $00
+    tabCopy[cards.RECORD_BYTES + 11] := $0E
+    tabCopy[cards.RECORD_BYTES + 12] := $2F
+    tabCopy[cards.RECORD_BYTES + 15] := cards.cidCrcByte(@tabCopy + cards.RECORD_BYTES)
+    utils.evaluateSubValue(cards.shadowedRowsIn(@tabCopy, cards.tableBytes()), @"shadowedRowsIn() of a MAY_FORMAT row that carries a never-format serial number", 1)
+    shadowCopy()                                                ' row 0 stores byte 15 as $00: its bytes 0-7 are row 2's, so its exact entry does not clear the failed CRC-7
+    tabCopy[15] := $00
+    utils.evaluateSubValue(cards.shadowedRowsIn(@tabCopy, cards.tableBytes()), @"shadowedRowsIn() of a MAY_FORMAT row that shares a never-format row's bytes 0-7 and stores a byte 15 that fails its CRC-7", 1)
+    shadowCopy()                                                ' row 1's key bytes all $55, its CRC-7 recomputed
+    bytefill(@tabCopy + cards.RECORD_BYTES, $55, cards.CID_KEY_BYTES)
+    tabCopy[cards.RECORD_BYTES + 15] := cards.cidCrcByte(@tabCopy + cards.RECORD_BYTES)
+    utils.evaluateSubValue(cards.shadowedRowsIn(@tabCopy, cards.tableBytes()), @"shadowedRowsIn() of a MAY_FORMAT row whose key bytes are all equal", 1)
+
+PRI shadowCopy()
+' tabCopy becomes a fresh copy of the card table, the bytes past it zero
+
+    bytefill(@tabCopy, 0, TABLE_ROWS * cards.RECORD_BYTES)
+    bytemove(@tabCopy, cards.tableAddress(), cards.tableBytes())
 
 PRI cardRowCase() | row, pos, stillFound, neverWrong, farWrong, crcFound, crcOpen, crcDamage
 ' Case 10: every row, looked up by its own CID and damaged at every key byte, one record of
@@ -770,7 +803,7 @@ PRI cardRowCase() | row, pos, stillFound, neverWrong, farWrong, crcFound, crcOpe
             makeVariant(@cidRow, pos, $01)
             if cards.findCard(@cidWork) <> cards.CARD_UNKNOWN
                 stillFound++
-            if pos < cards.CID_PRV                              ' bytes 0-7 changed: no row's model, a valid unknown CID; refused for a manufacturer ID of $00 or $FF, which no row names now, and for the never-format row, whose serial number and nearness it keeps
+            if pos < cards.CID_PRV                              ' bytes 0-7 changed: no row's model, a valid unknown CID; refused when the changed CID's manufacturer ID is $00 or $FF (no row holds the changed CID, so no exact MAY_FORMAT row clears it), and for the never-format row, whose serial number and nearness it keeps
                 if cards.neverFormat(@cidWork) <> ((cidWork[0] == $00 or cidWork[0] == $FF) or lookupz(row : FALSE, FALSE, TRUE, FALSE, FALSE, FALSE, FALSE, FALSE))
                     farWrong++
             elseif cards.neverFormat(@cidWork) <> lookupz(row : TRUE, FALSE, TRUE, FALSE, TRUE, FALSE, FALSE, FALSE)   ' bytes 8-14 changed: refused for the never-format card's model (the violet card's and the twin's own), and for the row whose manufacturer ID is $00

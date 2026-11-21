@@ -27,10 +27,11 @@
 ''      the raw FAT: the chain must be exactly ceil(384 / sectors-per-cluster) clusters, each one
 ''      the next, the last an end-of-chain mark, every one at cluster 3 or above, none the root
 ''      cluster, all inside the FAT;
-''   5. read raw the sector the geometry names as the file's first and require the marker there:
-''      the data-start arithmetic is confirmed by where the driver put the file, so a geometry read
-''      wrong refuses before a sector is written; and require the region inside the card, the
-''      volume (BPB_TotSec32) and partition 1;
+''   5. require the region inside the card, the volume (BPB_TotSec32) and partition 1, then read
+''      raw the sector the geometry names as the file's first and require the marker there: the
+''      data-start arithmetic is confirmed by where the driver put the file, so a geometry read
+''      wrong refuses before any raw sector is written (the only writes before it go through the
+''      file system: the scratch file, its marker and the volume's records of them);
 ''   6. pre-fill the region with the complement of each sector's pattern and read it back, so that
 ''      no sector can already hold what the load is about to write.
 ''
@@ -83,8 +84,9 @@
 '' the first E_CARD_WEDGED, so a card that fails every transfer costs a few timeouts. A phase that
 '' is not run prints skipped=.
 ''
-'' DESTRUCTIVE TO THE VOLUME'S FREE SPACE ONLY, and a mounted session marks the volume in use,
-'' so the volume is reformatted before anything that follows.
+'' DESTRUCTIVE TO THE VOLUME'S FREE SPACE ONLY by the addresses the arm writes to (on a card with
+'' cmd_crc=0 a corrupted command argument can place a write elsewhere, as above), and a mounted
+'' session marks the volume in use, so the volume is reformatted before anything that follows.
 ''
 '' *** $0000_0E2F IS NEVER WRITTEN. *** The CID is read before the mount (into a buffer cleared
 '' first, so an unread register is a zeroed one) and held to the card table's neverFormat(): a
@@ -122,7 +124,10 @@
 ''   HS-LOAD: default_reread mismatch_sectors=<n> errors=<n>      the region read again at the default rate
 ''   HS-LOAD: known_answer write=<code> read=<code> mismatch_bytes=<n>
 ''                                          mismatch_bytes is -1 when either transfer returned an
-''                                          error, so nothing was compared (the instrument is BROKEN)
+''                                          error: nothing was compared, the codes name the transfer
+''                                          that failed, and that is the card's result (the
+''                                          instrument stays ok; the host does not take the line
+''                                          as a known answer that crossed the card path)
 ''   HS-LOAD: closed close=<code> delete=<code> unmount=<code> stop=<code>   close and delete 0 when no file was open
 ''   instrument ok | instrument BROKEN: <reason>
 ''
@@ -137,7 +142,8 @@
 '' buffer cap; every refused read was refused by the driver and cleared the CMD18 record; the
 '' driver recorded every multi-block call that returned SUCCESS; with no error returned, every
 '' sector asked for was written and read; and one known-answer sector, written and read through
-'' the card at the end, comes back as the bytes a separate formula gives.
+'' the card at the end, comes back as the bytes a separate formula gives when both its transfers
+'' returned (a transfer that returned an error there, after the switch, is the card's result).
 ''
 '' =================================================================================================
 
@@ -269,8 +275,6 @@ DAT
     errCount      LONG    0
     firstErrCode  LONG    0
     bWedged       LONG    0                                     ' E_CARD_WEDGED was returned: the later phases are not run
-    zeroWritten   LONG    0                                     ' sectors in write calls that returned SUCCESS
-    partialWritten LONG   0                                     ' sectors the driver counted in write calls that did not
     multiWriteRuns LONG   0                                     ' CMD25 calls that returned SUCCESS
     multiWriteSeen LONG   0                                     ' ... of which the driver recorded the run's block count
     multiReadRuns LONG    0                                     ' CMD18 calls that returned SUCCESS
@@ -460,9 +464,7 @@ PRI runPhase(p_name, firstLba, count, bMulti, bWrite) | done, chunk, status, got
                 got := chunk
                 if status <> 0
                     got := sd.lastRawSectorCount()
-                    partialWritten += got
                 else
-                    zeroWritten += chunk
                     multiWriteRuns++
                     if sd.getLastCMD25SectorsWritten() == chunk
                         multiWriteSeen++
@@ -471,8 +473,6 @@ PRI runPhase(p_name, firstLba, count, bMulti, bWrite) | done, chunk, status, got
                 got := 1
                 if status <> 0
                     got := 0
-                else
-                    zeroWritten++
             nWritten += got
             phaseOk += got
         else
@@ -686,8 +686,10 @@ PRI knownAnswer(lba) | wst, rst, bad
 ' One sector of known-answer bytes (pat.knownFill(), a formula that shares no code with the pattern
 ' generator or the comparator), written and read back through the card and checked against the
 ' same formula by pat.knownMismatches(). A difference with both transfers returned is the
-' instrument's. A transfer that returned an error compared nothing: mismatch_bytes prints -1 and
-' the instrument is BROKEN, because no known answer crossed the card path.
+' instrument's. A transfer that returned an error compared nothing: mismatch_bytes prints -1, the
+' write and read codes name the transfer that failed, and the instrument stays ok. It runs after
+' the card has been in high speed, so an error here is a result about the card, judged with the
+' phases' results, and never relabels a card that failed as an unproven instrument.
 
     pat.knownFill(@wbuf)
     wst := sd.writeSectorRaw(lba, @wbuf)
@@ -698,10 +700,6 @@ PRI knownAnswer(lba) | wst, rst, bad
         bad := pat.knownMismatches(@rbuf)
         if bad > 0
             lines.setBrokenValue(@"the known-answer sector read back different bytes, count", bad)
-    elseif wst <> 0
-        lines.setBrokenValue(@"the known-answer sector could not be written, status", wst)
-    else
-        lines.setBrokenValue(@"the known-answer sector could not be read back, status", rst)
     fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"HS-LOAD: known_answer write=%d read=%d mismatch_bytes=%d", wst, rst, bad)
     lines.row()
 
@@ -720,8 +718,9 @@ PRI emitScratchFailure(handle, wrote, syncStatus)
 
 PRI prepareScratch(cardSectors) : base | handle, wrote, syncStatus, firstClus, p_fail, regionEnd
 ' Everything that is settled at the default rate: the scratch file made with its marker, synced
-' and found, the geometry read raw, the chain checked, the marker found raw where the geometry
-' says the file begins, the region bounded, the region pre-filled. Returns the region's first LBA, or -1
+' and found, the geometry read raw, the chain checked, the region bounded inside the card, the
+' volume and partition 1, then the marker found raw where the geometry says the file begins, the
+' region pre-filled. Returns the region's first LBA, or -1
 ' with the instrument marked BROKEN. The file's handle is left in scratchHandle.
 
     base := -1

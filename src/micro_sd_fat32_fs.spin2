@@ -1554,7 +1554,7 @@ DAT  ' ---- Singleton Control ----
 #endif
         last_cmd23_r1                           BYTE    0                        ' Last R1 from CMD23 (SET_BLOCK_COUNT): $00=accepted, $FF=not sent
         last_cmd23_verify                       BYTE    0                        ' Post-read verification byte: $FF=card stopped, other=still streaming
-        last_cmd23_used                         BYTE    FALSE                    ' TRUE if CMD23 path was used for the last multi-block read
+        last_cmd23_used                         BYTE    FALSE                    ' TRUE if the last multi-block read that addressed the card sent CMD23 and kept that path (see getLastCMD23Used())
         cmd13_reliable                          BYTE    TRUE                     ' FALSE if CMD13 probe failed at init (default: enabled)
         cmd23_supported                         BYTE    FALSE                    ' TRUE if the SCR advertises CMD23 and a real CMD23 at init was answered R1 $00
         card_warning_flags                      BYTE    CW_NONE                  ' Advisory bitmask (queried via cardWarnings())
@@ -5806,17 +5806,21 @@ PUB readSectorRaw(sector, p_buffer) : status
 '' before anything is sent to the card: it returns E_INVALID_PARAM at once. The driver does
 '' not leave this to the card, because cards report it in different ways and some not at
 '' all. The size comes from the card's CSD at init; on the rare card whose CSD could not be
-'' read then, or a card of exactly 2 TB, the size is not known and the card's own refusal is
-'' all there is. A read that does not return SUCCESS leaves p_buffer as it was given.
+'' read then, or whose CSD size decodes to 0 (C_SIZE $3F_FFFF, past the SDXC maximum), the size
+'' is not known and the card's own refusal is all there is. A read that does not return SUCCESS leaves p_buffer as it was given.
 ''
 '' The sector is always read from the card, so it holds only what has reached the card: data
 '' a write handle has buffered but not flushed is not in it until syncHandle(), sync() or
 '' closeFileHandle() has written it.
 ''
+'' With no worker running the call returns E_NOT_MOUNTED, which ERROR() also reports, sends
+'' nothing, and leaves p_buffer as it was given.
+''
 '' @param sector - Absolute LBA sector number
 '' @param p_buffer - Pointer to 512-byte buffer to receive data
 '' @returns status - SUCCESS (0) on success, negative error code on failure;
-''                   E_INVALID_PARAM if sector is past the card's end
+''                   E_INVALID_PARAM if sector is past the card's end;
+''                   E_NOT_MOUNTED if no worker is running
 
 ' Require worker cog to be running (no direct access allowed)
 
@@ -5860,11 +5864,15 @@ PUB writeSectorRaw(sector, p_buffer) : status
 '' returns E_INVALID_PARAM at once, and nothing is written. As for readSectorRaw(), this
 '' needs the size the card's CSD gave at init.
 ''
+'' With no worker running the call returns E_NOT_MOUNTED, which ERROR() also reports, and
+'' sends nothing.
+''
 '' @param sector - Absolute LBA sector number
 '' @param p_buffer - Pointer to 512 bytes of data to write
 '' @returns status - SUCCESS (0) on success, negative error code on failure;
 ''                   E_METADATA_PROTECTED if a filesystem is mounted and sector is below
-''                   its boot sector; E_INVALID_PARAM if sector is past the card's end
+''                   its boot sector; E_INVALID_PARAM if sector is past the card's end;
+''                   E_NOT_MOUNTED if no worker is running
 
 ' Require worker cog to be running (no direct access allowed)
 
@@ -6434,13 +6442,18 @@ PUB eraseBlockSectors() : sectors
 '' the last mount() or initCardOnly(), so it still answers after stop().
 ''
 '' @returns sectors - CSD SECTOR_SIZE + 1, in 512-byte sectors (see above: not an erase
-''                    block on SDHC/SDXC). Returns the default (128) if CSD has not been parsed.
+''                    block on SDHC/SDXC). Before any card's CSD has been parsed it returns
+''                    the default (128); after that, the value from the last CSD the driver
+''                    parsed, which is the previous card's if this card's CSD could not be read.
 
   sectors := card_erase_block_sectors
 
 PUB isHighSpeedActive() : bActive
 '' Check whether the CARD is in CMD6 high-speed mode -- entered by a verified
-'' attemptHighSpeed(), left by a later setSPISpeed() or by unmount().
+'' attemptHighSpeed(), left by a later setSPISpeed() or by unmount() (each sends the CMD6
+'' switch back), by stop() when the card answers its CMD0 idle, by the driver's own re-init
+'' of the card for a resend, and cleared at the start of every init. A stop() whose CMD0 is
+'' not answered idle leaves it TRUE: the card may still be in high-speed mode.
 ''
 '' This reports the card's MODE, not a clock threshold. The actual SPI frequency
 '' in high-speed mode depends on sysclk (320 MHz sysclk yields 40_000_000 Hz, not
@@ -7166,9 +7179,17 @@ PUB getLastCMD12PreCapture(p_dest)
   bytemove(p_dest, @cmd12_pre_capture, 7)
 
 PUB getLastCMD23Used() : used
-'' Get whether CMD23 path was used for the last multi-block read.
+'' Get whether the last multi-block read that addressed the card took the CMD23 path and kept it.
 ''
-'' @returns used - TRUE if CMD23 was sent before CMD18, FALSE if CMD12 path was used
+'' TRUE when that read sent CMD23 ahead of CMD18 and did not leave the CMD23 path: the byte
+'' clocked after its last block read $FF (getLastCMD23Verify()), or the read stopped short of
+'' its count, which infers nothing about CMD23. FALSE when it sent no CMD23 (the CMD12 path),
+'' or when it sent CMD23 and the byte after its last block showed the card still sending: that
+'' read is stopped with CMD12 and CMD23 is turned off for the session, and getLastCMD23R1()
+'' still holds the reply to the CMD23 it sent. A read refused before the card was addressed (a
+'' count of 0 or less, or a range past the card's end) leaves it as it was.
+''
+'' @returns used - TRUE when the read sent CMD23 and kept the CMD23 path; FALSE when it sent no CMD23, or sent it and was moved to the CMD12 stop
 
   used := last_cmd23_used
 
@@ -20529,8 +20550,12 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
       p_buf := @buf
       p_cache := @sec_in_buf
 
-  if sector <> LONG[p_cache]                                                    '  cache miss - must read from card
-    if pastCardEnd(sector, 1)                                                   '  refused before CMD17: the buffer and its tag stay as they are
+  ' -1 is also the tag of an empty buffer, and sector $FFFF_FFFF has the same 32-bit value, so
+  ' that sector is never a hit: a tag of -1 always means the buffer holds no sector, and a read
+  ' of $FFFF_FFFF (reachable when init learned no card size, so pastCardEnd() refuses nothing)
+  ' always goes to the card.
+  if sector <> LONG[p_cache] || sector == -1                                    '  cache miss - must read from card
+    if pastCardEnd(sector, 1)                                                  '  refused before CMD17: the buffer and its tag stay as they are
       DEBUG[CH_SECTOR]("  [readSector] REFUSING sector ", udec_(sector), " past the card's end (", udec_(card_sector_count), " sectors)")
       return E_BAD_CHAIN                                                        '  only the filesystem reaches here with such a sector: its chain or geometry named it (the raw read refuses it first)
     ' debug[CH_SECTOR]("  [readSector] Reading sector ", udec_(sector), " type=", udec_(buf_type), " p_buf=", uhex_(p_buf))
@@ -25152,7 +25177,9 @@ PRI checkCardStatus(caller) : status | r1, cmd_status, cmd13_do_check
 ' Send CMD13 to verify card status after operation - checks R2 response for errors.
 ' R2 response format: R1 byte + status byte.
 ' Call this after every write operation and after CMD12.
-' Skipped on cards where CMD13 was found unreliable at init (unless test_force_cmd13 is set).
+' Skipped on cards where CMD13 was found unreliable at init. Only an [SD_INCLUDE_INSTRUMENT]
+' build's cmd13_check_override changes that; a forged reply (test_force_cmd13) does not, so on
+' such a card no CMD13 is sent and the forgery is never taken.
 '
 ' *** A SKIPPED CHECK IS NOT A PASSED ONE, AND IT DOES NOT RETURN SUCCESS. *** SUCCESS is
 ' a claim that the card was asked and reported nothing wrong; a skip makes no such claim, so

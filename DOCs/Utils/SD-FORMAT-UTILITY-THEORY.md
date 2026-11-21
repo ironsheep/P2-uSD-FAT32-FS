@@ -39,10 +39,11 @@ and reads back through `readSectorRaw`.
 - The driver must be unmounted. While a filesystem is mounted, `initCardOnly()` returns `E_NOT_MOUNTED`.
 - If the driver's worker is already running, the pins must be its pins. Any other pin set returns `E_BAD_PIN_CONFIG`;
   call `stop()` first to move to other pins.
-- The top-level program defines `SD_INCLUDE_RAW` and `SD_INCLUDE_HEALTH`. The driver image a program shares is built
-  with the top-level file's feature set only, so the library's own defines do not reach it, and without those two the
-  program does not compile. `SD_INCLUDE_REGISTERS` as well makes the format read and print the card's CID before it
-  writes; `SD_format_card.spin2` defines all three.
+- A program that declares the driver itself (`micro_sd_fat32_fs`) as well as this utility must define
+  `SD_INCLUDE_RAW` and `SD_INCLUDE_HEALTH` in its top-level file. The driver image the two share is then built with the
+  top-level set, and without those two the program does not compile. A program that declares only this utility gets
+  them from the utility. `SD_INCLUDE_REGISTERS` in the top-level file makes the format read and print the card's CID
+  before it writes; `SD_format_card.spin2` defines all three.
 
 ## Layout
 
@@ -276,7 +277,11 @@ verification) and the driver's `stop()` both succeeded; otherwise `FORMAT FAILED
 The host reads these lines from the transcript: `tools/catalog_pass.sh` and `tools/catalog_generate.py` read the
 `CLOCK:` line, `Sectors/cluster:`, and `FORMAT SUCCESSFUL` or `FORMAT FAILED`; `tools/card_gate.py` reads the `REG-CID:`
 line (a `CID-READ:` line is no `REG-CID:` line, so the card is not named); `tools/run_regression.sh` reads `FORMAT
-SUCCESSFUL`, `FORMAT FAILED` and `Sectors/cluster:`.
+SUCCESSFUL`, `FORMAT FAILED` and `Sectors/cluster:`. `tools/catalog_pass.sh` (`format_refusal`) and
+`tools/run_regression.sh` (`_reformat_card`) read the bench build's `FORMAT-REFUSED reason=<word>`, and a refusal is
+never retried: in `catalog_pass.sh`, `reason=unread` blocks every later write and any other word ends the visit; in
+`run_regression.sh` any refusal ends the sweep. The bench build's `FORMAT-PERMITTED expect=$XXXX_XXXX` is read by no
+tool.
 
 ## The bench build
 
@@ -293,7 +298,7 @@ most significant digit as the PSN is written. For `$0000_0F14`:
 ```
 
 `run_test.sh` passes each with `-D <symbol>`. A position with no symbol stops the build with an error that names the
-position, and so does a build without `SD_INCLUDE_REGISTERS`. The digits are upper case. Each PSN gives its own binary,
+position, and so do a position given two symbols and a build without `SD_INCLUDE_REGISTERS`. The digits are upper case. Each PSN gives its own binary,
 so its md5 belongs to that card.
 
 **The rule.** After the card initialises the library reads the CID into a zeroed buffer and prints it, then refuses,
@@ -305,9 +310,16 @@ in this order:
 | `FORMAT-REFUSED reason=never-format` | The PSN is `$0000_0E2F`, or bytes 0-14 are that card's or differ from them in 5 bits or fewer |
 | `FORMAT-REFUSED reason=wrong-card` | The PSN is not the one the build was given |
 
+A card that no rule refuses is let through with the machine line `FORMAT-PERMITTED expect=$XXXX_XXXX`, the PSN the
+build was given, printed after the `REG-CID:` line and before the first write. Only the bench build prints it, so a
+transcript shows that the refusal was compiled in and which card it held. Which tools read these lines is in
+[The runner](#the-runner).
+
 The never-format rule is the card table's rule for its never-format row (`src/regression-tests/isp_rt_cards.spin2`,
 the same 15 key bytes and the same `NEAR_MISS_BITS` of 5), carried for that one card, because the shipped utility cannot
-declare the regression suites' table. The table's other rules (the CRC-7, the manufacturer ID, a near miss by model) are
+declare the regression suites' table. The utility's PSN, key and `NEAR_MISS_BITS` are a copy: the same values are in
+`isp_rt_cards.spin2`, `tools/card_gate.py` and `tools/test_card_gate.py`, and nothing compares the utility's copy with
+them, so a change is made in every holder (the utility's comments list them). The table's other rules (the CRC-7, the manufacturer ID, a near miss by model) are
 not carried: they need the table's `MAY_FORMAT` rows, and `tools/card_gate.py` has judged the card before the run.
 
 A refusal prints an `ERROR:` line that says why, then `Nothing was written to the card.`, and the format returns FALSE,

@@ -7,7 +7,8 @@
 The vectors live in src/regression-tests/apparatus/card_gate_vectors.txt (its header gives the line formats). Each carries
 the answer the gate must give: PERMIT, or REFUSE with the refusal word (REFUSE:near-miss). Spin2 cannot read a text file,
 so the apparatus holds a generated copy of them, with the refusal words in card_gate.WORDS order; tools/test_card_gate.py
-holds the copy to the file and runs the same vectors through card_gate.verdict_bytes().
+holds the copy to the file and runs the same vectors through card_gate.verdict() for the project's table and
+card_gate.verdict_bytes() for a scratch table. This script writes no file: its output is pasted into the apparatus.
 """
 
 import os

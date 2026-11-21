@@ -67,14 +67,20 @@
 '' the case N = 2^k). A point fails, and the run cannot print verified-to = claimed - 1, as soon as a
 '' later write lands on the sector an earlier point is read back from. One always does:
 ''   N < t:        witness sectors 0 and N both land on sector 0, and N is written after 0, so
-''                 witness sector 0 reads back sector N's pattern;
+''                 witness sector 0 no longer holds its own pattern;
 ''   N >= t, and N <= latPoints * t: let L be the smallest multiple of t at or above N. L is a
 ''                 lattice point, and N <= L < N + t <= 2N, so L lands on L - N, which lies in
-''                 [0, t): a witness sector, written before L and examined after it, reads L's
-''                 pattern;
+''                 [0, t): a witness sector, written before L and examined after it, no longer
+''                 holds its own pattern;
 ''   N > latPoints * t (N in the last cell): claimed - 1 lies in [N, 2N), so the last probe lands on
 ''                 claimed - 1 - N, which lies in [0, t) because claimed - 1 - latPoints * t < t: a
-''                 witness sector reads the last probe's pattern.
+''                 witness sector, written before the probe and examined after it, no longer holds
+''                 its own pattern.
+'' In each case that write, or a later one that lands on the same sector (a lattice point, a probe
+'' or a gap run), overwrote the witness sector, so it is not held and verified-to falls below
+'' claimed - 1. What the sector then reads is the last of those writes. wrap=yes needs it to be a
+'' witness sector's, a probe's or a lattice point's pattern (one patternOwner() names); a wrap seen
+'' only through a gap run's pattern shows as verified-to below claimed - 1 without an alias.
 '' The arithmetic needs only t <= N in the second case, 1 <= latPoints, and the first probe at or
 '' above t (so the witness and the probes are distinct sectors); MIN_CLAIMED makes the last two
 '' hold, and the claim's upper limit keeps t at or below WITNESS_MAX. It holds for every claim from
@@ -153,11 +159,12 @@
 '' pattern; the comparators report a planted one-byte difference at offsets 0, 300 and 511, the
 '' byte comparator a planted two-byte difference as two, and neither one on an exact copy; the
 '' pattern finder names the owner of an exact witness, probe or lattice pattern and none for a
-'' damaged one, an unplanted LBA or an empty buffer; no sector held its expected pattern before it
-'' was written; no machine line reached the buffer cap; one known-answer sector, written and read
-'' through the card, comes back as the bytes a separate formula gives; and stop() reports no
-'' failure. A known answer that could not be written or read is printed as skipped, and the host
-'' refuses it.
+'' damaged one, an unplanted LBA or an empty buffer; no probe or lattice point held its expected
+'' pattern before it was written (the witness block is not pre-filled; see THE PATTERNS); no
+'' machine line reached the buffer cap; one known-answer sector, written and read through the
+'' card, comes back as the bytes a separate formula gives; and stop() reports no failure. A known
+'' answer that was not run (the lowest probe, whose address it uses, did not hold) or whose write
+'' or read returned an error is printed as skipped, and the host refuses it.
 ''
 '' =================================================================================================
 
@@ -210,7 +217,7 @@ CON
 
     ' A phase stops probing after this many failed accesses in it.
     ERR_LIMIT       = 8
-    ' A CAP-PROGRESS line after this many probes, and after this many lattice points or gap runs.
+    ' A CAP-PROGRESS line after this many probes, and after this many lattice points, or gap or witness runs.
     PROGRESS_EVERY  = 8
     PROGRESS_LATTICE = 256
     PROGRESS_GAP    = 16
@@ -303,12 +310,10 @@ DAT
     nReadOk       LONG    0                                     ' probes whose second read returned SUCCESS
     nHeld         LONG    0
     nHeld1        LONG    0
-    nMismatch     LONG    0
     nLeftover     LONG    0                                     ' read matched its pattern although its write did not succeed
     nLatWritten   LONG    0
     nLatHeld      LONG    0
     nLatRead      LONG    0
-    nLatMismatch  LONG    0
     nLatLeftover  LONG    0
     aliasEvents   LONG    0                                     ' alias findings, a sector found twice counted twice
     aliasDistinct LONG    0                                     ' distinct sectors found carrying another point's pattern
@@ -432,9 +437,9 @@ PRI pointLba(idx) : lba
 
 
 PRI patternOwner(p_buf) : ownerLba | candidate, misCount, firstOff
-' The LBA of the probe or lattice point whose pattern fills the sector at p_buf whole, or -1. The
-' pattern's own first two longs name the point, and the whole sector is then compared with that
-' point's pattern.
+' The LBA of the witness sector, probe or lattice point whose pattern fills the sector at p_buf
+' whole, or -1. The pattern's own first two longs name the point, and the whole sector is then
+' compared with that point's pattern.
 
     ownerLba := -1
     candidate := LONG[p_buf][0]
@@ -772,7 +777,6 @@ PRI readProbes() | idx, writeStatus, readStatus, misCount, firstOff, ownerLba, b
                     else
                         nLeftover++
                 else
-                    nMismatch++
                     ownerLba := patternOwner(@rbuf)
                     if ownerLba >= 0
                         noteAlias(probeLba[idx], ownerLba)
@@ -885,7 +889,6 @@ PRI readLattice() | idx, lba, status, misCount, firstOff, ownerLba
                     else
                         nLatLeftover++
                 else
-                    nLatMismatch++
                     ownerLba := patternOwner(@rbuf)
                     if ownerLba >= 0
                         noteAlias(lba, ownerLba)
