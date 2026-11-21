@@ -527,7 +527,18 @@ def census_text(hs_ok=1, hs_err=0, active=1, warnings=0, caps=8, crc_hs="0/0", f
     if end:
         lines.append("END_SESSION")
     lines = [l for l in lines if not any(l.strip().startswith(p) for p in omit)]
-    return cog(lines)
+    return cog([census_card_tag(l) for l in lines])
+
+
+CENSUS_TAGGED = re.compile(r"^(CLOCK:|CARD-DRV:|HS-VERIFY-SECTOR:|CATALOG-CARD:|CATALOG-ROW: instr=census|STOP:)")
+
+
+def census_card_tag(line, number=1):
+    """The census line with the card=<n> the census ends each of those lines in (SD_card_census.spin2 cardRow()); any other
+    line, and one that already ends so, as it is."""
+    if CENSUS_TAGGED.match(line) and not re.search(r"\scard=\d+\s*$", line):
+        return "%s card=%d" % (line.rstrip(), number)
+    return line
 
 
 def noinit_census():
@@ -537,7 +548,7 @@ def noinit_census():
         reason = re.findall(r'@"(the card did not initialize[^"]*)"', handle.read())
     if len(reason) != 1:
         raise AssertionError("the census's did-not-initialize reason is not in its source exactly once")
-    return ["CENSUS-NOINIT: status=-8 probe=stale", instrument_line(CENSUS_SOURCE, "STOP:", 0, 0, 0),
+    return ["CENSUS-NOINIT: status=-8 probe=stale", census_card_tag(instrument_line(CENSUS_SOURCE, "STOP:", 0, 0, 0)),
             "instrument BROKEN: " + reason[0], "END_SESSION"]
 
 
@@ -551,11 +562,12 @@ def load_text(errors=0, mism=0, skipped=None, instrument="instrument ok", omit=(
               clock_dropped=0, reread=(0, 0), known=(0, 0, 0), prefill=(384, 384, 0, 0, 0), active_end=1, back=(25000000, 0),
               closed=(0, 0, 0, 0), phase_skipped=None, written=384, read=768, bytes_compared=393216, multiblock=(4, 4, 6, 6),
               scratch=None, refused=None, phases=LOAD_PHASE_NAMES, psn="00000F14", cmd_crc=1,
-              read_records=(12, 0, 0, 0, 0, 1, 0), wedged=None):
+              read_records=(6, 0, 0, 0, 0, 1, 0), wedged=None, wedge_skips=False):
     """A load-arm transcript of the shape SD_hs_load_arm.spin2 prints, every machine line built from the program's own format
     string. The keyword arguments are the one-fault knobs: errors/mism per phase, retries (crc_mismatch, read_retry,
     write_retry), read_records (reads, fail_path_5, status_unverified, reply_fault, cmd23_lost, cmd23_at_start,
     cmd13_unreliable), wedged (the card_wedged line's at and call, printed before the closed line; None prints none),
+    wedge_skips (the default_reread and known_answer lines as the arm prints them once the card has wedged, skipped=wedged),
     dropped (a phase's clock_dropped), clock_dropped (the clock line's), reread (mismatch_sectors, errors),
     known (write, read, mismatch_bytes), prefill (sectors, complement_ok, expected_match, other, errors), active_end, back (the
     returned line's spi_hz, active), closed, phase_skipped (the first phase's skipped= word), scratch (a failed scratch's
@@ -584,8 +596,13 @@ def load_text(errors=0, mism=0, skipped=None, instrument="instrument ok", omit=(
         lines.append(instrument_line(LOAD_SOURCE, "HS-LOAD: clock", 43750000, 43750000, active_end, 43750000, 43750000, clock_dropped))
         lines.append(instrument_line(LOAD_SOURCE, "HS-LOAD: retries", *retries))
         lines.append(instrument_line(LOAD_SOURCE, "HS-LOAD: read_records", *read_records))
-        lines.append(instrument_line(LOAD_SOURCE, "HS-LOAD: default_reread", *reread))
-        lines.append(instrument_line(LOAD_SOURCE, "HS-LOAD: known_answer", *known))
+        if wedge_skips:
+            lines.append(instrument_line(LOAD_SOURCE, "HS-LOAD: default_reread mismatch_sectors=0 errors=0 skipped=", "wedged"))
+            lines.append(instrument_line(LOAD_SOURCE, "HS-LOAD: known_answer write=%d read=%d mismatch_bytes=-1 skipped=",
+                                         -11, -11, "wedged"))
+        else:
+            lines.append(instrument_line(LOAD_SOURCE, "HS-LOAD: default_reread mismatch_sectors=%d", *reread))
+            lines.append(instrument_line(LOAD_SOURCE, "HS-LOAD: known_answer write=%d read=%d mismatch_bytes=%d", *known))
         lines.append(instrument_line(LOAD_SOURCE, "HS-LOAD: returned", *back))
         if wedged:
             lines.append(instrument_line(LOAD_SOURCE, "HS-LOAD: card_wedged", wedged[0], wedged[1], -11))
@@ -930,7 +947,7 @@ class Classification(unittest.TestCase):
         with open(LOAD_SOURCE, encoding="utf-8") as handle:
             text = handle.read()
         self.assertIn("bad := -1", text)
-        self.assertEqual(instrument_line(LOAD_SOURCE, "HS-LOAD: known_answer", -7, 0, -1),
+        self.assertEqual(instrument_line(LOAD_SOURCE, "HS-LOAD: known_answer write=%d read=%d mismatch_bytes=%d", -7, 0, -1),
                          "HS-LOAD: known_answer write=-7 read=0 mismatch_bytes=-1")
 
     def test_each_misbehaviour_the_card_shows_is_switches_but_misbehaves(self):
@@ -965,7 +982,7 @@ class Classification(unittest.TestCase):
     def test_a_read_the_drivers_records_flag_is_the_cards_failure(self):
         self.assertIs(CG.load_judgement(self.parse(load_text()))[0], True)
         for index, key in enumerate(("fail_path_5", "status_unverified", "reply_fault", "cmd23_lost"), 1):
-            records = [12, 0, 0, 0, 0, 1, 0]
+            records = [6, 0, 0, 0, 0, 1, 0]
             records[index] = 2
             verdict, failures, _ = CG.load_judgement(self.parse(load_text(read_records=tuple(records))))
             self.assertIs(verdict, False, key)
@@ -978,7 +995,9 @@ class Classification(unittest.TestCase):
         line = [l for l in whole.splitlines() if "HS-LOAD: read_records" in l][0]
         cases = {"no line": load_text(omit=("HS-LOAD: read_records",)),
                  "no cmd13_unreliable": whole.replace(line, line.replace(" cmd13_unreliable=0", "")),
-                 "reads damaged": whole.replace(line, line.replace("reads=12", "reads=1x")),
+                 "reads damaged": whole.replace(line, line.replace("reads=6", "reads=1x")),
+                 "no read counted beside read_runs=6": whole.replace(line, line.replace("reads=6", "reads=0")),
+                 "fewer reads than read_runs": whole.replace(line, line.replace("reads=6", "reads=5")),
                  "fail_path_5 absent": whole.replace(line, line.replace(" fail_path_5=0", ""))}
         for key in ("status_unverified", "reply_fault", "cmd23_lost"):
             cases[key + " damaged"] = whole.replace(line, line.replace(" %s=0" % key, " %s=q" % key))
@@ -997,6 +1016,14 @@ class Classification(unittest.TestCase):
             verdict, failures, _ = CG.load_judgement(self.parse(load_text(wedged=(at, call), **kw)))
             self.assertIs(verdict, False, at)
             self.assertIn("the card wedged at=%s call=%s" % (at, call), failures, at)
+        # once the card has wedged the arm prints its re-read and known-answer lines with skipped=wedged instead of making
+        # those calls: the card's failure, with or without the card_wedged line, never an unproven run
+        for wedged in (("multi_read", "readSectorsRaw"), None):
+            verdict, failures, _ = CG.load_judgement(self.parse(load_text(wedged=wedged, wedge_skips=True)))
+            self.assertIs(verdict, False, wedged)
+            self.assertTrue(any("wedged" in x for x in failures), (wedged, failures))
+            cls, why = self.cls(wedged=wedged, wedge_skips=True)
+            self.assertEqual(cls, "switches but misbehaves", (wedged, why))
 
     def test_a_known_answer_byte_difference_with_both_transfers_returned_is_the_arms_fault(self):
         # the arm makes itself BROKEN when the known answer reads back different bytes over two transfers that returned
@@ -1616,10 +1643,11 @@ class CheckStep(unittest.TestCase):
         base = census_text()
         prefix = "[2026-11-20T10:00:00.000] Cog0  "
         cases = {
-            "a second CLOCK": (base.replace("CLOCK: 320000000\n", "CLOCK: 320000000\n" + prefix + "CLOCK: 300000000\n", 1), "two different CLOCK lines"),
+            "a second CLOCK": (base.replace("CLOCK: 320000000 card=1\n", "CLOCK: 320000000 card=1\n" + prefix + "CLOCK: 300000000 card=1\n", 1),
+                               "two different CLOCK lines"),
             "a second capability row": (base + [l for l in base.splitlines() if "op=capability" in l][0].replace("caps=8", "caps=10") + "\n",
                                         "two different capability row lines"),
-            "a second STOP": (base.replace("instrument ok", "STOP: status=-1 crc_on_after_stop=0 hs_active_after_stop=0\ninstrument ok"),
+            "a second STOP": (base.replace("instrument ok", "STOP: status=-1 crc_on_after_stop=0 hs_active_after_stop=0 card=1\ninstrument ok"),
                               "two different STOP lines"),
             "a second REG-CSD": (base.replace("  REG-OCR:", "  REG-CSD: " + CLOUDISK["CSD"] + "\n" + prefix + "  REG-OCR:"), "two different REG-CSD lines"),
             "a damaged REG-SCR token": (base.replace(VIOLET["SCR"], VIOLET["SCR"].replace("$C5", "$C5Z")), "REG-SCR line is damaged"),
@@ -1632,9 +1660,17 @@ class CheckStep(unittest.TestCase):
             unfit = CG.transcript_unfit(CG.parse_log(self.write("u.log", text)), "00000F14", kind="census")
             self.assertTrue(unfit and (phrase.split(" line")[0] in unfit), (what, unfit))
         # the same line printed twice, word for word, says nothing new
-        twice = base.replace("instrument ok", "STOP: status=0 crc_on_after_stop=0 hs_active_after_stop=0\ninstrument ok")
-        self.assertEqual(twice.count("STOP: status=0 crc_on_after_stop=0 hs_active_after_stop=0"), 2)
+        twice = base.replace("instrument ok", "STOP: status=0 crc_on_after_stop=0 hs_active_after_stop=0 card=1\ninstrument ok")
+        self.assertEqual(twice.count("STOP: status=0 crc_on_after_stop=0 hs_active_after_stop=0 card=1"), 2)
         self.assertIsNone(CG.transcript_unfit(CG.parse_log(self.write("t.log", twice)), "00000F14", kind="census"))
+        # a census line cut in capture (no card=<n> at its end) is a canary and unfit, as a damaged register is: a value in
+        # it may read as a smaller one
+        cut = base.replace("hs_active_after_stop=0 card=1", "hs_active_after_stop=0")
+        self.assertNotEqual(cut, base)
+        out = self.check("4", "00000F14", cut)
+        self.assertTrue(any(l.startswith("CANARY") and "does not end in card=<n>" in l for l in out), out)
+        unfit = CG.transcript_unfit(CG.parse_log(self.write("c.log", cut)), "00000F14", kind="census")
+        self.assertTrue(unfit and "does not end in card=<n>" in unfit, unfit)
         # a damaged register is not read at all, never shortened
         f = CG.parse_log(self.write("d.log", cases["a damaged REG-SCR token"][0]))
         self.assertNotIn("SCR", f["regs"])

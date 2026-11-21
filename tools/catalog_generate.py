@@ -503,9 +503,10 @@ def card_class(ocr, csd):
     """SDSC, SDHC or SDXC: the OCR's CCS bit, then capacity, as SD_card_identify decides: SDXC from SDXC_MIN_SECTORS
     sectors up (section 5.3.3: "The Minimum user area size of SDXC Card is 67,108,864 sectors (32GB)", C_SIZE $00FFFF),
     SDHC below it. The CCS bit is valid only once the card's power-up routine is finished (OCR bit 31, Table 5-1); with
-    that bit clear the class is unknown. A CSD the driver gives no size for is "unknown" here too, as SD_card_identify
-    prints it: a version 2.0 C_SIZE of $3F_FFFF (past the SDXC maximum $3F_FEFF), a version 1.0 READ_BL_LEN outside
-    9..11 (Table 5-8), or a structure the driver does not decode (2, 3)."""
+    that bit clear the class is unknown. A CSD the driver gives no size for is "unknown" here too: a version 2.0 C_SIZE
+    of $3F_FFFF (past the SDXC maximum $3F_FEFF), a version 1.0 READ_BL_LEN outside 9..11 (Table 5-8), or a structure
+    the driver does not decode (2, 3). The class is the driver's, so it is read from the CSD by the driver's rules, not
+    from what an instrument printed for a CSD the driver gives no size."""
     if ocr is not None:
         if not ocr["powerup_done"]:
             return "unknown"
@@ -573,6 +574,8 @@ def psn_text(raw):
 # The lines an instrument prints once (besides CLOCK, CATALOG-CARD, the two capability and probe rows, every HS-LOAD word but
 # progress and the phases, CAPACITY and the REG- lines, which parse_log() checks where it reads them). CAP-PROGRESS,
 # CAP-PROBE and CAP-ALIAS are printed many times and are not in the list.
+_CENSUS_TAGGED = re.compile(r"^(CLOCK|CARD-DRV|HS-VERIFY-SECTOR|CATALOG-CARD|CATALOG-ROW|STOP):")
+_CENSUS_TAG_END = re.compile(r"\scard=\d+\s*$")
 _SINGLE_LINE_KINDS = re.compile(r"^(CAP-(?:PLAN|PREFILL|READBACK|LATTICE|SUMMARY|ERRORS|WITNESS|SELFCHECK|CLOSED)|CARD|STOP|"
                                 r"CARD-DRV|MBR-READ|VBR-READ|IDENTIFY-RESULT|ID-READ|HS-VERIFY-SECTOR|CENSUS-NOINIT|L1|L3|L4|"
                                 r"CRC-SCAN|SILICON-KEY|CARD-ID):")
@@ -585,7 +588,9 @@ def parse_log(path):
     recorded in f["repeated"] (the later line's value is the one kept, and neither can be trusted), a REG- line with a
     token that is not '$hh' or a byte count its register does not have in f["damaged_reg"] (and no bytes are kept for
     it), and a CATALOG-CARD psn= and an L1 SN: that differ in f["psn_conflict"]; transcript_unfit() refuses all three (the
-    third through the L1 claim) and check_step() names each."""
+    third through the L1 claim) and check_step() names each. A census line that does not end in card=<n> (CLOCK:,
+    CARD-DRV:, HS-VERIFY-SECTOR:, CATALOG-CARD:, a CATALOG-ROW of instr=census, STOP:) is recorded in f["cut_line"], and
+    both refuse the transcript for it."""
     lines = read_lines(path)
     f = {"path": path, "lines": lines, "regs": {}, "rows": [], "answers": False, "hs_evidence": {}, "repeated": []}
     first = {}
@@ -595,6 +600,13 @@ def parse_log(path):
             first[kind] = value
         elif first[kind] != value and kind not in f["repeated"]:
             f["repeated"].append(kind)
+
+    # a census ends CLOCK:, CARD-DRV:, HS-VERIFY-SECTOR:, CATALOG-CARD:, each CATALOG-ROW of instr=census and STOP: with
+    # card=<n>, so a reader can tell that the line was printed to its end; one that does not end so was cut in capture
+    # (or is older than the tag), and a value in it may read as a smaller one
+    untagged = [line for line in lines
+                if _CENSUS_TAGGED.match(line) and not _CENSUS_TAG_END.search(line)
+                and (not line.startswith("CATALOG-ROW:") or kv(line).get("instr") == "census")]
 
     hs_stage = 0
     for line in lines:
@@ -681,6 +693,7 @@ def parse_log(path):
                 f["load_prefill"] = entry
             elif word == "known_answer":
                 f["load_known_answer"] = entry
+                f["load_known_answer_skipped"] = kv(body).get("skipped")      # a word: ints() leaves it out
             elif word == "progress":
                 pass                                  # keeps the log growing for the runner's silence watchdog; no verdict
             elif word == "retries":
@@ -692,6 +705,7 @@ def parse_log(path):
                 f["load_card_wedged"] = kv(body)     # at= and call= are words: the line is kept as its text values
             elif word == "default_reread":
                 f["load_default_reread"] = entry
+                f["load_default_reread_skipped"] = kv(body).get("skipped")
             elif "phase" in kv(body):
                 f.setdefault("load_phases", []).append(
                     {k: (int(v) if _DECIMAL.fullmatch(v) else v) for k, v in kv(body).items()})
@@ -852,6 +866,8 @@ def parse_log(path):
         if line == "END_SESSION":
             f["end_session"] = True
     f["hs_stage"] = hs_stage
+    if untagged and (f.get("tool") == "card_census" or any(r.get("instr") == "census" for r in f["rows"])):
+        f["cut_line"] = untagged[0]
     if f.get("l1_psn") and f.get("psn") and f["l1_psn"] != f["psn"]:
         f["psn_conflict"] = (f["psn"], f["l1_psn"])         # the CATALOG-CARD psn= and the L1 SN: name two cards
     # An identify that prints IDENTIFY-RESULT says in it whether the card answered; an L1 line alone is not that.
@@ -1078,6 +1094,14 @@ def load_judgement(load):
         # printed once, at the first E_CARD_WEDGED after the switch, wherever it came: a phase, the return to the default
         # rate or the close-down; it is the card's result in each
         failures.append("the card wedged at=%s call=%s" % (wedged.get("at", "absent"), wedged.get("call", "absent")))
+    else:
+        # once the card has wedged the arm does not make the default-rate re-read and known-answer calls: it prints those
+        # lines with skipped=wedged, and that is the card's failure, not a measurement that was left out
+        for name, key in (("default-rate re-read", "load_default_reread_skipped"),
+                          ("known-answer", "load_known_answer_skipped")):
+            if load.get(key) == "wedged":
+                failures.append("the card wedged (the %s line says skipped=wedged)" % name)
+                break
     reread = load.get("load_default_reread")
     if (need(reread, "mismatch_sectors") or 0) > 0 or (need(reread, "errors") or 0) > 0:
         failures.append("the default-rate re-read differs from what was written or failed (mismatch_sectors=%s errors=%s): "
@@ -1149,6 +1173,13 @@ def load_judgement(load):
         for key in ("reads",) + LOAD_READ_RECORD_FLAGS:
             if need(records, key) is None:
                 unproven.append("read_records %s is absent or not a number: a flagged read is not ruled out" % key)
+        # the arm counts a read in the records apart from the multi-block runs it counts, so the records cannot cover fewer
+        # reads than there were multi-block read runs
+        reads = need(records, "reads")
+        read_runs = mb.get("read_runs") if mb is not None else None
+        if reads is not None and isinstance(read_runs, int) and (reads < read_runs or (read_runs > 0 and reads == 0)):
+            unproven.append("read_records reads=%d is below the multi-block read runs (read_runs=%d): the driver's records "
+                            "were read for fewer of the multi-block reads than ran" % (reads, read_runs))
     if clock is None or "clock_dropped" not in clock or any("clock_dropped" not in ph for ph in phases):
         unproven.append("clock_dropped is not reported on the clock line and on every phase")
     for ph in phases:
@@ -1429,6 +1460,9 @@ def check_step(step, psn, path, run_exit, expect, cold_path=None, census_path=No
         for name in f.get("damaged_reg", []):
             canary("the REG-%s line is damaged (a token that is not $hh, or not the register's byte count): its bytes are not read"
                    % name)
+        if f.get("cut_line"):
+            canary("a census line does not end in card=<n>, so it was cut in capture or predates the tag, and a value in it may "
+                   "read as a smaller one: %s" % f["cut_line"][:60])
         if f.get("psn_conflict"):
             canary("the CATALOG-CARD psn=%s and the L1 line's SN %s name two cards" % f["psn_conflict"])
 
@@ -2054,6 +2088,8 @@ def transcript_unfit(f, psn, require_end=True, kind=None):
         return "two different %s lines: the transcript states two values and neither can be taken" % f["repeated"][0]
     if f.get("damaged_reg"):
         return "its REG-%s line is damaged (a token that is not $hh, or not the register's byte count)" % f["damaged_reg"][0]
+    if f.get("cut_line"):
+        return "a census line does not end in card=<n>, so it was cut in capture or predates the tag: %s" % f["cut_line"][:60]
     if kind in ("load", "capacity") and f.get("instrument_psn") is None and f.get("instrument_psn_invalid") is None:
         return "it prints no CARD: psn= line, so nothing ties it to the folder's card"
     if kind in ("cold", "census", "closing") and "noinit" not in f and not any(v is not None for _, v in claims) \
@@ -4016,6 +4052,8 @@ def card_row(path, expect, cold_path=None, table_path=None):
         unread("class", "catalog_expect.json flags the card counterfeit: the capacity its registers state is not evidence of its class")
     elif cls == "unknown":
         unread("class", "OCR power-up bit (31) is clear, so CCS is not valid" if ocr is not None and not ocr["powerup_done"]
+               else "the CSD states a size the driver does not decode (a version 2.0 C_SIZE of $3F_FFFF, a version 1.0 "
+                    "READ_BL_LEN outside 9..11, or a CSD_STRUCTURE of 2 or 3)" if csd is not None
                else "no OCR/CSD pair that names a capacity")
     else:
         answers["class"] = "CLASS_" + cls

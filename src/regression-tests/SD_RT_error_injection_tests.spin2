@@ -2491,9 +2491,9 @@ PRI testMisalignedWrite(testSector, runState) : outcome | bCrcWasOn, premiseStat
 ' clean R1; a refusal (E_CRC_ERROR on the frame's CRC-7, E_NOT_SUPPORTED with a fatal bit) or no
 ' reply (E_TIMEOUT) leaves checking as it was. So the premise holds when the call answers as
 ' documented and checking reads off after it, a refusal on a card whose checking was already off
-' included. Where the card refused or did not answer and checking is still on, the test is NOT RUN
-' for the card's state, before anything is written; an answer the contract does not allow fails
-' it. It writes the scratch
+' included. Where the card refused or did not answer and checking still reads on, the test is NOT
+' RUN for the card's state, before anything is written (after no answer the card is also probed);
+' an answer the contract does not allow fails it. It writes the scratch
 ' pair, so it is skipped, with its test counted, when the run state is not GROUP_DONE or the pair
 ' is no longer free, and it is NOT RUN, before anything is written, on a card whose write-CRC
 ' measurement found it refusing a bad CRC with CMD59 already off: turning CMD59 off then does not
@@ -2577,18 +2577,29 @@ PRI testMisalignedWrite(testSector, runState) : outcome | bCrcWasOn, premiseStat
     ' to SUCCESS: SUCCESS with checking now off, or E_CRC_ERROR, E_NOT_SUPPORTED or E_TIMEOUT with
     ' checking as it was, and ERROR() naming the status on each. The premise holds when the answer
     ' is one of those and checking reads off after it. Where the card refused or did not answer and
-    ' checking is still on, the premise is the card's to deny: the test is NOT RUN for the card's
-    ' state with the status printed, before anything is written, and nothing needs giving back,
-    ' since checking is as the mount chose it. An answer the contract does not allow fails the
-    ' test: the limbs are not run, and the CRC setting the mount chose is given back and judged.
+    ' checking still reads on, the premise is the card's to deny: the test is NOT RUN for the card's
+    ' state with the status printed, before anything is written. A refusal leaves the card as the
+    ' mount chose it. After E_TIMEOUT no R1 came, so whether the card took the CMD59(0) is not
+    ' known and the driver's record may not match the card: the CMD59(1) is sent to bring the card
+    ' to the record (printed, not scored, since the test scores nothing here), and the card is
+    ' probed, so a card that stopped answering is reported as lost. An answer the contract does
+    ' not allow fails the test: the limbs are not run, and the CRC setting the mount chose is
+    ' given back and judged.
     bCrcWasOn := sd.commandCRCChecking()                                       ' the mount's choice for this card, restored after limb 5
     premiseStatus := sd.setCommandCRCChecking(false)                            ' premise (1), by construction
     premiseErr := sd.ERROR()
     bCrcAfterOff := sd.commandCRCChecking()
     bPremiseLaw := (premiseStatus == sd.SUCCESS AND premiseErr == premiseStatus AND bCrcAfterOff == 0) OR ((premiseStatus == sd.E_CRC_ERROR OR premiseStatus == sd.E_NOT_SUPPORTED OR premiseStatus == sd.E_TIMEOUT) AND premiseErr == premiseStatus AND (bCrcAfterOff <> 0) == (bCrcWasOn <> 0))
     if bPremiseLaw AND premiseStatus <> sd.SUCCESS AND bCrcAfterOff <> 0
-        skipPremise(@ttlMisWrite, utils.NEEDS_CARD_STATE, @"cmd59_off_status", premiseStatus, @"the card refused or did not answer the CMD59(0) that turns its CRC checking off, and checking is still on, so the premise of this group (the card not checking the write CRC) is not established")
+        skipPremise(@ttlMisWrite, utils.NEEDS_CARD_STATE, @"cmd59_off_status", premiseStatus, @"the card refused or did not answer the CMD59(0) that turns CRC checking off; commandCRCChecking() still reads on (the driver's record; after no reply the card's own state is not known), so the card is not established as not checking the write CRC")
         utils.noteValues3(@"  [misaligned-write] setCommandCRCChecking(false) returned %d, ERROR() %d, checking after it %d (-1 = on)", premiseStatus, premiseErr, bCrcAfterOff)
+        if premiseStatus == sd.E_TIMEOUT
+            restoreStatus := sd.setCommandCRCChecking(true)
+            utils.noteValues2(@"  [misaligned-write] after the unanswered CMD59(0), setCommandCRCChecking(true) returned %d, checking reads %d (-1 = on)", restoreStatus, sd.commandCRCChecking())
+            utils.checkGuard(@spanBuffer_guard, @"spanBuffer guard")
+            ifnot cardAnswers(testSector)
+                return cardLostLine(@"the misaligned write test", testSector)
+            return GROUP_DONE
         utils.checkGuard(@spanBuffer_guard, @"spanBuffer guard")
         return GROUP_DONE
     bPremise := bPremiseLaw AND bCrcAfterOff == 0
@@ -2678,13 +2689,12 @@ PRI testMisalignedWrite(testSector, runState) : outcome | bCrcWasOn, premiseStat
         utils.evaluateSubBool(bEdgesCaptured AND edgesUnchanged(testSector), @"the sectors before and after the pair hold what they held before the group wrote", true)
 
     ' Give the card back the CRC checking the mount chose, so cleanup and anything after it run
-    ' in the shipping configuration where the card takes it. Where the mount left checking on,
-    ' the CMD59(1) is judged against the setter's contract, not pinned to SUCCESS: SUCCESS with
-    ' checking now on, or E_CRC_ERROR, E_NOT_SUPPORTED or E_TIMEOUT with checking as it was, and
-    ' ERROR() naming the status. A refusal is the card's (or, on a CW_NO_CMD_CRC card, the
-    ' driver's own) and fails nothing; the status and the checking state are printed, so it shows.
-    ' An answer the contract does not allow fails the test. Where the mount left checking off,
-    ' nothing is sent and checking must read off.
+    ' in the shipping configuration. Where the mount left checking on, the CMD59(1) must return
+    ' SUCCESS with checking now on, and ERROR() equal to it. A refusal (E_CRC_ERROR,
+    ' E_NOT_SUPPORTED, E_TIMEOUT) leaves checking off, as this group set it, so every later group
+    ' would run outside the shipping configuration: that fails the test, and the status and the
+    ' checking state are printed. Where the mount left checking off, nothing is sent and checking
+    ' must read off.
     restoreStatus := sd.SUCCESS
     restoreErr := sd.SUCCESS
     bRestoreBefore := sd.commandCRCChecking()
@@ -2694,7 +2704,7 @@ PRI testMisalignedWrite(testSector, runState) : outcome | bCrcWasOn, premiseStat
     bRestoreAfter := sd.commandCRCChecking()
     utils.noteValues5(@"  [misaligned-write] CRC checking restore: status %d, ERROR() %d, checking before %d, after %d, as the mount chose %d", restoreStatus, restoreErr, bRestoreBefore, bRestoreAfter, bCrcWasOn)
     if bCrcWasOn
-        utils.evaluateSubBool(restoreErr == restoreStatus AND ((restoreStatus == sd.SUCCESS AND bRestoreAfter <> 0) OR ((restoreStatus == sd.E_CRC_ERROR OR restoreStatus == sd.E_NOT_SUPPORTED OR restoreStatus == sd.E_TIMEOUT) AND (bRestoreAfter <> 0) == (bRestoreBefore <> 0))), @"restore: the CMD59(1) that gives back the mount's choice answers as setCommandCRCChecking() documents (SUCCESS with checking on, or a refusal with checking as it was)", true)
+        utils.evaluateSubBool(restoreStatus == sd.SUCCESS AND restoreErr == restoreStatus AND bRestoreAfter <> 0, @"restore: the CMD59(1) that gives back the mount's choice returns SUCCESS and checking reads on", true)
     else
         utils.evaluateSubBool(bRestoreAfter, @"restore: the mount left checking off, nothing is sent, and commandCRCChecking() reads off", false)
 
@@ -2704,8 +2714,9 @@ PRI testMisalignedWrite(testSector, runState) : outcome | bCrcWasOn, premiseStat
     utils.evaluateSubBool(utils.checkGuard(@spanBuffer_guard, @"spanBuffer guard"), @"spanBuffer guard intact after the stall and misaligned groups", true)
     utils.showSubTestResults()
     ' The probe asks about the card only when a call made after the armed one failed, or the
-    ' premise call did: the armed call always fails, so its status says nothing about the card.
-    if premiseStatus <> sd.SUCCESS OR mbRecoverReadStatus <> sd.SUCCESS OR mbRecoverWriteStatus <> sd.SUCCESS
+    ' premise call or the restore did: the armed call always fails, so its status says nothing
+    ' about the card.
+    if premiseStatus <> sd.SUCCESS OR restoreStatus <> sd.SUCCESS OR mbRecoverReadStatus <> sd.SUCCESS OR mbRecoverWriteStatus <> sd.SUCCESS
         ifnot cardAnswers(testSector)
             return cardLostLine(@"the misaligned write test", testSector)
 

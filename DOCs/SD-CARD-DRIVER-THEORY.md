@@ -945,7 +945,8 @@ it works whatever the pipeline depth. Then:
 - If sectors were missing, the call fails, `lastRawSectorCount()` names the sectors that did
   validate, and the card's state is in doubt: the state is unknown and the next call runs the
   recovery ladder first. The failure keeps the cause that cut the stream short -- a data CRC
-  mismatch (path 7, `E_CRC_ERROR`) or a data token that did not come (path 2) -- and only a
+  mismatch (path 7, `E_CRC_ERROR`) or a data token that did not come or was an error token
+  (path 2) -- and only a
   short stream with no cause of its own is reported as the stop's (path 3, `E_IO_ERROR`).
 
 The tolerance code is unreachable on a card that answers CMD12 cleanly.

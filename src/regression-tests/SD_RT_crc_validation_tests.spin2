@@ -53,14 +53,20 @@
 '' Where each test's gate comes from. The card table decides tests 1, 10 and 30 (and the counts
 '' of tests 16 and 19). Test 31 is NOT RUN for command-CRC checking on a CW_NO_CMD_CRC card,
 '' where the driver refuses the enable itself, which the card line makes a failure on a card the
-'' table records as checking; it is NOT RUN for the card's state where the card refuses, or does
-'' not answer, the real CMD59(1) the test sends and checking is left OFF, with that status printed
-'' as its premise, since checking is then not ON for a refusal under checking to be shown. Test 32
-'' is NOT RUN for the card's state where the card refuses the CMD59 that sets the state the test
-'' follows and the state is left other than the one asked for. Wherever a real CMD59 that the card
-'' answers is scored, the suite does not assume what the card will do: the answer is judged
-'' against the setter's contract, SUCCESS with checking now as asked, or E_CRC_ERROR,
-'' E_NOT_SUPPORTED or E_TIMEOUT with checking as it was and ERROR() naming the status. Test 36
+'' table records as checking; on a card the table does not record as checking it is NOT RUN for
+'' the card's state where the card refuses, or does not answer, the real CMD59(1) the test sends
+'' and checking is left OFF, with that status printed as its premise, since checking is then not
+'' ON for a refusal under checking to be shown. Test 32 is NOT RUN for the card's state, on such a
+'' card, where the card refuses the CMD59 that sets the state the test follows and the state is
+'' left other than the one asked for. Every real CMD59 the driver sends and the suite scores
+'' (tests 9, 10, 28, 31, 32 and the closing test) is held to SUCCESS, with checking now as asked,
+'' on a card the table records as checking command CRC, where a refusal is a scored failure. On
+'' any other card, tests 9, 28, 31, 32 and the closing test do not assume what the card will do:
+'' the answer is judged against the setter's contract, SUCCESS with checking now as asked, or
+'' E_CRC_ERROR, E_NOT_SUPPORTED or E_TIMEOUT with checking as it was and ERROR() naming the
+'' status; test 10 runs its checking-on limbs only on a card the table records as checking, and
+'' pins its enable to SUCCESS there. A status outside those four, E_CARD_WEDGED included, fails
+'' on every card. Test 36
 '' runs where the driver's getCmd23Supported() is TRUE; the table's
 '' CMD23 answer is stated to the framework, so a NOT RUN on a card the table records CMD23 working
 '' for is a failure. Tests 20 to 25 run where the unforced probe reaches the step each forces,
@@ -351,6 +357,12 @@ writerNeverWritten LONG 0
 ' The command-CRC probe code of the latest unforced init, which decides which forced arms can be reached
 probeUnforced   LONG    0
 
+' TRUE when the card table records this card as checking command CRC (set once the card's row is
+' found, and still FALSE for a card the table does not find). Every real CMD59 the suite scores is
+' then held to SUCCESS: the table says the card takes it. On any other card it is judged against
+' the setter's contract.
+tableSaysChecking LONG  0
+
 ' The normal-write test's two writes as latched right after each: status, getWriteDiag() code, R1,
 ' token and sector, the CMD pre-select byte and its command, R1 polls, busy ms, busy timed out
 writeReading    LONG    0[2 * WR_FIELDS]
@@ -408,7 +420,7 @@ DAT { suite declaration }
 '     never opens, and the run goes on with every later number as listed here:
 '   1   The init's command-CRC verdict and checking state agree with the card table (NOT RUN when the table holds no command-CRC answer): cmd-crc
 '   5   CRC counts made non-zero stay readable after unmount() and restart at the next init (never NOT RUN; 22 checks with a scratch sector, whose write makes the write re-send count non-zero, 17 without): card-state
-'   9   A forced write CRC error is counted with the card's checking off (writes): card-state
+'   9   A forced write CRC error is counted with the card's checking off (writes; 5 checks: the CMD59(0) by hand, scored as scoreCmd59() says, then the seed write and the hook count): card-state
 '   10  A forced write CRC error with checking on is refused and re-sent (writes: card-state; also NOT RUN when only the command-CRC column could decide whether the init turns checking on: cmd-crc)
 '   11  Normal write after forced error (writes): card-state
 '   16  The sector path's CRC-16 of a raw read against the independent routine (never NOT RUN; 5 checks for a real data CRC, 4 for a dummy, one more where the table holds the answer): data-crc
@@ -421,8 +433,8 @@ DAT { suite declaration }
 '   24  A control frame refused after the restore is NO_RESTORE (NOT RUN when the unforced probe never sends that frame): card-state
 '   25  A CMD59 the card refuses at the probe, with a fatal bit or on its CRC-7, is CMD59_REJECT, and the public setter's CMD59s refused with a fatal bit are E_NOT_SUPPORTED with the state left as it was (NOT RUN when the unforced probe never sends CMD59; 18 checks otherwise): card-state
 '   30  A CMD59 the card refuses with a fatal bit, enable or disable, is E_NOT_SUPPORTED with the state left as it was (NOT RUN where no CMD59 the driver sends could change the state, on a card the table holds no command-CRC answer for, or records as not checking whose probe ended at BROKE; 1 check, a failure, on any other card the table knows that carries CW_NO_CMD_CRC with checking off): cmd-crc
-'   31  A CMD59(0) refused on its CRC-7 is E_CRC_ERROR, one refused with a fatal bit is E_NOT_SUPPORTED and one refused with both ($0C) is E_CRC_ERROR, each with checking left ON, and a CMD59(1) refused on its CRC-7 is E_CRC_ERROR with checking left OFF (NOT RUN for cmd-crc on a CW_NO_CMD_CRC card, whose enable the driver refuses; NOT RUN for card-state where the card refuses or does not answer the real CMD59(1) and checking is left OFF, so it is not ON first; 27 checks otherwise): cmd-crc, card-state
-'   32  A checking setting holds through traffic until the next init applies the default (NOT RUN where the card refuses or does not answer the CMD59 that sets it and checking is left other than asked; 8 checks otherwise): card-state
+'   31  A CMD59(0) refused on its CRC-7 is E_CRC_ERROR, one refused with a fatal bit is E_NOT_SUPPORTED and one refused with both ($0C) is E_CRC_ERROR, each with checking left ON, and a CMD59(1) refused on its CRC-7 is E_CRC_ERROR with checking left as the real disable left it, which is stated as OFF only where the real disable left it OFF (NOT RUN for cmd-crc on a CW_NO_CMD_CRC card, whose enable the driver refuses; NOT RUN for card-state, on a card the table does not record as checking, where the card refuses or does not answer the real CMD59(1) and checking is left OFF, so it is not ON first; 27 checks, 26 where the real disable left checking ON): cmd-crc, card-state
+'   32  A checking setting holds through traffic until the next init applies the default (NOT RUN, on a card the table does not record as checking, where the card refuses or does not answer the CMD59 that sets it and checking is left other than asked; 8 checks otherwise): card-state
 '   33  A CMD24 refused on its CRC is re-sent (writes): card-state
 '   36  An aborted CMD18 stream does not demote CMD23 (NOT RUN where the init found no working CMD23): cmd23
                 ALIGNL
@@ -476,7 +488,7 @@ PUB go() | suiteCog
     ' class of the card's data CRC's to decide, as the list above says.
     utils.declareListedChecks(1, 2, 2, 0, 0)               ' verdict and checking state
     utils.declareListedChecks(5, 17, 22, 0, 0)             ' 17 without a scratch sector; 5 more for the write re-send count
-    utils.declareListedChecks(9, 3, 3, 0, 0)               ' OFF limb: setter, seed write, hook count
+    utils.declareListedChecks(9, 5, 5, 0, 0)               ' OFF limb: the setter's CMD59(0) (3), seed write, hook count
     utils.declareListedChecks(10, 1, 18, 0, 0)             ' 1 where the table says checking is off; 2 + 8 + 8 on the ON limbs
     utils.declareListedChecks(11, 5, 5, 0, 0)
     utils.declareListedChecks(16, 4, 6, 0, 0)              ' 4 dummy to 6 real with the table's answer
@@ -489,7 +501,7 @@ PUB go() | suiteCog
     utils.declareListedChecks(24, 8, 8, 0, 0)
     utils.declareListedChecks(25, 18, 18, 0, 0)            ' the fatal-bit probe refusal (6), the two setter refusals (5), the CRC-7 probe refusal and its unmount (7)
     utils.declareListedChecks(30, 1, 4, 0, 0)              ' 1 where a card the table knows carries CW_NO_CMD_CRC with checking off from a verdict its answer does not allow
-    utils.declareListedChecks(31, 27, 27, 0, 0)            ' the enable (3), the CRC-7 disable refusal and a read (6), the fatal-bit disable refusal (4), the $0C disable refusal (4), the disable (3), the CRC-7 enable refusal (4), the restore (3)
+    utils.declareListedChecks(31, 26, 27, 0, 0)            ' the enable (3), the CRC-7 disable refusal and a read (6), the fatal-bit disable refusal (4), the $0C disable refusal (4), the disable (3), the CRC-7 enable refusal (4, 3 where the real disable left checking ON), the restore (3)
     utils.declareListedChecks(32, 8, 8, 0, 0)              ' the setting (3), the read (2), the setting held, the re-init, the default
     utils.declareListedChecks(33, 9, 9, 0, 0)
     utils.declareListedChecks(36, 4, 4, 0, 0)
@@ -513,12 +525,14 @@ PRI runSuiteBody() | status, stopStatus, offStatus, bWorkerRuns, bWorkerAtStop, 
 ' It is also the one place the driver session ends, so an early return from runTests() still
 ' hands the card back, unmounts and stops. The card goes back with CMD59(0) sent here, whatever
 ' state the last re-init left, and the CMD59(0) is judged against the setter's contract
-' (scoreCmd59()), not against what this card is expected to do: SUCCESS with checking now OFF,
-' or E_CRC_ERROR, E_NOT_SUPPORTED or E_TIMEOUT with checking as it was, and ERROR() naming the
-' status. A card may refuse it (a probe that ended at CRCP_CMD59_REJECT or CRCP_NO_RESTORE
+' (scoreCmd59()): on a card the card table records as checking command CRC, SUCCESS with
+' checking now OFF; on any other card SUCCESS with checking now OFF, or E_CRC_ERROR,
+' E_NOT_SUPPORTED or E_TIMEOUT with checking as it was, and ERROR() naming the status. A card the
+' table does not hold may refuse it (a probe that ended at CRCP_CMD59_REJECT or CRCP_NO_RESTORE
 ' suggests so) and keeps its state when it does, which the driver reports. With no worker
-' running nothing is sent: the three checks then read the SUCCESS no call returned, and the
-' checking state, unmoved, read before and after. stop() sends CMD59(0) only when the driver
+' running nothing is sent, and the three checks read what can still differ: that no worker is
+' running now, that none ran before stop(), and that the checking state, read after stop(), is the
+' one read before unmount(). stop() sends CMD59(0) only when the driver
 ' believes checking is on. unmount() returns SUCCESS on a session
 ' that is still running and E_NOT_MOUNTED exactly when no worker is running (the cog is read just
 ' before the call). stop() returns SUCCESS when a worker runs and when no driver was running; the
@@ -532,8 +546,8 @@ PRI runSuiteBody() | status, stopStatus, offStatus, bWorkerRuns, bWorkerAtStop, 
 ' @local bWorkerRuns - the driver's worker cog was running just before the closing unmount()
 ' @local bWorkerAtStop - the worker cog was running just before stop()
 ' @local offErr - ERROR() straight after the CMD59(0), SUCCESS when none was sent
-' @local bOffBefore - commandCRCChecking() before the CMD59(0)
-' @local bOffAfter - commandCRCChecking() after it, read before unmount() and stop()
+' @local bOffBefore - commandCRCChecking() before the CMD59(0), or before unmount() when none was sent
+' @local bOffAfter - commandCRCChecking() after the CMD59(0), read before unmount() and stop()
 
     runTests()
     bWorkerRuns := cogchk(utils.COG_WORKER) <> 0
@@ -543,7 +557,7 @@ PRI runSuiteBody() | status, stopStatus, offStatus, bWorkerRuns, bWorkerAtStop, 
         offStatus := sd.SUCCESS
         offErr := sd.SUCCESS
         bOffBefore := sd.commandCRCChecking()
-        bOffAfter := sd.commandCRCChecking()
+        bOffAfter := bOffBefore
     status := sd.unmount()                              ' ends any session runTests() left mounted, early return included
     bWorkerAtStop := cogchk(utils.COG_WORKER) <> 0
     stopStatus := sd.stop()
@@ -553,9 +567,9 @@ PRI runSuiteBody() | status, stopStatus, offStatus, bWorkerRuns, bWorkerAtStop, 
     if bWorkerRuns
         scoreCmd59(@"closing CMD59(0)", FALSE, bOffBefore, offStatus, offErr, bOffAfter)
     else
-        utils.evaluateSubValue(offStatus, @"no worker runs, so no CMD59(0) is sent and no status comes back", sd.SUCCESS)
-        utils.evaluateSubValue(offErr, @"and no ERROR() is read for one", sd.SUCCESS)
-        utils.evaluateSubBool(bOffAfter, @"and checking reads as it did", bOffBefore)
+        utils.evaluateSubBool(cogchk(utils.COG_WORKER) <> 0, @"no worker runs, so no CMD59(0) is sent, and none is running now either", false)
+        utils.evaluateSubBool(bWorkerAtStop, @"and none ran just before stop()", false)
+        utils.evaluateSubBool(sd.commandCRCChecking(), @"and checking reads after stop() as it did before unmount()", bOffBefore)
     utils.evaluateSubValue(status, @"unmount(): SUCCESS with the worker running, E_NOT_MOUNTED with none", bWorkerRuns ? sd.SUCCESS : sd.E_NOT_MOUNTED)
     utils.evaluateSubValue(stopStatus, @"stop(): SUCCESS, or E_NOT_MOUNTED only for a worker that ran before unmount() and was gone before stop()", (bWorkerRuns AND NOT bWorkerAtStop) ? sd.E_NOT_MOUNTED : sd.SUCCESS)
     utils.showSubTestResults()
@@ -632,7 +646,9 @@ PRI cmd59Holds(bRequest, bBefore, status, errCode, bAfter) : bHolds
 ' driver refuses itself: E_NOT_SUPPORTED, with checking as it was. For a CMD59 it sends, whatever
 ' the card does: SUCCESS (a clean R1) with checking now as asked, or E_CRC_ERROR (refused on its
 ' CRC-7), E_NOT_SUPPORTED (refused with a fatal bit) or E_TIMEOUT (no R1) with checking as it was;
-' ERROR() names the status on every one. Any other status breaks the contract.
+' ERROR() names the status on every one. Any other status is not accepted: E_CARD_WEDGED, which
+' the setter also documents (the recovery ladder ran first and nothing was sent), is a failure of
+' the run here, and so is a status the setter does not document.
 '
 ' @param bRequest - the state asked for
 ' @param bBefore - commandCRCChecking() before the call
@@ -664,11 +680,13 @@ PRI cardRefusedCmd59(bRequest, bBefore, status, errCode, bAfter) : bRefused
     bRefused := status <> sd.SUCCESS AND NOT driverRefusesCmd59(bRequest) AND cmd59Holds(bRequest, bBefore, status, errCode, bAfter)
 
 PRI scoreCmd59(pCall, bRequest, bBefore, status, errCode, bAfter)
-' Score one real CMD59 against setCommandCRCChecking()'s contract (see cmd59Holds()), three
-' checks, after a line that prints what it is judged by. The status is never pinned to one value
-' for a CMD59 the driver sends: whether the card takes it is the card's, and every answer the
-' contract allows passes, with checking read as that answer implies. A request the driver refuses
-' itself is held to E_NOT_SUPPORTED.
+' Score one real CMD59, three checks, after a line that prints what it is judged by. On a card
+' the card table records as checking command CRC the card takes it: the status is held to
+' SUCCESS, ERROR() to SUCCESS, and checking to the state asked for. On any other card the status
+' is never pinned to one value for a CMD59 the driver sends: whether the card takes it is the
+' card's, and every answer setCommandCRCChecking()'s contract allows passes (see cmd59Holds()),
+' with checking read as that answer implies. A request the driver refuses itself is held to
+' E_NOT_SUPPORTED.
 '
 ' @param pCall - which CMD59 this is, for the printed line
 ' @param bRequest - the state asked for
@@ -678,12 +696,17 @@ PRI scoreCmd59(pCall, bRequest, bBefore, status, errCode, bAfter)
 ' @param bAfter - commandCRCChecking() after the call
 
     utils.noteValues6(@"  [cmd59] %s: requested %d, checking before %d, status %d, ERROR() %d, checking after %d (-1 = on)", pCall, bRequest, bBefore, status, errCode, bAfter)
-    if driverRefusesCmd59(bRequest)
-        utils.evaluateSubValue(status, @"the setter refuses an enable on a CW_NO_CMD_CRC card itself, sending nothing: E_NOT_SUPPORTED", sd.E_NOT_SUPPORTED)
+    if tableSaysChecking
+        utils.evaluateSubValue(status, @"the card table records this card as checking command CRC, so it takes the CMD59: SUCCESS", sd.SUCCESS)
+        utils.evaluateSubValue(errCode, @"and ERROR() reads SUCCESS", sd.SUCCESS)
+        utils.evaluateSubBool(bAfter, @"and checking reads the state asked for", bRequest)
     else
-        utils.evaluateSubBool(status == sd.SUCCESS OR status == sd.E_CRC_ERROR OR status == sd.E_NOT_SUPPORTED OR status == sd.E_TIMEOUT, @"the status is one the setter documents for a CMD59 it sends: SUCCESS, E_CRC_ERROR, E_NOT_SUPPORTED or E_TIMEOUT", true)
-    utils.evaluateSubValue(errCode, @"and ERROR() names that status", status)
-    utils.evaluateSubBool(bAfter, @"checking reads the state asked for after SUCCESS, and the state it was in after any other status", (status == sd.SUCCESS) ? bRequest : bBefore)
+        if driverRefusesCmd59(bRequest)
+            utils.evaluateSubValue(status, @"the setter refuses an enable on a CW_NO_CMD_CRC card itself, sending nothing: E_NOT_SUPPORTED", sd.E_NOT_SUPPORTED)
+        else
+            utils.evaluateSubBool(status == sd.SUCCESS OR status == sd.E_CRC_ERROR OR status == sd.E_NOT_SUPPORTED OR status == sd.E_TIMEOUT, @"the status is one the setter answers a CMD59 the card handled with: SUCCESS, E_CRC_ERROR, E_NOT_SUPPORTED or E_TIMEOUT (E_CARD_WEDGED, which it also documents, fails the run)", true)
+        utils.evaluateSubValue(errCode, @"and ERROR() names that status", status)
+        utils.evaluateSubBool(bAfter, @"checking reads the state asked for after SUCCESS, and the state it was in after any other status", (status == sd.SUCCESS) ? bRequest : bBefore)
 
 PRI printWriteGate()
 ' Print the write gate's premise: what the gate measured and which tests that write it skips.
@@ -825,6 +848,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         cardIdx := cards.findCard(@cardCid)
     expDataCrc := cards.dataCrc(cardIdx)
     expCmdCrc := cards.commandCrc(cardIdx)
+    tableSaysChecking := cards.isYes(expCmdCrc)
     expCmd23 := cards.cmd23(cardIdx)
     bDataCrcKnown := expDataCrc <> cards.EXPECT_UNKNOWN
     utils.noteValues4(@"  [card table] %s: data CRC real %s, command CRC checked %s, CMD23 %s", cards.cardName(cardIdx), cards.expectText(expDataCrc), cards.expectText(expCmdCrc), cards.expectText(expCmd23))
@@ -1214,12 +1238,13 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     utils.startTest(@"A forced write CRC error is counted with the card's CRC checking off")
     if bScratchOk
         utils.noteValues5(@"  [write-crc] card: command-CRC probe %u, capabilities %b, warnings %b, CRC checking after init %d (-1 = on), scratch sector %u", sd.getCommandCRCProbe(), sd.cardCapabilities(), sd.cardWarnings(), bCrcInitState, crcScratchSec)
-        utils.setCheckCountPerTest(3)
+        utils.setCheckCountPerTest(5)
 
         ' Limb 1: CMD59 OFF -- turned off by hand, because on an enforcing card it is no
-        ' longer how the init leaves it. A card that takes the CMD59(0) returns SUCCESS.
-        status := sd.setCommandCRCChecking(false)
-        utils.evaluateSubValue(status, @"OFF: setCommandCRCChecking(false) is accepted", sd.SUCCESS)
+        ' longer how the init leaves it. A card the table records as checking takes the CMD59(0)
+        ' and returns SUCCESS; on any other card the answer is judged against the setter's contract.
+        status, errCode, bCmd59Before, bCmd59After := sendCmd59(FALSE)
+        scoreCmd59(@"OFF limb", FALSE, bCmd59Before, status, errCode, bCmd59After)
         errCount, writeStatus, retryDelta, diagToken, matchesNew, matchesSeed, seedStatus := measureWriteCrcLimb(@"CMD59 OFF", POS_WCRC_OFF_SEED, POS_WCRC_OFF_BAD, 1)
         utils.evaluateSubValue(seedStatus, @"OFF: the seed write, under a good CRC, succeeds", sd.SUCCESS)
         ' Exactly one, never "> 0", which a hook firing on the wrong write would also satisfy.
@@ -1836,8 +1861,8 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         utils.evaluateSubBool(sd.commandCRCChecking(), @"and the unconfirmed ON state is left as it was", true)
         utils.showSubTestResults()
 
-    ' THE PROBE'S CMD59_REJECT ARM. A card that refuses CMD59 itself (a fatal R1 bit, or no
-    ' answer) will not turn checking on: the probe records CRCP_CMD59_REJECT, withholds
+    ' THE PROBE'S CMD59_REJECT ARM. A card that refuses CMD59 itself (a fatal R1 bit, the CRC-7
+    ' bit, or no answer) will not turn checking on: the probe records CRCP_CMD59_REJECT, withholds
     ' CC_CRC_SUPPORTED, and -- unlike a card that BROKE under checking -- raises no CW_NO_CMD_CRC,
     ' because nothing was concluded about the card's frames. The R1 of the probe's CMD59 is forged
     ' (the frame is not sent). The public setter then meets the same card: a CMD59 the card
@@ -1852,12 +1877,17 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     '
     ' The probe's CMD59(1) is then refused a second way, on its CRC-7: the RAW session is ended
     ' and the card initialized again with the R1 of the probe's CMD59 forged to the CRC-error bit
-    ' alone ($08). A card that refuses the CMD59(1) on its CRC-7 does not execute it (4.6.1), so it
-    ' is not checking, and the probe records CRCP_CMD59_REJECT for it as for the fatal bit. $08
-    ' carries no bit of R1_FATAL_MASK ($64), so a probe that judged step 2 by the fatal mask alone
-    ' would take the CMD59(1) as accepted: the control frame of step 3 is accepted by a card that
-    ' never turned checking on, the wrong CRC of step 4 draws a clean R1 from it, and the probe
-    ' ends at CRCP_NO_ENFORCE, which fails the probe-code check here.
+    ' alone ($08). A card that refuses the CMD59(1) on its CRC-7 does not execute it (4.6.1), so
+    ' it did not turn checking on here, and the probe records CRCP_CMD59_REJECT for it as for the
+    ' fatal bit. Only a card that judged the frame's CRC can refuse it on its CRC-7, and a card in
+    ' CRC OFF mode ignores the CRC bits (7.2.2), so such a card may already have been checking.
+    ' Unlike the fatal-bit refusal, the probe then still sends step 5's CMD59(0), which is not
+    ' forged and reaches the card, and a control frame after it: the card ends confirmed OFF, as
+    ' every probe arm but NO_RESTORE leaves it, with CRCP_CMD59_REJECT kept as the verdict and
+    ' no warning raised. $08 carries no bit of R1_FATAL_MASK ($64), so a probe that judged step 2
+    ' by the fatal mask alone would take the CMD59(1) as accepted: the control frame of step 3 is
+    ' accepted by a card that never turned checking on, the wrong CRC of step 4 draws a clean R1
+    ' from it, and the probe ends at CRCP_NO_ENFORCE, which fails the probe-code check here.
     if openForced(bCmd59Reached, @"A CMD59 refused at the probe, with a fatal bit or on its CRC-7, is CRCP_CMD59_REJECT, and a refused enable or disable is E_NOT_SUPPORTED with checking left OFF", @"the unforced probe never sent CMD59 (probe code printed above), so the forced reply would never be consumed")
         utils.setCheckCountPerTest(18)
         sd.clearTestErrors()
@@ -1896,7 +1926,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         utils.evaluateSubValue(sd.getCommandCRCProbe(), @"probe says CMD59_REJECT for a CMD59(1) refused on its CRC-7", sd.CRCP_CMD59_REJECT)
         utils.evaluateSubValue(sd.cardCapabilities() & sd.CC_CRC_SUPPORTED, @"CC_CRC_SUPPORTED withheld", 0)
         utils.evaluateSubValue(sd.cardWarnings() & sd.CW_NO_CMD_CRC, @"CW_NO_CMD_CRC not raised", 0)
-        utils.evaluateSubBool(sd.commandCRCChecking(), @"checking is OFF: the init could not turn it on", false)
+        utils.evaluateSubBool(sd.commandCRCChecking(), @"checking is OFF: the probe's CMD59(0) and control frame confirmed the card not checking", false)
         utils.evaluateSubValue(reinitStatus, @"initCardOnly() still succeeds", 0)
         utils.showSubTestResults()
 
@@ -1942,14 +1972,17 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' probe ENFORCES with warnings $00: ON. The re-init just above is unforced, so this reads the
     ' card's own default.
     '
-    ' Enabling by hand, disabling, and putting back the init's choice are then each judged against
-    ' the setter's contract (scoreCmd59()), never pinned to one status, because whether the card
-    ' takes a CMD59 is the card's to decide: SUCCESS with checking now as asked, or E_CRC_ERROR,
-    ' E_NOT_SUPPORTED or E_TIMEOUT with checking as it was, and ERROR() naming the status. A card
-    ' whose probe was refused at CMD59 (CRCP_CMD59_REJECT), or whose restore was never confirmed
-    ' (CRCP_NO_RESTORE), may refuse either direction, and may also take it. The one answer the
-    ' driver decides alone is held to its status: an enable on a card flagged CW_NO_CMD_CRC, which
-    ' already broke once under CMD59 and is not asked again, is E_NOT_SUPPORTED with nothing sent.
+    ' Enabling by hand, disabling, and putting back the init's choice are then each scored by
+    ' scoreCmd59(). On a card the table records as checking command CRC each is held to SUCCESS
+    ' with checking now as asked: the table says that card takes it, and a refusal is a failure.
+    ' On any other card each is judged against the setter's contract, never pinned to one status,
+    ' because whether the card takes a CMD59 is the card's to decide: SUCCESS with checking now as
+    ' asked, or E_CRC_ERROR, E_NOT_SUPPORTED or E_TIMEOUT with checking as it was, and ERROR()
+    ' naming the status. A card whose probe was refused at CMD59 (CRCP_CMD59_REJECT), or whose
+    ' restore was never confirmed (CRCP_NO_RESTORE), may refuse either direction, and may also
+    ' take it. The one answer the driver decides alone, on a card the table does not record as
+    ' checking, is held to its status: an enable on a card flagged CW_NO_CMD_CRC, which already
+    ' broke once under CMD59 and is not asked again, is E_NOT_SUPPORTED with nothing sent.
     ' The forced refusals are the two tests after next. The last CMD59 asks for the init's state
     ' again, so every test after this one runs in the shipping configuration where the card takes
     ' it; where the driver or the card refuses it, the state the driver reports is the one the
@@ -1985,7 +2018,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     utils.showSubTestResults()
 
     ' THE CARD'S OWN REFUSAL OF CMD59. setCommandCRCChecking() refuses an enable
-    ' on a CW_NO_CMD_CRC card itself, before sending anything (the test above). Its other refusal
+    ' on a CW_NO_CMD_CRC card itself, before sending anything (test 28, two tests above). Its other refusal
     ' is the card's: a CMD59 answered with a fatal R1 bit, for an enable and for a disable alike
     ' E_NOT_SUPPORTED, with ERROR() naming it and the state the driver reports unmoved. The forged
     ' bit is the illegal-command bit, and spec 4.6.1 says a card that receives an illegal command
@@ -1993,8 +2026,9 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' list of rejected commands, also names one that "contains an illegal operand", which the
     ' address and parameter bits report, but says nothing of the card's state; for those bits the
     ' driver keeps the state the same way, because nothing shows the card took the command, which
-    ' is the driver's choice, not the spec's.) The forged R1 suppresses the frame, so the card really is left as it was, and the driver and the
-    ' card still agree when the test ends: nothing needs putting back.
+    ' is the driver's choice, not the spec's.) The forged R1 suppresses the frame, so the card
+    ' really is left as it was, and the driver and the card still agree when the test ends:
+    ' nothing needs putting back.
     '
     ' The request is ALWAYS the opposite of the state in force, so a driver that recorded the
     ' refused request would report the state asked for, ON after the enable or OFF after the
@@ -2041,9 +2075,9 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         utils.showSubTestResults()
 
     ' A CMD59 THE CARD REFUSES ON ITS CRC-7, IN BOTH DIRECTIONS, AND A DISABLE REFUSED WITH A FATAL
-    ' BIT, AND WITH BOTH, UNDER CHECKING. A card that answers a CMD59 with the R1 communication-CRC-error bit checked
-    ' the frame's CRC-7 and refused it; spec 4.6.1 says a card whose CRC check fails "does not change
-    ' its state", so the setter returns E_CRC_ERROR and the driver records nothing, whichever state
+    ' BIT, AND WITH BOTH, UNDER CHECKING. A card that answers a CMD59 with the R1
+    ' communication-CRC-error bit checked the frame's CRC-7 and refused it; spec 4.6.1 says a card
+    ' whose CRC check fails "does not change its state", so the setter returns E_CRC_ERROR and the driver records nothing, whichever state
     ' was asked for. A card that answers CMD59(0) with the illegal-command bit refused it as an
     ' illegal command, which 4.6.1 also says leaves its state alone, and the call returns
     ' E_NOT_SUPPORTED. (4.6.1 covers those two cases only. 7.2.8, the SPI-mode list of rejected
@@ -2058,18 +2092,23 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     '     E_CRC_ERROR because the setter reads the CRC-7 bit first, as it documents (a driver that
     '     read the fatal mask first would return E_NOT_SUPPORTED there): each leaves checking ON;
     '   - after a real disable, a CMD59(1) refused on its CRC-7: it leaves checking as the disable
-    '     left it, OFF where the card took the disable, so a driver that recorded the refused
-    '     enable reads ON. A driver that took bit 3 for a refusal only on a disable returns SUCCESS
-    '     here, not E_CRC_ERROR, and fails here.
+    '     left it. Where the card took the disable that is OFF, so a driver that recorded the
+    '     refused enable reads ON, and the state check is made. Where the card refused the disable
+    '     and checking is still ON, a driver that recorded the refused enable reads ON as well, so
+    '     the state check could not fail and is not made (its status checks still are). A driver
+    '     that took bit 3 for a refusal only on a disable returns SUCCESS here, not E_CRC_ERROR,
+    '     and fails here.
     ' A real CMD59 then asks for the state the test found. The real enable, the real disable and
-    ' that restore are judged against the setter's contract (scoreCmd59()), not pinned to SUCCESS.
+    ' that restore are held to SUCCESS on a card the table records as checking command CRC, and
+    ' otherwise judged against the setter's contract (scoreCmd59()).
     ' The test needs checking ON first. On a CW_NO_CMD_CRC card the driver refuses the enable
     ' itself, and the test is NOT RUN for command-CRC checking, the capability that card shows it
     ' lacks, so on a card the table records as checking command CRC that NOT RUN is a failure.
-    ' Where the card refuses, or does not answer, the real enable, as the contract allows, and
-    ' checking is left OFF, the test is NOT RUN for the card's state with that status as its
-    ' premise. A refused enable that leaves checking ON, as it was, still meets the premise, and the
-    ' test runs.
+    ' On a card the table does not record as checking, where the card refuses, or does not answer,
+    ' the real enable, as the contract allows, and checking is left OFF, the test is NOT RUN for
+    ' the card's state with that status as its premise. A refused enable that leaves checking ON,
+    ' as it was, still meets the premise, and the test runs. On a card the table records as
+    ' checking, a refused real enable is a scored failure and the test runs on.
     bCrcBefore := sd.commandCRCChecking()
     utils.startTest(@"A CMD59 the card refuses on its CRC-7 returns E_CRC_ERROR, a disable and an enable alike, one refused with a fatal bit returns E_NOT_SUPPORTED, and one with both returns E_CRC_ERROR, each leaving checking as it was")
     sd.clearTestErrors()
@@ -2077,12 +2116,11 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     if bNoCmdCrcCard
         utils.noteValues3(@"  [cmd59 refused] command-CRC probe %u, warnings %b, CRC checking %d: the driver refuses an enable on this CW_NO_CMD_CRC card, so checking cannot be put ON for a disable to be refused under", sd.getCommandCRCProbe(), sd.cardWarnings(), bCrcBefore)
         utils.recordNotRunFor(utils.NEEDS_CMD_CRC, @"the driver refuses an enable on this CW_NO_CMD_CRC card, so checking cannot be ON for a refused disable to leave it on")
-    elseif cardRefusedCmd59(TRUE, bCmd59Before, cmd59OnStatus, cmd59OnErr, bCrcOnFirst) AND bCrcOnFirst == 0
+    elseif cardRefusedCmd59(TRUE, bCmd59Before, cmd59OnStatus, cmd59OnErr, bCrcOnFirst) AND bCrcOnFirst == 0 AND NOT tableSaysChecking
         utils.noteValues4(@"  [cmd59 refused] the real CMD59(1) returned %d, ERROR() %d, checking before %d, after %d: the card refused or did not answer it, so checking is not ON for a disable to be refused under", cmd59OnStatus, cmd59OnErr, bCmd59Before, bCrcOnFirst)
         utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"cmd59_on_status", cmd59OnStatus)
         utils.recordNotRunFor(utils.NEEDS_CARD_STATE, @"the card refused or did not answer the real CMD59(1) (status printed above), and checking stayed OFF, as it was, so it is not ON for a refused disable to leave it on")
     else
-        utils.setCheckCountPerTest(27)
         sd.setTestForceR1(SPEC_CMD_CRC_ON_OFF, SPEC_R1_CRC_ERROR, 1)
         cmd59CrcStatus := sd.setCommandCRCChecking(false)
         crcRefusalErr := sd.ERROR()
@@ -2123,6 +2161,7 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         utils.noteValues2(@"  [cmd59(0) refused] ERROR() after the CRC-7 refusal %d, after the fatal-bit refusal %d", crcRefusalErr, fatalRefusalErr)
         utils.noteValues4(@"  [cmd59(0) refused] both bits ($0C): status %d, ERROR() %d, checking %d, forged replies used %u", cmd59BothStatus, bothRefusalErr, bCrcAfterBothRefusal, bothRefusalUsed)
         utils.noteValues5(@"  [cmd59(1) refused] checking before the forged enable %d; CRC-7 refusal: status %d, ERROR() %d, checking %d, forged replies used %u", bOffAfter, cmd59EnCrcStatus, enCrcRefusalErr, bCrcAfterEnRefusal, enCrcRefusalUsed)
+        utils.setCheckCountPerTest(bOffAfter ? 26 : 27)                         ' the refused enable's state check is made only where the real disable left checking OFF
         scoreCmd59(@"the real enable", TRUE, bCmd59Before, cmd59OnStatus, cmd59OnErr, bCrcOnFirst)
         utils.evaluateSubValue(crcRefusalUsed, @"precondition: the CMD59(0)'s R1 was forged once, with the CRC-error bit (the frame is not sent)", 1)
         utils.evaluateSubValue(cmd59CrcStatus, @"a disable the card refuses on its CRC-7 returns E_CRC_ERROR", sd.E_CRC_ERROR)
@@ -2142,7 +2181,10 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
         utils.evaluateSubValue(enCrcRefusalUsed, @"precondition: the CMD59(1)'s R1 was forged once, with the CRC-error bit (the frame is not sent)", 1)
         utils.evaluateSubValue(cmd59EnCrcStatus, @"an enable the card refuses on its CRC-7 returns E_CRC_ERROR", sd.E_CRC_ERROR)
         utils.evaluateSubValue(enCrcRefusalErr, @"and ERROR() names it", sd.E_CRC_ERROR)
-        utils.evaluateSubBool(bCrcAfterEnRefusal, @"and checking is as the real disable left it: the refused enable was not recorded", bOffAfter)
+        if bOffAfter
+            utils.note(@"  [cmd59(1) refused] the real disable left checking ON, so a refused enable that was recorded would read ON too: its state check is not made")
+        else
+            utils.evaluateSubBool(bCrcAfterEnRefusal, @"and checking stays OFF, as the real disable left it: the refused enable was not recorded", false)
         scoreCmd59(@"back to the state the test found", bCrcBefore, bRestoreBefore, cmd59RestoreStatus, restoreErr, bRestoreAfter)
         utils.showSubTestResults()
 
@@ -2152,19 +2194,23 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     ' re-initializes. The re-init ends the RAW session with unmount(), not stop(): stop()
     ' itself sends CMD59(0) when checking is on, and would turn the setting off before the
     ' init could be seen to. Where the enable by hand was refused (by the driver on a CW_NO_CMD_CRC
-    ' card, or by the card) the only state asked for is OFF, which is also the default there, so the
-    ' test shows only that OFF holds. The CMD59 that sets the state is judged against the setter's
-    ' contract (scoreCmd59()), not pinned to SUCCESS. Where the card refuses it, or does not answer
-    ' it, as the contract allows, and checking is left other than asked, there is no setting to
-    ' follow: the test is NOT RUN for the card's state with that status as its premise, before the
-    ' RAW session is ended, so the tests after it run on the session as it stands.
+    ' card, or by the card) the only state asked for is OFF, which is the default except where the
+    ' init's choice reads ON (a CRCP_NO_RESTORE card, or an enforcing card whose card refused the
+    ' enable by hand): there OFF is the non-default setting the test follows. The CMD59 that sets
+    ' the state is scored by scoreCmd59() before the re-init, against the CW_NO_CMD_CRC flag in
+    ' force when it was sent: held to SUCCESS on a card the table records as checking command CRC,
+    ' and otherwise judged against the setter's contract. Where, on a card the table does not
+    ' record as checking, the card refuses it, or does not answer it, as the contract allows, and
+    ' checking is left other than asked, there is no setting to follow: the test is NOT RUN for
+    ' the card's state with that status as its premise, before the RAW session is ended, so the
+    ' tests after it run on the session as it stands.
     bCrcTarget := NOT bExpectCrcOn
     if bCrcTarget AND bEnableRefused
         bCrcTarget := FALSE
     status, errCode, bCmd59Before, bCmd59After := sendCmd59(bCrcTarget)
     readStatus := guardedRead(0, @readBuffer, @readBuffer_guard, @sector0Buffer)
     bCrcAfterRead := sd.commandCRCChecking()
-    if cardRefusedCmd59(bCrcTarget, bCmd59Before, status, errCode, bCmd59After) AND ((bCmd59After <> 0) <> (bCrcTarget <> 0))
+    if cardRefusedCmd59(bCrcTarget, bCmd59Before, status, errCode, bCmd59After) AND ((bCmd59After <> 0) <> (bCrcTarget <> 0)) AND NOT tableSaysChecking
         utils.startTest(@"A checking setting holds through traffic until the next init applies the default")
         utils.noteValues5(@"  [crc lifetime] set to %d returned %d, ERROR() %d, checking before %d, after %d: the card refused or did not answer it, so no setting was made to follow", bCrcTarget, status, errCode, bCmd59Before, bCmd59After)
         utils.notePremiseFor(utils.NEEDS_CARD_STATE, @"cmd59_set_status", status)
@@ -2172,9 +2218,9 @@ PRI runTests() | status, retryBefore, retryAfter, mismatchBefore, errCount, bDum
     elseif endRawSession()
         utils.startTest(@"A checking setting holds through traffic until the next init applies the default")
         utils.setCheckCountPerTest(8)
+        scoreCmd59(@"the setting", bCrcTarget, bCmd59Before, status, errCode, bCmd59After)   ' before the re-init, whose probe may change the flags it reads
         reinitStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
         utils.noteValues5(@"  [crc lifetime] default %d, set to %d, status %d, after a read %d, after the re-init %d", bExpectCrcOn, bCrcTarget, status, bCrcAfterRead, sd.commandCRCChecking())
-        scoreCmd59(@"the setting", bCrcTarget, bCmd59Before, status, errCode, bCmd59After)
         utils.evaluateSubValue(readStatus, @"the card reads under it", sd.SUCCESS)
         utils.evaluateSubValue(firstDifference(@readBuffer, @sector0Buffer, BUFFER_SIZE), @"and delivers sector 0 (first differing offset, -1 = none)", -1)
         utils.evaluateSubBool(bCrcAfterRead, @"the setting holds after the read", bCrcTarget)

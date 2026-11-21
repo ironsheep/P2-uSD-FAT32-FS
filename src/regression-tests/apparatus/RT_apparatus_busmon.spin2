@@ -12,7 +12,8 @@
 ''               launch the probe makes returns its lock, reclaimed or dropped, a launch with no
 ''               lock free is refused, and a cog id another program has taken is left alone, by
 ''               waitDone() after a finished launch whose cog had ended and, in the LOST_ builds,
-''               after a launch whose cog was stopped from outside
+''               by the next arm() (LOST_AT_LAUNCH) or by waitDone() (LOST_AT_WAIT) after a launch
+''               whose cog was stopped from outside
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
@@ -78,12 +79,15 @@
 '' triggered, and are stopped where they wait for the trigger. waitDone() in test 7, both stops in
 '' test 8 and the launch in test 9 return the pins to the default; the lost-cog paths of test 12
 '' leave them routed, as inputs, until the next one does or the next download. Only test 8 reads
-'' a pin, and only after its waitDone() stop, where no launch follows to configure them again:
-'' this cog drives P56 and P57 high and then low and reads each back, which a lane in the default
-'' mode follows and a routed lane, reading its undriven bus pin, does not, and floats them after.
-'' The same reading is taken before that stop, where it must find the lanes routed. P63 is not
-'' read: the host's serial transmitter drives it. Test 8's first stop, inside the next launch, is
-'' followed by that launch's own WRPIN #0, so no reading after it could tell the two apart.
+'' a pin, and it reads twice: this cog drives P56 and P57 high and then low and reads each back,
+'' which a lane in the default mode follows and a routed lane, reading its bus pin (P59, P58),
+'' does not, and floats them after. The first reading is taken while the second one-shot waits,
+'' and each lane must read routed; the second is taken after that one-shot's waitDone() stop,
+'' where no launch follows to configure the lanes again, and both lanes must follow. A routed
+'' lane is told by its bus pin reading one level both times, which assumes nothing holds P58 or
+'' P59 at the driven level on the bench socket. P63 is not read: the host's serial transmitter
+'' drives it. Test 8's first stop, inside the next launch, is followed by that launch's own
+'' WRPIN #0, so no reading after it could tell the two apart.
 '' No SD card is touched and no driver is declared.
 ''
 '' =================================================================================================
@@ -213,8 +217,8 @@ PRI runTests() | hub0, bTrig, bDone, bLaunched, bOutstanding, msAt, msTook, bFin
 ' @local bEnded - a reading of cog 7 for the check it is named in: test 4's cog had stopped by
 '                 itself within WAIT_MS; in tests 7 and 11 cog 7 is stopped, in tests 8, 10 and
 '                 12 it runs
-' @local bRouted - test 8: P56 and P57 did not follow this cog's drive while the second marked
-'                  one-shot waited, so they were routed to the bus
+' @local bRouted - test 8: neither P56 nor P57 followed this cog's drive while the second marked
+'                  one-shot waited, so both were routed to the bus
 ' @local bReturned - test 8: P56 and P57 followed this cog's drive after waitDone() stopped that
 '                    one-shot, so they were back in the default mode
 
@@ -333,13 +337,13 @@ PRI runTests() | hub0, bTrig, bDone, bLaunched, bOutstanding, msAt, msTook, bFin
     utils.evaluateSubValue(ctlB[mon.CTL_EVENTS], @"CTL_EVENTS of the launch after the finished one", KNOWN_EVENTS)
     bLaunched := mon.arm(@capBuf, KNOWN_SAMPLES, @capEvents, @ctlD)     ' the same staging, reclaimed by waitDone() this time
     ctlD[mon.CTL_DONE] := 1
-    bRouted := not lanesFollowDrive()                   ' the one-shot has routed P56 and P57 to the bus
+    bRouted := lanesRouted()                            ' the one-shot has routed P56 and P57 to the bus
     msAt := getms()
     bDone := mon.waitDone(WAIT_MS)                      ' reads CTL_DONE at once, waits LAUNCH_WAIT_MS, stops the cog
     msTook := getms() - msAt
     bReturned := lanesFollowDrive()                     ' nothing has configured the lanes since that stop
     utils.evaluateSubBool(bLaunched, @"arm() of a second one-shot marked finished", true)
-    utils.evaluateSubBool(bRouted, @"P56 and P57 routed to the bus while that one-shot waits", true)
+    utils.evaluateSubBool(bRouted, @"neither P56 nor P57 followed the drive while that one-shot waits: both routed to the bus", true)
     utils.evaluateSubBool(bDone, @"waitDone() of the second launch marked finished", true)
     utils.evaluateSubBool(msTook >= mon.LAUNCH_WAIT_MS, @"waitDone() gave that cog LAUNCH_WAIT_MS to end before it stopped it", true)
     utils.evaluateSubBool(bReturned, @"P56 and P57 returned to the default once waitDone() stopped that cog", true)
@@ -476,6 +480,16 @@ PRI lanesFollowDrive() : bOwn
 ' @returns bOwn - TRUE when both lanes read high driven high and low driven low
 
     bOwn := laneFollows(mon.MON_MOSI_PIN) AND laneFollows(mon.MON_MISO_PIN)
+
+PRI lanesRouted() : bRouted
+' Drive the MOSI and MISO monitor lanes as lanesFollowDrive() does, and judge each on its own. A
+' lane routed to its bus pin reads P59 or P58, which this reading assumes nothing holds at the
+' level this cog drives, so it reads one level both times. AND does not short-circuit, so both
+' lanes are driven and floated.
+'
+' @returns bRouted - TRUE when neither lane followed the drive
+
+    bRouted := not laneFollows(mon.MON_MOSI_PIN) AND not laneFollows(mon.MON_MISO_PIN)
 
 PRI laneFollows(pin) : bOwn | rdHigh, rdLow
 ' @param pin - A monitor lane this cog may drive

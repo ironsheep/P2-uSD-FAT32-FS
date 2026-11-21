@@ -28,8 +28,8 @@
 # another card, the never-format card, a transcript that is not whole) stops or blocks before the write. The formatter is
 # built per card with its bench defines and pinned to the visit's own build; its FORMAT-REFUSED line is never retried
 # but for the card table's bad-crc and degenerate of a CID that is not step 1's (a misread, retried once behind its own
-# gate; of step 1's own CID they are a disagreement of the two gates and end the visit), each of the table's words is
-# routed by the runner, and a format that read the card without printing FORMAT-PERMITTED for the visit's PSN blocks
+# gate; of step 1's own CID every one of the table's words is a disagreement of the two gates and ends the visit), each
+# of the table's words is routed by the runner, and a format that read the card without printing FORMAT-PERMITTED for the visit's PSN blocks
 # every later write. An identify that answers but one of whose reads failed (the card gate's READ-FAILED) is the card's
 # side failing, at step 1, at a write gate and at an identify after a hang, never an identity refusal. A
 # never-format marker file that changes during the visit refuses it at step 1, at the next write gate or identify after a
@@ -1122,15 +1122,16 @@ expect_eq "a formatter refusal is never retried, and nothing runs after it" "$(c
 expect_has "the refusal is a CANARY saying nothing was written" "$(canary 00000F14)" "FORMAT-REFUSED reason=wrong-card: the formatter refused the card before its first write; nothing was written to the card"
 expect_has "the refusal carries the identity comparison" "$(canary 00000F14)" "SAME-CARD REFUSED"
 expect_eq "a refused format's visit goes to _refused/" "$(ls -d "$T/logs/catalog"/_refused/00000F14-*/ 2>/dev/null | wc -l | tr -d ' ')" 1
-# the card table's words for the never-format card, a near miss of it and a table that cannot be trusted end the visit
+# the card table's words for the never-format card, a near miss of it and a table that cannot be trusted end the visit;
+# these fixtures refuse step 1's own CID, which the card gate permitted, so each is a GATE-DISAGREEMENT
 for w in never-format-row never-format-psn near-miss bad-table; do
     reset
     queue SD_format_card "5 fmt_refused_$w.log"
     run '$00000F14'
     expect_eq "a formatter refusal reason=$w ends the visit 20" "$RC" 20
-    expect_has "the $w refusal is recorded as not retried" "$(canary 00000F14)" "FORMAT-REFUSED reason=$w: the formatter refused the card before its first write; nothing was written to the card, and it is not retried"
+    expect_has "the $w refusal of step 1's own CID is a GATE-DISAGREEMENT" "$(canary 00000F14)" "step 2: GATE-DISAGREEMENT: FORMAT-REFUSED reason=$w: card_gate.py permitted this card's CID and the formatter's card table refused that same CID (card gate: same card as the cold identify"
     expect_eq "a $w refusal is never retried: nothing runs after it" "$(calls)" "$IDN $FMT "
-    expect_has "the $w refusal ends the visit as a refusal" "$OUTTXT" "REFUSED: the formatter refused the card (reason=$w)"
+    expect_has "the $w refusal ends the visit naming the disagreement" "$OUTTXT" "REFUSED: the card gate and the formatter's card table disagree on \$00000F14 (reason=$w)"
 done
 # a word the runner does not know ends the visit as a refusal too
 reset

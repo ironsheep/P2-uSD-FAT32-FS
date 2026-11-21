@@ -94,7 +94,8 @@
 ''   cmd23_lost         getCmd23Supported() read TRUE before the read and FALSE after it: the card
 ''                      kept sending after a CMD23 count and the driver turned CMD23 off.
 '' The first two are counted for a read that returned SUCCESS (a read that failed is already an
-'' error, and leaves the records of an earlier read in place); the last two for every read.
+'' error: getLastCMD18FailPath() then holds that read's own failure path, and lastStatusUnverified()
+'' may still describe an earlier read); the last two for every read.
 ''
 '' THAT THE MULTI-BLOCK COMMANDS RAN. writeSectorsRaw() is CMD25 and readSectorsRaw() is CMD18 by the
 '' driver's contract. The driver also keeps the block count of the last CMD25 it ran
@@ -125,10 +126,16 @@
 ''                      clock above the default rate or the card in high speed; a known-answer
 ''                      sector that differs with both transfers returned; stop() failing with any
 ''                      status but E_CARD_WEDGED; a machine line that reached the buffer cap.
+''   Only stop() is judged among the close-down calls: close, delete and unmount are printed on the
+''   closed line, which the host reads, and a failure of one of them other than E_CARD_WEDGED is not
+''   judged here, before the switch or after it.
 ''
 '' THE ERROR BUDGET. Phases stop, and the later phases are not run, at ERR_LIMIT errors in all or at
 '' the first E_CARD_WEDGED from any call in a phase (the refused read included), so a card that
 '' fails every transfer costs a few timeouts. A phase that is not run prints skipped=.
+'' Once the first E_CARD_WEDGED has been named, the default-rate re-read and the known answer are not
+'' run either: each driver call on a wedged card runs the recovery ladder again, and the six reads of
+'' the re-read would print nothing between them. Their lines are printed with skipped=wedged.
 ''
 '' DESTRUCTIVE TO THE VOLUME'S FREE SPACE ONLY by the addresses the arm writes to (on a card with
 '' cmd_crc=0 a corrupted command argument can place a write elsewhere, as above), and a mounted
@@ -174,11 +181,17 @@
 ''                                          RECORDS); cmd23_at_start is getCmd23Supported() before
 ''                                          the first phase; cmd13_unreliable is whether
 ''                                          cardWarnings() had CW_CMD13_UNRELIABLE as the load began
-''   HS-LOAD: card_wedged at=<phase or step> call=<driver call> err=<code>   once, at the first
-''                                          E_CARD_WEDGED after the switch: the card's result
+''   HS-LOAD: card_wedged at=<phase or step> call=<driver call, or refused_read> err=<code>   once, at the first
+''                                          E_CARD_WEDGED after the switch: the card's result;
+''                                          refused_read is the read the driver must refuse
+''                                          (readSectorsRaw() past the card's end)
 ''   HS-LOAD: returned spi_hz=<Hz> active=<0|1>
-''   HS-LOAD: default_reread mismatch_sectors=<n> errors=<n>      the region read again at the default rate
-''   HS-LOAD: known_answer write=<code> read=<code> mismatch_bytes=<n>
+''   HS-LOAD: default_reread mismatch_sectors=<n> errors=<n> [skipped=wedged]
+''                                          the region read again at the default rate; not run once
+''                                          a wedge was named, and then 0 0 and skipped=wedged
+''   HS-LOAD: known_answer write=<code> read=<code> mismatch_bytes=<n> [skipped=wedged]
+''                                          not run once a wedge was named: both codes are
+''                                          E_CARD_WEDGED, mismatch_bytes -1 and skipped=wedged;
 ''                                          mismatch_bytes is -1 when either transfer returned an
 ''                                          error: nothing was compared, the codes name the transfer
 ''                                          that failed, and that is the card's result (the
@@ -197,7 +210,7 @@
 '' and neither one on an exact copy; the scratch file was made, found where the marker shows it,
 '' and has the chain the region needs; the pre-fill read back as written at the default rate and
 '' no sector held its expected pattern before the load; the high-speed clock was above the default
-'' rate when the load began; the clock returned to the default rate, unless the card was wedged;
+'' rate when the load began; the clock returned to the default rate, unless setSPISpeed() itself answered E_CARD_WEDGED;
 '' no machine line reached the buffer cap; every refused read that the card did not wedge was
 '' refused by the driver and cleared the CMD18 record; the driver recorded every multi-block call
 '' that returned SUCCESS; with no error returned, every sector asked for was written and read; and
@@ -468,9 +481,11 @@ PRI checkSector(p_buf, lba) | misCount, firstOff
 
 
 PRI noteWedge(p_at, p_call)
-' The first E_CARD_WEDGED after the switch, printed once and naming where it came: the recovery
-' ladder that runs before a call on a card an earlier fault left in doubt found the card wedged.
-' It is the card's result, never the instrument's.
+' The first E_CARD_WEDGED after the switch, printed once and naming where it came. The driver
+' returns it either when the recovery ladder that runs before a call on a card an earlier fault
+' left in doubt finds no rung whose proof passes, or in place of E_TIMEOUT or E_BAD_RESPONSE from
+' a transfer the card did not answer after a write that stayed busy past its timeout. Either way
+' it is the card's result, never the instrument's.
 
     if not bWedgeNoted
         bWedgeNoted := TRUE
@@ -983,6 +998,10 @@ PRI runArm() | sd.cid_t cid, status, psn, hsOk, hsErr, hsActive, hzEnd, activeEn
 
     cardSectors := sd.cardSizeSectors()
     cardSecs := cardSectors
+    if cardSectors == 0 and sd.ERROR() == 0
+        lines.setBroken(@"the driver decodes no size from this card's CSD (cardSizeSectors() 0, ERROR() SUCCESS)")
+        closeDown()
+        return
     base := prepareScratch(cardSectors)
     if base < 0
         closeDown()
@@ -1092,16 +1111,23 @@ PRI runArm() | sd.cid_t cid, status, psn, hsOk, hsErr, hsActive, hzEnd, activeEn
     elseif backHz <= 0 or backHz > DEFAULT_HZ or backActive
         lines.setBrokenValue(@"clock did not return to the default rate, spi_hz", backHz)
 
-    rereadRegion(base)
-    knownAnswer(base)
+    if bWedgeNoted                                                              ' each call on a wedged card runs the ladder again: print the lines, run nothing
+        fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"HS-LOAD: default_reread mismatch_sectors=0 errors=0 skipped=%s", @"wedged")
+        lines.row()
+        fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"HS-LOAD: known_answer write=%d read=%d mismatch_bytes=-1 skipped=%s", sd.E_CARD_WEDGED, sd.E_CARD_WEDGED, @"wedged")
+        lines.row()
+    else
+        rereadRegion(base)
+        knownAnswer(base)
 
     closeDown()
 
 
 PRI closeDown() | closeStatus, delStatus, umStatus, stStatus
 ' Close the scratch file (when one is open), delete it, unmount, stop. After the switch an
-' E_CARD_WEDGED from any of them is the card's result, named on the card_wedged line; a stop()
-' that reports any other failure, or any failure before the switch, makes the instrument BROKEN.
+' E_CARD_WEDGED from any of them is the card's result, named on the card_wedged line. Only stop()
+' is judged: one that reports any other failure, or any failure before the switch, makes the
+' instrument BROKEN. close, delete and unmount are printed on the closed line, which the host reads.
 
     closeStatus := 0
     delStatus := 0

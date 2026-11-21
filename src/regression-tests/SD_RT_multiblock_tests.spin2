@@ -98,7 +98,9 @@
 ''   CMD12 path's read to the same, its stop's busy reported run out (setTestForceBusyTimeout()).
 ''   Test 31 makes that stop fail after a data CRC mismatch has cut the read short
 ''   (setTestFailSector()), once in the stream and once at the last block's check, and the read
-''   must report the mismatch (E_CRC_ERROR, failure path 7), not the stop.
+''   must report the mismatch (E_CRC_ERROR, failure path 7), not the stop. Only path 7 is held:
+''   the same rule for paths 2 and 3 is reached by no test (no hook reaches a multi-block
+''   data-token wait, and the path 3 case is not built).
 ''   A full read with the path forced on and nothing forged (test 32) asserts what the driver's
 ''   code decides whatever the card does: CMD23 was sent, the blocks asked for were validated and
 ''   delivered, the path is kept exactly when the byte clocked after the last block read $FF
@@ -219,7 +221,9 @@ CON
     ' printed, and nothing is written. Each range has a sector of its own on either side, the
     ' fence its writes must not reach. Tests 5 to 7 share the T4 range and its fences, and
     ' tests 15 to 17 the CMD13 range and its fences; each write there carries content
-    ' different from what the range held before it. A multi-block transfer is a contiguous
+    ' different from what the range held before it. Tests 11 and 14 share the mid-stream range,
+    ' and test 14's refused write there repeats test 11's content, which it never reads back
+    ' (it checks the fences only). A multi-block transfer is a contiguous
     ' stream, so one that overran its range by two blocks first wrote the fence sector past
     ' the range:
     '   T1 0 | 1..8 | 9     T2 10 | 11..18 | 19     T3 20 | 21..28 | 29     T4 30 | 31 | 32
@@ -238,7 +242,8 @@ CON
     SCRATCH_SECTORS  = OFF_LONG + LONG_COUNT + 1
 
     ' Pattern positions are the region's byte offsets (sector offset * 512) plus a shift. A
-    ' sector that is written more than once gets a further pattern from the complement of the
+    ' sector that is written more than once gets a further pattern (test 14's refused write in the
+    ' mid-stream range excepted, which is not read back) from the complement of the
     ' nonce pattern: SHIFT_INVERT in a shift complements every byte, and the rest of the shift
     ' moves the position. A complemented sector never equals a plain one at any position: the
     ' two would need the pattern's bytes at their two positions to sum to $FF at every offset,
@@ -377,7 +382,7 @@ VAR
     LONG    cardEnd                             ' cardSizeSectors(), when driverHoldsCardEnd() shows the driver refuses at it; 0 otherwise
     LONG    cardReads                           ' multi-block reads the suite sent to the card after its init (rawRead()); refused ones are not counted
     LONG    path5Reads                          ' those whose CMD12 reply was garbled and tolerated (failure path 5), the card's own: a read whose stop failure was forged is left out
-    LONG    bStopForced                         ' the read rawRead() is making has its CMD12 reported not confirmed by the test hook, so its path 5 is the hook's
+    LONG    bStopForced                         ' the read rawRead() is making has its CMD12 reported not confirmed by the test hook, so its path 5 is the hook's (test 30's CMD12-path read counts itself when the hook was not reached)
     LONG    pathMismatches                      ' those whose status and failure path disagree with getLastCMD18FailPath()'s documentation
     LONG    bT1Valid                            ' test 2 wrote and read back its range, so later tests may read it
     LONG    bLongValid                          ' test 10 wrote and read back the long range, so test 22 may read it
@@ -1173,7 +1178,9 @@ PRI rawRead(lba, count, pBuf) : status | failPath, moved
 ' that took failure path 5 (the CMD12 reply garbled, tolerated because every
 ' sector arrived) is counted in path5Reads, which test 34 judges against the card table, and
 ' printed with the driver's CMD18 record, unless its stop failure was forged (bStopForced, test
-' 30): that path 5 is the hook's, not the card's. A read whose status disagrees with its failure
+' 30): that path 5 is the hook's, not the card's. (Test 30's CMD12-path read is the one case
+' where the hook may not be reached, when the card's CMD12 R1 is not $00, and that read counts
+' and prints itself.) A read whose status disagrees with its failure
 ' path as getLastCMD18FailPath() and readSectorsRaw() document it is counted in pathMismatches and
 ' printed: SUCCESS with a short count or a path other than 0 or 5, or path 5 with any other
 ' status or a short count.
@@ -1898,8 +1905,12 @@ PRI testRejectedStopConfirmed() | sector, bPlanted, stopsBefore, writeStatus, st
 ' have been taken (getTestErrorCount() 2); the write is stopped with exactly one CMD12, the driver
 ' records that stop as an R1 on the grid (WSC_R1_ON_GRID) with getLastCMD12R1() $00, and the write
 ' fails E_CRC_ERROR, as the refused block's does. The card's state after it depends on what the
-' card did with the real CMD12 and on its status reply, so it is printed, not judged. The fences
-' on either side are planted first and checked after.
+' card did with the real CMD12 and on its status reply, so it is printed, not judged. The driver
+' cannot know that outcome, so the hook marks the card in doubt, which with the write's card
+' fault (E_CRC_ERROR) leaves its state unknown, and the next call, the fence check's first read,
+' runs the recovery ladder; so the card is ready again before the next test's writes. The fences on either side are planted first and
+' checked after. That write repeats the mid-stream range's content from test 11, and only the
+' fences are read back.
 '
 ' @local sector - Base sector of the forged-reply write (the mid-stream range)
 ' @local bPlanted - Its fences were planted
@@ -3336,7 +3347,8 @@ PRI cmd12PathStopUnconfirmed() | bPreClear, prePath, faultsBefore, stopsBefore, 
 ' the wait that takes it is the CMD12's own R1b busy, which follows only an R1 of $00: the stop then
 ' reads as not confirmed (getLastCMD12Result() 3) with every sector arrived. A card whose CMD12 R1
 ' is not $00 fails the stop by itself and the wait is never reached, so the hook is not taken; that
-' path 5 is the card's own, and is counted in path5Reads for test 34 as rawRead() counts any. The
+' path 5 is the card's own, and is counted in path5Reads for test 34 and printed with its CMD18
+' record as rawRead() does any. The
 ' forged count is therefore 1 when getLastCMD12R1() reads $00 and 0 otherwise, and a CMD13 armed to
 ' report a fault would add 1 to it had a status check followed. The read must stand on path 5 with
 ' both sectors counted and delivered, stay off the CMD23 path, report SU_READ_SECTORS (cleared first
@@ -3398,6 +3410,7 @@ PRI cmd12PathStopUnconfirmed() | bPreClear, prePath, faultsBefore, stopsBefore, 
         path5Reads++
         debug(zstr_(@mNoteCmd12))
         utils.noteValues2(@"  [cmd12-garbled] read of %u sectors at %u took path 5", 2, 0)
+        dumpCMD18Diag(2)
 
     utils.noteValues6(@"  [cmd12-stop-unconfirmed] status %d, ERROR() %d, count %u, failure path %u, CMD12 stops %u, values forged %u", readStatus, readErr, readCount, failPath, stops, errCount)
     utils.noteValues7(@"  [cmd12-stop-unconfirmed] CMD12 R1 %b result %u, SU_READ_SECTORS %b (clear before %d), reply fault cause %u op %u byte %b", stopR1, cmd12Result, unverified, bPreClear, cause, op, value)
@@ -3418,7 +3431,8 @@ PRI readSkipBitCleared() : bClear, failPath | status
 ' 0 and 1 with the CMD13 forced to run (setForceCmd13(TRUE), so a card flagged CW_CMD13_UNRELIABLE
 ' sends it too) and armed to report a clean status once (debugForceCMD13Response($00, $00, 1)).
 ' Both are disarmed after it. A read that took failure path 5 on the card's own CMD12 reply makes
-' no check and leaves the bit as it was; a bit that still reads set is printed.
+' no check and sets the bit (lastStatusUnverified() reports the skip); a read that failed before
+' its check leaves the bit as it was. A bit that still reads set is printed.
 '
 ' @returns bClear - SU_READ_SECTORS reads clear after the read
 ' @returns failPath - getLastCMD18FailPath() after the read
@@ -3482,6 +3496,12 @@ PRI testStopFailKeepsCause() | bTold, bMatch, followStatus, bFollowMatch
 ' leaves the card's state unknown (a stream stopped short whose stop was not confirmed, in a call
 ' that failed for a card fault), so a single read of sector 0 follows each: the recovery ladder
 ' runs first, and the read must succeed and deliver sector 0.
+'
+' It proves the keep-the-cause rule for path 7 only, in the stream and at the last block's check.
+' The rule's other clauses are held by no test here: a short read with no cause whose stop failed
+' keeps path 3 (not tested), a data token that did not come, or an error token, keeps path 2 (no
+' hook reaches a multi-block data-token wait), and a failed call leaves the SU_READ_SECTORS bit
+' as it was (not tested).
 '
 ' @local bTold - Sectors 0 and 1 read alone and can show a shifted read
 ' @local bMatch - The second read's counted sector is sector 0 as read alone
@@ -3681,7 +3701,7 @@ PRI testReadRecordsAgree()
 PRI testPath5AgainstTable()
 ' TEST 34: no multi-block read the suite sent to the card took failure path 5 on the card's own
 ' reply (path5Reads: the CMD12 reply garbled with every sector arrived; test 30's forged stop
-' failure is left out), on a card the card table records as replying clean to a read's CMD12. A
+' failure is left out, except its CMD12-path read when the hook was not reached), on a card the card table records as replying clean to a read's CMD12. A
 ' compliant card answers that CMD12 with an R1b the driver reads clean (isp_rt_cards header,
 ' CMD12 garbled), so there any such read is a failure: a driver that misread every CMD12 reply
 ' would make every read path 5. Whether path 5 is the card's own outcome is the table's answer

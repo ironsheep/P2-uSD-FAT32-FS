@@ -424,7 +424,10 @@ def run(argv=None):
         if problem is not None:
             code, why = problem
             word = {REFUSE: "REFUSED", READ_FAILED: "READ-FAILED"}.get(code, "CANNOT JUDGE")
-            print("card gate: %s (step-1 transcript: %s): the sweep is refused" % (word, why))
+            if code == READ_FAILED:
+                print("card gate: %s (step-1 transcript: %s): a read of the card failed" % (word, why))
+            else:
+                print("card gate: %s (step-1 transcript: %s): the sweep is refused" % (word, why))
             return code
 
     cid, why = cid_from_log(args.log)
