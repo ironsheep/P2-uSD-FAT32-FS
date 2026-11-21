@@ -48,8 +48,9 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     # (isp_rt_watch.spin2), which no other target compiles because run_regression.sh never
     # defines RT_WATCH. Without this entry the watch could stop compiling unseen.
     # A "#bench" entry is the formatter's bench build, which declares the regression card table
-    # and is otherwise built only at the bench, by the runners, for the card in the socket: here
-    # with a sample serial number ($0000_0F14), so a break in it is seen before a visit. Its binary
+    # and is otherwise built at the bench, by the runners, for the card in the socket, and by
+    # compile_one.sh from this entry's symbols: here with a sample serial number ($0000_0F14), so
+    # a break in it is seen before a visit. Its binary
     # goes to a scratch directory (-o) and is removed, so src/UTILS/SD_format_card.bin stays the
     # user build the plain SD_format_card.spin2 entry wrote.
     DEFS=""; BENCH=0

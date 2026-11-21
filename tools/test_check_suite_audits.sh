@@ -21,6 +21,8 @@
 #               --list-binaries prints (exit 2 when that cannot be read) and run_apparatus.sh every apparatus program;
 #               a program brings in the objects it reaches through OBJ lines, transitively, the driver excepted
 #   --diff      prints the diff since the latest audit commit; a file with no audit exits 1
+#   confirm     a clean confirm row at or after the pair's commit extends it to its own commit; one that found
+#               something, one older than an edit, one older than the pair, and one with no pair do not
 #   faults      a malformed ledger row and a commit git cannot resolve each exit 2; so do bad options
 #   portability the gate and this test hold none of the constructs bash 3.2 lacks
 #
@@ -392,6 +394,48 @@ printf '#roster\n' >> "$P9/tools/suite_audit_ledger.tsv"
 run_gate "$P9"
 expect_eq    "roster: a roster line with no file is exit 2" "$RC" "2"
 expect_has   "roster: it says so" "$OUT" "malformed roster line"
+
+# ================================================================================================
+# confirm: one reader of a diff extends a clean pair to that diff's commit, and nothing more
+# ================================================================================================
+P10="$W/p10"
+new_proj "$P10"
+for n in cfa cfb cfc cfd cfe; do put_file "$P10" "$SD/SD_RT_${n}_tests.spin2" 5; done
+put_file "$P10" "$SD/isp_rt_fw.spin2" 5
+put_file "$P10" "$SD/apparatus/RT_apparatus_app.spin2" 5
+write_roster "$P10" SD_RT_cfa_tests SD_RT_cfb_tests SD_RT_cfc_tests SD_RT_cfd_tests SD_RT_cfe_tests
+Q1=$(commit_all "$P10" one)
+for n in cfa cfb cfc cfe; do printf "' reworded\n" >> "$P10/$SD/SD_RT_${n}_tests.spin2"; done
+Q2=$(commit_all "$P10" two)
+for n in cfa cfb cfc; do
+    row "$P10" "$SD/SD_RT_${n}_tests.spin2" deep "$Q1" clean
+    row "$P10" "$SD/SD_RT_${n}_tests.spin2" adversarial "$Q1" clean
+done
+row "$P10" "$SD/SD_RT_cfa_tests.spin2" confirm "$Q2" clean          # CLEAN, confirmed at Q2
+row "$P10" "$SD/SD_RT_cfb_tests.spin2" confirm "$Q2" findings-open  # STALE: the confirm found something
+row "$P10" "$SD/SD_RT_cfc_tests.spin2" confirm "$Q1" clean          # STALE: confirms Q1 only, the file moved since
+row "$P10" "$SD/SD_RT_cfd_tests.spin2" confirm "$Q2" clean          # PARTIAL: a confirm is never a pair
+row "$P10" "$SD/SD_RT_cfe_tests.spin2" deep "$Q2" clean             # STALE: the confirm predates the pair's commit
+row "$P10" "$SD/SD_RT_cfe_tests.spin2" adversarial "$Q2" clean
+row "$P10" "$SD/SD_RT_cfe_tests.spin2" confirm "$Q1" clean
+for f in "$SD/isp_rt_fw.spin2" "$SD/apparatus/RT_apparatus_app.spin2"; do
+    row "$P10" "$f" deep "$Q1" clean; row "$P10" "$f" adversarial "$Q1" clean
+done
+printf "' later edit\n" >> "$P10/$SD/SD_RT_cfe_tests.spin2"
+Q3=$(commit_all "$P10" three)
+run_gate "$P10"
+expect_line  "confirm: a clean confirm at the head extends the pair" "$OUT" CLEAN "SD_RT_cfa_tests" "confirmed, unchanged since"
+expect_line  "confirm: a confirm that found something does not" "$OUT" STALE "SD_RT_cfb_tests" "+1 -0 lines since"
+expect_line  "confirm: a confirm of an older commit does not cover a later edit" "$OUT" STALE "SD_RT_cfc_tests" "+1 -0 lines since"
+expect_line  "confirm: a confirm with no pair is PARTIAL" "$OUT" PARTIAL "SD_RT_cfd_tests" "deep=none adversarial=none"
+expect_line  "confirm: a confirm older than the pair is ignored" "$OUT" STALE "SD_RT_cfe_tests" "+1 -0 lines since"
+expect_has   "confirm: counts" "$OUT" "CLEAN 3   STALE 3   PARTIAL 1   NEVER 0"
+row "$P10" "$SD/SD_RT_cfe_tests.spin2" confirm "$Q3" clean
+run_gate "$P10"
+expect_line  "confirm: the latest confirm after the pair is the one judged" "$OUT" CLEAN "SD_RT_cfe_tests" "confirmed, unchanged since"
+printf '%s\tbogus\t%s\tDOCs/x.md\tclean\tnote\n' "$SD/SD_RT_cfa_tests.spin2" "$Q1" >> "$P10/tools/suite_audit_ledger.tsv"
+run_gate "$P10"
+expect_eq    "confirm: a kind that is not deep, adversarial or confirm is exit 2" "$RC" "2"
 
 # ================================================================================================
 # portability: bash 3.2 lacks these; the gate and this test must hold none

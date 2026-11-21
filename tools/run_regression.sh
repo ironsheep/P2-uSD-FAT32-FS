@@ -1221,7 +1221,8 @@ _run_fsck() {   # _run_fsck <label>
 # from run_test.sh's own "Log file:" line, so a run that produced none can never be judged from an
 # older log. Only run_test.sh exit 0 is an answer (a timed-out or failed identify is never judged as
 # one), and the transcript must be a whole identify (card_gate.py --step1: answers=1, 'instrument ok',
-# STOP status 0 with crc_on_after_stop=0, mid_match=1). Every gate after the sweep's first must name the
+# STOP status 0 with crc_on_after_stop=0, mid_match=1, and every read of the card succeeded: a CID-READ line or
+# an ID-READ status that is not 0 is READ-FAILED, card_gate.py's exit 3, and refuses like any exit but 0). Every gate after the sweep's first must name the
 # card that first one named (card_gate.py --same-as, which fails closed): a card swapped mid-sweep ends it.
 # A gate that passes sets FORMAT_CARD_DEFS, the formatter's bench defines for the card it named (CID bytes
 # 9-12 of its REG-CID line, as eight FORMAT_PSN_<pos>_<hex digit>); one that refuses clears them.

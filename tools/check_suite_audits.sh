@@ -33,9 +33,15 @@
 #   tools/check_suite_audits.sh --diff FILE    the git diff of FILE since the commit of its latest audit row, the
 #                                              brief for a re-audit
 #
+# The confirm kind (charter section 7.4, the audit is proportional). A diff that changes only comments or wording,
+# or that fixes only the minor findings of a full pair that left no blocking or should-fix open, is read by one fresh
+# reader, not a new pair. Its row has kind "confirm" and the commit the reader read. A clean confirm row counts only
+# when its commit is the pair's commit or a descendant of it: it extends the pair to that commit, and never stands in
+# for a missing deep or adversarial row.
+#
 # States:
 #   CLEAN     a clean deep row and a clean adversarial row, and the file (working tree included) is unchanged since
-#             the later of the two rows' commits
+#             the later of the two rows' commits, or since a clean confirm row's commit that descends from it
 #   STALE     both kinds clean, but the file changed since; the line counts added and removed are shown
 #   PARTIAL   some audit is on record, but a kind is missing or no row of it is clean
 #   NEVER     no audit row at all (or the file does not exist and no row names it)
@@ -108,10 +114,10 @@ check_ledger() {
             if (NF != 6) bad = 1
             else {
                 for (i = 1; i <= 6; i++) if ($i == "") bad = 1
-                if ($2 != "deep" && $2 != "adversarial") bad = 1
+                if ($2 != "deep" && $2 != "adversarial" && $2 != "confirm") bad = 1
                 if ($5 != "clean" && $5 != "repaired-unverified" && $5 != "findings-open") bad = 1
             }
-            if (bad) { printf "check_suite_audits: ledger line %d is malformed (6 tab-separated columns, kind deep|adversarial, outcome clean|repaired-unverified|findings-open)\n", NR > "/dev/stderr"; n++ }
+            if (bad) { printf "check_suite_audits: ledger line %d is malformed (6 tab-separated columns, kind deep|adversarial|confirm, outcome clean|repaired-unverified|findings-open)\n", NR > "/dev/stderr"; n++ }
         }
         END { exit (n > 0) }
     ' "$LEDGER"
@@ -127,6 +133,7 @@ rows_for() {
 audit_state() {
     local file="$1" rows line f kind commit doc outcome note sha
     local deep_best="none" adv_best="none" deep_sha="" adv_sha="" latest="" nrows=0 r
+    local conf_shas="" c pair how="deep and adversarial clean"
     local at ref added removed numstat
 
     rows=$(rows_for "$file")
@@ -141,7 +148,9 @@ audit_state() {
             fi
             latest=$(later "$latest" "$sha")
             r=$(rank "$outcome")
-            if [ "$kind" = "deep" ]; then
+            if [ "$kind" = "confirm" ]; then
+                if [ "$outcome" = "clean" ]; then conf_shas="$conf_shas $sha"; fi
+            elif [ "$kind" = "deep" ]; then
                 if [ "$r" -gt "$(rank "$deep_best")" ] || [ "$deep_best" = "none" ]; then deep_best="$outcome"; fi
                 if [ "$outcome" = "clean" ]; then deep_sha=$(later "$deep_sha" "$sha"); fi
             else
@@ -168,6 +177,13 @@ EOF
     fi
 
     ref=$(later "$deep_sha" "$adv_sha")
+    # a clean confirm row at or after the pair's commit extends the pair to its own commit (the latest such row)
+    pair="$ref"
+    for c in $conf_shas; do
+        if [ "$c" = "$pair" ] || gitr merge-base --is-ancestor "$pair" "$c" 2>/dev/null; then
+            ref=$(later "$ref" "$c"); how="deep and adversarial clean, confirmed"
+        fi
+    done
     at=$(gitr rev-parse --short=7 "$ref")
 
     if [ ! -f "$ROOT/$file" ]; then
@@ -181,7 +197,7 @@ EOF
         return
     fi
     if gitr diff --quiet "$ref" -- "$file" 2>/dev/null; then
-        STATE="CLEAN"; DETAIL="deep and adversarial clean, unchanged since $at"
+        STATE="CLEAN"; DETAIL="$how, unchanged since $at"
         N_CLEAN=$((N_CLEAN + 1))
         return
     fi

@@ -965,7 +965,7 @@ SCR_BUS_WIDTHS_REQUIRED = 0b0101    # SD_BUS_WIDTHS bits 0 (1 bit) and 2 (4 bit)
 
 def scr_valid(scr):
     """True for an SCR that can be the card's: eight bytes whose SD_BUS_WIDTHS (SCR[51:48], Table 5-21) has bits 0 and 2
-    set, since every SD card supports the 1-bit and 4-bit buses and "shall set at least bits 0 and 2 (SD_BUS_WIDTH=
+    set, since every card that meets the specification supports the 1-bit and 4-bit buses and "shall set at least bits 0 and 2 (SD_BUS_WIDTH=
     "0101")" (section 5.6). An SCR that fails that, an all-zero one included, is a failed or misdelivered read, not the
     card's register, and says nothing of its SD_SPEC; an identify or a catalog pass census that prints one is a CANARY.
     harvest_catalog.sh holds the same rule."""
